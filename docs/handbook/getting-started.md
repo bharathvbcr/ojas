@@ -134,6 +134,16 @@ A backend is a value implementing `ojas_core::Backend`. You choose by constructi
 
 The "needs" and "stands as" columns come from the cited doc comments; no backend was run for this page.
 
+Through the `ojas` umbrella crate, host probing and memory planning are exposed under `ojas::device` (and re-exported in `ojas::prelude`):
+
+```rust
+use ojas::device::{probe, probe_system, ResourcePolicy};
+
+let devices = probe();
+let profile = probe_system();
+let policy = ResourcePolicy::new(1 << 30);
+```
+
 **CUDA.** A private CUDA extension exists outside this repository and is not part of it; ojas never depends on it. CUDA is **not** reachable from Go: `DeviceCUDA` exists but every load refuses it by name (`go/ffi.go:73`, `go/api.go:96-100`, test `go/model_test.go:121`).
 
 ### Go device selectors
@@ -182,13 +192,13 @@ To run the same op elsewhere, construct another backend (section 4) with a `Budg
 
 The entry point is `ojas_model::Trainer` (re-exported in `ojas::prelude`). `Trainer::new(backend, spec, &params, bin, cfg)` builds it and `step()` returns a `StepReport` with a `loss` (`ojas-model/src/trainer.rs:496` for `new`, `:744` for `step`; `ojas-model/tests/oracle_parity.rs:470` reads `.loss`). The tiny spec is `ModelSpec::tiny()` and its parameters come from `init_params(&spec, seed, &budget)`.
 
-Through `ojas::prelude::*`, disambiguated aliases (`NanolabLrSchedule`, `NanolabTrainConfig`) avoid collisions with `ojas-train`'s Lappi trainer and schedule types without manual `as` renames. `token_bin` is a test helper (`ojas-model/tests/common/mod.rs:1216`) that writes a deterministic headerless token file and opens it:
+Through `ojas::prelude::*`, semantic aliases (`GptLrSchedule`, `GptTrainConfig`) avoid collisions with the step-loop trainer (`StepLoopLrSchedule`, `StepLoopTrainConfig` via `ojas::train::step_loop`) without manual `as` renames. Backend-neutral schedules are also re-exported under `ojas::schedule`. `token_bin` is a test helper (`ojas-model/tests/common/mod.rs:1216`) that writes a deterministic headerless token file and opens it:
 
 ```rust
 use ojas::prelude::*;
 
-let schedule = NanolabLrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
-let cfg = NanolabTrainConfig::nanolab(2, 32, 2, 1337, schedule);   // batch, seq, accum, data seed, schedule
+let schedule = GptLrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
+let cfg = GptTrainConfig::nanolab(2, 32, 2, 1337, schedule);   // batch, seq, accum, data seed, schedule
 let params = init_params(&ModelSpec::tiny(), 7, &Budget::new(1 << 30)).unwrap();
 let backend = CpuBackend::new(Budget::new(1 << 30)).with_numerics(Numerics::Exact);
 let (_tmp, bin) = token_bin(20_000, 256);                   // test helper
@@ -248,6 +258,30 @@ cargo run --release -p ojas-nn --example image_classifier
 ```
 
 See [`ojas-nn/examples/regression_mlp.rs`](../../ojas-nn/examples/regression_mlp.rs), [`ojas-nn/examples/image_classifier.rs`](../../ojas-nn/examples/image_classifier.rs), and [using-ojas.md](using-ojas.md) for the full `ojas-nn` API tour.
+
+### First inference step (Rust)
+
+KV-cached decoding and sampling are re-exported from the umbrella crate under `ojas::infer` (and `ojas::prelude`). Verified by `cargo test -p ojas --test facade`:
+
+```rust
+use ojas::infer::{CpuGpt, GenerateConfig, KvCache, SamplingConfig};
+use ojas::prelude::*;
+
+let budget = Budget::new(1 << 28);
+let spec = ModelSpec::tiny();
+let params = init_params(&spec, 7, &budget).unwrap();
+let mut eval = Eval::new(CpuBackend::new(budget.clone()));
+let weights = ojas::model::bind(&mut eval, &spec, &params).unwrap();
+let model = CpuGpt::new(&spec, &weights).unwrap();
+let mut cache = KvCache::for_model(&model, spec.max_seq, &budget).unwrap();
+let cfg = GenerateConfig {
+    sampling: SamplingConfig::greedy(),
+    seed: 77,
+    max_new_tokens: 8,
+    stop_tokens: Vec::new(),
+};
+let tokens = model.generate(&[1, 2, 3, 4], &mut cache, &cfg).unwrap();
+```
 
 ## 7. Go: build libgusset.a, then train
 
