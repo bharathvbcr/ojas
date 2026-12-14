@@ -26,10 +26,10 @@ mod common;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use ojas_io::json::{parse_json, JsonValue as Value};
 use ojas_io::SafeTensors;
-use ojas_io::json::{JsonValue as Value, parse_json};
-use ojas_train::lappi::adamw::{EntryState, adamw_entry_step};
-use ojas_train::lappi::recipe::{self, EntryHyper, LowerLayers, OptimizerRecipe, optimizer_table};
+use ojas_train::lappi::adamw::{adamw_entry_step, EntryState};
+use ojas_train::lappi::recipe::{self, optimizer_table, EntryHyper, LowerLayers, OptimizerRecipe};
 use ojas_train::lappi::step::ParamSpec;
 
 const HEAD_PREFIX: &str = "span_head.";
@@ -315,11 +315,9 @@ fn the_trainers_table_is_fs_builders_on_the_goldens_entries() {
         .map(|(n, _)| *n)
         .collect();
     assert!(excluded.len() >= 6, "{excluded:?}");
-    assert!(
-        excluded
-            .iter()
-            .all(|n| table[*n].weight_decay == recipe::WEIGHT_DECAY)
-    );
+    assert!(excluded
+        .iter()
+        .all(|n| table[*n].weight_decay == recipe::WEIGHT_DECAY));
     assert_eq!(
         table.values().filter(|r| r.lr_scale == 0.1).count(),
         8,

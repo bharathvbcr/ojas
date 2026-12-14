@@ -136,13 +136,13 @@
         <button type="button" id="dismissAnnounce" class="ml-1 px-1.5 py-0.5 rounded text-slate-400 hover:text-white hover:bg-white/10" aria-label="Dismiss announcement">&times;</button>
       </div>
     </div>
-    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
-      <a href="#determinism" class="flex items-center gap-3 shrink-0">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 min-h-16 py-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+      <a id="brand" href="#determinism" class="flex items-center gap-3 shrink-0">
         <img src="assets/ojas-tile-512.png" alt="The ojas logo: a dark red liquid-glass icosahedron with a glowing core" class="w-10 h-10" width="40" height="40">
         <span class="text-xl font-extrabold tracking-wider font-mono text-gradient-red">ojas</span>
         <span class="hidden sm:inline text-[10px] font-mono px-1.5 py-0.5 rounded bg-brand-500/20 text-brand-400 border border-brand-500/30">v0.1.0</span>
       </a>
-      <nav class="hidden xl:flex items-center gap-0.5" aria-label="Site">
+      <nav class="nav-desktop-only flex-wrap min-w-0 items-center gap-0.5" aria-label="Site">
         <a href="#determinism" class="px-2.5 py-1.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5 transition">Home</a><a href="#why" class="px-2.5 py-1.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5 transition">Why ojas</a><a href="#benchmarks" class="px-2.5 py-1.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5 transition">Benchmarks</a><a href="#roadmap" class="px-2.5 py-1.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5 transition">Roadmap</a><a href="#guide" class="px-2.5 py-1.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5 transition">Guide</a><a href="reference/" class="px-2.5 py-1.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5 transition">Reference</a>
       </nav>
       <div class="flex items-center gap-2 shrink-0">
@@ -151,19 +151,19 @@
           <span class="sr-only lg:not-sr-only">Search</span><span class="sr-only"> the site</span>
           <kbd aria-hidden="true" class="hidden lg:inline px-1.5 py-0.5 rounded bg-black/40 border border-white/10 text-[10px]">⌘K</kbd>
         </button>
-        <a href="#doc-quickstart" class="hidden xl:flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs font-mono bg-brand-500/10 hover:bg-brand-500/20 text-brand-300 border border-brand-500/30 transition">Start here</a>
-        <a href="https://github.com/bharathvbcr/ojas" target="_blank" rel="noopener noreferrer" class="p-2 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300 hover:text-white transition" aria-label="ojas on GitHub">
+        <a href="#doc-quickstart" class="nav-desktop-only items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs font-mono bg-brand-500/10 hover:bg-brand-500/20 text-brand-300 transition">Start here</a>
+        <a href="https://github.com/bharathvbcr/ojas" target="_blank" rel="noopener noreferrer" class="p-2 rounded-lg bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white transition" aria-label="ojas on GitHub">
           <svg class="w-5 h-5" fill="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path fill-rule="evenodd" clip-rule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z"></path></svg>
         </a>
-        <button type="button" id="menuBtn" class="ojas-control xl:hidden p-2 rounded-lg bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white transition" aria-expanded="false" aria-controls="mobileNav" aria-label="Open menu">
+        <button type="button" id="menuBtn" class="ojas-control nav-mobile-only p-2 rounded-lg bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white transition" aria-expanded="false" aria-controls="mobileNav" aria-label="Open menu">
           <svg id="menuIconOpen" class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"></path></svg>
           <svg id="menuIconClose" class="w-5 h-5 hidden" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
         </button>
       </div>
     </div>
-    <nav id="mobileNav" class="xl:hidden hidden border-t border-white/10" aria-label="Mobile site">
+    <nav id="mobileNav" class="nav-mobile-only hidden border-t border-white/10" aria-label="Mobile site">
       <div class="max-w-7xl mx-auto px-4 py-3 grid grid-cols-2 gap-1">
-        <a href="#determinism" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Home</a><a href="#why" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Why ojas</a><a href="#benchmarks" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Benchmarks</a><a href="#roadmap" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Roadmap</a><a href="#guide" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Guide</a><a href="reference/" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Reference</a>
+        <a href="#determinism" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Home</a><a href="#why" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Why ojas</a><a href="#benchmarks" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Benchmarks</a><a href="#roadmap" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Roadmap</a><a href="#guide" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Guide</a><a href="reference/" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Reference</a><a href="#doc-quickstart" class="col-span-2 px-3 py-2.5 rounded-lg text-sm font-mono bg-brand-500/10 hover:bg-brand-500/20 text-brand-300 transition">Start here</a>
       </div>
     </nav>
     <div id="readProgress" class="h-0.5 bg-white/5" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Page progress">
@@ -211,7 +211,7 @@
             <a href="#labs" class="w-full sm:w-auto px-6 py-3.5 rounded-xl font-semibold text-sm bg-gradient-to-r from-brand-600 via-brand-500 to-brand-flame text-white shadow-glow-red hover:brightness-110 transition flex items-center justify-center gap-2">
               Try each guarantee
             </a>
-            <a href="#roadmap" class="w-full sm:w-auto px-6 py-3.5 rounded-xl font-semibold text-sm bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 hover:text-white transition flex items-center justify-center gap-2">
+            <a href="#roadmap" class="w-full sm:w-auto px-6 py-3.5 rounded-xl font-semibold text-sm bg-white/5 hover:bg-white/10 text-slate-200 hover:text-white transition flex items-center justify-center gap-2">
               What&#39;s next
             </a>
             <a href="https://github.com/bharathvbcr/ojas" target="_blank" rel="noopener noreferrer" class="w-full sm:w-auto px-5 py-3.5 rounded-xl font-medium text-sm text-slate-400 hover:text-white flex items-center justify-center gap-1.5 transition">
@@ -366,7 +366,7 @@
             </div>
 
             <div class="mt-6 flex flex-wrap gap-2">
-              <button type="button" id="bOversize" class="px-4 py-2 rounded-xl text-xs font-mono bg-brand-500/20 text-brand-300 border border-brand-500/40 hover:bg-brand-500/30 transition">Request too much</button>
+              <button type="button" id="bOversize" class="px-4 py-2 rounded-xl text-xs font-mono bg-brand-500/20 text-brand-300 hover:bg-brand-500/30 transition">Request too much</button>
               <button type="button" id="bReset" class="px-4 py-2 rounded-xl text-xs font-mono text-slate-400 hover:text-white transition">Reset</button>
             </div>
           </div>
@@ -460,7 +460,7 @@
             <div class="grid grid-cols-2 gap-2">
               <button type="button" data-act="load" class="p-act ojas-control px-3 py-2.5 rounded-xl text-xs font-mono bg-white/5 hover:bg-white/10 text-slate-200 transition disabled:opacity-40 disabled:cursor-not-allowed">ojas.LoadModel</button>
               <button type="button" data-act="step" class="p-act ojas-control px-3 py-2.5 rounded-xl text-xs font-mono bg-white/5 hover:bg-white/10 text-slate-200 transition disabled:opacity-40 disabled:cursor-not-allowed">ojas.TrainStep</button>
-              <button type="button" data-act="panic" class="p-act px-3 py-2.5 rounded-xl text-xs font-mono bg-brand-500/20 hover:bg-brand-500/30 border border-brand-500/40 text-brand-200 transition disabled:opacity-40 disabled:cursor-not-allowed">Make the engine panic</button>
+              <button type="button" data-act="panic" class="p-act px-3 py-2.5 rounded-xl text-xs font-mono bg-brand-500/20 hover:bg-brand-500/30 text-brand-200 transition disabled:opacity-40 disabled:cursor-not-allowed">Make the engine panic</button>
               <button type="button" data-act="close" class="p-act ojas-control px-3 py-2.5 rounded-xl text-xs font-mono bg-white/5 hover:bg-white/10 text-slate-200 transition disabled:opacity-40 disabled:cursor-not-allowed">ojas.Close</button>
             </div>
             <button type="button" id="pReset" class="mt-3 text-xs font-mono text-slate-400 hover:text-white underline underline-offset-2">Start over</button>
@@ -640,22 +640,22 @@
         <p class="text-slate-400 mt-3 leading-relaxed">The labs stay above. The reason, the timings, the plan, and the reference follow, each at its own anchor.</p>
       </div>
       <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <a href="#why" class="glass-card rounded-2xl p-5 block hover:border-brand-500/40 transition">
+        <a href="#why" class="glass-card rounded-2xl p-5 block transition">
           <p class="text-[11px] font-mono uppercase tracking-widest text-brand-300 mb-2">Why</p>
           <h3 class="text-white font-semibold mb-2">Why ojas exists</h3>
           <p class="text-xs text-slate-300 leading-relaxed">The guarantees, the defects in the earlier engines that motivated them, and where ojas is a good fit today.</p>
         </a>
-        <a href="#benchmarks" class="glass-card rounded-2xl p-5 block hover:border-brand-500/40 transition">
+        <a href="#benchmarks" class="glass-card rounded-2xl p-5 block transition">
           <p class="text-[11px] font-mono uppercase tracking-widest text-brand-300 mb-2">Evidence</p>
           <h3 class="text-white font-semibold mb-2">Timings</h3>
           <p class="text-xs text-slate-300 leading-relaxed">Two recorded CPU steps and a 27-case op scorecard against PyTorch 2.13, with the cases ojas loses plotted beside the ones it wins.</p>
         </a>
-        <a href="#roadmap" class="glass-card rounded-2xl p-5 block border border-brand-500/30 hover:border-brand-400/60 transition">
+        <a href="#roadmap" class="glass-card rounded-2xl p-5 block transition">
           <p class="text-[11px] font-mono uppercase tracking-widest text-brand-300 mb-2">Next</p>
           <h3 class="text-white font-semibold mb-2">Roadmap</h3>
           <p class="text-xs text-slate-300 leading-relaxed">The model and trainer have landed. Next: a recorded full-size run, the measured GPU gaps, then bf16 accumulation on CPU and wgpu.</p>
         </a>
-        <a href="#guide" class="glass-card rounded-2xl p-5 block hover:border-brand-500/40 transition">
+        <a href="#guide" class="glass-card rounded-2xl p-5 block transition">
           <p class="text-[11px] font-mono uppercase tracking-widest text-brand-300 mb-2">Reference</p>
           <h3 class="text-white font-semibold mb-2">Developer guide</h3>
           <p class="text-xs text-slate-300 leading-relaxed">Quickstart, concepts, the Go API, crate layout, current limits, and the rules for a change.</p>
@@ -1085,7 +1085,7 @@
           <h2 class="text-2xl font-bold text-white mt-1 mb-3">Breadth</h2>
           <ul class="space-y-2 text-sm text-slate-300">
             <li class="flex gap-2"><span class="text-muted shrink-0">·</span><span class="min-w-0">bf16 accumulation on CPU and wgpu. Weights can be stored as BF16 and F16, linear and attention take <span class="font-mono">Bf16</span> operands, and an optional autocast region rounds to bf16; CPU and wgpu still accumulate in f32. Metal has opt-in true bf16 accumulation (<span class="font-mono">MetalBackend::with_bf16_accumulation</span>).</span></li>
-            <li class="flex gap-2"><span class="text-muted shrink-0">·</span><span>ReLU backward on Metal, GELU and ReLU on wgpu, and ReLU². SiLU and sigmoid run forward and backward on CPU and Metal and have <span class="font-mono">Tape</span> ops. Erf-GELU and tanh-GELU run forward and backward on CPU and Metal, and ReLU runs forward on both but backward on CPU only (Metal's refuses); <span class="font-mono">Tape</span> has ops for all three. wgpu refuses them. ReLU² and a standalone tanh exist on no backend. Training v1 refuses grouped-query attention; nanolab's default is multi-head.</span></li>
+            <li class="flex gap-2"><span class="text-muted shrink-0">·</span><span>ReLU² and broader activation parity. SiLU and sigmoid run forward and backward on CPU and Metal and have <span class="font-mono">Tape</span> ops. Erf-GELU and tanh-GELU run forward and backward on CPU and Metal, and <!--cap:backend.metal.relu_backward_status-->ReLU runs forward and backward on CPU and Metal<!--/cap-->; <span class="font-mono">Tape</span> has ops for all three. ReLU² exists on no backend. <!--cap:attention.gqa_training-->Training and eval both support grouped-query attention (n_head a multiple of n_kv_head); nanolab&#39;s default is multi-head.<!--/cap--></span></li>
             <li class="flex gap-2"><span class="text-muted shrink-0">·</span><span>A HIP backend. HIP is a copy probe and returns <span class="font-mono">NotCompiled</span> when the feature is off.</span></li>
             <li class="flex gap-2"><span class="text-muted shrink-0">·</span><span>A tokenizer check past the twenty reference strings against tiktoken.</span></li>
           </ul>
@@ -1099,15 +1099,15 @@
 <section id="guide" class="border-t border-white/10">
 
 <nav class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-10 flex flex-wrap gap-2" aria-label="Guide">
-  <a href="#guide" class="px-3 py-1.5 rounded-lg text-xs font-mono bg-white/5 border border-white/10 text-slate-300 hover:text-white">Overview</a>
-  <a href="reference/" class="px-3 py-1.5 rounded-lg text-xs font-mono bg-brand-500/10 border border-brand-500/30 text-brand-300 hover:text-white">Full reference</a>
-  <a href="#doc-quickstart" class="px-3 py-1.5 rounded-lg text-xs font-mono bg-white/5 border border-white/10 text-slate-300 hover:text-white">Quickstart</a>
-  <a href="#doc-concepts" class="px-3 py-1.5 rounded-lg text-xs font-mono bg-white/5 border border-white/10 text-slate-300 hover:text-white">Core concepts</a>
-  <a href="#doc-features" class="px-3 py-1.5 rounded-lg text-xs font-mono bg-white/5 border border-white/10 text-slate-300 hover:text-white">Features</a>
-  <a href="#doc-go" class="px-3 py-1.5 rounded-lg text-xs font-mono bg-white/5 border border-white/10 text-slate-300 hover:text-white">Go API</a>
-  <a href="#doc-architecture" class="px-3 py-1.5 rounded-lg text-xs font-mono bg-white/5 border border-white/10 text-slate-300 hover:text-white">Architecture</a>
-  <a href="#doc-status" class="px-3 py-1.5 rounded-lg text-xs font-mono bg-white/5 border border-white/10 text-slate-300 hover:text-white">Status</a>
-  <a href="#doc-contributing" class="px-3 py-1.5 rounded-lg text-xs font-mono bg-white/5 border border-white/10 text-slate-300 hover:text-white">Contributing</a>
+  <a href="#guide" class="px-3 py-1.5 rounded-lg text-xs font-mono bg-white/5 text-slate-300 hover:text-white">Overview</a>
+  <a href="reference/" class="px-3 py-1.5 rounded-lg text-xs font-mono bg-brand-500/10 text-brand-300 hover:text-white">Full reference</a>
+  <a href="#doc-quickstart" class="px-3 py-1.5 rounded-lg text-xs font-mono bg-white/5 text-slate-300 hover:text-white">Quickstart</a>
+  <a href="#doc-concepts" class="px-3 py-1.5 rounded-lg text-xs font-mono bg-white/5 text-slate-300 hover:text-white">Core concepts</a>
+  <a href="#doc-features" class="px-3 py-1.5 rounded-lg text-xs font-mono bg-white/5 text-slate-300 hover:text-white">Features</a>
+  <a href="#doc-go" class="px-3 py-1.5 rounded-lg text-xs font-mono bg-white/5 text-slate-300 hover:text-white">Go API</a>
+  <a href="#doc-architecture" class="px-3 py-1.5 rounded-lg text-xs font-mono bg-white/5 text-slate-300 hover:text-white">Architecture</a>
+  <a href="#doc-status" class="px-3 py-1.5 rounded-lg text-xs font-mono bg-white/5 text-slate-300 hover:text-white">Status</a>
+  <a href="#doc-contributing" class="px-3 py-1.5 rounded-lg text-xs font-mono bg-white/5 text-slate-300 hover:text-white">Contributing</a>
 </nav>
 
 <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 space-y-16">
@@ -1116,26 +1116,26 @@
       <h2 class="text-4xl sm:text-5xl font-extrabold tracking-tight mt-2 text-white mb-4">Build, call, and extend ojas</h2>
       <p class="text-slate-400 text-lg leading-relaxed mb-8">Read it in order the first time. After that, each section stands on its own, and search jumps to it.</p>
       <ol class="space-y-3">
-        <li><a href="#doc-quickstart" class="glass-card rounded-2xl p-5 flex gap-4 items-start hover:border-brand-500/40 transition"><span class="font-mono text-brand-400 text-sm w-6 shrink-0">1.</span><span><span class="text-white font-semibold">Quickstart</span><span class="block text-sm text-slate-400 mt-1">Build the workspace, run the tests, and the Rust and Go samples.</span></span></a></li>
-        <li><a href="#doc-concepts" class="glass-card rounded-2xl p-5 flex gap-4 items-start hover:border-brand-500/40 transition"><span class="font-mono text-brand-400 text-sm w-6 shrink-0">2.</span><span><span class="text-white font-semibold">Core concepts</span><span class="block text-sm text-slate-400 mt-1">Tensors, budgets, numerics, the Backend trait, and OjasError.</span></span></a></li>
-        <li><a href="#doc-features" class="glass-card rounded-2xl p-5 flex gap-4 items-start hover:border-brand-500/40 transition"><span class="font-mono text-brand-400 text-sm w-6 shrink-0">3.</span><span><span class="text-white font-semibold">Features</span><span class="block text-sm text-slate-400 mt-1">What each part does today, and the limit it refuses past.</span></span></a></li>
-        <li><a href="#doc-go" class="glass-card rounded-2xl p-5 flex gap-4 items-start hover:border-brand-500/40 transition"><span class="font-mono text-brand-400 text-sm w-6 shrink-0">4.</span><span><span class="text-white font-semibold">Go API</span><span class="block text-sm text-slate-400 mt-1">Every function in the Go package and the errors it returns.</span></span></a></li>
-        <li><a href="#doc-architecture" class="glass-card rounded-2xl p-5 flex gap-4 items-start hover:border-brand-500/40 transition"><span class="font-mono text-brand-400 text-sm w-6 shrink-0">5.</span><span><span class="text-white font-semibold">Architecture</span><span class="block text-sm text-slate-400 mt-1">The crate layers, including ojas-model, and the per-crate test counts.</span></span></a></li>
-        <li><a href="#doc-status" class="glass-card rounded-2xl p-5 flex gap-4 items-start hover:border-brand-500/40 transition"><span class="font-mono text-brand-400 text-sm w-6 shrink-0">6.</span><span><span class="text-white font-semibold">Status</span><span class="block text-sm text-slate-400 mt-1">What is tested, what a Go program can do today, and what is not built or measured.</span></span></a></li>
-        <li><a href="#doc-contributing" class="glass-card rounded-2xl p-5 flex gap-4 items-start hover:border-brand-500/40 transition"><span class="font-mono text-brand-400 text-sm w-6 shrink-0">7.</span><span><span class="text-white font-semibold">Contributing</span><span class="block text-sm text-slate-400 mt-1">The six frozen behaviours and the local CI script.</span></span></a></li>
+        <li><a href="#doc-quickstart" class="glass-card rounded-2xl p-5 flex gap-4 items-start transition"><span class="font-mono text-brand-400 text-sm w-6 shrink-0">1.</span><span><span class="text-white font-semibold">Quickstart</span><span class="block text-sm text-slate-400 mt-1">Build the workspace, run the tests, and the Rust and Go samples.</span></span></a></li>
+        <li><a href="#doc-concepts" class="glass-card rounded-2xl p-5 flex gap-4 items-start transition"><span class="font-mono text-brand-400 text-sm w-6 shrink-0">2.</span><span><span class="text-white font-semibold">Core concepts</span><span class="block text-sm text-slate-400 mt-1">Tensors, budgets, numerics, the Backend trait, and OjasError.</span></span></a></li>
+        <li><a href="#doc-features" class="glass-card rounded-2xl p-5 flex gap-4 items-start transition"><span class="font-mono text-brand-400 text-sm w-6 shrink-0">3.</span><span><span class="text-white font-semibold">Features</span><span class="block text-sm text-slate-400 mt-1">What each part does today, and the limit it refuses past.</span></span></a></li>
+        <li><a href="#doc-go" class="glass-card rounded-2xl p-5 flex gap-4 items-start transition"><span class="font-mono text-brand-400 text-sm w-6 shrink-0">4.</span><span><span class="text-white font-semibold">Go API</span><span class="block text-sm text-slate-400 mt-1">Every function in the Go package and the errors it returns.</span></span></a></li>
+        <li><a href="#doc-architecture" class="glass-card rounded-2xl p-5 flex gap-4 items-start transition"><span class="font-mono text-brand-400 text-sm w-6 shrink-0">5.</span><span><span class="text-white font-semibold">Architecture</span><span class="block text-sm text-slate-400 mt-1">The crate layers, including ojas-model, and the per-crate test counts.</span></span></a></li>
+        <li><a href="#doc-status" class="glass-card rounded-2xl p-5 flex gap-4 items-start transition"><span class="font-mono text-brand-400 text-sm w-6 shrink-0">6.</span><span><span class="text-white font-semibold">Status</span><span class="block text-sm text-slate-400 mt-1">What is tested, what a Go program can do today, and what is not built or measured.</span></span></a></li>
+        <li><a href="#doc-contributing" class="glass-card rounded-2xl p-5 flex gap-4 items-start transition"><span class="font-mono text-brand-400 text-sm w-6 shrink-0">7.</span><span><span class="text-white font-semibold">Contributing</span><span class="block text-sm text-slate-400 mt-1">The six frozen behaviours and the local CI script.</span></span></a></li>
       </ol>
       <p class="text-xs text-muted mt-8 leading-relaxed">Claims on these pages are checked against the source. Where a document and the code disagreed, the page follows the code. The plan for what comes after is the <a href="#roadmap" class="text-brand-300 hover:text-white underline underline-offset-2">roadmap</a>.</p>
       <div class="glass-card rounded-2xl p-5 mt-6">
         <p class="text-white font-semibold text-sm mb-2">Handbook</p>
         <p class="text-xs text-slate-400 mb-3">The full repository handbook is published in the reference library:</p>
         <div class="flex flex-wrap gap-2 text-xs font-mono">
-          <a href="reference/handbook.html" class="px-2.5 py-1 rounded-lg bg-white/5 border border-white/10 text-brand-300 hover:text-white hover:border-brand-500/40 transition">Guide index</a>
-          <a href="reference/handbook-why-ojas.html" class="px-2.5 py-1 rounded-lg bg-white/5 border border-white/10 text-slate-300 hover:text-white hover:border-brand-500/40 transition">Why ojas</a>
-          <a href="reference/handbook-getting-started.html" class="px-2.5 py-1 rounded-lg bg-white/5 border border-white/10 text-slate-300 hover:text-white hover:border-brand-500/40 transition">Getting started</a>
-          <a href="reference/handbook-using-ojas.html" class="px-2.5 py-1 rounded-lg bg-white/5 border border-white/10 text-slate-300 hover:text-white hover:border-brand-500/40 transition">Using ojas</a>
-          <a href="reference/handbook-specifications.html" class="px-2.5 py-1 rounded-lg bg-white/5 border border-white/10 text-slate-300 hover:text-white hover:border-brand-500/40 transition">Specifications</a>
-          <a href="reference/handbook-limitations-and-known-issues.html" class="px-2.5 py-1 rounded-lg bg-white/5 border border-white/10 text-slate-300 hover:text-white hover:border-brand-500/40 transition">Limitations &amp; known issues</a>
-          <a href="reference/handbook-for-ai-agents.html" class="px-2.5 py-1 rounded-lg bg-white/5 border border-white/10 text-slate-300 hover:text-white hover:border-brand-500/40 transition">For AI agents</a>
+          <a href="reference/handbook.html" class="px-2.5 py-1 rounded-lg bg-white/5 text-brand-300 hover:text-white transition">Guide index</a>
+          <a href="reference/handbook-why-ojas.html" class="px-2.5 py-1 rounded-lg bg-white/5 text-slate-300 hover:text-white transition">Why ojas</a>
+          <a href="reference/handbook-getting-started.html" class="px-2.5 py-1 rounded-lg bg-white/5 text-slate-300 hover:text-white transition">Getting started</a>
+          <a href="reference/handbook-using-ojas.html" class="px-2.5 py-1 rounded-lg bg-white/5 text-slate-300 hover:text-white transition">Using ojas</a>
+          <a href="reference/handbook-specifications.html" class="px-2.5 py-1 rounded-lg bg-white/5 text-slate-300 hover:text-white transition">Specifications</a>
+          <a href="reference/handbook-limitations-and-known-issues.html" class="px-2.5 py-1 rounded-lg bg-white/5 text-slate-300 hover:text-white transition">Limitations &amp; known issues</a>
+          <a href="reference/handbook-for-ai-agents.html" class="px-2.5 py-1 rounded-lg bg-white/5 text-slate-300 hover:text-white transition">For AI agents</a>
         </div>
       </div>
 
@@ -1307,8 +1307,8 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
                 <h3 class="text-white font-semibold mb-2">Backends</h3>
                 <ul class="text-xs text-slate-300 space-y-1.5 leading-relaxed">
                   <li><span class="font-mono text-brand-300">CPU</span>: 1 to 1024 threads (<span class="font-mono">CPU_THREAD_CEILING</span>; the Go and C API caps a CPU session at 256), Exact or Fast. NEON and AVX2+FMA kernels in <span class="font-mono">ojas-simd</span>.</li>
-                  <li><span class="font-mono text-brand-300">Metal</span>: <!--cap:backend.metal.implemented-->122<!--/cap--> of the <!--cap:backend.total-->149<!--/cap--> Backend methods, device-resident, through tessl, with tiled causal attention (refusing trait default: <span class="font-mono"><!--cap:backend.metal.refusing_list-->div_backward, div_forward, dropout_backward, dropout_forward, exp_backward, exp_forward, group_norm_backward, huber_loss_backward, huber_loss_forward, l1_loss_backward, l1_loss_forward, log_backward, log_forward, mse_loss_backward, mse_loss_forward, pow_backward, pow_forward, sqrt_backward, sqrt_forward, sub_backward, sub_forward<!--/cap--></span>). Causal forward head dim up to <!--cap:attention.metal_causal_max_head_dim-->512<!--/cap-->; general/backward at most <!--cap:attention.metal_general_max_head_dim-->256<!--/cap-->.</li>
-                  <li><span class="font-mono text-brand-300">wgpu</span>: <!--cap:backend.wgpu.implemented-->114<!--/cap--> of the <!--cap:backend.total-->149<!--/cap--> Backend methods, WGSL compute, device-resident, within 1e-4 relative of CPU. Head dim at most <!--cap:attention.wgpu_max_head_dim-->256<!--/cap-->.</li>
+                  <li><span class="font-mono text-brand-300">Metal</span>: <!--cap:backend.metal.implemented-->143<!--/cap--> of the <!--cap:backend.total-->175<!--/cap--> Backend methods, device-resident, through tessl, with tiled causal attention (refusing trait default: <span class="font-mono"><!--cap:backend.metal.refusing_list-->abs_backward, abs_forward, bce_loss_backward, bce_loss_forward, bce_with_logits_backward, bce_with_logits_forward, broadcast_div_backward, broadcast_div_forward, broadcast_sub_backward, broadcast_sub_forward, clamp_backward, clamp_forward, kl_div_backward, kl_div_forward, log_softmax_backward, log_softmax_forward, matmul_backward, matmul_forward, neg_backward, neg_forward, nll_loss_backward, nll_loss_forward, reduce_max, reduce_max_backward, reduce_min, reduce_min_backward<!--/cap--></span>). Causal forward head dim up to <!--cap:attention.metal_causal_max_head_dim-->512<!--/cap-->; general/backward at most <!--cap:attention.metal_general_max_head_dim-->256<!--/cap-->.</li>
+                  <li><span class="font-mono text-brand-300">wgpu</span>: <!--cap:backend.wgpu.implemented-->136<!--/cap--> of the <!--cap:backend.total-->175<!--/cap--> Backend methods, WGSL compute, device-resident, within 1e-4 relative of CPU. Head dim at most <!--cap:attention.wgpu_max_head_dim-->256<!--/cap-->.</li>
                   <li><span class="font-mono text-slate-400">HIP / sparsl</span>: HIP is a copy probe that is not a backend; it sits behind a feature. <span class="font-mono">sparsl</span> is <!--cap:extensions.sparsl.status-->optional; not wired into any ojas workspace manifest<!--/cap-->.</li>
                 </ul>
               </div>
@@ -1402,7 +1402,7 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
               <div class="glass-card rounded-xl p-4"><div class="flex items-center justify-between mb-2"><span class="font-mono font-bold text-white">ojas-core</span><span class="text-xs font-mono text-emerald-400"><!--count:crate.ojas-core-->356 passed, 6 ignored<!--/count--></span></div><p class="text-xs text-slate-300">Tensor views with strides and byte offsets, typed host storage, the memory budget (peak tracking, preflight check_room), the dtype system, checked shape limits, and one shape validator per Backend op.</p></div>
               <div class="glass-card rounded-xl p-4"><div class="flex items-center justify-between mb-2"><span class="font-mono font-bold text-white">ojas-cpu</span><span class="text-xs font-mono text-emerald-400"><!--count:crate.ojas-cpu-->634 passed, 19 ignored<!--/count--></span></div><p class="text-xs text-slate-300">Reference CPU backend: Exact packed GEMM on a persistent pool (1 to 1024 threads), Fast tier via Accelerate, Muon NS5 and AdamW, layout and pointwise parallelization.</p></div>
               <div class="glass-card rounded-xl p-4"><div class="flex items-center justify-between mb-2"><span class="font-mono font-bold text-white">ojas-simd</span><span class="text-xs font-mono text-emerald-400"><!--count:crate.ojas-simd-->61 passed<!--/count--></span></div><p class="text-xs text-slate-300">Fast-tier GEMM kernels for ARM NEON and x86_64 AVX2+FMA, Accelerate vDSP/vForce vectorization, and sign/abs/neg edge handling.</p></div>
-              <div class="glass-card rounded-xl p-4"><div class="flex items-center justify-between mb-2"><span class="font-mono font-bold text-white">ojas-metal</span><span class="text-xs font-mono text-emerald-400"><!--count:crate.ojas-metal-->855 passed, 24 ignored<!--/count--></span></div><p class="text-xs text-slate-300"><!--cap:backend.metal.implemented-->122<!--/cap--> of the <!--cap:backend.total-->149<!--/cap--> Backend methods on Apple Silicon through tessl GEMM and MSL kernels, with tiled attention up to head dim <!--cap:attention.metal_causal_max_head_dim-->512<!--/cap--> in the causal forward and <!--cap:attention.metal_general_max_head_dim-->256<!--/cap--> elsewhere, and faults reported at the next sync.</p></div>
+              <div class="glass-card rounded-xl p-4"><div class="flex items-center justify-between mb-2"><span class="font-mono font-bold text-white">ojas-metal</span><span class="text-xs font-mono text-emerald-400"><!--count:crate.ojas-metal-->855 passed, 24 ignored<!--/count--></span></div><p class="text-xs text-slate-300"><!--cap:backend.metal.implemented-->143<!--/cap--> of the <!--cap:backend.total-->175<!--/cap--> Backend methods on Apple Silicon through tessl GEMM and MSL kernels, with tiled attention up to head dim <!--cap:attention.metal_causal_max_head_dim-->512<!--/cap--> in the causal forward and <!--cap:attention.metal_general_max_head_dim-->256<!--/cap--> elsewhere, and faults reported at the next sync.</p></div>
               <div class="glass-card rounded-xl p-4"><div class="flex items-center justify-between mb-2"><span class="font-mono font-bold text-white">ojas-wgpu</span><span class="text-xs font-mono text-emerald-400"><!--count:crate.ojas-wgpu-->351 passed, 7 ignored<!--/count--></span></div><p class="text-xs text-slate-300">Portable WGSL compute on WebGPU with device-resident tensors, gradient accumulation, KV cache operations, and Muon NS5.</p></div>
               <div class="glass-card rounded-xl p-4"><div class="flex items-center justify-between mb-2"><span class="font-mono font-bold text-white">ojas-kernels</span><span class="text-xs font-mono text-emerald-400"><!--count:crate.ojas-kernels-->18 passed<!--/count--></span></div><p class="text-xs text-slate-300">Hardware-agnostic WGSL sources, launch-grid geometry, and the parity harness.</p></div>
               <div class="glass-card rounded-xl p-4"><div class="flex items-center justify-between mb-2"><span class="font-mono font-bold text-white">ojas-autograd</span><span class="text-xs font-mono text-emerald-400"><!--count:crate.ojas-autograd-->228 passed, 1 ignored<!--/count--></span></div><p class="text-xs text-slate-300">Reverse-mode tape with device residency, checked against f64 central-difference gradcheck.</p></div>
@@ -1428,7 +1428,7 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
               <div class="rounded-2xl border border-emerald-500/20 bg-emerald-500/5 p-5">
                 <h3 class="text-white font-semibold mb-3">Works and is tested</h3>
                 <ul class="space-y-2 text-xs text-slate-300 leading-relaxed">
-                  <li class="flex gap-2"><span class="ok shrink-0" aria-hidden="true">✓</span><span class="min-w-0">The Backend ops per backend are tabulated in docs/op-coverage.md (CPU overrides <!--cap:backend.cpu.implemented-->135<!--/cap--> of <!--cap:backend.total-->149<!--/cap--> methods, Metal <!--cap:backend.metal.implemented-->122<!--/cap-->, wgpu <!--cap:backend.wgpu.implemented-->114<!--/cap-->), with parity tests against the CPU and one shared shape contract.</span></li>
+                  <li class="flex gap-2"><span class="ok shrink-0" aria-hidden="true">✓</span><span class="min-w-0">The Backend ops per backend are tabulated in docs/op-coverage.md (CPU overrides <!--cap:backend.cpu.implemented-->161<!--/cap--> of <!--cap:backend.total-->175<!--/cap--> methods, Metal <!--cap:backend.metal.implemented-->143<!--/cap-->, wgpu <!--cap:backend.wgpu.implemented-->136<!--/cap-->), with parity tests against the CPU and one shared shape contract.</span></li>
                   <li class="flex gap-2"><span class="ok shrink-0" aria-hidden="true">✓</span><span class="min-w-0">Multi-head attention on <span class="font-mono">Tape</span> through <span class="font-mono">permute</span>, gradchecked against an f64 forward.</span></li>
                   <li class="flex gap-2"><span class="ok shrink-0" aria-hidden="true">✓</span><span class="min-w-0">The nanolab GPT in <span class="font-mono">ojas-model</span>: spec, init, the block on the tape and eagerly, a <span class="font-mono">Trainer</span> with Muon and AdamW, and checkpoint save and resume.</span></li>
                   <li class="flex gap-2"><span class="ok shrink-0" aria-hidden="true">✓</span><span class="min-w-0">The Go API on real weights: <span class="font-mono">LoadModel</span>, <span class="font-mono">OpenTrainer</span>, <span class="font-mono">TrainStep</span>, <span class="font-mono">SaveCheckpoint</span>, <span class="font-mono">Resume</span>, tokenizer and <span class="font-mono">GenerateIDs</span>, tested against a checked-in 40 KB fixture.</span></li>
@@ -1442,7 +1442,7 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
                 <h3 class="text-white font-semibold mb-3">Not built, or not yet measured</h3>
                 <ul class="space-y-2 text-xs text-slate-300 leading-relaxed">
                   <li class="flex gap-2"><span class="text-amber-400 shrink-0" aria-hidden="true">–</span><span class="min-w-0">A recorded full 124M nanolab training run. CI trains the tiny spec; <span class="font-mono">docs/status.md</span> records no larger run.</span></li>
-                  <li class="flex gap-2"><span class="text-amber-400 shrink-0" aria-hidden="true">–</span><span class="min-w-0">bf16 accumulation on CPU and wgpu, ReLU backward on Metal, GELU and ReLU on wgpu, and ReLU². CPU and wgpu accumulate in f32 (bf16 is an optional autocast region and <span class="font-mono">Bf16</span> operands; Metal has opt-in true bf16 accumulation). SiLU and sigmoid run forward and backward on CPU and Metal; erf-GELU and tanh-GELU run forward and backward on CPU and Metal; ReLU runs forward on both and backward on CPU only.</span></li>
+                  <li class="flex gap-2"><span class="text-amber-400 shrink-0" aria-hidden="true">–</span><span class="min-w-0">bf16 accumulation on CPU and wgpu, and ReLU². CPU and wgpu accumulate in f32 (bf16 is an optional autocast region and <span class="font-mono">Bf16</span> operands; Metal has opt-in true bf16 accumulation). SiLU and sigmoid run forward and backward on CPU and Metal; erf-GELU and tanh-GELU run forward and backward on CPU and Metal; <!--cap:backend.metal.relu_backward_status-->ReLU runs forward and backward on CPU and Metal<!--/cap-->.</span></li>
                   <li class="flex gap-2"><span class="text-amber-400 shrink-0" aria-hidden="true">–</span><span class="min-w-0">Running on AMD hardware. HIP is a copy probe, not a backend. Nothing has been run on Windows: CI has no Windows job (a compile check is planned), the only local check is an x86_64 Windows cargo check and clippy of ojas-device alone, and gusset refuses it.</span></li>
                   <li class="flex gap-2"><span class="text-amber-400 shrink-0" aria-hidden="true">–</span><span class="min-w-0">Qwen3.5 on wgpu. The Tape trains it on the CPU and on Metal (<span class="font-mono">TapeStepProvider</span>); wgpu refuses the GDN, conv1d and gated-norm ops (trait defaults).</span></li>
                 </ul>
@@ -1482,9 +1482,9 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
     <nav class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 mb-10" aria-label="Related projects">
       <h2 class="text-[11px] font-mono uppercase tracking-widest text-muted mb-3">Related projects</h2>
       <ul class="grid grid-cols-1 sm:grid-cols-3 gap-3">
-        <li><a href="https://tessl.vbcr.dev/" class="block h-full p-4 rounded-xl border border-white/10 bg-white/[0.03] hover:bg-white/[0.06] transition"><span class="block font-mono font-bold text-white text-sm mb-1">tessl &nearr;</span><span class="text-slate-400">The Metal 4 kernels the ojas-metal backend is built on.</span></a></li>
-        <li><a href="https://gusset.vbcr.dev/" class="block h-full p-4 rounded-xl border border-white/10 bg-white/[0.03] hover:bg-white/[0.06] transition"><span class="block font-mono font-bold text-white text-sm mb-1">Gusset &nearr;</span><span class="text-slate-400">The Go&ndash;Rust runtime contract behind the in-process Go API.</span></a></li>
-        <li><a href="https://lappi.vbcr.dev/" class="block h-full p-4 rounded-xl border border-white/10 bg-white/[0.03] hover:bg-white/[0.06] transition"><span class="block font-mono font-bold text-white text-sm mb-1">Lappi &nearr;</span><span class="text-slate-400">The typed decision model.</span></a></li>
+        <li><a href="https://tessl.vbcr.dev/" class="block h-full p-4 rounded-xl bg-white/[0.03] hover:bg-white/[0.06] transition"><span class="block font-mono font-bold text-white text-sm mb-1">tessl &nearr;</span><span class="text-slate-400">The Metal 4 kernels the ojas-metal backend is built on.</span></a></li>
+        <li><a href="https://gusset.vbcr.dev/" class="block h-full p-4 rounded-xl bg-white/[0.03] hover:bg-white/[0.06] transition"><span class="block font-mono font-bold text-white text-sm mb-1">Gusset &nearr;</span><span class="text-slate-400">The Go&ndash;Rust runtime contract behind the in-process Go API.</span></a></li>
+        <li><a href="https://lappi.vbcr.dev/" class="block h-full p-4 rounded-xl bg-white/[0.03] hover:bg-white/[0.06] transition"><span class="block font-mono font-bold text-white text-sm mb-1">Lappi &nearr;</span><span class="text-slate-400">The typed decision model.</span></a></li>
       </ul>
     </nav>
     <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-6">
@@ -1500,7 +1500,7 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
         <a href="https://bharath.vbcr.dev/" class="hover:text-white transition">Portfolio</a>
         <a href="https://bharath.vbcr.dev/apps" class="hover:text-white transition">All projects</a>
       </div>
-      <div class="text-muted font-mono text-[11px]">Designed by <a href="https://bharath.vbcr.dev/" class="hover:text-white transition">Bharath Chandra Vaddaram</a></div>
+      <div class="text-muted font-mono text-[11px]">Designed by <a href="https://bharath.vbcr.dev/" class="ojas-inline-link hover:text-white transition">Bharath Chandra Vaddaram</a></div>
     </div>
   </footer>
   <div id="cmdModal" class="fixed inset-0 z-[80] hidden" role="dialog" aria-modal="true" aria-labelledby="cmdLabel">
@@ -1523,6 +1523,7 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
   <div id="toast" class="fixed bottom-6 right-6 z-[90] px-4 py-2.5 rounded-xl bg-brand-600 text-white font-mono text-xs shadow-glow-red flex items-center gap-2 transition-all duration-300 translate-y-20 opacity-0 pointer-events-none" role="status">
     <span id="toastMsg">Copied to clipboard</span>
   </div>
+  <script src="assets/overflow-a11y.js"></script>
   <script src="assets/ojas.js"></script>
 <script>
 const MIB = 1048576;
@@ -1836,8 +1837,8 @@ const MIB = 1048576;
       const cells = [];
       for (let i = 0; i < STORAGE_ELEMS; i++) {
         const inView = i >= off && i < off + len;
-        const cls = inView ? (ok ? 'bg-brand-500/70 border-brand-400' : 'bg-brand-900/60 border-brand-500/60') : 'bg-white/5 border-white/10';
-        cells.push(`<div class="view-cell h-7 rounded border ${cls} flex items-center justify-center text-[9px] font-mono text-slate-300">${i}</div>`);
+        const cls = inView ? (ok ? 'bg-brand-500/70 border-brand-400 text-white' : 'bg-brand-900/60 border-brand-500/60 text-slate-300') : 'bg-white/5 border-white/10 text-slate-300';
+        cells.push(`<div class="view-cell h-7 rounded border ${cls} flex items-center justify-center text-[9px] font-mono">${i}</div>`);
       }
       $('vGrid').innerHTML = cells.join('');
       const call = `<span class="dim">let v = t.narrow(${byteOffset}, &[${len}], &[1])?;</span>\n`;
@@ -1975,7 +1976,7 @@ func main() {
     text, _ := ojas.Detokenize(ctx, id, out)
     fmt.Println(text)
 }`,
-      rust: `use ojas_autograd::Tape;
+      rust: /*snippet:landing_rust*/`use ojas_autograd::{Grad, Tape};
 use ojas_core::{Budget, OjasError, Tensor};
 use ojas_cpu::CpuBackend;
 
@@ -1994,9 +1995,13 @@ fn main() -> Result<(), OjasError> {
     let w = tape.leaf(w)?;
     let y = tape.linear(x, w)?;
     let y = tape.silu(y)?;
-    tape.backward(y)?; // seeds y with ones
+    let flat = tape.reshape(y, &[2 * 32 * 64])?;
+    let loss = tape.reduce_mean(flat, 0)?;
+    tape.backward(loss)?;
 
-    let dw = tape.grad(w).expect("w has a gradient");
+    let Grad::Present(dw) = tape.grad(w)? else {
+        panic!("w has a gradient");
+    };
     println!("dW shape {:?}", dw.shape());
 
     // 16 KiB of input against a 1 KiB budget is refused, not clamped.
@@ -2004,7 +2009,7 @@ fn main() -> Result<(), OjasError> {
     let err = Tensor::from_f32(&input, &[2, 32, 64], &small).unwrap_err();
     println!("{err}");
     Ok(())
-}`,
+}`/*/snippet*/,
       capi: `/* Hosts use the Go package (LoadModel, NewModel, OpenTrainer, TrainStep,
    SaveCheckpoint, Resume, GenerateIDs, Free, Close).
    There is no ojas.h. libgusset.a, built from ojas-gusset-engine,
@@ -2013,7 +2018,7 @@ fn main() -> Result<(), OjasError> {
    catch_unwind on a gusset worker catches panics, not aborts. */`,
     };
     const codeOutputs = {
-      rust: 'dW shape [64, 64]\ncapacity exceeded: requested 16384 bytes, cap 1024, live 0',
+      rust: 'dW shape [64, 64]\ncapacity exceeded: requested 16384 bytes, cap 1024 bytes, live 0 bytes (hint: lower batch size or raise the budget cap)',
     };
     let activeLang = 'rust';
     function showSnippet(lang) {
