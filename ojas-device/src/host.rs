@@ -11,7 +11,9 @@ use std::path::Path;
 /// A measured quantity, or a probe that did not produce a number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemoryReport {
+    /// `Known` variant (known).
     Known(u64),
+    /// `Unknown` variant (unknown).
     Unknown,
 }
 
@@ -43,6 +45,7 @@ pub struct HostMemory {
 }
 
 impl HostMemory {
+    /// Executes or returns all unknown.
     pub fn all_unknown() -> Self {
         Self {
             total_bytes: MemoryReport::Unknown,

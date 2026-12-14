@@ -5,7 +5,7 @@
 //! in this crate (`Qwen35Step`, its gradient bank and host AdamW) was retired
 //! with decision D5: ojas owns Metal training, through the Tape. A caller that
 //! ran `Qwen35Step` builds the tower with
-//! [`Qwen35TextConfig::tape_spec`] and steps it through
+//! `Qwen35TextConfig::tape_spec` and steps it through
 //! `ojas_model::qwen35::TapeStepProvider` (the `StepProvider` contract of
 //! `ojas-core`, re-exported by `ojas-train`). tessl stays underneath as the
 //! Metal extension: its training kernels and per-op launchers are what
@@ -22,6 +22,8 @@
 //!   from the caller's rules, with no built-in exclusions;
 //! - [`state`]: the masters and AdamW-moment directory format on disk through
 //!   ojas-io (shard planner, streaming writer, checked reader).
+
+#![deny(missing_docs)]
 
 pub mod config;
 pub mod error;

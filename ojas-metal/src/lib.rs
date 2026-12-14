@@ -20,6 +20,7 @@
 //! autograd `Tape`; there is no separate Metal training step.
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 // Without a device thread nothing reads the command protocol.
 #![cfg_attr(not(all(target_os = "macos", feature = "metal")), allow(dead_code))]
 

@@ -447,11 +447,33 @@
 <tr><td><code>cross_entropy_mean_forward</code></td><td><code>BackendModule</code></td><td>Implemented</td><td>Partial: device-produced ids (<code>Ids::Below</code>) with an ignore index below their bound are <code>Unsupported</code> (<code>ojas-metal/src/backend.rs:1186-1193</code>, via <code>ce</code>, <code>:4724</code>)</td><td>Partial: a U32 tensor not created by <code>WgpuBackend::upload</code> is <code>Unsupported</code> (<code>ojas-wgpu/src/backend.rs:744</code>, via <code>ce_targets</code>, <code>:1791</code>)</td></tr>
 <tr><td><code>cross_entropy_mean_backward</code></td><td><code>BackendModule</code></td><td>Implemented</td><td>Partial: device-produced ids (<code>Ids::Below</code>) with an ignore index below their bound are <code>Unsupported</code> (<code>ojas-metal/src/backend.rs:1186-1193</code>, via <code>ce</code>, <code>:4724</code>)</td><td>Partial: a U32 tensor not created by <code>WgpuBackend::upload</code> is <code>Unsupported</code> (<code>ojas-wgpu/src/backend.rs:744</code>, via <code>ce_targets</code>, <code>:1791</code>)</td></tr>
 <tr><td><code>adamw_step</code></td><td><code>BackendModule</code></td><td>Implemented</td><td>Implemented</td><td>Implemented</td></tr>
+<tr><td><code>adamw_step_batch</code></td><td><code>BackendModule</code></td><td>Implemented</td><td>Implemented</td><td>Implemented</td></tr>
+<tr><td><code>capabilities</code></td><td><code>BackendCore</code></td><td>Implemented</td><td>Implemented</td><td>Implemented</td></tr>
 <tr><td><code>muon_ns5_step</code></td><td><code>BackendModule</code></td><td>Implemented</td><td>Implemented</td><td>Implemented</td></tr>
 <tr><td><code>linear_cross_entropy_mean</code></td><td><code>BackendModule</code></td><td>Implemented</td><td>Partial: device-produced ids (<code>Ids::Below</code>) with an ignore index below their bound are <code>Unsupported</code> (<code>ojas-metal/src/backend.rs:1186-1193</code>, via <code>:4764</code>)</td><td>Partial: a U32 tensor not created by <code>WgpuBackend::upload</code> is <code>Unsupported</code> (<code>ojas-wgpu/src/backend.rs:744</code>, via <code>:3647</code>)</td></tr>
 <tr><td><code>cached_attention_forward</code></td><td><code>BackendModule</code></td><td>Implemented</td><td>Implemented</td><td>Implemented</td></tr>
 <tr><td><code>kv_cache_write</code></td><td><code>BackendModule</code></td><td>Implemented</td><td>Implemented</td><td>Implemented</td></tr>
 <tr><td><code>dequant_affine_bf16</code></td><td><code>BackendModule</code></td><td>Implemented</td><td>Partial: an operand window at a non-zero byte offset is <code>Unsupported</code> (<code>ojas-metal/src/backend.rs:4920</code>)</td><td>Default: refuses</td></tr>
+<tr><td><code>sub_forward</code></td><td><code>BackendFloat</code></td><td>Implemented</td><td>Implemented</td><td>Implemented</td></tr>
+<tr><td><code>sub_backward</code></td><td><code>BackendFloat</code></td><td>Implemented</td><td>Implemented</td><td>Implemented</td></tr>
+<tr><td><code>div_forward</code></td><td><code>BackendFloat</code></td><td>Implemented</td><td>Implemented</td><td>Implemented</td></tr>
+<tr><td><code>div_backward</code></td><td><code>BackendFloat</code></td><td>Implemented</td><td>Implemented</td><td>Implemented</td></tr>
+<tr><td><code>pow_forward</code></td><td><code>BackendFloat</code></td><td>Implemented</td><td>Implemented</td><td>Implemented</td></tr>
+<tr><td><code>pow_backward</code></td><td><code>BackendFloat</code></td><td>Implemented</td><td>Implemented</td><td>Implemented</td></tr>
+<tr><td><code>sqrt_forward</code></td><td><code>BackendFloat</code></td><td>Implemented</td><td>Implemented</td><td>Implemented</td></tr>
+<tr><td><code>sqrt_backward</code></td><td><code>BackendFloat</code></td><td>Implemented</td><td>Implemented</td><td>Implemented</td></tr>
+<tr><td><code>exp_forward</code></td><td><code>BackendFloat</code></td><td>Implemented</td><td>Implemented</td><td>Implemented</td></tr>
+<tr><td><code>exp_backward</code></td><td><code>BackendFloat</code></td><td>Implemented</td><td>Implemented</td><td>Implemented</td></tr>
+<tr><td><code>log_forward</code></td><td><code>BackendFloat</code></td><td>Implemented</td><td>Implemented</td><td>Implemented</td></tr>
+<tr><td><code>log_backward</code></td><td><code>BackendFloat</code></td><td>Implemented</td><td>Implemented</td><td>Implemented</td></tr>
+<tr><td><code>dropout_forward</code></td><td><code>BackendFloat</code></td><td>Implemented</td><td>Implemented</td><td>Implemented</td></tr>
+<tr><td><code>dropout_backward</code></td><td><code>BackendFloat</code></td><td>Implemented</td><td>Implemented</td><td>Implemented</td></tr>
+<tr><td><code>mse_loss_forward</code></td><td><code>BackendModule</code></td><td>Implemented</td><td>Implemented</td><td>Implemented</td></tr>
+<tr><td><code>mse_loss_backward</code></td><td><code>BackendModule</code></td><td>Implemented</td><td>Implemented</td><td>Implemented</td></tr>
+<tr><td><code>l1_loss_forward</code></td><td><code>BackendModule</code></td><td>Implemented</td><td>Implemented</td><td>Implemented</td></tr>
+<tr><td><code>l1_loss_backward</code></td><td><code>BackendModule</code></td><td>Implemented</td><td>Implemented</td><td>Implemented</td></tr>
+<tr><td><code>huber_loss_forward</code></td><td><code>BackendModule</code></td><td>Implemented</td><td>Implemented</td><td>Implemented</td></tr>
+<tr><td><code>huber_loss_backward</code></td><td><code>BackendModule</code></td><td>Implemented</td><td>Implemented</td><td>Implemented</td></tr>
 </tbody></table></div>
 <h2 id="model-coverage-by-backend">Model coverage by backend <a class="anchor" href="#model-coverage-by-backend" aria-label="Link to this section">#</a></h2>
 <p>A cell says &#34;yes&#34; only where a test in the repository constructs that backend and runs that model (read at bfc24e5; none of those tests was re-run for this table).</p>

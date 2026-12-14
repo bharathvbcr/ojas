@@ -89,7 +89,9 @@ const SCALE_FLOOR: f32 = 1e-7;
 /// Code width of an affine quantisation. Only 4 and 8 bits have goldens, so only they exist.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AffineBits {
+    /// `Q4` variant (q4).
     Q4,
+    /// `Q8` variant (q8).
     Q8,
 }
 
@@ -164,10 +166,12 @@ impl AffineSpec {
         }
     }
 
+    /// Executes or returns bits.
     pub fn bits(&self) -> AffineBits {
         self.bits
     }
 
+    /// Executes or returns group size.
     pub fn group_size(&self) -> usize {
         self.group_size
     }
@@ -298,14 +302,17 @@ impl AffineQuantized {
         })
     }
 
+    /// Executes or returns spec.
     pub fn spec(&self) -> AffineSpec {
         self.spec
     }
 
+    /// Executes or returns rows.
     pub fn rows(&self) -> usize {
         self.rows
     }
 
+    /// Executes or returns cols.
     pub fn cols(&self) -> usize {
         self.cols
     }
@@ -412,6 +419,7 @@ impl PlacedAffine {
         self.backend
     }
 
+    /// Executes or returns spec.
     pub fn spec(&self) -> AffineSpec {
         self.spec
     }
