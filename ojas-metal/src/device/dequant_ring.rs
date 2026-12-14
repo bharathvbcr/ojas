@@ -3,9 +3,10 @@
 //! dequant: a scan, and each failure after the word was taken.
 //!
 //! These tests drive the device thread's own `Worker`, so they read the ring's state directly. The
-//! invariant behind every one of them ([`assert_ring_whole`]): each of the 64 words is either free
-//! or held by exactly one pending entry, never both and never neither, and every free word reads
-//! zero. The error paths that cannot be reached from outside are armed with `Cmd::FailNextDequant`.
+//! invariant behind every one of them ([`assert_ring_whole`]): each of the `DEQUANT_FAULT_WORDS`
+//! words is either free or held by exactly one pending entry, never both and never neither, and
+//! every free word reads zero. The error paths that cannot be reached from outside are armed with
+//! `Cmd::FailNextDequant`.
 
 use super::*;
 use ojas_core::{AffineBits, Tensor};
@@ -162,12 +163,20 @@ fn ring_exhaustion_is_a_named_wait_and_a_sync_frees_every_word() {
     for i in 0..DEQUANT_FAULT_WORDS {
         dequant(&mut w, &t).unwrap_or_else(|e| panic!("dequant {i}: {e:?}"));
     }
-    assert_eq!(fault_ring_waits(&w), before, "64 dequants fit the ring");
+    assert_eq!(
+        fault_ring_waits(&w),
+        before,
+        "{DEQUANT_FAULT_WORDS} dequants fit the ring"
+    );
     assert_eq!((free(&w), held(&w).len()), (0, DEQUANT_FAULT_WORDS));
     assert_ring_whole(&w, "full");
 
     let last = dequant(&mut w, &t).unwrap();
-    assert_eq!(fault_ring_waits(&w), before + 1, "the 65th forces one wait");
+    assert_eq!(
+        fault_ring_waits(&w),
+        before + 1,
+        "the next dequant after {DEQUANT_FAULT_WORDS} forces one wait"
+    );
     assert_eq!((free(&w), held(&w).len()), (DEQUANT_FAULT_WORDS - 1, 1));
     assert_ring_whole(&w, "after the forced settle");
     sync(&mut w).unwrap();
@@ -208,7 +217,7 @@ fn a_word_comes_back_when_the_status_entry_fails() {
     assert!(format!("{err:?}").contains("injected"), "{err:?}");
     assert_eq!((free(&w), held(&w).len()), (DEQUANT_FAULT_WORDS, 0));
     assert_ring_whole(&w, "after a failed status entry");
-    // And the ring serves a full 64 afterwards.
+    // And the ring serves a full ring afterwards.
     for _ in 0..DEQUANT_FAULT_WORDS {
         dequant(&mut w, &t).unwrap();
     }
@@ -240,7 +249,7 @@ fn a_raised_word_is_reported_zeroed_and_freed() {
     assert_reports_once(&mut w, "one bad dequant of three");
     assert_eq!(free(&w), DEQUANT_FAULT_WORDS);
     assert_ring_whole(&w, "after the report");
-    // The raised word was zeroed on the way back: every later dequant of 64 reports nothing.
+    // The raised word was zeroed on the way back: every later dequant of a full ring reports nothing.
     for _ in 0..DEQUANT_FAULT_WORDS {
         dequant(&mut w, &ok).unwrap();
     }
@@ -257,8 +266,12 @@ fn the_dequant_that_forces_the_settle_can_itself_fault() {
     }
     dequant(&mut w, &bad).unwrap();
     assert_eq!(fault_ring_waits(&w), 1);
-    assert_eq!(held(&w).len(), 1, "the settle drained the 64, not the 65th");
-    assert_reports_once(&mut w, "the 65th of 65");
+    assert_eq!(
+        held(&w).len(),
+        1,
+        "the settle drained the full ring, not the next dequant"
+    );
+    assert_reports_once(&mut w, "the dequant that forced the settle");
 }
 
 #[test]
@@ -272,7 +285,7 @@ fn a_failed_dequant_on_a_full_ring_neither_leaks_nor_hides_an_earlier_fault() {
     }
     arm(&mut w, DequantFail::Dispatch);
     dequant(&mut w, &ok).expect_err("the dispatch was armed to fail");
-    // Its forced settle drained the 64 first: the fault is held, the ring is whole and empty.
+    // Its forced settle drained the full ring first: the fault is held, the ring is whole and empty.
     assert_eq!((free(&w), held(&w).len()), (DEQUANT_FAULT_WORDS, 0));
     assert_ring_whole(&w, "after the failure");
     assert_reports_once(&mut w, "the earlier fault");
@@ -365,7 +378,7 @@ fn a_quarantined_word_is_recovered_by_the_ring_settle() {
         dequant(&mut w, &t).unwrap_or_else(|e| panic!("dequant {i}: {e:?}"));
     }
     assert_eq!(fault_ring_waits(&w), 0);
-    // 63 pending, one quarantined: the next dequant must settle and then find the word.
+    // All other words pending, one quarantined: the next dequant must settle and then find the word.
     dequant(&mut w, &t).expect("the ring is not lost");
     assert_ring_whole(&w, "after the settle");
 }

@@ -10,9 +10,9 @@
 //! (phases 2-4) before it touches a parameter; an error there leaves
 //! parameters, moments, step and cursor unchanged. Its optimizer phase
 //! (`muon_ns5_step`, `adamw_step`) and its finish (`sync`, then one
-//! `download`) mark the trainer poisoned on any error. So those four never
-//! poll: a cancel always lands in phases 2-4, and a cancelled step commits
-//! nothing. Every other op polls.
+//! `lend_host` or `download` fallback) mark the trainer poisoned on any error.
+//! So those five never poll: a cancel always lands in phases 2-4, and a
+//! cancelled step commits nothing. Every other op polls.
 //!
 //! The check is armed for one C-ABI call by [`CancelSlot::arm`] and disarmed
 //! when the returned [`Armed`] drops, so a later call never sees an earlier
@@ -165,9 +165,16 @@ impl<B: Backend> Gated<B> {
 }
 
 /// The ops that never poll: the trainer's optimizer phase (`adamw_step`,
-/// `muon_ns5_step`) and its finish (`sync`, then one `download`). See the
-/// module docs for why a cancel must never land after phase 4.
-const NEVER_POLL: [&str; 4] = ["download", "adamw_step", "muon_ns5_step", "sync"];
+/// `muon_ns5_step`) and its finish (`sync`, then one `lend_host` or `download`
+/// fallback). See the module docs for why a cancel must never land after
+/// phase 4.
+const NEVER_POLL: [&str; 5] = [
+    "download",
+    "lend_host",
+    "adamw_step",
+    "muon_ns5_step",
+    "sync",
+];
 
 impl<B: Backend> Gated<B> {
     /// Admission for one `op` method: a test fault, then the cancel poll
@@ -236,6 +243,13 @@ mod tests {
         // The commit ops still run once the call is cancelled.
         g.sync().unwrap();
         g.download(&x).unwrap();
+        struct NoopFold;
+        impl ojas_core::HostFold for NoopFold {
+            fn fold(&mut self, _: usize, _: ojas_core::HostSlice<'_>) -> Result<(), OjasError> {
+                Ok(())
+            }
+        }
+        ojas_core::lend(&g, &[&x], NoopFold).unwrap();
         let mut p = Tensor::from_f32(&[0.5], &[1], &budget).unwrap();
         let grad = Tensor::from_f32(&[0.1], &[1], &budget).unwrap();
         let mut m = Tensor::from_f32(&[0.0], &[1], &budget).unwrap();
@@ -422,7 +436,7 @@ mod tests {
     };
 
     /// The commit contract in the module docs: a cancel refuses every `op`
-    /// method but the four in `NEVER_POLL`, which are real `op` methods.
+    /// method but the five in `NEVER_POLL`, which are real `op` methods.
     #[test]
     fn only_the_commit_ops_skip_the_cancel_poll() {
         let slot = Arc::new(CancelSlot::default());
