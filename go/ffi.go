@@ -34,31 +34,41 @@ import (
 
 // Opcodes of ojas-capi (ojas-capi/src/engine.rs). Opcode 15 sets the
 // process memory ceiling (SetMemoryCeiling); 16 reads the host profile
-// (SystemProfile). Opcode 2 was the
-// payload-only Step; it is retired and not reused.
+// (SystemProfile). Opcode 2 (the payload-only Step) and opcode 5 (the
+// former test-only panic opcode) are retired and not reused.
 const (
-	opLoad          uint32 = 1
-	opGenerate      uint32 = 3
-	opFree          uint32 = 4
-	opPanic         uint32 = 5
-	opNew           uint32 = 6
-	opTrainOpen     uint32 = 7
-	opTrainStep     uint32 = 8
-	opSave          uint32 = 9
-	opResume        uint32 = 10
-	opTokenizer     uint32 = 11
-	opTokenize      uint32 = 12
-	opSample        uint32 = 13
-	opInspect       uint32 = 14
-	opSetCeiling    uint32 = 15
-	opSystemProfile uint32 = 16
-	genLogits       uint32 = 1
-	stepSampled     uint32 = 0
-	stepTokens      uint32 = 1
-	tokenizeText    uint32 = 1
-	tokenizeIDs     uint32 = 2
-	tokenizeLossy   uint32 = 3
-	tokenizePieceID uint32 = 4
+	opLoad                   uint32 = 1
+	opGenerate               uint32 = 3
+	opFree                   uint32 = 4
+	opNew                    uint32 = 6
+	opTrainOpen              uint32 = 7
+	opTrainStep              uint32 = 8
+	opSave                   uint32 = 9
+	opResume                 uint32 = 10
+	opTokenizer              uint32 = 11
+	opTokenize               uint32 = 12
+	opSample                 uint32 = 13
+	opInspect                uint32 = 14
+	opSetCeiling             uint32 = 15
+	opSystemProfile          uint32 = 16
+	opDecoderOpen            uint32 = 17
+	opDecoderStep            uint32 = 18
+	opDecoderLen             uint32 = 19
+	opDecoderTrunc           uint32 = 20
+	opDecoderReset           uint32 = 21
+	opDecoderClose           uint32 = 22
+	genLogits                uint32 = 1
+	stepSampled              uint32 = 0
+	stepTokens               uint32 = 1
+	decoderSample            uint32 = 0
+	decoderPrefill           uint32 = 1
+	tokenizeText             uint32 = 1
+	tokenizeIDs              uint32 = 2
+	tokenizeLossy            uint32 = 3
+	tokenizePieceID          uint32 = 4
+	tokenizeTextSpecial      uint32 = 5
+	tokenizeIDsSkipSpecial   uint32 = 6
+	tokenizeLossySkipSpecial uint32 = 7
 
 	deviceCPU         uint32 = 0
 	deviceCPUParallel uint32 = 1
@@ -137,8 +147,9 @@ const (
 	// tagAutocast is optional. 0 is off and is not sent; 1 is bf16.
 	tagAutocast uint32 = 35
 
-	tagVocabJSON uint32 = 40
-	tagMergesTXT uint32 = 41
+	tagVocabJSON     uint32 = 40
+	tagMergesTXT     uint32 = 41
+	tagTokenizerJSON uint32 = 42
 
 	tagTemperature uint32 = 50
 	tagTopK        uint32 = 51
@@ -146,6 +157,7 @@ const (
 	tagMaxNew      uint32 = 53
 	tagStop        uint32 = 54
 	tagPrompt      uint32 = 55
+	tagCapacity    uint32 = 56
 )
 
 // record writes one option record: count u32, then tag u32, len u32, value
@@ -224,9 +236,27 @@ var (
 	memoryGovernorTotal atomic.Int64
 	memoryGovernorLast  atomic.Int64
 
-	errHandleClosed = errors.New("ojas: handle is closed")
-	errCloseJoining = errors.New("ojas: close is still joining the worker pool")
+	errHandleClosed   = errors.New("ojas: handle is closed")
+	errCloseJoining   = errors.New("ojas: close is still joining the worker pool")
+	errHandlePoisoned = &wrappedError{
+		msg:  "ojas: handle is poisoned after a Rust panic; call ojas.Close(ctx) to reset and reopen",
+		base: gusset.ErrPoisoned,
+	}
+
+	// openHandleHook is overridden only by tests (for gusset.WithDiagnosticEngine).
+	// Production code always calls gusset.Open.
+	openHandleHook = gusset.Open
 )
+
+// wrappedError carries a clear human-readable message while matching base
+// with errors.Is.
+type wrappedError struct {
+	msg  string
+	base error
+}
+
+func (e *wrappedError) Error() string { return e.msg }
+func (e *wrappedError) Unwrap() error { return e.base }
 
 type closeFailure struct {
 	err error
@@ -464,7 +494,7 @@ func callEngine(ctx context.Context, opcode uint32, payload []byte) ([]byte, err
 	defer calls.leave()
 	refreshMemoryGovernor()
 	if poisoned.Load() {
-		return nil, gusset.ErrPoisoned
+		return nil, errHandlePoisoned
 	}
 	h, err := ensureHandle()
 	if err != nil {
@@ -477,9 +507,11 @@ func callEngine(ctx context.Context, opcode uint32, payload []byte) ([]byte, err
 	} else {
 		out, err = callBuffer(h, ctx, payload)
 	}
-	if errors.Is(err, gusset.ErrPanic) || errors.Is(err, gusset.ErrPoisoned) {
+	if errors.Is(err, gusset.ErrPanic) {
 		poisoned.Store(true)
-		engineReset()
+	} else if errors.Is(err, gusset.ErrPoisoned) {
+		poisoned.Store(true)
+		return out, errHandlePoisoned
 	}
 	return out, annotateEngineError(err)
 }
@@ -523,7 +555,7 @@ func ensureHandle() (*gusset.Handle, error) {
 		return nil, err
 	}
 	n := int(poolSize.Load())
-	h, err := gusset.Open(gusset.WithPoolSize(n), gusset.WithBufferBudget(bufferBudget.Load()))
+	h, err := openHandleHook(gusset.WithPoolSize(n), gusset.WithBufferBudget(bufferBudget.Load()))
 	if err != nil {
 		return nil, err
 	}
@@ -675,10 +707,102 @@ func inBandSentinel(msg string) error {
 	return nil
 }
 
-// engineMessage is the engine's own text: a gusset.Error's Msg, which is the
+const refusalHeaderPrefix = "ojas:REFUSAL["
+
+func validRefusalClass(v string) bool {
+	switch v {
+	case RefusalClassDeviceUnavailable, RefusalClassUnsupported:
+		return true
+	default:
+		return false
+	}
+}
+
+func validRefusalDevice(v string) bool {
+	switch v {
+	case RefusalDeviceMetal, RefusalDeviceWgpu, RefusalDeviceCUDA, RefusalDeviceCPU:
+		return true
+	default:
+		return false
+	}
+}
+
+func validRefusalReason(v string) bool {
+	switch v {
+	case RefusalReasonNotCompiled,
+		RefusalReasonNoDevice,
+		RefusalReasonUnsupportedDevice,
+		RefusalReasonUnsupportedOp,
+		RefusalReasonUnsupportedHeadDim,
+		RefusalReasonUnsupportedNumerics:
+		return true
+	default:
+		return false
+	}
+}
+
+// parseRefusalHeader parses a leading structured refusal header emitted by
+// ojas-capi: `ojas:REFUSAL[class=...,device=...,reason=...]: <detail>`.
+//
+// The header must begin at byte 0 and every field key and value must match
+// the strict allowlist; mid-message tokens or malformed headers return false
+// so user-controlled paths or strings cannot spoof a RefusalError.
+func parseRefusalHeader(msg string) (class, device, reason, detail string, ok bool) {
+	if !strings.HasPrefix(msg, refusalHeaderPrefix) {
+		return "", "", "", "", false
+	}
+	rest := msg[len(refusalHeaderPrefix):]
+	end := strings.Index(rest, "]: ")
+	if end <= 0 {
+		return "", "", "", "", false
+	}
+	meta := rest[:end]
+	detail = rest[end+len("]: "):]
+
+	var hasClass, hasDevice, hasReason bool
+	for _, part := range strings.Split(meta, ",") {
+		key, val, found := strings.Cut(part, "=")
+		if !found || key == "" || val == "" {
+			return "", "", "", "", false
+		}
+		switch key {
+		case "class":
+			if hasClass || !validRefusalClass(val) {
+				return "", "", "", "", false
+			}
+			class = val
+			hasClass = true
+		case "device":
+			if hasDevice || !validRefusalDevice(val) {
+				return "", "", "", "", false
+			}
+			device = val
+			hasDevice = true
+		case "reason":
+			if hasReason || !validRefusalReason(val) {
+				return "", "", "", "", false
+			}
+			reason = val
+			hasReason = true
+		default:
+			return "", "", "", "", false
+		}
+	}
+	if !hasClass || !hasReason {
+		return "", "", "", "", false
+	}
+	return class, device, reason, detail, true
+}
+
+// engineMessage is the engine's own text: for a structured *RefusalError it
+// returns the stripped Detail; otherwise a gusset.Error's Msg, which is the
 // string the Rust handler returned, or the text of an error made from
 // ojas_take_last_error. gusset's Error() adds a "gusset error [n]:" head.
 func engineMessage(err error) string {
+	var re *RefusalError
+	if errors.As(err, &re) {
+		return re.Detail
+	}
 	var ge *gusset.Error
 	if errors.As(err, &ge) {
 		return ge.Msg
@@ -686,16 +810,27 @@ func engineMessage(err error) string {
 	return err.Error()
 }
 
-// annotateEngineError maps an in-band ojas:E_* prefix onto a sentinel.
-// The original error stays in the chain, so its text and errors.Is targets
-// are still visible. A message with no prefix is returned unchanged.
+// annotateEngineError maps a leading in-band ojas:E_* prefix onto a sentinel
+// or a leading ojas:REFUSAL[...]: header onto a *RefusalError. The original
+// error stays in the chain, so its text and errors.Is / errors.As targets
+// are still visible. A message with no valid leading header is returned
+// unchanged.
 func annotateEngineError(err error) error {
 	if err == nil {
 		return nil
 	}
-	sentinel := inBandSentinel(engineMessage(err))
-	if sentinel == nil {
-		return err
+	msg := engineMessage(err)
+	if sentinel := inBandSentinel(msg); sentinel != nil {
+		return fmt.Errorf("%w: %w", sentinel, err)
 	}
-	return fmt.Errorf("%w: %w", sentinel, err)
+	if class, device, reason, detail, ok := parseRefusalHeader(msg); ok {
+		return &RefusalError{
+			Class:  class,
+			Device: device,
+			Reason: reason,
+			Detail: detail,
+			Err:    err,
+		}
+	}
+	return err
 }

@@ -68,7 +68,7 @@
 
 #![deny(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
-#![warn(missing_docs)]
+#![deny(missing_docs)]
 
 #[cfg(all(feature = "accelerate", not(target_os = "macos")))]
 compile_error!(
@@ -178,7 +178,7 @@ pub enum SimdError {
         len: usize,
     },
     /// [`ReservedF32::into_vec`] (and `NegAbsExp::into_vec` on macOS): not
-    /// every chunk has been stored. [`with_nanolab_token_bands`] on aarch64:
+    /// every chunk has been stored. `with_nanolab_token_bands` on aarch64:
     /// `body` published a batch but the worker band had not stored its
     /// tokens (`done` of 2 bands, `expected` 2); nothing was committed.
     Incomplete {
@@ -190,7 +190,7 @@ pub enum SimdError {
     /// [`store_neg_abs_signs`]: a lane was NaN or an infinity.
     /// `signs` was not published. Lanes before that chunk may hold `-|x|`.
     NonFinite,
-    /// [`gather_embedding_rows`]: the row width is not a positive multiple
+    /// `gather_embedding_rows`: the row width is not a positive multiple
     /// of the kernel's 64-float block.
     RowWidth {
         /// The row width that was asked for.
@@ -651,6 +651,86 @@ pub fn ssyrk_tile_with(
 
 pub use arch::{Bf16GemmTileSet, Bf16SyrkTileSet, SgemmTileSet, SsyrkTileSet};
 
+#[allow(clippy::too_many_arguments)]
+fn with_gemm_tiles_inner<B, T, R, E>(
+    backend: B,
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[f32],
+    a_rs: usize,
+    a_cs: usize,
+    b: &[f32],
+    b_rs: usize,
+    b_cs: usize,
+    c: &mut [f32],
+    c_rs: usize,
+    accumulate: bool,
+    tm: usize,
+    tn: usize,
+    wrap: impl FnOnce(std::sync::Arc<arch::GemmTileInner<B>>) -> T,
+    body: impl FnOnce(T) -> Result<R, E>,
+) -> Result<Result<R, E>, SimdError>
+where
+    B: arch::TileBackend,
+{
+    let p = layout::Problem::validate(m, n, k, a, a_rs, a_cs, b, b_rs, b_cs, c, c_rs, accumulate)?;
+    if tm == 0 || tn == 0 {
+        return Err(SimdError::ZeroTileSize);
+    }
+    backend.check_available()?;
+    let gate = std::sync::Arc::new(arch::ScopeGate::new());
+    let _guard = arch::ScopeGuard(std::sync::Arc::clone(&gate));
+    let tiles = wrap(arch::GemmTileInner::new(backend, p, a, b, c, tm, tn, gate));
+    let outcome = body(tiles);
+    drop(_guard);
+    Ok(outcome)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn with_syrk_tiles_inner<B, T, R, E>(
+    backend: B,
+    n: usize,
+    k: usize,
+    a: &[f32],
+    a_rs: usize,
+    a_cs: usize,
+    c: &mut [f32],
+    c_rs: usize,
+    t_dim: usize,
+    wrap: impl FnOnce(std::sync::Arc<arch::SyrkTileInner<B>>) -> T,
+    body: impl FnOnce(T) -> Result<R, E>,
+) -> Result<Result<R, E>, SimdError>
+where
+    B: arch::TileBackend,
+{
+    let p = layout::Problem::validate(n, n, k, a, a_rs, a_cs, a, a_cs, a_rs, c, c_rs, false)?;
+    if t_dim == 0 {
+        return Err(SimdError::ZeroTileSize);
+    }
+    backend.check_available()?;
+    let gate = std::sync::Arc::new(arch::ScopeGate::new());
+    let guard = arch::ScopeGuard(std::sync::Arc::clone(&gate));
+    let inner = arch::SyrkTileInner::new(backend, p, a, c, t_dim, gate);
+    let expected = inner.count();
+    let tracker = std::sync::Arc::clone(&inner);
+    let outcome = body(wrap(inner));
+    drop(guard);
+    match outcome {
+        Ok(val) => {
+            let done = tracker.completed();
+            if done < expected {
+                return Err(SimdError::Incomplete { done, expected });
+            }
+            if n > 1 && k > 0 {
+                mirror_upper_to_lower(c, n, p.c_rs);
+            }
+            Ok(Ok(val))
+        }
+        Err(err) => Ok(Err(err)),
+    }
+}
+
 /// Run `body` with a `'static` [`SgemmTileSet`] of disjoint `tm × tn` output
 /// tiles over `C[m×n] (+)= A[m×k] · B[k×n]` on [`Backend::detect`].
 ///
@@ -728,19 +808,25 @@ pub fn with_sgemm_tiles_with<R, E>(
     tn: usize,
     body: impl FnOnce(SgemmTileSet) -> Result<R, E>,
 ) -> Result<Result<R, E>, SimdError> {
-    let p = layout::Problem::validate(m, n, k, a, a_rs, a_cs, b, b_rs, b_cs, c, c_rs, accumulate)?;
-    if tm == 0 || tn == 0 {
-        return Err(SimdError::ZeroTileSize);
-    }
-    if !backend.is_available() {
-        return Err(SimdError::BackendUnavailable { backend });
-    }
-    let gate = std::sync::Arc::new(arch::ScopeGate::new());
-    let _guard = arch::ScopeGuard(std::sync::Arc::clone(&gate));
-    let tiles = SgemmTileSet::new(backend, p, a, b, c, tm, tn, gate);
-    let outcome = body(tiles);
-    drop(_guard);
-    Ok(outcome)
+    with_gemm_tiles_inner(
+        backend,
+        m,
+        n,
+        k,
+        a,
+        a_rs,
+        a_cs,
+        b,
+        b_rs,
+        b_cs,
+        c,
+        c_rs,
+        accumulate,
+        tm,
+        tn,
+        SgemmTileSet::from_inner,
+        body,
+    )
 }
 
 /// Run `body` with a `'static` [`SsyrkTileSet`] of disjoint upper-triangle
@@ -789,33 +875,19 @@ pub fn with_ssyrk_tiles_with<R, E>(
     t_dim: usize,
     body: impl FnOnce(SsyrkTileSet) -> Result<R, E>,
 ) -> Result<Result<R, E>, SimdError> {
-    let p = layout::Problem::validate(n, n, k, a, a_rs, a_cs, a, a_cs, a_rs, c, c_rs, false)?;
-    if t_dim == 0 {
-        return Err(SimdError::ZeroTileSize);
-    }
-    if !backend.is_available() {
-        return Err(SimdError::BackendUnavailable { backend });
-    }
-    let gate = std::sync::Arc::new(arch::ScopeGate::new());
-    let guard = arch::ScopeGuard(std::sync::Arc::clone(&gate));
-    let tiles = SsyrkTileSet::new(backend, p, a, c, t_dim, gate);
-    let expected = tiles.count();
-    let tracker = tiles.clone();
-    let outcome = body(tiles);
-    drop(guard);
-    match outcome {
-        Ok(val) => {
-            let done = tracker.completed();
-            if done < expected {
-                return Err(SimdError::Incomplete { done, expected });
-            }
-            if n > 1 && k > 0 {
-                mirror_upper_to_lower(c, n, p.c_rs);
-            }
-            Ok(Ok(val))
-        }
-        Err(err) => Ok(Err(err)),
-    }
+    with_syrk_tiles_inner(
+        backend,
+        n,
+        k,
+        a,
+        a_rs,
+        a_cs,
+        c,
+        c_rs,
+        t_dim,
+        SsyrkTileSet::from_inner,
+        body,
+    )
 }
 
 /// `f32`-equivalent floats (4 bytes each) of the thread-local BF16 packing
@@ -1025,19 +1097,25 @@ pub fn with_bf16_gemm_tiles_with<R, E>(
     tn: usize,
     body: impl FnOnce(Bf16GemmTileSet) -> Result<R, E>,
 ) -> Result<Result<R, E>, SimdError> {
-    let p = layout::Problem::validate(m, n, k, a, a_rs, a_cs, b, b_rs, b_cs, c, c_rs, accumulate)?;
-    if tm == 0 || tn == 0 {
-        return Err(SimdError::ZeroTileSize);
-    }
-    if !backend.is_available() {
-        return Err(SimdError::Bf16BackendUnavailable { backend });
-    }
-    let gate = std::sync::Arc::new(arch::ScopeGate::new());
-    let _guard = arch::ScopeGuard(std::sync::Arc::clone(&gate));
-    let tiles = Bf16GemmTileSet::new(backend, p, a, b, c, tm, tn, gate);
-    let outcome = body(tiles);
-    drop(_guard);
-    Ok(outcome)
+    with_gemm_tiles_inner(
+        backend,
+        m,
+        n,
+        k,
+        a,
+        a_rs,
+        a_cs,
+        b,
+        b_rs,
+        b_cs,
+        c,
+        c_rs,
+        accumulate,
+        tm,
+        tn,
+        Bf16GemmTileSet::from_inner,
+        body,
+    )
 }
 
 /// Scoped persistent-worker BF16 Gram (`A · Aᵀ`) over disjoint upper-triangle
@@ -1091,33 +1169,19 @@ pub fn with_bf16_syrk_tiles_with<R, E>(
     t_dim: usize,
     body: impl FnOnce(Bf16SyrkTileSet) -> Result<R, E>,
 ) -> Result<Result<R, E>, SimdError> {
-    let p = layout::Problem::validate(n, n, k, a, a_rs, a_cs, a, a_cs, a_rs, c, c_rs, false)?;
-    if t_dim == 0 {
-        return Err(SimdError::ZeroTileSize);
-    }
-    if !backend.is_available() {
-        return Err(SimdError::Bf16BackendUnavailable { backend });
-    }
-    let gate = std::sync::Arc::new(arch::ScopeGate::new());
-    let guard = arch::ScopeGuard(std::sync::Arc::clone(&gate));
-    let tiles = Bf16SyrkTileSet::new(backend, p, a, c, t_dim, gate);
-    let expected = tiles.count();
-    let tracker = tiles.clone();
-    let outcome = body(tiles);
-    drop(guard);
-    match outcome {
-        Ok(val) => {
-            let done = tracker.completed();
-            if done < expected {
-                return Err(SimdError::Incomplete { done, expected });
-            }
-            if n > 1 && k > 0 {
-                mirror_upper_to_lower(c, n, p.c_rs);
-            }
-            Ok(Ok(val))
-        }
-        Err(err) => Ok(Err(err)),
-    }
+    with_syrk_tiles_inner(
+        backend,
+        n,
+        k,
+        a,
+        a_rs,
+        a_cs,
+        c,
+        c_rs,
+        t_dim,
+        Bf16SyrkTileSet::from_inner,
+        body,
+    )
 }
 
 #[cfg(any(all(feature = "accelerate", target_os = "macos"), feature = "cblas"))]

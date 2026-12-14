@@ -7,6 +7,7 @@ name: test
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -30,6 +31,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
@@ -62,11 +65,17 @@ jobs:
         run: ./scripts/fmt_check.sh
       - name: clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: clippy (cblas feature)
+        run: cargo clippy -p ojas-simd -p ojas-cpu --features cblas --all-targets -- -D warnings
       - name: doctests
         run: cargo test --workspace --doc --no-fail-fast
       - name: starter examples (CPU)
         run: |
           cargo run --release -p ojas-cpu --example hello_tensor
+          cargo run --release -p ojas-autograd --example landing_quickstart
+          cargo run --release -p ojas-autograd --example handbook_autograd
+          cargo run --release -p ojas-nn --example regression_mlp
+          cargo run --release -p ojas-nn --example image_classifier
           cargo run --release -p ojas-model --example first_training_step
       - name: test (release, serialized)
         shell: bash
@@ -95,6 +104,8 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: Select the newest Xcode
         # ojas-metal compiles its kernels with -std=metal4.0 and tessl uses
         # Metal 4 command queues; both need a Metal 4 toolchain.
@@ -134,6 +145,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: Select the newest Xcode
         if: runner.os == 'macOS'
         run: |
@@ -149,6 +162,14 @@ jobs:
           cache: false
       - name: capabilities.json matches Cargo metadata and Rust source
         run: cargo run -p xtask -- doc-parity --check
+      - name: rustdoc (deny warnings and missing_docs)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps
+      - name: doc snippets and ojas-nn doctests
+        run: |
+          cargo test -p ojas-nn --doc
+          cargo test -p ojas-model --test doc_snippets
       - name: site is generated from the markdown
         if: runner.os == 'Linux'
         run: go run scripts/sitegen/main.go -check
@@ -174,6 +195,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal --component clippy
@@ -189,6 +212,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: Rust toolchain at the declared rust-version
         run: |
           msrv=$(sed -n 's/^rust-version = "\([0-9.]*\)"/\1/p' Cargo.toml)
@@ -205,6 +230,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
         with:
           manifest-path: Cargo.toml
