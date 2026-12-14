@@ -4,12 +4,27 @@
       --ojas-accent-fill: #e11d48;
       --ojas-accent-fill-hover: #be123c;
       --ojas-accent-ink: #ffffff;
+      --ojas-diagram-canvas: #0d0d11;
+      --ojas-diagram-primary-fill: #1e1e26;
+      --ojas-diagram-secondary-fill: #16161d;
+      --ojas-diagram-tertiary-fill: #16161d;
+      --ojas-diagram-border: #94a3b8;
+      --ojas-diagram-line: #cbd5e1;
+      --ojas-diagram-text: #f1f5f9;
       --ojas-diagram-edge-bg: #1e1e26;
       --ojas-diagram-edge-text: #f1f5f9;
+      --ojas-diagram-cluster-bg: #16161d;
+      --ojas-diagram-cluster-border: #94a3b8;
+      --ojas-diagram-note-bg: #1e1e26;
+      --ojas-diagram-note-border: #fbbf24;
       --control-border: #64748b;
       --control-border-hover: #94a3b8;
-      --control-border-active: #f43f5e;
+      --control-border-brand: #f43f5e;
+      --control-border-brand-hover: #fb7185;
+      --control-border-active: var(--control-border-brand);
       --focus-ring: #fb7185;
+      --ojas-inline-link-offset: 2px;
+      --ojas-inline-link-hover: #ffffff;
     }
 
     html {
@@ -49,10 +64,13 @@
       transform: translateY(-120%);
       padding: 0.6rem 0.9rem;
       border-radius: 0.6rem;
-      background: #ff2d55;
-      color: #fff;
+      background-color: var(--ojas-accent-fill);
+      color: var(--ojas-accent-ink);
       font-size: 0.8rem;
       font-weight: 600;
+    }
+    .skip-link:hover {
+      background-color: var(--ojas-accent-fill-hover);
     }
     .skip-link:focus {
       transform: translateY(0.75rem);
@@ -74,6 +92,16 @@
     [tabindex]:focus-visible {
       outline: 2px solid #ffe4e6;
       outline-offset: 2px;
+    }
+
+    /* WCAG 2.2 SC 1.4.1 Use of Color (G182): resting underline for inline links */
+    .ojas-inline-link {
+      text-decoration: underline;
+      text-underline-offset: var(--ojas-inline-link-offset);
+      transition: color 0.15s ease;
+    }
+    .ojas-inline-link:hover {
+      color: var(--ojas-inline-link-hover);
     }
 
     .cmd-item {
@@ -139,9 +167,24 @@
       border-bottom: 1px solid rgba(255, 255, 255, 0.08);
     }
 
-    /* WCAG 2.2 SC 1.4.10 Reflow (C34): un-fix sticky header on narrow/short viewports
-       so a wrapped header does not obscure reading space at 400% zoom. */
-    @media (max-width: 639px) and (max-height: 600px), (max-height: 480px) {
+    /* WCAG 2.2 SC 1.4.4 Resize Text (C28): collapse landing desktop nav at an em breakpoint
+       (80em = 1280px at 16px default, 2560px at 200% browser text size) so controls never clip. */
+    .nav-desktop-only {
+      display: none;
+    }
+    @media (min-width: 80em) {
+      .nav-desktop-only {
+        display: flex;
+      }
+      .nav-mobile-only {
+        display: none;
+      }
+    }
+
+    /* WCAG 2.2 SC 1.4.10 Reflow (C34) & SC 1.4.4 Resize Text: un-fix sticky header on
+       narrow/short viewports or enlarged browser text sizes so a wrapped header does not
+       obscure reading space at 200% text resize or 400% zoom. */
+    @media (max-width: 639px) and (max-height: 600px), (max-height: 480px), (max-height: 30em) {
       header.glass-nav {
         position: static;
       }
@@ -165,14 +208,42 @@
     .ojas-control,
     .ojas-input,
     .lab-tab,
-    .seg-btn {
+    .seg-btn,
+    header a[aria-label="ojas on GitHub"],
+    #determinism a[href="#roadmap"],
+    a.glass-card,
+    nav[aria-label="Guide"] a,
+    #guide .glass-card a:not(.underline),
+    footer nav[aria-label="Related projects"] a,
+    #cmdModal button[onclick] {
       border: 1px solid var(--control-border);
     }
     .ojas-control:hover,
     .ojas-input:hover,
     .lab-tab:hover,
-    .seg-btn:hover {
+    .seg-btn:hover,
+    header a[aria-label="ojas on GitHub"]:hover,
+    #determinism a[href="#roadmap"]:hover,
+    a.glass-card:hover,
+    nav[aria-label="Guide"] a:hover,
+    #guide .glass-card a:not(.underline):hover,
+    footer nav[aria-label="Related projects"] a:hover,
+    #cmdModal button[onclick]:hover {
       border-color: var(--control-border-hover);
+    }
+    #bOversize,
+    .p-act[data-act="panic"],
+    header a[href="#doc-quickstart"],
+    nav[aria-label="Guide"] a[href="reference/"],
+    a.glass-card[href="#roadmap"] {
+      border: 1px solid var(--control-border-brand);
+    }
+    #bOversize:hover,
+    .p-act[data-act="panic"]:hover,
+    header a[href="#doc-quickstart"]:hover,
+    nav[aria-label="Guide"] a[href="reference/"]:hover,
+    a.glass-card[href="#roadmap"]:hover {
+      border-color: var(--control-border-brand-hover);
     }
     .ojas-input:focus {
       border-color: var(--control-border-active);
@@ -193,7 +264,19 @@
     .ojas-control:focus-visible,
     .ojas-input:focus-visible,
     .lab-tab:focus-visible,
-    .seg-btn:focus-visible {
+    .seg-btn:focus-visible,
+    header a[aria-label="ojas on GitHub"]:focus-visible,
+    #determinism a[href="#roadmap"]:focus-visible,
+    a.glass-card:focus-visible,
+    nav[aria-label="Guide"] a:focus-visible,
+    #guide .glass-card a:not(.underline):focus-visible,
+    footer nav[aria-label="Related projects"] a:focus-visible,
+    #cmdModal button[onclick]:focus-visible,
+    #bOversize:focus-visible,
+    .p-act[data-act="panic"]:focus-visible,
+    header a[href="#doc-quickstart"]:focus-visible,
+    nav[aria-label="Guide"] a[href="reference/"]:focus-visible,
+    a.glass-card[href="#roadmap"]:focus-visible {
       outline: 2px solid var(--focus-ring);
       outline-offset: 2px;
     }

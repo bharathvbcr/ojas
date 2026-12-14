@@ -12,15 +12,17 @@
 //! `[vocab]` logit row.
 
 use ojas_core::{Backend, OjasError};
-use ojas_infer::{argmax_token, DeviceDecoder, GenerateConfig, SamplingConfig};
+use ojas_infer::{argmax_token, DeviceDecoder, GenerateConfig, SamplingConfig, SplitMix64};
 use ojas_model::ModelParams;
 
 use crate::gate::Check;
-use crate::model::{on_model, Model};
+use crate::model::{on_decoder, on_model, DecoderEngine, DecoderState, Engine, Model};
 use crate::session;
 use crate::wire::{field, required, tag, Fields, Kind, Reader};
 
 pub const GEN_LOGITS: u32 = 1;
+pub const DECODER_STEP_SAMPLE: u32 = 0;
+pub const DECODER_STEP_PREFILL: u32 = 1;
 
 /// Argmax of `logits`.
 pub fn argmax(logits: &[f32]) -> Result<u32, String> {
@@ -107,6 +109,349 @@ fn sample_on<B: Backend + Clone>(
     let params = ModelParams::from_flat(&m.spec, m.params()?)?;
     let mut decoder = DeviceDecoder::new(m.backend.clone(), &m.spec, &params, capacity)?;
     decoder.generate(prompt, cfg)
+}
+
+fn validate_stop_tokens(
+    op: &'static str,
+    stop_tokens: &[u32],
+    vocab: usize,
+) -> Result<(), OjasError> {
+    for &id in stop_tokens {
+        if !usize::try_from(id).is_ok_and(|row| row < vocab) {
+            return Err(OjasError::OutOfRange {
+                op,
+                detail: format!("token id {id} >= vocab {vocab}"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn parse_sampling_fields(
+    f: &Fields<'_>,
+) -> Result<Option<(SamplingConfig, SplitMix64, Vec<u32>)>, String> {
+    let temp = f.f32(tag::TEMPERATURE);
+    let top_k = f.u32(tag::TOP_K);
+    let top_p = f.f32(tag::TOP_P);
+    let seed = f.u64(tag::SEED);
+    let stop = f.u32s(tag::STOP);
+    if temp.is_none() && top_k.is_none() && top_p.is_none() && seed.is_none() && stop.is_none() {
+        return Ok(None);
+    }
+    let to_usize =
+        |v: u32| usize::try_from(v).map_err(|_| "decoder: count exceeds usize".to_string());
+    let sampling = SamplingConfig {
+        temperature: temp.unwrap_or(0.0),
+        top_k: top_k.map(to_usize).transpose()?,
+        top_p,
+    };
+    let rng = SplitMix64::new(seed.unwrap_or(0));
+    let stop_tokens = stop.unwrap_or_default();
+    Ok(Some((sampling, rng, stop_tokens)))
+}
+
+fn open_decoder_on<B: Backend + Clone>(
+    m: &Model<B>,
+    capacity: usize,
+) -> Result<DeviceDecoder<B>, OjasError> {
+    let params = ModelParams::from_flat(&m.spec, m.params()?)?;
+    DeviceDecoder::new(m.backend.clone(), &m.spec, &params, capacity)
+}
+
+fn require_decoder<'a>(
+    state: &'a crate::model::ModelState,
+    op: &str,
+) -> Result<&'a DecoderState, String> {
+    if let Some(dec) = state.decoder.as_ref() {
+        return Ok(dec);
+    }
+    if state.decoder_invalidated {
+        return Err(format!(
+            "{op}: decoder was invalidated by a training step; open a new decoder"
+        ));
+    }
+    Err(format!("{op}: no decoder is open on this model"))
+}
+
+fn require_decoder_mut<'a>(
+    state: &'a mut crate::model::ModelState,
+    op: &str,
+) -> Result<&'a mut DecoderState, String> {
+    let invalidated = state.decoder_invalidated;
+    if let Some(dec) = state.decoder.as_mut() {
+        return Ok(dec);
+    }
+    if invalidated {
+        return Err(format!(
+            "{op}: decoder was invalidated by a training step; open a new decoder"
+        ));
+    }
+    Err(format!("{op}: no decoder is open on this model"))
+}
+
+/// DECODER_OPEN: `id: u64`, then `{capacity?, temperature?, top_k?, top_p?,
+/// seed?, stop?}`. Allocates one persistent [`DeviceDecoder`] on the session's
+/// device, charged to the session budget, and returns its capacity (`u32`).
+pub fn decoder_open_request(bytes: &[u8], mut check: Check) -> Result<u32, String> {
+    check()?;
+    let mut r = Reader::new(bytes);
+    let id = r.u64()?;
+    let f = Fields::read(
+        &mut r,
+        &[
+            field(tag::CAPACITY, Kind::U32),
+            field(tag::TEMPERATURE, Kind::F32),
+            field(tag::TOP_K, Kind::U32),
+            field(tag::TOP_P, Kind::F32),
+            field(tag::SEED, Kind::U64),
+            field(tag::STOP, Kind::U32s),
+        ],
+    )?;
+    r.finish()?;
+    let requested_capacity = f
+        .u32(tag::CAPACITY)
+        .map(|v| usize::try_from(v).map_err(|_| "decoder_open: capacity exceeds usize".to_string()))
+        .transpose()?;
+    let (sampling, rng, stop_tokens) = match parse_sampling_fields(&f)? {
+        Some(cfg) => cfg,
+        None => (SamplingConfig::greedy(), SplitMix64::new(0), Vec::new()),
+    };
+    sampling
+        .validate()
+        .map_err(|e| crate::ojas_error("decoder_open", &e))?;
+
+    let session = session::require(id)?;
+    let mut guard = session.lock_state()?;
+    let state = &mut *guard;
+    if state.decoder.is_some() {
+        return Err(
+            "decoder_open: this model already has an open decoder; close it first".to_string(),
+        );
+    }
+    let spec = state.engine.spec();
+    validate_stop_tokens("decoder_open", &stop_tokens, spec.vocab)
+        .map_err(|e| crate::ojas_error("decoder_open", &e))?;
+    let capacity = requested_capacity.unwrap_or(spec.max_seq);
+    let cap_u32 =
+        u32::try_from(capacity).map_err(|_| "decoder_open: capacity exceeds u32".to_string())?;
+
+    let armed = state.slot.arm(check);
+    let decoder = match &state.engine {
+        Engine::Cpu(m) => {
+            let d = open_decoder_on(m, capacity).map_err(|e| armed.report("decoder_open", &e));
+            m.finished("decoder_open", d).map(DecoderEngine::Cpu)?
+        }
+        #[cfg(target_os = "macos")]
+        Engine::Metal(m) => {
+            let d = open_decoder_on(m, capacity).map_err(|e| armed.report("decoder_open", &e));
+            m.finished("decoder_open", d).map(DecoderEngine::Metal)?
+        }
+        Engine::Wgpu(m) => {
+            let d = open_decoder_on(m, capacity).map_err(|e| armed.report("decoder_open", &e));
+            m.finished("decoder_open", d).map(DecoderEngine::Wgpu)?
+        }
+        Engine::External(m) => {
+            let d = open_decoder_on(m, capacity).map_err(|e| armed.report("decoder_open", &e));
+            m.finished("decoder_open", d).map(DecoderEngine::External)?
+        }
+    };
+    state.decoder = Some(DecoderState {
+        decoder,
+        sampling,
+        rng,
+        stop_tokens,
+        last_token: None,
+    });
+    state.decoder_invalidated = false;
+    Ok(cap_u32)
+}
+
+/// DECODER_STEP: `id: u64, mode: u32`, then `{prompt?, temperature?, top_k?,
+/// top_p?, seed?, stop?}`.
+///
+/// - Mode [`DECODER_STEP_SAMPLE`] (0): forwards `prompt` (or the previous
+///   step's emitted token when `prompt` is omitted), samples one next token,
+///   and returns `token: u32, is_stop: u8, kv_len: u32` (9 bytes).
+/// - Mode [`DECODER_STEP_PREFILL`] (1): forwards `prompt` into the KV cache
+///   without sampling and returns `kv_len: u32` (4 bytes).
+pub fn decoder_step_request(bytes: &[u8], mut check: Check) -> Result<Vec<u8>, String> {
+    check()?;
+    let mut r = Reader::new(bytes);
+    let id = r.u64()?;
+    let mode = r.u32()?;
+    if mode != DECODER_STEP_SAMPLE && mode != DECODER_STEP_PREFILL {
+        return Err(format!("decoder_step: shape: unknown mode {mode}"));
+    }
+    let f = Fields::read(
+        &mut r,
+        &[
+            field(tag::PROMPT, Kind::U32s),
+            field(tag::TEMPERATURE, Kind::F32),
+            field(tag::TOP_K, Kind::U32),
+            field(tag::TOP_P, Kind::F32),
+            field(tag::SEED, Kind::U64),
+            field(tag::STOP, Kind::U32s),
+        ],
+    )?;
+    r.finish()?;
+    let prompt = f.u32s(tag::PROMPT);
+    let mut override_cfg = parse_sampling_fields(&f)?;
+    if let Some((ref sampling, _, _)) = override_cfg {
+        sampling
+            .validate()
+            .map_err(|e| crate::ojas_error("decoder_step", &e))?;
+    }
+
+    let session = session::require(id)?;
+    let mut guard = session.lock_state()?;
+    let state = &mut *guard;
+    let vocab = state.engine.spec().vocab;
+    if let Some((_, _, ref stop_tokens)) = override_cfg {
+        validate_stop_tokens("decoder_step", stop_tokens, vocab)
+            .map_err(|e| crate::ojas_error("decoder_step", &e))?;
+    }
+    let invalidated = state.decoder_invalidated;
+    let Some(dec) = state.decoder.as_mut() else {
+        return if invalidated {
+            Err(
+                "decoder_step: decoder was invalidated by a training step; open a new decoder"
+                    .to_string(),
+            )
+        } else {
+            Err("decoder_step: no decoder is open on this model".to_string())
+        };
+    };
+
+    let armed = state.slot.arm(check);
+    match mode {
+        DECODER_STEP_SAMPLE => {
+            let single: [u32; 1];
+            let tokens: &[u32] = match prompt.as_deref() {
+                Some(p) => p,
+                None => match dec.last_token {
+                    Some(prev) => {
+                        single = [prev];
+                        &single
+                    }
+                    None => {
+                        return Err(
+                            "decoder_step: no tokens provided and no previous token to continue from"
+                                .to_string(),
+                        );
+                    }
+                },
+            };
+            let step_res = match override_cfg.as_mut() {
+                Some((sampling, rng, _)) => on_decoder!(&mut dec.decoder, d => {
+                    d.sample_step(tokens, sampling, rng).map(|tok| (tok, d.len()))
+                }),
+                None => on_decoder!(&mut dec.decoder, d => {
+                    d.sample_step(tokens, &dec.sampling, &mut dec.rng)
+                        .map(|tok| (tok, d.len()))
+                }),
+            }
+            .map_err(|e| armed.report("decoder_step", &e));
+            let (tok, kv_len) =
+                on_model!(&state.engine, m => m.finished("decoder_step", step_res))?;
+            if let Some((sampling, rng, stop_tokens)) = override_cfg {
+                dec.sampling = sampling;
+                dec.rng = rng;
+                dec.stop_tokens = stop_tokens;
+            }
+            dec.last_token = Some(tok);
+            let is_stop = u8::from(dec.stop_tokens.contains(&tok));
+            let kv_len_u32 = u32::try_from(kv_len)
+                .map_err(|_| "decoder_step: kv length exceeds u32".to_string())?;
+            let mut out = Vec::with_capacity(9);
+            out.extend_from_slice(&tok.to_le_bytes());
+            out.push(is_stop);
+            out.extend_from_slice(&kv_len_u32.to_le_bytes());
+            Ok(out)
+        }
+        DECODER_STEP_PREFILL => {
+            let tokens = prompt.as_deref().unwrap_or(&[]);
+            let prefill_res = on_decoder!(&mut dec.decoder, d => {
+                d.forward(tokens).map(|_| d.len())
+            })
+            .map_err(|e| armed.report("decoder_step", &e));
+            let kv_len = on_model!(&state.engine, m => m.finished("decoder_step", prefill_res))?;
+            if let Some((sampling, rng, stop_tokens)) = override_cfg {
+                dec.sampling = sampling;
+                dec.rng = rng;
+                dec.stop_tokens = stop_tokens;
+            }
+            dec.last_token = None;
+            let kv_len_u32 = u32::try_from(kv_len)
+                .map_err(|_| "decoder_step: kv length exceeds u32".to_string())?;
+            Ok(kv_len_u32.to_le_bytes().to_vec())
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// DECODER_LEN: `id: u64`. Returns the current KV-cache length (`u32`).
+pub fn decoder_len_request(bytes: &[u8], mut check: Check) -> Result<u32, String> {
+    check()?;
+    let mut r = Reader::new(bytes);
+    let id = r.u64()?;
+    r.finish()?;
+    let session = session::require(id)?;
+    let guard = session.lock_state()?;
+    let dec = require_decoder(&guard, "decoder_len")?;
+    let len = on_decoder!(&dec.decoder, d => d.len());
+    u32::try_from(len).map_err(|_| "decoder_len: kv length exceeds u32".to_string())
+}
+
+/// DECODER_TRUNCATE: `id: u64, len: u32`. Rewinds the KV cache to `len`.
+pub fn decoder_truncate_request(bytes: &[u8], mut check: Check) -> Result<(), String> {
+    check()?;
+    let mut r = Reader::new(bytes);
+    let id = r.u64()?;
+    let len =
+        usize::try_from(r.u32()?).map_err(|_| "decoder_truncate: len exceeds usize".to_string())?;
+    r.finish()?;
+    let session = session::require(id)?;
+    let mut guard = session.lock_state()?;
+    let dec = require_decoder_mut(&mut guard, "decoder_truncate")?;
+    on_decoder!(&mut dec.decoder, d => d.truncate(len))
+        .map_err(|e| crate::ojas_error("decoder_truncate", &e))?;
+    dec.last_token = None;
+    Ok(())
+}
+
+/// DECODER_RESET: `id: u64`. Clears the KV cache back to position 0 while
+/// keeping allocated buffers.
+pub fn decoder_reset_request(bytes: &[u8], mut check: Check) -> Result<(), String> {
+    check()?;
+    let mut r = Reader::new(bytes);
+    let id = r.u64()?;
+    r.finish()?;
+    let session = session::require(id)?;
+    let mut guard = session.lock_state()?;
+    let dec = require_decoder_mut(&mut guard, "decoder_reset")?;
+    on_decoder!(&mut dec.decoder, d => d.reset());
+    dec.last_token = None;
+    Ok(())
+}
+
+/// DECODER_CLOSE: `id: u64`. Drops the open decoder and releases its KV-cache
+/// and RoPE memory back to the session budget.
+pub fn decoder_close_request(bytes: &[u8], mut check: Check) -> Result<(), String> {
+    check()?;
+    let mut r = Reader::new(bytes);
+    let id = r.u64()?;
+    r.finish()?;
+    let session = session::require(id)?;
+    let mut guard = session.lock_state()?;
+    if guard.decoder.take().is_some() {
+        guard.decoder_invalidated = false;
+        return Ok(());
+    }
+    if guard.decoder_invalidated {
+        guard.decoder_invalidated = false;
+        return Ok(());
+    }
+    Err("decoder_close: no decoder is open on this model".to_string())
 }
 
 #[cfg(test)]

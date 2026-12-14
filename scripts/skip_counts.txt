@@ -15,8 +15,10 @@
 #                  90 since the resident q4 and resident-provider Metal tests (qwen35_q4_tape_metal 4,
 #                  qwen35_provider_resident_metal 3), measured the same way on 2026-12-05: the other
 #                  suites still give 83. qwen35_provider_dense_golden would add 1 but is ignored.
+#                  91 since consolidating shape_first into ojas-test-support/tests/shape_first.rs
+#                  (adds 1 Metal open_or_skip in metal_shape_first; ojas-metal is excluded on macos-hosted).
 #   windows        reserved; no Windows job counts skips yet.
 linux 0
 darwin-gpu 0
-macos-hosted 90
+macos-hosted 91
 windows 0

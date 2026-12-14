@@ -759,6 +759,8 @@ macro_rules! forward_unwritten {
     (numerics, { $($item:tt)* }) => {};
     (upload, { $($item:tt)* }) => {};
     (download, { $($item:tt)* }) => {};
+    (lend_host, { $($item:tt)* }) => {};
+    (upload_from, { $($item:tt)* }) => {};
     (permute, { $($item:tt)* }) => {};
     (embedding_forward, { $($item:tt)* }) => {};
     (embedding_backward, { $($item:tt)* }) => {};
@@ -829,6 +831,30 @@ impl<B: Backend> BackendCore for Probe<B> {
         let live = self.inner.budget().live_bytes()?;
         self.download_live.lock().unwrap().push(live);
         self.inner.download(t)
+    }
+    fn lend_host(
+        &self,
+        tensors: &[&Tensor],
+        fold: Box<dyn ojas_core::HostFold>,
+    ) -> Result<ojas_core::Lent, OjasError> {
+        self.gate("lend_host")?;
+        let live = self.inner.budget().live_bytes()?;
+        for _ in tensors {
+            self.download_live.lock().unwrap().push(live);
+        }
+        self.inner.lend_host(tensors, fold)
+    }
+    fn upload_from(
+        &self,
+        shape: &[usize],
+        dtype: DType,
+        source: Box<dyn ojas_core::HostSource>,
+    ) -> Result<ojas_core::Sourced, OjasError> {
+        self.gate("upload_from")?;
+        let live = self.inner.budget().live_bytes()?;
+        let bytes = (ojas_core::source_dims(shape, dtype)? * dtype.size()) as u64;
+        self.upload_live.lock().unwrap().push((live, bytes));
+        self.inner.upload_from(shape, dtype, source)
     }
     fn optimizer_scratch_bytes(
         &self,
