@@ -21,7 +21,8 @@ mod context;
 mod memory;
 
 pub use backend::{
-    GdnWgpuKernel, WgpuBackend, GDN_WGPU_PRODUCTION, WGPU_SUPPORTED_OPS, WGPU_TOPK_MAX_K,
+    GdnWgpuKernel, WgpuBackend, GDN_WGPU_PRODUCTION, WGPU_EXACT_OPS, WGPU_SUPPORTED_OPS,
+    WGPU_TOPK_MAX_K,
 };
 pub use context::{
     drop_stats, CacheStats, DropStats, WgpuBuffer, WgpuContext, ALLOW_CPU_ADAPTER_ENV,

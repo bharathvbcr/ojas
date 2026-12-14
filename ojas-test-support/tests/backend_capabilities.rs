@@ -13,12 +13,12 @@ use ojas_core::{
     AdamWBatchEntry, AdamWConfig, AffineSpec, AttentionOpts, AutocastMode, Backend,
     BackendCapabilities, BackendCore, BackendId, Budget, CeChunk, CeGrads, Conv2dParams,
     ConvTranspose2dParams, DType, GdnInputs, HostFold, HostSink, HostSlice, HostSource,
-    MuonNs5Config, Numerics, OjasError, Tensor, BACKEND_OP_METHODS,
+    MuonNs5Config, Numerics, OjasError, SubnormalMode, Tensor, BACKEND_OP_METHODS,
 };
 use ojas_cpu::CpuBackend;
 use ojas_metal::{Conv2dTensorOps, MetalBackend, METAL_EXACT_OPS, METAL_SUPPORTED_OPS};
 use ojas_test_support::skip::{open_or_skip, Gpu};
-use ojas_wgpu::WgpuBackend;
+use ojas_wgpu::{WgpuBackend, WGPU_EXACT_OPS};
 
 struct NoFold;
 impl HostFold for NoFold {
@@ -431,15 +431,20 @@ fn verify_live_backend<B: Backend + ?Sized>(label: &str, b: &B, host_t: &Tensor,
         let res = invoke_op(b, op, host_t, dev_t)
             .unwrap_or_else(|| panic!("conformance table is missing op `{op}`"));
         let is_unsupported = matches!(res, Err(OjasError::Unsupported { .. }));
-        if caps.supports(op) {
+        let expected_callable = if b.numerics() == Numerics::Exact {
+            caps.supports_exact(op)
+        } else {
+            caps.supports(op)
+        };
+        if expected_callable {
             assert!(
                 !is_unsupported,
-                "{label}: declared `{op}` supported, but it returned {res:?}"
+                "{label}: declared `{op}` callable, but it returned {res:?}"
             );
         } else {
             assert!(
                 is_unsupported,
-                "{label}: declared `{op}` unsupported, but it returned {res:?} instead of OjasError::Unsupported"
+                "{label}: declared `{op}` unsupported/non-exact, but it returned {res:?} instead of OjasError::Unsupported"
             );
         }
     }
@@ -462,6 +467,8 @@ fn default_backend_core_is_fail_closed() {
         BackendCapabilities::empty(),
         "BackendCore::capabilities() must default fail-closed to empty"
     );
+    assert_eq!(stub.capabilities().subnormals, SubnormalMode::FlushToZero);
+    assert!(!stub.capabilities().preserves_subnormals());
     assert_capabilities_valid("DefaultStub", stub.numerics(), stub.capabilities());
 }
 
@@ -472,6 +479,8 @@ fn cpu_capabilities_conform_in_fast_and_exact() {
 
     let cpu_fast = CpuBackend::new(budget.clone());
     assert_eq!(cpu_fast.numerics(), Numerics::Fast);
+    assert_eq!(cpu_fast.capabilities().subnormals, SubnormalMode::Preserve);
+    assert!(cpu_fast.capabilities().preserves_subnormals());
     verify_live_backend("CpuBackend(Fast)", &cpu_fast, &host_t, &host_t);
     assert_eq!(
         cpu_fast.capabilities().supported_ops.len(),
@@ -540,15 +549,24 @@ fn metal_capabilities_reflect_partial_exact_contract() {
         exact_im2col,
     );
     assert_eq!(exact_im2col.exact_ops, METAL_EXACT_OPS);
+    assert_eq!(exact_im2col.subnormals, SubnormalMode::FlushToZero);
+    assert!(!exact_im2col.preserves_subnormals());
     assert!(exact_im2col.supports_exact("linear_forward"));
     assert!(exact_im2col.supports_exact("linear_backward"));
     assert!(exact_im2col.supports_exact("linear_backward_input"));
     assert!(exact_im2col.supports_exact("linear_backward_weight"));
     assert!(exact_im2col.supports_exact("linear_bias_forward"));
     assert!(exact_im2col.supports_exact("conv2d_forward"));
-    assert!(!exact_im2col.supports_exact("rms_norm_forward"));
-    assert!(!exact_im2col.supports_exact("causal_sdpa_forward"));
-    assert!(!exact_im2col.supports_exact("adamw_step"));
+    assert!(exact_im2col.supports_exact("rms_norm_forward"));
+    assert!(exact_im2col.supports_exact("rms_norm_backward"));
+    assert!(exact_im2col.supports_exact("softmax_forward"));
+    assert!(exact_im2col.supports_exact("softmax_backward"));
+    assert!(exact_im2col.supports_exact("causal_sdpa_forward"));
+    assert!(exact_im2col.supports_exact("cross_entropy_mean_forward"));
+    assert!(exact_im2col.supports_exact("cross_entropy_mean_backward"));
+    assert!(exact_im2col.supports_exact("adamw_step"));
+    assert!(!exact_im2col.supports_exact("chunked_gdn_forward"));
+    assert!(!exact_im2col.supports_exact("muon_ns5_step"));
 
     let exact_tops = MetalBackend::capabilities_for(Numerics::Exact, Conv2dTensorOps::F32);
     assert_capabilities_valid(
@@ -557,17 +575,22 @@ fn metal_capabilities_reflect_partial_exact_contract() {
         exact_tops,
     );
     assert!(exact_tops.supports_exact("linear_forward"));
+    assert!(exact_tops.supports_exact("rms_norm_forward"));
     assert!(!exact_tops.supports_exact("conv2d_forward"));
 
     // Preflight helper check.
-    let required = ["linear_forward", "rms_norm_forward", "group_norm_backward"];
+    let required = [
+        "linear_forward",
+        "chunked_gdn_forward",
+        "group_norm_backward",
+    ];
     assert_eq!(
         exact_im2col.unsupported_ops(&required),
         vec!["group_norm_backward"]
     );
     assert_eq!(
         exact_im2col.non_exact_ops(&required),
-        vec!["rms_norm_forward", "group_norm_backward"]
+        vec!["chunked_gdn_forward", "group_norm_backward"]
     );
 }
 
@@ -579,6 +602,15 @@ fn wgpu_capabilities_conform() {
         WgpuBackend::CAPABILITIES,
     );
     assert!(WgpuBackend::CAPABILITIES.exact_ops.is_empty());
+    assert_eq!(
+        WgpuBackend::CAPABILITIES.subnormals,
+        SubnormalMode::FlushToZero
+    );
+
+    let exact_caps = WgpuBackend::capabilities_for(Numerics::Exact);
+    assert_capabilities_valid("WgpuBackend(static Exact)", Numerics::Exact, exact_caps);
+    assert_eq!(exact_caps.exact_ops, WGPU_EXACT_OPS);
+    assert_eq!(exact_caps.subnormals, SubnormalMode::FlushToZero);
 
     let budget = Budget::new(1 << 24);
     let Some(gpu) = open_or_skip(
@@ -592,6 +624,10 @@ fn wgpu_capabilities_conform() {
     let dev_t = gpu.upload(&host_t).unwrap();
     assert_eq!(gpu.numerics(), Numerics::Fast);
     verify_live_backend("WgpuBackend(Fast)", &gpu, &host_t, &dev_t);
+
+    let gpu_exact = gpu.with_numerics(Numerics::Exact);
+    assert_eq!(gpu_exact.numerics(), Numerics::Exact);
+    verify_live_backend("WgpuBackend(Exact)", &gpu_exact, &host_t, &dev_t);
 }
 
 #[test]

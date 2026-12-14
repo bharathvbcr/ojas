@@ -2386,7 +2386,7 @@ impl CeInput<'_> {
         }
         Ok(Some(match other {
             Some(s) => log1p_exact(s),
-            None => max + sum.ln() - picked,
+            None => max + ojas_core::ln_exact(sum) - picked,
         }))
     }
 

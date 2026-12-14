@@ -513,6 +513,71 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         "adam_apply",
         GridKind::Folded("lane i >= word 0 (elements)"),
     ),
+    // exact.wgsl: fixed-order non-FMA Numerics::Exact kernels.
+    (
+        "exact_gemm",
+        GridKind::Folded("lane idx >= word 0 * word 1 (M * N)"),
+    ),
+    (
+        "exact_rms_fwd",
+        GridKind::Folded("lane row >= word 0 (rows)"),
+    ),
+    (
+        "exact_rms_bwd_dx",
+        GridKind::Folded("lane row >= word 0 (rows)"),
+    ),
+    (
+        "exact_rms_bwd_dw",
+        GridKind::Folded("lane col >= word 1 (dim)"),
+    ),
+    (
+        "exact_softmax_fwd",
+        GridKind::Folded("lane row >= word 0 (rows)"),
+    ),
+    (
+        "exact_softmax_bwd",
+        GridKind::Folded("lane row >= word 0 (rows)"),
+    ),
+    (
+        "exact_sdpa_fwd",
+        GridKind::Folded("lane idx >= word 0 * word 1 (heads * time)"),
+    ),
+    (
+        "exact_ce_fwd_rows",
+        GridKind::Folded("lane row >= word 0 (rows)"),
+    ),
+    (
+        "exact_ce_fwd_mean",
+        GridKind::Folded("single workgroup/lane > 0"),
+    ),
+    (
+        "exact_ce_bwd",
+        GridKind::Folded("lane row >= word 0 (rows)"),
+    ),
+    (
+        "exact_silu_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "exact_silu_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "exact_sigmoid_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "exact_sigmoid_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "exact_adamw_check",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "exact_adamw_apply",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
     (
         "muon_momentum",
         GridKind::Folded("lane i >= word 0 (elements)"),
@@ -1227,6 +1292,7 @@ mod tests {
             WgslModule::Gdn,
             WgslModule::GeneralAttention,
             WgslModule::Spatial,
+            WgslModule::Exact,
         ]
         .into_iter()
         .map(|m| (format!("{m:?}"), wgsl_module(m).unwrap()))

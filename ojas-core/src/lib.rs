@@ -61,11 +61,11 @@ pub use backend::{
     AdamWScalars, AffineGrad, AttentionGrad, AttentionOpts, Backend, BackendCapabilities,
     BackendCore, BackendFloat, BackendId, BackendInt, BackendModule, CeChunk, CeGrads,
     GatedRmsGrad, GdnDecayGrad, GdnForward, GdnGrad, GdnInputs, GemmProvider, LinearCe,
-    MuonNs5Config, Ns5Precision, Numerics, OptimizerKind, PerHeadGateGrad, ValueResidualGrad,
-    ADAMW_BETA1, ADAMW_BETA2, ADAMW_EPS, BACKEND_METHODS, BACKEND_OP_METHODS, CLIP_GRAD_NORM_EPS,
-    GDN_CHECKPOINT_TOKENS, GDN_L2NORM_EPS, METAL_GDN_KEY_DIM, METAL_GDN_VALUE_BLOCK,
-    METAL_MAX_GENERAL_HEAD_DIM, METAL_MAX_HEAD_DIM, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C,
-    MUON_NS_EPS, RMS_NORM_EPS,
+    MuonNs5Config, Ns5Precision, Numerics, OptimizerKind, PerHeadGateGrad, SubnormalMode,
+    ValueResidualGrad, ADAMW_BETA1, ADAMW_BETA2, ADAMW_EPS, BACKEND_METHODS, BACKEND_OP_METHODS,
+    CLIP_GRAD_NORM_EPS, GDN_CHECKPOINT_TOKENS, GDN_L2NORM_EPS, METAL_GDN_KEY_DIM,
+    METAL_GDN_VALUE_BLOCK, METAL_MAX_GENERAL_HEAD_DIM, METAL_MAX_HEAD_DIM, MUON_NS5_A, MUON_NS5_B,
+    MUON_NS5_C, MUON_NS_EPS, RMS_NORM_EPS,
 };
 pub use batch_norm::{
     batch_norm_backward_dims, batch_norm_forward_dims, BatchNormDims, BatchNormOut, RunningStats,
@@ -78,7 +78,10 @@ pub use checkpoint::{
 pub use dtype::DType;
 pub use erf_exact::{erf_exact, erf_f64, gelu_erf_backward_exact, gelu_erf_exact};
 pub use error::OjasError;
-pub use exp_exact::{exp_exact, ln_exact, log1p_exact, log_sum_exp_exact, pow_exact};
+pub use exp_exact::{
+    cos_f64_exact, exp_exact, exp_f64_exact, ln_exact, log1p_exact, log1p_f64_exact,
+    log_sum_exp_exact, pow_exact, pow_f64_exact, sin_cos_f64_exact, softplus_exact,
+};
 pub use gelu_tanh::{gelu_tanh_backward_exact, gelu_tanh_exact};
 pub use hal::{
     AllocError, FenceError, HostLease, HostLeaseMut, MappedBuffer, Provenance, Timeline,

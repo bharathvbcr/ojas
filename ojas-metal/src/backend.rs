@@ -408,25 +408,93 @@ pub const METAL_SUPPORTED_OPS: &[&str] = &[
     "autocast_region",
 ];
 
-/// Ops on [`MetalBackend`] that dispatch fixed-order GEMMs under
-/// [`Numerics::Exact`] when [`Conv2dTensorOps::Off`] is active.
+/// Ops on [`MetalBackend`] that dispatch safe-math, fixed-order,
+/// contraction-disabled kernels under [`Numerics::Exact`] when
+/// [`Conv2dTensorOps::Off`] is active.
 pub const METAL_EXACT_OPS: &[&str] = &[
+    "upload",
+    "upload_from",
+    "download",
+    "lend_host",
+    "sync",
+    "cast_bf16",
+    "to_bf16",
+    "to_f32",
+    "autocast_region",
     "linear_forward",
     "linear_backward",
     "linear_backward_input",
     "linear_backward_weight",
     "linear_bias_forward",
+    "linear_accumulate",
     "conv2d_forward",
+    "rms_norm_forward",
+    "rms_norm_backward",
+    "softmax_forward",
+    "softmax_backward",
+    "causal_sdpa_forward",
+    "cross_entropy_mean_forward",
+    "cross_entropy_mean_backward",
+    "silu_forward",
+    "silu_backward",
+    "sigmoid_forward",
+    "sigmoid_backward",
+    "mul_forward",
+    "mul_backward",
+    "residual_add_forward",
+    "residual_add_backward",
+    "relu_forward",
+    "relu_backward",
+    "scale_forward",
+    "fill",
+    "accumulate_grad",
+    "scale_grad",
+    "adamw_step",
+    "adamw_step_scaled",
 ];
 
-/// Ops on [`MetalBackend`] that dispatch fixed-order GEMMs under
-/// [`Numerics::Exact`] when `conv2d_forward` TensorOps routing is enabled.
+/// Ops on [`MetalBackend`] that dispatch safe-math, fixed-order kernels under
+/// [`Numerics::Exact`] when `conv2d_forward` TensorOps routing is enabled
+/// (`conv2d_forward` is excluded and fails closed under `Numerics::Exact`).
 const METAL_EXACT_OPS_TENSOROPS_CONV: &[&str] = &[
+    "upload",
+    "upload_from",
+    "download",
+    "lend_host",
+    "sync",
+    "cast_bf16",
+    "to_bf16",
+    "to_f32",
+    "autocast_region",
     "linear_forward",
     "linear_backward",
     "linear_backward_input",
     "linear_backward_weight",
     "linear_bias_forward",
+    "linear_accumulate",
+    "rms_norm_forward",
+    "rms_norm_backward",
+    "softmax_forward",
+    "softmax_backward",
+    "causal_sdpa_forward",
+    "cross_entropy_mean_forward",
+    "cross_entropy_mean_backward",
+    "silu_forward",
+    "silu_backward",
+    "sigmoid_forward",
+    "sigmoid_backward",
+    "mul_forward",
+    "mul_backward",
+    "residual_add_forward",
+    "residual_add_backward",
+    "relu_forward",
+    "relu_backward",
+    "scale_forward",
+    "fill",
+    "accumulate_grad",
+    "scale_grad",
+    "adamw_step",
+    "adamw_step_scaled",
 ];
 
 impl MetalBackend {
@@ -450,6 +518,7 @@ impl MetalBackend {
         BackendCapabilities {
             supported_ops: METAL_SUPPORTED_OPS,
             exact_ops,
+            subnormals: ojas_core::SubnormalMode::FlushToZero,
         }
     }
 
@@ -587,6 +656,21 @@ impl MetalBackend {
 
     fn call(&self, cmd: Cmd) -> Res<Reply> {
         self.link.call_with(cmd, self.bf16_accumulation())
+    }
+
+    /// Fail-closed dispatch guard for [`Numerics::Exact`]: any op outside
+    /// `self.capabilities().exact_ops` returns [`OjasError::Unsupported`]
+    /// rather than silently executing a fast-math kernel.
+    fn require_exact(&self, op: &'static str) -> Res<()> {
+        if self.numerics == Numerics::Exact && !self.capabilities().supports_exact(op) {
+            return Err(OjasError::Unsupported {
+                op,
+                detail: format!(
+                    "MetalBackend does not provide a Numerics::Exact fixed-order kernel for `{op}`"
+                ),
+            });
+        }
+        Ok(())
     }
 
     fn lane_of(&self, a: &Tensor, b: &Tensor) -> Lane {
@@ -3134,6 +3218,7 @@ impl BackendFloat for MetalBackend {
     /// with a zero-length axis is [`OjasError::Shape`], as for every Metal
     /// op: a Metal tensor is never empty.
     fn permute(&self, input: &Tensor, dims: &[usize]) -> Result<Tensor, OjasError> {
+        self.require_exact("permute")?;
         let (out, cmd) = self.permute_cmd(input, dims, false)?;
         self.one("permute", &out, 0, cmd)
     }
@@ -3142,6 +3227,7 @@ impl BackendFloat for MetalBackend {
     /// input; a non-finite input is a deferred fault under `concat`. The
     /// output is the only charge.
     fn concat(&self, inputs: &[&Tensor], axis: usize) -> Result<Tensor, OjasError> {
+        self.require_exact("concat")?;
         const OP: &str = "concat";
         let dims = concat_dims(inputs, axis)?;
         let xs = inputs
@@ -3172,6 +3258,7 @@ impl BackendFloat for MetalBackend {
         start: usize,
         len: usize,
     ) -> Result<Tensor, OjasError> {
+        self.require_exact("slice")?;
         const OP: &str = "slice";
         let dims = slice_dims(input, axis, start, len)?;
         let x = self.f32(OP, input)?;
@@ -3235,12 +3322,39 @@ impl BackendFloat for MetalBackend {
         const OP: &str = "relu_forward";
         relu_forward_dims(input)?;
         let x = self.f32(OP, input)?;
+        if self.numerics == Numerics::Exact {
+            return self.one(
+                OP,
+                input.shape(),
+                0,
+                Cmd::ExactUnary {
+                    kernel: "exact_relu_fwd_f32",
+                    x,
+                },
+            );
+        }
         self.one(OP, input.shape(), 0, Cmd::Relu { x })
     }
 
     /// `x > 0 ? dy : +0` on `ojas_relu_bwd` (`backend/vision_bwd_host.rs`): a
     /// select, bit for bit the CPU's.
     fn relu_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        if self.numerics == Numerics::Exact {
+            const OP: &str = "relu_backward";
+            ojas_core::relu_backward_dims(input, grad_output)?;
+            let x = self.f32(OP, input)?;
+            let gy = self.f32(OP, grad_output)?;
+            return self.one(
+                OP,
+                input.shape(),
+                0,
+                Cmd::ExactBinary {
+                    kernel: "exact_relu_bwd_f32",
+                    a: x,
+                    b: gy,
+                },
+            );
+        }
         self.vision_relu_backward(input, grad_output)
     }
 
@@ -3253,18 +3367,22 @@ impl BackendFloat for MetalBackend {
         axis: usize,
         start: usize,
     ) -> Result<Tensor, OjasError> {
+        self.require_exact("slice_backward")?;
         self.vision_slice_backward(grad_output, in_shape, axis, start)
     }
 
     fn tanh_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.require_exact("tanh_forward")?;
         self.vision_tanh_forward(input)
     }
 
     fn tanh_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        self.require_exact("tanh_backward")?;
         self.vision_tanh_backward(output, grad_output)
     }
 
     fn reduce_sum(&self, input: &Tensor, axis: usize) -> Result<Tensor, OjasError> {
+        self.require_exact("reduce_sum")?;
         self.vision_reduce(input, axis, false)
     }
 
@@ -3274,10 +3392,12 @@ impl BackendFloat for MetalBackend {
         in_shape: &[usize],
         axis: usize,
     ) -> Result<Tensor, OjasError> {
+        self.require_exact("reduce_sum_backward")?;
         self.vision_reduce_backward(grad_output, in_shape, axis, false)
     }
 
     fn reduce_mean(&self, input: &Tensor, axis: usize) -> Result<Tensor, OjasError> {
+        self.require_exact("reduce_mean")?;
         self.vision_reduce(input, axis, true)
     }
 
@@ -3287,6 +3407,7 @@ impl BackendFloat for MetalBackend {
         in_shape: &[usize],
         axis: usize,
     ) -> Result<Tensor, OjasError> {
+        self.require_exact("reduce_mean_backward")?;
         self.vision_reduce_backward(grad_output, in_shape, axis, true)
     }
 
@@ -3294,6 +3415,17 @@ impl BackendFloat for MetalBackend {
         const OP: &str = "sigmoid_forward";
         sigmoid_forward_dims(input)?;
         let x = self.f32(OP, input)?;
+        if self.numerics == Numerics::Exact {
+            return self.one(
+                OP,
+                input.shape(),
+                0,
+                Cmd::ExactUnary {
+                    kernel: "exact_sigmoid_fwd_f32",
+                    x,
+                },
+            );
+        }
         self.one(OP, input.shape(), 0, Cmd::Sigmoid { x })
     }
 
@@ -3302,6 +3434,18 @@ impl BackendFloat for MetalBackend {
         sigmoid_backward_dims(input, grad_output)?;
         let x = self.f32(OP, input)?;
         let gy = self.f32(OP, grad_output)?;
+        if self.numerics == Numerics::Exact {
+            return self.one(
+                OP,
+                input.shape(),
+                0,
+                Cmd::ExactBinary {
+                    kernel: "exact_sigmoid_bwd_f32",
+                    a: x,
+                    b: gy,
+                },
+            );
+        }
         self.one(OP, input.shape(), 0, Cmd::SigmoidBwd { x, gy })
     }
 
@@ -3309,6 +3453,17 @@ impl BackendFloat for MetalBackend {
         const OP: &str = "silu_forward";
         silu_forward_dims(input)?;
         let x = self.f32(OP, input)?;
+        if self.numerics == Numerics::Exact {
+            return self.one(
+                OP,
+                input.shape(),
+                0,
+                Cmd::ExactUnary {
+                    kernel: "exact_silu_fwd_f32",
+                    x,
+                },
+            );
+        }
         self.one(OP, input.shape(), 0, Cmd::Silu { x })
     }
 
@@ -3317,6 +3472,18 @@ impl BackendFloat for MetalBackend {
         silu_backward_dims(input, grad_output)?;
         let x = self.f32(OP, input)?;
         let gy = self.f32(OP, grad_output)?;
+        if self.numerics == Numerics::Exact {
+            return self.one(
+                OP,
+                input.shape(),
+                0,
+                Cmd::ExactBinary {
+                    kernel: "exact_silu_bwd_f32",
+                    a: x,
+                    b: gy,
+                },
+            );
+        }
         self.one(OP, input.shape(), 0, Cmd::SiluBwd { x, gy })
     }
 
@@ -3324,6 +3491,18 @@ impl BackendFloat for MetalBackend {
         const OP: &str = "mul_forward";
         mul_forward_dims(a, b)?;
         let (aa, ba) = (self.f32(OP, a)?, self.f32(OP, b)?);
+        if self.numerics == Numerics::Exact {
+            return self.one(
+                OP,
+                a.shape(),
+                0,
+                Cmd::ExactBinary {
+                    kernel: "exact_mul_fwd_f32",
+                    a: aa,
+                    b: ba,
+                },
+            );
+        }
         self.one(OP, a.shape(), 0, Cmd::Mul { a: aa, b: ba })
     }
 
@@ -3344,6 +3523,18 @@ impl BackendFloat for MetalBackend {
         const OP: &str = "residual_add_forward";
         residual_add_forward_dims(x, y)?;
         let (xa, ya) = (self.f32(OP, x)?, self.f32(OP, y)?);
+        if self.numerics == Numerics::Exact {
+            return self.one(
+                OP,
+                x.shape(),
+                0,
+                Cmd::ExactBinary {
+                    kernel: "exact_residual_add_fwd_f32",
+                    a: xa,
+                    b: ya,
+                },
+            );
+        }
         self.one(OP, x.shape(), 0, Cmd::Add { x: xa, y: ya })
     }
 
@@ -3362,6 +3553,7 @@ impl BackendFloat for MetalBackend {
 
     /// tessl's `bert::bias_gelu_erf` with a zero bias.
     fn gelu_erf_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.require_exact("gelu_erf_forward")?;
         const OP: &str = "gelu_erf_forward";
         gelu_erf_forward_dims(input)?;
         let x = self.f32(OP, input)?;
@@ -3372,6 +3564,7 @@ impl BackendFloat for MetalBackend {
 
     /// The derivative of the forward's own erfc fit, one element per thread.
     fn gelu_erf_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        self.require_exact("gelu_erf_backward")?;
         self.enc_gelu_erf_backward(input, grad_output)
     }
 
@@ -3380,6 +3573,7 @@ impl BackendFloat for MetalBackend {
     /// from the CPU's `f64` evaluation, not bit-identical to it
     /// (`backend/gemma_host.rs`).
     fn gelu_tanh_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.require_exact("gelu_tanh_forward")?;
         self.gemma_gelu_tanh_forward(input)
     }
 
@@ -3390,10 +3584,12 @@ impl BackendFloat for MetalBackend {
         input: &Tensor,
         grad_output: &Tensor,
     ) -> Result<Tensor, OjasError> {
+        self.require_exact("gelu_tanh_backward")?;
         self.gemma_gelu_tanh_backward(input, grad_output)
     }
 
     fn broadcast_add_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        self.require_exact("broadcast_add_forward")?;
         const OP: &str = "broadcast_add_forward";
         let dims = broadcast_add_forward_dims(a, b)?;
         self.broadcast(OP, false, a, b, &dims)
@@ -3405,10 +3601,12 @@ impl BackendFloat for MetalBackend {
         b: &Tensor,
         grad_output: &Tensor,
     ) -> Result<(Tensor, Tensor), OjasError> {
+        self.require_exact("broadcast_add_backward")?;
         self.enc_broadcast_add_backward(a, b, grad_output)
     }
 
     fn broadcast_mul_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        self.require_exact("broadcast_mul_forward")?;
         const OP: &str = "broadcast_mul_forward";
         let dims = broadcast_mul_forward_dims(a, b)?;
         self.broadcast(OP, true, a, b, &dims)
@@ -3420,6 +3618,7 @@ impl BackendFloat for MetalBackend {
         b: &Tensor,
         grad_output: &Tensor,
     ) -> Result<(Tensor, Tensor), OjasError> {
+        self.require_exact("broadcast_mul_backward")?;
         self.enc_broadcast_mul_backward(a, b, grad_output)
     }
 
@@ -3428,6 +3627,9 @@ impl BackendFloat for MetalBackend {
         scale_forward_dims(input, scale)?;
         let x = self.f32(OP, input)?;
         u32_dim(OP, x.n)?;
+        if self.numerics == Numerics::Exact {
+            return self.one(OP, input.shape(), 0, Cmd::ExactScaleFwd { x, scale });
+        }
         self.one(OP, input.shape(), 0, Cmd::ScaleFwd { x, scale })
     }
 
@@ -3436,11 +3638,27 @@ impl BackendFloat for MetalBackend {
         let dims = softmax_forward_dims(input)?;
         let x = self.f32(OP, input)?;
         let (rows, dim) = gated_rms_geom(OP, &dims)?;
+        if self.numerics == Numerics::Exact {
+            return self.one(OP, input.shape(), 0, Cmd::ExactSoftmaxFwd { x, rows, dim });
+        }
         self.one(OP, input.shape(), 0, Cmd::Softmax { x, rows, dim })
     }
 
     /// From the forward's output `y`, a double-single dot per row.
     fn softmax_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        if self.numerics == Numerics::Exact {
+            const OP: &str = "softmax_backward";
+            let dims = ojas_core::softmax_backward_dims(output, grad_output)?;
+            let y = self.f32(OP, output)?;
+            let gy = self.f32(OP, grad_output)?;
+            let (rows, dim) = gated_rms_geom(OP, &dims)?;
+            return self.one(
+                OP,
+                output.shape(),
+                0,
+                Cmd::ExactSoftmaxBwd { y, gy, rows, dim },
+            );
+        }
         self.enc_softmax_backward(output, grad_output)
     }
 
@@ -3448,6 +3666,7 @@ impl BackendFloat for MetalBackend {
     /// ranges built on the device from `key_lens` (no readback). An `f32`
     /// sequential sum: within its rounding of the CPU's `f64` result.
     fn seq_mean_forward(&self, x: &Tensor, key_lens: &Tensor) -> Result<Tensor, OjasError> {
+        self.require_exact("seq_mean_forward")?;
         self.gemma_seq_mean_forward(x, key_lens)
     }
 
@@ -3459,12 +3678,14 @@ impl BackendFloat for MetalBackend {
         key_lens: &Tensor,
         grad_output: &Tensor,
     ) -> Result<Tensor, OjasError> {
+        self.require_exact("seq_mean_backward")?;
         self.gemma_seq_mean_backward(x, key_lens, grad_output)
     }
 
     /// tessl's `l2_normalize_rows`, whose epsilon is `1e-12`: any other eps
     /// is `Unsupported`, not ignored.
     fn l2_normalize_forward(&self, x: &Tensor, eps: f32) -> Result<Tensor, OjasError> {
+        self.require_exact("l2_normalize_forward")?;
         self.gemma_l2_normalize_forward(x, eps)
     }
 
@@ -3476,10 +3697,12 @@ impl BackendFloat for MetalBackend {
         grad_output: &Tensor,
         eps: f32,
     ) -> Result<Tensor, OjasError> {
+        self.require_exact("l2_normalize_backward")?;
         self.gemma_l2_normalize_backward(x, grad_output, eps)
     }
 
     fn clip_grad_norm(&self, grads: &mut [Tensor], max_norm: f32) -> Result<f32, OjasError> {
+        self.require_exact("clip_grad_norm")?;
         const OP: &str = "clip_grad_norm";
         clip_grad_norm_dims(grads)?;
         let args = grads
@@ -3588,6 +3811,7 @@ impl BackendInt for MetalBackend {
     /// device and carries `Ids::Below(cols)`, so it can feed
     /// `embedding_forward` with no readback and no host copy.
     fn argmax_rows(&self, x: &Tensor) -> Result<Tensor, OjasError> {
+        self.require_exact("argmax_rows")?;
         const OP: &str = "argmax_rows";
         let (rows, cols) = argmax_rows_dims(x)?;
         let xa = self.f32(OP, x)?;
@@ -3627,6 +3851,7 @@ impl BackendInt for MetalBackend {
     /// the device; the ids carry `Ids::Below(cols)`, so they can feed
     /// `embedding_forward` with no readback and no host copy.
     fn topk_rows(&self, x: &Tensor, k: usize) -> Result<(Tensor, Tensor), OjasError> {
+        self.require_exact("topk_rows")?;
         const OP: &str = "topk_rows";
         let (rows, cols) = topk_rows_dims(x, k)?;
         if k > METAL_TOPK_MAX_K {
@@ -3679,6 +3904,7 @@ impl BackendInt for MetalBackend {
 
 impl BackendModule for MetalBackend {
     fn embedding_forward(&self, table: &Tensor, token_ids: &Tensor) -> Result<Tensor, OjasError> {
+        self.require_exact("embedding_forward")?;
         const OP: &str = "embedding_forward";
         let dims = embedding_forward_dims(table, token_ids)?;
         let half = table.dtype() == DType::Bf16;
@@ -3707,6 +3933,7 @@ impl BackendModule for MetalBackend {
         token_ids: &Tensor,
         grad_output: &Tensor,
     ) -> Result<Tensor, OjasError> {
+        self.require_exact("embedding_backward")?;
         const OP: &str = "embedding_backward";
         let dims = embedding_backward_dims(table, token_ids, grad_output)?;
         let half = table.dtype() == DType::Bf16;
@@ -3891,6 +4118,23 @@ impl BackendModule for MetalBackend {
     ) -> Result<Tensor, OjasError> {
         const OP: &str = "rms_norm_forward";
         let dims = rms_norm_forward_dims(input, weight, eps)?;
+        if self.numerics == Numerics::Exact {
+            let x = self.f32(OP, input)?;
+            let w = self.f32(OP, weight)?;
+            let (rows, dim) = (u32_dim(OP, dims.rows)?, u32_dim(OP, dims.dim)?);
+            return self.one(
+                OP,
+                input.shape(),
+                0,
+                Cmd::ExactRmsNormFwd {
+                    x,
+                    w,
+                    rows,
+                    dim,
+                    eps,
+                },
+            );
+        }
         let side = self.rms_side(OP, dims, input, weight, None)?;
         self.one(
             OP,
@@ -3912,6 +4156,31 @@ impl BackendModule for MetalBackend {
     ) -> Result<(Tensor, Tensor), OjasError> {
         const OP: &str = "rms_norm_backward";
         let dims = rms_norm_backward_dims(input, weight, grad_output, eps)?;
+        if self.numerics == Numerics::Exact {
+            let x = self.f32(OP, input)?;
+            let w = self.f32(OP, weight)?;
+            let gy = self.f32(OP, grad_output)?;
+            let (rows, dim) = (u32_dim(OP, dims.rows)?, u32_dim(OP, dims.dim)?);
+            let mut v = self
+                .outputs(
+                    OP,
+                    &[input.shape(), weight.shape()],
+                    dims.rows,
+                    Cmd::ExactRmsNormBwd {
+                        x,
+                        w,
+                        gy,
+                        rows,
+                        dim,
+                        eps,
+                    },
+                )?
+                .into_iter();
+            return match (v.next(), v.next()) {
+                (Some(a), Some(b)) => Ok((a, b)),
+                _ => Err(metal_err(format!("{OP}: missing outputs"))),
+            };
+        }
         let side = self.rms_side(OP, dims, input, weight, Some(grad_output))?;
         let mut v = self
             .outputs(
@@ -3936,6 +4205,7 @@ impl BackendModule for MetalBackend {
         cos: &Tensor,
         sin: &Tensor,
     ) -> Result<Tensor, OjasError> {
+        self.require_exact("rope_half_split_forward")?;
         const OP: &str = "rope_half_split_forward";
         let dims = rope_half_split_forward_dims(x, cos, sin)?;
         rope(self, OP, &dims, x, cos, sin, false)
@@ -3947,6 +4217,7 @@ impl BackendModule for MetalBackend {
         cos: &Tensor,
         sin: &Tensor,
     ) -> Result<Tensor, OjasError> {
+        self.require_exact("rope_half_split_backward")?;
         const OP: &str = "rope_half_split_backward";
         let dims = rope_half_split_backward_dims(grad_output, cos, sin)?;
         rope(self, OP, &dims, grad_output, cos, sin, true)
@@ -3960,6 +4231,7 @@ impl BackendModule for MetalBackend {
         k_weight: &Tensor,
         eps: f32,
     ) -> Result<(Tensor, Tensor), OjasError> {
+        self.require_exact("rms_qk_norm_forward")?;
         const OP: &str = "rms_norm_forward";
         if let Some(out) = self.rms_pair(OP, [q, q_weight], [k, k_weight], None, eps)? {
             let mut out = out.into_iter();
@@ -3983,6 +4255,7 @@ impl BackendModule for MetalBackend {
         grad_k: &Tensor,
         eps: f32,
     ) -> Result<(Tensor, Tensor, Tensor, Tensor), OjasError> {
+        self.require_exact("rms_qk_norm_backward")?;
         const OP: &str = "rms_norm_backward";
         let grads = Some([grad_q, grad_k]);
         if let Some(out) = self.rms_pair(OP, [q, q_weight], [k, k_weight], grads, eps)? {
@@ -4008,6 +4281,7 @@ impl BackendModule for MetalBackend {
         k_weight: Option<&Tensor>,
         eps: f32,
     ) -> Result<(Tensor, Tensor, Tensor), OjasError> {
+        self.require_exact("rms_qkv_norm_forward")?;
         let (qd, kd, vd) = rms_qkv_norm_forward_dims(q, k, v, q_weight, k_weight, eps)?;
         let qn = match q_weight {
             Some(w) => self.rms_norm_forward(q, w, eps)?,
@@ -4041,6 +4315,42 @@ impl BackendModule for MetalBackend {
         const OP: &str = "causal_sdpa_forward";
         let dims = causal_sdpa_forward_dims(q, k, v, window)?;
         let (q, k, v) = (self.widened(q)?, self.widened(k)?, self.widened(v)?);
+        if self.numerics == Numerics::Exact {
+            let qa = self.f32(OP, &q)?;
+            let ka = self.f32(OP, &k)?;
+            let va = self.f32(OP, &v)?;
+            let total_heads = u32_dim(OP, product(OP, &[dims.batch, dims.heads])?)?;
+            let time = u32_dim(OP, dims.seq)?;
+            let dim = u32_dim(OP, dims.head_dim)?;
+            let kv_heads = u32_dim(OP, dims.kv_heads)?;
+            let heads = u32_dim(OP, dims.heads)?;
+            let win = u32_dim(OP, window.unwrap_or(0))?;
+            let scale = 1.0f32 / (dims.head_dim as f32).sqrt();
+            let lse_shape = [dims.batch, dims.heads, dims.seq];
+            let mut out_v = self
+                .outputs(
+                    OP,
+                    &[q.shape(), &lse_shape],
+                    0,
+                    Cmd::ExactCausalSdpaFwd {
+                        q: qa,
+                        k: ka,
+                        v: va,
+                        total_heads,
+                        time,
+                        dim,
+                        scale,
+                        kv_heads,
+                        heads,
+                        window: win,
+                    },
+                )?
+                .into_iter();
+            return match (out_v.next(), out_v.next()) {
+                (Some(o), Some(l)) => Ok((o, l)),
+                _ => Err(metal_err(format!("{OP}: missing outputs"))),
+            };
+        }
         self.sdpa_forward(OP, &dims, window, [&q, &k, &v], self.bf16_accumulation())
     }
 
@@ -4061,6 +4371,7 @@ impl BackendModule for MetalBackend {
         grad_output: &Tensor,
         window: Option<usize>,
     ) -> Result<(Tensor, Tensor, Tensor), OjasError> {
+        self.require_exact("causal_sdpa_backward_recompute")?;
         const OP: &str = "causal_sdpa_backward";
         causal_sdpa_grad_shape(q, grad_output)?;
         // The forward's own validation, before the refusal, as the default
@@ -4085,6 +4396,7 @@ impl BackendModule for MetalBackend {
         grad_output: &Tensor,
         window: Option<usize>,
     ) -> Result<(Tensor, Tensor, Tensor), OjasError> {
+        self.require_exact("causal_sdpa_backward")?;
         const OP: &str = "causal_sdpa_backward";
         let dims = causal_sdpa_backward_dims(q, k, v, output, lse, grad_output, window)?;
         self.refuse_bf16_attention_backward(OP)?;
@@ -4140,6 +4452,7 @@ impl BackendModule for MetalBackend {
         v: &Tensor,
         opts: AttentionOpts<'_>,
     ) -> Result<Tensor, OjasError> {
+        self.require_exact("attention_forward")?;
         const OP: &str = "attention_forward";
         let dims = attention_forward_dims(q, k, v, &opts)?;
         let (q, k, v) = (self.widened(q)?, self.widened(k)?, self.widened(v)?);
@@ -4191,6 +4504,7 @@ impl BackendModule for MetalBackend {
         v: &Tensor,
         opts: AttentionOpts<'_>,
     ) -> Result<(Tensor, Tensor), OjasError> {
+        self.require_exact("attention_forward_saving")?;
         const OP: &str = "attention_forward_saving";
         let dims = attention_forward_saving_dims(q, k, v, &opts)?;
         let (q, k, v) = (self.widened(q)?, self.widened(k)?, self.widened(v)?);
@@ -4225,6 +4539,7 @@ impl BackendModule for MetalBackend {
         opts: AttentionOpts<'_>,
         bias_grad: bool,
     ) -> Result<ojas_core::AttentionGrad, OjasError> {
+        self.require_exact("attention_backward")?;
         self.attn_backward(q, k, v, output, lse, grad_output, opts, bias_grad)
     }
 
@@ -4235,6 +4550,7 @@ impl BackendModule for MetalBackend {
         bias: &Tensor,
         attn_out: &Tensor,
     ) -> Result<Tensor, OjasError> {
+        self.require_exact("per_head_sigmoid_gate_forward")?;
         self.gate_forward([input, weight, bias, attn_out], false)
             .map(|(y, _)| y)
     }
@@ -4248,6 +4564,7 @@ impl BackendModule for MetalBackend {
         bias: &Tensor,
         attn_out: &Tensor,
     ) -> Result<(Tensor, Option<Tensor>), OjasError> {
+        self.require_exact("per_head_sigmoid_gate_forward_saving")?;
         self.gate_forward([input, weight, bias, attn_out], true)
     }
 
@@ -4259,6 +4576,7 @@ impl BackendModule for MetalBackend {
         attn_out: &Tensor,
         grad_output: &Tensor,
     ) -> Result<PerHeadGateGrad, OjasError> {
+        self.require_exact("per_head_sigmoid_gate_backward")?;
         self.gate_backward([input, weight, bias, attn_out, grad_output], None)
     }
 
@@ -4273,10 +4591,12 @@ impl BackendModule for MetalBackend {
         grad_output: &Tensor,
         scales: &Tensor,
     ) -> Result<PerHeadGateGrad, OjasError> {
+        self.require_exact("per_head_sigmoid_gate_backward_saved")?;
         self.gate_backward([input, weight, bias, attn_out, grad_output], Some(scales))
     }
 
     fn chunked_gdn_forward(&self, inputs: GdnInputs<'_>) -> Result<GdnForward, OjasError> {
+        self.require_exact("chunked_gdn_forward")?;
         const OP: &str = "chunked_gdn_forward";
         let dims = chunked_gdn_forward_dims(inputs)?;
         let x = self.gdn_args(OP, inputs, &dims)?;
@@ -4307,6 +4627,7 @@ impl BackendModule for MetalBackend {
         grad_output: &Tensor,
         grad_final_state: Option<&Tensor>,
     ) -> Result<GdnGrad, OjasError> {
+        self.require_exact("chunked_gdn_backward")?;
         const OP: &str = "chunked_gdn_backward";
         let dims = chunked_gdn_backward_dims(inputs, checkpoints, grad_output, grad_final_state)?;
         let x = self.gdn_args(OP, inputs, &dims)?;
@@ -4357,6 +4678,7 @@ impl BackendModule for MetalBackend {
         input: &Tensor,
         weight: &Tensor,
     ) -> Result<Tensor, OjasError> {
+        self.require_exact("causal_conv1d_silu_forward")?;
         const OP: &str = "causal_conv1d_silu_forward";
         let dims = causal_conv1d_silu_forward_dims(input, weight)?;
         let (x, w) = (self.f32(OP, input)?, self.f32(OP, weight)?);
@@ -4371,6 +4693,7 @@ impl BackendModule for MetalBackend {
         weight: &Tensor,
         grad_output: &Tensor,
     ) -> Result<(Tensor, Tensor), OjasError> {
+        self.require_exact("causal_conv1d_silu_backward")?;
         const OP: &str = "causal_conv1d_silu_backward";
         let dims = causal_conv1d_silu_backward_dims(input, weight, grad_output)?;
         let (x, w) = (self.f32(OP, input)?, self.f32(OP, weight)?);
@@ -4400,6 +4723,7 @@ impl BackendModule for MetalBackend {
         weight: &Tensor,
         eps: f32,
     ) -> Result<Tensor, OjasError> {
+        self.require_exact("gated_rms_norm_forward")?;
         const OP: &str = "gated_rms_norm_forward";
         let dims = gated_rms_norm_forward_dims(input, gate, weight, eps)?;
         let (x, z, w) = (
@@ -4428,6 +4752,7 @@ impl BackendModule for MetalBackend {
         grad_output: &Tensor,
         eps: f32,
     ) -> Result<GatedRmsGrad, OjasError> {
+        self.require_exact("gated_rms_norm_backward")?;
         const OP: &str = "gated_rms_norm_backward";
         let dims = gated_rms_norm_backward_dims(input, gate, weight, grad_output, eps)?;
         let (x, z, w) = (
@@ -4477,6 +4802,7 @@ impl BackendModule for MetalBackend {
         cos: &Tensor,
         sin: &Tensor,
     ) -> Result<Tensor, OjasError> {
+        self.require_exact("rope_partial_forward")?;
         const OP: &str = "rope_partial_forward";
         let dims = rope_partial_forward_dims(x, cos, sin)?;
         rope_partial(self, OP, &dims, [x, cos, sin], false)
@@ -4488,6 +4814,7 @@ impl BackendModule for MetalBackend {
         cos: &Tensor,
         sin: &Tensor,
     ) -> Result<Tensor, OjasError> {
+        self.require_exact("rope_partial_backward")?;
         const OP: &str = "rope_partial_backward";
         let dims = rope_partial_backward_dims(grad_output, cos, sin)?;
         rope_partial(self, OP, &dims, [grad_output, cos, sin], true)
@@ -4499,6 +4826,7 @@ impl BackendModule for MetalBackend {
         cos: &Tensor,
         sin: &Tensor,
     ) -> Result<Tensor, OjasError> {
+        self.require_exact("rope_interleaved_forward")?;
         const OP: &str = "rope_interleaved_forward";
         let dims = rope_interleaved_forward_dims(x, cos, sin)?;
         rope_interleaved(self, OP, &dims, [x, cos, sin], false)
@@ -4510,6 +4838,7 @@ impl BackendModule for MetalBackend {
         cos: &Tensor,
         sin: &Tensor,
     ) -> Result<Tensor, OjasError> {
+        self.require_exact("rope_interleaved_backward")?;
         const OP: &str = "rope_interleaved_backward";
         let dims = rope_interleaved_backward_dims(grad_output, cos, sin)?;
         rope_interleaved(self, OP, &dims, [grad_output, cos, sin], true)
@@ -4530,6 +4859,7 @@ impl BackendModule for MetalBackend {
         bias: Option<&Tensor>,
         params: Conv2dParams,
     ) -> Result<Tensor, OjasError> {
+        self.require_exact("conv2d_forward")?;
         self.conv2d_routed(input, weight, bias, params, true)
     }
 
@@ -4543,6 +4873,7 @@ impl BackendModule for MetalBackend {
         bias: Option<&Tensor>,
         params: ConvTranspose2dParams,
     ) -> Result<Tensor, OjasError> {
+        self.require_exact("conv_transpose2d_forward")?;
         const OP: &str = "conv_transpose2d_forward";
         let dims = conv_transpose2d_forward_dims(input, weight, bias, params)?;
         refuse_unsupported_conv_transpose2d(OP, &dims)?;
@@ -4594,6 +4925,7 @@ impl BackendModule for MetalBackend {
         grad_output: &Tensor,
         align_corners: bool,
     ) -> Result<Tensor, OjasError> {
+        self.require_exact("interpolate_bilinear_backward")?;
         self.vision_bilinear_backward(input, grad_output, align_corners)
     }
 
@@ -4606,6 +4938,7 @@ impl BackendModule for MetalBackend {
         out_size: [usize; 2],
         align_corners: bool,
     ) -> Result<Tensor, OjasError> {
+        self.require_exact("interpolate_bilinear_forward")?;
         const OP: &str = "interpolate_bilinear_forward";
         let dims = interpolate_bilinear_forward_dims(input, out_size)?;
         let x = self.f32(OP, input)?;
@@ -4640,6 +4973,7 @@ impl BackendModule for MetalBackend {
         groups: usize,
         eps: f32,
     ) -> Result<Tensor, OjasError> {
+        self.require_exact("group_norm_forward")?;
         const OP: &str = "group_norm_forward";
         let dims = group_norm_forward_dims(input, weight, bias, groups, eps)?;
         let (x, w, b) = (
@@ -4683,6 +5017,7 @@ impl BackendModule for MetalBackend {
         a_log: &Tensor,
         dt_bias: &Tensor,
     ) -> Result<Tensor, OjasError> {
+        self.require_exact("gdn_log_decay_forward")?;
         const OP: &str = "gdn_log_decay_forward";
         let dims = gdn_log_decay_forward_dims(a, a_log, dt_bias)?;
         let heads = u32_dim(OP, dims.heads)?;
@@ -4702,6 +5037,7 @@ impl BackendModule for MetalBackend {
         dt_bias: &Tensor,
         grad_output: &Tensor,
     ) -> Result<GdnDecayGrad, OjasError> {
+        self.require_exact("gdn_log_decay_backward")?;
         const OP: &str = "gdn_log_decay_backward";
         let dims = gdn_log_decay_backward_dims(a, a_log, dt_bias, grad_output)?;
         let heads = u32_dim(OP, dims.heads)?;
@@ -4730,6 +5066,7 @@ impl BackendModule for MetalBackend {
         value0: &Tensor,
         lambda: &Tensor,
     ) -> Result<Tensor, OjasError> {
+        self.require_exact("value_residual_blend_forward")?;
         const OP: &str = "value_residual_blend_forward";
         value_residual_blend_forward_dims(value, value0, lambda)?;
         let (v, v0, lam) = (
@@ -4747,6 +5084,7 @@ impl BackendModule for MetalBackend {
         lambda: &Tensor,
         grad_output: &Tensor,
     ) -> Result<ValueResidualGrad, OjasError> {
+        self.require_exact("value_residual_blend_backward")?;
         const OP: &str = "value_residual_blend_backward";
         value_residual_blend_backward_dims(value, value0, lambda, grad_output)?;
         let (v, v0, lam) = (
@@ -4782,6 +5120,7 @@ impl BackendModule for MetalBackend {
         bias: &Tensor,
         eps: f32,
     ) -> Result<Tensor, OjasError> {
+        self.require_exact("layer_norm_forward")?;
         const OP: &str = "layer_norm_forward";
         let dims = layer_norm_forward_dims(input, weight, bias, eps)?;
         if eps <= 0.0 {
@@ -4817,6 +5156,7 @@ impl BackendModule for MetalBackend {
         bias: &Tensor,
         eps: f32,
     ) -> Result<Tensor, OjasError> {
+        self.require_exact("channel_layer_norm_forward")?;
         let dims = channel_layer_norm_forward_dims(input, weight, bias, eps)?;
         let rank = input.shape().len();
         if dims.spatial == 1 {
@@ -4846,6 +5186,7 @@ impl BackendModule for MetalBackend {
         grad_output: &Tensor,
         eps: f32,
     ) -> Result<ojas_core::AffineGrad, OjasError> {
+        self.require_exact("layer_norm_backward")?;
         self.enc_layer_norm_backward(input, weight, bias, grad_output, eps)
     }
 
@@ -4859,6 +5200,7 @@ impl BackendModule for MetalBackend {
         grad_output: &Tensor,
         eps: f32,
     ) -> Result<ojas_core::AffineGrad, OjasError> {
+        self.require_exact("channel_layer_norm_backward")?;
         self.enc_channel_layer_norm_backward(input, weight, bias, grad_output, eps)
     }
 
@@ -4920,6 +5262,7 @@ impl BackendModule for MetalBackend {
         bias: &Tensor,
         grad_output: &Tensor,
     ) -> Result<ojas_core::AffineGrad, OjasError> {
+        self.require_exact("linear_bias_backward")?;
         self.enc_linear_bias_backward(input, weight, bias, grad_output)
     }
 
@@ -4964,6 +5307,7 @@ impl BackendModule for MetalBackend {
         chunk: CeChunk,
         grads: CeGrads,
     ) -> Result<LinearCe, OjasError> {
+        self.require_exact("linear_cross_entropy_mean")?;
         const OP: &str = "linear_cross_entropy_mean";
         let dims = linear_ce_dims(input, weight, targets, chunk)?;
         let (rt, ct) = LceGeom::tiles(OP, dims.rows, dims.model_dim, dims.vocab, chunk)?;
@@ -5034,6 +5378,7 @@ impl BackendModule for MetalBackend {
         kv_len: usize,
         window: Option<usize>,
     ) -> Result<Tensor, OjasError> {
+        self.require_exact("cached_attention_forward")?;
         const OP: &str = "cached_attention_forward";
         let dims = cached_attention_dims(q, k_cache, v_cache, kv_len, window)?;
         let d = u32_dim(OP, dims.head_dim)?;
@@ -5080,6 +5425,7 @@ impl BackendModule for MetalBackend {
     /// [`OjasError::Shape`]; a non-finite `src` writes nothing and is
     /// [`OjasError::NonFinite`] at the next sync point.
     fn kv_cache_write(&self, cache: &mut Tensor, src: &Tensor, at: usize) -> Result<(), OjasError> {
+        self.require_exact("kv_cache_write")?;
         const OP: &str = "kv_cache_write";
         let dims = kv_cache_write_dims(cache, src, at)?;
         let (c, s) = (self.f32(OP, cache)?, self.f32(OP, src)?);
@@ -5117,6 +5463,7 @@ impl BackendModule for MetalBackend {
         biases: &Tensor,
         spec: ojas_core::AffineSpec,
     ) -> Result<Tensor, OjasError> {
+        self.require_exact("dequant_affine_bf16")?;
         const OP: &str = "dequant_affine_bf16";
         let dims = ojas_core::dequant_affine_bf16_dims(packed, scales, biases, spec)?;
         let operands = [
@@ -5190,6 +5537,31 @@ impl BackendModule for MetalBackend {
         self.unique(OP, param)?;
         self.unique(OP, moment1)?;
         self.unique(OP, moment2)?;
+        if self.numerics == Numerics::Exact {
+            let s = AdamWScalars::new(config, step)?;
+            let flags = u32::from(s.decays) | (u32::from(s.one_minus_b1 < 0.5) << 1);
+            let f64_scalars = [
+                s.step_size,
+                s.bc2_sqrt,
+                s.eps,
+                1.0 - s.one_minus_b1,
+                s.one_minus_b1,
+                s.beta2,
+                s.one_minus_b2,
+                s.decay,
+            ];
+            return match self.link.call(Cmd::ExactAdamW {
+                p,
+                g,
+                m,
+                v,
+                flags,
+                f64_scalars,
+            })? {
+                Reply::Done => Ok(()),
+                other => Err(metal_err(format!("{OP}: device returned {other:?}"))),
+            };
+        }
         // In place with no scratch: the device checks the whole step, then
         // writes only if it is finite (see `ojas_adamw_check`).
         match self.link.call(Cmd::AdamW {
@@ -5210,6 +5582,7 @@ impl BackendModule for MetalBackend {
         step: u64,
         grad_scale: f32,
     ) -> Result<(), OjasError> {
+        self.require_exact("adamw_step_batch")?;
         ojas_core::adamw_step_batch_via_scale_grad(self, entries, step, grad_scale)
     }
 
@@ -5220,6 +5593,7 @@ impl BackendModule for MetalBackend {
         momentum: &mut Tensor,
         config: MuonNs5Config,
     ) -> Result<(), OjasError> {
+        self.require_exact("muon_ns5_step")?;
         const OP: &str = "muon_ns5_step";
         let dims = muon_ns5_step_dims(param, grad, momentum)?;
         require_i32_elems(OP, "the parameter", dims.rows as u128 * dims.cols as u128)?;
@@ -5278,6 +5652,7 @@ impl BackendModule for MetalBackend {
         kernel: [usize; 2],
         stride: [usize; 2],
     ) -> Result<Tensor, OjasError> {
+        self.require_exact("max_pool2d_forward")?;
         self.pool_forward(input, kernel, stride)
     }
 
@@ -5291,6 +5666,7 @@ impl BackendModule for MetalBackend {
         kernel: [usize; 2],
         stride: [usize; 2],
     ) -> Result<Tensor, OjasError> {
+        self.require_exact("max_pool2d_backward")?;
         self.pool_backward(input, grad_output, kernel, stride)
     }
 
@@ -5303,6 +5679,7 @@ impl BackendModule for MetalBackend {
         kernel: [usize; 2],
         stride: [usize; 2],
     ) -> Result<Tensor, OjasError> {
+        self.require_exact("avg_pool2d_forward")?;
         self.cnn_avg_pool_forward(input, kernel, stride)
     }
 
@@ -5317,6 +5694,7 @@ impl BackendModule for MetalBackend {
         kernel: [usize; 2],
         stride: [usize; 2],
     ) -> Result<Tensor, OjasError> {
+        self.require_exact("avg_pool2d_backward")?;
         self.cnn_avg_pool_backward(input, grad_output, kernel, stride)
     }
 
@@ -5336,6 +5714,7 @@ impl BackendModule for MetalBackend {
         momentum: f32,
         eps: f32,
     ) -> Result<ojas_core::BatchNormOut, OjasError> {
+        self.require_exact("batch_norm_forward")?;
         self.cnn_batch_norm_forward(
             input,
             weight,
@@ -5360,6 +5739,7 @@ impl BackendModule for MetalBackend {
         grad_output: &Tensor,
         training: bool,
     ) -> Result<ojas_core::AffineGrad, OjasError> {
+        self.require_exact("batch_norm_backward")?;
         self.cnn_batch_norm_backward(
             input,
             weight,
@@ -5386,6 +5766,7 @@ impl BackendModule for MetalBackend {
         grad_output: &Tensor,
         params: Conv2dParams,
     ) -> Result<ConvGrad, OjasError> {
+        self.require_exact("conv2d_backward")?;
         self.conv2d_backward_routed(input, weight, bias, grad_output, params)
     }
 
@@ -5400,6 +5781,7 @@ impl BackendModule for MetalBackend {
         grad_output: &Tensor,
         params: ConvTranspose2dParams,
     ) -> Result<ConvGrad, OjasError> {
+        self.require_exact("conv_transpose2d_backward")?;
         self.conv_transpose2d_backward_routed(input, weight, bias, grad_output, params)
     }
 }
@@ -5518,6 +5900,31 @@ fn ce(
         return Err(OjasError::NonFinite { op });
     }
     let out: &[usize] = if grad { logits.shape() } else { &[] };
+    if be.numerics == Numerics::Exact {
+        let denom = valid as f32;
+        let cmd = if grad {
+            Cmd::ExactCeBwd {
+                logits: la,
+                targets: ta,
+                rows,
+                vocab,
+                has_ignore: ignore.is_some(),
+                ignore_index: ignore.unwrap_or(0),
+                denom,
+            }
+        } else {
+            Cmd::ExactCeFwd {
+                logits: la,
+                targets: ta,
+                rows,
+                vocab,
+                has_ignore: ignore.is_some(),
+                ignore_index: ignore.unwrap_or(0),
+                denom,
+            }
+        };
+        return be.one(op, out, rows as usize, cmd);
+    }
     be.one(
         op,
         out,

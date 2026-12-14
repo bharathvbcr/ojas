@@ -409,15 +409,10 @@ pub(crate) fn sigmoid_backward(
 }
 
 /// torch's `F.softplus` at its defaults (beta 1, threshold 20): `x` above
-/// 20, `log1p(e^x)` otherwise. `e^x` is [`exp_exact`]; `log1p` is taken in
-/// `f64` and rounded once, since `ln(1 + e)` in `f32` loses most of the
-/// result where `a + dt_bias` sits (around -2 to -15).
+/// 20, `log1p(e^x)` otherwise, computed with pure-Rust deterministic math
+/// ([`ojas_core::softplus_exact`], zero libm calls).
 fn softplus(x: f32) -> f32 {
-    if x > 20.0 {
-        x
-    } else {
-        f64::from(exp_exact(x)).ln_1p() as f32
-    }
+    ojas_core::softplus_exact(x)
 }
 
 /// [`ojas_core::BackendModule::gdn_log_decay_forward`]:

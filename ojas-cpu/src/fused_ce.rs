@@ -408,7 +408,7 @@ fn fused(
             total += if others[i] > 0.0 {
                 log1p_exact(others[i])
             } else {
-                maxes[i] + sum.ln() - picked[i]
+                maxes[i] + ojas_core::ln_exact(sum) - picked[i]
             };
         }
 
