@@ -171,11 +171,11 @@ A real Linux kernel: the local `podman-machine-default` VM (applehv, 9 CPUs, 12 
 
 Tracked diff of this lane: about +760 / −80 lines across `ojas-device` (host, plan, lib, manifest, README), `ojas-metal/src` (backend, device, link, lib; the `gpu.rs` hunks there are another session's), `ojas-capi` and `go/ffi.go`. 22 of `go/ffi.go`'s 42 changed lines are gofmt realigning one constant block. New files: about 1,340 non-test Rust lines (`bandwidth`, `topology`, `tuning`, `system`, `sysctl`, capi `profile`, metal `memory`) and about 890 test lines, 141 Go plus 162 Go test lines, and a 57-line example. Most of the growth is the Linux `/sys` readers and their fixture tests. Nothing was deleted: the unwired probe was wired, not replaced.
 
-# Round 2: fail before the work, not part-way
+## Round 2: fail before the work, not part-way
 
 Recorded 2026-10-02 (evening) by the "Ojas system adaptive hardening" session, which took over this lane. The goal: a run that cannot fit is refused before compute is spent, never killed or poisoned part-way, and the plan acts on what it measures. Same labels as above.
 
-## Audit findings
+### Audit findings
 
 Four read-only audits ran: training/inference preflight, budget coverage across backends, the probe and plan, and thread adaptivity. The audit subagents had no DevMap tools, so their caller lists come from Grep over tracked source. DevMap itself then failed mid-session (see Gaps). Each finding below was checked against the code before acting.
 
@@ -199,7 +199,7 @@ Four read-only audits ran: training/inference preflight, budget coverage across 
 | D8 | Found by Gate C on Linux, and caused by this round's own C13: the ceiling rounded the quota up, but std's `available_parallelism` rounds it down. A 1.5-CPU container therefore gave ceiling 1 when std read the quota, and 2 when only the probe did. The doc and the unit test claimed 2. | `plan.rs` `thread_ceiling` | verified; fixed (C17) |
 | D9 | Found by the ojas-78 gauge card (ft-bd5d290e). `partial_allocations_are_released_after_the_final_refusal` and `scratch_cap_is_not_clamped` compare tessl's `current_allocated_bytes` before and after. That is `MTLDevice.currentAllocatedSize` on the one system default device, so any sibling lib test's runtime moved the figure between the two reads: the first failed 2 of 10 `--test-threads=8` runs of the `ojas-metal` lib, and CI hid the rest with `--test-threads=1`. The same race sat in `dropped_partial_buffers_count_toward_a_wait_trigger` (a window delta against `retrying`'s own) and `memory_probe_tracks_residency_and_plans_one_shared_budget` (a per-runtime peak against the process-wide figure). The code under test was never wrong. | `ojas-metal/src/adversarial_oom.rs`, `gpu.rs` and `backend.rs` tests; with a sibling runtime opened inside the window, both comparison tests fail deterministically on the unmodified code | verified; fixed (C20) |
 
-## Changes
+### Changes
 
 | ID | Change | Where |
 | :--- | :--- | :--- |
@@ -219,7 +219,7 @@ Four read-only audits ran: training/inference preflight, budget coverage across 
 | C19 | R7 adopted at the user's request. `MetalMemory` carries `has_unified_memory` from tessl's `DeviceMemoryInfo` (one lock read, not two), and `architecture()` reports `Unified` or `Discrete` from the device itself instead of `Unknown`. The plan therefore puts Metal inside the shared host budget on the device's own word, even where the host profile is `Unknown`. A unit test covers both flags against all three host answers; the live Metal test asserts this machine reports unified memory and that the plan shares the budget. | `ojas-metal/src/memory.rs`, `device.rs`, `backend.rs` tests |
 | C20 | One test-only lock for the device's figure, as C17 does for heap counters, but shared: `gauge::Lease` is held by every runtime a lib test opens (`Worker::open`, `Session::open`, and the `TinyState` and `GateBufs` that clone a session's runtime), and `gauge::Measuring` by every test that reads the figure. A measurement waits for every lease and admits none while it runs, and `gauge::live_bytes` takes it by reference, so a figure read cannot compile without it. A plain mutex would run every device test one at a time and deadlock a test that opens two runtimes, so leases share. A lease belongs to the test that asked for it, including one a backend takes on its device thread, and a queued measurement does not hold new leases out, so its wait is not charged to another test's watchdog. A running measurement does hold them out, for the length of its test body (seconds), and a queued one can win the wakeup ahead of a waiting lease. 10 of 10 parallel lib runs at `--test-threads=8` passed (101 tests each; the lib suite takes 12 to 24 s). | `ojas-metal/src/gauge.rs`, `device.rs`, `gpu.rs`, `adversarial_oom.rs`, `backend.rs` tests |
 
-## Decisions
+### Decisions
 
 - **Nothing raises a budget, ceiling or thread count by default.** The prior ruling stands: every change here refuses earlier or tightens, and the one adaptive sizing (`DEVICE_CPU_AUTO`) is a new value a caller must choose.
 - **Admission under Critical pressure is on by default.** It only refuses, and only work that would allocate, while the kernel is already killing to stay up. A refused call leaves the session and trainer exactly as they were. On Linux, pressure is `Unknown` (PSI is not read), so this is macOS-only today. (Superseded 2026-10-07: Linux reads PSI, below.) Fable confirmed keeping it on: with `E_PRESSURE` distinct (C18), a refused caller can back off and retry the same call.
@@ -228,7 +228,7 @@ Four read-only audits ran: training/inference preflight, budget coverage across 
 - **Batch rows are not bounded by `cfg.batch`.** `step_tokens` documents that rows may differ. The measured-peak check covers a larger step instead: it is refused before compute when an earlier, smaller step's peak no longer fits.
 - **Preflight is a check at one moment, not a reservation.** Sessions draw from one process ceiling and may together oversubscribe it, so another session can take the room between `check_room` and the work. Within one session there is no such race. A prepaid session mode (each session reserving its cap from the ceiling at LOAD) would close it, but that changes which loads succeed. The user adopted it as an opt-in mode (2026-10-08): a caller that chooses it trades refused loads for a session that can never be poisoned by another session's allocation; the default keeps the narrow race described above.
 
-## Verification
+### Verification
 
 All runs were on this machine under the Lappi lead's lock, at `-j 2` and `--test-threads=2`, with load 4–7.
 
@@ -243,7 +243,7 @@ All runs were on this machine under the Lappi lead's lock, at `-j 2` and `--test
 - **Gate E** (about 22:10–22:11, hold "ojasadapt4", after C18): `tests.rs` was formatted through stdin (it was clean at HEAD, so only these hunks moved), and `gofmt -l` was clean. clippy `-D warnings`, all targets, on all seven crates was clean on the final tree, which closes the Gate D caveat. `ojas-capi` lib passed 77, including `every_error_kind_has_a_distinct_prefix_that_go_decodes`, the flipped `critical_pressure_refuses_allocating_calls_and_keeps_save_and_free`, and `a_user_path_never_selects_an_error_kind` with the new `E_PRESSURE` path. **Mutation check:** with the `E_PRESSURE` row removed from `go/ffi.go`, the guard failed ("go/ffi.go does not decode \"ojas:E_PRESSURE: \""); the file was then restored and compared. The engine built, and `go vet` was clean. `go test -a -p 1`: ok in 19.4 s, 555 MiB peak; `TestInBandKindsTable`, `TestInBandErrorPrefixes`, `TestAUserPathNeverSelectsAnErrorKind` and `TestInBandKindsMustLeadTheEngineMessage` passed.
 - **Gate F** (about 22:36, hold "ojasadapt5", after C19), built against tessl HEAD `cf65d9d` plus 30 uncommitted files (working-tree diff sha256 `be52cad41bacfb0b…`; `has_unified_memory` at `src/runtime.rs` 87 and 713). `memory.rs` was formatted through stdin; it was clean at HEAD. clippy `-D warnings`, all targets, on ojas-metal, both with tessl and as the `--no-default-features` stub: clean. The `memory` filter passed 4: `the_device_flag_decides_whether_metal_shares_the_host_budget`, and the live `memory_probe_tracks_residency_and_plans_one_shared_budget`, which asserts this M-series GPU reports unified memory and that the plan shares the budget. The full ojas-metal lib suite passed 56, and `--test training_step` passed 2. Not separately mutation-checked: before C19 the new unit test could not compile, because the field did not exist. Under the old `Unknown` answer, with a host profile of `Unknown`, its `shares == unified` assertion would fail. That is inferred, not run.
 
-## Gaps
+### Gaps
 
 - **DevMap failed mid-session.** At session start it was healthy (generation 3895, fresh). Later, `devmap_status` and `devmap_affected_tests` both returned "database disk image is malformed". It was not repaired from this lane (the store is shared), and the remaining caller checks used `rg -uu`. The four audit subagents had no DevMap tools at all.
 - **No fuzzing or fork-heavy stress.** The machine lock forbids them after two kernel panics on 2026-10-02. Stress here means deterministic sweeps and fault injection (budget squeeze, one byte short, a capacity sweep over 41 caps); `FuzzDecodeProfile` was not run this round.
@@ -256,11 +256,11 @@ All runs were on this machine under the Lappi lead's lock, at `-j 2` and `--test
 - **ojas does not build against committed tessl, and that predates C19.** ojas builds tessl from the sibling checkout (`path = "../../tessl"`). ojas HEAD already calls `Runtime::is_poisoned` (`ojas-metal/src/gpu.rs`, `ojas-qwen35/src/step.rs`) and `Runtime::current_allocated_bytes` (`ojas-metal/src/device.rs`, `ojas-qwen35/src/state.rs`), and neither exists at tessl HEAD `cf65d9d`. Both live only in tessl's uncommitted `src/runtime.rs`, about 340 lines from another session. C19 adds a third such symbol, `DeviceMemoryInfo::has_unified_memory`. Each was checked with `git show HEAD:src/runtime.rs` against the working tree. A reset or stash in tessl breaks the ojas Metal and qwen35 builds. The fix is to commit tessl's `runtime.rs` (the user's call), then pin a tessl revision in ojas. *Dated note (2026-11-16):* `ojas-metal/src/gpu.rs` and `ojas-qwen35/src/step.rs` named here no longer exist (the tiny `gpu.rs` step was retired, and `ojas-qwen35` has no step since `f678ba7`); `current_allocated_bytes` is now called from `ojas-metal/src/gauge.rs:222`. Re-checked 2026-11-16 at tessl HEAD `012eb02` with `git show HEAD:src/runtime.rs`: all three are now committed (`GpuRuntime::is_poisoned` `src/runtime.rs:1572`, `current_allocated_bytes` `:1581`, `DeviceMemoryInfo::has_unified_memory` `:133`).
 - **Only the `Unified` branch runs on a real device here.** tessl is Apple-silicon-only, so `Discrete` is covered only by the unit test's constructed readings.
 
-# GPU memory accounting (2026-10-07)
+## GPU memory accounting (2026-10-07)
 
 Task `ft-748ed8b545133b8290a2c4714916a5cf`, worktree `wire-gpu-memory-probes-into-resourceplan-ce0a01d4`. A budget that never consulted the device could admit a plan the device cannot hold; this round wires the probes into the plan and makes the uncharged GPU memory bounded, reported or trimmable.
 
-## Findings (re-read before the change)
+### Findings (re-read before the change)
 
 | ID | Finding | Evidence |
 | :--- | :--- | :--- |
@@ -272,7 +272,7 @@ Task `ft-748ed8b545133b8290a2c4714916a5cf`, worktree `wire-gpu-memory-probes-int
 | G6 | wgpu failed an allocation OOM at once while up to `POOL_CAP_BYTES` of idle buffers stayed pooled; `trim_pool` had no library caller. | `context.rs` `alloc`, `mapped`, `read` |
 | G7 | A wgpu context drop that timed out held its queue, device and a thread with nothing counting or bounding them. | `context.rs` `Inner::drop` |
 
-## Changes
+### Changes
 
 | ID | Change | Where |
 | :--- | :--- | :--- |
@@ -289,7 +289,7 @@ Task `ft-748ed8b545133b8290a2c4714916a5cf`, worktree `wire-gpu-memory-probes-int
 
 | H11 | The Go heap-ceiling abort (below, found pre-existing): `Tensor::to_f32_vec`/`to_u32_vec` copy through `try_reserve_exact`, so a heap refusal is `CapacityExceeded` (cap and live 0, as `to_ne_bytes` already reported), and `trainer::fresh` builds the CPU copy straight from the host window, one fallible allocation instead of two. | `ojas-core/src/tensor.rs`, `ojas-model/src/trainer.rs` |
 
-## Decisions (Fable review, 2026-10-08)
+### Decisions (Fable review, 2026-10-08)
 
 - **The wgpu park race** (Fable): the first H10 draft parked by compare-and-swap and then incremented, so a thread finishing between the two decremented first and the count wrapped. Fixed as H10 describes; `parking_and_reaping_race_without_wrapping_the_count` runs 5000 park/reap races with a watcher that fails on any count past 1.
 - **The host cut stays for a unified device.** `device_budget` starts a shares-host device from `budget_bytes` (the host plan's cut), not the caller's number: the Metal working set and host RAM are one pool, so a budget the host cannot back is not one the device can.
@@ -298,7 +298,7 @@ Task `ft-748ed8b545133b8290a2c4714916a5cf`, worktree `wire-gpu-memory-probes-int
 - **The profile's wgpu flag opens and drops a context**, so on a host already at `MAX_PARKED_DROPS` the profile itself is refused, and its drop can take a parked slot if the device hangs. That is the bound every open honours, and the fields report it.
 - **The Go decoder** refuses a device block cut part-way (`profileFields < n < allProfileFields`) and flag or probe values out of range, instead of reading zeros as measurements.
 
-## Verification (macOS M5 Pro and the local Podman VM, under `mac_heavy.sh`, `-j 2`)
+### Verification (macOS M5 Pro and the local Podman VM, under `mac_heavy.sh`, `-j 2`)
 
 - **Failing first** (window 1, `git archive HEAD` plus only the new test): `a_metal_budget_past_the_device_working_set_is_planned_down` failed: "the session budget 52613349376 is past the device's working set 51539607552 (caller 52613349376)". ojas-device baseline: 74 passed.
 - **After** (window 4): clippy `-D warnings`, all targets, on ojas-device, ojas-metal, ojas-wgpu and ojas-capi: clean. ojas-device 78 passed; ojas-wgpu lib 32 and `tests/drop.rs` 1; ojas-capi lib 83 (the failing-first test now passes, plus the Metal and wgpu profile-flag tests). ojas-metal lib 64 passed in window 3, after the two persistent-failure tests were moved from 2 to 3 injected failures (there are now three attempts; both still fail every one).
@@ -307,7 +307,7 @@ Task `ft-748ed8b545133b8290a2c4714916a5cf`, worktree `wire-gpu-memory-probes-int
 - **Go** (windows 5 and 6, against this tree's `libgusset.a`): `go vet` clean (window 2); `go test -a -p 1 -skip TestHeapCeilingIsACleanError ./...` ok in 19.9 s, peak RSS 538 MiB, including `TestDeviceProfileShowsTheMetalProbeAndItsRoom` (Apple silicon: shares host, shared budget, room at most the host budget) and `TestDeviceProfileShowsTheWgpuProbe` (room unknown). Window 5 caught one stale expectation of mine: the appended-fields decoder case used 23 fields, which now reach the device fields; it now appends past all 30.
 - **Pre-existing, not this change:** `TestHeapCeilingIsACleanError` aborts the Go test binary ("memory allocation of 8388608 bytes failed", an infallible `Tensor::to_f32_vec` in `ojas_model::trainer::fresh`). It aborts identically on the unmodified tree (window 4, `ojas-wire-base`), and it kills every Go test after it in the binary.
 
-## Gaps
+### Gaps
 
 - Pressure under real stall was not induced on Linux (only `Normal` was read live); the thresholds are covered by fixture tests. (Superseded 2026-10-10: `scripts/linux_device_check.sh` induces it, below.)
 - `Discrete` stays unit-tested only: no discrete GPU here.
@@ -315,11 +315,11 @@ Task `ft-748ed8b545133b8290a2c4714916a5cf`, worktree `wire-gpu-memory-probes-int
 - The Metal pool cap (budget/4, at most 1 GiB) can lower pool hits for a model whose per-step temporaries pass it. No benchmark was run; no speed claim is made either way.
 - The Qwen35Step pool cap is task ft-c57c98e0, not this one. (Dated note, 2026-11-16: `ojas-qwen35` no longer has `Qwen35Step`.)
 
-# Honest device memory (2026-10-10)
+## Honest device memory (2026-10-10)
 
 Task `ft-748ed8b545133b8290a2c4714916a5cf` (`tasks/gp-device-memory-probes.md`), worktree `honest-device-memory-uncharged-metal-hyb-44d9debd`: the criteria the 2026-10-07 round left open. Memory the device allocates for a call is charged to the call, or bounded and documented; a budget the plan cut is visible to the caller; and the Linux pressure path runs from a committed script instead of a one-off manual run.
 
-## Findings (re-read before the change)
+### Findings (re-read before the change)
 
 | ID | Finding | Evidence |
 | :--- | :--- | :--- |
@@ -330,7 +330,7 @@ Task `ft-748ed8b545133b8290a2c4714916a5cf` (`tasks/gp-device-memory-probes.md`),
 | J5 | LOAD, NEW and RESUME replied `id, tensors`; a budget the device plan cut (2026-10-07, H2) was invisible to the caller. `MetalBackend::with_budget` was documented as test-only and `#[doc(hidden)]`, yet `model::open` uses it on that production path. | `engine.rs` op table; `backend.rs` |
 | J6 | Linux PSI and architecture were proven by a manual run that read `Normal` only; no committed runner, and no live `E_PRESSURE`. | 2026-10-07 Gaps above |
 
-## Changes
+### Changes
 
 | ID | Change | Where |
 | :--- | :--- | :--- |
@@ -345,7 +345,7 @@ Task `ft-748ed8b545133b8290a2c4714916a5cf` (`tasks/gp-device-memory-probes.md`),
 | K9 | The plan sets aside the Metal backend's uncharged `mem_cap` bytes (ft-8ce3348b). Dropped buffers wait for a waited commit (`freed_since_wait`, under one memory cap) and an op's temporaries wait for one too (`alloc_since_wait`, under another); neither is charged to the `Budget`, and the room had subtracted only residency and the pool cache. `MetalMemory` gains `mem_cap`, read by the device thread from `Book::mem_cap` when it answers `Cmd::Memory` (no command: it neither counts toward nor fires the commit triggers, and it is serialized with any `set_mem_cap` by the device channel, so the probe reports the cap in force, never the opening default), and its `pool_cache_bytes()` is `pool_cache_cap + 2 * mem_cap`, as K4 folded wgpu's staging cache into the same figure. `pool_cache_cap` itself stays the tessl pool cap. The Go decoder and the wire are unchanged: `DevicePoolCacheBytes` already carries `plan.device_pool_cache[0]`, so the field count stays 30 and only the value (now up to 3 GiB at a 4 GiB budget or more, was 1 GiB) and the doc comments in `go/` and `ojas-capi/src/profile.rs` change. The figure does not cover the one command that passes the cap: its temporaries are charged while it runs and uncharged once it drops them. | `ojas-metal/src/{device,memory,backend}.rs`, `ojas-device/src/plan.rs`, `ojas-capi/src/profile.rs`, `go/{profile,api}.go` |
 | K10 | `MetalBackend::set_mem_cap` and `mem_cap` leave `#[doc(hidden)]` as documented public methods (ft-580e6c40), with the two defects a documented API must not ship with fixed. (L-a) The getter was a full device command: it ran `recycle_freed` and `after_command` and bumped the command count, so reading the cap could itself start a `freed` or `mem_cap` wait. It is now `memory()?.mem_cap`, answered by `serve()` like any `Cmd::Memory`: no wait, no commit, no command count, and it answers on a poisoned backend. It queues behind work already submitted, as `memory()` does, and sees every set that has returned; no host mirror exists, so there is no second copy to go stale under two concurrent sets. (L-b) A refused set ran `recycle_freed` before it refused, and on a poisoned backend a refused zero answered `Poisoned`. The check (`link::check_mem_cap`: zero, or above the opening budget, is `OutOfRange`) now runs on the host in `set_mem_cap`, before any command, against the opening budget kept on `Link`; the device-side copy of the check and `Book::budget_cap` are gone, as are `Cmd::MemCap { set: Option }` and `Reply::Cap` (`Cmd::SetMemCap { bytes }` replies `Done`). A cap in range is still a device command, and a poisoned backend answers it `Poisoned`. The default cap (`min(1 GiB, budget / 4)`) is unchanged. | `ojas-metal/src/{backend,device,link}.rs`, `ojas-metal/tests/mem_cap_setter.rs` |
 
-## Decisions
+### Decisions
 
 - **Charge the copies, do not remove them.** tessl's row-local kernels have no byte-offset argument and its GEMMs require 16-byte alignment; teaching tessl offsets is a kernel change in another repo. Charging the copy is exact and keeps the fast path (aligned operands copy nothing and charge nothing).
 - **Wait on frees rather than defer them.** Deferring a `Free` until the next waited commit would keep the budget charge on memory the caller dropped, so a session near its budget would be refused for memory it no longer holds. Waiting once past the memory cap keeps the charge honest and bounds the device side.
@@ -364,7 +364,7 @@ Task `ft-748ed8b545133b8290a2c4714916a5cf` (`tasks/gp-device-memory-probes.md`),
   - The same-cgroup device test is removed (K8), not repaired, so the live probe has one owner.
   - The podman-only runner and the delegated wgpu OOM class are accepted.
 
-## Verification (macOS M5 Pro and the local Podman VM, under `mac_heavy.sh`, `-j 2`)
+### Verification (macOS M5 Pro and the local Podman VM, under `mac_heavy.sh`, `-j 2`)
 
 - **Failing first** (`git archive HEAD` plus only the new tests, its own target dir):
   - `offset_operands_charge_the_copies_the_device_makes` failed at its first op: "conv: shifted operands must charge their 704 copied bytes; left 576, right 1280".
@@ -406,7 +406,7 @@ Task `ft-748ed8b545133b8290a2c4714916a5cf` (`tasks/gp-device-memory-probes.md`),
 - **A run hazard found on the way, not a code change:**
   - The HEAD mirror and the worktree first shared one target dir. Cargo gave both trees' crates the same unit hashes, so one "after" run executed the HEAD wgpu test binary (its panic named the HEAD file's line). The mirror now has its own target dir, and the touched crates were cleaned before the run above.
 
-## Gaps
+### Gaps
 
 - **wgpu's out-of-memory error class** is not changed here; `gp-oom-error-class` owns it for every GPU backend.
 - **Temporaries still uncharged, all small.** They come from a read-only audit of every device-thread allocation, and only the classes above were re-run here.
