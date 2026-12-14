@@ -397,6 +397,45 @@ impl<B: Backend> Eval<B> {
     ) -> Result<(), OjasError> {
         self.backend.kv_cache_write(cache, src, at)
     }
+
+    /// [`ojas_core::BackendModule::chunked_gdn_forward`] with an optional
+    /// recurrent `initial_state` `[B, H, Dk, Dv]`, returning `(output,
+    /// final_state)`.
+    pub fn gdn_with_state(
+        &mut self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        g: &Tensor,
+        beta: &Tensor,
+        initial_state: Option<&Tensor>,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        let out = self.backend.chunked_gdn_forward(GdnInputs {
+            q,
+            k,
+            v,
+            g,
+            beta,
+            initial_state,
+        })?;
+        Ok((out.output, out.final_state))
+    }
+
+    /// [`ojas_core::BackendFloat::concat`]: concatenate `inputs` along `axis`.
+    pub fn concat(&mut self, inputs: &[&Tensor], axis: usize) -> Result<Tensor, OjasError> {
+        self.backend.concat(inputs, axis)
+    }
+
+    /// [`ojas_core::BackendFloat::slice`]: copy `start..start + len` along `axis`.
+    pub fn slice(
+        &mut self,
+        input: &Tensor,
+        axis: usize,
+        start: usize,
+        len: usize,
+    ) -> Result<Tensor, OjasError> {
+        self.backend.slice(input, axis, start, len)
+    }
 }
 
 impl<B: Backend> Graph for Eval<B> {

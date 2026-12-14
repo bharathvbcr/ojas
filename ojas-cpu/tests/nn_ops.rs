@@ -167,3 +167,264 @@ fn dropout_and_ops_charge_budget_and_refuse_on_overflow() {
         Err(OjasError::CapacityExceeded { .. })
     ));
 }
+
+#[test]
+fn new_broadcast_unary_reduce_matmul_and_losses_are_bit_identical_across_threads() {
+    let b = Budget::new(64 << 20);
+    // Large enough to split across threads (> CHUNK = 16384).
+    let rows = 512usize;
+    let cols = 64usize;
+    let a = Tensor::randn_seeded(&[rows, cols], 201, 1, &b).unwrap();
+    let bv = Tensor::randn_seeded(&[1, cols], 201, 2, &b).unwrap();
+    let pos_b_raw: Vec<f32> = Tensor::rand_seeded(&[1, cols], 201, 3, &b)
+        .unwrap()
+        .to_f32_vec()
+        .unwrap()
+        .into_iter()
+        .map(|v| 0.5 + 2.0 * v)
+        .collect();
+    let pos_b = Tensor::from_f32(&pos_b_raw, &[1, cols], &b).unwrap();
+    let gy = Tensor::randn_seeded(&[rows, cols], 201, 4, &b).unwrap();
+    let gy_red = Tensor::randn_seeded(&[rows], 201, 5, &b).unwrap();
+
+    let prob_p_raw: Vec<f32> = Tensor::rand_seeded(&[rows, cols], 201, 6, &b)
+        .unwrap()
+        .to_f32_vec()
+        .unwrap()
+        .into_iter()
+        .map(|v| 0.05 + 0.9 * v)
+        .collect();
+    let prob_p = Tensor::from_f32(&prob_p_raw, &[rows, cols], &b).unwrap();
+    let prob_t_raw: Vec<f32> = Tensor::rand_seeded(&[rows, cols], 201, 7, &b)
+        .unwrap()
+        .to_f32_vec()
+        .unwrap()
+        .into_iter()
+        .map(|v| 0.05 + 0.9 * v)
+        .collect();
+    let prob_t = Tensor::from_f32(&prob_t_raw, &[rows, cols], &b).unwrap();
+    let targets_u32: Vec<u32> = (0..rows).map(|i| (i % cols) as u32).collect();
+    let targets = Tensor::from_u32(&targets_u32, &[rows], &b).unwrap();
+
+    // Batched broadcast matmul: [2, 3, 16, 12] @ [1, 3, 12, 8] -> [2, 3, 16, 8]
+    let ma = Tensor::randn_seeded(&[2, 3, 16, 12], 202, 1, &b).unwrap();
+    let mb = Tensor::randn_seeded(&[1, 3, 12, 8], 202, 2, &b).unwrap();
+    let mg = Tensor::randn_seeded(&[2, 3, 16, 8], 202, 3, &b).unwrap();
+
+    let run = |threads: usize| -> Vec<Vec<u32>> {
+        let be = cpu(threads);
+        let mut out = Vec::new();
+
+        out.push(bits(&be.broadcast_sub_forward(&a, &bv).unwrap()));
+        let (ga, gb) = be.broadcast_sub_backward(&a, &bv, &gy).unwrap();
+        out.push(bits(&ga));
+        out.push(bits(&gb));
+
+        out.push(bits(&be.broadcast_div_forward(&a, &pos_b).unwrap()));
+        let (ga, gb) = be.broadcast_div_backward(&a, &pos_b, &gy).unwrap();
+        out.push(bits(&ga));
+        out.push(bits(&gb));
+
+        out.push(bits(&be.abs_forward(&a).unwrap()));
+        out.push(bits(&be.abs_backward(&a, &gy).unwrap()));
+
+        out.push(bits(&be.neg_forward(&a).unwrap()));
+        out.push(bits(&be.neg_backward(&gy).unwrap()));
+
+        out.push(bits(&be.clamp_forward(&a, -0.5, 0.75).unwrap()));
+        out.push(bits(&be.clamp_backward(&a, &gy, -0.5, 0.75).unwrap()));
+
+        out.push(bits(&be.reduce_max(&a, 1).unwrap()));
+        out.push(bits(&be.reduce_max_backward(&a, &gy_red, 1).unwrap()));
+
+        out.push(bits(&be.reduce_min(&a, 1).unwrap()));
+        out.push(bits(&be.reduce_min_backward(&a, &gy_red, 1).unwrap()));
+
+        let lsm = be.log_softmax_forward(&a).unwrap();
+        out.push(bits(&lsm));
+        out.push(bits(&be.log_softmax_backward(&lsm, &gy).unwrap()));
+
+        out.push(bits(&be.matmul_forward(&ma, &mb).unwrap()));
+        let (gma, gmb) = be.matmul_backward(&ma, &mb, &mg).unwrap();
+        out.push(bits(&gma));
+        out.push(bits(&gmb));
+
+        out.push(bits(&be.bce_loss_forward(&prob_p, &prob_t).unwrap()));
+        out.push(bits(&be.bce_loss_backward(&prob_p, &prob_t).unwrap()));
+
+        out.push(bits(&be.bce_with_logits_forward(&a, &prob_t).unwrap()));
+        out.push(bits(&be.bce_with_logits_backward(&a, &prob_t).unwrap()));
+
+        out.push(bits(&be.kl_div_forward(&lsm, &prob_t).unwrap()));
+        out.push(bits(&be.kl_div_backward(&lsm, &prob_t).unwrap()));
+
+        out.push(bits(&be.nll_loss_forward(&lsm, &targets, Some(0)).unwrap()));
+        out.push(bits(
+            &be.nll_loss_backward(&lsm, &targets, Some(0)).unwrap(),
+        ));
+
+        out
+    };
+
+    let t1 = run(1);
+    let t2 = run(2);
+    let t4 = run(4);
+    assert_eq!(t1, t2, "1 vs 2 threads differed under Numerics::Exact");
+    assert_eq!(t1, t4, "1 vs 4 threads differed under Numerics::Exact");
+}
+
+#[test]
+fn new_ops_numerical_identities_and_edge_cases() {
+    let b = Budget::new(1 << 20);
+    let be = cpu(1);
+
+    // log_softmax + nll_loss matches cross_entropy_mean
+    let logits = Tensor::from_f32(&[1.2, -0.4, 0.8, -1.0, 2.5, 0.3], &[2, 3], &b).unwrap();
+    let targets = Tensor::from_u32(&[2, 1], &[2], &b).unwrap();
+    let lsm = be.log_softmax_forward(&logits).unwrap();
+    let nll = be.nll_loss_forward(&lsm, &targets, None).unwrap();
+    let ce = be
+        .cross_entropy_mean_forward(&logits, &targets, None)
+        .unwrap();
+    assert!((nll.item_f32().unwrap() - ce.item_f32().unwrap()).abs() < 1e-6);
+
+    // bce_with_logits handles extreme logits without overflow
+    let extreme = Tensor::from_f32(&[-80.0, 80.0, 0.0, 50.0], &[4], &b).unwrap();
+    let t = Tensor::from_f32(&[0.0, 1.0, 0.5, 0.0], &[4], &b).unwrap();
+    let bce_l = be.bce_with_logits_forward(&extreme, &t).unwrap();
+    assert!(bce_l.item_f32().unwrap().is_finite());
+    let bce_g = be.bce_with_logits_backward(&extreme, &t).unwrap();
+    assert!(bce_g.to_f32_vec().unwrap().iter().all(|v| v.is_finite()));
+
+    // reduce_max / reduce_min tie-breaking sends gradient to lowest index
+    let tied = Tensor::from_f32(&[1.0, 3.0, 3.0, 2.0], &[1, 4], &b).unwrap();
+    let go = Tensor::from_f32(&[7.0], &[1], &b).unwrap();
+    let gmax = be
+        .reduce_max_backward(&tied, &go, 1)
+        .unwrap()
+        .to_f32_vec()
+        .unwrap();
+    assert_eq!(gmax, vec![0.0, 7.0, 0.0, 0.0]);
+    let tied_min = Tensor::from_f32(&[2.0, -1.0, -1.0, 3.0], &[1, 4], &b).unwrap();
+    let gmin = be
+        .reduce_min_backward(&tied_min, &go, 1)
+        .unwrap()
+        .to_f32_vec()
+        .unwrap();
+    assert_eq!(gmin, vec![0.0, 7.0, 0.0, 0.0]);
+
+    // abs_backward at 0.0 produces 0.0; clamp_backward at boundary passes grad
+    let x = Tensor::from_f32(&[-2.0, 0.0, 2.0], &[3], &b).unwrap();
+    let g = Tensor::from_f32(&[5.0, 5.0, 5.0], &[3], &b).unwrap();
+    assert_eq!(
+        be.abs_backward(&x, &g).unwrap().to_f32_vec().unwrap(),
+        vec![-5.0, 0.0, 5.0]
+    );
+    assert_eq!(
+        be.clamp_backward(&x, &g, -1.0, 2.0)
+            .unwrap()
+            .to_f32_vec()
+            .unwrap(),
+        vec![0.0, 5.0, 5.0]
+    );
+
+    // kl_div handles q == 0 cleanly (0 * log(0) == 0)
+    let lp = Tensor::from_f32(&[-1.0, -2.0], &[2], &b).unwrap();
+    let q = Tensor::from_f32(&[0.0, 1.0], &[2], &b).unwrap();
+    let kl = be.kl_div_forward(&lp, &q).unwrap().item_f32().unwrap();
+    assert!((kl - 1.0).abs() < 1e-6); // (0 + 1*(0 - (-2))) / 2 = 1.0
+    assert_eq!(
+        be.kl_div_backward(&lp, &q).unwrap().to_f32_vec().unwrap(),
+        vec![0.0, -0.5]
+    );
+}
+
+#[test]
+fn new_ops_domain_and_shape_refusals() {
+    let b = Budget::new(1 << 20);
+    let be = cpu(1);
+    let x = Tensor::from_f32(&[0.5, 0.5], &[2], &b).unwrap();
+    let bad_hi = Tensor::from_f32(&[0.5, 1.2], &[2], &b).unwrap();
+    let bad_lo = Tensor::from_f32(&[-0.1, 0.5], &[2], &b).unwrap();
+    let boundary = Tensor::from_f32(&[0.0, 0.5], &[2], &b).unwrap();
+    let zero = Tensor::from_f32(&[0.0], &[1], &b).unwrap();
+
+    assert!(matches!(
+        be.broadcast_div_forward(&x, &zero),
+        Err(OjasError::NonFinite {
+            op: "broadcast_div_forward"
+        })
+    ));
+    assert!(matches!(
+        be.clamp_forward(&x, 2.0, 1.0),
+        Err(OjasError::OutOfRange {
+            op: "clamp_forward",
+            ..
+        })
+    ));
+    assert!(matches!(
+        be.bce_loss_forward(&bad_hi, &x),
+        Err(OjasError::OutOfRange {
+            op: "bce_loss_forward",
+            ..
+        })
+    ));
+    assert!(matches!(
+        be.bce_loss_forward(&bad_lo, &x),
+        Err(OjasError::OutOfRange {
+            op: "bce_loss_forward",
+            ..
+        })
+    ));
+    assert!(matches!(
+        be.bce_loss_forward(&boundary, &x),
+        Err(OjasError::NonFinite {
+            op: "bce_loss_forward"
+        })
+    ));
+    assert!(matches!(
+        be.bce_loss_backward(&boundary, &x),
+        Err(OjasError::NonFinite {
+            op: "bce_loss_backward"
+        })
+    ));
+    assert!(matches!(
+        be.kl_div_forward(&x, &bad_lo),
+        Err(OjasError::OutOfRange {
+            op: "kl_div_forward",
+            ..
+        })
+    ));
+    assert!(matches!(
+        be.kl_div_backward(&x, &bad_lo),
+        Err(OjasError::OutOfRange {
+            op: "kl_div_backward",
+            ..
+        })
+    ));
+    let lp2d = Tensor::from_f32(&[-1.0, -1.0], &[1, 2], &b).unwrap();
+    let bad_target = Tensor::from_u32(&[2], &[1], &b).unwrap();
+    assert!(matches!(
+        be.nll_loss_forward(&lp2d, &bad_target, None),
+        Err(OjasError::OutOfRange {
+            op: "nll_loss_forward",
+            ..
+        })
+    ));
+    let ignored_all = Tensor::from_u32(&[0], &[1], &b).unwrap();
+    assert!(matches!(
+        be.nll_loss_forward(&lp2d, &ignored_all, Some(0)),
+        Err(OjasError::NonFinite {
+            op: "nll_loss_forward"
+        })
+    ));
+    let m1 = Tensor::from_f32(&[1.0; 6], &[2, 3], &b).unwrap();
+    let m2 = Tensor::from_f32(&[1.0; 8], &[2, 4], &b).unwrap();
+    assert!(matches!(
+        be.matmul_forward(&m1, &m2),
+        Err(OjasError::Shape {
+            op: "matmul_forward",
+            ..
+        })
+    ));
+}
