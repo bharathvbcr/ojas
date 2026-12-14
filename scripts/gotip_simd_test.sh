@@ -19,6 +19,8 @@ BIN="$tmp/bin"
 LOG="$tmp/log"
 mkdir -p "$ROOT/scripts" "$ROOT/go" "$STUBS" "$BIN"
 for s in gotip.sh simd_bench.sh; do cp "$SRC/$s" "$ROOT/scripts/$s"; done
+printf '#!/usr/bin/env bash\necho "gen-pkgconfig $*" >>"$STUB_LOG"\n' >"$ROOT/go/gen-pkgconfig.sh"
+chmod +x "$ROOT/go/gen-pkgconfig.sh"
 
 stub() { printf '#!/usr/bin/env bash\n%s\n' "$2" >"$STUBS/$1"; chmod +x "$STUBS/$1"; }
 stub uname 'echo "${STUB_UNAME:-Darwin}"'
@@ -69,9 +71,9 @@ has "NOT RUN: gotip is not on PATH" && reason_has "gotip is not on PATH"; check 
 run gotip.sh -- uname cargo gotip
 [[ "$rc" -eq 0 ]] && log_has "gotip test -a -tags gusset_pkgconfig -count=1 -timeout 20m ./..."; check "gotip.sh present: runs gotip test with -a (got $rc)" $?
 log_has "cargo build --offline -p ojas-gusset-engine"; check "gotip.sh present: builds the staticlib first" $?
-grep -q 'PKG_CONFIG_PATH=.*/go$' "$LOG"; check "gotip.sh on Darwin: PKG_CONFIG_PATH is go/" $?
+grep -q 'gen-pkgconfig --os darwin' "$LOG" && grep -q 'PKG_CONFIG_PATH=.*/go/\.pkgconfig$' "$LOG"; check "gotip.sh on Darwin: gen-pkgconfig --os darwin and PKG_CONFIG_PATH is go/.pkgconfig" $?
 run gotip.sh STUB_UNAME=Linux -- uname cargo gotip
-grep -q 'PKG_CONFIG_PATH=.*/go/linux$' "$LOG"; check "gotip.sh on Linux: PKG_CONFIG_PATH is go/linux" $?
+grep -q 'gen-pkgconfig --os linux' "$LOG" && grep -q 'PKG_CONFIG_PATH=.*/go/\.pkgconfig$' "$LOG"; check "gotip.sh on Linux: gen-pkgconfig --os linux and PKG_CONFIG_PATH is go/.pkgconfig" $?
 run gotip.sh STUB_UNAME=Plan9 -- uname cargo gotip
 [[ "$rc" -eq 1 ]] && has "Plan9"; check "gotip.sh on an unsupported OS: exits 1 naming it (got $rc)" $?
 run gotip.sh STUB_GOTIP_VERSION_FAIL=1 -- uname cargo gotip

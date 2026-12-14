@@ -44,8 +44,8 @@ wildcards = "deny"
 allow-wildcard-paths = true
 
 [sources]
-# crates.io only. tessl and gusset are path dependencies, not git sources.
+# crates.io plus the pinned gusset git repository (not published on crates.io).
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = []
+allow-git = ["https://github.com/bharathvbcr/gusset"]

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -987,35 +988,44 @@ func TestCancelledContextIsAContextError(t *testing.T) {
 }
 
 func TestPkgconfigNamesAppleFrameworks(t *testing.T) {
-	for _, path := range []string{"gusset.pc", "release/gusset.pc"} {
-		body, err := os.ReadFile(path)
+	gen := func(t *testing.T, osName, profile string) string {
+		t.Helper()
+		outDir := t.TempDir()
+		cmd := exec.Command("./gen-pkgconfig.sh", "--os", osName, "--profile", profile, "--out", outDir)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("gen-pkgconfig.sh --os %s --profile %s failed: %v\n%s", osName, profile, err, out)
+		}
+		body, err := os.ReadFile(filepath.Join(outDir, "gusset.pc"))
 		if err != nil {
 			t.Fatal(err)
 		}
 		text := string(body)
+		if strings.Contains(text, "devtools/gusset") {
+			t.Fatalf("generated gusset.pc (%s/%s) must not reference devtools/gusset:\n%s", osName, profile, text)
+		}
+		if !strings.Contains(text, "Version: 0.0.3") {
+			t.Fatalf("generated gusset.pc (%s/%s) must declare Version: 0.0.3:\n%s", osName, profile, text)
+		}
+		return text
+	}
+
+	debug := gen(t, "darwin", "debug")
+	release := gen(t, "darwin", "release")
+	for name, text := range map[string]string{"darwin/debug": debug, "darwin/release": release} {
 		for _, fragment := range []string{"-framework Metal", "-framework Foundation", "-framework QuartzCore", "-framework CoreFoundation", "-framework CoreGraphics", "-framework Accelerate", "-framework AudioToolbox", "-framework AVFoundation", "-framework CoreMedia", "-framework CoreVideo", "-framework ImageIO", "-framework VideoToolbox", "-lobjc"} {
 			if !strings.Contains(text, fragment) {
-				t.Fatalf("%s missing %s", path, fragment)
+				t.Fatalf("%s gusset.pc missing %s", name, fragment)
 			}
 		}
 	}
-	debug, err := os.ReadFile("gusset.pc")
-	if err != nil {
-		t.Fatal(err)
+	if !strings.Contains(debug, "target/debug") || !strings.Contains(release, "target/release") {
+		t.Fatal("generated pc files do not name distinct profiles")
 	}
-	release, err := os.ReadFile("release/gusset.pc")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(debug), "target/debug") || !strings.Contains(string(release), "target/release") {
-		t.Fatal("pc files do not name distinct profiles")
-	}
-	linux, err := os.ReadFile("linux/gusset.pc")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(linux), "-framework") || !strings.Contains(string(linux), "target/debug") || !strings.Contains(string(linux), "-lgusset") {
-		t.Fatalf("linux/gusset.pc must link target/debug libgusset without Apple frameworks:\n%s", linux)
+
+	linux := gen(t, "linux", "debug")
+	if strings.Contains(linux, "-framework") || !strings.Contains(linux, "target/debug") || !strings.Contains(linux, "-lgusset") {
+		t.Fatalf("linux gusset.pc must link target/debug libgusset without Apple frameworks:\n%s", linux)
 	}
 }
 

@@ -1,17 +1,18 @@
 name: test
 
-# ojas builds against two sibling repositories through path dependencies:
-#   ojas-capi -> ../../devtools/gusset (relative to this checkout's parent)
+# ojas builds against one sibling repository through path dependencies:
 #   ojas-metal -> tessl (macOS-only dependency; cargo still reads its manifest
 #                 on every platform to build the lock graph)
-# Both are public: github.com/bharathvbcr/gusset and github.com/bharathvbcr/tessl.
-# The checkout layout below reproduces the relative paths:
+# tessl is public: github.com/bharathvbcr/tessl.
+# gusset is pinned to release tag v0.0.3 in Cargo.toml and go/go.mod, so no
+# sibling devtools/gusset checkout is required for normal CI runs.
+# The checkout layout below reproduces the tessl relative path:
 #   $GITHUB_WORKSPACE/code/research/ojas
 #   $GITHUB_WORKSPACE/code/research/tessl
-#   $GITHUB_WORKSPACE/code/devtools/gusset
 #
-# GUSSET_REF and TESSL_REF pick the sibling commits. They default to main; a
-# run only reproduces a local tree whose sibling changes have been pushed.
+# TESSL_REF picks the sibling tessl commit (defaults to main).
+# Manual workflow_dispatch runs may also pass gusset_ref to test an alternate
+# gusset commit via a temporary Cargo patch and Go replace inside that run.
 
 on:
   push:
@@ -19,8 +20,8 @@ on:
   workflow_dispatch:
     inputs:
       gusset_ref:
-        description: gusset ref
-        default: main
+        description: Optional gusset ref override (empty uses pinned v0.0.3 tag)
+        default: ""
       tessl_ref:
         description: tessl ref
         default: main
@@ -36,7 +37,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  GUSSET_REF: ${{ inputs.gusset_ref || 'main' }}
+  GUSSET_REF: ${{ inputs.gusset_ref || '' }}
   TESSL_REF: ${{ inputs.tessl_ref || 'main' }}
   OJAS: code/research/ojas
   GO_VERSION: "1.27.x"
@@ -51,10 +52,16 @@ jobs:
         with:
           path: code/research/ojas
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: github.event_name == 'workflow_dispatch' && env.GUSSET_REF != ''
         with:
           repository: bharathvbcr/gusset
           ref: ${{ env.GUSSET_REF }}
           path: code/devtools/gusset
+      - name: Apply temporary Cargo patch for custom GUSSET_REF
+        if: github.event_name == 'workflow_dispatch' && env.GUSSET_REF != ''
+        working-directory: ${{ env.OJAS }}
+        run: |
+          printf '\n[patch."https://github.com/bharathvbcr/gusset"]\ngusset = { path = "../../devtools/gusset/crates/gusset" }\n' >> .cargo/config.toml
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/tessl
@@ -97,7 +104,11 @@ jobs:
         # to fire, and word splitting that skipped a manifest path containing a
         # space).
         run: ./scripts/check_siblings_test.sh
-      - name: fmt (ojas packages only, not the tessl/gusset path deps)
+      - name: Go and Cargo gusset versions match
+        if: env.GUSSET_REF == ''
+        working-directory: ${{ env.OJAS }}
+        run: ./scripts/check_gusset_parity.sh
+      - name: fmt (ojas packages only, not the tessl path dep)
         working-directory: ${{ env.OJAS }}
         run: ./scripts/fmt_check.sh
       - name: clippy
@@ -160,10 +171,16 @@ jobs:
         with:
           path: code/research/ojas
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: github.event_name == 'workflow_dispatch' && env.GUSSET_REF != ''
         with:
           repository: bharathvbcr/gusset
           ref: ${{ env.GUSSET_REF }}
           path: code/devtools/gusset
+      - name: Apply temporary Cargo patch for custom GUSSET_REF
+        if: github.event_name == 'workflow_dispatch' && env.GUSSET_REF != ''
+        working-directory: ${{ env.OJAS }}
+        run: |
+          printf '\n[patch."https://github.com/bharathvbcr/gusset"]\ngusset = { path = "../../devtools/gusset/crates/gusset" }\n' >> .cargo/config.toml
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/tessl
@@ -219,9 +236,7 @@ jobs:
       matrix:
         include:
           - os: ubuntu-24.04
-            pc: linux
           - os: macos-latest
-            pc: .
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -229,6 +244,7 @@ jobs:
         with:
           path: code/research/ojas
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: github.event_name == 'workflow_dispatch' && env.GUSSET_REF != ''
         with:
           repository: bharathvbcr/gusset
           ref: ${{ env.GUSSET_REF }}
@@ -251,7 +267,18 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: false
+      - name: Apply temporary Cargo patch and Go replace for custom GUSSET_REF
+        if: github.event_name == 'workflow_dispatch' && env.GUSSET_REF != ''
+        working-directory: ${{ env.OJAS }}
+        run: |
+          printf '\n[patch."https://github.com/bharathvbcr/gusset"]\ngusset = { path = "../../devtools/gusset/crates/gusset" }\n' >> .cargo/config.toml
+          (cd go && go mod edit -replace github.com/bharathvbcr/gusset=../../../devtools/gusset)
+      - name: Go and Cargo gusset versions match
+        if: env.GUSSET_REF == ''
+        working-directory: ${{ env.OJAS }}
+        run: ./scripts/check_gusset_parity.sh
       - name: capabilities.json matches Cargo metadata and Rust source
+        if: env.GUSSET_REF == ''
         working-directory: ${{ env.OJAS }}
         run: cargo run -p xtask -- doc-parity --check
       - name: site is generated from the markdown
@@ -262,14 +289,16 @@ jobs:
         if: runner.os == 'Linux'
         working-directory: ${{ env.OJAS }}
         run: go run scripts/benchreport/main.go plots -check
-      - name: Build libgusset.a (debug, the profile go/*.pc link)
+      - name: Build libgusset.a (debug)
         working-directory: ${{ env.OJAS }}
         run: cargo build -p ojas-gusset-engine
-      - name: go test
+      - name: Generate gusset.pc and run go test
         working-directory: ${{ env.OJAS }}/go
         # -a: Go's build cache does not track libgusset.a, so without it a
         # rebuilt archive can be skipped in favour of a stale link.
-        run: PKG_CONFIG_PATH="$PWD/${{ matrix.pc }}" go test -a -tags gusset_pkgconfig -count=1 -timeout 20m ./...
+        run: |
+          ./gen-pkgconfig.sh
+          PKG_CONFIG_PATH="$PWD/.pkgconfig" go test -a -tags gusset_pkgconfig -count=1 -timeout 20m ./...
 
   gpu-compile:
     name: HIP compile-only
@@ -280,10 +309,16 @@ jobs:
         with:
           path: code/research/ojas
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: github.event_name == 'workflow_dispatch' && env.GUSSET_REF != ''
         with:
           repository: bharathvbcr/gusset
           ref: ${{ env.GUSSET_REF }}
           path: code/devtools/gusset
+      - name: Apply temporary Cargo patch for custom GUSSET_REF
+        if: github.event_name == 'workflow_dispatch' && env.GUSSET_REF != ''
+        working-directory: ${{ env.OJAS }}
+        run: |
+          printf '\n[patch."https://github.com/bharathvbcr/gusset"]\ngusset = { path = "../../devtools/gusset/crates/gusset" }\n' >> .cargo/config.toml
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/tessl
@@ -313,10 +348,16 @@ jobs:
         with:
           path: code/research/ojas
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: github.event_name == 'workflow_dispatch' && env.GUSSET_REF != ''
         with:
           repository: bharathvbcr/gusset
           ref: ${{ env.GUSSET_REF }}
           path: code/devtools/gusset
+      - name: Apply temporary Cargo patch for custom GUSSET_REF
+        if: github.event_name == 'workflow_dispatch' && env.GUSSET_REF != ''
+        working-directory: ${{ env.OJAS }}
+        run: |
+          printf '\n[patch."https://github.com/bharathvbcr/gusset"]\ngusset = { path = "../../devtools/gusset/crates/gusset" }\n' >> .cargo/config.toml
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/tessl
@@ -336,8 +377,8 @@ jobs:
 
   deny:
     name: cargo-deny (licenses, advisories, bans, sources)
-    # deny.toml is the policy. The path dependencies (gusset, tessl) are
-    # checked out beside ojas so cargo metadata can resolve the graph.
+    # deny.toml is the policy. The sibling tessl checkout is placed beside ojas
+    # so cargo metadata can resolve the graph.
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -345,10 +386,16 @@ jobs:
         with:
           path: code/research/ojas
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: github.event_name == 'workflow_dispatch' && env.GUSSET_REF != ''
         with:
           repository: bharathvbcr/gusset
           ref: ${{ env.GUSSET_REF }}
           path: code/devtools/gusset
+      - name: Apply temporary Cargo patch for custom GUSSET_REF
+        if: github.event_name == 'workflow_dispatch' && env.GUSSET_REF != ''
+        working-directory: ${{ env.OJAS }}
+        run: |
+          printf '\n[patch."https://github.com/bharathvbcr/gusset"]\ngusset = { path = "../../devtools/gusset/crates/gusset" }\n' >> .cargo/config.toml
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/tessl

@@ -323,13 +323,14 @@ if ! command -v go >/dev/null 2>&1; then
 fi
 go version
 case "$(uname -s)" in
-  Darwin) PC_DIR="$ROOT/go" ;;
-  Linux) PC_DIR="$ROOT/go/linux" ;;
+  Darwin) PC_OS="darwin" ;;
+  Linux) PC_OS="linux" ;;
   *)
     echo "ERROR: ci_local.sh supports Darwin and Linux, not $(uname -s)" >&2
     exit 1
     ;;
 esac
+PC_DIR="$ROOT/go/.pkgconfig"
 echo "==> site (reference pages and docs mirror must match the markdown)"
 go run scripts/sitegen/main.go -check
 echo "==> bench charts (site/assets/plots/bench and docs/bench-plots.md must match bench/results)"
@@ -338,6 +339,7 @@ go run scripts/benchreport/main.go plots -check
 cargo build -p ojas-gusset-engine
 (
   cd "$ROOT/go"
+  ./gen-pkgconfig.sh --os "$PC_OS" --out "$PC_DIR"
   PKG_CONFIG_PATH="$PC_DIR" go test -a -tags gusset_pkgconfig -count=1 -timeout 20m ./...
 )
 

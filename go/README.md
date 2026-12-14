@@ -168,13 +168,25 @@ flowchart TD
 
 ## Compiling & Testing
 
+`gusset` is pinned to `v0.0.3` in both Cargo and `go/go.mod`, so no sibling `devtools/gusset` checkout is needed. `go/gen-pkgconfig.sh` generates `go/.pkgconfig/gusset.pc` from the resolved Go module (or a `gusset/install.sh` prefix via `--gusset-prefix`), selecting the right platform flags for macOS or Linux automatically:
+
 ```bash
-# 1. Build the umbrella Rust static library archive
+# Quickest path (builds libgusset.a, generates go/.pkgconfig/gusset.pc, runs go test -a):
+make -C go test
+
+# Release profile:
+make -C go test-release
+
+# Or run each step explicitly:
+# 1. Build the umbrella Rust static library archive (add --release for release profile)
 cargo build -p ojas-gusset-engine
 
-# 2. Run the Go tests with pkg-config linking against target/debug/libgusset.a.
+# 2. Generate go/.pkgconfig/gusset.pc for the host OS (override with --os darwin|linux, --profile debug|release)
+cd go && ./gen-pkgconfig.sh
+
+# 3. Run the Go tests with pkg-config linking against target/debug/libgusset.a.
 #    -a is required: Go's build cache does not track libgusset.a!
-cd go && PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -v -count=1 ./...
+PKG_CONFIG_PATH="$PWD/.pkgconfig" go test -a -tags gusset_pkgconfig -v -count=1 ./...
 ```
 
 The tests load `../ojas-capi/tests/fixtures/nano.safetensors`, a checked-in 40 KB nanolab model (2 layers, d 16, vocab 64).
@@ -182,4 +194,6 @@ The tests load `../ojas-capi/tests/fixtures/nano.safetensors`, a checked-in 40 K
 > [!CAUTION]
 > The `-a` flag is **strictly required** for `go test`. Go's build cache does not monitor changes to external static archives (`libgusset.a`), so omitting `-a` may cause tests to link against stale object code.
 >
-> On Linux, run with `PKG_CONFIG_PATH="$PWD/linux"` to link standard glibc libraries (`-lgcc_s -lutil -lrt -lpthread -lm -ldl -lc`) instead of Apple macOS frameworks.
+> For macOS, Linux, or release profiles, pass `--os darwin|linux` and `--profile debug|release` to `./gen-pkgconfig.sh` (or use `make -C go pkgconfig` / `make -C go pkgconfig-release`). If you installed `gusset` headers via `gusset/install.sh`, pass `--gusset-prefix "$PREFIX"` to point `Cflags` at `$PREFIX/include`.
+>
+> For local co-development against an unreleased `gusset` checkout, create an untracked `.cargo/config.local.toml` with `[patch."https://github.com/bharathvbcr/gusset"]` pointing at your local `crates/gusset` path and pass `--config .cargo/config.local.toml` to `cargo`.
