@@ -7,7 +7,7 @@
 //! A step of `accum` windows (an accumulation group) takes windows `[s * accum, (s + 1) * accum)` of
 //! the order a `schedule(.., steps * accum, ..)` call returns: [`Schedule::group`].
 
-use ojas_kernels::SplitMix64;
+use ojas_core::SplitMix64;
 
 /// The held-out windows' count wave 7's bar fixed (wave 8 asks for more, as an argument).
 pub const EVAL_WINDOWS: usize = 16;
@@ -16,6 +16,7 @@ pub const EVAL_WINDOWS: usize = 16;
 /// ids[s .. s + t + 1), the last id being only a target).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Schedule {
+    /// T (`t`).
     pub t: usize,
     /// Training windows available (one pass; no window is used twice).
     pub pool: usize,

@@ -18,6 +18,7 @@
 //! and top-p from a seeded [`SplitMix64`]) through one shared loop.
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 mod cache;
 mod decode;

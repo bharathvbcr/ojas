@@ -14,32 +14,41 @@ use std::io::Write;
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq)]
+/// Struct `NpyArray`.
 pub struct NpyArray {
+    /// Shape (`shape`).
     pub shape: Vec<usize>,
+    /// Data f32 (`data_f32`).
     pub data_f32: Option<Vec<f32>>,
+    /// Data i64 (`data_i64`).
     pub data_i64: Option<Vec<i64>>,
+    /// Data f64 (`data_f64`).
     pub data_f64: Option<Vec<f64>>,
 }
 
 impl NpyArray {
+    /// Executes or returns f32 slice.
     pub fn f32_slice(&self) -> Result<&[f32], String> {
         self.data_f32
             .as_deref()
             .ok_or_else(|| "expected float32 npy".to_string())
     }
 
+    /// Executes or returns f64 slice.
     pub fn f64_slice(&self) -> Result<&[f64], String> {
         self.data_f64
             .as_deref()
             .ok_or_else(|| "expected float64 npy".to_string())
     }
 
+    /// Executes or returns i64 slice.
     pub fn i64_slice(&self) -> Result<&[i64], String> {
         self.data_i64
             .as_deref()
             .ok_or_else(|| "expected int64 npy".to_string())
     }
 
+    /// Executes or returns scalar f32.
     pub fn scalar_f32(&self) -> Result<f32, String> {
         let s = self.f32_slice()?;
         if s.len() != 1 {
@@ -49,12 +58,15 @@ impl NpyArray {
     }
 }
 
+/// Constant `MAX_NPY_HEADER_BYTES`.
 pub const MAX_NPY_HEADER_BYTES: usize = 1 << 20;
 
+/// Executes or returns read npy.
 pub fn read_npy(path: &Path) -> Result<NpyArray, String> {
     read_npy_with_limit(path, None)
 }
 
+/// Executes or returns read npy with limit.
 pub fn read_npy_with_limit(path: &Path, limit: Option<u64>) -> Result<NpyArray, String> {
     use std::io::{BufReader, Read};
 
@@ -300,24 +312,32 @@ pub fn write_npy_f32(path: &Path, shape: &[usize], data: &[f32]) -> Result<(), S
 }
 
 #[allow(dead_code)]
+/// Executes or returns seek noop.
 pub fn seek_noop() {}
 
 /// The payload, in the dtype the file declares. An `<f4` file is never widened
 /// here and an `<f8` file is never narrowed: callers choose explicitly.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Data {
+    /// `F32` variant (f32).
     F32(Vec<f32>),
+    /// `F64` variant (f64).
     F64(Vec<f64>),
+    /// `I64` variant (i64).
     I64(Vec<i64>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
+/// Struct `Npy`.
 pub struct Npy {
+    /// Shape (`shape`).
     pub shape: Vec<usize>,
+    /// Data (`data`).
     pub data: Data,
 }
 
 impl Npy {
+    /// Executes or returns numel.
     pub fn numel(&self) -> usize {
         self.shape.iter().product()
     }
@@ -332,6 +352,7 @@ impl Npy {
         }
     }
 
+    /// Executes or returns f32s.
     pub fn f32s(&self) -> Result<&[f32], String> {
         match &self.data {
             Data::F32(v) => Ok(v),
@@ -339,6 +360,7 @@ impl Npy {
         }
     }
 
+    /// Executes or returns f64s.
     pub fn f64s(&self) -> Result<&[f64], String> {
         match &self.data {
             Data::F64(v) => Ok(v),
@@ -346,6 +368,7 @@ impl Npy {
         }
     }
 
+    /// Executes or returns i64s.
     pub fn i64s(&self) -> Result<&[i64], String> {
         match &self.data {
             Data::I64(v) => Ok(v),

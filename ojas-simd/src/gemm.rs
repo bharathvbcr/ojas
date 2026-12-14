@@ -118,7 +118,7 @@ impl Blocks {
 }
 
 /// `C = 0` over the valid region unless accumulating; used when `k == 0`.
-#[cfg(all(feature = "accelerate", target_os = "macos"))]
+#[cfg(any(all(feature = "accelerate", target_os = "macos"), feature = "cblas"))]
 pub(crate) fn zero_unless_accumulate(p: &Problem, c: &mut [f32]) {
     if p.accumulate || p.n == 0 {
         return;
