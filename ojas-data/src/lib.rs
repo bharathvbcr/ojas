@@ -40,17 +40,23 @@
 #![forbid(unsafe_code)]
 
 mod bpe;
+mod dataloader;
+mod dataset;
 mod error;
 mod gpt2_class;
 mod image;
+mod nfc;
 mod rng;
 mod sampler;
 mod tokens;
 
 pub use bpe::{
     bytes_to_unicode, check_gpt2_pre_tokenizer, fixture_bpe, gpt2_split, load_hf_gpt2,
-    load_hf_gpt2_dir, Bpe, BpeBuilder, ENDOFTEXT, TIKTOKEN_GPT2_BYTE_IDENTITY,
+    load_hf_gpt2_dir, load_hf_tokenizer_json, Bpe, BpeBuilder, ENDOFTEXT, HF_TEXT_CAP,
+    TIKTOKEN_GPT2_BYTE_IDENTITY,
 };
+pub use dataloader::{stack_tensors, Collate, DataLoader, DataLoaderConfig, DefaultCollate};
+pub use dataset::{load_npy_tensor, Dataset, DatasetError, ImageDataset, TensorDataset};
 pub use error::DataError;
 pub use image::{
     augment_draw, Augment, AugmentDraw, ImageBatchSampler, ImageError, ImageSamplerConfig,
@@ -74,8 +80,9 @@ pub use ojas_core::DType;
 /// Curated user-facing data loading, sampling, and tokenizer types for `ojas-data`.
 pub mod prelude {
     pub use crate::{
-        Batch, BatchSampler, BinLayout, Bpe, BpeBuilder, CounterRng, DataError, ImageBatchSampler,
-        ImageError, ImageSamplerConfig, ImageSet, Normalization, SamplerConfig, SamplerRngState,
-        TokenBin, TokenWidth,
+        load_npy_tensor, stack_tensors, Batch, BatchSampler, BinLayout, Bpe, BpeBuilder, Collate,
+        CounterRng, DataError, DataLoader, DataLoaderConfig, Dataset, DatasetError, DefaultCollate,
+        ImageBatchSampler, ImageDataset, ImageError, ImageSamplerConfig, ImageSet, Normalization,
+        SamplerConfig, SamplerRngState, TensorDataset, TokenBin, TokenWidth,
     };
 }

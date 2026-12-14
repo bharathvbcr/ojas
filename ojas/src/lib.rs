@@ -1,8 +1,8 @@
 //! Curated umbrella facade for the `ojas` training framework.
 //!
 //! Import [`prelude`] (`use ojas::prelude::*;`) to bring all backend traits, tensors, budgets, CPU
-//! execution, autograd, model training, data loading, IO, and disambiguated
-//! config/schedule aliases into scope in a single line:
+//! execution, device probing, autograd, model training, inference, schedules, data loading, IO,
+//! and semantic config/schedule aliases into scope in a single line:
 //!
 //! ```rust
 //! use ojas::prelude::*;
@@ -21,17 +21,33 @@
 
 #![forbid(unsafe_code)]
 
-/// Nanolab trainer configuration (`ojas_model::TrainConfig`).
-pub type NanolabTrainConfig = ojas_model::TrainConfig;
+/// GPT trainer configuration (`ojas_model::TrainConfig`).
+pub type GptTrainConfig = ojas_model::TrainConfig;
 
-/// Lappi trainer configuration (`ojas_train::lappi::trainer::TrainConfig`).
-pub type LappiTrainConfig = ojas_train::lappi::trainer::TrainConfig;
+/// Step-loop trainer configuration (`ojas_train::lappi::trainer::TrainConfig`).
+pub type StepLoopTrainConfig = ojas_train::lappi::trainer::TrainConfig;
 
-/// Nanolab learning-rate schedule (`ojas_cpu::LrSchedule`).
-pub type NanolabLrSchedule = ojas_cpu::LrSchedule;
+/// GPT learning-rate schedule (`ojas_cpu::LrSchedule`).
+pub type GptLrSchedule = ojas_cpu::LrSchedule;
 
-/// Lappi learning-rate schedule (`ojas_train::lappi::schedule::LrSchedule`).
-pub type LappiLrSchedule = ojas_train::lappi::schedule::LrSchedule;
+/// Step-loop learning-rate schedule (`ojas_train::lappi::schedule::LrSchedule`).
+pub type StepLoopLrSchedule = ojas_train::lappi::schedule::LrSchedule;
+
+/// Legacy alias for [`GptTrainConfig`].
+#[deprecated(note = "use `GptTrainConfig` instead")]
+pub type NanolabTrainConfig = GptTrainConfig;
+
+/// Legacy alias for [`StepLoopTrainConfig`].
+#[deprecated(note = "use `StepLoopTrainConfig` instead")]
+pub type LappiTrainConfig = StepLoopTrainConfig;
+
+/// Legacy alias for [`GptLrSchedule`].
+#[deprecated(note = "use `GptLrSchedule` instead")]
+pub type NanolabLrSchedule = GptLrSchedule;
+
+/// Legacy alias for [`StepLoopLrSchedule`].
+#[deprecated(note = "use `StepLoopLrSchedule` instead")]
+pub type LappiLrSchedule = StepLoopLrSchedule;
 
 /// Safetensors archive reader (`ojas_io::SafeTensors`).
 pub type SafeTensors<'a> = ojas_io::SafeTensors<'a>;
@@ -68,12 +84,34 @@ pub mod cpu {
     };
 }
 
-/// Curated token bin, image dataset, sampler, RNG, and BPE tokenizer APIs.
+/// Curated token bin, dataset, dataloader, image dataset, sampler, RNG, and BPE tokenizer APIs.
 pub mod data {
     pub use ojas_data::{
-        load_hf_gpt2, load_hf_gpt2_dir, Augment, AugmentDraw, Batch, BatchSampler, BinLayout, Bpe,
-        BpeBuilder, CounterRng, DataError, ImageBatchSampler, ImageError, ImageSamplerConfig,
-        ImageSet, Normalization, SamplerConfig, SamplerRngState, TokenBin, TokenWidth,
+        load_hf_gpt2, load_hf_gpt2_dir, load_npy_tensor, stack_tensors, Augment, AugmentDraw,
+        Batch, BatchSampler, BinLayout, Bpe, BpeBuilder, Collate, CounterRng, DataError,
+        DataLoader, DataLoaderConfig, Dataset, DatasetError, DefaultCollate, ImageBatchSampler,
+        ImageDataset, ImageError, ImageSamplerConfig, ImageSet, Normalization, SamplerConfig,
+        SamplerRngState, TensorDataset, TokenBin, TokenWidth,
+    };
+}
+
+/// Curated device selection, host/system probing, and resource planning APIs.
+pub mod device {
+    pub use ojas_device::{
+        available_disk_bytes, cached_bandwidth, measure_bandwidth, probe, probe_host,
+        probe_pressure, probe_system, probe_topology, require_kind, Bandwidth, BandwidthConfig,
+        BandwidthError, CacheBudget, CoreCluster, CpuTopology, Device, DeviceError, DeviceInfo,
+        GemmBlocks, HostMemory, MemoryArchitecture, MemoryPressure, MemoryProbe, MemoryReport,
+        ResourcePlan, ResourcePolicy, SystemProfile,
+    };
+}
+
+/// Curated GPT and Qwen3.5 inference, KV cache, and token sampling APIs.
+pub mod infer {
+    pub use ojas_infer::{
+        argmax_token, sample_token, BlockParams, BlockWeights, CpuGpt, DeviceDecoder,
+        GenerateConfig, GptConfig, GptWeights, HostTraffic, KvCache, ModelParams, ModelSpec,
+        Qwen35Decoder, SamplingConfig, SplitMix64,
     };
 }
 
@@ -89,20 +127,30 @@ pub mod io {
     };
 }
 
-/// Curated nanolab GPT, Qwen3.5, LoRA, graph, and trainer APIs.
+/// Curated GPT, Qwen3.5, LoRA, graph, and trainer APIs.
 pub mod model {
     pub use ojas_model::{
         bind, block, block_with, causal_attention, forward_hidden, forward_logits, forward_loss,
         image_mlp, init_params, load_model, load_params, load_spec, lora, param_bytes, param_count,
         param_table, preflight, qwen35, ActivationCheckpoint, BlockOut, BlockParams, Eval, Graph,
         Init, ModelParams, ModelSpec, MomentsRef, NonFinitePolicy, ParamInfo, Rope, SaveError,
-        SavePoll, StepReport, TrainConfig, TrainState, Trainer,
+        SavePoll, StepReport, TrainConfig, TrainState, Trainer, DEFAULT_CE_CHUNK,
     };
 }
 
-/// Curated Lappi training loop, schedules, recipes, and SHA-256 helpers.
+/// Backend-neutral learning-rate schedules for GPT and step-loop training.
+pub mod schedule {
+    pub use crate::{GptLrSchedule, StepLoopLrSchedule};
+    pub use ojas_cpu::{scaled_lr, CosineSchedule, WsdSchedule};
+    pub use ojas_train::lappi::schedule::{Decay, ScheduleError};
+}
+
+/// Curated step-loop training, schedules, recipes, and SHA-256 helpers.
 pub mod train {
-    pub use ojas_train::{lappi, prelude, sha256};
+    #[deprecated(note = "use `ojas::train::step_loop` instead")]
+    pub use ojas_train::lappi;
+    pub use ojas_train::lappi as step_loop;
+    pub use ojas_train::{prelude, sha256};
 }
 
 /// Optional portable GPU backend (`wgpu` feature).
@@ -119,21 +167,32 @@ pub use ojas_hip as hip;
 
 /// Unified prelude for researchers and application code.
 ///
-/// Brings all backend traits, tensors, budgets, CPU backend, autograd, model
-/// training, data loading, IO, and disambiguated config/schedule aliases into
-/// scope without name collisions.
+/// Brings all backend traits, tensors, budgets, CPU backend, device probing,
+/// autograd, model training, inference, backend-neutral schedules, data
+/// loading, IO, and semantic config/schedule aliases into scope without name
+/// collisions.
 pub mod prelude {
+    pub use crate::schedule::{scaled_lr, CosineSchedule, Decay, WsdSchedule};
     pub use crate::{
-        LappiLrSchedule, LappiTrainConfig, NanolabLrSchedule, NanolabTrainConfig, SafeTensors,
-        StepAdamWHyper,
+        GptLrSchedule, GptTrainConfig, SafeTensors, StepAdamWHyper, StepLoopLrSchedule,
+        StepLoopTrainConfig,
     };
     pub use ojas_autograd::prelude::*;
     pub use ojas_core::prelude::*;
-    pub use ojas_cpu::{
-        CosineSchedule, CpuBackend, GradAccumulator, HybridOptimizer, HybridParam, OptimGroup,
-        WsdSchedule,
+    pub use ojas_cpu::{CpuBackend, GradAccumulator, HybridOptimizer, HybridParam, OptimGroup};
+    pub use ojas_data::{
+        load_npy_tensor, stack_tensors, Batch, BatchSampler, Bpe, Collate, CounterRng, DataError,
+        DataLoader, DataLoaderConfig, Dataset, DatasetError, DefaultCollate, ImageDataset,
+        SamplerConfig, TensorDataset, TokenBin,
     };
-    pub use ojas_data::{Batch, BatchSampler, Bpe, CounterRng, DataError, SamplerConfig, TokenBin};
+    pub use ojas_device::{
+        probe_system, Device, DeviceError, DeviceInfo, MemoryProbe, MemoryReport, ResourcePlan,
+        ResourcePolicy, SystemProfile,
+    };
+    pub use ojas_infer::{
+        argmax_token, sample_token, CpuGpt, DeviceDecoder, GenerateConfig, KvCache, Qwen35Decoder,
+        SamplingConfig,
+    };
     pub use ojas_io::{
         read_checkpoint, write_checkpoint, CheckpointView, IoError, SafeTensorsWriter,
     };

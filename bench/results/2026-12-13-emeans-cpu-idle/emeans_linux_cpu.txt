@@ -1,0 +1,105 @@
+# ojas-cluster e-means vs CPU/GPU Lloyd A/B benchmark
+cpu_brand: Intel(R) Xeon(R) CPU @ 2.30GHz
+os: linux (x86_64)
+rustc: rustc 1.100.1 (20ddd0171 2026-11-25)
+cpu_threads: pool=4 host_available_parallelism=4 simd_backend=avx2-fma
+metal_4_gpu: skipped
+external_gpu_baseline: skipped (no PyTorch MPS/CUDA or FAISS GPU detected)
+protocol: 1 untimed warmup per contender + 5 cyclic-interleaved paired rounds per shape
+spread_gate: spread_pct > 10.0% flagged as 'noisy - not quoted'
+objective: exact f64 Euclidean MSE = (1/n) * sum_i min_j ||x_i - c_j||_2^2
+loadavg_start: 3.55 3.61 1.95
+
+================================================================================
+Shape A (n=100_000, d=128, k=1024)
+shape_meta: id=shape_a n=100000 d=128 k=1024 seed=0x2026111001281024 init_mse_f64=0.530833
+recipe_t2.0: law=Throughput batch_size=4096 alpha0=0.314537 epoch_rows=[100000, 100000] total_steps=50
+recipe_t2.6: law=Throughput batch_size=4096 alpha0=0.305934 epoch_rows=[100000, 60000, 100000] total_steps=65
+loadavg_before_shape_a: 3.59 3.62 1.96
+WARMUP shape=shape_a contender=lloyd_25_cpu_fast iters=25 elapsed_ms=10147.216 mse_f64=0.228053 non_empty=982 revived=0
+WARMUP shape=shape_a contender=lloyd_tol_cpu_fast iters=25 elapsed_ms=10214.854 mse_f64=0.228053 non_empty=982 revived=0
+WARMUP shape=shape_a contender=emeans_t2.0_cpu_fast iters=2 elapsed_ms=1030.387 mse_f64=0.170040 non_empty=1024 revived=532
+WARMUP shape=shape_a contender=emeans_t2.6_cpu_fast iters=3 elapsed_ms=1325.042 mse_f64=0.160376 non_empty=1024 revived=588
+ROUND shape=shape_a round=1 contender=lloyd_25_cpu_fast iters=25 elapsed_ms=10243.878 mse_f64=0.228053 non_empty=982 revived=0
+ROUND shape=shape_a round=1 contender=lloyd_tol_cpu_fast iters=25 elapsed_ms=10210.568 mse_f64=0.228053 non_empty=982 revived=0
+ROUND shape=shape_a round=1 contender=emeans_t2.0_cpu_fast iters=2 elapsed_ms=1046.524 mse_f64=0.170040 non_empty=1024 revived=532
+ROUND shape=shape_a round=1 contender=emeans_t2.6_cpu_fast iters=3 elapsed_ms=1326.301 mse_f64=0.160376 non_empty=1024 revived=588
+ROUND shape=shape_a round=2 contender=lloyd_25_cpu_fast iters=25 elapsed_ms=10121.061 mse_f64=0.228053 non_empty=982 revived=0
+ROUND shape=shape_a round=2 contender=lloyd_tol_cpu_fast iters=25 elapsed_ms=10183.104 mse_f64=0.228053 non_empty=982 revived=0
+ROUND shape=shape_a round=2 contender=emeans_t2.0_cpu_fast iters=2 elapsed_ms=1045.625 mse_f64=0.170040 non_empty=1024 revived=532
+ROUND shape=shape_a round=2 contender=emeans_t2.6_cpu_fast iters=3 elapsed_ms=1394.112 mse_f64=0.160376 non_empty=1024 revived=588
+ROUND shape=shape_a round=3 contender=lloyd_25_cpu_fast iters=25 elapsed_ms=10186.458 mse_f64=0.228053 non_empty=982 revived=0
+ROUND shape=shape_a round=3 contender=lloyd_tol_cpu_fast iters=25 elapsed_ms=10192.675 mse_f64=0.228053 non_empty=982 revived=0
+ROUND shape=shape_a round=3 contender=emeans_t2.0_cpu_fast iters=2 elapsed_ms=1013.509 mse_f64=0.170040 non_empty=1024 revived=532
+ROUND shape=shape_a round=3 contender=emeans_t2.6_cpu_fast iters=3 elapsed_ms=1336.346 mse_f64=0.160376 non_empty=1024 revived=588
+ROUND shape=shape_a round=4 contender=lloyd_25_cpu_fast iters=25 elapsed_ms=10300.552 mse_f64=0.228053 non_empty=982 revived=0
+ROUND shape=shape_a round=4 contender=lloyd_tol_cpu_fast iters=25 elapsed_ms=10195.664 mse_f64=0.228053 non_empty=982 revived=0
+ROUND shape=shape_a round=4 contender=emeans_t2.0_cpu_fast iters=2 elapsed_ms=1056.150 mse_f64=0.170040 non_empty=1024 revived=532
+ROUND shape=shape_a round=4 contender=emeans_t2.6_cpu_fast iters=3 elapsed_ms=1322.640 mse_f64=0.160376 non_empty=1024 revived=588
+ROUND shape=shape_a round=5 contender=lloyd_25_cpu_fast iters=25 elapsed_ms=10353.788 mse_f64=0.228053 non_empty=982 revived=0
+ROUND shape=shape_a round=5 contender=lloyd_tol_cpu_fast iters=25 elapsed_ms=10277.990 mse_f64=0.228053 non_empty=982 revived=0
+ROUND shape=shape_a round=5 contender=emeans_t2.0_cpu_fast iters=2 elapsed_ms=1040.250 mse_f64=0.170040 non_empty=1024 revived=532
+ROUND shape=shape_a round=5 contender=emeans_t2.6_cpu_fast iters=3 elapsed_ms=1362.098 mse_f64=0.160376 non_empty=1024 revived=588
+loadavg_after_shape_a: 3.87 3.72 2.24
+
+| Contender                                 | iters |    min_ms | median_ms |    max_ms |    spread_ms (%) | status             |  MSE (f64) |     MSE vs Lloyd | cpu_sp_min | cpu_sp_med | gpu_sp_min | gpu_sp_med |  paired_med [min-max] | non_empty | revived |
+| :---------------------------------------- | ----: | --------: | --------: | --------: | ---------------: | :----------------- | ---------: | ---------------: | ---------: | ---------: | ---------: | ---------: | :-------------------- | --------: | ------: |
+| Lloyd 25-iter (CpuMath::Fast)             |    25 |  10121.06 |  10243.88 |  10353.79 |  232.73 (  2.3%) | ok                 |   0.228053 |  +0.00% (1.0000x) |      1.00x |      1.00x |        n/a |        n/a |  1.00x [ 1.00- 1.00x] |  982/1024 |       0 |
+| Lloyd tol=1e-4 (CpuMath::Fast)            |    25 |  10183.10 |  10195.66 |  10277.99 |   94.89 (  0.9%) | ok                 |   0.228053 |  +0.00% (1.0000x) |      0.99x |      1.00x |        n/a |        n/a |  1.00x [ 0.99- 1.01x] |  982/1024 |       0 |
+| e-means T=2.0 (CpuMath::Fast)             |     2 |   1013.51 |   1045.63 |   1056.15 |   42.64 (  4.2%) | ok                 |   0.170040 | -25.44% (0.7456x) |      9.99x |      9.80x |        n/a |        n/a |  9.79x [ 9.68-10.05x] | 1024/1024 |     532 |
+| e-means T=2.6 (CpuMath::Fast)             |     3 |   1322.64 |   1336.35 |   1394.11 |   71.47 (  5.4%) | ok                 |   0.160376 | -29.68% (0.7032x) |      7.65x |      7.67x |        n/a |        n/a |  7.62x [ 7.26- 7.79x] | 1024/1024 |     588 |
+
+SPREAD_GATE shape=shape_a threshold_pct=10.0 ok_rows=4 noisy_rows=0 total_rows=4
+SUMMARY shape=shape_a contender=lloyd_25_cpu_fast iters=25 min_ms=10121.061 median_ms=10243.878 max_ms=10353.788 spread_ms=232.727 spread_pct=2.30 noisy=false status="ok" mse_f64=0.22805299 mse_delta_pct=+0.0000 mse_ratio=1.000000 cpu_speedup_min=1.000 cpu_speedup_med=1.000 gpu_speedup_min=n/a gpu_speedup_med=n/a paired_speedup_med=1.000 non_empty=982 revived=0 unique_centroid_hashes=1
+SUMMARY shape=shape_a contender=lloyd_tol_cpu_fast iters=25 min_ms=10183.104 median_ms=10195.664 max_ms=10277.990 spread_ms=94.886 spread_pct=0.93 noisy=false status="ok" mse_f64=0.22805299 mse_delta_pct=+0.0000 mse_ratio=1.000000 cpu_speedup_min=0.994 cpu_speedup_med=1.005 gpu_speedup_min=n/a gpu_speedup_med=n/a paired_speedup_med=1.003 non_empty=982 revived=0 unique_centroid_hashes=1
+SUMMARY shape=shape_a contender=emeans_t2.0_cpu_fast iters=2 min_ms=1013.509 median_ms=1045.625 max_ms=1056.150 spread_ms=42.640 spread_pct=4.21 noisy=false status="ok" mse_f64=0.17004028 mse_delta_pct=-25.4383 mse_ratio=0.745617 cpu_speedup_min=9.986 cpu_speedup_med=9.797 gpu_speedup_min=n/a gpu_speedup_med=n/a paired_speedup_med=9.788 non_empty=1024 revived=532 unique_centroid_hashes=1
+SUMMARY shape=shape_a contender=emeans_t2.6_cpu_fast iters=3 min_ms=1322.640 median_ms=1336.346 max_ms=1394.112 spread_ms=71.473 spread_pct=5.40 noisy=false status="ok" mse_f64=0.16037617 mse_delta_pct=-29.6759 mse_ratio=0.703241 cpu_speedup_min=7.652 cpu_speedup_med=7.666 gpu_speedup_min=n/a gpu_speedup_med=n/a paired_speedup_med=7.623 non_empty=1024 revived=588 unique_centroid_hashes=1
+
+================================================================================
+Shape B (n=65_536, d=512, k=1024)
+shape_meta: id=shape_b n=65536 d=512 k=1024 seed=0x2026111005121024 init_mse_f64=0.610870
+recipe_t2.0: law=Throughput batch_size=2048 alpha0=0.203799 epoch_rows=[65536, 65536] total_steps=64
+recipe_t2.6: law=Throughput batch_size=4096 alpha0=0.369977 epoch_rows=[65536, 39322, 65536] total_steps=42
+loadavg_before_shape_b: 3.89 3.73 2.26
+WARMUP shape=shape_b contender=lloyd_25_cpu_fast iters=25 elapsed_ms=22768.381 mse_f64=0.248275 non_empty=953 revived=0
+WARMUP shape=shape_b contender=lloyd_tol_cpu_fast iters=14 elapsed_ms=12623.327 mse_f64=0.248275 non_empty=953 revived=0
+WARMUP shape=shape_b contender=emeans_t2.0_cpu_fast iters=2 elapsed_ms=2170.402 mse_f64=0.197876 non_empty=1023 revived=801
+WARMUP shape=shape_b contender=emeans_t2.6_cpu_fast iters=3 elapsed_ms=2577.985 mse_f64=0.179865 non_empty=1023 revived=654
+ROUND shape=shape_b round=1 contender=lloyd_25_cpu_fast iters=25 elapsed_ms=22473.367 mse_f64=0.248275 non_empty=953 revived=0
+ROUND shape=shape_b round=1 contender=lloyd_tol_cpu_fast iters=14 elapsed_ms=12439.422 mse_f64=0.248275 non_empty=953 revived=0
+ROUND shape=shape_b round=1 contender=emeans_t2.0_cpu_fast iters=2 elapsed_ms=2217.753 mse_f64=0.197876 non_empty=1023 revived=801
+ROUND shape=shape_b round=1 contender=emeans_t2.6_cpu_fast iters=3 elapsed_ms=2622.222 mse_f64=0.179865 non_empty=1023 revived=654
+ROUND shape=shape_b round=2 contender=lloyd_25_cpu_fast iters=25 elapsed_ms=22996.292 mse_f64=0.248275 non_empty=953 revived=0
+ROUND shape=shape_b round=2 contender=lloyd_tol_cpu_fast iters=14 elapsed_ms=12598.912 mse_f64=0.248275 non_empty=953 revived=0
+ROUND shape=shape_b round=2 contender=emeans_t2.0_cpu_fast iters=2 elapsed_ms=2211.956 mse_f64=0.197876 non_empty=1023 revived=801
+ROUND shape=shape_b round=2 contender=emeans_t2.6_cpu_fast iters=3 elapsed_ms=2556.302 mse_f64=0.179865 non_empty=1023 revived=654
+ROUND shape=shape_b round=3 contender=lloyd_25_cpu_fast iters=25 elapsed_ms=22277.570 mse_f64=0.248275 non_empty=953 revived=0
+ROUND shape=shape_b round=3 contender=lloyd_tol_cpu_fast iters=14 elapsed_ms=12533.951 mse_f64=0.248275 non_empty=953 revived=0
+ROUND shape=shape_b round=3 contender=emeans_t2.0_cpu_fast iters=2 elapsed_ms=2622.529 mse_f64=0.197876 non_empty=1023 revived=801
+ROUND shape=shape_b round=3 contender=emeans_t2.6_cpu_fast iters=3 elapsed_ms=2592.891 mse_f64=0.179865 non_empty=1023 revived=654
+ROUND shape=shape_b round=4 contender=lloyd_25_cpu_fast iters=25 elapsed_ms=22317.897 mse_f64=0.248275 non_empty=953 revived=0
+ROUND shape=shape_b round=4 contender=lloyd_tol_cpu_fast iters=14 elapsed_ms=12549.354 mse_f64=0.248275 non_empty=953 revived=0
+ROUND shape=shape_b round=4 contender=emeans_t2.0_cpu_fast iters=2 elapsed_ms=2215.050 mse_f64=0.197876 non_empty=1023 revived=801
+ROUND shape=shape_b round=4 contender=emeans_t2.6_cpu_fast iters=3 elapsed_ms=2529.988 mse_f64=0.179865 non_empty=1023 revived=654
+ROUND shape=shape_b round=5 contender=lloyd_25_cpu_fast iters=25 elapsed_ms=22280.111 mse_f64=0.248275 non_empty=953 revived=0
+ROUND shape=shape_b round=5 contender=lloyd_tol_cpu_fast iters=14 elapsed_ms=12557.650 mse_f64=0.248275 non_empty=953 revived=0
+ROUND shape=shape_b round=5 contender=emeans_t2.0_cpu_fast iters=2 elapsed_ms=2272.210 mse_f64=0.197876 non_empty=1023 revived=801
+ROUND shape=shape_b round=5 contender=emeans_t2.6_cpu_fast iters=3 elapsed_ms=2554.725 mse_f64=0.179865 non_empty=1023 revived=654
+loadavg_after_shape_b: 3.06 3.48 2.52
+
+| Contender                                 | iters |    min_ms | median_ms |    max_ms |    spread_ms (%) | status             |  MSE (f64) |     MSE vs Lloyd | cpu_sp_min | cpu_sp_med | gpu_sp_min | gpu_sp_med |  paired_med [min-max] | non_empty | revived |
+| :---------------------------------------- | ----: | --------: | --------: | --------: | ---------------: | :----------------- | ---------: | ---------------: | ---------: | ---------: | ---------: | ---------: | :-------------------- | --------: | ------: |
+| Lloyd 25-iter (CpuMath::Fast)             |    25 |  22277.57 |  22317.90 |  22996.29 |  718.72 (  3.2%) | ok                 |   0.248275 |  +0.00% (1.0000x) |      1.00x |      1.00x |        n/a |        n/a |  1.00x [ 1.00- 1.00x] |  953/1024 |       0 |
+| Lloyd tol=1e-4 (CpuMath::Fast)            |    14 |  12439.42 |  12549.35 |  12598.91 |  159.49 (  1.3%) | ok                 |   0.248275 |  +0.00% (1.0000x) |      1.79x |      1.78x |        n/a |        n/a |  1.78x [ 1.77- 1.83x] |  953/1024 |       0 |
+| e-means T=2.0 (CpuMath::Fast)             |     2 |   2211.96 |   2217.75 |   2622.53 |  410.57 ( 18.6%) | noisy - not quoted |   0.197876 | -20.30% (0.7970x) |     10.07x |     10.06x |        n/a |        n/a | 10.08x [ 8.49-10.40x] | 1023/1024 |     801 |
+| e-means T=2.6 (CpuMath::Fast)             |     3 |   2529.99 |   2556.30 |   2622.22 |   92.23 (  3.6%) | ok                 |   0.179865 | -27.55% (0.7245x) |      8.81x |      8.73x |        n/a |        n/a |  8.72x [ 8.57- 9.00x] | 1023/1024 |     654 |
+
+SPREAD_GATE shape=shape_b threshold_pct=10.0 ok_rows=3 noisy_rows=1 total_rows=4
+SUMMARY shape=shape_b contender=lloyd_25_cpu_fast iters=25 min_ms=22277.570 median_ms=22317.897 max_ms=22996.292 spread_ms=718.721 spread_pct=3.23 noisy=false status="ok" mse_f64=0.24827455 mse_delta_pct=+0.0000 mse_ratio=1.000000 cpu_speedup_min=1.000 cpu_speedup_med=1.000 gpu_speedup_min=n/a gpu_speedup_med=n/a paired_speedup_med=1.000 non_empty=953 revived=0 unique_centroid_hashes=1
+SUMMARY shape=shape_b contender=lloyd_tol_cpu_fast iters=14 min_ms=12439.422 median_ms=12549.354 max_ms=12598.912 spread_ms=159.490 spread_pct=1.28 noisy=false status="ok" mse_f64=0.24827455 mse_delta_pct=+0.0000 mse_ratio=1.000000 cpu_speedup_min=1.791 cpu_speedup_med=1.778 gpu_speedup_min=n/a gpu_speedup_med=n/a paired_speedup_med=1.778 non_empty=953 revived=0 unique_centroid_hashes=1
+SUMMARY shape=shape_b contender=emeans_t2.0_cpu_fast iters=2 min_ms=2211.956 median_ms=2217.753 max_ms=2622.529 spread_ms=410.573 spread_pct=18.56 noisy=true status="noisy - not quoted" mse_f64=0.19787572 mse_delta_pct=-20.2996 mse_ratio=0.797004 cpu_speedup_min=10.071 cpu_speedup_med=10.063 gpu_speedup_min=n/a gpu_speedup_med=n/a paired_speedup_med=10.076 non_empty=1023 revived=801 unique_centroid_hashes=1
+SUMMARY shape=shape_b contender=emeans_t2.6_cpu_fast iters=3 min_ms=2529.988 median_ms=2556.302 max_ms=2622.222 spread_ms=92.234 spread_pct=3.65 noisy=false status="ok" mse_f64=0.17986469 mse_delta_pct=-27.5541 mse_ratio=0.724459 cpu_speedup_min=8.805 cpu_speedup_med=8.731 gpu_speedup_min=n/a gpu_speedup_med=n/a paired_speedup_med=8.721 non_empty=1023 revived=654 unique_centroid_hashes=1
+
+peak_budget_bytes: 189091844
+live_budget_bytes_before_drop: 0
+live_budget_bytes_after_drop: 0
