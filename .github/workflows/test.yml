@@ -55,6 +55,13 @@ jobs:
           repository: bharathvbcr/gusset
           ref: ${{ env.GUSSET_REF }}
           path: code/devtools/gusset
+      - name: Patch unreleased gusset from sibling checkout
+        run: |
+          mkdir -p code/.cargo
+          cat <<'EOF' > code/.cargo/config.toml
+          [patch.crates-io]
+          gusset = { path = "${{ github.workspace }}/code/devtools/gusset/crates/gusset" }
+          EOF
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/tessl
@@ -164,6 +171,13 @@ jobs:
           repository: bharathvbcr/gusset
           ref: ${{ env.GUSSET_REF }}
           path: code/devtools/gusset
+      - name: Patch unreleased gusset from sibling checkout
+        run: |
+          mkdir -p code/.cargo
+          cat <<'EOF' > code/.cargo/config.toml
+          [patch.crates-io]
+          gusset = { path = "${{ github.workspace }}/code/devtools/gusset/crates/gusset" }
+          EOF
       - name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal --component clippy
@@ -202,6 +216,13 @@ jobs:
           repository: bharathvbcr/gusset
           ref: ${{ env.GUSSET_REF }}
           path: code/devtools/gusset
+      - name: Patch unreleased gusset from sibling checkout
+        run: |
+          mkdir -p code/.cargo
+          cat <<'EOF' > code/.cargo/config.toml
+          [patch.crates-io]
+          gusset = { path = "${{ github.workspace }}/code/devtools/gusset/crates/gusset" }
+          EOF
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/tessl
@@ -253,6 +274,13 @@ jobs:
           repository: bharathvbcr/gusset
           ref: ${{ env.GUSSET_REF }}
           path: code/devtools/gusset
+      - name: Patch unreleased gusset from sibling checkout
+        run: |
+          mkdir -p code/.cargo
+          cat <<'EOF' > code/.cargo/config.toml
+          [patch.crates-io]
+          gusset = { path = "${{ github.workspace }}/code/devtools/gusset/crates/gusset" }
+          EOF
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/tessl
@@ -286,6 +314,13 @@ jobs:
           repository: bharathvbcr/gusset
           ref: ${{ env.GUSSET_REF }}
           path: code/devtools/gusset
+      - name: Patch unreleased gusset from sibling checkout
+        run: |
+          mkdir -p code/.cargo
+          cat <<'EOF' > code/.cargo/config.toml
+          [patch.crates-io]
+          gusset = { path = "${{ github.workspace }}/code/devtools/gusset/crates/gusset" }
+          EOF
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/tessl
@@ -318,6 +353,13 @@ jobs:
           repository: bharathvbcr/gusset
           ref: ${{ env.GUSSET_REF }}
           path: code/devtools/gusset
+      - name: Patch unreleased gusset from sibling checkout
+        run: |
+          mkdir -p code/.cargo
+          cat <<'EOF' > code/.cargo/config.toml
+          [patch.crates-io]
+          gusset = { path = "${{ github.workspace }}/code/devtools/gusset/crates/gusset" }
+          EOF
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/tessl

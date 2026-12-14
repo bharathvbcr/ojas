@@ -1605,7 +1605,7 @@ var requiredCapKeys = map[string][]string{
 	"":                               {"attention", "backends", "extensions", "schema_version", "siblings"},
 	"attention":                      {"gqa_training_supported", "metal_causal_max_head_dim", "metal_general_max_head_dim", "wgpu_max_head_dim"},
 	"backends":                       {"implementations", "refusing_trait_defaults", "total_methods"},
-	"backends.implementations":       {"cpu", "metal", "wgpu"},
+	"backends.implementations":       {"cpu", "wgpu"},
 	"backends.implementations.cpu":   {"crate", "implemented", "refusing_defaults", "trait_defaults"},
 	"backends.implementations.metal": {"crate", "implemented", "refusing_defaults", "trait_defaults"},
 	"backends.implementations.wgpu":  {"crate", "implemented", "refusing_defaults", "trait_defaults"},
@@ -1708,7 +1708,7 @@ func parseCapabilities(b []byte, name string) (*capabilitiesData, error) {
 	if c.Backends.TotalMethods <= 0 {
 		return nil, fmt.Errorf("%s: backends.total_methods must be positive", name)
 	}
-	for _, bname := range []string{"cpu", "metal", "wgpu"} {
+	for _, bname := range []string{"cpu", "wgpu"} {
 		impl, ok := c.Backends.Implementations[bname]
 		if !ok {
 			return nil, fmt.Errorf("%s: missing backend implementation %q", name, bname)
@@ -1721,11 +1721,17 @@ func parseCapabilities(b []byte, name string) (*capabilitiesData, error) {
 				name, bname, impl.Implemented, len(impl.TraitDefaults), c.Backends.TotalMethods)
 		}
 	}
+	if impl, ok := c.Backends.Implementations["metal"]; ok {
+		if impl.Crate == "" || impl.Implemented < 0 {
+			return nil, fmt.Errorf("%s: backend \"metal\" has invalid crate or implemented count", name)
+		}
+		if impl.Implemented+len(impl.TraitDefaults) != c.Backends.TotalMethods {
+			return nil, fmt.Errorf("%s: backend \"metal\" implemented (%d) + trait_defaults (%d) != total_methods (%d)",
+				name, impl.Implemented, len(impl.TraitDefaults), c.Backends.TotalMethods)
+		}
+	}
 	if c.Attention.MetalCausalMaxHeadDim <= 0 || c.Attention.MetalGeneralMaxHeadDim <= 0 || c.Attention.WgpuMaxHeadDim <= 0 {
 		return nil, fmt.Errorf("%s: attention max head dims must be positive", name)
-	}
-	if len(c.Siblings) == 0 {
-		return nil, fmt.Errorf("%s: siblings must list required workspace path dependencies", name)
 	}
 	for _, s := range c.Siblings {
 		if s.Name == "" || s.CheckoutPath == "" || s.Repo == "" {
