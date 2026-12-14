@@ -45,24 +45,36 @@ use crate::{DType, OjasError, Tensor};
 /// own buffers (Metal's finite-scan marks, its snapshot of uploaded ids).
 #[derive(Clone, Copy, Debug)]
 pub enum HostSlice<'a> {
+    /// `F32` variant (f32).
     F32(&'a [f32]),
+    /// `U32` variant (u32).
     U32(&'a [u32]),
     /// bf16 bits (`f32` bits `>> 16`).
     Bf16(&'a [u16]),
     /// IEEE half bits.
     F16(&'a [u16]),
+    /// IEEE 754 binary64 (`f64`).
     F64(&'a [f64]),
+    /// FP8 E4M3 raw bytes.
     Fp8E4M3(&'a [u8]),
+    /// FP8 E5M2 raw bytes.
     Fp8E5M2(&'a [u8]),
+    /// Signed 8-bit integers (`i8`).
     I8(&'a [i8]),
+    /// Signed 16-bit integers (`i16`).
     I16(&'a [i16]),
+    /// Signed 32-bit integers (`i32`).
     I32(&'a [i32]),
+    /// Signed 64-bit integers (`i64`).
     I64(&'a [i64]),
+    /// Unsigned 8-bit integers (`u8`).
     U8(&'a [u8]),
+    /// Boolean values encoded as `0`/`1` bytes.
     Bool(&'a [u8]),
 }
 
 impl HostSlice<'_> {
+    /// Executes or returns dtype.
     pub fn dtype(&self) -> DType {
         match self {
             HostSlice::F32(_) => DType::F32,
@@ -99,6 +111,7 @@ impl HostSlice<'_> {
         }
     }
 
+    /// Executes or returns is empty.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -111,6 +124,7 @@ impl HostSlice<'_> {
 /// and send it back. An error ends the lend: no later tensor is folded, and
 /// the error is returned unchanged.
 pub trait HostFold: Any + Send {
+    /// Executes or returns fold.
     fn fold(&mut self, index: usize, window: HostSlice<'_>) -> Result<(), OjasError>;
 }
 
@@ -127,7 +141,9 @@ pub enum LendRoute {
 
 /// A finished lend: the fold, back from wherever it ran, and the route.
 pub struct Lent {
+    /// Fold (`fold`).
     pub fold: Box<dyn HostFold>,
+    /// Route (`route`).
     pub route: LendRoute,
 }
 

@@ -3,18 +3,31 @@
 /// v1 parameter storage is `F32`. See `docs/dtype-policy.md`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DType {
+    /// `F32` variant (f32).
     F32,
+    /// `Bf16` variant (bf16).
     Bf16,
+    /// `F16` variant (f16).
     F16,
+    /// `U32` variant (u32).
     U32,
+    /// `F64` variant (f64).
     F64,
+    /// `Fp8E4M3` variant (8-bit float, 4 exponent bits, 3 mantissa bits).
     Fp8E4M3,
+    /// `Fp8E5M2` variant (8-bit float, 5 exponent bits, 2 mantissa bits).
     Fp8E5M2,
+    /// `I8` variant (i8).
     I8,
+    /// `I16` variant (i16).
     I16,
+    /// `I32` variant (i32).
     I32,
+    /// `I64` variant (i64).
     I64,
+    /// `U8` variant (u8).
     U8,
+    /// `Bool` variant (boolean stored as `0`/`1` byte).
     Bool,
 }
 

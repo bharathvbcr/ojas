@@ -658,6 +658,9 @@ impl WgpuBackend {
         let (y, yb) = self.out(op, &d.out_shape)?;
         let mut job = self.job(op);
         let xb = bind(op, &mut job, &xv)?;
+        if d.len < d.axis_len {
+            self.check_finite_f32(op, &mut job, &xv, &xb)?;
+        }
         job.dispatch(
             &SLICE_FWD,
             &[
@@ -841,6 +844,7 @@ impl WgpuBackend {
         let mut job = self.job(op);
         let xb = bind(op, &mut job, &xv)?;
         let lb = bind(op, &mut job, &lv)?;
+        self.check_finite_f32(op, &mut job, &xv, &xb)?;
         job.dispatch(
             &SEQ_MEAN_FWD,
             &[u(op, out_rows)?, u(op, d.seq)?, u(op, d.dim)?],

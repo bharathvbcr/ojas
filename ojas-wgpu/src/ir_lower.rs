@@ -94,6 +94,13 @@ pub(crate) fn pack_ir_meta(
             })?);
         }
     }
+    for node in &graph.nodes {
+        if let IrNode::DropoutMask { seed, stream, .. } = *node {
+            let base = mix_seed_stream(seed, stream);
+            meta.push(base as u32);
+            meta.push((base >> 32) as u32);
+        }
+    }
     Ok(meta)
 }
 
@@ -254,6 +261,7 @@ pub(crate) fn lower_to_wgsl(op: &'static str, graph: &IrGraph) -> Result<Lowered
     s.push_str("}\n\n");
 
     s.push_str("fn eval_dag(flat: u32, coords: array<u32, 8>) -> IrRes {\n");
+    let mut dropout_idx = 0usize;
     for (i, node) in graph.nodes.iter().enumerate() {
         match *node {
             IrNode::Input(inp_idx) => {
@@ -342,17 +350,17 @@ pub(crate) fn lower_to_wgsl(op: &'static str, graph: &IrGraph) -> Result<Lowered
                 };
                 let _ = writeln!(s, "    let n{i}: f32 = {expr};");
             }
-            IrNode::DropoutMask { p, seed, stream } => {
+            IrNode::DropoutMask { p, .. } => {
+                let meta_off = 10 + graph.inputs.len() * 9 + dropout_idx * 2;
+                dropout_idx += 1;
                 if p == 0.0 {
                     let _ = writeln!(s, "    let n{i}: f32 = 1.0f;");
                 } else {
-                    let base = mix_seed_stream(seed, stream);
-                    let base_lo = base as u32;
-                    let base_hi = (base >> 32) as u32;
                     let scale = (1.0f64 / (1.0f64 - f64::from(p))) as f32;
                     let _ = writeln!(
                         s,
-                        "    let n{i}: f32 = ir_dropout_mask(vec2<u32>({base_lo}u, {base_hi}u), flat, {}, {});",
+                        "    let n{i}: f32 = ir_dropout_mask(vec2<u32>(ir_meta[{meta_off}u], ir_meta[{}u]), flat, {}, {});",
+                        meta_off + 1,
                         wgsl_f32(p),
                         wgsl_f32(scale)
                     );

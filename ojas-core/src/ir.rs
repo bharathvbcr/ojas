@@ -213,47 +213,79 @@ pub fn broadcast_ir_shapes(op: &'static str, shapes: &[&[usize]]) -> Result<Vec<
 /// Unary elementwise IR operations.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum IrUnaryOp {
+    /// Pass-through identity.
     Identity,
+    /// Arithmetic negation (`-x`).
     Neg,
+    /// Absolute value (`|x|`).
     Abs,
+    /// Square root (`sqrt(x)`).
     Sqrt,
+    /// Natural exponential (`exp(x)`).
     Exp,
+    /// Natural logarithm (`ln(x)`).
     Log,
+    /// Hyperbolic tangent (`tanh(x)`).
     Tanh,
+    /// Gauss error function (`erf(x)`).
     Erf,
+    /// Rectified linear unit (`max(0, x)`).
     Relu,
+    /// Sigmoid linear unit (`x * sigmoid(x)`).
     Silu,
+    /// Logistic sigmoid (`1 / (1 + exp(-x))`).
     Sigmoid,
+    /// Exact GELU using `erf`.
     GeluErf,
+    /// Tanh-approximated GELU.
     GeluTanh,
+    /// Signum (`-1`, `0`, or `1`).
     Sign,
+    /// Raise element to a constant `f32` power.
     PowConst(f32),
+    /// Multiply element by a constant `f32` scale.
     ScaleConst(f32),
 }
 
 /// Binary elementwise IR operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IrBinaryOp {
+    /// Elementwise addition (`a + b`).
     Add,
+    /// Elementwise subtraction (`a - b`).
     Sub,
+    /// Elementwise multiplication (`a * b`).
     Mul,
+    /// Elementwise division (`a / b`).
     Div,
+    /// Elementwise power (`a.powf(b)`).
     Pow,
+    /// Elementwise maximum (`max(a, b)`).
     Max,
+    /// Elementwise minimum (`min(a, b)`).
     Min,
+    /// Elementwise equality comparison (`a == b`).
     Eq,
+    /// Elementwise less-than comparison (`a < b`).
     Lt,
+    /// Elementwise less-than-or-equal comparison (`a <= b`).
     Le,
+    /// Elementwise greater-than comparison (`a > b`).
     Gt,
+    /// Elementwise greater-than-or-equal comparison (`a >= b`).
     Ge,
 }
 
 /// Reduction operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IrReduceOp {
+    /// Sum of all reduced elements.
     Sum,
+    /// Arithmetic mean of all reduced elements.
     Mean,
+    /// Maximum of all reduced elements.
     Max,
+    /// Minimum of all reduced elements.
     Min,
 }
 
@@ -273,29 +305,60 @@ pub enum IrNode {
     /// Constant `bool` value.
     ConstBool(bool),
     /// Unary elementwise op.
-    Unary { op: IrUnaryOp, x: IrNodeId },
+    Unary {
+        /// Unary operation to apply.
+        op: IrUnaryOp,
+        /// Input node id.
+        x: IrNodeId,
+    },
     /// Binary elementwise op.
     Binary {
+        /// Binary operation to apply.
         op: IrBinaryOp,
+        /// Left-hand operand node id.
         a: IrNodeId,
+        /// Right-hand operand node id.
         b: IrNodeId,
     },
     /// Ternary select: `if cond != 0 { t } else { f }`.
     Select {
+        /// Condition node id.
         cond: IrNodeId,
+        /// Value selected when `cond` is truthy.
         t: IrNodeId,
+        /// Value selected when `cond` is falsy.
         f: IrNodeId,
     },
     /// Explicit dtype cast.
-    Cast { x: IrNodeId, to: DType },
+    Cast {
+        /// Source node id.
+        x: IrNodeId,
+        /// Target data type.
+        to: DType,
+    },
     /// Deterministic SplitMix64 counter-based dropout mask (`0.0` or `1/(1-p)`).
-    DropoutMask { p: f32, seed: u64, stream: u64 },
+    DropoutMask {
+        /// Drop probability in `[0, 1)`.
+        p: f32,
+        /// RNG seed.
+        seed: u64,
+        /// RNG stream id.
+        stream: u64,
+    },
     /// Huber elementwise loss: `0.5 * a^2` if `|diff| <= delta` else `delta * (|diff| - 0.5 * delta)`.
-    HuberElem { diff: IrNodeId, delta: f32 },
+    HuberElem {
+        /// Difference node id (`pred - target`).
+        diff: IrNodeId,
+        /// Huber transition threshold.
+        delta: f32,
+    },
     /// Huber elementwise gradient: `diff * inv_n` if `|diff| <= delta` else `sign(diff) * delta * inv_n`.
     HuberGrad {
+        /// Difference node id (`pred - target`).
         diff: IrNodeId,
+        /// Huber transition threshold.
         delta: f32,
+        /// Reciprocal element count (`1 / N`).
         inv_n: f32,
     },
 }
@@ -304,18 +367,30 @@ pub enum IrNode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IrOutput {
     /// Elementwise output with shape `graph.out_shape` and `dtype`.
-    Elementwise { node: IrNodeId, dtype: DType },
+    Elementwise {
+        /// Output expression node id.
+        node: IrNodeId,
+        /// Output element data type.
+        dtype: DType,
+    },
     /// Full reduction over all elements of `graph.out_shape` to a `[1]` scalar tensor.
     ReduceAll {
+        /// Expression node id to reduce.
         node: IrNodeId,
+        /// Reduction operator.
         op: IrReduceOp,
+        /// Output element data type.
         dtype: DType,
     },
     /// Reduction over `axis` of `graph.out_shape` (removing `axis`).
     ReduceAxis {
+        /// Expression node id to reduce.
         node: IrNodeId,
+        /// Axis index to reduce.
         axis: usize,
+        /// Reduction operator.
         op: IrReduceOp,
+        /// Output element data type.
         dtype: DType,
     },
 }

@@ -47,16 +47,25 @@ pub const METAL_IR_TG_SIZE: u32 = 256;
 /// Execution mode for a lowered Metal IR kernel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MetalIrMode {
+    /// Elementwise kernel writing one output element per thread.
     Elementwise,
+    /// Full reduction kernel reducing all elements into a scalar.
     ReduceAll,
-    ReduceAxis { axis: usize },
+    /// Axis reduction kernel reducing along a single axis.
+    ReduceAxis {
+        /// Axis index to reduce.
+        axis: usize,
+    },
 }
 
 /// Output of lowering an [`IrGraph`] to MSL.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoweredMsl {
+    /// Generated Metal Shading Language source code.
     pub msl: String,
+    /// Kernel entry-point function name.
     pub entry: String,
+    /// Execution mode of the lowered kernel.
     pub mode: MetalIrMode,
 }
 
@@ -96,6 +105,13 @@ pub fn pack_ir_meta(
                 op,
                 detail: format!("IR stride {st} exceeds u32"),
             })?);
+        }
+    }
+    for node in &graph.nodes {
+        if let IrNode::DropoutMask { seed, stream, .. } = *node {
+            let base = mix_seed_stream(seed, stream);
+            meta.push(base as u32);
+            meta.push((base >> 32) as u32);
         }
     }
     Ok(meta)
@@ -185,6 +201,7 @@ pub fn lower_to_msl(op: &'static str, graph: &IrGraph) -> Result<LoweredMsl, Oja
     s.push_str("\n) {\n");
     s.push_str("    uint rank = ir_meta[0];\n");
 
+    let mut dropout_idx = 0usize;
     for (i, node) in graph.nodes.iter().enumerate() {
         match *node {
             IrNode::Input(inp_idx) => {
@@ -272,15 +289,17 @@ pub fn lower_to_msl(op: &'static str, graph: &IrGraph) -> Result<LoweredMsl, Oja
                 };
                 let _ = writeln!(s, "    float n{i} = {expr};");
             }
-            IrNode::DropoutMask { p, seed, stream } => {
+            IrNode::DropoutMask { p, .. } => {
+                let meta_off = 10 + graph.inputs.len() * 9 + dropout_idx * 2;
+                dropout_idx += 1;
                 if p == 0.0 {
                     let _ = writeln!(s, "    float n{i} = 1.0f;");
                 } else {
-                    let base = mix_seed_stream(seed, stream);
                     let scale = (1.0f64 / (1.0f64 - f64::from(p))) as f32;
                     let _ = writeln!(
                         s,
-                        "    float n{i} = ir_dropout_mask(0x{base:016x}ull, ulong(flat), {}, {});",
+                        "    float n{i} = ir_dropout_mask(ulong(ir_meta[{meta_off}]) | (ulong(ir_meta[{}]) << 32ull), ulong(flat), {}, {});",
+                        meta_off + 1,
                         msl_f32(p),
                         msl_f32(scale)
                     );

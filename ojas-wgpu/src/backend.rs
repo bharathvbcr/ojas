@@ -99,19 +99,20 @@ use ojas_core::{
     checked_product, clip_grad_norm_dims, clip_scale, cross_entropy_mean_backward_dims,
     cross_entropy_mean_forward_dims, embedding_backward_dims, embedding_forward_dims,
     gated_rms_norm_backward_dims, gated_rms_norm_forward_dims, gdn_log_decay_backward_dims,
-    gdn_log_decay_forward_dims, kv_cache_write_dims, linear_backward_dims, linear_ce_dims,
-    linear_forward_dims, mul_backward_dims, mul_forward_dims, muon_ns5_step_dims,
-    per_head_sigmoid_gate_backward_dims, per_head_sigmoid_gate_forward_dims, permute_dims,
-    refuse_bf16_table, require_ns5, residual_add_backward_dims, residual_add_forward_dims,
-    rms_norm_backward_dims, rms_norm_forward_dims, rms_qk_norm_backward_dims,
-    rms_qk_norm_forward_dims, rope_half_split_backward_dims, rope_half_split_forward_dims,
-    rope_partial_backward_dims, rope_partial_forward_dims, scale_grad_dims, sdpa_scale,
-    sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims, silu_forward_dims,
-    topk_rows_dims, value_residual_blend_backward_dims, value_residual_blend_forward_dims,
-    AdamWConfig, AdamWScalars, AffineGrad, AttentionGrad, AttentionOpts, BackendCapabilities,
-    BackendCore, BackendFloat, BackendId, BackendInt, BackendModule, BatchNormOut, Budget, CeChunk,
-    CeGrads, Conv2dParams, ConvGrad, ConvTranspose2dParams, DType, GatedRmsGrad, GdnDecayGrad,
-    LinearCe, MuonNs5Config, Ns5Precision, Numerics, OjasError, OptimizerKind, PartialRopeDims,
+    gdn_log_decay_forward_dims, kv_cache_write_dims, linear_backward_dims,
+    linear_backward_weight_dims, linear_ce_dims, linear_forward_dims, mul_backward_dims,
+    mul_forward_dims, muon_ns5_step_dims, per_head_sigmoid_gate_backward_dims,
+    per_head_sigmoid_gate_forward_dims, permute_dims, refuse_bf16_table, require_ns5,
+    residual_add_backward_dims, residual_add_forward_dims, rms_norm_backward_dims,
+    rms_norm_forward_dims, rms_qk_norm_backward_dims, rms_qk_norm_forward_dims,
+    rope_half_split_backward_dims, rope_half_split_forward_dims, rope_partial_backward_dims,
+    rope_partial_forward_dims, scale_grad_dims, sdpa_scale, sigmoid_backward_dims,
+    sigmoid_forward_dims, silu_backward_dims, silu_forward_dims, topk_rows_dims,
+    value_residual_blend_backward_dims, value_residual_blend_forward_dims, AdamWConfig,
+    AdamWScalars, AffineGrad, AttentionGrad, AttentionOpts, BackendCapabilities, BackendCore,
+    BackendFloat, BackendId, BackendInt, BackendModule, BatchNormOut, Budget, CeChunk, CeGrads,
+    Conv2dParams, ConvGrad, ConvTranspose2dParams, DType, GatedRmsGrad, GdnDecayGrad, LinearCe,
+    MuonNs5Config, Ns5Precision, Numerics, OjasError, OptimizerKind, PartialRopeDims,
     PerHeadGateGrad, RmsDims, RopeDims, RopeLayout, SdpaDims, Tensor, ValueResidualGrad,
     MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS,
 };
@@ -141,7 +142,7 @@ pub const WGPU_TOPK_MAX_K: usize = 1024;
 /// One fault bit per op, by index. The fault words hold a 128-bit mask
 /// ([`FAULT_OPS`]); `OP_NAMES` may grow to that many, and the build refuses
 /// more.
-const OP_NAMES: [&str; 123] = [
+const OP_NAMES: [&str; 125] = [
     "embedding_forward",
     "embedding_backward",
     "linear_forward",
@@ -244,6 +245,8 @@ const OP_NAMES: [&str; 123] = [
     "interpolate_bilinear_backward",
     "rope_interleaved_forward",
     "rope_interleaved_backward",
+    "linear_backward_input",
+    "linear_backward_weight",
     "execute_ir",
     "sub_forward",
     "sub_backward",
@@ -387,27 +390,29 @@ const BILINEAR_F: Op = Op(98);
 const BILINEAR_B: Op = Op(99);
 const ROPE_INT_F: Op = Op(100);
 const ROPE_INT_B: Op = Op(101);
-const EXECUTE_IR: Op = Op(102);
-const SUB_F: Op = Op(103);
-const SUB_B: Op = Op(104);
-const DIV_F: Op = Op(105);
-const DIV_B: Op = Op(106);
-const POW_F: Op = Op(107);
-const POW_B: Op = Op(108);
-const SQRT_F: Op = Op(109);
-const SQRT_B: Op = Op(110);
-const EXP_F: Op = Op(111);
-const EXP_B: Op = Op(112);
-const LOG_F: Op = Op(113);
-const LOG_B: Op = Op(114);
-const DROPOUT_F: Op = Op(115);
-const DROPOUT_B: Op = Op(116);
-const MSE_F: Op = Op(117);
-const MSE_B: Op = Op(118);
-const L1_F: Op = Op(119);
-const L1_B: Op = Op(120);
-const HUBER_F: Op = Op(121);
-const HUBER_B: Op = Op(122);
+const LINEAR_B_IN: Op = Op(102);
+const LINEAR_B_W: Op = Op(103);
+const EXECUTE_IR: Op = Op(104);
+const SUB_F: Op = Op(105);
+const SUB_B: Op = Op(106);
+const DIV_F: Op = Op(107);
+const DIV_B: Op = Op(108);
+const POW_F: Op = Op(109);
+const POW_B: Op = Op(110);
+const SQRT_F: Op = Op(111);
+const SQRT_B: Op = Op(112);
+const EXP_F: Op = Op(113);
+const EXP_B: Op = Op(114);
+const LOG_F: Op = Op(115);
+const LOG_B: Op = Op(116);
+const DROPOUT_F: Op = Op(117);
+const DROPOUT_B: Op = Op(118);
+const MSE_F: Op = Op(119);
+const MSE_B: Op = Op(120);
+const L1_F: Op = Op(121);
+const L1_B: Op = Op(122);
+const HUBER_F: Op = Op(123);
+const HUBER_B: Op = Op(124);
 
 const fn k(module: WgslModule, entry: &'static str, slots: &'static [Slot]) -> Kernel {
     Kernel {
@@ -518,7 +523,9 @@ const GDN_WY_BWD_DS: Kernel = k(Gdn, "gdn_wy_bwd_ds", &[R(2), R(3), R(4), R(5), 
 /// [`Self::Chunked`] dispatches 64-token workgroup-tiled WY matrix products.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GdnWgpuKernel {
+    /// `Sequential` variant (sequential).
     Sequential,
+    /// `Chunked` variant (chunked).
     Chunked,
 }
 
@@ -888,6 +895,7 @@ enum Mm {
 }
 
 impl WgpuBackend {
+    /// Executes or returns open.
     pub fn open(budget: Budget) -> Result<Self, DeviceError> {
         Ok(Self::with_context(WgpuContext::open()?, budget))
     }
@@ -925,6 +933,7 @@ impl WgpuBackend {
         }
     }
 
+    /// Executes or returns context.
     pub fn context(&self) -> &WgpuContext {
         &self.ctx
     }
@@ -1902,6 +1911,23 @@ impl WgpuBackend {
         job.dispatch(&CHECK_FINITE, &[u(op, n)?], &[buf], self.lanes(n)?)
     }
 
+    /// Raise `op`'s fault bit if any of the first `a.elems` values of `buf` is
+    /// not finite, when `a` is `F32`. `Bf16` operands are already scanned by
+    /// `WIDEN_BF16` inside [`Self::operand`], so skipping them avoids a
+    /// redundant scan.
+    fn check_finite_f32(
+        &self,
+        op: Op,
+        job: &mut Job<'_>,
+        a: &In<'_>,
+        buf: &dyn Binding,
+    ) -> Result<(), OjasError> {
+        if a.t.dtype() == DType::F32 {
+            self.check_finite(op, job, buf, a.elems)?;
+        }
+        Ok(())
+    }
+
     /// One elementwise kernel over `ins`, writing `outs` tensors shaped like
     /// `ins[0]`. Word 0 is the element count; `extra` follows.
     fn pointwise(
@@ -2858,8 +2884,7 @@ fn optimizer_scratch(kind: OptimizerKind, rows: usize, cols: usize) -> Result<u6
 /// `sqrt`, `exp`, `log`, `dropout`, `mse_loss`, `l1_loss`, `huber_loss`, forward and backward),
 /// which keep the refusing trait default, and `linear_q_forward` / `linear_q_backward_input`,
 /// whose trait defaults reach the refused `dequant_affine_bf16`. Includes the working trait defaults
-/// (`lend_host`, `scan_f32_grads`, `upload_from`, `linear_backward_input`,
-/// `linear_backward_weight`, `causal_sdpa_backward_recompute`,
+/// (`lend_host`, `scan_f32_grads`, `upload_from`, `causal_sdpa_backward_recompute`,
 /// `linear_accumulate`, `adamw_step_scaled`, `autocast_region`).
 pub const WGPU_SUPPORTED_OPS: &[&str] = &[
     "upload",
@@ -2961,6 +2986,26 @@ pub const WGPU_SUPPORTED_OPS: &[&str] = &[
     "l2_normalize_backward",
     "cross_entropy_mean_forward",
     "cross_entropy_mean_backward",
+    "mse_loss_forward",
+    "mse_loss_backward",
+    "l1_loss_forward",
+    "l1_loss_backward",
+    "huber_loss_forward",
+    "huber_loss_backward",
+    "sub_forward",
+    "sub_backward",
+    "div_forward",
+    "div_backward",
+    "pow_forward",
+    "pow_backward",
+    "sqrt_forward",
+    "sqrt_backward",
+    "exp_forward",
+    "exp_backward",
+    "log_forward",
+    "log_backward",
+    "dropout_forward",
+    "dropout_backward",
     "clip_grad_norm",
     "adamw_step",
     "adamw_step_batch",
@@ -4055,6 +4100,66 @@ impl BackendModule for WgpuBackend {
         )?;
         job.commit()?;
         Ok((gx, gw))
+    }
+
+    fn linear_backward_input(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        let op = LINEAR_B_IN;
+        let d = linear_backward_dims(input, weight, grad_output)?;
+        let (rows, kin, nout) = (d.rows, d.in_features, d.out_features);
+        let xv = self.placed(op, input)?;
+        let wv = self.placed(op, weight)?;
+        let gv = self.placed(op, grad_output)?;
+        let (gx, gxb) = self.out(op, xv.shape())?;
+        let mut job = self.job(op);
+        let wb = self.operand_raw(op, &mut job, &wv)?;
+        let gb = self.operand_raw(op, &mut job, &gv)?;
+        self.gemm_operands(
+            op,
+            &mut job,
+            Mm::Nn,
+            &gb,
+            &wb,
+            &gxb,
+            (rows, kin, nout),
+            [nout, 1, kin, 1],
+        )?;
+        job.commit()?;
+        Ok(gx)
+    }
+
+    fn linear_backward_weight(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        let op = LINEAR_B_W;
+        let d = linear_backward_weight_dims(input, weight, grad_output)?;
+        let (rows, kin, nout) = (d.rows, d.in_features, d.out_features);
+        let xv = self.placed(op, input)?;
+        let wv = self.placed(op, weight)?;
+        let gv = self.placed(op, grad_output)?;
+        let (gw, gwb) = self.out(op, wv.shape())?;
+        let mut job = self.job(op);
+        let xb = self.operand_raw(op, &mut job, &xv)?;
+        let gb = self.operand_raw(op, &mut job, &gv)?;
+        self.gemm_operands(
+            op,
+            &mut job,
+            Mm::Tn,
+            &gb,
+            &xb,
+            &gwb,
+            (nout, kin, rows),
+            [1, nout, kin, 1],
+        )?;
+        job.commit()?;
+        Ok(gw)
     }
 
     fn rms_norm_forward(

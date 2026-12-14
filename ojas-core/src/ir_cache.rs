@@ -21,10 +21,15 @@ pub const DEFAULT_IR_COMPILE_DEADLINE: Duration = Duration::from_secs(2);
 /// Hit, miss, eviction, and live footprint statistics for [`IrPipelineCache`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct IrCacheStats {
+    /// Number of cache lookups satisfied without recompiling.
     pub hits: u64,
+    /// Number of cache lookups that compiled a new entry.
     pub misses: u64,
+    /// Number of entries evicted to respect entry or byte limits.
     pub evictions: u64,
+    /// Current number of cached entries.
     pub live_entries: usize,
+    /// Current byte footprint of cached entries.
     pub live_bytes: u64,
 }
 
