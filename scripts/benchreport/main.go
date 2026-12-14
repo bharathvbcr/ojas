@@ -4,8 +4,8 @@
 // byte for byte (checked against the Python on every bench/results folder
 // before the Python was removed). Run it from the repository root:
 //
-//	go run scripts/benchreport/main.go aggregate OUT_DIR         # one bench/run_paired.sh run -> markdown on stdout
-//	go run scripts/benchreport/main.go aggregate DIR_A DIR_B...  # cross-run direction check
+//	go run scripts/benchreport/main.go aggregate [-strict] OUT_DIR         # one bench/run_paired.sh run -> markdown on stdout
+//	go run scripts/benchreport/main.go aggregate [-strict] DIR_A DIR_B...  # cross-run direction check
 //	go run scripts/benchreport/main.go plots                     # write site/assets/plots/bench/*.svg and docs/bench-plots.md
 //	go run scripts/benchreport/main.go plots -check              # exit 1 if any chart or the page is stale
 //
@@ -72,7 +72,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: benchreport aggregate OUT_DIR [OUT_DIR...] | plots [-check] [-root DIR] |\n"+
+	fmt.Fprintln(os.Stderr, "usage: benchreport aggregate [-strict] OUT_DIR [OUT_DIR...] | plots [-check] [-root DIR] |\n"+
 		"       bench-ops [-parity FILE] LOG... | cpu-ab OUT_DIR | cpu-ab-linux OUT_DIR | attn-ab AB_TXT |\n"+
 		"       bpe OUT_DIR BASE_LABEL | decode-ab OUT_DIR [KEY] | sweep-fit OUT_DIR")
 	os.Exit(2)
@@ -585,11 +585,20 @@ type summary struct {
 	oMin, oMed, tMin, tMed              float64
 	ratio, rmin, rmax, oSpread, tSpread float64
 	noisy                               bool
+	parityFailed                        bool
+}
+
+type aggregateStats struct {
+	incomplete  int
+	noisy       int
+	parityFails int
+	missingLogs []string
 }
 
 func summarize(rs *runData, rt, row, torchRow string) (*summary, error) {
 	var oMeds, tMeds, oMins, tMins, ratios, parity, rel []float64
 	var problems []string
+	parityFailed := false
 	for _, r := range rs.sorted() {
 		o, okO := rs.get(r, rkey{rt, row})
 		t, okT := rs.get(r, rkey{torchRT, torchRow})
@@ -616,10 +625,22 @@ func summarize(rs *runData, rt, row, torchRow string) (*summary, error) {
 			}
 			parity = append(parity, p)
 			rel = append(rel, q)
+			if tolV, hasTol := o["tol"]; hasTol && tolV != nil {
+				tol, err := o.num("tol")
+				if err != nil {
+					return nil, err
+				}
+				if math.IsNaN(q) || q > tol {
+					parityFailed = true
+				}
+			}
 		}
 		st, err := o.raw("status")
 		if err != nil {
 			return nil, err
+		}
+		if st == "parity_fail" {
+			parityFailed = true
 		}
 		if st != "ok" {
 			problems = append(problems, prefix(fmt.Sprintf("r%d ojas %s: %s", r, st, o.get("detail")), 300))
@@ -652,7 +673,7 @@ func summarize(rs *runData, rt, row, torchRow string) (*summary, error) {
 		oMeds, tMeds, oMins, tMins = append(oMeds, om), append(tMeds, tm), append(oMins, on), append(tMins, tn)
 		ratios = append(ratios, tm/om)
 	}
-	s := &summary{row: row, torchRow: torchRow, problems: problems, n: len(ratios)}
+	s := &summary{row: row, torchRow: torchRow, problems: problems, n: len(ratios), parityFailed: parityFailed}
 	if len(parity) > 0 {
 		p, q := maxOf(parity), maxOf(rel)
 		s.parity, s.rel = &p, &q
@@ -705,13 +726,87 @@ func table(rows []*summary, rt string) []string {
 	return out
 }
 
-// aggregateRun renders one run directory. incomplete counts the rows that
+// checkRoundLaneLogs verifies that every round* directory under out has a
+// non-empty round<N>/<lane>.jsonl file with records for every present lane,
+// and that torch-mps is present. Used in -strict publish mode.
+func checkRoundLaneLogs(out string, rs *runData) []string {
+	var missing []string
+	present := map[string]bool{}
+	for _, r := range rs.order {
+		for _, k := range rs.by[r].keys {
+			present[k.rt] = true
+		}
+	}
+	if !present[torchRT] {
+		missing = append(missing, fmt.Sprintf("%s: missing %s lane records", out, torchRT))
+	}
+	var lanes []string
+	for rt := range present {
+		lanes = append(lanes, rt)
+	}
+	sort.Strings(lanes)
+
+	roundSet := map[int]bool{}
+	for _, r := range rs.sorted() {
+		roundSet[r] = true
+	}
+	if entries, err := os.ReadDir(out); err == nil {
+		for _, e := range entries {
+			if !e.IsDir() || !strings.HasPrefix(e.Name(), "round") {
+				continue
+			}
+			r, err := roundOf(filepath.Join(out, e.Name(), "x.jsonl"))
+			if err != nil {
+				missing = append(missing, fmt.Sprintf("%s/%s: invalid round directory", out, e.Name()))
+				continue
+			}
+			roundSet[r] = true
+		}
+	}
+	var rounds []int
+	for r := range roundSet {
+		rounds = append(rounds, r)
+	}
+	sort.Ints(rounds)
+
+	for _, r := range rounds {
+		rd := rs.by[r]
+		for _, rt := range lanes {
+			rel := fmt.Sprintf("round%d/%s.jsonl", r, rt)
+			lanePath := filepath.Join(out, fmt.Sprintf("round%d", r), rt+".jsonl")
+			st, err := os.Stat(lanePath)
+			if err != nil || st.IsDir() || st.Size() == 0 {
+				missing = append(missing, filepath.Join(out, rel))
+				continue
+			}
+			if rd == nil {
+				missing = append(missing, filepath.Join(out, rel))
+				continue
+			}
+			prefixPath := lanePath + ":"
+			found := false
+			for k, src := range rd.src {
+				if k.rt == rt && strings.HasPrefix(src, prefixPath) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				missing = append(missing, filepath.Join(out, rel))
+			}
+		}
+	}
+	return missing
+}
+
+// aggregateRun renders one run directory. stats.incomplete counts the rows that
 // have a problem in some round or no data at all.
-func aggregateRun(out string, warn io.Writer) (text string, incomplete int, err error) {
+func aggregateRun(out string, warn io.Writer) (text string, stats aggregateStats, err error) {
 	rs, err := loadRounds(out, warn)
 	if err != nil {
-		return "", 0, err
+		return "", aggregateStats{}, err
 	}
+	stats.missingLogs = checkRoundLaneLogs(out, rs)
 	lines := []string{"# Paired GPU-vs-torch summary: " + out, "",
 		fmt.Sprintf("%d rounds. ratio = torch median / ojas median per round ", len(rs.order)) +
 			"(> 1: ojas faster). Spread = max/min of that side's per-round medians.", ""}
@@ -719,7 +814,7 @@ func aggregateRun(out string, warn io.Writer) (text string, incomplete int, err 
 	if _, serr := os.Stat(env); serr == nil {
 		t, err := readText(env)
 		if err != nil {
-			return "", 0, err
+			return "", aggregateStats{}, err
 		}
 		lines = append(lines, "```", strings.TrimRightFunc(t, pyIsSpace), "```", "")
 	}
@@ -751,13 +846,13 @@ func aggregateRun(out string, warn io.Writer) (text string, incomplete int, err 
 			have[n] = true
 			s, err := summarize(rs, rt, n, n)
 			if err != nil {
-				return "", 0, err
+				return "", aggregateStats{}, err
 			}
 			rows = append(rows, s)
 			if torchHas[n+"_bf16"] {
 				s, err := summarize(rs, rt, n, n+"_bf16")
 				if err != nil {
-					return "", 0, err
+					return "", aggregateStats{}, err
 				}
 				rows = append(rows, s)
 			}
@@ -773,7 +868,13 @@ func aggregateRun(out string, warn io.Writer) (text string, incomplete int, err 
 		lines = append(append(lines, table(rows, rt)...), "")
 		for _, s := range rows {
 			if s.n == 0 || len(s.problems) > 0 {
-				incomplete++
+				stats.incomplete++
+			}
+			if s.noisy {
+				stats.noisy++
+			}
+			if s.parityFailed {
+				stats.parityFails++
 			}
 			if s.n > 0 && !strings.HasPrefix(s.row, "floor") {
 				rank = append(rank, ranked{s.ratio, rt, s})
@@ -809,19 +910,19 @@ func aggregateRun(out string, warn io.Writer) (text string, incomplete int, err 
 			lines = append(lines, "| "+strings.Join(cells, " | ")+" |")
 			return nil
 		}); err != nil {
-			return "", 0, err
+			return "", aggregateStats{}, err
 		}
 	}
 	dr, err := decodeRates(rs)
 	if err != nil {
-		return "", 0, err
+		return "", aggregateStats{}, err
 	}
 	pl, err := perRowLoad(out)
 	if err != nil {
-		return "", 0, err
+		return "", aggregateStats{}, err
 	}
 	lines = append(append(lines, dr...), pl...)
-	return strings.Join(lines, "\n") + "\n", incomplete, nil
+	return strings.Join(lines, "\n") + "\n", stats, nil
 }
 
 var decodeRow = regexp.MustCompile(`^gen_((?:[a-z0-9]+_)?)((?:greedy|topk\d+|temp0))_p(\d+)_n(\d+)$`)
@@ -1064,13 +1165,15 @@ func perRowLoad(out string) ([]string, error) {
 // crossRun: several run directories. Per row, each run's median ratio
 // [min-max] and a verdict over every round of every run. "slower in all N" /
 // "faster in all N" holds only when every per-round ratio is on one side of 1.
-func crossRun(outs []string, warn io.Writer) (string, int, error) {
+func crossRun(outs []string, warn io.Writer) (string, aggregateStats, error) {
 	var runs []*runData
+	var stats aggregateStats
 	for _, o := range outs {
 		rs, err := loadRounds(o, warn)
 		if err != nil {
-			return "", 0, err
+			return "", aggregateStats{}, err
 		}
+		stats.missingLogs = append(stats.missingLogs, checkRoundLaneLogs(o, rs)...)
 		runs = append(runs, rs)
 	}
 	torchHas := map[string]bool{}
@@ -1081,7 +1184,6 @@ func crossRun(outs []string, warn io.Writer) (string, int, error) {
 	for i := range outs {
 		labels[i] = string(rune('A' + i))
 	}
-	incomplete := 0
 	lines := []string{"# Cross-run direction check", ""}
 	for i, o := range outs {
 		lines = append(lines, "- run "+labels[i]+": "+o)
@@ -1109,7 +1211,13 @@ func crossRun(outs []string, warn io.Writer) (string, int, error) {
 				for _, rd := range runs {
 					s, err := summarize(rd, rt, n, tr)
 					if err != nil {
-						return "", 0, err
+						return "", aggregateStats{}, err
+					}
+					if s.noisy {
+						stats.noisy++
+					}
+					if s.parityFailed {
+						stats.parityFails++
 					}
 					if s.n == 0 {
 						cells = append(cells, "NO DATA")
@@ -1123,11 +1231,11 @@ func crossRun(outs []string, warn io.Writer) (string, int, error) {
 						if okO && okT && len(o) > 0 && len(t) > 0 && o.get("status") == "ok" && t.get("status") == "ok" {
 							om, err := o.num("median_ms")
 							if err != nil {
-								return "", 0, err
+								return "", aggregateStats{}, err
 							}
 							tm, err := t.num("median_ms")
 							if err != nil {
-								return "", 0, err
+								return "", aggregateStats{}, err
 							}
 							all = append(all, tm/om)
 						}
@@ -1141,7 +1249,7 @@ func crossRun(outs []string, warn io.Writer) (string, int, error) {
 				}
 				if missing > 0 {
 					verdict += fmt.Sprintf(" (%d run(s) without data)", missing)
-					incomplete++
+					stats.incomplete++
 				}
 				span := "-"
 				if len(all) > 0 {
@@ -1156,32 +1264,54 @@ func crossRun(outs []string, warn io.Writer) (string, int, error) {
 		}
 		lines = append(lines, "")
 	}
-	return strings.Join(lines, "\n") + "\n", incomplete, nil
+	return strings.Join(lines, "\n") + "\n", stats, nil
 }
 
 func runAggregate(args []string, stdout, stderr io.Writer) int {
-	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: benchreport aggregate OUT_DIR [OUT_DIR...]")
+	fs := flag.NewFlagSet("aggregate", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	strict := fs.Bool("strict", false, "exit non-zero if any row exceeds 10% spread, fails parity, or lacks round*/<lane>.jsonl records")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	dirs := fs.Args()
+	if len(dirs) == 0 {
+		fmt.Fprintln(stderr, "usage: benchreport aggregate [-strict] OUT_DIR [OUT_DIR...]")
 		return 2
 	}
 	var text string
-	var incomplete int
+	var stats aggregateStats
 	var err error
-	if len(args) > 1 {
-		text, incomplete, err = crossRun(args, stderr)
+	if len(dirs) > 1 {
+		text, stats, err = crossRun(dirs, stderr)
 	} else {
-		text, incomplete, err = aggregateRun(args[0], stderr)
+		text, stats, err = aggregateRun(dirs[0], stderr)
 	}
 	if err != nil {
 		fmt.Fprintln(stderr, "aggregate:", err)
 		return 1
 	}
 	io.WriteString(stdout, text)
-	if incomplete > 0 {
-		fmt.Fprintf(stderr, "aggregate: %d row(s) incomplete (missing, crashed or not ok in some round); see the flags in the summary\n", incomplete)
-		return 1
+	exitCode := 0
+	if stats.incomplete > 0 {
+		fmt.Fprintf(stderr, "aggregate: %d row(s) incomplete (missing, crashed or not ok in some round); see the flags in the summary\n", stats.incomplete)
+		exitCode = 1
 	}
-	return 0
+	if *strict {
+		if stats.noisy > 0 {
+			fmt.Fprintf(stderr, "aggregate: strict mode: %d row(s) exceeded 10%% spread (noisy - not quoted)\n", stats.noisy)
+			exitCode = 1
+		}
+		if stats.parityFails > 0 {
+			fmt.Fprintf(stderr, "aggregate: strict mode: %d row(s) failed parity\n", stats.parityFails)
+			exitCode = 1
+		}
+		if len(stats.missingLogs) > 0 {
+			fmt.Fprintf(stderr, "aggregate: strict mode: missing round*/<lane>.jsonl records: %s\n", strings.Join(stats.missingLogs, ", "))
+			exitCode = 1
+		}
+	}
+	return exitCode
 }
 
 // ---------------------------------------------------------------- SVG charts
