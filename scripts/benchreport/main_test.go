@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -676,6 +677,192 @@ func TestCommittedPlotsAreCurrent(t *testing.T) {
 	}
 }
 
+func TestSVGMarkerShapes(t *testing.T) {
+	seen := map[string]int{}
+	wantTags := []string{"<circle ", "<rect ", "<polygon ", "<polygon ", "<polygon ", "<path ", "<path ", "<circle "}
+	for i := 0; i < 8; i++ {
+		m := svgMarker(i, 50, 50, 4.2, palette[i])
+		if !strings.HasPrefix(m, wantTags[i]) {
+			t.Errorf("marker %d: got %q, want prefix %q", i, m, wantTags[i])
+		}
+		// Normalize color to verify geometry is unique across all 8 shapes.
+		geom := strings.ReplaceAll(m, palette[i], "#000000")
+		if prev, dup := seen[geom]; dup {
+			t.Errorf("marker %d has duplicate geometry with marker %d: %s", i, prev, geom)
+		}
+		seen[geom] = i
+		// Wrap in an SVG and verify it parses and passes contrast audit.
+		svg := `<svg xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%" fill="#fff"/>` + m + `</svg>`
+		if vs := auditSVGContrast(svg); len(vs) > 0 {
+			t.Errorf("marker %d failed contrast audit: %v", i, vs)
+		}
+	}
+	// Index wraps modulo 8.
+	if svgMarker(0, 10, 20, 4.2, blue) != svgMarker(8, 10, 20, 4.2, blue) {
+		t.Error("svgMarker did not wrap modulo 8")
+	}
+}
+
+func TestLineChartDashPatternsAndLegend(t *testing.T) {
+	u := func(f float64) *float64 { return &f }
+	var ser []lineSeries
+	for i, c := range palette {
+		ser = append(ser, lineSeries{
+			name:  fmt.Sprintf("s%d", i),
+			color: c,
+			pts:   []pt{{u(1), u(float64(i + 1))}, {u(2), u(float64(i + 2))}},
+		})
+	}
+	svg, ok, err := lineChart(ser, "Dash Test", "all 8 series", "x", "y", false, false)
+	if err != nil || !ok {
+		t.Fatalf("lineChart failed: ok=%v err=%v", ok, err)
+	}
+	if vs := auditSVGContrast(svg); len(vs) > 0 {
+		t.Fatalf("lineChart failed contrast audit: %v", vs)
+	}
+	for i, p := range dashPatterns {
+		if p == "" {
+			if strings.Contains(svg, fmt.Sprintf(`stroke="%s" stroke-width="2" stroke-dasharray=`, palette[i])) {
+				t.Errorf("series %d should be solid without stroke-dasharray", i)
+			}
+			continue
+		}
+		wantAttr := fmt.Sprintf(`stroke="%s" stroke-width="2" stroke-dasharray="%s"`, palette[i], p)
+		if count := strings.Count(svg, wantAttr); count != 2 {
+			t.Errorf("series %d: expected %q twice (path + legend line), got %d", i, wantAttr, count)
+		}
+	}
+}
+
+func TestRatioChartParityBandCues(t *testing.T) {
+	rows := []ratioRow{
+		{name: "faster", v: 0.7},
+		{name: "neutral", v: 1.03},
+		{name: "slower", v: 1.4},
+	}
+	svg, ok := ratioChart(rows, "Parity", "sub", 1.1)
+	if !ok {
+		t.Fatal("ratioChart returned ok=false")
+	}
+	if !strings.Contains(svg, `fill="#f2f4f7"`) {
+		t.Error("missing #f2f4f7 parity band fill")
+	}
+	if count := strings.Count(svg, `stroke="#687078" stroke-width="1" stroke-dasharray="4,3"`); count != 2 {
+		t.Errorf("expected 2 dashed parity boundary lines, got %d", count)
+	}
+	if !strings.Contains(svg, ">-10%</text>") || !strings.Contains(svg, ">+10%</text>") {
+		t.Error("missing -10% / +10% parity band labels")
+	}
+	if !strings.Contains(svg, `fill="#687078"`) {
+		t.Error("neutral bar did not use #687078")
+	}
+	if vs := auditSVGContrast(svg); len(vs) > 0 {
+		t.Errorf("ratioChart failed contrast audit: %v", vs)
+	}
+}
+
+func TestContrastRatioAndAuditSVGContrast(t *testing.T) {
+	checks := []struct {
+		fg, bg string
+		min    float64
+	}{
+		{grey, "#ffffff", 5.0},
+		{grey, parityBandFill, 4.5},
+		{orange, "#ffffff", 4.3},
+		{palette[6], "#ffffff", 4.9},
+		{palette[7], "#ffffff", 4.9},
+	}
+	for _, tc := range checks {
+		got, ok := contrastRatio(tc.fg, tc.bg)
+		if !ok || got < tc.min {
+			t.Errorf("contrastRatio(%s, %s) = %.2f (ok=%v), want >= %.2f", tc.fg, tc.bg, got, ok, tc.min)
+		}
+	}
+	for i, c := range palette {
+		for _, bg := range []string{"#ffffff", parityBandFill} {
+			if r, ok := contrastRatio(c, bg); !ok || r < 3.0 {
+				t.Errorf("palette[%d] %s against %s = %.2f:1, want >= 3.0:1", i, c, bg, r)
+			}
+		}
+	}
+
+	// Failing primitives: low-contrast rect, circle, path, polygon, old #eee band, hollow bar, and band-only failure.
+	badCases := []struct {
+		name string
+		svg  string
+	}{
+		{
+			"low-contrast rect",
+			`<svg xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%" fill="#fff"/><rect x="10" y="10" width="20" height="10" fill="#9aa0a6"/></svg>`,
+		},
+		{
+			"low-contrast circle",
+			`<svg xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%" fill="#fff"/><circle cx="10" cy="10" r="4" fill="#17becf"/></svg>`,
+		},
+		{
+			"low-contrast path",
+			`<svg xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%" fill="#fff"/><path d="M0,0 L10,10" fill="none" stroke="#e08e2b" stroke-width="2"/></svg>`,
+		},
+		{
+			"low-contrast polygon",
+			`<svg xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%" fill="#fff"/><polygon points="0,0 10,0 5,10" fill="#bcbd22"/></svg>`,
+		},
+		{
+			"old #eee parity band",
+			`<svg xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%" fill="#fff"/><rect x="50" y="10" width="20" height="80" fill="#eee"/></svg>`,
+		},
+		{
+			"hollow bar with low-contrast stroke",
+			`<svg xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%" fill="#fff"/><rect x="10" y="10" width="20" height="10" fill="#fff" stroke="#9aa0a6" stroke-width="1.4"/></svg>`,
+		},
+		{
+			"passes #fff (3.03:1) but fails #f2f4f7 (2.75:1) in ratioChart",
+			`<svg xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%" fill="#fff"/><rect x="50" y="10" width="20" height="80" fill="#f2f4f7"/><rect x="52" y="20" width="10" height="10" fill="#949494"/></svg>`,
+		},
+		{
+			"malformed XML",
+			`<svg><rect`,
+		},
+	}
+	for _, tc := range badCases {
+		if vs := auditSVGContrast(tc.svg); len(vs) == 0 {
+			t.Errorf("%s: expected contrast/parse failure, got none", tc.name)
+		}
+	}
+}
+
+// Every graphical series, verdict, and parity band border color must meet
+// WCAG 2.2 SC 1.4.11 Non-text Contrast (>= 3.0:1) against both the white
+// canvas (#ffffff) and the parity band fill (#f2f4f7).
+func TestChartPaletteContrast(t *testing.T) {
+	type colorCheck struct {
+		name, hex string
+	}
+	var checks []colorCheck
+	for i, c := range palette {
+		checks = append(checks, colorCheck{fmt.Sprintf("palette[%d]", i), c})
+	}
+	checks = append(checks,
+		colorCheck{"verdictColor(faster)", verdictColor(0.5, band)},
+		colorCheck{"verdictColor(parity)", verdictColor(1.0, band)},
+		colorCheck{"verdictColor(slower)", verdictColor(2.0, band)},
+		colorCheck{"parityBandBorder", parityBandBorder},
+	)
+	backgrounds := []string{"#ffffff", parityBandFill}
+	const minContrast = 3.0
+	for _, chk := range checks {
+		for _, bg := range backgrounds {
+			ratio, ok := contrastRatio(chk.hex, bg)
+			if !ok {
+				t.Fatalf("%s (%s) vs %s: invalid hex color", chk.name, chk.hex, bg)
+			}
+			if ratio < minContrast {
+				t.Errorf("%s (%s) contrast against %s is %.2f:1, want >= %.1f:1", chk.name, chk.hex, bg, ratio, minContrast)
+			}
+		}
+	}
+}
+
 // Code below was printed by a throwaway Python script that ran bench/aggregate.py
 // and bench/plotlib.py (the oracle) before they were removed.
 
@@ -690,13 +877,13 @@ var fixtureRun = map[string]string{
 
 const wantAggregate = "# Paired GPU-vs-torch summary: RUN\n\n2 rounds. ratio = torch median / ojas median per round (> 1: ojas faster). Spread = max/min of that side's per-round medians.\n\n```\nmacOS 27\nrustc 1.97\n```\n\n### ojas-metal vs torch-mps\n\n| row | ojas min / median ms | torch min / median ms | median ratio [min-max] | spread ojas / torch | flag | parity max abs (rel) |\n| :-- | --: | --: | :-- | :-- | :-- | :-- |\n| add | 1.400 / 2.300 | 3.000 / 3.450 | 1.53x [1.31-1.75] | 30% / 3% | noisy - not quoted | 1.00e-06 (2.5e-07) |\n| add vs add_bf16 | 1.500 / 2.000 | 2.000 / 2.500 | 1.25x [1.25-1.25] | 0% / 0% | partial (1 rounds): r2 torch: failed bf16 unsupported | 1.00e-06 (2.5e-07) |\n| mm | - | - | - | - | **r1 ojas refused: too big; r2 ojas: crash exit 139** | - |\n| gen_prefill_p8 | 3.000 / 4.200 | 2.000 / 2.550 | 0.61x [0.59-0.62] | 10% / 4% | noisy - not quoted | - |\n| gen_greedy_p8_n5 | 10.00 / 12.75 | 8.000 / 9.250 | 0.73x [0.72-0.73] | 4% / 6% |  | - |\n| only_torch | - | - | - | - | **NO DATA: row absent from ojas-metal** | - |\n\n### Ranked: where ojas is slowest relative to torch (lowest ratio first)\n\n| rank | backend | row | median ratio [min-max] | ojas median ms | torch median ms | flag |\n| --: | :-- | :-- | :-- | --: | --: | :-- |\n| 1 | ojas-metal | gen_prefill_p8 | 0.61x [0.59-0.62] | 4.200 | 2.550 | noisy |\n| 2 | ojas-metal | gen_greedy_p8_n5 | 0.73x [0.72-0.73] | 12.75 | 9.250 |  |\n| 3 | ojas-metal | add vs add_bf16 | 1.25x [1.25-1.25] | 2.000 | 2.500 |  |\n| 4 | ojas-metal | add | 1.53x [1.31-1.75] | 2.300 | 3.450 | noisy |\n\n### Machine load around each runtime block\n\n| round | lane | when | time | load avg (1, 5, 15 min) | GPU Device Utilization % |\n| --: | :-- | :-- | :-- | :-- | --: |\n| 1 | metal | start | 08:00 | 1.0 2.0 3.0 | 12 |\n| 2 | torch | end | 08:05 | 1.5 2.0 3.0 | 12.0 |\n\n### Decode (gen_ rows)\n\nPer-token ms = (decode median - prefill median) / (N - 1), median over rounds, each decode row against its model's prefill row. Traffic is per decode step, from DeviceDecoder's counters (uploads / bytes up / bytes read back).\n\n| runtime | row | prefill median ms | decode ms / token | tokens / s | rounds | step traffic | greedy ids equal to torch |\n| :-- | :-- | --: | --: | --: | --: | :-- | :-- |\n| torch-mps | gen_greedy_p8_n5 | 2.550 | 1.675 | 597.0 | 2 | - | - |\n| ojas-metal | gen_greedy_p8_n5 | 4.200 | 2.138 | 467.8 | 2 | 2 / 64 B / 4 B | 4/4 (prefix 4) |\n\nReading one `[1, vocab]` logit row back (last round, min of `iters`): `Tensor::to_host` against `DeviceBuffer::read_bytes` alone; the difference is the transient decode pass a read into a caller's buffer would save.\n\n| runtime | bytes | to_host us | read_bytes us | decode pass us | iters |\n| :-- | --: | --: | --: | --: | --: |\n| ojas-metal | 1024 | 3.50 | 1.25 | 2.25 | 50 |\n\n### Load recorded before and after every row\n\n| round | lane | samples | 1-min load min-max | GPU util % min / median / max |\n| --: | :-- | --: | :-- | :-- |\n| 1 | metal | 1 | 3.1-3.1 | 45 / 45 / 45 |\n| 2 | metal | 0 | - | 50.5 / 50 / 50.5 |\n"
 
-const wantRatioSVG = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"920\" height=\"208\" viewBox=\"0 0 920 208\" font-family=\"Helvetica,Arial,sans-serif\" font-size=\"12\">\n<rect width=\"100%\" height=\"100%\" fill=\"#fff\"/>\n<text x=\"16\" y=\"24\" font-size=\"15\" font-weight=\"bold\" fill=\"#111\">Ratio &amp; &lt;title&gt;</text>\n<text x=\"16\" y=\"44\" fill=\"#555\">sub</text>\n<text x=\"16\" y=\"62\" fill=\"#555\">Lower is faster. Grey band = within 10%. Hollow bar = run marked noisy. Whisker = per-round min..max.</text>\n<rect x=\"552.4\" y=\"72\" width=\"33.9\" height=\"86\" fill=\"#eee\"/>\n<line x1=\"446.0\" x2=\"446.0\" y1=\"72\" y2=\"158\" stroke=\"#ddd\" stroke-width=\"1\"/>\n<text x=\"446.0\" y=\"174\" text-anchor=\"middle\" fill=\"#444\">0.5x</text>\n<line x1=\"569.3\" x2=\"569.3\" y1=\"72\" y2=\"158\" stroke=\"#222\" stroke-width=\"1.5\"/>\n<text x=\"569.3\" y=\"174\" text-anchor=\"middle\" fill=\"#444\">1x</text>\n<line x1=\"692.6\" x2=\"692.6\" y1=\"72\" y2=\"158\" stroke=\"#ddd\" stroke-width=\"1\"/>\n<text x=\"692.6\" y=\"174\" text-anchor=\"middle\" fill=\"#444\">2x</text>\n<line x1=\"855.6\" x2=\"855.6\" y1=\"72\" y2=\"158\" stroke=\"#ddd\" stroke-width=\"1\"/>\n<text x=\"855.6\" y=\"174\" text-anchor=\"middle\" fill=\"#444\">5x</text>\n<text x=\"292\" y=\"92\" text-anchor=\"end\" fill=\"#222\">fast row with a long name that runs past forty</text>\n<rect x=\"415.0\" y=\"81\" width=\"154.3\" height=\"13\" fill=\"#2a9d8f\"/>\n<line x1=\"406.3\" x2=\"446.0\" y1=\"87.5\" y2=\"87.5\" stroke=\"#222\" stroke-width=\"1\"/>\n<line x1=\"406.3\" x2=\"406.3\" y1=\"84.5\" y2=\"90.5\" stroke=\"#222\" stroke-width=\"1\"/>\n<line x1=\"446.0\" x2=\"446.0\" y1=\"84.5\" y2=\"90.5\" stroke=\"#222\" stroke-width=\"1\"/>\n<circle cx=\"427.3\" cy=\"87.5\" r=\"3.2\" fill=\"#fff\" stroke=\"#222\" stroke-width=\"1.2\"/>\n<text x=\"401.3\" y=\"92\" text-anchor=\"end\" fill=\"#333\">0.42</text>\n<text x=\"292\" y=\"112\" text-anchor=\"end\" fill=\"#222\">slow &amp; &lt;noisy&gt;</text>\n<rect x=\"569.3\" y=\"101\" width=\"212.4\" height=\"13\" fill=\"#fff\" stroke=\"#d1495b\" stroke-width=\"1.4\"/>\n<line x1=\"758.7\" x2=\"820.3\" y1=\"107.5\" y2=\"107.5\" stroke=\"#222\" stroke-width=\"1\"/>\n<line x1=\"758.7\" x2=\"758.7\" y1=\"104.5\" y2=\"110.5\" stroke=\"#222\" stroke-width=\"1\"/>\n<line x1=\"820.3\" x2=\"820.3\" y1=\"104.5\" y2=\"110.5\" stroke=\"#222\" stroke-width=\"1\"/>\n<circle cx=\"776.2\" cy=\"107.5\" r=\"3.2\" fill=\"#fff\" stroke=\"#222\" stroke-width=\"1.2\"/>\n<text x=\"825.3\" y=\"112\" text-anchor=\"start\" fill=\"#333\">3.30</text>\n<text x=\"292\" y=\"132\" text-anchor=\"end\" fill=\"#222\">parity</text>\n<rect x=\"569.3\" y=\"121\" width=\"3.5\" height=\"13\" fill=\"#9aa0a6\"/>\n<text x=\"577.8\" y=\"132\" text-anchor=\"start\" fill=\"#333\">1.02</text>\n<text x=\"292\" y=\"152\" text-anchor=\"end\" fill=\"#222\">tiny</text>\n<rect x=\"569.3\" y=\"141\" width=\"1.0\" height=\"13\" fill=\"#123456\"/>\n<text x=\"564.3\" y=\"152\" text-anchor=\"end\" fill=\"#333\">1.00</text>\n</svg>"
+const wantRatioSVG = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"920\" height=\"214\" viewBox=\"0 0 920 214\" font-family=\"Helvetica,Arial,sans-serif\" font-size=\"12\">\n<rect width=\"100%\" height=\"100%\" fill=\"#fff\"/>\n<text x=\"16\" y=\"24\" font-size=\"15\" font-weight=\"bold\" fill=\"#111\">Ratio &amp; &lt;title&gt;</text>\n<text x=\"16\" y=\"44\" fill=\"#555\">sub</text>\n<text x=\"16\" y=\"62\" fill=\"#555\">Lower is faster. Grey band = within 10%. Hollow bar = run marked noisy. Whisker = per-round min..max.</text>\n<rect x=\"552.4\" y=\"78\" width=\"33.9\" height=\"86\" fill=\"#f2f4f7\"/>\n<line x1=\"552.4\" x2=\"552.4\" y1=\"78\" y2=\"164\" stroke=\"#687078\" stroke-width=\"1\" stroke-dasharray=\"4,3\"/>\n<line x1=\"586.3\" x2=\"586.3\" y1=\"78\" y2=\"164\" stroke=\"#687078\" stroke-width=\"1\" stroke-dasharray=\"4,3\"/>\n<text x=\"549.4\" y=\"75\" text-anchor=\"end\" font-size=\"10\" fill=\"#444\">-10%</text>\n<text x=\"589.3\" y=\"75\" text-anchor=\"start\" font-size=\"10\" fill=\"#444\">+10%</text>\n<line x1=\"446.0\" x2=\"446.0\" y1=\"78\" y2=\"164\" stroke=\"#ddd\" stroke-width=\"1\"/>\n<text x=\"446.0\" y=\"180\" text-anchor=\"middle\" fill=\"#444\">0.5x</text>\n<line x1=\"569.3\" x2=\"569.3\" y1=\"78\" y2=\"164\" stroke=\"#222\" stroke-width=\"1.5\"/>\n<text x=\"569.3\" y=\"180\" text-anchor=\"middle\" fill=\"#444\">1x</text>\n<line x1=\"692.6\" x2=\"692.6\" y1=\"78\" y2=\"164\" stroke=\"#ddd\" stroke-width=\"1\"/>\n<text x=\"692.6\" y=\"180\" text-anchor=\"middle\" fill=\"#444\">2x</text>\n<line x1=\"855.6\" x2=\"855.6\" y1=\"78\" y2=\"164\" stroke=\"#ddd\" stroke-width=\"1\"/>\n<text x=\"855.6\" y=\"180\" text-anchor=\"middle\" fill=\"#444\">5x</text>\n<text x=\"292\" y=\"98\" text-anchor=\"end\" fill=\"#222\">fast row with a long name that runs past forty</text>\n<rect x=\"415.0\" y=\"87\" width=\"154.3\" height=\"13\" fill=\"#2a9d8f\"/>\n<line x1=\"406.3\" x2=\"446.0\" y1=\"93.5\" y2=\"93.5\" stroke=\"#222\" stroke-width=\"1\"/>\n<line x1=\"406.3\" x2=\"406.3\" y1=\"90.5\" y2=\"96.5\" stroke=\"#222\" stroke-width=\"1\"/>\n<line x1=\"446.0\" x2=\"446.0\" y1=\"90.5\" y2=\"96.5\" stroke=\"#222\" stroke-width=\"1\"/>\n<circle cx=\"427.3\" cy=\"93.5\" r=\"3.2\" fill=\"#fff\" stroke=\"#222\" stroke-width=\"1.2\"/>\n<text x=\"401.3\" y=\"98\" text-anchor=\"end\" fill=\"#333\">0.42</text>\n<text x=\"292\" y=\"118\" text-anchor=\"end\" fill=\"#222\">slow &amp; &lt;noisy&gt;</text>\n<rect x=\"569.3\" y=\"107\" width=\"212.4\" height=\"13\" fill=\"#fff\" stroke=\"#d1495b\" stroke-width=\"1.4\"/>\n<line x1=\"758.7\" x2=\"820.3\" y1=\"113.5\" y2=\"113.5\" stroke=\"#222\" stroke-width=\"1\"/>\n<line x1=\"758.7\" x2=\"758.7\" y1=\"110.5\" y2=\"116.5\" stroke=\"#222\" stroke-width=\"1\"/>\n<line x1=\"820.3\" x2=\"820.3\" y1=\"110.5\" y2=\"116.5\" stroke=\"#222\" stroke-width=\"1\"/>\n<circle cx=\"776.2\" cy=\"113.5\" r=\"3.2\" fill=\"#fff\" stroke=\"#222\" stroke-width=\"1.2\"/>\n<text x=\"825.3\" y=\"118\" text-anchor=\"start\" fill=\"#333\">3.30</text>\n<text x=\"292\" y=\"138\" text-anchor=\"end\" fill=\"#222\">parity</text>\n<rect x=\"569.3\" y=\"127\" width=\"3.5\" height=\"13\" fill=\"#687078\"/>\n<text x=\"577.8\" y=\"138\" text-anchor=\"start\" fill=\"#333\">1.02</text>\n<text x=\"292\" y=\"158\" text-anchor=\"end\" fill=\"#222\">tiny</text>\n<rect x=\"569.3\" y=\"147\" width=\"1.0\" height=\"13\" fill=\"#123456\"/>\n<text x=\"564.3\" y=\"158\" text-anchor=\"end\" fill=\"#333\">1.00</text>\n</svg>"
 
-const wantGroupedSVG = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"890\" height=\"284\" viewBox=\"0 0 890 284\" font-family=\"Helvetica,Arial,sans-serif\" font-size=\"12\">\n<rect width=\"100%\" height=\"100%\" fill=\"#fff\"/>\n<text x=\"16\" y=\"24\" font-size=\"15\" font-weight=\"bold\" fill=\"#111\">Grouped</text>\n<text x=\"16\" y=\"44\" fill=\"#555\">values</text>\n<circle cx=\"22\" cy=\"60\" r=\"5\" fill=\"#3d6fb6\"/><text x=\"33\" y=\"64\" fill=\"#333\">alpha series</text>\n<circle cx=\"140.8\" cy=\"60\" r=\"5\" fill=\"#e08e2b\"/><text x=\"151.8\" y=\"64\" fill=\"#333\">beta series name</text>\n<circle cx=\"285.20000000000005\" cy=\"60\" r=\"5\" fill=\"#2a9d8f\"/><text x=\"296.20000000000005\" y=\"64\" fill=\"#333\">gamma µs</text>\n<circle cx=\"378.40000000000003\" cy=\"60\" r=\"5\" fill=\"#d1495b\"/><text x=\"389.40000000000003\" y=\"64\" fill=\"#333\">delta delta delta delta</text>\n<circle cx=\"567.6\" cy=\"60\" r=\"5\" fill=\"#7b5ea7\"/><text x=\"578.6\" y=\"64\" fill=\"#333\">epsilon</text>\n<circle cx=\"654.4000000000001\" cy=\"60\" r=\"5\" fill=\"#8c564b\"/><text x=\"665.4000000000001\" y=\"64\" fill=\"#333\">zeta zeta zeta zeta zeta</text>\n<line x1=\"344.2\" x2=\"344.2\" y1=\"78\" y2=\"234\" stroke=\"#ddd\"/>\n<text x=\"344.2\" y=\"250\" text-anchor=\"middle\" fill=\"#444\">0.01</text>\n<line x1=\"409.4\" x2=\"409.4\" y1=\"78\" y2=\"234\" stroke=\"#ddd\"/>\n<text x=\"409.4\" y=\"250\" text-anchor=\"middle\" fill=\"#444\">0.1</text>\n<line x1=\"474.6\" x2=\"474.6\" y1=\"78\" y2=\"234\" stroke=\"#ddd\"/>\n<text x=\"474.6\" y=\"250\" text-anchor=\"middle\" fill=\"#444\">1</text>\n<line x1=\"539.9\" x2=\"539.9\" y1=\"78\" y2=\"234\" stroke=\"#ddd\"/>\n<text x=\"539.9\" y=\"250\" text-anchor=\"middle\" fill=\"#444\">10</text>\n<line x1=\"605.1\" x2=\"605.1\" y1=\"78\" y2=\"234\" stroke=\"#ddd\"/>\n<text x=\"605.1\" y=\"250\" text-anchor=\"middle\" fill=\"#444\">100</text>\n<line x1=\"670.3\" x2=\"670.3\" y1=\"78\" y2=\"234\" stroke=\"#ddd\"/>\n<text x=\"670.3\" y=\"250\" text-anchor=\"middle\" fill=\"#444\">1000</text>\n<line x1=\"735.5\" x2=\"735.5\" y1=\"78\" y2=\"234\" stroke=\"#ddd\"/>\n<text x=\"735.5\" y=\"250\" text-anchor=\"middle\" fill=\"#444\">10000</text>\n<line x1=\"800.7\" x2=\"800.7\" y1=\"78\" y2=\"234\" stroke=\"#ddd\"/>\n<text x=\"800.7\" y=\"250\" text-anchor=\"middle\" fill=\"#444\">100000</text>\n<text x=\"560.0\" y=\"268\" text-anchor=\"middle\" fill=\"#444\">µs (log axis)</text>\n<text x=\"292\" y=\"121.0\" text-anchor=\"end\" fill=\"#222\">first group</text>\n<line x1=\"300\" x2=\"486.1\" y1=\"89.0\" y2=\"89.0\" stroke=\"#3d6fb6\" stroke-opacity=\"0.35\"/>\n<circle cx=\"486.1\" cy=\"89.0\" r=\"4.2\" fill=\"#3d6fb6\"/>\n<text x=\"494.1\" y=\"93\" fill=\"#333\" font-size=\"10\">1.5</text>\n<line x1=\"300\" x2=\"696.2\" y1=\"122.0\" y2=\"122.0\" stroke=\"#d1495b\" stroke-opacity=\"0.35\"/>\n<circle cx=\"696.2\" cy=\"122.0\" r=\"4.2\" fill=\"#d1495b\"/>\n<text x=\"704.2\" y=\"126\" fill=\"#333\" font-size=\"10\">2.5e+03</text>\n<line x1=\"300\" x2=\"310.1\" y1=\"133.0\" y2=\"133.0\" stroke=\"#7b5ea7\" stroke-opacity=\"0.35\"/>\n<circle cx=\"310.1\" cy=\"133.0\" r=\"4.2\" fill=\"#7b5ea7\"/>\n<text x=\"318.1\" y=\"137\" fill=\"#333\" font-size=\"10\">0.003</text>\n<line x1=\"300\" x2=\"529.8\" y1=\"144.0\" y2=\"144.0\" stroke=\"#8c564b\" stroke-opacity=\"0.35\"/>\n<circle cx=\"529.8\" cy=\"144.0\" r=\"4.2\" fill=\"#8c564b\"/>\n<text x=\"537.8\" y=\"148\" fill=\"#333\" font-size=\"10\">7</text>\n<text x=\"292\" y=\"196.0\" text-anchor=\"end\" fill=\"#222\">second</text>\n<line x1=\"300\" x2=\"545.0\" y1=\"164.0\" y2=\"164.0\" stroke=\"#3d6fb6\" stroke-opacity=\"0.35\"/>\n<circle cx=\"545.0\" cy=\"164.0\" r=\"4.2\" fill=\"#3d6fb6\"/>\n<text x=\"553.0\" y=\"168\" fill=\"#333\" font-size=\"10\">12</text>\n<line x1=\"300\" x2=\"466.5\" y1=\"175.0\" y2=\"175.0\" stroke=\"#e08e2b\" stroke-opacity=\"0.35\"/>\n<circle cx=\"466.5\" cy=\"175.0\" r=\"4.2\" fill=\"#e08e2b\"/>\n<text x=\"474.5\" y=\"179\" fill=\"#333\" font-size=\"10\">0.75</text>\n<line x1=\"300\" x2=\"505.8\" y1=\"186.0\" y2=\"186.0\" stroke=\"#2a9d8f\" stroke-opacity=\"0.35\"/>\n<circle cx=\"505.8\" cy=\"186.0\" r=\"4.2\" fill=\"#2a9d8f\"/>\n<text x=\"513.8\" y=\"190\" fill=\"#333\" font-size=\"10\">3</text>\n<line x1=\"300\" x2=\"605.1\" y1=\"208.0\" y2=\"208.0\" stroke=\"#7b5ea7\" stroke-opacity=\"0.35\"/>\n<circle cx=\"605.1\" cy=\"208.0\" r=\"4.2\" fill=\"#7b5ea7\"/>\n<text x=\"613.1\" y=\"212\" fill=\"#333\" font-size=\"10\">100</text>\n<line x1=\"300\" x2=\"806.7\" y1=\"219.0\" y2=\"219.0\" stroke=\"#8c564b\" stroke-opacity=\"0.35\"/>\n<circle cx=\"806.7\" cy=\"219.0\" r=\"4.2\" fill=\"#8c564b\"/>\n<text x=\"814.7\" y=\"223\" fill=\"#333\" font-size=\"10\">1.23e+05</text>\n</svg>"
+const wantGroupedSVG = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"890\" height=\"284\" viewBox=\"0 0 890 284\" font-family=\"Helvetica,Arial,sans-serif\" font-size=\"12\">\n<rect width=\"100%\" height=\"100%\" fill=\"#fff\"/>\n<text x=\"16\" y=\"24\" font-size=\"15\" font-weight=\"bold\" fill=\"#111\">Grouped</text>\n<text x=\"16\" y=\"44\" fill=\"#555\">values</text>\n<circle cx=\"22.0\" cy=\"60.0\" r=\"4.5\" fill=\"#3d6fb6\"/><text x=\"33\" y=\"64\" fill=\"#333\">alpha series</text>\n<rect x=\"137.0\" y=\"56.2\" width=\"7.6\" height=\"7.6\" fill=\"#b8640b\"/><text x=\"151.8\" y=\"64\" fill=\"#333\">beta series name</text>\n<polygon points=\"285.2,55.5 289.7,60.0 285.2,64.5 280.7,60.0\" fill=\"#2a9d8f\"/><text x=\"296.20000000000005\" y=\"64\" fill=\"#333\">gamma µs</text>\n<polygon points=\"378.4,55.5 382.7,63.8 374.1,63.8\" fill=\"#d1495b\"/><text x=\"389.40000000000003\" y=\"64\" fill=\"#333\">delta delta delta delta</text>\n<polygon points=\"563.3,56.2 571.9,56.2 567.6,64.5\" fill=\"#7b5ea7\"/><text x=\"578.6\" y=\"64\" fill=\"#333\">epsilon</text>\n<path d=\"M650.9,56.5 L657.9,63.5 M650.9,63.5 L657.9,56.5\" fill=\"none\" stroke=\"#8c564b\" stroke-width=\"1.8\" stroke-linecap=\"round\"/><text x=\"665.4000000000001\" y=\"64\" fill=\"#333\">zeta zeta zeta zeta zeta</text>\n<line x1=\"344.2\" x2=\"344.2\" y1=\"78\" y2=\"234\" stroke=\"#ddd\"/>\n<text x=\"344.2\" y=\"250\" text-anchor=\"middle\" fill=\"#444\">0.01</text>\n<line x1=\"409.4\" x2=\"409.4\" y1=\"78\" y2=\"234\" stroke=\"#ddd\"/>\n<text x=\"409.4\" y=\"250\" text-anchor=\"middle\" fill=\"#444\">0.1</text>\n<line x1=\"474.6\" x2=\"474.6\" y1=\"78\" y2=\"234\" stroke=\"#ddd\"/>\n<text x=\"474.6\" y=\"250\" text-anchor=\"middle\" fill=\"#444\">1</text>\n<line x1=\"539.9\" x2=\"539.9\" y1=\"78\" y2=\"234\" stroke=\"#ddd\"/>\n<text x=\"539.9\" y=\"250\" text-anchor=\"middle\" fill=\"#444\">10</text>\n<line x1=\"605.1\" x2=\"605.1\" y1=\"78\" y2=\"234\" stroke=\"#ddd\"/>\n<text x=\"605.1\" y=\"250\" text-anchor=\"middle\" fill=\"#444\">100</text>\n<line x1=\"670.3\" x2=\"670.3\" y1=\"78\" y2=\"234\" stroke=\"#ddd\"/>\n<text x=\"670.3\" y=\"250\" text-anchor=\"middle\" fill=\"#444\">1000</text>\n<line x1=\"735.5\" x2=\"735.5\" y1=\"78\" y2=\"234\" stroke=\"#ddd\"/>\n<text x=\"735.5\" y=\"250\" text-anchor=\"middle\" fill=\"#444\">10000</text>\n<line x1=\"800.7\" x2=\"800.7\" y1=\"78\" y2=\"234\" stroke=\"#ddd\"/>\n<text x=\"800.7\" y=\"250\" text-anchor=\"middle\" fill=\"#444\">100000</text>\n<text x=\"560.0\" y=\"268\" text-anchor=\"middle\" fill=\"#444\">µs (log axis)</text>\n<text x=\"292\" y=\"121.0\" text-anchor=\"end\" fill=\"#222\">first group</text>\n<line x1=\"300\" x2=\"486.1\" y1=\"89.0\" y2=\"89.0\" stroke=\"#3d6fb6\" stroke-opacity=\"0.35\"/>\n<circle cx=\"486.1\" cy=\"89.0\" r=\"4.2\" fill=\"#3d6fb6\"/>\n<text x=\"494.1\" y=\"93\" fill=\"#333\" font-size=\"10\">1.5</text>\n<line x1=\"300\" x2=\"696.2\" y1=\"122.0\" y2=\"122.0\" stroke=\"#d1495b\" stroke-opacity=\"0.35\"/>\n<polygon points=\"696.2,117.8 700.2,125.6 692.2,125.6\" fill=\"#d1495b\"/>\n<text x=\"704.2\" y=\"126\" fill=\"#333\" font-size=\"10\">2.5e+03</text>\n<line x1=\"300\" x2=\"310.1\" y1=\"133.0\" y2=\"133.0\" stroke=\"#7b5ea7\" stroke-opacity=\"0.35\"/>\n<polygon points=\"306.1,129.4 314.1,129.4 310.1,137.2\" fill=\"#7b5ea7\"/>\n<text x=\"318.1\" y=\"137\" fill=\"#333\" font-size=\"10\">0.003</text>\n<line x1=\"300\" x2=\"529.8\" y1=\"144.0\" y2=\"144.0\" stroke=\"#8c564b\" stroke-opacity=\"0.35\"/>\n<path d=\"M526.5,140.7 L533.0,147.3 M526.5,147.3 L533.0,140.7\" fill=\"none\" stroke=\"#8c564b\" stroke-width=\"1.8\" stroke-linecap=\"round\"/>\n<text x=\"537.8\" y=\"148\" fill=\"#333\" font-size=\"10\">7</text>\n<text x=\"292\" y=\"196.0\" text-anchor=\"end\" fill=\"#222\">second</text>\n<line x1=\"300\" x2=\"545.0\" y1=\"164.0\" y2=\"164.0\" stroke=\"#3d6fb6\" stroke-opacity=\"0.35\"/>\n<circle cx=\"545.0\" cy=\"164.0\" r=\"4.2\" fill=\"#3d6fb6\"/>\n<text x=\"553.0\" y=\"168\" fill=\"#333\" font-size=\"10\">12</text>\n<line x1=\"300\" x2=\"466.5\" y1=\"175.0\" y2=\"175.0\" stroke=\"#b8640b\" stroke-opacity=\"0.35\"/>\n<rect x=\"462.9\" y=\"171.4\" width=\"7.1\" height=\"7.1\" fill=\"#b8640b\"/>\n<text x=\"474.5\" y=\"179\" fill=\"#333\" font-size=\"10\">0.75</text>\n<line x1=\"300\" x2=\"505.8\" y1=\"186.0\" y2=\"186.0\" stroke=\"#2a9d8f\" stroke-opacity=\"0.35\"/>\n<polygon points=\"505.8,181.8 510.0,186.0 505.8,190.2 501.6,186.0\" fill=\"#2a9d8f\"/>\n<text x=\"513.8\" y=\"190\" fill=\"#333\" font-size=\"10\">3</text>\n<line x1=\"300\" x2=\"605.1\" y1=\"208.0\" y2=\"208.0\" stroke=\"#7b5ea7\" stroke-opacity=\"0.35\"/>\n<polygon points=\"601.1,204.4 609.0,204.4 605.1,212.2\" fill=\"#7b5ea7\"/>\n<text x=\"613.1\" y=\"212\" fill=\"#333\" font-size=\"10\">100</text>\n<line x1=\"300\" x2=\"806.7\" y1=\"219.0\" y2=\"219.0\" stroke=\"#8c564b\" stroke-opacity=\"0.35\"/>\n<path d=\"M803.4,215.7 L810.0,222.3 M803.4,222.3 L810.0,215.7\" fill=\"none\" stroke=\"#8c564b\" stroke-width=\"1.8\" stroke-linecap=\"round\"/>\n<text x=\"814.7\" y=\"223\" fill=\"#333\" font-size=\"10\">1.23e+05</text>\n</svg>"
 
-const wantLineSVG = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"720\" height=\"380\" viewBox=\"0 0 720 380\" font-family=\"Helvetica,Arial,sans-serif\" font-size=\"12\">\n<rect width=\"100%\" height=\"100%\" fill=\"#fff\"/>\n<text x=\"16\" y=\"24\" font-size=\"15\" font-weight=\"bold\" fill=\"#111\">Lines</text>\n<text x=\"16\" y=\"44\" fill=\"#555\">sub</text>\n<line x1=\"70\" x2=\"570\" y1=\"305.6\" y2=\"305.6\" stroke=\"#e5e5e5\"/><text x=\"64\" y=\"309.6\" text-anchor=\"end\" fill=\"#444\">10</text>\n<line x1=\"70\" x2=\"570\" y1=\"245.4\" y2=\"245.4\" stroke=\"#e5e5e5\"/><text x=\"64\" y=\"249.4\" text-anchor=\"end\" fill=\"#444\">20</text>\n<line x1=\"70.0\" x2=\"70.0\" y1=\"74\" y2=\"320\" stroke=\"#eee\"/><text x=\"70.0\" y=\"336\" text-anchor=\"middle\" fill=\"#444\">1</text>\n<line x1=\"195.0\" x2=\"195.0\" y1=\"74\" y2=\"320\" stroke=\"#eee\"/><text x=\"195.0\" y=\"336\" text-anchor=\"middle\" fill=\"#444\">2</text>\n<line x1=\"570.0\" x2=\"570.0\" y1=\"74\" y2=\"320\" stroke=\"#eee\"/><text x=\"570.0\" y=\"336\" text-anchor=\"middle\" fill=\"#444\">5</text>\n<text x=\"320.0\" y=\"368\" text-anchor=\"middle\" fill=\"#333\">threads</text>\n<text x=\"16\" y=\"66\" fill=\"#333\">µs</text>\n<path d=\"M70.0,308.6 L195.0,292.0 L320.0,245.4 L570.0,185.3\" fill=\"none\" stroke=\"#3d6fb6\" stroke-width=\"2\"/>\n<circle cx=\"70.0\" cy=\"308.6\" r=\"2.6\" fill=\"#3d6fb6\"/>\n<circle cx=\"195.0\" cy=\"292.0\" r=\"2.6\" fill=\"#3d6fb6\"/>\n<circle cx=\"320.0\" cy=\"245.4\" r=\"2.6\" fill=\"#3d6fb6\"/>\n<circle cx=\"570.0\" cy=\"185.3\" r=\"2.6\" fill=\"#3d6fb6\"/>\n<rect x=\"582\" y=\"80\" width=\"10\" height=\"10\" fill=\"#3d6fb6\"/><text x=\"597\" y=\"89\" fill=\"#333\">min</text>\n<path d=\"M70.0,299.5 L570.0,137.1\" fill=\"none\" stroke=\"#e08e2b\" stroke-width=\"2\"/>\n<circle cx=\"70.0\" cy=\"299.5\" r=\"2.6\" fill=\"#e08e2b\"/>\n<circle cx=\"570.0\" cy=\"137.1\" r=\"2.6\" fill=\"#e08e2b\"/>\n<rect x=\"582\" y=\"116\" width=\"10\" height=\"10\" fill=\"#e08e2b\"/><text x=\"597\" y=\"125\" fill=\"#333\">med</text>\n</svg>"
+const wantLineSVG = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"740\" height=\"380\" viewBox=\"0 0 740 380\" font-family=\"Helvetica,Arial,sans-serif\" font-size=\"12\">\n<rect width=\"100%\" height=\"100%\" fill=\"#fff\"/>\n<text x=\"16\" y=\"24\" font-size=\"15\" font-weight=\"bold\" fill=\"#111\">Lines</text>\n<text x=\"16\" y=\"44\" fill=\"#555\">sub</text>\n<line x1=\"70\" x2=\"570\" y1=\"305.6\" y2=\"305.6\" stroke=\"#e5e5e5\"/><text x=\"64\" y=\"309.6\" text-anchor=\"end\" fill=\"#444\">10</text>\n<line x1=\"70\" x2=\"570\" y1=\"245.4\" y2=\"245.4\" stroke=\"#e5e5e5\"/><text x=\"64\" y=\"249.4\" text-anchor=\"end\" fill=\"#444\">20</text>\n<line x1=\"70.0\" x2=\"70.0\" y1=\"74\" y2=\"320\" stroke=\"#eee\"/><text x=\"70.0\" y=\"336\" text-anchor=\"middle\" fill=\"#444\">1</text>\n<line x1=\"195.0\" x2=\"195.0\" y1=\"74\" y2=\"320\" stroke=\"#eee\"/><text x=\"195.0\" y=\"336\" text-anchor=\"middle\" fill=\"#444\">2</text>\n<line x1=\"570.0\" x2=\"570.0\" y1=\"74\" y2=\"320\" stroke=\"#eee\"/><text x=\"570.0\" y=\"336\" text-anchor=\"middle\" fill=\"#444\">5</text>\n<text x=\"320.0\" y=\"368\" text-anchor=\"middle\" fill=\"#333\">threads</text>\n<text x=\"16\" y=\"66\" fill=\"#333\">µs</text>\n<path d=\"M70.0,308.6 L195.0,292.0 L320.0,245.4 L570.0,185.3\" fill=\"none\" stroke=\"#3d6fb6\" stroke-width=\"2\"/>\n<circle cx=\"70.0\" cy=\"308.6\" r=\"4.0\" fill=\"#3d6fb6\"/>\n<circle cx=\"195.0\" cy=\"292.0\" r=\"4.0\" fill=\"#3d6fb6\"/>\n<circle cx=\"320.0\" cy=\"245.4\" r=\"4.0\" fill=\"#3d6fb6\"/>\n<circle cx=\"570.0\" cy=\"185.3\" r=\"4.0\" fill=\"#3d6fb6\"/>\n<line x1=\"578\" x2=\"602\" y1=\"85\" y2=\"85\" stroke=\"#3d6fb6\" stroke-width=\"2\"/><circle cx=\"590.0\" cy=\"85.0\" r=\"4.0\" fill=\"#3d6fb6\"/><text x=\"608\" y=\"89\" fill=\"#333\">min</text>\n<path d=\"M70.0,299.5 L570.0,137.1\" fill=\"none\" stroke=\"#b8640b\" stroke-width=\"2\" stroke-dasharray=\"2,2\"/>\n<polygon points=\"70.0,295.5 74.0,299.5 70.0,303.5 66.0,299.5\" fill=\"#b8640b\"/>\n<polygon points=\"570.0,133.1 574.0,137.1 570.0,141.1 566.0,137.1\" fill=\"#b8640b\"/>\n<line x1=\"578\" x2=\"602\" y1=\"121\" y2=\"121\" stroke=\"#b8640b\" stroke-width=\"2\" stroke-dasharray=\"2,2\"/><polygon points=\"590.0,117.0 594.0,121.0 590.0,125.0 586.0,121.0\" fill=\"#b8640b\"/><text x=\"608\" y=\"125\" fill=\"#333\">med</text>\n</svg>"
 
-const wantLogLineSVG = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"720\" height=\"380\" viewBox=\"0 0 720 380\" font-family=\"Helvetica,Arial,sans-serif\" font-size=\"12\">\n<rect width=\"100%\" height=\"100%\" fill=\"#fff\"/>\n<text x=\"16\" y=\"24\" font-size=\"15\" font-weight=\"bold\" fill=\"#111\">Lines</text>\n<text x=\"16\" y=\"44\" fill=\"#555\">sub</text>\n<line x1=\"70\" x2=\"570\" y1=\"284.1\" y2=\"284.1\" stroke=\"#e5e5e5\"/><text x=\"64\" y=\"288.1\" text-anchor=\"end\" fill=\"#444\">10</text>\n<line x1=\"70\" x2=\"570\" y1=\"193.3\" y2=\"193.3\" stroke=\"#e5e5e5\"/><text x=\"64\" y=\"197.3\" text-anchor=\"end\" fill=\"#444\">20</text>\n<line x1=\"70.0\" x2=\"70.0\" y1=\"74\" y2=\"320\" stroke=\"#eee\"/><text x=\"70.0\" y=\"336\" text-anchor=\"middle\" fill=\"#444\">1</text>\n<line x1=\"285.3\" x2=\"285.3\" y1=\"74\" y2=\"320\" stroke=\"#eee\"/><text x=\"285.3\" y=\"336\" text-anchor=\"middle\" fill=\"#444\">2</text>\n<line x1=\"570.0\" x2=\"570.0\" y1=\"74\" y2=\"320\" stroke=\"#eee\"/><text x=\"570.0\" y=\"336\" text-anchor=\"middle\" fill=\"#444\">5</text>\n<text x=\"320.0\" y=\"368\" text-anchor=\"middle\" fill=\"#333\">threads</text>\n<text x=\"16\" y=\"66\" fill=\"#333\">µs</text>\n<path d=\"M70.0,290.8 L285.3,257.5 L411.3,193.3 L570.0,140.2\" fill=\"none\" stroke=\"#3d6fb6\" stroke-width=\"2\"/>\n<circle cx=\"70.0\" cy=\"290.8\" r=\"2.6\" fill=\"#3d6fb6\"/>\n<circle cx=\"285.3\" cy=\"257.5\" r=\"2.6\" fill=\"#3d6fb6\"/>\n<circle cx=\"411.3\" cy=\"193.3\" r=\"2.6\" fill=\"#3d6fb6\"/>\n<circle cx=\"570.0\" cy=\"140.2\" r=\"2.6\" fill=\"#3d6fb6\"/>\n<rect x=\"582\" y=\"80\" width=\"10\" height=\"10\" fill=\"#3d6fb6\"/><text x=\"597\" y=\"89\" fill=\"#333\">min</text>\n<path d=\"M70.0,271.6 L570.0,109.2\" fill=\"none\" stroke=\"#e08e2b\" stroke-width=\"2\"/>\n<circle cx=\"70.0\" cy=\"271.6\" r=\"2.6\" fill=\"#e08e2b\"/>\n<circle cx=\"570.0\" cy=\"109.2\" r=\"2.6\" fill=\"#e08e2b\"/>\n<rect x=\"582\" y=\"116\" width=\"10\" height=\"10\" fill=\"#e08e2b\"/><text x=\"597\" y=\"125\" fill=\"#333\">med</text>\n</svg>"
+const wantLogLineSVG = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"740\" height=\"380\" viewBox=\"0 0 740 380\" font-family=\"Helvetica,Arial,sans-serif\" font-size=\"12\">\n<rect width=\"100%\" height=\"100%\" fill=\"#fff\"/>\n<text x=\"16\" y=\"24\" font-size=\"15\" font-weight=\"bold\" fill=\"#111\">Lines</text>\n<text x=\"16\" y=\"44\" fill=\"#555\">sub</text>\n<line x1=\"70\" x2=\"570\" y1=\"284.1\" y2=\"284.1\" stroke=\"#e5e5e5\"/><text x=\"64\" y=\"288.1\" text-anchor=\"end\" fill=\"#444\">10</text>\n<line x1=\"70\" x2=\"570\" y1=\"193.3\" y2=\"193.3\" stroke=\"#e5e5e5\"/><text x=\"64\" y=\"197.3\" text-anchor=\"end\" fill=\"#444\">20</text>\n<line x1=\"70.0\" x2=\"70.0\" y1=\"74\" y2=\"320\" stroke=\"#eee\"/><text x=\"70.0\" y=\"336\" text-anchor=\"middle\" fill=\"#444\">1</text>\n<line x1=\"285.3\" x2=\"285.3\" y1=\"74\" y2=\"320\" stroke=\"#eee\"/><text x=\"285.3\" y=\"336\" text-anchor=\"middle\" fill=\"#444\">2</text>\n<line x1=\"570.0\" x2=\"570.0\" y1=\"74\" y2=\"320\" stroke=\"#eee\"/><text x=\"570.0\" y=\"336\" text-anchor=\"middle\" fill=\"#444\">5</text>\n<text x=\"320.0\" y=\"368\" text-anchor=\"middle\" fill=\"#333\">threads</text>\n<text x=\"16\" y=\"66\" fill=\"#333\">µs</text>\n<path d=\"M70.0,290.8 L285.3,257.5 L411.3,193.3 L570.0,140.2\" fill=\"none\" stroke=\"#3d6fb6\" stroke-width=\"2\"/>\n<circle cx=\"70.0\" cy=\"290.8\" r=\"4.0\" fill=\"#3d6fb6\"/>\n<circle cx=\"285.3\" cy=\"257.5\" r=\"4.0\" fill=\"#3d6fb6\"/>\n<circle cx=\"411.3\" cy=\"193.3\" r=\"4.0\" fill=\"#3d6fb6\"/>\n<circle cx=\"570.0\" cy=\"140.2\" r=\"4.0\" fill=\"#3d6fb6\"/>\n<line x1=\"578\" x2=\"602\" y1=\"85\" y2=\"85\" stroke=\"#3d6fb6\" stroke-width=\"2\"/><circle cx=\"590.0\" cy=\"85.0\" r=\"4.0\" fill=\"#3d6fb6\"/><text x=\"608\" y=\"89\" fill=\"#333\">min</text>\n<path d=\"M70.0,271.6 L570.0,109.2\" fill=\"none\" stroke=\"#b8640b\" stroke-width=\"2\" stroke-dasharray=\"2,2\"/>\n<polygon points=\"70.0,267.6 74.0,271.6 70.0,275.6 66.0,271.6\" fill=\"#b8640b\"/>\n<polygon points=\"570.0,105.2 574.0,109.2 570.0,113.2 566.0,109.2\" fill=\"#b8640b\"/>\n<line x1=\"578\" x2=\"602\" y1=\"121\" y2=\"121\" stroke=\"#b8640b\" stroke-width=\"2\" stroke-dasharray=\"2,2\"/><polygon points=\"590.0,117.0 594.0,121.0 590.0,125.0 586.0,121.0\" fill=\"#b8640b\"/><text x=\"608\" y=\"125\" fill=\"#333\">med</text>\n</svg>"
 
 var summaryFixture = map[string]string{
 	"ops/r1.txt":                    "OJAS_OP op=add dir=fwd shape=[4,8] threads=1 min_ms=1.0\nOJAS_OP op=add dir=fwd shape=[4,8] threads=6 min_ms=0.5\nOJAS_OP op=sdpa dir=fwd shape=[1,2,3] threads=1 min_ms=12.5\nOJAS_OP op=clip dir=step shape=[9] threads=1 min_ms=0.25\nOJAS_OP op=block dir=fwd shape=[b] threads=1 min_ms=20.0\nOJAS_OP op=block dir=step shape=[b] threads=1 min_ms=45.0\nOJAS_OP op=rms_norm dir=fwd shape=[r] threads=1 min_ms=0.1\nOJAS_OP op=rms_norm dir=bwd shape=[r] threads=1 min_ms=0.2\nOJAS_OP op=add dir=bwd shape=[4,8] threads=1 min_ms=0.3\nnoise line\n",
