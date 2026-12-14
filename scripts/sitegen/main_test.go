@@ -1522,3 +1522,67 @@ func TestReferenceCSSCopyButtonTargetSize(t *testing.T) {
 		}
 	}
 }
+
+func TestBlocksSingleAndExtraH1(t *testing.T) {
+	t.Run("single H1 with fenced comment", func(t *testing.T) {
+		md := "# Page Title\n\nIntro paragraph.\n\n```sh\n# not a heading\n```\n\n## First Section\n"
+		r := newRenderer("docs/example.md")
+		out := r.blocks(splitLines(md))
+		if r.title != "Page Title" {
+			t.Fatalf("title = %q, want %q", r.title, "Page Title")
+		}
+		if r.extraH1s != 0 {
+			t.Fatalf("extraH1s = %d, want 0", r.extraH1s)
+		}
+		if got := strings.Count(out, "<h1 "); got != 1 {
+			t.Fatalf("<h1> count = %d, want 1\n%s", got, out)
+		}
+		if len(r.heads) != 1 || r.heads[0].Level != 2 || r.heads[0].Text != "First Section" {
+			t.Fatalf("heads = %+v, want single H2 First Section", r.heads)
+		}
+	})
+
+	t.Run("second H1 increments extraH1s and demotes to H2", func(t *testing.T) {
+		md := "# Page Title\n\n# Second Round\n\n### Child\n"
+		r := newRenderer("docs/example.md")
+		out := r.blocks(splitLines(md))
+		if r.title != "Page Title" {
+			t.Fatalf("title = %q, want %q", r.title, "Page Title")
+		}
+		if r.extraH1s != 1 {
+			t.Fatalf("extraH1s = %d, want 1", r.extraH1s)
+		}
+		if got := strings.Count(out, "<h1 "); got != 1 {
+			t.Fatalf("<h1> count = %d, want 1\n%s", got, out)
+		}
+		if !strings.Contains(out, `<h2 id="second-round">Second Round `) {
+			t.Fatalf("expected demoted <h2> for second H1, got:\n%s", out)
+		}
+		if len(r.heads) != 2 || r.heads[0].Level != 2 || r.heads[0].Text != "Second Round" || r.heads[1].Level != 3 || r.heads[1].Text != "Child" {
+			t.Fatalf("heads = %+v, want [H2 Second Round, H3 Child]", r.heads)
+		}
+	})
+}
+
+func TestRunRejectsMultipleH1Headings(t *testing.T) {
+	files := baseFiles()
+	files["README.md"] += "\n# Second Top-Level Heading\n\nBody.\n"
+	scratchRepo(t, files)
+	for _, check := range []bool{true, false} {
+		err := run(check)
+		if err == nil || !strings.Contains(err.Error(), "extra H1") {
+			t.Errorf("check=%v: got %v, want error mentioning extra H1", check, err)
+		}
+	}
+
+	// Confirm a single H1 (even with # comments in code fences) passes both generate and -check.
+	files = baseFiles()
+	files["README.md"] += "\n## Valid Section\n\n```sh\n# shell comment\n```\n"
+	scratchRepo(t, files)
+	if err := run(false); err != nil {
+		t.Fatalf("single H1 markdown failed run(false): %v", err)
+	}
+	if err := run(true); err != nil {
+		t.Fatalf("single H1 markdown failed run(true): %v", err)
+	}
+}

@@ -181,7 +181,7 @@ func run(check bool) error {
 		sources[p] = gen
 		files[p] = []byte(gen)
 	}
-	unresolved, ragged, unlabeledDiagrams := 0, 0, 0
+	unresolved, ragged, unlabeledDiagrams, extraH1s := 0, 0, 0, 0
 	for _, d := range docs {
 		text, ok := sources[d.Src]
 		if !ok {
@@ -204,6 +204,7 @@ func run(check bool) error {
 		unresolved += r.unresolved
 		ragged += r.ragged
 		unlabeledDiagrams += r.unlabeledDiagrams
+		extraH1s += r.extraH1s
 	}
 	if ragged > 0 {
 		return fmt.Errorf("%d table rows have a different number of cells than their header; escape a | inside a cell as \\| or write it another way", ragged)
@@ -213,6 +214,9 @@ func run(check bool) error {
 	}
 	if unlabeledDiagrams > 0 {
 		return fmt.Errorf("%d mermaid diagrams are missing accTitle or accDescr directives; add both to every mermaid block", unlabeledDiagrams)
+	}
+	if extraH1s > 0 {
+		return fmt.Errorf("%d extra H1 headings found in markdown; use a single # title per document and ## for sections", extraH1s)
 	}
 	for i, d := range docs {
 		var prev, next *doc
@@ -572,6 +576,9 @@ type renderer struct {
 	// accDescr directives.
 	diagrams          int
 	unlabeledDiagrams int
+	// extraH1s counts level-1 headings after the document title so every
+	// generated reference page emits a single <h1> outline.
+	extraH1s int
 }
 
 var (
@@ -686,8 +693,19 @@ func (r *renderer) blocks(lines []string) string {
 			id := r.slug(m[2])
 			if lvl == 1 && r.title == "" {
 				r.title = stripInline(m[2])
-			} else if lvl == 2 || lvl == 3 {
-				r.heads = append(r.heads, head{lvl, id, stripInline(m[2])})
+			} else {
+				if lvl == 1 {
+					src := ""
+					if r.doc != nil {
+						src = r.doc.Src
+					}
+					fmt.Fprintf(os.Stderr, "sitegen: %s has extra H1 heading %q; use ## for sections\n", src, stripInline(m[2]))
+					r.extraH1s++
+					lvl = 2
+				}
+				if lvl == 2 || lvl == 3 {
+					r.heads = append(r.heads, head{lvl, id, stripInline(m[2])})
+				}
 			}
 			fmt.Fprintf(&out, "<h%d id=\"%s\">%s <a class=\"anchor\" href=\"#%s\" aria-label=\"Link to this section\">#</a></h%d>\n",
 				lvl, id, r.inline(m[2]), id, lvl)
