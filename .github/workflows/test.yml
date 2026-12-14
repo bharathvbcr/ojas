@@ -60,7 +60,7 @@ jobs:
           mkdir -p code/.cargo
           cat <<'EOF' > code/.cargo/config.toml
           [patch.crates-io]
-          gusset = { path = "${{ github.workspace }}/code/devtools/gusset/crates/gusset" }
+          gusset = { path = "devtools/gusset/crates/gusset" }
           EOF
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -176,7 +176,7 @@ jobs:
           mkdir -p code/.cargo
           cat <<'EOF' > code/.cargo/config.toml
           [patch.crates-io]
-          gusset = { path = "${{ github.workspace }}/code/devtools/gusset/crates/gusset" }
+          gusset = { path = "devtools/gusset/crates/gusset" }
           EOF
       - name: Rust toolchain
         run: |
@@ -221,7 +221,7 @@ jobs:
           mkdir -p code/.cargo
           cat <<'EOF' > code/.cargo/config.toml
           [patch.crates-io]
-          gusset = { path = "${{ github.workspace }}/code/devtools/gusset/crates/gusset" }
+          gusset = { path = "devtools/gusset/crates/gusset" }
           EOF
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -279,7 +279,7 @@ jobs:
           mkdir -p code/.cargo
           cat <<'EOF' > code/.cargo/config.toml
           [patch.crates-io]
-          gusset = { path = "${{ github.workspace }}/code/devtools/gusset/crates/gusset" }
+          gusset = { path = "devtools/gusset/crates/gusset" }
           EOF
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -319,7 +319,7 @@ jobs:
           mkdir -p code/.cargo
           cat <<'EOF' > code/.cargo/config.toml
           [patch.crates-io]
-          gusset = { path = "${{ github.workspace }}/code/devtools/gusset/crates/gusset" }
+          gusset = { path = "devtools/gusset/crates/gusset" }
           EOF
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -358,7 +358,7 @@ jobs:
           mkdir -p code/.cargo
           cat <<'EOF' > code/.cargo/config.toml
           [patch.crates-io]
-          gusset = { path = "${{ github.workspace }}/code/devtools/gusset/crates/gusset" }
+          gusset = { path = "devtools/gusset/crates/gusset" }
           EOF
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
