@@ -1,0 +1,14 @@
+{
+  "name": "ojas-site-contrast-check",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Headless Chromium WCAG 2.2 SC 1.4.11 & SC 1.4.3 contrast guard for rendered Mermaid SVGs on the ojas reference site.",
+  "scripts": {
+    "check": "node check.mjs",
+    "check:all": "node check.mjs --all"
+  },
+  "dependencies": {
+    "playwright-core": "^1.52.0"
+  }
+}

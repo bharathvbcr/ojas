@@ -258,6 +258,15 @@ jobs:
         if: runner.os == 'Linux'
         working-directory: ${{ env.OJAS }}
         run: go run scripts/sitegen/main.go -check
+      - name: Mermaid SVG contrast check
+        if: runner.os == 'Linux'
+        working-directory: ${{ env.OJAS }}/scripts/site-contrast-check
+        run: |
+          npm ci
+          if ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1 && ! command -v chromium-browser >/dev/null 2>&1; then
+            npx playwright-core install chromium
+          fi
+          node check.mjs
       - name: bench charts are generated from bench/results
         if: runner.os == 'Linux'
         working-directory: ${{ env.OJAS }}

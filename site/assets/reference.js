@@ -229,20 +229,62 @@
     s.onload = function () {
       if (!window.mermaid) return;
       var rootStyle = getComputedStyle(document.documentElement);
-      var edgeBg = rootStyle.getPropertyValue('--ojas-diagram-edge-bg').trim() || '#1e1e26';
-      var edgeText = rootStyle.getPropertyValue('--ojas-diagram-edge-text').trim() || '#f1f5f9';
+      var tok = function (name, fallback) {
+        return rootStyle.getPropertyValue(name).trim() || fallback;
+      };
+      var canvas = tok('--ojas-diagram-canvas', '#0d0d11');
+      var primaryFill = tok('--ojas-diagram-primary-fill', '#1e1e26');
+      var secondaryFill = tok('--ojas-diagram-secondary-fill', '#16161d');
+      var tertiaryFill = tok('--ojas-diagram-tertiary-fill', '#16161d');
+      var border = tok('--ojas-diagram-border', '#94a3b8');
+      var noteFill = tok('--ojas-diagram-note-fill', '#1e1e26');
+      var noteBorder = tok('--ojas-diagram-note-border', '#fbbf24');
+      var line = tok('--ojas-diagram-line', '#cbd5e1');
+      var text = tok('--ojas-diagram-text', '#f1f5f9');
+      var edgeBg = tok('--ojas-diagram-edge-bg', primaryFill);
+      var edgeText = tok('--ojas-diagram-edge-text', text);
       window.mermaid.initialize({
         startOnLoad: false,
-        theme: 'dark',
+        theme: 'base',
         securityLevel: 'strict',
         fontFamily: 'Plus Jakarta Sans, system-ui, sans-serif',
         themeVariables: {
+          darkMode: true,
+          background: canvas,
+          mainBkg: primaryFill,
+          primaryColor: primaryFill,
+          primaryBorderColor: border,
+          primaryTextColor: text,
+          secondaryColor: secondaryFill,
+          secondaryBorderColor: border,
+          secondaryTextColor: text,
+          tertiaryColor: tertiaryFill,
+          tertiaryBorderColor: border,
+          tertiaryTextColor: text,
+          lineColor: line,
+          nodeBorder: border,
+          clusterBkg: secondaryFill,
+          clusterBorder: border,
+          noteBkgColor: noteFill,
+          noteBorderColor: noteBorder,
+          noteTextColor: text,
+          actorBkg: primaryFill,
+          actorBorder: border,
+          actorTextColor: text,
+          actorLineColor: border,
+          signalColor: line,
+          signalTextColor: text,
+          labelBoxBkgColor: primaryFill,
+          labelBoxBorderColor: border,
+          labelTextColor: text,
+          loopTextColor: text,
+          activationBkgColor: primaryFill,
+          activationBorderColor: border,
+          sequenceNumberColor: canvas,
           edgeLabelBackground: edgeBg,
-          textColor: edgeText,
-          primaryTextColor: edgeText,
-          secondaryTextColor: edgeText,
-          tertiaryTextColor: edgeText,
-          classText: edgeText
+          textColor: text,
+          titleColor: text,
+          classText: text
         },
         themeCSS: '.edgeLabel .labelBkg, .edgeLabel span.edgeLabel, .edgeLabel p { background-color: ' + edgeBg + '; color: ' + edgeText + '; } .edgeLabel rect { fill: ' + edgeBg + '; opacity: 1; }'
       });
