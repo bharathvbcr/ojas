@@ -365,7 +365,7 @@ fn save_reads_each_tensor_once_and_holds_one_at_a_time() {
     let mut t = Trainer::new(&probe, ModelSpec::tiny(), &host_params(5), bin, config()).unwrap();
     t.step().unwrap();
     probe.take_download_live();
-    let downloads = probe.count("download");
+    let lends = probe.count("lend_host");
     let budget = probe.budget().clone();
     let baseline = budget.live_bytes().unwrap();
     let (calls, _) = budget.device_readbacks();
@@ -374,9 +374,9 @@ fn save_reads_each_tensor_once_and_holds_one_at_a_time() {
 
     let n = tensor_count(&t);
     assert_eq!(
-        probe.count("download") - downloads,
+        probe.count("lend_host") - lends,
         n,
-        "one download per tensor"
+        "one lend_host per tensor"
     );
     assert_eq!(budget.device_readbacks().0 - calls, n as u64);
     let live = probe.take_download_live();

@@ -172,6 +172,62 @@ fn neg_abs_exp_stores_every_lane_and_a_miss_does_not_return_it() {
 }
 
 #[test]
+fn neg_abs_exp_is_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<NegAbsExp>();
+}
+
+#[test]
+fn neg_abs_exp_preserves_unclaimed_zero_len_and_panic_contracts() {
+    // A length mismatch leaves the chunk unclaimed so a valid write succeeds.
+    let buf = NegAbsExp::try_new(3, &[(0, 0), (0, 3)]).unwrap();
+    let mut called = false;
+    assert_eq!(
+        buf.write_chunk(1, &[1.0], |_| {
+            called = true;
+            true
+        }),
+        Err(SimdError::OutputLength {
+            output: 1,
+            expected: 3,
+        })
+    );
+    assert!(!called);
+
+    // Zero-length chunk invokes `finish` with an empty slice and marks complete.
+    let mut saw_empty = false;
+    assert_eq!(
+        buf.write_chunk(0, &[], |dst| {
+            saw_empty = dst.is_empty();
+            true
+        }),
+        Ok(true)
+    );
+    assert!(saw_empty);
+
+    // Valid write after earlier length mismatch succeeds.
+    let src = [0.0f32, -1.0, 2.0];
+    let mut expect: Vec<f32> = src.iter().map(|v| -v.abs()).collect();
+    vvexpf_inplace(&mut expect).unwrap();
+    assert_eq!(buf.write_chunk(1, &src, |_| true), Ok(true));
+    assert_eq!(bits(&buf.into_vec().unwrap()), bits(&expect));
+
+    // A panic in `finish` leaves the chunk unmarked so `into_vec` returns Incomplete.
+    let buf = NegAbsExp::try_new(2, &[(0, 2)]).unwrap();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = buf.write_chunk(0, &[1.0, 2.0], |_| panic!("finish failed"));
+    }));
+    assert!(outcome.is_err());
+    assert_eq!(
+        buf.into_vec(),
+        Err(SimdError::Incomplete {
+            done: 0,
+            expected: 1,
+        })
+    );
+}
+
+#[test]
 fn a_partial_overlap_is_refused_without_a_write() {
     let mut buf = vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
     let ptr = buf.as_mut_ptr();
