@@ -37,15 +37,22 @@ pub use ojas_core::SplitMix64;
 /// `frequency_penalty` and `presence_penalty`, when set, are finite (`0.0` is neutral).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SamplingConfig {
+    /// Temperature (`temperature`).
     pub temperature: f32,
+    /// Top k (`top_k`).
     pub top_k: Option<usize>,
+    /// Top p (`top_p`).
     pub top_p: Option<f32>,
+    /// Repetition penalty (`repetition_penalty`); finite and `> 0.0` (`1.0` is neutral).
     pub repetition_penalty: Option<f32>,
+    /// Frequency penalty (`frequency_penalty`); finite (`0.0` is neutral).
     pub frequency_penalty: Option<f32>,
+    /// Presence penalty (`presence_penalty`); finite (`0.0` is neutral).
     pub presence_penalty: Option<f32>,
 }
 
 impl SamplingConfig {
+    /// Executes or returns greedy.
     pub fn greedy() -> Self {
         Self {
             temperature: 0.0,
@@ -64,6 +71,7 @@ impl SamplingConfig {
             || self.presence_penalty.is_some_and(|p| p != 0.0)
     }
 
+    /// Executes or returns validate.
     pub fn validate(&self) -> Result<(), OjasError> {
         let bad = |detail: String| OjasError::OutOfRange {
             op: "SamplingConfig",
@@ -107,9 +115,13 @@ impl SamplingConfig {
 /// included in the output.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GenerateConfig {
+    /// Sampling (`sampling`).
     pub sampling: SamplingConfig,
+    /// Seed (`seed`).
     pub seed: u64,
+    /// Max new tokens (`max_new_tokens`).
     pub max_new_tokens: usize,
+    /// Stop tokens (`stop_tokens`).
     pub stop_tokens: Vec<u32>,
 }
 

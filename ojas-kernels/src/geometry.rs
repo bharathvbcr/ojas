@@ -9,18 +9,22 @@ use ojas_core::OjasError;
 /// Device limits supplied by the caller. This crate does not query a runtime.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
+    /// Max grid (`max_grid`).
     pub max_grid: u32,
 }
 
 /// A 1D grid-stride launch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Grid {
+    /// Blocks (`blocks`).
     pub blocks: u32,
+    /// Threads (`threads`).
     pub threads: u32,
     /// `blocks * threads`, the stride of the loop.
     pub stride: u32,
 }
 
+/// Executes or returns grid 1d.
 pub fn grid_1d(n: u64, threads: u32, limits: Limits) -> Result<Grid, OjasError> {
     if threads == 0 || limits.max_grid == 0 {
         return Err(OjasError::OutOfRange {
@@ -975,10 +979,15 @@ pub fn cached_attention_splits(rows: usize, kv_len: usize) -> Result<(usize, usi
 /// `bwd_block`. Each workgroup has `rows * ATTENTION_PARTS` threads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AttentionTiles {
+    /// Padded dim (`padded_dim`).
     pub padded_dim: u32,
+    /// Fwd rows (`fwd_rows`).
     pub fwd_rows: u32,
+    /// Fwd keys (`fwd_keys`).
     pub fwd_keys: u32,
+    /// Bwd block (`bwd_block`).
     pub bwd_block: u32,
+    /// Shared bytes (`shared_bytes`).
     pub shared_bytes: u32,
 }
 

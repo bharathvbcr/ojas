@@ -313,11 +313,33 @@ Three limits are not repeated per row, so a row that hits only these is still Im
 | `cross_entropy_mean_forward` | `BackendModule` | Implemented | Partial: device-produced ids (`Ids::Below`) with an ignore index below their bound are `Unsupported` (`ojas-metal/src/backend.rs:1186-1193`, via `ce`, `:4724`) | Partial: a U32 tensor not created by `WgpuBackend::upload` is `Unsupported` (`ojas-wgpu/src/backend.rs:744`, via `ce_targets`, `:1791`) |
 | `cross_entropy_mean_backward` | `BackendModule` | Implemented | Partial: device-produced ids (`Ids::Below`) with an ignore index below their bound are `Unsupported` (`ojas-metal/src/backend.rs:1186-1193`, via `ce`, `:4724`) | Partial: a U32 tensor not created by `WgpuBackend::upload` is `Unsupported` (`ojas-wgpu/src/backend.rs:744`, via `ce_targets`, `:1791`) |
 | `adamw_step` | `BackendModule` | Implemented | Implemented | Implemented |
+| `adamw_step_batch` | `BackendModule` | Implemented | Implemented | Implemented |
+| `capabilities` | `BackendCore` | Implemented | Implemented | Implemented |
 | `muon_ns5_step` | `BackendModule` | Implemented | Implemented | Implemented |
 | `linear_cross_entropy_mean` | `BackendModule` | Implemented | Partial: device-produced ids (`Ids::Below`) with an ignore index below their bound are `Unsupported` (`ojas-metal/src/backend.rs:1186-1193`, via `:4764`) | Partial: a U32 tensor not created by `WgpuBackend::upload` is `Unsupported` (`ojas-wgpu/src/backend.rs:744`, via `:3647`) |
 | `cached_attention_forward` | `BackendModule` | Implemented | Implemented | Implemented |
 | `kv_cache_write` | `BackendModule` | Implemented | Implemented | Implemented |
 | `dequant_affine_bf16` | `BackendModule` | Implemented | Partial: an operand window at a non-zero byte offset is `Unsupported` (`ojas-metal/src/backend.rs:4920`) | Implemented |
+| `sub_forward` | `BackendFloat` | Implemented | Implemented | Implemented |
+| `sub_backward` | `BackendFloat` | Implemented | Implemented | Implemented |
+| `div_forward` | `BackendFloat` | Implemented | Implemented | Implemented |
+| `div_backward` | `BackendFloat` | Implemented | Implemented | Implemented |
+| `pow_forward` | `BackendFloat` | Implemented | Implemented | Implemented |
+| `pow_backward` | `BackendFloat` | Implemented | Implemented | Implemented |
+| `sqrt_forward` | `BackendFloat` | Implemented | Implemented | Implemented |
+| `sqrt_backward` | `BackendFloat` | Implemented | Implemented | Implemented |
+| `exp_forward` | `BackendFloat` | Implemented | Implemented | Implemented |
+| `exp_backward` | `BackendFloat` | Implemented | Implemented | Implemented |
+| `log_forward` | `BackendFloat` | Implemented | Implemented | Implemented |
+| `log_backward` | `BackendFloat` | Implemented | Implemented | Implemented |
+| `dropout_forward` | `BackendFloat` | Implemented | Implemented | Implemented |
+| `dropout_backward` | `BackendFloat` | Implemented | Implemented | Implemented |
+| `mse_loss_forward` | `BackendModule` | Implemented | Implemented | Implemented |
+| `mse_loss_backward` | `BackendModule` | Implemented | Implemented | Implemented |
+| `l1_loss_forward` | `BackendModule` | Implemented | Implemented | Implemented |
+| `l1_loss_backward` | `BackendModule` | Implemented | Implemented | Implemented |
+| `huber_loss_forward` | `BackendModule` | Implemented | Implemented | Implemented |
+| `huber_loss_backward` | `BackendModule` | Implemented | Implemented | Implemented |
 
 ## Model coverage by backend
 
