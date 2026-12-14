@@ -72,10 +72,12 @@ pub const RNG_STATE_BYTES: usize = 16;
 /// Any other length, version or generator is refused, never migrated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SamplerRngState {
+    /// Seed (`seed`).
     pub seed: u64,
 }
 
 impl SamplerRngState {
+    /// Executes or returns encode.
     pub fn encode(&self) -> [u8; RNG_STATE_BYTES] {
         let mut out = [0u8; RNG_STATE_BYTES];
         out[0..4].copy_from_slice(&RNG_STATE_VERSION.to_le_bytes());
@@ -84,6 +86,7 @@ impl SamplerRngState {
         out
     }
 
+    /// Executes or returns decode.
     pub fn decode(bytes: &[u8]) -> Result<Self, DataError> {
         let bytes: &[u8; RNG_STATE_BYTES] = bytes.try_into().map_err(|_| {
             DataError::new(format!(
@@ -118,11 +121,13 @@ impl SamplerRngState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+/// Struct `SamplerConfig`.
 pub struct SamplerConfig {
     /// `T`, tokens per row of `x` and of `y`.
     pub seq_len: usize,
     /// `B`, rows per batch.
     pub batch: usize,
+    /// Seed (`seed`).
     pub seed: u64,
 }
 
@@ -130,13 +135,18 @@ pub struct SamplerConfig {
 /// `i < seq_len - 1`, and `y[r][seq_len - 1]` is the token after the window.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Batch {
+    /// X (`x`).
     pub x: Vec<u32>,
+    /// Y (`y`).
     pub y: Vec<u32>,
+    /// Batch (`batch`).
     pub batch: usize,
+    /// Seq len (`seq_len`).
     pub seq_len: usize,
 }
 
 #[derive(Debug)]
+/// Struct `BatchSampler`.
 pub struct BatchSampler<'a> {
     bin: &'a TokenBin,
     cfg: SamplerConfig,
@@ -342,10 +352,12 @@ pub struct PrefetchedBatch {
 }
 
 impl PrefetchedBatch {
+    /// Borrow the prefetched [`Batch`].
     pub fn batch(&self) -> &Batch {
         &self.batch
     }
 
+    /// Return the post-batch [`DataCursor`] to commit once the step succeeds.
     pub fn cursor(&self) -> DataCursor {
         self.cursor
     }

@@ -15,9 +15,9 @@ use ojas_train::lappi::step::{
     StepProvider,
 };
 use ojas_train::lappi::trainer::{
-    CheckpointPolicy, ConsumedBatch, CursorSource, Hooks, HostParams, MicroBatchPlan, MicroLoss,
-    Objective, ResumeState, TableRule, TrainConfig, TrainError, train,
-    train_with_after_step_and_cursor,
+    train, train_with_after_step_and_cursor, CheckpointPolicy, ConsumedBatch, CursorSource, Hooks,
+    HostParams, MicroBatchPlan, MicroLoss, Objective, ResumeState, TableRule, TrainConfig,
+    TrainError,
 };
 struct TempDir(PathBuf);
 

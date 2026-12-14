@@ -26,21 +26,25 @@
 
 use ojas_core::{exp_exact, rank_logits, OjasError};
 
-/// The sampler's generator: ojas's one SplitMix64 (`ojas_kernels`), the same
+/// The sampler's generator: ojas's one SplitMix64 (`ojas_core`), the same
 /// stream as `ojas_data::CounterRng`. `next_f64` is uniform in `[0, 1)`
 /// from the top 53 bits.
-pub use ojas_kernels::SplitMix64;
+pub use ojas_core::SplitMix64;
 
 /// `temperature == 0` is greedy. `top_k`, when set, is at least 1.
 /// `top_p`, when set, is in `(0, 1]`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SamplingConfig {
+    /// Temperature (`temperature`).
     pub temperature: f32,
+    /// Top k (`top_k`).
     pub top_k: Option<usize>,
+    /// Top p (`top_p`).
     pub top_p: Option<f32>,
 }
 
 impl SamplingConfig {
+    /// Executes or returns greedy.
     pub fn greedy() -> Self {
         Self {
             temperature: 0.0,
@@ -49,6 +53,7 @@ impl SamplingConfig {
         }
     }
 
+    /// Executes or returns validate.
     pub fn validate(&self) -> Result<(), OjasError> {
         let bad = |detail: String| OjasError::OutOfRange {
             op: "SamplingConfig",
@@ -77,9 +82,13 @@ impl SamplingConfig {
 /// included in the output.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GenerateConfig {
+    /// Sampling (`sampling`).
     pub sampling: SamplingConfig,
+    /// Seed (`seed`).
     pub seed: u64,
+    /// Max new tokens (`max_new_tokens`).
     pub max_new_tokens: usize,
+    /// Stop tokens (`stop_tokens`).
     pub stop_tokens: Vec<u32>,
 }
 

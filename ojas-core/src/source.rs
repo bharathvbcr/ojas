@@ -186,6 +186,7 @@ impl<T> fmt::Debug for Sink<'_, T> {
 /// A new tensor's storage, write-only, tagged with its dtype.
 #[derive(Debug)]
 pub enum HostSink<'a> {
+    /// `F32` variant (f32).
     F32(Sink<'a, f32>),
     /// bf16 bits (`f32` bits `>> 16`).
     Bf16(Sink<'a, u16>),
@@ -194,6 +195,7 @@ pub enum HostSink<'a> {
 }
 
 impl HostSink<'_> {
+    /// Executes or returns dtype.
     pub fn dtype(&self) -> DType {
         match self {
             HostSink::F32(_) => DType::F32,
@@ -202,6 +204,7 @@ impl HostSink<'_> {
         }
     }
 
+    /// Executes or returns capacity.
     pub fn capacity(&self) -> usize {
         match self {
             HostSink::F32(s) => s.capacity(),
@@ -209,6 +212,7 @@ impl HostSink<'_> {
         }
     }
 
+    /// Executes or returns is full.
     pub fn is_full(&self) -> bool {
         match self {
             HostSink::F32(s) => s.is_full(),
@@ -231,6 +235,7 @@ impl HostSink<'_> {
 /// Owned and `'static` because a backend may run it on a thread of its own.
 /// An error ends the upload and is returned unchanged; nothing is kept.
 pub trait HostSource: Any + Send {
+    /// Executes or returns write.
     fn write(&mut self, sink: &mut HostSink<'_>) -> Result<(), OjasError>;
 }
 
@@ -247,7 +252,9 @@ pub enum SourceRoute {
 
 /// A finished upload from a source: the new tensor and the route.
 pub struct Sourced {
+    /// Tensor (`tensor`).
     pub tensor: Tensor,
+    /// Route (`route`).
     pub route: SourceRoute,
 }
 

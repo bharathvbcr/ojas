@@ -20,15 +20,23 @@ use std::fmt;
 
 use ojas_io::json::JsonValue as Value;
 
-use super::pyjson::{PyJsonError, float, obj};
+use super::pyjson::{float, obj, PyJsonError};
 
 /// `run_control.MAX_LOSS_POINTS`: one loss point per optimizer step bounds the schedule too.
 pub const MAX_LOSS_POINTS: u64 = 5_000_000;
 
 #[derive(Debug, Clone, PartialEq)]
+/// Enumeration `ScheduleError`.
 pub enum ScheduleError {
+    /// `Invalid` variant (invalid).
     Invalid(String),
-    PastEnd { step: u64, total: u64 },
+    /// Requested step is past the total scheduled steps.
+    PastEnd {
+        /// Requested step index.
+        step: u64,
+        /// Total number of scheduled steps.
+        total: u64,
+    },
 }
 
 impl fmt::Display for ScheduleError {
@@ -59,7 +67,12 @@ pub enum Decay {
     /// `gamma^k`, `k = (step - warmup) / every` (integer division): the rate is multiplied by
     /// `gamma` every `every` steps. Evaluated with `f64::powi`, not with a Python `**` oracle;
     /// the two may differ in the last bit.
-    Step { every: u64, gamma: f64 },
+    Step {
+        /// Every (`every`).
+        every: u64,
+        /// Gamma (`gamma`).
+        gamma: f64,
+    },
 }
 
 impl Decay {
@@ -242,18 +255,23 @@ impl LrSchedule {
         Self::new(lr, steps, (steps / 20).max(1), min_lr)
     }
 
+    /// Executes or returns peak lr.
     pub fn peak_lr(&self) -> f64 {
         self.peak_lr
     }
+    /// Executes or returns total steps.
     pub fn total_steps(&self) -> u64 {
         self.total_steps
     }
+    /// Executes or returns warmup steps.
     pub fn warmup_steps(&self) -> u64 {
         self.warmup_steps
     }
+    /// Executes or returns min lr.
     pub fn min_lr(&self) -> f64 {
         self.min_lr
     }
+    /// Executes or returns decay.
     pub fn decay(&self) -> Decay {
         self.decay
     }

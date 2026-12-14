@@ -15,6 +15,7 @@
 //! - [`skip`] holds the one counted skip mechanism for device tests.
 
 #![deny(unsafe_code)]
+#![deny(missing_docs)]
 
 pub mod alloc;
 pub mod close;

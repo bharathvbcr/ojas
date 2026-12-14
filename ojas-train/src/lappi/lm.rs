@@ -20,8 +20,11 @@ use super::trainer::{
 /// One sequence: `tokens` are fed, position `i` of the first `targets.len()` predicts `targets[i]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowBatch {
+    /// Index (`index`).
     pub index: u64,
+    /// Tokens (`tokens`).
     pub tokens: Vec<u32>,
+    /// Targets (`targets`).
     pub targets: Vec<u32>,
 }
 
@@ -100,6 +103,7 @@ pub struct NextToken {
 }
 
 impl NextToken {
+    /// Creates a new instance.
     pub fn new(accum: u32) -> Result<Self, TrainError> {
         if accum == 0 {
             return Err(TrainError::Refused(
@@ -188,8 +192,11 @@ impl Objective for NextToken {
 /// via [`crate::lappi::step::StepProvider::accumulate_batch`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchedWindowBatch {
+    /// Monotonically increasing batch index within the epoch.
     pub index: u64,
+    /// Equal-length token windows belonging to this micro-batch.
     pub windows: Vec<WindowBatch>,
+    /// Optional deterministic data cursor immediately after this micro-batch.
     pub cursor: Option<DataCursor>,
 }
 
@@ -224,6 +231,7 @@ pub struct BatchedNextToken {
 }
 
 impl BatchedNextToken {
+    /// Constructs a batched next-token objective for `accum` micro-batches per optimizer step.
     pub fn new(accum: u32) -> Result<Self, TrainError> {
         if accum == 0 {
             return Err(TrainError::Refused(
