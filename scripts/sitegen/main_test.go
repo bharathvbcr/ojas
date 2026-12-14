@@ -1420,3 +1420,43 @@ func TestNonTextContrastGuardrailRejectsLowOpacityBorders(t *testing.T) {
 		})
 	}
 }
+
+func TestUpdateViewActiveCellsUseWhiteText(t *testing.T) {
+	t.Chdir("../..")
+	raw, err := os.ReadFile("site/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(raw)
+	start := strings.Index(html, "function updateView()")
+	if start == -1 {
+		t.Fatal("site/index.html missing function updateView()")
+	}
+	body := html[start:]
+	end := strings.Index(body, "$('vGrid').innerHTML")
+	if end == -1 {
+		t.Fatal("updateView() missing $('vGrid').innerHTML assignment")
+	}
+	body = body[:end]
+
+	if !strings.Contains(body, "'bg-brand-500/70 border-brand-400 text-white'") {
+		t.Errorf("updateView() must pair active bg-brand-500/70 cells with text-white:\n%s", body)
+	}
+	if !strings.Contains(body, "'bg-brand-900/60 border-brand-500/60 text-slate-300'") {
+		t.Errorf("updateView() must keep out-of-range bg-brand-900/60 cells with text-slate-300:\n%s", body)
+	}
+	if !strings.Contains(body, "'bg-white/5 border-white/10 text-slate-300'") {
+		t.Errorf("updateView() must keep inactive bg-white/5 cells with text-slate-300:\n%s", body)
+	}
+	cellIdx := strings.Index(body, "view-cell")
+	if cellIdx == -1 {
+		t.Fatalf("updateView() missing view-cell template:\n%s", body)
+	}
+	cellLine := body[cellIdx:]
+	if nl := strings.IndexByte(cellLine, '\n'); nl != -1 {
+		cellLine = cellLine[:nl]
+	}
+	if strings.Contains(cellLine, "text-slate-300") {
+		t.Errorf("updateView() view-cell template must not apply text-slate-300 unconditionally:\n%s", cellLine)
+	}
+}

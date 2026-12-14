@@ -1836,8 +1836,8 @@ const MIB = 1048576;
       const cells = [];
       for (let i = 0; i < STORAGE_ELEMS; i++) {
         const inView = i >= off && i < off + len;
-        const cls = inView ? (ok ? 'bg-brand-500/70 border-brand-400' : 'bg-brand-900/60 border-brand-500/60') : 'bg-white/5 border-white/10';
-        cells.push(`<div class="view-cell h-7 rounded border ${cls} flex items-center justify-center text-[9px] font-mono text-slate-300">${i}</div>`);
+        const cls = inView ? (ok ? 'bg-brand-500/70 border-brand-400 text-white' : 'bg-brand-900/60 border-brand-500/60 text-slate-300') : 'bg-white/5 border-white/10 text-slate-300';
+        cells.push(`<div class="view-cell h-7 rounded border ${cls} flex items-center justify-center text-[9px] font-mono">${i}</div>`);
       }
       $('vGrid').innerHTML = cells.join('');
       const call = `<span class="dim">let v = t.narrow(${byteOffset}, &[${len}], &[1])?;</span>\n`;
