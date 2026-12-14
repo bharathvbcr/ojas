@@ -44,7 +44,7 @@ case "$2" in time) echo "{\"stub\":1}" >>"$OJAS_BENCH_OUT" ;; esac'
 stub "$BIN/cargo" 'echo "cargo $*" >>"$STUB_LOG"; echo "cargo 0.0 stub"'
 stub "$BIN/rustc" 'echo "rustc 0.0 stub"'
 stub "$BIN/go" 'echo "go $*" >>"$STUB_LOG"; echo "# summary stub"; exit "${STUB_AGG_RC:-0}"'
-stub "$BIN/ioreg" 'exit 0'
+stub "$BIN/ioreg" 'if [ -n "${STUB_GPU_UTIL:-}" ]; then echo "\"PerformanceStatistics\" = {\"Device Utilization %\"=${STUB_GPU_UTIL}}"; fi; exit 0'
 stub "$BIN/sw_vers" 'echo stub'
 stub "$BIN/sysctl" 'echo stub'
 
@@ -177,6 +177,26 @@ bounded_wait "$pid"
 out="$(cat "$outf")"
 [[ -e "$tmp/started" ]] && [[ "$rc" -eq 130 ]] && lacks "summary:"; check "8 SIGINT during a lane: exit 130, no summary line (got $rc)" $?
 set +m
+
+# 9. Quiet-host preflight: strict mode (default) aborts when GPU util exceeds ceiling.
+run OUT_DIR="$OUTS/busy" STUB_GPU_UTIL=45 BENCH_PREFLIGHT_INTERVAL=0 -- 1
+[[ "$rc" -eq 1 ]] && no_build && [[ ! -e "$OUTS/busy" ]] && has "exceeds idle ceiling"; check "9 busy GPU in strict mode: rc 1, no build, no OUT_DIR, clear message (got $rc)" $?
+
+# 10. Quiet-host preflight: idle GPU (and custom ceiling) passes and runs aggregate -strict.
+run OUT_DIR="$OUTS/idle" STUB_GPU_UTIL=5 BENCH_PREFLIGHT_INTERVAL=0 -- 1
+[[ "$rc" -eq 0 ]] && grep -q 'aggregate -strict ' "$LOG"; check "10 idle GPU in strict mode: rc 0 and aggregate -strict invoked (got $rc)" $?
+run OUT_DIR="$OUTS/custom-ceil" STUB_GPU_UTIL=15 BENCH_MAX_GPU_UTIL=20 BENCH_PREFLIGHT_INTERVAL=0 -- 1
+[[ "$rc" -eq 0 ]]; check "10b custom BENCH_MAX_GPU_UTIL=20 accepts 15%: rc 0 (got $rc)" $?
+
+# 11. Diagnostic mode (BENCH_STRICT=0) allows busy host, marks env.txt non-quotable, omits -strict.
+run OUT_DIR="$OUTS/diag" STUB_GPU_UTIL=85 BENCH_STRICT=0 BENCH_PREFLIGHT_INTERVAL=0 -- 1
+[[ "$rc" -eq 0 ]] && has "not quotable" && grep -q 'not quotable' "$OUTS/diag/env.txt" && ! grep -q 'aggregate -strict ' "$LOG"; check "11 BENCH_STRICT=0 diagnostic run on busy GPU: rc 0, marked not quotable, no -strict (got $rc)" $?
+
+# 12. Invalid preflight/strict env vars exit 64 before building.
+run OUT_DIR="$OUTS/bad-strict" BENCH_STRICT=2 -- 1
+[[ "$rc" -eq 64 ]] && no_build && [[ ! -e "$OUTS/bad-strict" ]]; check "12 invalid BENCH_STRICT: rc 64, no build (got $rc)" $?
+run OUT_DIR="$OUTS/bad-ceil" BENCH_MAX_GPU_UTIL=101 -- 1
+[[ "$rc" -eq 64 ]] && no_build && [[ ! -e "$OUTS/bad-ceil" ]]; check "12b invalid BENCH_MAX_GPU_UTIL: rc 64, no build (got $rc)" $?
 
 if [[ "$fails" -ne 0 ]]; then echo "run_paired_test: $fails check(s) failed" >&2; exit 1; fi
 echo "run_paired_test OK"

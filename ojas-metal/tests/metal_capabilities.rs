@@ -46,27 +46,32 @@ fn assert_capabilities_valid(label: &str, numerics: Numerics, caps: BackendCapab
 /// Every trait `op` method [`MetalBackend`] leaves at a refusing trait
 /// default, in trait order.
 const METAL_REFUSED_OPS: &[&str] = &[
-    "group_norm_backward",
-    "sub_forward",
-    "sub_backward",
-    "div_forward",
-    "div_backward",
-    "pow_forward",
-    "pow_backward",
-    "sqrt_forward",
-    "sqrt_backward",
-    "exp_forward",
-    "exp_backward",
-    "log_forward",
-    "log_backward",
-    "dropout_forward",
-    "dropout_backward",
-    "mse_loss_forward",
-    "mse_loss_backward",
-    "l1_loss_forward",
-    "l1_loss_backward",
-    "huber_loss_forward",
-    "huber_loss_backward",
+    "broadcast_sub_forward",
+    "broadcast_sub_backward",
+    "broadcast_div_forward",
+    "broadcast_div_backward",
+    "abs_forward",
+    "abs_backward",
+    "neg_forward",
+    "neg_backward",
+    "clamp_forward",
+    "clamp_backward",
+    "reduce_max",
+    "reduce_max_backward",
+    "reduce_min",
+    "reduce_min_backward",
+    "log_softmax_forward",
+    "log_softmax_backward",
+    "matmul_forward",
+    "matmul_backward",
+    "bce_loss_forward",
+    "bce_loss_backward",
+    "bce_with_logits_forward",
+    "bce_with_logits_backward",
+    "kl_div_forward",
+    "kl_div_backward",
+    "nll_loss_forward",
+    "nll_loss_backward",
 ];
 
 #[test]
@@ -116,10 +121,7 @@ fn metal_capabilities_reflect_partial_exact_contract() {
 
     // Preflight helper check.
     let required = ["linear_forward", "rms_norm_forward", "group_norm_backward"];
-    assert_eq!(
-        exact_im2col.unsupported_ops(&required),
-        vec!["group_norm_backward"]
-    );
+    assert!(exact_im2col.unsupported_ops(&required).is_empty());
     assert_eq!(
         exact_im2col.non_exact_ops(&required),
         vec!["rms_norm_forward", "group_norm_backward"]

@@ -537,7 +537,6 @@ version = "0.1.0"
 dependencies = [
  "ojas-core",
  "ojas-cpu",
- "ojas-kernels",
 ]
 
 [[package]]
@@ -585,7 +584,6 @@ version = "0.1.0"
 dependencies = [
  "ojas-core",
  "ojas-io",
- "ojas-kernels",
 ]
 
 [[package]]
@@ -612,7 +610,6 @@ dependencies = [
  "ojas-core",
  "ojas-cpu",
  "ojas-io",
- "ojas-kernels",
  "ojas-model",
 ]
 
@@ -660,7 +657,6 @@ dependencies = [
  "ojas-data",
  "ojas-device",
  "ojas-io",
- "ojas-kernels",
  "ojas-train",
 ]
 
