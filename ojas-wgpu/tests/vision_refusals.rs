@@ -1,10 +1,12 @@
 //! Vision and CNN ops (`tanh_*`, `reduce_sum*`, `reduce_mean*`, `avg_pool2d_*`,
-//! `batch_norm_*`) and `linear_backward_weight` on `WgpuBackend`.
+//! `batch_norm_*`) and `linear_backward_input` / `linear_backward_weight` on
+//! `WgpuBackend`.
 
 mod common;
 
 use common::*;
-use ojas_core::{BackendFloat, BackendModule, OjasError, Tensor};
+use ojas_core::{f32_to_bf16, BackendCore, BackendFloat, BackendModule, Budget, OjasError, Tensor};
+use ojas_wgpu::WgpuBackend;
 
 fn dev(seed: u64, shape: &[usize]) -> Tensor {
     up(&host(seed, shape))
@@ -49,21 +51,119 @@ fn every_vision_op_matches_cpu_on_wgpu() {
     );
 }
 
+fn dev_bf16(g: &WgpuBackend, seed: u64, shape: &[usize]) -> Tensor {
+    let n: usize = shape.iter().product();
+    let bits: Vec<u16> = data(seed, n).into_iter().map(f32_to_bf16).collect();
+    let h = Tensor::from_bf16_bits(&bits, shape, host_budget()).unwrap();
+    g.upload(&h).unwrap()
+}
+
 #[test]
-fn linear_backward_weight_on_wgpu_is_the_full_paths_grad_weight_by_the_default() {
+fn linear_backward_single_grad_overrides_match_linear_backward_bits_for_f32_and_bf16() {
     let g = gpu();
+    let bits_of = |t: &Tensor| -> Vec<u32> { down(t).iter().map(|v| v.to_bits()).collect() };
+
+    // F32 operands
     let x = dev(4, &[6, 16]);
     let w = dev(5, &[8, 16]);
     let gy = dev(6, &[6, 8]);
-    let (_, full) = g
+    let (full_dx, full_dw) = g
         .linear_backward(&x, &w, &gy)
         .expect("linear_backward on wgpu");
-    let only = g
+    let only_dx = g
+        .linear_backward_input(&x, &w, &gy)
+        .expect("linear_backward_input override");
+    let only_dw = g
         .linear_backward_weight(&x, &w, &gy)
-        .expect("the default composes");
-    assert_eq!(only.shape(), [8, 16].as_slice());
-    let bits_of = |t: &Tensor| -> Vec<u32> { down(t).iter().map(|v| v.to_bits()).collect() };
-    assert_eq!(bits_of(&only), bits_of(&full));
+        .expect("linear_backward_weight override");
+    assert_eq!(only_dx.shape(), [6, 16].as_slice());
+    assert_eq!(only_dw.shape(), [8, 16].as_slice());
+    assert_eq!(bits_of(&only_dx), bits_of(&full_dx));
+    assert_eq!(bits_of(&only_dw), bits_of(&full_dw));
+
+    // Bf16 operands (and mixed F32/Bf16)
+    let x_bf = dev_bf16(g, 14, &[6, 16]);
+    let w_bf = dev_bf16(g, 15, &[8, 16]);
+    let gy_bf = dev_bf16(g, 16, &[6, 8]);
+    for (label, xi, wi, gyi) in [
+        ("all bf16", &x_bf, &w_bf, &gy_bf),
+        ("mixed bf16 weight", &x, &w_bf, &gy),
+        ("mixed bf16 input+grad", &x_bf, &w, &gy_bf),
+    ] {
+        let (fdx, fdw) = g.linear_backward(xi, wi, gyi).expect(label);
+        let odx = g.linear_backward_input(xi, wi, gyi).expect(label);
+        let odw = g.linear_backward_weight(xi, wi, gyi).expect(label);
+        assert_eq!(bits_of(&odx), bits_of(&fdx), "{label}: dx");
+        assert_eq!(bits_of(&odw), bits_of(&fdw), "{label}: dw");
+    }
+}
+
+#[test]
+fn linear_backward_input_and_weight_succeed_under_tight_budget_where_full_fails() {
+    // Choose an asymmetric shape where dx and dw are both substantial:
+    // x: [64, 128] (32768 B f32), w: [256, 128] (131072 B f32), gy: [64, 256] (65536 B f32).
+    // Full backward needs gx (32768) + gw (131072) = 163840 B.
+    let (m, k, n) = (64usize, 128usize, 256usize);
+    let dx_bytes = (m * k * 4) as u64;
+    let dw_bytes = (n * k * 4) as u64;
+    let hx = host(31, &[m, k]);
+    let hw = host(32, &[n, k]);
+    let hgy = host(33, &[m, n]);
+
+    // Upload operands on a separate backend so we know exact live bytes for the tight budget.
+    let probe = own();
+    let dx = probe.upload(&hx).unwrap();
+    let dw = probe.upload(&hw).unwrap();
+    let dgy = probe.upload(&hgy).unwrap();
+    let operand_bytes = probe.budget().live_bytes().unwrap();
+    drop((dx, dw, dgy, probe));
+
+    // Tight budget for linear_backward_input: fits operands + dx, too small for dx + dw.
+    let cap_in = operand_bytes + dx_bytes;
+    assert!(cap_in < operand_bytes + dx_bytes + dw_bytes);
+    let g_in = WgpuBackend::with_context(gpu().context().clone(), Budget::new(cap_in));
+    let x = g_in.upload(&hx).unwrap();
+    let w = g_in.upload(&hw).unwrap();
+    let gy = g_in.upload(&hgy).unwrap();
+    g_in.sync().unwrap();
+    assert!(
+        matches!(
+            g_in.linear_backward(&x, &w, &gy),
+            Err(OjasError::CapacityExceeded { .. })
+        ),
+        "full linear_backward must fail under dx-only budget"
+    );
+    let live = g_in.budget().live_bytes().unwrap();
+    g_in.budget().reset_peak();
+    let gx = g_in
+        .linear_backward_input(&x, &w, &gy)
+        .expect("linear_backward_input must fit in dx-only budget");
+    assert_eq!(g_in.budget().peak_bytes() - live, dx_bytes);
+    assert_eq!(gx.shape(), [m, k].as_slice());
+    drop((gx, x, w, gy, g_in));
+
+    // Tight budget for linear_backward_weight: fits operands + dw, too small for dx + dw.
+    let cap_w = operand_bytes + dw_bytes;
+    assert!(cap_w < operand_bytes + dx_bytes + dw_bytes);
+    let g_w = WgpuBackend::with_context(gpu().context().clone(), Budget::new(cap_w));
+    let x = g_w.upload(&hx).unwrap();
+    let w = g_w.upload(&hw).unwrap();
+    let gy = g_w.upload(&hgy).unwrap();
+    g_w.sync().unwrap();
+    assert!(
+        matches!(
+            g_w.linear_backward(&x, &w, &gy),
+            Err(OjasError::CapacityExceeded { .. })
+        ),
+        "full linear_backward must fail under dw-only budget"
+    );
+    let live = g_w.budget().live_bytes().unwrap();
+    g_w.budget().reset_peak();
+    let gw = g_w
+        .linear_backward_weight(&x, &w, &gy)
+        .expect("linear_backward_weight must fit in dw-only budget");
+    assert_eq!(g_w.budget().peak_bytes() - live, dw_bytes);
+    assert_eq!(gw.shape(), [n, k].as_slice());
 }
 
 #[test]
@@ -149,8 +249,8 @@ fn every_cnn_op_matches_cpu_on_wgpu() {
     }
 }
 
-/// The trait default validates under its own name before composing
-/// `linear_backward`, so a malformed call is not reported as that op's.
+/// `linear_backward_weight` validates under its own name so a malformed call
+/// is not reported as `linear_backward`'s.
 #[test]
 fn a_malformed_linear_backward_weight_is_refused_under_its_own_name_on_wgpu() {
     let g = gpu();

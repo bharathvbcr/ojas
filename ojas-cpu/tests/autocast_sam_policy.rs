@@ -147,6 +147,13 @@ fn positive(shape: &[usize], seed: u64) -> Tensor {
     Tensor::from_f32(&v, shape, &budget()).unwrap()
 }
 
+/// Values strictly inside `(0, 1)`, for probability operands (`bce_loss`, `kl_div`).
+fn prob(shape: &[usize], seed: u64) -> Tensor {
+    let n = shape.iter().product();
+    let v: Vec<f32> = values(n, seed, 0.4).iter().map(|x| 0.5 + x).collect();
+    Tensor::from_f32(&v, shape, &budget()).unwrap()
+}
+
 fn bits(t: &Tensor) -> Vec<u32> {
     t.to_f32_vec()
         .unwrap()
@@ -340,6 +347,48 @@ fn arguments(op: &str) -> Vec<Tensor> {
         "exp_forward" | "dropout_forward" => vec![tensor(&[3, 8], 68, 1.0)],
         "exp_backward" => vec![positive(&[3, 8], 68), tensor(&[3, 8], 69, 1.0)],
         "dropout_backward" => vec![positive(&[3, 8], 70), tensor(&[3, 8], 71, 1.0)],
+        "broadcast_sub_forward" => vec![tensor(&[3, 8], 17, 2.0), tensor(&[8], 18, 2.0)],
+        "broadcast_sub_backward" => vec![
+            tensor(&[3, 8], 17, 2.0),
+            tensor(&[8], 18, 2.0),
+            tensor(&[3, 8], 44, 1.0),
+        ],
+        "broadcast_div_forward" => vec![tensor(&[3, 8], 17, 2.0), positive(&[8], 18)],
+        "broadcast_div_backward" => vec![
+            tensor(&[3, 8], 17, 2.0),
+            positive(&[8], 18),
+            tensor(&[3, 8], 44, 1.0),
+        ],
+        "abs_forward"
+        | "neg_forward"
+        | "clamp_forward"
+        | "reduce_max"
+        | "reduce_min"
+        | "log_softmax_forward" => vec![tensor(&[3, 8], 16, 2.0)],
+        "abs_backward" | "clamp_backward" => {
+            vec![tensor(&[3, 8], 16, 2.0), tensor(&[3, 8], 41, 1.0)]
+        }
+        "neg_backward" => vec![tensor(&[3, 8], 41, 1.0)],
+        "reduce_max_backward" | "reduce_min_backward" => {
+            vec![tensor(&[3, 8], 16, 2.0), tensor(&[3], 36, 2.0)]
+        }
+        "log_softmax_backward" => vec![tensor(&[3, 8], 42, 1.0), tensor(&[3, 8], 43, 1.0)],
+        "matmul_forward" => vec![tensor(&[2, 3, 8], 72, 1.0), tensor(&[1, 8, 5], 73, 1.0)],
+        "matmul_backward" => vec![
+            tensor(&[2, 3, 8], 72, 1.0),
+            tensor(&[1, 8, 5], 73, 1.0),
+            tensor(&[2, 3, 5], 74, 1.0),
+        ],
+        "bce_loss_forward" | "bce_loss_backward" => {
+            vec![prob(&[3, 8], 75), prob(&[3, 8], 76)]
+        }
+        "bce_with_logits_forward" | "bce_with_logits_backward" => {
+            vec![tensor(&[3, 8], 77, 2.0), prob(&[3, 8], 78)]
+        }
+        "kl_div_forward" | "kl_div_backward" => {
+            vec![tensor(&[3, 8], 79, 2.0), prob(&[3, 8], 80)]
+        }
+        "nll_loss_forward" | "nll_loss_backward" => vec![tensor(&[3, 8], 81, 2.0)],
         "attention_forward" | "attention_forward_saving" => {
             let [q, k, v] = attn();
             vec![q, k, v, tensor(&[1, 2, 3, 5], 4, 2.0)]
@@ -370,6 +419,7 @@ fn try_call<B: Backend>(op: &str, backend: &B, a: &[Tensor]) -> Result<Vec<Tenso
     let lens = Tensor::from_u32(&[4], &[1], &budget()).unwrap();
     // `seq_mean_forward`'s lengths: one per sequence of its `[2, 5, 8]` input.
     let seq_lens = Tensor::from_u32(&[5, 3], &[2], &budget()).unwrap();
+    let nll_targets = Tensor::from_u32(&[1, 4, 2], &[3], &budget()).unwrap();
     let opts = |bias| AttentionOpts {
         bias,
         key_lens: Some(&lens),
@@ -511,6 +561,38 @@ fn try_call<B: Backend>(op: &str, backend: &B, a: &[Tensor]) -> Result<Vec<Tenso
         "l1_loss_backward" => one(backend.l1_loss_backward(&a[0], &a[1])),
         "huber_loss_forward" => one(backend.huber_loss_forward(&a[0], &a[1], 1.0)),
         "huber_loss_backward" => one(backend.huber_loss_backward(&a[0], &a[1], 1.0)),
+        "broadcast_sub_forward" => one(backend.broadcast_sub_forward(&a[0], &a[1])),
+        "broadcast_sub_backward" => backend
+            .broadcast_sub_backward(&a[0], &a[1], &a[2])
+            .map(|(ga, gb)| vec![ga, gb]),
+        "broadcast_div_forward" => one(backend.broadcast_div_forward(&a[0], &a[1])),
+        "broadcast_div_backward" => backend
+            .broadcast_div_backward(&a[0], &a[1], &a[2])
+            .map(|(ga, gb)| vec![ga, gb]),
+        "abs_forward" => one(backend.abs_forward(&a[0])),
+        "abs_backward" => one(backend.abs_backward(&a[0], &a[1])),
+        "neg_forward" => one(backend.neg_forward(&a[0])),
+        "neg_backward" => one(backend.neg_backward(&a[0])),
+        "clamp_forward" => one(backend.clamp_forward(&a[0], -0.5, 0.5)),
+        "clamp_backward" => one(backend.clamp_backward(&a[0], &a[1], -0.5, 0.5)),
+        "reduce_max" => one(backend.reduce_max(&a[0], 1)),
+        "reduce_max_backward" => one(backend.reduce_max_backward(&a[0], &a[1], 1)),
+        "reduce_min" => one(backend.reduce_min(&a[0], 1)),
+        "reduce_min_backward" => one(backend.reduce_min_backward(&a[0], &a[1], 1)),
+        "log_softmax_forward" => one(backend.log_softmax_forward(&a[0])),
+        "log_softmax_backward" => one(backend.log_softmax_backward(&a[0], &a[1])),
+        "matmul_forward" => one(backend.matmul_forward(&a[0], &a[1])),
+        "matmul_backward" => backend
+            .matmul_backward(&a[0], &a[1], &a[2])
+            .map(|(ga, gb)| vec![ga, gb]),
+        "bce_loss_forward" => one(backend.bce_loss_forward(&a[0], &a[1])),
+        "bce_loss_backward" => one(backend.bce_loss_backward(&a[0], &a[1])),
+        "bce_with_logits_forward" => one(backend.bce_with_logits_forward(&a[0], &a[1])),
+        "bce_with_logits_backward" => one(backend.bce_with_logits_backward(&a[0], &a[1])),
+        "kl_div_forward" => one(backend.kl_div_forward(&a[0], &a[1])),
+        "kl_div_backward" => one(backend.kl_div_backward(&a[0], &a[1])),
+        "nll_loss_forward" => one(backend.nll_loss_forward(&a[0], &nll_targets, None)),
+        "nll_loss_backward" => one(backend.nll_loss_backward(&a[0], &nll_targets, None)),
         "attention_forward" => {
             one(backend.attention_forward(&a[0], &a[1], &a[2], opts(Some(&a[3]))))
         }

@@ -32,7 +32,9 @@ pub const FORCE_NO_GPU: &str = "OJAS_FORCE_NO_GPU";
 /// Which GPU backend a skip line belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Gpu {
+    /// `Metal` variant (metal).
     Metal,
+    /// `Wgpu` variant (wgpu).
     Wgpu,
 }
 

@@ -85,6 +85,32 @@ const L1_LOSS_FORWARD: &str = "l1_loss_forward";
 const L1_LOSS_BACKWARD: &str = "l1_loss_backward";
 const HUBER_LOSS_FORWARD: &str = "huber_loss_forward";
 const HUBER_LOSS_BACKWARD: &str = "huber_loss_backward";
+const BROADCAST_SUB_FORWARD: &str = "broadcast_sub_forward";
+const BROADCAST_SUB_BACKWARD: &str = "broadcast_sub_backward";
+const BROADCAST_DIV_FORWARD: &str = "broadcast_div_forward";
+const BROADCAST_DIV_BACKWARD: &str = "broadcast_div_backward";
+const ABS_FORWARD: &str = "abs_forward";
+const ABS_BACKWARD: &str = "abs_backward";
+const NEG_FORWARD: &str = "neg_forward";
+const NEG_BACKWARD: &str = "neg_backward";
+const CLAMP_FORWARD: &str = "clamp_forward";
+const CLAMP_BACKWARD: &str = "clamp_backward";
+const REDUCE_MAX: &str = "reduce_max";
+const REDUCE_MAX_BACKWARD: &str = "reduce_max_backward";
+const REDUCE_MIN: &str = "reduce_min";
+const REDUCE_MIN_BACKWARD: &str = "reduce_min_backward";
+const LOG_SOFTMAX_FORWARD: &str = "log_softmax_forward";
+const LOG_SOFTMAX_BACKWARD: &str = "log_softmax_backward";
+const MATMUL_FORWARD: &str = "matmul_forward";
+const MATMUL_BACKWARD: &str = "matmul_backward";
+const BCE_LOSS_FORWARD: &str = "bce_loss_forward";
+const BCE_LOSS_BACKWARD: &str = "bce_loss_backward";
+const BCE_WITH_LOGITS_FORWARD: &str = "bce_with_logits_forward";
+const BCE_WITH_LOGITS_BACKWARD: &str = "bce_with_logits_backward";
+const KL_DIV_FORWARD: &str = "kl_div_forward";
+const KL_DIV_BACKWARD: &str = "kl_div_backward";
+const NLL_LOSS_FORWARD: &str = "nll_loss_forward";
+const NLL_LOSS_BACKWARD: &str = "nll_loss_backward";
 const ACCUMULATE_GRAD: &str = "accumulate_grad";
 const SCALE_GRAD: &str = "scale_grad";
 const PERMUTE: &str = "permute";
@@ -135,7 +161,9 @@ const MUON: &str = "muon_ns5_step";
 /// Dimensions of an embedding lookup or its gradient.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EmbeddingDims {
+    /// Vocab (`vocab`).
     pub vocab: usize,
+    /// Dim (`dim`).
     pub dim: usize,
     /// Number of token ids (the product of the id tensor's shape).
     pub tokens: usize,
@@ -149,11 +177,40 @@ pub struct EmbeddingDims {
 pub struct LinearDims {
     /// Product of `x`'s leading axes.
     pub rows: usize,
+    /// In features (`in_features`).
     pub in_features: usize,
+    /// Out features (`out_features`).
     pub out_features: usize,
     /// Forward output shape `x.shape[..-1] ++ [out]`. In the backward it is
     /// the shape `grad_output` was checked against; the gradients are shaped
     /// like `input` and `weight`.
+    pub out_shape: Vec<usize>,
+}
+
+/// Dimensions of general and batched matrix multiplication `a @ b`, where
+/// `a` is `[...batch_a, m, k]` and `b` is `[...batch_b, k, n]` (both rank >= 2)
+/// and the leading batch axes broadcast via numpy rules.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MatmulDims {
+    /// Broadcasted leading batch shape (empty for 2D matmul).
+    pub batch_shape: Vec<usize>,
+    /// Batch slice strides for `a` (in units of `m * k` matrices; 0 on broadcast axes).
+    pub a_batch_strides: Vec<usize>,
+    /// Batch slice strides for `b` (in units of `k * n` matrices; 0 on broadcast axes).
+    pub b_batch_strides: Vec<usize>,
+    /// Product of `batch_shape` (>= 1).
+    pub batch: usize,
+    /// Number of matrix slices in `a` (`product(batch_a)`).
+    pub a_batches: usize,
+    /// Number of matrix slices in `b` (`product(batch_b)`).
+    pub b_batches: usize,
+    /// Rows of each `a` matrix slice (`m`).
+    pub m: usize,
+    /// Shared inner contraction dimension (`k`).
+    pub k: usize,
+    /// Columns of each `b` matrix slice (`n`).
+    pub n: usize,
+    /// Forward output shape `[...batch_shape, m, n]`.
     pub out_shape: Vec<usize>,
 }
 
@@ -162,6 +219,7 @@ pub struct LinearDims {
 pub struct RmsDims {
     /// Product of the leading axes.
     pub rows: usize,
+    /// Dim (`dim`).
     pub dim: usize,
 }
 
@@ -170,7 +228,9 @@ pub struct RmsDims {
 /// `channels` values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChannelNormDims {
+    /// Batch (`batch`).
     pub batch: usize,
+    /// Channels (`channels`).
     pub channels: usize,
     /// Product of the axes after the channel axis; 1 when there are none.
     pub spatial: usize,
@@ -181,8 +241,11 @@ pub struct ChannelNormDims {
 /// and every position, contiguous in memory, and is normalized as one set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GroupNormDims {
+    /// Batch (`batch`).
     pub batch: usize,
+    /// Channels (`channels`).
     pub channels: usize,
+    /// Groups (`groups`).
     pub groups: usize,
     /// `height * width`.
     pub spatial: usize,
@@ -194,10 +257,13 @@ pub struct GroupNormDims {
 /// after `axis`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConcatDims {
+    /// Outer (`outer`).
     pub outer: usize,
+    /// Inner (`inner`).
     pub inner: usize,
     /// Extent of each input along the concatenated axis.
     pub axis_lens: Vec<usize>,
+    /// Out shape (`out_shape`).
     pub out_shape: Vec<usize>,
 }
 
@@ -206,11 +272,17 @@ pub struct ConcatDims {
 /// len` of the axis.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SliceDims {
+    /// Outer (`outer`).
     pub outer: usize,
+    /// Inner (`inner`).
     pub inner: usize,
+    /// Axis len (`axis_len`).
     pub axis_len: usize,
+    /// Start (`start`).
     pub start: usize,
+    /// Len (`len`).
     pub len: usize,
+    /// Out shape (`out_shape`).
     pub out_shape: Vec<usize>,
 }
 
@@ -219,8 +291,11 @@ pub struct SliceDims {
 /// extent 1 or no such axis), for contiguous row-major operands.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BroadcastDims {
+    /// Out shape (`out_shape`).
     pub out_shape: Vec<usize>,
+    /// A strides (`a_strides`).
     pub a_strides: Vec<usize>,
+    /// B strides (`b_strides`).
     pub b_strides: Vec<usize>,
 }
 
@@ -230,7 +305,12 @@ pub enum RopeLayout {
     /// `cos` and `sin` have the rotated tensor's shape.
     Same,
     /// The rotated tensor is `[B, T, H, D]` and the tables are `[T, D]`.
-    TimeDim { time: usize, heads: usize },
+    TimeDim {
+        /// Time (`time`).
+        time: usize,
+        /// Heads (`heads`).
+        heads: usize,
+    },
 }
 
 /// Dimensions of a half-split RoPE.
@@ -240,6 +320,7 @@ pub struct RopeDims {
     pub rows: usize,
     /// Last axis, even.
     pub dim: usize,
+    /// Layout (`layout`).
     pub layout: RopeLayout,
 }
 
@@ -249,12 +330,15 @@ pub struct RopeDims {
 /// bytes, fits `usize`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SdpaDims {
+    /// Batch (`batch`).
     pub batch: usize,
     /// Query heads.
     pub heads: usize,
     /// Key and value heads. Query head `h` reads KV head `h / (heads / kv_heads)`.
     pub kv_heads: usize,
+    /// Seq (`seq`).
     pub seq: usize,
+    /// Head dim (`head_dim`).
     pub head_dim: usize,
 }
 
@@ -263,8 +347,11 @@ pub struct SdpaDims {
 /// (`B`, `H`, `Tq`). Its last axis is always `Tk`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AttentionBias {
+    /// Batch (`batch`).
     pub batch: usize,
+    /// Heads (`heads`).
     pub heads: usize,
+    /// Queries (`queries`).
     pub queries: usize,
 }
 
@@ -279,6 +366,7 @@ pub struct AttentionBias {
 /// these validators.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AttentionDims {
+    /// Batch (`batch`).
     pub batch: usize,
     /// Query heads.
     pub heads: usize,
@@ -288,7 +376,9 @@ pub struct AttentionDims {
     pub q_len: usize,
     /// Keys per head, `Tk`.
     pub kv_len: usize,
+    /// Head dim (`head_dim`).
     pub head_dim: usize,
+    /// Causal (`causal`).
     pub causal: bool,
     /// Always `None` without `causal`, and for a window of at least `Tk`.
     pub window: Option<usize>,
@@ -298,6 +388,7 @@ pub struct AttentionDims {
     /// `Tk - 1`. The `f32` score scale is not here (this type is `Eq`):
     /// backends read it with [`crate::attention_scale`].
     pub radius: Option<usize>,
+    /// Bias (`bias`).
     pub bias: Option<AttentionBias>,
     /// A `key_lens` tensor `[B]` was given.
     pub key_lens: bool,
@@ -309,10 +400,15 @@ pub struct AttentionDims {
 /// those tensors' `f32` byte counts fits `usize`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GdnDims {
+    /// Batch (`batch`).
     pub batch: usize,
+    /// Seq (`seq`).
     pub seq: usize,
+    /// Heads (`heads`).
     pub heads: usize,
+    /// Key dim (`key_dim`).
     pub key_dim: usize,
+    /// Value dim (`value_dim`).
     pub value_dim: usize,
     /// `ceil(seq / GDN_CHECKPOINT_TOKENS)`.
     pub checkpoints: usize,
@@ -348,8 +444,11 @@ impl GdnDims {
 pub struct GateDims {
     /// Product of `input`'s leading axes.
     pub rows: usize,
+    /// D model (`d_model`).
     pub d_model: usize,
+    /// Heads (`heads`).
     pub heads: usize,
+    /// Head dim (`head_dim`).
     pub head_dim: usize,
 }
 
@@ -357,9 +456,13 @@ pub struct GateDims {
 /// weight `[channels, width]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Conv1dDims {
+    /// Batch (`batch`).
     pub batch: usize,
+    /// Time (`time`).
     pub time: usize,
+    /// Channels (`channels`).
     pub channels: usize,
+    /// Width (`width`).
     pub width: usize,
 }
 
@@ -370,9 +473,13 @@ pub struct Conv1dDims {
 pub struct PartialRopeDims {
     /// `batch * time * heads`.
     pub rows: usize,
+    /// Time (`time`).
     pub time: usize,
+    /// Heads (`heads`).
     pub heads: usize,
+    /// Dim (`dim`).
     pub dim: usize,
+    /// Rotary (`rotary`).
     pub rotary: usize,
 }
 
@@ -382,6 +489,7 @@ pub struct PartialRopeDims {
 pub struct GdnDecayDims {
     /// Product of `a`'s leading axes.
     pub rows: usize,
+    /// Heads (`heads`).
     pub heads: usize,
 }
 
@@ -390,13 +498,16 @@ pub struct GdnDecayDims {
 pub struct CeDims {
     /// Product of the logits' leading axes; also the number of targets.
     pub rows: usize,
+    /// Vocab (`vocab`).
     pub vocab: usize,
 }
 
 /// Dimensions of a Muon matrix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MuonDims {
+    /// Rows (`rows`).
     pub rows: usize,
+    /// Cols (`cols`).
     pub cols: usize,
 }
 
@@ -1798,8 +1909,11 @@ pub fn gelu_tanh_backward_dims(input: &Tensor, grad_output: &Tensor) -> Result<u
 /// dim]` and the output `[batch, dim]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SeqMeanDims {
+    /// Batch (`batch`).
     pub batch: usize,
+    /// Seq (`seq`).
     pub seq: usize,
+    /// Dim (`dim`).
     pub dim: usize,
 }
 
@@ -2088,13 +2202,166 @@ pub fn huber_loss_backward_dims(
     Ok(n)
 }
 
+/// [`crate::BackendFloat::abs_forward`]: one `F32` tensor.
+pub fn abs_forward_dims(input: &Tensor) -> Result<usize, OjasError> {
+    same_shape(ABS_FORWARD, &[input])
+}
+
+/// [`crate::BackendFloat::abs_backward`]: `input` and `grad_output` of one shape, `F32`.
+pub fn abs_backward_dims(input: &Tensor, grad_output: &Tensor) -> Result<usize, OjasError> {
+    same_shape(ABS_BACKWARD, &[input, grad_output])
+}
+
+/// [`crate::BackendFloat::neg_forward`]: one `F32` tensor.
+pub fn neg_forward_dims(input: &Tensor) -> Result<usize, OjasError> {
+    same_shape(NEG_FORWARD, &[input])
+}
+
+/// [`crate::BackendFloat::neg_backward`]: one `F32` `grad_output` tensor.
+pub fn neg_backward_dims(grad_output: &Tensor) -> Result<usize, OjasError> {
+    same_shape(NEG_BACKWARD, &[grad_output])
+}
+
+fn validate_clamp_bounds(op: &'static str, min: f32, max: f32) -> Result<(), OjasError> {
+    if !min.is_finite() || !max.is_finite() {
+        return Err(OjasError::NonFinite { op });
+    }
+    if min > max {
+        return Err(OjasError::OutOfRange {
+            op,
+            detail: format!("clamp min {min} > max {max}"),
+        });
+    }
+    Ok(())
+}
+
+/// [`crate::BackendFloat::clamp_forward`]: one `F32` tensor and finite `min <= max`.
+pub fn clamp_forward_dims(input: &Tensor, min: f32, max: f32) -> Result<usize, OjasError> {
+    let n = same_shape(CLAMP_FORWARD, &[input])?;
+    validate_clamp_bounds(CLAMP_FORWARD, min, max)?;
+    Ok(n)
+}
+
+/// [`crate::BackendFloat::clamp_backward`]: `input` and `grad_output` of one shape, `F32`, and finite `min <= max`.
+pub fn clamp_backward_dims(
+    input: &Tensor,
+    grad_output: &Tensor,
+    min: f32,
+    max: f32,
+) -> Result<usize, OjasError> {
+    let n = same_shape(CLAMP_BACKWARD, &[input, grad_output])?;
+    validate_clamp_bounds(CLAMP_BACKWARD, min, max)?;
+    Ok(n)
+}
+
+/// [`crate::BackendModule::bce_loss_forward`]: `pred` and `target` of one shape, `F32`.
+pub fn bce_loss_forward_dims(pred: &Tensor, target: &Tensor) -> Result<usize, OjasError> {
+    same_shape(BCE_LOSS_FORWARD, &[pred, target])
+}
+
+/// [`crate::BackendModule::bce_loss_backward`]: `pred` and `target` of one shape, `F32`.
+pub fn bce_loss_backward_dims(pred: &Tensor, target: &Tensor) -> Result<usize, OjasError> {
+    same_shape(BCE_LOSS_BACKWARD, &[pred, target])
+}
+
+/// [`crate::BackendModule::bce_with_logits_forward`]: `logits` and `target` of one shape, `F32`.
+pub fn bce_with_logits_forward_dims(logits: &Tensor, target: &Tensor) -> Result<usize, OjasError> {
+    same_shape(BCE_WITH_LOGITS_FORWARD, &[logits, target])
+}
+
+/// [`crate::BackendModule::bce_with_logits_backward`]: `logits` and `target` of one shape, `F32`.
+pub fn bce_with_logits_backward_dims(logits: &Tensor, target: &Tensor) -> Result<usize, OjasError> {
+    same_shape(BCE_WITH_LOGITS_BACKWARD, &[logits, target])
+}
+
+/// [`crate::BackendModule::kl_div_forward`]: `log_probs` and `targets` of one shape, `F32`.
+pub fn kl_div_forward_dims(log_probs: &Tensor, targets: &Tensor) -> Result<usize, OjasError> {
+    same_shape(KL_DIV_FORWARD, &[log_probs, targets])
+}
+
+/// [`crate::BackendModule::kl_div_backward`]: `log_probs` and `targets` of one shape, `F32`.
+pub fn kl_div_backward_dims(log_probs: &Tensor, targets: &Tensor) -> Result<usize, OjasError> {
+    same_shape(KL_DIV_BACKWARD, &[log_probs, targets])
+}
+
+fn matmul_dims(op: &'static str, a: &Tensor, b: &Tensor) -> Result<MatmulDims, OjasError> {
+    f32_operands(op, &[a, b])?;
+    let a_shape = a.shape();
+    let b_shape = b.shape();
+    if a_shape.len() < 2 {
+        return Err(refuse(
+            op,
+            format!("lhs rank {} < 2 (shape {a_shape:?})", a_shape.len()),
+        ));
+    }
+    if b_shape.len() < 2 {
+        return Err(refuse(
+            op,
+            format!("rhs rank {} < 2 (shape {b_shape:?})", b_shape.len()),
+        ));
+    }
+    let m = a_shape[a_shape.len() - 2];
+    let k_a = a_shape[a_shape.len() - 1];
+    let k_b = b_shape[b_shape.len() - 2];
+    let n = b_shape[b_shape.len() - 1];
+    if k_a != k_b {
+        return Err(refuse(
+            op,
+            format!("inner dimensions {k_a} != {k_b} (lhs {a_shape:?}, rhs {b_shape:?})"),
+        ));
+    }
+    let a_batch = &a_shape[..a_shape.len() - 2];
+    let b_batch = &b_shape[..b_shape.len() - 2];
+    let bcast = broadcast_shapes(op, a_batch, b_batch)?;
+    let batch = f32_product(op, &bcast.out_shape)?;
+    let a_batches = f32_product(op, a_batch)?;
+    let b_batches = f32_product(op, b_batch)?;
+    let mut out_shape = bcast.out_shape.clone();
+    out_shape.push(m);
+    out_shape.push(n);
+    f32_product(op, &out_shape)?;
+    Ok(MatmulDims {
+        batch_shape: bcast.out_shape,
+        a_batch_strides: bcast.a_strides,
+        b_batch_strides: bcast.b_strides,
+        batch,
+        a_batches,
+        b_batches,
+        m,
+        k: k_a,
+        n,
+        out_shape,
+    })
+}
+
+/// [`crate::BackendModule::matmul_forward`]: `a` `[..., m, k]` and `b` `[..., k, n]`,
+/// both `F32` of rank >= 2, with numpy-broadcasted leading batch dims.
+pub fn matmul_forward_dims(a: &Tensor, b: &Tensor) -> Result<MatmulDims, OjasError> {
+    matmul_dims(MATMUL_FORWARD, a, b)
+}
+
+/// [`crate::BackendModule::matmul_backward`]: `a`, `b`, and `grad_output` shaped like `a @ b`.
+pub fn matmul_backward_dims(
+    a: &Tensor,
+    b: &Tensor,
+    grad_output: &Tensor,
+) -> Result<MatmulDims, OjasError> {
+    let dims = matmul_dims(MATMUL_BACKWARD, a, b)?;
+    f32_operand(MATMUL_BACKWARD, grad_output)?;
+    same(MATMUL_BACKWARD, grad_output.shape(), &dims.out_shape)?;
+    Ok(dims)
+}
+
 /// Geometry of a reduction over one axis: the input is viewed as
 /// `[outer, axis_len, inner]` (`outer` the product of the axes before
 /// `axis`, `inner` of those after) and the output as `[outer, inner]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReduceDims {
+    /// Outer (`outer`).
     pub outer: usize,
+    /// Axis len (`axis_len`).
     pub axis_len: usize,
+    /// Inner (`inner`).
     pub inner: usize,
     /// The input's shape with `axis` removed (empty for a rank-1 input).
     pub out_shape: Vec<usize>,
@@ -2173,6 +2440,44 @@ pub fn reduce_mean_backward_dims(
     axis: usize,
 ) -> Result<ReduceDims, OjasError> {
     reduce_backward_geometry(REDUCE_MEAN_BACKWARD, grad_output, in_shape, axis)
+}
+
+/// [`crate::BackendFloat::reduce_max`]: as [`reduce_sum_dims`].
+pub fn reduce_max_dims(input: &Tensor, axis: usize) -> Result<ReduceDims, OjasError> {
+    f32_operand(REDUCE_MAX, input)?;
+    reduce_geometry(REDUCE_MAX, input.shape(), axis)
+}
+
+/// [`crate::BackendFloat::reduce_max_backward`]: `input` and `grad_output` (shaped
+/// like `input` without `axis`), both `F32`.
+pub fn reduce_max_backward_dims(
+    input: &Tensor,
+    grad_output: &Tensor,
+    axis: usize,
+) -> Result<ReduceDims, OjasError> {
+    f32_operands(REDUCE_MAX_BACKWARD, &[input, grad_output])?;
+    let dims = reduce_geometry(REDUCE_MAX_BACKWARD, input.shape(), axis)?;
+    same(REDUCE_MAX_BACKWARD, grad_output.shape(), &dims.out_shape)?;
+    Ok(dims)
+}
+
+/// [`crate::BackendFloat::reduce_min`]: as [`reduce_sum_dims`].
+pub fn reduce_min_dims(input: &Tensor, axis: usize) -> Result<ReduceDims, OjasError> {
+    f32_operand(REDUCE_MIN, input)?;
+    reduce_geometry(REDUCE_MIN, input.shape(), axis)
+}
+
+/// [`crate::BackendFloat::reduce_min_backward`]: `input` and `grad_output` (shaped
+/// like `input` without `axis`), both `F32`.
+pub fn reduce_min_backward_dims(
+    input: &Tensor,
+    grad_output: &Tensor,
+    axis: usize,
+) -> Result<ReduceDims, OjasError> {
+    f32_operands(REDUCE_MIN_BACKWARD, &[input, grad_output])?;
+    let dims = reduce_geometry(REDUCE_MIN_BACKWARD, input.shape(), axis)?;
+    same(REDUCE_MIN_BACKWARD, grad_output.shape(), &dims.out_shape)?;
+    Ok(dims)
 }
 
 /// [`crate::BackendModule::linear_backward_weight`]: the operands of
@@ -2595,6 +2900,34 @@ pub fn broadcast_mul_backward_dims(
     broadcast_backward_dims(BROADCAST_MUL_BACKWARD, a, b, grad_output)
 }
 
+/// [`crate::BackendFloat::broadcast_sub_forward`]: as [`broadcast_add_forward_dims`].
+pub fn broadcast_sub_forward_dims(a: &Tensor, b: &Tensor) -> Result<BroadcastDims, OjasError> {
+    broadcast_dims(BROADCAST_SUB_FORWARD, a, b)
+}
+
+/// [`crate::BackendFloat::broadcast_sub_backward`]: as [`broadcast_add_backward_dims`].
+pub fn broadcast_sub_backward_dims(
+    a: &Tensor,
+    b: &Tensor,
+    grad_output: &Tensor,
+) -> Result<BroadcastDims, OjasError> {
+    broadcast_backward_dims(BROADCAST_SUB_BACKWARD, a, b, grad_output)
+}
+
+/// [`crate::BackendFloat::broadcast_div_forward`]: as [`broadcast_add_forward_dims`].
+pub fn broadcast_div_forward_dims(a: &Tensor, b: &Tensor) -> Result<BroadcastDims, OjasError> {
+    broadcast_dims(BROADCAST_DIV_FORWARD, a, b)
+}
+
+/// [`crate::BackendFloat::broadcast_div_backward`]: as [`broadcast_add_backward_dims`].
+pub fn broadcast_div_backward_dims(
+    a: &Tensor,
+    b: &Tensor,
+    grad_output: &Tensor,
+) -> Result<BroadcastDims, OjasError> {
+    broadcast_backward_dims(BROADCAST_DIV_BACKWARD, a, b, grad_output)
+}
+
 /// [`crate::BackendFloat::scale_forward`]: an `F32` `input` of any rank and a
 /// finite `scale` ([`OjasError::NonFinite`] otherwise). Returns the element
 /// count.
@@ -2626,6 +2959,34 @@ pub fn softmax_backward_dims(output: &Tensor, grad_output: &Tensor) -> Result<Rm
     f32_operands(OP, &[output, grad_output])?;
     same(OP, output.shape(), grad_output.shape())?;
     let (lead, dim) = split_last(OP, output.shape(), "softmax output rank 0")?;
+    Ok(RmsDims {
+        rows: f32_product(OP, lead)?,
+        dim,
+    })
+}
+
+/// [`crate::BackendFloat::log_softmax_forward`]: an `F32` `input` `[..., dim]` of
+/// rank 1 or more. Returns the row count and `dim`.
+pub fn log_softmax_forward_dims(input: &Tensor) -> Result<RmsDims, OjasError> {
+    const OP: &str = LOG_SOFTMAX_FORWARD;
+    f32_operand(OP, input)?;
+    let (lead, dim) = split_last(OP, input.shape(), "log_softmax input rank 0")?;
+    Ok(RmsDims {
+        rows: f32_product(OP, lead)?,
+        dim,
+    })
+}
+
+/// [`crate::BackendFloat::log_softmax_backward`]: the forward's `output` `[..., dim]`
+/// of rank 1 or more and `grad_output` shaped like it, both `F32`.
+pub fn log_softmax_backward_dims(
+    output: &Tensor,
+    grad_output: &Tensor,
+) -> Result<RmsDims, OjasError> {
+    const OP: &str = LOG_SOFTMAX_BACKWARD;
+    f32_operands(OP, &[output, grad_output])?;
+    same(OP, output.shape(), grad_output.shape())?;
+    let (lead, dim) = split_last(OP, output.shape(), "log_softmax output rank 0")?;
     Ok(RmsDims {
         rows: f32_product(OP, lead)?,
         dim,
@@ -2736,6 +3097,18 @@ pub fn cross_entropy_mean_backward_dims(
     targets: &Tensor,
 ) -> Result<CeDims, OjasError> {
     ce_dims(CE_BACKWARD, logits, targets)
+}
+
+/// [`crate::BackendModule::nll_loss_forward`]: `log_probs` `F32` `[..., classes]`
+/// (rank 1 or more) and `targets` `U32` shaped like the leading axes.
+pub fn nll_loss_forward_dims(log_probs: &Tensor, targets: &Tensor) -> Result<CeDims, OjasError> {
+    ce_dims(NLL_LOSS_FORWARD, log_probs, targets)
+}
+
+/// [`crate::BackendModule::nll_loss_backward`]: the forward's rules. The gradient
+/// is shaped like `log_probs`.
+pub fn nll_loss_backward_dims(log_probs: &Tensor, targets: &Tensor) -> Result<CeDims, OjasError> {
+    ce_dims(NLL_LOSS_BACKWARD, log_probs, targets)
 }
 
 /// [`crate::BackendFloat::clip_grad_norm`]: at least one gradient, each `F32` of
@@ -2851,8 +3224,11 @@ pub fn muon_ns5_step_dims(
 /// Validated dimensions of a [`crate::BackendModule::linear_cross_entropy_mean`] call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LinearCeDims {
+    /// Rows (`rows`).
     pub rows: usize,
+    /// Model dim (`model_dim`).
     pub model_dim: usize,
+    /// Vocab (`vocab`).
     pub vocab: usize,
 }
 
@@ -2903,12 +3279,17 @@ pub fn linear_ce_dims(
 /// Validated dimensions of a KV-cache attention or write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KvDims {
+    /// Batch (`batch`).
     pub batch: usize,
     /// New positions: `Tq` for attention, `Tn` for a write.
     pub new: usize,
+    /// Capacity (`capacity`).
     pub capacity: usize,
+    /// Heads (`heads`).
     pub heads: usize,
+    /// Kv heads (`kv_heads`).
     pub kv_heads: usize,
+    /// Head dim (`head_dim`).
     pub head_dim: usize,
     /// Keys an attention query sees, counting its own; `None` is every
     /// earlier key, and so is a window that covers all `kv_len` positions
@@ -3336,6 +3717,7 @@ pub fn kv_cache_write_dims(cache: &Tensor, src: &Tensor, at: usize) -> Result<Kv
 /// Dimensions of a checked [`crate::BackendModule::dequant_affine_bf16`] call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AffineDims {
+    /// Rows (`rows`).
     pub rows: usize,
     /// Columns of the dequantised weight: `groups * group_size`.
     pub cols: usize,
@@ -3435,7 +3817,9 @@ fn dequant_affine_bf16_dims_op(
 /// [`crate::BackendModule::linear_q_backward_input`] call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinearQDims {
+    /// Linear (`linear`).
     pub linear: LinearDims,
+    /// Affine (`affine`).
     pub affine: AffineDims,
 }
 

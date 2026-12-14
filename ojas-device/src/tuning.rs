@@ -25,6 +25,7 @@ pub struct CacheBudget {
 }
 
 impl CacheBudget {
+    /// Executes or returns from topology.
     pub fn from_topology(topo: &CpuTopology) -> Self {
         let l2_per_core = topo.min_over_clusters(|c| {
             let sharing = match (c.cpus_per_l2, c.logical) {
@@ -61,7 +62,9 @@ pub const GEMM_KC_STEP: usize = 8;
 /// panel takes half of L3.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GemmBlocks {
+    /// Kc (`kc`).
     pub kc: usize,
+    /// Mc (`mc`).
     pub mc: usize,
     /// `None` when no L3 is reported: the model keeps the B panel in L3,
     /// and the L2 is already the A blocks' cache. The panel is sized as one
