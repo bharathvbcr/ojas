@@ -542,7 +542,9 @@ dependencies = [
  "ojas-core",
  "ojas-cpu",
  "ojas-data",
+ "ojas-device",
  "ojas-hip",
+ "ojas-infer",
  "ojas-io",
  "ojas-model",
  "ojas-train",
@@ -555,7 +557,6 @@ version = "0.1.0"
 dependencies = [
  "ojas-core",
  "ojas-cpu",
- "ojas-kernels",
  "ojas-test-support",
  "ojas-wgpu",
 ]
@@ -607,7 +608,6 @@ version = "0.1.0"
 dependencies = [
  "ojas-core",
  "ojas-io",
- "ojas-kernels",
  "ojas-test-support",
 ]
 
@@ -643,7 +643,6 @@ dependencies = [
  "ojas-core",
  "ojas-cpu",
  "ojas-io",
- "ojas-kernels",
  "ojas-model",
  "ojas-test-support",
  "ojas-wgpu",
@@ -675,7 +674,6 @@ dependencies = [
  "ojas-data",
  "ojas-device",
  "ojas-io",
- "ojas-kernels",
  "ojas-oracle",
  "ojas-test-support",
  "ojas-train",
@@ -689,7 +687,10 @@ dependencies = [
  "ojas-autograd",
  "ojas-core",
  "ojas-cpu",
+ "ojas-data",
  "ojas-io",
+ "ojas-test-support",
+ "ojas-wgpu",
 ]
 
 [[package]]
@@ -1445,6 +1446,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 name = "xtask"
 version = "0.1.0"
 dependencies = [
+ "ojas-io",
  "proc-macro2",
  "quote",
  "syn 2.0.119",

@@ -10,14 +10,14 @@ use std::time::Duration;
 use ojas_core::Budget;
 
 /// Metal is provided by the external `tessl`/`ojas-metal` extension crate;
-/// `ojas-capi` fails closed rather than falling back to CPU.
+/// `ojas-capi` fails closed with a structured refusal rather than falling back to CPU.
 pub fn open_metal(mut check: impl FnMut() -> Result<(), String>) -> Result<(), String> {
     check()?;
-    Err("metal: Metal backend is provided by the tessl/ojas-metal extension crate".to_string())
+    Err(crate::metal_requires_macos())
 }
 
 /// Open a [`ojas_wgpu::WgpuBackend`] charging `budget`, polling `check` as
-/// [`open_metal`] does. No adapter is the error `wgpu: ...`.
+/// [`open_metal`] does. No adapter is a structured `wgpu` refusal.
 pub fn open_wgpu(
     budget: Budget,
     check: impl FnMut() -> Result<(), String>,
@@ -25,7 +25,9 @@ pub fn open_wgpu(
     open_on_thread(
         "wgpu",
         move || {
-            ojas_wgpu::WgpuBackend::open(budget).map_err(|err| crate::device_error("wgpu", &err))
+            ojas_wgpu::WgpuBackend::open(budget).map_err(|err| {
+                crate::device_error_on("wgpu", Some(crate::RefusalDevice::Wgpu), &err)
+            })
         },
         check,
     )

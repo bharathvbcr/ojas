@@ -9,7 +9,6 @@ description = "Token loader and tokenizer. Lanes B and C."
 
 [dependencies]
 ojas-core = { version = "0.1.0", path = "../ojas-core" }
-ojas-kernels = { version = "0.1.0", path = "../ojas-kernels" }
 # `tokenizer.json` is read for its pre-tokenizer (`check_gpt2_pre_tokenizer`).
 ojas-io = { version = "0.1.0", path = "../ojas-io" }
 

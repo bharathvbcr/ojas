@@ -10,7 +10,6 @@ description = "Tape autograd. CPU gradcheck; GPU backends upload."
 [dependencies]
 ojas-core = { version = "0.1.0", path = "../ojas-core" }
 ojas-cpu = { version = "0.1.0", path = "../ojas-cpu" }
-ojas-kernels = { version = "0.1.0", path = "../ojas-kernels" }
 
 [dev-dependencies]
 ojas-test-support = { path = "../ojas-test-support" }
