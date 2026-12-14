@@ -40,6 +40,7 @@ const GRAD_ABS_LIMIT: f32 = 1.844_674_3e19;
 /// [`crate::Tape::backward_and_take_grads`]), `Option<&Tensor>`, `Tensor`, and
 /// `&Tensor`.
 pub trait GradInput {
+    /// Executes or returns as grad.
     fn as_grad(&self) -> Option<&Tensor>;
 }
 
@@ -94,18 +95,22 @@ impl<B: Backend> AdamW<B> {
         }
     }
 
+    /// Executes or returns backend.
     pub fn backend(&self) -> &B {
         &self.backend
     }
 
+    /// Executes or returns config.
     pub fn config(&self) -> AdamWConfig {
         self.config
     }
 
+    /// Executes or returns set config.
     pub fn set_config(&mut self, config: AdamWConfig) {
         self.config = config;
     }
 
+    /// Executes or returns set lr.
     pub fn set_lr(&mut self, lr: f64) {
         self.config.lr = lr;
     }

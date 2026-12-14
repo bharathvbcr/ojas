@@ -47,14 +47,19 @@ pub struct ModelSpec {
     pub vocab: usize,
     /// `d_model`.
     pub n_embd: usize,
+    /// N layer (`n_layer`).
     pub n_layer: usize,
+    /// N head (`n_head`).
     pub n_head: usize,
+    /// N kv head (`n_kv_head`).
     pub n_kv_head: usize,
+    /// Head dim (`head_dim`).
     pub head_dim: usize,
     /// SwiGLU width, nanolab `_swiglu_hidden(d_model)`.
     pub hidden: usize,
     /// `block_size`: the longest sequence the model is run on.
     pub max_seq: usize,
+    /// Rope base (`rope_base`).
     pub rope_base: f64,
     /// RMSNorm epsilon of every norm (`mixers.py:50`, 1e-6). The kernels
     /// take it as `f32` ([`Self::eps`]).

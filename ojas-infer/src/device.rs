@@ -129,9 +129,13 @@ pub struct DeviceDecoder<B: Backend> {
 /// makes inside an op are not seen. Bytes are the tensors' element bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HostTraffic {
+    /// Uploads (`uploads`).
     pub uploads: u64,
+    /// Upload bytes (`upload_bytes`).
     pub upload_bytes: u64,
+    /// Readbacks (`readbacks`).
     pub readbacks: u64,
+    /// Readback bytes (`readback_bytes`).
     pub readback_bytes: u64,
 }
 
@@ -221,10 +225,12 @@ impl<B: Backend> DeviceDecoder<B> {
         self.traffic
     }
 
+    /// Executes or returns backend.
     pub fn backend(&self) -> &B {
         self.eval.backend()
     }
 
+    /// Executes or returns spec.
     pub fn spec(&self) -> &ModelSpec {
         &self.spec
     }
@@ -234,10 +240,12 @@ impl<B: Backend> DeviceDecoder<B> {
         self.kv.ring.len()
     }
 
+    /// Executes or returns is empty.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
+    /// Executes or returns capacity.
     pub fn capacity(&self) -> usize {
         self.kv.ring.capacity()
     }
