@@ -115,6 +115,45 @@ impl Pick<'_> {
     }
 }
 
+/// Advance one decode step: validate `tokens` against the vocabulary and
+/// remaining cache capacity before any forward, then forward `tokens` and pick
+/// the next id using `pick`.
+pub(crate) fn step(
+    f: &mut impl Forward,
+    op: &'static str,
+    tokens: &[u32],
+    mut pick: Pick<'_>,
+) -> Result<u32, OjasError> {
+    if tokens.is_empty() {
+        return Err(OjasError::Shape {
+            op,
+            detail: "prompt is empty".into(),
+        });
+    }
+    for &id in tokens {
+        f.check_token(op, id)?;
+    }
+    if tokens.len() > f.room() {
+        return Err(f.refusal(tokens.len()));
+    }
+    pick.next(f, tokens, &[])
+}
+
+/// Sample one next token after forwarding `tokens`, using `cfg` and `rng`
+/// through [`Pick::Sample`]. Validates `cfg`, vocabulary bounds, and cache
+/// capacity before any forward so a refused call leaves the cache and `rng`
+/// untouched.
+pub(crate) fn sample_step(
+    f: &mut impl Forward,
+    op: &'static str,
+    tokens: &[u32],
+    cfg: &SamplingConfig,
+    rng: &mut SplitMix64,
+) -> Result<u32, OjasError> {
+    cfg.validate()?;
+    step(f, op, tokens, Pick::Sample(cfg, rng))
+}
+
 /// The decode loop. `pick` picks each next id. A stop token is emitted and
 /// ends the loop.
 pub(crate) fn decode(

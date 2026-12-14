@@ -70,7 +70,7 @@ fn seed_for_output(out: u64) -> u64 {
 fn rng_drawing(m: u64) -> SplitMix64 {
     assert!(m < 1 << 53);
     let rng = SplitMix64::new(seed_for_output(m << 11));
-    let mut probe = rng.clone();
+    let mut probe = rng;
     assert_eq!(probe.next_f64(), m as f64 / (1u64 << 53) as f64);
     rng
 }
