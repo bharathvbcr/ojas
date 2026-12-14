@@ -4,8 +4,13 @@
       --ojas-accent-fill: #e11d48;
       --ojas-accent-fill-hover: #be123c;
       --ojas-accent-ink: #ffffff;
+      --ojas-diagram-canvas: #0d0d11;
       --ojas-diagram-edge-bg: #1e1e26;
       --ojas-diagram-edge-text: #f1f5f9;
+      --ojas-diagram-cluster-bg: #16161d;
+      --ojas-diagram-cluster-border: #94a3b8;
+      --ojas-diagram-note-bg: #1e1e26;
+      --ojas-diagram-note-border: #fbbf24;
       --control-border: #64748b;
       --control-border-hover: #94a3b8;
       --control-border-active: #f43f5e;

@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -1136,5 +1137,118 @@ func TestRunEnforcesSkipLinkContrast(t *testing.T) {
 	}
 	if err := run(true); err != nil {
 		t.Fatalf("valid CSS failed run(true): %v", err)
+	}
+}
+
+func wcagContrastRatio(t *testing.T, hexA, hexB string) float64 {
+	t.Helper()
+	a, err := parseHexColor(hexA)
+	if err != nil {
+		t.Fatalf("%s: %v", hexA, err)
+	}
+	b, err := parseHexColor(hexB)
+	if err != nil {
+		t.Fatalf("%s: %v", hexB, err)
+	}
+	return contrastRatio(a, b)
+}
+
+func readSiteAsset(t *testing.T, rel string) string {
+	t.Helper()
+	for _, path := range []string{rel, filepath.Join("..", "..", rel)} {
+		b, err := os.ReadFile(path)
+		if err == nil {
+			return string(b)
+		}
+	}
+	t.Fatalf("could not read %s", rel)
+	return ""
+}
+
+func TestMermaidDiagramContrastTokens(t *testing.T) {
+	css := readSiteAsset(t, "site/assets/ojas.css")
+	reVar := regexp.MustCompile(`(--ojas-diagram-[a-z-]+)\s*:\s*(#[0-9a-fA-F]{6})\s*;`)
+	tokens := map[string]string{}
+	for _, m := range reVar.FindAllStringSubmatch(css, -1) {
+		tokens[m[1]] = strings.ToLower(m[2])
+	}
+
+	requiredTokens := []string{
+		"--ojas-diagram-canvas",
+		"--ojas-diagram-edge-bg",
+		"--ojas-diagram-edge-text",
+		"--ojas-diagram-cluster-bg",
+		"--ojas-diagram-cluster-border",
+		"--ojas-diagram-note-bg",
+		"--ojas-diagram-note-border",
+	}
+	for _, name := range requiredTokens {
+		if _, ok := tokens[name]; !ok {
+			t.Fatalf("site/assets/ojas.css missing required diagram token %s", name)
+		}
+	}
+
+	canvas := tokens["--ojas-diagram-canvas"]
+	edgeBg := tokens["--ojas-diagram-edge-bg"]
+	edgeText := tokens["--ojas-diagram-edge-text"]
+	clusterBg := tokens["--ojas-diagram-cluster-bg"]
+	clusterBorder := tokens["--ojas-diagram-cluster-border"]
+	noteBg := tokens["--ojas-diagram-note-bg"]
+	noteBorder := tokens["--ojas-diagram-note-border"]
+
+	// WCAG 2.2 SC 1.4.11 Non-text Contrast (Level AA, G209): >= 3:1 on both sides of borders.
+	borderChecks := []struct {
+		name string
+		a, b string
+	}{
+		{"cluster border vs canvas", clusterBorder, canvas},
+		{"cluster border vs cluster bg", clusterBorder, clusterBg},
+		{"note border vs canvas", noteBorder, canvas},
+		{"note border vs note bg", noteBorder, noteBg},
+	}
+	for _, tc := range borderChecks {
+		if ratio := wcagContrastRatio(t, tc.a, tc.b); ratio < 3.0 {
+			t.Errorf("%s (%s vs %s): contrast %.2f:1 < 3.0:1", tc.name, tc.a, tc.b, ratio)
+		}
+	}
+
+	// WCAG 2.2 SC 1.4.3 Contrast (Minimum): >= 4.5:1 for text labels.
+	textChecks := []struct {
+		name string
+		a, b string
+	}{
+		{"diagram text vs canvas", edgeText, canvas},
+		{"diagram text vs edge bg", edgeText, edgeBg},
+		{"diagram text vs cluster bg", edgeText, clusterBg},
+		{"diagram text vs note bg", edgeText, noteBg},
+	}
+	for _, tc := range textChecks {
+		if ratio := wcagContrastRatio(t, tc.a, tc.b); ratio < 4.5 {
+			t.Errorf("%s (%s vs %s): contrast %.2f:1 < 4.5:1", tc.name, tc.a, tc.b, ratio)
+		}
+	}
+
+	refCSS := readSiteAsset(t, "site/assets/reference.css")
+	if !strings.Contains(refCSS, "var(--ojas-diagram-canvas, #0d0d11)") {
+		t.Errorf("site/assets/reference.css missing var(--ojas-diagram-canvas, #0d0d11) for figure.diagram")
+	}
+
+	refJS := readSiteAsset(t, "site/assets/reference.js")
+	for _, want := range []string{
+		"--ojas-diagram-cluster-bg",
+		"--ojas-diagram-cluster-border",
+		"--ojas-diagram-note-bg",
+		"--ojas-diagram-note-border",
+		"clusterBkg:",
+		"clusterBorder:",
+		"noteBkgColor:",
+		"noteBorderColor:",
+		"noteTextColor:",
+		".cluster rect",
+		"rect.note",
+	} {
+		if !strings.Contains(refJS, want) {
+			t.Errorf("site/assets/reference.js missing %q", want)
+		}
 	}
 }

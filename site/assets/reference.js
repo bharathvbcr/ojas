@@ -231,6 +231,10 @@
       var rootStyle = getComputedStyle(document.documentElement);
       var edgeBg = rootStyle.getPropertyValue('--ojas-diagram-edge-bg').trim() || '#1e1e26';
       var edgeText = rootStyle.getPropertyValue('--ojas-diagram-edge-text').trim() || '#f1f5f9';
+      var clusterBg = rootStyle.getPropertyValue('--ojas-diagram-cluster-bg').trim() || '#16161d';
+      var clusterBorder = rootStyle.getPropertyValue('--ojas-diagram-cluster-border').trim() || '#94a3b8';
+      var noteBg = rootStyle.getPropertyValue('--ojas-diagram-note-bg').trim() || '#1e1e26';
+      var noteBorder = rootStyle.getPropertyValue('--ojas-diagram-note-border').trim() || '#fbbf24';
       window.mermaid.initialize({
         startOnLoad: false,
         theme: 'dark',
@@ -242,9 +246,18 @@
           primaryTextColor: edgeText,
           secondaryTextColor: edgeText,
           tertiaryTextColor: edgeText,
-          classText: edgeText
+          classText: edgeText,
+          clusterBkg: clusterBg,
+          clusterBorder: clusterBorder,
+          noteBkgColor: noteBg,
+          noteBorderColor: noteBorder,
+          noteTextColor: edgeText
         },
-        themeCSS: '.edgeLabel .labelBkg, .edgeLabel span.edgeLabel, .edgeLabel p { background-color: ' + edgeBg + '; color: ' + edgeText + '; } .edgeLabel rect { fill: ' + edgeBg + '; opacity: 1; }'
+        themeCSS:
+          '.edgeLabel .labelBkg, .edgeLabel span.edgeLabel, .edgeLabel p { background-color: ' + edgeBg + '; color: ' + edgeText + '; } ' +
+          '.edgeLabel rect { fill: ' + edgeBg + '; opacity: 1; } ' +
+          '.cluster rect { fill: ' + clusterBg + '; stroke: ' + clusterBorder + '; stroke-opacity: 1; stroke-width: 1.5px; } ' +
+          'rect.note { fill: ' + noteBg + '; stroke: ' + noteBorder + '; stroke-opacity: 1; stroke-width: 1.5px; }'
       });
       window.mermaid.run({ nodes: Array.prototype.slice.call(diagrams) }).then(function () {
         document.querySelectorAll('figure.diagram').forEach(function (f) {

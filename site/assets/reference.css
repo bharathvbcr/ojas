@@ -65,7 +65,7 @@
 .prose-ojas .code-lang ~ pre { padding-top: 1.6rem; }
 .prose-ojas .copy { position: absolute; top: .4rem; right: .5rem; font: 500 .65rem "Fira Code", monospace; padding: .15rem .5rem; border-radius: .4rem; background: rgba(255,255,255,.08); color: #94a3b8; }
 .prose-ojas .copy:hover { color: #fff; background: rgba(255,255,255,.15); }
-.prose-ojas figure.diagram { margin: 1.25rem 0; border: 1px solid rgba(255,255,255,.1); border-radius: .75rem; background: #0d0d11; overflow-x: auto; }
+.prose-ojas figure.diagram { margin: 1.25rem 0; border: 1px solid rgba(255,255,255,.1); border-radius: .75rem; background: var(--ojas-diagram-canvas, #0d0d11); overflow-x: auto; }
 .prose-ojas figure.diagram pre { margin: 0; padding: 1rem; font: 400 .75rem/1.6 "Fira Code", monospace; color: #94a3b8; white-space: pre; }
 .prose-ojas figure.diagram pre.mermaid[data-processed] { text-align: center; color: inherit; }
 .prose-ojas figure.diagram svg { max-width: none; height: auto; margin: 0 auto; }
