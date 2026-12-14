@@ -4,8 +4,8 @@
 // byte for byte (checked against the Python on every bench/results folder
 // before the Python was removed). Run it from the repository root:
 //
-//	go run scripts/benchreport/main.go aggregate OUT_DIR         # one bench/run_paired.sh run -> markdown on stdout
-//	go run scripts/benchreport/main.go aggregate DIR_A DIR_B...  # cross-run direction check
+//	go run scripts/benchreport/main.go aggregate [-strict] OUT_DIR         # one bench/run_paired.sh run -> markdown on stdout
+//	go run scripts/benchreport/main.go aggregate [-strict] DIR_A DIR_B...  # cross-run direction check
 //	go run scripts/benchreport/main.go plots                     # write site/assets/plots/bench/*.svg and docs/bench-plots.md
 //	go run scripts/benchreport/main.go plots -check              # exit 1 if any chart or the page is stale
 //
@@ -35,6 +35,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"flag"
 	"fmt"
@@ -72,7 +73,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: benchreport aggregate OUT_DIR [OUT_DIR...] | plots [-check] [-root DIR] |\n"+
+	fmt.Fprintln(os.Stderr, "usage: benchreport aggregate [-strict] OUT_DIR [OUT_DIR...] | plots [-check] [-root DIR] |\n"+
 		"       bench-ops [-parity FILE] LOG... | cpu-ab OUT_DIR | cpu-ab-linux OUT_DIR | attn-ab AB_TXT |\n"+
 		"       bpe OUT_DIR BASE_LABEL | decode-ab OUT_DIR [KEY] | sweep-fit OUT_DIR")
 	os.Exit(2)
@@ -585,11 +586,20 @@ type summary struct {
 	oMin, oMed, tMin, tMed              float64
 	ratio, rmin, rmax, oSpread, tSpread float64
 	noisy                               bool
+	parityFailed                        bool
+}
+
+type aggregateStats struct {
+	incomplete  int
+	noisy       int
+	parityFails int
+	missingLogs []string
 }
 
 func summarize(rs *runData, rt, row, torchRow string) (*summary, error) {
 	var oMeds, tMeds, oMins, tMins, ratios, parity, rel []float64
 	var problems []string
+	parityFailed := false
 	for _, r := range rs.sorted() {
 		o, okO := rs.get(r, rkey{rt, row})
 		t, okT := rs.get(r, rkey{torchRT, torchRow})
@@ -616,10 +626,22 @@ func summarize(rs *runData, rt, row, torchRow string) (*summary, error) {
 			}
 			parity = append(parity, p)
 			rel = append(rel, q)
+			if tolV, hasTol := o["tol"]; hasTol && tolV != nil {
+				tol, err := o.num("tol")
+				if err != nil {
+					return nil, err
+				}
+				if math.IsNaN(q) || q > tol {
+					parityFailed = true
+				}
+			}
 		}
 		st, err := o.raw("status")
 		if err != nil {
 			return nil, err
+		}
+		if st == "parity_fail" {
+			parityFailed = true
 		}
 		if st != "ok" {
 			problems = append(problems, prefix(fmt.Sprintf("r%d ojas %s: %s", r, st, o.get("detail")), 300))
@@ -652,7 +674,7 @@ func summarize(rs *runData, rt, row, torchRow string) (*summary, error) {
 		oMeds, tMeds, oMins, tMins = append(oMeds, om), append(tMeds, tm), append(oMins, on), append(tMins, tn)
 		ratios = append(ratios, tm/om)
 	}
-	s := &summary{row: row, torchRow: torchRow, problems: problems, n: len(ratios)}
+	s := &summary{row: row, torchRow: torchRow, problems: problems, n: len(ratios), parityFailed: parityFailed}
 	if len(parity) > 0 {
 		p, q := maxOf(parity), maxOf(rel)
 		s.parity, s.rel = &p, &q
@@ -705,13 +727,87 @@ func table(rows []*summary, rt string) []string {
 	return out
 }
 
-// aggregateRun renders one run directory. incomplete counts the rows that
+// checkRoundLaneLogs verifies that every round* directory under out has a
+// non-empty round<N>/<lane>.jsonl file with records for every present lane,
+// and that torch-mps is present. Used in -strict publish mode.
+func checkRoundLaneLogs(out string, rs *runData) []string {
+	var missing []string
+	present := map[string]bool{}
+	for _, r := range rs.order {
+		for _, k := range rs.by[r].keys {
+			present[k.rt] = true
+		}
+	}
+	if !present[torchRT] {
+		missing = append(missing, fmt.Sprintf("%s: missing %s lane records", out, torchRT))
+	}
+	var lanes []string
+	for rt := range present {
+		lanes = append(lanes, rt)
+	}
+	sort.Strings(lanes)
+
+	roundSet := map[int]bool{}
+	for _, r := range rs.sorted() {
+		roundSet[r] = true
+	}
+	if entries, err := os.ReadDir(out); err == nil {
+		for _, e := range entries {
+			if !e.IsDir() || !strings.HasPrefix(e.Name(), "round") {
+				continue
+			}
+			r, err := roundOf(filepath.Join(out, e.Name(), "x.jsonl"))
+			if err != nil {
+				missing = append(missing, fmt.Sprintf("%s/%s: invalid round directory", out, e.Name()))
+				continue
+			}
+			roundSet[r] = true
+		}
+	}
+	var rounds []int
+	for r := range roundSet {
+		rounds = append(rounds, r)
+	}
+	sort.Ints(rounds)
+
+	for _, r := range rounds {
+		rd := rs.by[r]
+		for _, rt := range lanes {
+			rel := fmt.Sprintf("round%d/%s.jsonl", r, rt)
+			lanePath := filepath.Join(out, fmt.Sprintf("round%d", r), rt+".jsonl")
+			st, err := os.Stat(lanePath)
+			if err != nil || st.IsDir() || st.Size() == 0 {
+				missing = append(missing, filepath.Join(out, rel))
+				continue
+			}
+			if rd == nil {
+				missing = append(missing, filepath.Join(out, rel))
+				continue
+			}
+			prefixPath := lanePath + ":"
+			found := false
+			for k, src := range rd.src {
+				if k.rt == rt && strings.HasPrefix(src, prefixPath) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				missing = append(missing, filepath.Join(out, rel))
+			}
+		}
+	}
+	return missing
+}
+
+// aggregateRun renders one run directory. stats.incomplete counts the rows that
 // have a problem in some round or no data at all.
-func aggregateRun(out string, warn io.Writer) (text string, incomplete int, err error) {
+func aggregateRun(out string, warn io.Writer) (text string, stats aggregateStats, err error) {
 	rs, err := loadRounds(out, warn)
 	if err != nil {
-		return "", 0, err
+		return "", aggregateStats{}, err
 	}
+	stats.missingLogs = checkRoundLaneLogs(out, rs)
 	lines := []string{"# Paired GPU-vs-torch summary: " + out, "",
 		fmt.Sprintf("%d rounds. ratio = torch median / ojas median per round ", len(rs.order)) +
 			"(> 1: ojas faster). Spread = max/min of that side's per-round medians.", ""}
@@ -719,7 +815,7 @@ func aggregateRun(out string, warn io.Writer) (text string, incomplete int, err 
 	if _, serr := os.Stat(env); serr == nil {
 		t, err := readText(env)
 		if err != nil {
-			return "", 0, err
+			return "", aggregateStats{}, err
 		}
 		lines = append(lines, "```", strings.TrimRightFunc(t, pyIsSpace), "```", "")
 	}
@@ -751,13 +847,13 @@ func aggregateRun(out string, warn io.Writer) (text string, incomplete int, err 
 			have[n] = true
 			s, err := summarize(rs, rt, n, n)
 			if err != nil {
-				return "", 0, err
+				return "", aggregateStats{}, err
 			}
 			rows = append(rows, s)
 			if torchHas[n+"_bf16"] {
 				s, err := summarize(rs, rt, n, n+"_bf16")
 				if err != nil {
-					return "", 0, err
+					return "", aggregateStats{}, err
 				}
 				rows = append(rows, s)
 			}
@@ -773,7 +869,13 @@ func aggregateRun(out string, warn io.Writer) (text string, incomplete int, err 
 		lines = append(append(lines, table(rows, rt)...), "")
 		for _, s := range rows {
 			if s.n == 0 || len(s.problems) > 0 {
-				incomplete++
+				stats.incomplete++
+			}
+			if s.noisy {
+				stats.noisy++
+			}
+			if s.parityFailed {
+				stats.parityFails++
 			}
 			if s.n > 0 && !strings.HasPrefix(s.row, "floor") {
 				rank = append(rank, ranked{s.ratio, rt, s})
@@ -809,19 +911,19 @@ func aggregateRun(out string, warn io.Writer) (text string, incomplete int, err 
 			lines = append(lines, "| "+strings.Join(cells, " | ")+" |")
 			return nil
 		}); err != nil {
-			return "", 0, err
+			return "", aggregateStats{}, err
 		}
 	}
 	dr, err := decodeRates(rs)
 	if err != nil {
-		return "", 0, err
+		return "", aggregateStats{}, err
 	}
 	pl, err := perRowLoad(out)
 	if err != nil {
-		return "", 0, err
+		return "", aggregateStats{}, err
 	}
 	lines = append(append(lines, dr...), pl...)
-	return strings.Join(lines, "\n") + "\n", incomplete, nil
+	return strings.Join(lines, "\n") + "\n", stats, nil
 }
 
 var decodeRow = regexp.MustCompile(`^gen_((?:[a-z0-9]+_)?)((?:greedy|topk\d+|temp0))_p(\d+)_n(\d+)$`)
@@ -1064,13 +1166,15 @@ func perRowLoad(out string) ([]string, error) {
 // crossRun: several run directories. Per row, each run's median ratio
 // [min-max] and a verdict over every round of every run. "slower in all N" /
 // "faster in all N" holds only when every per-round ratio is on one side of 1.
-func crossRun(outs []string, warn io.Writer) (string, int, error) {
+func crossRun(outs []string, warn io.Writer) (string, aggregateStats, error) {
 	var runs []*runData
+	var stats aggregateStats
 	for _, o := range outs {
 		rs, err := loadRounds(o, warn)
 		if err != nil {
-			return "", 0, err
+			return "", aggregateStats{}, err
 		}
+		stats.missingLogs = append(stats.missingLogs, checkRoundLaneLogs(o, rs)...)
 		runs = append(runs, rs)
 	}
 	torchHas := map[string]bool{}
@@ -1081,7 +1185,6 @@ func crossRun(outs []string, warn io.Writer) (string, int, error) {
 	for i := range outs {
 		labels[i] = string(rune('A' + i))
 	}
-	incomplete := 0
 	lines := []string{"# Cross-run direction check", ""}
 	for i, o := range outs {
 		lines = append(lines, "- run "+labels[i]+": "+o)
@@ -1109,7 +1212,13 @@ func crossRun(outs []string, warn io.Writer) (string, int, error) {
 				for _, rd := range runs {
 					s, err := summarize(rd, rt, n, tr)
 					if err != nil {
-						return "", 0, err
+						return "", aggregateStats{}, err
+					}
+					if s.noisy {
+						stats.noisy++
+					}
+					if s.parityFailed {
+						stats.parityFails++
 					}
 					if s.n == 0 {
 						cells = append(cells, "NO DATA")
@@ -1123,11 +1232,11 @@ func crossRun(outs []string, warn io.Writer) (string, int, error) {
 						if okO && okT && len(o) > 0 && len(t) > 0 && o.get("status") == "ok" && t.get("status") == "ok" {
 							om, err := o.num("median_ms")
 							if err != nil {
-								return "", 0, err
+								return "", aggregateStats{}, err
 							}
 							tm, err := t.num("median_ms")
 							if err != nil {
-								return "", 0, err
+								return "", aggregateStats{}, err
 							}
 							all = append(all, tm/om)
 						}
@@ -1141,7 +1250,7 @@ func crossRun(outs []string, warn io.Writer) (string, int, error) {
 				}
 				if missing > 0 {
 					verdict += fmt.Sprintf(" (%d run(s) without data)", missing)
-					incomplete++
+					stats.incomplete++
 				}
 				span := "-"
 				if len(all) > 0 {
@@ -1156,42 +1265,285 @@ func crossRun(outs []string, warn io.Writer) (string, int, error) {
 		}
 		lines = append(lines, "")
 	}
-	return strings.Join(lines, "\n") + "\n", incomplete, nil
+	return strings.Join(lines, "\n") + "\n", stats, nil
 }
 
 func runAggregate(args []string, stdout, stderr io.Writer) int {
-	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: benchreport aggregate OUT_DIR [OUT_DIR...]")
+	fs := flag.NewFlagSet("aggregate", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	strict := fs.Bool("strict", false, "exit non-zero if any row exceeds 10% spread, fails parity, or lacks round*/<lane>.jsonl records")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	dirs := fs.Args()
+	if len(dirs) == 0 {
+		fmt.Fprintln(stderr, "usage: benchreport aggregate [-strict] OUT_DIR [OUT_DIR...]")
 		return 2
 	}
 	var text string
-	var incomplete int
+	var stats aggregateStats
 	var err error
-	if len(args) > 1 {
-		text, incomplete, err = crossRun(args, stderr)
+	if len(dirs) > 1 {
+		text, stats, err = crossRun(dirs, stderr)
 	} else {
-		text, incomplete, err = aggregateRun(args[0], stderr)
+		text, stats, err = aggregateRun(dirs[0], stderr)
 	}
 	if err != nil {
 		fmt.Fprintln(stderr, "aggregate:", err)
 		return 1
 	}
 	io.WriteString(stdout, text)
-	if incomplete > 0 {
-		fmt.Fprintf(stderr, "aggregate: %d row(s) incomplete (missing, crashed or not ok in some round); see the flags in the summary\n", incomplete)
-		return 1
+	exitCode := 0
+	if stats.incomplete > 0 {
+		fmt.Fprintf(stderr, "aggregate: %d row(s) incomplete (missing, crashed or not ok in some round); see the flags in the summary\n", stats.incomplete)
+		exitCode = 1
 	}
-	return 0
+	if *strict {
+		if stats.noisy > 0 {
+			fmt.Fprintf(stderr, "aggregate: strict mode: %d row(s) exceeded 10%% spread (noisy - not quoted)\n", stats.noisy)
+			exitCode = 1
+		}
+		if stats.parityFails > 0 {
+			fmt.Fprintf(stderr, "aggregate: strict mode: %d row(s) failed parity\n", stats.parityFails)
+			exitCode = 1
+		}
+		if len(stats.missingLogs) > 0 {
+			fmt.Fprintf(stderr, "aggregate: strict mode: missing round*/<lane>.jsonl records: %s\n", strings.Join(stats.missingLogs, ", "))
+			exitCode = 1
+		}
+	}
+	return exitCode
 }
 
 // ---------------------------------------------------------------- SVG charts
 
 const (
-	green, grey, red, blue, orange = "#2a9d8f", "#9aa0a6", "#d1495b", "#3d6fb6", "#e08e2b"
+	green, grey, red, blue, orange = "#2a9d8f", "#687078", "#d1495b", "#3d6fb6", "#b8640b"
+	parityBandFill                 = "#f2f4f7"
+	parityBandBorder               = grey
 	font                           = `font-family="Helvetica,Arial,sans-serif" font-size="12"`
 )
 
-var palette = []string{blue, orange, green, red, "#7b5ea7", "#8c564b", "#17becf", "#bcbd22"}
+var palette = []string{blue, orange, green, red, "#7b5ea7", "#8c564b", "#007a99", "#737500"}
+
+var dashPatterns = []string{
+	"",
+	"6,3",
+	"2,2",
+	"8,3,2,3",
+	"10,3",
+	"4,2,1,2",
+	"2,4",
+	"6,2,2,2",
+}
+
+func strokeDashAttr(idx int) string {
+	p := dashPatterns[idx%len(dashPatterns)]
+	if p == "" {
+		return ""
+	}
+	return ` stroke-dasharray="` + p + `"`
+}
+
+// svgMarker draws one of 8 distinct SVG 1.1 marker shapes keyed by series
+// index: circle, square, diamond, triangle, inverted triangle, cross, plus,
+// and ring.
+func svgMarker(idx int, cx, cy, r float64, color string) string {
+	switch idx % 8 {
+	case 0: // circle
+		return fmt.Sprintf(`<circle cx="%s" cy="%s" r="%s" fill="%s"/>`, ff(cx, 1), ff(cy, 1), ff(r, 1), color)
+	case 1: // square
+		s := r * 0.85
+		return fmt.Sprintf(`<rect x="%s" y="%s" width="%s" height="%s" fill="%s"/>`, ff(cx-s, 1), ff(cy-s, 1), ff(2*s, 1), ff(2*s, 1), color)
+	case 2: // diamond
+		return fmt.Sprintf(`<polygon points="%s,%s %s,%s %s,%s %s,%s" fill="%s"/>`,
+			ff(cx, 1), ff(cy-r, 1),
+			ff(cx+r, 1), ff(cy, 1),
+			ff(cx, 1), ff(cy+r, 1),
+			ff(cx-r, 1), ff(cy, 1), color)
+	case 3: // triangle
+		dx, dy := r*0.95, r*0.85
+		return fmt.Sprintf(`<polygon points="%s,%s %s,%s %s,%s" fill="%s"/>`,
+			ff(cx, 1), ff(cy-r, 1),
+			ff(cx+dx, 1), ff(cy+dy, 1),
+			ff(cx-dx, 1), ff(cy+dy, 1), color)
+	case 4: // inverted triangle
+		dx, dy := r*0.95, r*0.85
+		return fmt.Sprintf(`<polygon points="%s,%s %s,%s %s,%s" fill="%s"/>`,
+			ff(cx-dx, 1), ff(cy-dy, 1),
+			ff(cx+dx, 1), ff(cy-dy, 1),
+			ff(cx, 1), ff(cy+r, 1), color)
+	case 5: // cross (X)
+		d := r * 0.78
+		return fmt.Sprintf(`<path d="M%s,%s L%s,%s M%s,%s L%s,%s" fill="none" stroke="%s" stroke-width="1.8" stroke-linecap="round"/>`,
+			ff(cx-d, 1), ff(cy-d, 1), ff(cx+d, 1), ff(cy+d, 1),
+			ff(cx-d, 1), ff(cy+d, 1), ff(cx+d, 1), ff(cy-d, 1), color)
+	case 6: // plus (+)
+		return fmt.Sprintf(`<path d="M%s,%s L%s,%s M%s,%s L%s,%s" fill="none" stroke="%s" stroke-width="1.8" stroke-linecap="round"/>`,
+			ff(cx-r, 1), ff(cy, 1), ff(cx+r, 1), ff(cy, 1),
+			ff(cx, 1), ff(cy-r, 1), ff(cx, 1), ff(cy+r, 1), color)
+	default: // ring
+		return fmt.Sprintf(`<circle cx="%s" cy="%s" r="%s" fill="#fff" stroke="%s" stroke-width="1.8"/>`, ff(cx, 1), ff(cy, 1), ff(r*0.85, 1), color)
+	}
+}
+
+func parseHexRGB(hex string) (r, g, b float64, ok bool) {
+	s := strings.TrimPrefix(strings.TrimSpace(hex), "#")
+	switch len(s) {
+	case 3:
+		s = string([]byte{s[0], s[0], s[1], s[1], s[2], s[2]})
+	case 6:
+	default:
+		return 0, 0, 0, false
+	}
+	v, err := strconv.ParseUint(s, 16, 32)
+	if err != nil {
+		return 0, 0, 0, false
+	}
+	return float64((v>>16)&0xff) / 255.0, float64((v>>8)&0xff) / 255.0, float64(v&0xff) / 255.0, true
+}
+
+func srgbToLinear(c float64) float64 {
+	if c <= 0.04045 {
+		return c / 12.92
+	}
+	return math.Pow((c+0.055)/1.055, 2.4)
+}
+
+func relativeLuminance(hex string) (float64, bool) {
+	r, g, b, ok := parseHexRGB(hex)
+	if !ok {
+		return 0, false
+	}
+	return 0.2126*srgbToLinear(r) + 0.7152*srgbToLinear(g) + 0.0722*srgbToLinear(b), true
+}
+
+func contrastRatio(fg, bg string) (float64, bool) {
+	l1, ok1 := relativeLuminance(fg)
+	l2, ok2 := relativeLuminance(bg)
+	if !ok1 || !ok2 {
+		return 0, false
+	}
+	if l1 < l2 {
+		l1, l2 = l2, l1
+	}
+	return (l1 + 0.05) / (l2 + 0.05), true
+}
+
+func normalizeHex(hex string) string {
+	s := strings.ToLower(strings.TrimSpace(hex))
+	if len(s) == 4 && s[0] == '#' {
+		return "#" + string([]byte{s[1], s[1], s[2], s[2], s[3], s[3]})
+	}
+	return s
+}
+
+func isOpaqueAttr(val string) bool {
+	if val == "" {
+		return true
+	}
+	f, err := strconv.ParseFloat(strings.TrimSpace(val), 64)
+	if err != nil {
+		return true
+	}
+	return f >= 1.0
+}
+
+// auditSVGContrast parses an SVG with encoding/xml and returns any WCAG 2.2
+// SC 1.4.11 (< 3.0:1) contrast violations across opaque data primitives
+// (rect, circle, path, polygon, and non-gridline line).
+func auditSVGContrast(svg string) []string {
+	type elem struct {
+		name  string
+		attrs map[string]string
+	}
+	var elems []elem
+	hasParityBand := false
+	dec := xml.NewDecoder(strings.NewReader(svg))
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return []string{fmt.Sprintf("xml parse error: %v", err)}
+		}
+		se, ok := tok.(xml.StartElement)
+		if !ok {
+			continue
+		}
+		attrs := make(map[string]string, len(se.Attr))
+		for _, a := range se.Attr {
+			attrs[a.Name.Local] = a.Value
+		}
+		if se.Name.Local == "rect" && normalizeHex(attrs["fill"]) == parityBandFill {
+			hasParityBand = true
+		}
+		elems = append(elems, elem{name: se.Name.Local, attrs: attrs})
+	}
+
+	bgs := []string{"#ffffff"}
+	if hasParityBand {
+		bgs = append(bgs, parityBandFill)
+	}
+	gridStrokes := map[string]bool{
+		"#dddddd": true,
+		"#e5e5e5": true,
+		"#eeeeee": true,
+	}
+
+	var violations []string
+	checkColor := func(tag, attrName, color string) {
+		for _, bg := range bgs {
+			ratio, ok := contrastRatio(color, bg)
+			if !ok {
+				violations = append(violations, fmt.Sprintf("<%s %s=%q>: invalid hex color", tag, attrName, color))
+				return
+			}
+			if ratio < 3.0 {
+				violations = append(violations, fmt.Sprintf("<%s %s=%q>: contrast %.2f:1 against %s (< 3.0:1)", tag, attrName, color, ratio, bg))
+			}
+		}
+	}
+
+	for _, e := range elems {
+		switch e.name {
+		case "rect", "circle", "path", "polygon", "line":
+		default:
+			continue
+		}
+		if !isOpaqueAttr(e.attrs["opacity"]) {
+			continue
+		}
+		if e.name == "rect" {
+			// Skip full-canvas white background and parity band background fill.
+			if e.attrs["width"] == "100%" && e.attrs["height"] == "100%" {
+				continue
+			}
+			if normalizeHex(e.attrs["fill"]) == parityBandFill && (e.attrs["stroke"] == "" || e.attrs["stroke"] == "none") {
+				continue
+			}
+		}
+		fill := strings.TrimSpace(e.attrs["fill"])
+		stroke := strings.TrimSpace(e.attrs["stroke"])
+		if e.name == "line" {
+			if gridStrokes[normalizeHex(stroke)] {
+				continue
+			}
+		}
+		hasStroke := stroke != "" && stroke != "none" && isOpaqueAttr(e.attrs["stroke-opacity"])
+		hasFill := fill != "" && fill != "none" && isOpaqueAttr(e.attrs["fill-opacity"])
+		// Hollow shapes (noisy bars, median markers, ring markers) use #fff fill
+		// as canvas knockout with a stroked outline; check the stroke instead.
+		if hasFill && !(normalizeHex(fill) == "#ffffff" && hasStroke) {
+			checkColor(e.name, "fill", fill)
+		}
+		if hasStroke {
+			checkColor(e.name, "stroke", stroke)
+		}
+	}
+	return violations
+}
 
 func esc(s string) string {
 	return strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;").Replace(s)
@@ -1272,7 +1624,7 @@ func ratioChart(rows []ratioRow, title, subtitle string, band float64) (string, 
 	hi := math.Max(maxOf(pos)*1.25, 1.25)
 	lo, hi = math.Max(lo, 1e-3), math.Min(hi, 1e3)
 	const labelW, plotW = 300, 560
-	rh, top, right := 20, 78, 60
+	rh, top, right := 20, 84, 60
 	W, H := labelW+plotW+right, top+rh*len(rows)+50
 	llo, lhi := math.Log(lo), math.Log(hi)
 	x := func(v float64) float64 {
@@ -1292,7 +1644,13 @@ func ratioChart(rows []ratioRow, title, subtitle string, band float64) (string, 
 		fmt.Sprintf(`<text x="16" y="62" fill="#555">Lower is faster. Grey band = within %d%%. `, int((band-1)*100)) +
 			`Hollow bar = run marked noisy. Whisker = per-round min..max.</text>`}
 	bot := top + rh*len(rows)
-	s = append(s, fmt.Sprintf(`<rect x="%s" y="%d" width="%s" height="%d" fill="#eee"/>`, ff(x(1/band), 1), top-6, ff(x(band)-x(1/band), 1), bot-top+6))
+	bx0, bx1 := ff(x(1/band), 1), ff(x(band), 1)
+	pct := int((band - 1) * 100)
+	s = append(s, fmt.Sprintf(`<rect x="%s" y="%d" width="%s" height="%d" fill="%s"/>`, bx0, top-6, ff(x(band)-x(1/band), 1), bot-top+6, parityBandFill))
+	s = append(s, fmt.Sprintf(`<line x1="%s" x2="%s" y1="%d" y2="%d" stroke="%s" stroke-width="1" stroke-dasharray="4,3"/>`, bx0, bx0, top-6, bot, parityBandBorder))
+	s = append(s, fmt.Sprintf(`<line x1="%s" x2="%s" y1="%d" y2="%d" stroke="%s" stroke-width="1" stroke-dasharray="4,3"/>`, bx1, bx1, top-6, bot, parityBandBorder))
+	s = append(s, fmt.Sprintf(`<text x="%s" y="%d" text-anchor="end" font-size="10" fill="#444">-%d%%</text>`, ff(x(1/band)-3, 1), top-9, pct))
+	s = append(s, fmt.Sprintf(`<text x="%s" y="%d" text-anchor="start" font-size="10" fill="#444">+%d%%</text>`, ff(x(band)+3, 1), top-9, pct))
 	for _, t := range ticks(lo, hi) {
 		stroke, sw := "#ddd", "1"
 		if math.Abs(t-1) < 1e-9 {
@@ -1423,7 +1781,7 @@ func groupedChart(groups []group, ser []series, title, subtitle, unit string) (s
 		`<text x="16" y="44" fill="#555">` + esc(subtitle) + `</text>`}
 	for i, se := range ser {
 		p := pos[i]
-		s = append(s, fmt.Sprintf(`<circle cx="%s" cy="%d" r="5" fill="%s"/>`, p.x.addInt(6), 60+p.y, se.color)+
+		s = append(s, svgMarker(i, p.x.f+6, float64(60+p.y), 4.5, se.color)+
 			fmt.Sprintf(`<text x="%s" y="%d" fill="#333">%s</text>`, p.x.addInt(17), 64+p.y, esc(se.name)))
 	}
 	bot := top + gh*len(groups)
@@ -1444,7 +1802,7 @@ func groupedChart(groups []group, ser []series, title, subtitle, unit string) (s
 			yc := float64(yy) + float64(bh)/2 - 0.5
 			// dots, not bars: a bar's length on a log axis depends on an arbitrary baseline
 			s = append(s, fmt.Sprintf(`<line x1="%d" x2="%s" y1="%s" y2="%s" stroke="%s" stroke-opacity="0.35"/>`, labelW, ff(x(v), 1), ff(yc, 1), ff(yc, 1), ser[k].color))
-			s = append(s, fmt.Sprintf(`<circle cx="%s" cy="%s" r="4.2" fill="%s"/>`, ff(x(v), 1), ff(yc, 1), ser[k].color))
+			s = append(s, svgMarker(k, x(v), yc, 4.2, ser[k].color))
 			s = append(s, fmt.Sprintf(`<text x="%s" y="%d" fill="#333" font-size="10">%s</text>`, ff(x(v)+8, 1), yy+bh-2, pyG(v, 3)))
 		}
 	}
@@ -1481,7 +1839,7 @@ func usable(p pt) (bool, error) {
 }
 
 func lineChart(ser []lineSeries, title, subtitle, xlabel, ylabel string, logx, logy bool) (string, bool, error) {
-	const w, h = 720, 380
+	const w, h = 740, 380
 	var xs, ys []float64
 	for _, se := range ser {
 		for _, p := range se.pts {
@@ -1498,7 +1856,7 @@ func lineChart(ser []lineSeries, title, subtitle, xlabel, ylabel string, logx, l
 		return "", false, nil
 	}
 	xlo, xhi, ylo, yhi := minOf(xs), maxOf(xs), minOf(ys)*0.8, maxOf(ys)*1.25
-	const L, R, T, B = 70, 150, 80, 60
+	const L, R, T, B = 70, 170, 80, 60
 	fx := func(v float64) float64 { return v }
 	if logx {
 		fx = math.Log
@@ -1561,12 +1919,14 @@ func lineChart(ser []lineSeries, title, subtitle, xlabel, ylabel string, logx, l
 			}
 			d = append(d, op+ff(px(p[0]), 1)+","+ff(py(p[1]), 1))
 		}
-		s = append(s, `<path d="`+strings.Join(d, " ")+`" fill="none" stroke="`+se.color+`" stroke-width="2"/>`)
+		s = append(s, `<path d="`+strings.Join(d, " ")+`" fill="none" stroke="`+se.color+`" stroke-width="2"`+strokeDashAttr(k)+`/>`)
 		for _, p := range ps {
-			s = append(s, fmt.Sprintf(`<circle cx="%s" cy="%s" r="2.6" fill="%s"/>`, ff(px(p[0]), 1), ff(py(p[1]), 1), se.color))
+			s = append(s, svgMarker(k, px(p[0]), py(p[1]), 4.0, se.color))
 		}
-		s = append(s, fmt.Sprintf(`<rect x="%d" y="%d" width="10" height="10" fill="%s"/>`, w-R+12, T+k*18, se.color)+
-			fmt.Sprintf(`<text x="%d" y="%d" fill="#333">%s</text>`, w-R+27, T+k*18+9, esc(se.name)))
+		ly := T + k*18 + 5
+		s = append(s, fmt.Sprintf(`<line x1="%d" x2="%d" y1="%d" y2="%d" stroke="%s" stroke-width="2"%s/>`, w-R+8, w-R+32, ly, ly, se.color, strokeDashAttr(k))+
+			svgMarker(k, float64(w-R+20), float64(ly), 4.0, se.color)+
+			fmt.Sprintf(`<text x="%d" y="%d" fill="#333">%s</text>`, w-R+38, T+k*18+9, esc(se.name)))
 	}
 	s = append(s, "</svg>")
 	return strings.Join(s, "\n"), true, nil
@@ -3483,6 +3843,22 @@ func runPlots(root string, check bool, stdout, stderr io.Writer) int {
 			for _, s := range p.skipped {
 				fmt.Fprintf(stderr, "  skipped: %s: %s\n", s[0], s[1])
 			}
+			return 1
+		}
+		var names []string
+		for name := range p.files {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		contrastFails := 0
+		for _, name := range names {
+			for _, v := range auditSVGContrast(p.files[name]) {
+				fmt.Fprintf(stderr, "contrast: %s: %s\n", filepath.Join(out, name), v)
+				contrastFails++
+			}
+		}
+		if contrastFails > 0 {
+			fmt.Fprintf(stderr, "plots: %d SVG contrast violation(s) below 3.0:1\n", contrastFails)
 			return 1
 		}
 		fmt.Fprintf(stdout, "plots: %d charts and %s up to date\n", len(p.charts), docPath)
