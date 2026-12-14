@@ -585,3 +585,476 @@ fn regression_losses_tape_gradcheck_checkpoint_and_threads() {
         bits(&b4.huber_loss_backward(&big_p, &big_t, 1.0).unwrap())
     );
 }
+
+#[test]
+fn broadcast_sub_and_div_tape_gradcheck_and_checkpoint() {
+    let be = cpu(2);
+    let a = Tensor::from_f32(&[1.5, -2.0, 0.75, 3.25, -0.5, 4.0], &[2, 3], be.budget()).unwrap();
+    let b = Tensor::from_f32(&[1.2, -1.5, 2.5], &[3], be.budget()).unwrap();
+    let w = Tensor::from_f32(&[0.3, -0.7, 1.1, 0.5, -1.2, 0.8], &[2, 3], be.budget()).unwrap();
+    let av = a.to_f32_vec().unwrap();
+    let bv = b.to_f32_vec().unwrap();
+    let wv = w.to_f32_vec().unwrap();
+    let ones = Tensor::ones(&[2, 3], ojas_core::DType::F32, be.budget()).unwrap();
+
+    // broadcast_sub
+    {
+        let y = be.broadcast_sub_forward(&a, &b).unwrap();
+        let (gy, _) = be.mul_backward(&y, &w, &ones).unwrap();
+        let (want_a, want_b) = be.broadcast_sub_backward(&a, &b, &gy).unwrap();
+
+        let mut tape = Tape::new(be.clone());
+        let va = tape.leaf(a.clone()).unwrap();
+        let vb = tape.leaf(b.clone()).unwrap();
+        let vw = tape.frozen_leaf(w.clone()).unwrap();
+        let out = tape
+            .checkpoint(|t| {
+                let s = t.broadcast_sub(va, vb)?;
+                Ok(vec![t.mul(s, vw)?])
+            })
+            .unwrap();
+        backward_ones(&mut tape, out[0]);
+        assert_eq!(bits(grad(&tape, va)), bits(&want_a));
+        assert_eq!(bits(grad(&tape, vb)), bits(&want_b));
+
+        let mut packed = av.clone();
+        packed.extend_from_slice(&bv);
+        let mut analytic = grad(&tape, va).to_f32_vec().unwrap();
+        analytic.extend_from_slice(&grad(&tape, vb).to_f32_vec().unwrap());
+        check_grad_f64(
+            &analytic,
+            &packed,
+            |p| {
+                let (pa, pb) = p.split_at(6);
+                let mut sum = 0.0;
+                for r in 0..2 {
+                    for c in 0..3 {
+                        sum += (pa[r * 3 + c] - pb[c]) * f64::from(wv[r * 3 + c]);
+                    }
+                }
+                Ok(sum)
+            },
+            1e-4,
+            1e-4,
+            "broadcast_sub",
+        );
+    }
+
+    // broadcast_div
+    {
+        let y = be.broadcast_div_forward(&a, &b).unwrap();
+        let (gy, _) = be.mul_backward(&y, &w, &ones).unwrap();
+        let (want_a, want_b) = be.broadcast_div_backward(&a, &b, &gy).unwrap();
+
+        let mut tape = Tape::new(be.clone());
+        let va = tape.leaf(a.clone()).unwrap();
+        let vb = tape.leaf(b.clone()).unwrap();
+        let vw = tape.frozen_leaf(w.clone()).unwrap();
+        let out = tape
+            .checkpoint(|t| {
+                let d = t.broadcast_div(va, vb)?;
+                Ok(vec![t.mul(d, vw)?])
+            })
+            .unwrap();
+        backward_ones(&mut tape, out[0]);
+        assert_eq!(bits(grad(&tape, va)), bits(&want_a));
+        assert_eq!(bits(grad(&tape, vb)), bits(&want_b));
+
+        let mut packed = av;
+        packed.extend_from_slice(&bv);
+        let mut analytic = grad(&tape, va).to_f32_vec().unwrap();
+        analytic.extend_from_slice(&grad(&tape, vb).to_f32_vec().unwrap());
+        check_grad_f64(
+            &analytic,
+            &packed,
+            |p| {
+                let (pa, pb) = p.split_at(6);
+                let mut sum = 0.0;
+                for r in 0..2 {
+                    for c in 0..3 {
+                        sum += (pa[r * 3 + c] / pb[c]) * f64::from(wv[r * 3 + c]);
+                    }
+                }
+                Ok(sum)
+            },
+            1e-4,
+            1e-4,
+            "broadcast_div",
+        );
+    }
+}
+
+#[test]
+fn abs_neg_clamp_reduce_extrema_and_log_softmax_tape_gradcheck_and_checkpoint() {
+    let be = cpu(2);
+    // Avoid kinks at 0 (for abs) and clamp boundaries (-1.0, 1.5) and ties (for max/min).
+    let x = Tensor::from_f32(&[-2.2, -0.4, 0.8, 1.9, -0.7, 0.3], &[2, 3], be.budget()).unwrap();
+    let w = Tensor::from_f32(&[0.4, -0.6, 0.9, -0.3, 1.2, 0.5], &[2, 3], be.budget()).unwrap();
+    let wr = Tensor::from_f32(&[0.7, -1.1], &[2], be.budget()).unwrap();
+    let xv = x.to_f32_vec().unwrap();
+    let wv = w.to_f32_vec().unwrap();
+    let wrv = wr.to_f32_vec().unwrap();
+
+    // abs
+    {
+        let mut tape = Tape::new(be.clone());
+        let vx = tape.leaf(x.clone()).unwrap();
+        let vw = tape.frozen_leaf(w.clone()).unwrap();
+        let out = tape
+            .checkpoint(|t| {
+                let y = t.abs(vx)?;
+                Ok(vec![t.mul(y, vw)?])
+            })
+            .unwrap();
+        backward_ones(&mut tape, out[0]);
+        check_grad_f64(
+            &grad(&tape, vx).to_f32_vec().unwrap(),
+            &xv,
+            |p| {
+                Ok(p.iter()
+                    .zip(&wv)
+                    .map(|(&xi, &wi)| xi.abs() * f64::from(wi))
+                    .sum())
+            },
+            1e-4,
+            1e-4,
+            "abs",
+        );
+    }
+
+    // neg
+    {
+        let mut tape = Tape::new(be.clone());
+        let vx = tape.leaf(x.clone()).unwrap();
+        let vw = tape.frozen_leaf(w.clone()).unwrap();
+        let out = tape
+            .checkpoint(|t| {
+                let y = t.neg(vx)?;
+                Ok(vec![t.mul(y, vw)?])
+            })
+            .unwrap();
+        backward_ones(&mut tape, out[0]);
+        check_grad_f64(
+            &grad(&tape, vx).to_f32_vec().unwrap(),
+            &xv,
+            |p| {
+                Ok(p.iter()
+                    .zip(&wv)
+                    .map(|(&xi, &wi)| (-xi) * f64::from(wi))
+                    .sum())
+            },
+            1e-4,
+            1e-4,
+            "neg",
+        );
+    }
+
+    // clamp
+    {
+        let mut tape = Tape::new(be.clone());
+        let vx = tape.leaf(x.clone()).unwrap();
+        let vw = tape.frozen_leaf(w.clone()).unwrap();
+        let out = tape
+            .checkpoint(|t| {
+                let y = t.clamp(vx, -1.0, 1.5)?;
+                Ok(vec![t.mul(y, vw)?])
+            })
+            .unwrap();
+        backward_ones(&mut tape, out[0]);
+        check_grad_f64(
+            &grad(&tape, vx).to_f32_vec().unwrap(),
+            &xv,
+            |p| {
+                Ok(p.iter()
+                    .zip(&wv)
+                    .map(|(&xi, &wi)| xi.clamp(-1.0, 1.5) * f64::from(wi))
+                    .sum())
+            },
+            1e-4,
+            1e-4,
+            "clamp",
+        );
+    }
+
+    // reduce_max
+    {
+        let mut tape = Tape::new(be.clone());
+        let vx = tape.leaf(x.clone()).unwrap();
+        let vw = tape.frozen_leaf(wr.clone()).unwrap();
+        let out = tape
+            .checkpoint(|t| {
+                let y = t.reduce_max(vx, 1)?;
+                Ok(vec![t.mul(y, vw)?])
+            })
+            .unwrap();
+        backward_ones(&mut tape, out[0]);
+        check_grad_f64(
+            &grad(&tape, vx).to_f32_vec().unwrap(),
+            &xv,
+            |p| {
+                let r0 = p[0].max(p[1]).max(p[2]) * f64::from(wrv[0]);
+                let r1 = p[3].max(p[4]).max(p[5]) * f64::from(wrv[1]);
+                Ok(r0 + r1)
+            },
+            1e-4,
+            1e-4,
+            "reduce_max",
+        );
+    }
+
+    // reduce_min
+    {
+        let mut tape = Tape::new(be.clone());
+        let vx = tape.leaf(x.clone()).unwrap();
+        let vw = tape.frozen_leaf(wr.clone()).unwrap();
+        let out = tape
+            .checkpoint(|t| {
+                let y = t.reduce_min(vx, 1)?;
+                Ok(vec![t.mul(y, vw)?])
+            })
+            .unwrap();
+        backward_ones(&mut tape, out[0]);
+        check_grad_f64(
+            &grad(&tape, vx).to_f32_vec().unwrap(),
+            &xv,
+            |p| {
+                let r0 = p[0].min(p[1]).min(p[2]) * f64::from(wrv[0]);
+                let r1 = p[3].min(p[4]).min(p[5]) * f64::from(wrv[1]);
+                Ok(r0 + r1)
+            },
+            1e-4,
+            1e-4,
+            "reduce_min",
+        );
+    }
+
+    // log_softmax
+    {
+        let mut tape = Tape::new(be.clone());
+        let vx = tape.leaf(x.clone()).unwrap();
+        let vw = tape.frozen_leaf(w.clone()).unwrap();
+        let out = tape
+            .checkpoint(|t| {
+                let y = t.log_softmax(vx)?;
+                Ok(vec![t.mul(y, vw)?])
+            })
+            .unwrap();
+        backward_ones(&mut tape, out[0]);
+        check_grad_f64(
+            &grad(&tape, vx).to_f32_vec().unwrap(),
+            &xv,
+            |p| {
+                let mut sum = 0.0;
+                for r in 0..2 {
+                    let row = &p[r * 3..(r + 1) * 3];
+                    let m = row[0].max(row[1]).max(row[2]);
+                    let lse = m + row.iter().map(|&v| (v - m).exp()).sum::<f64>().ln();
+                    for c in 0..3 {
+                        sum += (row[c] - lse) * f64::from(wv[r * 3 + c]);
+                    }
+                }
+                Ok(sum)
+            },
+            1e-4,
+            1e-4,
+            "log_softmax",
+        );
+    }
+}
+
+#[test]
+fn matmul_tape_gradcheck_and_checkpoint() {
+    let be = cpu(2);
+    // Broadcast batched matmul: [2, 2, 3] @ [1, 3, 2] -> [2, 2, 2]
+    let a = Tensor::from_f32(
+        &[
+            0.5, -1.0, 0.25, 1.2, 0.3, -0.7, -0.4, 0.8, 1.1, 0.2, -0.6, 0.9,
+        ],
+        &[2, 2, 3],
+        be.budget(),
+    )
+    .unwrap();
+    let b = Tensor::from_f32(&[0.7, -0.5, 1.1, 0.4, -0.8, 0.6], &[1, 3, 2], be.budget()).unwrap();
+    let w = Tensor::from_f32(
+        &[0.3, -0.9, 0.6, 1.2, -0.4, 0.8, -0.5, 0.7],
+        &[2, 2, 2],
+        be.budget(),
+    )
+    .unwrap();
+
+    let y = be.matmul_forward(&a, &b).unwrap();
+    let ones = Tensor::ones(&[2, 2, 2], ojas_core::DType::F32, be.budget()).unwrap();
+    let (gy, _) = be.mul_backward(&y, &w, &ones).unwrap();
+    let (want_a, want_b) = be.matmul_backward(&a, &b, &gy).unwrap();
+
+    let mut tape = Tape::new(be.clone());
+    let va = tape.leaf(a.clone()).unwrap();
+    let vb = tape.leaf(b.clone()).unwrap();
+    let vw = tape.frozen_leaf(w.clone()).unwrap();
+    let out = tape
+        .checkpoint(|t| {
+            let m = t.matmul(va, vb)?;
+            Ok(vec![t.mul(m, vw)?])
+        })
+        .unwrap();
+    backward_ones(&mut tape, out[0]);
+    assert_eq!(bits(grad(&tape, va)), bits(&want_a));
+    assert_eq!(bits(grad(&tape, vb)), bits(&want_b));
+
+    let av = a.to_f32_vec().unwrap();
+    let bv = b.to_f32_vec().unwrap();
+    let wv = w.to_f32_vec().unwrap();
+    let mut packed = av;
+    packed.extend_from_slice(&bv);
+    let mut analytic = grad(&tape, va).to_f32_vec().unwrap();
+    analytic.extend_from_slice(&grad(&tape, vb).to_f32_vec().unwrap());
+    check_grad_f64(
+        &analytic,
+        &packed,
+        |p| {
+            let (pa, pb) = p.split_at(12);
+            let mut sum = 0.0;
+            for batch in 0..2 {
+                for i in 0..2 {
+                    for j in 0..2 {
+                        let mut dot = 0.0;
+                        for k in 0..3 {
+                            dot += pa[batch * 6 + i * 3 + k] * pb[k * 2 + j];
+                        }
+                        sum += dot * f64::from(wv[batch * 4 + i * 2 + j]);
+                    }
+                }
+            }
+            Ok(sum)
+        },
+        1e-4,
+        1e-4,
+        "matmul",
+    );
+}
+
+#[test]
+fn new_losses_tape_gradcheck_and_checkpoint() {
+    let be = cpu(2);
+    let pred = Tensor::from_f32(&[0.2, 0.75, 0.4, 0.85, 0.3, 0.6], &[2, 3], be.budget()).unwrap();
+    let logits = Tensor::from_f32(&[-1.2, 0.8, 0.3, 1.5, -0.5, 0.9], &[2, 3], be.budget()).unwrap();
+    let target = Tensor::from_f32(&[0.0, 1.0, 0.5, 1.0, 0.25, 0.75], &[2, 3], be.budget()).unwrap();
+    let pv = pred.to_f32_vec().unwrap();
+    let lv = logits.to_f32_vec().unwrap();
+    let tv = target.to_f32_vec().unwrap();
+
+    // bce_loss
+    {
+        let mut tape = Tape::new(be.clone());
+        let vp = tape.leaf(pred.clone()).unwrap();
+        let vt = tape.frozen_leaf(target.clone()).unwrap();
+        let out = tape.checkpoint(|t| Ok(vec![t.bce_loss(vp, vt)?])).unwrap();
+        tape.backward(out[0]).unwrap();
+        check_grad_f64(
+            &grad(&tape, vp).to_f32_vec().unwrap(),
+            &pv,
+            |p| {
+                let s: f64 = p
+                    .iter()
+                    .zip(&tv)
+                    .map(|(&pi, &ti)| {
+                        let td = f64::from(ti);
+                        -(td * pi.ln() + (1.0 - td) * (1.0 - pi).ln())
+                    })
+                    .sum();
+                Ok(s / 6.0)
+            },
+            1e-4,
+            1e-4,
+            "bce_loss",
+        );
+    }
+
+    // bce_with_logits
+    {
+        let mut tape = Tape::new(be.clone());
+        let vx = tape.leaf(logits.clone()).unwrap();
+        let vt = tape.frozen_leaf(target.clone()).unwrap();
+        let out = tape
+            .checkpoint(|t| Ok(vec![t.bce_with_logits(vx, vt)?]))
+            .unwrap();
+        tape.backward(out[0]).unwrap();
+        check_grad_f64(
+            &grad(&tape, vx).to_f32_vec().unwrap(),
+            &lv,
+            |p| {
+                let s: f64 = p
+                    .iter()
+                    .zip(&tv)
+                    .map(|(&xi, &ti)| xi.max(0.0) - xi * f64::from(ti) + (-xi.abs()).exp().ln_1p())
+                    .sum();
+                Ok(s / 6.0)
+            },
+            1e-4,
+            1e-4,
+            "bce_with_logits",
+        );
+    }
+
+    // kl_div
+    {
+        let mut tape = Tape::new(be.clone());
+        let vx = tape.leaf(logits.clone()).unwrap();
+        let vt = tape.frozen_leaf(target.clone()).unwrap();
+        let out = tape.checkpoint(|t| Ok(vec![t.kl_div(vx, vt)?])).unwrap();
+        tape.backward(out[0]).unwrap();
+        check_grad_f64(
+            &grad(&tape, vx).to_f32_vec().unwrap(),
+            &lv,
+            |p| {
+                let s: f64 = p
+                    .iter()
+                    .zip(&tv)
+                    .map(|(&lp, &q)| {
+                        let qd = f64::from(q);
+                        if qd == 0.0 {
+                            0.0
+                        } else {
+                            qd * (qd.ln() - lp)
+                        }
+                    })
+                    .sum();
+                Ok(s / 6.0)
+            },
+            1e-4,
+            1e-4,
+            "kl_div",
+        );
+    }
+
+    // nll_loss (composed with log_softmax)
+    {
+        let targets = Tensor::from_u32(&[2, 0], &[2], be.budget()).unwrap();
+        let mut tape = Tape::new(be.clone());
+        let vx = tape.leaf(logits.clone()).unwrap();
+        let out = tape
+            .checkpoint(|t| {
+                let lsm = t.log_softmax(vx)?;
+                Ok(vec![t.nll_loss(lsm, targets.clone(), None)?])
+            })
+            .unwrap();
+        tape.backward(out[0]).unwrap();
+        check_grad_f64(
+            &grad(&tape, vx).to_f32_vec().unwrap(),
+            &lv,
+            |p| {
+                let mut total = 0.0;
+                for (r, &cls) in [2usize, 0usize].iter().enumerate() {
+                    let row = &p[r * 3..(r + 1) * 3];
+                    let m = row[0].max(row[1]).max(row[2]);
+                    let lse = m + row.iter().map(|&v| (v - m).exp()).sum::<f64>().ln();
+                    total += -(row[cls] - lse);
+                }
+                Ok(total / 2.0)
+            },
+            1e-4,
+            1e-4,
+            "log_softmax+nll_loss",
+        );
+    }
+}

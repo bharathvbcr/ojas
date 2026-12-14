@@ -275,6 +275,32 @@ fn invoke_op<B: Backend + ?Sized>(
         "l1_loss_backward" => b.l1_loss_backward(dev_t, dev_t).map(|_| ()),
         "huber_loss_forward" => b.huber_loss_forward(dev_t, dev_t, 1.0).map(|_| ()),
         "huber_loss_backward" => b.huber_loss_backward(dev_t, dev_t, 1.0).map(|_| ()),
+        "broadcast_sub_forward" => b.broadcast_sub_forward(dev_t, dev_t).map(|_| ()),
+        "broadcast_sub_backward" => b.broadcast_sub_backward(dev_t, dev_t, dev_t).map(|_| ()),
+        "broadcast_div_forward" => b.broadcast_div_forward(dev_t, dev_t).map(|_| ()),
+        "broadcast_div_backward" => b.broadcast_div_backward(dev_t, dev_t, dev_t).map(|_| ()),
+        "abs_forward" => b.abs_forward(dev_t).map(|_| ()),
+        "abs_backward" => b.abs_backward(dev_t, dev_t).map(|_| ()),
+        "neg_forward" => b.neg_forward(dev_t).map(|_| ()),
+        "neg_backward" => b.neg_backward(dev_t).map(|_| ()),
+        "clamp_forward" => b.clamp_forward(dev_t, -1.0, 1.0).map(|_| ()),
+        "clamp_backward" => b.clamp_backward(dev_t, dev_t, -1.0, 1.0).map(|_| ()),
+        "reduce_max" => b.reduce_max(dev_t, 0).map(|_| ()),
+        "reduce_max_backward" => b.reduce_max_backward(dev_t, dev_t, 0).map(|_| ()),
+        "reduce_min" => b.reduce_min(dev_t, 0).map(|_| ()),
+        "reduce_min_backward" => b.reduce_min_backward(dev_t, dev_t, 0).map(|_| ()),
+        "log_softmax_forward" => b.log_softmax_forward(dev_t).map(|_| ()),
+        "log_softmax_backward" => b.log_softmax_backward(dev_t, dev_t).map(|_| ()),
+        "matmul_forward" => b.matmul_forward(dev_t, dev_t).map(|_| ()),
+        "matmul_backward" => b.matmul_backward(dev_t, dev_t, dev_t).map(|_| ()),
+        "bce_loss_forward" => b.bce_loss_forward(dev_t, dev_t).map(|_| ()),
+        "bce_loss_backward" => b.bce_loss_backward(dev_t, dev_t).map(|_| ()),
+        "bce_with_logits_forward" => b.bce_with_logits_forward(dev_t, dev_t).map(|_| ()),
+        "bce_with_logits_backward" => b.bce_with_logits_backward(dev_t, dev_t).map(|_| ()),
+        "kl_div_forward" => b.kl_div_forward(dev_t, dev_t).map(|_| ()),
+        "kl_div_backward" => b.kl_div_backward(dev_t, dev_t).map(|_| ()),
+        "nll_loss_forward" => b.nll_loss_forward(dev_t, dev_t, None).map(|_| ()),
+        "nll_loss_backward" => b.nll_loss_backward(dev_t, dev_t, None).map(|_| ()),
         "reduce_sum" => b.reduce_sum(dev_t, 0).map(|_| ()),
         "reduce_sum_backward" => b.reduce_sum_backward(dev_t, &[1], 0).map(|_| ()),
         "reduce_mean" => b.reduce_mean(dev_t, 0).map(|_| ()),
@@ -500,27 +526,32 @@ fn cpu_capabilities_conform_in_fast_and_exact() {
 /// Every trait `op` method [`MetalBackend`] leaves at a refusing trait
 /// default, in trait order.
 const METAL_REFUSED_OPS: &[&str] = &[
-    "group_norm_backward",
-    "sub_forward",
-    "sub_backward",
-    "div_forward",
-    "div_backward",
-    "pow_forward",
-    "pow_backward",
-    "sqrt_forward",
-    "sqrt_backward",
-    "exp_forward",
-    "exp_backward",
-    "log_forward",
-    "log_backward",
-    "dropout_forward",
-    "dropout_backward",
-    "mse_loss_forward",
-    "mse_loss_backward",
-    "l1_loss_forward",
-    "l1_loss_backward",
-    "huber_loss_forward",
-    "huber_loss_backward",
+    "broadcast_sub_forward",
+    "broadcast_sub_backward",
+    "broadcast_div_forward",
+    "broadcast_div_backward",
+    "abs_forward",
+    "abs_backward",
+    "neg_forward",
+    "neg_backward",
+    "clamp_forward",
+    "clamp_backward",
+    "reduce_max",
+    "reduce_max_backward",
+    "reduce_min",
+    "reduce_min_backward",
+    "log_softmax_forward",
+    "log_softmax_backward",
+    "matmul_forward",
+    "matmul_backward",
+    "bce_loss_forward",
+    "bce_loss_backward",
+    "bce_with_logits_forward",
+    "bce_with_logits_backward",
+    "kl_div_forward",
+    "kl_div_backward",
+    "nll_loss_forward",
+    "nll_loss_backward",
 ];
 
 #[test]
@@ -579,18 +610,11 @@ fn metal_capabilities_reflect_partial_exact_contract() {
     assert!(!exact_tops.supports_exact("conv2d_forward"));
 
     // Preflight helper check.
-    let required = [
-        "linear_forward",
-        "chunked_gdn_forward",
-        "group_norm_backward",
-    ];
-    assert_eq!(
-        exact_im2col.unsupported_ops(&required),
-        vec!["group_norm_backward"]
-    );
+    let required = ["linear_forward", "chunked_gdn_forward", "abs_forward"];
+    assert_eq!(exact_im2col.unsupported_ops(&required), vec!["abs_forward"]);
     assert_eq!(
         exact_im2col.non_exact_ops(&required),
-        vec!["chunked_gdn_forward", "group_norm_backward"]
+        vec!["chunked_gdn_forward", "abs_forward"]
     );
 }
 

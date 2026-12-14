@@ -24,15 +24,15 @@ use std::time::Duration;
 use ojas_io::json::JsonValue;
 use ojas_io::sha256::sha256_hex;
 use ojas_train::lappi::mock::ToyProvider;
-use ojas_train::lappi::pyjson::{CANONICAL, dumps};
+use ojas_train::lappi::pyjson::{dumps, CANONICAL};
 use ojas_train::lappi::recipe::OptimizerRecipe;
 use ojas_train::lappi::run_control::{ConsumedPrefix, MonotonicClock, WallClockCap};
 use ojas_train::lappi::schedule::LrSchedule;
 use ojas_train::lappi::step::ParamSpec;
 use ojas_train::lappi::trainer::{
-    BatchCounts, CheckpointPolicy, ConsumedBatch, EpochLink, EpochSource, Hooks, HostParams,
-    MAX_TRAINER_JSON_BYTES, MicroBatchPlan, MicroLoss, Objective, ResumeState, SequenceWork,
-    TrainConfig, TrainError, train, train_epochs,
+    train, train_epochs, BatchCounts, CheckpointPolicy, ConsumedBatch, EpochLink, EpochSource,
+    Hooks, HostParams, MicroBatchPlan, MicroLoss, Objective, ResumeState, SequenceWork,
+    TrainConfig, TrainError, MAX_TRAINER_JSON_BYTES,
 };
 
 // ---------------------------------------------------------------- the run that writes a checkpoint
