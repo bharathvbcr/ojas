@@ -340,15 +340,15 @@ fn open_on(
         DeviceKind::Metal => crate::owner::open_metal(budget, check).map(Opened::Metal),
         #[cfg(not(target_os = "macos"))]
         DeviceKind::Metal => {
-            crate::owner::open_metal(check).and(Err("metal: Metal requires macOS".to_string()))
+            crate::owner::open_metal(check).and_then(|()| Err(crate::metal_requires_macos()))
         }
         DeviceKind::Wgpu => {
             crate::owner::open_wgpu(budget, check).map(|w| Opened::Wgpu(Arc::new(w)))
         }
         DeviceKind::External(code) => {
             check()?;
-            let provider = crate::external::external_provider(code)
-                .ok_or_else(|| crate::load::CUDA_REFUSED.to_string())?;
+            let provider =
+                crate::external::external_provider(code).ok_or_else(crate::cuda_refused)?;
             let backend = crate::owner::open_external(Arc::clone(&provider), budget, check)?;
             Ok(Opened::External { backend, provider })
         }

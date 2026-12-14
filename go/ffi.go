@@ -680,10 +680,102 @@ func inBandSentinel(msg string) error {
 	return nil
 }
 
-// engineMessage is the engine's own text: a gusset.Error's Msg, which is the
+const refusalHeaderPrefix = "ojas:REFUSAL["
+
+func validRefusalClass(v string) bool {
+	switch v {
+	case RefusalClassDeviceUnavailable, RefusalClassUnsupported:
+		return true
+	default:
+		return false
+	}
+}
+
+func validRefusalDevice(v string) bool {
+	switch v {
+	case RefusalDeviceMetal, RefusalDeviceWgpu, RefusalDeviceCUDA, RefusalDeviceCPU:
+		return true
+	default:
+		return false
+	}
+}
+
+func validRefusalReason(v string) bool {
+	switch v {
+	case RefusalReasonNotCompiled,
+		RefusalReasonNoDevice,
+		RefusalReasonUnsupportedDevice,
+		RefusalReasonUnsupportedOp,
+		RefusalReasonUnsupportedHeadDim,
+		RefusalReasonUnsupportedNumerics:
+		return true
+	default:
+		return false
+	}
+}
+
+// parseRefusalHeader parses a leading structured refusal header emitted by
+// ojas-capi: `ojas:REFUSAL[class=...,device=...,reason=...]: <detail>`.
+//
+// The header must begin at byte 0 and every field key and value must match
+// the strict allowlist; mid-message tokens or malformed headers return false
+// so user-controlled paths or strings cannot spoof a RefusalError.
+func parseRefusalHeader(msg string) (class, device, reason, detail string, ok bool) {
+	if !strings.HasPrefix(msg, refusalHeaderPrefix) {
+		return "", "", "", "", false
+	}
+	rest := msg[len(refusalHeaderPrefix):]
+	end := strings.Index(rest, "]: ")
+	if end <= 0 {
+		return "", "", "", "", false
+	}
+	meta := rest[:end]
+	detail = rest[end+len("]: "):]
+
+	var hasClass, hasDevice, hasReason bool
+	for _, part := range strings.Split(meta, ",") {
+		key, val, found := strings.Cut(part, "=")
+		if !found || key == "" || val == "" {
+			return "", "", "", "", false
+		}
+		switch key {
+		case "class":
+			if hasClass || !validRefusalClass(val) {
+				return "", "", "", "", false
+			}
+			class = val
+			hasClass = true
+		case "device":
+			if hasDevice || !validRefusalDevice(val) {
+				return "", "", "", "", false
+			}
+			device = val
+			hasDevice = true
+		case "reason":
+			if hasReason || !validRefusalReason(val) {
+				return "", "", "", "", false
+			}
+			reason = val
+			hasReason = true
+		default:
+			return "", "", "", "", false
+		}
+	}
+	if !hasClass || !hasReason {
+		return "", "", "", "", false
+	}
+	return class, device, reason, detail, true
+}
+
+// engineMessage is the engine's own text: for a structured *RefusalError it
+// returns the stripped Detail; otherwise a gusset.Error's Msg, which is the
 // string the Rust handler returned, or the text of an error made from
 // ojas_take_last_error. gusset's Error() adds a "gusset error [n]:" head.
 func engineMessage(err error) string {
+	var re *RefusalError
+	if errors.As(err, &re) {
+		return re.Detail
+	}
 	var ge *gusset.Error
 	if errors.As(err, &ge) {
 		return ge.Msg
@@ -691,16 +783,27 @@ func engineMessage(err error) string {
 	return err.Error()
 }
 
-// annotateEngineError maps an in-band ojas:E_* prefix onto a sentinel.
-// The original error stays in the chain, so its text and errors.Is targets
-// are still visible. A message with no prefix is returned unchanged.
+// annotateEngineError maps a leading in-band ojas:E_* prefix onto a sentinel
+// or a leading ojas:REFUSAL[...]: header onto a *RefusalError. The original
+// error stays in the chain, so its text and errors.Is / errors.As targets
+// are still visible. A message with no valid leading header is returned
+// unchanged.
 func annotateEngineError(err error) error {
 	if err == nil {
 		return nil
 	}
-	sentinel := inBandSentinel(engineMessage(err))
-	if sentinel == nil {
-		return err
+	msg := engineMessage(err)
+	if sentinel := inBandSentinel(msg); sentinel != nil {
+		return fmt.Errorf("%w: %w", sentinel, err)
 	}
-	return fmt.Errorf("%w: %w", sentinel, err)
+	if class, device, reason, detail, ok := parseRefusalHeader(msg); ok {
+		return &RefusalError{
+			Class:  class,
+			Device: device,
+			Reason: reason,
+			Detail: detail,
+			Err:    err,
+		}
+	}
+	return err
 }

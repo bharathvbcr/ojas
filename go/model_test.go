@@ -105,7 +105,9 @@ func TestTrainSaveResumeGenerateRoundTripWgpu(t *testing.T) {
 	harness(t)
 	probe, err := LoadModel(context.Background(), "model.safetensors", LoadOptions{Device: DeviceWgpu})
 	if err != nil {
-		if !strings.HasPrefix(engineMessage(err), "wgpu:") {
+		var refusal *RefusalError
+		if !errors.Is(err, ErrDeviceUnavailable) || !errors.As(err, &refusal) ||
+			refusal.Device != RefusalDeviceWgpu || refusal.Reason != RefusalReasonNoDevice {
 			t.Fatal(err)
 		}
 		t.Skipf("no wgpu adapter: %v", err)
@@ -133,10 +135,193 @@ func TestDeviceCUDAIsRefusedUntilItsProviderLands(t *testing.T) {
 			_ = Free(ctx, id)
 			t.Fatalf("%s on CUDA succeeded", name)
 		}
-		msg := engineMessage(err)
-		if !strings.HasPrefix(msg, "load: device 5 (CUDA) is refused") || !strings.Contains(msg, "does not link the separate CUDA extension") {
-			t.Fatalf("%s on CUDA: %v", name, err)
+		var refusal *RefusalError
+		if !errors.Is(err, ErrDeviceUnavailable) || errors.Is(err, ErrUnsupported) || !errors.As(err, &refusal) {
+			t.Fatalf("%s on CUDA: expected RefusalError/ErrDeviceUnavailable, got %v", name, err)
 		}
+		if refusal.Class != RefusalClassDeviceUnavailable ||
+			refusal.Device != RefusalDeviceCUDA ||
+			refusal.Reason != RefusalReasonNotCompiled {
+			t.Fatalf("%s on CUDA: unexpected metadata %+v", name, refusal)
+		}
+		if !strings.HasPrefix(refusal.Detail, "load: device 5 (CUDA) is refused") ||
+			!strings.Contains(refusal.Detail, "does not link the separate CUDA extension") {
+			t.Fatalf("%s on CUDA: unexpected detail %q", name, refusal.Detail)
+		}
+		if strings.Contains(err.Error(), "ojas:REFUSAL[") {
+			t.Fatalf("%s on CUDA: wire header leaked into Error(): %v", name, err)
+		}
+		var ge *gusset.Error
+		if !errors.As(err, &ge) {
+			t.Fatalf("%s on CUDA: original gusset.Error lost from unwrap chain: %v", name, err)
+		}
+	}
+}
+
+func TestStructuredRefusalHeaderParsingAndSpoofingProtection(t *testing.T) {
+	validCases := []struct {
+		msg        string
+		wantClass  string
+		wantDevice string
+		wantReason string
+		wantDetail string
+		wantTarget error
+	}{
+		{
+			msg:        "ojas:REFUSAL[class=device_unavailable,device=metal,reason=not_compiled]: metal: Metal requires macOS",
+			wantClass:  RefusalClassDeviceUnavailable,
+			wantDevice: RefusalDeviceMetal,
+			wantReason: RefusalReasonNotCompiled,
+			wantDetail: "metal: Metal requires macOS",
+			wantTarget: ErrDeviceUnavailable,
+		},
+		{
+			msg:        "ojas:REFUSAL[class=device_unavailable,device=wgpu,reason=no_device]: wgpu: no Vulkan device: none",
+			wantClass:  RefusalClassDeviceUnavailable,
+			wantDevice: RefusalDeviceWgpu,
+			wantReason: RefusalReasonNoDevice,
+			wantDetail: "wgpu: no Vulkan device: none",
+			wantTarget: ErrDeviceUnavailable,
+		},
+		{
+			msg:        "ojas:REFUSAL[class=device_unavailable,device=cuda,reason=unsupported_device]: cuda: compute capability too old",
+			wantClass:  RefusalClassDeviceUnavailable,
+			wantDevice: RefusalDeviceCUDA,
+			wantReason: RefusalReasonUnsupportedDevice,
+			wantDetail: "cuda: compute capability too old",
+			wantTarget: ErrDeviceUnavailable,
+		},
+		{
+			msg:        "ojas:REFUSAL[class=unsupported,reason=unsupported_op]: train_step: unsupported: no trainer",
+			wantClass:  RefusalClassUnsupported,
+			wantDevice: "",
+			wantReason: RefusalReasonUnsupportedOp,
+			wantDetail: "train_step: unsupported: no trainer",
+			wantTarget: ErrUnsupported,
+		},
+		{
+			msg:        "ojas:REFUSAL[class=unsupported,device=metal,reason=unsupported_head_dim]: load: head_dim 96 > 64",
+			wantClass:  RefusalClassUnsupported,
+			wantDevice: RefusalDeviceMetal,
+			wantReason: RefusalReasonUnsupportedHeadDim,
+			wantDetail: "load: head_dim 96 > 64",
+			wantTarget: ErrUnsupported,
+		},
+		{
+			msg:        "ojas:REFUSAL[class=unsupported,device=wgpu,reason=unsupported_numerics]: load: numerics is fixed by the Metal and wgpu backends",
+			wantClass:  RefusalClassUnsupported,
+			wantDevice: RefusalDeviceWgpu,
+			wantReason: RefusalReasonUnsupportedNumerics,
+			wantDetail: "load: numerics is fixed by the Metal and wgpu backends",
+			wantTarget: ErrUnsupported,
+		},
+	}
+
+	for _, tc := range validCases {
+		raw := &gusset.Error{Code: 1, Msg: tc.msg}
+		err := annotateEngineError(raw)
+		var refusal *RefusalError
+		if !errors.As(err, &refusal) {
+			t.Fatalf("%q: expected *RefusalError, got %T (%v)", tc.msg, err, err)
+		}
+		if refusal.Class != tc.wantClass || refusal.Device != tc.wantDevice ||
+			refusal.Reason != tc.wantReason || refusal.Detail != tc.wantDetail {
+			t.Fatalf("%q: got %+v", tc.msg, refusal)
+		}
+		if err.Error() != tc.wantDetail {
+			t.Fatalf("%q: Error() = %q, want %q", tc.msg, err.Error(), tc.wantDetail)
+		}
+		if !errors.Is(err, tc.wantTarget) {
+			t.Fatalf("%q: errors.Is(%v) = false", tc.msg, tc.wantTarget)
+		}
+		otherTarget := ErrUnsupported
+		if tc.wantTarget == ErrUnsupported {
+			otherTarget = ErrDeviceUnavailable
+		}
+		if errors.Is(err, otherTarget) {
+			t.Fatalf("%q: unexpectedly matched %v", tc.msg, otherTarget)
+		}
+		for _, s := range kindSentinels() {
+			if errors.Is(err, s) {
+				t.Fatalf("%q: unexpectedly matched kind sentinel %v", tc.msg, s)
+			}
+		}
+		var ge *gusset.Error
+		if !errors.As(err, &ge) || ge != raw {
+			t.Fatalf("%q: gusset.Error not preserved in unwrap chain", tc.msg)
+		}
+	}
+
+	invalidMsgs := []string{
+		"missing file: /tmp/ojas:REFUSAL[class=device_unavailable,device=cuda,reason=not_compiled]: spoofed",
+		" ojas:REFUSAL[class=device_unavailable,device=cuda,reason=not_compiled]: leading space",
+		"ojas:REFUSAL[class=bogus,device=cuda,reason=not_compiled]: unknown class",
+		"ojas:REFUSAL[class=device_unavailable,device=tpu,reason=not_compiled]: unknown device",
+		"ojas:REFUSAL[class=device_unavailable,device=cuda,reason=bogus]: unknown reason",
+		"ojas:REFUSAL[class=device_unavailable,device=cuda]: missing reason",
+		"ojas:REFUSAL[device=cuda,reason=not_compiled]: missing class",
+		"ojas:REFUSAL[class=device_unavailable,class=unsupported,reason=not_compiled]: duplicate key",
+		"ojas:REFUSAL[class=device_unavailable,reason=not_compiled,extra=1]: unknown key",
+		"ojas:REFUSAL[class=device_unavailable,reason=not_compiled]:missing space",
+		"ojas:REFUSAL[]: empty",
+	}
+	for _, msg := range invalidMsgs {
+		raw := &gusset.Error{Code: 1, Msg: msg}
+		err := annotateEngineError(raw)
+		var refusal *RefusalError
+		if errors.As(err, &refusal) {
+			t.Fatalf("%q: malformed/mid-message header produced RefusalError: %+v", msg, refusal)
+		}
+		if errors.Is(err, ErrDeviceUnavailable) || errors.Is(err, ErrUnsupported) {
+			t.Fatalf("%q: malformed/mid-message header matched refusal sentinel: %v", msg, err)
+		}
+		if err != raw {
+			t.Fatalf("%q: expected raw error unchanged, got %v", msg, err)
+		}
+	}
+}
+
+func TestStructuredRefusalIntegrationUnsupportedAndNonRefusals(t *testing.T) {
+	harness(t)
+	ctx := context.Background()
+
+	// 1. GPU numerics refusal -> ErrUnsupported with Reason=unsupported_numerics.
+	_, err := LoadModel(ctx, "model.safetensors", LoadOptions{
+		Device:   DeviceWgpu,
+		Numerics: NumericsExact,
+	})
+	var refusal *RefusalError
+	if !errors.Is(err, ErrUnsupported) || errors.Is(err, ErrDeviceUnavailable) || !errors.As(err, &refusal) {
+		t.Fatalf("GPU numerics refusal: expected ErrUnsupported/RefusalError, got %v", err)
+	}
+	if refusal.Device != RefusalDeviceWgpu || refusal.Reason != RefusalReasonUnsupportedNumerics {
+		t.Fatalf("GPU numerics refusal metadata: %+v", refusal)
+	}
+	if strings.Contains(err.Error(), "ojas:REFUSAL[") {
+		t.Fatalf("GPU numerics refusal leaked wire header: %v", err)
+	}
+
+	// 2. Unsupported capability op (TrainStep without OpenTrainer) -> ErrUnsupported with Reason=unsupported_op.
+	id, err := LoadModel(ctx, "model.safetensors", LoadOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer Free(ctx, id)
+	_, err = TrainStep(ctx, id)
+	refusal = nil
+	if !errors.Is(err, ErrUnsupported) || !errors.As(err, &refusal) || refusal.Reason != RefusalReasonUnsupportedOp {
+		t.Fatalf("TrainStep without trainer: expected unsupported_op RefusalError, got %v", err)
+	}
+
+	// 3. Non-refusal errors (missing file, unknown model id) must NOT produce RefusalError.
+	_, err = LoadModel(ctx, "does-not-exist.safetensors", LoadOptions{})
+	refusal = nil
+	if err == nil || errors.As(err, &refusal) || errors.Is(err, ErrDeviceUnavailable) || errors.Is(err, ErrUnsupported) {
+		t.Fatalf("missing file should not be a RefusalError: %v", err)
+	}
+	if err := Free(ctx, 999999); err == nil || errors.As(err, &refusal) ||
+		errors.Is(err, ErrDeviceUnavailable) || errors.Is(err, ErrUnsupported) {
+		t.Fatalf("unknown model id should not be a RefusalError: %v", err)
 	}
 }
 
