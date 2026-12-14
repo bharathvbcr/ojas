@@ -209,6 +209,7 @@ pub struct ParamStore {
 }
 
 impl ParamStore {
+    /// Creates a new instance.
     pub fn new() -> Self {
         Self::default()
     }

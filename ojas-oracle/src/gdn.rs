@@ -34,18 +34,25 @@ pub const GOLDEN_SEQ: [usize; 5] = [1, 63, 64, 65, 130];
 /// `B`, `T`, `H`, `Dk`, `Dv`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shape {
+    /// B (`b`).
     pub b: usize,
+    /// T (`t`).
     pub t: usize,
+    /// H (`h`).
     pub h: usize,
+    /// Dk (`dk`).
     pub dk: usize,
+    /// Dv (`dv`).
     pub dv: usize,
 }
 
 impl Shape {
+    /// Executes or returns rows.
     pub fn rows(&self) -> usize {
         self.b * self.t * self.h
     }
 
+    /// Executes or returns state len.
     pub fn state_len(&self) -> usize {
         self.b * self.h * self.dk * self.dv
     }
@@ -55,12 +62,19 @@ impl Shape {
 /// `v` `[B, T, H, Dv]`, `g`, `beta` `[B, T, H]`, `s0` `[B, H, Dk, Dv]`.
 #[derive(Clone, Copy, Debug)]
 pub struct Inputs<'a> {
+    /// S (`s`).
     pub s: Shape,
+    /// Q (`q`).
     pub q: &'a [f64],
+    /// K (`k`).
     pub k: &'a [f64],
+    /// V (`v`).
     pub v: &'a [f64],
+    /// G (`g`).
     pub g: &'a [f64],
+    /// Beta (`beta`).
     pub beta: &'a [f64],
+    /// S0 (`s0`).
     pub s0: Option<&'a [f64]>,
 }
 
@@ -112,7 +126,9 @@ impl Inputs<'_> {
 /// `o` `[B, T, H, Dv]` and the final state `[B, H, Dk, Dv]`.
 #[derive(Clone, Debug)]
 pub struct Forward {
+    /// O (`o`).
     pub o: Vec<f64>,
+    /// Fin (`fin`).
     pub fin: Vec<f64>,
 }
 
@@ -307,26 +323,44 @@ pub fn read_npy_f64(path: &Path) -> Result<(Vec<usize>, Vec<f64>), OjasError> {
 /// One published golden case: every operand, output and gradient.
 #[derive(Clone, Debug)]
 pub struct Golden {
+    /// S (`s`).
     pub s: Shape,
+    /// Q (`q`).
     pub q: Vec<f64>,
+    /// K (`k`).
     pub k: Vec<f64>,
+    /// V (`v`).
     pub v: Vec<f64>,
+    /// G (`g`).
     pub g: Vec<f64>,
+    /// Beta (`beta`).
     pub beta: Vec<f64>,
+    /// S0 (`s0`).
     pub s0: Vec<f64>,
+    /// D o (`d_o`).
     pub d_o: Vec<f64>,
+    /// Dfin (`dfin`).
     pub dfin: Vec<f64>,
+    /// O (`o`).
     pub o: Vec<f64>,
+    /// Fin (`fin`).
     pub fin: Vec<f64>,
+    /// Dq (`dq`).
     pub dq: Vec<f64>,
+    /// Dk (`dk`).
     pub dk: Vec<f64>,
+    /// Dv (`dv`).
     pub dv: Vec<f64>,
+    /// Dg (`dg`).
     pub dg: Vec<f64>,
+    /// Dbeta (`dbeta`).
     pub dbeta: Vec<f64>,
+    /// Ds0 (`ds0`).
     pub ds0: Vec<f64>,
 }
 
 impl Golden {
+    /// Executes or returns inputs.
     pub fn inputs(&self) -> Inputs<'_> {
         Inputs {
             s: self.s,

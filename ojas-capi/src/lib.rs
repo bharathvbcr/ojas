@@ -11,6 +11,7 @@
 //! calls [`ojas_infer::argmax_token`] on the host for every device.
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 mod engine;
 mod external;
@@ -413,6 +414,7 @@ pub(crate) fn device_error_on(
     }
 }
 
+/// Constant `SESSION_CAP`.
 pub const SESSION_CAP: usize = session::SESSION_CAP;
 
 /// Process-wide GPU device memory telemetry aggregated across active GPU

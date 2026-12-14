@@ -661,6 +661,7 @@ impl MetalBackend {
         }
     }
 
+    /// Executes or returns device name.
     pub fn device_name(&self) -> &str {
         self.link.device_name()
     }

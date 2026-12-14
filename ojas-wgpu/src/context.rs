@@ -465,19 +465,33 @@ pub(crate) struct Pipe {
 /// place.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CacheStats {
+    /// Compiles (`compiles`).
     pub compiles: u64,
+    /// Pool hits (`pool_hits`).
     pub pool_hits: u64,
+    /// Alloc retries (`alloc_retries`).
     pub alloc_retries: u64,
+    /// Submits (`submits`).
     pub submits: u64,
+    /// Dispatches (`dispatches`).
     pub dispatches: u64,
+    /// Uploads (`uploads`).
     pub uploads: u64,
+    /// Upload bytes (`upload_bytes`).
     pub upload_bytes: u64,
+    /// Reads (`reads`).
     pub reads: u64,
+    /// Read bytes (`read_bytes`).
     pub read_bytes: u64,
+    /// Scope pops (`scope_pops`).
     pub scope_pops: u64,
+    /// Bind groups (`bind_groups`).
     pub bind_groups: u64,
+    /// Bind hits (`bind_hits`).
     pub bind_hits: u64,
+    /// Staging creates (`staging_creates`).
     pub staging_creates: u64,
+    /// Offset copies (`offset_copies`).
     pub offset_copies: u64,
 }
 
@@ -1438,22 +1452,27 @@ impl WgpuContext {
         Ok(Self { inner })
     }
 
+    /// Executes or returns adapter name.
     pub fn adapter_name(&self) -> &str {
         &self.inner.adapter_name
     }
 
+    /// Executes or returns hal.
     pub fn hal(&self) -> &str {
         &self.inner.hal
     }
 
+    /// Executes or returns vendor.
     pub fn vendor(&self) -> &str {
         &self.inner.vendor
     }
 
+    /// Executes or returns device.
     pub fn device(&self) -> &wgpu::Device {
         &self.inner.device
     }
 
+    /// Executes or returns queue.
     pub fn queue(&self) -> &wgpu::Queue {
         self.inner.queue()
     }
@@ -1467,6 +1486,7 @@ impl WgpuContext {
         self.inner.drop_wait_ms.store(ms, Ordering::Relaxed);
     }
 
+    /// Executes or returns limits.
     pub fn limits(&self) -> &wgpu::Limits {
         &self.inner.limits
     }
@@ -1477,6 +1497,7 @@ impl WgpuContext {
         self.inner.coop_matrix_f32_8x8
     }
 
+    /// Executes or returns stats.
     pub fn stats(&self) -> CacheStats {
         let c = &self.inner.counters;
         let get = |a: &AtomicU64| a.load(Ordering::Relaxed);

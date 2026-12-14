@@ -17,6 +17,7 @@ use crate::names::TensorSpec;
 /// prefix (`layers.3.linear_attn.dt_bias`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Select {
+    /// Every parameter.
     All,
     /// `embed_tokens.weight` (the tied embedding and LM head).
     Embedding,
@@ -35,12 +36,16 @@ pub enum Select {
     Contains(String),
     /// Exactly this name.
     Name(String),
+    /// Any of these selectors matches.
     AnyOf(Vec<Select>),
+    /// All of these selectors match.
     AllOf(Vec<Select>),
+    /// The inner selector does not match.
     Not(Box<Select>),
 }
 
 impl Select {
+    /// `true` if this selector takes tensor `t`.
     pub fn matches(&self, t: &TensorSpec) -> bool {
         let name = t.name.as_str();
         match self {
@@ -63,8 +68,11 @@ impl Select {
 /// Parameters `select` takes learn at `lr * lr_scale`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LrRule {
+    /// Name of the rule, reported in group summaries.
     pub label: String,
+    /// Parameters the rule takes.
     pub select: Select,
+    /// Multiplier on the base learning rate.
     pub lr_scale: f64,
 }
 
@@ -72,14 +80,20 @@ pub struct LrRule {
 /// f32 because tessl's AdamW takes its per-entry decays as f32.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WdRule {
+    /// Name of the rule, reported in group summaries.
     pub label: String,
+    /// Parameters the rule takes.
     pub select: Select,
+    /// Decoupled weight decay for those parameters.
     pub weight_decay: f32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
+/// Learning-rate and weight-decay rules; each parameter must match exactly one rule of each kind.
 pub struct GroupSpec {
+    /// Learning-rate rules.
     pub lr: Vec<LrRule>,
+    /// Weight-decay rules.
     pub weight_decay: Vec<WdRule>,
 }
 
@@ -87,11 +101,17 @@ pub struct GroupSpec {
 /// learning-rate rule and a weight-decay rule. For a ledger row.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GroupSummary {
+    /// Label of the learning-rate rule.
     pub lr_label: String,
+    /// Label of the weight-decay rule.
     pub wd_label: String,
+    /// Learning-rate multiplier of the cell.
     pub lr_scale: f64,
+    /// Weight decay of the cell.
     pub weight_decay: f32,
+    /// Number of tensors in the cell.
     pub tensors: usize,
+    /// Total elements across those tensors.
     pub elements: u64,
 }
 
@@ -254,18 +274,22 @@ impl OptimizerPlan {
         })
     }
 
+    /// Parameter names, in table order.
     pub fn names(&self) -> &[String] {
         &self.names
     }
 
+    /// Learning-rate multiplier of each parameter, in table order.
     pub fn lr_scale(&self) -> &[f64] {
         &self.lr_scale
     }
 
+    /// Weight decay of each parameter, in table order.
     pub fn weight_decay(&self) -> &[f32] {
         &self.weight_decay
     }
 
+    /// One summary per (learning-rate rule, weight-decay rule) cell.
     pub fn groups(&self) -> &[GroupSummary] {
         &self.groups
     }
