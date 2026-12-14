@@ -59,12 +59,11 @@
 .prose-ojas code { font-family: "Fira Code", ui-monospace, monospace; font-size: .82em; padding: .1em .35em; border-radius: .3rem; background: rgba(255,255,255,.07); color: #fecdd3; overflow-wrap: anywhere; }
 .prose-ojas hr { border: 0; border-top: 1px solid rgba(255,255,255,.1); margin: 2rem 0; }
 .prose-ojas blockquote { margin: 1rem 0; padding: .1rem 1rem; border-left: 3px solid rgba(244,63,94,.5); color: #94a3b8; }
-.prose-ojas .code { position: relative; margin: 1rem 0; border: 1px solid rgba(255,255,255,.1); border-radius: .75rem; background: #0d0d11; }
+.prose-ojas .code { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; margin: 1rem 0; border: 1px solid rgba(255,255,255,.1); border-radius: .75rem; background: #0d0d11; }
 .prose-ojas .code pre, .prose-ojas details pre { margin: 0; padding: 1rem; overflow-x: auto; }
 .prose-ojas pre code { padding: 0; background: none; color: #e2e8f0; font-size: .8rem; line-height: 1.6; overflow-wrap: normal; white-space: pre; }
-.prose-ojas .code-lang { position: absolute; top: .4rem; left: .75rem; font: 500 .6rem "Fira Code", monospace; text-transform: uppercase; color: var(--ojas-text-muted); }
-.prose-ojas .code-lang ~ pre { padding-top: 1.6rem; }
-.prose-ojas .copy { position: absolute; top: .4rem; right: .5rem; font: 500 .65rem "Fira Code", monospace; padding: .15rem .5rem; border: 1px solid var(--control-border); border-radius: .4rem; background: rgba(255,255,255,.08); color: #94a3b8; }
+.prose-ojas .code-lang { grid-column: 1; grid-row: 1; padding: .35rem 0 .35rem .75rem; font: 500 .6rem "Fira Code", monospace; text-transform: uppercase; color: var(--ojas-text-muted); }
+.prose-ojas .copy { grid-column: 2; grid-row: 1; justify-self: end; display: inline-flex; align-items: center; justify-content: center; min-width: 24px; min-height: 24px; margin: .35rem .5rem; font: 500 .65rem "Fira Code", monospace; padding: .25rem .6rem; border: 1px solid var(--control-border); border-radius: .4rem; background: rgba(255,255,255,.08); color: #94a3b8; }
 .prose-ojas .copy:hover { color: #fff; background: rgba(255,255,255,.15); border-color: var(--control-border-hover); }
 .prose-ojas .copy:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 .prose-ojas figure.diagram { margin: 1.25rem 0; border: 1px solid rgba(255,255,255,.1); border-radius: .75rem; background: var(--ojas-diagram-canvas, #0d0d11); overflow-x: auto; }
@@ -73,7 +72,7 @@
 .prose-ojas figure.diagram svg { max-width: none; height: auto; margin: 0 auto; }
 .prose-ojas figure.diagram figcaption { padding: .5rem 1rem; border-top: 1px solid rgba(255,255,255,.06); font-size: .75rem; color: #94a3b8; text-align: center; }
 .prose-ojas .table-wrap { overflow-x: auto; margin: 1rem 0; border: 1px solid rgba(255,255,255,.1); border-radius: .75rem; }
-.prose-ojas .code pre { border-radius: inherit; }
+.prose-ojas .code pre { grid-column: 1 / -1; grid-row: 2; min-width: 0; border-radius: 0 0 .75rem .75rem; border-top: 1px solid rgba(255,255,255,.06); }
 .prose-ojas .table-wrap[tabindex="0"]:focus-visible,
 .prose-ojas .code pre[tabindex="0"]:focus-visible,
 .prose-ojas details pre[tabindex="0"]:focus-visible,
