@@ -29,6 +29,24 @@ use crate::decode::{self, check_token, Forward};
 use crate::gpt::check_params;
 use crate::sample::{leading_candidates, ranked_candidates, GenerateConfig};
 
+/// Zero-fill source for KV cache initialization: writes `0.0f32` directly into
+/// backend storage via [`ojas_core::upload_from`] with no host staging tensor.
+struct ZeroF32;
+
+impl ojas_core::HostSource for ZeroF32 {
+    fn write(&mut self, sink: &mut ojas_core::HostSink<'_>) -> Result<(), OjasError> {
+        let ojas_core::HostSink::F32(s) = sink else {
+            return Err(OjasError::Dtype {
+                op: "DeviceDecoder::new",
+                expected: DType::F32,
+                got: sink.dtype(),
+            });
+        };
+        s.extend(std::iter::repeat_n(0.0f32, s.capacity()));
+        Ok(())
+    }
+}
+
 /// [`DeviceDecoder::forward`]'s fold: the lent logits row copied into a
 /// vector the caller reserved for it, so the fold allocates nothing on the
 /// thread it runs on. A window longer than the reservation is refused rather
@@ -163,17 +181,12 @@ impl<B: Backend> DeviceDecoder<B> {
             [spec.n_layer, spec.n_kv_head, spec.head_dim],
             ring,
             |shape| {
-                let backend = eval.backend();
-                let host = Tensor::zeros(shape, DType::F32, backend.budget())?;
-                let resident = backend.upload(&host)?;
-                drop(host);
+                let (resident, _) =
+                    ojas_core::upload_from(eval.backend(), shape, DType::F32, ZeroF32)?;
                 Ok(resident)
             },
         )?;
-        let rope = {
-            let backend = eval.backend();
-            Rope::new(spec, capacity, backend.budget())?.upload(backend)?
-        };
+        let rope = Rope::new_on(spec, capacity, eval.backend())?;
         Ok(Self {
             eval,
             spec: *spec,

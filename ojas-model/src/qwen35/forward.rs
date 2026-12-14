@@ -21,7 +21,9 @@
 //!
 //! The MLP is SwiGLU `down(silu(gate(h)) * up(h))`.
 
-use ojas_core::{mrope_text_tables, Backend, Budget, CeChunk, MropeSection, OjasError, Tensor};
+use ojas_core::{
+    mrope_text_tables, Backend, Budget, CeChunk, DType, MropeSection, OjasError, Tensor,
+};
 
 use crate::block::ActivationCheckpoint;
 use crate::graph::Graph;
@@ -36,6 +38,57 @@ use crate::qwen35::spec::Qwen35Spec;
 
 /// `[B, T, H, D]` to `[B, H, T, D]`; it is its own inverse.
 const SWAP_TIME_HEADS: [usize; 4] = [0, 2, 1, 3];
+
+/// Partial-RoPE text table written straight into backend storage via
+/// [`ojas_core::upload_from`], bit-identical to [`mrope_text_tables`].
+struct MropeTextSource {
+    len: usize,
+    inv: Vec<f32>,
+    is_sin: bool,
+}
+
+impl ojas_core::HostSource for MropeTextSource {
+    fn write(&mut self, sink: &mut ojas_core::HostSink<'_>) -> Result<(), OjasError> {
+        let ojas_core::HostSink::F32(s) = sink else {
+            return Err(OjasError::Dtype {
+                op: "Qwen35Tables::new_on",
+                expected: DType::F32,
+                got: sink.dtype(),
+            });
+        };
+        for t in 0..self.len {
+            let pos = (t as u32) as f32;
+            for _ in 0..2 {
+                s.extend(self.inv.iter().map(|&f| {
+                    let (sv, cv) = f64::from(pos * f).sin_cos();
+                    if self.is_sin {
+                        sv as f32
+                    } else {
+                        cv as f32
+                    }
+                }));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Fills an `F32` tensor with `1.0f32` directly into backend storage.
+struct OnesF32;
+
+impl ojas_core::HostSource for OnesF32 {
+    fn write(&mut self, sink: &mut ojas_core::HostSink<'_>) -> Result<(), OjasError> {
+        let ojas_core::HostSink::F32(s) = sink else {
+            return Err(OjasError::Dtype {
+                op: "Qwen35Tables::new_on",
+                expected: DType::F32,
+                got: sink.dtype(),
+            });
+        };
+        s.extend(std::iter::repeat_n(1.0f32, s.capacity()));
+        Ok(())
+    }
+}
 
 /// The host constants a forward reads: the partial RoPE tables for
 /// positions `0..len` and the ones the `1 + w` norms add.
@@ -69,13 +122,69 @@ impl Qwen35Tables {
         })
     }
 
+    /// Tables for positions `0..len`, written straight into `backend`'s storage
+    /// via [`ojas_core::upload_from`] with no host staging tensors, bit-identical
+    /// to [`Self::new`].
+    pub fn new_on<B: Backend + ?Sized>(
+        spec: &Qwen35Spec,
+        len: usize,
+        backend: &B,
+    ) -> Result<Self, OjasError> {
+        spec.validate()?;
+        if len == 0 {
+            return Err(OjasError::Shape {
+                op: "mrope_tables",
+                detail: "position streams of lengths [0, 0, 0] must be equal and non-empty".into(),
+            });
+        }
+        u32::try_from(len).map_err(|_| OjasError::OutOfRange {
+            op: "mrope_tables",
+            detail: format!("positions 0 + {len} exceed u32"),
+        })?;
+        let rotary_dim = spec.rotary_dim;
+        let half = rotary_dim / 2;
+        let inv: Vec<f32> = (0..half)
+            .map(|i| 1.0 / (spec.rope_theta as f32).powf((2 * i) as f32 / rotary_dim as f32))
+            .collect();
+        let (cos, _) = ojas_core::upload_from(
+            backend,
+            &[len, rotary_dim],
+            DType::F32,
+            MropeTextSource {
+                len,
+                inv: inv.clone(),
+                is_sin: false,
+            },
+        )?;
+        let (sin, _) = ojas_core::upload_from(
+            backend,
+            &[len, rotary_dim],
+            DType::F32,
+            MropeTextSource {
+                len,
+                inv,
+                is_sin: true,
+            },
+        )?;
+        let (ones_hidden, _) =
+            ojas_core::upload_from(backend, &[spec.hidden], DType::F32, OnesF32)?;
+        let (ones_head, _) =
+            ojas_core::upload_from(backend, &[spec.head_dim], DType::F32, OnesF32)?;
+        Ok(Self {
+            cos,
+            sin,
+            ones_hidden,
+            ones_head,
+        })
+    }
+
     /// The same tables resident on `backend`, uploaded once.
     pub fn upload<B: Backend + ?Sized>(&self, backend: &B) -> Result<Self, OjasError> {
         Ok(Self {
-            cos: backend.upload(&self.cos)?,
-            sin: backend.upload(&self.sin)?,
-            ones_hidden: backend.upload(&self.ones_hidden)?,
-            ones_head: backend.upload(&self.ones_head)?,
+            cos: crate::upload_host_tensor(backend, &self.cos)?,
+            sin: crate::upload_host_tensor(backend, &self.sin)?,
+            ones_hidden: crate::upload_host_tensor(backend, &self.ones_hidden)?,
+            ones_head: crate::upload_host_tensor(backend, &self.ones_head)?,
         })
     }
 
@@ -895,4 +1004,54 @@ fn attention<G: Graph>(
     let y = base_linear(g, &a, &m.wo)?;
     let o_down = site_down(g, os, om, &a)?;
     add_lora(g, lc, os, o_down.as_ref(), 0, y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ojas_cpu::CpuBackend;
+
+    #[test]
+    fn qwen35_tables_new_on_matches_new_bit_for_bit() {
+        let spec = Qwen35Spec {
+            vocab: 32,
+            hidden: 16,
+            intermediate: 32,
+            layers: vec![crate::qwen35::spec::Qwen35Mixer::Attention],
+            q_heads: 2,
+            kv_heads: 1,
+            head_dim: 8,
+            rotary_dim: 4,
+            rope_theta: 10_000.0,
+            gdn_heads: 2,
+            gdn_key_dim: 4,
+            gdn_value_dim: 4,
+            conv_width: 4,
+            eps: 1e-6,
+            max_positions: Some(64),
+            reserved_token_ids: Vec::new(),
+        };
+        let backend = CpuBackend::new(Budget::new(1 << 24));
+        let host = Qwen35Tables::new(&spec, 13, backend.budget()).unwrap();
+        let direct = Qwen35Tables::new_on(&spec, 13, &backend).unwrap();
+        for (a, b) in [
+            (&direct.cos, &host.cos),
+            (&direct.sin, &host.sin),
+            (&direct.ones_hidden, &host.ones_hidden),
+            (&direct.ones_head, &host.ones_head),
+        ] {
+            assert_eq!(
+                a.f32_slice()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                b.f32_slice()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
 }
