@@ -90,7 +90,7 @@
       },
       "wgpu": {
         "crate": "ojas-wgpu",
-        "implemented": 114,
+        "implemented": 116,
         "refusing_defaults": [
           "dequant_affine_bf16",
           "div_backward",
@@ -133,8 +133,6 @@
           "l1_loss_forward",
           "lend_host",
           "linear_accumulate",
-          "linear_backward_input",
-          "linear_backward_weight",
           "linear_q_backward_input",
           "linear_q_forward",
           "log_backward",
