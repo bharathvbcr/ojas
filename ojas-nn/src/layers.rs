@@ -438,16 +438,25 @@ impl Module for GroupNorm {
 /// Evaluation executor accepted by [`Sequential::forward_eval`]: implemented
 /// for both owned [`Eval<B>`] and borrowed [`Eval<&B>`].
 pub trait EvalSequential<B: Backend> {
+    fn place_input(&self, input: &Tensor) -> Result<Tensor, OjasError>;
     fn eval_layer(&mut self, layer: &dyn AnyModule<B>, input: Tensor) -> Result<Tensor, OjasError>;
 }
 
 impl<B: Backend> EvalSequential<B> for Eval<B> {
+    fn place_input(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.place(input)
+    }
+
     fn eval_layer(&mut self, layer: &dyn AnyModule<B>, input: Tensor) -> Result<Tensor, OjasError> {
         layer.forward_eval(self, input)
     }
 }
 
 impl<B: Backend> EvalSequential<B> for Eval<&B> {
+    fn place_input(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.place(input)
+    }
+
     fn eval_layer(&mut self, layer: &dyn AnyModule<B>, input: Tensor) -> Result<Tensor, OjasError> {
         layer.forward_eval_ref(self, input)
     }
@@ -514,6 +523,7 @@ impl<B: Backend> Sequential<B> {
         eval: &mut E,
         mut input: Tensor,
     ) -> Result<Tensor, OjasError> {
+        input = eval.place_input(&input)?;
         for layer in &self.layers {
             input = eval.eval_layer(&**layer, input)?;
         }

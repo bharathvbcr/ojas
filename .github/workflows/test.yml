@@ -15,6 +15,7 @@ name: test
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -103,6 +104,9 @@ jobs:
       - name: clippy
         working-directory: ${{ env.OJAS }}
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: clippy (cblas feature)
+        working-directory: ${{ env.OJAS }}
+        run: cargo clippy -p ojas-simd -p ojas-cpu --features cblas --all-targets -- -D warnings
       - name: doctests
         working-directory: ${{ env.OJAS }}
         run: cargo test --workspace --doc --no-fail-fast
@@ -110,6 +114,10 @@ jobs:
         working-directory: ${{ env.OJAS }}
         run: |
           cargo run --release -p ojas-cpu --example hello_tensor
+          cargo run --release -p ojas-autograd --example landing_quickstart
+          cargo run --release -p ojas-autograd --example handbook_autograd
+          cargo run --release -p ojas-nn --example regression_mlp
+          cargo run --release -p ojas-nn --example image_classifier
           cargo run --release -p ojas-model --example first_training_step
       - name: test (release, serialized)
         working-directory: ${{ env.OJAS }}
