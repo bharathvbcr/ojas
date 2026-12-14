@@ -283,7 +283,20 @@ func baseFiles() map[string]string {
 		"bench/README.md":                               "# bench\n\nNot a workspace member, so it gets no crate page of its own here.\n",
 		"go/README.md":                                  "# go\n\nNot a workspace member either, so no crate page is generated for it.\n",
 		"notes/README.md":                               "# notes\n\nAlso not a workspace member, so it is reached by a GitHub link only.\n",
-		"site/assets/plots/p.svg":                       "<svg/>",
+		"site/assets/ojas.css": `:root {
+  --ojas-accent-fill: #e11d48;
+  --ojas-accent-fill-hover: #be123c;
+  --ojas-accent-ink: #ffffff;
+}
+.skip-link {
+  background-color: var(--ojas-accent-fill);
+  color: var(--ojas-accent-ink);
+}
+.skip-link:hover {
+  background-color: var(--ojas-accent-fill-hover);
+}
+`,
+		"site/assets/plots/p.svg": "<svg/>",
 	}
 }
 
@@ -928,5 +941,200 @@ func TestUnmarkedCapsFlagsHardcodedBackendCounts(t *testing.T) {
 	}
 	if hits := unmarkedCaps("Metal <!--cap:backend.metal.implemented-->118<!--/cap--> of <!--cap:backend.total-->123<!--/cap--> Backend methods"); len(hits) != 0 {
 		t.Fatalf("marked counts flagged: %q", hits)
+	}
+}
+
+func TestSkipLinkContrastRatioCalculation(t *testing.T) {
+	cases := []struct {
+		name    string
+		fg, bg  string
+		wantMin float64
+		wantMax float64
+	}{
+		{"accent fill token (#ffffff on #e11d48)", "#ffffff", "#e11d48", 4.69, 4.71},
+		{"accent fill hover token (#ffffff on #be123c)", "#ffffff", "#be123c", 6.28, 6.30},
+		{"legacy hardcoded #ff2d55 (#fff on #ff2d55)", "#fff", "#ff2d55", 3.64, 3.66},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fg, err := parseHexColor(tc.fg)
+			if err != nil {
+				t.Fatalf("parseHexColor(%q): %v", tc.fg, err)
+			}
+			bg, err := parseHexColor(tc.bg)
+			if err != nil {
+				t.Fatalf("parseHexColor(%q): %v", tc.bg, err)
+			}
+			got := contrastRatio(fg, bg)
+			if got < tc.wantMin || got > tc.wantMax {
+				t.Fatalf("contrastRatio(%s, %s) = %.4f, want in [%.2f, %.2f]", tc.fg, tc.bg, got, tc.wantMin, tc.wantMax)
+			}
+		})
+	}
+}
+
+func TestCheckSiteCSSContrast(t *testing.T) {
+	validCSS := `:root {
+  --ojas-accent-fill: #e11d48;
+  --ojas-accent-fill-hover: #be123c;
+  --ojas-accent-ink: #ffffff;
+}
+.skip-link {
+  background-color: var(--ojas-accent-fill);
+  color: var(--ojas-accent-ink);
+}
+.skip-link:hover {
+  background-color: var(--ojas-accent-fill-hover);
+}
+.skip-link:focus {
+  transform: translateY(0.75rem);
+  outline: 2px solid #fff;
+  outline-offset: 2px;
+}
+`
+	if err := checkSiteCSSContrast(validCSS, "valid.css"); err != nil {
+		t.Fatalf("valid token pair rejected: %v", err)
+	}
+
+	failCases := []struct {
+		name    string
+		css     string
+		wantSub string
+	}{
+		{
+			name: "hardcoded #ff2d55 background",
+			css: `:root {
+  --ojas-accent-fill: #e11d48;
+  --ojas-accent-ink: #ffffff;
+}
+.skip-link {
+  background: #ff2d55;
+  color: var(--ojas-accent-ink);
+}`,
+			wantSub: "var(--...)",
+		},
+		{
+			name: "hardcoded #fff text color even with passing contrast",
+			css: `:root {
+  --ojas-accent-fill: #e11d48;
+}
+.skip-link {
+  background-color: var(--ojas-accent-fill);
+  color: #fff;
+}`,
+			wantSub: "var(--...)",
+		},
+		{
+			name: "lightened accent fill token (#ff2d55 at 3.65:1)",
+			css: `:root {
+  --ojas-accent-fill: #ff2d55;
+  --ojas-accent-ink: #ffffff;
+}
+.skip-link {
+  background-color: var(--ojas-accent-fill);
+  color: var(--ojas-accent-ink);
+}`,
+			wantSub: "3.65:1",
+		},
+		{
+			name: "lightened accent fill token (#f43f5e below 4.5:1)",
+			css: `:root {
+  --ojas-accent-fill: #f43f5e;
+  --ojas-accent-ink: #ffffff;
+}
+.skip-link {
+  background-color: var(--ojas-accent-fill);
+  color: var(--ojas-accent-ink);
+}`,
+			wantSub: "below WCAG AA 4.50:1",
+		},
+		{
+			name: "lightened hover token regression",
+			css: `:root {
+  --ojas-accent-fill: #e11d48;
+  --ojas-accent-fill-hover: #fb7185;
+  --ojas-accent-ink: #ffffff;
+}
+.skip-link {
+  background-color: var(--ojas-accent-fill);
+  color: var(--ojas-accent-ink);
+}
+.skip-link:hover {
+  background-color: var(--ojas-accent-fill-hover);
+}`,
+			wantSub: ".skip-link:hover",
+		},
+		{
+			name: "undefined token reference",
+			css: `:root {
+  --ojas-accent-ink: #ffffff;
+}
+.skip-link {
+  background-color: var(--ojas-accent-fill);
+  color: var(--ojas-accent-ink);
+}`,
+			wantSub: "undefined :root token --ojas-accent-fill",
+		},
+		{
+			name:    "missing .skip-link rule",
+			css:     `:root { --ojas-accent-fill: #e11d48; --ojas-accent-ink: #ffffff; }`,
+			wantSub: "missing .skip-link rule",
+		},
+	}
+
+	for _, tc := range failCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkSiteCSSContrast(tc.css, "test.css")
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantSub)
+			}
+			if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantSub)
+			}
+		})
+	}
+}
+
+func TestRunEnforcesSkipLinkContrast(t *testing.T) {
+	badCases := map[string]string{
+		"hardcoded #ff2d55": `:root {
+  --ojas-accent-fill: #e11d48;
+  --ojas-accent-ink: #ffffff;
+}
+.skip-link {
+  background: #ff2d55;
+  color: #fff;
+}
+`,
+		"lightened token #ff2d55": `:root {
+  --ojas-accent-fill: #ff2d55;
+  --ojas-accent-ink: #ffffff;
+}
+.skip-link {
+  background-color: var(--ojas-accent-fill);
+  color: var(--ojas-accent-ink);
+}
+`,
+	}
+	for name, css := range badCases {
+		t.Run(name, func(t *testing.T) {
+			files := baseFiles()
+			files["site/assets/ojas.css"] = css
+			scratchRepo(t, files)
+			for _, check := range []bool{true, false} {
+				if err := run(check); err == nil {
+					t.Errorf("check=%v: expected error for %s, got nil", check, name)
+				}
+			}
+		})
+	}
+
+	// Confirm the valid token pair passes both run(false) and run(true).
+	scratchRepo(t, baseFiles())
+	if err := run(false); err != nil {
+		t.Fatalf("valid CSS failed run(false): %v", err)
+	}
+	if err := run(true); err != nil {
+		t.Fatalf("valid CSS failed run(true): %v", err)
 	}
 }

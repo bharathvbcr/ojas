@@ -24,6 +24,7 @@ import (
 	"flag"
 	"fmt"
 	"html"
+	"math"
 	"net/url"
 	"os"
 	"os/exec"
@@ -31,15 +32,18 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 )
 
 const (
-	siteURL = "https://ojas.vbcr.dev"
-	ghBlob  = "https://github.com/bharathvbcr/ojas/blob/main/"
-	ghTree  = "https://github.com/bharathvbcr/ojas/tree/main/"
-	ghRaw   = "https://raw.githubusercontent.com/bharathvbcr/ojas/main/"
-	outDir  = "site/reference"
+	siteURL             = "https://ojas.vbcr.dev"
+	ghBlob              = "https://github.com/bharathvbcr/ojas/blob/main/"
+	ghTree              = "https://github.com/bharathvbcr/ojas/tree/main/"
+	ghRaw               = "https://raw.githubusercontent.com/bharathvbcr/ojas/main/"
+	outDir              = "site/reference"
+	siteCSSPath         = "site/assets/ojas.css"
+	minSkipLinkContrast = 4.5
 )
 
 type category struct {
@@ -96,6 +100,9 @@ func main() {
 func run(check bool) error {
 	if _, err := os.Stat("Cargo.toml"); err != nil {
 		return fmt.Errorf("run from the repository root: %w", err)
+	}
+	if err := checkSiteCSSContrastFile(siteCSSPath); err != nil {
+		return err
 	}
 	tracked, err := loadTracked()
 	if err != nil {
@@ -2200,4 +2207,228 @@ func indexHTML(docs []*doc) string {
 	b.WriteString("  </main>\n")
 	b.WriteString(footer)
 	return b.String()
+}
+
+var (
+	cssCommentRe = regexp.MustCompile(`/\*[\s\S]*?\*/`)
+	cssBlockRe   = regexp.MustCompile(`([^{}]+)\{([^{}]*)\}`)
+	cssVarRefRe  = regexp.MustCompile(`^var\(\s*(--[A-Za-z0-9_-]+)\s*\)$`)
+)
+
+type rgbColor struct {
+	r, g, b uint8
+}
+
+type cssColorRule struct {
+	seen bool
+	bg   string
+	fg   string
+}
+
+func checkSiteCSSContrastFile(path string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	return checkSiteCSSContrast(string(raw), path)
+}
+
+// checkSiteCSSContrast enforces WCAG 2.2 SC 1.4.3 (4.5:1 minimum) and CSS
+// custom-property token usage for .skip-link (and any state overrides) in
+// site/assets/ojas.css.
+func checkSiteCSSContrast(css, source string) error {
+	clean := cssCommentRe.ReplaceAllString(css, "")
+	tokens := map[string]string{}
+	rules := map[string]*cssColorRule{
+		".skip-link":       {},
+		".skip-link:hover": {},
+		".skip-link:focus": {},
+	}
+
+	for _, match := range cssBlockRe.FindAllStringSubmatch(clean, -1) {
+		selectors := strings.Split(match[1], ",")
+		decls := parseCSSDecls(match[2])
+		for _, sel := range selectors {
+			sel = strings.TrimSpace(sel)
+			if sel == ":root" {
+				for _, d := range decls {
+					if strings.HasPrefix(d.prop, "--") {
+						tokens[d.prop] = d.val
+					}
+				}
+				continue
+			}
+			r, ok := rules[sel]
+			if !ok {
+				continue
+			}
+			r.seen = true
+			for _, d := range decls {
+				switch strings.ToLower(d.prop) {
+				case "background", "background-color":
+					r.bg = d.val
+				case "color":
+					r.fg = d.val
+				}
+			}
+		}
+	}
+
+	base := rules[".skip-link"]
+	if !base.seen {
+		return fmt.Errorf("%s: missing .skip-link rule", source)
+	}
+	if err := verifySkipLinkPair(source, ".skip-link", base.fg, base.bg, tokens); err != nil {
+		return err
+	}
+
+	for _, sel := range []string{".skip-link:hover", ".skip-link:focus"} {
+		r := rules[sel]
+		if !r.seen || (r.bg == "" && r.fg == "") {
+			continue
+		}
+		fg := r.fg
+		if fg == "" {
+			fg = base.fg
+		}
+		bg := r.bg
+		if bg == "" {
+			bg = base.bg
+		}
+		if err := verifySkipLinkPair(source, sel, fg, bg, tokens); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type cssDecl struct {
+	prop string
+	val  string
+}
+
+func parseCSSDecls(body string) []cssDecl {
+	var out []cssDecl
+	for _, part := range strings.Split(body, ";") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		colon := strings.IndexByte(part, ':')
+		if colon <= 0 {
+			continue
+		}
+		prop := strings.TrimSpace(part[:colon])
+		val := stripCSSImportant(part[colon+1:])
+		if prop != "" && val != "" {
+			out = append(out, cssDecl{prop: prop, val: val})
+		}
+	}
+	return out
+}
+
+func stripCSSImportant(val string) string {
+	val = strings.TrimSpace(val)
+	lower := strings.ToLower(val)
+	if strings.HasSuffix(lower, "!important") {
+		val = strings.TrimSpace(val[:len(val)-len("!important")])
+	}
+	return val
+}
+
+func verifySkipLinkPair(source, selector, fgExpr, bgExpr string, tokens map[string]string) error {
+	if fgExpr == "" {
+		return fmt.Errorf("%s: %s must set color using a var(--...) token", source, selector)
+	}
+	if bgExpr == "" {
+		return fmt.Errorf("%s: %s must set background-color using a var(--...) token", source, selector)
+	}
+	fgHex, fgRGB, err := resolveTokenHex(fgExpr, tokens)
+	if err != nil {
+		return fmt.Errorf("%s: %s color %q: %w", source, selector, fgExpr, err)
+	}
+	bgHex, bgRGB, err := resolveTokenHex(bgExpr, tokens)
+	if err != nil {
+		return fmt.Errorf("%s: %s background %q: %w", source, selector, bgExpr, err)
+	}
+	ratio := contrastRatio(fgRGB, bgRGB)
+	if ratio < minSkipLinkContrast {
+		return fmt.Errorf("%s: %s contrast ratio %.2f:1 (%s on %s, from %s / %s) is below WCAG AA %.2f:1 minimum",
+			source, selector, ratio, fgHex, bgHex, fgExpr, bgExpr, minSkipLinkContrast)
+	}
+	return nil
+}
+
+func resolveTokenHex(expr string, tokens map[string]string) (string, rgbColor, error) {
+	m := cssVarRefRe.FindStringSubmatch(strings.TrimSpace(expr))
+	if m == nil {
+		return "", rgbColor{}, fmt.Errorf("must reference a :root CSS custom property via var(--...) instead of a hardcoded value")
+	}
+	cur := m[1]
+	seen := map[string]bool{}
+	for depth := 0; depth < 8; depth++ {
+		if seen[cur] {
+			return "", rgbColor{}, fmt.Errorf("cyclic CSS token reference %s", cur)
+		}
+		seen[cur] = true
+		val, ok := tokens[cur]
+		if !ok {
+			return "", rgbColor{}, fmt.Errorf("undefined :root token %s", cur)
+		}
+		if next := cssVarRefRe.FindStringSubmatch(strings.TrimSpace(val)); next != nil {
+			cur = next[1]
+			continue
+		}
+		c, err := parseHexColor(val)
+		if err != nil {
+			return "", rgbColor{}, fmt.Errorf("token %s=%q: %w", cur, val, err)
+		}
+		return strings.ToLower(strings.TrimSpace(val)), c, nil
+	}
+	return "", rgbColor{}, fmt.Errorf("CSS token reference %s exceeded resolution depth", m[1])
+}
+
+func parseHexColor(raw string) (rgbColor, error) {
+	s := strings.TrimSpace(raw)
+	if !strings.HasPrefix(s, "#") {
+		return rgbColor{}, fmt.Errorf("expected hex color (#rgb or #rrggbb), got %q", raw)
+	}
+	h := s[1:]
+	switch len(h) {
+	case 3:
+		h = string([]byte{h[0], h[0], h[1], h[1], h[2], h[2]})
+	case 6:
+	default:
+		return rgbColor{}, fmt.Errorf("expected #rgb or #rrggbb hex color, got %q", raw)
+	}
+	v, err := strconv.ParseUint(h, 16, 32)
+	if err != nil {
+		return rgbColor{}, fmt.Errorf("invalid hex color %q: %w", raw, err)
+	}
+	return rgbColor{
+		r: uint8((v >> 16) & 0xff),
+		g: uint8((v >> 8) & 0xff),
+		b: uint8(v & 0xff),
+	}, nil
+}
+
+func linearizeChannel(u8 uint8) float64 {
+	c := float64(u8) / 255.0
+	if c <= 0.04045 {
+		return c / 12.92
+	}
+	return math.Pow((c+0.055)/1.055, 2.4)
+}
+
+func relativeLuminance(c rgbColor) float64 {
+	return 0.2126*linearizeChannel(c.r) + 0.7152*linearizeChannel(c.g) + 0.0722*linearizeChannel(c.b)
+}
+
+func contrastRatio(fg, bg rgbColor) float64 {
+	l1 := relativeLuminance(fg)
+	l2 := relativeLuminance(bg)
+	if l1 < l2 {
+		l1, l2 = l2, l1
+	}
+	return (l1 + 0.05) / (l2 + 0.05)
 }
