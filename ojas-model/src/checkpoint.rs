@@ -33,8 +33,9 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::BufWriter;
 use std::path::Path;
+use std::sync::Arc;
 
-use ojas_core::{Backend, CheckpointV1, DType, OjasError, OptimizerCheckpoint, Tensor};
+use ojas_core::{Backend, BackendId, CheckpointV1, DType, OjasError, OptimizerCheckpoint, Tensor};
 use ojas_cpu::OptimGroup;
 use ojas_data::{SamplerRngState, TokenBin};
 use ojas_io::{
@@ -452,9 +453,86 @@ fn staging_parent(dir: &Path) -> &Path {
     }
 }
 
-/// Write `tensors` as `F32` safetensors at `path`: each one downloaded,
-/// written in little-endian pieces of [`LE_CHUNK`] bytes, and dropped
-/// before the next is downloaded.
+/// Fold for [`write_tensors`]: streams a lent `F32` window straight into the
+/// safetensors writer in bounded `LE_CHUNK` byte pieces without staging the
+/// whole tensor on the host.
+struct WriteF32Tensor {
+    writer: SafeTensorsWriter<BufWriter<File>>,
+    le: Vec<u8>,
+    name: String,
+    what: String,
+}
+
+impl ojas_core::HostFold for WriteF32Tensor {
+    fn fold(&mut self, _: usize, window: ojas_core::HostSlice<'_>) -> Result<(), OjasError> {
+        let ojas_core::HostSlice::F32(slice) = window else {
+            return Err(OjasError::Dtype {
+                op: "Trainer::save",
+                expected: DType::F32,
+                got: window.dtype(),
+            });
+        };
+        for piece in slice.chunks(LE_CHUNK / 4) {
+            self.le.clear();
+            for x in piece {
+                self.le.extend_from_slice(&x.to_le_bytes());
+            }
+            self.writer
+                .write(&self.name, &self.le)
+                .map_err(|e| save_error(format!("{}: {}", self.what, e.detail())))?;
+        }
+        Ok(())
+    }
+}
+
+/// Source for [`Trainer::resume_from`]: streams one `F32` tensor from an open
+/// safetensors file in bounded `LE_CHUNK` pieces, checks finiteness, and writes
+/// straight into the backend's storage via [`ojas_core::upload_from`].
+struct CheckpointF32Source {
+    file: Arc<SafeTensors<'static>>,
+    what: &'static str,
+    name: String,
+}
+
+impl ojas_core::HostSource for CheckpointF32Source {
+    fn write(&mut self, sink: &mut ojas_core::HostSink<'_>) -> Result<(), OjasError> {
+        let ojas_core::HostSink::F32(s) = sink else {
+            return Err(OjasError::Dtype {
+                op: "Trainer::resume_from",
+                expected: DType::F32,
+                got: sink.dtype(),
+            });
+        };
+        let total_bytes = s
+            .capacity()
+            .checked_mul(4)
+            .ok_or_else(|| OjasError::OutOfRange {
+                op: "Trainer::resume_from",
+                detail: "tensor byte length overflows".to_string(),
+            })?;
+        let mut buf = vec![0u8; LE_CHUNK.min(total_bytes)];
+        let mut offset = 0usize;
+        while offset < total_bytes {
+            let n = buf.len().min(total_bytes - offset);
+            self.file
+                .read_into(&self.name, offset as u64, &mut buf[..n])
+                .map_err(|e| refuse(format!("{}: {}", self.what, e.detail())))?;
+            let (chunks, _) = buf[..n].as_chunks::<4>();
+            if chunks.iter().any(|&b| !f32::from_le_bytes(b).is_finite()) {
+                return Err(OjasError::NonFinite {
+                    op: "Trainer::resume_from",
+                });
+            }
+            s.extend(chunks.iter().map(|&b| f32::from_le_bytes(b)));
+            offset += n;
+        }
+        Ok(())
+    }
+}
+
+/// Write `tensors` as `F32` safetensors at `path`: each one lent via
+/// [`ojas_core::lend`] (in place on CPU and Metal; checked download elsewhere)
+/// and written in little-endian pieces of [`LE_CHUNK`] bytes.
 fn write_tensors<B: Backend + ?Sized>(
     backend: &B,
     path: &Path,
@@ -466,21 +544,28 @@ fn write_tensors<B: Backend + ?Sized>(
     let io = |e: IoError| save_error(format!("{what}: {}", e.detail()));
     let shapes = shapes_of(tensors);
     let specs = f32_specs(tensors, &shapes);
-    // A device tensor is downloaded whole into charged host memory, one at
-    // a time; refuse before the file is created when the largest cannot be.
-    let mut largest = 0u64;
-    for (_, tensor) in tensors.iter().filter(|(_, t)| t.device().is_some()) {
-        let bytes = (tensor.num_elements()? as u64).saturating_mul(4);
-        largest = largest.max(bytes);
+    // Backends without in-place lend fall back to downloading one device tensor
+    // at a time into charged host memory; refuse before the file is created
+    // when the largest cannot fit.
+    if !matches!(backend.id(), BackendId::Cpu | BackendId::Metal) {
+        let mut largest = 0u64;
+        for (_, tensor) in tensors.iter().filter(|(_, t)| t.device().is_some()) {
+            let bytes = (tensor.num_elements()? as u64).saturating_mul(4);
+            largest = largest.max(bytes);
+        }
+        backend.budget().check_room(largest)?;
     }
-    backend.budget().check_room(largest)?;
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)
         .map_err(|e| save_error(format!("{what}: {e}")))?;
-    let mut writer = SafeTensorsWriter::new(BufWriter::new(file), &specs, metadata).map_err(io)?;
-    let mut le = Vec::with_capacity(LE_CHUNK);
+    let mut fold = WriteF32Tensor {
+        writer: SafeTensorsWriter::new(BufWriter::new(file), &specs, metadata).map_err(io)?,
+        le: Vec::with_capacity(LE_CHUNK),
+        name: String::new(),
+        what: what.to_string(),
+    };
     for (name, tensor) in tensors {
         poll().map_err(SaveError::Cancelled)?;
         if tensor.dtype() != DType::F32 {
@@ -491,17 +576,12 @@ fn write_tensors<B: Backend + ?Sized>(
             }
             .into());
         }
-        let host = backend.download(tensor)?;
-        for piece in host.f32_slice()?.chunks(LE_CHUNK / 4) {
-            le.clear();
-            for x in piece {
-                le.extend_from_slice(&x.to_le_bytes());
-            }
-            writer.write(name, &le).map_err(io)?;
-        }
-        drop(host);
+        fold.name.clear();
+        fold.name.push_str(name);
+        let (returned, _) = ojas_core::lend(backend, &[tensor], fold)?;
+        fold = returned;
     }
-    writer
+    fold.writer
         .finish()
         .map_err(io)?
         .into_inner()
@@ -722,8 +802,8 @@ impl<B: Backend> Trainer<B> {
             ));
         }
         let spec = ModelSpec::from_json(&saved.spec)?;
-        let model = open_tensors(&dir.join(MODEL_FILE))?;
-        let optim = open_tensors(&dir.join(OPTIM_FILE))?;
+        let model = Arc::new(open_tensors(&dir.join(MODEL_FILE))?);
+        let optim = Arc::new(open_tensors(&dir.join(OPTIM_FILE))?);
         let step = state.step.to_string();
         check_metadata(
             MODEL_FILE,
@@ -758,29 +838,19 @@ impl<B: Backend> Trainer<B> {
         // Every tensor below is charged as it is read; refuse before the
         // first read when the whole state cannot fit.
         budget.check_room(crate::trainer::state_bytes(&table, &spec, cfg.seq_len)?)?;
-        // One host tensor per parameter: the file is read in bounded chunks
-        // and decoded straight into its typed storage (dtype and shape were
-        // checked above, so the byte lengths agree), then it is uploaded and
-        // dropped. On the CPU the upload of a host tensor shares it, and once
-        // `host` is dropped the trainer's copy is the only owner.
-        let read = |file: &SafeTensors<'_>, what: &str, name: &str, shape: &[usize]| {
-            let host = Tensor::from_le_reader(shape, DType::F32, &budget, |offset, chunk| {
-                file.read_into(name, offset, chunk)
-                    .map_err(|e| refuse(format!("{what}: {}", e.detail())))
-            })?;
-            // A resumed run must not start from a value its own steps
-            // refuse (ft-9c13f472 D9): scan each weight and moment on the
-            // host, before the upload and before any trainer exists.
-            // `OjasError::NonFinite` carries only the op, so the error cannot
-            // name the tensor. The loader in `load.rs` does not scan,
-            // because its tests load such files on purpose.
-            if host.f32_slice()?.iter().any(|v| !v.is_finite()) {
-                return Err(OjasError::NonFinite {
-                    op: "Trainer::resume_from",
-                });
-            }
-            backend.upload(&host)
-        };
+        // Each tensor is streamed in bounded chunks straight into `backend`'s
+        // storage via `ojas_core::upload_from` (`SourceRoute::Direct` on CPU
+        // and Metal; staged fallback elsewhere) and scanned for finiteness
+        // before any trainer exists (ft-9c13f472 D9).
+        let read =
+            |file: &Arc<SafeTensors<'static>>, what: &'static str, name: &str, shape: &[usize]| {
+                let source = CheckpointF32Source {
+                    file: Arc::clone(file),
+                    what,
+                    name: name.to_string(),
+                };
+                ojas_core::upload_from(&backend, shape, DType::F32, source).map(|(t, _)| t)
+            };
         let mut slots = Vec::with_capacity(table.len());
         for (info, names) in table.into_iter().zip(moment_names) {
             let value = read(&model, MODEL_FILE, &info.name, &info.shape)?;
