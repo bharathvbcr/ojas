@@ -14,17 +14,14 @@
 //! What this crate keeps, and why it lives in ojas:
 //!
 //! - [`config`]: a config reader that refuses every field the Tape tower does
-//!   not implement, by name, cross-checked against tessl's own reader;
+//!   not implement, by name (Metal-side cross-checking against tessl's reader
+//!   lives in `ojas-qwen35-metal`);
 //! - [`names`]: the tower's tensor map and a header pre-flight of the snapshot
 //!   through ojas-io, before any weight is read;
 //! - [`groups`]: per-parameter learning-rate scales and weight decays built
 //!   from the caller's rules, with no built-in exclusions;
 //! - [`state`]: the masters and AdamW-moment directory format on disk through
 //!   ojas-io (shard planner, streaming writer, checked reader).
-//!
-//! Off macOS the crate is empty: tessl builds only there.
-
-#![cfg(target_os = "macos")]
 
 pub mod config;
 pub mod error;

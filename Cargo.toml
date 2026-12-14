@@ -29,6 +29,7 @@ members = [
 [workspace.package]
 edition = "2021"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/bharathvbcr/ojas"
 # MSRV is 1.100 (owner override, 2026-11-12). It was 1.97, gusset's floor; gusset
 # itself and tessl moved to 1.100 in the same change, and tessl's own floor must not
 # sit below this one because it path-depends on ojas-core and ojas-io. wgpu 30.0.1

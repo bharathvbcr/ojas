@@ -592,7 +592,6 @@ dependencies = [
  "ojas-core",
  "ojas-simd",
  "ojas-test-support",
- "tessl",
 ]
 
 [[package]]
@@ -741,7 +740,6 @@ dependencies = [
  "ojas-model",
  "ojas-test-support",
  "ojas-train",
- "tessl",
 ]
 
 [[package]]

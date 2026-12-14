@@ -25,7 +25,7 @@ The starter Rust and Go examples on this page are compiled and executed in CI (`
 
 ## 2. Checkout layout
 
-ojas path-depends on sibling repositories, and tessl path-depends back on ojas. The directories must keep these relative positions and names (`README.md:449-458`; CI reproduces the shape, `.github/workflows/test.yml:3-14`):
+ojas path-depends on sibling repositories (`ojas-metal` on `tessl`, and `ojas-capi` / `ojas-gusset-engine` on `gusset`). The directories must keep these relative positions and names (`README.md:449-458`; CI reproduces the shape, `.github/workflows/test.yml:3-14`):
 
 ```text
 $BASE/research/ojas        required   github.com/bharathvbcr/ojas
@@ -36,7 +36,7 @@ $BASE/research/sparsl      optional   github.com/bharathvbcr/sparsl   (no ojas m
 
 Why each one is needed:
 
-- **tessl.** `ojas-metal`, `ojas-qwen35` and `ojas-cluster` declare `path = "../../tessl"` (`ojas-metal/Cargo.toml:22`, `ojas-qwen35/Cargo.toml:21`, `ojas-cluster/Cargo.toml:21`). Cargo reads that manifest on every OS to resolve the workspace, even where tessl does not compile. tessl depends back on `../ojas/ojas-core` and `../ojas/ojas-io` (`scripts/check_siblings.sh:60-61`).
+- **tessl.** `ojas-metal` declares `path = "../../tessl"` (`ojas-metal/Cargo.toml:22`). Cargo reads that manifest on every OS to resolve the workspace, even where tessl does not compile. `tessl` itself declares versioned crates.io dependencies on `ojas-core`, `ojas-io`, and the other `ojas-*` crates (`../tessl/Cargo.toml:146-147`); inside the `ojas` workspace, `Cargo.toml:45-47` patches `ojas-core` and `ojas-io` to the local workspace copies. For local co-development from `tessl`, copy `../tessl/.cargo/config.local.toml.example` to `../tessl/.cargo/config.local.toml` and pass `--config .cargo/config.local.toml`.
 - **gusset.** `ojas-capi` and `ojas-gusset-engine` depend on `../../../devtools/gusset/crates/gusset` (`ojas-gusset-engine/Cargo.toml:17`). The Go module uses a `replace` to `../../../devtools/gusset` (`go/go.mod:7`), and `go/gusset.pc` points its `includedir` at the same checkout.
 - **sparsl.** Optional. The preflight script's list of path dependencies that leave the tree names tessl and gusset only (`scripts/check_siblings.sh:4-8`), and the README says no manifest depends on sparsl (`README.md:458`). Spell it "sparsl".
 
