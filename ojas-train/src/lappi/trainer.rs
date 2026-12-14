@@ -46,7 +46,8 @@ use super::adamw::{EntryState, Moments, adamw_entry_check};
 use super::pyjson::{CANONICAL, PyJsonError, dumps, float_fromhex, float_hex, obj};
 use super::recipe::{self, OptimizerRecipe};
 use super::run_control::{
-    Clock, ConsumedPrefix, LossLog, LossPoint, RunClock, RunControlError, WallClockCap, hex,
+    Clock, ConsumedPrefix, LossLog, LossPoint, RunClock, RunControlError, WallClockCap,
+    cursor_digest, hex,
 };
 use super::schedule::{Decay, LrSchedule, ScheduleError};
 use super::step::{
@@ -436,6 +437,18 @@ pub trait Objective {
     /// Plan one micro-batch. Called once per batch, before any of its sequences runs.
     fn plan(&mut self, batch: &Self::Batch) -> Result<MicroBatchPlan, TrainError>;
 
+    /// Plan one micro-batch by value, avoiding cloning batch vectors when possible.
+    /// Defaults to delegating to [`Objective::plan`].
+    fn plan_owned(&mut self, batch: Self::Batch) -> Result<MicroBatchPlan, TrainError> {
+        self.plan(&batch)
+    }
+
+    /// Optional content digest (e.g. SHA-256 hex) of the backing token shard, bound into
+    /// checkpoints and verified in constant time on resume.
+    fn shard_digest(&self) -> Option<&str> {
+        None
+    }
+
     /// The outside loss's gradient at sequence `seq` of the batch last planned: `hidden` is
     /// `[positions.len(), width]`, row-major; returns the same shape. Accumulates the host
     /// parameters' own gradients as a side effect.
@@ -628,8 +641,8 @@ pub struct EpochLink {
 }
 
 impl EpochLink {
-    fn prefix(&self) -> ConsumedPrefix {
-        ConsumedPrefix::continuing(&self.digest, self.n)
+    fn as_pair(&self) -> (&str, u64) {
+        (self.digest.as_str(), self.n)
     }
 }
 
@@ -651,6 +664,8 @@ pub struct ResumeState {
     pub steps: Vec<StepRecord>,
     pub channel_log: Vec<(String, Vec<f64>)>,
     pub consumed_digest: String,
+    /// Optional content digest of the backing token shard recorded at checkpoint time.
+    pub shard_digest: Option<String>,
     /// The context the checkpoint's provider directory was written under: its own step, seed,
     /// epoch and consumed digest, as `trainer.json` records them. [`ResumeState::advance_to_epoch`]
     /// moves the position (epoch, index, digest) and never this, so a resume hands the provider
@@ -1036,6 +1051,7 @@ where
         .map(|e| e.numel().map(EntryState::zeros))
         .collect::<Result<_, _>>()?;
 
+    let shard_digest = objective.shard_digest().map(str::to_owned);
     let mut optimizer_step = 0u64;
     let mut log = LossLog::new();
     let mut steps: Vec<StepRecord> = Vec::new();
@@ -1050,6 +1066,13 @@ where
                 "checkpoint was taken at seed {} but this run's seed is {}; the batch order is a \
                  function of the seed",
                 r.seed, cfg.seed
+            )));
+        }
+        if r.shard_digest != shard_digest {
+            return Err(TrainError::Refused(format!(
+                "checkpoint was taken on shard_digest {:?} but this run's shard_digest is {:?}: \
+                 different token shard",
+                r.shard_digest, shard_digest
             )));
         }
         if r.epoch != cfg.epoch {
@@ -1126,51 +1149,70 @@ where
         .ok_or_else(|| TrainError::Refused("total_steps * grad_accum overflows".into()))?;
 
     let mut clock = RunClock::start(clock, cfg.cap)?;
-    let mut consumed = epoch_link
-        .as_ref()
-        .map_or_else(ConsumedPrefix::new, EpochLink::prefix);
+    let prior_n = epoch_link.as_ref().map_or(0, |l| l.n);
+    let mut consumed_in_epoch = start_index;
+    let make_digest = |in_epoch: u64| {
+        cursor_digest(
+            epoch_link.as_ref().map(EpochLink::as_pair),
+            shard_digest.as_deref(),
+            cfg.seed,
+            cfg.epoch,
+            in_epoch,
+        )
+    };
     let mut source = batches.into_iter();
     let mut pending: Option<O::Batch> = None;
 
-    // ---- a resume rebuilds the data side and proves it is the same data ------------------
-    if start_index > 0 {
-        let mut skipped = 0u64;
-        loop {
-            let Some(b) = source.next() else {
-                return Err(TrainError::Refused(format!(
-                    "resume wanted batch index {start_index} but the source ended first; this is not \
-                     the source the checkpoint was taken from"
-                )));
-            };
-            let b = b?;
-            if skipped >= max_micro {
-                return Err(TrainError::Refused(format!(
-                    "skipped {skipped} batches without reaching index {start_index}"
-                )));
-            }
-            if b.index() < start_index {
-                b.fold_into(&mut consumed)?;
-                skipped += 1;
-                continue;
-            }
-            if b.index() != start_index {
-                return Err(TrainError::Refused(format!(
-                    "resume wanted batch index {start_index} but the source jumped to {}",
-                    b.index()
-                )));
-            }
-            pending = Some(b);
-            break;
+    // ---- O(1) resume: verify cursor digest against shard_digest, seed, epoch, cursor -----
+    if let Some(want) = &resume_digest {
+        let got = make_digest(start_index);
+        if &got != want {
+            return Err(TrainError::Refused(format!(
+                "the cursor digest at index {start_index} is {got} but the checkpoint recorded \
+                 {want}: mismatched shard digest, seed, epoch, or cursor state"
+            )));
         }
     }
-    if let Some(want) = &resume_digest
-        && &consumed.hexdigest() != want
-    {
-        return Err(TrainError::Refused(format!(
-            "the {start_index} batch(es) before the resume point hash to {} but the checkpoint \
-             recorded {want}: same seed and epoch, different batches",
-            consumed.hexdigest()
-        )));
+    if start_index > 0 {
+        let Some(first) = source.next() else {
+            return Err(TrainError::Refused(format!(
+                "resume wanted batch index {start_index} but the source ended first; this is not \
+                 the source the checkpoint was taken from"
+            )));
+        };
+        let first = first?;
+        let landed = if first.index() == start_index {
+            first
+        } else if first.index() < start_index {
+            let mut cur = first;
+            loop {
+                let remaining = start_index - cur.index();
+                let step = usize::try_from(remaining - 1).map_err(|_| {
+                    TrainError::Refused(format!(
+                        "resume index {start_index} exceeds addressable skip distance"
+                    ))
+                })?;
+                let Some(next_b) = source.nth(step) else {
+                    return Err(TrainError::Refused(format!(
+                        "resume wanted batch index {start_index} but the source ended first; this \
+                         is not the source the checkpoint was taken from"
+                    )));
+                };
+                cur = next_b?;
+                if cur.index() >= start_index {
+                    break cur;
+                }
+            }
+        } else {
+            first
+        };
+        if landed.index() != start_index {
+            return Err(TrainError::Refused(format!(
+                "resume wanted batch index {start_index} but the source jumped to {}",
+                landed.index()
+            )));
+        }
+        pending = Some(landed);
     }
 
     let mut group = Group {
@@ -1218,7 +1260,7 @@ where
                 }
             },
         };
-        let index = batch.index();
+        let mut index = batch.index();
         if let Some(last) = last_index
             && index <= last
         {
@@ -1227,103 +1269,320 @@ where
             )));
         }
         last_index = Some(index);
-        batch.fold_into(&mut consumed)?;
+        consumed_in_epoch += 1;
 
-        let plan = objective.plan(&batch)?;
-        if plan.sequences.is_empty() {
-            return Err(TrainError::Refused(format!(
-                "batch {index} planned no sequence"
-            )));
-        }
-        if first_in_group && let Some(h) = objective.host() {
-            h.zero_grads();
-        }
         let width = provider.hidden_size();
-        let passes = row_passes(provider, &plan.sequences)?;
-        let mut row_sums = vec![0.0f64; plan.sequences.len()];
-        for pass in &passes {
-            let mode = if first_in_group {
-                BankMode::Overwrite
-            } else {
-                BankMode::Add
-            };
-            first_in_group = false;
-            // The objective's own error is kept and preferred over the provider's report of it.
-            let mut objective_error: Option<TrainError> = None;
-            if let &[i] = pass.as_slice() {
-                let seq = &plan.sequences[i];
-                let job = sequence_job(seq, plan.row_scale);
-                let result = if seq.hidden_at.is_empty() {
-                    provider.accumulate(&job, mode, None)
-                } else {
-                    let obj = &mut *objective;
-                    let err = &mut objective_error;
-                    let mut ext = |pos: &[u32], hidden: &[f32]| -> Result<Vec<f32>, StepError> {
-                        obj.hidden_grad(i, pos, hidden, width)
-                            .map_err(|e| keep_objective_error(err, e))
-                    };
-                    provider.accumulate(&job, mode, Some(&mut ext))
-                };
-                match (result, objective_error) {
-                    (Ok(sum), None) => row_sums[i] = sum,
-                    (_, Some(e)) => return Err(e),
-                    (Err(e), None) => return Err(e.into()),
-                }
-                continue;
+        if cfg.grad_accum > 1 && objective.host_ref().is_none() && first_in_group {
+            // Pull and plan the full accumulation group so sequences of equal width across
+            // micro-batches can coalesce into multi-row passes through `accumulate_batch`.
+            let accum_n = cfg.grad_accum as usize;
+            let mut plans: Vec<(u64, MicroBatchPlan)> = Vec::with_capacity(accum_n);
+            let first_plan = objective.plan_owned(batch)?;
+            if first_plan.sequences.is_empty() {
+                return Err(TrainError::Refused(format!(
+                    "batch {index} planned no sequence"
+                )));
             }
-            let jobs: Vec<SequenceJob<'_>> = pass
-                .iter()
-                .map(|&i| sequence_job(&plan.sequences[i], plan.row_scale))
-                .collect();
-            let tokens = plan.sequences[pass[0]].tokens.len();
-            let result = if pass.iter().all(|&i| plan.sequences[i].hidden_at.is_empty()) {
-                provider.accumulate_batch(&jobs, mode, None)
-            } else {
-                let obj = &mut *objective;
-                let err = &mut objective_error;
-                let mut ext = |flat: &[u32], hidden: &[f32]| -> Result<Vec<f32>, StepError> {
-                    split_outside(flat, hidden, tokens, width, pass, &mut |i, pos, h| {
-                        obj.hidden_grad(i, pos, h, width)
-                            .map_err(|e| keep_objective_error(err, e))
-                    })
+            plans.push((index, first_plan));
+            for k in 1..accum_n {
+                if micro_batches + k as u64 >= max_micro {
+                    return Err(TrainError::Refused(format!(
+                        "consumed {} batches without completing the schedule's {total_steps} steps",
+                        micro_batches + k as u64
+                    )));
+                }
+                let next_batch = match source.next() {
+                    Some(b) => b?,
+                    None => {
+                        return Err(TrainError::Refused(format!(
+                            "the source ended {k} micro-batch(es) into an accumulation group of {}: \
+                             applying a partial group would take a step at a different effective \
+                             batch size than every other step",
+                            cfg.grad_accum
+                        )));
+                    }
                 };
-                provider.accumulate_batch(&jobs, mode, Some(&mut ext))
-            };
-            match (result, objective_error) {
-                (Ok(sums), None) if sums.len() == pass.len() => {
+                index = next_batch.index();
+                if let Some(last) = last_index
+                    && index <= last
+                {
+                    return Err(TrainError::Refused(format!(
+                        "batch index {index} follows {last}; indices within an epoch are strictly increasing"
+                    )));
+                }
+                last_index = Some(index);
+                consumed_in_epoch += 1;
+                let next_plan = objective.plan_owned(next_batch)?;
+                if next_plan.sequences.is_empty() {
+                    return Err(TrainError::Refused(format!(
+                        "batch {index} planned no sequence"
+                    )));
+                }
+                plans.push((index, next_plan));
+            }
+            let scale0 = plans[0].1.row_scale;
+            let rows0: usize = plans[0].1.sequences.iter().map(|s| s.targets.len()).sum();
+            let can_coalesce = plans.iter().all(|(_, p)| {
+                p.row_scale == scale0
+                    && p.sequences.iter().all(|s| s.hidden_at.is_empty())
+                    && p.sequences.iter().map(|s| s.targets.len()).sum::<usize>() == rows0
+            });
+            if can_coalesce {
+                let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(plans.len());
+                let total_seqs: usize = plans.iter().map(|(_, p)| p.sequences.len()).sum();
+                let mut all_seqs: Vec<SequenceWork> = Vec::with_capacity(total_seqs);
+                for (_, p) in &mut plans {
+                    let start = all_seqs.len();
+                    let len = p.sequences.len();
+                    all_seqs.append(&mut p.sequences);
+                    ranges.push((start, len));
+                }
+                let passes = row_passes(provider, &all_seqs)?;
+                let mut row_sums = vec![0.0f64; all_seqs.len()];
+                for pass in &passes {
+                    let mode = if first_in_group {
+                        BankMode::Overwrite
+                    } else {
+                        BankMode::Add
+                    };
+                    first_in_group = false;
+                    if let &[i] = pass.as_slice() {
+                        let job = sequence_job(&all_seqs[i], scale0);
+                        row_sums[i] = provider.accumulate(&job, mode, None)?;
+                        continue;
+                    }
+                    let jobs: Vec<SequenceJob<'_>> = pass
+                        .iter()
+                        .map(|&i| sequence_job(&all_seqs[i], scale0))
+                        .collect();
+                    let sums = provider.accumulate_batch(&jobs, mode, None)?;
+                    if sums.len() != pass.len() {
+                        return Err(TrainError::Refused(format!(
+                            "the provider returned {} row sums for a pass of {} sequences",
+                            sums.len(),
+                            pass.len()
+                        )));
+                    }
                     for (&i, sum) in pass.iter().zip(sums) {
                         row_sums[i] = sum;
                     }
                 }
-                (Ok(sums), None) => {
-                    return Err(TrainError::Refused(format!(
-                        "the provider returned {} row sums for a pass of {} sequences",
-                        sums.len(),
-                        pass.len()
-                    )));
+                for ((b_idx, plan), (start, len)) in plans.into_iter().zip(ranges) {
+                    let loss = objective.close(&row_sums[start..start + len])?;
+                    let where_ = format!("epoch {}, batch {b_idx}", cfg.epoch);
+                    if !loss.total.is_finite() {
+                        return Err(TrainError::NonFinite(format!(
+                            "the step returned a non-finite loss {} at {where_}. A run that keeps going trains on \
+                             NaN gradients; this step was not applied and no moment moved",
+                            loss.total
+                        )));
+                    }
+                    if let Some((name, v)) = loss.channels.iter().find(|(_, v)| !v.is_finite()) {
+                        return Err(TrainError::NonFinite(format!(
+                            "non-finite {name} loss {v} at {where_}"
+                        )));
+                    }
+                    group.losses.push(loss.total);
+                    group.channels.push(loss.channels);
+                    micro_batches += 1;
+                    counts.add(&plan.counts);
                 }
-                (_, Some(e)) => return Err(e),
-                (Err(e), None) => return Err(e.into()),
+            } else {
+                for (b_idx, plan) in plans {
+                    let passes = row_passes(provider, &plan.sequences)?;
+                    let mut row_sums = vec![0.0f64; plan.sequences.len()];
+                    for pass in &passes {
+                        let mode = if first_in_group {
+                            BankMode::Overwrite
+                        } else {
+                            BankMode::Add
+                        };
+                        first_in_group = false;
+                        let mut objective_error: Option<TrainError> = None;
+                        if let &[i] = pass.as_slice() {
+                            let seq = &plan.sequences[i];
+                            let job = sequence_job(seq, plan.row_scale);
+                            let result = if seq.hidden_at.is_empty() {
+                                provider.accumulate(&job, mode, None)
+                            } else {
+                                let obj = &mut *objective;
+                                let err = &mut objective_error;
+                                let mut ext =
+                                    |pos: &[u32], hidden: &[f32]| -> Result<Vec<f32>, StepError> {
+                                        obj.hidden_grad(i, pos, hidden, width)
+                                            .map_err(|e| keep_objective_error(err, e))
+                                    };
+                                provider.accumulate(&job, mode, Some(&mut ext))
+                            };
+                            match (result, objective_error) {
+                                (Ok(sum), None) => row_sums[i] = sum,
+                                (_, Some(e)) => return Err(e),
+                                (Err(e), None) => return Err(e.into()),
+                            }
+                            continue;
+                        }
+                        let jobs: Vec<SequenceJob<'_>> = pass
+                            .iter()
+                            .map(|&i| sequence_job(&plan.sequences[i], plan.row_scale))
+                            .collect();
+                        let tokens = plan.sequences[pass[0]].tokens.len();
+                        let result = if pass.iter().all(|&i| plan.sequences[i].hidden_at.is_empty())
+                        {
+                            provider.accumulate_batch(&jobs, mode, None)
+                        } else {
+                            let obj = &mut *objective;
+                            let err = &mut objective_error;
+                            let mut ext =
+                                |flat: &[u32], hidden: &[f32]| -> Result<Vec<f32>, StepError> {
+                                    split_outside(
+                                        flat,
+                                        hidden,
+                                        tokens,
+                                        width,
+                                        pass,
+                                        &mut |i, pos, h| {
+                                            obj.hidden_grad(i, pos, h, width)
+                                                .map_err(|e| keep_objective_error(err, e))
+                                        },
+                                    )
+                                };
+                            provider.accumulate_batch(&jobs, mode, Some(&mut ext))
+                        };
+                        match (result, objective_error) {
+                            (Ok(sums), None) if sums.len() == pass.len() => {
+                                for (&i, sum) in pass.iter().zip(sums) {
+                                    row_sums[i] = sum;
+                                }
+                            }
+                            (Ok(sums), None) => {
+                                return Err(TrainError::Refused(format!(
+                                    "the provider returned {} row sums for a pass of {} sequences",
+                                    sums.len(),
+                                    pass.len()
+                                )));
+                            }
+                            (_, Some(e)) => return Err(e),
+                            (Err(e), None) => return Err(e.into()),
+                        }
+                    }
+                    let loss = objective.close(&row_sums)?;
+                    let where_ = format!("epoch {}, batch {b_idx}", cfg.epoch);
+                    if !loss.total.is_finite() {
+                        return Err(TrainError::NonFinite(format!(
+                            "the step returned a non-finite loss {} at {where_}. A run that keeps going trains on \
+                             NaN gradients; this step was not applied and no moment moved",
+                            loss.total
+                        )));
+                    }
+                    if let Some((name, v)) = loss.channels.iter().find(|(_, v)| !v.is_finite()) {
+                        return Err(TrainError::NonFinite(format!(
+                            "non-finite {name} loss {v} at {where_}"
+                        )));
+                    }
+                    group.losses.push(loss.total);
+                    group.channels.push(loss.channels);
+                    micro_batches += 1;
+                    counts.add(&plan.counts);
+                }
             }
+        } else {
+            let plan = objective.plan_owned(batch)?;
+            if plan.sequences.is_empty() {
+                return Err(TrainError::Refused(format!(
+                    "batch {index} planned no sequence"
+                )));
+            }
+            if first_in_group && let Some(h) = objective.host() {
+                h.zero_grads();
+            }
+            let passes = row_passes(provider, &plan.sequences)?;
+            let mut row_sums = vec![0.0f64; plan.sequences.len()];
+            for pass in &passes {
+                let mode = if first_in_group {
+                    BankMode::Overwrite
+                } else {
+                    BankMode::Add
+                };
+                first_in_group = false;
+                // The objective's own error is kept and preferred over the provider's report of it.
+                let mut objective_error: Option<TrainError> = None;
+                if let &[i] = pass.as_slice() {
+                    let seq = &plan.sequences[i];
+                    let job = sequence_job(seq, plan.row_scale);
+                    let result = if seq.hidden_at.is_empty() {
+                        provider.accumulate(&job, mode, None)
+                    } else {
+                        let obj = &mut *objective;
+                        let err = &mut objective_error;
+                        let mut ext =
+                            |pos: &[u32], hidden: &[f32]| -> Result<Vec<f32>, StepError> {
+                                obj.hidden_grad(i, pos, hidden, width)
+                                    .map_err(|e| keep_objective_error(err, e))
+                            };
+                        provider.accumulate(&job, mode, Some(&mut ext))
+                    };
+                    match (result, objective_error) {
+                        (Ok(sum), None) => row_sums[i] = sum,
+                        (_, Some(e)) => return Err(e),
+                        (Err(e), None) => return Err(e.into()),
+                    }
+                    continue;
+                }
+                let jobs: Vec<SequenceJob<'_>> = pass
+                    .iter()
+                    .map(|&i| sequence_job(&plan.sequences[i], plan.row_scale))
+                    .collect();
+                let tokens = plan.sequences[pass[0]].tokens.len();
+                let result = if pass.iter().all(|&i| plan.sequences[i].hidden_at.is_empty()) {
+                    provider.accumulate_batch(&jobs, mode, None)
+                } else {
+                    let obj = &mut *objective;
+                    let err = &mut objective_error;
+                    let mut ext = |flat: &[u32], hidden: &[f32]| -> Result<Vec<f32>, StepError> {
+                        split_outside(flat, hidden, tokens, width, pass, &mut |i, pos, h| {
+                            obj.hidden_grad(i, pos, h, width)
+                                .map_err(|e| keep_objective_error(err, e))
+                        })
+                    };
+                    provider.accumulate_batch(&jobs, mode, Some(&mut ext))
+                };
+                match (result, objective_error) {
+                    (Ok(sums), None) if sums.len() == pass.len() => {
+                        for (&i, sum) in pass.iter().zip(sums) {
+                            row_sums[i] = sum;
+                        }
+                    }
+                    (Ok(sums), None) => {
+                        return Err(TrainError::Refused(format!(
+                            "the provider returned {} row sums for a pass of {} sequences",
+                            sums.len(),
+                            pass.len()
+                        )));
+                    }
+                    (_, Some(e)) => return Err(e),
+                    (Err(e), None) => return Err(e.into()),
+                }
+            }
+            let loss = objective.close(&row_sums)?;
+            let where_ = format!("epoch {}, batch {index}", cfg.epoch);
+            if !loss.total.is_finite() {
+                return Err(TrainError::NonFinite(format!(
+                    "the step returned a non-finite loss {} at {where_}. A run that keeps going trains on \
+                     NaN gradients; this step was not applied and no moment moved",
+                    loss.total
+                )));
+            }
+            if let Some((name, v)) = loss.channels.iter().find(|(_, v)| !v.is_finite()) {
+                return Err(TrainError::NonFinite(format!(
+                    "non-finite {name} loss {v} at {where_}"
+                )));
+            }
+            group.losses.push(loss.total);
+            group.channels.push(loss.channels);
+            micro_batches += 1;
+            counts.add(&plan.counts);
         }
-        let loss = objective.close(&row_sums)?;
         let where_ = format!("epoch {}, batch {index}", cfg.epoch);
-        if !loss.total.is_finite() {
-            return Err(TrainError::NonFinite(format!(
-                "the step returned a non-finite loss {} at {where_}. A run that keeps going trains on \
-                 NaN gradients; this step was not applied and no moment moved",
-                loss.total
-            )));
-        }
-        if let Some((name, v)) = loss.channels.iter().find(|(_, v)| !v.is_finite()) {
-            return Err(TrainError::NonFinite(format!(
-                "non-finite {name} loss {v} at {where_}"
-            )));
-        }
-        group.losses.push(loss.total);
-        group.channels.push(loss.channels);
-        micro_batches += 1;
-        counts.add(&plan.counts);
         if group.losses.len() < cfg.grad_accum as usize {
             continue;
         }
@@ -1432,6 +1691,7 @@ where
         if let Some(policy) = &cfg.checkpoint {
             let done = optimizer_step - first_step;
             if policy.every > 0 && done.is_multiple_of(policy.every) {
+                let consumed_digest = make_digest(consumed_in_epoch);
                 let state = CheckpointBody {
                     epoch: cfg.epoch,
                     epochs: cfg.epochs,
@@ -1443,7 +1703,9 @@ where
                     loss_log: &log,
                     steps: &steps,
                     channel_log: &channel_log,
-                    consumed: &consumed,
+                    consumed_digest: &consumed_digest,
+                    consumed_n: prior_n + consumed_in_epoch,
+                    shard_digest: shard_digest.as_deref(),
                     epoch_link: epoch_link.as_ref(),
                 };
                 last_checkpoint = Some(write_checkpoint(
@@ -1473,6 +1735,8 @@ where
     }
 
     let next_index = last_index.map_or(start_index, |i| i + 1);
+    let consumed_digest = make_digest(consumed_in_epoch);
+    let consumed_n = prior_n + consumed_in_epoch;
     let wall = clock.elapsed_s()?;
     if let Some(policy) = &cfg.checkpoint {
         // A call that took no step (resumed at the cap, at the end of the schedule, or right
@@ -1503,7 +1767,9 @@ where
                 loss_log: &log,
                 steps: &steps,
                 channel_log: &channel_log,
-                consumed: &consumed,
+                consumed_digest: &consumed_digest,
+                consumed_n,
+                shard_digest: shard_digest.as_deref(),
                 epoch_link: epoch_link.as_ref(),
             };
             last_checkpoint = Some(write_checkpoint(
@@ -1528,8 +1794,8 @@ where
         loss_log: log,
         steps,
         channel_log,
-        consumed_digest: consumed.hexdigest(),
-        consumed_n: consumed.n_folded(),
+        consumed_digest,
+        consumed_n,
         next_index,
         wall_clock_s: wall,
         final_checkpoint: last_checkpoint,
@@ -1766,7 +2032,9 @@ struct CheckpointBody<'a> {
     loss_log: &'a LossLog,
     steps: &'a [StepRecord],
     channel_log: &'a [(String, Vec<f64>)],
-    consumed: &'a ConsumedPrefix,
+    consumed_digest: &'a str,
+    consumed_n: u64,
+    shard_digest: Option<&'a str>,
     epoch_link: Option<&'a EpochLink>,
 }
 
@@ -1847,7 +2115,7 @@ fn write_checkpoint<P: StepProvider, O: Objective>(
             optimizer_step: body.optimizer_step,
             seed: body.seed,
             epoch: body.epoch,
-            consumed_digest: body.consumed.hexdigest(),
+            consumed_digest: body.consumed_digest.to_owned(),
         },
     )?;
     let mut provider_files = Vec::new();
@@ -1925,6 +2193,7 @@ fn write_checkpoint<P: StepProvider, O: Objective>(
     // Only a run of several epochs records its count: a one-epoch body is byte-for-byte what it
     // was before epochs existed.
     let epochs_json = (body.epochs > 1).then(|| ("epochs", Value::from(body.epochs)));
+    let shard_digest_json = body.shard_digest.map(|d| ("shard_digest", Value::from(d)));
     let body_json = obj([
         ("format", Value::from(CHECKPOINT_FORMAT)),
         ("epoch", Value::from(body.epoch)),
@@ -1959,8 +2228,8 @@ fn write_checkpoint<P: StepProvider, O: Objective>(
                 .map(|(n, vs)| Ok((n.clone(), hex_list(vs)?)))
                 .collect::<Result<Vec<_>, PyJsonError>>()?)?,
         ),
-        ("consumed_digest", Value::from(body.consumed.hexdigest())),
-        ("consumed_n", Value::from(body.consumed.n_folded())),
+        ("consumed_digest", Value::from(body.consumed_digest)),
+        ("consumed_n", Value::from(body.consumed_n)),
         ("provider_files", obj(provider_files)?),
         (
             "host_entries",
@@ -1975,14 +2244,15 @@ fn write_checkpoint<P: StepProvider, O: Objective>(
                             ("adamw_steps", Value::from(s.steps)),
                         ])
                     })
-                    .collect::<Result<_, PyJsonError>>()?,
+                    .collect::<Result<Vec<_>, PyJsonError>>()?,
             ),
         ),
         ("host_sha256", Value::from(hex(&sha256(&host_bytes)))),
     ]
     .into_iter()
     .chain(epoch_link_json)
-    .chain(epochs_json))?;
+    .chain(epochs_json)
+    .chain(shard_digest_json))?;
     write_synced(
         &staging.join("trainer.json"),
         dumps(&body_json, CANONICAL)?.as_bytes(),
@@ -2090,7 +2360,13 @@ impl ResumeState {
                 self.epochs
             )));
         }
-        self.consumed_digest = link.prefix().hexdigest();
+        self.consumed_digest = cursor_digest(
+            Some(link.as_pair()),
+            self.shard_digest.as_deref(),
+            self.seed,
+            epoch,
+            0,
+        );
         self.epoch_link = Some(link);
         self.epoch = epoch;
         self.next_index = 0;
@@ -2125,7 +2401,14 @@ impl ResumeState {
         let advanced = c.epoch.checked_add(1) == Some(self.epoch)
             && self.next_index == 0
             && self.epoch_link.as_ref().is_some_and(|l| {
-                l.digest == c.consumed_digest && l.prefix().hexdigest() == self.consumed_digest
+                l.digest == c.consumed_digest
+                    && cursor_digest(
+                        Some(l.as_pair()),
+                        self.shard_digest.as_deref(),
+                        self.seed,
+                        self.epoch,
+                        0,
+                    ) == self.consumed_digest
             });
         if advanced {
             return Ok(());
@@ -2352,6 +2635,14 @@ impl ResumeState {
             .as_str()
             .map_err(|_| TrainError::Refused("consumed_digest".into()))?
             .to_string();
+        let shard_digest = match v.field_opt("shard_digest").map_err(|e| io(p, e))? {
+            None => None,
+            Some(s) => Some(
+                s.as_str()
+                    .map_err(|_| TrainError::Refused("shard_digest".into()))?
+                    .to_string(),
+            ),
+        };
         let state = Self {
             dir: ckpt_dir.to_path_buf(),
             epoch,
@@ -2373,6 +2664,7 @@ impl ResumeState {
                 consumed_digest: consumed_digest.clone(),
             },
             consumed_digest,
+            shard_digest,
             host_entries,
             host_values,
             host_state,
