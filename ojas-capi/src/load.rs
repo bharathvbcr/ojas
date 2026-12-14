@@ -287,7 +287,7 @@ pub(crate) fn placement(f: &Fields<'_>) -> Result<Placement, String> {
             if crate::external::has_external_provider(DEVICE_CUDA) {
                 DeviceKind::External(DEVICE_CUDA)
             } else {
-                return Err(CUDA_REFUSED.to_string());
+                return Err(crate::cuda_refused());
             }
         }
         DEVICE_CPU_AUTO => {
@@ -315,12 +315,18 @@ pub(crate) fn placement(f: &Fields<'_>) -> Result<Placement, String> {
         Some(other) => return Err(format!("load: unknown numerics {other}")),
     };
     if numerics == Some(Numerics::Exact) && !matches!(device, DeviceKind::Cpu { .. }) {
-        return Err(
+        let refusal_device = match device {
+            DeviceKind::Metal => Some(crate::RefusalDevice::Metal),
+            DeviceKind::Wgpu => Some(crate::RefusalDevice::Wgpu),
+            DeviceKind::External(DEVICE_CUDA) => Some(crate::RefusalDevice::Cuda),
+            _ => None,
+        };
+        return Err(crate::refusal(
+            crate::Refusal::unsupported(refusal_device, crate::RefusalReason::UnsupportedNumerics),
             "load: Numerics::Exact is supported only on CPU devices; use a CPU device \
              (DeviceCPU, DeviceCPUParallel, or DeviceCPUAuto) for Exact numerics, or \
-             Numerics::Fast / default on GPU backends"
-                .to_string(),
-        );
+             Numerics::Fast / default on GPU backends",
+        ));
     }
     Ok(Placement {
         device,
@@ -355,7 +361,7 @@ pub(crate) fn preflight(op: &str, placement: &Placement, spec: &ModelSpec) -> Re
         // `validate` proved head_dim fits u32.
         let head_dim = u32::try_from(spec.head_dim).unwrap_or(u32::MAX);
         ojas_core::refuse_unsupported_metal_general_head_dim(BackendId::Metal, head_dim)
-            .map_err(|e| crate::ojas_error(op, &e))?;
+            .map_err(|e| crate::ojas_error_on(op, &e, Some(crate::RefusalDevice::Metal)))?;
     }
     let bytes = ojas_model::param_bytes(spec).map_err(|e| crate::ojas_error(op, &e))?;
     if bytes > placement.budget_bytes {
