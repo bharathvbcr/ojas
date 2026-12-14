@@ -107,10 +107,15 @@ fn the_call_table_covers_every_op() {
     // `sqrt`, `exp`, `log`, `dropout`, `mse_loss`, `l1_loss`,
     // `huber_loss`, forward and backward; #55 and #67 both add these twenty,
     // one set of trait methods): compute ops named nowhere in this file, so
-    // they are polled and `refused` rises by 25 in all.
+    // they are polled and `refused` rises by 25 in all. 167 since the 26
+    // native math, reduction, matmul, and loss ops (`broadcast_sub`,
+    // `broadcast_div`, `abs`, `neg`, `clamp`, `reduce_max`, `reduce_min`,
+    // `log_softmax`, `matmul`, `bce_loss`, `bce_with_logits`, `kl_div`,
+    // `nll_loss`, forward and backward): compute ops named nowhere in this
+    // file, so they are polled and `refused` rises by 26.
     assert_eq!(
         ops.len(),
-        141,
+        167,
         "op count changed: pin the new op's admission"
     );
 }
@@ -217,8 +222,10 @@ fn a_tripped_gate_refuses_polling_ops_without_repolling_and_keeps_commit_ops_ope
     // finishes `Trainer::step` via `ojas_core::lend` after `sync` (109 refused);
     // 110 since `upload_from` (115 ops less the five in `NEVER_POLL`), polled as
     // `upload` is; 111 since `linear_accumulate` (116 ops less five); 136 since
-    // the 25 ops above (141 ops less the five in `NEVER_POLL`).
-    assert_eq!(refused, 136);
+    // the 25 ops above (141 ops less the five in `NEVER_POLL`); 162 since the
+    // 26 ops above (167 ops less the five in `NEVER_POLL`), none in
+    // `NEVER_POLL`.
+    assert_eq!(refused, 162);
     assert_eq!(
         polls.load(Ordering::SeqCst),
         1,
