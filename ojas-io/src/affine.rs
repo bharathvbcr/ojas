@@ -32,24 +32,37 @@ const OP: &str = "read_affine_quantized";
 #[non_exhaustive]
 pub enum AffineLoadError {
     /// A tensor of the linear (`<prefix>.weight`, `.scales` or `.biases`) is not in the file.
-    Missing { name: String },
+    Missing {
+        /// Name (`name`).
+        name: String,
+    },
     /// A tensor has the wrong dtype.
     Dtype {
+        /// Name (`name`).
         name: String,
+        /// Expected (`expected`).
         expected: StDtype,
+        /// Got (`got`).
         got: StDtype,
     },
     /// A tensor's shape is not the one the caller's `[out, in]` and spec require. `detail` names
     /// the width and group size the stored shapes imply, where they imply one.
     Layout {
+        /// Name (`name`).
         name: String,
+        /// Expected (`expected`).
         expected: Vec<usize>,
+        /// Got (`got`).
         got: Vec<u64>,
+        /// Detail (`detail`).
         detail: String,
     },
     /// The `quantization` block of the config is absent where required, malformed, unknown in a
     /// key, or names a mode, width or group size this reader does not support.
-    Config { detail: String },
+    Config {
+        /// Detail (`detail`).
+        detail: String,
+    },
     /// Reading the file failed, or it is not what its header says. Keeps the source and the
     /// refusal flag of the [`IoError`].
     Io(IoError),

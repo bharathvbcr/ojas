@@ -153,11 +153,10 @@ fn four_worker_dp_matches_single_device_gradient_accumulation() {
             .unwrap();
 
         assert_eq!(out.replica_metrics.len(), world);
-        assert!(
-            out.replica_metrics
-                .iter()
-                .all(|l| l.is_finite() && *l >= 0.0)
-        );
+        assert!(out
+            .replica_metrics
+            .iter()
+            .all(|l| l.is_finite() && *l >= 0.0));
 
         // Averaged gradient must match single-device f64 accumulation bit-for-bit.
         let dp_grad_vals = out.avg_grads[0].to_f32_vec().unwrap();

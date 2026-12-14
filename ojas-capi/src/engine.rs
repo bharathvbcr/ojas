@@ -6,7 +6,7 @@
 //! | 2 | retired (the payload-only Step); not registered | |
 //! | 3 GENERATE | `id: u64, mode: u32 = 1, n: u32, logits: [f32; n]` | `token: u32` |
 //! | 4 FREE | `id: u64` | empty |
-//! | 5 PANIC | anything | (panics) |
+//! | 5 | retired (formerly test-only PANIC); not registered | |
 //! | 6 NEW | spec fields, `seed`, placement fields | `id: u64, tensors: u32, budget: u64` |
 //! | 7 TRAIN_OPEN | `id: u64`, train fields | empty |
 //! | 8 TRAIN_STEP | `id: u64, mode: u32`, caller tokens for mode 1 | [`crate::train::StepOut`], 40 bytes |
@@ -18,6 +18,12 @@
 //! | 14 INSPECT | relative path | `tensors: u32` |
 //! | 15 SET_MEMORY_CEILING | `bytes: u64` | empty |
 //! | 16 SYSTEM_PROFILE | empty, `budget: u64`, or `budget: u64, flags: u32` | [`crate::profile`] record |
+//! | 17 DECODER_OPEN | `id: u64, {capacity?, temperature?, top_k?, top_p?, seed?, stop?}` | `capacity: u32` |
+//! | 18 DECODER_STEP | `id: u64, mode: u32, {prompt?, temperature?, top_k?, top_p?, seed?, stop?}` | `token: u32, is_stop: u8, kv_len: u32` (mode 0) or `kv_len: u32` (mode 1) |
+//! | 19 DECODER_LEN | `id: u64` | `kv_len: u32` |
+//! | 20 DECODER_TRUNCATE | `id: u64, len: u32` | empty |
+//! | 21 DECODER_RESET | `id: u64` | empty |
+//! | 22 DECODER_CLOSE | `id: u64` | empty |
 //!
 //! A new session's `budget` is the bytes its budget allows: the caller's
 //! `budget` (or the default), or less when the device plan cut it to the
@@ -41,28 +47,34 @@ use crate::gate::Check;
 use crate::generate::{self, GEN_LOGITS};
 use crate::{load, session, tokenize, train};
 
+/// Constant `OP_LOAD`.
 pub const OP_LOAD: u32 = 1;
 /// Retired with the payload-only Step that computed a loss of the caller's
 /// logits without a model. Not registered; the number is not reused.
 pub const OP_STEP_RETIRED: u32 = 2;
+/// Constant `OP_GENERATE`.
 pub const OP_GENERATE: u32 = 3;
+/// Constant `OP_FREE`.
 pub const OP_FREE: u32 = 4;
-/// Panics so the Go tests can observe a poisoned handle. Not a model op.
-///
-/// This opcode stays in the default engine. `TestPoisonDropsSession` reaches
-/// it through the staticlib (`cargo build -p ojas-gusset-engine`), which is
-/// not built with `cfg(test)`. A `panic-hook` feature that is off by default
-/// would leave opcode 5 unregistered there, and `poisonHandle` could not
-/// poison the handle. Gating it would break that test, so it stays.
-pub const OP_PANIC: u32 = 5;
+// Opcode 5 (formerly test-only PANIC) is retired and not registered; tests
+// trigger panics through gusset's opt-in diagnostic engine instead.
+/// Constant `OP_NEW`.
 pub const OP_NEW: u32 = 6;
+/// Constant `OP_TRAIN_OPEN`.
 pub const OP_TRAIN_OPEN: u32 = 7;
+/// Constant `OP_TRAIN_STEP`.
 pub const OP_TRAIN_STEP: u32 = 8;
+/// Constant `OP_SAVE`.
 pub const OP_SAVE: u32 = 9;
+/// Constant `OP_RESUME`.
 pub const OP_RESUME: u32 = 10;
+/// Constant `OP_TOKENIZER`.
 pub const OP_TOKENIZER: u32 = 11;
+/// Constant `OP_TOKENIZE`.
 pub const OP_TOKENIZE: u32 = 12;
+/// Constant `OP_SAMPLE`.
 pub const OP_SAMPLE: u32 = 13;
+/// Constant `OP_INSPECT`.
 pub const OP_INSPECT: u32 = 14;
 /// Replace the process-wide memory ceiling every session budget draws from
 /// ([`session::set_memory_ceiling`]). Refused for 0 and while any model is
@@ -71,12 +83,23 @@ pub const OP_SET_MEMORY_CEILING: u32 = 15;
 /// Read the host profile and the plan for a caller budget
 /// (`crate::profile::profile_request`). Reads only.
 pub const OP_SYSTEM_PROFILE: u32 = 16;
+/// Open a persistent [`ojas_infer::DeviceDecoder`] on a session.
+pub const OP_DECODER_OPEN: u32 = 17;
+/// Advance or prefill a session's open decoder by one step.
+pub const OP_DECODER_STEP: u32 = 18;
+/// Query the current KV-cache length of a session's open decoder.
+pub const OP_DECODER_LEN: u32 = 19;
+/// Truncate a session's open decoder KV cache to a shorter length.
+pub const OP_DECODER_TRUNCATE: u32 = 20;
+/// Reset a session's open decoder KV cache to length 0 while keeping buffers.
+pub const OP_DECODER_RESET: u32 = 21;
+/// Close a session's open decoder and release its KV-cache memory.
+pub const OP_DECODER_CLOSE: u32 = 22;
 
-const OPCODES: [u32; 15] = [
+const OPCODES: [u32; 20] = [
     OP_LOAD,
     OP_GENERATE,
     OP_FREE,
-    OP_PANIC,
     OP_NEW,
     OP_TRAIN_OPEN,
     OP_TRAIN_STEP,
@@ -88,8 +111,15 @@ const OPCODES: [u32; 15] = [
     OP_INSPECT,
     OP_SET_MEMORY_CEILING,
     OP_SYSTEM_PROFILE,
+    OP_DECODER_OPEN,
+    OP_DECODER_STEP,
+    OP_DECODER_LEN,
+    OP_DECODER_TRUNCATE,
+    OP_DECODER_RESET,
+    OP_DECODER_CLOSE,
 ];
 
+/// Executes or returns install engine.
 pub fn install_engine() -> Result<(), String> {
     static INSTALLED: Mutex<bool> = Mutex::new(false);
     let mut installed = INSTALLED
@@ -136,7 +166,7 @@ pub(crate) fn session_result(session: session::Session) -> Vec<u8> {
 /// Calls that allocate model-sized memory. Under critical memory pressure
 /// they are refused before any work; FREE, SAVE and the queries still run,
 /// so a host can always release memory and checkpoint.
-const ALLOCATING_OPS: [u32; 7] = [
+const ALLOCATING_OPS: [u32; 8] = [
     OP_LOAD,
     OP_NEW,
     OP_TRAIN_OPEN,
@@ -144,6 +174,7 @@ const ALLOCATING_OPS: [u32; 7] = [
     OP_RESUME,
     OP_SAMPLE,
     OP_GENERATE,
+    OP_DECODER_OPEN,
 ];
 
 /// Refuse `opcode` when it allocates and the kernel reports critical
@@ -174,7 +205,6 @@ fn dispatch_bytes(ctx: &JobContext, input: &[u8]) -> Result<Vec<u8>, String> {
         OP_LOAD => load::load_request(input, check).map(session_result),
         OP_GENERATE => op_generate(input),
         OP_FREE => op_free(input),
-        OP_PANIC => panic!("ojas: induced panic"),
         OP_NEW => load::new_request(input, check).map(session_result),
         OP_TRAIN_OPEN => train::open_request(input, check).map(|()| Vec::new()),
         OP_TRAIN_STEP => train::step_request(input, check).map(train::StepOut::to_bytes),
@@ -190,6 +220,18 @@ fn dispatch_bytes(ctx: &JobContext, input: &[u8]) -> Result<Vec<u8>, String> {
         }
         OP_SET_MEMORY_CEILING => op_set_memory_ceiling(input),
         OP_SYSTEM_PROFILE => crate::profile::profile_request(input, check),
+        OP_DECODER_OPEN => {
+            generate::decoder_open_request(input, check).map(|cap| cap.to_le_bytes().to_vec())
+        }
+        OP_DECODER_STEP => generate::decoder_step_request(input, check),
+        OP_DECODER_LEN => {
+            generate::decoder_len_request(input, check).map(|len| len.to_le_bytes().to_vec())
+        }
+        OP_DECODER_TRUNCATE => {
+            generate::decoder_truncate_request(input, check).map(|()| Vec::new())
+        }
+        OP_DECODER_RESET => generate::decoder_reset_request(input, check).map(|()| Vec::new()),
+        OP_DECODER_CLOSE => generate::decoder_close_request(input, check).map(|()| Vec::new()),
         other => Err(format!("unknown opcode {other}")),
     }
 }
@@ -268,4 +310,17 @@ pub(crate) fn context_with(opcode: u32, flag: Arc<AtomicBool>) -> JobContext {
         ..CallHeader::default()
     };
     JobContext::new(header, flag)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retired_opcode_5_is_refused() {
+        assert!(!OPCODES.contains(&5));
+        let ctx = context_for(5, false);
+        let err = dispatch(&ctx, &[]).expect_err("opcode 5 must fail closed");
+        assert_eq!(err, "unknown opcode 5");
+    }
 }

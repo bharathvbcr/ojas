@@ -22,26 +22,53 @@ pub enum DpError {
     /// Invalid coordinator configuration.
     InvalidConfig(String),
     /// The number of backends or micro-batches did not match `world_size`.
-    ReplicaCountMismatch { expected: usize, got: usize },
+    ReplicaCountMismatch {
+        /// Expected replica count.
+        expected: usize,
+        /// Actual replica count provided.
+        got: usize,
+    },
     /// A replica returned a different number of gradient tensors than parameters.
     ParamCountMismatch {
+        /// Zero-based replica index.
         replica: usize,
+        /// Expected number of parameter gradients.
         expected: usize,
+        /// Actual number of gradients returned.
         got: usize,
     },
     /// A replica gradient tensor had a different shape or dtype than replica 0.
     ShapeMismatch {
+        /// Zero-based replica index.
         replica: usize,
+        /// Zero-based parameter index.
         param: usize,
+        /// Expected tensor shape.
         expected: Vec<usize>,
+        /// Actual tensor shape returned by the replica.
         got: Vec<usize>,
     },
     /// A replica produced a non-finite (`NaN` or `±Inf`) gradient value.
-    NonFiniteGradient { replica: usize, param: usize },
+    NonFiniteGradient {
+        /// Zero-based replica index.
+        replica: usize,
+        /// Zero-based parameter index.
+        param: usize,
+    },
     /// A backend call failed on `replica`.
-    Backend { replica: usize, source: OjasError },
+    Backend {
+        /// Zero-based replica index.
+        replica: usize,
+        /// Underlying backend error.
+        source: OjasError,
+    },
     /// The user-supplied micro-batch closure returned an error on `replica`.
-    Step { replica: usize, detail: String },
+    Step {
+        /// Zero-based replica index.
+        replica: usize,
+        /// Error detail returned by the step closure.
+        detail: String,
+    },
 }
 
 impl fmt::Display for DpError {

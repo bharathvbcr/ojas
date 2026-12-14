@@ -32,31 +32,37 @@ fn config() -> TrainConfig {
     TrainConfig::nanolab(2, 32, 2, 1337, schedule)
 }
 
-/// Per-step `(loss, readbacks)` of the tiny spec on `backend`.
-fn run<B: Backend>(backend: B) -> Vec<(f32, u64)> {
+/// Per-step `(loss, total_reads, in_place_lends)` of the tiny spec on `backend`.
+fn run<B: Backend>(backend: B) -> Vec<(f32, u64, u64)> {
     let spec = ModelSpec::tiny();
     let params = init_params(&spec, 5, &Budget::new(1 << 30)).unwrap();
     let (_tmp, bin) = token_bin(20_000, 256);
     let mut t = Trainer::new(backend, spec, &params, bin, config()).unwrap();
     (0..STEPS)
         .map(|_| {
-            let before = t.backend().budget().device_readbacks().0;
+            let b = t.backend().budget().clone();
+            let (r0, l0) = (b.device_readbacks().0, b.host_lends().0);
             let r = t.step().unwrap();
-            let after = t.backend().budget().device_readbacks().0;
-            (r.loss, after - before)
+            let (r1, l1) = (b.device_readbacks().0, b.host_lends().0);
+            (r.loss, (r1 - r0) + (l1 - l0), l1 - l0)
         })
         .collect()
 }
 
-fn check(name: &str, device: &[(f32, u64)]) {
+fn check(name: &str, in_place: bool, device: &[(f32, u64, u64)]) {
     let cpu = run(CpuBackend::new(Budget::new(1 << 30)).with_numerics(Numerics::Exact));
-    for (step, ((dl, reads), (cl, _))) in device.iter().zip(&cpu).enumerate() {
+    for (step, ((dl, reads, lends), (cl, _, _))) in device.iter().zip(&cpu).enumerate() {
         eprintln!(
             "{name} step {step}: device {dl:.7} cpu {cl:.7} |d| {:.2e}",
             (dl - cl).abs()
         );
         assert!((dl - cl).abs() <= TOL, "{name} step {step}: {dl} vs {cl}");
-        assert_eq!(*reads, 1, "{name} step {step}: readbacks");
+        assert_eq!(*reads, 1, "{name} step {step}: total reads");
+        assert_eq!(
+            *lends,
+            u64::from(in_place),
+            "{name} step {step}: in-place lends"
+        );
     }
 }
 
@@ -68,7 +74,7 @@ fn wgpu_tiny_five_steps_match_cpu() {
         "WgpuBackend::open",
         ojas_wgpu::WgpuBackend::open(Budget::new(1 << 30)),
     ) {
-        check("wgpu", &run(gpu));
+        check("wgpu", false, &run(gpu));
     }
 }
 
@@ -81,7 +87,7 @@ fn metal_tiny_five_steps_match_cpu() {
         "MetalBackend::new",
         ojas_metal::MetalBackend::new(Budget::new(1 << 30)),
     ) {
-        check("metal", &run(gpu));
+        check("metal", true, &run(gpu));
     }
 }
 

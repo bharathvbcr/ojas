@@ -20,15 +20,23 @@ use std::fmt;
 
 use ojas_io::json::JsonValue as Value;
 
-use super::pyjson::{PyJsonError, float, obj};
+use super::pyjson::{float, obj, PyJsonError};
 
 /// `run_control.MAX_LOSS_POINTS`: one loss point per optimizer step bounds the schedule too.
 pub const MAX_LOSS_POINTS: u64 = 5_000_000;
 
 #[derive(Debug, Clone, PartialEq)]
+/// Enumeration `ScheduleError`.
 pub enum ScheduleError {
+    /// `Invalid` variant (invalid).
     Invalid(String),
-    PastEnd { step: u64, total: u64 },
+    /// Requested step is past the total scheduled steps.
+    PastEnd {
+        /// Requested step index.
+        step: u64,
+        /// Total number of scheduled steps.
+        total: u64,
+    },
 }
 
 impl fmt::Display for ScheduleError {
@@ -60,16 +68,27 @@ pub enum Decay {
     /// `gamma^k`, `k = (step - warmup) / every` (integer division): the rate is multiplied by
     /// `gamma` every `every` steps. Evaluated with `f64::powi`, not with a Python `**` oracle;
     /// the two may differ in the last bit.
-    Step { every: u64, gamma: f64 },
+    Step {
+        /// Every (`every`).
+        every: u64,
+        /// Gamma (`gamma`).
+        gamma: f64,
+    },
     /// `gamma^(step - warmup)`: smooth per-step exponential decay after warmup.
-    Exponential { gamma: f64 },
+    Exponential {
+        /// Multiplicative decay factor per step (`gamma`).
+        gamma: f64,
+    },
     /// Two-phase cosine 1cycle schedule (Smith & Topin, 2019; PyTorch `OneCycleLR`):
     /// cosine rise from `peak_lr / div_factor` to `peak_lr` over the first `pct_start`
     /// fraction of `total_steps`, followed by cosine decay to
     /// `(peak_lr / div_factor / final_div_factor).max(min_lr)`.
     OneCycle {
+        /// Fraction of `total_steps` spent rising to `peak_lr`.
         pct_start: f64,
+        /// Initial learning rate divisor (`initial_lr = peak_lr / div_factor`).
         div_factor: f64,
+        /// Final learning rate divisor (`final_lr = initial_lr / final_div_factor`).
         final_div_factor: f64,
     },
 }
@@ -346,18 +365,23 @@ impl LrSchedule {
         )
     }
 
+    /// Executes or returns peak lr.
     pub fn peak_lr(&self) -> f64 {
         self.peak_lr
     }
+    /// Executes or returns total steps.
     pub fn total_steps(&self) -> u64 {
         self.total_steps
     }
+    /// Executes or returns warmup steps.
     pub fn warmup_steps(&self) -> u64 {
         self.warmup_steps
     }
+    /// Executes or returns min lr.
     pub fn min_lr(&self) -> f64 {
         self.min_lr
     }
+    /// Executes or returns decay.
     pub fn decay(&self) -> Decay {
         self.decay
     }
@@ -462,14 +486,23 @@ pub enum ThresholdMode {
 /// Configuration for [`ReduceOnPlateau`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ReduceOnPlateauConfig {
+    /// Initial learning rate before any reductions.
     pub initial_lr: f64,
+    /// Whether lower (`Min`) or higher (`Max`) metric values represent improvement.
     pub mode: PlateauMode,
+    /// Multiplicative factor applied when reducing the learning rate (`(0, 1)`).
     pub factor: f64,
+    /// Number of non-improving observations allowed before reducing the learning rate.
     pub patience: u64,
+    /// Minimum change required to qualify as a metric improvement.
     pub threshold: f64,
+    /// How `threshold` is interpreted (`Rel` or `Abs`).
     pub threshold_mode: ThresholdMode,
+    /// Number of observations to wait after a reduction before resuming normal monitoring.
     pub cooldown: u64,
+    /// Lower bound on the learning rate.
     pub min_lr: f64,
+    /// Minimum absolute change required to apply a learning-rate update.
     pub eps: f64,
 }
 
@@ -491,41 +524,49 @@ impl ReduceOnPlateauConfig {
         }
     }
 
+    /// Set the monitored metric direction (`Min` or `Max`).
     pub fn with_mode(mut self, mode: PlateauMode) -> Self {
         self.mode = mode;
         self
     }
 
+    /// Set the multiplicative decay factor applied on plateau.
     pub fn with_factor(mut self, factor: f64) -> Self {
         self.factor = factor;
         self
     }
 
+    /// Set the number of non-improving observations before reducing the learning rate.
     pub fn with_patience(mut self, patience: u64) -> Self {
         self.patience = patience;
         self
     }
 
+    /// Set the minimum metric improvement threshold.
     pub fn with_threshold(mut self, threshold: f64) -> Self {
         self.threshold = threshold;
         self
     }
 
+    /// Set whether `threshold` is relative (`Rel`) or absolute (`Abs`).
     pub fn with_threshold_mode(mut self, threshold_mode: ThresholdMode) -> Self {
         self.threshold_mode = threshold_mode;
         self
     }
 
+    /// Set the cooldown period after each learning-rate reduction.
     pub fn with_cooldown(mut self, cooldown: u64) -> Self {
         self.cooldown = cooldown;
         self
     }
 
+    /// Set the lower bound on the learning rate.
     pub fn with_min_lr(mut self, min_lr: f64) -> Self {
         self.min_lr = min_lr;
         self
     }
 
+    /// Set the minimum absolute learning-rate change required to apply an update.
     pub fn with_eps(mut self, eps: f64) -> Self {
         self.eps = eps;
         self

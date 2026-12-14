@@ -89,25 +89,35 @@ pub struct PackRequest<'a> {
 /// The source of a quantised base, as the manifest records it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SourceRecord {
+    /// File name (`file_name`).
     pub file_name: String,
+    /// Sha256 (`sha256`).
     pub sha256: String,
+    /// Config sha256 (`config_sha256`).
     pub config_sha256: String,
 }
 
 /// The packed file, as the manifest records it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackedRecord {
+    /// File name (`file_name`).
     pub file_name: String,
+    /// Sha256 (`sha256`).
     pub sha256: String,
+    /// Content digest (`content_digest`).
     pub content_digest: String,
+    /// Config sha256 (`config_sha256`).
     pub config_sha256: String,
 }
 
 /// The twin file, as the manifest records it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TwinRecord {
+    /// File name (`file_name`).
     pub file_name: String,
+    /// Sha256 (`sha256`).
     pub sha256: String,
+    /// Content digest (`content_digest`).
     pub content_digest: String,
 }
 
@@ -115,12 +125,19 @@ pub struct TwinRecord {
 /// constants of the schema: checked on parse, not stored.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuantBaseManifest {
+    /// Quantiser id (`quantiser_id`).
     pub quantiser_id: String,
+    /// Oracle mlx version (`oracle_mlx_version`).
     pub oracle_mlx_version: String,
+    /// Bits (`bits`).
     pub bits: u32,
+    /// Group size (`group_size`).
     pub group_size: usize,
+    /// Source (`source`).
     pub source: SourceRecord,
+    /// Packed (`packed`).
     pub packed: PackedRecord,
+    /// Twin (`twin`).
     pub twin: TwinRecord,
     /// The quantised tensors' Hugging Face names, sorted.
     pub wrapped: Vec<String>,
@@ -134,36 +151,73 @@ pub struct QuantBaseManifest {
 pub enum QuantBaseError {
     /// The source file's sha256 is not the expected one.
     SourceSha {
+        /// File (`file`).
         file: String,
+        /// Expected (`expected`).
         expected: String,
+        /// Found (`found`).
         found: String,
     },
     /// The source is an index or one shard of several; only a single-file base is packed.
-    ShardedSource { file: String },
+    ShardedSource {
+        /// File (`file`).
+        file: String,
+    },
     /// The source is already quantised: its config has a quantization block, or it stores a
     /// `.scales` / `.biases` tensor, or a wrapped weight is `U32`.
-    AlreadyQuantised { detail: String },
+    AlreadyQuantised {
+        /// Detail (`detail`).
+        detail: String,
+    },
     /// No tensor is a wrapped linear under the prefix: a wrong prefix would otherwise make a pure
     /// copy.
-    NoWrapped { prefix: String },
+    NoWrapped {
+        /// Prefix (`prefix`).
+        prefix: String,
+    },
     /// A wrapped weight that is not BF16, or not `[out, in]` with `in % 64 == 0`.
-    BadWrapped { name: String, detail: String },
+    BadWrapped {
+        /// Name (`name`).
+        name: String,
+        /// Detail (`detail`).
+        detail: String,
+    },
     /// A non-finite weight, a group with no finite scale, or a group whose twin values could
     /// exceed `bf16::MAX` (`|s|·qmax + |b| > bf16::MAX`).
-    NonFinite { name: String, detail: String },
+    NonFinite {
+        /// Name (`name`).
+        name: String,
+        /// Detail (`detail`).
+        detail: String,
+    },
     /// The output directory exists and is not empty.
-    OutDirNotEmpty { path: PathBuf },
+    OutDirNotEmpty {
+        /// Path (`path`).
+        path: PathBuf,
+    },
     /// The spec is not one this writer packs (a group size other than 64).
-    Spec { detail: String },
+    Spec {
+        /// Detail (`detail`).
+        detail: String,
+    },
     /// The source config is unreadable or not a JSON object with members.
-    Config { detail: String },
+    Config {
+        /// Detail (`detail`).
+        detail: String,
+    },
     /// The manifest is unreadable, malformed, or of another schema.
-    Manifest { detail: String },
+    Manifest {
+        /// Detail (`detail`).
+        detail: String,
+    },
     /// Verify: `field` differs between what the source re-derives (or the code's constant) and
     /// what the manifest or the file on disk holds.
     Mismatch {
+        /// Field (`field`).
         field: String,
+        /// Expected (`expected`).
         expected: String,
+        /// Found (`found`).
         found: String,
     },
     /// A file-system or format failure.
