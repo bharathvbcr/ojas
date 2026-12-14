@@ -244,3 +244,13 @@
       border-left: 2px solid #f43f5e;
       margin-left: -1px;
     }
+
+    /* WCAG 2.2 SC 1.4.1 Use of Color (G182): non-color resting underline for inline links. */
+    .ojas-inline-link {
+      text-decoration: underline;
+      text-underline-offset: 2px;
+      transition: color 0.15s ease;
+    }
+    .ojas-inline-link:hover {
+      color: #fff;
+    }
