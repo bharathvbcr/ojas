@@ -11,8 +11,9 @@ use common::*;
 use ojas_simd::{
     bf16_gemm_tile, bf16_gemm_tile_scratch, bf16_gemm_tile_with, bf16_syrk_tile,
     bf16_syrk_tile_with, sgemm_tile, sgemm_tile_with, ssyrk_tile, ssyrk_tile_with,
-    with_bf16_gemm_tiles, with_bf16_syrk_tiles, with_sgemm_tiles, with_sgemm_tiles_with,
-    with_ssyrk_tiles, Backend, Bf16Backend, SimdError,
+    with_bf16_gemm_tiles, with_bf16_gemm_tiles_with, with_bf16_syrk_tiles,
+    with_bf16_syrk_tiles_with, with_sgemm_tiles, with_sgemm_tiles_with, with_ssyrk_tiles, Backend,
+    Bf16Backend, SimdError,
 };
 
 fn round_bf16(v: f32) -> f32 {
@@ -492,4 +493,310 @@ fn bf16_gemm_and_syrk_match_f64_reference_and_are_thread_invariant() {
 
     assert_eq!(bf16_gemm_tile_scratch(0, 8, 8), 0);
     assert!(bf16_gemm_tile_scratch(32, 32, 32) > 0);
+}
+
+#[test]
+fn with_bf16_gemm_tiles_fences_late_worker_and_unwind() {
+    let a = vec![1.0f32; 16 * 16];
+    let b = vec![2.0f32; 16 * 16];
+    let mut c = vec![0.0f32; 16 * 16];
+    let mut escaped = None;
+    let res = with_bf16_gemm_tiles(
+        16,
+        16,
+        16,
+        &a,
+        16,
+        1,
+        &b,
+        16,
+        1,
+        &mut c,
+        16,
+        false,
+        8,
+        8,
+        |tiles| -> Result<(), ()> {
+            escaped = Some(tiles.clone());
+            assert!(tiles.run(0).unwrap());
+            // Double-claim and out-of-bounds return Ok(false).
+            assert!(!tiles.run(0).unwrap());
+            assert!(!tiles.run(tiles.count()).unwrap());
+            Ok(())
+        },
+    )
+    .unwrap();
+    res.unwrap();
+    // Late run after scope close is a safe no-op returning Ok(false).
+    assert!(!escaped.unwrap().run(1).unwrap());
+
+    // Unwind inside body still fences an in-flight worker before releasing c2.
+    let mut c2 = vec![0.0f32; 16 * 16];
+    let (tx, rx) = mpsc::channel();
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        let _ = with_bf16_gemm_tiles(
+            16,
+            16,
+            16,
+            &a,
+            16,
+            1,
+            &b,
+            16,
+            1,
+            &mut c2,
+            16,
+            false,
+            8,
+            8,
+            |tiles| -> Result<(), ()> {
+                let worker = tiles.clone();
+                let handle = std::thread::spawn(move || {
+                    tx.send(()).unwrap();
+                    let _ = worker.run(0);
+                });
+                rx.recv().unwrap();
+                let _ = handle;
+                panic!("bf16 gemm body unwind");
+            },
+        );
+    }));
+    assert!(outcome.is_err());
+    assert!(c2.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn with_bf16_syrk_tiles_fences_late_worker_and_unwind() {
+    let a = vec![1.0f32; 16 * 16];
+    let mut c = vec![0.0f32; 16 * 16];
+    let mut escaped = None;
+    let res = with_bf16_syrk_tiles(
+        16,
+        16,
+        &a,
+        16,
+        1,
+        &mut c,
+        16,
+        8,
+        |tiles| -> Result<(), &'static str> {
+            escaped = Some(tiles.clone());
+            assert!(tiles.run(0).unwrap());
+            assert!(!tiles.run(0).unwrap());
+            assert!(!tiles.run(tiles.count()).unwrap());
+            Err("abort early")
+        },
+    )
+    .unwrap();
+    assert_eq!(res, Err("abort early"));
+    // Late run after scope close is a safe no-op returning Ok(false).
+    assert!(!escaped.unwrap().run(1).unwrap());
+
+    // Unwind inside body still fences an in-flight worker before releasing c2.
+    let mut c2 = vec![0.0f32; 16 * 16];
+    let (tx, rx) = mpsc::channel();
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        let _ = with_bf16_syrk_tiles(
+            16,
+            16,
+            &a,
+            16,
+            1,
+            &mut c2,
+            16,
+            8,
+            |tiles| -> Result<(), ()> {
+                let worker = tiles.clone();
+                let handle = std::thread::spawn(move || {
+                    tx.send(()).unwrap();
+                    let _ = worker.run(0);
+                });
+                rx.recv().unwrap();
+                let _ = handle;
+                panic!("bf16 syrk body unwind");
+            },
+        );
+    }));
+    assert!(outcome.is_err());
+    assert!(c2.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn with_bf16_tiles_rejects_zero_tile_size_and_unavailable_backend() {
+    let a = [1.0f32; 4];
+    let b = [1.0f32; 4];
+    let mut c = [0.0f32; 4];
+
+    assert_eq!(
+        with_bf16_gemm_tiles(2, 2, 2, &a, 2, 1, &b, 2, 1, &mut c, 2, false, 0, 2, |_| {
+            Ok::<(), ()>(())
+        })
+        .unwrap_err(),
+        SimdError::ZeroTileSize
+    );
+    assert_eq!(
+        with_bf16_gemm_tiles(2, 2, 2, &a, 2, 1, &b, 2, 1, &mut c, 2, false, 2, 0, |_| {
+            Ok::<(), ()>(())
+        })
+        .unwrap_err(),
+        SimdError::ZeroTileSize
+    );
+    assert_eq!(
+        with_bf16_syrk_tiles(2, 2, &a, 2, 1, &mut c, 2, 0, |_| Ok::<(), ()>(())).unwrap_err(),
+        SimdError::ZeroTileSize
+    );
+
+    for bk in Bf16Backend::ALL.into_iter().filter(|b| !b.is_available()) {
+        // ZeroTileSize is checked before Bf16BackendUnavailable.
+        assert_eq!(
+            with_bf16_gemm_tiles_with(
+                bk,
+                2,
+                2,
+                2,
+                &a,
+                2,
+                1,
+                &b,
+                2,
+                1,
+                &mut c,
+                2,
+                false,
+                0,
+                2,
+                |_| Ok::<(), ()>(()),
+            )
+            .unwrap_err(),
+            SimdError::ZeroTileSize
+        );
+        assert_eq!(
+            with_bf16_syrk_tiles_with(bk, 2, 2, &a, 2, 1, &mut c, 2, 0, |_| Ok::<(), ()>(()))
+                .unwrap_err(),
+            SimdError::ZeroTileSize
+        );
+
+        assert_eq!(
+            with_bf16_gemm_tiles_with(
+                bk,
+                2,
+                2,
+                2,
+                &a,
+                2,
+                1,
+                &b,
+                2,
+                1,
+                &mut c,
+                2,
+                false,
+                2,
+                2,
+                |_| Ok::<(), ()>(()),
+            )
+            .unwrap_err(),
+            SimdError::Bf16BackendUnavailable { backend: bk }
+        );
+        assert_eq!(
+            with_bf16_syrk_tiles_with(bk, 2, 2, &a, 2, 1, &mut c, 2, 2, |_| Ok::<(), ()>(()))
+                .unwrap_err(),
+            SimdError::Bf16BackendUnavailable { backend: bk }
+        );
+    }
+}
+
+#[test]
+fn with_bf16_syrk_tiles_detects_incomplete_and_handles_k_zero() {
+    let mut rng = Rng::new(505);
+    let (n, k) = (65, 53);
+    let a = operand(&mut rng, n, k, Kind::RowMajor);
+
+    // Skipping tiles returns SimdError::Incomplete for both default and explicit backends.
+    let mut partial = vec![0.0f32; n * n];
+    let err = with_bf16_syrk_tiles(n, k, &a.buf, a.rs, a.cs, &mut partial, n, 16, |tiles| {
+        assert!(tiles.run(0).unwrap());
+        Ok::<(), ()>(())
+    })
+    .unwrap_err();
+    assert!(
+        matches!(err, SimdError::Incomplete { done: 1, .. }),
+        "{err:?}"
+    );
+
+    let err = with_bf16_syrk_tiles_with(
+        Bf16Backend::Portable,
+        n,
+        k,
+        &a.buf,
+        a.rs,
+        a.cs,
+        &mut partial,
+        n,
+        16,
+        |tiles| {
+            assert!(tiles.run(0).unwrap());
+            Ok::<(), ()>(())
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, SimdError::Incomplete { done: 1, .. }),
+        "{err:?}"
+    );
+
+    // k == 0 with empty A/B slices never triggers out-of-bounds pointer arithmetic.
+    let mut c_gemm = vec![f32::NAN; 13 * 17];
+    with_bf16_gemm_tiles_with(
+        Bf16Backend::Portable,
+        13,
+        17,
+        0,
+        &[],
+        0,
+        1,
+        &[],
+        17,
+        1,
+        &mut c_gemm,
+        17,
+        false,
+        6,
+        8,
+        |tiles| -> Result<(), SimdError> {
+            for idx in 0..tiles.count() {
+                assert!(tiles.run(idx)?);
+            }
+            Ok(())
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert!(c_gemm.iter().all(|&v| v.to_bits() == 0.0f32.to_bits()));
+
+    let mut c_syrk = vec![f32::NAN; 13 * 13];
+    with_bf16_syrk_tiles_with(
+        Bf16Backend::Portable,
+        13,
+        0,
+        &[],
+        0,
+        1,
+        &mut c_syrk,
+        13,
+        6,
+        |tiles| -> Result<(), SimdError> {
+            for idx in 0..tiles.count() {
+                assert!(tiles.run(idx)?);
+            }
+            Ok(())
+        },
+    )
+    .unwrap()
+    .unwrap();
+    for i in 0..13 {
+        for j in i..13 {
+            assert_eq!(c_syrk[i * 13 + j].to_bits(), 0.0f32.to_bits());
+        }
+    }
 }

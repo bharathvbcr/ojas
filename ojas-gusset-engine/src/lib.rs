@@ -367,11 +367,10 @@ mod tests {
     }
 
     /// Every opcode `ojas_engine_init` installs.
-    const OPCODES: [u32; 15] = [
+    const OPCODES: [u32; 14] = [
         ojas_capi::OP_LOAD,
         ojas_capi::OP_GENERATE,
         ojas_capi::OP_FREE,
-        ojas_capi::OP_PANIC,
         ojas_capi::OP_NEW,
         ojas_capi::OP_TRAIN_OPEN,
         ojas_capi::OP_TRAIN_STEP,

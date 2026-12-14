@@ -1,9 +1,11 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -270,20 +272,36 @@ func baseFiles() map[string]string {
 		"Cargo.toml":                                    "[workspace]\nmembers = [\"ojas-a\"]\n",
 		"docs/data/test-runs.json":                      fixtureRuns,
 		"docs/data/capabilities.json":                   fixtureCaps,
-		"README.md":                                     "# Project\n\nTests: <!--count:ws.passed-->0<!--/count-->. Ops: <!--cap:backend.total-->0<!--/cap-->.\n",
+		"README.md":                                     "# Project\n\nTests: <!--count:ws.passed-->0<!--/count-->. Ops: <!--cap:backend.total-->0<!--/cap-->.\n\n| [`ojas-a`](ojas-a) | sample crate |\n| :--- | :--- |\n",
 		"docs/status.md":                                "# Status\n\n<!--count:ws.line-->0<!--/count-->\n",
 		"docs/backends.md":                              "# Backends\n\n| a | <!--count:crate.ojas-a-->0<!--/count--> | <!--cap:backend.metal.implemented-->0<!--/cap--> |\n| - | - | - |\n",
 		"docs/op-coverage.md":                           "# Op Coverage\n\nTotal: <!--cap:backend.total-->0<!--/cap-->.\n",
 		"docs/modular-extensions.md":                    "# Extensions\n\n<!--cap:extensions.sparsl.interop_note-->old<!--/cap-->\n",
 		"docs/handbook/README.md":                       "# Handbook\n\nGuide index.\n",
 		"docs/handbook/limitations-and-known-issues.md": "# Limitations\n\nMetal: <!--cap:backend.metal.implemented-->0<!--/cap--> / <!--cap:backend.total-->0<!--/cap-->.\n",
-		"site/index.html":                               "<p><!--count:ws.passed-->0<!--/count--> and <!--count:go.passed-->0<!--/count--> and <!--cap:siblings.required_names-->old<!--/cap--></p>\n",
+		"docs/handbook/using-ojas.md":                   "# Using ojas\n\n<!--snippet:handbook_autograd-->\n```rust\nold\n```\n<!--/snippet-->\n",
+		"ojas-autograd/examples/landing_quickstart.rs":  "fn main() { println!(\"landing\"); }\n",
+		"ojas-autograd/examples/handbook_autograd.rs":   "fn main() { println!(\"handbook\"); }\n",
+		"site/index.html":                               "<p><!--count:ws.passed-->0<!--/count--> and <!--count:go.passed-->3<!--/count--> and <!--cap:siblings.required_names-->old<!--/cap--></p>\n<script>const s = /*snippet:landing_rust*/`old`/*/snippet*/;</script>\n",
 		"ojas-a/README.md":                              "# ojas-a\n\nA workspace crate with a long enough description to become the page summary.\n",
 		"ojas-wgpu/README.md":                           "# ojas-wgpu\n\nCounts: <!--count:crate.ojas-a-->0<!--/count-->.\n",
 		"bench/README.md":                               "# bench\n\nNot a workspace member, so it gets no crate page of its own here.\n",
 		"go/README.md":                                  "# go\n\nNot a workspace member either, so no crate page is generated for it.\n",
 		"notes/README.md":                               "# notes\n\nAlso not a workspace member, so it is reached by a GitHub link only.\n",
-		"site/assets/plots/p.svg":                       "<svg/>",
+		"site/assets/ojas.css": `:root {
+  --ojas-accent-fill: #e11d48;
+  --ojas-accent-fill-hover: #be123c;
+  --ojas-accent-ink: #ffffff;
+}
+.skip-link {
+  background-color: var(--ojas-accent-fill);
+  color: var(--ojas-accent-ink);
+}
+.skip-link:hover {
+  background-color: var(--ojas-accent-fill-hover);
+}
+`,
+		"site/assets/plots/p.svg": "<svg/>",
 	}
 }
 
@@ -338,7 +356,7 @@ func TestRunWritesThenChecks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "<p><!--count:ws.passed-->100<!--/count--> and <!--count:go.passed-->3<!--/count--> and <!--cap:siblings.required_names-->ojas, tessl, and gusset<!--/cap--></p>\n"; string(b) != want {
+	if want := "<p><!--count:ws.passed-->100<!--/count--> and <!--count:go.passed-->3<!--/count--> and <!--cap:siblings.required_names-->ojas, tessl, and gusset<!--/cap--></p>\n<script>const s = /*snippet:landing_rust*/`fn main() { println!(\"landing\"); }`/*/snippet*/;</script>\n"; string(b) != want {
 		t.Fatalf("site/index.html = %q, want %q", b, want)
 	}
 }
@@ -648,6 +666,7 @@ func TestAdvGlobMemberMatchingNothingFailsLoudly(t *testing.T) {
 func TestAdvNestedMemberSlugIsAFileName(t *testing.T) {
 	files := baseFiles()
 	files["Cargo.toml"] = "[workspace]\nmembers = [\"crates/a\"]\n"
+	files["README.md"] += "| [`crates/a`](crates/a) | nested crate |\n"
 	files["crates/a/README.md"] = "# a\n\nNested workspace member with a long enough description for a summary.\n"
 	scratchRepo(t, files)
 	if err := run(false); err != nil {
@@ -723,6 +742,75 @@ func TestTopBarWrapsForReflow(t *testing.T) {
 	}
 	if strings.Contains(got, " h-16 ") {
 		t.Errorf("topBar() still uses fixed h-16:\n%s", got)
+	}
+}
+
+func TestPageHTMLBreadcrumbLandmark(t *testing.T) {
+	d := &doc{
+		Slug:  "architecture",
+		Src:   "docs/architecture.md",
+		Cat:   "design",
+		Title: "Architecture",
+		Desc:  "How the engine is structured.",
+		Body:  "<h1>Architecture</h1>\n",
+	}
+	got := pageHTML(d, []*doc{d}, nil, nil)
+	want := `<nav class="ref-crumb" aria-label="Breadcrumb"><a href="./">Reference</a> <span aria-hidden="true">/</span> Design and contracts</nav>`
+	if !strings.Contains(got, want) {
+		t.Errorf("pageHTML() missing semantic breadcrumb %q", want)
+	}
+	if strings.Contains(got, `<p class="ref-crumb">`) {
+		t.Errorf("pageHTML() should not render breadcrumb as <p class=\"ref-crumb\">")
+	}
+
+	idx := indexHTML([]*doc{d})
+	if !strings.Contains(idx, `<p class="ref-crumb">Reference</p>`) {
+		t.Errorf("indexHTML() should keep plain <p class=\"ref-crumb\">Reference</p>")
+	}
+	if strings.Contains(idx, `aria-label="Breadcrumb"`) {
+		t.Errorf("indexHTML() should not emit an empty Breadcrumb landmark")
+	}
+}
+
+func TestInlineLinkUnderlineStyles(t *testing.T) {
+	t.Chdir("../..")
+
+	ojasCSS, err := os.ReadFile("site/assets/ojas.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"--ojas-inline-link-offset: 2px;",
+		"--ojas-inline-link-hover: #ffffff;",
+		".ojas-inline-link {",
+		"text-decoration: underline;",
+		"text-underline-offset: var(--ojas-inline-link-offset);",
+	} {
+		if !strings.Contains(string(ojasCSS), want) {
+			t.Errorf("site/assets/ojas.css missing %q", want)
+		}
+	}
+
+	refCSS, err := os.ReadFile("site/assets/reference.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		".ref-crumb a { text-decoration: underline; text-underline-offset: var(--ojas-inline-link-offset); }",
+		".ref-crumb a:hover { color: var(--ojas-inline-link-hover); }",
+	} {
+		if !strings.Contains(string(refCSS), want) {
+			t.Errorf("site/assets/reference.css missing %q", want)
+		}
+	}
+
+	indexHTMLBytes, err := os.ReadFile("site/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantFooterLink := `Designed by <a href="https://bharath.vbcr.dev/" class="ojas-inline-link hover:text-white transition">Bharath Chandra Vaddaram</a>`
+	if !strings.Contains(string(indexHTMLBytes), wantFooterLink) {
+		t.Errorf("site/index.html missing .ojas-inline-link on footer author link: want %q", wantFooterLink)
 	}
 }
 
@@ -913,7 +1001,7 @@ func TestHandbookPagesAreCollected(t *testing.T) {
 			handbookSlugs = append(handbookSlugs, d.Slug)
 		}
 	}
-	want := "handbook,handbook-limitations-and-known-issues,handbook-why-ojas"
+	want := "handbook,handbook-limitations-and-known-issues,handbook-using-ojas,handbook-why-ojas"
 	if strings.Join(handbookSlugs, ",") != want {
 		t.Fatalf("handbook slugs = %q, want %q", strings.Join(handbookSlugs, ","), want)
 	}
@@ -928,5 +1016,916 @@ func TestUnmarkedCapsFlagsHardcodedBackendCounts(t *testing.T) {
 	}
 	if hits := unmarkedCaps("Metal <!--cap:backend.metal.implemented-->118<!--/cap--> of <!--cap:backend.total-->123<!--/cap--> Backend methods"); len(hits) != 0 {
 		t.Fatalf("marked counts flagged: %q", hits)
+	}
+}
+
+func TestSkipLinkContrastRatioCalculation(t *testing.T) {
+	cases := []struct {
+		name    string
+		fg, bg  string
+		wantMin float64
+		wantMax float64
+	}{
+		{"accent fill token (#ffffff on #e11d48)", "#ffffff", "#e11d48", 4.69, 4.71},
+		{"accent fill hover token (#ffffff on #be123c)", "#ffffff", "#be123c", 6.28, 6.30},
+		{"legacy hardcoded #ff2d55 (#fff on #ff2d55)", "#fff", "#ff2d55", 3.64, 3.66},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fg, err := parseHexColor(tc.fg)
+			if err != nil {
+				t.Fatalf("parseHexColor(%q): %v", tc.fg, err)
+			}
+			bg, err := parseHexColor(tc.bg)
+			if err != nil {
+				t.Fatalf("parseHexColor(%q): %v", tc.bg, err)
+			}
+			got := contrastRatio(fg, bg)
+			if got < tc.wantMin || got > tc.wantMax {
+				t.Fatalf("contrastRatio(%s, %s) = %.4f, want in [%.2f, %.2f]", tc.fg, tc.bg, got, tc.wantMin, tc.wantMax)
+			}
+		})
+	}
+}
+
+func TestCheckSiteCSSContrast(t *testing.T) {
+	validCSS := `:root {
+  --ojas-accent-fill: #e11d48;
+  --ojas-accent-fill-hover: #be123c;
+  --ojas-accent-ink: #ffffff;
+}
+.skip-link {
+  background-color: var(--ojas-accent-fill);
+  color: var(--ojas-accent-ink);
+}
+.skip-link:hover {
+  background-color: var(--ojas-accent-fill-hover);
+}
+.skip-link:focus {
+  transform: translateY(0.75rem);
+  outline: 2px solid #fff;
+  outline-offset: 2px;
+}
+`
+	if err := checkSiteCSSContrast(validCSS, "valid.css"); err != nil {
+		t.Fatalf("valid token pair rejected: %v", err)
+	}
+
+	failCases := []struct {
+		name    string
+		css     string
+		wantSub string
+	}{
+		{
+			name: "hardcoded #ff2d55 background",
+			css: `:root {
+  --ojas-accent-fill: #e11d48;
+  --ojas-accent-ink: #ffffff;
+}
+.skip-link {
+  background: #ff2d55;
+  color: var(--ojas-accent-ink);
+}`,
+			wantSub: "var(--...)",
+		},
+		{
+			name: "hardcoded #fff text color even with passing contrast",
+			css: `:root {
+  --ojas-accent-fill: #e11d48;
+}
+.skip-link {
+  background-color: var(--ojas-accent-fill);
+  color: #fff;
+}`,
+			wantSub: "var(--...)",
+		},
+		{
+			name: "lightened accent fill token (#ff2d55 at 3.65:1)",
+			css: `:root {
+  --ojas-accent-fill: #ff2d55;
+  --ojas-accent-ink: #ffffff;
+}
+.skip-link {
+  background-color: var(--ojas-accent-fill);
+  color: var(--ojas-accent-ink);
+}`,
+			wantSub: "3.65:1",
+		},
+		{
+			name: "lightened accent fill token (#f43f5e below 4.5:1)",
+			css: `:root {
+  --ojas-accent-fill: #f43f5e;
+  --ojas-accent-ink: #ffffff;
+}
+.skip-link {
+  background-color: var(--ojas-accent-fill);
+  color: var(--ojas-accent-ink);
+}`,
+			wantSub: "below WCAG AA 4.50:1",
+		},
+		{
+			name: "lightened hover token regression",
+			css: `:root {
+  --ojas-accent-fill: #e11d48;
+  --ojas-accent-fill-hover: #fb7185;
+  --ojas-accent-ink: #ffffff;
+}
+.skip-link {
+  background-color: var(--ojas-accent-fill);
+  color: var(--ojas-accent-ink);
+}
+.skip-link:hover {
+  background-color: var(--ojas-accent-fill-hover);
+}`,
+			wantSub: ".skip-link:hover",
+		},
+		{
+			name: "undefined token reference",
+			css: `:root {
+  --ojas-accent-ink: #ffffff;
+}
+.skip-link {
+  background-color: var(--ojas-accent-fill);
+  color: var(--ojas-accent-ink);
+}`,
+			wantSub: "undefined :root token --ojas-accent-fill",
+		},
+		{
+			name:    "missing .skip-link rule",
+			css:     `:root { --ojas-accent-fill: #e11d48; --ojas-accent-ink: #ffffff; }`,
+			wantSub: "missing .skip-link rule",
+		},
+	}
+
+	for _, tc := range failCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkSiteCSSContrast(tc.css, "test.css")
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantSub)
+			}
+			if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantSub)
+			}
+		})
+	}
+}
+
+func TestRunEnforcesSkipLinkContrast(t *testing.T) {
+	badCases := map[string]string{
+		"hardcoded #ff2d55": `:root {
+  --ojas-accent-fill: #e11d48;
+  --ojas-accent-ink: #ffffff;
+}
+.skip-link {
+  background: #ff2d55;
+  color: #fff;
+}
+`,
+		"lightened token #ff2d55": `:root {
+  --ojas-accent-fill: #ff2d55;
+  --ojas-accent-ink: #ffffff;
+}
+.skip-link {
+  background-color: var(--ojas-accent-fill);
+  color: var(--ojas-accent-ink);
+}
+`,
+	}
+	for name, css := range badCases {
+		t.Run(name, func(t *testing.T) {
+			files := baseFiles()
+			files["site/assets/ojas.css"] = css
+			scratchRepo(t, files)
+			for _, check := range []bool{true, false} {
+				if err := run(check); err == nil {
+					t.Errorf("check=%v: expected error for %s, got nil", check, name)
+				}
+			}
+		})
+	}
+
+	// Confirm the valid token pair passes both run(false) and run(true).
+	scratchRepo(t, baseFiles())
+	if err := run(false); err != nil {
+		t.Fatalf("valid CSS failed run(false): %v", err)
+	}
+	if err := run(true); err != nil {
+		t.Fatalf("valid CSS failed run(true): %v", err)
+	}
+}
+
+func wcagContrastRatio(t *testing.T, hexA, hexB string) float64 {
+	t.Helper()
+	a, err := parseHexColor(hexA)
+	if err != nil {
+		t.Fatalf("%s: %v", hexA, err)
+	}
+	b, err := parseHexColor(hexB)
+	if err != nil {
+		t.Fatalf("%s: %v", hexB, err)
+	}
+	return contrastRatio(a, b)
+}
+
+func readSiteAsset(t *testing.T, rel string) string {
+	t.Helper()
+	for _, path := range []string{rel, filepath.Join("..", "..", rel)} {
+		b, err := os.ReadFile(path)
+		if err == nil {
+			return string(b)
+		}
+	}
+	t.Fatalf("could not read %s", rel)
+	return ""
+}
+
+func TestMermaidDiagramContrastTokens(t *testing.T) {
+	css := readSiteAsset(t, "site/assets/ojas.css")
+	reVar := regexp.MustCompile(`(--ojas-diagram-[a-z-]+)\s*:\s*(#[0-9a-fA-F]{6})\s*;`)
+	tokens := map[string]string{}
+	for _, m := range reVar.FindAllStringSubmatch(css, -1) {
+		tokens[m[1]] = strings.ToLower(m[2])
+	}
+
+	requiredTokens := []string{
+		"--ojas-diagram-canvas",
+		"--ojas-diagram-edge-bg",
+		"--ojas-diagram-edge-text",
+		"--ojas-diagram-cluster-bg",
+		"--ojas-diagram-cluster-border",
+		"--ojas-diagram-note-bg",
+		"--ojas-diagram-note-border",
+	}
+	for _, name := range requiredTokens {
+		if _, ok := tokens[name]; !ok {
+			t.Fatalf("site/assets/ojas.css missing required diagram token %s", name)
+		}
+	}
+
+	canvas := tokens["--ojas-diagram-canvas"]
+	edgeBg := tokens["--ojas-diagram-edge-bg"]
+	edgeText := tokens["--ojas-diagram-edge-text"]
+	clusterBg := tokens["--ojas-diagram-cluster-bg"]
+	clusterBorder := tokens["--ojas-diagram-cluster-border"]
+	noteBg := tokens["--ojas-diagram-note-bg"]
+	noteBorder := tokens["--ojas-diagram-note-border"]
+
+	// WCAG 2.2 SC 1.4.11 Non-text Contrast (Level AA, G209): >= 3:1 on both sides of borders.
+	borderChecks := []struct {
+		name string
+		a, b string
+	}{
+		{"cluster border vs canvas", clusterBorder, canvas},
+		{"cluster border vs cluster bg", clusterBorder, clusterBg},
+		{"note border vs canvas", noteBorder, canvas},
+		{"note border vs note bg", noteBorder, noteBg},
+	}
+	for _, tc := range borderChecks {
+		if ratio := wcagContrastRatio(t, tc.a, tc.b); ratio < 3.0 {
+			t.Errorf("%s (%s vs %s): contrast %.2f:1 < 3.0:1", tc.name, tc.a, tc.b, ratio)
+		}
+	}
+
+	// WCAG 2.2 SC 1.4.3 Contrast (Minimum): >= 4.5:1 for text labels.
+	textChecks := []struct {
+		name string
+		a, b string
+	}{
+		{"diagram text vs canvas", edgeText, canvas},
+		{"diagram text vs edge bg", edgeText, edgeBg},
+		{"diagram text vs cluster bg", edgeText, clusterBg},
+		{"diagram text vs note bg", edgeText, noteBg},
+	}
+	for _, tc := range textChecks {
+		if ratio := wcagContrastRatio(t, tc.a, tc.b); ratio < 4.5 {
+			t.Errorf("%s (%s vs %s): contrast %.2f:1 < 4.5:1", tc.name, tc.a, tc.b, ratio)
+		}
+	}
+
+	refCSS := readSiteAsset(t, "site/assets/reference.css")
+	if !strings.Contains(refCSS, "var(--ojas-diagram-canvas, #0d0d11)") {
+		t.Errorf("site/assets/reference.css missing var(--ojas-diagram-canvas, #0d0d11) for figure.diagram")
+	}
+
+	refJS := readSiteAsset(t, "site/assets/reference.js")
+	for _, want := range []string{
+		"--ojas-diagram-cluster-bg",
+		"--ojas-diagram-cluster-border",
+		"--ojas-diagram-note-bg",
+		"--ojas-diagram-note-border",
+		"clusterBkg:",
+		"clusterBorder:",
+		"noteBkgColor:",
+		"noteBorderColor:",
+		"noteTextColor:",
+		".cluster rect",
+		"rect.note",
+	} {
+		if !strings.Contains(refJS, want) {
+			t.Errorf("site/assets/reference.js missing %q", want)
+		}
+	}
+}
+
+var (
+	interactiveTagRe = regexp.MustCompile(`(?is)<(button|a)\b[^>]*>`)
+	classAttrRe      = regexp.MustCompile(`(?is)\bclass\s*=\s*(?:"([^"]*)"|'([^']*)')`)
+	cssRuleRe        = func(sel string) *regexp.Regexp {
+		return regexp.MustCompile(`(?s)` + regexp.QuoteMeta(sel) + `\s*\{([^}]*)\}`)
+	}
+)
+
+var forbiddenLowOpacityBorderClasses = []string{
+	"border-white/10",
+	"border-brand-500/30",
+	"border-brand-500/40",
+}
+
+// checkInteractiveBorderContrast enforces WCAG 2.2 SC 1.4.11 non-text contrast
+// guardrails statically across site/index.html, site/assets/ojas.css, and
+// site/assets/reference.css.
+func checkInteractiveBorderContrast(indexHTML, ojasCSS, refCSS string) []string {
+	var errs []string
+
+	// 1. Verify semantic border custom properties in ojas.css.
+	for _, token := range []string{
+		"--control-border: #64748b",
+		"--control-border-hover: #94a3b8",
+		"--control-border-brand: #f43f5e",
+		"--control-border-brand-hover: #fb7185",
+		"--control-border-active: var(--control-border-brand)",
+	} {
+		if !strings.Contains(ojasCSS, token) {
+			errs = append(errs, fmt.Sprintf("site/assets/ojas.css missing semantic token %q", token))
+		}
+	}
+
+	// 2. Verify structural base selectors in ojas.css.
+	for _, sel := range []string{
+		`a.glass-card`,
+		`nav[aria-label="Guide"] a`,
+		`#guide .glass-card a`,
+		`footer nav[aria-label="Related projects"] a`,
+		`#cmdModal button[onclick]`,
+		`#bOversize`,
+		`.p-act[data-act="panic"]`,
+		`header a[href="#doc-quickstart"]`,
+		`nav[aria-label="Guide"] a[href="reference/"]`,
+		`a.glass-card[href="#roadmap"]`,
+	} {
+		if !strings.Contains(ojasCSS, sel) {
+			errs = append(errs, fmt.Sprintf("site/assets/ojas.css missing structural selector %q", sel))
+		}
+	}
+
+	// 3. Verify reference.css .ref-card and .prose-ojas .copy rules use var(--control-border).
+	for _, sel := range []string{".ref-card", ".prose-ojas .copy"} {
+		m := cssRuleRe(sel).FindStringSubmatch(refCSS)
+		if m == nil {
+			errs = append(errs, fmt.Sprintf("site/assets/reference.css missing rule for %s", sel))
+			continue
+		}
+		body := m[1]
+		if !strings.Contains(body, "var(--control-border)") {
+			errs = append(errs, fmt.Sprintf("site/assets/reference.css %s rule must use var(--control-border)", sel))
+		}
+		if strings.Contains(body, "rgba(255,255,255,.1)") || strings.Contains(body, "rgba(255, 255, 255, 0.1)") {
+			errs = append(errs, fmt.Sprintf("site/assets/reference.css %s rule uses low-opacity border", sel))
+		}
+	}
+
+	// 4. Reject low-opacity Tailwind border utilities on <button> and <a> elements in index.html.
+	for _, loc := range interactiveTagRe.FindAllStringIndex(indexHTML, -1) {
+		tag := indexHTML[loc[0]:loc[1]]
+		cm := classAttrRe.FindStringSubmatch(tag)
+		if cm == nil {
+			continue
+		}
+		clsStr := cm[1]
+		if clsStr == "" {
+			clsStr = cm[2]
+		}
+		line := 1 + strings.Count(indexHTML[:loc[0]], "\n")
+		for _, tok := range strings.Fields(clsStr) {
+			for _, bad := range forbiddenLowOpacityBorderClasses {
+				if tok == bad {
+					errs = append(errs, fmt.Sprintf("site/index.html:%d interactive element uses low-opacity border utility %q", line, tok))
+				}
+			}
+		}
+	}
+
+	return errs
+}
+
+func TestNonTextContrastGuardrail(t *testing.T) {
+	t.Chdir("../..")
+	indexHTML, err := os.ReadFile("site/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ojasCSS, err := os.ReadFile("site/assets/ojas.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	refCSS, err := os.ReadFile("site/assets/reference.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if errs := checkInteractiveBorderContrast(string(indexHTML), string(ojasCSS), string(refCSS)); len(errs) > 0 {
+		t.Fatalf("non-text contrast guardrail violations:\n  %s", strings.Join(errs, "\n  "))
+	}
+}
+
+func TestNonTextContrastGuardrailRejectsLowOpacityBorders(t *testing.T) {
+	t.Chdir("../..")
+	ojasCSS, err := os.ReadFile("site/assets/ojas.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	refCSS, err := os.ReadFile("site/assets/reference.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := map[string]struct {
+		html    string
+		ref     string
+		wantSub string
+	}{
+		"button with border-white/10": {
+			html:    `<button type="button" class="px-3 py-1 rounded border border-white/10">Run</button>`,
+			ref:     string(refCSS),
+			wantSub: "border-white/10",
+		},
+		"button with border-brand-500/40": {
+			html:    `<button type="button" class="px-3 py-1 rounded border border-brand-500/40">Panic</button>`,
+			ref:     string(refCSS),
+			wantSub: "border-brand-500/40",
+		},
+		"card link with border-brand-500/30": {
+			html:    `<a href="#roadmap" class="glass-card rounded-2xl border border-brand-500/30">Roadmap</a>`,
+			ref:     string(refCSS),
+			wantSub: "border-brand-500/30",
+		},
+		"ref-card with translucent border": {
+			html:    `<a href="#ok" class="glass-card">OK</a>`,
+			ref:     strings.Replace(string(refCSS), ".ref-card { display: block; height: 100%; padding: 1rem; border: 1px solid var(--control-border);", ".ref-card { display: block; height: 100%; padding: 1rem; border: 1px solid rgba(255,255,255,.1);", 1),
+			wantSub: ".ref-card",
+		},
+		"copy button without semantic border": {
+			html:    `<a href="#ok" class="glass-card">OK</a>`,
+			ref:     strings.Replace(string(refCSS), "padding: .25rem .6rem; border: 1px solid var(--control-border);", "padding: .25rem .6rem;", 1),
+			wantSub: ".prose-ojas .copy",
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			errs := checkInteractiveBorderContrast(tc.html, string(ojasCSS), tc.ref)
+			if len(errs) == 0 {
+				t.Fatalf("expected guardrail failure containing %q, got none", tc.wantSub)
+			}
+			joined := strings.Join(errs, "\n")
+			if !strings.Contains(joined, tc.wantSub) {
+				t.Fatalf("expected error mentioning %q, got:\n%s", tc.wantSub, joined)
+			}
+		})
+	}
+}
+
+func TestUpdateViewActiveCellsUseWhiteText(t *testing.T) {
+	t.Chdir("../..")
+	raw, err := os.ReadFile("site/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(raw)
+	start := strings.Index(html, "function updateView()")
+	if start == -1 {
+		t.Fatal("site/index.html missing function updateView()")
+	}
+	body := html[start:]
+	end := strings.Index(body, "$('vGrid').innerHTML")
+	if end == -1 {
+		t.Fatal("updateView() missing $('vGrid').innerHTML assignment")
+	}
+	body = body[:end]
+
+	if !strings.Contains(body, "'bg-brand-500/70 border-brand-400 text-white'") {
+		t.Errorf("updateView() must pair active bg-brand-500/70 cells with text-white:\n%s", body)
+	}
+	if !strings.Contains(body, "'bg-brand-900/60 border-brand-500/60 text-slate-300'") {
+		t.Errorf("updateView() must keep out-of-range bg-brand-900/60 cells with text-slate-300:\n%s", body)
+	}
+	if !strings.Contains(body, "'bg-white/5 border-white/10 text-slate-300'") {
+		t.Errorf("updateView() must keep inactive bg-white/5 cells with text-slate-300:\n%s", body)
+	}
+	cellIdx := strings.Index(body, "view-cell")
+	if cellIdx == -1 {
+		t.Fatalf("updateView() missing view-cell template:\n%s", body)
+	}
+	cellLine := body[cellIdx:]
+	if nl := strings.IndexByte(cellLine, '\n'); nl != -1 {
+		cellLine = cellLine[:nl]
+	}
+	if strings.Contains(cellLine, "text-slate-300") {
+		t.Errorf("updateView() view-cell template must not apply text-slate-300 unconditionally:\n%s", cellLine)
+	}
+}
+
+func TestReferenceCSSCopyButtonTargetSize(t *testing.T) {
+	cssPath := "site/assets/reference.css"
+	raw, err := os.ReadFile(cssPath)
+	if err != nil {
+		raw, err = os.ReadFile(filepath.Join("..", "..", cssPath))
+	}
+	if err != nil {
+		t.Fatalf("read %s: %v", cssPath, err)
+	}
+	css := string(raw)
+
+	findRule := func(selector string) string {
+		t.Helper()
+		prefix := selector + " {"
+		for _, line := range strings.Split(css, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, prefix) {
+				return trimmed
+			}
+		}
+		t.Fatalf("missing CSS rule for %q in %s", selector, cssPath)
+		return ""
+	}
+
+	codeRule := findRule(".prose-ojas .code")
+	for _, want := range []string{"display: grid", "grid-template-columns: minmax(0, 1fr) auto"} {
+		if !strings.Contains(codeRule, want) {
+			t.Errorf(".prose-ojas .code missing %q: %s", want, codeRule)
+		}
+	}
+
+	copyRule := findRule(".prose-ojas .copy")
+	for _, want := range []string{"min-width: 24px", "min-height: 24px", "grid-column: 2", "grid-row: 1"} {
+		if !strings.Contains(copyRule, want) {
+			t.Errorf(".prose-ojas .copy missing %q: %s", want, copyRule)
+		}
+	}
+	if strings.Contains(copyRule, "position: absolute") {
+		t.Errorf(".prose-ojas .copy must not use position: absolute (overlaps <pre>): %s", copyRule)
+	}
+
+	langRule := findRule(".prose-ojas .code-lang")
+	for _, want := range []string{"grid-column: 1", "grid-row: 1"} {
+		if !strings.Contains(langRule, want) {
+			t.Errorf(".prose-ojas .code-lang missing %q: %s", want, langRule)
+		}
+	}
+	if strings.Contains(langRule, "position: absolute") {
+		t.Errorf(".prose-ojas .code-lang must not use position: absolute: %s", langRule)
+	}
+	if strings.Contains(css, ".prose-ojas .code-lang ~ pre") {
+		t.Errorf("obsolete .prose-ojas .code-lang ~ pre padding workaround still present")
+	}
+
+	preRule := findRule(".prose-ojas .code pre")
+	for _, want := range []string{"grid-column: 1 / -1", "grid-row: 2", "min-width: 0", "border-radius: 0 0 .75rem .75rem"} {
+		if !strings.Contains(preRule, want) {
+			t.Errorf(".prose-ojas .code pre missing %q: %s", want, preRule)
+		}
+	}
+}
+
+func TestBlocksSingleAndExtraH1(t *testing.T) {
+	t.Run("single H1 with fenced comment", func(t *testing.T) {
+		md := "# Page Title\n\nIntro paragraph.\n\n```sh\n# not a heading\n```\n\n## First Section\n"
+		r := newRenderer("docs/example.md")
+		out := r.blocks(splitLines(md))
+		if r.title != "Page Title" {
+			t.Fatalf("title = %q, want %q", r.title, "Page Title")
+		}
+		if r.extraH1s != 0 {
+			t.Fatalf("extraH1s = %d, want 0", r.extraH1s)
+		}
+		if got := strings.Count(out, "<h1 "); got != 1 {
+			t.Fatalf("<h1> count = %d, want 1\n%s", got, out)
+		}
+		if len(r.heads) != 1 || r.heads[0].Level != 2 || r.heads[0].Text != "First Section" {
+			t.Fatalf("heads = %+v, want single H2 First Section", r.heads)
+		}
+	})
+
+	t.Run("second H1 increments extraH1s and demotes to H2", func(t *testing.T) {
+		md := "# Page Title\n\n# Second Round\n\n### Child\n"
+		r := newRenderer("docs/example.md")
+		out := r.blocks(splitLines(md))
+		if r.title != "Page Title" {
+			t.Fatalf("title = %q, want %q", r.title, "Page Title")
+		}
+		if r.extraH1s != 1 {
+			t.Fatalf("extraH1s = %d, want 1", r.extraH1s)
+		}
+		if got := strings.Count(out, "<h1 "); got != 1 {
+			t.Fatalf("<h1> count = %d, want 1\n%s", got, out)
+		}
+		if !strings.Contains(out, `<h2 id="second-round">Second Round `) {
+			t.Fatalf("expected demoted <h2> for second H1, got:\n%s", out)
+		}
+		if len(r.heads) != 2 || r.heads[0].Level != 2 || r.heads[0].Text != "Second Round" || r.heads[1].Level != 3 || r.heads[1].Text != "Child" {
+			t.Fatalf("heads = %+v, want [H2 Second Round, H3 Child]", r.heads)
+		}
+	})
+}
+
+func TestRunRejectsMultipleH1Headings(t *testing.T) {
+	files := baseFiles()
+	files["README.md"] += "\n# Second Top-Level Heading\n\nBody.\n"
+	scratchRepo(t, files)
+	for _, check := range []bool{true, false} {
+		err := run(check)
+		if err == nil || !strings.Contains(err.Error(), "extra H1") {
+			t.Errorf("check=%v: got %v, want error mentioning extra H1", check, err)
+		}
+	}
+
+	// Confirm a single H1 (even with # comments in code fences) passes both generate and -check.
+	files = baseFiles()
+	files["README.md"] += "\n## Valid Section\n\n```sh\n# shell comment\n```\n"
+	scratchRepo(t, files)
+	if err := run(false); err != nil {
+		t.Fatalf("single H1 markdown failed run(false): %v", err)
+	}
+	if err := run(true); err != nil {
+		t.Fatalf("single H1 markdown failed run(true): %v", err)
+	}
+}
+
+func TestTopBarA11yAndFooterScriptOrder(t *testing.T) {
+	bar := topBar()
+	if !strings.Contains(bar, `<img src="../assets/ojas-tile-512.png" alt=""`) {
+		t.Errorf("topBar() brand logo must use decorative alt=\"\":\n%s", bar)
+	}
+	if !strings.Contains(bar, `id="mobileNav" class="sm:hidden hidden border-t border-white/10" aria-label="Mobile site"`) {
+		t.Errorf("topBar() #mobileNav must use aria-label=\"Mobile site\":\n%s", bar)
+	}
+	if violations := checkHTMLA11y("topBar", bar); len(violations) > 0 {
+		t.Errorf("topBar() failed static a11y check: %v", violations)
+	}
+
+	sharedIdx := strings.Index(footer, `<script src="../assets/overflow-a11y.js"></script>`)
+	refIdx := strings.Index(footer, `<script src="../assets/reference.js"></script>`)
+	if sharedIdx == -1 || refIdx == -1 || sharedIdx >= refIdx {
+		t.Errorf("footer must load overflow-a11y.js before reference.js:\n%s", footer)
+	}
+}
+
+func TestTableEmptyHeaderCellsEmitTD(t *testing.T) {
+	r := newRenderer("docs/page.md")
+	out := r.table([]string{
+		"| | Name |   | Right |",
+		"|---|---|---|---:|",
+		"| 1 | alpha | x | 42 |",
+	})
+	wantHead := `<thead><tr><td></td><th>Name</th><td></td><th style="text-align:right">Right</th></tr></thead>`
+	if !strings.Contains(out, wantHead) {
+		t.Errorf("unexpected table header:\n got  %s\n want substring %s", out, wantHead)
+	}
+	if violations := checkHTMLA11y("table", out); len(violations) > 0 {
+		t.Errorf("rendered table failed static a11y check: %v", violations)
+	}
+}
+
+func TestCheckHTMLA11yRejectsViolations(t *testing.T) {
+	cases := []struct {
+		name    string
+		html    string
+		wantSub string
+	}{
+		{
+			name:    "empty th cell",
+			html:    "<table><thead><tr><th></th><th>Col</th></tr></thead></table>",
+			wantSub: "empty <th>",
+		},
+		{
+			name:    "whitespace-only th cell",
+			html:    "<table><thead><tr><th> \n\t </th><th>Col</th></tr></thead></table>",
+			wantSub: "empty <th>",
+		},
+		{
+			name:    "skipped heading h1 to h3",
+			html:    "<h1>Title</h1><h3>Sub</h3>",
+			wantSub: "skipped heading level <h3",
+		},
+		{
+			name:    "skipped heading h2 to h4",
+			html:    "<h1>Title</h1><h2>Sec</h2><h4>Deep</h4>",
+			wantSub: "skipped heading level <h4",
+		},
+		{
+			name:    "duplicate nav aria-label",
+			html:    `<nav aria-label="Site"></nav><nav aria-label="site"></nav>`,
+			wantSub: "duplicate <nav> aria-label",
+		},
+		{
+			name:    "duplicate unlabeled nav",
+			html:    `<nav></nav><nav></nav>`,
+			wantSub: "duplicate unlabeled <nav>",
+		},
+		{
+			name:    "redundant brand alt inside link",
+			html:    `<a href="../"><img src="logo.png" alt="ojas"><span>ojas</span></a>`,
+			wantSub: "redundant <img alt=",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			violations := checkHTMLA11y("test.html", tc.html)
+			if len(violations) == 0 {
+				t.Fatalf("expected violation containing %q, got none", tc.wantSub)
+			}
+			joined := strings.Join(violations, "; ")
+			if !strings.Contains(joined, tc.wantSub) {
+				t.Fatalf("got violations %q, want substring %q", joined, tc.wantSub)
+			}
+		})
+	}
+}
+
+func TestCheckHTMLA11yAcceptsValidMarkup(t *testing.T) {
+	valid := `<!doctype html>
+<html>
+<head><style>/* <th></th> */</style><script>const x = "<h3></h3>";</script></head>
+<body>
+  <header>
+    <a href="../"><img src="../assets/ojas-tile-512.png" alt=""><span>ojas</span></a>
+    <nav aria-label="Site"><a href="./">Ref</a></nav>
+    <nav aria-label="Mobile site"><a href="./">Ref</a></nav>
+  </header>
+  <main>
+    <h1>Page</h1>
+    <p><a href="https://example.com"><img src="badge.svg" alt="Build passing"></a></p>
+    <h2>Section</h2>
+    <h3>Subsection</h3>
+    <table><thead><tr><td></td><th><code>op</code></th></tr></thead></table>
+    <pre><code>&lt;th&gt;&lt;/th&gt; <h3>ignored inside pre</h3></code></pre>
+  </main>
+</body>
+</html>`
+	if violations := checkHTMLA11y("valid.html", valid); len(violations) > 0 {
+		t.Fatalf("valid markup reported violations: %v", violations)
+	}
+}
+
+func TestRunRejectsHTMLA11yRegressions(t *testing.T) {
+	cases := []struct {
+		name    string
+		mutate  func(files map[string]string)
+		wantSub string
+	}{
+		{
+			name: "skipped heading in markdown",
+			mutate: func(files map[string]string) {
+				files["README.md"] += "\n### Skipped Level\n\nBody.\n"
+			},
+			wantSub: "skipped heading level",
+		},
+		{
+			name: "empty th in index.html",
+			mutate: func(files map[string]string) {
+				files["site/index.html"] += "\n<table><thead><tr><th></th></tr></thead></table>\n"
+			},
+			wantSub: "empty <th>",
+		},
+		{
+			name: "duplicate nav label in index.html",
+			mutate: func(files map[string]string) {
+				files["site/index.html"] += "\n<nav aria-label=\"Site\"></nav><nav aria-label=\"Site\"></nav>\n"
+			},
+			wantSub: "duplicate <nav>",
+		},
+		{
+			name: "redundant logo alt in index.html",
+			mutate: func(files map[string]string) {
+				files["site/index.html"] += "\n<a href=\"/\"><img src=\"logo.png\" alt=\"ojas\"><span>ojas</span></a>\n"
+			},
+			wantSub: "redundant <img alt=",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			files := baseFiles()
+			tc.mutate(files)
+			scratchRepo(t, files)
+			for _, check := range []bool{true, false} {
+				err := run(check)
+				if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+					t.Errorf("check=%v: got %v, want error containing %q", check, err, tc.wantSub)
+				}
+			}
+		})
+	}
+}
+
+func TestCheckFailsOnStaleSnippets(t *testing.T) {
+	scratchRepo(t, baseFiles())
+	if err := run(false); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(true); err != nil {
+		t.Fatalf("-check failed right after generating: %v", err)
+	}
+
+	// Drift the landing-page JS snippet.
+	b, _ := os.ReadFile("site/index.html")
+	if err := os.WriteFile("site/index.html", []byte(strings.Replace(string(b), `println!("landing")`, `println!("stale-landing")`, 1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(true); err == nil || !strings.Contains(err.Error(), "site/index.html") {
+		t.Fatalf("stale landing snippet must fail -check, got %v", err)
+	}
+	if err := run(false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Drift the handbook markdown snippet.
+	hb, _ := os.ReadFile("docs/handbook/using-ojas.md")
+	if err := os.WriteFile("docs/handbook/using-ojas.md", []byte(strings.Replace(string(hb), `println!("handbook")`, `println!("stale-handbook")`, 1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(true); err == nil || !strings.Contains(err.Error(), "docs/handbook/using-ojas.md") {
+		t.Fatalf("stale handbook snippet must fail -check, got %v", err)
+	}
+	if err := run(false); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(true); err != nil {
+		t.Fatalf("-check failed after regenerating snippets: %v", err)
+	}
+}
+
+func TestCheckFailsOnMissingCrateReadmeOrCatalog(t *testing.T) {
+	t.Run("missing crate README fails", func(t *testing.T) {
+		files := baseFiles()
+		files["Cargo.toml"] = "[workspace]\nmembers = [\"ojas-a\", \"ojas-b\"]\n"
+		files["README.md"] += "| [`ojas-b`](ojas-b) | second crate |\n"
+		scratchRepo(t, files)
+		for _, check := range []bool{true, false} {
+			err := run(check)
+			if err == nil || !strings.Contains(err.Error(), "ojas-b/README.md") {
+				t.Errorf("check=%v: expected missing README error for ojas-b, got %v", check, err)
+			}
+		}
+	})
+
+	t.Run("missing root catalog row fails", func(t *testing.T) {
+		files := baseFiles()
+		files["Cargo.toml"] = "[workspace]\nmembers = [\"ojas-a\", \"ojas-b\"]\n"
+		files["ojas-b/README.md"] = "# ojas-b\n\nSecond crate.\n"
+		scratchRepo(t, files)
+		for _, check := range []bool{true, false} {
+			err := run(check)
+			if err == nil || !strings.Contains(err.Error(), "missing from README.md catalog") {
+				t.Errorf("check=%v: expected missing catalog error for ojas-b, got %v", check, err)
+			}
+		}
+	})
+
+	t.Run("internal crates are exempt", func(t *testing.T) {
+		files := baseFiles()
+		files["Cargo.toml"] = "[workspace]\nmembers = [\"ojas-a\", \"ojas-test-support\", \"xtask\"]\n"
+		scratchRepo(t, files)
+		if err := run(false); err != nil {
+			t.Fatalf("internal crates should be exempt, got %v", err)
+		}
+		if err := run(true); err != nil {
+			t.Fatalf("-check failed with internal crates: %v", err)
+		}
+	})
+}
+
+func TestMetalReluBackwardCapKey(t *testing.T) {
+	caps, err := parseCapabilities([]byte(fixtureCaps), "fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := caps.value("backend.metal.relu_backward_status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got, "forward and backward on CPU and Metal") {
+		t.Fatalf("expected Metal relu_backward supported status, got %q", got)
+	}
+
+	refusing := strings.Replace(fixtureCaps, `"refusing_defaults": ["group_norm_backward"]`, `"refusing_defaults": ["group_norm_backward", "relu_backward"]`, 1)
+	capsRefusing, err := parseCapabilities([]byte(refusing), "fixture-refusing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotRefusing, err := capsRefusing.value("backend.metal.relu_backward_status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(gotRefusing, "Metal refuses") {
+		t.Fatalf("expected Metal relu_backward refusing status, got %q", gotRefusing)
 	}
 }

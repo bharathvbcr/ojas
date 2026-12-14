@@ -767,3 +767,7 @@ No chart: the folder holds only scripts, logs or text that is not a measurement 
 ## 2026-11-30-uma-readback-bench
 
 No chart: the folder holds only scripts, logs or text that is not a measurement table.
+
+## 2026-12-13-emeans-cpu-idle
+
+No chart: the folder holds only scripts, logs or text that is not a measurement table.
