@@ -12,6 +12,22 @@ use crate::exec::{Eval, Executor};
 /// (inference).
 pub trait Module {
     fn forward<E: Executor>(&self, exec: &mut E, input: E::Value) -> Result<E::Value, OjasError>;
+
+    /// Set this module's training mode (`true` = training, `false` = eval).
+    ///
+    /// Defaults to a no-op so stateless layers and custom user modules do not
+    /// need to implement it.
+    fn set_training(&self, _training: bool) {}
+
+    /// Switch this module into training mode.
+    fn train(&self) {
+        self.set_training(true);
+    }
+
+    /// Switch this module into evaluation mode.
+    fn eval(&self) {
+        self.set_training(false);
+    }
 }
 
 /// Object-safe bridge for [`Module`] so heterogeneous [`crate::Sequential`]
@@ -20,6 +36,8 @@ pub trait Module {
 pub trait AnyModule<B: Backend> {
     fn forward_tape(&self, tape: &mut Tape<B>, input: Var) -> Result<Var, OjasError>;
     fn forward_eval(&self, eval: &mut Eval<B>, input: Tensor) -> Result<Tensor, OjasError>;
+    fn forward_eval_ref(&self, eval: &mut Eval<&B>, input: Tensor) -> Result<Tensor, OjasError>;
+    fn set_training(&self, training: bool);
 }
 
 impl<B: Backend, M: Module> AnyModule<B> for M {
@@ -29,5 +47,13 @@ impl<B: Backend, M: Module> AnyModule<B> for M {
 
     fn forward_eval(&self, eval: &mut Eval<B>, input: Tensor) -> Result<Tensor, OjasError> {
         self.forward(eval, input)
+    }
+
+    fn forward_eval_ref(&self, eval: &mut Eval<&B>, input: Tensor) -> Result<Tensor, OjasError> {
+        self.forward(eval, input)
+    }
+
+    fn set_training(&self, training: bool) {
+        Module::set_training(self, training);
     }
 }

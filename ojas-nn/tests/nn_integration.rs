@@ -695,3 +695,440 @@ fn seeded_host_constructors_deterministic_and_stream_independent() {
         Err(OjasError::CapacityExceeded { .. })
     ));
 }
+
+fn f32_bits(t: &Tensor) -> Vec<u32> {
+    t.to_f32_vec()
+        .unwrap()
+        .into_iter()
+        .map(f32::to_bits)
+        .collect()
+}
+
+#[test]
+fn per_module_train_eval_mode_controls_dropout_and_batchnorm() {
+    let (budget, backend) = exact_cpu(64 * 1024 * 1024);
+    let mut store = ParamStore::new();
+
+    // Custom module without overriding set_training must continue to compile unchanged.
+    struct ScaleTwo;
+    impl Module for ScaleTwo {
+        fn forward<E: ojas_nn::Executor>(
+            &self,
+            exec: &mut E,
+            input: E::Value,
+        ) -> Result<E::Value, OjasError> {
+            exec.add(&input, &input)
+        }
+    }
+
+    let bn = BatchNorm2d::new("bn", 4, 0.2, 1e-5, &budget, &mut store).unwrap();
+    let rm_param = bn.running_mean.clone();
+    let rv_param = bn.running_var.clone();
+    let drop_layer = Dropout::new(0.5, 42, 0).unwrap();
+    assert!(bn.is_training());
+    assert!(drop_layer.is_training());
+
+    let model = Sequential::<CpuBackend>::new()
+        .push(bn)
+        .push(drop_layer)
+        .push(ScaleTwo);
+
+    let x = Tensor::randn_seeded(&[4, 4, 3, 3], 77, 0, &budget).unwrap();
+    let rm_initial = f32_bits(&rm_param.tensor());
+    let rv_initial = f32_bits(&rv_param.tensor());
+
+    // In eval mode on Tape: dropout is identity and BatchNorm running stats do not change,
+    // and output matches Eval bit-for-bit.
+    model.eval();
+    let mut tape = Tape::new(backend.clone());
+    let xv = tape.frozen_leaf(x.clone()).unwrap();
+    let y_tape_eval = model.forward_tape(&mut tape, xv).unwrap();
+    let y_tape_eval_bits = f32_bits(tape.value(y_tape_eval).unwrap());
+    assert_eq!(f32_bits(&rm_param.tensor()), rm_initial);
+    assert_eq!(f32_bits(&rv_param.tensor()), rv_initial);
+
+    let mut eval = Eval::new(backend.clone());
+    let y_eval_bits = f32_bits(&model.forward_eval(&mut eval, x.clone()).unwrap());
+    assert_eq!(y_tape_eval_bits, y_eval_bits);
+
+    // Switch back to train mode: Eval STILL forces eval mode (bit-identical, stats untouched).
+    model.train();
+    let y_eval_while_train_bits = f32_bits(&model.forward_eval(&mut eval, x.clone()).unwrap());
+    assert_eq!(y_eval_while_train_bits, y_eval_bits);
+    assert_eq!(f32_bits(&rm_param.tensor()), rm_initial);
+    assert_eq!(f32_bits(&rv_param.tensor()), rv_initial);
+
+    // On Tape in train mode: dropout masks values and BatchNorm updates running stats.
+    tape.clear();
+    let xv = tape.frozen_leaf(x.clone()).unwrap();
+    let y_tape_train = model.forward_tape(&mut tape, xv).unwrap();
+    let y_tape_train_bits = f32_bits(tape.value(y_tape_train).unwrap());
+    assert_ne!(y_tape_train_bits, y_eval_bits);
+    assert_ne!(f32_bits(&rm_param.tensor()), rm_initial);
+    assert_ne!(f32_bits(&rv_param.tensor()), rv_initial);
+
+    // Fine-tuning scenario: frozen backbone in eval mode + trainable head in train mode.
+    let mut ft_store = ParamStore::new();
+    let bb_bn = BatchNorm2d::new("bb.bn", 2, 0.2, 1e-5, &budget, &mut ft_store).unwrap();
+    let bb_rm = bb_bn.running_mean.clone();
+    let bb_rv = bb_bn.running_var.clone();
+    let bb_w = bb_bn.weight.clone();
+    let bb_b = bb_bn.bias.clone();
+    bb_w.set_requires_grad(false);
+    bb_b.set_requires_grad(false);
+    let backbone = Sequential::<CpuBackend>::new()
+        .push(bb_bn)
+        .push(Dropout::new(0.5, 99, 0).unwrap())
+        .push(Flatten { start_dim: 1 });
+    backbone.eval();
+
+    let head = Linear::new("head", 2 * 2 * 2, 3, true, 12, &budget, &mut ft_store).unwrap();
+    let head_w_before = f32_bits(&head.weight.tensor());
+    let bb_rm_before = f32_bits(&bb_rm.tensor());
+    let bb_rv_before = f32_bits(&bb_rv.tensor());
+    let bb_w_before = f32_bits(&bb_w.tensor());
+
+    let opt = AdamW::new(
+        &backend,
+        ft_store.trainable(),
+        AdamWConfig::nanolab(1e-2, 0.0),
+        &budget,
+    )
+    .unwrap();
+    let mut trainer = Trainer::new(backend, opt, TrainerConfig::new(1e-2)).unwrap();
+    let bx = Tensor::randn_seeded(&[4, 2, 2, 2], 5, 0, &budget).unwrap();
+    let by = Tensor::from_u32(&[0, 1, 2, 0], &[4], &budget).unwrap();
+
+    trainer
+        .step(&[(&bx, &by)], |t, (ix, iy)| {
+            let xv = t.frozen_leaf((*ix).clone())?;
+            let feat = backbone.forward_tape(t, xv)?;
+            let logits = head.forward(t, feat)?;
+            t.cross_entropy(logits, (*iy).clone(), None)
+        })
+        .unwrap();
+
+    assert_eq!(f32_bits(&bb_rm.tensor()), bb_rm_before);
+    assert_eq!(f32_bits(&bb_rv.tensor()), bb_rv_before);
+    assert_eq!(f32_bits(&bb_w.tensor()), bb_w_before);
+    assert_ne!(f32_bits(&head.weight.tensor()), head_w_before);
+}
+
+#[test]
+fn transactional_batchnorm_rolls_back_on_non_finite_and_commits_on_success() {
+    let (budget, backend) = exact_cpu(64 * 1024 * 1024);
+
+    // Case 1 & 2: Non-finite loss (both single batch and grad_accum_steps = 2 where
+    // micro-batch 1 succeeds and micro-batch 2 produces NaN loss).
+    for accum in [1usize, 2usize] {
+        let mut store = ParamStore::new();
+        let bn = BatchNorm2d::new("bn", 2, 0.25, 1e-5, &budget, &mut store).unwrap();
+        let head = Linear::new("head", 2 * 2 * 2, 2, true, 7, &budget, &mut store).unwrap();
+        let rm = bn.running_mean.clone();
+        let rv = bn.running_var.clone();
+        let model = Sequential::<CpuBackend>::new()
+            .push(bn)
+            .push(Flatten { start_dim: 1 })
+            .push(head);
+
+        let opt = AdamW::new(
+            &backend,
+            store.trainable(),
+            AdamWConfig::nanolab(1e-2, 0.0),
+            &budget,
+        )
+        .unwrap();
+        let mut cfg = TrainerConfig::new(1e-2);
+        cfg.grad_accum_steps = accum;
+        let mut trainer = Trainer::new(backend.clone(), opt, cfg).unwrap();
+
+        let rm_before = f32_bits(&rm.tensor());
+        let rv_before = f32_bits(&rv.tensor());
+
+        let x1 = Tensor::randn_seeded(&[2, 2, 2, 2], 1, 0, &budget).unwrap();
+        let y_good = Tensor::randn_seeded(&[2, 2], 2, 0, &budget).unwrap();
+        let nan_loss_scale = Tensor::from_f32(&[f32::NAN], &[1], &budget).unwrap();
+
+        let batches: Vec<(Tensor, bool)> = if accum == 1 {
+            vec![(x1.clone(), true)]
+        } else {
+            vec![(x1.clone(), false), (x1.clone(), true)]
+        };
+
+        let err = trainer
+            .step(&batches, |t, (bx, poison)| {
+                let xv = t.frozen_leaf(bx.clone())?;
+                let yv = t.frozen_leaf(y_good.clone())?;
+                let pred = model.forward_tape(t, xv)?;
+                let loss = t.mse_loss(pred, yv)?;
+                if *poison {
+                    let nan_v = t.frozen_leaf(nan_loss_scale.clone())?;
+                    t.add(loss, nan_v)
+                } else {
+                    Ok(loss)
+                }
+            })
+            .unwrap_err();
+        assert!(matches!(err, OjasError::NonFinite { .. }));
+        assert_eq!(f32_bits(&rm.tensor()), rm_before);
+        assert_eq!(f32_bits(&rv.tensor()), rv_before);
+
+        // Recovery: a subsequent valid step must succeed (no stale Var handles).
+        let good_batches: Vec<(Tensor, bool)> = (0..accum).map(|_| (x1.clone(), false)).collect();
+        trainer
+            .step(&good_batches, |t, (bx, _)| {
+                let xv = t.frozen_leaf(bx.clone())?;
+                let yv = t.frozen_leaf(y_good.clone())?;
+                let pred = model.forward_tape(t, xv)?;
+                t.mse_loss(pred, yv)
+            })
+            .unwrap();
+        assert_ne!(f32_bits(&rm.tensor()), rm_before);
+        assert_ne!(f32_bits(&rv.tensor()), rv_before);
+    }
+
+    // Case 3: Optimizer check_grads_finite rejects huge gradient -> BN stats rolled back.
+    {
+        let mut store = ParamStore::new();
+        let bn = BatchNorm2d::new("bn", 2, 0.25, 1e-5, &budget, &mut store).unwrap();
+        let rm = bn.running_mean.clone();
+        let rv = bn.running_var.clone();
+        let opt = AdamW::new(
+            &backend,
+            store.trainable(),
+            AdamWConfig::nanolab(1e-2, 0.0),
+            &budget,
+        )
+        .unwrap();
+        let mut trainer = Trainer::new(backend.clone(), opt, TrainerConfig::new(1e-2)).unwrap();
+
+        let rm_before = f32_bits(&rm.tensor());
+        let rv_before = f32_bits(&rv.tensor());
+        let x = Tensor::randn_seeded(&[2, 2, 2, 2], 3, 0, &budget).unwrap();
+        let huge_target = Tensor::from_f32(&[1e22; 16], &[2, 2, 2, 2], &budget).unwrap();
+
+        let err = trainer
+            .step(&[(&x, &huge_target)], |t, (bx, by)| {
+                let xv = t.frozen_leaf((*bx).clone())?;
+                let yv = t.frozen_leaf((*by).clone())?;
+                let h = bn.forward(t, xv)?;
+                // Scale by 1e20 so loss is finite (via L1) or huge gradient exceeds GRAD_ABS_LIMIT.
+                let scaled = t.scale(h, 1e20)?;
+                t.l1_loss(scaled, yv)
+            })
+            .unwrap_err();
+        assert!(matches!(err, OjasError::NonFinite { .. }));
+        assert_eq!(f32_bits(&rm.tensor()), rm_before);
+        assert_eq!(f32_bits(&rv.tensor()), rv_before);
+    }
+
+    // Case 4: grad_accum_steps = 2 reads latest staged stats across micro-batches and
+    // commits final stats bit-identically to two sequential BN forwards.
+    {
+        let mut store_tx = ParamStore::new();
+        let bn_tx = BatchNorm2d::new("bn", 2, 0.25, 1e-5, &budget, &mut store_tx).unwrap();
+        let rm_tx = bn_tx.running_mean.clone();
+        let rv_tx = bn_tx.running_var.clone();
+
+        let mut store_ref = ParamStore::new();
+        let bn_ref = BatchNorm2d::new("bn", 2, 0.25, 1e-5, &budget, &mut store_ref).unwrap();
+
+        let x1 = Tensor::randn_seeded(&[2, 2, 2, 2], 21, 0, &budget).unwrap();
+        let x2 = Tensor::randn_seeded(&[2, 2, 2, 2], 22, 0, &budget).unwrap();
+        let target = Tensor::zeros(&[2, 2, 2, 2], DType::F32, &budget).unwrap();
+
+        // Reference: two sequential standalone Tape forwards.
+        let mut ref_tape = Tape::new(backend.clone());
+        let v1 = ref_tape.frozen_leaf(x1.clone()).unwrap();
+        let _ = bn_ref.forward(&mut ref_tape, v1).unwrap();
+        ref_tape.clear();
+        let v2 = ref_tape.frozen_leaf(x2.clone()).unwrap();
+        let _ = bn_ref.forward(&mut ref_tape, v2).unwrap();
+        ref_tape.clear();
+
+        let opt = AdamW::new(
+            &backend,
+            store_tx.trainable(),
+            AdamWConfig::nanolab(1e-2, 0.0),
+            &budget,
+        )
+        .unwrap();
+        let mut cfg = TrainerConfig::new(1e-2);
+        cfg.grad_accum_steps = 2;
+        let mut trainer = Trainer::new(backend.clone(), opt, cfg).unwrap();
+
+        for _ in 0..2 {
+            trainer
+                .step(&[&x1, &x2], |t, bx| {
+                    let xv = t.frozen_leaf((*bx).clone())?;
+                    let yv = t.frozen_leaf(target.clone())?;
+                    let h = bn_tx.forward(t, xv)?;
+                    t.mse_loss(h, yv)
+                })
+                .unwrap();
+            // After first step, stats match two sequential forwards bit-for-bit.
+            if trainer.optimizer().step_count() == 1 {
+                assert_eq!(
+                    f32_bits(&rm_tx.tensor()),
+                    f32_bits(&bn_ref.running_mean.tensor())
+                );
+                assert_eq!(
+                    f32_bits(&rv_tx.tensor()),
+                    f32_bits(&bn_ref.running_var.tensor())
+                );
+            }
+        }
+        assert_eq!(trainer.optimizer().step_count(), 2);
+    }
+}
+
+#[test]
+fn executor_detach_stops_grad_on_tape_and_matches_eval() {
+    use ojas_nn::Executor;
+
+    struct StopGradBranch;
+    impl Module for StopGradBranch {
+        fn forward<E: Executor>(
+            &self,
+            exec: &mut E,
+            input: E::Value,
+        ) -> Result<E::Value, OjasError> {
+            let d = exec.detach(&input)?;
+            let two_d = exec.add(&d, &d)?;
+            exec.add(&input, &two_d)
+        }
+    }
+
+    let (budget, backend) = exact_cpu(32 * 1024 * 1024);
+    let x = Tensor::randn_seeded(&[3, 4], 33, 0, &budget).unwrap();
+    let m = StopGradBranch;
+
+    let mut tape = Tape::new(backend.clone());
+    let xv = tape.leaf(x.clone()).unwrap();
+    let yv = m.forward(&mut tape, xv).unwrap();
+    let tape_out = f32_bits(tape.value(yv).unwrap());
+    let seed = Tensor::ones(&[3, 4], DType::F32, &budget).unwrap();
+    tape.backward_with_grad(yv, seed).unwrap();
+    let gx = tape
+        .grad(xv)
+        .unwrap()
+        .present()
+        .unwrap()
+        .to_f32_vec()
+        .unwrap();
+    // Forward is 3 * x, but backward only flows through the live `input` branch (grad = 1.0).
+    assert!(gx.iter().all(|&g| g.to_bits() == 1.0f32.to_bits()));
+
+    let mut eval = Eval::new(backend);
+    let eval_out = f32_bits(&m.forward(&mut eval, x).unwrap());
+    assert_eq!(tape_out, eval_out);
+}
+
+#[test]
+fn eval_loss_and_prediction_ops_match_tape_under_exact() {
+    use ojas_nn::Executor;
+
+    let (budget, backend) = exact_cpu(32 * 1024 * 1024);
+    let logits = Tensor::randn_seeded(&[4, 6], 41, 0, &budget).unwrap();
+    let targets = Tensor::from_u32(&[0, 1, 5, 3], &[4], &budget).unwrap();
+    let pred = Tensor::randn_seeded(&[4, 6], 42, 0, &budget).unwrap();
+    let target = Tensor::randn_seeded(&[4, 6], 43, 0, &budget).unwrap();
+
+    let mut tape = Tape::new(backend.clone());
+    let lv = tape.frozen_leaf(logits.clone()).unwrap();
+    let pv = tape.frozen_leaf(pred.clone()).unwrap();
+    let tv = tape.frozen_leaf(target.clone()).unwrap();
+
+    let ce_t = Executor::cross_entropy(&mut tape, &lv, &targets, None).unwrap();
+    let ce_ign_t = Executor::cross_entropy(&mut tape, &lv, &targets, Some(1)).unwrap();
+    let mse_t = Executor::mse_loss(&mut tape, &pv, &tv).unwrap();
+    let l1_t = Executor::l1_loss(&mut tape, &pv, &tv).unwrap();
+    let huber_t = Executor::huber_loss(&mut tape, &pv, &tv, 0.5).unwrap();
+    let sm_t = Executor::softmax(&mut tape, &lv).unwrap();
+    let am_t = Executor::argmax(&tape, &lv).unwrap();
+
+    let mut eval = Eval::new(backend);
+    let ce_e = eval.cross_entropy(&logits, &targets, None).unwrap();
+    let ce_ign_e = eval.cross_entropy(&logits, &targets, Some(1)).unwrap();
+    let mse_e = eval.mse_loss(&pred, &target).unwrap();
+    let l1_e = eval.l1_loss(&pred, &target).unwrap();
+    let huber_e = eval.huber_loss(&pred, &target, 0.5).unwrap();
+    let sm_e = eval.softmax(&logits).unwrap();
+    let am_e = eval.argmax(&logits).unwrap();
+
+    assert_eq!(f32_bits(tape.value(ce_t).unwrap()), f32_bits(&ce_e));
+    assert_eq!(f32_bits(tape.value(ce_ign_t).unwrap()), f32_bits(&ce_ign_e));
+    assert_eq!(f32_bits(tape.value(mse_t).unwrap()), f32_bits(&mse_e));
+    assert_eq!(f32_bits(tape.value(l1_t).unwrap()), f32_bits(&l1_e));
+    assert_eq!(f32_bits(tape.value(huber_t).unwrap()), f32_bits(&huber_e));
+    assert_eq!(f32_bits(tape.value(sm_t).unwrap()), f32_bits(&sm_e));
+    assert_eq!(am_t.to_u32_vec().unwrap(), am_e.to_u32_vec().unwrap());
+}
+
+#[test]
+fn trainer_eval_into_backend_and_wgpu_clone_compile() {
+    let (budget, backend) = exact_cpu(32 * 1024 * 1024);
+    let mut store = ParamStore::new();
+    let model = Sequential::<CpuBackend>::new()
+        .push(Linear::new("fc1", 4, 8, true, 1, &budget, &mut store).unwrap())
+        .push(Relu)
+        .push(Linear::new("fc2", 8, 3, true, 2, &budget, &mut store).unwrap());
+    let opt = AdamW::new(
+        &backend,
+        store.trainable(),
+        AdamWConfig::nanolab(1e-2, 0.0),
+        &budget,
+    )
+    .unwrap();
+    let trainer = Trainer::new(backend, opt, TrainerConfig::new(1e-2)).unwrap();
+
+    let x = Tensor::randn_seeded(&[4, 4], 9, 0, &budget).unwrap();
+    let targets = Tensor::from_u32(&[0, 1, 2, 1], &[4], &budget).unwrap();
+
+    let (val_loss_ref, preds_ref) = trainer
+        .eval(|eval| {
+            let logits = model.forward_eval(eval, x.clone())?;
+            let loss = eval.cross_entropy(&logits, &targets, None)?;
+            let preds = eval.argmax(&logits)?;
+            Ok((loss, preds))
+        })
+        .unwrap();
+
+    let mut owned_eval = Eval::new(trainer.backend().clone());
+    let logits_owned = model.forward_eval(&mut owned_eval, x).unwrap();
+    let val_loss_owned = owned_eval
+        .cross_entropy(&logits_owned, &targets, None)
+        .unwrap();
+    let preds_owned = owned_eval.argmax(&logits_owned).unwrap();
+
+    assert_eq!(f32_bits(&val_loss_ref), f32_bits(&val_loss_owned));
+    assert_eq!(
+        preds_ref.to_u32_vec().unwrap(),
+        preds_owned.to_u32_vec().unwrap()
+    );
+
+    let _recovered_backend: CpuBackend = trainer.into_backend();
+
+    // Compile-time verification for WgpuBackend: Clone + trainer.eval + Eval::new(backend.clone()).
+    fn assert_clone<T: Clone>() {}
+    assert_clone::<ojas_wgpu::WgpuBackend>();
+
+    #[allow(dead_code)]
+    fn _wgpu_eval_typecheck(
+        trainer: Trainer<ojas_wgpu::WgpuBackend, AdamW<ojas_wgpu::WgpuBackend>>,
+        model: &Sequential<ojas_wgpu::WgpuBackend>,
+        x: Tensor,
+        targets: Tensor,
+    ) -> Result<ojas_wgpu::WgpuBackend, OjasError> {
+        trainer.eval(|eval| {
+            let logits = model.forward_eval(eval, x.clone())?;
+            let _loss = eval.cross_entropy(&logits, &targets, None)?;
+            let _probs = eval.softmax(&logits)?;
+            let _preds = eval.argmax(&logits)?;
+            Ok(())
+        })?;
+        let mut owned = Eval::new(trainer.backend().clone());
+        let _ = model.forward_eval(&mut owned, x)?;
+        Ok(trainer.into_backend())
+    }
+}

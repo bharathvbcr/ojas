@@ -9,8 +9,9 @@ use std::path::Path;
 use ojas_autograd::{Tape, Var};
 use ojas_core::{Backend, OjasError, Tensor};
 
+use crate::exec::Eval;
 use crate::optim::{extract_grads_and_clear, Optimizer};
-use crate::param::ParamStore;
+use crate::param::{ParamStore, StagingTransaction};
 
 /// Learning-rate schedule evaluated at each optimizer step (0-indexed).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -145,6 +146,21 @@ impl<B: Backend, O: Optimizer<B>> Trainer<B, O> {
         self.tape.backend()
     }
 
+    /// Consume the trainer and return its underlying backend.
+    pub fn into_backend(self) -> B {
+        self.tape.into_backend()
+    }
+
+    /// Run an evaluation closure against a borrowed [`Eval<&B>`] sharing this
+    /// trainer's backend without cloning it or recording gradients.
+    pub fn eval<R>(
+        &self,
+        f: impl FnOnce(&mut Eval<&B>) -> Result<R, OjasError>,
+    ) -> Result<R, OjasError> {
+        let mut eval = Eval::new(self.tape.backend());
+        f(&mut eval)
+    }
+
     pub fn optimizer(&self) -> &O {
         &self.optimizer
     }
@@ -172,22 +188,55 @@ impl<B: Backend, O: Optimizer<B>> Trainer<B, O> {
                 ),
             });
         }
+        let tx = StagingTransaction::begin();
         let seed = (1.0f64 / batches.len() as f64) as f32;
         let num_params = self.optimizer.params().len();
         let mut accum_grads: Vec<Option<Tensor>> = vec![None; num_params];
         let mut loss_sum = 0.0f64;
 
         for batch in batches {
-            let loss_var = loss_fn(&mut self.tape, batch)?;
-            let loss_host = self.tape.backend().download(self.tape.value(loss_var)?)?;
-            let loss_vals = loss_host.to_f32_vec()?;
+            let loss_var = match loss_fn(&mut self.tape, batch) {
+                Ok(v) => v,
+                Err(err) => {
+                    self.reset_tape_and_vars();
+                    return Err(err);
+                }
+            };
+            let loss_host = match self
+                .tape
+                .value(loss_var)
+                .and_then(|v| self.tape.backend().download(v))
+            {
+                Ok(h) => h,
+                Err(err) => {
+                    self.reset_tape_and_vars();
+                    return Err(err);
+                }
+            };
+            let loss_vals = match loss_host.to_f32_vec() {
+                Ok(vals) => vals,
+                Err(err) => {
+                    self.reset_tape_and_vars();
+                    return Err(err);
+                }
+            };
             if loss_vals.len() != 1 || !loss_vals[0].is_finite() {
-                self.tape.clear();
+                self.reset_tape_and_vars();
                 return Err(OjasError::NonFinite { op: OP });
             }
             loss_sum += f64::from(loss_vals[0]);
-            self.tape.backward_seeded(loss_var, seed)?;
-            let micro_grads = extract_grads_and_clear(&mut self.tape, self.optimizer.params())?;
+            if let Err(err) = self.tape.backward_seeded(loss_var, seed) {
+                self.reset_tape_and_vars();
+                return Err(err);
+            }
+            let micro_grads = match extract_grads_and_clear(&mut self.tape, self.optimizer.params())
+            {
+                Ok(g) => g,
+                Err(err) => {
+                    self.reset_tape_and_vars();
+                    return Err(err);
+                }
+            };
             for (slot, g_opt) in accum_grads.iter_mut().zip(micro_grads) {
                 if let Some(g) = g_opt {
                     match slot.as_mut() {
@@ -226,6 +275,7 @@ impl<B: Backend, O: Optimizer<B>> Trainer<B, O> {
         self.optimizer.set_lr(lr);
         self.optimizer
             .step_with_grads(self.tape.backend(), &accum_grads)?;
+        tx.commit();
 
         Ok(StepReport {
             step: self.optimizer.step_count(),
@@ -233,6 +283,13 @@ impl<B: Backend, O: Optimizer<B>> Trainer<B, O> {
             lr,
             grad_norm,
         })
+    }
+
+    fn reset_tape_and_vars(&mut self) {
+        for p in self.optimizer.params() {
+            let _ = p.drain_vars();
+        }
+        self.tape.clear();
     }
 
     /// Export all parameters in `store` to a safetensors checkpoint file with

@@ -3920,8 +3920,7 @@ impl<B: Backend + ?Sized> BackendModule for &B {
     );
 }
 
-/// An `Arc` of a backend is a backend, for backends that are not `Clone`
-/// (for example `WgpuBackend`) shared across sessions.
+/// An `Arc` of a backend is a backend, for backends shared across sessions via `Arc`.
 impl<B: Backend + ?Sized> BackendCore for std::sync::Arc<B> {
     with_backend_methods!(
         forward_backend_methods,

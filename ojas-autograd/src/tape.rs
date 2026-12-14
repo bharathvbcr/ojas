@@ -75,6 +75,12 @@ enum Rec {
     Leaf,
     /// A leaf that takes no gradient ([`Tape::frozen_leaf`]).
     Frozen,
+    /// Detached view of `src` ([`Tape::detach`]): shares `src`'s forward value
+    /// with zero copy, acts as frozen in backward passes, and is allowed inside
+    /// [`Tape::checkpoint`] bodies.
+    Detach {
+        src: usize,
+    },
     Embed {
         table: usize,
         ids: Tensor,
@@ -487,6 +493,7 @@ impl Rec {
         match self {
             Rec::Leaf => Rec::Leaf,
             Rec::Frozen => Rec::Frozen,
+            Rec::Detach { src } => Rec::Detach { src: m(src) },
             Rec::Embed { table, ids } => Rec::Embed {
                 table: m(table),
                 ids,
@@ -893,6 +900,11 @@ impl<B: Backend> Tape<B> {
         &self.backend
     }
 
+    /// Consume the tape and return its underlying backend.
+    pub fn into_backend(self) -> B {
+        self.backend
+    }
+
     /// How many times this tape has dequantised a packed weight (one
     /// `linear_q_forward` or `linear_q_backward_input` dispatch, whose
     /// default composes `dequant_affine_bf16`) since it was made or last
@@ -976,12 +988,25 @@ impl<B: Backend> Tape<B> {
         Ok(self.push(value, Rec::Frozen))
     }
 
-    /// Whether node `index` is a frozen leaf or a reshape or permute view
-    /// of one: nothing recorded would ever read its gradient.
+    /// Return a detached handle sharing `x`'s forward value without copying
+    /// storage.
+    ///
+    /// The detached handle is treated as frozen: [`Tape::grad`] and
+    /// [`Tape::take_grad`] return [`Grad::Frozen`], and backward passes stop
+    /// gradient propagation at the detached node instead of accumulating into
+    /// `x`. Unlike [`Tape::frozen_leaf`], `detach` is allowed inside a
+    /// [`Tape::checkpoint`] body.
+    pub fn detach(&mut self, x: Var) -> Result<Var, OjasError> {
+        let src = self.index(x, "Tape::detach")?;
+        self.record(Rec::Detach { src })
+    }
+
+    /// Whether node `index` is a frozen leaf, a detached node, or a reshape or
+    /// permute view of one: nothing recorded would ever read its gradient.
     fn is_frozen(&self, mut index: usize) -> bool {
         loop {
             match &self.ops[index] {
-                Rec::Frozen => return true,
+                Rec::Frozen | Rec::Detach { .. } => return true,
                 Rec::Reshape { src, .. } | Rec::Permute { src, .. } => index = *src,
                 _ => return false,
             }
@@ -2071,7 +2096,7 @@ impl<B: Backend> Tape<B> {
             && base != w
             && !matches!(
                 self.ops[base],
-                Rec::Leaf | Rec::Frozen | Rec::Checkpoint { .. }
+                Rec::Leaf | Rec::Frozen | Rec::Detach { .. } | Rec::Checkpoint { .. }
             )
             && !self.ops[base..].iter().any(|r| r.names(base));
         if !takeable {
@@ -2112,6 +2137,7 @@ impl<B: Backend> Tape<B> {
                     detail: "Tape: a leaf or checkpoint output has no forward to run".to_string(),
                 })
             }
+            Rec::Detach { src } => (v[src].clone(), rec),
             Rec::Embed { table, ids } => {
                 let y = be.embedding_forward(&v[table], &ids)?;
                 (y, Rec::Embed { table, ids })
@@ -2804,7 +2830,7 @@ impl<B: Backend> Tape<B> {
 
     fn backward_one(&mut self, op: Rec, grad: &Tensor, seed: Option<f32>) -> Result<(), OjasError> {
         match op {
-            Rec::Leaf | Rec::Frozen => Ok(()),
+            Rec::Leaf | Rec::Frozen | Rec::Detach { .. } => Ok(()),
             // `walk` replays segments itself and never passes one here.
             Rec::Checkpoint { .. } => Err(self.missing("a checkpoint output")),
             // The table is frozen: its gradient would be table-sized and
