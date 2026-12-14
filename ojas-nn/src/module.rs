@@ -50,6 +50,7 @@ use crate::exec::{Eval, Executor};
 /// # Ok::<(), OjasError>(())
 /// ```
 pub trait Module {
+    /// Executes or returns forward.
     fn forward<E: Executor>(&self, exec: &mut E, input: E::Value) -> Result<E::Value, OjasError>;
 
     /// Set this module's training mode (`true` = training, `false` = eval).
@@ -73,9 +74,13 @@ pub trait Module {
 /// containers can hold both built-in and custom user modules while executing
 /// on either [`Tape`] or [`Eval`].
 pub trait AnyModule<B: Backend> {
+    /// Executes or returns forward tape.
     fn forward_tape(&self, tape: &mut Tape<B>, input: Var) -> Result<Var, OjasError>;
+    /// Executes or returns forward eval.
     fn forward_eval(&self, eval: &mut Eval<B>, input: Tensor) -> Result<Tensor, OjasError>;
+    /// Run this module in evaluation mode against a borrowed-backend [`Eval<&B>`].
     fn forward_eval_ref(&self, eval: &mut Eval<&B>, input: Tensor) -> Result<Tensor, OjasError>;
+    /// Set this module's training mode (`true` for training, `false` for evaluation).
     fn set_training(&self, training: bool);
 }
 

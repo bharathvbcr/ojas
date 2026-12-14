@@ -525,7 +525,9 @@ const GDN_WY_BWD_DS: Kernel = k(Gdn, "gdn_wy_bwd_ds", &[R(2), R(3), R(4), R(5), 
 /// [`Self::Chunked`] dispatches 64-token workgroup-tiled WY matrix products.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GdnWgpuKernel {
+    /// `Sequential` variant (sequential).
     Sequential,
+    /// `Chunked` variant (chunked).
     Chunked,
 }
 
@@ -903,6 +905,7 @@ enum Mm {
 }
 
 impl WgpuBackend {
+    /// Executes or returns open.
     pub fn open(budget: Budget) -> Result<Self, DeviceError> {
         Ok(Self::with_context(WgpuContext::open()?, budget))
     }
@@ -912,6 +915,7 @@ impl WgpuBackend {
         Self { ctx, budget }
     }
 
+    /// Executes or returns context.
     pub fn context(&self) -> &WgpuContext {
         &self.ctx
     }

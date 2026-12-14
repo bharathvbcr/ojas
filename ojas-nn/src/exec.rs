@@ -15,14 +15,17 @@ pub struct Eval<B: Backend> {
 }
 
 impl<B: Backend> Eval<B> {
+    /// Creates a new instance.
     pub fn new(backend: B) -> Self {
         Self { backend }
     }
 
+    /// Executes or returns backend.
     pub fn backend(&self) -> &B {
         &self.backend
     }
 
+    /// Executes or returns into backend.
     pub fn into_backend(self) -> B {
         self.backend
     }
@@ -81,7 +84,9 @@ impl<B: Backend> Eval<B> {
 /// Any [`crate::Module`] written against `Executor` runs identically in both
 /// modes; under `Numerics::Exact`, forward outputs are bit-identical.
 pub trait Executor {
+    /// Public item.
     type Value: Clone;
+    /// Public item.
     type Backend: Backend;
 
     /// `true` when executing in training mode (`Tape` default), `false` on
@@ -104,14 +109,18 @@ pub trait Executor {
         input: Self::Value,
     ) -> Result<Self::Value, OjasError>;
 
+    /// Executes or returns linear.
     fn linear(&mut self, x: &Self::Value, weight: &Self::Value) -> Result<Self::Value, OjasError>;
+    /// Executes or returns linear bias.
     fn linear_bias(
         &mut self,
         x: &Self::Value,
         weight: &Self::Value,
         bias: &Self::Value,
     ) -> Result<Self::Value, OjasError>;
+    /// Executes or returns embedding.
     fn embedding(&mut self, table: &Self::Value, ids: &Tensor) -> Result<Self::Value, OjasError>;
+    /// Executes or returns layer norm.
     fn layer_norm(
         &mut self,
         x: &Self::Value,
@@ -119,12 +128,14 @@ pub trait Executor {
         bias: &Self::Value,
         eps: f32,
     ) -> Result<Self::Value, OjasError>;
+    /// Executes or returns rms norm.
     fn rms_norm(
         &mut self,
         x: &Self::Value,
         weight: &Self::Value,
         eps: f32,
     ) -> Result<Self::Value, OjasError>;
+    /// Executes or returns conv2d.
     fn conv2d(
         &mut self,
         x: &Self::Value,
@@ -133,6 +144,7 @@ pub trait Executor {
         params: Conv2dParams,
     ) -> Result<Self::Value, OjasError>;
     #[allow(clippy::too_many_arguments)]
+    /// Executes or returns batch norm2d.
     fn batch_norm2d(
         &mut self,
         x: &Self::Value,
@@ -144,6 +156,7 @@ pub trait Executor {
         momentum: f32,
         eps: f32,
     ) -> Result<Self::Value, OjasError>;
+    /// Executes or returns group norm.
     fn group_norm(
         &mut self,
         x: &Self::Value,
@@ -153,11 +166,17 @@ pub trait Executor {
         eps: f32,
     ) -> Result<Self::Value, OjasError>;
 
+    /// Executes or returns relu.
     fn relu(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
+    /// Executes or returns silu.
     fn silu(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
+    /// Executes or returns gelu.
     fn gelu(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
+    /// Executes or returns sigmoid.
     fn sigmoid(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
+    /// Executes or returns tanh.
     fn tanh(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
+    /// Executes or returns dropout.
     fn dropout(
         &mut self,
         x: &Self::Value,
@@ -166,51 +185,78 @@ pub trait Executor {
         stream: u64,
     ) -> Result<Self::Value, OjasError>;
 
+    /// Executes or returns add.
     fn add(&mut self, a: &Self::Value, b: &Self::Value) -> Result<Self::Value, OjasError>;
+    /// Executes or returns sub.
     fn sub(&mut self, a: &Self::Value, b: &Self::Value) -> Result<Self::Value, OjasError>;
+    /// Executes or returns mul.
     fn mul(&mut self, a: &Self::Value, b: &Self::Value) -> Result<Self::Value, OjasError>;
+    /// Executes or returns div.
     fn div(&mut self, a: &Self::Value, b: &Self::Value) -> Result<Self::Value, OjasError>;
+    /// Executes or returns pow.
     fn pow(&mut self, x: &Self::Value, exponent: f32) -> Result<Self::Value, OjasError>;
+    /// Executes or returns sqrt.
     fn sqrt(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
+    /// Executes or returns exp.
     fn exp(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
+    /// Executes or returns log.
     fn log(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
+    /// Broadcast subtraction `a - b`.
     fn broadcast_sub(&mut self, a: &Self::Value, b: &Self::Value)
         -> Result<Self::Value, OjasError>;
+    /// Broadcast division `a / b`.
     fn broadcast_div(&mut self, a: &Self::Value, b: &Self::Value)
         -> Result<Self::Value, OjasError>;
+    /// Element-wise absolute value.
     fn abs(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
+    /// Element-wise negation.
     fn neg(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
+    /// Element-wise clamp to `[min, max]`.
     fn clamp(&mut self, x: &Self::Value, min: f32, max: f32) -> Result<Self::Value, OjasError>;
+    /// Max reduction along `axis`.
     fn reduce_max(&mut self, x: &Self::Value, axis: usize) -> Result<Self::Value, OjasError>;
+    /// Min reduction along `axis`.
     fn reduce_min(&mut self, x: &Self::Value, axis: usize) -> Result<Self::Value, OjasError>;
+    /// Log-softmax along the last axis.
     fn log_softmax(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
+    /// Matrix multiplication `a @ b`.
     fn matmul(&mut self, a: &Self::Value, b: &Self::Value) -> Result<Self::Value, OjasError>;
+    /// Binary cross-entropy loss on probabilities.
     fn bce_loss(
         &mut self,
         pred: &Self::Value,
         target: &Self::Value,
     ) -> Result<Self::Value, OjasError>;
+    /// Binary cross-entropy loss with logits.
     fn bce_with_logits(
         &mut self,
         logits: &Self::Value,
         target: &Self::Value,
     ) -> Result<Self::Value, OjasError>;
+    /// KL divergence loss.
     fn kl_div(
         &mut self,
         log_probs: &Self::Value,
         targets: &Self::Value,
     ) -> Result<Self::Value, OjasError>;
+    /// Negative log-likelihood loss.
     fn nll_loss(
         &mut self,
         log_probs: &Self::Value,
         targets: &Tensor,
         ignore_index: Option<u32>,
     ) -> Result<Self::Value, OjasError>;
+    /// Row-wise argmax returning `U32` indices.
     fn argmax(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
+    /// Detach `x` from gradient tracking.
     fn detach(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
+    /// Reshape `x` to `shape`.
     fn reshape(&mut self, x: &Self::Value, shape: &[usize]) -> Result<Self::Value, OjasError>;
+    /// Permute tensor axes according to `dims`.
     fn permute(&mut self, x: &Self::Value, dims: &[usize]) -> Result<Self::Value, OjasError>;
+    /// Concatenate tensors along `axis`.
     fn concat(&mut self, inputs: &[&Self::Value], axis: usize) -> Result<Self::Value, OjasError>;
+    /// Slice `x` along `axis` starting at `start` with length `len`.
     fn slice(
         &mut self,
         x: &Self::Value,
@@ -218,21 +264,29 @@ pub trait Executor {
         start: usize,
         len: usize,
     ) -> Result<Self::Value, OjasError>;
+    /// Sum reduction along `axis`.
     fn reduce_sum(&mut self, x: &Self::Value, axis: usize) -> Result<Self::Value, OjasError>;
+    /// Mean reduction along `axis`.
     fn reduce_mean(&mut self, x: &Self::Value, axis: usize) -> Result<Self::Value, OjasError>;
+    /// Broadcast addition `a + b`.
     fn broadcast_add(&mut self, a: &Self::Value, b: &Self::Value)
         -> Result<Self::Value, OjasError>;
+    /// Broadcast multiplication `a * b`.
     fn broadcast_mul(&mut self, a: &Self::Value, b: &Self::Value)
         -> Result<Self::Value, OjasError>;
+    /// Scale `x` by scalar `scale`.
     fn scale(&mut self, x: &Self::Value, scale: f32) -> Result<Self::Value, OjasError>;
+    /// Softmax along the last axis.
     fn softmax(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
 
+    /// Apply rotary positional embedding using `cos` and `sin` tables.
     fn rope(
         &mut self,
         x: &Self::Value,
         cos: &Tensor,
         sin: &Tensor,
     ) -> Result<Self::Value, OjasError>;
+    /// Causal scaled dot-product attention with optional sliding `window`.
     fn causal_sdpa(
         &mut self,
         q: &Self::Value,
@@ -240,6 +294,7 @@ pub trait Executor {
         v: &Self::Value,
         window: Option<usize>,
     ) -> Result<Self::Value, OjasError>;
+    /// General scaled dot-product attention.
     #[allow(clippy::too_many_arguments)]
     fn attention(
         &mut self,
@@ -252,6 +307,7 @@ pub trait Executor {
         window: Option<usize>,
     ) -> Result<Self::Value, OjasError>;
 
+    /// 2D transposed convolution.
     fn conv_transpose2d(
         &mut self,
         x: &Self::Value,
@@ -259,18 +315,21 @@ pub trait Executor {
         bias: Option<&Self::Value>,
         params: ConvTranspose2dParams,
     ) -> Result<Self::Value, OjasError>;
+    /// 2D max pooling.
     fn max_pool2d(
         &mut self,
         x: &Self::Value,
         kernel: [usize; 2],
         stride: [usize; 2],
     ) -> Result<Self::Value, OjasError>;
+    /// 2D average pooling.
     fn avg_pool2d(
         &mut self,
         x: &Self::Value,
         kernel: [usize; 2],
         stride: [usize; 2],
     ) -> Result<Self::Value, OjasError>;
+    /// 2D bilinear interpolation.
     fn interpolate_bilinear(
         &mut self,
         x: &Self::Value,
@@ -278,24 +337,32 @@ pub trait Executor {
         align_corners: bool,
     ) -> Result<Self::Value, OjasError>;
 
+    /// Executes or returns shape of.
     fn shape_of(&self, x: &Self::Value) -> Result<Vec<usize>, OjasError>;
 
+    /// Compute mean cross-entropy loss over class logits and integer targets.
     fn cross_entropy(
         &mut self,
         logits: &Self::Value,
         targets: &Tensor,
         ignore: Option<u32>,
     ) -> Result<Self::Value, OjasError>;
+
+    /// Compute mean squared error loss between predictions and targets.
     fn mse_loss(
         &mut self,
         pred: &Self::Value,
         target: &Self::Value,
     ) -> Result<Self::Value, OjasError>;
+
+    /// Compute mean absolute (L1) loss between predictions and targets.
     fn l1_loss(
         &mut self,
         pred: &Self::Value,
         target: &Self::Value,
     ) -> Result<Self::Value, OjasError>;
+
+    /// Compute Huber (smooth L1) loss with threshold `delta`.
     fn huber_loss(
         &mut self,
         pred: &Self::Value,

@@ -38,7 +38,9 @@ fn init_normal(
 /// Affine layer `y = x @ W^T + b` (or `x @ W^T` when `bias` is `None`).
 #[derive(Clone, Debug)]
 pub struct Linear {
+    /// Weight (`weight`).
     pub weight: Parameter,
+    /// Bias (`bias`).
     pub bias: Option<Parameter>,
 }
 
@@ -94,10 +96,12 @@ impl Module for Linear {
 /// Token / discrete index lookup table `[vocab_size, embed_dim]`.
 #[derive(Clone, Debug)]
 pub struct Embedding {
+    /// Weight (`weight`).
     pub weight: Parameter,
 }
 
 impl Embedding {
+    /// Creates a new instance.
     pub fn new(
         prefix: &str,
         vocab_size: usize,
@@ -134,12 +138,16 @@ impl Embedding {
 /// Layer normalization over the last axis (`[dim]`).
 #[derive(Clone, Debug)]
 pub struct LayerNorm {
+    /// Weight (`weight`).
     pub weight: Parameter,
+    /// Bias (`bias`).
     pub bias: Parameter,
+    /// Eps (`eps`).
     pub eps: f32,
 }
 
 impl LayerNorm {
+    /// Creates a new instance.
     pub fn new(
         prefix: &str,
         dim: usize,
@@ -172,11 +180,14 @@ impl Module for LayerNorm {
 /// RMS normalization over the last axis (`[dim]`).
 #[derive(Clone, Debug)]
 pub struct RmsNorm {
+    /// Weight (`weight`).
     pub weight: Parameter,
+    /// Eps (`eps`).
     pub eps: f32,
 }
 
 impl RmsNorm {
+    /// Creates a new instance.
     pub fn new(
         prefix: &str,
         dim: usize,
@@ -206,13 +217,17 @@ impl Module for RmsNorm {
 /// 2D convolution over NCHW tensors `[N, C_in, H, W]`.
 #[derive(Clone, Debug)]
 pub struct Conv2d {
+    /// Weight (`weight`).
     pub weight: Parameter,
+    /// Bias (`bias`).
     pub bias: Option<Parameter>,
+    /// Params (`params`).
     pub params: Conv2dParams,
 }
 
 impl Conv2d {
     #[allow(clippy::too_many_arguments)]
+    /// Creates a new instance.
     pub fn new(
         prefix: &str,
         in_channels: usize,
@@ -291,11 +306,17 @@ impl Module for Conv2d {
 /// checkpoints include all state automatically.
 #[derive(Debug)]
 pub struct BatchNorm2d {
+    /// Weight (`weight`).
     pub weight: Parameter,
+    /// Bias (`bias`).
     pub bias: Parameter,
+    /// Running mean (`running_mean`).
     pub running_mean: Parameter,
+    /// Running var (`running_var`).
     pub running_var: Parameter,
+    /// Momentum (`momentum`).
     pub momentum: f32,
+    /// Eps (`eps`).
     pub eps: f32,
     training: AtomicBool,
 }
@@ -315,6 +336,7 @@ impl Clone for BatchNorm2d {
 }
 
 impl BatchNorm2d {
+    /// Creates a new instance.
     pub fn new(
         prefix: &str,
         num_features: usize,
@@ -387,13 +409,18 @@ impl Module for BatchNorm2d {
 /// Group normalization over NCHW tensors `[N, C, H, W]`.
 #[derive(Clone, Debug)]
 pub struct GroupNorm {
+    /// Weight (`weight`).
     pub weight: Parameter,
+    /// Bias (`bias`).
     pub bias: Parameter,
+    /// Num groups (`num_groups`).
     pub num_groups: usize,
+    /// Eps (`eps`).
     pub eps: f32,
 }
 
 impl GroupNorm {
+    /// Creates a new instance.
     pub fn new(
         prefix: &str,
         num_groups: usize,
@@ -438,7 +465,9 @@ impl Module for GroupNorm {
 /// Evaluation executor accepted by [`Sequential::forward_eval`]: implemented
 /// for both owned [`Eval<B>`] and borrowed [`Eval<&B>`].
 pub trait EvalSequential<B: Backend> {
+    /// Place `input` on this evaluator's backend before running the sequence.
     fn place_input(&self, input: &Tensor) -> Result<Tensor, OjasError>;
+    /// Run a single type-erased layer in evaluation mode.
     fn eval_layer(&mut self, layer: &dyn AnyModule<B>, input: Tensor) -> Result<Tensor, OjasError>;
 }
 
@@ -475,6 +504,7 @@ impl<B: Backend> Default for Sequential<B> {
 }
 
 impl<B: Backend> Sequential<B> {
+    /// Creates a new instance.
     pub fn new() -> Self {
         Self { layers: Vec::new() }
     }
@@ -490,6 +520,7 @@ impl<B: Backend> Sequential<B> {
         self.layers.len()
     }
 
+    /// Executes or returns is empty.
     pub fn is_empty(&self) -> bool {
         self.layers.is_empty()
     }
@@ -511,6 +542,7 @@ impl<B: Backend> Sequential<B> {
         self.set_training(false);
     }
 
+    /// Executes or returns forward tape.
     pub fn forward_tape(&self, tape: &mut Tape<B>, mut input: Var) -> Result<Var, OjasError> {
         for layer in &self.layers {
             input = layer.forward_tape(tape, input)?;
@@ -518,6 +550,7 @@ impl<B: Backend> Sequential<B> {
         Ok(input)
     }
 
+    /// Executes or returns forward eval.
     pub fn forward_eval<E: EvalSequential<B>>(
         &self,
         eval: &mut E,
@@ -596,13 +629,16 @@ impl Module for Tanh {
 /// layer's training flag is `true`, identity in eval mode or on [`Eval`].
 #[derive(Debug)]
 pub struct Dropout {
+    /// P (`p`).
     pub p: f32,
+    /// Seed (`seed`).
     pub seed: u64,
     stream: AtomicU64,
     training: AtomicBool,
 }
 
 impl Dropout {
+    /// Creates a new instance.
     pub fn new(p: f32, seed: u64, stream: u64) -> Result<Self, OjasError> {
         if !p.is_finite() {
             return Err(OjasError::NonFinite { op: "Dropout::new" });
@@ -644,6 +680,7 @@ impl Module for Dropout {
 /// Flatten all axes from `start_dim` onward into a single dimension.
 #[derive(Clone, Copy, Debug)]
 pub struct Flatten {
+    /// Start dim (`start_dim`).
     pub start_dim: usize,
 }
 

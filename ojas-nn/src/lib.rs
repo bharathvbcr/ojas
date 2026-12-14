@@ -58,6 +58,7 @@
 //! ```
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 pub mod exec;
 pub mod layers;
