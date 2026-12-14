@@ -90,6 +90,9 @@ pub struct BackendCapabilities {
     /// backend handle's active configuration. Always empty when
     /// [`BackendCore::numerics`] returns [`Numerics::Fast`].
     pub exact_ops: &'static [&'static str],
+    /// Element dtypes supported for compute on this backend. Defaults empty
+    /// (fail-closed) when omitted via [`Self::empty`] or [`Default::default`].
+    pub supported_dtypes: &'static [DType],
 }
 
 impl BackendCapabilities {
@@ -98,7 +101,18 @@ impl BackendCapabilities {
         Self {
             supported_ops: &[],
             exact_ops: &[],
+            supported_dtypes: &[],
         }
+    }
+
+    /// `true` if `dtype` is listed in [`Self::supported_dtypes`].
+    pub fn supports_dtype(&self, dtype: DType) -> bool {
+        self.supported_dtypes.contains(&dtype)
+    }
+
+    /// `true` if `DType::F16` compute is advertised by this backend.
+    pub fn supports_f16(&self) -> bool {
+        self.supports_dtype(DType::F16)
     }
 
     /// `true` if `op` is listed in [`Self::supported_ops`].
@@ -1292,23 +1306,31 @@ pub trait BackendCore {
     fn to_f32(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "to_f32";
         match tensor.dtype() {
-            DType::F32 => return Ok(tensor.clone()),
-            DType::Bf16 => {}
-            got => {
-                return Err(OjasError::Dtype {
-                    op: OP,
-                    expected: DType::Bf16,
-                    got,
-                })
+            DType::F32 => Ok(tensor.clone()),
+            DType::Bf16 => {
+                refuse_device_cast(OP, tensor)?;
+                let src = tensor.bf16_slice()?;
+                let mut out = Tensor::zeros(tensor.shape(), DType::F32, self.budget())?;
+                for (dst, src) in out.f32_slice_mut()?.iter_mut().zip(src) {
+                    *dst = bf16_to_f32(*src);
+                }
+                Ok(out)
             }
+            DType::F16 => {
+                refuse_device_cast(OP, tensor)?;
+                let src = tensor.f16_slice()?;
+                let mut out = Tensor::zeros(tensor.shape(), DType::F32, self.budget())?;
+                for (dst, src) in out.f32_slice_mut()?.iter_mut().zip(src) {
+                    *dst = crate::f16_to_f32(*src);
+                }
+                Ok(out)
+            }
+            got => Err(OjasError::Dtype {
+                op: OP,
+                expected: DType::Bf16,
+                got,
+            }),
         }
-        refuse_device_cast(OP, tensor)?;
-        let src = tensor.bf16_slice()?;
-        let mut out = Tensor::zeros(tensor.shape(), DType::F32, self.budget())?;
-        for (dst, src) in out.f32_slice_mut()?.iter_mut().zip(src) {
-            *dst = bf16_to_f32(*src);
-        }
-        Ok(out)
     }
 
     /// Enter an autocast region.
@@ -4684,6 +4706,7 @@ pub(crate) mod tests {
             BackendCapabilities {
                 supported_ops: &["linear_forward"],
                 exact_ops: &[],
+                supported_dtypes: &[DType::F32],
             }
         }
         fn bf16_operands(&self) -> bool {
@@ -5105,6 +5128,7 @@ pub(crate) mod tests {
             BackendCapabilities {
                 supported_ops: &["linear_forward"],
                 exact_ops: &[],
+                supported_dtypes: &[DType::F32],
             }
         );
         assert!(backend.bf16_operands(), "bf16_operands did not reach inner");

@@ -381,10 +381,39 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         "widen_bf16",
         GridKind::Folded("lane i >= word 0 (elements)"),
     ),
+    ("widen_f16", GridKind::Folded("lane i >= word 0 (elements)")),
     (
         "narrow_bf16",
         GridKind::Folded("lane 2 * j >= word 0 (elements)"),
     ),
+    // math_ops.wgsl.
+    (
+        "strided_binary",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "strided_unary",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    ("sub_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    ("div_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    ("pow_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    ("sqrt_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    ("exp_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    ("log_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    (
+        "dropout_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "dropout_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "loss_partial",
+        GridKind::Folded("group >= chunks_of(word 0, LOSS_CHUNK)"),
+    ),
+    ("loss_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
     (
         "concat_part",
         GridKind::Folded("lane i >= word 0 (elements)"),
@@ -1227,6 +1256,7 @@ mod tests {
             WgslModule::Gdn,
             WgslModule::GeneralAttention,
             WgslModule::Spatial,
+            WgslModule::MathOps,
         ]
         .into_iter()
         .map(|m| (format!("{m:?}"), wgsl_module(m).unwrap()))

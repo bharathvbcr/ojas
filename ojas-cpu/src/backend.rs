@@ -4,23 +4,22 @@ use ojas_core::{
     broadcast_add_backward_dims, broadcast_add_forward_dims, broadcast_mul_backward_dims,
     broadcast_mul_forward_dims, broadcast_shapes, channel_layer_norm_backward_dims,
     channel_layer_norm_forward_dims, concat_dims, fill_dims, gelu_erf_backward_dims,
-    gelu_erf_forward_dims, gelu_tanh_backward_dims, gelu_tanh_forward_dims,
-    group_norm_forward_dims, l2_normalize_backward_dims, l2_normalize_forward_dims,
-    layer_norm_backward_dims, layer_norm_forward_dims, linear_backward_weight_dims,
-    linear_bias_backward_dims, linear_bias_forward_dims, reduce_mean_backward_dims,
-    reduce_mean_dims, reduce_sum_backward_dims, reduce_sum_dims, relu_backward_dims,
-    relu_forward_dims, scale_forward_dims, seq_mean_backward_dims, seq_mean_forward_dims,
+    gelu_tanh_backward_dims, group_norm_forward_dims, l2_normalize_backward_dims,
+    l2_normalize_forward_dims, layer_norm_backward_dims, layer_norm_forward_dims,
+    linear_backward_weight_dims, linear_bias_backward_dims, linear_bias_forward_dims,
+    reduce_mean_backward_dims, reduce_mean_dims, reduce_sum_backward_dims, reduce_sum_dims,
+    relu_backward_dims, scale_forward_dims, seq_mean_backward_dims, seq_mean_forward_dims,
     slice_backward_dims, slice_dims, softmax_backward_dims, softmax_forward_dims,
-    tanh_backward_dims, tanh_forward_dims, AffineGrad, LinearDims,
+    tanh_backward_dims, AffineGrad, LinearDims,
 };
 use ojas_core::{
     causal_conv1d_silu_backward_dims, causal_conv1d_silu_forward_dims, clip_scale,
     gated_rms_norm_backward_dims, gated_rms_norm_forward_dims, gdn_log_decay_backward_dims,
     gdn_log_decay_forward_dims, rope_partial_backward_dims, rope_partial_forward_dims,
-    sigmoid_backward_dims, sigmoid_forward_dims, AdamWConfig, BackendCapabilities, BackendCore,
-    BackendFloat, BackendId, BackendInt, BackendModule, Budget, DType, GatedRmsGrad, GdnDecayGrad,
-    GdnForward, GdnGrad, GdnInputs, MuonNs5Config, Numerics, OjasError, OptimizerKind,
-    PerHeadGateGrad, Tensor, ValueResidualGrad, BACKEND_OP_METHODS,
+    sigmoid_backward_dims, AdamWConfig, BackendCapabilities, BackendCore, BackendFloat, BackendId,
+    BackendInt, BackendModule, Budget, DType, GatedRmsGrad, GdnDecayGrad, GdnForward, GdnGrad,
+    GdnInputs, MuonNs5Config, Numerics, OjasError, OptimizerKind, PerHeadGateGrad, Tensor,
+    ValueResidualGrad, BACKEND_OP_METHODS,
 };
 // Every op below runs its `ojas_core::shapes` validator before it checks
 // values, copies an input or charges the budget (docs/shape-contract.md).
@@ -32,8 +31,8 @@ use ojas_core::{
     residual_add_backward_dims, residual_add_forward_dims, rms_norm_backward_dims,
     rms_norm_forward_dims, rms_qk_norm_backward_dims, rms_qk_norm_forward_dims,
     rms_qkv_norm_forward_dims, rope_half_split_backward_dims, rope_half_split_forward_dims,
-    silu_backward_dims, silu_forward_dims, value_residual_blend_backward_dims,
-    value_residual_blend_forward_dims, AttentionDims, AttentionGrad, AttentionOpts, RmsDims,
+    silu_backward_dims, value_residual_blend_backward_dims, value_residual_blend_forward_dims,
+    AttentionDims, AttentionGrad, AttentionOpts, RmsDims,
 };
 use ojas_core::{
     avg_pool2d_backward_dims, avg_pool2d_forward_dims, batch_norm_backward_dims,
@@ -134,6 +133,7 @@ impl CpuBackend {
                 Numerics::Exact => BACKEND_OP_METHODS,
                 Numerics::Fast => &[],
             },
+            supported_dtypes: &[DType::F32, DType::Bf16, DType::F16, DType::U32],
         }
     }
 
@@ -615,10 +615,22 @@ impl BackendFloat for CpuBackend {
 
     fn sigmoid_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "sigmoid_forward";
-        sigmoid_forward_dims(input)?;
+        let dims = ojas_core::strided_unary_dims(OP, input)?;
         let exec = self.exec();
-        let [x] = f32_operands(OP, exec, [input])?;
-        sigmoid_forward(OP, &self.budget, exec, x, input.shape())
+        if input.dtype() == DType::F32 && input.is_contiguous()? {
+            let [x] = f32_operands(OP, exec, [input])?;
+            sigmoid_forward(OP, &self.budget, exec, x, input.shape())
+        } else {
+            crate::math_ops::strided_unary_map(OP, &self.budget, exec, &dims, input, |x| {
+                let xd = f64::from(x);
+                if xd >= 0.0 {
+                    (1.0 / (1.0 + f64::from(ojas_core::exp_exact(-x)))) as f32
+                } else {
+                    let e = f64::from(ojas_core::exp_exact(x));
+                    (e / (1.0 + e)) as f32
+                }
+            })
+        }
     }
 
     fn sigmoid_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
@@ -631,10 +643,23 @@ impl BackendFloat for CpuBackend {
 
     fn silu_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "silu_forward";
-        silu_forward_dims(input)?;
+        let dims = ojas_core::strided_unary_dims(OP, input)?;
         let exec = self.exec();
-        let [x] = f32_operands(OP, exec, [input])?;
-        silu_forward(OP, &self.budget, exec, x, input.shape())
+        if input.dtype() == DType::F32 && input.is_contiguous()? {
+            let [x] = f32_operands(OP, exec, [input])?;
+            silu_forward(OP, &self.budget, exec, x, input.shape())
+        } else {
+            crate::math_ops::strided_unary_map(OP, &self.budget, exec, &dims, input, |x| {
+                let xd = f64::from(x);
+                let s = if xd >= 0.0 {
+                    1.0 / (1.0 + f64::from(ojas_core::exp_exact(-x)))
+                } else {
+                    let e = f64::from(ojas_core::exp_exact(x));
+                    e / (1.0 + e)
+                };
+                (xd * s) as f32
+            })
+        }
     }
 
     fn silu_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
@@ -647,9 +672,24 @@ impl BackendFloat for CpuBackend {
 
     fn mul_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "mul_forward";
-        mul_forward_dims(a, b)?;
-        let [av, bv] = f32_operands(OP, self.exec(), [a, b])?;
-        mul_forward(OP, &self.budget, self.exec(), av, bv, a.shape())
+        let dims = mul_forward_dims(a, b)?;
+        if a.dtype() == DType::F32
+            && b.dtype() == DType::F32
+            && dims.is_contiguous_same_shape(a, b)?
+        {
+            let [av, bv] = f32_operands(OP, self.exec(), [a, b])?;
+            mul_forward(OP, &self.budget, self.exec(), av, bv, a.shape())
+        } else {
+            crate::math_ops::strided_binary_map(
+                OP,
+                &self.budget,
+                self.exec(),
+                &dims,
+                a,
+                b,
+                |x, y| x * y,
+            )
+        }
     }
 
     fn mul_backward(
@@ -659,25 +699,57 @@ impl BackendFloat for CpuBackend {
         grad_output: &Tensor,
     ) -> Result<(Tensor, Tensor), OjasError> {
         const OP: &str = "mul_backward";
-        mul_backward_dims(a, b, grad_output)?;
-        let [av, bv, gy] = f32_operands(OP, self.exec(), [a, b, grad_output])?;
-        mul_backward(
-            OP,
-            &self.budget,
-            self.exec(),
-            av,
-            bv,
-            gy,
-            a.shape(),
-            b.shape(),
-        )
+        let dims = mul_backward_dims(a, b, grad_output)?;
+        if a.dtype() == DType::F32
+            && b.dtype() == DType::F32
+            && grad_output.dtype() == DType::F32
+            && dims.is_contiguous_same_shape(a, b)?
+            && grad_output.is_contiguous()?
+        {
+            let [av, bv, gy] = f32_operands(OP, self.exec(), [a, b, grad_output])?;
+            mul_backward(
+                OP,
+                &self.budget,
+                self.exec(),
+                av,
+                bv,
+                gy,
+                a.shape(),
+                b.shape(),
+            )
+        } else {
+            crate::math_ops::strided_binary_backward(
+                OP,
+                &self.budget,
+                &dims,
+                a,
+                b,
+                grad_output,
+                |av, bv, gy| (gy * bv, gy * av),
+            )
+        }
     }
 
     fn residual_add_forward(&self, x: &Tensor, y: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "residual_add_forward";
-        residual_add_forward_dims(x, y)?;
-        let [xv, yv] = f32_operands(OP, self.exec(), [x, y])?;
-        add_forward(OP, &self.budget, self.exec(), xv, yv, x.shape())
+        let dims = residual_add_forward_dims(x, y)?;
+        if x.dtype() == DType::F32
+            && y.dtype() == DType::F32
+            && dims.is_contiguous_same_shape(x, y)?
+        {
+            let [xv, yv] = f32_operands(OP, self.exec(), [x, y])?;
+            add_forward(OP, &self.budget, self.exec(), xv, yv, x.shape())
+        } else {
+            crate::math_ops::strided_binary_map(
+                OP,
+                &self.budget,
+                self.exec(),
+                &dims,
+                x,
+                y,
+                |a, b| a + b,
+            )
+        }
     }
 
     fn residual_add_backward(
@@ -686,17 +758,46 @@ impl BackendFloat for CpuBackend {
         y: &Tensor,
         grad_output: &Tensor,
     ) -> Result<(Tensor, Tensor), OjasError> {
-        // Checked in place and copied byte for byte into two charged
-        // tensors (pointwise.rs `add_backward`); nothing is decoded.
-        residual_add_backward_dims(x, y, grad_output)?;
-        add_backward("residual_add_backward", &self.budget, x, y, grad_output)
+        const OP: &str = "residual_add_backward";
+        let dims = residual_add_backward_dims(x, y, grad_output)?;
+        if x.dtype() == DType::F32
+            && y.dtype() == DType::F32
+            && grad_output.dtype() == DType::F32
+            && dims.is_contiguous_same_shape(x, y)?
+            && grad_output.is_contiguous()?
+        {
+            // Checked in place and copied byte for byte into two charged
+            // tensors (pointwise.rs `add_backward`); nothing is decoded.
+            add_backward(OP, &self.budget, x, y, grad_output)
+        } else {
+            crate::math_ops::strided_binary_backward(
+                OP,
+                &self.budget,
+                &dims,
+                x,
+                y,
+                grad_output,
+                |_, _, gy| (gy, gy),
+            )
+        }
     }
 
     fn gelu_erf_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "gelu_erf_forward";
-        gelu_erf_forward_dims(input)?;
-        let [x] = f32_operands(OP, self.exec(), [input])?;
-        gelu_erf_forward(OP, &self.budget, self.exec(), x, input.shape())
+        let dims = ojas_core::strided_unary_dims(OP, input)?;
+        if input.dtype() == DType::F32 && input.is_contiguous()? {
+            let [x] = f32_operands(OP, self.exec(), [input])?;
+            gelu_erf_forward(OP, &self.budget, self.exec(), x, input.shape())
+        } else {
+            crate::math_ops::strided_unary_map(
+                OP,
+                &self.budget,
+                self.exec(),
+                &dims,
+                input,
+                ojas_core::gelu_erf_exact,
+            )
+        }
     }
 
     fn gelu_erf_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
@@ -708,9 +809,19 @@ impl BackendFloat for CpuBackend {
 
     fn relu_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "relu_forward";
-        relu_forward_dims(input)?;
-        let [x] = f32_operands(OP, self.exec(), [input])?;
-        relu_forward(OP, &self.budget, self.exec(), x, input.shape())
+        let dims = ojas_core::strided_unary_dims(OP, input)?;
+        if input.dtype() == DType::F32 && input.is_contiguous()? {
+            let [x] = f32_operands(OP, self.exec(), [input])?;
+            relu_forward(OP, &self.budget, self.exec(), x, input.shape())
+        } else {
+            crate::math_ops::strided_unary_map(OP, &self.budget, self.exec(), &dims, input, |x| {
+                if x > 0.0 {
+                    x
+                } else {
+                    0.0
+                }
+            })
+        }
     }
 
     fn relu_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
@@ -722,9 +833,20 @@ impl BackendFloat for CpuBackend {
 
     fn tanh_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "tanh_forward";
-        tanh_forward_dims(input)?;
-        let [x] = f32_operands(OP, self.exec(), [input])?;
-        vision_ops::tanh_forward(OP, &self.budget, self.exec(), x, input.shape())
+        let dims = ojas_core::strided_unary_dims(OP, input)?;
+        if input.dtype() == DType::F32 && input.is_contiguous()? {
+            let [x] = f32_operands(OP, self.exec(), [input])?;
+            vision_ops::tanh_forward(OP, &self.budget, self.exec(), x, input.shape())
+        } else {
+            crate::math_ops::strided_unary_map(
+                OP,
+                &self.budget,
+                self.exec(),
+                &dims,
+                input,
+                ojas_core::tanh_exact,
+            )
+        }
     }
 
     fn tanh_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
@@ -856,8 +978,15 @@ impl BackendFloat for CpuBackend {
     fn scale_forward(&self, input: &Tensor, scale: f32) -> Result<Tensor, OjasError> {
         const OP: &str = "scale_forward";
         scale_forward_dims(input, scale)?;
-        let [x] = f32_operands(OP, self.exec(), [input])?;
-        scale_forward(OP, &self.budget, self.exec(), x, scale, input.shape())
+        if input.dtype() == DType::F32 && input.is_contiguous()? {
+            let [x] = f32_operands(OP, self.exec(), [input])?;
+            scale_forward(OP, &self.budget, self.exec(), x, scale, input.shape())
+        } else {
+            let dims = ojas_core::strided_unary_dims(OP, input)?;
+            crate::math_ops::strided_unary_map(OP, &self.budget, self.exec(), &dims, input, |x| {
+                x * scale
+            })
+        }
     }
 
     fn softmax_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
@@ -934,9 +1063,24 @@ impl BackendFloat for CpuBackend {
 
     fn sub_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "sub_forward";
-        ojas_core::sub_forward_dims(a, b)?;
-        let [av, bv] = f32_operands(OP, self.exec(), [a, b])?;
-        crate::math_ops::sub_forward(OP, &self.budget, self.exec(), a.shape(), av, bv)
+        let dims = ojas_core::sub_forward_dims(a, b)?;
+        if a.dtype() == DType::F32
+            && b.dtype() == DType::F32
+            && dims.is_contiguous_same_shape(a, b)?
+        {
+            let [av, bv] = f32_operands(OP, self.exec(), [a, b])?;
+            crate::math_ops::sub_forward(OP, &self.budget, self.exec(), a.shape(), av, bv)
+        } else {
+            crate::math_ops::strided_binary_map(
+                OP,
+                &self.budget,
+                self.exec(),
+                &dims,
+                a,
+                b,
+                |x, y| x - y,
+            )
+        }
     }
 
     fn sub_backward(
@@ -946,16 +1090,54 @@ impl BackendFloat for CpuBackend {
         grad_output: &Tensor,
     ) -> Result<(Tensor, Tensor), OjasError> {
         const OP: &str = "sub_backward";
-        ojas_core::sub_backward_dims(a, b, grad_output)?;
-        let [_, _, gv] = f32_operands(OP, self.exec(), [a, b, grad_output])?;
-        crate::math_ops::sub_backward(OP, &self.budget, self.exec(), a.shape(), gv)
+        let dims = ojas_core::sub_backward_dims(a, b, grad_output)?;
+        if a.dtype() == DType::F32
+            && b.dtype() == DType::F32
+            && grad_output.dtype() == DType::F32
+            && dims.is_contiguous_same_shape(a, b)?
+            && grad_output.is_contiguous()?
+        {
+            let [_, _, gv] = f32_operands(OP, self.exec(), [a, b, grad_output])?;
+            crate::math_ops::sub_backward(OP, &self.budget, self.exec(), a.shape(), gv)
+        } else {
+            crate::math_ops::strided_binary_backward(
+                OP,
+                &self.budget,
+                &dims,
+                a,
+                b,
+                grad_output,
+                |_, _, gv| (gv, -gv),
+            )
+        }
     }
 
     fn div_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "div_forward";
-        ojas_core::div_forward_dims(a, b)?;
-        let [av, bv] = f32_operands(OP, self.exec(), [a, b])?;
-        crate::math_ops::div_forward(OP, &self.budget, self.exec(), a.shape(), av, bv)
+        let dims = ojas_core::div_forward_dims(a, b)?;
+        if a.dtype() == DType::F32
+            && b.dtype() == DType::F32
+            && dims.is_contiguous_same_shape(a, b)?
+        {
+            let [av, bv] = f32_operands(OP, self.exec(), [a, b])?;
+            crate::math_ops::div_forward(OP, &self.budget, self.exec(), a.shape(), av, bv)
+        } else {
+            crate::math_ops::strided_binary_map(
+                OP,
+                &self.budget,
+                self.exec(),
+                &dims,
+                a,
+                b,
+                |x, y| {
+                    if y == 0.0 {
+                        f32::NAN
+                    } else {
+                        x / y
+                    }
+                },
+            )
+        }
     }
 
     fn div_backward(
@@ -965,16 +1147,46 @@ impl BackendFloat for CpuBackend {
         grad_output: &Tensor,
     ) -> Result<(Tensor, Tensor), OjasError> {
         const OP: &str = "div_backward";
-        ojas_core::div_backward_dims(a, b, grad_output)?;
-        let [av, bv, gv] = f32_operands(OP, self.exec(), [a, b, grad_output])?;
-        crate::math_ops::div_backward(OP, &self.budget, self.exec(), a.shape(), av, bv, gv)
+        let dims = ojas_core::div_backward_dims(a, b, grad_output)?;
+        if a.dtype() == DType::F32
+            && b.dtype() == DType::F32
+            && grad_output.dtype() == DType::F32
+            && dims.is_contiguous_same_shape(a, b)?
+            && grad_output.is_contiguous()?
+        {
+            let [av, bv, gv] = f32_operands(OP, self.exec(), [a, b, grad_output])?;
+            crate::math_ops::div_backward(OP, &self.budget, self.exec(), a.shape(), av, bv, gv)
+        } else {
+            crate::math_ops::strided_binary_backward(
+                OP,
+                &self.budget,
+                &dims,
+                a,
+                b,
+                grad_output,
+                |av, bv, gv| {
+                    if bv == 0.0 {
+                        (f32::NAN, f32::NAN)
+                    } else {
+                        (gv / bv, -gv * av / (bv * bv))
+                    }
+                },
+            )
+        }
     }
 
     fn pow_forward(&self, input: &Tensor, exponent: f32) -> Result<Tensor, OjasError> {
         const OP: &str = "pow_forward";
         ojas_core::pow_forward_dims(input, exponent)?;
-        let [x] = f32_operands(OP, self.exec(), [input])?;
-        crate::math_ops::pow_forward(OP, &self.budget, self.exec(), input.shape(), x, exponent)
+        if input.dtype() == DType::F32 && input.is_contiguous()? {
+            let [x] = f32_operands(OP, self.exec(), [input])?;
+            crate::math_ops::pow_forward(OP, &self.budget, self.exec(), input.shape(), x, exponent)
+        } else {
+            let dims = ojas_core::strided_unary_dims(OP, input)?;
+            crate::math_ops::strided_unary_map(OP, &self.budget, self.exec(), &dims, input, |x| {
+                ojas_core::pow_exact(x, exponent)
+            })
+        }
     }
 
     fn pow_backward(
@@ -1000,8 +1212,19 @@ impl BackendFloat for CpuBackend {
     fn sqrt_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "sqrt_forward";
         ojas_core::sqrt_forward_dims(input)?;
-        let [x] = f32_operands(OP, self.exec(), [input])?;
-        crate::math_ops::sqrt_forward(OP, &self.budget, self.exec(), input.shape(), x)
+        if input.dtype() == DType::F32 && input.is_contiguous()? {
+            let [x] = f32_operands(OP, self.exec(), [input])?;
+            crate::math_ops::sqrt_forward(OP, &self.budget, self.exec(), input.shape(), x)
+        } else {
+            let dims = ojas_core::strided_unary_dims(OP, input)?;
+            crate::math_ops::strided_unary_map(OP, &self.budget, self.exec(), &dims, input, |x| {
+                if x < 0.0 {
+                    f32::NAN
+                } else {
+                    f64::from(x).sqrt() as f32
+                }
+            })
+        }
     }
 
     fn sqrt_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
@@ -1014,8 +1237,20 @@ impl BackendFloat for CpuBackend {
     fn exp_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "exp_forward";
         ojas_core::exp_forward_dims(input)?;
-        let [x] = f32_operands(OP, self.exec(), [input])?;
-        crate::math_ops::exp_forward(OP, &self.budget, self.exec(), input.shape(), x)
+        if input.dtype() == DType::F32 && input.is_contiguous()? {
+            let [x] = f32_operands(OP, self.exec(), [input])?;
+            crate::math_ops::exp_forward(OP, &self.budget, self.exec(), input.shape(), x)
+        } else {
+            let dims = ojas_core::strided_unary_dims(OP, input)?;
+            crate::math_ops::strided_unary_map(
+                OP,
+                &self.budget,
+                self.exec(),
+                &dims,
+                input,
+                ojas_core::exp_exact,
+            )
+        }
     }
 
     fn exp_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
@@ -1028,8 +1263,20 @@ impl BackendFloat for CpuBackend {
     fn log_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "log_forward";
         ojas_core::log_forward_dims(input)?;
-        let [x] = f32_operands(OP, self.exec(), [input])?;
-        crate::math_ops::log_forward(OP, &self.budget, self.exec(), input.shape(), x)
+        if input.dtype() == DType::F32 && input.is_contiguous()? {
+            let [x] = f32_operands(OP, self.exec(), [input])?;
+            crate::math_ops::log_forward(OP, &self.budget, self.exec(), input.shape(), x)
+        } else {
+            let dims = ojas_core::strided_unary_dims(OP, input)?;
+            crate::math_ops::strided_unary_map(
+                OP,
+                &self.budget,
+                self.exec(),
+                &dims,
+                input,
+                ojas_core::ln_exact,
+            )
+        }
     }
 
     fn log_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
@@ -1070,9 +1317,20 @@ impl BackendFloat for CpuBackend {
 
     fn gelu_tanh_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "gelu_tanh_forward";
-        gelu_tanh_forward_dims(input)?;
-        let [x] = f32_operands(OP, self.exec(), [input])?;
-        gemma_ops::gelu_tanh_forward(OP, &self.budget, self.exec(), x, input.shape())
+        let dims = ojas_core::strided_unary_dims(OP, input)?;
+        if input.dtype() == DType::F32 && input.is_contiguous()? {
+            let [x] = f32_operands(OP, self.exec(), [input])?;
+            gemma_ops::gelu_tanh_forward(OP, &self.budget, self.exec(), x, input.shape())
+        } else {
+            crate::math_ops::strided_unary_map(
+                OP,
+                &self.budget,
+                self.exec(),
+                &dims,
+                input,
+                ojas_core::gelu_tanh_exact,
+            )
+        }
     }
 
     fn gelu_tanh_backward(

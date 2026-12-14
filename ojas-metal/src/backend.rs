@@ -406,6 +406,26 @@ pub const METAL_SUPPORTED_OPS: &[&str] = &[
     "to_bf16",
     "to_f32",
     "autocast_region",
+    "sub_forward",
+    "sub_backward",
+    "div_forward",
+    "div_backward",
+    "pow_forward",
+    "pow_backward",
+    "sqrt_forward",
+    "sqrt_backward",
+    "exp_forward",
+    "exp_backward",
+    "log_forward",
+    "log_backward",
+    "dropout_forward",
+    "dropout_backward",
+    "mse_loss_forward",
+    "mse_loss_backward",
+    "l1_loss_forward",
+    "l1_loss_backward",
+    "huber_loss_forward",
+    "huber_loss_backward",
 ];
 
 /// Ops on [`MetalBackend`] that dispatch fixed-order GEMMs under
@@ -450,6 +470,7 @@ impl MetalBackend {
         BackendCapabilities {
             supported_ops: METAL_SUPPORTED_OPS,
             exact_ops,
+            supported_dtypes: &[DType::F32, DType::Bf16, DType::F16, DType::U32],
         }
     }
 
@@ -1315,6 +1336,127 @@ impl MetalBackend {
         })
     }
 
+    /// Placement check for zero-copy strided F32/F16 elementwise ops (no contiguity requirement).
+    fn arg_strided(&self, op: &'static str, t: &Tensor) -> Res<Arg> {
+        let buf = t.device_buffer().ok_or(OjasError::Placement {
+            op,
+            expected: Some(BackendId::Metal),
+            found: None,
+        })?;
+        if buf.backend() != BackendId::Metal {
+            return Err(OjasError::Placement {
+                op,
+                expected: Some(BackendId::Metal),
+                found: Some(buf.backend()),
+            });
+        }
+        let mb = buf
+            .as_any()
+            .downcast_ref::<MetalBuffer>()
+            .ok_or_else(|| metal_err(format!("{op}: Metal tensor is not an ojas-metal buffer")))?;
+        if !Arc::ptr_eq(&mb.link, &self.link) {
+            return Err(metal_err(format!(
+                "{op}: tensor belongs to a different MetalBackend device"
+            )));
+        }
+        if !matches!(t.dtype(), DType::F32 | DType::F16) {
+            return Err(OjasError::Dtype {
+                op,
+                expected: DType::F32,
+                got: t.dtype(),
+            });
+        }
+        let n = t.num_elements()?;
+        if n == 0 || t.shape().contains(&0) {
+            return Err(shape(op, "empty tensor"));
+        }
+        Ok(Arg {
+            id: mb.id,
+            off: t.byte_offset(),
+            n,
+        })
+    }
+
+    fn strided_binary_op(
+        &self,
+        op: &'static str,
+        dims: &ojas_core::StridedBroadcastDims,
+        a: &Tensor,
+        b: &Tensor,
+        mode: u32,
+    ) -> Res<Tensor> {
+        let aa = self.arg_strided(op, a)?;
+        let ba = self.arg_strided(op, b)?;
+        let rank = u32_dim(op, dims.out_shape.len())?;
+        u32_dim(op, dims.out_elems)?;
+        let flags = u32::from(a.dtype() == DType::F16) | (u32::from(b.dtype() == DType::F16) << 1);
+        let mut geom = Vec::with_capacity(3 * dims.out_shape.len().max(1));
+        for &e in &dims.out_shape {
+            geom.push(u32_dim(op, e)?);
+        }
+        for &s in &dims.a_strides {
+            geom.push(u32_dim(op, s)?);
+        }
+        for &s in &dims.b_strides {
+            geom.push(u32_dim(op, s)?);
+        }
+        if geom.is_empty() {
+            geom.push(0);
+        }
+        self.one(
+            op,
+            &dims.out_shape,
+            0,
+            Cmd::StridedBinary {
+                a: aa,
+                b: ba,
+                geom,
+                out_elems: dims.out_elems,
+                rank,
+                mode,
+                flags,
+            },
+        )
+    }
+
+    fn strided_unary_op(
+        &self,
+        op: &'static str,
+        dims: &ojas_core::StridedUnaryDims,
+        input: &Tensor,
+        mode: u32,
+        scalar: f32,
+    ) -> Res<Tensor> {
+        let xa = self.arg_strided(op, input)?;
+        let rank = u32_dim(op, dims.shape.len())?;
+        u32_dim(op, dims.elems)?;
+        let is_f16 = u32::from(input.dtype() == DType::F16);
+        let mut geom = Vec::with_capacity(2 * dims.shape.len().max(1));
+        for &e in &dims.shape {
+            geom.push(u32_dim(op, e)?);
+        }
+        for &s in &dims.strides {
+            geom.push(u32_dim(op, s)?);
+        }
+        if geom.is_empty() {
+            geom.push(0);
+        }
+        self.one(
+            op,
+            &dims.shape,
+            0,
+            Cmd::StridedUnary {
+                x: xa,
+                geom,
+                out_elems: dims.elems,
+                rank,
+                mode,
+                is_f16,
+                scalar,
+            },
+        )
+    }
+
     /// The host copy of `t`'s ids window `a` (an upload's values), or
     /// [`OjasError::Unsupported`] for ids produced on the device, whose
     /// values the host does not hold.
@@ -1347,7 +1489,7 @@ impl MetalBackend {
     /// operand gives the bits its widened `F32` copy gives.
     fn widened(&self, t: &Tensor) -> Res<Tensor> {
         match t.dtype() {
-            DType::Bf16 => self.to_f32(t),
+            DType::Bf16 | DType::F16 => self.to_f32(t),
             _ => Ok(t.clone()),
         }
     }
@@ -3094,18 +3236,21 @@ impl BackendCore for MetalBackend {
     fn to_f32(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "to_f32";
         match tensor.dtype() {
-            DType::F32 => return Ok(tensor.clone()),
-            DType::Bf16 => {}
-            got => {
-                return Err(OjasError::Dtype {
-                    op: OP,
-                    expected: DType::Bf16,
-                    got,
-                })
+            DType::F32 => Ok(tensor.clone()),
+            DType::Bf16 => {
+                let x = self.arg(OP, tensor, DType::Bf16)?;
+                self.one(OP, tensor.shape(), 0, Cmd::ToF32 { x })
             }
+            DType::F16 => {
+                let x = self.arg(OP, tensor, DType::F16)?;
+                self.one(OP, tensor.shape(), 0, Cmd::ToF32F16 { x })
+            }
+            got => Err(OjasError::Dtype {
+                op: OP,
+                expected: DType::Bf16,
+                got,
+            }),
         }
-        let x = self.arg(OP, tensor, DType::Bf16)?;
-        self.one(OP, tensor.shape(), 0, Cmd::ToF32 { x })
     }
 
     /// AdamW runs in place with no scratch; Muon reserves
@@ -3202,6 +3347,10 @@ impl BackendFloat for MetalBackend {
                 let half = value.to_bits() >> 16;
                 half | (half << 16)
             }
+            DType::F16 => {
+                let half = ojas_core::f32_to_f16(value) as u32;
+                half | (half << 16)
+            }
             // An integer in 0..2^32 (fill_dims), so the cast is exact.
             DType::U32 => value as u32,
             other => {
@@ -3234,8 +3383,13 @@ impl BackendFloat for MetalBackend {
     fn relu_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "relu_forward";
         relu_forward_dims(input)?;
-        let x = self.f32(OP, input)?;
-        self.one(OP, input.shape(), 0, Cmd::Relu { x })
+        if input.dtype() == DType::F32 && input.is_contiguous()? {
+            let x = self.f32(OP, input)?;
+            self.one(OP, input.shape(), 0, Cmd::Relu { x })
+        } else {
+            let dims = ojas_core::strided_unary_dims(OP, input)?;
+            self.strided_unary_op(OP, &dims, input, 0, 0.0)
+        }
     }
 
     /// `x > 0 ? dy : +0` on `ojas_relu_bwd` (`backend/vision_bwd_host.rs`): a
@@ -3257,7 +3411,13 @@ impl BackendFloat for MetalBackend {
     }
 
     fn tanh_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
-        self.vision_tanh_forward(input)
+        if input.dtype() == DType::F32 && input.is_contiguous()? {
+            self.vision_tanh_forward(input)
+        } else {
+            const OP: &str = "tanh_forward";
+            let dims = ojas_core::strided_unary_dims(OP, input)?;
+            self.strided_unary_op(OP, &dims, input, 5, 0.0)
+        }
     }
 
     fn tanh_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
@@ -3293,8 +3453,13 @@ impl BackendFloat for MetalBackend {
     fn sigmoid_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "sigmoid_forward";
         sigmoid_forward_dims(input)?;
-        let x = self.f32(OP, input)?;
-        self.one(OP, input.shape(), 0, Cmd::Sigmoid { x })
+        if input.dtype() == DType::F32 && input.is_contiguous()? {
+            let x = self.f32(OP, input)?;
+            self.one(OP, input.shape(), 0, Cmd::Sigmoid { x })
+        } else {
+            let dims = ojas_core::strided_unary_dims(OP, input)?;
+            self.strided_unary_op(OP, &dims, input, 2, 0.0)
+        }
     }
 
     fn sigmoid_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
@@ -3308,8 +3473,13 @@ impl BackendFloat for MetalBackend {
     fn silu_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "silu_forward";
         silu_forward_dims(input)?;
-        let x = self.f32(OP, input)?;
-        self.one(OP, input.shape(), 0, Cmd::Silu { x })
+        if input.dtype() == DType::F32 && input.is_contiguous()? {
+            let x = self.f32(OP, input)?;
+            self.one(OP, input.shape(), 0, Cmd::Silu { x })
+        } else {
+            let dims = ojas_core::strided_unary_dims(OP, input)?;
+            self.strided_unary_op(OP, &dims, input, 1, 0.0)
+        }
     }
 
     fn silu_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
@@ -3322,9 +3492,16 @@ impl BackendFloat for MetalBackend {
 
     fn mul_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "mul_forward";
-        mul_forward_dims(a, b)?;
-        let (aa, ba) = (self.f32(OP, a)?, self.f32(OP, b)?);
-        self.one(OP, a.shape(), 0, Cmd::Mul { a: aa, b: ba })
+        let dims = mul_forward_dims(a, b)?;
+        if a.dtype() == DType::F32
+            && b.dtype() == DType::F32
+            && dims.is_contiguous_same_shape(a, b)?
+        {
+            let (aa, ba) = (self.f32(OP, a)?, self.f32(OP, b)?);
+            self.one(OP, a.shape(), 0, Cmd::Mul { a: aa, b: ba })
+        } else {
+            self.strided_binary_op(OP, &dims, a, b, 1)
+        }
     }
 
     fn mul_backward(
@@ -3334,17 +3511,33 @@ impl BackendFloat for MetalBackend {
         grad_output: &Tensor,
     ) -> Result<(Tensor, Tensor), OjasError> {
         const OP: &str = "mul_backward";
-        mul_backward_dims(a, b, grad_output)?;
-        let (aa, ba) = (self.f32(OP, a)?, self.f32(OP, b)?);
-        let gy = self.f32(OP, grad_output)?;
-        self.two(OP, a.shape(), b.shape(), Cmd::MulBwd { a: aa, b: ba, gy })
+        let dims = mul_backward_dims(a, b, grad_output)?;
+        if a.dtype() == DType::F32
+            && b.dtype() == DType::F32
+            && grad_output.dtype() == DType::F32
+            && dims.is_contiguous_same_shape(a, b)?
+            && grad_output.is_contiguous()?
+        {
+            let (aa, ba) = (self.f32(OP, a)?, self.f32(OP, b)?);
+            let gy = self.f32(OP, grad_output)?;
+            self.two(OP, a.shape(), b.shape(), Cmd::MulBwd { a: aa, b: ba, gy })
+        } else {
+            self.broadcast_mul_backward(a, b, grad_output)
+        }
     }
 
     fn residual_add_forward(&self, x: &Tensor, y: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "residual_add_forward";
-        residual_add_forward_dims(x, y)?;
-        let (xa, ya) = (self.f32(OP, x)?, self.f32(OP, y)?);
-        self.one(OP, x.shape(), 0, Cmd::Add { x: xa, y: ya })
+        let dims = residual_add_forward_dims(x, y)?;
+        if x.dtype() == DType::F32
+            && y.dtype() == DType::F32
+            && dims.is_contiguous_same_shape(x, y)?
+        {
+            let (xa, ya) = (self.f32(OP, x)?, self.f32(OP, y)?);
+            self.one(OP, x.shape(), 0, Cmd::Add { x: xa, y: ya })
+        } else {
+            self.strided_binary_op(OP, &dims, x, y, 0)
+        }
     }
 
     fn residual_add_backward(
@@ -3354,20 +3547,221 @@ impl BackendFloat for MetalBackend {
         grad_output: &Tensor,
     ) -> Result<(Tensor, Tensor), OjasError> {
         const OP: &str = "residual_add_backward";
-        residual_add_backward_dims(x, y, grad_output)?;
-        let (xa, ya) = (self.f32(OP, x)?, self.f32(OP, y)?);
-        let gy = self.f32(OP, grad_output)?;
-        self.two(OP, x.shape(), y.shape(), Cmd::AddBwd { x: xa, y: ya, gy })
+        let dims = residual_add_backward_dims(x, y, grad_output)?;
+        if x.dtype() == DType::F32
+            && y.dtype() == DType::F32
+            && grad_output.dtype() == DType::F32
+            && dims.is_contiguous_same_shape(x, y)?
+            && grad_output.is_contiguous()?
+        {
+            let (xa, ya) = (self.f32(OP, x)?, self.f32(OP, y)?);
+            let gy = self.f32(OP, grad_output)?;
+            self.two(OP, x.shape(), y.shape(), Cmd::AddBwd { x: xa, y: ya, gy })
+        } else {
+            self.broadcast_add_backward(x, y, grad_output)
+        }
+    }
+
+    fn sub_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "sub_forward";
+        let dims = ojas_core::sub_forward_dims(a, b)?;
+        self.strided_binary_op(OP, &dims, a, b, 2)
+    }
+
+    fn sub_backward(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        const OP: &str = "sub_backward";
+        let dims = ojas_core::sub_backward_dims(a, b, grad_output)?;
+        if a.dtype() == DType::F32
+            && b.dtype() == DType::F32
+            && grad_output.dtype() == DType::F32
+            && dims.is_contiguous_same_shape(a, b)?
+            && grad_output.is_contiguous()?
+        {
+            let (aa, ba, gy) = (
+                self.f32(OP, a)?,
+                self.f32(OP, b)?,
+                self.f32(OP, grad_output)?,
+            );
+            self.two(OP, a.shape(), b.shape(), Cmd::SubBwd { a: aa, b: ba, gy })
+        } else {
+            let (ga, gb_pos) = self.broadcast_add_backward(a, b, grad_output)?;
+            let gb = self.scale_forward(&gb_pos, -1.0)?;
+            Ok((ga, gb))
+        }
+    }
+
+    fn div_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "div_forward";
+        let dims = ojas_core::div_forward_dims(a, b)?;
+        self.strided_binary_op(OP, &dims, a, b, 3)
+    }
+
+    fn div_backward(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        const OP: &str = "div_backward";
+        let dims = ojas_core::div_backward_dims(a, b, grad_output)?;
+        if a.dtype() == DType::F32
+            && b.dtype() == DType::F32
+            && grad_output.dtype() == DType::F32
+            && dims.is_contiguous_same_shape(a, b)?
+            && grad_output.is_contiguous()?
+        {
+            let (aa, ba, gy) = (
+                self.f32(OP, a)?,
+                self.f32(OP, b)?,
+                self.f32(OP, grad_output)?,
+            );
+            self.two(OP, a.shape(), b.shape(), Cmd::DivBwd { a: aa, b: ba, gy })
+        } else {
+            let da_full = self.div_forward(grad_output, b)?;
+            let ratio = self.div_forward(a, b)?;
+            let neg_ratio = self.scale_forward(&ratio, -1.0)?;
+            let db_full = self.mul_forward(&da_full, &neg_ratio)?;
+            let reduce_to = |src: &Tensor, target: &[usize]| -> Result<Tensor, OjasError> {
+                if src.shape() == target {
+                    return Ok(src.clone());
+                }
+                let mut cur = src.clone();
+                let sr = cur.shape().len();
+                let tr = target.len();
+                for _ in 0..(sr - tr) {
+                    cur = self.reduce_sum(&cur, 0)?;
+                }
+                for (ax, &d) in target.iter().enumerate().rev() {
+                    if d == 1 && cur.shape()[ax] != 1 {
+                        cur = self.reduce_sum(&cur, ax)?;
+                    }
+                }
+                if cur.shape() != target {
+                    cur = cur.reshape(target)?;
+                }
+                Ok(cur)
+            };
+            Ok((
+                reduce_to(&da_full, a.shape())?,
+                reduce_to(&db_full, b.shape())?,
+            ))
+        }
+    }
+
+    fn pow_forward(&self, input: &Tensor, exponent: f32) -> Result<Tensor, OjasError> {
+        const OP: &str = "pow_forward";
+        ojas_core::pow_forward_dims(input, exponent)?;
+        let dims = ojas_core::strided_unary_dims(OP, input)?;
+        self.strided_unary_op(OP, &dims, input, 7, exponent)
+    }
+
+    fn pow_backward(
+        &self,
+        input: &Tensor,
+        grad_output: &Tensor,
+        exponent: f32,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "pow_backward";
+        ojas_core::pow_backward_dims(input, grad_output, exponent)?;
+        let (x, gy) = (self.f32(OP, input)?, self.f32(OP, grad_output)?);
+        self.one(OP, input.shape(), 0, Cmd::PowBwd { x, gy, exponent })
+    }
+
+    fn sqrt_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "sqrt_forward";
+        ojas_core::sqrt_forward_dims(input)?;
+        let dims = ojas_core::strided_unary_dims(OP, input)?;
+        self.strided_unary_op(OP, &dims, input, 8, 0.0)
+    }
+
+    fn sqrt_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "sqrt_backward";
+        ojas_core::sqrt_backward_dims(output, grad_output)?;
+        let (y, gy) = (self.f32(OP, output)?, self.f32(OP, grad_output)?);
+        self.one(OP, output.shape(), 0, Cmd::SqrtBwd { y, gy })
+    }
+
+    fn exp_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "exp_forward";
+        ojas_core::exp_forward_dims(input)?;
+        let dims = ojas_core::strided_unary_dims(OP, input)?;
+        self.strided_unary_op(OP, &dims, input, 9, 0.0)
+    }
+
+    fn exp_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "exp_backward";
+        ojas_core::exp_backward_dims(output, grad_output)?;
+        let (y, gy) = (self.f32(OP, output)?, self.f32(OP, grad_output)?);
+        self.one(OP, output.shape(), 0, Cmd::ExpBwd { y, gy })
+    }
+
+    fn log_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "log_forward";
+        ojas_core::log_forward_dims(input)?;
+        let dims = ojas_core::strided_unary_dims(OP, input)?;
+        self.strided_unary_op(OP, &dims, input, 10, 0.0)
+    }
+
+    fn log_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "log_backward";
+        ojas_core::log_backward_dims(input, grad_output)?;
+        let (x, gy) = (self.f32(OP, input)?, self.f32(OP, grad_output)?);
+        self.one(OP, input.shape(), 0, Cmd::LogBwd { x, gy })
+    }
+
+    fn dropout_forward(
+        &self,
+        input: &Tensor,
+        p: f32,
+        seed: u64,
+        stream: u64,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        const OP: &str = "dropout_forward";
+        ojas_core::dropout_forward_dims(input, p)?;
+        let x = self.f32(OP, input)?;
+        let scale = if p == 0.0 {
+            1.0f32
+        } else {
+            let s = (1.0f64 / (1.0f64 - f64::from(p))) as f32;
+            if !s.is_finite() {
+                return Err(OjasError::NonFinite { op: OP });
+            }
+            s
+        };
+        let base = ojas_core::mix_seed_stream(seed, stream);
+        self.two(
+            OP,
+            input.shape(),
+            input.shape(),
+            Cmd::DropoutFwd { x, p, scale, base },
+        )
+    }
+
+    fn dropout_backward(&self, mask: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "dropout_backward";
+        ojas_core::dropout_backward_dims(mask, grad_output)?;
+        let (m, gy) = (self.f32(OP, mask)?, self.f32(OP, grad_output)?);
+        self.one(OP, mask.shape(), 0, Cmd::DropoutBwd { mask: m, gy })
     }
 
     /// tessl's `bert::bias_gelu_erf` with a zero bias.
     fn gelu_erf_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "gelu_erf_forward";
         gelu_erf_forward_dims(input)?;
-        let x = self.f32(OP, input)?;
-        u32_dim(OP, x.n)?;
-        // The one-element zero bias.
-        self.one(OP, input.shape(), 1, Cmd::GeluErf { x })
+        if input.dtype() == DType::F32 && input.is_contiguous()? {
+            let x = self.f32(OP, input)?;
+            u32_dim(OP, x.n)?;
+            // The one-element zero bias.
+            self.one(OP, input.shape(), 1, Cmd::GeluErf { x })
+        } else {
+            let dims = ojas_core::strided_unary_dims(OP, input)?;
+            self.strided_unary_op(OP, &dims, input, 3, 0.0)
+        }
     }
 
     /// The derivative of the forward's own erfc fit, one element per thread.
@@ -3380,7 +3774,13 @@ impl BackendFloat for MetalBackend {
     /// from the CPU's `f64` evaluation, not bit-identical to it
     /// (`backend/gemma_host.rs`).
     fn gelu_tanh_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
-        self.gemma_gelu_tanh_forward(input)
+        if input.dtype() == DType::F32 && input.is_contiguous()? {
+            self.gemma_gelu_tanh_forward(input)
+        } else {
+            const OP: &str = "gelu_tanh_forward";
+            let dims = ojas_core::strided_unary_dims(OP, input)?;
+            self.strided_unary_op(OP, &dims, input, 4, 0.0)
+        }
     }
 
     /// The derivative of the forward's own bounded evaluation, one element a
@@ -3426,9 +3826,14 @@ impl BackendFloat for MetalBackend {
     fn scale_forward(&self, input: &Tensor, scale: f32) -> Result<Tensor, OjasError> {
         const OP: &str = "scale_forward";
         scale_forward_dims(input, scale)?;
-        let x = self.f32(OP, input)?;
-        u32_dim(OP, x.n)?;
-        self.one(OP, input.shape(), 0, Cmd::ScaleFwd { x, scale })
+        if input.dtype() == DType::F32 && input.is_contiguous()? {
+            let x = self.f32(OP, input)?;
+            u32_dim(OP, x.n)?;
+            self.one(OP, input.shape(), 0, Cmd::ScaleFwd { x, scale })
+        } else {
+            let dims = ojas_core::strided_unary_dims(OP, input)?;
+            self.strided_unary_op(OP, &dims, input, 6, scale)
+        }
     }
 
     fn softmax_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
@@ -3678,6 +4083,120 @@ impl BackendInt for MetalBackend {
 }
 
 impl BackendModule for MetalBackend {
+    fn mse_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "mse_loss_forward";
+        let n = ojas_core::mse_loss_forward_dims(pred, target)?;
+        let (p, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
+        let chunks = n.div_ceil(4096);
+        self.one(
+            OP,
+            &[1],
+            chunks,
+            Cmd::LossFwd {
+                pred: p,
+                target: t,
+                mode: 0,
+                delta: 0.0,
+            },
+        )
+    }
+
+    fn mse_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "mse_loss_backward";
+        ojas_core::mse_loss_backward_dims(pred, target)?;
+        let (p, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
+        self.one(
+            OP,
+            pred.shape(),
+            0,
+            Cmd::LossBwd {
+                pred: p,
+                target: t,
+                mode: 0,
+                delta: 0.0,
+            },
+        )
+    }
+
+    fn l1_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "l1_loss_forward";
+        let n = ojas_core::l1_loss_forward_dims(pred, target)?;
+        let (p, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
+        let chunks = n.div_ceil(4096);
+        self.one(
+            OP,
+            &[1],
+            chunks,
+            Cmd::LossFwd {
+                pred: p,
+                target: t,
+                mode: 1,
+                delta: 0.0,
+            },
+        )
+    }
+
+    fn l1_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "l1_loss_backward";
+        ojas_core::l1_loss_backward_dims(pred, target)?;
+        let (p, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
+        self.one(
+            OP,
+            pred.shape(),
+            0,
+            Cmd::LossBwd {
+                pred: p,
+                target: t,
+                mode: 1,
+                delta: 0.0,
+            },
+        )
+    }
+
+    fn huber_loss_forward(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        delta: f32,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "huber_loss_forward";
+        let n = ojas_core::huber_loss_forward_dims(pred, target, delta)?;
+        let (p, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
+        let chunks = n.div_ceil(4096);
+        self.one(
+            OP,
+            &[1],
+            chunks,
+            Cmd::LossFwd {
+                pred: p,
+                target: t,
+                mode: 2,
+                delta,
+            },
+        )
+    }
+
+    fn huber_loss_backward(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        delta: f32,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "huber_loss_backward";
+        ojas_core::huber_loss_backward_dims(pred, target, delta)?;
+        let (p, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
+        self.one(
+            OP,
+            pred.shape(),
+            0,
+            Cmd::LossBwd {
+                pred: p,
+                target: t,
+                mode: 2,
+                delta,
+            },
+        )
+    }
     fn embedding_forward(&self, table: &Tensor, token_ids: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "embedding_forward";
         let dims = embedding_forward_dims(table, token_ids)?;

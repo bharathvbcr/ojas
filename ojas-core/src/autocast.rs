@@ -105,6 +105,66 @@ pub fn round_f32_to_bf16(value: f32) -> f32 {
     bf16_to_f32(f32_to_bf16(value))
 }
 
+/// Exact IEEE-754 binary16 decode, including subnormals, signed zeros,
+/// infinities and NaN payloads.
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = u32::from((bits >> 10) & 0x1F);
+    let man = u32::from(bits & 0x03FF);
+    match (exp, man) {
+        (0, 0) => f32::from_bits(sign),
+        // man * 2^-24 is exact in f32: man < 2^10 and the result is normal.
+        (0, _) => f32::from_bits(sign | (man as f32 * f32::from_bits(0x3380_0000)).to_bits()),
+        (31, 0) => f32::from_bits(sign | 0x7F80_0000),
+        (31, _) => f32::from_bits(sign | 0x7F80_0000 | (man << 13)),
+        _ => f32::from_bits(sign | ((exp + 112) << 23) | (man << 13)),
+    }
+}
+
+/// Round to nearest even IEEE-754 binary16; `|value| >= 65520` becomes
+/// infinity, values at or below `2^-25` in magnitude become a signed zero.
+pub fn f32_to_f16(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let abs = bits & 0x7FFF_FFFF;
+    if abs > 0x7F80_0000 {
+        return sign | 0x7C00 | 0x0200 | ((abs >> 13) & 0x03FF) as u16;
+    }
+    let e = (abs >> 23) as i32 - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7C00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = (abs & 0x007F_FFFF) | 0x0080_0000;
+        let shift = (14 - e) as u32;
+        let r = m >> shift;
+        let rem = m & ((1u32 << shift) - 1);
+        let half = 1u32 << (shift - 1);
+        let rounded = if rem > half || (rem == half && r & 1 == 1) {
+            r + 1
+        } else {
+            r
+        };
+        return sign | rounded as u16;
+    }
+    let h = ((e as u32) << 10) | ((abs >> 13) & 0x03FF);
+    let rem = abs & 0x1FFF;
+    let h = if rem > 0x1000 || (rem == 0x1000 && h & 1 == 1) {
+        h + 1
+    } else {
+        h
+    };
+    sign | h as u16
+}
+
+/// Round `value` to f16 and widen it back to f32.
+pub fn round_f32_to_f16(value: f32) -> f32 {
+    f16_to_f32(f32_to_f16(value))
+}
+
 /// How [`Autocast`] treats one op inside a [`AutocastMode::Bf16`] region.
 /// Operand indices count the op's tensor parameters in `Backend` method
 /// order, with an `AttentionOpts` bias after the last one. Outside a region

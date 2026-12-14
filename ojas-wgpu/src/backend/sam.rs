@@ -115,7 +115,12 @@ impl WgpuBackend {
 
     pub(super) fn relu_forward_impl(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         relu_forward_dims(input)?;
-        self.unary_elem(RELU_F, &RELU_FWD, input)
+        if input.dtype() == DType::F32 && input.is_contiguous()? {
+            self.unary_elem(RELU_F, &RELU_FWD, input)
+        } else {
+            let dims = ojas_core::strided_unary_dims(RELU_F.name(), input)?;
+            self.strided_unary_impl(RELU_F, &dims, input, super::math_ops::UNARY_RELU, 0)
+        }
     }
 
     pub(super) fn relu_backward_impl(
@@ -129,7 +134,12 @@ impl WgpuBackend {
 
     pub(super) fn tanh_forward_impl(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         tanh_forward_dims(input)?;
-        self.unary_elem(TANH_F, &TANH_FWD, input)
+        if input.dtype() == DType::F32 && input.is_contiguous()? {
+            self.unary_elem(TANH_F, &TANH_FWD, input)
+        } else {
+            let dims = ojas_core::strided_unary_dims(TANH_F.name(), input)?;
+            self.strided_unary_impl(TANH_F, &dims, input, super::math_ops::UNARY_TANH, 0)
+        }
     }
 
     pub(super) fn tanh_backward_impl(
@@ -143,7 +153,12 @@ impl WgpuBackend {
 
     pub(super) fn gelu_erf_forward_impl(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         gelu_erf_forward_dims(input)?;
-        self.unary_elem(GELU_ERF_F, &GELU_ERF_FWD, input)
+        if input.dtype() == DType::F32 && input.is_contiguous()? {
+            self.unary_elem(GELU_ERF_F, &GELU_ERF_FWD, input)
+        } else {
+            let dims = ojas_core::strided_unary_dims(GELU_ERF_F.name(), input)?;
+            self.strided_unary_impl(GELU_ERF_F, &dims, input, super::math_ops::UNARY_GELU_ERF, 0)
+        }
     }
 
     pub(super) fn gelu_erf_backward_impl(
@@ -157,7 +172,18 @@ impl WgpuBackend {
 
     pub(super) fn gelu_tanh_forward_impl(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         gelu_tanh_forward_dims(input)?;
-        self.unary_elem(GELU_TANH_F, &GELU_TANH_FWD, input)
+        if input.dtype() == DType::F32 && input.is_contiguous()? {
+            self.unary_elem(GELU_TANH_F, &GELU_TANH_FWD, input)
+        } else {
+            let dims = ojas_core::strided_unary_dims(GELU_TANH_F.name(), input)?;
+            self.strided_unary_impl(
+                GELU_TANH_F,
+                &dims,
+                input,
+                super::math_ops::UNARY_GELU_TANH,
+                0,
+            )
+        }
     }
 
     pub(super) fn gelu_tanh_backward_impl(
@@ -176,19 +202,30 @@ impl WgpuBackend {
     ) -> Result<Tensor, OjasError> {
         let op = SCALE_F;
         scale_forward_dims(input, scale)?;
-        let xv = self.placed(op, input)?;
-        let grid = self.lanes(xv.elems)?;
-        let (y, yb) = self.out(op, xv.shape())?;
-        let mut job = self.job(op);
-        let xb = bind(op, &mut job, &xv)?;
-        job.dispatch(
-            &SCALE_K,
-            &[u(op, xv.elems)?, scale.to_bits()],
-            &[&xb, &yb],
-            grid,
-        )?;
-        job.commit()?;
-        Ok(y)
+        if input.dtype() == DType::F32 && input.is_contiguous()? {
+            let xv = self.placed(op, input)?;
+            let grid = self.lanes(xv.elems)?;
+            let (y, yb) = self.out(op, xv.shape())?;
+            let mut job = self.job(op);
+            let xb = bind(op, &mut job, &xv)?;
+            job.dispatch(
+                &SCALE_K,
+                &[u(op, xv.elems)?, scale.to_bits()],
+                &[&xb, &yb],
+                grid,
+            )?;
+            job.commit()?;
+            Ok(y)
+        } else {
+            let dims = ojas_core::strided_unary_dims(op.name(), input)?;
+            self.strided_unary_impl(
+                op,
+                &dims,
+                input,
+                super::math_ops::UNARY_SCALE,
+                scale.to_bits(),
+            )
+        }
     }
 
     pub(super) fn fill_impl(
@@ -210,6 +247,12 @@ impl WgpuBackend {
             }
             DType::Bf16 => {
                 let half = f32_to_bf16(value) as u32;
+                let both = half | (half << 16);
+                let last = if elems % 2 == 1 { half } else { both };
+                (elems.div_ceil(2), both, last, None)
+            }
+            DType::F16 => {
+                let half = ojas_core::f32_to_f16(value) as u32;
                 let both = half | (half << 16);
                 let last = if elems % 2 == 1 { half } else { both };
                 (elems.div_ceil(2), both, last, None)

@@ -49,7 +49,8 @@ pub mod step;
 mod tensor;
 
 pub use autocast::{
-    bf16_to_f32, f32_to_bf16, round_f32_to_bf16, Autocast, AutocastGuard, AutocastMode,
+    bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16, round_f32_to_bf16, round_f32_to_f16,
+    Autocast, AutocastGuard, AutocastMode,
 };
 #[doc(hidden)]
 pub use autocast::{AutocastClass, SAM_AUTOCAST_POLICY};
@@ -128,13 +129,14 @@ pub use shapes::{
     scale_forward_dims, scale_grad_dims, seq_mean_backward_dims, seq_mean_forward_dims,
     sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims, silu_forward_dims,
     slice_backward_dims, slice_dims, softmax_backward_dims, softmax_forward_dims,
-    sqrt_backward_dims, sqrt_forward_dims, sub_backward_dims, sub_forward_dims, tanh_backward_dims,
-    tanh_forward_dims, topk_rows_dims, value_residual_blend_backward_dims,
-    value_residual_blend_forward_dims, AffineDims, AttentionBias, AttentionDims, BroadcastDims,
-    CeDims, ChannelNormDims, ConcatDims, Conv1dDims, EmbeddingDims, GateDims, GdnDecayDims,
-    GdnDims, GroupNormDims, KvDims, LinearCeDims, LinearDims, LinearQDims, MuonDims,
-    PartialRopeDims, ReduceDims, RmsDims, RopeDims, RopeLayout, SdpaDims, SeqMeanDims, SliceDims,
-    MAX_BROADCAST_RANK, MAX_PERMUTE_RANK,
+    sqrt_backward_dims, sqrt_forward_dims, strided_broadcast_dims, strided_unary_dims,
+    sub_backward_dims, sub_forward_dims, tanh_backward_dims, tanh_forward_dims, topk_rows_dims,
+    value_residual_blend_backward_dims, value_residual_blend_forward_dims, AffineDims,
+    AttentionBias, AttentionDims, BroadcastDims, CeDims, ChannelNormDims, ConcatDims, Conv1dDims,
+    EmbeddingDims, GateDims, GdnDecayDims, GdnDims, GroupNormDims, KvDims, LinearCeDims,
+    LinearDims, LinearQDims, MuonDims, PartialRopeDims, ReduceDims, RmsDims, RopeDims, RopeLayout,
+    SdpaDims, SeqMeanDims, SliceDims, StridedBroadcastDims, StridedUnaryDims, MAX_BROADCAST_RANK,
+    MAX_PERMUTE_RANK,
 };
 pub use source::{
     fill_f32, fill_half, source_dims, upload_by_staging, upload_from, upload_from_in_place,

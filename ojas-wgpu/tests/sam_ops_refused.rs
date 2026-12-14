@@ -14,31 +14,9 @@ use ojas_core::{
     OjasError, Tensor, SAM_AUTOCAST_POLICY,
 };
 
-/// `SAM_AUTOCAST_POLICY` entries `WgpuBackend` does not implement yet: the
-/// trait default refuses them. The parity test pins the refusal of each, and
-/// a wgpu implementation moves the name from here into the parity checks.
-const REFUSED_ON_WGPU_UNTIL_IMPLEMENTED: &[&str] = &[
-    "sub_forward",
-    "sub_backward",
-    "div_forward",
-    "div_backward",
-    "pow_forward",
-    "pow_backward",
-    "sqrt_forward",
-    "sqrt_backward",
-    "exp_forward",
-    "exp_backward",
-    "log_forward",
-    "log_backward",
-    "dropout_forward",
-    "dropout_backward",
-    "mse_loss_forward",
-    "mse_loss_backward",
-    "l1_loss_forward",
-    "l1_loss_backward",
-    "huber_loss_forward",
-    "huber_loss_backward",
-];
+/// `SAM_AUTOCAST_POLICY` entries `WgpuBackend` does not implement yet: empty
+/// now that all 20 math, dropout, and regression loss ops are implemented.
+const REFUSED_ON_WGPU_UNTIL_IMPLEMENTED: &[&str] = &[];
 
 fn dev(seed: u64, shape: &[usize]) -> Tensor {
     up(&host(seed, shape))
@@ -540,44 +518,149 @@ fn every_sam_op_matches_cpu_on_wgpu() {
         record("fill");
     }
 
-    // The policy entries wgpu does not implement yet refuse under their own
-    // name (no silent fallback); each must still refuse, so the list cannot
-    // outlive an implementation.
+    // All 20 elementwise math, seeded dropout, and regression loss ops match CPU.
     {
+        let b_mem = ojas_core::Budget::new(1 << 22);
         let hp = host(36, &[2, 8]);
-        let p = up(&hp);
-        let unit = |op: &'static str, got: Result<(), OjasError>| {
-            refusal(op, got);
-        };
-        unit("sub_forward", g.sub_forward(&x, &p).map(drop));
-        unit("sub_backward", g.sub_backward(&x, &p, &x).map(drop));
-        unit("div_forward", g.div_forward(&x, &p).map(drop));
-        unit("div_backward", g.div_backward(&x, &p, &x).map(drop));
-        unit("pow_forward", g.pow_forward(&x, 2.0).map(drop));
-        unit("pow_backward", g.pow_backward(&x, &p, 2.0).map(drop));
-        unit("sqrt_forward", g.sqrt_forward(&x).map(drop));
-        unit("sqrt_backward", g.sqrt_backward(&x, &p).map(drop));
-        unit("exp_forward", g.exp_forward(&x).map(drop));
-        unit("exp_backward", g.exp_backward(&x, &p).map(drop));
-        unit("log_forward", g.log_forward(&x).map(drop));
-        unit("log_backward", g.log_backward(&x, &p).map(drop));
-        unit(
-            "dropout_forward",
-            g.dropout_forward(&x, 0.5, 7, 11).map(drop),
+        let hgy = host(37, &[2, 8]);
+        let hpos = Tensor::from_f32(
+            &(0..16).map(|i| 0.5 + (i as f32) * 0.15).collect::<Vec<_>>(),
+            &[2, 8],
+            &b_mem,
+        )
+        .unwrap();
+        let hdiv_b = Tensor::from_f32(
+            &(0..16)
+                .map(|i| if i % 2 == 0 { 1.25 } else { -0.75 })
+                .collect::<Vec<_>>(),
+            &[2, 8],
+            &b_mem,
+        )
+        .unwrap();
+        let (p, gy, pos, div_b) = (up(&hp), up(&hgy), up(&hpos), up(&hdiv_b));
+
+        close(
+            "sub_forward",
+            &g.sub_forward(&x, &p).unwrap(),
+            &c.sub_forward(&hx, &hp).unwrap(),
         );
-        unit("dropout_backward", g.dropout_backward(&x, &p).map(drop));
-        unit("mse_loss_forward", g.mse_loss_forward(&x, &p).map(drop));
-        unit("mse_loss_backward", g.mse_loss_backward(&x, &p).map(drop));
-        unit("l1_loss_forward", g.l1_loss_forward(&x, &p).map(drop));
-        unit("l1_loss_backward", g.l1_loss_backward(&x, &p).map(drop));
-        unit(
+        record("sub_forward");
+        let (cga, cgb) = c.sub_backward(&hx, &hp, &hgy).unwrap();
+        let (gga, ggb) = g.sub_backward(&x, &p, &gy).unwrap();
+        close("sub_backward.a", &gga, &cga);
+        close("sub_backward.b", &ggb, &cgb);
+        record("sub_backward");
+
+        close(
+            "div_forward",
+            &g.div_forward(&x, &div_b).unwrap(),
+            &c.div_forward(&hx, &hdiv_b).unwrap(),
+        );
+        record("div_forward");
+        let (cga, cgb) = c.div_backward(&hx, &hdiv_b, &hgy).unwrap();
+        let (gga, ggb) = g.div_backward(&x, &div_b, &gy).unwrap();
+        close("div_backward.a", &gga, &cga);
+        close("div_backward.b", &ggb, &cgb);
+        record("div_backward");
+
+        close(
+            "pow_forward",
+            &g.pow_forward(&pos, 2.5).unwrap(),
+            &c.pow_forward(&hpos, 2.5).unwrap(),
+        );
+        record("pow_forward");
+        close(
+            "pow_backward",
+            &g.pow_backward(&pos, &gy, 2.5).unwrap(),
+            &c.pow_backward(&hpos, &hgy, 2.5).unwrap(),
+        );
+        record("pow_backward");
+
+        let csq = c.sqrt_forward(&hpos).unwrap();
+        let gsq = g.sqrt_forward(&pos).unwrap();
+        close("sqrt_forward", &gsq, &csq);
+        record("sqrt_forward");
+        close(
+            "sqrt_backward",
+            &g.sqrt_backward(&gsq, &gy).unwrap(),
+            &c.sqrt_backward(&csq, &hgy).unwrap(),
+        );
+        record("sqrt_backward");
+
+        let cexp = c.exp_forward(&hx).unwrap();
+        let gexp = g.exp_forward(&x).unwrap();
+        close("exp_forward", &gexp, &cexp);
+        record("exp_forward");
+        close(
+            "exp_backward",
+            &g.exp_backward(&gexp, &gy).unwrap(),
+            &c.exp_backward(&cexp, &hgy).unwrap(),
+        );
+        record("exp_backward");
+
+        close(
+            "log_forward",
+            &g.log_forward(&pos).unwrap(),
+            &c.log_forward(&hpos).unwrap(),
+        );
+        record("log_forward");
+        close(
+            "log_backward",
+            &g.log_backward(&pos, &gy).unwrap(),
+            &c.log_backward(&hpos, &hgy).unwrap(),
+        );
+        record("log_backward");
+
+        let (cdrop, cmask) = c.dropout_forward(&hx, 0.35, 7, 11).unwrap();
+        let (gdrop, gmask) = g.dropout_forward(&x, 0.35, 7, 11).unwrap();
+        close("dropout_forward.out", &gdrop, &cdrop);
+        close("dropout_forward.mask", &gmask, &cmask);
+        record("dropout_forward");
+        close(
+            "dropout_backward",
+            &g.dropout_backward(&gmask, &gy).unwrap(),
+            &c.dropout_backward(&cmask, &hgy).unwrap(),
+        );
+        record("dropout_backward");
+
+        close(
+            "mse_loss_forward",
+            &g.mse_loss_forward(&x, &p).unwrap(),
+            &c.mse_loss_forward(&hx, &hp).unwrap(),
+        );
+        record("mse_loss_forward");
+        close(
+            "mse_loss_backward",
+            &g.mse_loss_backward(&x, &p).unwrap(),
+            &c.mse_loss_backward(&hx, &hp).unwrap(),
+        );
+        record("mse_loss_backward");
+
+        close(
+            "l1_loss_forward",
+            &g.l1_loss_forward(&x, &p).unwrap(),
+            &c.l1_loss_forward(&hx, &hp).unwrap(),
+        );
+        record("l1_loss_forward");
+        close(
+            "l1_loss_backward",
+            &g.l1_loss_backward(&x, &p).unwrap(),
+            &c.l1_loss_backward(&hx, &hp).unwrap(),
+        );
+        record("l1_loss_backward");
+
+        close(
             "huber_loss_forward",
-            g.huber_loss_forward(&x, &p, 1.0).map(drop),
+            &g.huber_loss_forward(&x, &p, 0.5).unwrap(),
+            &c.huber_loss_forward(&hx, &hp, 0.5).unwrap(),
         );
-        unit(
+        record("huber_loss_forward");
+        close(
             "huber_loss_backward",
-            g.huber_loss_backward(&x, &p, 1.0).map(drop),
+            &g.huber_loss_backward(&x, &p, 0.5).unwrap(),
+            &c.huber_loss_backward(&hx, &hp, 0.5).unwrap(),
         );
+        record("huber_loss_backward");
     }
 
     let mut want: Vec<&str> = SAM_AUTOCAST_POLICY
@@ -634,4 +717,104 @@ fn dequant_affine_bf16_is_the_refusing_default_on_wgpu() {
     );
     assert_eq!(op, "dequant_affine_bf16");
     assert!(detail.contains("Wgpu"), "{detail}");
+}
+
+#[test]
+fn f16_compute_and_strided_broadcast_ops_match_cpu_on_wgpu() {
+    use ojas_core::BackendCore;
+    let g = gpu();
+    let c = cpu();
+    let b = ojas_core::Budget::new(1 << 22);
+
+    // 1. F16 fill + to_f32 + linear_forward + elementwise ops.
+    let gf16_fill = g.fill(&[2, 3], DType::F16, 1.5).unwrap();
+    let cf16_fill = c.fill(&[2, 3], DType::F16, 1.5).unwrap();
+    assert_eq!(gf16_fill.dtype(), DType::F16);
+    close(
+        "f16_fill_to_f32",
+        &g.to_f32(&gf16_fill).unwrap(),
+        &c.to_f32(&cf16_fill).unwrap(),
+    );
+
+    let hx = Tensor::from_f32(&[1.0, -2.0, 0.5, 3.0, -0.25, 4.0], &[2, 3], &b).unwrap();
+    let hw_bits: Vec<u16> = [
+        0.5f32, -1.0, 2.0, -0.5, 1.5, 0.25, 0.0, 1.0, -2.0, 0.5, 0.5, 1.0,
+    ]
+    .iter()
+    .map(|&v| ojas_core::f32_to_f16(v))
+    .collect();
+    let hw_f16 = Tensor::from_f16_bits(&hw_bits, &[4, 3], &b).unwrap();
+    let gx = up(&hx);
+    let gw_f16 = up(&hw_f16);
+    close(
+        "f16_linear_forward",
+        &g.linear_forward(&gx, &gw_f16).unwrap(),
+        &c.linear_forward(&hx, &hw_f16).unwrap(),
+    );
+
+    let ha_f16 = Tensor::from_f16_bits(
+        &[1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0]
+            .iter()
+            .map(|&v| ojas_core::f32_to_f16(v))
+            .collect::<Vec<_>>(),
+        &[2, 3],
+        &b,
+    )
+    .unwrap();
+    let ga_f16 = up(&ha_f16);
+    close(
+        "f16_mul_forward",
+        &g.mul_forward(&ga_f16, &gf16_fill).unwrap(),
+        &c.mul_forward(&ha_f16, &cf16_fill).unwrap(),
+    );
+    close(
+        "f16_silu_forward",
+        &g.silu_forward(&ga_f16).unwrap(),
+        &c.silu_forward(&ha_f16).unwrap(),
+    );
+
+    // 2. Zero-copy strided (transposed + narrowed) and broadcasted elementwise ops.
+    let hmat = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3], &b).unwrap();
+    let gmat = up(&hmat);
+    let hmat_t = hmat.view(&[3, 2], &[1, 3], 0).unwrap(); // shape [3, 2], strides [1, 3]
+    let gmat_t = gmat.view(&[3, 2], &[1, 3], 0).unwrap();
+    assert!(!gmat_t.is_contiguous().unwrap());
+
+    let hbias = Tensor::from_f32(&[10.0, 20.0], &[1, 2], &b).unwrap();
+    let gbias = up(&hbias);
+
+    close(
+        "strided_broadcast_add",
+        &g.residual_add_forward(&gmat_t, &gbias).unwrap(),
+        &c.residual_add_forward(&hmat_t, &hbias).unwrap(),
+    );
+    close(
+        "strided_broadcast_mul",
+        &g.mul_forward(&gmat_t, &gbias).unwrap(),
+        &c.mul_forward(&hmat_t, &hbias).unwrap(),
+    );
+    close(
+        "strided_broadcast_sub",
+        &g.sub_forward(&gmat_t, &gbias).unwrap(),
+        &c.sub_forward(&hmat_t, &hbias).unwrap(),
+    );
+    close(
+        "strided_broadcast_div",
+        &g.div_forward(&gmat_t, &gbias).unwrap(),
+        &c.div_forward(&hmat_t, &hbias).unwrap(),
+    );
+    close(
+        "strided_unary_exp",
+        &g.exp_forward(&gmat_t).unwrap(),
+        &c.exp_forward(&hmat_t).unwrap(),
+    );
+
+    // 3. GEMM/linear still refuses non-contiguous views (fail-closed).
+    assert!(matches!(
+        g.linear_forward(
+            &gmat_t,
+            &up(&Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[2, 2], &b).unwrap())
+        ),
+        Err(OjasError::Shape { .. })
+    ));
 }

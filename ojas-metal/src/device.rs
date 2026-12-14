@@ -253,6 +253,20 @@ const KERNELS: &[&str] = &[
     "ojas_softmax_rows",
     "ojas_round_bf16",
     "ojas_bf16_to_f32",
+    "ojas_f16_to_f32",
+    "ojas_strided_binary",
+    "ojas_strided_unary",
+    "ojas_sub_bwd",
+    "ojas_div_bwd",
+    "ojas_pow_bwd",
+    "ojas_sqrt_bwd",
+    "ojas_exp_bwd",
+    "ojas_log_bwd",
+    "ojas_dropout_fwd",
+    "ojas_dropout_bwd",
+    "ojas_loss_partial",
+    "ojas_loss_finish",
+    "ojas_loss_bwd",
     "ojas_check_finite_bf16",
     "ojas_f32_to_bf16",
     "ojas_silu_fwd",
@@ -2280,6 +2294,45 @@ impl Worker {
             } => self.gated_rms_bwd([x, z, w, gy], [rows, dim], eps, part),
             Cmd::RoundBf16 { x } => self.round_bf16(x),
             Cmd::ToF32 { x } => self.widen_bf16(x),
+            Cmd::ToF32F16 { x } => self.widen_f16(x),
+            Cmd::StridedBinary {
+                a,
+                b,
+                geom,
+                out_elems,
+                rank,
+                mode,
+                flags,
+            } => self.strided_binary(a, b, &geom, out_elems, rank, mode, flags),
+            Cmd::StridedUnary {
+                x,
+                geom,
+                out_elems,
+                rank,
+                mode,
+                is_f16,
+                scalar,
+            } => self.strided_unary(x, &geom, out_elems, rank, mode, is_f16, scalar),
+            Cmd::SubBwd { a, b, gy } => self.sub_bwd(a, b, gy),
+            Cmd::DivBwd { a, b, gy } => self.div_bwd(a, b, gy),
+            Cmd::PowBwd { x, gy, exponent } => self.pow_bwd(x, gy, exponent),
+            Cmd::SqrtBwd { y, gy } => self.sqrt_bwd(y, gy),
+            Cmd::ExpBwd { y, gy } => self.exp_bwd(y, gy),
+            Cmd::LogBwd { x, gy } => self.log_bwd(x, gy),
+            Cmd::DropoutFwd { x, p, scale, base } => self.dropout_fwd(x, p, scale, base),
+            Cmd::DropoutBwd { mask, gy } => self.dropout_bwd(mask, gy),
+            Cmd::LossFwd {
+                pred,
+                target,
+                mode,
+                delta,
+            } => self.loss_fwd(pred, target, mode, delta),
+            Cmd::LossBwd {
+                pred,
+                target,
+                mode,
+                delta,
+            } => self.loss_bwd(pred, target, mode, delta),
             Cmd::Freeze { x, half } => self.freeze(x, half),
             Cmd::ToBf16 { x } => self.narrow_bf16(x),
             Cmd::DequantAffine {
@@ -5401,6 +5454,290 @@ impl Worker {
             }
         }
         Ok(reply)
+    }
+
+    fn widen_f16(&mut self, x: Arg) -> Res<Reply> {
+        let h = self.half_view(x)?;
+        let y = self.fresh(h.n)?;
+        let (n, first) = (u32_of(y.n)?, u32_of(h.first)?);
+        self.k1("ojas_f16_to_f32", y.n, |b| {
+            set_gpu_buf_offset(b, &h.buf, h.base, 0);
+            bind(b, &y, 1);
+            set_u32(b, n, 2);
+            set_u32(b, first, 3);
+        })?;
+        Ok(self.keep(vec![y]))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn strided_binary(
+        &mut self,
+        a: Arg,
+        b: Arg,
+        geom: &[u32],
+        out_elems: usize,
+        rank: u32,
+        mode: u32,
+        flags: u32,
+    ) -> Res<Reply> {
+        let op = match mode {
+            0 => "residual_add_forward",
+            1 => "mul_forward",
+            2 => "sub_forward",
+            _ => "div_forward",
+        };
+        let abuf = self.buf_of(a.id)?;
+        let bbuf = self.buf_of(b.id)?;
+        let out = self.fresh(out_elems)?;
+        let st = self.status(op)?;
+        let n = u32_of(out_elems)?;
+        let geom_bytes: Vec<u8> = geom.iter().flat_map(|w| w.to_ne_bytes()).collect();
+        let a_off = a.off as u64;
+        let b_off = b.off as u64;
+        self.k1("ojas_strided_binary", out_elems, |k| {
+            set_gpu_buf_offset(k, &abuf, 0, 0);
+            set_gpu_buf_offset(k, &bbuf, 0, 1);
+            k.bind_bytes(&geom_bytes, 2);
+            bind(k, &out, 3);
+            set_u32(k, n, 4);
+            set_u32(k, rank, 5);
+            set_u32(k, mode, 6);
+            set_u32(k, flags, 7);
+            k.bind_bytes(&a_off.to_ne_bytes(), 8);
+            k.bind_bytes(&b_off.to_ne_bytes(), 9);
+            bind_st(k, &st, 10);
+        })?;
+        Ok(self.keep(vec![out]))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn strided_unary(
+        &mut self,
+        x: Arg,
+        geom: &[u32],
+        out_elems: usize,
+        rank: u32,
+        mode: u32,
+        is_f16: u32,
+        scalar: f32,
+    ) -> Res<Reply> {
+        let op = match mode {
+            0 => "relu_forward",
+            1 => "silu_forward",
+            2 => "sigmoid_forward",
+            3 => "gelu_erf_forward",
+            4 => "gelu_tanh_forward",
+            5 => "tanh_forward",
+            6 => "scale_forward",
+            7 => "pow_forward",
+            8 => "sqrt_forward",
+            9 => "exp_forward",
+            _ => "log_forward",
+        };
+        let xbuf = self.buf_of(x.id)?;
+        let out = self.fresh(out_elems)?;
+        let st = self.status(op)?;
+        let n = u32_of(out_elems)?;
+        let geom_bytes: Vec<u8> = geom.iter().flat_map(|w| w.to_ne_bytes()).collect();
+        let x_off = x.off as u64;
+        self.k1("ojas_strided_unary", out_elems, |k| {
+            set_gpu_buf_offset(k, &xbuf, 0, 0);
+            k.bind_bytes(&geom_bytes, 1);
+            bind(k, &out, 2);
+            set_u32(k, n, 3);
+            set_u32(k, rank, 4);
+            set_u32(k, mode, 5);
+            set_u32(k, is_f16, 6);
+            k.bind_bytes(&x_off.to_ne_bytes(), 7);
+            set_f32(k, scalar, 8);
+            bind_st(k, &st, 9);
+        })?;
+        Ok(self.keep(vec![out]))
+    }
+
+    fn sub_bwd(&mut self, a: Arg, b: Arg, gy: Arg) -> Res<Reply> {
+        let (av, bv, gv) = (self.view(a)?, self.view(b)?, self.view(gy)?);
+        let n = u32_of(av.n)?;
+        let (ga, gb) = (self.fresh(av.n)?, self.fresh(bv.n)?);
+        let st = self.status("sub_backward")?;
+        self.k1("ojas_sub_bwd", av.n, |k| {
+            bind(k, &av, 0);
+            bind(k, &bv, 1);
+            bind(k, &gv, 2);
+            bind(k, &ga, 3);
+            bind(k, &gb, 4);
+            set_u32(k, n, 5);
+            bind_st(k, &st, 6);
+        })?;
+        Ok(self.keep(vec![ga, gb]))
+    }
+
+    fn div_bwd(&mut self, a: Arg, b: Arg, gy: Arg) -> Res<Reply> {
+        let (av, bv, gv) = (self.view(a)?, self.view(b)?, self.view(gy)?);
+        let n = u32_of(av.n)?;
+        let (ga, gb) = (self.fresh(av.n)?, self.fresh(bv.n)?);
+        let st = self.status("div_backward")?;
+        self.k1("ojas_div_bwd", av.n, |k| {
+            bind(k, &av, 0);
+            bind(k, &bv, 1);
+            bind(k, &gv, 2);
+            bind(k, &ga, 3);
+            bind(k, &gb, 4);
+            set_u32(k, n, 5);
+            bind_st(k, &st, 6);
+        })?;
+        Ok(self.keep(vec![ga, gb]))
+    }
+
+    fn pow_bwd(&mut self, x: Arg, gy: Arg, exponent: f32) -> Res<Reply> {
+        let (xv, gv) = (self.view(x)?, self.view(gy)?);
+        let n = u32_of(xv.n)?;
+        let gx = self.fresh(xv.n)?;
+        let st = self.status("pow_backward")?;
+        self.k1("ojas_pow_bwd", xv.n, |k| {
+            bind(k, &xv, 0);
+            bind(k, &gv, 1);
+            bind(k, &gx, 2);
+            set_u32(k, n, 3);
+            set_f32(k, exponent, 4);
+            bind_st(k, &st, 5);
+        })?;
+        Ok(self.keep(vec![gx]))
+    }
+
+    fn sqrt_bwd(&mut self, y: Arg, gy: Arg) -> Res<Reply> {
+        let (yv, gv) = (self.view(y)?, self.view(gy)?);
+        let n = u32_of(yv.n)?;
+        let gx = self.fresh(yv.n)?;
+        let st = self.status("sqrt_backward")?;
+        self.k1("ojas_sqrt_bwd", yv.n, |k| {
+            bind(k, &yv, 0);
+            bind(k, &gv, 1);
+            bind(k, &gx, 2);
+            set_u32(k, n, 3);
+            bind_st(k, &st, 4);
+        })?;
+        Ok(self.keep(vec![gx]))
+    }
+
+    fn exp_bwd(&mut self, y: Arg, gy: Arg) -> Res<Reply> {
+        let (yv, gv) = (self.view(y)?, self.view(gy)?);
+        let n = u32_of(yv.n)?;
+        let gx = self.fresh(yv.n)?;
+        let st = self.status("exp_backward")?;
+        self.k1("ojas_exp_bwd", yv.n, |k| {
+            bind(k, &yv, 0);
+            bind(k, &gv, 1);
+            bind(k, &gx, 2);
+            set_u32(k, n, 3);
+            bind_st(k, &st, 4);
+        })?;
+        Ok(self.keep(vec![gx]))
+    }
+
+    fn log_bwd(&mut self, x: Arg, gy: Arg) -> Res<Reply> {
+        let (xv, gv) = (self.view(x)?, self.view(gy)?);
+        let n = u32_of(xv.n)?;
+        let gx = self.fresh(xv.n)?;
+        let st = self.status("log_backward")?;
+        self.k1("ojas_log_bwd", xv.n, |k| {
+            bind(k, &xv, 0);
+            bind(k, &gv, 1);
+            bind(k, &gx, 2);
+            set_u32(k, n, 3);
+            bind_st(k, &st, 4);
+        })?;
+        Ok(self.keep(vec![gx]))
+    }
+
+    fn dropout_fwd(&mut self, x: Arg, p: f32, scale: f32, base: u64) -> Res<Reply> {
+        let xv = self.view(x)?;
+        let n = u32_of(xv.n)?;
+        let (out, mask) = (self.fresh(xv.n)?, self.fresh(xv.n)?);
+        let st = self.status("dropout_forward")?;
+        self.k1("ojas_dropout_fwd", xv.n, |k| {
+            bind(k, &xv, 0);
+            bind(k, &out, 1);
+            bind(k, &mask, 2);
+            set_u32(k, n, 3);
+            set_f32(k, p, 4);
+            set_f32(k, scale, 5);
+            k.bind_bytes(&base.to_ne_bytes(), 6);
+            bind_st(k, &st, 7);
+        })?;
+        Ok(self.keep(vec![out, mask]))
+    }
+
+    fn dropout_bwd(&mut self, mask: Arg, gy: Arg) -> Res<Reply> {
+        let (mv, gv) = (self.view(mask)?, self.view(gy)?);
+        let n = u32_of(mv.n)?;
+        let gx = self.fresh(mv.n)?;
+        let st = self.status("dropout_backward")?;
+        self.k1("ojas_dropout_bwd", mv.n, |k| {
+            bind(k, &mv, 0);
+            bind(k, &gv, 1);
+            bind(k, &gx, 2);
+            set_u32(k, n, 3);
+            bind_st(k, &st, 4);
+        })?;
+        Ok(self.keep(vec![gx]))
+    }
+
+    fn loss_fwd(&mut self, pred: Arg, target: Arg, mode: u32, delta: f32) -> Res<Reply> {
+        let op = match mode {
+            0 => "mse_loss_forward",
+            1 => "l1_loss_forward",
+            _ => "huber_loss_forward",
+        };
+        let (pv, tv) = (self.view(pred)?, self.view(target)?);
+        let n = u32_of(pv.n)?;
+        let chunks = pv.n.div_ceil(4096);
+        let partials = self.fresh(chunks)?;
+        let out = self.fresh(1)?;
+        let st = self.status(op)?;
+        self.ktg("ojas_loss_partial", chunks, 256, |k| {
+            bind(k, &pv, 0);
+            bind(k, &tv, 1);
+            bind(k, &partials, 2);
+            set_u32(k, n, 3);
+            set_u32(k, mode, 4);
+            set_f32(k, delta, 5);
+            bind_st(k, &st, 6);
+        })?;
+        let chunks_u = u32_of(chunks)?;
+        let inv_n = (1.0f64 / pv.n as f64) as f32;
+        self.ktg("ojas_loss_finish", 1, 256, |k| {
+            bind(k, &partials, 0);
+            bind(k, &out, 1);
+            set_u32(k, chunks_u, 2);
+            set_f32(k, inv_n, 3);
+            bind_st(k, &st, 4);
+        })?;
+        Ok(self.keep(vec![out]))
+    }
+
+    fn loss_bwd(&mut self, pred: Arg, target: Arg, mode: u32, delta: f32) -> Res<Reply> {
+        let op = match mode {
+            0 => "mse_loss_backward",
+            1 => "l1_loss_backward",
+            _ => "huber_loss_backward",
+        };
+        let (pv, tv) = (self.view(pred)?, self.view(target)?);
+        let n = u32_of(pv.n)?;
+        let gp = self.fresh(pv.n)?;
+        let inv_n = (1.0f64 / pv.n as f64) as f32;
+        let st = self.status(op)?;
+        self.k1("ojas_loss_bwd", pv.n, |k| {
+            bind(k, &pv, 0);
+            bind(k, &tv, 1);
+            bind(k, &gp, 2);
+            set_u32(k, n, 3);
+            set_u32(k, mode, 4);
+            set_f32(k, delta, 5);
+            set_f32(k, inv_n, 6);
+            bind_st(k, &st, 7);
+        })?;
+        Ok(self.keep(vec![gp]))
     }
 
     /// `x` (f32) rounded to bf16 into a new buffer of `n` 2-byte elements,
