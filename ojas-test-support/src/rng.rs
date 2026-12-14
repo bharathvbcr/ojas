@@ -13,10 +13,12 @@ pub fn splitmix64_next(state: &mut u64) -> u64 {
 pub struct SplitMix64(pub u64);
 
 impl SplitMix64 {
+    /// Creates a new instance.
     pub fn new(seed: u64) -> Self {
         Self(seed)
     }
 
+    /// Executes or returns next u64.
     pub fn next_u64(&mut self) -> u64 {
         splitmix64_next(&mut self.0)
     }
@@ -37,6 +39,7 @@ impl SplitMix64 {
         (0..n).map(|_| scale * self.unit()).collect()
     }
 
+    /// Executes or returns coin.
     pub fn coin(&mut self) -> bool {
         self.next_u64() & 1 == 1
     }

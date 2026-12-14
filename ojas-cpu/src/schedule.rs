@@ -54,10 +54,12 @@ impl CosineSchedule {
         })
     }
 
+    /// Executes or returns warmup steps.
     pub fn warmup_steps(self) -> u64 {
         self.warmup_steps
     }
 
+    /// Executes or returns total steps.
     pub fn total_steps(self) -> u64 {
         self.total_steps
     }
@@ -124,6 +126,7 @@ pub struct WsdSchedule {
 }
 
 impl WsdSchedule {
+    /// Creates a new instance.
     pub fn new(warmup_steps: u64, total_steps: u64, decay_frac: f64) -> Result<Self, OjasError> {
         const OP: &str = "wsd_schedule";
         if total_steps == 0 {
@@ -147,14 +150,17 @@ impl WsdSchedule {
         })
     }
 
+    /// Executes or returns warmup steps.
     pub fn warmup_steps(self) -> u64 {
         self.warmup_steps
     }
 
+    /// Executes or returns total steps.
     pub fn total_steps(self) -> u64 {
         self.total_steps
     }
 
+    /// Executes or returns decay frac.
     pub fn decay_frac(self) -> f64 {
         self.decay_frac
     }
@@ -203,11 +209,14 @@ impl WsdSchedule {
 /// `wsd`.
 #[derive(Clone, Copy, Debug)]
 pub enum LrSchedule {
+    /// `Cosine` variant (cosine).
     Cosine(CosineSchedule),
+    /// `Wsd` variant (wsd).
     Wsd(WsdSchedule),
 }
 
 impl LrSchedule {
+    /// Executes or returns warmup steps.
     pub fn warmup_steps(self) -> u64 {
         match self {
             Self::Cosine(s) => s.warmup_steps(),
@@ -215,6 +224,7 @@ impl LrSchedule {
         }
     }
 
+    /// Executes or returns total steps.
     pub fn total_steps(self) -> u64 {
         match self {
             Self::Cosine(s) => s.total_steps(),

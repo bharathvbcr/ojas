@@ -98,6 +98,7 @@ impl IoError {
         self.refusal
     }
 
+    /// Executes or returns detail.
     pub fn detail(&self) -> &str {
         &self.detail
     }

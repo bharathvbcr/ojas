@@ -14,15 +14,15 @@
 use std::path::{Path, PathBuf};
 
 use ojas_train::lappi::mock::ToyProvider;
-use ojas_train::lappi::recipe::{HEAD_LR_SCALE, LORA_WEIGHT_DECAY, LoraHostNames, OptimizerRecipe};
+use ojas_train::lappi::recipe::{LoraHostNames, OptimizerRecipe, HEAD_LR_SCALE, LORA_WEIGHT_DECAY};
 use ojas_train::lappi::run_control::{ConsumedPrefix, MonotonicClock, WallClockCap};
 use ojas_train::lappi::schedule::LrSchedule;
 use ojas_train::lappi::step::{
     AdamWHyper, BankMode, HiddenGrad, ParamSpec, SequenceJob, StepError, StepProvider,
 };
 use ojas_train::lappi::trainer::{
-    BatchCounts, ConsumedBatch, Hooks, HostParams, MicroBatchPlan, MicroLoss, Objective, Progress,
-    SequenceWork, TableRule, TrainConfig, TrainError, train, train_with_table,
+    train, train_with_table, BatchCounts, ConsumedBatch, Hooks, HostParams, MicroBatchPlan,
+    MicroLoss, Objective, Progress, SequenceWork, TableRule, TrainConfig, TrainError,
 };
 
 const VOCAB: usize = 8;

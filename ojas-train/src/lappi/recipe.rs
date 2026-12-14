@@ -33,19 +33,25 @@ pub const CLIP_EPS: f64 = 1e-6;
 /// The layer-wise learning-rate split (`--lower-layers-n`, `--lower-layers-lr-scale`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LowerLayers {
+    /// N (`n`).
     pub n: usize,
+    /// Lr scale (`lr_scale`).
     pub lr_scale: f64,
 }
 
 /// The optimizer half of an FT recipe.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OptimizerRecipe {
+    /// Lr (`lr`).
     pub lr: f64,
+    /// Beta2 (`beta2`).
     pub beta2: f64,
+    /// Lower layers (`lower_layers`).
     pub lower_layers: Option<LowerLayers>,
 }
 
 impl OptimizerRecipe {
+    /// Executes or returns validate.
     pub fn validate(&self) -> Result<(), StepError> {
         if !(self.lr.is_finite() && self.lr > 0.0) {
             return Err(StepError::Contract(format!(
@@ -139,14 +145,14 @@ pub fn lr_scales(
             l.n
         )));
     }
-    if let Some(d) = deepest
-        && l.n > d + 1
-    {
-        return Err(StepError::Contract(format!(
-            "lower_layers_n={} but the deepest layer is {d}: the lower group would be the whole \
-             tower, which is a global learning rate recorded as a layer-wise one",
-            l.n
-        )));
+    if let Some(d) = deepest {
+        if l.n > d + 1 {
+            return Err(StepError::Contract(format!(
+                "lower_layers_n={} but the deepest layer is {d}: the lower group would be the whole \
+                 tower, which is a global learning rate recorded as a layer-wise one",
+                l.n
+            )));
+        }
     }
     if base_count == 0 {
         return Err(StepError::Contract(
@@ -164,11 +170,17 @@ pub fn weight_decays(entries: &[ParamSpec]) -> Vec<f64> {
 /// One parameter's AdamW settings, as torch's param group holds them for it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EntryHyper {
+    /// Name (`name`).
     pub name: String,
+    /// Lr scale (`lr_scale`).
     pub lr_scale: f64,
+    /// Weight decay (`weight_decay`).
     pub weight_decay: f64,
+    /// Eps (`eps`).
     pub eps: f64,
+    /// Beta1 (`beta1`).
     pub beta1: f64,
+    /// Beta2 (`beta2`).
     pub beta2: f64,
 }
 
@@ -254,9 +266,13 @@ const LORA_B_LEAF: &str = ".lora_B.weight";
 /// `"span_head"`, with the names of the parameters in it in the order they were given.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoraGroup {
+    /// Name (`name`).
     pub name: &'static str,
+    /// Lr scale (`lr_scale`).
     pub lr_scale: f64,
+    /// Weight decay (`weight_decay`).
     pub weight_decay: f64,
+    /// Params (`params`).
     pub params: Vec<String>,
 }
 
@@ -314,8 +330,8 @@ pub fn canonical_draw_order(names: &[&str]) -> Result<Vec<usize>, StepError> {
         if pair[0].0 == pair[1].0 {
             let first = names[pair[0].1];
             let second = names[pair[1].1];
-            let layer = pair[0].0.0;
-            let suffix = LORA_TARGET_SUFFIXES[pair[0].0.1];
+            let layer = pair[0].0 .0;
+            let suffix = LORA_TARGET_SUFFIXES[pair[0].0 .1];
             return Err(StepError::Contract(format!(
                 "{first:?} and {second:?} are both layer {layer} {suffix:?}: the draw order is \
                  ambiguous"
@@ -598,29 +614,25 @@ mod tests {
             vec![1.0, 0.1, 0.1, 1.0, 1.0]
         );
         // Past the deepest layer: the "lower" group would be the whole tower.
-        assert!(
-            lr_scales(
-                &e,
-                Some(LowerLayers {
-                    n: 4,
-                    lr_scale: 0.1
-                }),
-                0
-            )
-            .is_err()
-        );
+        assert!(lr_scales(
+            &e,
+            Some(LowerLayers {
+                n: 4,
+                lr_scale: 0.1
+            }),
+            0
+        )
+        .is_err());
         // n == deepest + 1 is admitted: the base keeps the embedding and the norm.
-        assert!(
-            lr_scales(
-                &e,
-                Some(LowerLayers {
-                    n: 3,
-                    lr_scale: 0.1
-                }),
-                0
-            )
-            .is_ok()
-        );
+        assert!(lr_scales(
+            &e,
+            Some(LowerLayers {
+                n: 3,
+                lr_scale: 0.1
+            }),
+            0
+        )
+        .is_ok());
         // No layer names at all.
         assert!(lr_scales(&specs(&["embed_tokens.weight"]), two, 1).is_err());
         // Every entry in the lower group and no host parameter to keep the base non-empty.

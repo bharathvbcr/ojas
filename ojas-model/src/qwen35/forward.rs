@@ -21,10 +21,12 @@
 //!
 //! The MLP is SwiGLU `down(silu(gate(h)) * up(h))`.
 
-use ojas_core::{mrope_text_tables, Backend, Budget, CeChunk, MropeSection, OjasError, Tensor};
+use ojas_core::{
+    mrope_text_tables, Backend, Budget, CeChunk, DType, MropeSection, OjasError, Tensor,
+};
 
 use crate::block::ActivationCheckpoint;
-use crate::graph::Graph;
+use crate::graph::{Eval, Graph};
 use crate::lora::{
     dropout_mask, lora_down, lora_up, scale_constant, scaled_b, Entropy, LoraConfig, LoraSite,
 };
@@ -32,10 +34,61 @@ use crate::qwen35::params::{
     AttnParams, FrozenWeight, GdnParams, LayerLora, LayerParams, MixerLora, MixerParams,
     Qwen35Lora, Qwen35Params,
 };
-use crate::qwen35::spec::Qwen35Spec;
+use crate::qwen35::spec::{Qwen35Mixer, Qwen35Spec};
 
 /// `[B, T, H, D]` to `[B, H, T, D]`; it is its own inverse.
 const SWAP_TIME_HEADS: [usize; 4] = [0, 2, 1, 3];
+
+/// Partial-RoPE text table written straight into backend storage via
+/// [`ojas_core::upload_from`], bit-identical to [`mrope_text_tables`].
+struct MropeTextSource {
+    len: usize,
+    inv: Vec<f32>,
+    is_sin: bool,
+}
+
+impl ojas_core::HostSource for MropeTextSource {
+    fn write(&mut self, sink: &mut ojas_core::HostSink<'_>) -> Result<(), OjasError> {
+        let ojas_core::HostSink::F32(s) = sink else {
+            return Err(OjasError::Dtype {
+                op: "Qwen35Tables::new_on",
+                expected: DType::F32,
+                got: sink.dtype(),
+            });
+        };
+        for t in 0..self.len {
+            let pos = (t as u32) as f32;
+            for _ in 0..2 {
+                s.extend(self.inv.iter().map(|&f| {
+                    let (sv, cv) = f64::from(pos * f).sin_cos();
+                    if self.is_sin {
+                        sv as f32
+                    } else {
+                        cv as f32
+                    }
+                }));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Fills an `F32` tensor with `1.0f32` directly into backend storage.
+struct OnesF32;
+
+impl ojas_core::HostSource for OnesF32 {
+    fn write(&mut self, sink: &mut ojas_core::HostSink<'_>) -> Result<(), OjasError> {
+        let ojas_core::HostSink::F32(s) = sink else {
+            return Err(OjasError::Dtype {
+                op: "Qwen35Tables::new_on",
+                expected: DType::F32,
+                got: sink.dtype(),
+            });
+        };
+        s.extend(std::iter::repeat_n(1.0f32, s.capacity()));
+        Ok(())
+    }
+}
 
 /// The host constants a forward reads: the partial RoPE tables for
 /// positions `0..len` and the ones the `1 + w` norms add.
@@ -43,9 +96,11 @@ const SWAP_TIME_HEADS: [usize; 4] = [0, 2, 1, 3];
 pub struct Qwen35Tables {
     /// `[len, rotary_dim]`.
     pub cos: Tensor,
+    /// Sin (`sin`).
     pub sin: Tensor,
     /// `[hidden]` and `[head_dim]` ones.
     pub ones_hidden: Tensor,
+    /// Ones head (`ones_head`).
     pub ones_head: Tensor,
 }
 
@@ -69,27 +124,328 @@ impl Qwen35Tables {
         })
     }
 
-    /// The same tables resident on `backend`, uploaded once.
-    pub fn upload<B: Backend + ?Sized>(&self, backend: &B) -> Result<Self, OjasError> {
+    /// Tables for positions `0..len`, written straight into `backend`'s storage
+    /// via [`ojas_core::upload_from`] with no host staging tensors, bit-identical
+    /// to [`Self::new`].
+    pub fn new_on<B: Backend + ?Sized>(
+        spec: &Qwen35Spec,
+        len: usize,
+        backend: &B,
+    ) -> Result<Self, OjasError> {
+        spec.validate()?;
+        if len == 0 {
+            return Err(OjasError::Shape {
+                op: "mrope_tables",
+                detail: "position streams of lengths [0, 0, 0] must be equal and non-empty".into(),
+            });
+        }
+        u32::try_from(len).map_err(|_| OjasError::OutOfRange {
+            op: "mrope_tables",
+            detail: format!("positions 0 + {len} exceed u32"),
+        })?;
+        let rotary_dim = spec.rotary_dim;
+        let half = rotary_dim / 2;
+        let inv: Vec<f32> = (0..half)
+            .map(|i| 1.0 / (spec.rope_theta as f32).powf((2 * i) as f32 / rotary_dim as f32))
+            .collect();
+        let (cos, _) = ojas_core::upload_from(
+            backend,
+            &[len, rotary_dim],
+            DType::F32,
+            MropeTextSource {
+                len,
+                inv: inv.clone(),
+                is_sin: false,
+            },
+        )?;
+        let (sin, _) = ojas_core::upload_from(
+            backend,
+            &[len, rotary_dim],
+            DType::F32,
+            MropeTextSource {
+                len,
+                inv,
+                is_sin: true,
+            },
+        )?;
+        let (ones_hidden, _) =
+            ojas_core::upload_from(backend, &[spec.hidden], DType::F32, OnesF32)?;
+        let (ones_head, _) =
+            ojas_core::upload_from(backend, &[spec.head_dim], DType::F32, OnesF32)?;
         Ok(Self {
-            cos: backend.upload(&self.cos)?,
-            sin: backend.upload(&self.sin)?,
-            ones_hidden: backend.upload(&self.ones_hidden)?,
-            ones_head: backend.upload(&self.ones_head)?,
+            cos,
+            sin,
+            ones_hidden,
+            ones_head,
         })
     }
 
-    fn len(&self) -> usize {
+    /// The same tables resident on `backend`, uploaded once.
+    pub fn upload<B: Backend + ?Sized>(&self, backend: &B) -> Result<Self, OjasError> {
+        Ok(Self {
+            cos: crate::upload_host_tensor(backend, &self.cos)?,
+            sin: crate::upload_host_tensor(backend, &self.sin)?,
+            ones_hidden: crate::upload_host_tensor(backend, &self.ones_hidden)?,
+            ones_head: crate::upload_host_tensor(backend, &self.ones_head)?,
+        })
+    }
+
+    /// Number of position rows in the RoPE tables.
+    pub fn len(&self) -> usize {
         self.cos.shape()[0]
+    }
+
+    /// Returns `true` if the RoPE tables have zero rows.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Rows `start..start + len` of `(cos, sin)` as zero-copy views, wherever
+    /// the tables live. Refuses `len == 0` or a range outside `0..self.len()`.
+    pub fn slice(&self, start: usize, len: usize) -> Result<(Tensor, Tensor), OjasError> {
+        let end = start.checked_add(len);
+        if len == 0 || end.is_none_or(|e| e > self.len()) {
+            return Err(OjasError::OutOfRange {
+                op: "Qwen35Tables::slice",
+                detail: format!(
+                    "positions {start}..{start}+{len} are not inside the tables' 0..{}",
+                    self.len()
+                ),
+            });
+        }
+        let r = self.cos.shape()[1];
+        let row_bytes = |t: &Tensor| {
+            start
+                .checked_mul(r)
+                .and_then(|e| e.checked_mul(t.dtype().size()))
+                .ok_or_else(|| OjasError::OutOfRange {
+                    op: "Qwen35Tables::slice",
+                    detail: "row offset overflows".to_string(),
+                })
+        };
+        let cos = self.cos.narrow(row_bytes(&self.cos)?, &[len, r], &[r, 1])?;
+        let sin = self.sin.narrow(row_bytes(&self.sin)?, &[len, r], &[r, 1])?;
+        Ok((cos, sin))
     }
 }
 
 /// Every `1 + w` norm weight of a layer, formed on the graph.
-struct LayerNorms<V> {
-    input: V,
-    post: V,
+#[derive(Clone, Debug)]
+pub struct Qwen35LayerNorms<V> {
+    /// Input layer RMSNorm weight (`1 + w`).
+    pub input: V,
+    /// Post-attention/mixer RMSNorm weight (`1 + w`).
+    pub post: V,
     /// `(q_norm, k_norm)` of an attention layer.
-    qk: Option<(V, V)>,
+    pub qk: Option<(V, V)>,
+}
+
+/// Precomputed `1 + w` RMSNorm weights for every layer and the final norm.
+#[derive(Clone, Debug)]
+pub struct Qwen35Norms<V> {
+    /// Per-layer precomputed norm weights.
+    pub layers: Vec<Qwen35LayerNorms<V>>,
+    /// Final model RMSNorm weight (`1 + w`).
+    pub final_norm: V,
+}
+
+/// Form every `1 + w` RMSNorm weight once on `g`.
+pub fn precompute_norms<G: Graph>(
+    g: &mut G,
+    params: &Qwen35Params<G::V, FrozenWeight<G::V>>,
+    tables: &Qwen35Tables,
+) -> Result<Qwen35Norms<G::V>, OjasError> {
+    let one_d = g.frozen(&tables.ones_hidden)?;
+    let one_h = g.frozen(&tables.ones_head)?;
+    let mut layers = Vec::with_capacity(params.layers.len());
+    for l in &params.layers {
+        let qk = match &l.mixer {
+            MixerParams::Attention(m) => {
+                Some((g.add(&m.q_norm, &one_h)?, g.add(&m.k_norm, &one_h)?))
+            }
+            MixerParams::GatedDeltaNet(_) => None,
+        };
+        layers.push(Qwen35LayerNorms {
+            input: g.add(&l.input_norm, &one_d)?,
+            post: g.add(&l.post_norm, &one_d)?,
+            qk,
+        });
+    }
+    let final_norm = g.add(&params.norm, &one_d)?;
+    Ok(Qwen35Norms { layers, final_norm })
+}
+
+/// Per-layer device-resident state for incremental Qwen3.5 decoding.
+pub enum Qwen35LayerCache {
+    /// `[1, max_seq, kv_heads, head_dim]` K and V caches.
+    Attention {
+        /// Key cache tensor.
+        k: Tensor,
+        /// Value cache tensor.
+        v: Tensor,
+    },
+    /// Recurrent state `[1, gdn_heads, gdn_key_dim, gdn_value_dim]` and
+    /// rolling pre-convolution input history `[1, conv_width - 1, C]` for
+    /// `q`, `k`, and `v`.
+    GatedDeltaNet {
+        /// Recurrent GDN state tensor.
+        state: Option<Tensor>,
+        /// Rolling pre-convolution history for `q`.
+        conv_q: Option<Tensor>,
+        /// Rolling pre-convolution history for `k`.
+        conv_k: Option<Tensor>,
+        /// Rolling pre-convolution history for `v`.
+        conv_v: Option<Tensor>,
+    },
+}
+
+struct GdnLayerUpdate {
+    layer: usize,
+    state: Tensor,
+    conv_q: Option<Tensor>,
+    conv_k: Option<Tensor>,
+    conv_v: Option<Tensor>,
+}
+
+/// Staged GDN state updates from one incremental forward step, committed to
+/// [`Qwen35HybridCache`] only after the caller syncs the backend.
+pub struct Qwen35CacheStep {
+    tokens: usize,
+    gdn_updates: Vec<GdnLayerUpdate>,
+}
+
+/// Device-resident hybrid cache for incremental batch-1 Qwen3.5 decoding.
+pub struct Qwen35HybridCache {
+    layers: Vec<Qwen35LayerCache>,
+    conv_zeros_qk: Option<Tensor>,
+    conv_zeros_v: Option<Tensor>,
+    len: usize,
+    max_seq: usize,
+    conv_width: usize,
+}
+
+impl Qwen35HybridCache {
+    /// Allocate per-layer Attention KV caches (`[1, max_seq, kv_heads,
+    /// head_dim]`) and empty GatedDeltaNet state slots on `backend`.
+    pub fn new<B: Backend + ?Sized>(
+        backend: &B,
+        spec: &Qwen35Spec,
+        max_seq: usize,
+    ) -> Result<Self, OjasError> {
+        spec.validate()?;
+        if max_seq == 0 {
+            return Err(shape(
+                "Qwen35HybridCache::new",
+                "max_seq must be at least 1".into(),
+            ));
+        }
+        let alloc_zeros = |dims: &[usize]| -> Result<Tensor, OjasError> {
+            let host = Tensor::zeros(dims, DType::F32, backend.budget())?;
+            let resident = backend.upload(&host)?;
+            drop(host);
+            Ok(resident)
+        };
+        let mut layers = Vec::with_capacity(spec.layers.len());
+        let mut has_gdn = false;
+        for mixer in &spec.layers {
+            match mixer {
+                Qwen35Mixer::Attention => {
+                    let kv_shape = [1, max_seq, spec.kv_heads, spec.head_dim];
+                    layers.push(Qwen35LayerCache::Attention {
+                        k: alloc_zeros(&kv_shape)?,
+                        v: alloc_zeros(&kv_shape)?,
+                    });
+                }
+                Qwen35Mixer::GatedDeltaNet => {
+                    has_gdn = true;
+                    layers.push(Qwen35LayerCache::GatedDeltaNet {
+                        state: None,
+                        conv_q: None,
+                        conv_k: None,
+                        conv_v: None,
+                    });
+                }
+            }
+        }
+        let (conv_zeros_qk, conv_zeros_v) = if has_gdn && spec.conv_width > 1 {
+            let hist = spec.conv_width - 1;
+            let [c_q, _, c_v] = spec.gdn_qkv_channels();
+            (
+                Some(alloc_zeros(&[1, hist, c_q])?),
+                Some(alloc_zeros(&[1, hist, c_v])?),
+            )
+        } else {
+            (None, None)
+        };
+        Ok(Self {
+            layers,
+            conv_zeros_qk,
+            conv_zeros_v,
+            len: 0,
+            max_seq,
+            conv_width: spec.conv_width,
+        })
+    }
+
+    /// Number of positions currently filled in the cache.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether the cache has zero filled positions.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Maximum sequence length supported by this cache.
+    pub fn max_seq(&self) -> usize {
+        self.max_seq
+    }
+
+    /// Number of free positions remaining in the cache.
+    pub fn remaining(&self) -> usize {
+        self.max_seq - self.len
+    }
+
+    /// Clear all cached positions and GDN recurrent/convolution states while
+    /// keeping allocated Attention KV buffers resident on the device.
+    pub fn reset(&mut self) {
+        self.len = 0;
+        for layer in &mut self.layers {
+            if let Qwen35LayerCache::GatedDeltaNet {
+                state,
+                conv_q,
+                conv_k,
+                conv_v,
+            } = layer
+            {
+                *state = None;
+                *conv_q = None;
+                *conv_k = None;
+                *conv_v = None;
+            }
+        }
+    }
+
+    /// Commit staged GDN updates and advance [`Self::len`] after a forward
+    /// step has succeeded and synced.
+    pub fn commit(&mut self, step: Qwen35CacheStep) {
+        for update in step.gdn_updates {
+            if let Some(Qwen35LayerCache::GatedDeltaNet {
+                state,
+                conv_q,
+                conv_k,
+                conv_v,
+            }) = self.layers.get_mut(update.layer)
+            {
+                *state = Some(update.state);
+                *conv_q = update.conv_q;
+                *conv_k = update.conv_k;
+                *conv_v = update.conv_v;
+            }
+        }
+        self.len += step.tokens;
+    }
 }
 
 /// `params` brought into `g` (on a tape, each is a leaf whose gradient
@@ -474,28 +830,10 @@ fn tower<G: Graph>(
         ));
     }
     // Rows `0..seq` of the tables: a view, wherever they live.
-    let r = spec.rotary_dim;
-    let rows = |t: &Tensor| t.narrow(0, &[seq, r], &[r, 1]);
-    let (cos, sin) = (rows(&tables.cos)?, rows(&tables.sin)?);
+    let (cos, sin) = tables.slice(0, seq)?;
     // Every `1 + w` before any layer: a checkpointed segment refuses a leaf
     // recorded inside it, and the ones are leaves on a tape.
-    let one_d = g.frozen(&tables.ones_hidden)?;
-    let one_h = g.frozen(&tables.ones_head)?;
-    let mut norms = Vec::with_capacity(params.layers.len());
-    for l in &params.layers {
-        let qk = match &l.mixer {
-            MixerParams::Attention(m) => {
-                Some((g.add(&m.q_norm, &one_h)?, g.add(&m.k_norm, &one_h)?))
-            }
-            MixerParams::GatedDeltaNet(_) => None,
-        };
-        norms.push(LayerNorms {
-            input: g.add(&l.input_norm, &one_d)?,
-            post: g.add(&l.post_norm, &one_d)?,
-            qk,
-        });
-    }
-    let final_norm = g.add(&params.norm, &one_d)?;
+    let norms = precompute_norms(g, params, tables)?;
 
     let mut x = g.embedding(&params.embed, ids)?;
     let dims = Dims {
@@ -516,7 +854,7 @@ fn tower<G: Graph>(
             ));
         }
     }
-    for (i, (l, n)) in params.layers.iter().zip(&norms).enumerate() {
+    for (i, (l, n)) in params.layers.iter().zip(&norms.layers).enumerate() {
         let ctx = lora.map(|f| LayerLoraCtx {
             scale: f.scale,
             consts: &f.consts,
@@ -534,7 +872,210 @@ fn tower<G: Graph>(
             }
         };
     }
-    g.rms_norm(&x, &final_norm, spec.eps)
+    g.rms_norm(&x, &norms.final_norm, spec.eps)
+}
+
+/// Incremental batch-1 forward through the Qwen3.5 tower using precomputed
+/// `1 + w` norms and a device-resident [`Qwen35HybridCache`].
+///
+/// Advances from `pos = cache.len()` by `tn` tokens (`ids` shape `[1, tn]`).
+/// Returns `(hidden, step)` where `hidden` is `[1, tn, hidden]` after the
+/// final RMSNorm, and `step` holds the staged GDN updates to pass to
+/// [`Qwen35HybridCache::commit`] once the backend has synced.
+pub fn forward_hidden_cached<B: Backend>(
+    eval: &mut Eval<B>,
+    spec: &Qwen35Spec,
+    params: &Qwen35Params<Tensor>,
+    norms: &Qwen35Norms<Tensor>,
+    ids: &Tensor,
+    tables: &Qwen35Tables,
+    cache: &mut Qwen35HybridCache,
+) -> Result<(Tensor, Qwen35CacheStep), OjasError> {
+    const OP: &str = "qwen35::forward_hidden_cached";
+    spec.validate()?;
+    let &[batch, tn] = ids.shape() else {
+        return Err(shape(
+            OP,
+            format!("ids {:?} are not [1, time]", ids.shape()),
+        ));
+    };
+    if batch != 1 || tn == 0 {
+        return Err(shape(
+            OP,
+            format!("ids {:?} must have batch == 1 and time >= 1", ids.shape()),
+        ));
+    }
+    let pos = cache.len;
+    if tn > cache.remaining() {
+        return Err(OjasError::CapacityExceeded {
+            requested: pos.saturating_add(tn) as u64,
+            cap: cache.max_seq as u64,
+            live: pos as u64,
+        });
+    }
+    if params.layers.len() != spec.layers.len()
+        || norms.layers.len() != spec.layers.len()
+        || cache.layers.len() != spec.layers.len()
+    {
+        return Err(shape(
+            OP,
+            format!(
+                "layer count mismatch: spec {}, params {}, norms {}, cache {}",
+                spec.layers.len(),
+                params.layers.len(),
+                norms.layers.len(),
+                cache.layers.len()
+            ),
+        ));
+    }
+    let (cos, sin) = tables.slice(pos, tn)?;
+    let dims = Dims {
+        batch: 1,
+        seq: tn,
+        cos: &cos,
+        sin: &sin,
+    };
+    let frozen_params = params.frozen_view();
+    let mut x = eval.embedding(&frozen_params.embed, ids)?;
+    let conv_width = cache.conv_width;
+    let conv_zeros_qk = cache.conv_zeros_qk.as_ref();
+    let conv_zeros_v = cache.conv_zeros_v.as_ref();
+    let mut gdn_updates = Vec::new();
+
+    for (layer_idx, ((l, n), layer_cache)) in frozen_params
+        .layers
+        .iter()
+        .zip(&norms.layers)
+        .zip(&mut cache.layers)
+        .enumerate()
+    {
+        x = layer_with(eval, spec, l, n, None, &x, |g, h| {
+            match (&l.mixer, &n.qk, layer_cache) {
+                (
+                    MixerParams::Attention(m),
+                    Some((qn, kn)),
+                    Qwen35LayerCache::Attention {
+                        k: k_cache,
+                        v: v_cache,
+                    },
+                ) => attention_with(g, spec, m, None, qn, kn, h, &dims, |g, q, k, v| {
+                    g.kv_cache_write(k_cache, k, pos)?;
+                    g.kv_cache_write(v_cache, v, pos)?;
+                    g.cached_attn(q, k_cache, v_cache, pos + tn, None)
+                }),
+                (
+                    MixerParams::GatedDeltaNet(m),
+                    None,
+                    Qwen35LayerCache::GatedDeltaNet {
+                        state,
+                        conv_q,
+                        conv_k,
+                        conv_v,
+                    },
+                ) => {
+                    let prev_convs = [conv_q.as_ref(), conv_k.as_ref(), conv_v.as_ref()];
+                    let zeros = [conv_zeros_qk, conv_zeros_qk, conv_zeros_v];
+                    let mut next_convs: [Option<Tensor>; 3] = [None, None, None];
+                    let mut next_state: Option<Tensor> = None;
+
+                    let out = gated_delta_net_with(
+                        g,
+                        spec,
+                        m,
+                        None,
+                        h,
+                        &dims,
+                        |g, part, x_pre, conv_w| {
+                            let (y, hist) = cached_conv1d_silu(
+                                g,
+                                x_pre,
+                                conv_w,
+                                conv_width,
+                                tn,
+                                prev_convs[part],
+                                zeros[part],
+                            )?;
+                            next_convs[part] = hist;
+                            Ok(y)
+                        },
+                        |g, q, k, v, decay, beta| {
+                            let (o, final_state) =
+                                g.gdn_with_state(q, k, v, decay, beta, state.as_ref())?;
+                            next_state = Some(final_state);
+                            Ok(o)
+                        },
+                    )?;
+                    let [next_q, next_k, next_v] = next_convs;
+                    let final_state = next_state.ok_or_else(|| {
+                        shape(OP, "gdn layer did not produce a final state".into())
+                    })?;
+                    gdn_updates.push(GdnLayerUpdate {
+                        layer: layer_idx,
+                        state: final_state,
+                        conv_q: next_q,
+                        conv_k: next_k,
+                        conv_v: next_v,
+                    });
+                    Ok(out)
+                }
+                _ => Err(shape(
+                    OP,
+                    "a layer's norms or cache do not match its mixer".into(),
+                )),
+            }
+        })?;
+    }
+
+    let hidden = eval.rms_norm(&x, &norms.final_norm, spec.eps)?;
+    Ok((
+        hidden,
+        Qwen35CacheStep {
+            tokens: tn,
+            gdn_updates,
+        },
+    ))
+}
+
+/// Depthwise causal conv1d + SiLU with rolling `[1, conv_width - 1, C]`
+/// pre-convolution history, returning `(y_new, next_hist)`.
+fn cached_conv1d_silu<B: Backend>(
+    eval: &mut Eval<B>,
+    x_new: &Tensor,
+    conv_w: &Tensor,
+    conv_width: usize,
+    tn: usize,
+    prev_hist: Option<&Tensor>,
+    zeros: Option<&Tensor>,
+) -> Result<(Tensor, Option<Tensor>), OjasError> {
+    if conv_width <= 1 {
+        return Ok((eval.conv1d_silu(x_new, conv_w)?, None));
+    }
+    let hist = conv_width - 1;
+    match prev_hist {
+        None => {
+            let y = eval.conv1d_silu(x_new, conv_w)?;
+            let next_hist = if tn >= hist {
+                eval.slice(x_new, 1, tn - hist, hist)?
+            } else {
+                let z = zeros.ok_or_else(|| {
+                    shape(
+                        "qwen35::cached_conv1d_silu",
+                        "missing zero-padding buffer for conv history".into(),
+                    )
+                })?;
+                let pad = eval.slice(z, 1, 0, hist - tn)?;
+                eval.concat(&[&pad, x_new], 1)?
+            };
+            Ok((y, Some(next_hist)))
+        }
+        Some(prev) => {
+            let x_cat = eval.concat(&[prev, x_new], 1)?;
+            let y_cat = eval.conv1d_silu(&x_cat, conv_w)?;
+            let y_new = eval.slice(&y_cat, 1, hist, tn)?;
+            let next_hist = eval.slice(&x_cat, 1, tn, hist)?;
+            Ok((y_new, Some(next_hist)))
+        }
+    }
 }
 
 /// The most rows a flat `[B * T]` index can address: `embedding` takes `u32`
@@ -643,14 +1184,17 @@ impl RightPadded {
         Self::new(lengths, seq)
     }
 
+    /// Executes or returns batch.
     pub fn batch(&self) -> usize {
         self.lengths.len()
     }
 
+    /// Executes or returns seq.
     pub fn seq(&self) -> usize {
         self.seq
     }
 
+    /// Executes or returns lengths.
     pub fn lengths(&self) -> &[usize] {
         &self.lengths
     }
@@ -734,22 +1278,32 @@ fn layer<G: Graph>(
     g: &mut G,
     spec: &Qwen35Spec,
     l: &LayerParams<G::V, FrozenWeight<G::V>>,
-    n: &LayerNorms<G::V>,
+    n: &Qwen35LayerNorms<G::V>,
     lc: Option<&LayerLoraCtx<'_, G::V>>,
     x: &G::V,
     d: &Dims<'_>,
 ) -> Result<G::V, OjasError> {
+    layer_with(g, spec, l, n, lc, x, |g, h| match (&l.mixer, &n.qk) {
+        (MixerParams::GatedDeltaNet(m), None) => gated_delta_net(g, spec, m, lc, h, d),
+        (MixerParams::Attention(m), Some((qn, kn))) => attention(g, spec, m, lc, qn, kn, h, d),
+        _ => Err(shape(
+            "qwen35::layer",
+            "a layer's norms do not match its mixer".into(),
+        )),
+    })
+}
+
+fn layer_with<G: Graph>(
+    g: &mut G,
+    spec: &Qwen35Spec,
+    l: &LayerParams<G::V, FrozenWeight<G::V>>,
+    n: &Qwen35LayerNorms<G::V>,
+    lc: Option<&LayerLoraCtx<'_, G::V>>,
+    x: &G::V,
+    mixer: impl FnOnce(&mut G, &G::V) -> Result<G::V, OjasError>,
+) -> Result<G::V, OjasError> {
     let h = g.rms_norm(x, &n.input, spec.eps)?;
-    let mixed = match (&l.mixer, &n.qk) {
-        (MixerParams::GatedDeltaNet(m), None) => gated_delta_net(g, spec, m, lc, &h, d)?,
-        (MixerParams::Attention(m), Some((qn, kn))) => attention(g, spec, m, lc, qn, kn, &h, d)?,
-        _ => {
-            return Err(shape(
-                "qwen35::layer",
-                "a layer's norms do not match its mixer".into(),
-            ))
-        }
-    };
+    let mixed = mixer(g, &h)?;
     let x = g.add(x, &mixed)?;
     let h = g.rms_norm(&x, &n.post, spec.eps)?;
     let mlp = |g: &mut G,
@@ -797,6 +1351,29 @@ fn gated_delta_net<G: Graph>(
     h: &G::V,
     d: &Dims<'_>,
 ) -> Result<G::V, OjasError> {
+    gated_delta_net_with(
+        g,
+        spec,
+        m,
+        lc,
+        h,
+        d,
+        |g, _part, y, conv| g.conv1d_silu(y, conv),
+        |g, q, k, v, decay, beta| g.gdn(q, k, v, decay, beta),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gated_delta_net_with<G: Graph>(
+    g: &mut G,
+    spec: &Qwen35Spec,
+    m: &GdnParams<G::V, FrozenWeight<G::V>>,
+    lc: Option<&LayerLoraCtx<'_, G::V>>,
+    h: &G::V,
+    d: &Dims<'_>,
+    mut conv_step: impl FnMut(&mut G, usize, &G::V, &G::V) -> Result<G::V, OjasError>,
+    gdn_step: impl FnOnce(&mut G, &G::V, &G::V, &G::V, &G::V, &G::V) -> Result<G::V, OjasError>,
+) -> Result<G::V, OjasError> {
     let (b, t, heads) = (d.batch, d.seq, spec.gdn_heads);
     let (dk, dv) = (spec.gdn_key_dim, spec.gdn_value_dim);
     let (qkv, z_site, out_site) = match lc.map(|c| (&c.sites.mixer, c.masks.map(|m| &m.mixer))) {
@@ -815,7 +1392,7 @@ fn gated_delta_net<G: Graph>(
         |w: &FrozenWeight<G::V>, part: usize, conv: &G::V, dim: usize| -> Result<G::V, OjasError> {
             let y = base_linear(g, h, w)?;
             let y = add_lora(g, lc, qkv, qkv_down.as_ref(), part, y)?;
-            let y = g.conv1d_silu(&y, conv)?;
+            let y = conv_step(g, part, &y, conv)?;
             g.reshape(&y, &[b, t, heads, dim])
         };
     let q = branch(&m.wq, 0, &m.conv_q, dk)?;
@@ -829,7 +1406,7 @@ fn gated_delta_net<G: Graph>(
     let beta = g.sigmoid(&beta)?;
     let a = g.linear(h, &m.wa)?;
     let decay = g.gdn_log_decay(&a, &m.a_log, &m.dt_bias)?;
-    let o = g.gdn(&q, &k, &v, &decay, &beta)?;
+    let o = gdn_step(g, &q, &k, &v, &decay, &beta)?;
     let o = g.gated_rms_norm(&o, &z, &m.norm, spec.eps)?;
     let o = g.reshape(&o, &[b, t, heads * dv])?;
     let y = base_linear(g, &o, &m.out)?;
@@ -847,6 +1424,27 @@ fn attention<G: Graph>(
     k_norm: &G::V,
     h: &G::V,
     d: &Dims<'_>,
+) -> Result<G::V, OjasError> {
+    attention_with(g, spec, m, lc, q_norm, k_norm, h, d, |g, q, k, v| {
+        let q = g.permute(q, &SWAP_TIME_HEADS)?;
+        let k = g.permute(k, &SWAP_TIME_HEADS)?;
+        let v = g.permute(v, &SWAP_TIME_HEADS)?;
+        let a = g.sdpa(&q, &k, &v, None)?;
+        g.permute(&a, &SWAP_TIME_HEADS)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attention_with<G: Graph>(
+    g: &mut G,
+    spec: &Qwen35Spec,
+    m: &AttnParams<G::V, FrozenWeight<G::V>>,
+    lc: Option<&LayerLoraCtx<'_, G::V>>,
+    q_norm: &G::V,
+    k_norm: &G::V,
+    h: &G::V,
+    d: &Dims<'_>,
+    attend: impl FnOnce(&mut G, &G::V, &G::V, &G::V) -> Result<G::V, OjasError>,
 ) -> Result<G::V, OjasError> {
     let (b, t, hd) = (d.batch, d.seq, spec.head_dim);
     let (qs, ks, vs, os) = match lc.map(|c| &c.sites.mixer) {
@@ -880,13 +1478,12 @@ fn attention<G: Graph>(
             y = g.rms_norm(&y, norm, spec.eps)?;
             y = g.rope_partial(&y, d.cos, d.sin)?;
         }
-        g.permute(&y, &SWAP_TIME_HEADS)
+        Ok(y)
     };
     let q = head(&m.wq, qs, q_down.as_ref(), 0, spec.q_heads, Some(q_norm))?;
     let k = head(&m.wk, ks, k_down.as_ref(), 0, spec.kv_heads, Some(k_norm))?;
     let v = head(&m.wv, vs, v_down.as_ref(), 0, spec.kv_heads, None)?;
-    let a = g.sdpa(&q, &k, &v, None)?;
-    let a = g.permute(&a, &SWAP_TIME_HEADS)?;
+    let a = attend(g, &q, &k, &v)?;
     let a = g.reshape(&a, &[b, t, spec.q_heads * hd])?;
     let gate = base_linear(g, h, &m.wgate)?;
     let gate = add_lora(g, lc, qs, q_down.as_ref(), 1, gate)?;
@@ -895,4 +1492,54 @@ fn attention<G: Graph>(
     let y = base_linear(g, &a, &m.wo)?;
     let o_down = site_down(g, os, om, &a)?;
     add_lora(g, lc, os, o_down.as_ref(), 0, y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ojas_cpu::CpuBackend;
+
+    #[test]
+    fn qwen35_tables_new_on_matches_new_bit_for_bit() {
+        let spec = Qwen35Spec {
+            vocab: 32,
+            hidden: 16,
+            intermediate: 32,
+            layers: vec![crate::qwen35::spec::Qwen35Mixer::Attention],
+            q_heads: 2,
+            kv_heads: 1,
+            head_dim: 8,
+            rotary_dim: 4,
+            rope_theta: 10_000.0,
+            gdn_heads: 2,
+            gdn_key_dim: 4,
+            gdn_value_dim: 4,
+            conv_width: 4,
+            eps: 1e-6,
+            max_positions: Some(64),
+            reserved_token_ids: Vec::new(),
+        };
+        let backend = CpuBackend::new(Budget::new(1 << 24));
+        let host = Qwen35Tables::new(&spec, 13, backend.budget()).unwrap();
+        let direct = Qwen35Tables::new_on(&spec, 13, &backend).unwrap();
+        for (a, b) in [
+            (&direct.cos, &host.cos),
+            (&direct.sin, &host.sin),
+            (&direct.ones_hidden, &host.ones_hidden),
+            (&direct.ones_head, &host.ones_head),
+        ] {
+            assert_eq!(
+                a.f32_slice()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                b.f32_slice()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
 }

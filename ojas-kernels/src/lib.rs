@@ -5,6 +5,7 @@
 //! source text, and parity harness.
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 mod geometry;
 mod harness;
