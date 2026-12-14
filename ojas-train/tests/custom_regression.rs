@@ -17,7 +17,7 @@ use ojas_train::lappi::step::BatchStepProvider;
 use ojas_train::lappi::trainer::{
     CheckpointPolicy, ConsumedBatch, Hooks, ResumeState, TrainConfig, TrainError,
 };
-use ojas_train::{ModelStep, ParamRegistry, TapeModelAdapter, parameters_digest, train};
+use ojas_train::{parameters_digest, train, ModelStep, ParamRegistry, TapeModelAdapter};
 
 static DIRS: AtomicU64 = AtomicU64::new(0);
 

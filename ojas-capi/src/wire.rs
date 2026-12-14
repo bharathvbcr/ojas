@@ -254,6 +254,7 @@ pub mod tag {
 
     pub const VOCAB_JSON: u32 = 40;
     pub const MERGES_TXT: u32 = 41;
+    pub const TOKENIZER_JSON: u32 = 42;
 
     pub const TEMPERATURE: u32 = 50;
     pub const TOP_K: u32 = 51;
@@ -261,6 +262,7 @@ pub mod tag {
     pub const MAX_NEW: u32 = 53;
     pub const STOP: u32 = 54;
     pub const PROMPT: u32 = 55;
+    pub const CAPACITY: u32 = 56;
 }
 
 const TAG_NAMES: &[(u32, &str)] = &[
@@ -298,12 +300,14 @@ const TAG_NAMES: &[(u32, &str)] = &[
     (tag::AUTOCAST, "autocast"),
     (tag::VOCAB_JSON, "vocab_json"),
     (tag::MERGES_TXT, "merges_txt"),
+    (tag::TOKENIZER_JSON, "tokenizer_json"),
     (tag::TEMPERATURE, "temperature"),
     (tag::TOP_K, "top_k"),
     (tag::TOP_P, "top_p"),
     (tag::MAX_NEW, "max_new_tokens"),
     (tag::STOP, "stop"),
     (tag::PROMPT, "prompt"),
+    (tag::CAPACITY, "capacity"),
 ];
 
 /// The `(tag, name, kind)` of `tag`, for an opcode's allow-list.

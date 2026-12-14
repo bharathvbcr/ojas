@@ -17,13 +17,13 @@ use std::path::{Path, PathBuf};
 
 use ojas_autograd::{Tape, Var};
 use ojas_core::{
-    AdamWConfig, Backend, BackendId, DType, OjasError, Tensor,
     step::{
-        AdamWHyper, BankMode, BatchStepProvider, CheckpointContext, ParamSpec, StepError,
-        StorageDtype, check_per_entry,
+        check_per_entry, AdamWHyper, BankMode, BatchStepProvider, CheckpointContext, ParamSpec,
+        StepError, StorageDtype,
     },
+    AdamWConfig, Backend, BackendId, DType, OjasError, Tensor,
 };
-use ojas_io::{IoError, SafeTensors, StDtype, TensorOut, encode_f32_as, write_safetensors};
+use ojas_io::{encode_f32_as, write_safetensors, IoError, SafeTensors, StDtype, TensorOut};
 
 use crate::optim::{DeviceAdamW, OptimError};
 

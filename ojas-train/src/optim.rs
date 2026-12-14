@@ -13,8 +13,8 @@
 use std::fmt;
 
 use ojas_core::{
-    AdamWConfig, Backend, BackendId, Budget, DType, OjasError, Tensor, adamw_step_dims,
-    check_adamw, step::ParamSpec,
+    adamw_step_dims, check_adamw, step::ParamSpec, AdamWConfig, Backend, BackendId, Budget, DType,
+    OjasError, Tensor,
 };
 
 /// The largest f32 whose square is a finite f32 (`2^64 - 2^40`, just under
@@ -139,21 +139,21 @@ pub fn check_all<B: Backend + ?Sized>(
     grad_scale: f32,
     known: Option<&[GradKnown]>,
 ) -> Result<(), OptimError> {
-    if let Some(k) = known
-        && k.len() != entries.len()
-    {
-        return Err(OptimError::Refused {
-            entry: 0,
-            name: String::new(),
-            source: OjasError::OutOfRange {
-                op: "check_all",
-                detail: format!(
-                    "{} gradient summaries for {} entries",
-                    k.len(),
-                    entries.len()
-                ),
-            },
-        });
+    if let Some(k) = known {
+        if k.len() != entries.len() {
+            return Err(OptimError::Refused {
+                entry: 0,
+                name: String::new(),
+                source: OjasError::OutOfRange {
+                    op: "check_all",
+                    detail: format!(
+                        "{} gradient summaries for {} entries",
+                        k.len(),
+                        entries.len()
+                    ),
+                },
+            });
+        }
     }
     backend.sync().map_err(OptimError::Sync)?;
     for (i, e) in entries.iter_mut().enumerate() {
