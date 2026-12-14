@@ -147,6 +147,7 @@
 <p class="ref-nav-cat">Crates</p>
 <ul>
 <li><a href="readme.html" class="current" aria-current="page">Project README</a></li>
+<li><a href="crate-ojas.html">ojas</a></li>
 <li><a href="crate-ojas-autograd.html">ojas-autograd</a></li>
 <li><a href="crate-ojas-capi.html">ojas-capi</a></li>
 <li><a href="crate-ojas-cluster.html">ojas-cluster</a></li>
@@ -161,9 +162,11 @@
 <li><a href="crate-ojas-kernels.html">ojas-kernels</a></li>
 <li><a href="crate-ojas-metal.html">ojas-metal</a></li>
 <li><a href="crate-ojas-model.html">ojas-model</a></li>
+<li><a href="crate-ojas-nn.html">ojas-nn</a></li>
 <li><a href="crate-ojas-oracle.html">ojas-oracle</a></li>
 <li><a href="crate-ojas-qwen35.html">ojas-qwen35</a></li>
 <li><a href="crate-ojas-simd.html">ojas-simd</a></li>
+<li><a href="crate-ojas-train.html">ojas-train</a></li>
 <li><a href="crate-ojas-wgpu.html">ojas-wgpu</a></li>
 </ul>
 </nav>
@@ -620,19 +623,21 @@ License:         MIT OR Apache-2.0</code></pre></div>
 <div class="table-wrap"><table>
 <thead><tr><th>Crate</th><th>Purpose</th><th>Key Symbols</th><th>Tests Run</th></tr></thead>
 <tbody>
+<tr><td><a href="crate-ojas.html"><code>ojas</code></a></td><td>Curated umbrella facade &amp; unified prelude</td><td><code>ojas::prelude::*</code>, <code>NanolabTrainConfig</code>, <code>LappiTrainConfig</code>, opt-in GPU features (<code>wgpu</code>, <code>metal</code>, <code>hip</code>)</td><td>see <code>cargo test -p ojas</code></td></tr>
 <tr><td><a href="crate-ojas-core.html"><code>ojas-core</code></a></td><td>Core tensor engine &amp; invariants</td><td><code>Tensor</code> (host &amp; device, typed host storage), <code>Backend</code> (<code>optimizer_scratch_bytes</code>), <code>Numerics</code>, <code>Budget</code> (<code>peak_bytes</code>, <code>reset_peak</code>, <code>check_room</code>), <code>DType</code>, <code>OjasError</code>, <code>shapes</code> validators</td><td>356 passed, 6 ignored</td></tr>
 <tr><td><a href="crate-ojas-cpu.html"><code>ojas-cpu</code></a></td><td>High-performance CPU backend</td><td><code>CpuBackend</code>, <code>with_threads</code>, <code>with_numerics</code>, packed GEMM, Accelerate BLAS, cosine and WSD schedules, pointwise parallel, budget scratch &amp; pool stress</td><td>634 passed, 19 ignored</td></tr>
 <tr><td><a href="crate-ojas-simd.html"><code>ojas-simd</code></a></td><td>SIMD GEMM &amp; NEON vector kernels</td><td>NEON GEMM, AVX2, <code>sgemm_accelerate</code>, <code>gather_embedding_rows</code>, <code>split_nanolab_head_pairs_append</code>, token bands, vDSP, vForce</td><td>61 passed</td></tr>
 <tr><td><a href="crate-ojas-metal.html"><code>ojas-metal</code></a></td><td>Apple Silicon Metal backend</td><td><code>MetalBackend</code> (120 of 149 <code>Backend</code> methods; tiled attention, D ≤ 512 causal forward and D ≤ 256 otherwise, grouped-query; opt-in <code>with_bf16_accumulation</code>; deferred faults; training step)</td><td>855 passed, 24 ignored</td></tr>
 <tr><td><a href="crate-ojas-wgpu.html"><code>ojas-wgpu</code></a></td><td>Portable WGSL backend</td><td><code>WgpuBackend</code> (device-resident WGSL compute; Muon NS5; named first fault; linear CE)</td><td>351 passed, 7 ignored</td></tr>
 <tr><td><a href="crate-ojas-kernels.html"><code>ojas-kernels</code></a></td><td>Shared kernel geometry &amp; sources</td><td>Launch geometry, kernel source, NaN-safe parity harness</td><td>18 passed</td></tr>
-<tr><td><a href="crate-ojas-autograd.html"><code>ojas-autograd</code></a></td><td>Reverse-mode tape &amp; gradcheck</td><td><code>Tape</code>, <code>Var</code>, <code>backward_seeded</code>, <code>take_grad</code>, fused head, <code>central_diff</code> (f64 oracle)</td><td>228 passed, 1 ignored</td></tr>
+<tr><td><a href="crate-ojas-autograd.html"><code>ojas-autograd</code></a></td><td>Reverse-mode tape &amp; gradcheck</td><td><code>Tape</code>, <code>Var</code>, <code>Grad</code>, <code>backward_seeded</code>, <code>take_grad</code>, fused head, <code>central_diff</code> (f64 oracle)</td><td>228 passed, 1 ignored</td></tr>
+<tr><td><a href="crate-ojas-nn.html"><code>ojas-nn</code></a></td><td>Composable neural network modules, optimizers &amp; generic trainer</td><td><code>Module</code>, <code>Executor</code>, <code>Eval</code>, <code>Sequential</code>, <code>Linear</code>, <code>Conv2d</code>, <code>Embedding</code>, <code>LayerNorm</code>, <code>RmsNorm</code>, <code>GroupNorm</code>, <code>BatchNorm2d</code>, <code>ParamStore</code>, <code>AdamW</code>, <code>Sgd</code>, <code>Muon</code>, <code>Trainer</code></td><td>see <code>cargo test -p ojas-nn</code></td></tr>
 <tr><td><a href="crate-ojas-model.html"><code>ojas-model</code></a></td><td>The nanolab GPT, written once</td><td><code>ModelSpec</code>, <code>param_table</code>, <code>init_params</code>, <code>Graph</code>, <code>Eval</code>, <code>block</code>, <code>Trainer</code> (<code>save</code>, <code>resume_from</code>, preflight room checks, step peak tracking)</td><td>595 passed, 8 ignored</td></tr>
 <tr><td><a href="crate-ojas-io.html"><code>ojas-io</code></a></td><td>Formats &amp; serialization</td><td>Streaming safetensors (F32/BF16/F16/I64/U16), Checkpoint v1, <code>replace_dir_with</code></td><td>231 passed</td></tr>
 <tr><td><a href="crate-ojas-data.html"><code>ojas-data</code></a></td><td>Dataset ingestion &amp; tokenization</td><td>Token bins (u16/u32), seeded resumable batch sampler, GPT-2 BPE, counter-based RNG</td><td>92 passed, 4 ignored</td></tr>
 <tr><td><a href="crate-ojas-infer.html"><code>ojas-infer</code></a></td><td>Autoregressive inference</td><td><code>CpuGpt</code> (nanolab block, GQA), KV cache, greedy and temperature/top-k/top-p sampling</td><td>58 passed</td></tr>
 <tr><td><a href="crate-ojas-qwen35.html"><code>ojas-qwen35</code></a></td><td>Host-neutral half of the Qwen3.5 training route (no step; the step is <code>TapeStepProvider</code> in <code>ojas-model</code>)</td><td>Config reader that refuses unsupported fields, tensor-name pre-flight, parameter groups, state on disk; empty off macOS</td><td>61 passed, 11 ignored</td></tr>
-<tr><td><a href="https://github.com/bharathvbcr/ojas/tree/main/ojas-train" rel="noopener"><code>ojas-train</code></a></td><td>Training loop, schedules and recipes over ojas</td><td><code>sha256</code> (re-exported from <code>ojas_io::sha256</code>), <code>lappi::{step, trainer, schedule, recipe, adamw, mock, run_control, pyjson}</code> (Lappi&#39;s <code>qd-train</code> modules, imported with history)</td><td>155 passed, 4 ignored</td></tr>
+<tr><td><a href="crate-ojas-train.html"><code>ojas-train</code></a></td><td>Training loop, schedules and recipes over ojas</td><td><code>sha256</code> (re-exported from <code>ojas_io::sha256</code>), <code>lappi::{step, trainer, schedule, recipe, adamw, mock, run_control, pyjson}</code> (Lappi&#39;s <code>qd-train</code> modules, imported with history)</td><td>155 passed, 4 ignored</td></tr>
 <tr><td><a href="crate-ojas-cluster.html"><code>ojas-cluster</code></a></td><td>Scaling-law e-means and Lloyd&#39;s k-means clustering</td><td><code>emeans_fit</code>, <code>EmeansEngine</code>, <code>EmeansSession</code>, <code>lloyd_fit</code>, <code>ClusterDevice</code> (CPU SIMD/Accelerate; Metal through tessl behind the default <code>metal</code> feature, macOS only)</td><td>34 passed</td></tr>
 <tr><td><a href="crate-ojas-capi.html"><code>ojas-capi</code></a></td><td>C-ABI dispatch &amp; session store</td><td><code>dispatch</code> opcodes (load, new, train, save, resume, tokenize, sample, system profile, memory ceiling), <code>DeviceCPUAuto</code>, preflight validation, typed error kinds (<code>ErrPressure</code>), panic firewall</td><td>127 passed, 1 ignored</td></tr>
 <tr><td><a href="crate-ojas-gusset-engine.html"><code>ojas-gusset-engine</code></a></td><td>Go link archive</td><td>Umbrella staticlib <code>libgusset.a</code> for Go CGO integration</td><td>0 tests (the Go suite covers it)</td></tr>
@@ -641,7 +646,7 @@ License:         MIT OR Apache-2.0</code></pre></div>
 <tr><td><a href="crate-ojas-oracle.html"><code>ojas-oracle</code></a></td><td>Mathematical fixtures</td><td>IEEE-754 f64 oracle data fixtures</td><td>258 passed, 14 ignored</td></tr>
 <tr><td><a href="crate-ojas-hip.html"><code>ojas-hip</code></a></td><td>HIP probe</td><td>Copy probe behind feature <code>hip</code>; no kernel; not a <code>Backend</code></td><td>13 passed (feature off)</td></tr>
 </tbody></table></div>
-<p>The dropped scaffold crates <code>ojas-nn</code>, <code>ojas-optim</code> and <code>ojas-engine</code> are gone; the model layer lives in <code>ojas-model</code>.</p>
+<p>The dropped scaffold crates <code>ojas-optim</code> and <code>ojas-engine</code> are gone; composable layers, optimizers, and generic training helpers live in <code>ojas-nn</code>, and the nanolab GPT model lives in <code>ojas-model</code>.</p>
 <hr>
 <h2 id="quick-start">Quick start <a class="anchor" href="#quick-start" aria-label="Link to this section">#</a></h2>
 <h3 id="checkout-layout">Checkout layout <a class="anchor" href="#checkout-layout" aria-label="Link to this section">#</a></h3>
@@ -850,7 +855,7 @@ cd go &amp;&amp; PKG_CONFIG_PATH=&#34;$PWD&#34; go test -a -tags gusset_pkgconfi
       <p class="ref-source">Rendered from <a href="https://github.com/bharathvbcr/ojas/blob/main/README.md" rel="noopener"><code>README.md</code></a>. If this page and the repository disagree, the repository wins.</p>
       <nav class="ref-pager" aria-label="Previous and next">
         <a href="audit-resources.html" rel="prev"><span>Previous</span>Resource governor audit</a>
-        <a href="crate-ojas-autograd.html" rel="next" class="next"><span>Next</span>ojas-autograd</a>
+        <a href="crate-ojas.html" rel="next" class="next"><span>Next</span>ojas</a>
       </nav>
     </main>
     <nav class="ref-toc" aria-label="On this page"><p>On this page</p><ol>

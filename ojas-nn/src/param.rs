@@ -6,6 +6,23 @@
 //! [`ojas_autograd::Tape::clear`] drops the tape's forward clones, every
 //! parameter's `Tensor` has storage refcount 1 and can be updated in place by
 //! an optimizer without hitting shared-ownership refusal.
+//!
+//! # Example
+//!
+//! ```
+//! use ojas_core::{Budget, DType, Tensor};
+//! use ojas_nn::ParamStore;
+//!
+//! let budget = Budget::new(1024 * 1024);
+//! let mut store = ParamStore::new();
+//! let w = store.register("proj.weight", Tensor::zeros(&[4, 3], DType::F32, &budget)?)?;
+//! let buf = store.register_buffer("proj.scale", Tensor::zeros(&[4], DType::F32, &budget)?)?;
+//!
+//! assert_eq!(store.trainable().len(), 1);
+//! assert!(w.requires_grad());
+//! assert!(!buf.requires_grad());
+//! # Ok::<(), ojas_core::OjasError>(())
+//! ```
 
 use std::collections::BTreeMap;
 use std::path::Path;

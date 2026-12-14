@@ -147,6 +147,7 @@
 <p class="ref-nav-cat">Crates</p>
 <ul>
 <li><a href="readme.html">Project README</a></li>
+<li><a href="crate-ojas.html">ojas</a></li>
 <li><a href="crate-ojas-autograd.html">ojas-autograd</a></li>
 <li><a href="crate-ojas-capi.html">ojas-capi</a></li>
 <li><a href="crate-ojas-cluster.html">ojas-cluster</a></li>
@@ -161,9 +162,11 @@
 <li><a href="crate-ojas-kernels.html">ojas-kernels</a></li>
 <li><a href="crate-ojas-metal.html">ojas-metal</a></li>
 <li><a href="crate-ojas-model.html">ojas-model</a></li>
+<li><a href="crate-ojas-nn.html">ojas-nn</a></li>
 <li><a href="crate-ojas-oracle.html">ojas-oracle</a></li>
 <li><a href="crate-ojas-qwen35.html">ojas-qwen35</a></li>
 <li><a href="crate-ojas-simd.html">ojas-simd</a></li>
+<li><a href="crate-ojas-train.html">ojas-train</a></li>
 <li><a href="crate-ojas-wgpu.html">ojas-wgpu</a></li>
 </ul>
 </nav>
@@ -175,17 +178,18 @@
 <p>_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._</p>
 <p>This page tours the subsystems of the ojas workspace one by one: what each is for, where its entry points are, a snippet lifted from a real test, and the traps. It follows the main path of each crate and links to the crate README for depth. Sibling pages: <a href="handbook.html">index</a>, <a href="handbook-why-ojas.html">why ojas</a>, <a href="handbook-getting-started.html">getting started</a>, <a href="handbook-specifications.html">specifications</a>, <a href="handbook-limitations-and-known-issues.html">limitations and known issues</a>, <a href="handbook-for-ai-agents.html">notes for AI agents</a>. Conventions. Paths are relative to the ojas repo root. Line numbers were read at the stamp above and will drift; the symbol name is the stable handle. Snippets are trimmed from the cited test, never written fresh. &#34;(inferred)&#34; marks a claim I derived but did not see stated or run; &#34;(unverified)&#34; marks one I could not check. I did not build or run anything for this page, so every behavioural claim is from reading code or a dated report, not from a run.</p>
 <h2 id="map-of-the-workspace">Map of the workspace <a class="anchor" href="#map-of-the-workspace" aria-label="Link to this section">#</a></h2>
-<p>The workspace members are listed in <code>Cargo.toml:3-24</code> (20 crates). The ones this page covers:</p>
+<p>The workspace members are listed in <code>Cargo.toml:3-27</code> (23 crates). The ones this page covers:</p>
 <div class="table-wrap"><table>
 <thead><tr><th>Layer</th><th>Crates</th></tr></thead>
 <tbody>
+<tr><td>Umbrella facade</td><td><code>ojas</code> (<code>ojas::prelude::*</code>, opt-in GPU features)</td></tr>
 <tr><td>Frozen API, no kernels</td><td><code>ojas-core</code> (<code>#![forbid(unsafe_code)]</code>, std only: <code>ojas-core/src/lib.rs:1-9</code>)</td></tr>
 <tr><td>Backends</td><td><code>ojas-cpu</code> (Exact reference), <code>ojas-simd</code> (Fast GEMM), <code>ojas-metal</code>, <code>ojas-wgpu</code>, <code>ojas-hip</code></td></tr>
-<tr><td>Autograd, models, training</td><td><code>ojas-autograd</code>, <code>ojas-model</code>, <code>ojas-train</code>, <code>ojas-qwen35</code></td></tr>
+<tr><td>Autograd, neural modules, models, training</td><td><code>ojas-autograd</code>, <code>ojas-nn</code>, <code>ojas-model</code>, <code>ojas-train</code>, <code>ojas-qwen35</code></td></tr>
 <tr><td>Serving</td><td><code>ojas-infer</code></td></tr>
 <tr><td>Data and IO</td><td><code>ojas-data</code>, <code>ojas-io</code></td></tr>
 <tr><td>Host boundary</td><td><code>ojas-capi</code>, <code>ojas-gusset-engine</code>, <code>go/</code></td></tr>
-<tr><td>Extras</td><td><code>ojas-cluster</code>, <code>ojas-oracle</code>, <code>ojas-device</code>, <code>ojas-kernels</code>, <code>ojas-test-support</code></td></tr>
+<tr><td>Extras</td><td><code>ojas-cluster</code>, <code>ojas-oracle</code>, <code>ojas-device</code>, <code>ojas-kernels</code>, <code>ojas-test-support</code>, <code>xtask</code></td></tr>
 </tbody></table></div>
 <p>Running things (commands that exist in the repo): the per-crate form is <code>cargo test -p &lt;crate&gt; --release --no-fail-fast -- --test-threads=1</code> (<code>README.md:417</code>); the lint gate is <code>cargo clippy --workspace --all-targets -- -D warnings</code> (<code>README.md:482</code>); Go is <code>go test -a -tags gusset_pkgconfig ./...</code> with <code>PKG_CONFIG_PATH</code> pointing at the <code>.pc</code> directory (<code>.github/workflows/test.yml:226</code>). On a machine without a Metal 4 GPU, <code>README.md:485</code> documents <code>OJAS_ALLOW_NO_GPU=1</code>, which turns a GPU backend that cannot open into a printed SKIP; never set it when reporting GPU results. For test counts and run provenance see <a href="status.html">status.md</a> and <a href="https://github.com/bharathvbcr/ojas/blob/main/docs/data/test-runs.json" rel="noopener">docs/data/test-runs.json</a>; this page quotes none of them.</p>
 <h2 id="1-the-tensor-engine-and-the-backend-trait">1. The tensor engine and the Backend trait <a class="anchor" href="#1-the-tensor-engine-and-the-backend-trait" aria-label="Link to this section">#</a></h2>
@@ -275,30 +279,47 @@ drop(region);</code></pre></div>
 <tr><td><code>backward</code>, <code>backward_seeded</code></td><td><code>ojas-autograd/src/tape.rs:1836</code>, <code>:1858</code></td></tr>
 <tr><td><code>TinyTrain</code> (a one-layer train loop used by tests)</td><td><code>ojas-autograd/src/tiny.rs</code> (exported from <code>lib.rs</code>)</td></tr>
 </tbody></table></div>
-<p>Self-contained two-layer tape forward/backward (see <code>ojas-autograd/tests/frozen.rs:146-162</code> for the frozen-leaf comparison):</p>
-<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas_autograd::Tape;
-use ojas_core::{Budget, Tensor};
+<p>Self-contained two-layer tape forward/backward (compiled and run in CI as <code>ojas-autograd/examples/handbook_autograd.rs</code>; see <code>ojas-autograd/tests/frozen.rs:146-162</code> for the frozen-leaf comparison):</p>
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas_autograd::{Grad, Tape};
+use ojas_core::{Budget, OjasError, Tensor};
 use ojas_cpu::CpuBackend;
 
-let budget = Budget::new(1 &lt;&lt; 20);
-let mut tape = Tape::new(CpuBackend::new(budget.clone()));
-let x = tape.leaf(Tensor::from_f32(&amp;[1.0, 2.0, 3.0], &amp;[1, 3], &amp;budget).unwrap()).unwrap();
-let w1 = tape.leaf(Tensor::from_f32(&amp;[0.5, -1.0, 2.0, 1.0, 0.5, -0.5], &amp;[2, 3], &amp;budget).unwrap()).unwrap();
-// Use tape.frozen_leaf(...) instead of tape.leaf(...) to skip computing a weight&#39;s gradient.
-let w2 = tape.leaf(Tensor::from_f32(&amp;[1.0, -1.0], &amp;[1, 2], &amp;budget).unwrap()).unwrap();
-let h = tape.linear(x, w1).unwrap();
-let y = tape.linear(h, w2).unwrap();
-tape.backward(y).unwrap();
-let grads: Vec&lt;Option&lt;Vec&lt;u32&gt;&gt;&gt; = [x, w1, w2]
-    .iter()
-    .map(|&amp;v| {
-        tape.grad(v)
-            .map(|g| g.to_f32_vec().unwrap().into_iter().map(f32::to_bits).collect())
-    })
-    .collect();</code></pre></div>
+fn main() -&gt; Result&lt;(), OjasError&gt; {
+    let budget = Budget::new(1 &lt;&lt; 20);
+    let mut tape = Tape::new(CpuBackend::new(budget.clone()));
+    let x = tape.leaf(Tensor::from_f32(&amp;[1.0, 2.0, 3.0], &amp;[1, 3], &amp;budget)?)?;
+    let w1 = tape.leaf(Tensor::from_f32(
+        &amp;[0.5, -1.0, 2.0, 1.0, 0.5, -0.5],
+        &amp;[2, 3],
+        &amp;budget,
+    )?)?;
+    // Use tape.frozen_leaf(...) instead of tape.leaf(...) to skip computing a weight&#39;s gradient.
+    let w2 = tape.frozen_leaf(Tensor::from_f32(&amp;[1.0, -1.0], &amp;[1, 2], &amp;budget)?)?;
+    let h = tape.linear(x, w1)?;
+    let y = tape.linear(h, w2)?; // shape [1, 1] (scalar root)
+    tape.backward(y)?;
+
+    let grads: Vec&lt;Option&lt;Vec&lt;u32&gt;&gt;&gt; = [x, w1, w2]
+        .iter()
+        .map(|&amp;v| -&gt; Result&lt;Option&lt;Vec&lt;u32&gt;&gt;, OjasError&gt; {
+            match tape.grad(v)? {
+                Grad::Present(g) =&gt; Ok(Some(
+                    g.to_f32_vec()?.into_iter().map(f32::to_bits).collect(),
+                )),
+                Grad::Frozen | Grad::Taken | Grad::NotComputed =&gt; Ok(None),
+            }
+        })
+        .collect::&lt;Result&lt;_, _&gt;&gt;()?;
+    assert!(grads[0].is_some());
+    assert!(grads[1].is_some());
+    assert!(grads[2].is_none());
+    Ok(())
+}</code></pre></div>
 <p><strong>Gotchas.</strong></p>
 <ul>
-<li><code>grad</code> returns <code>Option</code>: a frozen leaf&#39;s gradient is absent, not zero (<code>ojas-autograd/tests/frozen.rs:1-6</code>). The dX-only backward is bit-equal to the full path and allocates no weight gradient (same file, <code>dx_only_equals_the_full_path_bit_for_bit_and_allocates_no_dw</code>).
+<li><code>grad</code> returns <code>Result&lt;Grad&lt;&amp;Tensor&gt;, OjasError&gt;</code> (<code>ojas-autograd/src/tape.rs:1015-1027</code>), distinguishing <code>Grad::Present(g)</code>, <code>Grad::Frozen</code>, <code>Grad::Taken</code>, and <code>Grad::NotComputed</code>. A frozen leaf returns <code>Ok(Grad::Frozen)</code> rather than a zero tensor (<code>ojas-autograd/tests/frozen.rs:1-6</code>); <code>Grad::present()</code> converts it to <code>Option&lt;&amp;Tensor&gt;</code>. The dX-only backward is bit-equal to the full path and allocates no weight gradient (same file, <code>dx_only_equals_the_full_path_bit_for_bit_and_allocates_no_dw</code>).
+</li>
+<li><code>Tape::backward</code> requires a scalar root (<code>num_elements() == 1</code>); non-scalar roots return <code>OjasError::Shape</code> (reduce to a scalar first, or use <code>Tape::backward_with_grad</code>).
 </li>
 <li><code>backward_seeded</code> scales the root seed; the Qwen3.5 provider uses it to turn a mean cross-entropy into a scaled sum (<code>ojas-model/src/qwen35/step_provider.rs:1-40</code> module docs). A subnormal or otherwise unsafe seed is refused.
 </li>
@@ -307,6 +328,26 @@ let grads: Vec&lt;Option&lt;Vec&lt;u32&gt;&gt;&gt; = [x, w1, w2]
 <li>A tape holds every recorded value until dropped or cleared; for deep models use activation checkpointing (section 5, <code>ActivationCheckpoint</code>) instead of a bigger budget.
 </li>
 </ul>
+<h2 id="3b-composable-neural-modules-and-optimizers-ojas-nn">3b. Composable neural modules and optimizers: <code>ojas-nn</code> <a class="anchor" href="#3b-composable-neural-modules-and-optimizers-ojas-nn" aria-label="Link to this section">#</a></h2>
+<p><strong>For.</strong> Writing PyTorch-style models (<code>Module</code>, <code>Sequential</code>), registering named parameters (<code>ParamStore</code>), stepping stateful device-resident optimizers (<code>AdamW</code>, <code>Sgd</code>, <code>Muon</code>), and running a generic training loop (<code>Trainer</code>) without duplicating forward logic between training (<code>Tape</code>) and inference (<code>Eval</code>). See <a href="crate-ojas-nn.html">ojas-nn README</a>.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>What</th><th>Where</th></tr></thead>
+<tbody>
+<tr><td><code>Module</code>, <code>AnyModule</code></td><td><code>ojas-nn/src/module.rs</code></td></tr>
+<tr><td><code>Executor</code>, <code>Eval</code> (dual-mode execution over <code>Tape</code> and <code>Eval</code>)</td><td><code>ojas-nn/src/exec.rs</code></td></tr>
+<tr><td><code>Linear</code>, <code>Conv2d</code>, <code>Embedding</code>, <code>LayerNorm</code>, <code>RmsNorm</code>, <code>GroupNorm</code>, <code>BatchNorm2d</code>, <code>Dropout</code>, <code>Flatten</code>, <code>Sequential</code>, activations (<code>Relu</code>, <code>Gelu</code>, <code>Silu</code>, <code>Sigmoid</code>, <code>Tanh</code>)</td><td><code>ojas-nn/src/layers.rs</code></td></tr>
+<tr><td><code>Parameter</code>, <code>ParamStore</code> (named tensors, buffers, safetensors save/load)</td><td><code>ojas-nn/src/param.rs</code></td></tr>
+<tr><td><code>Optimizer</code>, <code>AdamW</code>, <code>Sgd</code>, <code>Muon</code>, <code>extract_grads_and_clear</code></td><td><code>ojas-nn/src/optim.rs</code></td></tr>
+<tr><td><code>Trainer</code>, <code>TrainerConfig</code>, <code>LrSchedule</code>, <code>StepReport</code></td><td><code>ojas-nn/src/train.rs</code></td></tr>
+</tbody></table></div>
+<p>Runnable CPU examples verified in CI:</p>
+<ul>
+<li><a href="https://github.com/bharathvbcr/ojas/blob/main/ojas-nn/examples/regression_mlp.rs" rel="noopener"><code>ojas-nn/examples/regression_mlp.rs</code></a>: <code>cargo run --release -p ojas-nn --example regression_mlp</code>
+</li>
+<li><a href="https://github.com/bharathvbcr/ojas/blob/main/ojas-nn/examples/image_classifier.rs" rel="noopener"><code>ojas-nn/examples/image_classifier.rs</code></a>: <code>cargo run --release -p ojas-nn --example image_classifier</code>
+</li>
+</ul>
+<p>Depth: <a href="crate-ojas-nn.html">ojas-nn README</a>, <code>cargo doc -p ojas-nn --no-deps</code>.</p>
 <h2 id="4-the-nanolab-gpt-and-its-trainer">4. The nanolab GPT and its Trainer <a class="anchor" href="#4-the-nanolab-gpt-and-its-trainer" aria-label="Link to this section">#</a></h2>
 <p><strong>For.</strong> Training nanolab&#39;s default GPT from scratch with Muon on hidden matrices and AdamW on the embedding and vectors, with atomic checkpoints and bit-for-bit resume. <a href="crate-ojas-model.html">ojas-model README</a>.</p>
 <div class="table-wrap"><table>
@@ -727,6 +768,7 @@ let plan = ResourcePlan::derive(&amp;ResourcePolicy::new(1 &lt;&lt; 30), &amp;pr
 <li><a href="#1-the-tensor-engine-and-the-backend-trait">1. The tensor engine and the Backend trait</a></li>
 <li><a href="#2-numerics-tiers-autocast-and-bf16">2. Numerics tiers, autocast and bf16</a></li>
 <li><a href="#3-autograd-the-tape">3. Autograd: the Tape</a></li>
+<li><a href="#3b-composable-neural-modules-and-optimizers-ojas-nn">3b. Composable neural modules and optimizers: ojas-nn</a></li>
 <li><a href="#4-the-nanolab-gpt-and-its-trainer">4. The nanolab GPT and its Trainer</a></li>
 <li><a href="#5-qwen35-training-tapestepprovider-and-lora">5. Qwen3.5 training: TapeStepProvider and LoRA</a></li>
 <li><a href="#6-inference">6. Inference</a></li>

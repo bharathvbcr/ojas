@@ -6,6 +6,36 @@
 //!    mutating any parameter, preventing shared-ownership refusal.
 //! 3. Applies an all-or-nothing finite check across all gradients before any
 //!    parameter or moment tensor is mutated.
+//!
+//! # Example
+//!
+//! ```
+//! use ojas_autograd::Tape;
+//! use ojas_core::{AdamWConfig, Budget, Tensor};
+//! use ojas_cpu::CpuBackend;
+//! use ojas_nn::{AdamW, Linear, Module, Optimizer, ParamStore};
+//!
+//! let budget = Budget::new(8 * 1024 * 1024);
+//! let backend = CpuBackend::new(budget.clone());
+//! let mut store = ParamStore::new();
+//! let layer = Linear::new("fc", 3, 2, true, 1, &budget, &mut store)?;
+//! let mut opt = AdamW::new(
+//!     &backend,
+//!     store.trainable(),
+//!     AdamWConfig::nanolab(1e-2, 0.0),
+//!     &budget,
+//! )?;
+//!
+//! let mut tape = Tape::new(backend.clone());
+//! let x = tape.frozen_leaf(Tensor::randn_seeded(&[2, 3], 10, 0, &budget)?)?;
+//! let y = tape.frozen_leaf(Tensor::randn_seeded(&[2, 2], 11, 0, &budget)?)?;
+//! let pred = layer.forward(&mut tape, x)?;
+//! let loss = tape.mse_loss(pred, y)?;
+//! tape.backward(loss)?;
+//!
+//! opt.step(&mut tape)?;
+//! # Ok::<(), ojas_core::OjasError>(())
+//! ```
 
 use std::path::Path;
 
@@ -26,7 +56,7 @@ pub const GRAD_ABS_LIMIT: f32 = 1.844_674_3e19;
 /// call [`Tape::clear`] so all tape clones of parameters are released.
 ///
 /// If a parameter was bound multiple times during the forward pass (e.g. tied
-/// weights), its gradients are summed via [`Backend::accumulate_grad`].
+/// weights), its gradients are summed via [`ojas_core::BackendFloat::accumulate_grad`].
 pub fn extract_grads_and_clear<B: Backend>(
     tape: &mut Tape<B>,
     params: &[Parameter],

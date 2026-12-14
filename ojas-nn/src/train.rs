@@ -1,6 +1,22 @@
 //! Lightweight generic training helper for arbitrary tensor batches with
 //! gradient accumulation, gradient clipping, LR schedules, and safetensors
 //! checkpoint export.
+//!
+//! # Example
+//!
+//! ```
+//! use ojas_nn::LrSchedule;
+//!
+//! let sched = LrSchedule::LinearWarmupCosine {
+//!     base_lr: 1e-2,
+//!     min_lr: 1e-4,
+//!     warmup_steps: 4,
+//!     total_steps: 20,
+//! };
+//! assert!(sched.lr_at(0) < sched.lr_at(3));
+//! assert!((sched.lr_at(3) - 1e-2).abs() < 1e-6);
+//! assert!((sched.lr_at(20) - 1e-4).abs() < 1e-6);
+//! ```
 
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
