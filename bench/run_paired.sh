@@ -15,6 +15,15 @@
 #                 "ojas-metal ojas-wgpu torch-mps"; also ojas-cpu and
 #                 ojas-cpu-host, which run only the decode rows). Even
 #                 rounds run them in reverse.
+#   BENCH_STRICT  1 (default, publishable strict mode: aborts if preflight GPU
+#                 utilization exceeds BENCH_MAX_GPU_UTIL and passes -strict to
+#                 benchreport aggregate) or 0 (non-strict diagnostic mode:
+#                 allows busy hosts without marking output as quotable).
+#   BENCH_MAX_GPU_UTIL       max allowed ioreg "Device Utilization %" during
+#                            preflight in strict mode, 0-100 (default 10).
+#   BENCH_PREFLIGHT_SAMPLES  number of preflight GPU utilization samples, 1-99
+#                            (default 3).
+#   BENCH_PREFLIGHT_INTERVAL seconds between preflight samples, 0-60 (default 1).
 #
 # The metal and wgpu lanes run their kernel rows, then the decode rows
 # (ojas-infer's decode_vs_torch), into the same lane file.
@@ -34,6 +43,26 @@ REPO=$(dirname "$(dirname "$(realpath "$0")")")
 ROUNDS=${1-5}
 if ! [[ $ROUNDS =~ ^[1-9][0-9]{0,2}$ ]]; then
     echo "run_paired: rounds must be an integer 1-999 without a leading zero, got '$ROUNDS'" >&2
+    exit 64
+fi
+STRICT=${BENCH_STRICT:-1}
+if ! [[ $STRICT =~ ^[01]$ ]]; then
+    echo "run_paired: BENCH_STRICT must be 0 or 1, got '$STRICT'" >&2
+    exit 64
+fi
+MAX_GPU_UTIL=${BENCH_MAX_GPU_UTIL:-10}
+if ! [[ $MAX_GPU_UTIL =~ ^(0|[1-9][0-9]?|100)$ ]]; then
+    echo "run_paired: BENCH_MAX_GPU_UTIL must be an integer 0-100, got '$MAX_GPU_UTIL'" >&2
+    exit 64
+fi
+PREFLIGHT_SAMPLES=${BENCH_PREFLIGHT_SAMPLES:-3}
+if ! [[ $PREFLIGHT_SAMPLES =~ ^[1-9][0-9]?$ ]]; then
+    echo "run_paired: BENCH_PREFLIGHT_SAMPLES must be an integer 1-99, got '$PREFLIGHT_SAMPLES'" >&2
+    exit 64
+fi
+PREFLIGHT_INTERVAL=${BENCH_PREFLIGHT_INTERVAL:-1}
+if ! [[ $PREFLIGHT_INTERVAL =~ ^(0|[1-9][0-9]?)$ ]] || [ "$PREFLIGHT_INTERVAL" -gt 60 ]; then
+    echo "run_paired: BENCH_PREFLIGHT_INTERVAL must be an integer 0-60, got '$PREFLIGHT_INTERVAL'" >&2
     exit 64
 fi
 STAMP=$(date +%Y%m%d-%H%M%S)
@@ -63,6 +92,41 @@ if [ -d "$OUT" ]; then
 fi
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+sample_gpu_util() {
+    ioreg -r -d 1 -w 0 -c IOAccelerator 2>/dev/null \
+        | grep -Eo '"Device Utilization %"=[0-9]+' \
+        | head -1 \
+        | grep -Eo '[0-9]+$' || true
+}
+
+# 0. Quiet-host preflight check before creating OUT_DIR or building.
+preflight_quiet_host() {
+    local i util
+    for i in $(seq 1 "$PREFLIGHT_SAMPLES"); do
+        util=$(sample_gpu_util)
+        if [ -z "$util" ]; then
+            break
+        fi
+        if [ "$util" -gt "$MAX_GPU_UTIL" ]; then
+            if [ "$STRICT" -eq 1 ]; then
+                echo "run_paired: GPU utilization ${util}% exceeds idle ceiling ${MAX_GPU_UTIL}% (sample ${i}/${PREFLIGHT_SAMPLES}); aborting publishable run (set BENCH_STRICT=0 for a non-strict diagnostic run)" >&2
+                exit 1
+            else
+                echo "run_paired: warning: GPU utilization ${util}% exceeds ${MAX_GPU_UTIL}% (BENCH_STRICT=0 diagnostic run; output is not quotable)" >&2
+                break
+            fi
+        fi
+        if [ "$i" -lt "$PREFLIGHT_SAMPLES" ] && [ "$PREFLIGHT_INTERVAL" -gt 0 ]; then
+            sleep "$PREFLIGHT_INTERVAL"
+        fi
+    done
+    if [ "$STRICT" -eq 0 ]; then
+        echo "run_paired: running in non-strict diagnostic mode (BENCH_STRICT=0; output is not quotable)" >&2
+    fi
+}
+preflight_quiet_host
+
 mkdir -p -- "$OUT"
 echo "output: $OUT" >&2
 
@@ -88,6 +152,11 @@ LANES=${BENCH_LANES:-ojas-metal ojas-wgpu torch-mps}
     echo "wgpu_bin: $(stat -f '%Sm %z' "$EX/wgpu_vs_torch")"
     echo "decode_bin: $(stat -f '%Sm %z' "$EX/decode_vs_torch")"
     echo "rounds: $ROUNDS  iters: ${BENCH_ITERS:-20}  warmup: ${BENCH_WARMUP:-5}  rows: ${BENCH_ROWS:-all}  lanes: $LANES"
+    if [ "$STRICT" -eq 1 ]; then
+        echo "strict: 1  max_gpu_util: ${MAX_GPU_UTIL}%"
+    else
+        echo "strict: 0 (diagnostic - not quotable)  max_gpu_util: ${MAX_GPU_UTIL}%"
+    fi
 } > "$OUT/env.txt"
 "$PY" "$REPO/bench/torch_rows.py" env --out "$OUT/env_torch.json" >&2
 
@@ -97,7 +166,7 @@ LANES=${BENCH_LANES:-ojas-metal ojas-wgpu torch-mps}
 snapshot() { # round lane when
     local up util
     up=$(uptime | sed 's/.*load averages*: //')
-    util=$(ioreg -r -d 1 -w 0 -c IOAccelerator | rg -o '"Device Utilization %"=[0-9]+' | head -1 | rg -o '[0-9]+$' || true)
+    util=$(sample_gpu_util)
     printf '{"round":%s,"lane":"%s","when":"%s","time":"%s","load":"%s","gpu_util_pct":%s}\n' \
         "$1" "$2" "$3" "$(date +%H:%M:%S)" "$up" "${util:-null}" >> "$OUT/load.jsonl"
 }
@@ -139,9 +208,15 @@ for r in $(seq 1 "$ROUNDS"); do
 done
 
 # 5. Per-round ratios, spread flags, ranking. The summary is always written;
-# the run fails when any row is missing, crashed or not ok in some round.
+# the run fails when any row is missing, crashed or not ok in some round
+# (and in strict mode, also when any row exceeds 10% spread, fails parity,
+# or lacks round*/<lane>.jsonl records).
 status=0
-go run "$REPO/scripts/benchreport/main.go" aggregate "$OUT" > "$OUT/summary.md" || status=$?
+if [ "$STRICT" -eq 1 ]; then
+    go run "$REPO/scripts/benchreport/main.go" aggregate -strict "$OUT" > "$OUT/summary.md" || status=$?
+else
+    go run "$REPO/scripts/benchreport/main.go" aggregate "$OUT" > "$OUT/summary.md" || status=$?
+fi
 echo "summary: $OUT/summary.md" >&2
 if [ "$crashes" -gt 0 ]; then
     echo "run_paired: $crashes lane run(s) crashed (see crash rows in round*/<lane>.jsonl)" >&2

@@ -25,6 +25,7 @@
 //! Off macOS the crate is empty: tessl builds only there.
 
 #![cfg(target_os = "macos")]
+#![deny(missing_docs)]
 
 pub mod config;
 pub mod error;

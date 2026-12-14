@@ -4,6 +4,7 @@ use crate::dtype::DType;
 use crate::hal::{HostLease, MappedBuffer};
 use crate::lend::HostSlice;
 use crate::limits::shape_product;
+use crate::rng::{stafford_mix13, STAFFORD_MIX_1, WEYL_INCREMENT};
 use crate::OjasError;
 use std::any::Any;
 use std::fmt;
@@ -152,6 +153,88 @@ impl fmt::Debug for Tensor {
     }
 }
 
+/// Maximum number of host elements printed in full by [`fmt::Display`].
+/// Larger tensors print the first half, `...`, and the last half so formatting
+/// is always O(1).
+const DISPLAY_MAX_ELEMS: usize = 16;
+const DISPLAY_EDGE_ELEMS: usize = 8;
+
+fn fmt_bounded_slice<T: Copy>(
+    f: &mut fmt::Formatter<'_>,
+    slice: &[T],
+    mut fmt_one: impl FnMut(&mut fmt::Formatter<'_>, T) -> fmt::Result,
+) -> fmt::Result {
+    f.write_str("[")?;
+    if slice.len() <= DISPLAY_MAX_ELEMS {
+        for (i, &val) in slice.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            fmt_one(f, val)?;
+        }
+    } else {
+        for (i, &val) in slice[..DISPLAY_EDGE_ELEMS].iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            fmt_one(f, val)?;
+        }
+        f.write_str(", ..., ")?;
+        for (i, &val) in slice[slice.len() - DISPLAY_EDGE_ELEMS..].iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            fmt_one(f, val)?;
+        }
+    }
+    f.write_str("]")
+}
+
+/// Bounded `Display`: prints dtype, shape, and up to `DISPLAY_MAX_ELEMS`
+/// host elements (first 8, `...`, last 8 for larger host tensors). Never calls
+/// [`DeviceBuffer::read_bytes`] or triggers device/mapped readbacks.
+impl fmt::Display for Tensor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.storage.payload {
+            Payload::Device(buf) => write!(
+                f,
+                "Tensor(dtype={:?}, shape={:?}, device={:?})",
+                self.dtype,
+                self.shape,
+                buf.backend()
+            ),
+            Payload::Mapped(buf) => write!(
+                f,
+                "Tensor(dtype={:?}, shape={:?}, mapped={:?})",
+                self.dtype,
+                self.shape,
+                buf.backend()
+            ),
+            Payload::Host(_) => match self.host_slice() {
+                Ok(slice) => {
+                    write!(f, "Tensor(dtype={:?}, shape={:?}, ", self.dtype, self.shape)?;
+                    match slice {
+                        HostSlice::F32(s) => fmt_bounded_slice(f, s, |f, v| write!(f, "{v}"))?,
+                        HostSlice::U32(s) => fmt_bounded_slice(f, s, |f, v| write!(f, "{v}"))?,
+                        HostSlice::Bf16(s) => fmt_bounded_slice(f, s, |f, bits| {
+                            write!(f, "{}", crate::bf16_to_f32(bits))
+                        })?,
+                        HostSlice::F16(s) => {
+                            fmt_bounded_slice(f, s, |f, bits| write!(f, "0x{bits:04x}"))?
+                        }
+                    }
+                    f.write_str(")")
+                }
+                Err(_) => write!(
+                    f,
+                    "Tensor(dtype={:?}, shape={:?}, strides={:?}, host)",
+                    self.dtype, self.shape, self.strides
+                ),
+            },
+        }
+    }
+}
+
 /// `payload` is declared before `_reservation`. Fields drop in order, so the
 /// memory is freed and then the charge comes off the budget.
 #[derive(Debug)]
@@ -201,27 +284,19 @@ pub fn stream_key(name: &str) -> u64 {
     })
 }
 
-/// Pure SplitMix64 mixing function (Steele, Lea, Flood 2014).
-#[inline]
-fn splitmix64_mix(mut z: u64) -> u64 {
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
-}
-
 /// Derive a base state from an explicit `(seed, stream)` pair.
 #[inline]
 pub fn mix_seed_stream(seed: u64, stream: u64) -> u64 {
-    let s0 = splitmix64_mix(seed.wrapping_add(0x9e37_79b9_7f4a_7c15));
-    let s1 = splitmix64_mix(stream.wrapping_add(0xbf58_476d_1ce4_e5b9));
+    let s0 = stafford_mix13(seed.wrapping_add(WEYL_INCREMENT));
+    let s1 = stafford_mix13(stream.wrapping_add(STAFFORD_MIX_1));
     s0 ^ s1.rotate_left(31)
 }
 
 /// Counter-based SplitMix64 output at element `counter` for a `base` key.
 #[inline]
 pub fn splitmix64_counter(base: u64, counter: u64) -> u64 {
-    let state = base.wrapping_add(counter.wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-    splitmix64_mix(state)
+    let state = base.wrapping_add(counter.wrapping_add(1).wrapping_mul(WEYL_INCREMENT));
+    stafford_mix13(state)
 }
 
 /// No NaN or infinity in `data`, scanned serially in blocks of 1024 values.
@@ -809,6 +884,50 @@ impl Tensor {
         try_copy(self.u32_window("Tensor::to_u32_vec")?)
     }
 
+    /// Extract the single `f32` value of a 1-element host `F32` tensor (e.g.
+    /// shape `[]`, `[1]`, or `[1, 1]`).
+    ///
+    /// Refuses device or mapped tensors with [`OjasError::Placement`], non-`F32`
+    /// tensors with [`OjasError::Dtype`], and tensors whose element count is not
+    /// 1 with [`OjasError::Shape`].
+    pub fn item_f32(&self) -> Result<f32, OjasError> {
+        const OP: &str = "Tensor::item_f32";
+        let slice = self.f32_window(OP)?;
+        if slice.len() != 1 {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: format!(
+                    "expected 1 element, got {} (shape {:?})",
+                    slice.len(),
+                    self.shape
+                ),
+            });
+        }
+        Ok(slice[0])
+    }
+
+    /// Extract the single `u32` value of a 1-element host `U32` tensor (e.g.
+    /// shape `[]`, `[1]`, or `[1, 1]`).
+    ///
+    /// Refuses device or mapped tensors with [`OjasError::Placement`], non-`U32`
+    /// tensors with [`OjasError::Dtype`], and tensors whose element count is not
+    /// 1 with [`OjasError::Shape`].
+    pub fn item_u32(&self) -> Result<u32, OjasError> {
+        const OP: &str = "Tensor::item_u32";
+        let slice = self.u32_window(OP)?;
+        if slice.len() != 1 {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: format!(
+                    "expected 1 element, got {} (shape {:?})",
+                    slice.len(),
+                    self.shape
+                ),
+            });
+        }
+        Ok(slice[0])
+    }
+
     /// The contiguous host window, borrowed read-only, tagged with its
     /// dtype: what a [`crate::HostFold`] is lent. Any dtype. Refusals, in
     /// order: placement (a device or mapped tensor), layout (a strided
@@ -1101,6 +1220,7 @@ impl Tensor {
         }
     }
 
+    /// Executes or returns dtype.
     pub fn dtype(&self) -> DType {
         self.dtype
     }
@@ -1134,14 +1254,17 @@ impl Tensor {
         self.dtype == DType::F32 && self.compute_tag() == COMPUTE_BF16
     }
 
+    /// Executes or returns shape.
     pub fn shape(&self) -> &[usize] {
         &self.shape
     }
 
+    /// Executes or returns strides.
     pub fn strides(&self) -> &[usize] {
         &self.strides
     }
 
+    /// Executes or returns byte offset.
     pub fn byte_offset(&self) -> usize {
         self.byte_offset
     }
@@ -1716,10 +1839,12 @@ impl Tensor {
         Ok(host)
     }
 
+    /// Executes or returns num elements.
     pub fn num_elements(&self) -> Result<usize, OjasError> {
         num_elements(&self.shape)
     }
 
+    /// Executes or returns is contiguous.
     pub fn is_contiguous(&self) -> Result<bool, OjasError> {
         let expect = contiguous_strides(&self.shape)?;
         Ok(self.strides.as_ref() == expect.as_slice())
@@ -3878,5 +4003,106 @@ mod tests {
             Tensor::randn_seeded(&[16], 1, 0, &tiny),
             Err(OjasError::CapacityExceeded { .. })
         ));
+    }
+
+    #[test]
+    fn item_f32_and_item_u32_host_and_device_contracts() {
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Debug)]
+        struct NoReadBuf {
+            reads: Arc<AtomicUsize>,
+        }
+        impl DeviceBuffer for NoReadBuf {
+            fn backend(&self) -> BackendId {
+                BackendId::Metal
+            }
+            fn byte_len(&self) -> usize {
+                4
+            }
+            fn read_bytes(&self, _offset: usize, _len: usize) -> Result<Vec<u8>, OjasError> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                panic!("read_bytes must never be called by item or Display/Debug");
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        let budget = Budget::new(1 << 20);
+        let s_f32 = Tensor::from_f32(&[3.25], &[1], &budget).unwrap();
+        assert_eq!(s_f32.item_f32().unwrap(), 3.25);
+        assert!(matches!(s_f32.item_u32(), Err(OjasError::Dtype { .. })));
+
+        let rank0 = Tensor::from_f32(&[-1.5], &[], &budget).unwrap();
+        assert_eq!(rank0.item_f32().unwrap(), -1.5);
+
+        let multi = Tensor::from_f32(&[1.0, 2.0], &[2], &budget).unwrap();
+        assert!(matches!(multi.item_f32(), Err(OjasError::Shape { .. })));
+
+        let s_u32 = Tensor::from_u32(&[42], &[1, 1], &budget).unwrap();
+        assert_eq!(s_u32.item_u32().unwrap(), 42);
+        assert!(matches!(s_u32.item_f32(), Err(OjasError::Dtype { .. })));
+
+        let multi_u32 = Tensor::from_u32(&[1, 2], &[2], &budget).unwrap();
+        assert!(matches!(multi_u32.item_u32(), Err(OjasError::Shape { .. })));
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let dev = Tensor::from_device(
+            Arc::new(NoReadBuf {
+                reads: reads.clone(),
+            }),
+            &[1],
+            DType::F32,
+            &budget,
+        )
+        .unwrap();
+        assert!(matches!(dev.item_f32(), Err(OjasError::Placement { .. })));
+        let dev_u32 = Tensor::from_device(
+            Arc::new(NoReadBuf {
+                reads: reads.clone(),
+            }),
+            &[1],
+            DType::U32,
+            &budget,
+        )
+        .unwrap();
+        assert!(matches!(
+            dev_u32.item_u32(),
+            Err(OjasError::Placement { .. })
+        ));
+
+        // Display and Debug on device tensors must never read back.
+        let dev_disp = format!("{dev}");
+        assert!(dev_disp.contains("device=Metal"), "{dev_disp}");
+        let dev_dbg = format!("{dev:?}");
+        assert!(dev_dbg.contains("device(Metal)"), "{dev_dbg}");
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        assert_eq!(budget.device_readbacks(), (0, 0));
+    }
+
+    #[test]
+    fn display_formats_small_and_large_host_tensors_bounded() {
+        let budget = Budget::new(1 << 20);
+        let small = Tensor::from_f32(&[1.0, 2.5, -3.0], &[3], &budget).unwrap();
+        let s = format!("{small}");
+        assert_eq!(s, "Tensor(dtype=F32, shape=[3], [1, 2.5, -3])");
+
+        let small_u32 = Tensor::from_u32(&[7, 8], &[2], &budget).unwrap();
+        assert_eq!(
+            format!("{small_u32}"),
+            "Tensor(dtype=U32, shape=[2], [7, 8])"
+        );
+
+        let big_data: Vec<f32> = (0..100).map(|i| i as f32).collect();
+        let big = Tensor::from_f32(&big_data, &[10, 10], &budget).unwrap();
+        let bs = format!("{big}");
+        assert!(bs.contains("..."), "{bs}");
+        assert!(bs.contains("shape=[10, 10]"), "{bs}");
+        assert!(
+            bs.contains("0, 1, 2, 3, 4, 5, 6, 7, ..., 92, 93, 94, 95, 96, 97, 98, 99"),
+            "{bs}"
+        );
+        assert!(bs.len() < 200, "Display output was not bounded: {bs}");
     }
 }

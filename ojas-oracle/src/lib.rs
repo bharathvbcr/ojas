@@ -32,6 +32,7 @@
 //! when exact; a count or shape entry must be an exact integer literal.
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 pub mod bf16_operands;
 pub mod encoder_golden;
@@ -52,12 +53,19 @@ const FIXTURE: &str = include_str!("../fixtures/rms_norm_f64.json");
 /// Hand-written RMSNorm fp64 row.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RmsNormFixture {
+    /// Eps (`eps`).
     pub eps: f64,
+    /// Input (`input`).
     pub input: Vec<f64>,
+    /// Input shape (`input_shape`).
     pub input_shape: Vec<usize>,
+    /// Weight (`weight`).
     pub weight: Vec<f64>,
+    /// Weight shape (`weight_shape`).
     pub weight_shape: Vec<usize>,
+    /// Expected (`expected`).
     pub expected: Vec<f64>,
+    /// Expected shape (`expected_shape`).
     pub expected_shape: Vec<usize>,
 }
 

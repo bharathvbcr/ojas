@@ -166,7 +166,7 @@ flowchart LR
     subgraph Backends["Hardware Compute Backends"]
         direction TB
         b1["ojas-cpu CpuBackend (Exact, or Fast with Accelerate)"]
-        b2["ojas-metal MetalBackend (118 of 120 Backend methods on 2026-11-30, device-resident, Fast f32 + opt-in bf16 accumulation)"]
+        b2["ojas-metal MetalBackend (120 of 149 Backend methods, device-resident, Fast f32 + opt-in bf16 accumulation)"]
         b3["ojas-wgpu WgpuBackend (device-resident WGSL, Fast)"]
     end
 

@@ -24,6 +24,7 @@ import (
 	"flag"
 	"fmt"
 	"html"
+	"math"
 	"net/url"
 	"os"
 	"os/exec"
@@ -31,15 +32,18 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 )
 
 const (
-	siteURL = "https://ojas.vbcr.dev"
-	ghBlob  = "https://github.com/bharathvbcr/ojas/blob/main/"
-	ghTree  = "https://github.com/bharathvbcr/ojas/tree/main/"
-	ghRaw   = "https://raw.githubusercontent.com/bharathvbcr/ojas/main/"
-	outDir  = "site/reference"
+	siteURL             = "https://ojas.vbcr.dev"
+	ghBlob              = "https://github.com/bharathvbcr/ojas/blob/main/"
+	ghTree              = "https://github.com/bharathvbcr/ojas/tree/main/"
+	ghRaw               = "https://raw.githubusercontent.com/bharathvbcr/ojas/main/"
+	outDir              = "site/reference"
+	siteCSSPath         = "site/assets/ojas.css"
+	minSkipLinkContrast = 4.5
 )
 
 type category struct {
@@ -96,6 +100,9 @@ func main() {
 func run(check bool) error {
 	if _, err := os.Stat("Cargo.toml"); err != nil {
 		return fmt.Errorf("run from the repository root: %w", err)
+	}
+	if err := checkSiteCSSContrastFile(siteCSSPath); err != nil {
+		return err
 	}
 	tracked, err := loadTracked()
 	if err != nil {
@@ -174,7 +181,29 @@ func run(check bool) error {
 		sources[p] = gen
 		files[p] = []byte(gen)
 	}
-	unresolved, ragged, unlabeledDiagrams := 0, 0, 0
+	if err := checkCrateDocs(tracked, members, sources["README.md"]); err != nil {
+		return err
+	}
+	for _, p := range snippetFiles {
+		text, ok := sources[p]
+		if !ok {
+			raw, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			text = string(raw)
+		}
+		gen, n, err := applySnippets(text, snippetSources, strings.HasSuffix(p, ".html"))
+		if err != nil {
+			return fmt.Errorf("%s: %w", p, err)
+		}
+		if n == 0 {
+			return fmt.Errorf("%s has no snippet markers; wrap compiled examples in snippet markers", p)
+		}
+		sources[p] = gen
+		files[p] = []byte(gen)
+	}
+	unresolved, ragged, unlabeledDiagrams, extraH1s := 0, 0, 0, 0
 	for _, d := range docs {
 		text, ok := sources[d.Src]
 		if !ok {
@@ -197,6 +226,7 @@ func run(check bool) error {
 		unresolved += r.unresolved
 		ragged += r.ragged
 		unlabeledDiagrams += r.unlabeledDiagrams
+		extraH1s += r.extraH1s
 	}
 	if ragged > 0 {
 		return fmt.Errorf("%d table rows have a different number of cells than their header; escape a | inside a cell as \\| or write it another way", ragged)
@@ -206,6 +236,9 @@ func run(check bool) error {
 	}
 	if unlabeledDiagrams > 0 {
 		return fmt.Errorf("%d mermaid diagrams are missing accTitle or accDescr directives; add both to every mermaid block", unlabeledDiagrams)
+	}
+	if extraH1s > 0 {
+		return fmt.Errorf("%d extra H1 headings found in markdown; use a single # title per document and ## for sections", extraH1s)
 	}
 	for i, d := range docs {
 		var prev, next *doc
@@ -220,6 +253,10 @@ func run(check bool) error {
 	files[outDir+"/index.html"] = []byte(indexHTML(docs))
 	files["site/assets/reference-index.json"] = searchJSON(docs)
 	files["site/sitemap.xml"] = []byte(sitemap(docs))
+
+	if err := checkGeneratedA11y(files); err != nil {
+		return err
+	}
 
 	if check {
 		return verify(files)
@@ -565,6 +602,9 @@ type renderer struct {
 	// accDescr directives.
 	diagrams          int
 	unlabeledDiagrams int
+	// extraH1s counts level-1 headings after the document title so every
+	// generated reference page emits a single <h1> outline.
+	extraH1s int
 }
 
 var (
@@ -679,8 +719,19 @@ func (r *renderer) blocks(lines []string) string {
 			id := r.slug(m[2])
 			if lvl == 1 && r.title == "" {
 				r.title = stripInline(m[2])
-			} else if lvl == 2 || lvl == 3 {
-				r.heads = append(r.heads, head{lvl, id, stripInline(m[2])})
+			} else {
+				if lvl == 1 {
+					src := ""
+					if r.doc != nil {
+						src = r.doc.Src
+					}
+					fmt.Fprintf(os.Stderr, "sitegen: %s has extra H1 heading %q; use ## for sections\n", src, stripInline(m[2]))
+					r.extraH1s++
+					lvl = 2
+				}
+				if lvl == 2 || lvl == 3 {
+					r.heads = append(r.heads, head{lvl, id, stripInline(m[2])})
+				}
 			}
 			fmt.Fprintf(&out, "<h%d id=\"%s\">%s <a class=\"anchor\" href=\"#%s\" aria-label=\"Link to this section\">#</a></h%d>\n",
 				lvl, id, r.inline(m[2]), id, lvl)
@@ -874,7 +925,16 @@ func (r *renderer) table(rows []string) string {
 	var b strings.Builder
 	b.WriteString("<div class=\"table-wrap\"><table>\n<thead><tr>")
 	for i, h := range head {
-		b.WriteString(cell("th", i, h))
+		inner := r.inline(h)
+		tag := "th"
+		if strings.TrimSpace(h) == "" || strings.TrimSpace(inner) == "" {
+			tag = "td"
+		}
+		a := ""
+		if i < len(al) && al[i] != "" {
+			a = ` style="text-align:` + al[i] + `"`
+		}
+		fmt.Fprintf(&b, "<%s%s>%s</%s>", tag, a, inner, tag)
 	}
 	b.WriteString("</tr></thead>\n<tbody>\n")
 	for _, row := range rows[2:] {
@@ -1815,6 +1875,11 @@ func (c *capabilitiesData) value(key string) (string, error) {
 		return strings.Join(metal.TraitDefaults, ", "), nil
 	case "backend.metal.defaults_code_list":
 		return formatCodeList(metal.TraitDefaults), nil
+	case "backend.metal.relu_backward_status":
+		if containsString(metal.RefusingDefaults, "relu_backward") {
+			return "ReLU runs forward on CPU and Metal and backward on CPU only (Metal refuses)", nil
+		}
+		return "ReLU runs forward and backward on CPU and Metal", nil
 	case "backend.wgpu.implemented":
 		return fmt.Sprint(wgpu.Implemented), nil
 	case "backend.wgpu.defaults":
@@ -1945,6 +2010,156 @@ func applyCapsWith(text string, c *capabilitiesData, esc func(string) string) (s
 	return out, n, firstErr
 }
 
+func containsString(items []string, target string) bool {
+	for _, item := range items {
+		if item == target {
+			return true
+		}
+	}
+	return false
+}
+
+// ---------------------------------------------------------------- crate docs
+
+// internalWorkspaceCrates are workspace members that are internal tooling or
+// test harnesses and are not required to carry a public README or root catalog
+// row.
+var internalWorkspaceCrates = map[string]bool{
+	"ojas-test-support": true,
+	"xtask":             true,
+}
+
+// checkCrateDocs verifies that every non-internal workspace member in
+// Cargo.toml carries a tracked README.md and appears in README.md's crate
+// catalog.
+func checkCrateDocs(tracked trackedSet, members []string, readmeText string) error {
+	var missingReadme, missingCatalog []string
+	for _, dir := range members {
+		if internalWorkspaceCrates[dir] {
+			continue
+		}
+		p := dir + "/README.md"
+		if _, ok := tracked[p]; !ok {
+			missingReadme = append(missingReadme, p)
+		}
+		linkA := "[`" + dir + "`](" + dir + ")"
+		linkB := "[`" + dir + "`](" + dir + "/)"
+		if !strings.Contains(readmeText, linkA) && !strings.Contains(readmeText, linkB) {
+			missingCatalog = append(missingCatalog, dir)
+		}
+	}
+	var errs []string
+	if len(missingReadme) > 0 {
+		sort.Strings(missingReadme)
+		errs = append(errs, fmt.Sprintf("missing tracked crate README.md (%s)", strings.Join(missingReadme, ", ")))
+	}
+	if len(missingCatalog) > 0 {
+		sort.Strings(missingCatalog)
+		errs = append(errs, fmt.Sprintf("workspace crates missing from README.md catalog (%s)", strings.Join(missingCatalog, ", ")))
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("crate documentation coverage failed: %s", strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------- snippets
+
+// snippetSources maps snippet marker keys to compiled Rust example files.
+var snippetSources = map[string]string{
+	"landing_rust":      "ojas-autograd/examples/landing_quickstart.rs",
+	"handbook_autograd": "ojas-autograd/examples/handbook_autograd.rs",
+}
+
+// snippetFiles are the sources that carry compiled snippet markers.
+var snippetFiles = []string{
+	"site/index.html",
+	"docs/handbook/using-ojas.md",
+}
+
+var (
+	mdSnippetRe      = regexp.MustCompile(`(?s)<!--snippet:([A-Za-z0-9._-]+)-->(.*?)<!--/snippet-->`)
+	mdSnippetTokenRe = regexp.MustCompile(`(?s)<!--\s*/?\s*snippet\b.*?-->`)
+	mdSnippetOpenRe  = regexp.MustCompile(`^<!--snippet:([A-Za-z0-9._-]+)-->$`)
+	mdSnippetCloseTk = "<!--/snippet-->"
+
+	jsSnippetRe      = regexp.MustCompile(`(?s)/\*snippet:([A-Za-z0-9._-]+)\*/(.*?)/\*/snippet\*/`)
+	jsSnippetTokenRe = regexp.MustCompile(`(?s)/\*\s*/?\s*snippet\b.*?\*/`)
+	jsSnippetOpenRe  = regexp.MustCompile(`^/\*snippet:([A-Za-z0-9._-]+)\*/$`)
+	jsSnippetCloseTk = "/*/snippet*/"
+)
+
+func validateSnippetSpans(text string, isHTML bool) error {
+	tokenRe, openRe, closeTk, hint := mdSnippetTokenRe, mdSnippetOpenRe, mdSnippetCloseTk, "<!--snippet:KEY--> ... <!--/snippet-->"
+	if isHTML {
+		tokenRe, openRe, closeTk, hint = jsSnippetTokenRe, jsSnippetOpenRe, jsSnippetCloseTk, "/*snippet:KEY*/ ... /*/snippet*/"
+	}
+	open := ""
+	for _, tok := range tokenRe.FindAllString(text, -1) {
+		switch {
+		case openRe.MatchString(tok):
+			if open != "" {
+				return fmt.Errorf("snippet span %q is opened inside the unclosed span %q", tok, open)
+			}
+			open = tok
+		case tok == closeTk:
+			if open == "" {
+				return fmt.Errorf("stray %s with no open marker", closeTk)
+			}
+			open = ""
+		default:
+			return fmt.Errorf("malformed snippet marker %q: write %s", tok, hint)
+		}
+	}
+	if open != "" {
+		return fmt.Errorf("snippet span %q is never closed", open)
+	}
+	return nil
+}
+
+func jsTemplateLiteral(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, "`", "\\`")
+	s = strings.ReplaceAll(s, "${", `\${`)
+	return "`" + s + "`"
+}
+
+func applySnippets(text string, sources map[string]string, isHTML bool) (string, int, error) {
+	if err := validateSnippetSpans(text, isHTML); err != nil {
+		return "", 0, err
+	}
+	re := mdSnippetRe
+	if isHTML {
+		re = jsSnippetRe
+	}
+	n := 0
+	var firstErr error
+	out := re.ReplaceAllStringFunc(text, func(m string) string {
+		key := re.FindStringSubmatch(m)[1]
+		srcPath, ok := sources[key]
+		if !ok {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("unknown snippet key %q", key)
+			}
+			return m
+		}
+		raw, err := os.ReadFile(srcPath)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("snippet %q (%s): %w", key, srcPath, err)
+			}
+			return m
+		}
+		code := strings.TrimRight(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+		n++
+		if isHTML {
+			return "/*snippet:" + key + "*/" + jsTemplateLiteral(code) + "/*/snippet*/"
+		}
+		return "<!--snippet:" + key + "-->\n```rust\n" + code + "\n```\n<!--/snippet-->"
+	})
+	return out, n, firstErr
+}
+
 // ---------------------------------------------------------------- pages
 
 func catTitle(key string) string {
@@ -2041,7 +2256,7 @@ func topBar() string {
   <header class="sticky top-0 z-50 glass-nav">
     <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 min-h-16 py-2 sm:py-0 flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
       <a href="../" class="flex items-center gap-3 shrink-0">
-        <img src="../assets/ojas-tile-512.png" alt="ojas" class="w-9 h-9" width="36" height="36">
+        <img src="../assets/ojas-tile-512.png" alt="" class="w-9 h-9" width="36" height="36">
         <span class="text-xl font-extrabold tracking-wider font-mono text-gradient-red">ojas</span>
       </a>
       <nav class="hidden sm:flex flex-wrap items-center gap-1 text-sm min-w-0" aria-label="Site">
@@ -2056,7 +2271,7 @@ func topBar() string {
         <svg id="menuIconClose" class="w-5 h-5 hidden" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
       </button>
     </div>
-    <nav id="mobileNav" class="sm:hidden hidden border-t border-white/10" aria-label="Site">
+    <nav id="mobileNav" class="sm:hidden hidden border-t border-white/10" aria-label="Mobile site">
       <div class="max-w-7xl mx-auto px-4 py-3 grid grid-cols-2 gap-1">
         <a href="../#labs" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Labs</a>
         <a href="../#benchmarks" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Benchmarks</a>
@@ -2075,6 +2290,7 @@ const footer = `  <footer class="border-t border-white/10 bg-black py-8 mt-16 te
       <span>Pages are rendered from the repository's markdown; <a class="underline hover:text-white" href="https://github.com/bharathvbcr/ojas/tree/main/docs" rel="noopener">the markdown is the source</a>.</span>
     </div>
   </footer>
+  <script src="../assets/overflow-a11y.js"></script>
   <script src="../assets/reference.js"></script>
 </body>
 </html>
@@ -2126,7 +2342,7 @@ func pageHTML(d *doc, docs []*doc, prev, next *doc) string {
 	b.WriteString(sidebar(docs, d.Slug))
 	b.WriteString("</details></aside>\n")
 	b.WriteString("    <main id=\"main\" class=\"min-w-0\">\n")
-	fmt.Fprintf(&b, "      <p class=\"ref-crumb\"><a href=\"./\">Reference</a> / %s</p>\n", html.EscapeString(catTitle(d.Cat)))
+	fmt.Fprintf(&b, "      <nav class=\"ref-crumb\" aria-label=\"Breadcrumb\"><a href=\"./\">Reference</a> <span aria-hidden=\"true\">/</span> %s</nav>\n", html.EscapeString(catTitle(d.Cat)))
 	b.WriteString("      <article class=\"prose-ojas\">\n")
 	b.WriteString(d.Body)
 	b.WriteString("      </article>\n")
@@ -2200,4 +2416,506 @@ func indexHTML(docs []*doc) string {
 	b.WriteString("  </main>\n")
 	b.WriteString(footer)
 	return b.String()
+}
+
+var (
+	cssCommentRe = regexp.MustCompile(`/\*[\s\S]*?\*/`)
+	cssBlockRe   = regexp.MustCompile(`([^{}]+)\{([^{}]*)\}`)
+	cssVarRefRe  = regexp.MustCompile(`^var\(\s*(--[A-Za-z0-9_-]+)\s*\)$`)
+)
+
+type rgbColor struct {
+	r, g, b uint8
+}
+
+type cssColorRule struct {
+	seen bool
+	bg   string
+	fg   string
+}
+
+func checkSiteCSSContrastFile(path string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	return checkSiteCSSContrast(string(raw), path)
+}
+
+// checkSiteCSSContrast enforces WCAG 2.2 SC 1.4.3 (4.5:1 minimum) and CSS
+// custom-property token usage for .skip-link (and any state overrides) in
+// site/assets/ojas.css.
+func checkSiteCSSContrast(css, source string) error {
+	clean := cssCommentRe.ReplaceAllString(css, "")
+	tokens := map[string]string{}
+	rules := map[string]*cssColorRule{
+		".skip-link":       {},
+		".skip-link:hover": {},
+		".skip-link:focus": {},
+	}
+
+	for _, match := range cssBlockRe.FindAllStringSubmatch(clean, -1) {
+		selectors := strings.Split(match[1], ",")
+		decls := parseCSSDecls(match[2])
+		for _, sel := range selectors {
+			sel = strings.TrimSpace(sel)
+			if sel == ":root" {
+				for _, d := range decls {
+					if strings.HasPrefix(d.prop, "--") {
+						tokens[d.prop] = d.val
+					}
+				}
+				continue
+			}
+			r, ok := rules[sel]
+			if !ok {
+				continue
+			}
+			r.seen = true
+			for _, d := range decls {
+				switch strings.ToLower(d.prop) {
+				case "background", "background-color":
+					r.bg = d.val
+				case "color":
+					r.fg = d.val
+				}
+			}
+		}
+	}
+
+	base := rules[".skip-link"]
+	if !base.seen {
+		return fmt.Errorf("%s: missing .skip-link rule", source)
+	}
+	if err := verifySkipLinkPair(source, ".skip-link", base.fg, base.bg, tokens); err != nil {
+		return err
+	}
+
+	for _, sel := range []string{".skip-link:hover", ".skip-link:focus"} {
+		r := rules[sel]
+		if !r.seen || (r.bg == "" && r.fg == "") {
+			continue
+		}
+		fg := r.fg
+		if fg == "" {
+			fg = base.fg
+		}
+		bg := r.bg
+		if bg == "" {
+			bg = base.bg
+		}
+		if err := verifySkipLinkPair(source, sel, fg, bg, tokens); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type cssDecl struct {
+	prop string
+	val  string
+}
+
+func parseCSSDecls(body string) []cssDecl {
+	var out []cssDecl
+	for _, part := range strings.Split(body, ";") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		colon := strings.IndexByte(part, ':')
+		if colon <= 0 {
+			continue
+		}
+		prop := strings.TrimSpace(part[:colon])
+		val := stripCSSImportant(part[colon+1:])
+		if prop != "" && val != "" {
+			out = append(out, cssDecl{prop: prop, val: val})
+		}
+	}
+	return out
+}
+
+func stripCSSImportant(val string) string {
+	val = strings.TrimSpace(val)
+	lower := strings.ToLower(val)
+	if strings.HasSuffix(lower, "!important") {
+		val = strings.TrimSpace(val[:len(val)-len("!important")])
+	}
+	return val
+}
+
+func verifySkipLinkPair(source, selector, fgExpr, bgExpr string, tokens map[string]string) error {
+	if fgExpr == "" {
+		return fmt.Errorf("%s: %s must set color using a var(--...) token", source, selector)
+	}
+	if bgExpr == "" {
+		return fmt.Errorf("%s: %s must set background-color using a var(--...) token", source, selector)
+	}
+	fgHex, fgRGB, err := resolveTokenHex(fgExpr, tokens)
+	if err != nil {
+		return fmt.Errorf("%s: %s color %q: %w", source, selector, fgExpr, err)
+	}
+	bgHex, bgRGB, err := resolveTokenHex(bgExpr, tokens)
+	if err != nil {
+		return fmt.Errorf("%s: %s background %q: %w", source, selector, bgExpr, err)
+	}
+	ratio := contrastRatio(fgRGB, bgRGB)
+	if ratio < minSkipLinkContrast {
+		return fmt.Errorf("%s: %s contrast ratio %.2f:1 (%s on %s, from %s / %s) is below WCAG AA %.2f:1 minimum",
+			source, selector, ratio, fgHex, bgHex, fgExpr, bgExpr, minSkipLinkContrast)
+	}
+	return nil
+}
+
+func resolveTokenHex(expr string, tokens map[string]string) (string, rgbColor, error) {
+	m := cssVarRefRe.FindStringSubmatch(strings.TrimSpace(expr))
+	if m == nil {
+		return "", rgbColor{}, fmt.Errorf("must reference a :root CSS custom property via var(--...) instead of a hardcoded value")
+	}
+	cur := m[1]
+	seen := map[string]bool{}
+	for depth := 0; depth < 8; depth++ {
+		if seen[cur] {
+			return "", rgbColor{}, fmt.Errorf("cyclic CSS token reference %s", cur)
+		}
+		seen[cur] = true
+		val, ok := tokens[cur]
+		if !ok {
+			return "", rgbColor{}, fmt.Errorf("undefined :root token %s", cur)
+		}
+		if next := cssVarRefRe.FindStringSubmatch(strings.TrimSpace(val)); next != nil {
+			cur = next[1]
+			continue
+		}
+		c, err := parseHexColor(val)
+		if err != nil {
+			return "", rgbColor{}, fmt.Errorf("token %s=%q: %w", cur, val, err)
+		}
+		return strings.ToLower(strings.TrimSpace(val)), c, nil
+	}
+	return "", rgbColor{}, fmt.Errorf("CSS token reference %s exceeded resolution depth", m[1])
+}
+
+func parseHexColor(raw string) (rgbColor, error) {
+	s := strings.TrimSpace(raw)
+	if !strings.HasPrefix(s, "#") {
+		return rgbColor{}, fmt.Errorf("expected hex color (#rgb or #rrggbb), got %q", raw)
+	}
+	h := s[1:]
+	switch len(h) {
+	case 3:
+		h = string([]byte{h[0], h[0], h[1], h[1], h[2], h[2]})
+	case 6:
+	default:
+		return rgbColor{}, fmt.Errorf("expected #rgb or #rrggbb hex color, got %q", raw)
+	}
+	v, err := strconv.ParseUint(h, 16, 32)
+	if err != nil {
+		return rgbColor{}, fmt.Errorf("invalid hex color %q: %w", raw, err)
+	}
+	return rgbColor{
+		r: uint8((v >> 16) & 0xff),
+		g: uint8((v >> 8) & 0xff),
+		b: uint8(v & 0xff),
+	}, nil
+}
+
+func linearizeChannel(u8 uint8) float64 {
+	c := float64(u8) / 255.0
+	if c <= 0.04045 {
+		return c / 12.92
+	}
+	return math.Pow((c+0.055)/1.055, 2.4)
+}
+
+func relativeLuminance(c rgbColor) float64 {
+	return 0.2126*linearizeChannel(c.r) + 0.7152*linearizeChannel(c.g) + 0.0722*linearizeChannel(c.b)
+}
+
+func contrastRatio(fg, bg rgbColor) float64 {
+	l1 := relativeLuminance(fg)
+	l2 := relativeLuminance(bg)
+	if l1 < l2 {
+		l1, l2 = l2, l1
+	}
+	return (l1 + 0.05) / (l2 + 0.05)
+}
+
+// checkGeneratedA11y runs static HTML accessibility checks across every
+// generated HTML file in files.
+func checkGeneratedA11y(files map[string][]byte) error {
+	var names []string
+	for name := range files {
+		if strings.HasSuffix(name, ".html") {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	var violations []string
+	for _, name := range names {
+		violations = append(violations, checkHTMLA11y(name, string(files[name]))...)
+	}
+	if len(violations) > 0 {
+		for _, v := range violations {
+			fmt.Fprintln(os.Stderr, "sitegen: a11y:", v)
+		}
+		return fmt.Errorf("%d static HTML accessibility violations found (first: %s)", len(violations), violations[0])
+	}
+	return nil
+}
+
+func collapseSpaces(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+// parseHTMLAttrs parses HTML start-tag attributes into a lowercase-keyed map.
+func parseHTMLAttrs(s string) map[string]string {
+	attrs := map[string]string{}
+	i, n := 0, len(s)
+	for i < n {
+		for i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r' || s[i] == '/') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		start := i
+		for i < n && s[i] != '=' && s[i] != ' ' && s[i] != '\t' && s[i] != '\n' && s[i] != '\r' && s[i] != '/' {
+			i++
+		}
+		key := strings.ToLower(s[start:i])
+		for i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+			i++
+		}
+		val := ""
+		if i < n && s[i] == '=' {
+			i++
+			for i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+				i++
+			}
+			if i < n && (s[i] == '"' || s[i] == '\'') {
+				q := s[i]
+				i++
+				vstart := i
+				for i < n && s[i] != q {
+					i++
+				}
+				val = s[vstart:i]
+				if i < n {
+					i++
+				}
+			} else {
+				vstart := i
+				for i < n && s[i] != ' ' && s[i] != '\t' && s[i] != '\n' && s[i] != '\r' {
+					i++
+				}
+				val = s[vstart:i]
+			}
+		}
+		if key != "" {
+			attrs[key] = html.UnescapeString(val)
+		}
+	}
+	return attrs
+}
+
+// checkHTMLA11y statically validates generated HTML against WCAG 2.2 Level A
+// rules that sitegen can enforce deterministically without a browser:
+//   - duplicate <nav> landmark labels (landmark-unique)
+//   - empty <th> cells (empty-table-header)
+//   - redundant <img alt="..."> text inside links (image-redundant-alt)
+//   - skipped heading levels such as <h1> followed by <h3> (heading-order)
+func checkHTMLA11y(name, src string) []string {
+	var violations []string
+	navLabels := map[string]int{}
+	prevHeading := 0
+
+	skipTag := ""
+	inTH := false
+	thNamed := false
+	var thText strings.Builder
+
+	inA := false
+	var aText strings.Builder
+	var aImgAlts []string
+
+	flushTH := func() {
+		if !inTH {
+			return
+		}
+		if !thNamed && collapseSpaces(html.UnescapeString(thText.String())) == "" {
+			violations = append(violations, fmt.Sprintf("%s: empty <th> cell", name))
+		}
+		inTH = false
+		thNamed = false
+		thText.Reset()
+	}
+
+	flushA := func() {
+		if !inA {
+			return
+		}
+		linkText := collapseSpaces(html.UnescapeString(aText.String()))
+		linkLower := strings.ToLower(linkText)
+		if linkLower != "" {
+			for _, alt := range aImgAlts {
+				altLower := strings.ToLower(alt)
+				if altLower == linkLower || strings.Contains(linkLower, altLower) {
+					violations = append(violations, fmt.Sprintf("%s: redundant <img alt=%q> inside link %q", name, alt, linkText))
+				}
+			}
+		}
+		inA = false
+		aText.Reset()
+		aImgAlts = nil
+	}
+
+	n := len(src)
+	for i := 0; i < n; {
+		if src[i] != '<' {
+			next := strings.IndexByte(src[i:], '<')
+			var chunk string
+			if next == -1 {
+				chunk = src[i:]
+				i = n
+			} else {
+				chunk = src[i : i+next]
+				i += next
+			}
+			if skipTag == "" {
+				if inTH {
+					thText.WriteString(chunk)
+				}
+				if inA {
+					aText.WriteString(chunk)
+				}
+			}
+			continue
+		}
+
+		// HTML comments.
+		if strings.HasPrefix(src[i:], "<!--") {
+			end := strings.Index(src[i+4:], "-->")
+			if end == -1 {
+				break
+			}
+			i += 4 + end + 3
+			continue
+		}
+
+		// Find end of tag, respecting quoted attribute values.
+		j := i + 1
+		var quote byte
+		for j < n {
+			c := src[j]
+			if quote != 0 {
+				if c == quote {
+					quote = 0
+				}
+			} else if c == '"' || c == '\'' {
+				quote = c
+			} else if c == '>' {
+				break
+			}
+			j++
+		}
+		if j >= n {
+			break
+		}
+		raw := strings.TrimSpace(src[i+1 : j])
+		i = j + 1
+		if raw == "" || strings.HasPrefix(raw, "!") || strings.HasPrefix(raw, "?") {
+			continue
+		}
+
+		closing := strings.HasPrefix(raw, "/")
+		if closing {
+			raw = strings.TrimSpace(raw[1:])
+		}
+		selfClosing := !closing && strings.HasSuffix(raw, "/")
+		if selfClosing {
+			raw = strings.TrimSpace(raw[:len(raw)-1])
+		}
+
+		nameEnd := strings.IndexAny(raw, " \t\n\r/")
+		var tag, attrStr string
+		if nameEnd == -1 {
+			tag = strings.ToLower(raw)
+		} else {
+			tag = strings.ToLower(raw[:nameEnd])
+			attrStr = raw[nameEnd:]
+		}
+
+		if skipTag != "" {
+			if closing && tag == skipTag {
+				skipTag = ""
+			}
+			continue
+		}
+
+		if !closing && !selfClosing && (tag == "script" || tag == "style" || tag == "pre") {
+			skipTag = tag
+			continue
+		}
+
+		if closing {
+			switch tag {
+			case "th":
+				flushTH()
+			case "a":
+				flushA()
+			}
+			continue
+		}
+
+		attrs := parseHTMLAttrs(attrStr)
+		switch tag {
+		case "nav":
+			label := collapseSpaces(attrs["aria-label"])
+			labelledBy := collapseSpaces(attrs["aria-labelledby"])
+			key := strings.ToLower(label)
+			if key == "" && labelledBy != "" {
+				key = "labelledby:" + strings.ToLower(labelledBy)
+			}
+			if navLabels[key] > 0 {
+				if label == "" && labelledBy == "" {
+					violations = append(violations, fmt.Sprintf("%s: duplicate unlabeled <nav> landmark", name))
+				} else if label != "" {
+					violations = append(violations, fmt.Sprintf("%s: duplicate <nav> aria-label %q", name, label))
+				} else {
+					violations = append(violations, fmt.Sprintf("%s: duplicate <nav> aria-labelledby %q", name, labelledBy))
+				}
+			}
+			navLabels[key]++
+		case "h1", "h2", "h3", "h4", "h5", "h6":
+			level := int(tag[1] - '0')
+			if prevHeading > 0 && level > prevHeading+1 {
+				violations = append(violations, fmt.Sprintf("%s: skipped heading level <h%d> after <h%d>", name, level, prevHeading))
+			}
+			prevHeading = level
+		case "th":
+			flushTH()
+			inTH = true
+			thNamed = collapseSpaces(attrs["aria-label"]) != "" || collapseSpaces(attrs["aria-labelledby"]) != ""
+		case "td", "tr":
+			flushTH()
+		case "a":
+			flushA()
+			inA = true
+		case "img":
+			alt := collapseSpaces(attrs["alt"])
+			if alt != "" {
+				if inTH {
+					thNamed = true
+				}
+				if inA {
+					aImgAlts = append(aImgAlts, alt)
+				}
+			}
+		}
+	}
+	flushTH()
+	flushA()
+	return violations
 }
