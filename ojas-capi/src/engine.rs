@@ -6,7 +6,7 @@
 //! | 2 | retired (the payload-only Step); not registered | |
 //! | 3 GENERATE | `id: u64, mode: u32 = 1, n: u32, logits: [f32; n]` | `token: u32` |
 //! | 4 FREE | `id: u64` | empty |
-//! | 5 PANIC | anything | (panics) |
+//! | 5 | retired (formerly test-only PANIC); not registered | |
 //! | 6 NEW | spec fields, `seed`, placement fields | `id: u64, tensors: u32, budget: u64` |
 //! | 7 TRAIN_OPEN | `id: u64`, train fields | empty |
 //! | 8 TRAIN_STEP | `id: u64, mode: u32`, caller tokens for mode 1 | [`crate::train::StepOut`], 40 bytes |
@@ -53,14 +53,8 @@ pub const OP_LOAD: u32 = 1;
 pub const OP_STEP_RETIRED: u32 = 2;
 pub const OP_GENERATE: u32 = 3;
 pub const OP_FREE: u32 = 4;
-/// Panics so the Go tests can observe a poisoned handle. Not a model op.
-///
-/// This opcode stays in the default engine. `TestPoisonDropsSession` reaches
-/// it through the staticlib (`cargo build -p ojas-gusset-engine`), which is
-/// not built with `cfg(test)`. A `panic-hook` feature that is off by default
-/// would leave opcode 5 unregistered there, and `poisonHandle` could not
-/// poison the handle. Gating it would break that test, so it stays.
-pub const OP_PANIC: u32 = 5;
+// Opcode 5 (formerly test-only PANIC) is retired and not registered; tests
+// trigger panics through gusset's opt-in diagnostic engine instead.
 pub const OP_NEW: u32 = 6;
 pub const OP_TRAIN_OPEN: u32 = 7;
 pub const OP_TRAIN_STEP: u32 = 8;
@@ -90,11 +84,10 @@ pub const OP_DECODER_RESET: u32 = 21;
 /// Close a session's open decoder and release its KV-cache memory.
 pub const OP_DECODER_CLOSE: u32 = 22;
 
-const OPCODES: [u32; 21] = [
+const OPCODES: [u32; 20] = [
     OP_LOAD,
     OP_GENERATE,
     OP_FREE,
-    OP_PANIC,
     OP_NEW,
     OP_TRAIN_OPEN,
     OP_TRAIN_STEP,
@@ -199,7 +192,6 @@ fn dispatch_bytes(ctx: &JobContext, input: &[u8]) -> Result<Vec<u8>, String> {
         OP_LOAD => load::load_request(input, check).map(session_result),
         OP_GENERATE => op_generate(input),
         OP_FREE => op_free(input),
-        OP_PANIC => panic!("ojas: induced panic"),
         OP_NEW => load::new_request(input, check).map(session_result),
         OP_TRAIN_OPEN => train::open_request(input, check).map(|()| Vec::new()),
         OP_TRAIN_STEP => train::step_request(input, check).map(train::StepOut::to_bytes),
@@ -305,4 +297,17 @@ pub(crate) fn context_with(opcode: u32, flag: Arc<AtomicBool>) -> JobContext {
         ..CallHeader::default()
     };
     JobContext::new(header, flag)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retired_opcode_5_is_refused() {
+        assert!(!OPCODES.contains(&5));
+        let ctx = context_for(5, false);
+        let err = dispatch(&ctx, &[]).expect_err("opcode 5 must fail closed");
+        assert_eq!(err, "unknown opcode 5");
+    }
 }

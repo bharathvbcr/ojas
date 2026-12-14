@@ -753,8 +753,43 @@ func TestGenerateNaNAndGreedy(t *testing.T) {
 	}
 }
 
+func enableDiagnosticEngine(t *testing.T) {
+	t.Helper()
+	if err := Close(context.Background()); err != nil {
+		t.Fatalf("close before enabling diagnostic engine: %v", err)
+	}
+	prev := openHandleHook
+	openHandleHook = func(opts ...gusset.Option) (*gusset.Handle, error) {
+		return gusset.Open(append(opts, gusset.WithDiagnosticEngine())...)
+	}
+	t.Cleanup(func() {
+		_ = Close(context.Background())
+		openHandleHook = prev
+	})
+}
+
+func poisonHandle(ctx context.Context) error {
+	_, err := callEngine(ctx, 0, []byte{1})
+	return err
+}
+
+func assertWrappedPoisonError(t *testing.T, err error) {
+	t.Helper()
+	if !errors.Is(err, gusset.ErrPoisoned) {
+		t.Fatalf("expected errors.Is(err, gusset.ErrPoisoned), got: %v", err)
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "gusset error [3]: ") {
+		t.Fatalf("poisoned error leaked bare sentinel formatting: %q", msg)
+	}
+	if !strings.Contains(msg, "ojas.Close(ctx)") {
+		t.Fatalf("poisoned error does not instruct caller to run ojas.Close(ctx): %q", msg)
+	}
+}
+
 func TestPoisonDropsSession(t *testing.T) {
 	dir := harness(t)
+	enableDiagnosticEngine(t)
 	id, err := load("model.safetensors")
 	if err != nil {
 		t.Fatal(err)
@@ -770,9 +805,8 @@ func TestPoisonDropsSession(t *testing.T) {
 	if !errors.Is(err, gusset.ErrPanic) {
 		t.Fatalf("panic: %v", err)
 	}
-	if _, err := TrainStep(context.Background(), id); !errors.Is(err, gusset.ErrPoisoned) {
-		t.Fatalf("after panic: %v", err)
-	}
+	_, err = TrainStep(context.Background(), id)
+	assertWrappedPoisonError(t, err)
 	if err := Close(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -781,6 +815,113 @@ func TestPoisonDropsSession(t *testing.T) {
 	}
 	if err := Free(context.Background(), id); err == nil || !strings.Contains(err.Error(), "unknown model") {
 		t.Fatalf("freed session survived poison: %v", err)
+	}
+}
+
+func TestPoisonMultiWorkerIsolatesInFlightAndCloseDropsSessions(t *testing.T) {
+	dir := harness(t)
+	enableDiagnosticEngine(t)
+	if err := SetPoolSize(2); err != nil {
+		t.Fatalf("SetPoolSize(2): %v", err)
+	}
+	t.Cleanup(func() {
+		_ = Close(context.Background())
+		_ = SetPoolSize(1)
+	})
+
+	ctx := context.Background()
+	id, err := load("model.safetensors")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Start an in-flight sibling call on worker 1 using gusset's diagnostic
+	// sleep mode (mode 5, 25 iterations * 10ms = 250ms).
+	siblingDone := make(chan error, 1)
+	go func() {
+		_, callErr := callEngine(ctx, 0, []byte{5, 25})
+		siblingDone <- callErr
+	}()
+
+	// Give worker 1 a moment to enter Rust before worker 2 panics.
+	time.Sleep(30 * time.Millisecond)
+
+	if err := poisonHandle(ctx); !errors.Is(err, gusset.ErrPanic) {
+		t.Fatalf("panic on worker 2: %v", err)
+	}
+
+	// New submissions must fail fast with the wrapped poison error while
+	// worker 1 is still active.
+	assertWrappedPoisonError(t, Free(ctx, id))
+
+	// Confirm TABLE.sessions was NOT cleared by the panic while the sibling
+	// call is still in flight, by probing opGenerate for id on an independent
+	// gusset handle against the same process-global session table.
+	probe, err := gusset.Open(gusset.WithPoolSize(1))
+	if err != nil {
+		t.Fatalf("open probe handle: %v", err)
+	}
+	defer probe.Close()
+
+	payload := make([]byte, 0, 16+3*4)
+	payload = binary.LittleEndian.AppendUint64(payload, id)
+	payload = binary.LittleEndian.AppendUint32(payload, genLogits)
+	payload = binary.LittleEndian.AppendUint32(payload, 3)
+	for _, v := range []float32{0.1, 2.5, 0.2} {
+		payload = binary.LittleEndian.AppendUint32(payload, math.Float32bits(v))
+	}
+	out, err := probe.Call(gusset.ContextWithOpcode(ctx, opGenerate), payload)
+	if err != nil {
+		t.Fatalf("session was cleared before Close while sibling call was active: %v", err)
+	}
+	if len(out) != 4 || binary.LittleEndian.Uint32(out) != 1 {
+		t.Fatalf("unexpected probe generate reply: %v", out)
+	}
+
+	// Verify sibling is still running or finishes cleanly, and Close drains
+	// it before calling engineReset().
+	if err := Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := <-siblingDone; err != nil {
+		t.Fatalf("in-flight sibling call failed after panic on another worker: %v", err)
+	}
+
+	// After Close, the session table must have been reset.
+	if err := SetModelRoot(ctx, dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := Free(ctx, id); err == nil || !strings.Contains(err.Error(), "unknown model") {
+		t.Fatalf("session survived Close after poison: %v", err)
+	}
+}
+
+func TestOpcode5RefusedOnDefaultArchive(t *testing.T) {
+	harness(t)
+	ctx := context.Background()
+	id, err := load("model.safetensors")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = callEngine(ctx, 5, nil)
+	if err == nil {
+		t.Fatal("expected opcode 5 to be refused on default archive, got nil")
+	}
+	if errors.Is(err, gusset.ErrPanic) || errors.Is(err, gusset.ErrPoisoned) {
+		t.Fatalf("opcode 5 must fail closed without panicking or poisoning: %v", err)
+	}
+	if !strings.Contains(err.Error(), "opcode 5") {
+		t.Fatalf("expected unregistered/unknown opcode 5 error, got: %v", err)
+	}
+
+	// Handle must remain usable after the refused opcode 5 call.
+	token, err := Generate(ctx, id, []float32{0.1, 2.5, 0.2})
+	if err != nil || token != 1 {
+		t.Fatalf("handle unusable after opcode 5 refusal: token=%d err=%v", token, err)
+	}
+	if err := Free(ctx, id); err != nil {
+		t.Fatalf("Free after opcode 5 refusal: %v", err)
 	}
 }
 

@@ -39,13 +39,12 @@ import (
 
 // Opcodes of ojas-capi (ojas-capi/src/engine.rs). Opcode 15 sets the
 // process memory ceiling (SetMemoryCeiling); 16 reads the host profile
-// (SystemProfile). Opcode 2 was the
-// payload-only Step; it is retired and not reused.
+// (SystemProfile). Opcode 2 (the payload-only Step) and opcode 5 (the
+// former test-only panic opcode) are retired and not reused.
 const (
 	opLoad                   uint32 = 1
 	opGenerate               uint32 = 3
 	opFree                   uint32 = 4
-	opPanic                  uint32 = 5
 	opNew                    uint32 = 6
 	opTrainOpen              uint32 = 7
 	opTrainStep              uint32 = 8
@@ -242,9 +241,27 @@ var (
 	memoryGovernorTotal atomic.Int64
 	memoryGovernorLast  atomic.Int64
 
-	errHandleClosed = errors.New("ojas: handle is closed")
-	errCloseJoining = errors.New("ojas: close is still joining the worker pool")
+	errHandleClosed   = errors.New("ojas: handle is closed")
+	errCloseJoining   = errors.New("ojas: close is still joining the worker pool")
+	errHandlePoisoned = &wrappedError{
+		msg:  "ojas: handle is poisoned after a Rust panic; call ojas.Close(ctx) to reset and reopen",
+		base: gusset.ErrPoisoned,
+	}
+
+	// openHandleHook is overridden only by tests (for gusset.WithDiagnosticEngine).
+	// Production code always calls gusset.Open.
+	openHandleHook = gusset.Open
 )
+
+// wrappedError carries a clear human-readable message while matching base
+// with errors.Is.
+type wrappedError struct {
+	msg  string
+	base error
+}
+
+func (e *wrappedError) Error() string { return e.msg }
+func (e *wrappedError) Unwrap() error { return e.base }
 
 type closeFailure struct {
 	err error
@@ -482,7 +499,7 @@ func callEngine(ctx context.Context, opcode uint32, payload []byte) ([]byte, err
 	defer calls.leave()
 	refreshMemoryGovernor()
 	if poisoned.Load() {
-		return nil, gusset.ErrPoisoned
+		return nil, errHandlePoisoned
 	}
 	h, err := ensureHandle()
 	if err != nil {
@@ -495,9 +512,11 @@ func callEngine(ctx context.Context, opcode uint32, payload []byte) ([]byte, err
 	} else {
 		out, err = callBuffer(h, ctx, payload)
 	}
-	if errors.Is(err, gusset.ErrPanic) || errors.Is(err, gusset.ErrPoisoned) {
+	if errors.Is(err, gusset.ErrPanic) {
 		poisoned.Store(true)
-		engineReset()
+	} else if errors.Is(err, gusset.ErrPoisoned) {
+		poisoned.Store(true)
+		return out, errHandlePoisoned
 	}
 	return out, annotateEngineError(err)
 }
@@ -541,7 +560,7 @@ func ensureHandle() (*gusset.Handle, error) {
 		return nil, err
 	}
 	n := int(poolSize.Load())
-	h, err := gusset.Open(gusset.WithPoolSize(n), gusset.WithBufferBudget(bufferBudget.Load()))
+	h, err := openHandleHook(gusset.WithPoolSize(n), gusset.WithBufferBudget(bufferBudget.Load()))
 	if err != nil {
 		return nil, err
 	}
