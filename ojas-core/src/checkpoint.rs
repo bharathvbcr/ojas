@@ -10,11 +10,13 @@ use crate::OjasError;
 /// `b"OJAS0001"`. Eight bytes.
 pub const CHECKPOINT_MAGIC: [u8; 8] = *b"OJAS0001";
 
+/// Constant `CHECKPOINT_VERSION`.
 pub const CHECKPOINT_VERSION: u32 = 1;
 
 /// Magic and version at the front of a checkpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CheckpointPrefix {
+    /// Version (`version`).
     pub version: u32,
 }
 
@@ -67,10 +69,15 @@ pub fn read_prefix(bytes: &[u8]) -> Result<CheckpointPrefix, OjasError> {
 /// ignores it reads the wrong columns.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NamedBlob {
+    /// Name (`name`).
     pub name: String,
+    /// Dtype (`dtype`).
     pub dtype: DType,
+    /// Shape (`shape`).
     pub shape: Vec<u64>,
+    /// Byte offset (`byte_offset`).
     pub byte_offset: u64,
+    /// Bytes (`bytes`).
     pub bytes: Vec<u8>,
 }
 
@@ -81,15 +88,20 @@ pub struct NamedBlob {
 /// and norm weights are AdamW parameters.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OptimizerCheckpoint {
+    /// Muon momentum (`muon_momentum`).
     pub muon_momentum: Vec<NamedBlob>,
+    /// Adamw first moment (`adamw_first_moment`).
     pub adamw_first_moment: Vec<NamedBlob>,
+    /// Adamw second moment (`adamw_second_moment`).
     pub adamw_second_moment: Vec<NamedBlob>,
 }
 
 /// Position in the training stream. Units belong to the data loader.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DataCursor {
+    /// Shard (`shard`).
     pub shard: u64,
+    /// Token index (`token_index`).
     pub token_index: u64,
 }
 
@@ -102,13 +114,21 @@ pub struct DataCursor {
 /// specified in `docs/checkpoint-v1.md`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckpointV1 {
+    /// Config (`config`).
     pub config: Vec<u8>,
+    /// Tokenizer hash (`tokenizer_hash`).
     pub tokenizer_hash: [u8; 32],
+    /// Git sha (`git_sha`).
     pub git_sha: [u8; 20],
+    /// Weights (`weights`).
     pub weights: Vec<NamedBlob>,
+    /// Optimizer (`optimizer`).
     pub optimizer: OptimizerCheckpoint,
+    /// Step (`step`).
     pub step: u64,
+    /// Rng state (`rng_state`).
     pub rng_state: Vec<u8>,
+    /// Data cursor (`data_cursor`).
     pub data_cursor: DataCursor,
 }
 
