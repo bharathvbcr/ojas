@@ -232,6 +232,10 @@ func run(check bool) error {
 	files["site/assets/reference-index.json"] = searchJSON(docs)
 	files["site/sitemap.xml"] = []byte(sitemap(docs))
 
+	if err := checkGeneratedA11y(files); err != nil {
+		return err
+	}
+
 	if check {
 		return verify(files)
 	}
@@ -899,7 +903,16 @@ func (r *renderer) table(rows []string) string {
 	var b strings.Builder
 	b.WriteString("<div class=\"table-wrap\"><table>\n<thead><tr>")
 	for i, h := range head {
-		b.WriteString(cell("th", i, h))
+		inner := r.inline(h)
+		tag := "th"
+		if strings.TrimSpace(h) == "" || strings.TrimSpace(inner) == "" {
+			tag = "td"
+		}
+		a := ""
+		if i < len(al) && al[i] != "" {
+			a = ` style="text-align:` + al[i] + `"`
+		}
+		fmt.Fprintf(&b, "<%s%s>%s</%s>", tag, a, inner, tag)
 	}
 	b.WriteString("</tr></thead>\n<tbody>\n")
 	for _, row := range rows[2:] {
@@ -2066,7 +2079,7 @@ func topBar() string {
   <header class="sticky top-0 z-50 glass-nav">
     <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 min-h-16 py-2 sm:py-0 flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
       <a href="../" class="flex items-center gap-3 shrink-0">
-        <img src="../assets/ojas-tile-512.png" alt="ojas" class="w-9 h-9" width="36" height="36">
+        <img src="../assets/ojas-tile-512.png" alt="" class="w-9 h-9" width="36" height="36">
         <span class="text-xl font-extrabold tracking-wider font-mono text-gradient-red">ojas</span>
       </a>
       <nav class="hidden sm:flex flex-wrap items-center gap-1 text-sm min-w-0" aria-label="Site">
@@ -2081,7 +2094,7 @@ func topBar() string {
         <svg id="menuIconClose" class="w-5 h-5 hidden" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
       </button>
     </div>
-    <nav id="mobileNav" class="sm:hidden hidden border-t border-white/10" aria-label="Site">
+    <nav id="mobileNav" class="sm:hidden hidden border-t border-white/10" aria-label="Mobile site">
       <div class="max-w-7xl mx-auto px-4 py-3 grid grid-cols-2 gap-1">
         <a href="../#labs" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Labs</a>
         <a href="../#benchmarks" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Benchmarks</a>
@@ -2100,6 +2113,7 @@ const footer = `  <footer class="border-t border-white/10 bg-black py-8 mt-16 te
       <span>Pages are rendered from the repository's markdown; <a class="underline hover:text-white" href="https://github.com/bharathvbcr/ojas/tree/main/docs" rel="noopener">the markdown is the source</a>.</span>
     </div>
   </footer>
+  <script src="../assets/overflow-a11y.js"></script>
   <script src="../assets/reference.js"></script>
 </body>
 </html>
@@ -2449,4 +2463,282 @@ func contrastRatio(fg, bg rgbColor) float64 {
 		l1, l2 = l2, l1
 	}
 	return (l1 + 0.05) / (l2 + 0.05)
+}
+
+// checkGeneratedA11y runs static HTML accessibility checks across every
+// generated HTML file in files.
+func checkGeneratedA11y(files map[string][]byte) error {
+	var names []string
+	for name := range files {
+		if strings.HasSuffix(name, ".html") {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	var violations []string
+	for _, name := range names {
+		violations = append(violations, checkHTMLA11y(name, string(files[name]))...)
+	}
+	if len(violations) > 0 {
+		for _, v := range violations {
+			fmt.Fprintln(os.Stderr, "sitegen: a11y:", v)
+		}
+		return fmt.Errorf("%d static HTML accessibility violations found (first: %s)", len(violations), violations[0])
+	}
+	return nil
+}
+
+func collapseSpaces(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+// parseHTMLAttrs parses HTML start-tag attributes into a lowercase-keyed map.
+func parseHTMLAttrs(s string) map[string]string {
+	attrs := map[string]string{}
+	i, n := 0, len(s)
+	for i < n {
+		for i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r' || s[i] == '/') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		start := i
+		for i < n && s[i] != '=' && s[i] != ' ' && s[i] != '\t' && s[i] != '\n' && s[i] != '\r' && s[i] != '/' {
+			i++
+		}
+		key := strings.ToLower(s[start:i])
+		for i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+			i++
+		}
+		val := ""
+		if i < n && s[i] == '=' {
+			i++
+			for i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+				i++
+			}
+			if i < n && (s[i] == '"' || s[i] == '\'') {
+				q := s[i]
+				i++
+				vstart := i
+				for i < n && s[i] != q {
+					i++
+				}
+				val = s[vstart:i]
+				if i < n {
+					i++
+				}
+			} else {
+				vstart := i
+				for i < n && s[i] != ' ' && s[i] != '\t' && s[i] != '\n' && s[i] != '\r' {
+					i++
+				}
+				val = s[vstart:i]
+			}
+		}
+		if key != "" {
+			attrs[key] = html.UnescapeString(val)
+		}
+	}
+	return attrs
+}
+
+// checkHTMLA11y statically validates generated HTML against WCAG 2.2 Level A
+// rules that sitegen can enforce deterministically without a browser:
+//   - duplicate <nav> landmark labels (landmark-unique)
+//   - empty <th> cells (empty-table-header)
+//   - redundant <img alt="..."> text inside links (image-redundant-alt)
+//   - skipped heading levels such as <h1> followed by <h3> (heading-order)
+func checkHTMLA11y(name, src string) []string {
+	var violations []string
+	navLabels := map[string]int{}
+	prevHeading := 0
+
+	skipTag := ""
+	inTH := false
+	thNamed := false
+	var thText strings.Builder
+
+	inA := false
+	var aText strings.Builder
+	var aImgAlts []string
+
+	flushTH := func() {
+		if !inTH {
+			return
+		}
+		if !thNamed && collapseSpaces(html.UnescapeString(thText.String())) == "" {
+			violations = append(violations, fmt.Sprintf("%s: empty <th> cell", name))
+		}
+		inTH = false
+		thNamed = false
+		thText.Reset()
+	}
+
+	flushA := func() {
+		if !inA {
+			return
+		}
+		linkText := collapseSpaces(html.UnescapeString(aText.String()))
+		linkLower := strings.ToLower(linkText)
+		if linkLower != "" {
+			for _, alt := range aImgAlts {
+				altLower := strings.ToLower(alt)
+				if altLower == linkLower || strings.Contains(linkLower, altLower) {
+					violations = append(violations, fmt.Sprintf("%s: redundant <img alt=%q> inside link %q", name, alt, linkText))
+				}
+			}
+		}
+		inA = false
+		aText.Reset()
+		aImgAlts = nil
+	}
+
+	n := len(src)
+	for i := 0; i < n; {
+		if src[i] != '<' {
+			next := strings.IndexByte(src[i:], '<')
+			var chunk string
+			if next == -1 {
+				chunk = src[i:]
+				i = n
+			} else {
+				chunk = src[i : i+next]
+				i += next
+			}
+			if skipTag == "" {
+				if inTH {
+					thText.WriteString(chunk)
+				}
+				if inA {
+					aText.WriteString(chunk)
+				}
+			}
+			continue
+		}
+
+		// HTML comments.
+		if strings.HasPrefix(src[i:], "<!--") {
+			end := strings.Index(src[i+4:], "-->")
+			if end == -1 {
+				break
+			}
+			i += 4 + end + 3
+			continue
+		}
+
+		// Find end of tag, respecting quoted attribute values.
+		j := i + 1
+		var quote byte
+		for j < n {
+			c := src[j]
+			if quote != 0 {
+				if c == quote {
+					quote = 0
+				}
+			} else if c == '"' || c == '\'' {
+				quote = c
+			} else if c == '>' {
+				break
+			}
+			j++
+		}
+		if j >= n {
+			break
+		}
+		raw := strings.TrimSpace(src[i+1 : j])
+		i = j + 1
+		if raw == "" || strings.HasPrefix(raw, "!") || strings.HasPrefix(raw, "?") {
+			continue
+		}
+
+		closing := strings.HasPrefix(raw, "/")
+		if closing {
+			raw = strings.TrimSpace(raw[1:])
+		}
+		selfClosing := !closing && strings.HasSuffix(raw, "/")
+		if selfClosing {
+			raw = strings.TrimSpace(raw[:len(raw)-1])
+		}
+
+		nameEnd := strings.IndexAny(raw, " \t\n\r/")
+		var tag, attrStr string
+		if nameEnd == -1 {
+			tag = strings.ToLower(raw)
+		} else {
+			tag = strings.ToLower(raw[:nameEnd])
+			attrStr = raw[nameEnd:]
+		}
+
+		if skipTag != "" {
+			if closing && tag == skipTag {
+				skipTag = ""
+			}
+			continue
+		}
+
+		if !closing && !selfClosing && (tag == "script" || tag == "style" || tag == "pre") {
+			skipTag = tag
+			continue
+		}
+
+		if closing {
+			switch tag {
+			case "th":
+				flushTH()
+			case "a":
+				flushA()
+			}
+			continue
+		}
+
+		attrs := parseHTMLAttrs(attrStr)
+		switch tag {
+		case "nav":
+			label := collapseSpaces(attrs["aria-label"])
+			labelledBy := collapseSpaces(attrs["aria-labelledby"])
+			key := strings.ToLower(label)
+			if key == "" && labelledBy != "" {
+				key = "labelledby:" + strings.ToLower(labelledBy)
+			}
+			if navLabels[key] > 0 {
+				if label == "" && labelledBy == "" {
+					violations = append(violations, fmt.Sprintf("%s: duplicate unlabeled <nav> landmark", name))
+				} else if label != "" {
+					violations = append(violations, fmt.Sprintf("%s: duplicate <nav> aria-label %q", name, label))
+				} else {
+					violations = append(violations, fmt.Sprintf("%s: duplicate <nav> aria-labelledby %q", name, labelledBy))
+				}
+			}
+			navLabels[key]++
+		case "h1", "h2", "h3", "h4", "h5", "h6":
+			level := int(tag[1] - '0')
+			if prevHeading > 0 && level > prevHeading+1 {
+				violations = append(violations, fmt.Sprintf("%s: skipped heading level <h%d> after <h%d>", name, level, prevHeading))
+			}
+			prevHeading = level
+		case "th":
+			flushTH()
+			inTH = true
+			thNamed = collapseSpaces(attrs["aria-label"]) != "" || collapseSpaces(attrs["aria-labelledby"]) != ""
+		case "td", "tr":
+			flushTH()
+		case "a":
+			flushA()
+			inA = true
+		case "img":
+			alt := collapseSpaces(attrs["alt"])
+			if alt != "" {
+				if inTH {
+					thNamed = true
+				}
+				if inA {
+					aImgAlts = append(aImgAlts, alt)
+				}
+			}
+		}
+	}
+	flushTH()
+	flushA()
+	return violations
 }
