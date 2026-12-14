@@ -5,6 +5,7 @@ use ojas_core::OjasError;
 
 use crate::geometry::{AttentionTiles, ATTENTION_MAX_HEAD_DIM, ATTENTION_PARTS};
 
+/// Executes or returns affine wgsl.
 pub const fn affine_wgsl() -> &'static str {
     r#"
 struct Params {
@@ -78,6 +79,7 @@ pub fn clip_slots(max_storage: u32) -> Result<u32, OjasError> {
 /// Binding of norm slot `s` (read-only); scale slot `s` is
 /// `CLIP_SCALE_BASE + s` (read-write).
 pub const CLIP_NORM_BASE: u32 = 10;
+/// Constant `CLIP_SCALE_BASE`.
 pub const CLIP_SCALE_BASE: u32 = CLIP_NORM_BASE + CLIP_MAX_SLOTS;
 
 /// WGSL module families for the device-resident wgpu backend.
@@ -88,16 +90,22 @@ pub const CLIP_SCALE_BASE: u32 = CLIP_NORM_BASE + CLIP_MAX_SLOTS;
 /// first faulting op in word 2. Kernel bindings start at 2.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WgslModule {
+    /// `Gemm` variant (gemm).
     Gemm,
     /// Cooperative-matrix f32 GEMM (`wgpu_cooperative_matrix`, 8x8x8 f32).
     GemmCoop,
     /// Tiled GEMM reading packed `u32` storage buffers with per-operand BF16
     /// inline unpacking (`pw(11u)` bits 0..1) and non-finite fault raising.
     GemmBf16,
+    /// `Pointwise` variant (pointwise).
     Pointwise,
+    /// `Reduce` variant (reduce).
     Reduce,
+    /// `Norm` variant (norm).
     Norm,
+    /// `Loss` variant (loss).
     Loss,
+    /// `Optim` variant (optim).
     Optim,
     /// Bit-exact moves (permute) over `u32` words.
     Layout,

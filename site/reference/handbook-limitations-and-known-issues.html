@@ -62,7 +62,7 @@
   <header class="sticky top-0 z-50 glass-nav">
     <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 min-h-16 py-2 sm:py-0 flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
       <a href="../" class="flex items-center gap-3 shrink-0">
-        <img src="../assets/ojas-tile-512.png" alt="ojas" class="w-9 h-9" width="36" height="36">
+        <img src="../assets/ojas-tile-512.png" alt="" class="w-9 h-9" width="36" height="36">
         <span class="text-xl font-extrabold tracking-wider font-mono text-gradient-red">ojas</span>
       </a>
       <nav class="hidden sm:flex flex-wrap items-center gap-1 text-sm min-w-0" aria-label="Site">
@@ -77,7 +77,7 @@
         <svg id="menuIconClose" class="w-5 h-5 hidden" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
       </button>
     </div>
-    <nav id="mobileNav" class="sm:hidden hidden border-t border-white/10" aria-label="Site">
+    <nav id="mobileNav" class="sm:hidden hidden border-t border-white/10" aria-label="Mobile site">
       <div class="max-w-7xl mx-auto px-4 py-3 grid grid-cols-2 gap-1">
         <a href="../#labs" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Labs</a>
         <a href="../#benchmarks" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Benchmarks</a>
@@ -147,6 +147,7 @@
 <p class="ref-nav-cat">Crates</p>
 <ul>
 <li><a href="readme.html">Project README</a></li>
+<li><a href="crate-ojas.html">ojas</a></li>
 <li><a href="crate-ojas-autograd.html">ojas-autograd</a></li>
 <li><a href="crate-ojas-capi.html">ojas-capi</a></li>
 <li><a href="crate-ojas-cluster.html">ojas-cluster</a></li>
@@ -161,15 +162,17 @@
 <li><a href="crate-ojas-kernels.html">ojas-kernels</a></li>
 <li><a href="crate-ojas-metal.html">ojas-metal</a></li>
 <li><a href="crate-ojas-model.html">ojas-model</a></li>
+<li><a href="crate-ojas-nn.html">ojas-nn</a></li>
 <li><a href="crate-ojas-oracle.html">ojas-oracle</a></li>
 <li><a href="crate-ojas-qwen35.html">ojas-qwen35</a></li>
 <li><a href="crate-ojas-simd.html">ojas-simd</a></li>
+<li><a href="crate-ojas-train.html">ojas-train</a></li>
 <li><a href="crate-ojas-wgpu.html">ojas-wgpu</a></li>
 </ul>
 </nav>
 </details></aside>
     <main id="main" class="min-w-0">
-      <p class="ref-crumb"><a href="./">Reference</a> / Handbook</p>
+      <nav class="ref-crumb" aria-label="Breadcrumb"><a href="./">Reference</a> <span aria-hidden="true">/</span> Handbook</nav>
       <article class="prose-ojas">
 <h1 id="limitations-and-known-issues">Limitations and known issues <a class="anchor" href="#limitations-and-known-issues" aria-label="Link to this section">#</a></h1>
 <p>_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._</p>
@@ -177,13 +180,13 @@
 <p>Evidence labels: <strong>verified</strong> means read in code or in a dated report; <strong>inferred</strong> means deduced; <strong>(unverified)</strong> means not checked.</p>
 <p>Related pages: <a href="handbook-why-ojas.html">why-ojas</a>, <a href="handbook-getting-started.html">getting-started</a>, <a href="handbook-using-ojas.html">using-ojas</a>, <a href="handbook-specifications.html">specifications</a>, <a href="handbook-for-ai-agents.html">for-ai-agents</a>, and the guide <a href="handbook.html">README</a>.</p>
 <h2 id="1-backend-coverage">1. Backend coverage <a class="anchor" href="#1-backend-coverage" aria-label="Link to this section">#</a></h2>
-<p>The canonical per-method table is <a href="op-coverage.html">op-coverage.md</a> (152 trait methods, one row each, verified from <code>docs/data/capabilities.json</code>). This section gives the shape of the gaps, not the cells.</p>
+<p>The canonical per-method table is <a href="op-coverage.html">op-coverage.md</a> (178 trait methods, one row each, verified from <code>docs/data/capabilities.json</code>). This section gives the shape of the gaps, not the cells.</p>
 <div class="table-wrap"><table>
 <thead><tr><th>Backend</th><th>Compute</th><th>The main limits</th></tr></thead>
 <tbody>
-<tr><td>CPU (<code>CpuBackend</code>)</td><td>136 of 152 overrides (the remaining 16 are non-refusing trait defaults); every trait method computes (<code>ojas-cpu/src/backend.rs</code> has no <code>Unsupported</code>)</td><td>Slowest backend for GPU-sized work. bf16 accumulation is not available (README.md:69; see section 3)</td></tr>
-<tr><td>Metal (macOS only)</td><td>123 of 152 overrides (<code>docs/data/capabilities.json</code>)</td><td>Causal forward head dim up to 512, general/backward head dim up to 256, refusing trait default (<code>div_backward</code>, <code>div_forward</code>, <code>dropout_backward</code>, <code>dropout_forward</code>, <code>exp_backward</code>, <code>exp_forward</code>, <code>group_norm_backward</code>, <code>huber_loss_backward</code>, <code>huber_loss_forward</code>, <code>l1_loss_backward</code>, <code>l1_loss_forward</code>, <code>log_backward</code>, <code>log_forward</code>, <code>mse_loss_backward</code>, <code>mse_loss_forward</code>, <code>pow_backward</code>, <code>pow_forward</code>, <code>sqrt_backward</code>, <code>sqrt_forward</code>, <code>sub_backward</code>, and <code>sub_forward</code>), several data-dependent refusals, macOS and Metal 4 only</td></tr>
-<tr><td>wgpu</td><td>118 of 152 overrides: training and decode for the nanolab GPT; the Qwen3.5 hybrid ops (conv1d + SiLU, gated RMSNorm, partial RoPE, sigmoid, GDN log decay, chunked GDN) at a tolerance, not bits, with a Tape layer test; no SAM or encoder ops, no Qwen3.5 <code>TapeStepProvider</code> run on it</td><td>Refuses the ops listed below by name; head dim at most 256; CPU adapters refused unless opted in</td></tr>
+<tr><td>CPU (<code>CpuBackend</code>)</td><td>162 of 178 overrides (the remaining 16 are non-refusing trait defaults); every trait method computes (<code>ojas-cpu/src/backend.rs</code> has no <code>Unsupported</code>)</td><td>Slowest backend for GPU-sized work. bf16 accumulation is not available (README.md:69; see section 3)</td></tr>
+<tr><td>Metal (macOS only)</td><td>144 of 178 overrides (<code>docs/data/capabilities.json</code>)</td><td>Causal forward head dim up to 512, general/backward head dim up to 256, refusing trait default (<code>abs_backward</code>, <code>abs_forward</code>, <code>bce_loss_backward</code>, <code>bce_loss_forward</code>, <code>bce_with_logits_backward</code>, <code>bce_with_logits_forward</code>, <code>broadcast_div_backward</code>, <code>broadcast_div_forward</code>, <code>broadcast_sub_backward</code>, <code>broadcast_sub_forward</code>, <code>clamp_backward</code>, <code>clamp_forward</code>, <code>kl_div_backward</code>, <code>kl_div_forward</code>, <code>log_softmax_backward</code>, <code>log_softmax_forward</code>, <code>matmul_backward</code>, <code>matmul_forward</code>, <code>neg_backward</code>, <code>neg_forward</code>, <code>nll_loss_backward</code>, <code>nll_loss_forward</code>, <code>reduce_max</code>, <code>reduce_max_backward</code>, <code>reduce_min</code>, and <code>reduce_min_backward</code>), several data-dependent refusals, macOS and Metal 4 only</td></tr>
+<tr><td>wgpu</td><td>140 of 178 overrides: training and decode for the nanolab GPT; the Qwen3.5 hybrid ops (conv1d + SiLU, gated RMSNorm, partial RoPE, sigmoid, GDN log decay, chunked GDN) at a tolerance, not bits, with a Tape layer test; no SAM or encoder ops, no Qwen3.5 <code>TapeStepProvider</code> run on it</td><td>Refuses the ops listed below by name; head dim at most 256; CPU adapters refused unless opted in</td></tr>
 <tr><td>HIP</td><td>None. <code>ojas-hip</code> is a copy probe, not a <code>Backend</code></td><td>Planned only</td></tr>
 </tbody></table></div>
 <h3 id="11-cuda">1.1 CUDA <a class="anchor" href="#11-cuda" aria-label="Link to this section">#</a></h3>
@@ -203,7 +206,7 @@
 <p><code>ojas-hip</code> is a copy probe: <code>copy_roundtrip</code> (<code>ojas-hip/src/lib.rs:84</code>), no <code>Backend</code> impl (no <code>impl Backend for</code> hit in <code>ojas-hip/src</code>). The user recorded on 2026-10-08 that it will become a full backend on ROCm (docs/backends.md:165); the card is status backlog (tasks/gp-hip-backend.md). The <code>hip</code> feature is never built in CI because <code>hip-runtime-sys</code> 0.1.2 panics without <code>hip/hip_runtime_api.h</code> (<code>.github/workflows/test.yml:264-268</code>), and the local script skips HIP on macOS (<code>scripts/ci_local.sh</code>, &#34;ojas-hip check: not applicable on macOS&#34;).</p>
 <h3 id="14-metal">1.4 Metal <a class="anchor" href="#14-metal" aria-label="Link to this section">#</a></h3>
 <ul>
-<li><strong>Refusing methods.</strong> On main, Metal overrides 123 of 152 <code>Backend</code> methods; the refusing trait default is <code>div_backward</code>, <code>div_forward</code>, <code>dropout_backward</code>, <code>dropout_forward</code>, <code>exp_backward</code>, <code>exp_forward</code>, <code>group_norm_backward</code>, <code>huber_loss_backward</code>, <code>huber_loss_forward</code>, <code>l1_loss_backward</code>, <code>l1_loss_forward</code>, <code>log_backward</code>, <code>log_forward</code>, <code>mse_loss_backward</code>, <code>mse_loss_forward</code>, <code>pow_backward</code>, <code>pow_forward</code>, <code>sqrt_backward</code>, <code>sqrt_forward</code>, <code>sub_backward</code>, and <code>sub_forward</code> (and <code>autocast_region</code> is a trait default on every backend).
+<li><strong>Refusing methods.</strong> On main, Metal overrides 144 of 178 <code>Backend</code> methods; the refusing trait default is <code>abs_backward</code>, <code>abs_forward</code>, <code>bce_loss_backward</code>, <code>bce_loss_forward</code>, <code>bce_with_logits_backward</code>, <code>bce_with_logits_forward</code>, <code>broadcast_div_backward</code>, <code>broadcast_div_forward</code>, <code>broadcast_sub_backward</code>, <code>broadcast_sub_forward</code>, <code>clamp_backward</code>, <code>clamp_forward</code>, <code>kl_div_backward</code>, <code>kl_div_forward</code>, <code>log_softmax_backward</code>, <code>log_softmax_forward</code>, <code>matmul_backward</code>, <code>matmul_forward</code>, <code>neg_backward</code>, <code>neg_forward</code>, <code>nll_loss_backward</code>, <code>nll_loss_forward</code>, <code>reduce_max</code>, <code>reduce_max_backward</code>, <code>reduce_min</code>, and <code>reduce_min_backward</code> (and <code>autocast_region</code> is a trait default on every backend).
 </li>
 <li><strong>Data-dependent refusals (&#34;Partial&#34;).</strong> Examples: <code>conv2d_forward</code> refuses dilation other than 1 and groups other than 1 or depthwise; <code>chunked_gdn_forward</code> needs key dim 128 and a value dim that is a multiple of 16; <code>dequant_affine_bf16</code> refuses an operand window at a non-zero byte offset; an upload of a mapped buffer that is not a tessl <code>SharedBuf</code> is refused (docs/op-coverage.md, the UMA warning&#39;s 2026-11-02 update) (docs/op-coverage.md rows 266, 276 and 301).
 </li>
@@ -409,6 +412,7 @@
       <span>Pages are rendered from the repository's markdown; <a class="underline hover:text-white" href="https://github.com/bharathvbcr/ojas/tree/main/docs" rel="noopener">the markdown is the source</a>.</span>
     </div>
   </footer>
+  <script src="../assets/overflow-a11y.js"></script>
   <script src="../assets/reference.js"></script>
 </body>
 </html>

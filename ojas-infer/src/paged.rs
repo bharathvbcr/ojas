@@ -187,22 +187,27 @@ impl PagedKvPool {
         })
     }
 
+    /// Number of token slots per physical block.
     pub fn block_size(&self) -> usize {
         self.block_size
     }
 
+    /// Total number of physical blocks in the pool.
     pub fn num_blocks(&self) -> usize {
         self.num_blocks
     }
 
+    /// Number of currently unallocated physical blocks.
     pub fn free_blocks(&self) -> usize {
         self.free_blocks.len()
     }
 
+    /// Number of currently allocated physical blocks.
     pub fn used_blocks(&self) -> usize {
         self.num_blocks - self.free_blocks.len()
     }
 
+    /// Storage precision of the paged KV cache pool.
     pub fn kv_dtype(&self) -> KvCacheDType {
         self.kv_dtype
     }

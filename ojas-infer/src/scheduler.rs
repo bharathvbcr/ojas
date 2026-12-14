@@ -78,17 +78,24 @@ impl SequenceRequest {
 /// Output of a completed sequence.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SequenceOutput {
+    /// Identifier assigned when the sequence was submitted.
     pub id: SequenceId,
+    /// Generated token ids in emission order.
     pub generated: Vec<u32>,
+    /// Whether the sequence reached its stop condition (`eos` or `max_new_tokens`).
     pub finished: bool,
 }
 
 /// Summary of one [`ContinuousBatchScheduler::step`] iteration.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StepReport {
+    /// Number of prompt prefill tokens processed in this step.
     pub prefill_tokens: usize,
+    /// Number of autoregressive decode tokens processed in this step.
     pub decode_tokens: usize,
+    /// Number of sequences still active after this step.
     pub active_sequences: usize,
+    /// Sequences that completed during this step.
     pub completed: Vec<SequenceOutput>,
 }
 
@@ -218,18 +225,22 @@ impl<B: Backend> ContinuousBatchScheduler<B> {
         Ok(id)
     }
 
+    /// Underlying paged KV-cache pool.
     pub fn pool(&self) -> &PagedKvPool {
         &self.pool
     }
 
+    /// Number of currently active sequences.
     pub fn active_count(&self) -> usize {
         self.active.len()
     }
 
+    /// Number of queued sequences waiting for admission.
     pub fn waiting_count(&self) -> usize {
         self.waiting.len()
     }
 
+    /// Backend executing model forward passes.
     pub fn backend(&self) -> &B {
         self.eval.backend()
     }

@@ -92,7 +92,9 @@ const SCALE_FLOOR: f32 = 1e-7;
 /// Code width of an affine quantisation. Only 4 and 8 bits have goldens, so only they exist.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AffineBits {
+    /// `Q4` variant (q4).
     Q4,
+    /// `Q8` variant (q8).
     Q8,
 }
 
@@ -167,10 +169,12 @@ impl AffineSpec {
         }
     }
 
+    /// Executes or returns bits.
     pub fn bits(&self) -> AffineBits {
         self.bits
     }
 
+    /// Executes or returns group size.
     pub fn group_size(&self) -> usize {
         self.group_size
     }
@@ -301,14 +305,17 @@ impl AffineQuantized {
         })
     }
 
+    /// Executes or returns spec.
     pub fn spec(&self) -> AffineSpec {
         self.spec
     }
 
+    /// Executes or returns rows.
     pub fn rows(&self) -> usize {
         self.rows
     }
 
+    /// Executes or returns cols.
     pub fn cols(&self) -> usize {
         self.cols
     }
@@ -415,6 +422,7 @@ impl PlacedAffine {
         self.backend
     }
 
+    /// Executes or returns spec.
     pub fn spec(&self) -> AffineSpec {
         self.spec
     }
@@ -858,6 +866,7 @@ impl Fp8Spec {
         }
     }
 
+    /// Number of elements per quantisation group.
     pub fn group_size(&self) -> usize {
         self.group_size
     }
@@ -901,6 +910,7 @@ impl Fp8Spec {
 /// Per-row group count of a checked FP8 quantised matrix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fp8Geometry {
+    /// Number of quantisation groups per row.
     pub groups: usize,
 }
 
@@ -947,26 +957,32 @@ impl Fp8Quantized {
         })
     }
 
+    /// Quantisation specification.
     pub fn spec(&self) -> Fp8Spec {
         self.spec
     }
 
+    /// Number of rows in the matrix.
     pub fn rows(&self) -> usize {
         self.rows
     }
 
+    /// Number of columns in the matrix.
     pub fn cols(&self) -> usize {
         self.cols
     }
 
+    /// Quantised `Fp8E4m3` codes tensor `[rows, cols]`.
     pub fn data(&self) -> &Tensor {
         &self.data
     }
 
+    /// Per-group `Bf16` scale tensor `[rows, cols / group_size]`.
     pub fn scales(&self) -> &Tensor {
         &self.scales
     }
 
+    /// Total byte footprint of the quantised codes and scales.
     pub fn nbytes(&self) -> Result<usize, OjasError> {
         let d = self.data.num_elements()?;
         let s = self
@@ -978,6 +994,7 @@ impl Fp8Quantized {
             .ok_or_else(|| overflow("Fp8Quantized::nbytes", "total bytes"))
     }
 
+    /// Consume the wrapper and return `(data, scales)`.
     pub fn into_parts(self) -> (Tensor, Tensor) {
         (self.data, self.scales)
     }
@@ -1027,26 +1044,32 @@ pub struct PlacedFp8 {
 }
 
 impl PlacedFp8 {
+    /// Backend on which the weight is resident.
     pub fn backend(&self) -> BackendId {
         self.backend
     }
 
+    /// Quantisation specification.
     pub fn spec(&self) -> Fp8Spec {
         self.spec
     }
 
+    /// Number of rows in the matrix.
     pub fn rows(&self) -> usize {
         self.rows
     }
 
+    /// Number of columns in the matrix.
     pub fn cols(&self) -> usize {
         self.cols
     }
 
+    /// Device-resident `Fp8E4m3` codes tensor `[rows, cols]`.
     pub fn data(&self) -> &Tensor {
         &self.data
     }
 
+    /// Device-resident `Bf16` scale tensor `[rows, cols / group_size]`.
     pub fn scales(&self) -> &Tensor {
         &self.scales
     }

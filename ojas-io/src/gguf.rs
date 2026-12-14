@@ -34,11 +34,17 @@ const MAX_GGUF_DEPTH: usize = 4;
 /// Supported GGUF tensor element types (`ggml_type`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GgufDtype {
+    /// 32-bit IEEE 754 float (`ggml_type = 0`).
     F32,
+    /// 16-bit IEEE 754 float (`ggml_type = 1`).
     F16,
+    /// 4-bit block-quantized format (`ggml_type = 2`).
     Q4_0,
+    /// 8-bit block-quantized format (`ggml_type = 8`).
     Q8_0,
+    /// 16-bit bfloat16 (`ggml_type = 30`).
     Bf16,
+    /// 8-bit OCP FP8 E4M3FN (`ggml_type = 39`).
     F8E4m3,
 }
 
@@ -106,18 +112,31 @@ impl GgufDtype {
 /// Typed GGUF metadata value.
 #[derive(Clone, Debug, PartialEq)]
 pub enum GgufValue {
+    /// Unsigned 8-bit integer.
     U8(u8),
+    /// Signed 8-bit integer.
     I8(i8),
+    /// Unsigned 16-bit integer.
     U16(u16),
+    /// Signed 16-bit integer.
     I16(i16),
+    /// Unsigned 32-bit integer.
     U32(u32),
+    /// Signed 32-bit integer.
     I32(i32),
+    /// 32-bit float.
     F32(f32),
+    /// Boolean value.
     Bool(bool),
+    /// UTF-8 string.
     String(String),
+    /// Homogeneous array of metadata values.
     Array(Vec<GgufValue>),
+    /// Unsigned 64-bit integer.
     U64(u64),
+    /// Signed 64-bit integer.
     I64(i64),
+    /// 64-bit float.
     F64(f64),
 }
 
@@ -161,9 +180,11 @@ impl GgufValue {
 /// Metadata for one tensor in a parsed [`GgufFile`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GgufTensorInfo {
+    /// Tensor name.
     pub name: String,
     /// Row-major shape (`[outer, ..., inner]`), converted from GGUF's inner-first `ne`.
     pub shape: Vec<usize>,
+    /// Stored GGUF element type.
     pub dtype: GgufDtype,
     /// Byte offset relative to the start of the tensor data section.
     pub offset: u64,
@@ -484,22 +505,27 @@ impl GgufFile {
         Self::parse(buf)
     }
 
+    /// GGUF format version (2 or 3).
     pub fn version(&self) -> u32 {
         self.version
     }
 
+    /// Tensor data alignment in bytes.
     pub fn alignment(&self) -> usize {
         self.alignment
     }
 
+    /// Parsed key-value metadata map.
     pub fn metadata(&self) -> &BTreeMap<String, GgufValue> {
         &self.metadata
     }
 
+    /// All tensor descriptors in file order.
     pub fn tensors(&self) -> &[GgufTensorInfo] {
         &self.tensors
     }
 
+    /// Look up one tensor descriptor by name.
     pub fn tensor_info(&self, name: &str) -> Option<&GgufTensorInfo> {
         self.index.get(name).map(|&i| &self.tensors[i])
     }
@@ -610,10 +636,13 @@ impl GgufFile {
 
 /// One tensor entry for [`encode_gguf`].
 pub struct GgufTensorOut<'a> {
+    /// Tensor name.
     pub name: &'a str,
     /// Row-major shape (`[outer, ..., inner]`).
     pub shape: &'a [usize],
+    /// GGUF element type.
     pub dtype: GgufDtype,
+    /// Raw little-endian tensor payload bytes.
     pub data: &'a [u8],
 }
 

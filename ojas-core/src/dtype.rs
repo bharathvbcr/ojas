@@ -3,9 +3,13 @@
 /// v1 parameter storage is `F32`. See `docs/dtype-policy.md`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DType {
+    /// `F32` variant (f32).
     F32,
+    /// `Bf16` variant (bf16).
     Bf16,
+    /// `F16` variant (f16).
     F16,
+    /// `U32` variant (u32).
     U32,
     /// OCP FP8 E4M3FN (1 sign, 4 exponent bias 7, 3 mantissa, no infinities, max ±448.0).
     Fp8E4m3,

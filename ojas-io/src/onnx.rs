@@ -40,6 +40,7 @@ pub enum OnnxDtype {
 }
 
 impl OnnxDtype {
+    /// Decode an ONNX `TensorProto.DataType` discriminant.
     pub fn from_i32(v: i32) -> Result<Self, IoError> {
         match v {
             1 => Ok(Self::F32),
@@ -55,6 +56,7 @@ impl OnnxDtype {
         }
     }
 
+    /// Encode as an ONNX `TensorProto.DataType` discriminant.
     pub const fn to_i32(self) -> i32 {
         match self {
             Self::F32 => 1,
@@ -67,6 +69,7 @@ impl OnnxDtype {
         }
     }
 
+    /// Size of one element in bytes.
     pub const fn elem_bytes(self) -> usize {
         match self {
             Self::F32 | Self::I32 | Self::U32 => 4,
@@ -80,8 +83,11 @@ impl OnnxDtype {
 /// Summary metadata for one initializer in an [`OnnxModel`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OnnxTensorInfo {
+    /// Initializer name.
     pub name: String,
+    /// Tensor shape dimensions.
     pub shape: Vec<usize>,
+    /// ONNX element dtype.
     pub dtype: OnnxDtype,
 }
 
@@ -476,26 +482,32 @@ impl OnnxModel {
         Self::parse(&buf)
     }
 
+    /// ONNX IR version declared in the model header.
     pub fn ir_version(&self) -> i64 {
         self.ir_version
     }
 
+    /// Producer name string declared in the model header.
     pub fn producer_name(&self) -> &str {
         &self.producer_name
     }
 
+    /// Name of the ONNX graph.
     pub fn graph_name(&self) -> &str {
         &self.graph_name
     }
 
+    /// Declared `(domain, version)` opset imports.
     pub fn opset_imports(&self) -> &[(String, i64)] {
         &self.opset_imports
     }
 
+    /// Metadata descriptors for all initializers in the graph.
     pub fn initializers(&self) -> Vec<&OnnxTensorInfo> {
         self.initializers.iter().map(|s| &s.info).collect()
     }
 
+    /// Look up one initializer descriptor by name.
     pub fn initializer_info(&self, name: &str) -> Option<&OnnxTensorInfo> {
         self.index.get(name).map(|&i| &self.initializers[i].info)
     }
@@ -594,9 +606,13 @@ impl OnnxModel {
 
 /// One initializer entry for [`encode_onnx_model`].
 pub struct OnnxTensorOut<'a> {
+    /// Initializer name.
     pub name: &'a str,
+    /// Tensor shape dimensions.
     pub shape: &'a [usize],
+    /// ONNX element dtype.
     pub dtype: OnnxDtype,
+    /// Raw little-endian tensor payload bytes.
     pub data: &'a [u8],
 }
 
