@@ -68,10 +68,12 @@ pub const RNG_STATE_BYTES: usize = 16;
 /// Any other length, version or generator is refused, never migrated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SamplerRngState {
+    /// Seed (`seed`).
     pub seed: u64,
 }
 
 impl SamplerRngState {
+    /// Executes or returns encode.
     pub fn encode(&self) -> [u8; RNG_STATE_BYTES] {
         let mut out = [0u8; RNG_STATE_BYTES];
         out[0..4].copy_from_slice(&RNG_STATE_VERSION.to_le_bytes());
@@ -80,6 +82,7 @@ impl SamplerRngState {
         out
     }
 
+    /// Executes or returns decode.
     pub fn decode(bytes: &[u8]) -> Result<Self, DataError> {
         let bytes: &[u8; RNG_STATE_BYTES] = bytes.try_into().map_err(|_| {
             DataError::new(format!(
@@ -114,11 +117,13 @@ impl SamplerRngState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+/// Struct `SamplerConfig`.
 pub struct SamplerConfig {
     /// `T`, tokens per row of `x` and of `y`.
     pub seq_len: usize,
     /// `B`, rows per batch.
     pub batch: usize,
+    /// Seed (`seed`).
     pub seed: u64,
 }
 
@@ -126,13 +131,18 @@ pub struct SamplerConfig {
 /// `i < seq_len - 1`, and `y[r][seq_len - 1]` is the token after the window.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Batch {
+    /// X (`x`).
     pub x: Vec<u32>,
+    /// Y (`y`).
     pub y: Vec<u32>,
+    /// Batch (`batch`).
     pub batch: usize,
+    /// Seq len (`seq_len`).
     pub seq_len: usize,
 }
 
 #[derive(Debug)]
+/// Struct `BatchSampler`.
 pub struct BatchSampler<'a> {
     bin: &'a TokenBin,
     cfg: SamplerConfig,
@@ -348,14 +358,20 @@ pub struct PackedSamplerConfig {
 /// `pack_tokens`, `seq_len`, shard count, or total window count).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PackedSamplerState {
+    /// Permutation seed used to shuffle windows.
     pub seed: u64,
+    /// Maximum token budget per packed batch.
     pub pack_tokens: u32,
+    /// Fixed window length drawn from shards.
     pub seq_len: u32,
+    /// Number of token shards in the corpus.
     pub shard_count: u32,
+    /// Total number of windows across all shards.
     pub total_windows: u64,
 }
 
 impl PackedSamplerState {
+    /// Encode the sampler state into a fixed-size versioned binary record.
     pub fn encode(&self) -> [u8; PACKED_STATE_BYTES] {
         let mut out = [0u8; PACKED_STATE_BYTES];
         out[0..4].copy_from_slice(&PACKED_STATE_VERSION.to_le_bytes());
@@ -368,6 +384,7 @@ impl PackedSamplerState {
         out
     }
 
+    /// Decode a versioned binary record produced by [`Self::encode`].
     pub fn decode(bytes: &[u8]) -> Result<Self, DataError> {
         let bytes: &[u8; PACKED_STATE_BYTES] = bytes.try_into().map_err(|_| {
             DataError::new(format!(
@@ -443,8 +460,11 @@ impl PackedSamplerState {
 /// [`ojas_core::Budget`] for its entire lifetime.
 #[derive(Debug)]
 pub struct PackedBatch {
+    /// Concatenated input token ids for all packed segments.
     pub tokens: Vec<u32>,
+    /// Concatenated next-token targets aligned with `tokens`.
     pub targets: Vec<u32>,
+    /// Cumulative segment boundary offsets (`[0, ..., tokens.len()]`).
     pub cu_seqlens: Vec<u32>,
     /// Deterministic post-pack cursor (save in checkpoint after consuming).
     pub cursor: DataCursor,
@@ -482,6 +502,7 @@ pub struct MultiShardPacker {
 }
 
 impl MultiShardPacker {
+    /// Construct a new packer starting at the beginning of epoch 0.
     pub fn new(
         shards: Vec<std::sync::Arc<TokenBin>>,
         cfg: PackedSamplerConfig,
@@ -490,6 +511,7 @@ impl MultiShardPacker {
         Self::resume(shards, cfg, DataCursor::default(), None, budget)
     }
 
+    /// Resume a packer at `cursor`, validating optional checkpoint `state`.
     pub fn resume(
         shards: Vec<std::sync::Arc<TokenBin>>,
         cfg: PackedSamplerConfig,
@@ -572,10 +594,12 @@ impl MultiShardPacker {
         })
     }
 
+    /// Total number of `seq_len` windows across all configured shards.
     pub fn total_windows(&self) -> u64 {
         self.total_windows
     }
 
+    /// Current deterministic cursor position in the multi-shard stream.
     pub fn cursor(&self) -> DataCursor {
         DataCursor {
             shard: self.epoch,
@@ -583,6 +607,7 @@ impl MultiShardPacker {
         }
     }
 
+    /// Snapshot of the versioned sampler configuration and shard geometry.
     pub fn state(&self) -> PackedSamplerState {
         PackedSamplerState {
             seed: self.cfg.seed,
@@ -730,6 +755,7 @@ pub struct PrefetchSampler {
 }
 
 impl PrefetchSampler {
+    /// Spawn a background worker thread prefetching packed batches from `cursor`.
     pub fn spawn(
         shards: Vec<std::sync::Arc<TokenBin>>,
         cfg: PackedSamplerConfig,
@@ -763,6 +789,7 @@ impl PrefetchSampler {
         })
     }
 
+    /// Versioned sampler state captured when the worker was spawned.
     pub fn state(&self) -> PackedSamplerState {
         self.state
     }

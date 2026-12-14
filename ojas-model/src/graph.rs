@@ -44,7 +44,9 @@ pub trait Graph {
     /// The tensor behind `v`.
     fn tensor<'a>(&'a self, v: &'a Self::V) -> Result<&'a Tensor, OjasError>;
 
+    /// Executes or returns embedding.
     fn embedding(&mut self, table: &Self::V, ids: &Tensor) -> Result<Self::V, OjasError>;
+    /// Executes or returns linear.
     fn linear(&mut self, x: &Self::V, w: &Self::V) -> Result<Self::V, OjasError>;
     /// `x @ W^T` over the frozen, resident affine-quantised weight `q` (never held dense): the
     /// dequantisation to a bf16 `[out, in]` transient and the same `linear_forward` a frozen
@@ -53,8 +55,11 @@ pub trait Graph {
     /// ([`OjasError::Placement`] otherwise) and `x` must end in `q.cols()`
     /// ([`OjasError::Shape`]).
     fn linear_q(&mut self, x: &Self::V, q: &PlacedAffine) -> Result<Self::V, OjasError>;
+    /// Executes or returns rms norm.
     fn rms_norm(&mut self, x: &Self::V, w: &Self::V, eps: f32) -> Result<Self::V, OjasError>;
+    /// Executes or returns rope.
     fn rope(&mut self, x: &Self::V, cos: &Tensor, sin: &Tensor) -> Result<Self::V, OjasError>;
+    /// Executes or returns permute.
     fn permute(&mut self, x: &Self::V, dims: &[usize]) -> Result<Self::V, OjasError>;
     /// Causal SDPA. Query is head-major `[B, H, T, D]`; key and value are
     /// `[B, Hkv, T, D]`, with `H` a positive multiple of `Hkv`. With a
@@ -89,7 +94,9 @@ pub trait Graph {
     ) -> Result<Self::V, OjasError>;
     /// Value residual `(1 - s) v + s v0`, `s = sigmoid(lambda)`.
     fn vres(&mut self, v: &Self::V, v0: &Self::V, lambda: &Self::V) -> Result<Self::V, OjasError>;
+    /// Executes or returns silu.
     fn silu(&mut self, x: &Self::V) -> Result<Self::V, OjasError>;
+    /// Executes or returns sigmoid.
     fn sigmoid(&mut self, x: &Self::V) -> Result<Self::V, OjasError>;
     /// Elementwise `tanh` ([`ojas_core::BackendFloat::tanh_forward`]).
     fn tanh(&mut self, x: &Self::V) -> Result<Self::V, OjasError>;
@@ -191,7 +198,9 @@ pub trait Graph {
         cos: &Tensor,
         sin: &Tensor,
     ) -> Result<Self::V, OjasError>;
+    /// Executes or returns mul.
     fn mul(&mut self, a: &Self::V, b: &Self::V) -> Result<Self::V, OjasError>;
+    /// Executes or returns add.
     fn add(&mut self, x: &Self::V, y: &Self::V) -> Result<Self::V, OjasError>;
     /// `base + x @ w^T` through [`ojas_core::BackendFloat::linear_accumulate`]: the value (and,
     /// on a tape, the gradients) of [`Graph::linear`] of `x` and `w` followed by [`Graph::add`]
@@ -452,10 +461,12 @@ pub struct Eval<B: Backend> {
 }
 
 impl<B: Backend> Eval<B> {
+    /// Creates a new instance.
     pub fn new(backend: B) -> Self {
         Self { backend }
     }
 
+    /// Executes or returns backend.
     pub fn backend(&self) -> &B {
         &self.backend
     }
@@ -480,6 +491,46 @@ impl<B: Backend> Eval<B> {
         at: usize,
     ) -> Result<(), OjasError> {
         self.backend.kv_cache_write(cache, src, at)
+    }
+
+    /// [`ojas_core::BackendModule::chunked_gdn_forward`] with an optional
+    /// recurrent `initial_state` `[B, H, Dk, Dv]`, returning `(output,
+    /// final_state)`.
+    pub fn gdn_with_state(
+        &mut self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        g: &Tensor,
+        beta: &Tensor,
+        initial_state: Option<&Tensor>,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        let out = self.backend.chunked_gdn_forward(GdnInputs {
+            q,
+            k,
+            v,
+            g,
+            beta,
+            initial_state,
+            cu_seqlens: None,
+        })?;
+        Ok((out.output, out.final_state))
+    }
+
+    /// [`ojas_core::BackendFloat::concat`]: concatenate `inputs` along `axis`.
+    pub fn concat(&mut self, inputs: &[&Tensor], axis: usize) -> Result<Tensor, OjasError> {
+        self.backend.concat(inputs, axis)
+    }
+
+    /// [`ojas_core::BackendFloat::slice`]: copy `start..start + len` along `axis`.
+    pub fn slice(
+        &mut self,
+        input: &Tensor,
+        axis: usize,
+        start: usize,
+        len: usize,
+    ) -> Result<Tensor, OjasError> {
+        self.backend.slice(input, axis, start, len)
     }
 }
 

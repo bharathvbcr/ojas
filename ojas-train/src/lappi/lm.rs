@@ -20,8 +20,11 @@ use super::trainer::{
 /// One sequence: `tokens` are fed, position `i` of the first `targets.len()` predicts `targets[i]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowBatch {
+    /// Index (`index`).
     pub index: u64,
+    /// Tokens (`tokens`).
     pub tokens: Vec<u32>,
+    /// Targets (`targets`).
     pub targets: Vec<u32>,
 }
 
@@ -84,6 +87,7 @@ pub struct NextToken {
 }
 
 impl NextToken {
+    /// Creates a new instance.
     pub fn new(accum: u32) -> Result<Self, TrainError> {
         if accum == 0 {
             return Err(TrainError::Refused(
@@ -193,9 +197,13 @@ impl Objective for NextToken {
 /// and `cu_seqlens` (`[0, ..., T_total]`, length `S + 1`) marks segment boundaries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackedWindowBatch {
+    /// Zero-based micro-batch index within the epoch.
     pub index: u64,
+    /// Concatenated input token ids for all packed segments.
     pub tokens: Vec<u32>,
+    /// Concatenated next-token targets aligned with `tokens`.
     pub targets: Vec<u32>,
+    /// Cumulative segment boundary offsets (`[0, ..., tokens.len()]`).
     pub cu_seqlens: Vec<u32>,
 }
 
@@ -225,6 +233,7 @@ pub struct PackedNextToken {
 }
 
 impl PackedNextToken {
+    /// Construct a packed next-token objective over `accum` micro-batches per optimizer step.
     pub fn new(accum: u32) -> Result<Self, TrainError> {
         if accum == 0 {
             return Err(TrainError::Refused(

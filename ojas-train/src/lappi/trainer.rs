@@ -39,15 +39,15 @@ use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 
-use ojas_io::json::{DEFAULT_MAX_INPUT_BYTES, JsonValue as Value, parse_json};
-use ojas_io::sha256::{Sha256, Sha256State, handle_sha256_hex, sha256};
-use ojas_io::{IoError, open_nofollow, read_regular_text};
+use ojas_io::json::{parse_json, JsonValue as Value, DEFAULT_MAX_INPUT_BYTES};
+use ojas_io::sha256::{handle_sha256_hex, sha256, Sha256, Sha256State};
+use ojas_io::{open_nofollow, read_regular_text, IoError};
 
-use super::adamw::{EntryState, Moments, adamw_entry_check};
-use super::pyjson::{CANONICAL, PyJsonError, dumps, float_fromhex, float_hex, obj};
+use super::adamw::{adamw_entry_check, EntryState, Moments};
+use super::pyjson::{dumps, float_fromhex, float_hex, obj, PyJsonError, CANONICAL};
 use super::recipe::{self, OptimizerRecipe};
 use super::run_control::{
-    Clock, ConsumedPrefix, LossLog, LossPoint, RunClock, RunControlError, WallClockCap, hex,
+    hex, Clock, ConsumedPrefix, LossLog, LossPoint, RunClock, RunControlError, WallClockCap,
 };
 use super::schedule::{Decay, LrSchedule, ScheduleError};
 use super::step::{
@@ -81,15 +81,21 @@ const MAX_PROVIDER_FILES: usize = 4096;
 const MAX_PROVIDER_DEPTH: usize = 8;
 
 #[derive(Debug, Clone, PartialEq)]
+/// Enumeration `TrainError`.
 pub enum TrainError {
     /// `TrainerContractViolation`: the run was asked to do something its contract forbids.
     Refused(String),
     /// A non-finite loss or gradient norm. The step it belongs to was not applied.
     NonFinite(String),
+    /// `Step` variant (step).
     Step(StepError),
+    /// `Schedule` variant (schedule).
     Schedule(ScheduleError),
+    /// `RunControl` variant (run control).
     RunControl(RunControlError),
+    /// `Json` variant (json).
     Json(PyJsonError),
+    /// `Io` variant (io).
     Io(String),
 }
 
@@ -386,18 +392,26 @@ pub trait HostParams {
 /// One sequence of a micro-batch, as the objective plans it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SequenceWork {
+    /// Tokens (`tokens`).
     pub tokens: Vec<u32>,
+    /// Positions (`positions`).
     pub positions: Vec<u32>,
+    /// Targets (`targets`).
     pub targets: Vec<u32>,
+    /// Hidden at (`hidden_at`).
     pub hidden_at: Vec<u32>,
 }
 
 /// What a micro-batch contributed to the run's counters.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BatchCounts {
+    /// Supervised tokens (`supervised_tokens`).
     pub supervised_tokens: u64,
+    /// Span rows (`span_rows`).
     pub span_rows: u64,
+    /// Padded positions (`padded_positions`).
     pub padded_positions: u64,
+    /// Total positions (`total_positions`).
     pub total_positions: u64,
 }
 
@@ -413,8 +427,11 @@ impl BatchCounts {
 /// A micro-batch's plan: its sequences, the scale of the provider's own row loss, its counts.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MicroBatchPlan {
+    /// Sequences (`sequences`).
     pub sequences: Vec<SequenceWork>,
+    /// Row scale (`row_scale`).
     pub row_scale: f32,
+    /// Counts (`counts`).
     pub counts: BatchCounts,
 }
 
@@ -422,17 +439,24 @@ pub struct MicroBatchPlan {
 /// [`StepProvider`] supports packed execution ([`StepProvider::supports_packed`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PackedBatchPlan<'a> {
+    /// Borrowed concatenated input token ids.
     pub tokens: &'a [u32],
+    /// Borrowed concatenated target token ids.
     pub targets: &'a [u32],
+    /// Cumulative segment boundary offsets (`[0, ..., tokens.len()]`).
     pub cu_seqlens: Cow<'a, [u32]>,
+    /// Loss scale applied to every scored row in this packed micro-batch.
     pub row_scale: f32,
+    /// Row and token counts contributed by this micro-batch.
     pub counts: BatchCounts,
 }
 
 /// A micro-batch's loss and its named channels (Lappi: `letter`, `span`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MicroLoss {
+    /// Total (`total`).
     pub total: f64,
+    /// Channels (`channels`).
     pub channels: Vec<(String, f64)>,
 }
 
@@ -440,6 +464,7 @@ pub struct MicroLoss {
 /// and how the micro-batch's loss is formed. Lappi's letter + span objective is
 /// `LetterSpanObjective` (the `objective` module).
 pub trait Objective {
+    /// Public item.
     type Batch: ConsumedBatch;
 
     /// The ledger's run kind (`ft`).
@@ -483,8 +508,11 @@ pub trait Objective {
 /// Why a loop stopped (`TerminationReason`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Termination {
+    /// `DataExhausted` variant (data exhausted).
     DataExhausted,
+    /// `StepsExhausted` variant (steps exhausted).
     StepsExhausted,
+    /// `WallClockCap` variant (wall clock cap).
     WallClockCap,
     /// [`EtaRule`]: the projected run would not finish inside the cap, so it stopped early
     /// rather than be cut off by it.
@@ -492,6 +520,7 @@ pub enum Termination {
 }
 
 impl Termination {
+    /// Executes or returns as str.
     pub fn as_str(&self) -> &'static str {
         match self {
             Termination::DataExhausted => "data_exhausted",
@@ -520,7 +549,9 @@ impl Termination {
 /// was projected by the process that took that step, and is not projected again.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EtaRule {
+    /// At step (`at_step`).
     pub at_step: u64,
+    /// Margin s (`margin_s`).
     pub margin_s: f64,
 }
 
@@ -569,17 +600,24 @@ impl EtaRule {
 /// Write a checkpoint every `every` optimizer steps (and at the end) into `dir`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckpointPolicy {
+    /// Dir (`dir`).
     pub dir: PathBuf,
+    /// Every (`every`).
     pub every: u64,
 }
 
 /// Everything about a run that is recipe rather than data.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrainConfig {
+    /// Schedule (`schedule`).
     pub schedule: LrSchedule,
+    /// Cap (`cap`).
     pub cap: WallClockCap,
+    /// Grad accum (`grad_accum`).
     pub grad_accum: u32,
+    /// Optimizer (`optimizer`).
     pub optimizer: OptimizerRecipe,
+    /// Max grad norm (`max_grad_norm`).
     pub max_grad_norm: f64,
     /// The epoch this call trains. [`train`] runs exactly one; [`train_epochs`] sets it itself.
     pub epoch: u64,
@@ -587,46 +625,66 @@ pub struct TrainConfig {
     /// `total_steps` covers all of them. A checkpoint of a run of more than one epoch records it,
     /// and a resume of another count is refused; a one-epoch checkpoint records nothing.
     pub epochs: u64,
+    /// Seed (`seed`).
     pub seed: u64,
+    /// Checkpoint (`checkpoint`).
     pub checkpoint: Option<CheckpointPolicy>,
+    /// Eta (`eta`).
     pub eta: Option<EtaRule>,
 }
 
 /// One optimizer step, as it was taken.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StepRecord {
+    /// Optimizer step (`optimizer_step`).
     pub optimizer_step: u64,
+    /// Lr (`lr`).
     pub lr: f64,
+    /// Loss (`loss`).
     pub loss: f64,
     /// The global gradient norm before clipping (tower and host together).
     pub grad_norm: f64,
+    /// Clip coefficient (`clip_coefficient`).
     pub clip_coefficient: f64,
 }
 
 /// Handed to `on_progress` after every optimizer step.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Progress {
+    /// Record (`record`).
     pub record: StepRecord,
+    /// Total steps (`total_steps`).
     pub total_steps: u64,
+    /// Micro batches (`micro_batches`).
     pub micro_batches: u64,
+    /// Elapsed s (`elapsed_s`).
     pub elapsed_s: f64,
 }
 
 /// What a loop did, and why it stopped.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrainResult {
+    /// Termination (`termination`).
     pub termination: Termination,
+    /// Optimizer steps (`optimizer_steps`).
     pub optimizer_steps: u64,
+    /// Micro batches (`micro_batches`).
     pub micro_batches: u64,
+    /// Counts (`counts`).
     pub counts: BatchCounts,
+    /// Loss log (`loss_log`).
     pub loss_log: LossLog,
+    /// Steps (`steps`).
     pub steps: Vec<StepRecord>,
     /// Per micro-batch, per channel, in consumption order.
     pub channel_log: Vec<(String, Vec<f64>)>,
+    /// Consumed digest (`consumed_digest`).
     pub consumed_digest: String,
+    /// Consumed n (`consumed_n`).
     pub consumed_n: u64,
     /// The next batch index (`Position.index`).
     pub next_index: u64,
+    /// Wall clock s (`wall_clock_s`).
     pub wall_clock_s: f64,
     /// The checkpoint written at the end, if a policy was given.
     pub final_checkpoint: Option<PathBuf>,
@@ -635,6 +693,7 @@ pub struct TrainResult {
 }
 
 impl TrainResult {
+    /// Executes or returns loss log digest.
     pub fn loss_log_digest(&self) -> Result<String, PyJsonError> {
         self.loss_log.digest()
     }
@@ -645,7 +704,9 @@ impl TrainResult {
 /// ([`ConsumedPrefix::continuing`]), so the digest is never reset between epochs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EpochLink {
+    /// Digest (`digest`).
     pub digest: String,
+    /// N (`n`).
     pub n: u64,
 }
 
@@ -658,20 +719,31 @@ impl EpochLink {
 /// A checkpoint read back: where the run was and what it had done.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResumeState {
+    /// Dir (`dir`).
     pub dir: PathBuf,
+    /// Epoch (`epoch`).
     pub epoch: u64,
     /// How many epochs the run this checkpoint belongs to has (1 when it recorded none).
     pub epochs: u64,
     /// `None` in epoch 0; in a later epoch, what the earlier epochs consumed.
     pub epoch_link: Option<EpochLink>,
+    /// Next index (`next_index`).
     pub next_index: u64,
+    /// Optimizer step (`optimizer_step`).
     pub optimizer_step: u64,
+    /// Seed (`seed`).
     pub seed: u64,
+    /// Schedule (`schedule`).
     pub schedule: LrSchedule,
+    /// Grad accum (`grad_accum`).
     pub grad_accum: u32,
+    /// Loss log (`loss_log`).
     pub loss_log: LossLog,
+    /// Steps (`steps`).
     pub steps: Vec<StepRecord>,
+    /// Channel log (`channel_log`).
     pub channel_log: Vec<(String, Vec<f64>)>,
+    /// Consumed digest (`consumed_digest`).
     pub consumed_digest: String,
     /// Total batches folded up to this checkpoint.
     pub consumed_n: u64,
@@ -683,7 +755,9 @@ pub struct ResumeState {
     /// moves the position (epoch, index, digest) and never this, so a resume hands the provider
     /// the context its files record, not the next epoch's.
     pub provider_context: CheckpointContext,
+    /// Host entries (`host_entries`).
     pub host_entries: Vec<ParamSpec>,
+    /// Host values (`host_values`).
     pub host_values: Vec<Vec<f32>>,
     /// Each host entry's moments and its own AdamW step count.
     pub host_state: Vec<EntryState>,
@@ -692,6 +766,7 @@ pub struct ResumeState {
 /// Optional callbacks.
 #[derive(Default)]
 pub struct Hooks<'h> {
+    /// On progress (`on_progress`).
     pub on_progress: Option<&'h mut dyn FnMut(&Progress)>,
 }
 
@@ -1011,17 +1086,17 @@ where
     // Every per-entry number the optimizer uses comes out of this one table (Amendment 2 (ii)).
     let table = match rule {
         TableRule::Full => {
-            if !host_entries.is_empty()
-                && let Some(leaf) = entries.iter().find(|e| is_lora_adapter_leaf(&e.name))
-            {
-                return Err(TrainError::Refused(format!(
-                    "{} is a LoRA adapter leaf and the objective holds {} host entries: the full \
-                     optimizer table would train the heads at the adapters' rate, not the LoRA \
-                     recipe's {}x; run it through train_with_table(TableRule::Lora)",
-                    leaf.name,
-                    host_entries.len(),
-                    recipe::HEAD_LR_SCALE
-                )));
+            if !host_entries.is_empty() {
+                if let Some(leaf) = entries.iter().find(|e| is_lora_adapter_leaf(&e.name)) {
+                    return Err(TrainError::Refused(format!(
+                        "{} is a LoRA adapter leaf and the objective holds {} host entries: the full \
+                         optimizer table would train the heads at the adapters' rate, not the LoRA \
+                         recipe's {}x; run it through train_with_table(TableRule::Lora)",
+                        leaf.name,
+                        host_entries.len(),
+                        recipe::HEAD_LR_SCALE
+                    )));
+                }
             }
             recipe::optimizer_table(&entries, &host_entries, &cfg.optimizer)?
         }
@@ -1172,15 +1247,14 @@ where
                 )));
             };
             let b = b?;
-            if skipped == 0
-                && b.index() == start_index
-                && let Some((st, n)) = resume_prefix_state
-            {
-                // O(1) resume: the source seeked directly to `start_index`, and the
-                // checkpoint recorded the intermediate SHA-256 prefix state.
-                consumed = ConsumedPrefix::from_snapshot(st, n)?;
-                pending = Some(b);
-                break;
+            if skipped == 0 && b.index() == start_index {
+                if let Some((st, n)) = resume_prefix_state {
+                    // O(1) resume: the source seeked directly to `start_index`, and the
+                    // checkpoint recorded the intermediate SHA-256 prefix state.
+                    consumed = ConsumedPrefix::from_snapshot(st, n)?;
+                    pending = Some(b);
+                    break;
+                }
             }
             if skipped >= max_micro {
                 return Err(TrainError::Refused(format!(
@@ -1202,14 +1276,14 @@ where
             break;
         }
     }
-    if let Some(want) = &resume_digest
-        && &consumed.hexdigest() != want
-    {
-        return Err(TrainError::Refused(format!(
-            "the {start_index} batch(es) before the resume point hash to {} but the checkpoint \
-             recorded {want}: same seed and epoch, different batches",
-            consumed.hexdigest()
-        )));
+    if let Some(want) = &resume_digest {
+        if &consumed.hexdigest() != want {
+            return Err(TrainError::Refused(format!(
+                "the {start_index} batch(es) before the resume point hash to {} but the checkpoint \
+                 recorded {want}: same seed and epoch, different batches",
+                consumed.hexdigest()
+            )));
+        }
     }
 
     let mut group = Group {
@@ -1259,21 +1333,26 @@ where
             },
         };
         let index = batch.index();
-        if let Some(last) = last_index
-            && index <= last
-        {
-            return Err(TrainError::Refused(format!(
-                "batch index {index} follows {last}; indices within an epoch are strictly increasing"
-            )));
+        if let Some(last) = last_index {
+            if index <= last {
+                return Err(TrainError::Refused(format!(
+                    "batch index {index} follows {last}; indices within an epoch are strictly increasing"
+                )));
+            }
         }
         last_index = Some(index);
         batch.fold_into(&mut consumed)?;
 
-        let (batch_counts, row_sums) = if provider.supports_packed()
-            && let Some(packed_plan) = objective.plan_packed(&batch)?
-        {
-            if first_in_group && let Some(h) = objective.host() {
-                h.zero_grads();
+        let packed_plan = if provider.supports_packed() {
+            objective.plan_packed(&batch)?
+        } else {
+            None
+        };
+        let (batch_counts, row_sums) = if let Some(packed_plan) = packed_plan {
+            if first_in_group {
+                if let Some(h) = objective.host() {
+                    h.zero_grads();
+                }
             }
             let mode = if first_in_group {
                 BankMode::Overwrite
@@ -1310,8 +1389,10 @@ where
                     "batch {index} planned no sequence"
                 )));
             }
-            if first_in_group && let Some(h) = objective.host() {
-                h.zero_grads();
+            if first_in_group {
+                if let Some(h) = objective.host() {
+                    h.zero_grads();
+                }
             }
             let width = provider.hidden_size();
             let passes = row_passes(provider, &plan.sequences)?;
@@ -1538,14 +1619,15 @@ where
                 )?);
             }
         }
-        if let Some(eta) = &cfg.eta
-            && let Some(projected) =
+        if let Some(eta) = &cfg.eta {
+            if let Some(projected) =
                 eta.projection(optimizer_step, first_step, total_steps, clock.elapsed_s()?)
-        {
-            eta_projected_s = Some(projected);
-            if eta.stops(projected, cfg.cap.cap_s()) {
-                termination = Termination::EtaRule;
-                break;
+            {
+                eta_projected_s = Some(projected);
+                if eta.stops(projected, cfg.cap.cap_s()) {
+                    termination = Termination::EtaRule;
+                    break;
+                }
             }
         }
     }
@@ -1557,14 +1639,15 @@ where
         // after an epoch advance that the cap then stopped) has nothing to add to the checkpoint
         // it resumed from, when that one is already this call's step in this call's directory:
         // that checkpoint is its resume point, not a name to refuse.
-        if optimizer_step == first_step
-            && last_checkpoint.is_none()
-            && let Some(from) = &resumed_from
-            && from.parent() == Some(policy.dir.as_path())
-            && from.file_name().and_then(|n| n.to_str())
-                == Some(checkpoint_name(optimizer_step).as_str())
-        {
-            last_checkpoint = Some(from.clone());
+        if optimizer_step == first_step && last_checkpoint.is_none() {
+            if let Some(from) = &resumed_from {
+                if from.parent() == Some(policy.dir.as_path())
+                    && from.file_name().and_then(|n| n.to_str())
+                        == Some(checkpoint_name(optimizer_step).as_str())
+                {
+                    last_checkpoint = Some(from.clone());
+                }
+            }
         }
         let already = last_checkpoint.as_ref().is_some_and(|p| {
             p.file_name().and_then(|n| n.to_str()) == Some(checkpoint_name(optimizer_step).as_str())
@@ -1619,7 +1702,9 @@ where
 /// The count is the caller's plan (the loop cannot know it: a truncated source also ends with
 /// `DataExhausted`); it is what proves an epoch finished before the next one starts.
 pub struct EpochSource<I> {
+    /// Batches (`batches`).
     pub batches: I,
+    /// Count (`count`).
     pub count: u64,
 }
 
@@ -1731,17 +1816,16 @@ where
     // NotFound once that call took over.
     loop {
         let EpochSource { batches, count } = source(epoch)?;
-        if let Some(s) = &state
-            && s.next_index == count
-            && epoch + 1 < cfg.epochs
-        {
-            // Cut exactly at an epoch's end: nothing of this epoch is left to train.
-            state = state
-                .take()
-                .map(|s| s.advance_to_epoch(epoch + 1, count))
-                .transpose()?;
-            epoch += 1;
-            continue;
+        if let Some(s) = &state {
+            if s.next_index == count && epoch + 1 < cfg.epochs {
+                // Cut exactly at an epoch's end: nothing of this epoch is left to train.
+                state = state
+                    .take()
+                    .map(|s| s.advance_to_epoch(epoch + 1, count))
+                    .transpose()?;
+                epoch += 1;
+                continue;
+            }
         }
         let mut epoch_cfg = cfg.clone();
         epoch_cfg.epoch = epoch;
@@ -2072,10 +2156,10 @@ fn write_checkpoint<P: StepProvider, O: Objective>(
     sync_dir(&staging)?;
     fs::rename(&staging, &final_dir).map_err(|e| io(&final_dir, e))?;
     sync_dir(dir)?;
-    if let Some(prev) = previous
-        && prev != final_dir
-    {
-        fs::remove_dir_all(prev).map_err(|e| io(prev, e))?;
+    if let Some(prev) = previous {
+        if prev != final_dir {
+            fs::remove_dir_all(prev).map_err(|e| io(prev, e))?;
+        }
     }
     Ok(final_dir)
 }
@@ -2454,42 +2538,40 @@ impl ResumeState {
             .map_err(|_| TrainError::Refused("consumed_digest".into()))?
             .to_string();
         let consumed_n = as_u64(&v, "consumed_n", p)?;
-        let consumed_prefix_state = match v
-            .field_opt("consumed_prefix_state")
-            .map_err(|e| io(p, e))?
-        {
-            None => None,
-            Some(raw) => {
-                let s = raw.as_str().map_err(|_| {
-                    TrainError::Refused(format!(
-                        "{}: consumed_prefix_state is not a hex string",
-                        p.display()
-                    ))
-                })?;
-                let bytes = unhex_bytes(s).ok_or_else(|| {
-                    TrainError::Refused(format!(
-                        "{}: consumed_prefix_state is not valid hex",
-                        p.display()
-                    ))
-                })?;
-                let st = Sha256State::from_bytes(&bytes).map_err(|e| {
-                    TrainError::Refused(format!(
-                        "{}: consumed_prefix_state is not a valid SHA-256 snapshot: {e}",
-                        p.display()
-                    ))
-                })?;
-                let restored_digest =
-                    ConsumedPrefix::from_snapshot(st.clone(), consumed_n)?.hexdigest();
-                if restored_digest != consumed_digest {
-                    return Err(TrainError::Refused(format!(
+        let consumed_prefix_state =
+            match v.field_opt("consumed_prefix_state").map_err(|e| io(p, e))? {
+                None => None,
+                Some(raw) => {
+                    let s = raw.as_str().map_err(|_| {
+                        TrainError::Refused(format!(
+                            "{}: consumed_prefix_state is not a hex string",
+                            p.display()
+                        ))
+                    })?;
+                    let bytes = unhex_bytes(s).ok_or_else(|| {
+                        TrainError::Refused(format!(
+                            "{}: consumed_prefix_state is not valid hex",
+                            p.display()
+                        ))
+                    })?;
+                    let st = Sha256State::from_bytes(&bytes).map_err(|e| {
+                        TrainError::Refused(format!(
+                            "{}: consumed_prefix_state is not a valid SHA-256 snapshot: {e}",
+                            p.display()
+                        ))
+                    })?;
+                    let restored_digest =
+                        ConsumedPrefix::from_snapshot(st.clone(), consumed_n)?.hexdigest();
+                    if restored_digest != consumed_digest {
+                        return Err(TrainError::Refused(format!(
                         "{}: consumed_prefix_state hashes to {restored_digest}, disagreeing with \
                          consumed_digest {consumed_digest}",
                         p.display()
                     )));
+                    }
+                    Some(st)
                 }
-                Some(st)
-            }
-        };
+            };
         let state = Self {
             dir: ckpt_dir.to_path_buf(),
             epoch,

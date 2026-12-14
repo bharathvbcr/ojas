@@ -10,7 +10,7 @@ use ojas_train::lappi::step::{
     StepProvider,
 };
 use ojas_train::lappi::trainer::{
-    CheckpointPolicy, Hooks, ResumeState, TrainConfig, TrainError, train,
+    train, CheckpointPolicy, Hooks, ResumeState, TrainConfig, TrainError,
 };
 
 struct FixedClock;

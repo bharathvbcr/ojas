@@ -52,7 +52,9 @@ pub fn leak_unless_idle<T, E>(resources: T, drained: Result<(), E>) -> Result<T,
 /// `need` device bytes do not fit in the `free` bytes the runtime reported.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FreeShortfall {
+    /// Need (`need`).
     pub need: u64,
+    /// Free (`free`).
     pub free: u64,
 }
 

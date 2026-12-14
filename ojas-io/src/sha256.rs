@@ -99,9 +99,13 @@ fn compress(state: &mut [u32; 8], block: &[u8; BLOCK]) {
 /// of a consumed-batch prefix digest without re-hashing prior batches.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sha256State {
+    /// Eight 32-bit working hash state words.
     pub state: [u32; 8],
+    /// Pending partial 64-byte input block.
     pub buf: [u8; BLOCK],
+    /// Number of valid leading bytes in `buf` (`0..64`).
     pub buf_len: usize,
+    /// Total number of bytes fed into the digest so far.
     pub total_bytes: u64,
 }
 
@@ -253,6 +257,7 @@ fn compress_blocks(state: &mut [u32; 8], blocks: &[[u8; BLOCK]], hardware: bool)
 }
 
 impl Sha256 {
+    /// Creates a new instance.
     pub fn new() -> Self {
         Self {
             state: INITIAL,
