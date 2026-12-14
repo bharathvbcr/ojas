@@ -1,0 +1,48 @@
+# Canonical cargo-deny baseline policy shared across bharathvbcr Rust repositories
+# (ojas, ojas-cuda, gusset, sparsl, tessl).
+#
+# Repositories with repo-specific exceptions (for example, gusset's libfuzzer-sys
+# NCSA exception) supply a small overlay file merged on top of this baseline by
+# ci/merge_deny.py in reusable-cargo-deny.yml.
+
+[graph]
+all-features = true
+
+[advisories]
+# RustSec advisories and yanked crates fail the check.
+yanked = "deny"
+ignore = []
+
+[licenses]
+# All repositories ship as MIT OR Apache-2.0. Any new dependency license fails
+# until reviewed and added to this baseline or a scoped repo overlay.
+allow = [
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "Zlib",
+]
+confidence-threshold = 0.8
+# Not every workspace uses every license in the organization allowlist.
+unused-allowed-license = "allow"
+
+[licenses.private]
+ignore = true
+
+[bans]
+# Report duplicate major versions without failing (e.g., hashbrown, libloading,
+# syn across workspaces).
+multiple-versions = "warn"
+# Require explicit version constraints for registry dependencies; allow local
+# path dependencies between workspace and sibling crates.
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

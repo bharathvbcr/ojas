@@ -26,7 +26,7 @@ pub const GRAD_ABS_LIMIT: f32 = 1.844_674_3e19;
 /// call [`Tape::clear`] so all tape clones of parameters are released.
 ///
 /// If a parameter was bound multiple times during the forward pass (e.g. tied
-/// weights), its gradients are summed via [`Backend::accumulate_grad`].
+/// weights), its gradients are summed via [`ojas_core::BackendFloat::accumulate_grad`].
 pub fn extract_grads_and_clear<B: Backend>(
     tape: &mut Tape<B>,
     params: &[Parameter],

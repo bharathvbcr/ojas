@@ -1,0 +1,52 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Shared Renovate preset for bharathvbcr repositories (ojas, ojas-cuda, gusset, sparsl, tessl)",
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigests"
+  ],
+  "schedule": [
+    "before 6am on monday"
+  ],
+  "timezone": "UTC",
+  "prConcurrentLimit": 5,
+  "prHourlyLimit": 2,
+  "labels": [
+    "dependencies"
+  ],
+  "packageRules": [
+    {
+      "description": "Group weekly Cargo dependency updates",
+      "matchManagers": [
+        "cargo"
+      ],
+      "groupName": "cargo dependencies",
+      "groupSlug": "cargo-weekly",
+      "schedule": [
+        "before 6am on monday"
+      ]
+    },
+    {
+      "description": "Group weekly Go module updates",
+      "matchManagers": [
+        "gomod"
+      ],
+      "groupName": "go dependencies",
+      "groupSlug": "gomod-weekly",
+      "schedule": [
+        "before 6am on monday"
+      ]
+    },
+    {
+      "description": "Group weekly GitHub Actions updates (SHA-pinned)",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "groupName": "github-actions",
+      "groupSlug": "github-actions-weekly",
+      "schedule": [
+        "before 6am on monday"
+      ]
+    }
+  ]
+}

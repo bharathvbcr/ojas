@@ -540,7 +540,7 @@ impl Tensor {
     /// `budget`.
     ///
     /// Uses a counter-based SplitMix64 PRNG keyed by `(seed, stream)` and the
-    /// Marsaglia polar method in `f64` with [`crate::exp_exact::ln_wide`] (no
+    /// Marsaglia polar method in `f64` with `crate::exp_exact::ln_wide` (no
     /// libm calls), producing bit-identical values across runs and platforms.
     pub fn randn_seeded(
         shape: &[usize],

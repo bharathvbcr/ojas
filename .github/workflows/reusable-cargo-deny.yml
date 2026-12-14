@@ -1,0 +1,283 @@
+name: reusable-cargo-deny
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: JSON array of runner labels (e.g. '["ubuntu-24.04"]')
+        type: string
+        default: '["ubuntu-24.04"]'
+      timeout-minutes:
+        description: Job timeout in minutes
+        type: number
+        default: 20
+      checkout-path:
+        description: Relative path to check out the calling repository
+        type: string
+        default: .
+      manifest-paths:
+        description: Newline-separated list of Cargo.toml manifest paths to audit
+        type: string
+        default: Cargo.toml
+      overlay-path:
+        description: Optional path to a repo-specific deny overlay TOML (e.g. deny-overlay.toml)
+        type: string
+        default: ''
+      policy-repository:
+        description: Repository hosting ci/deny-baseline.toml and ci/merge_deny.py
+        type: string
+        default: bharathvbcr/ojas
+      policy-ref:
+        description: Commit SHA or ref for policy-repository
+        type: string
+        default: main
+      cargo-deny-version:
+        description: Pinned cargo-deny version to execute
+        type: string
+        default: '0.20.2'
+      use-preinstalled-binary:
+        description: Use preinstalled cargo-deny binary on self-hosted runners (Docker-free)
+        type: boolean
+        default: false
+      all-features:
+        description: Pass --all-features to cargo-deny
+        type: boolean
+        default: true
+      checkout-ojas:
+        description: Check out bharathvbcr/ojas beside the calling repository
+        type: boolean
+        default: false
+      ojas-repository:
+        description: Repository slug for ojas sibling checkout
+        type: string
+        default: bharathvbcr/ojas
+      ojas-ref:
+        description: Git ref for ojas sibling checkout (ignored if ojas-pin-file is set)
+        type: string
+        default: main
+      ojas-pin-file:
+        description: Path to 40-char hex SHA pin file for ojas (e.g. code/research/ojas-cuda/OJAS_PIN)
+        type: string
+        default: ''
+      ojas-path:
+        description: Checkout path for ojas sibling
+        type: string
+        default: code/research/ojas
+      checkout-gusset:
+        description: Check out bharathvbcr/gusset beside the calling repository
+        type: boolean
+        default: false
+      gusset-ref:
+        description: Git ref for gusset sibling checkout
+        type: string
+        default: main
+      gusset-path:
+        description: Checkout path for gusset sibling
+        type: string
+        default: code/devtools/gusset
+      checkout-tessl:
+        description: Check out bharathvbcr/tessl beside the calling repository
+        type: boolean
+        default: false
+      tessl-ref:
+        description: Git ref for tessl sibling checkout
+        type: string
+        default: main
+      tessl-path:
+        description: Checkout path for tessl sibling
+        type: string
+        default: code/research/tessl
+      checkout-lappi:
+        description: Check out bharathvbcr/Lappi-decision beside the calling repository
+        type: boolean
+        default: false
+      lappi-ref:
+        description: Git ref for Lappi-decision sibling checkout (ignored if lappi-pin-file is set)
+        type: string
+        default: main
+      lappi-pin-file:
+        description: Path to 40-char hex SHA pin file for Lappi-decision (e.g. code/research/ojas-cuda/LAPPI_PIN)
+        type: string
+        default: ''
+      lappi-path:
+        description: Checkout path for Lappi-decision sibling
+        type: string
+        default: code/research/Lappi-decision
+      flock-path:
+        description: Optional flock lock file path (e.g. /srv/ci/gate.lock on forge)
+        type: string
+        default: ''
+      gate-wait-s:
+        description: Seconds to wait for flock-path before failing
+        type: number
+        default: 5400
+      work-timeout:
+        description: Timeout(1) budget when flock-path is set
+        type: string
+        default: 10m
+
+permissions:
+  contents: read
+
+jobs:
+  deny:
+    name: cargo-deny (licenses, advisories, bans, sources)
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTUP_TOOLCHAIN: stable
+      CUDA_VISIBLE_DEVICES: ""
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ${{ inputs.checkout-path }}
+          persist-credentials: false
+
+      - name: Check out shared deny policy
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.policy-repository }}
+          ref: ${{ inputs.policy-ref }}
+          sparse-checkout: ci
+          path: .ci-policy
+          persist-credentials: false
+
+      - name: Resolve ojas pin file
+        if: ${{ inputs.checkout-ojas && inputs.ojas-pin-file != '' }}
+        id: ojas_pin
+        shell: bash
+        env:
+          PIN_FILE: ${{ inputs.ojas-pin-file }}
+        run: |
+          mapfile -t lines < "$PIN_FILE"
+          if (( ${#lines[@]} != 1 )) || ! LC_ALL=C grep -Eq '^[0-9a-f]{40}$' <<< "${lines[0]}"; then
+            echo "::error::$PIN_FILE must contain a single 40-character lowercase hex commit SHA" >&2
+            exit 1
+          fi
+          printf 'ref=%s\n' "${lines[0]}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ inputs.checkout-ojas }}
+        with:
+          repository: ${{ inputs.ojas-repository }}
+          ref: ${{ inputs.ojas-pin-file != '' && steps.ojas_pin.outputs.ref || inputs.ojas-ref }}
+          path: ${{ inputs.ojas-path }}
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ inputs.checkout-gusset }}
+        with:
+          repository: bharathvbcr/gusset
+          ref: ${{ inputs.gusset-ref }}
+          path: ${{ inputs.gusset-path }}
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ inputs.checkout-tessl }}
+        with:
+          repository: bharathvbcr/tessl
+          ref: ${{ inputs.tessl-ref }}
+          path: ${{ inputs.tessl-path }}
+          persist-credentials: false
+
+      - name: Resolve Lappi-decision pin file
+        if: ${{ inputs.checkout-lappi && inputs.lappi-pin-file != '' }}
+        id: lappi_pin
+        shell: bash
+        env:
+          PIN_FILE: ${{ inputs.lappi-pin-file }}
+        run: |
+          mapfile -t lines < "$PIN_FILE"
+          if (( ${#lines[@]} != 1 )) || ! LC_ALL=C grep -Eq '^[0-9a-f]{40}$' <<< "${lines[0]}"; then
+            echo "::error::$PIN_FILE must contain a single 40-character lowercase hex commit SHA" >&2
+            exit 1
+          fi
+          printf 'ref=%s\n' "${lines[0]}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ inputs.checkout-lappi }}
+        with:
+          repository: bharathvbcr/Lappi-decision
+          ref: ${{ inputs.lappi-pin-file != '' && steps.lappi_pin.outputs.ref || inputs.lappi-ref }}
+          path: ${{ inputs.lappi-path }}
+          persist-credentials: false
+
+      - name: Rust toolchain (cargo metadata for cargo-deny)
+        shell: bash
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Install pinned cargo-deny binary (Docker-free)
+        if: ${{ !inputs.use-preinstalled-binary }}
+        shell: bash
+        env:
+          CARGO_DENY_VERSION: ${{ inputs.cargo-deny-version }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          arch=$(uname -m)
+          os=$(uname -s)
+          case "$os:$arch" in
+            Linux:x86_64)  target="x86_64-unknown-linux-musl" ;;
+            Linux:aarch64) target="aarch64-unknown-linux-musl" ;;
+            Darwin:arm64)  target="aarch64-apple-darwin" ;;
+            Darwin:x86_64) target="x86_64-apple-darwin" ;;
+            *) echo "::error::Unsupported platform for cargo-deny: $os/$arch" >&2; exit 1 ;;
+          esac
+          url="https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/cargo-deny-${CARGO_DENY_VERSION}-${target}.tar.gz"
+          curl -fsSL "$url" | tar -xz -C "$RUNNER_TEMP/bin" --strip-components=1 --wildcards '*/cargo-deny'
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Merge canonical deny baseline and optional repo overlay
+        shell: bash
+        env:
+          OVERLAY_PATH: ${{ inputs.overlay-path }}
+        run: |
+          set -euo pipefail
+          args=(--baseline ".ci-policy/ci/deny-baseline.toml" --output "$RUNNER_TEMP/effective-deny.toml")
+          if [[ -n "$OVERLAY_PATH" ]]; then
+            args+=(--overlay "$OVERLAY_PATH")
+          fi
+          python3 ".ci-policy/ci/merge_deny.py" "${args[@]}"
+
+      - name: Run cargo-deny check
+        shell: bash
+        env:
+          CARGO_DENY_VERSION: ${{ inputs.cargo-deny-version }}
+          MANIFEST_PATHS: ${{ inputs.manifest-paths }}
+          ALL_FEATURES: ${{ inputs.all-features }}
+          FLOCK_PATH: ${{ inputs.flock-path }}
+          GATE_WAIT_S: ${{ inputs.gate-wait-s }}
+          WORK_TIMEOUT: ${{ inputs.work-timeout }}
+        run: |
+          set -euo pipefail
+          test "$(cargo-deny --version)" = "cargo-deny $CARGO_DENY_VERSION"
+          run_deny() {
+            local rc=0
+            local feat_flag=()
+            if [[ "$ALL_FEATURES" == "true" ]]; then
+              feat_flag=(--all-features)
+            fi
+            while IFS= read -r manifest; do
+              manifest="${manifest#"${manifest%%[![:space:]]*}"}"
+              manifest="${manifest%"${manifest##*[![:space:]]}"}"
+              [[ -z "$manifest" || "$manifest" == \#* ]] && continue
+              echo "::group::cargo-deny check ($manifest)"
+              if ! cargo-deny --log-level warn --manifest-path "$manifest" --config "$RUNNER_TEMP/effective-deny.toml" "${feat_flag[@]}" check; then
+                rc=1
+              fi
+              echo "::endgroup::"
+            done <<< "$MANIFEST_PATHS"
+            return "$rc"
+          }
+          if [[ -n "$FLOCK_PATH" ]]; then
+            export MANIFEST_PATHS ALL_FEATURES RUNNER_TEMP
+            export -f run_deny
+            rc=0
+            flock -o -w "$GATE_WAIT_S" -E 75 "$FLOCK_PATH" timeout -k 60 "$WORK_TIMEOUT" bash -c 'run_deny' || rc=$?
+            [ "$rc" != 75 ] || echo "::error::$FLOCK_PATH was not free within $GATE_WAIT_S s; cargo-deny did not run"
+            [ "$rc" != 124 ] || echo "::error::cargo-deny exceeded its work budget ($WORK_TIMEOUT)"
+            exit "$rc"
+          else
+            run_deny
+          fi

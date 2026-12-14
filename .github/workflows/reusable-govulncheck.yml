@@ -1,0 +1,97 @@
+name: reusable-govulncheck
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: JSON array of runner labels (e.g. '["ubuntu-24.04"]')
+        type: string
+        default: '["ubuntu-24.04"]'
+      timeout-minutes:
+        description: Job timeout in minutes
+        type: number
+        default: 15
+      checkout-path:
+        description: Relative path to check out the calling repository
+        type: string
+        default: .
+      module-dirs:
+        description: Newline-separated list of Go module directories to audit
+        type: string
+        default: .
+      go-version:
+        description: Go toolchain version passed to actions/setup-go
+        type: string
+        default: '1.27.x'
+      govulncheck-version:
+        description: Pinned govulncheck version
+        type: string
+        default: 'v1.9.0'
+      checkout-gusset:
+        description: Check out bharathvbcr/gusset beside the calling repository
+        type: boolean
+        default: false
+      gusset-ref:
+        description: Git ref for gusset sibling checkout
+        type: string
+        default: main
+      gusset-path:
+        description: Checkout path for gusset sibling
+        type: string
+        default: code/devtools/gusset
+
+permissions:
+  contents: read
+
+jobs:
+  govulncheck:
+    name: govulncheck
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ${{ inputs.checkout-path }}
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ inputs.checkout-gusset }}
+        with:
+          repository: bharathvbcr/gusset
+          ref: ${{ inputs.gusset-ref }}
+          path: ${{ inputs.gusset-path }}
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: ${{ inputs.go-version }}
+          cache: false
+
+      - name: Install pinned govulncheck
+        shell: bash
+        env:
+          GOVULNCHECK_VERSION: ${{ inputs.govulncheck-version }}
+        run: |
+          set -euo pipefail
+          go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Run govulncheck
+        shell: bash
+        env:
+          MODULE_DIRS: ${{ inputs.module-dirs }}
+        run: |
+          set -euo pipefail
+          govulncheck -version
+          rc=0
+          while IFS= read -r dir; do
+            dir="${dir#"${dir%%[![:space:]]*}"}"
+            dir="${dir%"${dir##*[![:space:]]}"}"
+            [[ -z "$dir" || "$dir" == \#* ]] && continue
+            echo "::group::govulncheck ($dir)"
+            if ! (cd "$dir" && govulncheck ./...); then
+              rc=1
+            fi
+            echo "::endgroup::"
+          done <<< "$MODULE_DIRS"
+          exit "$rc"

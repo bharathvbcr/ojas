@@ -334,27 +334,42 @@ jobs:
         working-directory: ${{ env.OJAS }}
         run: cargo check --workspace --all-targets
 
+  rustdoc:
+    name: rustdoc (-D warnings)
+    uses: ./.github/workflows/reusable-rustdoc.yml
+    with:
+      runs-on: '["ubuntu-24.04"]'
+      timeout-minutes: 30
+      checkout-path: code/research/ojas
+      working-directory: code/research/ojas
+      doc-args-list: '--workspace'
+      checkout-gusset: true
+      gusset-ref: ${{ inputs.gusset_ref || 'main' }}
+      checkout-tessl: true
+      tessl-ref: ${{ inputs.tessl_ref || 'main' }}
+
   deny:
     name: cargo-deny (licenses, advisories, bans, sources)
-    # deny.toml is the policy. The path dependencies (gusset, tessl) are
-    # checked out beside ojas so cargo metadata can resolve the graph.
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          path: code/research/ojas
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          repository: bharathvbcr/gusset
-          ref: ${{ env.GUSSET_REF }}
-          path: code/devtools/gusset
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          repository: bharathvbcr/tessl
-          ref: ${{ env.TESSL_REF }}
-          path: code/research/tessl
-      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
-        with:
-          manifest-path: code/research/ojas/Cargo.toml
-          command: check
+    uses: ./.github/workflows/reusable-cargo-deny.yml
+    with:
+      runs-on: '["ubuntu-24.04"]'
+      timeout-minutes: 15
+      checkout-path: code/research/ojas
+      manifest-paths: code/research/ojas/Cargo.toml
+      policy-ref: ${{ github.sha }}
+      checkout-gusset: true
+      gusset-ref: ${{ inputs.gusset_ref || 'main' }}
+      checkout-tessl: true
+      tessl-ref: ${{ inputs.tessl_ref || 'main' }}
+
+  govulncheck:
+    name: govulncheck (ojas/go)
+    uses: ./.github/workflows/reusable-govulncheck.yml
+    with:
+      runs-on: '["ubuntu-24.04"]'
+      timeout-minutes: 15
+      checkout-path: code/research/ojas
+      module-dirs: code/research/ojas/go
+      go-version: "1.27.x"
+      checkout-gusset: true
+      gusset-ref: ${{ inputs.gusset_ref || 'main' }}
