@@ -77,10 +77,9 @@ fn the_mock_refuses_a_repeated_row_position_through_the_shared_validate() {
     assert!(p.row_loss(&dup).is_err());
     let distinct = job(&[0, 1, 2], 1.0);
     assert!(p.row_loss(&distinct).is_ok());
-    assert!(
-        p.accumulate(&job(&[0, 1, 2], 0.0), BankMode::Overwrite, None)
-            .is_ok()
-    );
+    assert!(p
+        .accumulate(&job(&[0, 1, 2], 0.0), BankMode::Overwrite, None)
+        .is_ok());
 }
 
 /// `ojas_core::step`'s item 5 on the mock: the clip scale is applied as each gradient is read, so

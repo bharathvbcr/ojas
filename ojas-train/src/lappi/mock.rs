@@ -24,10 +24,10 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use super::adamw::{Moments, adamw_check};
+use super::adamw::{adamw_check, Moments};
 use super::step::{
-    AdamWHyper, BankMode, CheckpointContext, HiddenGrad, ParamSpec, SequenceJob, StepError,
-    StepProvider, StorageDtype, check_per_entry, refuse_lr_scale,
+    check_per_entry, refuse_lr_scale, AdamWHyper, BankMode, CheckpointContext, HiddenGrad,
+    ParamSpec, SequenceJob, StepError, StepProvider, StorageDtype,
 };
 
 /// The toy model.
@@ -465,24 +465,24 @@ impl StepProvider for ToyProvider {
                 }
             }
         }
-        if let Some(ext) = external
-            && !job.hidden_at.is_empty()
-        {
-            let mut block = Vec::with_capacity(job.hidden_at.len() * h);
-            for &p in job.hidden_at {
-                block.extend_from_slice(&x[p as usize]);
-            }
-            let dh = ext(job.hidden_at, &block)?;
-            if dh.len() != block.len() {
-                return Err(StepError::Contract(format!(
-                    "the outside loss returned {} gradient values for {} hidden values",
-                    dh.len(),
-                    block.len()
-                )));
-            }
-            for (k, &p) in job.hidden_at.iter().enumerate() {
-                for i in 0..h {
-                    dx[p as usize][i] += dh[k * h + i];
+        if !job.hidden_at.is_empty() {
+            if let Some(ext) = external {
+                let mut block = Vec::with_capacity(job.hidden_at.len() * h);
+                for &p in job.hidden_at {
+                    block.extend_from_slice(&x[p as usize]);
+                }
+                let dh = ext(job.hidden_at, &block)?;
+                if dh.len() != block.len() {
+                    return Err(StepError::Contract(format!(
+                        "the outside loss returned {} gradient values for {} hidden values",
+                        dh.len(),
+                        block.len()
+                    )));
+                }
+                for (k, &p) in job.hidden_at.iter().enumerate() {
+                    for i in 0..h {
+                        dx[p as usize][i] += dh[k * h + i];
+                    }
                 }
             }
         }
