@@ -137,6 +137,32 @@ fn axis_gather_csr(size: usize, out: usize, align_corners: bool) -> (Vec<u32>, V
     (starts_u32, idx, wts)
 }
 
+/// Returns `true` when a 1D strided window `[o * stride - pad, o * stride - pad + kernel)`
+/// over `o in 0..out` can leave at least one index in `0..size` unvisited.
+fn axis_has_unvisited(size: usize, out: usize, kernel: usize, stride: usize, pad: usize) -> bool {
+    if out == 0 {
+        return size > 0;
+    }
+    if stride > kernel && out > 1 {
+        return true;
+    }
+    let covered = (out - 1).saturating_mul(stride).saturating_add(kernel);
+    covered < size.saturating_add(pad)
+}
+
+/// Returns `true` when either spatial axis of a 2D strided window can leave
+/// input pixels unvisited.
+fn spatial_has_unvisited(
+    size: [usize; 2],
+    out: [usize; 2],
+    kernel: [usize; 2],
+    stride: [usize; 2],
+    pad: [usize; 2],
+) -> bool {
+    axis_has_unvisited(size[0], out[0], kernel[0], stride[0], pad[0])
+        || axis_has_unvisited(size[1], out[1], kernel[1], stride[1], pad[1])
+}
+
 impl WgpuBackend {
     #[allow(clippy::too_many_arguments)]
     fn chan_sum_into(
@@ -200,6 +226,14 @@ impl WgpuBackend {
         let out_shape = d.out_shape();
         let out_elems = product(op, &out_shape)?;
 
+        let input_partial = spatial_has_unvisited(
+            [d.height, d.width],
+            [d.out_height, d.out_width],
+            d.kernel,
+            d.params.stride,
+            d.params.padding,
+        );
+
         if depthwise {
             let grid = self.lanes(out_elems)?;
             let (y, yb) = self.out(op, &out_shape)?;
@@ -210,6 +244,9 @@ impl WgpuBackend {
                 Some(b) => Some(bind(op, &mut job, b)?),
                 None => None,
             };
+            if input_partial {
+                self.check_finite_f32(op, &mut job, &xv, &xb)?;
+            }
             let b_ref: &dyn Binding = match &bb {
                 Some(b) => b,
                 None => &wb,
@@ -253,6 +290,9 @@ impl WgpuBackend {
             Some(b) => Some(bind(op, &mut job, b)?),
             None => None,
         };
+        if input_partial {
+            self.check_finite_f32(op, &mut job, &xv, &xb)?;
+        }
         let col = job.scratch((col_elems as u64) * 4)?;
         job.dispatch(
             &IM2COL,
@@ -319,6 +359,13 @@ impl WgpuBackend {
         let gv = self.placed(op, grad_output)?;
         let depthwise = classify_conv2d(op, &d)?;
         let p = product(op, &[d.out_height, d.out_width])?;
+        let input_partial = spatial_has_unvisited(
+            [d.height, d.width],
+            [d.out_height, d.out_width],
+            d.kernel,
+            d.params.stride,
+            d.params.padding,
+        );
 
         if depthwise {
             let (gx, gxb) = self.out(op, xv.shape())?;
@@ -332,6 +379,9 @@ impl WgpuBackend {
             let xb = bind(op, &mut job, &xv)?;
             let wb = bind(op, &mut job, &wv)?;
             let dy = bind(op, &mut job, &gv)?;
+            if input_partial {
+                self.check_finite_f32(op, &mut job, &xv, &xb)?;
+            }
             if let Some(b) = &bv {
                 let bb = bind(op, &mut job, b)?;
                 self.check_finite(op, &mut job, &bb, d.out_channels)?;
@@ -393,6 +443,9 @@ impl WgpuBackend {
         let xb = bind(op, &mut job, &xv)?;
         let wb = bind(op, &mut job, &wv)?;
         let dy = bind(op, &mut job, &gv)?;
+        if input_partial {
+            self.check_finite_f32(op, &mut job, &xv, &xb)?;
+        }
         if let Some(b) = &bv {
             let bb = bind(op, &mut job, b)?;
             self.check_finite(op, &mut job, &bb, d.out_channels)?;
@@ -588,6 +641,14 @@ impl WgpuBackend {
         if let Some(b) = &bv {
             let bb = bind(op, &mut job, b)?;
             self.check_finite(op, &mut job, &bb, d.out_channels)?;
+        } else if spatial_has_unvisited(
+            [d.out_height, d.out_width],
+            [d.height, d.width],
+            d.kernel,
+            d.params.stride,
+            d.params.padding,
+        ) {
+            self.check_finite_f32(op, &mut job, &gv, &dy)?;
         }
         // dy_col [N*H*W, Cout*Kh*Kw] = im2col(dy [N, Cout, Oh, Ow])
         let dy_col = job.scratch((col_elems as u64) * 4)?;
@@ -690,6 +751,15 @@ impl WgpuBackend {
         let (y, yb) = self.out(op, &out_shape)?;
         let mut job = self.job(op);
         let xb = bind(op, &mut job, &xv)?;
+        if spatial_has_unvisited(
+            [d.height, d.width],
+            [d.out_height, d.out_width],
+            d.kernel,
+            d.stride,
+            [0, 0],
+        ) {
+            self.check_finite_f32(op, &mut job, &xv, &xb)?;
+        }
         job.dispatch(&MAX_POOL2D_FWD, &words, &[&xb, &yb], grid)?;
         job.commit()?;
         Ok(y)
@@ -712,6 +782,15 @@ impl WgpuBackend {
         let mut job = self.job(op);
         let xb = bind(op, &mut job, &xv)?;
         let dy = bind(op, &mut job, &gv)?;
+        if spatial_has_unvisited(
+            [d.height, d.width],
+            [d.out_height, d.out_width],
+            d.kernel,
+            d.stride,
+            [0, 0],
+        ) {
+            self.check_finite_f32(op, &mut job, &xv, &xb)?;
+        }
         job.dispatch(&MAX_POOL2D_BWD, &words, &[&xb, &dy, &gxb], grid)?;
         job.commit()?;
         Ok(gx)
@@ -733,6 +812,15 @@ impl WgpuBackend {
         let (y, yb) = self.out(op, &out_shape)?;
         let mut job = self.job(op);
         let xb = bind(op, &mut job, &xv)?;
+        if spatial_has_unvisited(
+            [d.height, d.width],
+            [d.out_height, d.out_width],
+            d.kernel,
+            d.stride,
+            [0, 0],
+        ) {
+            self.check_finite_f32(op, &mut job, &xv, &xb)?;
+        }
         job.dispatch(&AVG_POOL2D_FWD, &words, &[&xb, &yb], grid)?;
         job.commit()?;
         Ok(y)
@@ -775,6 +863,9 @@ impl WgpuBackend {
         let (y, yb) = self.out(op, &out_shape)?;
         let mut job = self.job(op);
         let xb = bind(op, &mut job, &xv)?;
+        if d.out_height < d.height || d.out_width < d.width {
+            self.check_finite_f32(op, &mut job, &xv, &xb)?;
+        }
         job.dispatch(
             &BILINEAR_FWD,
             &[
@@ -818,6 +909,8 @@ impl WgpuBackend {
         let grid = self.lanes(xv.elems)?;
         let (gx, gxb) = self.out(op, xv.shape())?;
         let mut job = self.job(op);
+        let xb = bind(op, &mut job, &xv)?;
+        self.check_finite_f32(op, &mut job, &xv, &xb)?;
         let dy = bind(op, &mut job, &gv)?;
         let csr_b = job.upload_u32(&csr)?;
         let wts_b = job.upload_u32(&wts_bits)?;

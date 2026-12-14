@@ -2,7 +2,7 @@
 <rect width="100%" height="100%" fill="#fff"/>
 <text x="16" y="24" font-size="15" font-weight="bold" fill="#111">2026-10-05-torch215-clip: clip_grad_norm on MPS</text>
 <text x="16" y="44" fill="#555">Median of run 1; lower is faster</text>
-<circle cx="22" cy="60" r="5" fill="#3d6fb6"/><text x="33" y="64" fill="#333">median ms</text>
+<circle cx="22.0" cy="60.0" r="4.5" fill="#3d6fb6"/><text x="33" y="64" fill="#333">median ms</text>
 <line x1="376.8" x2="376.8" y1="78" y2="144" stroke="#ddd"/>
 <text x="376.8" y="160" text-anchor="middle" fill="#444">10</text>
 <line x1="476.2" x2="476.2" y1="78" y2="144" stroke="#ddd"/>
