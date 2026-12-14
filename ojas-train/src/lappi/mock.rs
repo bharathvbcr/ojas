@@ -24,10 +24,10 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use super::adamw::{Moments, adamw_check};
+use super::adamw::{adamw_check, Moments};
 use super::step::{
-    AdamWHyper, BankMode, CheckpointContext, HiddenGrad, ParamSpec, SequenceJob, StepError,
-    StepProvider, StorageDtype, check_per_entry, refuse_lr_scale,
+    check_per_entry, refuse_lr_scale, AdamWHyper, BankMode, CheckpointContext, HiddenGrad,
+    ParamSpec, SequenceJob, StepError, StepProvider, StorageDtype,
 };
 
 /// The toy model.
@@ -49,27 +49,22 @@ pub struct ToyProvider {
 }
 
 /// A deterministic stream for initial weights (splitmix64), so a test needs no RNG crate.
-pub struct SplitMix(u64);
+pub struct SplitMix(ojas_core::SplitMix64);
 
 impl SplitMix {
     /// Creates a new instance.
     pub fn new(seed: u64) -> Self {
-        Self(seed)
+        Self(ojas_core::SplitMix64::new(seed))
     }
 
     /// Executes or returns next u64.
     pub fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+        self.0.next_u64()
     }
 
     /// Uniform in `[-a, a)`.
     pub fn uniform(&mut self, a: f32) -> f32 {
-        let u = (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
-        (2.0 * u - 1.0) * a
+        self.0.next_signed_f32() * a
     }
 }
 
@@ -471,24 +466,24 @@ impl StepProvider for ToyProvider {
                 }
             }
         }
-        if let Some(ext) = external
-            && !job.hidden_at.is_empty()
-        {
-            let mut block = Vec::with_capacity(job.hidden_at.len() * h);
-            for &p in job.hidden_at {
-                block.extend_from_slice(&x[p as usize]);
-            }
-            let dh = ext(job.hidden_at, &block)?;
-            if dh.len() != block.len() {
-                return Err(StepError::Contract(format!(
-                    "the outside loss returned {} gradient values for {} hidden values",
-                    dh.len(),
-                    block.len()
-                )));
-            }
-            for (k, &p) in job.hidden_at.iter().enumerate() {
-                for i in 0..h {
-                    dx[p as usize][i] += dh[k * h + i];
+        if !job.hidden_at.is_empty() {
+            if let Some(ext) = external {
+                let mut block = Vec::with_capacity(job.hidden_at.len() * h);
+                for &p in job.hidden_at {
+                    block.extend_from_slice(&x[p as usize]);
+                }
+                let dh = ext(job.hidden_at, &block)?;
+                if dh.len() != block.len() {
+                    return Err(StepError::Contract(format!(
+                        "the outside loss returned {} gradient values for {} hidden values",
+                        dh.len(),
+                        block.len()
+                    )));
+                }
+                for (k, &p) in job.hidden_at.iter().enumerate() {
+                    for i in 0..h {
+                        dx[p as usize][i] += dh[k * h + i];
+                    }
                 }
             }
         }

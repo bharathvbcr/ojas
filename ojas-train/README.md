@@ -1,25 +1,21 @@
 # ojas-train
 
-Training loops, learning-rate schedules, recipes, and run-control utilities
-for `ojas`.
+`ojas-train` provides the generic training loop, learning-rate schedules, optimizer recipes, and artifact digest helpers (`sha256`, re-exported from `ojas-io`) for the **ojas** workspace.
 
-## Key Components
+It hosts Lappi's `qd-train` modules (`step`, `trainer`, `schedule`, `recipe`, `adamw`, `mock`, `run_control`, and `pyjson`) under `ojas_train::lappi`, driving any `ojas_core::step::StepProvider` (including `ojas-model`'s `TapeStepProvider`).
 
-- **`ojas_train::lappi`**: Generic training loop (`train`,
-  `train_with_after_step`, `train_epochs`), learning-rate schedules
-  (`LrSchedule`), checkpoint policies (`CheckpointPolicy`, `ResumeState`),
-  deterministic run control (`MonotonicClock`), and LM window objectives
-  (`NextToken`, `WindowBatch`) that drive any `ojas_core::StepProvider`
-  (including `ojas_model::qwen35::TapeStepProvider`).
-- **`ojas_train::sha256`**: Re-export of `ojas_io::sha256` for pinning
-  checkpoint and dataset digests.
+This crate depends on `ojas-core` and `ojas-io` only and builds on every platform.
 
-## Verification
+## Key Modules
+
+- `ojas_train::lappi::schedule`: warmup and decay learning-rate schedules (`LrSchedule`, `Decay`)
+- `ojas_train::lappi::trainer`: generic `StepProvider`-driven training loop (`train`, `TrainConfig`, `CheckpointPolicy`)
+- `ojas_train::lappi::recipe`: per-parameter-group optimizer recipes (`OptimizerRecipe`, `EntryHyper`)
+- `ojas_train::sha256`: FIPS 180-4 SHA-256 digests for checkpoints and artifacts
+
+## Tests
 
 ```bash
 cargo test -p ojas-train --release
+cargo test -p ojas-train --doc
 ```
-
-See [docs/handbook/using-ojas.md](../docs/handbook/using-ojas.md) (section 5)
-for end-to-end `TapeStepProvider` and `ojas_train::lappi::trainer::train`
-usage.

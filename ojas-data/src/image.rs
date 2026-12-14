@@ -478,6 +478,17 @@ impl Normalization {
     pub fn channels(&self) -> usize {
         self.channels
     }
+
+    pub(crate) fn build_lut(&self) -> [[f32; 256]; MAX_CHANNELS] {
+        let mut lut = [[0.0f32; 256]; MAX_CHANNELS];
+        for (c, table) in lut.iter_mut().enumerate().take(self.channels) {
+            let (mean, std) = (self.mean[c], self.std[c]);
+            for (p, v) in table.iter_mut().enumerate() {
+                *v = (p as f32 / 255.0 - mean) / std;
+            }
+        }
+        lut
+    }
 }
 
 /// Random crop and horizontal flip. Both draw from the counter RNG.

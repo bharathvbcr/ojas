@@ -62,8 +62,9 @@ fn site_index_rust_quickstart_compiles_and_matches_expected_output() -> Result<(
     let html =
         std::fs::read_to_string(repo_root().join("site/index.html")).expect("read site/index.html");
     assert!(
-        html.contains("let dw = tape.grad(w)?.present().expect(\"w has a gradient\");"),
-        "site/index.html must use typed Tape::grad(w)?.present()"
+        html.contains("let Grad::Present(dw) = tape.grad(w)? else {")
+            || html.contains("let dw = tape.grad(w)?.present().expect(\"w has a gradient\");"),
+        "site/index.html must use typed Tape::grad(w)?"
     );
     assert!(
         html.contains("tape.backward(loss)?;"),
@@ -109,8 +110,8 @@ fn using_ojas_autograd_snippet_runs() {
     let md = std::fs::read_to_string(repo_root().join("docs/handbook/using-ojas.md"))
         .expect("read docs/handbook/using-ojas.md");
     assert!(
-        md.contains(".present()"),
-        "docs/handbook/using-ojas.md must unwrap Grad::present()"
+        md.contains("Grad::Present") || md.contains(".present()"),
+        "docs/handbook/using-ojas.md must handle typed Grad from Tape::grad"
     );
     assert!(
         md.contains("base_file: None,"),

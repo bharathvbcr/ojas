@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>ojas-nn · ojas reference</title>
-  <meta name="description" content="Composable neural-network modules, stateful device-resident optimizers, and generic training helpers for ojas.">
+  <meta name="description" content="ojas-nn provides composable PyTorch-style neural network modules, seeded parameter initialization, stateful device-resident optimizers, and a lightweight generic Trainer for the ojas framework.">
   <meta name="keywords" content="ojas, ojas-nn, rust deep learning, machine learning, pytorch alternative, neural network, autograd, tensors, metal, wgpu">
   <meta name="author" content="Bharath Chandra Vaddaram">
   <meta name="robots" content="index, follow">
@@ -14,7 +14,7 @@
   <meta property="og:site_name" content="ojas">
   <meta property="og:url" content="https://ojas.vbcr.dev/reference/crate-ojas-nn.html">
   <meta property="og:title" content="ojas-nn · ojas reference">
-  <meta property="og:description" content="Composable neural-network modules, stateful device-resident optimizers, and generic training helpers for ojas.">
+  <meta property="og:description" content="ojas-nn provides composable PyTorch-style neural network modules, seeded parameter initialization, stateful device-resident optimizers, and a lightweight generic Trainer for the ojas framework.">
   <meta property="og:image" content="https://ojas.vbcr.dev/assets/ojas-og.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
@@ -22,7 +22,7 @@
   <meta property="og:locale" content="en_US">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="ojas-nn · ojas reference">
-  <meta name="twitter:description" content="Composable neural-network modules, stateful device-resident optimizers, and generic training helpers for ojas.">
+  <meta name="twitter:description" content="ojas-nn provides composable PyTorch-style neural network modules, seeded parameter initialization, stateful device-resident optimizers, and a lightweight generic Trainer for the ojas framework.">
   <meta name="twitter:image" content="https://ojas.vbcr.dev/assets/ojas-og.png">
   <meta name="twitter:image:alt" content="ojas-nn · ojas reference">
   <link rel="icon" href="../assets/favicon-32.png" type="image/png" sizes="32x32">
@@ -41,7 +41,7 @@
     "@context": "https://schema.org",
     "@type": "TechArticle",
     "headline": "ojas-nn · ojas reference",
-    "description": "Composable neural-network modules, stateful device-resident optimizers, and generic training helpers for ojas.",
+    "description": "ojas-nn provides composable PyTorch-style neural network modules, seeded parameter initialization, stateful device-resident optimizers, and a lightweight generic Trainer for the ojas framework.",
     "url": "https://ojas.vbcr.dev/reference/crate-ojas-nn.html",
     "image": "https://ojas.vbcr.dev/assets/ojas-og.png",
     "author": {
@@ -175,19 +175,76 @@
       <nav class="ref-crumb" aria-label="Breadcrumb"><a href="./">Reference</a> <span aria-hidden="true">/</span> Crates</nav>
       <article class="prose-ojas">
 <h1 id="ojas-nn">ojas-nn <a class="anchor" href="#ojas-nn" aria-label="Link to this section">#</a></h1>
-<p>Composable neural-network modules, stateful device-resident optimizers, and generic training helpers for <code>ojas</code>.</p>
-<h2 id="key-concepts">Key Concepts <a class="anchor" href="#key-concepts" aria-label="Link to this section">#</a></h2>
+<p><code>ojas-nn</code> provides composable PyTorch-style neural network modules, seeded parameter initialization, stateful device-resident optimizers, and a lightweight generic <code>Trainer</code> for the <strong>ojas</strong> framework.</p>
+<p>Every module implements <code>Module</code> once and executes identically on <code>ojas_autograd::Tape</code> (training) and <code>Eval</code> (inference). Every parameter, buffer, and optimizer moment is charged to an explicit <code>ojas_core::Budget</code>.</p>
+<hr>
+<h2 id="core-components">Core Components <a class="anchor" href="#core-components" aria-label="Link to this section">#</a></h2>
+<div class="table-wrap"><table>
+<thead><tr><th>Area</th><th>Symbols</th><th>Purpose</th></tr></thead>
+<tbody>
+<tr><td><strong>Modules &amp; Execution</strong></td><td><code>Module</code>, <code>AnyModule</code>, <code>Executor</code>, <code>Eval</code>, <code>Sequential</code></td><td>Write <code>forward&lt;E: Executor&gt;</code> once; run on <code>Tape&lt;B&gt;</code> for training or <code>Eval&lt;B&gt;</code> for inference without graph overhead</td></tr>
+<tr><td><strong>Layers</strong></td><td><code>Linear</code>, <code>Conv2d</code>, <code>Embedding</code>, <code>LayerNorm</code>, <code>RmsNorm</code>, <code>GroupNorm</code>, <code>BatchNorm2d</code>, <code>Dropout</code>, <code>Flatten</code>, <code>Relu</code>, <code>Gelu</code>, <code>Silu</code>, <code>Sigmoid</code>, <code>Tanh</code></td><td>Built-in composable layers with deterministic <code>(seed, name)</code> initialization</td></tr>
+<tr><td><strong>Parameters</strong></td><td><code>Parameter</code>, <code>ParamStore</code></td><td>Named parameter registry (<code>Arc&lt;Mutex&lt;...&gt;&gt;</code> handles), frozen buffers, and safetensors save/load</td></tr>
+<tr><td><strong>Optimizers</strong></td><td><code>Optimizer</code>, <code>AdamW</code>, <code>Sgd</code>, <code>SgdConfig</code>, <code>Muon</code>, <code>extract_grads_and_clear</code></td><td>Stateful, budget-charged, lifecycle-safe optimizers with all-or-nothing finite gradient checks</td></tr>
+<tr><td><strong>Training</strong></td><td><code>Trainer</code>, <code>TrainerConfig</code>, <code>LrSchedule</code>, <code>StepReport</code></td><td>Generic training loop with gradient accumulation, global L2 gradient clipping, and LR schedules</td></tr>
+</tbody></table></div>
+<hr>
+<h2 id="quick-example">Quick Example <a class="anchor" href="#quick-example" aria-label="Link to this section">#</a></h2>
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas_core::{AdamWConfig, Budget, Tensor};
+use ojas_cpu::CpuBackend;
+use ojas_nn::{
+    AdamW, Eval, Linear, LrSchedule, ParamStore, Relu, Sequential, Trainer, TrainerConfig,
+};
+
+fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+    let budget = Budget::new(16 * 1024 * 1024);
+    let backend = CpuBackend::new(budget.clone());
+    let mut store = ParamStore::new();
+
+    let model = Sequential::&lt;CpuBackend&gt;::new()
+        .push(Linear::new(&#34;fc1&#34;, 4, 8, true, 1, &amp;budget, &amp;mut store)?)
+        .push(Relu)
+        .push(Linear::new(&#34;fc2&#34;, 8, 2, true, 2, &amp;budget, &amp;mut store)?);
+
+    let x = Tensor::randn_seeded(&amp;[4, 4], 42, 0, &amp;budget)?;
+    let y = Tensor::randn_seeded(&amp;[4, 2], 43, 0, &amp;budget)?;
+
+    let opt = AdamW::new(&amp;backend, store.trainable(), AdamWConfig::nanolab(1e-2, 0.0), &amp;budget)?;
+    let cfg = TrainerConfig {
+        grad_accum_steps: 1,
+        max_grad_norm: Some(1.0),
+        lr_schedule: LrSchedule::Constant(1e-2),
+    };
+    let mut trainer = Trainer::new(backend, opt, cfg)?;
+    let report = trainer.step(&amp;[(&amp;x, &amp;y)], |tape, (bx, by)| {
+        let x_var = tape.frozen_leaf((*bx).clone())?;
+        let y_var = tape.frozen_leaf((*by).clone())?;
+        let pred = model.forward_tape(tape, x_var)?;
+        tape.mse_loss(pred, y_var)
+    })?;
+    assert!(report.loss.is_finite());
+
+    let mut eval = Eval::new(trainer.backend().clone());
+    let out = model.forward_eval(&amp;mut eval, x)?;
+    assert_eq!(out.shape(), &amp;[4, 2]);
+    Ok(())
+}</code></pre></div>
+<hr>
+<h2 id="runnable-examples">Runnable Examples <a class="anchor" href="#runnable-examples" aria-label="Link to this section">#</a></h2>
+<p>Both examples run on CPU with zero GPU requirements and are executed in CI:</p>
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code># Continuous regression MLP with LayerNorm, RmsNorm, GELU/SiLU, MSE loss, and cosine warmup
+cargo run --release -p ojas-nn --example regression_mlp
+
+# 300-class CNN image classifier with Conv2d, BatchNorm2d, GroupNorm, and cross-entropy loss
+cargo run --release -p ojas-nn --example image_classifier</code></pre></div>
+<p>Source files:</p>
 <ul>
-<li><strong><code>Module</code> &amp; <code>Executor</code></strong>: Write a module once and run it identically on <code>ojas_autograd::Tape</code> (training) or <code>Eval</code> (inference).
+<li><a href="https://github.com/bharathvbcr/ojas/blob/main/ojas-nn/examples/regression_mlp.rs" rel="noopener"><code>examples/regression_mlp.rs</code></a>
 </li>
-<li><strong>Layers</strong>: <code>Linear</code>, <code>Conv2d</code>, <code>Embedding</code>, <code>RmsNorm</code>, <code>LayerNorm</code>, <code>GroupNorm</code>, <code>BatchNorm2d</code>, <code>Dropout</code>, <code>Flatten</code>, <code>Relu</code>, <code>Silu</code>, <code>Gelu</code>, <code>Sigmoid</code>, <code>Tanh</code>, and <code>Sequential</code>.
-</li>
-<li><strong>Parameters &amp; Optimizers</strong>: <code>ParamStore</code> and <code>Parameter</code> charge all weights, running statistics, and optimizer moments (<code>AdamW</code>, <code>Muon</code>, <code>Sgd</code>) to an explicit <code>ojas_core::Budget</code>.
-</li>
-<li><strong>Training Loop</strong>: <code>Trainer</code>, <code>TrainerConfig</code>, <code>LrSchedule</code>, and <code>extract_grads_and_clear</code> coordinate forward, backward, gradient extraction, and optimizer steps without hidden allocations or readbacks.
+<li><a href="https://github.com/bharathvbcr/ojas/blob/main/ojas-nn/examples/image_classifier.rs" rel="noopener"><code>examples/image_classifier.rs</code></a>
 </li>
 </ul>
-<h2 id="verification">Verification <a class="anchor" href="#verification" aria-label="Link to this section">#</a></h2>
+<h2 id="tests">Tests <a class="anchor" href="#tests" aria-label="Link to this section">#</a></h2>
 <div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>cargo test -p ojas-nn --release
 cargo test -p ojas-nn --doc</code></pre></div>
       </article>
@@ -198,8 +255,10 @@ cargo test -p ojas-nn --doc</code></pre></div>
       </nav>
     </main>
     <nav class="ref-toc" aria-label="On this page"><p>On this page</p><ol>
-<li><a href="#key-concepts">Key Concepts</a></li>
-<li><a href="#verification">Verification</a></li>
+<li><a href="#core-components">Core Components</a></li>
+<li><a href="#quick-example">Quick Example</a></li>
+<li><a href="#runnable-examples">Runnable Examples</a></li>
+<li><a href="#tests">Tests</a></li>
 </ol></nav>
   </div>
   <footer class="border-t border-white/10 bg-black py-8 mt-16 text-muted text-xs">

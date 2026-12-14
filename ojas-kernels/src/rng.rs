@@ -1,52 +1,6 @@
-//! ojas's one SplitMix64 (Steele, Lea and Flood, 2014): the parity harness,
-//! ojas-autograd's tiny initialiser, ojas-infer's
-//! sampler and ojas-data's `CounterRng` all draw from this generator, so one
-//! seed is one stream everywhere.
+//! Re-export of [`ojas_core::SplitMix64`].
 
-/// SplitMix64 with the state as an explicit counter. Two values built with
-/// the same seed produce the same stream; there is no global seed.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    /// Creates a new instance.
-    pub const fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-
-    /// The counter. The whole stream from here is a function of it.
-    pub fn state(&self) -> u64 {
-        self.state
-    }
-
-    /// Replace the counter. The next [`Self::next_u64`] continues from `state`.
-    pub fn set_state(&mut self, state: u64) {
-        self.state = state;
-    }
-
-    /// Executes or returns next u64.
-    pub fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    /// Uniform in `[0, 1)` from the top 53 bits.
-    pub fn next_f64(&mut self) -> f64 {
-        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
-    }
-
-    /// Uniform in `[-1, 1)` from the top 24 bits, which are exact in f32, so
-    /// `2 * m - 1` rounds nowhere.
-    pub fn next_signed_f32(&mut self) -> f32 {
-        let mantissa = (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
-        2.0 * mantissa - 1.0
-    }
-}
+pub use ojas_core::SplitMix64;
 
 #[cfg(test)]
 mod tests {

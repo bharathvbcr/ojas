@@ -1,21 +1,24 @@
-# ojas (umbrella facade crate)
+# ojas
 
-`ojas` is the workspace facade crate that re-exports the core tensor engine,
-CPU backend, reverse-mode autograd tape, composable neural-network modules,
-model definitions, data loading, serialization, and inference crates from a
-single dependency.
+`ojas` is the curated umbrella facade crate for the **ojas** deep learning framework.
 
-## Re-exported Modules
+Import `ojas::prelude::*` to bring backend traits, tensors, budgets, CPU execution, autograd, model training, data loading, IO, and disambiguated config/schedule aliases (`NanolabTrainConfig`, `LappiTrainConfig`, `NanolabLrSchedule`, `LappiLrSchedule`) into scope in one line.
 
-- `ojas::core` (`ojas-core`): `Tensor`, `Backend`, `Budget`, `DType`, `Numerics`, `OjasError`
-- `ojas::cpu` (`ojas-cpu`): `CpuBackend` (`Exact` and `Fast` numerics tiers)
-- `ojas::autograd` (`ojas-autograd`): `Tape`, `Var`, `Grad`, reverse-mode autodiff
-- `ojas::nn` (`ojas-nn`): `Module`, `Linear`, `Conv2d`, `RmsNorm`, `LayerNorm`, `Sequential`, `ParamStore`, `AdamW`, `Muon`, `Sgd`, `Trainer`
-- `ojas::model` (`ojas-model`): nanolab GPT, `TapeStepProvider`, LoRA, checkpoints
-- `ojas::data` (`ojas-data`): token bins, seeded resumable batch sampler, BPE
-- `ojas::io` (`ojas-io`): streaming safetensors, atomic checkpoint helpers
-- `ojas::infer` (`ojas-infer`): KV cache and autoregressive decoding
+Heavy GPU backends are opt-in via Cargo features (`wgpu`, `metal`, `hip`) so lightweight callers do not pull in GPU dependencies by default.
 
-See the workspace [README.md](../README.md) and
-[docs/handbook/using-ojas.md](../docs/handbook/using-ojas.md) for architecture
-and usage details.
+## Quick Example
+
+Run the facade quickstart example on CPU:
+
+```bash
+cargo run -p ojas --example quickstart
+```
+
+Source: [`examples/quickstart.rs`](examples/quickstart.rs).
+
+## Tests
+
+```bash
+cargo test -p ojas --release
+cargo test -p ojas --doc
+```

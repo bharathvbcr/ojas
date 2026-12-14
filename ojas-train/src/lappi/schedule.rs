@@ -20,7 +20,7 @@ use std::fmt;
 
 use ojas_io::json::JsonValue as Value;
 
-use super::pyjson::{PyJsonError, float, obj};
+use super::pyjson::{float, obj, PyJsonError};
 
 /// `run_control.MAX_LOSS_POINTS`: one loss point per optimizer step bounds the schedule too.
 pub const MAX_LOSS_POINTS: u64 = 5_000_000;

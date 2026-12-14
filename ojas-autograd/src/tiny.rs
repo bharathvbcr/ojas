@@ -11,12 +11,11 @@
 //! assignment (decay 0.1) would move it, and AdamW with a zero gradient leaves
 //! the bits.
 
-use ojas_core::{Budget, OjasError, Tensor, RMS_NORM_EPS};
+use ojas_core::{Budget, OjasError, SplitMix64, Tensor, RMS_NORM_EPS};
 use ojas_cpu::{
     clip_grads, mean_micrograds, optim_group, CosineSchedule, CpuBackend, GradAccumulator,
     HybridOptimizer, HybridParam, OptimGroup,
 };
-use ojas_kernels::SplitMix64;
 
 use crate::tape::{Tape, Var};
 

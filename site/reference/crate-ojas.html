@@ -3,9 +3,9 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>ojas (umbrella facade crate) · ojas reference</title>
-  <meta name="description" content="ojas is the workspace facade crate that re-exports the core tensor engine, CPU backend, reverse-mode autograd tape, composable neural-network modules, model definitions, data loading, serialization,…">
-  <meta name="keywords" content="ojas, ojas (umbrella facade crate), rust deep learning, machine learning, pytorch alternative, neural network, autograd, tensors, metal, wgpu">
+  <title>ojas · ojas reference</title>
+  <meta name="description" content="ojas is the curated umbrella facade crate for the ojas deep learning framework.">
+  <meta name="keywords" content="ojas, ojas, rust deep learning, machine learning, pytorch alternative, neural network, autograd, tensors, metal, wgpu">
   <meta name="author" content="Bharath Chandra Vaddaram">
   <meta name="robots" content="index, follow">
   <meta name="theme-color" content="#08080a">
@@ -13,18 +13,18 @@
   <meta property="og:type" content="article">
   <meta property="og:site_name" content="ojas">
   <meta property="og:url" content="https://ojas.vbcr.dev/reference/crate-ojas.html">
-  <meta property="og:title" content="ojas (umbrella facade crate) · ojas reference">
-  <meta property="og:description" content="ojas is the workspace facade crate that re-exports the core tensor engine, CPU backend, reverse-mode autograd tape, composable neural-network modules, model definitions, data loading, serialization,…">
+  <meta property="og:title" content="ojas · ojas reference">
+  <meta property="og:description" content="ojas is the curated umbrella facade crate for the ojas deep learning framework.">
   <meta property="og:image" content="https://ojas.vbcr.dev/assets/ojas-og.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="ojas (umbrella facade crate) · ojas reference">
+  <meta property="og:image:alt" content="ojas · ojas reference">
   <meta property="og:locale" content="en_US">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="ojas (umbrella facade crate) · ojas reference">
-  <meta name="twitter:description" content="ojas is the workspace facade crate that re-exports the core tensor engine, CPU backend, reverse-mode autograd tape, composable neural-network modules, model definitions, data loading, serialization,…">
+  <meta name="twitter:title" content="ojas · ojas reference">
+  <meta name="twitter:description" content="ojas is the curated umbrella facade crate for the ojas deep learning framework.">
   <meta name="twitter:image" content="https://ojas.vbcr.dev/assets/ojas-og.png">
-  <meta name="twitter:image:alt" content="ojas (umbrella facade crate) · ojas reference">
+  <meta name="twitter:image:alt" content="ojas · ojas reference">
   <link rel="icon" href="../assets/favicon-32.png" type="image/png" sizes="32x32">
   <link rel="apple-touch-icon" href="../assets/apple-touch-icon.png" sizes="180x180">
   <link rel="manifest" href="../site.webmanifest">
@@ -40,8 +40,8 @@
   {
     "@context": "https://schema.org",
     "@type": "TechArticle",
-    "headline": "ojas (umbrella facade crate) · ojas reference",
-    "description": "ojas is the workspace facade crate that re-exports the core tensor engine, CPU backend, reverse-mode autograd tape, composable neural-network modules, model definitions, data loading, serialization,…",
+    "headline": "ojas · ojas reference",
+    "description": "ojas is the curated umbrella facade crate for the ojas deep learning framework.",
     "url": "https://ojas.vbcr.dev/reference/crate-ojas.html",
     "image": "https://ojas.vbcr.dev/assets/ojas-og.png",
     "author": {
@@ -174,28 +174,17 @@
     <main id="main" class="min-w-0">
       <nav class="ref-crumb" aria-label="Breadcrumb"><a href="./">Reference</a> <span aria-hidden="true">/</span> Crates</nav>
       <article class="prose-ojas">
-<h1 id="ojas-umbrella-facade-crate">ojas (umbrella facade crate) <a class="anchor" href="#ojas-umbrella-facade-crate" aria-label="Link to this section">#</a></h1>
-<p><code>ojas</code> is the workspace facade crate that re-exports the core tensor engine, CPU backend, reverse-mode autograd tape, composable neural-network modules, model definitions, data loading, serialization, and inference crates from a single dependency.</p>
-<h2 id="re-exported-modules">Re-exported Modules <a class="anchor" href="#re-exported-modules" aria-label="Link to this section">#</a></h2>
-<ul>
-<li><code>ojas::core</code> (<code>ojas-core</code>): <code>Tensor</code>, <code>Backend</code>, <code>Budget</code>, <code>DType</code>, <code>Numerics</code>, <code>OjasError</code>
-</li>
-<li><code>ojas::cpu</code> (<code>ojas-cpu</code>): <code>CpuBackend</code> (<code>Exact</code> and <code>Fast</code> numerics tiers)
-</li>
-<li><code>ojas::autograd</code> (<code>ojas-autograd</code>): <code>Tape</code>, <code>Var</code>, <code>Grad</code>, reverse-mode autodiff
-</li>
-<li><code>ojas::nn</code> (<code>ojas-nn</code>): <code>Module</code>, <code>Linear</code>, <code>Conv2d</code>, <code>RmsNorm</code>, <code>LayerNorm</code>, <code>Sequential</code>, <code>ParamStore</code>, <code>AdamW</code>, <code>Muon</code>, <code>Sgd</code>, <code>Trainer</code>
-</li>
-<li><code>ojas::model</code> (<code>ojas-model</code>): nanolab GPT, <code>TapeStepProvider</code>, LoRA, checkpoints
-</li>
-<li><code>ojas::data</code> (<code>ojas-data</code>): token bins, seeded resumable batch sampler, BPE
-</li>
-<li><code>ojas::io</code> (<code>ojas-io</code>): streaming safetensors, atomic checkpoint helpers
-</li>
-<li><code>ojas::infer</code> (<code>ojas-infer</code>): KV cache and autoregressive decoding
-</li>
-</ul>
-<p>See the workspace <a href="readme.html">README.md</a> and <a href="handbook-using-ojas.html">docs/handbook/using-ojas.md</a> for architecture and usage details.</p>
+<h1 id="ojas">ojas <a class="anchor" href="#ojas" aria-label="Link to this section">#</a></h1>
+<p><code>ojas</code> is the curated umbrella facade crate for the <strong>ojas</strong> deep learning framework.</p>
+<p>Import <code>ojas::prelude::*</code> to bring backend traits, tensors, budgets, CPU execution, autograd, model training, data loading, IO, and disambiguated config/schedule aliases (<code>NanolabTrainConfig</code>, <code>LappiTrainConfig</code>, <code>NanolabLrSchedule</code>, <code>LappiLrSchedule</code>) into scope in one line.</p>
+<p>Heavy GPU backends are opt-in via Cargo features (<code>wgpu</code>, <code>metal</code>, <code>hip</code>) so lightweight callers do not pull in GPU dependencies by default.</p>
+<h2 id="quick-example">Quick Example <a class="anchor" href="#quick-example" aria-label="Link to this section">#</a></h2>
+<p>Run the facade quickstart example on CPU:</p>
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>cargo run -p ojas --example quickstart</code></pre></div>
+<p>Source: <a href="https://github.com/bharathvbcr/ojas/blob/main/ojas/examples/quickstart.rs" rel="noopener"><code>examples/quickstart.rs</code></a>.</p>
+<h2 id="tests">Tests <a class="anchor" href="#tests" aria-label="Link to this section">#</a></h2>
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>cargo test -p ojas --release
+cargo test -p ojas --doc</code></pre></div>
       </article>
       <p class="ref-source">Rendered from <a href="https://github.com/bharathvbcr/ojas/blob/main/ojas/README.md" rel="noopener"><code>ojas/README.md</code></a>. If this page and the repository disagree, the repository wins.</p>
       <nav class="ref-pager" aria-label="Previous and next">
@@ -203,6 +192,10 @@
         <a href="crate-ojas-autograd.html" rel="next" class="next"><span>Next</span>ojas-autograd</a>
       </nav>
     </main>
+    <nav class="ref-toc" aria-label="On this page"><p>On this page</p><ol>
+<li><a href="#quick-example">Quick Example</a></li>
+<li><a href="#tests">Tests</a></li>
+</ol></nav>
   </div>
   <footer class="border-t border-white/10 bg-black py-8 mt-16 text-muted text-xs">
     <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-3">

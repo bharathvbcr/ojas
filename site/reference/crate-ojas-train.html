@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>ojas-train · ojas reference</title>
-  <meta name="description" content="Training loops, learning-rate schedules, recipes, and run-control utilities for ojas.">
+  <meta name="description" content="ojas-train provides the generic training loop, learning-rate schedules, optimizer recipes, and artifact digest helpers (sha256, re-exported from ojas-io) for the ojas workspace.">
   <meta name="keywords" content="ojas, ojas-train, rust deep learning, machine learning, pytorch alternative, neural network, autograd, tensors, metal, wgpu">
   <meta name="author" content="Bharath Chandra Vaddaram">
   <meta name="robots" content="index, follow">
@@ -14,7 +14,7 @@
   <meta property="og:site_name" content="ojas">
   <meta property="og:url" content="https://ojas.vbcr.dev/reference/crate-ojas-train.html">
   <meta property="og:title" content="ojas-train · ojas reference">
-  <meta property="og:description" content="Training loops, learning-rate schedules, recipes, and run-control utilities for ojas.">
+  <meta property="og:description" content="ojas-train provides the generic training loop, learning-rate schedules, optimizer recipes, and artifact digest helpers (sha256, re-exported from ojas-io) for the ojas workspace.">
   <meta property="og:image" content="https://ojas.vbcr.dev/assets/ojas-og.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
@@ -22,7 +22,7 @@
   <meta property="og:locale" content="en_US">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="ojas-train · ojas reference">
-  <meta name="twitter:description" content="Training loops, learning-rate schedules, recipes, and run-control utilities for ojas.">
+  <meta name="twitter:description" content="ojas-train provides the generic training loop, learning-rate schedules, optimizer recipes, and artifact digest helpers (sha256, re-exported from ojas-io) for the ojas workspace.">
   <meta name="twitter:image" content="https://ojas.vbcr.dev/assets/ojas-og.png">
   <meta name="twitter:image:alt" content="ojas-train · ojas reference">
   <link rel="icon" href="../assets/favicon-32.png" type="image/png" sizes="32x32">
@@ -41,7 +41,7 @@
     "@context": "https://schema.org",
     "@type": "TechArticle",
     "headline": "ojas-train · ojas reference",
-    "description": "Training loops, learning-rate schedules, recipes, and run-control utilities for ojas.",
+    "description": "ojas-train provides the generic training loop, learning-rate schedules, optimizer recipes, and artifact digest helpers (sha256, re-exported from ojas-io) for the ojas workspace.",
     "url": "https://ojas.vbcr.dev/reference/crate-ojas-train.html",
     "image": "https://ojas.vbcr.dev/assets/ojas-og.png",
     "author": {
@@ -175,17 +175,23 @@
       <nav class="ref-crumb" aria-label="Breadcrumb"><a href="./">Reference</a> <span aria-hidden="true">/</span> Crates</nav>
       <article class="prose-ojas">
 <h1 id="ojas-train">ojas-train <a class="anchor" href="#ojas-train" aria-label="Link to this section">#</a></h1>
-<p>Training loops, learning-rate schedules, recipes, and run-control utilities for <code>ojas</code>.</p>
-<h2 id="key-components">Key Components <a class="anchor" href="#key-components" aria-label="Link to this section">#</a></h2>
+<p><code>ojas-train</code> provides the generic training loop, learning-rate schedules, optimizer recipes, and artifact digest helpers (<code>sha256</code>, re-exported from <code>ojas-io</code>) for the <strong>ojas</strong> workspace.</p>
+<p>It hosts Lappi&#39;s <code>qd-train</code> modules (<code>step</code>, <code>trainer</code>, <code>schedule</code>, <code>recipe</code>, <code>adamw</code>, <code>mock</code>, <code>run_control</code>, and <code>pyjson</code>) under <code>ojas_train::lappi</code>, driving any <code>ojas_core::step::StepProvider</code> (including <code>ojas-model</code>&#39;s <code>TapeStepProvider</code>).</p>
+<p>This crate depends on <code>ojas-core</code> and <code>ojas-io</code> only and builds on every platform.</p>
+<h2 id="key-modules">Key Modules <a class="anchor" href="#key-modules" aria-label="Link to this section">#</a></h2>
 <ul>
-<li><strong><code>ojas_train::lappi</code></strong>: Generic training loop (<code>train</code>, <code>train_with_after_step</code>, <code>train_epochs</code>), learning-rate schedules (<code>LrSchedule</code>), checkpoint policies (<code>CheckpointPolicy</code>, <code>ResumeState</code>), deterministic run control (<code>MonotonicClock</code>), and LM window objectives (<code>NextToken</code>, <code>WindowBatch</code>) that drive any <code>ojas_core::StepProvider</code> (including <code>ojas_model::qwen35::TapeStepProvider</code>).
+<li><code>ojas_train::lappi::schedule</code>: warmup and decay learning-rate schedules (<code>LrSchedule</code>, <code>Decay</code>)
 </li>
-<li><strong><code>ojas_train::sha256</code></strong>: Re-export of <code>ojas_io::sha256</code> for pinning checkpoint and dataset digests.
+<li><code>ojas_train::lappi::trainer</code>: generic <code>StepProvider</code>-driven training loop (<code>train</code>, <code>TrainConfig</code>, <code>CheckpointPolicy</code>)
+</li>
+<li><code>ojas_train::lappi::recipe</code>: per-parameter-group optimizer recipes (<code>OptimizerRecipe</code>, <code>EntryHyper</code>)
+</li>
+<li><code>ojas_train::sha256</code>: FIPS 180-4 SHA-256 digests for checkpoints and artifacts
 </li>
 </ul>
-<h2 id="verification">Verification <a class="anchor" href="#verification" aria-label="Link to this section">#</a></h2>
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>cargo test -p ojas-train --release</code></pre></div>
-<p>See <a href="handbook-using-ojas.html">docs/handbook/using-ojas.md</a> (section 5) for end-to-end <code>TapeStepProvider</code> and <code>ojas_train::lappi::trainer::train</code> usage.</p>
+<h2 id="tests">Tests <a class="anchor" href="#tests" aria-label="Link to this section">#</a></h2>
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>cargo test -p ojas-train --release
+cargo test -p ojas-train --doc</code></pre></div>
       </article>
       <p class="ref-source">Rendered from <a href="https://github.com/bharathvbcr/ojas/blob/main/ojas-train/README.md" rel="noopener"><code>ojas-train/README.md</code></a>. If this page and the repository disagree, the repository wins.</p>
       <nav class="ref-pager" aria-label="Previous and next">
@@ -194,8 +200,8 @@
       </nav>
     </main>
     <nav class="ref-toc" aria-label="On this page"><p>On this page</p><ol>
-<li><a href="#key-components">Key Components</a></li>
-<li><a href="#verification">Verification</a></li>
+<li><a href="#key-modules">Key Modules</a></li>
+<li><a href="#tests">Tests</a></li>
 </ol></nav>
   </div>
   <footer class="border-t border-white/10 bg-black py-8 mt-16 text-muted text-xs">

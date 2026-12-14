@@ -11,14 +11,14 @@ The workspace members are listed in `Cargo.toml:3-27` (23 crates). The ones this
 
 | Layer | Crates |
 | :--- | :--- |
-| Umbrella facade | `ojas` (re-exports core, CPU, autograd, `ojas-nn`, model, data, IO, inference) |
+| Umbrella facade | `ojas` (`ojas::prelude::*`, opt-in GPU features) |
 | Frozen API, no kernels | `ojas-core` (`#![forbid(unsafe_code)]`, std only: `ojas-core/src/lib.rs:1-9`) |
 | Backends | `ojas-cpu` (Exact reference), `ojas-simd` (Fast GEMM), `ojas-metal`, `ojas-wgpu`, `ojas-hip` |
-| Autograd, modules, models, training | `ojas-autograd`, `ojas-nn`, `ojas-model`, `ojas-train`, `ojas-qwen35` |
+| Autograd, neural modules, models, training | `ojas-autograd`, `ojas-nn`, `ojas-model`, `ojas-train`, `ojas-qwen35` |
 | Serving | `ojas-infer` |
 | Data and IO | `ojas-data`, `ojas-io` |
 | Host boundary | `ojas-capi`, `ojas-gusset-engine`, `go/` |
-| Extras & tooling | `ojas-cluster`, `ojas-oracle`, `ojas-device`, `ojas-kernels`, `ojas-test-support`, `xtask` |
+| Extras | `ojas-cluster`, `ojas-oracle`, `ojas-device`, `ojas-kernels`, `ojas-test-support`, `xtask` |
 
 Running things (commands that exist in the repo): the per-crate form is `cargo test -p <crate> --release --no-fail-fast -- --test-threads=1` (`README.md:417`); the lint gate is `cargo clippy --workspace --all-targets -- -D warnings` (`README.md:482`); Go is `go test -a -tags gusset_pkgconfig ./...` with `PKG_CONFIG_PATH` pointing at the `.pc` directory (`.github/workflows/test.yml:226`). On a machine without a Metal 4 GPU, `README.md:485` documents `OJAS_ALLOW_NO_GPU=1`, which turns a GPU backend that cannot open into a printed SKIP; never set it when reporting GPU results. For test counts and run provenance see [status.md](../status.md) and [docs/data/test-runs.json](../data/test-runs.json); this page quotes none of them.
 
@@ -114,39 +114,75 @@ Depth: [dtype-policy.md](../dtype-policy.md), [bench-gpu-vs-torch.md](../bench-g
 | `backward`, `backward_seeded` | `ojas-autograd/src/tape.rs:1836`, `:1858` |
 | `TinyTrain` (a one-layer train loop used by tests) | `ojas-autograd/src/tiny.rs` (exported from `lib.rs`) |
 
-Self-contained two-layer tape forward/backward (see `ojas-autograd/tests/frozen.rs:146-162` for the frozen-leaf comparison):
+Self-contained two-layer tape forward/backward (compiled and run in CI as `ojas-autograd/examples/handbook_autograd.rs`; see `ojas-autograd/tests/frozen.rs:146-162` for the frozen-leaf comparison):
 
+<!--snippet:handbook_autograd-->
 ```rust
-use ojas_autograd::Tape;
-use ojas_core::{Budget, Tensor};
+use ojas_autograd::{Grad, Tape};
+use ojas_core::{Budget, OjasError, Tensor};
 use ojas_cpu::CpuBackend;
 
-let budget = Budget::new(1 << 20);
-let mut tape = Tape::new(CpuBackend::new(budget.clone()));
-let x = tape.leaf(Tensor::from_f32(&[1.0, 2.0, 3.0], &[1, 3], &budget).unwrap()).unwrap();
-let w1 = tape.leaf(Tensor::from_f32(&[0.5, -1.0, 2.0, 1.0, 0.5, -0.5], &[2, 3], &budget).unwrap()).unwrap();
-// Use tape.frozen_leaf(...) instead of tape.leaf(...) to skip computing a weight's gradient.
-let w2 = tape.leaf(Tensor::from_f32(&[1.0, -1.0], &[1, 2], &budget).unwrap()).unwrap();
-let h = tape.linear(x, w1).unwrap();
-let y = tape.linear(h, w2).unwrap();
-tape.backward(y).unwrap();
-let grads: Vec<Option<Vec<u32>>> = [x, w1, w2]
-    .iter()
-    .map(|&v| {
-        tape.grad(v)
-            .unwrap()
-            .present()
-            .map(|g| g.to_f32_vec().unwrap().into_iter().map(f32::to_bits).collect())
-    })
-    .collect();
+fn main() -> Result<(), OjasError> {
+    let budget = Budget::new(1 << 20);
+    let mut tape = Tape::new(CpuBackend::new(budget.clone()));
+    let x = tape.leaf(Tensor::from_f32(&[1.0, 2.0, 3.0], &[1, 3], &budget)?)?;
+    let w1 = tape.leaf(Tensor::from_f32(
+        &[0.5, -1.0, 2.0, 1.0, 0.5, -0.5],
+        &[2, 3],
+        &budget,
+    )?)?;
+    // Use tape.frozen_leaf(...) instead of tape.leaf(...) to skip computing a weight's gradient.
+    let w2 = tape.frozen_leaf(Tensor::from_f32(&[1.0, -1.0], &[1, 2], &budget)?)?;
+    let h = tape.linear(x, w1)?;
+    let y = tape.linear(h, w2)?; // shape [1, 1] (scalar root)
+    tape.backward(y)?;
+
+    let grads: Vec<Option<Vec<u32>>> = [x, w1, w2]
+        .iter()
+        .map(|&v| -> Result<Option<Vec<u32>>, OjasError> {
+            match tape.grad(v)? {
+                Grad::Present(g) => Ok(Some(
+                    g.to_f32_vec()?.into_iter().map(f32::to_bits).collect(),
+                )),
+                Grad::Frozen | Grad::Taken | Grad::NotComputed => Ok(None),
+            }
+        })
+        .collect::<Result<_, _>>()?;
+    assert!(grads[0].is_some());
+    assert!(grads[1].is_some());
+    assert!(grads[2].is_none());
+    Ok(())
+}
 ```
+<!--/snippet-->
 
 **Gotchas.**
 
-- `grad` returns `Result<Grad<&Tensor>, OjasError>`: a frozen leaf's gradient is `Ok(Grad::Frozen)` (not zero), a moved gradient is `Ok(Grad::Taken)`, an uncomputed gradient is `Ok(Grad::NotComputed)`, and `Grad::present()` converts to `Option<&Tensor>` (`ojas-autograd/tests/frozen.rs:1-6`). The dX-only backward is bit-equal to the full path and allocates no weight gradient (same file, `dx_only_equals_the_full_path_bit_for_bit_and_allocates_no_dw`).
+- `grad` returns `Result<Grad<&Tensor>, OjasError>` (`ojas-autograd/src/tape.rs:1015-1027`), distinguishing `Grad::Present(g)`, `Grad::Frozen`, `Grad::Taken`, and `Grad::NotComputed`. A frozen leaf returns `Ok(Grad::Frozen)` rather than a zero tensor (`ojas-autograd/tests/frozen.rs:1-6`); `Grad::present()` converts it to `Option<&Tensor>`. The dX-only backward is bit-equal to the full path and allocates no weight gradient (same file, `dx_only_equals_the_full_path_bit_for_bit_and_allocates_no_dw`).
+- `Tape::backward` requires a scalar root (`num_elements() == 1`); non-scalar roots return `OjasError::Shape` (reduce to a scalar first, or use `Tape::backward_with_grad`).
 - `backward_seeded` scales the root seed; the Qwen3.5 provider uses it to turn a mean cross-entropy into a scaled sum (`ojas-model/src/qwen35/step_provider.rs:1-40` module docs). A subnormal or otherwise unsafe seed is refused.
 - On a device backend the forward and backward are meant to do zero intermediate readbacks; the loss download is the audited exception (`ojas-autograd/tests/device_tape.rs:26-37` asserts `device_readbacks` is unchanged across forward and backward on a resident test double).
 - A tape holds every recorded value until dropped or cleared; for deep models use activation checkpointing (section 5, `ActivationCheckpoint`) instead of a bigger budget.
+
+## 3b. Composable neural modules and optimizers: `ojas-nn`
+
+**For.** Writing PyTorch-style models (`Module`, `Sequential`), registering named parameters (`ParamStore`), stepping stateful device-resident optimizers (`AdamW`, `Sgd`, `Muon`), and running a generic training loop (`Trainer`) without duplicating forward logic between training (`Tape`) and inference (`Eval`). See [ojas-nn README](../../ojas-nn/README.md).
+
+| What | Where |
+| :--- | :--- |
+| `Module`, `AnyModule` | `ojas-nn/src/module.rs` |
+| `Executor`, `Eval` (dual-mode execution over `Tape` and `Eval`) | `ojas-nn/src/exec.rs` |
+| `Linear`, `Conv2d`, `Embedding`, `LayerNorm`, `RmsNorm`, `GroupNorm`, `BatchNorm2d`, `Dropout`, `Flatten`, `Sequential`, activations (`Relu`, `Gelu`, `Silu`, `Sigmoid`, `Tanh`) | `ojas-nn/src/layers.rs` |
+| `Parameter`, `ParamStore` (named tensors, buffers, safetensors save/load) | `ojas-nn/src/param.rs` |
+| `Optimizer`, `AdamW`, `Sgd`, `Muon`, `extract_grads_and_clear` | `ojas-nn/src/optim.rs` |
+| `Trainer`, `TrainerConfig`, `LrSchedule`, `StepReport` | `ojas-nn/src/train.rs` |
+
+Runnable CPU examples verified in CI:
+
+- [`ojas-nn/examples/regression_mlp.rs`](../../ojas-nn/examples/regression_mlp.rs): `cargo run --release -p ojas-nn --example regression_mlp`
+- [`ojas-nn/examples/image_classifier.rs`](../../ojas-nn/examples/image_classifier.rs): `cargo run --release -p ojas-nn --example image_classifier`
+
+Depth: [ojas-nn README](../../ojas-nn/README.md), `cargo doc -p ojas-nn --no-deps`.
 
 ## 4. The nanolab GPT and its Trainer
 
@@ -170,15 +206,13 @@ Save, drop, and resume bit for bit (see `ojas-model/tests/checkpoint.rs:178-222`
 
 ```rust
 use std::path::Path;
-use ojas_core::{Budget, Numerics};
-use ojas_cpu::{CosineSchedule, CpuBackend, LrSchedule};
-use ojas_data::TokenBin;
-use ojas_model::{init_params, ModelSpec, TrainConfig, Trainer};
+use ojas::prelude::*;
+use ojas::schedule::{CosineSchedule, GptLrSchedule};
 
 let spec = ModelSpec::tiny();
 let params = init_params(&spec, 5, &Budget::new(1 << 30)).unwrap();
-let schedule = LrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
-let cfg = TrainConfig::nanolab(2, 32, 2, 1337, schedule);
+let schedule = GptLrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
+let cfg = GptTrainConfig::nanolab(2, 32, 2, 1337, schedule);
 let bin_path = Path::new("tokens.bin");
 let ckpt_dir = Path::new("ckpt");
 
@@ -196,7 +230,7 @@ let mut resumed = Trainer::resume_from(resume_backend, ckpt_dir, TokenBin::open_
 
 **Gotchas.**
 
-- **Name collisions.** `ojas_model::TrainConfig` (`ojas-model/src/trainer.rs:111`) is the nanolab trainer's config. `ojas_train::lappi::trainer::TrainConfig` (`ojas-train/src/lappi/trainer.rs:553`) is a different struct used by the Qwen3.5 loop (section 5). Likewise `ojas_cpu::LrSchedule` (an enum, `ojas-cpu/src/schedule.rs:205`) is not `ojas_train::lappi::schedule::LrSchedule` (a struct, `ojas-train/src/lappi/schedule.rs:154`). `Trainer<B>` is a struct; `train(...)` is the free function of the other trainer.
+- **Name collisions.** Through the `ojas` umbrella crate, `ojas::prelude` provides collision-free semantic aliases (`GptTrainConfig`, `StepLoopTrainConfig`, `GptLrSchedule`, `StepLoopLrSchedule`), `ojas::schedule` re-exports both schedule families backend-neutrally, and `ojas::train::step_loop` exposes the step-loop training module. Direct users of the underlying crates still encounter `ojas_model::TrainConfig` (`ojas-model/src/trainer.rs:111`) vs. `ojas_train::lappi::trainer::TrainConfig` (`ojas-train/src/lappi/trainer.rs:553`), and `ojas_cpu::LrSchedule` (an enum, `ojas-cpu/src/schedule.rs:205`) vs. `ojas_train::lappi::schedule::LrSchedule` (a struct, `ojas-train/src/lappi/schedule.rs:154`). `Trainer<B>` is a struct; `train(...)` is the free function of the step-loop trainer.
 - `save` and `resume_from` are in `checkpoint.rs`, not `trainer.rs`. A checkpoint is three files: weights, optimizer moments and a v1 state file (`ojas-model/src/checkpoint.rs:1-8`).
 - Resume is strict: the saved config text (`TrainConfig::to_json`) must equal the caller's, `data_seed` must agree, and a different `tokenizer_hash` is refused; `git_sha` may differ (`ojas-model/src/checkpoint.rs:690-725`). Every check runs before the first tensor is read.
 - `Poisoned`: an optimizer or sync error leaves parameters partly updated; further steps and saves are refused until a resume (`ojas-model/src/trainer.rs:103-105` and the refusal at `:830`; module docs `:26-27`).
@@ -229,29 +263,30 @@ let mut resumed = Trainer::resume_from(resume_backend, ckpt_dir, TokenBin::open_
 
 ```rust
 use std::path::PathBuf;
-use ojas_core::{Budget, DType, Numerics};
-use ojas_cpu::CpuBackend;
-use ojas_model::lora::LoraConfig;
-use ojas_model::qwen35::adapters::BaseIdentity;
-use ojas_model::qwen35::{
-    DeviceHooks, LoraInit, LoraTarget, OpenConfig, Qwen35Spec, TapeStepProvider,
+use ojas::core::{Budget, DType, Numerics};
+use ojas::cpu::CpuBackend;
+use ojas::model::lora::LoraConfig;
+use ojas::model::qwen35::adapters::BaseIdentity;
+use ojas::model::qwen35::{
+    lora_targets, DeviceHooks, LoraInit, OpenConfig, Qwen35Spec, TapeStepProvider, LORA_KINDS,
 };
-use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
-use ojas_train::lappi::lm::{NextToken, WindowBatch};
-use ojas_train::lappi::run_control::MonotonicClock;
-use ojas_train::lappi::trainer::{train, Hooks, TrainConfig};
+use ojas::model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
+use ojas::train::step_loop::lm::{NextToken, WindowBatch};
+use ojas::train::step_loop::run_control::MonotonicClock;
+use ojas::train::step_loop::trainer::{train, Hooks};
+use ojas::StepLoopTrainConfig;
 
 fn run_lora(
     spec: Qwen35Spec,
     base_path: PathBuf,
     base_id: BaseIdentity,
-    targets: Vec<LoraTarget>,
-    adapters: ojas_model::qwen35::Qwen35Lora<ojas_model::lora::LoraSite<ojas_core::Tensor>>,
+    adapters: ojas::model::qwen35::Qwen35Lora<ojas::model::lora::LoraSite<ojas::core::Tensor>>,
     batches: Vec<WindowBatch>,
-    train_cfg: &TrainConfig,
+    train_cfg: &StepLoopTrainConfig,
 ) {
     let backend = CpuBackend::new(Budget::new(1 << 30)).with_numerics(Numerics::Exact);
     let lora_cfg = LoraConfig::new(4, 8.0, 0.0).unwrap();
+    let targets = lora_targets(&spec, LORA_KINDS);
     let mut provider = TapeStepProvider::open_lora(
         backend,
         DeviceHooks::default(),
@@ -319,17 +354,18 @@ Depth: [ojas-model README](../../ojas-model/README.md) (its test index), [ojas-q
 | `DeviceDecoder::greedy_decode`, `generate` | `ojas-infer/src/device.rs:343`, `:370` |
 | `SamplingConfig`, `GenerateConfig`, `sample_token` | `ojas-infer/src/sample.rs:37`, `:79`, `:89` |
 
-Self-contained decoding and sampling (see `ojas-infer/tests/sampling.rs:307-323`):
+Self-contained decoding and sampling (verified by `cargo test -p ojas --test facade`, see also `ojas-infer/tests/sampling.rs:307-323`):
 
 ```rust
-use ojas_core::Budget;
-use ojas_infer::{CpuGpt, GenerateConfig, KvCache, SamplingConfig};
-use ojas_model::{init_params, ModelSpec};
+use ojas::infer::{CpuGpt, GenerateConfig, KvCache, SamplingConfig};
+use ojas::prelude::*;
 
 let budget = Budget::new(1 << 28);
 let spec = ModelSpec::tiny();
 let params = init_params(&spec, 7, &budget).unwrap();
-let model = CpuGpt::new(spec.clone(), params, budget.clone()).unwrap();
+let mut eval = Eval::new(CpuBackend::new(budget.clone()));
+let weights = ojas::model::bind(&mut eval, &spec, &params).unwrap();
+let model = CpuGpt::new(&spec, &weights).unwrap();
 let mut cache = KvCache::for_model(&model, spec.max_seq, &budget).unwrap();
 let prompt = [1u32, 2, 3, 4];
 let cfg = GenerateConfig {
@@ -539,7 +575,7 @@ The bits of an output element depend only on that element's inputs and `k`, so s
 | `available_disk_bytes`, `measure_bandwidth` | re-exported at `ojas-device/src/lib.rs:27-32` |
 
 ```rust
-use ojas_device::{probe_system, Device, MemoryProbe, MemoryReport, ResourcePlan, ResourcePolicy};
+use ojas::device::{probe_system, Device, MemoryProbe, MemoryReport, ResourcePlan, ResourcePolicy};
 
 struct NoGpu;
 impl MemoryProbe for NoGpu {

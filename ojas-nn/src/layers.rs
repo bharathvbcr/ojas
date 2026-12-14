@@ -479,6 +479,7 @@ impl<B: Backend> Sequential<B> {
 
     /// Executes or returns forward eval.
     pub fn forward_eval(&self, eval: &mut Eval<B>, mut input: Tensor) -> Result<Tensor, OjasError> {
+        input = eval.place(&input)?;
         for layer in &self.layers {
             input = layer.forward_eval(eval, input)?;
         }

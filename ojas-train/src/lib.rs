@@ -44,8 +44,8 @@ pub mod prelude {
         AdamWHyper, BankMode, ParamSpec, SequenceJob, StepError, StepProvider, StorageDtype,
     };
     pub use crate::lappi::trainer::{
-        CheckpointPolicy, EtaRule, Hooks, Objective, Progress, ResumeState, StepRecord,
-        Termination, TrainConfig, TrainError, TrainResult, train,
+        train, CheckpointPolicy, EtaRule, Hooks, Objective, Progress, ResumeState, StepRecord,
+        Termination, TrainConfig, TrainError, TrainResult,
     };
     pub use crate::sha256;
 }

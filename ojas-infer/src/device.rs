@@ -27,7 +27,27 @@ use ojas_model::{bind, load_model_from_path, Eval, ModelParams, ModelSpec, Rope}
 use crate::cache::{append, run_pieces, Kv, Ring};
 use crate::decode::{self, check_token, Forward};
 use crate::gpt::check_params;
-use crate::sample::{leading_candidates, ranked_candidates, GenerateConfig};
+use crate::sample::{
+    leading_candidates, ranked_candidates, GenerateConfig, SamplingConfig, SplitMix64,
+};
+
+/// Zero-fill source for KV cache initialization: writes `0.0f32` directly into
+/// backend storage via [`ojas_core::upload_from`] with no host staging tensor.
+struct ZeroF32;
+
+impl ojas_core::HostSource for ZeroF32 {
+    fn write(&mut self, sink: &mut ojas_core::HostSink<'_>) -> Result<(), OjasError> {
+        let ojas_core::HostSink::F32(s) = sink else {
+            return Err(OjasError::Dtype {
+                op: "DeviceDecoder::new",
+                expected: DType::F32,
+                got: sink.dtype(),
+            });
+        };
+        s.extend(std::iter::repeat_n(0.0f32, s.capacity()));
+        Ok(())
+    }
+}
 
 /// [`DeviceDecoder::forward`]'s fold: the lent logits row copied into a
 /// vector the caller reserved for it, so the fold allocates nothing on the
@@ -125,13 +145,13 @@ impl HostTraffic {
         Ok(u64::try_from(n).unwrap_or(u64::MAX))
     }
 
-    fn upload(&mut self, t: &Tensor) -> Result<(), OjasError> {
+    pub(crate) fn upload(&mut self, t: &Tensor) -> Result<(), OjasError> {
         self.uploads = self.uploads.saturating_add(1);
         self.upload_bytes = self.upload_bytes.saturating_add(Self::bytes(t)?);
         Ok(())
     }
 
-    fn readback(&mut self, t: &Tensor) -> Result<(), OjasError> {
+    pub(crate) fn readback(&mut self, t: &Tensor) -> Result<(), OjasError> {
         self.readbacks = self.readbacks.saturating_add(1);
         self.readback_bytes = self.readback_bytes.saturating_add(Self::bytes(t)?);
         Ok(())
@@ -140,6 +160,7 @@ impl HostTraffic {
 
 const OP: &str = "DeviceDecoder::forward";
 const DECODE_OP: &str = "DeviceDecoder::decode";
+const STEP_OP: &str = "DeviceDecoder::step";
 
 impl<B: Backend> DeviceDecoder<B> {
     /// Check `params` against `spec` (as [`crate::CpuGpt::new`] does),
@@ -167,17 +188,12 @@ impl<B: Backend> DeviceDecoder<B> {
             [spec.n_layer, spec.n_kv_head, spec.head_dim],
             ring,
             |shape| {
-                let backend = eval.backend();
-                let host = Tensor::zeros(shape, DType::F32, backend.budget())?;
-                let resident = backend.upload(&host)?;
-                drop(host);
+                let (resident, _) =
+                    ojas_core::upload_from(eval.backend(), shape, DType::F32, ZeroF32)?;
                 Ok(resident)
             },
         )?;
-        let rope = {
-            let backend = eval.backend();
-            Rope::new(spec, capacity, backend.budget())?.upload(backend)?
-        };
+        let rope = Rope::new_on(spec, capacity, eval.backend())?;
         Ok(Self {
             eval,
             spec: *spec,
@@ -463,6 +479,31 @@ impl<B: Backend> DeviceDecoder<B> {
         cfg: &GenerateConfig,
     ) -> Result<Vec<u32>, OjasError> {
         decode::generate(self, DECODE_OP, prompt, cfg)
+    }
+
+    /// Forward `tokens` from position [`Self::len`] and sample one next token
+    /// with `cfg` and `rng`, using the same `Pick::next` path (device leader
+    /// selection and pending device token reuse) as [`Self::generate`].
+    ///
+    /// Vocabulary bounds, `cfg`, and remaining cache capacity are validated
+    /// before any forward so a failed call leaves [`Self::len`] and `rng`
+    /// unchanged. The returned token is not yet in the cache; pass `&[token]`
+    /// on the next call to advance one decode step.
+    pub fn sample_step(
+        &mut self,
+        tokens: &[u32],
+        cfg: &SamplingConfig,
+        rng: &mut SplitMix64,
+    ) -> Result<u32, OjasError> {
+        decode::sample_step(self, STEP_OP, tokens, cfg, rng)
+    }
+
+    /// Forward `tokens` from position [`Self::len`] and return the greedy
+    /// argmax token via [`Self::forward_greedy`], keeping the pending device
+    /// token for the next call. Vocabulary bounds and remaining cache capacity
+    /// are validated before any forward.
+    pub fn greedy_step(&mut self, tokens: &[u32]) -> Result<u32, OjasError> {
+        decode::step(self, STEP_OP, tokens, decode::Pick::Greedy)
     }
 }
 
