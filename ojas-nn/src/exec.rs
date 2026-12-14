@@ -44,7 +44,8 @@ pub trait Executor {
     type Value: Clone;
     type Backend: Backend;
 
-    /// `true` on [`Tape`] (training), `false` on [`Eval`] (inference).
+    /// `true` when executing in training mode (`Tape` default), `false` on
+    /// [`Eval`] or inside [`Tape::with_eval_mode`].
     fn is_training(&self) -> bool;
 
     /// Reference to the underlying compute backend.
@@ -164,6 +165,8 @@ pub trait Executor {
         targets: &Tensor,
         ignore_index: Option<u32>,
     ) -> Result<Self::Value, OjasError>;
+    fn argmax(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
+    fn detach(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
     fn reshape(&mut self, x: &Self::Value, shape: &[usize]) -> Result<Self::Value, OjasError>;
     fn permute(&mut self, x: &Self::Value, dims: &[usize]) -> Result<Self::Value, OjasError>;
     fn concat(&mut self, inputs: &[&Self::Value], axis: usize) -> Result<Self::Value, OjasError>;
@@ -242,7 +245,7 @@ impl<B: Backend> Executor for Tape<B> {
     type Backend = B;
 
     fn is_training(&self) -> bool {
-        true
+        Tape::is_training(self)
     }
 
     fn backend(&self) -> &B {
@@ -251,7 +254,7 @@ impl<B: Backend> Executor for Tape<B> {
 
     fn param(&mut self, param: &Parameter) -> Result<Var, OjasError> {
         let tensor = param.tensor();
-        if param.requires_grad() {
+        if param.requires_grad() && self.is_grad_enabled() {
             let var = self.leaf(tensor)?;
             param.record_var(var);
             Ok(var)
@@ -316,11 +319,16 @@ impl<B: Backend> Executor for Tape<B> {
     ) -> Result<Var, OjasError> {
         let rm = running_mean.tensor();
         let rv = running_var.tensor();
+        let training = self.is_training();
         let (out, updated) =
-            Tape::batch_norm2d(self, *x, *weight, *bias, &rm, &rv, true, momentum, eps)?;
+            Tape::batch_norm2d(self, *x, *weight, *bias, &rm, &rv, training, momentum, eps)?;
         if let Some(stats) = updated {
-            running_mean.set_tensor(stats.mean);
-            running_var.set_tensor(stats.var);
+            let rm_param = running_mean.clone();
+            let rv_param = running_var.clone();
+            self.stage_commit(move || {
+                rm_param.set_tensor(stats.mean);
+                rv_param.set_tensor(stats.var);
+            });
         }
         Ok(out)
     }
@@ -357,6 +365,9 @@ impl<B: Backend> Executor for Tape<B> {
     }
 
     fn dropout(&mut self, x: &Var, p: f32, seed: u64, stream: u64) -> Result<Var, OjasError> {
+        if !self.is_training() {
+            return Ok(*x);
+        }
         Tape::dropout(self, *x, p, seed, stream)
     }
 
@@ -447,6 +458,14 @@ impl<B: Backend> Executor for Tape<B> {
         ignore_index: Option<u32>,
     ) -> Result<Var, OjasError> {
         Tape::nll_loss(self, *log_probs, targets.clone(), ignore_index)
+    }
+
+    fn argmax(&mut self, x: &Var) -> Result<Var, OjasError> {
+        Tape::argmax(self, *x)
+    }
+
+    fn detach(&mut self, x: &Var) -> Result<Var, OjasError> {
+        Tape::detach(self, *x)
     }
 
     fn reshape(&mut self, x: &Var, shape: &[usize]) -> Result<Var, OjasError> {
@@ -826,6 +845,14 @@ impl<B: Backend> Executor for Eval<B> {
         let targets = self.place(targets)?;
         self.backend
             .nll_loss_forward(log_probs, &targets, ignore_index)
+    }
+
+    fn argmax(&mut self, x: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.argmax_rows(x)
+    }
+
+    fn detach(&mut self, x: &Tensor) -> Result<Tensor, OjasError> {
+        Ok(x.clone())
     }
 
     fn reshape(&mut self, x: &Tensor, shape: &[usize]) -> Result<Tensor, OjasError> {

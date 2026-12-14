@@ -5,8 +5,8 @@ use ojas_core::{AdamWConfig, Budget, Tensor};
 use ojas_cpu::CpuBackend;
 use ojas_data::{DataLoader, DataLoaderConfig, TensorDataset};
 use ojas_nn::{
-    AdamW, Eval, Gelu, LayerNorm, Linear, LrSchedule, ParamStore, RmsNorm, Sequential, Silu,
-    Trainer, TrainerConfig,
+    AdamW, Gelu, LayerNorm, Linear, LrSchedule, ParamStore, RmsNorm, Sequential, Silu, Trainer,
+    TrainerConfig,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -92,9 +92,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         loader.next_epoch()?;
     }
 
-    let mut eval = Eval::new(trainer.backend().clone());
-    let preds = model.forward_eval(&mut eval, x)?;
-    assert_eq!(preds.shape(), &[NUM_SAMPLES, OUT_DIM]);
+    let preds_shape = trainer.eval(|tape| {
+        let x_var = tape.frozen_leaf(x.clone())?;
+        let preds = model.forward_tape(tape, x_var)?;
+        Ok(tape.value(preds)?.shape().to_vec())
+    })?;
+    assert_eq!(preds_shape, vec![NUM_SAMPLES, OUT_DIM]);
     assert!(
         last_epoch_loss < first_epoch_loss * 0.25,
         "expected MSE loss to drop significantly: start={first_epoch_loss:.4}, end={last_epoch_loss:.4}"

@@ -190,6 +190,28 @@ impl<B: Backend, O: Optimizer<B>> Trainer<B, O> {
         &mut self.optimizer
     }
 
+    /// Run `f` against the owned [`Tape<B>`] in evaluation mode with gradients
+    /// disabled (`with_no_grad` + `with_eval_mode`), clearing the tape
+    /// afterward so temporary activations are freed and no parameter handles
+    /// remain retained.
+    pub fn eval<R>(
+        &mut self,
+        f: impl FnOnce(&mut Tape<B>) -> Result<R, OjasError>,
+    ) -> Result<R, OjasError> {
+        let result = self.tape.with_no_grad(|tape| tape.with_eval_mode(f));
+        self.tape.discard_staged();
+        self.tape.clear();
+        result
+    }
+
+    fn abort_step(&mut self) {
+        for p in self.optimizer.params() {
+            let _ = p.drain_vars();
+        }
+        self.tape.clear();
+        self.tape.discard_staged();
+    }
+
     /// Run one optimizer step over `batches` (length must equal
     /// `config.grad_accum_steps`). `loss_fn` builds the forward graph on
     /// `Tape<B>` and returns the scalar loss [`Var`].
@@ -209,28 +231,60 @@ impl<B: Backend, O: Optimizer<B>> Trainer<B, O> {
                 ),
             });
         }
+        self.tape.discard_staged();
         let seed = (1.0f64 / batches.len() as f64) as f32;
         let num_params = self.optimizer.params().len();
         let mut accum_grads: Vec<Option<Tensor>> = vec![None; num_params];
         let mut loss_sum = 0.0f64;
 
         for batch in batches {
-            let loss_var = loss_fn(&mut self.tape, batch)?;
-            let loss_host = self.tape.backend().download(self.tape.value(loss_var)?)?;
+            let loss_var = match loss_fn(&mut self.tape, batch) {
+                Ok(v) => v,
+                Err(err) => {
+                    self.abort_step();
+                    return Err(err);
+                }
+            };
+            let loss_host = match self
+                .tape
+                .value(loss_var)
+                .and_then(|v| self.tape.backend().download(v))
+            {
+                Ok(h) => h,
+                Err(err) => {
+                    self.abort_step();
+                    return Err(err);
+                }
+            };
             let loss_val = match loss_host.item_f32() {
                 Ok(v) if v.is_finite() => v,
                 _ => {
-                    self.tape.clear();
+                    self.abort_step();
                     return Err(OjasError::NonFinite { op: OP });
                 }
             };
             loss_sum += f64::from(loss_val);
-            self.tape.backward_seeded(loss_var, seed)?;
-            let micro_grads = extract_grads_and_clear(&mut self.tape, self.optimizer.params())?;
+            if let Err(err) = self.tape.backward_seeded(loss_var, seed) {
+                self.abort_step();
+                return Err(err);
+            }
+            let micro_grads = match extract_grads_and_clear(&mut self.tape, self.optimizer.params())
+            {
+                Ok(g) => g,
+                Err(err) => {
+                    self.abort_step();
+                    return Err(err);
+                }
+            };
             for (slot, g_opt) in accum_grads.iter_mut().zip(micro_grads) {
                 if let Some(g) = g_opt {
                     match slot.as_mut() {
-                        Some(existing) => self.tape.backend().accumulate_grad(existing, &g)?,
+                        Some(existing) => {
+                            if let Err(err) = self.tape.backend().accumulate_grad(existing, &g) {
+                                self.abort_step();
+                                return Err(err);
+                            }
+                        }
                         None => *slot = Some(g),
                     }
                 }
@@ -249,9 +303,17 @@ impl<B: Backend, O: Optimizer<B>> Trainer<B, O> {
             let norm = if present_grads.is_empty() {
                 0.0
             } else {
-                self.tape
+                match self
+                    .tape
                     .backend()
-                    .clip_grad_norm(&mut present_grads, max_norm)?
+                    .clip_grad_norm(&mut present_grads, max_norm)
+                {
+                    Ok(n) => n,
+                    Err(err) => {
+                        self.tape.discard_staged();
+                        return Err(err);
+                    }
+                }
             };
             for (i, g) in present_indices.into_iter().zip(present_grads) {
                 accum_grads[i] = Some(g);
@@ -263,19 +325,17 @@ impl<B: Backend, O: Optimizer<B>> Trainer<B, O> {
 
         let lr = self.config.lr_schedule.lr_at(self.optimizer.step_count());
         self.optimizer.set_lr(lr);
-        match self.config.max_grad_norm {
+        let step_res = match self.config.max_grad_norm {
             Some(max_norm) if max_norm <= GRAD_ABS_LIMIT => {
-                self.optimizer.step_with_checked_grads(
-                    self.tape.backend(),
-                    &accum_grads,
-                    max_norm,
-                )?;
+                self.optimizer.step_with_checked_grads(self.tape.backend(), &accum_grads, max_norm)
             }
-            _ => {
-                self.optimizer
-                    .step_with_grads(self.tape.backend(), &accum_grads)?;
-            }
+            _ => self.optimizer.step_with_grads(self.tape.backend(), &accum_grads),
+        };
+        if let Err(err) = step_res {
+            self.tape.discard_staged();
+            return Err(err);
         }
+        self.tape.commit_staged();
 
         Ok(StepReport {
             step: self.optimizer.step_count(),

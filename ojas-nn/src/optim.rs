@@ -454,9 +454,20 @@ impl<B: Backend> AdamW<B> {
 
 impl<B: Backend> Optimizer<B> for AdamW<B> {
     fn step(&mut self, tape: &mut Tape<B>) -> Result<(), OjasError> {
-        let grads = extract_grads_and_clear(tape, &self.params)?;
-        let backend = tape.backend();
-        self.step_with_grads(backend, &grads)
+        let grads = match extract_grads_and_clear(tape, &self.params) {
+            Ok(g) => g,
+            Err(err) => {
+                tape.discard_staged();
+                return Err(err);
+            }
+        };
+        let res = self.step_with_grads(tape.backend(), &grads);
+        if res.is_ok() {
+            tape.commit_staged();
+        } else {
+            tape.discard_staged();
+        }
+        res
     }
 
     fn step_with_grads(&mut self, backend: &B, grads: &[Option<Tensor>]) -> Result<(), OjasError> {
@@ -674,9 +685,20 @@ impl<B: Backend> Sgd<B> {
 
 impl<B: Backend> Optimizer<B> for Sgd<B> {
     fn step(&mut self, tape: &mut Tape<B>) -> Result<(), OjasError> {
-        let grads = extract_grads_and_clear(tape, &self.params)?;
-        let backend = tape.backend();
-        self.step_with_grads(backend, &grads)
+        let grads = match extract_grads_and_clear(tape, &self.params) {
+            Ok(g) => g,
+            Err(err) => {
+                tape.discard_staged();
+                return Err(err);
+            }
+        };
+        let res = self.step_with_grads(tape.backend(), &grads);
+        if res.is_ok() {
+            tape.commit_staged();
+        } else {
+            tape.discard_staged();
+        }
+        res
     }
 
     fn step_with_grads(&mut self, backend: &B, grads: &[Option<Tensor>]) -> Result<(), OjasError> {
@@ -886,9 +908,20 @@ impl<B: Backend> Muon<B> {
 
 impl<B: Backend> Optimizer<B> for Muon<B> {
     fn step(&mut self, tape: &mut Tape<B>) -> Result<(), OjasError> {
-        let grads = extract_grads_and_clear(tape, &self.params)?;
-        let backend = tape.backend();
-        self.step_with_grads(backend, &grads)
+        let grads = match extract_grads_and_clear(tape, &self.params) {
+            Ok(g) => g,
+            Err(err) => {
+                tape.discard_staged();
+                return Err(err);
+            }
+        };
+        let res = self.step_with_grads(tape.backend(), &grads);
+        if res.is_ok() {
+            tape.commit_staged();
+        } else {
+            tape.discard_staged();
+        }
+        res
     }
 
     fn step_with_grads(&mut self, backend: &B, grads: &[Option<Tensor>]) -> Result<(), OjasError> {
