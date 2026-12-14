@@ -302,6 +302,17 @@ function showToast(msg) {
     }
     menuBtn.addEventListener('click', () => setMenuOpen(menuBtn.getAttribute('aria-expanded') !== 'true'));
     mobileNav.querySelectorAll('a').forEach((link) => link.addEventListener('click', () => setMenuOpen(false)));
+    const desktopNavMq = typeof window.matchMedia === 'function' ? window.matchMedia('(min-width: 80em)') : null;
+    if (desktopNavMq) {
+      const handleDesktopNavChange = (e) => {
+        if (e.matches) setMenuOpen(false, false);
+      };
+      if (typeof desktopNavMq.addEventListener === 'function') {
+        desktopNavMq.addEventListener('change', handleDesktopNavChange);
+      } else if (typeof desktopNavMq.addListener === 'function') {
+        desktopNavMq.addListener(handleDesktopNavChange);
+      }
+    }
     const mobileCargo = $('mobileCargo');
     if (mobileCargo) mobileCargo.addEventListener('click', () => {
       copyCommand('go get github.com/bharathvbcr/ojas/go');
