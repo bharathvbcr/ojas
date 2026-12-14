@@ -5,18 +5,31 @@
 /// use tags `4..=12`. See `docs/dtype-policy.md`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DType {
+    /// `F32` variant (f32).
     F32,
+    /// `Bf16` variant (bf16).
     Bf16,
+    /// `F16` variant (f16).
     F16,
+    /// `U32` variant (u32).
     U32,
+    /// `F64` variant (IEEE-754 64-bit float).
     F64,
+    /// `I8` variant (signed 8-bit integer).
     I8,
+    /// `I16` variant (signed 16-bit integer).
     I16,
+    /// `I32` variant (signed 32-bit integer).
     I32,
+    /// `I64` variant (signed 64-bit integer).
     I64,
+    /// `U8` variant (unsigned 8-bit integer).
     U8,
+    /// `Bool` variant (boolean stored as `0` or non-zero byte).
     Bool,
+    /// `Fp8E4M3` variant (OCP FP8 E4M3FN).
     Fp8E4M3,
+    /// `Fp8E5M2` variant (IEEE-like FP8 E5M2).
     Fp8E5M2,
 }
 

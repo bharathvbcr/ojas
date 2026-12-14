@@ -21,7 +21,9 @@ const OP: &str = "mrope_tables";
 /// width.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MropeSection {
+    /// Section (`section`).
     pub section: [usize; 3],
+    /// Interleaved (`interleaved`).
     pub interleaved: bool,
 }
 

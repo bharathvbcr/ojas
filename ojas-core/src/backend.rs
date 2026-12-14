@@ -17,10 +17,15 @@ use crate::OjasError;
 /// Explicit device selection. Callers choose one. Nothing here picks for them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BackendId {
+    /// `Cpu` variant (cpu).
     Cpu,
+    /// `Metal` variant (metal).
     Metal,
+    /// `Wgpu` variant (wgpu).
     Wgpu,
+    /// `Cuda` variant (cuda).
     Cuda,
+    /// `Hip` variant (hip).
     Hip,
 }
 
@@ -68,7 +73,9 @@ pub enum BackendId {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Numerics {
     #[default]
+    /// `Exact` variant (exact).
     Exact,
+    /// `Fast` variant (fast).
     Fast,
 }
 
@@ -208,6 +215,7 @@ impl GemmProvider {
         matches!(self, Self::CpuReference | Self::TesslFixedOrder)
     }
 
+    /// Executes or returns numerics.
     pub const fn numerics(self) -> Numerics {
         if self.allows_exact() {
             Numerics::Exact
@@ -256,7 +264,9 @@ const _: () = assert!(METAL_MAX_GENERAL_HEAD_DIM <= METAL_MAX_HEAD_DIM);
 
 /// Newton-Schulz coefficients from nanolab `zeropower_via_newtonschulz5`.
 pub const MUON_NS5_A: f64 = 3.4445;
+/// Constant `MUON_NS5_B`.
 pub const MUON_NS5_B: f64 = -4.7750;
+/// Constant `MUON_NS5_C`.
 pub const MUON_NS5_C: f64 = 2.0315;
 
 /// Divisor epsilon inside that Newton-Schulz normalization (`eps: float = 1e-7`).
@@ -516,8 +526,11 @@ pub struct AdamWScalars {
     pub bc1: f64,
     /// `1 - beta2^step`.
     pub bc2: f64,
+    /// Beta1 (`beta1`).
     pub beta1: f64,
+    /// Beta2 (`beta2`).
     pub beta2: f64,
+    /// Eps (`eps`).
     pub eps: f64,
     /// `1 - lr * weight_decay`.
     pub decay: f64,
@@ -633,14 +646,20 @@ impl AdamWScalars {
 /// for both AdamW groups; Muon carries decay 0.1.
 #[derive(Clone, Copy, Debug)]
 pub struct AdamWConfig {
+    /// Lr (`lr`).
     pub lr: f64,
+    /// Beta1 (`beta1`).
     pub beta1: f64,
+    /// Beta2 (`beta2`).
     pub beta2: f64,
+    /// Eps (`eps`).
     pub eps: f64,
+    /// Weight decay (`weight_decay`).
     pub weight_decay: f64,
 }
 
 impl AdamWConfig {
+    /// Executes or returns nanolab.
     pub fn nanolab(lr: f64, weight_decay: f64) -> Self {
         Self {
             lr,
@@ -655,7 +674,9 @@ impl AdamWConfig {
 /// Which optimizer call [`crate::BackendCore::optimizer_scratch_bytes`] sizes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OptimizerKind {
+    /// `AdamW` variant (adam w).
     AdamW,
+    /// `MuonNs5` variant (muon ns5).
     MuonNs5,
 }
 
@@ -687,10 +708,15 @@ pub enum Ns5Precision {
 /// `p *= 1 - lr * weight_decay` before the update is added.
 #[derive(Clone, Copy, Debug)]
 pub struct MuonNs5Config {
+    /// Lr (`lr`).
     pub lr: f64,
+    /// Momentum (`momentum`).
     pub momentum: f64,
+    /// Weight decay (`weight_decay`).
     pub weight_decay: f64,
+    /// Nesterov (`nesterov`).
     pub nesterov: bool,
+    /// Ns5 (`ns5`).
     pub ns5: Ns5Precision,
 }
 
@@ -713,9 +739,13 @@ impl MuonNs5Config {
 /// Gradients of the per-head sigmoid output gate.
 #[derive(Clone, Debug)]
 pub struct PerHeadGateGrad {
+    /// Input (`input`).
     pub input: Tensor,
+    /// Weight (`weight`).
     pub weight: Tensor,
+    /// Bias (`bias`).
     pub bias: Tensor,
+    /// Attn out (`attn_out`).
     pub attn_out: Tensor,
 }
 
@@ -765,9 +795,13 @@ pub struct PerHeadGateGrad {
 /// so a field added later does not break the call.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AttentionOpts<'a> {
+    /// Causal (`causal`).
     pub causal: bool,
+    /// Window (`window`).
     pub window: Option<usize>,
+    /// Bias (`bias`).
     pub bias: Option<&'a Tensor>,
+    /// Key lens (`key_lens`).
     pub key_lens: Option<&'a Tensor>,
     /// The score scale; `None` is `1 / sqrt(D)`. See [`attention_scale`].
     pub scale: Option<f32>,
@@ -778,8 +812,11 @@ pub struct AttentionOpts<'a> {
 /// Gradients of [`crate::BackendModule::attention_backward`].
 #[derive(Clone, Debug)]
 pub struct AttentionGrad {
+    /// Q (`q`).
     pub q: Tensor,
+    /// K (`k`).
     pub k: Tensor,
+    /// V (`v`).
     pub v: Tensor,
     /// Shaped like the bias, summed over the extents it broadcast across.
     /// `None` unless the caller asked for it.
@@ -789,8 +826,11 @@ pub struct AttentionGrad {
 /// Gradients of the value-residual blend. `lambda` is the scalar parameter.
 #[derive(Clone, Debug)]
 pub struct ValueResidualGrad {
+    /// Value (`value`).
     pub value: Tensor,
+    /// Value0 (`value0`).
     pub value0: Tensor,
+    /// Lambda (`lambda`).
     pub lambda: Tensor,
 }
 
@@ -822,11 +862,17 @@ pub const METAL_GDN_VALUE_BLOCK: usize = 16;
 /// call, as transformers does.
 #[derive(Clone, Copy, Debug)]
 pub struct GdnInputs<'a> {
+    /// Q (`q`).
     pub q: &'a Tensor,
+    /// K (`k`).
     pub k: &'a Tensor,
+    /// V (`v`).
     pub v: &'a Tensor,
+    /// G (`g`).
     pub g: &'a Tensor,
+    /// Beta (`beta`).
     pub beta: &'a Tensor,
+    /// Initial state (`initial_state`).
     pub initial_state: Option<&'a Tensor>,
 }
 
@@ -847,11 +893,17 @@ pub struct GdnForward {
 /// `initial_state` is `Some` exactly when the forward had one.
 #[derive(Clone, Debug)]
 pub struct GdnGrad {
+    /// Q (`q`).
     pub q: Tensor,
+    /// K (`k`).
     pub k: Tensor,
+    /// V (`v`).
     pub v: Tensor,
+    /// G (`g`).
     pub g: Tensor,
+    /// Beta (`beta`).
     pub beta: Tensor,
+    /// Initial state (`initial_state`).
     pub initial_state: Option<Tensor>,
 }
 
@@ -859,8 +911,11 @@ pub struct GdnGrad {
 /// input.
 #[derive(Clone, Debug)]
 pub struct GatedRmsGrad {
+    /// Input (`input`).
     pub input: Tensor,
+    /// Gate (`gate`).
     pub gate: Tensor,
+    /// Weight (`weight`).
     pub weight: Tensor,
 }
 
@@ -869,8 +924,11 @@ pub struct GatedRmsGrad {
 /// and [`crate::BackendModule::linear_bias_backward`]), each shaped like its operand.
 #[derive(Clone, Debug)]
 pub struct AffineGrad {
+    /// Input (`input`).
     pub input: Tensor,
+    /// Weight (`weight`).
     pub weight: Tensor,
+    /// Bias (`bias`).
     pub bias: Tensor,
 }
 
@@ -878,8 +936,11 @@ pub struct AffineGrad {
 /// input.
 #[derive(Clone, Debug)]
 pub struct GdnDecayGrad {
+    /// Input (`input`).
     pub input: Tensor,
+    /// A log (`a_log`).
     pub a_log: Tensor,
+    /// Dt bias (`dt_bias`).
     pub dt_bias: Tensor,
 }
 
@@ -1029,6 +1090,7 @@ pub fn refuse_bf16_table(op: &'static str, table: &Tensor) -> Result<(), OjasErr
 
 /// Residency, numerics, casts, and the autocast region.
 pub trait BackendCore {
+    /// Executes or returns id.
     fn id(&self) -> BackendId;
 
     /// Budget this backend charges for outputs and scratch probes.
@@ -1379,10 +1441,13 @@ pub trait BackendFloat: BackendModule {
         Err(unsupported_op(self.id(), "sigmoid_backward"))
     }
 
+    /// Executes or returns silu forward.
     fn silu_forward(&self, input: &Tensor) -> Result<Tensor, OjasError>;
 
+    /// Executes or returns silu backward.
     fn silu_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError>;
 
+    /// Executes or returns mul forward.
     fn mul_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError>;
 
     /// `(grad_a, grad_b)`.
@@ -1393,6 +1458,7 @@ pub trait BackendFloat: BackendModule {
         grad_output: &Tensor,
     ) -> Result<(Tensor, Tensor), OjasError>;
 
+    /// Executes or returns residual add forward.
     fn residual_add_forward(&self, x: &Tensor, y: &Tensor) -> Result<Tensor, OjasError>;
 
     /// `(grad_x, grad_y)` for an unbroadcast add.
@@ -2236,6 +2302,7 @@ pub trait BackendModule: BackendCore {
         grad_output: &Tensor,
     ) -> Result<Tensor, OjasError>;
 
+    /// Executes or returns linear forward.
     fn linear_forward(&self, input: &Tensor, weight: &Tensor) -> Result<Tensor, OjasError>;
 
     /// `(grad_input, grad_weight)`.
@@ -2293,6 +2360,7 @@ pub trait BackendModule: BackendCore {
             .map(|(_, grad_weight)| grad_weight)
     }
 
+    /// Executes or returns rms norm forward.
     fn rms_norm_forward(
         &self,
         input: &Tensor,
@@ -2309,6 +2377,7 @@ pub trait BackendModule: BackendCore {
         eps: f32,
     ) -> Result<(Tensor, Tensor), OjasError>;
 
+    /// Executes or returns rope half split forward.
     fn rope_half_split_forward(
         &self,
         x: &Tensor,
@@ -2316,6 +2385,7 @@ pub trait BackendModule: BackendCore {
         sin: &Tensor,
     ) -> Result<Tensor, OjasError>;
 
+    /// Executes or returns rope half split backward.
     fn rope_half_split_backward(
         &self,
         grad_output: &Tensor,
@@ -2323,6 +2393,7 @@ pub trait BackendModule: BackendCore {
         sin: &Tensor,
     ) -> Result<Tensor, OjasError>;
 
+    /// Executes or returns rms qk norm forward.
     fn rms_qk_norm_forward(
         &self,
         q: &Tensor,
@@ -2495,6 +2566,7 @@ pub trait BackendModule: BackendCore {
         Err(unsupported_op(self.id(), "attention_backward"))
     }
 
+    /// Executes or returns per head sigmoid gate forward.
     fn per_head_sigmoid_gate_forward(
         &self,
         input: &Tensor,
@@ -2503,6 +2575,7 @@ pub trait BackendModule: BackendCore {
         attn_out: &Tensor,
     ) -> Result<Tensor, OjasError>;
 
+    /// Executes or returns per head sigmoid gate backward.
     fn per_head_sigmoid_gate_backward(
         &self,
         input: &Tensor,
@@ -2542,6 +2615,7 @@ pub trait BackendModule: BackendCore {
         self.per_head_sigmoid_gate_backward(input, weight, bias, attn_out, grad_output)
     }
 
+    /// Executes or returns value residual blend forward.
     fn value_residual_blend_forward(
         &self,
         value: &Tensor,
@@ -2549,6 +2623,7 @@ pub trait BackendModule: BackendCore {
         lambda: &Tensor,
     ) -> Result<Tensor, OjasError>;
 
+    /// Executes or returns value residual blend backward.
     fn value_residual_blend_backward(
         &self,
         value: &Tensor,
@@ -3830,6 +3905,7 @@ pub use backend_method_names::BACKEND_OP_METHODS;
 mod backend_method_names {
     macro_rules! names {
         ({} $($kind:ident fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> $ret:ty;)*) => {
+            /// Constant `BACKEND_METHODS`.
             pub const BACKEND_METHODS: &[&str] = &[$(stringify!($name)),*];
         };
     }
@@ -3870,6 +3946,7 @@ mod backend_method_names {
         }
         out
     };
+    /// Constant `BACKEND_OP_METHODS`.
     pub const BACKEND_OP_METHODS: &[&str] = &OP_ARRAY;
 }
 
@@ -4236,10 +4313,15 @@ impl<B: Backend + ?Sized> BackendModule for std::sync::Arc<B> {
 /// One entry in a batched [`BackendModule::adamw_step_batch`] call: its
 /// parameter, gradient, moments, and per-entry hyperparameters.
 pub struct AdamWBatchEntry<'a> {
+    /// Param (`param`).
     pub param: &'a mut Tensor,
+    /// Grad (`grad`).
     pub grad: &'a Tensor,
+    /// Moment1 (`moment1`).
     pub moment1: &'a mut Tensor,
+    /// Moment2 (`moment2`).
     pub moment2: &'a mut Tensor,
+    /// Config (`config`).
     pub config: AdamWConfig,
 }
 
@@ -4281,7 +4363,9 @@ pub fn adamw_step_batch_via_scale_grad<B: Backend + ?Sized>(
 /// vocabulary in 8,192-column chunks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CeChunk {
+    /// Rows (`rows`).
     pub rows: usize,
+    /// Cols (`cols`).
     pub cols: usize,
 }
 
@@ -4290,7 +4374,9 @@ pub struct CeChunk {
 /// for `weight`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CeGrads {
+    /// Input (`input`).
     pub input: bool,
+    /// Weight (`weight`).
     pub weight: bool,
 }
 
@@ -4332,8 +4418,11 @@ impl CeGrads {
 /// exactly when its [`CeGrads`] flag was set.
 #[derive(Debug)]
 pub struct LinearCe {
+    /// Loss (`loss`).
     pub loss: Tensor,
+    /// Grad input (`grad_input`).
     pub grad_input: Option<Tensor>,
+    /// Grad weight (`grad_weight`).
     pub grad_weight: Option<Tensor>,
 }
 

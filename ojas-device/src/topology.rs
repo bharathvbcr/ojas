@@ -30,7 +30,9 @@ pub struct CoreCluster {
     /// `hw.perflevelN.name` on macOS (`Super`, `Performance`, `Efficiency`,
     /// depending on the chip). On Linux a description of the grouping key.
     pub name: String,
+    /// Physical (`physical`).
     pub physical: MemoryReport,
+    /// Logical (`logical`).
     pub logical: MemoryReport,
     /// L1 data cache per core, bytes.
     pub l1d_bytes: MemoryReport,
@@ -68,7 +70,9 @@ pub struct CpuTopology {
     /// Last-level cache past L2 (L3, or a system cache the OS reports), bytes.
     /// Apple silicon does not report its system-level cache; it is unknown.
     pub l3_bytes: MemoryReport,
+    /// Cache line bytes (`cache_line_bytes`).
     pub cache_line_bytes: MemoryReport,
+    /// Page bytes (`page_bytes`).
     pub page_bytes: MemoryReport,
     /// cgroup CPU quota in thousandths of a CPU (`cpu.max` `200000 100000`
     /// is 2000). `max` and a missing file are unknown.
@@ -76,6 +80,7 @@ pub struct CpuTopology {
 }
 
 impl CpuTopology {
+    /// Executes or returns all unknown.
     pub fn all_unknown() -> Self {
         Self {
             logical: MemoryReport::Unknown,

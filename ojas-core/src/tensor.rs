@@ -190,7 +190,7 @@ fn fmt_bounded_slice<T: Copy>(
     f.write_str("]")
 }
 
-/// Bounded `Display`: prints dtype, shape, and up to [`DISPLAY_MAX_ELEMS`]
+/// Bounded `Display`: prints dtype, shape, and up to `DISPLAY_MAX_ELEMS`
 /// host elements (first 8, `...`, last 8 for larger host tensors). Never calls
 /// [`DeviceBuffer::read_bytes`] or triggers device/mapped readbacks.
 impl fmt::Display for Tensor {
@@ -479,14 +479,19 @@ impl Endian {
 /// for backend operator dispatch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StridedDescriptor {
+    /// Logical tensor dimensions.
     pub shape: Vec<usize>,
     /// Element strides along each axis.
     pub strides: Vec<usize>,
     /// Byte offset into the underlying storage.
     pub byte_offset: usize,
+    /// Element data type.
     pub dtype: DType,
+    /// Owning device backend, or `None` for host memory.
     pub device: Option<BackendId>,
+    /// Whether the view is row-major contiguous.
     pub is_contiguous: bool,
+    /// Total logical element count.
     pub num_elements: usize,
 }
 
@@ -717,7 +722,7 @@ impl Tensor {
     /// `budget`.
     ///
     /// Uses a counter-based SplitMix64 PRNG keyed by `(seed, stream)` and the
-    /// Marsaglia polar method in `f64` with [`crate::exp_exact::ln_wide`] (no
+    /// Marsaglia polar method in `f64` with `crate::exp_exact::ln_wide` (no
     /// libm calls), producing bit-identical values across runs and platforms.
     pub fn randn_seeded(
         shape: &[usize],
@@ -2013,6 +2018,7 @@ impl Tensor {
         }
     }
 
+    /// Executes or returns dtype.
     pub fn dtype(&self) -> DType {
         self.dtype
     }
@@ -2046,14 +2052,17 @@ impl Tensor {
         self.dtype == DType::F32 && self.compute_tag() == COMPUTE_BF16
     }
 
+    /// Executes or returns shape.
     pub fn shape(&self) -> &[usize] {
         &self.shape
     }
 
+    /// Executes or returns strides.
     pub fn strides(&self) -> &[usize] {
         &self.strides
     }
 
+    /// Executes or returns byte offset.
     pub fn byte_offset(&self) -> usize {
         self.byte_offset
     }
@@ -2628,10 +2637,12 @@ impl Tensor {
         Ok(host)
     }
 
+    /// Executes or returns num elements.
     pub fn num_elements(&self) -> Result<usize, OjasError> {
         num_elements(&self.shape)
     }
 
+    /// Executes or returns is contiguous.
     pub fn is_contiguous(&self) -> Result<bool, OjasError> {
         let expect = contiguous_strides(&self.shape)?;
         Ok(self.strides.as_ref() == expect.as_slice())

@@ -29,43 +29,66 @@ use crate::{BackendId, Budget, DType, OjasError, Reservation, StridedDescriptor,
 /// High-level operator category dispatched through [`OpRegistry`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OpKind {
+    /// General (optionally batched) matrix multiplication.
     Matmul,
+    /// Strided, broadcastable elementwise addition.
     BroadcastAdd,
+    /// Strided, broadcastable elementwise multiplication.
     BroadcastMul,
+    /// Axis sum reduction.
     ReduceSum,
+    /// Axis mean reduction.
     ReduceMean,
+    /// Axis maximum reduction.
     ReduceMax,
+    /// Inverted dropout.
     Dropout,
+    /// Single-layer Elman RNN.
     Rnn,
+    /// Single-layer LSTM.
     Lstm,
+    /// Single-layer GRU.
     Gru,
+    /// 3D convolution.
     Conv3d,
+    /// Mean squared error loss.
     MseLoss,
+    /// Binary cross-entropy loss.
     BceLoss,
+    /// Kullback-Leibler divergence loss.
     KlDivLoss,
 }
 
 /// Nonlinearity for [`OpSpec::Rnn`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RnnNonlinearity {
+    /// Hyperbolic tangent (`tanh`).
     Tanh,
+    /// Rectified linear unit (`relu`).
     Relu,
 }
 
 /// Reduction mode for standard loss operators (`MSE`, `BCE`, `KLDiv`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LossReduction {
+    /// Average across all elements.
     Mean,
+    /// Sum across all elements.
     Sum,
+    /// Return elementwise losses without reducing.
     None,
 }
 
 /// Parameters for 3D convolution (`[N, C_in, D, H, W]` with `[C_out, C_in/groups, kD, kH, kW]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Conv3dParams {
+    /// Stride along `[D, H, W]`.
     pub stride: [usize; 3],
+    /// Zero-padding along `[D, H, W]`.
     pub padding: [usize; 3],
+    /// Kernel dilation along `[D, H, W]`.
     pub dilation: [usize; 3],
+    /// Number of channel groups.
     pub groups: usize,
 }
 
@@ -86,7 +109,9 @@ pub enum OpSpec {
     /// General (optionally batched) matrix multiplication supporting `F32`,
     /// `F64`, `Bf16`, `F16`, `Fp8E4M3`, and `Fp8E5M2`.
     Matmul {
+        /// Whether to transpose the left-hand matrix operand.
         transpose_a: bool,
+        /// Whether to transpose the right-hand matrix operand.
         transpose_b: bool,
     },
     /// Strided, broadcastable elementwise addition.
@@ -94,31 +119,69 @@ pub enum OpSpec {
     /// Strided, broadcastable elementwise multiplication.
     BroadcastMul,
     /// Sum reduction along `axis`.
-    ReduceSum { axis: usize, keep_dim: bool },
+    ReduceSum {
+        /// Axis index to reduce.
+        axis: usize,
+        /// Whether to retain the reduced axis with size 1.
+        keep_dim: bool,
+    },
     /// Mean reduction along `axis`.
-    ReduceMean { axis: usize, keep_dim: bool },
+    ReduceMean {
+        /// Axis index to reduce.
+        axis: usize,
+        /// Whether to retain the reduced axis with size 1.
+        keep_dim: bool,
+    },
     /// Max reduction along `axis`.
-    ReduceMax { axis: usize, keep_dim: bool },
+    ReduceMax {
+        /// Axis index to reduce.
+        axis: usize,
+        /// Whether to retain the reduced axis with size 1.
+        keep_dim: bool,
+    },
     /// Inverted dropout with drop probability `p` in `[0, 1)`.
-    Dropout { p: f32, seed: u64, training: bool },
+    Dropout {
+        /// Drop probability in `[0, 1)`.
+        p: f32,
+        /// Deterministic RNG seed for mask generation.
+        seed: u64,
+        /// Whether dropout is active (`false` returns input unchanged).
+        training: bool,
+    },
     /// Single-layer Elman RNN: inputs `[x, w_ih, w_hh, (optional b_ih, b_hh, h0)]`.
     Rnn {
+        /// Number of hidden state features.
         hidden_size: usize,
+        /// Activation function applied to hidden updates.
         nonlinearity: RnnNonlinearity,
     },
     /// Single-layer LSTM: inputs `[x, w_ih, w_hh, (optional b_ih, b_hh, h0, c0)]`.
-    Lstm { hidden_size: usize },
+    Lstm {
+        /// Number of hidden and cell state features.
+        hidden_size: usize,
+    },
     /// Single-layer GRU: inputs `[x, w_ih, w_hh, (optional b_ih, b_hh, h0)]`.
-    Gru { hidden_size: usize },
+    Gru {
+        /// Number of hidden state features.
+        hidden_size: usize,
+    },
     /// 3D convolution: inputs `[input, weight, (optional bias)]`.
     Conv3d(Conv3dParams),
     /// Mean squared error loss: inputs `[pred, target]`.
-    MseLoss { reduction: LossReduction },
+    MseLoss {
+        /// Loss reduction mode.
+        reduction: LossReduction,
+    },
     /// Binary cross-entropy loss: inputs `[pred, target]`.
-    BceLoss { reduction: LossReduction },
+    BceLoss {
+        /// Loss reduction mode.
+        reduction: LossReduction,
+    },
     /// Kullback-Leibler divergence loss: inputs `[log_pred, target]`.
     KlDivLoss {
+        /// Loss reduction mode.
         reduction: LossReduction,
+        /// Whether `target` is already in log-probability space.
         log_target: bool,
     },
 }
@@ -239,8 +302,11 @@ impl BridgeContext {
 /// Output of a successful [`OpRegistry::dispatch`] call.
 #[derive(Clone, Debug)]
 pub struct BridgeOutput {
+    /// Output tensors produced by the vendor bridge.
     pub outputs: Vec<Tensor>,
+    /// Workspace bytes reserved against the budget during execution.
     pub workspace_bytes: u64,
+    /// Name of the vendor bridge provider that executed the op.
     pub provider_name: &'static str,
 }
 
