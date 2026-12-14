@@ -5,6 +5,12 @@
       --ojas-accent-fill-hover: #be123c;
       --ojas-accent-ink: #ffffff;
       --ojas-diagram-canvas: #0d0d11;
+      --ojas-diagram-primary-fill: #1e1e26;
+      --ojas-diagram-secondary-fill: #16161d;
+      --ojas-diagram-tertiary-fill: #16161d;
+      --ojas-diagram-border: #94a3b8;
+      --ojas-diagram-line: #cbd5e1;
+      --ojas-diagram-text: #f1f5f9;
       --ojas-diagram-edge-bg: #1e1e26;
       --ojas-diagram-edge-text: #f1f5f9;
       --ojas-diagram-cluster-bg: #16161d;
