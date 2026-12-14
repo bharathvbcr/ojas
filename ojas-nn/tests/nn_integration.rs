@@ -997,7 +997,6 @@ fn rejected_trainer_step_leaves_batchnorm_running_stats_unchanged() {
 
 #[test]
 fn executor_detach_softmax_and_argmax_work_in_custom_module() {
-
     struct StopGradHead {
         fc: Linear,
     }

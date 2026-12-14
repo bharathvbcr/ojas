@@ -327,9 +327,12 @@ impl<B: Backend, O: Optimizer<B>> Trainer<B, O> {
         self.optimizer.set_lr(lr);
         let step_res = match self.config.max_grad_norm {
             Some(max_norm) if max_norm <= GRAD_ABS_LIMIT => {
-                self.optimizer.step_with_checked_grads(self.tape.backend(), &accum_grads, max_norm)
+                self.optimizer
+                    .step_with_checked_grads(self.tape.backend(), &accum_grads, max_norm)
             }
-            _ => self.optimizer.step_with_grads(self.tape.backend(), &accum_grads),
+            _ => self
+                .optimizer
+                .step_with_grads(self.tape.backend(), &accum_grads),
         };
         if let Err(err) = step_res {
             self.tape.discard_staged();
