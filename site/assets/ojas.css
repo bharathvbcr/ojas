@@ -4,6 +4,8 @@
       --ojas-accent-fill: #e11d48;
       --ojas-accent-fill-hover: #be123c;
       --ojas-accent-ink: #ffffff;
+      --ojas-skip-bg: #0f172a;
+      --ojas-skip-ink: #ffffff;
       --ojas-diagram-edge-bg: #1e1e26;
       --ojas-diagram-edge-text: #f1f5f9;
       --control-border: #64748b;
@@ -49,14 +51,15 @@
       transform: translateY(-120%);
       padding: 0.6rem 0.9rem;
       border-radius: 0.6rem;
-      background: #ff2d55;
-      color: #fff;
+      border: 2px solid var(--focus-ring);
+      background-color: var(--ojas-skip-bg);
+      color: var(--ojas-skip-ink);
       font-size: 0.8rem;
       font-weight: 600;
     }
     .skip-link:focus {
       transform: translateY(0.75rem);
-      outline: 2px solid #fff;
+      outline: 2px solid #ffffff;
       outline-offset: 2px;
     }
 
