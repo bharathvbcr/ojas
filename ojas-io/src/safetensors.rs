@@ -41,30 +41,53 @@ pub const MAX_HEADER_BYTES: u64 = 100_000_000;
 /// tensor and its dtype.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StDtype {
+    /// `F32` variant (f32).
     F32,
+    /// `BF16` variant (bf16).
     BF16,
+    /// `F16` variant (f16).
     F16,
+    /// `I64` variant (i64).
     I64,
+    /// `U16` variant (u16).
     U16,
+    /// `Bool` variant (bool).
     Bool,
+    /// `F4` variant (f4).
     F4,
+    /// `F6E2M3` variant (f6 e2 m3).
     F6E2M3,
+    /// `F6E3M2` variant (f6 e3 m2).
     F6E3M2,
+    /// `U8` variant (u8).
     U8,
+    /// `I8` variant (i8).
     I8,
+    /// `F8E5M2` variant (f8 e5 m2).
     F8E5M2,
+    /// `F8E4M3` variant (f8 e4 m3).
     F8E4M3,
+    /// `F8E8M0` variant (f8 e8 m0).
     F8E8M0,
+    /// `F8E4M3Fnuz` variant (f8 e4 m3 fnuz).
     F8E4M3Fnuz,
+    /// `F8E5M2Fnuz` variant (f8 e5 m2 fnuz).
     F8E5M2Fnuz,
+    /// `C64` variant (c64).
     C64,
+    /// `I16` variant (i16).
     I16,
+    /// `I32` variant (i32).
     I32,
+    /// `U32` variant (u32).
     U32,
+    /// `F64` variant (f64).
     F64,
+    /// `U64` variant (u64).
     U64,
 }
 
+/// Type alias `Dtype`.
 pub type Dtype = StDtype;
 
 impl StDtype {
@@ -198,9 +221,13 @@ pub fn encode_f32_as(dtype: StDtype, values: &[f32]) -> Result<Vec<u8>, IoError>
 /// One tensor's header entry. Offsets are byte offsets into the data buffer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TensorInfo {
+    /// Dtype (`dtype`).
     pub dtype: StDtype,
+    /// Shape (`shape`).
     pub shape: Vec<u64>,
+    /// Begin (`begin`).
     pub begin: u64,
+    /// End (`end`).
     pub end: u64,
 }
 
@@ -229,9 +256,13 @@ pub const INDEX_FILE_NAME: &str = "model.safetensors.index.json";
 /// One tensor to write. `data.len()` must equal the shape product times the
 /// dtype width. Products use checked arithmetic.
 pub struct TensorOut<'a> {
+    /// Name (`name`).
     pub name: &'a str,
+    /// Dtype (`dtype`).
     pub dtype: StDtype,
+    /// Shape (`shape`).
     pub shape: &'a [u64],
+    /// Data (`data`).
     pub data: &'a [u8],
 }
 
@@ -249,8 +280,11 @@ impl<'a> TensorOut<'a> {
 /// its bytes, which are streamed later.
 #[derive(Clone, Copy, Debug)]
 pub struct TensorSpec<'a> {
+    /// Name (`name`).
     pub name: &'a str,
+    /// Dtype (`dtype`).
     pub dtype: StDtype,
+    /// Shape (`shape`).
     pub shape: &'a [u64],
 }
 
@@ -529,14 +563,17 @@ impl<'a> SafeTensors<'a> {
         check_payload_budget(&format!("{name}: read allocation"), bytes, self.limit)
     }
 
+    /// Executes or returns names.
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.tensors.keys().map(String::as_str)
     }
 
+    /// Executes or returns metadata.
     pub fn metadata(&self) -> &BTreeMap<String, String> {
         &self.metadata
     }
 
+    /// Executes or returns info.
     pub fn info(&self, name: &str) -> Result<&TensorInfo, IoError> {
         self.tensors
             .get(name)
@@ -625,6 +662,7 @@ impl<'a> SafeTensors<'a> {
         }
     }
 
+    /// Executes or returns read bytes.
     pub fn read_bytes(&self, name: &str) -> Result<Vec<u8>, IoError> {
         let info = self.info(name)?;
         let len = usize::try_from(info.end - info.begin)
@@ -645,6 +683,7 @@ impl<'a> SafeTensors<'a> {
         Ok((info, bytes))
     }
 
+    /// Executes or returns read f32.
     pub fn read_f32(&self, name: &str) -> Result<(Vec<u64>, Vec<f32>), IoError> {
         self.read_typed(name, StDtype::F32, 4, |c| {
             f32::from_le_bytes([c[0], c[1], c[2], c[3]])
@@ -678,12 +717,14 @@ impl<'a> SafeTensors<'a> {
         self.read_typed(name, StDtype::BF16, 2, |c| u16::from_le_bytes([c[0], c[1]]))
     }
 
+    /// Executes or returns read i64.
     pub fn read_i64(&self, name: &str) -> Result<(Vec<u64>, Vec<i64>), IoError> {
         self.read_typed(name, StDtype::I64, 8, |c| {
             i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
         })
     }
 
+    /// Executes or returns read u16.
     pub fn read_u16(&self, name: &str) -> Result<(Vec<u64>, Vec<u16>), IoError> {
         self.read_typed(name, StDtype::U16, 2, |c| u16::from_le_bytes([c[0], c[1]]))
     }
@@ -926,17 +967,24 @@ impl<'a> SafeTensors<'a> {
 /// What a model loader reads tensors through: one `.safetensors` file
 /// ([`SafeTensors`]) or a sharded checkpoint ([`CheckpointView`]).
 pub trait TensorSource {
+    /// Executes or returns names.
     fn names(&self) -> Box<dyn Iterator<Item = &str> + '_>;
+    /// Executes or returns read f32.
     fn read_f32(&self, name: &str) -> Result<(Vec<usize>, Vec<f32>), IoError>;
+    /// Executes or returns read bf16 bits.
     fn read_bf16_bits(&self, name: &str) -> Result<(Vec<usize>, Vec<u16>), IoError>;
+    /// Executes or returns read f32 into.
     fn read_f32_into(&self, name: &str, shape: &[usize], dst: &mut [f32]) -> Result<(), IoError>;
+    /// Executes or returns read bf16 bits into.
     fn read_bf16_bits_into(
         &self,
         name: &str,
         shape: &[usize],
         dst: &mut [u16],
     ) -> Result<(), IoError>;
+    /// Executes or returns tensor info.
     fn tensor_info(&self, name: &str) -> Result<TensorInfo, IoError>;
+    /// Executes or returns read u32 into.
     fn read_u32_into(&self, name: &str, shape: &[usize], dst: &mut [u32]) -> Result<(), IoError>;
     /// Read raw tensor bytes starting at `offset` into `dst`.
     fn read_into(&self, name: &str, offset: u64, dst: &mut [u8]) -> Result<(), IoError>;
@@ -994,10 +1042,12 @@ pub struct CheckpointView {
 }
 
 impl CheckpointView {
+    /// Executes or returns open.
     pub fn open(path: &Path) -> Result<Self, IoError> {
         Self::open_with_limit(path, None)
     }
 
+    /// Executes or returns open with limit.
     pub fn open_with_limit(path: &Path, limit: Option<u64>) -> Result<Self, IoError> {
         let what = path.display().to_string();
         let md = std::fs::metadata(path).map_err(|e| IoError::io(format!("{what}: {e}"), e))?;
@@ -1018,6 +1068,7 @@ impl CheckpointView {
         }
     }
 
+    /// Executes or returns shard count.
     pub fn shard_count(&self) -> usize {
         self.shards.len()
     }
@@ -1103,10 +1154,12 @@ impl CheckpointView {
         })
     }
 
+    /// Executes or returns tensor info.
     pub fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
         self.shard(name).ok()?.info(name).ok()
     }
 
+    /// Executes or returns shard.
     pub fn shard(&self, name: &str) -> Result<&SafeTensors<'static>, IoError> {
         match self.owner.get(name) {
             Some(&i) => Ok(&self.shards[i]),

@@ -20,10 +20,15 @@ use crate::load::DEVICE_CUDA;
 /// planning (`ResourcePlan::derive`).
 #[derive(Clone, Copy, Debug)]
 pub struct ExternalMemory {
+    /// Kind (`kind`).
     pub kind: Device,
+    /// Memory bytes (`memory_bytes`).
     pub memory_bytes: MemoryReport,
+    /// Resident bytes (`resident_bytes`).
     pub resident_bytes: MemoryReport,
+    /// Pool cache bytes (`pool_cache_bytes`).
     pub pool_cache_bytes: MemoryReport,
+    /// Architecture (`architecture`).
     pub architecture: MemoryArchitecture,
 }
 

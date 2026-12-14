@@ -25,18 +25,26 @@ pub enum MemoryArchitecture {
 /// The kernel's own reading of memory pressure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemoryPressure {
+    /// `Normal` variant (normal).
     Normal,
+    /// `Warning` variant (warning).
     Warning,
+    /// `Critical` variant (critical).
     Critical,
+    /// `Unknown` variant (unknown).
     Unknown,
 }
 
 /// What [`probe_system`] could read. Each part fails on its own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SystemProfile {
+    /// Memory (`memory`).
     pub memory: HostMemory,
+    /// Cpu (`cpu`).
     pub cpu: CpuTopology,
+    /// Architecture (`architecture`).
     pub architecture: MemoryArchitecture,
+    /// Pressure (`pressure`).
     pub pressure: MemoryPressure,
 }
 
