@@ -133,10 +133,12 @@ func main() {
 | `ErrDeviceLost` | `ojas:E_DEVICE_LOST:` | the device was lost; during a trainer's optimizer this still leaves the model poisoned |
 | `ErrTimeout` | `ojas:E_TIMEOUT:` | a wait for the device ran out of its budget; the model is usable (not poisoned) and retrying is safe, and a held step is not re-applied; a later call may still surface a fault the device owed for that work (`ErrPoisoned` or `ErrDeviceLost`) |
 | `ErrBusy` | `ojas:E_BUSY:` | another call holds this id (pool size > 1) |
-| `ErrPoisoned` | `ojas:E_POISONED:` | the trainer was left partly updated (any cause except a lost device, which reports `ErrDeviceLost`); the cause is in the message; Resume |
+| `ErrPoisoned` | `ojas:E_POISONED:` | the trainer was left partly updated (any cause except a lost device, which reports `ErrDeviceLost`); the cause is in the message; Resume (model-level, distinct from handle-level `gusset.ErrPoisoned`) |
 | `ErrPressure` | `ojas:E_PRESSURE:` | critical memory pressure refused a call that would allocate, before it started; nothing changed, Save and Free still run; back off and retry |
 | `ErrTarget` | `ojas:E_TARGET:` | SaveCheckpoint named an existing directory that is neither empty nor an earlier checkpoint; every file in it is unchanged |
 | `context.Canceled` | (gusset) | the call's context ended; a cancelled step commits nothing |
+| `gusset.ErrPanic` | (gusset) | a Rust panic was caught on a worker thread and poisoned the gusset handle (distinct from model-level `ojas.ErrPoisoned`); in-flight sibling calls on a multi-worker pool finish normally, and callers must call `ojas.Close(ctx)` to drain, reset sessions, and open a fresh handle |
+| `gusset.ErrPoisoned` | (gusset) | a call was made after a Rust panic poisoned the gusset handle (distinct from model-level `ojas.ErrPoisoned`); call `ojas.Close(ctx)` to drain active calls, drop all sessions, and reopen |
 
 A kind counts only at the start of the engine's message, so a path that spells one never selects it.
 

@@ -34,7 +34,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-use ojas_io::json::{JsonValue, parse_json};
+use ojas_io::json::{parse_json, JsonValue};
 
 /// The coreutils manifest's file name.
 pub const SHA256SUMS: &str = "SHA256SUMS";
@@ -259,14 +259,14 @@ fn check_pins(
                 continue;
             }
         };
-        if let Some(want) = pin.bytes
-            && bytes.len() as u64 != want
-        {
-            errors.push(format!(
-                "{}: {} bytes, {manifest} pins {want}",
-                rel.display(),
-                bytes.len()
-            ));
+        if let Some(want) = pin.bytes {
+            if bytes.len() as u64 != want {
+                errors.push(format!(
+                    "{}: {} bytes, {manifest} pins {want}",
+                    rel.display(),
+                    bytes.len()
+                ));
+            }
         }
         let got = sha256_hex(&bytes);
         if got != pin.sha256 {

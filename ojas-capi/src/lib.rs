@@ -11,6 +11,7 @@
 //! calls [`ojas_infer::argmax_token`] on the host for every device.
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 mod engine;
 mod external;
@@ -30,7 +31,8 @@ mod train;
 mod wire;
 
 pub use engine::{
-    dispatch, install_engine, OP_FREE, OP_GENERATE, OP_INSPECT, OP_LOAD, OP_NEW, OP_PANIC,
+    dispatch, install_engine, OP_DECODER_CLOSE, OP_DECODER_LEN, OP_DECODER_OPEN, OP_DECODER_RESET,
+    OP_DECODER_STEP, OP_DECODER_TRUNCATE, OP_FREE, OP_GENERATE, OP_INSPECT, OP_LOAD, OP_NEW,
     OP_RESUME, OP_SAMPLE, OP_SAVE, OP_SET_MEMORY_CEILING, OP_STEP_RETIRED, OP_SYSTEM_PROFILE,
     OP_TOKENIZE, OP_TOKENIZER, OP_TRAIN_OPEN, OP_TRAIN_STEP,
 };
@@ -38,7 +40,9 @@ pub use external::{
     register_external_device_provider, unregister_external_device_provider, ExternalDeviceProvider,
     ExternalMemory,
 };
-pub use generate::{argmax, generate_argmax, GEN_LOGITS};
+pub use generate::{
+    argmax, generate_argmax, DECODER_STEP_PREFILL, DECODER_STEP_SAMPLE, GEN_LOGITS,
+};
 pub use load::{inspect, resolve_dir_under_root, resolve_under_root, INLINE_PATH_MAX};
 pub use session::{
     clear_last_error, clear_sessions, last_error, memory_ceiling, reset_sessions, session_count,
@@ -159,41 +163,256 @@ pub(crate) fn settled<B: ojas_core::Backend + ?Sized, T>(
     }
 }
 
+/// The in-band refusal class the Go side maps onto [`RefusalError`] and
+/// `ErrDeviceUnavailable` / `ErrUnsupported` (`go/ffi.go`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RefusalClass {
+    DeviceUnavailable,
+    Unsupported,
+}
+
+impl RefusalClass {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            RefusalClass::DeviceUnavailable => "device_unavailable",
+            RefusalClass::Unsupported => "unsupported",
+        }
+    }
+}
+
+/// The target device tag carried by a structured refusal header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RefusalDevice {
+    Metal,
+    Wgpu,
+    Cuda,
+    Cpu,
+}
+
+impl RefusalDevice {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            RefusalDevice::Metal => "metal",
+            RefusalDevice::Wgpu => "wgpu",
+            RefusalDevice::Cuda => "cuda",
+            RefusalDevice::Cpu => "cpu",
+        }
+    }
+
+    pub(crate) const fn from_device(device: ojas_device::Device) -> Option<Self> {
+        match device {
+            ojas_device::Device::Metal => Some(RefusalDevice::Metal),
+            ojas_device::Device::Vulkan => Some(RefusalDevice::Wgpu),
+            ojas_device::Device::Cuda => Some(RefusalDevice::Cuda),
+            ojas_device::Device::Cpu => Some(RefusalDevice::Cpu),
+            ojas_device::Device::Hip => None,
+        }
+    }
+}
+
+/// The machine-readable reason code carried by a structured refusal header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RefusalReason {
+    NotCompiled,
+    NoDevice,
+    UnsupportedDevice,
+    UnsupportedOp,
+    UnsupportedHeadDim,
+    UnsupportedNumerics,
+}
+
+impl RefusalReason {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            RefusalReason::NotCompiled => "not_compiled",
+            RefusalReason::NoDevice => "no_device",
+            RefusalReason::UnsupportedDevice => "unsupported_device",
+            RefusalReason::UnsupportedOp => "unsupported_op",
+            RefusalReason::UnsupportedHeadDim => "unsupported_head_dim",
+            RefusalReason::UnsupportedNumerics => "unsupported_numerics",
+        }
+    }
+}
+
+/// Structured refusal metadata serialized ahead of human-readable detail text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Refusal {
+    pub(crate) class: RefusalClass,
+    pub(crate) device: Option<RefusalDevice>,
+    pub(crate) reason: RefusalReason,
+}
+
+impl Refusal {
+    pub(crate) const fn device_unavailable(device: RefusalDevice, reason: RefusalReason) -> Self {
+        Self {
+            class: RefusalClass::DeviceUnavailable,
+            device: Some(device),
+            reason,
+        }
+    }
+
+    pub(crate) const fn unsupported(device: Option<RefusalDevice>, reason: RefusalReason) -> Self {
+        Self {
+            class: RefusalClass::Unsupported,
+            device,
+            reason,
+        }
+    }
+
+    pub(crate) fn header(self) -> String {
+        match self.device {
+            Some(device) => format!(
+                "ojas:REFUSAL[class={},device={},reason={}]: ",
+                self.class.as_str(),
+                device.as_str(),
+                self.reason.as_str()
+            ),
+            None => format!(
+                "ojas:REFUSAL[class={},reason={}]: ",
+                self.class.as_str(),
+                self.reason.as_str()
+            ),
+        }
+    }
+}
+
+/// `msg` prefixed with a structured refusal header.
+pub(crate) fn refusal(desc: Refusal, msg: impl std::fmt::Display) -> String {
+    format!("{}{msg}", desc.header())
+}
+
+/// Structured refusal for opening Metal off macOS.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn metal_requires_macos() -> String {
+    refusal(
+        Refusal::device_unavailable(RefusalDevice::Metal, RefusalReason::NotCompiled),
+        "metal: Metal requires macOS",
+    )
+}
+
+/// Structured refusal for CUDA when no external CUDA provider is registered.
+pub(crate) fn cuda_refused() -> String {
+    refusal(
+        Refusal::device_unavailable(RefusalDevice::Cuda, RefusalReason::NotCompiled),
+        load::CUDA_REFUSED,
+    )
+}
+
+/// Structured refusal descriptor for typed [`ojas_core::OjasError`] refusal
+/// variants (`Unsupported` and `UnsupportedHeadDim`).
+pub(crate) fn refusal_of_ojas(
+    err: &ojas_core::OjasError,
+    device: Option<RefusalDevice>,
+) -> Option<Refusal> {
+    use ojas_core::OjasError;
+    match err {
+        OjasError::Unsupported { .. } => {
+            Some(Refusal::unsupported(device, RefusalReason::UnsupportedOp))
+        }
+        OjasError::UnsupportedHeadDim { .. } => Some(Refusal::unsupported(
+            device,
+            RefusalReason::UnsupportedHeadDim,
+        )),
+        _ => None,
+    }
+}
+
+/// Structured refusal descriptor for typed [`ojas_device::DeviceError`]
+/// availability/support variants (`NotCompiled`, `NoDevice`, `Unsupported`).
+pub(crate) fn refusal_of_device(
+    err: &ojas_device::DeviceError,
+    device_override: Option<RefusalDevice>,
+) -> Option<Refusal> {
+    use ojas_device::DeviceError;
+    match err {
+        DeviceError::NotCompiled { kind } => Some(Refusal {
+            class: RefusalClass::DeviceUnavailable,
+            device: device_override.or_else(|| RefusalDevice::from_device(*kind)),
+            reason: RefusalReason::NotCompiled,
+        }),
+        DeviceError::NoDevice { kind, .. } => Some(Refusal {
+            class: RefusalClass::DeviceUnavailable,
+            device: device_override.or_else(|| RefusalDevice::from_device(*kind)),
+            reason: RefusalReason::NoDevice,
+        }),
+        DeviceError::Unsupported { kind, .. } => Some(Refusal {
+            class: RefusalClass::DeviceUnavailable,
+            device: device_override.or_else(|| RefusalDevice::from_device(*kind)),
+            reason: RefusalReason::UnsupportedDevice,
+        }),
+        _ => None,
+    }
+}
+
 /// The message of a call that left the trainer poisoned: unchanged when its
 /// cause is a lost device (`E_DEVICE_LOST` stays, and is pinned), otherwise
-/// `ojas:E_POISONED: ` plus the message with its own kind prefix, if any,
-/// dropped. A message that is already `E_POISONED` is returned as it is.
+/// `ojas:E_POISONED: ` plus the message with its own kind or refusal prefix,
+/// if any, dropped. A message that is already `E_POISONED` is returned as it is.
 pub(crate) fn poisoned_message(msg: String) -> String {
     let poisoned = ErrorKind::Poisoned.prefix();
     if msg.starts_with(poisoned) || msg.starts_with(ErrorKind::DeviceLost.prefix()) {
         return msg;
     }
-    let cause = match msg.strip_prefix("ojas:E_") {
-        Some(rest) => rest.split_once(": ").map_or(msg.as_str(), |(_, tail)| tail),
-        None => msg.as_str(),
+    let cause = if let Some(rest) = msg.strip_prefix("ojas:E_") {
+        rest.split_once(": ").map_or(msg.as_str(), |(_, tail)| tail)
+    } else if let Some(rest) = msg.strip_prefix("ojas:REFUSAL[") {
+        rest.split_once("]: ")
+            .map_or(msg.as_str(), |(_, tail)| tail)
+    } else {
+        msg.as_str()
     };
     format!("{poisoned}{cause}")
 }
 
-/// `context: err`, prefixed with the kind of `err` when it has one.
+/// `context: err`, prefixed with the kind or structured refusal of `err` when
+/// it has one.
 pub(crate) fn ojas_error(context: &str, err: &ojas_core::OjasError) -> String {
-    match kind_of(err) {
-        Some(kind) => kinded(kind, format!("{context}: {err}")),
-        None => format!("{context}: {err}"),
-    }
+    ojas_error_on(context, err, None)
 }
 
-/// As [`ojas_error`] for a device open: only
-/// [`ojas_device::DeviceError::Capacity`] has a kind.
+/// As [`ojas_error`], attaching an optional target device tag when `err` maps
+/// to a structured refusal.
+pub(crate) fn ojas_error_on(
+    context: &str,
+    err: &ojas_core::OjasError,
+    device: Option<RefusalDevice>,
+) -> String {
+    if let Some(kind) = kind_of(err) {
+        return kinded(kind, format!("{context}: {err}"));
+    }
+    if let Some(desc) = refusal_of_ojas(err, device) {
+        return refusal(desc, format!("{context}: {err}"));
+    }
+    format!("{context}: {err}")
+}
+
+/// As [`ojas_error`] for a device open: [`ojas_device::DeviceError::Capacity`]
+/// carries `E_CAPACITY`, while `NotCompiled`, `NoDevice` and `Unsupported`
+/// carry structured refusal headers.
 pub(crate) fn device_error(context: &str, err: &ojas_device::DeviceError) -> String {
+    device_error_on(context, None, err)
+}
+
+/// As [`device_error`], overriding the refusal device tag when the requested
+/// logical backend differs from the underlying HAL device (e.g. wgpu on macOS
+/// Metal HAL).
+pub(crate) fn device_error_on(
+    context: &str,
+    device_override: Option<RefusalDevice>,
+    err: &ojas_device::DeviceError,
+) -> String {
     match err {
         ojas_device::DeviceError::Capacity { .. } => {
             kinded(ErrorKind::Capacity, format!("{context}: {err}"))
         }
-        _ => format!("{context}: {err}"),
+        _ => match refusal_of_device(err, device_override) {
+            Some(desc) => refusal(desc, format!("{context}: {err}")),
+            None => format!("{context}: {err}"),
+        },
     }
 }
 
+/// Constant `SESSION_CAP`.
 pub const SESSION_CAP: usize = session::SESSION_CAP;
 
 #[cfg(test)]

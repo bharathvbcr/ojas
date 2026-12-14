@@ -105,7 +105,9 @@ func TestTrainSaveResumeGenerateRoundTripWgpu(t *testing.T) {
 	harness(t)
 	probe, err := LoadModel(context.Background(), "model.safetensors", LoadOptions{Device: DeviceWgpu})
 	if err != nil {
-		if !strings.HasPrefix(engineMessage(err), "wgpu:") {
+		var refusal *RefusalError
+		if !errors.Is(err, ErrDeviceUnavailable) || !errors.As(err, &refusal) ||
+			refusal.Device != RefusalDeviceWgpu || refusal.Reason != RefusalReasonNoDevice {
 			t.Fatal(err)
 		}
 		t.Skipf("no wgpu adapter: %v", err)
@@ -134,10 +136,193 @@ func TestDeviceCUDAIsRefusedUntilItsProviderLands(t *testing.T) {
 			_ = Free(ctx, id)
 			t.Fatalf("%s on CUDA succeeded", name)
 		}
-		msg := engineMessage(err)
-		if !strings.HasPrefix(msg, "load: device 5 (CUDA) is refused") || !strings.Contains(msg, "does not link the separate CUDA extension") {
-			t.Fatalf("%s on CUDA: %v", name, err)
+		var refusal *RefusalError
+		if !errors.Is(err, ErrDeviceUnavailable) || errors.Is(err, ErrUnsupported) || !errors.As(err, &refusal) {
+			t.Fatalf("%s on CUDA: expected RefusalError/ErrDeviceUnavailable, got %v", name, err)
 		}
+		if refusal.Class != RefusalClassDeviceUnavailable ||
+			refusal.Device != RefusalDeviceCUDA ||
+			refusal.Reason != RefusalReasonNotCompiled {
+			t.Fatalf("%s on CUDA: unexpected metadata %+v", name, refusal)
+		}
+		if !strings.HasPrefix(refusal.Detail, "load: device 5 (CUDA) is refused") ||
+			!strings.Contains(refusal.Detail, "does not link the separate CUDA extension") {
+			t.Fatalf("%s on CUDA: unexpected detail %q", name, refusal.Detail)
+		}
+		if strings.Contains(err.Error(), "ojas:REFUSAL[") {
+			t.Fatalf("%s on CUDA: wire header leaked into Error(): %v", name, err)
+		}
+		var ge *gusset.Error
+		if !errors.As(err, &ge) {
+			t.Fatalf("%s on CUDA: original gusset.Error lost from unwrap chain: %v", name, err)
+		}
+	}
+}
+
+func TestStructuredRefusalHeaderParsingAndSpoofingProtection(t *testing.T) {
+	validCases := []struct {
+		msg        string
+		wantClass  string
+		wantDevice string
+		wantReason string
+		wantDetail string
+		wantTarget error
+	}{
+		{
+			msg:        "ojas:REFUSAL[class=device_unavailable,device=metal,reason=not_compiled]: metal: Metal requires macOS",
+			wantClass:  RefusalClassDeviceUnavailable,
+			wantDevice: RefusalDeviceMetal,
+			wantReason: RefusalReasonNotCompiled,
+			wantDetail: "metal: Metal requires macOS",
+			wantTarget: ErrDeviceUnavailable,
+		},
+		{
+			msg:        "ojas:REFUSAL[class=device_unavailable,device=wgpu,reason=no_device]: wgpu: no Vulkan device: none",
+			wantClass:  RefusalClassDeviceUnavailable,
+			wantDevice: RefusalDeviceWgpu,
+			wantReason: RefusalReasonNoDevice,
+			wantDetail: "wgpu: no Vulkan device: none",
+			wantTarget: ErrDeviceUnavailable,
+		},
+		{
+			msg:        "ojas:REFUSAL[class=device_unavailable,device=cuda,reason=unsupported_device]: cuda: compute capability too old",
+			wantClass:  RefusalClassDeviceUnavailable,
+			wantDevice: RefusalDeviceCUDA,
+			wantReason: RefusalReasonUnsupportedDevice,
+			wantDetail: "cuda: compute capability too old",
+			wantTarget: ErrDeviceUnavailable,
+		},
+		{
+			msg:        "ojas:REFUSAL[class=unsupported,reason=unsupported_op]: train_step: unsupported: no trainer",
+			wantClass:  RefusalClassUnsupported,
+			wantDevice: "",
+			wantReason: RefusalReasonUnsupportedOp,
+			wantDetail: "train_step: unsupported: no trainer",
+			wantTarget: ErrUnsupported,
+		},
+		{
+			msg:        "ojas:REFUSAL[class=unsupported,device=metal,reason=unsupported_head_dim]: load: head_dim 96 > 64",
+			wantClass:  RefusalClassUnsupported,
+			wantDevice: RefusalDeviceMetal,
+			wantReason: RefusalReasonUnsupportedHeadDim,
+			wantDetail: "load: head_dim 96 > 64",
+			wantTarget: ErrUnsupported,
+		},
+		{
+			msg:        "ojas:REFUSAL[class=unsupported,device=wgpu,reason=unsupported_numerics]: load: numerics is fixed by the Metal and wgpu backends",
+			wantClass:  RefusalClassUnsupported,
+			wantDevice: RefusalDeviceWgpu,
+			wantReason: RefusalReasonUnsupportedNumerics,
+			wantDetail: "load: numerics is fixed by the Metal and wgpu backends",
+			wantTarget: ErrUnsupported,
+		},
+	}
+
+	for _, tc := range validCases {
+		raw := &gusset.Error{Code: 1, Msg: tc.msg}
+		err := annotateEngineError(raw)
+		var refusal *RefusalError
+		if !errors.As(err, &refusal) {
+			t.Fatalf("%q: expected *RefusalError, got %T (%v)", tc.msg, err, err)
+		}
+		if refusal.Class != tc.wantClass || refusal.Device != tc.wantDevice ||
+			refusal.Reason != tc.wantReason || refusal.Detail != tc.wantDetail {
+			t.Fatalf("%q: got %+v", tc.msg, refusal)
+		}
+		if err.Error() != tc.wantDetail {
+			t.Fatalf("%q: Error() = %q, want %q", tc.msg, err.Error(), tc.wantDetail)
+		}
+		if !errors.Is(err, tc.wantTarget) {
+			t.Fatalf("%q: errors.Is(%v) = false", tc.msg, tc.wantTarget)
+		}
+		otherTarget := ErrUnsupported
+		if tc.wantTarget == ErrUnsupported {
+			otherTarget = ErrDeviceUnavailable
+		}
+		if errors.Is(err, otherTarget) {
+			t.Fatalf("%q: unexpectedly matched %v", tc.msg, otherTarget)
+		}
+		for _, s := range kindSentinels() {
+			if errors.Is(err, s) {
+				t.Fatalf("%q: unexpectedly matched kind sentinel %v", tc.msg, s)
+			}
+		}
+		var ge *gusset.Error
+		if !errors.As(err, &ge) || ge != raw {
+			t.Fatalf("%q: gusset.Error not preserved in unwrap chain", tc.msg)
+		}
+	}
+
+	invalidMsgs := []string{
+		"missing file: /tmp/ojas:REFUSAL[class=device_unavailable,device=cuda,reason=not_compiled]: spoofed",
+		" ojas:REFUSAL[class=device_unavailable,device=cuda,reason=not_compiled]: leading space",
+		"ojas:REFUSAL[class=bogus,device=cuda,reason=not_compiled]: unknown class",
+		"ojas:REFUSAL[class=device_unavailable,device=tpu,reason=not_compiled]: unknown device",
+		"ojas:REFUSAL[class=device_unavailable,device=cuda,reason=bogus]: unknown reason",
+		"ojas:REFUSAL[class=device_unavailable,device=cuda]: missing reason",
+		"ojas:REFUSAL[device=cuda,reason=not_compiled]: missing class",
+		"ojas:REFUSAL[class=device_unavailable,class=unsupported,reason=not_compiled]: duplicate key",
+		"ojas:REFUSAL[class=device_unavailable,reason=not_compiled,extra=1]: unknown key",
+		"ojas:REFUSAL[class=device_unavailable,reason=not_compiled]:missing space",
+		"ojas:REFUSAL[]: empty",
+	}
+	for _, msg := range invalidMsgs {
+		raw := &gusset.Error{Code: 1, Msg: msg}
+		err := annotateEngineError(raw)
+		var refusal *RefusalError
+		if errors.As(err, &refusal) {
+			t.Fatalf("%q: malformed/mid-message header produced RefusalError: %+v", msg, refusal)
+		}
+		if errors.Is(err, ErrDeviceUnavailable) || errors.Is(err, ErrUnsupported) {
+			t.Fatalf("%q: malformed/mid-message header matched refusal sentinel: %v", msg, err)
+		}
+		if err != raw {
+			t.Fatalf("%q: expected raw error unchanged, got %v", msg, err)
+		}
+	}
+}
+
+func TestStructuredRefusalIntegrationUnsupportedAndNonRefusals(t *testing.T) {
+	harness(t)
+	ctx := context.Background()
+
+	// 1. GPU numerics refusal -> ErrUnsupported with Reason=unsupported_numerics.
+	_, err := LoadModel(ctx, "model.safetensors", LoadOptions{
+		Device:   DeviceWgpu,
+		Numerics: NumericsExact,
+	})
+	var refusal *RefusalError
+	if !errors.Is(err, ErrUnsupported) || errors.Is(err, ErrDeviceUnavailable) || !errors.As(err, &refusal) {
+		t.Fatalf("GPU numerics refusal: expected ErrUnsupported/RefusalError, got %v", err)
+	}
+	if refusal.Device != RefusalDeviceWgpu || refusal.Reason != RefusalReasonUnsupportedNumerics {
+		t.Fatalf("GPU numerics refusal metadata: %+v", refusal)
+	}
+	if strings.Contains(err.Error(), "ojas:REFUSAL[") {
+		t.Fatalf("GPU numerics refusal leaked wire header: %v", err)
+	}
+
+	// 2. Unsupported capability op (TrainStep without OpenTrainer) -> ErrUnsupported with Reason=unsupported_op.
+	id, err := LoadModel(ctx, "model.safetensors", LoadOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer Free(ctx, id)
+	_, err = TrainStep(ctx, id)
+	refusal = nil
+	if !errors.Is(err, ErrUnsupported) || !errors.As(err, &refusal) || refusal.Reason != RefusalReasonUnsupportedOp {
+		t.Fatalf("TrainStep without trainer: expected unsupported_op RefusalError, got %v", err)
+	}
+
+	// 3. Non-refusal errors (missing file, unknown model id) must NOT produce RefusalError.
+	_, err = LoadModel(ctx, "does-not-exist.safetensors", LoadOptions{})
+	refusal = nil
+	if err == nil || errors.As(err, &refusal) || errors.Is(err, ErrDeviceUnavailable) || errors.Is(err, ErrUnsupported) {
+		t.Fatalf("missing file should not be a RefusalError: %v", err)
+	}
+	if err := Free(ctx, 999999); err == nil || errors.As(err, &refusal) ||
+		errors.Is(err, ErrDeviceUnavailable) || errors.Is(err, ErrUnsupported) {
+		t.Fatalf("unknown model id should not be a RefusalError: %v", err)
 	}
 }
 
@@ -475,5 +660,132 @@ func TestTokenizerRoundTrip(t *testing.T) {
 		if v == eot {
 			t.Fatalf("Tokenize emitted the special id: %v", special)
 		}
+	}
+}
+
+func TestTokenizerJSONRoundTrip(t *testing.T) {
+	dir := harness(t)
+	runes := gpt2ByteRunes()
+	var vocab strings.Builder
+	vocab.WriteString("{")
+	for i, r := range runes {
+		if i > 0 {
+			vocab.WriteString(",")
+		}
+		piece := string(r)
+		switch r {
+		case '"':
+			piece = `\"`
+		case '\\':
+			piece = `\\`
+		}
+		vocab.WriteString(`"` + piece + `":` + fmt.Sprint(i))
+	}
+	eAcute := string([]rune{runes[0xC3], runes[0xA9]})
+	vocab.WriteString(`,"he":256,"ll":257,"` + eAcute + `":258}`)
+
+	qwenRegex := `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+	escapedRegex := strings.ReplaceAll(qwenRegex, `\`, `\\`)
+	tokJSON := fmt.Sprintf(`{
+		"version": "1.0",
+		"normalizer": {"type": "NFC"},
+		"pre_tokenizer": {
+			"type": "Sequence",
+			"pretokenizers": [
+				{"type": "Split", "pattern": {"Regex": "%s"}, "behavior": "Isolated", "invert": false},
+				{"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false}
+			]
+		},
+		"added_tokens": [
+			{"id": 1000, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+			{"id": 1001, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+		],
+		"model": {
+			"type": "BPE",
+			"vocab": %s,
+			"merges": [
+				["h", "e"],
+				["l", "l"],
+				["%s", "%s"]
+			]
+		}
+	}`, escapedRegex, vocab.String(), string(runes[0xC3]), string(runes[0xA9]))
+
+	if err := os.WriteFile(filepath.Join(dir, "qwen35.json"), []byte(tokJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "bad.json"), []byte(`{"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"use_regex":true},"model":{"type":"Unigram","vocab":[]}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	id, err := load("model.safetensors")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := LoadTokenizerJSON(ctx, id, "bad.json"); err == nil || !strings.Contains(err.Error(), "Unigram") {
+		t.Fatalf("expected Unigram refusal, got %v", err)
+	}
+	if err := LoadTokenizerJSON(ctx, id, "qwen35.json"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-NFC input (e + combining acute) normalizes to precomposed é -> id 258.
+	nfdIDs, err := Tokenize(ctx, id, "e\u0301")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nfdIDs) != 1 || nfdIDs[0] != 258 {
+		t.Fatalf("expected [258] for NFC-normalized e+acute, got %v", nfdIDs)
+	}
+
+	// CJK and emoji round-trip.
+	for _, sample := range []string{"你好世界", "🙂🚀", "café 123"} {
+		ids, err := Tokenize(ctx, id, sample)
+		if err != nil {
+			t.Fatalf("Tokenize(%q): %v", sample, err)
+		}
+		got, err := Detokenize(ctx, id, ids)
+		if err != nil || got != sample {
+			t.Fatalf("round-trip %q -> %q (%v)", sample, got, err)
+		}
+	}
+
+	// Piece ID lookup for added tokens.
+	imStart, err := TokenID(ctx, id, "<|im_start|>")
+	if err != nil || imStart != 1000 {
+		t.Fatalf("TokenID(<|im_start|>) = %d, %v", imStart, err)
+	}
+
+	// Special-token-aware encoding and decoding (both keeping and skipping special tokens).
+	prompt := "<|im_start|>hello<|im_end|>"
+	ids, err := TokenizeWithSpecial(ctx, id, prompt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantIDs := []uint32{1000, 256, 257, 'o', 1001}
+	if len(ids) != len(wantIDs) {
+		t.Fatalf("TokenizeWithSpecial: got %v, want %v", ids, wantIDs)
+	}
+	for i := range wantIDs {
+		if ids[i] != wantIDs[i] {
+			t.Fatalf("TokenizeWithSpecial[%d]: got %d, want %d (%v)", i, ids[i], wantIDs[i], ids)
+		}
+	}
+	if got, err := Detokenize(ctx, id, ids); err != nil || got != prompt {
+		t.Fatalf("Detokenize: %q %v", got, err)
+	}
+	if got, err := DetokenizeSkipSpecial(ctx, id, ids); err != nil || got != "hello" {
+		t.Fatalf("DetokenizeSkipSpecial: %q %v", got, err)
+	}
+
+	// Lossy decode with cut UTF-8 byte before <|im_end|>.
+	cut := []uint32{1000, 256, 257, 'o', 0xC3, 1001}
+	if got, err := DetokenizeLossy(ctx, id, cut); err != nil || got != "<|im_start|>hello\uFFFD<|im_end|>" {
+		t.Fatalf("DetokenizeLossy: %q %v", got, err)
+	}
+	if got, err := DetokenizeSkipSpecialLossy(ctx, id, cut); err != nil || got != "hello\uFFFD" {
+		t.Fatalf("DetokenizeSkipSpecialLossy: %q %v", got, err)
 	}
 }
