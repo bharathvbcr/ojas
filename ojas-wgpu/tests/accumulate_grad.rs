@@ -310,9 +310,18 @@ fn adamw_step_copies_no_state() {
 #[test]
 fn consecutive_muon_steps_stay_inside_one_steps_scratch() {
     use ojas_core::{MuonNs5Config, OptimizerKind};
-    let (rows, cols) = (2048usize, 6144usize);
-    let bytes = (rows * cols * 4) as u64;
     let probe = fresh();
+    // On a real GPU, exercise a full 2048x6144 weight matrix. On a software
+    // CPU adapter (Mesa lavapipe in Linux CI), three 2048x6144 Newton-Schulz
+    // steps take >400s and exceed WgpuContext::wait's 120s poll timeout;
+    // (512, 1536) keeps the same 1:3 aspect ratio and tight one-step-scratch
+    // budget while completing in a few seconds.
+    let (rows, cols) = if probe.context().memory().device_type == wgpu::DeviceType::Cpu {
+        (512usize, 1536usize)
+    } else {
+        (2048usize, 6144usize)
+    };
+    let bytes = (rows * cols * 4) as u64;
     let scratch = probe
         .optimizer_scratch_bytes(OptimizerKind::MuonNs5, rows, cols)
         .unwrap()
