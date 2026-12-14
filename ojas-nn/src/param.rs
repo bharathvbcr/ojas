@@ -26,10 +26,10 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use ojas_autograd::Var;
-use ojas_core::{Backend, Budget, DType, OjasError, Tensor};
+use ojas_core::{Backend, BackendId, Budget, DType, OjasError, Tensor};
 use ojas_io::{open_nofollow, write_safetensors, SafeTensors, StDtype, TensorOut, TensorSource};
 
 /// Report returned by [`ParamStore::load_safetensors_non_strict`].
@@ -42,13 +42,19 @@ pub struct LoadReport {
 }
 
 #[derive(Debug)]
-struct ParamInner {
+pub(crate) struct ParamInner {
     name: String,
     tensor: Tensor,
     requires_grad: bool,
     /// Tape `Var`s bound to this parameter during the current forward pass.
     /// Drained by `extract_grads_and_clear` before `Tape::clear()`.
     bound_vars: Vec<Var>,
+}
+
+impl ParamInner {
+    pub(crate) fn tensor_mut(&mut self) -> &mut Tensor {
+        &mut self.tensor
+    }
 }
 
 /// A named model parameter or buffer (e.g. BatchNorm running stats).
@@ -156,6 +162,32 @@ impl Parameter {
         guard.tensor = tensor;
     }
 
+    /// Ensure this parameter's tensor is resident on `backend`, avoiding
+    /// cloning or replacing tensors already on the target backend.
+    pub(crate) fn to_device<B: Backend>(&self, backend: &B) -> Result<(), OjasError> {
+        self.with_tensor_mut(|t| {
+            let already_resident = match (backend.id(), t.device()) {
+                (BackendId::Cpu, None) => true,
+                (id, Some(dev)) => id == dev,
+                _ => false,
+            };
+            if !already_resident {
+                *t = backend.upload(t)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Stable pointer identity for guarding against duplicate handles in a batch.
+    pub(crate) fn identity_ptr(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
+    }
+
+    /// Lock the inner parameter state for batched in-place updates.
+    pub(crate) fn lock_inner(&self) -> MutexGuard<'_, ParamInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Record a tape `Var` bound during forward execution.
     pub(crate) fn record_var(&self, var: Var) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -251,11 +283,10 @@ impl ParamStore {
     }
 
     /// Upload every parameter and buffer in this store onto `backend`.
-    /// On `CpuBackend`, tensors already on the host are kept without copying.
+    /// Tensors already resident on `backend` are kept without cloning or replacing.
     pub fn to_device<B: Backend>(&self, backend: &B) -> Result<(), OjasError> {
         for p in &self.params {
-            let uploaded = p.with_tensor(|t| backend.upload(t))?;
-            p.set_tensor(uploaded);
+            p.to_device(backend)?;
         }
         Ok(())
     }

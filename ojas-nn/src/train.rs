@@ -34,7 +34,7 @@ use ojas_io::{
     replace_dir_with_if, write_checkpoint, IoError, JsonValue, SafeTensors,
 };
 
-use crate::optim::{extract_grads_and_clear, Optimizer};
+use crate::optim::{extract_grads_and_clear, Optimizer, GRAD_ABS_LIMIT};
 use crate::param::ParamStore;
 
 /// Weights file inside an atomic checkpoint directory.
@@ -261,8 +261,19 @@ impl<B: Backend, O: Optimizer<B>> Trainer<B, O> {
 
         let lr = self.config.lr_schedule.lr_at(self.optimizer.step_count());
         self.optimizer.set_lr(lr);
-        self.optimizer
-            .step_with_grads(self.tape.backend(), &accum_grads)?;
+        match self.config.max_grad_norm {
+            Some(max_norm) if max_norm <= GRAD_ABS_LIMIT => {
+                self.optimizer.step_with_checked_grads(
+                    self.tape.backend(),
+                    &accum_grads,
+                    max_norm,
+                )?;
+            }
+            _ => {
+                self.optimizer
+                    .step_with_grads(self.tape.backend(), &accum_grads)?;
+            }
+        }
 
         Ok(StepReport {
             step: self.optimizer.step_count(),
