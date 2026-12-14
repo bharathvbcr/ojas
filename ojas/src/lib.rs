@@ -1,11 +1,11 @@
-//! Curated umbrella facade for the `ojas` training framework.
+//! Curated umbrella facade for the `ojas` training framework (published as `ojas-ml`).
 //!
-//! Import [`prelude`] (`use ojas::prelude::*;`) to bring all backend traits, tensors, budgets, CPU
+//! Import [`prelude`] (`use ojas_ml::prelude::*;`) to bring all backend traits, tensors, budgets, CPU
 //! execution, autograd, model training, data loading, IO, and disambiguated
 //! config/schedule aliases into scope in a single line:
 //!
 //! ```rust
-//! use ojas::prelude::*;
+//! use ojas_ml::prelude::*;
 //!
 //! let cpu = CpuBackend::new(Budget::new(1 << 20));
 //! // y = x @ W^T, W is [out, in].
@@ -16,8 +16,10 @@
 //! assert_eq!(y.to_f32_vec().unwrap(), vec![1.0, 2.0, 4.0, 5.0]);
 //! ```
 //!
-//! Heavy GPU backends are opt-in via Cargo features (`wgpu`, `metal`, `hip`) so
-//! lightweight callers do not pull in GPU dependencies by default.
+//! Heavy GPU backends are opt-in via Cargo features (`wgpu`, `hip`) so
+//! lightweight callers do not pull in GPU dependencies by default. The Apple
+//! Silicon Metal 4 backend (`ojas-metal`) lives in the `tessl` repository and
+//! the NVIDIA CUDA backend (`ojas-cuda`) lives in its own repository.
 
 #![forbid(unsafe_code)]
 
@@ -108,10 +110,6 @@ pub mod train {
 /// Optional portable GPU backend (`wgpu` feature).
 #[cfg(feature = "wgpu")]
 pub use ojas_wgpu as wgpu;
-
-/// Optional Apple Silicon Metal 4 backend (`metal` feature).
-#[cfg(feature = "metal")]
-pub use ojas_metal as metal;
 
 /// Optional HIP probe (`hip` feature).
 #[cfg(feature = "hip")]

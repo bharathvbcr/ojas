@@ -259,15 +259,3 @@ fn wgpu_tape_gqa_matches_central_differences_and_cpu() {
         device_matches("wgpu", &gpu);
     }
 }
-
-#[cfg(target_os = "macos")]
-#[test]
-fn metal_tape_gqa_matches_central_differences_and_cpu() {
-    if let Some(gpu) = open_or_skip(
-        Gpu::Metal,
-        "MetalBackend::new",
-        ojas_metal::MetalBackend::new(Budget::new(1 << 30)),
-    ) {
-        device_matches("metal", &gpu);
-    }
-}

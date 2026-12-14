@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
 
-fn write_temp_tokens(count: usize, vocab: u16) -> (PathBuf, ojas::prelude::TokenBin) {
+fn write_temp_tokens(count: usize, vocab: u16) -> (PathBuf, ojas_ml::prelude::TokenBin) {
     let mut path = std::env::temp_dir();
     let unique = format!(
         "ojas_facade_test_{}_{}.bin",
@@ -23,13 +23,13 @@ fn write_temp_tokens(count: usize, vocab: u16) -> (PathBuf, ojas::prelude::Token
     }
     file.write_all(&bytes).unwrap();
     file.sync_all().unwrap();
-    let bin = ojas::prelude::TokenBin::open_headerless(&path).unwrap();
+    let bin = ojas_ml::prelude::TokenBin::open_headerless(&path).unwrap();
     (path, bin)
 }
 
 #[test]
 fn handbook_hello_tensor_compiles_and_runs_with_facade_prelude() {
-    use ojas::prelude::*;
+    use ojas_ml::prelude::*;
 
     let cpu = CpuBackend::new(Budget::new(1 << 20));
     let x = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3], cpu.budget()).unwrap();
@@ -41,7 +41,7 @@ fn handbook_hello_tensor_compiles_and_runs_with_facade_prelude() {
 
 #[test]
 fn handbook_first_training_step_compiles_and_runs_with_facade_prelude() {
-    use ojas::prelude::*;
+    use ojas_ml::prelude::*;
 
     let schedule = NanolabLrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
     let cfg = NanolabTrainConfig::nanolab(2, 32, 2, 1337, schedule);
@@ -56,7 +56,7 @@ fn handbook_first_training_step_compiles_and_runs_with_facade_prelude() {
 
 #[test]
 fn disambiguated_aliases_coexist_without_renames() {
-    use ojas::prelude::*;
+    use ojas_ml::prelude::*;
 
     let _nanolab_sched: NanolabLrSchedule =
         NanolabLrSchedule::Cosine(CosineSchedule::new(1, 10).unwrap());
@@ -151,11 +151,11 @@ fn all_per_crate_preludes_compile_and_work() {
 
 #[test]
 fn facade_submodules_are_accessible() {
-    let _ = ojas::core::Budget::new(1 << 16);
-    let _ = ojas::cpu::CpuBackend::new(ojas::core::Budget::new(1 << 16));
-    let _ = ojas::model::ModelSpec::tiny();
-    let _ = ojas::io::parse_json("123").unwrap();
-    let _ = ojas::data::CounterRng::new(7);
-    let _ = ojas::train::sha256::sha256(b"facade");
-    ojas::autograd::gradients_match(&[1.0], &[1.0], 1e-6, 1e-6).unwrap();
+    let _ = ojas_ml::core::Budget::new(1 << 16);
+    let _ = ojas_ml::cpu::CpuBackend::new(ojas_ml::core::Budget::new(1 << 16));
+    let _ = ojas_ml::model::ModelSpec::tiny();
+    let _ = ojas_ml::io::parse_json("123").unwrap();
+    let _ = ojas_ml::data::CounterRng::new(7);
+    let _ = ojas_ml::train::sha256::sha256(b"facade");
+    ojas_ml::autograd::gradients_match(&[1.0], &[1.0], 1e-6, 1e-6).unwrap();
 }

@@ -111,10 +111,8 @@ printf '%s\n' '[package]' 'name = "a"' '[dependencies]' \
 check "$quoted" 'MISSING  a/Cargo.toml -> ../../nowhere-quoted' \
   "single-quoted TOML is parsed, not skipped"
 
-# 4. The be9e31a guard, tested on its own terms rather than through a parser
-#    weakness: a tree whose only `..` dependencies stay inside the repository.
-#    `checked` is non-zero, so a guard on it could not fire; `external` is zero,
-#    which here means this script is blind to the dependencies it exists for.
+# 4. A standalone workspace whose `..` dependencies all stay inside the
+#    repository (no out-of-tree path dependencies) is valid.
 blind="$tmp/blind"
 fixture "$blind"
 printf '%s\n' '[workspace]' 'members = ["a","b"]' > "$blind/Cargo.toml"
@@ -122,7 +120,7 @@ mkdir -p "$blind/a" "$blind/b"
 printf '%s\n' '[package]' 'name = "a"' '[dependencies]' \
   'loc = { path = "../b" }' > "$blind/a/Cargo.toml"
 printf '%s\n' '[package]' 'name = "b"' > "$blind/b/Cargo.toml"
-check "$blind" 'NONE of them leaves' "in-tree deps only cannot satisfy the guard"
+check "$blind" ok "in-tree deps only is valid for a standalone workspace"
 
 # 4. The 6577c1a hole: a manifest below the first level must be read. The old
 #    glob (Cargo.toml */Cargo.toml) could not see this one.

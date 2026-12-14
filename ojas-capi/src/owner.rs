@@ -1,8 +1,7 @@
 //! Device opens on a short-lived thread, so a cancelled load does not wait
-//! for the device. The Metal thread calls [`ojas_metal::MetalBackend::new`],
-//! whose own device thread is the only owner of tessl's `GpuRuntime` (which is
-//! not `Send`); this crate never opens a second one. The wgpu thread calls
-//! [`ojas_wgpu::WgpuBackend::open`].
+//! for the device. External backends (such as `ojas-metal` from `tessl` or
+//! `ojas-cuda`) open through their registered [`ExternalDeviceProvider`]. The
+//! wgpu thread calls [`ojas_wgpu::WgpuBackend::open`].
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -10,31 +9,33 @@ use std::time::Duration;
 
 use ojas_core::Budget;
 
-/// Open a [`ojas_metal::MetalBackend`] charging `budget`.
-///
-/// `check` is polled while the device opens, so a cancelled job returns
-/// without waiting for it. A backend that finishes opening after that is
-/// dropped by the abandoned thread, because its reply receiver is gone, and
-/// its device thread exits with it.
+/// Refusal returned when `DEVICE_METAL` is requested without a registered
+/// Metal [`crate::external::ExternalDeviceProvider`].
 #[cfg(target_os = "macos")]
+pub(crate) const METAL_REFUSED: &str =
+    "metal: no Metal device provider registered (register ojas-metal from tessl)";
+
+/// Refusal returned when `DEVICE_METAL` is requested off macOS.
+#[cfg(not(target_os = "macos"))]
+pub(crate) const METAL_REFUSED: &str = "metal: Metal requires macOS";
+
+/// Opened external Metal backend paired with its registered provider.
+pub type OpenedExternalBackend = (
+    std::sync::Arc<dyn ojas_core::Backend + Send + Sync>,
+    std::sync::Arc<dyn crate::external::ExternalDeviceProvider>,
+);
+
+/// Open a Metal backend through a registered [`crate::external::ExternalDeviceProvider`]
+/// for [`crate::load::DEVICE_METAL`], or fail closed when none is registered.
 pub fn open_metal(
     budget: Budget,
-    check: impl FnMut() -> Result<(), String>,
-) -> Result<ojas_metal::MetalBackend, String> {
-    open_on_thread(
-        "metal",
-        move || {
-            ojas_metal::MetalBackend::new(budget).map_err(|err| crate::ojas_error("metal", &err))
-        },
-        check,
-    )
-}
-
-/// Without macOS there is no Metal backend to open.
-#[cfg(not(target_os = "macos"))]
-pub fn open_metal(mut check: impl FnMut() -> Result<(), String>) -> Result<(), String> {
+    mut check: impl FnMut() -> Result<(), String>,
+) -> Result<OpenedExternalBackend, String> {
     check()?;
-    Err("metal: Metal requires macOS".to_string())
+    let provider = crate::external::external_provider(crate::load::DEVICE_METAL)
+        .ok_or_else(|| METAL_REFUSED.to_string())?;
+    let backend = open_external(std::sync::Arc::clone(&provider), budget, check)?;
+    Ok((backend, provider))
 }
 
 /// Open a [`ojas_wgpu::WgpuBackend`] charging `budget`, polling `check` as
@@ -205,18 +206,5 @@ mod tests {
             detail: "0 devices".to_string(),
         };
         assert_eq!(err, crate::device_error("load", &no_device));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn open_reports_the_metal_device_name() {
-        let opened = open_metal(Budget::new(1 << 20), || Ok(()));
-        if let Some(backend) = ojas_test_support::skip::open_or_skip(
-            ojas_test_support::skip::Gpu::Metal,
-            "open_metal",
-            opened,
-        ) {
-            assert!(!backend.device_name().is_empty());
-        }
     }
 }

@@ -14,7 +14,7 @@ use std::sync::{Arc, LazyLock, RwLock};
 use ojas_core::{Backend, Budget};
 use ojas_device::{Device, DeviceError, MemoryArchitecture, MemoryProbe, MemoryReport};
 
-use crate::load::DEVICE_CUDA;
+use crate::load::{DEVICE_CUDA, DEVICE_METAL};
 
 /// Memory readings reported by an [`ExternalDeviceProvider`] for budget
 /// planning (`ResourcePlan::derive`).
@@ -79,7 +79,7 @@ static PROVIDERS: LazyLock<RwLock<HashMap<u32, Arc<dyn ExternalDeviceProvider>>>
 
 /// Device codes that may be satisfied by an external provider.
 fn is_external_device_code(device_code: u32) -> bool {
-    device_code == DEVICE_CUDA
+    matches!(device_code, DEVICE_CUDA | DEVICE_METAL)
 }
 
 /// Register an [`ExternalDeviceProvider`] for a reserved external device code
@@ -130,9 +130,7 @@ pub(crate) fn has_external_provider(device_code: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::load::{
-        DEVICE_CPU, DEVICE_CPU_AUTO, DEVICE_CPU_PARALLEL, DEVICE_CUDA, DEVICE_METAL, DEVICE_WGPU,
-    };
+    use crate::load::{DEVICE_CPU, DEVICE_CPU_AUTO, DEVICE_CPU_PARALLEL, DEVICE_CUDA, DEVICE_WGPU};
 
     struct DummyProvider;
 
@@ -147,7 +145,6 @@ mod tests {
         for code in [
             DEVICE_CPU,
             DEVICE_CPU_PARALLEL,
-            DEVICE_METAL,
             DEVICE_WGPU,
             DEVICE_CPU_AUTO,
             99,

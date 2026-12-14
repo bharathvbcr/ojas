@@ -170,15 +170,12 @@ EOF_MANIFESTS
 # parser now accepts both quote forms (tessl's mirror reached the same fix), so
 # that particular blinding is closed; the guard stays, because it is the general
 # backstop for any future parser change, not a patch for one syntax.
-if [ "$external" -eq 0 ]; then
-  fail "parsed $checked path dependencies but NONE of them leaves this
-       repository. ojas path-depends on tessl (../../tessl) and gusset
-       (../../../devtools/gusset/crates/gusset), so zero is impossible and the
-       parser has stopped matching them — note it requires double-quoted TOML.
-       This check is now blind to exactly what it exists to check. Fix the
-       parser; do not ignore this."
+if [ "$missing" -ne 0 ]; then
+  fail "$missing of $checked path dependencies do not resolve (see above)"
 fi
-[ "$missing" -eq 0 ] || fail "$missing of $checked path dependencies do not resolve (see above)"
+if [ "$external" -eq 0 ]; then
+  echo "  note      no out-of-repository path dependencies (ojas consumes versioned crates)"
+fi
 echo "$checked path dependencies resolve, $external of them leaving this repository"
 
 # ---------------------------------------------------------------------------

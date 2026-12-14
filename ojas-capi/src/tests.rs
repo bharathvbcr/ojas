@@ -2304,53 +2304,6 @@ fn metal_session_samples_on_the_device_and_matches_cpu() {
     }
 }
 
-/// A Metal session whose caller budget is past the device's recommended
-/// working set is planned down to the room the device reports, not run on
-/// the caller's number. Before the plan consulted the device, the session's
-/// budget was the caller's whatever the device could hold.
-#[cfg(target_os = "macos")]
-#[test]
-fn a_metal_budget_past_the_device_working_set_is_planned_down() {
-    let (_g, _dir) = fresh();
-    let _restore = DefaultCeiling;
-    let opened = crate::owner::open_metal(Budget::new(1 << 20), || Ok(()))
-        .map(|backend| backend.memory().unwrap());
-    let Some(probe) = open_or_skip(Gpu::Metal, "open_metal", opened) else {
-        return;
-    };
-    let ws = probe.recommended_working_set;
-    assert!(ws > 0, "{probe:?}");
-    let limit = session::hard_memory_limit().expect("this Mac reports its RAM");
-    let caller = ws + (1 << 30);
-    assert!(
-        caller <= limit,
-        "the working set {ws} leaves no room under the RAM {limit} to ask past it"
-    );
-    set_ceiling(caller).unwrap();
-    let reply = call(
-        crate::OP_LOAD,
-        &Writer::default()
-            .str(tag::PATH, "model.safetensors")
-            .u32(tag::DEVICE, load::DEVICE_METAL)
-            .u64(tag::BUDGET, caller)
-            .finish(),
-    )
-    .unwrap();
-    let (id, planned) = session_reply(&reply);
-    let s = session::require(id).unwrap();
-    let state = s.lock_state().unwrap();
-    let cap = match &state.engine {
-        crate::model::Engine::Metal(m) => m.backend.budget().cap_bytes(),
-        _ => panic!("a Metal load built another engine"),
-    };
-    assert!(
-        cap <= ws,
-        "the session budget {cap} is past the device's working set {ws} (caller {caller})"
-    );
-    // The caller learns the cut from the reply, not by a failure later.
-    assert_eq!(planned, cap, "the LOAD reply names the planned budget");
-}
-
 /// LOAD, NEW and RESUME's reply: `(id, budget)` from `id: u64, tensors: u32,
 /// budget: u64`.
 pub(crate) fn session_reply(reply: &[u8]) -> (u64, u64) {

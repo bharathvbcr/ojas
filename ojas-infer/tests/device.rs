@@ -396,18 +396,3 @@ fn wgpu_device_decoder_matches_cpu() {
     check_top("wgpu", open);
     check_argmax("wgpu", open);
 }
-
-#[cfg(target_os = "macos")]
-#[test]
-fn metal_device_decoder_matches_cpu() {
-    let _guard = serial();
-    let opened = ojas_metal::MetalBackend::new(Budget::new(1 << 30));
-    if open_or_skip(Gpu::Metal, "MetalBackend::new", opened).is_none() {
-        return;
-    }
-    let open = || ojas_metal::MetalBackend::new(Budget::new(1 << 30)).unwrap();
-    check("metal", open);
-    check_greedy("metal", open);
-    check_top("metal", open);
-    check_argmax("metal", open);
-}

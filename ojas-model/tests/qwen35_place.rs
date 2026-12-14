@@ -108,35 +108,3 @@ fn the_cpu_takes_the_direct_route() {
         assert_eq!(route, ojas_core::SourceRoute::Direct, "{dtype:?}");
     }
 }
-
-#[cfg(target_os = "macos")]
-#[test]
-fn on_metal_each_tensor_is_sourced_into_its_buffer_bit_for_bit() {
-    use ojas_core::BackendCore;
-    let Some(m) = ojas_test_support::skip::open_or_skip(
-        ojas_test_support::skip::Gpu::Metal,
-        "Metal device",
-        ojas_metal::MetalBackend::new(Budget::new(4 << 30)),
-    ) else {
-        return;
-    };
-    for (linears, table) in STORAGES {
-        let what = format!("linears {linears:?}, table {table:?}");
-        let (want, tower) = reference(linears, table);
-        let before = m.upload_counts();
-        let got = place_hf(&m, &spec(), &Arc::new(base_file()), PREFIX, linears, table).unwrap();
-        let since = m.upload_counts().since(&before);
-        let n = want.values().len() as u64;
-        assert_eq!(since.sourced, (n, tower), "{what}: every tensor sourced");
-        assert_eq!(
-            since.copied(),
-            (0, 0),
-            "{what}: nothing copied from a host tensor"
-        );
-        assert!(
-            got.values().iter().all(|t| t.device().is_some()),
-            "{what}: every tensor is on the device"
-        );
-        assert_same(&what, &got, &want, |t| m.download(t).unwrap());
-    }
-}

@@ -160,8 +160,6 @@ fn run(a: &Args) -> R<String> {
             ojas_wgpu::WgpuBackend::open(budget).map_err(|e| fail(format!("wgpu: {e}")))?,
             a,
         ),
-        #[cfg(target_os = "macos")]
-        "metal" => row(ojas_metal::MetalBackend::new(budget)?, a),
         other => Err(fail(format!("backend {other} is not built here"))),
     }
 }

@@ -182,3 +182,6 @@ tmp/
 !.claude/
 .claude/*
 !.claude/settings.json
+
+# Local sibling co-development Cargo patches (copy from .cargo/config.local.toml.example)
+.cargo/config.local.toml

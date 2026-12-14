@@ -4,8 +4,6 @@
 //! typed error that names the fault, or accepted with the single-file result;
 //! none may panic, hang or be silently accepted. Nothing here touches the GPU.
 
-#![cfg(target_os = "macos")]
-
 use std::path::{Path, PathBuf};
 
 use ojas_io::{write_safetensors, SafeTensors, StDtype, TensorOut};
@@ -17,7 +15,7 @@ const SHARD_NAMES: [&str; 2] = [
 ];
 
 fn tiny_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tessl/tests/fixtures/qwen35_train")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen35_train")
 }
 
 fn scratch(name: &str) -> PathBuf {

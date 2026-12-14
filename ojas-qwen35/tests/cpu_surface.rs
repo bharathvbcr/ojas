@@ -62,8 +62,7 @@ fn the_step_shell_files_are_gone() {
 #[test]
 fn the_tape_spec_still_builds_from_the_tiny_fixture_config() {
     let cfg = Qwen35TextConfig::from_file(
-        &Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tessl/tests/fixtures/qwen35_train/config.json"),
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen35_train/config.json"),
     )
     .unwrap();
     cfg.tape_spec().validate().unwrap();

@@ -152,7 +152,7 @@ jobs:
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
   macos:
-    name: macos (workspace incl. wgpu; ojas-metal tests build only)
+    name: macos (workspace incl. wgpu)
     runs-on: macos-latest
     timeout-minutes: 90
     steps:
@@ -164,19 +164,6 @@ jobs:
           repository: bharathvbcr/gusset
           ref: ${{ env.GUSSET_REF }}
           path: code/devtools/gusset
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          repository: bharathvbcr/tessl
-          ref: ${{ env.TESSL_REF }}
-          path: code/research/tessl
-      - name: Select the newest Xcode
-        # ojas-metal compiles its kernels with -std=metal4.0 and tessl uses
-        # Metal 4 command queues; both need a Metal 4 toolchain.
-        run: |
-          xcode=$(find /Applications -maxdepth 1 -name "Xcode*.app" | sort -V | tail -1)
-          sudo xcode-select -s "$xcode/Contents/Developer"
-          xcrun --sdk macosx --show-sdk-version
-          xcrun -f metal
       - name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal --component clippy
@@ -184,33 +171,15 @@ jobs:
       - name: clippy
         working-directory: ${{ env.OJAS }}
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: test (release, serialized, without ojas-metal)
-        # The hosted runner's paravirtual GPU has no Metal 4 command queue
-        # (newMTL4CommandQueue returns nil), so every ojas-metal test fails
-        # there. They run on a Mac with a Metal 4 GPU; here they only build.
-        # The Metal tests in other crates (ojas-model, ojas-infer) open the
-        # same runtime. OJAS_ALLOW_NO_GPU=1 makes a backend that fails to open
-        # print one "OJAS-SKIP:" line and return; without it they fail. The log is
-        # teed (2>&1: the token is on stderr) and check_skips.sh holds the count
-        # to the macos-hosted row of scripts/skip_counts.txt, as on Linux; that row
-        # was predicted with OJAS_FORCE_NO_GPU=metal on a Mac with a Metal 4 GPU.
-        #
-        # --no-fail-fast for the reason given on the Linux job: without it the
-        # first failing binary ends the run and the crates after it are never
-        # reported. That matters more here, where OJAS_ALLOW_NO_GPU turns some
-        # backends into SKIPs — a run that stops early leaves you unable to
-        # tell a crate that skipped from one that was never reached.
+      - name: test (release, serialized)
         working-directory: ${{ env.OJAS }}
         shell: bash
         env:
           OJAS_ALLOW_NO_GPU: "1"
         run: |
           set -o pipefail
-          cargo test --workspace --release --exclude ojas-metal --no-fail-fast -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/test.log"
+          cargo test --workspace --release --no-fail-fast -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/test.log"
           ./scripts/check_skips.sh count macos-hosted "$RUNNER_TEMP/test.log"
-      - name: ojas-metal tests (build only)
-        working-directory: ${{ env.OJAS }}
-        run: cargo test -p ojas-metal --release --no-run
 
   go:
     name: go (${{ matrix.os }})

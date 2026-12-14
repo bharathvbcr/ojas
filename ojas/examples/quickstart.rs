@@ -6,7 +6,7 @@
 
 #![deny(unused_imports)]
 
-use ojas::prelude::*;
+use ojas_ml::prelude::*;
 
 fn main() {
     let cpu = CpuBackend::new(Budget::new(1 << 20));
