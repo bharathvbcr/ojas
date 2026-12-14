@@ -30,8 +30,14 @@ use reach::{call, op_names, Reach};
 const COMMIT_ONLY: [&str; 2] = ["adamw_step", "muon_ns5_step"];
 
 /// The ops that never poll once the trainer commit phase is latched (optimizer
-/// steps plus the closing `sync` and `download`).
-const OLD_NEVER_POLLED: [&str; 4] = ["download", "adamw_step", "muon_ns5_step", "sync"];
+/// steps plus the closing `sync`, `lend_host`, and `download`).
+const OLD_NEVER_POLLED: [&str; 5] = [
+    "download",
+    "lend_host",
+    "adamw_step",
+    "muon_ns5_step",
+    "sync",
+];
 
 const CANCEL: &str = "cancelled: Explicit";
 
@@ -89,10 +95,10 @@ fn the_call_table_covers_every_op() {
     // CNN ops (avg_pool2d_forward, avg_pool2d_backward, batch_norm_forward,
     // batch_norm_backward): compute ops named nowhere in this file, polled
     // the same way, so `refused` rises by four. 114 since `lend_host`
-    // (`ojas_core::lend`): polled on purpose, not a commit op. It reads
-    // results (a gradient scan, a loss, a logits row) and never finishes the
-    // trainer, which still ends with `sync` and `download`; so `refused`
-    // rises by one. 115 since `upload_from` (`ojas_core::upload_from`):
+    // (`ojas_core::lend`): in `NEVER_POLL` alongside `download`, since
+    // `Trainer::step` now finishes with `sync` and `ojas_core::lend`
+    // (`read_loss`), falling back to `download` on copying backends. 115 since
+    // `upload_from` (`ojas_core::upload_from`):
     // polled, as `upload` is. It makes a tensor and never finishes the
     // trainer, so `refused` rises by one. 116 since `linear_accumulate`: a
     // compute op named nowhere in this file, so it is polled and `refused`
@@ -104,10 +110,15 @@ fn the_call_table_covers_every_op() {
     // `sqrt`, `exp`, `log`, `dropout`, `mse_loss`, `l1_loss`,
     // `huber_loss`, forward and backward; #55 and #67 both add these twenty,
     // one set of trait methods): compute ops named nowhere in this file, so
-    // they are polled and `refused` rises by 25 in all.
+    // they are polled and `refused` rises by 25 in all. 167 since the 26
+    // native math, reduction, matmul, and loss ops (`broadcast_sub`,
+    // `broadcast_div`, `abs`, `neg`, `clamp`, `reduce_max`, `reduce_min`,
+    // `log_softmax`, `matmul`, `bce_loss`, `bce_with_logits`, `kl_div`,
+    // `nll_loss`, forward and backward): compute ops named nowhere in this
+    // file, so they are polled and `refused` rises by 26.
     assert_eq!(
         ops.len(),
-        141,
+        167,
         "op count changed: pin the new op's admission"
     );
 }
@@ -204,10 +215,10 @@ fn a_tripped_gate_refuses_polling_ops_without_repolling_and_keeps_commit_ops_ope
         assert_eq!(was_refused, !uninterruptible, "{name}: {r}");
         refused += usize::from(was_refused);
     }
-    // 141 ops: outside commit phase `download` polls before `adamw_step`
-    // latches commit phase, while `sync` runs after `adamw_step` so it stays
-    // uninterruptible -> 141 - 3 = 138 refused in this sweep order.
-    assert_eq!(refused, 138);
+    // 167 ops: outside commit phase `download` and `lend_host` poll before
+    // `adamw_step` latches commit phase, while `sync` runs after `adamw_step`
+    // so it stays uninterruptible -> 167 - 3 = 164 refused in this sweep order.
+    assert_eq!(refused, 164);
     assert_eq!(
         polls.load(Ordering::SeqCst),
         1,

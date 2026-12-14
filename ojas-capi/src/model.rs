@@ -13,6 +13,7 @@ use ojas_device::{
     Device, MemoryArchitecture, MemoryProbe, MemoryReport, ResourcePlan, ResourcePolicy,
     SystemProfile,
 };
+use ojas_infer::{DeviceDecoder, SamplingConfig, SplitMix64};
 use ojas_model::{ModelSpec, TrainState, Trainer};
 
 use crate::external::{ExternalDeviceProvider, ExternalMemory};
@@ -178,8 +179,50 @@ impl Engine {
     }
 }
 
+pub enum DecoderEngine {
+    Cpu(DeviceDecoder<Gated<CpuBackend>>),
+    #[cfg(target_os = "macos")]
+    Metal(DeviceDecoder<Gated<ojas_metal::MetalBackend>>),
+    Wgpu(DeviceDecoder<Gated<Arc<ojas_wgpu::WgpuBackend>>>),
+    External(DeviceDecoder<Gated<Arc<dyn Backend + Send + Sync>>>),
+}
+
+/// Run `$body` with `$d` bound to the decoder's `DeviceDecoder<_>`, whatever
+/// its backend type.
+macro_rules! on_decoder {
+    ($decoder:expr, $d:ident => $body:expr) => {
+        match $decoder {
+            $crate::model::DecoderEngine::Cpu($d) => $body,
+            #[cfg(target_os = "macos")]
+            $crate::model::DecoderEngine::Metal($d) => $body,
+            $crate::model::DecoderEngine::Wgpu($d) => $body,
+            $crate::model::DecoderEngine::External($d) => $body,
+        }
+    };
+}
+pub(crate) use on_decoder;
+
+/// Persistent decoder state retained on [`ModelState`] across step-based
+/// streaming calls.
+pub struct DecoderState {
+    pub decoder: DecoderEngine,
+    pub sampling: SamplingConfig,
+    pub rng: SplitMix64,
+    pub stop_tokens: Vec<u32>,
+    /// The token emitted by the last step, not yet forwarded into the KV
+    /// cache. Forwarded automatically when the next step omits explicit tokens.
+    pub last_token: Option<u32>,
+}
+
 pub struct ModelState {
     pub engine: Engine,
+    /// Persistent decoder handle, declared before `lease` so its KV-cache and
+    /// RoPE charges are released back to the session budget before the lease
+    /// drops.
+    pub decoder: Option<DecoderState>,
+    /// Set when a training step invalidates an open decoder so subsequent
+    /// decoder operations report the cause clearly.
+    pub decoder_invalidated: bool,
     pub tokenizer: Option<Bpe>,
     pub slot: Arc<CancelSlot>,
     /// Declared last so it drops after the engine has released its charge:
@@ -374,15 +417,15 @@ fn open_on(
         DeviceKind::Metal => crate::owner::open_metal(budget, check).map(Opened::Metal),
         #[cfg(not(target_os = "macos"))]
         DeviceKind::Metal => {
-            crate::owner::open_metal(check).and(Err("metal: Metal requires macOS".to_string()))
+            crate::owner::open_metal(check).and_then(|()| Err(crate::metal_requires_macos()))
         }
         DeviceKind::Wgpu => {
             crate::owner::open_wgpu(budget, check).map(|w| Opened::Wgpu(Arc::new(w)))
         }
         DeviceKind::External(code) => {
             check()?;
-            let provider = crate::external::external_provider(code)
-                .ok_or_else(|| crate::load::CUDA_REFUSED.to_string())?;
+            let provider =
+                crate::external::external_provider(code).ok_or_else(crate::cuda_refused)?;
             let backend = crate::owner::open_external(Arc::clone(&provider), budget, check)?;
             Ok(Opened::External { backend, provider })
         }
@@ -463,6 +506,8 @@ pub fn state_on(
     drop(armed);
     Ok(ModelState {
         engine,
+        decoder: None,
+        decoder_invalidated: false,
         tokenizer: None,
         slot,
         lease,

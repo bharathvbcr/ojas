@@ -10,13 +10,13 @@
 //! (phases 2-4) before it touches a parameter; an error there leaves
 //! parameters, moments, step and cursor unchanged. Its optimizer phase
 //! (`muon_ns5_step`, `adamw_step`) and its finish (`sync`, then one
-//! `download`) mark the trainer poisoned on any error.
+//! `lend_host` or `download` fallback) mark the trainer poisoned on any error.
 //!
 //! - [`COMMIT_OPS`] (`adamw_step`, `muon_ns5_step`) never poll and latch
 //!   `in_commit_phase = true` for the remainder of the armed call.
-//! - [`COMMIT_FINISH_OPS`] (`sync`, `download`) poll and abort when
-//!   `!in_commit_phase` (e.g., during sampling, uploads, or gradient phases),
-//!   and stay uninterruptible once `in_commit_phase` is latched.
+//! - [`COMMIT_FINISH_OPS`] (`sync`, `download`, `lend_host`) poll and abort
+//!   when `!in_commit_phase` (e.g., during sampling, uploads, or gradient
+//!   phases), and stay uninterruptible once `in_commit_phase` is latched.
 //! - Every other op polls.
 //!
 //! The check is armed for one C-ABI call by [`CancelSlot::arm`] and disarmed
@@ -316,12 +316,13 @@ impl<B: Backend> Gated<B> {
 }
 
 /// The optimizer commit ops that never poll and latch `in_commit_phase = true`
-/// so the trainer's closing `sync` and `download` stay uninterruptible.
+/// so the trainer's closing `sync`, `lend_host`, and `download` stay
+/// uninterruptible.
 const COMMIT_OPS: [&str; 2] = ["adamw_step", "muon_ns5_step"];
 
 /// Ops that poll outside the commit phase (sampling, uploads, gradient
 /// computation) and stay uninterruptible once a commit op has started.
-const COMMIT_FINISH_OPS: [&str; 2] = ["sync", "download"];
+const COMMIT_FINISH_OPS: [&str; 3] = ["sync", "download", "lend_host"];
 
 impl<B: Backend> Gated<B> {
     /// Admission for one `op` method: a test fault, then the phase-aware
@@ -394,11 +395,18 @@ mod tests {
         assert!(matches!(err, OjasError::Backend { .. }), "{err}");
         assert_eq!(armed.tripped().as_deref(), Some("cancelled: Explicit"));
         assert_eq!(armed.report("op", &err), "cancelled: Explicit");
-        // Outside the commit phase, sync and download poll and abort.
+        struct NoopFold;
+        impl ojas_core::HostFold for NoopFold {
+            fn fold(&mut self, _: usize, _: ojas_core::HostSlice<'_>) -> Result<(), OjasError> {
+                Ok(())
+            }
+        }
+        // Outside the commit phase, sync, download, and lend_host poll and abort.
         assert!(g.sync().is_err());
         assert!(g.download(&x).is_err());
+        assert!(ojas_core::lend(&g, &[&x], NoopFold).is_err());
         // Entering an optimizer commit op latches the commit phase: the
-        // optimizer op and the closing sync/download run uninterruptibly.
+        // optimizer op and the closing sync/download/lend_host run uninterruptibly.
         let mut p = Tensor::from_f32(&[0.5], &[1], &budget).unwrap();
         let grad = Tensor::from_f32(&[0.1], &[1], &budget).unwrap();
         let mut m = Tensor::from_f32(&[0.0], &[1], &budget).unwrap();
@@ -414,6 +422,7 @@ mod tests {
         .unwrap();
         g.sync().unwrap();
         g.download(&x).unwrap();
+        ojas_core::lend(&g, &[&x], NoopFold).unwrap();
         drop(armed);
         // Disarmed: the next call's ops run and nothing is remembered.
         g.linear_forward(&x, &x).unwrap();
@@ -587,8 +596,8 @@ mod tests {
     };
 
     /// The phase-aware commit contract: outside the commit phase only
-    /// `COMMIT_OPS` skip polling (`sync` and `download` abort); once a commit
-    /// op runs, `COMMIT_FINISH_OPS` also stay uninterruptible.
+    /// `COMMIT_OPS` skip polling (`sync`, `download`, and `lend_host` abort);
+    /// once a commit op runs, `COMMIT_FINISH_OPS` also stay uninterruptible.
     #[test]
     fn only_the_commit_ops_skip_the_cancel_poll() {
         let slot = Arc::new(CancelSlot::default());

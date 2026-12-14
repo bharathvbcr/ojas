@@ -176,7 +176,7 @@ fn probe_device(
             #[cfg(not(target_os = "macos"))]
             {
                 let _ = budget;
-                crate::owner::open_metal(check).and(Err("metal: Metal requires macOS".to_string()))
+                crate::owner::open_metal(check).and_then(|()| Err(crate::metal_requires_macos()))
             }
         }
         FLAG_DEVICE_WGPU => {
@@ -476,7 +476,13 @@ mod tests {
     fn the_wgpu_flag_records_an_unknown_room() {
         // Only an adapter that did not open may skip; any other error is a failure.
         let profiled = match device_profile(1 << 30, FLAG_DEVICE_WGPU) {
-            Err(err) if !err.starts_with("wgpu:") => panic!("{err}"),
+            Err(err)
+                if !err.starts_with(
+                    "ojas:REFUSAL[class=device_unavailable,device=wgpu,reason=no_device]: wgpu:",
+                ) =>
+            {
+                panic!("{err}")
+            }
             other => other,
         };
         let Some(got) = open_or_skip(Gpu::Wgpu, "device_profile", profiled) else {
