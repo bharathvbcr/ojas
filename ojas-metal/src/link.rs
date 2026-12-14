@@ -222,13 +222,18 @@ impl Waits {
 /// addition to its route.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UploadCounts {
+    /// Inline (`inline`).
     pub inline: (u64, u64),
+    /// Mapped write (`mapped_write`).
     pub mapped_write: (u64, u64),
+    /// Fresh ids (`fresh_ids`).
     pub fresh_ids: (u64, u64),
+    /// Adopted (`adopted`).
     pub adopted: (u64, u64),
     /// Written once by a source (`ojas_core::upload_from`) into the new
     /// buffer: nothing copied from a host tensor.
     pub sourced: (u64, u64),
+    /// Id snapshots (`id_snapshots`).
     pub id_snapshots: (u64, u64),
 }
 
@@ -266,20 +271,32 @@ impl UploadCounts {
 /// wait and is not counted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WaitCounts {
+    /// Upload (`upload`).
     pub upload: u64,
+    /// Read (`read`).
     pub read: u64,
+    /// Sync (`sync`).
     pub sync: u64,
+    /// Clip norm (`clip_norm`).
     pub clip_norm: u64,
+    /// Mem cap (`mem_cap`).
     pub mem_cap: u64,
+    /// Working set (`working_set`).
     pub working_set: u64,
+    /// Slab full (`slab_full`).
     pub slab_full: u64,
+    /// Fault ring (`fault_ring`).
     pub fault_ring: u64,
+    /// Recycle (`recycle`).
     pub recycle: u64,
+    /// Freed (`freed`).
     pub freed: u64,
+    /// Lend (`lend`).
     pub lend: u64,
 }
 
 impl WaitCounts {
+    /// Executes or returns total.
     pub fn total(&self) -> u64 {
         self.upload
             + self.read
@@ -536,8 +553,10 @@ pub(crate) struct GdnArgs {
 ///   is supported under this mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AttentionPrecision {
+    /// `f32` inputs and `f32` accumulation on the matrix units (default).
     #[default]
     F32,
+    /// Native `bfloat` inputs on the matrix units with `f32` register accumulation.
     Bf16Native,
 }
 
@@ -699,8 +718,11 @@ pub(crate) struct AxisTable {
 /// a backend opens, unless `OJAS_METAL_CONV2D_TENSOROPS` is `f32` or `f16`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Conv2dTensorOps {
+    /// `Off` variant (off).
     Off,
+    /// `F32` variant (f32).
     F32,
+    /// `F16` variant (f16).
     F16,
 }
 
@@ -1266,6 +1288,17 @@ pub(crate) enum Cmd {
         geom: GroupNormGeom,
         eps: f32,
     },
+    /// `group_norm_backward` in multi-pass reduction (`ojas_gn_sum`,
+    /// `ojas_gn_sq`, `ojas_gn_bwd_stats`, `ojas_gn_bwd_dx`, `ojas_gn_bwd_param`).
+    GroupNormBwd {
+        x: Arg,
+        w: Arg,
+        b: Arg,
+        gy: Arg,
+        geom: GroupNormGeom,
+        batch: u32,
+        eps: f32,
+    },
     /// `concat` of `xs` along an axis: one `ojas_concat_part` per input into
     /// the output, whose rows are `axis_lens.sum() * inner` long. Every
     /// input is `outer` rows of `axis_lens[i] * inner`.
@@ -1518,6 +1551,78 @@ pub(crate) enum Cmd {
         x: Arg,
         y: Arg,
         gy: Arg,
+    },
+    Sub {
+        a: Arg,
+        b: Arg,
+    },
+    SubBwd {
+        a: Arg,
+        b: Arg,
+        gy: Arg,
+    },
+    Div {
+        a: Arg,
+        b: Arg,
+    },
+    DivBwd {
+        a: Arg,
+        b: Arg,
+        gy: Arg,
+    },
+    Pow {
+        x: Arg,
+        exponent: f32,
+    },
+    PowBwd {
+        x: Arg,
+        gy: Arg,
+        exponent: f32,
+    },
+    Sqrt {
+        x: Arg,
+    },
+    SqrtBwd {
+        y: Arg,
+        gy: Arg,
+    },
+    Exp {
+        x: Arg,
+    },
+    ExpBwd {
+        y: Arg,
+        gy: Arg,
+    },
+    Log {
+        x: Arg,
+    },
+    LogBwd {
+        x: Arg,
+        gy: Arg,
+    },
+    Dropout {
+        x: Arg,
+        base: u64,
+        p: f32,
+        scale: f32,
+    },
+    DropoutBwd {
+        mask: Arg,
+        gy: Arg,
+    },
+    RegLoss {
+        op: &'static str,
+        pred: Arg,
+        target: Arg,
+        kind: u32,
+        delta: f32,
+    },
+    RegLossBwd {
+        op: &'static str,
+        pred: Arg,
+        target: Arg,
+        kind: u32,
+        delta: f32,
     },
     Ce {
         logits: Arg,

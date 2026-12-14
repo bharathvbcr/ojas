@@ -13,15 +13,22 @@ use crate::{prescaled_unit_normalize_f64, CpuMath};
 /// Configuration for baseline full-pass Lloyd's `k`-means.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LloydConfig {
+    /// K (`k`).
     pub k: usize,
+    /// Max iters (`max_iters`).
     pub max_iters: usize,
+    /// Tol (`tol`).
     pub tol: f32,
     /// Cosine clustering; input rows must already be unit-norm (not checked). See
     /// [`crate::EmeansConfig::spherical`] for what a non-unit or zero-norm row does.
     pub spherical: bool,
+    /// Seed (`seed`).
     pub seed: u64,
+    /// Threads (`threads`).
     pub threads: Option<usize>,
+    /// Math (`math`).
     pub math: CpuMath,
+    /// Assignment chunk size (`assignment_chunk_size`).
     pub assignment_chunk_size: usize,
 }
 
@@ -57,9 +64,13 @@ impl Default for LloydConfig {
 /// iteration `i`.
 #[derive(Debug, Clone)]
 pub struct LloydFit {
+    /// Centroids (`centroids`).
     pub centroids: Tensor,
+    /// Labels (`labels`).
     pub labels: Vec<u32>,
+    /// Cluster counts (`cluster_counts`).
     pub cluster_counts: Vec<u64>,
+    /// Iter objectives (`iter_objectives`).
     pub iter_objectives: Vec<f64>,
 }
 

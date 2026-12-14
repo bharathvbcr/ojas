@@ -636,13 +636,25 @@ fn gdn_chunked_wy_charges_its_documented_scratch_only() {
         initial_state: Some(&s0),
     };
     let max_len = GDN_CHECKPOINT_TOKENS;
-    // Fast GEMM packing scratch for (m=64, k=64, n=64): the larger of the
-    // whole-operand packing at ojas-cpu's 6x16 tile,
-    // ceil(64/6)*6*64 + ceil(64/16)*16*64 = 4224 + 4096 = 8320, and the one
-    // worker's thread-local buffer at the detected SIMD backend's tile
-    // (8320 at AVX2's 6x16, 8704 at NEON's 8x12 or AVX-512's 12x32).
-    let gemm_scratch: u64 =
-        (66 * 64 + 64 * 64).max(ojas_simd::sgemm_tile_scratch(64, 64, 64) as u64);
+    // Fast GEMM scratch for (m=64, k=64, n=64), as `gemm::scratch` charges
+    // it. 64^3 = 2^18 multiply-adds is under two `TASK_MACS`, so the plan is
+    // one tile on one thread. The packed kernel packs both operands whole at
+    // ojas-cpu's own 6x16 tile, ceil(64/6)*6*64 + ceil(64/16)*16*64 = 4224 +
+    // 4096 = 8320. Only a Fast whole call (at or above
+    // `FAST_WHOLE_CALL_MACS`: 2^13 on macOS or with `cblas`, 2^21 otherwise)
+    // also holds the one worker's thread-local buffer at the detected SIMD
+    // backend's tile (8320 at AVX2's 6x16, 8704 at NEON's 8x12 or AVX-512's
+    // 12x32), and is charged the larger of the two. So this is 8704 on an
+    // Apple-silicon Mac but 8320 on every Linux build without `cblas`,
+    // whatever the CPU: taking the tile buffer there too expected 8704 on an
+    // AVX-512 x86_64 or an aarch64 Linux host and refused nothing one f32
+    // under it.
+    let packed = (66 * 64 + 64 * 64) as u64;
+    let gemm_scratch: u64 = if 64 * 64 * 64 >= ojas_cpu::FAST_WHOLE_CALL_MACS {
+        packed.max(ojas_simd::sgemm_tile_scratch(64, 64, 64) as u64)
+    } else {
+        packed
+    };
     let fwd_outputs = ((t * dv) + (dk * dv) + (nc * dk * dv)) as u64 * F32;
     let fwd_shared = (t * 2 * dk) as u64;
     let fwd_task = (dk * dv + 2 * max_len * dk + 5 * max_len * dv + 4 * max_len * max_len) as u64
