@@ -104,6 +104,9 @@ jobs:
       - name: clippy
         working-directory: ${{ env.OJAS }}
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: clippy (cblas feature)
+        working-directory: ${{ env.OJAS }}
+        run: cargo clippy -p ojas-simd -p ojas-cpu --features cblas --all-targets -- -D warnings
       - name: doctests
         working-directory: ${{ env.OJAS }}
         run: cargo test --workspace --doc --no-fail-fast
