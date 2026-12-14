@@ -271,6 +271,16 @@ jobs:
       - name: capabilities.json matches Cargo metadata and Rust source
         working-directory: ${{ env.OJAS }}
         run: cargo run -p xtask -- doc-parity --check
+      - name: rustdoc (deny warnings and missing_docs)
+        working-directory: ${{ env.OJAS }}
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps
+      - name: doc snippets and ojas-nn doctests
+        working-directory: ${{ env.OJAS }}
+        run: |
+          cargo test -p ojas-nn --doc
+          cargo test -p ojas-model --test doc_snippets
       - name: site is generated from the markdown
         if: runner.os == 'Linux'
         working-directory: ${{ env.OJAS }}

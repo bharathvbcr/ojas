@@ -74,6 +74,7 @@ struct AddedToken {
 }
 
 #[derive(Clone, Debug)]
+/// Struct `Bpe`.
 pub struct Bpe {
     tokens: Vec<Option<String>>,
     encoder: BTreeMap<String, u32>,
@@ -142,12 +143,14 @@ struct MergeScratch {
     heap: BinaryHeap<Reverse<(u32, u32)>>,
 }
 
+/// Struct `BpeBuilder`.
 pub struct BpeBuilder {
     tokens: BTreeMap<u32, String>,
     merges: Vec<(u32, u32, u32, u32)>,
 }
 
 impl BpeBuilder {
+    /// Creates a new instance.
     pub fn new() -> Self {
         Self {
             tokens: BTreeMap::new(),
@@ -155,6 +158,7 @@ impl BpeBuilder {
         }
     }
 
+    /// Executes or returns token.
     pub fn token(mut self, id: u32, piece: &str) -> Result<Self, DataError> {
         if piece.is_empty() {
             return Err(DataError::new("empty BPE piece"));
@@ -178,6 +182,7 @@ impl BpeBuilder {
         Ok(self)
     }
 
+    /// Executes or returns build.
     pub fn build(self) -> Result<Bpe, DataError> {
         if self.tokens.is_empty() {
             return Err(DataError::new("BPE vocabulary is empty"));
@@ -1034,6 +1039,7 @@ fn o200k_next_piece_end(text: &str, i: usize) -> Option<usize> {
 /// Files above this size are refused before the bytes are read into a `String`.
 pub const HF_TEXT_CAP: u64 = 32 * 1024 * 1024;
 
+/// Executes or returns load hf gpt2.
 pub fn load_hf_gpt2(vocab_json: &Path, merges_txt: &Path) -> Result<Bpe, DataError> {
     let vocab = read_capped(vocab_json)?;
     let merges = read_capped(merges_txt)?;
@@ -1230,7 +1236,7 @@ const O200K_SPLIT_REGEX: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{
 ///
 /// Unsupported normalizers, pre-tokenizers, `Split` regex patterns, or model
 /// types fail closed with a diagnostic error naming the unsupported component.
-/// Enforces [`HF_TEXT_CAP`] and [`TOKENIZER_JSON_LIMITS`].
+/// Enforces [`HF_TEXT_CAP`] and `TOKENIZER_JSON_LIMITS`.
 pub fn load_hf_tokenizer_json(tokenizer_json: &Path) -> Result<Bpe, DataError> {
     let shown = tokenizer_json.display();
     let fail = |why: &str| DataError::new(format!("{shown}: {why}"));

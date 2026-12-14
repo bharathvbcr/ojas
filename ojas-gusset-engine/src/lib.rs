@@ -2,6 +2,7 @@
 //!
 //! `ojas-capi` is an rlib. This crate is the only `staticlib`, and its
 //! archive is `libgusset.a` because cgo passes `-lgusset`.
+#![deny(missing_docs)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -208,6 +209,7 @@ pub extern "C" fn ojas_engine_reset() {
 }
 
 #[no_mangle]
+/// Executes or returns ojas last error len.
 pub extern "C" fn ojas_last_error_len() -> usize {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         ojas_capi::last_error().len()
