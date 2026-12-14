@@ -20,8 +20,9 @@ struct ParamInner {
     name: String,
     tensor: Tensor,
     requires_grad: bool,
-    /// Tape `Var`s bound to this parameter during the current forward pass.
-    /// Drained by `extract_grads_and_clear` before `Tape::clear()`.
+    /// Tape `Var`s bound to this parameter during the active forward pass.
+    /// Stale handles from previous tape generations are pruned on record and
+    /// skipped during gradient extraction.
     bound_vars: Vec<Var>,
 }
 
@@ -131,8 +132,16 @@ impl Parameter {
     }
 
     /// Record a tape `Var` bound during forward execution.
+    ///
+    /// Any previously recorded `Var` handles from a different tape or an older
+    /// tape generation are pruned before pushing, bounding memory usage to the
+    /// active generation even when no optimizer drains this parameter.
     pub(crate) fn record_var(&self, var: Var) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (var.tape_id(), var.generation());
+        guard
+            .bound_vars
+            .retain(|v| (v.tape_id(), v.generation()) == key);
         guard.bound_vars.push(var);
     }
 
@@ -140,6 +149,26 @@ impl Parameter {
     pub(crate) fn drain_vars(&self) -> Vec<Var> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut guard.bound_vars)
+    }
+
+    /// Clear all recorded tape `Var` bindings on this parameter.
+    pub fn clear_bound_vars(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.bound_vars.clear();
+    }
+
+    /// Number of tape `Var` handles currently recorded on this parameter.
+    pub fn bound_var_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .bound_vars
+            .len()
+    }
+
+    /// Identity token for duplicate-parameter checks across groups/optimizers.
+    pub(crate) fn ptr_id(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
     }
 }
 
@@ -222,6 +251,13 @@ impl ParamStore {
     /// Whether the store has no parameters.
     pub fn is_empty(&self) -> bool {
         self.params.is_empty()
+    }
+
+    /// Clear recorded tape `Var` bindings on every registered parameter and buffer.
+    pub fn clear_bound_vars(&self) {
+        for p in &self.params {
+            p.clear_bound_vars();
+        }
     }
 
     /// Upload every parameter and buffer in this store onto `backend`.

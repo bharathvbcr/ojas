@@ -9,7 +9,7 @@ use std::path::Path;
 use ojas_autograd::{Tape, Var};
 use ojas_core::{Backend, OjasError, Tensor};
 
-use crate::optim::{extract_grads_and_clear, Optimizer};
+use crate::optim::{extract_grads, Optimizer};
 use crate::param::ParamStore;
 
 /// Learning-rate schedule evaluated at each optimizer step (0-indexed).
@@ -178,16 +178,39 @@ impl<B: Backend, O: Optimizer<B>> Trainer<B, O> {
         let mut loss_sum = 0.0f64;
 
         for batch in batches {
-            let loss_var = loss_fn(&mut self.tape, batch)?;
-            let loss_host = self.tape.backend().download(self.tape.value(loss_var)?)?;
-            let loss_vals = loss_host.to_f32_vec()?;
-            if loss_vals.len() != 1 || !loss_vals[0].is_finite() {
-                self.tape.clear();
-                return Err(OjasError::NonFinite { op: OP });
-            }
-            loss_sum += f64::from(loss_vals[0]);
-            self.tape.backward_seeded(loss_var, seed)?;
-            let micro_grads = extract_grads_and_clear(&mut self.tape, self.optimizer.params())?;
+            let micro_res: Result<(f64, Vec<Option<Tensor>>), OjasError> = (|| {
+                let loss_var = loss_fn(&mut self.tape, batch)?;
+                let loss_tensor = self.tape.value(loss_var)?;
+                let loss_shape = loss_tensor.shape().to_vec();
+                let loss_host = self.tape.backend().download(loss_tensor)?;
+                let loss_vals = loss_host.to_f32_vec()?;
+                if loss_vals.len() != 1 {
+                    return Err(OjasError::Shape {
+                        op: OP,
+                        detail: format!(
+                            "expected scalar loss (1 element), got shape {loss_shape:?} ({} elements)",
+                            loss_vals.len()
+                        ),
+                    });
+                }
+                if !loss_vals[0].is_finite() {
+                    return Err(OjasError::NonFinite { op: OP });
+                }
+                self.tape.backward_seeded(loss_var, seed)?;
+                let micro_grads = extract_grads(&mut self.tape, self.optimizer.params())?;
+                Ok((f64::from(loss_vals[0]), micro_grads))
+            })();
+            self.tape.clear();
+            let (loss_val, micro_grads) = match micro_res {
+                Ok(v) => v,
+                Err(e) => {
+                    for p in self.optimizer.params() {
+                        p.clear_bound_vars();
+                    }
+                    return Err(e);
+                }
+            };
+            loss_sum += loss_val;
             for (slot, g_opt) in accum_grads.iter_mut().zip(micro_grads) {
                 if let Some(g) = g_opt {
                     match slot.as_mut() {

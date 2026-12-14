@@ -33,6 +33,16 @@ impl Var {
     pub fn index(self) -> usize {
         self.index
     }
+
+    /// Unique identifier of the [`Tape`] that created this variable.
+    pub fn tape_id(self) -> u64 {
+        self.tape_id
+    }
+
+    /// Tape generation when this variable was recorded.
+    pub fn generation(self) -> u64 {
+        self.generation
+    }
 }
 
 /// Outcome of querying a variable's gradient on a [`Tape`].
@@ -891,6 +901,16 @@ impl<B: Backend> Tape<B> {
 
     pub fn backend(&self) -> &B {
         &self.backend
+    }
+
+    /// Unique identifier of this tape.
+    pub fn id(&self) -> u64 {
+        self.tape_id
+    }
+
+    /// Current generation counter, incremented on each [`Tape::clear`].
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// How many times this tape has dequantised a packed weight (one
