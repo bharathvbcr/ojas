@@ -90,7 +90,7 @@
 //! and the Metal HAL may contract multiply-adds (AdamW's first moment: every element equals CPU Fast or the contracted form exactly; max gap to CPU Fast 948 ulp, measured once on one adapter (this Mac's), `tests/parity.rs`). Results match the CPU at a
 //! tolerance and are bit-identical across runs on one device.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ojas_core::{
     accumulate_grad_dims, adamw_step_dims, argmax_rows_dims, cached_attention_dims,
@@ -129,8 +129,9 @@ use ojas_kernels::{
 };
 
 use crate::context::{
-    Binding, Job, Kernel, Slot, View, WgpuBuffer, WgpuContext, FAULT_OPS, HOLD_SLOT_BYTES,
+    Binding, Job, Kernel, Pipe, Slot, View, WgpuBuffer, WgpuContext, FAULT_OPS, HOLD_SLOT_BYTES,
 };
+use crate::ir_lower::{lower_to_wgsl, pack_ir_meta, WgpuIrMode, IR_WG_SIZE, WGPU_IR_CAPS};
 
 /// Largest `k` the `topk_rows` kernel takes. It walks the whole row once per
 /// leader, so its cost grows as `k * cols`; sampling's top-k sits far below
@@ -140,7 +141,7 @@ pub const WGPU_TOPK_MAX_K: usize = 1024;
 /// One fault bit per op, by index. The fault words hold a 128-bit mask
 /// ([`FAULT_OPS`]); `OP_NAMES` may grow to that many, and the build refuses
 /// more.
-const OP_NAMES: [&str; 102] = [
+const OP_NAMES: [&str; 123] = [
     "embedding_forward",
     "embedding_backward",
     "linear_forward",
@@ -243,6 +244,27 @@ const OP_NAMES: [&str; 102] = [
     "interpolate_bilinear_backward",
     "rope_interleaved_forward",
     "rope_interleaved_backward",
+    "execute_ir",
+    "sub_forward",
+    "sub_backward",
+    "div_forward",
+    "div_backward",
+    "pow_forward",
+    "pow_backward",
+    "sqrt_forward",
+    "sqrt_backward",
+    "exp_forward",
+    "exp_backward",
+    "log_forward",
+    "log_backward",
+    "dropout_forward",
+    "dropout_backward",
+    "mse_loss_forward",
+    "mse_loss_backward",
+    "l1_loss_forward",
+    "l1_loss_backward",
+    "huber_loss_forward",
+    "huber_loss_backward",
 ];
 
 const _: () = assert!(
@@ -365,6 +387,27 @@ const BILINEAR_F: Op = Op(98);
 const BILINEAR_B: Op = Op(99);
 const ROPE_INT_F: Op = Op(100);
 const ROPE_INT_B: Op = Op(101);
+const EXECUTE_IR: Op = Op(102);
+const SUB_F: Op = Op(103);
+const SUB_B: Op = Op(104);
+const DIV_F: Op = Op(105);
+const DIV_B: Op = Op(106);
+const POW_F: Op = Op(107);
+const POW_B: Op = Op(108);
+const SQRT_F: Op = Op(109);
+const SQRT_B: Op = Op(110);
+const EXP_F: Op = Op(111);
+const EXP_B: Op = Op(112);
+const LOG_F: Op = Op(113);
+const LOG_B: Op = Op(114);
+const DROPOUT_F: Op = Op(115);
+const DROPOUT_B: Op = Op(116);
+const MSE_F: Op = Op(117);
+const MSE_B: Op = Op(118);
+const L1_F: Op = Op(119);
+const L1_B: Op = Op(120);
+const HUBER_F: Op = Op(121);
+const HUBER_B: Op = Op(122);
 
 const fn k(module: WgslModule, entry: &'static str, slots: &'static [Slot]) -> Kernel {
     Kernel {
@@ -815,10 +858,19 @@ struct RmsBwd<'t> {
     gwb: wgpu::Buffer,
 }
 
+/// Cached lowered IR pipeline entry.
+struct CachedIrPipe {
+    pipe: Arc<Pipe>,
+    entry: &'static str,
+    slots: Vec<Slot>,
+    mode: WgpuIrMode,
+}
+
 /// Device-resident GPU backend. See the module docs for the upload policy.
 pub struct WgpuBackend {
     ctx: WgpuContext,
     budget: Budget,
+    ir_cache: Arc<Mutex<ojas_core::IrPipelineCache<Arc<CachedIrPipe>>>>,
 }
 
 /// Where a GEMM's operands sit in their buffers, and whether C accumulates.
@@ -842,7 +894,35 @@ impl WgpuBackend {
 
     /// Run on an existing context (for example one opened with capped limits).
     pub fn with_context(ctx: WgpuContext, budget: Budget) -> Self {
-        Self { ctx, budget }
+        Self {
+            ctx,
+            budget,
+            ir_cache: Arc::new(Mutex::new(ojas_core::IrPipelineCache::with_defaults())),
+        }
+    }
+
+    /// Replace the IR shader pipeline cache bounds (entry cap, byte cap,
+    /// compile deadline) under Gusset bounded-resource limits.
+    pub fn with_ir_cache_bounds(
+        mut self,
+        max_entries: usize,
+        max_bytes: u64,
+        compile_deadline: Option<std::time::Duration>,
+    ) -> Result<Self, OjasError> {
+        self.ir_cache = Arc::new(Mutex::new(ojas_core::IrPipelineCache::new(
+            max_entries,
+            max_bytes,
+            compile_deadline,
+        )?));
+        Ok(self)
+    }
+
+    /// Snapshot of the bounded IR pipeline cache statistics.
+    pub fn ir_cache_stats(&self) -> ojas_core::IrCacheStats {
+        match self.ir_cache.lock() {
+            Ok(g) => g.stats(),
+            Err(p) => p.into_inner().stats(),
+        }
     }
 
     pub fn context(&self) -> &WgpuContext {
@@ -923,6 +1003,176 @@ impl WgpuBackend {
         }
         let elems = t.num_elements()?;
         Ok(In { t, buf, elems })
+    }
+
+    /// Placement check for strided / broadcasted IR operands on this context.
+    /// Does not require contiguity because `ir_meta` carries strides and offsets.
+    fn placed_strided<'t>(&self, op: Op, t: &'t Tensor) -> Result<&'t WgpuBuffer, OjasError> {
+        let placement = |found| OjasError::Placement {
+            op: op.name(),
+            expected: Some(BackendId::Wgpu),
+            found,
+        };
+        let dev = t.device_buffer().ok_or_else(|| placement(None))?;
+        let buf = dev
+            .as_any()
+            .downcast_ref::<WgpuBuffer>()
+            .ok_or_else(|| placement(Some(dev.backend())))?;
+        if !self.ctx.same(buf.context()) {
+            return Err(placement(Some(BackendId::Wgpu)));
+        }
+        Ok(buf)
+    }
+
+    /// Execute a validated [`ojas_core::IrGraph`] on this wgpu device under
+    /// fault id `op`, caching the lowered WGSL pipeline in the bounded
+    /// [`ojas_core::IrPipelineCache`].
+    fn execute_ir_with_op(
+        &self,
+        op: Op,
+        op_name: &'static str,
+        graph: &ojas_core::IrGraph,
+        inputs: &[&Tensor],
+    ) -> Result<Vec<Tensor>, OjasError> {
+        graph.validate(op_name)?;
+        graph.check_capabilities(op_name, &WGPU_IR_CAPS)?;
+        if inputs.len() != graph.inputs.len() {
+            return Err(OjasError::Shape {
+                op: op_name,
+                detail: format!(
+                    "IR graph expects {} inputs, got {}",
+                    graph.inputs.len(),
+                    inputs.len()
+                ),
+            });
+        }
+        let mut in_raws: Vec<wgpu::Buffer> = Vec::with_capacity(inputs.len());
+        for (i, (&t, layout)) in inputs.iter().zip(&graph.inputs).enumerate() {
+            if t.dtype() != layout.dtype {
+                return Err(OjasError::Dtype {
+                    op: op_name,
+                    expected: layout.dtype,
+                    got: t.dtype(),
+                });
+            }
+            let actual = ojas_core::IrLayout::from_tensor(op_name, t)?
+                .broadcast_to(op_name, &graph.out_shape)?;
+            if actual.shape != layout.shape {
+                return Err(OjasError::Shape {
+                    op: op_name,
+                    detail: format!(
+                        "IR input {i} broadcast shape {:?} does not match graph layout {:?}",
+                        actual.shape, layout.shape
+                    ),
+                });
+            }
+            let wb = self.placed_strided(op, t)?;
+            in_raws.push(wb.raw()?.clone());
+        }
+
+        let total_elems = product(op, &graph.out_shape)?;
+        let meta = pack_ir_meta(op_name, graph, total_elems)?;
+
+        let key = graph.cache_key();
+        let cached: Arc<CachedIrPipe> = {
+            let mut cache = self.ir_cache.lock().map_err(|_| OjasError::Backend {
+                id: BackendId::Wgpu,
+                detail: "IR pipeline cache mutex poisoned".to_string(),
+            })?;
+            cache.get_or_compile(op_name, key, Some(&self.budget), || {
+                let lowered = lower_to_wgsl(op_name, graph)?;
+                let est_bytes = (lowered.wgsl.len() as u64)
+                    .saturating_mul(4)
+                    .saturating_add(4096);
+                let pipe = self.ctx.compile_ir_pipe(
+                    op_name,
+                    &lowered.wgsl,
+                    lowered.entry,
+                    &lowered.slots,
+                )?;
+                Ok((
+                    Arc::new(CachedIrPipe {
+                        pipe,
+                        entry: lowered.entry,
+                        slots: lowered.slots,
+                        mode: lowered.mode,
+                    }),
+                    est_bytes,
+                ))
+            })?
+        };
+
+        let mut out_tensors: Vec<Tensor> = Vec::with_capacity(graph.outputs.len());
+        let mut out_raws: Vec<wgpu::Buffer> = Vec::with_capacity(graph.outputs.len());
+        let mut reduce_axis_out_elems = total_elems;
+        for out_spec in &graph.outputs {
+            let (dims, dtype) = match *out_spec {
+                ojas_core::IrOutput::Elementwise { dtype, .. } => (graph.out_shape.clone(), dtype),
+                ojas_core::IrOutput::ReduceAll { dtype, .. } => (vec![1], dtype),
+                ojas_core::IrOutput::ReduceAxis { axis, dtype, .. } => {
+                    let mut d = graph.out_shape.clone();
+                    d.remove(axis);
+                    if d.is_empty() {
+                        d.push(1);
+                    }
+                    reduce_axis_out_elems = product(op, &d)?;
+                    (d, dtype)
+                }
+            };
+            let elems = product(op, &dims)?;
+            let raw_bytes = (elems as u64)
+                .checked_mul(dtype.size() as u64)
+                .ok_or_else(|| overflow(op, "IR output byte length overflows"))?;
+            let padded_bytes = raw_bytes.div_ceil(4) * 4;
+            self.ctx.check_bytes(padded_bytes, &self.budget)?;
+            let charge = self.ctx.reserve(&self.budget, padded_bytes)?;
+            let wb = self
+                .ctx
+                .tensor_buffer(padded_bytes)
+                .map_err(|e| self.refused(e, padded_bytes))?;
+            let raw = wb.raw()?.clone();
+            let t = Tensor::from_device_reserved(Arc::new(wb), &dims, dtype, charge)?;
+            out_tensors.push(t);
+            out_raws.push(raw);
+        }
+
+        let mut job = self.job(op);
+        let meta_buf = job.upload_u32(&meta)?;
+        let mut bufs: Vec<&dyn Binding> = Vec::with_capacity(1 + in_raws.len() + out_raws.len());
+        bufs.push(&meta_buf);
+        for b in &in_raws {
+            bufs.push(b);
+        }
+        for b in &out_raws {
+            bufs.push(b);
+        }
+
+        let (grid, dispatch_count) = match cached.mode {
+            WgpuIrMode::Elementwise1 => (
+                self.groups(total_elems.div_ceil(IR_WG_SIZE as usize))?,
+                u(op, total_elems)?,
+            ),
+            WgpuIrMode::Elementwise2 => (
+                self.groups(total_elems.div_ceil(2).div_ceil(IR_WG_SIZE as usize))?,
+                u(op, total_elems)?,
+            ),
+            WgpuIrMode::ReduceAll => ((1, 1, 1), u(op, total_elems)?),
+            WgpuIrMode::ReduceAxis { .. } => (
+                self.groups(reduce_axis_out_elems.div_ceil(IR_WG_SIZE as usize))?,
+                u(op, reduce_axis_out_elems)?,
+            ),
+        };
+
+        job.dispatch_ir(
+            Arc::clone(&cached.pipe),
+            cached.entry,
+            &cached.slots,
+            &[dispatch_count],
+            &bufs,
+            grid,
+        )?;
+        job.commit()?;
+        Ok(out_tensors)
     }
 
     /// Host copy of a U32 tensor's values, kept since its upload.
@@ -2729,6 +2979,27 @@ pub const WGPU_SUPPORTED_OPS: &[&str] = &[
     "to_bf16",
     "to_f32",
     "autocast_region",
+    "execute_ir",
+    "sub_forward",
+    "sub_backward",
+    "div_forward",
+    "div_backward",
+    "pow_forward",
+    "pow_backward",
+    "sqrt_forward",
+    "sqrt_backward",
+    "exp_forward",
+    "exp_backward",
+    "log_forward",
+    "log_backward",
+    "dropout_forward",
+    "dropout_backward",
+    "mse_loss_forward",
+    "mse_loss_backward",
+    "l1_loss_forward",
+    "l1_loss_backward",
+    "huber_loss_forward",
+    "huber_loss_backward",
 ];
 
 impl WgpuBackend {
@@ -2754,6 +3025,15 @@ impl BackendCore for WgpuBackend {
 
     fn capabilities(&self) -> BackendCapabilities {
         Self::CAPABILITIES
+    }
+
+    fn execute_ir(
+        &self,
+        op: &'static str,
+        graph: &ojas_core::IrGraph,
+        inputs: &[&Tensor],
+    ) -> Result<Vec<Tensor>, OjasError> {
+        self.execute_ir_with_op(EXECUTE_IR, op, graph, inputs)
     }
 
     /// A `Bf16` operand is widened into charged job scratch for the op
@@ -3413,6 +3693,136 @@ impl BackendFloat for WgpuBackend {
         eps: f32,
     ) -> Result<Tensor, OjasError> {
         self.l2_normalize_backward_impl(x, grad_output, eps)
+    }
+
+    fn sub_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        ojas_core::sub_forward_dims(a, b)?;
+        let g = ojas_core::ir::ops::sub_forward(a, b)?;
+        let mut outs = self.execute_ir_with_op(SUB_F, "sub_forward", &g, &[a, b])?;
+        Ok(outs.remove(0))
+    }
+
+    fn sub_backward(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        ojas_core::sub_backward_dims(a, b, grad_output)?;
+        self.placed_strided(SUB_B, a)?;
+        self.placed_strided(SUB_B, b)?;
+        let g = ojas_core::ir::ops::sub_backward(grad_output)?;
+        let mut outs = self.execute_ir_with_op(SUB_B, "sub_backward", &g, &[grad_output])?;
+        let ga = outs.remove(0);
+        let gb = outs.remove(0);
+        Ok((ga, gb))
+    }
+
+    fn div_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        ojas_core::div_forward_dims(a, b)?;
+        let g = ojas_core::ir::ops::div_forward(a, b)?;
+        let mut outs = self.execute_ir_with_op(DIV_F, "div_forward", &g, &[a, b])?;
+        Ok(outs.remove(0))
+    }
+
+    fn div_backward(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        ojas_core::div_backward_dims(a, b, grad_output)?;
+        let g = ojas_core::ir::ops::div_backward(a, b, grad_output)?;
+        let mut outs = self.execute_ir_with_op(DIV_B, "div_backward", &g, &[a, b, grad_output])?;
+        let ga = outs.remove(0);
+        let gb = outs.remove(0);
+        Ok((ga, gb))
+    }
+
+    fn pow_forward(&self, input: &Tensor, exponent: f32) -> Result<Tensor, OjasError> {
+        ojas_core::pow_forward_dims(input, exponent)?;
+        let g = ojas_core::ir::ops::pow_forward(input, exponent)?;
+        let mut outs = self.execute_ir_with_op(POW_F, "pow_forward", &g, &[input])?;
+        Ok(outs.remove(0))
+    }
+
+    fn pow_backward(
+        &self,
+        input: &Tensor,
+        grad_output: &Tensor,
+        exponent: f32,
+    ) -> Result<Tensor, OjasError> {
+        ojas_core::pow_backward_dims(input, grad_output, exponent)?;
+        let g = ojas_core::ir::ops::pow_backward(input, grad_output, exponent)?;
+        let mut outs = self.execute_ir_with_op(POW_B, "pow_backward", &g, &[input, grad_output])?;
+        Ok(outs.remove(0))
+    }
+
+    fn sqrt_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        ojas_core::sqrt_forward_dims(input)?;
+        let g = ojas_core::ir::ops::sqrt_forward(input)?;
+        let mut outs = self.execute_ir_with_op(SQRT_F, "sqrt_forward", &g, &[input])?;
+        Ok(outs.remove(0))
+    }
+
+    fn sqrt_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        ojas_core::sqrt_backward_dims(output, grad_output)?;
+        let g = ojas_core::ir::ops::sqrt_backward(output, grad_output)?;
+        let mut outs =
+            self.execute_ir_with_op(SQRT_B, "sqrt_backward", &g, &[output, grad_output])?;
+        Ok(outs.remove(0))
+    }
+
+    fn exp_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        ojas_core::exp_forward_dims(input)?;
+        let g = ojas_core::ir::ops::exp_forward(input)?;
+        let mut outs = self.execute_ir_with_op(EXP_F, "exp_forward", &g, &[input])?;
+        Ok(outs.remove(0))
+    }
+
+    fn exp_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        ojas_core::exp_backward_dims(output, grad_output)?;
+        let g = ojas_core::ir::ops::exp_backward(output, grad_output)?;
+        let mut outs =
+            self.execute_ir_with_op(EXP_B, "exp_backward", &g, &[output, grad_output])?;
+        Ok(outs.remove(0))
+    }
+
+    fn log_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        ojas_core::log_forward_dims(input)?;
+        let g = ojas_core::ir::ops::log_forward(input)?;
+        let mut outs = self.execute_ir_with_op(LOG_F, "log_forward", &g, &[input])?;
+        Ok(outs.remove(0))
+    }
+
+    fn log_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        ojas_core::log_backward_dims(input, grad_output)?;
+        let g = ojas_core::ir::ops::log_backward(input, grad_output)?;
+        let mut outs = self.execute_ir_with_op(LOG_B, "log_backward", &g, &[input, grad_output])?;
+        Ok(outs.remove(0))
+    }
+
+    fn dropout_forward(
+        &self,
+        input: &Tensor,
+        p: f32,
+        seed: u64,
+        stream: u64,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        ojas_core::dropout_forward_dims(input, p)?;
+        let g = ojas_core::ir::ops::dropout_forward(input, p, seed, stream)?;
+        let mut outs = self.execute_ir_with_op(DROPOUT_F, "dropout_forward", &g, &[input])?;
+        let out = outs.remove(0);
+        let mask = outs.remove(0);
+        Ok((out, mask))
+    }
+
+    fn dropout_backward(&self, mask: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        ojas_core::dropout_backward_dims(mask, grad_output)?;
+        let g = ojas_core::ir::ops::dropout_backward(mask, grad_output)?;
+        let mut outs =
+            self.execute_ir_with_op(DROPOUT_B, "dropout_backward", &g, &[mask, grad_output])?;
+        Ok(outs.remove(0))
     }
 }
 
@@ -4987,6 +5397,60 @@ impl BackendModule for WgpuBackend {
         sin: &Tensor,
     ) -> Result<Tensor, OjasError> {
         self.rope_interleaved_backward_impl(grad_output, cos, sin)
+    }
+
+    fn mse_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        ojas_core::mse_loss_forward_dims(pred, target)?;
+        let g = ojas_core::ir::ops::mse_loss_forward(pred, target)?;
+        let mut outs = self.execute_ir_with_op(MSE_F, "mse_loss_forward", &g, &[pred, target])?;
+        Ok(outs.remove(0))
+    }
+
+    fn mse_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        ojas_core::mse_loss_backward_dims(pred, target)?;
+        let g = ojas_core::ir::ops::mse_loss_backward(pred, target)?;
+        let mut outs = self.execute_ir_with_op(MSE_B, "mse_loss_backward", &g, &[pred, target])?;
+        Ok(outs.remove(0))
+    }
+
+    fn l1_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        ojas_core::l1_loss_forward_dims(pred, target)?;
+        let g = ojas_core::ir::ops::l1_loss_forward(pred, target)?;
+        let mut outs = self.execute_ir_with_op(L1_F, "l1_loss_forward", &g, &[pred, target])?;
+        Ok(outs.remove(0))
+    }
+
+    fn l1_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        ojas_core::l1_loss_backward_dims(pred, target)?;
+        let g = ojas_core::ir::ops::l1_loss_backward(pred, target)?;
+        let mut outs = self.execute_ir_with_op(L1_B, "l1_loss_backward", &g, &[pred, target])?;
+        Ok(outs.remove(0))
+    }
+
+    fn huber_loss_forward(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        delta: f32,
+    ) -> Result<Tensor, OjasError> {
+        ojas_core::huber_loss_forward_dims(pred, target, delta)?;
+        let g = ojas_core::ir::ops::huber_loss_forward(pred, target, delta)?;
+        let mut outs =
+            self.execute_ir_with_op(HUBER_F, "huber_loss_forward", &g, &[pred, target])?;
+        Ok(outs.remove(0))
+    }
+
+    fn huber_loss_backward(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        delta: f32,
+    ) -> Result<Tensor, OjasError> {
+        ojas_core::huber_loss_backward_dims(pred, target, delta)?;
+        let g = ojas_core::ir::ops::huber_loss_backward(pred, target, delta)?;
+        let mut outs =
+            self.execute_ir_with_op(HUBER_B, "huber_loss_backward", &g, &[pred, target])?;
+        Ok(outs.remove(0))
     }
 }
 

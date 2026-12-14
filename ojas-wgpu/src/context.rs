@@ -1769,6 +1769,91 @@ impl WgpuContext {
         Ok(pipe)
     }
 
+    /// Compile a dynamically lowered IR WGSL shader into a [`Pipe`] without
+    /// inserting it into the unbounded static kernel map (the caller caches
+    /// it in a bounded [`ojas_core::IrPipelineCache`]).
+    pub(crate) fn compile_ir_pipe(
+        &self,
+        label: &'static str,
+        wgsl: &str,
+        entry: &'static str,
+        slots: &[Slot],
+    ) -> Result<Arc<Pipe>, OjasError> {
+        let storage = 1 + slots.len() as u32;
+        let max = self.inner.limits.max_storage_buffers_per_shader_stage;
+        if storage > max {
+            return Err(OjasError::Unsupported {
+                op: label,
+                detail: format!("needs {storage} storage bindings; the device allows {max}"),
+            });
+        }
+        let device = &self.inner.device;
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+        });
+        if let Some(err) = self.pop(scope) {
+            return Err(self.failure(format!("compiling IR {label}: {err}")));
+        }
+        let buffer = |binding: u32, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let uniform = wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: true,
+                min_binding_size: NonZeroU64::new(PARAM_BYTES),
+            },
+            count: None,
+        };
+        let mut entries = vec![
+            uniform,
+            buffer(1, wgpu::BufferBindingType::Storage { read_only: false }),
+        ];
+        for slot in slots {
+            entries.push(match *slot {
+                Slot::R(b) => buffer(b, wgpu::BufferBindingType::Storage { read_only: true }),
+                Slot::W(b) => buffer(b, wgpu::BufferBindingType::Storage { read_only: false }),
+            });
+        }
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &entries,
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(label),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(label),
+            layout: Some(&pipeline_layout),
+            module: &module,
+            entry_point: Some(entry),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &[],
+                zero_initialize_workgroup_memory: false,
+            },
+            cache: None,
+        });
+        if let Some(err) = self.pop(scope) {
+            return Err(self.failure(format!("IR pipeline {label}: {err}")));
+        }
+        self.inner.counters.compiles.fetch_add(1, Ordering::Relaxed);
+        Ok(Arc::new(Pipe { pipeline, layout }))
+    }
+
     /// A job whose kernels raise fault id `fault_id` (an op index + 1, or 0
     /// for a job that reports nothing).
     pub(crate) fn job<'a>(&'a self, budget: &'a Budget, fault_id: u32) -> Job<'a> {
@@ -2537,6 +2622,106 @@ impl Job<'_> {
         let (pipe, group) = self
             .ctx
             .bind(kernel, params.len(), self.fault_id, fault, bufs)?;
+        let mut words = [0u32; 16];
+        words[..params.len()].copy_from_slice(params);
+        words[15] = self.fault_id;
+        self.steps.push(Step::Dispatch {
+            pipe,
+            group,
+            words,
+            grid,
+        });
+        Ok(())
+    }
+
+    /// Dispatch a dynamically compiled IR pipeline with explicit storage slots.
+    pub fn dispatch_ir(
+        &mut self,
+        pipe: Arc<Pipe>,
+        entry: &'static str,
+        slots: &[Slot],
+        params: &[u32],
+        bufs: &[&dyn Binding],
+        grid: (u32, u32, u32),
+    ) -> Result<(), OjasError> {
+        let max = self.ctx.limits().max_compute_workgroups_per_dimension;
+        for dim in [grid.0, grid.1, grid.2] {
+            if dim == 0 || dim > max {
+                return Err(OjasError::OutOfRange {
+                    op: entry,
+                    detail: format!("grid {grid:?} is outside 1..={max} per axis"),
+                });
+            }
+        }
+        if self.fault_id > FAULT_OPS {
+            return Err(backend_err(format!(
+                "{entry}: fault id {} is past the {FAULT_OPS} ops the fault words hold",
+                self.fault_id
+            )));
+        }
+        if bufs.len() != slots.len() {
+            return Err(backend_err(format!(
+                "{entry} takes {} buffers, given {}",
+                slots.len(),
+                bufs.len()
+            )));
+        }
+        if params.len() > 15 {
+            return Err(backend_err(format!("{entry}: too many parameters")));
+        }
+        let fault = self.local_fault.as_ref().unwrap_or(&self.ctx.inner.fault);
+        let mut entries = vec![
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &self.ctx.inner.params,
+                    offset: 0,
+                    size: NonZeroU64::new(PARAM_BYTES),
+                }),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: fault.as_entire_binding(),
+            },
+        ];
+        let mut bound_bytes = 0u64;
+        for (slot, b) in slots.iter().zip(bufs) {
+            let binding = match *slot {
+                Slot::R(idx) | Slot::W(idx) => idx,
+            };
+            let (offset, size) = b.range();
+            bound_bytes = bound_bytes.saturating_add(size);
+            entries.push(wgpu::BindGroupEntry {
+                binding,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: b.buffer(),
+                    offset,
+                    size: NonZeroU64::new(size),
+                }),
+            });
+        }
+        let scope = self
+            .ctx
+            .device()
+            .push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let group = self
+            .ctx
+            .device()
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(entry),
+                layout: &pipe.layout,
+                entries: &entries,
+            });
+        if let Some(err) = self.ctx.pop(scope) {
+            return Err(self
+                .ctx
+                .out_of_memory(bound_bytes, format!("IR bind group {entry}: {err}")));
+        }
+        self.ctx
+            .inner
+            .counters
+            .bind_groups
+            .fetch_add(1, Ordering::Relaxed);
         let mut words = [0u32; 16];
         words[..params.len()].copy_from_slice(params);
         words[15] = self.fault_id;

@@ -406,6 +406,27 @@ pub const METAL_SUPPORTED_OPS: &[&str] = &[
     "to_bf16",
     "to_f32",
     "autocast_region",
+    "execute_ir",
+    "sub_forward",
+    "sub_backward",
+    "div_forward",
+    "div_backward",
+    "pow_forward",
+    "pow_backward",
+    "sqrt_forward",
+    "sqrt_backward",
+    "exp_forward",
+    "exp_backward",
+    "log_forward",
+    "log_backward",
+    "dropout_forward",
+    "dropout_backward",
+    "mse_loss_forward",
+    "mse_loss_backward",
+    "l1_loss_forward",
+    "l1_loss_backward",
+    "huber_loss_forward",
+    "huber_loss_backward",
 ];
 
 /// Ops on [`MetalBackend`] that dispatch fixed-order GEMMs under
@@ -2842,6 +2863,125 @@ impl BackendCore for MetalBackend {
         Self::capabilities_for(self.numerics, self.conv2d_tensorops())
     }
 
+    fn execute_ir(
+        &self,
+        op: &'static str,
+        graph: &ojas_core::IrGraph,
+        inputs: &[&Tensor],
+    ) -> Result<Vec<Tensor>, OjasError> {
+        graph.validate(op)?;
+        graph.check_capabilities(op, &crate::ir_lower::METAL_IR_CAPS)?;
+        if inputs.len() != graph.inputs.len() {
+            return Err(OjasError::Shape {
+                op,
+                detail: format!(
+                    "IR graph expects {} inputs, got {}",
+                    graph.inputs.len(),
+                    inputs.len()
+                ),
+            });
+        }
+        let mut input_ids = Vec::with_capacity(inputs.len());
+        for (i, (&t, layout)) in inputs.iter().zip(&graph.inputs).enumerate() {
+            if t.dtype() != layout.dtype {
+                return Err(OjasError::Dtype {
+                    op,
+                    expected: layout.dtype,
+                    got: t.dtype(),
+                });
+            }
+            let actual =
+                ojas_core::IrLayout::from_tensor(op, t)?.broadcast_to(op, &graph.out_shape)?;
+            if actual.shape != layout.shape {
+                return Err(OjasError::Shape {
+                    op,
+                    detail: format!(
+                        "IR input {i} broadcast shape {:?} does not match graph layout {:?}",
+                        actual.shape, layout.shape
+                    ),
+                });
+            }
+            let dev = t.device_buffer().ok_or(OjasError::Placement {
+                op,
+                expected: Some(BackendId::Metal),
+                found: None,
+            })?;
+            let mb = dev
+                .as_any()
+                .downcast_ref::<MetalBuffer>()
+                .ok_or(OjasError::Placement {
+                    op,
+                    expected: Some(BackendId::Metal),
+                    found: Some(dev.backend()),
+                })?;
+            if !Arc::ptr_eq(&mb.link, &self.link) {
+                return Err(OjasError::Placement {
+                    op,
+                    expected: Some(BackendId::Metal),
+                    found: Some(BackendId::Metal),
+                });
+            }
+            input_ids.push(mb.id);
+        }
+
+        let total_elems = product(op, &graph.out_shape)?;
+        let meta = crate::ir_lower::pack_ir_meta(op, graph, total_elems)?;
+        let lowered = crate::ir_lower::lower_to_msl(op, graph)?;
+
+        let mut out_specs: Vec<(Vec<usize>, DType, usize)> =
+            Vec::with_capacity(graph.outputs.len());
+        let mut out_bytes: Vec<usize> = Vec::with_capacity(graph.outputs.len());
+        let mut reservations = Vec::with_capacity(graph.outputs.len());
+        let mut dispatch_count = u32_dim(op, total_elems)?;
+        for out in &graph.outputs {
+            let shape = out.shape(&graph.out_shape);
+            let dtype = out.dtype();
+            let elems = product(op, &shape)?;
+            if matches!(out, ojas_core::IrOutput::ReduceAxis { .. }) {
+                dispatch_count = u32_dim(op, elems)?;
+            }
+            let bytes = elems
+                .checked_mul(dtype.size())
+                .ok_or_else(|| overflow(op))?;
+            reservations.push(self.budget.try_reserve(bytes as u64)?);
+            out_bytes.push(bytes);
+            out_specs.push((shape, dtype, bytes));
+        }
+
+        let bufs = match self.link.call(Cmd::ExecuteIr {
+            op,
+            key: graph.cache_key(),
+            msl: lowered.msl,
+            entry: lowered.entry,
+            mode: lowered.mode,
+            meta,
+            inputs: input_ids,
+            out_bytes,
+            dispatch_count,
+        })? {
+            Reply::Bufs(bufs) => bufs,
+            other => return Err(metal_err(format!("{op}: device returned {other:?}"))),
+        };
+        if bufs.len() != out_specs.len() {
+            return Err(metal_err(format!(
+                "{op}: device returned {} outputs, expected {}",
+                bufs.len(),
+                out_specs.len()
+            )));
+        }
+        let mut tensors = Vec::with_capacity(out_specs.len());
+        for ((nb, (shape, dtype, _)), res) in bufs.into_iter().zip(out_specs).zip(reservations) {
+            let buf: Arc<dyn DeviceBuffer> = Arc::new(MetalBuffer {
+                id: nb.id,
+                len: nb.bytes,
+                link: Arc::clone(&self.link),
+                ids: None,
+            });
+            tensors.push(Tensor::from_device_reserved(buf, &shape, dtype, res)?);
+        }
+        Ok(tensors)
+    }
+
     /// Wait for every op recorded on this backend (by any clone, on any
     /// thread), then report the first non-finite value found since the last
     /// report as [`OjasError::NonFinite`] naming its op, once.
@@ -3202,8 +3342,13 @@ impl BackendFloat for MetalBackend {
                 let half = value.to_bits() >> 16;
                 half | (half << 16)
             }
+            DType::F16 => {
+                let half = ojas_core::f32_to_f16(value) as u32;
+                half | (half << 16)
+            }
             // An integer in 0..2^32 (fill_dims), so the cast is exact.
             DType::U32 => value as u32,
+            DType::I32 => (value as i32) as u32,
             other => {
                 return Err(OjasError::Dtype {
                     op: OP,
@@ -3579,6 +3724,130 @@ impl BackendFloat for MetalBackend {
         let full = ojas_core::broadcast_scalar(self, &scalar, grad.shape())?;
         *grad = self.mul_forward(grad, &full)?;
         Ok(())
+    }
+
+    fn sub_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        ojas_core::sub_forward_dims(a, b)?;
+        let g = ojas_core::ir::ops::sub_forward(a, b)?;
+        Ok(self.execute_ir("sub_forward", &g, &[a, b])?.remove(0))
+    }
+
+    fn sub_backward(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        ojas_core::sub_backward_dims(a, b, grad_output)?;
+        let g = ojas_core::ir::ops::sub_backward(grad_output)?;
+        let mut outs = self.execute_ir("sub_backward", &g, &[grad_output])?;
+        let ga = outs.remove(0);
+        let gb = outs.remove(0);
+        Ok((ga, gb))
+    }
+
+    fn div_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        ojas_core::div_forward_dims(a, b)?;
+        let g = ojas_core::ir::ops::div_forward(a, b)?;
+        Ok(self.execute_ir("div_forward", &g, &[a, b])?.remove(0))
+    }
+
+    fn div_backward(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        ojas_core::div_backward_dims(a, b, grad_output)?;
+        let g = ojas_core::ir::ops::div_backward(a, b, grad_output)?;
+        let mut outs = self.execute_ir("div_backward", &g, &[a, b, grad_output])?;
+        let ga = outs.remove(0);
+        let gb = outs.remove(0);
+        Ok((ga, gb))
+    }
+
+    fn pow_forward(&self, input: &Tensor, exponent: f32) -> Result<Tensor, OjasError> {
+        ojas_core::pow_forward_dims(input, exponent)?;
+        let g = ojas_core::ir::ops::pow_forward(input, exponent)?;
+        Ok(self.execute_ir("pow_forward", &g, &[input])?.remove(0))
+    }
+
+    fn pow_backward(
+        &self,
+        input: &Tensor,
+        grad_output: &Tensor,
+        exponent: f32,
+    ) -> Result<Tensor, OjasError> {
+        ojas_core::pow_backward_dims(input, grad_output, exponent)?;
+        let g = ojas_core::ir::ops::pow_backward(input, grad_output, exponent)?;
+        Ok(self
+            .execute_ir("pow_backward", &g, &[input, grad_output])?
+            .remove(0))
+    }
+
+    fn sqrt_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        ojas_core::sqrt_forward_dims(input)?;
+        let g = ojas_core::ir::ops::sqrt_forward(input)?;
+        Ok(self.execute_ir("sqrt_forward", &g, &[input])?.remove(0))
+    }
+
+    fn sqrt_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        ojas_core::sqrt_backward_dims(output, grad_output)?;
+        let g = ojas_core::ir::ops::sqrt_backward(output, grad_output)?;
+        Ok(self
+            .execute_ir("sqrt_backward", &g, &[output, grad_output])?
+            .remove(0))
+    }
+
+    fn exp_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        ojas_core::exp_forward_dims(input)?;
+        let g = ojas_core::ir::ops::exp_forward(input)?;
+        Ok(self.execute_ir("exp_forward", &g, &[input])?.remove(0))
+    }
+
+    fn exp_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        ojas_core::exp_backward_dims(output, grad_output)?;
+        let g = ojas_core::ir::ops::exp_backward(output, grad_output)?;
+        Ok(self
+            .execute_ir("exp_backward", &g, &[output, grad_output])?
+            .remove(0))
+    }
+
+    fn log_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        ojas_core::log_forward_dims(input)?;
+        let g = ojas_core::ir::ops::log_forward(input)?;
+        Ok(self.execute_ir("log_forward", &g, &[input])?.remove(0))
+    }
+
+    fn log_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        ojas_core::log_backward_dims(input, grad_output)?;
+        let g = ojas_core::ir::ops::log_backward(input, grad_output)?;
+        Ok(self
+            .execute_ir("log_backward", &g, &[input, grad_output])?
+            .remove(0))
+    }
+
+    fn dropout_forward(
+        &self,
+        input: &Tensor,
+        p: f32,
+        seed: u64,
+        stream: u64,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        ojas_core::dropout_forward_dims(input, p)?;
+        let g = ojas_core::ir::ops::dropout_forward(input, p, seed, stream)?;
+        let mut outs = self.execute_ir("dropout_forward", &g, &[input])?;
+        let out = outs.remove(0);
+        let mask = outs.remove(0);
+        Ok((out, mask))
+    }
+
+    fn dropout_backward(&self, mask: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        ojas_core::dropout_backward_dims(mask, grad_output)?;
+        let g = ojas_core::ir::ops::dropout_backward(mask, grad_output)?;
+        Ok(self
+            .execute_ir("dropout_backward", &g, &[mask, grad_output])?
+            .remove(0))
     }
 }
 
@@ -4513,6 +4782,64 @@ impl BackendModule for MetalBackend {
         const OP: &str = "rope_interleaved_backward";
         let dims = rope_interleaved_backward_dims(grad_output, cos, sin)?;
         rope_interleaved(self, OP, &dims, [grad_output, cos, sin], true)
+    }
+
+    fn mse_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        ojas_core::mse_loss_forward_dims(pred, target)?;
+        let g = ojas_core::ir::ops::mse_loss_forward(pred, target)?;
+        Ok(self
+            .execute_ir("mse_loss_forward", &g, &[pred, target])?
+            .remove(0))
+    }
+
+    fn mse_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        ojas_core::mse_loss_backward_dims(pred, target)?;
+        let g = ojas_core::ir::ops::mse_loss_backward(pred, target)?;
+        Ok(self
+            .execute_ir("mse_loss_backward", &g, &[pred, target])?
+            .remove(0))
+    }
+
+    fn l1_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        ojas_core::l1_loss_forward_dims(pred, target)?;
+        let g = ojas_core::ir::ops::l1_loss_forward(pred, target)?;
+        Ok(self
+            .execute_ir("l1_loss_forward", &g, &[pred, target])?
+            .remove(0))
+    }
+
+    fn l1_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        ojas_core::l1_loss_backward_dims(pred, target)?;
+        let g = ojas_core::ir::ops::l1_loss_backward(pred, target)?;
+        Ok(self
+            .execute_ir("l1_loss_backward", &g, &[pred, target])?
+            .remove(0))
+    }
+
+    fn huber_loss_forward(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        delta: f32,
+    ) -> Result<Tensor, OjasError> {
+        ojas_core::huber_loss_forward_dims(pred, target, delta)?;
+        let g = ojas_core::ir::ops::huber_loss_forward(pred, target, delta)?;
+        Ok(self
+            .execute_ir("huber_loss_forward", &g, &[pred, target])?
+            .remove(0))
+    }
+
+    fn huber_loss_backward(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        delta: f32,
+    ) -> Result<Tensor, OjasError> {
+        ojas_core::huber_loss_backward_dims(pred, target, delta)?;
+        let g = ojas_core::ir::ops::huber_loss_backward(pred, target, delta)?;
+        Ok(self
+            .execute_ir("huber_loss_backward", &g, &[pred, target])?
+            .remove(0))
     }
 
     /// A convolution as im2col, a GEMM and a layout pass, at any stride and

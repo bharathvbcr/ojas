@@ -92,6 +92,7 @@ mod gdn;
 mod gemm;
 mod gemma_ops;
 mod hybrid;
+mod ir_exec;
 mod kv;
 mod layout;
 mod linalg;

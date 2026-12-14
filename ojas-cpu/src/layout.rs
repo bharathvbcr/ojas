@@ -250,11 +250,30 @@ pub(crate) fn fill(
             out.bf16_slice_mut()?.fill((value.to_bits() >> 16) as u16);
             Ok(out)
         }
-        got => Err(OjasError::Dtype {
-            op,
-            expected: DType::F32,
-            got,
-        }),
+        DType::F16 => {
+            let mut out = Tensor::zeros(shape, DType::F16, budget)?;
+            let bits = ojas_core::f32_to_f16(value);
+            for i in 0..n {
+                out.write_host_f64_at_elem(op, i, f64::from(ojas_core::f16_to_f32(bits)))?;
+            }
+            Ok(out)
+        }
+        DType::F64
+        | DType::Fp8E4M3
+        | DType::Fp8E5M2
+        | DType::I8
+        | DType::I16
+        | DType::I32
+        | DType::I64
+        | DType::U8
+        | DType::Bool => {
+            let mut out = Tensor::zeros(shape, dtype, budget)?;
+            let v = f64::from(value);
+            for i in 0..n {
+                out.write_host_f64_at_elem(op, i, v)?;
+            }
+            Ok(out)
+        }
     }
 }
 

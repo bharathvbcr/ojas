@@ -583,7 +583,21 @@ mod tests {
     }
 
     fn random_blobs(rng: &mut Mix, tag: &str) -> Vec<NamedBlob> {
-        let dtypes = [DType::F32, DType::Bf16, DType::F16, DType::U32];
+        let dtypes = [
+            DType::F64,
+            DType::F32,
+            DType::Bf16,
+            DType::F16,
+            DType::Fp8E4M3,
+            DType::Fp8E5M2,
+            DType::I8,
+            DType::I16,
+            DType::I32,
+            DType::I64,
+            DType::U8,
+            DType::U32,
+            DType::Bool,
+        ];
         (0..rng.below(4))
             .map(|i| {
                 let dtype = dtypes[rng.below(dtypes.len())];
@@ -866,6 +880,47 @@ mod tests {
         assert!(err.detail().contains("not a regular file"), "{err}");
         let err = read_checkpoint(&dir.0).unwrap_err();
         assert!(err.detail().contains("not a regular file"), "{err}");
+    }
+
+    #[test]
+    fn all_13_dtypes_round_trip_through_checkpoint_tags() {
+        let all = [
+            DType::F64,
+            DType::F32,
+            DType::Bf16,
+            DType::F16,
+            DType::Fp8E4M3,
+            DType::Fp8E5M2,
+            DType::I8,
+            DType::I16,
+            DType::I32,
+            DType::I64,
+            DType::U8,
+            DType::U32,
+            DType::Bool,
+        ];
+        let mut ckpt = sample();
+        ckpt.weights = all
+            .iter()
+            .enumerate()
+            .map(|(i, &dtype)| NamedBlob {
+                name: format!("w.{dtype:?}"),
+                dtype,
+                shape: vec![2, 3],
+                byte_offset: 0,
+                bytes: vec![(i as u8).wrapping_add(1); 6 * dtype.size()],
+            })
+            .collect();
+        let encoded = encode_checkpoint(&ckpt).unwrap();
+        let decoded = decode_checkpoint(&encoded).unwrap();
+        assert_eq!(decoded, ckpt);
+        for (blob, &expected_dtype) in decoded.weights.iter().zip(all.iter()) {
+            assert_eq!(blob.dtype, expected_dtype);
+            assert_eq!(
+                DType::from_tag(expected_dtype.tag()).unwrap(),
+                expected_dtype
+            );
+        }
     }
 
     #[cfg(unix)]

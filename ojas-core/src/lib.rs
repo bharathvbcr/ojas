@@ -32,6 +32,8 @@ mod error;
 mod exp_exact;
 mod gelu_tanh;
 mod hal;
+pub mod ir;
+mod ir_cache;
 mod lend;
 mod limits;
 mod quant;
@@ -75,13 +77,25 @@ pub use checkpoint::{
     prefix_bytes, read_prefix, CheckpointPrefix, CheckpointV1, DataCursor, NamedBlob,
     OptimizerCheckpoint, CHECKPOINT_MAGIC, CHECKPOINT_VERSION,
 };
-pub use dtype::DType;
+pub use dtype::{
+    f16_to_f32, f32_to_f16, f32_to_fp8_e4m3, f32_to_fp8_e5m2, fp8_e4m3_to_f32, fp8_e5m2_to_f32,
+    round_f32_to_f16, DType,
+};
 pub use erf_exact::{erf_exact, erf_f64, gelu_erf_backward_exact, gelu_erf_exact};
 pub use error::OjasError;
 pub use exp_exact::{exp_exact, ln_exact, log1p_exact, log_sum_exp_exact, pow_exact};
 pub use gelu_tanh::{gelu_tanh_backward_exact, gelu_tanh_exact};
 pub use hal::{
     AllocError, FenceError, HostLease, HostLeaseMut, MappedBuffer, Provenance, Timeline,
+};
+pub use ir::{
+    broadcast_ir_shapes, IrBinaryOp, IrBuilder, IrCacheKey, IrCapabilities, IrGraph, IrLayout,
+    IrNode, IrNodeId, IrOutput, IrReduceOp, IrUnaryOp, MAX_IR_INPUTS, MAX_IR_NODES, MAX_IR_OUTPUTS,
+    MAX_IR_RANK,
+};
+pub use ir_cache::{
+    IrCacheStats, IrPipelineCache, DEFAULT_IR_CACHE_MAX_BYTES, DEFAULT_IR_CACHE_MAX_ENTRIES,
+    DEFAULT_IR_COMPILE_DEADLINE,
 };
 pub use lend::{
     lend, lend_at, lend_by_download, lend_host_in_place, scan_f32_grads_by_lend, GradScanSummary,

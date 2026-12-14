@@ -156,6 +156,13 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
         "upload_from" => b
             .upload_from(&[1], DType::F32, Box::new(NoSource))
             .map(|_| ()),
+        "execute_ir" => b
+            .execute_ir(
+                "execute_ir",
+                &ojas_core::ir::ops::sqrt_forward(&t).unwrap(),
+                &[&t],
+            )
+            .map(|_| ()),
         "permute" => b.permute(&t, &[0usize]).map(|_| ()),
         "embedding_forward" => b.embedding_forward(&t, &t).map(|_| ()),
         "embedding_backward" => b.embedding_backward(&t, &t, &t).map(|_| ()),

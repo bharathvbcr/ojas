@@ -51,6 +51,15 @@ pub enum HostSlice<'a> {
     Bf16(&'a [u16]),
     /// IEEE half bits.
     F16(&'a [u16]),
+    F64(&'a [f64]),
+    Fp8E4M3(&'a [u8]),
+    Fp8E5M2(&'a [u8]),
+    I8(&'a [i8]),
+    I16(&'a [i16]),
+    I32(&'a [i32]),
+    I64(&'a [i64]),
+    U8(&'a [u8]),
+    Bool(&'a [u8]),
 }
 
 impl HostSlice<'_> {
@@ -60,6 +69,15 @@ impl HostSlice<'_> {
             HostSlice::U32(_) => DType::U32,
             HostSlice::Bf16(_) => DType::Bf16,
             HostSlice::F16(_) => DType::F16,
+            HostSlice::F64(_) => DType::F64,
+            HostSlice::Fp8E4M3(_) => DType::Fp8E4M3,
+            HostSlice::Fp8E5M2(_) => DType::Fp8E5M2,
+            HostSlice::I8(_) => DType::I8,
+            HostSlice::I16(_) => DType::I16,
+            HostSlice::I32(_) => DType::I32,
+            HostSlice::I64(_) => DType::I64,
+            HostSlice::U8(_) => DType::U8,
+            HostSlice::Bool(_) => DType::Bool,
         }
     }
 
@@ -69,6 +87,15 @@ impl HostSlice<'_> {
             HostSlice::F32(v) => v.len(),
             HostSlice::U32(v) => v.len(),
             HostSlice::Bf16(v) | HostSlice::F16(v) => v.len(),
+            HostSlice::F64(v) => v.len(),
+            HostSlice::Fp8E4M3(v)
+            | HostSlice::Fp8E5M2(v)
+            | HostSlice::U8(v)
+            | HostSlice::Bool(v) => v.len(),
+            HostSlice::I8(v) => v.len(),
+            HostSlice::I16(v) => v.len(),
+            HostSlice::I32(v) => v.len(),
+            HostSlice::I64(v) => v.len(),
         }
     }
 
@@ -540,6 +567,17 @@ mod tests {
                 HostSlice::F32(v) => self.total += v.iter().map(|&x| f64::from(x)).sum::<f64>(),
                 HostSlice::U32(v) => self.total += v.iter().map(|&x| f64::from(x)).sum::<f64>(),
                 HostSlice::Bf16(v) | HostSlice::F16(v) => self.halves.extend_from_slice(v),
+                HostSlice::F64(v) => self.total += v.iter().sum::<f64>(),
+                HostSlice::I8(v) => self.total += v.iter().map(|&x| f64::from(x)).sum::<f64>(),
+                HostSlice::I16(v) => self.total += v.iter().map(|&x| f64::from(x)).sum::<f64>(),
+                HostSlice::I32(v) => self.total += v.iter().map(|&x| f64::from(x)).sum::<f64>(),
+                HostSlice::I64(v) => self.total += v.iter().map(|&x| x as f64).sum::<f64>(),
+                HostSlice::U8(v)
+                | HostSlice::Bool(v)
+                | HostSlice::Fp8E4M3(v)
+                | HostSlice::Fp8E5M2(v) => {
+                    self.total += v.iter().map(|&x| f64::from(x)).sum::<f64>();
+                }
             }
             Ok(())
         }
@@ -683,6 +721,15 @@ mod tests {
                 HostSlice::F32(v) => v.as_ptr() as usize,
                 HostSlice::U32(v) => v.as_ptr() as usize,
                 HostSlice::Bf16(v) | HostSlice::F16(v) => v.as_ptr() as usize,
+                HostSlice::F64(v) => v.as_ptr() as usize,
+                HostSlice::I8(v) => v.as_ptr() as usize,
+                HostSlice::I16(v) => v.as_ptr() as usize,
+                HostSlice::I32(v) => v.as_ptr() as usize,
+                HostSlice::I64(v) => v.as_ptr() as usize,
+                HostSlice::U8(v)
+                | HostSlice::Bool(v)
+                | HostSlice::Fp8E4M3(v)
+                | HostSlice::Fp8E5M2(v) => v.as_ptr() as usize,
             });
             Ok(())
         }

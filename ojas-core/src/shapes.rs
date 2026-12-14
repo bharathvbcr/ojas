@@ -2268,36 +2268,55 @@ pub fn concat_dims(inputs: &[&Tensor], axis: usize) -> Result<ConcatDims, OjasEr
 }
 
 /// [`crate::BackendFloat::fill`]: refused in this order. A `shape` with a zero
-/// extent is [`OjasError::Shape`] (rank 0 is one element); then a `dtype` of
-/// `F16` is a [`OjasError::Dtype`] naming `F32` (`F32`, `Bf16` and `U32` are
-/// accepted); then element and byte counts that overflow `usize` are
-/// [`OjasError::OutOfRange`]; and then the value, which must be
-/// finite ([`OjasError::NonFinite`], as no op takes or stores a NaN or an
-/// infinity) and exactly representable in `dtype`: any finite `f32` for
-/// `F32`; one a bf16 holds bit for bit for `Bf16`; an integer in `0..2^32`
-/// for `U32` (`-0.0` is 0). Anything else is [`OjasError::OutOfRange`], never
-/// rounded or truncated. Returns the element count.
+/// extent is [`OjasError::Shape`] (rank 0 is one element); then element and
+/// byte counts that overflow `usize` are [`OjasError::OutOfRange`]; and then
+/// the value, which must be finite ([`OjasError::NonFinite`], as no op takes
+/// or stores a NaN or an infinity) and exactly representable in `dtype`: any
+/// finite `f32` for `F32`/`F64`; one a bf16 holds bit for bit for `Bf16`; one
+/// an IEEE-754 binary16 holds bit for bit for `F16`; one an FP8 format holds
+/// bit for bit for `Fp8E4M3`/`Fp8E5M2`; an integer in range for signed and
+/// unsigned integer dtypes (`-0.0` is 0); or `0.0`/`1.0` for `Bool`. Anything
+/// else is [`OjasError::OutOfRange`], never rounded or truncated. Returns the
+/// element count.
 pub fn fill_dims(shape: &[usize], dtype: DType, value: f32) -> Result<usize, OjasError> {
     const OP: &str = FILL;
     if shape.contains(&0) {
         return Err(refuse(OP, "empty tensor"));
-    }
-    if dtype == DType::F16 {
-        return Err(OjasError::Dtype {
-            op: OP,
-            expected: DType::F32,
-            got: dtype,
-        });
     }
     let n = sized_product(OP, shape, dtype.size())?;
     if !value.is_finite() {
         return Err(OjasError::NonFinite { op: OP });
     }
     match dtype {
+        DType::F32 | DType::F64 => {}
         DType::Bf16 if round_f32_to_bf16(value).to_bits() != value.to_bits() => {
             return Err(too_large(
                 OP,
                 format!("{value:e} is not exactly representable in bf16"),
+            ));
+        }
+        DType::F16 if crate::dtype::round_f32_to_f16(value).to_bits() != value.to_bits() => {
+            return Err(too_large(
+                OP,
+                format!("{value:e} is not exactly representable in f16"),
+            ));
+        }
+        DType::Fp8E4M3
+            if crate::dtype::fp8_e4m3_to_f32(crate::dtype::f32_to_fp8_e4m3(value)).to_bits()
+                != value.to_bits() =>
+        {
+            return Err(too_large(
+                OP,
+                format!("{value:e} is not exactly representable in fp8_e4m3"),
+            ));
+        }
+        DType::Fp8E5M2
+            if crate::dtype::fp8_e5m2_to_f32(crate::dtype::f32_to_fp8_e5m2(value)).to_bits()
+                != value.to_bits() =>
+        {
+            return Err(too_large(
+                OP,
+                format!("{value:e} is not exactly representable in fp8_e5m2"),
             ));
         }
         DType::U32 if value.fract() != 0.0 || value < 0.0 || value >= 4_294_967_296.0 => {
@@ -2305,6 +2324,45 @@ pub fn fill_dims(shape: &[usize], dtype: DType, value: f32) -> Result<usize, Oja
                 OP,
                 format!("{value:e} is not an integer in 0..2^32"),
             ));
+        }
+        DType::U8 if value.fract() != 0.0 || value < 0.0 || value > 255.0 => {
+            return Err(too_large(
+                OP,
+                format!("{value:e} is not an integer in 0..=255"),
+            ));
+        }
+        DType::I8 if value.fract() != 0.0 || !(-128.0..=127.0).contains(&value) => {
+            return Err(too_large(
+                OP,
+                format!("{value:e} is not an integer in -128..=127"),
+            ));
+        }
+        DType::I16 if value.fract() != 0.0 || !(-32768.0..=32767.0).contains(&value) => {
+            return Err(too_large(
+                OP,
+                format!("{value:e} is not an integer in -32768..=32767"),
+            ));
+        }
+        DType::I32
+            if value.fract() != 0.0 || !(-2_147_483_648.0..2_147_483_648.0).contains(&value) =>
+        {
+            return Err(too_large(
+                OP,
+                format!("{value:e} is not an integer in -2^31..2^31"),
+            ));
+        }
+        DType::I64
+            if value.fract() != 0.0
+                || !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0)
+                    .contains(&value) =>
+        {
+            return Err(too_large(
+                OP,
+                format!("{value:e} is not an integer in -2^63..2^63"),
+            ));
+        }
+        DType::Bool if value != 0.0 && value != 1.0 => {
+            return Err(too_large(OP, format!("{value:e} is not a bool (0 or 1)")));
         }
         _ => {}
     }
@@ -6330,10 +6388,22 @@ mod tests {
                 );
             }
         }
-        dtype_err(fill_dims(&[2], DType::F16, 1.0), op, DType::F32, DType::F16);
-        // A zero extent is a shape error whatever the dtype, F16 included,
-        // and before an F16 fill's own refusal.
-        for dtype in [DType::F32, DType::Bf16, DType::U32, DType::F16] {
+        // F16 takes values representable bit-for-bit in IEEE-754 binary16.
+        for value in [0.0, -0.0, 1.0, -2.5, 0.5, 65504.0] {
+            assert_eq!(fill_dims(&[2], DType::F16, value).unwrap(), 2, "{value}");
+        }
+        for value in [0.1, 1.0 + f32::EPSILON, 65536.0, f32::MAX] {
+            range_err(fill_dims(&[2], DType::F16, value), op, "f16");
+        }
+        // New standard dtypes accept exact values and refuse non-representable ones.
+        assert_eq!(fill_dims(&[3], DType::F64, 1.25).unwrap(), 3);
+        assert_eq!(fill_dims(&[3], DType::I8, -128.0).unwrap(), 3);
+        range_err(fill_dims(&[3], DType::I8, 128.0), op, "-128..=127");
+        assert_eq!(fill_dims(&[3], DType::I32, -42.0).unwrap(), 3);
+        assert_eq!(fill_dims(&[3], DType::Bool, 1.0).unwrap(), 3);
+        range_err(fill_dims(&[3], DType::Bool, 2.0), op, "bool");
+        // A zero extent is a shape error whatever the dtype.
+        for dtype in DType::ALL {
             shape_err(fill_dims(&[2, 0], dtype, 1.0), op, "empty tensor");
             shape_err(fill_dims(&[0], dtype, f32::NAN), op, "empty tensor");
         }

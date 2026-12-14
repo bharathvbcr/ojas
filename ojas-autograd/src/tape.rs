@@ -10,6 +10,7 @@
 //! checkpointing).
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use ojas_core::{
     checked_product, inverse_permutation, permute_output_shape, AffineGrad, AttentionOpts,
@@ -63,6 +64,62 @@ impl<T> Grad<T> {
 /// when it was not asked for.
 type CeGradPair = (Option<Tensor>, Option<Tensor>);
 
+/// Options controlling [`Tape::backward_with_grad_opts`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BackwardOptions {
+    /// When `true`, record the backward pass itself as differentiable operations
+    /// on the [`Tape`], storing each leaf's gradient [`Var`] for retrieval via
+    /// [`Tape::grad_var`] so higher-order derivatives (Hessian-vector products,
+    /// gradient penalties) can be differentiated again.
+    pub create_graph: bool,
+}
+
+/// Open, user-extensible differentiable operation that can be recorded onto a
+/// [`Tape`] via [`Tape::apply_custom`].
+pub trait AutogradFunction<B: Backend>: Send + Sync {
+    /// Static operation name used for diagnostics and error reporting.
+    fn name(&self) -> &'static str;
+
+    /// Forward computation on `backend`.
+    fn forward(&self, backend: &B, inputs: &[&Tensor]) -> Result<Tensor, OjasError>;
+
+    /// First-order reverse-mode VJP: return one optional gradient per input.
+    fn backward(
+        &self,
+        backend: &B,
+        inputs: &[&Tensor],
+        output: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<Vec<Option<Tensor>>, OjasError>;
+
+    /// Higher-order reverse-mode VJP (`create_graph = true`): record
+    /// differentiable backward operations onto `tape`, returning one optional
+    /// gradient [`Var`] per input.
+    fn backward_graph(
+        &self,
+        _tape: &mut Tape<B>,
+        _inputs: &[Var],
+        _output: Var,
+        _grad_output: Var,
+    ) -> Result<Vec<Option<Var>>, OjasError> {
+        Err(OjasError::Unsupported {
+            op: self.name(),
+            detail: "custom AutogradFunction does not implement backward_graph for create_graph"
+                .to_string(),
+        })
+    }
+}
+
+/// Cloneable wrapper around `Arc<dyn AutogradFunction<B>>` that does not
+/// require `B: Clone`.
+struct CustomFn<B: Backend>(Arc<dyn AutogradFunction<B>>);
+
+impl<B: Backend> Clone for CustomFn<B> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
 /// One recorded op: its input indices and whatever its backward needs.
 ///
 /// [`Tape::run_op`] computes a record's value from its inputs, so the same
@@ -70,8 +127,7 @@ type CeGradPair = (Option<Tensor>, Option<Tensor>);
 /// segment is recomputed. Tensors a forward returns beside its value
 /// (`lse`, `scales`, `checkpoints`, `grads`) are `None` until it runs; a
 /// checkpointed segment keeps its records with them dropped.
-#[derive(Clone)]
-enum Rec {
+enum Rec<B: Backend> {
     Leaf,
     /// A leaf that takes no gradient ([`Tape::frozen_leaf`]).
     Frozen,
@@ -460,9 +516,387 @@ enum Rec {
         ones: Tensor,
         eps: f32,
     },
+    /// Differentiable spread of `reduce_sum_backward` (recorded during `create_graph`).
+    ReduceSumSpread {
+        x: usize,
+        axis: usize,
+        in_shape: Vec<usize>,
+    },
+    /// Differentiable spread of `reduce_mean_backward` (recorded during `create_graph`).
+    ReduceMeanSpread {
+        x: usize,
+        axis: usize,
+        in_shape: Vec<usize>,
+    },
+    /// User-defined [`AutogradFunction`] node.
+    Custom {
+        inputs: Vec<usize>,
+        out: usize,
+        func: CustomFn<B>,
+    },
 }
 
-impl Rec {
+impl<B: Backend> Clone for Rec<B> {
+    fn clone(&self) -> Self {
+        match self {
+            Rec::Leaf => Rec::Leaf,
+            Rec::Frozen => Rec::Frozen,
+            Rec::Embed { table, ids } => Rec::Embed {
+                table: *table,
+                ids: ids.clone(),
+            },
+            Rec::Linear { x, w } => Rec::Linear { x: *x, w: *w },
+            Rec::LinearAcc { base, x, w } => Rec::LinearAcc {
+                base: *base,
+                x: *x,
+                w: *w,
+            },
+            Rec::LinearQ { x, q } => Rec::LinearQ {
+                x: *x,
+                q: q.clone(),
+            },
+            Rec::Rms { x, w, eps } => Rec::Rms {
+                x: *x,
+                w: *w,
+                eps: *eps,
+            },
+            Rec::Rope { x, cos, sin } => Rec::Rope {
+                x: *x,
+                cos: cos.clone(),
+                sin: sin.clone(),
+            },
+            Rec::Sdpa {
+                q,
+                k,
+                v,
+                out,
+                lse,
+                window,
+            } => Rec::Sdpa {
+                q: *q,
+                k: *k,
+                v: *v,
+                out: *out,
+                lse: lse.clone(),
+                window: *window,
+            },
+            Rec::Attn {
+                q,
+                k,
+                v,
+                bias,
+                key_lens,
+                out,
+                lse,
+                causal,
+                window,
+                scale,
+                radius,
+            } => Rec::Attn {
+                q: *q,
+                k: *k,
+                v: *v,
+                bias: *bias,
+                key_lens: key_lens.clone(),
+                out: *out,
+                lse: lse.clone(),
+                causal: *causal,
+                window: *window,
+                scale: *scale,
+                radius: *radius,
+            },
+            Rec::Gate {
+                x,
+                w,
+                b,
+                attn,
+                scales,
+            } => Rec::Gate {
+                x: *x,
+                w: *w,
+                b: *b,
+                attn: *attn,
+                scales: scales.clone(),
+            },
+            Rec::Vres { v, v0, lambda } => Rec::Vres {
+                v: *v,
+                v0: *v0,
+                lambda: *lambda,
+            },
+            Rec::Gdn {
+                q,
+                k,
+                v,
+                g,
+                beta,
+                checkpoints,
+            } => Rec::Gdn {
+                q: *q,
+                k: *k,
+                v: *v,
+                g: *g,
+                beta: *beta,
+                checkpoints: checkpoints.clone(),
+            },
+            Rec::Silu { x } => Rec::Silu { x: *x },
+            Rec::Sigmoid { x } => Rec::Sigmoid { x: *x },
+            Rec::GdnDecay { a, a_log, dt_bias } => Rec::GdnDecay {
+                a: *a,
+                a_log: *a_log,
+                dt_bias: *dt_bias,
+            },
+            Rec::Conv1d { x, w } => Rec::Conv1d { x: *x, w: *w },
+            Rec::GatedRms { x, z, w, eps } => Rec::GatedRms {
+                x: *x,
+                z: *z,
+                w: *w,
+                eps: *eps,
+            },
+            Rec::RopePartial { x, cos, sin } => Rec::RopePartial {
+                x: *x,
+                cos: cos.clone(),
+                sin: sin.clone(),
+            },
+            Rec::Mul { a, b } => Rec::Mul { a: *a, b: *b },
+            Rec::Add { x, y } => Rec::Add { x: *x, y: *y },
+            Rec::Conv2d { x, w, b, params } => Rec::Conv2d {
+                x: *x,
+                w: *w,
+                b: *b,
+                params: *params,
+            },
+            Rec::ConvTranspose2d { x, w, b, params } => Rec::ConvTranspose2d {
+                x: *x,
+                w: *w,
+                b: *b,
+                params: *params,
+            },
+            Rec::MaxPool2d { x, kernel, stride } => Rec::MaxPool2d {
+                x: *x,
+                kernel: *kernel,
+                stride: *stride,
+            },
+            Rec::AvgPool2d { x, kernel, stride } => Rec::AvgPool2d {
+                x: *x,
+                kernel: *kernel,
+                stride: *stride,
+            },
+            Rec::BatchNorm2d {
+                x,
+                w,
+                b,
+                running_mean,
+                running_var,
+                training,
+                momentum,
+                eps,
+                saved,
+                updated,
+            } => Rec::BatchNorm2d {
+                x: *x,
+                w: *w,
+                b: *b,
+                running_mean: running_mean.clone(),
+                running_var: running_var.clone(),
+                training: *training,
+                momentum: *momentum,
+                eps: *eps,
+                saved: saved.clone(),
+                updated: updated.clone(),
+            },
+            Rec::LayerNorm { x, w, b, eps } => Rec::LayerNorm {
+                x: *x,
+                w: *w,
+                b: *b,
+                eps: *eps,
+            },
+            Rec::ChannelLayerNorm { x, w, b, eps } => Rec::ChannelLayerNorm {
+                x: *x,
+                w: *w,
+                b: *b,
+                eps: *eps,
+            },
+            Rec::Gelu { x } => Rec::Gelu { x: *x },
+            Rec::LinearBias { x, w, b } => Rec::LinearBias {
+                x: *x,
+                w: *w,
+                b: *b,
+            },
+            Rec::BroadcastAdd { a, b } => Rec::BroadcastAdd { a: *a, b: *b },
+            Rec::BroadcastMul { a, b } => Rec::BroadcastMul { a: *a, b: *b },
+            Rec::Scale { x, scale } => Rec::Scale {
+                x: *x,
+                scale: *scale,
+            },
+            Rec::Softmax { x, out } => Rec::Softmax { x: *x, out: *out },
+            Rec::Ce {
+                logits,
+                targets,
+                ignore,
+            } => Rec::Ce {
+                logits: *logits,
+                targets: targets.clone(),
+                ignore: *ignore,
+            },
+            Rec::LinearCe {
+                x,
+                w,
+                targets,
+                ignore,
+                chunk,
+                grads,
+            } => Rec::LinearCe {
+                x: *x,
+                w: *w,
+                targets: targets.clone(),
+                ignore: *ignore,
+                chunk: *chunk,
+                grads: grads.clone(),
+            },
+            Rec::Reshape {
+                src,
+                src_shape,
+                shape,
+            } => Rec::Reshape {
+                src: *src,
+                src_shape: src_shape.clone(),
+                shape: shape.clone(),
+            },
+            Rec::Permute { src, inverse } => Rec::Permute {
+                src: *src,
+                inverse: inverse.clone(),
+            },
+            Rec::Checkpoint { seg, part } => Rec::Checkpoint {
+                seg: *seg,
+                part: *part,
+            },
+            Rec::Sub { a, b } => Rec::Sub { a: *a, b: *b },
+            Rec::Div { a, b } => Rec::Div { a: *a, b: *b },
+            Rec::Pow { x, exponent } => Rec::Pow {
+                x: *x,
+                exponent: *exponent,
+            },
+            Rec::Sqrt { x, out } => Rec::Sqrt { x: *x, out: *out },
+            Rec::Exp { x, out } => Rec::Exp { x: *x, out: *out },
+            Rec::Log { x } => Rec::Log { x: *x },
+            Rec::Dropout {
+                x,
+                p,
+                seed,
+                stream,
+                mask,
+            } => Rec::Dropout {
+                x: *x,
+                p: *p,
+                seed: *seed,
+                stream: *stream,
+                mask: mask.clone(),
+            },
+            Rec::MseLoss { pred, target } => Rec::MseLoss {
+                pred: *pred,
+                target: *target,
+            },
+            Rec::L1Loss { pred, target } => Rec::L1Loss {
+                pred: *pred,
+                target: *target,
+            },
+            Rec::HuberLoss {
+                pred,
+                target,
+                delta,
+            } => Rec::HuberLoss {
+                pred: *pred,
+                target: *target,
+                delta: *delta,
+            },
+            Rec::GroupNorm {
+                x,
+                w,
+                b,
+                groups,
+                eps,
+            } => Rec::GroupNorm {
+                x: *x,
+                w: *w,
+                b: *b,
+                groups: *groups,
+                eps: *eps,
+            },
+            Rec::Bilinear {
+                x,
+                out_size,
+                align_corners,
+            } => Rec::Bilinear {
+                x: *x,
+                out_size: *out_size,
+                align_corners: *align_corners,
+            },
+            Rec::RopeInterleaved { x, cos, sin } => Rec::RopeInterleaved {
+                x: *x,
+                cos: cos.clone(),
+                sin: sin.clone(),
+            },
+            Rec::Concat { inputs, axis, lens } => Rec::Concat {
+                inputs: inputs.clone(),
+                axis: *axis,
+                lens: lens.clone(),
+            },
+            Rec::Slice {
+                x,
+                axis,
+                start,
+                len,
+                in_shape,
+            } => Rec::Slice {
+                x: *x,
+                axis: *axis,
+                start: *start,
+                len: *len,
+                in_shape: in_shape.clone(),
+            },
+            Rec::Relu { x } => Rec::Relu { x: *x },
+            Rec::Tanh { x, out } => Rec::Tanh { x: *x, out: *out },
+            Rec::ReduceSum { x, axis, in_shape } => Rec::ReduceSum {
+                x: *x,
+                axis: *axis,
+                in_shape: in_shape.clone(),
+            },
+            Rec::ReduceMean { x, axis, in_shape } => Rec::ReduceMean {
+                x: *x,
+                axis: *axis,
+                in_shape: in_shape.clone(),
+            },
+            Rec::GeluTanh { x } => Rec::GeluTanh { x: *x },
+            Rec::SeqMean { x, key_lens } => Rec::SeqMean {
+                x: *x,
+                key_lens: key_lens.clone(),
+            },
+            Rec::L2Norm { x, eps } => Rec::L2Norm { x: *x, eps: *eps },
+            Rec::RmsOnes { x, ones, eps } => Rec::RmsOnes {
+                x: *x,
+                ones: ones.clone(),
+                eps: *eps,
+            },
+            Rec::ReduceSumSpread { x, axis, in_shape } => Rec::ReduceSumSpread {
+                x: *x,
+                axis: *axis,
+                in_shape: in_shape.clone(),
+            },
+            Rec::ReduceMeanSpread { x, axis, in_shape } => Rec::ReduceMeanSpread {
+                x: *x,
+                axis: *axis,
+                in_shape: in_shape.clone(),
+            },
+            Rec::Custom { inputs, out, func } => Rec::Custom {
+                inputs: inputs.clone(),
+                out: *out,
+                func: func.clone(),
+            },
+        }
+    }
+}
+
+impl<B: Backend> Rec<B> {
     /// The same record with every node index `i >= from` moved to
     /// `i - from + to`: a segment recorded from `from`, replayed from `to`.
     fn moved(self, from: usize, to: usize) -> Self {
@@ -804,6 +1238,21 @@ impl Rec {
                 target: m(target),
                 delta,
             },
+            Rec::ReduceSumSpread { x, axis, in_shape } => Rec::ReduceSumSpread {
+                x: m(x),
+                axis,
+                in_shape,
+            },
+            Rec::ReduceMeanSpread { x, axis, in_shape } => Rec::ReduceMeanSpread {
+                x: m(x),
+                axis,
+                in_shape,
+            },
+            Rec::Custom { inputs, out, func } => Rec::Custom {
+                inputs: inputs.into_iter().map(m).collect(),
+                out: m(out),
+                func,
+            },
         }
     }
 
@@ -829,9 +1278,9 @@ impl Rec {
 /// A checkpointed segment: its records as they were made from node `start`
 /// on, which of those nodes are its outputs, and the output gradients the
 /// backward walk gathers until part 0 replays it.
-struct Segment {
+struct Segment<B: Backend> {
     start: usize,
-    ops: Vec<Rec>,
+    ops: Vec<Rec<B>>,
     /// Offsets of the outputs from `start`.
     outputs: Vec<usize>,
     /// One slot per output.
@@ -850,9 +1299,10 @@ pub struct Tape<B: Backend = CpuBackend> {
     generation: u64,
     values: Vec<Tensor>,
     grads: Vec<Option<Tensor>>,
+    grad_vars: Vec<Option<Var>>,
     taken: Vec<bool>,
-    ops: Vec<Rec>,
-    segments: Vec<Segment>,
+    ops: Vec<Rec<B>>,
+    segments: Vec<Segment<B>>,
     /// Set while [`Tape::checkpoint`] records a segment, where a nested
     /// checkpoint is refused.
     in_segment: bool,
@@ -878,6 +1328,7 @@ impl<B: Backend> Tape<B> {
             generation: 0,
             values: Vec::new(),
             grads: Vec::new(),
+            grad_vars: Vec::new(),
             taken: Vec::new(),
             ops: Vec::new(),
             segments: Vec::new(),
@@ -926,12 +1377,14 @@ impl<B: Backend> Tape<B> {
         self.dequants = 0;
         self.values.clear();
         self.grads.clear();
+        self.grad_vars.clear();
         self.taken.clear();
         self.ops.clear();
         self.segments.clear();
         self.consumed.clear();
         self.values.shrink_to_fit();
         self.grads.shrink_to_fit();
+        self.grad_vars.shrink_to_fit();
         self.taken.shrink_to_fit();
         self.ops.shrink_to_fit();
         self.segments.shrink_to_fit();
@@ -944,6 +1397,7 @@ impl<B: Backend> Tape<B> {
     /// pass can run on the same recorded graph.
     pub fn clear_grads(&mut self) {
         self.grads.iter_mut().for_each(|slot| *slot = None);
+        self.grad_vars.iter_mut().for_each(|slot| *slot = None);
         self.taken.iter_mut().for_each(|t| *t = false);
         self.backward_ran = false;
     }
@@ -1024,6 +1478,52 @@ impl<B: Backend> Tape<B> {
             return Ok(Grad::Taken);
         }
         Ok(Grad::NotComputed)
+    }
+
+    /// The differentiable [`Var`] representing `var`'s gradient, produced by
+    /// [`Tape::backward_with_grad_opts`] with `create_graph: true`.
+    ///
+    /// Downstream operations on the returned `Var` are recorded on the same
+    /// tape so a subsequent backward pass computes higher-order derivatives
+    /// (such as Hessian-vector products or gradient penalties).
+    pub fn grad_var(&self, var: Var) -> Result<Grad<Var>, OjasError> {
+        let idx = self.index(var, "Tape::grad_var")?;
+        if self.is_frozen(idx) {
+            return Ok(Grad::Frozen);
+        }
+        if let Some(gv) = self.grad_vars[idx] {
+            return Ok(Grad::Present(gv));
+        }
+        Ok(Grad::NotComputed)
+    }
+
+    /// Execute a user-defined [`AutogradFunction`] forward pass and record an
+    /// open `Rec::Custom` node on the tape.
+    ///
+    /// Works seamlessly with both first-order backward passes and higher-order
+    /// `create_graph: true` passes (when the function implements
+    /// [`AutogradFunction::backward_graph`]).
+    pub fn apply_custom(
+        &mut self,
+        func: Arc<dyn AutogradFunction<B>>,
+        inputs: &[Var],
+    ) -> Result<Var, OjasError> {
+        let mut indices = Vec::with_capacity(inputs.len());
+        for &v in inputs {
+            indices.push(self.index(v, func.name())?);
+        }
+        let input_refs: Vec<&Tensor> = indices.iter().map(|&i| &self.values[i]).collect();
+        let out = func.forward(&self.backend, &input_refs)?;
+        let out = self.place(out)?;
+        let out_idx = self.values.len();
+        Ok(self.push(
+            out,
+            Rec::Custom {
+                inputs: indices,
+                out: out_idx,
+                func: CustomFn(func),
+            },
+        ))
     }
 
     /// Move `var`'s gradient out of the tape without copying it.
@@ -2035,7 +2535,7 @@ impl<B: Backend> Tape<B> {
 
     /// Run `rec`'s forward on the backend and push the value with the
     /// completed record. Nothing is pushed on an error.
-    fn record(&mut self, rec: Rec) -> Result<Var, OjasError> {
+    fn record(&mut self, rec: Rec<B>) -> Result<Var, OjasError> {
         if let Rec::LinearAcc { base, x, w } = rec {
             return self.record_linear_acc(base, x, w);
         }
@@ -2102,7 +2602,7 @@ impl<B: Backend> Tape<B> {
     /// its value, and the record with what that forward returned beside it.
     /// It is the only place an op's forward runs, so a replayed segment
     /// computes exactly what its first recording did.
-    fn run_op(&self, rec: Rec) -> Result<(Tensor, Rec), OjasError> {
+    fn run_op(&self, rec: Rec<B>) -> Result<(Tensor, Rec<B>), OjasError> {
         let v = &self.values;
         let be = &self.backend;
         Ok(match rec {
@@ -2452,6 +2952,31 @@ impl<B: Backend> Tape<B> {
             Rec::Permute { src, ref inverse } => {
                 (be.permute(&v[src], &inverse_permutation(inverse))?, rec)
             }
+            Rec::ReduceSumSpread {
+                x,
+                axis,
+                ref in_shape,
+            } => (be.reduce_sum_backward(&v[x], in_shape, axis)?, rec),
+            Rec::ReduceMeanSpread {
+                x,
+                axis,
+                ref in_shape,
+            } => (be.reduce_mean_backward(&v[x], in_shape, axis)?, rec),
+            Rec::Custom {
+                ref inputs,
+                ref func,
+                ..
+            } => {
+                let in_refs: Vec<&Tensor> = inputs.iter().map(|&idx| &v[idx]).collect();
+                let y = func.0.forward(be, &in_refs)?;
+                let out = v.len();
+                let rec = Rec::Custom {
+                    inputs: inputs.clone(),
+                    out,
+                    func: func.clone(),
+                };
+                (y, rec)
+            }
         })
     }
 
@@ -2625,6 +3150,22 @@ impl<B: Backend> Tape<B> {
     /// [`Tape::clear_grads`] or [`Tape::clear`] is refused with
     /// [`OjasError::Unsupported`].
     pub fn backward_with_grad(&mut self, var: Var, grad: Tensor) -> Result<(), OjasError> {
+        self.backward_with_grad_opts(var, grad, BackwardOptions::default())
+    }
+
+    /// Like [`Tape::backward_with_grad`], with explicit [`BackwardOptions`].
+    ///
+    /// When `opts.create_graph` is `true`, the backward pass is itself recorded
+    /// as differentiable operations on this tape: leaf gradient [`Var`]s can be
+    /// retrieved via [`Tape::grad_var`], composed into higher-order objectives
+    /// (Hessian-vector products, gradient penalties), and differentiated again
+    /// after calling [`Tape::clear_grads`].
+    pub fn backward_with_grad_opts(
+        &mut self,
+        var: Var,
+        grad: Tensor,
+        opts: BackwardOptions,
+    ) -> Result<(), OjasError> {
         const OP: &str = "Tape::backward_with_grad";
         if self.backward_ran {
             return Err(OjasError::Unsupported {
@@ -2645,6 +3186,7 @@ impl<B: Backend> Tape<B> {
             });
         }
         self.grads.iter_mut().for_each(|slot| *slot = None);
+        self.grad_vars.iter_mut().for_each(|slot| *slot = None);
         self.taken.iter_mut().for_each(|t| *t = false);
         if !self.ops[..=root]
             .iter()
@@ -2654,7 +3196,353 @@ impl<B: Backend> Tape<B> {
             return Ok(());
         }
         let grad = self.place(grad)?;
-        self.run_backward(root, grad, None)
+        if opts.create_graph {
+            self.run_backward_graph(root, grad)
+        } else {
+            self.run_backward(root, grad, None)
+        }
+    }
+
+    fn var_at(&self, index: usize) -> Var {
+        Var {
+            index,
+            tape_id: self.tape_id,
+            generation: self.generation,
+        }
+    }
+
+    /// Accumulate a differentiable gradient `Var` into node `target` during
+    /// `create_graph = true`.
+    fn acc_graph(
+        &mut self,
+        gvars: &mut [Option<Var>],
+        target: usize,
+        g: Var,
+    ) -> Result<(), OjasError> {
+        if self.is_frozen(target) {
+            return Ok(());
+        }
+        if let Some(prev) = gvars[target] {
+            let sum = self.add(prev, g)?;
+            gvars[target] = Some(sum);
+        } else {
+            gvars[target] = Some(g);
+        }
+        Ok(())
+    }
+
+    /// Differentiable reverse-mode walk (`create_graph = true`).
+    fn run_backward_graph(&mut self, root: usize, grad: Tensor) -> Result<(), OjasError> {
+        let seed_var = self.frozen_leaf(grad)?;
+        let mut gvars: Vec<Option<Var>> = vec![None; root + 1];
+        gvars[root] = Some(seed_var);
+
+        let walked = (|| -> Result<(), OjasError> {
+            for index in (0..=root).rev() {
+                let Some(gv) = gvars[index] else {
+                    continue;
+                };
+                let op = self.ops[index].clone();
+                self.backward_one_graph(op, gv, &mut gvars)?;
+            }
+            for (i, gv_opt) in gvars.into_iter().enumerate() {
+                if matches!(self.ops[i], Rec::Leaf) {
+                    if let Some(gv) = gv_opt {
+                        self.grad_vars[i] = Some(gv);
+                        self.grads[i] = Some(self.values[gv.index].clone());
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        if walked.is_err() {
+            self.clear_grads();
+        } else {
+            self.backward_ran = true;
+        }
+        walked
+    }
+
+    /// Differentiable VJP for one recorded op (`create_graph = true`).
+    fn backward_one_graph(
+        &mut self,
+        op: Rec<B>,
+        g: Var,
+        gvars: &mut [Option<Var>],
+    ) -> Result<(), OjasError> {
+        const OP: &str = "Tape::backward_with_grad_opts";
+        match op {
+            Rec::Leaf | Rec::Frozen => Ok(()),
+            Rec::Add { x, y } => {
+                self.acc_graph(gvars, x, g)?;
+                self.acc_graph(gvars, y, g)
+            }
+            Rec::Sub { a, b } => {
+                self.acc_graph(gvars, a, g)?;
+                if !self.is_frozen(b) {
+                    let neg_g = self.scale(g, -1.0)?;
+                    self.acc_graph(gvars, b, neg_g)?;
+                }
+                Ok(())
+            }
+            Rec::Mul { a, b } => {
+                let va = self.var_at(a);
+                let vb = self.var_at(b);
+                if !self.is_frozen(a) {
+                    let ga = self.mul(g, vb)?;
+                    self.acc_graph(gvars, a, ga)?;
+                }
+                if !self.is_frozen(b) {
+                    let gb = self.mul(g, va)?;
+                    self.acc_graph(gvars, b, gb)?;
+                }
+                Ok(())
+            }
+            Rec::Div { a, b } => {
+                let va = self.var_at(a);
+                let vb = self.var_at(b);
+                if !self.is_frozen(a) {
+                    let ga = self.div(g, vb)?;
+                    self.acc_graph(gvars, a, ga)?;
+                }
+                if !self.is_frozen(b) {
+                    let ga_num = self.mul(g, va)?;
+                    let neg_num = self.scale(ga_num, -1.0)?;
+                    let b2 = self.mul(vb, vb)?;
+                    let gb = self.div(neg_num, b2)?;
+                    self.acc_graph(gvars, b, gb)?;
+                }
+                Ok(())
+            }
+            Rec::Scale { x, scale } => {
+                if !self.is_frozen(x) {
+                    let gx = self.scale(g, scale)?;
+                    self.acc_graph(gvars, x, gx)?;
+                }
+                Ok(())
+            }
+            Rec::Pow { x, exponent } => {
+                if self.is_frozen(x) {
+                    return Ok(());
+                }
+                let vx = self.var_at(x);
+                let gx = if exponent == 0.0 {
+                    let z =
+                        self.backend
+                            .fill(self.values[x].shape(), self.values[x].dtype(), 0.0)?;
+                    self.frozen_leaf(z)?
+                } else if exponent == 1.0 {
+                    g
+                } else if exponent == 2.0 {
+                    let two_x = self.scale(vx, 2.0)?;
+                    self.mul(two_x, g)?
+                } else {
+                    let base = self.pow(vx, exponent - 1.0)?;
+                    let scaled = self.scale(base, exponent)?;
+                    self.mul(g, scaled)?
+                };
+                self.acc_graph(gvars, x, gx)
+            }
+            Rec::Sqrt { x, out } => {
+                if !self.is_frozen(x) {
+                    let vo = self.var_at(out);
+                    let two_y = self.scale(vo, 2.0)?;
+                    let gx = self.div(g, two_y)?;
+                    self.acc_graph(gvars, x, gx)?;
+                }
+                Ok(())
+            }
+            Rec::Exp { x, out } => {
+                if !self.is_frozen(x) {
+                    let vo = self.var_at(out);
+                    let gx = self.mul(g, vo)?;
+                    self.acc_graph(gvars, x, gx)?;
+                }
+                Ok(())
+            }
+            Rec::Log { x } => {
+                if !self.is_frozen(x) {
+                    let vx = self.var_at(x);
+                    let gx = self.div(g, vx)?;
+                    self.acc_graph(gvars, x, gx)?;
+                }
+                Ok(())
+            }
+            Rec::Tanh { x, out } => {
+                if !self.is_frozen(x) {
+                    let vo = self.var_at(out);
+                    let y2 = self.mul(vo, vo)?;
+                    let ones = self.backend.fill(
+                        self.values[out].shape(),
+                        self.values[out].dtype(),
+                        1.0,
+                    )?;
+                    let ones_v = self.frozen_leaf(ones)?;
+                    let deriv = self.sub(ones_v, y2)?;
+                    let gx = self.mul(g, deriv)?;
+                    self.acc_graph(gvars, x, gx)?;
+                }
+                Ok(())
+            }
+            Rec::Sigmoid { x } => {
+                if !self.is_frozen(x) {
+                    let vx = self.var_at(x);
+                    let s = self.sigmoid(vx)?;
+                    let ones =
+                        self.backend
+                            .fill(self.values[x].shape(), self.values[x].dtype(), 1.0)?;
+                    let ones_v = self.frozen_leaf(ones)?;
+                    let one_minus_s = self.sub(ones_v, s)?;
+                    let ds = self.mul(s, one_minus_s)?;
+                    let gx = self.mul(g, ds)?;
+                    self.acc_graph(gvars, x, gx)?;
+                }
+                Ok(())
+            }
+            Rec::Silu { x } => {
+                if !self.is_frozen(x) {
+                    let vx = self.var_at(x);
+                    let s = self.sigmoid(vx)?;
+                    let ones =
+                        self.backend
+                            .fill(self.values[x].shape(), self.values[x].dtype(), 1.0)?;
+                    let ones_v = self.frozen_leaf(ones)?;
+                    let one_minus_s = self.sub(ones_v, s)?;
+                    let x_one_minus_s = self.mul(vx, one_minus_s)?;
+                    let one_plus = self.add(ones_v, x_one_minus_s)?;
+                    let deriv = self.mul(s, one_plus)?;
+                    let gx = self.mul(g, deriv)?;
+                    self.acc_graph(gvars, x, gx)?;
+                }
+                Ok(())
+            }
+            Rec::Linear { x, w } => {
+                let vx = self.var_at(x);
+                let vw = self.var_at(w);
+                if !self.is_frozen(x) {
+                    // y = x @ w^T => gx = g @ w = linear(g, w^T)
+                    let wt = self.permute(vw, &[1, 0])?;
+                    let gx = self.linear(g, wt)?;
+                    self.acc_graph(gvars, x, gx)?;
+                }
+                if !self.is_frozen(w) {
+                    // For 2D x [M, in], g [M, out]: gw = g^T @ x = linear(g^T, x^T)
+                    let x_shape = self.values[x].shape().to_vec();
+                    let g_shape = self.values[g.index].shape().to_vec();
+                    let in_f = *x_shape.last().unwrap_or(&1);
+                    let out_f = *g_shape.last().unwrap_or(&1);
+                    let m: usize = checked_product(OP, &x_shape[..x_shape.len() - 1])?;
+                    let x2d = if x_shape.len() == 2 {
+                        vx
+                    } else {
+                        self.reshape(vx, &[m, in_f])?
+                    };
+                    let g2d = if g_shape.len() == 2 {
+                        g
+                    } else {
+                        self.reshape(g, &[m, out_f])?
+                    };
+                    let gt = self.permute(g2d, &[1, 0])?;
+                    let xt = self.permute(x2d, &[1, 0])?;
+                    let gw = self.linear(gt, xt)?;
+                    self.acc_graph(gvars, w, gw)?;
+                }
+                Ok(())
+            }
+            Rec::ReduceSum { x, axis, in_shape } => {
+                if !self.is_frozen(x) {
+                    let gx = self.record(Rec::ReduceSumSpread {
+                        x: g.index,
+                        axis,
+                        in_shape,
+                    })?;
+                    self.acc_graph(gvars, x, gx)?;
+                }
+                Ok(())
+            }
+            Rec::ReduceMean { x, axis, in_shape } => {
+                if !self.is_frozen(x) {
+                    let gx = self.record(Rec::ReduceMeanSpread {
+                        x: g.index,
+                        axis,
+                        in_shape,
+                    })?;
+                    self.acc_graph(gvars, x, gx)?;
+                }
+                Ok(())
+            }
+            Rec::ReduceSumSpread { x, axis, .. } => {
+                if !self.is_frozen(x) {
+                    let gx = self.reduce_sum(g, axis)?;
+                    self.acc_graph(gvars, x, gx)?;
+                }
+                Ok(())
+            }
+            Rec::ReduceMeanSpread { x, axis, .. } => {
+                if !self.is_frozen(x) {
+                    let gx = self.reduce_mean(g, axis)?;
+                    self.acc_graph(gvars, x, gx)?;
+                }
+                Ok(())
+            }
+            Rec::MseLoss { pred, target } => {
+                let n = self.values[pred].num_elements()? as f32;
+                let vp = self.var_at(pred);
+                let vt = self.var_at(target);
+                let diff = self.sub(vp, vt)?;
+                let raw = self.scale(diff, 2.0 / n)?;
+                let g_pred = self.broadcast_mul(raw, g)?;
+                if !self.is_frozen(pred) {
+                    self.acc_graph(gvars, pred, g_pred)?;
+                }
+                if !self.is_frozen(target) {
+                    let g_target = self.scale(g_pred, -1.0)?;
+                    self.acc_graph(gvars, target, g_target)?;
+                }
+                Ok(())
+            }
+            Rec::Reshape { src, src_shape, .. } => {
+                if !self.is_frozen(src) {
+                    let gx = self.reshape(g, &src_shape)?;
+                    self.acc_graph(gvars, src, gx)?;
+                }
+                Ok(())
+            }
+            Rec::Permute { src, inverse } => {
+                if !self.is_frozen(src) {
+                    let gx = self.permute(g, &inverse)?;
+                    self.acc_graph(gvars, src, gx)?;
+                }
+                Ok(())
+            }
+            Rec::Custom { inputs, out, func } => {
+                let in_vars: Vec<Var> = inputs.iter().map(|&idx| self.var_at(idx)).collect();
+                let out_var = self.var_at(out);
+                let grads = func.0.backward_graph(self, &in_vars, out_var, g)?;
+                if grads.len() != inputs.len() {
+                    return Err(OjasError::Backend {
+                        id: self.backend.id(),
+                        detail: format!(
+                            "{}: backward_graph returned {} grads for {} inputs",
+                            func.0.name(),
+                            grads.len(),
+                            inputs.len()
+                        ),
+                    });
+                }
+                for (idx, g_opt) in inputs.into_iter().zip(grads) {
+                    if let Some(gi) = g_opt {
+                        self.acc_graph(gvars, idx, gi)?;
+                    }
+                }
+                Ok(())
+            }
+            _ => Err(OjasError::Unsupported {
+                op: OP,
+                detail: "create_graph is not implemented for this recorded op".to_string(),
+            }),
+        }
     }
 
     fn run_backward(
@@ -2784,6 +3672,7 @@ impl<B: Backend> Tape<B> {
     fn truncate(&mut self, len: usize) {
         self.values.truncate(len);
         self.grads.truncate(len);
+        self.grad_vars.truncate(len);
         self.taken.truncate(len);
         self.ops.truncate(len);
         self.consumed.truncate(len);
@@ -2792,7 +3681,7 @@ impl<B: Backend> Tape<B> {
     /// The record at `index`, for one backward step. A fused cross-entropy's
     /// stored gradients are moved out rather than shared, so the gradient
     /// it hands to a leaf has no other owner.
-    fn op_for_backward(&mut self, index: usize) -> Rec {
+    fn op_for_backward(&mut self, index: usize) -> Rec<B> {
         let mut op = self.ops[index].clone();
         if let (Rec::LinearCe { grads: stored, .. }, Rec::LinearCe { grads, .. }) =
             (&mut self.ops[index], &mut op)
@@ -2802,7 +3691,12 @@ impl<B: Backend> Tape<B> {
         op
     }
 
-    fn backward_one(&mut self, op: Rec, grad: &Tensor, seed: Option<f32>) -> Result<(), OjasError> {
+    fn backward_one(
+        &mut self,
+        op: Rec<B>,
+        grad: &Tensor,
+        seed: Option<f32>,
+    ) -> Result<(), OjasError> {
         match op {
             Rec::Leaf | Rec::Frozen => Ok(()),
             // `walk` replays segments itself and never passes one here.
@@ -3435,6 +4329,38 @@ impl<B: Backend> Tape<B> {
                 }
                 Ok(())
             }
+            Rec::ReduceSumSpread { x, axis, .. } => {
+                let gx = self.backend.reduce_sum(grad, axis)?;
+                self.acc(x, gx)
+            }
+            Rec::ReduceMeanSpread { x, axis, .. } => {
+                let gx = self.backend.reduce_mean(grad, axis)?;
+                self.acc(x, gx)
+            }
+            Rec::Custom { inputs, out, func } => {
+                let in_vals: Vec<Tensor> =
+                    inputs.iter().map(|&idx| self.values[idx].clone()).collect();
+                let in_refs: Vec<&Tensor> = in_vals.iter().collect();
+                let out_val = self.values[out].clone();
+                let grads = func.0.backward(&self.backend, &in_refs, &out_val, grad)?;
+                if grads.len() != inputs.len() {
+                    return Err(OjasError::Backend {
+                        id: self.backend.id(),
+                        detail: format!(
+                            "{}: backward returned {} grads for {} inputs",
+                            func.0.name(),
+                            grads.len(),
+                            inputs.len()
+                        ),
+                    });
+                }
+                for (idx, g_opt) in inputs.into_iter().zip(grads) {
+                    if let Some(gi) = g_opt {
+                        self.acc(idx, gi)?;
+                    }
+                }
+                Ok(())
+            }
         }
     }
 
@@ -3479,10 +4405,11 @@ impl<B: Backend> Tape<B> {
         Ok(raw)
     }
 
-    fn push(&mut self, value: Tensor, op: Rec) -> Var {
+    fn push(&mut self, value: Tensor, op: Rec<B>) -> Var {
         let id = self.values.len();
         self.values.push(value);
         self.grads.push(None);
+        self.grad_vars.push(None);
         self.taken.push(false);
         self.ops.push(op);
         self.consumed.push(false);
