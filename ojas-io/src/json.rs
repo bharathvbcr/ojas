@@ -60,10 +60,12 @@ pub struct JsonLimits {
     /// Tree byte budget: `tree_bytes_per_input_byte * input length +
     /// tree_bytes_floor`, saturating.
     pub tree_bytes_per_input_byte: usize,
+    /// Tree bytes floor (`tree_bytes_floor`).
     pub tree_bytes_floor: usize,
 }
 
 impl JsonLimits {
+    /// Constant `DEFAULT`.
     pub const DEFAULT: JsonLimits = JsonLimits {
         max_input_bytes: DEFAULT_MAX_INPUT_BYTES,
         max_depth: DEFAULT_MAX_DEPTH,
@@ -93,11 +95,17 @@ pub enum JsonNumber {
 /// One parsed value. Object members keep their input order; keys are unique.
 #[derive(Clone, Debug, PartialEq)]
 pub enum JsonValue {
+    /// `Null` variant (null).
     Null,
+    /// `Bool` variant (bool).
     Bool(bool),
+    /// `Number` variant (number).
     Number(JsonNumber),
+    /// `String` variant (string).
     String(String),
+    /// `Array` variant (array).
     Array(Vec<JsonValue>),
+    /// `Object` variant (object).
     Object(Vec<(String, JsonValue)>),
 }
 
@@ -473,10 +481,12 @@ impl JsonValue {
         )))
     }
 
+    /// Executes or returns is null.
     pub fn is_null(&self) -> bool {
         matches!(self, JsonValue::Null)
     }
 
+    /// Executes or returns as bool.
     pub fn as_bool(&self) -> Result<bool, IoError> {
         match self {
             JsonValue::Bool(b) => Ok(*b),
@@ -484,6 +494,7 @@ impl JsonValue {
         }
     }
 
+    /// Executes or returns as str.
     pub fn as_str(&self) -> Result<&str, IoError> {
         match self {
             JsonValue::String(s) => Ok(s),
@@ -491,6 +502,7 @@ impl JsonValue {
         }
     }
 
+    /// Executes or returns as array.
     pub fn as_array(&self) -> Result<&[JsonValue], IoError> {
         match self {
             JsonValue::Array(a) => Ok(a),
@@ -576,26 +588,32 @@ impl JsonValue {
         read(self.field(key)?).map_err(|e| IoError::wrap(format!("{key:?}: {}", e.detail()), e))
     }
 
+    /// Executes or returns get bool.
     pub fn get_bool(&self, key: &str) -> Result<bool, IoError> {
         self.keyed(key, JsonValue::as_bool)
     }
 
+    /// Executes or returns get str.
     pub fn get_str(&self, key: &str) -> Result<&str, IoError> {
         self.keyed(key, JsonValue::as_str)
     }
 
+    /// Executes or returns get u64.
     pub fn get_u64(&self, key: &str) -> Result<u64, IoError> {
         self.keyed(key, JsonValue::as_u64)
     }
 
+    /// Executes or returns get i64.
     pub fn get_i64(&self, key: &str) -> Result<i64, IoError> {
         self.keyed(key, JsonValue::as_i64)
     }
 
+    /// Executes or returns get f64.
     pub fn get_f64(&self, key: &str) -> Result<f64, IoError> {
         self.keyed(key, JsonValue::as_f64)
     }
 
+    /// Executes or returns get array.
     pub fn get_array(&self, key: &str) -> Result<&[JsonValue], IoError> {
         self.keyed(key, JsonValue::as_array)
     }
