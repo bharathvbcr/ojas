@@ -2873,75 +2873,97 @@ impl Drop for ScopeGuard {
     }
 }
 
-fn dispatch_gemm_backend(
-    backend: Backend,
-    p: &Problem,
-    a: &[f32],
-    b: &[f32],
-    c: &mut COut<'_>,
-) -> Result<(), SimdError> {
-    match backend {
-        Backend::Portable => {
-            crate::gemm::gemm(crate::gemm::Portable, p, a, b, c);
-            Ok(())
+pub(crate) trait TileBackend: Copy + Send + Sync + 'static {
+    fn check_available(self) -> Result<(), SimdError>;
+
+    fn dispatch_gemm(
+        self,
+        p: &Problem,
+        a: &[f32],
+        b: &[f32],
+        c: &mut COut<'_>,
+    ) -> Result<(), SimdError>;
+
+    fn dispatch_syrk(self, p: &Problem, a: &[f32], c: &mut COut<'_>) -> Result<(), SimdError>;
+}
+
+impl TileBackend for Backend {
+    fn check_available(self) -> Result<(), SimdError> {
+        if !self.is_available() {
+            return Err(SimdError::BackendUnavailable { backend: self });
         }
-        Backend::Neon => run_neon(p, a, b, c),
-        Backend::Avx512F => run_avx512f(p, a, b, c),
-        Backend::Avx2Fma => run_avx2_fma(p, a, b, c),
+        Ok(())
+    }
+
+    fn dispatch_gemm(
+        self,
+        p: &Problem,
+        a: &[f32],
+        b: &[f32],
+        c: &mut COut<'_>,
+    ) -> Result<(), SimdError> {
+        match self {
+            Backend::Portable => {
+                crate::gemm::gemm(crate::gemm::Portable, p, a, b, c);
+                Ok(())
+            }
+            Backend::Neon => run_neon(p, a, b, c),
+            Backend::Avx512F => run_avx512f(p, a, b, c),
+            Backend::Avx2Fma => run_avx2_fma(p, a, b, c),
+        }
+    }
+
+    fn dispatch_syrk(self, p: &Problem, a: &[f32], c: &mut COut<'_>) -> Result<(), SimdError> {
+        match self {
+            Backend::Portable => {
+                crate::gemm::syrk_upper(crate::gemm::Portable, p, a, c);
+                Ok(())
+            }
+            Backend::Neon => run_syrk_neon(p, a, c),
+            Backend::Avx512F => run_syrk_avx512f(p, a, c),
+            Backend::Avx2Fma => run_syrk_avx2_fma(p, a, c),
+        }
     }
 }
 
-fn dispatch_syrk_backend(
-    backend: Backend,
-    p: &Problem,
-    a: &[f32],
-    c: &mut COut<'_>,
-) -> Result<(), SimdError> {
-    match backend {
-        Backend::Portable => {
-            crate::gemm::syrk_upper(crate::gemm::Portable, p, a, c);
-            Ok(())
+impl TileBackend for Bf16Backend {
+    fn check_available(self) -> Result<(), SimdError> {
+        if !self.is_available() {
+            return Err(SimdError::Bf16BackendUnavailable { backend: self });
         }
-        Backend::Neon => run_syrk_neon(p, a, c),
-        Backend::Avx512F => run_syrk_avx512f(p, a, c),
-        Backend::Avx2Fma => run_syrk_avx2_fma(p, a, c),
+        Ok(())
+    }
+
+    fn dispatch_gemm(
+        self,
+        p: &Problem,
+        a: &[f32],
+        b: &[f32],
+        c: &mut COut<'_>,
+    ) -> Result<(), SimdError> {
+        match self {
+            Bf16Backend::Portable => {
+                crate::gemm::bf16_gemm(crate::gemm::PortableBf16, p, a, b, c);
+                Ok(())
+            }
+            Bf16Backend::Avx512Bf16 => run_bf16_avx512(p, a, b, c),
+            Bf16Backend::NeonBfmmla => run_bf16_neon_bfmmla(p, a, b, c),
+        }
+    }
+
+    fn dispatch_syrk(self, p: &Problem, a: &[f32], c: &mut COut<'_>) -> Result<(), SimdError> {
+        match self {
+            Bf16Backend::Portable => {
+                crate::gemm::bf16_syrk_upper(crate::gemm::PortableBf16, p, a, c);
+                Ok(())
+            }
+            Bf16Backend::Avx512Bf16 => run_bf16_syrk_avx512(p, a, c),
+            Bf16Backend::NeonBfmmla => run_bf16_syrk_neon_bfmmla(p, a, c),
+        }
     }
 }
 
-fn dispatch_bf16_gemm_backend(
-    backend: Bf16Backend,
-    p: &Problem,
-    a: &[f32],
-    b: &[f32],
-    c: &mut COut<'_>,
-) -> Result<(), SimdError> {
-    match backend {
-        Bf16Backend::Portable => {
-            crate::gemm::bf16_gemm(crate::gemm::PortableBf16, p, a, b, c);
-            Ok(())
-        }
-        Bf16Backend::Avx512Bf16 => run_bf16_avx512(p, a, b, c),
-        Bf16Backend::NeonBfmmla => run_bf16_neon_bfmmla(p, a, b, c),
-    }
-}
-
-fn dispatch_bf16_syrk_backend(
-    backend: Bf16Backend,
-    p: &Problem,
-    a: &[f32],
-    c: &mut COut<'_>,
-) -> Result<(), SimdError> {
-    match backend {
-        Bf16Backend::Portable => {
-            crate::gemm::bf16_syrk_upper(crate::gemm::PortableBf16, p, a, c);
-            Ok(())
-        }
-        Bf16Backend::Avx512Bf16 => run_bf16_syrk_avx512(p, a, c),
-        Bf16Backend::NeonBfmmla => run_bf16_syrk_neon_bfmmla(p, a, c),
-    }
-}
-
-struct SgemmTileInner {
+pub(crate) struct GemmTileInner<B: TileBackend> {
     a_ptr: *const f32,
     a_len: usize,
     b_ptr: *const f32,
@@ -2951,7 +2973,7 @@ struct SgemmTileInner {
     tm: usize,
     tn: usize,
     col_tiles: usize,
-    backend: Backend,
+    backend: B,
     claimed: Box<[std::sync::atomic::AtomicBool]>,
     gate: std::sync::Arc<ScopeGate>,
 }
@@ -2960,10 +2982,223 @@ struct SgemmTileInner {
 // `gate.run(...)`, which `ScopeGuard` outwaits on both normal return and
 // unwind. `a_ptr` and `b_ptr` are read-only; each tile index `t` is claimed at
 // most once via `claimed[t].swap(true, AcqRel)` and accesses a disjoint
-// rectangular subset of `C` via per-row raw pointers (`COut`).
-unsafe impl Send for SgemmTileInner {}
+// rectangular subset of `C` via per-row raw pointers (`COut`). `B: TileBackend`
+// is `Send + Sync + 'static`.
+unsafe impl<B: TileBackend> Send for GemmTileInner<B> {}
 // SAFETY: same invariant as `Send` above.
-unsafe impl Sync for SgemmTileInner {}
+unsafe impl<B: TileBackend> Sync for GemmTileInner<B> {}
+
+impl<B: TileBackend> GemmTileInner<B> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        backend: B,
+        p: Problem,
+        a: &[f32],
+        b: &[f32],
+        c: &mut [f32],
+        tm: usize,
+        tn: usize,
+        gate: std::sync::Arc<ScopeGate>,
+    ) -> std::sync::Arc<Self> {
+        let row_tiles = p.m.div_ceil(tm);
+        let col_tiles = p.n.div_ceil(tn);
+        let count = row_tiles * col_tiles;
+        let claimed = (0..count)
+            .map(|_| std::sync::atomic::AtomicBool::new(false))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        std::sync::Arc::new(Self {
+            a_ptr: a.as_ptr(),
+            a_len: a.len(),
+            b_ptr: b.as_ptr(),
+            b_len: b.len(),
+            c_ptr: c.as_mut_ptr(),
+            p,
+            tm,
+            tn,
+            col_tiles,
+            backend,
+            claimed,
+            gate,
+        })
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.claimed.len()
+    }
+
+    pub(crate) fn run(&self, index: usize) -> Result<bool, SimdError> {
+        let Some(flag) = self.claimed.get(index) else {
+            return Ok(false);
+        };
+        let Some(res) = self.gate.run(|| {
+            if flag.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                return Ok(false);
+            }
+            let tr = index / self.col_tiles;
+            let tc = index % self.col_tiles;
+            let row0 = tr * self.tm;
+            let col0 = tc * self.tn;
+            let rows = self.tm.min(self.p.m - row0);
+            let cols = self.tn.min(self.p.n - col0);
+            let tile_p = Problem {
+                m: rows,
+                n: cols,
+                k: self.p.k,
+                a_rs: self.p.a_rs,
+                a_cs: self.p.a_cs,
+                b_rs: self.p.b_rs,
+                b_cs: self.p.b_cs,
+                c_rs: self.p.c_rs,
+                accumulate: self.p.accumulate,
+            };
+            // SAFETY: `gate` is active so `a_ptr`, `b_ptr`, `c_ptr` are live.
+            // `Problem::validate` checked the full `(m, n, k)` extents, so
+            // offsetting `a` by `row0 * a_rs` and `b` by `col0 * b_cs` stays
+            // in bounds. Tile `(tr, tc)` is claimed once and disjoint in `C`.
+            let (a_slice, b_slice, mut c_out) = unsafe {
+                let a_off = if self.p.k == 0 { 0 } else { row0 * self.p.a_rs };
+                let b_off = if self.p.k == 0 { 0 } else { col0 * self.p.b_cs };
+                let a_slice =
+                    core::slice::from_raw_parts(self.a_ptr.add(a_off), self.a_len - a_off);
+                let b_slice =
+                    core::slice::from_raw_parts(self.b_ptr.add(b_off), self.b_len - b_off);
+                let c_tile_ptr = self.c_ptr.add(row0 * self.p.c_rs + col0);
+                let c_out = COut::from_raw_tile(c_tile_ptr, rows, cols, self.p.c_rs);
+                (a_slice, b_slice, c_out)
+            };
+            self.backend
+                .dispatch_gemm(&tile_p, a_slice, b_slice, &mut c_out)?;
+            Ok(true)
+        }) else {
+            return Ok(false);
+        };
+        res
+    }
+}
+
+pub(crate) struct SyrkTileInner<B: TileBackend> {
+    a_ptr: *const f32,
+    a_len: usize,
+    c_ptr: *mut f32,
+    p: Problem,
+    t_dim: usize,
+    coords: Box<[(usize, usize)]>,
+    backend: B,
+    claimed: Box<[std::sync::atomic::AtomicBool]>,
+    completed: std::sync::atomic::AtomicUsize,
+    gate: std::sync::Arc<ScopeGate>,
+}
+
+// SAFETY: same scope-gate and disjoint-tile invariants as `GemmTileInner`.
+// Upper-triangle tiles `(tr, tc)` with `tr <= tc` cover disjoint rectangles of `C`.
+// `B: TileBackend` is `Send + Sync + 'static`.
+unsafe impl<B: TileBackend> Send for SyrkTileInner<B> {}
+// SAFETY: same invariant as `Send` above.
+unsafe impl<B: TileBackend> Sync for SyrkTileInner<B> {}
+
+impl<B: TileBackend> SyrkTileInner<B> {
+    pub(crate) fn new(
+        backend: B,
+        p: Problem,
+        a: &[f32],
+        c: &mut [f32],
+        t_dim: usize,
+        gate: std::sync::Arc<ScopeGate>,
+    ) -> std::sync::Arc<Self> {
+        let grid = p.n.div_ceil(t_dim);
+        let mut coords = Vec::with_capacity(grid * (grid + 1) / 2);
+        for tr in 0..grid {
+            for tc in tr..grid {
+                coords.push((tr, tc));
+            }
+        }
+        let count = coords.len();
+        let claimed = (0..count)
+            .map(|_| std::sync::atomic::AtomicBool::new(false))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        std::sync::Arc::new(Self {
+            a_ptr: a.as_ptr(),
+            a_len: a.len(),
+            c_ptr: c.as_mut_ptr(),
+            p,
+            t_dim,
+            coords: coords.into_boxed_slice(),
+            backend,
+            claimed,
+            completed: std::sync::atomic::AtomicUsize::new(0),
+            gate,
+        })
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.coords.len()
+    }
+
+    pub(crate) fn completed(&self) -> usize {
+        self.completed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn run(&self, index: usize) -> Result<bool, SimdError> {
+        let Some(flag) = self.claimed.get(index) else {
+            return Ok(false);
+        };
+        let Some(res) = self.gate.run(|| {
+            if flag.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                return Ok(false);
+            }
+            let (tr, tc) = self.coords[index];
+            let row0 = tr * self.t_dim;
+            let col0 = tc * self.t_dim;
+            let rows = self.t_dim.min(self.p.n - row0);
+            let cols = self.t_dim.min(self.p.n - col0);
+            let tile_p = Problem {
+                m: rows,
+                n: cols,
+                k: self.p.k,
+                a_rs: self.p.a_rs,
+                a_cs: self.p.a_cs,
+                b_rs: self.p.b_rs,
+                b_cs: self.p.b_cs,
+                c_rs: self.p.c_rs,
+                accumulate: false,
+            };
+            // SAFETY: `gate` is active; `a_ptr` and `c_ptr` are live and
+            // validated for `(n, k)` and `(n, n, c_rs)`. Tile `(tr, tc)` is
+            // claimed once and disjoint in `C`.
+            let (a_slice, b_slice, mut c_out) = unsafe {
+                let a_off = if self.p.k == 0 { 0 } else { row0 * self.p.a_rs };
+                let a_slice =
+                    core::slice::from_raw_parts(self.a_ptr.add(a_off), self.a_len - a_off);
+                let b_slice = if tr == tc {
+                    None
+                } else {
+                    let b_off = if self.p.k == 0 { 0 } else { col0 * self.p.b_cs };
+                    Some(core::slice::from_raw_parts(
+                        self.a_ptr.add(b_off),
+                        self.a_len - b_off,
+                    ))
+                };
+                let c_tile_ptr = self.c_ptr.add(row0 * self.p.c_rs + col0);
+                let c_out = COut::from_raw_tile(c_tile_ptr, rows, cols, self.p.c_rs);
+                (a_slice, b_slice, c_out)
+            };
+            match b_slice {
+                None => self.backend.dispatch_syrk(&tile_p, a_slice, &mut c_out)?,
+                Some(b_slice) => self
+                    .backend
+                    .dispatch_gemm(&tile_p, a_slice, b_slice, &mut c_out)?,
+            }
+            self.completed
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+            Ok(true)
+        }) else {
+            return Ok(false);
+        };
+        res
+    }
+}
 
 /// Handle to disjoint 2D output tiles of one [`crate::with_sgemm_tiles`] call.
 ///
@@ -2973,49 +3208,17 @@ unsafe impl Sync for SgemmTileInner {}
 /// `Ok(false)`.
 #[derive(Clone)]
 pub struct SgemmTileSet {
-    inner: std::sync::Arc<SgemmTileInner>,
+    inner: std::sync::Arc<GemmTileInner<Backend>>,
 }
 
 impl SgemmTileSet {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        backend: Backend,
-        p: Problem,
-        a: &[f32],
-        b: &[f32],
-        c: &mut [f32],
-        tm: usize,
-        tn: usize,
-        gate: std::sync::Arc<ScopeGate>,
-    ) -> Self {
-        let row_tiles = p.m.div_ceil(tm);
-        let col_tiles = p.n.div_ceil(tn);
-        let count = row_tiles * col_tiles;
-        let claimed = (0..count)
-            .map(|_| std::sync::atomic::AtomicBool::new(false))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        Self {
-            inner: std::sync::Arc::new(SgemmTileInner {
-                a_ptr: a.as_ptr(),
-                a_len: a.len(),
-                b_ptr: b.as_ptr(),
-                b_len: b.len(),
-                c_ptr: c.as_mut_ptr(),
-                p,
-                tm,
-                tn,
-                col_tiles,
-                backend,
-                claimed,
-                gate,
-            }),
-        }
+    pub(crate) fn from_inner(inner: std::sync::Arc<GemmTileInner<Backend>>) -> Self {
+        Self { inner }
     }
 
     /// Number of disjoint tiles in this grid.
     pub fn count(&self) -> usize {
-        self.inner.claimed.len()
+        self.inner.count()
     }
 
     /// Computes tile `index` directly into `C` if the scope is still open and
@@ -3024,461 +3227,73 @@ impl SgemmTileSet {
     /// Returns `Ok(true)` if the tile ran, `Ok(false)` if `index >= count()`,
     /// the tile was already claimed, or the scope has closed.
     pub fn run(&self, index: usize) -> Result<bool, SimdError> {
-        let inner = &self.inner;
-        let Some(flag) = inner.claimed.get(index) else {
-            return Ok(false);
-        };
-        let Some(res) = inner.gate.run(|| {
-            if flag.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                return Ok(false);
-            }
-            let tr = index / inner.col_tiles;
-            let tc = index % inner.col_tiles;
-            let row0 = tr * inner.tm;
-            let col0 = tc * inner.tn;
-            let rows = inner.tm.min(inner.p.m - row0);
-            let cols = inner.tn.min(inner.p.n - col0);
-            let tile_p = Problem {
-                m: rows,
-                n: cols,
-                k: inner.p.k,
-                a_rs: inner.p.a_rs,
-                a_cs: inner.p.a_cs,
-                b_rs: inner.p.b_rs,
-                b_cs: inner.p.b_cs,
-                c_rs: inner.p.c_rs,
-                accumulate: inner.p.accumulate,
-            };
-            // SAFETY: `gate` is active so `a_ptr`, `b_ptr`, `c_ptr` are live.
-            // `Problem::validate` checked the full `(m, n, k)` extents, so
-            // offsetting `a` by `row0 * a_rs` and `b` by `col0 * b_cs` stays
-            // in bounds. Tile `(tr, tc)` is claimed once and disjoint in `C`.
-            let (a_slice, b_slice, mut c_out) = unsafe {
-                let a_off = if inner.p.k == 0 {
-                    0
-                } else {
-                    row0 * inner.p.a_rs
-                };
-                let b_off = if inner.p.k == 0 {
-                    0
-                } else {
-                    col0 * inner.p.b_cs
-                };
-                let a_slice =
-                    core::slice::from_raw_parts(inner.a_ptr.add(a_off), inner.a_len - a_off);
-                let b_slice =
-                    core::slice::from_raw_parts(inner.b_ptr.add(b_off), inner.b_len - b_off);
-                let c_tile_ptr = inner.c_ptr.add(row0 * inner.p.c_rs + col0);
-                let c_out = COut::from_raw_tile(c_tile_ptr, rows, cols, inner.p.c_rs);
-                (a_slice, b_slice, c_out)
-            };
-            dispatch_gemm_backend(inner.backend, &tile_p, a_slice, b_slice, &mut c_out)?;
-            Ok(true)
-        }) else {
-            return Ok(false);
-        };
-        res
+        self.inner.run(index)
     }
 }
-
-struct SsyrkTileInner {
-    a_ptr: *const f32,
-    a_len: usize,
-    c_ptr: *mut f32,
-    p: Problem,
-    t_dim: usize,
-    coords: Box<[(usize, usize)]>,
-    backend: Backend,
-    claimed: Box<[std::sync::atomic::AtomicBool]>,
-    completed: std::sync::atomic::AtomicUsize,
-    gate: std::sync::Arc<ScopeGate>,
-}
-
-// SAFETY: same scope-gate and disjoint-tile invariants as `SgemmTileInner`.
-// Upper-triangle tiles `(tr, tc)` with `tr <= tc` cover disjoint rectangles of `C`.
-unsafe impl Send for SsyrkTileInner {}
-// SAFETY: same invariant as `Send` above.
-unsafe impl Sync for SsyrkTileInner {}
 
 /// Handle to disjoint upper-triangle tiles of one [`crate::with_ssyrk_tiles`] call.
 #[derive(Clone)]
 pub struct SsyrkTileSet {
-    inner: std::sync::Arc<SsyrkTileInner>,
+    inner: std::sync::Arc<SyrkTileInner<Backend>>,
 }
 
 impl SsyrkTileSet {
-    pub(crate) fn new(
-        backend: Backend,
-        p: Problem,
-        a: &[f32],
-        c: &mut [f32],
-        t_dim: usize,
-        gate: std::sync::Arc<ScopeGate>,
-    ) -> Self {
-        let grid = p.n.div_ceil(t_dim);
-        let mut coords = Vec::with_capacity(grid * (grid + 1) / 2);
-        for tr in 0..grid {
-            for tc in tr..grid {
-                coords.push((tr, tc));
-            }
-        }
-        let count = coords.len();
-        let claimed = (0..count)
-            .map(|_| std::sync::atomic::AtomicBool::new(false))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        Self {
-            inner: std::sync::Arc::new(SsyrkTileInner {
-                a_ptr: a.as_ptr(),
-                a_len: a.len(),
-                c_ptr: c.as_mut_ptr(),
-                p,
-                t_dim,
-                coords: coords.into_boxed_slice(),
-                backend,
-                claimed,
-                completed: std::sync::atomic::AtomicUsize::new(0),
-                gate,
-            }),
-        }
+    pub(crate) fn from_inner(inner: std::sync::Arc<SyrkTileInner<Backend>>) -> Self {
+        Self { inner }
     }
 
     /// Number of upper-triangle tiles in this grid.
     pub fn count(&self) -> usize {
-        self.inner.coords.len()
-    }
-
-    pub(crate) fn completed(&self) -> usize {
-        self.inner
-            .completed
-            .load(std::sync::atomic::Ordering::Acquire)
+        self.inner.count()
     }
 
     /// Computes upper-triangle tile `index` directly into `C`.
     pub fn run(&self, index: usize) -> Result<bool, SimdError> {
-        let inner = &self.inner;
-        let Some(flag) = inner.claimed.get(index) else {
-            return Ok(false);
-        };
-        let Some(res) = inner.gate.run(|| {
-            if flag.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                return Ok(false);
-            }
-            let (tr, tc) = inner.coords[index];
-            let row0 = tr * inner.t_dim;
-            let col0 = tc * inner.t_dim;
-            let rows = inner.t_dim.min(inner.p.n - row0);
-            let cols = inner.t_dim.min(inner.p.n - col0);
-            let tile_p = Problem {
-                m: rows,
-                n: cols,
-                k: inner.p.k,
-                a_rs: inner.p.a_rs,
-                a_cs: inner.p.a_cs,
-                b_rs: inner.p.b_rs,
-                b_cs: inner.p.b_cs,
-                c_rs: inner.p.c_rs,
-                accumulate: false,
-            };
-            // SAFETY: `gate` is active; `a_ptr` and `c_ptr` are live and
-            // validated for `(n, k)` and `(n, n, c_rs)`. Tile `(tr, tc)` is
-            // claimed once and disjoint in `C`.
-            unsafe {
-                let a_off = if inner.p.k == 0 {
-                    0
-                } else {
-                    row0 * inner.p.a_rs
-                };
-                let a_slice =
-                    core::slice::from_raw_parts(inner.a_ptr.add(a_off), inner.a_len - a_off);
-                let c_tile_ptr = inner.c_ptr.add(row0 * inner.p.c_rs + col0);
-                let mut c_out = COut::from_raw_tile(c_tile_ptr, rows, cols, inner.p.c_rs);
-                if tr == tc {
-                    dispatch_syrk_backend(inner.backend, &tile_p, a_slice, &mut c_out)?;
-                } else {
-                    let b_off = if inner.p.k == 0 {
-                        0
-                    } else {
-                        col0 * inner.p.b_cs
-                    };
-                    let b_slice =
-                        core::slice::from_raw_parts(inner.a_ptr.add(b_off), inner.a_len - b_off);
-                    dispatch_gemm_backend(inner.backend, &tile_p, a_slice, b_slice, &mut c_out)?;
-                }
-            }
-            inner
-                .completed
-                .fetch_add(1, std::sync::atomic::Ordering::Release);
-            Ok(true)
-        }) else {
-            return Ok(false);
-        };
-        res
+        self.inner.run(index)
     }
 }
-
-struct Bf16GemmTileInner {
-    a_ptr: *const f32,
-    a_len: usize,
-    b_ptr: *const f32,
-    b_len: usize,
-    c_ptr: *mut f32,
-    p: Problem,
-    tm: usize,
-    tn: usize,
-    col_tiles: usize,
-    backend: Bf16Backend,
-    claimed: Box<[std::sync::atomic::AtomicBool]>,
-    gate: std::sync::Arc<ScopeGate>,
-}
-
-// SAFETY: same scope-gate and disjoint-tile invariants as `SgemmTileInner`.
-unsafe impl Send for Bf16GemmTileInner {}
-// SAFETY: same invariant as `Send` above.
-unsafe impl Sync for Bf16GemmTileInner {}
 
 /// Handle to disjoint 2D output tiles of one [`crate::with_bf16_gemm_tiles`] call.
 #[derive(Clone)]
 pub struct Bf16GemmTileSet {
-    inner: std::sync::Arc<Bf16GemmTileInner>,
+    inner: std::sync::Arc<GemmTileInner<Bf16Backend>>,
 }
 
 impl Bf16GemmTileSet {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        backend: Bf16Backend,
-        p: Problem,
-        a: &[f32],
-        b: &[f32],
-        c: &mut [f32],
-        tm: usize,
-        tn: usize,
-        gate: std::sync::Arc<ScopeGate>,
-    ) -> Self {
-        let row_tiles = p.m.div_ceil(tm);
-        let col_tiles = p.n.div_ceil(tn);
-        let count = row_tiles * col_tiles;
-        let claimed = (0..count)
-            .map(|_| std::sync::atomic::AtomicBool::new(false))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        Self {
-            inner: std::sync::Arc::new(Bf16GemmTileInner {
-                a_ptr: a.as_ptr(),
-                a_len: a.len(),
-                b_ptr: b.as_ptr(),
-                b_len: b.len(),
-                c_ptr: c.as_mut_ptr(),
-                p,
-                tm,
-                tn,
-                col_tiles,
-                backend,
-                claimed,
-                gate,
-            }),
-        }
+    pub(crate) fn from_inner(inner: std::sync::Arc<GemmTileInner<Bf16Backend>>) -> Self {
+        Self { inner }
     }
 
     /// Number of disjoint tiles in this grid.
     pub fn count(&self) -> usize {
-        self.inner.claimed.len()
+        self.inner.count()
     }
 
     /// Computes BF16 tile `index` directly into `C`.
     pub fn run(&self, index: usize) -> Result<bool, SimdError> {
-        let inner = &self.inner;
-        let Some(flag) = inner.claimed.get(index) else {
-            return Ok(false);
-        };
-        let Some(res) = inner.gate.run(|| {
-            if flag.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                return Ok(false);
-            }
-            let tr = index / inner.col_tiles;
-            let tc = index % inner.col_tiles;
-            let row0 = tr * inner.tm;
-            let col0 = tc * inner.tn;
-            let rows = inner.tm.min(inner.p.m - row0);
-            let cols = inner.tn.min(inner.p.n - col0);
-            let tile_p = Problem {
-                m: rows,
-                n: cols,
-                k: inner.p.k,
-                a_rs: inner.p.a_rs,
-                a_cs: inner.p.a_cs,
-                b_rs: inner.p.b_rs,
-                b_cs: inner.p.b_cs,
-                c_rs: inner.p.c_rs,
-                accumulate: inner.p.accumulate,
-            };
-            // SAFETY: `gate` is active; pointers are live and validated; tile
-            // `(tr, tc)` is claimed once and disjoint in `C`.
-            let (a_slice, b_slice, mut c_out) = unsafe {
-                let a_off = if inner.p.k == 0 {
-                    0
-                } else {
-                    row0 * inner.p.a_rs
-                };
-                let b_off = if inner.p.k == 0 {
-                    0
-                } else {
-                    col0 * inner.p.b_cs
-                };
-                let a_slice =
-                    core::slice::from_raw_parts(inner.a_ptr.add(a_off), inner.a_len - a_off);
-                let b_slice =
-                    core::slice::from_raw_parts(inner.b_ptr.add(b_off), inner.b_len - b_off);
-                let c_tile_ptr = inner.c_ptr.add(row0 * inner.p.c_rs + col0);
-                let c_out = COut::from_raw_tile(c_tile_ptr, rows, cols, inner.p.c_rs);
-                (a_slice, b_slice, c_out)
-            };
-            dispatch_bf16_gemm_backend(inner.backend, &tile_p, a_slice, b_slice, &mut c_out)?;
-            Ok(true)
-        }) else {
-            return Ok(false);
-        };
-        res
+        self.inner.run(index)
     }
 }
-
-struct Bf16SyrkTileInner {
-    a_ptr: *const f32,
-    a_len: usize,
-    c_ptr: *mut f32,
-    p: Problem,
-    t_dim: usize,
-    coords: Box<[(usize, usize)]>,
-    backend: Bf16Backend,
-    claimed: Box<[std::sync::atomic::AtomicBool]>,
-    completed: std::sync::atomic::AtomicUsize,
-    gate: std::sync::Arc<ScopeGate>,
-}
-
-// SAFETY: same scope-gate and disjoint-tile invariants as `SsyrkTileInner`.
-unsafe impl Send for Bf16SyrkTileInner {}
-// SAFETY: same invariant as `Send` above.
-unsafe impl Sync for Bf16SyrkTileInner {}
 
 /// Handle to disjoint upper-triangle tiles of one [`crate::with_bf16_syrk_tiles`] call.
 #[derive(Clone)]
 pub struct Bf16SyrkTileSet {
-    inner: std::sync::Arc<Bf16SyrkTileInner>,
+    inner: std::sync::Arc<SyrkTileInner<Bf16Backend>>,
 }
 
 impl Bf16SyrkTileSet {
-    pub(crate) fn new(
-        backend: Bf16Backend,
-        p: Problem,
-        a: &[f32],
-        c: &mut [f32],
-        t_dim: usize,
-        gate: std::sync::Arc<ScopeGate>,
-    ) -> Self {
-        let grid = p.n.div_ceil(t_dim);
-        let mut coords = Vec::with_capacity(grid * (grid + 1) / 2);
-        for tr in 0..grid {
-            for tc in tr..grid {
-                coords.push((tr, tc));
-            }
-        }
-        let count = coords.len();
-        let claimed = (0..count)
-            .map(|_| std::sync::atomic::AtomicBool::new(false))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        Self {
-            inner: std::sync::Arc::new(Bf16SyrkTileInner {
-                a_ptr: a.as_ptr(),
-                a_len: a.len(),
-                c_ptr: c.as_mut_ptr(),
-                p,
-                t_dim,
-                coords: coords.into_boxed_slice(),
-                backend,
-                claimed,
-                completed: std::sync::atomic::AtomicUsize::new(0),
-                gate,
-            }),
-        }
+    pub(crate) fn from_inner(inner: std::sync::Arc<SyrkTileInner<Bf16Backend>>) -> Self {
+        Self { inner }
     }
 
     /// Number of upper-triangle tiles in this grid.
     pub fn count(&self) -> usize {
-        self.inner.coords.len()
-    }
-
-    pub(crate) fn completed(&self) -> usize {
-        self.inner
-            .completed
-            .load(std::sync::atomic::Ordering::Acquire)
+        self.inner.count()
     }
 
     /// Computes upper-triangle BF16 tile `index` directly into `C`.
     pub fn run(&self, index: usize) -> Result<bool, SimdError> {
-        let inner = &self.inner;
-        let Some(flag) = inner.claimed.get(index) else {
-            return Ok(false);
-        };
-        let Some(res) = inner.gate.run(|| {
-            if flag.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                return Ok(false);
-            }
-            let (tr, tc) = inner.coords[index];
-            let row0 = tr * inner.t_dim;
-            let col0 = tc * inner.t_dim;
-            let rows = inner.t_dim.min(inner.p.n - row0);
-            let cols = inner.t_dim.min(inner.p.n - col0);
-            let tile_p = Problem {
-                m: rows,
-                n: cols,
-                k: inner.p.k,
-                a_rs: inner.p.a_rs,
-                a_cs: inner.p.a_cs,
-                b_rs: inner.p.b_rs,
-                b_cs: inner.p.b_cs,
-                c_rs: inner.p.c_rs,
-                accumulate: false,
-            };
-            // SAFETY: `gate` is active; pointers are live and validated; tile
-            // `(tr, tc)` is claimed once and disjoint in `C`.
-            unsafe {
-                let a_off = if inner.p.k == 0 {
-                    0
-                } else {
-                    row0 * inner.p.a_rs
-                };
-                let a_slice =
-                    core::slice::from_raw_parts(inner.a_ptr.add(a_off), inner.a_len - a_off);
-                let c_tile_ptr = inner.c_ptr.add(row0 * inner.p.c_rs + col0);
-                let mut c_out = COut::from_raw_tile(c_tile_ptr, rows, cols, inner.p.c_rs);
-                if tr == tc {
-                    dispatch_bf16_syrk_backend(inner.backend, &tile_p, a_slice, &mut c_out)?;
-                } else {
-                    let b_off = if inner.p.k == 0 {
-                        0
-                    } else {
-                        col0 * inner.p.b_cs
-                    };
-                    let b_slice =
-                        core::slice::from_raw_parts(inner.a_ptr.add(b_off), inner.a_len - b_off);
-                    dispatch_bf16_gemm_backend(
-                        inner.backend,
-                        &tile_p,
-                        a_slice,
-                        b_slice,
-                        &mut c_out,
-                    )?;
-                }
-            }
-            inner
-                .completed
-                .fetch_add(1, std::sync::atomic::Ordering::Release);
-            Ok(true)
-        }) else {
-            return Ok(false);
-        };
-        res
+        self.inner.run(index)
     }
 }
 
