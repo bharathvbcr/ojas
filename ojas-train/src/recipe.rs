@@ -207,14 +207,14 @@ pub fn lr_scales(
             l.n
         )));
     }
-    if let Some(d) = deepest
-        && l.n > d + 1
-    {
-        return Err(StepError::Contract(format!(
-            "lower_layers_n={} but the deepest layer is {d}: the lower group would be the whole \
-             tower, which is a global learning rate recorded as a layer-wise one",
-            l.n
-        )));
+    if let Some(d) = deepest {
+        if l.n > d + 1 {
+            return Err(StepError::Contract(format!(
+                "lower_layers_n={} but the deepest layer is {d}: the lower group would be the whole \
+                 tower, which is a global learning rate recorded as a layer-wise one",
+                l.n
+            )));
+        }
     }
     if base_count == 0 {
         return Err(StepError::Contract(
@@ -382,8 +382,8 @@ pub fn canonical_draw_order(names: &[&str]) -> Result<Vec<usize>, StepError> {
         if pair[0].0 == pair[1].0 {
             let first = names[pair[0].1];
             let second = names[pair[1].1];
-            let layer = pair[0].0.0;
-            let suffix = LORA_TARGET_SUFFIXES[pair[0].0.1];
+            let layer = pair[0].0 .0;
+            let suffix = LORA_TARGET_SUFFIXES[pair[0].0 .1];
             return Err(StepError::Contract(format!(
                 "{first:?} and {second:?} are both layer {layer} {suffix:?}: the draw order is \
                  ambiguous"
@@ -666,29 +666,25 @@ mod tests {
             vec![1.0, 0.1, 0.1, 1.0, 1.0]
         );
         // Past the deepest layer: the "lower" group would be the whole tower.
-        assert!(
-            lr_scales(
-                &e,
-                Some(LowerLayers {
-                    n: 4,
-                    lr_scale: 0.1
-                }),
-                0
-            )
-            .is_err()
-        );
+        assert!(lr_scales(
+            &e,
+            Some(LowerLayers {
+                n: 4,
+                lr_scale: 0.1
+            }),
+            0
+        )
+        .is_err());
         // n == deepest + 1 is admitted: the base keeps the embedding and the norm.
-        assert!(
-            lr_scales(
-                &e,
-                Some(LowerLayers {
-                    n: 3,
-                    lr_scale: 0.1
-                }),
-                0
-            )
-            .is_ok()
-        );
+        assert!(lr_scales(
+            &e,
+            Some(LowerLayers {
+                n: 3,
+                lr_scale: 0.1
+            }),
+            0
+        )
+        .is_ok());
         // No layer names at all.
         assert!(lr_scales(&specs(&["embed_tokens.weight"]), two, 1).is_err());
         // Every entry in the lower group and no host parameter to keep the base non-empty.

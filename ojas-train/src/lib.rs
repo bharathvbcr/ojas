@@ -37,9 +37,9 @@ pub use ojas_io::sha256;
 
 /// Curated user-facing training loop, schedule, recipe, and step-provider types for `ojas-train`.
 pub mod prelude {
-    pub use crate::recipe::{EntryHyper, OptimGroup, OptimizerRecipe, optim_group};
+    pub use crate::recipe::{optim_group, EntryHyper, OptimGroup, OptimizerRecipe};
     pub use crate::run_control::{Clock, MonotonicClock, WallClockCap};
-    pub use crate::schedule::{Decay, LrSchedule, ScheduleError, scaled_lr};
+    pub use crate::schedule::{scaled_lr, Decay, LrSchedule, ScheduleError};
     pub use crate::sha256;
     pub use crate::step::{
         AdamWHyper, BankMode, ParamSpec, SequenceJob, StepError, StepProvider, StorageDtype,

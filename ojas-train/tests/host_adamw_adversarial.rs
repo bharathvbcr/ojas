@@ -10,10 +10,10 @@
 use std::path::{Path, PathBuf};
 
 use ojas_train::adamw::{
-    EntryState, Moments, adamw_check, adamw_entry_check, adamw_entry_step, adamw_update,
+    adamw_check, adamw_entry_check, adamw_entry_step, adamw_update, EntryState, Moments,
 };
 use ojas_train::mock::ToyProvider;
-use ojas_train::recipe::{BETA1, EPS, EntryHyper, OptimizerRecipe, WEIGHT_DECAY};
+use ojas_train::recipe::{EntryHyper, OptimizerRecipe, BETA1, EPS, WEIGHT_DECAY};
 use ojas_train::run_control::{ConsumedPrefix, MonotonicClock, WallClockCap};
 use ojas_train::schedule::LrSchedule;
 use ojas_train::step::{

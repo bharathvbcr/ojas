@@ -14,7 +14,7 @@
 use std::path::{Path, PathBuf};
 
 use ojas_train::mock::ToyProvider;
-use ojas_train::recipe::{HEAD_LR_SCALE, LORA_WEIGHT_DECAY, LoraHostNames, OptimizerRecipe};
+use ojas_train::recipe::{LoraHostNames, OptimizerRecipe, HEAD_LR_SCALE, LORA_WEIGHT_DECAY};
 use ojas_train::run_control::{ConsumedPrefix, MonotonicClock, WallClockCap};
 use ojas_train::schedule::LrSchedule;
 use ojas_train::step::{

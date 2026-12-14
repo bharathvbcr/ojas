@@ -8,7 +8,7 @@ pub mod pins;
 
 use std::path::PathBuf;
 
-use ojas_io::json::{JsonValue, parse_json};
+use ojas_io::json::{parse_json, JsonValue};
 use ojas_train::pyjson::float_fromhex;
 
 /// `ojas-train`.

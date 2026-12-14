@@ -1,7 +1,8 @@
 //! Curated umbrella facade for the `ojas` training framework.
 //!
 //! Import [`prelude`] (`use ojas::prelude::*;`) to bring all backend traits, tensors, budgets, CPU
-//! execution, autograd, unified model training, data loading, and IO into scope in a single line:
+//! execution, device probing, autograd, unified model training, inference, schedules, data loading,
+//! and IO into scope in a single line:
 //!
 //! ```rust
 //! use ojas::prelude::*;
@@ -54,20 +55,36 @@ pub mod cpu {
     };
 }
 
-/// Curated token bin, image dataset, sampler, RNG, and BPE tokenizer APIs.
+/// Curated token bin, dataset, dataloader, image dataset, sampler, RNG, and BPE tokenizer APIs.
 pub mod data {
     pub use ojas_data::{
-        load_hf_gpt2, load_hf_gpt2_dir, Augment, AugmentDraw, Batch, BatchSampler, BinLayout, Bpe,
-        BpeBuilder, CounterRng, DataError, ImageBatchSampler, ImageError, ImageSamplerConfig,
-        ImageSet, Normalization, SamplerConfig, SamplerRngState, TokenBin, TokenWidth,
+        load_hf_gpt2, load_hf_gpt2_dir, load_npy_tensor, stack_tensors, Augment, AugmentDraw,
+        Batch, BatchSampler, BinLayout, Bpe, BpeBuilder, Collate, CounterRng, DataError,
+        DataLoader, DataLoaderConfig, Dataset, DatasetError, DefaultCollate, ImageBatchSampler,
+        ImageDataset, ImageError, ImageSamplerConfig, ImageSet, Normalization, SamplerConfig,
+        SamplerRngState, TensorDataset, TokenBin, TokenWidth,
     };
 }
 
-/// Device probing and backend selection helpers (`ojas-device`).
-pub use ojas_device as device;
+/// Curated device selection, host/system probing, and resource planning APIs.
+pub mod device {
+    pub use ojas_device::{
+        available_disk_bytes, cached_bandwidth, measure_bandwidth, probe, probe_host,
+        probe_pressure, probe_system, probe_topology, require_kind, Bandwidth, BandwidthConfig,
+        BandwidthError, CacheBudget, CoreCluster, CpuTopology, Device, DeviceError, DeviceInfo,
+        GemmBlocks, HostMemory, MemoryArchitecture, MemoryPressure, MemoryProbe, MemoryReport,
+        ResourcePlan, ResourcePolicy, SystemProfile,
+    };
+}
 
-/// Text generation and KV-cache inference (`ojas-infer`).
-pub use ojas_infer as infer;
+/// Curated GPT and Qwen3.5 inference, KV cache, and token sampling APIs.
+pub mod infer {
+    pub use ojas_infer::{
+        argmax_token, sample_token, BlockParams, BlockWeights, CpuGpt, DeviceDecoder,
+        GenerateConfig, GptConfig, GptWeights, HostTraffic, KvCache, ModelParams, ModelSpec,
+        Qwen35Decoder, SamplingConfig, SplitMix64,
+    };
+}
 
 /// Curated safetensors, checkpoint v1, JSON, NPY, and SHA-256 IO APIs.
 pub mod io {
@@ -81,7 +98,7 @@ pub mod io {
     };
 }
 
-/// Curated nanolab GPT, Qwen3.5, LoRA, graph, and GPT step-provider APIs.
+/// Curated GPT, Qwen3.5, LoRA, graph, and GPT step-provider APIs.
 pub mod model {
     pub use ojas_model::{
         bind, block, block_with, causal_attention, forward_hidden, forward_logits, forward_loss,
@@ -89,7 +106,14 @@ pub mod model {
         lora, param_bytes, param_count, param_table, preflight, qwen35, resume_gpt_trainer,
         ActivationCheckpoint, BlockOut, BlockParams, Eval, GptProviderConfig, GptStepProvider,
         GptTrainerExt, Graph, Init, ModelParams, ModelSpec, MomentsRef, NonFinitePolicy, ParamInfo,
-        Rope, SaveError, SavePoll, StepReport, TrainConfig, TrainState, Trainer,
+        Rope, SaveError, SavePoll, StepReport, TrainConfig, TrainState, Trainer, DEFAULT_CE_CHUNK,
+    };
+}
+
+/// Backend-neutral learning-rate schedules.
+pub mod schedule {
+    pub use ojas_train::schedule::{
+        scaled_lr, Decay, LrSchedule, ScheduleError, COSINE_FLOOR_FRAC, WSD_DECAY_FRAC,
     };
 }
 
@@ -110,14 +134,28 @@ pub use ojas_hip as hip;
 
 /// Unified prelude for researchers and application code.
 ///
-/// Brings all backend traits, tensors, budgets, CPU backend, autograd, unified
-/// model training, data loading, and IO into scope without name collisions.
+/// Brings all backend traits, tensors, budgets, CPU backend, device probing,
+/// autograd, unified model training, inference, backend-neutral schedules, data
+/// loading, and IO into scope without name collisions.
 pub mod prelude {
+    pub use crate::schedule::scaled_lr;
     pub use crate::{SafeTensors, StepAdamWHyper};
     pub use ojas_autograd::prelude::*;
     pub use ojas_core::prelude::*;
     pub use ojas_cpu::{CpuBackend, GradAccumulator, HybridOptimizer, HybridParam};
-    pub use ojas_data::{Batch, BatchSampler, Bpe, CounterRng, DataError, SamplerConfig, TokenBin};
+    pub use ojas_data::{
+        load_npy_tensor, stack_tensors, Batch, BatchSampler, Bpe, Collate, CounterRng, DataError,
+        DataLoader, DataLoaderConfig, Dataset, DatasetError, DefaultCollate, ImageDataset,
+        SamplerConfig, TensorDataset, TokenBin,
+    };
+    pub use ojas_device::{
+        probe_system, Device, DeviceError, DeviceInfo, MemoryProbe, MemoryReport, ResourcePlan,
+        ResourcePolicy, SystemProfile,
+    };
+    pub use ojas_infer::{
+        argmax_token, sample_token, CpuGpt, DeviceDecoder, GenerateConfig, KvCache, Qwen35Decoder,
+        SamplingConfig,
+    };
     pub use ojas_io::{
         read_checkpoint, write_checkpoint, CheckpointView, IoError, SafeTensorsWriter,
     };

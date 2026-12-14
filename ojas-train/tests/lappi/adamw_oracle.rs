@@ -10,7 +10,7 @@
 mod common;
 
 use ojas_io::json::JsonValue;
-use ojas_train::adamw::{Moments, adamw_update};
+use ojas_train::adamw::{adamw_update, Moments};
 use ojas_train::recipe;
 use ojas_train::step::AdamWHyper;
 

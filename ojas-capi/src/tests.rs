@@ -1271,7 +1271,7 @@ fn device_fields_select_cpu_parallel_and_bound_its_thread_count() {
     assert!(err.contains("unknown device"), "{err}");
     // CUDA is a known device, refused by name: this build does not link it.
     let err = load_device(load::DEVICE_CUDA, 1, "model.safetensors").unwrap_err();
-    assert_eq!(err, load::CUDA_REFUSED);
+    assert_eq!(err, crate::cuda_refused());
     assert!(
         err.contains("does not link the separate CUDA extension"),
         "{err}"
@@ -1899,9 +1899,19 @@ pub(crate) fn load_wgpu_or_skip(path: &str) -> Option<session::Session> {
                 ojas_wgpu::WgpuContext::open().is_err(),
                 "a wgpu adapter opens but the load failed: {err}"
             );
-            assert!(err.starts_with("wgpu:"), "{err}");
+            assert!(
+                err.starts_with(
+                    "ojas:REFUSAL[class=device_unavailable,device=wgpu,reason=no_device]: wgpu:"
+                ),
+                "{err}"
+            );
             let err = call(OP_LOAD, &load_payload(load::DEVICE_WGPU, 1, path)).unwrap_err();
-            assert!(err.starts_with("wgpu:"), "{err}");
+            assert!(
+                err.starts_with(
+                    "ojas:REFUSAL[class=device_unavailable,device=wgpu,reason=no_device]: wgpu:"
+                ),
+                "{err}"
+            );
             assert_eq!(session::session_count(), 0);
             Err(err)
         }
@@ -2261,13 +2271,13 @@ fn an_early_return_never_leaks_a_deferred_fault_into_the_next_call() {
 fn metal_without_macos_is_an_error_not_a_cpu_session() {
     let (_g, _dir) = fresh();
     let err = load_device(load::DEVICE_METAL, 1, "model.safetensors").unwrap_err();
-    assert!(err.starts_with("metal:"), "{err}");
+    assert_eq!(err, crate::metal_requires_macos());
     assert_eq!(session::session_count(), 0);
 }
 
 /// Load a Metal session. When the device does not open, the load must be
-/// the open's "metal:" error and leave no session, so no CPU session stands
-/// in for Metal; then `open_or_skip` decides: a counted skip under
+/// the open's structured Metal refusal and leave no session, so no CPU session
+/// stands in for Metal; then `open_or_skip` decides: a counted skip under
 /// `OJAS_ALLOW_NO_GPU=1`, a failure otherwise. CI sets it on the hosted macOS
 /// runner, whose GPU has no Metal 4 command queue.
 #[cfg(target_os = "macos")]
@@ -2278,7 +2288,12 @@ fn load_metal_or_skip(path: &str) -> Option<session::Session> {
             Ok(metal)
         }
         Err(err) => {
-            assert!(err.starts_with("metal:"), "{err}");
+            assert!(
+                err.starts_with(
+                    "ojas:REFUSAL[class=device_unavailable,device=metal,reason=no_device]: metal:"
+                ),
+                "{err}"
+            );
             assert_eq!(session::session_count(), 0);
             Err(err)
         }
@@ -2450,9 +2465,9 @@ fn system_profile_routes_through_dispatch_and_reads_only() {
     );
 }
 
-/// A device open's typed error reaches C and Go by kind: `Capacity` (from
-/// any device, a budget below a device's workspace included) is `E_CAPACITY`;
-/// the other kinds, `Unsupported` and `Init` among them, carry none.
+/// A device open's typed error reaches C and Go by kind or structured refusal:
+/// `Capacity` is `E_CAPACITY`; `NotCompiled`, `NoDevice`, and `Unsupported`
+/// carry structured `device_unavailable` refusal headers; `Init` carries none.
 #[test]
 fn device_open_errors_are_kinded_by_variant() {
     use ojas_device::{Device, DeviceError};
@@ -2464,24 +2479,107 @@ fn device_open_errors_are_kinded_by_variant() {
         },
     );
     assert!(err.starts_with("ojas:E_CAPACITY: cuda: "), "{err}");
-    for other in [
-        DeviceError::NoDevice {
-            kind: Device::Cuda,
-            detail: "no device".to_string(),
-        },
-        DeviceError::Unsupported {
-            kind: Device::Cuda,
-            detail: "device generation not supported".to_string(),
-        },
-        DeviceError::Init {
-            kind: Device::Cuda,
-            detail: "library handle".to_string(),
-        },
-    ] {
-        let err = crate::device_error("cuda", &other);
-        assert!(!err.starts_with("ojas:E_"), "{err}");
-        assert_eq!(err, format!("cuda: {other}"));
+
+    let refusal_cases = [
+        (
+            DeviceError::NotCompiled { kind: Device::Cuda },
+            "ojas:REFUSAL[class=device_unavailable,device=cuda,reason=not_compiled]: cuda: ",
+        ),
+        (
+            DeviceError::NoDevice {
+                kind: Device::Cuda,
+                detail: "no device".to_string(),
+            },
+            "ojas:REFUSAL[class=device_unavailable,device=cuda,reason=no_device]: cuda: ",
+        ),
+        (
+            DeviceError::Unsupported {
+                kind: Device::Cuda,
+                detail: "device generation not supported".to_string(),
+            },
+            "ojas:REFUSAL[class=device_unavailable,device=cuda,reason=unsupported_device]: cuda: ",
+        ),
+    ];
+    for (dev_err, want_prefix) in refusal_cases {
+        let err = crate::device_error("cuda", &dev_err);
+        assert!(err.starts_with(want_prefix), "{err}");
+        assert!(err.ends_with(&format!("cuda: {dev_err}")), "{err}");
     }
+
+    // Overriding the device tag for wgpu preserves `device=wgpu` even when
+    // the underlying HAL DeviceError reports Metal on macOS.
+    let wgpu_on_metal_hal = crate::device_error_on(
+        "wgpu",
+        Some(crate::RefusalDevice::Wgpu),
+        &DeviceError::NoDevice {
+            kind: Device::Metal,
+            detail: "request_adapter: none".to_string(),
+        },
+    );
+    assert_eq!(
+        wgpu_on_metal_hal,
+        "ojas:REFUSAL[class=device_unavailable,device=wgpu,reason=no_device]: wgpu: no Metal device: request_adapter: none"
+    );
+
+    let init = DeviceError::Init {
+        kind: Device::Cuda,
+        detail: "library handle".to_string(),
+    };
+    let err = crate::device_error("cuda", &init);
+    assert!(!err.starts_with("ojas:E_"), "{err}");
+    assert!(!err.starts_with("ojas:REFUSAL["), "{err}");
+    assert_eq!(err, format!("cuda: {init}"));
+}
+
+#[test]
+fn ojas_error_refusal_variants_emit_structured_refusal_headers() {
+    use ojas_core::OjasError;
+
+    let unsupported = OjasError::Unsupported {
+        op: "train_open",
+        detail: "this model already has a trainer".to_string(),
+    };
+    assert_eq!(
+        crate::ojas_error("train_open", &unsupported),
+        format!("ojas:REFUSAL[class=unsupported,reason=unsupported_op]: train_open: {unsupported}")
+    );
+
+    let head_dim = OjasError::UnsupportedHeadDim {
+        head_dim: 96,
+        limit: 64,
+    };
+    assert_eq!(
+        crate::ojas_error("load", &head_dim),
+        format!("ojas:REFUSAL[class=unsupported,reason=unsupported_head_dim]: load: {head_dim}")
+    );
+    assert_eq!(
+        crate::ojas_error_on("load", &head_dim, Some(crate::RefusalDevice::Metal)),
+        format!(
+            "ojas:REFUSAL[class=unsupported,device=metal,reason=unsupported_head_dim]: load: {head_dim}"
+        )
+    );
+
+    // Poisoning strips a structured refusal header just like an E_* prefix.
+    let poisoned = crate::poisoned_message(crate::ojas_error("train_step", &unsupported));
+    assert_eq!(
+        poisoned,
+        format!("ojas:E_POISONED: train_step: {unsupported}")
+    );
+}
+
+#[test]
+fn gpu_numerics_refusal_emits_structured_refusal_header() {
+    let (_g, _dir) = fresh();
+    let payload = Writer::default()
+        .str(tag::PATH, "model.safetensors")
+        .u32(tag::DEVICE, load::DEVICE_WGPU)
+        .u32(tag::NUMERICS, 1)
+        .finish();
+    let err = load::load_request(&payload, never()).unwrap_err();
+    assert_eq!(
+        err,
+        "ojas:REFUSAL[class=unsupported,device=wgpu,reason=unsupported_numerics]: load: numerics is fixed by the Metal and wgpu backends"
+    );
 }
 
 /// Registering an `ExternalDeviceProvider` for `DEVICE_CUDA` lets C/Go
@@ -2518,7 +2616,7 @@ fn external_provider_handles_device_cuda_and_reverts_when_unregistered() {
     // Without a provider, DEVICE_CUDA is refused.
     assert_eq!(
         load_device(load::DEVICE_CUDA, 1, "model.safetensors").unwrap_err(),
-        load::CUDA_REFUSED
+        crate::cuda_refused()
     );
 
     crate::register_external_device_provider(load::DEVICE_CUDA, Arc::new(CpuExternalProvider))
@@ -2543,7 +2641,7 @@ fn external_provider_handles_device_cuda_and_reverts_when_unregistered() {
     drop(_unregister);
     assert_eq!(
         load_device(load::DEVICE_CUDA, 1, "model.safetensors").unwrap_err(),
-        load::CUDA_REFUSED
+        crate::cuda_refused()
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

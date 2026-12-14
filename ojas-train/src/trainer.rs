@@ -38,15 +38,15 @@ use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 
-use ojas_io::json::{DEFAULT_MAX_INPUT_BYTES, JsonValue as Value, parse_json};
-use ojas_io::sha256::{Sha256, handle_sha256_hex, sha256};
-use ojas_io::{IoError, open_nofollow, read_regular_text};
+use ojas_io::json::{parse_json, JsonValue as Value, DEFAULT_MAX_INPUT_BYTES};
+use ojas_io::sha256::{handle_sha256_hex, sha256, Sha256};
+use ojas_io::{open_nofollow, read_regular_text, IoError};
 
-use super::adamw::{EntryState, Moments, adamw_entry_check};
-use super::pyjson::{CANONICAL, PyJsonError, dumps, float_fromhex, float_hex, obj};
+use super::adamw::{adamw_entry_check, EntryState, Moments};
+use super::pyjson::{dumps, float_fromhex, float_hex, obj, PyJsonError, CANONICAL};
 use super::recipe::{self, OptimizerRecipe};
 use super::run_control::{
-    Clock, ConsumedPrefix, LossLog, LossPoint, RunClock, RunControlError, WallClockCap, hex,
+    hex, Clock, ConsumedPrefix, LossLog, LossPoint, RunClock, RunControlError, WallClockCap,
 };
 use super::schedule::{Decay, LrSchedule, ScheduleError};
 use super::step::{
@@ -1155,16 +1155,15 @@ impl<P: StepProvider> Trainer<P> {
         let mut counts = BatchCounts::default();
         loop {
             let EpochSource { batches, count } = source(epoch)?;
-            if let Some(s) = &state
-                && s.next_index == count
-                && epoch + 1 < cfg.epochs
-            {
-                state = state
-                    .take()
-                    .map(|s| s.advance_to_epoch(epoch + 1, count))
-                    .transpose()?;
-                epoch += 1;
-                continue;
+            if let Some(s) = &state {
+                if s.next_index == count && epoch + 1 < cfg.epochs {
+                    state = state
+                        .take()
+                        .map(|s| s.advance_to_epoch(epoch + 1, count))
+                        .transpose()?;
+                    epoch += 1;
+                    continue;
+                }
             }
             let mut epoch_cfg = cfg.clone();
             epoch_cfg.epoch = epoch;
@@ -1298,17 +1297,17 @@ where
     // Every per-entry number the optimizer uses comes out of this one table (Amendment 2 (ii)).
     let table = match rule {
         TableRule::Full => {
-            if !host_entries.is_empty()
-                && let Some(leaf) = entries.iter().find(|e| is_lora_adapter_leaf(&e.name))
-            {
-                return Err(TrainError::Refused(format!(
-                    "{} is a LoRA adapter leaf and the objective holds {} host entries: the full \
-                     optimizer table would train the heads at the adapters' rate, not the LoRA \
-                     recipe's {}x; run it through Trainer::train_with_table(TableRule::Lora)",
-                    leaf.name,
-                    host_entries.len(),
-                    recipe::HEAD_LR_SCALE
-                )));
+            if !host_entries.is_empty() {
+                if let Some(leaf) = entries.iter().find(|e| is_lora_adapter_leaf(&e.name)) {
+                    return Err(TrainError::Refused(format!(
+                        "{} is a LoRA adapter leaf and the objective holds {} host entries: the full \
+                         optimizer table would train the heads at the adapters' rate, not the LoRA \
+                         recipe's {}x; run it through Trainer::train_with_table(TableRule::Lora)",
+                        leaf.name,
+                        host_entries.len(),
+                        recipe::HEAD_LR_SCALE
+                    )));
+                }
             }
             recipe::optimizer_table(&entries, &host_entries, &cfg.optimizer)?
         }
@@ -1510,14 +1509,14 @@ where
             break;
         }
     }
-    if let Some(want) = &resume_digest
-        && &consumed.hexdigest() != want
-    {
-        return Err(TrainError::Refused(format!(
-            "the {start_index} batch(es) before the resume point hash to {} but the checkpoint \
-             recorded {want}: same seed and epoch, different batches",
-            consumed.hexdigest()
-        )));
+    if let Some(want) = &resume_digest {
+        if &consumed.hexdigest() != want {
+            return Err(TrainError::Refused(format!(
+                "the {start_index} batch(es) before the resume point hash to {} but the checkpoint \
+                 recorded {want}: same seed and epoch, different batches",
+                consumed.hexdigest()
+            )));
+        }
     }
 
     let mut group = Group {
@@ -1567,12 +1566,12 @@ where
             },
         };
         let index = batch.index();
-        if let Some(last) = last_index
-            && index <= last
-        {
-            return Err(TrainError::Refused(format!(
-                "batch index {index} follows {last}; indices within an epoch are strictly increasing"
-            )));
+        if let Some(last) = last_index {
+            if index <= last {
+                return Err(TrainError::Refused(format!(
+                    "batch index {index} follows {last}; indices within an epoch are strictly increasing"
+                )));
+            }
         }
         last_index = Some(index);
         batch.fold_into(&mut consumed)?;
@@ -1583,8 +1582,10 @@ where
                 "batch {index} planned no sequence"
             )));
         }
-        if first_in_group && let Some(h) = objective.host() {
-            h.zero_grads();
+        if first_in_group {
+            if let Some(h) = objective.host() {
+                h.zero_grads();
+            }
         }
         let width = provider.hidden_size();
         let passes = row_passes(provider, &plan.sequences)?;
@@ -1851,14 +1852,15 @@ where
                 )?);
             }
         }
-        if let Some(eta) = &cfg.eta
-            && let Some(projected) =
+        if let Some(eta) = &cfg.eta {
+            if let Some(projected) =
                 eta.projection(optimizer_step, first_step, total_steps, clock.elapsed_s()?)
-        {
-            eta_projected_s = Some(projected);
-            if eta.stops(projected, cfg.cap.cap_s()) {
-                termination = Termination::EtaRule;
-                break;
+            {
+                eta_projected_s = Some(projected);
+                if eta.stops(projected, cfg.cap.cap_s()) {
+                    termination = Termination::EtaRule;
+                    break;
+                }
             }
         }
     }
@@ -1870,14 +1872,15 @@ where
         // after an epoch advance that the cap then stopped) has nothing to add to the checkpoint
         // it resumed from, when that one is already this call's step in this call's directory:
         // that checkpoint is its resume point, not a name to refuse.
-        if optimizer_step == first_step
-            && last_checkpoint.is_none()
-            && let Some(from) = &resumed_from
-            && from.parent() == Some(policy.dir.as_path())
-            && from.file_name().and_then(|n| n.to_str())
-                == Some(checkpoint_name(optimizer_step).as_str())
-        {
-            last_checkpoint = Some(from.clone());
+        if optimizer_step == first_step && last_checkpoint.is_none() {
+            if let Some(from) = &resumed_from {
+                if from.parent() == Some(policy.dir.as_path())
+                    && from.file_name().and_then(|n| n.to_str())
+                        == Some(checkpoint_name(optimizer_step).as_str())
+                {
+                    last_checkpoint = Some(from.clone());
+                }
+            }
         }
         let already = last_checkpoint.as_ref().is_some_and(|p| {
             p.file_name().and_then(|n| n.to_str()) == Some(checkpoint_name(optimizer_step).as_str())
@@ -2220,10 +2223,10 @@ fn write_checkpoint<P: StepProvider, O: Objective>(
     sync_dir(&staging)?;
     fs::rename(&staging, &final_dir).map_err(|e| io(&final_dir, e))?;
     sync_dir(dir)?;
-    if let Some(prev) = previous
-        && prev != final_dir
-    {
-        fs::remove_dir_all(prev).map_err(|e| io(prev, e))?;
+    if let Some(prev) = previous {
+        if prev != final_dir {
+            fs::remove_dir_all(prev).map_err(|e| io(prev, e))?;
+        }
     }
     Ok(final_dir)
 }

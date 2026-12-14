@@ -7,7 +7,7 @@ mod common;
 use std::time::{Duration, UNIX_EPOCH};
 
 use ojas_io::json::JsonValue as Value;
-use ojas_train::pyjson::{CANONICAL, CANONICAL_ASCII, dumps, float, float_hex, float_repr, obj};
+use ojas_train::pyjson::{dumps, float, float_hex, float_repr, obj, CANONICAL, CANONICAL_ASCII};
 use ojas_train::run_control::ConsumedPrefix;
 use ojas_train::run_control::{LossLog, LossPoint};
 

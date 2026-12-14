@@ -590,7 +590,7 @@ impl<B: Backend> GptStepProvider<B> {
         cursor: DataCursor,
         run: String,
     ) -> Result<Self, OjasError> {
-        let rope = Rope::new(&spec, provider_cfg.seq_len, backend.budget())?.upload(&backend)?;
+        let rope = Rope::new_on(&spec, provider_cfg.seq_len, &backend)?;
         let optimizer_scratch = optimizer_scratch(&backend, slots.iter().map(|s| &s.info))?;
         let param_specs = build_param_specs(&slots);
         let trainable_count = slots
@@ -1092,20 +1092,15 @@ impl<B: Backend> GptStepProvider<B> {
         self.record_peak(rows, k, peak);
     }
 
+    /// Step 6, after the sync: read the loss sum back once via [`ojas_core::lend`].
     fn read_loss(&self, loss_sum: &Tensor) -> Result<f32, OjasError> {
         let backend = self.tape.backend();
-        let host = backend.download(loss_sum)?;
-        let values = host.to_f32_vec()?;
-        match values.as_slice() {
-            [loss] if loss.is_finite() => Ok(*loss),
-            [_] => Err(OjasError::NonFinite {
-                op: "Trainer::step",
-            }),
-            other => Err(OjasError::Shape {
-                op: "Trainer::step",
-                detail: format!("loss has {} elements", other.len()),
-            }),
-        }
+        let (ReadScalarLoss(loss), _) =
+            ojas_core::lend(backend, &[loss_sum], ReadScalarLoss(None))?;
+        loss.ok_or_else(|| OjasError::Shape {
+            op: "Trainer::step",
+            detail: "loss has 0 elements".to_string(),
+        })
     }
 
     fn rope_for(&self, t: usize) -> Result<Rope, OjasError> {
@@ -1113,7 +1108,7 @@ impl<B: Backend> GptStepProvider<B> {
             self.rope.slice(0, t)
         } else {
             let backend = self.tape.backend();
-            Rope::new(&self.spec, t, backend.budget())?.upload(backend)
+            Rope::new_on(&self.spec, t, backend)
         }
     }
 
@@ -1132,6 +1127,45 @@ impl<B: Backend> GptStepProvider<B> {
             self.grad_bank[idx] = Some(z);
             idx += 1;
         }
+        Ok(())
+    }
+}
+
+/// [`GptStepProvider::read_loss`]'s fold: reads a single finite scalar loss in place.
+struct ReadScalarLoss(Option<f32>);
+
+impl ojas_core::HostFold for ReadScalarLoss {
+    fn fold(&mut self, _: usize, window: ojas_core::HostSlice<'_>) -> Result<(), OjasError> {
+        let scalar = match window {
+            ojas_core::HostSlice::F32(&[v]) => v,
+            ojas_core::HostSlice::Bf16(&[b]) => ojas_core::bf16_to_f32(b),
+            ojas_core::HostSlice::F16(&[b]) => ojas_io::f16_to_f32(b),
+            ojas_core::HostSlice::F32(other) => {
+                return Err(OjasError::Shape {
+                    op: "Trainer::step",
+                    detail: format!("loss has {} elements", other.len()),
+                });
+            }
+            ojas_core::HostSlice::Bf16(other) | ojas_core::HostSlice::F16(other) => {
+                return Err(OjasError::Shape {
+                    op: "Trainer::step",
+                    detail: format!("loss has {} elements", other.len()),
+                });
+            }
+            other => {
+                return Err(OjasError::Dtype {
+                    op: "Trainer::step",
+                    expected: DType::F32,
+                    got: other.dtype(),
+                });
+            }
+        };
+        if !scalar.is_finite() {
+            return Err(OjasError::NonFinite {
+                op: "Trainer::step",
+            });
+        }
+        self.0 = Some(scalar);
         Ok(())
     }
 }
@@ -1835,6 +1869,10 @@ enum StepConfig {
     AdamW(AdamWConfig),
 }
 
+/// A new allocation on `backend` holding `host`'s values, owned by the
+/// caller alone. A host tensor is required: on the CPU, `ojas_core::BackendCore::upload`
+/// of a host tensor shares it, whereas [`ojas_core::upload_from`] always allocates
+/// fresh storage on both CPU and Metal.
 fn fresh<B: Backend + ?Sized>(backend: &B, host: &Tensor) -> Result<Tensor, OjasError> {
     if host.device().is_some() {
         return Err(OjasError::Placement {
@@ -1843,11 +1881,10 @@ fn fresh<B: Backend + ?Sized>(backend: &B, host: &Tensor) -> Result<Tensor, Ojas
             found: host.device(),
         });
     }
-    if backend.id() == BackendId::Cpu {
-        Tensor::from_f32(host.f32_slice()?, host.shape(), backend.budget())
-    } else {
-        backend.upload(host)
+    if backend.id() == BackendId::Cpu && !host.is_contiguous()? {
+        return Tensor::from_f32(host.f32_slice()?, host.shape(), backend.budget());
     }
+    crate::upload_host_tensor(backend, host)
 }
 
 #[cfg(test)]

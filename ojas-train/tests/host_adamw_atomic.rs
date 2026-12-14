@@ -10,7 +10,7 @@
 //!   step count and the optimizer step stay where the last good step left them.
 
 use ojas_train::mock::ToyProvider;
-use ojas_train::recipe::{BETA1, EPS, OptimizerRecipe, WEIGHT_DECAY};
+use ojas_train::recipe::{OptimizerRecipe, BETA1, EPS, WEIGHT_DECAY};
 use ojas_train::run_control::{ConsumedPrefix, MonotonicClock, WallClockCap};
 use ojas_train::schedule::LrSchedule;
 use ojas_train::step::{AdamWHyper, ParamSpec, StepError, StepProvider};

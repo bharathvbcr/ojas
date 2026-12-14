@@ -21,9 +21,9 @@ use std::fmt;
 use std::time::Instant;
 
 use ojas_io::json::JsonValue as Value;
-use ojas_io::sha256::{Sha256, sha256};
+use ojas_io::sha256::{sha256, Sha256};
 
-use super::pyjson::{CANONICAL_ASCII, PyJsonError, dumps, float_hex, obj};
+use super::pyjson::{dumps, float_hex, obj, PyJsonError, CANONICAL_ASCII};
 
 /// `run_control.MAX_CAP_S`: 40 h. A cap above the program's cap is not a cap.
 pub const MAX_CAP_S: f64 = 40.0 * 3600.0;
@@ -256,13 +256,13 @@ impl LossLog {
                     .into(),
             ));
         }
-        if let Some(last) = self.points.last()
-            && point.optimizer_step <= last.optimizer_step
-        {
-            return Err(RunControlError::Invalid(format!(
-                "optimizer step {} follows {}: the loss log is strictly increasing in step",
-                point.optimizer_step, last.optimizer_step
-            )));
+        if let Some(last) = self.points.last() {
+            if point.optimizer_step <= last.optimizer_step {
+                return Err(RunControlError::Invalid(format!(
+                    "optimizer step {} follows {}: the loss log is strictly increasing in step",
+                    point.optimizer_step, last.optimizer_step
+                )));
+            }
         }
         self.points.push(point);
         Ok(())

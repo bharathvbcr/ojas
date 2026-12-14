@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use ojas_train::lm::{NextToken, WindowBatch};
 use ojas_train::mock::ToyProvider;
-use ojas_train::recipe::{self, BETA1, EPS, OptimizerRecipe, WEIGHT_DECAY};
+use ojas_train::recipe::{self, OptimizerRecipe, BETA1, EPS, WEIGHT_DECAY};
 use ojas_train::run_control::{MonotonicClock, WallClockCap};
 use ojas_train::schedule::LrSchedule;
 use ojas_train::step::{
@@ -17,8 +17,8 @@ use ojas_train::step::{
     StepProvider, StorageDtype,
 };
 use ojas_train::trainer::{
-    CheckpointPolicy, EpochSource, Hooks, NonFinitePolicy, ResumeState, TrainConfig, TrainError,
-    TrainResult, Trainer, parameters_digest,
+    parameters_digest, CheckpointPolicy, EpochSource, Hooks, NonFinitePolicy, ResumeState,
+    TrainConfig, TrainError, TrainResult, Trainer,
 };
 
 const VOCAB: usize = 8;
@@ -111,11 +111,10 @@ fn a_frozen_entry_is_listed_but_absent_from_every_trainable_view() {
     let frozen: Vec<&ParamSpec> = b.parameters().iter().filter(|s| !s.trainable).collect();
     assert_eq!(frozen.len(), 1);
     assert_eq!(frozen[0].storage, StorageDtype::Bf16);
-    assert!(
-        a.parameters()
-            .iter()
-            .all(|s| s.trainable && s.storage == StorageDtype::F32)
-    );
+    assert!(a
+        .parameters()
+        .iter()
+        .all(|s| s.trainable && s.storage == StorageDtype::F32));
 
     assert_eq!(b.read_parameters().unwrap(), a.read_parameters().unwrap());
     assert_eq!(b.grads().len(), a.grads().len());

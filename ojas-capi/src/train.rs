@@ -242,6 +242,10 @@ pub fn step_request(bytes: &[u8], mut check: Check) -> Result<StepOut, String> {
     let session = session::require(id)?;
     let mut guard = session.lock_state()?;
     let state = &mut *guard;
+    let has_trainer = on_model!(&state.engine, m => m.trainer().is_some());
+    if has_trainer && state.decoder.take().is_some() {
+        state.decoder_invalidated = true;
+    }
     let armed = state.slot.arm(check);
     on_model!(&mut state.engine, m => {
         let stepped = step_on(m, batches.as_deref()).map_err(|e| armed.report("train_step", &e));
