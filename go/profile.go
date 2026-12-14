@@ -179,7 +179,7 @@ func SystemProfile(ctx context.Context, budget uint64, measureBandwidth bool) (P
 // thread (ctx cancels the wait), reads what it reports, and closes it; the
 // device fields say which probe was used and the room it reported. budget 0
 // asks for the host and device limits alone. A device that does not open
-// is its error ("metal:" or "wgpu:"), never a CPU profile.
+// returns a *RefusalError matching ErrDeviceUnavailable, never a CPU profile.
 func DeviceProfile(ctx context.Context, budget uint64, device uint32) (Profile, error) {
 	var flag uint32
 	switch device {
