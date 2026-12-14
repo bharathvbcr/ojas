@@ -51,16 +51,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: code/research/ojas
+          persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/gusset
           ref: ${{ env.GUSSET_REF }}
           path: code/devtools/gusset
+          persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/tessl
           ref: ${{ env.TESSL_REF }}
           path: code/research/tessl
+          persist-credentials: false
       - name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
@@ -167,16 +170,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: code/research/ojas
+          persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/gusset
           ref: ${{ env.GUSSET_REF }}
           path: code/devtools/gusset
+          persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/tessl
           ref: ${{ env.TESSL_REF }}
           path: code/research/tessl
+          persist-credentials: false
       - name: Select the newest Xcode
         # ojas-metal compiles its kernels with -std=metal4.0 and tessl uses
         # Metal 4 command queues; both need a Metal 4 toolchain.
@@ -236,16 +242,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: code/research/ojas
+          persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/gusset
           ref: ${{ env.GUSSET_REF }}
           path: code/devtools/gusset
+          persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/tessl
           ref: ${{ env.TESSL_REF }}
           path: code/research/tessl
+          persist-credentials: false
       - name: Select the newest Xcode
         if: runner.os == 'macOS'
         run: |
@@ -287,16 +296,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: code/research/ojas
+          persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/gusset
           ref: ${{ env.GUSSET_REF }}
           path: code/devtools/gusset
+          persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/tessl
           ref: ${{ env.TESSL_REF }}
           path: code/research/tessl
+          persist-credentials: false
       - name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal --component clippy
@@ -320,16 +332,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: code/research/ojas
+          persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/gusset
           ref: ${{ env.GUSSET_REF }}
           path: code/devtools/gusset
+          persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/tessl
           ref: ${{ env.TESSL_REF }}
           path: code/research/tessl
+          persist-credentials: false
       - name: Rust toolchain at the declared rust-version
         working-directory: ${{ env.OJAS }}
         run: |
@@ -352,16 +367,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: code/research/ojas
+          persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/gusset
           ref: ${{ env.GUSSET_REF }}
           path: code/devtools/gusset
+          persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/tessl
           ref: ${{ env.TESSL_REF }}
           path: code/research/tessl
+          persist-credentials: false
       - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
         with:
           manifest-path: code/research/ojas/Cargo.toml
