@@ -715,6 +715,8 @@ dependencies = [
  "ojas-cpu",
  "ojas-data",
  "ojas-io",
+ "ojas-test-support",
+ "ojas-wgpu",
 ]
 
 [[package]]
