@@ -1,10 +1,10 @@
 //! Multi-layer CNN image classifier with >256 classes (300 classes) trained on
 //! `CpuBackend` using `ojas-nn` modules, `AdamW`, and `Trainer`.
 
-use ojas_core::{AdamWConfig, Budget, Conv2dParams, Tensor};
+use ojas_core::{AdamWConfig, BackendCore, Budget, Conv2dParams, Tensor};
 use ojas_cpu::CpuBackend;
 use ojas_nn::{
-    AdamW, BatchNorm2d, Conv2d, Eval, Flatten, GroupNorm, Linear, LrSchedule, ParamStore, Relu,
+    AdamW, BatchNorm2d, Conv2d, Flatten, GroupNorm, Linear, LrSchedule, ParamStore, Relu,
     Sequential, Trainer, TrainerConfig,
 };
 
@@ -63,9 +63,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         last_loss = report.loss;
     }
 
-    let mut eval = Eval::new(trainer.backend().clone());
-    let logits = model.forward_eval(&mut eval, images)?;
-    assert_eq!(logits.shape(), &[BATCH, NUM_CLASSES]);
+    let (logits_shape, preds) = trainer.eval(|tape| {
+        let x_var = tape.frozen_leaf(images.clone())?;
+        let logits = model.forward_tape(tape, x_var)?;
+        let preds = tape.argmax(logits)?;
+        Ok((
+            tape.value(logits)?.shape().to_vec(),
+            tape.backend().download(tape.value(preds)?)?,
+        ))
+    })?;
+    assert_eq!(logits_shape, vec![BATCH, NUM_CLASSES]);
+    assert_eq!(preds.shape(), &[BATCH]);
     assert!(last_loss < first_loss * 0.5);
     println!("image_classifier ({NUM_CLASSES} classes): loss {first_loss:.4} -> {last_loss:.4}");
     Ok(())

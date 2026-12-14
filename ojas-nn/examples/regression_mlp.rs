@@ -4,8 +4,8 @@
 use ojas_core::{AdamWConfig, Budget, Tensor};
 use ojas_cpu::CpuBackend;
 use ojas_nn::{
-    AdamW, Eval, Gelu, LayerNorm, Linear, LrSchedule, ParamStore, RmsNorm, Sequential, Silu,
-    Trainer, TrainerConfig,
+    AdamW, Gelu, LayerNorm, Linear, LrSchedule, ParamStore, RmsNorm, Sequential, Silu, Trainer,
+    TrainerConfig,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -71,9 +71,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         last_loss = report.loss;
     }
 
-    let mut eval = Eval::new(trainer.backend().clone());
-    let preds = model.forward_eval(&mut eval, x)?;
-    assert_eq!(preds.shape(), &[BATCH, OUT_DIM]);
+    let preds_shape = trainer.eval(|tape| {
+        let x_var = tape.frozen_leaf(x.clone())?;
+        let preds = model.forward_tape(tape, x_var)?;
+        Ok(tape.value(preds)?.shape().to_vec())
+    })?;
+    assert_eq!(preds_shape, vec![BATCH, OUT_DIM]);
     assert!(
         last_loss < first_loss * 0.25,
         "expected MSE loss to drop significantly: start={first_loss:.4}, end={last_loss:.4}"
