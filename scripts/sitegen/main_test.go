@@ -1,9 +1,11 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -928,5 +930,172 @@ func TestUnmarkedCapsFlagsHardcodedBackendCounts(t *testing.T) {
 	}
 	if hits := unmarkedCaps("Metal <!--cap:backend.metal.implemented-->118<!--/cap--> of <!--cap:backend.total-->123<!--/cap--> Backend methods"); len(hits) != 0 {
 		t.Fatalf("marked counts flagged: %q", hits)
+	}
+}
+
+var (
+	interactiveTagRe = regexp.MustCompile(`(?is)<(button|a)\b[^>]*>`)
+	classAttrRe      = regexp.MustCompile(`(?is)\bclass\s*=\s*(?:"([^"]*)"|'([^']*)')`)
+	cssRuleRe        = func(sel string) *regexp.Regexp {
+		return regexp.MustCompile(`(?s)` + regexp.QuoteMeta(sel) + `\s*\{([^}]*)\}`)
+	}
+)
+
+var forbiddenLowOpacityBorderClasses = []string{
+	"border-white/10",
+	"border-brand-500/30",
+	"border-brand-500/40",
+}
+
+// checkInteractiveBorderContrast enforces WCAG 2.2 SC 1.4.11 non-text contrast
+// guardrails statically across site/index.html, site/assets/ojas.css, and
+// site/assets/reference.css.
+func checkInteractiveBorderContrast(indexHTML, ojasCSS, refCSS string) []string {
+	var errs []string
+
+	// 1. Verify semantic border custom properties in ojas.css.
+	for _, token := range []string{
+		"--control-border: #64748b",
+		"--control-border-hover: #94a3b8",
+		"--control-border-brand: #f43f5e",
+		"--control-border-brand-hover: #fb7185",
+		"--control-border-active: var(--control-border-brand)",
+	} {
+		if !strings.Contains(ojasCSS, token) {
+			errs = append(errs, fmt.Sprintf("site/assets/ojas.css missing semantic token %q", token))
+		}
+	}
+
+	// 2. Verify structural base selectors in ojas.css.
+	for _, sel := range []string{
+		`a.glass-card`,
+		`nav[aria-label="Guide"] a`,
+		`#guide .glass-card a`,
+		`footer nav[aria-label="Related projects"] a`,
+		`#cmdModal button[onclick]`,
+		`#bOversize`,
+		`.p-act[data-act="panic"]`,
+		`header a[href="#doc-quickstart"]`,
+		`nav[aria-label="Guide"] a[href="reference/"]`,
+		`a.glass-card[href="#roadmap"]`,
+	} {
+		if !strings.Contains(ojasCSS, sel) {
+			errs = append(errs, fmt.Sprintf("site/assets/ojas.css missing structural selector %q", sel))
+		}
+	}
+
+	// 3. Verify reference.css .ref-card and .prose-ojas .copy rules use var(--control-border).
+	for _, sel := range []string{".ref-card", ".prose-ojas .copy"} {
+		m := cssRuleRe(sel).FindStringSubmatch(refCSS)
+		if m == nil {
+			errs = append(errs, fmt.Sprintf("site/assets/reference.css missing rule for %s", sel))
+			continue
+		}
+		body := m[1]
+		if !strings.Contains(body, "var(--control-border)") {
+			errs = append(errs, fmt.Sprintf("site/assets/reference.css %s rule must use var(--control-border)", sel))
+		}
+		if strings.Contains(body, "rgba(255,255,255,.1)") || strings.Contains(body, "rgba(255, 255, 255, 0.1)") {
+			errs = append(errs, fmt.Sprintf("site/assets/reference.css %s rule uses low-opacity border", sel))
+		}
+	}
+
+	// 4. Reject low-opacity Tailwind border utilities on <button> and <a> elements in index.html.
+	for _, loc := range interactiveTagRe.FindAllStringIndex(indexHTML, -1) {
+		tag := indexHTML[loc[0]:loc[1]]
+		cm := classAttrRe.FindStringSubmatch(tag)
+		if cm == nil {
+			continue
+		}
+		clsStr := cm[1]
+		if clsStr == "" {
+			clsStr = cm[2]
+		}
+		line := 1 + strings.Count(indexHTML[:loc[0]], "\n")
+		for _, tok := range strings.Fields(clsStr) {
+			for _, bad := range forbiddenLowOpacityBorderClasses {
+				if tok == bad {
+					errs = append(errs, fmt.Sprintf("site/index.html:%d interactive element uses low-opacity border utility %q", line, tok))
+				}
+			}
+		}
+	}
+
+	return errs
+}
+
+func TestNonTextContrastGuardrail(t *testing.T) {
+	t.Chdir("../..")
+	indexHTML, err := os.ReadFile("site/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ojasCSS, err := os.ReadFile("site/assets/ojas.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	refCSS, err := os.ReadFile("site/assets/reference.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if errs := checkInteractiveBorderContrast(string(indexHTML), string(ojasCSS), string(refCSS)); len(errs) > 0 {
+		t.Fatalf("non-text contrast guardrail violations:\n  %s", strings.Join(errs, "\n  "))
+	}
+}
+
+func TestNonTextContrastGuardrailRejectsLowOpacityBorders(t *testing.T) {
+	t.Chdir("../..")
+	ojasCSS, err := os.ReadFile("site/assets/ojas.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	refCSS, err := os.ReadFile("site/assets/reference.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := map[string]struct {
+		html    string
+		ref     string
+		wantSub string
+	}{
+		"button with border-white/10": {
+			html:    `<button type="button" class="px-3 py-1 rounded border border-white/10">Run</button>`,
+			ref:     string(refCSS),
+			wantSub: "border-white/10",
+		},
+		"button with border-brand-500/40": {
+			html:    `<button type="button" class="px-3 py-1 rounded border border-brand-500/40">Panic</button>`,
+			ref:     string(refCSS),
+			wantSub: "border-brand-500/40",
+		},
+		"card link with border-brand-500/30": {
+			html:    `<a href="#roadmap" class="glass-card rounded-2xl border border-brand-500/30">Roadmap</a>`,
+			ref:     string(refCSS),
+			wantSub: "border-brand-500/30",
+		},
+		"ref-card with translucent border": {
+			html:    `<a href="#ok" class="glass-card">OK</a>`,
+			ref:     strings.Replace(string(refCSS), ".ref-card { display: block; height: 100%; padding: 1rem; border: 1px solid var(--control-border);", ".ref-card { display: block; height: 100%; padding: 1rem; border: 1px solid rgba(255,255,255,.1);", 1),
+			wantSub: ".ref-card",
+		},
+		"copy button without semantic border": {
+			html:    `<a href="#ok" class="glass-card">OK</a>`,
+			ref:     strings.Replace(string(refCSS), "padding: .15rem .5rem; border: 1px solid var(--control-border);", "padding: .15rem .5rem;", 1),
+			wantSub: ".prose-ojas .copy",
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			errs := checkInteractiveBorderContrast(tc.html, string(ojasCSS), tc.ref)
+			if len(errs) == 0 {
+				t.Fatalf("expected guardrail failure containing %q, got none", tc.wantSub)
+			}
+			joined := strings.Join(errs, "\n")
+			if !strings.Contains(joined, tc.wantSub) {
+				t.Fatalf("expected error mentioning %q, got:\n%s", tc.wantSub, joined)
+			}
+		})
 	}
 }

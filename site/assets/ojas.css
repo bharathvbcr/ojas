@@ -8,7 +8,9 @@
       --ojas-diagram-edge-text: #f1f5f9;
       --control-border: #64748b;
       --control-border-hover: #94a3b8;
-      --control-border-active: #f43f5e;
+      --control-border-brand: #f43f5e;
+      --control-border-brand-hover: #fb7185;
+      --control-border-active: var(--control-border-brand);
       --focus-ring: #fb7185;
     }
 
@@ -165,14 +167,42 @@
     .ojas-control,
     .ojas-input,
     .lab-tab,
-    .seg-btn {
+    .seg-btn,
+    header a[aria-label="ojas on GitHub"],
+    #determinism a[href="#roadmap"],
+    a.glass-card,
+    nav[aria-label="Guide"] a,
+    #guide .glass-card a:not(.underline),
+    footer nav[aria-label="Related projects"] a,
+    #cmdModal button[onclick] {
       border: 1px solid var(--control-border);
     }
     .ojas-control:hover,
     .ojas-input:hover,
     .lab-tab:hover,
-    .seg-btn:hover {
+    .seg-btn:hover,
+    header a[aria-label="ojas on GitHub"]:hover,
+    #determinism a[href="#roadmap"]:hover,
+    a.glass-card:hover,
+    nav[aria-label="Guide"] a:hover,
+    #guide .glass-card a:not(.underline):hover,
+    footer nav[aria-label="Related projects"] a:hover,
+    #cmdModal button[onclick]:hover {
       border-color: var(--control-border-hover);
+    }
+    #bOversize,
+    .p-act[data-act="panic"],
+    header a[href="#doc-quickstart"],
+    nav[aria-label="Guide"] a[href="reference/"],
+    a.glass-card[href="#roadmap"] {
+      border: 1px solid var(--control-border-brand);
+    }
+    #bOversize:hover,
+    .p-act[data-act="panic"]:hover,
+    header a[href="#doc-quickstart"]:hover,
+    nav[aria-label="Guide"] a[href="reference/"]:hover,
+    a.glass-card[href="#roadmap"]:hover {
+      border-color: var(--control-border-brand-hover);
     }
     .ojas-input:focus {
       border-color: var(--control-border-active);
@@ -193,7 +223,19 @@
     .ojas-control:focus-visible,
     .ojas-input:focus-visible,
     .lab-tab:focus-visible,
-    .seg-btn:focus-visible {
+    .seg-btn:focus-visible,
+    header a[aria-label="ojas on GitHub"]:focus-visible,
+    #determinism a[href="#roadmap"]:focus-visible,
+    a.glass-card:focus-visible,
+    nav[aria-label="Guide"] a:focus-visible,
+    #guide .glass-card a:not(.underline):focus-visible,
+    footer nav[aria-label="Related projects"] a:focus-visible,
+    #cmdModal button[onclick]:focus-visible,
+    #bOversize:focus-visible,
+    .p-act[data-act="panic"]:focus-visible,
+    header a[href="#doc-quickstart"]:focus-visible,
+    nav[aria-label="Guide"] a[href="reference/"]:focus-visible,
+    a.glass-card[href="#roadmap"]:focus-visible {
       outline: 2px solid var(--focus-ring);
       outline-offset: 2px;
     }

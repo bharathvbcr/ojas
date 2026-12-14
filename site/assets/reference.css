@@ -31,8 +31,9 @@
 .ref-pager a.next { text-align: right; margin-left: auto; }
 .ref-pager span { display: block; font: 500 .65rem "Fira Code", monospace; text-transform: uppercase; letter-spacing: .1em; color: var(--ojas-text-muted); }
 .ref-cat { margin-bottom: 2.5rem; }
-.ref-card { display: block; height: 100%; padding: 1rem; border: 1px solid rgba(255,255,255,.1); border-radius: .85rem; background: rgba(255,255,255,.03); transition: background .15s, border-color .15s; }
-.ref-card:hover { background: rgba(255,255,255,.06); border-color: rgba(244,63,94,.4); }
+.ref-card { display: block; height: 100%; padding: 1rem; border: 1px solid var(--control-border); border-radius: .85rem; background: rgba(255,255,255,.03); transition: background .15s, border-color .15s; }
+.ref-card:hover { background: rgba(255,255,255,.06); border-color: var(--control-border-brand); }
+.ref-card:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 .ref-card-title { display: block; font-weight: 700; color: #fff; font-size: .9rem; margin-bottom: .3rem; }
 .ref-card-desc { display: block; font-size: .75rem; color: #94a3b8; line-height: 1.5; }
 .ref-card-meta { display: block; margin-top: .6rem; font: 500 .65rem "Fira Code", monospace; color: var(--ojas-text-muted); }
@@ -63,8 +64,9 @@
 .prose-ojas pre code { padding: 0; background: none; color: #e2e8f0; font-size: .8rem; line-height: 1.6; overflow-wrap: normal; white-space: pre; }
 .prose-ojas .code-lang { position: absolute; top: .4rem; left: .75rem; font: 500 .6rem "Fira Code", monospace; text-transform: uppercase; color: var(--ojas-text-muted); }
 .prose-ojas .code-lang ~ pre { padding-top: 1.6rem; }
-.prose-ojas .copy { position: absolute; top: .4rem; right: .5rem; font: 500 .65rem "Fira Code", monospace; padding: .15rem .5rem; border-radius: .4rem; background: rgba(255,255,255,.08); color: #94a3b8; }
-.prose-ojas .copy:hover { color: #fff; background: rgba(255,255,255,.15); }
+.prose-ojas .copy { position: absolute; top: .4rem; right: .5rem; font: 500 .65rem "Fira Code", monospace; padding: .15rem .5rem; border: 1px solid var(--control-border); border-radius: .4rem; background: rgba(255,255,255,.08); color: #94a3b8; }
+.prose-ojas .copy:hover { color: #fff; background: rgba(255,255,255,.15); border-color: var(--control-border-hover); }
+.prose-ojas .copy:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 .prose-ojas figure.diagram { margin: 1.25rem 0; border: 1px solid rgba(255,255,255,.1); border-radius: .75rem; background: #0d0d11; overflow-x: auto; }
 .prose-ojas figure.diagram pre { margin: 0; padding: 1rem; font: 400 .75rem/1.6 "Fira Code", monospace; color: #94a3b8; white-space: pre; }
 .prose-ojas figure.diagram pre.mermaid[data-processed] { text-align: center; color: inherit; }
