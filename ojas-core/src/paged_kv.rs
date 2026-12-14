@@ -123,6 +123,7 @@ impl BlockTable {
         })
     }
 
+    /// Tokens per physical KV block.
     pub fn block_size(&self) -> usize {
         self.block_size
     }
@@ -390,38 +391,47 @@ impl KvBlockPool {
         })
     }
 
+    /// Number of transformer layers in the pool.
     pub fn n_layer(&self) -> usize {
         self.n_layer
     }
 
+    /// Total physical blocks managed by the pool.
     pub fn num_blocks(&self) -> usize {
         self.num_blocks
     }
 
+    /// Tokens per physical block.
     pub fn block_size(&self) -> usize {
         self.block_size
     }
 
+    /// Number of key/value heads per layer.
     pub fn n_kv_head(&self) -> usize {
         self.n_kv_head
     }
 
+    /// Dimension of each attention head.
     pub fn head_dim(&self) -> usize {
         self.head_dim
     }
 
+    /// Storage dtype used for paged KV entries.
     pub fn page_dtype(&self) -> KvPageDType {
         self.page_dtype
     }
 
+    /// Total bytes reserved upfront across all layers and blocks.
     pub fn reserved_bytes(&self) -> u64 {
         self.reserved_bytes
     }
 
+    /// Number of currently unallocated physical blocks.
     pub fn free_blocks(&self) -> usize {
         self.free_list.len()
     }
 
+    /// Number of currently allocated physical blocks.
     pub fn live_blocks(&self) -> usize {
         self.num_blocks - self.free_list.len()
     }

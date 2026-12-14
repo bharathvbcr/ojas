@@ -49,40 +49,58 @@ pub struct BatchSchedulerConfig {
 /// Reason a sequence finished normally.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FinishReason {
+    /// Reached `max_new_tokens` configured for the request.
     MaxNewTokens,
+    /// Emitted one of the configured stop tokens.
     StopToken(u32),
+    /// Reached the model's maximum sequence length.
     MaxSeqLen,
 }
 
 /// Reason a sequence was cancelled before completion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CancelReason {
+    /// Request exceeded its configured deadline.
     DeadlineExceeded,
+    /// Caller explicitly cancelled the request.
     CallerCancelled,
 }
 
 /// A generation request submitted to [`BatchScheduler`].
 #[derive(Clone, Debug)]
 pub struct SequenceRequest {
+    /// Initial prompt token ids.
     pub prompt: Vec<u32>,
+    /// Generation and sampling parameters.
     pub config: GenerateConfig,
+    /// Optional wall-clock deadline after which the request is cancelled.
     pub deadline: Option<Instant>,
 }
 
 /// Events emitted by a single [`BatchScheduler::step`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StepEvent {
+    /// A newly generated token for an active request.
     Token {
+        /// Request identifier.
         id: RequestId,
+        /// Emitted token id.
         token: u32,
     },
+    /// A request completed generation and released its KV pages.
     Finished {
+        /// Request identifier.
         id: RequestId,
+        /// All generated tokens (excluding the prompt).
         tokens: Vec<u32>,
+        /// Completion reason.
         reason: FinishReason,
     },
+    /// A request was cancelled and its KV pages were reclaimed.
     Cancelled {
+        /// Request identifier.
         id: RequestId,
+        /// Cancellation reason.
         reason: CancelReason,
     },
 }
@@ -90,12 +108,19 @@ pub enum StepEvent {
 /// Snapshot of KV pool and concurrency utilization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PoolStats {
+    /// Total physical KV blocks in the pool.
     pub total_blocks: usize,
+    /// Currently free physical KV blocks.
     pub free_blocks: usize,
+    /// Currently allocated physical KV blocks.
     pub allocated_blocks: usize,
+    /// Number of currently active requests.
     pub active_requests: usize,
+    /// Configured maximum concurrent requests.
     pub max_concurrent_requests: usize,
+    /// Storage dtype of the paged KV pool.
     pub page_dtype: KvPageDType,
+    /// Tokens per physical KV block.
     pub block_size: usize,
 }
 
@@ -183,26 +208,32 @@ impl<B: Backend> BatchScheduler<B> {
         })
     }
 
+    /// Model specification served by this scheduler.
     pub fn spec(&self) -> &ModelSpec {
         &self.spec
     }
 
+    /// Scheduler configuration.
     pub fn config(&self) -> BatchSchedulerConfig {
         self.config
     }
 
+    /// Borrow the underlying backend.
     pub fn backend(&self) -> &B {
         self.eval.backend()
     }
 
+    /// Number of currently active requests.
     pub fn active_count(&self) -> usize {
         self.active.len()
     }
 
+    /// Return whether at least one request is active.
     pub fn has_active(&self) -> bool {
         !self.active.is_empty()
     }
 
+    /// Snapshot current KV block pool and concurrency statistics.
     pub fn pool_stats(&self) -> PoolStats {
         let total = self.pool.num_blocks();
         let free = self.pool.free_blocks();

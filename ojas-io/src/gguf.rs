@@ -27,18 +27,30 @@ pub const GGUF_DEFAULT_ALIGNMENT: usize = 32;
 pub const GGUF_MAX_ENTRIES: u64 = 1_000_000;
 /// Safety cap on string / array lengths in GGUF metadata.
 pub const GGUF_MAX_STRING_BYTES: u64 = 16 * 1024 * 1024;
-/// Q8_0 block elements and byte size (f16 scale + 32 i8 values = 34 bytes).
+/// Number of elements per Q8_0 block.
 pub const Q8_0_BLOCK_ELEMS: usize = 32;
+/// Byte size of one Q8_0 block (f16 scale + 32 i8 values = 34 bytes).
 pub const Q8_0_BLOCK_BYTES: usize = 34;
 
 /// Errors returned by GGUF parsing and tensor loading.
 #[derive(Debug)]
 pub enum GgufError {
+    /// Underlying filesystem I/O error.
     Io(std::io::Error),
+    /// Malformed GGUF header, metadata, or payload.
     Malformed(String),
-    UnsupportedType { tensor: String, raw_type: u32 },
+    /// Tensor uses an unsupported GGML quantization or element type.
+    UnsupportedType {
+        /// Tensor name in the GGUF directory.
+        tensor: String,
+        /// Raw GGML type code from the file.
+        raw_type: u32,
+    },
+    /// Requested tensor name was not present in the GGUF file.
     MissingTensor(String),
+    /// Invalid or overflowing tensor shape.
     Shape(String),
+    /// Error from `ojas_core` while constructing a tensor or quantized weight.
     Core(OjasError),
 }
 
@@ -77,15 +89,22 @@ impl From<OjasError> for GgufError {
 /// Supported GGML tensor element / block types in GGUF.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GgufType {
+    /// 32-bit IEEE 754 float.
     F32 = 0,
+    /// 16-bit IEEE 754 half-precision float.
     F16 = 1,
+    /// 8-bit block quantization (32 elements per 34-byte block).
     Q8_0 = 8,
+    /// 4-bit K-quant super-block (256 elements per 144-byte block).
     Q4K = 12,
+    /// 6-bit K-quant super-block (256 elements per 210-byte block).
     Q6K = 14,
+    /// 16-bit brain float.
     Bf16 = 30,
 }
 
 impl GgufType {
+    /// Decode a raw GGML type discriminant into a supported [`GgufType`].
     pub fn from_u32(raw: u32, tensor: &str) -> Result<Self, GgufError> {
         match raw {
             0 => Ok(Self::F32),
@@ -101,6 +120,7 @@ impl GgufType {
         }
     }
 
+    /// Compute the exact payload byte length for a tensor with `shape`.
     pub fn byte_len(self, shape: &[usize]) -> Result<usize, GgufError> {
         if shape.is_empty() || shape.contains(&0) {
             return Err(GgufError::Shape(format!(
@@ -155,22 +175,36 @@ impl GgufType {
 /// Typed GGUF metadata value.
 #[derive(Clone, Debug, PartialEq)]
 pub enum GgufValue {
+    /// Unsigned 8-bit integer.
     U8(u8),
+    /// Signed 8-bit integer.
     I8(i8),
+    /// Unsigned 16-bit integer.
     U16(u16),
+    /// Signed 16-bit integer.
     I16(i16),
+    /// Unsigned 32-bit integer.
     U32(u32),
+    /// Signed 32-bit integer.
     I32(i32),
+    /// 32-bit floating-point number.
     F32(f32),
+    /// Boolean value.
     Bool(bool),
+    /// UTF-8 string value.
     String(String),
+    /// Homogeneous array of metadata values.
     Array(Vec<GgufValue>),
+    /// Unsigned 64-bit integer.
     U64(u64),
+    /// Signed 64-bit integer.
     I64(i64),
+    /// 64-bit floating-point number.
     F64(f64),
 }
 
 impl GgufValue {
+    /// Extract an unsigned 32-bit integer if representable.
     pub fn as_u32(&self) -> Option<u32> {
         match *self {
             Self::U32(v) => Some(v),
@@ -180,6 +214,7 @@ impl GgufValue {
         }
     }
 
+    /// Extract a `usize` if representable.
     pub fn as_usize(&self) -> Option<usize> {
         match *self {
             Self::U32(v) => Some(v as usize),
@@ -190,6 +225,7 @@ impl GgufValue {
         }
     }
 
+    /// Extract a 32-bit floating-point value.
     pub fn as_f32(&self) -> Option<f32> {
         match *self {
             Self::F32(v) => Some(v),
@@ -198,6 +234,7 @@ impl GgufValue {
         }
     }
 
+    /// Extract a string slice if this value is [`GgufValue::String`].
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(s) => Some(s.as_str()),
@@ -209,9 +246,11 @@ impl GgufValue {
 /// Validated tensor directory entry in a [`GgufFile`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GgufTensorInfo {
+    /// Tensor name.
     pub name: String,
     /// Shape in row-major `[outer, ..., inner]` order (GGUF stores dims reversed).
     pub shape: Vec<usize>,
+    /// GGML element or block quantization type.
     pub ggml_type: GgufType,
     /// Byte offset relative to `data_offset`.
     pub rel_offset: usize,
@@ -499,28 +538,34 @@ impl GgufFile {
         Self::parse(buf)
     }
 
+    /// GGUF format version (2 or 3).
     pub fn version(&self) -> u32 {
         self.version
     }
 
+    /// Data section alignment in bytes.
     pub fn alignment(&self) -> usize {
         self.alignment
     }
 
+    /// Parsed key-value metadata map.
     pub fn metadata(&self) -> &BTreeMap<String, GgufValue> {
         &self.metadata
     }
 
+    /// Validated tensor directory keyed by tensor name.
     pub fn tensors(&self) -> &BTreeMap<String, GgufTensorInfo> {
         &self.tensors
     }
 
+    /// Look up validated metadata for `name`.
     pub fn tensor_info(&self, name: &str) -> Result<&GgufTensorInfo, GgufError> {
         self.tensors
             .get(name)
             .ok_or_else(|| GgufError::MissingTensor(name.to_string()))
     }
 
+    /// Return the raw validated payload slice for `name`.
     pub fn tensor_bytes(&self, name: &str) -> Result<&[u8], GgufError> {
         let info = self.tensor_info(name)?;
         let start = self.data_offset + info.rel_offset;
@@ -650,10 +695,13 @@ impl GgufFile {
 
 /// Descriptor for encoding a tensor into a GGUF v3 byte stream (for tests/export).
 pub struct GgufTensorOut<'a> {
+    /// Tensor name.
     pub name: &'a str,
     /// Row-major `[outer, ..., inner]` shape.
     pub shape: &'a [usize],
+    /// GGML element or block quantization type.
     pub ggml_type: GgufType,
+    /// Raw little-endian tensor payload bytes.
     pub data: &'a [u8],
 }
 

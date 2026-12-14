@@ -107,7 +107,9 @@ const SCALE_FLOOR: f32 = 1e-7;
 /// Code width of an affine quantisation. Only 4 and 8 bits have goldens, so only they exist.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AffineBits {
+    /// `Q4` variant (q4).
     Q4,
+    /// `Q8` variant (q8).
     Q8,
 }
 
@@ -182,10 +184,12 @@ impl AffineSpec {
         }
     }
 
+    /// Executes or returns bits.
     pub fn bits(&self) -> AffineBits {
         self.bits
     }
 
+    /// Executes or returns group size.
     pub fn group_size(&self) -> usize {
         self.group_size
     }
@@ -316,14 +320,17 @@ impl AffineQuantized {
         })
     }
 
+    /// Executes or returns spec.
     pub fn spec(&self) -> AffineSpec {
         self.spec
     }
 
+    /// Executes or returns rows.
     pub fn rows(&self) -> usize {
         self.rows
     }
 
+    /// Executes or returns cols.
     pub fn cols(&self) -> usize {
         self.cols
     }
@@ -430,6 +437,7 @@ impl PlacedAffine {
         self.backend
     }
 
+    /// Executes or returns spec.
     pub fn spec(&self) -> AffineSpec {
         self.spec
     }
@@ -1464,26 +1472,32 @@ impl QuantizedWeight {
         }
     }
 
+    /// Quantization scheme describing the packed weight encoding.
     pub fn scheme(&self) -> QuantScheme {
         self.scheme
     }
 
+    /// Logical output row count.
     pub fn rows(&self) -> usize {
         self.rows
     }
 
+    /// Logical input column count.
     pub fn cols(&self) -> usize {
         self.cols
     }
 
+    /// Packed quantized weight tensor.
     pub fn packed(&self) -> &Tensor {
         &self.packed
     }
 
+    /// Optional per-group or per-channel scale tensor.
     pub fn scales(&self) -> Option<&Tensor> {
         self.scales.as_ref()
     }
 
+    /// Optional per-group bias/zero-point tensor.
     pub fn biases(&self) -> Option<&Tensor> {
         self.biases.as_ref()
     }
@@ -1589,30 +1603,37 @@ pub struct PlacedQuantizedWeight {
 }
 
 impl PlacedQuantizedWeight {
+    /// Backend on which this quantized weight is resident.
     pub fn backend(&self) -> BackendId {
         self.backend
     }
 
+    /// Quantization scheme describing the packed weight encoding.
     pub fn scheme(&self) -> QuantScheme {
         self.scheme
     }
 
+    /// Logical output row count.
     pub fn rows(&self) -> usize {
         self.rows
     }
 
+    /// Logical input column count.
     pub fn cols(&self) -> usize {
         self.cols
     }
 
+    /// Device-resident packed quantized weight tensor.
     pub fn packed(&self) -> &Tensor {
         &self.packed
     }
 
+    /// Optional device-resident scale tensor.
     pub fn scales(&self) -> Option<&Tensor> {
         self.scales.as_ref()
     }
 
+    /// Optional device-resident bias/zero-point tensor.
     pub fn biases(&self) -> Option<&Tensor> {
         self.biases.as_ref()
     }

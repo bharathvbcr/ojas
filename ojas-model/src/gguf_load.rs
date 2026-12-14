@@ -9,7 +9,9 @@ use ojas_io::{GgufError, GgufFile, GgufType};
 
 /// A single linear layer loaded from a GGUF file onto a [`Backend`].
 pub enum GgufLinear {
+    /// Quantized weight executed via fused `linear_quant_forward`.
     Quantized(PlacedQuantizedWeight),
+    /// Dense `F32` weight executed via `linear_forward`.
     Dense(Tensor),
 }
 
@@ -37,6 +39,7 @@ impl GgufLinear {
         }
     }
 
+    /// Return the quantization scheme if this layer is quantized, or `None` if dense.
     pub fn scheme(&self) -> Option<QuantScheme> {
         match self {
             Self::Quantized(w) => Some(w.scheme()),
@@ -127,6 +130,7 @@ impl<B: Backend> GgufFeedForward<B> {
         })
     }
 
+    /// Borrow the backend executing this feed-forward block.
     pub fn backend(&self) -> &B {
         &self.backend
     }

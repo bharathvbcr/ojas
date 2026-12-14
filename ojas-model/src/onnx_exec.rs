@@ -14,10 +14,30 @@ use ojas_io::{OnnxAttr, OnnxDType, OnnxError, OnnxModel, OnnxNode};
 /// Errors produced during ONNX graph lowering or execution.
 #[derive(Debug)]
 pub enum OnnxLowerError {
+    /// Error returned by the ONNX protobuf parser or graph validator.
     Parse(OnnxError),
-    UnsupportedOp { node: String, op_type: String },
-    ShapeMismatch { node: String, detail: String },
-    DTypeMismatch { node: String, detail: String },
+    /// Graph contains an operator type not supported by `ojas`.
+    UnsupportedOp {
+        /// Name of the unsupported ONNX node.
+        node: String,
+        /// ONNX operator type string.
+        op_type: String,
+    },
+    /// Tensor shape validation failed while lowering a node.
+    ShapeMismatch {
+        /// Name of the ONNX node.
+        node: String,
+        /// Human-readable mismatch description.
+        detail: String,
+    },
+    /// Tensor dtype validation failed while lowering a node.
+    DTypeMismatch {
+        /// Name of the ONNX node.
+        node: String,
+        /// Human-readable mismatch description.
+        detail: String,
+    },
+    /// Backend or tensor error from `ojas_core`.
     Core(OjasError),
 }
 
@@ -543,6 +563,7 @@ impl<B: Backend> OnnxProgram<B> {
         })
     }
 
+    /// Borrow the backend executing this lowered ONNX program.
     pub fn backend(&self) -> &B {
         &self.backend
     }

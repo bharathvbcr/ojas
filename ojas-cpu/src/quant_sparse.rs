@@ -284,9 +284,13 @@ pub fn causal_sdpa_backward_gauge_projected(
 /// Symmetric per-output-channel `INT8` (`[-127, 127]`) quantized linear weight matrix.
 #[derive(Clone, Debug)]
 pub struct QuantizedWeightI8 {
+    /// N out (`n_out`).
     pub n_out: usize,
+    /// K in (`k_in`).
     pub k_in: usize,
+    /// Weights i8 (`weights_i8`).
     pub weights_i8: Vec<i8>,
+    /// Scales (`scales`).
     pub scales: Vec<f32>,
 }
 
@@ -395,9 +399,13 @@ impl QuantizedWeightI8 {
 /// Every 4-element group along `k_in` retains at most 2 non-zero entries.
 #[derive(Clone, Debug)]
 pub struct Sparse24Weight {
+    /// N out (`n_out`).
     pub n_out: usize,
+    /// K in (`k_in`).
     pub k_in: usize,
+    /// Pruned f32 (`pruned_f32`).
     pub pruned_f32: Vec<f32>,
+    /// Mask bits (`mask_bits`).
     pub mask_bits: Vec<u8>,
 }
 

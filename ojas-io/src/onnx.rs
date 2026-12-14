@@ -16,15 +16,22 @@ use crate::open::open_regular_file;
 /// ONNX `TensorProto.DataType` values supported by `ojas`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OnnxDType {
+    /// 32-bit IEEE 754 float.
     Float = 1,
+    /// Unsigned 8-bit integer.
     Uint8 = 2,
+    /// Signed 8-bit integer.
     Int8 = 3,
+    /// Signed 32-bit integer.
     Int32 = 6,
+    /// Signed 64-bit integer.
     Int64 = 7,
+    /// 16-bit brain float.
     BFloat16 = 16,
 }
 
 impl OnnxDType {
+    /// Decode a raw ONNX `TensorProto.DataType` integer code.
     pub fn from_i32(raw: i32) -> Result<Self, OnnxError> {
         match raw {
             1 => Ok(Self::Float),
@@ -37,6 +44,7 @@ impl OnnxDType {
         }
     }
 
+    /// Byte width of one element of this dtype.
     pub fn elem_bytes(self) -> usize {
         match self {
             Self::Float | Self::Int32 => 4,
@@ -50,32 +58,44 @@ impl OnnxDType {
 /// Typed ONNX node attribute.
 #[derive(Clone, Debug, PartialEq)]
 pub enum OnnxAttr {
+    /// Single 32-bit float attribute.
     Float(f32),
+    /// Single 64-bit integer attribute.
     Int(i64),
+    /// UTF-8 string attribute.
     String(String),
+    /// List of 64-bit integer attributes.
     Ints(Vec<i64>),
+    /// List of 32-bit float attributes.
     Floats(Vec<f32>),
 }
 
 /// Validated ONNX value descriptor (graph input or output).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OnnxValueInfo {
+    /// Value name in the ONNX graph.
     pub name: String,
+    /// Element data type.
     pub dtype: OnnxDType,
+    /// Static tensor shape.
     pub shape: Vec<usize>,
 }
 
 /// Validated ONNX initializer tensor.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OnnxTensor {
+    /// Initializer tensor name.
     pub name: String,
+    /// Element data type.
     pub dtype: OnnxDType,
+    /// Tensor shape.
     pub shape: Vec<usize>,
     /// Little-endian raw tensor bytes (exact length `product(shape) * dtype.elem_bytes()`).
     pub raw_data: Vec<u8>,
 }
 
 impl OnnxTensor {
+    /// Build an `OnnxDType::Float` initializer tensor from an `f32` slice.
     pub fn from_f32(name: impl Into<String>, shape: Vec<usize>, data: &[f32]) -> Self {
         let mut raw_data = Vec::with_capacity(data.len() * 4);
         for &v in data {
@@ -89,6 +109,7 @@ impl OnnxTensor {
         }
     }
 
+    /// Decode an `OnnxDType::Float` initializer's bytes into a `Vec<f32>`.
     pub fn to_f32_vec(&self) -> Result<Vec<f32>, OnnxError> {
         if self.dtype != OnnxDType::Float {
             return Err(OnnxError::Malformed(format!(
@@ -107,19 +128,28 @@ impl OnnxTensor {
 /// Validated ONNX computation node.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OnnxNode {
+    /// Node name.
     pub name: String,
+    /// ONNX operator type string (e.g., `"Gemm"`, `"Relu"`).
     pub op_type: String,
+    /// Ordered input tensor names.
     pub inputs: Vec<String>,
+    /// Ordered output tensor names.
     pub outputs: Vec<String>,
+    /// Node attribute map keyed by attribute name.
     pub attrs: BTreeMap<String, OnnxAttr>,
 }
 
 /// Validated, acyclic ONNX graph (topologically ordered).
 #[derive(Clone, Debug, PartialEq)]
 pub struct OnnxGraph {
+    /// Graph name.
     pub name: String,
+    /// Declared graph inputs.
     pub inputs: Vec<OnnxValueInfo>,
+    /// Declared graph outputs.
     pub outputs: Vec<OnnxValueInfo>,
+    /// Constant initializer tensors keyed by name.
     pub initializers: BTreeMap<String, OnnxTensor>,
     /// Nodes in validated topological order.
     pub nodes: Vec<OnnxNode>,
@@ -128,19 +158,33 @@ pub struct OnnxGraph {
 /// Parsed ONNX model.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OnnxModel {
+    /// ONNX IR version number.
     pub ir_version: i64,
+    /// Default opset version number.
     pub opset_version: i64,
+    /// Validated computation graph.
     pub graph: OnnxGraph,
 }
 
 /// Errors returned by ONNX parsing and graph validation.
 #[derive(Debug, PartialEq, Eq)]
 pub enum OnnxError {
+    /// Malformed protobuf wire payload or missing required field.
     Malformed(String),
+    /// Encountered an unsupported ONNX `TensorProto.DataType` code.
     UnsupportedDType(i32),
+    /// Graph contains a dependency cycle.
     CyclicGraph(String),
-    MissingInput { node: String, input: String },
+    /// A node references an input tensor not defined by inputs, initializers, or prior nodes.
+    MissingInput {
+        /// Name of the node with the unresolved input.
+        node: String,
+        /// Missing input tensor name.
+        input: String,
+    },
+    /// Two nodes or initializers define the same output tensor name.
     DuplicateOutput(String),
+    /// Invalid, negative, dynamic, or overflowing tensor shape.
     InvalidShape(String),
 }
 
