@@ -98,6 +98,7 @@
     .ojas-inline-link {
       text-decoration: underline;
       text-underline-offset: var(--ojas-inline-link-offset);
+      transition: color 0.15s ease;
     }
     .ojas-inline-link:hover {
       color: var(--ojas-inline-link-hover);
