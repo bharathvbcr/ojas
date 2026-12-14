@@ -742,7 +742,8 @@ fn test_budget_ledger_unmatched_release_and_capacity_error_parsing() {
             Some(OjasError::CapacityExceeded {
                 requested: 4096,
                 cap: 16384,
-                live: 16384
+                live: 16384,
+                ..
             })
         ),
         "capacity_error must parse LedgerRefused string into OjasError::CapacityExceeded: {parsed:?}"

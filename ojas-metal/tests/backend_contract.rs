@@ -502,7 +502,8 @@ fn over_budget_outputs_are_capacity_exceeded_before_device_allocation() {
             Err(OjasError::CapacityExceeded {
                 requested: 16384,
                 cap: 20480,
-                live: 16384
+                live: 16384,
+                ..
             })
         ),
         "{r:?}"

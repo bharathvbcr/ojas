@@ -7047,6 +7047,7 @@ mod tests {
                     requested,
                     cap,
                     live,
+                    ..
                 }) => {
                     assert_eq!(requested, 4 << 16);
                     assert_eq!(cap, ws);

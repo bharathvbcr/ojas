@@ -1408,11 +1408,7 @@ impl WgpuContext {
     fn out_of_memory(&self, requested: u64, detail: String) -> OjasError {
         match self.failure(detail) {
             lost @ OjasError::DeviceLost { .. } => lost,
-            _ => OjasError::CapacityExceeded {
-                requested,
-                cap: self.binding_cap(),
-                live: self.live_bytes(),
-            },
+            _ => OjasError::capacity_exceeded(requested, self.binding_cap(), self.live_bytes()),
         }
     }
 
@@ -1507,11 +1503,11 @@ impl WgpuContext {
     pub(crate) fn check_bytes(&self, bytes: u64, budget: &Budget) -> Result<(), OjasError> {
         let cap = self.binding_cap();
         if bytes > cap {
-            return Err(OjasError::CapacityExceeded {
-                requested: bytes,
+            return Err(OjasError::capacity_exceeded(
+                bytes,
                 cap,
-                live: budget.live_bytes()?,
-            });
+                budget.live_bytes()?,
+            ));
         }
         Ok(())
     }
@@ -1527,11 +1523,11 @@ impl WgpuContext {
         // invalid buffer and report it at some later, unrelated call.
         let limit = self.inner.limits.max_buffer_size;
         if bytes > limit {
-            return Err(OjasError::CapacityExceeded {
-                requested: bytes,
-                cap: limit,
-                live: self.live_bytes(),
-            });
+            return Err(OjasError::capacity_exceeded(
+                bytes,
+                limit,
+                self.live_bytes(),
+            ));
         }
         {
             let mut pool = lock(&self.inner.pool);
@@ -2022,11 +2018,7 @@ impl WgpuContext {
         let want =
             usize::try_from(len).map_err(|_| backend_err("read exceeds the address space"))?;
         out.try_reserve_exact(want)
-            .map_err(|_| OjasError::CapacityExceeded {
-                requested: len,
-                cap: 0,
-                live: 0,
-            })?;
+            .map_err(|_| OjasError::capacity_exceeded(len, 0, 0))?;
         let (mut bits, mut first) = (0u128, 0u32);
         let mut at = offset;
         while at < end {

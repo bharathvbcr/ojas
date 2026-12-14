@@ -28,6 +28,7 @@ fn refusal(error: &str) -> Option<(u64, u64, u64)> {
             requested,
             cap,
             live,
+            ..
         }) => Some((requested, cap, live)),
         _ => None,
     }

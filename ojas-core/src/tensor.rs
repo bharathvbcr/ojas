@@ -333,11 +333,11 @@ impl Endian {
 fn try_copy<T: Copy>(src: &[T]) -> Result<Vec<T>, OjasError> {
     let mut v = Vec::new();
     if v.try_reserve_exact(src.len()).is_err() {
-        return Err(OjasError::CapacityExceeded {
-            requested: std::mem::size_of_val(src) as u64,
-            cap: 0,
-            live: 0,
-        });
+        return Err(OjasError::capacity_exceeded(
+            std::mem::size_of_val(src) as u64,
+            0,
+            0,
+        ));
     }
     v.extend_from_slice(src);
     Ok(v)
@@ -470,11 +470,11 @@ impl Tensor {
         let Some(data) = HostData::try_zeroed(dtype, nbytes / dtype.size()) else {
             // Release first so `live` does not count the refused request.
             drop(reservation);
-            return Err(OjasError::CapacityExceeded {
-                requested: nbytes_u64,
-                cap: budget.cap_bytes(),
-                live: budget.live_bytes()?,
-            });
+            return Err(OjasError::capacity_exceeded(
+                nbytes_u64,
+                budget.cap_bytes(),
+                budget.live_bytes()?,
+            ));
         };
         let tensor = Self {
             storage: Arc::new(Storage::new(Payload::Host(data), reservation)),
@@ -610,11 +610,11 @@ impl Tensor {
         // decode below, and an error drops the half-built data first.
         let Some(mut data) = HostData::try_with_capacity(dtype, total / dtype.size()) else {
             drop(reservation);
-            return Err(OjasError::CapacityExceeded {
-                requested: total_u64,
-                cap: budget.cap_bytes(),
-                live: budget.live_bytes()?,
-            }
+            return Err(OjasError::capacity_exceeded(
+                total_u64,
+                budget.cap_bytes(),
+                budget.live_bytes()?,
+            )
             .into());
         };
         let chunk_len = total.min(LE_READ_CHUNK_BYTES);
@@ -878,11 +878,7 @@ impl Tensor {
         let len = w.len * self.dtype.size();
         let mut out = Vec::new();
         if out.try_reserve_exact(len).is_err() {
-            return Err(OjasError::CapacityExceeded {
-                requested: len as u64,
-                cap: 0,
-                live: 0,
-            });
+            return Err(OjasError::capacity_exceeded(len as u64, 0, 0));
         }
         out.resize(len, 0);
         self.write_ne_bytes(&mut out)?;
@@ -909,11 +905,7 @@ impl Tensor {
         let per = (piece / size).max(1).min(w.len.max(1));
         let mut buf = Vec::new();
         if buf.try_reserve_exact(per * size).is_err() {
-            return Err(OjasError::CapacityExceeded {
-                requested: (per * size) as u64,
-                cap: 0,
-                live: 0,
-            });
+            return Err(OjasError::capacity_exceeded((per * size) as u64, 0, 0));
         }
         fn walk<T: Copy, const N: usize>(
             values: &[T],
@@ -1670,11 +1662,11 @@ impl Tensor {
         let Some(mut data) = HostData::try_with_capacity(self.dtype, len / size) else {
             drop(transient);
             drop(reservation);
-            return Err(OjasError::CapacityExceeded {
-                requested: len_u64,
-                cap: budget.cap_bytes(),
-                live: budget.live_bytes()?,
-            });
+            return Err(OjasError::capacity_exceeded(
+                len_u64,
+                budget.cap_bytes(),
+                budget.live_bytes()?,
+            ));
         };
         let mut done = 0usize;
         while done < len {
@@ -2070,6 +2062,7 @@ mod tests {
                 requested,
                 cap,
                 live,
+                ..
             } => {
                 assert_eq!(requested, (elems * 4) as u64);
                 assert_eq!(cap, u64::MAX);

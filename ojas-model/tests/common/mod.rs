@@ -599,11 +599,7 @@ impl Fault {
     fn error(self, op: &'static str) -> OjasError {
         match self {
             Fault::NonFinite | Fault::NanOutput => OjasError::NonFinite { op },
-            Fault::Capacity => OjasError::CapacityExceeded {
-                requested: 1,
-                cap: 0,
-                live: 0,
-            },
+            Fault::Capacity => OjasError::capacity_exceeded(1, 0, 0),
             Fault::WaitTimeout => {
                 OjasError::wait_timeout(BackendId::Cpu, 1, format!("injected wait timeout in {op}"))
             }

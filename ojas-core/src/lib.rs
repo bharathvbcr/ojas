@@ -77,7 +77,7 @@ pub use checkpoint::{
 };
 pub use dtype::DType;
 pub use erf_exact::{erf_exact, erf_f64, gelu_erf_backward_exact, gelu_erf_exact};
-pub use error::OjasError;
+pub use error::{fmt_bytes, CapacityCause, CapacityDetail, OjasError};
 pub use exp_exact::{exp_exact, ln_exact, log1p_exact, log_sum_exp_exact, pow_exact};
 pub use gelu_tanh::{gelu_tanh_backward_exact, gelu_tanh_exact};
 pub use hal::{

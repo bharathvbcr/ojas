@@ -390,11 +390,7 @@ impl Budget {
                 detail: format!("live {live} + {bytes} overflows u64"),
             }
         } else {
-            OjasError::CapacityExceeded {
-                requested: bytes,
-                cap,
-                live,
-            }
+            OjasError::capacity_exceeded(bytes, cap, live)
         }
     }
 
@@ -468,11 +464,11 @@ impl<T: Clone + Default> Scratch<T> {
         let mut data = Vec::new();
         if data.try_reserve_exact(len).is_err() {
             drop(reservation);
-            return Err(OjasError::CapacityExceeded {
-                requested: bytes,
-                cap: budget.cap_bytes(),
-                live: budget.live_bytes()?,
-            });
+            return Err(OjasError::capacity_exceeded(
+                bytes,
+                budget.cap_bytes(),
+                budget.live_bytes()?,
+            ));
         }
         data.resize(len, T::default());
         Ok(Self { data, reservation })
@@ -497,11 +493,11 @@ impl<T: Clone + Default> Scratch<T> {
         let mut data = Vec::new();
         if data.try_reserve_exact(len).is_err() {
             drop(reservation);
-            return Err(OjasError::CapacityExceeded {
-                requested: bytes,
-                cap: budget.cap_bytes(),
-                live: budget.live_bytes()?,
-            });
+            return Err(OjasError::capacity_exceeded(
+                bytes,
+                budget.cap_bytes(),
+                budget.live_bytes()?,
+            ));
         }
         data.extend_from_slice(src);
         Ok(Self { data, reservation })
@@ -531,11 +527,11 @@ impl<T: Clone + Default> Scratch<T> {
         let mut data = Vec::new();
         if data.try_reserve_exact(len).is_err() {
             drop(reservation);
-            return Err(OjasError::CapacityExceeded {
-                requested: bytes,
-                cap: budget.cap_bytes(),
-                live: budget.live_bytes()?,
-            });
+            return Err(OjasError::capacity_exceeded(
+                bytes,
+                budget.cap_bytes(),
+                budget.live_bytes()?,
+            ));
         }
         write(&mut data);
         if data.len() != len {
@@ -674,11 +670,11 @@ fn pair_reserve_refused<T>(
     drop(right);
     drop(first);
     drop(second);
-    Ok(OjasError::CapacityExceeded {
-        requested: bytes,
-        cap: budget.cap_bytes(),
-        live: budget.live_bytes()?,
-    })
+    Ok(OjasError::capacity_exceeded(
+        bytes,
+        budget.cap_bytes(),
+        budget.live_bytes()?,
+    ))
 }
 
 #[cfg(test)]
@@ -697,7 +693,8 @@ mod tests {
             OjasError::CapacityExceeded {
                 requested: 41,
                 cap: 100,
-                live: 60
+                live: 60,
+                ..
             }
         ));
         assert_eq!(budget.live_bytes().unwrap(), 60);
@@ -934,6 +931,7 @@ mod tests {
                                     live,
                                     cap,
                                     requested,
+                                    ..
                                 }) => {
                                     assert_eq!(cap, CAP);
                                     assert!(live + requested > CAP);
@@ -972,7 +970,8 @@ mod tests {
             OjasError::CapacityExceeded {
                 requested: 20,
                 cap: 40,
-                live: 30
+                live: 30,
+                ..
             }
         ));
         assert_eq!(parent.live_bytes().unwrap(), 30);

@@ -1463,11 +1463,11 @@ impl Worker {
         if classify_alloc(&failed) == AllocFailure::Other {
             return Err(metal_err(failed));
         }
-        Err(OjasError::CapacityExceeded {
-            requested: bytes as u64,
-            cap: self.rt.memory_info().recommended_working_set,
-            live: self.rt.current_allocated_bytes(),
-        })
+        Err(OjasError::capacity_exceeded(
+            bytes as u64,
+            self.rt.memory_info().recommended_working_set,
+            self.rt.current_allocated_bytes(),
+        ))
     }
 
     /// gdn backward's scratch, retried like any device allocation.

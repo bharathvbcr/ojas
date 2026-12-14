@@ -265,11 +265,11 @@ pub fn lend_at<B: BackendCore + ?Sized, F: HostFold>(
     want.try_reserve_exact(tensors.len()).map_err(|_| {
         (
             0,
-            OjasError::CapacityExceeded {
-                requested: (tensors.len() * std::mem::size_of::<(DType, usize)>()) as u64,
-                cap: 0,
-                live: 0,
-            },
+            OjasError::capacity_exceeded(
+                (tensors.len() * std::mem::size_of::<(DType, usize)>()) as u64,
+                0,
+                0,
+            ),
         )
     })?;
     let overflow = || OjasError::OutOfRange {

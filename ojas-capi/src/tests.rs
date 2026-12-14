@@ -1760,14 +1760,39 @@ fn every_error_kind_has_a_distinct_prefix_that_go_decodes() {
 #[test]
 fn error_kinds_follow_the_ojas_error_variant() {
     use crate::{kind_of, ojas_error, ErrorKind};
-    use ojas_core::{BackendId, OjasError};
+    use ojas_core::{BackendId, CapacityCause, CapacityDetail, OjasError};
     let cases = [
         (
-            OjasError::CapacityExceeded {
-                requested: 2,
-                cap: 1,
-                live: 0,
-            },
+            OjasError::capacity_exceeded(2, 1, 0),
+            Some(ErrorKind::Capacity),
+        ),
+        (
+            OjasError::capacity_exceeded_with(
+                Some(64 << 20),
+                Some(32 << 20),
+                Some(128 << 20),
+                CapacityDetail::new(CapacityCause::ArenaFragmentation)
+                    .with_op("alloc act")
+                    .with_device(0, "GPU", Some(80 << 30)),
+            ),
+            Some(ErrorKind::Capacity),
+        ),
+        (
+            OjasError::capacity_exceeded_with(
+                Some(128 << 20),
+                Some(64 << 20),
+                Some(16 << 20),
+                CapacityDetail::new(CapacityCause::KernelCache).with_op("NvrtcCache k1"),
+            ),
+            Some(ErrorKind::Capacity),
+        ),
+        (
+            OjasError::capacity_exceeded_with(
+                Some(1024),
+                None,
+                None,
+                CapacityDetail::new(CapacityCause::DriverOom).with_op("cuStreamCreate"),
+            ),
             Some(ErrorKind::Capacity),
         ),
         (OjasError::NonFinite { op: "x" }, Some(ErrorKind::NonFinite)),

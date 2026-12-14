@@ -107,11 +107,11 @@ impl<B: Backend> Qwen35Decoder<B> {
             });
         }
         if tokens.len() > self.max_seq {
-            return Err(OjasError::CapacityExceeded {
-                requested: tokens.len() as u64,
-                cap: self.max_seq as u64,
-                live: 0,
-            });
+            return Err(OjasError::capacity_exceeded(
+                tokens.len() as u64,
+                self.max_seq as u64,
+                0,
+            ));
         }
         for &id in tokens {
             check_token(OP, id, self.spec.vocab)?;
@@ -205,11 +205,11 @@ impl<B: Backend> Forward for PrefixStep<'_, B> {
     }
 
     fn refusal(&self, needed: usize) -> OjasError {
-        OjasError::CapacityExceeded {
-            requested: self.prefix.len().saturating_add(needed) as u64,
-            cap: self.decoder.max_seq as u64,
-            live: self.prefix.len() as u64,
-        }
+        OjasError::capacity_exceeded(
+            self.prefix.len().saturating_add(needed) as u64,
+            self.decoder.max_seq as u64,
+            self.prefix.len() as u64,
+        )
     }
 
     fn vocab(&self) -> usize {

@@ -851,7 +851,8 @@ mod tests {
                 OjasError::CapacityExceeded {
                     requested: 128,
                     cap: 100,
-                    live: 40
+                    live: 40,
+                    ..
                 }
             ),
             "{err}"

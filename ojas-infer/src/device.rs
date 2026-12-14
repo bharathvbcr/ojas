@@ -273,11 +273,7 @@ impl<B: Backend> DeviceDecoder<B> {
         self.traffic.readback(&logits)?;
         let mut row = Vec::new();
         row.try_reserve_exact(self.spec.vocab)
-            .map_err(|_| OjasError::CapacityExceeded {
-                requested: (self.spec.vocab * 4) as u64,
-                cap: 0,
-                live: 0,
-            })?;
+            .map_err(|_| OjasError::capacity_exceeded((self.spec.vocab * 4) as u64, 0, 0))?;
         let (CopyOut(row), _) = ojas_core::lend(self.eval.backend(), &[&logits], CopyOut(row))?;
         self.eval.backend().sync()?;
         if row.len() != self.spec.vocab {
