@@ -5367,7 +5367,7 @@ impl Worker {
         [packed, scales, biases]: [Arg; 3],
         bits: ojas_core::AffineBits,
         [rows, cols]: [u32; 2],
-    ) -> Res<(tessl::nn::AffineBits, [GpuBuffer; 3])> {
+    ) -> Res<(tessl::dequant::AffineBits, [GpuBuffer; 3])> {
         let tessl_bits = crate::affine::checked_tessl_bits(bits).map_err(metal_err)?;
         let (rows_n, cols_n) = (rows as usize, cols as usize);
         // The size arithmetic has one owner: the host's `AffineSpec::geometry`.

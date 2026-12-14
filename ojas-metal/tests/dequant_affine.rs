@@ -780,7 +780,7 @@ fn linear_q_forward_and_backward_input_match_cpu_for_q4_q8_f32_bf16() {
                 let gy_f32 = common::rand(&[rows, nout], 29, 0.5);
                 let x_host = if bf16 {
                     let bits: Vec<u16> = x_f32
-                        .as_slice()
+                        .f32_slice()
                         .unwrap()
                         .iter()
                         .map(|&v| f32_to_bf16(v))
@@ -791,7 +791,7 @@ fn linear_q_forward_and_backward_input_match_cpu_for_q4_q8_f32_bf16() {
                 };
                 let gy_host = if bf16 {
                     let bits: Vec<u16> = gy_f32
-                        .as_slice()
+                        .f32_slice()
                         .unwrap()
                         .iter()
                         .map(|&v| f32_to_bf16(v))
@@ -834,8 +834,12 @@ fn linear_q_forward_and_backward_input_match_cpu_for_q4_q8_f32_bf16() {
 
                 let tag = format!("[{rows}, {kin}] -> {nout} {:?} bf16={bf16}", spec.bits());
                 for (name, got, want) in [
-                    ("fwd", common::down(&got_y), want_y.as_slice().unwrap()),
-                    ("bwd_in", common::down(&got_dx), want_dx.as_slice().unwrap()),
+                    ("fwd", common::down(&got_y), want_y.f32_slice().unwrap()),
+                    (
+                        "bwd_in",
+                        common::down(&got_dx),
+                        want_dx.f32_slice().unwrap(),
+                    ),
                 ] {
                     assert_eq!(got.len(), want.len(), "{tag} {name}: len");
                     for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
@@ -896,13 +900,13 @@ fn linear_q_exact_mode_uses_fixed_order_path_and_matches_cpu() {
         .unwrap();
     m.sync().unwrap();
     let got_y_vec = common::down(&got_y);
-    let want_y_slice = want_y.as_slice().unwrap();
+    let want_y_slice = want_y.f32_slice().unwrap();
     assert_eq!(got_y_vec.len(), want_y_slice.len());
     for (got, want) in got_y_vec.iter().zip(want_y_slice) {
         assert!((got - want).abs() <= 1e-5, "exact fwd: {got} vs {want}");
     }
     let got_dx_vec = common::down(&got_dx);
-    let want_dx_slice = want_dx.as_slice().unwrap();
+    let want_dx_slice = want_dx.f32_slice().unwrap();
     assert_eq!(got_dx_vec.len(), want_dx_slice.len());
     for (got, want) in got_dx_vec.iter().zip(want_dx_slice) {
         assert!((got - want).abs() <= 1e-5, "exact bwd: {got} vs {want}");
@@ -915,7 +919,7 @@ fn linear_q_faults_on_nonfinite_weight_input_and_grad() {
     let ok = good(AffineSpec::q8()).up(&m);
     let bad = overflowing(AffineSpec::q8()).up(&m);
     let x_ok = common::up(&m, &common::host(&vec![1.0; 2 * 64], &[2, 64]));
-    let gy_ok = common::up(&m, &common::host(&vec![1.0; 2], &[2, 1]));
+    let gy_ok = common::up(&m, &common::host(&[1.0; 2], &[2, 1]));
     let mut x_bad_vec = vec![1.0f32; 2 * 64];
     x_bad_vec[7] = f32::NAN;
     let x_bad = common::up(&m, &common::host(&x_bad_vec, &[2, 64]));
