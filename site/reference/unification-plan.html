@@ -62,7 +62,7 @@
   <header class="sticky top-0 z-50 glass-nav">
     <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 min-h-16 py-2 sm:py-0 flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
       <a href="../" class="flex items-center gap-3 shrink-0">
-        <img src="../assets/ojas-tile-512.png" alt="ojas" class="w-9 h-9" width="36" height="36">
+        <img src="../assets/ojas-tile-512.png" alt="" class="w-9 h-9" width="36" height="36">
         <span class="text-xl font-extrabold tracking-wider font-mono text-gradient-red">ojas</span>
       </a>
       <nav class="hidden sm:flex flex-wrap items-center gap-1 text-sm min-w-0" aria-label="Site">
@@ -77,7 +77,7 @@
         <svg id="menuIconClose" class="w-5 h-5 hidden" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
       </button>
     </div>
-    <nav id="mobileNav" class="sm:hidden hidden border-t border-white/10" aria-label="Site">
+    <nav id="mobileNav" class="sm:hidden hidden border-t border-white/10" aria-label="Mobile site">
       <div class="max-w-7xl mx-auto px-4 py-3 grid grid-cols-2 gap-1">
         <a href="../#labs" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Labs</a>
         <a href="../#benchmarks" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Benchmarks</a>
@@ -172,7 +172,7 @@
 </nav>
 </details></aside>
     <main id="main" class="min-w-0">
-      <p class="ref-crumb"><a href="./">Reference</a> / Status and plans</p>
+      <nav class="ref-crumb" aria-label="Breadcrumb"><a href="./">Reference</a> <span aria-hidden="true">/</span> Status and plans</nav>
       <article class="prose-ojas">
 <h1 id="unification-plan-ojas-as-the-training-framework-tessl-as-the-metal-extension">Unification Plan: ojas as the Training Framework, tessl as the Metal Extension <a class="anchor" href="#unification-plan-ojas-as-the-training-framework-tessl-as-the-metal-extension" aria-label="Link to this section">#</a></h1>
 <blockquote><p><strong>Historical record (dated 2026-11-16).</strong> Parts of this plan have since landed in code: <code>ojas-metal/src/gpu.rs</code> is gone, <code>ojas-qwen35</code> has no step (retired in <code>f678ba7</code>, 2026-10-31; <code>config</code>, names, groups and the state format stay), and Qwen3.5 trains through <code>ojas_model::qwen35::TapeStepProvider</code> on CPU and Metal. Whether each owner decision in section 10 was answered is not recorded here; <code>docs/status.md</code> and <code>docs/op-coverage.md</code> carry the current state.</p>
@@ -506,6 +506,7 @@
       <span>Pages are rendered from the repository's markdown; <a class="underline hover:text-white" href="https://github.com/bharathvbcr/ojas/tree/main/docs" rel="noopener">the markdown is the source</a>.</span>
     </div>
   </footer>
+  <script src="../assets/overflow-a11y.js"></script>
   <script src="../assets/reference.js"></script>
 </body>
 </html>
