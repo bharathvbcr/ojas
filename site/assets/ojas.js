@@ -158,21 +158,40 @@ function showToast(msg) {
       const norm = (p) => (p.endsWith('/') ? p + 'index.html' : p);
       return norm(a) === norm(b);
     }
+    function focusNavigationTarget(el) {
+      if (!el) return;
+      const target = (el.matches && el.matches(FOCUSABLE))
+        ? el
+        : (el.querySelector('h1, h2, h3, h4, h5, h6') || el);
+      const addedTabindex = !target.hasAttribute('tabindex');
+      if (addedTabindex) target.setAttribute('tabindex', '-1');
+      target.focus({ preventScroll: true });
+      if (addedTabindex) {
+        target.addEventListener('blur', () => target.removeAttribute('tabindex'), { once: true });
+      }
+    }
     function goToResult(item) {
       closeCmdModal(false);
+      focusReturn = null;
       const root = document.body.getAttribute('data-root') || '';
       const url = new URL(root + item.href, location.href);
       if (!samePath(url.pathname, location.pathname)) {
         location.href = url.pathname + url.search + url.hash;
         return;
       }
+      let tab = null;
       if (item.tab) {
-        const tab = document.getElementById(item.tab);
+        tab = document.getElementById(item.tab);
         if (tab) tab.click();
       }
       const id = decodeURIComponent(url.hash.replace(/^#/, ''));
       const el = id ? document.getElementById(id) : null;
       if (el) el.scrollIntoView();
+      if (tab) {
+        tab.focus({ preventScroll: true });
+      } else if (el) {
+        focusNavigationTarget(el);
+      }
       history.replaceState(null, '', url.pathname + url.search + url.hash);
     }
     function setActiveCmdOption(index) {
@@ -310,8 +329,17 @@ function showToast(msg) {
       announcement.remove();
     } else {
       $('dismissAnnounce').addEventListener('click', () => {
+        const hadFocus = announcement.contains(document.activeElement);
         announcement.remove();
         syncNavbarHeight();
+        if (hadFocus) {
+          const nextFocus = $('brand')
+            || (navbar ? visibleFocusable(navbar)[0] : null)
+            || document.querySelector('.skip-link');
+          if (nextFocus && typeof nextFocus.focus === 'function') {
+            nextFocus.focus({ preventScroll: true });
+          }
+        }
         try { sessionStorage.setItem('ojas-announce-dismissed', '1'); } catch (err) { /* private mode */ }
       });
     }
