@@ -2,9 +2,9 @@
 <rect width="100%" height="100%" fill="#fff"/>
 <text x="16" y="24" font-size="15" font-weight="bold" fill="#111">2026-10-08-cpu-hot-paths: X times X-transpose, three ways</text>
 <text x="16" y="44" fill="#555">min over probe runs, by matrix shape (rows x cols of X)</text>
-<circle cx="22" cy="60" r="5" fill="#3d6fb6"/><text x="33" y="64" fill="#333">one sgemm</text>
-<circle cx="121.6" cy="60" r="5" fill="#e08e2b"/><text x="132.6" y="64" fill="#333">two-band split</text>
-<circle cx="253.20000000000002" cy="60" r="5" fill="#2a9d8f"/><text x="264.20000000000005" y="64" fill="#333">ssyrk + mirror</text>
+<circle cx="22.0" cy="60.0" r="4.5" fill="#3d6fb6"/><text x="33" y="64" fill="#333">one sgemm</text>
+<rect x="117.8" y="56.2" width="7.6" height="7.6" fill="#b8640b"/><text x="132.6" y="64" fill="#333">two-band split</text>
+<polygon points="253.2,55.5 257.7,60.0 253.2,64.5 248.7,60.0" fill="#2a9d8f"/><text x="264.20000000000005" y="64" fill="#333">ssyrk + mirror</text>
 <line x1="334.3" x2="334.3" y1="78" y2="294" stroke="#ddd"/>
 <text x="334.3" y="310" text-anchor="middle" fill="#444">0.5</text>
 <line x1="397.5" x2="397.5" y1="78" y2="294" stroke="#ddd"/>
@@ -26,50 +26,50 @@
 <line x1="300" x2="332.5" y1="89.0" y2="89.0" stroke="#3d6fb6" stroke-opacity="0.35"/>
 <circle cx="332.5" cy="89.0" r="4.2" fill="#3d6fb6"/>
 <text x="340.5" y="93" fill="#333" font-size="10">0.49</text>
-<line x1="300" x2="379.0" y1="100.0" y2="100.0" stroke="#e08e2b" stroke-opacity="0.35"/>
-<circle cx="379.0" cy="100.0" r="4.2" fill="#e08e2b"/>
+<line x1="300" x2="379.0" y1="100.0" y2="100.0" stroke="#b8640b" stroke-opacity="0.35"/>
+<rect x="375.4" y="96.4" width="7.1" height="7.1" fill="#b8640b"/>
 <text x="387.0" y="104" fill="#333" font-size="10">0.816</text>
 <line x1="300" x2="367.9" y1="111.0" y2="111.0" stroke="#2a9d8f" stroke-opacity="0.35"/>
-<circle cx="367.9" cy="111.0" r="4.2" fill="#2a9d8f"/>
+<polygon points="367.9,106.8 372.1,111.0 367.9,115.2 363.7,111.0" fill="#2a9d8f"/>
 <text x="375.9" y="115" fill="#333" font-size="10">0.723</text>
 <text x="292" y="146.5" text-anchor="end" fill="#222">768x2048</text>
 <line x1="300" x2="368.8" y1="131.0" y2="131.0" stroke="#3d6fb6" stroke-opacity="0.35"/>
 <circle cx="368.8" cy="131.0" r="4.2" fill="#3d6fb6"/>
 <text x="376.8" y="135" fill="#333" font-size="10">0.73</text>
-<line x1="300" x2="486.7" y1="142.0" y2="142.0" stroke="#e08e2b" stroke-opacity="0.35"/>
-<circle cx="486.7" cy="142.0" r="4.2" fill="#e08e2b"/>
+<line x1="300" x2="486.7" y1="142.0" y2="142.0" stroke="#b8640b" stroke-opacity="0.35"/>
+<rect x="483.1" y="138.4" width="7.1" height="7.1" fill="#b8640b"/>
 <text x="494.7" y="146" fill="#333" font-size="10">2.66</text>
 <line x1="300" x2="452.8" y1="153.0" y2="153.0" stroke="#2a9d8f" stroke-opacity="0.35"/>
-<circle cx="452.8" cy="153.0" r="4.2" fill="#2a9d8f"/>
+<polygon points="452.8,148.8 457.0,153.0 452.8,157.2 448.6,153.0" fill="#2a9d8f"/>
 <text x="460.8" y="157" fill="#333" font-size="10">1.84</text>
 <text x="292" y="188.5" text-anchor="end" fill="#222">768x3072</text>
 <line x1="300" x2="380.5" y1="173.0" y2="173.0" stroke="#3d6fb6" stroke-opacity="0.35"/>
 <circle cx="380.5" cy="173.0" r="4.2" fill="#3d6fb6"/>
 <text x="388.5" y="177" fill="#333" font-size="10">0.83</text>
-<line x1="300" x2="511.5" y1="184.0" y2="184.0" stroke="#e08e2b" stroke-opacity="0.35"/>
-<circle cx="511.5" cy="184.0" r="4.2" fill="#e08e2b"/>
+<line x1="300" x2="511.5" y1="184.0" y2="184.0" stroke="#b8640b" stroke-opacity="0.35"/>
+<rect x="507.9" y="180.4" width="7.1" height="7.1" fill="#b8640b"/>
 <text x="519.5" y="188" fill="#333" font-size="10">3.5</text>
 <line x1="300" x2="479.5" y1="195.0" y2="195.0" stroke="#2a9d8f" stroke-opacity="0.35"/>
-<circle cx="479.5" cy="195.0" r="4.2" fill="#2a9d8f"/>
+<polygon points="479.5,190.8 483.7,195.0 479.5,199.2 475.3,195.0" fill="#2a9d8f"/>
 <text x="487.5" y="199" fill="#333" font-size="10">2.46</text>
 <text x="292" y="230.5" text-anchor="end" fill="#222">2048x2048</text>
 <line x1="300" x2="365.0" y1="215.0" y2="215.0" stroke="#3d6fb6" stroke-opacity="0.35"/>
 <circle cx="365.0" cy="215.0" r="4.2" fill="#3d6fb6"/>
 <text x="373.0" y="219" fill="#333" font-size="10">0.7</text>
-<line x1="300" x2="669.1" y1="226.0" y2="226.0" stroke="#e08e2b" stroke-opacity="0.35"/>
-<circle cx="669.1" cy="226.0" r="4.2" fill="#e08e2b"/>
+<line x1="300" x2="669.1" y1="226.0" y2="226.0" stroke="#b8640b" stroke-opacity="0.35"/>
+<rect x="665.5" y="222.4" width="7.1" height="7.1" fill="#b8640b"/>
 <text x="677.1" y="230" fill="#333" font-size="10">19.7</text>
 <line x1="300" x2="633.7" y1="237.0" y2="237.0" stroke="#2a9d8f" stroke-opacity="0.35"/>
-<circle cx="633.7" cy="237.0" r="4.2" fill="#2a9d8f"/>
+<polygon points="633.7,232.8 637.9,237.0 633.7,241.2 629.5,237.0" fill="#2a9d8f"/>
 <text x="641.7" y="241" fill="#333" font-size="10">13.4</text>
 <text x="292" y="272.5" text-anchor="end" fill="#222">2048x6144</text>
 <line x1="300" x2="382.7" y1="257.0" y2="257.0" stroke="#3d6fb6" stroke-opacity="0.35"/>
 <circle cx="382.7" cy="257.0" r="4.2" fill="#3d6fb6"/>
 <text x="390.7" y="261" fill="#333" font-size="10">0.85</text>
-<line x1="300" x2="777.2" y1="268.0" y2="268.0" stroke="#e08e2b" stroke-opacity="0.35"/>
-<circle cx="777.2" cy="268.0" r="4.2" fill="#e08e2b"/>
+<line x1="300" x2="777.2" y1="268.0" y2="268.0" stroke="#b8640b" stroke-opacity="0.35"/>
+<rect x="773.6" y="264.4" width="7.1" height="7.1" fill="#b8640b"/>
 <text x="785.2" y="272" fill="#333" font-size="10">64.6</text>
 <line x1="300" x2="713.6" y1="279.0" y2="279.0" stroke="#2a9d8f" stroke-opacity="0.35"/>
-<circle cx="713.6" cy="279.0" r="4.2" fill="#2a9d8f"/>
+<polygon points="713.6,274.8 717.8,279.0 713.6,283.2 709.4,279.0" fill="#2a9d8f"/>
 <text x="721.6" y="283" fill="#333" font-size="10">32.1</text>
 </svg>
