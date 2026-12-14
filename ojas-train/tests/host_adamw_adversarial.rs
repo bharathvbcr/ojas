@@ -10,10 +10,10 @@
 use std::path::{Path, PathBuf};
 
 use ojas_train::lappi::adamw::{
-    EntryState, Moments, adamw_check, adamw_entry_check, adamw_entry_step, adamw_update,
+    adamw_check, adamw_entry_check, adamw_entry_step, adamw_update, EntryState, Moments,
 };
 use ojas_train::lappi::mock::ToyProvider;
-use ojas_train::lappi::recipe::{BETA1, EPS, EntryHyper, OptimizerRecipe, WEIGHT_DECAY};
+use ojas_train::lappi::recipe::{EntryHyper, OptimizerRecipe, BETA1, EPS, WEIGHT_DECAY};
 use ojas_train::lappi::run_control::{ConsumedPrefix, MonotonicClock, WallClockCap};
 use ojas_train::lappi::schedule::LrSchedule;
 use ojas_train::lappi::step::{
@@ -21,8 +21,8 @@ use ojas_train::lappi::step::{
     StepProvider,
 };
 use ojas_train::lappi::trainer::{
-    BatchCounts, ConsumedBatch, Hooks, HostParams, LappiTrainConfig, MicroBatchPlan, MicroLoss,
-    Objective, SequenceWork, TrainError, train,
+    train, BatchCounts, ConsumedBatch, Hooks, HostParams, LappiTrainConfig, MicroBatchPlan,
+    MicroLoss, Objective, SequenceWork, TrainError,
 };
 
 // ---------------------------------------------------------------------------------------------

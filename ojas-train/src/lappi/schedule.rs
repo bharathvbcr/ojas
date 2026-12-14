@@ -4,9 +4,9 @@
 
 use ojas_io::json::JsonValue as Value;
 
-pub use ojas_core::schedule::{Decay, LrSchedule, MAX_LOSS_POINTS, ScheduleError};
+pub use ojas_core::schedule::{Decay, LrSchedule, ScheduleError, MAX_LOSS_POINTS};
 
-use super::pyjson::{PyJsonError, float, obj};
+use super::pyjson::{float, obj, PyJsonError};
 
 /// JSON serialization for [`Decay`] in Lappi checkpoints and manifests.
 pub trait DecayJson: Sized {

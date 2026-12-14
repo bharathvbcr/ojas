@@ -8,7 +8,7 @@ use ojas_train::lappi::run_control::{MonotonicClock, WallClockCap};
 use ojas_train::lappi::schedule::LrSchedule;
 use ojas_train::lappi::step::StepProvider;
 use ojas_train::lappi::trainer::{
-    Hooks, LappiTrainConfig, TableRule, TrainError, TrainResult, train, train_with_after_step,
+    train, train_with_after_step, Hooks, LappiTrainConfig, TableRule, TrainError, TrainResult,
 };
 
 const STEPS: u64 = 6;

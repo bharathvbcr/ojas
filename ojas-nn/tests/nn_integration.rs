@@ -1,17 +1,24 @@
 #![forbid(unsafe_code)]
 
+use std::any::Any;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 
-use ojas_autograd::Tape;
+use ojas_autograd::{Grad, Tape};
 use ojas_core::{
-    AdamWConfig, BackendCore, BackendFloat, BackendId, BackendModule, BackendOptim, Budget,
-    Conv2dParams, DType, MuonNs5Config, OjasError, PerHeadGateGrad, Tensor, ValueResidualGrad,
+    AdamWBatchEntry, AdamWConfig, AffineGrad, BackendCore, BackendFloat, BackendId, BackendInt,
+    BackendModule, BackendOptim, Budget, CheckpointV1, Conv2dParams, ConvTranspose2dParams, DType,
+    DataCursor, DeviceBuffer, MuonNs5Config, Numerics, OjasError, OptimizerCheckpoint,
+    PerHeadGateGrad, Tensor, ValueResidualGrad,
 };
 use ojas_cpu::CpuBackend;
+use ojas_io::{encode_f32_as, write_checkpoint, write_safetensors, StDtype, TensorOut};
 use ojas_nn::{
-    AdamW, BatchNorm2d, Conv2d, Dropout, Embedding, Eval, Flatten, Gelu, GroupNorm, LayerNorm,
-    Linear, LrSchedule, Module, Muon, Optimizer, ParamStore, Relu, RmsNorm, Sequential, Sgd,
-    SgdConfig, Sigmoid, Silu, Tanh, Trainer, TrainerConfig, GRAD_ABS_LIMIT,
+    extract_grads_and_clear, AdamW, BatchNorm2d, Conv2d, Dropout, Embedding, Eval, Executor,
+    Flatten, Gelu, GroupNorm, LayerNorm, Linear, LoadReport, LrSchedule, Module, Muon, Optimizer,
+    ParamStore, Parameter, Relu, RmsNorm, Sequential, Sgd, SgdConfig, Sigmoid, Silu, Tanh, Trainer,
+    TrainerConfig, GRAD_ABS_LIMIT, MODEL_FILE, OPTIM_FILE, STATE_FILE,
 };
 
 fn exact_cpu(bytes: u64) -> (Budget, CpuBackend) {
@@ -665,6 +672,114 @@ fn unimplemented_backend_returns_unsupported_for_all_new_ops() {
             "op index {idx} did not return OjasError::Unsupported: {res:?}"
         );
     }
+
+    let targets = Tensor::from_u32(&[0, 1], &[2], &budget).unwrap();
+    let new_results: [Result<(), OjasError>; 26] = [
+        stub.broadcast_sub_forward(&a, &b).map(|_| ()),
+        stub.broadcast_sub_backward(&a, &b, &g).map(|_| ()),
+        stub.broadcast_div_forward(&a, &b).map(|_| ()),
+        stub.broadcast_div_backward(&a, &b, &g).map(|_| ()),
+        stub.abs_forward(&a).map(|_| ()),
+        stub.abs_backward(&a, &g).map(|_| ()),
+        stub.neg_forward(&a).map(|_| ()),
+        stub.neg_backward(&g).map(|_| ()),
+        stub.clamp_forward(&a, -1.0, 1.0).map(|_| ()),
+        stub.clamp_backward(&a, &g, -1.0, 1.0).map(|_| ()),
+        stub.reduce_max(&a, 1).map(|_| ()),
+        stub.reduce_max_backward(&a, &g, 1).map(|_| ()),
+        stub.reduce_min(&a, 1).map(|_| ()),
+        stub.reduce_min_backward(&a, &g, 1).map(|_| ()),
+        stub.log_softmax_forward(&a).map(|_| ()),
+        stub.log_softmax_backward(&a, &g).map(|_| ()),
+        stub.matmul_forward(&a, &b).map(|_| ()),
+        stub.matmul_backward(&a, &b, &g).map(|_| ()),
+        stub.bce_loss_forward(&a, &b).map(|_| ()),
+        stub.bce_loss_backward(&a, &b).map(|_| ()),
+        stub.bce_with_logits_forward(&a, &b).map(|_| ()),
+        stub.bce_with_logits_backward(&a, &b).map(|_| ()),
+        stub.kl_div_forward(&a, &b).map(|_| ()),
+        stub.kl_div_backward(&a, &b).map(|_| ()),
+        stub.nll_loss_forward(&a, &targets, None).map(|_| ()),
+        stub.nll_loss_backward(&a, &targets, None).map(|_| ()),
+    ];
+
+    for (idx, res) in new_results.into_iter().enumerate() {
+        assert!(
+            matches!(res, Err(OjasError::Unsupported { .. })),
+            "new op index {idx} did not return OjasError::Unsupported: {res:?}"
+        );
+    }
+}
+
+#[test]
+fn executor_tape_and_eval_match_bit_for_bit_on_new_ops() {
+    use ojas_core::Numerics;
+    use ojas_nn::Executor;
+
+    let budget = Budget::new(16 << 20);
+    let backend = CpuBackend::new(budget.clone()).with_numerics(Numerics::Exact);
+
+    let a = Tensor::from_f32(&[0.2, 0.7, -0.4, 0.8, 0.3, -0.6], &[2, 3], &budget).unwrap();
+    let b = Tensor::from_f32(&[1.2, 0.5, 2.0], &[3], &budget).unwrap();
+    let m2 = Tensor::from_f32(&[0.5, -0.3, 0.8, 0.2, -0.6, 0.4], &[3, 2], &budget).unwrap();
+    let prob_p = Tensor::from_f32(&[0.2, 0.7, 0.4, 0.8, 0.3, 0.6], &[2, 3], &budget).unwrap();
+    let prob_t = Tensor::from_f32(&[0.1, 0.9, 0.5, 0.8, 0.2, 0.6], &[2, 3], &budget).unwrap();
+    let targets = Tensor::from_u32(&[2, 0], &[2], &budget).unwrap();
+
+    fn run<E: Executor>(
+        ex: &mut E,
+        a: &Tensor,
+        b: &Tensor,
+        m2: &Tensor,
+        prob_p: &Tensor,
+        prob_t: &Tensor,
+        targets: &Tensor,
+    ) -> Vec<E::Value> {
+        let va = ex.constant(a.clone()).unwrap();
+        let vb = ex.constant(b.clone()).unwrap();
+        let vm2 = ex.constant(m2.clone()).unwrap();
+        let vp = ex.constant(prob_p.clone()).unwrap();
+        let vt = ex.constant(prob_t.clone()).unwrap();
+        let lsm = ex.log_softmax(&va).unwrap();
+        vec![
+            ex.broadcast_sub(&va, &vb).unwrap(),
+            ex.broadcast_div(&va, &vb).unwrap(),
+            ex.abs(&va).unwrap(),
+            ex.neg(&va).unwrap(),
+            ex.clamp(&va, -0.5, 0.5).unwrap(),
+            ex.reduce_max(&va, 1).unwrap(),
+            ex.reduce_min(&va, 1).unwrap(),
+            lsm.clone(),
+            ex.matmul(&va, &vm2).unwrap(),
+            ex.bce_loss(&vp, &vt).unwrap(),
+            ex.bce_with_logits(&va, &vt).unwrap(),
+            ex.kl_div(&lsm, &vt).unwrap(),
+            ex.nll_loss(&lsm, targets, None).unwrap(),
+        ]
+    }
+
+    let mut tape = Tape::new(backend.clone());
+    let tape_vars = run(&mut tape, &a, &b, &m2, &prob_p, &prob_t, &targets);
+    let mut eval = Eval::new(backend);
+    let eval_tensors = run(&mut eval, &a, &b, &m2, &prob_p, &prob_t, &targets);
+
+    for (idx, (tv, et)) in tape_vars.iter().zip(&eval_tensors).enumerate() {
+        let tb: Vec<u32> = tape
+            .value(*tv)
+            .unwrap()
+            .to_f32_vec()
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect();
+        let eb: Vec<u32> = et
+            .to_f32_vec()
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect();
+        assert_eq!(tb, eb, "Executor Tape vs Eval mismatch at op index {idx}");
+    }
 }
 
 #[test]
@@ -697,4 +812,2482 @@ fn seeded_host_constructors_deterministic_and_stream_independent() {
         Tensor::randn_seeded(&[64], 1, 0, &tiny),
         Err(OjasError::CapacityExceeded { .. })
     ));
+}
+
+#[test]
+fn mixed_mode_eval_scope_freezes_bn_and_disables_dropout_while_outer_trains() {
+    let (budget, backend) = exact_cpu(64 * 1024 * 1024);
+    let mut store = ParamStore::new();
+
+    let backbone_bn = BatchNorm2d::new("backbone.bn", 4, 0.2, 1e-5, &budget, &mut store).unwrap();
+    let backbone_drop = Dropout::new(0.5, 77, 0).unwrap();
+    let backbone = Sequential::<CpuBackend>::new()
+        .push(backbone_bn.clone())
+        .push(backbone_drop);
+
+    let head_bn = BatchNorm2d::new("head.bn", 4, 0.2, 1e-5, &budget, &mut store).unwrap();
+    let head_fc = Linear::new("head.fc", 4 * 4 * 4, 3, true, 9, &budget, &mut store).unwrap();
+    let head = Sequential::<CpuBackend>::new()
+        .push(head_bn.clone())
+        .push(Flatten { start_dim: 1 })
+        .push(head_fc);
+
+    let x = Tensor::randn_seeded(&[2, 4, 4, 4], 55, 0, &budget).unwrap();
+    let targets = Tensor::from_u32(&[0, 2], &[2], &budget).unwrap();
+
+    // Expected backbone output in eval mode (dropout disabled, running stats used).
+    let mut eval = Eval::new(backend.clone());
+    let expected_backbone = backbone
+        .forward_eval(&mut eval, x.clone())
+        .unwrap()
+        .to_f32_vec()
+        .unwrap();
+
+    let bb_mean_before: Vec<u32> = backbone_bn
+        .running_mean
+        .tensor()
+        .to_f32_vec()
+        .unwrap()
+        .into_iter()
+        .map(f32::to_bits)
+        .collect();
+    let bb_var_before: Vec<u32> = backbone_bn
+        .running_var
+        .tensor()
+        .to_f32_vec()
+        .unwrap()
+        .into_iter()
+        .map(f32::to_bits)
+        .collect();
+    let head_mean_before = head_bn.running_mean.tensor().to_f32_vec().unwrap();
+
+    let opt = AdamW::new(
+        &backend,
+        store.trainable(),
+        AdamWConfig::nanolab(1e-2, 0.0),
+        &budget,
+    )
+    .unwrap();
+    let mut trainer = Trainer::new(backend, opt, TrainerConfig::new(1e-2)).unwrap();
+
+    let mut observed_backbone = Vec::new();
+    trainer
+        .step(&[(&x, &targets)], |tape, (bx, by)| {
+            let xv = tape.frozen_leaf((*bx).clone())?;
+            let feats = tape.with_eval_mode(|t| backbone.forward_tape(t, xv))?;
+            assert!(tape.is_training());
+            observed_backbone = tape.value(feats)?.to_f32_vec()?;
+            let logits = head.forward_tape(tape, feats)?;
+            tape.cross_entropy(logits, (*by).clone(), None)
+        })
+        .unwrap();
+
+    assert_eq!(
+        observed_backbone
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        expected_backbone
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        "backbone inside with_eval_mode must disable dropout and match Eval bit-for-bit"
+    );
+
+    let bb_mean_after: Vec<u32> = backbone_bn
+        .running_mean
+        .tensor()
+        .to_f32_vec()
+        .unwrap()
+        .into_iter()
+        .map(f32::to_bits)
+        .collect();
+    let bb_var_after: Vec<u32> = backbone_bn
+        .running_var
+        .tensor()
+        .to_f32_vec()
+        .unwrap()
+        .into_iter()
+        .map(f32::to_bits)
+        .collect();
+    assert_eq!(bb_mean_after, bb_mean_before);
+    assert_eq!(bb_var_after, bb_var_before);
+
+    let head_mean_after = head_bn.running_mean.tensor().to_f32_vec().unwrap();
+    assert_ne!(
+        head_mean_after, head_mean_before,
+        "outer BatchNorm2d must update running stats on accepted training step"
+    );
+}
+
+#[test]
+fn rejected_trainer_step_leaves_batchnorm_running_stats_unchanged() {
+    let (budget, backend) = exact_cpu(64 * 1024 * 1024);
+    let mut store = ParamStore::new();
+    let bn = BatchNorm2d::new("bn", 4, 0.25, 1e-5, &budget, &mut store).unwrap();
+    let fc = Linear::new("fc", 4 * 4 * 4, 3, true, 12, &budget, &mut store).unwrap();
+    let model = Sequential::<CpuBackend>::new()
+        .push(bn.clone())
+        .push(Flatten { start_dim: 1 })
+        .push(fc);
+
+    let x = Tensor::randn_seeded(&[2, 4, 4, 4], 88, 0, &budget).unwrap();
+    let targets = Tensor::from_u32(&[0, 1], &[2], &budget).unwrap();
+
+    let opt = AdamW::new(
+        &backend,
+        store.trainable(),
+        AdamWConfig::nanolab(1e-2, 0.0),
+        &budget,
+    )
+    .unwrap();
+    let mut trainer = Trainer::new(backend, opt, TrainerConfig::new(1e-2)).unwrap();
+
+    let snapshot = || -> (Vec<u32>, Vec<u32>) {
+        (
+            bn.running_mean
+                .tensor()
+                .to_f32_vec()
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect(),
+            bn.running_var
+                .tensor()
+                .to_f32_vec()
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect(),
+        )
+    };
+    let initial = snapshot();
+
+    // 1. Rejected due to non-finite loss.
+    let err = trainer
+        .step(&[(&x, &targets)], |tape, (bx, _by)| {
+            let xv = tape.frozen_leaf((*bx).clone())?;
+            let _logits = model.forward_tape(tape, xv)?;
+            tape.frozen_leaf(Tensor::from_f32(&[f32::NAN], &[1], &budget)?)
+        })
+        .unwrap_err();
+    assert!(matches!(err, OjasError::NonFinite { .. }));
+    assert_eq!(snapshot(), initial);
+
+    // 2. Rejected due to non-finite / overflowing gradient in AdamW::step_with_grads
+    //    (loss itself is finite, but scaling by 1e25 pushes gradients past GRAD_ABS_LIMIT).
+    let err = trainer
+        .step(&[(&x, &targets)], |tape, (bx, by)| {
+            let xv = tape.frozen_leaf((*bx).clone())?;
+            let logits = model.forward_tape(tape, xv)?;
+            let loss = tape.cross_entropy(logits, (*by).clone(), None)?;
+            tape.scale(loss, 1e25)
+        })
+        .unwrap_err();
+    assert!(matches!(err, OjasError::NonFinite { .. }));
+    assert_eq!(snapshot(), initial);
+
+    // 3. Subsequent valid step succeeds and commits the updated running stats.
+    trainer
+        .step(&[(&x, &targets)], |tape, (bx, by)| {
+            let xv = tape.frozen_leaf((*bx).clone())?;
+            let logits = model.forward_tape(tape, xv)?;
+            tape.cross_entropy(logits, (*by).clone(), None)
+        })
+        .unwrap();
+    assert_ne!(snapshot(), initial);
+}
+
+#[test]
+fn executor_detach_softmax_and_argmax_work_in_custom_module() {
+    struct StopGradHead {
+        fc: Linear,
+    }
+
+    impl Module for StopGradHead {
+        fn forward<E: Executor>(
+            &self,
+            exec: &mut E,
+            input: E::Value,
+        ) -> Result<E::Value, OjasError> {
+            let detached = exec.detach(&input)?;
+            let logits = self.fc.forward(exec, detached)?;
+            exec.softmax(&logits)
+        }
+    }
+
+    let (budget, backend) = exact_cpu(16 * 1024 * 1024);
+    let mut store = ParamStore::new();
+    let head = StopGradHead {
+        fc: Linear::new("fc", 4, 3, true, 21, &budget, &mut store).unwrap(),
+    };
+
+    let x = Tensor::randn_seeded(&[2, 4], 33, 0, &budget).unwrap();
+    let mut tape = Tape::new(backend.clone());
+    let xv = tape.leaf(x.clone()).unwrap();
+    let probs_v = head.forward(&mut tape, xv).unwrap();
+    let preds_v = Executor::argmax(&mut tape, &probs_v).unwrap();
+    let tape_probs = tape.value(probs_v).unwrap().to_f32_vec().unwrap();
+    let tape_preds = tape.value(preds_v).unwrap().to_u32_vec().unwrap();
+
+    // Backward through probs stops at detach, so x gets no gradient while fc.weight does.
+    let s1 = tape.reduce_sum(probs_v, 1).unwrap();
+    let loss = tape.reduce_sum(s1, 0).unwrap();
+    tape.backward(loss).unwrap();
+    assert!(matches!(
+        tape.grad(xv).unwrap(),
+        ojas_autograd::Grad::NotComputed
+    ));
+
+    let mut eval = Eval::new(backend);
+    let eval_probs = head.forward(&mut eval, x).unwrap();
+    let eval_preds = Executor::argmax(&mut eval, &eval_probs).unwrap();
+    assert_eq!(
+        tape_probs.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        eval_probs
+            .to_f32_vec()
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(tape_preds, eval_preds.to_u32_vec().unwrap());
+}
+
+#[test]
+fn trainer_eval_runs_without_mutating_bn_and_matches_eval_executor() {
+    let (budget, backend) = exact_cpu(64 * 1024 * 1024);
+    let mut store = ParamStore::new();
+    let bn = BatchNorm2d::new("bn", 4, 0.2, 1e-5, &budget, &mut store).unwrap();
+    let model = Sequential::<CpuBackend>::new()
+        .push(bn.clone())
+        .push(Dropout::new(0.5, 42, 0).unwrap())
+        .push(Flatten { start_dim: 1 })
+        .push(Linear::new("fc", 4 * 4 * 4, 5, true, 15, &budget, &mut store).unwrap());
+
+    let x = Tensor::randn_seeded(&[3, 4, 4, 4], 91, 0, &budget).unwrap();
+    let y = Tensor::from_u32(&[0, 2, 4], &[3], &budget).unwrap();
+
+    let opt = AdamW::new(
+        &backend,
+        store.trainable(),
+        AdamWConfig::nanolab(1e-2, 0.0),
+        &budget,
+    )
+    .unwrap();
+    let mut trainer = Trainer::new(backend.clone(), opt, TrainerConfig::new(1e-2)).unwrap();
+
+    // Run one training step first.
+    trainer
+        .step(&[(&x, &y)], |tape, (bx, by)| {
+            let xv = tape.frozen_leaf((*bx).clone())?;
+            let logits = model.forward_tape(tape, xv)?;
+            tape.cross_entropy(logits, (*by).clone(), None)
+        })
+        .unwrap();
+
+    let mean_before: Vec<u32> = bn
+        .running_mean
+        .tensor()
+        .to_f32_vec()
+        .unwrap()
+        .into_iter()
+        .map(f32::to_bits)
+        .collect();
+    let var_before: Vec<u32> = bn
+        .running_var
+        .tensor()
+        .to_f32_vec()
+        .unwrap()
+        .into_iter()
+        .map(f32::to_bits)
+        .collect();
+
+    let (val_loss, val_logits, val_preds) = trainer
+        .eval(|tape| {
+            assert!(!tape.is_training());
+            assert!(!tape.is_grad_enabled());
+            let xv = tape.frozen_leaf(x.clone())?;
+            let logits = model.forward_tape(tape, xv)?;
+            let loss = tape.cross_entropy(logits, y.clone(), None)?;
+            let probs = tape.softmax(logits)?;
+            let preds = tape.argmax(probs)?;
+            assert!(matches!(tape.grad(loss)?, ojas_autograd::Grad::Frozen));
+            Ok((
+                tape.value(loss)?.to_f32_vec()?[0],
+                tape.value(logits)?.to_f32_vec()?,
+                tape.value(preds)?.to_u32_vec()?,
+            ))
+        })
+        .unwrap();
+
+    assert!(val_loss.is_finite());
+    assert_eq!(val_preds.len(), 3);
+
+    // BatchNorm stats untouched by trainer.eval.
+    let mean_after: Vec<u32> = bn
+        .running_mean
+        .tensor()
+        .to_f32_vec()
+        .unwrap()
+        .into_iter()
+        .map(f32::to_bits)
+        .collect();
+    let var_after: Vec<u32> = bn
+        .running_var
+        .tensor()
+        .to_f32_vec()
+        .unwrap()
+        .into_iter()
+        .map(f32::to_bits)
+        .collect();
+    assert_eq!(mean_after, mean_before);
+    assert_eq!(var_after, var_before);
+
+    // Matches standalone Eval executor bit-for-bit.
+    let mut eval = Eval::new(backend);
+    let eval_logits = model
+        .forward_eval(&mut eval, x.clone())
+        .unwrap()
+        .to_f32_vec()
+        .unwrap();
+    assert_eq!(
+        val_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        eval_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+
+    // Next training step succeeds cleanly (tape was cleared, no stale bound_vars).
+    trainer
+        .step(&[(&x, &y)], |tape, (bx, by)| {
+            let xv = tape.frozen_leaf((*bx).clone())?;
+            let logits = model.forward_tape(tape, xv)?;
+            tape.cross_entropy(logits, (*by).clone(), None)
+        })
+        .unwrap();
+}
+
+#[test]
+fn trainer_eval_wgpu_without_cloning_backend() {
+    use ojas_test_support::skip::{open_or_skip, Gpu};
+    use ojas_wgpu::WgpuBackend;
+
+    let budget = Budget::new(128 * 1024 * 1024);
+    let Some(backend) = open_or_skip(
+        Gpu::Wgpu,
+        "trainer_eval_wgpu_without_cloning_backend",
+        WgpuBackend::open(budget.clone()),
+    ) else {
+        return;
+    };
+
+    let mut store = ParamStore::new();
+    let conv_params = Conv2dParams {
+        stride: [1, 1],
+        padding: [1, 1],
+        dilation: [1, 1],
+        groups: 1,
+    };
+    let bn = BatchNorm2d::new("bn", 4, 0.1, 1e-5, &budget, &mut store).unwrap();
+    let eval_dropout = Dropout::new(0.5, 19, 0).unwrap();
+    let model = Sequential::<WgpuBackend>::new()
+        .push(
+            Conv2d::new(
+                "conv",
+                2,
+                4,
+                [3, 3],
+                conv_params,
+                true,
+                1,
+                &budget,
+                &mut store,
+            )
+            .unwrap(),
+        )
+        .push(bn.clone())
+        .push(Relu)
+        .push(Flatten { start_dim: 1 })
+        .push(Linear::new("head", 4 * 4 * 4, 6, true, 2, &budget, &mut store).unwrap());
+
+    store.to_device(&backend).unwrap();
+
+    let x = Tensor::randn_seeded(&[2, 2, 4, 4], 7, 0, &budget).unwrap();
+    let y = Tensor::from_u32(&[1, 4], &[2], &budget).unwrap();
+
+    let opt = AdamW::new(
+        &backend,
+        store.trainable(),
+        AdamWConfig::nanolab(1e-2, 0.0),
+        &budget,
+    )
+    .unwrap();
+    let mut trainer = Trainer::new(backend, opt, TrainerConfig::new(1e-2)).unwrap();
+
+    // Run a training step on WgpuBackend.
+    let report = trainer
+        .step(&[(&x, &y)], |tape, (bx, by)| {
+            let xv = tape.frozen_leaf((*bx).clone())?;
+            let logits = model.forward_tape(tape, xv)?;
+            tape.cross_entropy(logits, (*by).clone(), None)
+        })
+        .unwrap();
+    assert!(report.loss.is_finite());
+
+    let mean_before: Vec<u32> = trainer
+        .backend()
+        .download(&bn.running_mean.tensor())
+        .unwrap()
+        .to_f32_vec()
+        .unwrap()
+        .into_iter()
+        .map(f32::to_bits)
+        .collect();
+    let var_before: Vec<u32> = trainer
+        .backend()
+        .download(&bn.running_var.tensor())
+        .unwrap()
+        .to_f32_vec()
+        .unwrap()
+        .into_iter()
+        .map(f32::to_bits)
+        .collect();
+
+    // Run validation directly on Trainer<WgpuBackend, _> without cloning WgpuBackend.
+    let (val_loss, preds) = trainer
+        .eval(|tape| {
+            let xv = tape.frozen_leaf(x.clone())?;
+            let logits = model.forward_tape(tape, xv)?;
+            let logits = eval_dropout.forward(tape, logits)?;
+            let loss = tape.cross_entropy(logits, y.clone(), None)?;
+            let probs = tape.softmax(logits)?;
+            let preds = tape.argmax(probs)?;
+            assert!(matches!(tape.grad(loss)?, ojas_autograd::Grad::Frozen));
+            let loss_val = tape.backend().download(tape.value(loss)?)?.to_f32_vec()?[0];
+            let pred_vals = tape.backend().download(tape.value(preds)?)?.to_u32_vec()?;
+            Ok((loss_val, pred_vals))
+        })
+        .unwrap();
+
+    assert!(val_loss.is_finite());
+    assert_eq!(preds.len(), 2);
+    assert!(preds.iter().all(|&p| p < 6));
+
+    let mean_after: Vec<u32> = trainer
+        .backend()
+        .download(&bn.running_mean.tensor())
+        .unwrap()
+        .to_f32_vec()
+        .unwrap()
+        .into_iter()
+        .map(f32::to_bits)
+        .collect();
+    let var_after: Vec<u32> = trainer
+        .backend()
+        .download(&bn.running_var.tensor())
+        .unwrap()
+        .to_f32_vec()
+        .unwrap()
+        .into_iter()
+        .map(f32::to_bits)
+        .collect();
+    assert_eq!(mean_after, mean_before);
+    assert_eq!(var_after, var_before);
+}
+
+fn unique_temp_dir(label: &str) -> std::path::PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("ojas_nn_{label}_{}_{}", std::process::id(), n))
+}
+
+fn f32_bits(t: &Tensor) -> Vec<u32> {
+    t.to_f32_vec()
+        .unwrap()
+        .into_iter()
+        .map(f32::to_bits)
+        .collect()
+}
+
+fn assert_grad_nonzero(tape: &Tape<CpuBackend>, var: ojas_autograd::Var, name: &str) {
+    match tape.grad(var).unwrap() {
+        Grad::Present(g) => {
+            let vals = g.to_f32_vec().unwrap();
+            assert!(
+                vals.iter().all(|v| v.is_finite()),
+                "{name}: non-finite gradient"
+            );
+            assert!(
+                vals.iter().any(|&v| v.abs() > 0.0),
+                "{name}: gradient is all zeros"
+            );
+        }
+        other => panic!("{name}: expected Grad::Present, got {other:?}"),
+    }
+}
+
+/// Helper that executes a closure against both `Tape` and `Eval`, checks
+/// bit-identical forward output under `Numerics::Exact`, and runs backward on
+/// `Tape` with a non-uniform weight tensor so every op produces non-zero grads.
+fn verify_op_parity_and_grad(
+    name: &str,
+    backend: &CpuBackend,
+    budget: &Budget,
+    inputs: &[Tensor],
+    run_tape: impl FnOnce(
+        &mut Tape<CpuBackend>,
+        &[ojas_autograd::Var],
+    ) -> Result<ojas_autograd::Var, OjasError>,
+    run_eval: impl FnOnce(&mut Eval<CpuBackend>, &[Tensor]) -> Result<Tensor, OjasError>,
+) {
+    let mut tape = Tape::new(backend.clone());
+    let vars: Vec<_> = inputs
+        .iter()
+        .map(|t| tape.leaf(t.clone()).unwrap())
+        .collect();
+    let out_var = run_tape(&mut tape, &vars).unwrap();
+    let out_tape = tape.value(out_var).unwrap().clone();
+
+    let mut eval = Eval::new(backend.clone());
+    let out_eval = run_eval(&mut eval, inputs).unwrap();
+
+    assert_eq!(out_tape.shape(), out_eval.shape(), "{name}: shape mismatch");
+    assert_eq!(
+        f32_bits(&out_tape),
+        f32_bits(&out_eval),
+        "{name}: Tape and Eval forward outputs are not bit-identical"
+    );
+
+    // Weighted sum loss so ops like softmax (whose sum is constant 1) have
+    // non-zero gradients with respect to every input.
+    let n: usize = out_tape.shape().iter().product();
+    let w_data: Vec<f32> = (0..n).map(|i| ((i % 7) as f32 + 1.0) * 0.25).collect();
+    let w_t = Tensor::from_f32(&w_data, out_tape.shape(), budget).unwrap();
+    let w_v = tape.frozen_leaf(w_t).unwrap();
+    let prod = tape.mul(out_var, w_v).unwrap();
+    let flat = tape.reshape(prod, &[n]).unwrap();
+    let loss = tape.reduce_sum(flat, 0).unwrap();
+    tape.backward(loss).unwrap();
+
+    for (idx, &v) in vars.iter().enumerate() {
+        assert_grad_nonzero(&tape, v, &format!("{name}[input {idx}]"));
+    }
+}
+
+#[test]
+fn all_16_new_executor_ops_parity_and_nonzero_gradients() {
+    let (budget, backend) = exact_cpu(64 * 1024 * 1024);
+
+    // 1. rope: x [B=1, T=4, H=2, D=4], cos/sin [T=4, D=4]
+    {
+        let x = Tensor::randn_seeded(&[1, 4, 2, 4], 101, 0, &budget).unwrap();
+        let cos = Tensor::from_f32(
+            &[
+                1.0, 0.5, 1.0, 0.5, 0.8, 0.2, 0.8, 0.2, 0.6, 0.9, 0.6, 0.9, 0.3, 0.7, 0.3, 0.7,
+            ],
+            &[4, 4],
+            &budget,
+        )
+        .unwrap();
+        let sin = Tensor::from_f32(
+            &[
+                0.0, 0.86, 0.0, 0.86, 0.6, 0.98, 0.6, 0.98, 0.8, 0.43, 0.8, 0.43, 0.95, 0.71, 0.95,
+                0.71,
+            ],
+            &[4, 4],
+            &budget,
+        )
+        .unwrap();
+        verify_op_parity_and_grad(
+            "rope",
+            &backend,
+            &budget,
+            &[x],
+            |t, v| Executor::rope(t, &v[0], &cos, &sin),
+            |e, t| Executor::rope(e, &t[0], &cos, &sin),
+        );
+    }
+
+    // 2. causal_sdpa: q, k, v [B=1, H=2, T=4, D=4]
+    {
+        let q = Tensor::randn_seeded(&[1, 2, 4, 4], 102, 0, &budget).unwrap();
+        let k = Tensor::randn_seeded(&[1, 2, 4, 4], 102, 1, &budget).unwrap();
+        let v = Tensor::randn_seeded(&[1, 2, 4, 4], 102, 2, &budget).unwrap();
+        verify_op_parity_and_grad(
+            "causal_sdpa",
+            &backend,
+            &budget,
+            &[q, k, v],
+            |t, vs| Executor::causal_sdpa(t, &vs[0], &vs[1], &vs[2], None),
+            |e, ts| Executor::causal_sdpa(e, &ts[0], &ts[1], &ts[2], None),
+        );
+    }
+
+    // 3. attention: bidirectional with additive bias and key_lens
+    {
+        let q = Tensor::randn_seeded(&[1, 2, 3, 4], 103, 0, &budget).unwrap();
+        let k = Tensor::randn_seeded(&[1, 2, 4, 4], 103, 1, &budget).unwrap();
+        let v = Tensor::randn_seeded(&[1, 2, 4, 4], 103, 2, &budget).unwrap();
+        let bias = Tensor::randn_seeded(&[1, 2, 3, 4], 103, 3, &budget).unwrap();
+        let key_lens = Tensor::from_u32(&[4], &[1], &budget).unwrap();
+        verify_op_parity_and_grad(
+            "attention",
+            &backend,
+            &budget,
+            &[q, k, v, bias],
+            |t, vs| {
+                Executor::attention(
+                    t,
+                    &vs[0],
+                    &vs[1],
+                    &vs[2],
+                    Some(&vs[3]),
+                    Some(&key_lens),
+                    false,
+                    None,
+                )
+            },
+            |e, ts| {
+                Executor::attention(
+                    e,
+                    &ts[0],
+                    &ts[1],
+                    &ts[2],
+                    Some(&ts[3]),
+                    Some(&key_lens),
+                    false,
+                    None,
+                )
+            },
+        );
+    }
+
+    // 4. softmax
+    {
+        let x = Tensor::randn_seeded(&[2, 5], 104, 0, &budget).unwrap();
+        verify_op_parity_and_grad(
+            "softmax",
+            &backend,
+            &budget,
+            &[x],
+            |t, v| Executor::softmax(t, &v[0]),
+            |e, t| Executor::softmax(e, &t[0]),
+        );
+    }
+
+    // 5. conv_transpose2d
+    {
+        let x = Tensor::randn_seeded(&[1, 2, 3, 3], 105, 0, &budget).unwrap();
+        let w = Tensor::randn_seeded(&[2, 3, 2, 2], 105, 1, &budget).unwrap();
+        let b = Tensor::randn_seeded(&[3], 105, 2, &budget).unwrap();
+        let params = ConvTranspose2dParams {
+            stride: [2, 2],
+            padding: [0, 0],
+            output_padding: [0, 0],
+        };
+        verify_op_parity_and_grad(
+            "conv_transpose2d",
+            &backend,
+            &budget,
+            &[x, w, b],
+            |t, vs| Executor::conv_transpose2d(t, &vs[0], &vs[1], Some(&vs[2]), params),
+            |e, ts| Executor::conv_transpose2d(e, &ts[0], &ts[1], Some(&ts[2]), params),
+        );
+    }
+
+    // 6. max_pool2d
+    {
+        let x = Tensor::randn_seeded(&[1, 2, 4, 4], 106, 0, &budget).unwrap();
+        verify_op_parity_and_grad(
+            "max_pool2d",
+            &backend,
+            &budget,
+            &[x],
+            |t, v| Executor::max_pool2d(t, &v[0], [2, 2], [2, 2]),
+            |e, t| Executor::max_pool2d(e, &t[0], [2, 2], [2, 2]),
+        );
+    }
+
+    // 7. avg_pool2d
+    {
+        let x = Tensor::randn_seeded(&[1, 2, 4, 4], 107, 0, &budget).unwrap();
+        verify_op_parity_and_grad(
+            "avg_pool2d",
+            &backend,
+            &budget,
+            &[x],
+            |t, v| Executor::avg_pool2d(t, &v[0], [2, 2], [2, 2]),
+            |e, t| Executor::avg_pool2d(e, &t[0], [2, 2], [2, 2]),
+        );
+    }
+
+    // 8. interpolate_bilinear
+    {
+        let x = Tensor::randn_seeded(&[1, 2, 2, 2], 108, 0, &budget).unwrap();
+        verify_op_parity_and_grad(
+            "interpolate_bilinear",
+            &backend,
+            &budget,
+            &[x],
+            |t, v| Executor::interpolate_bilinear(t, &v[0], [4, 4], false),
+            |e, t| Executor::interpolate_bilinear(e, &t[0], [4, 4], false),
+        );
+    }
+
+    // 9. concat
+    {
+        let a = Tensor::randn_seeded(&[2, 3], 109, 0, &budget).unwrap();
+        let b = Tensor::randn_seeded(&[2, 4], 109, 1, &budget).unwrap();
+        verify_op_parity_and_grad(
+            "concat",
+            &backend,
+            &budget,
+            &[a, b],
+            |t, vs| Executor::concat(t, &[&vs[0], &vs[1]], 1),
+            |e, ts| Executor::concat(e, &[&ts[0], &ts[1]], 1),
+        );
+    }
+
+    // 10. slice
+    {
+        let x = Tensor::randn_seeded(&[2, 6], 110, 0, &budget).unwrap();
+        verify_op_parity_and_grad(
+            "slice",
+            &backend,
+            &budget,
+            &[x],
+            |t, v| Executor::slice(t, &v[0], 1, 1, 3),
+            |e, t| Executor::slice(e, &t[0], 1, 1, 3),
+        );
+    }
+
+    // 11. reduce_sum
+    {
+        let x = Tensor::randn_seeded(&[2, 3, 4], 111, 0, &budget).unwrap();
+        verify_op_parity_and_grad(
+            "reduce_sum",
+            &backend,
+            &budget,
+            &[x],
+            |t, v| Executor::reduce_sum(t, &v[0], 1),
+            |e, t| Executor::reduce_sum(e, &t[0], 1),
+        );
+    }
+
+    // 12. reduce_mean
+    {
+        let x = Tensor::randn_seeded(&[2, 3, 4], 112, 0, &budget).unwrap();
+        verify_op_parity_and_grad(
+            "reduce_mean",
+            &backend,
+            &budget,
+            &[x],
+            |t, v| Executor::reduce_mean(t, &v[0], 2),
+            |e, t| Executor::reduce_mean(e, &t[0], 2),
+        );
+    }
+
+    // 13. broadcast_add
+    {
+        let a = Tensor::randn_seeded(&[2, 3, 4], 113, 0, &budget).unwrap();
+        let b = Tensor::randn_seeded(&[1, 3, 1], 113, 1, &budget).unwrap();
+        verify_op_parity_and_grad(
+            "broadcast_add",
+            &backend,
+            &budget,
+            &[a, b],
+            |t, vs| Executor::broadcast_add(t, &vs[0], &vs[1]),
+            |e, ts| Executor::broadcast_add(e, &ts[0], &ts[1]),
+        );
+    }
+
+    // 14. broadcast_mul
+    {
+        let a = Tensor::randn_seeded(&[2, 3, 4], 114, 0, &budget).unwrap();
+        let b = Tensor::randn_seeded(&[1, 3, 1], 114, 1, &budget).unwrap();
+        verify_op_parity_and_grad(
+            "broadcast_mul",
+            &backend,
+            &budget,
+            &[a, b],
+            |t, vs| Executor::broadcast_mul(t, &vs[0], &vs[1]),
+            |e, ts| Executor::broadcast_mul(e, &ts[0], &ts[1]),
+        );
+    }
+
+    // 15. scale
+    {
+        let x = Tensor::randn_seeded(&[2, 4], 115, 0, &budget).unwrap();
+        verify_op_parity_and_grad(
+            "scale",
+            &backend,
+            &budget,
+            &[x],
+            |t, v| Executor::scale(t, &v[0], 1.75),
+            |e, t| Executor::scale(e, &t[0], 1.75),
+        );
+    }
+
+    // 16. permute
+    {
+        let x = Tensor::randn_seeded(&[2, 3, 4], 116, 0, &budget).unwrap();
+        verify_op_parity_and_grad(
+            "permute",
+            &backend,
+            &budget,
+            &[x],
+            |t, v| Executor::permute(t, &v[0], &[0, 2, 1]),
+            |e, t| Executor::permute(e, &t[0], &[0, 2, 1]),
+        );
+    }
+}
+
+struct TransformerBlock {
+    norm1: RmsNorm,
+    wq: Linear,
+    wk: Linear,
+    wv: Linear,
+    wo: Linear,
+    norm2: RmsNorm,
+    w_up: Linear,
+    w_down: Linear,
+    heads: usize,
+    head_dim: usize,
+    cos: Tensor,
+    sin: Tensor,
+}
+
+impl Module for TransformerBlock {
+    fn forward<E: Executor>(&self, exec: &mut E, input: E::Value) -> Result<E::Value, OjasError> {
+        let shape = exec.shape_of(&input)?;
+        let (b, t, d) = (shape[0], shape[1], shape[2]);
+        let h = self.norm1.forward(exec, input.clone())?;
+        let q = self.wq.forward(exec, h.clone())?;
+        let k = self.wk.forward(exec, h.clone())?;
+        let v = self.wv.forward(exec, h)?;
+
+        // [B, T, D] -> [B, T, H, Dh] -> RoPE -> [B, H, T, Dh]
+        let q = exec.reshape(&q, &[b, t, self.heads, self.head_dim])?;
+        let k = exec.reshape(&k, &[b, t, self.heads, self.head_dim])?;
+        let v = exec.reshape(&v, &[b, t, self.heads, self.head_dim])?;
+        let q = exec.rope(&q, &self.cos, &self.sin)?;
+        let k = exec.rope(&k, &self.cos, &self.sin)?;
+        let q = exec.permute(&q, &[0, 2, 1, 3])?;
+        let k = exec.permute(&k, &[0, 2, 1, 3])?;
+        let v = exec.permute(&v, &[0, 2, 1, 3])?;
+
+        let attn = exec.causal_sdpa(&q, &k, &v, None)?;
+        let attn = exec.permute(&attn, &[0, 2, 1, 3])?;
+        let attn = exec.reshape(&attn, &[b, t, d])?;
+        let attn = self.wo.forward(exec, attn)?;
+        let x = exec.add(&input, &attn)?;
+
+        let h2 = self.norm2.forward(exec, x.clone())?;
+        let mlp = self.w_up.forward(exec, h2)?;
+        let mlp = exec.silu(&mlp)?;
+        let mlp = self.w_down.forward(exec, mlp)?;
+        let mlp = exec.scale(&mlp, 0.5)?;
+        exec.add(&x, &mlp)
+    }
+}
+
+#[test]
+fn transformer_block_parity_and_trainer_step() {
+    let (budget, backend) = exact_cpu(64 * 1024 * 1024);
+    let mut store = ParamStore::new();
+    let (d, heads, head_dim, seq_len) = (8, 2, 4, 4);
+
+    let mut cos_vals = Vec::with_capacity(seq_len * head_dim);
+    let mut sin_vals = Vec::with_capacity(seq_len * head_dim);
+    for pos in 0..seq_len {
+        for half in 0..2 {
+            let _ = half;
+            for i in 0..(head_dim / 2) {
+                let theta = (pos as f32) / 10000f32.powf((2 * i) as f32 / head_dim as f32);
+                cos_vals.push(theta.cos());
+                sin_vals.push(theta.sin());
+            }
+        }
+    }
+    let cos = Tensor::from_f32(&cos_vals, &[seq_len, head_dim], &budget).unwrap();
+    let sin = Tensor::from_f32(&sin_vals, &[seq_len, head_dim], &budget).unwrap();
+
+    let block = TransformerBlock {
+        norm1: RmsNorm::new("norm1", d, 1e-5, &budget, &mut store).unwrap(),
+        wq: Linear::new("wq", d, d, false, 1, &budget, &mut store).unwrap(),
+        wk: Linear::new("wk", d, d, false, 2, &budget, &mut store).unwrap(),
+        wv: Linear::new("wv", d, d, false, 3, &budget, &mut store).unwrap(),
+        wo: Linear::new("wo", d, d, false, 4, &budget, &mut store).unwrap(),
+        norm2: RmsNorm::new("norm2", d, 1e-5, &budget, &mut store).unwrap(),
+        w_up: Linear::new("w_up", d, d * 2, true, 5, &budget, &mut store).unwrap(),
+        w_down: Linear::new("w_down", d * 2, d, true, 6, &budget, &mut store).unwrap(),
+        heads,
+        head_dim,
+        cos,
+        sin,
+    };
+
+    let x = Tensor::randn_seeded(&[2, seq_len, d], 201, 0, &budget).unwrap();
+    let target = Tensor::randn_seeded(&[2, seq_len, d], 201, 1, &budget).unwrap();
+
+    // Parity between Tape and Eval
+    let mut tape = Tape::new(backend.clone());
+    let xv = tape.frozen_leaf(x.clone()).unwrap();
+    let out_tape = block.forward(&mut tape, xv).unwrap();
+    let out_tape_bits = f32_bits(tape.value(out_tape).unwrap());
+    let _ = extract_grads_and_clear(&mut tape, &store.trainable()).unwrap();
+
+    let mut eval = Eval::new(backend.clone());
+    let out_eval = block.forward(&mut eval, x.clone()).unwrap();
+    assert_eq!(out_tape_bits, f32_bits(&out_eval));
+
+    // Train through Trainer::step
+    let opt = AdamW::new(
+        &backend,
+        store.trainable(),
+        AdamWConfig::nanolab(1e-2, 0.0),
+        &budget,
+    )
+    .unwrap();
+    let mut trainer = Trainer::new(backend, opt, TrainerConfig::new(1e-2)).unwrap();
+    let wq_before = f32_bits(&block.wq.weight.tensor());
+    let report = trainer
+        .step(&[(&x, &target)], |t, (inp, tgt)| {
+            let iv = t.frozen_leaf((*inp).clone())?;
+            let tv = t.frozen_leaf((*tgt).clone())?;
+            let pred = block.forward(t, iv)?;
+            t.mse_loss(pred, tv)
+        })
+        .unwrap();
+    assert_eq!(report.step, 1);
+    assert!(report.loss.is_finite());
+    assert_ne!(wq_before, f32_bits(&block.wq.weight.tensor()));
+}
+
+struct MiniUNet {
+    enc: Conv2d,
+    up_weight: Parameter,
+    up_bias: Parameter,
+    dec: Conv2d,
+    channel_scale: Parameter,
+}
+
+impl Module for MiniUNet {
+    fn forward<E: Executor>(&self, exec: &mut E, input: E::Value) -> Result<E::Value, OjasError> {
+        let e1 = self.enc.forward(exec, input)?;
+        let e1 = exec.relu(&e1)?;
+        // Downsample with max_pool2d and avg_pool2d, then concat along channels
+        let p_max = exec.max_pool2d(&e1, [2, 2], [2, 2])?;
+        let p_avg = exec.avg_pool2d(&e1, [2, 2], [2, 2])?;
+        let bottleneck = exec.concat(&[&p_max, &p_avg], 1)?;
+
+        // Upsample via conv_transpose2d and bilinear interpolation
+        let up_w = exec.param(&self.up_weight)?;
+        let up_b = exec.param(&self.up_bias)?;
+        let up_conv = exec.conv_transpose2d(
+            &bottleneck,
+            &up_w,
+            Some(&up_b),
+            ConvTranspose2dParams {
+                stride: [2, 2],
+                padding: [0, 0],
+                output_padding: [0, 0],
+            },
+        )?;
+        let up_bilin = exec.interpolate_bilinear(&p_avg, [4, 4], false)?;
+        let skip = exec.concat(&[&up_conv, &up_bilin, &e1], 1)?;
+        let out = self.dec.forward(exec, skip)?;
+        let scale = exec.param(&self.channel_scale)?;
+        exec.broadcast_mul(&out, &scale)
+    }
+}
+
+#[test]
+fn unet_pooling_upsampling_parity_and_trainer_step() {
+    let (budget, backend) = exact_cpu(64 * 1024 * 1024);
+    let mut store = ParamStore::new();
+    let same_conv = Conv2dParams {
+        stride: [1, 1],
+        padding: [1, 1],
+        dilation: [1, 1],
+        groups: 1,
+    };
+    let enc = Conv2d::new(
+        "enc",
+        2,
+        4,
+        [3, 3],
+        same_conv,
+        true,
+        10,
+        &budget,
+        &mut store,
+    )
+    .unwrap();
+    // bottleneck has 4 + 4 = 8 channels -> conv_transpose2d to 4 channels
+    let up_weight = store
+        .register(
+            "up.weight",
+            Tensor::randn_seeded(&[8, 4, 2, 2], 11, 0, &budget).unwrap(),
+        )
+        .unwrap();
+    let up_bias = store
+        .register("up.bias", Tensor::zeros(&[4], DType::F32, &budget).unwrap())
+        .unwrap();
+    // skip has 4 (up_conv) + 4 (up_bilin) + 4 (e1) = 12 channels -> 2 channels
+    let dec = Conv2d::new(
+        "dec",
+        12,
+        2,
+        [3, 3],
+        same_conv,
+        true,
+        12,
+        &budget,
+        &mut store,
+    )
+    .unwrap();
+    let channel_scale = store
+        .register(
+            "channel_scale",
+            Tensor::ones(&[1, 2, 1, 1], DType::F32, &budget).unwrap(),
+        )
+        .unwrap();
+
+    let unet = MiniUNet {
+        enc,
+        up_weight,
+        up_bias,
+        dec,
+        channel_scale,
+    };
+
+    let img = Tensor::randn_seeded(&[2, 2, 4, 4], 202, 0, &budget).unwrap();
+    let target = Tensor::randn_seeded(&[2, 2, 4, 4], 202, 1, &budget).unwrap();
+
+    // Parity between Tape and Eval
+    let mut tape = Tape::new(backend.clone());
+    let iv = tape.frozen_leaf(img.clone()).unwrap();
+    let out_tape = unet.forward(&mut tape, iv).unwrap();
+    let out_tape_bits = f32_bits(tape.value(out_tape).unwrap());
+    let _ = extract_grads_and_clear(&mut tape, &store.trainable()).unwrap();
+
+    let mut eval = Eval::new(backend.clone());
+    let out_eval = unet.forward(&mut eval, img.clone()).unwrap();
+    assert_eq!(out_tape_bits, f32_bits(&out_eval));
+
+    // Train through Trainer::step
+    let opt = AdamW::new(
+        &backend,
+        store.trainable(),
+        AdamWConfig::nanolab(1e-2, 0.0),
+        &budget,
+    )
+    .unwrap();
+    let mut trainer = Trainer::new(backend, opt, TrainerConfig::new(1e-2)).unwrap();
+    let enc_before = f32_bits(&unet.enc.weight.tensor());
+    let report = trainer
+        .step(&[(&img, &target)], |t, (x, y)| {
+            let xv = t.frozen_leaf((*x).clone())?;
+            let yv = t.frozen_leaf((*y).clone())?;
+            let pred = unet.forward(t, xv)?;
+            t.mse_loss(pred, yv)
+        })
+        .unwrap();
+    assert_eq!(report.step, 1);
+    assert!(report.loss.is_finite());
+    assert_ne!(enc_before, f32_bits(&unet.enc.weight.tensor()));
+}
+
+#[test]
+fn atomic_checkpoint_dir_roundtrip_all_optimizers() {
+    let (budget, backend) = exact_cpu(64 * 1024 * 1024);
+    let x1 = Tensor::randn_seeded(&[3, 4], 301, 0, &budget).unwrap();
+    let y1 = Tensor::randn_seeded(&[3, 4], 301, 1, &budget).unwrap();
+    let x2 = Tensor::randn_seeded(&[3, 4], 302, 0, &budget).unwrap();
+    let y2 = Tensor::randn_seeded(&[3, 4], 302, 1, &budget).unwrap();
+
+    let schedule = LrSchedule::LinearWarmupCosine {
+        base_lr: 2e-2,
+        min_lr: 1e-3,
+        warmup_steps: 2,
+        total_steps: 10,
+    };
+    let cfg = TrainerConfig {
+        grad_accum_steps: 1,
+        max_grad_norm: Some(1.0),
+        lr_schedule: schedule,
+    };
+
+    // Helper to test any optimizer end-to-end: train 3 steps, save dir, overwrite
+    // dir after 1 more step, resume into fresh trainer, verify identical next step.
+    fn check_optimizer_roundtrip<O: Optimizer<CpuBackend>>(
+        label: &str,
+        backend: &CpuBackend,
+        budget: &Budget,
+        cfg: TrainerConfig,
+        b1: (&Tensor, &Tensor),
+        b2: (&Tensor, &Tensor),
+        make_opt: impl Fn(&ParamStore) -> O,
+    ) {
+        let mut store1 = ParamStore::new();
+        let l1 = Linear::new("fc", 4, 4, false, 11, budget, &mut store1).unwrap();
+        let mut trainer1 = Trainer::new(backend.clone(), make_opt(&store1), cfg).unwrap();
+
+        for _ in 0..3 {
+            trainer1
+                .step(&[b1], |t, (x, y)| {
+                    let xv = t.frozen_leaf((*x).clone())?;
+                    let yv = t.frozen_leaf((*y).clone())?;
+                    let pred = l1.forward(t, xv)?;
+                    t.mse_loss(pred, yv)
+                })
+                .unwrap();
+        }
+
+        let dir = unique_temp_dir(label);
+        trainer1.save_checkpoint_dir(&store1, &dir).unwrap();
+        assert!(dir.join(MODEL_FILE).is_file());
+        assert!(dir.join(OPTIM_FILE).is_file());
+        assert!(dir.join(STATE_FILE).is_file());
+
+        // Step once more and overwrite the existing ojas-nn checkpoint dir.
+        trainer1
+            .step(&[b1], |t, (x, y)| {
+                let xv = t.frozen_leaf((*x).clone())?;
+                let yv = t.frozen_leaf((*y).clone())?;
+                let pred = l1.forward(t, xv)?;
+                t.mse_loss(pred, yv)
+            })
+            .unwrap();
+        trainer1.save_checkpoint_dir(&store1, &dir).unwrap();
+        assert_eq!(trainer1.optimizer().step_count(), 4);
+
+        // Fresh store + optimizer + trainer with different seed.
+        let mut store2 = ParamStore::new();
+        let l2 = Linear::new("fc", 4, 4, false, 999, budget, &mut store2).unwrap();
+        let mut trainer2 = Trainer::new(backend.clone(), make_opt(&store2), cfg).unwrap();
+        trainer2
+            .resume_checkpoint_dir(&store2, &dir, budget)
+            .unwrap();
+
+        assert_eq!(
+            trainer2.optimizer().step_count(),
+            4,
+            "{label}: step mismatch"
+        );
+        assert_eq!(
+            f32_bits(&l1.weight.tensor()),
+            f32_bits(&l2.weight.tensor()),
+            "{label}: resumed weights differ"
+        );
+        assert_eq!(
+            trainer2.optimizer().lr().to_bits(),
+            cfg.lr_schedule.lr_at(4).to_bits(),
+            "{label}: resumed next-step lr mismatch"
+        );
+
+        // Run one more step on both trainers and verify bit-identical report and weights.
+        let r1 = trainer1
+            .step(&[b2], |t, (x, y)| {
+                let xv = t.frozen_leaf((*x).clone())?;
+                let yv = t.frozen_leaf((*y).clone())?;
+                let pred = l1.forward(t, xv)?;
+                t.mse_loss(pred, yv)
+            })
+            .unwrap();
+        let r2 = trainer2
+            .step(&[b2], |t, (x, y)| {
+                let xv = t.frozen_leaf((*x).clone())?;
+                let yv = t.frozen_leaf((*y).clone())?;
+                let pred = l2.forward(t, xv)?;
+                t.mse_loss(pred, yv)
+            })
+            .unwrap();
+
+        assert_eq!(r1.step, r2.step, "{label}: post-resume step");
+        assert_eq!(r1.lr.to_bits(), r2.lr.to_bits(), "{label}: post-resume lr");
+        assert_eq!(
+            r1.loss.to_bits(),
+            r2.loss.to_bits(),
+            "{label}: post-resume loss"
+        );
+        assert_eq!(
+            f32_bits(&l1.weight.tensor()),
+            f32_bits(&l2.weight.tensor()),
+            "{label}: post-resume weights diverge (optimizer state mismatch)"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    check_optimizer_roundtrip(
+        "ckpt_adamw",
+        &backend,
+        &budget,
+        cfg,
+        (&x1, &y1),
+        (&x2, &y2),
+        |store| {
+            AdamW::new(
+                &backend,
+                store.trainable(),
+                AdamWConfig::nanolab(2e-2, 1e-2),
+                &budget,
+            )
+            .unwrap()
+        },
+    );
+
+    check_optimizer_roundtrip(
+        "ckpt_sgd_plain",
+        &backend,
+        &budget,
+        cfg,
+        (&x1, &y1),
+        (&x2, &y2),
+        |store| Sgd::new(&backend, store.trainable(), SgdConfig::new(2e-2), &budget).unwrap(),
+    );
+
+    check_optimizer_roundtrip(
+        "ckpt_sgd_momentum",
+        &backend,
+        &budget,
+        cfg,
+        (&x1, &y1),
+        (&x2, &y2),
+        |store| {
+            Sgd::new(
+                &backend,
+                store.trainable(),
+                SgdConfig {
+                    lr: 2e-2,
+                    momentum: 0.9,
+                    weight_decay: 1e-3,
+                    nesterov: true,
+                },
+                &budget,
+            )
+            .unwrap()
+        },
+    );
+
+    check_optimizer_roundtrip(
+        "ckpt_muon",
+        &backend,
+        &budget,
+        cfg,
+        (&x1, &y1),
+        (&x2, &y2),
+        |store| {
+            let mut mcfg = MuonNs5Config::nanolab_default();
+            mcfg.lr = 2e-2;
+            Muon::new(&backend, store.trainable(), mcfg, &budget).unwrap()
+        },
+    );
+}
+
+#[test]
+fn checkpoint_crash_recovery_corruption_and_dir_guard() {
+    let (budget, backend) = exact_cpu(64 * 1024 * 1024);
+    let mut store = ParamStore::new();
+    let l = Linear::new("fc", 4, 3, true, 7, &budget, &mut store).unwrap();
+    let opt = AdamW::new(
+        &backend,
+        store.trainable(),
+        AdamWConfig::nanolab(1e-2, 0.0),
+        &budget,
+    )
+    .unwrap();
+    let cfg = TrainerConfig::new(1e-2);
+    let mut trainer = Trainer::new(backend.clone(), opt, cfg).unwrap();
+
+    let x = Tensor::randn_seeded(&[2, 4], 401, 0, &budget).unwrap();
+    let y = Tensor::randn_seeded(&[2, 3], 401, 1, &budget).unwrap();
+    trainer
+        .step(&[(&x, &y)], |t, (inp, tgt)| {
+            let iv = t.frozen_leaf((*inp).clone())?;
+            let tv = t.frozen_leaf((*tgt).clone())?;
+            let pred = l.forward(t, iv)?;
+            t.mse_loss(pred, tv)
+        })
+        .unwrap();
+
+    let dir = unique_temp_dir("crash_recovery");
+    trainer.save_checkpoint_dir(&store, &dir).unwrap();
+
+    // 1. Simulate interrupted directory swap: move target to a backup name
+    //    `.{name}.{pid}.{seq}.old` and verify resume_checkpoint_dir recovers it.
+    let parent = dir.parent().unwrap();
+    let name = dir.file_name().unwrap().to_str().unwrap();
+    let backup = parent.join(format!(".{name}.99999.1.old"));
+    std::fs::rename(&dir, &backup).unwrap();
+    assert!(!dir.exists());
+
+    let mut store_rec = ParamStore::new();
+    let l_rec = Linear::new("fc", 4, 3, true, 55, &budget, &mut store_rec).unwrap();
+    let opt_rec = AdamW::new(
+        &backend,
+        store_rec.trainable(),
+        AdamWConfig::nanolab(1e-2, 0.0),
+        &budget,
+    )
+    .unwrap();
+    let mut trainer_rec = Trainer::new(backend.clone(), opt_rec, cfg).unwrap();
+    trainer_rec
+        .resume_checkpoint_dir(&store_rec, &dir, &budget)
+        .unwrap();
+    assert!(dir.exists());
+    assert!(!backup.exists());
+    assert_eq!(trainer_rec.optimizer().step_count(), 1);
+    assert_eq!(
+        f32_bits(&l.weight.tensor()),
+        f32_bits(&l_rec.weight.tensor())
+    );
+
+    // 2. Corrupt optim.safetensors (wrong optimizer kind) while model.safetensors
+    //    is valid: resume must fail and leave BOTH store and optimizer untouched.
+    let mut store_keep = ParamStore::new();
+    let l_keep = Linear::new("fc", 4, 3, true, 777, &budget, &mut store_keep).unwrap();
+    let opt_keep = AdamW::new(
+        &backend,
+        store_keep.trainable(),
+        AdamWConfig::nanolab(1e-2, 0.0),
+        &budget,
+    )
+    .unwrap();
+    let mut trainer_keep = Trainer::new(backend.clone(), opt_keep, cfg).unwrap();
+    let w_before = f32_bits(&l_keep.weight.tensor());
+    let b_before = f32_bits(&l_keep.bias.as_ref().unwrap().tensor());
+
+    let bad_dir = unique_temp_dir("corrupt_optim");
+    trainer.save_checkpoint_dir(&store, &bad_dir).unwrap();
+    write_safetensors(
+        &bad_dir.join(OPTIM_FILE),
+        &[],
+        &[
+            ("optimizer", "sgd"),
+            ("step", "1"),
+            ("has_momentum", "false"),
+        ],
+    )
+    .unwrap();
+    let err = trainer_keep
+        .resume_checkpoint_dir(&store_keep, &bad_dir, &budget)
+        .unwrap_err();
+    assert!(matches!(err, OjasError::OutOfRange { .. }));
+    assert_eq!(trainer_keep.optimizer().step_count(), 0);
+    assert_eq!(w_before, f32_bits(&l_keep.weight.tensor()));
+    assert_eq!(b_before, f32_bits(&l_keep.bias.as_ref().unwrap().tensor()));
+
+    // 3. Corrupt optim.safetensors with NaN moment: must fail with NonFinite
+    //    and leave parameters & optimizer untouched.
+    let nan_bytes: Vec<u8> = vec![f32::NAN; 12]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let ok_bias_bytes: Vec<u8> = vec![0.0f32; 3]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    write_safetensors(
+        &bad_dir.join(OPTIM_FILE),
+        &[
+            TensorOut {
+                name: "fc.weight.adam_m",
+                dtype: StDtype::F32,
+                shape: &[3, 4],
+                data: &nan_bytes,
+            },
+            TensorOut {
+                name: "fc.weight.adam_v",
+                dtype: StDtype::F32,
+                shape: &[3, 4],
+                data: &nan_bytes,
+            },
+            TensorOut {
+                name: "fc.bias.adam_m",
+                dtype: StDtype::F32,
+                shape: &[3],
+                data: &ok_bias_bytes,
+            },
+            TensorOut {
+                name: "fc.bias.adam_v",
+                dtype: StDtype::F32,
+                shape: &[3],
+                data: &ok_bias_bytes,
+            },
+        ],
+        &[("optimizer", "adamw"), ("step", "1")],
+    )
+    .unwrap();
+    let err_nan = trainer_keep
+        .resume_checkpoint_dir(&store_keep, &bad_dir, &budget)
+        .unwrap_err();
+    assert!(matches!(err_nan, OjasError::NonFinite { .. }));
+    assert_eq!(trainer_keep.optimizer().step_count(), 0);
+    assert_eq!(w_before, f32_bits(&l_keep.weight.tensor()));
+    assert_eq!(b_before, f32_bits(&l_keep.bias.as_ref().unwrap().tensor()));
+
+    // 4. Refuse to overwrite non-empty unrelated directory and leave it intact.
+    let unrelated = unique_temp_dir("unrelated_dir");
+    std::fs::create_dir_all(&unrelated).unwrap();
+    let note = unrelated.join("notes.txt");
+    std::fs::write(&note, b"do not delete me").unwrap();
+    let err_guard = trainer.save_checkpoint_dir(&store, &unrelated).unwrap_err();
+    assert!(matches!(err_guard, OjasError::OutOfRange { .. }));
+    assert_eq!(std::fs::read(&note).unwrap(), b"do not delete me");
+
+    // 5. Refuse to overwrite a directory with a non-ojas-nn state.ojck (e.g. ojas-train-v1).
+    let foreign = unique_temp_dir("foreign_ckpt");
+    std::fs::create_dir_all(&foreign).unwrap();
+    let foreign_state = CheckpointV1 {
+        config: br#"{"format":"ojas-train-v1"}"#.to_vec(),
+        tokenizer_hash: [0; 32],
+        git_sha: [0; 20],
+        weights: Vec::new(),
+        optimizer: OptimizerCheckpoint::default(),
+        step: 1,
+        rng_state: Vec::new(),
+        data_cursor: DataCursor::default(),
+    };
+    write_checkpoint(&foreign.join(STATE_FILE), &foreign_state).unwrap();
+    let err_foreign = trainer.save_checkpoint_dir(&store, &foreign).unwrap_err();
+    assert!(matches!(err_foreign, OjasError::OutOfRange { .. }));
+    assert!(foreign.join(STATE_FILE).is_file());
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&bad_dir);
+    let _ = std::fs::remove_dir_all(&unrelated);
+    let _ = std::fs::remove_dir_all(&foreign);
+}
+
+#[test]
+fn param_store_bf16_f16_and_non_strict_loading() {
+    let (budget, backend) = exact_cpu(32 * 1024 * 1024);
+    let dir = unique_temp_dir("bf16_f16_non_strict");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("pretrained.safetensors");
+
+    let bf16_src = vec![1.0f32, -2.5, 0.25, 3.5, -0.5, 4.0];
+    let f16_src = vec![0.5f32, -1.25];
+    let extra_src = vec![9.0f32, 8.0];
+    let bf16_bytes = encode_f32_as(StDtype::BF16, &bf16_src).unwrap();
+    let f16_bytes = encode_f32_as(StDtype::F16, &f16_src).unwrap();
+    let extra_bytes = encode_f32_as(StDtype::F32, &extra_src).unwrap();
+
+    write_safetensors(
+        &path,
+        &[
+            TensorOut {
+                name: "backbone.weight",
+                dtype: StDtype::BF16,
+                shape: &[2, 3],
+                data: &bf16_bytes,
+            },
+            TensorOut {
+                name: "backbone.bias",
+                dtype: StDtype::F16,
+                shape: &[2],
+                data: &f16_bytes,
+            },
+            TensorOut {
+                name: "unused.extra",
+                dtype: StDtype::F32,
+                shape: &[2],
+                data: &extra_bytes,
+            },
+        ],
+        &[],
+    )
+    .unwrap();
+
+    // 1. Strict load succeeds when all registered keys exist (even with BF16/F16 dtypes).
+    let mut strict_store = ParamStore::new();
+    let bw = Linear::new("backbone", 3, 2, true, 1, &budget, &mut strict_store).unwrap();
+    strict_store
+        .load_safetensors(&backend, &path, &budget)
+        .unwrap();
+    assert_eq!(bw.weight.tensor().to_f32_vec().unwrap(), bf16_src);
+    assert_eq!(
+        bw.bias.as_ref().unwrap().tensor().to_f32_vec().unwrap(),
+        f16_src
+    );
+
+    // 2. Non-strict load populates matching keys, keeps newly initialized head,
+    //    and reports missing and unexpected keys.
+    let mut partial_store = ParamStore::new();
+    let backbone = Linear::new("backbone", 3, 2, true, 2, &budget, &mut partial_store).unwrap();
+    let head = Linear::new("head", 2, 4, false, 3, &budget, &mut partial_store).unwrap();
+    let head_before = f32_bits(&head.weight.tensor());
+
+    let report = partial_store
+        .load_safetensors_non_strict(&backend, &path, &budget)
+        .unwrap();
+    assert_eq!(
+        report,
+        LoadReport {
+            missing_keys: vec!["head.weight".to_string()],
+            unexpected_keys: vec!["unused.extra".to_string()],
+        }
+    );
+    assert_eq!(backbone.weight.tensor().to_f32_vec().unwrap(), bf16_src);
+    assert_eq!(
+        backbone
+            .bias
+            .as_ref()
+            .unwrap()
+            .tensor()
+            .to_f32_vec()
+            .unwrap(),
+        f16_src
+    );
+    assert_eq!(head_before, f32_bits(&head.weight.tensor()));
+
+    // 3. All-or-nothing refusal on shape mismatch in non-strict mode leaves
+    //    earlier matching keys untouched.
+    let mut bad_store = ParamStore::new();
+    let ok_w = bad_store
+        .register(
+            "backbone.weight",
+            Tensor::zeros(&[2, 3], DType::F32, &budget).unwrap(),
+        )
+        .unwrap();
+    let _bad_b = bad_store
+        .register(
+            "backbone.bias",
+            Tensor::zeros(&[5], DType::F32, &budget).unwrap(),
+        )
+        .unwrap();
+    let ok_before = f32_bits(&ok_w.tensor());
+    let err = bad_store
+        .load_safetensors_non_strict(&backend, &path, &budget)
+        .unwrap_err();
+    assert!(matches!(err, OjasError::Shape { .. }));
+    assert_eq!(ok_before, f32_bits(&ok_w.tensor()));
+
+    // 4. Budget exhaustion during BF16 widening refuses with CapacityExceeded
+    //    and leaves parameters untouched.
+    let tiny_budget = Budget::new(16);
+    let mut tight_store = ParamStore::new();
+    let tw = tight_store
+        .register(
+            "backbone.weight",
+            Tensor::zeros(&[2, 3], DType::F32, &budget).unwrap(),
+        )
+        .unwrap();
+    let tw_before = f32_bits(&tw.tensor());
+    let err_cap = tight_store
+        .load_safetensors_non_strict(&backend, &path, &tiny_budget)
+        .unwrap_err();
+    assert!(matches!(err_cap, OjasError::CapacityExceeded { .. }));
+    assert_eq!(tw_before, f32_bits(&tw.tensor()));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[derive(Debug)]
+struct MockGpuBuffer {
+    id: BackendId,
+    bytes: Vec<u8>,
+}
+
+impl DeviceBuffer for MockGpuBuffer {
+    fn backend(&self) -> BackendId {
+        self.id
+    }
+    fn byte_len(&self) -> usize {
+        self.bytes.len()
+    }
+    fn read_bytes(&self, offset: usize, len: usize) -> Result<Vec<u8>, OjasError> {
+        Ok(self.bytes[offset..offset + len].to_vec())
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+#[derive(Default, Debug)]
+struct MockGpuCounters {
+    upload_calls: AtomicUsize,
+    download_calls: AtomicUsize,
+    clip_grad_norm_calls: AtomicUsize,
+    adamw_step_batch_calls: AtomicUsize,
+    sync_calls: AtomicUsize,
+}
+
+#[derive(Clone, Debug)]
+struct MockGpuBackend {
+    cpu: CpuBackend,
+    id: BackendId,
+    counters: Arc<MockGpuCounters>,
+}
+
+impl MockGpuBackend {
+    fn new(budget: Budget) -> Self {
+        Self {
+            cpu: CpuBackend::with_threads(budget, 1)
+                .unwrap()
+                .with_numerics(Numerics::Exact),
+            id: BackendId::Wgpu,
+            counters: Arc::new(MockGpuCounters::default()),
+        }
+    }
+
+    fn counters(&self) -> &MockGpuCounters {
+        &self.counters
+    }
+
+    fn host_of(&self, op: &'static str, t: &Tensor) -> Result<Tensor, OjasError> {
+        let placement = OjasError::Placement {
+            op,
+            expected: Some(self.id),
+            found: t.device(),
+        };
+        if t.device() != Some(self.id) {
+            return Err(placement);
+        }
+        let buf = t
+            .device_buffer()
+            .and_then(|b| b.as_any().downcast_ref::<MockGpuBuffer>())
+            .ok_or(placement)?;
+        if !t.is_contiguous()? {
+            return Err(OjasError::Shape {
+                op,
+                detail: "non-contiguous".to_string(),
+            });
+        }
+        let start = t.byte_offset();
+        let window = &buf.bytes[start..start + t.num_elements()? * 4];
+        let words = window.as_chunks::<4>().0.iter().copied();
+        match t.dtype() {
+            DType::F32 => {
+                let data: Vec<f32> = words.map(f32::from_ne_bytes).collect();
+                Tensor::from_f32(&data, t.shape(), self.cpu.budget())
+            }
+            DType::U32 => {
+                let data: Vec<u32> = words.map(u32::from_ne_bytes).collect();
+                Tensor::from_u32(&data, t.shape(), self.cpu.budget())
+            }
+            other => Err(OjasError::Dtype {
+                op,
+                expected: DType::F32,
+                got: other,
+            }),
+        }
+    }
+
+    fn dev(&self, host: Tensor) -> Result<Tensor, OjasError> {
+        let bytes = host.to_ne_bytes()?;
+        Tensor::from_device(
+            Arc::new(MockGpuBuffer { id: self.id, bytes }),
+            host.shape(),
+            host.dtype(),
+            self.cpu.budget(),
+        )
+    }
+
+    fn write_back(
+        &self,
+        op: &'static str,
+        dst: &mut Tensor,
+        host: Tensor,
+    ) -> Result<(), OjasError> {
+        if dst.device() != Some(self.id) {
+            return Err(OjasError::Placement {
+                op,
+                expected: Some(self.id),
+                found: dst.device(),
+            });
+        }
+        let _ = dst.device_buffer_mut()?;
+        *dst = self.dev(host)?;
+        Ok(())
+    }
+}
+
+impl BackendCore for MockGpuBackend {
+    fn id(&self) -> BackendId {
+        self.id
+    }
+    fn budget(&self) -> &Budget {
+        self.cpu.budget()
+    }
+    fn sync(&self) -> Result<(), OjasError> {
+        self.counters.sync_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    fn upload(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        self.counters.upload_calls.fetch_add(1, Ordering::SeqCst);
+        match tensor.device() {
+            None => self.dev(tensor.clone()),
+            Some(found) if found == self.id => Ok(tensor.clone()),
+            found => Err(OjasError::Placement {
+                op: "MockGpuBackend::upload",
+                expected: Some(self.id),
+                found,
+            }),
+        }
+    }
+    fn download(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        self.counters.download_calls.fetch_add(1, Ordering::SeqCst);
+        tensor.to_host(self.cpu.budget())
+    }
+}
+
+impl BackendFloat for MockGpuBackend {
+    fn scale_forward(&self, x: &Tensor, scale: f32) -> Result<Tensor, OjasError> {
+        let y = self
+            .cpu
+            .scale_forward(&self.host_of("scale_forward", x)?, scale)?;
+        self.dev(y)
+    }
+    fn silu_forward(&self, x: &Tensor) -> Result<Tensor, OjasError> {
+        let y = self.cpu.silu_forward(&self.host_of("silu_forward", x)?)?;
+        self.dev(y)
+    }
+    fn silu_backward(&self, x: &Tensor, grad: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "silu_backward";
+        let g = self
+            .cpu
+            .silu_backward(&self.host_of(OP, x)?, &self.host_of(OP, grad)?)?;
+        self.dev(g)
+    }
+    fn relu_forward(&self, x: &Tensor) -> Result<Tensor, OjasError> {
+        let y = self.cpu.relu_forward(&self.host_of("relu_forward", x)?)?;
+        self.dev(y)
+    }
+    fn relu_backward(&self, x: &Tensor, grad: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "relu_backward";
+        let g = self
+            .cpu
+            .relu_backward(&self.host_of(OP, x)?, &self.host_of(OP, grad)?)?;
+        self.dev(g)
+    }
+    fn mul_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "mul_forward";
+        let y = self
+            .cpu
+            .mul_forward(&self.host_of(OP, a)?, &self.host_of(OP, b)?)?;
+        self.dev(y)
+    }
+    fn mul_backward(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        grad: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        const OP: &str = "mul_backward";
+        let (ga, gb) = self.cpu.mul_backward(
+            &self.host_of(OP, a)?,
+            &self.host_of(OP, b)?,
+            &self.host_of(OP, grad)?,
+        )?;
+        Ok((self.dev(ga)?, self.dev(gb)?))
+    }
+    fn residual_add_forward(&self, x: &Tensor, y: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "residual_add_forward";
+        let z = self
+            .cpu
+            .residual_add_forward(&self.host_of(OP, x)?, &self.host_of(OP, y)?)?;
+        self.dev(z)
+    }
+    fn residual_add_backward(
+        &self,
+        x: &Tensor,
+        y: &Tensor,
+        grad: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        const OP: &str = "residual_add_backward";
+        let (gx, gy) = self.cpu.residual_add_backward(
+            &self.host_of(OP, x)?,
+            &self.host_of(OP, y)?,
+            &self.host_of(OP, grad)?,
+        )?;
+        Ok((self.dev(gx)?, self.dev(gy)?))
+    }
+    fn broadcast_add_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "broadcast_add_forward";
+        let z = self
+            .cpu
+            .broadcast_add_forward(&self.host_of(OP, a)?, &self.host_of(OP, b)?)?;
+        self.dev(z)
+    }
+    fn broadcast_add_backward(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        grad: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        const OP: &str = "broadcast_add_backward";
+        let (ga, gb) = self.cpu.broadcast_add_backward(
+            &self.host_of(OP, a)?,
+            &self.host_of(OP, b)?,
+            &self.host_of(OP, grad)?,
+        )?;
+        Ok((self.dev(ga)?, self.dev(gb)?))
+    }
+}
+
+impl BackendInt for MockGpuBackend {}
+
+impl BackendModule for MockGpuBackend {
+    fn mse_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "mse_loss_forward";
+        let y = self
+            .cpu
+            .mse_loss_forward(&self.host_of(OP, pred)?, &self.host_of(OP, target)?)?;
+        self.dev(y)
+    }
+    fn mse_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "mse_loss_backward";
+        let g = self
+            .cpu
+            .mse_loss_backward(&self.host_of(OP, pred)?, &self.host_of(OP, target)?)?;
+        self.dev(g)
+    }
+    fn embedding_forward(&self, table: &Tensor, ids: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "embedding_forward";
+        let y = self
+            .cpu
+            .embedding_forward(&self.host_of(OP, table)?, &self.host_of(OP, ids)?)?;
+        self.dev(y)
+    }
+    fn embedding_backward(
+        &self,
+        table: &Tensor,
+        ids: &Tensor,
+        grad: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "embedding_backward";
+        let g = self.cpu.embedding_backward(
+            &self.host_of(OP, table)?,
+            &self.host_of(OP, ids)?,
+            &self.host_of(OP, grad)?,
+        )?;
+        self.dev(g)
+    }
+    fn linear_forward(&self, x: &Tensor, w: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "linear_forward";
+        let y = self
+            .cpu
+            .linear_forward(&self.host_of(OP, x)?, &self.host_of(OP, w)?)?;
+        self.dev(y)
+    }
+    fn linear_backward(
+        &self,
+        x: &Tensor,
+        w: &Tensor,
+        grad: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        const OP: &str = "linear_backward";
+        let (gx, gw) = self.cpu.linear_backward(
+            &self.host_of(OP, x)?,
+            &self.host_of(OP, w)?,
+            &self.host_of(OP, grad)?,
+        )?;
+        Ok((self.dev(gx)?, self.dev(gw)?))
+    }
+    fn linear_bias_forward(&self, x: &Tensor, w: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "linear_bias_forward";
+        let y = self.cpu.linear_bias_forward(
+            &self.host_of(OP, x)?,
+            &self.host_of(OP, w)?,
+            &self.host_of(OP, b)?,
+        )?;
+        self.dev(y)
+    }
+    fn linear_bias_backward(
+        &self,
+        x: &Tensor,
+        w: &Tensor,
+        b: &Tensor,
+        grad: &Tensor,
+    ) -> Result<AffineGrad, OjasError> {
+        const OP: &str = "linear_bias_backward";
+        let g = self.cpu.linear_bias_backward(
+            &self.host_of(OP, x)?,
+            &self.host_of(OP, w)?,
+            &self.host_of(OP, b)?,
+            &self.host_of(OP, grad)?,
+        )?;
+        Ok(AffineGrad {
+            input: self.dev(g.input)?,
+            weight: self.dev(g.weight)?,
+            bias: self.dev(g.bias)?,
+        })
+    }
+    fn layer_norm_forward(
+        &self,
+        x: &Tensor,
+        w: &Tensor,
+        b: &Tensor,
+        eps: f32,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "layer_norm_forward";
+        let y = self.cpu.layer_norm_forward(
+            &self.host_of(OP, x)?,
+            &self.host_of(OP, w)?,
+            &self.host_of(OP, b)?,
+            eps,
+        )?;
+        self.dev(y)
+    }
+    fn rms_norm_forward(&self, x: &Tensor, w: &Tensor, eps: f32) -> Result<Tensor, OjasError> {
+        const OP: &str = "rms_norm_forward";
+        let y = self
+            .cpu
+            .rms_norm_forward(&self.host_of(OP, x)?, &self.host_of(OP, w)?, eps)?;
+        self.dev(y)
+    }
+    fn rms_norm_backward(
+        &self,
+        x: &Tensor,
+        w: &Tensor,
+        grad: &Tensor,
+        eps: f32,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        const OP: &str = "rms_norm_backward";
+        let (gx, gw) = self.cpu.rms_norm_backward(
+            &self.host_of(OP, x)?,
+            &self.host_of(OP, w)?,
+            &self.host_of(OP, grad)?,
+            eps,
+        )?;
+        Ok((self.dev(gx)?, self.dev(gw)?))
+    }
+    fn rope_half_split_forward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        unreachable!()
+    }
+    fn rope_half_split_backward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        unreachable!()
+    }
+    fn rms_qk_norm_forward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: f32,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        unreachable!()
+    }
+    fn rms_qk_norm_backward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: f32,
+    ) -> Result<(Tensor, Tensor, Tensor, Tensor), OjasError> {
+        unreachable!()
+    }
+    fn causal_sdpa_forward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: Option<usize>,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        unreachable!()
+    }
+    fn causal_sdpa_backward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: Option<usize>,
+    ) -> Result<(Tensor, Tensor, Tensor), OjasError> {
+        unreachable!()
+    }
+    fn per_head_sigmoid_gate_forward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        unreachable!()
+    }
+    fn per_head_sigmoid_gate_backward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+    ) -> Result<PerHeadGateGrad, OjasError> {
+        unreachable!()
+    }
+    fn value_residual_blend_forward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        unreachable!()
+    }
+    fn value_residual_blend_backward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+    ) -> Result<ValueResidualGrad, OjasError> {
+        unreachable!()
+    }
+    fn cross_entropy_mean_forward(
+        &self,
+        logits: &Tensor,
+        targets: &Tensor,
+        ignore: Option<u32>,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "cross_entropy_mean_forward";
+        let y = self.cpu.cross_entropy_mean_forward(
+            &self.host_of(OP, logits)?,
+            &self.host_of(OP, targets)?,
+            ignore,
+        )?;
+        self.dev(y)
+    }
+    fn cross_entropy_mean_backward(
+        &self,
+        logits: &Tensor,
+        targets: &Tensor,
+        ignore: Option<u32>,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "cross_entropy_mean_backward";
+        let g = self.cpu.cross_entropy_mean_backward(
+            &self.host_of(OP, logits)?,
+            &self.host_of(OP, targets)?,
+            ignore,
+        )?;
+        self.dev(g)
+    }
+}
+
+impl BackendOptim for MockGpuBackend {
+    fn clip_grad_norm(&self, grads: &mut [Tensor], max_norm: f32) -> Result<f32, OjasError> {
+        const OP: &str = "clip_grad_norm";
+        self.counters
+            .clip_grad_norm_calls
+            .fetch_add(1, Ordering::SeqCst);
+        let mut host_grads = Vec::with_capacity(grads.len());
+        for g in grads.iter() {
+            host_grads.push(self.host_of(OP, g)?);
+        }
+        let norm = self.cpu.clip_grad_norm(&mut host_grads, max_norm)?;
+        let scale = ojas_core::backend_contract::clip_scale(max_norm, norm)?;
+        if scale < 1.0 {
+            for (dst, host) in grads.iter_mut().zip(host_grads) {
+                self.write_back(OP, dst, host)?;
+            }
+        }
+        Ok(norm)
+    }
+    fn accumulate_grad(&self, acc: &mut Tensor, grad: &Tensor) -> Result<(), OjasError> {
+        const OP: &str = "accumulate_grad";
+        let mut acc_h = self.host_of(OP, acc)?;
+        let grad_h = self.host_of(OP, grad)?;
+        self.cpu.accumulate_grad(&mut acc_h, &grad_h)?;
+        self.write_back(OP, acc, acc_h)
+    }
+    fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
+        const OP: &str = "scale_grad";
+        let mut grad_h = self.host_of(OP, grad)?;
+        self.cpu.scale_grad(&mut grad_h, scale)?;
+        self.write_back(OP, grad, grad_h)
+    }
+    fn adamw_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        moment1: &mut Tensor,
+        moment2: &mut Tensor,
+        step: u64,
+        config: AdamWConfig,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "adamw_step";
+        let mut p_h = self.host_of(OP, param)?;
+        let g_h = self.host_of(OP, grad)?;
+        let mut m1_h = self.host_of(OP, moment1)?;
+        let mut m2_h = self.host_of(OP, moment2)?;
+        self.cpu
+            .adamw_step(&mut p_h, &g_h, &mut m1_h, &mut m2_h, step, config)?;
+        self.write_back(OP, param, p_h)?;
+        self.write_back(OP, moment1, m1_h)?;
+        self.write_back(OP, moment2, m2_h)?;
+        Ok(())
+    }
+    fn adamw_step_batch(
+        &self,
+        entries: &mut [AdamWBatchEntry<'_>],
+        step: u64,
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        self.counters
+            .adamw_step_batch_calls
+            .fetch_add(1, Ordering::SeqCst);
+        ojas_core::backend_contract::adamw_step_batch_via_scale_grad(
+            self, entries, step, grad_scale,
+        )
+    }
+    fn muon_ns5_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        momentum: &mut Tensor,
+        config: MuonNs5Config,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "muon_ns5_step";
+        let mut p_h = self.host_of(OP, param)?;
+        let g_h = self.host_of(OP, grad)?;
+        let mut m_h = self.host_of(OP, momentum)?;
+        self.cpu.muon_ns5_step(&mut p_h, &g_h, &mut m_h, config)?;
+        self.write_back(OP, param, p_h)?;
+        self.write_back(OP, momentum, m_h)?;
+        Ok(())
+    }
+}
+
+#[test]
+fn mock_gpu_adamw_sgd_muon_auto_place_and_zero_grad_readbacks() {
+    let budget = Budget::new(64 * 1024 * 1024);
+    let gpu = MockGpuBackend::new(budget.clone());
+    let x = Tensor::randn_seeded(&[3, 4], 10, 0, &budget).unwrap();
+    let y = Tensor::randn_seeded(&[3, 2], 10, 1, &budget).unwrap();
+
+    // 1. AdamW without manual ParamStore::to_device
+    {
+        let mut store = ParamStore::new();
+        let l1 = Linear::new("l1", 4, 4, true, 1, &budget, &mut store).unwrap();
+        let l2 = Linear::new("l2", 4, 2, true, 2, &budget, &mut store).unwrap();
+        assert!(store.all().iter().all(|p| p.tensor().device().is_none()));
+
+        let mut opt = AdamW::new(
+            &gpu,
+            store.trainable(),
+            AdamWConfig::nanolab(1e-2, 0.0),
+            &budget,
+        )
+        .unwrap();
+        // Auto-placed onto MockGpuBackend before allocating moments.
+        assert!(store
+            .trainable()
+            .iter()
+            .all(|p| p.with_tensor(|t| t.device() == Some(BackendId::Wgpu))));
+
+        let mut tape = Tape::new(gpu.clone());
+        let readbacks_before = budget.device_readbacks();
+        let downloads_before = gpu.counters().download_calls.load(Ordering::SeqCst);
+        let batch_before = gpu.counters().adamw_step_batch_calls.load(Ordering::SeqCst);
+        let syncs_before = gpu.counters().sync_calls.load(Ordering::SeqCst);
+
+        for _ in 0..2 {
+            let xv = tape.frozen_leaf(x.clone()).unwrap();
+            let yv = tape.frozen_leaf(y.clone()).unwrap();
+            let h = l1.forward(&mut tape, xv).unwrap();
+            let pred = l2.forward(&mut tape, h).unwrap();
+            let loss = tape.mse_loss(pred, yv).unwrap();
+            tape.backward(loss).unwrap();
+            opt.step(&mut tape).unwrap();
+        }
+
+        assert_eq!(opt.step_count(), 2);
+        assert_eq!(
+            budget.device_readbacks(),
+            readbacks_before,
+            "AdamW steps must perform zero full-gradient host readbacks"
+        );
+        assert_eq!(
+            gpu.counters().download_calls.load(Ordering::SeqCst),
+            downloads_before
+        );
+        assert_eq!(
+            gpu.counters().adamw_step_batch_calls.load(Ordering::SeqCst),
+            batch_before + 2,
+            "AdamW must dispatch updates through adamw_step_batch"
+        );
+        assert_eq!(
+            gpu.counters().sync_calls.load(Ordering::SeqCst),
+            syncs_before + 2,
+            "AdamW must not perform redundant pre-step syncs"
+        );
+
+        // ParamStore::to_device on already-resident params must not re-upload.
+        let uploads_before = gpu.counters().upload_calls.load(Ordering::SeqCst);
+        store.to_device(&gpu).unwrap();
+        assert_eq!(
+            gpu.counters().upload_calls.load(Ordering::SeqCst),
+            uploads_before,
+            "ParamStore::to_device must skip already-resident tensors"
+        );
+    }
+
+    // 2. Calling ParamStore::to_device before AdamW::new must not double-upload
+    //    or break unique tensor ownership.
+    {
+        let mut store = ParamStore::new();
+        let l = Linear::new("l", 4, 2, true, 5, &budget, &mut store).unwrap();
+        store.to_device(&gpu).unwrap();
+        let uploads_after_store = gpu.counters().upload_calls.load(Ordering::SeqCst);
+        let mut opt = AdamW::new(
+            &gpu,
+            store.trainable(),
+            AdamWConfig::nanolab(1e-2, 0.0),
+            &budget,
+        )
+        .unwrap();
+        // Only the 2*2=4 moment tensors should be uploaded, not the 2 parameters.
+        assert_eq!(
+            gpu.counters().upload_calls.load(Ordering::SeqCst),
+            uploads_after_store + 4
+        );
+        let mut tape = Tape::new(gpu.clone());
+        let xv = tape.frozen_leaf(x.clone()).unwrap();
+        let yv = tape.frozen_leaf(y.clone()).unwrap();
+        let pred = l.forward(&mut tape, xv).unwrap();
+        let loss = tape.mse_loss(pred, yv).unwrap();
+        tape.backward(loss).unwrap();
+        opt.step(&mut tape).unwrap();
+        assert_eq!(opt.step_count(), 1);
+    }
+
+    // 3. Sgd without manual ParamStore::to_device
+    {
+        let mut store = ParamStore::new();
+        let l = Linear::new("sgd_l", 4, 2, true, 3, &budget, &mut store).unwrap();
+        let cfg = SgdConfig {
+            lr: 1e-2,
+            momentum: 0.9,
+            weight_decay: 1e-3,
+            nesterov: true,
+        };
+        let mut opt = Sgd::new(&gpu, store.trainable(), cfg, &budget).unwrap();
+        let mut tape = Tape::new(gpu.clone());
+        let readbacks_before = budget.device_readbacks();
+        for _ in 0..2 {
+            let xv = tape.frozen_leaf(x.clone()).unwrap();
+            let yv = tape.frozen_leaf(y.clone()).unwrap();
+            let pred = l.forward(&mut tape, xv).unwrap();
+            let loss = tape.mse_loss(pred, yv).unwrap();
+            tape.backward(loss).unwrap();
+            opt.step(&mut tape).unwrap();
+        }
+        assert_eq!(opt.step_count(), 2);
+        assert_eq!(budget.device_readbacks(), readbacks_before);
+    }
+
+    // 4. Muon without manual ParamStore::to_device
+    {
+        let mut store = ParamStore::new();
+        let l = Linear::new("muon_l", 4, 4, false, 4, &budget, &mut store).unwrap();
+        let mut muon_cfg = MuonNs5Config::nanolab_default();
+        muon_cfg.lr = 1e-2;
+        let mut opt = Muon::new(&gpu, store.trainable(), muon_cfg, &budget).unwrap();
+        let y4 = Tensor::randn_seeded(&[3, 4], 10, 2, &budget).unwrap();
+        let mut tape = Tape::new(gpu.clone());
+        let readbacks_before = budget.device_readbacks();
+        for _ in 0..2 {
+            let xv = tape.frozen_leaf(x.clone()).unwrap();
+            let yv = tape.frozen_leaf(y4.clone()).unwrap();
+            let pred = l.forward(&mut tape, xv).unwrap();
+            let loss = tape.mse_loss(pred, yv).unwrap();
+            tape.backward(loss).unwrap();
+            opt.step(&mut tape).unwrap();
+        }
+        assert_eq!(opt.step_count(), 2);
+        assert_eq!(budget.device_readbacks(), readbacks_before);
+    }
+}
+
+#[test]
+fn mock_gpu_eval_auto_places_host_inputs() {
+    let budget = Budget::new(32 * 1024 * 1024);
+    let cpu = CpuBackend::with_threads(budget.clone(), 1)
+        .unwrap()
+        .with_numerics(Numerics::Exact);
+    let gpu = MockGpuBackend::new(budget.clone());
+
+    let mut store_cpu = ParamStore::new();
+    let seq_cpu = Sequential::<CpuBackend>::new()
+        .push(Linear::new("fc1", 4, 6, true, 1, &budget, &mut store_cpu).unwrap())
+        .push(Relu)
+        .push(LayerNorm::new("ln", 6, 1e-5, &budget, &mut store_cpu).unwrap())
+        .push(Linear::new("fc2", 6, 2, true, 2, &budget, &mut store_cpu).unwrap());
+
+    let mut store_gpu = ParamStore::new();
+    let seq_gpu = Sequential::<MockGpuBackend>::new()
+        .push(Linear::new("fc1", 4, 6, true, 1, &budget, &mut store_gpu).unwrap())
+        .push(Relu)
+        .push(LayerNorm::new("ln", 6, 1e-5, &budget, &mut store_gpu).unwrap())
+        .push(Linear::new("fc2", 6, 2, true, 2, &budget, &mut store_gpu).unwrap());
+
+    let host_x = Tensor::randn_seeded(&[3, 4], 77, 0, &budget).unwrap();
+    assert!(host_x.device().is_none());
+
+    let mut eval_cpu = Eval::new(cpu);
+    let out_cpu = seq_cpu.forward_eval(&mut eval_cpu, host_x.clone()).unwrap();
+
+    let mut eval_gpu = Eval::new(gpu.clone());
+    let out_gpu = seq_gpu.forward_eval(&mut eval_gpu, host_x.clone()).unwrap();
+    assert_eq!(out_gpu.device(), Some(BackendId::Wgpu));
+    assert_eq!(
+        gpu.download(&out_gpu).unwrap().to_f32_vec().unwrap(),
+        out_cpu.to_f32_vec().unwrap()
+    );
+
+    // Direct single-module Eval entry point with host input also succeeds.
+    let mut single_store = ParamStore::new();
+    let single_lin = Linear::new("single", 4, 2, true, 9, &budget, &mut single_store).unwrap();
+    let direct_out = single_lin.forward(&mut eval_gpu, host_x).unwrap();
+    assert_eq!(direct_out.device(), Some(BackendId::Wgpu));
+}
+
+#[test]
+fn mock_gpu_trainer_skips_duplicate_finiteness_pass_and_zero_grad_downloads() {
+    let budget = Budget::new(32 * 1024 * 1024);
+    let gpu = MockGpuBackend::new(budget.clone());
+    let mut store = ParamStore::new();
+    let model = Sequential::<MockGpuBackend>::new()
+        .push(Linear::new("fc1", 4, 6, true, 1, &budget, &mut store).unwrap())
+        .push(Relu)
+        .push(Linear::new("fc2", 6, 2, true, 2, &budget, &mut store).unwrap());
+
+    let opt = AdamW::new(
+        &gpu,
+        store.trainable(),
+        AdamWConfig::nanolab(1e-2, 0.0),
+        &budget,
+    )
+    .unwrap();
+    let cfg = TrainerConfig {
+        grad_accum_steps: 1,
+        max_grad_norm: Some(1.0),
+        lr_schedule: LrSchedule::Constant(1e-2),
+    };
+    let mut trainer = Trainer::new(gpu.clone(), opt, cfg).unwrap();
+
+    let x = Tensor::randn_seeded(&[2, 4], 1, 0, &budget).unwrap();
+    let y = Tensor::randn_seeded(&[2, 2], 1, 1, &budget).unwrap();
+
+    let clips_before = gpu.counters().clip_grad_norm_calls.load(Ordering::SeqCst);
+    let batch_before = gpu.counters().adamw_step_batch_calls.load(Ordering::SeqCst);
+    let readbacks_before = budget.device_readbacks();
+
+    let report = trainer
+        .step(&[(&x, &y)], |tape, (bx, by)| {
+            let xv = tape.frozen_leaf((*bx).clone())?;
+            let yv = tape.frozen_leaf((*by).clone())?;
+            let pred = model.forward_tape(tape, xv)?;
+            tape.mse_loss(pred, yv)
+        })
+        .unwrap();
+
+    assert_eq!(report.step, 1);
+    assert!(report.grad_norm.unwrap() > 0.0);
+    assert_eq!(
+        gpu.counters().clip_grad_norm_calls.load(Ordering::SeqCst),
+        clips_before + 1,
+        "Trainer::step with max_grad_norm <= GRAD_ABS_LIMIT must not run duplicate clip_grad_norm"
+    );
+    assert_eq!(
+        gpu.counters().adamw_step_batch_calls.load(Ordering::SeqCst),
+        batch_before + 1
+    );
+    // Only the 4-byte scalar loss readback should have occurred.
+    assert_eq!(
+        budget.device_readbacks(),
+        (readbacks_before.0 + 1, readbacks_before.1 + 4)
+    );
+}
+
+#[test]
+fn mock_gpu_non_finite_gradient_leaves_all_params_untouched() {
+    let budget = Budget::new(32 * 1024 * 1024);
+    let gpu = MockGpuBackend::new(budget.clone());
+    let mut store = ParamStore::new();
+    let _l1 = Linear::new("l1", 4, 4, true, 1, &budget, &mut store).unwrap();
+    let _l2 = Linear::new("l2", 4, 2, true, 2, &budget, &mut store).unwrap();
+    let params = store.trainable();
+
+    let mut adamw = AdamW::new(
+        &gpu,
+        params.clone(),
+        AdamWConfig::nanolab(1e-2, 0.0),
+        &budget,
+    )
+    .unwrap();
+    let mut sgd = Sgd::new(&gpu, params.clone(), SgdConfig::new(1e-2), &budget).unwrap();
+
+    let snapshot: Vec<Vec<u32>> = params
+        .iter()
+        .map(|p| {
+            gpu.download(&p.tensor())
+                .unwrap()
+                .to_f32_vec()
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect()
+        })
+        .collect();
+
+    for poison in [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        GRAD_ABS_LIMIT * 2.0,
+    ] {
+        let mut grads: Vec<Option<Tensor>> = params
+            .iter()
+            .map(|p| {
+                let g_host = Tensor::ones(&p.shape(), DType::F32, &budget).unwrap();
+                Some(gpu.upload(&g_host).unwrap())
+            })
+            .collect();
+        let last_shape = params.last().unwrap().shape();
+        let bad_host =
+            Tensor::from_f32(&vec![poison; last_shape[0]], &last_shape, &budget).unwrap();
+        grads[params.len() - 1] = Some(gpu.upload(&bad_host).unwrap());
+
+        let err = adamw.step_with_grads(&gpu, &grads).unwrap_err();
+        assert!(
+            matches!(err, OjasError::NonFinite { .. }),
+            "expected NonFinite for poison={poison}, got {err:?}"
+        );
+        assert_eq!(adamw.step_count(), 0);
+
+        if !poison.is_finite() {
+            let err_sgd = sgd.step_with_grads(&gpu, &grads).unwrap_err();
+            assert!(matches!(err_sgd, OjasError::NonFinite { .. }));
+            assert_eq!(sgd.step_count(), 0);
+        }
+
+        for (p, expected_bits) in params.iter().zip(&snapshot) {
+            let cur_bits: Vec<u32> = gpu
+                .download(&p.tensor())
+                .unwrap()
+                .to_f32_vec()
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect();
+            assert_eq!(&cur_bits, expected_bits);
+        }
+    }
 }

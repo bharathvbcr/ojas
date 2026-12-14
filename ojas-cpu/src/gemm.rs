@@ -2680,8 +2680,18 @@ mod tests {
 
         // Dispatch a scoped tile set directly on the pool and verify every tile
         // runs on either the caller or a persistent `ojas-cpu-w*` pool worker.
+        //
+        // `Pool::run` lets the caller claim unclaimed tasks too, so a caller
+        // that gets through every tile before a just-spawned worker is first
+        // scheduled runs the whole batch alone, which the pool allows. On a
+        // loaded three-core hosted runner that happened, and the run then
+        // proved nothing about the workers. So a tile the caller claims waits,
+        // bounded, until a worker has started one: with live workers that is
+        // certain, and a pool whose workers never pick up the batch still
+        // fails below, after the bound rather than by hanging.
         let caller = std::thread::current().id();
         let tiles = plan(e4, m, n, k);
+        let worker_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut out = vec![0.0f32; m * n];
         let tile_threads: Vec<(std::thread::ThreadId, String)> = ojas_simd::with_sgemm_tiles(
             m,
@@ -2699,8 +2709,23 @@ mod tests {
             tiles.tm,
             tiles.tn,
             |tile_set| {
+                let worker_started = Arc::clone(&worker_started);
                 Ok::<_, OjasError>(
                     p4.run(tile_set.count(), move |t| {
+                        let on_worker = std::thread::current()
+                            .name()
+                            .is_some_and(|name| name.starts_with("ojas-cpu-w"));
+                        if on_worker {
+                            worker_started.store(true, std::sync::atomic::Ordering::Release);
+                        } else {
+                            let deadline =
+                                std::time::Instant::now() + std::time::Duration::from_secs(30);
+                            while !worker_started.load(std::sync::atomic::Ordering::Acquire)
+                                && std::time::Instant::now() < deadline
+                            {
+                                std::thread::sleep(std::time::Duration::from_micros(100));
+                            }
+                        }
                         tile_set.run(t).unwrap();
                         let cur = std::thread::current();
                         (cur.id(), cur.name().unwrap_or("").to_string())

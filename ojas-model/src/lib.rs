@@ -94,3 +94,56 @@ pub mod prelude {
         ModelParams, ModelSpec, NonFinitePolicy, StepReport, TrainConfig, TrainState, Trainer,
     };
 }
+
+/// Host tensor written straight into `backend`'s storage via [`ojas_core::upload_from`].
+struct HostTensorSource(ojas_core::Tensor);
+
+impl ojas_core::HostSource for HostTensorSource {
+    fn write(&mut self, sink: &mut ojas_core::HostSink<'_>) -> Result<(), ojas_core::OjasError> {
+        match (sink, self.0.host_slice()?) {
+            (ojas_core::HostSink::F32(s), ojas_core::HostSlice::F32(v)) => {
+                s.extend(v);
+                Ok(())
+            }
+            (ojas_core::HostSink::Bf16(s), ojas_core::HostSlice::Bf16(v)) => {
+                s.extend(v);
+                Ok(())
+            }
+            (ojas_core::HostSink::F16(s), ojas_core::HostSlice::F16(v)) => {
+                s.extend(v);
+                Ok(())
+            }
+            (sink, slice) => Err(ojas_core::OjasError::Dtype {
+                op: "upload_host_tensor",
+                expected: sink.dtype(),
+                got: slice.dtype(),
+            }),
+        }
+    }
+}
+
+/// Place `tensor` onto `backend` through [`ojas_core::upload_from`] when it is a
+/// contiguous host float tensor (`F32`, `Bf16`, or `F16`), falling back to
+/// `backend.upload` otherwise.
+pub(crate) fn upload_host_tensor<B: ojas_core::BackendCore + ?Sized>(
+    backend: &B,
+    tensor: &ojas_core::Tensor,
+) -> Result<ojas_core::Tensor, ojas_core::OjasError> {
+    if tensor.device().is_none()
+        && tensor.is_contiguous()?
+        && matches!(
+            tensor.dtype(),
+            ojas_core::DType::F32 | ojas_core::DType::Bf16 | ojas_core::DType::F16
+        )
+    {
+        ojas_core::upload_from(
+            backend,
+            tensor.shape(),
+            tensor.dtype(),
+            HostTensorSource(tensor.clone()),
+        )
+        .map(|(t, _)| t)
+    } else {
+        backend.upload(tensor)
+    }
+}

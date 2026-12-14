@@ -43,8 +43,8 @@ fn handbook_hello_tensor_compiles_and_runs_with_facade_prelude() {
 fn handbook_first_training_step_compiles_and_runs_with_facade_prelude() {
     use ojas::prelude::*;
 
-    let schedule = NanolabLrSchedule::cosine(2, 40).unwrap();
-    let cfg = NanolabTrainConfig::nanolab(2, 32, 2, 1337, schedule);
+    let schedule = GptLrSchedule::cosine(2, 40).unwrap();
+    let cfg = GptTrainConfig::nanolab(2, 32, 2, 1337, schedule);
     let params = init_params(&ModelSpec::tiny(), 7, &Budget::new(1 << 30)).unwrap();
     let backend = CpuBackend::new(Budget::new(1 << 30)).with_numerics(Numerics::Exact);
     let (path, bin) = write_temp_tokens(20_000, 256);
@@ -55,19 +55,125 @@ fn handbook_first_training_step_compiles_and_runs_with_facade_prelude() {
 }
 
 #[test]
-fn disambiguated_aliases_coexist_without_renames() {
+fn semantic_aliases_coexist_without_renames() {
     use ojas::prelude::*;
 
-    let _nanolab_sched: NanolabLrSchedule = NanolabLrSchedule::cosine(1, 10).unwrap();
-    let _lappi_sched: Option<LappiLrSchedule> = None;
-    let _nanolab_cfg: Option<NanolabTrainConfig> = None;
-    let _lappi_cfg: Option<LappiTrainConfig> = None;
+    let gpt_sched: GptLrSchedule = GptLrSchedule::cosine(1, 10).unwrap();
+    let step_sched: StepLoopLrSchedule =
+        StepLoopLrSchedule::with_decay(1e-3, 100, 10, 1e-4, Decay::Linear).unwrap();
+    let gpt_cfg: GptTrainConfig = GptTrainConfig::nanolab(2, 32, 1, 7, gpt_sched);
+    let step_cfg: Option<StepLoopTrainConfig> = None;
     let _st: Option<SafeTensors<'static>> = None;
+
+    assert_eq!(gpt_cfg.batch, 2);
+    assert!(step_cfg.is_none());
+    assert!(step_sched.lr_at(10).unwrap() > 0.0);
 
     let adamw_cfg = AdamWConfig::nanolab(1e-3, 0.1);
     let step_cfg = AdamWConfig::new(1e-3, 0.9, 0.999, 1e-8).with_grad_scale(1.0);
     assert_eq!(adamw_cfg.lr, 1e-3);
     assert!(step_cfg.validate().is_ok());
+}
+
+#[test]
+fn schedule_module_exposes_both_families_backend_neutrally() {
+    use ojas::schedule::{
+        scaled_lr, CosineSchedule, Decay, GptLrSchedule, StepLoopLrSchedule, WsdSchedule,
+    };
+
+    let cosine = GptLrSchedule::cosine(2, 20).unwrap();
+    let mult = cosine.multiplier(1).unwrap();
+    assert!((mult - 1.0).abs() < 1e-12);
+    assert!((scaled_lr(1e-3, mult).unwrap() - 1e-3).abs() < 1e-12);
+    assert!((CosineSchedule::new(2, 20).unwrap().multiplier(1).unwrap() - 1.0).abs() < 1e-12);
+
+    let wsd = GptLrSchedule::wsd(2, 20, 0.2).unwrap();
+    assert!((wsd.multiplier(5).unwrap() - 1.0).abs() < 1e-12);
+    assert!((WsdSchedule::new(2, 20, 0.2).unwrap().multiplier(5).unwrap() - 1.0).abs() < 1e-12);
+
+    let step_sched = StepLoopLrSchedule::with_decay(1e-3, 100, 10, 1e-4, Decay::Cosine).unwrap();
+    assert!((step_sched.lr_at(10).unwrap() - 1e-3).abs() < 1e-12);
+}
+
+#[test]
+fn device_probing_and_resource_planning_work_through_facade() {
+    use ojas::device::{
+        probe, probe_system, Device, MemoryProbe, MemoryReport, ResourcePlan, ResourcePolicy,
+    };
+
+    struct NoGpu;
+    impl MemoryProbe for NoGpu {
+        fn kind(&self) -> Device {
+            Device::Cpu
+        }
+        fn memory_bytes(&self) -> MemoryReport {
+            MemoryReport::Unknown
+        }
+    }
+
+    let found = probe();
+    assert!(!found.is_empty());
+    assert_eq!(found[0].backend, Device::Cpu);
+
+    let profile = probe_system();
+    let plan = ResourcePlan::derive(&ResourcePolicy::new(1 << 30), &profile, &[] as &[NoGpu]);
+    assert!(plan.budget_bytes <= (1 << 30));
+
+    // Also accessible via ojas::prelude.
+    {
+        use ojas::prelude::*;
+        let _p: SystemProfile = probe_system();
+        let _policy = ResourcePolicy::new(1 << 24);
+    }
+}
+
+#[test]
+fn inference_exports_compile_and_generate_through_facade() {
+    use ojas::infer::{
+        argmax_token, sample_token, CpuGpt, DeviceDecoder, GenerateConfig, KvCache, Qwen35Decoder,
+        SamplingConfig, SplitMix64,
+    };
+    use ojas::prelude::*;
+
+    let budget = Budget::new(1 << 28);
+    let spec = ModelSpec::tiny();
+    let params = init_params(&spec, 7, &budget).unwrap();
+    let mut eval = Eval::new(CpuBackend::new(budget.clone()));
+    let weights = ojas::model::bind(&mut eval, &spec, &params).unwrap();
+    let model = CpuGpt::new(&spec, &weights).unwrap();
+    let mut cache = KvCache::for_model(&model, spec.max_seq, &budget).unwrap();
+    let prompt = [1u32, 2, 3, 4];
+    let cfg = GenerateConfig {
+        sampling: SamplingConfig::greedy(),
+        seed: 77,
+        max_new_tokens: 4,
+        stop_tokens: Vec::new(),
+    };
+    let tokens = model.generate(&prompt, &mut cache, &cfg).unwrap();
+    assert_eq!(tokens.len(), 4);
+
+    let mut rng = SplitMix64::new(7);
+    let logits = [0.1f32, 2.5, -0.3];
+    assert_eq!(argmax_token(&logits).unwrap(), 1);
+    assert_eq!(
+        sample_token(&logits, &SamplingConfig::greedy(), &mut rng).unwrap(),
+        1
+    );
+
+    let _: Option<DeviceDecoder<CpuBackend>> = None;
+    let _: Option<Qwen35Decoder<CpuBackend>> = None;
+}
+
+#[test]
+#[allow(deprecated)]
+fn deprecated_aliases_and_lappi_module_remain_backwards_compatible() {
+    let _: Option<ojas::NanolabTrainConfig> = None::<ojas::GptTrainConfig>;
+    let _: Option<ojas::LappiTrainConfig> = None::<ojas::StepLoopTrainConfig>;
+    let _: Option<ojas::NanolabLrSchedule> = None::<ojas::GptLrSchedule>;
+    let _: Option<ojas::LappiLrSchedule> = None::<ojas::StepLoopLrSchedule>;
+
+    let a: ojas::train::lappi::schedule::Decay = ojas::train::step_loop::schedule::Decay::Cosine;
+    assert_eq!(a, ojas::schedule::Decay::Cosine);
 }
 
 #[test]
@@ -147,9 +253,33 @@ fn all_per_crate_preludes_compile_and_work() {
 fn facade_submodules_are_accessible() {
     let _ = ojas::core::Budget::new(1 << 16);
     let _ = ojas::cpu::CpuBackend::new(ojas::core::Budget::new(1 << 16));
+    let _ = ojas::device::probe();
+    let _ = ojas::infer::SamplingConfig::greedy();
     let _ = ojas::model::ModelSpec::tiny();
     let _ = ojas::io::parse_json("123").unwrap();
     let _ = ojas::data::CounterRng::new(7);
+    let _ = ojas::schedule::CosineSchedule::new(1, 10).unwrap();
+    let _ = ojas::data::DataLoaderConfig::new(4);
     let _ = ojas::train::sha256::sha256(b"facade");
+    let _ = ojas::train::step_loop::schedule::Decay::Cosine;
     ojas::autograd::gradients_match(&[1.0], &[1.0], 1e-6, 1e-6).unwrap();
+}
+
+#[test]
+fn facade_prelude_dataloader_workflow() {
+    use ojas::prelude::*;
+
+    let budget = Budget::new(1 << 20);
+    let x = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[3, 2], &budget).unwrap();
+    let y = Tensor::from_u32(&[0, 1, 2], &[3], &budget).unwrap();
+    let ds = TensorDataset::from_pair(x, y).unwrap();
+    let mut loader = DataLoader::new(
+        &ds,
+        DataLoaderConfig::new(2).with_shuffle(true).with_seed(11),
+        budget,
+    )
+    .unwrap();
+    let (bx, by) = loader.next_batch().unwrap().unwrap();
+    assert_eq!(bx.shape(), &[2, 2]);
+    assert_eq!(by.shape(), &[2]);
 }

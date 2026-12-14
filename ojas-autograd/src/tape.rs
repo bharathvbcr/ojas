@@ -75,6 +75,13 @@ enum Rec {
     Leaf,
     /// A leaf that takes no gradient ([`Tape::frozen_leaf`]).
     Frozen,
+    /// Stop-gradient view of `src` ([`Tape::detach`]): shares `src`'s tensor
+    /// storage without copying, takes no gradient, and blocks backward flow
+    /// into `src`. Unlike [`Rec::Frozen`], it can be recomputed inside a
+    /// [`Tape::checkpoint`] body.
+    Detach {
+        src: usize,
+    },
     Embed {
         table: usize,
         ids: Tensor,
@@ -378,6 +385,58 @@ enum Rec {
         target: usize,
         delta: f32,
     },
+    BroadcastSub {
+        a: usize,
+        b: usize,
+    },
+    BroadcastDiv {
+        a: usize,
+        b: usize,
+    },
+    Abs {
+        x: usize,
+    },
+    Neg {
+        x: usize,
+    },
+    Clamp {
+        x: usize,
+        min: f32,
+        max: f32,
+    },
+    ReduceMax {
+        x: usize,
+        axis: usize,
+    },
+    ReduceMin {
+        x: usize,
+        axis: usize,
+    },
+    LogSoftmax {
+        x: usize,
+        out: usize,
+    },
+    Matmul {
+        a: usize,
+        b: usize,
+    },
+    BceLoss {
+        pred: usize,
+        target: usize,
+    },
+    BceWithLogits {
+        logits: usize,
+        target: usize,
+    },
+    KlDiv {
+        log_probs: usize,
+        targets: usize,
+    },
+    NllLoss {
+        log_probs: usize,
+        targets: Tensor,
+        ignore_index: Option<u32>,
+    },
     /// GroupNorm of `x` `[N, C, H, W]` into `groups` channel groups, with
     /// weight `w` and bias `b` `[C]`.
     GroupNorm {
@@ -487,6 +546,7 @@ impl Rec {
         match self {
             Rec::Leaf => Rec::Leaf,
             Rec::Frozen => Rec::Frozen,
+            Rec::Detach { src } => Rec::Detach { src: m(src) },
             Rec::Embed { table, ids } => Rec::Embed {
                 table: m(table),
                 ids,
@@ -804,6 +864,39 @@ impl Rec {
                 target: m(target),
                 delta,
             },
+            Rec::BroadcastSub { a, b } => Rec::BroadcastSub { a: m(a), b: m(b) },
+            Rec::BroadcastDiv { a, b } => Rec::BroadcastDiv { a: m(a), b: m(b) },
+            Rec::Abs { x } => Rec::Abs { x: m(x) },
+            Rec::Neg { x } => Rec::Neg { x: m(x) },
+            Rec::Clamp { x, min, max } => Rec::Clamp { x: m(x), min, max },
+            Rec::ReduceMax { x, axis } => Rec::ReduceMax { x: m(x), axis },
+            Rec::ReduceMin { x, axis } => Rec::ReduceMin { x: m(x), axis },
+            Rec::LogSoftmax { x, out } => Rec::LogSoftmax {
+                x: m(x),
+                out: m(out),
+            },
+            Rec::Matmul { a, b } => Rec::Matmul { a: m(a), b: m(b) },
+            Rec::BceLoss { pred, target } => Rec::BceLoss {
+                pred: m(pred),
+                target: m(target),
+            },
+            Rec::BceWithLogits { logits, target } => Rec::BceWithLogits {
+                logits: m(logits),
+                target: m(target),
+            },
+            Rec::KlDiv { log_probs, targets } => Rec::KlDiv {
+                log_probs: m(log_probs),
+                targets: m(targets),
+            },
+            Rec::NllLoss {
+                log_probs,
+                targets,
+                ignore_index,
+            } => Rec::NllLoss {
+                log_probs: m(log_probs),
+                targets,
+                ignore_index,
+            },
         }
     }
 
@@ -868,6 +961,15 @@ pub struct Tape<B: Backend = CpuBackend> {
     /// Set after a successful backward pass until [`Tape::clear_grads`] or
     /// [`Tape::clear`] is called.
     backward_ran: bool,
+    /// Execution mode flag (`true` = training, `false` = eval).
+    training: bool,
+    /// Whether forward ops record backward graph state (`true`) or run
+    /// eagerly as frozen nodes (`false`).
+    grad_enabled: bool,
+    /// Deferred side-effect commits (e.g. `BatchNorm2d` running statistics)
+    /// staged during forward passes and committed only when an optimizer step
+    /// succeeds.
+    staged_commits: Vec<Box<dyn FnOnce() + Send>>,
 }
 
 impl<B: Backend> Tape<B> {
@@ -886,11 +988,93 @@ impl<B: Backend> Tape<B> {
             floor: 0,
             dequants: 0,
             backward_ran: false,
+            training: true,
+            grad_enabled: true,
+            staged_commits: Vec::new(),
         }
     }
 
     pub fn backend(&self) -> &B {
         &self.backend
+    }
+
+    /// Whether this tape is currently in training mode (`true` by default).
+    pub fn is_training(&self) -> bool {
+        self.training
+    }
+
+    /// Whether this tape is currently recording gradient state (`true` by default).
+    pub fn is_grad_enabled(&self) -> bool {
+        self.grad_enabled
+    }
+
+    /// Run `f` with `training` set to `false`, restoring the previous mode on
+    /// exit or error.
+    pub fn with_eval_mode<R>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<R, OjasError>,
+    ) -> Result<R, OjasError> {
+        let prev = self.training;
+        self.training = false;
+        let res = f(self);
+        self.training = prev;
+        res
+    }
+
+    /// Run `f` with `training` set to `true`, restoring the previous mode on
+    /// exit or error.
+    pub fn with_train_mode<R>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<R, OjasError>,
+    ) -> Result<R, OjasError> {
+        let prev = self.training;
+        self.training = true;
+        let res = f(self);
+        self.training = prev;
+        res
+    }
+
+    /// Run `f` with gradient recording disabled (`grad_enabled = false`),
+    /// restoring the previous flag on exit or error.
+    ///
+    /// Ops executed inside `f` run their forward kernels on `self.backend` and
+    /// push frozen records without retaining backward records or saved
+    /// activation tensors. Existing [`Var`] handles recorded outside the scope
+    /// remain valid. Refused inside a [`Tape::checkpoint`] body.
+    pub fn with_no_grad<R>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<R, OjasError>,
+    ) -> Result<R, OjasError> {
+        if self.in_segment {
+            return Err(OjasError::Unsupported {
+                op: "Tape::with_no_grad",
+                detail: "cannot disable gradients inside a checkpointed segment".to_string(),
+            });
+        }
+        let prev = self.grad_enabled;
+        self.grad_enabled = false;
+        let res = f(self);
+        self.grad_enabled = prev;
+        res
+    }
+
+    /// Queue a deferred commit closure (such as a `BatchNorm2d` running-stats
+    /// update) to be applied only when [`Tape::commit_staged`] is called.
+    pub fn stage_commit(&mut self, commit: impl FnOnce() + Send + 'static) {
+        self.staged_commits.push(Box::new(commit));
+    }
+
+    /// Apply and drain all staged commits in recording order.
+    pub fn commit_staged(&mut self) {
+        for commit in self.staged_commits.drain(..) {
+            commit();
+        }
+    }
+
+    /// Discard all staged commits without running them, freeing any captured
+    /// tensors immediately.
+    pub fn discard_staged(&mut self) {
+        self.staged_commits.clear();
     }
 
     /// How many times this tape has dequantised a packed weight (one
@@ -949,9 +1133,16 @@ impl<B: Backend> Tape<B> {
     }
 
     /// Record a leaf. A host tensor on a device backend is uploaded first.
+    /// When gradient recording is disabled ([`Tape::with_no_grad`]), records a
+    /// frozen node instead.
     pub fn leaf(&mut self, value: Tensor) -> Result<Var, OjasError> {
         let value = self.place(value)?;
-        Ok(self.push(value, Rec::Leaf))
+        let op = if self.grad_enabled {
+            Rec::Leaf
+        } else {
+            Rec::Frozen
+        };
+        Ok(self.push(value, op))
     }
 
     /// Record a leaf that takes no gradient: a frozen parameter.
@@ -976,12 +1167,24 @@ impl<B: Backend> Tape<B> {
         Ok(self.push(value, Rec::Frozen))
     }
 
-    /// Whether node `index` is a frozen leaf or a reshape or permute view
-    /// of one: nothing recorded would ever read its gradient.
+    /// Return a new variable sharing `x`'s tensor storage with no gradient flow
+    /// back to `x`.
+    ///
+    /// The returned variable is treated as frozen (`Grad::Frozen`): backward
+    /// stops at this node and does not propagate into `x`. Unlike
+    /// [`Tape::frozen_leaf`], `detach` is permitted inside [`Tape::checkpoint`]
+    /// bodies because its value can be recomputed from `x` during replay.
+    pub fn detach(&mut self, x: Var) -> Result<Var, OjasError> {
+        let src = self.index(x, "Tape::detach")?;
+        self.record(Rec::Detach { src })
+    }
+
+    /// Whether node `index` is a frozen leaf, a detached node, or a reshape or
+    /// permute view of one: nothing recorded would ever read its gradient.
     fn is_frozen(&self, mut index: usize) -> bool {
         loop {
             match &self.ops[index] {
-                Rec::Frozen => return true,
+                Rec::Frozen | Rec::Detach { .. } => return true,
                 Rec::Reshape { src, .. } | Rec::Permute { src, .. } => index = *src,
                 _ => return false,
             }
@@ -1104,7 +1307,7 @@ impl<B: Backend> Tape<B> {
     /// segment being recorded, and no record from its own on names it, so the record that
     /// produced it does not read its own output in its backward) the backend is handed that value itself, so it can add into
     /// it in place; otherwise it gets a copy of the handle. `base` must be `F32` and shaped like
-    /// the product ([`ojas_core::linear_accumulate_dims`]).
+    /// the product ([`ojas_core::shapes::linear_accumulate_dims`]).
     pub fn linear_acc(&mut self, base: Var, x: Var, w: Var) -> Result<Var, OjasError> {
         const OP: &str = "Tape::linear_acc";
         let base = self.index(base, OP)?;
@@ -1509,7 +1712,8 @@ impl<B: Backend> Tape<B> {
             Rec::BatchNorm2d { updated, .. } => updated.take(),
             _ => None,
         };
-        Ok((self.push(value, rec), updated))
+        let stored = if self.grad_enabled { rec } else { Rec::Frozen };
+        Ok((self.push(value, stored), updated))
     }
 
     /// LayerNorm ([`ojas_core::BackendModule::layer_norm_forward`]) of `x` `[..., dim]` over
@@ -1704,6 +1908,100 @@ impl<B: Backend> Tape<B> {
         })
     }
 
+    /// Broadcasted `a - b` ([`ojas_core::BackendFloat::broadcast_sub_forward`]).
+    pub fn broadcast_sub(&mut self, a: Var, b: Var) -> Result<Var, OjasError> {
+        let a = self.index(a, "Tape::broadcast_sub")?;
+        let b = self.index(b, "Tape::broadcast_sub")?;
+        self.record(Rec::BroadcastSub { a, b })
+    }
+
+    /// Broadcasted `a / b` ([`ojas_core::BackendFloat::broadcast_div_forward`]).
+    pub fn broadcast_div(&mut self, a: Var, b: Var) -> Result<Var, OjasError> {
+        let a = self.index(a, "Tape::broadcast_div")?;
+        let b = self.index(b, "Tape::broadcast_div")?;
+        self.record(Rec::BroadcastDiv { a, b })
+    }
+
+    /// Elementwise `|x|` ([`ojas_core::BackendFloat::abs_forward`]).
+    pub fn abs(&mut self, x: Var) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::abs")?;
+        self.record(Rec::Abs { x })
+    }
+
+    /// Elementwise `-x` ([`ojas_core::BackendFloat::neg_forward`]).
+    pub fn neg(&mut self, x: Var) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::neg")?;
+        self.record(Rec::Neg { x })
+    }
+
+    /// Elementwise `clamp(x, min, max)` ([`ojas_core::BackendFloat::clamp_forward`]).
+    pub fn clamp(&mut self, x: Var, min: f32, max: f32) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::clamp")?;
+        self.record(Rec::Clamp { x, min, max })
+    }
+
+    /// Maximum of `x` over `axis`, removing it ([`ojas_core::BackendFloat::reduce_max`]).
+    pub fn reduce_max(&mut self, x: Var, axis: usize) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::reduce_max")?;
+        self.record(Rec::ReduceMax { x, axis })
+    }
+
+    /// Minimum of `x` over `axis`, removing it ([`ojas_core::BackendFloat::reduce_min`]).
+    pub fn reduce_min(&mut self, x: Var, axis: usize) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::reduce_min")?;
+        self.record(Rec::ReduceMin { x, axis })
+    }
+
+    /// Log-softmax over the last axis ([`ojas_core::BackendFloat::log_softmax_forward`]).
+    pub fn log_softmax(&mut self, x: Var) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::log_softmax")?;
+        self.record(Rec::LogSoftmax { x, out: 0 })
+    }
+
+    /// General and batched matrix multiplication `a @ b` ([`ojas_core::BackendModule::matmul_forward`]).
+    pub fn matmul(&mut self, a: Var, b: Var) -> Result<Var, OjasError> {
+        let a = self.index(a, "Tape::matmul")?;
+        let b = self.index(b, "Tape::matmul")?;
+        self.record(Rec::Matmul { a, b })
+    }
+
+    /// Scalar `[1]` binary cross-entropy loss ([`ojas_core::BackendModule::bce_loss_forward`]).
+    pub fn bce_loss(&mut self, pred: Var, target: Var) -> Result<Var, OjasError> {
+        let pred = self.index(pred, "Tape::bce_loss")?;
+        let target = self.index(target, "Tape::bce_loss")?;
+        self.record(Rec::BceLoss { pred, target })
+    }
+
+    /// Scalar `[1]` fused binary cross-entropy with logits ([`ojas_core::BackendModule::bce_with_logits_forward`]).
+    pub fn bce_with_logits(&mut self, logits: Var, target: Var) -> Result<Var, OjasError> {
+        let logits = self.index(logits, "Tape::bce_with_logits")?;
+        let target = self.index(target, "Tape::bce_with_logits")?;
+        self.record(Rec::BceWithLogits { logits, target })
+    }
+
+    /// Scalar `[1]` Kullback-Leibler divergence loss ([`ojas_core::BackendModule::kl_div_forward`]).
+    pub fn kl_div(&mut self, log_probs: Var, targets: Var) -> Result<Var, OjasError> {
+        let log_probs = self.index(log_probs, "Tape::kl_div")?;
+        let targets = self.index(targets, "Tape::kl_div")?;
+        self.record(Rec::KlDiv { log_probs, targets })
+    }
+
+    /// Scalar `[1]` negative log-likelihood loss ([`ojas_core::BackendModule::nll_loss_forward`]).
+    pub fn nll_loss(
+        &mut self,
+        log_probs: Var,
+        targets: Tensor,
+        ignore_index: Option<u32>,
+    ) -> Result<Var, OjasError> {
+        let log_probs = self.index(log_probs, "Tape::nll_loss")?;
+        let targets = self.place(targets)?;
+        self.record(Rec::NllLoss {
+            log_probs,
+            targets,
+            ignore_index,
+        })
+    }
+
     /// The masked mean over time ([`ojas_core::BackendFloat::seq_mean_forward`]): `x`
     /// `[B, T, D]` and `U32` `key_lens` `[B]`, giving `[B, D]`. The lengths
     /// are a constant, placed on the backend like [`Tape::rope`]'s tables,
@@ -1811,6 +2109,17 @@ impl<B: Backend> Tape<B> {
     pub fn softmax(&mut self, x: Var) -> Result<Var, OjasError> {
         let x = self.index(x, "Tape::softmax")?;
         self.record(Rec::Softmax { x, out: 0 })
+    }
+
+    /// Row-wise argmax of `x` (`[rows, cols]` -> `U32` `[rows]`) via
+    /// [`ojas_core::BackendInt::argmax_rows`].
+    ///
+    /// Argmax is non-differentiable, so the returned variable is recorded as
+    /// frozen ([`Grad::Frozen`]).
+    pub fn argmax(&mut self, x: Var) -> Result<Var, OjasError> {
+        let idx = self.index(x, "Tape::argmax")?;
+        let out = self.backend.argmax_rows(&self.values[idx])?;
+        Ok(self.push(out, Rec::Frozen))
     }
 
     pub fn mul(&mut self, a: Var, b: Var) -> Result<Var, OjasError> {
@@ -1963,6 +2272,9 @@ impl<B: Backend> Tape<B> {
                 detail: "a checkpoint inside a checkpointed segment".to_string(),
             });
         }
+        if !self.grad_enabled {
+            return body(self);
+        }
         let autocast = self.backend.autocast_mode()?;
         let start = self.values.len();
         self.in_segment = true;
@@ -2043,7 +2355,8 @@ impl<B: Backend> Tape<B> {
         if matches!(rec, Rec::LinearQ { .. }) {
             self.dequants += 1;
         }
-        Ok(self.push(value, rec))
+        let stored = if self.grad_enabled { rec } else { Rec::Frozen };
+        Ok(self.push(value, stored))
     }
 
     /// [`Tape::record`] for a [`Rec::LinearAcc`]: the forward
@@ -2051,7 +2364,7 @@ impl<B: Backend> Tape<B> {
     /// nothing will read that value again, so a backend can add into it in place, and a copy of
     /// the handle otherwise. Either way `base` is consumed once the record is pushed; it is also
     /// consumed when the backend returns an error after taking the value, whose contents are
-    /// then unspecified. A call [`ojas_core::linear_accumulate_dims`] refuses consumes nothing.
+    /// then unspecified. A call [`ojas_core::shapes::linear_accumulate_dims`] refuses consumes nothing.
     ///
     /// The value is taken only when `base` is at or above [`Tape::floor`] (a replay reads
     /// what is below again), is neither a leaf (a caller's tensor) nor a checkpoint output (its
@@ -2075,13 +2388,14 @@ impl<B: Backend> Tape<B> {
             && base != w
             && !matches!(
                 self.ops[base],
-                Rec::Leaf | Rec::Frozen | Rec::Checkpoint { .. }
+                Rec::Leaf | Rec::Frozen | Rec::Detach { .. } | Rec::Checkpoint { .. }
             )
             && !self.ops[base..].iter().any(|r| r.names(base));
         if !takeable {
             let (value, rec) = self.run_op(rec)?;
             self.consumed[base] = true;
-            return Ok(self.push(value, rec));
+            let stored = if self.grad_enabled { rec } else { Rec::Frozen };
+            return Ok(self.push(value, stored));
         }
         // `x`'s handle holds the slot while `base`'s value is out, and the
         // product's own handle replaces it before this returns: a consumed
@@ -2093,7 +2407,8 @@ impl<B: Backend> Tape<B> {
         match summed {
             Ok(sum) => {
                 self.values[base] = sum.clone();
-                Ok(self.push(sum, rec))
+                let stored = if self.grad_enabled { rec } else { Rec::Frozen };
+                Ok(self.push(sum, stored))
             }
             Err((left, err)) => {
                 self.values[base] = left;
@@ -2116,6 +2431,7 @@ impl<B: Backend> Tape<B> {
                     detail: "Tape: a leaf or checkpoint output has no forward to run".to_string(),
                 })
             }
+            Rec::Detach { src } => (v[src].clone(), rec),
             Rec::Embed { table, ids } => {
                 let y = be.embedding_forward(&v[table], &ids)?;
                 (y, Rec::Embed { table, ids })
@@ -2173,33 +2489,43 @@ impl<B: Backend> Tape<B> {
                     scale,
                     radius,
                 };
-                let (y, lse) = be.attention_forward_saving(&v[q], &v[k], &v[vi], opts)?;
-                let rec = Rec::Attn {
-                    q,
-                    k,
-                    v: vi,
-                    bias,
-                    key_lens,
-                    out: v.len(),
-                    lse: Some(lse),
-                    causal,
-                    window,
-                    scale,
-                    radius,
-                };
-                (y, rec)
+                if !self.grad_enabled {
+                    let y = be.attention_forward(&v[q], &v[k], &v[vi], opts)?;
+                    (y, Rec::Frozen)
+                } else {
+                    let (y, lse) = be.attention_forward_saving(&v[q], &v[k], &v[vi], opts)?;
+                    let rec = Rec::Attn {
+                        q,
+                        k,
+                        v: vi,
+                        bias,
+                        key_lens,
+                        out: v.len(),
+                        lse: Some(lse),
+                        causal,
+                        window,
+                        scale,
+                        radius,
+                    };
+                    (y, rec)
+                }
             }
             Rec::Gate { x, w, b, attn, .. } => {
-                let (y, scales) =
-                    be.per_head_sigmoid_gate_forward_saving(&v[x], &v[w], &v[b], &v[attn])?;
-                let rec = Rec::Gate {
-                    x,
-                    w,
-                    b,
-                    attn,
-                    scales,
-                };
-                (y, rec)
+                if !self.grad_enabled {
+                    let y = be.per_head_sigmoid_gate_forward(&v[x], &v[w], &v[b], &v[attn])?;
+                    (y, Rec::Frozen)
+                } else {
+                    let (y, scales) =
+                        be.per_head_sigmoid_gate_forward_saving(&v[x], &v[w], &v[b], &v[attn])?;
+                    let rec = Rec::Gate {
+                        x,
+                        w,
+                        b,
+                        attn,
+                        scales,
+                    };
+                    (y, rec)
+                }
             }
             Rec::Vres { v: vi, v0, lambda } => {
                 let y = be.value_residual_blend_forward(&v[vi], &v[v0], &v[lambda])?;
@@ -2389,6 +2715,40 @@ impl<B: Backend> Tape<B> {
                 target,
                 delta,
             } => (be.huber_loss_forward(&v[pred], &v[target], delta)?, rec),
+            Rec::BroadcastSub { a, b } => (be.broadcast_sub_forward(&v[a], &v[b])?, rec),
+            Rec::BroadcastDiv { a, b } => (be.broadcast_div_forward(&v[a], &v[b])?, rec),
+            Rec::Abs { x } => (be.abs_forward(&v[x])?, rec),
+            Rec::Neg { x } => (be.neg_forward(&v[x])?, rec),
+            Rec::Clamp { x, min, max } => (be.clamp_forward(&v[x], min, max)?, rec),
+            Rec::ReduceMax { x, axis } => (be.reduce_max(&v[x], axis)?, rec),
+            Rec::ReduceMin { x, axis } => (be.reduce_min(&v[x], axis)?, rec),
+            Rec::LogSoftmax { x, .. } => {
+                let y = be.log_softmax_forward(&v[x])?;
+                (y, Rec::LogSoftmax { x, out: v.len() })
+            }
+            Rec::Matmul { a, b } => (be.matmul_forward(&v[a], &v[b])?, rec),
+            Rec::BceLoss { pred, target } => (be.bce_loss_forward(&v[pred], &v[target])?, rec),
+            Rec::BceWithLogits { logits, target } => {
+                (be.bce_with_logits_forward(&v[logits], &v[target])?, rec)
+            }
+            Rec::KlDiv { log_probs, targets } => {
+                (be.kl_div_forward(&v[log_probs], &v[targets])?, rec)
+            }
+            Rec::NllLoss {
+                log_probs,
+                targets,
+                ignore_index,
+            } => {
+                let y = be.nll_loss_forward(&v[log_probs], &targets, ignore_index)?;
+                (
+                    y,
+                    Rec::NllLoss {
+                        log_probs,
+                        targets,
+                        ignore_index,
+                    },
+                )
+            }
             Rec::ReduceSum { x, axis, .. } => {
                 let y = be.reduce_sum(&v[x], axis)?;
                 let in_shape = v[x].shape().to_vec();
@@ -2471,9 +2831,13 @@ impl<B: Backend> Tape<B> {
         ignore: Option<u32>,
         chunk: CeChunk,
     ) -> Result<(Tensor, CeGradPair), OjasError> {
-        let want = CeGrads {
-            input: !self.is_frozen(x),
-            weight: !self.is_frozen(w),
+        let want = if self.grad_enabled {
+            CeGrads {
+                input: !self.is_frozen(x),
+                weight: !self.is_frozen(w),
+            }
+        } else {
+            CeGrads::NONE
         };
         self.fused_ce_asking(want, x, w, targets, ignore, chunk)
     }
@@ -2808,7 +3172,7 @@ impl<B: Backend> Tape<B> {
 
     fn backward_one(&mut self, op: Rec, grad: &Tensor, seed: Option<f32>) -> Result<(), OjasError> {
         match op {
-            Rec::Leaf | Rec::Frozen => Ok(()),
+            Rec::Leaf | Rec::Frozen | Rec::Detach { .. } => Ok(()),
             // `walk` replays segments itself and never passes one here.
             Rec::Checkpoint { .. } => Err(self.missing("a checkpoint output")),
             // The table is frozen: its gradient would be table-sized and
@@ -3250,6 +3614,91 @@ impl<B: Backend> Tape<B> {
                     self.acc(target, g_target)?;
                 }
                 self.acc(pred, scaled)
+            }
+            Rec::BroadcastSub { a, b } => {
+                let (av, bv) = (self.values[a].clone(), self.values[b].clone());
+                let (ga, gb) = self.backend.broadcast_sub_backward(&av, &bv, grad)?;
+                self.acc(a, ga)?;
+                self.acc(b, gb)
+            }
+            Rec::BroadcastDiv { a, b } => {
+                let (av, bv) = (self.values[a].clone(), self.values[b].clone());
+                let (ga, gb) = self.backend.broadcast_div_backward(&av, &bv, grad)?;
+                self.acc(a, ga)?;
+                self.acc(b, gb)
+            }
+            Rec::Abs { x } => {
+                let xv = self.values[x].clone();
+                let gx = self.backend.abs_backward(&xv, grad)?;
+                self.acc(x, gx)
+            }
+            Rec::Neg { x } => {
+                let gx = self.backend.neg_backward(grad)?;
+                self.acc(x, gx)
+            }
+            Rec::Clamp { x, min, max } => {
+                let xv = self.values[x].clone();
+                let gx = self.backend.clamp_backward(&xv, grad, min, max)?;
+                self.acc(x, gx)
+            }
+            Rec::ReduceMax { x, axis } => {
+                let xv = self.values[x].clone();
+                let gx = self.backend.reduce_max_backward(&xv, grad, axis)?;
+                self.acc(x, gx)
+            }
+            Rec::ReduceMin { x, axis } => {
+                let xv = self.values[x].clone();
+                let gx = self.backend.reduce_min_backward(&xv, grad, axis)?;
+                self.acc(x, gx)
+            }
+            Rec::LogSoftmax { x, out } => {
+                let yv = self.values[out].clone();
+                let gx = self.backend.log_softmax_backward(&yv, grad)?;
+                self.acc(x, gx)
+            }
+            Rec::Matmul { a, b } => {
+                let (av, bv) = (self.values[a].clone(), self.values[b].clone());
+                let (ga, gb) = self.backend.matmul_backward(&av, &bv, grad)?;
+                self.acc(a, ga)?;
+                self.acc(b, gb)
+            }
+            Rec::BceLoss { pred, target } => {
+                require_scalar(grad)?;
+                let raw = self
+                    .backend
+                    .bce_loss_backward(&self.values[pred], &self.values[target])?;
+                let scaled = self.scale_loss_grad(raw, grad, seed)?;
+                self.acc(pred, scaled)
+            }
+            Rec::BceWithLogits { logits, target } => {
+                require_scalar(grad)?;
+                let raw = self
+                    .backend
+                    .bce_with_logits_backward(&self.values[logits], &self.values[target])?;
+                let scaled = self.scale_loss_grad(raw, grad, seed)?;
+                self.acc(logits, scaled)
+            }
+            Rec::KlDiv { log_probs, targets } => {
+                require_scalar(grad)?;
+                let raw = self
+                    .backend
+                    .kl_div_backward(&self.values[log_probs], &self.values[targets])?;
+                let scaled = self.scale_loss_grad(raw, grad, seed)?;
+                self.acc(log_probs, scaled)
+            }
+            Rec::NllLoss {
+                log_probs,
+                targets,
+                ignore_index,
+            } => {
+                require_scalar(grad)?;
+                let raw = self.backend.nll_loss_backward(
+                    &self.values[log_probs],
+                    &targets,
+                    ignore_index,
+                )?;
+                let scaled = self.scale_loss_grad(raw, grad, seed)?;
+                self.acc(log_probs, scaled)
             }
             Rec::ReduceSum {
                 x,

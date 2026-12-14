@@ -7,8 +7,8 @@
 //! index 0 upward in `f32` without `mul_add`, and the bits do not depend on
 //! the thread count.
 
-use ojas_core::shapes::LinearDims;
-use ojas_core::{Budget, OjasError};
+use ojas_core::shapes::{LinearDims, MatmulDims};
+use ojas_core::{Budget, OjasError, Scratch};
 
 use crate::gemm::{fma, gemm_out, scratch, single_task, whole_call, Mat, TASK_MACS};
 use crate::pool::{scoped, Exec};
@@ -273,6 +273,199 @@ fn overflow(op: &'static str) -> OjasError {
         op,
         detail: "linear scratch length overflows".to_string(),
     }
+}
+
+/// Compute the batch slice indices `(a_idx, b_idx)` for output batch `bi`
+/// given broadcasted `dims`.
+#[inline]
+fn matmul_batch_indices(dims: &MatmulDims, mut bi: usize) -> (usize, usize) {
+    let mut ai = 0usize;
+    let mut b_i = 0usize;
+    for axis in (0..dims.batch_shape.len()).rev() {
+        let extent = dims.batch_shape[axis];
+        let coord = bi % extent;
+        bi /= extent;
+        ai += coord * dims.a_batch_strides[axis];
+        b_i += coord * dims.b_batch_strides[axis];
+    }
+    (ai, b_i)
+}
+
+/// General and batched matrix multiplication `a @ b` into `y` (zeroed, charged
+/// by caller). `dims` comes from [`ojas_core::shapes::matmul_forward_dims`].
+pub(crate) fn matmul_forward(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    a: &[f32],
+    b: &[f32],
+    dims: &MatmulDims,
+    y: &mut [f32],
+) -> Result<(), OjasError> {
+    let (m, k, n) = (dims.m, dims.k, dims.n);
+    let a_stride = product(op, &[m, k])?;
+    let b_stride = product(op, &[k, n])?;
+    let y_stride = product(op, &[m, n])?;
+    if a.len() != product(op, &[dims.a_batches, a_stride])?
+        || b.len() != product(op, &[dims.b_batches, b_stride])?
+        || y.len() != product(op, &[dims.batch, y_stride])?
+    {
+        return Err(shape(op, "matmul data length does not match shape"));
+    }
+    let _scratch = room_for(op, budget, scratch(op, exec, m, k, n)?)?;
+    for bi in 0..dims.batch {
+        let (ai, b_i) = matmul_batch_indices(dims, bi);
+        let a_slice = &a[ai * a_stride..(ai + 1) * a_stride];
+        let b_slice = &b[b_i * b_stride..(b_i + 1) * b_stride];
+        let y_slice = &mut y[bi * y_stride..(bi + 1) * y_stride];
+        let am = Mat::row_major(a_slice, m, k);
+        let bm = Mat::row_major(b_slice, k, n);
+        gemm_out(op, exec, &am, &bm, y_slice)?;
+    }
+    Ok(())
+}
+
+/// Gradients `(grad_a, grad_b)` of batched `a @ b` into zeroed buffers charged
+/// by caller. `dims` comes from [`ojas_core::shapes::matmul_backward_dims`].
+/// When a batch axis is broadcast, slice gradients are accumulated in ascending
+/// batch order in `f64` and rounded once to `f32`, keeping `Numerics::Exact`
+/// bit-identical across thread counts.
+pub(crate) fn matmul_backward(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    [a, b, grad_y]: [&[f32]; 3],
+    dims: &MatmulDims,
+    [grad_a, grad_b]: [&mut [f32]; 2],
+) -> Result<(), OjasError> {
+    let (m, k, n) = (dims.m, dims.k, dims.n);
+    let a_stride = product(op, &[m, k])?;
+    let b_stride = product(op, &[k, n])?;
+    let y_stride = product(op, &[m, n])?;
+    if a.len() != product(op, &[dims.a_batches, a_stride])?
+        || b.len() != product(op, &[dims.b_batches, b_stride])?
+        || grad_y.len() != product(op, &[dims.batch, y_stride])?
+        || grad_a.len() != a.len()
+        || grad_b.len() != b.len()
+    {
+        return Err(shape(
+            op,
+            "matmul backward data length does not match shape",
+        ));
+    }
+    let sa = scratch(op, exec, m, n, k)?;
+    let sb = scratch(op, exec, k, m, n)?;
+    let _work = room_for(op, budget, sa.max(sb))?;
+
+    let a_broadcast = dims.a_batches != dims.batch;
+    let b_broadcast = dims.b_batches != dims.batch;
+
+    if !a_broadcast && !b_broadcast {
+        for bi in 0..dims.batch {
+            let (ai, b_i) = matmul_batch_indices(dims, bi);
+            let am = Mat::row_major(&a[ai * a_stride..(ai + 1) * a_stride], m, k);
+            let bm = Mat::row_major(&b[b_i * b_stride..(b_i + 1) * b_stride], k, n);
+            let gm = Mat::row_major(&grad_y[bi * y_stride..(bi + 1) * y_stride], m, n);
+            gemm_out(
+                op,
+                exec,
+                &gm,
+                &bm.t(),
+                &mut grad_a[ai * a_stride..(ai + 1) * a_stride],
+            )?;
+            gemm_out(
+                op,
+                exec,
+                &am.t(),
+                &gm,
+                &mut grad_b[b_i * b_stride..(b_i + 1) * b_stride],
+            )?;
+        }
+        return Ok(());
+    }
+
+    // At least one operand was broadcast along batch dims. Accumulate its
+    // slice gradients in f64 in ascending batch order.
+    let mut tmp_a = if a_broadcast {
+        Some(Scratch::<f32>::try_alloc(a_stride, budget)?)
+    } else {
+        None
+    };
+    let mut tmp_b = if b_broadcast {
+        Some(Scratch::<f32>::try_alloc(b_stride, budget)?)
+    } else {
+        None
+    };
+    let _acc_guard = room_for(
+        op,
+        budget,
+        (if a_broadcast { grad_a.len() * 2 } else { 0 }).saturating_add(if b_broadcast {
+            grad_b.len() * 2
+        } else {
+            0
+        }),
+    )?;
+    let mut acc_a = if a_broadcast {
+        vec![0.0f64; grad_a.len()]
+    } else {
+        Vec::new()
+    };
+    let mut acc_b = if b_broadcast {
+        vec![0.0f64; grad_b.len()]
+    } else {
+        Vec::new()
+    };
+
+    for bi in 0..dims.batch {
+        let (ai, b_i) = matmul_batch_indices(dims, bi);
+        let am = Mat::row_major(&a[ai * a_stride..(ai + 1) * a_stride], m, k);
+        let bm = Mat::row_major(&b[b_i * b_stride..(b_i + 1) * b_stride], k, n);
+        let gm = Mat::row_major(&grad_y[bi * y_stride..(bi + 1) * y_stride], m, n);
+
+        if let Some(buf) = tmp_a.as_mut() {
+            gemm_out(op, exec, &gm, &bm.t(), buf.as_mut_slice())?;
+            let dst = &mut acc_a[ai * a_stride..(ai + 1) * a_stride];
+            for (d, &v) in dst.iter_mut().zip(buf.as_slice()) {
+                *d += f64::from(v);
+            }
+        } else {
+            gemm_out(
+                op,
+                exec,
+                &gm,
+                &bm.t(),
+                &mut grad_a[ai * a_stride..(ai + 1) * a_stride],
+            )?;
+        }
+
+        if let Some(buf) = tmp_b.as_mut() {
+            gemm_out(op, exec, &am.t(), &gm, buf.as_mut_slice())?;
+            let dst = &mut acc_b[b_i * b_stride..(b_i + 1) * b_stride];
+            for (d, &v) in dst.iter_mut().zip(buf.as_slice()) {
+                *d += f64::from(v);
+            }
+        } else {
+            gemm_out(
+                op,
+                exec,
+                &am.t(),
+                &gm,
+                &mut grad_b[b_i * b_stride..(b_i + 1) * b_stride],
+            )?;
+        }
+    }
+
+    if a_broadcast {
+        for (d, &v) in grad_a.iter_mut().zip(&acc_a) {
+            *d = v as f32;
+        }
+    }
+    if b_broadcast {
+        for (d, &v) in grad_b.iter_mut().zip(&acc_b) {
+            *d = v as f32;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -99,6 +99,10 @@ fn attn_words(
     ])
 }
 
+fn attn_is_masked(d: &AttentionDims, has_key_lens: bool) -> bool {
+    d.causal || d.window.is_some() || d.radius.is_some() || has_key_lens
+}
+
 impl WgpuBackend {
     #[allow(clippy::too_many_arguments)]
     fn general_attention_fwd(
@@ -140,6 +144,14 @@ impl WgpuBackend {
             Some(lv) => Some(bind(op, &mut job, lv)?),
             None => None,
         };
+        if attn_is_masked(&d, kl_v.is_some()) {
+            self.check_finite_f32(op, &mut job, &qv, &qb)?;
+            self.check_finite_f32(op, &mut job, &kv, &kb)?;
+            self.check_finite_f32(op, &mut job, &vv, &vb)?;
+            if let (Some(bv), Some(bb)) = (&bias_v, &bb) {
+                self.check_finite_f32(op, &mut job, bv, bb)?;
+            }
+        }
         let b_ref: &dyn crate::context::Binding = match &bb {
             Some(b) => b,
             None => &dummy_r,
@@ -254,6 +266,17 @@ impl WgpuBackend {
             Some(lv) => Some(bind(op, &mut job, lv)?),
             None => None,
         };
+        if attn_is_masked(&d, kl_v.is_some()) {
+            self.check_finite_f32(op, &mut job, &qv, &qb)?;
+            self.check_finite_f32(op, &mut job, &kv, &kb)?;
+            self.check_finite_f32(op, &mut job, &vv, &vb)?;
+            self.check_finite_f32(op, &mut job, &ov, &ob)?;
+            self.check_finite_f32(op, &mut job, &lsev, &lseb)?;
+            self.check_finite_f32(op, &mut job, &dov, &dob)?;
+            if let (Some(bv), Some(bb)) = (&bias_v, &bb) {
+                self.check_finite_f32(op, &mut job, bv, bb)?;
+            }
+        }
         let b_ref: &dyn crate::context::Binding = match &bb {
             Some(b) => b,
             None => &dummy_r,

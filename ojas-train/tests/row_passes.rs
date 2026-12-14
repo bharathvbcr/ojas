@@ -18,8 +18,8 @@ use ojas_train::lappi::step::{
     BankMode, HiddenGrad, ParamSpec, SequenceJob, StepError, StepProvider,
 };
 use ojas_train::lappi::trainer::{
-    BatchCounts, Hooks, HostParams, LappiTrainConfig, MicroBatchPlan, MicroLoss, Objective,
-    SequenceWork, TrainError, TrainResult, train,
+    train, BatchCounts, Hooks, HostParams, LappiTrainConfig, MicroBatchPlan, MicroLoss, Objective,
+    SequenceWork, TrainError, TrainResult,
 };
 
 const STEPS: u64 = 3;

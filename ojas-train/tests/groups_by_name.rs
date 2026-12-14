@@ -11,9 +11,9 @@
 
 use ojas_train::lappi::mock::ToyProvider;
 use ojas_train::lappi::recipe::{
-    self, BETA1, EPS, EntryHyper, LowerLayers, OptimizerRecipe, WEIGHT_DECAY,
+    self, EntryHyper, LowerLayers, OptimizerRecipe, BETA1, EPS, WEIGHT_DECAY,
 };
-use ojas_train::lappi::step::{AdamWConfig, ParamSpec, StepProvider, check_per_entry};
+use ojas_train::lappi::step::{check_per_entry, AdamWConfig, ParamSpec, StepProvider};
 
 const LR: f64 = 1e-2;
 const BETA2: f64 = 0.999;

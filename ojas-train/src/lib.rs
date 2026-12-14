@@ -43,8 +43,8 @@ pub mod prelude {
         BankMode, ParamSpec, SequenceJob, StepError, StepProvider, StorageDtype,
     };
     pub use crate::lappi::trainer::{
-        CheckpointPolicy, EtaRule, Hooks, LappiTrainConfig, Objective, Progress, ResumeState,
-        StepRecord, Termination, TrainError, TrainResult, train,
+        train, CheckpointPolicy, EtaRule, Hooks, LappiTrainConfig, Objective, Progress,
+        ResumeState, StepRecord, Termination, TrainError, TrainResult,
     };
     pub use crate::sha256;
     pub use ojas_core::AdamWConfig;

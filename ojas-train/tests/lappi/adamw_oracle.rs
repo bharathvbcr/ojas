@@ -10,7 +10,7 @@
 mod common;
 
 use ojas_io::json::JsonValue;
-use ojas_train::lappi::adamw::{Moments, adamw_update};
+use ojas_train::lappi::adamw::{adamw_update, Moments};
 use ojas_train::lappi::recipe;
 use ojas_train::lappi::step::AdamWConfig;
 

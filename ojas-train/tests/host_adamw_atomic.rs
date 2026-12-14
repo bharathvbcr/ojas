@@ -10,13 +10,13 @@
 //!   step count and the optimizer step stay where the last good step left them.
 
 use ojas_train::lappi::mock::ToyProvider;
-use ojas_train::lappi::recipe::{BETA1, EPS, OptimizerRecipe, WEIGHT_DECAY};
+use ojas_train::lappi::recipe::{OptimizerRecipe, BETA1, EPS, WEIGHT_DECAY};
 use ojas_train::lappi::run_control::{ConsumedPrefix, MonotonicClock, WallClockCap};
 use ojas_train::lappi::schedule::LrSchedule;
 use ojas_train::lappi::step::{AdamWConfig, ParamSpec, StepError, StepProvider};
 use ojas_train::lappi::trainer::{
-    BatchCounts, ConsumedBatch, Hooks, HostParams, LappiTrainConfig, MicroBatchPlan, MicroLoss,
-    Objective, SequenceWork, TrainError, train,
+    train, BatchCounts, ConsumedBatch, Hooks, HostParams, LappiTrainConfig, MicroBatchPlan,
+    MicroLoss, Objective, SequenceWork, TrainError,
 };
 
 const VOCAB: usize = 8;

@@ -287,7 +287,7 @@ pub(crate) fn placement(f: &Fields<'_>) -> Result<Placement, String> {
             if crate::external::has_external_provider(DEVICE_CUDA) {
                 DeviceKind::External(DEVICE_CUDA)
             } else {
-                return Err(CUDA_REFUSED.to_string());
+                return Err(crate::cuda_refused());
             }
         }
         DEVICE_CPU_AUTO => {
@@ -315,7 +315,16 @@ pub(crate) fn placement(f: &Fields<'_>) -> Result<Placement, String> {
         Some(other) => return Err(format!("load: unknown numerics {other}")),
     };
     if numerics.is_some() && !matches!(device, DeviceKind::Cpu { .. }) {
-        return Err("load: numerics is fixed by the Metal and wgpu backends".to_string());
+        let refusal_device = match device {
+            DeviceKind::Metal => Some(crate::RefusalDevice::Metal),
+            DeviceKind::Wgpu => Some(crate::RefusalDevice::Wgpu),
+            DeviceKind::External(DEVICE_CUDA) => Some(crate::RefusalDevice::Cuda),
+            _ => None,
+        };
+        return Err(crate::refusal(
+            crate::Refusal::unsupported(refusal_device, crate::RefusalReason::UnsupportedNumerics),
+            "load: numerics is fixed by the Metal and wgpu backends",
+        ));
     }
     Ok(Placement {
         device,
@@ -353,7 +362,7 @@ pub(crate) fn preflight(op: &str, placement: &Placement, spec: &ModelSpec) -> Re
             BackendId::Metal,
             head_dim,
         )
-        .map_err(|e| crate::ojas_error(op, &e))?;
+        .map_err(|e| crate::ojas_error_on(op, &e, Some(crate::RefusalDevice::Metal)))?;
     }
     let bytes = ojas_model::param_bytes(spec).map_err(|e| crate::ojas_error(op, &e))?;
     if bytes > placement.budget_bytes {

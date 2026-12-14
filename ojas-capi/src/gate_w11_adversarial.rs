@@ -26,8 +26,15 @@ use crate::gate::{CancelSlot, Gated};
 mod reach;
 use reach::{call, op_names, Reach};
 
-/// The ops 040e1ed's `Gated` never polled (`enter(op, false)`).
-const OLD_NEVER_POLLED: [&str; 4] = ["download", "adamw_step", "muon_ns5_step", "sync"];
+/// The ops `Gated` never polls (`enter(op, false)`): the trainer's optimizer
+/// ops and finish (`sync`, `lend_host`, `download`).
+const OLD_NEVER_POLLED: [&str; 5] = [
+    "download",
+    "lend_host",
+    "adamw_step",
+    "muon_ns5_step",
+    "sync",
+];
 
 const CANCEL: &str = "cancelled: Explicit";
 
@@ -85,10 +92,10 @@ fn the_call_table_covers_every_op() {
     // CNN ops (avg_pool2d_forward, avg_pool2d_backward, batch_norm_forward,
     // batch_norm_backward): compute ops named nowhere in this file, polled
     // the same way, so `refused` rises by four. 114 since `lend_host`
-    // (`ojas_core::lend`): polled on purpose, not a commit op. It reads
-    // results (a gradient scan, a loss, a logits row) and never finishes the
-    // trainer, which still ends with `sync` and `download`; so `refused`
-    // rises by one. 115 since `upload_from` (`ojas_core::upload_from`):
+    // (`ojas_core::lend`): in `NEVER_POLL` alongside `download`, since
+    // `Trainer::step` now finishes with `sync` and `ojas_core::lend`
+    // (`read_loss`), falling back to `download` on copying backends. 115 since
+    // `upload_from` (`ojas_core::upload_from`):
     // polled, as `upload` is. It makes a tensor and never finishes the
     // trainer, so `refused` rises by one. 116 since `linear_accumulate`: a
     // compute op named nowhere in this file, so it is polled and `refused`
@@ -100,10 +107,15 @@ fn the_call_table_covers_every_op() {
     // `sqrt`, `exp`, `log`, `dropout`, `mse_loss`, `l1_loss`,
     // `huber_loss`, forward and backward; #55 and #67 both add these twenty,
     // one set of trait methods): compute ops named nowhere in this file, so
-    // they are polled and `refused` rises by 25 in all.
+    // they are polled and `refused` rises by 25 in all. 167 since the 26
+    // native math, reduction, matmul, and loss ops (`broadcast_sub`,
+    // `broadcast_div`, `abs`, `neg`, `clamp`, `reduce_max`, `reduce_min`,
+    // `log_softmax`, `matmul`, `bce_loss`, `bce_with_logits`, `kl_div`,
+    // `nll_loss`, forward and backward): compute ops named nowhere in this
+    // file, so they are polled and `refused` rises by 26.
     assert_eq!(
         ops.len(),
-        141,
+        167,
         "op count changed: pin the new op's admission"
     );
 }
@@ -205,12 +217,15 @@ fn a_tripped_gate_refuses_polling_ops_without_repolling_and_keeps_commit_ops_ope
     // left this at 95. 98 since dequant_affine_bf16 (102 ops less the same four):
     // it is generated through `Gated::admit` and is not in NEVER_POLL.
     // 105 since the seven vision ops (109 ops less the same four); 109 since
-    // the four CNN ops (113 ops less the same four); 110 since `lend_host`
-    // (114 ops less the same four), polled and not in NEVER_POLL; 111 since
-    // `upload_from` (115 ops less the same four), polled as `upload` is;
-    // 112 since `linear_accumulate` (116 ops less the same four); 137 since
-    // the 25 ops above (141 ops less the same four), none in NEVER_POLL.
-    assert_eq!(refused, 137);
+    // the four CNN ops (113 ops less the same four); `lend_host` (114 ops) is
+    // in `NEVER_POLL` alongside `download` because `Trainer::read_loss` now
+    // finishes `Trainer::step` via `ojas_core::lend` after `sync` (109 refused);
+    // 110 since `upload_from` (115 ops less the five in `NEVER_POLL`), polled as
+    // `upload` is; 111 since `linear_accumulate` (116 ops less five); 136 since
+    // the 25 ops above (141 ops less the five in `NEVER_POLL`); 162 since the
+    // 26 ops above (167 ops less the five in `NEVER_POLL`), none in
+    // `NEVER_POLL`.
+    assert_eq!(refused, 162);
     assert_eq!(
         polls.load(Ordering::SeqCst),
         1,
