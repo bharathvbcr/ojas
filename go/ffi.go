@@ -1,6 +1,8 @@
 package ojas
 
 /*
+#cgo noescape ojas_abi_version
+#cgo nocallback ojas_abi_version
 #cgo noescape ojas_engine_init
 #cgo nocallback ojas_engine_init
 #cgo noescape ojas_engine_reset
@@ -13,6 +15,7 @@ package ojas
 #cgo nocallback ojas_set_heap_ceiling
 #include <stddef.h>
 #include <stdint.h>
+uint32_t ojas_abi_version(void);
 int ojas_engine_init(void);
 void ojas_engine_reset(void);
 int ojas_set_model_root(const unsigned char *ptr, size_t len);
@@ -36,6 +39,17 @@ import (
 
 	"github.com/bharathvbcr/gusset"
 )
+
+// ojasABIVersion is the ojas-capi C-ABI version this Go client expects
+// (ojas-capi/src/lib.rs OJAS_ABI_VERSION). Verified against ojas_abi_version()
+// during engine initialization before any opcode is dispatched.
+const ojasABIVersion uint32 = 1
+
+// abiVersionFn queries the linked static library's C-ABI version. Replaced in
+// tests to simulate linking a mismatched libgusset.a archive.
+var abiVersionFn = func() uint32 {
+	return uint32(C.ojas_abi_version())
+}
 
 // Opcodes of ojas-capi (ojas-capi/src/engine.rs). Opcode 15 sets the
 // process memory ceiling (SetMemoryCeiling); 16 reads the host profile
@@ -411,7 +425,21 @@ func refreshMemoryGovernor() {
 	AdviseMemoryLimit(total)
 }
 
+func checkABIVersion() error {
+	got := abiVersionFn()
+	if got != ojasABIVersion {
+		return fmt.Errorf(
+			"ojas: C-ABI version mismatch: libgusset.a reports ABI %d, Go client expects %d; rebuild libgusset.a or update github.com/bharathvbcr/ojas/go",
+			got, ojasABIVersion,
+		)
+	}
+	return nil
+}
+
 func engineInit() error {
+	if err := checkABIVersion(); err != nil {
+		return err
+	}
 	if C.ojas_engine_init() == 0 {
 		return nil
 	}

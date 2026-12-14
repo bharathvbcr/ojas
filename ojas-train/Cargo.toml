@@ -1,6 +1,6 @@
 [package]
 name = "ojas-train"
-version = "0.1.0"
+version.workspace = true
 # 2024, not the workspace's 2021: phase A moves Lappi's qd-train modules in
 # with their history, and Lappi builds them as edition 2024
 # (Lappi HANDOFF/ojas-train-move-2026-10-14.md step 2).

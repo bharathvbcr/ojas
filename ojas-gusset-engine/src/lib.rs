@@ -90,6 +90,17 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Ceiling<A> {
     }
 }
 
+/// Returns the C-ABI version this library implements
+/// ([`ojas_capi::OJAS_ABI_VERSION`]).
+///
+/// Pure, panic-free, allocation-free, and safe to call before
+/// [`ojas_engine_init`]. Embedders compare the returned value against their
+/// compiled ABI constant before dispatching any opcode.
+#[no_mangle]
+pub extern "C" fn ojas_abi_version() -> u32 {
+    ojas_capi::OJAS_ABI_VERSION
+}
+
 /// Sets the Rust heap ceiling and returns the previous one.
 /// [`NO_HEAP_CEILING`] (`u64::MAX`) removes it.
 ///
@@ -383,6 +394,12 @@ mod tests {
                 true
             }
         }
+    }
+
+    #[test]
+    fn abi_version_matches_capi_constant_before_init() {
+        assert_eq!(ojas_abi_version(), ojas_capi::OJAS_ABI_VERSION);
+        assert!(ojas_abi_version() >= 1);
     }
 
     /// `ojas_engine_init` may be called again, and from many threads at once.

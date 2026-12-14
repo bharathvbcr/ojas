@@ -27,6 +27,7 @@ members = [
 ]
 
 [workspace.package]
+version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 # MSRV is 1.100 (owner override, 2026-11-12). It was 1.97, gusset's floor; gusset
