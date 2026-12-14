@@ -1275,6 +1275,17 @@ pub(crate) enum Cmd {
         geom: GroupNormGeom,
         eps: f32,
     },
+    /// `group_norm_backward` in multi-pass reduction (`ojas_gn_sum`,
+    /// `ojas_gn_sq`, `ojas_gn_bwd_stats`, `ojas_gn_bwd_dx`, `ojas_gn_bwd_param`).
+    GroupNormBwd {
+        x: Arg,
+        w: Arg,
+        b: Arg,
+        gy: Arg,
+        geom: GroupNormGeom,
+        batch: u32,
+        eps: f32,
+    },
     /// `concat` of `xs` along an axis: one `ojas_concat_part` per input into
     /// the output, whose rows are `axis_lens.sum() * inner` long. Every
     /// input is `outer` rows of `axis_lens[i] * inner`.

@@ -596,7 +596,7 @@ impl<B: Backend> Trainer<B> {
         cursor: DataCursor,
         run: String,
     ) -> Result<Self, OjasError> {
-        let rope = Rope::new(&spec, cfg.seq_len, backend.budget())?.upload(&backend)?;
+        let rope = Rope::new_on(&spec, cfg.seq_len, &backend)?;
         let optimizer_scratch = optimizer_scratch(&backend, slots.iter().map(|s| &s.info))?;
         Ok(Self {
             spec,
@@ -1161,21 +1161,54 @@ impl<B: Backend> Trainer<B> {
         self.record_peak(rows, k, peak);
     }
 
-    /// Step 6, after the sync: read the loss sum back once.
+    /// Step 6, after the sync: read the loss sum back once via [`ojas_core::lend`].
     fn read_loss(&self, loss_sum: &Tensor) -> Result<f32, OjasError> {
         let backend = self.tape.backend();
-        let host = backend.download(loss_sum)?;
-        let values = host.to_f32_vec()?;
-        match values.as_slice() {
-            [loss] if loss.is_finite() => Ok(*loss),
-            [_] => Err(OjasError::NonFinite {
+        let (ReadScalarLoss(loss), _) =
+            ojas_core::lend(backend, &[loss_sum], ReadScalarLoss(None))?;
+        loss.ok_or_else(|| OjasError::Shape {
+            op: "Trainer::step",
+            detail: "loss has 0 elements".to_string(),
+        })
+    }
+}
+
+/// [`Trainer::read_loss`]'s fold: reads a single finite scalar loss in place.
+struct ReadScalarLoss(Option<f32>);
+
+impl ojas_core::HostFold for ReadScalarLoss {
+    fn fold(&mut self, _: usize, window: ojas_core::HostSlice<'_>) -> Result<(), OjasError> {
+        let scalar = match window {
+            ojas_core::HostSlice::F32(&[v]) => v,
+            ojas_core::HostSlice::Bf16(&[b]) => ojas_core::bf16_to_f32(b),
+            ojas_core::HostSlice::F16(&[b]) => ojas_io::f16_to_f32(b),
+            ojas_core::HostSlice::F32(other) => {
+                return Err(OjasError::Shape {
+                    op: "Trainer::step",
+                    detail: format!("loss has {} elements", other.len()),
+                });
+            }
+            ojas_core::HostSlice::Bf16(other) | ojas_core::HostSlice::F16(other) => {
+                return Err(OjasError::Shape {
+                    op: "Trainer::step",
+                    detail: format!("loss has {} elements", other.len()),
+                });
+            }
+            other => {
+                return Err(OjasError::Dtype {
+                    op: "Trainer::step",
+                    expected: DType::F32,
+                    got: other.dtype(),
+                });
+            }
+        };
+        if !scalar.is_finite() {
+            return Err(OjasError::NonFinite {
                 op: "Trainer::step",
-            }),
-            other => Err(OjasError::Shape {
-                op: "Trainer::step",
-                detail: format!("loss has {} elements", other.len()),
-            }),
+            });
         }
+        self.0 = Some(scalar);
+        Ok(())
     }
 }
 
@@ -1269,7 +1302,8 @@ enum StepConfig {
 
 /// A new allocation on `backend` holding `host`'s values, owned by the
 /// caller alone. A host tensor is required: on the CPU, `ojas_core::BackendCore::upload`
-/// of a host tensor shares it, so the values are copied instead.
+/// of a host tensor shares it, whereas [`ojas_core::upload_from`] always allocates
+/// fresh storage on both CPU and Metal.
 fn fresh<B: Backend + ?Sized>(backend: &B, host: &Tensor) -> Result<Tensor, OjasError> {
     if host.device().is_some() {
         return Err(OjasError::Placement {
@@ -1278,13 +1312,10 @@ fn fresh<B: Backend + ?Sized>(backend: &B, host: &Tensor) -> Result<Tensor, Ojas
             found: host.device(),
         });
     }
-    if backend.id() == BackendId::Cpu {
-        // Straight from the host window into the charged copy: one
-        // allocation, and that one fallible.
-        Tensor::from_f32(host.f32_slice()?, host.shape(), backend.budget())
-    } else {
-        backend.upload(host)
+    if backend.id() == BackendId::Cpu && !host.is_contiguous()? {
+        return Tensor::from_f32(host.f32_slice()?, host.shape(), backend.budget());
     }
+    crate::upload_host_tensor(backend, host)
 }
 
 #[cfg(test)]

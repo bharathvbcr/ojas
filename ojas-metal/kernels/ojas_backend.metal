@@ -4803,4 +4803,199 @@ kernel void ojas_loss_bwd(
     gp[i] = g;
 }
 
+// ------------------------------------------------ group norm backward ---
+//
+// Multi-pass GroupNorm backward matching `ojas_gn_sum`, `ojas_gn_sq`, and
+// `ojas_gn_apply`:
+//   1. `ojas_gn_sum` + `ojas_gn_sq` produce `part_sum`, `part_dev`, `part_sq`
+//   2. `ojas_gn_bwd_stats` accumulates per-chunk `sum(g * w)` and `sum(g * w * xhat)`
+//   3. `ojas_gn_bwd_dx` writes `dx = rstd * (g * w - mean_gw - xhat * mean_gwx)`
+//   4. `ojas_gn_bwd_param` accumulates `dw[c]` and `db[c]` per channel over batch & spatial
+
+kernel void ojas_gn_bwd_stats(
+    device const float *x [[buffer(0)]],
+    device const float *weight [[buffer(1)]],
+    device const float *gy [[buffer(2)]],
+    device const float *part_sum [[buffer(3)]],
+    device const float *part_dev [[buffer(4)]],
+    device const float *part_sq [[buffer(5)]],
+    device float *part_gw [[buffer(6)]],
+    device float *part_gwx [[buffer(7)]],
+    device atomic_uint *st [[buffer(8)]],
+    constant uint &width [[buffer(9)]],
+    constant uint &chunks [[buffer(10)]],
+    constant uint &chunk_len [[buffer(11)]],
+    constant uint &spatial [[buffer(12)]],
+    constant uint &per_group [[buffer(13)]],
+    constant uint &groups [[buffer(14)]],
+    constant float &eps [[buffer(15)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float sh_gw[GN_THREADS / 32u];
+    threadgroup float sh_gwx[GN_THREADS / 32u];
+    threadgroup float stats[3];
+    if (tid == 0u) {
+        const float n = (float)width;
+        const float mean0 = precise::divide(ojas_gn_total(part_sum, tg.y, chunks, 0u), n);
+        const float sum_d = ojas_gn_total(part_dev, tg.y, chunks, 0u);
+        const float sum_sq = ojas_gn_total(part_sq, tg.y, chunks, 0u);
+        const float resid = precise::divide(sum_d, n);
+        const float var_raw = precise::divide(sum_sq - resid * sum_d, n);
+        const float var = max(var_raw, 0.0f);
+        stats[0] = mean0;
+        stats[1] = precise::divide(1.0f, precise::sqrt(var + eps));
+        stats[2] = resid;
+        if (!isfinite(mean0 + resid) || !isfinite(var_raw)) ojas_flag(st, ST_OUT);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float mean0 = stats[0];
+    const float rstd = stats[1];
+    const float resid = stats[2];
+    const ulong base = (ulong)tg.y * width;
+    const uint first = (tg.y % groups) * per_group;
+    const uint lo = min(width, tg.x * chunk_len);
+    const uint hi = (uint)min((ulong)width, (ulong)lo + chunk_len);
+    float acc_gw = 0.0f;
+    float acc_gwx = 0.0f;
+    for (ulong i = (ulong)lo + tid; i < hi; i += GN_THREADS) {
+        const uint ch = first + (uint)(i / spatial);
+        const float xhat = ((x[base + i] - mean0) - resid) * rstd;
+        const float gw = gy[base + i] * weight[ch];
+        acc_gw += gw;
+        acc_gwx += gw * xhat;
+    }
+    const float total_gw = ojas_gn_block_sum(acc_gw, sh_gw, tid, sg, lane);
+    const float total_gwx = ojas_gn_block_sum(acc_gwx, sh_gwx, tid, sg, lane);
+    if (tid == 0u) {
+        part_gw[(ulong)tg.y * chunks + tg.x] = total_gw;
+        part_gwx[(ulong)tg.y * chunks + tg.x] = total_gwx;
+    }
+}
+
+kernel void ojas_gn_bwd_dx(
+    device const float *x [[buffer(0)]],
+    device const float *weight [[buffer(1)]],
+    device const float *gy [[buffer(2)]],
+    device const float *part_sum [[buffer(3)]],
+    device const float *part_dev [[buffer(4)]],
+    device const float *part_sq [[buffer(5)]],
+    device const float *part_gw [[buffer(6)]],
+    device const float *part_gwx [[buffer(7)]],
+    device float *dx [[buffer(8)]],
+    device atomic_uint *st [[buffer(9)]],
+    constant uint &width [[buffer(10)]],
+    constant uint &chunks [[buffer(11)]],
+    constant uint &chunk_len [[buffer(12)]],
+    constant uint &spatial [[buffer(13)]],
+    constant uint &per_group [[buffer(14)]],
+    constant uint &groups [[buffer(15)]],
+    constant float &eps [[buffer(16)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup float stats[5];
+    if (tid == 0u) {
+        const float n = (float)width;
+        const float mean0 = precise::divide(ojas_gn_total(part_sum, tg.y, chunks, 0u), n);
+        const float sum_d = ojas_gn_total(part_dev, tg.y, chunks, 0u);
+        const float sum_sq = ojas_gn_total(part_sq, tg.y, chunks, 0u);
+        const float resid = precise::divide(sum_d, n);
+        const float var_raw = precise::divide(sum_sq - resid * sum_d, n);
+        const float var = max(var_raw, 0.0f);
+        stats[0] = mean0;
+        stats[1] = precise::divide(1.0f, precise::sqrt(var + eps));
+        stats[2] = resid;
+        stats[3] = precise::divide(ojas_gn_total(part_gw, tg.y, chunks, 0u), n);
+        stats[4] = precise::divide(ojas_gn_total(part_gwx, tg.y, chunks, 0u), n);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float mean0 = stats[0];
+    const float rstd = stats[1];
+    const float resid = stats[2];
+    const float mean_gw = stats[3];
+    const float mean_gwx = stats[4];
+    const ulong base = (ulong)tg.y * width;
+    const uint first = (tg.y % groups) * per_group;
+    const uint lo = min(width, tg.x * chunk_len);
+    const uint hi = (uint)min((ulong)width, (ulong)lo + chunk_len);
+    bool bad = false;
+    for (ulong i = (ulong)lo + tid; i < hi; i += GN_THREADS) {
+        const uint ch = first + (uint)(i / spatial);
+        const float xhat = ((x[base + i] - mean0) - resid) * rstd;
+        const float gw = gy[base + i] * weight[ch];
+        const float r = rstd * (gw - mean_gw - xhat * mean_gwx);
+        dx[base + i] = r;
+        bad = bad || !isfinite(r);
+    }
+    if (bad) ojas_flag(st, ST_OUT);
+}
+
+kernel void ojas_gn_bwd_param(
+    device const float *x [[buffer(0)]],
+    device const float *gy [[buffer(1)]],
+    device const float *part_sum [[buffer(2)]],
+    device const float *part_dev [[buffer(3)]],
+    device const float *part_sq [[buffer(4)]],
+    device float *dw [[buffer(5)]],
+    device float *db [[buffer(6)]],
+    device atomic_uint *st [[buffer(7)]],
+    constant uint &batch [[buffer(8)]],
+    constant uint &channels [[buffer(9)]],
+    constant uint &spatial [[buffer(10)]],
+    constant uint &per_group [[buffer(11)]],
+    constant uint &groups [[buffer(12)]],
+    constant uint &width [[buffer(13)]],
+    constant uint &chunks [[buffer(14)]],
+    constant float &eps [[buffer(15)]],
+    uint c [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    if (c >= channels) return;
+    threadgroup float sh_dw[GN_THREADS / 32u];
+    threadgroup float sh_db[GN_THREADS / 32u];
+    threadgroup float stats[3];
+    const uint grp = c / per_group;
+    const float nf = (float)width;
+    float acc_dw = 0.0f;
+    float acc_db = 0.0f;
+    for (uint b = 0u; b < batch; ++b) {
+        const uint row = b * groups + grp;
+        if (tid == 0u) {
+            const float mean0 = precise::divide(ojas_gn_total(part_sum, row, chunks, 0u), nf);
+            const float sum_d = ojas_gn_total(part_dev, row, chunks, 0u);
+            const float sum_sq = ojas_gn_total(part_sq, row, chunks, 0u);
+            const float resid = precise::divide(sum_d, nf);
+            const float var_raw = precise::divide(sum_sq - resid * sum_d, nf);
+            const float var = max(var_raw, 0.0f);
+            stats[0] = mean0;
+            stats[1] = precise::divide(1.0f, precise::sqrt(var + eps));
+            stats[2] = resid;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float mean0 = stats[0];
+        const float rstd = stats[1];
+        const float resid = stats[2];
+        const ulong base = ((ulong)b * channels + c) * spatial;
+        for (uint s = tid; s < spatial; s += GN_THREADS) {
+            const float gv = gy[base + s];
+            const float xhat = ((x[base + s] - mean0) - resid) * rstd;
+            acc_dw += gv * xhat;
+            acc_db += gv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float total_dw = ojas_gn_block_sum(acc_dw, sh_dw, tid, sg, lane);
+    const float total_db = ojas_gn_block_sum(acc_db, sh_db, tid, sg, lane);
+    if (tid == 0u) {
+        dw[c] = total_dw;
+        db[c] = total_db;
+        if (!isfinite(total_dw) || !isfinite(total_db)) ojas_flag(st, ST_OUT);
+    }
+}
+
 

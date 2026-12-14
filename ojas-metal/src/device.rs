@@ -115,13 +115,13 @@ const NORM_SLOTS: usize = 24;
 const SLAB_SLOTS: usize = 4096;
 /// Fault words in the dequant ring: one 4-byte internal buffer each, because tessl binds its fault
 /// operand at offset 0 and so cannot be handed a slot of the slab. A pending dequant holds its
-/// word until a scan reads it, so the 65th dequant between two waited commits forces one
-/// ([`Wait::FaultRing`]). The ring is 64 against `SLAB_SLOTS` 4096: a step that dequantises more
-/// than 64 matrices between syncs pays one extra waited commit per 64. A caller that runs a whole
-/// step on the dequant (the W3 loader) must count those waits (`WaitCounts::fault_ring`) over the
-/// 2B step. The ring retires when tessl takes an offset-taking fault binding, which would let a
-/// slab slot be passed.
-const DEQUANT_FAULT_WORDS: usize = 64;
+/// word until a scan reads it, so the 513th dequant between two waited commits forces one
+/// ([`Wait::FaultRing`]). The ring is 512 against `SLAB_SLOTS` 4096 (2 KiB of internal buffers):
+/// typical multi-layer dequantisation steps complete between syncs without a mid-step
+/// [`Wait::FaultRing`]. The ring retires when tessl takes an offset-taking fault binding, which
+/// would let a slab slot be passed.
+const DEQUANT_FAULT_WORDS: usize = 512;
+const _: () = assert!(DEQUANT_FAULT_WORDS <= SLAB_SLOTS);
 /// Dispatches between unwaited commits.
 const OVERLAP_DISPATCHES: usize = 256;
 /// Largest upload carried inline (in tessl's constant arena) while work is
@@ -2213,6 +2213,15 @@ impl Worker {
             } => self.slice([x], [outer, inner, axis_len, start, len]),
             Cmd::Fill { bytes, word } => self.fill(bytes, word),
             Cmd::GroupNorm { x, w, b, geom, eps } => self.group_norm([x, w, b], geom, eps),
+            Cmd::GroupNormBwd {
+                x,
+                w,
+                b,
+                gy,
+                geom,
+                batch,
+                eps,
+            } => self.group_norm_bwd([x, w, b, gy], geom, batch, eps),
             Cmd::SdpaBwd { args, geom } => self.sdpa_bwd(args, geom),
             Cmd::AttnBwd {
                 op,
@@ -4385,6 +4394,157 @@ impl Worker {
         // `ojas_gn_apply` flags a non-finite output and a non-finite mean or
         // variance itself: no scan of `y` follows.
         Ok(self.keep(vec![y]))
+    }
+
+    /// Multi-pass `group_norm_backward`: reuses `ojas_gn_sum` and `ojas_gn_sq`
+    /// for group statistics, then runs `ojas_gn_bwd_stats`, `ojas_gn_bwd_dx`,
+    /// and `ojas_gn_bwd_param`.
+    fn group_norm_bwd(
+        &mut self,
+        args: [Arg; 4],
+        g: GroupNormGeom,
+        batch: u32,
+        eps: f32,
+    ) -> Res<Reply> {
+        const OP: &str = "group_norm_backward";
+        let [x, w, b, gy] = args;
+        let (xv, wv, bv, gyv) = (self.view(x)?, self.view(w)?, self.view(b)?, self.view(gy)?);
+        let channels = g.groups as usize * g.per_group as usize;
+        let n = (g.rows as usize)
+            .checked_mul(g.width as usize)
+            .ok_or_else(|| metal_err(format!("{OP}: extent overflows")))?;
+        if g.chunks == 0
+            || g.chunk_len == 0
+            || u64::from(g.chunks) * u64::from(g.chunk_len) < u64::from(g.width)
+            || g.spatial == 0
+            || u64::from(g.per_group) * u64::from(g.spatial) != u64::from(g.width)
+            || g.groups == 0
+            || batch == 0
+            || xv.n != n
+            || gyv.n != n
+            || wv.n != channels
+            || bv.n != channels
+        {
+            return Err(metal_err(format!(
+                "{OP}: buffers do not hold {} rows of {} over {channels} channels",
+                g.rows, g.width
+            )));
+        }
+        let parts = (g.rows as usize)
+            .checked_mul(g.chunks as usize)
+            .ok_or_else(|| metal_err(format!("{OP}: partials overflow")))?;
+        let dx = self.fresh(n)?;
+        let dw = self.fresh(channels)?;
+        let db = self.fresh(channels)?;
+        let sums = self.fresh(parts)?;
+        let devs = self.fresh(parts)?;
+        let squares = self.fresh(parts)?;
+        let part_gw = self.fresh(parts)?;
+        let part_gwx = self.fresh(parts)?;
+        let st = self.status(OP)?;
+        self.check(&st, &xv, ST_IN)?;
+        self.check_operand(&st, w, &wv, ST_IN)?;
+        self.check_operand(&st, b, &bv, ST_IN)?;
+        self.check(&st, &gyv, ST_IN)?;
+        let (width, chunks, chunk_len) = (g.width, g.chunks, g.chunk_len);
+        self.ktg(
+            "ojas_gn_sum",
+            chunks as usize,
+            g.rows as usize,
+            GN_THREADS,
+            |bd| {
+                bind(bd, &xv, 0);
+                bind(bd, &sums, 1);
+                set_u32(bd, width, 2);
+                set_u32(bd, chunks, 3);
+                set_u32(bd, chunk_len, 4);
+                set_u32(bd, 0, 5);
+            },
+        )?;
+        self.ktg(
+            "ojas_gn_sq",
+            chunks as usize,
+            g.rows as usize,
+            GN_THREADS,
+            |bd| {
+                bind(bd, &xv, 0);
+                bind(bd, &sums, 1);
+                bind(bd, &devs, 2);
+                bind(bd, &squares, 3);
+                set_u32(bd, width, 4);
+                set_u32(bd, chunks, 5);
+                set_u32(bd, chunk_len, 6);
+                set_u32(bd, 0, 7);
+            },
+        )?;
+        self.ktg(
+            "ojas_gn_bwd_stats",
+            chunks as usize,
+            g.rows as usize,
+            GN_THREADS,
+            |bd| {
+                bind(bd, &xv, 0);
+                bind(bd, &wv, 1);
+                bind(bd, &gyv, 2);
+                bind(bd, &sums, 3);
+                bind(bd, &devs, 4);
+                bind(bd, &squares, 5);
+                bind(bd, &part_gw, 6);
+                bind(bd, &part_gwx, 7);
+                bind_st(bd, &st, 8);
+                set_u32(bd, width, 9);
+                set_u32(bd, chunks, 10);
+                set_u32(bd, chunk_len, 11);
+                set_u32(bd, g.spatial, 12);
+                set_u32(bd, g.per_group, 13);
+                set_u32(bd, g.groups, 14);
+                set_f32(bd, eps, 15);
+            },
+        )?;
+        self.ktg(
+            "ojas_gn_bwd_dx",
+            chunks as usize,
+            g.rows as usize,
+            GN_THREADS,
+            |bd| {
+                bind(bd, &xv, 0);
+                bind(bd, &wv, 1);
+                bind(bd, &gyv, 2);
+                bind(bd, &sums, 3);
+                bind(bd, &devs, 4);
+                bind(bd, &squares, 5);
+                bind(bd, &part_gw, 6);
+                bind(bd, &part_gwx, 7);
+                bind(bd, &dx, 8);
+                bind_st(bd, &st, 9);
+                set_u32(bd, width, 10);
+                set_u32(bd, chunks, 11);
+                set_u32(bd, chunk_len, 12);
+                set_u32(bd, g.spatial, 13);
+                set_u32(bd, g.per_group, 14);
+                set_u32(bd, g.groups, 15);
+                set_f32(bd, eps, 16);
+            },
+        )?;
+        self.ktg("ojas_gn_bwd_param", channels, 1, GN_THREADS, |bd| {
+            bind(bd, &xv, 0);
+            bind(bd, &gyv, 1);
+            bind(bd, &sums, 2);
+            bind(bd, &devs, 3);
+            bind(bd, &squares, 4);
+            bind(bd, &dw, 5);
+            bind(bd, &db, 6);
+            bind_st(bd, &st, 7);
+            set_u32(bd, batch, 8);
+            set_u32(bd, channels as u32, 9);
+            set_u32(bd, g.spatial, 10);
+            set_u32(bd, g.per_group, 11);
+            set_u32(bd, g.groups, 12);
+            set_u32(bd, width, 13);
+            set_u32(bd, chunks, 14);
+            set_f32(bd, eps, 15);
+        })?;
+        Ok(self.keep(vec![dx, dw, db]))
     }
 
     /// `concat`: one `ojas_concat_part` per input, each writing its rows
