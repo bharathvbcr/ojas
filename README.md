@@ -461,7 +461,7 @@ Per-crate counts are from the run of <!--count:crates.date-->2026-12-05<!--/coun
 | [`ojas-test-support`](ojas-test-support) | Shared workspace test helpers | Common fixtures and test utilities | test support crate |
 | [`xtask`](xtask) | Workspace maintenance CLI | `doc-parity` (capabilities/counts/op-coverage/snippet gates) | CLI binary |
 
-All 23 workspace members from `Cargo.toml` are listed above. The dropped scaffold crates `ojas-optim` and `ojas-engine` are gone; composable layers, optimizers, and generic training helpers live in `ojas-nn`, and the nanolab GPT model lives in `ojas-model`.
+All 24 workspace members from `Cargo.toml` are listed above. The dropped scaffold crates `ojas-optim` and `ojas-engine` are gone; composable layers, optimizers, and generic training helpers live in `ojas-nn`, and the nanolab GPT model lives in `ojas-model`.
 
 ---
 
