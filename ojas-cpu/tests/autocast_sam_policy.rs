@@ -47,6 +47,8 @@ const OUTSIDE_THE_SAM_SET: &[&str] = &[
     "cast_f16",
     "causal_conv1d_silu_backward",
     "causal_conv1d_silu_forward",
+    "causal_conv1d_silu_packed_backward",
+    "causal_conv1d_silu_packed_forward",
     "causal_sdpa_backward",
     "causal_sdpa_backward_recompute",
     "causal_sdpa_forward",

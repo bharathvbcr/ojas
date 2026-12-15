@@ -100,6 +100,7 @@ fn invoke_op<B: Backend + ?Sized>(
         g: dev_t,
         beta: dev_t,
         initial_state: None,
+        cu_seqlens: None,
     };
     Some(match name {
         "upload" => b.upload(host_t).map(|_| ()),
@@ -176,6 +177,12 @@ fn invoke_op<B: Backend + ?Sized>(
         "causal_conv1d_silu_forward" => b.causal_conv1d_silu_forward(dev_t, dev_t).map(|_| ()),
         "causal_conv1d_silu_backward" => b
             .causal_conv1d_silu_backward(dev_t, dev_t, dev_t)
+            .map(|_| ()),
+        "causal_conv1d_silu_packed_forward" => b
+            .causal_conv1d_silu_packed_forward(dev_t, dev_t, &[0, 1])
+            .map(|_| ()),
+        "causal_conv1d_silu_packed_backward" => b
+            .causal_conv1d_silu_packed_backward(dev_t, dev_t, &[0, 1], dev_t)
             .map(|_| ()),
         "gated_rms_norm_forward" => b
             .gated_rms_norm_forward(dev_t, dev_t, dev_t, 1e-6)

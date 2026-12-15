@@ -2547,6 +2547,7 @@ impl<B: Backend> BackendModule for Autocast<B> {
             g: &g,
             beta: &beta,
             initial_state: initial_state.as_deref(),
+            cu_seqlens: inputs.cu_seqlens,
         })?;
         Ok(GdnForward {
             output: self.keep_f32(out.output),
@@ -2583,6 +2584,7 @@ impl<B: Backend> BackendModule for Autocast<B> {
                 g: &g,
                 beta: &beta,
                 initial_state: initial_state.as_deref(),
+                cu_seqlens: inputs.cu_seqlens,
             },
             &checkpoints,
             &grad_output,
@@ -2626,6 +2628,36 @@ impl<B: Backend> BackendModule for Autocast<B> {
         let (gx, gw) = self
             .inner
             .causal_conv1d_silu_backward(&input, &weight, &grad_output)?;
+        Ok((self.keep_f32(gx), self.keep_f32(gw)))
+    }
+
+    fn causal_conv1d_silu_packed_forward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        cu_seqlens: &[u32],
+    ) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let out = self
+            .inner
+            .causal_conv1d_silu_packed_forward(input, weight, cu_seqlens)?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn causal_conv1d_silu_packed_backward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        cu_seqlens: &[u32],
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        self.pass()?;
+        let (gx, gw) = self.inner.causal_conv1d_silu_packed_backward(
+            input,
+            weight,
+            cu_seqlens,
+            grad_output,
+        )?;
         Ok((self.keep_f32(gx), self.keep_f32(gw)))
     }
 

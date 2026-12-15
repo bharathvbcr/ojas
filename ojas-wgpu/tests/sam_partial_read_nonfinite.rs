@@ -97,6 +97,7 @@ fn masked_general_attention_forward_and_backward_reject_nonfinite_inputs() {
                 radius: None,
                 bias: Some(&hbias_ok),
                 key_lens: None,
+                cu_seqlens: None,
             },
         )
         .unwrap();
@@ -126,6 +127,7 @@ fn masked_general_attention_forward_and_backward_reject_nonfinite_inputs() {
             radius: None,
             bias,
             key_lens,
+            cu_seqlens: None,
         }
     }
 
@@ -317,6 +319,7 @@ fn masked_general_attention_forward_and_backward_reject_nonfinite_inputs() {
             radius,
             bias: Some(&hbias_upper_nan),
             key_lens: None,
+            cu_seqlens: None,
         };
         let opts_g = AttentionOpts {
             scale: None,
@@ -325,6 +328,7 @@ fn masked_general_attention_forward_and_backward_reject_nonfinite_inputs() {
             radius,
             bias: Some(&gbias_upper_nan),
             key_lens: None,
+            cu_seqlens: None,
         };
         assert_nonfinite(
             &format!("cpu/fwd/{name}"),
@@ -771,6 +775,7 @@ fn full_coverage_shapes_and_bf16_operands_add_zero_extra_check_finite_dispatches
         radius: None,
         bias: None,
         key_lens: None,
+        cu_seqlens: None,
     };
     assert_eq!(
         count_dispatches(&|| {
@@ -805,6 +810,7 @@ fn full_coverage_shapes_and_bf16_operands_add_zero_extra_check_finite_dispatches
         radius: None,
         bias: None,
         key_lens: None,
+        cu_seqlens: None,
     };
     assert_eq!(
         count_dispatches(&|| {
