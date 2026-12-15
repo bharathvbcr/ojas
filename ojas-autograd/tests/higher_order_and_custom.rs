@@ -139,7 +139,7 @@ fn run_custom_fn_first_and_second_order<B: Backend>(backend: B, label: &str) {
     let x = tape
         .leaf(Tensor::from_f32(&x_vals, &[4], &budget).unwrap())
         .unwrap();
-    let y = tape.apply_custom(Arc::new(CubicPlusTwoX), &[x]).unwrap();
+    let y = tape.apply_function(Arc::new(CubicPlusTwoX), &[x]).unwrap();
     let loss = tape.reduce_sum(y, 0).unwrap();
 
     // First-order with create_graph = true

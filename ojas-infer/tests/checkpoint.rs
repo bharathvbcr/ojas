@@ -128,6 +128,9 @@ fn gpt_from_checkpoint_bf16_untied_sharded_matches_cpu_and_device() {
             temperature: 0.8,
             top_k: Some(6),
             top_p: Some(0.9),
+            repetition_penalty: None,
+            frequency_penalty: None,
+            presence_penalty: None,
         },
         seed: 42,
     };
@@ -240,6 +243,9 @@ fn qwen35_decoder_from_checkpoint_single_and_sharded_produce_identical_tokens() 
             temperature: 0.7,
             top_k: Some(8),
             top_p: Some(0.95),
+            repetition_penalty: None,
+            frequency_penalty: None,
+            presence_penalty: None,
         },
         seed: 123,
     };

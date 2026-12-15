@@ -217,22 +217,25 @@ impl fmt::Display for Tensor {
                         HostSlice::F32(s) => fmt_bounded_slice(f, s, |f, v| write!(f, "{v}"))?,
                         HostSlice::F64(s) => fmt_bounded_slice(f, s, |f, v| write!(f, "{v}"))?,
                         HostSlice::U32(s) => fmt_bounded_slice(f, s, |f, v| write!(f, "{v}"))?,
-                        HostSlice::Bf16(s) => fmt_bounded_slice(f, s, |f, bits| {
-                            write!(f, "{}", crate::bf16_to_f32(bits))
-                        })?,
-                        HostSlice::F16(s) => {
-                            fmt_bounded_slice(f, s, |f, bits| write!(f, "0x{bits:04x}"))?
-                        }
-                        HostSlice::Fp8E4M3(s) | HostSlice::Fp8E5M2(s) => {
-                            fmt_bounded_slice(f, s, |f, bits| write!(f, "0x{bits:02x}"))?
-                        }
                         HostSlice::I8(s) => fmt_bounded_slice(f, s, |f, v| write!(f, "{v}"))?,
                         HostSlice::I16(s) => fmt_bounded_slice(f, s, |f, v| write!(f, "{v}"))?,
                         HostSlice::I32(s) => fmt_bounded_slice(f, s, |f, v| write!(f, "{v}"))?,
                         HostSlice::I64(s) => fmt_bounded_slice(f, s, |f, v| write!(f, "{v}"))?,
                         HostSlice::U8(s) => fmt_bounded_slice(f, s, |f, v| write!(f, "{v}"))?,
                         HostSlice::Bool(s) => {
-                            fmt_bounded_slice(f, s, |f, v| write!(f, "{}", v != 0))?
+                            fmt_bounded_slice(f, s, |f, b| write!(f, "{}", b != 0))?
+                        }
+                        HostSlice::Bf16(s) => fmt_bounded_slice(f, s, |f, bits| {
+                            write!(f, "{}", crate::bf16_to_f32(bits))
+                        })?,
+                        HostSlice::F16(s) => {
+                            fmt_bounded_slice(f, s, |f, bits| write!(f, "0x{bits:04x}"))?
+                        }
+                        HostSlice::Fp8E4M3(s) => {
+                            fmt_bounded_slice(f, s, |f, bits| write!(f, "0x{bits:02x}"))?
+                        }
+                        HostSlice::Fp8E5M2(s) => {
+                            fmt_bounded_slice(f, s, |f, bits| write!(f, "0x{bits:02x}"))?
                         }
                     }
                     f.write_str(")")
@@ -274,6 +277,8 @@ const FINITE_NO: u8 = 2;
 pub(crate) const COMPUTE_F32: u8 = 0;
 /// Bits are bf16-rounded. Set only by the autocast wrapper after a cast.
 pub(crate) const COMPUTE_BF16: u8 = 1;
+/// Bits are f16-rounded. Set only by the autocast wrapper after a cast.
+pub(crate) const COMPUTE_F16: u8 = 2;
 
 /// Magnitude bits of an f32 (the sign cleared).
 const MAGNITUDE: u32 = 0x7fff_ffff;
@@ -337,30 +342,30 @@ enum Payload {
 #[derive(Debug)]
 enum HostData {
     F32(Vec<f32>),
+    F64(Vec<f64>),
     U32(Vec<u32>),
     /// `Bf16` and `F16` bits; the tensor's dtype says which.
     Half(Vec<u16>),
-    F64(Vec<f64>),
     I8(Vec<i8>),
     I16(Vec<i16>),
     I32(Vec<i32>),
     I64(Vec<i64>),
-    /// `U8`, `Bool` (0 or 1), `Fp8E4M3`, and `Fp8E5M2` raw bytes; the tensor's dtype says which.
-    Bytes(Vec<u8>),
+    /// `U8`, `Bool`, `Fp8E4M3`, and `Fp8E5M2` bytes; the tensor's dtype says which.
+    U8(Vec<u8>),
 }
 
 impl HostData {
     fn byte_len(&self) -> usize {
         match self {
+            HostData::F64(v) => v.len() * 8,
+            HostData::I64(v) => v.len() * 8,
             HostData::F32(v) => v.len() * 4,
             HostData::U32(v) => v.len() * 4,
-            HostData::Half(v) => v.len() * 2,
-            HostData::F64(v) => v.len() * 8,
-            HostData::I8(v) => v.len(),
-            HostData::I16(v) => v.len() * 2,
             HostData::I32(v) => v.len() * 4,
-            HostData::I64(v) => v.len() * 8,
-            HostData::Bytes(v) => v.len(),
+            HostData::Half(v) => v.len() * 2,
+            HostData::I16(v) => v.len() * 2,
+            HostData::I8(v) => v.len(),
+            HostData::U8(v) => v.len(),
         }
     }
 
@@ -368,15 +373,15 @@ impl HostData {
     fn try_zeroed(dtype: DType, n: usize) -> Option<Self> {
         Some(match dtype {
             DType::F32 => HostData::F32(try_zeroed_vec(n)?),
+            DType::F64 => HostData::F64(try_zeroed_vec(n)?),
             DType::U32 => HostData::U32(try_zeroed_vec(n)?),
             DType::Bf16 | DType::F16 => HostData::Half(try_zeroed_vec(n)?),
-            DType::F64 => HostData::F64(try_zeroed_vec(n)?),
             DType::I8 => HostData::I8(try_zeroed_vec(n)?),
             DType::I16 => HostData::I16(try_zeroed_vec(n)?),
             DType::I32 => HostData::I32(try_zeroed_vec(n)?),
             DType::I64 => HostData::I64(try_zeroed_vec(n)?),
             DType::U8 | DType::Bool | DType::Fp8E4M3 | DType::Fp8E5M2 => {
-                HostData::Bytes(try_zeroed_vec(n)?)
+                HostData::U8(try_zeroed_vec(n)?)
             }
         })
     }
@@ -387,15 +392,15 @@ impl HostData {
     fn try_with_capacity(dtype: DType, n: usize) -> Option<Self> {
         Some(match dtype {
             DType::F32 => HostData::F32(try_empty_vec(n)?),
+            DType::F64 => HostData::F64(try_empty_vec(n)?),
             DType::U32 => HostData::U32(try_empty_vec(n)?),
             DType::Bf16 | DType::F16 => HostData::Half(try_empty_vec(n)?),
-            DType::F64 => HostData::F64(try_empty_vec(n)?),
             DType::I8 => HostData::I8(try_empty_vec(n)?),
             DType::I16 => HostData::I16(try_empty_vec(n)?),
             DType::I32 => HostData::I32(try_empty_vec(n)?),
             DType::I64 => HostData::I64(try_empty_vec(n)?),
             DType::U8 | DType::Bool | DType::Fp8E4M3 | DType::Fp8E5M2 => {
-                HostData::Bytes(try_empty_vec(n)?)
+                HostData::U8(try_empty_vec(n)?)
             }
         })
     }
@@ -409,6 +414,10 @@ impl HostData {
                 let (words, _) = bytes.as_chunks::<4>();
                 v.extend(words.iter().map(|w| f32::from_bits(endian.u32(*w))));
             }
+            HostData::F64(v) => {
+                let (words, _) = bytes.as_chunks::<8>();
+                v.extend(words.iter().map(|w| f64::from_bits(endian.u64(*w))));
+            }
             HostData::U32(v) => {
                 let (words, _) = bytes.as_chunks::<4>();
                 v.extend(words.iter().map(|w| endian.u32(*w)));
@@ -416,10 +425,6 @@ impl HostData {
             HostData::Half(v) => {
                 let (halves, _) = bytes.as_chunks::<2>();
                 v.extend(halves.iter().map(|h| endian.u16(*h)));
-            }
-            HostData::F64(v) => {
-                let (words, _) = bytes.as_chunks::<8>();
-                v.extend(words.iter().map(|w| f64::from_bits(endian.u64(*w))));
             }
             HostData::I8(v) => {
                 v.extend(bytes.iter().map(|&b| b as i8));
@@ -436,7 +441,7 @@ impl HostData {
                 let (words, _) = bytes.as_chunks::<8>();
                 v.extend(words.iter().map(|w| endian.u64(*w) as i64));
             }
-            HostData::Bytes(v) => {
+            HostData::U8(v) => {
                 v.extend_from_slice(bytes);
             }
         }
@@ -470,6 +475,26 @@ impl Endian {
             Endian::Little => u16::from_le_bytes(b),
         }
     }
+}
+
+/// Metadata describing a tensor's layout (including non-contiguous strided views)
+/// for backend operator dispatch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StridedDescriptor {
+    /// Logical tensor dimensions.
+    pub shape: Vec<usize>,
+    /// Element strides along each axis.
+    pub strides: Vec<usize>,
+    /// Byte offset into the underlying storage.
+    pub byte_offset: usize,
+    /// Element data type.
+    pub dtype: DType,
+    /// Owning device backend, or `None` for host memory.
+    pub device: Option<BackendId>,
+    /// Whether the view is row-major contiguous.
+    pub is_contiguous: bool,
+    /// Total logical element count.
+    pub num_elements: usize,
 }
 
 /// `src` copied into a new vector whose allocation may fail:
@@ -641,7 +666,12 @@ impl Tensor {
         let mut tensor = Self::zeros(shape, dtype, budget)?;
         match tensor.host_data_mut(OP)? {
             HostData::F32(v) => v.fill(1.0),
+            HostData::F64(v) => v.fill(1.0),
             HostData::U32(v) => v.fill(1),
+            HostData::I8(v) => v.fill(1),
+            HostData::I16(v) => v.fill(1),
+            HostData::I32(v) => v.fill(1),
+            HostData::I64(v) => v.fill(1),
             HostData::Half(v) => {
                 let bits = match dtype {
                     DType::Bf16 => 0x3f80u16,
@@ -650,19 +680,14 @@ impl Tensor {
                 };
                 v.fill(bits);
             }
-            HostData::F64(v) => v.fill(1.0),
-            HostData::I8(v) => v.fill(1),
-            HostData::I16(v) => v.fill(1),
-            HostData::I32(v) => v.fill(1),
-            HostData::I64(v) => v.fill(1),
-            HostData::Bytes(v) => {
-                let byte = match dtype {
+            HostData::U8(v) => {
+                let bits = match dtype {
                     DType::U8 | DType::Bool => 1u8,
                     DType::Fp8E4M3 => crate::dtype::f32_to_fp8_e4m3(1.0),
                     DType::Fp8E5M2 => crate::dtype::f32_to_fp8_e5m2(1.0),
                     _ => return Err(storage_mismatch(OP, dtype)),
                 };
-                v.fill(byte);
+                v.fill(bits);
             }
         }
         Ok(tensor)
@@ -835,6 +860,138 @@ impl Tensor {
         Ok(tensor)
     }
 
+    /// Read a single host element at absolute storage element index `elem_idx`
+    /// as `f64`, supporting arbitrary strided host views across all 13 dtypes.
+    pub fn read_host_f64_at_elem(
+        &self,
+        op: &'static str,
+        elem_idx: usize,
+    ) -> Result<f64, OjasError> {
+        let data = self.host_data(op)?;
+        let oob = || OjasError::OutOfRange {
+            op,
+            detail: format!("element index {elem_idx} out of host storage bounds"),
+        };
+        Ok(match (data, self.dtype) {
+            (HostData::F32(v), DType::F32) => f64::from(*v.get(elem_idx).ok_or_else(oob)?),
+            (HostData::F64(v), DType::F64) => *v.get(elem_idx).ok_or_else(oob)?,
+            (HostData::Half(v), DType::Bf16) => f64::from(crate::autocast::bf16_to_f32(
+                *v.get(elem_idx).ok_or_else(oob)?,
+            )),
+            (HostData::Half(v), DType::F16) => {
+                f64::from(crate::dtype::f16_to_f32(*v.get(elem_idx).ok_or_else(oob)?))
+            }
+            (HostData::U8(v), DType::Fp8E4M3) => f64::from(crate::dtype::fp8_e4m3_to_f32(
+                *v.get(elem_idx).ok_or_else(oob)?,
+            )),
+            (HostData::U8(v), DType::Fp8E5M2) => f64::from(crate::dtype::fp8_e5m2_to_f32(
+                *v.get(elem_idx).ok_or_else(oob)?,
+            )),
+            (HostData::I8(v), DType::I8) => f64::from(*v.get(elem_idx).ok_or_else(oob)?),
+            (HostData::I16(v), DType::I16) => f64::from(*v.get(elem_idx).ok_or_else(oob)?),
+            (HostData::I32(v), DType::I32) => f64::from(*v.get(elem_idx).ok_or_else(oob)?),
+            (HostData::I64(v), DType::I64) => *v.get(elem_idx).ok_or_else(oob)? as f64,
+            (HostData::U8(v), DType::U8) => f64::from(*v.get(elem_idx).ok_or_else(oob)?),
+            (HostData::U32(v), DType::U32) => f64::from(*v.get(elem_idx).ok_or_else(oob)?),
+            (HostData::U8(v), DType::Bool) => {
+                if *v.get(elem_idx).ok_or_else(oob)? != 0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            _ => return Err(storage_mismatch(op, self.dtype)),
+        })
+    }
+
+    /// Write a single `f64` value into a uniquely owned contiguous host tensor
+    /// at element index `elem_idx`, converting to `self.dtype`.
+    pub fn write_host_f64_at_elem(
+        &mut self,
+        op: &'static str,
+        elem_idx: usize,
+        value: f64,
+    ) -> Result<(), OjasError> {
+        let dtype = self.dtype;
+        let data = self.host_data_mut(op)?;
+        let oob = || OjasError::OutOfRange {
+            op,
+            detail: format!("element index {elem_idx} out of host storage bounds"),
+        };
+        match (data, dtype) {
+            (HostData::F32(v), DType::F32) => *v.get_mut(elem_idx).ok_or_else(oob)? = value as f32,
+            (HostData::F64(v), DType::F64) => *v.get_mut(elem_idx).ok_or_else(oob)? = value,
+            (HostData::Half(v), DType::Bf16) => {
+                *v.get_mut(elem_idx).ok_or_else(oob)? = crate::autocast::f32_to_bf16(value as f32);
+            }
+            (HostData::Half(v), DType::F16) => {
+                *v.get_mut(elem_idx).ok_or_else(oob)? = crate::dtype::f32_to_f16(value as f32);
+            }
+            (HostData::U8(v), DType::Fp8E4M3) => {
+                *v.get_mut(elem_idx).ok_or_else(oob)? = crate::dtype::f32_to_fp8_e4m3(value as f32);
+            }
+            (HostData::U8(v), DType::Fp8E5M2) => {
+                *v.get_mut(elem_idx).ok_or_else(oob)? = crate::dtype::f32_to_fp8_e5m2(value as f32);
+            }
+            (HostData::I8(v), DType::I8) => *v.get_mut(elem_idx).ok_or_else(oob)? = value as i8,
+            (HostData::I16(v), DType::I16) => *v.get_mut(elem_idx).ok_or_else(oob)? = value as i16,
+            (HostData::I32(v), DType::I32) => *v.get_mut(elem_idx).ok_or_else(oob)? = value as i32,
+            (HostData::I64(v), DType::I64) => *v.get_mut(elem_idx).ok_or_else(oob)? = value as i64,
+            (HostData::U8(v), DType::U8) => *v.get_mut(elem_idx).ok_or_else(oob)? = value as u8,
+            (HostData::U32(v), DType::U32) => *v.get_mut(elem_idx).ok_or_else(oob)? = value as u32,
+            (HostData::U8(v), DType::Bool) => {
+                *v.get_mut(elem_idx).ok_or_else(oob)? = u8::from(value != 0.0);
+            }
+            _ => return Err(storage_mismatch(op, dtype)),
+        }
+        Ok(())
+    }
+
+    /// Copy raw bf16 bits (`f32` bits `>> 16`) into a new contiguous `Bf16`
+    /// allocation. The bits are stored as given; NaN payloads are kept.
+    pub fn from_bf16_bits(
+        bits: &[u16],
+        shape: &[usize],
+        budget: &Budget,
+    ) -> Result<Self, OjasError> {
+        const OP: &str = "Tensor::from_bf16_bits";
+        let n = num_elements(shape)?;
+        if bits.len() != n {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: format!("data len {} != shape product {n}", bits.len()),
+            });
+        }
+        let mut tensor = Self::zeros(shape, DType::Bf16, budget)?;
+        tensor.bf16_slice_mut()?.copy_from_slice(bits);
+        Ok(tensor)
+    }
+
+    /// Build a contiguous host `F16` tensor from raw IEEE-754 half-precision bits.
+    pub fn from_f16(bits: &[u16], shape: &[usize], budget: &Budget) -> Result<Self, OjasError> {
+        const OP: &str = "Tensor::from_f16";
+        let n = num_elements(shape)?;
+        if bits.len() != n {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: format!("data len {} != shape product {n}", bits.len()),
+            });
+        }
+        let mut tensor = Self::zeros(shape, DType::F16, budget)?;
+        tensor.f16_slice_mut()?.copy_from_slice(bits);
+        Ok(tensor)
+    }
+
+    /// Copy raw IEEE-754 `F16` bits into a new contiguous `F16` allocation; the
+    /// same construction as [`Tensor::from_f16`].
+    pub fn from_f16_bits(
+        bits: &[u16],
+        shape: &[usize],
+        budget: &Budget,
+    ) -> Result<Self, OjasError> {
+        Self::from_f16(bits, shape, budget)
+    }
+
     /// Copy `data` into a new contiguous `F64` allocation.
     pub fn from_f64(data: &[f64], shape: &[usize], budget: &Budget) -> Result<Self, OjasError> {
         const OP: &str = "Tensor::from_f64";
@@ -937,13 +1094,13 @@ impl Tensor {
         }
         let mut tensor = Self::zeros(shape, DType::U8, budget)?;
         match tensor.host_data_mut(OP)? {
-            HostData::Bytes(v) => v.copy_from_slice(data),
+            HostData::U8(v) => v.copy_from_slice(data),
             _ => return Err(storage_mismatch(OP, DType::U8)),
         }
         Ok(tensor)
     }
 
-    /// Copy `data` into a new contiguous `Bool` allocation (`false` => 0, `true` => 1).
+    /// Copy `data` into a new contiguous `Bool` allocation (`false => 0`, `true => 1`).
     pub fn from_bool(data: &[bool], shape: &[usize], budget: &Budget) -> Result<Self, OjasError> {
         const OP: &str = "Tensor::from_bool";
         let n = num_elements(shape)?;
@@ -955,9 +1112,9 @@ impl Tensor {
         }
         let mut tensor = Self::zeros(shape, DType::Bool, budget)?;
         match tensor.host_data_mut(OP)? {
-            HostData::Bytes(v) => {
-                for (dst, &b) in v.iter_mut().zip(data) {
-                    *dst = u8::from(b);
+            HostData::U8(v) => {
+                for (slot, &b) in v.iter_mut().zip(data.iter()) {
+                    *slot = u8::from(b);
                 }
             }
             _ => return Err(storage_mismatch(OP, DType::Bool)),
@@ -965,201 +1122,13 @@ impl Tensor {
         Ok(tensor)
     }
 
-    /// Copy raw FP8 E4M3FN bits into a new contiguous `Fp8E4M3` allocation.
+    /// Copy raw OCP FP8 E4M3FN bits into a new contiguous `Fp8E4M3` allocation.
     pub fn from_fp8_e4m3_bits(
-        data: &[u8],
+        bits: &[u8],
         shape: &[usize],
         budget: &Budget,
     ) -> Result<Self, OjasError> {
         const OP: &str = "Tensor::from_fp8_e4m3_bits";
-        let n = num_elements(shape)?;
-        if data.len() != n {
-            return Err(OjasError::Shape {
-                op: OP,
-                detail: format!("data len {} != shape product {n}", data.len()),
-            });
-        }
-        let mut tensor = Self::zeros(shape, DType::Fp8E4M3, budget)?;
-        match tensor.host_data_mut(OP)? {
-            HostData::Bytes(v) => v.copy_from_slice(data),
-            _ => return Err(storage_mismatch(OP, DType::Fp8E4M3)),
-        }
-        Ok(tensor)
-    }
-
-    /// Copy raw FP8 E5M2 bits into a new contiguous `Fp8E5M2` allocation.
-    pub fn from_fp8_e5m2_bits(
-        data: &[u8],
-        shape: &[usize],
-        budget: &Budget,
-    ) -> Result<Self, OjasError> {
-        const OP: &str = "Tensor::from_fp8_e5m2_bits";
-        let n = num_elements(shape)?;
-        if data.len() != n {
-            return Err(OjasError::Shape {
-                op: OP,
-                detail: format!("data len {} != shape product {n}", data.len()),
-            });
-        }
-        let mut tensor = Self::zeros(shape, DType::Fp8E5M2, budget)?;
-        match tensor.host_data_mut(OP)? {
-            HostData::Bytes(v) => v.copy_from_slice(data),
-            _ => return Err(storage_mismatch(OP, DType::Fp8E5M2)),
-        }
-        Ok(tensor)
-    }
-
-    /// Contiguous `F64` elements in row-major order.
-    pub fn to_f64_vec(&self) -> Result<Vec<f64>, OjasError> {
-        const OP: &str = "Tensor::to_f64_vec";
-        self.expect_dtype(OP, DType::F64)?;
-        let w = self.host_window(OP)?;
-        match self.host_data(OP)? {
-            HostData::F64(v) => try_copy(&v[w.start..w.start + w.len]),
-            _ => Err(storage_mismatch(OP, self.dtype)),
-        }
-    }
-
-    /// Contiguous `I32` elements in row-major order.
-    pub fn to_i32_vec(&self) -> Result<Vec<i32>, OjasError> {
-        const OP: &str = "Tensor::to_i32_vec";
-        self.expect_dtype(OP, DType::I32)?;
-        let w = self.host_window(OP)?;
-        match self.host_data(OP)? {
-            HostData::I32(v) => try_copy(&v[w.start..w.start + w.len]),
-            _ => Err(storage_mismatch(OP, self.dtype)),
-        }
-    }
-
-    /// Contiguous `I64` elements in row-major order.
-    pub fn to_i64_vec(&self) -> Result<Vec<i64>, OjasError> {
-        const OP: &str = "Tensor::to_i64_vec";
-        self.expect_dtype(OP, DType::I64)?;
-        let w = self.host_window(OP)?;
-        match self.host_data(OP)? {
-            HostData::I64(v) => try_copy(&v[w.start..w.start + w.len]),
-            _ => Err(storage_mismatch(OP, self.dtype)),
-        }
-    }
-
-    /// Contiguous `Bool` elements in row-major order.
-    pub fn to_bool_vec(&self) -> Result<Vec<bool>, OjasError> {
-        const OP: &str = "Tensor::to_bool_vec";
-        self.expect_dtype(OP, DType::Bool)?;
-        let w = self.host_window(OP)?;
-        match self.host_data(OP)? {
-            HostData::Bytes(v) => {
-                let slice = &v[w.start..w.start + w.len];
-                let mut out = Vec::new();
-                if out.try_reserve_exact(slice.len()).is_err() {
-                    return Err(OjasError::CapacityExceeded {
-                        requested: slice.len() as u64,
-                        cap: 0,
-                        live: 0,
-                    });
-                }
-                out.extend(slice.iter().map(|&b| b != 0));
-                Ok(out)
-            }
-            _ => Err(storage_mismatch(OP, self.dtype)),
-        }
-    }
-
-    /// Read a single host element at absolute storage element index `elem_idx`
-    /// as `f64`, supporting arbitrary strided host views across all 13 dtypes.
-    pub fn read_host_f64_at_elem(
-        &self,
-        op: &'static str,
-        elem_idx: usize,
-    ) -> Result<f64, OjasError> {
-        let data = self.host_data(op)?;
-        let oob = || OjasError::OutOfRange {
-            op,
-            detail: format!("element index {elem_idx} out of host storage bounds"),
-        };
-        Ok(match (data, self.dtype) {
-            (HostData::F32(v), DType::F32) => f64::from(*v.get(elem_idx).ok_or_else(oob)?),
-            (HostData::F64(v), DType::F64) => *v.get(elem_idx).ok_or_else(oob)?,
-            (HostData::Half(v), DType::Bf16) => f64::from(crate::autocast::bf16_to_f32(
-                *v.get(elem_idx).ok_or_else(oob)?,
-            )),
-            (HostData::Half(v), DType::F16) => {
-                f64::from(crate::dtype::f16_to_f32(*v.get(elem_idx).ok_or_else(oob)?))
-            }
-            (HostData::Bytes(v), DType::Fp8E4M3) => f64::from(crate::dtype::fp8_e4m3_to_f32(
-                *v.get(elem_idx).ok_or_else(oob)?,
-            )),
-            (HostData::Bytes(v), DType::Fp8E5M2) => f64::from(crate::dtype::fp8_e5m2_to_f32(
-                *v.get(elem_idx).ok_or_else(oob)?,
-            )),
-            (HostData::I8(v), DType::I8) => f64::from(*v.get(elem_idx).ok_or_else(oob)?),
-            (HostData::I16(v), DType::I16) => f64::from(*v.get(elem_idx).ok_or_else(oob)?),
-            (HostData::I32(v), DType::I32) => f64::from(*v.get(elem_idx).ok_or_else(oob)?),
-            (HostData::I64(v), DType::I64) => *v.get(elem_idx).ok_or_else(oob)? as f64,
-            (HostData::Bytes(v), DType::U8) => f64::from(*v.get(elem_idx).ok_or_else(oob)?),
-            (HostData::U32(v), DType::U32) => f64::from(*v.get(elem_idx).ok_or_else(oob)?),
-            (HostData::Bytes(v), DType::Bool) => {
-                if *v.get(elem_idx).ok_or_else(oob)? != 0 {
-                    1.0
-                } else {
-                    0.0
-                }
-            }
-            _ => return Err(storage_mismatch(op, self.dtype)),
-        })
-    }
-
-    /// Write a single `f64` value into a uniquely owned contiguous host tensor
-    /// at element index `elem_idx`, converting to `self.dtype`.
-    pub fn write_host_f64_at_elem(
-        &mut self,
-        op: &'static str,
-        elem_idx: usize,
-        value: f64,
-    ) -> Result<(), OjasError> {
-        let dtype = self.dtype;
-        let data = self.host_data_mut(op)?;
-        let oob = || OjasError::OutOfRange {
-            op,
-            detail: format!("element index {elem_idx} out of host storage bounds"),
-        };
-        match (data, dtype) {
-            (HostData::F32(v), DType::F32) => *v.get_mut(elem_idx).ok_or_else(oob)? = value as f32,
-            (HostData::F64(v), DType::F64) => *v.get_mut(elem_idx).ok_or_else(oob)? = value,
-            (HostData::Half(v), DType::Bf16) => {
-                *v.get_mut(elem_idx).ok_or_else(oob)? = crate::autocast::f32_to_bf16(value as f32);
-            }
-            (HostData::Half(v), DType::F16) => {
-                *v.get_mut(elem_idx).ok_or_else(oob)? = crate::dtype::f32_to_f16(value as f32);
-            }
-            (HostData::Bytes(v), DType::Fp8E4M3) => {
-                *v.get_mut(elem_idx).ok_or_else(oob)? = crate::dtype::f32_to_fp8_e4m3(value as f32);
-            }
-            (HostData::Bytes(v), DType::Fp8E5M2) => {
-                *v.get_mut(elem_idx).ok_or_else(oob)? = crate::dtype::f32_to_fp8_e5m2(value as f32);
-            }
-            (HostData::I8(v), DType::I8) => *v.get_mut(elem_idx).ok_or_else(oob)? = value as i8,
-            (HostData::I16(v), DType::I16) => *v.get_mut(elem_idx).ok_or_else(oob)? = value as i16,
-            (HostData::I32(v), DType::I32) => *v.get_mut(elem_idx).ok_or_else(oob)? = value as i32,
-            (HostData::I64(v), DType::I64) => *v.get_mut(elem_idx).ok_or_else(oob)? = value as i64,
-            (HostData::Bytes(v), DType::U8) => *v.get_mut(elem_idx).ok_or_else(oob)? = value as u8,
-            (HostData::U32(v), DType::U32) => *v.get_mut(elem_idx).ok_or_else(oob)? = value as u32,
-            (HostData::Bytes(v), DType::Bool) => {
-                *v.get_mut(elem_idx).ok_or_else(oob)? = u8::from(value != 0.0);
-            }
-            _ => return Err(storage_mismatch(op, dtype)),
-        }
-        Ok(())
-    }
-
-    /// Copy raw bf16 bits (`f32` bits `>> 16`) into a new contiguous `Bf16`
-    /// allocation. The bits are stored as given; NaN payloads are kept.
-    pub fn from_bf16_bits(
-        bits: &[u16],
-        shape: &[usize],
-        budget: &Budget,
-    ) -> Result<Self, OjasError> {
-        const OP: &str = "Tensor::from_bf16_bits";
         let n = num_elements(shape)?;
         if bits.len() != n {
             return Err(OjasError::Shape {
@@ -1167,9 +1136,488 @@ impl Tensor {
                 detail: format!("data len {} != shape product {n}", bits.len()),
             });
         }
-        let mut tensor = Self::zeros(shape, DType::Bf16, budget)?;
-        tensor.bf16_slice_mut()?.copy_from_slice(bits);
+        let mut tensor = Self::zeros(shape, DType::Fp8E4M3, budget)?;
+        match tensor.host_data_mut(OP)? {
+            HostData::U8(v) => v.copy_from_slice(bits),
+            _ => return Err(storage_mismatch(OP, DType::Fp8E4M3)),
+        }
         Ok(tensor)
+    }
+
+    /// Copy raw FP8 E5M2 bits into a new contiguous `Fp8E5M2` allocation.
+    pub fn from_fp8_e5m2_bits(
+        bits: &[u8],
+        shape: &[usize],
+        budget: &Budget,
+    ) -> Result<Self, OjasError> {
+        const OP: &str = "Tensor::from_fp8_e5m2_bits";
+        let n = num_elements(shape)?;
+        if bits.len() != n {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: format!("data len {} != shape product {n}", bits.len()),
+            });
+        }
+        let mut tensor = Self::zeros(shape, DType::Fp8E5M2, budget)?;
+        match tensor.host_data_mut(OP)? {
+            HostData::U8(v) => v.copy_from_slice(bits),
+            _ => return Err(storage_mismatch(OP, DType::Fp8E5M2)),
+        }
+        Ok(tensor)
+    }
+
+    /// The contiguous `F16` window as raw bits, borrowed. Refusals as for
+    /// [`Tensor::f32_slice`]. A `Bf16` tensor is a dtype refusal: its bits
+    /// share the storage type but are not f16.
+    pub fn f16_slice(&self) -> Result<&[u16], OjasError> {
+        const OP: &str = "Tensor::f16_slice";
+        self.expect_dtype(OP, DType::F16)?;
+        let w = self.host_window(OP)?;
+        match self.host_data(OP)? {
+            HostData::Half(v) => Ok(&v[w.start..w.start + w.len]),
+            _ => Err(storage_mismatch(OP, self.dtype)),
+        }
+    }
+
+    /// The contiguous `F16` window as raw bits, mutable. Refusals as for
+    /// [`Tensor::f32_slice_mut`]; the allocation must be uniquely owned.
+    pub fn f16_slice_mut(&mut self) -> Result<&mut [u16], OjasError> {
+        const OP: &str = "Tensor::f16_slice_mut";
+        self.expect_dtype(OP, DType::F16)?;
+        let w = self.host_window(OP)?;
+        let dtype = self.dtype;
+        match self.host_data_mut(OP)? {
+            HostData::Half(v) => Ok(&mut v[w.start..w.start + w.len]),
+            _ => Err(storage_mismatch(OP, dtype)),
+        }
+    }
+
+    /// The contiguous `F64` window, borrowed.
+    pub fn f64_slice(&self) -> Result<&[f64], OjasError> {
+        const OP: &str = "Tensor::f64_slice";
+        self.expect_dtype(OP, DType::F64)?;
+        let w = self.host_window(OP)?;
+        match self.host_data(OP)? {
+            HostData::F64(v) => Ok(&v[w.start..w.start + w.len]),
+            _ => Err(storage_mismatch(OP, self.dtype)),
+        }
+    }
+
+    /// The contiguous `F64` window, mutable.
+    pub fn f64_slice_mut(&mut self) -> Result<&mut [f64], OjasError> {
+        const OP: &str = "Tensor::f64_slice_mut";
+        self.expect_dtype(OP, DType::F64)?;
+        let w = self.host_window(OP)?;
+        let dtype = self.dtype;
+        match self.host_data_mut(OP)? {
+            HostData::F64(v) => Ok(&mut v[w.start..w.start + w.len]),
+            _ => Err(storage_mismatch(OP, dtype)),
+        }
+    }
+
+    /// The contiguous `I8` window, borrowed.
+    pub fn i8_slice(&self) -> Result<&[i8], OjasError> {
+        const OP: &str = "Tensor::i8_slice";
+        self.expect_dtype(OP, DType::I8)?;
+        let w = self.host_window(OP)?;
+        match self.host_data(OP)? {
+            HostData::I8(v) => Ok(&v[w.start..w.start + w.len]),
+            _ => Err(storage_mismatch(OP, self.dtype)),
+        }
+    }
+
+    /// The contiguous `I8` window, mutable.
+    pub fn i8_slice_mut(&mut self) -> Result<&mut [i8], OjasError> {
+        const OP: &str = "Tensor::i8_slice_mut";
+        self.expect_dtype(OP, DType::I8)?;
+        let w = self.host_window(OP)?;
+        let dtype = self.dtype;
+        match self.host_data_mut(OP)? {
+            HostData::I8(v) => Ok(&mut v[w.start..w.start + w.len]),
+            _ => Err(storage_mismatch(OP, dtype)),
+        }
+    }
+
+    /// The contiguous `I16` window, borrowed.
+    pub fn i16_slice(&self) -> Result<&[i16], OjasError> {
+        const OP: &str = "Tensor::i16_slice";
+        self.expect_dtype(OP, DType::I16)?;
+        let w = self.host_window(OP)?;
+        match self.host_data(OP)? {
+            HostData::I16(v) => Ok(&v[w.start..w.start + w.len]),
+            _ => Err(storage_mismatch(OP, self.dtype)),
+        }
+    }
+
+    /// The contiguous `I16` window, mutable.
+    pub fn i16_slice_mut(&mut self) -> Result<&mut [i16], OjasError> {
+        const OP: &str = "Tensor::i16_slice_mut";
+        self.expect_dtype(OP, DType::I16)?;
+        let w = self.host_window(OP)?;
+        let dtype = self.dtype;
+        match self.host_data_mut(OP)? {
+            HostData::I16(v) => Ok(&mut v[w.start..w.start + w.len]),
+            _ => Err(storage_mismatch(OP, dtype)),
+        }
+    }
+
+    /// The contiguous `I32` window, borrowed.
+    pub fn i32_slice(&self) -> Result<&[i32], OjasError> {
+        const OP: &str = "Tensor::i32_slice";
+        self.expect_dtype(OP, DType::I32)?;
+        let w = self.host_window(OP)?;
+        match self.host_data(OP)? {
+            HostData::I32(v) => Ok(&v[w.start..w.start + w.len]),
+            _ => Err(storage_mismatch(OP, self.dtype)),
+        }
+    }
+
+    /// The contiguous `I32` window, mutable.
+    pub fn i32_slice_mut(&mut self) -> Result<&mut [i32], OjasError> {
+        const OP: &str = "Tensor::i32_slice_mut";
+        self.expect_dtype(OP, DType::I32)?;
+        let w = self.host_window(OP)?;
+        let dtype = self.dtype;
+        match self.host_data_mut(OP)? {
+            HostData::I32(v) => Ok(&mut v[w.start..w.start + w.len]),
+            _ => Err(storage_mismatch(OP, dtype)),
+        }
+    }
+
+    /// The contiguous `I64` window, borrowed.
+    pub fn i64_slice(&self) -> Result<&[i64], OjasError> {
+        const OP: &str = "Tensor::i64_slice";
+        self.expect_dtype(OP, DType::I64)?;
+        let w = self.host_window(OP)?;
+        match self.host_data(OP)? {
+            HostData::I64(v) => Ok(&v[w.start..w.start + w.len]),
+            _ => Err(storage_mismatch(OP, self.dtype)),
+        }
+    }
+
+    /// The contiguous `I64` window, mutable.
+    pub fn i64_slice_mut(&mut self) -> Result<&mut [i64], OjasError> {
+        const OP: &str = "Tensor::i64_slice_mut";
+        self.expect_dtype(OP, DType::I64)?;
+        let w = self.host_window(OP)?;
+        let dtype = self.dtype;
+        match self.host_data_mut(OP)? {
+            HostData::I64(v) => Ok(&mut v[w.start..w.start + w.len]),
+            _ => Err(storage_mismatch(OP, dtype)),
+        }
+    }
+
+    /// The contiguous `U8` window, borrowed.
+    pub fn u8_slice(&self) -> Result<&[u8], OjasError> {
+        const OP: &str = "Tensor::u8_slice";
+        self.expect_dtype(OP, DType::U8)?;
+        let w = self.host_window(OP)?;
+        match self.host_data(OP)? {
+            HostData::U8(v) => Ok(&v[w.start..w.start + w.len]),
+            _ => Err(storage_mismatch(OP, self.dtype)),
+        }
+    }
+
+    /// The contiguous `U8` window, mutable.
+    pub fn u8_slice_mut(&mut self) -> Result<&mut [u8], OjasError> {
+        const OP: &str = "Tensor::u8_slice_mut";
+        self.expect_dtype(OP, DType::U8)?;
+        let w = self.host_window(OP)?;
+        let dtype = self.dtype;
+        match self.host_data_mut(OP)? {
+            HostData::U8(v) => Ok(&mut v[w.start..w.start + w.len]),
+            _ => Err(storage_mismatch(OP, dtype)),
+        }
+    }
+
+    /// The contiguous `Bool` window as raw bytes (`0`/`1`), borrowed.
+    pub fn bool_slice(&self) -> Result<&[u8], OjasError> {
+        const OP: &str = "Tensor::bool_slice";
+        self.expect_dtype(OP, DType::Bool)?;
+        let w = self.host_window(OP)?;
+        match self.host_data(OP)? {
+            HostData::U8(v) => Ok(&v[w.start..w.start + w.len]),
+            _ => Err(storage_mismatch(OP, self.dtype)),
+        }
+    }
+
+    /// The contiguous `Bool` window as raw bytes (`0`/`1`), mutable.
+    pub fn bool_slice_mut(&mut self) -> Result<&mut [u8], OjasError> {
+        const OP: &str = "Tensor::bool_slice_mut";
+        self.expect_dtype(OP, DType::Bool)?;
+        let w = self.host_window(OP)?;
+        let dtype = self.dtype;
+        match self.host_data_mut(OP)? {
+            HostData::U8(v) => Ok(&mut v[w.start..w.start + w.len]),
+            _ => Err(storage_mismatch(OP, dtype)),
+        }
+    }
+
+    /// The contiguous `Fp8E4M3` or `Fp8E5M2` window as raw bytes, borrowed.
+    pub fn fp8_slice(&self) -> Result<&[u8], OjasError> {
+        const OP: &str = "Tensor::fp8_slice";
+        if !self.dtype.is_fp8() {
+            return Err(OjasError::Dtype {
+                op: OP,
+                expected: DType::Fp8E4M3,
+                got: self.dtype,
+            });
+        }
+        let w = self.host_window(OP)?;
+        match self.host_data(OP)? {
+            HostData::U8(v) => Ok(&v[w.start..w.start + w.len]),
+            _ => Err(storage_mismatch(OP, self.dtype)),
+        }
+    }
+
+    /// The contiguous `Fp8E4M3` or `Fp8E5M2` window as raw bytes, mutable.
+    pub fn fp8_slice_mut(&mut self) -> Result<&mut [u8], OjasError> {
+        const OP: &str = "Tensor::fp8_slice_mut";
+        if !self.dtype.is_fp8() {
+            return Err(OjasError::Dtype {
+                op: OP,
+                expected: DType::Fp8E4M3,
+                got: self.dtype,
+            });
+        }
+        let w = self.host_window(OP)?;
+        let dtype = self.dtype;
+        match self.host_data_mut(OP)? {
+            HostData::U8(v) => Ok(&mut v[w.start..w.start + w.len]),
+            _ => Err(storage_mismatch(OP, dtype)),
+        }
+    }
+
+    /// Contiguous `F64` elements in row-major order.
+    pub fn to_f64_vec(&self) -> Result<Vec<f64>, OjasError> {
+        try_copy(self.f64_slice()?)
+    }
+
+    /// Contiguous `I8` elements in row-major order.
+    pub fn to_i8_vec(&self) -> Result<Vec<i8>, OjasError> {
+        try_copy(self.i8_slice()?)
+    }
+
+    /// Contiguous `I16` elements in row-major order.
+    pub fn to_i16_vec(&self) -> Result<Vec<i16>, OjasError> {
+        try_copy(self.i16_slice()?)
+    }
+
+    /// Contiguous `I32` elements in row-major order.
+    pub fn to_i32_vec(&self) -> Result<Vec<i32>, OjasError> {
+        try_copy(self.i32_slice()?)
+    }
+
+    /// Contiguous `I64` elements in row-major order.
+    pub fn to_i64_vec(&self) -> Result<Vec<i64>, OjasError> {
+        try_copy(self.i64_slice()?)
+    }
+
+    /// Contiguous `U8` elements in row-major order.
+    pub fn to_u8_vec(&self) -> Result<Vec<u8>, OjasError> {
+        try_copy(self.u8_slice()?)
+    }
+
+    /// Contiguous `Bool` elements in row-major order.
+    pub fn to_bool_vec(&self) -> Result<Vec<bool>, OjasError> {
+        Ok(self.bool_slice()?.iter().map(|&b| b != 0).collect())
+    }
+
+    /// Contiguous `F16` bit patterns in row-major order.
+    pub fn to_f16_bits_vec(&self) -> Result<Vec<u16>, OjasError> {
+        try_copy(self.f16_slice()?)
+    }
+
+    /// Contiguous `Fp8E4M3` or `Fp8E5M2` bit patterns in row-major order.
+    pub fn to_fp8_bits_vec(&self) -> Result<Vec<u8>, OjasError> {
+        try_copy(self.fp8_slice()?)
+    }
+
+    /// Return a [`StridedDescriptor`] describing this tensor's shape, element
+    /// strides, byte offset, dtype, device placement, and contiguity.
+    ///
+    /// Unlike [`Tensor::f32_slice`] or [`Tensor::to_ne_bytes`], this accepts
+    /// non-contiguous strided views on both host and device so they can be
+    /// passed directly to backend operator dispatch layers.
+    pub fn strided_descriptor(&self) -> Result<StridedDescriptor, OjasError> {
+        Ok(StridedDescriptor {
+            shape: self.shape.to_vec(),
+            strides: self.strides.to_vec(),
+            byte_offset: self.byte_offset,
+            dtype: self.dtype,
+            device: self.device(),
+            is_contiguous: self.is_contiguous()?,
+            num_elements: self.num_elements()?,
+        })
+    }
+
+    /// Encode this host tensor's logical elements in row-major order into
+    /// contiguous native-endian bytes, supporting arbitrary strided views.
+    pub fn strided_to_ne_bytes(&self) -> Result<Vec<u8>, OjasError> {
+        const OP: &str = "Tensor::strided_to_ne_bytes";
+        if self.is_contiguous()? {
+            return self.to_ne_bytes();
+        }
+        let n = self.num_elements()?;
+        let elem_size = self.dtype.size();
+        let total_bytes = n
+            .checked_mul(elem_size)
+            .ok_or_else(|| OjasError::OutOfRange {
+                op: OP,
+                detail: "strided byte length overflows usize".to_string(),
+            })?;
+        let mut out = Vec::new();
+        if out.try_reserve_exact(total_bytes).is_err() {
+            return Err(OjasError::CapacityExceeded {
+                requested: total_bytes as u64,
+                cap: 0,
+                live: 0,
+            });
+        }
+        let base_elem = self.byte_offset / elem_size;
+        let data = self.host_data(OP)?;
+        let rank = self.shape.len();
+        let mut coords = vec![0usize; rank];
+        for _ in 0..n {
+            let mut idx = base_elem;
+            for d in 0..rank {
+                idx = idx
+                    .checked_add(coords[d].checked_mul(self.strides[d]).ok_or_else(|| {
+                        OjasError::OutOfRange {
+                            op: OP,
+                            detail: "strided index overflows".to_string(),
+                        }
+                    })?)
+                    .ok_or_else(|| OjasError::OutOfRange {
+                        op: OP,
+                        detail: "strided index overflows".to_string(),
+                    })?;
+            }
+            match data {
+                HostData::F32(v) => out.extend_from_slice(&v[idx].to_ne_bytes()),
+                HostData::F64(v) => out.extend_from_slice(&v[idx].to_ne_bytes()),
+                HostData::U32(v) => out.extend_from_slice(&v[idx].to_ne_bytes()),
+                HostData::Half(v) => out.extend_from_slice(&v[idx].to_ne_bytes()),
+                HostData::I8(v) => out.extend_from_slice(&v[idx].to_ne_bytes()),
+                HostData::I16(v) => out.extend_from_slice(&v[idx].to_ne_bytes()),
+                HostData::I32(v) => out.extend_from_slice(&v[idx].to_ne_bytes()),
+                HostData::I64(v) => out.extend_from_slice(&v[idx].to_ne_bytes()),
+                HostData::U8(v) => out.push(v[idx]),
+            }
+            for d in (0..rank).rev() {
+                coords[d] += 1;
+                if coords[d] < self.shape[d] {
+                    break;
+                }
+                coords[d] = 0;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Materialize a host tensor (contiguous or strided) into a contiguous host
+    /// tensor charged to `budget`. If already contiguous on host, returns a
+    /// shared clone with no allocation.
+    pub fn materialize_contiguous(&self, budget: &Budget) -> Result<Self, OjasError> {
+        const OP: &str = "Tensor::materialize_contiguous";
+        if let Some(backend) = self.device() {
+            return Err(OjasError::Placement {
+                op: OP,
+                expected: None,
+                found: Some(backend),
+            });
+        }
+        if self.is_contiguous()? {
+            return Ok(self.clone());
+        }
+        let ne_bytes = self.strided_to_ne_bytes()?;
+        let nbytes = ne_bytes.len();
+        let nbytes_u64 = u64_len(nbytes, OP)?;
+        let reservation = budget.try_reserve(nbytes_u64)?;
+        let Some(mut data) = HostData::try_with_capacity(self.dtype, nbytes / self.dtype.size())
+        else {
+            drop(reservation);
+            return Err(OjasError::CapacityExceeded {
+                requested: nbytes_u64,
+                cap: budget.cap_bytes(),
+                live: budget.live_bytes()?,
+            });
+        };
+        data.extend_decoded(&ne_bytes, Endian::Native);
+        let strides = contiguous_strides(&self.shape)?;
+        let tensor = Self {
+            storage: Arc::new(Storage::new(Payload::Host(data), reservation)),
+            shape: self.shape.clone(),
+            strides: strides.into_boxed_slice(),
+            dtype: self.dtype,
+            byte_offset: 0,
+        };
+        tensor.check_window()?;
+        Ok(tensor)
+    }
+
+    /// Check whether all elements of a host tensor (of any dtype, contiguous or
+    /// strided) are finite. Integer and `Bool` dtypes are always finite.
+    pub fn all_finite_any_dtype(&self) -> Result<bool, OjasError> {
+        const OP: &str = "Tensor::all_finite_any_dtype";
+        if !self.dtype.is_floating() {
+            // Still verify host placement.
+            let _ = self.host_data(OP)?;
+            return Ok(true);
+        }
+        if !self.is_contiguous()? {
+            let n = self.num_elements()?;
+            let elem_size = self.dtype.size();
+            let base_elem = self.byte_offset / elem_size;
+            let data = self.host_data(OP)?;
+            let rank = self.shape.len();
+            let mut coords = vec![0usize; rank];
+            for _ in 0..n {
+                let mut idx = base_elem;
+                for d in 0..rank {
+                    idx += coords[d] * self.strides[d];
+                }
+                let ok = match (data, self.dtype) {
+                    (HostData::F32(v), DType::F32) => v[idx].is_finite(),
+                    (HostData::F64(v), DType::F64) => v[idx].is_finite(),
+                    (HostData::Half(v), DType::Bf16) => crate::dtype::bf16_is_finite(v[idx]),
+                    (HostData::Half(v), DType::F16) => crate::dtype::f16_is_finite(v[idx]),
+                    (HostData::U8(v), DType::Fp8E4M3) => crate::dtype::fp8_e4m3_is_finite(v[idx]),
+                    (HostData::U8(v), DType::Fp8E5M2) => crate::dtype::fp8_e5m2_is_finite(v[idx]),
+                    _ => return Err(storage_mismatch(OP, self.dtype)),
+                };
+                if !ok {
+                    return Ok(false);
+                }
+                for d in (0..rank).rev() {
+                    coords[d] += 1;
+                    if coords[d] < self.shape[d] {
+                        break;
+                    }
+                    coords[d] = 0;
+                }
+            }
+            return Ok(true);
+        }
+        let w = self.host_window(OP)?;
+        let range = w.start..w.start + w.len;
+        Ok(match (self.host_data(OP)?, self.dtype) {
+            (HostData::F32(v), DType::F32) => f32_all_finite(&v[range]),
+            (HostData::F64(v), DType::F64) => v[range].iter().all(|x| x.is_finite()),
+            (HostData::Half(v), DType::Bf16) => {
+                v[range].iter().all(|&b| crate::dtype::bf16_is_finite(b))
+            }
+            (HostData::Half(v), DType::F16) => {
+                v[range].iter().all(|&b| crate::dtype::f16_is_finite(b))
+            }
+            (HostData::U8(v), DType::Fp8E4M3) => v[range]
+                .iter()
+                .all(|&b| crate::dtype::fp8_e4m3_is_finite(b)),
+            (HostData::U8(v), DType::Fp8E5M2) => v[range]
+                .iter()
+                .all(|&b| crate::dtype::fp8_e5m2_is_finite(b)),
+            _ => return Err(storage_mismatch(OP, self.dtype)),
+        })
     }
 
     /// The contiguous `F32` window, borrowed. Refusals, in order: dtype,
@@ -1339,18 +1787,18 @@ impl Tensor {
         let range = w.start..w.start + w.len;
         Ok(match (self.host_data(OP)?, self.dtype) {
             (HostData::F32(v), DType::F32) => HostSlice::F32(&v[range]),
+            (HostData::F64(v), DType::F64) => HostSlice::F64(&v[range]),
             (HostData::U32(v), DType::U32) => HostSlice::U32(&v[range]),
             (HostData::Half(v), DType::Bf16) => HostSlice::Bf16(&v[range]),
             (HostData::Half(v), DType::F16) => HostSlice::F16(&v[range]),
-            (HostData::F64(v), DType::F64) => HostSlice::F64(&v[range]),
             (HostData::I8(v), DType::I8) => HostSlice::I8(&v[range]),
             (HostData::I16(v), DType::I16) => HostSlice::I16(&v[range]),
             (HostData::I32(v), DType::I32) => HostSlice::I32(&v[range]),
             (HostData::I64(v), DType::I64) => HostSlice::I64(&v[range]),
-            (HostData::Bytes(v), DType::U8) => HostSlice::U8(&v[range]),
-            (HostData::Bytes(v), DType::Bool) => HostSlice::Bool(&v[range]),
-            (HostData::Bytes(v), DType::Fp8E4M3) => HostSlice::Fp8E4M3(&v[range]),
-            (HostData::Bytes(v), DType::Fp8E5M2) => HostSlice::Fp8E5M2(&v[range]),
+            (HostData::U8(v), DType::U8) => HostSlice::U8(&v[range]),
+            (HostData::U8(v), DType::Bool) => HostSlice::Bool(&v[range]),
+            (HostData::U8(v), DType::Fp8E4M3) => HostSlice::Fp8E4M3(&v[range]),
+            (HostData::U8(v), DType::Fp8E5M2) => HostSlice::Fp8E5M2(&v[range]),
             _ => return Err(storage_mismatch(OP, self.dtype)),
         })
     }
@@ -1378,6 +1826,12 @@ impl Tensor {
                     *slot = x.to_ne_bytes();
                 }
             }
+            HostData::F64(v) => {
+                let (slots, _) = dst.as_chunks_mut::<8>();
+                for (slot, x) in slots.iter_mut().zip(&v[w.start..w.start + w.len]) {
+                    *slot = x.to_ne_bytes();
+                }
+            }
             HostData::U32(v) => {
                 let (slots, _) = dst.as_chunks_mut::<4>();
                 for (slot, x) in slots.iter_mut().zip(&v[w.start..w.start + w.len]) {
@@ -1390,15 +1844,9 @@ impl Tensor {
                     *slot = x.to_ne_bytes();
                 }
             }
-            HostData::F64(v) => {
-                let (slots, _) = dst.as_chunks_mut::<8>();
-                for (slot, x) in slots.iter_mut().zip(&v[w.start..w.start + w.len]) {
-                    *slot = x.to_ne_bytes();
-                }
-            }
             HostData::I8(v) => {
-                for (slot, &x) in dst.iter_mut().zip(&v[w.start..w.start + w.len]) {
-                    *slot = x as u8;
+                for (slot, x) in dst.iter_mut().zip(&v[w.start..w.start + w.len]) {
+                    *slot = *x as u8;
                 }
             }
             HostData::I16(v) => {
@@ -1419,7 +1867,7 @@ impl Tensor {
                     *slot = x.to_ne_bytes();
                 }
             }
-            HostData::Bytes(v) => {
+            HostData::U8(v) => {
                 dst.copy_from_slice(&v[w.start..w.start + w.len]);
             }
         }
@@ -1493,14 +1941,14 @@ impl Tensor {
         let range = w.start..w.start + w.len;
         match self.host_data(OP)? {
             HostData::F32(v) => walk(&v[range], per, &mut buf, f32::to_ne_bytes, &mut sink),
+            HostData::F64(v) => walk(&v[range], per, &mut buf, f64::to_ne_bytes, &mut sink),
             HostData::U32(v) => walk(&v[range], per, &mut buf, u32::to_ne_bytes, &mut sink),
             HostData::Half(v) => walk(&v[range], per, &mut buf, u16::to_ne_bytes, &mut sink),
-            HostData::F64(v) => walk(&v[range], per, &mut buf, f64::to_ne_bytes, &mut sink),
-            HostData::I8(v) => walk(&v[range], per, &mut buf, |x| [x as u8], &mut sink),
+            HostData::I8(v) => walk(&v[range], per, &mut buf, i8::to_ne_bytes, &mut sink),
             HostData::I16(v) => walk(&v[range], per, &mut buf, i16::to_ne_bytes, &mut sink),
             HostData::I32(v) => walk(&v[range], per, &mut buf, i32::to_ne_bytes, &mut sink),
             HostData::I64(v) => walk(&v[range], per, &mut buf, i64::to_ne_bytes, &mut sink),
-            HostData::Bytes(v) => walk(&v[range], per, &mut buf, |x| [x], &mut sink),
+            HostData::U8(v) => walk(&v[range], per, &mut buf, u8::to_ne_bytes, &mut sink),
         }
     }
 
@@ -1700,6 +2148,12 @@ impl Tensor {
     /// of the f32 sums differs from the same product on f32 operands.
     pub fn bf16_exact(&self) -> bool {
         self.dtype == DType::F32 && self.compute_tag() == COMPUTE_BF16
+    }
+
+    /// An `F32` tensor that [`crate::Autocast`] rounded in [`crate::AutocastMode::F16`]:
+    /// every element is an IEEE-754 f16 value widened back to f32 (`COMPUTE_F16`).
+    pub fn f16_exact(&self) -> bool {
+        self.dtype == DType::F32 && self.compute_tag() == COMPUTE_F16
     }
 
     /// Executes or returns shape.

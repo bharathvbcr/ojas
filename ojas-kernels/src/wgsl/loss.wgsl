@@ -6,7 +6,6 @@
 @group(0) @binding(4) var<storage, read> u1: array<u32>;
 @group(0) @binding(5) var<storage, read> u2: array<u32>;
 @group(0) @binding(6) var<storage, read_write> y0: array<f32>;
-@group(0) @binding(7) var<storage, read> x1: array<f32>;
 
 // One lane per output element. Words: 0 tokens*dim, 1 dim.
 // x0 = table, u0 = ids.
@@ -309,84 +308,4 @@ fn lce_grad(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: 
     }
     report(grad);
     y0[i] = grad;
-}
-
-const REG_CHUNK: u32 = 4096u;
-
-// Regression loss stage-1 partial reduction over chunks of 4096 elements.
-// Words: 0 n, 1 kind (0 = mse, 1 = l1, 2 = huber), 2 delta_bits.
-// x0 = pred, x1 = target, y0 = partials (reduced by reduce.wgsl's sum_finish).
-@compute @workgroup_size(256, 1, 1)
-fn reg_loss_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let group = flat_group(wg, nwg);
-    let n = pw(0u);
-    let kind = pw(1u);
-    let delta = pf(2u);
-    if (group >= chunks_of(n, REG_CHUNK)) { return; }
-    let start = group * REG_CHUNK;
-    var acc = 0.0;
-    for (var j = 0u; j < REG_CHUNK / 256u; j = j + 1u) {
-        let i = start + j * 256u + lid.x;
-        if (i < n) {
-            let p = x0[i];
-            let t = x1[i];
-            report(p);
-            report(t);
-            let d = p - t;
-            if (kind == 0u) {
-                acc = acc + d * d;
-            } else if (kind == 1u) {
-                acc = acc + abs(d);
-            } else {
-                let a = abs(d);
-                if (a <= delta) {
-                    acc = acc + 0.5 * a * a;
-                } else {
-                    acc = acc + delta * (a - 0.5 * delta);
-                }
-            }
-        }
-    }
-    let total = tree_sum(lid.x, acc);
-    if (lid.x == 0u) {
-        report(total);
-        y0[group] = total;
-    }
-}
-
-// Regression loss backward w.r.t. pred.
-// Words: 0 n, 1 kind (0 = mse, 1 = l1, 2 = huber), 2 delta_bits, 3 inv_n_bits.
-// x0 = pred, x1 = target, y0 = grad_pred.
-@compute @workgroup_size(256, 1, 1)
-fn reg_loss_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let i = flat_group(wg, nwg) * 256u + lid.x;
-    if (i >= pw(0u)) { return; }
-    let p = x0[i];
-    let t = x1[i];
-    report(p);
-    report(t);
-    let kind = pw(1u);
-    let delta = pf(2u);
-    let inv_n = pf(3u);
-    let d = p - t;
-    var g = 0.0;
-    if (kind == 0u) {
-        g = (2.0 * inv_n) * d;
-    } else if (kind == 1u) {
-        if (d > 0.0) {
-            g = inv_n;
-        } else if (d < 0.0) {
-            g = -inv_n;
-        }
-    } else {
-        if (abs(d) <= delta) {
-            g = d * inv_n;
-        } else if (d > 0.0) {
-            g = delta * inv_n;
-        } else {
-            g = -delta * inv_n;
-        }
-    }
-    report(g);
-    y0[i] = g;
 }

@@ -2,7 +2,7 @@
 //! and buffer allocations to an explicit [`Budget`] and initializing weights
 //! deterministically from an explicit `(seed, name)` stream.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ojas_autograd::{Tape, Var};
 use ojas_core::{stream_key, Backend, Budget, Conv2dParams, DType, OjasError, Tensor};
@@ -304,7 +304,7 @@ impl Module for Conv2d {
 /// Registers `weight`, `bias` as trainable parameters and `running_mean`,
 /// `running_var` as non-trainable buffers in [`ParamStore`] so safetensors
 /// checkpoints include all state automatically.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct BatchNorm2d {
     /// Weight (`weight`).
     pub weight: Parameter,
@@ -318,6 +318,21 @@ pub struct BatchNorm2d {
     pub momentum: f32,
     /// Eps (`eps`).
     pub eps: f32,
+    training: AtomicBool,
+}
+
+impl Clone for BatchNorm2d {
+    fn clone(&self) -> Self {
+        Self {
+            weight: self.weight.clone(),
+            bias: self.bias.clone(),
+            running_mean: self.running_mean.clone(),
+            running_var: self.running_var.clone(),
+            momentum: self.momentum,
+            eps: self.eps,
+            training: AtomicBool::new(self.training.load(Ordering::Relaxed)),
+        }
+    }
 }
 
 impl BatchNorm2d {
@@ -359,20 +374,32 @@ impl BatchNorm2d {
             running_var,
             momentum,
             eps,
+            training: AtomicBool::new(true),
         })
+    }
+
+    /// Whether this layer's internal mode flag is set to training.
+    pub fn is_training(&self) -> bool {
+        self.training.load(Ordering::Relaxed)
     }
 }
 
 impl Module for BatchNorm2d {
+    fn set_training(&self, training: bool) {
+        self.training.store(training, Ordering::Relaxed);
+    }
+
     fn forward<E: Executor>(&self, exec: &mut E, input: E::Value) -> Result<E::Value, OjasError> {
         let w = exec.param(&self.weight)?;
         let b = exec.param(&self.bias)?;
+        let training = exec.is_training() && self.is_training();
         exec.batch_norm2d(
             &input,
             &w,
             &b,
             &self.running_mean,
             &self.running_var,
+            training,
             self.momentum,
             self.eps,
         )
@@ -435,6 +462,35 @@ impl Module for GroupNorm {
     }
 }
 
+/// Evaluation executor accepted by [`Sequential::forward_eval`]: implemented
+/// for both owned [`Eval<B>`] and borrowed [`Eval<&B>`].
+pub trait EvalSequential<B: Backend> {
+    /// Place `input` on this evaluator's backend before running the sequence.
+    fn place_input(&self, input: &Tensor) -> Result<Tensor, OjasError>;
+    /// Run a single type-erased layer in evaluation mode.
+    fn eval_layer(&mut self, layer: &dyn AnyModule<B>, input: Tensor) -> Result<Tensor, OjasError>;
+}
+
+impl<B: Backend> EvalSequential<B> for Eval<B> {
+    fn place_input(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.place(input)
+    }
+
+    fn eval_layer(&mut self, layer: &dyn AnyModule<B>, input: Tensor) -> Result<Tensor, OjasError> {
+        layer.forward_eval(self, input)
+    }
+}
+
+impl<B: Backend> EvalSequential<B> for Eval<&B> {
+    fn place_input(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.place(input)
+    }
+
+    fn eval_layer(&mut self, layer: &dyn AnyModule<B>, input: Tensor) -> Result<Tensor, OjasError> {
+        layer.forward_eval_ref(self, input)
+    }
+}
+
 /// Sequential container executing a list of heterogeneous modules in order on
 /// either [`Tape`] or [`Eval`].
 pub struct Sequential<B: Backend> {
@@ -469,6 +525,23 @@ impl<B: Backend> Sequential<B> {
         self.layers.is_empty()
     }
 
+    /// Set training mode on all child layers in this sequence.
+    pub fn set_training(&self, training: bool) {
+        for layer in &self.layers {
+            layer.set_training(training);
+        }
+    }
+
+    /// Switch all child layers into training mode.
+    pub fn train(&self) {
+        self.set_training(true);
+    }
+
+    /// Switch all child layers into evaluation mode.
+    pub fn eval(&self) {
+        self.set_training(false);
+    }
+
     /// Executes or returns forward tape.
     pub fn forward_tape(&self, tape: &mut Tape<B>, mut input: Var) -> Result<Var, OjasError> {
         for layer in &self.layers {
@@ -478,10 +551,14 @@ impl<B: Backend> Sequential<B> {
     }
 
     /// Executes or returns forward eval.
-    pub fn forward_eval(&self, eval: &mut Eval<B>, mut input: Tensor) -> Result<Tensor, OjasError> {
-        input = eval.place(&input)?;
+    pub fn forward_eval<E: EvalSequential<B>>(
+        &self,
+        eval: &mut E,
+        mut input: Tensor,
+    ) -> Result<Tensor, OjasError> {
+        input = eval.place_input(&input)?;
         for layer in &self.layers {
-            input = layer.forward_eval(eval, input)?;
+            input = eval.eval_layer(&**layer, input)?;
         }
         Ok(input)
     }
@@ -548,8 +625,8 @@ impl Module for Tanh {
     }
 }
 
-/// Deterministic seeded inverted dropout. Active on [`Tape`] (training),
-/// identity on [`Eval`] (inference).
+/// Deterministic seeded inverted dropout. Active on [`Tape`] when this
+/// layer's training flag is `true`, identity in eval mode or on [`Eval`].
 #[derive(Debug)]
 pub struct Dropout {
     /// P (`p`).
@@ -557,6 +634,7 @@ pub struct Dropout {
     /// Seed (`seed`).
     pub seed: u64,
     stream: AtomicU64,
+    training: AtomicBool,
 }
 
 impl Dropout {
@@ -575,13 +653,23 @@ impl Dropout {
             p,
             seed,
             stream: AtomicU64::new(stream),
+            training: AtomicBool::new(true),
         })
+    }
+
+    /// Whether this layer's internal mode flag is set to training.
+    pub fn is_training(&self) -> bool {
+        self.training.load(Ordering::Relaxed)
     }
 }
 
 impl Module for Dropout {
+    fn set_training(&self, training: bool) {
+        self.training.store(training, Ordering::Relaxed);
+    }
+
     fn forward<E: Executor>(&self, exec: &mut E, input: E::Value) -> Result<E::Value, OjasError> {
-        if !exec.is_training() || self.p == 0.0 {
+        if !(exec.is_training() && self.is_training()) || self.p == 0.0 {
             return Ok(input);
         }
         let s = self.stream.fetch_add(1, Ordering::Relaxed);

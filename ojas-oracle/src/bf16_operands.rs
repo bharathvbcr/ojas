@@ -55,6 +55,11 @@ pub struct Bf16Report {
     /// table call was refused with [`OjasError::Dtype`] and counted in
     /// `refusals`.
     pub table_lane: bool,
+    /// Whether the backend accepts homogeneous `Bf16` on pointwise, RoPE, and
+    /// data-movement ops (`silu_forward`, `rope_half_split_forward`,
+    /// `permute`). Without it, those three calls were refused with
+    /// [`OjasError::Dtype`] and counted in `refusals`.
+    pub pointwise_lane: bool,
     /// Whether the windowed causal-SDPA case ran. Without a sliding-window
     /// lane, the all-`F32` windowed call and every `Bf16` mix of it (forward
     /// and backward, packed and offset) were refused with
@@ -513,6 +518,9 @@ fn windowless<B: Backend + ?Sized>(
 /// A named call that must be refused.
 type Refusal<'a> = (&'a str, Box<dyn Fn() -> Result<(), OjasError> + 'a>);
 
+/// A named call returning a single tensor.
+type TensorCall<'a> = (&'a str, Box<dyn Fn() -> Result<Tensor, OjasError> + 'a>);
+
 /// The tied table at `[vocab, dim]`: `embedding_forward` and
 /// `embedding_backward` over `ids`, and `linear_cross_entropy_mean` of an
 /// `[rows, dim]` input over every target, at a chunk of one vocabulary
@@ -669,10 +677,10 @@ fn other_ops_refuse<B: Backend + ?Sized>(
     let wf = up_f32(&w, &[8]).map_err(ojas(CHECK))?;
     let rope = [1usize, 4, 2, 8];
     let rb = up_bf16(&values(64, 13, 1.0), &rope).map_err(ojas(CHECK))?;
-    let cos = up_f32(&values(16, 14, 1.0), &[4, 4]).map_err(ojas(CHECK))?;
-    let sin = up_f32(&values(16, 15, 1.0), &[4, 4]).map_err(ojas(CHECK))?;
+    let cos = up_f32(&values(32, 14, 1.0), &[4, 8]).map_err(ojas(CHECK))?;
+    let sin = up_f32(&values(32, 15, 1.0), &[4, 8]).map_err(ojas(CHECK))?;
     let lambda = up_f32(&[0.5], &[]).map_err(ojas(CHECK))?;
-    let calls: Vec<Refusal<'_>> = vec![
+    let always_refused: Vec<Refusal<'_>> = vec![
         (
             "embedding_backward grad_output",
             Box::new(|| b.embedding_backward(&table, &ids, &xb).map(|_| ())),
@@ -700,11 +708,6 @@ fn other_ops_refuse<B: Backend + ?Sized>(
             Box::new(|| b.rms_norm_forward(&xf, &wb, 1e-6).map(|_| ())),
         ),
         (
-            "rope_half_split_forward x",
-            Box::new(|| b.rope_half_split_forward(&rb, &cos, &sin).map(|_| ())),
-        ),
-        ("silu_forward", Box::new(|| b.silu_forward(&xb).map(|_| ()))),
-        (
             "silu_backward",
             Box::new(|| b.silu_backward(&xf, &xb).map(|_| ())),
         ),
@@ -731,14 +734,72 @@ fn other_ops_refuse<B: Backend + ?Sized>(
             "cross_entropy_mean_forward logits",
             Box::new(|| b.cross_entropy_mean_forward(&xb, &ids, None).map(|_| ())),
         ),
-        ("permute", Box::new(|| b.permute(&xb, &[1, 0]).map(|_| ()))),
         ("cast_bf16", Box::new(|| b.cast_bf16(&xb).map(|_| ()))),
     ];
-    for (name, call) in calls {
+    for (name, call) in always_refused {
         match call() {
             Err(OjasError::Dtype { .. }) => report.refusals += 1,
             Err(e) => return Err(fail(CHECK, format!("{name}: expected Dtype, got {e}"))),
             Ok(()) => return Err(fail(CHECK, format!("{name}: a Bf16 operand was accepted"))),
+        }
+    }
+    // Homogeneous Bf16 on pointwise, RoPE, and movement ops: backends with
+    // native bf16 pointwise kernels accept all three and return Bf16; backends
+    // without that lane refuse all three with `OjasError::Dtype`.
+    let pointwise_rest: Vec<TensorCall<'_>> = vec![
+        (
+            "rope_half_split_forward x",
+            Box::new(|| b.rope_half_split_forward(&rb, &cos, &sin)),
+        ),
+        ("permute", Box::new(|| b.permute(&xb, &[1, 0]))),
+    ];
+    match b.silu_forward(&xb) {
+        Err(OjasError::Dtype { .. }) => {
+            report.refusals += 1;
+            for (name, call) in pointwise_rest {
+                match call() {
+                    Err(OjasError::Dtype { .. }) => report.refusals += 1,
+                    Err(e) => return Err(fail(CHECK, format!("{name}: expected Dtype, got {e}"))),
+                    Ok(_) => {
+                        return Err(fail(
+                            CHECK,
+                            format!("{name}: accepted Bf16 while silu_forward refused it"),
+                        ))
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            return Err(fail(
+                CHECK,
+                format!("silu_forward: expected Dtype or Bf16 output, got {e}"),
+            ))
+        }
+        Ok(out) => {
+            if out.dtype() != DType::Bf16 {
+                return Err(fail(
+                    CHECK,
+                    format!("silu_forward: expected Bf16 output, got {:?}", out.dtype()),
+                ));
+            }
+            report.pointwise_lane = true;
+            for (name, call) in pointwise_rest {
+                match call() {
+                    Ok(t) if t.dtype() == DType::Bf16 => {}
+                    Ok(t) => {
+                        return Err(fail(
+                            CHECK,
+                            format!("{name}: expected Bf16 output, got {:?}", t.dtype()),
+                        ))
+                    }
+                    Err(e) => {
+                        return Err(fail(
+                            CHECK,
+                            format!("{name}: refused Bf16 while silu_forward accepted it: {e}"),
+                        ))
+                    }
+                }
+            }
         }
     }
     Ok(())

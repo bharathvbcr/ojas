@@ -474,3 +474,96 @@ fn a_frozen_input_of_linear_bias_gives_the_weight_and_bias_the_full_paths_gradie
     assert_eq!(frozen_w, live_w, "dW bits");
     assert_eq!(frozen_b, live_b, "db bits");
 }
+
+#[test]
+fn detach_shares_storage_yields_frozen_and_stops_gradient() {
+    let budget = Budget::new(BIG);
+    let mut tape = Tape::new(CpuBackend::new(budget.clone()).with_numerics(Numerics::Exact));
+    let x = tape.leaf(t(&budget, 11, &[3, 4])).unwrap();
+    let h = tape.relu(x).unwrap();
+
+    let live_before = budget.live_bytes().unwrap();
+    let d = tape.detach(h).unwrap();
+    let live_after = budget.live_bytes().unwrap();
+
+    assert_eq!(
+        live_after, live_before,
+        "detach must share storage with zero copy"
+    );
+    assert!(tape.value(d).unwrap().shares_allocation());
+    assert_eq!(bits(tape.value(d).unwrap()), bits(tape.value(h).unwrap()));
+
+    let d_flat = tape.reshape(d, &[12]).unwrap();
+    let d_perm = tape.permute(d, &[1, 0]).unwrap();
+
+    // Combine detached branch (weight 5.0) and attached branch (weight 3.0).
+    let lhs = tape.scale(d, 5.0).unwrap();
+    let rhs = tape.scale(h, 3.0).unwrap();
+    let sum = tape.add(lhs, rhs).unwrap();
+    let seed = ones_like(&budget, tape.value(sum).unwrap().shape());
+    tape.backward_with_grad(sum, seed).unwrap();
+
+    assert!(matches!(tape.grad(d).unwrap(), Grad::Frozen));
+    assert!(matches!(tape.take_grad(d).unwrap(), Grad::Frozen));
+    assert!(matches!(tape.grad(d_flat).unwrap(), Grad::Frozen));
+    assert!(matches!(tape.grad(d_perm).unwrap(), Grad::Frozen));
+
+    let gx = tape
+        .grad(x)
+        .unwrap()
+        .present()
+        .unwrap()
+        .to_f32_vec()
+        .unwrap();
+    let xv = tape.value(x).unwrap().to_f32_vec().unwrap();
+    for (g, v) in gx.iter().zip(&xv) {
+        let expected: f32 = if *v > 0.0 { 3.0 } else { 0.0 };
+        assert_eq!(g.to_bits(), expected.to_bits());
+    }
+
+    // Verify into_backend consumes the tape cleanly.
+    let _be = tape.into_backend();
+}
+
+#[test]
+fn detach_works_inside_checkpoint_body() {
+    let budget = Budget::new(BIG);
+    let xv = t(&budget, 17, &[4, 8]);
+
+    // Reference without checkpoint.
+    let (ref_out, ref_gx) = {
+        let mut tape = Tape::new(CpuBackend::new(budget.clone()).with_numerics(Numerics::Exact));
+        let x = tape.leaf(xv.clone()).unwrap();
+        let h = tape.relu(x).unwrap();
+        let d = tape.detach(h).unwrap();
+        let y = tape.add(h, d).unwrap();
+        let seed = ones_like(&budget, tape.value(y).unwrap().shape());
+        tape.backward_with_grad(y, seed).unwrap();
+        (
+            bits(tape.value(y).unwrap()),
+            bits(tape.grad(x).unwrap().present().unwrap()),
+        )
+    };
+
+    // With checkpoint around the detach.
+    let (ckpt_out, ckpt_gx) = {
+        let mut tape = Tape::new(CpuBackend::new(budget.clone()).with_numerics(Numerics::Exact));
+        let x = tape.leaf(xv).unwrap();
+        let y = tape
+            .checkpoint(|t| {
+                let h = t.relu(x)?;
+                let d = t.detach(h)?;
+                Ok(vec![t.add(h, d)?])
+            })
+            .unwrap()[0];
+        let seed = ones_like(&budget, tape.value(y).unwrap().shape());
+        tape.backward_with_grad(y, seed).unwrap();
+        (
+            bits(tape.value(y).unwrap()),
+            bits(tape.grad(x).unwrap().present().unwrap()),
+        )
+    };
+
+    assert_eq!(ckpt_out, ref_out);
+    assert_eq!(ckpt_gx, ref_gx);
+}
