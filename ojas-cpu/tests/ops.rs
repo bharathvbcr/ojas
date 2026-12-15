@@ -709,13 +709,41 @@ fn silu_mul_residual_and_adversarial() {
 
     assert_shape(cpu.silu_forward(&empty_f32(&cpu)));
     assert_nonfinite(cpu.silu_forward(&nan_f32(&cpu)));
-    assert_shape(cpu.silu_forward(&noncontig(&cpu)));
-    assert_shape(cpu.mul_forward(&a, &f32t(&cpu, &[1.0], &[1])));
+    assert_eq!(
+        cpu.silu_forward(&noncontig(&cpu))
+            .unwrap()
+            .to_f32_vec()
+            .unwrap(),
+        cpu.silu_forward(&f32t(&cpu, &[1.0, 3.0], &[2]))
+            .unwrap()
+            .to_f32_vec()
+            .unwrap()
+    );
+    assert_eq!(
+        cpu.mul_forward(&a, &f32t(&cpu, &[1.0], &[1]))
+            .unwrap()
+            .to_f32_vec()
+            .unwrap(),
+        vec![2.0, -3.0]
+    );
+    assert_shape(cpu.mul_forward(&a, &f32t(&cpu, &[1.0, 2.0, 3.0], &[3])));
     assert_shape(cpu.residual_add_forward(&a, &empty_f32(&cpu)));
     assert_nonfinite(cpu.residual_add_forward(&nan_f32(&cpu), &f32t(&cpu, &[1.0, 1.0], &[2])));
-    assert_shape(cpu.residual_add_forward(&noncontig(&cpu), &a));
+    assert_eq!(
+        cpu.residual_add_forward(&noncontig(&cpu), &a)
+            .unwrap()
+            .to_f32_vec()
+            .unwrap(),
+        vec![3.0, 0.0]
+    );
     assert_nonfinite(cpu.mul_forward(&nan_f32(&cpu), &f32t(&cpu, &[1.0, 1.0], &[2])));
-    assert_shape(cpu.mul_forward(&noncontig(&cpu), &a));
+    assert_eq!(
+        cpu.mul_forward(&noncontig(&cpu), &a)
+            .unwrap()
+            .to_f32_vec()
+            .unwrap(),
+        vec![2.0, -9.0]
+    );
 
     let budget = Budget::new(8);
     let tight = CpuBackend::new(budget.clone());

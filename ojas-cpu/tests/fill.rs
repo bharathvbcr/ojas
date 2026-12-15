@@ -190,10 +190,17 @@ fn shapes_dtypes_and_budgets_are_refused_with_the_neighbours_variants() {
     assert_capacity(cpu.fill(&[1 << 62], DType::Bf16, 1.0));
     // A zero extent is a shape error for every dtype, F16 included.
     assert_shape(cpu.fill(&[2, 0], DType::F16, 1.0));
-    // F16 has no host storage here.
-    match cpu.fill(&[2], DType::F16, 1.0) {
+    // F16 is supported on CPU fill; unsupported dtypes (e.g. F64) are refused.
+    let f16_fill = cpu.fill(&[2], DType::F16, 1.0).unwrap();
+    assert_eq!(f16_fill.dtype(), DType::F16);
+    assert_eq!(
+        cpu.to_f32(&f16_fill).unwrap().to_f32_vec().unwrap(),
+        vec![1.0, 1.0]
+    );
+    drop(f16_fill);
+    match cpu.fill(&[2], DType::F64, 1.0) {
         Err(OjasError::Dtype { op, expected, got }) => {
-            assert_eq!((op, expected, got), ("fill", DType::F32, DType::F16))
+            assert_eq!((op, expected, got), ("fill", DType::F32, DType::F64))
         }
         other => panic!("expected Dtype, got {other:?}"),
     }
