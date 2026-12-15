@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use ojas_core::Budget;
 use ojas_data::{
-    DataCursor, MultiShardPacker, PackedSamplerConfig, PackedSamplerState, PrefetchSampler,
+    DataCursor, MultiShardPacker, PackedPrefetchSampler, PackedSamplerConfig, PackedSamplerState,
     TokenBin, PACKED_STATE_VERSION,
 };
 use ojas_io::sha256::sha256_hex;
@@ -133,7 +133,7 @@ fn multi_shard_packer_and_prefetch_sampler_match_and_split_on_eos() {
         MultiShardPacker::new(shards.clone(), cfg.clone(), budget.clone()).unwrap();
     let expected_state = sync_packer.state();
 
-    let mut async_sampler = PrefetchSampler::spawn(
+    let mut async_sampler = PackedPrefetchSampler::spawn(
         shards.clone(),
         cfg.clone(),
         DataCursor::default(),
@@ -166,7 +166,7 @@ fn multi_shard_packer_and_prefetch_sampler_match_and_split_on_eos() {
 
     // Resume from batch 3's cursor and confirm exact determinism for batches 4..8.
     let resume_cursor = sync_batches[3].cursor;
-    let mut resumed = PrefetchSampler::spawn(
+    let mut resumed = PackedPrefetchSampler::spawn(
         shards,
         cfg,
         resume_cursor,

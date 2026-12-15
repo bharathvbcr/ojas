@@ -420,6 +420,30 @@ impl ConsumedPrefix {
         self.n += 1;
     }
 
+    /// Fold an 8-byte big-endian `index` followed by little-endian `u32` slices without
+    /// heap-allocating temporary byte vectors. Produces the exact same digest as calling
+    /// [`ConsumedPrefix::fold`] with `[&index.to_be_bytes(), &le_bytes(s0), ...]`.
+    pub fn fold_index_and_u32_slices(&mut self, index: u64, slices: &[&[u32]]) {
+        let n_parts = 1 + slices.len();
+        let mut head = [0u8; 5];
+        head[1..5].copy_from_slice(&(n_parts as u32).to_be_bytes());
+        self.hasher.update(&head);
+        self.hasher.update(&8u64.to_be_bytes());
+        self.hasher.update(&index.to_be_bytes());
+        let mut buf = [0u8; 256];
+        for slice in slices {
+            let byte_len = (slice.len() as u64) * 4;
+            self.hasher.update(&byte_len.to_be_bytes());
+            for chunk in slice.chunks(64) {
+                for (dst, &val) in buf.as_chunks_mut::<4>().0.iter_mut().zip(chunk) {
+                    *dst = val.to_le_bytes();
+                }
+                self.hasher.update(&buf[..chunk.len() * 4]);
+            }
+        }
+        self.n += 1;
+    }
+
     /// Snapshot the intermediate SHA-256 state and fold count for O(1) checkpoint resume.
     pub fn snapshot(&self) -> (Sha256State, u64) {
         (self.hasher.snapshot(), self.n)
@@ -441,6 +465,43 @@ impl ConsumedPrefix {
     pub fn hexdigest(&self) -> String {
         hex(&self.hasher.clone().finalize())
     }
+}
+
+/// Domain tag for constant-time cursor-based consumed digests.
+const CURSOR_DIGEST_DOMAIN: &[u8] = b"qd-cursor-digest-v1";
+
+/// Constant-time digest of a training cursor, bound to any prior-epoch link,
+/// optional token-shard digest, seed, epoch, and batches consumed in this epoch.
+pub fn cursor_digest(
+    prior: Option<(&str, u64)>,
+    shard_digest: Option<&str>,
+    seed: u64,
+    epoch: u64,
+    consumed_in_epoch: u64,
+) -> String {
+    let mut h = Sha256::new();
+    h.update(CURSOR_DIGEST_DOMAIN);
+    match prior {
+        Some((digest, n)) => {
+            h.update(&[1u8]);
+            h.update(&(digest.len() as u64).to_be_bytes());
+            h.update(digest.as_bytes());
+            h.update(&n.to_be_bytes());
+        }
+        None => h.update(&[0u8]),
+    }
+    match shard_digest {
+        Some(digest) => {
+            h.update(&[1u8]);
+            h.update(&(digest.len() as u64).to_be_bytes());
+            h.update(digest.as_bytes());
+        }
+        None => h.update(&[0u8]),
+    }
+    h.update(&seed.to_be_bytes());
+    h.update(&epoch.to_be_bytes());
+    h.update(&consumed_in_epoch.to_be_bytes());
+    hex(&h.finalize())
 }
 
 /// `run_control._TENSOR_REF_DOMAIN`.

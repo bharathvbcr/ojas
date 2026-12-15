@@ -294,7 +294,6 @@ fn o1_checkpoint_resume_skips_prefix_scan_and_matches_uninterrupted_run() {
 
     // Part 2: resume with an iterator starting DIRECTLY at index 2 (O(1), never yields 0 or 1!)
     let resume = ResumeState::read(&ckpt_path).unwrap();
-    assert!(resume.consumed_prefix_state.is_some());
     assert_eq!(resume.next_index, 2);
 
     let mut prov_p2 = CountingProvider::new(true);
@@ -315,16 +314,27 @@ fn o1_checkpoint_resume_skips_prefix_scan_and_matches_uninterrupted_run() {
     assert_eq!(p2.loss_log, full.loss_log);
     assert_eq!(p2.steps, full.steps);
 
-    // Tampering with consumed_prefix_state must be refused on ResumeState::read
+    // Tampering with consumed_digest must be refused on resume
     let json_path = ckpt_path.join("trainer.json");
     let text = fs::read_to_string(&json_path).unwrap();
-    let key = "\"consumed_prefix_state\":\"";
+    let key = "\"consumed_digest\":\"";
     let pos = text.find(key).unwrap() + key.len();
     let mut bytes = text.into_bytes();
     bytes[pos] = if bytes[pos] == b'0' { b'1' } else { b'0' };
     fs::write(&json_path, bytes).unwrap();
+    let tampered = ResumeState::read(&ckpt_path).unwrap();
+    let mut prov_bad = CountingProvider::new(true);
+    let mut obj_bad = PackedNextToken::new(1).unwrap();
     assert!(matches!(
-        ResumeState::read(&ckpt_path),
+        train(
+            &mut prov_bad,
+            &mut obj_bad,
+            batches[2..].iter().cloned().map(Ok),
+            &cfg_full,
+            &FixedClock,
+            Some(tampered),
+            &mut Hooks::default(),
+        ),
         Err(TrainError::Refused(_))
     ));
 

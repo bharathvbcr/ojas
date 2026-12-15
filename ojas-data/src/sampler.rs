@@ -30,6 +30,9 @@ use crate::error::DataError;
 use crate::rng::CounterRng;
 use crate::tokens::TokenBin;
 use ojas_core::DataCursor;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 
 /// Feistel rounds. Four rounds of a keyed bijection give a pseudorandom
 /// permutation (Luby-Rackoff); the round function is SplitMix64.
@@ -335,7 +338,7 @@ pub const PACKED_STATE_VERSION: u32 = 1;
 pub const PACKED_STATE_BYTES: usize = 36;
 
 /// Configuration for deterministic multi-shard sequence packing and async
-/// prefetching ([`MultiShardPacker`] and [`PrefetchSampler`]).
+/// prefetching ([`MultiShardPacker`] and [`PackedPrefetchSampler`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackedSamplerConfig {
     /// Window length `T` per sampled sequence before optional EOS splitting.
@@ -344,7 +347,7 @@ pub struct PackedSamplerConfig {
     pub pack_tokens: usize,
     /// Deterministic Feistel permutation seed.
     pub seed: u64,
-    /// Bounded prefetch queue depth (in packed batches) for [`PrefetchSampler`].
+    /// Bounded prefetch queue depth (in packed batches) for [`PackedPrefetchSampler`].
     pub prefetch_depth: usize,
     /// Optional EOS token id: when `Some(eos)`, splits windows at `eos`
     /// boundaries (inclusive of `eos`) so packed attention/GDN/RoPE reset
@@ -352,7 +355,7 @@ pub struct PackedSamplerConfig {
     pub eos_token: Option<u32>,
 }
 
-/// Versioned checkpoint state for [`MultiShardPacker`] / [`PrefetchSampler`].
+/// Versioned checkpoint state for [`MultiShardPacker`] / [`PackedPrefetchSampler`].
 ///
 /// Refuses incompatible resume configs (different version, generator, seed,
 /// `pack_tokens`, `seq_len`, shard count, or total window count).
@@ -745,16 +748,16 @@ impl MultiShardPacker {
 /// A background worker thread runs [`MultiShardPacker::next_packed`] into a
 /// bounded `sync_channel` of depth `cfg.prefetch_depth`. Every queued
 /// [`PackedBatch`] holds its own [`ojas_core::Reservation`] until consumed and
-/// dropped. Dropping `PrefetchSampler` signals the worker, drains the queue
-/// (releasing all reservations), and joins the thread cleanly.
-pub struct PrefetchSampler {
+/// dropped. Dropping `PackedPrefetchSampler` signals the worker, drains the
+/// queue (releasing all reservations), and joins the thread cleanly.
+pub struct PackedPrefetchSampler {
     rx: Option<std::sync::mpsc::Receiver<Result<PackedBatch, DataError>>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
     state: PackedSamplerState,
 }
 
-impl PrefetchSampler {
+impl PackedPrefetchSampler {
     /// Spawn a background worker thread prefetching packed batches from `cursor`.
     pub fn spawn(
         shards: Vec<std::sync::Arc<TokenBin>>,
@@ -770,7 +773,7 @@ impl PrefetchSampler {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker_stop = std::sync::Arc::clone(&stop);
         let worker = std::thread::Builder::new()
-            .name("ojas-prefetch-sampler".to_string())
+            .name("ojas-packed-prefetch-sampler".to_string())
             .spawn(move || {
                 while !worker_stop.load(std::sync::atomic::Ordering::Relaxed) {
                     let item = packer.next_packed();
@@ -805,7 +808,7 @@ impl PrefetchSampler {
     }
 }
 
-impl Drop for PrefetchSampler {
+impl Drop for PackedPrefetchSampler {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         // Drop receiver first so any blocked `tx.send(...)` wakes immediately
@@ -814,5 +817,154 @@ impl Drop for PrefetchSampler {
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
+    }
+}
+
+/// Default bounded prefetch queue depth in steps for [`PrefetchSampler`].
+pub const DEFAULT_PREFETCH_STEPS: usize = 2;
+
+/// Maximum bounded prefetch queue depth in steps for [`PrefetchSampler`].
+pub const MAX_PREFETCH_STEPS: usize = 4;
+
+type PrefetchItem = Result<(Vec<Batch>, DataCursor), DataError>;
+
+/// Bounded background prefetcher over an [`Arc<TokenBin>`] and a persistent
+/// [`BatchSampler`].
+///
+/// The background worker keeps a single [`BatchSampler`] alive across steps so
+/// its `row` and `raw` scratch buffers are reused rather than rebuilt per step,
+/// and buffers at most `depth` (`1..=MAX_PREFETCH_STEPS`) upcoming steps so
+/// host memory stays bounded.
+#[derive(Debug)]
+pub struct PrefetchSampler {
+    bin: Arc<TokenBin>,
+    cfg: SamplerConfig,
+    accum: usize,
+    depth: usize,
+    rx: Option<Receiver<PrefetchItem>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl PrefetchSampler {
+    /// Start a bounded background prefetch worker at `cursor`, producing steps
+    /// of `accum` micro-batches each with queue capacity `depth`
+    /// (`1..=MAX_PREFETCH_STEPS`).
+    pub fn new(
+        bin: Arc<TokenBin>,
+        cfg: SamplerConfig,
+        cursor: DataCursor,
+        accum: usize,
+        depth: usize,
+    ) -> Result<Self, DataError> {
+        if accum == 0 {
+            return Err(DataError::new("prefetch: accum must be non-zero"));
+        }
+        if depth == 0 || depth > MAX_PREFETCH_STEPS {
+            return Err(DataError::new(format!(
+                "prefetch: depth {depth} must be in 1..={MAX_PREFETCH_STEPS}"
+            )));
+        }
+        // Validate bin, cfg, and cursor synchronously before spawning the worker.
+        BatchSampler::resume(&bin, cfg.clone(), cursor)?;
+        let mut this = Self {
+            bin,
+            cfg,
+            accum,
+            depth,
+            rx: None,
+            worker: None,
+        };
+        this.spawn_worker(cursor)?;
+        Ok(this)
+    }
+
+    /// Receive the next prefetched step (`accum` micro-batches and the cursor
+    /// after them).
+    pub fn next_step(&mut self) -> Result<(Vec<Batch>, DataCursor), DataError> {
+        let rx = self
+            .rx
+            .as_ref()
+            .ok_or_else(|| DataError::new("prefetch: worker is not running"))?;
+        match rx.recv() {
+            Ok(item) => item,
+            Err(_) => Err(DataError::new("prefetch: worker channel closed")),
+        }
+    }
+
+    /// Drain the prefetch queue, join the background worker cleanly, and
+    /// restart prefetching from `cursor`.
+    pub fn reset(&mut self, cursor: DataCursor) -> Result<(), DataError> {
+        // Validate before tearing down or restarting.
+        BatchSampler::resume(&self.bin, self.cfg.clone(), cursor)?;
+        self.stop_worker();
+        self.spawn_worker(cursor)
+    }
+
+    /// Shared reference to the underlying [`TokenBin`].
+    pub fn bin(&self) -> &Arc<TokenBin> {
+        &self.bin
+    }
+
+    /// Bounded prefetch queue depth in steps.
+    pub fn depth(&self) -> usize {
+        self.depth
+    }
+
+    fn spawn_worker(&mut self, cursor: DataCursor) -> Result<(), DataError> {
+        let (tx, rx) = mpsc::sync_channel::<PrefetchItem>(self.depth);
+        let bin = Arc::clone(&self.bin);
+        let cfg = self.cfg.clone();
+        let accum = self.accum;
+        let handle = thread::Builder::new()
+            .name("ojas-prefetch".to_string())
+            .spawn(move || {
+                let mut sampler = match BatchSampler::resume(&bin, cfg, cursor) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        let _ = tx.send(Err(err));
+                        return;
+                    }
+                };
+                loop {
+                    let mut batches = Vec::with_capacity(accum);
+                    let mut failed = None;
+                    for _ in 0..accum {
+                        match sampler.next_batch() {
+                            Ok(batch) => batches.push(batch),
+                            Err(err) => {
+                                failed = Some(err);
+                                break;
+                            }
+                        }
+                    }
+                    let item = match failed {
+                        Some(err) => Err(err),
+                        None => Ok((batches, sampler.cursor())),
+                    };
+                    let is_err = item.is_err();
+                    if tx.send(item).is_err() || is_err {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| DataError::new(format!("prefetch: spawn worker: {e}")))?;
+        self.rx = Some(rx);
+        self.worker = Some(handle);
+        Ok(())
+    }
+
+    fn stop_worker(&mut self) {
+        // Dropping the receiver unblocks any pending sync_channel::send in the
+        // worker immediately so join completes without deadlock.
+        drop(self.rx.take());
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for PrefetchSampler {
+    fn drop(&mut self) {
+        self.stop_worker();
     }
 }

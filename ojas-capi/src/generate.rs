@@ -74,6 +74,9 @@ pub fn sample_request(bytes: &[u8], mut check: Check) -> Result<Vec<u32>, String
             temperature: required(f.f32(tag::TEMPERATURE), tag::TEMPERATURE)?,
             top_k: f.u32(tag::TOP_K).map(to_usize).transpose()?,
             top_p: f.f32(tag::TOP_P),
+            repetition_penalty: None,
+            frequency_penalty: None,
+            presence_penalty: None,
         },
         seed: required(f.u64(tag::SEED), tag::SEED)?,
         max_new_tokens: to_usize(required(f.u32(tag::MAX_NEW), tag::MAX_NEW)?)?,
@@ -147,6 +150,9 @@ fn parse_sampling_fields(
         temperature: temp.unwrap_or(0.0),
         top_k: top_k.map(to_usize).transpose()?,
         top_p,
+        repetition_penalty: None,
+        frequency_penalty: None,
+        presence_penalty: None,
     };
     let rng = SplitMix64::new(seed.unwrap_or(0));
     let stop_tokens = stop.unwrap_or_default();
