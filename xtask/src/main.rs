@@ -122,9 +122,9 @@ fn run(args: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
-fn check_workspace_member_count(root: &std::path::Path) -> Result<(), String> {
-    let cargo_toml = fs::read_to_string(root.join("Cargo.toml"))
-        .map_err(|e| format!("failed to read Cargo.toml: {e}"))?;
+fn count_manifest_members(path: &std::path::Path) -> Result<usize, String> {
+    let cargo_toml =
+        fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     let mut in_members = false;
     let mut count = 0usize;
     for line in cargo_toml.lines() {
@@ -144,6 +144,15 @@ fn check_workspace_member_count(root: &std::path::Path) -> Result<(), String> {
             }
         }
     }
+    Ok(count)
+}
+
+fn check_workspace_member_count(root: &std::path::Path) -> Result<(), String> {
+    let mut count = count_manifest_members(&root.join("Cargo.toml"))?;
+    let siblings_manifest = root.join("siblings/Cargo.toml");
+    if siblings_manifest.is_file() {
+        count += count_manifest_members(&siblings_manifest)?;
+    }
     if count == 0 {
         return Err("could not parse [workspace] members from Cargo.toml".to_string());
     }
@@ -153,7 +162,7 @@ fn check_workspace_member_count(root: &std::path::Path) -> Result<(), String> {
     let expected_using = format!("({count} crates)");
     if !using_ojas.contains(&expected_using) {
         return Err(format!(
-            "docs/handbook/using-ojas.md does not state `{expected_using}` matching Cargo.toml ({count} members)"
+            "docs/handbook/using-ojas.md does not state `{expected_using}` matching workspace manifests ({count} members)"
         ));
     }
 
@@ -162,7 +171,7 @@ fn check_workspace_member_count(root: &std::path::Path) -> Result<(), String> {
     let expected_readme = format!("All {count} workspace members");
     if !readme.contains(&expected_readme) {
         return Err(format!(
-            "README.md does not state `{expected_readme}` matching Cargo.toml ({count} members)"
+            "README.md does not state `{expected_readme}` matching workspace manifests ({count} members)"
         ));
     }
     Ok(())
