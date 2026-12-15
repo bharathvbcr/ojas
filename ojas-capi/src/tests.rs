@@ -1943,6 +1943,27 @@ fn readbacks_during<T>(budget: &Budget, f: impl FnOnce() -> T) -> (T, (u64, u64)
     (out, (calls_after - calls, bytes_after - bytes))
 }
 
+/// `(windows, bytes)` of every device read charged to `budget`'s tree while
+/// `f` runs: the readbacks [`readbacks_during`] counts plus the in-place
+/// lends of [`ojas_core::lend`] ([`Budget::host_lends`]). A backend whose
+/// device memory the host can address (Metal) lends a device tensor in place
+/// instead of copying it back, so it is counted under `host_lends`, not
+/// `device_readbacks`; a backend that copies (wgpu) counts it as a
+/// readback. Each tensor read is counted once under one counter or the
+/// other, so the sum is the same read on either backend.
+fn device_reads_during<T>(budget: &Budget, f: impl FnOnce() -> T) -> (T, (u64, u64)) {
+    let (lends, lend_bytes) = budget.host_lends();
+    let (out, (calls, bytes)) = readbacks_during(budget, f);
+    let (lends_after, lend_bytes_after) = budget.host_lends();
+    (
+        out,
+        (
+            calls + (lends_after - lends),
+            bytes + (lend_bytes_after - lend_bytes),
+        ),
+    )
+}
+
 /// A device buffer that holds its bytes on the host, so a test can read back
 /// without a device.
 #[derive(Debug)]
@@ -2040,12 +2061,15 @@ fn assert_device_steps_match_cpu(device: session::Session, dir: &Path) {
         // device tensor, so its own budget can only show a read by construction;
         // a device read made during the CPU step is charged to the device
         // session's budget, which the outer counter watches.
-        let ((on_cpu, cpu_reads), dev_reads_in_cpu_step) = readbacks_during(&device_budget, || {
-            readbacks_during(&cpu_budget, || {
-                call(crate::OP_TRAIN_STEP, &sampled_payload(cpu.id))
-            })
-        });
-        let (on_dev, dev_reads) = readbacks_during(&device_budget, || {
+        let ((on_cpu, cpu_reads), dev_reads_in_cpu_step) =
+            device_reads_during(&device_budget, || {
+                readbacks_during(&cpu_budget, || {
+                    call(crate::OP_TRAIN_STEP, &sampled_payload(cpu.id))
+                })
+            });
+        // The trainer reads the loss with `ojas_core::lend` (#107): copied
+        // back on wgpu, lent in place on Metal; either way one 4-byte read.
+        let (on_dev, dev_reads) = device_reads_during(&device_budget, || {
             call(crate::OP_TRAIN_STEP, &sampled_payload(device.id))
         });
         let on_cpu = step_out(&on_cpu.unwrap());
