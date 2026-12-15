@@ -24,6 +24,7 @@ mod generate;
 mod load;
 mod model;
 mod owner;
+pub mod plugin;
 mod profile;
 mod session;
 mod tokenize;
@@ -46,10 +47,16 @@ pub use generate::{
 pub use load::{
     inspect, resolve_dir_under_root, resolve_under_root, CUDA_REFUSED, DEVICE_CUDA, INLINE_PATH_MAX,
 };
+pub use plugin::{
+    active_cuda_plugin_info, clear_cuda_plugin, make_plugin_info, plugin_root,
+    register_plugin_loader, set_cuda_plugin, set_expected_ojas_pin, set_plugin_root,
+    validate_plugin_info, PluginCallError, PluginInfo, PluginLibrary, PluginLoader, PluginMemory,
+    ValidatedPluginInfo, PLUGIN_ABI_VERSION, PLUGIN_CONTRACT_HASH,
+};
 pub use session::{
-    clear_last_error, clear_sessions, last_error, memory_ceiling, reset_sessions, session_count,
-    set_last_error, set_memory_ceiling, set_model_root, take_last_error, try_free, DeviceKind,
-    Session, DEFAULT_MEMORY_CEILING_BYTES,
+    clear_last_error, clear_sessions, last_error, memory_ceiling, memory_telemetry, reset_sessions,
+    session_count, set_last_error, set_memory_ceiling, set_model_root, take_last_error, try_free,
+    DeviceKind, MemoryTelemetry, Session, DEFAULT_MEMORY_CEILING_BYTES,
 };
 
 /// The in-band kinds the Go side maps to sentinel errors (`go/ffi.go`).

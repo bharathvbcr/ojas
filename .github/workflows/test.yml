@@ -115,6 +115,9 @@ jobs:
       - name: fmt (ojas packages only, not the tessl path dep)
         working-directory: ${{ env.OJAS }}
         run: ./scripts/fmt_check.sh
+      - name: Generated GPU kernels are fresh (ojas-kernelgen --check)
+        working-directory: ${{ env.OJAS }}
+        run: ./scripts/check_kernelgen.sh
       - name: clippy
         working-directory: ${{ env.OJAS }}
         run: cargo clippy --workspace --all-targets -- -D warnings

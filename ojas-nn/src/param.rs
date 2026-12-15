@@ -24,6 +24,7 @@
 //! # Ok::<(), ojas_core::OjasError>(())
 //! ```
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -44,10 +45,14 @@ pub struct LoadReport {
 #[derive(Debug)]
 pub(crate) struct ParamInner {
     name: String,
-    tensor: Tensor,
+    pub(crate) tensor: Tensor,
+    /// Staged replacement tensor (e.g. BatchNorm running stats) awaiting commit
+    /// at the end of a transactional [`crate::Trainer::step`].
+    staged: Option<Tensor>,
     requires_grad: bool,
-    /// Tape `Var`s bound to this parameter during the current forward pass.
-    /// Drained by `extract_grads_and_clear` before `Tape::clear()`.
+    /// Tape `Var`s bound to this parameter during the active forward pass.
+    /// Stale handles from previous tape generations are pruned on record and
+    /// skipped during gradient extraction.
     bound_vars: Vec<Var>,
 }
 
@@ -70,6 +75,7 @@ impl Parameter {
             inner: Arc::new(Mutex::new(ParamInner {
                 name: name.into(),
                 tensor,
+                staged: None,
                 requires_grad: true,
                 bound_vars: Vec::new(),
             })),
@@ -83,6 +89,7 @@ impl Parameter {
             inner: Arc::new(Mutex::new(ParamInner {
                 name: name.into(),
                 tensor,
+                staged: None,
                 requires_grad: false,
                 bound_vars: Vec::new(),
             })),
@@ -189,8 +196,16 @@ impl Parameter {
     }
 
     /// Record a tape `Var` bound during forward execution.
+    ///
+    /// Any previously recorded `Var` handles from a different tape or an older
+    /// tape generation are pruned before pushing, bounding memory usage to the
+    /// active generation even when no optimizer drains this parameter.
     pub(crate) fn record_var(&self, var: Var) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (var.tape_id(), var.generation());
+        guard
+            .bound_vars
+            .retain(|v| (v.tape_id(), v.generation()) == key);
         guard.bound_vars.push(var);
     }
 
@@ -198,6 +213,122 @@ impl Parameter {
     pub(crate) fn drain_vars(&self) -> Vec<Var> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut guard.bound_vars)
+    }
+
+    /// Clear all recorded tape `Var` bindings on this parameter.
+    pub fn clear_bound_vars(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.bound_vars.clear();
+    }
+
+    /// Number of tape `Var` handles currently recorded on this parameter.
+    pub fn bound_var_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .bound_vars
+            .len()
+    }
+
+    /// Return the staged tensor if one is pending, otherwise the committed tensor.
+    pub(crate) fn effective_tensor(&self) -> Tensor {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.staged.as_ref().unwrap_or(&guard.tensor).clone()
+    }
+
+    /// Stage a replacement tensor without mutating the committed tensor yet.
+    pub(crate) fn stage_tensor(&self, tensor: Tensor) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.staged = Some(tensor);
+    }
+
+    /// Commit any staged replacement tensor into the parameter and clear the staging slot.
+    pub(crate) fn commit_staged(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tensor) = guard.staged.take() {
+            guard.tensor = tensor;
+        }
+    }
+
+    /// Discard any staged replacement tensor, leaving the committed tensor untouched.
+    pub(crate) fn discard_staged(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.staged = None;
+    }
+
+    /// Whether `self` and `other` point to the same underlying parameter handle.
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+
+thread_local! {
+    static ACTIVE_STAGING: RefCell<Option<Vec<Parameter>>> = const { RefCell::new(None) };
+}
+
+/// Stage `tensor` on `param` if a [`StagingTransaction`] is active on the current
+/// thread, otherwise apply it immediately via [`Parameter::set_tensor`].
+pub(crate) fn stage_or_apply(param: &Parameter, tensor: Tensor) {
+    let staged = ACTIVE_STAGING.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if let Some(list) = slot.as_mut() {
+            param.stage_tensor(tensor.clone());
+            if !list.iter().any(|p| p.ptr_eq(param)) {
+                list.push(param.clone());
+            }
+            true
+        } else {
+            false
+        }
+    });
+    if !staged {
+        param.set_tensor(tensor);
+    }
+}
+
+/// RAII transaction guard for staging `BatchNorm2d` running-statistic updates
+/// across micro-batches in [`crate::Trainer::step`].
+///
+/// Updates staged while this guard is alive are committed only when
+/// [`StagingTransaction::commit`] is called; dropping the guard without
+/// committing discards every staged update.
+pub(crate) struct StagingTransaction {
+    prev: Option<Vec<Parameter>>,
+    committed: bool,
+}
+
+impl StagingTransaction {
+    pub(crate) fn begin() -> Self {
+        let prev = ACTIVE_STAGING.with(|cell| cell.borrow_mut().replace(Vec::new()));
+        Self {
+            prev,
+            committed: false,
+        }
+    }
+
+    pub(crate) fn commit(mut self) {
+        let staged = ACTIVE_STAGING
+            .with(|cell| std::mem::replace(&mut *cell.borrow_mut(), self.prev.take()));
+        if let Some(params) = staged {
+            for p in params {
+                p.commit_staged();
+            }
+        }
+        self.committed = true;
+    }
+}
+
+impl Drop for StagingTransaction {
+    fn drop(&mut self) {
+        if !self.committed {
+            let staged = ACTIVE_STAGING
+                .with(|cell| std::mem::replace(&mut *cell.borrow_mut(), self.prev.take()));
+            if let Some(params) = staged {
+                for p in params {
+                    p.discard_staged();
+                }
+            }
+        }
     }
 }
 
@@ -281,6 +412,13 @@ impl ParamStore {
     /// Whether the store has no parameters.
     pub fn is_empty(&self) -> bool {
         self.params.is_empty()
+    }
+
+    /// Clear recorded tape `Var` bindings on every registered parameter and buffer.
+    pub fn clear_bound_vars(&self) {
+        for p in &self.params {
+            p.clear_bound_vars();
+        }
     }
 
     /// Upload every parameter and buffer in this store onto `backend`.
