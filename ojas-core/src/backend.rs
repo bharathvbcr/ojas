@@ -1106,6 +1106,23 @@ pub fn refuse_bf16_table(op: &'static str, table: &Tensor) -> Result<(), OjasErr
     }
 }
 
+/// Refuse a `Bf16` operand on a pointwise, residual, RoPE, or data-movement op
+/// on a backend that does not implement native bf16 kernels for that op:
+/// [`OjasError::Dtype`] naming `op`, expecting `F32`, before allocating or
+/// mutating buffers.
+pub fn refuse_bf16_pointwise(op: &'static str, operands: &[&Tensor]) -> Result<(), OjasError> {
+    for t in operands {
+        if t.dtype() == DType::Bf16 {
+            return Err(OjasError::Dtype {
+                op,
+                expected: DType::F32,
+                got: DType::Bf16,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Residency, numerics, casts, and the autocast region.
 pub trait BackendCore {
     /// Executes or returns id.

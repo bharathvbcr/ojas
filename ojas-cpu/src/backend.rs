@@ -614,6 +614,17 @@ impl BackendCore for CpuBackend {
 
 impl BackendFloat for CpuBackend {
     fn permute(&self, input: &Tensor, dims: &[usize]) -> Result<Tensor, OjasError> {
+        if input.dtype() == DType::Bf16 {
+            let out_shape = ojas_core::permute_dims(input, dims)?;
+            return crate::bf16_ops::permute_bf16(
+                "permute",
+                &self.budget,
+                self.exec(),
+                input,
+                dims,
+                &out_shape,
+            );
+        }
         permute("permute", &self.budget, self.exec(), input, dims)
     }
 
@@ -637,6 +648,9 @@ impl BackendFloat for CpuBackend {
         const OP: &str = "silu_forward";
         silu_forward_dims(input)?;
         let exec = self.exec();
+        if input.dtype() == DType::Bf16 {
+            return crate::bf16_ops::silu_forward_bf16(OP, &self.budget, exec, input);
+        }
         let [x] = f32_operands(OP, exec, [input])?;
         silu_forward(OP, &self.budget, exec, x, input.shape())
     }
@@ -645,6 +659,9 @@ impl BackendFloat for CpuBackend {
         const OP: &str = "silu_backward";
         silu_backward_dims(input, grad_output)?;
         let exec = self.exec();
+        if input.dtype() == DType::Bf16 {
+            return crate::bf16_ops::silu_backward_bf16(OP, &self.budget, exec, input, grad_output);
+        }
         let [x, gy] = f32_operands(OP, exec, [input, grad_output])?;
         silu_backward(OP, &self.budget, exec, x, gy, input.shape())
     }
@@ -652,6 +669,9 @@ impl BackendFloat for CpuBackend {
     fn mul_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "mul_forward";
         mul_forward_dims(a, b)?;
+        if a.dtype() == DType::Bf16 {
+            return crate::bf16_ops::mul_forward_bf16(OP, &self.budget, self.exec(), a, b);
+        }
         let [av, bv] = f32_operands(OP, self.exec(), [a, b])?;
         mul_forward(OP, &self.budget, self.exec(), av, bv, a.shape())
     }
@@ -664,6 +684,16 @@ impl BackendFloat for CpuBackend {
     ) -> Result<(Tensor, Tensor), OjasError> {
         const OP: &str = "mul_backward";
         mul_backward_dims(a, b, grad_output)?;
+        if a.dtype() == DType::Bf16 {
+            return crate::bf16_ops::mul_backward_bf16(
+                OP,
+                &self.budget,
+                self.exec(),
+                a,
+                b,
+                grad_output,
+            );
+        }
         let [av, bv, gy] = f32_operands(OP, self.exec(), [a, b, grad_output])?;
         mul_backward(
             OP,
@@ -680,6 +710,9 @@ impl BackendFloat for CpuBackend {
     fn residual_add_forward(&self, x: &Tensor, y: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "residual_add_forward";
         residual_add_forward_dims(x, y)?;
+        if x.dtype() == DType::Bf16 {
+            return crate::bf16_ops::add_forward_bf16(OP, &self.budget, self.exec(), x, y);
+        }
         let [xv, yv] = f32_operands(OP, self.exec(), [x, y])?;
         add_forward(OP, &self.budget, self.exec(), xv, yv, x.shape())
     }
@@ -693,12 +726,25 @@ impl BackendFloat for CpuBackend {
         // Checked in place and copied byte for byte into two charged
         // tensors (pointwise.rs `add_backward`); nothing is decoded.
         residual_add_backward_dims(x, y, grad_output)?;
+        if x.dtype() == DType::Bf16 {
+            return crate::bf16_ops::add_backward_bf16(
+                "residual_add_backward",
+                &self.budget,
+                self.exec(),
+                x,
+                y,
+                grad_output,
+            );
+        }
         add_backward("residual_add_backward", &self.budget, x, y, grad_output)
     }
 
     fn gelu_erf_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "gelu_erf_forward";
         gelu_erf_forward_dims(input)?;
+        if input.dtype() == DType::Bf16 {
+            return crate::bf16_ops::gelu_erf_forward_bf16(OP, &self.budget, self.exec(), input);
+        }
         let [x] = f32_operands(OP, self.exec(), [input])?;
         gelu_erf_forward(OP, &self.budget, self.exec(), x, input.shape())
     }
@@ -706,6 +752,15 @@ impl BackendFloat for CpuBackend {
     fn gelu_erf_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "gelu_erf_backward";
         gelu_erf_backward_dims(input, grad_output)?;
+        if input.dtype() == DType::Bf16 {
+            return crate::bf16_ops::gelu_erf_backward_bf16(
+                OP,
+                &self.budget,
+                self.exec(),
+                input,
+                grad_output,
+            );
+        }
         let [x, gy] = f32_operands(OP, self.exec(), [input, grad_output])?;
         gelu_erf_backward(OP, &self.budget, self.exec(), x, gy, input.shape())
     }
@@ -713,6 +768,9 @@ impl BackendFloat for CpuBackend {
     fn relu_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "relu_forward";
         relu_forward_dims(input)?;
+        if input.dtype() == DType::Bf16 {
+            return crate::bf16_ops::relu_forward_bf16(OP, &self.budget, self.exec(), input);
+        }
         let [x] = f32_operands(OP, self.exec(), [input])?;
         relu_forward(OP, &self.budget, self.exec(), x, input.shape())
     }
@@ -720,6 +778,15 @@ impl BackendFloat for CpuBackend {
     fn relu_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "relu_backward";
         relu_backward_dims(input, grad_output)?;
+        if input.dtype() == DType::Bf16 {
+            return crate::bf16_ops::relu_backward_bf16(
+                OP,
+                &self.budget,
+                self.exec(),
+                input,
+                grad_output,
+            );
+        }
         let [x, gy] = f32_operands(OP, self.exec(), [input, grad_output])?;
         relu_backward(OP, &self.budget, self.exec(), x, gy, input.shape())
     }
@@ -778,6 +845,9 @@ impl BackendFloat for CpuBackend {
 
     fn concat(&self, inputs: &[&Tensor], axis: usize) -> Result<Tensor, OjasError> {
         let dims = concat_dims(inputs, axis)?;
+        if inputs.first().is_some_and(|t| t.dtype() == DType::Bf16) {
+            return crate::bf16_ops::concat_bf16("concat", &self.budget, self.exec(), inputs, dims);
+        }
         concat("concat", &self.budget, self.exec(), inputs, dims)
     }
 
@@ -789,6 +859,9 @@ impl BackendFloat for CpuBackend {
         len: usize,
     ) -> Result<Tensor, OjasError> {
         let dims = slice_dims(input, axis, start, len)?;
+        if input.dtype() == DType::Bf16 {
+            return crate::bf16_ops::slice_bf16("slice", &self.budget, self.exec(), input, dims);
+        }
         slice("slice", &self.budget, self.exec(), input, dims)
     }
 
@@ -801,6 +874,15 @@ impl BackendFloat for CpuBackend {
     ) -> Result<Tensor, OjasError> {
         const OP: &str = "slice_backward";
         let dims = slice_backward_dims(grad_output, in_shape, axis, start)?;
+        if grad_output.dtype() == DType::Bf16 {
+            return crate::bf16_ops::slice_backward_bf16(
+                OP,
+                &self.budget,
+                self.exec(),
+                grad_output,
+                dims,
+            );
+        }
         slice_backward(OP, &self.budget, self.exec(), grad_output, dims)
     }
 
@@ -1075,6 +1157,9 @@ impl BackendFloat for CpuBackend {
     fn gelu_tanh_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "gelu_tanh_forward";
         gelu_tanh_forward_dims(input)?;
+        if input.dtype() == DType::Bf16 {
+            return crate::bf16_ops::gelu_tanh_forward_bf16(OP, &self.budget, self.exec(), input);
+        }
         let [x] = f32_operands(OP, self.exec(), [input])?;
         gemma_ops::gelu_tanh_forward(OP, &self.budget, self.exec(), x, input.shape())
     }
@@ -1086,6 +1171,15 @@ impl BackendFloat for CpuBackend {
     ) -> Result<Tensor, OjasError> {
         const OP: &str = "gelu_tanh_backward";
         gelu_tanh_backward_dims(input, grad_output)?;
+        if input.dtype() == DType::Bf16 {
+            return crate::bf16_ops::gelu_tanh_backward_bf16(
+                OP,
+                &self.budget,
+                self.exec(),
+                input,
+                grad_output,
+            );
+        }
         let [x, gy] = f32_operands(OP, self.exec(), [input, grad_output])?;
         gemma_ops::gelu_tanh_backward(OP, &self.budget, self.exec(), x, gy, input.shape())
     }
@@ -1483,6 +1577,16 @@ impl BackendModule for CpuBackend {
         const OP: &str = "rope_half_split_forward";
         let dims = rope_half_split_forward_dims(x, cos, sin)?;
         let exec = self.exec();
+        if x.dtype() == DType::Bf16 {
+            return crate::bf16_ops::rope_half_split_bf16(
+                OP,
+                &self.budget,
+                exec,
+                (x, cos, sin),
+                dims,
+                false,
+            );
+        }
         let [xv, cv, sv] = f32_operands(OP, exec, [x, cos, sin])?;
         rope_forward(OP, &self.budget, exec, xv, cv, sv, dims, x.shape())
     }
@@ -1496,6 +1600,16 @@ impl BackendModule for CpuBackend {
         const OP: &str = "rope_half_split_backward";
         let dims = rope_half_split_backward_dims(grad_output, cos, sin)?;
         let exec = self.exec();
+        if grad_output.dtype() == DType::Bf16 {
+            return crate::bf16_ops::rope_half_split_bf16(
+                OP,
+                &self.budget,
+                exec,
+                (grad_output, cos, sin),
+                dims,
+                true,
+            );
+        }
         let [gy, cv, sv] = f32_operands(OP, exec, [grad_output, cos, sin])?;
         rope_backward(
             OP,
@@ -1947,6 +2061,16 @@ impl BackendModule for CpuBackend {
         const OP: &str = "rope_partial_forward";
         let dims = rope_partial_forward_dims(x, cos, sin)?;
         let exec = self.exec();
+        if x.dtype() == DType::Bf16 {
+            return crate::bf16_ops::rope_partial_bf16(
+                OP,
+                &self.budget,
+                exec,
+                (x, cos, sin),
+                dims,
+                false,
+            );
+        }
         let ins = f32_operands(OP, exec, [x, cos, sin])?;
         rope_partial(OP, &self.budget, exec, dims, ins, Turn::Forward, x.shape())
     }
@@ -1960,6 +2084,16 @@ impl BackendModule for CpuBackend {
         const OP: &str = "rope_partial_backward";
         let dims = rope_partial_backward_dims(grad_output, cos, sin)?;
         let exec = self.exec();
+        if grad_output.dtype() == DType::Bf16 {
+            return crate::bf16_ops::rope_partial_bf16(
+                OP,
+                &self.budget,
+                exec,
+                (grad_output, cos, sin),
+                dims,
+                true,
+            );
+        }
         let ins = f32_operands(OP, exec, [grad_output, cos, sin])?;
         let shape = grad_output.shape();
         rope_partial(OP, &self.budget, exec, dims, ins, Turn::Backward, shape)
@@ -2223,6 +2357,16 @@ impl BackendModule for CpuBackend {
         const OP: &str = "rope_interleaved_forward";
         let dims = rope_interleaved_forward_dims(x, cos, sin)?;
         let exec = self.exec();
+        if x.dtype() == DType::Bf16 {
+            return crate::bf16_ops::rope_interleaved_bf16(
+                OP,
+                &self.budget,
+                exec,
+                (x, cos, sin),
+                dims,
+                false,
+            );
+        }
         let [xs, c, s] = f32_operands(OP, exec, [x, cos, sin])?;
         rope_interleaved(OP, &self.budget, exec, dims, xs, c, s, false, x.shape())
     }
@@ -2236,6 +2380,16 @@ impl BackendModule for CpuBackend {
         const OP: &str = "rope_interleaved_backward";
         let dims = rope_interleaved_backward_dims(grad_output, cos, sin)?;
         let exec = self.exec();
+        if grad_output.dtype() == DType::Bf16 {
+            return crate::bf16_ops::rope_interleaved_bf16(
+                OP,
+                &self.budget,
+                exec,
+                (grad_output, cos, sin),
+                dims,
+                true,
+            );
+        }
         let [g, c, s] = f32_operands(OP, exec, [grad_output, cos, sin])?;
         rope_interleaved(
             OP,

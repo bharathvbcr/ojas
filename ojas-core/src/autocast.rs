@@ -764,6 +764,40 @@ impl<B: Backend> Autocast<B> {
         Ok(Operand::Same(tensor))
     }
 
+    /// For a 2-operand native-bf16 op: if both operands have the same dtype,
+    /// pass both through with zero `to_f32` calls. If mixed (`F32` and `Bf16`),
+    /// widen any autocast-emitted `Bf16` operand to `F32`.
+    fn align_pointwise_2<'a>(
+        &self,
+        a: &'a Tensor,
+        b: &'a Tensor,
+    ) -> Result<(Operand<'a>, Operand<'a>), OjasError> {
+        if a.dtype() == b.dtype() {
+            Ok((Operand::Same(a), Operand::Same(b)))
+        } else {
+            Ok((self.ensure_f32(a)?, self.ensure_f32(b)?))
+        }
+    }
+
+    /// For a 3-operand native-bf16 op: pass through when all dtypes match,
+    /// otherwise widen any autocast-emitted `Bf16` operand to `F32`.
+    fn align_pointwise_3<'a>(
+        &self,
+        a: &'a Tensor,
+        b: &'a Tensor,
+        c: &'a Tensor,
+    ) -> Result<(Operand<'a>, Operand<'a>, Operand<'a>), OjasError> {
+        if a.dtype() == b.dtype() && b.dtype() == c.dtype() {
+            Ok((Operand::Same(a), Operand::Same(b), Operand::Same(c)))
+        } else {
+            Ok((
+                self.ensure_f32(a)?,
+                self.ensure_f32(b)?,
+                self.ensure_f32(c)?,
+            ))
+        }
+    }
+
     /// An operand of a matmul-class op that requires `F32` storage: an
     /// autocast-emitted `DType::Bf16`/`DType::F16` tensor is widened to `F32`
     /// (preserving its compute tag) via `to_f32`; an already-rounded `F32`
@@ -858,7 +892,11 @@ impl<B: Backend> Autocast<B> {
         match self.active_mode()? {
             AutocastMode::Off => Ok(tensor),
             AutocastMode::Bf16 => {
-                if tensor.dtype() == DType::Bf16 || tensor.compute_tag() == COMPUTE_BF16 {
+                if tensor.dtype() == DType::Bf16 {
+                    tensor.set_compute_tag(COMPUTE_BF16);
+                    return Ok(tensor);
+                }
+                if tensor.compute_tag() == COMPUTE_BF16 {
                     return Ok(tensor);
                 }
                 self.round_new(&tensor)
@@ -915,6 +953,9 @@ impl<B: Backend> Autocast<B> {
     fn promote(&self, on: bool, tagged: bool, tensor: Tensor) -> Result<Tensor, OjasError> {
         if on && tagged {
             self.emit(tensor)
+        } else if tagged && tensor.dtype() == DType::Bf16 {
+            tensor.set_compute_tag(COMPUTE_BF16);
+            Ok(tensor)
         } else {
             Ok(tensor)
         }
@@ -1144,9 +1185,8 @@ impl<B: Backend> BackendCore for Autocast<B> {
 impl<B: Backend> BackendFloat for Autocast<B> {
     fn permute(&self, input: &Tensor, dims: &[usize]) -> Result<Tensor, OjasError> {
         self.pass()?;
-        let input = self.ensure_f32(input)?;
-        let out = self.inner.permute(&input, dims)?;
-        Ok(self.copy_tag(&input, out))
+        let out = self.inner.permute(input, dims)?;
+        Ok(self.copy_tag(input, out))
     }
 
     fn sigmoid_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
@@ -1166,16 +1206,14 @@ impl<B: Backend> BackendFloat for Autocast<B> {
 
     fn silu_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         let on = self.region()?;
-        let input = self.ensure_f32(input)?;
-        let tagged = Self::is_bf16_tagged(&input);
-        let out = self.inner.silu_forward(&input)?;
+        let tagged = Self::is_bf16_tagged(input);
+        let out = self.inner.silu_forward(input)?;
         self.promote(on, tagged, out)
     }
 
     fn silu_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
         let on = self.region()?;
-        let input = self.ensure_f32(input)?;
-        let grad_output = self.ensure_f32(grad_output)?;
+        let (input, grad_output) = self.align_pointwise_2(input, grad_output)?;
         let tagged = Self::is_bf16_tagged(&input) && Self::is_bf16_tagged(&grad_output);
         let out = self.inner.silu_backward(&input, &grad_output)?;
         self.promote(on, tagged, out)
@@ -1183,8 +1221,7 @@ impl<B: Backend> BackendFloat for Autocast<B> {
 
     fn mul_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
         let on = self.region()?;
-        let a = self.ensure_f32(a)?;
-        let b = self.ensure_f32(b)?;
+        let (a, b) = self.align_pointwise_2(a, b)?;
         let tagged = Self::is_bf16_tagged(&a) && Self::is_bf16_tagged(&b);
         let out = self.inner.mul_forward(&a, &b)?;
         self.promote(on, tagged, out)
@@ -1197,9 +1234,7 @@ impl<B: Backend> BackendFloat for Autocast<B> {
         grad_output: &Tensor,
     ) -> Result<(Tensor, Tensor), OjasError> {
         let on = self.region()?;
-        let a = self.ensure_f32(a)?;
-        let b = self.ensure_f32(b)?;
-        let grad_output = self.ensure_f32(grad_output)?;
+        let (a, b, grad_output) = self.align_pointwise_3(a, b, grad_output)?;
         let tagged = Self::is_bf16_tagged(&a)
             && Self::is_bf16_tagged(&b)
             && Self::is_bf16_tagged(&grad_output);
@@ -1209,8 +1244,7 @@ impl<B: Backend> BackendFloat for Autocast<B> {
 
     fn residual_add_forward(&self, x: &Tensor, y: &Tensor) -> Result<Tensor, OjasError> {
         let on = self.region()?;
-        let x = self.ensure_f32(x)?;
-        let y = self.ensure_f32(y)?;
+        let (x, y) = self.align_pointwise_2(x, y)?;
         let tagged = Self::is_bf16_tagged(&x) && Self::is_bf16_tagged(&y);
         let out = self.inner.residual_add_forward(&x, &y)?;
         self.promote(on, tagged, out)
@@ -1220,18 +1254,16 @@ impl<B: Backend> BackendFloat for Autocast<B> {
     /// is rounded and tagged; one from an untagged input is left alone.
     fn gelu_erf_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         let on = self.region()?;
-        let input = self.ensure_f32(input)?;
-        let tagged = Self::is_bf16_tagged(&input);
-        let out = self.inner.gelu_erf_forward(&input)?;
+        let tagged = Self::is_bf16_tagged(input);
+        let out = self.inner.gelu_erf_forward(input)?;
         self.promote(on, tagged, out)
     }
 
     /// Pointwise, like [`crate::BackendFloat::gelu_erf_forward`].
     fn gelu_tanh_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         let on = self.region()?;
-        let input = self.ensure_f32(input)?;
-        let tagged = Self::is_bf16_tagged(&input);
-        let out = self.inner.gelu_tanh_forward(&input)?;
+        let tagged = Self::is_bf16_tagged(input);
+        let out = self.inner.gelu_tanh_forward(input)?;
         self.promote(on, tagged, out)
     }
 
@@ -1240,13 +1272,24 @@ impl<B: Backend> BackendFloat for Autocast<B> {
     /// bf16-exact.
     fn concat(&self, inputs: &[&Tensor], axis: usize) -> Result<Tensor, OjasError> {
         self.pass()?;
-        let widened: Vec<Operand<'_>> = inputs
-            .iter()
-            .map(|t| self.ensure_f32(t))
-            .collect::<Result<_, _>>()?;
-        let refs: Vec<&Tensor> = widened.iter().map(Deref::deref).collect();
+        let mixed = inputs
+            .first()
+            .is_some_and(|first| inputs.iter().any(|t| t.dtype() != first.dtype()));
+        let widened: Vec<Operand<'_>> = if mixed {
+            inputs
+                .iter()
+                .map(|t| self.ensure_f32(t))
+                .collect::<Result<_, _>>()?
+        } else {
+            Vec::new()
+        };
+        let refs: Vec<&Tensor> = if mixed {
+            widened.iter().map(Deref::deref).collect()
+        } else {
+            inputs.to_vec()
+        };
         let out = self.inner.concat(&refs, axis)?;
-        let all_bf16 = widened.iter().all(|t| Self::is_bf16_tagged(t));
+        let all_bf16 = inputs.iter().all(|t| Self::is_bf16_tagged(t));
         out.set_compute_tag(if all_bf16 { COMPUTE_BF16 } else { COMPUTE_F32 });
         Ok(out)
     }
@@ -1268,9 +1311,8 @@ impl<B: Backend> BackendFloat for Autocast<B> {
         len: usize,
     ) -> Result<Tensor, OjasError> {
         self.pass()?;
-        let input = self.ensure_f32(input)?;
-        let out = self.inner.slice(&input, axis, start, len)?;
-        Ok(self.copy_tag(&input, out))
+        let out = self.inner.slice(input, axis, start, len)?;
+        Ok(self.copy_tag(input, out))
     }
 
     fn slice_backward(
@@ -1281,25 +1323,22 @@ impl<B: Backend> BackendFloat for Autocast<B> {
         start: usize,
     ) -> Result<Tensor, OjasError> {
         self.pass()?;
-        let grad_output = self.ensure_f32(grad_output)?;
         let out = self
             .inner
-            .slice_backward(&grad_output, in_shape, axis, start)?;
-        Ok(self.copy_tag(&grad_output, out))
+            .slice_backward(grad_output, in_shape, axis, start)?;
+        Ok(self.copy_tag(grad_output, out))
     }
 
     fn relu_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         let on = self.region()?;
-        let input = self.ensure_f32(input)?;
-        let tagged = Self::is_bf16_tagged(&input);
-        let out = self.inner.relu_forward(&input)?;
+        let tagged = Self::is_bf16_tagged(input);
+        let out = self.inner.relu_forward(input)?;
         self.promote(on, tagged, out)
     }
 
     fn relu_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
         let on = self.region()?;
-        let input = self.ensure_f32(input)?;
-        let grad_output = self.ensure_f32(grad_output)?;
+        let (input, grad_output) = self.align_pointwise_2(input, grad_output)?;
         let tagged = Self::is_bf16_tagged(&input) && Self::is_bf16_tagged(&grad_output);
         let out = self.inner.relu_backward(&input, &grad_output)?;
         self.promote(on, tagged, out)
@@ -1427,8 +1466,7 @@ impl<B: Backend> BackendFloat for Autocast<B> {
     /// when the input and the incoming gradient are both bf16-tagged.
     fn gelu_erf_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
         let on = self.region()?;
-        let input = self.ensure_f32(input)?;
-        let grad_output = self.ensure_f32(grad_output)?;
+        let (input, grad_output) = self.align_pointwise_2(input, grad_output)?;
         let tagged = Self::is_bf16_tagged(&input) && Self::is_bf16_tagged(&grad_output);
         let out = self.inner.gelu_erf_backward(&input, &grad_output)?;
         self.promote(on, tagged, out)
@@ -1441,8 +1479,7 @@ impl<B: Backend> BackendFloat for Autocast<B> {
         grad_output: &Tensor,
     ) -> Result<Tensor, OjasError> {
         let on = self.region()?;
-        let input = self.ensure_f32(input)?;
-        let grad_output = self.ensure_f32(grad_output)?;
+        let (input, grad_output) = self.align_pointwise_2(input, grad_output)?;
         let tagged = Self::is_bf16_tagged(&input) && Self::is_bf16_tagged(&grad_output);
         let out = self.inner.gelu_tanh_backward(&input, &grad_output)?;
         self.promote(on, tagged, out)
@@ -1543,9 +1580,7 @@ impl<B: Backend> BackendFloat for Autocast<B> {
         grad_output: &Tensor,
     ) -> Result<(Tensor, Tensor), OjasError> {
         let on = self.region()?;
-        let x = self.ensure_f32(x)?;
-        let y = self.ensure_f32(y)?;
-        let grad_output = self.ensure_f32(grad_output)?;
+        let (x, y, grad_output) = self.align_pointwise_3(x, y, grad_output)?;
         let tagged = Self::is_bf16_tagged(&x)
             && Self::is_bf16_tagged(&y)
             && Self::is_bf16_tagged(&grad_output);
@@ -2068,11 +2103,10 @@ impl<B: Backend> BackendModule for Autocast<B> {
         sin: &Tensor,
     ) -> Result<Tensor, OjasError> {
         let on = self.region()?;
-        let x = self.ensure_f32(x)?;
         let cos = self.ensure_f32(cos)?;
         let sin = self.ensure_f32(sin)?;
-        let tagged = Self::is_bf16_tagged(&x);
-        let out = self.inner.rope_half_split_forward(&x, &cos, &sin)?;
+        let tagged = Self::is_bf16_tagged(x);
+        let out = self.inner.rope_half_split_forward(x, &cos, &sin)?;
         self.promote(on, tagged, out)
     }
 
@@ -2083,13 +2117,12 @@ impl<B: Backend> BackendModule for Autocast<B> {
         sin: &Tensor,
     ) -> Result<Tensor, OjasError> {
         let on = self.region()?;
-        let grad_output = self.ensure_f32(grad_output)?;
         let cos = self.ensure_f32(cos)?;
         let sin = self.ensure_f32(sin)?;
-        let tagged = Self::is_bf16_tagged(&grad_output);
+        let tagged = Self::is_bf16_tagged(grad_output);
         let out = self
             .inner
-            .rope_half_split_backward(&grad_output, &cos, &sin)?;
+            .rope_half_split_backward(grad_output, &cos, &sin)?;
         self.promote(on, tagged, out)
     }
 
@@ -2643,11 +2676,15 @@ impl<B: Backend> BackendModule for Autocast<B> {
         sin: &Tensor,
     ) -> Result<Tensor, OjasError> {
         self.pass()?;
-        let x = self.ensure_f32(x)?;
         let cos = self.ensure_f32(cos)?;
         let sin = self.ensure_f32(sin)?;
-        let out = self.inner.rope_partial_forward(&x, &cos, &sin)?;
-        Ok(self.keep_f32(out))
+        let out = self.inner.rope_partial_forward(x, &cos, &sin)?;
+        if out.dtype() == DType::Bf16 && Self::is_bf16_tagged(x) {
+            out.set_compute_tag(COMPUTE_BF16);
+            Ok(out)
+        } else {
+            Ok(self.keep_f32(out))
+        }
     }
 
     fn rope_partial_backward(
@@ -2657,11 +2694,15 @@ impl<B: Backend> BackendModule for Autocast<B> {
         sin: &Tensor,
     ) -> Result<Tensor, OjasError> {
         self.pass()?;
-        let grad_output = self.ensure_f32(grad_output)?;
         let cos = self.ensure_f32(cos)?;
         let sin = self.ensure_f32(sin)?;
-        let out = self.inner.rope_partial_backward(&grad_output, &cos, &sin)?;
-        Ok(self.keep_f32(out))
+        let out = self.inner.rope_partial_backward(grad_output, &cos, &sin)?;
+        if out.dtype() == DType::Bf16 && Self::is_bf16_tagged(grad_output) {
+            out.set_compute_tag(COMPUTE_BF16);
+            Ok(out)
+        } else {
+            Ok(self.keep_f32(out))
+        }
     }
 
     fn gdn_log_decay_forward(
@@ -2885,11 +2926,10 @@ impl<B: Backend> BackendModule for Autocast<B> {
         sin: &Tensor,
     ) -> Result<Tensor, OjasError> {
         let on = self.region()?;
-        let x = self.ensure_f32(x)?;
         let cos = self.ensure_f32(cos)?;
         let sin = self.ensure_f32(sin)?;
-        let tagged = Self::is_bf16_tagged(&x);
-        let out = self.inner.rope_interleaved_forward(&x, &cos, &sin)?;
+        let tagged = Self::is_bf16_tagged(x);
+        let out = self.inner.rope_interleaved_forward(x, &cos, &sin)?;
         self.promote(on, tagged, out)
     }
 
@@ -2900,13 +2940,12 @@ impl<B: Backend> BackendModule for Autocast<B> {
         sin: &Tensor,
     ) -> Result<Tensor, OjasError> {
         let on = self.region()?;
-        let grad_output = self.ensure_f32(grad_output)?;
         let cos = self.ensure_f32(cos)?;
         let sin = self.ensure_f32(sin)?;
-        let tagged = Self::is_bf16_tagged(&grad_output);
+        let tagged = Self::is_bf16_tagged(grad_output);
         let out = self
             .inner
-            .rope_interleaved_backward(&grad_output, &cos, &sin)?;
+            .rope_interleaved_backward(grad_output, &cos, &sin)?;
         self.promote(on, tagged, out)
     }
 
@@ -3780,19 +3819,18 @@ mod tests {
         fn permute(&self, input: &Tensor, dims: &[usize]) -> Result<Tensor, OjasError> {
             const OP: &str = "permute";
             let out_shape = permute_output_shape(OP, input.shape(), dims)?;
-            let src = input.f32_slice()?;
-            let mut out = Tensor::zeros(&out_shape, DType::F32, self.budget())?;
+            let src = read_f32_or_bf16(input)?;
+            let mut out = vec![0.0f32; src.len()];
             let rank = input.shape().len();
             if src.is_empty() {
-                return Ok(out);
+                return write_like(input.dtype(), &out, &out_shape, self.budget());
             }
             let mut in_strides = vec![1usize; rank];
             for axis in (0..rank.saturating_sub(1)).rev() {
                 in_strides[axis] = in_strides[axis + 1].saturating_mul(input.shape()[axis + 1]);
             }
-            let dst = out.f32_slice_mut()?;
             let mut coord = vec![0usize; rank];
-            for dest in dst.iter_mut() {
+            for dest in out.iter_mut() {
                 let mut src_index = 0usize;
                 for axis in 0..rank {
                     src_index += coord[axis] * in_strides[dims[axis]];
@@ -3806,18 +3844,18 @@ mod tests {
                     coord[axis] = 0;
                 }
             }
-            Ok(out)
+            write_like(input.dtype(), &out, &out_shape, self.budget())
         }
 
         fn silu_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
-            let x = input.f32_slice()?;
+            let x = read_f32_or_bf16(input)?;
             let y: Vec<f32> = x.iter().map(|value| value * sigmoid(*value)).collect();
-            Tensor::from_f32(&y, input.shape(), self.budget())
+            write_like(input.dtype(), &y, input.shape(), self.budget())
         }
 
         fn silu_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
-            let x = input.f32_slice()?;
-            let g = grad_output.f32_slice()?;
+            let x = read_f32_or_bf16(input)?;
+            let g = read_f32_or_bf16(grad_output)?;
             if x.len() != g.len() {
                 return Err(OjasError::Shape {
                     op: "silu_backward",
@@ -3832,12 +3870,12 @@ mod tests {
                     grad * s * (1.0 + value * (1.0 - s))
                 })
                 .collect();
-            Tensor::from_f32(&y, input.shape(), self.budget())
+            write_like(input.dtype(), &y, input.shape(), self.budget())
         }
 
         fn mul_forward(&self, left: &Tensor, right: &Tensor) -> Result<Tensor, OjasError> {
-            let a = left.f32_slice()?;
-            let b = right.f32_slice()?;
+            let a = read_f32_or_bf16(left)?;
+            let b = read_f32_or_bf16(right)?;
             if left.shape() != right.shape() {
                 return Err(OjasError::Shape {
                     op: "mul_forward",
@@ -3845,7 +3883,7 @@ mod tests {
                 });
             }
             let y: Vec<f32> = a.iter().zip(b.iter()).map(|(a, b)| a * b).collect();
-            Tensor::from_f32(&y, left.shape(), self.budget())
+            write_like(left.dtype(), &y, left.shape(), self.budget())
         }
 
         fn mul_backward(
@@ -3854,9 +3892,9 @@ mod tests {
             b: &Tensor,
             grad_output: &Tensor,
         ) -> Result<(Tensor, Tensor), OjasError> {
-            let av = a.f32_slice()?;
-            let bv = b.f32_slice()?;
-            let g = grad_output.f32_slice()?;
+            let av = read_f32_or_bf16(a)?;
+            let bv = read_f32_or_bf16(b)?;
+            let g = read_f32_or_bf16(grad_output)?;
             if av.len() != bv.len() || av.len() != g.len() {
                 return Err(OjasError::Shape {
                     op: "mul_backward",
@@ -3866,14 +3904,14 @@ mod tests {
             let ga: Vec<f32> = g.iter().zip(bv.iter()).map(|(grad, b)| grad * b).collect();
             let gb: Vec<f32> = g.iter().zip(av.iter()).map(|(grad, a)| grad * a).collect();
             Ok((
-                Tensor::from_f32(&ga, a.shape(), self.budget())?,
-                Tensor::from_f32(&gb, b.shape(), self.budget())?,
+                write_like(a.dtype(), &ga, a.shape(), self.budget())?,
+                write_like(b.dtype(), &gb, b.shape(), self.budget())?,
             ))
         }
 
         fn residual_add_forward(&self, x: &Tensor, y: &Tensor) -> Result<Tensor, OjasError> {
-            let a = x.f32_slice()?;
-            let b = y.f32_slice()?;
+            let a = read_f32_or_bf16(x)?;
+            let b = read_f32_or_bf16(y)?;
             if x.shape() != y.shape() {
                 return Err(OjasError::Shape {
                     op: "residual_add_forward",
@@ -3881,7 +3919,7 @@ mod tests {
                 });
             }
             let sum: Vec<f32> = a.iter().zip(b.iter()).map(|(a, b)| a + b).collect();
-            Tensor::from_f32(&sum, x.shape(), self.budget())
+            write_like(x.dtype(), &sum, x.shape(), self.budget())
         }
 
         fn residual_add_backward(
@@ -3896,10 +3934,10 @@ mod tests {
                     detail: "shapes differ".into(),
                 });
             }
-            let g = grad_output.f32_slice()?;
+            let g = read_f32_or_bf16(grad_output)?;
             Ok((
-                Tensor::from_f32(g, x.shape(), self.budget())?,
-                Tensor::from_f32(g, y.shape(), self.budget())?,
+                write_like(x.dtype(), &g, x.shape(), self.budget())?,
+                write_like(y.dtype(), &g, y.shape(), self.budget())?,
             ))
         }
 
@@ -4070,7 +4108,7 @@ mod tests {
             sin: &Tensor,
         ) -> Result<Tensor, OjasError> {
             let y = rope_apply(x, cos, sin, false)?;
-            Tensor::from_f32(&y, x.shape(), self.budget())
+            write_like(x.dtype(), &y, x.shape(), self.budget())
         }
 
         fn rope_half_split_backward(
@@ -4080,7 +4118,7 @@ mod tests {
             sin: &Tensor,
         ) -> Result<Tensor, OjasError> {
             let y = rope_apply(grad_output, cos, sin, true)?;
-            Tensor::from_f32(&y, grad_output.shape(), self.budget())
+            write_like(grad_output.dtype(), &y, grad_output.shape(), self.budget())
         }
 
         fn causal_sdpa_forward(
@@ -4447,6 +4485,32 @@ mod tests {
         }
     }
 
+    fn read_f32_or_bf16(tensor: &Tensor) -> Result<Vec<f32>, OjasError> {
+        if tensor.dtype() == DType::Bf16 {
+            Ok(tensor
+                .bf16_slice()?
+                .iter()
+                .map(|&b| bf16_to_f32(b))
+                .collect())
+        } else {
+            Ok(tensor.f32_slice()?.to_vec())
+        }
+    }
+
+    fn write_like(
+        dtype: DType,
+        vals: &[f32],
+        shape: &[usize],
+        budget: &Budget,
+    ) -> Result<Tensor, OjasError> {
+        if dtype == DType::Bf16 {
+            let bits: Vec<u16> = vals.iter().map(|&v| f32_to_bf16(v)).collect();
+            Tensor::from_bf16_bits(&bits, shape, budget)
+        } else {
+            Tensor::from_f32(vals, shape, budget)
+        }
+    }
+
     fn rope_apply(
         x: &Tensor,
         cos: &Tensor,
@@ -4454,7 +4518,7 @@ mod tests {
         backward: bool,
     ) -> Result<Vec<f32>, OjasError> {
         const OP: &str = "rope_half_split_forward";
-        let xv = x.f32_slice()?;
+        let xv = read_f32_or_bf16(x)?;
         let cv = cos.f32_slice()?;
         let sv = sin.f32_slice()?;
         if xv.len() != cv.len() || xv.len() != sv.len() {

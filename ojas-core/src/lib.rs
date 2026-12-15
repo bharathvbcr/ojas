@@ -58,8 +58,8 @@ pub use autocast::{
 pub use autocast::{AutocastClass, SAM_AUTOCAST_POLICY};
 pub use backend::{
     adamw_step_batch_via_scale_grad, attention_scale, broadcast_scalar, check_adamw, clip_scale,
-    next_step, pow_u64, rank_logits, refuse_bf16_operands, refuse_bf16_table,
-    refuse_unsupported_metal_gdn, refuse_unsupported_metal_general_head_dim,
+    next_step, pow_u64, rank_logits, refuse_bf16_operands, refuse_bf16_pointwise,
+    refuse_bf16_table, refuse_unsupported_metal_gdn, refuse_unsupported_metal_general_head_dim,
     refuse_unsupported_metal_head_dim, require_ns5, sdpa_scale, AdamWBatchEntry, AdamWConfig,
     AdamWScalars, AffineGrad, AttentionGrad, AttentionOpts, Backend, BackendCapabilities,
     BackendCore, BackendFloat, BackendId, BackendInt, BackendModule, CeChunk, CeGrads,

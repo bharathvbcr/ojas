@@ -106,7 +106,7 @@ use ojas_core::{
     linear_forward_dims, log_backward_dims, log_forward_dims, mix_seed_stream,
     mse_loss_backward_dims, mse_loss_forward_dims, mul_backward_dims, mul_forward_dims,
     muon_ns5_step_dims, per_head_sigmoid_gate_backward_dims, per_head_sigmoid_gate_forward_dims,
-    permute_dims, pow_backward_dims, pow_forward_dims, refuse_bf16_table, require_ns5,
+    permute_dims, pow_backward_dims, pow_forward_dims, refuse_bf16_pointwise, refuse_bf16_table, require_ns5,
     residual_add_backward_dims, residual_add_forward_dims, rms_norm_backward_dims,
     rms_norm_forward_dims, rms_qk_norm_backward_dims, rms_qk_norm_forward_dims,
     rope_half_split_backward_dims, rope_half_split_forward_dims, rope_partial_backward_dims,
@@ -3253,6 +3253,7 @@ impl BackendFloat for WgpuBackend {
         let op = PERMUTE;
         // dtype, zero axis and axes, before placement or contiguity (D17).
         let out_shape = permute_dims(input, dims)?;
+        refuse_bf16_pointwise(op.name(), &[input])?;
         let x = self.placed(op, input)?;
         let (y, yb) = self.out(op, &out_shape)?;
         let mut job = self.job(op);
@@ -3265,6 +3266,7 @@ impl BackendFloat for WgpuBackend {
     fn silu_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         let op = SILU_F;
         silu_forward_dims(input)?;
+        refuse_bf16_pointwise(op.name(), &[input])?;
         let x = self.placed(op, input)?;
         let mut out = self.pointwise(op, &SILU_FWD, &[&x], 1, &[])?;
         out.pop().ok_or_else(|| shape(op, "no output"))
@@ -3273,6 +3275,7 @@ impl BackendFloat for WgpuBackend {
     fn silu_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
         let op = SILU_B;
         silu_backward_dims(input, grad_output)?;
+        refuse_bf16_pointwise(op.name(), &[input, grad_output])?;
         let x = self.placed(op, input)?;
         let gy = self.placed(op, grad_output)?;
         let mut out = self.pointwise(op, &SILU_BWD, &[&x, &gy], 1, &[])?;
@@ -3299,6 +3302,7 @@ impl BackendFloat for WgpuBackend {
     fn mul_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
         let op = MUL_F;
         mul_forward_dims(a, b)?;
+        refuse_bf16_pointwise(op.name(), &[a, b])?;
         let av = self.placed(op, a)?;
         let bv = self.placed(op, b)?;
         let mut out = self.pointwise(op, &MUL_FWD, &[&av, &bv], 1, &[])?;
@@ -3313,6 +3317,7 @@ impl BackendFloat for WgpuBackend {
     ) -> Result<(Tensor, Tensor), OjasError> {
         let op = MUL_B;
         mul_backward_dims(a, b, grad_output)?;
+        refuse_bf16_pointwise(op.name(), &[a, b, grad_output])?;
         let av = self.placed(op, a)?;
         let bv = self.placed(op, b)?;
         let gy = self.placed(op, grad_output)?;
@@ -3325,6 +3330,7 @@ impl BackendFloat for WgpuBackend {
     fn residual_add_forward(&self, x: &Tensor, y: &Tensor) -> Result<Tensor, OjasError> {
         let op = ADD_F;
         residual_add_forward_dims(x, y)?;
+        refuse_bf16_pointwise(op.name(), &[x, y])?;
         let xv = self.placed(op, x)?;
         let yv = self.placed(op, y)?;
         let mut out = self.pointwise(op, &ADD_FWD, &[&xv, &yv], 1, &[])?;
@@ -3342,6 +3348,7 @@ impl BackendFloat for WgpuBackend {
     ) -> Result<(Tensor, Tensor), OjasError> {
         let op = ADD_B;
         residual_add_backward_dims(x, y, grad_output)?;
+        refuse_bf16_pointwise(op.name(), &[x, y, grad_output])?;
         let xv = self.placed(op, x)?;
         let yv = self.placed(op, y)?;
         let gy = self.placed(op, grad_output)?;
@@ -4116,6 +4123,7 @@ impl BackendModule for WgpuBackend {
         sin: &Tensor,
     ) -> Result<Tensor, OjasError> {
         let d = rope_half_split_forward_dims(x, cos, sin)?;
+        refuse_bf16_pointwise(ROPE_F.name(), &[x])?;
         self.rope(ROPE_F, d, x, cos, sin, 0)
     }
 
@@ -4126,6 +4134,7 @@ impl BackendModule for WgpuBackend {
         sin: &Tensor,
     ) -> Result<Tensor, OjasError> {
         let d = rope_half_split_backward_dims(grad_output, cos, sin)?;
+        refuse_bf16_pointwise(ROPE_B.name(), &[grad_output])?;
         self.rope(ROPE_B, d, grad_output, cos, sin, 1)
     }
 
@@ -4362,6 +4371,7 @@ impl BackendModule for WgpuBackend {
         sin: &Tensor,
     ) -> Result<Tensor, OjasError> {
         let d = rope_partial_forward_dims(x, cos, sin)?;
+        refuse_bf16_pointwise(ROPEP_F.name(), &[x])?;
         self.rope_partial(ROPEP_F, d, x, cos, sin, 0)
     }
 
@@ -4372,6 +4382,7 @@ impl BackendModule for WgpuBackend {
         sin: &Tensor,
     ) -> Result<Tensor, OjasError> {
         let d = rope_partial_backward_dims(grad_output, cos, sin)?;
+        refuse_bf16_pointwise(ROPEP_B.name(), &[grad_output])?;
         self.rope_partial(ROPEP_B, d, grad_output, cos, sin, 1)
     }
 

@@ -117,7 +117,7 @@ use ojas_core::{
     log_backward_dims, log_forward_dims, mix_seed_stream, mse_loss_backward_dims,
     mse_loss_forward_dims, mul_backward_dims, mul_forward_dims, muon_ns5_step_dims,
     per_head_sigmoid_gate_backward_dims, per_head_sigmoid_gate_forward_dims, permute_dims,
-    pow_backward_dims, pow_forward_dims, refuse_unsupported_metal_gdn,
+    pow_backward_dims, pow_forward_dims, refuse_bf16_pointwise, refuse_unsupported_metal_gdn,
     refuse_unsupported_metal_general_head_dim, refuse_unsupported_metal_head_dim,
     relu_forward_dims, residual_add_backward_dims, residual_add_forward_dims,
     rms_norm_backward_dims, rms_norm_forward_dims, rms_qk_norm_backward_dims,
@@ -1573,6 +1573,7 @@ impl MetalBackend {
     ) -> Result<(Vec<usize>, Cmd), OjasError> {
         const OP: &str = "permute";
         let out = permute_dims(input, dims)?;
+        refuse_bf16_pointwise(OP, &[input])?;
         let x = self.f32(OP, input)?;
         let in_strides = row_major_strides(input.shape());
         let mut oshape = [1u32; MAX_PERMUTE_RANK];
@@ -3209,6 +3210,7 @@ impl BackendFloat for MetalBackend {
         self.refuse_non_exact("concat")?;
         const OP: &str = "concat";
         let dims = concat_dims(inputs, axis)?;
+        refuse_bf16_pointwise(OP, inputs)?;
         let xs = inputs
             .iter()
             .map(|t| self.f32(OP, t))
@@ -3240,6 +3242,7 @@ impl BackendFloat for MetalBackend {
         self.refuse_non_exact("slice")?;
         const OP: &str = "slice";
         let dims = slice_dims(input, axis, start, len)?;
+        refuse_bf16_pointwise(OP, &[input])?;
         let x = self.f32(OP, input)?;
         u32_dim(OP, product(OP, &dims.out_shape)?)?;
         let cmd = Cmd::Slice {
@@ -3302,6 +3305,7 @@ impl BackendFloat for MetalBackend {
         self.refuse_non_exact("relu_forward")?;
         const OP: &str = "relu_forward";
         relu_forward_dims(input)?;
+        refuse_bf16_pointwise(OP, &[input])?;
         let x = self.f32(OP, input)?;
         self.one(OP, input.shape(), 0, Cmd::Relu { x })
     }
@@ -3387,6 +3391,7 @@ impl BackendFloat for MetalBackend {
         self.refuse_non_exact("silu_forward")?;
         const OP: &str = "silu_forward";
         silu_forward_dims(input)?;
+        refuse_bf16_pointwise(OP, &[input])?;
         let x = self.f32(OP, input)?;
         self.one(OP, input.shape(), 0, Cmd::Silu { x })
     }
@@ -3395,6 +3400,7 @@ impl BackendFloat for MetalBackend {
         self.refuse_non_exact("silu_backward")?;
         const OP: &str = "silu_backward";
         silu_backward_dims(input, grad_output)?;
+        refuse_bf16_pointwise(OP, &[input, grad_output])?;
         let x = self.f32(OP, input)?;
         let gy = self.f32(OP, grad_output)?;
         self.one(OP, input.shape(), 0, Cmd::SiluBwd { x, gy })
@@ -3404,6 +3410,7 @@ impl BackendFloat for MetalBackend {
         self.refuse_non_exact("mul_forward")?;
         const OP: &str = "mul_forward";
         mul_forward_dims(a, b)?;
+        refuse_bf16_pointwise(OP, &[a, b])?;
         let (aa, ba) = (self.f32(OP, a)?, self.f32(OP, b)?);
         self.one(OP, a.shape(), 0, Cmd::Mul { a: aa, b: ba })
     }
@@ -3417,6 +3424,7 @@ impl BackendFloat for MetalBackend {
         self.refuse_non_exact("mul_backward")?;
         const OP: &str = "mul_backward";
         mul_backward_dims(a, b, grad_output)?;
+        refuse_bf16_pointwise(OP, &[a, b, grad_output])?;
         let (aa, ba) = (self.f32(OP, a)?, self.f32(OP, b)?);
         let gy = self.f32(OP, grad_output)?;
         self.two(OP, a.shape(), b.shape(), Cmd::MulBwd { a: aa, b: ba, gy })
@@ -3426,6 +3434,7 @@ impl BackendFloat for MetalBackend {
         self.refuse_non_exact("residual_add_forward")?;
         const OP: &str = "residual_add_forward";
         residual_add_forward_dims(x, y)?;
+        refuse_bf16_pointwise(OP, &[x, y])?;
         let (xa, ya) = (self.f32(OP, x)?, self.f32(OP, y)?);
         self.one(OP, x.shape(), 0, Cmd::Add { x: xa, y: ya })
     }
@@ -3439,6 +3448,7 @@ impl BackendFloat for MetalBackend {
         self.refuse_non_exact("residual_add_backward")?;
         const OP: &str = "residual_add_backward";
         residual_add_backward_dims(x, y, grad_output)?;
+        refuse_bf16_pointwise(OP, &[x, y, grad_output])?;
         let (xa, ya) = (self.f32(OP, x)?, self.f32(OP, y)?);
         let gy = self.f32(OP, grad_output)?;
         self.two(OP, x.shape(), y.shape(), Cmd::AddBwd { x: xa, y: ya, gy })
@@ -3449,6 +3459,7 @@ impl BackendFloat for MetalBackend {
         self.refuse_non_exact("gelu_erf_forward")?;
         const OP: &str = "gelu_erf_forward";
         gelu_erf_forward_dims(input)?;
+        refuse_bf16_pointwise(OP, &[input])?;
         let x = self.f32(OP, input)?;
         u32_dim(OP, x.n)?;
         // The one-element zero bias.
@@ -4207,6 +4218,7 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("rope_half_split_forward")?;
         const OP: &str = "rope_half_split_forward";
         let dims = rope_half_split_forward_dims(x, cos, sin)?;
+        refuse_bf16_pointwise(OP, &[x])?;
         rope(self, OP, &dims, x, cos, sin, false)
     }
 
@@ -4219,6 +4231,7 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("rope_half_split_backward")?;
         const OP: &str = "rope_half_split_backward";
         let dims = rope_half_split_backward_dims(grad_output, cos, sin)?;
+        refuse_bf16_pointwise(OP, &[grad_output])?;
         rope(self, OP, &dims, grad_output, cos, sin, true)
     }
 
@@ -4769,6 +4782,7 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("rope_partial_forward")?;
         const OP: &str = "rope_partial_forward";
         let dims = rope_partial_forward_dims(x, cos, sin)?;
+        refuse_bf16_pointwise(OP, &[x])?;
         rope_partial(self, OP, &dims, [x, cos, sin], false)
     }
 
@@ -4781,6 +4795,7 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("rope_partial_backward")?;
         const OP: &str = "rope_partial_backward";
         let dims = rope_partial_backward_dims(grad_output, cos, sin)?;
+        refuse_bf16_pointwise(OP, &[grad_output])?;
         rope_partial(self, OP, &dims, [grad_output, cos, sin], true)
     }
 
@@ -4793,6 +4808,7 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("rope_interleaved_forward")?;
         const OP: &str = "rope_interleaved_forward";
         let dims = rope_interleaved_forward_dims(x, cos, sin)?;
+        refuse_bf16_pointwise(OP, &[x])?;
         rope_interleaved(self, OP, &dims, [x, cos, sin], false)
     }
 
@@ -4805,6 +4821,7 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("rope_interleaved_backward")?;
         const OP: &str = "rope_interleaved_backward";
         let dims = rope_interleaved_backward_dims(grad_output, cos, sin)?;
+        refuse_bf16_pointwise(OP, &[grad_output])?;
         rope_interleaved(self, OP, &dims, [grad_output, cos, sin], true)
     }
 
