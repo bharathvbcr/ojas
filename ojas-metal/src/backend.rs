@@ -9519,6 +9519,7 @@ mod portable_tests {
             g: &t,
             beta: &t,
             initial_state: None,
+            cu_seqlens: None,
         };
 
         let check = |name: &str, res: Result<(), OjasError>| {
