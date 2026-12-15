@@ -116,6 +116,9 @@ impl BackendCore for Reach {
     fn native_bf16_compute(&self) -> bool {
         false
     }
+    fn native_f16_compute(&self) -> bool {
+        false
+    }
 }
 
 impl BackendFloat for Reach {
@@ -304,6 +307,7 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
             )
             .map(|_| ()),
         "adamw_step_batch" => b.adamw_step_batch(&mut [], 1, 1.0).map(|_| ()),
+        "check_grads_finite" => b.check_grads_finite(&[&t], None).map(|_| ()),
         "muon_ns5_step" => b
             .muon_ns5_step(&mut m, &t, &mut m2, MuonNs5Config::nanolab_default())
             .map(|_| ()),
@@ -400,7 +404,9 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
         "argmax_rows" => b.argmax_rows(&t).map(|_| ()),
         "topk_rows" => b.topk_rows(&t, 1).map(|_| ()),
         "cast_bf16" => b.cast_bf16(&t).map(|_| ()),
+        "cast_f16" => b.cast_f16(&t).map(|_| ()),
         "to_bf16" => b.to_bf16(&t).map(|_| ()),
+        "to_f16" => b.to_f16(&t).map(|_| ()),
         "to_f32" => b.to_f32(&t).map(|_| ()),
         "autocast_region" => b.autocast_region(AutocastMode::Bf16).map(|_| ()),
         _ => return None,

@@ -59,11 +59,7 @@ fn tiny_weights(spec: &ModelSpec, budget: &Budget) -> ModelParams<ojas_core::Ten
 fn greedy_cfg(max_new_tokens: usize) -> GenerateConfig {
     GenerateConfig {
         max_new_tokens,
-        sampling: SamplingConfig {
-            temperature: 0.0,
-            top_k: None,
-            top_p: None,
-        },
+        sampling: SamplingConfig::greedy(),
         seed: 7,
         stop_tokens: Vec::new(),
     }

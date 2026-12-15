@@ -60,11 +60,7 @@ fn tiny_weights(spec: &ModelSpec, budget: &Budget) -> ModelParams<Tensor> {
 fn greedy_cfg(max_new_tokens: usize) -> GenerateConfig {
     GenerateConfig {
         max_new_tokens,
-        sampling: SamplingConfig {
-            temperature: 0.0,
-            top_k: None,
-            top_p: None,
-        },
+        sampling: SamplingConfig::greedy(),
         seed: 9,
         stop_tokens: Vec::new(),
     }

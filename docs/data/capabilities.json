@@ -9,21 +9,23 @@
     "implementations": {
       "cpu": {
         "crate": "ojas-cpu",
-        "implemented": 163,
+        "implemented": 165,
         "refusing_defaults": [],
         "trait_defaults": [
           "argmax_rows",
           "autocast_mode",
           "autocast_region",
           "cast_bf16",
+          "cast_f16",
           "causal_sdpa_backward_recompute",
           "download",
           "linear_accumulate",
-          "linear_q_backward_input",
           "native_bf16_compute",
+          "native_f16_compute",
           "scan_f32_grads",
           "sync",
           "to_bf16",
+          "to_f16",
           "to_f32",
           "topk_rows",
           "upload"
@@ -31,7 +33,7 @@
       },
       "metal": {
         "crate": "ojas-metal",
-        "implemented": 142,
+        "implemented": 145,
         "refusing_defaults": [
           "abs_backward",
           "abs_forward",
@@ -76,18 +78,18 @@
           "broadcast_div_forward",
           "broadcast_sub_backward",
           "broadcast_sub_forward",
+          "cast_f16",
           "clamp_backward",
           "clamp_forward",
           "kl_div_backward",
           "kl_div_forward",
           "linear_accumulate",
-          "linear_q_backward_input",
-          "linear_q_forward",
           "log_softmax_backward",
           "log_softmax_forward",
           "matmul_backward",
           "matmul_forward",
           "native_bf16_compute",
+          "native_f16_compute",
           "neg_backward",
           "neg_forward",
           "nll_loss_backward",
@@ -98,12 +100,13 @@
           "reduce_max_backward",
           "reduce_min",
           "reduce_min_backward",
-          "scan_f32_grads"
+          "scan_f32_grads",
+          "to_f16"
         ]
       },
       "wgpu": {
         "crate": "ojas-wgpu",
-        "implemented": 141,
+        "implemented": 142,
         "refusing_defaults": [
           "abs_backward",
           "abs_forward",
@@ -147,6 +150,7 @@
           "broadcast_div_forward",
           "broadcast_sub_backward",
           "broadcast_sub_forward",
+          "cast_f16",
           "causal_sdpa_backward_recompute",
           "clamp_backward",
           "clamp_forward",
@@ -160,6 +164,7 @@
           "matmul_backward",
           "matmul_forward",
           "native_bf16_compute",
+          "native_f16_compute",
           "neg_backward",
           "neg_forward",
           "nll_loss_backward",
@@ -170,6 +175,7 @@
           "reduce_min_backward",
           "rms_qkv_norm_forward",
           "scan_f32_grads",
+          "to_f16",
           "upload_from"
         ]
       }
@@ -201,6 +207,7 @@
       "causal_conv1d_silu_forward",
       "channel_layer_norm_backward",
       "channel_layer_norm_forward",
+      "check_grads_finite",
       "chunked_gdn_backward",
       "chunked_gdn_forward",
       "clamp_backward",
@@ -295,7 +302,7 @@
       "tanh_backward",
       "tanh_forward"
     ],
-    "total_methods": 178
+    "total_methods": 182
   },
   "extensions": [
     {

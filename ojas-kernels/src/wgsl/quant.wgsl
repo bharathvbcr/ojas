@@ -96,7 +96,7 @@ fn q_dequant_affine_elem(idx: u32, bits: u32, group_size: u32) -> u32 {
 // pw(1) = bits (4 or 8)
 // pw(2) = group_size (32, 64, or 128)
 @compute @workgroup_size(256)
-fn dequant_affine_bf16(
+fn dequant_affine_bf16_gs(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(num_workgroups) nwg: vec3<u32>,
     @builtin(local_invocation_index) lid: u32,
