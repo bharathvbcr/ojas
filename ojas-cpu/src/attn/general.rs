@@ -45,12 +45,19 @@ type Out<'a> = [&'a mut [f32]; 2];
 /// `[grad_q, grad_k, grad_v]`, zeroed values the caller charged.
 type Grads<'a> = [&'a mut [f32]; 3];
 
-/// The operands of one pass, besides Q, K and V: the bias values and the
-/// key lengths, each when the options carry one.
+/// The operands of one pass, besides Q, K and V: the bias values, the
+/// key lengths, and packed segment boundaries, each when the options carry one.
 #[derive(Clone, Copy)]
 pub(crate) struct Extras<'a> {
     pub(crate) bias: Option<&'a [f32]>,
     pub(crate) key_lens: Option<&'a [u32]>,
+    pub(crate) cu_seqlens: Option<&'a [u32]>,
+}
+
+/// Segment `[start, end)` containing token `pos` in a validated `cu_seqlens`.
+fn segment_bounds(cu: &[u32], pos: usize) -> Range<usize> {
+    let idx = cu.partition_point(|&c| (c as usize) <= pos) - 1;
+    (cu[idx] as usize)..(cu[idx + 1] as usize)
 }
 
 /// Kernel geometry from [`AttentionDims`].
@@ -140,11 +147,17 @@ impl Geom {
 
     /// Tight union `[lo, hi)` of keys visible to any query row in `qb..qb + nq`
     /// for a batch row whose key length is `len`.
-    pub(super) fn block_keys(&self, len: usize, qb: usize, nq: usize) -> Range<usize> {
+    pub(super) fn block_keys(
+        &self,
+        len: usize,
+        qb: usize,
+        nq: usize,
+        cu_seqlens: Option<&[u32]>,
+    ) -> Range<usize> {
         let mut lo = usize::MAX;
         let mut hi = 0usize;
         for i in qb..qb + nq {
-            let r = self.keys(len, i);
+            let r = self.keys_for(len, i, cu_seqlens);
             if !r.is_empty() {
                 lo = lo.min(r.start);
                 hi = hi.max(r.end);
@@ -219,6 +232,39 @@ impl Geom {
             )
         } else {
             (0, len)
+        };
+        if lo < hi {
+            lo..hi
+        } else {
+            0..0
+        }
+    }
+
+    /// Keys query `i` sees, restricted to its packed segment when `cu_seqlens`
+    /// is present.
+    pub(super) fn keys_for(
+        &self,
+        len: usize,
+        i: usize,
+        cu_seqlens: Option<&[u32]>,
+    ) -> Range<usize> {
+        let Some(cu) = cu_seqlens else {
+            return self.keys(len, i);
+        };
+        let seg = segment_bounds(cu, i);
+        let (lo, hi) = if self.causal {
+            let seen = i + 1;
+            let lo = self
+                .window
+                .map_or(seg.start, |w| seg.start.max(seen.saturating_sub(w)));
+            (lo, seen)
+        } else if let Some(r) = self.radius {
+            (
+                seg.start.max(i.saturating_sub(r)),
+                seg.end.min(i.saturating_add(r).saturating_add(1)),
+            )
+        } else {
+            (seg.start, seg.end)
         };
         if lo < hi {
             lo..hi
@@ -465,7 +511,7 @@ fn forward_rows(
     for i in rows.clone() {
         cancel()?;
         let local = i - rows.start;
-        let keys = g.keys(len, i);
+        let keys = g.keys_for(len, i, extras.cu_seqlens);
         if keys.is_empty() {
             // Zeros out, and 0 for a log-sum-exp that is not finite.
             continue;
@@ -732,7 +778,7 @@ fn backward_rows(
     let mut dprobs = vec![0.0f32; g.kv_len];
     for i in rows.clone() {
         cancel()?;
-        let keys = g.keys(len, i);
+        let keys = g.keys_for(len, i, extras.cu_seqlens);
         if keys.is_empty() {
             continue;
         }
@@ -855,7 +901,7 @@ pub(crate) fn bias_backward(
                 );
                 for i in 0..g.q_len {
                     cancel()?;
-                    let keys = g.keys(len, i);
+                    let keys = g.keys_for(len, i, extras.cu_seqlens);
                     if keys.is_empty() {
                         continue;
                     }

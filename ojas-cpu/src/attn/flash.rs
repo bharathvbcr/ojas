@@ -158,7 +158,7 @@ pub(super) fn forward(
         let (batch, head) = (plane / g.heads, plane % g.heads);
         let (qb, nq) = block(b_idx, g.q_len, bq);
         let len = g.len_of(extras.key_lens, batch);
-        let k_range = g.block_keys(len, qb, nq);
+        let k_range = g.block_keys(len, qb, nq, extras.cu_seqlens);
         if k_range.is_empty() {
             return Ok(());
         }
@@ -209,10 +209,17 @@ fn chunk_cuts(blocks: usize, causal: bool) -> Vec<usize> {
 type ChunkPartials = (Vec<f32>, Vec<f32>);
 
 /// Key range `[lo, hi)` seen by any query row in chunk `c` for key length `len`.
-fn chunk_keys(g: &Geom, len: usize, cuts: &[usize], c: usize, bq: usize) -> Range<usize> {
+fn chunk_keys(
+    g: &Geom,
+    len: usize,
+    cuts: &[usize],
+    c: usize,
+    bq: usize,
+    cu_seqlens: Option<&[u32]>,
+) -> Range<usize> {
     let row0 = cuts[c] * bq;
     let row_end = (cuts[c + 1] * bq).min(g.q_len);
-    g.block_keys(len, row0, row_end - row0)
+    g.block_keys(len, row0, row_end - row0, cu_seqlens)
 }
 
 /// Unified blocked GEMM backward for `Numerics::Fast`.
@@ -261,7 +268,7 @@ pub(super) fn backward(
     for b in 0..g.batch {
         let len = g.len_of(extras.key_lens, b);
         let batch_rows = (0..chunks)
-            .map(|c| chunk_keys(&g, len, &cuts, c, bq).len())
+            .map(|c| chunk_keys(&g, len, &cuts, c, bq, extras.cu_seqlens).len())
             .try_fold(0usize, |acc, n| acc.checked_add(n))
             .ok_or_else(|| scratch_overflow(op))?;
         let head_rows = mul(op, g.heads, batch_rows)?;
@@ -291,7 +298,7 @@ pub(super) fn backward(
             let (plane, c) = (task / chunks, task % chunks);
             let (batch, head) = (plane / g.heads, plane % g.heads);
             let len = g.len_of(extras.key_lens, batch);
-            let k_chunk = chunk_keys(&g, len, &cuts, c, bq);
+            let k_chunk = chunk_keys(&g, len, &cuts, c, bq, extras.cu_seqlens);
             if k_chunk.is_empty() {
                 return Ok::<ChunkPartials, OjasError>((Vec::new(), Vec::new()));
             }
@@ -306,7 +313,7 @@ pub(super) fn backward(
             for b_idx in first..last {
                 cancel()?;
                 let (qb, nq) = block(b_idx, g.q_len, bq);
-                let k_block = g.block_keys(len, qb, nq);
+                let k_block = g.block_keys(len, qb, nq, extras.cu_seqlens);
                 if k_block.is_empty() {
                     continue;
                 }
@@ -331,7 +338,7 @@ pub(super) fn backward(
                     &lse[rows],
                 )?;
                 let mut ds = gemm(op, sx, &gm, &vm.t())?;
-                score_grads(op, &p, &mut ds, nq, &g, len, qb, lo)?;
+                score_grads(op, &p, &mut ds, nq, &g, len, qb, lo, extras.cu_seqlens)?;
                 let pm = Mat::row_major(&p, nq, nk);
                 let dsm = Mat::row_major(&ds, nq, nk);
                 let dq_range = (qb - row0) * dim..(qb + nq - row0) * dim;
@@ -355,7 +362,7 @@ pub(super) fn backward(
         let (plane, c) = (task / chunks, task % chunks);
         let batch = plane / g.heads;
         let len = g.len_of(extras.key_lens, batch);
-        let k_chunk = chunk_keys(&g, len, &cuts, c, bq);
+        let k_chunk = chunk_keys(&g, len, &cuts, c, bq, extras.cu_seqlens);
         let base = g.kv_plane(plane) * kv_stride + k_chunk.start * dim;
         add_into(&mut grad_k[base..base + dk.len()], &dk);
         add_into(&mut grad_v[base..base + dv.len()], &dv);
@@ -426,7 +433,7 @@ pub(super) fn bias_backward(
                 for b_idx in 0..blocks {
                     cancel()?;
                     let (qb, nq) = block(b_idx, g.q_len, bq);
-                    let k_block = g.block_keys(len, qb, nq);
+                    let k_block = g.block_keys(len, qb, nq, extras.cu_seqlens);
                     if k_block.is_empty() {
                         continue;
                     }
@@ -454,7 +461,7 @@ pub(super) fn bias_backward(
                     for (i, (p_row, dp_row)) in
                         p.chunks_exact(nk).zip(dp.chunks_exact(nk)).enumerate()
                     {
-                        let keys = g.keys(len, qb + i);
+                        let keys = g.keys_for(len, qb + i, extras.cu_seqlens);
                         if keys.is_empty() {
                             continue;
                         }
@@ -500,7 +507,7 @@ fn softmax_rows(
     let mut inv = Vec::with_capacity(nq);
     let mut lse = Vec::with_capacity(nq);
     for (i, row) in s.chunks_exact_mut(width).take(nq).enumerate() {
-        let keys = g.keys(len, qb + i);
+        let keys = g.keys_for(len, qb + i, extras.cu_seqlens);
         if keys.is_empty() {
             row.fill(0.0);
             inv.push(0.0);
@@ -546,7 +553,7 @@ fn probs_from_lse(
 ) -> Result<(), OjasError> {
     let width = s.len() / lse.len().max(1);
     for (i, (row, &l)) in s.chunks_exact_mut(width).zip(lse).enumerate() {
-        let keys = g.keys(len, qb + i);
+        let keys = g.keys_for(len, qb + i, extras.cu_seqlens);
         if keys.is_empty() {
             row.fill(0.0);
             continue;
@@ -589,6 +596,7 @@ fn score_grads(
     len: usize,
     qb: usize,
     lo: usize,
+    cu_seqlens: Option<&[u32]>,
 ) -> Result<(), OjasError> {
     let width = (p.len() / nq.max(1)).max(1);
     for (i, (p_row, d_row)) in p
@@ -596,7 +604,7 @@ fn score_grads(
         .zip(dp.chunks_exact_mut(width))
         .enumerate()
     {
-        let keys = g.keys(len, qb + i);
+        let keys = g.keys_for(len, qb + i, cu_seqlens);
         if keys.is_empty() {
             d_row.fill(0.0);
             continue;

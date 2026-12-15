@@ -86,6 +86,7 @@ pub(crate) fn causal_sdpa_forward(
         let extras = general::Extras {
             bias: None,
             key_lens: None,
+            cu_seqlens: None,
         };
         return flash::forward(
             op,
@@ -536,6 +537,7 @@ pub(crate) fn causal_sdpa_backward(
         let extras = general::Extras {
             bias: None,
             key_lens: None,
+            cu_seqlens: None,
         };
         return flash::backward(
             op,
