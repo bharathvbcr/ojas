@@ -147,23 +147,29 @@ fn exact_attention_forward_refuses_instead_of_falling_back_under_budget_pressure
         let tight = Budget::new(f32s(out_elems + lse_elems));
 
         let fast_tight = m.with_budget(tight.clone());
-        let exact_tight = m.with_budget(tight).with_numerics(Numerics::Exact);
+        let partial_tight = m.with_budget(tight.clone()).with_fixed_order_gemm();
+        let strict_tight = m.with_budget(tight).with_numerics(Numerics::Exact);
 
         let fast_err = fast_tight.attention_forward(&q, &k, &v, AttentionOpts::default());
         assert!(
             matches!(fast_err, Err(OjasError::CapacityExceeded { .. })),
             "Fast attention_forward must return CapacityExceeded instead of falling back from encoder_attn: {fast_err:?}"
         );
-        let err = exact_tight.attention_forward(&q, &k, &v, AttentionOpts::default());
+        let strict_err = strict_tight.attention_forward(&q, &k, &v, AttentionOpts::default());
         assert!(
             matches!(
-                err,
+                strict_err,
                 Err(OjasError::Unsupported {
                     op: "attention_forward",
                     ..
                 })
             ),
-            "Exact attention_forward must return Unsupported rather than running a fast kernel: {err:?}"
+            "Strict Exact attention_forward must return Unsupported: {strict_err:?}"
+        );
+        let err = partial_tight.attention_forward(&q, &k, &v, AttentionOpts::default());
+        assert!(
+            matches!(err, Err(OjasError::CapacityExceeded { .. })),
+            "FixedOrderGemm attention_forward must return CapacityExceeded instead of falling back from encoder_attn: {err:?}"
         );
     }
 
@@ -179,23 +185,29 @@ fn exact_attention_forward_refuses_instead_of_falling_back_under_budget_pressure
         let tight = Budget::new(f32s(out_elems + lse_elems));
 
         let fast_tight = m.with_budget(tight.clone());
-        let exact_tight = m.with_budget(tight).with_numerics(Numerics::Exact);
+        let partial_tight = m.with_budget(tight.clone()).with_fixed_order_gemm();
+        let strict_tight = m.with_budget(tight).with_numerics(Numerics::Exact);
 
         let fast_err = fast_tight.attention_forward(&q, &k, &v, AttentionOpts::default());
         assert!(
             matches!(fast_err, Err(OjasError::CapacityExceeded { .. })),
             "Fast attention_forward must return CapacityExceeded instead of falling back from split-K: {fast_err:?}"
         );
-        let err = exact_tight.attention_forward(&q, &k, &v, AttentionOpts::default());
+        let strict_err = strict_tight.attention_forward(&q, &k, &v, AttentionOpts::default());
         assert!(
             matches!(
-                err,
+                strict_err,
                 Err(OjasError::Unsupported {
                     op: "attention_forward",
                     ..
                 })
             ),
-            "Exact attention_forward must return Unsupported rather than running a fast kernel: {err:?}"
+            "Strict Exact attention_forward must return Unsupported: {strict_err:?}"
+        );
+        let err = partial_tight.attention_forward(&q, &k, &v, AttentionOpts::default());
+        assert!(
+            matches!(err, Err(OjasError::CapacityExceeded { .. })),
+            "FixedOrderGemm attention_forward must return CapacityExceeded instead of falling back from split-K: {err:?}"
         );
     }
 }

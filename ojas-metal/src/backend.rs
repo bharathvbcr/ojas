@@ -50,21 +50,24 @@
 //!
 //! Numerics default to [`Numerics::Fast`]: GEMMs are tessl TensorOps with
 //! their own reduction order, and reductions are threadgroup trees, not
-//! ascending f32. [`MetalBackend::with_numerics`]`(Numerics::Exact)` selects
-//! tessl's fixed-order f32 GEMM for linear products (`matmul_fixed_order_*_f32`):
-//! one output per thread, ascending k, a precise multiply then a precise add.
-//! That path is not TensorOps and not split-K. It is what
-//! [`ojas_core::GemmProvider::TesslFixedOrder`] names, and the bf16-accumulation
-//! flag does not redirect it. It covers the GEMMs of `linear_forward`,
-//! `linear_backward`, `linear_backward_input`, `linear_backward_weight`,
-//! `linear_bias_forward` and the im2col and pointwise GEMMs of `conv2d_forward` (and of
-//! `conv2d_via_im2col`, which shares its route), and nothing else. Every
-//! other compute op (including depthwise `conv2d_forward`) fails closed with
-//! [`OjasError::Unsupported`] under `Exact` rather than silently running a
-//! fast kernel (see [`MetalBackend::with_numerics`]). The fixed-order GEMMs
-//! also flush every subnormal value to zero, so bit-identity with CPU Exact
-//! holds only when no operand, product, partial sum or result is subnormal
-//! (see `with_numerics`).
+//! ascending f32. [`MetalBackend::with_numerics`]`(Numerics::Exact)` enables
+//! strict [`MetalNumerics::StrictExact`] mode: ops in [`METAL_EXACT_OPS`]
+//! (`linear_forward`, `linear_backward`, `linear_backward_input`,
+//! `linear_backward_weight`, `linear_bias_forward` and the non-depthwise
+//! im2col/pointwise GEMMs of `conv2d_forward`, plus `conv2d_via_im2col`) run
+//! tessl's fixed-order f32 GEMM (`matmul_fixed_order_*_f32`: one output per
+//! thread, ascending k, a precise multiply then a precise add, not TensorOps
+//! and not split-K; what [`ojas_core::GemmProvider::TesslFixedOrder`] names),
+//! and every other compute op (including depthwise `conv2d_forward`) fails
+//! closed with [`OjasError::Unsupported`] rather than silently running a fast
+//! kernel. Callers that explicitly want fixed-order GEMMs for
+//! [`METAL_EXACT_OPS`] while allowing all other ops to run their fast kernels
+//! opt into [`MetalBackend::with_fixed_order_gemm`]
+//! ([`MetalNumerics::FixedOrderGemm`]), under which
+//! [`ojas_core::BackendCore::numerics`] reports [`Numerics::Fast`]. The
+//! fixed-order GEMMs also flush every subnormal value to zero, so bit-identity
+//! with CPU Exact holds only when no operand, product, partial sum or result
+//! is subnormal (see [`MetalBackend::with_numerics`]).
 //! A Fast linear GEMM whose two operands are both [`Tensor::bf16_exact`] (what
 //! [`ojas_core::Autocast`] hands this backend in a bf16 region) runs on
 //! tessl's bf16 lane, the 4-simdgroup cooperative kernels, instead of the
@@ -222,22 +225,73 @@ impl DeviceBuffer for MetalBuffer {
     }
 }
 
+/// Arithmetic dispatch mode on [`MetalBackend`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MetalNumerics {
+    /// Default fast GPU kernels for every supported op.
+    #[default]
+    Fast,
+    /// Explicit partial fixed-order GEMM mode: ops in [`METAL_EXACT_OPS`]
+    /// (`linear_*` and non-depthwise `conv2d_forward`) run fixed-order f32
+    /// GEMMs, while all other supported ops run their fast kernels.
+    ///
+    /// Because non-exact ops run fast kernels, [`BackendCore::numerics`]
+    /// reports [`Numerics::Fast`] in this mode.
+    FixedOrderGemm,
+    /// Strict [`Numerics::Exact`] mode: ops in [`METAL_EXACT_OPS`] run
+    /// fixed-order f32 GEMMs, and every other compute op fails closed with
+    /// [`OjasError::Unsupported`] rather than silently running a fast kernel.
+    ///
+    /// [`BackendCore::numerics`] reports [`Numerics::Exact`] in this mode.
+    StrictExact,
+}
+
+impl MetalNumerics {
+    /// `true` when fixed-order GEMM kernels are used for [`METAL_EXACT_OPS`].
+    #[inline(always)]
+    pub const fn uses_fixed_order_gemm(self) -> bool {
+        matches!(self, Self::FixedOrderGemm | Self::StrictExact)
+    }
+
+    /// The [`Numerics`] contract reported by [`BackendCore::numerics`].
+    #[inline(always)]
+    pub const fn backend_numerics(self) -> Numerics {
+        match self {
+            Self::Fast | Self::FixedOrderGemm => Numerics::Fast,
+            Self::StrictExact => Numerics::Exact,
+        }
+    }
+}
+
 /// Immutable per-handle numerical execution policy for [`MetalBackend`].
 ///
 /// Each handle carries its own `ExecutionPolicy`; clones and sibling handles
 /// sharing a device link cannot mutate one another's rounding or kernel route.
-/// Under [`Numerics::Exact`], `bf16_accum` is always `false` and
-/// `conv2d_tensorops` is always [`Conv2dTensorOps::Off`].
+/// Under [`MetalNumerics::StrictExact`] and [`MetalNumerics::FixedOrderGemm`],
+/// `bf16_accum` is always `false` and `conv2d_tensorops` is always
+/// [`Conv2dTensorOps::Off`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExecutionPolicy {
-    numerics: Numerics,
+    numerics: MetalNumerics,
     bf16_accum: bool,
     conv2d_tensorops: Conv2dTensorOps,
 }
 
 impl ExecutionPolicy {
     fn new(numerics: Numerics, bf16_accum: bool, conv2d_tensorops: Conv2dTensorOps) -> Self {
-        if numerics == Numerics::Exact {
+        let mode = match numerics {
+            Numerics::Fast => MetalNumerics::Fast,
+            Numerics::Exact => MetalNumerics::StrictExact,
+        };
+        Self::with_metal_numerics(mode, bf16_accum, conv2d_tensorops)
+    }
+
+    fn with_metal_numerics(
+        numerics: MetalNumerics,
+        bf16_accum: bool,
+        conv2d_tensorops: Conv2dTensorOps,
+    ) -> Self {
+        if numerics.uses_fixed_order_gemm() {
             Self {
                 numerics,
                 bf16_accum: false,
@@ -254,6 +308,11 @@ impl ExecutionPolicy {
 
     /// Arithmetic contract for this handle.
     pub fn numerics(&self) -> Numerics {
+        self.numerics.backend_numerics()
+    }
+
+    /// Metal-specific arithmetic dispatch mode for this handle.
+    pub fn metal_numerics(&self) -> MetalNumerics {
         self.numerics
     }
 
@@ -506,29 +565,64 @@ const METAL_EXACT_OPS_TENSOROPS_CONV: &[&str] = &[
     "linear_bias_forward",
 ];
 
+/// Trait `op` methods supported by [`MetalBackend`] under strict
+/// [`Numerics::Exact`]: device transfer/sync plumbing plus the fixed-order
+/// GEMM ops in [`METAL_EXACT_OPS`]. Every other op fails closed with
+/// [`OjasError::Unsupported`].
+pub const METAL_STRICT_EXACT_SUPPORTED_OPS: &[&str] = &[
+    "upload",
+    "download",
+    "lend_host",
+    "scan_f32_grads",
+    "upload_from",
+    "linear_forward",
+    "linear_backward",
+    "linear_backward_input",
+    "linear_backward_weight",
+    "conv2d_forward",
+    "linear_bias_forward",
+    "sync",
+    "autocast_region",
+];
+
 impl MetalBackend {
     /// Capability descriptor for a [`MetalBackend`] configured with `numerics`
     /// and `conv2d_tensorops`.
     ///
-    /// Under [`Numerics::Exact`], only `linear_*` and non-depthwise
-    /// `conv2d_forward` run fixed-order kernels; every other compute op fails
-    /// closed with [`OjasError::Unsupported`]. Under [`Numerics::Fast`],
-    /// `exact_ops` is empty.
+    /// Under strict [`Numerics::Exact`], only device transfer/sync plumbing
+    /// and [`METAL_EXACT_OPS`] are supported (`METAL_STRICT_EXACT_SUPPORTED_OPS`);
+    /// every other compute op fails closed with [`OjasError::Unsupported`].
+    /// Under [`Numerics::Fast`] (including [`MetalNumerics::FixedOrderGemm`]),
+    /// all [`METAL_SUPPORTED_OPS`] are supported and `exact_ops` is empty.
     pub const fn capabilities_for(
         numerics: Numerics,
         conv2d_tensorops: Conv2dTensorOps,
     ) -> BackendCapabilities {
-        let exact_ops = match (numerics, conv2d_tensorops) {
-            (Numerics::Exact, Conv2dTensorOps::Off) => METAL_EXACT_OPS,
-            (Numerics::Exact, Conv2dTensorOps::F32 | Conv2dTensorOps::F16) => {
-                METAL_EXACT_OPS_TENSOROPS_CONV
+        match numerics {
+            Numerics::Exact => {
+                let exact_ops = match conv2d_tensorops {
+                    Conv2dTensorOps::Off => METAL_EXACT_OPS,
+                    Conv2dTensorOps::F32 | Conv2dTensorOps::F16 => METAL_EXACT_OPS_TENSOROPS_CONV,
+                };
+                BackendCapabilities {
+                    supported_ops: METAL_STRICT_EXACT_SUPPORTED_OPS,
+                    exact_ops,
+                }
             }
-            (Numerics::Fast, _) => &[],
-        };
-        BackendCapabilities {
-            supported_ops: METAL_SUPPORTED_OPS,
-            exact_ops,
+            Numerics::Fast => BackendCapabilities {
+                supported_ops: METAL_SUPPORTED_OPS,
+                exact_ops: &[],
+            },
         }
+    }
+
+    /// Capability descriptor for a [`MetalBackend`] configured with a specific
+    /// [`MetalNumerics`] mode and `conv2d_tensorops`.
+    pub const fn capabilities_for_mode(
+        mode: MetalNumerics,
+        conv2d_tensorops: Conv2dTensorOps,
+    ) -> BackendCapabilities {
+        Self::capabilities_for(mode.backend_numerics(), conv2d_tensorops)
     }
 
     /// Open the default Metal device on its own thread. Off macOS, or without
@@ -557,30 +651,29 @@ impl MetalBackend {
 
     /// Same device and budget, different arithmetic contract.
     ///
-    /// [`Numerics::Exact`] sends the GEMMs of `linear_forward`,
-    /// `linear_backward`, `linear_backward_input`, `linear_backward_weight`,
-    /// `linear_bias_forward` and `conv2d_forward` (its im2col and pointwise routes; the public
-    /// `conv2d_via_im2col` reaches the same route) through tessl's
-    /// fixed-order kernels, and nothing else.
+    /// [`Numerics::Exact`] enables strict [`MetalNumerics::StrictExact`] mode:
+    /// the GEMMs of `linear_forward`, `linear_backward`,
+    /// `linear_backward_input`, `linear_backward_weight`, `linear_bias_forward`
+    /// and non-depthwise `conv2d_forward` (its im2col and pointwise routes; the
+    /// public `conv2d_via_im2col` reaches the same route) run tessl's
+    /// fixed-order kernels, while every other compute op (including depthwise
+    /// `conv2d_forward`, reductions, softmax, attention, norms, losses,
+    /// optimizers, elementwise, rope, gate, embedding, and dtype casts) fails
+    /// closed with [`OjasError::Unsupported`] rather than silently running a
+    /// fast kernel.
     ///
-    /// Not covered, and refused with [`OjasError::Unsupported`] under `Exact`:
-    /// reductions and `softmax`; every attention op (`causal_sdpa_*`,
-    /// `attention_*`, `cached_attention_forward`); the norms (`rms_*`,
-    /// `layer_norm_*`, `channel_layer_norm_*`, `group_norm_*`,
-    /// `gated_rms_norm_*`); `conv_transpose2d_*`, `conv2d_backward` and
-    /// depthwise `conv2d_forward`; the GDN ops; the losses
-    /// (`cross_entropy_mean_*`, `linear_cross_entropy_mean`); the optimizer
-    /// steps (`adamw_step`, `muon_ns5_step`) and `clip_grad_norm`; dtype casts
-    /// (`cast_bf16`, `to_bf16`, `to_f32`); and the elementwise, rope, gate and
-    /// embedding ops. Data transfers (`upload`, `upload_from`, `download`,
-    /// `lend_host`) and `sync` stay enabled so callers can run the 6 covered
-    /// GEMMs. A caller that needs bit-exact results from an uncovered op must
-    /// use the CPU backend or switch to [`Numerics::Fast`]. Tests pin the
-    /// covered set:
+    /// Callers that explicitly want fixed-order GEMMs for [`METAL_EXACT_OPS`]
+    /// while allowing all other ops to run their fast kernels can opt into
+    /// [`Self::with_fixed_order_gemm`] ([`MetalNumerics::FixedOrderGemm`]);
+    /// [`ojas_core::BackendCore::numerics`] reports [`Numerics::Fast`] in that
+    /// partial mode. Callers that need full bit-exact coverage across every op
+    /// should use `CpuBackend::with_numerics(Numerics::Exact)`.
+    ///
+    /// Tests pin both modes:
     /// `exact_numerics_dispatches_fixed_order_only_for_the_documented_ops`
-    /// counts fixed-order dispatches per op and checks that uncovered ops
-    /// refuse, and `exact_numerics_lane_sites_are_the_documented_ones` pins
-    /// the source sites for the covered ops.
+    /// checks strict fail-closed refusal and partial fixed-order dispatch
+    /// counts per op, and `exact_numerics_lane_sites_are_the_documented_ones`
+    /// pins the source sites for the ops that test does not drive.
     ///
     /// Subnormals: the fixed-order GEMMs flush every subnormal value to zero
     /// (operands, products, partial sums and results). That is a property of
@@ -602,6 +695,33 @@ impl MetalBackend {
         self
     }
 
+    /// Opt into explicit partial fixed-order GEMM mode
+    /// ([`MetalNumerics::FixedOrderGemm`]).
+    ///
+    /// Ops in [`METAL_EXACT_OPS`] (`linear_*` and non-depthwise
+    /// `conv2d_forward`) run tessl's fixed-order f32 GEMM kernels, while all
+    /// other supported ops run their fast kernels. Because non-exact ops run
+    /// fast kernels, [`ojas_core::BackendCore::numerics`] reports
+    /// [`Numerics::Fast`] on this handle.
+    pub fn with_fixed_order_gemm(self) -> Self {
+        self.with_metal_numerics(MetalNumerics::FixedOrderGemm)
+    }
+
+    /// Set the Metal-specific arithmetic dispatch mode directly.
+    pub fn with_metal_numerics(mut self, mode: MetalNumerics) -> Self {
+        self.policy = ExecutionPolicy::with_metal_numerics(
+            mode,
+            self.policy.bf16_accum,
+            self.policy.conv2d_tensorops,
+        );
+        self
+    }
+
+    /// Active Metal-specific arithmetic dispatch mode on this handle.
+    pub fn metal_numerics(&self) -> MetalNumerics {
+        self.policy.numerics
+    }
+
     /// Return this handle's immutable execution policy.
     pub fn execution_policy(&self) -> ExecutionPolicy {
         self.policy
@@ -613,12 +733,16 @@ impl MetalBackend {
     /// accumulation (`enabled == false`). Attention backward is not among them:
     /// it refuses under this mode with `OjasError::Unsupported`.
     ///
-    /// Under [`Numerics::Exact`], `bf16_accum` is enforced to `false`.
+    /// Under [`MetalNumerics::StrictExact`] and
+    /// [`MetalNumerics::FixedOrderGemm`], `bf16_accum` is enforced to `false`.
     /// Sibling handles sharing the same device link are never affected.
     pub fn with_bf16_accumulation(&self, enabled: bool) -> Self {
         let mut next = self.clone();
-        next.policy =
-            ExecutionPolicy::new(self.policy.numerics, enabled, self.policy.conv2d_tensorops);
+        next.policy = ExecutionPolicy::with_metal_numerics(
+            self.policy.numerics,
+            enabled,
+            self.policy.conv2d_tensorops,
+        );
         next
     }
 
@@ -637,7 +761,11 @@ impl MetalBackend {
     /// are never affected.
     pub fn with_conv2d_tensorops(&self, mode: Conv2dTensorOps) -> Self {
         let mut next = self.clone();
-        next.policy = ExecutionPolicy::new(self.policy.numerics, self.policy.bf16_accum, mode);
+        next.policy = ExecutionPolicy::with_metal_numerics(
+            self.policy.numerics,
+            self.policy.bf16_accum,
+            mode,
+        );
         next
     }
 
@@ -657,14 +785,15 @@ impl MetalBackend {
     /// Apple GPU fixed-order GEMMs flush subnormal values (operands, products,
     /// partial sums, and results) to zero, so Metal `Exact` matches CPU
     /// `Exact` bit-for-bit only on normal values.
-    #[inline]
+    #[inline(always)]
     fn refuse_non_exact(&self, op: &'static str) -> Res<()> {
-        if self.policy.numerics == Numerics::Exact {
+        if self.policy.numerics == MetalNumerics::StrictExact {
             return Err(OjasError::Unsupported {
                 op,
                 detail: format!(
                     "{op} has no fixed-order kernel on Metal under Numerics::Exact; \
-                     use Numerics::Fast or the CPU backend \
+                     use Numerics::Fast, MetalBackend::with_fixed_order_gemm() for explicit \
+                     partial fixed-order GEMM mode, or the CPU backend \
                      (note: Metal fixed-order GEMMs cover only linear_* and non-depthwise \
                      conv2d_forward, and Apple GPU flushes subnormals to zero so Metal Exact \
                      matches CPU Exact only on normal values)"
@@ -697,7 +826,7 @@ impl MetalBackend {
     }
 
     fn lane_of(&self, a: &Tensor, b: &Tensor) -> Lane {
-        if self.policy.numerics == Numerics::Exact {
+        if self.policy.numerics.uses_fixed_order_gemm() {
             return Lane::FixedOrder;
         }
         if self.bf16_accumulation() {
@@ -941,6 +1070,9 @@ impl MetalBackend {
         const OP: &str = "conv2d_forward";
         let dims = conv2d_forward_dims(input, weight, bias, params)?;
         refuse_unsupported_conv2d(OP, &dims)?;
+        if dims.params.groups > 1 {
+            self.refuse_non_exact(OP)?;
+        }
         let geom = conv_geom(OP, &dims)?;
         let lane = self.lane_of(input, weight);
         // One read of the mode: the route and its charge must agree.
@@ -1128,6 +1260,7 @@ impl MetalBackend {
         opts: AttentionOpts<'_>,
     ) -> Result<Tensor, OjasError> {
         const OP: &str = "attention_forward";
+        self.refuse_non_exact(OP)?;
         let dims = attention_forward_dims(q, k, v, &opts)?;
         let (q, k, v) = (self.widened(q)?, self.widened(k)?, self.widened(v)?);
         if !self.bf16_accumulation()
@@ -1446,9 +1579,26 @@ impl MetalBackend {
     /// operand gives the bits its widened `F32` copy gives.
     fn widened(&self, t: &Tensor) -> Res<Tensor> {
         match t.dtype() {
-            DType::Bf16 => self.to_f32(t),
+            DType::Bf16 => self.widen_bf16_to_f32(t),
             _ => Ok(t.clone()),
         }
+    }
+
+    fn widen_bf16_to_f32(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "to_f32";
+        match tensor.dtype() {
+            DType::F32 => return Ok(tensor.clone()),
+            DType::Bf16 => {}
+            got => {
+                return Err(OjasError::Dtype {
+                    op: OP,
+                    expected: DType::Bf16,
+                    got,
+                })
+            }
+        }
+        let x = self.arg(OP, tensor, DType::Bf16)?;
+        self.one(OP, tensor.shape(), 0, Cmd::ToF32 { x })
     }
 
     /// A U32 tensor, with its ids range-checked against `limit` on the host
@@ -2913,11 +3063,11 @@ impl BackendCore for MetalBackend {
     }
 
     fn numerics(&self) -> Numerics {
-        self.policy.numerics
+        self.policy.numerics()
     }
 
     fn capabilities(&self) -> BackendCapabilities {
-        Self::capabilities_for(self.policy.numerics, self.policy.conv2d_tensorops)
+        Self::capabilities_for_mode(self.policy.numerics, self.policy.conv2d_tensorops)
     }
 
     /// Wait for every op recorded on this backend (by any clone, on any
@@ -3184,20 +3334,7 @@ impl BackendCore for MetalBackend {
     /// [`OjasError::Placement`], as for every Metal op.
     fn to_f32(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
         self.refuse_non_exact("to_f32")?;
-        const OP: &str = "to_f32";
-        match tensor.dtype() {
-            DType::F32 => return Ok(tensor.clone()),
-            DType::Bf16 => {}
-            got => {
-                return Err(OjasError::Dtype {
-                    op: OP,
-                    expected: DType::Bf16,
-                    got,
-                })
-            }
-        }
-        let x = self.arg(OP, tensor, DType::Bf16)?;
-        self.one(OP, tensor.shape(), 0, Cmd::ToF32 { x })
+        self.widen_bf16_to_f32(tensor)
     }
 
     /// AdamW runs in place with no scratch; Muon reserves
@@ -6213,6 +6350,7 @@ impl BackendModule for MetalBackend {
         biases: &Tensor,
         spec: ojas_core::AffineSpec,
     ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("linear_q_forward")?;
         const OP: &str = "linear_q_forward";
         let dims = ojas_core::linear_q_forward_dims(input, packed, scales, biases, spec)?;
         let operands = [
@@ -6238,7 +6376,7 @@ impl BackendModule for MetalBackend {
         let kin = u32_dim(OP, dims.linear.in_features)?;
         let nout = u32_dim(OP, dims.linear.out_features)?;
         u32_dim(OP, product(OP, &dims.linear.out_shape)?)?;
-        let exact = self.policy.numerics == Numerics::Exact;
+        let exact = self.policy.numerics.uses_fixed_order_gemm();
         self.one(
             OP,
             &dims.linear.out_shape,
@@ -6266,6 +6404,7 @@ impl BackendModule for MetalBackend {
         spec: ojas_core::AffineSpec,
         grad_output: &Tensor,
     ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("linear_q_backward_input")?;
         const OP: &str = "linear_q_backward_input";
         let dims = ojas_core::linear_q_backward_input_dims(
             input,
@@ -6300,7 +6439,7 @@ impl BackendModule for MetalBackend {
         let kin = u32_dim(OP, dims.linear.in_features)?;
         let nout = u32_dim(OP, dims.linear.out_features)?;
         u32_dim(OP, product(OP, input.shape())?)?;
-        let exact = self.policy.numerics == Numerics::Exact;
+        let exact = self.policy.numerics.uses_fixed_order_gemm();
         self.one(
             OP,
             input.shape(),
@@ -7292,15 +7431,21 @@ mod tests {
     #[test]
     fn exact_numerics_dispatches_fixed_order_only_for_the_documented_ops() {
         let host = Budget::new(1 << 24);
-        let m = MetalBackend::new(Budget::new(1 << 26))
-            .expect("Metal device")
-            .with_numerics(Numerics::Exact);
+        let base = MetalBackend::new(Budget::new(1 << 26)).expect("Metal device");
+        let strict = base.clone().with_numerics(Numerics::Exact);
+        let partial = base.with_fixed_order_gemm();
+        assert_eq!(strict.numerics(), Numerics::Exact);
+        assert_eq!(strict.metal_numerics(), MetalNumerics::StrictExact);
+        assert_eq!(partial.numerics(), Numerics::Fast);
+        assert_eq!(partial.metal_numerics(), MetalNumerics::FixedOrderGemm);
+
         let t = |shape: &[usize]| {
             let n: usize = shape.iter().product();
-            m.upload(&Tensor::from_f32(&vec![0.25; n], shape, &host).expect("host"))
+            strict
+                .upload(&Tensor::from_f32(&vec![0.25; n], shape, &host).expect("host"))
                 .expect("upload")
         };
-        let fixed = || -> u64 {
+        let fixed = |m: &MetalBackend| -> u64 {
             ["nt", "nn", "tn"]
                 .iter()
                 .map(|k| m.kernel_dispatches(&format!("matmul_fixed_order_{k}_f32")))
@@ -7316,15 +7461,17 @@ mod tests {
             groups: 3,
             ..Conv2dParams::new()
         };
+        // 1. Strict Numerics::Exact: fixed-order ops dispatch fixed-order kernels;
+        //    non-exact ops and depthwise conv2d fail closed with OjasError::Unsupported.
         let mut dispatched: Vec<&str> = Vec::new();
         let mut refused: Vec<&str> = Vec::new();
         let mut probe_covered = |name: &'static str, run: &dyn Fn() -> Result<(), OjasError>| {
-            let before = fixed();
-            run().unwrap_or_else(|e| panic!("{name}: {e:?}"));
-            m.sync().expect("sync");
+            let before = fixed(&strict);
+            run().unwrap_or_else(|e| panic!("strict Exact {name}: {e:?}"));
+            strict.sync().expect("sync");
             assert!(
-                fixed() > before,
-                "{name} succeeded under Exact without dispatching a fixed-order GEMM"
+                fixed(&strict) > before,
+                "strict Exact op {name} succeeded without dispatching a fixed-order GEMM"
             );
             dispatched.push(name);
         };
@@ -7332,8 +7479,8 @@ mod tests {
             |name: &'static str,
              expected_op: &'static str,
              run: &dyn Fn() -> Result<(), OjasError>| {
-                let before = fixed();
-                let err = run().expect_err(&format!("{name} must refuse under Exact"));
+                let before = fixed(&strict);
+                let err = run().expect_err(&format!("strict Exact {name} must refuse"));
                 match err {
                     OjasError::Unsupported { op, detail } => {
                         assert_eq!(op, expected_op, "{name}: unexpected op name");
@@ -7345,52 +7492,61 @@ mod tests {
                     other => panic!("{name}: expected Unsupported, got {other:?}"),
                 }
                 assert_eq!(
-                    fixed(),
+                    fixed(&strict),
                     before,
-                    "{name}: dispatched a fixed-order GEMM before refusing"
+                    "strict Exact refused op {name} dispatched a fixed-order GEMM"
                 );
                 refused.push(name);
             };
-        probe_covered("linear_forward", &|| m.linear_forward(&x, &w).map(drop));
+        probe_covered("linear_forward", &|| {
+            strict.linear_forward(&x, &w).map(drop)
+        });
         probe_covered("linear_backward", &|| {
-            m.linear_backward(&x, &w, &gy).map(drop)
+            strict.linear_backward(&x, &w, &gy).map(drop)
         });
         probe_covered("linear_backward_input", &|| {
-            m.linear_backward_input(&x, &w, &gy).map(drop)
+            strict.linear_backward_input(&x, &w, &gy).map(drop)
         });
         probe_covered("linear_backward_weight", &|| {
-            m.linear_backward_weight(&x, &w, &gy).map(drop)
+            strict.linear_backward_weight(&x, &w, &gy).map(drop)
         });
         probe_covered("linear_bias_forward", &|| {
-            m.linear_bias_forward(&x, &w, &bias).map(drop)
+            strict.linear_bias_forward(&x, &w, &bias).map(drop)
         });
         probe_covered("conv2d_forward_im2col", &|| {
-            m.conv2d_forward(&img, &kern, None, conv).map(drop)
+            strict.conv2d_forward(&img, &kern, None, conv).map(drop)
         });
         probe_covered("conv2d_forward_pointwise", &|| {
-            m.conv2d_forward(&pw_img, &pw_kern, None, conv).map(drop)
+            strict
+                .conv2d_forward(&pw_img, &pw_kern, None, conv)
+                .map(drop)
         });
         probe_covered("conv2d_via_im2col", &|| {
-            m.conv2d_via_im2col(&pw_img, &pw_kern, None, conv).map(drop)
+            strict
+                .conv2d_via_im2col(&pw_img, &pw_kern, None, conv)
+                .map(drop)
         });
         probe_uncovered("conv2d_forward_depthwise", "conv2d_forward", &|| {
-            m.conv2d_forward(&dw_img, &dw_kern, None, depthwise)
+            strict
+                .conv2d_forward(&dw_img, &dw_kern, None, depthwise)
                 .map(drop)
         });
         probe_uncovered("softmax_forward", "softmax_forward", &|| {
-            m.softmax_forward(&x).map(drop)
+            strict.softmax_forward(&x).map(drop)
         });
         probe_uncovered("mul_forward", "mul_forward", &|| {
-            m.mul_forward(&x, &x).map(drop)
+            strict.mul_forward(&x, &x).map(drop)
         });
         probe_uncovered("silu_forward", "silu_forward", &|| {
-            m.silu_forward(&x).map(drop)
+            strict.silu_forward(&x).map(drop)
         });
         probe_uncovered("rms_norm_forward", "rms_norm_forward", &|| {
-            m.rms_norm_forward(&x, &norm_w, 1e-6).map(drop)
+            strict.rms_norm_forward(&x, &norm_w, 1e-6).map(drop)
         });
         probe_uncovered("layer_norm_forward", "layer_norm_forward", &|| {
-            m.layer_norm_forward(&x, &norm_w, &norm_b, 1e-5).map(drop)
+            strict
+                .layer_norm_forward(&x, &norm_w, &norm_b, 1e-5)
+                .map(drop)
         });
         dispatched.sort_unstable();
         refused.sort_unstable();
@@ -7418,6 +7574,79 @@ mod tests {
                 "silu_forward",
                 "softmax_forward",
             ]
+        );
+
+        // 2. Explicit partial fixed-order GEMM mode: fixed-order ops dispatch
+        //    fixed-order kernels while non-exact ops run fast kernels.
+        let mut seen: Vec<(&str, bool)> = Vec::new();
+        let mut probe = |name: &'static str, run: &dyn Fn() -> Result<(), OjasError>| {
+            let before = fixed(&partial);
+            run().unwrap_or_else(|e| panic!("partial {name}: {e:?}"));
+            partial.sync().expect("sync");
+            seen.push((name, fixed(&partial) > before));
+        };
+        probe("linear_forward", &|| {
+            partial.linear_forward(&x, &w).map(drop)
+        });
+        probe("linear_backward", &|| {
+            partial.linear_backward(&x, &w, &gy).map(drop)
+        });
+        probe("linear_backward_input", &|| {
+            partial.linear_backward_input(&x, &w, &gy).map(drop)
+        });
+        probe("linear_backward_weight", &|| {
+            partial.linear_backward_weight(&x, &w, &gy).map(drop)
+        });
+        probe("linear_bias_forward", &|| {
+            partial.linear_bias_forward(&x, &w, &bias).map(drop)
+        });
+        probe("conv2d_forward_im2col", &|| {
+            partial.conv2d_forward(&img, &kern, None, conv).map(drop)
+        });
+        probe("conv2d_forward_pointwise", &|| {
+            partial
+                .conv2d_forward(&pw_img, &pw_kern, None, conv)
+                .map(drop)
+        });
+        probe("conv2d_via_im2col", &|| {
+            partial
+                .conv2d_via_im2col(&pw_img, &pw_kern, None, conv)
+                .map(drop)
+        });
+        probe("conv2d_forward_depthwise", &|| {
+            partial
+                .conv2d_forward(&dw_img, &dw_kern, None, depthwise)
+                .map(drop)
+        });
+        probe("softmax_forward", &|| partial.softmax_forward(&x).map(drop));
+        probe("mul_forward", &|| partial.mul_forward(&x, &x).map(drop));
+        probe("silu_forward", &|| partial.silu_forward(&x).map(drop));
+        probe("rms_norm_forward", &|| {
+            partial.rms_norm_forward(&x, &norm_w, 1e-6).map(drop)
+        });
+        probe("layer_norm_forward", &|| {
+            partial
+                .layer_norm_forward(&x, &norm_w, &norm_b, 1e-5)
+                .map(drop)
+        });
+        let mut partial_fixed: Vec<&str> = seen
+            .iter()
+            .filter_map(|&(name, used)| used.then_some(name))
+            .collect();
+        partial_fixed.sort_unstable();
+        assert_eq!(
+            partial_fixed,
+            [
+                "conv2d_forward_im2col",
+                "conv2d_forward_pointwise",
+                "conv2d_via_im2col",
+                "linear_backward",
+                "linear_backward_input",
+                "linear_backward_weight",
+                "linear_bias_forward",
+                "linear_forward",
+            ],
+            "partial fixed-order GEMM dispatch set changed"
         );
     }
 
@@ -9206,6 +9435,505 @@ mod tests {
 }
 
 #[cfg(test)]
+mod portable_tests {
+    use std::sync::{mpsc, Arc};
+
+    use ojas_core::{
+        AdamWBatchEntry, AdamWConfig, AffineSpec, AttentionOpts, BackendCore, BackendFloat,
+        BackendInt, BackendModule, Budget, CeChunk, CeGrads, Conv2dParams, ConvTranspose2dParams,
+        DType, GdnInputs, MuonNs5Config, Numerics, OjasError, Tensor,
+    };
+
+    use super::{
+        ExecutionPolicy, MetalBackend, MetalNumerics, METAL_EXACT_OPS,
+        METAL_STRICT_EXACT_SUPPORTED_OPS, METAL_SUPPORTED_OPS,
+    };
+    use crate::link::{Conv2dTensorOps, DeviceInfo, Link, Waits};
+
+    fn dummy_backend() -> MetalBackend {
+        let budget = Budget::new(1 << 20);
+        let waits = Arc::new(Waits::default());
+        let (tx, _rx) = mpsc::channel();
+        let device = DeviceInfo {
+            name: "stub-metal".to_string(),
+            tensorops: true,
+        };
+        let link = Arc::new(Link::new(tx, device, waits, budget.cap_bytes()));
+        MetalBackend {
+            link,
+            budget,
+            policy: ExecutionPolicy::new(Numerics::Fast, false, Conv2dTensorOps::Off),
+        }
+    }
+
+    #[test]
+    fn metal_numerics_modes_and_capabilities() {
+        let fast = dummy_backend();
+        assert_eq!(fast.numerics(), Numerics::Fast);
+        assert_eq!(fast.metal_numerics(), MetalNumerics::Fast);
+        assert_eq!(fast.capabilities().supported_ops, METAL_SUPPORTED_OPS);
+        assert!(fast.capabilities().exact_ops.is_empty());
+
+        let partial = fast.clone().with_fixed_order_gemm();
+        assert_eq!(partial.numerics(), Numerics::Fast);
+        assert_eq!(partial.metal_numerics(), MetalNumerics::FixedOrderGemm);
+        assert_eq!(partial.capabilities().supported_ops, METAL_SUPPORTED_OPS);
+        assert!(partial.capabilities().exact_ops.is_empty());
+        assert!(!partial.with_bf16_accumulation(true).bf16_accumulation());
+        assert_eq!(
+            partial
+                .with_conv2d_tensorops(Conv2dTensorOps::F16)
+                .conv2d_tensorops(),
+            Conv2dTensorOps::Off
+        );
+
+        let strict = fast.with_numerics(Numerics::Exact);
+        assert_eq!(strict.numerics(), Numerics::Exact);
+        assert_eq!(strict.metal_numerics(), MetalNumerics::StrictExact);
+        assert_eq!(
+            strict.capabilities().supported_ops,
+            METAL_STRICT_EXACT_SUPPORTED_OPS
+        );
+        assert_eq!(strict.capabilities().exact_ops, METAL_EXACT_OPS);
+        assert!(!strict.with_bf16_accumulation(true).bf16_accumulation());
+        assert_eq!(
+            strict
+                .with_conv2d_tensorops(Conv2dTensorOps::F16)
+                .conv2d_tensorops(),
+            Conv2dTensorOps::Off
+        );
+    }
+
+    #[test]
+    fn strict_exact_refuses_every_non_exact_op_fail_closed() {
+        let b = dummy_backend().with_numerics(Numerics::Exact);
+        let t = Tensor::from_f32(&[1.0], &[1], b.budget()).unwrap();
+        let mut m = t.clone();
+        let mut m2 = t.clone();
+        let mut m3 = t.clone();
+        let mut gs = [t.clone()];
+        let gdn = GdnInputs {
+            q: &t,
+            k: &t,
+            v: &t,
+            g: &t,
+            beta: &t,
+            initial_state: None,
+        };
+
+        let check = |name: &str, res: Result<(), OjasError>| {
+            assert!(
+                matches!(res, Err(OjasError::Unsupported { .. })),
+                "strict Exact {name} must return OjasError::Unsupported, got {res:?}"
+            );
+        };
+
+        // BackendCore cast/conversion ops outside METAL_EXACT_OPS
+        check("cast_bf16", b.cast_bf16(&t).map(drop));
+        check("to_bf16", b.to_bf16(&t).map(drop));
+        check("to_f32", b.to_f32(&t).map(drop));
+
+        // All BackendFloat ops
+        check("permute", b.permute(&t, &[0]).map(drop));
+        check("concat", b.concat(&[&t, &t], 0).map(drop));
+        check("slice", b.slice(&t, 0, 0, 1).map(drop));
+        check("fill", b.fill(&[1], DType::F32, 0.0).map(drop));
+        check("relu_forward", b.relu_forward(&t).map(drop));
+        check("relu_backward", b.relu_backward(&t, &t).map(drop));
+        check("slice_backward", b.slice_backward(&t, &[1], 0, 0).map(drop));
+        check("tanh_forward", b.tanh_forward(&t).map(drop));
+        check("tanh_backward", b.tanh_backward(&t, &t).map(drop));
+        check("reduce_sum", b.reduce_sum(&t, 0).map(drop));
+        check(
+            "reduce_sum_backward",
+            b.reduce_sum_backward(&t, &[1], 0).map(drop),
+        );
+        check("reduce_mean", b.reduce_mean(&t, 0).map(drop));
+        check(
+            "reduce_mean_backward",
+            b.reduce_mean_backward(&t, &[1], 0).map(drop),
+        );
+        check("sigmoid_forward", b.sigmoid_forward(&t).map(drop));
+        check("sigmoid_backward", b.sigmoid_backward(&t, &t).map(drop));
+        check("silu_forward", b.silu_forward(&t).map(drop));
+        check("silu_backward", b.silu_backward(&t, &t).map(drop));
+        check("mul_forward", b.mul_forward(&t, &t).map(drop));
+        check("mul_backward", b.mul_backward(&t, &t, &t).map(drop));
+        check(
+            "residual_add_forward",
+            b.residual_add_forward(&t, &t).map(drop),
+        );
+        check(
+            "residual_add_backward",
+            b.residual_add_backward(&t, &t, &t).map(drop),
+        );
+        check("gelu_erf_forward", b.gelu_erf_forward(&t).map(drop));
+        check("gelu_erf_backward", b.gelu_erf_backward(&t, &t).map(drop));
+        check("gelu_tanh_forward", b.gelu_tanh_forward(&t).map(drop));
+        check("gelu_tanh_backward", b.gelu_tanh_backward(&t, &t).map(drop));
+        check(
+            "broadcast_add_forward",
+            b.broadcast_add_forward(&t, &t).map(drop),
+        );
+        check(
+            "broadcast_add_backward",
+            b.broadcast_add_backward(&t, &t, &t).map(drop),
+        );
+        check(
+            "broadcast_mul_forward",
+            b.broadcast_mul_forward(&t, &t).map(drop),
+        );
+        check(
+            "broadcast_mul_backward",
+            b.broadcast_mul_backward(&t, &t, &t).map(drop),
+        );
+        check("scale_forward", b.scale_forward(&t, 0.5).map(drop));
+        check("softmax_forward", b.softmax_forward(&t).map(drop));
+        check("softmax_backward", b.softmax_backward(&t, &t).map(drop));
+        check("seq_mean_forward", b.seq_mean_forward(&t, &t).map(drop));
+        check(
+            "seq_mean_backward",
+            b.seq_mean_backward(&t, &t, &t).map(drop),
+        );
+        check(
+            "l2_normalize_forward",
+            b.l2_normalize_forward(&t, 1e-12).map(drop),
+        );
+        check(
+            "l2_normalize_backward",
+            b.l2_normalize_backward(&t, &t, 1e-12).map(drop),
+        );
+        check("clip_grad_norm", b.clip_grad_norm(&mut gs, 1.0).map(drop));
+        check("accumulate_grad", b.accumulate_grad(&mut m, &t));
+        check("scale_grad", b.scale_grad(&mut m, 1.0));
+
+        // BackendInt ops
+        check("argmax_rows", b.argmax_rows(&t).map(drop));
+        check("topk_rows", b.topk_rows(&t, 1).map(drop));
+
+        // Non-exact BackendModule ops
+        check("embedding_forward", b.embedding_forward(&t, &t).map(drop));
+        check(
+            "embedding_backward",
+            b.embedding_backward(&t, &t, &t).map(drop),
+        );
+        check(
+            "rms_norm_forward",
+            b.rms_norm_forward(&t, &t, 1e-6).map(drop),
+        );
+        check(
+            "rms_norm_backward",
+            b.rms_norm_backward(&t, &t, &t, 1e-6).map(drop),
+        );
+        check(
+            "rope_half_split_forward",
+            b.rope_half_split_forward(&t, &t, &t).map(drop),
+        );
+        check(
+            "rope_half_split_backward",
+            b.rope_half_split_backward(&t, &t, &t).map(drop),
+        );
+        check(
+            "rms_qk_norm_forward",
+            b.rms_qk_norm_forward(&t, &t, &t, &t, 1e-6).map(drop),
+        );
+        check(
+            "rms_qk_norm_backward",
+            b.rms_qk_norm_backward(&t, &t, &t, &t, &t, &t, 1e-6)
+                .map(drop),
+        );
+        check(
+            "rms_qkv_norm_forward",
+            b.rms_qkv_norm_forward(&t, &t, &t, None, None, 1e-6)
+                .map(drop),
+        );
+        check(
+            "causal_sdpa_forward",
+            b.causal_sdpa_forward(&t, &t, &t, None).map(drop),
+        );
+        check(
+            "causal_sdpa_backward_recompute",
+            b.causal_sdpa_backward_recompute(&t, &t, &t, &t, None)
+                .map(drop),
+        );
+        check(
+            "causal_sdpa_backward",
+            b.causal_sdpa_backward(&t, &t, &t, &t, &t, &t, None)
+                .map(drop),
+        );
+        check(
+            "attention_forward",
+            b.attention_forward(&t, &t, &t, AttentionOpts::default())
+                .map(drop),
+        );
+        check(
+            "attention_forward_saving",
+            b.attention_forward_saving(&t, &t, &t, AttentionOpts::default())
+                .map(drop),
+        );
+        check(
+            "attention_backward",
+            b.attention_backward(&t, &t, &t, &t, &t, &t, AttentionOpts::default(), false)
+                .map(drop),
+        );
+        check(
+            "per_head_sigmoid_gate_forward",
+            b.per_head_sigmoid_gate_forward(&t, &t, &t, &t).map(drop),
+        );
+        check(
+            "per_head_sigmoid_gate_forward_saving",
+            b.per_head_sigmoid_gate_forward_saving(&t, &t, &t, &t)
+                .map(drop),
+        );
+        check(
+            "per_head_sigmoid_gate_backward",
+            b.per_head_sigmoid_gate_backward(&t, &t, &t, &t, &t)
+                .map(drop),
+        );
+        check(
+            "per_head_sigmoid_gate_backward_saved",
+            b.per_head_sigmoid_gate_backward_saved(&t, &t, &t, &t, &t, &t)
+                .map(drop),
+        );
+        check("chunked_gdn_forward", b.chunked_gdn_forward(gdn).map(drop));
+        check(
+            "chunked_gdn_backward",
+            b.chunked_gdn_backward(gdn, &t, &t, None).map(drop),
+        );
+        check(
+            "causal_conv1d_silu_forward",
+            b.causal_conv1d_silu_forward(&t, &t).map(drop),
+        );
+        check(
+            "causal_conv1d_silu_backward",
+            b.causal_conv1d_silu_backward(&t, &t, &t).map(drop),
+        );
+        check(
+            "gated_rms_norm_forward",
+            b.gated_rms_norm_forward(&t, &t, &t, 1e-6).map(drop),
+        );
+        check(
+            "gated_rms_norm_backward",
+            b.gated_rms_norm_backward(&t, &t, &t, &t, 1e-6).map(drop),
+        );
+        check(
+            "rope_partial_forward",
+            b.rope_partial_forward(&t, &t, &t).map(drop),
+        );
+        check(
+            "rope_partial_backward",
+            b.rope_partial_backward(&t, &t, &t).map(drop),
+        );
+        check(
+            "rope_interleaved_forward",
+            b.rope_interleaved_forward(&t, &t, &t).map(drop),
+        );
+        check(
+            "rope_interleaved_backward",
+            b.rope_interleaved_backward(&t, &t, &t).map(drop),
+        );
+        check(
+            "conv_transpose2d_forward",
+            b.conv_transpose2d_forward(&t, &t, None, ConvTranspose2dParams::new())
+                .map(drop),
+        );
+        check(
+            "interpolate_bilinear_forward",
+            b.interpolate_bilinear_forward(&t, [2, 2], false).map(drop),
+        );
+        check(
+            "interpolate_bilinear_backward",
+            b.interpolate_bilinear_backward(&t, &t, false).map(drop),
+        );
+        check(
+            "group_norm_forward",
+            b.group_norm_forward(&t, &t, &t, 1, 1e-5).map(drop),
+        );
+        check(
+            "gdn_log_decay_forward",
+            b.gdn_log_decay_forward(&t, &t, &t).map(drop),
+        );
+        check(
+            "gdn_log_decay_backward",
+            b.gdn_log_decay_backward(&t, &t, &t, &t).map(drop),
+        );
+        check(
+            "value_residual_blend_forward",
+            b.value_residual_blend_forward(&t, &t, &t).map(drop),
+        );
+        check(
+            "value_residual_blend_backward",
+            b.value_residual_blend_backward(&t, &t, &t, &t).map(drop),
+        );
+        check(
+            "layer_norm_forward",
+            b.layer_norm_forward(&t, &t, &t, 1e-6).map(drop),
+        );
+        check(
+            "channel_layer_norm_forward",
+            b.channel_layer_norm_forward(&t, &t, &t, 1e-6).map(drop),
+        );
+        check(
+            "layer_norm_backward",
+            b.layer_norm_backward(&t, &t, &t, &t, 1e-6).map(drop),
+        );
+        check(
+            "channel_layer_norm_backward",
+            b.channel_layer_norm_backward(&t, &t, &t, &t, 1e-6)
+                .map(drop),
+        );
+        check(
+            "linear_bias_backward",
+            b.linear_bias_backward(&t, &t, &t, &t).map(drop),
+        );
+        check(
+            "cross_entropy_mean_forward",
+            b.cross_entropy_mean_forward(&t, &t, None).map(drop),
+        );
+        check(
+            "cross_entropy_mean_backward",
+            b.cross_entropy_mean_backward(&t, &t, None).map(drop),
+        );
+        check(
+            "linear_cross_entropy_mean",
+            b.linear_cross_entropy_mean(
+                &t,
+                &t,
+                &t,
+                None,
+                CeChunk { rows: 1, cols: 1 },
+                CeGrads::BOTH,
+            )
+            .map(drop),
+        );
+        check(
+            "cached_attention_forward",
+            b.cached_attention_forward(&t, &t, &t, 1, None).map(drop),
+        );
+        check("kv_cache_write", b.kv_cache_write(&mut m, &t, 0));
+        check(
+            "dequant_affine_bf16",
+            b.dequant_affine_bf16(&t, &t, &t, AffineSpec::q8())
+                .map(drop),
+        );
+        check(
+            "linear_q_forward",
+            b.linear_q_forward(&t, &t, &t, &t, AffineSpec::q8())
+                .map(drop),
+        );
+        check(
+            "linear_q_backward_input",
+            b.linear_q_backward_input(&t, &t, &t, &t, AffineSpec::q8(), &t)
+                .map(drop),
+        );
+        check(
+            "adamw_step",
+            b.adamw_step(
+                &mut m,
+                &t,
+                &mut m2,
+                &mut m3,
+                1,
+                AdamWConfig::nanolab(1e-3, 0.0),
+            ),
+        );
+        let mut entries = [AdamWBatchEntry {
+            param: &mut m,
+            grad: &t,
+            moment1: &mut m2,
+            moment2: &mut m3,
+            config: AdamWConfig::nanolab(1e-3, 0.0),
+        }];
+        check("adamw_step_batch", b.adamw_step_batch(&mut entries, 1, 0.5));
+        check("check_grads_finite", b.check_grads_finite(&[&t], None));
+        check(
+            "muon_ns5_step",
+            b.muon_ns5_step(&mut m, &t, &mut m2, MuonNs5Config::nanolab_default()),
+        );
+        check(
+            "max_pool2d_forward",
+            b.max_pool2d_forward(&t, [2, 2], [2, 2]).map(drop),
+        );
+        check(
+            "max_pool2d_backward",
+            b.max_pool2d_backward(&t, &t, [2, 2], [2, 2]).map(drop),
+        );
+        check(
+            "avg_pool2d_forward",
+            b.avg_pool2d_forward(&t, [2, 2], [2, 2]).map(drop),
+        );
+        check(
+            "avg_pool2d_backward",
+            b.avg_pool2d_backward(&t, &t, [2, 2], [2, 2]).map(drop),
+        );
+        check(
+            "batch_norm_forward",
+            b.batch_norm_forward(&t, &t, &t, &t, &t, true, 0.1, 1e-5)
+                .map(drop),
+        );
+        check(
+            "batch_norm_backward",
+            b.batch_norm_backward(&t, &t, &t, &t, &t, true).map(drop),
+        );
+        check(
+            "conv2d_backward",
+            b.conv2d_backward(&t, &t, None, &t, Conv2dParams::new())
+                .map(drop),
+        );
+        check(
+            "conv_transpose2d_backward",
+            b.conv_transpose2d_backward(&t, &t, None, &t, ConvTranspose2dParams::new())
+                .map(drop),
+        );
+        check("sub_forward", b.sub_forward(&t, &t).map(drop));
+        check("sub_backward", b.sub_backward(&t, &t, &t).map(drop));
+        check("div_forward", b.div_forward(&t, &t).map(drop));
+        check("div_backward", b.div_backward(&t, &t, &t).map(drop));
+        check("pow_forward", b.pow_forward(&t, 2.0).map(drop));
+        check("pow_backward", b.pow_backward(&t, &t, 2.0).map(drop));
+        check("sqrt_forward", b.sqrt_forward(&t).map(drop));
+        check("sqrt_backward", b.sqrt_backward(&t, &t).map(drop));
+        check("exp_forward", b.exp_forward(&t).map(drop));
+        check("exp_backward", b.exp_backward(&t, &t).map(drop));
+        check("log_forward", b.log_forward(&t).map(drop));
+        check("log_backward", b.log_backward(&t, &t).map(drop));
+        check(
+            "dropout_forward",
+            b.dropout_forward(&t, 0.1, 1, 2).map(drop),
+        );
+        check("dropout_backward", b.dropout_backward(&t, &t).map(drop));
+        check(
+            "group_norm_backward",
+            b.group_norm_backward(&t, &t, &t, &t, 1, 1e-5).map(drop),
+        );
+        check("mse_loss_forward", b.mse_loss_forward(&t, &t).map(drop));
+        check("mse_loss_backward", b.mse_loss_backward(&t, &t).map(drop));
+        check("l1_loss_forward", b.l1_loss_forward(&t, &t).map(drop));
+        check("l1_loss_backward", b.l1_loss_backward(&t, &t).map(drop));
+        check(
+            "huber_loss_forward",
+            b.huber_loss_forward(&t, &t, 1.0).map(drop),
+        );
+        check(
+            "huber_loss_backward",
+            b.huber_loss_backward(&t, &t, 1.0).map(drop),
+        );
+
+        // Depthwise conv2d_forward (groups > 1) must also fail closed in strict Exact.
+        let dw_x = Tensor::zeros(&[1, 3, 4, 4], DType::F32, b.budget()).unwrap();
+        let dw_w = Tensor::zeros(&[3, 1, 3, 3], DType::F32, b.budget()).unwrap();
+        let dw_params = Conv2dParams {
+            groups: 3,
+            ..Conv2dParams::new()
+        };
+        check(
+            "conv2d_forward(depthwise)",
+            b.conv2d_forward(&dw_x, &dw_w, None, dw_params).map(drop),
+        );
+    }
+}
+
+#[cfg(test)]
 mod exact_guard_tests {
     /// Pin that every uncovered `Backend*` method on `MetalBackend` invokes
     /// `refuse_non_exact` so no compute op can silently run a fast kernel under
@@ -9300,16 +10028,29 @@ mod policy_tests {
     fn execution_policy_enforces_exact_invariants() {
         let fast = ExecutionPolicy::new(Numerics::Fast, true, Conv2dTensorOps::F16);
         assert_eq!(fast.numerics(), Numerics::Fast);
+        assert_eq!(fast.metal_numerics(), MetalNumerics::Fast);
         assert!(fast.bf16_accumulation());
         assert_eq!(fast.conv2d_tensorops(), Conv2dTensorOps::F16);
 
+        let partial = ExecutionPolicy::with_metal_numerics(
+            MetalNumerics::FixedOrderGemm,
+            true,
+            Conv2dTensorOps::F16,
+        );
+        assert_eq!(partial.numerics(), Numerics::Fast);
+        assert_eq!(partial.metal_numerics(), MetalNumerics::FixedOrderGemm);
+        assert!(!partial.bf16_accumulation());
+        assert_eq!(partial.conv2d_tensorops(), Conv2dTensorOps::Off);
+
         let exact = ExecutionPolicy::new(Numerics::Exact, true, Conv2dTensorOps::F32);
         assert_eq!(exact.numerics(), Numerics::Exact);
+        assert_eq!(exact.metal_numerics(), MetalNumerics::StrictExact);
         assert!(!exact.bf16_accumulation());
         assert_eq!(exact.conv2d_tensorops(), Conv2dTensorOps::Off);
 
         let exact_f16 = ExecutionPolicy::new(Numerics::Exact, false, Conv2dTensorOps::F16);
         assert_eq!(exact_f16.numerics(), Numerics::Exact);
+        assert_eq!(exact_f16.metal_numerics(), MetalNumerics::StrictExact);
         assert!(!exact_f16.bf16_accumulation());
         assert_eq!(exact_f16.conv2d_tensorops(), Conv2dTensorOps::Off);
     }
