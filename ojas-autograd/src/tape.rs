@@ -333,6 +333,8 @@ enum Rec {
         scale: Option<f32>,
         /// [`AttentionOpts::radius`]: a symmetric band, bidirectional only.
         radius: Option<usize>,
+        /// [`AttentionOpts::cu_seqlens`]: packed segment boundaries.
+        cu_seqlens: Option<Vec<u32>>,
     },
     Gate {
         x: usize,
@@ -358,6 +360,7 @@ enum Rec {
         g: usize,
         beta: usize,
         checkpoints: Option<Tensor>,
+        cu_seqlens: Option<Vec<u32>>,
     },
     Silu {
         x: usize,
@@ -372,10 +375,12 @@ enum Rec {
         a_log: usize,
         dt_bias: usize,
     },
-    /// Depthwise causal conv + SiLU from a zero state.
+    /// Depthwise causal conv + SiLU from a zero state (reset at each segment
+    /// boundary when `cu_seqlens` is `Some`).
     Conv1d {
         x: usize,
         w: usize,
+        cu_seqlens: Option<Vec<u32>>,
     },
     /// Gated RMSNorm of `x` with gate `z` and weight `w`.
     GatedRms {
@@ -796,6 +801,7 @@ impl Rec {
                 window,
                 scale,
                 radius,
+                cu_seqlens,
             } => Rec::Attn {
                 q: m(q),
                 k: m(k),
@@ -808,6 +814,7 @@ impl Rec {
                 window,
                 scale,
                 radius,
+                cu_seqlens,
             },
             Rec::Gate {
                 x,
@@ -834,6 +841,7 @@ impl Rec {
                 g,
                 beta,
                 checkpoints,
+                cu_seqlens,
             } => Rec::Gdn {
                 q: m(q),
                 k: m(k),
@@ -841,6 +849,7 @@ impl Rec {
                 g: m(g),
                 beta: m(beta),
                 checkpoints,
+                cu_seqlens,
             },
             Rec::Silu { x } => Rec::Silu { x: m(x) },
             Rec::Sigmoid { x } => Rec::Sigmoid { x: m(x) },
@@ -849,7 +858,11 @@ impl Rec {
                 a_log: m(a_log),
                 dt_bias: m(dt_bias),
             },
-            Rec::Conv1d { x, w } => Rec::Conv1d { x: m(x), w: m(w) },
+            Rec::Conv1d { x, w, cu_seqlens } => Rec::Conv1d {
+                x: m(x),
+                w: m(w),
+                cu_seqlens,
+            },
             Rec::GatedRms { x, z, w, eps } => Rec::GatedRms {
                 x: m(x),
                 z: m(z),
@@ -1753,6 +1766,40 @@ impl<B: Backend> Tape<B> {
             window,
             scale,
             radius,
+            cu_seqlens: None,
+        })
+    }
+
+    /// Packed multi-sequence causal attention over `[1, H, T_total, D]` with
+    /// segment boundaries `cu_seqlens` (strictly increasing, `0..=T_total`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_packed(
+        &mut self,
+        q: Var,
+        k: Var,
+        v: Var,
+        causal: bool,
+        window: Option<usize>,
+        scale: Option<f32>,
+        cu_seqlens: Vec<u32>,
+    ) -> Result<Var, OjasError> {
+        const OP: &str = "Tape::attention_packed";
+        let q = self.index(q, OP)?;
+        let k = self.index(k, OP)?;
+        let v = self.index(v, OP)?;
+        self.record(Rec::Attn {
+            q,
+            k,
+            v,
+            bias: None,
+            key_lens: None,
+            out: self.values.len(),
+            lse: None,
+            causal,
+            window,
+            scale,
+            radius: None,
+            cu_seqlens: Some(cu_seqlens),
         })
     }
 
@@ -1808,6 +1855,37 @@ impl<B: Backend> Tape<B> {
             g,
             beta,
             checkpoints: None,
+            cu_seqlens: None,
+        })
+    }
+
+    /// Packed multi-sequence gated delta rule resetting state to zero at every
+    /// boundary in `cu_seqlens`.
+    pub fn chunked_gdn_packed(
+        &mut self,
+        q: Var,
+        k: Var,
+        v: Var,
+        g: Var,
+        beta: Var,
+        cu_seqlens: Vec<u32>,
+    ) -> Result<Var, OjasError> {
+        const OP: &str = "Tape::chunked_gdn_packed";
+        let (q, k, v, g, beta) = (
+            self.index(q, OP)?,
+            self.index(k, OP)?,
+            self.index(v, OP)?,
+            self.index(g, OP)?,
+            self.index(beta, OP)?,
+        );
+        self.record(Rec::Gdn {
+            q,
+            k,
+            v,
+            g,
+            beta,
+            checkpoints: None,
+            cu_seqlens: Some(cu_seqlens),
         })
     }
 
@@ -1817,7 +1895,28 @@ impl<B: Backend> Tape<B> {
     pub fn causal_conv1d_silu(&mut self, x: Var, w: Var) -> Result<Var, OjasError> {
         let x = self.index(x, "Tape::causal_conv1d_silu")?;
         let w = self.index(w, "Tape::causal_conv1d_silu")?;
-        self.record(Rec::Conv1d { x, w })
+        self.record(Rec::Conv1d {
+            x,
+            w,
+            cu_seqlens: None,
+        })
+    }
+
+    /// Packed depthwise causal conv + SiLU resetting conv taps at every
+    /// boundary in `cu_seqlens`.
+    pub fn causal_conv1d_silu_packed(
+        &mut self,
+        x: Var,
+        w: Var,
+        cu_seqlens: Vec<u32>,
+    ) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::causal_conv1d_silu_packed")?;
+        let w = self.index(w, "Tape::causal_conv1d_silu_packed")?;
+        self.record(Rec::Conv1d {
+            x,
+            w,
+            cu_seqlens: Some(cu_seqlens),
+        })
     }
 
     /// Gated RMSNorm ([`ojas_core::BackendModule::gated_rms_norm_forward`]): `x` normalized
@@ -2748,6 +2847,7 @@ impl<B: Backend> Tape<B> {
                 window,
                 scale,
                 radius,
+                cu_seqlens,
                 ..
             } => {
                 let opts = AttentionOpts {
@@ -2757,6 +2857,7 @@ impl<B: Backend> Tape<B> {
                     key_lens: key_lens.as_ref(),
                     scale,
                     radius,
+                    cu_seqlens: cu_seqlens.as_deref(),
                 };
                 if !self.grad_enabled {
                     let y = be.attention_forward(&v[q], &v[k], &v[vi], opts)?;
@@ -2775,6 +2876,7 @@ impl<B: Backend> Tape<B> {
                         window,
                         scale,
                         radius,
+                        cu_seqlens,
                     };
                     (y, rec)
                 }
@@ -2806,6 +2908,7 @@ impl<B: Backend> Tape<B> {
                 v: vi,
                 g,
                 beta,
+                cu_seqlens,
                 ..
             } => {
                 let out = be.chunked_gdn_forward(GdnInputs {
@@ -2815,6 +2918,7 @@ impl<B: Backend> Tape<B> {
                     g: &v[g],
                     beta: &v[beta],
                     initial_state: None,
+                    cu_seqlens: cu_seqlens.as_deref(),
                 })?;
                 let rec = Rec::Gdn {
                     q,
@@ -2823,6 +2927,7 @@ impl<B: Backend> Tape<B> {
                     g,
                     beta,
                     checkpoints: Some(out.checkpoints),
+                    cu_seqlens,
                 };
                 (out.output, rec)
             }
@@ -2832,7 +2937,17 @@ impl<B: Backend> Tape<B> {
                 be.gdn_log_decay_forward(&v[a], &v[a_log], &v[dt_bias])?,
                 rec,
             ),
-            Rec::Conv1d { x, w } => (be.causal_conv1d_silu_forward(&v[x], &v[w])?, rec),
+            Rec::Conv1d {
+                x,
+                w,
+                ref cu_seqlens,
+            } => {
+                let y = match cu_seqlens.as_deref() {
+                    Some(cu) => be.causal_conv1d_silu_packed_forward(&v[x], &v[w], cu)?,
+                    None => be.causal_conv1d_silu_forward(&v[x], &v[w])?,
+                };
+                (y, rec)
+            }
             Rec::GatedRms { x, z, w, eps } => {
                 (be.gated_rms_norm_forward(&v[x], &v[z], &v[w], eps)?, rec)
             }
@@ -3611,6 +3726,7 @@ impl<B: Backend> Tape<B> {
                 window,
                 scale,
                 radius,
+                cu_seqlens,
             } => {
                 let lse = lse.ok_or_else(|| self.missing("attention's lse"))?;
                 let opts = AttentionOpts {
@@ -3620,6 +3736,7 @@ impl<B: Backend> Tape<B> {
                     key_lens: key_lens.as_ref(),
                     scale,
                     radius,
+                    cu_seqlens: cu_seqlens.as_deref(),
                 };
                 let bias_grad = bias.is_some_and(|b| !self.is_frozen(b));
                 let g = self.backend.attention_backward(
@@ -3681,6 +3798,7 @@ impl<B: Backend> Tape<B> {
                 g,
                 beta,
                 checkpoints,
+                cu_seqlens,
             } => {
                 let checkpoints = checkpoints.ok_or_else(|| self.missing("GDN checkpoints"))?;
                 let (qv, kv, vv, gv, bv) = (
@@ -3697,6 +3815,7 @@ impl<B: Backend> Tape<B> {
                     g: &gv,
                     beta: &bv,
                     initial_state: None,
+                    cu_seqlens: cu_seqlens.as_deref(),
                 };
                 let gr = self
                     .backend
@@ -3728,9 +3847,14 @@ impl<B: Backend> Tape<B> {
                 self.acc(a_log, g.a_log)?;
                 self.acc(dt_bias, g.dt_bias)
             }
-            Rec::Conv1d { x, w } => {
+            Rec::Conv1d { x, w, cu_seqlens } => {
                 let (xv, wv) = (self.values[x].clone(), self.values[w].clone());
-                let (gx, gw) = self.backend.causal_conv1d_silu_backward(&xv, &wv, grad)?;
+                let (gx, gw) = match cu_seqlens.as_deref() {
+                    Some(cu) => self
+                        .backend
+                        .causal_conv1d_silu_packed_backward(&xv, &wv, cu, grad)?,
+                    None => self.backend.causal_conv1d_silu_backward(&xv, &wv, grad)?,
+                };
                 self.acc(x, gx)?;
                 self.acc(w, gw)
             }

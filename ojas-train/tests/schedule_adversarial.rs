@@ -1091,7 +1091,7 @@ fn from_json_still_reports_the_missing_member_of_an_object() {
 fn from_json_refuses_explicit_cosine_with_the_unknown_kind_message() {
     assert_eq!(
         from_json_message(r#"{"decay": {"kind":"cosine"}}"#),
-        r#"decay kind "cosine" is not constant, linear or step"#,
+        r#"decay kind "cosine" is not constant, linear, step, exponential or one_cycle"#,
         "explicit cosine: wrong message"
     );
 }
