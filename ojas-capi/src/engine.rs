@@ -128,7 +128,6 @@ pub fn install_engine() -> Result<(), String> {
     if *installed {
         return Ok(());
     }
-    gusset::clear_engine_handlers();
     for op in OPCODES {
         gusset::register_engine(op, dispatch)?;
     }

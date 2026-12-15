@@ -22,9 +22,8 @@ use ojas_core::{
     BackendCore, BackendFloat, BackendId, BackendModule, Budget, ConvTranspose2dParams, DType,
     DeviceBuffer, FenceError, MappedBuffer, OjasError, Tensor,
 };
-use ojas_metal::BudgetLedger;
 use tessl::shared_buf::{GpuRole, HostAccessError, SharedAlloc};
-use tessl::{BufferKind, GpuRuntime, PoolLedger};
+use tessl::{BufferKind, GpuRuntime, OjasBudgetLedger, PoolLedger};
 
 const WATCHDOG: Duration = Duration::from_secs(120);
 
@@ -560,7 +559,7 @@ fn test_freelist_cache_trim_ladder_under_memory_pressure() {
     let root = Budget::new(256 * 1024);
     let rt = GpuRuntime::new().expect("Metal device");
 
-    let ledger = BudgetLedger::new(&root, 128 * 1024);
+    let ledger = OjasBudgetLedger::new(&root, 128 * 1024);
     rt.set_pool_ledger(Some(ledger.as_pool_ledger()))
         .expect("set_pool_ledger");
 
@@ -706,7 +705,7 @@ fn test_status_word_output_overflow_st_out() {
 #[test]
 fn test_budget_ledger_unmatched_release_and_capacity_error_parsing() {
     let root = Budget::new(64 * 1024);
-    let ledger = BudgetLedger::new(&root, 32 * 1024);
+    let ledger = OjasBudgetLedger::new(&root, 32 * 1024);
 
     // Charge 16 KiB live
     ledger
@@ -735,7 +734,7 @@ fn test_budget_ledger_unmatched_release_and_capacity_error_parsing() {
         live: 16384,
     }
     .to_string();
-    let parsed = BudgetLedger::capacity_error(&sample_refusal);
+    let parsed = OjasBudgetLedger::capacity_error(&sample_refusal);
     assert!(
         matches!(
             parsed,
@@ -750,7 +749,7 @@ fn test_budget_ledger_unmatched_release_and_capacity_error_parsing() {
     );
 
     // Unrelated text should return None
-    assert!(BudgetLedger::capacity_error("unrelated driver error").is_none());
+    assert!(OjasBudgetLedger::capacity_error("unrelated driver error").is_none());
 }
 
 #[test]

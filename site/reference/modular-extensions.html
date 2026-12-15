@@ -277,7 +277,7 @@
 </li>
 <li><strong>Timeline Completion Fences:</strong> RAII leases (<code>HostLease</code>, <code>HostLeaseMut</code>) synchronize CPU reads and writes against GPU timeline stamps (<code>last_use</code>, <code>last_write</code>). Submitting a GPU command encoder against a buffer held by a host write lease returns <code>FenceError::Busy</code> immediately.
 </li>
-<li><strong>Hierarchical Budget Ledger:</strong> <code>ojas_core::Budget</code> serves as the sole authoritative ledger. <code>tessl::BufferPool</code> allocates within a child budget (<code>pool.cache</code>) via <code>BudgetLedger</code> wired in <code>Worker::open</code>. Under memory pressure, <code>BudgetTrimHandler</code> automatically flushes freelist caches before any allocation is refused, and over-budget pool allocations return <code>OjasError::CapacityExceeded</code>.
+<li><strong>Hierarchical Budget Ledger:</strong> <code>ojas_core::Budget</code> serves as the sole authoritative ledger. <code>tessl::BufferPool</code> allocates within a child budget (<code>pool.cache</code>) via <code>OjasBudgetLedger</code> wired in <code>Worker::open</code>. Under memory pressure, <code>BudgetTrimHandler</code> automatically flushes freelist caches before any allocation is refused, and over-budget pool allocations return <code>OjasError::CapacityExceeded</code>.
 </li>
 </ol>
 <h3 id="sparse-substrate-interoperability">Sparse Substrate Interoperability <a class="anchor" href="#sparse-substrate-interoperability" aria-label="Link to this section">#</a></h3>
