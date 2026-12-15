@@ -248,7 +248,7 @@ fn decode_reader(reader: &mut impl Read, len: u64) -> Result<CheckpointV1, IoErr
     if c.left != 0 {
         return Err(IoError::new("trailing bytes after checkpoint"));
     }
-    Ok(CheckpointV1 {
+    let ckpt = CheckpointV1 {
         config,
         tokenizer_hash,
         git_sha,
@@ -261,7 +261,18 @@ fn decode_reader(reader: &mut impl Read, len: u64) -> Result<CheckpointV1, IoErr
         step,
         rng_state,
         data_cursor,
-    })
+    };
+    // One encoding per checkpoint: the writer picks v2 only when a blob
+    // needs it, so a v2 header over v1-only blobs is refused rather than
+    // read and re-encoded as different bytes.
+    let want = checkpoint_version_for(&ckpt);
+    if c.version != want {
+        return Err(IoError::new(format!(
+            "checkpoint version {} but its blobs encode as version {want}",
+            c.version
+        )));
+    }
+    Ok(ckpt)
 }
 
 fn validate_list(what: &str, blobs: &[NamedBlob]) -> Result<(), IoError> {

@@ -107,3 +107,19 @@ fn v1_checkpoint_refuses_fp8_tag_bytes() {
     encoded[8..12].copy_from_slice(&CHECKPOINT_VERSION.to_le_bytes());
     assert!(decode_checkpoint(&encoded).is_err());
 }
+
+#[test]
+fn v2_header_over_v1_only_blobs_is_refused() {
+    let ckpt = sample_ckpt(vec![NamedBlob {
+        name: "w.f32".to_string(),
+        dtype: DType::F32,
+        shape: vec![1],
+        byte_offset: 0,
+        bytes: 1.5f32.to_le_bytes().to_vec(),
+    }]);
+    let mut encoded = encode_checkpoint(&ckpt).unwrap();
+    // Upgrade the header to 2 with no FP8 blob: the writer would never emit
+    // these bytes, so reading them must not succeed and re-encode as v1.
+    encoded[8..12].copy_from_slice(&CHECKPOINT_VERSION_V2.to_le_bytes());
+    assert!(decode_checkpoint(&encoded).is_err());
+}
