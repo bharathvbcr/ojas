@@ -25,6 +25,7 @@ mod decode;
 mod device;
 mod gpt;
 mod qwen35;
+mod readback;
 mod sample;
 
 pub use device::{DeviceDecoder, HostTraffic};
