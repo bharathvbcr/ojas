@@ -19,7 +19,6 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{mpsc, Arc};
 use std::thread;
 
-use crate::pool_ledger::BudgetLedger;
 use ojas_core::{sdpa_scale, Budget, OjasError, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS};
 use tessl::dispatch::{self, set_f32, set_gpu_buf_offset, set_u32, Binder};
 use tessl::embedgemma2::{encoder_attn, EncoderAttnDims};
@@ -35,7 +34,7 @@ use tessl::qwen35_bwd::{
 use tessl::runtime::GpuRuntime;
 use tessl::sq_norm::{decode_sq_norm, SqNormPlan, SqWindow};
 use tessl::tensor::{gpu_copy, GpuBuffer, Tensor as TT};
-use tessl::DType;
+use tessl::{DType, OjasBudgetLedger};
 
 use crate::layout::{BF16_GEMM_TILE, CONV1D_BWD_ROWS, GATED_RMS_BWD_ROWS};
 use crate::link::Conv2dTensorOps;
@@ -712,7 +711,7 @@ fn classify_alloc(e: &str) -> AllocFailure {
 struct Worker {
     rt: Arc<GpuRuntime>,
     #[allow(dead_code)]
-    ledger: Arc<BudgetLedger>,
+    ledger: Arc<OjasBudgetLedger>,
     bufs: HashMap<u64, GpuBuffer>,
     next_id: u64,
     poisoned: bool,
@@ -762,7 +761,7 @@ impl Worker {
 
         let ws = report(rt.memory_info().recommended_working_set);
         let device_budget = Budget::new(device_ledger_cap(ws));
-        let ledger = BudgetLedger::new(&device_budget, pool_cap);
+        let ledger = OjasBudgetLedger::new(&device_budget, pool_cap);
         rt.set_pool_ledger(Some(ledger.as_pool_ledger()))
             .map_err(metal_err)?;
 
@@ -1430,7 +1429,7 @@ impl Worker {
             Err(e) => e,
         };
         for step in 0..2 {
-            if let Some(err) = BudgetLedger::capacity_error(&failed) {
+            if let Some(err) = OjasBudgetLedger::capacity_error(&failed) {
                 if step == 0 {
                     self.recycle()?;
                     failed = match run() {
@@ -1457,7 +1456,7 @@ impl Worker {
                 Err(e) => e,
             };
         }
-        if let Some(err) = BudgetLedger::capacity_error(&failed) {
+        if let Some(err) = OjasBudgetLedger::capacity_error(&failed) {
             return Err(err);
         }
         if classify_alloc(&failed) == AllocFailure::Other {
