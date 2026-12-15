@@ -1908,6 +1908,33 @@ pub(crate) enum Cmd {
         rows: u32,
         cols: u32,
     },
+    /// Fused `linear_q_forward`: `y = x @ dequant(packed, scales, biases)^T`
+    /// without materialising `[out, in]` bf16 weights.
+    LinearQForward {
+        x: Arg,
+        packed: Arg,
+        scales: Arg,
+        biases: Arg,
+        bits: ojas_core::AffineBits,
+        rows: u32,
+        kin: u32,
+        nout: u32,
+        exact: bool,
+    },
+    /// Fused `linear_q_backward_input`: `dx = gy @ dequant(packed, scales, biases)`
+    /// without materialising `[out, in]` bf16 weights.
+    LinearQBackwardInput {
+        x: Arg,
+        packed: Arg,
+        scales: Arg,
+        biases: Arg,
+        gy: Arg,
+        bits: ojas_core::AffineBits,
+        rows: u32,
+        kin: u32,
+        nout: u32,
+        exact: bool,
+    },
 }
 
 #[derive(Debug)]

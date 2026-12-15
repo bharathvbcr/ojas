@@ -2620,6 +2620,75 @@ impl BackendModule for CpuBackend {
         ojas_core::dequantize_affine_bf16_tensors(packed, scales, biases, spec, &self.budget)
     }
 
+    fn linear_q_forward(
+        &self,
+        input: &Tensor,
+        packed: &Tensor,
+        scales: &Tensor,
+        biases: &Tensor,
+        spec: ojas_core::AffineSpec,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "linear_q_forward";
+        let dims = ojas_core::linear_q_forward_dims(input, packed, scales, biases, spec)?;
+        let exec = self.exec();
+        let [x] = matmul_operands(OP, exec, &self.budget, [input])?;
+        let packed_s = packed.u32_slice()?;
+        let scales_s = scales.bf16_slice()?;
+        let biases_s = biases.bf16_slice()?;
+        fill_out(OP, &self.budget, exec, &dims.linear.out_shape, |y| {
+            crate::linear_q::linear_q_forward(
+                OP,
+                exec,
+                x.values(),
+                packed_s,
+                scales_s,
+                biases_s,
+                spec,
+                &dims,
+                y,
+            )
+        })
+    }
+
+    fn linear_q_backward_input(
+        &self,
+        input: &Tensor,
+        packed: &Tensor,
+        scales: &Tensor,
+        biases: &Tensor,
+        spec: ojas_core::AffineSpec,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "linear_q_backward_input";
+        let dims = ojas_core::linear_q_backward_input_dims(
+            input,
+            packed,
+            scales,
+            biases,
+            spec,
+            grad_output,
+        )?;
+        let exec = self.exec();
+        scan_matmul_operand(OP, exec, input)?;
+        let [gy] = matmul_operands(OP, exec, &self.budget, [grad_output])?;
+        let packed_s = packed.u32_slice()?;
+        let scales_s = scales.bf16_slice()?;
+        let biases_s = biases.bf16_slice()?;
+        fill_out(OP, &self.budget, exec, input.shape(), |grad_x| {
+            crate::linear_q::linear_q_backward_input(
+                OP,
+                exec,
+                gy.values(),
+                packed_s,
+                scales_s,
+                biases_s,
+                spec,
+                &dims,
+                grad_x,
+            )
+        })
+    }
+
     fn mse_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "mse_loss_forward";
         ojas_core::mse_loss_forward_dims(pred, target)?;

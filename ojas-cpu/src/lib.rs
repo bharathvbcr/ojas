@@ -96,6 +96,7 @@ mod hybrid;
 mod kv;
 mod layout;
 mod linalg;
+mod linear_q;
 mod math_ops;
 mod norm;
 mod optim;
