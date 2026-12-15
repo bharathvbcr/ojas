@@ -19,7 +19,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{mpsc, Arc};
 use std::thread;
 
-use crate::pool_ledger::BudgetLedger;
+use crate::BudgetLedger;
 use ojas_core::{sdpa_scale, Budget, OjasError, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS};
 use tessl::dispatch::{self, set_f32, set_gpu_buf_offset, set_u32, Binder};
 use tessl::embedgemma2::{encoder_attn, EncoderAttnDims};

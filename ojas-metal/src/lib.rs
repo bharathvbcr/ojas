@@ -94,6 +94,4 @@ mod device {
     }
 }
 #[cfg(all(target_os = "macos", feature = "metal"))]
-mod pool_ledger;
-#[cfg(all(target_os = "macos", feature = "metal"))]
-pub use pool_ledger::BudgetLedger;
+pub use tessl::OjasBudgetLedger as BudgetLedger;
