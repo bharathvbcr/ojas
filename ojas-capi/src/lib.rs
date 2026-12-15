@@ -54,9 +54,9 @@ pub use plugin::{
     ValidatedPluginInfo, PLUGIN_ABI_VERSION, PLUGIN_CONTRACT_HASH,
 };
 pub use session::{
-    clear_last_error, clear_sessions, last_error, memory_ceiling, memory_telemetry, reset_sessions,
-    session_count, set_last_error, set_memory_ceiling, set_model_root, take_last_error, try_free,
-    DeviceKind, MemoryTelemetry, Session, DEFAULT_MEMORY_CEILING_BYTES,
+    clear_last_error, clear_sessions, last_error, memory_ceiling, reset_sessions, session_count,
+    set_last_error, set_memory_ceiling, set_model_root, take_last_error, try_free, DeviceKind,
+    Session, DEFAULT_MEMORY_CEILING_BYTES,
 };
 
 /// Crate-wide C-ABI version for the `ojas-capi` / `ojas-gusset-engine` surface.

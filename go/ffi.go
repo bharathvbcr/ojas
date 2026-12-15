@@ -19,25 +19,9 @@ package ojas
 #cgo nocallback ojas_set_cuda_plugin
 #cgo noescape ojas_clear_cuda_plugin
 #cgo nocallback ojas_clear_cuda_plugin
-#cgo noescape ojas_memory_telemetry
-#cgo nocallback ojas_memory_telemetry
 #include <stddef.h>
 #include <stdint.h>
 uint32_t ojas_abi_version(void);
-typedef struct {
-    uint64_t host_heap_live_bytes;
-    uint64_t host_heap_peak_bytes;
-    uint64_t metal_allocated_bytes;
-    uint64_t metal_peak_allocated_bytes;
-    uint64_t metal_recommended_working_set_bytes;
-    uint64_t metal_pool_cache_bytes;
-    uint64_t wgpu_reserved_bytes;
-    uint64_t wgpu_pool_cache_bytes;
-    uint64_t wgpu_drops_parked;
-    uint64_t wgpu_drops_timed_out;
-    uint32_t active_sessions;
-    uint32_t _reserved;
-} OjasMemoryTelemetry;
 int ojas_engine_init(void);
 void ojas_engine_reset(void);
 int ojas_set_model_root(const unsigned char *ptr, size_t len);
@@ -46,7 +30,6 @@ int ojas_set_cuda_plugin(const unsigned char *ptr, size_t len);
 int ojas_clear_cuda_plugin(void);
 size_t ojas_take_last_error(unsigned char *dst, size_t cap);
 uint64_t ojas_set_heap_ceiling(uint64_t bytes);
-int ojas_memory_telemetry(OjasMemoryTelemetry *out);
 */
 import "C"
 
@@ -64,19 +47,16 @@ import (
 	"unsafe"
 
 	"github.com/bharathvbcr/gusset"
-	"github.com/bharathvbcr/gusset/ipc"
 )
 
-// ojasABIVersion is the ojas-capi C-ABI version this Go client expects
-// (ojas-capi/src/lib.rs OJAS_ABI_VERSION). Verified against ojas_abi_version()
-// during engine initialization before any opcode is dispatched.
+// ojasABIVersion must match OJAS_ABI_VERSION in ojas-capi/src/lib.rs.
+// Bump both whenever an ojas_* C symbol, opcode number, or TLV tag changes.
+// Verified against ojas_abi_version() during package init and engine startup.
 const ojasABIVersion uint32 = 1
 
 // abiVersionFn queries the linked static library's C-ABI version. Replaced in
 // tests to simulate linking a mismatched libgusset.a archive.
-var abiVersionFn = func() uint32 {
-	return uint32(C.ojas_abi_version())
-}
+var abiVersionFn = abiVersion
 
 // Opcodes of ojas-capi (ojas-capi/src/engine.rs). Opcode 15 sets the
 // process memory ceiling (SetMemoryCeiling); 16 reads the host profile
@@ -383,7 +363,36 @@ func (g *callGate) reopen() {
 	g.closed = false
 }
 
+// abiVersionAtInit records the version verified by init(). It stays 0 if
+// init never ran the check, which lets tests distinguish "verified" from
+// "never checked".
+var abiVersionAtInit uint32
+
+func abiVersion() uint32 {
+	return uint32(C.ojas_abi_version())
+}
+
+func checkABIVersion(got uint32) error {
+	if got != ojasABIVersion {
+		return fmt.Errorf(
+			"ojas: C-ABI version mismatch: libgusset.a reports ABI %d, Go client expects %d; rebuild libgusset.a or update github.com/bharathvbcr/ojas/go",
+			got, ojasABIVersion,
+		)
+	}
+	return nil
+}
+
+// mustCheckABIVersion panics when Go and Rust disagree on the ojas C-ABI or
+// wire protocol version, mirroring gusset's fail-fast startup check.
+func mustCheckABIVersion(got uint32) uint32 {
+	if err := checkABIVersion(got); err != nil {
+		panic(err.Error())
+	}
+	return got
+}
+
 func init() {
+	abiVersionAtInit = mustCheckABIVersion(abiVersion())
 	poolSize.Store(1)
 	bufferBudget.Store(defaultBufferBudget)
 	calls.idle.L = &calls.mu
@@ -482,19 +491,8 @@ func refreshMemoryGovernor() {
 	AdviseMemoryLimit(total)
 }
 
-func checkABIVersion() error {
-	got := abiVersionFn()
-	if got != ojasABIVersion {
-		return fmt.Errorf(
-			"ojas: C-ABI version mismatch: libgusset.a reports ABI %d, Go client expects %d; rebuild libgusset.a or update github.com/bharathvbcr/ojas/go",
-			got, ojasABIVersion,
-		)
-	}
-	return nil
-}
-
 func engineInit() error {
-	if err := checkABIVersion(); err != nil {
+	if err := checkABIVersion(abiVersionFn()); err != nil {
 		return err
 	}
 	if C.ojas_engine_init() == 0 {
@@ -509,30 +507,6 @@ func engineReset() {
 
 func setHeapCeiling(bytes uint64) uint64 {
 	return uint64(C.ojas_set_heap_ceiling(C.uint64_t(bytes)))
-}
-
-func localMemoryTelemetry() ipc.Telemetry {
-	var raw C.OjasMemoryTelemetry
-	if C.ojas_memory_telemetry(&raw) != 0 {
-		st := gusset.Stats()
-		return ipc.Telemetry{
-			HostHeapLiveBytes: st.LiveBytes,
-			HostHeapPeakBytes: st.PeakBytes,
-		}
-	}
-	return ipc.Telemetry{
-		HostHeapLiveBytes:               uint64(raw.host_heap_live_bytes),
-		HostHeapPeakBytes:               uint64(raw.host_heap_peak_bytes),
-		MetalAllocatedBytes:             uint64(raw.metal_allocated_bytes),
-		MetalPeakAllocatedBytes:         uint64(raw.metal_peak_allocated_bytes),
-		MetalRecommendedWorkingSetBytes: uint64(raw.metal_recommended_working_set_bytes),
-		MetalPoolCacheBytes:             uint64(raw.metal_pool_cache_bytes),
-		WgpuReservedBytes:               uint64(raw.wgpu_reserved_bytes),
-		WgpuPoolCacheBytes:              uint64(raw.wgpu_pool_cache_bytes),
-		WgpuDropsParked:                 uint64(raw.wgpu_drops_parked),
-		WgpuDropsTimedOut:               uint64(raw.wgpu_drops_timed_out),
-		ActiveSessions:                  uint32(raw.active_sessions),
-	}
 }
 
 func lastCError() string {
@@ -563,7 +537,6 @@ func setRoot(dir string) error {
 	}
 	runtime.KeepAlive(b)
 	if rc == 0 {
-		recordModelRoot(dir)
 		return nil
 	}
 	return annotateEngineError(errors.New(lastCError()))
@@ -609,9 +582,6 @@ func clearCUDAPlugin() error {
 func callEngine(ctx context.Context, opcode uint32, payload []byte) ([]byte, error) {
 	if ctx == nil {
 		return nil, errors.New("ojas: nil context")
-	}
-	if iso := activeIsolation(); iso != nil {
-		return iso.call(ctx, opcode, payload)
 	}
 	if err := calls.enter(); err != nil {
 		return nil, err

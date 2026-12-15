@@ -94,12 +94,13 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Ceiling<A> {
     }
 }
 
-/// Returns the C-ABI version this library implements
+/// Returns the compiled C-ABI and wire protocol version
 /// ([`ojas_capi::OJAS_ABI_VERSION`]).
 ///
 /// Pure, panic-free, allocation-free, and safe to call before
-/// [`ojas_engine_init`]. Embedders compare the returned value against their
-/// compiled ABI constant before dispatching any opcode.
+/// [`ojas_engine_init`]. Called by Go during package initialization and engine
+/// startup to fail fast when Go and Rust builds disagree on the `ojas_*`
+/// exports, opcode table, or TLV layout. Does not touch `LAST_ERROR`.
 #[no_mangle]
 pub extern "C" fn ojas_abi_version() -> u32 {
     ojas_capi::OJAS_ABI_VERSION
@@ -179,12 +180,13 @@ pub unsafe extern "C" fn ojas_set_model_root(ptr: *const u8, len: usize) -> i32 
     }
 }
 
-/// Registers opcode handlers on the first successful call.
+/// Registers ojas's opcode handlers on the first successful call.
 ///
-/// A later call is a no-op: it does not clear or reinstall handlers.
-/// The first call runs gusset's `clear_engine_handlers` before installing
-/// ojas opcodes, which removes handlers already registered in the process.
-/// That clear is left as gusset defines it. Later calls do not clear again.
+/// Registers only ojas's opcodes via `gusset::register_engine`, leaving
+/// unrelated handlers already registered in the process intact. If another
+/// component already registered one of ojas's opcodes, initialization fails
+/// and leaves the existing handler in place. A later call after a successful
+/// install is a no-op: it does not clear or reinstall handlers.
 #[no_mangle]
 pub extern "C" fn ojas_engine_init() -> i32 {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -408,73 +410,6 @@ pub unsafe extern "C" fn ojas_take_last_error(dst: *mut u8, cap: usize) -> usize
     .unwrap_or(0)
 }
 
-/// C-ABI snapshot of worker memory telemetry (`gusset::Counting`, `MetalMemory`,
-/// `WgpuMemory`, and `ojas_wgpu::DropStats`) for supervised `gusset/ipc`
-/// control-channel streaming.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct OjasMemoryTelemetry {
-    /// Current live Rust host heap bytes tracked by `gusset::Counting`.
-    pub host_heap_live_bytes: u64,
-    /// Peak Rust host heap bytes observed since process start.
-    pub host_heap_peak_bytes: u64,
-    /// Current Metal device allocated bytes (`MTLDevice::currentAllocatedSize`).
-    pub metal_allocated_bytes: u64,
-    /// Peak Metal device allocated bytes observed across active sessions.
-    pub metal_peak_allocated_bytes: u64,
-    /// Recommended maximum Metal working set size reported by `MTLDevice`.
-    pub metal_recommended_working_set_bytes: u64,
-    /// Sum of Metal buffer pool cache capacities across active sessions.
-    pub metal_pool_cache_bytes: u64,
-    /// Sum of reserved wgpu device bytes reported across active sessions.
-    pub wgpu_reserved_bytes: u64,
-    /// Sum of wgpu buffer pool cache capacities across active sessions.
-    pub wgpu_pool_cache_bytes: u64,
-    /// Number of currently parked wgpu queue-drop threads.
-    pub wgpu_drops_parked: u64,
-    /// Cumulative count of wgpu queue-drop waits that timed out.
-    pub wgpu_drops_timed_out: u64,
-    /// Number of currently open model sessions in this process.
-    pub active_sessions: u32,
-    /// Reserved padding for 8-byte C struct alignment (always zero).
-    pub _reserved: u32,
-}
-
-/// Fills `*out` with live host heap and GPU memory telemetry without opening a
-/// new GPU context or blocking on busy sessions.
-///
-/// # Safety
-/// `out` must be a valid, aligned, writable pointer to [`OjasMemoryTelemetry`].
-#[no_mangle]
-pub unsafe extern "C" fn ojas_memory_telemetry(out: *mut OjasMemoryTelemetry) -> i32 {
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if out.is_null() {
-            return -1;
-        }
-        let t = ojas_capi::memory_telemetry();
-        let snap = OjasMemoryTelemetry {
-            host_heap_live_bytes: t.host_heap_live_bytes,
-            host_heap_peak_bytes: t.host_heap_peak_bytes,
-            metal_allocated_bytes: t.metal_allocated_bytes,
-            metal_peak_allocated_bytes: t.metal_peak_allocated_bytes,
-            metal_recommended_working_set_bytes: t.metal_recommended_working_set_bytes,
-            metal_pool_cache_bytes: t.metal_pool_cache_bytes,
-            wgpu_reserved_bytes: t.wgpu_reserved_bytes,
-            wgpu_pool_cache_bytes: t.wgpu_pool_cache_bytes,
-            wgpu_drops_parked: t.wgpu_drops_parked,
-            wgpu_drops_timed_out: t.wgpu_drops_timed_out,
-            active_sessions: t.active_sessions,
-            _reserved: 0,
-        };
-        // SAFETY: caller guarantees `out` is valid and writable.
-        unsafe {
-            std::ptr::write(out, snap);
-        }
-        0
-    }));
-    result.unwrap_or(-2)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -593,24 +528,43 @@ mod tests {
     }
 
     #[test]
-    fn abi_version_matches_capi_constant_before_init() {
+    fn abi_version_matches_capi_and_leaves_last_error_untouched() {
+        let _serial = serial();
+        ojas_capi::set_last_error("keep me");
         assert_eq!(ojas_abi_version(), ojas_capi::OJAS_ABI_VERSION);
         assert!(ojas_abi_version() >= 1);
+        assert_eq!(ojas_capi::last_error(), "keep me");
+        ojas_capi::clear_last_error();
     }
 
     /// `ojas_engine_init` may be called again, and from many threads at once.
-    /// Every call reports success. The first installs the ojas opcodes, and a
-    /// later call neither clears the registry (which would drop a handler
-    /// another component registered after the install) nor registers again.
+    /// Every call reports success. The first installs the ojas opcodes without
+    /// clearing handlers registered before startup, and a later call neither
+    /// clears the registry (which would drop a handler another component
+    /// registered before or after the install) nor registers again.
     #[test]
     fn engine_init_installs_once_and_a_second_call_changes_nothing() {
         let _serial = serial();
+
+        // A handler registered before the first init, on an opcode ojas does
+        // not use, must survive startup.
+        const PRE_EXISTING_COMPONENT: u32 = 9_998;
+        assert!(!OPCODES.contains(&PRE_EXISTING_COMPONENT));
+        assert!(
+            !is_registered(PRE_EXISTING_COMPONENT),
+            "the probe registers it before first init"
+        );
+
         let codes: Vec<i32> = std::thread::scope(|scope| {
             let racers: Vec<_> = (0..8).map(|_| scope.spawn(|| ojas_engine_init())).collect();
             racers.into_iter().map(|r| r.join().unwrap()).collect()
         });
         assert_eq!(codes, [0; 8], "racing first calls");
         assert_eq!(ojas_capi::last_error(), "");
+        assert!(
+            is_registered(PRE_EXISTING_COMPONENT),
+            "first init cleared a handler registered before startup"
+        );
         for op in OPCODES {
             assert!(is_registered(op), "opcode {op} is not installed");
         }
@@ -623,6 +577,10 @@ mod tests {
         ojas_capi::set_last_error("stale");
         assert_eq!(ojas_engine_init(), 0, "a second call");
         assert_eq!(ojas_capi::last_error(), "", "success clears the error");
+        assert!(
+            is_registered(PRE_EXISTING_COMPONENT),
+            "a second init cleared a pre-existing component's handler"
+        );
         assert!(
             is_registered(OTHER_COMPONENT),
             "a second init cleared another component's handler"
