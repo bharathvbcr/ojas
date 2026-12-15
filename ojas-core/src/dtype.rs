@@ -4,6 +4,7 @@
 /// (`F32`, `Bf16`, `F16`, `U32`) are frozen and unchanged; extended dtypes
 /// use tags `4..=12`. See `docs/dtype-policy.md`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum DType {
     /// `F32` variant (f32).
     F32,
