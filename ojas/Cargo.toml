@@ -22,6 +22,7 @@ ojas-device = { path = "../ojas-device" }
 ojas-infer = { path = "../ojas-infer" }
 ojas-io = { path = "../ojas-io" }
 ojas-model = { path = "../ojas-model" }
+ojas-nn = { path = "../ojas-nn" }
 ojas-train = { path = "../ojas-train" }
 
 ojas-wgpu = { path = "../ojas-wgpu", optional = true }

@@ -450,7 +450,7 @@
 </li>
 <li><strong>Lease Fencing &amp; Mutex Protection:</strong> Host reads (<code>host_read</code>) and writes (<code>host_write</code>) obtain fenced leases that synchronize with GPU timeline stamps (<code>last_use</code>, <code>last_write</code>), rejecting concurrent GPU execution while host leases are live.
 </li>
-<li><strong><code>BudgetTrimHandler</code> Cache Eviction &amp; Pool Ledger Refusal:</strong> <code>ojas-metal</code> connects <code>ojas_core::Budget</code> to <code>tessl</code>&#39;s buffer pool (<code>BudgetLedger</code> in <code>Worker::open</code>). Under allocation pressure, the budget triggers freelist cache trimming across the unified pool, and pool capacity refusals map directly to <code>OjasError::CapacityExceeded</code>.
+<li><strong><code>BudgetTrimHandler</code> Cache Eviction &amp; Pool Ledger Refusal:</strong> <code>ojas-metal</code> connects <code>ojas_core::Budget</code> to <code>tessl</code>&#39;s buffer pool (<code>OjasBudgetLedger</code> in <code>Worker::open</code>). Under allocation pressure, the budget triggers freelist cache trimming across the unified pool, and pool capacity refusals map directly to <code>OjasError::CapacityExceeded</code>.
 </li>
 <li><strong>Structural Dead Code Elimination:</strong> 3,735 lines of redundant, unverified <code>gpu.rs</code> code were retired from <code>ojas-metal</code>. All device memory allocations, command buffers, and kernel pipelines are managed via <code>tessl</code> under the authoritative root <code>Budget</code>.
 </li>

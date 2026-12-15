@@ -554,6 +554,7 @@ dependencies = [
  "ojas-io",
  "ojas-metal",
  "ojas-model",
+ "ojas-nn",
  "ojas-train",
  "ojas-wgpu",
 ]
@@ -787,6 +788,8 @@ name = "ojas-train"
 version = "0.1.0"
 dependencies = [
  "ojas-core",
+ "ojas-cpu",
+ "ojas-device",
  "ojas-io",
 ]
 

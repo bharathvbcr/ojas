@@ -75,9 +75,10 @@ fn covered_convolutions_take_the_op_and_match_the_cpu() {
         let (xm, wm, bm) = (up(&m, &x), up(&m, &w), up(&m, &b));
         let bias_m = with_bias.then_some(&bm);
         for (mode, tol) in [(Conv2dTensorOps::F32, 1e-5), (Conv2dTensorOps::F16, 2e-3)] {
-            m.set_conv2d_tensorops(mode);
-            let (y, im2col, layout) =
-                counted(&m, || m.conv2d_forward(&xm, &wm, bias_m, params(pad, 1)));
+            let m_tops = m.with_conv2d_tensorops(mode);
+            let (y, im2col, layout) = counted(&m_tops, || {
+                m_tops.conv2d_forward(&xm, &wm, bias_m, params(pad, 1))
+            });
             assert_eq!(
                 (im2col, layout),
                 (0, 0),
@@ -89,8 +90,10 @@ fn covered_convolutions_take_the_op_and_match_the_cpu() {
                 "{mode:?} {shape:?} -> {o}: relative L2 {err:.3e} over {tol:e}"
             );
         }
-        m.set_conv2d_tensorops(Conv2dTensorOps::Off);
-        let (_, im2col, _) = counted(&m, || m.conv2d_forward(&xm, &wm, bias_m, params(pad, 1)));
+        let m_off = m.with_conv2d_tensorops(Conv2dTensorOps::Off);
+        let (_, im2col, _) = counted(&m_off, || {
+            m_off.conv2d_forward(&xm, &wm, bias_m, params(pad, 1))
+        });
         assert_eq!(im2col, 1, "Off still takes im2col");
     }
 }
@@ -109,10 +112,14 @@ fn uncovered_convolutions_keep_the_im2col_bits() {
     {
         let x = up(&m, &rand(&shape, 70 + i as u64, 1.0));
         let w = up(&m, &rand(&[o, shape[1], k, k], 71 + i as u64, 0.05));
-        m.set_conv2d_tensorops(Conv2dTensorOps::Off);
-        let (want, _, _) = counted(&m, || m.conv2d_forward(&x, &w, None, params(1, stride)));
-        m.set_conv2d_tensorops(Conv2dTensorOps::F16);
-        let (got, im2col, _) = counted(&m, || m.conv2d_forward(&x, &w, None, params(1, stride)));
+        let m_off = m.with_conv2d_tensorops(Conv2dTensorOps::Off);
+        let (want, _, _) = counted(&m_off, || {
+            m_off.conv2d_forward(&x, &w, None, params(1, stride))
+        });
+        let m_f16 = m.with_conv2d_tensorops(Conv2dTensorOps::F16);
+        let (got, im2col, _) = counted(&m_f16, || {
+            m_f16.conv2d_forward(&x, &w, None, params(1, stride))
+        });
         assert_eq!(
             im2col, 1,
             "{shape:?} k{k} s{stride} -> {o}: should keep im2col"
@@ -122,7 +129,6 @@ fn uncovered_convolutions_keep_the_im2col_bits() {
             "{shape:?} k{k} s{stride} -> {o}: bits differ from Off"
         );
     }
-    m.set_conv2d_tensorops(Conv2dTensorOps::Off);
 }
 
 /// The op's scratch is charged, not the im2col route's: the op pads the
@@ -148,24 +154,50 @@ fn the_op_charges_its_own_scratch() {
     let im2col_room = m.with_budget(Budget::new(f32s(out + im2col)));
     let op_room = m.with_budget(Budget::new(f32s(out + op)));
 
-    m.set_conv2d_tensorops(Conv2dTensorOps::Off);
-    let (_, ran, _) = counted(&im2col_room, || {
-        im2col_room.conv2d_forward(&x, &w, None, params(1, 1))
+    let im2col_off = im2col_room.with_conv2d_tensorops(Conv2dTensorOps::Off);
+    let (_, ran, _) = counted(&im2col_off, || {
+        im2col_off.conv2d_forward(&x, &w, None, params(1, 1))
     });
     assert_eq!(ran, 1, "Off fits its own charge on the im2col route");
     for mode in [Conv2dTensorOps::F32, Conv2dTensorOps::F16] {
-        m.set_conv2d_tensorops(mode);
+        let im2col_mode = im2col_room.with_conv2d_tensorops(mode);
+        let op_mode = op_room.with_conv2d_tensorops(mode);
         assert!(
             matches!(
-                im2col_room.conv2d_forward(&x, &w, None, params(1, 1)),
+                im2col_mode.conv2d_forward(&x, &w, None, params(1, 1)),
                 Err(OjasError::CapacityExceeded { .. })
             ),
             "{mode:?}: charged as im2col"
         );
-        let (_, ran, _) = counted(&op_room, || {
-            op_room.conv2d_forward(&x, &w, None, params(1, 1))
+        let (_, ran, _) = counted(&op_mode, || {
+            op_mode.conv2d_forward(&x, &w, None, params(1, 1))
         });
         assert_eq!(ran, 0, "{mode:?}: the op should run within its own charge");
     }
-    m.set_conv2d_tensorops(Conv2dTensorOps::Off);
+}
+
+#[test]
+fn exact_handle_disables_conv2d_tensorops_without_affecting_sibling() {
+    let m = metal().with_conv2d_tensorops(Conv2dTensorOps::F32);
+    assert_eq!(m.conv2d_tensorops(), Conv2dTensorOps::F32);
+
+    let exact_after = m.clone().with_numerics(ojas_core::Numerics::Exact);
+    assert_eq!(exact_after.conv2d_tensorops(), Conv2dTensorOps::Off);
+    assert_eq!(
+        m.conv2d_tensorops(),
+        Conv2dTensorOps::F32,
+        "Exact handle must not alter sibling handle's conv2d_tensorops"
+    );
+
+    let exact_rebuilt = exact_after.with_conv2d_tensorops(Conv2dTensorOps::F16);
+    assert_eq!(exact_rebuilt.conv2d_tensorops(), Conv2dTensorOps::Off);
+
+    let x = up(&m, &rand(&[1, 32, 16, 16], 90, 1.0));
+    let w = up(&m, &rand(&[16, 32, 3, 3], 91, 0.05));
+    let (_, im2col_exact, _) = counted(&exact_rebuilt, || {
+        exact_rebuilt.conv2d_forward(&x, &w, None, params(1, 1))
+    });
+    assert_eq!(im2col_exact, 1, "Exact handle must take im2col, never tops");
+    let (_, im2col_fast, _) = counted(&m, || m.conv2d_forward(&x, &w, None, params(1, 1)));
+    assert_eq!(im2col_fast, 0, "sibling Fast handle still takes tops");
 }

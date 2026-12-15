@@ -21,11 +21,21 @@ fn round_shift(m: u32, shift: u32) -> u32 {
 /// Maximum finite magnitude representable in OCP FP8 E4M3FN (`(1 + 6/8) * 2^8 = 448.0`).
 pub const FP8_E4M3_MAX: f32 = 448.0;
 
+/// Bit pattern of `1.0` in OCP FP8 E4M3FN (`0x38`: sign=0, exp=7, mant=0).
+pub const FP8_E4M3_ONE: u8 = 0x38;
+
 /// Maximum finite magnitude representable in OCP FP8 E5M2 (`(1 + 3/4) * 2^15 = 57344.0`).
 pub const FP8_E5M2_MAX: f32 = 57344.0;
 
+/// Whether an FP8 E4M3FN byte is finite (everything except `0x7F` and `0xFF`).
+#[inline]
+pub fn fp8_e4m3_is_finite(bits: u8) -> bool {
+    (bits & 0x7F) != 0x7F
+}
+
 /// Exact OCP FP8 E4M3FN (`1` sign, `4` exponent with bias `7`, `3` mantissa,
 /// no infinities, `0x7F`/`0xFF` = NaN) to `f32`.
+#[inline]
 pub fn fp8_e4m3_to_f32(bits: u8) -> f32 {
     let sign = u32::from(bits & 0x80) << 24;
     let exp = u32::from((bits >> 3) & 0x0F);
@@ -45,6 +55,7 @@ pub fn fp8_e4m3_to_f32(bits: u8) -> f32 {
 /// NaN and infinity map to signed NaN (`sign | 0x7F`); finite magnitudes
 /// exceeding `448.0` clamp (saturate) to `±448.0` (`sign | 0x7E`), matching
 /// OCP E4M3FN satfinite conversion semantics.
+#[inline]
 pub fn f32_to_fp8_e4m3(value: f32) -> u8 {
     let bits = value.to_bits();
     let sign = ((bits >> 24) & 0x80) as u8;
@@ -88,6 +99,7 @@ pub fn round_f32_to_fp8_e4m3(value: f32) -> f32 {
 
 /// Exact OCP FP8 E5M2 (`1` sign, `5` exponent with bias `15`, `2` mantissa,
 /// IEEE infinities and NaNs) to `f32`.
+#[inline]
 pub fn fp8_e5m2_to_f32(bits: u8) -> f32 {
     let sign = u32::from(bits & 0x80) << 24;
     let exp = u32::from((bits >> 2) & 0x1F);
@@ -106,6 +118,7 @@ pub fn fp8_e5m2_to_f32(bits: u8) -> f32 {
 ///
 /// Finite magnitudes that overflow round to signed infinity (`sign | 0x7C`),
 /// matching IEEE binary8 E5M2 semantics.
+#[inline]
 pub fn f32_to_fp8_e5m2(value: f32) -> u8 {
     let bits = value.to_bits();
     let sign = ((bits >> 24) & 0x80) as u8;
@@ -152,7 +165,7 @@ mod tests {
         for bits in 0u8..=255 {
             let v = fp8_e4m3_to_f32(bits);
             let back = f32_to_fp8_e4m3(v);
-            if (bits & 0x7F) == 0x7F {
+            if !fp8_e4m3_is_finite(bits) {
                 assert!(v.is_nan(), "bits={bits:#x} should be NaN");
                 assert_eq!(back, bits, "NaN sign should round-trip");
             } else {
@@ -163,6 +176,9 @@ mod tests {
                 );
             }
         }
+        assert_eq!(fp8_e4m3_to_f32(0x00), 0.0);
+        assert_eq!(fp8_e4m3_to_f32(0x80).to_bits(), (-0.0f32).to_bits());
+        assert_eq!(fp8_e4m3_to_f32(FP8_E4M3_ONE), 1.0);
         assert_eq!(fp8_e4m3_to_f32(0x7E), FP8_E4M3_MAX);
         assert_eq!(fp8_e4m3_to_f32(0xFE), -FP8_E4M3_MAX);
         // Saturation on large finite values
@@ -171,6 +187,11 @@ mod tests {
         // Inf -> NaN
         assert_eq!(f32_to_fp8_e4m3(f32::INFINITY), 0x7F);
         assert_eq!(f32_to_fp8_e4m3(f32::NEG_INFINITY), 0xFF);
+        assert_eq!(f32_to_fp8_e4m3(f32::NAN) & 0x7F, 0x7F);
+        // Subnormal boundaries (round-to-nearest-even)
+        assert_eq!(f32_to_fp8_e4m3(7.5 / 512.0), 0x08);
+        assert_eq!(f32_to_fp8_e4m3(0.5 / 512.0), 0x00);
+        assert_eq!(f32_to_fp8_e4m3(1.5 / 512.0), 0x02);
     }
 
     #[test]

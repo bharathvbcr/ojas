@@ -22,6 +22,7 @@ pub fn f32_to_bf16(value: f32) -> u16 {
 }
 
 /// Exact, including subnormals, signed zeros, infinities and NaN payloads.
+/// The conversion lives in `ojas_core` so autocast and checkpoints share one implementation.
 pub fn f16_to_f32(bits: u16) -> f32 {
     ojas_core::f16_to_f32(bits)
 }

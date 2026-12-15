@@ -35,9 +35,9 @@
 //! Muon `momentum`) are [`OjasError::OutOfRange`], matching the Metal path.
 
 use ojas_core::{
-    check_adagrad, check_adam, check_rmsprop, require_ns5, round_f32_to_bf16, AdagradConfig,
+    check_adagrad, check_rmsprop, check_sgd, require_ns5, round_f32_to_bf16, AdagradConfig,
     AdamConfig, AdamWConfig, AdamWScalars, MuonNs5Config, Ns5Precision, Numerics, OjasError,
-    RMSpropConfig, Tensor, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS,
+    RmspropConfig, SgdConfig, Tensor, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS,
 };
 
 use std::sync::Mutex;
@@ -1282,7 +1282,170 @@ fn scratch_overflow(op: &'static str) -> OjasError {
     }
 }
 
-/// Coupled-L2 Adam step in place, all or nothing.
+/// Transactional single-tensor SGD in place matching `torch.optim.SGD`.
+pub(crate) fn sgd_in_place(
+    op: &'static str,
+    exec: Exec<'_>,
+    param: &mut Tensor,
+    grad: &Tensor,
+    mut momentum_buf: Option<&mut Tensor>,
+    step: u64,
+    config: SgdConfig,
+) -> Result<(), OjasError> {
+    check_sgd(config, momentum_buf.is_some())?;
+    let n = param.num_elements()?;
+    let use_mom = config.momentum != 0.0;
+    let init_mom = step == 0;
+    let has_wd = config.weight_decay != 0.0;
+    let one_minus_damp = 1.0 - config.dampening;
+
+    // Pass 1: verify all inputs and computed outputs are finite without mutating.
+    {
+        let p = param.f32_slice()?;
+        let g = grad.f32_slice()?;
+        let b = momentum_buf.as_deref().map(|t| t.f32_slice()).transpose()?;
+        let mut ok = true;
+        match exec.numerics {
+            Numerics::Exact => {
+                for i in 0..n {
+                    let p0 = f64::from(p[i]);
+                    let g0 = f64::from(g[i]);
+                    let mut dp = if has_wd {
+                        g0 + config.weight_decay * p0
+                    } else {
+                        g0
+                    };
+                    let mut buf_val = 0.0f64;
+                    if use_mom {
+                        let b0 = f64::from(b.expect("checked")[i]);
+                        ok &= b0.is_finite();
+                        buf_val = if init_mom {
+                            dp
+                        } else {
+                            config.momentum * b0 + one_minus_damp * dp
+                        };
+                        dp = if config.nesterov {
+                            dp + config.momentum * buf_val
+                        } else {
+                            buf_val
+                        };
+                    }
+                    let new_p = (p0 - config.lr * dp) as f32;
+                    let buf32 = buf_val as f32;
+                    ok &= p0.is_finite()
+                        & g0.is_finite()
+                        & dp.is_finite()
+                        & buf_val.is_finite()
+                        & new_p.is_finite()
+                        & buf32.is_finite();
+                }
+            }
+            Numerics::Fast => {
+                let lr = config.lr as f32;
+                let mom = config.momentum as f32;
+                let omd = one_minus_damp as f32;
+                let wd = config.weight_decay as f32;
+                for i in 0..n {
+                    let p0 = p[i];
+                    let g0 = g[i];
+                    let mut dp = if has_wd { g0 + wd * p0 } else { g0 };
+                    let mut buf_val = 0.0f32;
+                    if use_mom {
+                        let b0 = b.expect("checked")[i];
+                        ok &= f32_finite(b0);
+                        buf_val = if init_mom { dp } else { mom * b0 + omd * dp };
+                        dp = if config.nesterov {
+                            dp + mom * buf_val
+                        } else {
+                            buf_val
+                        };
+                    }
+                    let new_p = p0 - lr * dp;
+                    ok &= f32_finite(p0)
+                        & f32_finite(g0)
+                        & f32_finite(dp)
+                        & f32_finite(buf_val)
+                        & f32_finite(new_p);
+                }
+            }
+        }
+        if !ok {
+            return Err(nonfinite(op));
+        }
+    }
+
+    // Ensure writable before mutating any tensor.
+    param.ensure_writable_f32(n)?;
+    if use_mom {
+        if let Some(buf) = momentum_buf.as_deref_mut() {
+            buf.ensure_writable_f32(n)?;
+        }
+    }
+
+    // Pass 2: apply in place.
+    let g = grad.f32_slice()?;
+    let p = param.f32_slice_mut()?;
+    let mut b = if use_mom {
+        momentum_buf.map(|t| t.f32_slice_mut()).transpose()?
+    } else {
+        None
+    };
+    match exec.numerics {
+        Numerics::Exact => {
+            for i in 0..n {
+                let p0 = f64::from(p[i]);
+                let g0 = f64::from(g[i]);
+                let mut dp = if has_wd {
+                    g0 + config.weight_decay * p0
+                } else {
+                    g0
+                };
+                if use_mom {
+                    let b_slice = b.as_deref_mut().expect("checked");
+                    let b0 = f64::from(b_slice[i]);
+                    let buf_val = if init_mom {
+                        dp
+                    } else {
+                        config.momentum * b0 + one_minus_damp * dp
+                    };
+                    b_slice[i] = buf_val as f32;
+                    dp = if config.nesterov {
+                        dp + config.momentum * buf_val
+                    } else {
+                        buf_val
+                    };
+                }
+                p[i] = (p0 - config.lr * dp) as f32;
+            }
+        }
+        Numerics::Fast => {
+            let lr = config.lr as f32;
+            let mom = config.momentum as f32;
+            let omd = one_minus_damp as f32;
+            let wd = config.weight_decay as f32;
+            for i in 0..n {
+                let p0 = p[i];
+                let g0 = g[i];
+                let mut dp = if has_wd { g0 + wd * p0 } else { g0 };
+                if use_mom {
+                    let b_slice = b.as_deref_mut().expect("checked");
+                    let b0 = b_slice[i];
+                    let buf_val = if init_mom { dp } else { mom * b0 + omd * dp };
+                    b_slice[i] = buf_val;
+                    dp = if config.nesterov {
+                        dp + mom * buf_val
+                    } else {
+                        buf_val
+                    };
+                }
+                p[i] = p0 - lr * dp;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Transactional single-tensor Adam (coupled L2 weight decay) in place matching `torch.optim.Adam`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn adam_in_place(
     op: &'static str,
@@ -1295,73 +1458,81 @@ pub(crate) fn adam_in_place(
     config: AdamConfig,
     grad_scale: f32,
 ) -> Result<(), OjasError> {
-    let (_step_after, bc1, bc2) = check_adam(config, step_before)?;
+    let s = AdamWScalars::from_adam(config, step_before)?;
     let len = param.num_elements()?;
-    param.ensure_writable_f32(len)?;
-    moment1.ensure_writable_f32(len)?;
-    moment2.ensure_writable_f32(len)?;
-
-    let bc2_sqrt = bc2.sqrt();
-    let step_size = config.lr / bc1;
-    let beta1 = config.beta1;
-    let one_minus_b1 = 1.0 - beta1;
-    let beta2 = config.beta2;
-    let one_minus_b2 = 1.0 - beta2;
-    let eps = config.eps;
-    let wd = config.weight_decay;
-    let has_wd = wd != 0.0;
+    let has_wd = config.weight_decay != 0.0;
+    let low_exact = s.lerp_low;
+    let low_fast = s.lerp_low_f32();
+    let lerp_high_exact = s.lerp_high();
+    let lerp_high_fast = s.lerp_high_f32();
+    let lerp_w_fast = s.lerp_weight_f32();
 
     let step_exact = |p: f32, g: f32, m: f32, v: f32| -> (f32, f32, f32, bool) {
-        let g0 = if grad_scale == 1.0 { g } else { g * grad_scale };
-        let pf = f64::from(p);
-        let mut gf = f64::from(g0);
-        if has_wd {
-            gf += wd * pf;
-        }
-        let nm = beta1 * f64::from(m) + one_minus_b1 * gf;
-        let nv = beta2 * f64::from(v) + one_minus_b2 * gf * gf;
-        let denom = nv.sqrt() / bc2_sqrt + eps;
-        let delta = (-step_size) * nm / denom;
-        let np = if delta == 0.0 { p } else { (pf + delta) as f32 };
-        let (m32, v32) = (nm as f32, nv as f32);
-        let ok = gf.is_finite()
-            & nm.is_finite()
-            & nv.is_finite()
+        let p0 = f64::from(p);
+        let g0 = f64::from(if grad_scale == 1.0 { g } else { g * grad_scale });
+        let m0 = f64::from(m);
+        let v0 = f64::from(v);
+        let ge = if has_wd {
+            g0 + config.weight_decay * p0
+        } else {
+            g0
+        };
+        let mi = if low_exact {
+            m0 + s.one_minus_b1 * (ge - m0)
+        } else {
+            ge - (ge - m0) * lerp_high_exact
+        };
+        let vi = s.beta2 * v0 + s.one_minus_b2 * ge * ge;
+        let denom = vi.sqrt() / s.bc2_sqrt + s.eps;
+        let delta = (-s.step_size) * mi / denom;
+        let new_p = if delta == 0.0 { p } else { (p0 + delta) as f32 };
+        let (m32, v32) = (mi as f32, vi as f32);
+        let ok = p0.is_finite()
+            & g0.is_finite()
+            & m0.is_finite()
+            & v0.is_finite()
+            & ge.is_finite()
+            & mi.is_finite()
+            & vi.is_finite()
             & denom.is_finite()
             & delta.is_finite()
-            & f32_finite(np)
+            & f32_finite(new_p)
             & f32_finite(m32)
             & f32_finite(v32);
-        (np, m32, v32, ok)
+        (new_p, m32, v32, ok)
     };
 
-    let (b1_32, omb1_32, b2_32, omb2_32, ss_32, bc2s_32, eps_32, wd_32) = (
-        beta1 as f32,
-        one_minus_b1 as f32,
-        beta2 as f32,
-        one_minus_b2 as f32,
-        step_size as f32,
-        bc2_sqrt as f32,
-        eps as f32,
-        wd as f32,
+    let (wd_32, b2_32, omb2_32, bc2s_32, eps_32, neg_step_32) = (
+        config.weight_decay as f32,
+        s.beta2 as f32,
+        s.one_minus_b2 as f32,
+        s.bc2_sqrt as f32,
+        s.eps as f32,
+        -(s.step_size as f32),
     );
     let step_fast = |p: f32, g: f32, m: f32, v: f32| -> (f32, f32, f32, bool) {
-        let mut gf = if grad_scale == 1.0 { g } else { g * grad_scale };
-        if has_wd {
-            gf += wd_32 * p;
-        }
-        let nm = b1_32 * m + omb1_32 * gf;
-        let nv = b2_32 * v + omb2_32 * gf * gf;
-        let denom = nv.sqrt() / bc2s_32 + eps_32;
-        let delta = (-ss_32) * nm / denom;
-        let np = if delta == 0.0 { p } else { p + delta };
-        let ok = f32_finite(gf)
-            & f32_finite(nm)
-            & f32_finite(nv)
+        let g0 = if grad_scale == 1.0 { g } else { g * grad_scale };
+        let ge = if has_wd { g0 + wd_32 * p } else { g0 };
+        let mi = if low_fast {
+            m + lerp_w_fast * (ge - m)
+        } else {
+            ge - (ge - m) * lerp_high_fast
+        };
+        let vi = b2_32 * v + omb2_32 * ge * ge;
+        let denom = vi.sqrt() / bc2s_32 + eps_32;
+        let delta = neg_step_32 * mi / denom;
+        let new_p = if delta == 0.0 { p } else { p + delta };
+        let ok = f32_finite(p)
+            & f32_finite(g0)
+            & f32_finite(m)
+            & f32_finite(v)
+            & f32_finite(ge)
+            & f32_finite(mi)
+            & f32_finite(vi)
             & f32_finite(denom)
             & f32_finite(delta)
-            & f32_finite(np);
-        (np, nm, nv, ok)
+            & f32_finite(new_p);
+        (new_p, mi, vi, ok)
     };
 
     let g = f32_values(op, grad)?;
@@ -1398,6 +1569,10 @@ pub(crate) fn adam_in_place(
             return Err(nonfinite(op));
         }
     }
+
+    param.ensure_writable_f32(len)?;
+    moment1.ensure_writable_f32(len)?;
+    moment2.ensure_writable_f32(len)?;
 
     let (p, m, v) = (
         param.f32_slice_mut()?,
@@ -1440,7 +1615,7 @@ pub(crate) fn adam_in_place(
     Ok(())
 }
 
-/// RMSprop step in place, all or nothing.
+/// Transactional single-tensor RMSprop in place matching `torch.optim.RMSprop`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rmsprop_in_place(
     op: &'static str,
@@ -1450,31 +1625,11 @@ pub(crate) fn rmsprop_in_place(
     square_avg: &mut Tensor,
     mut momentum_buf: Option<&mut Tensor>,
     mut grad_avg: Option<&mut Tensor>,
-    config: RMSpropConfig,
+    config: RmspropConfig,
     grad_scale: f32,
 ) -> Result<(), OjasError> {
-    check_rmsprop(config)?;
-    if config.momentum > 0.0 && momentum_buf.is_none() {
-        return Err(shape(
-            op,
-            "rmsprop momentum > 0 requires a momentum_buf tensor",
-        ));
-    }
-    if config.centered && grad_avg.is_none() {
-        return Err(shape(
-            op,
-            "rmsprop centered=true requires a grad_avg tensor",
-        ));
-    }
+    check_rmsprop(config, momentum_buf.is_some(), grad_avg.is_some())?;
     let len = param.num_elements()?;
-    param.ensure_writable_f32(len)?;
-    square_avg.ensure_writable_f32(len)?;
-    if let Some(buf) = momentum_buf.as_deref_mut() {
-        buf.ensure_writable_f32(len)?;
-    }
-    if let Some(ga) = grad_avg.as_deref_mut() {
-        ga.ensure_writable_f32(len)?;
-    }
 
     let lr = config.lr;
     let alpha = config.alpha;
@@ -1487,34 +1642,37 @@ pub(crate) fn rmsprop_in_place(
     let centered = config.centered;
 
     let step_exact = |p: f32, g: f32, sq: f32, buf: f32, ga: f32| -> (f32, f32, f32, f32, bool) {
-        let g0 = if grad_scale == 1.0 { g } else { g * grad_scale };
-        let pf = f64::from(p);
-        let mut gf = f64::from(g0);
-        if has_wd {
-            gf += wd * pf;
-        }
-        let nsq = alpha * f64::from(sq) + one_minus_alpha * gf * gf;
-        let (nga, avg) = if centered {
-            let nga = alpha * f64::from(ga) + one_minus_alpha * gf;
+        let p0 = f64::from(p);
+        let g0 = f64::from(if grad_scale == 1.0 { g } else { g * grad_scale });
+        let sq0 = f64::from(sq);
+        let gf = if has_wd { g0 + wd * p0 } else { g0 };
+        let nsq = alpha * sq0 + one_minus_alpha * gf * gf;
+        let (nga, avg, ga_ok) = if centered {
+            let ga0 = f64::from(ga);
+            let nga = alpha * ga0 + one_minus_alpha * gf;
             let var = (nsq - nga * nga).max(0.0);
-            (nga, var.sqrt() + eps)
+            (nga, var.sqrt() + eps, ga0.is_finite())
         } else {
-            (f64::from(ga), nsq.sqrt() + eps)
+            (f64::from(ga), nsq.sqrt() + eps, true)
         };
-        let (nbuf, delta) = if has_mom {
-            let nbuf = mom * f64::from(buf) + gf / avg;
-            (nbuf, -lr * nbuf)
+        let (nbuf, np, buf_ok) = if has_mom {
+            let b0 = f64::from(buf);
+            let nbuf = mom * b0 + gf / avg;
+            (nbuf, (p0 - lr * nbuf) as f32, b0.is_finite())
         } else {
-            (f64::from(buf), -lr * (gf / avg))
+            (f64::from(buf), (p0 - lr * gf / avg) as f32, true)
         };
-        let np = if delta == 0.0 { p } else { (pf + delta) as f32 };
         let (sq32, buf32, ga32) = (nsq as f32, nbuf as f32, nga as f32);
-        let ok = gf.is_finite()
+        let ok = p0.is_finite()
+            & g0.is_finite()
+            & sq0.is_finite()
+            & ga_ok
+            & buf_ok
+            & gf.is_finite()
             & nsq.is_finite()
             & nga.is_finite()
             & avg.is_finite()
             & nbuf.is_finite()
-            & delta.is_finite()
             & f32_finite(np)
             & f32_finite(sq32)
             & f32_finite(buf32)
@@ -1531,31 +1689,32 @@ pub(crate) fn rmsprop_in_place(
         mom as f32,
     );
     let step_fast = |p: f32, g: f32, sq: f32, buf: f32, ga: f32| -> (f32, f32, f32, f32, bool) {
-        let mut gf = if grad_scale == 1.0 { g } else { g * grad_scale };
-        if has_wd {
-            gf += wd32 * p;
-        }
+        let g0 = if grad_scale == 1.0 { g } else { g * grad_scale };
+        let gf = if has_wd { g0 + wd32 * p } else { g0 };
         let nsq = a32 * sq + oma32 * gf * gf;
-        let (nga, avg) = if centered {
+        let (nga, avg, ga_ok) = if centered {
             let nga = a32 * ga + oma32 * gf;
             let var = (nsq - nga * nga).max(0.0);
-            (nga, var.sqrt() + eps32)
+            (nga, var.sqrt() + eps32, f32_finite(ga))
         } else {
-            (ga, nsq.sqrt() + eps32)
+            (ga, nsq.sqrt() + eps32, true)
         };
-        let (nbuf, delta) = if has_mom {
+        let (nbuf, np, buf_ok) = if has_mom {
             let nbuf = mom32 * buf + gf / avg;
-            (nbuf, -lr32 * nbuf)
+            (nbuf, p - lr32 * nbuf, f32_finite(buf))
         } else {
-            (buf, -lr32 * (gf / avg))
+            (buf, p - lr32 * gf / avg, true)
         };
-        let np = if delta == 0.0 { p } else { p + delta };
-        let ok = f32_finite(gf)
+        let ok = f32_finite(p)
+            & f32_finite(g0)
+            & f32_finite(sq)
+            & ga_ok
+            & buf_ok
+            & f32_finite(gf)
             & f32_finite(nsq)
             & f32_finite(nga)
             & f32_finite(avg)
             & f32_finite(nbuf)
-            & f32_finite(delta)
             & f32_finite(np);
         (np, nsq, nbuf, nga, ok)
     };
@@ -1600,10 +1759,31 @@ pub(crate) fn rmsprop_in_place(
         }
     }
 
+    param.ensure_writable_f32(len)?;
+    square_avg.ensure_writable_f32(len)?;
+    if has_mom {
+        if let Some(buf) = momentum_buf.as_deref_mut() {
+            buf.ensure_writable_f32(len)?;
+        }
+    }
+    if centered {
+        if let Some(ga) = grad_avg.as_deref_mut() {
+            ga.ensure_writable_f32(len)?;
+        }
+    }
+
     let p = param.f32_slice_mut()?;
     let sq = square_avg.f32_slice_mut()?;
-    let mb = momentum_buf.map(|t| t.f32_slice_mut()).transpose()?;
-    let ga = grad_avg.map(|t| t.f32_slice_mut()).transpose()?;
+    let mb = if has_mom {
+        momentum_buf.map(|t| t.f32_slice_mut()).transpose()?
+    } else {
+        None
+    };
+    let ga = if centered {
+        grad_avg.map(|t| t.f32_slice_mut()).transpose()?
+    } else {
+        None
+    };
 
     type RmsBlock<'a> = Mutex<
         Option<(
@@ -1849,7 +2029,6 @@ pub(crate) fn grad_scaler_unscale_check_in_place(
     }
     Ok(all_ok)
 }
-
 #[cfg(test)]
 mod tests {
     // The only test here is macOS-only (it counts Accelerate calls), so the
