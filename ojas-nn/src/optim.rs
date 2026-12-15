@@ -210,7 +210,7 @@ pub trait Optimizer<B: Backend> {
     /// Used by [`MultiOptimizer`] to enforce all-or-nothing validation across
     /// all child optimizers before any child mutates state.
     fn validate_step(&self, backend: &B, grads: &[Option<Tensor>]) -> Result<(), OjasError> {
-        check_grads_finite("Optimizer::validate_step", backend, grads, None)
+        check_grads_finite(backend, grads, None)
     }
 
     /// Validate pre-extracted gradients whose global L2 norm has already been
