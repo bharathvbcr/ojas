@@ -35,7 +35,7 @@ use ojas_io::{
 };
 
 use crate::exec::Eval;
-use crate::optim::{extract_grads_and_clear, Optimizer, GRAD_ABS_LIMIT};
+use crate::optim::{extract_grads, Optimizer, GRAD_ABS_LIMIT};
 use crate::param::{ParamStore, StagingTransaction};
 
 /// Weights file inside an atomic checkpoint directory.
@@ -238,7 +238,7 @@ impl<B: Backend, O: Optimizer<B>> Trainer<B, O> {
 
     fn abort_step(&mut self) {
         for p in self.optimizer.params() {
-            let _ = p.drain_vars();
+            p.clear_bound_vars();
         }
         self.tape.clear();
         self.tape.discard_staged();
@@ -271,44 +271,39 @@ impl<B: Backend, O: Optimizer<B>> Trainer<B, O> {
         let mut loss_sum = 0.0f64;
 
         for batch in batches {
-            let loss_var = match loss_fn(&mut self.tape, batch) {
-                Ok(v) => v,
-                Err(err) => {
-                    self.abort_step();
-                    return Err(err);
+            let micro_res: Result<(f64, Vec<Option<Tensor>>), OjasError> = (|| {
+                let loss_var = loss_fn(&mut self.tape, batch)?;
+                let loss_tensor = self.tape.value(loss_var)?;
+                let loss_shape = loss_tensor.shape().to_vec();
+                let loss_host = self.tape.backend().download(loss_tensor)?;
+                let loss_vals = loss_host.to_f32_vec()?;
+                if loss_vals.len() != 1 {
+                    return Err(OjasError::Shape {
+                        op: OP,
+                        detail: format!(
+                            "expected scalar loss (1 element), got shape {loss_shape:?} ({} elements)",
+                            loss_vals.len()
+                        ),
+                    });
                 }
-            };
-            let loss_host = match self
-                .tape
-                .value(loss_var)
-                .and_then(|v| self.tape.backend().download(v))
-            {
-                Ok(h) => h,
-                Err(err) => {
-                    self.abort_step();
-                    return Err(err);
-                }
-            };
-            let loss_val = match loss_host.item_f32() {
-                Ok(v) if v.is_finite() => v,
-                _ => {
-                    self.abort_step();
+                if !loss_vals[0].is_finite() {
                     return Err(OjasError::NonFinite { op: OP });
                 }
-            };
-            loss_sum += f64::from(loss_val);
-            if let Err(err) = self.tape.backward_seeded(loss_var, seed) {
-                self.abort_step();
-                return Err(err);
-            }
-            let micro_grads = match extract_grads_and_clear(&mut self.tape, self.optimizer.params())
-            {
-                Ok(g) => g,
-                Err(err) => {
+                self.tape.backward_seeded(loss_var, seed)?;
+                let micro_grads = extract_grads(&mut self.tape, self.optimizer.params())?;
+                Ok((f64::from(loss_vals[0]), micro_grads))
+            })();
+            let (loss_val, micro_grads) = match micro_res {
+                Ok(v) => {
+                    self.tape.clear();
+                    v
+                }
+                Err(e) => {
                     self.abort_step();
-                    return Err(err);
+                    return Err(e);
                 }
             };
+            loss_sum += loss_val;
             for (slot, g_opt) in accum_grads.iter_mut().zip(micro_grads) {
                 if let Some(g) = g_opt {
                     match slot.as_mut() {
