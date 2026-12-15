@@ -170,7 +170,7 @@ fn batched_kv_parity_on_wgpu_backend() {
 #[test]
 fn batched_kv_parity_on_metal_backend() {
     check_batched_parity("metal", || {
-        ojas_metal::MetalBackend::open(Budget::new(1 << 27)).unwrap()
+        ojas_metal::MetalBackend::new(Budget::new(1 << 27)).unwrap()
     });
 }
 
