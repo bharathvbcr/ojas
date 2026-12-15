@@ -99,7 +99,3 @@ mod device {
         Ok(None)
     }
 }
-#[cfg(all(target_os = "macos", feature = "metal"))]
-mod pool_ledger;
-#[cfg(all(target_os = "macos", feature = "metal"))]
-pub use pool_ledger::BudgetLedger;

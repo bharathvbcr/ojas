@@ -370,10 +370,10 @@ fn adv2_a1_read_failing_after_observation_defers_exactly_once() {
     let id = CAST.fault_id();
     assert_eq!(
         a.ctx.take_faults(),
-        (1u128 << (id - 1), id),
+        (FaultMask::bit(id), id),
         "deferred once"
     );
-    assert_eq!(a.ctx.take_faults(), (0, 0));
+    assert_eq!(a.ctx.take_faults(), (FaultMask::ZERO, 0));
 }
 
 // ---- attack 4: adamw_step ----
@@ -387,7 +387,7 @@ fn adv2_a4_refusal_consumes_exactly_the_entry_and_records_nothing() {
     let before = bits_of(&gpu, &o.p);
     let id = CAST.fault_id();
 
-    gpu.ctx.defer_faults(1u128 << (id - 1), id);
+    gpu.ctx.defer_faults(FaultMask::bit(id), id);
     let (s0, live0, rb0) = (
         gpu.ctx.stats(),
         budget.live_bytes().unwrap(),
@@ -410,7 +410,7 @@ fn adv2_a4_refusal_consumes_exactly_the_entry_and_records_nothing() {
     );
     assert_eq!(
         gpu.ctx.take_faults(),
-        (0, 0),
+        (FaultMask::ZERO, 0),
         "the refusal consumed the entry"
     );
 
@@ -436,11 +436,11 @@ fn adv2_a4_one_refusal_consumes_a_merged_entry_and_not_a_later_one() {
     let gpu = WgpuBackend::open(budget.clone()).expect("wgpu adapter");
     gpu.sync().unwrap();
     let mut o = opt(&gpu, &budget);
-    gpu.ctx.defer_faults(1 << 2, 3);
-    gpu.ctx.defer_faults(1 << 5, 6);
+    gpu.ctx.defer_faults(FaultMask::bit(3), 3);
+    gpu.ctx.defer_faults(FaultMask::bit(6), 6);
     assert!(is_nonfinite(&step(&gpu, &mut o)));
     assert!(step(&gpu, &mut o).is_ok(), "second step must proceed");
-    gpu.ctx.defer_faults(1 << 7, 8);
+    gpu.ctx.defer_faults(FaultMask::bit(8), 8);
     assert!(
         is_nonfinite(&step(&gpu, &mut o)),
         "a later entry refuses again"
@@ -456,10 +456,10 @@ fn adv2_a4_sticky_error_leaves_the_deferred_entry() {
     let gpu = WgpuBackend::open(budget.clone()).expect("wgpu adapter");
     gpu.sync().unwrap();
     let mut o = opt(&gpu, &budget);
-    gpu.ctx.defer_faults(1 << 2, 3);
+    gpu.ctx.defer_faults(FaultMask::bit(3), 3);
     gpu.ctx.push_uncaptured("sticky");
     assert!(matches!(step(&gpu, &mut o), Err(OjasError::Backend { .. })));
-    assert_eq!(gpu.ctx.take_faults(), (1 << 2, 3));
+    assert_eq!(gpu.ctx.take_faults(), (FaultMask::bit(3), 3));
 }
 
 // ---- attack 5: torn / garbage words through fault_error ----
@@ -468,21 +468,21 @@ fn adv2_a4_sticky_error_leaves_the_deferred_entry() {
 fn adv2_a5_fault_error_survives_garbage_pairs() {
     let budget = Budget::new(1 << 22);
     let gpu = WgpuBackend::open(budget.clone()).expect("wgpu adapter");
-    let pairs: &[(u128, u32)] = &[
-        (0, 1),
+    let pairs: &[(FaultMask, u32)] = &[
+        (FaultMask::ZERO, 1),
         // The last name in the op table, then the first id past it.
-        (0, OP_NAMES.len() as u32),
-        (0, OP_NAMES.len() as u32 + 1),
-        (0, 128),
-        (0, 129),
-        (0, u32::MAX),
-        (1, 0),
-        (u128::MAX, 0),
-        (1 << 127, 0),
-        (u128::MAX, 1),
-        (u128::MAX, 129),
-        (u128::MAX, u32::MAX),
-        (1 << 2, 9),
+        (FaultMask::ZERO, OP_NAMES.len() as u32),
+        (FaultMask::ZERO, OP_NAMES.len() as u32 + 1),
+        (FaultMask::ZERO, FAULT_OPS),
+        (FaultMask::ZERO, FAULT_OPS + 1),
+        (FaultMask::ZERO, u32::MAX),
+        (FaultMask::bit(1), 0),
+        (FaultMask::ALL, 0),
+        (FaultMask::bit(FAULT_OPS), 0),
+        (FaultMask::ALL, 1),
+        (FaultMask::ALL, FAULT_OPS + 1),
+        (FaultMask::ALL, u32::MAX),
+        (FaultMask::bit(3), 9),
     ];
     for &(bits, first) in pairs {
         let r = gpu.fault_error((bits, first));
@@ -499,8 +499,8 @@ fn adv2_a5_fault_error_survives_garbage_pairs() {
         );
     }
     // pending first wins over own first, including a garbage pending first.
-    gpu.ctx.defer_faults(0, 65);
-    let r = gpu.fault_error((1 << 3, 4));
+    gpu.ctx.defer_faults(FaultMask::ZERO, 65);
+    let r = gpu.fault_error((FaultMask::bit(4), 4));
     eprintln!("ADV2 A5 pending (0,65) + own (bit3,4): {r:?}");
     assert!(r.is_err());
     assert!(gpu.sync().is_ok());

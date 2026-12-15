@@ -2,7 +2,7 @@
 
 `ojas` is the curated umbrella facade crate for the **ojas** deep learning framework.
 
-Import `ojas::prelude::*` to bring backend traits, tensors, budgets, CPU execution, autograd, model training, data loading, IO, and disambiguated config/schedule aliases (`NanolabTrainConfig`, `LappiTrainConfig`, `NanolabLrSchedule`, `LappiLrSchedule`) into scope in one line.
+Import `ojas::prelude::*` to bring backend traits, tensors, budgets, CPU execution, device probing, autograd, unified model training (`Trainer`, `TrainConfig`, `LrSchedule`, `GptStepProvider`, `StepProvider`), inference, data loading, and IO into scope in one line. Composable neural-network layers, stateful optimizers, and generic training helpers are re-exported under `ojas::nn`.
 
 Heavy GPU backends are opt-in via Cargo features (`wgpu`, `metal`, `hip`) so lightweight callers do not pull in GPU dependencies by default.
 

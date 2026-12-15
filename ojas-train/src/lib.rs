@@ -25,6 +25,7 @@
 #![deny(missing_docs)]
 
 pub mod adamw;
+pub mod dp;
 pub mod lm;
 pub mod mock;
 pub mod pyjson;
@@ -38,9 +39,15 @@ pub use ojas_io::sha256;
 
 /// Curated user-facing training loop, schedule, recipe, and step-provider types for `ojas-train`.
 pub mod prelude {
+    pub use crate::dp::{
+        DataParallelCoordinator, DpConfig, DpError, DpStepOutput, GradientReducer, HostAllReduce,
+    };
     pub use crate::recipe::{optim_group, EntryHyper, OptimGroup, OptimizerRecipe};
     pub use crate::run_control::{Clock, MonotonicClock, WallClockCap};
-    pub use crate::schedule::{scaled_lr, Decay, LrSchedule, ScheduleError};
+    pub use crate::schedule::{
+        scaled_lr, Decay, LrSchedule, PlateauMode, ReduceOnPlateau, ReduceOnPlateauConfig,
+        ScheduleError, ThresholdMode,
+    };
     pub use crate::sha256;
     pub use crate::step::{
         AdamWHyper, BankMode, ParamSpec, SequenceJob, StepError, StepProvider, StorageDtype,

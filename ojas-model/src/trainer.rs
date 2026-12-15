@@ -186,6 +186,8 @@ impl GptProviderConfig {
             Decay::Constant => ("constant", 0.0),
             Decay::Linear => ("linear", 0.0),
             Decay::Step { .. } => ("step", 0.0),
+            Decay::Exponential { .. } => ("exponential", 0.0),
+            Decay::OneCycle { .. } => ("one_cycle", 0.0),
         };
         let on_nonfinite = match train.on_nonfinite {
             NonFinitePolicy::Abort => "abort",
@@ -496,6 +498,14 @@ impl<B: Backend> GptStepProvider<B> {
     /// Use this constructor when driving the model through
     /// [`ojas_train::trainer::Trainer::new`] + [`Trainer::train`] (for example
     /// with [`ojas_train::lm::NextToken`]).
+    ///
+    /// Before uploading weights, [`GptStepProvider::new`] probes required backend
+    /// operations (`clip_grad_norm`, `rms_qk_norm_forward`,
+    /// `rope_half_split_forward`, `per_head_sigmoid_gate_forward`, and
+    /// `value_residual_blend_forward` when `spec.n_layer > 1`) so an
+    /// incomplete backend fails at construction with
+    /// [`OjasError::Unsupported`] instead of wasting forward and backward
+    /// compute mid-step.
     pub fn new(
         backend: B,
         spec: ModelSpec,
@@ -587,6 +597,35 @@ impl<B: Backend> GptStepProvider<B> {
         };
         BatchSampler::resume(bin, sampler.clone(), cursor).map_err(data_error)?;
         Ok(sampler)
+    }
+
+    /// Lightweight capability probe run at construction / resume so backends
+    /// missing required trainer ops fail with [`OjasError::Unsupported`]
+    /// before allocating weights or wasting a forward/backward pass.
+    ///
+    /// Deliberately avoids invoking `embedding_forward`, `adamw_step`, or
+    /// `muon_ns5_step` so call-recording probes see only real step invocations.
+    pub(crate) fn preflight_backend(backend: &B, spec: &ModelSpec) -> Result<(), OjasError> {
+        let budget = backend.budget();
+        let mut g = [backend.upload(&Tensor::from_f32(&[1.0], &[1], budget)?)?];
+        let _ = backend.clip_grad_norm(&mut g, 2.0)?;
+        drop(g);
+
+        let x = backend.upload(&Tensor::from_f32(&[1.0, 1.0], &[1, 1, 1, 2], budget)?)?;
+        let w = backend.upload(&Tensor::from_f32(&[1.0, 1.0], &[2], budget)?)?;
+        let _ = backend.rms_qk_norm_forward(&x, &x, &w, &w, spec.eps())?;
+        let cos = backend.upload(&Tensor::from_f32(&[1.0, 1.0], &[1, 2], budget)?)?;
+        let sin = backend.upload(&Tensor::from_f32(&[0.0, 0.0], &[1, 2], budget)?)?;
+        let _ = backend.rope_half_split_forward(&x, &cos, &sin)?;
+        let h = backend.upload(&Tensor::from_f32(&[1.0, 1.0], &[1, 1, 2], budget)?)?;
+        let gw = backend.upload(&Tensor::from_f32(&[1.0, 1.0], &[1, 2], budget)?)?;
+        let gb = backend.upload(&Tensor::from_f32(&[0.0], &[1], budget)?)?;
+        let _ = backend.per_head_sigmoid_gate_forward(&h, &gw, &gb, &x)?;
+        if spec.n_layer > 1 {
+            let lambda = backend.upload(&Tensor::from_f32(&[0.5], &[], budget)?)?;
+            let _ = backend.value_residual_blend_forward(&x, &x, &lambda)?;
+        }
+        Ok(())
     }
 
     /// The one constructor: `slots` follow [`param_table`] and are owned by
@@ -1810,6 +1849,7 @@ fn upload_initial_slots<B: Backend>(
     backend
         .budget()
         .check_room(state_bytes(table, spec, seq_len)?)?;
+    GptStepProvider::preflight_backend(backend, spec)?;
     let mut slots = Vec::with_capacity(table.len());
     for (info, host) in table.iter().zip(params) {
         let value = fresh(backend, host)?;

@@ -21,7 +21,7 @@ use std::fmt;
 use std::time::Instant;
 
 use ojas_io::json::JsonValue as Value;
-use ojas_io::sha256::{sha256, Sha256};
+use ojas_io::sha256::{sha256, Sha256, Sha256State};
 
 use super::pyjson::{dumps, float_hex, obj, PyJsonError, CANONICAL_ASCII};
 
@@ -351,6 +351,15 @@ impl Default for ConsumedPrefix {
     }
 }
 
+/// One length-prefixed part fed into [`ConsumedPrefix::fold_parts`].
+#[derive(Clone, Copy)]
+pub enum FoldPart<'a> {
+    /// Raw bytes.
+    Bytes(&'a [u8]),
+    /// `u32` values hashed as little-endian bytes without heap allocation.
+    U32Le(&'a [u32]),
+}
+
 impl ConsumedPrefix {
     /// An empty prefix, seeded with the domain string.
     pub fn new() -> Self {
@@ -386,6 +395,36 @@ impl ConsumedPrefix {
         self.n += 1;
     }
 
+    /// Like [`Self::fold`], but streams [`FoldPart::U32Le`] through a fixed stack buffer
+    /// with zero heap allocations, producing the exact same SHA-256 digest as [`Self::fold`]
+    /// over materialized byte slices.
+    pub fn fold_parts(&mut self, parts: &[FoldPart<'_>]) {
+        let mut head = [0u8; 5];
+        head[1..5].copy_from_slice(&(parts.len() as u32).to_be_bytes());
+        self.hasher.update(&head);
+        let mut buf = [0u8; 256];
+        for part in parts {
+            match part {
+                FoldPart::Bytes(p) => {
+                    self.hasher.update(&(p.len() as u64).to_be_bytes());
+                    self.hasher.update(p);
+                }
+                FoldPart::U32Le(vals) => {
+                    let byte_len = (vals.len() as u64) * 4;
+                    self.hasher.update(&byte_len.to_be_bytes());
+                    for chunk in vals.chunks(64) {
+                        let n = chunk.len() * 4;
+                        for (i, &v) in chunk.iter().enumerate() {
+                            buf[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                        }
+                        self.hasher.update(&buf[..n]);
+                    }
+                }
+            }
+        }
+        self.n += 1;
+    }
+
     /// Fold an 8-byte big-endian `index` followed by little-endian `u32` slices without
     /// heap-allocating temporary byte vectors. Produces the exact same digest as calling
     /// [`ConsumedPrefix::fold`] with `[&index.to_be_bytes(), &le_bytes(s0), ...]`.
@@ -408,6 +447,18 @@ impl ConsumedPrefix {
             }
         }
         self.n += 1;
+    }
+
+    /// Snapshot the intermediate SHA-256 state and fold count for O(1) checkpoint resume.
+    pub fn snapshot(&self) -> (Sha256State, u64) {
+        (self.hasher.snapshot(), self.n)
+    }
+
+    /// Restore a [`ConsumedPrefix`] directly from a checkpoint snapshot.
+    pub fn from_snapshot(state: Sha256State, n: u64) -> Result<Self, RunControlError> {
+        let hasher = Sha256::from_snapshot(state)
+            .map_err(|e| RunControlError::Invalid(format!("invalid sha256 snapshot: {e}")))?;
+        Ok(Self { hasher, n })
     }
 
     /// Batches folded.
