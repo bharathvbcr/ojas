@@ -480,9 +480,9 @@ const GATED_DW_TERM: Kernel = k(Hybrid, "gated_dw_term", &[R(2), R(3), R(4), R(5
 const ROPE_PARTIAL: Kernel = k(Hybrid, "rope_partial", &[R(2), R(3), R(4), W(6)]);
 const GDN_PREP: Kernel = k(Gdn, "gdn_prep", &[R(2), R(3), R(4), R(5), R(6), W(7), W(8)]);
 const GDN_INIT: Kernel = k(Gdn, "gdn_init_state", &[R(2), W(7)]);
-const GDN_FWD_STEP: Kernel = k(Gdn, "gdn_fwd_step", &[R(2), W(7), W(8), W(9)]);
-const GDN_BWD_STATES: Kernel = k(Gdn, "gdn_bwd_states", &[R(2), R(3), W(7)]);
-const GDN_BWD_CHUNK: Kernel = k(Gdn, "gdn_bwd_chunk", &[R(2), R(3), R(4), W(7), W(8)]);
+const GDN_FWD_STEP: Kernel = k(Gdn, "gdn_fwd_step", &[R(2), R(3), W(7), W(8), W(9)]);
+const GDN_BWD_STATES: Kernel = k(Gdn, "gdn_bwd_states", &[R(2), R(3), R(4), W(7)]);
+const GDN_BWD_CHUNK: Kernel = k(Gdn, "gdn_bwd_chunk", &[R(2), R(3), R(4), R(5), W(7), W(8)]);
 const GDN_L2_BWD: Kernel = k(Gdn, "gdn_l2_bwd", &[R(2), R(3), R(4), W(7), W(8)]);
 const GDN_UNPACK: Kernel = k(Gdn, "gdn_unpack", &[R(2), W(7), W(8), W(9)]);
 const GDN_WY_PREP: Kernel = k(Gdn, "gdn_wy_prep", &[R(2), W(7), W(8), W(9)]);
@@ -510,7 +510,7 @@ const GDN_WY_BWD_GTERMS_B: Kernel = k(
     &[R(2), R(3), R(4), R(5), R(6), W(7)],
 );
 const GDN_WY_BWD_DQ: Kernel = k(Gdn, "gdn_wy_bwd_dq", &[R(2), R(3), R(4), R(5), R(6), W(7)]);
-const GDN_WY_BWD_DK1: Kernel = k(Gdn, "gdn_wy_bwd_dk1", &[R(2), R(3), R(4), W(7)]);
+const GDN_WY_BWD_DK1: Kernel = k(Gdn, "gdn_wy_bwd_dk1", &[R(2), R(3), R(4), R(5), W(7)]);
 const GDN_WY_BWD_DK2: Kernel = k(
     Gdn,
     "gdn_wy_bwd_dk2",
@@ -1995,8 +1995,9 @@ impl WgpuBackend {
                             u(op, t1)?,
                             u(op, d.checkpoints)?,
                             scale.to_bits(),
+                            0,
                         ],
-                        &[&tok, &finb, &outb, &ckptb],
+                        &[&tok, &tok, &finb, &outb, &ckptb],
                         lane_grid,
                     )?;
                 }
@@ -2017,10 +2018,12 @@ impl WgpuBackend {
                     u(op, ck_stride)?,
                 );
                 let sb = scale.to_bits();
+                let lanes_u = u(op, bh * d.value_dim)?;
                 for c in 0..d.checkpoints {
                     let t0 = c * GDN_CHECKPOINT_TOKENS;
-                    let len = d.seq.min(t0 + GDN_CHECKPOINT_TOKENS) - t0;
-                    let (t0_u, len_u, c_u) = (u(op, t0)?, u(op, len)?, u(op, c)?);
+                    let t1 = d.seq.min(t0 + GDN_CHECKPOINT_TOKENS);
+                    let len = t1 - t0;
+                    let (t0_u, t1_u, len_u, c_u) = (u(op, t0)?, u(op, t1)?, u(op, len)?, u(op, c)?);
                     job.dispatch(
                         &GDN_WY_PREP,
                         &[bh_u, dk_u, dv_u, h_u, t_u, t0_u, len_u, sb],
@@ -2050,6 +2053,13 @@ impl WgpuBackend {
                         &[bh_u, dk_u, dv_u, h_u, t_u, t0_u, len_u, cks_u],
                         &[&tok, &gc_bt, &dbuf, &finb],
                         bh_grid,
+                    )?;
+                    // Predicated sequential fallback for heads with any g > 0 in this chunk.
+                    job.dispatch(
+                        &GDN_FWD_STEP,
+                        &[lanes_u, dk_u, dv_u, h_u, t_u, t0_u, t1_u, nc_u, sb, 1],
+                        &[&tok, &gc_bt, &finb, &outb, &ckptb],
+                        lane_grid,
                     )?;
                 }
             }
@@ -2093,14 +2103,21 @@ impl WgpuBackend {
         let ck_stride = d.seq.min(GDN_CHECKPOINT_TOKENS);
         self.fits(op, tok_elems)?;
         self.fits(op, product(op, &[rows, 4])?)?;
-        let ws_elems = product(op, &[bh, ck_stride, d.key_dim, d.value_dim])?;
+        let ws_per_bh = product(op, &[ck_stride, d.key_dim, d.value_dim])?;
+        let ws_elems = product(op, &[bh, ws_per_bh])?;
+        let max_ws_bytes = self.ctx.limits().max_storage_buffer_binding_size;
+        let ws_per_bh_bytes = (ws_per_bh as u64)
+            .checked_mul(4)
+            .ok_or_else(|| overflow(op, "byte length overflows"))?;
+        let ws_heads = bh.min((max_ws_bytes / ws_per_bh_bytes).max(1) as usize);
+        let ws_chunk_elems = product(op, &[ws_heads, ws_per_bh])?;
         let wy_mat = product(op, &[bh, 4096])?;
         let wy_gb = product(op, &[bh, 256])?;
         let wy_dv = product(op, &[bh, ck_stride, d.value_dim])?;
         match kernel {
             GdnWgpuKernel::Sequential => self.fits(op, ws_elems)?,
             GdnWgpuKernel::Chunked => {
-                for elems in [wy_mat, wy_gb, wy_dv] {
+                for elems in [wy_mat, wy_gb, wy_dv, ws_chunk_elems] {
                     self.fits(op, elems)?;
                 }
             }
@@ -2178,8 +2195,10 @@ impl WgpuBackend {
                         u(op, d.checkpoints)?,
                         u(op, c)?,
                         u(op, ck_stride)?,
+                        0,
+                        0,
                     ];
-                    job.dispatch(&GDN_BWD_STATES, &words, &[&tok, &cb, &ws], lane_grid)?;
+                    job.dispatch(&GDN_BWD_STATES, &words, &[&tok, &cb, &tok, &ws], lane_grid)?;
                     job.dispatch(
                         &GDN_BWD_CHUNK,
                         &[
@@ -2192,13 +2211,16 @@ impl WgpuBackend {
                             u(op, t1)?,
                             scale.to_bits(),
                             u(op, ck_stride)?,
+                            0,
+                            0,
                         ],
-                        &[&tok, &dob, &ws, ds, &dtok],
+                        &[&tok, &dob, &ws, &tok, ds, &dtok],
                         bh_grid,
                     )?;
                 }
             }
             GdnWgpuKernel::Chunked => {
+                let ws = job.scratch((ws_chunk_elems as u64) * 4)?;
                 let gc_bt = job.scratch((wy_gb as u64) * 4)?;
                 let gterms = job.scratch((wy_gb as u64) * 4)?;
                 let aq = job.scratch((wy_mat as u64) * 4)?;
@@ -2291,7 +2313,7 @@ impl WgpuBackend {
                     job.dispatch(
                         &GDN_WY_BWD_DK1,
                         &[bh_u, dk_u, dv_u, h_u, t_u, t0_u, len_u, sb],
-                        &[&tok, &dscore, &das_sym, &dtok],
+                        &[&tok, &dscore, &das_sym, &gc_bt, &dtok],
                         bh_grid,
                     )?;
                     job.dispatch(
@@ -2312,6 +2334,53 @@ impl WgpuBackend {
                         &[&tok, &gc_bt, &dob, &drbuf, ds],
                         bh_grid,
                     )?;
+                    // Predicated sequential fallback for heads with any g > 0 in this chunk.
+                    let t1_u = u(op, t0 + len)?;
+                    let mut bh_off = 0usize;
+                    while bh_off < bh {
+                        let batch = (bh - bh_off).min(ws_heads);
+                        let b_lanes = self.lanes(product(op, &[batch, d.value_dim])?)?;
+                        let b_groups = self.groups(batch)?;
+                        let bh_off_u = u(op, bh_off)?;
+                        job.dispatch(
+                            &GDN_BWD_STATES,
+                            &[
+                                u(op, batch * d.value_dim)?,
+                                dk_u,
+                                dv_u,
+                                h_u,
+                                t_u,
+                                t0_u,
+                                t1_u,
+                                nc_u,
+                                c_u,
+                                cks_u,
+                                1,
+                                bh_off_u,
+                            ],
+                            &[&tok, &cb, &gc_bt, &ws],
+                            b_lanes,
+                        )?;
+                        job.dispatch(
+                            &GDN_BWD_CHUNK,
+                            &[
+                                u(op, batch)?,
+                                dk_u,
+                                dv_u,
+                                h_u,
+                                t_u,
+                                t0_u,
+                                t1_u,
+                                sb,
+                                cks_u,
+                                1,
+                                bh_off_u,
+                            ],
+                            &[&tok, &dob, &ws, &gc_bt, ds, &dtok],
+                            b_groups,
+                        )?;
+                        bh_off += batch;
+                    }
                 }
             }
         }
