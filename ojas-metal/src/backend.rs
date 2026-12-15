@@ -101,10 +101,11 @@ use ojas_core::{
     accumulate_grad_dims, adamw_step_batch_dims, adamw_step_dims, argmax_rows_dims,
     attention_forward_dims, attention_forward_saving_dims, attention_scale,
     broadcast_add_forward_dims, broadcast_mul_forward_dims, cached_attention_dims,
-    causal_conv1d_silu_backward_dims, causal_conv1d_silu_forward_dims, causal_sdpa_backward_dims,
-    causal_sdpa_forward_dims, causal_sdpa_grad_shape, channel_layer_norm_forward_dims,
-    check_grads_finite_dims, chunked_gdn_backward_dims, chunked_gdn_forward_dims,
-    clip_grad_norm_dims, clip_scale, concat_dims, conv2d_forward_dims,
+    causal_conv1d_silu_backward_dims, causal_conv1d_silu_forward_dims,
+    causal_conv1d_silu_packed_backward_dims, causal_conv1d_silu_packed_forward_dims,
+    causal_sdpa_backward_dims, causal_sdpa_forward_dims, causal_sdpa_grad_shape,
+    channel_layer_norm_forward_dims, check_grads_finite_dims, chunked_gdn_backward_dims,
+    chunked_gdn_forward_dims, clip_grad_norm_dims, clip_scale, concat_dims, conv2d_forward_dims,
     conv_transpose2d_forward_dims, cross_entropy_mean_backward_dims,
     cross_entropy_mean_forward_dims, div_backward_dims, div_forward_dims, dropout_backward_dims,
     dropout_forward_dims, embedding_backward_dims, embedding_forward_dims, exp_backward_dims,
@@ -134,7 +135,7 @@ use ojas_core::{
     DeviceBuffer, GateDims, GatedRmsGrad, GdnDecayGrad, GdnDims, GdnForward, GdnGrad, GdnInputs,
     InterleavedRopeDims, LinearCe, MuonNs5Config, Ns5Precision, Numerics, OjasError, OptimizerKind,
     PartialRopeDims, PerHeadGateGrad, Reservation, RmsDims, RopeDims, RopeLayout, SdpaDims, Tensor,
-    ValueResidualGrad, MAX_PERMUTE_RANK, METAL_MAX_GENERAL_HEAD_DIM,
+    ValueResidualGrad, GDN_CHECKPOINT_TOKENS, MAX_PERMUTE_RANK,
 };
 
 use crate::layout::{CONV1D_BWD_ROWS, CONV1D_WIDTHS, GATED_RMS_BWD_MAX_DIM, GATED_RMS_BWD_ROWS};
@@ -221,6 +222,52 @@ impl DeviceBuffer for MetalBuffer {
     }
 }
 
+/// Immutable per-handle numerical execution policy for [`MetalBackend`].
+///
+/// Each handle carries its own `ExecutionPolicy`; clones and sibling handles
+/// sharing a device link cannot mutate one another's rounding or kernel route.
+/// Under [`Numerics::Exact`], `bf16_accum` is always `false` and
+/// `conv2d_tensorops` is always [`Conv2dTensorOps::Off`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExecutionPolicy {
+    numerics: Numerics,
+    bf16_accum: bool,
+    conv2d_tensorops: Conv2dTensorOps,
+}
+
+impl ExecutionPolicy {
+    fn new(numerics: Numerics, bf16_accum: bool, conv2d_tensorops: Conv2dTensorOps) -> Self {
+        if numerics == Numerics::Exact {
+            Self {
+                numerics,
+                bf16_accum: false,
+                conv2d_tensorops: Conv2dTensorOps::Off,
+            }
+        } else {
+            Self {
+                numerics,
+                bf16_accum,
+                conv2d_tensorops,
+            }
+        }
+    }
+
+    /// Arithmetic contract for this handle.
+    pub fn numerics(&self) -> Numerics {
+        self.numerics
+    }
+
+    /// Whether this handle runs with step-by-step bf16 accumulation.
+    pub fn bf16_accumulation(&self) -> bool {
+        self.bf16_accum
+    }
+
+    /// Which convolutions take tessl's matrix-unit op on this handle.
+    pub fn conv2d_tensorops(&self) -> Conv2dTensorOps {
+        self.conv2d_tensorops
+    }
+}
+
 /// Device-resident Metal backend. Clones share one device thread; any
 /// number of threads may issue ops on one backend, and the device runs them
 /// one at a time.
@@ -228,16 +275,14 @@ impl DeviceBuffer for MetalBuffer {
 pub struct MetalBackend {
     link: Arc<Link>,
     budget: Budget,
-    numerics: Numerics,
-    bf16_accum_override: Option<bool>,
+    policy: ExecutionPolicy,
 }
 
 impl fmt::Debug for MetalBackend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MetalBackend")
             .field("device", &self.link.device_name())
-            .field("numerics", &self.numerics)
-            .field("bf16_accum", &self.bf16_accumulation())
+            .field("policy", &self.policy)
             .finish()
     }
 }
@@ -326,6 +371,8 @@ pub const METAL_SUPPORTED_OPS: &[&str] = &[
     "chunked_gdn_backward",
     "causal_conv1d_silu_forward",
     "causal_conv1d_silu_backward",
+    "causal_conv1d_silu_packed_forward",
+    "causal_conv1d_silu_packed_backward",
     "gated_rms_norm_forward",
     "gated_rms_norm_backward",
     "rope_partial_forward",
@@ -424,9 +471,13 @@ pub const METAL_SUPPORTED_OPS: &[&str] = &[
     "linear_cross_entropy_mean",
     "cached_attention_forward",
     "kv_cache_write",
+    "paged_kv_cache_write",
+    "paged_attention_forward",
     "dequant_affine_bf16",
+    "dequant_fp8_bf16",
     "linear_q_forward",
     "linear_q_backward_input",
+    "linear_quant_forward",
     "argmax_rows",
     "topk_rows",
     "cast_bf16",
@@ -487,7 +538,7 @@ impl MetalBackend {
         let waits = Arc::new(Waits::default());
         let (tx, device) = crate::device::spawn(Arc::clone(&waits), budget.clone())?;
         let conv_tops = Conv2dTensorOps::from_env()?;
-        let link = Arc::new(Link::new(tx, device, waits, budget.cap_bytes(), conv_tops));
+        let link = Arc::new(Link::new(tx, device, waits, budget.cap_bytes()));
 
         // Wire automatic cache trim hook: when host or backend reservations hit
         // capacity, evict idle pool freelist buffers to reclaim headroom.
@@ -501,8 +552,7 @@ impl MetalBackend {
         Ok(Self {
             link,
             budget,
-            numerics: Numerics::Fast,
-            bf16_accum_override: None,
+            policy: ExecutionPolicy::new(Numerics::Fast, false, conv_tops),
         })
     }
 
@@ -545,51 +595,57 @@ impl MetalBackend {
     /// The choice stays on this handle: clones share the device thread, and a
     /// Fast handle is not changed by an Exact one.
     pub fn with_numerics(mut self, numerics: Numerics) -> Self {
-        self.numerics = numerics;
+        self.policy = ExecutionPolicy::new(
+            numerics,
+            self.policy.bf16_accum,
+            self.policy.conv2d_tensorops,
+        );
         self
     }
 
-    /// Return a cloned handle configured to run matmul, linear, convolution,
-    /// attention forward, per-head gate and gradient/bias reductions with true
-    /// bf16 accumulation (`enabled == true`) or f32 accumulation
-    /// (`enabled == false`), without mutating sibling handles or the shared
-    /// device link. Under [`Numerics::Exact`], [`Self::bf16_accumulation`]
-    /// always returns `false`. Attention backward is not among them: it refuses
-    /// under this mode with `OjasError::Unsupported`.
-    pub fn with_bf16_accumulation(&self, enabled: bool) -> Self {
-        let mut handle = self.clone();
-        handle.bf16_accum_override = Some(enabled);
-        handle
+    /// Return this handle's immutable execution policy.
+    pub fn execution_policy(&self) -> ExecutionPolicy {
+        self.policy
     }
 
-    /// Enable or disable true bf16 accumulation on this backend's device link.
-    pub fn set_bf16_accumulation(&self, enabled: bool) {
-        self.link.set_bf16_accumulation(enabled);
-    }
-
-    /// Whether this backend runs with true bf16 accumulation.
+    /// Return a handle sharing this device thread configured to run matmul,
+    /// linear, convolution, attention forward, per-head gate and gradient/bias
+    /// reductions with true bf16 accumulation (`enabled == true`) or f32
+    /// accumulation (`enabled == false`). Attention backward is not among them:
+    /// it refuses under this mode with `OjasError::Unsupported`.
     ///
-    /// Always `false` under [`Numerics::Exact`]; otherwise uses this handle's
-    /// [`Self::with_bf16_accumulation`] override if set, falling back to the
-    /// shared device link setting.
+    /// Under [`Numerics::Exact`], `bf16_accum` is enforced to `false`.
+    /// Sibling handles sharing the same device link are never affected.
+    pub fn with_bf16_accumulation(&self, enabled: bool) -> Self {
+        let mut next = self.clone();
+        next.policy =
+            ExecutionPolicy::new(self.policy.numerics, enabled, self.policy.conv2d_tensorops);
+        next
+    }
+
+    /// Whether this handle runs with true bf16 accumulation.
     pub fn bf16_accumulation(&self) -> bool {
-        if self.numerics == Numerics::Exact {
-            return false;
-        }
-        self.bf16_accum_override
-            .unwrap_or_else(|| self.link.bf16_accumulation())
+        self.policy.bf16_accum
     }
 
-    /// Send the convolutions tessl's matrix-unit op covers to it, in the
-    /// precision given ([`Conv2dTensorOps`]), or keep every convolution on
-    /// the im2col route (`Off`). It applies to every handle on the device.
-    pub fn set_conv2d_tensorops(&self, mode: Conv2dTensorOps) {
-        self.link.set_conv2d_tensorops(mode);
+    /// Return a handle sharing this device thread that sends the convolutions
+    /// tessl's matrix-unit op covers to it, in the precision given
+    /// ([`Conv2dTensorOps`]), or keeps every convolution on the im2col route
+    /// (`Off`).
+    ///
+    /// Under [`Numerics::Exact`], `conv2d_tensorops` is enforced to
+    /// [`Conv2dTensorOps::Off`]. Sibling handles sharing the same device link
+    /// are never affected.
+    pub fn with_conv2d_tensorops(&self, mode: Conv2dTensorOps) -> Self {
+        let mut next = self.clone();
+        next.policy = ExecutionPolicy::new(self.policy.numerics, self.policy.bf16_accum, mode);
+        next
     }
 
-    /// Which convolutions take tessl's matrix-unit op ([`Self::set_conv2d_tensorops`]).
+    /// Which convolutions take tessl's matrix-unit op on this handle
+    /// ([`Self::with_conv2d_tensorops`]).
     pub fn conv2d_tensorops(&self) -> Conv2dTensorOps {
-        self.link.conv2d_tensorops()
+        self.policy.conv2d_tensorops
     }
 
     /// Under [`Numerics::Exact`], `MetalBackend` only executes fixed-order
@@ -604,7 +660,7 @@ impl MetalBackend {
     /// `Exact` bit-for-bit only on normal values.
     #[inline]
     fn refuse_non_exact(&self, op: &'static str) -> Res<()> {
-        if self.numerics == Numerics::Exact {
+        if self.policy.numerics == Numerics::Exact {
             return Err(OjasError::Unsupported {
                 op,
                 detail: format!(
@@ -623,19 +679,13 @@ impl MetalBackend {
     /// kernels' P, dS and `rowsum(dO . O)` delta are bf16 there, so the
     /// score-gradient rows do not sum to zero. It refuses under the mode, under
     /// the caller's op name, before any widening or budget charge.
-    ///
-    /// The flag is shared and another thread may flip it at any time, so this
-    /// reads it once. `Ok` means that read was off: the caller then runs every
-    /// command of its backward with an explicit `bf16_accum = false`
-    /// ([`Self::outputs_with`]) and never re-reads the shared flag, so a
-    /// toggle after the guard cannot turn a checked call into bf16 kernels.
     fn refuse_bf16_attention_backward(&self, op: &'static str) -> Res<()> {
         if self.bf16_accumulation() {
             return Err(OjasError::Unsupported {
                 op,
                 detail: "attention backward under bf16 accumulation is refused: P, dS and the \
                          rowsum(dO . O) delta are bf16 there, so the score-gradient rows do \
-                         not sum to zero; run the backward with set_bf16_accumulation(false) \
+                         not sum to zero; run the backward with with_bf16_accumulation(false) \
                          on a forward that was also run in f32"
                     .to_string(),
             });
@@ -648,7 +698,7 @@ impl MetalBackend {
     }
 
     fn lane_of(&self, a: &Tensor, b: &Tensor) -> Lane {
-        if self.numerics == Numerics::Exact {
+        if self.policy.numerics == Numerics::Exact {
             return Lane::FixedOrder;
         }
         if self.bf16_accumulation() {
@@ -1084,25 +1134,16 @@ impl MetalBackend {
         if !self.bf16_accumulation()
             && routes_to_encoder_attn_within(&dims, self.link.has_tensorops(), f64::INFINITY)
         {
-            if let Some(output) =
-                self.encoder_attn_forward(OP, &dims, [&q, &k, &v], (opts.key_lens, opts.scale))?
-            {
-                return Ok(output);
-            }
+            return self.encoder_attn_forward(OP, &dims, [&q, &k, &v], (opts.key_lens, opts.scale));
         }
         let bias = opts.bias.map(|b| self.widened(b)).transpose()?;
-        let no_room = if self.numerics == Numerics::Exact {
-            NoRoom::Refuse
-        } else {
-            NoRoom::Scalar
-        };
         self.attn_forward(
             OP,
             &dims,
             [&q, &k, &v],
             bias.as_ref(),
             (opts.key_lens, opts.scale),
-            no_room,
+            NoRoom::Refuse,
         )
         .map(|(output, _)| output)
     }
@@ -1295,8 +1336,7 @@ impl MetalBackend {
         Self {
             link: Arc::clone(&self.link),
             budget,
-            numerics: self.numerics,
-            bf16_accum_override: self.bf16_accum_override,
+            policy: self.policy,
         }
     }
 
@@ -1679,23 +1719,18 @@ impl MetalBackend {
     /// in `dims` is tessl's inclusive `window`; `scale` is
     /// [`attention_scale`]'s.
     ///
-    /// `None` when the budget has room for the output but not for that
-    /// scratch: the caller runs the general kernel, which needs only the
-    /// output and the log-sum-exp. Only the inference form reaches here (the
-    /// saving form never routes), so this fallback changes inference bits only.
-    /// Nothing stays charged then (a bf16 operand's widening cast may already
-    /// have been enqueued, its copy freed on return): a refused reservation takes
-    /// no room, the output's reservation is released as it drops, and the
-    /// routed command has not been enqueued. A head dim past
-    /// [`METAL_MAX_GENERAL_HEAD_DIM`] has no general kernel to fall to, so the
-    /// refusal for room is returned as it is.
+    /// When the budget cannot hold the routed scratch, this returns
+    /// [`OjasError::CapacityExceeded`] directly rather than falling back to
+    /// another kernel, so output bits never depend on transient budget
+    /// headroom. Nothing stays charged on refusal: the output reservation is
+    /// released as it drops and the command is never enqueued.
     fn encoder_attn_forward(
         &self,
         op: &'static str,
         dims: &AttentionDims,
         [q, k, v]: [&Tensor; 3],
         (key_lens, scale): (Option<&Tensor>, Option<f32>),
-    ) -> Res<Option<Tensor>> {
+    ) -> Res<Tensor> {
         let (qa, ka, va) = (self.f32(op, q)?, self.f32(op, k)?, self.f32(op, v)?);
         let lens = key_lens.map(|l| self.arg(op, l, DType::U32)).transpose()?;
         let extra = attn_extra(op, dims, scale)?;
@@ -1734,19 +1769,9 @@ impl MetalBackend {
             geom,
         };
         let output = self.reserve(op, n)?;
-        let _scratch = match self.reserve(op, scratch) {
-            Ok(held) => held,
-            Err(OjasError::CapacityExceeded { .. })
-                if self.numerics != Numerics::Exact
-                    && dims.head_dim <= METAL_MAX_GENERAL_HEAD_DIM as usize =>
-            {
-                return Ok(None)
-            }
-            Err(e) => return Err(e),
-        };
+        let _scratch = self.reserve(op, scratch)?;
         let mut out = self.call_wrap(op, &[q.shape()], vec![output], cmd)?;
         out.pop()
-            .map(Some)
             .ok_or_else(|| metal_err(format!("{op}: no output")))
     }
 
@@ -1869,11 +1894,8 @@ impl MetalBackend {
             });
         let run = |g: AttnGeom, scratch: usize| self.outputs(op, &shapes, scratch, command(g));
         let outputs = match tiled {
-            Some((tiled_geom, words)) => match run(tiled_geom, words) {
-                Err(OjasError::CapacityExceeded { .. }) if no_room == NoRoom::Scalar => {
-                    run(geom, 0)
-                }
-                other => other,
+            Some((tiled_geom, words)) => match no_room {
+                NoRoom::Refuse => run(tiled_geom, words),
             },
             None => run(geom, 0),
         };
@@ -2609,13 +2631,9 @@ const XATTN_MAX_SPLITS: u32 = 64;
 /// outputs but not for the partials.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NoRoom {
-    /// Run the scalar `ojas_attn_gen_fwd`, which needs nothing beyond the
-    /// outputs. Its sums add in another order, so the result's bits depend on
-    /// the budget: only the inference form, which nothing replays, takes it.
-    Scalar,
-    /// Return the reservation's own `CapacityExceeded`. The saving form (the
-    /// output and `lse` a checkpointed backward recomputes and assumes) takes
-    /// it, so its bits never depend on the budget.
+    /// Return the reservation's own `CapacityExceeded`. Both `attention_forward`
+    /// and `attention_forward_saving` refuse rather than switching kernels, so
+    /// output bits never depend on transient `Budget` headroom.
     Refuse,
 }
 
@@ -2896,11 +2914,11 @@ impl BackendCore for MetalBackend {
     }
 
     fn numerics(&self) -> Numerics {
-        self.numerics
+        self.policy.numerics
     }
 
     fn capabilities(&self) -> BackendCapabilities {
-        Self::capabilities_for(self.numerics, self.conv2d_tensorops())
+        Self::capabilities_for(self.policy.numerics, self.policy.conv2d_tensorops)
     }
 
     /// Wait for every op recorded on this backend (by any clone, on any
@@ -4596,27 +4614,34 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("attention_forward")?;
         const OP: &str = "attention_forward";
         let dims = attention_forward_dims(q, k, v, &opts)?;
+        if let Some(cu) = opts.cu_seqlens {
+            let seg_opts = AttentionOpts {
+                cu_seqlens: None,
+                ..opts
+            };
+            let mut outs = Vec::with_capacity(cu.len() - 1);
+            for w in cu.windows(2) {
+                let (s0, len) = (w[0] as usize, (w[1] - w[0]) as usize);
+                let qs = self.slice(q, 2, s0, len)?;
+                let ks = self.slice(k, 2, s0, len)?;
+                let vs = self.slice(v, 2, s0, len)?;
+                outs.push(self.attention_forward(&qs, &ks, &vs, seg_opts)?);
+            }
+            let refs: Vec<&Tensor> = outs.iter().collect();
+            return self.concat(&refs, 2);
+        }
         let (q, k, v) = (self.widened(q)?, self.widened(k)?, self.widened(v)?);
         if !self.bf16_accumulation() && routes_to_encoder_attn(&dims, self.link.has_tensorops()) {
-            if let Some(output) =
-                self.encoder_attn_forward(OP, &dims, [&q, &k, &v], (opts.key_lens, opts.scale))?
-            {
-                return Ok(output);
-            }
+            return self.encoder_attn_forward(OP, &dims, [&q, &k, &v], (opts.key_lens, opts.scale));
         }
         let bias = opts.bias.map(|b| self.widened(b)).transpose()?;
-        let no_room = if self.numerics == Numerics::Exact {
-            NoRoom::Refuse
-        } else {
-            NoRoom::Scalar
-        };
         self.attn_forward(
             OP,
             &dims,
             [&q, &k, &v],
             bias.as_ref(),
             (opts.key_lens, opts.scale),
-            no_room,
+            NoRoom::Refuse,
         )
         .map(|(output, _)| output)
     }
@@ -4648,6 +4673,26 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("attention_forward_saving")?;
         const OP: &str = "attention_forward_saving";
         let dims = attention_forward_saving_dims(q, k, v, &opts)?;
+        if let Some(cu) = opts.cu_seqlens {
+            let seg_opts = AttentionOpts {
+                cu_seqlens: None,
+                ..opts
+            };
+            let mut outs = Vec::with_capacity(cu.len() - 1);
+            let mut lses = Vec::with_capacity(cu.len() - 1);
+            for w in cu.windows(2) {
+                let (s0, len) = (w[0] as usize, (w[1] - w[0]) as usize);
+                let qs = self.slice(q, 2, s0, len)?;
+                let ks = self.slice(k, 2, s0, len)?;
+                let vs = self.slice(v, 2, s0, len)?;
+                let (o, l) = self.attention_forward_saving(&qs, &ks, &vs, seg_opts)?;
+                outs.push(o);
+                lses.push(l);
+            }
+            let o_refs: Vec<&Tensor> = outs.iter().collect();
+            let l_refs: Vec<&Tensor> = lses.iter().collect();
+            return Ok((self.concat(&o_refs, 2)?, self.concat(&l_refs, 2)?));
+        }
         let (q, k, v) = (self.widened(q)?, self.widened(k)?, self.widened(v)?);
         let bias = opts.bias.map(|b| self.widened(b)).transpose()?;
         self.attn_forward(
@@ -4681,6 +4726,48 @@ impl BackendModule for MetalBackend {
         bias_grad: bool,
     ) -> Result<ojas_core::AttentionGrad, OjasError> {
         self.refuse_non_exact("attention_backward")?;
+        if let Some(cu) = opts.cu_seqlens {
+            ojas_core::attention_backward_dims(
+                q,
+                k,
+                v,
+                output,
+                lse,
+                grad_output,
+                &opts,
+                bias_grad,
+            )?;
+            let seg_opts = AttentionOpts {
+                cu_seqlens: None,
+                ..opts
+            };
+            let mut gqs = Vec::with_capacity(cu.len() - 1);
+            let mut gks = Vec::with_capacity(cu.len() - 1);
+            let mut gvs = Vec::with_capacity(cu.len() - 1);
+            for w in cu.windows(2) {
+                let (s0, len) = (w[0] as usize, (w[1] - w[0]) as usize);
+                let qs = self.slice(q, 2, s0, len)?;
+                let ks = self.slice(k, 2, s0, len)?;
+                let vs = self.slice(v, 2, s0, len)?;
+                let os = self.slice(output, 2, s0, len)?;
+                let ls = self.slice(lse, 2, s0, len)?;
+                let gs = self.slice(grad_output, 2, s0, len)?;
+                let g =
+                    self.attention_backward(&qs, &ks, &vs, &os, &ls, &gs, seg_opts, bias_grad)?;
+                gqs.push(g.q);
+                gks.push(g.k);
+                gvs.push(g.v);
+            }
+            let q_refs: Vec<&Tensor> = gqs.iter().collect();
+            let k_refs: Vec<&Tensor> = gks.iter().collect();
+            let v_refs: Vec<&Tensor> = gvs.iter().collect();
+            return Ok(ojas_core::AttentionGrad {
+                q: self.concat(&q_refs, 2)?,
+                k: self.concat(&k_refs, 2)?,
+                v: self.concat(&v_refs, 2)?,
+                bias: None,
+            });
+        }
         self.attn_backward(q, k, v, output, lse, grad_output, opts, bias_grad)
     }
 
@@ -4740,6 +4827,44 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("chunked_gdn_forward")?;
         const OP: &str = "chunked_gdn_forward";
         let dims = chunked_gdn_forward_dims(inputs)?;
+        if let Some(cu) = inputs.cu_seqlens {
+            let num_segs = cu.len() - 1;
+            let mut outputs = Vec::with_capacity(num_segs);
+            let mut finals = Vec::with_capacity(num_segs);
+            let mut ckpts = Vec::with_capacity(num_segs);
+            for (seg, w) in cu.windows(2).enumerate() {
+                let (s0, len) = (w[0] as usize, (w[1] - w[0]) as usize);
+                let qs = self.slice(inputs.q, 1, s0, len)?;
+                let ks = self.slice(inputs.k, 1, s0, len)?;
+                let vs = self.slice(inputs.v, 1, s0, len)?;
+                let gs = self.slice(inputs.g, 1, s0, len)?;
+                let bs = self.slice(inputs.beta, 1, s0, len)?;
+                let init = inputs
+                    .initial_state
+                    .map(|st| self.slice(st, 0, seg, 1))
+                    .transpose()?;
+                let r = self.chunked_gdn_forward(GdnInputs {
+                    q: &qs,
+                    k: &ks,
+                    v: &vs,
+                    g: &gs,
+                    beta: &bs,
+                    initial_state: init.as_ref(),
+                    cu_seqlens: None,
+                })?;
+                outputs.push(r.output);
+                finals.push(r.final_state);
+                ckpts.push(r.checkpoints);
+            }
+            let o_refs: Vec<&Tensor> = outputs.iter().collect();
+            let f_refs: Vec<&Tensor> = finals.iter().collect();
+            let c_refs: Vec<&Tensor> = ckpts.iter().collect();
+            return Ok(GdnForward {
+                output: self.concat(&o_refs, 1)?,
+                final_state: self.concat(&f_refs, 0)?,
+                checkpoints: self.concat(&c_refs, 2)?,
+            });
+        }
         let x = self.gdn_args(OP, inputs, &dims)?;
         let shapes: [&[usize]; 3] = [
             inputs.v.shape(),
@@ -4771,6 +4896,80 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("chunked_gdn_backward")?;
         const OP: &str = "chunked_gdn_backward";
         let dims = chunked_gdn_backward_dims(inputs, checkpoints, grad_output, grad_final_state)?;
+        if let Some(cu) = inputs.cu_seqlens {
+            let num_segs = cu.len() - 1;
+            let mut gqs = Vec::with_capacity(num_segs);
+            let mut gks = Vec::with_capacity(num_segs);
+            let mut gvs = Vec::with_capacity(num_segs);
+            let mut ggs = Vec::with_capacity(num_segs);
+            let mut gbs = Vec::with_capacity(num_segs);
+            let mut gs0s = Vec::with_capacity(if inputs.initial_state.is_some() {
+                num_segs
+            } else {
+                0
+            });
+            let mut ck_off = 0usize;
+            for (seg, w) in cu.windows(2).enumerate() {
+                let (s0, len) = (w[0] as usize, (w[1] - w[0]) as usize);
+                let seg_nc = len.div_ceil(GDN_CHECKPOINT_TOKENS);
+                let qs = self.slice(inputs.q, 1, s0, len)?;
+                let ks = self.slice(inputs.k, 1, s0, len)?;
+                let vs = self.slice(inputs.v, 1, s0, len)?;
+                let gs = self.slice(inputs.g, 1, s0, len)?;
+                let bs = self.slice(inputs.beta, 1, s0, len)?;
+                let init = inputs
+                    .initial_state
+                    .map(|st| self.slice(st, 0, seg, 1))
+                    .transpose()?;
+                let ck = self.slice(checkpoints, 2, ck_off, seg_nc)?;
+                ck_off += seg_nc;
+                let dos = self.slice(grad_output, 1, s0, len)?;
+                let dfin = grad_final_state
+                    .map(|df| self.slice(df, 0, seg, 1))
+                    .transpose()?;
+                let g = self.chunked_gdn_backward(
+                    GdnInputs {
+                        q: &qs,
+                        k: &ks,
+                        v: &vs,
+                        g: &gs,
+                        beta: &bs,
+                        initial_state: init.as_ref(),
+                        cu_seqlens: None,
+                    },
+                    &ck,
+                    &dos,
+                    dfin.as_ref(),
+                )?;
+                gqs.push(g.q);
+                gks.push(g.k);
+                gvs.push(g.v);
+                ggs.push(g.g);
+                gbs.push(g.beta);
+                if let Some(ds0) = g.initial_state {
+                    gs0s.push(ds0);
+                }
+            }
+            let q_refs: Vec<&Tensor> = gqs.iter().collect();
+            let k_refs: Vec<&Tensor> = gks.iter().collect();
+            let v_refs: Vec<&Tensor> = gvs.iter().collect();
+            let g_refs: Vec<&Tensor> = ggs.iter().collect();
+            let b_refs: Vec<&Tensor> = gbs.iter().collect();
+            let initial_state = if gs0s.is_empty() {
+                None
+            } else {
+                let s_refs: Vec<&Tensor> = gs0s.iter().collect();
+                Some(self.concat(&s_refs, 0)?)
+            };
+            return Ok(GdnGrad {
+                q: self.concat(&q_refs, 1)?,
+                k: self.concat(&k_refs, 1)?,
+                v: self.concat(&v_refs, 1)?,
+                g: self.concat(&g_refs, 1)?,
+                beta: self.concat(&b_refs, 1)?,
+                initial_state,
+            });
+        }
         let x = self.gdn_args(OP, inputs, &dims)?;
         let ckpt = self.f32(OP, checkpoints)?;
         let d_o = self.f32(OP, grad_output)?;
@@ -4826,6 +5025,50 @@ impl BackendModule for MetalBackend {
         let geom = conv1d_geom(OP, &dims)?;
         let copies = copied_elems(OP, ReadAs::Whole, &[x, w])?;
         self.one(OP, input.shape(), copies, Cmd::Conv1d { x, w, geom })
+    }
+
+    fn causal_conv1d_silu_packed_forward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        cu_seqlens: &[u32],
+    ) -> Result<Tensor, OjasError> {
+        causal_conv1d_silu_packed_forward_dims(input, weight, cu_seqlens)?;
+        let mut outs = Vec::with_capacity(cu_seqlens.len() - 1);
+        for w in cu_seqlens.windows(2) {
+            let (s0, len) = (w[0] as usize, (w[1] - w[0]) as usize);
+            let xs = self.slice(input, 1, s0, len)?;
+            outs.push(self.causal_conv1d_silu_forward(&xs, weight)?);
+        }
+        let refs: Vec<&Tensor> = outs.iter().collect();
+        self.concat(&refs, 1)
+    }
+
+    fn causal_conv1d_silu_packed_backward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        cu_seqlens: &[u32],
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        causal_conv1d_silu_packed_backward_dims(input, weight, cu_seqlens, grad_output)?;
+        let mut gxs = Vec::with_capacity(cu_seqlens.len() - 1);
+        let mut gw_acc: Option<Tensor> = None;
+        for w in cu_seqlens.windows(2) {
+            let (s0, len) = (w[0] as usize, (w[1] - w[0]) as usize);
+            let xs = self.slice(input, 1, s0, len)?;
+            let gys = self.slice(grad_output, 1, s0, len)?;
+            let (gx, gw) = self.causal_conv1d_silu_backward(&xs, weight, &gys)?;
+            gxs.push(gx);
+            gw_acc = Some(match gw_acc {
+                None => gw,
+                Some(acc) => self.residual_add_forward(&acc, &gw)?,
+            });
+        }
+        let refs: Vec<&Tensor> = gxs.iter().collect();
+        let gx = self.concat(&refs, 1)?;
+        let gw = gw_acc.ok_or_else(|| metal_err("causal_conv1d_silu_packed_backward: empty"))?;
+        Ok((gx, gw))
     }
 
     fn causal_conv1d_silu_backward(
@@ -5724,6 +5967,18 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("cached_attention_forward")?;
         const OP: &str = "cached_attention_forward";
         let dims = cached_attention_dims(q, k_cache, v_cache, kv_len, window)?;
+        if k_cache.dtype() != DType::F32 {
+            // Typed BF16/FP8 KV cache fallback via host conversion while keeping Metal F32 on device.
+            let _ = self.arg(OP, q, DType::F32)?;
+            let _ = self.arg(OP, k_cache, k_cache.dtype())?;
+            let _ = self.arg(OP, v_cache, v_cache.dtype())?;
+            let qh = self.download(q)?;
+            let kh = self.download(k_cache)?;
+            let vh = self.download(v_cache)?;
+            let out_h =
+                metal_host_cached_attention(OP, &self.budget, &qh, &kh, &vh, kv_len, window)?;
+            return self.upload(&out_h);
+        }
         let d = u32_dim(OP, dims.head_dim)?;
         refuse_unsupported_metal_general_head_dim(BackendId::Metal, d)?;
         let (qa, ka, va) = (
@@ -5771,6 +6026,16 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("kv_cache_write")?;
         const OP: &str = "kv_cache_write";
         let dims = kv_cache_write_dims(cache, src, at)?;
+        if cache.dtype() != DType::F32 {
+            let _ = self.arg(OP, cache, cache.dtype())?;
+            let _ = self.arg(OP, src, DType::F32)?;
+            self.unique(OP, cache)?;
+            let mut ch = self.download(cache)?;
+            let sh = self.download(src)?;
+            metal_host_kv_write(OP, &mut ch, &sh, at)?;
+            *cache = self.upload(&ch)?;
+            return Ok(());
+        }
         let (c, s) = (self.f32(OP, cache)?, self.f32(OP, src)?);
         self.unique(OP, cache)?;
         match self.link.call(Cmd::KvWrite {
@@ -5809,6 +6074,17 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("dequant_affine_bf16")?;
         const OP: &str = "dequant_affine_bf16";
         let dims = ojas_core::dequant_affine_bf16_dims(packed, scales, biases, spec)?;
+        if spec.group_size() != ojas_core::AFFINE_GROUP_SIZE {
+            let _ = self.arg(OP, packed, DType::U32)?;
+            let _ = self.arg(OP, scales, DType::Bf16)?;
+            let _ = self.arg(OP, biases, DType::Bf16)?;
+            let ph = self.download(packed)?;
+            let sh = self.download(scales)?;
+            let bh = self.download(biases)?;
+            let q = ojas_core::AffineQuantized::from_parts(spec, dims.rows, dims.cols, ph, sh, bh)?;
+            let out_h = ojas_core::dequantize_affine_bf16(&q, &self.budget)?;
+            return self.upload(&out_h);
+        }
         let operands = [
             ("packed", self.arg(OP, packed, DType::U32)?),
             ("scales", self.arg(OP, scales, DType::Bf16)?),
@@ -5892,6 +6168,79 @@ impl BackendModule for MetalBackend {
         }
     }
 
+    fn dequant_fp8_bf16(
+        &self,
+        data: &Tensor,
+        scales: &Tensor,
+        spec: ojas_core::Fp8Spec,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "dequant_fp8_bf16";
+        let _dims = ojas_core::dequant_fp8_bf16_dims(data, scales, spec)?;
+        let _ = self.arg(OP, data, DType::Fp8E4M3)?;
+        let _ = self.arg(OP, scales, DType::Bf16)?;
+        let dh = self.download(data)?;
+        let sh = self.download(scales)?;
+        let out_h = ojas_core::dequantize_fp8_bf16_tensors(&dh, &sh, spec, &self.budget)?;
+        self.upload(&out_h)
+    }
+
+    fn paged_kv_cache_write(
+        &self,
+        pool: &mut Tensor,
+        src: &Tensor,
+        slot_mapping: &Tensor,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "paged_kv_cache_write";
+        let _dims = ojas_core::paged_kv_cache_write_dims(pool, src, slot_mapping)?;
+        let _ = self.arg(OP, pool, pool.dtype())?;
+        let _ = self.arg(OP, src, DType::F32)?;
+        let _ = self.arg(OP, slot_mapping, DType::U32)?;
+        self.unique(OP, pool)?;
+        let mut ph = self.download(pool)?;
+        let sh = self.download(src)?;
+        let smh = self.download(slot_mapping)?;
+        metal_host_paged_kv_write(OP, &mut ph, &sh, &smh)?;
+        *pool = self.upload(&ph)?;
+        Ok(())
+    }
+
+    fn paged_attention_forward(
+        &self,
+        q: &Tensor,
+        k_pool: &Tensor,
+        v_pool: &Tensor,
+        block_tables: &Tensor,
+        context_lens: &Tensor,
+        query_offsets: &Tensor,
+        window: Option<usize>,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "paged_attention_forward";
+        let _dims = ojas_core::paged_attention_dims(
+            q,
+            k_pool,
+            v_pool,
+            block_tables,
+            context_lens,
+            query_offsets,
+            window,
+        )?;
+        let _ = self.arg(OP, q, DType::F32)?;
+        let _ = self.arg(OP, k_pool, k_pool.dtype())?;
+        let _ = self.arg(OP, v_pool, v_pool.dtype())?;
+        let _ = self.arg(OP, block_tables, DType::U32)?;
+        let _ = self.arg(OP, context_lens, DType::U32)?;
+        let _ = self.arg(OP, query_offsets, DType::U32)?;
+        let qh = self.download(q)?;
+        let kh = self.download(k_pool)?;
+        let vh = self.download(v_pool)?;
+        let bth = self.download(block_tables)?;
+        let clh = self.download(context_lens)?;
+        let qoh = self.download(query_offsets)?;
+        let out_h =
+            metal_host_paged_attention(OP, &self.budget, &qh, &kh, &vh, &bth, &clh, &qoh, window)?;
+        self.upload(&out_h)
+    }
+
     fn linear_q_forward(
         &self,
         input: &Tensor,
@@ -5925,7 +6274,7 @@ impl BackendModule for MetalBackend {
         let kin = u32_dim(OP, dims.linear.in_features)?;
         let nout = u32_dim(OP, dims.linear.out_features)?;
         u32_dim(OP, product(OP, &dims.linear.out_shape)?)?;
-        let exact = self.numerics == Numerics::Exact;
+        let exact = self.policy.numerics == Numerics::Exact;
         self.one(
             OP,
             &dims.linear.out_shape,
@@ -5987,7 +6336,7 @@ impl BackendModule for MetalBackend {
         let kin = u32_dim(OP, dims.linear.in_features)?;
         let nout = u32_dim(OP, dims.linear.out_features)?;
         u32_dim(OP, product(OP, input.shape())?)?;
-        let exact = self.numerics == Numerics::Exact;
+        let exact = self.policy.numerics == Numerics::Exact;
         self.one(
             OP,
             input.shape(),
@@ -6434,6 +6783,312 @@ fn ce(
     )
 }
 
+fn metal_read_kv(op: &'static str, t: &Tensor, idx: usize) -> Result<f32, OjasError> {
+    let v = match t.dtype() {
+        DType::F32 => t.f32_slice()?[idx],
+        DType::Bf16 => ojas_core::bf16_to_f32(t.bf16_slice()?[idx]),
+        DType::Fp8E4M3 => ojas_core::fp8_e4m3_to_f32(t.fp8_slice()?[idx]),
+        other => {
+            return Err(OjasError::Dtype {
+                op,
+                expected: DType::F32,
+                got: other,
+            });
+        }
+    };
+    if !v.is_finite() {
+        return Err(OjasError::NonFinite { op });
+    }
+    Ok(v)
+}
+
+fn metal_host_kv_write(
+    op: &'static str,
+    cache: &mut Tensor,
+    src: &Tensor,
+    at: usize,
+) -> Result<(), OjasError> {
+    let dims = kv_cache_write_dims(cache, src, at)?;
+    let sv = src.f32_slice()?;
+    if sv.iter().any(|x| !x.is_finite()) {
+        return Err(OjasError::NonFinite { op });
+    }
+    let row = dims.kv_heads * dims.head_dim;
+    match cache.dtype() {
+        DType::Bf16 => {
+            let cv = cache.bf16_slice_mut()?;
+            for b in 0..dims.batch {
+                for t in 0..dims.new {
+                    let slot = (at + t) % dims.capacity;
+                    let s_off = (b * dims.new + t) * row;
+                    let d_off = (b * dims.capacity + slot) * row;
+                    for i in 0..row {
+                        cv[d_off + i] = ojas_core::f32_to_bf16(sv[s_off + i]);
+                    }
+                }
+            }
+        }
+        DType::Fp8E4M3 => {
+            let cv = cache.fp8_slice_mut()?;
+            for b in 0..dims.batch {
+                for t in 0..dims.new {
+                    let slot = (at + t) % dims.capacity;
+                    let s_off = (b * dims.new + t) * row;
+                    let d_off = (b * dims.capacity + slot) * row;
+                    for i in 0..row {
+                        cv[d_off + i] = ojas_core::f32_to_fp8_e4m3(sv[s_off + i]);
+                    }
+                }
+            }
+        }
+        other => {
+            return Err(OjasError::Dtype {
+                op,
+                expected: DType::F32,
+                got: other,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn metal_host_cached_attention(
+    op: &'static str,
+    budget: &Budget,
+    q: &Tensor,
+    k_cache: &Tensor,
+    v_cache: &Tensor,
+    kv_len: usize,
+    window: Option<usize>,
+) -> Result<Tensor, OjasError> {
+    let dims = cached_attention_dims(q, k_cache, v_cache, kv_len, window)?;
+    let scale = ojas_core::sdpa_scale(dims.head_dim as u32)?;
+    let qv = q.f32_slice()?;
+    let mut out = vec![0.0f32; qv.len()];
+    let rep = dims.heads / dims.kv_heads;
+    let row_kv = dims.kv_heads * dims.head_dim;
+    for b in 0..dims.batch {
+        for i in 0..dims.new {
+            let vis = dims.visible(kv_len, i);
+            for h in 0..dims.heads {
+                let kvh = h / rep;
+                let q_base = ((b * dims.new + i) * dims.heads + h) * dims.head_dim;
+                let mut scores = Vec::with_capacity(vis.len());
+                let mut max_s = f32::NEG_INFINITY;
+                for pos in vis.clone() {
+                    let k_base =
+                        (b * dims.capacity + pos % dims.capacity) * row_kv + kvh * dims.head_dim;
+                    let mut dot = 0.0f32;
+                    for d in 0..dims.head_dim {
+                        dot += qv[q_base + d] * metal_read_kv(op, k_cache, k_base + d)?;
+                    }
+                    let sc = dot * scale;
+                    if !sc.is_finite() {
+                        return Err(OjasError::NonFinite { op });
+                    }
+                    max_s = max_s.max(sc);
+                    scores.push(sc);
+                }
+                let mut denom = 0.0f32;
+                for s in &mut scores {
+                    *s = (*s - max_s).exp();
+                    denom += *s;
+                }
+                for (idx_pos, pos) in vis.clone().enumerate() {
+                    let w = scores[idx_pos] / denom;
+                    let v_base =
+                        (b * dims.capacity + pos % dims.capacity) * row_kv + kvh * dims.head_dim;
+                    for d in 0..dims.head_dim {
+                        out[q_base + d] += w * metal_read_kv(op, v_cache, v_base + d)?;
+                    }
+                }
+                if out[q_base..q_base + dims.head_dim]
+                    .iter()
+                    .any(|x| !x.is_finite())
+                {
+                    return Err(OjasError::NonFinite { op });
+                }
+            }
+        }
+    }
+    Tensor::from_f32(&out, q.shape(), budget)
+}
+
+fn metal_host_paged_kv_write(
+    op: &'static str,
+    pool: &mut Tensor,
+    src: &Tensor,
+    slot_mapping: &Tensor,
+) -> Result<(), OjasError> {
+    let dims = ojas_core::paged_kv_cache_write_dims(pool, src, slot_mapping)?;
+    let sv = src.f32_slice()?;
+    if sv.iter().any(|x| !x.is_finite()) {
+        return Err(OjasError::NonFinite { op });
+    }
+    let slots = slot_mapping.u32_slice()?;
+    let total_slots = dims.num_blocks * dims.block_size;
+    for (t, &slot) in slots.iter().enumerate() {
+        if (slot as usize) >= total_slots {
+            return Err(OjasError::OutOfRange {
+                op,
+                detail: format!("slot_mapping[{t}] = {slot} >= {total_slots}"),
+            });
+        }
+    }
+    let row = dims.kv_heads * dims.head_dim;
+    match pool.dtype() {
+        DType::F32 => {
+            let pv = pool.f32_slice_mut()?;
+            for (t, &slot) in slots.iter().enumerate() {
+                let s_off = t * row;
+                let d_off = (slot as usize) * row;
+                pv[d_off..d_off + row].copy_from_slice(&sv[s_off..s_off + row]);
+            }
+        }
+        DType::Bf16 => {
+            let pv = pool.bf16_slice_mut()?;
+            for (t, &slot) in slots.iter().enumerate() {
+                let s_off = t * row;
+                let d_off = (slot as usize) * row;
+                for i in 0..row {
+                    pv[d_off + i] = ojas_core::f32_to_bf16(sv[s_off + i]);
+                }
+            }
+        }
+        DType::Fp8E4M3 => {
+            let pv = pool.fp8_slice_mut()?;
+            for (t, &slot) in slots.iter().enumerate() {
+                let s_off = t * row;
+                let d_off = (slot as usize) * row;
+                for i in 0..row {
+                    pv[d_off + i] = ojas_core::f32_to_fp8_e4m3(sv[s_off + i]);
+                }
+            }
+        }
+        other => {
+            return Err(OjasError::Dtype {
+                op,
+                expected: DType::F32,
+                got: other,
+            });
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn metal_host_paged_attention(
+    op: &'static str,
+    budget: &Budget,
+    q: &Tensor,
+    k_pool: &Tensor,
+    v_pool: &Tensor,
+    block_tables: &Tensor,
+    context_lens: &Tensor,
+    query_offsets: &Tensor,
+    window: Option<usize>,
+) -> Result<Tensor, OjasError> {
+    let dims = ojas_core::paged_attention_dims(
+        q,
+        k_pool,
+        v_pool,
+        block_tables,
+        context_lens,
+        query_offsets,
+        window,
+    )?;
+    let scale = ojas_core::sdpa_scale(dims.head_dim as u32)?;
+    let qv = q.f32_slice()?;
+    let bt = block_tables.u32_slice()?;
+    let cl = context_lens.u32_slice()?;
+    let qo = query_offsets.u32_slice()?;
+    if qo[0] != 0 || qo[dims.num_seqs] as usize != dims.total_q {
+        return Err(OjasError::OutOfRange {
+            op,
+            detail: format!(
+                "query_offsets must start at 0 and end at total_q {}",
+                dims.total_q
+            ),
+        });
+    }
+    let mut out = vec![0.0f32; qv.len()];
+    let rep = dims.heads / dims.kv_heads;
+    let row_kv = dims.kv_heads * dims.head_dim;
+    for s in 0..dims.num_seqs {
+        let q_start = qo[s] as usize;
+        let q_end = qo[s + 1] as usize;
+        let tq = q_end
+            .checked_sub(q_start)
+            .ok_or_else(|| OjasError::OutOfRange {
+                op,
+                detail: format!("query_offsets not monotonic at seq {s}"),
+            })?;
+        let ctx_len = cl[s] as usize;
+        if ctx_len < tq || ctx_len > dims.max_blocks_per_seq * dims.block_size {
+            return Err(OjasError::OutOfRange {
+                op,
+                detail: format!("invalid context_len {ctx_len} for seq {s}"),
+            });
+        }
+        for qi in 0..tq {
+            let tok = q_start + qi;
+            let q_pos = ctx_len - tq + qi;
+            let lo = match dims.window {
+                Some(w) if q_pos + 1 > w => q_pos + 1 - w,
+                _ => 0,
+            };
+            for h in 0..dims.heads {
+                let kvh = h / rep;
+                let q_base = (tok * dims.heads + h) * dims.head_dim;
+                let mut scores = Vec::with_capacity(q_pos + 1 - lo);
+                let mut max_s = f32::NEG_INFINITY;
+                for pos in lo..=q_pos {
+                    let blk = bt[s * dims.max_blocks_per_seq + pos / dims.block_size] as usize;
+                    if blk >= dims.num_blocks {
+                        return Err(OjasError::OutOfRange {
+                            op,
+                            detail: format!("block {blk} >= {}", dims.num_blocks),
+                        });
+                    }
+                    let k_base = (blk * dims.block_size + pos % dims.block_size) * row_kv
+                        + kvh * dims.head_dim;
+                    let mut dot = 0.0f32;
+                    for d in 0..dims.head_dim {
+                        dot += qv[q_base + d] * metal_read_kv(op, k_pool, k_base + d)?;
+                    }
+                    let sc = dot * scale;
+                    if !sc.is_finite() {
+                        return Err(OjasError::NonFinite { op });
+                    }
+                    max_s = max_s.max(sc);
+                    scores.push(sc);
+                }
+                let mut denom = 0.0f32;
+                for sc in &mut scores {
+                    *sc = (*sc - max_s).exp();
+                    denom += *sc;
+                }
+                for (idx_pos, pos) in (lo..=q_pos).enumerate() {
+                    let w = scores[idx_pos] / denom;
+                    let blk = bt[s * dims.max_blocks_per_seq + pos / dims.block_size] as usize;
+                    let v_base = (blk * dims.block_size + pos % dims.block_size) * row_kv
+                        + kvh * dims.head_dim;
+                    for d in 0..dims.head_dim {
+                        out[q_base + d] += w * metal_read_kv(op, v_pool, v_base + d)?;
+                    }
+                }
+                if out[q_base..q_base + dims.head_dim]
+                    .iter()
+                    .any(|x| !x.is_finite())
+                {
+                    return Err(OjasError::NonFinite { op });
+                }
+            }
+        }
+    }
+    Tensor::from_f32(&out, q.shape(), budget)
+}
+
 #[cfg(all(test, target_os = "macos", feature = "metal"))]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -6590,6 +7245,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn execution_policy_enforces_exact_invariants_and_isolates_handles() {
+        let fast = ExecutionPolicy::new(Numerics::Fast, true, Conv2dTensorOps::F16);
+        assert_eq!(fast.numerics(), Numerics::Fast);
+        assert!(fast.bf16_accumulation());
+        assert_eq!(fast.conv2d_tensorops(), Conv2dTensorOps::F16);
+
+        let exact = ExecutionPolicy::new(Numerics::Exact, true, Conv2dTensorOps::F32);
+        assert_eq!(exact.numerics(), Numerics::Exact);
+        assert!(!exact.bf16_accumulation());
+        assert_eq!(exact.conv2d_tensorops(), Conv2dTensorOps::Off);
+
+        let exact_f16 = ExecutionPolicy::new(Numerics::Exact, false, Conv2dTensorOps::F16);
+        assert_eq!(exact_f16.numerics(), Numerics::Exact);
+        assert!(!exact_f16.bf16_accumulation());
+        assert_eq!(exact_f16.conv2d_tensorops(), Conv2dTensorOps::Off);
+    }
+
     /// Under `Numerics::Exact`, a fixed-order GEMM kernel is dispatched by
     /// exactly the documented ops. Each op is driven and the three
     /// `matmul_fixed_order_*_f32` counters are read after `sync`, so the
@@ -6617,11 +7290,13 @@ mod tests {
             t(&[1, 1, 4, 32], 3.0),
         );
         let gy = t(&[1, 2, 4, 32], 4.0);
-        m.set_bf16_accumulation(false);
-        let (y, lse) = m.causal_sdpa_forward(&q, &k, &v, None).expect("forward");
+        let m_f32 = m.with_bf16_accumulation(false);
+        let (y, lse) = m_f32
+            .causal_sdpa_forward(&q, &k, &v, None)
+            .expect("forward");
         let dims = causal_sdpa_backward_dims(&q, &k, &v, &y, &lse, &gy, None).expect("dims");
-        let run = |flag: bool| -> Vec<u32> {
-            let (a, b, c) = m
+        let run = |handle: &MetalBackend, flag: bool| -> Vec<u32> {
+            let (a, b, c) = handle
                 .sdpa_backward(
                     "causal_sdpa_backward",
                     &dims,
@@ -6638,15 +7313,16 @@ mod tests {
                 })
                 .collect()
         };
-        let f32_bits = run(false);
-        m.set_bf16_accumulation(true);
+        let f32_bits = run(&m_f32, false);
+        let m_bf16 = m.with_bf16_accumulation(true);
+        assert!(!m_f32.bf16_accumulation(), "sibling handle stayed f32");
+        assert!(m_bf16.bf16_accumulation(), "new handle enabled bf16");
         assert_eq!(
-            run(false),
+            run(&m_bf16, false),
             f32_bits,
-            "the shared flag leaked into the command"
+            "the handle flag leaked into the explicit command"
         );
-        assert_ne!(run(true), f32_bits, "the given flag was ignored");
-        m.set_bf16_accumulation(false);
+        assert_ne!(run(&m_bf16, true), f32_bits, "the given flag was ignored");
     }
 
     #[test]
@@ -7657,6 +8333,7 @@ mod tests {
                 g: &g,
                 beta: &beta,
                 initial_state: None,
+                cu_seqlens: None,
             };
             let dims = GdnTrainDims {
                 batch: b as u32,
@@ -7723,6 +8400,7 @@ mod tests {
             g: &g,
             beta: &beta,
             initial_state: Some(&s0),
+            cu_seqlens: None,
         };
         let f = m.chunked_gdn_forward(x).expect("gdn forward");
         let gr = m
@@ -7849,6 +8527,7 @@ mod tests {
                 g: &g,
                 beta: &g,
                 initial_state: None,
+                cu_seqlens: None,
             });
             assert!(
                 matches!(r, Err(OjasError::CapacityExceeded { .. })),
@@ -8151,6 +8830,7 @@ mod tests {
             radius: None,
             bias: None,
             key_lens: false,
+            cu_seqlens: false,
         }
     }
 
@@ -8645,5 +9325,28 @@ mod exact_guard_tests {
             source.contains("self.refuse_non_exact(OP)?;"),
             "conv2d_routed depthwise branch missing refuse_non_exact guard"
         );
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+
+    #[test]
+    fn execution_policy_enforces_exact_invariants() {
+        let fast = ExecutionPolicy::new(Numerics::Fast, true, Conv2dTensorOps::F16);
+        assert_eq!(fast.numerics(), Numerics::Fast);
+        assert!(fast.bf16_accumulation());
+        assert_eq!(fast.conv2d_tensorops(), Conv2dTensorOps::F16);
+
+        let exact = ExecutionPolicy::new(Numerics::Exact, true, Conv2dTensorOps::F32);
+        assert_eq!(exact.numerics(), Numerics::Exact);
+        assert!(!exact.bf16_accumulation());
+        assert_eq!(exact.conv2d_tensorops(), Conv2dTensorOps::Off);
+
+        let exact_f16 = ExecutionPolicy::new(Numerics::Exact, false, Conv2dTensorOps::F16);
+        assert_eq!(exact_f16.numerics(), Numerics::Exact);
+        assert!(!exact_f16.bf16_accumulation());
+        assert_eq!(exact_f16.conv2d_tensorops(), Conv2dTensorOps::Off);
     }
 }

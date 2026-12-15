@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use ojas_core::{Backend, KvPageDType, OjasError};
 use ojas_infer::{
-    argmax_token, BatchScheduler, BatchSchedulerConfig, CancelReason, DeviceDecoder,
-    GenerateConfig, PoolStats, RequestId, SamplingConfig, SequenceRequest, SplitMix64, StepEvent,
+    argmax_token, BatchScheduler, BatchSchedulerConfig, BatchSequenceRequest, CancelReason,
+    DeviceDecoder, GenerateConfig, PoolStats, RequestId, SamplingConfig, SplitMix64, StepEvent,
 };
 use ojas_model::ModelParams;
 
@@ -120,7 +120,7 @@ impl<B: Backend> PooledBatchSession<B> {
             ));
         }
         let res = catch_unwind(AssertUnwindSafe(|| {
-            self.scheduler.submit(SequenceRequest {
+            self.scheduler.submit(BatchSequenceRequest {
                 prompt,
                 config,
                 deadline,
@@ -311,7 +311,7 @@ fn sample_on<B: Backend + Clone>(
     ensure_sample_pool(m)?;
 
     let pool = m.sample_pool.as_mut().expect("sample_pool initialized");
-    let req_id = pool.submit(SequenceRequest {
+    let req_id = pool.submit(BatchSequenceRequest {
         prompt: prompt.to_vec(),
         config: cfg.clone(),
         deadline: Some(Instant::now() + DEFAULT_SAMPLE_DEADLINE),

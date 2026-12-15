@@ -56,9 +56,9 @@ pub use plugin::{
     ValidatedPluginInfo, PLUGIN_ABI_VERSION, PLUGIN_CONTRACT_HASH,
 };
 pub use session::{
-    clear_last_error, clear_sessions, last_error, memory_ceiling, memory_telemetry, reset_sessions,
-    session_count, set_last_error, set_memory_ceiling, set_model_root, take_last_error, try_free,
-    DeviceKind, MemoryTelemetry, Session, DEFAULT_MEMORY_CEILING_BYTES,
+    clear_last_error, clear_sessions, last_error, memory_ceiling, reset_sessions, session_count,
+    set_last_error, set_memory_ceiling, set_model_root, take_last_error, try_free, DeviceKind,
+    Session, DEFAULT_MEMORY_CEILING_BYTES,
 };
 
 /// The in-band kinds the Go side maps to sentinel errors (`go/ffi.go`).
@@ -425,6 +425,16 @@ pub(crate) fn device_error_on(
 
 /// Constant `SESSION_CAP`.
 pub const SESSION_CAP: usize = session::SESSION_CAP;
+
+/// Version of the custom `ojas_*` C-ABI surface, opcode table
+/// (`ojas-capi/src/engine.rs`), and TLV option-record layout
+/// (`ojas-capi/src/wire.rs`).
+///
+/// Go verifies this value against its own `ojasABIVersion` constant during
+/// package initialization (`go/ffi.go`) via `ojas_abi_version()` and panics
+/// on mismatch. Bump this value whenever an `ojas_*` C symbol, opcode number,
+/// or TLV tag changes.
+pub const OJAS_ABI_VERSION: u32 = 1;
 
 #[cfg(test)]
 mod adversarial_tests;

@@ -1,174 +1,111 @@
-//! Safe-Rust GGUF v2/v3 parser, validator, and tensor loader (`#![forbid(unsafe_code)]`).
+//! Safe-Rust GGUF (v2/v3) model reader and fixture writer.
 //!
-//! Validates the GGUF header, metadata KV pairs, tensor dimensions, alignment,
-//! and data slice bounds before allocating any tensor memory. Supports loading
-//! `F32`, `F16`, `BF16`, `Q4_K`, `Q6_K`, and `Q8_0` tensors into `ojas_core::Tensor`
-//! and `ojas_core::QuantizedWeight`.
+//! Strictly bounds-checked header, metadata, and tensor table parsing with
+//! hard caps against malformed counts, oversized strings/arrays, and
+//! overlapping or out-of-bounds tensor payloads. Tensor allocations are
+//! charged to [`ojas_core::Budget`].
 
 use std::collections::BTreeMap;
-use std::fmt;
-use std::fs::File;
-use std::io::Read;
 use std::path::Path;
 
-use ojas_core::{
-    f16_bits_to_f32, Budget, OjasError, QuantScheme, QuantizedWeight, Tensor, Q4_K_BLOCK_BYTES,
-    Q6_K_BLOCK_BYTES, QK_K,
-};
+use ojas_core::{bf16_to_f32, fp8_e4m3_to_f32, Budget, DType, Tensor};
 
-use crate::half::{bf16_to_f32, f16_to_f32};
+use crate::error::IoError;
+use crate::half::f16_to_f32;
 use crate::open::open_regular_file;
 
-/// GGUF magic bytes (`"GGUF"` in little-endian: `0x46554747`).
-pub const GGUF_MAGIC: [u8; 4] = *b"GGUF";
+/// GGUF 4-byte magic (`"GGUF"`).
+pub const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 /// Default tensor data alignment in bytes.
-pub const GGUF_DEFAULT_ALIGNMENT: usize = 32;
-/// Safety cap on metadata KV count or tensor count in a single GGUF file.
-pub const GGUF_MAX_ENTRIES: u64 = 1_000_000;
-/// Safety cap on string / array lengths in GGUF metadata.
-pub const GGUF_MAX_STRING_BYTES: u64 = 16 * 1024 * 1024;
-/// Number of elements per Q8_0 block.
-pub const Q8_0_BLOCK_ELEMS: usize = 32;
-/// Byte size of one Q8_0 block (f16 scale + 32 i8 values = 34 bytes).
-pub const Q8_0_BLOCK_BYTES: usize = 34;
+pub const DEFAULT_GGUF_ALIGNMENT: usize = 32;
+/// Hard cap on tensor entries in a single GGUF file.
+pub const MAX_GGUF_TENSORS: u64 = 65_536;
+/// Hard cap on metadata key-value entries in a single GGUF file.
+pub const MAX_GGUF_METADATA: u64 = 65_536;
+/// Hard cap on any single GGUF string length in bytes.
+pub const MAX_GGUF_STRING_BYTES: u64 = 16 * 1024 * 1024;
+/// Hard cap on any single GGUF metadata array length.
+pub const MAX_GGUF_ARRAY_LEN: u64 = 1_048_576;
+/// Hard cap on tensor rank.
+pub const MAX_GGUF_DIMS: u32 = 8;
+/// Hard cap on metadata array nesting depth.
+const MAX_GGUF_DEPTH: usize = 4;
 
-/// Errors returned by GGUF parsing and tensor loading.
-#[derive(Debug)]
-pub enum GgufError {
-    /// Underlying filesystem I/O error.
-    Io(std::io::Error),
-    /// Malformed GGUF header, metadata, or payload.
-    Malformed(String),
-    /// Tensor uses an unsupported GGML quantization or element type.
-    UnsupportedType {
-        /// Tensor name in the GGUF directory.
-        tensor: String,
-        /// Raw GGML type code from the file.
-        raw_type: u32,
-    },
-    /// Requested tensor name was not present in the GGUF file.
-    MissingTensor(String),
-    /// Invalid or overflowing tensor shape.
-    Shape(String),
-    /// Error from `ojas_core` while constructing a tensor or quantized weight.
-    Core(OjasError),
+/// Supported GGUF tensor element types (`ggml_type`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GgufDtype {
+    /// 32-bit IEEE 754 float (`ggml_type = 0`).
+    F32,
+    /// 16-bit IEEE 754 float (`ggml_type = 1`).
+    F16,
+    /// 4-bit block-quantized format (`ggml_type = 2`).
+    Q4_0,
+    /// 8-bit block-quantized format (`ggml_type = 8`).
+    Q8_0,
+    /// 16-bit bfloat16 (`ggml_type = 30`).
+    Bf16,
+    /// 8-bit OCP FP8 E4M3FN (`ggml_type = 39`).
+    F8E4m3,
 }
 
-impl fmt::Display for GgufError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(e) => write!(f, "gguf io error: {e}"),
-            Self::Malformed(msg) => write!(f, "malformed gguf: {msg}"),
-            Self::UnsupportedType { tensor, raw_type } => {
-                write!(
-                    f,
-                    "gguf tensor '{tensor}' has unsupported ggml type {raw_type}"
-                )
-            }
-            Self::MissingTensor(name) => write!(f, "gguf tensor '{name}' not found"),
-            Self::Shape(msg) => write!(f, "gguf shape error: {msg}"),
-            Self::Core(e) => write!(f, "gguf core error: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for GgufError {}
-
-impl From<std::io::Error> for GgufError {
-    fn from(e: std::io::Error) -> Self {
-        Self::Io(e)
-    }
-}
-
-impl From<OjasError> for GgufError {
-    fn from(e: OjasError) -> Self {
-        Self::Core(e)
-    }
-}
-
-/// Supported GGML tensor element / block types in GGUF.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GgufType {
-    /// 32-bit IEEE 754 float.
-    F32 = 0,
-    /// 16-bit IEEE 754 half-precision float.
-    F16 = 1,
-    /// 8-bit block quantization (32 elements per 34-byte block).
-    Q8_0 = 8,
-    /// 4-bit K-quant super-block (256 elements per 144-byte block).
-    Q4K = 12,
-    /// 6-bit K-quant super-block (256 elements per 210-byte block).
-    Q6K = 14,
-    /// 16-bit brain float.
-    Bf16 = 30,
-}
-
-impl GgufType {
-    /// Decode a raw GGML type discriminant into a supported [`GgufType`].
-    pub fn from_u32(raw: u32, tensor: &str) -> Result<Self, GgufError> {
-        match raw {
+impl GgufDtype {
+    /// Decode a `ggml_type` u32 discriminant.
+    pub fn from_u32(v: u32) -> Result<Self, IoError> {
+        match v {
             0 => Ok(Self::F32),
             1 => Ok(Self::F16),
+            2 => Ok(Self::Q4_0),
             8 => Ok(Self::Q8_0),
-            12 => Ok(Self::Q4K),
-            14 => Ok(Self::Q6K),
             30 => Ok(Self::Bf16),
-            _ => Err(GgufError::UnsupportedType {
-                tensor: tensor.to_string(),
-                raw_type: raw,
-            }),
+            39 => Ok(Self::F8E4m3),
+            other => Err(IoError::new(format!(
+                "gguf: unsupported ggml_type discriminant {other}"
+            ))),
         }
     }
 
-    /// Compute the exact payload byte length for a tensor with `shape`.
-    pub fn byte_len(self, shape: &[usize]) -> Result<usize, GgufError> {
-        if shape.is_empty() || shape.contains(&0) {
-            return Err(GgufError::Shape(format!(
-                "empty or zero dim in shape {shape:?}"
+    /// Encode as `ggml_type` u32 discriminant.
+    pub const fn to_u32(self) -> u32 {
+        match self {
+            Self::F32 => 0,
+            Self::F16 => 1,
+            Self::Q4_0 => 2,
+            Self::Q8_0 => 8,
+            Self::Bf16 => 30,
+            Self::F8E4m3 => 39,
+        }
+    }
+
+    /// Block size in elements (`1` for unquantized types, `32` for `Q4_0` / `Q8_0`).
+    pub const fn block_elements(self) -> usize {
+        match self {
+            Self::F32 | Self::F16 | Self::Bf16 | Self::F8E4m3 => 1,
+            Self::Q4_0 | Self::Q8_0 => 32,
+        }
+    }
+
+    /// Bytes per block (`4`, `2`, `1`, `18` for `Q4_0`, `34` for `Q8_0`).
+    pub const fn block_bytes(self) -> usize {
+        match self {
+            Self::F32 => 4,
+            Self::F16 | Self::Bf16 => 2,
+            Self::F8E4m3 => 1,
+            Self::Q4_0 => 18, // 2-byte f16 scale + 16 bytes (32 x 4-bit)
+            Self::Q8_0 => 34, // 2-byte f16 scale + 32 bytes (32 x i8)
+        }
+    }
+
+    /// Compute exact byte length for `num_elements`, checking block divisibility.
+    pub fn byte_len(self, num_elements: usize) -> Result<usize, IoError> {
+        let be = self.block_elements();
+        if !num_elements.is_multiple_of(be) {
+            return Err(IoError::new(format!(
+                "gguf: element count {num_elements} is not a multiple of {self:?} block size {be}"
             )));
         }
-        let nelems = shape
-            .iter()
-            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-            .ok_or_else(|| GgufError::Shape(format!("shape {shape:?} overflows usize")))?;
-        match self {
-            Self::F32 => nelems
-                .checked_mul(4)
-                .ok_or_else(|| GgufError::Shape("F32 byte length overflow".into())),
-            Self::F16 | Self::Bf16 => nelems
-                .checked_mul(2)
-                .ok_or_else(|| GgufError::Shape("F16/BF16 byte length overflow".into())),
-            Self::Q8_0 => {
-                if !nelems.is_multiple_of(Q8_0_BLOCK_ELEMS) {
-                    return Err(GgufError::Shape(format!(
-                        "Q8_0 elements {nelems} not divisible by {Q8_0_BLOCK_ELEMS}"
-                    )));
-                }
-                (nelems / Q8_0_BLOCK_ELEMS)
-                    .checked_mul(Q8_0_BLOCK_BYTES)
-                    .ok_or_else(|| GgufError::Shape("Q8_0 byte length overflow".into()))
-            }
-            Self::Q4K => {
-                if !nelems.is_multiple_of(QK_K) {
-                    return Err(GgufError::Shape(format!(
-                        "Q4_K elements {nelems} not divisible by {QK_K}"
-                    )));
-                }
-                (nelems / QK_K)
-                    .checked_mul(Q4_K_BLOCK_BYTES)
-                    .ok_or_else(|| GgufError::Shape("Q4_K byte length overflow".into()))
-            }
-            Self::Q6K => {
-                if !nelems.is_multiple_of(QK_K) {
-                    return Err(GgufError::Shape(format!(
-                        "Q6_K elements {nelems} not divisible by {QK_K}"
-                    )));
-                }
-                (nelems / QK_K)
-                    .checked_mul(Q6_K_BLOCK_BYTES)
-                    .ok_or_else(|| GgufError::Shape("Q6_K byte length overflow".into()))
-            }
-        }
+        (num_elements / be)
+            .checked_mul(self.block_bytes())
+            .ok_or_else(|| IoError::new("gguf: tensor byte length overflows usize"))
     }
 }
 
@@ -187,11 +124,11 @@ pub enum GgufValue {
     U32(u32),
     /// Signed 32-bit integer.
     I32(i32),
-    /// 32-bit floating-point number.
+    /// 32-bit float.
     F32(f32),
     /// Boolean value.
     Bool(bool),
-    /// UTF-8 string value.
+    /// UTF-8 string.
     String(String),
     /// Homogeneous array of metadata values.
     Array(Vec<GgufValue>),
@@ -199,342 +136,372 @@ pub enum GgufValue {
     U64(u64),
     /// Signed 64-bit integer.
     I64(i64),
-    /// 64-bit floating-point number.
+    /// 64-bit float.
     F64(f64),
 }
 
 impl GgufValue {
-    /// Extract an unsigned 32-bit integer if representable.
+    fn type_id(&self) -> u32 {
+        match self {
+            Self::U8(_) => 0,
+            Self::I8(_) => 1,
+            Self::U16(_) => 2,
+            Self::I16(_) => 3,
+            Self::U32(_) => 4,
+            Self::I32(_) => 5,
+            Self::F32(_) => 6,
+            Self::Bool(_) => 7,
+            Self::String(_) => 8,
+            Self::Array(_) => 9,
+            Self::U64(_) => 10,
+            Self::I64(_) => 11,
+            Self::F64(_) => 12,
+        }
+    }
+
+    /// Read as `u32` if `U32` or `U64` fitting in `u32`.
     pub fn as_u32(&self) -> Option<u32> {
         match *self {
             Self::U32(v) => Some(v),
             Self::U64(v) => u32::try_from(v).ok(),
-            Self::I32(v) => u32::try_from(v).ok(),
             _ => None,
         }
     }
 
-    /// Extract a `usize` if representable.
-    pub fn as_usize(&self) -> Option<usize> {
-        match *self {
-            Self::U32(v) => Some(v as usize),
-            Self::U64(v) => usize::try_from(v).ok(),
-            Self::I32(v) => usize::try_from(v).ok(),
-            Self::I64(v) => usize::try_from(v).ok(),
-            _ => None,
-        }
-    }
-
-    /// Extract a 32-bit floating-point value.
-    pub fn as_f32(&self) -> Option<f32> {
-        match *self {
-            Self::F32(v) => Some(v),
-            Self::F64(v) => Some(v as f32),
-            _ => None,
-        }
-    }
-
-    /// Extract a string slice if this value is [`GgufValue::String`].
+    /// Read as `&str` if `String`.
     pub fn as_str(&self) -> Option<&str> {
         match self {
-            Self::String(s) => Some(s.as_str()),
+            Self::String(s) => Some(s),
             _ => None,
         }
     }
 }
 
-/// Validated tensor directory entry in a [`GgufFile`].
+/// Metadata for one tensor in a parsed [`GgufFile`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GgufTensorInfo {
     /// Tensor name.
     pub name: String,
-    /// Shape in row-major `[outer, ..., inner]` order (GGUF stores dims reversed).
+    /// Row-major shape (`[outer, ..., inner]`), converted from GGUF's inner-first `ne`.
     pub shape: Vec<usize>,
-    /// GGML element or block quantization type.
-    pub ggml_type: GgufType,
-    /// Byte offset relative to `data_offset`.
-    pub rel_offset: usize,
-    /// Exact validated byte length of this tensor's payload.
+    /// Stored GGUF element type.
+    pub dtype: GgufDtype,
+    /// Byte offset relative to the start of the tensor data section.
+    pub offset: u64,
+    /// Exact payload length in bytes.
     pub byte_len: usize,
 }
 
-/// Parsed and bounds-validated GGUF v2/v3 file.
+/// A parsed, bounds-checked GGUF v2/v3 file.
 pub struct GgufFile {
     version: u32,
     alignment: usize,
-    data_offset: usize,
     metadata: BTreeMap<String, GgufValue>,
-    tensors: BTreeMap<String, GgufTensorInfo>,
+    tensors: Vec<GgufTensorInfo>,
+    index: BTreeMap<String, usize>,
+    data_start: usize,
     raw: Vec<u8>,
 }
 
 struct Cursor<'a> {
-    buf: &'a [u8],
+    bytes: &'a [u8],
     pos: usize,
 }
 
 impl<'a> Cursor<'a> {
-    fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
     }
 
-    fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], GgufError> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], IoError> {
         let end = self
             .pos
             .checked_add(n)
-            .ok_or_else(|| GgufError::Malformed("cursor offset overflow".into()))?;
-        if end > self.buf.len() {
-            return Err(GgufError::Malformed(format!(
-                "unexpected EOF at offset {} (need {n} bytes, have {})",
+            .ok_or_else(|| IoError::new("gguf: cursor offset overflow"))?;
+        if end > self.bytes.len() {
+            return Err(IoError::new(format!(
+                "gguf: unexpected EOF at byte {} (needed {n} bytes, len {})",
                 self.pos,
-                self.buf.len().saturating_sub(self.pos)
+                self.bytes.len()
             )));
         }
-        let s = &self.buf[self.pos..end];
+        let slice = &self.bytes[self.pos..end];
         self.pos = end;
-        Ok(s)
+        Ok(slice)
     }
 
-    fn read_u8(&mut self) -> Result<u8, GgufError> {
-        Ok(self.read_bytes(1)?[0])
+    fn u8(&mut self) -> Result<u8, IoError> {
+        Ok(self.take(1)?[0])
     }
 
-    fn read_i8(&mut self) -> Result<i8, GgufError> {
-        Ok(self.read_bytes(1)?[0] as i8)
+    fn i8(&mut self) -> Result<i8, IoError> {
+        Ok(self.take(1)?[0] as i8)
     }
 
-    fn read_u16(&mut self) -> Result<u16, GgufError> {
-        let b = self.read_bytes(2)?;
-        Ok(u16::from_le_bytes([b[0], b[1]]))
+    fn u16(&mut self) -> Result<u16, IoError> {
+        let b: [u8; 2] = self.take(2)?.try_into().unwrap();
+        Ok(u16::from_le_bytes(b))
     }
 
-    fn read_i16(&mut self) -> Result<i16, GgufError> {
-        let b = self.read_bytes(2)?;
-        Ok(i16::from_le_bytes([b[0], b[1]]))
+    fn i16(&mut self) -> Result<i16, IoError> {
+        let b: [u8; 2] = self.take(2)?.try_into().unwrap();
+        Ok(i16::from_le_bytes(b))
     }
 
-    fn read_u32(&mut self) -> Result<u32, GgufError> {
-        let b = self.read_bytes(4)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    fn u32(&mut self) -> Result<u32, IoError> {
+        let b: [u8; 4] = self.take(4)?.try_into().unwrap();
+        Ok(u32::from_le_bytes(b))
     }
 
-    fn read_i32(&mut self) -> Result<i32, GgufError> {
-        let b = self.read_bytes(4)?;
-        Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    fn i32(&mut self) -> Result<i32, IoError> {
+        let b: [u8; 4] = self.take(4)?.try_into().unwrap();
+        Ok(i32::from_le_bytes(b))
     }
 
-    fn read_u64(&mut self) -> Result<u64, GgufError> {
-        let b = self.read_bytes(8)?;
-        Ok(u64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
+    fn u64(&mut self) -> Result<u64, IoError> {
+        let b: [u8; 8] = self.take(8)?.try_into().unwrap();
+        Ok(u64::from_le_bytes(b))
     }
 
-    fn read_i64(&mut self) -> Result<i64, GgufError> {
-        let b = self.read_bytes(8)?;
-        Ok(i64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
+    fn i64(&mut self) -> Result<i64, IoError> {
+        let b: [u8; 8] = self.take(8)?.try_into().unwrap();
+        Ok(i64::from_le_bytes(b))
     }
 
-    fn read_f32(&mut self) -> Result<f32, GgufError> {
-        Ok(f32::from_bits(self.read_u32()?))
+    fn f32(&mut self) -> Result<f32, IoError> {
+        Ok(f32::from_bits(self.u32()?))
     }
 
-    fn read_f64(&mut self) -> Result<f64, GgufError> {
-        Ok(f64::from_bits(self.read_u64()?))
+    fn f64(&mut self) -> Result<f64, IoError> {
+        Ok(f64::from_bits(self.u64()?))
     }
 
-    fn read_string(&mut self) -> Result<String, GgufError> {
-        let len = self.read_u64()?;
-        if len > GGUF_MAX_STRING_BYTES {
-            return Err(GgufError::Malformed(format!(
-                "string length {len} exceeds cap {GGUF_MAX_STRING_BYTES}"
+    fn string(&mut self) -> Result<String, IoError> {
+        let len = self.u64()?;
+        if len > MAX_GGUF_STRING_BYTES {
+            return Err(IoError::refusal(format!(
+                "gguf: string length {len} exceeds cap {MAX_GGUF_STRING_BYTES}"
             )));
         }
-        let bytes = self.read_bytes(len as usize)?;
-        String::from_utf8(bytes.to_vec())
-            .map_err(|e| GgufError::Malformed(format!("invalid UTF-8 in GGUF string: {e}")))
+        let n = usize::try_from(len)
+            .map_err(|_| IoError::new("gguf: string length overflows usize"))?;
+        let raw = self.take(n)?;
+        std::str::from_utf8(raw)
+            .map(str::to_owned)
+            .map_err(|e| IoError::new(format!("gguf: invalid UTF-8 string: {e}")))
     }
 
-    fn read_value(&mut self, vtype: u32, depth: usize) -> Result<GgufValue, GgufError> {
-        if depth > 4 {
-            return Err(GgufError::Malformed("nested GGUF array depth > 4".into()));
+    fn value(&mut self, ty: u32, depth: usize) -> Result<GgufValue, IoError> {
+        if depth > MAX_GGUF_DEPTH {
+            return Err(IoError::refusal(format!(
+                "gguf: metadata array nesting exceeds depth cap {MAX_GGUF_DEPTH}"
+            )));
         }
-        match vtype {
-            0 => Ok(GgufValue::U8(self.read_u8()?)),
-            1 => Ok(GgufValue::I8(self.read_i8()?)),
-            2 => Ok(GgufValue::U16(self.read_u16()?)),
-            3 => Ok(GgufValue::I16(self.read_i16()?)),
-            4 => Ok(GgufValue::U32(self.read_u32()?)),
-            5 => Ok(GgufValue::I32(self.read_i32()?)),
-            6 => Ok(GgufValue::F32(self.read_f32()?)),
-            7 => {
-                let b = self.read_u8()?;
-                if b > 1 {
-                    return Err(GgufError::Malformed(format!("invalid GGUF bool byte {b}")));
-                }
-                Ok(GgufValue::Bool(b == 1))
-            }
-            8 => Ok(GgufValue::String(self.read_string()?)),
+        match ty {
+            0 => Ok(GgufValue::U8(self.u8()?)),
+            1 => Ok(GgufValue::I8(self.i8()?)),
+            2 => Ok(GgufValue::U16(self.u16()?)),
+            3 => Ok(GgufValue::I16(self.i16()?)),
+            4 => Ok(GgufValue::U32(self.u32()?)),
+            5 => Ok(GgufValue::I32(self.i32()?)),
+            6 => Ok(GgufValue::F32(self.f32()?)),
+            7 => match self.u8()? {
+                0 => Ok(GgufValue::Bool(false)),
+                1 => Ok(GgufValue::Bool(true)),
+                other => Err(IoError::new(format!("gguf: invalid bool byte {other}"))),
+            },
+            8 => Ok(GgufValue::String(self.string()?)),
             9 => {
-                let elem_type = self.read_u32()?;
-                let count = self.read_u64()?;
-                if count > GGUF_MAX_ENTRIES {
-                    return Err(GgufError::Malformed(format!(
-                        "GGUF array length {count} exceeds cap"
+                let elem_ty = self.u32()?;
+                let len = self.u64()?;
+                if len > MAX_GGUF_ARRAY_LEN {
+                    return Err(IoError::refusal(format!(
+                        "gguf: array length {len} exceeds cap {MAX_GGUF_ARRAY_LEN}"
                     )));
                 }
-                let mut out = Vec::with_capacity((count as usize).min(1024));
-                for _ in 0..count {
-                    out.push(self.read_value(elem_type, depth + 1)?);
+                let n = usize::try_from(len)
+                    .map_err(|_| IoError::new("gguf: array length overflows usize"))?;
+                let mut out = Vec::with_capacity(n.min(1024));
+                for _ in 0..n {
+                    out.push(self.value(elem_ty, depth + 1)?);
                 }
                 Ok(GgufValue::Array(out))
             }
-            10 => Ok(GgufValue::U64(self.read_u64()?)),
-            11 => Ok(GgufValue::I64(self.read_i64()?)),
-            12 => Ok(GgufValue::F64(self.read_f64()?)),
-            other => Err(GgufError::Malformed(format!(
-                "unknown GGUF metadata value type {other}"
+            10 => Ok(GgufValue::U64(self.u64()?)),
+            11 => Ok(GgufValue::I64(self.i64()?)),
+            12 => Ok(GgufValue::F64(self.f64()?)),
+            other => Err(IoError::new(format!(
+                "gguf: unsupported metadata value type {other}"
             ))),
         }
     }
 }
 
+fn align_up(offset: usize, alignment: usize) -> Result<usize, IoError> {
+    let rem = offset % alignment;
+    if rem == 0 {
+        Ok(offset)
+    } else {
+        offset
+            .checked_add(alignment - rem)
+            .ok_or_else(|| IoError::new("gguf: aligned offset overflows usize"))
+    }
+}
+
 impl GgufFile {
-    /// Parse and validate a GGUF v2/v3 byte buffer.
-    pub fn parse(raw: Vec<u8>) -> Result<Self, GgufError> {
-        let mut cur = Cursor::new(&raw);
-        let magic = cur.read_bytes(4)?;
+    /// Parse a GGUF v2/v3 byte buffer, validating header, metadata, and every
+    /// tensor's byte range before returning.
+    pub fn parse(bytes: Vec<u8>) -> Result<Self, IoError> {
+        let mut cur = Cursor::new(&bytes);
+        let magic = cur.take(4)?;
         if magic != GGUF_MAGIC {
-            return Err(GgufError::Malformed(format!(
-                "invalid GGUF magic {magic:?}"
+            return Err(IoError::new(format!(
+                "gguf: invalid magic {:?} (expected {:?})",
+                magic, GGUF_MAGIC
             )));
         }
-        let version = cur.read_u32()?;
-        if version != 2 && version != 3 {
-            return Err(GgufError::Malformed(format!(
-                "unsupported GGUF version {version} (expected 2 or 3)"
+        let version = cur.u32()?;
+        if !matches!(version, 2 | 3) {
+            return Err(IoError::new(format!(
+                "gguf: unsupported version {version} (expected 2 or 3)"
             )));
         }
-        let tensor_count = cur.read_u64()?;
-        let kv_count = cur.read_u64()?;
-        if tensor_count > GGUF_MAX_ENTRIES || kv_count > GGUF_MAX_ENTRIES {
-            return Err(GgufError::Malformed(format!(
-                "GGUF counts ({tensor_count} tensors, {kv_count} kv) exceed cap"
+        let tensor_count = cur.u64()?;
+        if tensor_count > MAX_GGUF_TENSORS {
+            return Err(IoError::refusal(format!(
+                "gguf: tensor_count {tensor_count} exceeds cap {MAX_GGUF_TENSORS}"
+            )));
+        }
+        let kv_count = cur.u64()?;
+        if kv_count > MAX_GGUF_METADATA {
+            return Err(IoError::refusal(format!(
+                "gguf: metadata_kv_count {kv_count} exceeds cap {MAX_GGUF_METADATA}"
             )));
         }
 
         let mut metadata = BTreeMap::new();
         for _ in 0..kv_count {
-            let key = cur.read_string()?;
-            let vtype = cur.read_u32()?;
-            let val = cur.read_value(vtype, 0)?;
-            metadata.insert(key, val);
-        }
-
-        let alignment = metadata
-            .get("general.alignment")
-            .and_then(GgufValue::as_usize)
-            .unwrap_or(GGUF_DEFAULT_ALIGNMENT);
-        if alignment == 0 || !alignment.is_power_of_two() {
-            return Err(GgufError::Malformed(format!(
-                "invalid general.alignment {alignment}"
-            )));
-        }
-
-        let mut tensor_entries = Vec::with_capacity((tensor_count as usize).min(1024));
-        for _ in 0..tensor_count {
-            let name = cur.read_string()?;
-            let n_dims = cur.read_u32()?;
-            if n_dims == 0 || n_dims > 8 {
-                return Err(GgufError::Malformed(format!(
-                    "tensor '{name}' has invalid n_dims {n_dims}"
+            let key = cur.string()?;
+            let ty = cur.u32()?;
+            let val = cur.value(ty, 0)?;
+            if metadata.insert(key.clone(), val).is_some() {
+                return Err(IoError::new(format!(
+                    "gguf: duplicate metadata key `{key}`"
                 )));
             }
-            let mut ggml_dims = Vec::with_capacity(n_dims as usize);
-            for _ in 0..n_dims {
-                let d = cur.read_u64()?;
-                let d_usize = usize::try_from(d).map_err(|_| {
-                    GgufError::Shape(format!("tensor '{name}' dim {d} overflows usize"))
-                })?;
-                if d_usize == 0 {
-                    return Err(GgufError::Shape(format!(
-                        "tensor '{name}' has zero dimension"
+        }
+
+        let alignment = match metadata.get("general.alignment") {
+            Some(v) => {
+                let a = v
+                    .as_u32()
+                    .ok_or_else(|| IoError::new("gguf: general.alignment is not a u32"))?
+                    as usize;
+                if a == 0 || !a.is_power_of_two() || a > 65_536 {
+                    return Err(IoError::new(format!(
+                        "gguf: invalid general.alignment {a} (must be power of two in 1..=65536)"
                     )));
                 }
-                ggml_dims.push(d_usize);
+                a
             }
-            // GGUF stores dimensions fastest-varying first; reverse to row-major [outer, ..., inner].
-            ggml_dims.reverse();
-            let raw_type = cur.read_u32()?;
-            let ggml_type = GgufType::from_u32(raw_type, &name)?;
-            let rel_offset_u64 = cur.read_u64()?;
-            let rel_offset = usize::try_from(rel_offset_u64).map_err(|_| {
-                GgufError::Malformed(format!("tensor '{name}' offset overflows usize"))
-            })?;
-            let byte_len = ggml_type.byte_len(&ggml_dims)?;
-            tensor_entries.push(GgufTensorInfo {
+            None => DEFAULT_GGUF_ALIGNMENT,
+        };
+
+        let mut tensors = Vec::with_capacity((tensor_count as usize).min(1024));
+        let mut index = BTreeMap::new();
+        for i in 0..(tensor_count as usize) {
+            let name = cur.string()?;
+            if name.is_empty() {
+                return Err(IoError::new("gguf: empty tensor name"));
+            }
+            let n_dims = cur.u32()?;
+            if n_dims == 0 || n_dims > MAX_GGUF_DIMS {
+                return Err(IoError::new(format!(
+                    "gguf: tensor `{name}` rank {n_dims} outside 1..={MAX_GGUF_DIMS}"
+                )));
+            }
+            let mut ne = Vec::with_capacity(n_dims as usize);
+            let mut num_elements = 1usize;
+            for _ in 0..n_dims {
+                let d_u64 = cur.u64()?;
+                let d = usize::try_from(d_u64).map_err(|_| {
+                    IoError::new(format!("gguf: tensor `{name}` dim {d_u64} overflows usize"))
+                })?;
+                if d == 0 {
+                    return Err(IoError::new(format!(
+                        "gguf: tensor `{name}` has zero-length dimension"
+                    )));
+                }
+                num_elements = num_elements.checked_mul(d).ok_or_else(|| {
+                    IoError::new(format!("gguf: tensor `{name}` element count overflows"))
+                })?;
+                ne.push(d);
+            }
+            // GGUF stores dimensions inner-first (`ne[0]` is fastest-varying); reverse to row-major.
+            ne.reverse();
+            let dtype = GgufDtype::from_u32(cur.u32()?)?;
+            let offset = cur.u64()?;
+            if !offset.is_multiple_of(alignment as u64) {
+                return Err(IoError::new(format!(
+                    "gguf: tensor `{name}` offset {offset} is not aligned to {alignment}"
+                )));
+            }
+            let byte_len = dtype.byte_len(num_elements)?;
+            if index.insert(name.clone(), i).is_some() {
+                return Err(IoError::new(format!(
+                    "gguf: duplicate tensor name `{name}`"
+                )));
+            }
+            tensors.push(GgufTensorInfo {
                 name,
-                shape: ggml_dims,
-                ggml_type,
-                rel_offset,
+                shape: ne,
+                dtype,
+                offset,
                 byte_len,
             });
         }
 
-        let rem = cur.pos % alignment;
-        let data_offset = if rem == 0 {
-            cur.pos
-        } else {
-            cur.pos
-                .checked_add(alignment - rem)
-                .ok_or_else(|| GgufError::Malformed("data_offset overflow".into()))?
-        };
-        if data_offset > raw.len() {
-            return Err(GgufError::Malformed(format!(
-                "data_offset {data_offset} exceeds file length {}",
-                raw.len()
+        let data_start = align_up(cur.pos, alignment)?;
+        if data_start > bytes.len() {
+            return Err(IoError::new(format!(
+                "gguf: padded data_start {data_start} exceeds file length {}",
+                bytes.len()
             )));
         }
-
-        // Validate every tensor's byte range lies strictly within `data_offset..raw.len()`.
-        let mut tensors = BTreeMap::new();
-        for info in tensor_entries {
-            let start = data_offset.checked_add(info.rel_offset).ok_or_else(|| {
-                GgufError::Malformed(format!("tensor '{}' start overflow", info.name))
+        let data_len = bytes.len() - data_start;
+        for info in &tensors {
+            let start = usize::try_from(info.offset).map_err(|_| {
+                IoError::new(format!("gguf: tensor `{}` offset overflows", info.name))
             })?;
             let end = start.checked_add(info.byte_len).ok_or_else(|| {
-                GgufError::Malformed(format!("tensor '{}' end overflow", info.name))
+                IoError::new(format!("gguf: tensor `{}` end offset overflows", info.name))
             })?;
-            if end > raw.len() {
-                return Err(GgufError::Malformed(format!(
-                    "tensor '{}' range {start}..{end} exceeds file length {}",
-                    info.name,
-                    raw.len()
+            if end > data_len {
+                return Err(IoError::new(format!(
+                    "gguf: tensor `{}` range {start}..{end} exceeds data section length {data_len}",
+                    info.name
                 )));
-            }
-            if tensors.insert(info.name.clone(), info).is_some() {
-                return Err(GgufError::Malformed("duplicate tensor name in GGUF".into()));
             }
         }
 
         Ok(Self {
             version,
             alignment,
-            data_offset,
             metadata,
             tensors,
-            raw,
+            index,
+            data_start,
+            raw: bytes,
         })
     }
 
-    /// Open a regular file (refusing symlinks) and parse it as GGUF v2/v3.
-    pub fn from_file(path: &Path) -> Result<Self, GgufError> {
-        let (mut f, _): (File, u64) =
-            open_regular_file(path).map_err(|e| GgufError::Malformed(e.to_string()))?;
+    /// Open a regular GGUF file (refusing symlinks) and parse it.
+    pub fn open(path: &Path) -> Result<Self, IoError> {
+        use std::io::Read;
+        let (mut file, _len) = open_regular_file(path)?;
         let mut buf = Vec::new();
-        f.read_to_end(&mut buf)?;
+        file.read_to_end(&mut buf)
+            .map_err(|e| IoError::io(format!("reading GGUF {}: {e}", path.display()), e))?;
         Self::parse(buf)
     }
 
@@ -543,7 +510,7 @@ impl GgufFile {
         self.version
     }
 
-    /// Data section alignment in bytes.
+    /// Tensor data alignment in bytes.
     pub fn alignment(&self) -> usize {
         self.alignment
     }
@@ -553,154 +520,128 @@ impl GgufFile {
         &self.metadata
     }
 
-    /// Validated tensor directory keyed by tensor name.
-    pub fn tensors(&self) -> &BTreeMap<String, GgufTensorInfo> {
+    /// All tensor descriptors in file order.
+    pub fn tensors(&self) -> &[GgufTensorInfo] {
         &self.tensors
     }
 
-    /// Look up validated metadata for `name`.
-    pub fn tensor_info(&self, name: &str) -> Result<&GgufTensorInfo, GgufError> {
-        self.tensors
-            .get(name)
-            .ok_or_else(|| GgufError::MissingTensor(name.to_string()))
+    /// Look up one tensor descriptor by name.
+    pub fn tensor_info(&self, name: &str) -> Option<&GgufTensorInfo> {
+        self.index.get(name).map(|&i| &self.tensors[i])
     }
 
-    /// Return the raw validated payload slice for `name`.
-    pub fn tensor_bytes(&self, name: &str) -> Result<&[u8], GgufError> {
-        let info = self.tensor_info(name)?;
-        let start = self.data_offset + info.rel_offset;
-        Ok(&self.raw[start..start + info.byte_len])
+    fn tensor_bytes(&self, info: &GgufTensorInfo) -> &[u8] {
+        let start = self.data_start + info.offset as usize;
+        &self.raw[start..start + info.byte_len]
     }
 
-    /// Load an `F32`, `F16`, `BF16`, or `Q8_0` tensor as an `ojas_core::Tensor` (`DType::F32`).
-    pub fn read_tensor_f32(&self, name: &str, budget: &Budget) -> Result<Tensor, GgufError> {
-        let info = self.tensor_info(name)?;
-        let bytes = self.tensor_bytes(name)?;
-        let nelems: usize = info.shape.iter().product();
-        let mut out = Vec::with_capacity(nelems);
-        match info.ggml_type {
-            GgufType::F32 => {
-                for &chunk in bytes.as_chunks::<4>().0 {
+    /// Decode tensor `name` into a `Budget`-charged `DType::F32` [`Tensor`].
+    /// Supports `F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, and `F8E4m3`.
+    pub fn read_tensor_f32(&self, name: &str, budget: &Budget) -> Result<Tensor, IoError> {
+        let info = self
+            .tensor_info(name)
+            .ok_or_else(|| IoError::new(format!("gguf: missing tensor `{name}`")))?;
+        let raw = self.tensor_bytes(info);
+        let n: usize = info.shape.iter().product();
+        let mut out = Vec::with_capacity(n);
+        match info.dtype {
+            GgufDtype::F32 => {
+                for &chunk in raw.as_chunks::<4>().0 {
                     out.push(f32::from_le_bytes(chunk));
                 }
             }
-            GgufType::F16 => {
-                for &chunk in bytes.as_chunks::<2>().0 {
+            GgufDtype::F16 => {
+                for &chunk in raw.as_chunks::<2>().0 {
                     out.push(f16_to_f32(u16::from_le_bytes(chunk)));
                 }
             }
-            GgufType::Bf16 => {
-                for &chunk in bytes.as_chunks::<2>().0 {
+            GgufDtype::Bf16 => {
+                for &chunk in raw.as_chunks::<2>().0 {
                     out.push(bf16_to_f32(u16::from_le_bytes(chunk)));
                 }
             }
-            GgufType::Q8_0 => {
-                for blk in bytes.as_chunks::<Q8_0_BLOCK_BYTES>().0 {
-                    let d = f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-                    for &q in &blk[2..34] {
-                        out.push(d * f32::from(q as i8));
+            GgufDtype::F8E4m3 => {
+                for &b in raw {
+                    out.push(fp8_e4m3_to_f32(b));
+                }
+            }
+            GgufDtype::Q4_0 => {
+                // Each 18-byte block: f16 scale d, followed by 16 bytes of 4-bit nibbles.
+                // GGML Q4_0 layout: first 16 elements are low nibbles - 8, next 16 are high nibbles - 8.
+                for blk in raw.as_chunks::<18>().0 {
+                    let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                    let qs = &blk[2..18];
+                    for &byte in qs {
+                        let lo = (byte & 0x0F) as i32 - 8;
+                        out.push((lo as f32) * d);
+                    }
+                    for &byte in qs {
+                        let hi = ((byte >> 4) & 0x0F) as i32 - 8;
+                        out.push((hi as f32) * d);
                     }
                 }
             }
-            other => {
-                return Err(GgufError::Shape(format!(
-                    "tensor '{name}' is quantized ({other:?}); use read_quantized_weight"
-                )));
+            GgufDtype::Q8_0 => {
+                // Each 34-byte block: f16 scale d, followed by 32 signed i8 values.
+                for blk in raw.as_chunks::<34>().0 {
+                    let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                    for &q in &blk[2..34] {
+                        out.push((q as i8 as f32) * d);
+                    }
+                }
             }
         }
-        Ok(Tensor::from_f32(&out, &info.shape, budget)?)
+        Tensor::from_f32(&out, &info.shape, budget)
+            .map_err(|e| IoError::core(format!("gguf: allocating tensor `{name}`"), e))
     }
 
-    /// Load a 2D `Q4_K`, `Q6_K`, or `Q8_0` tensor directly into an `ojas_core::QuantizedWeight`.
-    pub fn read_quantized_weight(
-        &self,
-        name: &str,
-        budget: &Budget,
-    ) -> Result<QuantizedWeight, GgufError> {
-        let info = self.tensor_info(name)?;
-        if info.shape.len() != 2 {
-            return Err(GgufError::Shape(format!(
-                "quantized weight '{name}' must be 2D, got {:?}",
-                info.shape
-            )));
-        }
-        let (rows, cols) = (info.shape[0], info.shape[1]);
-        let bytes = self.tensor_bytes(name)?;
-
-        match info.ggml_type {
-            GgufType::Q4K => {
-                if !cols.is_multiple_of(QK_K) {
-                    return Err(GgufError::Shape(format!(
-                        "Q4_K weight '{name}' cols {cols} not divisible by {QK_K}"
-                    )));
-                }
-                let blocks_per_row = cols / QK_K;
-                let row_bytes = blocks_per_row * Q4_K_BLOCK_BYTES;
-                let words_per_row = row_bytes / 4;
-                let mut words = Vec::with_capacity(rows * words_per_row);
-                for &chunk in bytes.as_chunks::<4>().0 {
-                    words.push(u32::from_le_bytes(chunk));
-                }
-                let packed = Tensor::from_u32(&words, &[rows, words_per_row], budget)?;
-                Ok(QuantizedWeight::from_parts(
-                    QuantScheme::GgufQ4K,
-                    rows,
-                    cols,
-                    packed,
-                    None,
-                    None,
-                )?)
+    /// Load tensor `name` in its native `DType` (`F32`, `Bf16`, or `Fp8E4m3`),
+    /// charged to `budget`.
+    pub fn read_tensor_native(&self, name: &str, budget: &Budget) -> Result<Tensor, IoError> {
+        let info = self
+            .tensor_info(name)
+            .ok_or_else(|| IoError::new(format!("gguf: missing tensor `{name}`")))?;
+        let raw = self.tensor_bytes(info);
+        match info.dtype {
+            GgufDtype::F32 => self.read_tensor_f32(name, budget),
+            GgufDtype::Bf16 => {
+                let bits: Vec<u16> = raw
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| u16::from_le_bytes(c))
+                    .collect();
+                Tensor::from_bf16_bits(&bits, &info.shape, budget)
+                    .map_err(|e| IoError::core(format!("gguf: allocating bf16 `{name}`"), e))
             }
-            GgufType::Q6K => {
-                if !cols.is_multiple_of(QK_K) {
-                    return Err(GgufError::Shape(format!(
-                        "Q6_K weight '{name}' cols {cols} not divisible by {QK_K}"
-                    )));
-                }
-                let blocks_per_row = cols / QK_K;
-                let row_bytes = blocks_per_row * Q6_K_BLOCK_BYTES;
-                let words_per_row = row_bytes.div_ceil(4);
-                let mut words = vec![0u32; rows * words_per_row];
-                for r in 0..rows {
-                    let row_slice = &bytes[r * row_bytes..(r + 1) * row_bytes];
-                    let dst_row = &mut words[r * words_per_row..(r + 1) * words_per_row];
-                    for (bi, &b) in row_slice.iter().enumerate() {
-                        dst_row[bi / 4] |= u32::from(b) << ((bi % 4) * 8);
-                    }
-                }
-                let packed = Tensor::from_u32(&words, &[rows, words_per_row], budget)?;
-                Ok(QuantizedWeight::from_parts(
-                    QuantScheme::GgufQ6K,
-                    rows,
-                    cols,
-                    packed,
-                    None,
-                    None,
-                )?)
-            }
-            GgufType::Q8_0 => {
-                let dense = self.read_tensor_f32(name, budget)?;
-                Ok(QuantizedWeight::quantize(
-                    &dense,
-                    QuantScheme::Int8PerChannel,
-                    budget,
-                )?)
-            }
-            other => Err(GgufError::Shape(format!(
-                "tensor '{name}' type {other:?} is not a quantized GGUF weight"
+            GgufDtype::F8E4m3 => Tensor::from_fp8_bits(raw, &info.shape, budget)
+                .map_err(|e| IoError::core(format!("gguf: allocating fp8 `{name}`"), e)),
+            other => Err(IoError::new(format!(
+                "gguf: tensor `{name}` dtype {other:?} has no native ojas DType; use read_tensor_f32"
             ))),
         }
     }
+
+    /// Load every tensor in the file as `F32`, charged to `budget`.
+    pub fn read_all_f32(&self, budget: &Budget) -> Result<BTreeMap<String, Tensor>, IoError> {
+        let mut out = BTreeMap::new();
+        for info in &self.tensors {
+            let t = self.read_tensor_f32(&info.name, budget)?;
+            debug_assert_eq!(t.dtype(), DType::F32);
+            out.insert(info.name.clone(), t);
+        }
+        Ok(out)
+    }
 }
 
-/// Descriptor for encoding a tensor into a GGUF v3 byte stream (for tests/export).
+/// One tensor entry for [`encode_gguf`].
 pub struct GgufTensorOut<'a> {
     /// Tensor name.
     pub name: &'a str,
-    /// Row-major `[outer, ..., inner]` shape.
+    /// Row-major shape (`[outer, ..., inner]`).
     pub shape: &'a [usize],
-    /// GGML element or block quantization type.
-    pub ggml_type: GgufType,
+    /// GGUF element type.
+    pub dtype: GgufDtype,
     /// Raw little-endian tensor payload bytes.
     pub data: &'a [u8],
 }
@@ -710,209 +651,101 @@ fn write_gguf_str(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(s.as_bytes());
 }
 
-fn write_gguf_value(out: &mut Vec<u8>, v: &GgufValue) {
+fn write_gguf_val(out: &mut Vec<u8>, v: &GgufValue) -> Result<(), IoError> {
     match v {
-        GgufValue::U8(x) => {
-            out.extend_from_slice(&0u32.to_le_bytes());
-            out.push(*x);
-        }
-        GgufValue::I8(x) => {
-            out.extend_from_slice(&1u32.to_le_bytes());
-            out.push(*x as u8);
-        }
-        GgufValue::U16(x) => {
-            out.extend_from_slice(&2u32.to_le_bytes());
-            out.extend_from_slice(&x.to_le_bytes());
-        }
-        GgufValue::I16(x) => {
-            out.extend_from_slice(&3u32.to_le_bytes());
-            out.extend_from_slice(&x.to_le_bytes());
-        }
-        GgufValue::U32(x) => {
-            out.extend_from_slice(&4u32.to_le_bytes());
-            out.extend_from_slice(&x.to_le_bytes());
-        }
-        GgufValue::I32(x) => {
-            out.extend_from_slice(&5u32.to_le_bytes());
-            out.extend_from_slice(&x.to_le_bytes());
-        }
-        GgufValue::F32(x) => {
-            out.extend_from_slice(&6u32.to_le_bytes());
-            out.extend_from_slice(&x.to_bits().to_le_bytes());
-        }
-        GgufValue::Bool(x) => {
-            out.extend_from_slice(&7u32.to_le_bytes());
-            out.push(u8::from(*x));
-        }
-        GgufValue::String(s) => {
-            out.extend_from_slice(&8u32.to_le_bytes());
-            write_gguf_str(out, s);
-        }
-        GgufValue::U64(x) => {
-            out.extend_from_slice(&10u32.to_le_bytes());
-            out.extend_from_slice(&x.to_le_bytes());
-        }
-        GgufValue::I64(x) => {
-            out.extend_from_slice(&11u32.to_le_bytes());
-            out.extend_from_slice(&x.to_le_bytes());
-        }
-        GgufValue::F64(x) => {
-            out.extend_from_slice(&12u32.to_le_bytes());
-            out.extend_from_slice(&x.to_bits().to_le_bytes());
-        }
-        GgufValue::Array(arr) => {
-            out.extend_from_slice(&9u32.to_le_bytes());
-            // Encode array of U32 or String (extend as needed).
-            let elem_type: u32 = match arr.first() {
-                Some(GgufValue::String(_)) => 8,
-                Some(GgufValue::F32(_)) => 6,
-                _ => 4,
-            };
-            out.extend_from_slice(&elem_type.to_le_bytes());
-            out.extend_from_slice(&(arr.len() as u64).to_le_bytes());
-            for item in arr {
-                match item {
-                    GgufValue::String(s) => write_gguf_str(out, s),
-                    GgufValue::F32(x) => out.extend_from_slice(&x.to_bits().to_le_bytes()),
-                    GgufValue::U32(x) => out.extend_from_slice(&x.to_le_bytes()),
-                    _ => {}
+        GgufValue::U8(x) => out.push(*x),
+        GgufValue::I8(x) => out.push(*x as u8),
+        GgufValue::U16(x) => out.extend_from_slice(&x.to_le_bytes()),
+        GgufValue::I16(x) => out.extend_from_slice(&x.to_le_bytes()),
+        GgufValue::U32(x) => out.extend_from_slice(&x.to_le_bytes()),
+        GgufValue::I32(x) => out.extend_from_slice(&x.to_le_bytes()),
+        GgufValue::F32(x) => out.extend_from_slice(&x.to_bits().to_le_bytes()),
+        GgufValue::Bool(x) => out.push(u8::from(*x)),
+        GgufValue::String(s) => write_gguf_str(out, s),
+        GgufValue::U64(x) => out.extend_from_slice(&x.to_le_bytes()),
+        GgufValue::I64(x) => out.extend_from_slice(&x.to_le_bytes()),
+        GgufValue::F64(x) => out.extend_from_slice(&x.to_bits().to_le_bytes()),
+        GgufValue::Array(items) => {
+            let elem_ty = items.first().map_or(4u32, GgufValue::type_id);
+            out.extend_from_slice(&elem_ty.to_le_bytes());
+            out.extend_from_slice(&(items.len() as u64).to_le_bytes());
+            for item in items {
+                if item.type_id() != elem_ty {
+                    return Err(IoError::new("gguf: heterogeneous array in encode_gguf"));
                 }
+                write_gguf_val(out, item)?;
             }
         }
     }
+    Ok(())
 }
 
-/// Encode metadata and tensors into a valid GGUF v3 byte buffer.
+/// Encode a valid GGUF v2 or v3 byte buffer with 32-byte aligned tensor payloads.
 pub fn encode_gguf(
+    version: u32,
     metadata: &[(&str, GgufValue)],
     tensors: &[GgufTensorOut<'_>],
-) -> Result<Vec<u8>, GgufError> {
+) -> Result<Vec<u8>, IoError> {
+    if !matches!(version, 2 | 3) {
+        return Err(IoError::new(format!(
+            "gguf: encode_gguf only supports versions 2 and 3, got {version}"
+        )));
+    }
+    let alignment = DEFAULT_GGUF_ALIGNMENT;
     let mut out = Vec::new();
-    out.extend_from_slice(&GGUF_MAGIC);
-    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(GGUF_MAGIC);
+    out.extend_from_slice(&version.to_le_bytes());
     out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
     out.extend_from_slice(&(metadata.len() as u64).to_le_bytes());
+
     for (k, v) in metadata {
         write_gguf_str(&mut out, k);
-        write_gguf_value(&mut out, v);
+        out.extend_from_slice(&v.type_id().to_le_bytes());
+        write_gguf_val(&mut out, v)?;
     }
 
-    let align = GGUF_DEFAULT_ALIGNMENT;
-    let mut rel_offset = 0usize;
-    let mut offsets = Vec::with_capacity(tensors.len());
+    // Compute aligned relative offsets and validate payload lengths.
+    let mut rel_offsets = Vec::with_capacity(tensors.len());
+    let mut cur_rel = 0usize;
     for t in tensors {
-        let want_bytes = t.ggml_type.byte_len(t.shape)?;
-        if t.data.len() != want_bytes {
-            return Err(GgufError::Shape(format!(
-                "tensor '{}' data len {} != expected {}",
-                t.name,
-                t.data.len(),
-                want_bytes
+        if t.shape.is_empty() || t.shape.contains(&0) {
+            return Err(IoError::new(format!(
+                "gguf: tensor `{}` has invalid shape {:?}",
+                t.name, t.shape
             )));
         }
-        offsets.push(rel_offset);
+        let n: usize = t.shape.iter().product();
+        let expected_bytes = t.dtype.byte_len(n)?;
+        if t.data.len() != expected_bytes {
+            return Err(IoError::new(format!(
+                "gguf: tensor `{}` data length {} != expected {expected_bytes}",
+                t.name,
+                t.data.len()
+            )));
+        }
+        rel_offsets.push(cur_rel);
+        cur_rel = align_up(cur_rel + expected_bytes, alignment)?;
+    }
+
+    for (t, &rel) in tensors.iter().zip(&rel_offsets) {
         write_gguf_str(&mut out, t.name);
         out.extend_from_slice(&(t.shape.len() as u32).to_le_bytes());
-        // GGUF stores dims reversed (innermost first).
+        // Write inner-first (`ne[0]` fastest-varying).
         for &d in t.shape.iter().rev() {
             out.extend_from_slice(&(d as u64).to_le_bytes());
         }
-        out.extend_from_slice(&(t.ggml_type as u32).to_le_bytes());
-        out.extend_from_slice(&(rel_offset as u64).to_le_bytes());
-        rel_offset += want_bytes;
-        let rem = rel_offset % align;
-        if rem != 0 {
-            rel_offset += align - rem;
-        }
+        out.extend_from_slice(&t.dtype.to_u32().to_le_bytes());
+        out.extend_from_slice(&(rel as u64).to_le_bytes());
     }
 
-    let rem = out.len() % align;
-    if rem != 0 {
-        out.resize(out.len() + (align - rem), 0);
-    }
-    let data_start = out.len();
-    for (t, off) in tensors.iter().zip(offsets.iter()) {
-        let target = data_start + *off;
+    let data_start = align_up(out.len(), alignment)?;
+    out.resize(data_start, 0);
+    for (t, &rel) in tensors.iter().zip(&rel_offsets) {
+        let target = data_start + rel;
         if out.len() < target {
             out.resize(target, 0);
         }
         out.extend_from_slice(t.data);
     }
     Ok(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use ojas_core::{quantize_q4_k_block, quantize_q6_k_block};
-
-    #[test]
-    fn gguf_round_trip_f32_q4k_q6k_and_malformed_refusal() {
-        let budget = Budget::new(16 << 20);
-        let f32_vals = [1.0f32, -2.5, 0.25, 3.75];
-        let f32_bytes: Vec<u8> = f32_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-
-        let src_row: [f32; QK_K] = std::array::from_fn(|i| ((i as f32) - 128.0) * 0.01);
-        let q4_block = quantize_q4_k_block(&src_row).unwrap();
-        let q6_block = quantize_q6_k_block(&src_row).unwrap();
-
-        let encoded = encode_gguf(
-            &[
-                ("general.architecture", GgufValue::String("llama".into())),
-                ("llama.embedding_length", GgufValue::U32(256)),
-            ],
-            &[
-                GgufTensorOut {
-                    name: "norm.weight",
-                    shape: &[4],
-                    ggml_type: GgufType::F32,
-                    data: &f32_bytes,
-                },
-                GgufTensorOut {
-                    name: "blk.0.wq.weight",
-                    shape: &[1, 256],
-                    ggml_type: GgufType::Q4K,
-                    data: &q4_block,
-                },
-                GgufTensorOut {
-                    name: "blk.0.wk.weight",
-                    shape: &[1, 256],
-                    ggml_type: GgufType::Q6K,
-                    data: &q6_block,
-                },
-            ],
-        )
-        .unwrap();
-
-        let gf = GgufFile::parse(encoded.clone()).unwrap();
-        assert_eq!(gf.version(), 3);
-        assert_eq!(
-            gf.metadata()
-                .get("general.architecture")
-                .and_then(GgufValue::as_str),
-            Some("llama")
-        );
-        let norm = gf.read_tensor_f32("norm.weight", &budget).unwrap();
-        assert_eq!(norm.f32_slice().unwrap(), &f32_vals);
-
-        let wq = gf
-            .read_quantized_weight("blk.0.wq.weight", &budget)
-            .unwrap();
-        assert_eq!(wq.scheme(), QuantScheme::GgufQ4K);
-        assert_eq!(wq.rows(), 1);
-        assert_eq!(wq.cols(), 256);
-
-        let wk = gf
-            .read_quantized_weight("blk.0.wk.weight", &budget)
-            .unwrap();
-        assert_eq!(wk.scheme(), QuantScheme::GgufQ6K);
-        assert_eq!(wk.rows(), 1);
-        assert_eq!(wk.cols(), 256);
-
-        // Truncated GGUF must fail closed with Malformed.
-        assert!(matches!(
-            GgufFile::parse(encoded[..encoded.len() - 10].to_vec()),
-            Err(GgufError::Malformed(_))
-        ));
-    }
 }

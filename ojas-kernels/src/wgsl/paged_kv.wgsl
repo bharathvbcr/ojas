@@ -1,240 +1,437 @@
-// Paged KV cache write and paged causal attention kernels (F32, Bf16, Q8).
-//
-// Bindings:
-//   2: pkv_src     (read,  array<f32>) - src [N, Hkv, D] (write) or q [B, Tq, H, D] (attn)
-//   3: pkv_k_pool  (read,  array<u32>) - K pool (attn)
-//   4: pkv_v_pool  (read,  array<u32>) - V pool (attn)
-//   5: pkv_idx0    (read,  array<u32>) - slot_mapping [N] (write) or block_tables [B, max_blk] (attn)
-//   6: pkv_idx1    (read,  array<u32>) - seq_lens [B] (attn)
-//   7: pkv_pool_rw (rw,    array<u32>) - mutable pool (write)
-//   8: pkv_out     (rw,    array<f32>) - output [B, Tq, H, D] (attn)
+// Low-precision KV-cache write/read (F32/BF16/FP8 E4M3FN) and paged KV-cache
+// write and attention kernels.
 
-@group(0) @binding(2) var<storage, read> pkv_src: array<f32>;
-@group(0) @binding(3) var<storage, read> pkv_k_pool: array<u32>;
-@group(0) @binding(4) var<storage, read> pkv_v_pool: array<u32>;
-@group(0) @binding(5) var<storage, read> pkv_idx0: array<u32>;
-@group(0) @binding(6) var<storage, read> pkv_idx1: array<u32>;
-@group(0) @binding(7) var<storage, read_write> pkv_pool_rw: array<u32>;
-@group(0) @binding(8) var<storage, read_write> pkv_out: array<f32>;
+@group(0) @binding(2) var<storage, read> p_a: array<f32>;
+@group(0) @binding(3) var<storage, read> p_b: array<u32>;
+@group(0) @binding(4) var<storage, read> p_c: array<u32>;
+@group(0) @binding(5) var<storage, read> p_d: array<u32>;
+@group(0) @binding(6) var<storage, read> p_e: array<u32>;
+@group(0) @binding(7) var<storage, read> p_f: array<u32>;
+@group(0) @binding(8) var<storage, read_write> p_out_u32: array<u32>;
+@group(0) @binding(9) var<storage, read_write> p_out_f32: array<f32>;
 
-// pw(0) = N * Hkv * D
-// pw(1) = Hkv * D (token stride in f32)
-// pw(2) = total_slots (num_blocks * block_size)
-@compute @workgroup_size(256)
-fn paged_kv_write_f32(
-    @builtin(workgroup_id) wg: vec3<u32>,
-    @builtin(num_workgroups) nwg: vec3<u32>,
-    @builtin(local_invocation_index) lid: u32,
-) {
-    let idx = flat_group(wg, nwg) * 256u + lid;
-    let total = pw(0u);
-    if (idx >= total) { return; }
-    let tok_stride = pw(1u);
-    let total_slots = pw(2u);
-    let n = idx / tok_stride;
-    let rem = idx % tok_stride;
-    let slot = pkv_idx0[n];
-    if (slot >= total_slots) { raise(); return; }
-    let v = pkv_src[idx];
-    report(v);
-    pkv_pool_rw[slot * tok_stride + rem] = bitcast<u32>(v);
-}
+const P_LANES: u32 = 64u;
+const P_MAX_SPLIT: u32 = 1024u;
+const P_MAX_D: u32 = 256u;
 
-// pw(0) = N * (Hkv * D / 2) (bf16 pairs; requires (Hkv * D) % 2 == 0)
-// pw(1) = Hkv * D / 2 (u32 words per token)
-// pw(2) = total_slots
-@compute @workgroup_size(256)
-fn paged_kv_write_bf16(
-    @builtin(workgroup_id) wg: vec3<u32>,
-    @builtin(num_workgroups) nwg: vec3<u32>,
-    @builtin(local_invocation_index) lid: u32,
-) {
-    let idx = flat_group(wg, nwg) * 256u + lid;
-    let total_pairs = pw(0u);
-    if (idx >= total_pairs) { return; }
-    let words_per_tok = pw(1u);
-    let total_slots = pw(2u);
-    let n = idx / words_per_tok;
-    let rem = idx % words_per_tok;
-    let slot = pkv_idx0[n];
-    if (slot >= total_slots) { raise(); return; }
-    let v0 = pkv_src[idx * 2u];
-    let v1 = pkv_src[idx * 2u + 1u];
-    report(v0);
-    report(v1);
-    let b0 = bf16_bits(bitcast<u32>(v0));
-    let b1 = bf16_bits(bitcast<u32>(v1));
-    pkv_pool_rw[slot * words_per_tok + rem] = (b0 & 0xffffu) | ((b1 & 0xffffu) << 16u);
-}
+var<workgroup> pq_s: array<f32, P_MAX_D>;
+var<workgroup> pp_s: array<f32, P_MAX_SPLIT>;
+var<workgroup> p_red: array<f32, P_LANES>;
+var<workgroup> p_red_has: array<u32, P_LANES>;
 
-// pw(0) = N * Hkv (one thread per (token, kv_head))
-// pw(1) = Hkv
-// pw(2) = D (head_dim)
-// pw(3) = last_dim (1 + ceil(D / 4))
-// pw(4) = total_slots
-@compute @workgroup_size(256)
-fn paged_kv_write_q8(
-    @builtin(workgroup_id) wg: vec3<u32>,
-    @builtin(num_workgroups) nwg: vec3<u32>,
-    @builtin(local_invocation_index) lid: u32,
-) {
-    let idx = flat_group(wg, nwg) * 256u + lid;
-    let total = pw(0u);
-    if (idx >= total) { return; }
-    let hkv = pw(1u);
-    let d = pw(2u);
-    let last_dim = pw(3u);
-    let total_slots = pw(4u);
-    let n = idx / hkv;
-    let h = idx % hkv;
-    let slot = pkv_idx0[n];
-    if (slot >= total_slots) { raise(); return; }
-    let src_base = idx * d;
-    let dst_base = (slot * hkv + h) * last_dim;
-    var max_abs = 0.0;
-    for (var k = 0u; k < d; k = k + 1u) {
-        let v = pkv_src[src_base + k];
-        report(v);
-        max_abs = max(max_abs, abs(v));
-    }
-    let scale = select(0.0, max_abs / 127.0, max_abs > 0.0);
-    let inv = select(0.0, 1.0 / scale, scale > 0.0);
-    pkv_pool_rw[dst_base] = bitcast<u32>(scale);
-    let n_words = (d + 3u) / 4u;
-    for (var w = 0u; w < n_words; w = w + 1u) {
-        var packed = 0u;
-        for (var lane = 0u; lane < 4u; lane = lane + 1u) {
-            let k = w * 4u + lane;
-            if (k < d) {
-                let q = clamp(round(pkv_src[src_base + k] * inv), -127.0, 127.0);
-                let qi = i32(q);
-                packed = packed | ((u32(qi) & 0xffu) << (lane * 8u));
+fn p_wg_max(lane: u32, x: f32, has: bool) -> f32 {
+    p_red[lane] = x;
+    p_red_has[lane] = select(0u, 1u, has);
+    workgroupBarrier();
+    for (var w = P_LANES / 2u; w > 0u; w = w / 2u) {
+        if (lane < w) {
+            if (p_red_has[lane + w] != 0u) {
+                if (p_red_has[lane] != 0u) {
+                    p_red[lane] = max(p_red[lane], p_red[lane + w]);
+                } else {
+                    p_red[lane] = p_red[lane + w];
+                    p_red_has[lane] = 1u;
+                }
             }
         }
-        pkv_pool_rw[dst_base + 1u + w] = packed;
+        workgroupBarrier();
     }
+    let r = p_red[0];
+    workgroupBarrier();
+    return r;
 }
 
-fn pkv_load_elem(is_k: bool, slot: u32, kv_h: u32, k: u32, hkv: u32, d: u32, page_dtype: u32) -> f32 {
-    if (page_dtype == 0u) {
-        let idx = (slot * hkv + kv_h) * d + k;
-        let w = select(pkv_v_pool[idx], pkv_k_pool[idx], is_k);
-        let v = bitcast<f32>(w);
-        report(v);
-        return v;
-    } else if (page_dtype == 1u) {
-        let idx = (slot * hkv + kv_h) * d + k;
-        let word = select(pkv_v_pool[idx >> 1u], pkv_k_pool[idx >> 1u], is_k);
-        let bits = (word >> ((idx & 1u) * 16u)) & 0xffffu;
-        let v = bitcast<f32>(bits << 16u);
-        report(v);
-        return v;
-    } else {
-        let last_dim = 1u + (d + 3u) / 4u;
-        let base = (slot * hkv + kv_h) * last_dim;
-        let sc_w = select(pkv_v_pool[base], pkv_k_pool[base], is_k);
-        let scale = bitcast<f32>(sc_w);
-        report(scale);
-        let q_w = select(pkv_v_pool[base + 1u + (k >> 2u)], pkv_k_pool[base + 1u + (k >> 2u)], is_k);
-        let byte_u = (q_w >> ((k & 3u) * 8u)) & 0xffu;
-        let qi = bitcast<i32>(byte_u << 24u) >> 24u;
-        return f32(qi) * scale;
+fn p_wg_sum(lane: u32, x: f32) -> f32 {
+    p_red[lane] = x;
+    workgroupBarrier();
+    for (var w = P_LANES / 2u; w > 0u; w = w / 2u) {
+        if (lane < w) { p_red[lane] = p_red[lane] + p_red[lane + w]; }
+        workgroupBarrier();
     }
+    let r = p_red[0];
+    workgroupBarrier();
+    return r;
 }
 
-// pw(0) = B * Tq * H (one thread per query row)
-// pw(1) = Tq
-// pw(2) = H
-// pw(3) = Hkv
-// pw(4) = D
-// pw(5) = block_size
-// pw(6) = max_blocks_per_seq
-// pw(7) = num_blocks
-// pw(8) = page_dtype (0=F32, 1=Bf16, 2=Q8)
-// pw(9) = window (0 = no window)
-// pw(10) = bitcast<u32>(scale)
-@compute @workgroup_size(256)
-fn paged_attn_fwd(
+fn fp8_to_f32(b: u32) -> f32 {
+    let sign = (b & 0x80u) << 24u;
+    let exp = (b >> 3u) & 0x0fu;
+    let mant = b & 0x07u;
+    if (exp == 0u) {
+        if (mant == 0u) { return bitcast<f32>(sign); }
+        let v = f32(mant) * (1.0 / 512.0);
+        return select(v, -v, sign != 0u);
+    }
+    if (exp == 0x0fu && mant == 0x07u) {
+        raise();
+        return bitcast<f32>(sign | 0x7fc00000u);
+    }
+    return bitcast<f32>(sign | ((exp + 120u) << 23u) | (mant << 20u));
+}
+
+fn f32_to_fp8(x: f32) -> u32 {
+    let bits = bitcast<u32>(x);
+    let sign = (bits >> 24u) & 0x80u;
+    let abs_bits = bits & 0x7fffffffu;
+    if (abs_bits >= 0x7f800000u) { return sign | 0x7fu; }
+    let abs_x = bitcast<f32>(abs_bits);
+    if (abs_x == 0.0) { return sign; }
+    if (abs_x >= 448.0) { return sign | 0x7eu; }
+    let f32_exp = i32((abs_bits >> 23u) & 0xffu) - 127;
+    let f32_mant = abs_bits & 0x007fffffu;
+    if (f32_exp >= -6) {
+        var e4 = u32(f32_exp + 7);
+        let low = f32_mant & 0x000fffffu;
+        let half = 0x00080000u;
+        var m3 = f32_mant >> 20u;
+        if (low > half || (low == half && (m3 & 1u) != 0u)) {
+            m3 = m3 + 1u;
+            if (m3 == 8u) {
+                m3 = 0u;
+                e4 = e4 + 1u;
+            }
+        }
+        if (e4 > 15u || (e4 == 15u && m3 >= 7u)) { return sign | 0x7eu; }
+        return sign | (e4 << 3u) | m3;
+    }
+    if (f32_exp < -10) { return sign; }
+    let sig = (1u << 23u) | f32_mant;
+    let shift = u32(14 - f32_exp);
+    let mask = (1u << shift) - 1u;
+    let half = 1u << (shift - 1u);
+    let low = sig & mask;
+    var m = sig >> shift;
+    if (low > half || (low == half && (m & 1u) != 0u)) {
+        m = m + 1u;
+    }
+    return sign | m;
+}
+
+// Read element `idx` from k_pool (which == 0) or v_pool (which == 1) with
+// dtype: 0 = F32, 1 = BF16, 2 = FP8 E4M3FN.
+fn ld_kv(which: u32, idx: u32, dtype: u32) -> f32 {
+    if (dtype == 0u) {
+        let w = select(p_b[idx], p_c[idx], which != 0u);
+        if ((w & 0x7f800000u) == 0x7f800000u) { raise(); }
+        return bitcast<f32>(w);
+    }
+    if (dtype == 1u) {
+        let word = select(p_b[idx >> 1u], p_c[idx >> 1u], which != 0u);
+        let w = ((word >> ((idx & 1u) * 16u)) & 0xffffu) << 16u;
+        if ((w & 0x7f800000u) == 0x7f800000u) { raise(); }
+        return bitcast<f32>(w);
+    }
+    let word = select(p_b[idx >> 2u], p_c[idx >> 2u], which != 0u);
+    let b = (word >> ((idx & 3u) * 8u)) & 0xffu;
+    return fp8_to_f32(b);
+}
+
+// Pack 1 (F32), 2 (BF16), or 4 (FP8) elements starting at `base` in `p_a` into a u32.
+fn pack_src_word(base: u32, dtype: u32) -> u32 {
+    if (dtype == 0u) {
+        return bitcast<u32>(p_a[base]);
+    }
+    if (dtype == 1u) {
+        let lo = bf16_bits(bitcast<u32>(p_a[base]));
+        let hi = bf16_bits(bitcast<u32>(p_a[base + 1u]));
+        return lo | (hi << 16u);
+    }
+    let b0 = f32_to_fp8(p_a[base]);
+    let b1 = f32_to_fp8(p_a[base + 1u]);
+    let b2 = f32_to_fp8(p_a[base + 2u]);
+    let b3 = f32_to_fp8(p_a[base + 3u]);
+    return b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+}
+
+// kv_write_typed: writes F32 src [B, Tn, row] into BF16 or FP8 ring cache
+// dst [B, Tcap, row] in whole u32 words.
+// Bindings: p_a (src f32), p_d (status_in), p_out_u32 (cache).
+// Words: 0 total_words, 1 per_src_words (Tn * row_words),
+// 2 per_dst_words (Tcap * row_words), 3 at % Tcap, 4 row_words, 5 Tcap,
+// 6 dtype (1 = BF16, 2 = FP8), 7 elems_per_word (2 or 4).
+@compute @workgroup_size(256, 1, 1)
+fn kv_write_typed(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(num_workgroups) nwg: vec3<u32>,
-    @builtin(local_invocation_index) lid: u32,
+    @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
-    let row = flat_group(wg, nwg) * 256u + lid;
-    let total = pw(0u);
-    if (row >= total) { return; }
+    let i = flat_group(wg, nwg) * 256u + lid.x;
+    if (i >= pw(0u)) { return; }
+    if ((p_d[0] | p_d[1] | p_d[2] | p_d[3]) != 0u) {
+        if (i == 0u) { raise(); }
+        return;
+    }
+    let per_src = pw(1u);
+    let per_dst = pw(2u);
+    let at_mod = pw(3u);
+    let row_words = pw(4u);
+    let cap = pw(5u);
+    let dtype = pw(6u);
+    let epw = pw(7u);
+
+    let b = i / per_src;
+    let r = i % per_src;
+    let t = r / row_words;
+    let w = r % row_words;
+    let slot = (at_mod + t) % cap;
+    let dst_idx = b * per_dst + slot * row_words + w;
+    p_out_u32[dst_idx] = pack_src_word(i * epw, dtype);
+}
+
+// cattn_typed_split: split-key cached attention reading BF16/FP8 caches.
+// Bindings: p_a (q f32), p_b (k_cache u32), p_c (v_cache u32), p_out_f32 (part).
+// Words: same 0..12 as cattn_split, plus 13 cache_dtype (1 = BF16, 2 = FP8).
+@compute @workgroup_size(64, 1, 1)
+fn cattn_typed_split(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
     let tq = pw(1u);
     let heads = pw(2u);
-    let hkv = pw(3u);
-    let d = pw(4u);
-    let block_size = pw(5u);
-    let max_blocks = pw(6u);
-    let num_blocks = pw(7u);
-    let page_dtype = pw(8u);
-    let window = pw(9u);
-    let scale = pf(10u);
+    let kv_heads = pw(3u);
+    let dim = pw(4u);
+    let cap = pw(5u);
+    let kv_len = pw(6u);
+    let split = pw(7u);
+    let splits = pw(8u);
+    let scale = pf(9u);
+    let s = wg.x;
+    let rh = wg.y + pw(10u);
+    let i = rh / heads;
+    let h = rh % heads;
+    let b = wg.z;
+    let lane = lid.x;
+    let dtype = pw(13u);
 
-    let h = row % heads;
-    let bi = row / heads;
-    let i = bi % tq;
-    let b = bi / tq;
-    let group = heads / hkv;
-    let kv_h = h / group;
-
-    let sl = pkv_idx1[b];
-    if (sl < tq) { raise(); return; }
-    let pos = sl - tq + i;
-    var start = 0u;
-    if (window > 0u && window <= pos) {
-        start = pos + 1u - window;
+    if (dim > P_MAX_D || kv_heads == 0u || heads == 0u) {
+        if (lane == 0u) { raise(); }
+        return;
     }
-
-    let q_off = row * d;
-    for (var k = 0u; k < d; k = k + 1u) {
-        report(pkv_src[q_off + k]);
-        pkv_out[q_off + k] = 0.0;
+    if ((heads % kv_heads) != 0u) {
+        if (lane == 0u) { raise(); }
+        return;
     }
-
-    // Pass 1: find max score for numerical stability.
-    var max_score = -3.40282347e+38;
-    for (var j = start; j <= pos; j = j + 1u) {
-        let lb = j / block_size;
-        if (lb >= max_blocks) { raise(); return; }
-        let phys = pkv_idx0[b * max_blocks + lb];
-        if (phys >= num_blocks) { raise(); return; }
-        let slot = phys * block_size + (j % block_size);
+    let pos = kv_len - tq + i;
+    let window = pw(11u);
+    var lo = 0u;
+    if (window > 0u && pos + 1u > window) { lo = pos + 1u - window; }
+    let first = pw(12u) + s * split;
+    let start = max(first, lo);
+    let end = min(first + split, pos + 1u);
+    let base = (((b * tq + i) * heads + h) * splits + s) * (dim + 2u);
+    if (start >= end) {
+        if (lane == 0u) {
+            p_out_f32[base] = 0.0;
+            p_out_f32[base + 1u] = 0.0;
+        }
+        for (var d = lane; d < dim; d = d + P_LANES) {
+            p_out_f32[base + 2u + d] = 0.0;
+        }
+        return;
+    }
+    let qbase = ((b * tq + i) * heads + h) * dim;
+    for (var d = lane; d < dim; d = d + P_LANES) {
+        pq_s[d] = p_a[qbase + d];
+    }
+    workgroupBarrier();
+    let kvh = h / (heads / kv_heads);
+    let row = kv_heads * dim;
+    let kvbase = (b * cap) * row + kvh * dim;
+    var peak = 0.0;
+    var has_peak = false;
+    for (var j = start + lane; j < end; j = j + P_LANES) {
+        let kb = kvbase + (j % cap) * row;
         var dot = 0.0;
-        for (var k = 0u; k < d; k = k + 1u) {
-            let kv = pkv_load_elem(true, slot, kv_h, k, hkv, d, page_dtype);
-            dot = dot + pkv_src[q_off + k] * kv;
+        for (var d = 0u; d < dim; d = d + 1u) {
+            dot = dot + pq_s[d] * ld_kv(0u, kb + d, dtype);
         }
-        let s = dot * scale;
-        report(s);
-        max_score = max(max_score, s);
+        let sc = dot * scale;
+        report(sc);
+        pp_s[j - start] = sc;
+        if (has_peak) {
+            peak = max(peak, sc);
+        } else {
+            peak = sc;
+            has_peak = true;
+        }
+    }
+    let m = p_wg_max(lane, peak, has_peak);
+    var acc_l = 0.0;
+    for (var j = start + lane; j < end; j = j + P_LANES) {
+        let p = exp(pp_s[j - start] - m);
+        pp_s[j - start] = p;
+        acc_l = acc_l + p;
+    }
+    let l = p_wg_sum(lane, acc_l);
+    for (var d = lane; d < dim; d = d + P_LANES) {
+        var acc = 0.0;
+        for (var j = start; j < end; j = j + 1u) {
+            acc = acc + pp_s[j - start] * ld_kv(1u, kvbase + (j % cap) * row + d, dtype);
+        }
+        p_out_f32[base + 2u + d] = acc;
+    }
+    if (lane == 0u) {
+        p_out_f32[base] = m;
+        p_out_f32[base + 1u] = l;
+    }
+}
+
+// paged_kv_write: writes F32 src [n_tokens, kv_heads, head_dim] into paged pool
+// [num_blocks, block_size, kv_heads, head_dim] (F32, BF16, or FP8) via slot_mapping.
+// Bindings: p_a (src f32), p_b (slot_mapping u32), p_d (status_in), p_out_u32 (pool).
+// Words: 0 total_words, 1 row_words, 2 dtype (0/1/2), 3 elems_per_word (1/2/4).
+@compute @workgroup_size(256, 1, 1)
+fn paged_kv_write(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let i = flat_group(wg, nwg) * 256u + lid.x;
+    if (i >= pw(0u)) { return; }
+    if ((p_d[0] | p_d[1] | p_d[2] | p_d[3]) != 0u) {
+        if (i == 0u) { raise(); }
+        return;
+    }
+    let row_words = pw(1u);
+    let dtype = pw(2u);
+    let epw = pw(3u);
+
+    let tok = i / row_words;
+    let w = i % row_words;
+    let slot = p_b[tok];
+    p_out_u32[slot * row_words + w] = pack_src_word(i * epw, dtype);
+}
+
+// paged_attn: one workgroup per (query_token, head) on a folded grid.
+// Bindings: p_a (q f32), p_b (k_pool u32), p_c (v_pool u32),
+// p_d (block_tables u32), p_e (context_lens u32), p_f (query_offsets u32),
+// p_out_f32 (out f32).
+// Words: 0 total_rows (total_q * heads), 1 heads, 2 kv_heads, 3 head_dim,
+// 4 block_size, 5 max_blocks_per_seq, 6 scale_bits, 7 window (0 = none),
+// 8 dtype (0 = F32, 1 = BF16, 2 = FP8), 9 num_seqs.
+@compute @workgroup_size(64, 1, 1)
+fn paged_attn(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let row_id = flat_group(wg, nwg);
+    if (row_id >= pw(0u)) { return; }
+    let heads = pw(1u);
+    let kv_heads = pw(2u);
+    let dim = pw(3u);
+    let block_size = pw(4u);
+    let max_blocks = pw(5u);
+    let scale = pf(6u);
+    let window = pw(7u);
+    let dtype = pw(8u);
+    let num_seqs = pw(9u);
+    let lane = lid.x;
+
+    if (dim > P_MAX_D || kv_heads == 0u || heads == 0u || (heads % kv_heads) != 0u || num_seqs == 0u) {
+        if (lane == 0u) { raise(); }
+        return;
     }
 
-    // Pass 2: accumulate unnormalized softmax-weighted values directly into pkv_out.
-    var sum_exp = 0.0;
-    for (var j = start; j <= pos; j = j + 1u) {
-        let lb = j / block_size;
-        let phys = pkv_idx0[b * max_blocks + lb];
-        let slot = phys * block_size + (j % block_size);
-        var dot = 0.0;
-        for (var k = 0u; k < d; k = k + 1u) {
-            let kv = pkv_load_elem(true, slot, kv_h, k, hkv, d, page_dtype);
-            dot = dot + pkv_src[q_off + k] * kv;
-        }
-        let p = exp(dot * scale - max_score);
-        sum_exp = sum_exp + p;
-        for (var k = 0u; k < d; k = k + 1u) {
-            let vv = pkv_load_elem(false, slot, kv_h, k, hkv, d, page_dtype);
-            pkv_out[q_off + k] = pkv_out[q_off + k] + p * vv;
+    let tok = row_id / heads;
+    let h = row_id % heads;
+    let kvh = h / (heads / kv_heads);
+
+    // Binary search query_offsets[0..=num_seqs] for the sequence owning `tok`.
+    var lo_s = 0u;
+    var hi_s = num_seqs;
+    while (lo_s + 1u < hi_s) {
+        let mid = (lo_s + hi_s) >> 1u;
+        if (p_f[mid] <= tok) {
+            lo_s = mid;
+        } else {
+            hi_s = mid;
         }
     }
-    report(sum_exp);
-    let inv_sum = 1.0 / sum_exp;
-    for (var k = 0u; k < d; k = k + 1u) {
-        let out_v = pkv_out[q_off + k] * inv_sum;
-        report(out_v);
-        pkv_out[q_off + k] = out_v;
+    let seq_id = lo_s;
+    let q_start = p_f[seq_id];
+    let q_end = p_f[seq_id + 1u];
+    let tq = q_end - q_start;
+    let ctx_len = p_e[seq_id];
+    let q_pos = ctx_len - tq + (tok - q_start);
+    var lo = 0u;
+    if (window > 0u && q_pos + 1u > window) {
+        lo = q_pos + 1u - window;
     }
+    let qbase = row_id * dim;
+    for (var d = lane; d < dim; d = d + P_LANES) {
+        pq_s[d] = p_a[qbase + d];
+    }
+    workgroupBarrier();
+
+    let row_stride = kv_heads * dim;
+    let bt_base = seq_id * max_blocks;
+
+    var m = 0.0;
+    var has_m = false;
+    var l = 0.0;
+    var acc0 = 0.0;
+    var acc1 = 0.0;
+    var acc2 = 0.0;
+    var acc3 = 0.0;
+
+    let total_keys = q_pos + 1u - lo;
+    for (var tile = 0u; tile < total_keys; tile = tile + P_LANES) {
+        let j = lo + tile + lane;
+        let is_live = j <= q_pos;
+        var sc = 0.0;
+        if (is_live) {
+            let blk = p_d[bt_base + j / block_size];
+            let off = j % block_size;
+            let kbase = (blk * block_size + off) * row_stride + kvh * dim;
+            var dot = 0.0;
+            for (var d = 0u; d < dim; d = d + 1u) {
+                dot = dot + pq_s[d] * ld_kv(0u, kbase + d, dtype);
+            }
+            sc = dot * scale;
+            report(sc);
+        }
+        let tile_max = p_wg_max(lane, sc, is_live);
+        let new_m = select(tile_max, max(m, tile_max), has_m);
+        let alpha = select(0.0, exp(m - new_m), has_m);
+        let p = select(0.0, exp(sc - new_m), is_live);
+        pp_s[lane] = p;
+        let tile_l = p_wg_sum(lane, p);
+
+        l = l * alpha + tile_l;
+        acc0 = acc0 * alpha;
+        acc1 = acc1 * alpha;
+        acc2 = acc2 * alpha;
+        acc3 = acc3 * alpha;
+        m = new_m;
+        has_m = true;
+
+        let tile_end = min(P_LANES, total_keys - tile);
+        let d0 = lane;
+        let d1 = lane + P_LANES;
+        let d2 = lane + 2u * P_LANES;
+        let d3 = lane + 3u * P_LANES;
+        for (var t = 0u; t < tile_end; t = t + 1u) {
+            let pt = pp_s[t];
+            let pos = lo + tile + t;
+            let blk = p_d[bt_base + pos / block_size];
+            let off = pos % block_size;
+            let vbase = (blk * block_size + off) * row_stride + kvh * dim;
+            if (d0 < dim) { acc0 = acc0 + pt * ld_kv(1u, vbase + d0, dtype); }
+            if (d1 < dim) { acc1 = acc1 + pt * ld_kv(1u, vbase + d1, dtype); }
+            if (d2 < dim) { acc2 = acc2 + pt * ld_kv(1u, vbase + d2, dtype); }
+            if (d3 < dim) { acc3 = acc3 + pt * ld_kv(1u, vbase + d3, dtype); }
+        }
+        workgroupBarrier();
+    }
+
+    let inv_l = 1.0 / l;
+    let d0 = lane;
+    let d1 = lane + P_LANES;
+    let d2 = lane + 2u * P_LANES;
+    let d3 = lane + 3u * P_LANES;
+    if (d0 < dim) { let o = acc0 * inv_l; report(o); p_out_f32[qbase + d0] = o; }
+    if (d1 < dim) { let o = acc1 * inv_l; report(o); p_out_f32[qbase + d1] = o; }
+    if (d2 < dim) { let o = acc2 * inv_l; report(o); p_out_f32[qbase + d2] = o; }
+    if (d3 < dim) { let o = acc3 * inv_l; report(o); p_out_f32[qbase + d3] = o; }
 }

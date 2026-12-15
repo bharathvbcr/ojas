@@ -1,220 +1,118 @@
-//! Safe-Rust ONNX protobuf parser and graph validator (`#![forbid(unsafe_code)]`).
+//! Pure-Rust ONNX protobuf wire-format model reader and fixture writer.
 //!
-//! Decodes ONNX `ModelProto` / `GraphProto` / `NodeProto` / `TensorProto` /
-//! `ValueInfoProto` / `AttributeProto` directly from wire format with zero
-//! external dependencies. Validates shapes, dtypes, missing inputs, and
-//! acyclicity (via Kahn's topological sort) before any device memory is
-//! allocated.
+//! Parses `ModelProto` -> `GraphProto` -> `TensorProto` initializers with zero
+//! external dependencies and `#![forbid(unsafe_code)]`, enforcing strict wire
+//! bounds, recursion limits, and [`ojas_core::Budget`] accounting.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fmt;
-use std::io::Read;
+use std::collections::BTreeMap;
 use std::path::Path;
 
+use ojas_core::{bf16_to_f32, fp8_e4m3_to_f32, Budget, Tensor};
+
+use crate::error::IoError;
+use crate::half::f16_to_f32;
 use crate::open::open_regular_file;
 
-/// ONNX `TensorProto.DataType` values supported by `ojas`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OnnxDType {
-    /// 32-bit IEEE 754 float.
-    Float = 1,
-    /// Unsigned 8-bit integer.
-    Uint8 = 2,
-    /// Signed 8-bit integer.
-    Int8 = 3,
-    /// Signed 32-bit integer.
-    Int32 = 6,
-    /// Signed 64-bit integer.
-    Int64 = 7,
-    /// 16-bit brain float.
-    BFloat16 = 16,
+/// Hard cap on initializer tensors in one ONNX graph.
+pub const MAX_ONNX_INITIALIZERS: usize = 65_536;
+/// Hard cap on tensor rank.
+pub const MAX_ONNX_DIMS: usize = 8;
+/// Hard cap on protobuf message nesting depth.
+const MAX_PROTO_DEPTH: usize = 16;
+
+/// Supported ONNX `TensorProto.DataType` values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OnnxDtype {
+    /// `FLOAT = 1`
+    F32,
+    /// `INT32 = 6`
+    I32,
+    /// `INT64 = 7`
+    I64,
+    /// `FLOAT16 = 10`
+    F16,
+    /// `UINT32 = 12`
+    U32,
+    /// `BFLOAT16 = 16`
+    Bf16,
+    /// `FLOAT8E4M3FN = 17`
+    Fp8E4m3,
 }
 
-impl OnnxDType {
-    /// Decode a raw ONNX `TensorProto.DataType` integer code.
-    pub fn from_i32(raw: i32) -> Result<Self, OnnxError> {
-        match raw {
-            1 => Ok(Self::Float),
-            2 => Ok(Self::Uint8),
-            3 => Ok(Self::Int8),
-            6 => Ok(Self::Int32),
-            7 => Ok(Self::Int64),
-            16 => Ok(Self::BFloat16),
-            other => Err(OnnxError::UnsupportedDType(other)),
+impl OnnxDtype {
+    /// Decode an ONNX `TensorProto.DataType` discriminant.
+    pub fn from_i32(v: i32) -> Result<Self, IoError> {
+        match v {
+            1 => Ok(Self::F32),
+            6 => Ok(Self::I32),
+            7 => Ok(Self::I64),
+            10 => Ok(Self::F16),
+            12 => Ok(Self::U32),
+            16 => Ok(Self::Bf16),
+            17 => Ok(Self::Fp8E4m3),
+            other => Err(IoError::new(format!(
+                "onnx: unsupported TensorProto data_type {other}"
+            ))),
         }
     }
 
-    /// Byte width of one element of this dtype.
-    pub fn elem_bytes(self) -> usize {
+    /// Encode as an ONNX `TensorProto.DataType` discriminant.
+    pub const fn to_i32(self) -> i32 {
         match self {
-            Self::Float | Self::Int32 => 4,
-            Self::Int64 => 8,
-            Self::BFloat16 => 2,
-            Self::Uint8 | Self::Int8 => 1,
+            Self::F32 => 1,
+            Self::I32 => 6,
+            Self::I64 => 7,
+            Self::F16 => 10,
+            Self::U32 => 12,
+            Self::Bf16 => 16,
+            Self::Fp8E4m3 => 17,
+        }
+    }
+
+    /// Size of one element in bytes.
+    pub const fn elem_bytes(self) -> usize {
+        match self {
+            Self::F32 | Self::I32 | Self::U32 => 4,
+            Self::I64 => 8,
+            Self::F16 | Self::Bf16 => 2,
+            Self::Fp8E4m3 => 1,
         }
     }
 }
 
-/// Typed ONNX node attribute.
-#[derive(Clone, Debug, PartialEq)]
-pub enum OnnxAttr {
-    /// Single 32-bit float attribute.
-    Float(f32),
-    /// Single 64-bit integer attribute.
-    Int(i64),
-    /// UTF-8 string attribute.
-    String(String),
-    /// List of 64-bit integer attributes.
-    Ints(Vec<i64>),
-    /// List of 32-bit float attributes.
-    Floats(Vec<f32>),
-}
-
-/// Validated ONNX value descriptor (graph input or output).
+/// Summary metadata for one initializer in an [`OnnxModel`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OnnxValueInfo {
-    /// Value name in the ONNX graph.
+pub struct OnnxTensorInfo {
+    /// Initializer name.
     pub name: String,
-    /// Element data type.
-    pub dtype: OnnxDType,
-    /// Static tensor shape.
+    /// Tensor shape dimensions.
     pub shape: Vec<usize>,
+    /// ONNX element dtype.
+    pub dtype: OnnxDtype,
 }
 
-/// Validated ONNX initializer tensor.
-#[derive(Clone, Debug, PartialEq)]
-pub struct OnnxTensor {
-    /// Initializer tensor name.
-    pub name: String,
-    /// Element data type.
-    pub dtype: OnnxDType,
-    /// Tensor shape.
-    pub shape: Vec<usize>,
-    /// Little-endian raw tensor bytes (exact length `product(shape) * dtype.elem_bytes()`).
-    pub raw_data: Vec<u8>,
+struct StoredInitializer {
+    info: OnnxTensorInfo,
+    raw_bytes: Vec<u8>,
 }
 
-impl OnnxTensor {
-    /// Build an `OnnxDType::Float` initializer tensor from an `f32` slice.
-    pub fn from_f32(name: impl Into<String>, shape: Vec<usize>, data: &[f32]) -> Self {
-        let mut raw_data = Vec::with_capacity(data.len() * 4);
-        for &v in data {
-            raw_data.extend_from_slice(&v.to_le_bytes());
-        }
-        Self {
-            name: name.into(),
-            dtype: OnnxDType::Float,
-            shape,
-            raw_data,
-        }
-    }
-
-    /// Decode an `OnnxDType::Float` initializer's bytes into a `Vec<f32>`.
-    pub fn to_f32_vec(&self) -> Result<Vec<f32>, OnnxError> {
-        if self.dtype != OnnxDType::Float {
-            return Err(OnnxError::Malformed(format!(
-                "initializer '{}' has dtype {:?}, expected Float",
-                self.name, self.dtype
-            )));
-        }
-        let mut out = Vec::with_capacity(self.raw_data.len() / 4);
-        for &c in self.raw_data.as_chunks::<4>().0 {
-            out.push(f32::from_le_bytes(c));
-        }
-        Ok(out)
-    }
-}
-
-/// Validated ONNX computation node.
-#[derive(Clone, Debug, PartialEq)]
-pub struct OnnxNode {
-    /// Node name.
-    pub name: String,
-    /// ONNX operator type string (e.g., `"Gemm"`, `"Relu"`).
-    pub op_type: String,
-    /// Ordered input tensor names.
-    pub inputs: Vec<String>,
-    /// Ordered output tensor names.
-    pub outputs: Vec<String>,
-    /// Node attribute map keyed by attribute name.
-    pub attrs: BTreeMap<String, OnnxAttr>,
-}
-
-/// Validated, acyclic ONNX graph (topologically ordered).
-#[derive(Clone, Debug, PartialEq)]
-pub struct OnnxGraph {
-    /// Graph name.
-    pub name: String,
-    /// Declared graph inputs.
-    pub inputs: Vec<OnnxValueInfo>,
-    /// Declared graph outputs.
-    pub outputs: Vec<OnnxValueInfo>,
-    /// Constant initializer tensors keyed by name.
-    pub initializers: BTreeMap<String, OnnxTensor>,
-    /// Nodes in validated topological order.
-    pub nodes: Vec<OnnxNode>,
-}
-
-/// Parsed ONNX model.
-#[derive(Clone, Debug, PartialEq)]
+/// A parsed, bounds-checked ONNX model containing its graph metadata and
+/// initializer weights.
 pub struct OnnxModel {
-    /// ONNX IR version number.
-    pub ir_version: i64,
-    /// Default opset version number.
-    pub opset_version: i64,
-    /// Validated computation graph.
-    pub graph: OnnxGraph,
+    ir_version: i64,
+    producer_name: String,
+    graph_name: String,
+    opset_imports: Vec<(String, i64)>,
+    initializers: Vec<StoredInitializer>,
+    index: BTreeMap<String, usize>,
 }
 
-/// Errors returned by ONNX parsing and graph validation.
-#[derive(Debug, PartialEq, Eq)]
-pub enum OnnxError {
-    /// Malformed protobuf wire payload or missing required field.
-    Malformed(String),
-    /// Encountered an unsupported ONNX `TensorProto.DataType` code.
-    UnsupportedDType(i32),
-    /// Graph contains a dependency cycle.
-    CyclicGraph(String),
-    /// A node references an input tensor not defined by inputs, initializers, or prior nodes.
-    MissingInput {
-        /// Name of the node with the unresolved input.
-        node: String,
-        /// Missing input tensor name.
-        input: String,
-    },
-    /// Two nodes or initializers define the same output tensor name.
-    DuplicateOutput(String),
-    /// Invalid, negative, dynamic, or overflowing tensor shape.
-    InvalidShape(String),
-}
-
-impl fmt::Display for OnnxError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Malformed(m) => write!(f, "malformed onnx: {m}"),
-            Self::UnsupportedDType(d) => write!(f, "unsupported onnx dtype {d}"),
-            Self::CyclicGraph(m) => write!(f, "cyclic onnx graph: {m}"),
-            Self::MissingInput { node, input } => {
-                write!(f, "onnx node '{node}' references unknown input '{input}'")
-            }
-            Self::DuplicateOutput(o) => write!(f, "duplicate onnx tensor output '{o}'"),
-            Self::InvalidShape(m) => write!(f, "invalid onnx shape: {m}"),
-        }
-    }
-}
-
-impl std::error::Error for OnnxError {}
-
-// ---------------------------------------------------------------------------
-// Minimal safe protobuf wire decoder
-// ---------------------------------------------------------------------------
-
-struct PbReader<'a> {
+struct ProtoReader<'a> {
     buf: &'a [u8],
     pos: usize,
 }
 
-impl<'a> PbReader<'a> {
+impl<'a> ProtoReader<'a> {
     fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
     }
@@ -223,751 +121,578 @@ impl<'a> PbReader<'a> {
         self.pos >= self.buf.len()
     }
 
-    fn read_varint(&mut self) -> Result<u64, OnnxError> {
-        let mut val = 0u64;
-        let mut shift = 0u32;
-        for _ in 0..10 {
-            if self.pos >= self.buf.len() {
-                return Err(OnnxError::Malformed("truncated varint".into()));
-            }
-            let b = self.buf[self.pos];
-            self.pos += 1;
-            val |= u64::from(b & 0x7f) << shift;
-            if (b & 0x80) == 0 {
-                return Ok(val);
-            }
-            shift += 7;
-        }
-        Err(OnnxError::Malformed("varint exceeds 10 bytes".into()))
-    }
-
-    fn read_fixed32(&mut self) -> Result<u32, OnnxError> {
-        let s = self.read_exact(4)?;
-        Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-    }
-
-    fn read_exact(&mut self, n: usize) -> Result<&'a [u8], OnnxError> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], IoError> {
         let end = self
             .pos
             .checked_add(n)
-            .ok_or_else(|| OnnxError::Malformed("protobuf offset overflow".into()))?;
+            .ok_or_else(|| IoError::new("onnx: protobuf offset overflow"))?;
         if end > self.buf.len() {
-            return Err(OnnxError::Malformed("unexpected EOF in protobuf".into()));
+            return Err(IoError::new(format!(
+                "onnx: truncated protobuf payload at byte {} (needed {n}, len {})",
+                self.pos,
+                self.buf.len()
+            )));
         }
         let s = &self.buf[self.pos..end];
         self.pos = end;
         Ok(s)
     }
 
-    fn read_len_delimited(&mut self) -> Result<&'a [u8], OnnxError> {
-        let len = usize::try_from(self.read_varint()?)
-            .map_err(|_| OnnxError::Malformed("length overflows usize".into()))?;
-        self.read_exact(len)
+    fn varint(&mut self) -> Result<u64, IoError> {
+        let mut out = 0u64;
+        let mut shift = 0u32;
+        for _ in 0..10 {
+            let b = self.take(1)?[0];
+            let low = u64::from(b & 0x7F);
+            if shift == 63 && low > 1 {
+                return Err(IoError::new("onnx: varint overflows u64"));
+            }
+            out |= low << shift;
+            if (b & 0x80) == 0 {
+                return Ok(out);
+            }
+            shift += 7;
+        }
+        Err(IoError::new("onnx: varint exceeds 10 bytes"))
     }
 
-    fn read_string(&mut self) -> Result<String, OnnxError> {
-        let b = self.read_len_delimited()?;
-        String::from_utf8(b.to_vec())
-            .map_err(|e| OnnxError::Malformed(format!("invalid UTF-8: {e}")))
+    fn tag(&mut self) -> Result<(u32, u8), IoError> {
+        let v = self.varint()?;
+        let wire = (v & 7) as u8;
+        let field = u32::try_from(v >> 3)
+            .map_err(|_| IoError::new("onnx: protobuf field number overflows u32"))?;
+        if field == 0 {
+            return Err(IoError::new("onnx: invalid protobuf field number 0"));
+        }
+        Ok((field, wire))
     }
 
-    fn skip_field(&mut self, wire_type: u64) -> Result<(), OnnxError> {
-        match wire_type {
+    fn bytes(&mut self) -> Result<&'a [u8], IoError> {
+        let len_u64 = self.varint()?;
+        let len = usize::try_from(len_u64)
+            .map_err(|_| IoError::new("onnx: length-delimited field overflows usize"))?;
+        self.take(len)
+    }
+
+    fn string(&mut self) -> Result<String, IoError> {
+        let raw = self.bytes()?;
+        std::str::from_utf8(raw)
+            .map(str::to_owned)
+            .map_err(|e| IoError::new(format!("onnx: invalid UTF-8 string: {e}")))
+    }
+
+    fn skip(&mut self, wire: u8) -> Result<(), IoError> {
+        match wire {
             0 => {
-                self.read_varint()?;
+                let _ = self.varint()?;
                 Ok(())
             }
             1 => {
-                self.read_exact(8)?;
+                let _ = self.take(8)?;
                 Ok(())
             }
             2 => {
-                self.read_len_delimited()?;
+                let _ = self.bytes()?;
                 Ok(())
             }
             5 => {
-                self.read_exact(4)?;
+                let _ = self.take(4)?;
                 Ok(())
             }
-            other => Err(OnnxError::Malformed(format!(
-                "unsupported protobuf wire type {other}"
+            other => Err(IoError::new(format!(
+                "onnx: unsupported protobuf wire type {other}"
             ))),
         }
     }
 }
 
-fn decode_value_info(bytes: &[u8]) -> Result<OnnxValueInfo, OnnxError> {
-    let mut r = PbReader::new(bytes);
-    let mut name = String::new();
-    let mut dtype: Option<OnnxDType> = None;
-    let mut shape: Vec<usize> = Vec::new();
+fn parse_opset(buf: &[u8]) -> Result<(String, i64), IoError> {
+    let mut r = ProtoReader::new(buf);
+    let mut domain = String::new();
+    let mut version = 0i64;
     while !r.is_eof() {
-        let tag = r.read_varint()?;
-        let (field, wt) = (tag >> 3, tag & 7);
-        match (field, wt) {
-            (1, 2) => name = r.read_string()?,
-            (2, 2) => {
-                // TypeProto { tensor_type = 1 }
-                let mut tr = PbReader::new(r.read_len_delimited()?);
-                while !tr.is_eof() {
-                    let ttag = tr.read_varint()?;
-                    match (ttag >> 3, ttag & 7) {
-                        (1, 2) => {
-                            // TypeProto.Tensor { elem_type = 1, shape = 2 }
-                            let mut ttr = PbReader::new(tr.read_len_delimited()?);
-                            while !ttr.is_eof() {
-                                let tttag = ttr.read_varint()?;
-                                match (tttag >> 3, tttag & 7) {
-                                    (1, 0) => {
-                                        dtype =
-                                            Some(OnnxDType::from_i32(ttr.read_varint()? as i32)?);
-                                    }
-                                    (2, 2) => {
-                                        // TensorShapeProto { repeated Dimension dim = 1 }
-                                        let mut sr = PbReader::new(ttr.read_len_delimited()?);
-                                        while !sr.is_eof() {
-                                            let stag = sr.read_varint()?;
-                                            if (stag >> 3, stag & 7) == (1, 2) {
-                                                let mut dr =
-                                                    PbReader::new(sr.read_len_delimited()?);
-                                                let mut dim_val: Option<i64> = None;
-                                                while !dr.is_eof() {
-                                                    let dtag = dr.read_varint()?;
-                                                    match (dtag >> 3, dtag & 7) {
-                                                        (1, 0) => {
-                                                            dim_val = Some(dr.read_varint()? as i64)
-                                                        }
-                                                        _ => dr.skip_field(dtag & 7)?,
-                                                    }
-                                                }
-                                                let dv = dim_val.ok_or_else(|| {
-                                                    OnnxError::InvalidShape(format!(
-                                                        "dynamic or missing dim in value '{name}'"
-                                                    ))
-                                                })?;
-                                                if dv <= 0 {
-                                                    return Err(OnnxError::InvalidShape(format!(
-                                                        "non-positive dim {dv} in value '{name}'"
-                                                    )));
-                                                }
-                                                shape.push(dv as usize);
-                                            } else {
-                                                sr.skip_field(stag & 7)?;
-                                            }
-                                        }
-                                    }
-                                    _ => ttr.skip_field(tttag & 7)?,
-                                }
-                            }
-                        }
-                        _ => tr.skip_field(ttag & 7)?,
-                    }
-                }
-            }
-            _ => r.skip_field(wt)?,
+        let (field, wire) = r.tag()?;
+        match (field, wire) {
+            (1, 2) => domain = r.string()?,
+            (2, 0) => version = r.varint()? as i64,
+            (_, w) => r.skip(w)?,
         }
     }
-    if name.is_empty() {
-        return Err(OnnxError::Malformed("ValueInfoProto missing name".into()));
-    }
-    let dtype = dtype.ok_or_else(|| {
-        OnnxError::Malformed(format!("ValueInfoProto '{name}' missing tensor elem_type"))
-    })?;
-    if shape.is_empty() {
-        return Err(OnnxError::InvalidShape(format!(
-            "ValueInfoProto '{name}' has empty shape"
-        )));
-    }
-    Ok(OnnxValueInfo { name, dtype, shape })
+    Ok((domain, version))
 }
 
-fn decode_tensor_proto(bytes: &[u8]) -> Result<OnnxTensor, OnnxError> {
-    let mut r = PbReader::new(bytes);
+fn parse_tensor_proto(buf: &[u8]) -> Result<StoredInitializer, IoError> {
+    let mut r = ProtoReader::new(buf);
     let mut dims: Vec<usize> = Vec::new();
-    let mut dtype: Option<OnnxDType> = None;
+    let mut data_type: Option<i32> = None;
     let mut name = String::new();
-    let mut float_data: Vec<f32> = Vec::new();
     let mut raw_data: Option<Vec<u8>> = None;
+    let mut float_data: Vec<f32> = Vec::new();
+    let mut int32_data: Vec<i32> = Vec::new();
+    let mut int64_data: Vec<i64> = Vec::new();
+    let mut data_location: i64 = 0;
 
     while !r.is_eof() {
-        let tag = r.read_varint()?;
-        let (field, wt) = (tag >> 3, tag & 7);
-        match (field, wt) {
+        let (field, wire) = r.tag()?;
+        match (field, wire) {
+            // dims: repeated int64 (packed or unpacked)
             (1, 0) => {
-                let d = r.read_varint()? as i64;
+                let d = r.varint()? as i64;
                 if d <= 0 {
-                    return Err(OnnxError::InvalidShape(format!(
-                        "non-positive initializer dim {d}"
+                    return Err(IoError::new(format!(
+                        "onnx: TensorProto dim {d} must be positive"
                     )));
                 }
-                dims.push(d as usize);
+                dims.push(usize::try_from(d).map_err(|_| IoError::new("onnx: dim overflow"))?);
             }
             (1, 2) => {
-                let mut pr = PbReader::new(r.read_len_delimited()?);
+                let mut pr = ProtoReader::new(r.bytes()?);
                 while !pr.is_eof() {
-                    let d = pr.read_varint()? as i64;
+                    let d = pr.varint()? as i64;
                     if d <= 0 {
-                        return Err(OnnxError::InvalidShape(format!(
-                            "non-positive packed initializer dim {d}"
+                        return Err(IoError::new(format!(
+                            "onnx: TensorProto packed dim {d} must be positive"
                         )));
                     }
-                    dims.push(d as usize);
+                    dims.push(usize::try_from(d).map_err(|_| IoError::new("onnx: dim overflow"))?);
                 }
             }
-            (2, 0) => dtype = Some(OnnxDType::from_i32(r.read_varint()? as i32)?),
-            (4, 5) => float_data.push(f32::from_bits(r.read_fixed32()?)),
+            (2, 0) => data_type = Some(r.varint()? as i32),
+            // float_data (field 4): fixed32 or packed fixed32
+            (4, 5) => {
+                let b: [u8; 4] = r.take(4)?.try_into().unwrap();
+                float_data.push(f32::from_le_bytes(b));
+            }
             (4, 2) => {
-                let slice = r.read_len_delimited()?;
-                if !slice.len().is_multiple_of(4) {
-                    return Err(OnnxError::Malformed(
-                        "packed float_data not multiple of 4".into(),
-                    ));
+                let b = r.bytes()?;
+                if !b.len().is_multiple_of(4) {
+                    return Err(IoError::new("onnx: packed float_data not 4-byte aligned"));
                 }
-                for &c in slice.as_chunks::<4>().0 {
-                    float_data.push(f32::from_le_bytes(c));
+                for &chunk in b.as_chunks::<4>().0 {
+                    float_data.push(f32::from_le_bytes(chunk));
                 }
             }
-            (8, 2) => name = r.read_string()?,
-            (9, 2) => raw_data = Some(r.read_len_delimited()?.to_vec()),
-            _ => r.skip_field(wt)?,
-        }
-    }
-    if name.is_empty() {
-        return Err(OnnxError::Malformed("TensorProto missing name".into()));
-    }
-    let dtype = dtype
-        .ok_or_else(|| OnnxError::Malformed(format!("TensorProto '{name}' missing data_type")))?;
-    if dims.is_empty() {
-        return Err(OnnxError::InvalidShape(format!(
-            "TensorProto '{name}' has empty dims"
-        )));
-    }
-    let nelems = dims
-        .iter()
-        .try_fold(1usize, |a, &b| a.checked_mul(b))
-        .ok_or_else(|| OnnxError::InvalidShape(format!("TensorProto '{name}' dims overflow")))?;
-    let expected_bytes = nelems
-        .checked_mul(dtype.elem_bytes())
-        .ok_or_else(|| OnnxError::InvalidShape(format!("TensorProto '{name}' bytes overflow")))?;
-    let data = match raw_data {
-        Some(raw) => raw,
-        None if dtype == OnnxDType::Float && !float_data.is_empty() => {
-            float_data.iter().flat_map(|v| v.to_le_bytes()).collect()
-        }
-        None => {
-            return Err(OnnxError::Malformed(format!(
-                "TensorProto '{name}' has no raw_data or float_data"
-            )));
-        }
-    };
-    if data.len() != expected_bytes {
-        return Err(OnnxError::InvalidShape(format!(
-            "TensorProto '{name}' data length {} != expected {expected_bytes}",
-            data.len()
-        )));
-    }
-    Ok(OnnxTensor {
-        name,
-        dtype,
-        shape: dims,
-        raw_data: data,
-    })
-}
-
-fn decode_attr(bytes: &[u8]) -> Result<(String, OnnxAttr), OnnxError> {
-    let mut r = PbReader::new(bytes);
-    let mut name = String::new();
-    let mut attr_type = 0i64;
-    let mut f_val = 0.0f32;
-    let mut i_val = 0i64;
-    let mut s_val = String::new();
-    let mut ints = Vec::new();
-    let mut floats = Vec::new();
-    while !r.is_eof() {
-        let tag = r.read_varint()?;
-        let (field, wt) = (tag >> 3, tag & 7);
-        match (field, wt) {
-            (1, 2) => name = r.read_string()?,
-            (2, 5) => f_val = f32::from_bits(r.read_fixed32()?),
-            (3, 0) => i_val = r.read_varint()? as i64,
-            (4, 2) => s_val = r.read_string()?,
-            (6, 5) => floats.push(f32::from_bits(r.read_fixed32()?)),
-            (7, 0) => ints.push(r.read_varint()? as i64),
-            (7, 2) => {
-                let mut pr = PbReader::new(r.read_len_delimited()?);
+            // int32_data (field 5)
+            (5, 0) => int32_data.push(r.varint()? as i32),
+            (5, 2) => {
+                let mut pr = ProtoReader::new(r.bytes()?);
                 while !pr.is_eof() {
-                    ints.push(pr.read_varint()? as i64);
+                    int32_data.push(pr.varint()? as i32);
                 }
             }
-            (20, 0) => attr_type = r.read_varint()? as i64,
-            _ => r.skip_field(wt)?,
-        }
-    }
-    let attr = match attr_type {
-        1 => OnnxAttr::Float(f_val),
-        2 => OnnxAttr::Int(i_val),
-        3 => OnnxAttr::String(s_val),
-        6 => OnnxAttr::Floats(floats),
-        7 => OnnxAttr::Ints(ints),
-        other => {
-            return Err(OnnxError::Malformed(format!(
-                "unsupported AttributeProto type {other} for '{name}'"
-            )));
-        }
-    };
-    Ok((name, attr))
-}
-
-fn decode_node(bytes: &[u8]) -> Result<OnnxNode, OnnxError> {
-    let mut r = PbReader::new(bytes);
-    let mut inputs = Vec::new();
-    let mut outputs = Vec::new();
-    let mut name = String::new();
-    let mut op_type = String::new();
-    let mut attrs = BTreeMap::new();
-    while !r.is_eof() {
-        let tag = r.read_varint()?;
-        let (field, wt) = (tag >> 3, tag & 7);
-        match (field, wt) {
-            (1, 2) => inputs.push(r.read_string()?),
-            (2, 2) => outputs.push(r.read_string()?),
-            (3, 2) => name = r.read_string()?,
-            (4, 2) => op_type = r.read_string()?,
-            (5, 2) => {
-                let (k, v) = decode_attr(r.read_len_delimited()?)?;
-                attrs.insert(k, v);
+            // int64_data (field 7)
+            (7, 0) => int64_data.push(r.varint()? as i64),
+            (7, 2) => {
+                let mut pr = ProtoReader::new(r.bytes()?);
+                while !pr.is_eof() {
+                    int64_data.push(pr.varint()? as i64);
+                }
             }
-            _ => r.skip_field(wt)?,
-        }
-    }
-    if op_type.is_empty() {
-        return Err(OnnxError::Malformed("NodeProto missing op_type".into()));
-    }
-    Ok(OnnxNode {
-        name,
-        op_type,
-        inputs,
-        outputs,
-        attrs,
-    })
-}
-
-fn decode_graph(bytes: &[u8]) -> Result<OnnxGraph, OnnxError> {
-    let mut r = PbReader::new(bytes);
-    let mut name = String::new();
-    let mut raw_nodes = Vec::new();
-    let mut initializers = BTreeMap::new();
-    let mut inputs = Vec::new();
-    let mut outputs = Vec::new();
-
-    while !r.is_eof() {
-        let tag = r.read_varint()?;
-        let (field, wt) = (tag >> 3, tag & 7);
-        match (field, wt) {
-            (1, 2) => raw_nodes.push(decode_node(r.read_len_delimited()?)?),
-            (2, 2) => name = r.read_string()?,
-            (5, 2) => {
-                let t = decode_tensor_proto(r.read_len_delimited()?)?;
-                initializers.insert(t.name.clone(), t);
-            }
-            (11, 2) => inputs.push(decode_value_info(r.read_len_delimited()?)?),
-            (12, 2) => outputs.push(decode_value_info(r.read_len_delimited()?)?),
-            _ => r.skip_field(wt)?,
+            (8, 2) => name = r.string()?,
+            (9, 2) => raw_data = Some(r.bytes()?.to_vec()),
+            (13, 0) => data_location = r.varint()? as i64,
+            (_, w) => r.skip(w)?,
         }
     }
 
-    // Validate unique outputs, producer coverage, and acyclicity via Kahn's topological sort.
-    let mut known_sources: BTreeSet<String> = BTreeSet::new();
-    for inp in &inputs {
-        known_sources.insert(inp.name.clone());
+    if name.is_empty() {
+        return Err(IoError::new("onnx: TensorProto initializer has empty name"));
     }
-    for init_name in initializers.keys() {
-        known_sources.insert(init_name.clone());
-    }
-
-    let mut producer: BTreeMap<String, usize> = BTreeMap::new();
-    for (idx, node) in raw_nodes.iter().enumerate() {
-        for out in &node.outputs {
-            if out.is_empty() {
-                continue;
-            }
-            if producer.insert(out.clone(), idx).is_some() {
-                return Err(OnnxError::DuplicateOutput(out.clone()));
-            }
-        }
-    }
-
-    let n = raw_nodes.len();
-    let mut in_degree = vec![0usize; n];
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-
-    for (idx, node) in raw_nodes.iter().enumerate() {
-        for inp in &node.inputs {
-            if inp.is_empty() {
-                continue;
-            }
-            if let Some(&src_idx) = producer.get(inp) {
-                adj[src_idx].push(idx);
-                in_degree[idx] += 1;
-            } else if !known_sources.contains(inp) {
-                return Err(OnnxError::MissingInput {
-                    node: if node.name.is_empty() {
-                        format!("{}#{idx}", node.op_type)
-                    } else {
-                        node.name.clone()
-                    },
-                    input: inp.clone(),
-                });
-            }
-        }
-    }
-
-    let mut queue = VecDeque::new();
-    for (idx, &deg) in in_degree.iter().enumerate() {
-        if deg == 0 {
-            queue.push_back(idx);
-        }
-    }
-    let mut order = Vec::with_capacity(n);
-    while let Some(u) = queue.pop_front() {
-        order.push(u);
-        for &v in &adj[u] {
-            in_degree[v] -= 1;
-            if in_degree[v] == 0 {
-                queue.push_back(v);
-            }
-        }
-    }
-    if order.len() != n {
-        return Err(OnnxError::CyclicGraph(format!(
-            "graph '{}' contains a cycle ({} of {n} nodes unresolvable)",
-            name,
-            n - order.len()
+    if data_location != 0 {
+        return Err(IoError::new(format!(
+            "onnx: initializer `{name}` uses unsupported external data_location {data_location}"
         )));
     }
+    if dims.is_empty() || dims.len() > MAX_ONNX_DIMS {
+        return Err(IoError::new(format!(
+            "onnx: initializer `{name}` rank {} outside 1..={MAX_ONNX_DIMS}",
+            dims.len()
+        )));
+    }
+    let dt_raw = data_type
+        .ok_or_else(|| IoError::new(format!("onnx: initializer `{name}` missing data_type")))?;
+    let dtype = OnnxDtype::from_i32(dt_raw)?;
+    let num_elems = dims
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| IoError::new(format!("onnx: initializer `{name}` shape overflows")))?;
+    let expected_bytes = num_elems
+        .checked_mul(dtype.elem_bytes())
+        .ok_or_else(|| IoError::new(format!("onnx: initializer `{name}` byte length overflows")))?;
 
-    // Verify all declared graph outputs are produced by an input, initializer, or node.
-    for out in &outputs {
-        if !known_sources.contains(&out.name) && !producer.contains_key(&out.name) {
-            return Err(OnnxError::MissingInput {
-                node: "<graph_output>".into(),
-                input: out.name.clone(),
-            });
+    let raw_bytes = if let Some(raw) = raw_data {
+        if raw.len() != expected_bytes {
+            return Err(IoError::new(format!(
+                "onnx: initializer `{name}` raw_data len {} != expected {expected_bytes}",
+                raw.len()
+            )));
+        }
+        raw
+    } else if !float_data.is_empty() && dtype == OnnxDtype::F32 {
+        if float_data.len() != num_elems {
+            return Err(IoError::new(format!(
+                "onnx: initializer `{name}` float_data len {} != {num_elems}",
+                float_data.len()
+            )));
+        }
+        let mut b = Vec::with_capacity(expected_bytes);
+        for v in float_data {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b
+    } else if !int32_data.is_empty()
+        && matches!(dtype, OnnxDtype::I32 | OnnxDtype::Bf16 | OnnxDtype::F16)
+    {
+        if int32_data.len() != num_elems {
+            return Err(IoError::new(format!(
+                "onnx: initializer `{name}` int32_data len {} != {num_elems}",
+                int32_data.len()
+            )));
+        }
+        let mut b = Vec::with_capacity(expected_bytes);
+        for v in int32_data {
+            match dtype {
+                OnnxDtype::I32 => b.extend_from_slice(&v.to_le_bytes()),
+                OnnxDtype::Bf16 | OnnxDtype::F16 => b.extend_from_slice(&(v as u16).to_le_bytes()),
+                _ => unreachable!(),
+            }
+        }
+        b
+    } else if !int64_data.is_empty() && dtype == OnnxDtype::I64 {
+        if int64_data.len() != num_elems {
+            return Err(IoError::new(format!(
+                "onnx: initializer `{name}` int64_data len {} != {num_elems}",
+                int64_data.len()
+            )));
+        }
+        let mut b = Vec::with_capacity(expected_bytes);
+        for v in int64_data {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b
+    } else {
+        return Err(IoError::new(format!(
+            "onnx: initializer `{name}` has no matching payload for {dtype:?}"
+        )));
+    };
+
+    Ok(StoredInitializer {
+        info: OnnxTensorInfo {
+            name,
+            shape: dims,
+            dtype,
+        },
+        raw_bytes,
+    })
+}
+
+type ParsedGraph = (String, Vec<StoredInitializer>, BTreeMap<String, usize>);
+
+fn parse_graph_proto(buf: &[u8], depth: usize) -> Result<ParsedGraph, IoError> {
+    if depth > MAX_PROTO_DEPTH {
+        return Err(IoError::refusal("onnx: protobuf nesting depth exceeded"));
+    }
+    let mut r = ProtoReader::new(buf);
+    let mut graph_name = String::new();
+    let mut initializers = Vec::new();
+    let mut index = BTreeMap::new();
+    while !r.is_eof() {
+        let (field, wire) = r.tag()?;
+        match (field, wire) {
+            (2, 2) => graph_name = r.string()?,
+            (5, 2) => {
+                if initializers.len() >= MAX_ONNX_INITIALIZERS {
+                    return Err(IoError::refusal(format!(
+                        "onnx: initializer count exceeds cap {MAX_ONNX_INITIALIZERS}"
+                    )));
+                }
+                let tensor_buf = r.bytes()?;
+                let init = parse_tensor_proto(tensor_buf)?;
+                let idx = initializers.len();
+                if index.insert(init.info.name.clone(), idx).is_some() {
+                    return Err(IoError::new(format!(
+                        "onnx: duplicate initializer `{}`",
+                        init.info.name
+                    )));
+                }
+                initializers.push(init);
+            }
+            (_, w) => r.skip(w)?,
         }
     }
-
-    let mut opt_nodes: Vec<Option<OnnxNode>> = raw_nodes.into_iter().map(Some).collect();
-    let sorted_nodes: Vec<OnnxNode> = order
-        .into_iter()
-        .map(|i| opt_nodes[i].take().expect("unique topo index"))
-        .collect();
-
-    Ok(OnnxGraph {
-        name,
-        inputs,
-        outputs,
-        initializers,
-        nodes: sorted_nodes,
-    })
+    Ok((graph_name, initializers, index))
 }
 
 impl OnnxModel {
-    /// Parse and validate an ONNX protobuf byte slice.
-    pub fn parse(bytes: &[u8]) -> Result<Self, OnnxError> {
-        let mut r = PbReader::new(bytes);
-        let mut ir_version = 0i64;
-        let mut opset_version = 0i64;
-        let mut graph: Option<OnnxGraph> = None;
+    /// Parse an ONNX `ModelProto` from protobuf bytes.
+    pub fn parse(bytes: &[u8]) -> Result<Self, IoError> {
+        if bytes.is_empty() {
+            return Err(IoError::new("onnx: empty input buffer"));
+        }
+        let mut r = ProtoReader::new(bytes);
+        let mut ir_version: Option<i64> = None;
+        let mut producer_name = String::new();
+        let mut opset_imports = Vec::new();
+        let mut graph: Option<(String, Vec<StoredInitializer>, BTreeMap<String, usize>)> = None;
 
         while !r.is_eof() {
-            let tag = r.read_varint()?;
-            let (field, wt) = (tag >> 3, tag & 7);
-            match (field, wt) {
-                (1, 0) => ir_version = r.read_varint()? as i64,
-                (7, 2) => graph = Some(decode_graph(r.read_len_delimited()?)?),
-                (8, 2) => {
-                    // OperatorSetIdProto { domain = 1, version = 2 }
-                    let mut or = PbReader::new(r.read_len_delimited()?);
-                    let mut domain = String::new();
-                    let mut ver = 0i64;
-                    while !or.is_eof() {
-                        let otag = or.read_varint()?;
-                        match (otag >> 3, otag & 7) {
-                            (1, 2) => domain = or.read_string()?,
-                            (2, 0) => ver = or.read_varint()? as i64,
-                            _ => or.skip_field(otag & 7)?,
-                        }
-                    }
-                    if domain.is_empty() {
-                        opset_version = ver;
-                    }
+            let (field, wire) = r.tag()?;
+            match (field, wire) {
+                (1, 0) => ir_version = Some(r.varint()? as i64),
+                (2, 2) => producer_name = r.string()?,
+                (7, 2) => {
+                    let gbuf = r.bytes()?;
+                    graph = Some(parse_graph_proto(gbuf, 1)?);
                 }
-                _ => r.skip_field(wt)?,
+                (8, 2) => {
+                    let obuf = r.bytes()?;
+                    opset_imports.push(parse_opset(obuf)?);
+                }
+                (_, w) => r.skip(w)?,
             }
         }
-        let graph = graph.ok_or_else(|| OnnxError::Malformed("ModelProto missing graph".into()))?;
+
+        let ir_version =
+            ir_version.ok_or_else(|| IoError::new("onnx: ModelProto missing ir_version"))?;
+        if ir_version <= 0 || ir_version > 100 {
+            return Err(IoError::new(format!(
+                "onnx: unsupported ir_version {ir_version}"
+            )));
+        }
+        let (graph_name, initializers, index) =
+            graph.ok_or_else(|| IoError::new("onnx: ModelProto missing GraphProto"))?;
+
         Ok(Self {
             ir_version,
-            opset_version,
-            graph,
+            producer_name,
+            graph_name,
+            opset_imports,
+            initializers,
+            index,
         })
     }
 
-    /// Open a regular file (refusing symlinks) and parse it as an ONNX model.
-    pub fn from_file(path: &Path) -> Result<Self, OnnxError> {
-        let (mut f, _) =
-            open_regular_file(path).map_err(|e| OnnxError::Malformed(e.to_string()))?;
+    /// Open a regular `.onnx` file (refusing symlinks) and parse it.
+    pub fn open(path: &Path) -> Result<Self, IoError> {
+        use std::io::Read;
+        let (mut file, _len) = open_regular_file(path)?;
         let mut buf = Vec::new();
-        f.read_to_end(&mut buf)
-            .map_err(|e| OnnxError::Malformed(e.to_string()))?;
+        file.read_to_end(&mut buf)
+            .map_err(|e| IoError::io(format!("reading ONNX {}: {e}", path.display()), e))?;
         Self::parse(&buf)
     }
-}
 
-// ---------------------------------------------------------------------------
-// Minimal safe protobuf wire encoder (for deterministic tests & export)
-// ---------------------------------------------------------------------------
+    /// ONNX IR version declared in the model header.
+    pub fn ir_version(&self) -> i64 {
+        self.ir_version
+    }
 
-fn pb_varint(out: &mut Vec<u8>, mut v: u64) {
-    loop {
-        let mut b = (v & 0x7f) as u8;
-        v >>= 7;
-        if v != 0 {
-            b |= 0x80;
-            out.push(b);
-        } else {
-            out.push(b);
-            break;
+    /// Producer name string declared in the model header.
+    pub fn producer_name(&self) -> &str {
+        &self.producer_name
+    }
+
+    /// Name of the ONNX graph.
+    pub fn graph_name(&self) -> &str {
+        &self.graph_name
+    }
+
+    /// Declared `(domain, version)` opset imports.
+    pub fn opset_imports(&self) -> &[(String, i64)] {
+        &self.opset_imports
+    }
+
+    /// Metadata descriptors for all initializers in the graph.
+    pub fn initializers(&self) -> Vec<&OnnxTensorInfo> {
+        self.initializers.iter().map(|s| &s.info).collect()
+    }
+
+    /// Look up one initializer descriptor by name.
+    pub fn initializer_info(&self, name: &str) -> Option<&OnnxTensorInfo> {
+        self.index.get(name).map(|&i| &self.initializers[i].info)
+    }
+
+    /// Decode floating-point initializer `name` (`F32`, `Bf16`, `F16`, or `Fp8E4m3`)
+    /// into a `Budget`-charged `F32` [`Tensor`].
+    pub fn read_tensor_f32(&self, name: &str, budget: &Budget) -> Result<Tensor, IoError> {
+        let &idx = self
+            .index
+            .get(name)
+            .ok_or_else(|| IoError::new(format!("onnx: missing initializer `{name}`")))?;
+        let item = &self.initializers[idx];
+        let n: usize = item.info.shape.iter().product();
+        let mut out = Vec::with_capacity(n);
+        match item.info.dtype {
+            OnnxDtype::F32 => {
+                for &chunk in item.raw_bytes.as_chunks::<4>().0 {
+                    out.push(f32::from_le_bytes(chunk));
+                }
+            }
+            OnnxDtype::Bf16 => {
+                for &chunk in item.raw_bytes.as_chunks::<2>().0 {
+                    out.push(bf16_to_f32(u16::from_le_bytes(chunk)));
+                }
+            }
+            OnnxDtype::F16 => {
+                for &chunk in item.raw_bytes.as_chunks::<2>().0 {
+                    out.push(f16_to_f32(u16::from_le_bytes(chunk)));
+                }
+            }
+            OnnxDtype::Fp8E4m3 => {
+                for &b in &item.raw_bytes {
+                    out.push(fp8_e4m3_to_f32(b));
+                }
+            }
+            other => {
+                return Err(IoError::new(format!(
+                    "onnx: initializer `{name}` has integer dtype {other:?}; cannot decode as F32"
+                )));
+            }
         }
+        Tensor::from_f32(&out, &item.info.shape, budget)
+            .map_err(|e| IoError::core(format!("onnx: allocating tensor `{name}`"), e))
+    }
+
+    /// Load initializer `name` in its native `DType` (`F32`, `Bf16`, `Fp8E4m3`, or `U32`),
+    /// charged to `budget`.
+    pub fn read_tensor_native(&self, name: &str, budget: &Budget) -> Result<Tensor, IoError> {
+        let &idx = self
+            .index
+            .get(name)
+            .ok_or_else(|| IoError::new(format!("onnx: missing initializer `{name}`")))?;
+        let item = &self.initializers[idx];
+        match item.info.dtype {
+            OnnxDtype::F32 => self.read_tensor_f32(name, budget),
+            OnnxDtype::Bf16 => {
+                let bits: Vec<u16> = item
+                    .raw_bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| u16::from_le_bytes(c))
+                    .collect();
+                Tensor::from_bf16_bits(&bits, &item.info.shape, budget)
+                    .map_err(|e| IoError::core(format!("onnx: allocating bf16 `{name}`"), e))
+            }
+            OnnxDtype::Fp8E4m3 => Tensor::from_fp8_bits(&item.raw_bytes, &item.info.shape, budget)
+                .map_err(|e| IoError::core(format!("onnx: allocating fp8 `{name}`"), e)),
+            OnnxDtype::U32 => {
+                let vals: Vec<u32> = item
+                    .raw_bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| u32::from_le_bytes(c))
+                    .collect();
+                Tensor::from_u32(&vals, &item.info.shape, budget)
+                    .map_err(|e| IoError::core(format!("onnx: allocating u32 `{name}`"), e))
+            }
+            other => Err(IoError::new(format!(
+                "onnx: initializer `{name}` dtype {other:?} has no native ojas DType"
+            ))),
+        }
+    }
+
+    /// Decode all floating-point initializers into a `Budget`-charged map of `F32` tensors.
+    pub fn read_all_f32(&self, budget: &Budget) -> Result<BTreeMap<String, Tensor>, IoError> {
+        let mut out = BTreeMap::new();
+        for item in &self.initializers {
+            let t = self.read_tensor_f32(&item.info.name, budget)?;
+            out.insert(item.info.name.clone(), t);
+        }
+        Ok(out)
     }
 }
 
-fn pb_tag(out: &mut Vec<u8>, field: u64, wt: u64) {
-    pb_varint(out, (field << 3) | wt);
+/// One initializer entry for [`encode_onnx_model`].
+pub struct OnnxTensorOut<'a> {
+    /// Initializer name.
+    pub name: &'a str,
+    /// Tensor shape dimensions.
+    pub shape: &'a [usize],
+    /// ONNX element dtype.
+    pub dtype: OnnxDtype,
+    /// Raw little-endian tensor payload bytes.
+    pub data: &'a [u8],
 }
 
-fn pb_bytes(out: &mut Vec<u8>, field: u64, data: &[u8]) {
-    pb_tag(out, field, 2);
-    pb_varint(out, data.len() as u64);
+fn push_varint(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let byte = (v & 0x7F) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(byte);
+            break;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+fn push_tag(out: &mut Vec<u8>, field: u32, wire: u8) {
+    push_varint(out, ((field as u64) << 3) | (wire as u64));
+}
+
+fn push_bytes_field(out: &mut Vec<u8>, field: u32, data: &[u8]) {
+    push_tag(out, field, 2);
+    push_varint(out, data.len() as u64);
     out.extend_from_slice(data);
 }
 
-fn pb_string(out: &mut Vec<u8>, field: u64, s: &str) {
-    pb_bytes(out, field, s.as_bytes());
-}
-
-fn encode_value_info(vi: &OnnxValueInfo) -> Vec<u8> {
-    let mut shape_buf = Vec::new();
-    for &d in &vi.shape {
-        let mut dim_buf = Vec::new();
-        pb_tag(&mut dim_buf, 1, 0);
-        pb_varint(&mut dim_buf, d as u64);
-        pb_bytes(&mut shape_buf, 1, &dim_buf);
+/// Encode a valid ONNX `ModelProto` protobuf message containing the supplied
+/// initializers.
+pub fn encode_onnx_model(
+    ir_version: i64,
+    producer_name: &str,
+    graph_name: &str,
+    opset_version: i64,
+    initializers: &[OnnxTensorOut<'_>],
+) -> Result<Vec<u8>, IoError> {
+    if ir_version <= 0 {
+        return Err(IoError::new("onnx: ir_version must be positive"));
     }
-    let mut tt_buf = Vec::new();
-    pb_tag(&mut tt_buf, 1, 0);
-    pb_varint(&mut tt_buf, vi.dtype as u64);
-    pb_bytes(&mut tt_buf, 2, &shape_buf);
-
-    let mut type_buf = Vec::new();
-    pb_bytes(&mut type_buf, 1, &tt_buf);
-
-    let mut out = Vec::new();
-    pb_string(&mut out, 1, &vi.name);
-    pb_bytes(&mut out, 2, &type_buf);
-    out
-}
-
-fn encode_tensor_proto(t: &OnnxTensor) -> Vec<u8> {
-    let mut out = Vec::new();
-    for &d in &t.shape {
-        pb_tag(&mut out, 1, 0);
-        pb_varint(&mut out, d as u64);
+    let mut graph_buf = Vec::new();
+    if !graph_name.is_empty() {
+        push_bytes_field(&mut graph_buf, 2, graph_name.as_bytes());
     }
-    pb_tag(&mut out, 2, 0);
-    pb_varint(&mut out, t.dtype as u64);
-    pb_string(&mut out, 8, &t.name);
-    pb_bytes(&mut out, 9, &t.raw_data);
-    out
-}
-
-fn encode_attr(name: &str, attr: &OnnxAttr) -> Vec<u8> {
-    let mut out = Vec::new();
-    pb_string(&mut out, 1, name);
-    match attr {
-        OnnxAttr::Float(v) => {
-            pb_tag(&mut out, 2, 5);
-            out.extend_from_slice(&v.to_bits().to_le_bytes());
-            pb_tag(&mut out, 20, 0);
-            pb_varint(&mut out, 1);
+    for t in initializers {
+        if t.shape.is_empty() || t.shape.contains(&0) {
+            return Err(IoError::new(format!(
+                "onnx: initializer `{}` has invalid shape {:?}",
+                t.name, t.shape
+            )));
         }
-        OnnxAttr::Int(v) => {
-            pb_tag(&mut out, 3, 0);
-            pb_varint(&mut out, *v as u64);
-            pb_tag(&mut out, 20, 0);
-            pb_varint(&mut out, 2);
+        let n: usize = t.shape.iter().product();
+        let expected = n * t.dtype.elem_bytes();
+        if t.data.len() != expected {
+            return Err(IoError::new(format!(
+                "onnx: initializer `{}` data len {} != expected {expected}",
+                t.name,
+                t.data.len()
+            )));
         }
-        OnnxAttr::String(s) => {
-            pb_string(&mut out, 4, s);
-            pb_tag(&mut out, 20, 0);
-            pb_varint(&mut out, 3);
+        let mut tp = Vec::new();
+        for &d in t.shape {
+            push_tag(&mut tp, 1, 0);
+            push_varint(&mut tp, d as u64);
         }
-        OnnxAttr::Floats(vs) => {
-            for v in vs {
-                pb_tag(&mut out, 6, 5);
-                out.extend_from_slice(&v.to_bits().to_le_bytes());
-            }
-            pb_tag(&mut out, 20, 0);
-            pb_varint(&mut out, 6);
-        }
-        OnnxAttr::Ints(vs) => {
-            for v in vs {
-                pb_tag(&mut out, 7, 0);
-                pb_varint(&mut out, *v as u64);
-            }
-            pb_tag(&mut out, 20, 0);
-            pb_varint(&mut out, 7);
-        }
-    }
-    out
-}
-
-fn encode_node(node: &OnnxNode) -> Vec<u8> {
-    let mut out = Vec::new();
-    for i in &node.inputs {
-        pb_string(&mut out, 1, i);
-    }
-    for o in &node.outputs {
-        pb_string(&mut out, 2, o);
-    }
-    if !node.name.is_empty() {
-        pb_string(&mut out, 3, &node.name);
-    }
-    pb_string(&mut out, 4, &node.op_type);
-    for (k, v) in &node.attrs {
-        pb_bytes(&mut out, 5, &encode_attr(k, v));
-    }
-    out
-}
-
-/// Encode an [`OnnxModel`] into standard ONNX protobuf wire format.
-pub fn encode_onnx(model: &OnnxModel) -> Vec<u8> {
-    let mut gbuf = Vec::new();
-    for n in &model.graph.nodes {
-        pb_bytes(&mut gbuf, 1, &encode_node(n));
-    }
-    pb_string(&mut gbuf, 2, &model.graph.name);
-    for init in model.graph.initializers.values() {
-        pb_bytes(&mut gbuf, 5, &encode_tensor_proto(init));
-    }
-    for inp in &model.graph.inputs {
-        pb_bytes(&mut gbuf, 11, &encode_value_info(inp));
-    }
-    for out_vi in &model.graph.outputs {
-        pb_bytes(&mut gbuf, 12, &encode_value_info(out_vi));
+        push_tag(&mut tp, 2, 0);
+        push_varint(&mut tp, t.dtype.to_i32() as u64);
+        push_bytes_field(&mut tp, 8, t.name.as_bytes());
+        push_bytes_field(&mut tp, 9, t.data);
+        push_bytes_field(&mut graph_buf, 5, &tp);
     }
 
-    let mut opset = Vec::new();
-    pb_tag(&mut opset, 2, 0);
-    pb_varint(&mut opset, model.opset_version as u64);
+    let mut opset_buf = Vec::new();
+    push_tag(&mut opset_buf, 2, 0);
+    push_varint(&mut opset_buf, opset_version as u64);
 
-    let mut mbuf = Vec::new();
-    pb_tag(&mut mbuf, 1, 0);
-    pb_varint(&mut mbuf, model.ir_version as u64);
-    pb_bytes(&mut mbuf, 7, &gbuf);
-    pb_bytes(&mut mbuf, 8, &opset);
-    mbuf
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn onnx_round_trip_and_cycle_detection() {
-        let mut initializers = BTreeMap::new();
-        initializers.insert(
-            "W".into(),
-            OnnxTensor::from_f32("W", vec![4, 2], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]),
-        );
-        let model = OnnxModel {
-            ir_version: 9,
-            opset_version: 17,
-            graph: OnnxGraph {
-                name: "tiny".into(),
-                inputs: vec![OnnxValueInfo {
-                    name: "X".into(),
-                    dtype: OnnxDType::Float,
-                    shape: vec![1, 4],
-                }],
-                outputs: vec![OnnxValueInfo {
-                    name: "Y".into(),
-                    dtype: OnnxDType::Float,
-                    shape: vec![1, 2],
-                }],
-                initializers,
-                nodes: vec![
-                    OnnxNode {
-                        name: "mm".into(),
-                        op_type: "MatMul".into(),
-                        inputs: vec!["X".into(), "W".into()],
-                        outputs: vec!["H".into()],
-                        attrs: BTreeMap::new(),
-                    },
-                    OnnxNode {
-                        name: "act".into(),
-                        op_type: "Relu".into(),
-                        inputs: vec!["H".into()],
-                        outputs: vec!["Y".into()],
-                        attrs: BTreeMap::new(),
-                    },
-                ],
-            },
-        };
-
-        let bytes = encode_onnx(&model);
-        let parsed = OnnxModel::parse(&bytes).unwrap();
-        assert_eq!(parsed, model);
-
-        // Cyclic graph: node A -> B -> A must be rejected with CyclicGraph.
-        let cyclic = OnnxModel {
-            ir_version: 9,
-            opset_version: 17,
-            graph: OnnxGraph {
-                name: "cyclic".into(),
-                inputs: vec![OnnxValueInfo {
-                    name: "X".into(),
-                    dtype: OnnxDType::Float,
-                    shape: vec![1, 4],
-                }],
-                outputs: vec![OnnxValueInfo {
-                    name: "A".into(),
-                    dtype: OnnxDType::Float,
-                    shape: vec![1, 4],
-                }],
-                initializers: BTreeMap::new(),
-                nodes: vec![
-                    OnnxNode {
-                        name: "n1".into(),
-                        op_type: "Add".into(),
-                        inputs: vec!["X".into(), "B".into()],
-                        outputs: vec!["A".into()],
-                        attrs: BTreeMap::new(),
-                    },
-                    OnnxNode {
-                        name: "n2".into(),
-                        op_type: "Relu".into(),
-                        inputs: vec!["A".into()],
-                        outputs: vec!["B".into()],
-                        attrs: BTreeMap::new(),
-                    },
-                ],
-            },
-        };
-        let cyc_bytes = encode_onnx(&cyclic);
-        assert!(matches!(
-            OnnxModel::parse(&cyc_bytes),
-            Err(OnnxError::CyclicGraph(_))
-        ));
+    let mut model_buf = Vec::new();
+    push_tag(&mut model_buf, 1, 0);
+    push_varint(&mut model_buf, ir_version as u64);
+    if !producer_name.is_empty() {
+        push_bytes_field(&mut model_buf, 2, producer_name.as_bytes());
     }
+    push_bytes_field(&mut model_buf, 7, &graph_buf);
+    push_bytes_field(&mut model_buf, 8, &opset_buf);
+    Ok(model_buf)
 }

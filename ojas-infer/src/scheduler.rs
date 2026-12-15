@@ -1,676 +1,474 @@
-//! Continuous-batching scheduler (`BatchScheduler`) over a paged [`KvBlockPool`].
+//! Continuous-batching scheduler over [`PagedKvPool`].
 //!
-//! Interleaves chunked prompt prefill and batched single-token decode steps across
-//! active variable-length sequences on any [`Backend`] implementing
-//! `paged_kv_write` and `paged_attention_forward`.
-//!
-//! Safety guarantees:
-//! - **Upfront KV reservation**: the entire [`KvBlockPool`] is allocated once in
-//!   [`BatchScheduler::new`] against the backend's [`ojas_core::Budget`].
-//! - **Bounded concurrency**: [`BatchSchedulerConfig::max_concurrent_requests`]
-//!   caps active sequences; excess submissions fail closed with
-//!   [`OjasError::CapacityExceeded`].
-//! - **Per-request deadlines**: expired sequences are evicted at the start of
-//!   each [`BatchScheduler::step`], immediately recycling their physical KV
-//!   blocks without disturbing sibling sequences.
+//! Each call to [`ContinuousBatchScheduler::step`] mixes prefill chunks and
+//! single-token decode steps across active sequences into **one** batched
+//! forward pass through [`ojas_model::block_with`] using
+//! `paged_kv_cache_write` and `paged_attention_forward`. Finished sequences
+//! immediately return their physical KV blocks to the pool so newly admitted
+//! requests can reuse them.
 
-use std::time::Instant;
+use std::collections::VecDeque;
 
-use ojas_core::{Backend, BlockTable, DType, KvBlockPool, KvPageDType, OjasError, Tensor};
-use ojas_model::{bind, block_with, BlockParams, Eval, Graph, ModelParams, ModelSpec, Rope};
+use ojas_core::{Backend, DType, OjasError, Tensor};
+use ojas_model::{bind, block_with, Eval, Graph, ModelParams, ModelSpec, Rope};
 
-use crate::decode::check_token;
-use crate::gpt::check_params;
-use crate::sample::{sample_token, GenerateConfig, SplitMix64};
+use crate::gpt::{argmax_token, check_params};
+use crate::paged::{BlockTable, PagedKvConfig, PagedKvPool};
+use crate::sample::{sample_token, SamplingConfig, SplitMix64};
 
-const OP: &str = "BatchScheduler";
+/// Identifier assigned to a submitted sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SequenceId(pub u64);
 
-/// Unique identifier for a request submitted to [`BatchScheduler`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct RequestId(pub u64);
-
-/// Configuration for [`BatchScheduler`].
+/// Configuration for [`ContinuousBatchScheduler`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BatchSchedulerConfig {
-    /// Total physical KV blocks in the pool (allocated upfront).
-    pub num_blocks: usize,
-    /// Tokens per physical KV block (must be > 0).
-    pub block_size: usize,
-    /// Storage precision for paged KV blocks (`F32`, `Bf16`, or `Q8`).
-    pub page_dtype: KvPageDType,
-    /// Hard cap on simultaneously active sequences.
-    pub max_concurrent_requests: usize,
-    /// Maximum prompt tokens prefilled for a single sequence in one scheduler step.
-    pub prefill_chunk_size: usize,
-    /// Maximum total sequence length (prompt + generated tokens) per request.
-    pub max_seq_len: usize,
+pub struct SchedulerConfig {
+    /// Paged KV-cache pool configuration.
+    pub kv: PagedKvConfig,
+    /// Maximum total tokens (prefill + decode combined) processed in one
+    /// forward iteration (must be `>= 1`).
+    pub max_batch_tokens: usize,
+    /// Maximum number of concurrently active sequences (must be `>= 1`).
+    pub max_active_sequences: usize,
 }
 
-/// Reason a sequence finished normally.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FinishReason {
-    /// Reached `max_new_tokens` configured for the request.
-    MaxNewTokens,
-    /// Emitted one of the configured stop tokens.
-    StopToken(u32),
-    /// Reached the model's maximum sequence length.
-    MaxSeqLen,
+impl SchedulerConfig {
+    /// Create a scheduler config with default token/sequence limits.
+    pub const fn new(
+        kv: PagedKvConfig,
+        max_batch_tokens: usize,
+        max_active_sequences: usize,
+    ) -> Self {
+        Self {
+            kv,
+            max_batch_tokens,
+            max_active_sequences,
+        }
+    }
 }
 
-/// Reason a sequence was cancelled before completion.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CancelReason {
-    /// Request exceeded its configured deadline.
-    DeadlineExceeded,
-    /// Caller explicitly cancelled the request.
-    CallerCancelled,
-}
-
-/// A generation request submitted to [`BatchScheduler`].
+/// A generation request submitted to [`ContinuousBatchScheduler`].
 #[derive(Clone, Debug)]
 pub struct SequenceRequest {
-    /// Initial prompt token ids.
+    /// Prompt token ids (must be non-empty, every id `< vocab`).
     pub prompt: Vec<u32>,
-    /// Generation and sampling parameters.
-    pub config: GenerateConfig,
-    /// Optional wall-clock deadline after which the request is cancelled.
-    pub deadline: Option<Instant>,
+    /// Maximum new tokens to generate (`>= 1`).
+    pub max_new_tokens: usize,
+    /// Optional stop token id.
+    pub eos_token: Option<u32>,
+    /// Sampling parameters (`None` = greedy argmax).
+    pub sampling: Option<SamplingConfig>,
+    /// PRNG seed used when `sampling` is `Some(_)`.
+    pub seed: u64,
 }
 
-/// Events emitted by a single [`BatchScheduler::step`].
+impl SequenceRequest {
+    /// Greedy generation request for `prompt` producing up to `max_new_tokens`.
+    pub fn greedy(prompt: Vec<u32>, max_new_tokens: usize) -> Self {
+        Self {
+            prompt,
+            max_new_tokens,
+            eos_token: None,
+            sampling: None,
+            seed: 0,
+        }
+    }
+}
+
+/// Output of a completed sequence.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum StepEvent {
-    /// A newly generated token for an active request.
-    Token {
-        /// Request identifier.
-        id: RequestId,
-        /// Emitted token id.
-        token: u32,
-    },
-    /// A request completed generation and released its KV pages.
-    Finished {
-        /// Request identifier.
-        id: RequestId,
-        /// All generated tokens (excluding the prompt).
-        tokens: Vec<u32>,
-        /// Completion reason.
-        reason: FinishReason,
-    },
-    /// A request was cancelled and its KV pages were reclaimed.
-    Cancelled {
-        /// Request identifier.
-        id: RequestId,
-        /// Cancellation reason.
-        reason: CancelReason,
-    },
+pub struct SequenceOutput {
+    /// Identifier assigned when the sequence was submitted.
+    pub id: SequenceId,
+    /// Generated token ids in emission order.
+    pub generated: Vec<u32>,
+    /// Whether the sequence reached its stop condition (`eos` or `max_new_tokens`).
+    pub finished: bool,
 }
 
-/// Snapshot of KV pool and concurrency utilization.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PoolStats {
-    /// Total physical KV blocks in the pool.
-    pub total_blocks: usize,
-    /// Currently free physical KV blocks.
-    pub free_blocks: usize,
-    /// Currently allocated physical KV blocks.
-    pub allocated_blocks: usize,
-    /// Number of currently active requests.
-    pub active_requests: usize,
-    /// Configured maximum concurrent requests.
-    pub max_concurrent_requests: usize,
-    /// Storage dtype of the paged KV pool.
-    pub page_dtype: KvPageDType,
-    /// Tokens per physical KV block.
-    pub block_size: usize,
+/// Summary of one [`ContinuousBatchScheduler::step`] iteration.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StepReport {
+    /// Number of prompt prefill tokens processed in this step.
+    pub prefill_tokens: usize,
+    /// Number of autoregressive decode tokens processed in this step.
+    pub decode_tokens: usize,
+    /// Number of sequences still active after this step.
+    pub active_sequences: usize,
+    /// Sequences that completed during this step.
+    pub completed: Vec<SequenceOutput>,
 }
 
-enum SeqPhase {
-    /// Prefilling `prompt[prefilled..]`.
-    Prefill { prefilled: usize },
-    /// Ready to decode `pending_token` at position `table.seq_len()`.
-    Decode { pending_token: u32 },
-}
-
-struct ActiveSeq {
-    id: RequestId,
+struct ActiveSequence {
+    id: SequenceId,
     prompt: Vec<u32>,
+    prompt_cursor: usize,
+    pending_decode_token: Option<u32>,
     generated: Vec<u32>,
-    config: GenerateConfig,
+    max_new_tokens: usize,
+    eos_token: Option<u32>,
+    sampling: Option<SamplingConfig>,
     rng: SplitMix64,
-    deadline: Option<Instant>,
     table: BlockTable,
-    phase: SeqPhase,
 }
 
-/// Continuous-batching paged-KV inference scheduler on any [`Backend`].
-pub struct BatchScheduler<B: Backend> {
+impl ActiveSequence {
+    fn is_prefilling(&self) -> bool {
+        self.prompt_cursor < self.prompt.len()
+    }
+}
+
+/// Continuous-batching decoder serving variable-length requests over a shared
+/// [`PagedKvPool`].
+pub struct ContinuousBatchScheduler<B: Backend> {
     eval: Eval<B>,
     spec: ModelSpec,
     params: ModelParams<Tensor>,
-    pool: KvBlockPool,
-    rope: Rope,
-    config: BatchSchedulerConfig,
-    active: Vec<ActiveSeq>,
+    pool: PagedKvPool,
+    /// Host copy of the full RoPE table (`[max_seq, head_dim]`) used to gather
+    /// per-token positions for ragged mixed batches.
+    rope_cos_host: Vec<f32>,
+    rope_sin_host: Vec<f32>,
+    rope_width: usize,
+    config: SchedulerConfig,
     next_id: u64,
+    waiting: VecDeque<(SequenceId, SequenceRequest)>,
+    active: Vec<ActiveSequence>,
 }
 
-impl<B: Backend> BatchScheduler<B> {
-    /// Validate `spec`, `params`, and `config`, upload weights and RoPE tables once,
-    /// and reserve the entire [`KvBlockPool`] upfront against `backend.budget()`.
+impl<B: Backend> ContinuousBatchScheduler<B> {
+    /// Validate `params`, upload weights to `backend`, allocate the shared
+    /// [`PagedKvPool`], and precompute the RoPE table.
     pub fn new(
         backend: B,
         spec: &ModelSpec,
         params: &ModelParams<Tensor>,
-        config: BatchSchedulerConfig,
+        config: SchedulerConfig,
     ) -> Result<Self, OjasError> {
-        const NEW: &str = "BatchScheduler::new";
-        check_params(NEW, spec, params)?;
-        if config.num_blocks == 0
-            || config.block_size == 0
-            || config.max_concurrent_requests == 0
-            || config.prefill_chunk_size == 0
-            || config.max_seq_len == 0
-            || config.max_seq_len > spec.max_seq
-        {
+        const OP: &str = "ContinuousBatchScheduler::new";
+        check_params(OP, spec, params)?;
+        if config.max_batch_tokens == 0 || config.max_active_sequences == 0 {
             return Err(OjasError::Shape {
-                op: NEW,
-                detail: format!(
-                    "invalid scheduler config {config:?} for max_seq {}",
-                    spec.max_seq
-                ),
+                op: OP,
+                detail: "max_batch_tokens and max_active_sequences must be >= 1".into(),
             });
         }
-
         let mut eval = Eval::new(backend);
-        let params = bind(&mut eval, spec, &params.clone().into_flat())?;
-        let pool = KvBlockPool::new(
-            eval.backend(),
-            spec.n_layer,
-            config.num_blocks,
-            config.block_size,
-            spec.n_kv_head,
-            spec.head_dim,
-            config.page_dtype,
-        )?;
-        let rope = {
-            let b = eval.backend();
-            Rope::new(spec, config.max_seq_len, b.budget())?.upload(b)?
-        };
+        let bound_params = bind(&mut eval, spec, &params.clone().into_flat())?;
+        let pool = PagedKvPool::new(eval.backend(), spec, config.kv)?;
+        let rope_host = Rope::new(spec, spec.max_seq, eval.backend().budget())?;
+        let rope_width = rope_host.cos.shape()[1];
+        let rope_cos_host = rope_host.cos.f32_slice()?.to_vec();
+        let rope_sin_host = rope_host.sin.f32_slice()?.to_vec();
+        drop(rope_host);
+
         Ok(Self {
             eval,
             spec: *spec,
-            params,
+            params: bound_params,
             pool,
-            rope,
+            rope_cos_host,
+            rope_sin_host,
+            rope_width,
             config,
-            active: Vec::with_capacity(config.max_concurrent_requests),
-            next_id: 1,
+            next_id: 0,
+            waiting: VecDeque::new(),
+            active: Vec::new(),
         })
     }
 
-    /// Model specification served by this scheduler.
-    pub fn spec(&self) -> &ModelSpec {
-        &self.spec
+    /// Submit a new request to the waiting queue.
+    pub fn submit(&mut self, request: SequenceRequest) -> Result<SequenceId, OjasError> {
+        const OP: &str = "ContinuousBatchScheduler::submit";
+        if request.prompt.is_empty() {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: "prompt must be non-empty".into(),
+            });
+        }
+        if request.max_new_tokens == 0 {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: "max_new_tokens must be >= 1".into(),
+            });
+        }
+        let total_len = request
+            .prompt
+            .len()
+            .checked_add(request.max_new_tokens)
+            .ok_or_else(|| OjasError::OutOfRange {
+                op: OP,
+                detail: "prompt + max_new_tokens overflows".into(),
+            })?;
+        if total_len > self.spec.max_seq {
+            return Err(OjasError::OutOfRange {
+                op: OP,
+                detail: format!(
+                    "prompt ({}) + max_new_tokens ({}) exceeds max_seq ({})",
+                    request.prompt.len(),
+                    request.max_new_tokens,
+                    self.spec.max_seq
+                ),
+            });
+        }
+        for (i, &tok) in request.prompt.iter().enumerate() {
+            if tok as usize >= self.spec.vocab {
+                return Err(OjasError::OutOfRange {
+                    op: OP,
+                    detail: format!("prompt[{i}] = {tok} >= vocab {}", self.spec.vocab),
+                });
+            }
+        }
+        let id = SequenceId(self.next_id);
+        self.next_id += 1;
+        self.waiting.push_back((id, request));
+        Ok(id)
     }
 
-    /// Scheduler configuration.
-    pub fn config(&self) -> BatchSchedulerConfig {
-        self.config
+    /// Underlying paged KV-cache pool.
+    pub fn pool(&self) -> &PagedKvPool {
+        &self.pool
     }
 
-    /// Borrow the underlying backend.
-    pub fn backend(&self) -> &B {
-        self.eval.backend()
-    }
-
-    /// Number of currently active requests.
+    /// Number of currently active sequences.
     pub fn active_count(&self) -> usize {
         self.active.len()
     }
 
-    /// Return whether at least one request is active.
-    pub fn has_active(&self) -> bool {
-        !self.active.is_empty()
+    /// Number of queued sequences waiting for admission.
+    pub fn waiting_count(&self) -> usize {
+        self.waiting.len()
     }
 
-    /// Snapshot current KV block pool and concurrency statistics.
-    pub fn pool_stats(&self) -> PoolStats {
-        let total = self.pool.num_blocks();
-        let free = self.pool.free_blocks();
-        PoolStats {
-            total_blocks: total,
-            free_blocks: free,
-            allocated_blocks: total - free,
-            active_requests: self.active.len(),
-            max_concurrent_requests: self.config.max_concurrent_requests,
-            page_dtype: self.pool.page_dtype(),
-            block_size: self.pool.block_size(),
-        }
+    /// Backend executing model forward passes.
+    pub fn backend(&self) -> &B {
+        self.eval.backend()
     }
 
-    /// Submit a new sequence request. Fails closed with `CapacityExceeded` if
-    /// `active_count() >= max_concurrent_requests` or if the pool cannot reserve
-    /// the initial block(s) for the first prefill chunk.
-    pub fn submit(&mut self, req: SequenceRequest) -> Result<RequestId, OjasError> {
-        const SUBMIT: &str = "BatchScheduler::submit";
-        if self.active.len() >= self.config.max_concurrent_requests {
-            return Err(OjasError::CapacityExceeded {
-                requested: (self.active.len() + 1) as u64,
-                cap: self.config.max_concurrent_requests as u64,
-                live: self.active.len() as u64,
+    /// Execute one continuous-batching iteration mixing active decode tokens
+    /// and prefill chunks into a single batched forward pass.
+    pub fn step(&mut self) -> Result<StepReport, OjasError> {
+        const OP: &str = "ContinuousBatchScheduler::step";
+
+        // 1. Admit waiting sequences while we have active slots and at least 1 free block.
+        while self.active.len() < self.config.max_active_sequences && self.pool.free_blocks() > 0 {
+            let Some((id, req)) = self.waiting.pop_front() else {
+                break;
+            };
+            self.active.push(ActiveSequence {
+                id,
+                prompt: req.prompt,
+                prompt_cursor: 0,
+                pending_decode_token: None,
+                generated: Vec::with_capacity(req.max_new_tokens),
+                max_new_tokens: req.max_new_tokens,
+                eos_token: req.eos_token,
+                sampling: req.sampling,
+                rng: SplitMix64::new(req.seed),
+                table: BlockTable::default(),
             });
-        }
-        if req.prompt.is_empty() {
-            return Err(OjasError::Shape {
-                op: SUBMIT,
-                detail: "prompt must be non-empty".to_string(),
-            });
-        }
-        if req.prompt.len() > self.config.max_seq_len {
-            return Err(OjasError::Shape {
-                op: SUBMIT,
-                detail: format!(
-                    "prompt length {} exceeds max_seq_len {}",
-                    req.prompt.len(),
-                    self.config.max_seq_len
-                ),
-            });
-        }
-        req.config.sampling.validate()?;
-        for &tok in &req.prompt {
-            check_token(SUBMIT, tok, self.spec.vocab)?;
-        }
-        for &tok in &req.config.stop_tokens {
-            check_token(SUBMIT, tok, self.spec.vocab)?;
-        }
-
-        let mut table = BlockTable::new(self.config.block_size)?;
-        let initial_len = req.prompt.len().min(self.config.prefill_chunk_size);
-        if let Err(e) = self.pool.ensure_blocks_for(&mut table, initial_len) {
-            let _ = self.pool.free_table(&mut table);
-            return Err(e);
-        }
-
-        let id = RequestId(self.next_id);
-        self.next_id = self.next_id.wrapping_add(1).max(1);
-        let rng = SplitMix64::new(req.config.seed);
-        self.active.push(ActiveSeq {
-            id,
-            prompt: req.prompt,
-            generated: Vec::new(),
-            config: req.config,
-            rng,
-            deadline: req.deadline,
-            table,
-            phase: SeqPhase::Prefill { prefilled: 0 },
-        });
-        Ok(id)
-    }
-
-    /// Cancel an active request and immediately recycle its KV blocks.
-    pub fn cancel(&mut self, id: RequestId) -> bool {
-        if let Some(pos) = self.active.iter().position(|s| s.id == id) {
-            let mut seq = self.active.remove(pos);
-            let _ = self.pool.free_table(&mut seq.table);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Run one continuous-batching scheduler step:
-    /// 1. Evict any requests whose deadline has expired and recycle their KV blocks.
-    /// 2. Advance one chunk (up to `prefill_chunk_size`) for prefilling requests.
-    /// 3. Execute a batched single-token decode step across all decoding requests.
-    pub fn step(&mut self) -> Result<Vec<StepEvent>, OjasError> {
-        let mut events = Vec::new();
-        let now = Instant::now();
-
-        // 1. Deadline eviction (immediate block recycling, sibling-safe).
-        let mut idx = 0;
-        while idx < self.active.len() {
-            if self.active[idx].deadline.is_some_and(|dl| now >= dl) {
-                let mut seq = self.active.remove(idx);
-                self.pool.free_table(&mut seq.table)?;
-                events.push(StepEvent::Cancelled {
-                    id: seq.id,
-                    reason: CancelReason::DeadlineExceeded,
-                });
-            } else {
-                idx += 1;
-            }
         }
 
         if self.active.is_empty() {
-            return Ok(events);
+            if !self.waiting.is_empty() && self.pool.free_blocks() == 0 {
+                let bb = self.pool.block_bytes();
+                let cap = (self.pool.num_blocks() as u64).saturating_mul(bb);
+                return Err(OjasError::CapacityExceeded {
+                    requested: cap.saturating_add(bb),
+                    cap,
+                    live: cap,
+                });
+            }
+            return Ok(StepReport::default());
         }
 
-        // 2. Chunked prefill pass (sequences still in Prefill phase).
-        let mut decode_candidates: Vec<usize> = Vec::new();
-        let mut finished_indices: Vec<(usize, FinishReason)> = Vec::new();
-
-        for i in 0..self.active.len() {
-            match self.active[i].phase {
-                SeqPhase::Decode { .. } => decode_candidates.push(i),
-                SeqPhase::Prefill { prefilled } => {
-                    let remaining_prompt = self.active[i].prompt.len() - prefilled;
-                    let chunk_len = remaining_prompt.min(self.config.prefill_chunk_size);
-                    let target_len = prefilled + chunk_len;
-
-                    // Reserve blocks for this chunk; if pool is temporarily full, skip this step.
-                    if self
-                        .pool
-                        .ensure_blocks_for(&mut self.active[i].table, target_len)
-                        .is_err()
-                    {
-                        continue;
-                    }
-
-                    let chunk_tokens: Vec<u32> =
-                        self.active[i].prompt[prefilled..target_len].to_vec();
-                    let slots: Vec<u32> = (prefilled..target_len)
-                        .map(|p| self.active[i].table.physical_slot(p))
-                        .collect::<Result<Vec<_>, _>>()?;
-
-                    let blocks_snapshot: Vec<u32> = self.active[i].table.blocks().to_vec();
-                    let need_logits = target_len == self.active[i].prompt.len()
-                        && self.active[i].config.max_new_tokens > 0;
-                    let logits_dev = self.run_prefill_chunk(
-                        &chunk_tokens,
-                        prefilled,
-                        &slots,
-                        &blocks_snapshot,
-                        target_len,
-                        need_logits,
-                    )?;
-                    self.active[i].table.advance(chunk_len)?;
-
-                    if target_len == self.active[i].prompt.len() {
-                        // Prompt complete: sample first token (or finish if max_new_tokens == 0).
-                        if let Some(logits_dev) = logits_dev {
-                            let tok = self.sample_batch_from_device(&[i], &logits_dev)?[0];
-                            let id = self.active[i].id;
-                            self.active[i].generated.push(tok);
-                            events.push(StepEvent::Token { id, token: tok });
-                            if let Some(reason) = self.check_finish(i, tok) {
-                                finished_indices.push((i, reason));
-                            } else {
-                                self.active[i].phase = SeqPhase::Decode { pending_token: tok };
-                            }
-                        } else {
-                            finished_indices.push((i, FinishReason::MaxNewTokens));
-                        }
-                    } else {
-                        self.active[i].phase = SeqPhase::Prefill {
-                            prefilled: target_len,
-                        };
-                    }
-                }
-            }
+        // 2. Plan the mixed batch: decode tokens first, then prefill chunks up to max_batch_tokens.
+        struct ScheduledItem {
+            active_idx: usize,
+            tokens: Vec<u32>,
+            start_pos: usize,
+            is_decode: bool,
+            emits_logit: bool,
+            newly_allocated: usize,
         }
 
-        // 3. Batched single-token decode pass across all sequences that were already in Decode.
-        if !decode_candidates.is_empty() {
-            let mut batch_indices = Vec::with_capacity(decode_candidates.len());
-            let mut batch_tokens = Vec::with_capacity(decode_candidates.len());
-            let mut batch_positions = Vec::with_capacity(decode_candidates.len());
-            let mut batch_slots = Vec::with_capacity(decode_candidates.len());
+        let mut remaining_budget = self.config.max_batch_tokens;
+        let mut scheduled: Vec<ScheduledItem> = Vec::new();
+        let mut all_tokens: Vec<u32> = Vec::new();
+        let mut all_positions: Vec<usize> = Vec::new();
+        let mut all_slots: Vec<u32> = Vec::new();
+        let mut prefill_tokens = 0usize;
+        let mut decode_tokens = 0usize;
 
-            for &i in &decode_candidates {
-                let SeqPhase::Decode { pending_token } = self.active[i].phase else {
-                    continue;
-                };
-                let pos = self.active[i].table.seq_len();
-                if pos >= self.config.max_seq_len {
-                    finished_indices.push((i, FinishReason::MaxSeqLen));
-                    continue;
-                }
-                if self
-                    .pool
-                    .ensure_blocks_for(&mut self.active[i].table, pos + 1)
-                    .is_err()
-                {
-                    // Pool temporarily full; wait for sibling completion to free blocks.
-                    continue;
-                }
-                let slot = self.active[i].table.physical_slot(pos)?;
-                batch_indices.push(i);
-                batch_tokens.push(pending_token);
-                batch_positions.push(pos);
-                batch_slots.push(slot);
+        // Pass A: single-token decode steps.
+        for idx in 0..self.active.len() {
+            if remaining_budget == 0 {
+                break;
             }
-
-            if !batch_indices.is_empty() {
-                let logits_dev = self.run_batched_decode(
-                    &batch_indices,
-                    &batch_tokens,
-                    &batch_positions,
-                    &batch_slots,
-                )?;
-                let sampled = self.sample_batch_from_device(&batch_indices, &logits_dev)?;
-                for (&i, tok) in batch_indices.iter().zip(sampled) {
-                    self.active[i].table.advance(1)?;
-                    let id = self.active[i].id;
-                    self.active[i].generated.push(tok);
-                    events.push(StepEvent::Token { id, token: tok });
-                    if let Some(reason) = self.check_finish(i, tok) {
-                        finished_indices.push((i, reason));
-                    } else {
-                        self.active[i].phase = SeqPhase::Decode { pending_token: tok };
-                    }
-                }
+            if self.active[idx].is_prefilling() {
+                continue;
             }
-        }
-
-        // 4. Recycle finished sequences in reverse index order.
-        finished_indices.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
-        finished_indices.dedup_by_key(|a| a.0);
-        for (i, reason) in finished_indices {
-            let mut seq = self.active.remove(i);
-            self.pool.free_table(&mut seq.table)?;
-            events.push(StepEvent::Finished {
-                id: seq.id,
-                tokens: seq.generated,
-                reason,
+            let tok = match self.active[idx].pending_decode_token {
+                Some(t) => t,
+                None => continue,
+            };
+            let need = self.pool.blocks_needed_for(&self.active[idx].table, 1);
+            if need > self.pool.free_blocks() {
+                // If we already scheduled some work this step, defer this sequence until blocks free;
+                // if nothing can be scheduled at all, report CapacityExceeded.
+                continue;
+            }
+            let start_pos = self.active[idx].table.len();
+            let (slots, newly_allocated) =
+                self.pool.reserve_slots(&mut self.active[idx].table, 1)?;
+            all_tokens.push(tok);
+            all_positions.push(start_pos);
+            all_slots.extend_from_slice(&slots);
+            decode_tokens += 1;
+            remaining_budget -= 1;
+            scheduled.push(ScheduledItem {
+                active_idx: idx,
+                tokens: vec![tok],
+                start_pos,
+                is_decode: true,
+                emits_logit: true,
+                newly_allocated,
             });
         }
 
-        Ok(events)
-    }
-
-    fn sample_batch_from_device(
-        &mut self,
-        indices: &[usize],
-        logits_dev: &Tensor,
-    ) -> Result<Vec<u32>, OjasError> {
-        let all_greedy = indices.iter().all(|&idx| {
-            let s = &self.active[idx].config.sampling;
-            s.temperature == 0.0 || s.top_k == Some(1)
-        });
-        if all_greedy {
-            let (values, ids) = self.eval.backend().topk_rows(logits_dev, 1)?;
-            let host_values = self.eval.backend().download(&values)?;
-            let host_ids = self.eval.backend().download(&ids)?;
-            self.eval.backend().sync()?;
-            let vals = host_values.to_f32_vec()?;
-            let id_slice = host_ids.u32_slice()?;
-            let mut out = Vec::with_capacity(indices.len());
-            for b in 0..indices.len() {
-                if !vals[b].is_finite() {
-                    return Err(OjasError::NonFinite { op: OP });
-                }
-                let tok = id_slice[b];
-                check_token(OP, tok, self.spec.vocab)?;
-                out.push(tok);
+        // Pass B: prefill chunks (can run in the same forward pass as decode tokens!).
+        for idx in 0..self.active.len() {
+            if remaining_budget == 0 {
+                break;
             }
-            return Ok(out);
-        }
-
-        let logits_host = self.eval.backend().download(logits_dev)?;
-        self.eval.backend().sync()?;
-        let flat = logits_host.to_f32_vec()?;
-        let vocab = self.spec.vocab;
-        let mut out = Vec::with_capacity(indices.len());
-        for (b, &idx) in indices.iter().enumerate() {
-            let row = &flat[b * vocab..(b + 1) * vocab];
-            let seq = &mut self.active[idx];
-            let tok = sample_token(row, &seq.config.sampling, &mut seq.rng)?;
-            check_token(OP, tok, self.spec.vocab)?;
-            out.push(tok);
-        }
-        Ok(out)
-    }
-
-    fn check_finish(&self, idx: usize, tok: u32) -> Option<FinishReason> {
-        let seq = &self.active[idx];
-        if seq.config.stop_tokens.contains(&tok) {
-            return Some(FinishReason::StopToken(tok));
-        }
-        if seq.generated.len() >= seq.config.max_new_tokens {
-            return Some(FinishReason::MaxNewTokens);
-        }
-        if seq.table.seq_len() >= self.config.max_seq_len {
-            return Some(FinishReason::MaxSeqLen);
-        }
-        None
-    }
-
-    /// Run one prefill chunk `[1, chunk_len]` for a single sequence and
-    /// optionally return the last token's `[1, vocab]` logits on the device.
-    fn run_prefill_chunk(
-        &mut self,
-        tokens: &[u32],
-        start_pos: usize,
-        slots: &[u32],
-        blocks: &[u32],
-        new_seq_len: usize,
-        need_logits: bool,
-    ) -> Result<Option<Tensor>, OjasError> {
-        let budget = self.eval.backend().budget().clone();
-        let tn = tokens.len();
-        let ids_host = Tensor::from_u32(tokens, &[1, tn], &budget)?;
-        let ids = self.eval.backend().upload(&ids_host)?;
-        let slot_host = Tensor::from_u32(slots, &[tn], &budget)?;
-        let slot_dev = self.eval.backend().upload(&slot_host)?;
-
-        // Pack block table with the post-write length `new_seq_len`.
-        let mut temp_table = BlockTable::new(self.config.block_size)?;
-        for &blk in blocks {
-            temp_table.push_block(blk);
-        }
-        temp_table.advance(new_seq_len)?;
-        let (bt_host, sl_host) = BlockTable::pack_batch(&[&temp_table], &budget)?;
-        let bt_dev = self.eval.backend().upload(&bt_host)?;
-        let sl_dev = self.eval.backend().upload(&sl_host)?;
-
-        let rope_slice = self.rope.slice(start_pos, tn)?;
-        let window = self.spec.attention_window();
-        let block_size = self.config.block_size;
-        let page_dtype = self.config.page_dtype;
-
-        let mut x = self.eval.embedding(&self.params.tok_emb, &ids)?;
-        let mut v0: Option<Tensor> = None;
-
-        for (layer_idx, p) in self.params.blocks.iter().enumerate() {
-            let pool = &mut self.pool;
-            let attend = |g: &mut Eval<B>, q: &Tensor, k: &Tensor, v: &Tensor| {
-                let k_flat = k.reshape(&[tn, self.spec.n_kv_head, self.spec.head_dim])?;
-                let v_flat = v.reshape(&[tn, self.spec.n_kv_head, self.spec.head_dim])?;
-                let (k_pool, v_pool) = pool.layer_mut(layer_idx)?;
-                g.backend()
-                    .paged_kv_write(k_pool, &k_flat, &slot_dev, block_size, page_dtype)?;
-                g.backend()
-                    .paged_kv_write(v_pool, &v_flat, &slot_dev, block_size, page_dtype)?;
-                let (k_pool, v_pool) = pool.layer(layer_idx)?;
-                g.backend().paged_attention_forward(
-                    q, k_pool, v_pool, &bt_dev, &sl_dev, block_size, page_dtype, window,
-                )
-            };
-            let out = block_with(
-                &mut self.eval,
-                &self.spec,
-                p,
-                &x,
-                v0.as_ref(),
-                &rope_slice,
-                1,
-                attend,
-            )?;
-            if v0.is_none() {
-                v0 = Some(out.raw_v);
+            if !self.active[idx].is_prefilling() {
+                continue;
             }
-            x = out.x;
-        }
-
-        if !need_logits {
-            return Ok(None);
-        }
-        // Project only the last position's hidden state.
-        let d = self.spec.n_embd;
-        let row_bytes = d * DType::F32.size();
-        let last = x.narrow((tn - 1) * row_bytes, &[1, d], &[d, 1])?;
-        let h = self
-            .eval
-            .rms_norm(&last, &self.params.norm_f, self.spec.eps())?;
-        let logits_dev = self.eval.linear(&h, self.params.head())?;
-        Ok(Some(logits_dev))
-    }
-
-    /// Run one batched single-token decode step across `batch_indices` simultaneously.
-    /// Returns `[B, vocab]` logits on the device.
-    fn run_batched_decode(
-        &mut self,
-        batch_indices: &[usize],
-        tokens: &[u32],
-        positions: &[usize],
-        slots: &[u32],
-    ) -> Result<Tensor, OjasError> {
-        let bsz = batch_indices.len();
-        let budget = self.eval.backend().budget().clone();
-        let ids_host = Tensor::from_u32(tokens, &[bsz, 1], &budget)?;
-        let ids = self.eval.backend().upload(&ids_host)?;
-        let slot_host = Tensor::from_u32(slots, &[bsz], &budget)?;
-        let slot_dev = self.eval.backend().upload(&slot_host)?;
-
-        // Build post-write block tables (seq_len = pos + 1 for each sequence).
-        let mut temp_tables = Vec::with_capacity(bsz);
-        for (&idx, &pos) in batch_indices.iter().zip(positions.iter()) {
-            let mut tt = BlockTable::new(self.config.block_size)?;
-            for &blk in self.active[idx].table.blocks() {
-                tt.push_block(blk);
+            let remaining_prompt = self.active[idx].prompt.len() - self.active[idx].prompt_cursor;
+            let max_chunk = remaining_prompt.min(remaining_budget);
+            // Fit within available free blocks.
+            let bs = self.pool.block_size();
+            let free_slots_in_last =
+                self.active[idx].table.num_blocks() * bs - self.active[idx].table.len();
+            let max_by_pool = free_slots_in_last + self.pool.free_blocks() * bs;
+            let chunk_len = max_chunk.min(max_by_pool);
+            if chunk_len == 0 {
+                continue;
             }
-            tt.advance(pos + 1)?;
-            temp_tables.push(tt);
+            let start_pos = self.active[idx].table.len();
+            let (slots, newly_allocated) = self
+                .pool
+                .reserve_slots(&mut self.active[idx].table, chunk_len)?;
+            let cursor = self.active[idx].prompt_cursor;
+            let chunk_tokens = self.active[idx].prompt[cursor..cursor + chunk_len].to_vec();
+            for (k, &t) in chunk_tokens.iter().enumerate() {
+                all_tokens.push(t);
+                all_positions.push(start_pos + k);
+            }
+            all_slots.extend_from_slice(&slots);
+            let emits_logit = cursor + chunk_len == self.active[idx].prompt.len();
+            prefill_tokens += chunk_len;
+            remaining_budget -= chunk_len;
+            scheduled.push(ScheduledItem {
+                active_idx: idx,
+                tokens: chunk_tokens,
+                start_pos,
+                is_decode: false,
+                emits_logit,
+                newly_allocated,
+            });
         }
-        let table_refs: Vec<&BlockTable> = temp_tables.iter().collect();
-        let (bt_host, sl_host) = BlockTable::pack_batch(&table_refs, &budget)?;
-        let bt_dev = self.eval.backend().upload(&bt_host)?;
-        let sl_dev = self.eval.backend().upload(&sl_host)?;
 
-        let all_same_pos = positions.windows(2).all(|w| w[0] == w[1]);
-        let window = self.spec.attention_window();
-        let block_size = self.config.block_size;
-        let page_dtype = self.config.page_dtype;
+        if scheduled.is_empty() {
+            let bb = self.pool.block_bytes();
+            let live = (self.pool.used_blocks() as u64).saturating_mul(bb);
+            return Err(OjasError::CapacityExceeded {
+                requested: live.saturating_add(bb),
+                cap: (self.pool.num_blocks() as u64).saturating_mul(bb),
+                live,
+            });
+        }
 
-        let mut x = self.eval.embedding(&self.params.tok_emb, &ids)?;
-        let mut v0: Option<Tensor> = None;
+        // Helper to roll back newly allocated blocks on any forward error.
+        let run_result: Result<Vec<(usize, Vec<f32>)>, OjasError> = (|| {
+            let total_q = all_tokens.len();
+            let num_seqs = scheduled.len();
+            let max_blocks = scheduled
+                .iter()
+                .map(|item| self.active[item.active_idx].table.num_blocks())
+                .max()
+                .unwrap_or(1)
+                .max(1);
 
-        for (layer_idx, p) in self.params.blocks.iter().enumerate() {
-            if all_same_pos {
-                let rope_slice = self.rope.slice(positions[0], 1)?;
-                let pool = &mut self.pool;
+            let mut bt_flat = vec![0u32; num_seqs * max_blocks];
+            let mut ctx_lens = Vec::with_capacity(num_seqs);
+            let mut q_offsets = Vec::with_capacity(num_seqs + 1);
+            let mut cursor_q = 0u32;
+            q_offsets.push(0);
+            for (s, item) in scheduled.iter().enumerate() {
+                let seq = &self.active[item.active_idx];
+                let blks = seq.table.blocks();
+                bt_flat[s * max_blocks..s * max_blocks + blks.len()].copy_from_slice(blks);
+                ctx_lens.push((item.start_pos + item.tokens.len()) as u32);
+                cursor_q += item.tokens.len() as u32;
+                q_offsets.push(cursor_q);
+            }
+
+            // Build per-token RoPE rows and upload batch metadata.
+            let mut cos_step = Vec::with_capacity(total_q * self.rope_width);
+            let mut sin_step = Vec::with_capacity(total_q * self.rope_width);
+            for &pos in &all_positions {
+                let off = pos * self.rope_width;
+                cos_step.extend_from_slice(&self.rope_cos_host[off..off + self.rope_width]);
+                sin_step.extend_from_slice(&self.rope_sin_host[off..off + self.rope_width]);
+            }
+
+            let backend = self.eval.backend();
+            let budget = backend.budget();
+            let ids_dev = backend.upload(&Tensor::from_u32(&all_tokens, &[1, total_q], budget)?)?;
+            let slot_dev = backend.upload(&Tensor::from_u32(&all_slots, &[total_q], budget)?)?;
+            let bt_dev = backend.upload(&Tensor::from_u32(
+                &bt_flat,
+                &[num_seqs, max_blocks],
+                budget,
+            )?)?;
+            let cl_dev = backend.upload(&Tensor::from_u32(&ctx_lens, &[num_seqs], budget)?)?;
+            let qo_dev = backend.upload(&Tensor::from_u32(&q_offsets, &[num_seqs + 1], budget)?)?;
+            let cos_dev = backend.upload(&Tensor::from_f32(
+                &cos_step,
+                &[total_q, self.rope_width],
+                budget,
+            )?)?;
+            let sin_dev = backend.upload(&Tensor::from_f32(
+                &sin_step,
+                &[total_q, self.rope_width],
+                budget,
+            )?)?;
+            let step_rope = Rope::from_tables(cos_dev, sin_dev)?;
+
+            // 3. Run all transformer layers in one batched pass.
+            let mut x = self.eval.embedding(&self.params.tok_emb, &ids_dev)?;
+            let mut v0: Option<Tensor> = None;
+            let window = self.spec.attention_window();
+            let n_head = self.spec.n_head;
+            let n_kv_head = self.spec.n_kv_head;
+            let head_dim = self.spec.head_dim;
+
+            for (layer_idx, p) in self.params.blocks.iter().enumerate() {
+                let k_pool = &mut self.pool.keys[layer_idx];
+                let v_pool = &mut self.pool.values[layer_idx];
                 let attend = |g: &mut Eval<B>, q: &Tensor, k: &Tensor, v: &Tensor| {
-                    let k_flat = k.reshape(&[bsz, self.spec.n_kv_head, self.spec.head_dim])?;
-                    let v_flat = v.reshape(&[bsz, self.spec.n_kv_head, self.spec.head_dim])?;
-                    let (k_pool, v_pool) = pool.layer_mut(layer_idx)?;
+                    let q_flat = g.reshape(q, &[total_q, n_head, head_dim])?;
+                    let k_flat = g.reshape(k, &[total_q, n_kv_head, head_dim])?;
+                    let v_flat = g.reshape(v, &[total_q, n_kv_head, head_dim])?;
                     g.backend()
-                        .paged_kv_write(k_pool, &k_flat, &slot_dev, block_size, page_dtype)?;
+                        .paged_kv_cache_write(k_pool, &k_flat, &slot_dev)?;
                     g.backend()
-                        .paged_kv_write(v_pool, &v_flat, &slot_dev, block_size, page_dtype)?;
-                    let (k_pool, v_pool) = pool.layer(layer_idx)?;
-                    g.backend().paged_attention_forward(
-                        q, k_pool, v_pool, &bt_dev, &sl_dev, block_size, page_dtype, window,
-                    )
+                        .paged_kv_cache_write(v_pool, &v_flat, &slot_dev)?;
+                    let y_flat = g.backend().paged_attention_forward(
+                        &q_flat, k_pool, v_pool, &bt_dev, &cl_dev, &qo_dev, window,
+                    )?;
+                    g.reshape(&y_flat, &[1, total_q, n_head, head_dim])
                 };
                 let out = block_with(
                     &mut self.eval,
@@ -678,143 +476,119 @@ impl<B: Backend> BatchScheduler<B> {
                     p,
                     &x,
                     v0.as_ref(),
-                    &rope_slice,
-                    bsz,
+                    &step_rope,
+                    1,
                     attend,
                 )?;
                 if v0.is_none() {
                     v0 = Some(out.raw_v);
                 }
                 x = out.x;
-            } else {
-                // Variable-position continuous batching: batched projections, per-seq RoPE,
-                // single batched paged_kv_write + single batched paged_attention_forward.
-                let (next_x, raw_v) = run_varpos_decode_block(
-                    &mut self.eval,
-                    &self.spec,
-                    &mut self.pool,
-                    &self.rope,
-                    self.config,
-                    layer_idx,
-                    p,
-                    &x,
-                    v0.as_ref(),
-                    positions,
-                    &slot_dev,
-                    &bt_dev,
-                    &sl_dev,
-                )?;
-                if v0.is_none() {
-                    v0 = Some(raw_v);
+            }
+
+            // 4. Compute logits only for sequences that emit a token on this step.
+            let d = self.spec.n_embd;
+            let row_bytes = d * DType::F32.size();
+            let mut emitted_logits: Vec<(usize, Tensor)> = Vec::new();
+            for (s, item) in scheduled.iter().enumerate() {
+                if !item.emits_logit {
+                    continue;
                 }
-                x = next_x;
+                let last_idx = (q_offsets[s + 1] as usize) - 1;
+                let last_row = x.narrow(last_idx * row_bytes, &[1, d], &[d, 1])?;
+                let h = self
+                    .eval
+                    .rms_norm(&last_row, &self.params.norm_f, self.spec.eps())?;
+                let logits = self.eval.linear(&h, self.params.head())?;
+                emitted_logits.push((s, logits));
+            }
+
+            self.eval.backend().sync()?;
+            let mut host_logits = Vec::with_capacity(emitted_logits.len());
+            for (s, logits) in emitted_logits {
+                let h = self.eval.backend().download(&logits)?;
+                let row = h.f32_slice()?.to_vec();
+                if row.iter().any(|v| !v.is_finite()) {
+                    return Err(OjasError::NonFinite { op: OP });
+                }
+                host_logits.push((s, row));
+            }
+            Ok(host_logits)
+        })();
+
+        let host_logits = match run_result {
+            Ok(v) => v,
+            Err(e) => {
+                // Roll back newly allocated blocks on failure.
+                for item in scheduled.iter().rev() {
+                    self.pool.rollback(
+                        &mut self.active[item.active_idx].table,
+                        item.newly_allocated,
+                    );
+                }
+                return Err(e);
+            }
+        };
+
+        // 5. Commit positions and sample next tokens.
+        for item in &scheduled {
+            let seq = &mut self.active[item.active_idx];
+            self.pool.commit(&mut seq.table, item.tokens.len());
+            if !item.is_decode {
+                seq.prompt_cursor += item.tokens.len();
             }
         }
 
-        // Batched final norm + lm_head over [B, n_embd].
-        let x2d = x.reshape(&[bsz, self.spec.n_embd])?;
-        let h = self
-            .eval
-            .rms_norm(&x2d, &self.params.norm_f, self.spec.eps())?;
-        self.eval.linear(&h, self.params.head())
+        let mut finished_indices: Vec<usize> = Vec::new();
+        for (sched_idx, row) in host_logits {
+            let active_idx = scheduled[sched_idx].active_idx;
+            let seq = &mut self.active[active_idx];
+            let next_tok = match seq.sampling {
+                None => argmax_token(&row)?,
+                Some(ref cfg) => sample_token(&row, cfg, &mut seq.rng)?,
+            };
+            seq.generated.push(next_tok);
+            let done = seq.generated.len() >= seq.max_new_tokens || seq.eos_token == Some(next_tok);
+            if done {
+                seq.pending_decode_token = None;
+                finished_indices.push(active_idx);
+            } else {
+                seq.pending_decode_token = Some(next_tok);
+            }
+        }
+
+        // 6. Immediately reclaim KV blocks of completed sequences.
+        finished_indices.sort_unstable();
+        finished_indices.dedup();
+        let mut completed = Vec::with_capacity(finished_indices.len());
+        for &idx in finished_indices.iter().rev() {
+            let mut seq = self.active.remove(idx);
+            self.pool.free_sequence(&mut seq.table);
+            completed.push(SequenceOutput {
+                id: seq.id,
+                generated: seq.generated,
+                finished: true,
+            });
+        }
+        completed.reverse();
+
+        Ok(StepReport {
+            prefill_tokens,
+            decode_tokens,
+            active_sequences: self.active.len(),
+            completed,
+        })
     }
-}
 
-#[allow(clippy::too_many_arguments)]
-fn run_varpos_decode_block<B: Backend>(
-    eval: &mut Eval<B>,
-    spec: &ModelSpec,
-    pool: &mut KvBlockPool,
-    rope: &Rope,
-    config: BatchSchedulerConfig,
-    layer_idx: usize,
-    p: &BlockParams<Tensor>,
-    x: &Tensor,
-    v0: Option<&Tensor>,
-    positions: &[usize],
-    slot_dev: &Tensor,
-    bt_dev: &Tensor,
-    sl_dev: &Tensor,
-) -> Result<(Tensor, Tensor), OjasError> {
-    let bsz = positions.len();
-    let (nh, nkv, dh) = (spec.n_head, spec.n_kv_head, spec.head_dim);
-    let eps = spec.eps();
-
-    // 1. Batched norm1 & QKV projections.
-    let h = eval.rms_norm(x, &p.norm1, eps)?;
-    let q = eval.linear(&h, &p.q_proj)?.reshape(&[bsz, 1, nh, dh])?;
-    let k = eval.linear(&h, &p.k_proj)?.reshape(&[bsz, 1, nkv, dh])?;
-    let raw_v = eval.linear(&h, &p.v_proj)?.reshape(&[bsz, 1, nkv, dh])?;
-
-    // 2. Batched QK-norm, per-sequence RoPE at each sequence's own position.
-    let q = eval.rms_norm(&q, &p.q_norm, eps)?;
-    let k = eval.rms_norm(&k, &p.k_norm, eps)?;
-
-    let mut q_parts = Vec::with_capacity(bsz);
-    let mut k_parts = Vec::with_capacity(bsz);
-    for (b, &pos) in positions.iter().enumerate() {
-        let rope_slice = rope.slice(pos, 1)?;
-        let qb = eval.backend().slice(&q, 0, b, 1)?;
-        let kb = eval.backend().slice(&k, 0, b, 1)?;
-        q_parts.push(eval.rope(&qb, &rope_slice.cos, &rope_slice.sin)?);
-        k_parts.push(eval.rope(&kb, &rope_slice.cos, &rope_slice.sin)?);
+    /// Run [`Self::step`] until all waiting and active sequences complete,
+    /// returning outputs sorted by [`SequenceId`].
+    pub fn run_to_completion(&mut self) -> Result<Vec<SequenceOutput>, OjasError> {
+        let mut all = Vec::new();
+        while !self.waiting.is_empty() || !self.active.is_empty() {
+            let report = self.step()?;
+            all.extend(report.completed);
+        }
+        all.sort_by_key(|o| o.id);
+        Ok(all)
     }
-    let q_refs: Vec<&Tensor> = q_parts.iter().collect();
-    let k_refs: Vec<&Tensor> = k_parts.iter().collect();
-    let q = eval.backend().concat(&q_refs, 0)?;
-    let k = eval.backend().concat(&k_refs, 0)?;
-
-    // 3. Batched value residual blend.
-    let v = match v0 {
-        Some(v0) => eval.vres(&raw_v, v0, &p.vr_lambda)?,
-        None => raw_v.clone(),
-    };
-
-    // 4. Single batched paged_kv_write + single batched paged_attention_forward.
-    let k_flat = k.reshape(&[bsz, nkv, dh])?;
-    let v_flat = v.reshape(&[bsz, nkv, dh])?;
-    {
-        let (k_pool, v_pool) = pool.layer_mut(layer_idx)?;
-        eval.backend().paged_kv_write(
-            k_pool,
-            &k_flat,
-            slot_dev,
-            config.block_size,
-            config.page_dtype,
-        )?;
-        eval.backend().paged_kv_write(
-            v_pool,
-            &v_flat,
-            slot_dev,
-            config.block_size,
-            config.page_dtype,
-        )?;
-    }
-    let (k_pool, v_pool) = pool.layer(layer_idx)?;
-    let y = eval.backend().paged_attention_forward(
-        &q,
-        k_pool,
-        v_pool,
-        bt_dev,
-        sl_dev,
-        config.block_size,
-        config.page_dtype,
-        spec.attention_window(),
-    )?;
-
-    // 5. Batched gate, o_proj, residual.
-    let y = eval.gate(&h, &p.gate_w, &p.gate_b, &y)?;
-    let y = y.reshape(&[bsz, 1, spec.q_width()])?;
-    let o = eval.linear(&y, &p.o_proj)?;
-    let x = eval.add(x, &o)?;
-
-    // 6. Batched norm2, SwiGLU MLP, residual.
-    let h2 = eval.rms_norm(&x, &p.norm2, eps)?;
-    let a = eval.linear(&h2, &p.ffn_gate)?;
-    let a = eval.silu(&a)?;
-    let u = eval.linear(&h2, &p.ffn_up)?;
-    let m = eval.mul(&a, &u)?;
-    let down = eval.linear(&m, &p.ffn_down)?;
-    let x = eval.add(&x, &down)?;
-    Ok((x, raw_v))
 }

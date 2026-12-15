@@ -6,9 +6,10 @@ use std::collections::BTreeMap;
 
 use ojas_core::{quantize_q4_k_block, quantize_q6_k_block, Budget, Numerics, Tensor, QK_K};
 use ojas_cpu::CpuBackend;
-use ojas_io::{
-    encode_gguf, encode_onnx, GgufFile, GgufTensorOut, GgufType, GgufValue, OnnxAttr, OnnxDType,
-    OnnxError, OnnxGraph, OnnxModel, OnnxNode, OnnxTensor, OnnxValueInfo,
+use ojas_io::gguf_quant::{encode_gguf, GgufFile, GgufTensorOut, GgufType, GgufValue};
+use ojas_io::onnx_graph::{
+    encode_onnx, OnnxAttr, OnnxDType, OnnxError, OnnxGraph, OnnxModel, OnnxNode, OnnxTensor,
+    OnnxValueInfo,
 };
 use ojas_model::{GgufFeedForward, OnnxLowerError, OnnxProgram};
 

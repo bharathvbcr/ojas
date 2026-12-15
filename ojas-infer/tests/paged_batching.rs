@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use ojas_core::{Budget, KvPageDType, Numerics, OjasError};
 use ojas_cpu::CpuBackend;
 use ojas_infer::{
-    BatchScheduler, BatchSchedulerConfig, CancelReason, DeviceDecoder, GenerateConfig, ModelParams,
-    ModelSpec, SamplingConfig, SequenceRequest, StepEvent,
+    BatchScheduler, BatchSchedulerConfig, BatchSequenceRequest, CancelReason, DeviceDecoder,
+    GenerateConfig, ModelParams, ModelSpec, SamplingConfig, StepEvent,
 };
 
 fn tiny_spec() -> ModelSpec {
@@ -105,7 +105,7 @@ fn continuous_batching_f32_matches_single_sequence_decoder_across_variable_lengt
     let mut ids = Vec::new();
     for (prompt, &n) in prompts.iter().zip(new_tokens.iter()) {
         let id = sched
-            .submit(SequenceRequest {
+            .submit(BatchSequenceRequest {
                 prompt: prompt.to_vec(),
                 config: greedy_cfg(n),
                 deadline: None,
@@ -160,7 +160,7 @@ fn scheduler_enforces_concurrency_cap_and_deadline_cancellation_safely() {
     let ref_cpu = CpuBackend::new(Budget::new(64 << 20)).with_numerics(Numerics::Exact);
     let mut ref_sched = BatchScheduler::new(ref_cpu, &spec, &weights, cfg).unwrap();
     let ref_id = ref_sched
-        .submit(SequenceRequest {
+        .submit(BatchSequenceRequest {
             prompt: vec![4, 11, 18, 25, 32],
             config: greedy_cfg(5),
             deadline: None,
@@ -178,14 +178,14 @@ fn scheduler_enforces_concurrency_cap_and_deadline_cancellation_safely() {
 
     // Submit 1 healthy sequence + 1 expired sequence.
     let healthy_id = sched
-        .submit(SequenceRequest {
+        .submit(BatchSequenceRequest {
             prompt: vec![4, 11, 18, 25, 32],
             config: greedy_cfg(5),
             deadline: None,
         })
         .unwrap();
     let expired_id = sched
-        .submit(SequenceRequest {
+        .submit(BatchSequenceRequest {
             prompt: vec![1, 2, 3, 4, 5, 6],
             config: greedy_cfg(5),
             deadline: Some(Instant::now() - Duration::from_millis(1)),
@@ -194,7 +194,7 @@ fn scheduler_enforces_concurrency_cap_and_deadline_cancellation_safely() {
 
     // 3rd submission must fail closed with CapacityExceeded (cap = 2).
     let err = sched
-        .submit(SequenceRequest {
+        .submit(BatchSequenceRequest {
             prompt: vec![7, 8],
             config: greedy_cfg(2),
             deadline: None,
@@ -263,7 +263,7 @@ fn continuous_batching_wgpu_matches_cpu_across_f32_bf16_q8() {
         for p in &prompts {
             c_ids.push(
                 c_sched
-                    .submit(SequenceRequest {
+                    .submit(BatchSequenceRequest {
                         prompt: p.clone(),
                         config: greedy_cfg(4),
                         deadline: None,
@@ -272,7 +272,7 @@ fn continuous_batching_wgpu_matches_cpu_across_f32_bf16_q8() {
             );
             g_ids.push(
                 g_sched
-                    .submit(SequenceRequest {
+                    .submit(BatchSequenceRequest {
                         prompt: p.clone(),
                         config: greedy_cfg(4),
                         deadline: None,

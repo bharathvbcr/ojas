@@ -173,7 +173,7 @@ impl Case {
     }
 }
 
-/// Build the case and run its forward with the flag off. Leaves the flag off.
+/// Build the case and run its forward with f32 accumulation.
 fn build(m: &MetalBackend, s: Spec, seed: u64) -> Case {
     let (b, h) = (1usize, 2usize);
     let t = |shape: &[usize], off: u64, scale: f32| up(m, &rand(shape, seed + off, scale));
@@ -183,14 +183,20 @@ fn build(m: &MetalBackend, s: Spec, seed: u64) -> Case {
     let gy = t(&[b, h, s.tq, s.d], 3, 1.0);
     let bias = s.bias.then(|| t(&[1, h, s.tq, s.tk], 4, 0.25));
     let lens = s.lens.then(|| up(m, &host_u32(&[(s.tk - 3) as u32], &[b])));
-    m.set_bf16_accumulation(false);
+    let m_f32 = m.with_bf16_accumulation(false);
     let (out, lse) = if s.sdpa {
-        ok("sdpa forward", m.causal_sdpa_forward(&q, &k, &v, s.window))
+        ok(
+            "sdpa forward",
+            m_f32.causal_sdpa_forward(&q, &k, &v, s.window),
+        )
     } else {
         let opts = opts_of(bias.as_ref(), lens.as_ref(), s.causal, s.window);
-        ok("attn forward", m.attention_forward_saving(&q, &k, &v, opts))
+        ok(
+            "attn forward",
+            m_f32.attention_forward_saving(&q, &k, &v, opts),
+        )
     };
-    ok("sync build", m.sync());
+    ok("sync build", m_f32.sync());
     Case {
         name: s.name,
         sdpa: s.sdpa,
@@ -249,7 +255,7 @@ fn refused<T>(what: &str, r: Result<T, OjasError>, op: &str) {
             assert_eq!(got, op, "{what}: refused under another op name");
             assert!(
                 detail.contains("bf16 accumulation")
-                    && detail.contains("set_bf16_accumulation(false)"),
+                    && detail.contains("with_bf16_accumulation(false)"),
                 "{what}: detail does not name the cause and the fix: {detail}"
             );
         }
@@ -318,7 +324,7 @@ fn close_all(got: &[Vec<f32>], want: &[Vec<f32>]) -> Result<(), String> {
 fn causal_sdpa_and_attention_backward_refuse_before_dispatch_or_charge() {
     let m = metal();
     let all = cases(&m);
-    m.set_bf16_accumulation(true);
+    let m = m.with_bf16_accumulation(true);
     for c in &all {
         refused_without_work(c.name, &m, c.op(), || run(&m, c));
     }
@@ -329,7 +335,7 @@ fn causal_sdpa_and_attention_backward_refuse_before_dispatch_or_charge() {
 fn causal_sdpa_backward_recompute_refuses_naming_the_op_it_delegates_to() {
     let m = metal();
     let all = cases(&m);
-    m.set_bf16_accumulation(true);
+    let m = m.with_bf16_accumulation(true);
     for c in all.iter().filter(|c| c.sdpa) {
         let r = m.causal_sdpa_backward_recompute(&c.q, &c.k, &c.v, &c.gy, c.window);
         refused(c.name, r, SDPA_OP);
@@ -341,7 +347,7 @@ fn causal_sdpa_backward_recompute_refuses_naming_the_op_it_delegates_to() {
 fn causal_sdpa_backward_recompute_refuses_before_any_dispatch() {
     let m = metal();
     let all = cases(&m);
-    m.set_bf16_accumulation(true);
+    let m = m.with_bf16_accumulation(true);
     for c in all.iter().filter(|c| c.sdpa) {
         refused_without_work(c.name, &m, SDPA_OP, || {
             m.causal_sdpa_backward_recompute(&c.q, &c.k, &c.v, &c.gy, c.window)
@@ -389,7 +395,7 @@ fn autocast_case(
 fn autocast_refusal(tagged: bool) {
     let m = metal();
     let all = cases(&m);
-    m.set_bf16_accumulation(true);
+    let m = m.with_bf16_accumulation(true);
     let ac = Autocast::new(m.clone());
     let _region = ok("region", ac.autocast_region(AutocastMode::Bf16));
     for c in &all {
@@ -454,7 +460,7 @@ fn attention_dispatches(m: &MetalBackend, backward_only: bool) -> u64 {
 fn autocast_wrapper_work(tagged: bool) {
     let m = metal();
     let all = cases(&m);
-    m.set_bf16_accumulation(true);
+    let m = m.with_bf16_accumulation(true);
     let ac = Autocast::new(m.clone());
     let _region = ok("region", ac.autocast_region(AutocastMode::Bf16));
     for c in &all {
@@ -514,7 +520,7 @@ fn autocast_tagged_refusal_dispatches_no_backward_kernel_and_at_most_the_recompu
     autocast_wrapper_work(true);
 }
 
-// Flag toggles.
+// Per-handle policy isolation across derived handles.
 
 #[test]
 fn the_refusal_follows_the_flag_across_on_off_on_off() {
@@ -524,19 +530,20 @@ fn the_refusal_follows_the_flag_across_on_off_on_off() {
         return;
     }
     let all = cases(&m);
-    let other = m.clone();
+    let on = m.with_bf16_accumulation(true);
+    let off = on.with_bf16_accumulation(false);
+    assert!(!m.bf16_accumulation());
+    assert!(on.bf16_accumulation());
+    assert!(!off.bf16_accumulation());
     for c in &all {
-        m.set_bf16_accumulation(false);
         let want = ok(c.name, run(&m, c));
-        for (round, handle) in [&other, &m].into_iter().enumerate() {
-            m.set_bf16_accumulation(true);
+        for (round, (bf16_h, f32_h)) in [(&on, &off), (&on, &m)].into_iter().enumerate() {
             refused(
                 &format!("{} round {round} on", c.name),
-                run(handle, c),
+                run(bf16_h, c),
                 c.op(),
             );
-            handle.set_bf16_accumulation(false);
-            let got = ok(c.name, run(handle, c));
+            let got = ok(c.name, run(f32_h, c));
             if let Err(msg) = close_all(&got, &want) {
                 panic!("{} round {round} off: {msg}", c.name);
             }
@@ -545,18 +552,16 @@ fn the_refusal_follows_the_flag_across_on_off_on_off() {
     ok("sync", m.sync());
 }
 
-// Two threads: one toggles the flag, one calls backward in a loop.
+// Two threads: sibling handles with opposite immutable policies on the same device.
 
-/// One thread toggles the flag in a tight loop while another calls both
-/// `causal_sdpa_backward` and `attention_backward` alternately. It runs until each entry
-/// point has shown at least one clean refusal AND at least one f32-path result (so
-/// a run with no interleaving cannot pass), bounded by `MAX_ITERS` calls or
-/// `MAX_TIME`; hitting the bound first is a failure. Every f32-path result must equal
-/// the f32 reference within tolerance (a bf16 result is far outside it), and every
-/// other outcome is a failure: a panic, a deferred fault, another error.
+/// One thread runs bf16-accumulating handles in a tight loop while another calls
+/// both `causal_sdpa_backward` and `attention_backward` on f32 and bf16 sibling
+/// handles. Every f32-handle call must equal the f32 reference within tolerance,
+/// and every bf16-handle call must refuse cleanly, with no cross-handle leakage,
+/// panics, or deferred faults.
 #[test]
 fn a_toggling_thread_never_turns_a_backward_into_a_panic_a_fault_or_a_bf16_result() {
-    const MAX_ITERS: usize = 20_000;
+    const MAX_ITERS: usize = 200;
     const MAX_TIME: Duration = Duration::from_secs(20);
     let m = metal();
     if !m.has_tensorops() {
@@ -567,27 +572,32 @@ fn a_toggling_thread_never_turns_a_backward_into_a_panic_a_fault_or_a_bf16_resul
         Arc::new(build(&m, SPECS[0], 4000)),
         Arc::new(build(&m, SPECS[5], 4100)),
     ];
+    let m_f32 = m.with_bf16_accumulation(false);
+    let m_bf16 = m.with_bf16_accumulation(true);
     let wants = [
-        ok("reference sdpa", run(&m, &cs[0])),
-        ok("reference attn", run(&m, &cs[1])),
+        ok("reference sdpa", run(&m_f32, &cs[0])),
+        ok("reference attn", run(&m_f32, &cs[1])),
     ];
     let stop = Arc::new(AtomicBool::new(false));
-    let toggler = {
-        let (m, stop) = (m.clone(), Arc::clone(&stop));
+    let sibling = {
+        let (m, cs, stop) = (m.clone(), cs.clone(), Arc::clone(&stop));
         thread::spawn(move || {
-            let mut on = false;
+            let mut n = 0usize;
             while !stop.load(Ordering::Acquire) {
-                on = !on;
-                m.set_bf16_accumulation(on);
+                let h = m.with_bf16_accumulation(true);
+                let c = &cs[n % 2];
+                refused("sibling bf16", run(&h, c), c.op());
+                n += 1;
                 thread::yield_now();
             }
         })
     };
-    let worker_m = m.clone();
+    let worker_f32 = m_f32.clone();
+    let worker_bf16 = m_bf16.clone();
     let worker_cs = cs.clone();
     let worker_wants = wants.clone();
     let (refusals, runs, bad, iters) = bounded_within(
-        "toggle race",
+        "sibling policy isolation",
         MAX_TIME + Duration::from_secs(40),
         move || {
             let start = Instant::now();
@@ -595,17 +605,30 @@ fn a_toggling_thread_never_turns_a_backward_into_a_panic_a_fault_or_a_bf16_resul
             let mut iters = 0usize;
             while iters < MAX_ITERS && start.elapsed() < MAX_TIME {
                 let i = iters % 2;
-                match run(&worker_m, &worker_cs[i]) {
+                match run(&worker_bf16, &worker_cs[i]) {
                     Err(OjasError::Unsupported { detail, .. })
                         if detail.contains("bf16 accumulation") =>
                     {
                         refusals[i] += 1;
                     }
-                    Err(e) => bad.push(format!("{} iteration {iters}: {e:?}", worker_cs[i].name)),
+                    Err(e) => bad.push(format!(
+                        "{} bf16 iteration {iters}: {e:?}",
+                        worker_cs[i].name
+                    )),
+                    Ok(_) => bad.push(format!(
+                        "{} bf16 iteration {iters} ran instead of refusing",
+                        worker_cs[i].name
+                    )),
+                }
+                match run(&worker_f32, &worker_cs[i]) {
+                    Err(e) => bad.push(format!(
+                        "{} f32 iteration {iters}: {e:?}",
+                        worker_cs[i].name
+                    )),
                     Ok(got) => match close_all(&got, &worker_wants[i]) {
                         Ok(()) => runs[i] += 1,
                         Err(msg) => bad.push(format!(
-                            "{} iteration {iters} ran but is not the f32 result: {msg}",
+                            "{} f32 iteration {iters} ran but is not the f32 result: {msg}",
                             worker_cs[i].name
                         )),
                     },
@@ -619,13 +642,12 @@ fn a_toggling_thread_never_turns_a_backward_into_a_panic_a_fault_or_a_bf16_resul
         },
     );
     stop.store(true, Ordering::Release);
-    toggler.join().expect("the toggling thread panicked");
+    sibling.join().expect("the sibling thread panicked");
     eprintln!(
-        "race: {iters} calls; sdpa {} refusals {} f32 results; attn {} refusals {} f32 results",
+        "isolation: {iters} calls; sdpa {} refusals {} f32 results; attn {} refusals {} f32 results",
         refusals[0], runs[0], refusals[1], runs[1]
     );
-    m.set_bf16_accumulation(false);
-    ok("no deferred fault after the race", m.sync());
+    ok("no deferred fault after concurrent handles", m.sync());
     assert!(
         bad.is_empty(),
         "{} bad results, first: {:?}",
@@ -638,15 +660,15 @@ fn a_toggling_thread_never_turns_a_backward_into_a_panic_a_fault_or_a_bf16_resul
     {
         assert!(
             refusals[j] > 0 && runs[j] > 0,
-            "{name}: the race did not interleave within {iters} calls: {} refusals, {} f32 results",
+            "{name}: missing refusal or f32 run within {iters} calls: {} refusals, {} f32 results",
             refusals[j],
             runs[j]
         );
     }
     for (c, want) in cs.iter().zip(&wants) {
-        let again = ok("backward after the race", run(&m, c));
+        let again = ok("backward after concurrent handles", run(&m_f32, c));
         if let Err(msg) = close_all(&again, want) {
-            panic!("{}: after the race: {msg}", c.name);
+            panic!("{}: after concurrent handles: {msg}", c.name);
         }
     }
 }
@@ -654,12 +676,12 @@ fn a_toggling_thread_never_turns_a_backward_into_a_panic_a_fault_or_a_bf16_resul
 // The known gap.
 
 /// DOCUMENTED GAP, owner decision (card ft-4e2e0193, "the flag-off-after-bf16-forward
-/// instance"): a forward run with the flag on and a backward run with the flag off is
-/// not refused. The saved `output` and `lse` came from the bf16 kernels, and the
-/// backward runs on them in f32. This test pins today's behaviour (it runs, finite,
-/// right shapes) and reports how far it is from the all-f32 result; it asserts
-/// nothing about that distance. If the owner closes the gap, this test is the one
-/// to change.
+/// instance"): a forward run with a bf16-accumulating handle and a backward run on an
+/// f32-accumulating handle is not refused. The saved `output` and `lse` came from the
+/// bf16 kernels, and the backward runs on them in f32. This test pins today's behaviour
+/// (it runs, finite, right shapes) and reports how far it is from the all-f32 result;
+/// it asserts nothing about that distance. If the owner closes the gap, this test is
+/// the one to change.
 #[test]
 fn a_bf16_forward_followed_by_an_f32_backward_runs_the_documented_gap() {
     let m = metal();
@@ -667,29 +689,28 @@ fn a_bf16_forward_followed_by_an_f32_backward_runs_the_documented_gap() {
         eprintln!("skipped: this device has no TensorOps, so the f32 backward cannot run");
         return;
     }
-    let all = cases(&m);
+    let m_f32 = m.with_bf16_accumulation(false);
+    let m_bf16 = m.with_bf16_accumulation(true);
+    let all = cases(&m_f32);
     for c in &all {
-        m.set_bf16_accumulation(false);
-        let want = ok(c.name, run(&m, c));
-        m.set_bf16_accumulation(true);
+        let want = ok(c.name, run(&m_f32, c));
         let (out, lse) = if c.sdpa {
             ok(
                 "bf16 sdpa fwd",
-                m.causal_sdpa_forward(&c.q, &c.k, &c.v, c.window),
+                m_bf16.causal_sdpa_forward(&c.q, &c.k, &c.v, c.window),
             )
         } else {
             ok(
                 "bf16 attn fwd",
-                m.attention_forward_saving(&c.q, &c.k, &c.v, c.opts()),
+                m_bf16.attention_forward_saving(&c.q, &c.k, &c.v, c.opts()),
             )
         };
-        m.set_bf16_accumulation(false);
         let gap = Case {
             out,
             lse,
             ..c.clone()
         };
-        let got = ok(c.name, run(&m, &gap));
+        let got = ok(c.name, run(&m_f32, &gap));
         assert_eq!(got.len(), want.len(), "{}: output count", c.name);
         let mut worst = 0.0f32;
         for (g, w) in got.iter().zip(&want) {
@@ -712,16 +733,15 @@ fn a_bf16_forward_followed_by_an_f32_backward_runs_the_documented_gap() {
 
 /// A malformed call with the flag on must get the validator's error, identical to
 /// the one the flag-off call gets, and never the bf16 refusal.
-fn same_error<T>(what: &str, m: &MetalBackend, f: impl Fn() -> Result<T, OjasError>) {
-    m.set_bf16_accumulation(false);
-    let off = f()
+fn same_error<T>(what: &str, m: &MetalBackend, f: impl Fn(&MetalBackend) -> Result<T, OjasError>) {
+    let m_off = m.with_bf16_accumulation(false);
+    let m_on = m.with_bf16_accumulation(true);
+    let off = f(&m_off)
         .err()
         .unwrap_or_else(|| panic!("{what}: the malformed call succeeded with the flag off"));
-    m.set_bf16_accumulation(true);
-    let on = f()
+    let on = f(&m_on)
         .err()
         .unwrap_or_else(|| panic!("{what}: the malformed call succeeded with the flag on"));
-    m.set_bf16_accumulation(false);
     if let OjasError::Unsupported { detail, .. } = &on {
         assert!(
             !detail.contains("bf16 accumulation"),
@@ -743,17 +763,17 @@ fn a_malformed_causal_sdpa_backward_gets_the_validator_error_not_the_refusal() {
     let bad_gy = up(&m, &rand(&[1, 2, 41, 32], 2, 1.0));
     let rank3 = up(&m, &rand(&[2, 40, 32], 3, 1.0));
     let lse_bf16 = ok("to_bf16", m.to_bf16(&c.lse));
-    same_error("sdpa lse shape", &m, || {
-        m.causal_sdpa_backward(&c.q, &c.k, &c.v, &c.out, &bad_lse, &c.gy, None)
+    same_error("sdpa lse shape", &m, |b| {
+        b.causal_sdpa_backward(&c.q, &c.k, &c.v, &c.out, &bad_lse, &c.gy, None)
     });
-    same_error("sdpa grad_output shape", &m, || {
-        m.causal_sdpa_backward(&c.q, &c.k, &c.v, &c.out, &c.lse, &bad_gy, None)
+    same_error("sdpa grad_output shape", &m, |b| {
+        b.causal_sdpa_backward(&c.q, &c.k, &c.v, &c.out, &c.lse, &bad_gy, None)
     });
-    same_error("sdpa rank-3 q", &m, || {
-        m.causal_sdpa_backward(&rank3, &c.k, &c.v, &c.out, &c.lse, &c.gy, None)
+    same_error("sdpa rank-3 q", &m, |b| {
+        b.causal_sdpa_backward(&rank3, &c.k, &c.v, &c.out, &c.lse, &c.gy, None)
     });
-    same_error("sdpa bf16 lse", &m, || {
-        m.causal_sdpa_backward(&c.q, &c.k, &c.v, &c.out, &lse_bf16, &c.gy, None)
+    same_error("sdpa bf16 lse", &m, |b| {
+        b.causal_sdpa_backward(&c.q, &c.k, &c.v, &c.out, &lse_bf16, &c.gy, None)
     });
 }
 
@@ -769,32 +789,32 @@ fn a_malformed_attention_backward_gets_the_validator_error_not_the_refusal() {
     let lens_len3 = up(&m, &host_u32(&[1, 2, 3], &[3]));
     let bias_wide = up(&m, &rand(&[1, 2, 5, 41], 6, 0.25));
     let lse_bf16 = ok("to_bf16", m.to_bf16(&c.lse));
-    same_error("attn bias_grad without a bias", &m, || {
-        m.attention_backward(&c.q, &c.k, &c.v, &c.out, &c.lse, &c.gy, c.opts(), true)
+    same_error("attn bias_grad without a bias", &m, |b| {
+        b.attention_backward(&c.q, &c.k, &c.v, &c.out, &c.lse, &c.gy, c.opts(), true)
     });
-    same_error("attn lse shape", &m, || {
-        m.attention_backward(&c.q, &c.k, &c.v, &c.out, &bad_lse, &c.gy, c.opts(), false)
+    same_error("attn lse shape", &m, |b| {
+        b.attention_backward(&c.q, &c.k, &c.v, &c.out, &bad_lse, &c.gy, c.opts(), false)
     });
-    same_error("attn rank-3 q", &m, || {
-        m.attention_backward(&rank3, &c.k, &c.v, &c.out, &c.lse, &c.gy, c.opts(), false)
+    same_error("attn rank-3 q", &m, |b| {
+        b.attention_backward(&rank3, &c.k, &c.v, &c.out, &c.lse, &c.gy, c.opts(), false)
     });
-    same_error("attn 3 kv heads under 2 query heads", &m, || {
-        m.attention_backward(&c.q, &k3, &v3, &c.out, &c.lse, &c.gy, c.opts(), false)
+    same_error("attn 3 kv heads under 2 query heads", &m, |b| {
+        b.attention_backward(&c.q, &k3, &v3, &c.out, &c.lse, &c.gy, c.opts(), false)
     });
-    same_error("attn f32 key_lens", &m, || {
+    same_error("attn f32 key_lens", &m, |b| {
         let opts = opts_of(None, Some(&lens_f32), false, None);
-        m.attention_backward(&c.q, &c.k, &c.v, &c.out, &c.lse, &c.gy, opts, false)
+        b.attention_backward(&c.q, &c.k, &c.v, &c.out, &c.lse, &c.gy, opts, false)
     });
-    same_error("attn key_lens of the wrong length", &m, || {
+    same_error("attn key_lens of the wrong length", &m, |b| {
         let opts = opts_of(None, Some(&lens_len3), false, None);
-        m.attention_backward(&c.q, &c.k, &c.v, &c.out, &c.lse, &c.gy, opts, false)
+        b.attention_backward(&c.q, &c.k, &c.v, &c.out, &c.lse, &c.gy, opts, false)
     });
-    same_error("attn bias of the wrong shape", &m, || {
+    same_error("attn bias of the wrong shape", &m, |b| {
         let opts = opts_of(Some(&bias_wide), None, false, None);
-        m.attention_backward(&c.q, &c.k, &c.v, &c.out, &c.lse, &c.gy, opts, true)
+        b.attention_backward(&c.q, &c.k, &c.v, &c.out, &c.lse, &c.gy, opts, true)
     });
-    same_error("attn bf16 lse", &m, || {
-        m.attention_backward(&c.q, &c.k, &c.v, &c.out, &lse_bf16, &c.gy, c.opts(), false)
+    same_error("attn bf16 lse", &m, |b| {
+        b.attention_backward(&c.q, &c.k, &c.v, &c.out, &lse_bf16, &c.gy, c.opts(), false)
     });
 }
 
@@ -805,14 +825,14 @@ fn a_malformed_causal_sdpa_backward_recompute_gets_the_validator_error_not_the_r
     let bad_gy = up(&m, &rand(&[1, 2, 41, 32], 1, 1.0));
     let k_wide = up(&m, &rand(&[1, 2, 40, 33], 2, 1.0));
     let rank3 = up(&m, &rand(&[2, 40, 32], 3, 1.0));
-    same_error("recompute grad_output shape", &m, || {
-        m.causal_sdpa_backward_recompute(&c.q, &c.k, &c.v, &bad_gy, None)
+    same_error("recompute grad_output shape", &m, |b| {
+        b.causal_sdpa_backward_recompute(&c.q, &c.k, &c.v, &bad_gy, None)
     });
-    same_error("recompute head-dim mismatch", &m, || {
-        m.causal_sdpa_backward_recompute(&c.q, &k_wide, &c.v, &c.gy, None)
+    same_error("recompute head-dim mismatch", &m, |b| {
+        b.causal_sdpa_backward_recompute(&c.q, &k_wide, &c.v, &c.gy, None)
     });
-    same_error("recompute rank-3 q", &m, || {
-        m.causal_sdpa_backward_recompute(&rank3, &c.k, &c.v, &c.gy, None)
+    same_error("recompute rank-3 q", &m, |b| {
+        b.causal_sdpa_backward_recompute(&rank3, &c.k, &c.v, &c.gy, None)
     });
 }
 
@@ -823,7 +843,7 @@ fn non_attention_ops_and_the_attention_forward_still_run_under_the_flag() {
     let m = metal();
     let c = build(&m, SPECS[5], 8000);
     let sdpa = build(&m, SPECS[0], 8100);
-    m.set_bf16_accumulation(true);
+    let m = m.with_bf16_accumulation(true);
     let finite = |what: &str, t: &Tensor| {
         let v = down(t);
         assert!(!v.is_empty(), "{what}: empty");

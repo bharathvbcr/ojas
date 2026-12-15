@@ -64,7 +64,7 @@ fn paged_attention_f32_matches_cached_attention_bit_for_bit() {
     let (bt_t, sl_t) = BlockTable::pack_batch(&[&bt], &budget).unwrap();
     let (kp, vp) = pool.layer(0).unwrap();
     let actual = cpu
-        .paged_attention_forward(&q, kp, vp, &bt_t, &sl_t, block_size, KvPageDType::F32, None)
+        .paged_kv_attention_forward(&q, kp, vp, &bt_t, &sl_t, block_size, KvPageDType::F32, None)
         .unwrap();
 
     assert_eq!(
@@ -103,7 +103,7 @@ fn paged_attention_bf16_and_q8_match_f32_within_tolerance() {
         }
         let (bt_t, sl_t) = BlockTable::pack_batch(&[&bt], &budget).unwrap();
         let (kp, vp) = pool.layer(0).unwrap();
-        cpu.paged_attention_forward(&q, kp, vp, &bt_t, &sl_t, block_size, page_dtype, None)
+        cpu.paged_kv_attention_forward(&q, kp, vp, &bt_t, &sl_t, block_size, page_dtype, None)
             .unwrap()
             .to_f32_vec()
             .unwrap()

@@ -575,6 +575,21 @@ impl AdamWScalars {
         Ok(Self::from_bias_corrections(config, step, bc1, bc2))
     }
 
+    /// Validate an [`AdamConfig`] for the step after `step_before` ([`check_adam`])
+    /// and form its scalars (with `decay = 1.0`, `decays = false`, since Adam
+    /// applies coupled L2 weight decay to the gradient rather than decoupled decay).
+    pub fn from_adam(config: AdamConfig, step_before: u64) -> Result<Self, OjasError> {
+        let (step, bc1, bc2) = check_adam(config, step_before)?;
+        let adamw = AdamWConfig {
+            lr: config.lr,
+            beta1: config.beta1,
+            beta2: config.beta2,
+            eps: config.eps,
+            weight_decay: 0.0,
+        };
+        Ok(Self::from_bias_corrections(adamw, step, bc1, bc2))
+    }
+
     /// The scalars of `config` for post-increment `step` and the given bias
     /// corrections. Nothing is validated.
     pub fn from_bias_corrections(config: AdamWConfig, step: u64, bc1: f64, bc2: f64) -> Self {
@@ -687,6 +702,271 @@ impl AdamWConfig {
             weight_decay,
         }
     }
+}
+
+/// Torch `torch.optim.SGD` configuration.
+///
+/// Order matching PyTorch single-tensor SGD (`step` is 0-based before update):
+/// 1. `d_p = grad` (if `weight_decay != 0`, `d_p = d_p + weight_decay * param`).
+/// 2. If `momentum != 0`:
+///    - if `step == 0`: `buf = d_p`, else `buf = momentum * buf + (1 - dampening) * d_p`
+///    - if `nesterov`: `d_p = d_p + momentum * buf`, else `d_p = buf`.
+/// 3. `param = param - lr * d_p`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SgdConfig {
+    /// Learning rate.
+    pub lr: f64,
+    /// Momentum factor (`0.0` disables momentum).
+    pub momentum: f64,
+    /// Dampening for momentum.
+    pub dampening: f64,
+    /// Coupled L2 weight decay penalty.
+    pub weight_decay: f64,
+    /// Whether to use Nesterov momentum.
+    pub nesterov: bool,
+}
+
+impl SgdConfig {
+    /// Construct an SGD configuration with the given learning rate and zero
+    /// momentum, dampening, and weight decay.
+    pub fn new(lr: f64) -> Self {
+        Self {
+            lr,
+            momentum: 0.0,
+            dampening: 0.0,
+            weight_decay: 0.0,
+            nesterov: false,
+        }
+    }
+}
+
+/// Validate [`SgdConfig`] before any charge or write.
+pub fn check_sgd(config: SgdConfig, has_momentum_buf: bool) -> Result<(), OjasError> {
+    const OP: &str = "sgd_step";
+    let scalars = [
+        config.lr,
+        config.momentum,
+        config.dampening,
+        config.weight_decay,
+    ];
+    if scalars.iter().any(|v| !v.is_finite()) {
+        return Err(OjasError::NonFinite { op: OP });
+    }
+    if config.lr < 0.0 {
+        return Err(OjasError::OutOfRange {
+            op: OP,
+            detail: format!("lr {} is negative", config.lr),
+        });
+    }
+    if config.momentum < 0.0 {
+        return Err(OjasError::OutOfRange {
+            op: OP,
+            detail: format!("momentum {} is negative", config.momentum),
+        });
+    }
+    if config.weight_decay < 0.0 {
+        return Err(OjasError::OutOfRange {
+            op: OP,
+            detail: format!("weight_decay {} is negative", config.weight_decay),
+        });
+    }
+    if config.nesterov && (config.momentum <= 0.0 || config.dampening != 0.0) {
+        return Err(OjasError::OutOfRange {
+            op: OP,
+            detail: "nesterov momentum requires momentum > 0 and dampening == 0".to_string(),
+        });
+    }
+    if config.momentum != 0.0 && !has_momentum_buf {
+        return Err(OjasError::Shape {
+            op: OP,
+            detail: "momentum != 0 requires a momentum_buf tensor".to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Torch `torch.optim.Adam` configuration (coupled L2 weight decay).
+///
+/// Order matching PyTorch single-tensor Adam (`step` is 0-based before update):
+/// 1. `g_eff = grad + weight_decay * param` when `weight_decay != 0`, else `grad`.
+/// 2. `m = lerp(m, g_eff, 1 - beta1)`, `v = beta2 * v + (1 - beta2) * g_eff * g_eff`.
+/// 3. `denom = sqrt(v) / sqrt(1 - beta2^t) + eps`, `step_size = lr / (1 - beta1^t)`.
+/// 4. `param = param - step_size * m / denom`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AdamConfig {
+    /// Learning rate.
+    pub lr: f64,
+    /// Exponential decay rate for the first moment estimate.
+    pub beta1: f64,
+    /// Exponential decay rate for the second moment estimate.
+    pub beta2: f64,
+    /// Denominator epsilon for numerical stability.
+    pub eps: f64,
+    /// Coupled L2 weight decay penalty.
+    pub weight_decay: f64,
+}
+
+impl AdamConfig {
+    /// Construct an Adam configuration with the given learning rate and
+    /// PyTorch defaults (`beta1 = 0.9`, `beta2 = 0.999`, `eps = 1e-8`,
+    /// `weight_decay = 0.0`).
+    pub fn new(lr: f64) -> Self {
+        Self {
+            lr,
+            beta1: 0.9,
+            beta2: 0.999,
+            eps: 1e-8,
+            weight_decay: 0.0,
+        }
+    }
+}
+
+/// Validate [`AdamConfig`] and advance `step` via [`next_step`].
+pub fn check_adam(config: AdamConfig, step: u64) -> Result<(u64, f64, f64), OjasError> {
+    const OP: &str = "adam_step";
+    let scalars = [
+        config.lr,
+        config.beta1,
+        config.beta2,
+        config.eps,
+        config.weight_decay,
+    ];
+    if scalars.iter().any(|value| !value.is_finite()) {
+        return Err(OjasError::NonFinite { op: OP });
+    }
+    if !(config.beta1 >= 0.0 && config.beta1 < 1.0 && config.beta2 >= 0.0 && config.beta2 < 1.0) {
+        return Err(OjasError::OutOfRange {
+            op: OP,
+            detail: "adam beta must be in [0, 1)".to_string(),
+        });
+    }
+    if config.eps <= 0.0 {
+        return Err(OjasError::OutOfRange {
+            op: OP,
+            detail: "adam eps must be > 0".to_string(),
+        });
+    }
+    for (name, value) in [("lr", config.lr), ("weight_decay", config.weight_decay)] {
+        if value < 0.0 {
+            return Err(OjasError::OutOfRange {
+                op: OP,
+                detail: format!("{name} {value} is negative"),
+            });
+        }
+    }
+    let next = next_step(step)?;
+    let bc1 = 1.0 - pow_u64(config.beta1, next);
+    let bc2 = 1.0 - pow_u64(config.beta2, next);
+    if !(bc1.is_finite() && bc2.is_finite() && bc1 > 0.0 && bc2 > 0.0) {
+        return Err(OjasError::OutOfRange {
+            op: OP,
+            detail: "adam bias correction is not a positive finite value".to_string(),
+        });
+    }
+    Ok((next, bc1, bc2))
+}
+
+/// Torch `torch.optim.RMSprop` configuration.
+///
+/// Order matching PyTorch single-tensor RMSprop:
+/// 1. `g_eff = grad + weight_decay * param` when `weight_decay != 0`, else `grad`.
+/// 2. `v = alpha * v + (1 - alpha) * g_eff * g_eff`.
+/// 3. If `centered`: `g_avg = alpha * g_avg + (1 - alpha) * g_eff`, `avg = sqrt(v - g_avg * g_avg) + eps`;
+///    else: `avg = sqrt(v) + eps`.
+/// 4. If `momentum > 0`: `buf = momentum * buf + g_eff / avg`, `param = param - lr * buf`;
+///    else: `param = param - lr * g_eff / avg`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RmspropConfig {
+    /// Learning rate.
+    pub lr: f64,
+    /// Smoothing constant for the running average of squared gradients.
+    pub alpha: f64,
+    /// Denominator epsilon for numerical stability.
+    pub eps: f64,
+    /// Coupled L2 weight decay penalty.
+    pub weight_decay: f64,
+    /// Momentum factor (`0.0` disables momentum).
+    pub momentum: f64,
+    /// Whether to compute centered RMSprop by normalizing by variance estimate.
+    pub centered: bool,
+}
+
+impl RmspropConfig {
+    /// Construct an RMSprop configuration with the given learning rate and
+    /// PyTorch defaults (`alpha = 0.99`, `eps = 1e-8`, `weight_decay = 0.0`,
+    /// `momentum = 0.0`, `centered = false`).
+    pub fn new(lr: f64) -> Self {
+        Self {
+            lr,
+            alpha: 0.99,
+            eps: 1e-8,
+            weight_decay: 0.0,
+            momentum: 0.0,
+            centered: false,
+        }
+    }
+}
+
+/// Validate [`RmspropConfig`] before any charge or write.
+pub fn check_rmsprop(
+    config: RmspropConfig,
+    has_momentum_buf: bool,
+    has_grad_avg: bool,
+) -> Result<(), OjasError> {
+    const OP: &str = "rmsprop_step";
+    let scalars = [
+        config.lr,
+        config.alpha,
+        config.eps,
+        config.weight_decay,
+        config.momentum,
+    ];
+    if scalars.iter().any(|v| !v.is_finite()) {
+        return Err(OjasError::NonFinite { op: OP });
+    }
+    if config.lr < 0.0 {
+        return Err(OjasError::OutOfRange {
+            op: OP,
+            detail: format!("lr {} is negative", config.lr),
+        });
+    }
+    if !(config.alpha >= 0.0 && config.alpha <= 1.0) {
+        return Err(OjasError::OutOfRange {
+            op: OP,
+            detail: format!("alpha {} must be in [0, 1]", config.alpha),
+        });
+    }
+    if config.eps <= 0.0 {
+        return Err(OjasError::OutOfRange {
+            op: OP,
+            detail: "rmsprop eps must be > 0".to_string(),
+        });
+    }
+    if config.weight_decay < 0.0 {
+        return Err(OjasError::OutOfRange {
+            op: OP,
+            detail: format!("weight_decay {} is negative", config.weight_decay),
+        });
+    }
+    if config.momentum < 0.0 {
+        return Err(OjasError::OutOfRange {
+            op: OP,
+            detail: format!("momentum {} is negative", config.momentum),
+        });
+    }
+    if config.momentum > 0.0 && !has_momentum_buf {
+        return Err(OjasError::Shape {
+            op: OP,
+            detail: "momentum > 0 requires a momentum_buf tensor".to_string(),
+        });
+    }
+    if config.centered && !has_grad_avg {
+        return Err(OjasError::Shape {
+            op: OP,
+            detail: "centered rmsprop requires a grad_avg tensor".to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// Which optimizer call [`crate::BackendCore::optimizer_scratch_bytes`] sizes.
@@ -825,6 +1105,12 @@ pub struct AttentionOpts<'a> {
     pub scale: Option<f32>,
     /// The half-width of a non-causal sliding band; `None` is every key.
     pub radius: Option<usize>,
+    /// Cumulative segment lengths `[0, T_0, T_0 + T_1, ..., T]` for packed
+    /// multi-sequence causal attention (`B == 1`, `Tq == Tk == T`, `causal == true`,
+    /// no `key_lens`, `radius`, or `bias`). When `Some`, query `i` in segment `s`
+    /// (`cu_seqlens[s] <= i < cu_seqlens[s + 1]`) attends only to keys in
+    /// `cu_seqlens[s]..=i`, isolating segments completely.
+    pub cu_seqlens: Option<&'a [u32]>,
 }
 
 /// Gradients of [`crate::BackendModule::attention_backward`].
@@ -892,6 +1178,10 @@ pub struct GdnInputs<'a> {
     pub beta: &'a Tensor,
     /// Initial state (`initial_state`).
     pub initial_state: Option<&'a Tensor>,
+    /// Cumulative segment lengths `[0, T_0, T_0 + T_1, ..., T]` for packed
+    /// multi-sequence GDN scans (`B == 1`, `initial_state == None`). When `Some`,
+    /// the recurrent state resets to zero at every segment boundary in `cu_seqlens`.
+    pub cu_seqlens: Option<&'a [u32]>,
 }
 
 /// What [`crate::BackendModule::chunked_gdn_forward`] produces.
@@ -2848,6 +3138,39 @@ pub trait BackendModule: BackendCore {
         Err(unsupported_op(self.id(), "causal_conv1d_silu_backward"))
     }
 
+    /// Segment-isolated [`Self::causal_conv1d_silu_forward`] over packed sequences
+    /// `[1, T, C]` with cumulative segment offsets `cu_seqlens` (`[0, T_0, ..., T]`):
+    /// taps before a segment's start read zero instead of the previous segment.
+    /// [`crate::causal_conv1d_silu_packed_forward_dims`] validates the shapes and offsets.
+    fn causal_conv1d_silu_packed_forward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        cu_seqlens: &[u32],
+    ) -> Result<Tensor, OjasError> {
+        let _ = (input, weight, cu_seqlens);
+        Err(unsupported_op(
+            self.id(),
+            "causal_conv1d_silu_packed_forward",
+        ))
+    }
+
+    /// `(grad_input, grad_weight)` of [`Self::causal_conv1d_silu_packed_forward`]
+    /// for `grad_output` shaped like `input`, isolating gradients at segment boundaries.
+    fn causal_conv1d_silu_packed_backward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        cu_seqlens: &[u32],
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        let _ = (input, weight, cu_seqlens, grad_output);
+        Err(unsupported_op(
+            self.id(),
+            "causal_conv1d_silu_packed_backward",
+        ))
+    }
+
     /// Gated RMSNorm (`Qwen3_5RMSNormGated`), elementwise in the gate:
     ///
     /// ```text
@@ -3503,6 +3826,49 @@ pub trait BackendModule: BackendCore {
         config: MuonNs5Config,
     ) -> Result<(), OjasError>;
 
+    /// Single-tensor SGD step matching `torch.optim.SGD`.
+    /// `step` is 0-based before this update (`step == 0` initializes `momentum_buf` to `d_p`).
+    fn sgd_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        momentum_buf: Option<&mut Tensor>,
+        step: u64,
+        config: SgdConfig,
+    ) -> Result<(), OjasError> {
+        let _ = (param, grad, momentum_buf, step, config);
+        Err(unsupported_op(self.id(), "sgd_step"))
+    }
+
+    /// Single-tensor Adam step matching `torch.optim.Adam` (coupled L2 weight decay).
+    /// `step` is the count before this update; the body calls [`next_step`].
+    fn adam_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        moment1: &mut Tensor,
+        moment2: &mut Tensor,
+        step: u64,
+        config: AdamConfig,
+    ) -> Result<(), OjasError> {
+        let _ = (param, grad, moment1, moment2, step, config);
+        Err(unsupported_op(self.id(), "adam_step"))
+    }
+
+    /// Single-tensor RMSprop step matching `torch.optim.RMSprop`.
+    fn rmsprop_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        square_avg: &mut Tensor,
+        momentum_buf: Option<&mut Tensor>,
+        grad_avg: Option<&mut Tensor>,
+        config: RmspropConfig,
+    ) -> Result<(), OjasError> {
+        let _ = (param, grad, square_avg, momentum_buf, grad_avg, config);
+        Err(unsupported_op(self.id(), "rmsprop_step"))
+    }
+
     /// Mean cross-entropy of `input @ weight^T` without materializing the
     /// `[N, V]` logits, plus the gradients `grads` asks for: each of
     /// [`LinearCe`]'s gradients is present exactly when its flag is set, and
@@ -3601,9 +3967,9 @@ pub trait BackendModule: BackendCore {
     /// `k_pool` and `v_pool` indexed by `block_tables` (`U32 [B, max_blocks_per_seq]`) and
     /// per-sequence lengths `seq_lens` (`U32 [B]`).
     ///
-    /// Validate with [`paged_attention_dims`](crate::paged_attention_dims).
+    /// Validate with [`paged_kv_attention_dims`](crate::paged_kv_attention_dims).
     #[allow(clippy::too_many_arguments)]
-    fn paged_attention_forward(
+    fn paged_kv_attention_forward(
         &self,
         q: &Tensor,
         k_pool: &Tensor,
@@ -3624,7 +3990,7 @@ pub trait BackendModule: BackendCore {
             page_dtype,
             window,
         );
-        Err(unsupported_op(self.id(), "paged_attention_forward"))
+        Err(unsupported_op(self.id(), "paged_kv_attention_forward"))
     }
 
     /// Dequantise an MLX affine-quantised weight to a new bf16 `[rows, cols]` tensor.
@@ -3655,6 +4021,60 @@ pub trait BackendModule: BackendCore {
     ) -> Result<Tensor, OjasError> {
         let _ = (packed, scales, biases, spec);
         Err(unsupported_op(self.id(), "dequant_affine_bf16"))
+    }
+
+    /// Dequantise an OCP FP8 E4M3FN block-scaled weight `[rows, cols]` (`Fp8E4m3` + `Bf16` scales)
+    /// to a new `Bf16 [rows, cols]` tensor. Validated by [`crate::dequant_fp8_bf16_dims`].
+    fn dequant_fp8_bf16(
+        &self,
+        data: &Tensor,
+        scales: &Tensor,
+        spec: crate::Fp8Spec,
+    ) -> Result<Tensor, OjasError> {
+        let _ = (data, scales, spec);
+        Err(unsupported_op(self.id(), "dequant_fp8_bf16"))
+    }
+
+    /// Write `src` (`[N, Hkv, D]`) into a paged KV cache pool (`[num_blocks, block_size, Hkv, D]`)
+    /// at the flat physical slots given by `slot_mapping` (`[N]` `U32`, where slot `s` maps to
+    /// block `s / block_size`, offset `s % block_size`). `cache_pool` must be uniquely owned.
+    /// Validated by [`crate::paged_kv_cache_write_dims`].
+    fn paged_kv_cache_write(
+        &self,
+        cache_pool: &mut Tensor,
+        src: &Tensor,
+        slot_mapping: &Tensor,
+    ) -> Result<(), OjasError> {
+        let _ = (cache_pool, src, slot_mapping);
+        Err(unsupported_op(self.id(), "paged_kv_cache_write"))
+    }
+
+    /// Causal paged attention over ragged query batches `q` (`[total_q, H, D]`, `F32`) reading
+    /// physical KV block pools `k_pool`, `v_pool` (`[num_blocks, block_size, Hkv, D]`,
+    /// `F32 | Bf16 | Fp8E4m3`) indexed by `block_tables` (`[num_seqs, max_blocks_per_seq]`),
+    /// `context_lens` (`[num_seqs]`), and `query_offsets` (`[num_seqs + 1]`).
+    /// Returns `F32 [total_q, H, D]`. Validated by [`crate::paged_attention_dims`].
+    #[allow(clippy::too_many_arguments)]
+    fn paged_attention_forward(
+        &self,
+        q: &Tensor,
+        k_pool: &Tensor,
+        v_pool: &Tensor,
+        block_tables: &Tensor,
+        context_lens: &Tensor,
+        query_offsets: &Tensor,
+        window: Option<usize>,
+    ) -> Result<Tensor, OjasError> {
+        let _ = (
+            q,
+            k_pool,
+            v_pool,
+            block_tables,
+            context_lens,
+            query_offsets,
+            window,
+        );
+        Err(unsupported_op(self.id(), "paged_attention_forward"))
     }
 
     /// Fused quantised linear forward: `y = input @ dequant(packed, scales, biases)^T`.
@@ -3968,6 +4388,8 @@ macro_rules! with_backend_methods {
             op fn chunked_gdn_backward(&self, inputs: $crate::GdnInputs<'_>, checkpoints: &$crate::Tensor, grad_output: &$crate::Tensor, grad_final_state: Option<&$crate::Tensor>) -> Result<$crate::GdnGrad, $crate::OjasError>;
             op fn causal_conv1d_silu_forward(&self, input: &$crate::Tensor, weight: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn causal_conv1d_silu_backward(&self, input: &$crate::Tensor, weight: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<($crate::Tensor, $crate::Tensor), $crate::OjasError>;
+            op fn causal_conv1d_silu_packed_forward(&self, input: &$crate::Tensor, weight: &$crate::Tensor, cu_seqlens: &[u32]) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn causal_conv1d_silu_packed_backward(&self, input: &$crate::Tensor, weight: &$crate::Tensor, cu_seqlens: &[u32], grad_output: &$crate::Tensor) -> Result<($crate::Tensor, $crate::Tensor), $crate::OjasError>;
             op fn gated_rms_norm_forward(&self, input: &$crate::Tensor, gate: &$crate::Tensor, weight: &$crate::Tensor, eps: f32) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn gated_rms_norm_backward(&self, input: &$crate::Tensor, gate: &$crate::Tensor, weight: &$crate::Tensor, grad_output: &$crate::Tensor, eps: f32) -> Result<$crate::GatedRmsGrad, $crate::OjasError>;
             op fn rope_partial_forward(&self, x: &$crate::Tensor, cos: &$crate::Tensor, sin: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
@@ -4038,6 +4460,9 @@ macro_rules! with_backend_methods {
             op fn adamw_step_batch(&self, entries: &mut [$crate::AdamWBatchEntry<'_>], step: u64, grad_scale: f32) -> Result<(), $crate::OjasError>;
             op fn check_grads_finite(&self, grads: &[&$crate::Tensor], max_abs: Option<f32>) -> Result<(), $crate::OjasError>;
             op fn muon_ns5_step(&self, param: &mut $crate::Tensor, grad: &$crate::Tensor, momentum: &mut $crate::Tensor, config: $crate::MuonNs5Config) -> Result<(), $crate::OjasError>;
+            op fn sgd_step(&self, param: &mut $crate::Tensor, grad: &$crate::Tensor, momentum_buf: Option<&mut $crate::Tensor>, step: u64, config: $crate::SgdConfig) -> Result<(), $crate::OjasError>;
+            op fn adam_step(&self, param: &mut $crate::Tensor, grad: &$crate::Tensor, moment1: &mut $crate::Tensor, moment2: &mut $crate::Tensor, step: u64, config: $crate::AdamConfig) -> Result<(), $crate::OjasError>;
+            op fn rmsprop_step(&self, param: &mut $crate::Tensor, grad: &$crate::Tensor, square_avg: &mut $crate::Tensor, momentum_buf: Option<&mut $crate::Tensor>, grad_avg: Option<&mut $crate::Tensor>, config: $crate::RmspropConfig) -> Result<(), $crate::OjasError>;
             pure fn optimizer_scratch_bytes(&self, kind: $crate::OptimizerKind, rows: usize, cols: usize) -> Result<Option<u64>, $crate::OjasError>;
             op fn sync(&self) -> Result<(), $crate::OjasError>;
             op fn accumulate_grad(&self, acc: &mut $crate::Tensor, grad: &$crate::Tensor) -> Result<(), $crate::OjasError>;
@@ -4094,8 +4519,11 @@ macro_rules! with_backend_methods {
             op fn cached_attention_forward(&self, q: &$crate::Tensor, k_cache: &$crate::Tensor, v_cache: &$crate::Tensor, kv_len: usize, window: Option<usize>) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn kv_cache_write(&self, cache: &mut $crate::Tensor, src: &$crate::Tensor, at: usize) -> Result<(), $crate::OjasError>;
             op fn paged_kv_write(&self, cache_pool: &mut $crate::Tensor, src: &$crate::Tensor, slot_mapping: &$crate::Tensor, block_size: usize, page_dtype: $crate::KvPageDType) -> Result<(), $crate::OjasError>;
-            op fn paged_attention_forward(&self, q: &$crate::Tensor, k_pool: &$crate::Tensor, v_pool: &$crate::Tensor, block_tables: &$crate::Tensor, seq_lens: &$crate::Tensor, block_size: usize, page_dtype: $crate::KvPageDType, window: Option<usize>) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn paged_kv_attention_forward(&self, q: &$crate::Tensor, k_pool: &$crate::Tensor, v_pool: &$crate::Tensor, block_tables: &$crate::Tensor, seq_lens: &$crate::Tensor, block_size: usize, page_dtype: $crate::KvPageDType, window: Option<usize>) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn dequant_affine_bf16(&self, packed: &$crate::Tensor, scales: &$crate::Tensor, biases: &$crate::Tensor, spec: $crate::AffineSpec) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn dequant_fp8_bf16(&self, data: &$crate::Tensor, scales: &$crate::Tensor, spec: $crate::Fp8Spec) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn paged_kv_cache_write(&self, cache_pool: &mut $crate::Tensor, src: &$crate::Tensor, slot_mapping: &$crate::Tensor) -> Result<(), $crate::OjasError>;
+            op fn paged_attention_forward(&self, q: &$crate::Tensor, k_pool: &$crate::Tensor, v_pool: &$crate::Tensor, block_tables: &$crate::Tensor, context_lens: &$crate::Tensor, query_offsets: &$crate::Tensor, window: Option<usize>) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn linear_q_forward(&self, input: &$crate::Tensor, packed: &$crate::Tensor, scales: &$crate::Tensor, biases: &$crate::Tensor, spec: $crate::AffineSpec) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn linear_q_backward_input(&self, input: &$crate::Tensor, packed: &$crate::Tensor, scales: &$crate::Tensor, biases: &$crate::Tensor, spec: $crate::AffineSpec, grad_output: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn linear_quant_forward(&self, input: &$crate::Tensor, packed: &$crate::Tensor, scales: Option<&$crate::Tensor>, biases: Option<&$crate::Tensor>, scheme: $crate::QuantScheme, rows: usize, cols: usize) -> Result<$crate::Tensor, $crate::OjasError>;
@@ -4320,6 +4748,8 @@ macro_rules! emit_in_group {
     (module, chunked_gdn_backward, $($then:tt)*) => { $($then)* };
     (module, causal_conv1d_silu_forward, $($then:tt)*) => { $($then)* };
     (module, causal_conv1d_silu_backward, $($then:tt)*) => { $($then)* };
+    (module, causal_conv1d_silu_packed_forward, $($then:tt)*) => { $($then)* };
+    (module, causal_conv1d_silu_packed_backward, $($then:tt)*) => { $($then)* };
     (module, gated_rms_norm_forward, $($then:tt)*) => { $($then)* };
     (module, gated_rms_norm_backward, $($then:tt)*) => { $($then)* };
     (module, rope_partial_forward, $($then:tt)*) => { $($then)* };
@@ -4354,12 +4784,18 @@ macro_rules! emit_in_group {
     (module, adamw_step_batch, $($then:tt)*) => { $($then)* };
     (module, check_grads_finite, $($then:tt)*) => { $($then)* };
     (module, muon_ns5_step, $($then:tt)*) => { $($then)* };
+    (module, sgd_step, $($then:tt)*) => { $($then)* };
+    (module, adam_step, $($then:tt)*) => { $($then)* };
+    (module, rmsprop_step, $($then:tt)*) => { $($then)* };
     (module, linear_cross_entropy_mean, $($then:tt)*) => { $($then)* };
     (module, cached_attention_forward, $($then:tt)*) => { $($then)* };
     (module, kv_cache_write, $($then:tt)*) => { $($then)* };
     (module, paged_kv_write, $($then:tt)*) => { $($then)* };
-    (module, paged_attention_forward, $($then:tt)*) => { $($then)* };
+    (module, paged_kv_attention_forward, $($then:tt)*) => { $($then)* };
     (module, dequant_affine_bf16, $($then:tt)*) => { $($then)* };
+    (module, dequant_fp8_bf16, $($then:tt)*) => { $($then)* };
+    (module, paged_kv_cache_write, $($then:tt)*) => { $($then)* };
+    (module, paged_attention_forward, $($then:tt)*) => { $($then)* };
     (module, linear_q_forward, $($then:tt)*) => { $($then)* };
     (module, linear_q_backward_input, $($then:tt)*) => { $($then)* };
     (module, linear_quant_forward, $($then:tt)*) => { $($then)* };
@@ -5350,6 +5786,7 @@ pub(crate) mod tests {
             g: &t,
             beta: &t,
             initial_state: None,
+            cu_seqlens: None,
         };
         /// The marker the call reached, or `"-"` when it did not.
         fn op<T: std::fmt::Debug>(result: Result<T, OjasError>) -> String {
@@ -5406,6 +5843,8 @@ pub(crate) mod tests {
             op(backend.chunked_gdn_backward(gdn, &t, &t, None).map(drop)),
             op(backend.causal_conv1d_silu_forward(&t, &t)),
             op(backend.causal_conv1d_silu_backward(&t, &t, &t)),
+            op(backend.causal_conv1d_silu_packed_forward(&t, &t, &[0, 1])),
+            op(backend.causal_conv1d_silu_packed_backward(&t, &t, &[0, 1], &t)),
             op(backend.gated_rms_norm_forward(&t, &t, &t, 1e-6)),
             op(backend.gated_rms_norm_backward(&t, &t, &t, &t, 1e-6)),
             op(backend.rope_partial_forward(&t, &t, &t)),
@@ -5488,6 +5927,9 @@ pub(crate) mod tests {
             op(backend.adamw_step_batch(&mut [], 0, 1.0)),
             op(backend.check_grads_finite(&[], None)),
             op(backend.muon_ns5_step(&mut m, &t, &mut m2, muon)),
+            op(backend.sgd_step(&mut m, &t, None, 0, SgdConfig::new(1e-3))),
+            op(backend.adam_step(&mut m, &t, &mut m2, &mut m3, 0, AdamConfig::new(1e-3))),
+            op(backend.rmsprop_step(&mut m, &t, &mut m2, None, None, RmspropConfig::new(1e-3))),
             op(backend.optimizer_scratch_bytes(OptimizerKind::MuonNs5, 1, 1)),
             op(backend.sync()),
             op(backend.accumulate_grad(&mut m, &t)),
@@ -5543,7 +5985,7 @@ pub(crate) mod tests {
             op(backend.cached_attention_forward(&t, &t, &t, 1, None)),
             op(backend.kv_cache_write(&mut m, &t, 0)),
             op(backend.paged_kv_write(&mut m, &t, &t, 4, crate::KvPageDType::F32)),
-            op(backend.paged_attention_forward(
+            op(backend.paged_kv_attention_forward(
                 &t,
                 &t,
                 &t,
@@ -5554,6 +5996,9 @@ pub(crate) mod tests {
                 None,
             )),
             op(backend.dequant_affine_bf16(&t, &t, &t, crate::AffineSpec::q8())),
+            op(backend.dequant_fp8_bf16(&t, &t, crate::Fp8Spec::g64())),
+            op(backend.paged_kv_cache_write(&mut m, &t, &t)),
+            op(backend.paged_attention_forward(&t, &t, &t, &t, &t, &t, None)),
             op(backend.linear_q_forward(&t, &t, &t, &t, crate::AffineSpec::q8())),
             op(backend.linear_q_backward_input(&t, &t, &t, &t, crate::AffineSpec::q8(), &t)),
             op(backend.linear_quant_forward(
@@ -5612,6 +6057,8 @@ pub(crate) mod tests {
             "chunked_gdn_backward",
             "causal_conv1d_silu_forward",
             "causal_conv1d_silu_backward",
+            "causal_conv1d_silu_packed_forward",
+            "causal_conv1d_silu_packed_backward",
             "gated_rms_norm_forward",
             "gated_rms_norm_backward",
             "rope_partial_forward",
@@ -5682,6 +6129,9 @@ pub(crate) mod tests {
             "adamw_step_batch",
             "check_grads_finite",
             "muon_ns5_step",
+            "sgd_step",
+            "adam_step",
+            "rmsprop_step",
             "optimizer_scratch_bytes",
             "sync",
             "accumulate_grad",
@@ -5737,8 +6187,11 @@ pub(crate) mod tests {
             "cached_attention_forward",
             "kv_cache_write",
             "paged_kv_write",
-            "paged_attention_forward",
+            "paged_kv_attention_forward",
             "dequant_affine_bf16",
+            "dequant_fp8_bf16",
+            "paged_kv_cache_write",
+            "paged_attention_forward",
             "linear_q_forward",
             "linear_q_backward_input",
             "linear_quant_forward",
@@ -5948,6 +6401,8 @@ pub(crate) mod tests {
                     "chunked_gdn_backward",
                     "causal_conv1d_silu_forward",
                     "causal_conv1d_silu_backward",
+                    "causal_conv1d_silu_packed_forward",
+                    "causal_conv1d_silu_packed_backward",
                     "gated_rms_norm_forward",
                     "gated_rms_norm_backward",
                     "rope_partial_forward",
@@ -5982,12 +6437,18 @@ pub(crate) mod tests {
                     "adamw_step_batch",
                     "check_grads_finite",
                     "muon_ns5_step",
+                    "sgd_step",
+                    "adam_step",
+                    "rmsprop_step",
                     "linear_cross_entropy_mean",
                     "cached_attention_forward",
                     "kv_cache_write",
                     "paged_kv_write",
-                    "paged_attention_forward",
+                    "paged_kv_attention_forward",
                     "dequant_affine_bf16",
+                    "dequant_fp8_bf16",
+                    "paged_kv_cache_write",
+                    "paged_attention_forward",
                     "linear_q_forward",
                     "linear_q_backward_input",
                     "linear_quant_forward",
@@ -6195,6 +6656,21 @@ pub(crate) mod tests {
                 .map(drop),
             "linear_cross_entropy_mean",
         );
+        let mut p = x.clone();
+        let mut m1 = x.clone();
+        let mut m2 = x.clone();
+        refused(
+            backend.sgd_step(&mut p, &x, None, 0, SgdConfig::new(1e-3)),
+            "sgd_step",
+        );
+        refused(
+            backend.adam_step(&mut p, &x, &mut m1, &mut m2, 0, AdamConfig::new(1e-3)),
+            "adam_step",
+        );
+        refused(
+            backend.rmsprop_step(&mut p, &x, &mut m1, None, None, RmspropConfig::new(1e-3)),
+            "rmsprop_step",
+        );
         let q = Tensor::from_f32(&[1.0; 4], &[1, 1, 1, 4], &budget).unwrap();
         refused(
             backend
@@ -6213,7 +6689,7 @@ pub(crate) mod tests {
         let sl = Tensor::from_u32(&[1], &[1], &budget).unwrap();
         refused(
             backend
-                .paged_attention_forward(
+                .paged_kv_attention_forward(
                     &q,
                     &cache,
                     &cache,
@@ -6224,7 +6700,7 @@ pub(crate) mod tests {
                     None,
                 )
                 .map(drop),
-            "paged_attention_forward",
+            "paged_kv_attention_forward",
         );
         let codes = Tensor::from_u32(&[0; 16], &[1, 16], &budget).unwrap();
         let params = Tensor::from_bf16_bits(&[0x3f80], &[1, 1], &budget).unwrap();
@@ -6240,6 +6716,29 @@ pub(crate) mod tests {
                 .map(drop),
             "linear_quant_forward",
         );
+        let fp8 = Tensor::from_fp8_bits(&[0u8; 64], &[1, 64], &budget).unwrap();
+        refused(
+            backend
+                .dequant_fp8_bf16(&fp8, &params, crate::Fp8Spec::g64())
+                .map(drop),
+            "dequant_fp8_bf16",
+        );
+        let mut pool = Tensor::from_f32(&[7.0; 8], &[1, 2, 1, 4], &budget).unwrap();
+        let src_p = Tensor::from_f32(&[1.0; 4], &[1, 1, 4], &budget).unwrap();
+        let slots = Tensor::from_u32(&[0], &[1], &budget).unwrap();
+        refused(
+            backend.paged_kv_cache_write(&mut pool, &src_p, &slots),
+            "paged_kv_cache_write",
+        );
+        let bt = Tensor::from_u32(&[0], &[1, 1], &budget).unwrap();
+        let cl = Tensor::from_u32(&[1], &[1], &budget).unwrap();
+        let qo = Tensor::from_u32(&[0, 1], &[2], &budget).unwrap();
+        refused(
+            backend
+                .paged_attention_forward(&src_p, &pool, &pool, &bt, &cl, &qo, None)
+                .map(drop),
+            "paged_attention_forward",
+        );
         assert_eq!(
             cache.to_f32_vec().unwrap(),
             [7.0; 8],
@@ -6253,6 +6752,7 @@ pub(crate) mod tests {
             g: &gates,
             beta: &gates,
             initial_state: None,
+            cu_seqlens: None,
         };
         refused(
             backend.chunked_gdn_forward(gdn).map(drop),
@@ -6269,6 +6769,18 @@ pub(crate) mod tests {
         refused(
             backend.causal_conv1d_silu_backward(&x, &x, &x).map(drop),
             "causal_conv1d_silu_backward",
+        );
+        refused(
+            backend
+                .causal_conv1d_silu_packed_forward(&x, &x, &[0, 1])
+                .map(drop),
+            "causal_conv1d_silu_packed_forward",
+        );
+        refused(
+            backend
+                .causal_conv1d_silu_packed_backward(&x, &x, &[0, 1], &x)
+                .map(drop),
+            "causal_conv1d_silu_packed_backward",
         );
         refused(
             backend.gated_rms_norm_forward(&x, &x, &x, 1e-6).map(drop),

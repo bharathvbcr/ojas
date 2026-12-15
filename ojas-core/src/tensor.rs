@@ -1577,6 +1577,11 @@ impl Tensor {
         }
     }
 
+    /// Build a contiguous `Fp8E4M3` host tensor from raw E4M3FN bytes, charged to `budget`.
+    pub fn from_fp8_bits(bits: &[u8], shape: &[usize], budget: &Budget) -> Result<Self, OjasError> {
+        Self::from_fp8_e4m3_bits(bits, shape, budget)
+    }
+
     /// Whether the contiguous `F32` window holds no NaN or infinity, with
     /// the answer for the whole allocation cached on its storage.
     ///

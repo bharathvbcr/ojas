@@ -246,11 +246,11 @@ fn paged_kv_write_and_attention_match_cpu_all_page_dtypes() {
 
         let (ck, cv) = c_pool.layer(0).unwrap();
         let cpu_out = c
-            .paged_attention_forward(&hq, ck, cv, &h_bt, &h_ctx, block_size, page_dtype, None)
+            .paged_kv_attention_forward(&hq, ck, cv, &h_bt, &h_ctx, block_size, page_dtype, None)
             .unwrap();
         let (gk, gv) = g_pool.layer(0).unwrap();
         let gpu_out = g
-            .paged_attention_forward(
+            .paged_kv_attention_forward(
                 &up(&hq),
                 gk,
                 gv,

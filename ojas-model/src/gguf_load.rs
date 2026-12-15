@@ -5,7 +5,7 @@
 //! [`PlacedQuantizedWeight`] and executes them via fused `linear_quant_forward`.
 
 use ojas_core::{Backend, OjasError, PlacedQuantizedWeight, QuantScheme, Tensor};
-use ojas_io::{GgufError, GgufFile, GgufType};
+use ojas_io::gguf_quant::{GgufError, GgufFile, GgufType};
 
 /// A single linear layer loaded from a GGUF file onto a [`Backend`].
 pub enum GgufLinear {

@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use ojas_core::{Backend, OjasError, Tensor};
-use ojas_io::{OnnxAttr, OnnxDType, OnnxError, OnnxModel, OnnxNode};
+use ojas_io::onnx_graph::{OnnxAttr, OnnxDType, OnnxError, OnnxModel, OnnxNode};
 
 /// Errors produced during ONNX graph lowering or execution.
 #[derive(Debug)]
