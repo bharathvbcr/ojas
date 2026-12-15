@@ -591,28 +591,25 @@ fn a_budget_without_room_for_the_partials_refuses_the_saving_form() {
         "splitk"
     );
 
-    // The inference form first: it scans the operands once, so the refusal
-    // below is measured against a warm device.
-    let (want, _) = ok(
-        "cpu",
-        cpu().attention_forward_saving(&host.q, &host.k, &host.v, host.opts(false)),
-    );
-    let scalar_before = tight.kernel_dispatches("ojas_attn_gen_fwd");
-    let inference = ok(
-        "inference",
-        tight.attention_forward(&dev.q, &dev.k, &dev.v, dev.opts(false)),
-    );
-    ok("sync", tight.sync());
-    assert_eq!(
-        tight.kernel_dispatches("ojas_attn_gen_fwd") - scalar_before,
-        1,
-        "the inference form ran the scalar kernel"
-    );
-    same_tensor("inference output", &inference, &want, tol(c.tk), 1e-4);
-    drop(inference);
-
+    // Both attention_forward and attention_forward_saving refuse with
+    // CapacityExceeded when split-K partials do not fit, rather than switching
+    // kernels under budget pressure.
     let baseline = ok("live", tight.budget().live_bytes());
     let dispatched = tight.dispatches();
+    let r = tight.attention_forward(&dev.q, &dev.k, &dev.v, dev.opts(false));
+    let err = r.err();
+    assert!(
+        matches!(err, Some(OjasError::CapacityExceeded { .. })),
+        "inference form under a tight budget: {err:?}"
+    );
+    ok("sync", tight.sync());
+    assert_eq!(ok("live", tight.budget().live_bytes()), baseline);
+    assert_eq!(
+        tight.dispatches(),
+        dispatched,
+        "inference form enqueued nothing on CapacityExceeded"
+    );
+
     let r = tight.attention_forward_saving(&dev.q, &dev.k, &dev.v, dev.opts(false));
     let err = r.err();
     assert!(

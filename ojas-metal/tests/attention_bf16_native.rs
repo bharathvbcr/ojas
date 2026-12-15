@@ -6,7 +6,7 @@
 //! - `attention_forward` + `attention_forward_saving` + `attention_backward`
 //!   under `Bf16Native` across causal, bidirectional, windowed, bias, key_lens,
 //!   and split-K configurations
-//! - `set_bf16_accumulation(true)` still refuses attention backward even when
+//! - `with_bf16_accumulation(true)` still refuses attention backward even when
 //!   `AttentionPrecision::Bf16Native` is active, whereas `Bf16Native` alone
 //!   allows backward.
 
@@ -163,13 +163,12 @@ fn bf16_accumulation_refusal_remains_distinct_from_native_bf16() {
     );
 
     // Sequential bf16 accumulation still refuses backward.
-    m.set_bf16_accumulation(true);
-    let err = m
+    let m_accum = m.with_bf16_accumulation(true);
+    let err = m_accum
         .causal_sdpa_backward(&q, &k, &v, &y, &lse, &gy, None)
         .unwrap_err();
     assert!(
         matches!(err, OjasError::Unsupported { .. }),
         "expected Unsupported under bf16_accumulation, got {err:?}"
     );
-    m.set_bf16_accumulation(false);
 }
