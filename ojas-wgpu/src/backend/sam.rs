@@ -10,10 +10,10 @@ use ojas_core::{
     l2_normalize_backward_dims, l2_normalize_forward_dims, layer_norm_backward_dims,
     layer_norm_forward_dims, linear_bias_backward_dims, linear_bias_forward_dims,
     reduce_mean_backward_dims, reduce_mean_dims, reduce_sum_backward_dims, reduce_sum_dims,
-    relu_backward_dims, relu_forward_dims, scale_forward_dims, seq_mean_backward_dims,
-    seq_mean_forward_dims, slice_backward_dims, slice_dims, softmax_backward_dims,
-    softmax_forward_dims, tanh_backward_dims, tanh_forward_dims, AffineGrad, BroadcastDims, DType,
-    OjasError, RmsDims, Tensor,
+    refuse_bf16_pointwise, relu_backward_dims, relu_forward_dims, scale_forward_dims,
+    seq_mean_backward_dims, seq_mean_forward_dims, slice_backward_dims, slice_dims,
+    softmax_backward_dims, softmax_forward_dims, tanh_backward_dims, tanh_forward_dims, AffineGrad,
+    BroadcastDims, DType, OjasError, RmsDims, Tensor,
 };
 use ojas_kernels::WgslModule;
 
@@ -115,6 +115,7 @@ impl WgpuBackend {
 
     pub(super) fn relu_forward_impl(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         relu_forward_dims(input)?;
+        refuse_bf16_pointwise(RELU_F.name(), &[input])?;
         self.unary_elem(RELU_F, &RELU_FWD, input)
     }
 
@@ -124,6 +125,7 @@ impl WgpuBackend {
         grad_output: &Tensor,
     ) -> Result<Tensor, OjasError> {
         relu_backward_dims(input, grad_output)?;
+        refuse_bf16_pointwise(RELU_B.name(), &[input, grad_output])?;
         self.binary_elem(RELU_B, &RELU_BWD, input, grad_output)
     }
 
@@ -143,6 +145,7 @@ impl WgpuBackend {
 
     pub(super) fn gelu_erf_forward_impl(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         gelu_erf_forward_dims(input)?;
+        refuse_bf16_pointwise(GELU_ERF_F.name(), &[input])?;
         self.unary_elem(GELU_ERF_F, &GELU_ERF_FWD, input)
     }
 
@@ -152,11 +155,13 @@ impl WgpuBackend {
         grad_output: &Tensor,
     ) -> Result<Tensor, OjasError> {
         gelu_erf_backward_dims(input, grad_output)?;
+        refuse_bf16_pointwise(GELU_ERF_B.name(), &[input, grad_output])?;
         self.binary_elem(GELU_ERF_B, &GELU_ERF_BWD, input, grad_output)
     }
 
     pub(super) fn gelu_tanh_forward_impl(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         gelu_tanh_forward_dims(input)?;
+        refuse_bf16_pointwise(GELU_TANH_F.name(), &[input])?;
         self.unary_elem(GELU_TANH_F, &GELU_TANH_FWD, input)
     }
 
@@ -166,6 +171,7 @@ impl WgpuBackend {
         grad_output: &Tensor,
     ) -> Result<Tensor, OjasError> {
         gelu_tanh_backward_dims(input, grad_output)?;
+        refuse_bf16_pointwise(GELU_TANH_B.name(), &[input, grad_output])?;
         self.binary_elem(GELU_TANH_B, &GELU_TANH_BWD, input, grad_output)
     }
 
@@ -603,6 +609,7 @@ impl WgpuBackend {
     pub(super) fn concat_impl(&self, inputs: &[&Tensor], axis: usize) -> Result<Tensor, OjasError> {
         let op = CONCAT_OP;
         let d = concat_dims(inputs, axis)?;
+        refuse_bf16_pointwise(op.name(), inputs)?;
         let mut placed = Vec::with_capacity(inputs.len());
         for t in inputs {
             placed.push(self.placed(op, t)?);
@@ -642,6 +649,7 @@ impl WgpuBackend {
     ) -> Result<Tensor, OjasError> {
         let op = SLICE_OP;
         let d = slice_dims(input, axis, start, len)?;
+        refuse_bf16_pointwise(op.name(), &[input])?;
         let xv = self.placed(op, input)?;
         let out_elems = product(op, &d.out_shape)?;
         let grid = self.lanes(out_elems)?;
@@ -676,6 +684,7 @@ impl WgpuBackend {
     ) -> Result<Tensor, OjasError> {
         let op = SLICE_B;
         let _d = slice_backward_dims(grad_output, in_shape, axis, start)?;
+        refuse_bf16_pointwise(op.name(), &[grad_output])?;
         let gv = self.placed(op, grad_output)?;
         let in_axis = in_shape[axis];
         let slice_len = gv.shape()[axis];

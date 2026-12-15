@@ -72,6 +72,8 @@ const METAL_REFUSED_OPS: &[&str] = &[
     "kl_div_backward",
     "nll_loss_forward",
     "nll_loss_backward",
+    "cast_f16",
+    "to_f16",
 ];
 
 #[test]

@@ -147,6 +147,9 @@ jobs:
         run: |
           ./scripts/fmt_check.sh
           ./scripts/fmt_check.sh --siblings
+      - name: Generated GPU kernels are fresh (ojas-kernelgen --check)
+        working-directory: ${{ env.OJAS }}
+        run: ./scripts/check_kernelgen.sh
       - name: clippy
         working-directory: ${{ env.OJAS }}
         run: |
