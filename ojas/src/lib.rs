@@ -16,8 +16,10 @@
 //! assert_eq!(y.to_f32_vec().unwrap(), vec![1.0, 2.0, 4.0, 5.0]);
 //! ```
 //!
-//! Heavy GPU backends are opt-in via Cargo features (`wgpu`, `metal`, `hip`) so
+//! Heavy GPU backends are opt-in via Cargo features (`wgpu`, `hip`) so
 //! lightweight callers do not pull in GPU dependencies by default.
+//! Apple Silicon Metal 4 (`ojas-metal` from `tessl`) and NVIDIA CUDA (`ojas-cuda`)
+//! ship as standalone companion crates.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -157,10 +159,6 @@ pub mod train {
 /// Optional portable GPU backend (`wgpu` feature).
 #[cfg(feature = "wgpu")]
 pub use ojas_wgpu as wgpu;
-
-/// Optional Apple Silicon Metal 4 backend (`metal` feature).
-#[cfg(feature = "metal")]
-pub use ojas_metal as metal;
 
 /// Optional HIP probe (`hip` feature).
 #[cfg(feature = "hip")]

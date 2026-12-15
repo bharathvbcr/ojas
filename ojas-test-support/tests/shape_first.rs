@@ -41,8 +41,6 @@ use ojas_core::{
     MuonNs5Config, OjasError, Tensor, BACKEND_OP_METHODS, METAL_MAX_HEAD_DIM,
 };
 use ojas_cpu::CpuBackend;
-#[cfg(target_os = "macos")]
-use ojas_metal::MetalBackend;
 use ojas_test_support::skip::{open_or_skip, Gpu};
 use ojas_wgpu::WgpuBackend;
 
@@ -1784,31 +1782,6 @@ fn wgpu_shape_first() {
     );
 
     let dev = WgpuBackend::with_context(pool.context().clone(), Budget::new(1 << 24));
-    assert_non_contiguous_view_reports_validator_error(&dev);
-    assert_permute_refuses_empty_device_view(&dev);
-    assert_clip_checks_max_norm_after_norm(&dev);
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn metal_shape_first() {
-    let Some(pool) = open_or_skip(
-        Gpu::Metal,
-        "metal_shape_first",
-        MetalBackend::new(Budget::new(1 << 28)),
-    ) else {
-        return;
-    };
-    let (runs, failures) = sweep_gpu(&pool, |cap| pool.with_budget(Budget::new(cap)));
-    assert!(
-        failures.is_empty(),
-        "Metal: {} of {runs} malformed calls disagree with their validator \
-         (case | mode | got | validator | live | sync):\n{}",
-        failures.len(),
-        failures.join("\n")
-    );
-
-    let dev = pool.with_budget(Budget::new(1 << 24));
     assert_non_contiguous_view_reports_validator_error(&dev);
     assert_permute_refuses_empty_device_view(&dev);
     assert_clip_checks_max_norm_after_norm(&dev);

@@ -30,7 +30,7 @@ ojas serves as the central framework within a **modular compute ecosystem**:
 ojas pairs a compile-time safe Rust engine with an in-process Go API via `gusset`, zero-copy tensor views, reverse-mode automatic differentiation, and strict memory budgeting.
 
 > [!TIP]
-> **Setting up a checkout?** ojas does not build alone: tessl and gusset must sit beside it at fixed relative paths, on every OS. [Quick start](#quick-start) has the layout, the toolchains and a copy-paste [agent set-up prompt](#agent-set-up-prompt).
+> **Using ojas in a Rust project?** Add `cargo add ojas` (CPU + autograd + nn + model + data + io + infer; add `--features wgpu` for portable GPU compute, or add `ojas-metal` / `ojas-cuda` for Apple Silicon Metal / NVIDIA CUDA). Developing `ojas` itself stands alone from any checkout path or linked `git worktree` — see [Quick start](#quick-start).
 
 ## Key Architectural Guarantees
 - **Bit-Identical Reproducibility:** Single-threaded-order, index-increasing accumulation under `Numerics::Exact` guarantees bit-identical results across thread counts, worker scheduling, and machines.
@@ -467,52 +467,58 @@ All 24 workspace members from `Cargo.toml` are listed above. The dropped scaffol
 
 ## Quick start
 
-### Checkout layout
+### Install from crates.io
 
-ojas path-depends on two sibling repositories, and one of them path-depends back on ojas, so the directories must sit at these relative positions and keep these names. `$BASE` is any directory you choose; CI uses the same shape under `$GITHUB_WORKSPACE/code` (`.github/workflows/test.yml:3-14`).
-
-| Path | Repository | Needed for |
-| :--- | :--- | :--- |
-| `$BASE/research/ojas` | [bharathvbcr/ojas](https://github.com/bharathvbcr/ojas) | this workspace |
-| `$BASE/research/tessl` | [bharathvbcr/tessl](https://github.com/bharathvbcr/tessl) | every build, on every OS. `ojas-metal`, `ojas-qwen35` and `ojas-cluster` declare `path = "../../tessl"`, and cargo reads that manifest to resolve the workspace even where tessl itself does not compile (it builds only on macOS). tessl in turn names `ojas-core` and `ojas-io` as versioned crates.io dependencies (older tessl: paths `../ojas/ojas-core` and `../ojas/ojas-io`); the root `Cargo.toml` `[patch.crates-io]` points both at this workspace, since neither is published. |
-| `$BASE/devtools/gusset` | [bharathvbcr/gusset](https://github.com/bharathvbcr/gusset) | every build, on every OS. `ojas-capi` and `ojas-gusset-engine` depend on `../../../devtools/gusset/crates/gusset`; `go/go.mod` (`replace`) and `go/gusset.pc` point at the same checkout. |
-| `$BASE/research/sparsl` | [bharathvbcr/sparsl](https://github.com/bharathvbcr/sparsl) | optional. No ojas manifest depends on it; clone it only to work on the sparse extension. |
-
-All three required repositories are public. The checkout directory must be named `ojas`, with `tessl` beside it and `gusset` at `../../devtools/gusset` from it, because tessl depends back on `../ojas`:
+In any Rust project (Rust 1.100+):
 
 ```bash
-mkdir -p "$BASE/research" "$BASE/devtools"
-git clone https://github.com/bharathvbcr/ojas.git   "$BASE/research/ojas"
-git clone https://github.com/bharathvbcr/tessl.git  "$BASE/research/tessl"
-git clone https://github.com/bharathvbcr/gusset.git "$BASE/devtools/gusset"
+cargo add ojas
+# Optional portable GPU compute backend:
+cargo add ojas --features wgpu
+# Optional hardware extension crates (published from their own repositories):
+#   ojas-metal  (Apple Silicon Metal 4, from bharathvbcr/tessl)
+#   ojas-cuda   (NVIDIA CUDA, from bharathvbcr/ojas-cuda)
 ```
 
-`./scripts/check_siblings.sh` checks this layout, resolves every path dependency, reports each sibling's branch and dirty state, and runs `cargo metadata --locked --offline`. Run it from the primary checkout: ojas cannot be built from a git worktree, because the ojas and tessl paths form a cycle (the script prints the details). tessl carries the mirror check at `tessl/scripts/check_siblings.sh`.
+### Standalone contributor checkout
+
+`ojas` stands alone with **zero external sibling path dependencies** and builds from any directory path or linked `git worktree`:
+
+```bash
+git clone https://github.com/bharathvbcr/ojas.git
+cd ojas
+./scripts/check_siblings.sh        # verifies in-tree paths only & workspace resolution
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+For coordinated multi-repo development against an unpublished local `gusset` checkout (or before `gusset 0.0.3` is live on crates.io), copy `.cargo/config.local.toml.example` to `.cargo/config.local.toml` (gitignored) and run with `--config .cargo/config.local.toml` or place the `[patch.crates-io]` block in `.cargo/config.toml` locally.
+
+Hardware extensions live in their own repositories and depend on versioned `ojas-*` crates:
+
+| Repository | Purpose |
+| :--- | :--- |
+| [bharathvbcr/ojas](https://github.com/bharathvbcr/ojas) | Core framework (21 publishable crates: `ojas-core` through `ojas`, `ojas-capi`, `ojas-gusset-engine`) |
+| [bharathvbcr/gusset](https://github.com/bharathvbcr/gusset) | In-process Rust-to-Go ABI (`gusset` crate; Go module also used by `go/`) |
+| [bharathvbcr/tessl](https://github.com/bharathvbcr/tessl) | Apple Silicon Metal 4 runtime + `ojas-metal`, `ojas-cluster-metal`, `ojas-qwen35-metal` adapters |
+| [bharathvbcr/ojas-cuda](https://github.com/bharathvbcr/ojas-cuda) | NVIDIA CUDA `Backend` extension (`ojas-cuda`) |
+| [bharathvbcr/sparsl](https://github.com/bharathvbcr/sparsl) | Optional sparse computing extension |
 
 ### Toolchains
 
 - **Rust:** stable, at least the workspace `rust-version` in `Cargo.toml` (1.100), with `clippy` and `rustfmt`.
 - **Go:** at least the `go` line in `go/go.mod` (1.27); CI uses the latest 1.27.x (`test.yml`, `GO_VERSION`).
-- **macOS, for Metal and tessl:** macOS 26+ on Apple silicon, Xcode 26 with the Metal Toolchain component (`xcodebuild -downloadComponent MetalToolchain`), so that `xcrun -f metal` resolves. `ojas-metal` compiles its kernels with `-std=metal4.0`.
 - **Linux, for wgpu without a GPU:** `mesa-vulkan-drivers` and `libvulkan1` (lavapipe), and `OJAS_WGPU_ALLOW_CPU_ADAPTER=1` on the test command. Without it the wgpu tests fail closed instead of running on a CPU adapter.
 - **Optional:** `cargo-deny` for `cargo deny check`.
 
-### Set up by hand
+### Verify & package
 
 ```bash
-BASE=~/Code   # any directory
-mkdir -p "$BASE/research" "$BASE/devtools"
-git clone https://github.com/bharathvbcr/ojas.git   "$BASE/research/ojas"
-git clone https://github.com/bharathvbcr/tessl.git  "$BASE/research/tessl"
-git clone https://github.com/bharathvbcr/gusset.git "$BASE/devtools/gusset"
-git clone https://github.com/bharathvbcr/sparsl.git "$BASE/research/sparsl"   # optional
-
-cd "$BASE/research/ojas"
-./scripts/check_siblings.sh        # must end with "==> siblings ok"
+./scripts/check_siblings.sh
+./scripts/publish_crates.sh --package-only
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-Then run the tests in [Verification & Test Commands](#verification--test-commands). On a Mac without a Metal 4 GPU, do what the macOS CI job does: `OJAS_ALLOW_NO_GPU=1 cargo test --workspace --release --exclude ojas-metal --no-fail-fast -- --test-threads=1`. That variable turns a GPU backend that fails to open into a printed `SKIP` instead of a failure, so do not set it on a machine whose GPU results you are reporting.
+Then run the tests in [Verification & Test Commands](#verification--test-commands). On a Mac without a GPU, `OJAS_ALLOW_NO_GPU=1 cargo test --workspace --release --no-fail-fast -- --test-threads=1` turns a GPU backend that fails to open into a printed `SKIP` instead of a failure, so do not set it on a machine whose GPU results you are reporting.
 
 ### Agent set-up prompt
 

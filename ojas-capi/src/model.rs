@@ -113,8 +113,6 @@ impl<B: Backend + Clone> Model<B> {
 
 pub enum Engine {
     Cpu(Model<Gated<CpuBackend>>),
-    #[cfg(target_os = "macos")]
-    Metal(Model<Gated<ojas_metal::MetalBackend>>),
     Wgpu(Model<Gated<Arc<ojas_wgpu::WgpuBackend>>>),
     External(Model<Gated<Arc<dyn Backend + Send + Sync>>>),
 }
@@ -125,8 +123,6 @@ macro_rules! on_model {
     ($engine:expr, $m:ident => $body:expr) => {
         match $engine {
             $crate::model::Engine::Cpu($m) => $body,
-            #[cfg(target_os = "macos")]
-            $crate::model::Engine::Metal($m) => $body,
             $crate::model::Engine::Wgpu($m) => $body,
             $crate::model::Engine::External($m) => $body,
         }
@@ -147,8 +143,6 @@ impl Engine {
 
 pub enum DecoderEngine {
     Cpu(DeviceDecoder<Gated<CpuBackend>>),
-    #[cfg(target_os = "macos")]
-    Metal(DeviceDecoder<Gated<ojas_metal::MetalBackend>>),
     Wgpu(DeviceDecoder<Gated<Arc<ojas_wgpu::WgpuBackend>>>),
     External(DeviceDecoder<Gated<Arc<dyn Backend + Send + Sync>>>),
 }
@@ -159,8 +153,6 @@ macro_rules! on_decoder {
     ($decoder:expr, $d:ident => $body:expr) => {
         match $decoder {
             $crate::model::DecoderEngine::Cpu($d) => $body,
-            #[cfg(target_os = "macos")]
-            $crate::model::DecoderEngine::Metal($d) => $body,
             $crate::model::DecoderEngine::Wgpu($d) => $body,
             $crate::model::DecoderEngine::External($d) => $body,
         }
@@ -208,8 +200,6 @@ pub struct Placement {
 /// A backend opened for a new session, before it is wrapped.
 pub enum Opened {
     Cpu(CpuBackend),
-    #[cfg(target_os = "macos")]
-    Metal(ojas_metal::MetalBackend),
     Wgpu(Arc<ojas_wgpu::WgpuBackend>),
     External {
         backend: Arc<dyn Backend + Send + Sync>,
@@ -223,8 +213,6 @@ pub enum Opened {
 /// system profile already reads.
 #[derive(Clone, Copy, Debug)]
 pub enum DeviceProbe {
-    #[cfg(target_os = "macos")]
-    Metal(ojas_metal::MetalMemory),
     Wgpu(ojas_wgpu::WgpuMemory),
     External(ExternalMemory),
 }
@@ -233,8 +221,6 @@ pub enum DeviceProbe {
 macro_rules! on_probe {
     ($probe:expr, $p:ident => $body:expr) => {
         match $probe {
-            #[cfg(target_os = "macos")]
-            DeviceProbe::Metal($p) => $body,
             DeviceProbe::Wgpu($p) => $body,
             DeviceProbe::External($p) => $body,
         }
@@ -263,11 +249,6 @@ impl MemoryProbe for DeviceProbe {
 pub fn device_probe(opened: &Opened) -> Result<Option<DeviceProbe>, String> {
     match opened {
         Opened::Cpu(_) => Ok(None),
-        #[cfg(target_os = "macos")]
-        Opened::Metal(b) => b
-            .memory()
-            .map(|m| Some(DeviceProbe::Metal(m)))
-            .map_err(|e| crate::ojas_error("metal", &e)),
         Opened::Wgpu(b) => Ok(Some(DeviceProbe::Wgpu(b.context().memory()))),
         Opened::External { backend, provider } => Ok(provider
             .memory_probe(backend.as_ref())
@@ -347,8 +328,6 @@ pub fn device_label(device: Device) -> &'static str {
 fn rebudget(opened: Opened, budget: Budget) -> Opened {
     match opened {
         Opened::Cpu(b) => Opened::Cpu(b),
-        #[cfg(target_os = "macos")]
-        Opened::Metal(b) => Opened::Metal(b.with_budget(budget)),
         Opened::Wgpu(b) => Opened::Wgpu(Arc::new(ojas_wgpu::WgpuBackend::with_context(
             b.context().clone(),
             budget,
@@ -386,9 +365,6 @@ fn open_on(
                 None => cpu,
             }))
         }
-        #[cfg(target_os = "macos")]
-        DeviceKind::Metal => crate::owner::open_metal(budget, check).map(Opened::Metal),
-        #[cfg(not(target_os = "macos"))]
         DeviceKind::Metal => {
             crate::owner::open_metal(check).and_then(|()| Err(crate::metal_requires_macos()))
         }
@@ -437,13 +413,6 @@ pub fn state_on(
         Opened::Cpu(b) => build
             .build(Gated::new(b, Arc::clone(&slot)))
             .map(Engine::Cpu),
-        #[cfg(target_os = "macos")]
-        Opened::Metal(b) => {
-            let backend = Gated::new(b, Arc::clone(&slot));
-            let sync = backend.clone();
-            let built = build.build(backend).map(Engine::Metal);
-            settle_build(&sync, built)
-        }
         Opened::Wgpu(b) => {
             let backend = Gated::new(b, Arc::clone(&slot));
             let sync = backend.clone();

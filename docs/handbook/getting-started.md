@@ -23,53 +23,37 @@ The starter Rust and Go examples on this page are compiled and executed in CI (`
 - The Metal backend is macOS-only. Off macOS, or with the `metal` feature off, `ojas-metal` builds a stub whose `MetalBackend::new` returns `OjasError::Unsupported` (`ojas-metal/Cargo.toml:11-14`). `ojas-qwen35` is empty off macOS (`ojas-qwen35/Cargo.toml:18`).
 - The versions above are read from manifests and CI, not from an installed compiler.
 
-## 2. Checkout layout
+## 2. Installing and checking out
 
-ojas path-depends on sibling repositories, and tessl path-depends back on ojas. The directories must keep these relative positions and names (`README.md:449-458`; CI reproduces the shape, `.github/workflows/test.yml:3-14`):
+### Using `ojas` as a crates.io dependency
 
-```text
-$BASE/research/ojas        required   github.com/bharathvbcr/ojas
-$BASE/research/tessl       required   github.com/bharathvbcr/tessl    (every build, on every OS)
-$BASE/devtools/gusset      required   github.com/bharathvbcr/gusset   (every build, on every OS)
-$BASE/research/sparsl      optional   github.com/bharathvbcr/sparsl   (no ojas manifest depends on it)
-```
-
-Why each one is needed:
-
-- **tessl.** `ojas-metal`, `ojas-qwen35` and `ojas-cluster` declare `path = "../../tessl"` (`ojas-metal/Cargo.toml:22`, `ojas-qwen35/Cargo.toml:21`, `ojas-cluster/Cargo.toml:21`). Cargo reads that manifest on every OS to resolve the workspace, even where tessl does not compile. tessl depends back on `../ojas/ojas-core` and `../ojas/ojas-io` (`scripts/check_siblings.sh:60-61`).
-- **gusset.** `ojas-capi` and `ojas-gusset-engine` depend on `../../../devtools/gusset/crates/gusset` (`ojas-gusset-engine/Cargo.toml:17`). The Go module uses a `replace` to `../../../devtools/gusset` (`go/go.mod:7`), and `go/gusset.pc` points its `includedir` at the same checkout.
-- **sparsl.** Optional. The preflight script's list of path dependencies that leave the tree names tessl and gusset only (`scripts/check_siblings.sh:4-8`), and the README says no manifest depends on sparsl (`README.md:458`). Spell it "sparsl".
-
-### Clone and check
+In any Rust project (Rust 1.100+):
 
 ```bash
-BASE=$HOME/Code   # any directory
-mkdir -p "$BASE/research" "$BASE/devtools"
-git clone https://github.com/bharathvbcr/ojas.git   "$BASE/research/ojas"
-git clone https://github.com/bharathvbcr/tessl.git  "$BASE/research/tessl"
-git clone https://github.com/bharathvbcr/gusset.git "$BASE/devtools/gusset"
-git clone https://github.com/bharathvbcr/sparsl.git "$BASE/research/sparsl"   # optional
-
-cd "$BASE/research/ojas"
-./scripts/check_siblings.sh        # must end with "==> siblings ok"
+cargo add ojas
+# Optional portable GPU compute backend:
+cargo add ojas --features wgpu
 ```
 
-Source: `README.md:473-481` (the script exists, `scripts/check_siblings.sh:31`). What the script does, in order:
+Apple Silicon Metal (`ojas-metal`, `ojas-cluster-metal`, `ojas-qwen35-metal`) and NVIDIA CUDA (`ojas-cuda`) are published from their own repositories (`bharathvbcr/tessl` and `bharathvbcr/ojas-cuda`) and depend on versioned `ojas-*` crates.
 
-1. Refuses a linked git worktree, detected as a `.git` that is a file (`scripts/check_siblings.sh:53-80`).
-2. Resolves every `path = "..."` dependency in every tracked `Cargo.toml` that leaves its member directory, and lists all that are missing instead of stopping at the first (`:89-134`). It fails if it parsed none that leave the repository, because then its parser has gone blind (`:173-180`).
-3. Reports each sibling's branch, HEAD, uncommitted-path count and commits not on `origin/main`. This is a report, not a failure (`:192-200`).
-4. Checks that cargo resolves the workspace with `--locked --offline` and says so when layout passed but resolution failed (`:219-225`).
+### Standalone contributor checkout & git worktrees
 
-### Why ojas cannot build from a git worktree
+`ojas` has **zero out-of-tree path dependencies** — every workspace member depends only on in-tree crates or versioned crates.io dependencies (`gusset = "0.0.3"`). You can clone `ojas` to any directory or use linked `git worktree` checkouts directly:
 
-The script's own refusal text gives the reason (`scripts/check_siblings.sh:56-74`):
+```bash
+git clone https://github.com/bharathvbcr/ojas.git
+cd ojas
+./scripts/check_siblings.sh        # verifies in-tree paths only & workspace resolution
+```
 
-- `ojas-metal/Cargo.toml` reaches tessl at `../../tessl`. From `.claude/worktrees/<lane>/` that path resolves to nothing, and cargo reports a missing tessl manifest on every toolchain.
-- Moved to a depth where it does resolve, tessl pulls the primary checkout's `ojas-core` while the worktree's own `ojas-core` is a workspace member, and cargo refuses two packages of one name: `package collision in the lockfile: packages ojas-core v0.1.0 (<worktree>/ojas-core) and ojas-core v0.1.0 (<primary>/ojas-core)`.
-- Symlinking does not help; "cargo canonicalises paths first" (`:74`).
+For coordinated multi-repo development against an unpublished local `gusset` checkout (before `gusset 0.0.3` is live on crates.io), copy `.cargo/config.local.toml.example` to `.cargo/config.local.toml` (gitignored) and pass `--config .cargo/config.local.toml` (or place the `[patch.crates-io]` block in `.cargo/config.toml` locally).
 
-Build and test from the primary checkout, one writer at a time. A docs-only lane may live in a worktree if it never runs cargo or this gate (`:76-78`). tessl has a mirror script at `../tessl/scripts/check_siblings.sh` (the file exists).
+What `./scripts/check_siblings.sh` checks, in order:
+
+1. Reports the checkout kind (`primary checkout` or `linked git worktree` — both are supported).
+2. Resolves every `path = "..."` dependency in every tracked `Cargo.toml` that leaves its member directory and fails if any path is missing or leaves this repository.
+3. Checks that `cargo metadata --locked --offline` resolves the workspace.
 
 ## 3. First build and first test
 

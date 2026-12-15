@@ -8,8 +8,6 @@
 //!
 //! The crate root is `cfg(target_os = "macos")`, so this file follows it.
 
-#![cfg(target_os = "macos")]
-
 use ojas_qwen35::{Qwen35Error, Qwen35TextConfig};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;

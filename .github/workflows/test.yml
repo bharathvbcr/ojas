@@ -1,17 +1,12 @@
 name: test
 
-# ojas builds against two sibling repositories through path dependencies:
-#   ojas-capi -> ../../devtools/gusset (relative to this checkout's parent)
-#   ojas-metal -> tessl (macOS-only dependency; cargo still reads its manifest
-#                 on every platform to build the lock graph)
-# Both are public: github.com/bharathvbcr/gusset and github.com/bharathvbcr/tessl.
-# The checkout layout below reproduces the relative paths:
-#   $GITHUB_WORKSPACE/code/research/ojas
-#   $GITHUB_WORKSPACE/code/research/tessl
-#   $GITHUB_WORKSPACE/code/devtools/gusset
+# ojas stands alone as a crates.io workspace (zero sibling path dependencies).
+# Until `gusset` 0.0.3 is published to crates.io, CI checks out `bharathvbcr/gusset`
+# and patches `[patch.crates-io]` locally via `.cargo/config.local.toml` (the Go
+# job also links against the checked-out `gusset` C headers and Go module).
+# `tessl` and `ojas-metal` live in the separate `bharathvbcr/tessl` repository.
 #
-# GUSSET_REF and TESSL_REF pick the sibling commits. They default to main; a
-# run only reproduces a local tree whose sibling changes have been pushed.
+# GUSSET_REF picks the gusset commit used for the local patch and Go integration.
 
 on:
   push:
@@ -21,9 +16,6 @@ on:
     inputs:
       gusset_ref:
         description: gusset ref
-        default: main
-      tessl_ref:
-        description: tessl ref
         default: main
 
 permissions:
@@ -38,7 +30,6 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   GUSSET_REF: ${{ inputs.gusset_ref || 'main' }}
-  TESSL_REF: ${{ inputs.tessl_ref || 'main' }}
   OJAS: code/research/ojas
   GO_VERSION: "1.27.x"
 
@@ -58,12 +49,10 @@ jobs:
           ref: ${{ env.GUSSET_REF }}
           path: code/devtools/gusset
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          repository: bharathvbcr/tessl
-          ref: ${{ env.TESSL_REF }}
-          path: code/research/tessl
-          persist-credentials: false
+      - name: Configure local gusset patch (pre-publish)
+        working-directory: ${{ env.OJAS }}
+        run: |
+          printf '\n[patch.crates-io]\ngusset = { path = "%s/code/devtools/gusset/crates/gusset" }\n' "$GITHUB_WORKSPACE" >> .cargo/config.toml
       - name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
@@ -113,6 +102,9 @@ jobs:
       - name: clippy (cblas feature)
         working-directory: ${{ env.OJAS }}
         run: cargo clippy -p ojas-simd -p ojas-cpu --features cblas --all-targets -- -D warnings
+      - name: crates.io packaging dry-run
+        working-directory: ${{ env.OJAS }}
+        run: ./scripts/publish_crates.sh --package-only --allow-dirty
       - name: doctests
         working-directory: ${{ env.OJAS }}
         run: cargo test --workspace --doc --no-fail-fast
@@ -166,7 +158,7 @@ jobs:
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
   macos:
-    name: macos (workspace incl. wgpu; ojas-metal tests build only)
+    name: macos (workspace incl. wgpu)
     runs-on: macos-latest
     timeout-minutes: 90
     steps:
@@ -180,20 +172,10 @@ jobs:
           ref: ${{ env.GUSSET_REF }}
           path: code/devtools/gusset
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          repository: bharathvbcr/tessl
-          ref: ${{ env.TESSL_REF }}
-          path: code/research/tessl
-          persist-credentials: false
-      - name: Select the newest Xcode
-        # ojas-metal compiles its kernels with -std=metal4.0 and tessl uses
-        # Metal 4 command queues; both need a Metal 4 toolchain.
+      - name: Configure local gusset patch (pre-publish)
+        working-directory: ${{ env.OJAS }}
         run: |
-          xcode=$(find /Applications -maxdepth 1 -name "Xcode*.app" | sort -V | tail -1)
-          sudo xcode-select -s "$xcode/Contents/Developer"
-          xcrun --sdk macosx --show-sdk-version
-          xcrun -f metal
+          printf '\n[patch.crates-io]\ngusset = { path = "%s/code/devtools/gusset/crates/gusset" }\n' "$GITHUB_WORKSPACE" >> .cargo/config.toml
       - name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal --component clippy
@@ -201,33 +183,15 @@ jobs:
       - name: clippy
         working-directory: ${{ env.OJAS }}
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: test (release, serialized, without ojas-metal)
-        # The hosted runner's paravirtual GPU has no Metal 4 command queue
-        # (newMTL4CommandQueue returns nil), so every ojas-metal test fails
-        # there. They run on a Mac with a Metal 4 GPU; here they only build.
-        # The Metal tests in other crates (ojas-model, ojas-infer) open the
-        # same runtime. OJAS_ALLOW_NO_GPU=1 makes a backend that fails to open
-        # print one "OJAS-SKIP:" line and return; without it they fail. The log is
-        # teed (2>&1: the token is on stderr) and check_skips.sh holds the count
-        # to the macos-hosted row of scripts/skip_counts.txt, as on Linux; that row
-        # was predicted with OJAS_FORCE_NO_GPU=metal on a Mac with a Metal 4 GPU.
-        #
-        # --no-fail-fast for the reason given on the Linux job: without it the
-        # first failing binary ends the run and the crates after it are never
-        # reported. That matters more here, where OJAS_ALLOW_NO_GPU turns some
-        # backends into SKIPs — a run that stops early leaves you unable to
-        # tell a crate that skipped from one that was never reached.
+      - name: test (release, serialized)
         working-directory: ${{ env.OJAS }}
         shell: bash
         env:
           OJAS_ALLOW_NO_GPU: "1"
         run: |
           set -o pipefail
-          cargo test --workspace --release --exclude ojas-metal --no-fail-fast -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/test.log"
+          cargo test --workspace --release --no-fail-fast -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/test.log"
           ./scripts/check_skips.sh count macos-hosted "$RUNNER_TEMP/test.log"
-      - name: ojas-metal tests (build only)
-        working-directory: ${{ env.OJAS }}
-        run: cargo test -p ojas-metal --release --no-run
 
   go:
     name: go (${{ matrix.os }})
@@ -252,17 +216,10 @@ jobs:
           ref: ${{ env.GUSSET_REF }}
           path: code/devtools/gusset
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          repository: bharathvbcr/tessl
-          ref: ${{ env.TESSL_REF }}
-          path: code/research/tessl
-          persist-credentials: false
-      - name: Select the newest Xcode
-        if: runner.os == 'macOS'
+      - name: Configure local gusset patch (pre-publish)
+        working-directory: ${{ env.OJAS }}
         run: |
-          xcode=$(find /Applications -maxdepth 1 -name "Xcode*.app" | sort -V | tail -1)
-          sudo xcode-select -s "$xcode/Contents/Developer"
+          printf '\n[patch.crates-io]\ngusset = { path = "%s/code/devtools/gusset/crates/gusset" }\n' "$GITHUB_WORKSPACE" >> .cargo/config.toml
       - name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal
@@ -316,12 +273,10 @@ jobs:
           ref: ${{ env.GUSSET_REF }}
           path: code/devtools/gusset
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          repository: bharathvbcr/tessl
-          ref: ${{ env.TESSL_REF }}
-          path: code/research/tessl
-          persist-credentials: false
+      - name: Configure local gusset patch (pre-publish)
+        working-directory: ${{ env.OJAS }}
+        run: |
+          printf '\n[patch.crates-io]\ngusset = { path = "%s/code/devtools/gusset/crates/gusset" }\n' "$GITHUB_WORKSPACE" >> .cargo/config.toml
       - name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal --component clippy
@@ -352,12 +307,10 @@ jobs:
           ref: ${{ env.GUSSET_REF }}
           path: code/devtools/gusset
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          repository: bharathvbcr/tessl
-          ref: ${{ env.TESSL_REF }}
-          path: code/research/tessl
-          persist-credentials: false
+      - name: Configure local gusset patch (pre-publish)
+        working-directory: ${{ env.OJAS }}
+        run: |
+          printf '\n[patch.crates-io]\ngusset = { path = "%s/code/devtools/gusset/crates/gusset" }\n' "$GITHUB_WORKSPACE" >> .cargo/config.toml
       - name: Rust toolchain at the declared rust-version
         working-directory: ${{ env.OJAS }}
         run: |
@@ -387,12 +340,10 @@ jobs:
           ref: ${{ env.GUSSET_REF }}
           path: code/devtools/gusset
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          repository: bharathvbcr/tessl
-          ref: ${{ env.TESSL_REF }}
-          path: code/research/tessl
-          persist-credentials: false
+      - name: Configure local gusset patch (pre-publish)
+        working-directory: ${{ env.OJAS }}
+        run: |
+          printf '\n[patch.crates-io]\ngusset = { path = "%s/code/devtools/gusset/crates/gusset" }\n' "$GITHUB_WORKSPACE" >> .cargo/config.toml
       - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
         with:
           manifest-path: code/research/ojas/Cargo.toml

@@ -182,3 +182,6 @@ tmp/
 !.claude/
 .claude/*
 !.claude/settings.json
+
+# Local multi-repo Cargo patch overrides (template is .cargo/config.local.toml.example)
+.cargo/config.local.toml

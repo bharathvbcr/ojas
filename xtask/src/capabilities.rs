@@ -184,6 +184,9 @@ pub fn collect(repo_root: &Path) -> Result<Capabilities, String> {
     let mut backends = Vec::new();
     for (name, crate_name, rel_path, ty_name) in backend_specs {
         let path = canonical_root.join(rel_path);
+        if !path.is_file() {
+            continue;
+        }
         let src = fs::read_to_string(&path)
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
         let ast = syn::parse_file(&src)

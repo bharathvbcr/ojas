@@ -6,8 +6,6 @@
 //! (CPU only, reads the HF cache). The order against tessl's live
 //! `parameter_table` is `gpu_name_map_is_tessls_parameter_table`.
 
-#![cfg(target_os = "macos")]
-
 use std::path::{Path, PathBuf};
 
 use ojas_io::StDtype;
@@ -16,7 +14,7 @@ use ojas_qwen35::{check_header, tower_tensors, Qwen35TextConfig, Snapshot};
 const REAL: &str = include_str!("fixtures/qwen35_2b_base_config.json");
 
 fn tiny_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tessl/tests/fixtures/qwen35_train")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen35_train")
 }
 
 fn shape_of(cfg: &Qwen35TextConfig, name: &str) -> Vec<usize> {
