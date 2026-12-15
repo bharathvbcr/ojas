@@ -69,6 +69,7 @@ const OUTSIDE_THE_SAM_SET: &[&str] = &[
     "download",
     "embedding_backward",
     "embedding_forward",
+    "execute_ir",
     "gated_rms_norm_backward",
     "gated_rms_norm_forward",
     "gdn_log_decay_backward",
