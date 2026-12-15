@@ -54,7 +54,7 @@ fn fp8_e4m3_to_f32_checked(b: u32) -> f32 {
 // 5 packed_cols, 6 groups_per_row, 7 packed_off (u32), 8 scales_off (bf16),
 // 9 biases_off (bf16).
 @compute @workgroup_size(256, 1, 1)
-fn dequant_affine_bf16(
+fn dequant_affine_bf16_flex(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(num_workgroups) nwg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,

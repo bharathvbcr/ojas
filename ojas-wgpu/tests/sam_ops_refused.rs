@@ -1,8 +1,8 @@
 //! Every op in `SAM_AUTOCAST_POLICY` is implemented on `WgpuBackend`
 //! and matches `CpuBackend` (`Numerics::Exact`) within `TOL`.
 //!
-//! `rms_qkv_norm_forward` remains outside the SAM set and stays pinned as
-//! the trait's refusing default on `WgpuBackend`.
+//! `rms_qkv_norm_forward` remains outside the SAM set and stays pinned as the
+//! trait's refusing default on `WgpuBackend`.
 
 mod common;
 

@@ -1,7 +1,7 @@
 use std::path::Path;
 
-use crate::cache::{append, run_pieces, Kv, KvCacheDType, Ring};
-use crate::decode::{self, check_token, Forward};
+use crate::cache::{append, run_pieces, run_pieces_batch, Kv, KvCacheDType, Ring};
+use crate::decode::{self, check_batch_tokens, check_token, Forward, ForwardBatch};
 use crate::sample::GenerateConfig;
 use ojas_core::{BackendCore, Budget, DType, Numerics, OjasError, Tensor};
 use ojas_cpu::CpuBackend;
@@ -135,11 +135,12 @@ pub struct KvCache {
     head_dim: usize,
     kv_dtype: KvCacheDType,
     kv: Kv,
+    finished: Vec<bool>,
 }
 
 impl KvCache {
     /// `n_layer` layers of `n_kv_head` heads of `head_dim`, up to `max_len`
-    /// positions, with no window.
+    /// positions, with no window, for batch size 1.
     pub fn new(
         n_layer: usize,
         n_kv_head: usize,
@@ -147,7 +148,8 @@ impl KvCache {
         max_len: usize,
         budget: &Budget,
     ) -> Result<Self, OjasError> {
-        Self::new_with_dtype(
+        Self::new_batched_with_dtype(
+            1,
             n_layer,
             n_kv_head,
             head_dim,
@@ -166,7 +168,42 @@ impl KvCache {
         kv_dtype: KvCacheDType,
         budget: &Budget,
     ) -> Result<Self, OjasError> {
+        Self::new_batched_with_dtype(1, n_layer, n_kv_head, head_dim, max_len, kv_dtype, budget)
+    }
+
+    /// `n_layer` layers of `[batch_size, max_len, n_kv_head, head_dim]`
+    /// caches with no window (`batch_size >= 1`).
+    pub fn new_batched(
+        batch_size: usize,
+        n_layer: usize,
+        n_kv_head: usize,
+        head_dim: usize,
+        max_len: usize,
+        budget: &Budget,
+    ) -> Result<Self, OjasError> {
+        Self::new_batched_with_dtype(
+            batch_size,
+            n_layer,
+            n_kv_head,
+            head_dim,
+            max_len,
+            KvCacheDType::F32,
+            budget,
+        )
+    }
+
+    /// [`Self::new_batched`] storing KV tensors in `kv_dtype` (`F32`, `Bf16`, or `Fp8E4m3`).
+    pub fn new_batched_with_dtype(
+        batch_size: usize,
+        n_layer: usize,
+        n_kv_head: usize,
+        head_dim: usize,
+        max_len: usize,
+        kv_dtype: KvCacheDType,
+        budget: &Budget,
+    ) -> Result<Self, OjasError> {
         Self::with_ring(
+            batch_size,
             n_layer,
             n_kv_head,
             head_dim,
@@ -178,9 +215,9 @@ impl KvCache {
 
     /// A cache shaped for `model`, holding up to `max_len` positions: a
     /// ring of `2W - 1` slots when the model's sliding window `W` is below
-    /// `max_len`.
+    /// `max_len`, for batch size 1.
     pub fn for_model(model: &CpuGpt, max_len: usize, budget: &Budget) -> Result<Self, OjasError> {
-        Self::for_model_with_dtype(model, max_len, KvCacheDType::F32, budget)
+        Self::for_model_batched_with_dtype(model, 1, max_len, KvCacheDType::F32, budget)
     }
 
     /// Like [`Self::for_model`], storing KV tensors in `kv_dtype`.
@@ -190,9 +227,39 @@ impl KvCache {
         kv_dtype: KvCacheDType,
         budget: &Budget,
     ) -> Result<Self, OjasError> {
+        Self::for_model_batched_with_dtype(model, 1, max_len, kv_dtype, budget)
+    }
+
+    /// A batched cache shaped for `model`, holding `batch_size` sequences of
+    /// up to `max_len` positions (`batch_size >= 1`).
+    pub fn for_model_batched(
+        model: &CpuGpt,
+        batch_size: usize,
+        max_len: usize,
+        budget: &Budget,
+    ) -> Result<Self, OjasError> {
+        Self::for_model_batched_with_dtype(model, batch_size, max_len, KvCacheDType::F32, budget)
+    }
+
+    /// Like [`Self::for_model_batched`], storing KV tensors in `kv_dtype`.
+    pub fn for_model_batched_with_dtype(
+        model: &CpuGpt,
+        batch_size: usize,
+        max_len: usize,
+        kv_dtype: KvCacheDType,
+        budget: &Budget,
+    ) -> Result<Self, OjasError> {
         let s = model.spec();
         let ring = Ring::new(s.attention_window(), max_len);
-        Self::with_ring(s.n_layer, s.n_kv_head, s.head_dim, ring, kv_dtype, budget)
+        Self::with_ring(
+            batch_size,
+            s.n_layer,
+            s.n_kv_head,
+            s.head_dim,
+            ring,
+            kv_dtype,
+            budget,
+        )
     }
 
     /// Storage precision of this KV cache.
@@ -202,7 +269,8 @@ impl KvCache {
 
     /// Total logical element bytes of the stored KV tensors.
     pub fn kv_bytes(&self) -> usize {
-        2 * self.kv.keys.len()
+        2 * self.kv.batch_size
+            * self.kv.keys.len()
             * self.kv.ring.slots()
             * self.n_kv_head
             * self.head_dim
@@ -210,6 +278,7 @@ impl KvCache {
     }
 
     fn with_ring(
+        batch_size: usize,
         n_layer: usize,
         n_kv_head: usize,
         head_dim: usize,
@@ -217,19 +286,33 @@ impl KvCache {
         kv_dtype: KvCacheDType,
         budget: &Budget,
     ) -> Result<Self, OjasError> {
+        if batch_size == 0 {
+            return Err(OjasError::Shape {
+                op: "KvCache::new",
+                detail: "batch_size must be at least 1".into(),
+            });
+        }
         let overflow = || OjasError::OutOfRange {
             op: "KvCache::new",
             detail: "cache length overflows".into(),
         };
         let dtype = kv_dtype.dtype();
-        let bytes = [ring.slots(), n_kv_head, head_dim, n_layer, 2, dtype.size()]
-            .iter()
-            .try_fold(1usize, |n, &d| n.checked_mul(d))
-            .and_then(|b| u64::try_from(b).ok())
-            .ok_or_else(overflow)?;
+        let bytes = [
+            batch_size,
+            ring.slots(),
+            n_kv_head,
+            head_dim,
+            n_layer,
+            2,
+            dtype.size(),
+        ]
+        .iter()
+        .try_fold(1usize, |n, &d| n.checked_mul(d))
+        .and_then(|b| u64::try_from(b).ok())
+        .ok_or_else(overflow)?;
         // The whole request is refused as one, before any layer exists.
         drop(budget.try_reserve(bytes)?);
-        let kv = Kv::new([n_layer, n_kv_head, head_dim], ring, |shape| {
+        let kv = Kv::new([batch_size, n_layer, n_kv_head, head_dim], ring, |shape| {
             Tensor::zeros(shape, dtype, budget)
         })?;
         Ok(Self {
@@ -237,7 +320,33 @@ impl KvCache {
             head_dim,
             kv_dtype,
             kv,
+            finished: vec![false; batch_size],
         })
+    }
+
+    /// Number of sequences stored in this cache (`>= 1`).
+    pub fn batch_size(&self) -> usize {
+        self.kv.batch_size
+    }
+
+    /// Per-sequence finish mask (length [`Self::batch_size`]).
+    pub fn finished(&self) -> &[bool] {
+        &self.finished
+    }
+
+    /// Set the finish state for sequence `index`.
+    pub fn set_finished(&mut self, index: usize, finished: bool) -> Result<(), OjasError> {
+        let Some(slot) = self.finished.get_mut(index) else {
+            return Err(OjasError::OutOfRange {
+                op: "KvCache::set_finished",
+                detail: format!(
+                    "sequence index {index} >= batch_size {}",
+                    self.kv.batch_size
+                ),
+            });
+        };
+        *slot = finished;
+        Ok(())
     }
 
     /// Executes or returns len.
@@ -269,6 +378,7 @@ impl KvCache {
     /// next token goes at position 0.
     pub fn reset(&mut self) {
         self.kv.ring.reset();
+        self.finished.fill(false);
     }
 
     /// Keep positions `0..len` and forget the rest, so the next token goes
@@ -277,12 +387,19 @@ impl KvCache {
     /// the slots past the current length hold nothing valid. On a ring, so
     /// is a prefix whose window the ring has since overwritten.
     pub fn truncate(&mut self, len: usize) -> Result<(), OjasError> {
-        self.kv.ring.truncate(len, "KvCache::truncate")
+        self.kv.ring.truncate(len, "KvCache::truncate")?;
+        self.finished.fill(false);
+        Ok(())
     }
 
     /// The error for a request of `extra` more positions than fit.
     pub(crate) fn refusal(&self, extra: usize) -> OjasError {
-        self.kv.ring.refusal(self.n_kv_head * self.head_dim, extra)
+        let width = self
+            .kv
+            .batch_size
+            .saturating_mul(self.n_kv_head)
+            .saturating_mul(self.head_dim);
+        self.kv.ring.refusal(width, extra)
     }
 }
 
@@ -463,6 +580,15 @@ impl CpuGpt {
     ) -> Result<Vec<f32>, OjasError> {
         const OP: &str = "CpuGpt::forward_tokens";
         self.check_cache(cache)?;
+        if cache.batch_size() != 1 {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: format!(
+                    "single-sequence forward requires batch_size 1, got {}",
+                    cache.batch_size()
+                ),
+            });
+        }
         if tokens.is_empty() {
             return Err(OjasError::Shape {
                 op: OP,
@@ -496,6 +622,46 @@ impl CpuGpt {
         Ok(logits)
     }
 
+    /// Batched [`Self::forward_tokens`]: forwards `batch_size` equal-length
+    /// token slices at positions `cache.len()..` and returns each sequence's
+    /// last-position `[vocab]` logits.
+    pub fn forward_batch(
+        &self,
+        tokens: &[&[u32]],
+        cache: &mut KvCache,
+    ) -> Result<Vec<Vec<f32>>, OjasError> {
+        const OP: &str = "CpuGpt::forward_batch";
+        self.check_cache(cache)?;
+        let batch = cache.batch_size();
+        let seq_len = check_batch_tokens(OP, tokens, batch, self.spec.vocab)?;
+        if seq_len > cache.remaining() {
+            return Err(cache.refusal(seq_len));
+        }
+        let mut eval = Eval::new(self.cpu.clone());
+        let (logits, last) = run_pieces_batch(
+            &mut eval,
+            &self.spec,
+            &self.params,
+            &mut cache.kv,
+            &self.rope,
+            tokens,
+            |eval, flat, b, tn| Tensor::from_u32(flat, &[b, tn], eval.backend().budget()),
+        )?;
+        let flat = logits.to_f32_vec()?;
+        let expected = batch * self.spec.vocab;
+        if flat.len() != expected {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: format!("{} logits for [{batch}, {}]", flat.len(), self.spec.vocab),
+            });
+        }
+        append(&mut cache.kv, last);
+        Ok(flat
+            .chunks_exact(self.spec.vocab)
+            .map(|row| row.to_vec())
+            .collect())
+    }
+
     /// Greedy continuation through [`argmax_token`]: a non-finite logit is
     /// [`OjasError::NonFinite`], never token 0. Same cache contract as
     /// [`Self::generate`].
@@ -506,6 +672,15 @@ impl CpuGpt {
         new_tokens: usize,
     ) -> Result<Vec<u32>, OjasError> {
         self.check_cache(cache)?;
+        if cache.batch_size() != 1 {
+            return Err(OjasError::Shape {
+                op: DECODE_OP,
+                detail: format!(
+                    "single-sequence decode requires batch_size 1, got {}",
+                    cache.batch_size()
+                ),
+            });
+        }
         let mut step = HostStep { model: self, cache };
         decode::decode(
             &mut step,
@@ -515,6 +690,18 @@ impl CpuGpt {
             &[],
             decode::Pick::Greedy,
         )
+    }
+
+    /// Batched greedy continuation for `cache.batch_size()` equal-length prompts.
+    pub fn greedy_decode_batch(
+        &self,
+        prompts: &[&[u32]],
+        cache: &mut KvCache,
+        new_tokens: usize,
+    ) -> Result<Vec<Vec<u32>>, OjasError> {
+        self.check_cache(cache)?;
+        let mut step = HostStep { model: self, cache };
+        decode::greedy_decode_batch(&mut step, DECODE_OP, prompts, new_tokens)
     }
 
     /// Sampled continuation of `prompt` ([`crate::sample_token`] with a
@@ -534,8 +721,30 @@ impl CpuGpt {
         cfg: &GenerateConfig,
     ) -> Result<Vec<u32>, OjasError> {
         self.check_cache(cache)?;
+        if cache.batch_size() != 1 {
+            return Err(OjasError::Shape {
+                op: DECODE_OP,
+                detail: format!(
+                    "single-sequence generate requires batch_size 1, got {}",
+                    cache.batch_size()
+                ),
+            });
+        }
         let mut step = HostStep { model: self, cache };
         decode::generate(&mut step, DECODE_OP, prompt, cfg)
+    }
+
+    /// Batched sampled continuation for `cache.batch_size()` equal-length prompts,
+    /// updating `cache.finished()` as sequences emit stop tokens.
+    pub fn generate_batch(
+        &self,
+        prompts: &[&[u32]],
+        cache: &mut KvCache,
+        cfg: &GenerateConfig,
+    ) -> Result<Vec<Vec<u32>>, OjasError> {
+        self.check_cache(cache)?;
+        let mut step = HostStep { model: self, cache };
+        decode::generate_batch(&mut step, DECODE_OP, prompts, cfg)
     }
 }
 
@@ -562,6 +771,42 @@ impl Forward for HostStep<'_> {
 
     fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, OjasError> {
         self.model.forward_tokens(tokens, self.cache)
+    }
+}
+
+impl ForwardBatch for HostStep<'_> {
+    fn batch_size(&self) -> usize {
+        self.cache.batch_size()
+    }
+
+    fn room(&self) -> usize {
+        self.cache.remaining()
+    }
+
+    fn refusal(&self, needed: usize) -> OjasError {
+        self.cache.refusal(needed)
+    }
+
+    fn vocab(&self) -> usize {
+        self.model.spec.vocab
+    }
+
+    fn finished(&self) -> &[bool] {
+        self.cache.finished()
+    }
+
+    fn reset_finished(&mut self) {
+        self.cache.finished.fill(false);
+    }
+
+    fn mark_finished(&mut self, index: usize) {
+        if let Some(slot) = self.cache.finished.get_mut(index) {
+            *slot = true;
+        }
+    }
+
+    fn forward_batch(&mut self, tokens: &[&[u32]]) -> Result<Vec<Vec<f32>>, OjasError> {
+        self.model.forward_batch(tokens, self.cache)
     }
 }
 

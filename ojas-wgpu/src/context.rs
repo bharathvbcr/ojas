@@ -234,9 +234,142 @@ pub(crate) fn storage_usage() -> wgpu::BufferUsages {
     wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST
 }
 
-/// Ops the fault words can name: a 128-bit mask across words 0..=3. A fault
+/// Ops the fault words can name: a 192-bit mask across words 0..=5. A fault
 /// id is an op index + 1, so ids run 1..=`FAULT_OPS`; 0 reports nothing.
-pub(crate) const FAULT_OPS: u32 = 128;
+pub(crate) const FAULT_OPS: u32 = 192;
+
+/// 192-bit op fault bitmask (6 `u32` words matching `fault[0..6]` in WGSL).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) struct FaultMask(pub(crate) [u32; 6]);
+
+impl FaultMask {
+    pub(crate) const ZERO: Self = Self([0; 6]);
+    #[cfg(test)]
+    pub(crate) const MAX: Self = Self([u32::MAX; 6]);
+
+    pub(crate) const fn from_words(words: [u32; 6]) -> Self {
+        Self(words)
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn words(self) -> [u32; 6] {
+        self.0
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn from_u128(v: u128) -> Self {
+        Self([
+            v as u32,
+            (v >> 32) as u32,
+            (v >> 64) as u32,
+            (v >> 96) as u32,
+            0,
+            0,
+        ])
+    }
+
+    /// Single-bit mask for fault id `id` (`1..=FAULT_OPS`); zero if out of range.
+    pub(crate) const fn bit(id: u32) -> Self {
+        if id == 0 || id > FAULT_OPS {
+            return Self::ZERO;
+        }
+        let idx = (id - 1) as usize;
+        let mut w = [0u32; 6];
+        w[idx / 32] = 1u32 << (idx % 32);
+        Self(w)
+    }
+
+    pub(crate) const fn is_zero(self) -> bool {
+        (self.0[0] | self.0[1] | self.0[2] | self.0[3] | self.0[4] | self.0[5]) == 0
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn contains_id(self, id: u32) -> bool {
+        if id == 0 || id > FAULT_OPS {
+            return false;
+        }
+        let idx = (id - 1) as usize;
+        (self.0[idx / 32] & (1u32 << (idx % 32))) != 0
+    }
+
+    pub(crate) const fn trailing_zeros(self) -> u32 {
+        let mut i = 0;
+        while i < 6 {
+            if self.0[i] != 0 {
+                return (i as u32) * 32 + self.0[i].trailing_zeros();
+            }
+            i += 1;
+        }
+        FAULT_OPS
+    }
+
+    #[cfg(test)]
+    pub(crate) fn count_ones(self) -> u32 {
+        self.0.iter().map(|w| w.count_ones()).sum()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn low_bits(count: u32) -> Self {
+        let mut out = Self::ZERO;
+        for id in 1..=count.min(FAULT_OPS) {
+            out |= Self::bit(id);
+        }
+        out
+    }
+}
+
+impl std::ops::BitOr for FaultMask {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self {
+        Self([
+            self.0[0] | rhs.0[0],
+            self.0[1] | rhs.0[1],
+            self.0[2] | rhs.0[2],
+            self.0[3] | rhs.0[3],
+            self.0[4] | rhs.0[4],
+            self.0[5] | rhs.0[5],
+        ])
+    }
+}
+
+impl std::ops::BitOrAssign for FaultMask {
+    fn bitor_assign(&mut self, rhs: Self) {
+        *self = *self | rhs;
+    }
+}
+
+impl std::ops::BitAnd for FaultMask {
+    type Output = Self;
+    fn bitand(self, rhs: Self) -> Self {
+        Self([
+            self.0[0] & rhs.0[0],
+            self.0[1] & rhs.0[1],
+            self.0[2] & rhs.0[2],
+            self.0[3] & rhs.0[3],
+            self.0[4] & rhs.0[4],
+            self.0[5] & rhs.0[5],
+        ])
+    }
+}
+
+impl std::ops::Not for FaultMask {
+    type Output = Self;
+    fn not(self) -> Self {
+        Self([
+            !self.0[0], !self.0[1], !self.0[2], !self.0[3], !self.0[4], !self.0[5],
+        ])
+    }
+}
+
+impl std::fmt::LowerHex for FaultMask {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+            self.0[5], self.0[4], self.0[3], self.0[2], self.0[1], self.0[0]
+        )
+    }
+}
 
 const FAULT_HOLD: Kernel = Kernel {
     module: WgslModule::Fault,
@@ -785,11 +918,11 @@ impl ErrorQueue {
 /// does. Fails closed: anything non-zero stays reported. A first op past
 /// the mask (a corrupted word) is kept as it is, for the caller to refuse.
 /// The words released to the device are the raw ones, not these.
-fn normalize_fault_words(bits: u128, first: u32) -> (u128, u32) {
+fn normalize_fault_words(bits: FaultMask, first: u32) -> (FaultMask, u32) {
     match first {
-        0 if bits == 0 => (0, 0),
+        0 if bits.is_zero() => (FaultMask::ZERO, 0),
         0 => (bits, bits.trailing_zeros() + 1),
-        1..=FAULT_OPS => (bits | (1u128 << (first - 1)), first),
+        1..=FAULT_OPS => (bits | FaultMask::bit(first), first),
         _ => (bits, first),
     }
 }
@@ -802,11 +935,11 @@ fn normalize_fault_words(bits: u128, first: u32) -> (u128, u32) {
 /// never sees half of a record.
 #[derive(Default)]
 struct Faults {
-    pending: Mutex<(u128, u32)>,
+    pending: Mutex<(FaultMask, u32)>,
 }
 
 impl Faults {
-    fn record(&self, bits: u128, first: u32) {
+    fn record(&self, bits: FaultMask, first: u32) {
         let mut pending = lock(&self.pending);
         pending.0 |= bits;
         if pending.1 == 0 {
@@ -814,7 +947,7 @@ impl Faults {
         }
     }
 
-    fn take(&self) -> (u128, u32) {
+    fn take(&self) -> (FaultMask, u32) {
         std::mem::take(&mut *lock(&self.pending))
     }
 }
@@ -822,10 +955,10 @@ impl Faults {
 /// A raw device pair whose halves disagree: a first op with no bit in the
 /// mask, a mask with no first op, or a first op past the mask.
 #[cfg(test)]
-fn raw_pair_is_torn(bits: u128, first: u32) -> bool {
+fn raw_pair_is_torn(bits: FaultMask, first: u32) -> bool {
     match first {
-        0 => bits != 0,
-        1..=FAULT_OPS => bits & (1u128 << (first - 1)) == 0,
+        0 => !bits.is_zero(),
+        1..=FAULT_OPS => !bits.contains_id(first),
         _ => true,
     }
 }
@@ -2012,7 +2145,7 @@ impl WgpuContext {
         len: u64,
     ) -> Result<Vec<u8>, OjasError> {
         let (out, bits, first) = self.read_observing(buf, offset, len)?;
-        if bits != 0 || first != 0 {
+        if !bits.is_zero() || first != 0 {
             self.inner.faults.record(bits, first);
         }
         Ok(out)
@@ -2031,7 +2164,7 @@ impl WgpuContext {
         buf: &wgpu::Buffer,
         offset: u64,
         len: u64,
-    ) -> Result<(Vec<u8>, u128, u32), OjasError> {
+    ) -> Result<(Vec<u8>, FaultMask, u32), OjasError> {
         let piece = read_piece(self.inner.limits.max_buffer_size);
         let end = offset
             .checked_add(len)
@@ -2048,7 +2181,7 @@ impl WgpuContext {
                 cap: 0,
                 live: 0,
             })?;
-        let (mut bits, mut first) = (0u128, 0u32);
+        let (mut bits, mut first) = (FaultMask::ZERO, 0u32);
         let mut at = offset;
         while at < end {
             // Each piece starts on a word at or before `at` and spans at most
@@ -2063,7 +2196,7 @@ impl WgpuContext {
                     }
                 }
                 Err(err) => {
-                    if bits != 0 || first != 0 {
+                    if !bits.is_zero() || first != 0 {
                         self.inner.faults.record(bits, first);
                     }
                     return Err(err);
@@ -2075,7 +2208,7 @@ impl WgpuContext {
     }
 
     /// One piece of [`Self::read`]: its span, rounded out to words, plus the
-    /// 16 fault bytes fit one staging buffer. The fault words ride in the
+    /// 32 fault bytes fit one staging buffer. The fault words ride in the
     /// same copy and are cleared. Returns the bytes and the normalized mask
     /// this piece observed; if the error check after it fails, the mask is
     /// deferred to the shared pair and the error returned.
@@ -2084,7 +2217,7 @@ impl WgpuContext {
         buf: &wgpu::Buffer,
         offset: u64,
         len: u64,
-    ) -> Result<(Vec<u8>, u128, u32), OjasError> {
+    ) -> Result<(Vec<u8>, FaultMask, u32), OjasError> {
         let start = offset & !3;
         let end = (offset + len).div_ceil(4) * 4;
         let span = end - start;
@@ -2189,11 +2322,9 @@ impl WgpuContext {
                 u32::from_le_bytes(w)
             };
             let lo = (offset - start) as usize;
-            let bits = u128::from(word(0))
-                | (u128::from(word(1)) << 32)
-                | (u128::from(word(2)) << 64)
-                | (u128::from(word(3)) << 96);
-            (view[lo..lo + len as usize].to_vec(), bits, word(4))
+            let bits =
+                FaultMask::from_words([word(0), word(1), word(2), word(3), word(4), word(5)]);
+            (view[lo..lo + len as usize].to_vec(), bits, word(6))
         };
         staging.unmap();
         // The host has the pair: only now is the slot free to hand out again.
@@ -2209,7 +2340,7 @@ impl WgpuContext {
         c.reads.fetch_add(1, Ordering::Relaxed);
         c.read_bytes.fetch_add(len, Ordering::Relaxed);
         if let Err(err) = self.check_errors() {
-            if bits != 0 || first != 0 {
+            if !bits.is_zero() || first != 0 {
                 self.inner.faults.record(bits, first);
             }
             return Err(err);
@@ -2228,7 +2359,7 @@ impl WgpuContext {
 
     /// [`Self::sync`] handing the fault mask and first op (+ 1) it observed
     /// to the caller, who reports them; nothing is recorded.
-    pub(crate) fn sync_observed(&self) -> Result<(u128, u32), OjasError> {
+    pub(crate) fn sync_observed(&self) -> Result<(FaultMask, u32), OjasError> {
         let (_, bits, first) = self.read_observing(&self.inner.fault, 0, 0)?;
         Ok((bits, first))
     }
@@ -2288,13 +2419,13 @@ impl WgpuContext {
     /// fault id (index plus one) of the first of them, 0 when none. Only
     /// the boundaries that return no mask (and failed reads) put anything
     /// here; a read that hands its mask to its caller does not.
-    pub(crate) fn take_faults(&self) -> (u128, u32) {
+    pub(crate) fn take_faults(&self) -> (FaultMask, u32) {
         self.inner.faults.take()
     }
 
     /// Defer a mask a caller observed through [`Self::read_observing`] but
     /// cannot report (its own read failed afterwards) to the shared pair.
-    pub(crate) fn defer_faults(&self, bits: u128, first: u32) {
+    pub(crate) fn defer_faults(&self, bits: FaultMask, first: u32) {
         self.inner.faults.record(bits, first);
     }
 
@@ -3252,29 +3383,64 @@ mod tests {
     #[test]
     fn a_single_thread_reports_a_fault_once_and_edge_ids_survive() {
         let faults = Faults::default();
-        assert_eq!(faults.take(), (0, 0));
-        faults.record(1 << 127, 128);
-        assert_eq!(faults.take(), (1 << 127, 128));
-        assert_eq!(faults.take(), (0, 0), "reported once");
-        faults.record(0b101, 3);
-        faults.record(0b010, 2);
-        assert_eq!(faults.take(), (0b111, 3), "the first record names the op");
+        assert_eq!(faults.take(), (FaultMask::ZERO, 0));
+        faults.record(FaultMask::bit(128), 128);
+        assert_eq!(faults.take(), (FaultMask::bit(128), 128));
+        assert_eq!(faults.take(), (FaultMask::ZERO, 0), "reported once");
+        faults.record(FaultMask::from_u128(0b101), 3);
+        faults.record(FaultMask::from_u128(0b010), 2);
+        assert_eq!(
+            faults.take(),
+            (FaultMask::from_u128(0b111), 3),
+            "the first record names the op"
+        );
     }
 
     #[test]
     fn a_torn_fault_pair_is_normalized_and_still_reported() {
         // The device writes the mask words and the first-op word separately;
         // a read can catch one without the other.
-        assert_eq!(normalize_fault_words(0, 0), (0, 0));
-        assert_eq!(normalize_fault_words(1 << 2, 3), (1 << 2, 3));
-        assert_eq!(normalize_fault_words(0, 5), (1 << 4, 5));
-        assert_eq!(normalize_fault_words(1 << 2, 5), ((1 << 2) | (1 << 4), 5));
-        assert_eq!(normalize_fault_words(0, 64), (1 << 63, 64));
-        assert_eq!(normalize_fault_words(0, 128), (1 << 127, 128));
-        assert_eq!(normalize_fault_words(0b1100, 0), (0b1100, 3));
+        assert_eq!(
+            normalize_fault_words(FaultMask::ZERO, 0),
+            (FaultMask::ZERO, 0)
+        );
+        assert_eq!(
+            normalize_fault_words(FaultMask::bit(3), 3),
+            (FaultMask::bit(3), 3)
+        );
+        assert_eq!(
+            normalize_fault_words(FaultMask::ZERO, 5),
+            (FaultMask::bit(5), 5)
+        );
+        assert_eq!(
+            normalize_fault_words(FaultMask::bit(3), 5),
+            (FaultMask::bit(3) | FaultMask::bit(5), 5)
+        );
+        assert_eq!(
+            normalize_fault_words(FaultMask::ZERO, 64),
+            (FaultMask::bit(64), 64)
+        );
+        assert_eq!(
+            normalize_fault_words(FaultMask::ZERO, 128),
+            (FaultMask::bit(128), 128)
+        );
+        assert_eq!(
+            normalize_fault_words(FaultMask::ZERO, 192),
+            (FaultMask::bit(192), 192)
+        );
+        assert_eq!(
+            normalize_fault_words(FaultMask::from_u128(0b1100), 0),
+            (FaultMask::from_u128(0b1100), 3)
+        );
         // A first op past the mask is a corrupted word: kept for the caller.
-        assert_eq!(normalize_fault_words(0, 129), (0, 129));
-        assert_eq!(normalize_fault_words(1, 129), (1, 129));
+        assert_eq!(
+            normalize_fault_words(FaultMask::ZERO, 193),
+            (FaultMask::ZERO, 193)
+        );
+        assert_eq!(
+            normalize_fault_words(FaultMask::bit(1), 193),
+            (FaultMask::bit(1), 193)
+        );
     }
 
     #[test]
@@ -3298,26 +3464,30 @@ mod tests {
             let raisers: Vec<_> = (0..8u32)
                 .map(|i| {
                     let f = Arc::clone(&faults);
-                    std::thread::spawn(move || f.record(1u128 << (i * 16), i * 16 + 1))
+                    std::thread::spawn(move || f.record(FaultMask::bit(i * 16 + 1), i * 16 + 1))
                 })
                 .collect();
             for r in raisers {
                 r.join().unwrap();
             }
             done.store(true, Ordering::Release);
-            let mut reports: Vec<(u128, u32)> =
+            let mut reports: Vec<(FaultMask, u32)> =
                 takers.into_iter().flat_map(|t| t.join().unwrap()).collect();
             reports.push(faults.take());
-            let mut union = 0u128;
+            let mut union = FaultMask::ZERO;
             for (bits, first) in reports {
-                assert_eq!(bits == 0, first == 0, "torn pair ({bits:#x}, {first})");
+                assert_eq!(bits.is_zero(), first == 0, "torn pair ({bits:#x}, {first})");
                 if first != 0 {
-                    assert_ne!(bits & (1u128 << (first - 1)), 0, "{first} not in {bits:#x}");
+                    assert!(bits.contains_id(first), "{first} not in {bits:#x}");
                 }
-                assert_eq!(union & bits, 0, "bits {bits:#x} reported twice");
+                assert_eq!(
+                    union & bits,
+                    FaultMask::ZERO,
+                    "bits {bits:#x} reported twice"
+                );
                 union |= bits;
             }
-            let want: u128 = (0..8u32).fold(0, |m, i| m | 1u128 << (i * 16));
+            let want = (0..8u32).fold(FaultMask::ZERO, |m, i| m | FaultMask::bit(i * 16 + 1));
             assert_eq!(union, want, "a raised fault was never reported");
         }
     }

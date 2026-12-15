@@ -15,7 +15,7 @@ fn as_f32(t: &Tensor) -> &[f32] {
 
 fn as_bytes(t: &Tensor) -> &[u8] {
     match t.host_slice().unwrap() {
-        HostSlice::Fp8E4m3(s) => s,
+        HostSlice::Fp8E4M3(s) => s,
         other => panic!("expected Fp8E4m3 host slice, got {other:?}"),
     }
 }
@@ -183,7 +183,7 @@ fn gguf_v3_roundtrip_all_dtypes_and_budget() {
     assert_eq!(as_f32(&t_fp8), expected_fp8.as_slice());
 
     let t_fp8_native = gguf.read_tensor_native("w.fp8", &budget).unwrap();
-    assert_eq!(t_fp8_native.dtype(), DType::Fp8E4m3);
+    assert_eq!(t_fp8_native.dtype(), DType::Fp8E4M3);
     assert_eq!(as_bytes(&t_fp8_native), b_fp8.as_slice());
 
     let t_q8 = gguf.read_tensor_f32("w.q8", &budget).unwrap();
@@ -267,7 +267,7 @@ fn onnx_roundtrip_all_dtypes_and_budget() {
         &f16_vals
     );
     let native_fp8 = model.read_tensor_native("w_fp8", &budget).unwrap();
-    assert_eq!(native_fp8.dtype(), DType::Fp8E4m3);
+    assert_eq!(native_fp8.dtype(), DType::Fp8E4M3);
     assert_eq!(as_bytes(&native_fp8), b_fp8.as_slice());
 
     let tiny = Budget::new(4);

@@ -308,7 +308,7 @@ pub(crate) fn kv_cache_write(
             }
             Ok(())
         }
-        DType::Fp8E4m3 => {
+        DType::Fp8E4M3 => {
             let src_bytes: Vec<u8> = read_src_as_fp8(op, src)?;
             let next = cache.fp8_slice_mut()?;
             for b in 0..dims.batch {
@@ -365,7 +365,7 @@ fn read_src_as_fp8(op: &'static str, src: &Tensor) -> Result<Vec<u8>, OjasError>
                 .map(|&v| f32_to_fp8_e4m3(v))
                 .collect())
         }
-        DType::Fp8E4m3 => {
+        DType::Fp8E4M3 => {
             let s = src.fp8_slice()?;
             if s.iter().any(|&b| !fp8_e4m3_is_finite(b)) {
                 return Err(nonfinite(op));
@@ -391,7 +391,7 @@ impl<'a> KvReadView<'a> {
         match t.dtype() {
             DType::F32 => Ok(KvReadView::F32(t.f32_slice()?)),
             DType::Bf16 => Ok(KvReadView::Bf16(t.bf16_slice()?)),
-            DType::Fp8E4m3 => Ok(KvReadView::Fp8(t.fp8_slice()?)),
+            DType::Fp8E4M3 => Ok(KvReadView::Fp8(t.fp8_slice()?)),
             got => Err(OjasError::Dtype {
                 op,
                 expected: DType::F32,
@@ -541,7 +541,7 @@ pub(crate) fn paged_kv_cache_write(
             }
             Ok(())
         }
-        DType::Fp8E4m3 => {
+        DType::Fp8E4M3 => {
             let sv = read_src_as_fp8(op, src)?;
             let dst = cache_pool.fp8_slice_mut()?;
             for (t, &slot) in slots.iter().enumerate() {

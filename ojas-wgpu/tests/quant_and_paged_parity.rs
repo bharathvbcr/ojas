@@ -85,7 +85,7 @@ fn typed_kv_cache_write_and_attention_match_cpu() {
     let prefill = 6;
     let decode = 1;
 
-    for dtype in [DType::F32, DType::Bf16, DType::Fp8E4m3] {
+    for dtype in [DType::F32, DType::Bf16, DType::Fp8E4M3] {
         let mut ck = Tensor::zeros(&[batch, cap, kv_heads, head_dim], dtype, b).unwrap();
         let mut cv = Tensor::zeros(&[batch, cap, kv_heads, head_dim], dtype, b).unwrap();
         let mut gk = up(&ck);
@@ -157,7 +157,7 @@ fn paged_kv_write_and_attention_match_cpu() {
     let context_lens = host_u32(&[6, 5], &[2]);
     let query_offsets = host_u32(&[0, 3, 4], &[3]);
 
-    for dtype in [DType::F32, DType::Bf16, DType::Fp8E4m3] {
+    for dtype in [DType::F32, DType::Bf16, DType::Fp8E4M3] {
         let mut ck_pool =
             Tensor::zeros(&[num_blocks, block_size, kv_heads, head_dim], dtype, b).unwrap();
         let mut cv_pool =

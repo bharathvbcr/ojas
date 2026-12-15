@@ -52,20 +52,20 @@ fn wait_until(what: &str, limit: Duration, cond: impl Fn() -> bool) {
     }
 }
 
-fn bit(id: u32) -> u128 {
-    1u128 << (id - 1)
+fn bit(id: u32) -> FaultMask {
+    FaultMask::bit(id)
 }
 
-fn consistent(bits: u128, first: u32) -> bool {
-    (1..=FAULT_OPS).contains(&first) && bits & bit(first) != 0
+fn consistent(bits: FaultMask, first: u32) -> bool {
+    (1..=FAULT_OPS).contains(&first) && bits.contains_id(first)
 }
 
 /// Read until a read observes nothing, bounded. Every non-empty report.
-fn drain(gpu: &WgpuBackend) -> Vec<(u128, u32)> {
+fn drain(gpu: &WgpuBackend) -> Vec<(FaultMask, u32)> {
     let mut out = Vec::new();
     for _ in 0..64 {
         let seen = gpu.ctx.sync_observed().unwrap();
-        if seen == (0, 0) {
+        if seen == (FaultMask::ZERO, 0) {
             return out;
         }
         out.push(seen);
@@ -75,19 +75,19 @@ fn drain(gpu: &WgpuBackend) -> Vec<(u128, u32)> {
 
 /// How often each op bit appears across `reports`; also asserts every
 /// report is a consistent pair.
-fn counts(reports: &[(u128, u32)]) -> [u32; 128] {
-    let mut c = [0u32; 128];
+fn counts(reports: &[(FaultMask, u32)]) -> [u32; FAULT_OPS as usize] {
+    let mut c = [0u32; FAULT_OPS as usize];
     for &(bits, first) in reports {
         assert!(consistent(bits, first), "inconsistent ({bits:#x}, {first})");
         for (i, n) in c.iter_mut().enumerate() {
-            *n += u32::from(bits >> i & 1 == 1);
+            *n += u32::from(bits.contains_id(i as u32 + 1));
         }
     }
     c
 }
 
 /// The report set must name exactly `want` (ids), each once.
-fn assert_each_once(reports: &[(u128, u32)], want: &[u32], what: &str) {
+fn assert_each_once(reports: &[(FaultMask, u32)], want: &[u32], what: &str) {
     let c = counts(reports);
     for (i, &n) in c.iter().enumerate() {
         let id = i as u32 + 1;
@@ -131,7 +131,7 @@ fn hooked_read(
     gpu: &WgpuBackend,
     stage: Stage,
     act: Act,
-) -> Option<Result<(u128, u32), OjasError>> {
+) -> Option<Result<(FaultMask, u32), OjasError>> {
     set_hook(move |s| if s == stage { act } else { Act::Pass });
     let r = std::panic::catch_unwind(AssertUnwindSafe(|| gpu.ctx.sync_observed()));
     clear_hook();
@@ -144,7 +144,7 @@ fn hooked_read(
 /// order) and then failing after its hold ran, so all `n` slots are orphans
 /// at once. The reads drop their leases in the order `drop_rank` gives.
 /// Returns what the reads after that report.
-fn orphan_storm(n: usize, drop_rank: impl Fn(usize) -> usize) -> Vec<(u128, u32)> {
+fn orphan_storm(n: usize, drop_rank: impl Fn(usize) -> usize) -> Vec<(FaultMask, u32)> {
     let (gpu, _budget, buf) = open();
     let turn = std::sync::Arc::new(AtomicUsize::new(0));
     let dropped = std::sync::Arc::new(AtomicUsize::new(0));
@@ -192,13 +192,13 @@ fn orphan_storm(n: usize, drop_rank: impl Fn(usize) -> usize) -> Vec<(u128, u32)
     reports
 }
 
-fn lowest_id(bits: u128) -> u32 {
+fn lowest_id(bits: FaultMask) -> u32 {
     bits.trailing_zeros() + 1
 }
 
 /// Ids ascend with age in these tests, so the oldest first op of a report is
 /// its lowest bit.
-fn assert_oldest_first(reports: &[(u128, u32)]) {
+fn assert_oldest_first(reports: &[(FaultMask, u32)]) {
     for &(bits, first) in reports {
         assert_eq!(
             first,
@@ -282,7 +282,7 @@ fn wgfadv_orphans_drain_while_fresh_faults_arrive() {
 // ---------------------------------------------------------------- attack 2
 
 struct Outcome {
-    reports: Vec<(u128, u32)>,
+    reports: Vec<(FaultMask, u32)>,
     read: &'static str,
 }
 
@@ -306,7 +306,11 @@ fn scenario(stage: Stage, act: Act, seed_orphan: bool, stale: bool) -> Outcome {
     };
     let reports = drain(&gpu);
     // A read that returned Ok delivered its pair itself.
-    assert_eq!(gpu.ctx.take_faults(), (0, 0), "nothing deferred");
+    assert_eq!(
+        gpu.ctx.take_faults(),
+        (FaultMask::ZERO, 0),
+        "nothing deferred"
+    );
     assert_eq!(gpu.ctx.torn_pairs(), 0);
     assert_pool_whole(&gpu, &format!("{stage:?} {act:?}"));
     Outcome { reports, read }
@@ -460,7 +464,7 @@ fn wgfadv_80_readers_64_leases_raisers_and_failures_deliver_every_fault_once() {
     let gpu = std::sync::Arc::new(gpu);
     let hooked = std::sync::Arc::new(AtomicUsize::new(0));
     let gate = std::sync::Arc::new(AtomicBool::new(false));
-    let (tx, rx) = mpsc::channel::<Result<(u128, u32), String>>();
+    let (tx, rx) = mpsc::channel::<Result<(FaultMask, u32), String>>();
     let mut handles = Vec::new();
     for i in 0..64usize {
         let (gpu, buf, hooked, gate, tx) = (
@@ -523,7 +527,7 @@ fn wgfadv_80_readers_64_leases_raisers_and_failures_deliver_every_fault_once() {
     let mut errs = 0;
     for n in 0..80 {
         match rx.recv_timeout(Duration::from_secs(90)) {
-            Ok(Ok(p)) if p != (0, 0) => reports.push(p),
+            Ok(Ok(p)) if p != (FaultMask::ZERO, 0) => reports.push(p),
             Ok(Ok(_)) => {}
             Ok(Err(_)) => errs += 1,
             Err(e) => panic!("read {n} of 80 never finished ({e:?}): deadlock or lost wakeup"),
@@ -537,7 +541,7 @@ fn wgfadv_80_readers_64_leases_raisers_and_failures_deliver_every_fault_once() {
     let ids: Vec<u32> = (1..=48).collect();
     assert_each_once(&reports, &ids, "80 readers");
     assert_eq!(gpu.ctx.torn_pairs(), 0, "raw torn pairs");
-    assert_eq!(gpu.ctx.take_faults(), (0, 0));
+    assert_eq!(gpu.ctx.take_faults(), (FaultMask::ZERO, 0));
     assert_pool_whole(&gpu, "after the storm");
 }
 
@@ -613,7 +617,7 @@ fn wgfadv_every_channel_together_delivers_each_fault_exactly_once() {
             }
             log.lock().unwrap().push(format!("{k}: {r:?}"));
         };
-        let took = |k: &str, (bits, first): (u128, u32)| {
+        let took = |k: &str, (bits, first): (FaultMask, u32)| {
             delivered.fetch_add(bits.count_ones() as usize, Ordering::SeqCst);
             log.lock()
                 .unwrap()
@@ -746,7 +750,7 @@ fn wgfadv_a_reader_waiting_for_a_slot_does_not_block_the_recorder() {
                     .unwrap();
                 drop(t);
             }
-            let _ = tx.send(("busy", Ok((0, 0))));
+            let _ = tx.send(("busy", Ok((FaultMask::ZERO, 0))));
         })
     };
     let (who, _) = rx
@@ -757,7 +761,7 @@ fn wgfadv_a_reader_waiting_for_a_slot_does_not_block_the_recorder() {
     let (who, r) = rx.recv_timeout(Duration::from_secs(30)).expect("reader");
     assert_eq!(who, "reader");
     let (bits, first) = r.unwrap();
-    assert_eq!(bits, (1u128 << 6) - 1);
+    assert_eq!(bits, FaultMask::low_bits(6));
     assert!(consistent(bits, first));
     reader.join().unwrap();
     busy.join().unwrap();

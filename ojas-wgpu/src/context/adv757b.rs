@@ -4,17 +4,9 @@ use super::*;
 impl WgpuContext {
     /// Test seam: write raw words into a hold slot (as a torn copy would
     /// leave them), orphaned so the next read folds them in and observes them.
-    pub(crate) fn adv_set_held(&self, bits: u128, first: u32) {
-        let words = [
-            bits as u32,
-            (bits >> 32) as u32,
-            (bits >> 64) as u32,
-            (bits >> 96) as u32,
-            first,
-            0u32,
-            0u32,
-            0u32,
-        ];
+    pub(crate) fn adv_set_held(&self, bits: FaultMask, first: u32) {
+        let w = bits.words();
+        let words = [w[0], w[1], w[2], w[3], w[4], w[5], first, 0u32];
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let mut state = lock(&self.inner.slots.state);
         let slot = state.free.pop().expect("a free hold slot");
@@ -34,13 +26,14 @@ impl WgpuContext {
 #[test]
 fn adv2_a5_normalize_never_panics_and_fails_closed() {
     let edge_bits = [
-        0u128,
-        1,
-        1 << 2,
-        1 << 63,
-        1 << 127,
-        u128::MAX,
-        0xdead_beef_0000_0001,
+        FaultMask::ZERO,
+        FaultMask::bit(1),
+        FaultMask::bit(3),
+        FaultMask::bit(64),
+        FaultMask::bit(128),
+        FaultMask::bit(192),
+        FaultMask::MAX,
+        FaultMask::from_u128(0xdead_beef_0000_0001),
     ];
     let edge_first = [
         0u32,
@@ -54,6 +47,8 @@ fn adv2_a5_normalize_never_panics_and_fails_closed() {
         127,
         128,
         129,
+        192,
+        193,
         1 << 31,
         u32::MAX - 1,
         u32::MAX,
@@ -61,16 +56,16 @@ fn adv2_a5_normalize_never_panics_and_fails_closed() {
     for &b in &edge_bits {
         for &f in &edge_first {
             let (nb, nf) = normalize_fault_words(b, f);
-            if b == 0 && f == 0 {
-                assert_eq!((nb, nf), (0, 0));
+            if b.is_zero() && f == 0 {
+                assert_eq!((nb, nf), (FaultMask::ZERO, 0));
                 continue;
             }
-            assert!(nb != 0 || nf != 0, "({b:#x},{f}) normalized to clean");
+            assert!(!nb.is_zero() || nf != 0, "({b:#x},{f}) normalized to clean");
             assert_eq!(nb & b, b, "normalization dropped a bit");
             if (1..=FAULT_OPS).contains(&nf) {
-                assert_ne!(nb & (1u128 << (nf - 1)), 0, "first {nf} not in {nb:#x}");
+                assert!(nb.contains_id(nf), "first {nf} not in {nb:#x}");
             }
-            if nb != 0 {
+            if !nb.is_zero() {
                 assert_ne!(nf, 0, "({b:#x},{f}) -> ({nb:#x}, 0): no first op");
             }
         }
@@ -83,19 +78,26 @@ fn adv2_a5_normalize_never_panics_and_fails_closed() {
 fn adv2_a5_torn_words_on_the_device_are_observed_normalized_and_released() {
     let ctx = WgpuContext::open().expect("wgpu adapter");
     ctx.sync().unwrap();
-    type Pair = (u128, u32);
+    type Pair = (FaultMask, u32);
     let cases: &[(Pair, Pair)] = &[
-        ((0, 5), (1 << 4, 5)),
-        ((1 << 2, 0), (1 << 2, 3)),
-        ((0b1100, 0), (0b1100, 3)),
-        ((1 << 2, 9), ((1 << 2) | (1 << 8), 9)),
-        ((0, 64), (1 << 63, 64)),
-        ((0, 128), (1 << 127, 128)),
-        ((0, 129), (0, 129)),
-        ((1, 129), (1, 129)),
-        ((0, u32::MAX), (0, u32::MAX)),
-        ((u128::MAX, 0), (u128::MAX, 1)),
-        ((u128::MAX, u32::MAX), (u128::MAX, u32::MAX)),
+        ((FaultMask::ZERO, 5), (FaultMask::bit(5), 5)),
+        ((FaultMask::bit(3), 0), (FaultMask::bit(3), 3)),
+        (
+            (FaultMask::from_u128(0b1100), 0),
+            (FaultMask::from_u128(0b1100), 3),
+        ),
+        (
+            (FaultMask::bit(3), 9),
+            (FaultMask::bit(3) | FaultMask::bit(9), 9),
+        ),
+        ((FaultMask::ZERO, 64), (FaultMask::bit(64), 64)),
+        ((FaultMask::ZERO, 128), (FaultMask::bit(128), 128)),
+        ((FaultMask::ZERO, 192), (FaultMask::bit(192), 192)),
+        ((FaultMask::ZERO, 193), (FaultMask::ZERO, 193)),
+        ((FaultMask::bit(1), 193), (FaultMask::bit(1), 193)),
+        ((FaultMask::ZERO, u32::MAX), (FaultMask::ZERO, u32::MAX)),
+        ((FaultMask::MAX, 0), (FaultMask::MAX, 1)),
+        ((FaultMask::MAX, u32::MAX), (FaultMask::MAX, u32::MAX)),
     ];
     for &(raw, want) in cases {
         ctx.adv_set_held(raw.0, raw.1);
@@ -104,10 +106,14 @@ fn adv2_a5_torn_words_on_the_device_are_observed_normalized_and_released() {
         let again = ctx.sync_observed().unwrap();
         assert_eq!(
             again,
-            (0, 0),
+            (FaultMask::ZERO, 0),
             "raw {raw:?}: held not clean after the release"
         );
-        assert_eq!(ctx.take_faults(), (0, 0), "raw {raw:?}: also recorded");
+        assert_eq!(
+            ctx.take_faults(),
+            (FaultMask::ZERO, 0),
+            "raw {raw:?}: also recorded"
+        );
     }
 }
 
@@ -119,11 +125,11 @@ fn adv2_a5_release_of_a_torn_pair_keeps_a_later_fault() {
     ctx.sync().unwrap();
     // The observed pair says first=9 (not in bits); the device later holds a
     // real fault (bit 2, first 3).
-    ctx.adv_set_held(1 << 2, 9);
+    ctx.adv_set_held(FaultMask::bit(3), 9);
     let got = ctx.sync_observed().unwrap();
-    assert_eq!(got, ((1 << 2) | (1 << 8), 9));
-    ctx.adv_set_held(1 << 20, 21);
-    assert_eq!(ctx.sync_observed().unwrap(), (1 << 20, 21));
+    assert_eq!(got, (FaultMask::bit(3) | FaultMask::bit(9), 9));
+    ctx.adv_set_held(FaultMask::bit(21), 21);
+    assert_eq!(ctx.sync_observed().unwrap(), (FaultMask::bit(21), 21));
 }
 
 // ---- attack 6: ErrorQueue ----
@@ -228,7 +234,7 @@ fn adv2_a3_overlapping_reads_of_one_held_fault() {
     let mut total_dup = 0usize;
     let mut zero = 0usize;
     for _ in 0..rounds {
-        ctx.adv_set_held(1 << 3, 4);
+        ctx.adv_set_held(FaultMask::bit(4), 4);
         let barrier = std::sync::Barrier::new(threads);
         let got: usize = std::thread::scope(|s| {
             let hs: Vec<_> = (0..threads)
@@ -236,7 +242,7 @@ fn adv2_a3_overlapping_reads_of_one_held_fault() {
                     let (ctx, barrier) = (&ctx, &barrier);
                     s.spawn(move || {
                         barrier.wait();
-                        usize::from(ctx.sync_observed().unwrap() != (0, 0))
+                        usize::from(ctx.sync_observed().unwrap() != (FaultMask::ZERO, 0))
                     })
                 })
                 .collect();
@@ -247,7 +253,11 @@ fn adv2_a3_overlapping_reads_of_one_held_fault() {
         }
         max_dup = max_dup.max(got);
         total_dup += got.saturating_sub(1);
-        assert_eq!(ctx.sync_observed().unwrap(), (0, 0), "device not clean");
+        assert_eq!(
+            ctx.sync_observed().unwrap(),
+            (FaultMask::ZERO, 0),
+            "device not clean"
+        );
     }
     eprintln!(
         "ADV2 A3 overlap: rounds={rounds} threads={threads} max_deliveries_of_one_fault={max_dup} extra_deliveries={total_dup} lost={zero}"
@@ -258,15 +268,15 @@ fn adv2_a3_overlapping_reads_of_one_held_fault() {
     // reads that do not overlap deliver it exactly once.
     assert!(max_dup <= threads, "more deliveries than readers");
     for _ in 0..rounds {
-        ctx.adv_set_held(1 << 3, 4);
+        ctx.adv_set_held(FaultMask::bit(4), 4);
         assert_eq!(
             ctx.sync_observed().unwrap(),
-            (1 << 3, 4),
+            (FaultMask::bit(4), 4),
             "the first read is told"
         );
         assert_eq!(
             ctx.sync_observed().unwrap(),
-            (0, 0),
+            (FaultMask::ZERO, 0),
             "a later read is not told again"
         );
     }

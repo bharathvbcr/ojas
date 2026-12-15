@@ -838,7 +838,7 @@ fn expand(
 /// Group-size specification for FP8 E4M3FN block-scaled weights.
 ///
 /// Each group of `group_size` consecutive elements along a row shares one `Bf16` scale,
-/// and each element is stored as an OCP FP8 E4M3FN byte (`DType::Fp8E4m3`).
+/// and each element is stored as an OCP FP8 E4M3FN byte (`DType::Fp8E4M3`).
 /// Dequantised value: `bf16(flush(fp8_e4m3_to_f32(code) * flush(bf16_to_f32(scale))))`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Fp8Spec {
@@ -936,7 +936,7 @@ impl Fp8Quantized {
     ) -> Result<Self, OjasError> {
         const OP: &str = "Fp8Quantized::from_parts";
         let Fp8Geometry { groups } = spec.geometry(OP, rows, cols)?;
-        check_part(OP, "data", &data, DType::Fp8E4m3, &[rows, cols])?;
+        check_part(OP, "data", &data, DType::Fp8E4M3, &[rows, cols])?;
         check_part(OP, "scales", &scales, DType::Bf16, &[rows, groups])?;
         if data
             .fp8_slice()?
@@ -1116,7 +1116,7 @@ pub fn quantize_fp8_e4m3(
             })
         }
     };
-    let mut data = Tensor::zeros(&[rows, cols], DType::Fp8E4m3, budget)?;
+    let mut data = Tensor::zeros(&[rows, cols], DType::Fp8E4M3, budget)?;
     let mut scales = Tensor::zeros(&[rows, groups], DType::Bf16, budget)?;
     {
         let dst = data.fp8_slice_mut()?;
