@@ -485,6 +485,8 @@ fn invoke_op<B: Backend + ?Sized>(
             b.grad_scaler_unscale_check(&mut gs, 1.0).map(|_| ())
         }
         "autocast_region" => b.autocast_region(AutocastMode::Off).map(|_| ()),
+        "execute_ir" => ojas_core::ir::ops::exp_forward(dev_t)
+            .and_then(|g| b.execute_ir("execute_ir", &g, &[dev_t]).map(|_| ())),
         _ => return None,
     })
 }

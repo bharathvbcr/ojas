@@ -1675,6 +1675,16 @@ impl<B: Backend> BackendCore for Autocast<B> {
         self.pass()?;
         self.inner.sync()
     }
+
+    fn execute_ir(
+        &self,
+        op: &'static str,
+        graph: &crate::IrGraph,
+        inputs: &[&Tensor],
+    ) -> Result<Vec<Tensor>, OjasError> {
+        self.pass()?;
+        self.inner.execute_ir(op, graph, inputs)
+    }
 }
 
 impl<B: Backend> BackendFloat for Autocast<B> {

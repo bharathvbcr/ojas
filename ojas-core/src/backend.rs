@@ -11,6 +11,7 @@ use crate::autocast::{
 use crate::batch_norm::BatchNormOut;
 use crate::budget::Budget;
 use crate::dtype::{fp8_e4m3_to_f32, fp8_e5m2_to_f32, DType};
+use crate::ir::IrGraph;
 use crate::lend::{HostFold, Lent};
 use crate::source::{HostSource, Sourced};
 use crate::spatial::{Conv2dParams, ConvGrad, ConvTranspose2dParams};
@@ -1907,6 +1908,22 @@ pub trait BackendCore {
     /// this thread, or [`OjasError::Poisoned`] if the wrapper is poisoned.
     fn autocast_mode(&self) -> Result<AutocastMode, OjasError> {
         Ok(AutocastMode::Off)
+    }
+
+    /// Execute a validated, bounded strided elementwise/reduction [`IrGraph`]
+    /// over `inputs` on this backend.
+    ///
+    /// Backends enforce strict fail-closed capability checks before lowering
+    /// or dispatching, returning [`OjasError::Dtype`], [`OjasError::Shape`],
+    /// or [`OjasError::Unsupported`] with zero silent CPU fallback.
+    fn execute_ir(
+        &self,
+        op: &'static str,
+        graph: &IrGraph,
+        inputs: &[&Tensor],
+    ) -> Result<Vec<Tensor>, OjasError> {
+        let _ = (op, graph, inputs);
+        Err(unsupported_op(self.id(), "execute_ir"))
     }
 }
 /// Activations, elementwise ops, reductions, and gradient utilities.
@@ -4532,6 +4549,7 @@ macro_rules! with_backend_methods {
             op fn lend_host(&self, tensors: &[&$crate::Tensor], fold: Box<dyn $crate::HostFold>) -> Result<$crate::Lent, $crate::OjasError>;
             op fn scan_f32_grads(&self, tensors: &[&$crate::Tensor], norm: bool) -> Result<Vec<$crate::GradScanSummary>, $crate::OjasError>;
             op fn upload_from(&self, shape: &[usize], dtype: $crate::DType, source: Box<dyn $crate::HostSource>) -> Result<$crate::Sourced, $crate::OjasError>;
+            op fn execute_ir(&self, op: &'static str, graph: &$crate::IrGraph, inputs: &[&$crate::Tensor]) -> Result<Vec<$crate::Tensor>, $crate::OjasError>;
             op fn permute(&self, input: &$crate::Tensor, dims: &[usize]) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn embedding_forward(&self, table: &$crate::Tensor, token_ids: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn embedding_backward(&self, table: &$crate::Tensor, token_ids: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
@@ -4830,6 +4848,7 @@ macro_rules! emit_in_group {
     (core, to_fp8_e4m3, $($then:tt)*) => { $($then)* };
     (core, to_fp8_e5m2, $($then:tt)*) => { $($then)* };
     (core, optimizer_scratch_bytes, $($then:tt)*) => { $($then)* };
+    (core, execute_ir, $($then:tt)*) => { $($then)* };
     (float, permute, $($then:tt)*) => { $($then)* };
     (float, sigmoid_forward, $($then:tt)*) => { $($then)* };
     (float, sigmoid_backward, $($then:tt)*) => { $($then)* };
@@ -6034,6 +6053,13 @@ pub(crate) mod tests {
             op(backend
                 .upload_from(&[1], DType::F32, Box::new(NoSource))
                 .map(drop)),
+            op(backend
+                .execute_ir(
+                    "execute_ir",
+                    &crate::ir::ops::sqrt_forward(&t).unwrap(),
+                    &[&t],
+                )
+                .map(drop)),
             op(backend.permute(&t, &[0])),
             op(backend.embedding_forward(&t, &t)),
             op(backend.embedding_backward(&t, &t, &t)),
@@ -6243,6 +6269,7 @@ pub(crate) mod tests {
             "lend_host",
             "scan_f32_grads",
             "upload_from",
+            "execute_ir",
             "permute",
             "embedding_forward",
             "embedding_backward",
@@ -6517,6 +6544,7 @@ pub(crate) mod tests {
                     "to_fp8_e4m3",
                     "to_fp8_e5m2",
                     "optimizer_scratch_bytes",
+                    "execute_ir",
                 ],
             ),
             (

@@ -330,6 +330,7 @@ Three limits are not repeated per row, so a row that hits only these is still Im
 | `grad_scaler_unscale_check` | `BackendModule` | Implemented | Default: refuses | Default: refuses |
 | `check_grads_finite` | `BackendModule` | Implemented | Implemented | Implemented |
 | `capabilities` | `BackendCore` | Implemented | Implemented | Implemented |
+| `execute_ir` | `BackendCore` | Implemented | Implemented | Implemented |
 | `muon_ns5_step` | `BackendModule` | Implemented | Implemented | Implemented |
 | `sgd_step` | `BackendModule` | Implemented | Default: refuses | Implemented |
 | `adam_step` | `BackendModule` | Implemented | Default: refuses | Implemented |

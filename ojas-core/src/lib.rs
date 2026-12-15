@@ -35,6 +35,8 @@ mod exp_exact;
 mod fp8;
 mod gelu_tanh;
 mod hal;
+pub mod ir;
+mod ir_cache;
 mod lend;
 mod limits;
 mod op_registry;
@@ -101,6 +103,15 @@ pub use fp8::{
 pub use gelu_tanh::{gelu_tanh_backward_exact, gelu_tanh_exact};
 pub use hal::{
     AllocError, FenceError, HostLease, HostLeaseMut, MappedBuffer, Provenance, Timeline,
+};
+pub use ir::{
+    broadcast_ir_shapes, IrBinaryOp, IrBuilder, IrCacheKey, IrCapabilities, IrGraph, IrLayout,
+    IrNode, IrNodeId, IrOutput, IrReduceOp, IrUnaryOp, MAX_IR_INPUTS, MAX_IR_NODES, MAX_IR_OUTPUTS,
+    MAX_IR_RANK,
+};
+pub use ir_cache::{
+    IrCacheStats, IrPipelineCache, DEFAULT_IR_CACHE_MAX_BYTES, DEFAULT_IR_CACHE_MAX_ENTRIES,
+    DEFAULT_IR_COMPILE_DEADLINE,
 };
 pub use lend::{
     lend, lend_at, lend_by_download, lend_host_in_place, scan_f32_grads_by_lend, GradScanSummary,

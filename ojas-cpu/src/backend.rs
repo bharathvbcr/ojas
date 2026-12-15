@@ -562,6 +562,15 @@ impl BackendCore for CpuBackend {
         Self::capabilities_for(self.numerics)
     }
 
+    fn execute_ir(
+        &self,
+        op: &'static str,
+        graph: &ojas_core::IrGraph,
+        inputs: &[&Tensor],
+    ) -> Result<Vec<Tensor>, OjasError> {
+        crate::ir_exec::execute_ir_cpu(op, &self.budget, graph, inputs)
+    }
+
     /// A `Bf16` operand is widened into charged `f32` scratch for the
     /// duration of the op (`crate::validate::matmul_operands`); the kernels
     /// and their bits are the `F32` ones. The tied table is read in place:

@@ -123,9 +123,11 @@ fn the_call_table_covers_every_op() {
     // and `refused` below rises by two. 175 since `sgd_step`, `adam_step`,
     // and `rmsprop_step` (polled, refused before any write). 178 since
     // `dequant_fp8_bf16`, `paged_kv_cache_write`, `paged_attention_forward`.
+    // 179 since `execute_ir`: a compute op named nowhere in this file, so it
+    // is polled and `refused` rises by one.
     assert_eq!(
         ops.len(),
-        178,
+        179,
         "op count changed: pin the new op's admission"
     );
 }
@@ -242,8 +244,10 @@ fn a_tripped_gate_refuses_polling_ops_without_repolling_and_keeps_commit_ops_ope
     // `NEVER_POLL`), polled as compute ops; 170 since `sgd_step`, `adam_step`,
     // and `rmsprop_step` (175 ops less the five in `NEVER_POLL`), none in
     // `NEVER_POLL`; 173 since `dequant_fp8_bf16`, `paged_kv_cache_write`,
-    // `paged_attention_forward` (178 ops less the five in `NEVER_POLL`).
-    assert_eq!(refused, 173);
+    // `paged_attention_forward` (178 ops less the five in `NEVER_POLL`);
+    // 174 since `execute_ir` (179 ops less the five in `NEVER_POLL`), not in
+    // `NEVER_POLL`.
+    assert_eq!(refused, 174);
     assert_eq!(
         polls.load(Ordering::SeqCst),
         1,

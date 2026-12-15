@@ -33,7 +33,7 @@
       },
       "metal": {
         "crate": "ojas-metal",
-        "implemented": 149,
+        "implemented": 150,
         "refusing_defaults": [
           "abs_backward",
           "abs_forward",
@@ -123,7 +123,7 @@
       },
       "wgpu": {
         "crate": "ojas-wgpu",
-        "implemented": 144,
+        "implemented": 145,
         "refusing_defaults": [
           "abs_backward",
           "abs_forward",
@@ -266,6 +266,7 @@
       "div_forward",
       "dropout_backward",
       "dropout_forward",
+      "execute_ir",
       "exp_backward",
       "exp_forward",
       "fill",

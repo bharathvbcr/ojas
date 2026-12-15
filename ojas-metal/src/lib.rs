@@ -35,6 +35,7 @@ mod encoder_bwd;
 #[cfg(all(test, target_os = "macos", feature = "metal"))]
 mod gauge;
 mod gemma_ops;
+mod ir_lower;
 mod layout;
 mod link;
 mod memory;
@@ -46,6 +47,7 @@ pub use backend::{
     ExecutionPolicy, MetalBackend, MetalBuffer, MetalNumerics, METAL_EXACT_OPS,
     METAL_STRICT_EXACT_SUPPORTED_OPS, METAL_SUPPORTED_OPS, METAL_TOPK_MAX_K,
 };
+pub use ir_lower::{lower_to_msl, pack_ir_meta, LoweredMsl, MetalIrMode, METAL_IR_CAPS};
 pub use link::{Conv2dTensorOps, UploadCounts, WaitCounts};
 pub use memory::MetalMemory;
 #[cfg(feature = "mpsgraph")]

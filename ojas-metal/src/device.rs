@@ -756,6 +756,7 @@ struct Worker {
     /// read-write binding of a dispatch on memory of its own.
     spare: GpuBuffer,
     book: RefCell<Book>,
+    ir_cache: ojas_core::IrPipelineCache<String>,
     /// Held until the runtime above is gone (last field, so dropped last).
     #[cfg(test)]
     _lease: crate::gauge::Lease,
@@ -867,6 +868,7 @@ impl Worker {
             fault_words,
             spare,
             book: RefCell::new(book),
+            ir_cache: ojas_core::IrPipelineCache::with_defaults(),
             #[cfg(test)]
             _lease: lease,
         })
@@ -2227,6 +2229,27 @@ impl Worker {
                 len,
             } => self.slice([x], [outer, inner, axis_len, start, len]),
             Cmd::Fill { bytes, word } => self.fill(bytes, word),
+            Cmd::ExecuteIr {
+                op,
+                key,
+                msl,
+                entry,
+                mode,
+                meta,
+                inputs,
+                out_bytes,
+                dispatch_count,
+            } => self.execute_ir(
+                op,
+                key,
+                &msl,
+                &entry,
+                mode,
+                &meta,
+                &inputs,
+                &out_bytes,
+                dispatch_count,
+            ),
             Cmd::GroupNorm { x, w, b, geom, eps } => self.group_norm([x, w, b], geom, eps),
             Cmd::GroupNormBwd {
                 x,
@@ -4762,6 +4785,113 @@ impl Worker {
     /// `fill`: every word of a fresh `bytes`-byte buffer is `word`. The
     /// buffer is a whole number of words; a bf16 tensor of odd length ends in
     /// a half that is padding.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_ir(
+        &mut self,
+        op: &'static str,
+        key: ojas_core::IrCacheKey,
+        msl: &str,
+        entry: &str,
+        mode: crate::ir_lower::MetalIrMode,
+        meta: &[u32],
+        inputs: &[u64],
+        out_bytes: &[usize],
+        dispatch_count: u32,
+    ) -> Res<Reply> {
+        let rt = Arc::clone(&self.rt);
+        let entry_owned = entry.to_string();
+        let entry_name = self.ir_cache.get_or_compile(op, key, None, || {
+            let tmp = std::env::temp_dir().join(format!("ojas_ir_{entry_owned}"));
+            let metal_path = tmp.with_extension("metal");
+            let air_path = tmp.with_extension("air");
+            let lib_path = tmp.with_extension("metallib");
+            std::fs::write(&metal_path, msl)
+                .map_err(|e| metal_err(format!("{op}: write MSL failed: {e}")))?;
+            let st1 = std::process::Command::new("xcrun")
+                .args(["-sdk", "macosx", "metal", "-c"])
+                .arg(&metal_path)
+                .arg("-o")
+                .arg(&air_path)
+                .status()
+                .map_err(|e| metal_err(format!("{op}: xcrun metal failed: {e}")))?;
+            if !st1.success() {
+                let _ = std::fs::remove_file(&metal_path);
+                return Err(metal_err(format!("{op}: xcrun metal exited with {st1}")));
+            }
+            let st2 = std::process::Command::new("xcrun")
+                .args(["-sdk", "macosx", "metallib"])
+                .arg(&air_path)
+                .arg("-o")
+                .arg(&lib_path)
+                .status()
+                .map_err(|e| metal_err(format!("{op}: xcrun metallib failed: {e}")))?;
+            let _ = std::fs::remove_file(&metal_path);
+            let _ = std::fs::remove_file(&air_path);
+            if !st2.success() {
+                let _ = std::fs::remove_file(&lib_path);
+                return Err(metal_err(format!("{op}: xcrun metallib exited with {st2}")));
+            }
+            let bytes = std::fs::read(&lib_path)
+                .map_err(|e| metal_err(format!("{op}: read metallib failed: {e}")))?;
+            let _ = std::fs::remove_file(&lib_path);
+            let footprint = (bytes.len() as u64).max(4096);
+            rt.add_metallib_bytes(&bytes).map_err(metal_err)?;
+            rt.pipeline(&entry_owned).map_err(metal_err)?;
+            Ok((entry_owned, footprint))
+        })?;
+
+        let meta_bytes = (meta.len() * 4).max(4);
+        let meta_buf = self
+            .rt
+            .alloc_internal_buffer(meta_bytes)
+            .map_err(metal_err)?;
+        meta_buf.try_contents_u32().map_err(metal_err)?[..meta.len()].copy_from_slice(meta);
+
+        let mut in_bufs: Vec<GpuBuffer> = Vec::with_capacity(inputs.len());
+        for &id in inputs {
+            let b = self
+                .bufs
+                .get(&id)
+                .ok_or_else(|| metal_err(format!("{op}: unknown input buffer id {id}")))?;
+            in_bufs.push(b.clone());
+        }
+        let mut out_bufs: Vec<GpuBuffer> = Vec::with_capacity(out_bytes.len());
+        for &bytes in out_bytes {
+            let padded = bytes.div_ceil(4).max(1) * 4;
+            out_bufs.push(self.alloc(padded)?);
+        }
+
+        let slot = self.slot(op)?;
+        let fault_off = slot * ST_BYTES;
+        let slab = self.slab.clone();
+        let grid = match mode {
+            crate::ir_lower::MetalIrMode::ReduceAll => crate::ir_lower::METAL_IR_TG_SIZE as usize,
+            crate::ir_lower::MetalIrMode::Elementwise
+            | crate::ir_lower::MetalIrMode::ReduceAxis { .. } => dispatch_count as usize,
+        };
+        self.k1(&entry_name, grid, |b| {
+            set_gpu_buf_offset(b, &meta_buf, 0, 0);
+            set_gpu_buf_offset(b, &slab, fault_off, 1);
+            set_u32(b, dispatch_count, 2);
+            for (i, ib) in in_bufs.iter().enumerate() {
+                set_gpu_buf_offset(b, ib, 0, 3 + i);
+            }
+            let out_base = 3 + in_bufs.len();
+            for (j, ob) in out_bufs.iter().enumerate() {
+                set_gpu_buf_offset(b, ob, 0, out_base + j);
+            }
+        })?;
+
+        let mut new_bufs = Vec::with_capacity(out_bufs.len());
+        for (ob, &bytes) in out_bufs.into_iter().zip(out_bytes) {
+            let id = self.next_id;
+            self.next_id += 1;
+            self.bufs.insert(id, ob);
+            new_bufs.push(NewBuf { id, bytes });
+        }
+        Ok(Reply::Bufs(new_bufs))
+    }
+
     fn fill(&mut self, bytes: usize, word: u32) -> Res<Reply> {
         let words = bytes.div_ceil(4);
         let n = u32_of(words)?;
