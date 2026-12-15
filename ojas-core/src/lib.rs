@@ -80,8 +80,8 @@ pub use checkpoint::{
     OptimizerCheckpoint, CHECKPOINT_MAGIC, CHECKPOINT_VERSION,
 };
 pub use dtype::{
-    bf16_is_finite, f16_is_finite, f16_to_f32, f32_to_f16, f32_to_fp8_e4m3, f32_to_fp8_e5m2,
-    fp8_e4m3_is_finite, fp8_e4m3_to_f32, fp8_e5m2_is_finite, fp8_e5m2_to_f32, DType,
+    bf16_is_finite, f16_is_finite, f32_to_fp8_e4m3, f32_to_fp8_e5m2, fp8_e4m3_is_finite,
+    fp8_e4m3_to_f32, fp8_e5m2_is_finite, fp8_e5m2_to_f32, DType,
 };
 pub use erf_exact::{erf_exact, erf_f64, gelu_erf_backward_exact, gelu_erf_exact};
 pub use error::OjasError;
@@ -122,13 +122,14 @@ pub use shapes::{
     broadcast_sub_forward_dims, cached_attention_dims, causal_conv1d_silu_backward_dims,
     causal_conv1d_silu_forward_dims, causal_sdpa_backward_dims, causal_sdpa_forward_dims,
     causal_sdpa_grad_shape, channel_layer_norm_backward_dims, channel_layer_norm_forward_dims,
-    check_grads_finite_dims, chunked_gdn_backward_dims, chunked_gdn_forward_dims, clamp_backward_dims, clamp_forward_dims,
-    clip_grad_norm_dims, concat_dims, cross_entropy_mean_backward_dims,
-    cross_entropy_mean_forward_dims, dequant_affine_bf16_dims, div_backward_dims, div_forward_dims,
-    dropout_backward_dims, dropout_forward_dims, embedding_backward_dims, embedding_forward_dims,
-    exp_backward_dims, exp_forward_dims, fill_dims, gated_rms_norm_backward_dims,
-    gated_rms_norm_forward_dims, gdn_log_decay_backward_dims, gdn_log_decay_forward_dims,
-    gelu_erf_backward_dims, gelu_erf_forward_dims, gelu_tanh_backward_dims, gelu_tanh_forward_dims,
+    check_grads_finite_dims, chunked_gdn_backward_dims, chunked_gdn_forward_dims,
+    clamp_backward_dims, clamp_forward_dims, clip_grad_norm_dims, concat_dims,
+    cross_entropy_mean_backward_dims, cross_entropy_mean_forward_dims, dequant_affine_bf16_dims,
+    div_backward_dims, div_forward_dims, dropout_backward_dims, dropout_forward_dims,
+    embedding_backward_dims, embedding_forward_dims, exp_backward_dims, exp_forward_dims,
+    fill_dims, gated_rms_norm_backward_dims, gated_rms_norm_forward_dims,
+    gdn_log_decay_backward_dims, gdn_log_decay_forward_dims, gelu_erf_backward_dims,
+    gelu_erf_forward_dims, gelu_tanh_backward_dims, gelu_tanh_forward_dims,
     group_norm_backward_dims, group_norm_forward_dims, huber_loss_backward_dims,
     huber_loss_forward_dims, inverse_permutation, kl_div_backward_dims, kl_div_forward_dims,
     kv_cache_write_dims, l1_loss_backward_dims, l1_loss_forward_dims, l2_normalize_backward_dims,

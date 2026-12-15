@@ -1079,7 +1079,9 @@ impl Tensor {
         Ok(tensor)
     }
 
-    /// The contiguous `F16` window as raw bits, borrowed.
+    /// The contiguous `F16` window as raw bits, borrowed. Refusals as for
+    /// [`Tensor::f32_slice`]. A `Bf16` tensor is a dtype refusal: its bits
+    /// share the storage type but are not f16.
     pub fn f16_slice(&self) -> Result<&[u16], OjasError> {
         const OP: &str = "Tensor::f16_slice";
         self.expect_dtype(OP, DType::F16)?;
@@ -1090,7 +1092,8 @@ impl Tensor {
         }
     }
 
-    /// The contiguous `F16` window as raw bits, mutable.
+    /// The contiguous `F16` window as raw bits, mutable. Refusals as for
+    /// [`Tensor::f32_slice_mut`]; the allocation must be uniquely owned.
     pub fn f16_slice_mut(&mut self) -> Result<&mut [u16], OjasError> {
         const OP: &str = "Tensor::f16_slice_mut";
         self.expect_dtype(OP, DType::F16)?;
@@ -1554,32 +1557,6 @@ impl Tensor {
     pub fn bf16_slice_mut(&mut self) -> Result<&mut [u16], OjasError> {
         const OP: &str = "Tensor::bf16_slice_mut";
         self.expect_dtype(OP, DType::Bf16)?;
-        let w = self.host_window(OP)?;
-        let dtype = self.dtype;
-        match self.host_data_mut(OP)? {
-            HostData::Half(v) => Ok(&mut v[w.start..w.start + w.len]),
-            _ => Err(storage_mismatch(OP, dtype)),
-        }
-    }
-
-    /// The contiguous `F16` window as raw bits, borrowed. Refusals as for
-    /// [`Tensor::f32_slice`]. A `Bf16` tensor is a dtype refusal: its bits
-    /// share the storage type but are not f16.
-    pub fn f16_slice(&self) -> Result<&[u16], OjasError> {
-        const OP: &str = "Tensor::f16_slice";
-        self.expect_dtype(OP, DType::F16)?;
-        let w = self.host_window(OP)?;
-        match self.host_data(OP)? {
-            HostData::Half(v) => Ok(&v[w.start..w.start + w.len]),
-            _ => Err(storage_mismatch(OP, self.dtype)),
-        }
-    }
-
-    /// The contiguous `F16` window as raw bits, mutable. Refusals as for
-    /// [`Tensor::f32_slice_mut`]; the allocation must be uniquely owned.
-    pub fn f16_slice_mut(&mut self) -> Result<&mut [u16], OjasError> {
-        const OP: &str = "Tensor::f16_slice_mut";
-        self.expect_dtype(OP, DType::F16)?;
         let w = self.host_window(OP)?;
         let dtype = self.dtype;
         match self.host_data_mut(OP)? {
