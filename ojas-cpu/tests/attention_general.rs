@@ -272,6 +272,7 @@ impl Built {
             window: c.window,
             bias: self.bias.as_ref(),
             key_lens: self.lens.as_ref(),
+            cu_seqlens: None,
             scale: c.scale,
             radius: c.radius,
         }

@@ -119,10 +119,16 @@ fn the_call_table_covers_every_op() {
     // `check_grads_finite` (polled read-only validation op, refused before
     // any device scan, so `refused` rises by one). 170 since `cast_f16`
     // and `to_f16`: compute/conversion ops named nowhere in this file, so they
-    // are polled and `refused` rises by two.
+    // are polled and `refused` rises by two. 172 since
+    // `causal_conv1d_silu_packed_forward` and
+    // `causal_conv1d_silu_packed_backward`: compute ops named nowhere in this
+    // file, so they are polled like `causal_conv1d_silu_{forward,backward}`
+    // and `refused` below rises by two. 175 since `sgd_step`, `adam_step`,
+    // and `rmsprop_step` (polled, refused before any write). 178 since
+    // `dequant_fp8_bf16`, `paged_kv_cache_write`, `paged_attention_forward`.
     assert_eq!(
         ops.len(),
-        170,
+        178,
         "op count changed: pin the new op's admission"
     );
 }
@@ -219,11 +225,13 @@ fn a_tripped_gate_refuses_polling_ops_without_repolling_and_keeps_commit_ops_ope
         assert_eq!(was_refused, !uninterruptible, "{name}: {r}");
         refused += usize::from(was_refused);
     }
-    // 170 ops (including `check_grads_finite`, `cast_f16`, and `to_f16` from main):
+    // 178 ops (including `causal_conv1d_silu_packed_{forward,backward}`,
+    // `sgd_step`, `adam_step`, `rmsprop_step`, `dequant_fp8_bf16`,
+    // `paged_kv_cache_write`, and `paged_attention_forward` from main):
     // outside commit phase `download` and `lend_host` poll before `adamw_step`
     // latches commit phase, while `sync` runs after `adamw_step` so it stays
-    // uninterruptible -> 170 - 3 = 167 refused in this sweep order.
-    assert_eq!(refused, 167);
+    // uninterruptible -> 178 - 3 = 175 refused in this sweep order.
+    assert_eq!(refused, 175);
     assert_eq!(
         polls.load(Ordering::SeqCst),
         1,

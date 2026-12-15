@@ -108,6 +108,7 @@ impl Placed {
             g: &self.g,
             beta: &self.beta,
             initial_state: with_s0.then_some(&self.s0),
+            cu_seqlens: None,
         }
     }
 }
@@ -288,6 +289,7 @@ fn the_shape_check_comes_before_placement() {
         g: &x.g,
         beta: &wrong,
         initial_state: None,
+        cu_seqlens: None,
     });
     assert!(
         matches!(
@@ -306,6 +308,7 @@ fn the_shape_check_comes_before_placement() {
         g: &x.g,
         beta: &x.beta,
         initial_state: None,
+        cu_seqlens: None,
     });
     assert!(matches!(r, Err(OjasError::Placement { .. })), "{r:?}");
 }
