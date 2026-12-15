@@ -838,6 +838,7 @@ impl<B: Backend> Trainer<B> {
         // Every tensor below is charged as it is read; refuse before the
         // first read when the whole state cannot fit.
         budget.check_room(crate::trainer::state_bytes(&table, &spec, cfg.seq_len)?)?;
+        Self::preflight_backend(&backend, &spec)?;
         // Each tensor is streamed in bounded chunks straight into `backend`'s
         // storage via `ojas_core::upload_from` (`SourceRoute::Direct` on CPU
         // and Metal; staged fallback elsewhere) and scanned for finiteness

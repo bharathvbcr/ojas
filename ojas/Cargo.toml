@@ -23,6 +23,7 @@ ojas-device = { version = "0.1.0", path = "../ojas-device" }
 ojas-infer = { version = "0.1.0", path = "../ojas-infer" }
 ojas-io = { version = "0.1.0", path = "../ojas-io" }
 ojas-model = { version = "0.1.0", path = "../ojas-model" }
+ojas-nn = { version = "0.1.0", path = "../ojas-nn" }
 ojas-train = { version = "0.1.0", path = "../ojas-train" }
 
 ojas-wgpu = { version = "0.1.0", path = "../ojas-wgpu", optional = true }

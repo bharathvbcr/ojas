@@ -185,6 +185,9 @@ pub fn collect(repo_root: &Path) -> Result<Capabilities, String> {
     for (name, crate_name, rel_path, ty_name) in backend_specs {
         let path = canonical_root.join(rel_path);
         if !path.is_file() {
+            if let Some(existing) = load_existing_backend_coverage(&canonical_root, name) {
+                backends.push(existing);
+            }
             continue;
         }
         let src = fs::read_to_string(&path)
@@ -251,6 +254,36 @@ pub fn collect(repo_root: &Path) -> Result<Capabilities, String> {
             wgpu_max_head_dim,
             gqa_training_supported,
         },
+    })
+}
+
+fn load_existing_backend_coverage(repo_root: &Path, name: &str) -> Option<BackendCoverage> {
+    let existing_path = repo_root.join("docs/data/capabilities.json");
+    let text = fs::read_to_string(existing_path).ok()?;
+    let root = ojas_io::parse_json(&text).ok()?;
+    let entry = root.get("backends")?.get("implementations")?.get(name)?;
+    let crate_name = entry.get("crate")?.as_str().ok()?.to_string();
+    let implemented = usize::try_from(entry.get("implemented")?.as_u64().ok()?).ok()?;
+    let trait_defaults = entry
+        .get("trait_defaults")?
+        .as_array()
+        .ok()?
+        .iter()
+        .map(|v| v.as_str().ok().map(String::from))
+        .collect::<Option<Vec<_>>>()?;
+    let refusing_defaults = entry
+        .get("refusing_defaults")?
+        .as_array()
+        .ok()?
+        .iter()
+        .map(|v| v.as_str().ok().map(String::from))
+        .collect::<Option<Vec<_>>>()?;
+    Some(BackendCoverage {
+        name: name.to_string(),
+        crate_name,
+        implemented,
+        trait_defaults,
+        refusing_defaults,
     })
 }
 

@@ -63,12 +63,13 @@ pub type StepAdamWHyper = ojas_core::step::AdamWHyper;
 /// Excludes internal `*_dims` shape validators and backend hardware constants.
 pub mod core {
     pub use ojas_core::{
-        step, AdamWConfig, AffineBits, AffineQuantized, AffineSpec, AttentionBias, AttentionOpts,
-        Autocast, AutocastGuard, AutocastMode, Backend, BackendCore, BackendFloat, BackendId,
-        BackendInt, BackendModule, Budget, BudgetTrimHandler, CeChunk, CheckpointPrefix,
-        CheckpointV1, DType, DataCursor, DeviceBuffer, HostElement, MuonNs5Config, NamedBlob,
-        Ns5Precision, Numerics, OjasError, OptimizerCheckpoint, OptimizerKind, PlacedAffine,
-        Reservation, RopeLayout, Scratch, Tensor,
+        step, AdamConfig, AdamWConfig, AffineBits, AffineQuantized, AffineSpec, AttentionBias,
+        AttentionOpts, Autocast, AutocastGuard, AutocastMode, Backend, BackendCore, BackendFloat,
+        BackendId, BackendInt, BackendModule, Budget, BudgetTrimHandler, CeChunk, CheckpointPrefix,
+        CheckpointV1, DType, DataCursor, DeviceBuffer, GradScaler, GradScalerConfig, HostElement,
+        MuonNs5Config, NamedBlob, Ns5Precision, Numerics, OjasError, OptimizerCheckpoint,
+        OptimizerKind, PlacedAffine, Reservation, RmspropConfig, RopeLayout, Scratch, SgdConfig,
+        Tensor,
     };
 }
 
@@ -138,6 +139,21 @@ pub mod model {
         param_table, preflight, qwen35, ActivationCheckpoint, BlockOut, BlockParams, Eval, Graph,
         Init, ModelParams, ModelSpec, MomentsRef, NonFinitePolicy, ParamInfo, Rope, SaveError,
         SavePoll, StepReport, TrainConfig, TrainState, Trainer, DEFAULT_CE_CHUNK,
+    };
+}
+
+/// Curated composable neural-network layers, stateful optimizers, parameter store, and trainer APIs.
+///
+/// Re-exported under `ojas::nn` rather than [`prelude`] so types such as `Eval`, `Trainer`,
+/// `StepReport`, and `LrSchedule` do not collide with the GPT/model training exports in
+/// [`prelude`].
+pub mod nn {
+    pub use ojas_nn::{
+        extract_grads, extract_grads_and_clear, AdamW, AnyModule, BatchNorm2d, Conv2d, Dropout,
+        Embedding, Eval, EvalSequential, Executor, Flatten, Gelu, GroupNorm, LayerNorm, Linear,
+        LoadReport, LrSchedule, Module, MultiOptimizer, Muon, Optimizer, ParamGroup, ParamStore,
+        Parameter, Relu, RmsNorm, Sequential, Sgd, SgdConfig, Sigmoid, Silu, StepReport, Tanh,
+        Trainer, TrainerConfig,
     };
 }
 
