@@ -9,7 +9,7 @@
     "implementations": {
       "cpu": {
         "crate": "ojas-cpu",
-        "implemented": 179,
+        "implemented": 180,
         "refusing_defaults": [],
         "trait_defaults": [
           "argmax_rows",
@@ -33,7 +33,7 @@
       },
       "metal": {
         "crate": "ojas-metal",
-        "implemented": 150,
+        "implemented": 149,
         "refusing_defaults": [
           "abs_backward",
           "abs_forward",
@@ -51,6 +51,7 @@
           "cast_fp8_e5m2",
           "clamp_backward",
           "clamp_forward",
+          "execute_ir",
           "grad_scaler_unscale_check",
           "kl_div_backward",
           "kl_div_forward",
@@ -94,6 +95,7 @@
           "cast_fp8_e5m2",
           "clamp_backward",
           "clamp_forward",
+          "execute_ir",
           "grad_scaler_unscale_check",
           "kl_div_backward",
           "kl_div_forward",
@@ -351,7 +353,7 @@
       "to_fp8_e4m3",
       "to_fp8_e5m2"
     ],
-    "total_methods": 196
+    "total_methods": 197
   },
   "extensions": [
     {
