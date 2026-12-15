@@ -19,24 +19,8 @@ package ojas
 #cgo nocallback ojas_set_cuda_plugin
 #cgo noescape ojas_clear_cuda_plugin
 #cgo nocallback ojas_clear_cuda_plugin
-#cgo noescape ojas_memory_telemetry
-#cgo nocallback ojas_memory_telemetry
 #include <stddef.h>
 #include <stdint.h>
-typedef struct {
-    uint64_t host_heap_live_bytes;
-    uint64_t host_heap_peak_bytes;
-    uint64_t metal_allocated_bytes;
-    uint64_t metal_peak_allocated_bytes;
-    uint64_t metal_recommended_working_set_bytes;
-    uint64_t metal_pool_cache_bytes;
-    uint64_t wgpu_reserved_bytes;
-    uint64_t wgpu_pool_cache_bytes;
-    uint64_t wgpu_drops_parked;
-    uint64_t wgpu_drops_timed_out;
-    uint32_t active_sessions;
-    uint32_t _reserved;
-} OjasMemoryTelemetry;
 uint32_t ojas_abi_version(void);
 int ojas_engine_init(void);
 void ojas_engine_reset(void);
@@ -46,7 +30,6 @@ int ojas_set_cuda_plugin(const unsigned char *ptr, size_t len);
 int ojas_clear_cuda_plugin(void);
 size_t ojas_take_last_error(unsigned char *dst, size_t cap);
 uint64_t ojas_set_heap_ceiling(uint64_t bytes);
-int ojas_memory_telemetry(OjasMemoryTelemetry *out);
 */
 import "C"
 
@@ -64,7 +47,6 @@ import (
 	"unsafe"
 
 	"github.com/bharathvbcr/gusset"
-	"github.com/bharathvbcr/gusset/ipc"
 )
 
 // ojasABIVersion must match OJAS_ABI_VERSION in ojas-capi/src/lib.rs.
@@ -516,30 +498,6 @@ func setHeapCeiling(bytes uint64) uint64 {
 	return uint64(C.ojas_set_heap_ceiling(C.uint64_t(bytes)))
 }
 
-func localMemoryTelemetry() ipc.Telemetry {
-	var raw C.OjasMemoryTelemetry
-	if C.ojas_memory_telemetry(&raw) != 0 {
-		st := gusset.Stats()
-		return ipc.Telemetry{
-			HostHeapLiveBytes: st.LiveBytes,
-			HostHeapPeakBytes: st.PeakBytes,
-		}
-	}
-	return ipc.Telemetry{
-		HostHeapLiveBytes:               uint64(raw.host_heap_live_bytes),
-		HostHeapPeakBytes:               uint64(raw.host_heap_peak_bytes),
-		MetalAllocatedBytes:             uint64(raw.metal_allocated_bytes),
-		MetalPeakAllocatedBytes:         uint64(raw.metal_peak_allocated_bytes),
-		MetalRecommendedWorkingSetBytes: uint64(raw.metal_recommended_working_set_bytes),
-		MetalPoolCacheBytes:             uint64(raw.metal_pool_cache_bytes),
-		WgpuReservedBytes:               uint64(raw.wgpu_reserved_bytes),
-		WgpuPoolCacheBytes:              uint64(raw.wgpu_pool_cache_bytes),
-		WgpuDropsParked:                 uint64(raw.wgpu_drops_parked),
-		WgpuDropsTimedOut:               uint64(raw.wgpu_drops_timed_out),
-		ActiveSessions:                  uint32(raw.active_sessions),
-	}
-}
-
 func lastCError() string {
 	scratch := make([]byte, 512)
 	full := int(C.ojas_take_last_error((*C.uchar)(unsafe.Pointer(&scratch[0])), C.size_t(len(scratch))))
@@ -568,7 +526,6 @@ func setRoot(dir string) error {
 	}
 	runtime.KeepAlive(b)
 	if rc == 0 {
-		recordModelRoot(dir)
 		return nil
 	}
 	return annotateEngineError(errors.New(lastCError()))
@@ -614,9 +571,6 @@ func clearCUDAPlugin() error {
 func callEngine(ctx context.Context, opcode uint32, payload []byte) ([]byte, error) {
 	if ctx == nil {
 		return nil, errors.New("ojas: nil context")
-	}
-	if iso := activeIsolation(); iso != nil {
-		return iso.call(ctx, opcode, payload)
 	}
 	if err := calls.enter(); err != nil {
 		return nil, err
