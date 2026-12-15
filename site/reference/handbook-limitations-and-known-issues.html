@@ -159,6 +159,7 @@
 <li><a href="crate-ojas-hip.html">ojas-hip</a></li>
 <li><a href="crate-ojas-infer.html">ojas-infer</a></li>
 <li><a href="crate-ojas-io.html">ojas-io</a></li>
+<li><a href="crate-ojas-kernelgen.html">ojas-kernelgen</a></li>
 <li><a href="crate-ojas-kernels.html">ojas-kernels</a></li>
 <li><a href="crate-ojas-model.html">ojas-model</a></li>
 <li><a href="crate-ojas-nn.html">ojas-nn</a></li>
@@ -179,13 +180,13 @@
 <p>Evidence labels: <strong>verified</strong> means read in code or in a dated report; <strong>inferred</strong> means deduced; <strong>(unverified)</strong> means not checked.</p>
 <p>Related pages: <a href="handbook-why-ojas.html">why-ojas</a>, <a href="handbook-getting-started.html">getting-started</a>, <a href="handbook-using-ojas.html">using-ojas</a>, <a href="handbook-specifications.html">specifications</a>, <a href="handbook-for-ai-agents.html">for-ai-agents</a>, and the guide <a href="handbook.html">README</a>.</p>
 <h2 id="1-backend-coverage">1. Backend coverage <a class="anchor" href="#1-backend-coverage" aria-label="Link to this section">#</a></h2>
-<p>The canonical per-method table is <a href="op-coverage.html">op-coverage.md</a> (175 trait methods, one row each, verified from <code>docs/data/capabilities.json</code>). This section gives the shape of the gaps, not the cells.</p>
+<p>The canonical per-method table is <a href="op-coverage.html">op-coverage.md</a> (179 trait methods, one row each, verified from <code>docs/data/capabilities.json</code>). This section gives the shape of the gaps, not the cells.</p>
 <div class="table-wrap"><table>
 <thead><tr><th>Backend</th><th>Compute</th><th>The main limits</th></tr></thead>
 <tbody>
-<tr><td>CPU (<code>CpuBackend</code>)</td><td>159 of 175 overrides (the remaining 16 are non-refusing trait defaults); every trait method computes (<code>ojas-cpu/src/backend.rs</code> has no <code>Unsupported</code>)</td><td>Slowest backend for GPU-sized work. bf16 accumulation is not available (README.md:69; see section 3)</td></tr>
+<tr><td>CPU (<code>CpuBackend</code>)</td><td>162 of 179 overrides (the remaining 17 are non-refusing trait defaults); every trait method computes (<code>ojas-cpu/src/backend.rs</code> has no <code>Unsupported</code>)</td><td>Slowest backend for GPU-sized work. bf16 accumulation is not available (README.md:69; see section 3)</td></tr>
 <tr><td>Metal (macOS only, via <code>tessl</code>)</td><td>Provided by external <code>ojas-metal</code> crate in <code>tessl</code></td><td>Causal forward head dim up to 512, general/backward head dim up to 256, several data-dependent refusals, macOS and Metal 4 only</td></tr>
-<tr><td>wgpu</td><td>136 of 175 overrides: training and decode for the nanolab GPT; the Qwen3.5 hybrid ops (conv1d + SiLU, gated RMSNorm, partial RoPE, sigmoid, GDN log decay, chunked GDN) at a tolerance, not bits, with a Tape layer test; no SAM or encoder ops, no Qwen3.5 <code>TapeStepProvider</code> run on it</td><td>Refuses the ops listed below by name; head dim at most 256; CPU adapters refused unless opted in</td></tr>
+<tr><td>wgpu</td><td>138 of 179 overrides: training and decode for the nanolab GPT; the Qwen3.5 hybrid ops (conv1d + SiLU, gated RMSNorm, partial RoPE, sigmoid, GDN log decay, chunked GDN) at a tolerance, not bits, with a Tape layer test; no SAM or encoder ops, no Qwen3.5 <code>TapeStepProvider</code> run on it</td><td>Refuses the ops listed below by name; head dim at most 256; CPU adapters refused unless opted in</td></tr>
 <tr><td>HIP</td><td>None. <code>ojas-hip</code> is a copy probe, not a <code>Backend</code></td><td>Planned only</td></tr>
 </tbody></table></div>
 <h3 id="11-cuda">1.1 CUDA <a class="anchor" href="#11-cuda" aria-label="Link to this section">#</a></h3>
