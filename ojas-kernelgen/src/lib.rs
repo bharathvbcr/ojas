@@ -8,11 +8,13 @@
 //! - Rust host mirrors (`emit_rust`) for bit-exact validation (`generated_host`)
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 pub mod emit_cuda;
 pub mod emit_msl;
 pub mod emit_rust;
 pub mod emit_wgsl;
+/// Generated Rust host-mirror kernels emitted by [`emit_rust()`] for bit-exact validation.
 #[rustfmt::skip]
 pub mod generated_host;
 pub mod ir;
