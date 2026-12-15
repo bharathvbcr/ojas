@@ -62,6 +62,30 @@ kernel void ojas_check_finite(
     }
 }
 
+/// Sets `st[word]` when any of `x[0..n)` is non-finite or (when `has_limit != 0`)
+/// has `fabs(x[j]) > limit`.
+kernel void ojas_check_finite_bound(
+    device const float *x [[buffer(0)]],
+    device atomic_uint *st [[buffer(1)]],
+    constant uint &n [[buffer(2)]],
+    constant uint &word [[buffer(3)]],
+    constant uint &has_limit [[buffer(4)]],
+    constant float &limit [[buffer(5)]],
+    uint i [[thread_position_in_grid]],
+    uint stride [[threads_per_grid]])
+{
+    if (i >= n || word >= ST_WORDS) return;
+    bool bad = false;
+    for (uint j = i;; j += stride) {
+        const float v = x[j];
+        bad = bad || !isfinite(v) || (has_limit != 0u && fabs(v) > limit);
+        if (n - j <= stride) break;
+    }
+    if (bad) {
+        atomic_store_explicit(&st[word], 1u, memory_order_relaxed);
+    }
+}
+
 /// `ojas_check_finite` of a bf16 window: `n` elements from element `first`
 /// of `x` (a 2-byte element offset under the 4-byte bind alignment). A bf16
 /// is NaN or infinite when its eight exponent bits are all set, so the scan

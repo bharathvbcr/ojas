@@ -1,6 +1,8 @@
 /// Element type stored in a [`crate::Tensor`].
 ///
-/// v1 parameter storage is `F32`. See `docs/dtype-policy.md`.
+/// v1 parameter storage is `F32`. Existing checkpoint v1 tags `0..=3`
+/// (`F32`, `Bf16`, `F16`, `U32`) are frozen and unchanged; extended dtypes
+/// use tags `4..=12`. See `docs/dtype-policy.md`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DType {
     /// `F32` variant (f32).
@@ -11,7 +13,7 @@ pub enum DType {
     F16,
     /// `U32` variant (u32).
     U32,
-    /// `F64` variant (64-bit IEEE-754 float).
+    /// `F64` variant (IEEE-754 64-bit float).
     F64,
     /// `I8` variant (signed 8-bit integer).
     I8,
@@ -23,11 +25,11 @@ pub enum DType {
     I64,
     /// `U8` variant (unsigned 8-bit integer).
     U8,
-    /// `Bool` variant (1-byte boolean).
+    /// `Bool` variant (boolean stored as `0` or non-zero byte).
     Bool,
-    /// `Fp8E4M3` variant (8-bit float, 4-bit exponent, 3-bit mantissa).
+    /// `Fp8E4M3` variant (OCP FP8 E4M3FN).
     Fp8E4M3,
-    /// `Fp8E5M2` variant (8-bit float, 5-bit exponent, 2-bit mantissa).
+    /// `Fp8E5M2` variant (IEEE-like FP8 E5M2).
     Fp8E5M2,
 }
 
@@ -42,7 +44,28 @@ impl DType {
         }
     }
 
-    /// On-disk tag used by checkpoint v1. The values are part of that schema.
+    /// Whether this dtype represents a floating-point number.
+    pub fn is_floating(self) -> bool {
+        matches!(
+            self,
+            DType::F32 | DType::F64 | DType::Bf16 | DType::F16 | DType::Fp8E4M3 | DType::Fp8E5M2
+        )
+    }
+
+    /// Whether this dtype represents a signed or unsigned integer.
+    pub fn is_integer(self) -> bool {
+        matches!(
+            self,
+            DType::I8 | DType::I16 | DType::I32 | DType::I64 | DType::U8 | DType::U32
+        )
+    }
+
+    /// Whether this dtype is an 8-bit floating-point format (`Fp8E4M3` or `Fp8E5M2`).
+    pub fn is_fp8(self) -> bool {
+        matches!(self, DType::Fp8E4M3 | DType::Fp8E5M2)
+    }
+
+    /// On-disk tag used by checkpoint v1 (tags `0..=3`) and extended dtype tags (`4..=12`).
     pub fn tag(self) -> u32 {
         match self {
             DType::F32 => 0,
@@ -85,13 +108,157 @@ impl DType {
     }
 }
 
+// IEEE-754 binary16 conversions have one owner, `crate::autocast`; they are
+// re-exported here so `dtype::f16_to_f32` / `dtype::f32_to_f16` keep resolving.
+#[allow(unused_imports)]
+pub use crate::autocast::{f16_to_f32, f32_to_f16};
+
+/// Returns `true` if the IEEE-754 `F16` bit pattern is finite (neither NaN nor infinity).
+#[inline]
+pub fn f16_is_finite(bits: u16) -> bool {
+    (bits & 0x7c00) != 0x7c00
+}
+
+/// Returns `true` if the `Bf16` bit pattern is finite (neither NaN nor infinity).
+#[inline]
+pub fn bf16_is_finite(bits: u16) -> bool {
+    (bits & 0x7f80) != 0x7f80
+}
+
+/// Convert OCP FP8 E4M3FN (`Fp8E4M3`) bits to `f32`.
+///
+/// E4M3FN has 1 sign bit, 4 exponent bits (bias 7), 3 mantissa bits, no infinities,
+/// and `0x7f` / `0xff` as NaN.
+pub fn fp8_e4m3_to_f32(bits: u8) -> f32 {
+    let sign = if (bits & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+    let exp = (bits >> 3) & 0x0f;
+    let mant = bits & 0x07;
+    if exp == 0x0f && mant == 0x07 {
+        return f32::NAN;
+    }
+    if exp == 0 {
+        // Subnormal or zero: (-1)^s * 2^-6 * (mant / 8)
+        let mag = (mant as f32) * (2.0f32).powi(-9);
+        if sign < 0.0 {
+            -mag
+        } else {
+            mag
+        }
+    } else {
+        let mag = (1.0 + (mant as f32) / 8.0) * (2.0f32).powi(i32::from(exp) - 7);
+        sign * mag
+    }
+}
+
+/// Convert `f32` to OCP FP8 E4M3FN (`Fp8E4M3`) bits (round-to-nearest-even, saturating finite
+/// overflows to max finite `448.0`, mapping NaN/Inf to NaN `0x7f`/`0xff`).
+pub fn f32_to_fp8_e4m3(value: f32) -> u8 {
+    let sign = if value.is_sign_negative() {
+        0x80u8
+    } else {
+        0u8
+    };
+    if !value.is_finite() {
+        return sign | 0x7f;
+    }
+    let abs = value.abs();
+    if abs == 0.0 {
+        return sign;
+    }
+    // Search nearest representable value in the 127 finite non-negative E4M3 codes (0..=126).
+    let mut best_code = 0u8;
+    let mut best_dist = f32::INFINITY;
+    for code in 0u8..=0x7eu8 {
+        let repr = fp8_e4m3_to_f32(code);
+        let dist = (abs - repr).abs();
+        if dist < best_dist || (dist == best_dist && (code & 1) == 0) {
+            best_dist = dist;
+            best_code = code;
+        }
+    }
+    sign | best_code
+}
+
+/// Returns `true` if the OCP FP8 E4M3FN bit pattern is finite (not `0x7f` or `0xff`).
+#[inline]
+pub fn fp8_e4m3_is_finite(bits: u8) -> bool {
+    (bits & 0x7f) != 0x7f
+}
+
+/// Convert IEEE-like FP8 E5M2 (`Fp8E5M2`) bits to `f32`.
+///
+/// E5M2 has 1 sign bit, 5 exponent bits (bias 15), 2 mantissa bits; `exp == 31`
+/// encodes infinity (`mant == 0`) or NaN (`mant != 0`).
+pub fn fp8_e5m2_to_f32(bits: u8) -> f32 {
+    let sign = if (bits & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+    let exp = (bits >> 2) & 0x1f;
+    let mant = bits & 0x03;
+    if exp == 0x1f {
+        if mant == 0 {
+            return sign * f32::INFINITY;
+        }
+        return f32::NAN;
+    }
+    if exp == 0 {
+        let mag = (mant as f32) * (2.0f32).powi(-16);
+        if sign < 0.0 {
+            -mag
+        } else {
+            mag
+        }
+    } else {
+        let mag = (1.0 + (mant as f32) / 4.0) * (2.0f32).powi(i32::from(exp) - 15);
+        sign * mag
+    }
+}
+
+/// Convert `f32` to FP8 E5M2 (`Fp8E5M2`) bits with round-to-nearest-even.
+pub fn f32_to_fp8_e5m2(value: f32) -> u8 {
+    let sign = if value.is_sign_negative() {
+        0x80u8
+    } else {
+        0u8
+    };
+    if value.is_nan() {
+        return sign | 0x7f;
+    }
+    if value.is_infinite() {
+        return sign | 0x7c;
+    }
+    let abs = value.abs();
+    if abs == 0.0 {
+        return sign;
+    }
+    // Max finite E5M2 is 57344.0 (0x7b); values >= 61440.0 overflow to infinity.
+    if abs >= 61_440.0 {
+        return sign | 0x7c;
+    }
+    let mut best_code = 0u8;
+    let mut best_dist = f32::INFINITY;
+    for code in 0u8..=0x7bu8 {
+        let repr = fp8_e5m2_to_f32(code);
+        let dist = (abs - repr).abs();
+        if dist < best_dist || (dist == best_dist && (code & 1) == 0) {
+            best_dist = dist;
+            best_code = code;
+        }
+    }
+    sign | best_code
+}
+
+/// Returns `true` if the FP8 E5M2 bit pattern is finite (exponent != 0x1f).
+#[inline]
+pub fn fp8_e5m2_is_finite(bits: u8) -> bool {
+    (bits & 0x7c) != 0x7c
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn tags_round_trip_and_unknown_tags_are_refused() {
-        for dtype in [
+        let all = [
             DType::F32,
             DType::Bf16,
             DType::F16,
@@ -105,7 +272,13 @@ mod tests {
             DType::Bool,
             DType::Fp8E4M3,
             DType::Fp8E5M2,
-        ] {
+        ];
+        // Existing v1 checkpoint tags 0..=3 remain unchanged.
+        assert_eq!(DType::F32.tag(), 0);
+        assert_eq!(DType::Bf16.tag(), 1);
+        assert_eq!(DType::F16.tag(), 2);
+        assert_eq!(DType::U32.tag(), 3);
+        for dtype in all {
             assert_eq!(DType::from_tag(dtype.tag()).unwrap(), dtype);
         }
         for tag in [13u32, 14, 255, 1 << 16, u32::MAX] {
@@ -117,5 +290,33 @@ mod tests {
                 "{tag}"
             );
         }
+    }
+
+    #[test]
+    fn f16_and_fp8_conversions_round_trip_exact_values() {
+        for v in [0.0f32, -0.0, 1.0, -1.0, 0.5, 1.5, 2.0, -3.5, 65504.0] {
+            let bits = f32_to_f16(v);
+            assert!(f16_is_finite(bits));
+            assert_eq!(f16_to_f32(bits).to_bits(), v.to_bits(), "f16 {v}");
+        }
+        assert!(!f16_is_finite(0x7c00));
+        assert!(!f16_is_finite(0x7e00));
+        assert!(!bf16_is_finite(0x7f80));
+
+        for v in [0.0f32, 1.0, -1.0, 0.5, 1.5, 448.0, -448.0] {
+            let bits = f32_to_fp8_e4m3(v);
+            assert!(fp8_e4m3_is_finite(bits));
+            assert_eq!(fp8_e4m3_to_f32(bits), v, "e4m3 {v}");
+        }
+        assert!(!fp8_e4m3_is_finite(0x7f));
+        assert!(!fp8_e4m3_is_finite(0xff));
+
+        for v in [0.0f32, 1.0, -1.0, 0.5, 1.5, 57344.0, -57344.0] {
+            let bits = f32_to_fp8_e5m2(v);
+            assert!(fp8_e5m2_is_finite(bits));
+            assert_eq!(fp8_e5m2_to_f32(bits), v, "e5m2 {v}");
+        }
+        assert!(!fp8_e5m2_is_finite(0x7c));
+        assert!(!fp8_e5m2_is_finite(0x7f));
     }
 }

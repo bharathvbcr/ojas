@@ -67,9 +67,9 @@ pub enum HostSlice<'a> {
     Bf16(&'a [u16]),
     /// IEEE half bits.
     F16(&'a [u16]),
-    /// FP8 E4M3 raw bits.
+    /// OCP FP8 E4M3FN bits.
     Fp8E4M3(&'a [u8]),
-    /// FP8 E5M2 raw bits.
+    /// IEEE-like FP8 E5M2 bits.
     Fp8E5M2(&'a [u8]),
 }
 

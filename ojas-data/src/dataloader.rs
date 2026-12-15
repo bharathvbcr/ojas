@@ -148,69 +148,68 @@ pub fn stack_tensors(tensors: &[Tensor], budget: &Budget) -> Result<Tensor, Data
                 &batch_shape,
             )?)
         }
-        other => {
-            let elem_bytes = other.size();
-            let total_bytes =
-                total_elems
-                    .checked_mul(elem_bytes)
-                    .ok_or_else(|| DatasetError::ShapeMismatch {
-                        detail: "stack_tensors: batch byte length overflows usize".to_string(),
-                    })?;
-            let mut raw = Vec::with_capacity(total_bytes);
+        DType::F64 => {
+            let mut out = Vec::with_capacity(total_elems);
             for t in tensors {
-                match t.host_slice()? {
-                    ojas_core::HostSlice::F64(s) => {
-                        for &v in s {
-                            raw.extend_from_slice(&v.to_le_bytes());
-                        }
-                    }
-                    ojas_core::HostSlice::I8(s) => {
-                        for &v in s {
-                            raw.push(v as u8);
-                        }
-                    }
-                    ojas_core::HostSlice::I16(s) => {
-                        for &v in s {
-                            raw.extend_from_slice(&v.to_le_bytes());
-                        }
-                    }
-                    ojas_core::HostSlice::I32(s) => {
-                        for &v in s {
-                            raw.extend_from_slice(&v.to_le_bytes());
-                        }
-                    }
-                    ojas_core::HostSlice::I64(s) => {
-                        for &v in s {
-                            raw.extend_from_slice(&v.to_le_bytes());
-                        }
-                    }
-                    ojas_core::HostSlice::U8(s)
-                    | ojas_core::HostSlice::Bool(s)
-                    | ojas_core::HostSlice::Fp8E4M3(s)
-                    | ojas_core::HostSlice::Fp8E5M2(s) => raw.extend_from_slice(s),
-                    ojas_core::HostSlice::F32(_)
-                    | ojas_core::HostSlice::U32(_)
-                    | ojas_core::HostSlice::Bf16(_)
-                    | ojas_core::HostSlice::F16(_) => {
-                        return Err(ojas_core::OjasError::Dtype {
-                            op: "stack_tensors",
-                            expected: other,
-                            got: t.dtype(),
-                        }
-                        .into());
-                    }
-                }
+                out.extend_from_slice(t.f64_slice()?);
             }
-            Ok(Tensor::from_le_reader(
-                &batch_shape,
-                other,
-                budget,
-                |offset, dst| -> Result<(), ojas_core::OjasError> {
-                    let start = offset as usize;
-                    dst.copy_from_slice(&raw[start..start + dst.len()]);
-                    Ok(())
-                },
-            )?)
+            Ok(Tensor::from_f64(&out, &batch_shape, budget)?)
+        }
+        DType::I8 => {
+            let mut out = Vec::with_capacity(total_elems);
+            for t in tensors {
+                out.extend_from_slice(t.i8_slice()?);
+            }
+            Ok(Tensor::from_i8(&out, &batch_shape, budget)?)
+        }
+        DType::I16 => {
+            let mut out = Vec::with_capacity(total_elems);
+            for t in tensors {
+                out.extend_from_slice(t.i16_slice()?);
+            }
+            Ok(Tensor::from_i16(&out, &batch_shape, budget)?)
+        }
+        DType::I32 => {
+            let mut out = Vec::with_capacity(total_elems);
+            for t in tensors {
+                out.extend_from_slice(t.i32_slice()?);
+            }
+            Ok(Tensor::from_i32(&out, &batch_shape, budget)?)
+        }
+        DType::I64 => {
+            let mut out = Vec::with_capacity(total_elems);
+            for t in tensors {
+                out.extend_from_slice(t.i64_slice()?);
+            }
+            Ok(Tensor::from_i64(&out, &batch_shape, budget)?)
+        }
+        DType::U8 => {
+            let mut out = Vec::with_capacity(total_elems);
+            for t in tensors {
+                out.extend_from_slice(t.u8_slice()?);
+            }
+            Ok(Tensor::from_u8(&out, &batch_shape, budget)?)
+        }
+        DType::Bool => {
+            let mut out = Vec::with_capacity(total_elems);
+            for t in tensors {
+                out.extend(t.bool_slice()?.iter().map(|&b| b != 0));
+            }
+            Ok(Tensor::from_bool(&out, &batch_shape, budget)?)
+        }
+        DType::Fp8E4M3 => {
+            let mut out = Vec::with_capacity(total_elems);
+            for t in tensors {
+                out.extend_from_slice(t.fp8_slice()?);
+            }
+            Ok(Tensor::from_fp8_e4m3_bits(&out, &batch_shape, budget)?)
+        }
+        DType::Fp8E5M2 => {
+            let mut out = Vec::with_capacity(total_elems);
+            for t in tensors {
+                out.extend_from_slice(t.fp8_slice()?);
+            }
+            Ok(Tensor::from_fp8_e5m2_bits(&out, &batch_shape, budget)?)
         }
     }
 }
