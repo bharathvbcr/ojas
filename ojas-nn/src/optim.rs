@@ -119,7 +119,9 @@ fn check_grads_finite<B: Backend>(
 /// multiplier.
 #[derive(Clone, Debug)]
 pub struct ParamGroup<C> {
+    /// Parameters this group's optimizer configuration applies to.
     pub params: Vec<Parameter>,
+    /// Optimizer hyperparameters (for example `AdamWConfig`) shared by the group.
     pub config: C,
     /// Multiplier applied to the base learning rate in [`Optimizer::set_lr`].
     /// Defaults to `1.0`.
