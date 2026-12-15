@@ -15,7 +15,7 @@
 //! 5. Per-head gate (it reads `h`, not `x`), `o_proj`, residual.
 //! 6. `norm2`, SwiGLU `down(silu(gate(h2)) * up(h2))`, residual.
 
-use ojas_core::{Backend, Budget, CeChunk, DType, OjasError, Tensor};
+use ojas_core::{pow_f64, sin_cos_f64, Backend, Budget, CeChunk, DType, OjasError, Tensor};
 
 use crate::graph::Graph;
 use crate::names::{BlockParams, ModelParams};
@@ -66,7 +66,9 @@ impl ojas_core::HostSource for RopeSource {
 /// `start..start + len`.
 #[derive(Clone, Debug)]
 pub struct Rope {
+    /// Cos (`cos`).
     pub cos: Tensor,
+    /// Sin (`sin`).
     pub sin: Tensor,
     start: usize,
     len: usize,
@@ -114,8 +116,8 @@ impl Rope {
             for row in 0..len {
                 let pos = (start + row) as f64;
                 for i in 0..half {
-                    let inv = spec.rope_base.powf(-((2 * i) as f64) / dim as f64);
-                    let (s, c) = (pos * inv).sin_cos();
+                    let inv = pow_f64(spec.rope_base, -((2 * i) as f64) / dim as f64);
+                    let (s, c) = sin_cos_f64(pos * inv);
                     let at = row * dim;
                     cos[at + i] = c as f32;
                     cos[at + half + i] = c as f32;
@@ -238,14 +240,17 @@ impl Rope {
         })
     }
 
+    /// Executes or returns start.
     pub fn start(&self) -> usize {
         self.start
     }
 
+    /// Executes or returns len.
     pub fn len(&self) -> usize {
         self.len
     }
 
+    /// Executes or returns is empty.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -254,7 +259,9 @@ impl Rope {
 /// A block's output: the new residual stream and this layer's raw `v`
 /// (before any blend), which layer 0 publishes as `v0`.
 pub struct BlockOut<V> {
+    /// X (`x`).
     pub x: V,
+    /// Raw v (`raw_v`).
     pub raw_v: V,
 }
 

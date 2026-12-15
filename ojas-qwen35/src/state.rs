@@ -44,6 +44,7 @@ pub const STATE_FORMAT: &str = "ojas-qwen35-state/1";
 /// What a state file (or a host copy) holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
+    /// f32 master weights.
     Masters,
     /// torch's `exp_avg`.
     ExpAvg,
@@ -52,8 +53,10 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// Every kind, in file order.
     pub const ALL: [Kind; 3] = [Kind::Masters, Kind::ExpAvg, Kind::ExpAvgSq];
 
+    /// The kind's name in file names and headers.
     pub fn tag(self) -> &'static str {
         match self {
             Kind::Masters => "masters",
@@ -235,6 +238,7 @@ pub fn check_new_state_dir(dir: &Path) -> Result<()> {
 
 /// A state directory whose headers have all been checked against a table.
 pub struct StateIndex {
+    /// Optimizer step the state was saved at.
     pub step: u64,
     /// For each kind, for each table entry, the index in `shards` of the
     /// file that holds it.

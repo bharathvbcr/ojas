@@ -36,9 +36,17 @@ pub const WSD_DECAY_FRAC: f64 = 0.2;
 const F64_INT_MAX: u64 = 1 << 53;
 
 #[derive(Debug, Clone, PartialEq)]
+/// Enumeration `ScheduleError`.
 pub enum ScheduleError {
+    /// `Invalid` variant (invalid).
     Invalid(String),
-    PastEnd { step: u64, total: u64 },
+    /// Requested step is past the total scheduled steps.
+    PastEnd {
+        /// Requested step index.
+        step: u64,
+        /// Total number of scheduled steps.
+        total: u64,
+    },
 }
 
 impl fmt::Display for ScheduleError {
@@ -101,10 +109,18 @@ pub enum Decay {
     /// `gamma^k`, `k = (step - warmup) / every` (integer division): the rate is multiplied by
     /// `gamma` every `every` steps. Evaluated with `f64::powi`, not with a Python `**` oracle;
     /// the two may differ in the last bit.
-    Step { every: u64, gamma: f64 },
+    Step {
+        /// Every (`every`).
+        every: u64,
+        /// Gamma (`gamma`).
+        gamma: f64,
+    },
     /// Warmup-stable-decay (`WSD`): holds peak `1.0` until `total - trunc(decay_frac * total)`,
     /// then decays linearly down to the floor over the remaining steps.
-    Wsd { decay_frac: f64 },
+    Wsd {
+        /// Fraction of total steps spent in the final linear decay phase.
+        decay_frac: f64,
+    },
 }
 
 impl Decay {
@@ -352,18 +368,23 @@ impl LrSchedule {
         Self::new(lr, steps, (steps / 20).max(1), min_lr)
     }
 
+    /// Executes or returns peak lr.
     pub fn peak_lr(&self) -> f64 {
         self.peak_lr
     }
+    /// Executes or returns total steps.
     pub fn total_steps(&self) -> u64 {
         self.total_steps
     }
+    /// Executes or returns warmup steps.
     pub fn warmup_steps(&self) -> u64 {
         self.warmup_steps
     }
+    /// Executes or returns min lr.
     pub fn min_lr(&self) -> f64 {
         self.min_lr
     }
+    /// Executes or returns decay.
     pub fn decay(&self) -> Decay {
         self.decay
     }
@@ -426,8 +447,8 @@ impl LrSchedule {
                 let span = (self.total_steps as f64) - warmup;
                 let denom = if span < 1.0 { 1.0 } else { span };
                 let t = ((step_f - warmup) / denom).clamp(0.0, 1.0);
-                let multiplier =
-                    floor + (1.0 - floor) * 0.5 * (1.0 + (std::f64::consts::PI * t).cos());
+                let multiplier = floor
+                    + (1.0 - floor) * 0.5 * (1.0 + ojas_core::cos_f64(std::f64::consts::PI * t));
                 if !multiplier.is_finite() {
                     return Err(ScheduleError::Invalid("non-finite multiplier".into()));
                 }

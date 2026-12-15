@@ -42,15 +42,20 @@ pub struct RunningStats {
 pub struct BatchNormOut {
     /// `y = (x - saved_mean) * saved_invstd * weight + bias`, shaped like the input.
     pub output: Tensor,
+    /// Saved mean (`saved_mean`).
     pub saved_mean: Tensor,
+    /// Saved invstd (`saved_invstd`).
     pub saved_invstd: Tensor,
+    /// Running (`running`).
     pub running: Option<RunningStats>,
 }
 
 /// Validated dimensions of BatchNorm2d.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BatchNormDims {
+    /// Batch (`batch`).
     pub batch: usize,
+    /// Channels (`channels`).
     pub channels: usize,
     /// `height * width`.
     pub spatial: usize,

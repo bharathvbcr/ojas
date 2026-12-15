@@ -20,6 +20,7 @@
 //! lightweight callers do not pull in GPU dependencies by default.
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 /// Safetensors archive reader (`ojas_io::SafeTensors`).
 pub type SafeTensors<'a> = ojas_io::SafeTensors<'a>;

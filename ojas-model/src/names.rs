@@ -20,17 +20,23 @@ pub const INIT_STD: f32 = 0.02;
 pub enum Init {
     /// `N(0, std^2)`.
     Normal {
+        /// Std (`std`).
         std: f32,
     },
+    /// `Zeros` variant (zeros).
     Zeros,
+    /// `Ones` variant (ones).
     Ones,
 }
 
 /// One row of the §2 table.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParamInfo {
+    /// Name (`name`).
     pub name: String,
+    /// Shape (`shape`).
     pub shape: Vec<usize>,
+    /// Init (`init`).
     pub init: Init,
     /// `ojas_cpu::optim_group(ndim, embedding)`: the one owner of that policy.
     pub group: OptimGroup,
@@ -50,19 +56,33 @@ impl ParamInfo {
 /// One block's parameters, in the canonical order of the fields.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BlockParams<V> {
+    /// Norm1 (`norm1`).
     pub norm1: V,
+    /// Q proj (`q_proj`).
     pub q_proj: V,
+    /// K proj (`k_proj`).
     pub k_proj: V,
+    /// V proj (`v_proj`).
     pub v_proj: V,
+    /// O proj (`o_proj`).
     pub o_proj: V,
+    /// Q norm (`q_norm`).
     pub q_norm: V,
+    /// K norm (`k_norm`).
     pub k_norm: V,
+    /// Gate w (`gate_w`).
     pub gate_w: V,
+    /// Gate b (`gate_b`).
     pub gate_b: V,
+    /// Vr lambda (`vr_lambda`).
     pub vr_lambda: V,
+    /// Norm2 (`norm2`).
     pub norm2: V,
+    /// Ffn gate (`ffn_gate`).
     pub ffn_gate: V,
+    /// Ffn up (`ffn_up`).
     pub ffn_up: V,
+    /// Ffn down (`ffn_down`).
     pub ffn_down: V,
 }
 
@@ -115,9 +135,13 @@ impl<V> BlockParams<V> {
 /// `lm_head` holds the separate `[vocab, n_embd]` output projection.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelParams<V> {
+    /// Tok emb (`tok_emb`).
     pub tok_emb: V,
+    /// Blocks (`blocks`).
     pub blocks: Vec<BlockParams<V>>,
+    /// Norm f (`norm_f`).
     pub norm_f: V,
+    /// Lm head (`lm_head`).
     pub lm_head: Option<V>,
 }
 

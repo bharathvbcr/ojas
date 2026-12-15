@@ -39,9 +39,17 @@ pub const QUICK_CAP_S: f64 = 1_800.0;
 pub const DEFAULT_CAP_S: f64 = QUICK_CAP_S;
 
 #[derive(Debug, Clone, PartialEq)]
+/// Enumeration `RunControlError`.
 pub enum RunControlError {
+    /// `Invalid` variant (invalid).
     Invalid(String),
-    ClockBackwards { now: f64, high_water: f64 },
+    /// Clock moved backwards relative to the high-water mark.
+    ClockBackwards {
+        /// Observed current timestamp in seconds.
+        now: f64,
+        /// Previous high-water timestamp in seconds.
+        high_water: f64,
+    },
 }
 
 impl fmt::Display for RunControlError {
@@ -67,6 +75,7 @@ pub struct WallClockCap {
 }
 
 impl WallClockCap {
+    /// Creates a new instance.
     pub fn new(cap_s: f64) -> Result<Self, RunControlError> {
         if !cap_s.is_finite() {
             return Err(RunControlError::Invalid(format!(
@@ -103,6 +112,7 @@ impl WallClockCap {
         }
     }
 
+    /// Executes or returns cap s.
     pub fn cap_s(&self) -> f64 {
         self.cap_s
     }
@@ -112,6 +122,7 @@ impl WallClockCap {
         Self { cap_s: MAX_CAP_S }
     }
 
+    /// Executes or returns expired.
     pub fn expired(&self, elapsed_s: f64) -> bool {
         elapsed_s >= self.cap_s
     }
@@ -119,6 +130,7 @@ impl WallClockCap {
 
 /// A monotonic source of seconds. Injected so a test drives the cap in microseconds.
 pub trait Clock {
+    /// Executes or returns now s.
     fn now_s(&self) -> f64;
 }
 
@@ -128,6 +140,7 @@ pub struct MonotonicClock {
 }
 
 impl MonotonicClock {
+    /// Creates a new instance.
     pub fn new() -> Self {
         Self {
             origin: Instant::now(),
@@ -156,6 +169,7 @@ pub struct RunClock<'c> {
 }
 
 impl<'c> RunClock<'c> {
+    /// Executes or returns start.
     pub fn start(clock: &'c dyn Clock, cap: WallClockCap) -> Result<Self, RunControlError> {
         let t0 = clock.now_s();
         if !t0.is_finite() {
@@ -171,6 +185,7 @@ impl<'c> RunClock<'c> {
         })
     }
 
+    /// Executes or returns elapsed s.
     pub fn elapsed_s(&mut self) -> Result<f64, RunControlError> {
         let now = self.clock.now_s();
         if !now.is_finite() {
@@ -193,6 +208,7 @@ impl<'c> RunClock<'c> {
         Ok(self.cap.expired(e))
     }
 
+    /// Executes or returns cap.
     pub fn cap(&self) -> WallClockCap {
         self.cap
     }
@@ -201,9 +217,13 @@ impl<'c> RunClock<'c> {
 /// One optimizer step's loss, tagged with the batch it came from (`LossPoint`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LossPoint {
+    /// Optimizer step (`optimizer_step`).
     pub optimizer_step: u64,
+    /// Epoch (`epoch`).
     pub epoch: u64,
+    /// Batch index (`batch_index`).
     pub batch_index: u64,
+    /// Loss (`loss`).
     pub loss: f64,
 }
 
@@ -243,10 +263,12 @@ pub struct LossLog {
 }
 
 impl LossLog {
+    /// Creates a new instance.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Executes or returns append.
     pub fn append(&mut self, point: LossPoint) -> Result<(), RunControlError> {
         point.validate()?;
         if self.points.len() as u64 >= super::schedule::MAX_LOSS_POINTS {
@@ -268,22 +290,27 @@ impl LossLog {
         Ok(())
     }
 
+    /// Executes or returns points.
     pub fn points(&self) -> &[LossPoint] {
         &self.points
     }
 
+    /// Executes or returns len.
     pub fn len(&self) -> usize {
         self.points.len()
     }
 
+    /// Executes or returns is empty.
     pub fn is_empty(&self) -> bool {
         self.points.is_empty()
     }
 
+    /// Executes or returns last.
     pub fn last(&self) -> Option<&LossPoint> {
         self.points.last()
     }
 
+    /// Executes or returns to json.
     pub fn to_json(&self) -> Result<Value, PyJsonError> {
         Ok(Value::Array(
             self.points
@@ -349,12 +376,36 @@ impl ConsumedPrefix {
 
     /// `ConsumedPrefix.fold(*parts)`: every part length-prefixed, the count first.
     pub fn fold(&mut self, parts: &[&[u8]]) {
-        let mut head = vec![0u8];
-        head.extend_from_slice(&(parts.len() as u32).to_be_bytes());
+        let mut head = [0u8; 5];
+        head[1..5].copy_from_slice(&(parts.len() as u32).to_be_bytes());
         self.hasher.update(&head);
         for p in parts {
             self.hasher.update(&(p.len() as u64).to_be_bytes());
             self.hasher.update(p);
+        }
+        self.n += 1;
+    }
+
+    /// Fold an 8-byte big-endian `index` followed by little-endian `u32` slices without
+    /// heap-allocating temporary byte vectors. Produces the exact same digest as calling
+    /// [`ConsumedPrefix::fold`] with `[&index.to_be_bytes(), &le_bytes(s0), ...]`.
+    pub fn fold_index_and_u32_slices(&mut self, index: u64, slices: &[&[u32]]) {
+        let n_parts = 1 + slices.len();
+        let mut head = [0u8; 5];
+        head[1..5].copy_from_slice(&(n_parts as u32).to_be_bytes());
+        self.hasher.update(&head);
+        self.hasher.update(&8u64.to_be_bytes());
+        self.hasher.update(&index.to_be_bytes());
+        let mut buf = [0u8; 256];
+        for slice in slices {
+            let byte_len = (slice.len() as u64) * 4;
+            self.hasher.update(&byte_len.to_be_bytes());
+            for chunk in slice.chunks(64) {
+                for (dst, &val) in buf.as_chunks_mut::<4>().0.iter_mut().zip(chunk) {
+                    *dst = val.to_le_bytes();
+                }
+                self.hasher.update(&buf[..chunk.len() * 4]);
+            }
         }
         self.n += 1;
     }
@@ -368,6 +419,43 @@ impl ConsumedPrefix {
     pub fn hexdigest(&self) -> String {
         hex(&self.hasher.clone().finalize())
     }
+}
+
+/// Domain tag for constant-time cursor-based consumed digests.
+const CURSOR_DIGEST_DOMAIN: &[u8] = b"qd-cursor-digest-v1";
+
+/// Constant-time digest of a training cursor, bound to any prior-epoch link,
+/// optional token-shard digest, seed, epoch, and batches consumed in this epoch.
+pub fn cursor_digest(
+    prior: Option<(&str, u64)>,
+    shard_digest: Option<&str>,
+    seed: u64,
+    epoch: u64,
+    consumed_in_epoch: u64,
+) -> String {
+    let mut h = Sha256::new();
+    h.update(CURSOR_DIGEST_DOMAIN);
+    match prior {
+        Some((digest, n)) => {
+            h.update(&[1u8]);
+            h.update(&(digest.len() as u64).to_be_bytes());
+            h.update(digest.as_bytes());
+            h.update(&n.to_be_bytes());
+        }
+        None => h.update(&[0u8]),
+    }
+    match shard_digest {
+        Some(digest) => {
+            h.update(&[1u8]);
+            h.update(&(digest.len() as u64).to_be_bytes());
+            h.update(digest.as_bytes());
+        }
+        None => h.update(&[0u8]),
+    }
+    h.update(&seed.to_be_bytes());
+    h.update(&epoch.to_be_bytes());
+    h.update(&consumed_in_epoch.to_be_bytes());
+    hex(&h.finalize())
 }
 
 /// `run_control._TENSOR_REF_DOMAIN`.

@@ -68,7 +68,7 @@
 
 #![deny(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
-#![warn(missing_docs)]
+#![deny(missing_docs)]
 
 #[cfg(all(feature = "accelerate", not(target_os = "macos")))]
 compile_error!(
@@ -178,7 +178,7 @@ pub enum SimdError {
         len: usize,
     },
     /// [`ReservedF32::into_vec`] (and `NegAbsExp::into_vec` on macOS): not
-    /// every chunk has been stored. [`with_nanolab_token_bands`] on aarch64:
+    /// every chunk has been stored. `with_nanolab_token_bands` on aarch64:
     /// `body` published a batch but the worker band had not stored its
     /// tokens (`done` of 2 bands, `expected` 2); nothing was committed.
     Incomplete {
@@ -190,7 +190,7 @@ pub enum SimdError {
     /// [`store_neg_abs_signs`]: a lane was NaN or an infinity.
     /// `signs` was not published. Lanes before that chunk may hold `-|x|`.
     NonFinite,
-    /// [`gather_embedding_rows`]: the row width is not a positive multiple
+    /// `gather_embedding_rows`: the row width is not a positive multiple
     /// of the kernel's 64-float block.
     RowWidth {
         /// The row width that was asked for.

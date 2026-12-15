@@ -18,8 +18,11 @@ use super::trainer::{
 /// One sequence: `tokens` are fed, position `i` of the first `targets.len()` predicts `targets[i]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowBatch {
+    /// Index (`index`).
     pub index: u64,
+    /// Tokens (`tokens`).
     pub tokens: Vec<u32>,
+    /// Targets (`targets`).
     pub targets: Vec<u32>,
 }
 
@@ -58,41 +61,74 @@ impl WindowBatch {
     }
 }
 
-fn le_bytes(v: &[u32]) -> Vec<u8> {
-    v.iter().flat_map(|t| t.to_le_bytes()).collect()
-}
-
 impl ConsumedBatch for WindowBatch {
     fn index(&self) -> u64 {
         self.index
     }
 
     fn fold_into(&self, prefix: &mut ConsumedPrefix) -> Result<(), TrainError> {
-        prefix.fold(&[
-            &self.index.to_be_bytes(),
-            &le_bytes(&self.tokens),
-            &le_bytes(&self.targets),
-        ]);
+        prefix.fold_index_and_u32_slices(self.index, &[&self.tokens, &self.targets]);
         Ok(())
     }
 }
 
 /// Next-token cross entropy over a [`WindowBatch`], for a loop whose accumulation group holds
 /// `accum` micro-batches (1 for no accumulation).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NextToken {
     accum: u32,
     rows: usize,
+    shard_digest: Option<String>,
 }
 
 impl NextToken {
+    /// Creates a new instance.
     pub fn new(accum: u32) -> Result<Self, TrainError> {
         if accum == 0 {
             return Err(TrainError::Refused(
                 "an accumulation group holds at least one micro-batch".into(),
             ));
         }
-        Ok(Self { accum, rows: 0 })
+        Ok(Self {
+            accum,
+            rows: 0,
+            shard_digest: None,
+        })
+    }
+
+    /// Bind the backing token shard's content digest (e.g. SHA-256 hex) into
+    /// checkpoints and constant-time resume verification.
+    pub fn with_shard_digest(mut self, digest: impl Into<String>) -> Self {
+        self.shard_digest = Some(digest.into());
+        self
+    }
+
+    fn plan_parts(
+        &mut self,
+        index: u64,
+        tokens: Vec<u32>,
+        targets: Vec<u32>,
+    ) -> Result<MicroBatchPlan, TrainError> {
+        let rows = targets.len();
+        if rows == 0 || rows > tokens.len() {
+            return Err(TrainError::Refused(format!(
+                "batch {index}: {rows} targets for {} fed ids",
+                tokens.len()
+            )));
+        }
+        let rows_u32 = u32::try_from(rows)
+            .map_err(|_| TrainError::Refused(format!("batch {index}: {rows} rows")))?;
+        self.rows = rows;
+        Ok(MicroBatchPlan {
+            sequences: vec![SequenceWork {
+                tokens,
+                positions: (0..rows_u32).collect(),
+                targets,
+                hidden_at: Vec::new(),
+            }],
+            row_scale: 1.0 / (rows as f32 * self.accum as f32),
+            counts: BatchCounts::default(),
+        })
     }
 }
 
@@ -103,28 +139,16 @@ impl Objective for NextToken {
         "ft"
     }
 
+    fn shard_digest(&self) -> Option<&str> {
+        self.shard_digest.as_deref()
+    }
+
     fn plan(&mut self, batch: &WindowBatch) -> Result<MicroBatchPlan, TrainError> {
-        let rows = batch.targets.len();
-        if rows == 0 || rows > batch.tokens.len() {
-            return Err(TrainError::Refused(format!(
-                "batch {}: {rows} targets for {} fed ids",
-                batch.index,
-                batch.tokens.len()
-            )));
-        }
-        let rows_u32 = u32::try_from(rows)
-            .map_err(|_| TrainError::Refused(format!("batch {}: {rows} rows", batch.index)))?;
-        self.rows = rows;
-        Ok(MicroBatchPlan {
-            sequences: vec![SequenceWork {
-                tokens: batch.tokens.clone(),
-                positions: (0..rows_u32).collect(),
-                targets: batch.targets.clone(),
-                hidden_at: Vec::new(),
-            }],
-            row_scale: 1.0 / (rows as f32 * self.accum as f32),
-            counts: BatchCounts::default(),
-        })
+        self.plan_parts(batch.index, batch.tokens.clone(), batch.targets.clone())
+    }
+
+    fn plan_owned(&mut self, batch: WindowBatch) -> Result<MicroBatchPlan, TrainError> {
+        self.plan_parts(batch.index, batch.tokens, batch.targets)
     }
 
     fn hidden_grad(

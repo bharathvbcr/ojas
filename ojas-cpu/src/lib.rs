@@ -80,10 +80,12 @@
 //! ```
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 mod accum;
 mod attn;
 mod backend;
+mod bf16_ops;
 mod cnn_ops;
 mod encoder_ops;
 mod exp;
@@ -95,8 +97,11 @@ mod hybrid;
 mod kv;
 mod layout;
 mod linalg;
+mod linear_q;
 mod math_ops;
 mod norm;
+#[cfg(feature = "onednn")]
+mod onednn_bridge;
 mod optim;
 mod pointwise;
 mod pool;
@@ -108,6 +113,8 @@ mod vision_ops;
 
 pub use backend::CpuBackend;
 pub use gemm::FAST_WHOLE_CALL_MACS;
+#[cfg(feature = "onednn")]
+pub use onednn_bridge::OneDnnBridge;
 pub use quant_sparse::{
     causal_sdpa_backward_gauge_projected, check_i8_accumulator_bound,
     cross_entropy_mean_backward_exact_margin, QuantizedWeightI8, Sparse24Weight,

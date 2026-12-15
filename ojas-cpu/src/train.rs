@@ -39,6 +39,7 @@ pub struct GradAccumulator {
 }
 
 impl GradAccumulator {
+    /// Creates a new instance.
     pub fn new(width: usize) -> Result<Self, OjasError> {
         if width == 0 {
             return Err(OjasError::Shape {
@@ -52,6 +53,7 @@ impl GradAccumulator {
         })
     }
 
+    /// Executes or returns count.
     pub fn count(&self) -> u64 {
         self.count
     }
@@ -170,20 +172,28 @@ pub fn clip_grads(grads: &mut [Vec<f32>], max_norm: f32) -> Result<f32, OjasErro
 /// One parameter plus the moments the hybrid step reads and writes.
 #[derive(Clone, Debug)]
 pub struct HybridParam {
+    /// Group (`group`).
     pub group: OptimGroup,
+    /// Initial lr (`initial_lr`).
     pub initial_lr: f64,
     /// Matrix rows. Unused for AdamW groups.
     pub rows: usize,
     /// Matrix columns. Unused for AdamW groups.
     pub cols: usize,
+    /// Shape (`shape`).
     pub shape: Vec<usize>,
+    /// Param (`param`).
     pub param: Vec<f32>,
+    /// Grad (`grad`).
     pub grad: Vec<f32>,
+    /// Moment1 (`moment1`).
     pub moment1: Vec<f32>,
+    /// Moment2 (`moment2`).
     pub moment2: Vec<f32>,
 }
 
 impl HybridParam {
+    /// Creates a new instance.
     pub fn new(
         group: OptimGroup,
         initial_lr: f64,
@@ -232,12 +242,16 @@ impl HybridParam {
 pub struct HybridOptimizer {
     /// Completed steps. The next call passes this value to AdamW as `step_before`.
     pub step_index: u64,
+    /// Momentum (`momentum`).
     pub momentum: f64,
+    /// Nesterov (`nesterov`).
     pub nesterov: bool,
+    /// Params (`params`).
     pub params: Vec<HybridParam>,
 }
 
 impl HybridOptimizer {
+    /// Creates a new instance.
     pub fn new(params: Vec<HybridParam>) -> Result<Self, OjasError> {
         if params.is_empty() {
             return Err(OjasError::Shape {

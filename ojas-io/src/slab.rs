@@ -67,9 +67,11 @@ pub trait TensorSink {
 /// One tensor's place in a slab.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlabEntry {
+    /// Name (`name`).
     pub name: String,
     /// Byte offset of the tensor from the start of the slab slice.
     pub offset: usize,
+    /// Len (`len`).
     pub len: usize,
 }
 
@@ -85,6 +87,7 @@ pub struct SlabSink<'a> {
 }
 
 impl<'a> SlabSink<'a> {
+    /// Creates a new instance.
     pub fn new(slab: &'a mut [u8]) -> Self {
         Self {
             slab,
@@ -103,6 +106,7 @@ impl<'a> SlabSink<'a> {
         &self.entries
     }
 
+    /// Executes or returns into entries.
     pub fn into_entries(self) -> Vec<SlabEntry> {
         self.entries
     }
@@ -184,6 +188,7 @@ pub struct OwnedSlab {
 }
 
 impl OwnedSlab {
+    /// Creates a new instance.
     pub fn new(budget: &Budget, len: usize, align: usize) -> Result<Self, IoError> {
         check_align(align)?;
         let total = len
@@ -205,15 +210,18 @@ impl OwnedSlab {
         &self.buf.as_slice()[self.lead..self.lead + self.len]
     }
 
+    /// Executes or returns as mut slice.
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         let (lead, len) = (self.lead, self.len);
         &mut self.buf.as_mut_slice()[lead..lead + len]
     }
 
+    /// Executes or returns len.
     pub fn len(&self) -> usize {
         self.len
     }
 
+    /// Executes or returns is empty.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }

@@ -64,15 +64,20 @@ pub fn optim_group(ndim: usize, embedding: bool) -> OptimGroup {
 /// The layer-wise learning-rate split (`--lower-layers-n`, `--lower-layers-lr-scale`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LowerLayers {
+    /// N (`n`).
     pub n: usize,
+    /// Lr scale (`lr_scale`).
     pub lr_scale: f64,
 }
 
 /// The optimizer half of a training recipe.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OptimizerRecipe {
+    /// Lr (`lr`).
     pub lr: f64,
+    /// Beta2 (`beta2`).
     pub beta2: f64,
+    /// Lower layers (`lower_layers`).
     pub lower_layers: Option<LowerLayers>,
     /// Optional Muon matrix peak learning rate for Muon+AdamW hybrid training.
     /// `None` selects pure AdamW at `lr`; `Some(matrix_lr)` selects hybrid Muon+AdamW
@@ -102,6 +107,7 @@ impl OptimizerRecipe {
         }
     }
 
+    /// Executes or returns validate.
     pub fn validate(&self) -> Result<(), StepError> {
         if let Some(mlr) = self.matrix_lr {
             if !(mlr.is_finite() && mlr >= 0.0) {
@@ -232,11 +238,17 @@ pub fn weight_decays(entries: &[ParamSpec]) -> Vec<f64> {
 /// One parameter's AdamW settings, as torch's param group holds them for it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EntryHyper {
+    /// Name (`name`).
     pub name: String,
+    /// Lr scale (`lr_scale`).
     pub lr_scale: f64,
+    /// Weight decay (`weight_decay`).
     pub weight_decay: f64,
+    /// Eps (`eps`).
     pub eps: f64,
+    /// Beta1 (`beta1`).
     pub beta1: f64,
+    /// Beta2 (`beta2`).
     pub beta2: f64,
 }
 
@@ -322,9 +334,13 @@ const LORA_B_LEAF: &str = ".lora_B.weight";
 /// `"span_head"`, with the names of the parameters in it in the order they were given.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoraGroup {
+    /// Name (`name`).
     pub name: &'static str,
+    /// Lr scale (`lr_scale`).
     pub lr_scale: f64,
+    /// Weight decay (`weight_decay`).
     pub weight_decay: f64,
+    /// Params (`params`).
     pub params: Vec<String>,
 }
 

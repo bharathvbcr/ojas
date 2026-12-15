@@ -13,6 +13,7 @@ impl DataError {
         }
     }
 
+    /// Executes or returns detail.
     pub fn detail(&self) -> &str {
         &self.detail
     }

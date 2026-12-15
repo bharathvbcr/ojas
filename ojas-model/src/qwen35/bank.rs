@@ -77,7 +77,9 @@ pub use ojas_train::step::BankMode;
 /// One entry the bank holds a gradient for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BankEntry {
+    /// Name (`name`).
     pub name: String,
+    /// Shape (`shape`).
     pub shape: Vec<usize>,
 }
 
@@ -85,35 +87,75 @@ pub struct BankEntry {
 #[derive(Debug)]
 pub enum BankError {
     /// No entry has this index.
-    NoSuchEntry { entry: usize, len: usize },
+    NoSuchEntry {
+        /// Entry (`entry`).
+        entry: usize,
+        /// Len (`len`).
+        len: usize,
+    },
     /// The entry's shape has an element count that overflows `usize`.
-    ShapeOverflow { name: String, shape: Vec<usize> },
+    ShapeOverflow {
+        /// Name (`name`).
+        name: String,
+        /// Shape (`shape`).
+        shape: Vec<usize>,
+    },
     /// The gradient's shape is not the entry's.
     Shape {
+        /// Entry (`entry`).
         entry: usize,
+        /// Name (`name`).
         name: String,
+        /// Expected (`expected`).
         expected: Vec<usize>,
+        /// Got (`got`).
         got: Vec<usize>,
     },
     /// The gradient is not `F32`.
     Dtype {
+        /// Entry (`entry`).
         entry: usize,
+        /// Name (`name`).
         name: String,
+        /// Got (`got`).
         got: DType,
     },
     /// `Add` into a slot that holds no gradient.
-    AddWithoutBase { entry: usize, name: String },
+    AddWithoutBase {
+        /// Entry (`entry`).
+        entry: usize,
+        /// Name (`name`).
+        name: String,
+    },
     /// A gradient was asked of a slot that holds none.
-    Unfilled { entry: usize, name: String },
+    Unfilled {
+        /// Entry (`entry`).
+        entry: usize,
+        /// Name (`name`).
+        name: String,
+    },
     /// A backend-free reader met a zero marker ([`AdapterBank::accumulate_zero`]);
     /// [`AdapterBank::grad_on`] materialises it.
-    ZeroMarker { entry: usize, name: String },
+    ZeroMarker {
+        /// Entry (`entry`).
+        entry: usize,
+        /// Name (`name`).
+        name: String,
+    },
     /// A gradient value is NaN or infinite ([`AdapterBank::sq_norm`]).
-    NonFinite { entry: usize, name: String },
+    NonFinite {
+        /// Entry (`entry`).
+        entry: usize,
+        /// Name (`name`).
+        name: String,
+    },
     /// The backend or tensor layer refused.
     Core {
+        /// Entry (`entry`).
         entry: usize,
+        /// Name (`name`).
         name: String,
+        /// Source (`source`).
         source: OjasError,
     },
 }
@@ -261,14 +303,17 @@ impl AdapterBank {
         })
     }
 
+    /// Executes or returns entries.
     pub fn entries(&self) -> &[BankEntry] {
         &self.entries
     }
 
+    /// Executes or returns len.
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
+    /// Executes or returns is empty.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }

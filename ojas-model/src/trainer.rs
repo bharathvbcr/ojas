@@ -36,7 +36,10 @@ use ojas_core::{
     next_step, AdamWConfig, AutocastGuard, AutocastMode, Backend, BackendId, CeChunk, DType,
     DataCursor, MuonNs5Config, Ns5Precision, OjasError, OptimizerKind, Tensor,
 };
-use ojas_data::{Batch, BatchSampler, DataError, SamplerConfig, TokenBin};
+use ojas_data::{
+    Batch, BatchSampler, DataError, PrefetchSampler, SamplerConfig, TokenBin,
+    DEFAULT_PREFETCH_STEPS,
+};
 use ojas_io::{encode_f32_as, quote, write_safetensors, SafeTensors, StDtype, TensorOut};
 use ojas_train::recipe::{
     OptimGroup, OptimizerRecipe, ADAM_HYBRID_WEIGHT_DECAY, MUON_MOMENTUM, MUON_WEIGHT_DECAY,
@@ -45,6 +48,7 @@ use ojas_train::schedule::{scaled_lr, Decay, LrSchedule};
 use ojas_train::trainer::{
     NonFinitePolicy, TrainConfig, TrainState, Trainer, MAX_CONSECUTIVE_SKIPS,
 };
+use std::sync::Arc;
 
 use crate::block::{bind, forward_loss, hidden, ActivationCheckpoint, Rope};
 use crate::checkpoint::{SaveError, SavePoll};
@@ -190,6 +194,7 @@ impl GptProviderConfig {
         let autocast = match self.autocast {
             AutocastMode::Off => "",
             AutocastMode::Bf16 => "\"autocast\":\"bf16\",",
+            AutocastMode::F16 => "\"autocast\":\"f16\",",
         };
         let muon_ns5 = match self.muon_ns5 {
             Ns5Precision::F32 => "",
@@ -276,8 +281,19 @@ pub(crate) enum Moments {
 /// Borrowed view of a parameter's optimizer state.
 #[derive(Clone, Copy, Debug)]
 pub enum MomentsRef<'a> {
-    Muon { momentum: &'a Tensor },
-    AdamW { m: &'a Tensor, v: &'a Tensor },
+    /// Muon optimizer momentum buffer.
+    Muon {
+        /// Momentum tensor.
+        momentum: &'a Tensor,
+    },
+    /// AdamW first and second moment buffers.
+    AdamW {
+        /// First-moment (`exp_avg`) tensor.
+        m: &'a Tensor,
+        /// Second-moment (`exp_avg_sq`) tensor.
+        v: &'a Tensor,
+    },
+    /// Frozen parameter with no optimizer state.
     Frozen,
 }
 
@@ -310,8 +326,7 @@ pub struct GptStepProvider<B: Backend> {
     pub(crate) param_specs: Vec<ParamSpec>,
     pub(crate) rope: Rope,
     pub(crate) step: u64,
-    pub(crate) bin: Option<TokenBin>,
-    pub(crate) sampler: Option<SamplerConfig>,
+    pub(crate) prefetcher: Option<PrefetchSampler>,
     pub(crate) cursor: DataCursor,
     /// Gradient bank for [`StepProvider::accumulate`] / [`StepProvider::adamw_step`],
     /// one slot per trainable parameter in [`param_table`] order.
@@ -508,7 +523,6 @@ impl<B: Backend> GptStepProvider<B> {
             spec,
             provider_cfg,
             None,
-            None,
             slots,
             0,
             DataCursor::default(),
@@ -537,8 +551,7 @@ impl<B: Backend> GptStepProvider<B> {
             backend,
             spec,
             provider_cfg,
-            Some(bin),
-            Some(sampler),
+            Some((bin, sampler, train_cfg.grad_accum as usize)),
             slots,
             0,
             cursor,
@@ -583,8 +596,7 @@ impl<B: Backend> GptStepProvider<B> {
         backend: B,
         spec: ModelSpec,
         provider_cfg: GptProviderConfig,
-        bin: Option<TokenBin>,
-        sampler: Option<SamplerConfig>,
+        prefetch: Option<(TokenBin, SamplerConfig, usize)>,
         slots: Vec<Slot>,
         step: u64,
         cursor: DataCursor,
@@ -597,6 +609,19 @@ impl<B: Backend> GptStepProvider<B> {
             .iter()
             .filter(|s| !matches!(s.moments, Moments::Frozen))
             .count();
+        let prefetcher = match prefetch {
+            Some((bin, sampler, accum)) => Some(
+                PrefetchSampler::new(
+                    Arc::new(bin),
+                    sampler,
+                    cursor,
+                    accum,
+                    DEFAULT_PREFETCH_STEPS,
+                )
+                .map_err(data_error)?,
+            ),
+            None => None,
+        };
         Ok(Self {
             spec,
             provider_cfg,
@@ -605,8 +630,7 @@ impl<B: Backend> GptStepProvider<B> {
             param_specs,
             rope,
             step,
-            bin,
-            sampler,
+            prefetcher,
             cursor,
             grad_bank: vec![None; trainable_count],
             poisoned: AtomicBool::new(false),
@@ -619,14 +643,17 @@ impl<B: Backend> GptStepProvider<B> {
         })
     }
 
+    /// Executes or returns backend.
     pub fn backend(&self) -> &B {
         self.tape.backend()
     }
 
+    /// Executes or returns spec.
     pub fn spec(&self) -> &ModelSpec {
         &self.spec
     }
 
+    /// Returns the GPT provider configuration.
     pub fn provider_config(&self) -> &GptProviderConfig {
         &self.provider_cfg
     }
@@ -648,6 +675,7 @@ impl<B: Backend> GptStepProvider<B> {
         &self.run
     }
 
+    /// Executes or returns state.
     pub fn state(&self) -> TrainState {
         if self.poisoned.load(Ordering::Acquire) {
             TrainState::Poisoned
@@ -726,26 +754,21 @@ impl<B: Backend> GptStepProvider<B> {
     /// One step on the next K sampled micro-batches from the attached [`TokenBin`].
     pub fn step_sampled(&mut self, cfg: &TrainConfig) -> Result<StepReport, OjasError> {
         self.ready_settled()?;
-        let (bin, sampler_cfg) = match (&self.bin, &self.sampler) {
-            (Some(bin), Some(sampler)) => (bin, sampler.clone()),
-            _ => {
-                return Err(OjasError::OutOfRange {
-                    op: "Trainer::step",
-                    detail:
-                        "no TokenBin attached to GptStepProvider; use GptStepProvider::with_bin"
-                            .to_string(),
-                });
-            }
+        let Some(prefetcher) = self.prefetcher.as_mut() else {
+            return Err(OjasError::OutOfRange {
+                op: "Trainer::step",
+                detail: "no TokenBin attached to GptStepProvider; use GptStepProvider::with_bin"
+                    .to_string(),
+            });
         };
         let before = self.step;
-        let mut sampler =
-            BatchSampler::resume(bin, sampler_cfg, self.cursor).map_err(data_error)?;
-        let accum = cfg.grad_accum as usize;
-        let mut batches = Vec::with_capacity(accum);
-        for _ in 0..accum {
-            batches.push(sampler.next_batch().map_err(data_error)?);
-        }
-        let after = sampler.cursor();
+        let (batches, after) = match prefetcher.next_step() {
+            Ok(step) => step,
+            Err(err) => {
+                let _ = prefetcher.reset(self.cursor);
+                return Err(data_error(err));
+            }
+        };
         match self.run(&batches, cfg) {
             Ok(report) => {
                 self.cursor = after;
@@ -760,9 +783,17 @@ impl<B: Backend> GptStepProvider<B> {
                     && cfg.on_nonfinite == NonFinitePolicy::SkipBatch
                     && matches!(err, OjasError::NonFinite { .. });
                 if !skippable {
+                    if let Some(p) = self.prefetcher.as_mut() {
+                        let _ = p.reset(self.cursor);
+                    }
                     return Err(err);
                 }
                 if self.consecutive_skips >= MAX_CONSECUTIVE_SKIPS {
+                    // Skipping forever would hide a run that no longer
+                    // trains: stop, keep the cursor, and say why.
+                    if let Some(p) = self.prefetcher.as_mut() {
+                        let _ = p.reset(self.cursor);
+                    }
                     return Err(OjasError::OutOfRange {
                         op: "Trainer::step",
                         detail: format!(
@@ -946,7 +977,7 @@ impl<B: Backend> GptStepProvider<B> {
     fn enter_autocast(backend: &B, mode: AutocastMode) -> Result<Option<AutocastGuard>, OjasError> {
         match mode {
             AutocastMode::Off => Ok(None),
-            AutocastMode::Bf16 => Ok(Some(backend.autocast_region(mode)?)),
+            AutocastMode::Bf16 | AutocastMode::F16 => Ok(Some(backend.autocast_region(mode)?)),
         }
     }
 

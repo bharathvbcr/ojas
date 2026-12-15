@@ -139,11 +139,13 @@ fn gdn_init_state(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups)
 }
 
 // The forward over tokens [t0, t1) of one 64-token chunk. Words: 0 lanes
-// (B * H * Dv), 1 dk, 2 dv, 3 heads, 4 T, 5 t0, 6 t1, 7 chunks, 8 scale bits.
-// x0 = tok. y0 = the state, updated in place (initialised from s0 or zeros),
-// y1 = out [B, T, H, Dv], y2 = checkpoints [B, H, chunks, Dk, Dv]. Lane i is
-// (bh = i / Dv, column j = i % Dv). Every state value produced is reported, so
-// the final state and the checkpoints (earlier states) are checked.
+// (B * H * Dv), 1 dk, 2 dv, 3 heads, 4 T, 5 t0, 6 t1, 7 chunks, 8 scale bits,
+// 9 predicated (0 = unconditional, 1 = run only when x1[bh * 256] < 0).
+// x0 = tok, x1 = gc_bt (dummy when word 9 == 0). y0 = the state, updated in
+// place (initialised from s0 or zeros), y1 = out [B, T, H, Dv],
+// y2 = checkpoints [B, H, chunks, Dk, Dv]. Lane i is (bh = i / Dv, column j = i % Dv).
+// Every state value produced is reported, so the final state and the
+// checkpoints (earlier states) are checked.
 @compute @workgroup_size(256, 1, 1)
 fn gdn_fwd_step(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let i = lane_index(wg, nwg, lid);
@@ -153,6 +155,7 @@ fn gdn_fwd_step(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) n
     let heads = pw(3u);
     let time = pw(4u);
     let bh = i / dv;
+    if (pw(9u) != 0u && x1[bh * 256u] >= 0.0) { return; }
     let j = i % dv;
     let b = bh / heads;
     let h = bh % heads;
@@ -191,8 +194,9 @@ fn gdn_fwd_step(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) n
 
 // The state entering each token of chunk c, from its checkpoint, for the
 // backward. Words: 0 lanes, 1 dk, 2 dv, 3 heads, 4 T, 5 t0, 6 t1, 7 chunks,
-// 8 chunk index, 9 ws tokens (min(T, 64)). x0 = tok, x1 = checkpoints.
-// y0 = ws [B*H, ws tokens, Dk, Dv].
+// 8 chunk index, 9 ws tokens (min(T, 64)), 10 predicated, 11 bh_off.
+// x0 = tok, x1 = checkpoints, x2 = gc_bt (dummy when word 10 == 0).
+// y0 = ws [ws_heads, ws tokens, Dk, Dv].
 @compute @workgroup_size(256, 1, 1)
 fn gdn_bwd_states(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let i = lane_index(wg, nwg, lid);
@@ -201,7 +205,9 @@ fn gdn_bwd_states(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups)
     let dv = pw(2u);
     let heads = pw(3u);
     let time = pw(4u);
-    let bh = i / dv;
+    let local_bh = i / dv;
+    let bh = pw(11u) + local_bh;
+    if (pw(10u) != 0u && x2[bh * 256u] >= 0.0) { return; }
     let j = i % dv;
     let b = bh / heads;
     let h = bh % heads;
@@ -209,15 +215,15 @@ fn gdn_bwd_states(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups)
     for (var ik = 0u; ik < dk; ik = ik + 1u) {
         let c = x1[((bh * pw(7u) + pw(8u)) * dk + ik) * dv + j];
         report(c);
-        y0[(bh * pw(9u) * dk + ik) * dv + j] = c;
+        y0[(local_bh * pw(9u) * dk + ik) * dv + j] = c;
     }
     let len = pw(6u) - pw(5u);
     for (var tt = 0u; tt + 1u < len; tt = tt + 1u) {
         let row = (b * time + pw(5u) + tt) * heads + h;
         let tb = row * ts;
         let a = exp(x0[tb + 2u * dk + dv]);
-        let cur = (bh * pw(9u) + tt) * dk;
-        let nxt = (bh * pw(9u) + tt + 1u) * dk;
+        let cur = (local_bh * pw(9u) + tt) * dk;
+        let nxt = (local_bh * pw(9u) + tt + 1u) * dk;
         var acc = 0.0;
         for (var ik = 0u; ik < dk; ik = ik + 1u) {
             acc = acc + (y0[(cur + ik) * dv + j] * a) * x0[tb + dk + ik];
@@ -237,14 +243,15 @@ var<workgroup> wd: array<f32, 256>;
 var<workgroup> wdd: array<f32, 256>;
 var<workgroup> wdq: array<f32, 256>;
 var<workgroup> wdk: array<f32, 256>;
+var<workgroup> wskip: u32;
 
 // The reverse recurrence over tokens [t0, t1) of one chunk, last token first.
-// Words: 0 B*H (workgroups), 1 dk, 2 dv, 3 heads, 4 T, 5 t0, 6 t1,
-// 7 scale bits, 8 ws tokens (min(T, 64)). x0 = tok, x1 = grad_output,
-// x2 = ws (the states entering the
-// chunk's tokens). y0 = ds [B*H, Dk, Dv], the running state gradient, carried
-// across chunk dispatches (it is the ds0 output when the forward had an
-// initial state); y1 = dtok (dq^ * scale, dk^, dv, dg, dbeta per row).
+// Words: 0 batch_bh (workgroups), 1 dk, 2 dv, 3 heads, 4 T, 5 t0, 6 t1,
+// 7 scale bits, 8 ws tokens (min(T, 64)), 9 predicated, 10 bh_off.
+// x0 = tok, x1 = grad_output, x2 = ws (the states entering the chunk's tokens),
+// x3 = gc_bt (dummy when word 9 == 0). y0 = ds [B*H, Dk, Dv], the running state
+// gradient, carried across chunk dispatches (it is the ds0 output when the
+// forward had an initial state); y1 = dtok (dq^ * scale, dk^, dv, dg, dbeta per row).
 // One workgroup per (b, h), 256 lanes striding the columns j and the rows i.
 // Each token runs five phases separated by barriers, because dq_i and dk_i
 // reduce over j while u, delta and ddelta are per column: columns (u, delta),
@@ -255,9 +262,16 @@ var<workgroup> wdk: array<f32, 256>;
 // dbeta and dg are tree sums. The CPU's expression order is kept per term.
 @compute @workgroup_size(256, 1, 1)
 fn gdn_bwd_chunk(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let bh = flat_group(wg, nwg);
-    if (bh >= pw(0u)) { return; }
+    let local_bh = flat_group(wg, nwg);
+    if (local_bh >= pw(0u)) { return; }
+    let bh = pw(10u) + local_bh;
     let lane = lid.x;
+    if (pw(9u) != 0u) {
+        if (lane == 0u) {
+            wskip = select(0u, 1u, x3[bh * 256u] >= 0.0);
+        }
+        if (workgroupUniformLoad(&wskip) != 0u) { return; }
+    }
     let dk = pw(1u);
     let dv = pw(2u);
     let heads = pw(3u);
@@ -272,7 +286,7 @@ fn gdn_bwd_chunk(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) 
         let ti = t1 - 1u - stp;
         let row = (b * time + ti) * heads + h;
         let tb = row * ts;
-        let w0 = (bh * pw(8u) + (ti - t0)) * dk * dv;
+        let w0 = (local_bh * pw(8u) + (ti - t0)) * dk * dv;
         let a = exp(x0[tb + 2u * dk + dv]);
         let beta = x0[tb + 2u * dk + dv + 1u];
         let ob = row * dv;
@@ -440,36 +454,56 @@ fn gdn_wy_prep(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw
     let gb_off = bh * 256u;
     let mat_off = bh * 4096u;
 
-    // Prefix sum g and load beta in lane 0 (len <= 64).
+    // Compute per-token decays d[i] = exp(gv), forward products es[i], backward
+    // products ws[i], and beta[i] in lane 0 (len <= 64). If any gv > 0.0, flag
+    // this head with -1.0 in gc_bt[bh * 256] and wm[bh * 4096] so WY stages skip
+    // it and the predicated sequential fallback processes it.
     if (lane == 0u) {
-        var acc = 0.0;
-        for (var i = 0u; i < CK; i = i + 1u) {
-            if (i < len) {
-                let tb = wy_row_base(bh, heads, time, t0, i, ts);
-                let gv = x0[tb + 2u * dk + dv];
-                let bv = x0[tb + 2u * dk + dv + 1u];
-                acc = acc + gv;
-                wu[i] = acc;
-                wu[64u + i] = exp(acc);
-                wu[192u + i] = bv;
-            } else {
-                wu[i] = acc;
-                wu[64u + i] = 0.0;
-                wu[192u + i] = 0.0;
+        var has_pos = false;
+        for (var i = 0u; i < len; i = i + 1u) {
+            let tb = wy_row_base(bh, heads, time, t0, i, ts);
+            if (x0[tb + 2u * dk + dv] > 0.0) {
+                has_pos = true;
             }
         }
-        let glast = wu[len - 1u];
-        for (var i = 0u; i < CK; i = i + 1u) {
-            if (i + 1u < len) {
-                wu[128u + i] = exp(glast - wu[i]);
-            } else if (i + 1u == len) {
-                wu[128u + i] = 1.0;
-            } else {
+        wskip = select(0u, 1u, has_pos);
+        if (!has_pos) {
+            var es_acc = 1.0;
+            for (var i = 0u; i < CK; i = i + 1u) {
+                if (i < len) {
+                    let tb = wy_row_base(bh, heads, time, t0, i, ts);
+                    let gv = x0[tb + 2u * dk + dv];
+                    let bv = x0[tb + 2u * dk + dv + 1u];
+                    let d_i = exp(gv);
+                    es_acc = es_acc * d_i;
+                    wu[i] = d_i;
+                    wu[64u + i] = es_acc;
+                    wu[192u + i] = bv;
+                } else {
+                    wu[i] = 0.0;
+                    wu[64u + i] = 0.0;
+                    wu[192u + i] = 0.0;
+                }
+            }
+            for (var i = 0u; i < CK; i = i + 1u) {
                 wu[128u + i] = 0.0;
+            }
+            wu[128u + len - 1u] = 1.0;
+            var ws_acc = 1.0;
+            for (var s = 1u; s < len; s = s + 1u) {
+                let i = len - 1u - s;
+                ws_acc = ws_acc * wu[i + 1u];
+                wu[128u + i] = ws_acc;
             }
         }
     }
-    workgroupBarrier();
+    if (workgroupUniformLoad(&wskip) != 0u) {
+        if (lane == 0u) {
+            y0[gb_off] = -1.0;
+            y2[mat_off] = -1.0;
+        }
+        return;
+    }
     y0[gb_off + lane] = wu[lane];
 
     // 16x16 tiled Q K^T -> M in aq, and K K^T -> A^T in upper triangle of wm.
@@ -509,7 +543,9 @@ fn gdn_wy_prep(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw
             if (r < len && c <= r) {
                 var e = 1.0;
                 if (c < r) {
-                    e = exp(wu[r] - wu[c]);
+                    for (var k = c + 1u; k <= r; k = k + 1u) {
+                        e = e * wu[k];
+                    }
                 }
                 y1[mat_off + r * CK + c] = acc_qk * e;
                 if (c < r) {
@@ -562,6 +598,10 @@ fn gdn_wy_fwd_r(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) n
     let bh = flat_group(wg, nwg);
     if (bh >= pw(0u)) { return; }
     let lane = lid.x;
+    if (lane == 0u) {
+        wskip = select(0u, 1u, x1[bh * 256u] < 0.0);
+    }
+    if (workgroupUniformLoad(&wskip) != 0u) { return; }
     let dk = pw(1u);
     let dv = pw(2u);
     let heads = pw(3u);
@@ -626,10 +666,14 @@ fn gdn_wy_fwd_d(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) n
     let bh = flat_group(wg, nwg);
     if (bh >= pw(0u)) { return; }
     let lane = lid.x;
+    let mat_off = bh * 4096u;
+    if (lane == 0u) {
+        wskip = select(0u, 1u, x0[mat_off] < 0.0);
+    }
+    if (workgroupUniformLoad(&wskip) != 0u) { return; }
     let len = pw(1u);
     let dv = pw(2u);
     let ck_stride = pw(3u);
-    let mat_off = bh * 4096u;
     let buf_off = bh * ck_stride * dv;
     let ty = lane / 16u;
     let tx = lane % 16u;
@@ -672,6 +716,10 @@ fn gdn_wy_fwd_o(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) n
     let bh = flat_group(wg, nwg);
     if (bh >= pw(0u)) { return; }
     let lane = lid.x;
+    if (lane == 0u) {
+        wskip = select(0u, 1u, x1[bh * 256u] < 0.0);
+    }
+    if (workgroupUniformLoad(&wskip) != 0u) { return; }
     let dk = pw(1u);
     let dv = pw(2u);
     let heads = pw(3u);
@@ -750,6 +798,10 @@ fn gdn_wy_fwd_s(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) n
     let bh = flat_group(wg, nwg);
     if (bh >= pw(0u)) { return; }
     let lane = lid.x;
+    if (lane == 0u) {
+        wskip = select(0u, 1u, x1[bh * 256u] < 0.0);
+    }
+    if (workgroupUniformLoad(&wskip) != 0u) { return; }
     let dk = pw(1u);
     let dv = pw(2u);
     let heads = pw(3u);
@@ -807,6 +859,10 @@ fn gdn_wy_bwd_xyr(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups)
     let bh = flat_group(wg, nwg);
     if (bh >= pw(0u)) { return; }
     let lane = lid.x;
+    if (lane == 0u) {
+        wskip = select(0u, 1u, x1[bh * 256u] < 0.0);
+    }
+    if (workgroupUniformLoad(&wskip) != 0u) { return; }
     let dk = pw(1u);
     let dv = pw(2u);
     let heads = pw(3u);
@@ -878,6 +934,10 @@ fn gdn_wy_bwd_dd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) 
     let bh = flat_group(wg, nwg);
     if (bh >= pw(0u)) { return; }
     let lane = lid.x;
+    if (lane == 0u) {
+        wskip = select(0u, 1u, x1[bh * 256u] < 0.0);
+    }
+    if (workgroupUniformLoad(&wskip) != 0u) { return; }
     let dk = pw(1u);
     let dv = pw(2u);
     let heads = pw(3u);
@@ -964,10 +1024,14 @@ fn gdn_wy_bwd_dr(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) 
     let bh = flat_group(wg, nwg);
     if (bh >= pw(0u)) { return; }
     let lane = lid.x;
+    let mat_off = bh * 4096u;
+    if (lane == 0u) {
+        wskip = select(0u, 1u, x0[mat_off] < 0.0);
+    }
+    if (workgroupUniformLoad(&wskip) != 0u) { return; }
     let len = pw(1u);
     let dv = pw(2u);
     let ck_stride = pw(3u);
-    let mat_off = bh * 4096u;
     let buf_off = bh * ck_stride * dv;
     let ty = lane / 16u;
     let tx = lane % 16u;
@@ -1010,6 +1074,10 @@ fn gdn_wy_bwd_p_o(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups)
     let bh = flat_group(wg, nwg);
     if (bh >= pw(0u)) { return; }
     let lane = lid.x;
+    if (lane == 0u) {
+        wskip = select(0u, 1u, x2[bh * 256u] < 0.0);
+    }
+    if (workgroupUniformLoad(&wskip) != 0u) { return; }
     let dv = pw(1u);
     let heads = pw(2u);
     let time = pw(3u);
@@ -1051,7 +1119,9 @@ fn gdn_wy_bwd_p_o(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups)
             if (r < len && c <= r) {
                 var e = 1.0;
                 if (c < r) {
-                    e = exp(wu[r] - wu[c]);
+                    for (var k = c + 1u; k <= r; k = k + 1u) {
+                        e = e * wu[k];
+                    }
                 }
                 y0[mat_off + r * CK + c] = e * acc;
                 if (c < r) {
@@ -1078,6 +1148,10 @@ fn gdn_wy_bwd_p_r(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups)
     let bh = flat_group(wg, nwg);
     if (bh >= pw(0u)) { return; }
     let lane = lid.x;
+    if (lane == 0u) {
+        wskip = select(0u, 1u, x2[bh * 256u] < 0.0);
+    }
+    if (workgroupUniformLoad(&wskip) != 0u) { return; }
     let dv = pw(1u);
     let len = pw(2u);
     let ck_stride = pw(3u);
@@ -1117,7 +1191,10 @@ fn gdn_wy_bwd_p_r(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups)
                 workgroupBarrier();
             }
             if (r < len && c < r) {
-                let e = exp(wu[r] - wu[c]);
+                var e = 1.0;
+                for (var k = c + 1u; k <= r; k = k + 1u) {
+                    e = e * wu[k];
+                }
                 let dae = (-acc) * e;
                 let das_v = dae * wu[192u + r];
                 y0[mat_off + r * CK + c] = das_v;
@@ -1136,6 +1213,10 @@ fn gdn_wy_bwd_gterms_a(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgr
     let bh = flat_group(wg, nwg);
     if (bh >= pw(0u)) { return; }
     let lane = lid.x;
+    if (lane == 0u) {
+        wskip = select(0u, 1u, x1[bh * 256u] < 0.0);
+    }
+    if (workgroupUniformLoad(&wskip) != 0u) { return; }
     let dk = pw(1u);
     let dv = pw(2u);
     let heads = pw(3u);
@@ -1187,6 +1268,10 @@ fn gdn_wy_bwd_gterms_b(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgr
     let bh = flat_group(wg, nwg);
     if (bh >= pw(0u)) { return; }
     let lane = lid.x;
+    if (lane == 0u) {
+        wskip = select(0u, 1u, x4[bh * 256u] < 0.0);
+    }
+    if (workgroupUniformLoad(&wskip) != 0u) { return; }
     let dv = pw(1u);
     let heads = pw(2u);
     let time = pw(3u);
@@ -1222,6 +1307,10 @@ fn gdn_wy_bwd_dq(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) 
     let bh = flat_group(wg, nwg);
     if (bh >= pw(0u)) { return; }
     let lane = lid.x;
+    if (lane == 0u) {
+        wskip = select(0u, 1u, x1[bh * 256u] < 0.0);
+    }
+    if (workgroupUniformLoad(&wskip) != 0u) { return; }
     let dk = pw(1u);
     let dv = pw(2u);
     let heads = pw(3u);
@@ -1295,12 +1384,16 @@ fn gdn_wy_bwd_dq(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) 
 
 // Backward stage 8b: dkh part 1 = dscore^T Q + das_sym K -> dtok[dk..2*dk].
 // Words: 0 bh_count, 1 dk, 2 dv, 3 heads, 4 T, 5 t0, 6 len, 7 scale_bits.
-// x0 = tok, x1 = dscore, x2 = das_sym. y0 = dtok.
+// x0 = tok, x1 = dscore, x2 = das_sym, x3 = gc_bt. y0 = dtok.
 @compute @workgroup_size(256, 1, 1)
 fn gdn_wy_bwd_dk1(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let bh = flat_group(wg, nwg);
     if (bh >= pw(0u)) { return; }
     let lane = lid.x;
+    if (lane == 0u) {
+        wskip = select(0u, 1u, x3[bh * 256u] < 0.0);
+    }
+    if (workgroupUniformLoad(&wskip) != 0u) { return; }
     let dk = pw(1u);
     let dv = pw(2u);
     let heads = pw(3u);
@@ -1359,6 +1452,10 @@ fn gdn_wy_bwd_dk2(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups)
     let bh = flat_group(wg, nwg);
     if (bh >= pw(0u)) { return; }
     let lane = lid.x;
+    if (lane == 0u) {
+        wskip = select(0u, 1u, x0[bh * 256u] < 0.0);
+    }
+    if (workgroupUniformLoad(&wskip) != 0u) { return; }
     let dk = pw(1u);
     let dv = pw(2u);
     let heads = pw(3u);
@@ -1434,6 +1531,10 @@ fn gdn_wy_bwd_gates(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroup
     let bh = flat_group(wg, nwg);
     if (bh >= pw(0u)) { return; }
     let lane = lid.x;
+    if (lane == 0u) {
+        wskip = select(0u, 1u, x1[bh * 256u] < 0.0);
+    }
+    if (workgroupUniformLoad(&wskip) != 0u) { return; }
     let dk = pw(1u);
     let dv = pw(2u);
     let heads = pw(3u);
@@ -1510,6 +1611,10 @@ fn gdn_wy_bwd_ds(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) 
     let bh = flat_group(wg, nwg);
     if (bh >= pw(0u)) { return; }
     let lane = lid.x;
+    if (lane == 0u) {
+        wskip = select(0u, 1u, x1[bh * 256u] < 0.0);
+    }
+    if (workgroupUniformLoad(&wskip) != 0u) { return; }
     let dk = pw(1u);
     let dv = pw(2u);
     let heads = pw(3u);
