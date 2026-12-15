@@ -653,7 +653,7 @@ impl MetalBackend {
     /// `Exact` bit-for-bit only on normal values.
     #[inline]
     fn refuse_non_exact(&self, op: &'static str) -> Res<()> {
-        if self.numerics == Numerics::Exact {
+        if self.policy.numerics == Numerics::Exact {
             return Err(OjasError::Unsupported {
                 op,
                 detail: format!(
@@ -5892,7 +5892,7 @@ impl BackendModule for MetalBackend {
         let kin = u32_dim(OP, dims.linear.in_features)?;
         let nout = u32_dim(OP, dims.linear.out_features)?;
         u32_dim(OP, product(OP, &dims.linear.out_shape)?)?;
-        let exact = self.numerics == Numerics::Exact;
+        let exact = self.policy.numerics == Numerics::Exact;
         self.one(
             OP,
             &dims.linear.out_shape,
@@ -5954,7 +5954,7 @@ impl BackendModule for MetalBackend {
         let kin = u32_dim(OP, dims.linear.in_features)?;
         let nout = u32_dim(OP, dims.linear.out_features)?;
         u32_dim(OP, product(OP, input.shape())?)?;
-        let exact = self.numerics == Numerics::Exact;
+        let exact = self.policy.numerics == Numerics::Exact;
         self.one(
             OP,
             input.shape(),
