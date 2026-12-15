@@ -20,8 +20,11 @@ use crate::model::{on_decoder, on_model, DecoderEngine, DecoderState, Engine, Mo
 use crate::session;
 use crate::wire::{field, required, tag, Fields, Kind, Reader};
 
+/// Constant `GEN_LOGITS`.
 pub const GEN_LOGITS: u32 = 1;
+/// Decoder step mode: sample the next token.
 pub const DECODER_STEP_SAMPLE: u32 = 0;
+/// Decoder step mode: prefill prompt tokens into the KV cache.
 pub const DECODER_STEP_PREFILL: u32 = 1;
 
 /// Argmax of `logits`.
@@ -71,6 +74,9 @@ pub fn sample_request(bytes: &[u8], mut check: Check) -> Result<Vec<u32>, String
             temperature: required(f.f32(tag::TEMPERATURE), tag::TEMPERATURE)?,
             top_k: f.u32(tag::TOP_K).map(to_usize).transpose()?,
             top_p: f.f32(tag::TOP_P),
+            repetition_penalty: None,
+            frequency_penalty: None,
+            presence_penalty: None,
         },
         seed: required(f.u64(tag::SEED), tag::SEED)?,
         max_new_tokens: to_usize(required(f.u32(tag::MAX_NEW), tag::MAX_NEW)?)?,
@@ -144,6 +150,9 @@ fn parse_sampling_fields(
         temperature: temp.unwrap_or(0.0),
         top_k: top_k.map(to_usize).transpose()?,
         top_p,
+        repetition_penalty: None,
+        frequency_penalty: None,
+        presence_penalty: None,
     };
     let rng = SplitMix64::new(seed.unwrap_or(0));
     let stop_tokens = stop.unwrap_or_default();

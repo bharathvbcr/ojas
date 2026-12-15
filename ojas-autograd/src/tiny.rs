@@ -23,13 +23,18 @@ use crate::tape::{Tape, Var};
 /// Fixed batch of token ids and next-token targets.
 #[derive(Clone, Debug)]
 pub struct TokenBatch {
+    /// Ids (`ids`).
     pub ids: Vec<u32>,
+    /// Targets (`targets`).
     pub targets: Vec<u32>,
+    /// Batch (`batch`).
     pub batch: usize,
+    /// Time (`time`).
     pub time: usize,
 }
 
 impl TokenBatch {
+    /// Executes or returns try new.
     pub fn try_new(
         ids: Vec<u32>,
         targets: Vec<u32>,
@@ -128,22 +133,27 @@ impl TinyTrain {
         })
     }
 
+    /// Executes or returns step index.
     pub fn step_index(&self) -> u64 {
         self.opt.step_index
     }
 
+    /// Executes or returns names.
     pub fn names(&self) -> &[&'static str] {
         &self.names
     }
 
+    /// Executes or returns group.
     pub fn group(&self, name: &str) -> Result<OptimGroup, OjasError> {
         Ok(self.slot(name)?.group)
     }
 
+    /// Executes or returns param.
     pub fn param(&self, name: &str) -> Result<&[f32], OjasError> {
         Ok(&self.slot(name)?.param)
     }
 
+    /// Executes or returns param count.
     pub fn param_count(&self) -> usize {
         self.opt.params.iter().map(|param| param.param.len()).sum()
     }

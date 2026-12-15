@@ -23,6 +23,7 @@
 //! ```
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 mod autocast;
 mod backend;
@@ -37,6 +38,7 @@ mod gelu_tanh;
 mod hal;
 mod lend;
 mod limits;
+mod op_registry;
 mod quant;
 mod rng;
 mod rope;
@@ -57,8 +59,8 @@ mod tensor;
 pub mod backend_contract {
     pub use crate::backend::{
         adamw_step_batch_via_scale_grad, attention_scale, broadcast_scalar, check_adamw,
-        clip_scale, next_step, pow_u64, rank_logits, refuse_bf16_operands, refuse_bf16_table,
-        refuse_unsupported_metal_gdn, refuse_unsupported_metal_general_head_dim,
+        clip_scale, next_step, pow_u64, rank_logits, refuse_bf16_operands, refuse_bf16_pointwise,
+        refuse_bf16_table, refuse_unsupported_metal_gdn, refuse_unsupported_metal_general_head_dim,
         refuse_unsupported_metal_head_dim, require_ns5, sdpa_scale, ADAMW_BETA1, ADAMW_BETA2,
         ADAMW_EPS, CLIP_GRAD_NORM_EPS, GDN_CHECKPOINT_TOKENS, GDN_L2NORM_EPS, METAL_GDN_KEY_DIM,
         METAL_GDN_VALUE_BLOCK, METAL_MAX_GENERAL_HEAD_DIM, METAL_MAX_HEAD_DIM, MUON_NS5_A,
@@ -78,7 +80,8 @@ pub mod prelude {
 }
 
 pub use autocast::{
-    bf16_to_f32, f32_to_bf16, round_f32_to_bf16, Autocast, AutocastGuard, AutocastMode,
+    bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16, round_f32_to_bf16, round_f32_to_f16,
+    Autocast, AutocastGuard, AutocastMode,
 };
 #[doc(hidden)]
 pub use autocast::{AutocastClass, SAM_AUTOCAST_POLICY};
@@ -95,10 +98,16 @@ pub use checkpoint::{
     prefix_bytes, read_prefix, CheckpointPrefix, CheckpointV1, DataCursor, NamedBlob,
     OptimizerCheckpoint, CHECKPOINT_MAGIC, CHECKPOINT_VERSION,
 };
-pub use dtype::DType;
+pub use dtype::{
+    bf16_is_finite, f16_is_finite, f32_to_fp8_e4m3, f32_to_fp8_e5m2, fp8_e4m3_is_finite,
+    fp8_e4m3_to_f32, fp8_e5m2_is_finite, fp8_e5m2_to_f32, DType,
+};
 pub use erf_exact::{erf_exact, erf_f64, gelu_erf_backward_exact, gelu_erf_exact};
 pub use error::OjasError;
-pub use exp_exact::{exp_exact, ln_exact, log1p_exact, log_sum_exp_exact, pow_exact};
+pub use exp_exact::{
+    cos_f64, exp_exact, exp_f64, ln_exact, ln_f64, log1p_exact, log1p_f64, log_sum_exp_exact,
+    pow_exact, pow_f64, sin_cos_f64,
+};
 pub use gelu_tanh::{gelu_tanh_backward_exact, gelu_tanh_exact};
 pub use hal::{
     AllocError, FenceError, HostLease, HostLeaseMut, MappedBuffer, Provenance, Timeline,
@@ -108,6 +117,10 @@ pub use lend::{
     HostFold, HostSlice, LendRoute, Lent,
 };
 pub use limits::{checked_product, shape_product, GIBIBYTE, KIBIBYTE, MEBIBYTE};
+pub use op_registry::{
+    validate_tensor_finite, BridgeContext, BridgeOutput, Conv3dParams, LossReduction, OpKind,
+    OpRegistry, OpSpec, RnnNonlinearity, VendorBridge,
+};
 pub use quant::{
     dequantize_affine_bf16, dequantize_affine_bf16_tensors, quantize_affine, AffineBits,
     AffineGeometry, AffineQuantized, AffineSpec, PlacedAffine, AFFINE_GROUP_SIZE,
@@ -134,5 +147,5 @@ pub use spatial::{
 pub use tanh_exact::{tanh_backward_exact, tanh_exact};
 pub use tensor::{
     f32_all_finite, mix_seed_stream, splitmix64_counter, stream_key, DeviceBuffer, HostElement,
-    Tensor, LE_READ_CHUNK_BYTES, READBACK_CHUNK_BYTES,
+    StridedDescriptor, Tensor, LE_READ_CHUNK_BYTES, READBACK_CHUNK_BYTES,
 };

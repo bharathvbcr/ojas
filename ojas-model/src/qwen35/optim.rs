@@ -70,18 +70,26 @@ pub const GRAD_ABS_LIMIT: f32 = 1.844_674_3e19;
 /// whether it held a NaN or infinity), so [`check_all`] need not read it again.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GradKnown {
+    /// Max abs (`max_abs`).
     pub max_abs: f32,
+    /// Non finite (`non_finite`).
     pub non_finite: bool,
 }
 
 /// One tensor's step: its parameter, gradient, both moments and the config
 /// (already carrying this entry's learning rate and weight decay).
 pub struct AdamWEntry<'a> {
+    /// Name (`name`).
     pub name: &'a str,
+    /// Param (`param`).
     pub param: &'a mut Tensor,
+    /// Grad (`grad`).
     pub grad: &'a Tensor,
+    /// Moment1 (`moment1`).
     pub moment1: &'a mut Tensor,
+    /// Moment2 (`moment2`).
     pub moment2: &'a mut Tensor,
+    /// Config (`config`).
     pub config: AdamWConfig,
 }
 
@@ -91,17 +99,23 @@ pub enum OptimError {
     /// Pass 1 found a gradient value that is NaN, infinite or too large to
     /// square. Nothing was written.
     NonFiniteGrad {
+        /// Entry (`entry`).
         entry: usize,
+        /// Name (`name`).
         name: String,
         /// Index of the first such value in row-major order.
         position: usize,
+        /// Value (`value`).
         value: f32,
     },
     /// Pass 1 refused entry `entry`'s operands, config or step, or could not
     /// read its gradient. Nothing was written.
     Refused {
+        /// Entry (`entry`).
         entry: usize,
+        /// Name (`name`).
         name: String,
+        /// Source (`source`).
         source: OjasError,
     },
     /// Pass 1 could not synchronise the backend. Nothing was written.
@@ -109,9 +123,13 @@ pub enum OptimError {
     /// Pass 2: the backend refused entry `entry` after pass 1 passed. The
     /// `applied` entries before it were stepped.
     Applied {
+        /// Entry (`entry`).
         entry: usize,
+        /// Name (`name`).
         name: String,
+        /// Applied (`applied`).
         applied: usize,
+        /// Source (`source`).
         source: OjasError,
     },
     /// Pass 2 stepped every entry, then the backend reported a fault on

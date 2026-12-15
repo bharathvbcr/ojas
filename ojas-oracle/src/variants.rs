@@ -36,6 +36,7 @@ pub enum Variant {
 }
 
 impl Variant {
+    /// Constant `ALL`.
     pub const ALL: [Variant; 2] = [Variant::Gqa, Variant::Swa];
 
     /// The `variant` tag the generator writes into the provenance.
@@ -50,19 +51,26 @@ impl Variant {
 /// A variant's forward and backward from torch.
 #[derive(Clone, Debug)]
 pub struct VariantFixture {
+    /// Variant (`variant`).
     pub variant: Variant,
+    /// Spec (`spec`).
     pub spec: ModelSpec,
     /// The parameters, nanolab names and §2 shapes for `spec`.
     pub params: TensorSet,
+    /// Batch (`batch`).
     pub batch: TokenBatch,
     /// nanolab's mean cross-entropy and the logits `[batch, seq_len, vocab]`.
     pub loss: f32,
+    /// Logits (`logits`).
     pub logits: Vec<f32>,
     /// d(loss · `loss_seed`)/dθ; a parameter torch left without a gradient
     /// (layer 0's `vr_lambda`) is absent and listed in `no_grad`.
     pub grads: TensorSet,
+    /// Loss seed (`loss_seed`).
     pub loss_seed: f32,
+    /// No grad (`no_grad`).
     pub no_grad: Vec<String>,
+    /// Provenance (`provenance`).
     pub provenance: Provenance,
 }
 

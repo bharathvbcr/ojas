@@ -40,11 +40,14 @@ use super::step::StepError;
 /// The two moments of one tensor.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Moments {
+    /// M (`m`).
     pub m: Vec<f32>,
+    /// V (`v`).
     pub v: Vec<f32>,
 }
 
 impl Moments {
+    /// Executes or returns zeros.
     pub fn zeros(n: usize) -> Self {
         Self {
             m: vec![0.0; n],
@@ -58,11 +61,14 @@ impl Moments {
 /// gradient, so an entry's count can lag the model's.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EntryState {
+    /// Moments (`moments`).
     pub moments: Moments,
+    /// Steps (`steps`).
     pub steps: u64,
 }
 
 impl EntryState {
+    /// Executes or returns zeros.
     pub fn zeros(n: usize) -> Self {
         Self {
             moments: Moments::zeros(n),

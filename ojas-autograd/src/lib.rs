@@ -28,20 +28,21 @@
 //! ```
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 mod optim;
 mod tape;
 mod tiny;
 
 pub use optim::{AdamW, GradInput};
-pub use tape::{Grad, Tape, Var};
+pub use tape::{BridgedBackwardFn, BridgedOp, CustomOp, Grad, Tape, Var};
 pub use tiny::{reduce_micrograds, TinyTrain, TokenBatch};
 
 /// Curated user-facing types and gradcheck helpers for `ojas-autograd`.
 pub mod prelude {
     pub use crate::{
-        central_diff, gradients_match, reduce_micrograds, AdamW, Grad, GradInput, Tape, TinyTrain,
-        TokenBatch, Var,
+        central_diff, gradients_match, reduce_micrograds, AdamW, BridgedOp, CustomOp, Grad,
+        GradInput, Tape, TinyTrain, TokenBatch, Var,
     };
 }
 

@@ -130,7 +130,9 @@ pub struct Bandwidth {
     /// Read plus write bytes per second on `threads` threads. Equal to the
     /// single figure's measurement when `threads` is 1.
     pub multi_bytes_per_sec: u64,
+    /// Threads (`threads`).
     pub threads: usize,
+    /// Buffer bytes (`buffer_bytes`).
     pub buffer_bytes: usize,
     /// Repetitions that ran for the single and the multi measurement.
     pub reps_run: (u32, u32),
@@ -155,11 +157,15 @@ impl Bandwidth {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+/// Enumeration `BandwidthError`.
 pub enum BandwidthError {
     /// The configuration was outside the bounds above.
     Config(String),
     /// A buffer could not be reserved. Nothing was measured.
-    Alloc { bytes: usize },
+    Alloc {
+        /// Bytes (`bytes`).
+        bytes: usize,
+    },
     /// A measuring thread could not be spawned.
     Spawn(String),
     /// A measuring thread panicked.

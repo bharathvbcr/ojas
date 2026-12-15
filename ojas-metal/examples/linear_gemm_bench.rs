@@ -421,13 +421,12 @@ mod bench {
                 ("conv2d tensorops f32 (tessl::conv)", Conv2dTensorOps::F32),
                 ("conv2d tensorops f16 (tessl::conv)", Conv2dTensorOps::F16),
             ] {
-                let (metal, x, wt, bias) = (&metal, &x, &wt, &bias);
+                let metal_tops = metal.with_conv2d_tensorops(mode);
+                let (x, wt, bias) = (&x, &wt, &bias);
                 arms.push((
                     name,
                     Box::new(move || {
-                        metal.set_conv2d_tensorops(mode);
-                        let y = metal.conv2d_forward(x, wt, Some(bias), params);
-                        metal.set_conv2d_tensorops(Conv2dTensorOps::Off);
+                        let y = metal_tops.conv2d_forward(x, wt, Some(bias), params);
                         drop(y.expect("conv tensorops"));
                     }),
                 ));

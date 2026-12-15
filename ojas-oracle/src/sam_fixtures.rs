@@ -133,17 +133,25 @@ pub enum Kind {
 /// One op's measured error against one fixture tensor.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OpReport {
+    /// Op (`op`).
     pub op: String,
     /// The tensors and parameters compared, exactly.
     pub detail: String,
+    /// Kind (`kind`).
     pub kind: Kind,
+    /// Elements (`elements`).
     pub elements: usize,
     /// `max |want|`, the scale the relative error is judged against.
     pub scale: f64,
+    /// Max abs (`max_abs`).
     pub max_abs: f64,
+    /// Max rel (`max_rel`).
     pub max_rel: f64,
+    /// Cosine (`cosine`).
     pub cosine: f64,
+    /// Tolerance (`tolerance`).
     pub tolerance: Tolerance,
+    /// Pass (`pass`).
     pub pass: bool,
 }
 
@@ -185,9 +193,11 @@ impl fmt::Display for OpReport {
 /// An op the fixture cannot check, and why.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Skipped {
+    /// Op (`op`).
     pub op: &'static str,
     /// The fixture tensors that would have been compared.
     pub tensors: String,
+    /// Reason (`reason`).
     pub reason: String,
 }
 
@@ -299,6 +309,7 @@ impl<'a> Fixture<'a> {
         self.st.metadata().get(key).map(String::as_str)
     }
 
+    /// Executes or returns has.
     pub fn has(&self, name: &str) -> bool {
         self.st.info(name).is_ok()
     }
@@ -930,8 +941,11 @@ pub struct ConvCase<'a> {
     pub module: &'a str,
     /// The activation fixture's input and output tensors.
     pub input: &'a str,
+    /// Output (`output`).
     pub output: &'a str,
+    /// Params (`params`).
     pub params: ojas_core::Conv2dParams,
+    /// Has bias (`has_bias`).
     pub has_bias: bool,
     /// The recorded output is NHWC (the ViT patch embedding): the NCHW
     /// result is permuted to it before comparing.
@@ -1182,7 +1196,9 @@ pub fn conv_transpose2d_rows<B: Backend + ?Sized>(
 /// never that the op was checked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Checked {
+    /// Op (`op`).
     pub op: &'static str,
+    /// Tensors (`tensors`).
     pub tensors: String,
     /// The `#[ignore]`d test, in both the CPU and the Metal test file, that
     /// compares the op with torch.

@@ -1,6 +1,7 @@
 //! Spatial (2D vision + interleaved RoPE) ops on `WgpuBackend`.
 //! Every backward pass is gather-only (zero float atomics).
 
+use ojas_core::backend_contract::refuse_bf16_pointwise;
 use ojas_core::spatial::{
     avg_pool2d_backward_dims, avg_pool2d_forward_dims, conv2d_backward_dims, conv2d_forward_dims,
     conv_transpose2d_backward_dims, conv_transpose2d_forward_dims,
@@ -975,6 +976,7 @@ impl WgpuBackend {
         sin: &Tensor,
     ) -> Result<Tensor, OjasError> {
         let d = rope_interleaved_forward_dims(x, cos, sin)?;
+        refuse_bf16_pointwise(ROPE_INT_F.name(), &[x])?;
         self.rope_interleaved_impl(ROPE_INT_F, d, x, cos, sin, false)
     }
 
@@ -985,6 +987,7 @@ impl WgpuBackend {
         sin: &Tensor,
     ) -> Result<Tensor, OjasError> {
         let d = rope_interleaved_backward_dims(grad_output, cos, sin)?;
+        refuse_bf16_pointwise(ROPE_INT_B.name(), &[grad_output])?;
         self.rope_interleaved_impl(ROPE_INT_B, d, grad_output, cos, sin, true)
     }
 }

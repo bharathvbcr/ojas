@@ -46,6 +46,7 @@ impl MetalBackend {
     pub(super) fn gemma_gelu_tanh_forward(&self, input: &Tensor) -> Res<Tensor> {
         const OP: &str = "gelu_tanh_forward";
         gelu_tanh_forward_dims(input)?;
+        ojas_core::backend_contract::refuse_bf16_pointwise(OP, &[input])?;
         let x = self.f32(OP, input)?;
         self.one(OP, input.shape(), 0, Cmd::GeluTanh { x })
     }
@@ -59,6 +60,7 @@ impl MetalBackend {
     ) -> Res<Tensor> {
         const OP: &str = "gelu_tanh_backward";
         gelu_tanh_backward_dims(input, grad_output)?;
+        ojas_core::backend_contract::refuse_bf16_pointwise(OP, &[input, grad_output])?;
         let (x, gy) = (self.f32(OP, input)?, self.f32(OP, grad_output)?);
         self.one(OP, input.shape(), 0, Cmd::GeluTanhBwd { x, gy })
     }

@@ -1,0 +1,458 @@
+#![cfg(feature = "onednn")]
+
+use std::sync::Arc;
+
+use ojas_core::{
+    f16_to_f32, f32_to_f16, f32_to_fp8_e4m3, f32_to_fp8_e5m2, fp8_e4m3_to_f32, fp8_e5m2_to_f32,
+    BackendFloat, BackendId, Budget, Conv3dParams, DType, LossReduction, OjasError, OpKind,
+    OpRegistry, OpSpec, RnnNonlinearity, Tensor,
+};
+use ojas_cpu::{CpuBackend, OneDnnBridge};
+
+fn registry_with_onednn() -> OpRegistry {
+    let reg = OpRegistry::new();
+    reg.register(Arc::new(OneDnnBridge::new())).unwrap();
+    reg
+}
+
+#[test]
+fn matmul_supports_f32_f64_f16_fp8_and_strided_views() {
+    let budget = Budget::new(1 << 20);
+    let reg = registry_with_onednn();
+
+    // Strided view: transpose a [3, 2] tensor into a non-contiguous [2, 3] view.
+    let base = Tensor::from_f32(&[1.0, 4.0, 2.0, 5.0, 3.0, 6.0], &[3, 2], &budget).unwrap();
+    let a_strided = base.view(&[2, 3], &[1, 2], 0).unwrap();
+    assert!(!a_strided.is_contiguous().unwrap());
+    let b = Tensor::from_f32(&[1.0, 0.0, 0.0, 1.0, 1.0, 1.0], &[3, 2], &budget).unwrap();
+
+    let out = reg
+        .dispatch(
+            BackendId::Cpu,
+            &budget,
+            &OpSpec::Matmul {
+                transpose_a: false,
+                transpose_b: false,
+            },
+            &[a_strided, b],
+        )
+        .unwrap();
+    assert_eq!(out.provider_name, "onednn");
+    assert!(out.workspace_bytes > 0);
+    assert_eq!(out.outputs[0].shape(), &[2, 2]);
+    // [1, 2, 3; 4, 5, 6] @ [1, 0; 0, 1; 1, 1] = [4, 5; 10, 11]
+    assert_eq!(
+        out.outputs[0].to_f32_vec().unwrap(),
+        vec![4.0, 5.0, 10.0, 11.0]
+    );
+
+    // F16 matmul
+    let a_f16 = Tensor::from_f16_bits(
+        &[
+            f32_to_f16(1.0),
+            f32_to_f16(2.0),
+            f32_to_f16(3.0),
+            f32_to_f16(4.0),
+        ],
+        &[2, 2],
+        &budget,
+    )
+    .unwrap();
+    let b_f16 = Tensor::from_f16_bits(
+        &[
+            f32_to_f16(2.0),
+            f32_to_f16(0.0),
+            f32_to_f16(0.0),
+            f32_to_f16(3.0),
+        ],
+        &[2, 2],
+        &budget,
+    )
+    .unwrap();
+    let out_f16 = reg
+        .dispatch(
+            BackendId::Cpu,
+            &budget,
+            &OpSpec::Matmul {
+                transpose_a: false,
+                transpose_b: false,
+            },
+            &[a_f16, b_f16],
+        )
+        .unwrap();
+    let vals: Vec<f32> = out_f16.outputs[0]
+        .to_f16_bits_vec()
+        .unwrap()
+        .into_iter()
+        .map(f16_to_f32)
+        .collect();
+    assert_eq!(vals, vec![2.0, 6.0, 6.0, 12.0]);
+
+    // FP8 E4M3 matmul
+    let a_fp8 = Tensor::from_fp8_e4m3_bits(
+        &[
+            f32_to_fp8_e4m3(1.0),
+            f32_to_fp8_e4m3(2.0),
+            f32_to_fp8_e4m3(3.0),
+            f32_to_fp8_e4m3(4.0),
+        ],
+        &[2, 2],
+        &budget,
+    )
+    .unwrap();
+    let b_fp8 = Tensor::from_fp8_e4m3_bits(
+        &[
+            f32_to_fp8_e4m3(1.0),
+            f32_to_fp8_e4m3(0.0),
+            f32_to_fp8_e4m3(0.0),
+            f32_to_fp8_e4m3(2.0),
+        ],
+        &[2, 2],
+        &budget,
+    )
+    .unwrap();
+    let out_fp8 = reg
+        .dispatch(
+            BackendId::Cpu,
+            &budget,
+            &OpSpec::Matmul {
+                transpose_a: false,
+                transpose_b: false,
+            },
+            &[a_fp8, b_fp8],
+        )
+        .unwrap();
+    let vals_fp8: Vec<f32> = out_fp8.outputs[0]
+        .to_fp8_bits_vec()
+        .unwrap()
+        .into_iter()
+        .map(fp8_e4m3_to_f32)
+        .collect();
+    assert_eq!(vals_fp8, vec![1.0, 4.0, 3.0, 8.0]);
+
+    // FP8 E5M2 matmul
+    let a_e5 = Tensor::from_fp8_e5m2_bits(
+        &[f32_to_fp8_e5m2(2.0), f32_to_fp8_e5m2(1.0)],
+        &[1, 2],
+        &budget,
+    )
+    .unwrap();
+    let b_e5 = Tensor::from_fp8_e5m2_bits(
+        &[f32_to_fp8_e5m2(3.0), f32_to_fp8_e5m2(4.0)],
+        &[2, 1],
+        &budget,
+    )
+    .unwrap();
+    let out_e5 = reg
+        .dispatch(
+            BackendId::Cpu,
+            &budget,
+            &OpSpec::Matmul {
+                transpose_a: false,
+                transpose_b: false,
+            },
+            &[a_e5, b_e5],
+        )
+        .unwrap();
+    assert_eq!(
+        fp8_e5m2_to_f32(out_e5.outputs[0].to_fp8_bits_vec().unwrap()[0]),
+        10.0
+    );
+
+    // F64 matmul
+    let a_f64 = Tensor::from_f64(&[1.5, 2.5], &[1, 2], &budget).unwrap();
+    let b_f64 = Tensor::from_f64(&[2.0, 4.0], &[2, 1], &budget).unwrap();
+    let out_f64 = reg
+        .dispatch(
+            BackendId::Cpu,
+            &budget,
+            &OpSpec::Matmul {
+                transpose_a: false,
+                transpose_b: false,
+            },
+            &[a_f64, b_f64],
+        )
+        .unwrap();
+    assert_eq!(out_f64.outputs[0].to_f64_vec().unwrap(), vec![13.0]);
+}
+
+#[test]
+fn strided_broadcast_binary_ops_and_reductions_succeed() {
+    let budget = Budget::new(1 << 20);
+    let reg = registry_with_onednn();
+
+    let raw = Tensor::from_f32(&[1.0, 4.0, 2.0, 5.0, 3.0, 6.0], &[3, 2], &budget).unwrap();
+    let strided = raw.view(&[2, 3], &[1, 2], 0).unwrap(); // [2, 3], non-contiguous
+    let bias = Tensor::from_f32(&[10.0, 20.0, 30.0], &[1, 3], &budget).unwrap();
+
+    let added = reg
+        .dispatch(
+            BackendId::Cpu,
+            &budget,
+            &OpSpec::BroadcastAdd,
+            &[strided.clone(), bias.clone()],
+        )
+        .unwrap();
+    assert_eq!(added.outputs[0].shape(), &[2, 3]);
+    assert_eq!(
+        added.outputs[0].to_f32_vec().unwrap(),
+        vec![11.0, 22.0, 33.0, 14.0, 25.0, 36.0]
+    );
+
+    let muled = reg
+        .dispatch(
+            BackendId::Cpu,
+            &budget,
+            &OpSpec::BroadcastMul,
+            &[strided.clone(), bias],
+        )
+        .unwrap();
+    assert_eq!(
+        muled.outputs[0].to_f32_vec().unwrap(),
+        vec![10.0, 40.0, 90.0, 40.0, 100.0, 180.0]
+    );
+
+    let sum = reg
+        .dispatch(
+            BackendId::Cpu,
+            &budget,
+            &OpSpec::ReduceSum {
+                axis: 1,
+                keep_dim: false,
+            },
+            std::slice::from_ref(&strided),
+        )
+        .unwrap();
+    assert_eq!(sum.outputs[0].shape(), &[2]);
+    assert_eq!(sum.outputs[0].to_f32_vec().unwrap(), vec![6.0, 15.0]);
+
+    let mean = reg
+        .dispatch(
+            BackendId::Cpu,
+            &budget,
+            &OpSpec::ReduceMean {
+                axis: 1,
+                keep_dim: true,
+            },
+            std::slice::from_ref(&strided),
+        )
+        .unwrap();
+    assert_eq!(mean.outputs[0].shape(), &[2, 1]);
+    assert_eq!(mean.outputs[0].to_f32_vec().unwrap(), vec![2.0, 5.0]);
+
+    let max = reg
+        .dispatch(
+            BackendId::Cpu,
+            &budget,
+            &OpSpec::ReduceMax {
+                axis: 0,
+                keep_dim: false,
+            },
+            &[strided],
+        )
+        .unwrap();
+    assert_eq!(max.outputs[0].shape(), &[3]);
+    assert_eq!(max.outputs[0].to_f32_vec().unwrap(), vec![4.0, 5.0, 6.0]);
+}
+
+#[test]
+fn conv3d_recurrent_dropout_and_losses_execute_through_bridge() {
+    let budget = Budget::new(1 << 20);
+    let reg = registry_with_onednn();
+
+    // Conv3d: [1, 1, 2, 2, 2] * [1, 1, 2, 2, 2] -> [1, 1, 1, 1, 1]
+    let x = Tensor::from_f32(
+        &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+        &[1, 1, 2, 2, 2],
+        &budget,
+    )
+    .unwrap();
+    let w = Tensor::ones(&[1, 1, 2, 2, 2], DType::F32, &budget).unwrap();
+    let b = Tensor::from_f32(&[0.5], &[1], &budget).unwrap();
+    let conv = reg
+        .dispatch(
+            BackendId::Cpu,
+            &budget,
+            &OpSpec::Conv3d(Conv3dParams::default()),
+            &[x, w, b],
+        )
+        .unwrap();
+    assert_eq!(conv.outputs[0].shape(), &[1, 1, 1, 1, 1]);
+    assert_eq!(conv.outputs[0].to_f32_vec().unwrap(), vec![36.5]);
+
+    // RNN: T=2, N=1, I=2, H=2
+    let seq = Tensor::from_f32(&[1.0, 0.0, 0.0, 1.0], &[2, 1, 2], &budget).unwrap();
+    let w_ih = Tensor::from_f32(&[1.0, 0.0, 0.0, 1.0], &[2, 2], &budget).unwrap();
+    let w_hh = Tensor::zeros(&[2, 2], DType::F32, &budget).unwrap();
+    let rnn = reg
+        .dispatch(
+            BackendId::Cpu,
+            &budget,
+            &OpSpec::Rnn {
+                hidden_size: 2,
+                nonlinearity: RnnNonlinearity::Relu,
+            },
+            &[seq.clone(), w_ih, w_hh],
+        )
+        .unwrap();
+    assert_eq!(rnn.outputs[0].shape(), &[2, 1, 2]);
+    assert_eq!(
+        rnn.outputs[0].to_f32_vec().unwrap(),
+        vec![1.0, 0.0, 0.0, 1.0]
+    );
+
+    // LSTM: T=1, N=1, I=2, H=2
+    let seq1 = Tensor::from_f32(&[0.5, -0.5], &[1, 1, 2], &budget).unwrap();
+    let lstm_wih = Tensor::zeros(&[8, 2], DType::F32, &budget).unwrap();
+    let lstm_whh = Tensor::zeros(&[8, 2], DType::F32, &budget).unwrap();
+    let lstm = reg
+        .dispatch(
+            BackendId::Cpu,
+            &budget,
+            &OpSpec::Lstm { hidden_size: 2 },
+            &[seq1.clone(), lstm_wih, lstm_whh],
+        )
+        .unwrap();
+    assert_eq!(lstm.outputs.len(), 3);
+    assert_eq!(lstm.outputs[0].shape(), &[1, 1, 2]);
+    assert_eq!(lstm.outputs[0].to_f32_vec().unwrap(), vec![0.0, 0.0]);
+
+    // GRU: T=1, N=1, I=2, H=2
+    let gru_wih = Tensor::zeros(&[6, 2], DType::F32, &budget).unwrap();
+    let gru_whh = Tensor::zeros(&[6, 2], DType::F32, &budget).unwrap();
+    let gru = reg
+        .dispatch(
+            BackendId::Cpu,
+            &budget,
+            &OpSpec::Gru { hidden_size: 2 },
+            &[seq1, gru_wih, gru_whh],
+        )
+        .unwrap();
+    assert_eq!(gru.outputs.len(), 2);
+    assert_eq!(gru.outputs[0].shape(), &[1, 1, 2]);
+
+    // Dropout
+    let d_in = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[4], &budget).unwrap();
+    let drop_eval = reg
+        .dispatch(
+            BackendId::Cpu,
+            &budget,
+            &OpSpec::Dropout {
+                p: 0.5,
+                seed: 42,
+                training: false,
+            },
+            std::slice::from_ref(&d_in),
+        )
+        .unwrap();
+    assert_eq!(
+        drop_eval.outputs[0].to_f32_vec().unwrap(),
+        vec![1.0, 2.0, 3.0, 4.0]
+    );
+
+    // MSE, BCE, KLDiv
+    let pred = Tensor::from_f32(&[0.2, 0.8], &[2], &budget).unwrap();
+    let target = Tensor::from_f32(&[0.0, 1.0], &[2], &budget).unwrap();
+    let mse = reg
+        .dispatch(
+            BackendId::Cpu,
+            &budget,
+            &OpSpec::MseLoss {
+                reduction: LossReduction::Mean,
+            },
+            &[pred.clone(), target.clone()],
+        )
+        .unwrap();
+    assert!((mse.outputs[0].to_f32_vec().unwrap()[0] - 0.04).abs() < 1e-6);
+
+    let bce = reg
+        .dispatch(
+            BackendId::Cpu,
+            &budget,
+            &OpSpec::BceLoss {
+                reduction: LossReduction::Mean,
+            },
+            &[pred, target],
+        )
+        .unwrap();
+    let expected_bce = -(0.8f32.ln());
+    assert!((bce.outputs[0].to_f32_vec().unwrap()[0] - expected_bce).abs() < 1e-5);
+
+    let log_p = Tensor::from_f32(&[0.5f32.ln(), 0.5f32.ln()], &[2], &budget).unwrap();
+    let q = Tensor::from_f32(&[0.5, 0.5], &[2], &budget).unwrap();
+    let kl = reg
+        .dispatch(
+            BackendId::Cpu,
+            &budget,
+            &OpSpec::KlDivLoss {
+                reduction: LossReduction::Sum,
+                log_target: false,
+            },
+            &[log_p, q],
+        )
+        .unwrap();
+    assert!(kl.outputs[0].to_f32_vec().unwrap()[0].abs() < 1e-6);
+}
+
+#[test]
+fn bridge_enforces_non_finite_budget_and_unsupported_backends() {
+    let budget = Budget::new(1 << 20);
+    let reg = registry_with_onednn();
+
+    // NaN output triggers OjasError::NonFinite
+    let a = Tensor::from_f32(&[f32::NAN, 1.0], &[1, 2], &budget).unwrap();
+    let b = Tensor::from_f32(&[1.0, 1.0], &[2, 1], &budget).unwrap();
+    let err = reg
+        .dispatch(
+            BackendId::Cpu,
+            &budget,
+            &OpSpec::Matmul {
+                transpose_a: false,
+                transpose_b: false,
+            },
+            &[a, b],
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        OjasError::NonFinite {
+            op: "op_registry::matmul"
+        }
+    ));
+
+    // Wgpu without a vendor bridge fails explicitly with Unsupported (no silent host fallback)
+    let x = Tensor::from_f32(&[1.0, 2.0], &[1, 2], &budget).unwrap();
+    assert!(!reg.supports(BackendId::Wgpu, OpKind::Matmul, &[DType::F32, DType::F32]));
+    let wgpu_err = reg
+        .dispatch(
+            BackendId::Wgpu,
+            &budget,
+            &OpSpec::ReduceSum {
+                axis: 0,
+                keep_dim: false,
+            },
+            &[x],
+        )
+        .unwrap_err();
+    assert!(matches!(wgpu_err, OjasError::Unsupported { .. }));
+
+    // CPU fill works for F16 and all newly added dtypes
+    let cpu = CpuBackend::new(budget);
+    for (dtype, val) in [
+        (DType::F16, 1.5),
+        (DType::F64, 2.5),
+        (DType::I8, -5.0),
+        (DType::I16, 100.0),
+        (DType::I32, -42.0),
+        (DType::I64, 1000.0),
+        (DType::U8, 7.0),
+        (DType::Bool, 1.0),
+        (DType::Fp8E4M3, 1.5),
+        (DType::Fp8E5M2, 2.0),
+    ] {
+        let t = cpu.fill(&[2, 2], dtype, val).unwrap();
+        assert_eq!(t.dtype(), dtype);
+        assert_eq!(t.shape(), &[2, 2]);
+        assert!(t.all_finite_any_dtype().unwrap());
+    }
+}

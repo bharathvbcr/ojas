@@ -14,7 +14,7 @@
 //! run.
 
 use ojas_core::shapes::{Conv1dDims, GdnDecayDims, PartialRopeDims, RmsDims};
-use ojas_core::{exp_exact, Budget, OjasError, Scratch, Tensor};
+use ojas_core::{exp_exact, log1p_f64, Budget, OjasError, Scratch, Tensor};
 
 use crate::pointwise::sigmoid;
 use crate::pool::{scoped, Exec, ROW_MIN_ELEMS};
@@ -407,14 +407,15 @@ pub(crate) fn sigmoid_backward(
 }
 
 /// torch's `F.softplus` at its defaults (beta 1, threshold 20): `x` above
-/// 20, `log1p(e^x)` otherwise. `e^x` is [`exp_exact`]; `log1p` is taken in
-/// `f64` and rounded once, since `ln(1 + e)` in `f32` loses most of the
-/// result where `a + dt_bias` sits (around -2 to -15).
+/// 20, `log1p(e^x)` otherwise. `e^x` is [`exp_exact`]; `log1p` uses the
+/// pinned no-libm [`log1p_f64`] in `f64` and is rounded once, since
+/// `ln(1 + e)` in `f32` loses most of the result where `a + dt_bias` sits
+/// (around -2 to -15).
 fn softplus(x: f32) -> f32 {
     if x > 20.0 {
         x
     } else {
-        f64::from(exp_exact(x)).ln_1p() as f32
+        log1p_f64(f64::from(exp_exact(x))) as f32
     }
 }
 

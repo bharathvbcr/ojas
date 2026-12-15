@@ -7,7 +7,7 @@ Conventions. Paths are relative to the ojas repo root. Line numbers were read at
 
 ## Map of the workspace
 
-The workspace members are listed in `Cargo.toml:3-27` (23 crates). The ones this page covers:
+The workspace members are listed in `Cargo.toml:3-28` (24 crates). The ones this page covers:
 
 | Layer | Crates |
 | :--- | :--- |
@@ -273,7 +273,7 @@ use ojas::model::qwen35::{
 use ojas::model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
 use ojas::train::step_loop::lm::{NextToken, WindowBatch};
 use ojas::train::step_loop::run_control::MonotonicClock;
-use ojas::train::step_loop::trainer::{train, Hooks, ResumeState};
+use ojas::train::step_loop::trainer::{train, Hooks};
 use ojas::StepLoopTrainConfig;
 
 fn run_lora(
@@ -294,6 +294,7 @@ fn run_lora(
             spec,
             prefix: "model.".to_string(),
             base_path,
+            base_file: None,
             base_id,
             linears: DType::F32,
             table: DType::F32,
@@ -307,10 +308,10 @@ fn run_lora(
     let _ = train(
         &mut provider,
         &mut NextToken::new(1).unwrap(),
-        batches,
+        batches.into_iter().map(Ok),
         train_cfg,
         &MonotonicClock::new(),
-        ResumeState::Fresh,
+        None,
         &mut Hooks::default(),
     )
     .unwrap();

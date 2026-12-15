@@ -204,7 +204,8 @@ fn one_sequence_and_every_sequence_under_off_are_the_per_row_path_bit_for_bit() 
     let want = rows.read_gradients().unwrap();
 
     let mut off = open();
-    assert_eq!(off.row_batch(), RowBatch::Off, "Off is the default");
+    assert_eq!(off.row_batch(), RowBatch::Auto, "Auto is the default");
+    off.set_row_batch(RowBatch::Off);
     assert_eq!(off.batch_rows(W, 3), Ok(1));
     let mut calls = Vec::new();
     let got_values = as_pass(&mut off, &jobs, &mut calls).unwrap();

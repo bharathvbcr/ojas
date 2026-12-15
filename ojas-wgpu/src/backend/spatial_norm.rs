@@ -172,7 +172,9 @@ impl WgpuBackend {
         let rvb = bind(op, &mut job, &rvv)?;
         let running_out = if let Some((new_rm, nrm_b, new_rv, nrv_b)) = running {
             let part_elems = product(op, &[channels, chunks])?;
-            let part = job.scratch((part_elems as u64) * 4)?;
+            let var_part_elems = product(op, &[part_elems, 2])?;
+            self.fits(op, var_part_elems)?;
+            let part = job.scratch((var_part_elems as u64) * 4)?;
             let pgrid = part_grid.expect("training grid");
             job.dispatch(
                 &BN_SUM_PARTIAL,
@@ -359,13 +361,14 @@ impl WgpuBackend {
         let ng_grid = self.groups(ng)?;
         let apply_grid = self.lanes(xv.elems)?;
         let part_elems = product(op, &[ng, chunks])?;
-        self.fits(op, part_elems)?;
+        let var_part_elems = product(op, &[part_elems, 2])?;
+        self.fits(op, var_part_elems)?;
         let (y, yb) = self.out(op, xv.shape())?;
         let mut job = self.job(op);
         let xb = bind(op, &mut job, &xv)?;
         let wb = bind(op, &mut job, &wv)?;
         let bb = bind(op, &mut job, &bv)?;
-        let part = job.scratch((part_elems as u64) * 4)?;
+        let part = job.scratch((var_part_elems as u64) * 4)?;
         let mean_b = job.scratch((ng as u64) * 4)?;
         let rstd_b = job.scratch((ng as u64) * 4)?;
         job.dispatch(
@@ -439,8 +442,9 @@ impl WgpuBackend {
         let ch_grid = self.groups(channels)?;
         let dx_grid = self.lanes(xv.elems)?;
         let g_part_elems = product(op, &[ng, g_chunks])?;
+        let g_var_part_elems = product(op, &[g_part_elems, 2])?;
         let c_part_elems = product(op, &[channels, c_chunks])?;
-        self.fits(op, g_part_elems)?;
+        self.fits(op, g_var_part_elems)?;
         self.fits(op, c_part_elems)?;
         let (gx, gxb) = self.out(op, xv.shape())?;
         let (gw, gwb) = self.out(op, &[channels])?;
@@ -452,7 +456,7 @@ impl WgpuBackend {
         let dy = bind(op, &mut job, &gv)?;
         self.check_finite(op, &mut job, &bb, channels)?;
 
-        let g_part0 = job.scratch((g_part_elems as u64) * 4)?;
+        let g_part0 = job.scratch((g_var_part_elems as u64) * 4)?;
         let g_part1 = job.scratch((g_part_elems as u64) * 4)?;
         let mean_b = job.scratch((ng as u64) * 4)?;
         let rstd_b = job.scratch((ng as u64) * 4)?;

@@ -18,11 +18,14 @@ pub const MAX_HEADER_BYTES: usize = 1024 * 1024;
 /// The dtypes a fixture may hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StDtype {
+    /// `F32` variant (f32).
     F32,
+    /// `I64` variant (i64).
     I64,
 }
 
 impl StDtype {
+    /// Executes or returns width.
     pub fn width(self) -> usize {
         match self {
             StDtype::F32 => 4,
@@ -34,8 +37,11 @@ impl StDtype {
 /// One tensor's header entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StEntry {
+    /// Name (`name`).
     pub name: String,
+    /// Dtype (`dtype`).
     pub dtype: StDtype,
+    /// Shape (`shape`).
     pub shape: Vec<usize>,
 }
 
@@ -48,6 +54,7 @@ pub struct FixtureSafeTensors<'a> {
 }
 
 impl<'a> FixtureSafeTensors<'a> {
+    /// Parse a safetensors fixture byte slice and index its entries in data order.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, OjasError> {
         let prefix: [u8; 8] = bytes
             .get(..8)
@@ -92,10 +99,12 @@ impl<'a> FixtureSafeTensors<'a> {
         &self.entries
     }
 
+    /// Executes or returns entry.
     pub fn entry(&self, name: &str) -> Option<&StEntry> {
         self.entries.iter().find(|e| e.name == name)
     }
 
+    /// Executes or returns metadata.
     pub fn metadata(&self, key: &str) -> Option<&str> {
         self.inner.metadata().get(key).map(String::as_str)
     }
@@ -105,10 +114,12 @@ impl<'a> FixtureSafeTensors<'a> {
         self.inner.metadata().keys().map(String::as_str)
     }
 
+    /// Executes or returns f32s.
     pub fn f32s(&self, name: &str) -> Result<Vec<f32>, OjasError> {
         self.inner.read_f32(name).map(|(_, v)| v).map_err(io)
     }
 
+    /// Executes or returns i64s.
     pub fn i64s(&self, name: &str) -> Result<Vec<i64>, OjasError> {
         self.inner.read_i64(name).map(|(_, v)| v).map_err(io)
     }

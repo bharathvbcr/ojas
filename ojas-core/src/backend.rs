@@ -4,7 +4,10 @@
 //! Later crates own the CPU reference and the Metal kernels. There is no
 //! silent fallback from [`BackendId::Metal`] to [`BackendId::Cpu`].
 
-use crate::autocast::{bf16_to_f32, f32_to_bf16, round_f32_to_bf16, AutocastGuard, AutocastMode};
+use crate::autocast::{
+    bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16, round_f32_to_bf16, round_f32_to_f16,
+    AutocastGuard, AutocastMode,
+};
 use crate::batch_norm::BatchNormOut;
 use crate::budget::Budget;
 use crate::dtype::DType;
@@ -17,10 +20,15 @@ use crate::OjasError;
 /// Explicit device selection. Callers choose one. Nothing here picks for them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BackendId {
+    /// `Cpu` variant (cpu).
     Cpu,
+    /// `Metal` variant (metal).
     Metal,
+    /// `Wgpu` variant (wgpu).
     Wgpu,
+    /// `Cuda` variant (cuda).
     Cuda,
+    /// `Hip` variant (hip).
     Hip,
 }
 
@@ -55,11 +63,26 @@ pub enum BackendId {
 ///   `value_residual_blend_backward`, and `gelu_erf_forward` /
 ///   `gelu_erf_backward` (`f64` erf series).
 ///
-/// On the CPU `exp` is correctly rounded (`exp_exact`, `f64` polynomial) and
-/// the same on every platform, but `ln` (cross-entropy's loss) still comes
-/// from the platform libm, which does not round alike everywhere (glibc and
-/// Apple differ), so a loss's bits match across thread counts, not across
-/// platforms.
+/// On the CPU, every transcendental in `Exact` mode (`exp`, `ln`, unbounded
+/// `log1p`, `cos`, `sin_cos`, `pow`, `erf`, `tanh`) uses pure-Rust, no-libm
+/// `f64` helpers (`exp_exact`, `ln_exact`, `ln_f64`, `log1p_f64`, `cos_f64`,
+/// `sin_cos_f64`, `pow_f64`, `erf_exact`, `tanh_exact`) rather than platform
+/// `libm`, so CPU `Exact` outputs — including cross-entropy, fused
+/// cross-entropy, GDN log-decay softplus, cosine schedules, and RoPE tables —
+/// are bit-identical across platforms (macOS and Linux) as well as across
+/// thread counts.
+///
+/// **GPU backends under `Numerics::Exact`**:
+/// - `MetalBackend` routes only the 6 fixed-order GEMM ops (`linear_forward`,
+///   `linear_backward`, `linear_backward_input`, `linear_backward_weight`,
+///   `linear_bias_forward`, and non-depthwise `conv2d_forward`) to
+///   [`GemmProvider::TesslFixedOrder`] and fails closed with
+///   [`OjasError::Unsupported`] on every other compute op rather than silently
+///   running fast kernels. Apple GPU fixed-order GEMMs flush subnormal values
+///   (operands, products, partial sums, and results) to zero, so Metal `Exact`
+///   matches CPU `Exact` bit-for-bit only on normal values.
+/// - `CudaBackend` and `WgpuBackend` support only `Numerics::Fast` and reject
+///   `Numerics::Exact` with [`OjasError::Unsupported`].
 ///
 /// `Fast` may fuse multiply-adds, use SIMD intrinsics or a vendor BLAS, and
 /// reorder within a reduction; the bits still must not depend on the thread
@@ -68,7 +91,9 @@ pub enum BackendId {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Numerics {
     #[default]
+    /// `Exact` variant (exact).
     Exact,
+    /// `Fast` variant (fast).
     Fast,
 }
 
@@ -208,6 +233,7 @@ impl GemmProvider {
         matches!(self, Self::CpuReference | Self::TesslFixedOrder)
     }
 
+    /// Executes or returns numerics.
     pub const fn numerics(self) -> Numerics {
         if self.allows_exact() {
             Numerics::Exact
@@ -256,7 +282,9 @@ const _: () = assert!(METAL_MAX_GENERAL_HEAD_DIM <= METAL_MAX_HEAD_DIM);
 
 /// Newton-Schulz coefficients from nanolab `zeropower_via_newtonschulz5`.
 pub const MUON_NS5_A: f64 = 3.4445;
+/// Constant `MUON_NS5_B`.
 pub const MUON_NS5_B: f64 = -4.7750;
+/// Constant `MUON_NS5_C`.
 pub const MUON_NS5_C: f64 = 2.0315;
 
 /// Divisor epsilon inside that Newton-Schulz normalization (`eps: float = 1e-7`).
@@ -523,8 +551,11 @@ pub struct AdamWScalars {
     pub bc1: f64,
     /// `1 - beta2^step`.
     pub bc2: f64,
+    /// Beta1 (`beta1`).
     pub beta1: f64,
+    /// Beta2 (`beta2`).
     pub beta2: f64,
+    /// Eps (`eps`).
     pub eps: f64,
     /// `1 - lr * weight_decay`.
     pub decay: f64,
@@ -640,11 +671,17 @@ impl AdamWScalars {
 /// for both AdamW groups; Muon carries decay 0.1.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AdamWConfig {
+    /// Lr (`lr`).
     pub lr: f64,
+    /// Beta1 (`beta1`).
     pub beta1: f64,
+    /// Beta2 (`beta2`).
     pub beta2: f64,
+    /// Eps (`eps`).
     pub eps: f64,
+    /// Weight decay (`weight_decay`).
     pub weight_decay: f64,
+    /// Gradient scale factor applied by step-provider AdamW (`grad_scale`, default `1.0`).
     pub grad_scale: f64,
 }
 
@@ -662,6 +699,8 @@ impl Default for AdamWConfig {
 }
 
 impl AdamWConfig {
+    /// Construct an AdamW configuration with explicit `lr`, `beta1`, `beta2`, and `eps`,
+    /// defaulting `weight_decay` to `0.0` and `grad_scale` to `1.0`.
     pub fn new(lr: f64, beta1: f64, beta2: f64, eps: f64) -> Self {
         Self {
             lr,
@@ -673,6 +712,8 @@ impl AdamWConfig {
         }
     }
 
+    /// Construct the nanolab-default AdamW configuration (`beta1 = 0.9`, `beta2 = 0.95`,
+    /// `eps = 1e-8`, `grad_scale = 1.0`).
     pub fn nanolab(lr: f64, weight_decay: f64) -> Self {
         Self {
             lr,
@@ -684,11 +725,13 @@ impl AdamWConfig {
         }
     }
 
+    /// Return a copy of this configuration with `weight_decay` set.
     pub fn with_weight_decay(mut self, weight_decay: f64) -> Self {
         self.weight_decay = weight_decay;
         self
     }
 
+    /// Return a copy of this configuration with `grad_scale` set.
     pub fn with_grad_scale(mut self, grad_scale: f64) -> Self {
         self.grad_scale = grad_scale;
         self
@@ -698,7 +741,9 @@ impl AdamWConfig {
 /// Which optimizer call [`crate::BackendCore::optimizer_scratch_bytes`] sizes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OptimizerKind {
+    /// `AdamW` variant (adam w).
     AdamW,
+    /// `MuonNs5` variant (muon ns5).
     MuonNs5,
 }
 
@@ -730,10 +775,15 @@ pub enum Ns5Precision {
 /// `p *= 1 - lr * weight_decay` before the update is added.
 #[derive(Clone, Copy, Debug)]
 pub struct MuonNs5Config {
+    /// Lr (`lr`).
     pub lr: f64,
+    /// Momentum (`momentum`).
     pub momentum: f64,
+    /// Weight decay (`weight_decay`).
     pub weight_decay: f64,
+    /// Nesterov (`nesterov`).
     pub nesterov: bool,
+    /// Ns5 (`ns5`).
     pub ns5: Ns5Precision,
 }
 
@@ -756,9 +806,13 @@ impl MuonNs5Config {
 /// Gradients of the per-head sigmoid output gate.
 #[derive(Clone, Debug)]
 pub struct PerHeadGateGrad {
+    /// Input (`input`).
     pub input: Tensor,
+    /// Weight (`weight`).
     pub weight: Tensor,
+    /// Bias (`bias`).
     pub bias: Tensor,
+    /// Attn out (`attn_out`).
     pub attn_out: Tensor,
 }
 
@@ -808,9 +862,13 @@ pub struct PerHeadGateGrad {
 /// so a field added later does not break the call.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AttentionOpts<'a> {
+    /// Causal (`causal`).
     pub causal: bool,
+    /// Window (`window`).
     pub window: Option<usize>,
+    /// Bias (`bias`).
     pub bias: Option<&'a Tensor>,
+    /// Key lens (`key_lens`).
     pub key_lens: Option<&'a Tensor>,
     /// The score scale; `None` is `1 / sqrt(D)`. See [`attention_scale`].
     pub scale: Option<f32>,
@@ -821,8 +879,11 @@ pub struct AttentionOpts<'a> {
 /// Gradients of [`crate::BackendModule::attention_backward`].
 #[derive(Clone, Debug)]
 pub struct AttentionGrad {
+    /// Q (`q`).
     pub q: Tensor,
+    /// K (`k`).
     pub k: Tensor,
+    /// V (`v`).
     pub v: Tensor,
     /// Shaped like the bias, summed over the extents it broadcast across.
     /// `None` unless the caller asked for it.
@@ -832,8 +893,11 @@ pub struct AttentionGrad {
 /// Gradients of the value-residual blend. `lambda` is the scalar parameter.
 #[derive(Clone, Debug)]
 pub struct ValueResidualGrad {
+    /// Value (`value`).
     pub value: Tensor,
+    /// Value0 (`value0`).
     pub value0: Tensor,
+    /// Lambda (`lambda`).
     pub lambda: Tensor,
 }
 
@@ -865,11 +929,17 @@ pub const METAL_GDN_VALUE_BLOCK: usize = 16;
 /// call, as transformers does.
 #[derive(Clone, Copy, Debug)]
 pub struct GdnInputs<'a> {
+    /// Q (`q`).
     pub q: &'a Tensor,
+    /// K (`k`).
     pub k: &'a Tensor,
+    /// V (`v`).
     pub v: &'a Tensor,
+    /// G (`g`).
     pub g: &'a Tensor,
+    /// Beta (`beta`).
     pub beta: &'a Tensor,
+    /// Initial state (`initial_state`).
     pub initial_state: Option<&'a Tensor>,
 }
 
@@ -890,11 +960,17 @@ pub struct GdnForward {
 /// `initial_state` is `Some` exactly when the forward had one.
 #[derive(Clone, Debug)]
 pub struct GdnGrad {
+    /// Q (`q`).
     pub q: Tensor,
+    /// K (`k`).
     pub k: Tensor,
+    /// V (`v`).
     pub v: Tensor,
+    /// G (`g`).
     pub g: Tensor,
+    /// Beta (`beta`).
     pub beta: Tensor,
+    /// Initial state (`initial_state`).
     pub initial_state: Option<Tensor>,
 }
 
@@ -902,8 +978,11 @@ pub struct GdnGrad {
 /// input.
 #[derive(Clone, Debug)]
 pub struct GatedRmsGrad {
+    /// Input (`input`).
     pub input: Tensor,
+    /// Gate (`gate`).
     pub gate: Tensor,
+    /// Weight (`weight`).
     pub weight: Tensor,
 }
 
@@ -912,8 +991,11 @@ pub struct GatedRmsGrad {
 /// and [`crate::BackendModule::linear_bias_backward`]), each shaped like its operand.
 #[derive(Clone, Debug)]
 pub struct AffineGrad {
+    /// Input (`input`).
     pub input: Tensor,
+    /// Weight (`weight`).
     pub weight: Tensor,
+    /// Bias (`bias`).
     pub bias: Tensor,
 }
 
@@ -921,8 +1003,11 @@ pub struct AffineGrad {
 /// input.
 #[derive(Clone, Debug)]
 pub struct GdnDecayGrad {
+    /// Input (`input`).
     pub input: Tensor,
+    /// A log (`a_log`).
     pub a_log: Tensor,
+    /// Dt bias (`dt_bias`).
     pub dt_bias: Tensor,
 }
 
@@ -1070,8 +1155,26 @@ pub fn refuse_bf16_table(op: &'static str, table: &Tensor) -> Result<(), OjasErr
     }
 }
 
+/// Refuse a `Bf16` operand on a pointwise, residual, RoPE, or data-movement op
+/// on a backend that does not implement native bf16 kernels for that op:
+/// [`OjasError::Dtype`] naming `op`, expecting `F32`, before allocating or
+/// mutating buffers.
+pub fn refuse_bf16_pointwise(op: &'static str, operands: &[&Tensor]) -> Result<(), OjasError> {
+    for t in operands {
+        if t.dtype() == DType::Bf16 {
+            return Err(OjasError::Dtype {
+                op,
+                expected: DType::F32,
+                got: DType::Bf16,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Residency, numerics, casts, and the autocast region.
 pub trait BackendCore {
+    /// Executes or returns id.
     fn id(&self) -> BackendId;
 
     /// Budget this backend charges for outputs and scratch probes.
@@ -1250,6 +1353,31 @@ pub trait BackendCore {
         Ok(out)
     }
 
+    /// A new `F32` tensor holding `tensor`'s values rounded to IEEE-754 f16
+    /// ([`round_f32_to_f16`]), on the same backend.
+    ///
+    /// Mirrors [`Self::cast_bf16`] for [`AutocastMode::F16`].
+    fn cast_f16(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "cast_f16";
+        if tensor.dtype() != DType::F32 {
+            return Err(OjasError::Dtype {
+                op: OP,
+                expected: DType::F32,
+                got: tensor.dtype(),
+            });
+        }
+        refuse_device_cast(OP, tensor)?;
+        let src = tensor.f32_slice()?;
+        let mut out = Tensor::zeros(tensor.shape(), DType::F32, self.budget())?;
+        {
+            let dst = out.f32_slice_mut()?;
+            for (dst, src) in dst.iter_mut().zip(src.iter()) {
+                *dst = round_f32_to_f16(*src);
+            }
+        }
+        Ok(out)
+    }
+
     /// Whether the matmul-class ops take `Bf16` storage as operands.
     ///
     /// The matmul-class ops are [`BackendModule::linear_forward`],
@@ -1295,6 +1423,17 @@ pub trait BackendCore {
         false
     }
 
+    /// Whether this backend computes matmul-class ops natively on 2-byte
+    /// `DType::F16` storage (for example cuBLAS `CUDA_R_16F` tensor-core GEMM)
+    /// without widening operands into an extra 4-byte `F32` scratch buffer.
+    ///
+    /// When `true`, [`crate::Autocast`] in [`AutocastMode::F16`] allocates
+    /// 2-byte `DType::F16` copies via [`Self::to_f16`] instead of 4-byte
+    /// rounded `F32` copies via [`Self::cast_f16`].
+    fn native_f16_compute(&self) -> bool {
+        false
+    }
+
     /// A new `Bf16` tensor holding `tensor`'s `F32` values rounded to nearest
     /// even ([`f32_to_bf16`]), on the same backend.
     ///
@@ -1326,8 +1465,36 @@ pub trait BackendCore {
         Ok(out)
     }
 
-    /// A new `F32` tensor holding `tensor`'s `Bf16` values widened exactly
-    /// ([`bf16_to_f32`]), on the same backend.
+    /// A new `F16` tensor holding `tensor`'s `F32` values rounded to nearest
+    /// even ([`f32_to_f16`]), on the same backend.
+    ///
+    /// An `F16` input is returned as a shared clone. Any other dtype is
+    /// [`OjasError::Dtype`]. The default converts a contiguous host tensor and
+    /// refuses a device tensor with [`OjasError::Unsupported`]; it does not download.
+    fn to_f16(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "to_f16";
+        match tensor.dtype() {
+            DType::F16 => return Ok(tensor.clone()),
+            DType::F32 => {}
+            got => {
+                return Err(OjasError::Dtype {
+                    op: OP,
+                    expected: DType::F32,
+                    got,
+                })
+            }
+        }
+        refuse_device_cast(OP, tensor)?;
+        let src = tensor.f32_slice()?;
+        let mut out = Tensor::zeros(tensor.shape(), DType::F16, self.budget())?;
+        for (dst, src) in out.f16_slice_mut()?.iter_mut().zip(src) {
+            *dst = f32_to_f16(*src);
+        }
+        Ok(out)
+    }
+
+    /// A new `F32` tensor holding `tensor`'s `Bf16` or `F16` values widened
+    /// exactly ([`bf16_to_f32`] / [`f16_to_f32`]), on the same backend.
     ///
     /// An `F32` input is returned as a shared clone. Any other dtype is
     /// [`OjasError::Dtype`]. The default converts a contiguous host tensor and
@@ -1336,7 +1503,7 @@ pub trait BackendCore {
         const OP: &str = "to_f32";
         match tensor.dtype() {
             DType::F32 => return Ok(tensor.clone()),
-            DType::Bf16 => {}
+            DType::Bf16 | DType::F16 => {}
             got => {
                 return Err(OjasError::Dtype {
                     op: OP,
@@ -1346,27 +1513,39 @@ pub trait BackendCore {
             }
         }
         refuse_device_cast(OP, tensor)?;
-        let src = tensor.bf16_slice()?;
         let mut out = Tensor::zeros(tensor.shape(), DType::F32, self.budget())?;
-        for (dst, src) in out.f32_slice_mut()?.iter_mut().zip(src) {
-            *dst = bf16_to_f32(*src);
+        match tensor.dtype() {
+            DType::Bf16 => {
+                let src = tensor.bf16_slice()?;
+                for (dst, src) in out.f32_slice_mut()?.iter_mut().zip(src) {
+                    *dst = bf16_to_f32(*src);
+                }
+            }
+            DType::F16 => {
+                let src = tensor.f16_slice()?;
+                for (dst, src) in out.f32_slice_mut()?.iter_mut().zip(src) {
+                    *dst = f16_to_f32(*src);
+                }
+            }
+            _ => unreachable!(),
         }
         Ok(out)
     }
 
     /// Enter an autocast region.
     ///
-    /// [`AutocastMode::Off`] is a no-op guard. [`AutocastMode::Bf16`] is
-    /// [`OjasError::Unsupported`] unless the backend is [`crate::Autocast`],
-    /// which owns the region stack.
+    /// [`AutocastMode::Off`] is a no-op guard. [`AutocastMode::Bf16`] and
+    /// [`AutocastMode::F16`] are [`OjasError::Unsupported`] unless the backend
+    /// is [`crate::Autocast`], which owns the region stack.
     fn autocast_region(&self, mode: AutocastMode) -> Result<AutocastGuard, OjasError> {
         match mode {
             AutocastMode::Off => Ok(AutocastGuard::noop()),
-            AutocastMode::Bf16 => Err(OjasError::Unsupported {
+            AutocastMode::Bf16 | AutocastMode::F16 => Err(OjasError::Unsupported {
                 op: "autocast_region",
                 detail: format!(
-                    "{:?} backend has no bf16 autocast region; wrap it in Autocast",
-                    self.id()
+                    "{:?} backend has no {:?} autocast region; wrap it in Autocast",
+                    self.id(),
+                    mode
                 ),
             }),
         }
@@ -1419,10 +1598,13 @@ pub trait BackendFloat: BackendCore + BackendModule {
         Err(unsupported_op(self.id(), "sigmoid_backward"))
     }
 
+    /// Executes or returns silu forward.
     fn silu_forward(&self, input: &Tensor) -> Result<Tensor, OjasError>;
 
+    /// Executes or returns silu backward.
     fn silu_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError>;
 
+    /// Executes or returns mul forward.
     fn mul_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError>;
 
     /// `(grad_a, grad_b)`.
@@ -1433,6 +1615,7 @@ pub trait BackendFloat: BackendCore + BackendModule {
         grad_output: &Tensor,
     ) -> Result<(Tensor, Tensor), OjasError>;
 
+    /// Executes or returns residual add forward.
     fn residual_add_forward(&self, x: &Tensor, y: &Tensor) -> Result<Tensor, OjasError>;
 
     /// `(grad_x, grad_y)` for an unbroadcast add.
@@ -1946,14 +2129,14 @@ pub trait BackendFloat: BackendCore + BackendModule {
         Err(unsupported_op(self.id(), "dropout_backward"))
     }
 
-    /// Elementwise `a - b` with numpy broadcasting. [`crate::broadcast_sub_forward_dims`] validates.
+    /// Elementwise `a - b` with numpy broadcasting. [`crate::shapes::broadcast_sub_forward_dims`] validates.
     fn broadcast_sub_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
         let _ = (a, b);
         Err(unsupported_op(self.id(), "broadcast_sub_forward"))
     }
 
     /// Gradients `(grad_a, grad_b)` of [`Self::broadcast_sub_forward`].
-    /// [`crate::broadcast_sub_backward_dims`] validates.
+    /// [`crate::shapes::broadcast_sub_backward_dims`] validates.
     fn broadcast_sub_backward(
         &self,
         a: &Tensor,
@@ -1965,14 +2148,14 @@ pub trait BackendFloat: BackendCore + BackendModule {
     }
 
     /// Elementwise `a / b` with numpy broadcasting. Zero or non-finite quotients
-    /// are [`OjasError::NonFinite`]. [`crate::broadcast_div_forward_dims`] validates.
+    /// are [`OjasError::NonFinite`]. [`crate::shapes::broadcast_div_forward_dims`] validates.
     fn broadcast_div_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
         let _ = (a, b);
         Err(unsupported_op(self.id(), "broadcast_div_forward"))
     }
 
     /// Gradients `(grad_a, grad_b)` of [`Self::broadcast_div_forward`].
-    /// [`crate::broadcast_div_backward_dims`] validates.
+    /// [`crate::shapes::broadcast_div_backward_dims`] validates.
     fn broadcast_div_backward(
         &self,
         a: &Tensor,
@@ -1983,38 +2166,38 @@ pub trait BackendFloat: BackendCore + BackendModule {
         Err(unsupported_op(self.id(), "broadcast_div_backward"))
     }
 
-    /// Elementwise `|input|`. [`crate::abs_forward_dims`] validates.
+    /// Elementwise `|input|`. [`crate::shapes::abs_forward_dims`] validates.
     fn abs_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         let _ = input;
         Err(unsupported_op(self.id(), "abs_forward"))
     }
 
-    /// `sign(input) * grad_output` (0 at 0). [`crate::abs_backward_dims`] validates.
+    /// `sign(input) * grad_output` (0 at 0). [`crate::shapes::abs_backward_dims`] validates.
     fn abs_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
         let _ = (input, grad_output);
         Err(unsupported_op(self.id(), "abs_backward"))
     }
 
-    /// Elementwise `-input`. [`crate::neg_forward_dims`] validates.
+    /// Elementwise `-input`. [`crate::shapes::neg_forward_dims`] validates.
     fn neg_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         let _ = input;
         Err(unsupported_op(self.id(), "neg_forward"))
     }
 
-    /// Elementwise `-grad_output`. [`crate::neg_backward_dims`] validates.
+    /// Elementwise `-grad_output`. [`crate::shapes::neg_backward_dims`] validates.
     fn neg_backward(&self, grad_output: &Tensor) -> Result<Tensor, OjasError> {
         let _ = grad_output;
         Err(unsupported_op(self.id(), "neg_backward"))
     }
 
-    /// Elementwise clamp of `input` to `[min, max]`. [`crate::clamp_forward_dims`] validates.
+    /// Elementwise clamp of `input` to `[min, max]`. [`crate::shapes::clamp_forward_dims`] validates.
     fn clamp_forward(&self, input: &Tensor, min: f32, max: f32) -> Result<Tensor, OjasError> {
         let _ = (input, min, max);
         Err(unsupported_op(self.id(), "clamp_forward"))
     }
 
     /// Gradient of [`Self::clamp_forward`]: `grad_output` where `min <= input <= max`, else `0`.
-    /// [`crate::clamp_backward_dims`] validates.
+    /// [`crate::shapes::clamp_backward_dims`] validates.
     fn clamp_backward(
         &self,
         input: &Tensor,
@@ -2026,14 +2209,14 @@ pub trait BackendFloat: BackendCore + BackendModule {
         Err(unsupported_op(self.id(), "clamp_backward"))
     }
 
-    /// Maximum of `input` over `axis`, removing that axis. [`crate::reduce_max_dims`] validates.
+    /// Maximum of `input` over `axis`, removing that axis. [`crate::shapes::reduce_max_dims`] validates.
     fn reduce_max(&self, input: &Tensor, axis: usize) -> Result<Tensor, OjasError> {
         let _ = (input, axis);
         Err(unsupported_op(self.id(), "reduce_max"))
     }
 
     /// Gradient of [`Self::reduce_max`] w.r.t. `input` (ties routed to lowest index).
-    /// [`crate::reduce_max_backward_dims`] validates.
+    /// [`crate::shapes::reduce_max_backward_dims`] validates.
     fn reduce_max_backward(
         &self,
         input: &Tensor,
@@ -2044,14 +2227,14 @@ pub trait BackendFloat: BackendCore + BackendModule {
         Err(unsupported_op(self.id(), "reduce_max_backward"))
     }
 
-    /// Minimum of `input` over `axis`, removing that axis. [`crate::reduce_min_dims`] validates.
+    /// Minimum of `input` over `axis`, removing that axis. [`crate::shapes::reduce_min_dims`] validates.
     fn reduce_min(&self, input: &Tensor, axis: usize) -> Result<Tensor, OjasError> {
         let _ = (input, axis);
         Err(unsupported_op(self.id(), "reduce_min"))
     }
 
     /// Gradient of [`Self::reduce_min`] w.r.t. `input` (ties routed to lowest index).
-    /// [`crate::reduce_min_backward_dims`] validates.
+    /// [`crate::shapes::reduce_min_backward_dims`] validates.
     fn reduce_min_backward(
         &self,
         input: &Tensor,
@@ -2063,7 +2246,7 @@ pub trait BackendFloat: BackendCore + BackendModule {
     }
 
     /// Numerically stable `log(softmax(input))` over the last axis.
-    /// [`crate::log_softmax_forward_dims`] validates.
+    /// [`crate::shapes::log_softmax_forward_dims`] validates.
     fn log_softmax_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         let _ = input;
         Err(unsupported_op(self.id(), "log_softmax_forward"))
@@ -2071,7 +2254,7 @@ pub trait BackendFloat: BackendCore + BackendModule {
 
     /// Gradient of [`Self::log_softmax_forward`] given `output = log_softmax(input)`:
     /// `grad_output - exp(output) * sum(grad_output)`.
-    /// [`crate::log_softmax_backward_dims`] validates.
+    /// [`crate::shapes::log_softmax_backward_dims`] validates.
     fn log_softmax_backward(
         &self,
         output: &Tensor,
@@ -2091,21 +2274,31 @@ pub trait BackendInt: BackendCore {
     /// least `cols` rows without reading the ids back. Validate with
     /// [`crate::shapes::argmax_rows_dims`].
     ///
-    /// The default reads `x` to the host (for a device tensor, a readback
-    /// and a [`crate::BackendCore::sync`]), scans it there, and returns a host tensor
-    /// charged to this backend's budget.
+    /// The default runs on the host for [`BackendId::Cpu`] with host tensors
+    /// and returns a host tensor charged to this backend's budget. For any
+    /// device tensor or non-CPU backend it fails closed with
+    /// [`OjasError::Unsupported`] without reading the tensor back.
     fn argmax_rows(&self, x: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "argmax_rows";
         let (rows, cols) = crate::shapes::argmax_rows_dims(x)?;
-        let host = match x.device() {
-            None => x.clone(),
-            Some(_) => {
-                let host = self.download(x)?;
-                self.sync()?;
-                host
-            }
-        };
-        let values = host.to_f32_vec()?;
+        if let Some(found) = x.device() {
+            return Err(OjasError::Unsupported {
+                op: OP,
+                detail: format!(
+                    "{found:?} tensor is not downloaded for {OP}; there is no CPU fallback"
+                ),
+            });
+        }
+        if self.id() != BackendId::Cpu {
+            return Err(OjasError::Unsupported {
+                op: OP,
+                detail: format!(
+                    "{:?} backend does not implement {OP}; there is no CPU fallback",
+                    self.id()
+                ),
+            });
+        }
+        let values = x.to_f32_vec()?;
         let mut ids = Vec::with_capacity(rows);
         for row in values.chunks_exact(cols) {
             let mut best = 0usize;
@@ -2130,28 +2323,38 @@ pub trait BackendInt: BackendCore {
     /// `(values, ids)`: `F32` `[rows, k]` and `U32` `[rows, k]`, every id
     /// `< cols`. Any NaN or `+inf` in a row is
     /// `OjasError::NonFinite` (a device backend may report it at the next sync);
-    /// `-inf` is a value (a masked logit). Validate with `topk_rows_dims`. The default
-    /// downloads `x` and selects on the host.
+    /// `-inf` is a value (a masked logit). Validate with `topk_rows_dims`.
     ///
     /// As with [`crate::BackendInt::argmax_rows`], a backend may let the ids index an
     /// `embedding_forward` table of at least `cols` rows without reading them
     /// back. A device kernel may refuse a large `k` as
-    /// [`OjasError::Unsupported`] (Metal and wgpu take `k <= 1024`). The
-    /// default's host scan is `O(cols + k log k)` per row (a
-    /// selection, then a sort of the `k` leaders), and its two results are
-    /// host tensors charged to this backend's budget.
+    /// [`OjasError::Unsupported`] (CUDA, Metal and wgpu take `k <= 1024`). The
+    /// default runs on the host for [`BackendId::Cpu`] with host tensors
+    /// (`O(cols + k log k)` per row: a selection, then a sort of the `k`
+    /// leaders, returning two host tensors charged to this backend's budget),
+    /// and fails closed with [`OjasError::Unsupported`] for any device tensor
+    /// or non-CPU backend without reading the tensor back.
     fn topk_rows(&self, x: &Tensor, k: usize) -> Result<(Tensor, Tensor), OjasError> {
         const OP: &str = "topk_rows";
         let (rows, cols) = crate::shapes::topk_rows_dims(x, k)?;
-        let host = match x.device() {
-            None => x.clone(),
-            Some(_) => {
-                let host = self.download(x)?;
-                self.sync()?;
-                host
-            }
-        };
-        let values = host.to_f32_vec()?;
+        if let Some(found) = x.device() {
+            return Err(OjasError::Unsupported {
+                op: OP,
+                detail: format!(
+                    "{found:?} tensor is not downloaded for {OP}; there is no CPU fallback"
+                ),
+            });
+        }
+        if self.id() != BackendId::Cpu {
+            return Err(OjasError::Unsupported {
+                op: OP,
+                detail: format!(
+                    "{:?} backend does not implement {OP}; there is no CPU fallback",
+                    self.id()
+                ),
+            });
+        }
+        let values = x.to_f32_vec()?;
         // `rows * k <= rows * cols`, the element count of `x`.
         let mut top_values = Vec::with_capacity(rows * k);
         let mut top_ids = Vec::with_capacity(rows * k);
@@ -2197,6 +2400,7 @@ pub trait BackendModule: BackendCore {
         grad_output: &Tensor,
     ) -> Result<Tensor, OjasError>;
 
+    /// Executes or returns linear forward.
     fn linear_forward(&self, input: &Tensor, weight: &Tensor) -> Result<Tensor, OjasError>;
 
     /// `(grad_input, grad_weight)`.
@@ -2254,6 +2458,7 @@ pub trait BackendModule: BackendCore {
             .map(|(_, grad_weight)| grad_weight)
     }
 
+    /// Executes or returns rms norm forward.
     fn rms_norm_forward(
         &self,
         input: &Tensor,
@@ -2270,6 +2475,7 @@ pub trait BackendModule: BackendCore {
         eps: f32,
     ) -> Result<(Tensor, Tensor), OjasError>;
 
+    /// Executes or returns rope half split forward.
     fn rope_half_split_forward(
         &self,
         x: &Tensor,
@@ -2277,6 +2483,7 @@ pub trait BackendModule: BackendCore {
         sin: &Tensor,
     ) -> Result<Tensor, OjasError>;
 
+    /// Executes or returns rope half split backward.
     fn rope_half_split_backward(
         &self,
         grad_output: &Tensor,
@@ -2284,6 +2491,7 @@ pub trait BackendModule: BackendCore {
         sin: &Tensor,
     ) -> Result<Tensor, OjasError>;
 
+    /// Executes or returns rms qk norm forward.
     fn rms_qk_norm_forward(
         &self,
         q: &Tensor,
@@ -2456,6 +2664,7 @@ pub trait BackendModule: BackendCore {
         Err(unsupported_op(self.id(), "attention_backward"))
     }
 
+    /// Executes or returns per head sigmoid gate forward.
     fn per_head_sigmoid_gate_forward(
         &self,
         input: &Tensor,
@@ -2464,6 +2673,7 @@ pub trait BackendModule: BackendCore {
         attn_out: &Tensor,
     ) -> Result<Tensor, OjasError>;
 
+    /// Executes or returns per head sigmoid gate backward.
     fn per_head_sigmoid_gate_backward(
         &self,
         input: &Tensor,
@@ -2503,6 +2713,7 @@ pub trait BackendModule: BackendCore {
         self.per_head_sigmoid_gate_backward(input, weight, bias, attn_out, grad_output)
     }
 
+    /// Executes or returns value residual blend forward.
     fn value_residual_blend_forward(
         &self,
         value: &Tensor,
@@ -2510,6 +2721,7 @@ pub trait BackendModule: BackendCore {
         lambda: &Tensor,
     ) -> Result<Tensor, OjasError>;
 
+    /// Executes or returns value residual blend backward.
     fn value_residual_blend_backward(
         &self,
         value: &Tensor,
@@ -3617,6 +3829,19 @@ pub trait BackendOptim: BackendCore + BackendFloat + BackendModule {
         Ok(())
     }
 
+    /// Check that every element of every gradient tensor in `grads` is finite
+    /// and, when `max_abs` is `Some(limit)`, satisfies `|v| <= limit`.
+    ///
+    /// Executes on-device without downloading gradients to the host. Returns
+    /// `Ok(())` when all elements pass, or `Err(OjasError::NonFinite { op: "check_grads_finite" })`
+    /// if any element fails (or if a prior deferred device fault is pending).
+    /// Validate at the boundary with [`crate::shapes::check_grads_finite_dims`].
+    /// The default refuses with [`OjasError::Unsupported`].
+    fn check_grads_finite(&self, grads: &[&Tensor], max_abs: Option<f32>) -> Result<(), OjasError> {
+        let _ = (grads, max_abs);
+        Err(unsupported_op(self.id(), "check_grads_finite"))
+    }
+
     /// One matrix. Newton-Schulz runs at `config.ns5` ([`Ns5Precision`]). A
     /// backend without a [`Ns5Precision::Bf16`] path refuses it with
     /// [`OjasError::Unsupported`] before it charges or writes anything. `step`
@@ -3801,6 +4026,7 @@ macro_rules! with_backend_methods {
             op fn clip_grad_norm(&self, grads: &mut [$crate::Tensor], max_norm: f32) -> Result<f32, $crate::OjasError>;
             op fn adamw_step(&self, param: &mut $crate::Tensor, grad: &$crate::Tensor, moment1: &mut $crate::Tensor, moment2: &mut $crate::Tensor, step: u64, config: $crate::AdamWConfig) -> Result<(), $crate::OjasError>;
             op fn adamw_step_batch(&self, entries: &mut [$crate::AdamWBatchEntry<'_>], step: u64, grad_scale: f32) -> Result<(), $crate::OjasError>;
+            op fn check_grads_finite(&self, grads: &[&$crate::Tensor], max_abs: Option<f32>) -> Result<(), $crate::OjasError>;
             op fn muon_ns5_step(&self, param: &mut $crate::Tensor, grad: &$crate::Tensor, momentum: &mut $crate::Tensor, config: $crate::MuonNs5Config) -> Result<(), $crate::OjasError>;
             pure fn optimizer_scratch_bytes(&self, kind: $crate::OptimizerKind, rows: usize, cols: usize) -> Result<Option<u64>, $crate::OjasError>;
             op fn sync(&self) -> Result<(), $crate::OjasError>;
@@ -3863,9 +4089,12 @@ macro_rules! with_backend_methods {
             op fn argmax_rows(&self, x: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn topk_rows(&self, x: &$crate::Tensor, k: usize) -> Result<($crate::Tensor, $crate::Tensor), $crate::OjasError>;
             op fn cast_bf16(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn cast_f16(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             pure fn bf16_operands(&self) -> bool;
             pure fn native_bf16_compute(&self) -> bool;
+            pure fn native_f16_compute(&self) -> bool;
             op fn to_bf16(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn to_f16(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn to_f32(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn autocast_region(&self, mode: $crate::AutocastMode) -> Result<$crate::AutocastGuard, $crate::OjasError>;
             pure fn autocast_mode(&self) -> Result<$crate::AutocastMode, $crate::OjasError>;
@@ -3884,6 +4113,7 @@ pub use backend_method_names::BACKEND_OP_METHODS;
 mod backend_method_names {
     macro_rules! names {
         ({} $($kind:ident fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> $ret:ty;)*) => {
+            /// Constant `BACKEND_METHODS`.
             pub const BACKEND_METHODS: &[&str] = &[$(stringify!($name)),*];
         };
     }
@@ -3924,6 +4154,7 @@ mod backend_method_names {
         }
         out
     };
+    /// Constant `BACKEND_OP_METHODS`.
     pub const BACKEND_OP_METHODS: &[&str] = &OP_ARRAY;
 }
 
@@ -3965,11 +4196,14 @@ macro_rules! emit_in_group {
     (core, sync, $($then:tt)*) => { $($then)* };
     (core, bf16_operands, $($then:tt)*) => { $($then)* };
     (core, native_bf16_compute, $($then:tt)*) => { $($then)* };
+    (core, native_f16_compute, $($then:tt)*) => { $($then)* };
     (core, autocast_region, $($then:tt)*) => { $($then)* };
     (core, autocast_mode, $($then:tt)*) => { $($then)* };
     (core, to_bf16, $($then:tt)*) => { $($then)* };
+    (core, to_f16, $($then:tt)*) => { $($then)* };
     (core, to_f32, $($then:tt)*) => { $($then)* };
     (core, cast_bf16, $($then:tt)*) => { $($then)* };
+    (core, cast_f16, $($then:tt)*) => { $($then)* };
     (core, optimizer_scratch_bytes, $($then:tt)*) => { $($then)* };
     (float, permute, $($then:tt)*) => { $($then)* };
     (float, sigmoid_forward, $($then:tt)*) => { $($then)* };
@@ -4127,6 +4361,7 @@ macro_rules! emit_in_group {
     (optim, adamw_step, $($then:tt)*) => { $($then)* };
     (optim, adamw_step_scaled, $($then:tt)*) => { $($then)* };
     (optim, adamw_step_batch, $($then:tt)*) => { $($then)* };
+    (optim, check_grads_finite, $($then:tt)*) => { $($then)* };
     (optim, muon_ns5_step, $($then:tt)*) => { $($then)* };
     // A method of another group emits nothing. One arm per known group, so
     // a misspelled target group falls through to the `compile_error!` below
@@ -4265,8 +4500,7 @@ impl<B: Backend + ?Sized> BackendOptim for &B {
     );
 }
 
-/// An `Arc` of a backend is a backend, for backends that are not `Clone`
-/// (for example `WgpuBackend`) shared across sessions.
+/// An `Arc` of a backend is a backend, for backends shared across sessions via `Arc`.
 impl<B: Backend + ?Sized> BackendCore for std::sync::Arc<B> {
     with_backend_methods!(
         forward_backend_methods,
@@ -4305,10 +4539,15 @@ impl<B: Backend + ?Sized> BackendOptim for std::sync::Arc<B> {
 /// One entry in a batched [`BackendOptim::adamw_step_batch`] call: its
 /// parameter, gradient, moments, and per-entry hyperparameters.
 pub struct AdamWBatchEntry<'a> {
+    /// Param (`param`).
     pub param: &'a mut Tensor,
+    /// Grad (`grad`).
     pub grad: &'a Tensor,
+    /// Moment1 (`moment1`).
     pub moment1: &'a mut Tensor,
+    /// Moment2 (`moment2`).
     pub moment2: &'a mut Tensor,
+    /// Config (`config`).
     pub config: AdamWConfig,
 }
 
@@ -4350,7 +4589,9 @@ pub fn adamw_step_batch_via_scale_grad<B: Backend + ?Sized>(
 /// vocabulary in 8,192-column chunks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CeChunk {
+    /// Rows (`rows`).
     pub rows: usize,
+    /// Cols (`cols`).
     pub cols: usize,
 }
 
@@ -4359,7 +4600,9 @@ pub struct CeChunk {
 /// for `weight`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CeGrads {
+    /// Input (`input`).
     pub input: bool,
+    /// Weight (`weight`).
     pub weight: bool,
 }
 
@@ -4401,8 +4644,11 @@ impl CeGrads {
 /// exactly when its [`CeGrads`] flag was set.
 #[derive(Debug)]
 pub struct LinearCe {
+    /// Loss (`loss`).
     pub loss: Tensor,
+    /// Grad input (`grad_input`).
     pub grad_input: Option<Tensor>,
+    /// Grad weight (`grad_weight`).
     pub grad_weight: Option<Tensor>,
 }
 
@@ -5047,6 +5293,9 @@ pub(crate) mod tests {
         fn native_bf16_compute(&self) -> bool {
             true
         }
+        fn native_f16_compute(&self) -> bool {
+            true
+        }
         fn optimizer_scratch_bytes(
             &self,
             _: OptimizerKind,
@@ -5243,6 +5492,7 @@ pub(crate) mod tests {
             op(backend.clip_grad_norm(std::slice::from_mut(&mut m), 1.0)),
             op(backend.adamw_step(&mut m, &t, &mut m2, &mut m3, 0, adamw)),
             op(backend.adamw_step_batch(&mut [], 0, 1.0)),
+            op(backend.check_grads_finite(&[], None)),
             op(backend.muon_ns5_step(&mut m, &t, &mut m2, muon)),
             op(backend.optimizer_scratch_bytes(OptimizerKind::MuonNs5, 1, 1)),
             op(backend.sync()),
@@ -5304,7 +5554,9 @@ pub(crate) mod tests {
             op(backend.argmax_rows(&t)),
             op(backend.topk_rows(&t, 1)),
             op(backend.cast_bf16(&t)),
+            op(backend.cast_f16(&t)),
             op(backend.to_bf16(&t)),
+            op(backend.to_f16(&t)),
             op(backend.to_f32(&t)),
             op(backend.autocast_region(AutocastMode::Off).map(drop)),
             op(backend.autocast_mode().map(drop)),
@@ -5414,6 +5666,7 @@ pub(crate) mod tests {
             "clip_grad_norm",
             "adamw_step",
             "adamw_step_batch",
+            "check_grads_finite",
             "muon_ns5_step",
             "optimizer_scratch_bytes",
             "sync",
@@ -5475,7 +5728,9 @@ pub(crate) mod tests {
             "argmax_rows",
             "topk_rows",
             "cast_bf16",
+            "cast_f16",
             "to_bf16",
+            "to_f16",
             "to_f32",
             "autocast_region",
             "autocast_mode",
@@ -5489,6 +5744,7 @@ pub(crate) mod tests {
             "capabilities",
             "bf16_operands",
             "native_bf16_compute",
+            "native_f16_compute",
         ];
         let mut called: Vec<&str> = expected.iter().chain(&accessors).copied().collect();
         let mut listed: Vec<&str> = crate::BACKEND_METHODS.to_vec();
@@ -5523,6 +5779,10 @@ pub(crate) mod tests {
             backend.native_bf16_compute(),
             "native_bf16_compute did not reach inner"
         );
+        assert!(
+            backend.native_f16_compute(),
+            "native_f16_compute did not reach inner"
+        );
         assert!(std::ptr::eq(backend.budget(), budget));
         // The four accessors plus every op above.
         accessors.len() + reached.len()
@@ -5551,11 +5811,14 @@ pub(crate) mod tests {
                     "sync",
                     "bf16_operands",
                     "native_bf16_compute",
+                    "native_f16_compute",
                     "autocast_region",
                     "autocast_mode",
                     "to_bf16",
+                    "to_f16",
                     "to_f32",
                     "cast_bf16",
+                    "cast_f16",
                     "optimizer_scratch_bytes",
                 ],
             ),
@@ -5727,6 +5990,7 @@ pub(crate) mod tests {
                     "adamw_step",
                     "adamw_step_scaled",
                     "adamw_step_batch",
+                    "check_grads_finite",
                     "muon_ns5_step",
                 ],
             ),
@@ -5907,6 +6171,10 @@ pub(crate) mod tests {
             }
             other => panic!("{want}: expected Unsupported, got {other:?}"),
         };
+        refused(
+            backend.check_grads_finite(&[&x], None),
+            "check_grads_finite",
+        );
         refused(
             backend
                 .linear_cross_entropy_mean(&x, &x, &ids, None, chunk, CeGrads::BOTH)
@@ -6452,5 +6720,102 @@ pub(crate) mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn default_backend_int_fails_closed_on_device_tensors_and_non_cpu_backends() {
+        use std::sync::atomic::Ordering;
+
+        let budget = Budget::new(1 << 12);
+        let cpu = NoUpload {
+            id: BackendId::Cpu,
+            budget: budget.clone(),
+        };
+        let cuda = NoUpload {
+            id: BackendId::Cuda,
+            budget: budget.clone(),
+        };
+        let metal = NoUpload {
+            id: BackendId::Metal,
+            budget: budget.clone(),
+        };
+
+        // Host path on BackendId::Cpu continues to work with exact tie-breaking and -inf rules.
+        let host =
+            Tensor::from_f32(&[-0.0, 0.0, -1.0, f32::NEG_INFINITY], &[2, 2], &budget).unwrap();
+        let argmax_host = Tensor::from_f32(&[-0.0, 0.0, 2.0, 2.0], &[2, 2], &budget).unwrap();
+        assert_eq!(
+            cpu.argmax_rows(&argmax_host).unwrap().u32_slice().unwrap(),
+            &[0, 0]
+        );
+        let (top_v, top_i) = cpu.topk_rows(&host, 2).unwrap();
+        assert_eq!(top_i.u32_slice().unwrap(), &[0, 1, 0, 1]);
+        assert_eq!(
+            top_v.to_f32_vec().unwrap()[0].to_bits(),
+            (-0.0f32).to_bits()
+        );
+        assert_eq!(top_v.to_f32_vec().unwrap()[1].to_bits(), 0.0f32.to_bits());
+        assert_eq!(top_v.to_f32_vec().unwrap()[2], -1.0);
+        assert_eq!(top_v.to_f32_vec().unwrap()[3], f32::NEG_INFINITY);
+
+        // Device tensor must be refused without any readback on both CPU and non-CPU backends.
+        let device = Arc::new(CountingDev {
+            reads: std::sync::atomic::AtomicU64::new(0),
+        });
+        let device_tensor =
+            Tensor::from_device(device.clone(), &[1, 1], DType::F32, &budget).unwrap();
+        for b in [&cpu, &cuda, &metal] {
+            assert!(matches!(
+                b.argmax_rows(&device_tensor),
+                Err(OjasError::Unsupported {
+                    op: "argmax_rows",
+                    ..
+                })
+            ));
+            assert!(matches!(
+                b.topk_rows(&device_tensor, 1),
+                Err(OjasError::Unsupported {
+                    op: "topk_rows",
+                    ..
+                })
+            ));
+        }
+        assert_eq!(device.reads.load(Ordering::Relaxed), 0);
+
+        // Non-CPU backends must also refuse host tensors instead of falling back to CPU.
+        for b in [&cuda, &metal] {
+            assert!(matches!(
+                b.argmax_rows(&argmax_host),
+                Err(OjasError::Unsupported {
+                    op: "argmax_rows",
+                    ..
+                })
+            ));
+            assert!(matches!(
+                b.topk_rows(&host, 1),
+                Err(OjasError::Unsupported {
+                    op: "topk_rows",
+                    ..
+                })
+            ));
+        }
+
+        // Shape and range validation still runs before the fail-closed Unsupported refusal.
+        let rank1 = Tensor::from_f32(&[1.0], &[1], &budget).unwrap();
+        assert!(matches!(
+            cuda.argmax_rows(&rank1),
+            Err(OjasError::Shape {
+                op: "argmax_rows",
+                ..
+            })
+        ));
+        assert!(matches!(
+            cuda.topk_rows(&host, 0),
+            Err(OjasError::OutOfRange {
+                op: "topk_rows",
+                ..
+            })
+        ));
+        assert_eq!(device.reads.load(Ordering::Relaxed), 0);
     }
 }

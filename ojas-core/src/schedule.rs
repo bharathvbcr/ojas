@@ -29,10 +29,18 @@ pub const MAX_LOSS_POINTS: u64 = 5_000_000;
 /// Largest integer that is exact in `f64`. `step + 1` must stay inside it.
 const F64_INT_MAX: u64 = 1 << 53;
 
+/// Errors returned when constructing or evaluating an [`LrSchedule`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScheduleError {
+    /// Invalid schedule configuration or parameter value.
     Invalid(String),
-    PastEnd { step: u64, total: u64 },
+    /// Requested step is past the end of the schedule.
+    PastEnd {
+        /// Requested 0-based optimizer step index.
+        step: u64,
+        /// Total number of scheduled steps.
+        total: u64,
+    },
 }
 
 impl fmt::Display for ScheduleError {
@@ -58,7 +66,10 @@ pub enum Decay {
     Cosine,
     /// Warmup-stable-decay: holds the peak until `total - trunc(decay_frac * total)`,
     /// then decays linearly toward `min_lr`.
-    Wsd { decay_frac: f64 },
+    Wsd {
+        /// Fraction of total steps spent in the final linear decay phase (`[0, 1]`).
+        decay_frac: f64,
+    },
     /// The peak, held to the last step.
     Constant,
     /// `1 - x`: straight down toward `min_lr`, which the last step approaches but does not reach.
@@ -66,7 +77,12 @@ pub enum Decay {
     /// `gamma^k`, `k = (step - warmup) / every` (integer division): the rate is multiplied by
     /// `gamma` every `every` steps. Evaluated with `f64::powi`, not with a Python `**` oracle;
     /// the two may differ in the last bit.
-    Step { every: u64, gamma: f64 },
+    Step {
+        /// Number of post-warmup steps between multiplicative decay events (`> 0`).
+        every: u64,
+        /// Multiplicative decay factor in `(0, 1]`.
+        gamma: f64,
+    },
 }
 
 impl Decay {
@@ -125,10 +141,12 @@ impl CosineSchedule {
         })
     }
 
+    /// Number of linear warmup steps.
     pub fn warmup_steps(self) -> u64 {
         self.warmup_steps
     }
 
+    /// Total number of scheduled steps.
     pub fn total_steps(self) -> u64 {
         self.total_steps
     }
@@ -149,6 +167,8 @@ pub struct WsdSchedule {
 }
 
 impl WsdSchedule {
+    /// Construct a new WSD schedule. `total_steps` must be non-zero, `decay_frac` in `[0, 1]`,
+    /// and both step counts exact in `f64`.
     pub fn new(warmup_steps: u64, total_steps: u64, decay_frac: f64) -> Result<Self, OjasError> {
         const OP: &str = "wsd_schedule";
         if total_steps == 0 {
@@ -172,14 +192,17 @@ impl WsdSchedule {
         })
     }
 
+    /// Number of linear warmup steps.
     pub fn warmup_steps(self) -> u64 {
         self.warmup_steps
     }
 
+    /// Total number of scheduled steps.
     pub fn total_steps(self) -> u64 {
         self.total_steps
     }
 
+    /// Fraction of total steps spent in the final linear decay phase.
     pub fn decay_frac(self) -> f64 {
         self.decay_frac
     }
@@ -324,22 +347,27 @@ impl LrSchedule {
         Self::new(lr, steps, (steps / 20).max(1), min_lr)
     }
 
+    /// Peak learning rate reached at the end of warmup.
     pub fn peak_lr(&self) -> f64 {
         self.peak_lr
     }
 
+    /// Total number of scheduled steps.
     pub fn total_steps(&self) -> u64 {
         self.total_steps
     }
 
+    /// Number of linear warmup steps.
     pub fn warmup_steps(&self) -> u64 {
         self.warmup_steps
     }
 
+    /// Minimum learning rate floor.
     pub fn min_lr(&self) -> f64 {
         self.min_lr
     }
 
+    /// Post-warmup decay mode.
     pub fn decay(&self) -> Decay {
         self.decay
     }
@@ -360,7 +388,7 @@ impl LrSchedule {
         let span = self.total_steps - self.warmup_steps;
         let progress = (step - self.warmup_steps) as f64 / span as f64;
         let decay = match self.decay {
-            Decay::Cosine => 0.5 * (1.0 + (std::f64::consts::PI * progress).cos()),
+            Decay::Cosine => 0.5 * (1.0 + crate::cos_f64(std::f64::consts::PI * progress)),
             Decay::Wsd { decay_frac } => {
                 let decay_steps = (decay_frac * self.total_steps as f64) as u64;
                 let decay_start = self.total_steps - decay_steps;
@@ -450,7 +478,7 @@ fn cosine_multiplier(
     let span = (total_steps as f64) - warmup;
     let denom = if span < 1.0 { 1.0 } else { span };
     let t = ((step_f - warmup) / denom).clamp(0.0, 1.0);
-    let multiplier = floor + (1.0 - floor) * 0.5 * (1.0 + (std::f64::consts::PI * t).cos());
+    let multiplier = floor + (1.0 - floor) * 0.5 * (1.0 + crate::cos_f64(std::f64::consts::PI * t));
     if !multiplier.is_finite() {
         return Err(OjasError::NonFinite { op: OP });
     }

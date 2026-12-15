@@ -34,6 +34,7 @@ const TOKENS: &[u8] = include_bytes!("../fixtures/tiny/tokens.bin");
 /// The torch the fixtures were generated with. A regeneration under another
 /// version must update this deliberately.
 pub const TORCH_VERSION: &str = "2.13.0";
+/// Constant `GOLDEN_SEED`.
 pub const GOLDEN_SEED: u64 = 1337;
 
 // ---------------------------------------------------------------------------
@@ -43,8 +44,11 @@ pub const GOLDEN_SEED: u64 = 1337;
 /// One f32 tensor, row-major.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HostTensor {
+    /// Name (`name`).
     pub name: String,
+    /// Shape (`shape`).
     pub shape: Vec<usize>,
+    /// Data (`data`).
     pub data: Vec<f32>,
 }
 
@@ -71,22 +75,27 @@ impl TensorSet {
         Ok(Self { tensors })
     }
 
+    /// Executes or returns get.
     pub fn get(&self, name: &str) -> Option<&HostTensor> {
         self.tensors.iter().find(|t| t.name == name)
     }
 
+    /// Executes or returns iter.
     pub fn iter(&self) -> impl Iterator<Item = &HostTensor> {
         self.tensors.iter()
     }
 
+    /// Executes or returns names.
     pub fn names(&self) -> Vec<&str> {
         self.tensors.iter().map(|t| t.name.as_str()).collect()
     }
 
+    /// Executes or returns len.
     pub fn len(&self) -> usize {
         self.tensors.len()
     }
 
+    /// Executes or returns is empty.
     pub fn is_empty(&self) -> bool {
         self.tensors.is_empty()
     }
@@ -111,9 +120,13 @@ fn f32_set(st: &FixtureSafeTensors<'_>) -> Result<TensorSet, OjasError> {
 /// `ojas_data::Batch` holds them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TokenBatch {
+    /// X (`x`).
     pub x: Vec<u32>,
+    /// Y (`y`).
     pub y: Vec<u32>,
+    /// Batch (`batch`).
     pub batch: usize,
+    /// Seq len (`seq_len`).
     pub seq_len: usize,
 }
 
@@ -137,16 +150,19 @@ impl Meta {
         field(self.0.object()?, key).ok_or_else(|| bad(&format!("metadata missing {key:?}")))
     }
 
+    /// Executes or returns has.
     pub fn has(&self, key: &str) -> bool {
         self.get(key).is_ok()
     }
 
+    /// Executes or returns str.
     pub fn str(&self, key: &str) -> Result<&str, OjasError> {
         self.get(key)?
             .text()
             .ok_or_else(|| bad(&format!("metadata {key:?} is not a string")))
     }
 
+    /// Executes or returns num.
     pub fn num(&self, key: &str) -> Result<f64, OjasError> {
         let v = self.get(key)?.number()?;
         if v.is_finite() {
@@ -178,16 +194,19 @@ impl Meta {
             .collect()
     }
 
+    /// Executes or returns bool.
     pub fn bool(&self, key: &str) -> Result<bool, OjasError> {
         self.get(key)?
             .flag()
             .ok_or_else(|| bad(&format!("metadata {key:?} is not a boolean")))
     }
 
+    /// Executes or returns numbers.
     pub fn numbers(&self, key: &str) -> Result<Vec<f64>, OjasError> {
         self.get(key)?.numbers()
     }
 
+    /// Executes or returns strings.
     pub fn strings(&self, key: &str) -> Result<Vec<String>, OjasError> {
         self.get(key)?
             .items()?
@@ -200,6 +219,7 @@ impl Meta {
             .collect()
     }
 
+    /// Executes or returns object.
     pub fn object(&self, key: &str) -> Result<Meta, OjasError> {
         let v = self.get(key)?;
         v.object()?;
@@ -222,10 +242,15 @@ impl Meta {
 /// `__metadata__["ojas.oracle"]`, or the provenance fields of a JSON fixture.
 #[derive(Clone, Debug)]
 pub struct Provenance {
+    /// Generator (`generator`).
     pub generator: String,
+    /// Torch (`torch`).
     pub torch: String,
+    /// Python (`python`).
     pub python: String,
+    /// Nanolab head (`nanolab_head`).
     pub nanolab_head: String,
+    /// Meta (`meta`).
     pub meta: Meta,
 }
 
@@ -267,6 +292,7 @@ impl Provenance {
         self.meta.object("config")
     }
 
+    /// Executes or returns kind.
     pub fn kind(&self) -> Result<&str, OjasError> {
         self.meta.str("kind")
     }
@@ -299,9 +325,13 @@ pub(crate) fn check_config_matches_spec(cfg: &Meta, spec: &ModelSpec) -> Result<
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
+/// Struct `InitFixture`.
 pub struct InitFixture {
+    /// Spec (`spec`).
     pub spec: ModelSpec,
+    /// Provenance (`provenance`).
     pub provenance: Provenance,
+    /// Params (`params`).
     pub params: TensorSet,
 }
 
@@ -368,6 +398,7 @@ pub fn check_names_and_shapes(params: &TensorSet, spec: &ModelSpec) -> Result<()
     Ok(())
 }
 
+/// Executes or returns tiny init.
 pub fn tiny_init() -> Result<InitFixture, OjasError> {
     load_init(INIT)
 }
@@ -377,6 +408,7 @@ pub fn tiny_init() -> Result<InitFixture, OjasError> {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+/// Struct `LogitsChecksums`.
 pub struct LogitsChecksums {
     /// Σ logits (exact sum, `math.fsum`).
     pub sum: f64,
@@ -384,6 +416,7 @@ pub struct LogitsChecksums {
     pub sum_sq: f64,
     /// Σ logits\[i\]·((i mod 1021) + 1), i over the flat row-major logits.
     pub weighted: f64,
+    /// Count (`count`).
     pub count: usize,
 }
 
@@ -407,15 +440,19 @@ impl LogitsChecksums {
 }
 
 #[derive(Clone, Debug)]
+/// Struct `ForwardFixture`.
 pub struct ForwardFixture {
     /// Micro-batch 0 of step 0 of `batch_starts.json`.
     pub batch: TokenBatch,
+    /// Vocab (`vocab`).
     pub vocab: usize,
     /// `[batch, seq_len, vocab]`, from the init parameters.
     pub logits: Vec<f32>,
     /// nanolab's mean cross-entropy (`F.cross_entropy`, fp32).
     pub loss: f32,
+    /// Checksums (`checksums`).
     pub checksums: LogitsChecksums,
+    /// Provenance (`provenance`).
     pub provenance: Provenance,
 }
 
@@ -440,6 +477,7 @@ pub(crate) fn f32_exact(meta: &Meta, key: &str) -> Result<f32, OjasError> {
     Ok(f)
 }
 
+/// Executes or returns tiny forward.
 pub fn tiny_forward() -> Result<ForwardFixture, OjasError> {
     let st = FixtureSafeTensors::parse(FORWARD)?;
     let provenance = Provenance::of(&st)?;
@@ -487,6 +525,7 @@ pub fn tiny_forward() -> Result<ForwardFixture, OjasError> {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Enumeration `GradsAt`.
 pub enum GradsAt {
     /// The init parameters (`init.safetensors`).
     Init,
@@ -495,20 +534,26 @@ pub enum GradsAt {
 }
 
 #[derive(Clone, Debug)]
+/// Struct `GradsFixture`.
 pub struct GradsFixture {
+    /// At (`at`).
     pub at: GradsAt,
     /// d(loss · loss_seed)/dθ on the forward fixture's batch. Parameters
     /// without a gradient in torch (`no_grad`) are absent.
     pub grads: TensorSet,
+    /// Loss (`loss`).
     pub loss: f32,
     /// 1/K: nanolab divides each micro-loss by `grad_accum` before backward.
     pub loss_seed: f32,
+    /// No grad (`no_grad`).
     pub no_grad: Vec<String>,
     /// Gradients that are exactly zero everywhere.
     pub zero_grad: Vec<String>,
+    /// Provenance (`provenance`).
     pub provenance: Provenance,
 }
 
+/// Executes or returns tiny grads.
 pub fn tiny_grads(at: GradsAt) -> Result<GradsFixture, OjasError> {
     let bytes = match at {
         GradsAt::Init => GRADS_INIT,
@@ -581,26 +626,41 @@ pub enum Ns5 {
 /// The training configuration a trace ran, from its nanolab `Config`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TrainSetup {
+    /// Seed (`seed`).
     pub seed: u64,
+    /// Batch (`batch`).
     pub batch: usize,
+    /// Accum (`accum`).
     pub accum: usize,
+    /// Seq len (`seq_len`).
     pub seq_len: usize,
+    /// Optimizer (`optimizer`).
     pub optimizer: String,
+    /// Schedule (`schedule`).
     pub schedule: String,
+    /// Warmup steps (`warmup_steps`).
     pub warmup_steps: usize,
     /// `lr_max_steps` if set, else `max_steps` (schedules.py:51).
     pub total_steps: usize,
+    /// Lr floor frac (`lr_floor_frac`).
     pub lr_floor_frac: f64,
+    /// Wsd decay frac (`wsd_decay_frac`).
     pub wsd_decay_frac: f64,
     /// AdamW peak LR (embedding and vector groups).
     pub lr: f64,
     /// Muon peak LR (2-D hidden weights).
     pub matrix_lr: f64,
+    /// Muon momentum (`muon_momentum`).
     pub muon_momentum: f64,
+    /// Weight decay (`weight_decay`).
     pub weight_decay: f64,
+    /// Beta1 (`beta1`).
     pub beta1: f64,
+    /// Beta2 (`beta2`).
     pub beta2: f64,
+    /// Eps (`eps`).
     pub eps: f64,
+    /// Grad clip (`grad_clip`).
     pub grad_clip: f64,
     /// `fixtures/tiny/tokens.bin`; batches come from ojas-data's
     /// `BatchSampler` with `seed`, `batch` and `seq_len`, `accum` per step.
@@ -640,7 +700,9 @@ fn train_setup(cfg: &Meta, ns5: Ns5) -> Result<TrainSetup, OjasError> {
 }
 
 #[derive(Clone, Debug)]
+/// Struct `TraceFixture`.
 pub struct TraceFixture {
+    /// Ns5 (`ns5`).
     pub ns5: Ns5,
     /// Steps recorded (40).
     pub steps: usize,
@@ -657,11 +719,15 @@ pub struct TraceFixture {
     pub nanolab_loss: Vec<f64>,
     /// Per step: the global grad norm before clipping.
     pub grad_norm: Vec<f64>,
+    /// Params (`params`).
     pub params: TensorSet,
+    /// Train (`train`).
     pub train: TrainSetup,
+    /// Provenance (`provenance`).
     pub provenance: Provenance,
 }
 
+/// Executes or returns tiny trace.
 pub fn tiny_trace(ns5: Ns5) -> Result<TraceFixture, OjasError> {
     let (bytes, tag) = match ns5 {
         Ns5::F32 => (TRACE_F32, "f32"),
@@ -714,18 +780,27 @@ pub fn tiny_trace(ns5: Ns5) -> Result<TraceFixture, OjasError> {
 /// Newton-Schulz iterate is `G.bfloat16()` (`python/muon_step.py`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct MuonStepCase {
+    /// Rows (`rows`).
     pub rows: usize,
+    /// Cols (`cols`).
     pub cols: usize,
+    /// Lr (`lr`).
     pub lr: f64,
+    /// Momentum (`momentum`).
     pub momentum: f64,
+    /// Weight decay (`weight_decay`).
     pub weight_decay: f64,
+    /// Nesterov (`nesterov`).
     pub nesterov: bool,
     /// Inputs: parameter, gradient and the momentum buffer before the step.
     pub p: Vec<f32>,
+    /// G (`g`).
     pub g: Vec<f32>,
+    /// M (`m`).
     pub m: Vec<f32>,
     /// torch's parameter and momentum buffer after the step.
     pub p_after: Vec<f32>,
+    /// M after (`m_after`).
     pub m_after: Vec<f32>,
 }
 
@@ -780,24 +855,36 @@ pub fn muon_step_bf16() -> Result<Vec<MuonStepCase>, OjasError> {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq)]
+/// Struct `LrCase`.
 pub struct LrCase {
+    /// Name (`name`).
     pub name: String,
+    /// Schedule (`schedule`).
     pub schedule: String,
+    /// Warmup steps (`warmup_steps`).
     pub warmup_steps: usize,
+    /// Total steps (`total_steps`).
     pub total_steps: usize,
+    /// Lr floor frac (`lr_floor_frac`).
     pub lr_floor_frac: f64,
+    /// Wsd decay frac (`wsd_decay_frac`).
     pub wsd_decay_frac: f64,
+    /// Peak (`peak`).
     pub peak: f64,
     /// `schedule(step) / peak` for steps `0..multipliers.len()`.
     pub multipliers: Vec<f64>,
 }
 
 #[derive(Clone, Debug)]
+/// Struct `LrSchedules`.
 pub struct LrSchedules {
+    /// Cases (`cases`).
     pub cases: Vec<LrCase>,
+    /// Provenance (`provenance`).
     pub provenance: Provenance,
 }
 
+/// Constant `LR_CASES`.
 pub const LR_CASES: [&str; 4] = [
     "tiny_cosine",
     "tiny_wsd",
@@ -805,6 +892,7 @@ pub const LR_CASES: [&str; 4] = [
     "acceptance_wsd",
 ];
 
+/// Executes or returns lr schedules.
 pub fn lr_schedules() -> Result<LrSchedules, OjasError> {
     let meta = Meta::parse(LR_SCHEDULES)?;
     if meta.str("op")? != "lr_schedule" {
@@ -848,8 +936,11 @@ pub fn lr_schedules() -> Result<LrSchedules, OjasError> {
 /// ([`crate::parity::autocast_divergence_bound`]).
 #[derive(Clone, Debug)]
 pub struct AutocastGap {
+    /// F32 mean loss (`f32_mean_loss`).
     pub f32_mean_loss: Vec<f64>,
+    /// Bf16 mean loss (`bf16_mean_loss`).
     pub bf16_mean_loss: Vec<f64>,
+    /// Provenance (`provenance`).
     pub provenance: Provenance,
 }
 
@@ -904,14 +995,23 @@ pub fn tiny_autocast_gap() -> Result<AutocastGap, OjasError> {
 /// `batch_starts.json` (`ojas-batch-starts-v1`, examples/dump_batch_starts.rs).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BatchStarts {
+    /// Seed (`seed`).
     pub seed: u64,
+    /// Seq len (`seq_len`).
     pub seq_len: usize,
+    /// Batch (`batch`).
     pub batch: usize,
+    /// Accum (`accum`).
     pub accum: usize,
+    /// Steps (`steps`).
     pub steps: usize,
+    /// Bin header bytes (`bin_header_bytes`).
     pub bin_header_bytes: usize,
+    /// Bin tokens (`bin_tokens`).
     pub bin_tokens: usize,
+    /// Bin fnv1a64 (`bin_fnv1a64`).
     pub bin_fnv1a64: u64,
+    /// Windows per epoch (`windows_per_epoch`).
     pub windows_per_epoch: usize,
     /// (epoch, window ordinal) after the last micro-batch.
     pub cursor_after: (u64, u64),
@@ -960,6 +1060,7 @@ impl BatchStarts {
     }
 }
 
+/// Executes or returns parse batch starts.
 pub fn parse_batch_starts(text: &str) -> Result<BatchStarts, OjasError> {
     let meta = Meta::parse(text)?;
     if meta.str("format")? != "ojas-batch-starts-v1" {
@@ -1018,6 +1119,7 @@ pub fn parse_batch_starts(text: &str) -> Result<BatchStarts, OjasError> {
     Ok(BatchStarts { rows, ..doc })
 }
 
+/// Executes or returns tiny batch starts.
 pub fn tiny_batch_starts() -> Result<BatchStarts, OjasError> {
     parse_batch_starts(BATCH_STARTS)
 }

@@ -40,8 +40,8 @@ use std::sync::Arc;
 
 use ojas_core::shapes::{CeDims, EmbeddingDims, GateDims};
 use ojas_core::{
-    bf16_to_f32, exp_exact, log1p_exact, BackendId, Budget, Numerics, OjasError, Reservation,
-    Scratch, Tensor,
+    bf16_to_f32, exp_exact, ln_exact, log1p_exact, BackendId, Budget, Numerics, OjasError,
+    Reservation, Scratch, Tensor,
 };
 
 use crate::exp::{exp, exp_sub_store, exp_sub_sum};
@@ -2387,7 +2387,7 @@ impl CeInput<'_> {
         }
         Ok(Some(match other {
             Some(s) => log1p_exact(s),
-            None => max + sum.ln() - picked,
+            None => max + ln_exact(sum) - picked,
         }))
     }
 

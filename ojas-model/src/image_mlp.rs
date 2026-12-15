@@ -83,11 +83,14 @@ const PIXEL_VOCAB: usize = 256;
 pub struct ImageMlpSpec {
     /// Pixels per image, `channels * height * width`.
     pub pixels: usize,
+    /// Hidden (`hidden`).
     pub hidden: usize,
+    /// Classes (`classes`).
     pub classes: usize,
     /// Per-channel mean and standard deviation, as [`Normalization::new`] takes them. The
     /// channel count divides `pixels`.
     pub mean: Vec<f32>,
+    /// Std (`std`).
     pub std: Vec<f32>,
     /// The init seed: each weight draws from its own stream, so a weight depends on this and
     /// its name only.
@@ -253,6 +256,7 @@ impl<B: Backend> ImageMlpProvider<B> {
         })
     }
 
+    /// Executes or returns backend.
     pub fn backend(&self) -> &B {
         &self.backend
     }
@@ -659,8 +663,11 @@ impl<B: Backend> StepProvider for ImageMlpProvider<B> {
 /// One image of a batch: its index in the dataset, its pixels and its label.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageItem {
+    /// Index (`index`).
     pub index: u32,
+    /// Pixels (`pixels`).
     pub pixels: Vec<u8>,
+    /// Label (`label`).
     pub label: u8,
 }
 
@@ -669,6 +676,7 @@ pub struct ImageItem {
 pub struct ImageBatch {
     /// The batch's position in its epoch's order.
     pub index: u64,
+    /// Items (`items`).
     pub items: Vec<ImageItem>,
 }
 
@@ -698,6 +706,7 @@ pub struct ClassificationObjective {
 }
 
 impl ClassificationObjective {
+    /// Creates a new instance.
     pub fn new() -> Self {
         Self::default()
     }
