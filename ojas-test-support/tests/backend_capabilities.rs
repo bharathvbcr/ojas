@@ -10,10 +10,10 @@
 use std::collections::BTreeSet;
 
 use ojas_core::{
-    AdamWBatchEntry, AdamWConfig, AffineSpec, AttentionOpts, AutocastMode, Backend,
+    AdamConfig, AdamWBatchEntry, AdamWConfig, AffineSpec, AttentionOpts, AutocastMode, Backend,
     BackendCapabilities, BackendCore, BackendId, Budget, CeChunk, CeGrads, Conv2dParams,
     ConvTranspose2dParams, DType, GdnInputs, HostFold, HostSink, HostSlice, HostSource,
-    MuonNs5Config, Numerics, OjasError, Tensor, BACKEND_OP_METHODS,
+    MuonNs5Config, Numerics, OjasError, RmspropConfig, SgdConfig, Tensor, BACKEND_OP_METHODS,
 };
 use ojas_cpu::CpuBackend;
 use ojas_metal::{Conv2dTensorOps, MetalBackend, METAL_EXACT_OPS, METAL_SUPPORTED_OPS};
@@ -100,6 +100,7 @@ fn invoke_op<B: Backend + ?Sized>(
         g: dev_t,
         beta: dev_t,
         initial_state: None,
+        cu_seqlens: None,
     };
     Some(match name {
         "upload" => b.upload(host_t).map(|_| ()),
@@ -176,6 +177,12 @@ fn invoke_op<B: Backend + ?Sized>(
         "causal_conv1d_silu_forward" => b.causal_conv1d_silu_forward(dev_t, dev_t).map(|_| ()),
         "causal_conv1d_silu_backward" => b
             .causal_conv1d_silu_backward(dev_t, dev_t, dev_t)
+            .map(|_| ()),
+        "causal_conv1d_silu_packed_forward" => b
+            .causal_conv1d_silu_packed_forward(dev_t, dev_t, &[0, 1])
+            .map(|_| ()),
+        "causal_conv1d_silu_packed_backward" => b
+            .causal_conv1d_silu_packed_backward(dev_t, dev_t, &[0, 1], dev_t)
             .map(|_| ()),
         "gated_rms_norm_forward" => b
             .gated_rms_norm_forward(dev_t, dev_t, dev_t, 1e-6)
@@ -351,6 +358,15 @@ fn invoke_op<B: Backend + ?Sized>(
             }];
             b.adamw_step_batch(&mut entries, 1, 0.5)
         }
+        "sgd_step" => b
+            .sgd_step(&mut m, dev_t, None, 1, SgdConfig::new(1e-3))
+            .map(|_| ()),
+        "adam_step" => b
+            .adam_step(&mut m, dev_t, &mut m2, &mut m3, 1, AdamConfig::new(1e-3))
+            .map(|_| ()),
+        "rmsprop_step" => b
+            .rmsprop_step(&mut m, dev_t, &mut m2, None, None, RmspropConfig::new(1e-3))
+            .map(|_| ()),
         "check_grads_finite" => b.check_grads_finite(&[dev_t], Some(1.0e19)),
         "muon_ns5_step" => b
             .muon_ns5_step(&mut m, dev_t, &mut m2, MuonNs5Config::nanolab_default())
@@ -383,8 +399,15 @@ fn invoke_op<B: Backend + ?Sized>(
             .cached_attention_forward(dev_t, dev_t, dev_t, 1, None)
             .map(|_| ()),
         "kv_cache_write" => b.kv_cache_write(&mut m, dev_t, 0),
+        "paged_kv_cache_write" => b.paged_kv_cache_write(&mut m, dev_t, dev_t),
+        "paged_attention_forward" => b
+            .paged_attention_forward(dev_t, dev_t, dev_t, dev_t, dev_t, dev_t, None)
+            .map(|_| ()),
         "dequant_affine_bf16" => b
             .dequant_affine_bf16(dev_t, dev_t, dev_t, AffineSpec::q8())
+            .map(|_| ()),
+        "dequant_fp8_bf16" => b
+            .dequant_fp8_bf16(dev_t, dev_t, ojas_core::Fp8Spec::g64())
             .map(|_| ()),
         // The quantised linears' trait defaults validate their operands
         // before they reach `dequant_affine_bf16`, so a `[1]` operand would
@@ -522,6 +545,9 @@ fn cpu_capabilities_conform_in_fast_and_exact() {
 /// Every trait `op` method [`MetalBackend`] leaves at a refusing trait
 /// default, in trait order.
 const METAL_REFUSED_OPS: &[&str] = &[
+    "sgd_step",
+    "adam_step",
+    "rmsprop_step",
     "broadcast_sub_forward",
     "broadcast_sub_backward",
     "broadcast_div_forward",
