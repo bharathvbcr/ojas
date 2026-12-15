@@ -144,7 +144,7 @@ pub const WGPU_TOPK_MAX_K: usize = 1024;
 /// One fault bit per op, by index. The fault words hold a 224-bit mask
 /// ([`FAULT_OPS`]); `OP_NAMES` may grow to that many, and the build refuses
 /// more.
-const OP_NAMES: [&str; 130] = [
+const OP_NAMES: [&str; 133] = [
     "embedding_forward",
     "embedding_backward",
     "linear_forward",
