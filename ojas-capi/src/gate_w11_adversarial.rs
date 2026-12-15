@@ -120,10 +120,11 @@ fn the_call_table_covers_every_op() {
     // `causal_conv1d_silu_packed_forward` and
     // `causal_conv1d_silu_packed_backward`: compute ops named nowhere in this
     // file, so they are polled like `causal_conv1d_silu_{forward,backward}`
-    // and `refused` below rises by two.
+    // and `refused` below rises by two. 175 since `sgd_step`, `adam_step`,
+    // and `rmsprop_step` (polled, refused before any write).
     assert_eq!(
         ops.len(),
-        172,
+        175,
         "op count changed: pin the new op's admission"
     );
 }
@@ -237,8 +238,10 @@ fn a_tripped_gate_refuses_polling_ops_without_repolling_and_keeps_commit_ops_ope
     // `to_f16` (170 ops less the five in `NEVER_POLL`), neither in `NEVER_POLL`;
     // 167 since `causal_conv1d_silu_packed_forward` and
     // `causal_conv1d_silu_packed_backward` (172 ops less the five in
-    // `NEVER_POLL`), polled as compute ops.
-    assert_eq!(refused, 167);
+    // `NEVER_POLL`), polled as compute ops; 170 since `sgd_step`, `adam_step`,
+    // and `rmsprop_step` (175 ops less the five in `NEVER_POLL`), none in
+    // `NEVER_POLL`.
+    assert_eq!(refused, 170);
     assert_eq!(
         polls.load(Ordering::SeqCst),
         1,

@@ -521,6 +521,24 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         "adam_apply",
         GridKind::Folded("lane i >= word 0 (elements)"),
     ),
+    ("sgd_check", GridKind::Folded("lane i >= word 0 (elements)")),
+    ("sgd_apply", GridKind::Folded("lane i >= word 0 (elements)")),
+    (
+        "adam_l2_check",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "adam_l2_apply",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "rmsprop_check",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "rmsprop_apply",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
     (
         "check_grads_finite",
         GridKind::Folded("lane i >= word 0 (elements)"),
