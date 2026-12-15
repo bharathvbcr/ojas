@@ -521,6 +521,24 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         "adam_apply",
         GridKind::Folded("lane i >= word 0 (elements)"),
     ),
+    ("sgd_check", GridKind::Folded("lane i >= word 0 (elements)")),
+    ("sgd_apply", GridKind::Folded("lane i >= word 0 (elements)")),
+    (
+        "adam_l2_check",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "adam_l2_apply",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "rmsprop_check",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "rmsprop_apply",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
     (
         "check_grads_finite",
         GridKind::Folded("lane i >= word 0 (elements)"),
@@ -754,6 +772,34 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     (
         "cattn_merge",
         GridKind::Exact("grid (row-heads in dispatches of at most max, batch), each axis exact"),
+    ),
+    // quant.wgsl.
+    (
+        "dequant_affine_bf16_flex",
+        GridKind::Folded("lane j >= word 0 (output u32 pairs)"),
+    ),
+    (
+        "dequant_fp8_bf16",
+        GridKind::Folded("lane j >= word 0 (output u32 pairs)"),
+    ),
+    // paged_kv.wgsl.
+    (
+        "kv_write_typed",
+        GridKind::Folded("lane i >= word 0 (output u32 words)"),
+    ),
+    (
+        "cattn_typed_split",
+        GridKind::Exact(
+            "grid (splits, row-heads in dispatches of at most max, batch), each axis exact",
+        ),
+    ),
+    (
+        "paged_kv_write",
+        GridKind::Folded("lane i >= word 0 (output u32 words)"),
+    ),
+    (
+        "paged_attn",
+        GridKind::Folded("workgroup row_id >= word 0 (n_tokens * heads)"),
     ),
     // gemm.wgsl: gemm_grid is (ceil(n / tile), ceil(m / tile)), each axis
     // checked; edge tiles guard their rows and columns.
@@ -1327,6 +1373,8 @@ mod tests {
             WgslModule::Gdn,
             WgslModule::GeneralAttention,
             WgslModule::Spatial,
+            WgslModule::Quant,
+            WgslModule::PagedKv,
             WgslModule::GeneratedMath,
         ]
         .into_iter()

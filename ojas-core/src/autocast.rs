@@ -36,9 +36,10 @@
 //! [`Backend`]: crate::Backend
 
 use crate::backend::{
-    AdamWConfig, AffineGrad, AttentionGrad, AttentionOpts, Backend, BackendCore, BackendFloat,
-    BackendId, BackendInt, BackendModule, CeChunk, CeGrads, GatedRmsGrad, GdnDecayGrad, GdnForward,
-    GdnGrad, GdnInputs, LinearCe, MuonNs5Config, PerHeadGateGrad, ValueResidualGrad,
+    AdamConfig, AdamWConfig, AffineGrad, AttentionGrad, AttentionOpts, Backend, BackendCore,
+    BackendFloat, BackendId, BackendInt, BackendModule, CeChunk, CeGrads, GatedRmsGrad,
+    GdnDecayGrad, GdnForward, GdnGrad, GdnInputs, LinearCe, MuonNs5Config, PerHeadGateGrad,
+    RmspropConfig, SgdConfig, ValueResidualGrad,
 };
 use crate::batch_norm::{BatchNormOut, RunningStats};
 use crate::budget::Budget;
@@ -66,7 +67,8 @@ pub enum AutocastMode {
     Off,
     /// Round operands and activation outputs of matmul-class ops to bf16.
     Bf16,
-    /// Round operands and activation outputs of matmul-class ops to f16.
+    /// Round operands and activation outputs of matmul-class ops to IEEE f16.
+    /// Pair with [`GradScaler`] to prevent gradient underflow and skip steps on overflow.
     F16,
 }
 
@@ -170,6 +172,246 @@ fn round_shift(m: u32, shift: u32) -> u32 {
 /// Round `value` to IEEE-754 f16 and widen it back to f32.
 pub fn round_f32_to_f16(value: f32) -> f32 {
     f16_to_f32(f32_to_f16(value))
+}
+
+/// Configuration for [`GradScaler`], matching PyTorch `torch.amp.GradScaler`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GradScalerConfig {
+    /// Initial loss scale factor (default `65536.0`, i.e. `2^16`).
+    pub init_scale: f64,
+    /// Factor by which the scale is multiplied after `growth_interval` finite steps (default `2.0`).
+    pub growth_factor: f64,
+    /// Factor by which the scale is multiplied when inf/NaN gradients are detected (default `0.5`).
+    pub backoff_factor: f64,
+    /// Consecutive finite steps required before growing the scale (default `2000`).
+    pub growth_interval: u64,
+    /// Whether scaling is active. When `false`, every method is a pass-through.
+    pub enabled: bool,
+}
+
+impl Default for GradScalerConfig {
+    fn default() -> Self {
+        Self {
+            init_scale: 65536.0,
+            growth_factor: 2.0,
+            backoff_factor: 0.5,
+            growth_interval: 2000,
+            enabled: true,
+        }
+    }
+}
+
+/// Dynamic loss scaler for [`AutocastMode::F16`] mixed-precision training.
+///
+/// Scales losses before backward to preserve small f16 gradients, unscales
+/// gradients before clipping and the optimizer step while checking for
+/// inf/NaN overflow, skips the optimizer step when overflow is detected, and
+/// dynamically adjusts the scale factor on [`GradScaler::update`].
+#[derive(Clone, Debug)]
+pub struct GradScaler {
+    config: GradScalerConfig,
+    scale: f64,
+    growth_tracker: u64,
+    found_inf: bool,
+    unscaled: bool,
+}
+
+impl Default for GradScaler {
+    fn default() -> Self {
+        Self::new(GradScalerConfig::default()).expect("default GradScalerConfig is valid")
+    }
+}
+
+impl GradScaler {
+    /// Validate `config` and construct a [`GradScaler`].
+    pub fn new(config: GradScalerConfig) -> Result<Self, OjasError> {
+        const OP: &str = "grad_scaler";
+        if !config.init_scale.is_finite() || config.init_scale <= 0.0 {
+            return Err(OjasError::OutOfRange {
+                op: OP,
+                detail: format!("init_scale {} must be finite and > 0", config.init_scale),
+            });
+        }
+        if !config.growth_factor.is_finite() || config.growth_factor <= 1.0 {
+            return Err(OjasError::OutOfRange {
+                op: OP,
+                detail: format!(
+                    "growth_factor {} must be finite and > 1",
+                    config.growth_factor
+                ),
+            });
+        }
+        if !config.backoff_factor.is_finite()
+            || config.backoff_factor <= 0.0
+            || config.backoff_factor >= 1.0
+        {
+            return Err(OjasError::OutOfRange {
+                op: OP,
+                detail: format!(
+                    "backoff_factor {} must be finite and in (0, 1)",
+                    config.backoff_factor
+                ),
+            });
+        }
+        if config.growth_interval == 0 {
+            return Err(OjasError::OutOfRange {
+                op: OP,
+                detail: "growth_interval must be >= 1".to_string(),
+            });
+        }
+        Ok(Self {
+            config,
+            scale: config.init_scale,
+            growth_tracker: 0,
+            found_inf: false,
+            unscaled: false,
+        })
+    }
+
+    /// Current loss scale factor (`1.0` when disabled).
+    pub fn scale(&self) -> f64 {
+        if self.config.enabled {
+            self.scale
+        } else {
+            1.0
+        }
+    }
+
+    /// Whether scaling is enabled.
+    pub fn is_enabled(&self) -> bool {
+        self.config.enabled
+    }
+
+    /// Number of consecutive finite steps since the last scale change.
+    pub fn growth_tracker(&self) -> u64 {
+        self.growth_tracker
+    }
+
+    /// Whether inf/NaN was detected during the current step's unscale.
+    pub fn found_inf(&self) -> bool {
+        self.found_inf
+    }
+
+    /// Scale a scalar loss value before backward.
+    pub fn scale_loss(&self, loss: f32) -> f32 {
+        if self.config.enabled {
+            loss * (self.scale as f32)
+        } else {
+            loss
+        }
+    }
+
+    /// Scale a loss or upstream-gradient tensor on `backend`.
+    pub fn scale_tensor<B: Backend + ?Sized>(
+        &self,
+        backend: &B,
+        tensor: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        if !self.config.enabled {
+            return Ok(tensor.clone());
+        }
+        backend.scale_forward(tensor, self.scale as f32)
+    }
+
+    /// Unscale `grads` in place by `1 / scale` and check for inf/NaN values.
+    ///
+    /// Returns `Ok(true)` if all gradients are finite after unscaling, or
+    /// `Ok(false)` if any gradient contained inf/NaN (in which case
+    /// [`Self::found_inf`] is set to `true` and the caller should skip the
+    /// optimizer step).
+    pub fn unscale_grads<B: Backend + ?Sized>(
+        &mut self,
+        backend: &B,
+        grads: &mut [Tensor],
+    ) -> Result<bool, OjasError> {
+        if !self.config.enabled {
+            self.unscaled = true;
+            self.found_inf = false;
+            return Ok(true);
+        }
+        let inv_scale = (1.0 / self.scale) as f32;
+        if !inv_scale.is_finite() || inv_scale == 0.0 {
+            self.unscaled = true;
+            self.found_inf = true;
+            return Ok(false);
+        }
+        // Check finiteness before mutating gradients so an overflow leaves
+        // gradients inspectable and never triggers a hard NonFinite error.
+        let grad_refs: Vec<&Tensor> = grads.iter().collect();
+        let has_nonfinite = match backend.scan_f32_grads(&grad_refs, false) {
+            Ok(summaries) => summaries.iter().any(|s| s.non_finite),
+            Err(OjasError::NonFinite { .. }) => true,
+            Err(e) => return Err(e),
+        };
+        if has_nonfinite {
+            self.unscaled = true;
+            self.found_inf = true;
+            return Ok(false);
+        }
+        for g in grads.iter_mut() {
+            match backend.scale_grad(g, inv_scale) {
+                Ok(()) => {}
+                Err(OjasError::NonFinite { .. }) => {
+                    self.unscaled = true;
+                    self.found_inf = true;
+                    return Ok(false);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.unscaled = true;
+        self.found_inf = false;
+        Ok(true)
+    }
+
+    /// Unscale `grads` (if not already unscaled this step) and invoke
+    /// `optimizer_step` only if all gradients are finite.
+    ///
+    /// Returns `Ok(true)` if `optimizer_step` ran, or `Ok(false)` if the step
+    /// was skipped due to inf/NaN overflow.
+    pub fn step<B: Backend + ?Sized, F>(
+        &mut self,
+        backend: &B,
+        grads: &mut [Tensor],
+        optimizer_step: F,
+    ) -> Result<bool, OjasError>
+    where
+        F: FnOnce(&[Tensor]) -> Result<(), OjasError>,
+    {
+        if !self.unscaled {
+            self.unscale_grads(backend, grads)?;
+        }
+        if self.found_inf {
+            return Ok(false);
+        }
+        optimizer_step(grads)?;
+        Ok(true)
+    }
+
+    /// Adjust the loss scale based on whether inf/NaN was seen this step, and
+    /// reset per-step state for the next iteration.
+    pub fn update(&mut self) {
+        if !self.config.enabled {
+            self.found_inf = false;
+            self.unscaled = false;
+            return;
+        }
+        if self.found_inf {
+            self.scale *= self.config.backoff_factor;
+            self.growth_tracker = 0;
+        } else {
+            self.growth_tracker = self.growth_tracker.saturating_add(1);
+            if self.growth_tracker >= self.config.growth_interval {
+                let next = self.scale * self.config.growth_factor;
+                if next.is_finite() {
+                    self.scale = next;
+                }
+                self.growth_tracker = 0;
+            }
+        }
+        self.found_inf = false;
+        self.unscaled = false;
+    }
 }
 
 /// How [`Autocast`] treats one op inside a [`AutocastMode::Bf16`] region.
@@ -714,7 +956,7 @@ impl<B: Backend> Autocast<B> {
     ///
     /// Poison fails closed even when the depth word's low bits are zero.
     pub fn autocast_enabled(&self) -> Result<bool, OjasError> {
-        self.region()
+        Ok(self.active_mode()? != AutocastMode::Off)
     }
 
     fn active_mode(&self) -> Result<AutocastMode, OjasError> {
@@ -2547,6 +2789,7 @@ impl<B: Backend> BackendModule for Autocast<B> {
             g: &g,
             beta: &beta,
             initial_state: initial_state.as_deref(),
+            cu_seqlens: inputs.cu_seqlens,
         })?;
         Ok(GdnForward {
             output: self.keep_f32(out.output),
@@ -2583,6 +2826,7 @@ impl<B: Backend> BackendModule for Autocast<B> {
                 g: &g,
                 beta: &beta,
                 initial_state: initial_state.as_deref(),
+                cu_seqlens: inputs.cu_seqlens,
             },
             &checkpoints,
             &grad_output,
@@ -2626,6 +2870,36 @@ impl<B: Backend> BackendModule for Autocast<B> {
         let (gx, gw) = self
             .inner
             .causal_conv1d_silu_backward(&input, &weight, &grad_output)?;
+        Ok((self.keep_f32(gx), self.keep_f32(gw)))
+    }
+
+    fn causal_conv1d_silu_packed_forward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        cu_seqlens: &[u32],
+    ) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let out = self
+            .inner
+            .causal_conv1d_silu_packed_forward(input, weight, cu_seqlens)?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn causal_conv1d_silu_packed_backward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        cu_seqlens: &[u32],
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        self.pass()?;
+        let (gx, gw) = self.inner.causal_conv1d_silu_packed_backward(
+            input,
+            weight,
+            cu_seqlens,
+            grad_output,
+        )?;
         Ok((self.keep_f32(gx), self.keep_f32(gw)))
     }
 
@@ -3251,6 +3525,74 @@ impl<B: Backend> BackendModule for Autocast<B> {
         Ok(())
     }
 
+    fn sgd_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        mut momentum_buf: Option<&mut Tensor>,
+        step: u64,
+        config: SgdConfig,
+    ) -> Result<(), OjasError> {
+        self.pass()?;
+        let grad = self.ensure_f32(grad)?;
+        self.inner
+            .sgd_step(param, &grad, momentum_buf.as_deref_mut(), step, config)?;
+        self.wrote(param);
+        if let Some(buf) = momentum_buf {
+            self.wrote(buf);
+        }
+        Ok(())
+    }
+
+    fn adam_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        moment1: &mut Tensor,
+        moment2: &mut Tensor,
+        step: u64,
+        config: AdamConfig,
+    ) -> Result<(), OjasError> {
+        self.pass()?;
+        let grad = self.ensure_f32(grad)?;
+        self.inner
+            .adam_step(param, &grad, moment1, moment2, step, config)?;
+        self.wrote(param);
+        self.wrote(moment1);
+        self.wrote(moment2);
+        Ok(())
+    }
+
+    fn rmsprop_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        square_avg: &mut Tensor,
+        mut momentum_buf: Option<&mut Tensor>,
+        mut grad_avg: Option<&mut Tensor>,
+        config: RmspropConfig,
+    ) -> Result<(), OjasError> {
+        self.pass()?;
+        let grad = self.ensure_f32(grad)?;
+        self.inner.rmsprop_step(
+            param,
+            &grad,
+            square_avg,
+            momentum_buf.as_deref_mut(),
+            grad_avg.as_deref_mut(),
+            config,
+        )?;
+        self.wrote(param);
+        self.wrote(square_avg);
+        if let Some(buf) = momentum_buf {
+            self.wrote(buf);
+        }
+        if let Some(ga) = grad_avg {
+            self.wrote(ga);
+        }
+        Ok(())
+    }
+
     fn linear_cross_entropy_mean(
         &self,
         input: &Tensor,
@@ -3316,6 +3658,52 @@ impl<B: Backend> BackendModule for Autocast<B> {
     ) -> Result<Tensor, OjasError> {
         self.pass()?;
         self.inner.dequant_affine_bf16(packed, scales, biases, spec)
+    }
+
+    fn dequant_fp8_bf16(
+        &self,
+        data: &Tensor,
+        scales: &Tensor,
+        spec: crate::Fp8Spec,
+    ) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        self.inner.dequant_fp8_bf16(data, scales, spec)
+    }
+
+    fn paged_kv_cache_write(
+        &self,
+        cache_pool: &mut Tensor,
+        src: &Tensor,
+        slot_mapping: &Tensor,
+    ) -> Result<(), OjasError> {
+        self.pass()?;
+        self.inner
+            .paged_kv_cache_write(cache_pool, src, slot_mapping)?;
+        self.wrote(cache_pool);
+        Ok(())
+    }
+
+    fn paged_attention_forward(
+        &self,
+        q: &Tensor,
+        k_pool: &Tensor,
+        v_pool: &Tensor,
+        block_tables: &Tensor,
+        context_lens: &Tensor,
+        query_offsets: &Tensor,
+        window: Option<usize>,
+    ) -> Result<Tensor, OjasError> {
+        let q = self.prep(q)?;
+        let out = self.inner.paged_attention_forward(
+            &q,
+            k_pool,
+            v_pool,
+            block_tables,
+            context_lens,
+            query_offsets,
+            window,
+        )?;
+        self.emit(out)
     }
 
     /// Quantised linear forward: `input` rounds in a bf16 region as for [`Self::linear_forward`];

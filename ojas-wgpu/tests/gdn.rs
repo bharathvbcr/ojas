@@ -83,6 +83,7 @@ impl Ops {
             g: &self.g,
             beta: &self.beta,
             initial_state: with_s0.then_some(&self.s0),
+            cu_seqlens: None,
         }
     }
 
