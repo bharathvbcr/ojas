@@ -407,7 +407,9 @@ fn invoke_op<B: Backend + ?Sized>(
         "argmax_rows" => b.argmax_rows(dev_t).map(|_| ()),
         "topk_rows" => b.topk_rows(dev_t, 1).map(|_| ()),
         "cast_bf16" => b.cast_bf16(dev_t).map(|_| ()),
+        "cast_f16" => b.cast_f16(dev_t).map(|_| ()),
         "to_bf16" => b.to_bf16(dev_t).map(|_| ()),
+        "to_f16" => b.to_f16(dev_t).map(|_| ()),
         "to_f32" => b.to_f32(dev_t).map(|_| ()),
         "autocast_region" => b.autocast_region(AutocastMode::Off).map(|_| ()),
         _ => return None,
@@ -544,6 +546,8 @@ const METAL_REFUSED_OPS: &[&str] = &[
     "kl_div_backward",
     "nll_loss_forward",
     "nll_loss_backward",
+    "cast_f16",
+    "to_f16",
 ];
 
 #[test]

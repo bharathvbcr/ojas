@@ -114,10 +114,12 @@ fn the_call_table_covers_every_op() {
     // `nll_loss`, forward and backward): compute ops named nowhere in this
     // file, so they are polled and `refused` rises by 26. 168 with
     // `check_grads_finite` (polled read-only validation op, refused before
-    // any device scan, so `refused` rises by one).
+    // any device scan, so `refused` rises by one). 170 since `cast_f16`
+    // and `to_f16`: compute/conversion ops named nowhere in this file, so they
+    // are polled and `refused` rises by two.
     assert_eq!(
         ops.len(),
-        168,
+        170,
         "op count changed: pin the new op's admission"
     );
 }
@@ -227,8 +229,9 @@ fn a_tripped_gate_refuses_polling_ops_without_repolling_and_keeps_commit_ops_ope
     // the 25 ops above (141 ops less the five in `NEVER_POLL`); 162 since the
     // 26 ops above (167 ops less the five in `NEVER_POLL`), none in
     // `NEVER_POLL`; 163 since `check_grads_finite` (168 ops less the five in
-    // `NEVER_POLL`), polled and not in `NEVER_POLL`.
-    assert_eq!(refused, 163);
+    // `NEVER_POLL`), polled and not in `NEVER_POLL`; 165 since `cast_f16` and
+    // `to_f16` (170 ops less the five in `NEVER_POLL`), neither in `NEVER_POLL`.
+    assert_eq!(refused, 165);
     assert_eq!(
         polls.load(Ordering::SeqCst),
         1,

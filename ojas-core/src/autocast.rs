@@ -45,7 +45,7 @@ use crate::budget::Budget;
 use crate::dtype::DType;
 use crate::error::OjasError;
 use crate::spatial::{Conv2dParams, ConvGrad, ConvTranspose2dParams};
-use crate::tensor::{Tensor, COMPUTE_BF16, COMPUTE_F32};
+use crate::tensor::{Tensor, COMPUTE_BF16, COMPUTE_F16, COMPUTE_F32};
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
@@ -66,6 +66,8 @@ pub enum AutocastMode {
     Off,
     /// Round operands and activation outputs of matmul-class ops to bf16.
     Bf16,
+    /// Round operands and activation outputs of matmul-class ops to f16.
+    F16,
 }
 
 /// `bits << 16`. Every bf16 value is an f32.
@@ -103,6 +105,71 @@ pub fn f32_to_bf16(value: f32) -> u16 {
 /// Round `value` to bf16 and widen it back to f32. The low 16 bits are zero.
 pub fn round_f32_to_bf16(value: f32) -> f32 {
     bf16_to_f32(f32_to_bf16(value))
+}
+
+/// Exact widening of an IEEE-754 f16 bit pattern to f32, including subnormals,
+/// signed zeros, infinities and NaN payloads.
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = u32::from((bits >> 10) & 0x1F);
+    let man = u32::from(bits & 0x03FF);
+    match (exp, man) {
+        (0, 0) => f32::from_bits(sign),
+        // man * 2^-24 is exact in f32: man < 2^10 and the result is normal.
+        (0, _) => f32::from_bits(sign | (man as f32 * f32::from_bits(0x3380_0000)).to_bits()),
+        (31, 0) => f32::from_bits(sign | 0x7F80_0000),
+        (31, _) => f32::from_bits(sign | 0x7F80_0000 | (man << 13)),
+        _ => f32::from_bits(sign | ((exp + 112) << 23) | (man << 13)),
+    }
+}
+
+/// Round to nearest even IEEE-754 f16; `|value| >= 65520` becomes infinity,
+/// values at or below `2^-25` in magnitude become a signed zero. NaN keeps its
+/// sign and top 10 payload bits and sets the quiet bit `0x0200`.
+pub fn f32_to_f16(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let abs = bits & 0x7FFF_FFFF;
+    if abs > 0x7F80_0000 {
+        return sign | 0x7C00 | 0x0200 | ((abs >> 13) & 0x03FF) as u16;
+    }
+    let e = (abs >> 23) as i32 - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7C00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = (abs & 0x007F_FFFF) | 0x0080_0000;
+        let shift = (14 - e) as u32;
+        let r = round_shift(m, shift);
+        return sign | r as u16;
+    }
+    let h = ((e as u32) << 10) | ((abs >> 13) & 0x03FF);
+    let rem = abs & 0x1FFF;
+    let h = if rem > 0x1000 || (rem == 0x1000 && h & 1 == 1) {
+        h + 1
+    } else {
+        h
+    };
+    sign | h as u16
+}
+
+fn round_shift(m: u32, shift: u32) -> u32 {
+    let r = m >> shift;
+    let rem = m & ((1u32 << shift) - 1);
+    let half = 1u32 << (shift - 1);
+    if rem > half || (rem == half && r & 1 == 1) {
+        r + 1
+    } else {
+        r
+    }
+}
+
+/// Round `value` to IEEE-754 f16 and widen it back to f32.
+pub fn round_f32_to_f16(value: f32) -> f32 {
+    f16_to_f32(f32_to_f16(value))
 }
 
 /// How [`Autocast`] treats one op inside a [`AutocastMode::Bf16`] region.
@@ -642,20 +709,21 @@ impl<B: Backend> Autocast<B> {
         }
     }
 
-    /// Innermost region on this thread is [`AutocastMode::Bf16`].
+    /// Innermost region on this thread is active ([`AutocastMode::Bf16`] or
+    /// [`AutocastMode::F16`]).
     ///
     /// Poison fails closed even when the depth word's low bits are zero.
     pub fn autocast_enabled(&self) -> Result<bool, OjasError> {
         self.region()
     }
 
-    fn region(&self) -> Result<bool, OjasError> {
+    fn active_mode(&self) -> Result<AutocastMode, OjasError> {
         let depth = self.shared.depth.load(Ordering::Acquire);
         if depth & POISON_BIT != 0 {
             return Err(OjasError::Poisoned);
         }
         if depth & !POISON_BIT == 0 {
-            return Ok(false);
+            return Ok(AutocastMode::Off);
         }
         let thread = thread::current().id();
         with_state(&self.shared, |state| {
@@ -666,54 +734,75 @@ impl<B: Backend> Autocast<B> {
                 .threads
                 .get(&thread)
                 .and_then(|stack| stack.last())
-                .is_some_and(|frame| frame.mode == AutocastMode::Bf16))
+                .map_or(AutocastMode::Off, |frame| frame.mode))
         })
     }
 
-    fn is_bf16_tagged(tensor: &Tensor) -> bool {
-        tensor.compute_tag() == COMPUTE_BF16
+    fn region(&self) -> Result<bool, OjasError> {
+        Ok(self.active_mode()? != AutocastMode::Off)
     }
 
-    /// Widen an autocast-emitted `DType::Bf16` operand (tagged `COMPUTE_BF16`)
-    /// to `DType::F32` (tagged `COMPUTE_BF16`) via `self.inner.to_f32`; leave
-    /// `DType::F32`, caller-owned untagged `DType::Bf16` tensors, and any
-    /// other dtype untouched as a zero-copy reference so the inner validator
-    /// keeps its own dtype contract and op name.
+    fn is_bf16_tagged(tensor: &Tensor) -> bool {
+        tensor.compute_tag() == COMPUTE_BF16 || tensor.compute_tag() == COMPUTE_F16
+    }
+
+    /// Widen an autocast-emitted 2-byte half operand (`DType::Bf16` tagged
+    /// `COMPUTE_BF16`, or `DType::F16` tagged `COMPUTE_F16`) to `DType::F32`
+    /// (preserving its compute tag) via `self.inner.to_f32`; leave
+    /// `DType::F32`, caller-owned untagged half tensors, and any other dtype
+    /// untouched as a zero-copy reference so the inner validator keeps its own
+    /// dtype contract and op name.
     fn ensure_f32<'a>(&self, tensor: &'a Tensor) -> Result<Operand<'a>, OjasError> {
-        if tensor.dtype() == DType::Bf16 && tensor.compute_tag() == COMPUTE_BF16 {
+        let tag = tensor.compute_tag();
+        if (tensor.dtype() == DType::Bf16 && tag == COMPUTE_BF16)
+            || (tensor.dtype() == DType::F16 && tag == COMPUTE_F16)
+        {
             let widened = self.inner.to_f32(tensor)?;
-            widened.set_compute_tag(COMPUTE_BF16);
+            widened.set_compute_tag(tag);
             return Ok(Operand::Rounded(widened));
         }
         Ok(Operand::Same(tensor))
     }
 
-    /// An operand of a matmul-class op that requires `F32` storage: a
-    /// `DType::Bf16` tensor is widened to `F32` (tagged `COMPUTE_BF16`) via
-    /// `to_f32`; an already-rounded `F32` tensor or an operand outside a
-    /// region passes through as it is; otherwise a rounded 4-byte `F32` copy
-    /// (`cast_bf16`).
+    /// An operand of a matmul-class op that requires `F32` storage: an
+    /// autocast-emitted `DType::Bf16`/`DType::F16` tensor is widened to `F32`
+    /// (preserving its compute tag) via `to_f32`; an already-rounded `F32`
+    /// tensor or an operand outside a region passes through as it is;
+    /// otherwise a rounded 4-byte `F32` copy (`cast_bf16` or `cast_f16`).
     fn prep<'a>(&self, tensor: &'a Tensor) -> Result<Operand<'a>, OjasError> {
-        let on = self.region()?;
-        if tensor.dtype() == DType::Bf16 {
+        let mode = self.active_mode()?;
+        if tensor.dtype() == DType::Bf16 || tensor.dtype() == DType::F16 {
             return self.ensure_f32(tensor);
         }
-        if !on || tensor.compute_tag() == COMPUTE_BF16 {
-            return Ok(Operand::Same(tensor));
+        match mode {
+            AutocastMode::Off => Ok(Operand::Same(tensor)),
+            AutocastMode::Bf16 => {
+                if tensor.compute_tag() == COMPUTE_BF16 {
+                    return Ok(Operand::Same(tensor));
+                }
+                Ok(Operand::Rounded(self.round_new(tensor)?))
+            }
+            AutocastMode::F16 => {
+                if tensor.compute_tag() == COMPUTE_F16 {
+                    return Ok(Operand::Same(tensor));
+                }
+                Ok(Operand::Rounded(self.round_new_f16_f32(tensor)?))
+            }
         }
-        Ok(Operand::Rounded(self.round_new(tensor)?))
     }
 
-    /// An operand of a matmul-class op that accepts `DType::Bf16` storage:
-    /// inside a region, [`Self::prep_rounded`]; outside one, as it is.
+    /// An operand of a matmul-class op that accepts 2-byte half storage
+    /// (`DType::Bf16` or `DType::F16`): inside a region, rounds to the region's
+    /// half precision; outside one, as it is.
     fn prep_bf16<'a>(&self, tensor: &'a Tensor) -> Result<Operand<'a>, OjasError> {
-        if !self.region()? {
-            return Ok(Operand::Same(tensor));
+        match self.active_mode()? {
+            AutocastMode::Off => Ok(Operand::Same(tensor)),
+            AutocastMode::Bf16 => self.prep_rounded(tensor),
+            AutocastMode::F16 => self.prep_rounded_f16(tensor),
         }
-        self.prep_rounded(tensor)
     }
 
-    /// A rounded operand whether or not a region is open (the bf16-tagged
+    /// A rounded bf16 operand whether or not a region is open (the bf16-tagged
     /// backward recompute runs outside one): when `inner.native_bf16_compute()`
     /// is `true`, a 2-byte `DType::Bf16` copy via `to_bf16`; otherwise a
     /// rounded 4-byte `F32` copy via `cast_bf16`, so CPU and wgpu avoid
@@ -729,6 +818,18 @@ impl<B: Backend> Autocast<B> {
         Ok(Operand::Rounded(self.round_new(tensor)?))
     }
 
+    /// [`Self::prep_rounded`] for [`AutocastMode::F16`].
+    fn prep_rounded_f16<'a>(&self, tensor: &'a Tensor) -> Result<Operand<'a>, OjasError> {
+        self.pass()?;
+        if tensor.dtype() == DType::F16 || tensor.compute_tag() == COMPUTE_F16 {
+            return Ok(Operand::Same(tensor));
+        }
+        if self.inner.native_f16_compute() {
+            return Ok(Operand::Rounded(self.round_new_f16(tensor)?));
+        }
+        Ok(Operand::Rounded(self.round_new_f16_f32(tensor)?))
+    }
+
     fn round_new(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
         let rounded = self.inner.cast_bf16(tensor)?;
         rounded.set_compute_tag(COMPUTE_BF16);
@@ -741,19 +842,42 @@ impl<B: Backend> Autocast<B> {
         Ok(rounded)
     }
 
+    fn round_new_f16_f32(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        let rounded = self.inner.cast_f16(tensor)?;
+        rounded.set_compute_tag(COMPUTE_F16);
+        Ok(rounded)
+    }
+
+    fn round_new_f16(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        let rounded = self.inner.to_f16(tensor)?;
+        rounded.set_compute_tag(COMPUTE_F16);
+        Ok(rounded)
+    }
+
     fn emit(&self, tensor: Tensor) -> Result<Tensor, OjasError> {
-        if !self.region()? || tensor.dtype() == DType::Bf16 || tensor.compute_tag() == COMPUTE_BF16
-        {
-            return Ok(tensor);
+        match self.active_mode()? {
+            AutocastMode::Off => Ok(tensor),
+            AutocastMode::Bf16 => {
+                if tensor.dtype() == DType::Bf16 || tensor.compute_tag() == COMPUTE_BF16 {
+                    return Ok(tensor);
+                }
+                self.round_new(&tensor)
+            }
+            AutocastMode::F16 => {
+                if tensor.dtype() == DType::F16 || tensor.compute_tag() == COMPUTE_F16 {
+                    return Ok(tensor);
+                }
+                self.round_new_f16_f32(&tensor)
+            }
         }
-        self.round_new(&tensor)
     }
 
     fn emit_bf16(&self, tensor: Tensor) -> Result<Tensor, OjasError> {
-        if !self.region()? {
-            return Ok(tensor);
+        match self.active_mode()? {
+            AutocastMode::Off => Ok(tensor),
+            AutocastMode::Bf16 => self.emit_rounded(tensor),
+            AutocastMode::F16 => self.emit_rounded_f16(tensor),
         }
-        self.emit_rounded(tensor)
     }
 
     /// [`Self::prep_rounded`] for an output.
@@ -770,6 +894,22 @@ impl<B: Backend> Autocast<B> {
             return self.round_new_bf16(&tensor);
         }
         self.round_new(&tensor)
+    }
+
+    /// [`Self::prep_rounded_f16`] for an output.
+    fn emit_rounded_f16(&self, tensor: Tensor) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        if tensor.dtype() == DType::F16 {
+            tensor.set_compute_tag(COMPUTE_F16);
+            return Ok(tensor);
+        }
+        if tensor.compute_tag() == COMPUTE_F16 {
+            return Ok(tensor);
+        }
+        if self.inner.native_f16_compute() {
+            return self.round_new_f16(&tensor);
+        }
+        self.round_new_f16_f32(&tensor)
     }
 
     fn promote(&self, on: bool, tagged: bool, tensor: Tensor) -> Result<Tensor, OjasError> {
@@ -848,6 +988,14 @@ impl<B: Backend> BackendCore for Autocast<B> {
         self.round_new(tensor)
     }
 
+    fn cast_f16(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        if tensor.dtype() == DType::F32 && tensor.compute_tag() == COMPUTE_F16 {
+            return Ok(tensor.clone());
+        }
+        self.round_new_f16_f32(tensor)
+    }
+
     fn bf16_operands(&self) -> bool {
         self.inner.bf16_operands()
     }
@@ -856,18 +1004,29 @@ impl<B: Backend> BackendCore for Autocast<B> {
         self.inner.native_bf16_compute()
     }
 
+    fn native_f16_compute(&self) -> bool {
+        self.inner.native_f16_compute()
+    }
+
     fn to_bf16(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
         self.pass()?;
         self.inner.to_bf16(tensor)
     }
 
-    /// The widened values are bf16-exact, so the result is tagged rounded and
+    fn to_f16(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        self.inner.to_f16(tensor)
+    }
+
+    /// The widened values are half-exact, so the result is tagged rounded and
     /// a later cast clones it.
     fn to_f32(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
         self.pass()?;
         let out = self.inner.to_f32(tensor)?;
         if tensor.dtype() == DType::Bf16 {
             out.set_compute_tag(COMPUTE_BF16);
+        } else if tensor.dtype() == DType::F16 {
+            out.set_compute_tag(COMPUTE_F16);
         }
         Ok(out)
     }
@@ -913,11 +1072,7 @@ impl<B: Backend> BackendCore for Autocast<B> {
     }
 
     fn autocast_mode(&self) -> Result<AutocastMode, OjasError> {
-        if self.region()? {
-            Ok(AutocastMode::Bf16)
-        } else {
-            Ok(AutocastMode::Off)
-        }
+        self.active_mode()
     }
 
     fn upload(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
@@ -1424,9 +1579,12 @@ impl<B: Backend> BackendFloat for Autocast<B> {
             *acc = self.residual_add_forward(&acc_f32, &grad)?;
             return Ok(());
         }
-        if acc.dtype() == DType::Bf16 && acc.compute_tag() == COMPUTE_BF16 {
+        let tag = acc.compute_tag();
+        if (acc.dtype() == DType::Bf16 && tag == COMPUTE_BF16)
+            || (acc.dtype() == DType::F16 && tag == COMPUTE_F16)
+        {
             let widened = self.inner.to_f32(acc)?;
-            widened.set_compute_tag(COMPUTE_BF16);
+            widened.set_compute_tag(tag);
             *acc = widened;
         }
         self.inner.accumulate_grad(acc, &grad)?;
@@ -1445,9 +1603,12 @@ impl<B: Backend> BackendFloat for Autocast<B> {
         weight: &Tensor,
     ) -> Result<(), OjasError> {
         if !self.region()? {
-            if acc.dtype() == DType::Bf16 && acc.compute_tag() == COMPUTE_BF16 {
+            let tag = acc.compute_tag();
+            if (acc.dtype() == DType::Bf16 && tag == COMPUTE_BF16)
+                || (acc.dtype() == DType::F16 && tag == COMPUTE_F16)
+            {
                 let widened = self.inner.to_f32(acc)?;
-                widened.set_compute_tag(COMPUTE_BF16);
+                widened.set_compute_tag(tag);
                 *acc = widened;
             }
             self.inner.linear_accumulate(acc, input, weight)?;
@@ -3341,7 +3502,10 @@ mod tests {
         scale_bits: AtomicU32,
         bf16_ops: bool,
         native_bf16: bool,
+        native_f16: bool,
         to_bf16_calls: AtomicU64,
+        to_f16_calls: AtomicU64,
+        cast_f16_calls: AtomicU64,
         to_f32_calls: AtomicU64,
     }
 
@@ -3364,7 +3528,10 @@ mod tests {
                 scale_bits: AtomicU32::new(self.scale_bits.load(Ordering::Relaxed)),
                 bf16_ops: self.bf16_ops,
                 native_bf16: self.native_bf16,
+                native_f16: self.native_f16,
                 to_bf16_calls: AtomicU64::new(self.to_bf16_calls.load(Ordering::Relaxed)),
+                to_f16_calls: AtomicU64::new(self.to_f16_calls.load(Ordering::Relaxed)),
+                cast_f16_calls: AtomicU64::new(self.cast_f16_calls.load(Ordering::Relaxed)),
                 to_f32_calls: AtomicU64::new(self.to_f32_calls.load(Ordering::Relaxed)),
             }
         }
@@ -3389,7 +3556,10 @@ mod tests {
                 scale_bits: AtomicU32::new(0),
                 bf16_ops: false,
                 native_bf16: false,
+                native_f16: false,
                 to_bf16_calls: AtomicU64::new(0),
+                to_f16_calls: AtomicU64::new(0),
+                cast_f16_calls: AtomicU64::new(0),
                 to_f32_calls: AtomicU64::new(0),
             }
         }
@@ -3408,6 +3578,12 @@ mod tests {
             self
         }
 
+        /// Report [`crate::BackendCore::native_f16_compute`].
+        fn with_native_f16_compute(mut self) -> Self {
+            self.native_f16 = true;
+            self
+        }
+
         fn with_numerics(mut self, numerics: Numerics) -> Self {
             self.numerics = numerics;
             self
@@ -3421,6 +3597,14 @@ mod tests {
                 .ok()
                 .and_then(|values| values.first().copied())
                 .map(|b| bf16_to_f32(b).to_bits())
+                .unwrap_or(0);
+        }
+        if tensor.dtype() == DType::F16 {
+            return tensor
+                .f16_slice()
+                .ok()
+                .and_then(|values| values.first().copied())
+                .map(|b| f16_to_f32(b).to_bits())
                 .unwrap_or(0);
         }
         tensor
@@ -3439,6 +3623,13 @@ mod tests {
         if tensor.dtype() == DType::Bf16 {
             let values = tensor.bf16_slice()?;
             if values.iter().any(|&b| !bf16_to_f32(b).is_finite()) {
+                return Err(OjasError::NonFinite { op });
+            }
+            return Ok(());
+        }
+        if tensor.dtype() == DType::F16 {
+            let values = tensor.f16_slice()?;
+            if values.iter().any(|&b| !f16_to_f32(b).is_finite()) {
                 return Err(OjasError::NonFinite { op });
             }
             return Ok(());
@@ -3507,6 +3698,10 @@ mod tests {
             self.native_bf16
         }
 
+        fn native_f16_compute(&self) -> bool {
+            self.native_f16
+        }
+
         fn to_bf16(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
             self.to_bf16_calls.fetch_add(1, Ordering::Relaxed);
             let bits: Vec<u16> = tensor
@@ -3517,13 +3712,39 @@ mod tests {
             Tensor::from_bf16_bits(&bits, tensor.shape(), self.budget())
         }
 
+        fn to_f16(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+            self.to_f16_calls.fetch_add(1, Ordering::Relaxed);
+            let bits: Vec<u16> = tensor.f32_slice()?.iter().map(|&v| f32_to_f16(v)).collect();
+            Tensor::from_f16(&bits, tensor.shape(), self.budget())
+        }
+
+        fn cast_f16(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+            self.cast_f16_calls.fetch_add(1, Ordering::Relaxed);
+            let rounded: Vec<f32> = tensor
+                .f32_slice()?
+                .iter()
+                .map(|&v| round_f32_to_f16(v))
+                .collect();
+            Tensor::from_f32(&rounded, tensor.shape(), self.budget())
+        }
+
         fn to_f32(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
             self.to_f32_calls.fetch_add(1, Ordering::Relaxed);
-            let values: Vec<f32> = tensor
-                .bf16_slice()?
-                .iter()
-                .map(|&b| bf16_to_f32(b))
-                .collect();
+            let values: Vec<f32> = match tensor.dtype() {
+                DType::Bf16 => tensor
+                    .bf16_slice()?
+                    .iter()
+                    .map(|&b| bf16_to_f32(b))
+                    .collect(),
+                DType::F16 => tensor.f16_slice()?.iter().map(|&b| f16_to_f32(b)).collect(),
+                other => {
+                    return Err(OjasError::Dtype {
+                        op: "to_f32",
+                        expected: DType::Bf16,
+                        got: other,
+                    });
+                }
+            };
             Tensor::from_f32(&values, tensor.shape(), self.budget())
         }
 
@@ -4771,6 +4992,62 @@ mod tests {
             3
         );
         assert_eq!(bf16_ac.inner.to_f32_calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn native_f16_compute_emits_two_byte_f16_and_halves_budget() {
+        let n = 256usize;
+        let f32_budget = Budget::new(1 << 20);
+        let f32_ac = Autocast::new(Rec::new(f32_budget.clone()));
+        assert!(!f32_ac.native_f16_compute());
+
+        let f16_budget = Budget::new(1 << 20);
+        let f16_ac = Autocast::new(Rec::new(f16_budget.clone()).with_native_f16_compute());
+        assert!(f16_ac.native_f16_compute());
+
+        let x_f32 =
+            Tensor::from_f32(&vec![f32::from_bits(DIRTY); n], &[16, 16], &f32_budget).unwrap();
+        let w_f32 =
+            Tensor::from_f32(&vec![f32::from_bits(DIRTY); n], &[16, 16], &f32_budget).unwrap();
+        let x_hf =
+            Tensor::from_f32(&vec![f32::from_bits(DIRTY); n], &[16, 16], &f16_budget).unwrap();
+        let w_hf =
+            Tensor::from_f32(&vec![f32::from_bits(DIRTY); n], &[16, 16], &f16_budget).unwrap();
+
+        let _g1 = f32_ac.autocast_region(AutocastMode::F16).unwrap();
+        assert_eq!(f32_ac.autocast_mode().unwrap(), AutocastMode::F16);
+        let base_f32 = f32_budget.live_bytes().unwrap();
+        let y_f32 = f32_ac.linear_forward(&x_f32, &w_f32).unwrap();
+        let held_f32 = f32_budget.live_bytes().unwrap() - base_f32;
+
+        let _g2 = f16_ac.autocast_region(AutocastMode::F16).unwrap();
+        assert_eq!(f16_ac.autocast_mode().unwrap(), AutocastMode::F16);
+        let base_hf = f16_budget.live_bytes().unwrap();
+        let y_hf = f16_ac.linear_forward(&x_hf, &w_hf).unwrap();
+        let held_hf = f16_budget.live_bytes().unwrap() - base_hf;
+
+        assert_eq!(y_f32.dtype(), DType::F32);
+        assert_eq!(y_f32.compute_tag(), COMPUTE_F16);
+        assert_eq!(y_hf.dtype(), DType::F16);
+        assert_eq!(y_hf.compute_tag(), COMPUTE_F16);
+        assert_eq!(f16_ac.inner.cast_f16_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(f16_ac.inner.to_f16_calls.load(Ordering::Relaxed), 3);
+        assert_eq!(held_f32, (n * 4) as u64);
+        assert_eq!(held_hf, (n * 2) as u64);
+        assert_eq!(held_hf * 2, held_f32);
+        assert_eq!(f16_ac.inner.seen_input.load(Ordering::Relaxed), ONE);
+        assert_eq!(f16_ac.inner.seen_weight.load(Ordering::Relaxed), ONE);
+
+        // Passing the emitted F16 tensor into linear_backward reuses it without recasting.
+        let before = f16_ac.inner.to_f16_calls.load(Ordering::Relaxed);
+        let (gx, gw) = f16_ac.linear_backward(&x_hf, &w_hf, &y_hf).unwrap();
+        assert_eq!(gx.dtype(), DType::F16);
+        assert_eq!(gw.dtype(), DType::F32);
+        assert_eq!(f16_ac.inner.cast_f16_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            f16_ac.inner.to_f16_calls.load(Ordering::Relaxed) - before,
+            3
+        );
     }
 
     #[test]

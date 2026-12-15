@@ -4,7 +4,10 @@
 //! Later crates own the CPU reference and the Metal kernels. There is no
 //! silent fallback from [`BackendId::Metal`] to [`BackendId::Cpu`].
 
-use crate::autocast::{bf16_to_f32, f32_to_bf16, round_f32_to_bf16, AutocastGuard, AutocastMode};
+use crate::autocast::{
+    bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16, round_f32_to_bf16, round_f32_to_f16,
+    AutocastGuard, AutocastMode,
+};
 use crate::batch_norm::BatchNormOut;
 use crate::budget::Budget;
 use crate::dtype::DType;
@@ -1284,6 +1287,31 @@ pub trait BackendCore {
         Ok(out)
     }
 
+    /// A new `F32` tensor holding `tensor`'s values rounded to IEEE-754 f16
+    /// ([`round_f32_to_f16`]), on the same backend.
+    ///
+    /// Mirrors [`Self::cast_bf16`] for [`AutocastMode::F16`].
+    fn cast_f16(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "cast_f16";
+        if tensor.dtype() != DType::F32 {
+            return Err(OjasError::Dtype {
+                op: OP,
+                expected: DType::F32,
+                got: tensor.dtype(),
+            });
+        }
+        refuse_device_cast(OP, tensor)?;
+        let src = tensor.f32_slice()?;
+        let mut out = Tensor::zeros(tensor.shape(), DType::F32, self.budget())?;
+        {
+            let dst = out.f32_slice_mut()?;
+            for (dst, src) in dst.iter_mut().zip(src.iter()) {
+                *dst = round_f32_to_f16(*src);
+            }
+        }
+        Ok(out)
+    }
+
     /// Whether the matmul-class ops take `Bf16` storage as operands.
     ///
     /// The matmul-class ops are [`BackendModule::linear_forward`],
@@ -1329,6 +1357,17 @@ pub trait BackendCore {
         false
     }
 
+    /// Whether this backend computes matmul-class ops natively on 2-byte
+    /// `DType::F16` storage (for example cuBLAS `CUDA_R_16F` tensor-core GEMM)
+    /// without widening operands into an extra 4-byte `F32` scratch buffer.
+    ///
+    /// When `true`, [`crate::Autocast`] in [`AutocastMode::F16`] allocates
+    /// 2-byte `DType::F16` copies via [`Self::to_f16`] instead of 4-byte
+    /// rounded `F32` copies via [`Self::cast_f16`].
+    fn native_f16_compute(&self) -> bool {
+        false
+    }
+
     /// A new `Bf16` tensor holding `tensor`'s `F32` values rounded to nearest
     /// even ([`f32_to_bf16`]), on the same backend.
     ///
@@ -1360,8 +1399,36 @@ pub trait BackendCore {
         Ok(out)
     }
 
-    /// A new `F32` tensor holding `tensor`'s `Bf16` values widened exactly
-    /// ([`bf16_to_f32`]), on the same backend.
+    /// A new `F16` tensor holding `tensor`'s `F32` values rounded to nearest
+    /// even ([`f32_to_f16`]), on the same backend.
+    ///
+    /// An `F16` input is returned as a shared clone. Any other dtype is
+    /// [`OjasError::Dtype`]. The default converts a contiguous host tensor and
+    /// refuses a device tensor with [`OjasError::Unsupported`]; it does not download.
+    fn to_f16(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "to_f16";
+        match tensor.dtype() {
+            DType::F16 => return Ok(tensor.clone()),
+            DType::F32 => {}
+            got => {
+                return Err(OjasError::Dtype {
+                    op: OP,
+                    expected: DType::F32,
+                    got,
+                })
+            }
+        }
+        refuse_device_cast(OP, tensor)?;
+        let src = tensor.f32_slice()?;
+        let mut out = Tensor::zeros(tensor.shape(), DType::F16, self.budget())?;
+        for (dst, src) in out.f16_slice_mut()?.iter_mut().zip(src) {
+            *dst = f32_to_f16(*src);
+        }
+        Ok(out)
+    }
+
+    /// A new `F32` tensor holding `tensor`'s `Bf16` or `F16` values widened
+    /// exactly ([`bf16_to_f32`] / [`f16_to_f32`]), on the same backend.
     ///
     /// An `F32` input is returned as a shared clone. Any other dtype is
     /// [`OjasError::Dtype`]. The default converts a contiguous host tensor and
@@ -1370,7 +1437,7 @@ pub trait BackendCore {
         const OP: &str = "to_f32";
         match tensor.dtype() {
             DType::F32 => return Ok(tensor.clone()),
-            DType::Bf16 => {}
+            DType::Bf16 | DType::F16 => {}
             got => {
                 return Err(OjasError::Dtype {
                     op: OP,
@@ -1380,27 +1447,39 @@ pub trait BackendCore {
             }
         }
         refuse_device_cast(OP, tensor)?;
-        let src = tensor.bf16_slice()?;
         let mut out = Tensor::zeros(tensor.shape(), DType::F32, self.budget())?;
-        for (dst, src) in out.f32_slice_mut()?.iter_mut().zip(src) {
-            *dst = bf16_to_f32(*src);
+        match tensor.dtype() {
+            DType::Bf16 => {
+                let src = tensor.bf16_slice()?;
+                for (dst, src) in out.f32_slice_mut()?.iter_mut().zip(src) {
+                    *dst = bf16_to_f32(*src);
+                }
+            }
+            DType::F16 => {
+                let src = tensor.f16_slice()?;
+                for (dst, src) in out.f32_slice_mut()?.iter_mut().zip(src) {
+                    *dst = f16_to_f32(*src);
+                }
+            }
+            _ => unreachable!(),
         }
         Ok(out)
     }
 
     /// Enter an autocast region.
     ///
-    /// [`AutocastMode::Off`] is a no-op guard. [`AutocastMode::Bf16`] is
-    /// [`OjasError::Unsupported`] unless the backend is [`crate::Autocast`],
-    /// which owns the region stack.
+    /// [`AutocastMode::Off`] is a no-op guard. [`AutocastMode::Bf16`] and
+    /// [`AutocastMode::F16`] are [`OjasError::Unsupported`] unless the backend
+    /// is [`crate::Autocast`], which owns the region stack.
     fn autocast_region(&self, mode: AutocastMode) -> Result<AutocastGuard, OjasError> {
         match mode {
             AutocastMode::Off => Ok(AutocastGuard::noop()),
-            AutocastMode::Bf16 => Err(OjasError::Unsupported {
+            AutocastMode::Bf16 | AutocastMode::F16 => Err(OjasError::Unsupported {
                 op: "autocast_region",
                 detail: format!(
-                    "{:?} backend has no bf16 autocast region; wrap it in Autocast",
-                    self.id()
+                    "{:?} backend has no {:?} autocast region; wrap it in Autocast",
+                    self.id(),
+                    mode
                 ),
             }),
         }
@@ -3933,9 +4012,12 @@ macro_rules! with_backend_methods {
             op fn argmax_rows(&self, x: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn topk_rows(&self, x: &$crate::Tensor, k: usize) -> Result<($crate::Tensor, $crate::Tensor), $crate::OjasError>;
             op fn cast_bf16(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn cast_f16(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             pure fn bf16_operands(&self) -> bool;
             pure fn native_bf16_compute(&self) -> bool;
+            pure fn native_f16_compute(&self) -> bool;
             op fn to_bf16(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn to_f16(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn to_f32(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn autocast_region(&self, mode: $crate::AutocastMode) -> Result<$crate::AutocastGuard, $crate::OjasError>;
             pure fn autocast_mode(&self) -> Result<$crate::AutocastMode, $crate::OjasError>;
@@ -4037,11 +4119,14 @@ macro_rules! emit_in_group {
     (core, sync, $($then:tt)*) => { $($then)* };
     (core, bf16_operands, $($then:tt)*) => { $($then)* };
     (core, native_bf16_compute, $($then:tt)*) => { $($then)* };
+    (core, native_f16_compute, $($then:tt)*) => { $($then)* };
     (core, autocast_region, $($then:tt)*) => { $($then)* };
     (core, autocast_mode, $($then:tt)*) => { $($then)* };
     (core, to_bf16, $($then:tt)*) => { $($then)* };
+    (core, to_f16, $($then:tt)*) => { $($then)* };
     (core, to_f32, $($then:tt)*) => { $($then)* };
     (core, cast_bf16, $($then:tt)*) => { $($then)* };
+    (core, cast_f16, $($then:tt)*) => { $($then)* };
     (core, optimizer_scratch_bytes, $($then:tt)*) => { $($then)* };
     (float, permute, $($then:tt)*) => { $($then)* };
     (float, sigmoid_forward, $($then:tt)*) => { $($then)* };
@@ -5113,6 +5198,9 @@ pub(crate) mod tests {
         fn native_bf16_compute(&self) -> bool {
             true
         }
+        fn native_f16_compute(&self) -> bool {
+            true
+        }
         fn optimizer_scratch_bytes(
             &self,
             _: OptimizerKind,
@@ -5367,7 +5455,9 @@ pub(crate) mod tests {
             op(backend.argmax_rows(&t)),
             op(backend.topk_rows(&t, 1)),
             op(backend.cast_bf16(&t)),
+            op(backend.cast_f16(&t)),
             op(backend.to_bf16(&t)),
+            op(backend.to_f16(&t)),
             op(backend.to_f32(&t)),
             op(backend.autocast_region(AutocastMode::Off).map(drop)),
             op(backend.autocast_mode().map(drop)),
@@ -5539,7 +5629,9 @@ pub(crate) mod tests {
             "argmax_rows",
             "topk_rows",
             "cast_bf16",
+            "cast_f16",
             "to_bf16",
+            "to_f16",
             "to_f32",
             "autocast_region",
             "autocast_mode",
@@ -5553,6 +5645,7 @@ pub(crate) mod tests {
             "capabilities",
             "bf16_operands",
             "native_bf16_compute",
+            "native_f16_compute",
         ];
         let mut called: Vec<&str> = expected.iter().chain(&accessors).copied().collect();
         let mut listed: Vec<&str> = crate::BACKEND_METHODS.to_vec();
@@ -5587,6 +5680,10 @@ pub(crate) mod tests {
             backend.native_bf16_compute(),
             "native_bf16_compute did not reach inner"
         );
+        assert!(
+            backend.native_f16_compute(),
+            "native_f16_compute did not reach inner"
+        );
         assert!(std::ptr::eq(backend.budget(), budget));
         // The four accessors plus every op above.
         accessors.len() + reached.len()
@@ -5615,11 +5712,14 @@ pub(crate) mod tests {
                     "sync",
                     "bf16_operands",
                     "native_bf16_compute",
+                    "native_f16_compute",
                     "autocast_region",
                     "autocast_mode",
                     "to_bf16",
+                    "to_f16",
                     "to_f32",
                     "cast_bf16",
+                    "cast_f16",
                     "optimizer_scratch_bytes",
                 ],
             ),

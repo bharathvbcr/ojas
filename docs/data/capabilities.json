@@ -16,13 +16,16 @@
           "autocast_mode",
           "autocast_region",
           "cast_bf16",
+          "cast_f16",
           "causal_sdpa_backward_recompute",
           "download",
           "linear_accumulate",
           "native_bf16_compute",
+          "native_f16_compute",
           "scan_f32_grads",
           "sync",
           "to_bf16",
+          "to_f16",
           "to_f32",
           "topk_rows",
           "upload"
@@ -73,6 +76,7 @@
           "broadcast_div_forward",
           "broadcast_sub_backward",
           "broadcast_sub_forward",
+          "cast_f16",
           "clamp_backward",
           "clamp_forward",
           "kl_div_backward",
@@ -83,6 +87,7 @@
           "matmul_backward",
           "matmul_forward",
           "native_bf16_compute",
+          "native_f16_compute",
           "neg_backward",
           "neg_forward",
           "nll_loss_backward",
@@ -91,7 +96,8 @@
           "reduce_max_backward",
           "reduce_min",
           "reduce_min_backward",
-          "scan_f32_grads"
+          "scan_f32_grads",
+          "to_f16"
         ]
       },
       "wgpu": {
@@ -141,6 +147,7 @@
           "broadcast_div_forward",
           "broadcast_sub_backward",
           "broadcast_sub_forward",
+          "cast_f16",
           "causal_sdpa_backward_recompute",
           "clamp_backward",
           "clamp_forward",
@@ -156,6 +163,7 @@
           "matmul_backward",
           "matmul_forward",
           "native_bf16_compute",
+          "native_f16_compute",
           "neg_backward",
           "neg_forward",
           "nll_loss_backward",
@@ -166,6 +174,7 @@
           "reduce_min_backward",
           "rms_qkv_norm_forward",
           "scan_f32_grads",
+          "to_f16",
           "upload_from"
         ]
       }
