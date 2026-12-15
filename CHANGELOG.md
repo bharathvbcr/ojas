@@ -45,14 +45,14 @@ and this workspace follows [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [0.1.0] — 2026-12-13
 
-Initial versioned release baseline for the `ojas` workspace (23 crates moving in
+Initial versioned release baseline for the `ojas` workspace (24 crates moving in
 lockstep under `[workspace.package] version`) and its Go/C FFI surface.
 
 ### Added
 
 - **Lockstep workspace versioning (`Cargo.toml`)**: Consolidated crate versions
   under `[workspace.package] version` with `version.workspace = true` across all
-  23 workspace members.
+  24 workspace members.
 - **C-ABI version handshake (`ojas-capi`, `ojas-gusset-engine`, `go/`)**: Added
   `pub const OJAS_ABI_VERSION: u32 = 1` in `ojas-capi`, exported panic-free,
   allocation-free `ojas_abi_version() -> u32` from `ojas-gusset-engine`, and
@@ -63,8 +63,8 @@ lockstep under `[workspace.package] version`) and its Go/C FFI surface.
   (`Numerics::Exact` reference backend), `ojas-simd` (NEON/AVX2+FMA GEMM
   micro-kernels), `ojas-autograd` (reverse-mode `Tape` and gradcheck helpers),
   `ojas-nn`, `ojas-model`, `ojas-train`, `ojas-infer`, `ojas-io`, `ojas-data`,
-  `ojas-device`, `ojas-kernels`, `ojas-oracle`, `ojas-metal`, `ojas-wgpu`,
-  `ojas-hip`, `ojas-qwen35`, `ojas-cluster`, `ojas-capi`, and
+  `ojas-device`, `ojas-kernelgen`, `ojas-kernels`, `ojas-oracle`, `ojas-metal`,
+  `ojas-wgpu`, `ojas-hip`, `ojas-qwen35`, `ojas-cluster`, `ojas-capi`, and
   `ojas-gusset-engine`.
 - **Release governance**: Added `CHANGELOG.md`, `SECURITY.md`, fail-closed
   release-readiness gate (`scripts/check_release_ready.sh`), green-CI gate

@@ -218,13 +218,44 @@ fn matmul_dtype(t: &Tensor) -> DType {
 
 /// No bf16 NaN or infinity (all eight exponent bits set) in `bits`, in
 /// [`WIDEN_BLOCK`] blocks on scoped threads.
-fn bf16_window_finite(exec: Exec<'_>, bits: &[u16]) -> Result<bool, OjasError> {
+pub(crate) fn bf16_window_finite(exec: Exec<'_>, bits: &[u16]) -> Result<bool, OjasError> {
     const EXPONENT: u16 = 0x7f80;
     let blocks: Vec<&[u16]> = bits.chunks(WIDEN_BLOCK).collect();
     let finite = scoped::map(exec, blocks.len(), |i| {
         Ok(blocks[i].iter().all(|b| b & EXPONENT != EXPONENT))
     })?;
     Ok(finite.into_iter().all(|ok| ok))
+}
+
+/// Check layout and finiteness of every `Bf16` operand in argument order,
+/// returning each tensor's `u16` bits read in place. Nothing is copied or charged.
+pub(crate) fn check_bf16s<'t>(
+    op: &'static str,
+    exec: Exec<'_>,
+    ts: &[&'t Tensor],
+) -> Result<Vec<&'t [u16]>, OjasError> {
+    let mut slices = Vec::with_capacity(ts.len());
+    for t in ts {
+        check_layout(op, t, DType::Bf16)?;
+        slices.push(t.bf16_slice()?);
+    }
+    for &bits in &slices {
+        if !bf16_window_finite(exec, bits)? {
+            return Err(nonfinite(op));
+        }
+    }
+    Ok(slices)
+}
+
+/// Fixed-arity wrapper over [`check_bf16s`].
+pub(crate) fn bf16_operands<'t, const N: usize>(
+    op: &'static str,
+    exec: Exec<'_>,
+    ts: [&'t Tensor; N],
+) -> Result<[&'t [u16]; N], OjasError> {
+    check_bf16s(op, exec, &ts)?
+        .try_into()
+        .map_err(|_| shape(op, "input count changed while checking"))
 }
 
 /// `bits` widened to `f32` in new scratch charged to `budget`.
