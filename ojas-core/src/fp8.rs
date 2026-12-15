@@ -231,4 +231,42 @@ mod tests {
         assert!(f16_to_f32(f32_to_f16(65520.0)).is_infinite());
         assert!(f16_to_f32(f32_to_f16(f32::NAN)).is_nan());
     }
+
+    #[test]
+    fn all_256_fp8_bit_patterns_round_trip() {
+        for b in 0u8..=255 {
+            let f = fp8_e4m3_to_f32(b);
+            if !fp8_e4m3_is_finite(b) {
+                assert!(f.is_nan(), "byte {b:#04x} must decode to NaN");
+                assert!(!fp8_e4m3_is_finite(f32_to_fp8_e4m3(f)));
+            } else {
+                assert!(f.is_finite(), "byte {b:#04x} must decode to finite");
+                assert_eq!(
+                    f32_to_fp8_e4m3(f),
+                    b,
+                    "round-trip failed for {b:#04x} ({f})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn special_values_and_saturation() {
+        assert_eq!(fp8_e4m3_to_f32(0x00), 0.0);
+        assert_eq!(fp8_e4m3_to_f32(0x80).to_bits(), (-0.0f32).to_bits());
+        assert_eq!(fp8_e4m3_to_f32(FP8_E4M3_ONE), 1.0);
+        assert_eq!(fp8_e4m3_to_f32(0x7E), 448.0);
+        assert_eq!(fp8_e4m3_to_f32(0xFE), -448.0);
+        assert_eq!(f32_to_fp8_e4m3(1000.0), 0x7E);
+        assert_eq!(f32_to_fp8_e4m3(-1000.0), 0xFE);
+        assert_eq!(f32_to_fp8_e4m3(f32::INFINITY), 0x7F);
+        assert_eq!(f32_to_fp8_e4m3(f32::NEG_INFINITY), 0xFF);
+        assert_eq!(f32_to_fp8_e4m3(f32::NAN) & 0x7F, 0x7F);
+        // Subnormal boundary: 7.5 * 2^-9 rounds to even (8 * 2^-9 = 2^-6 = 0x08).
+        assert_eq!(f32_to_fp8_e4m3(7.5 / 512.0), 0x08);
+        // 0.5 * 2^-9 rounds to even (0).
+        assert_eq!(f32_to_fp8_e4m3(0.5 / 512.0), 0x00);
+        // 1.5 * 2^-9 rounds to even (2 = 0x02).
+        assert_eq!(f32_to_fp8_e4m3(1.5 / 512.0), 0x02);
+    }
 }
