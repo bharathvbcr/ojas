@@ -10,7 +10,7 @@ use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 
-const SOURCES: [&str; 9] = [
+const SOURCES: [&str; 10] = [
     "per_head_gate.metal",
     "attn_gen_bwd.metal",
     "ojas_backend.metal",
