@@ -21,6 +21,7 @@
 //! The Apple Silicon Metal 4 backend (`ojas-metal`) lives in `tessl`.
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 /// GPT trainer configuration (`ojas_model::TrainConfig`).
 pub type GptTrainConfig = ojas_model::TrainConfig;

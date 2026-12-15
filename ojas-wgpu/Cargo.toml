@@ -25,5 +25,7 @@ pollster = "=1.0.1"
 
 [dev-dependencies]
 ojas-cpu = { version = "0.1.0", path = "../ojas-cpu" }
+ojas-kernelgen = { version = "0.1.0", path = "../ojas-kernelgen" }
+ojas-nn = { version = "0.1.0", path = "../ojas-nn" }
 ojas-oracle = { version = "0.1.0", path = "../ojas-oracle" }
 ojas-test-support = { path = "../ojas-test-support" }

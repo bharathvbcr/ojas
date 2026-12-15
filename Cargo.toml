@@ -11,6 +11,7 @@ members = [
     "ojas-io",
     "ojas-infer",
     "ojas-device",
+    "ojas-kernelgen",
     "ojas-kernels",
     "ojas-wgpu",
     "ojas-hip",

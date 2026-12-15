@@ -42,11 +42,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: code/research/ojas
+          persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/gusset
           ref: ${{ env.GUSSET_REF }}
           path: code/devtools/gusset
+          persist-credentials: false
       - name: Patch unpublished gusset 0.0.3 from checkout
         run: |
           mkdir -p "$GITHUB_WORKSPACE/.cargo"
@@ -91,6 +93,9 @@ jobs:
       - name: fmt (ojas packages only, not the tessl/gusset path deps)
         working-directory: ${{ env.OJAS }}
         run: ./scripts/fmt_check.sh
+      - name: Generated GPU kernels are fresh (ojas-kernelgen --check)
+        working-directory: ${{ env.OJAS }}
+        run: ./scripts/check_kernelgen.sh
       - name: clippy
         working-directory: ${{ env.OJAS }}
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -157,11 +162,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: code/research/ojas
+          persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/gusset
           ref: ${{ env.GUSSET_REF }}
           path: code/devtools/gusset
+          persist-credentials: false
       - name: Patch unpublished gusset 0.0.3 from checkout
         run: |
           mkdir -p "$GITHUB_WORKSPACE/.cargo"
@@ -199,11 +206,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: code/research/ojas
+          persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/gusset
           ref: ${{ env.GUSSET_REF }}
           path: code/devtools/gusset
+          persist-credentials: false
       - name: Patch unpublished gusset 0.0.3 from checkout
         run: |
           mkdir -p "$GITHUB_WORKSPACE/.cargo"
@@ -219,6 +228,16 @@ jobs:
       - name: capabilities.json matches Cargo metadata and Rust source
         working-directory: ${{ env.OJAS }}
         run: cargo run -p xtask -- doc-parity --check
+      - name: rustdoc (deny warnings and missing_docs)
+        working-directory: ${{ env.OJAS }}
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps
+      - name: doc snippets and ojas-nn doctests
+        working-directory: ${{ env.OJAS }}
+        run: |
+          cargo test -p ojas-nn --doc
+          cargo test -p ojas-model --test doc_snippets
       - name: site is generated from the markdown
         if: runner.os == 'Linux'
         working-directory: ${{ env.OJAS }}
@@ -244,11 +263,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: code/research/ojas
+          persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/gusset
           ref: ${{ env.GUSSET_REF }}
           path: code/devtools/gusset
+          persist-credentials: false
       - name: Patch unpublished gusset 0.0.3 from checkout
         run: |
           mkdir -p "$GITHUB_WORKSPACE/.cargo"
@@ -276,11 +297,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: code/research/ojas
+          persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/gusset
           ref: ${{ env.GUSSET_REF }}
           path: code/devtools/gusset
+          persist-credentials: false
       - name: Patch unpublished gusset 0.0.3 from checkout
         run: |
           mkdir -p "$GITHUB_WORKSPACE/.cargo"
@@ -306,11 +329,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: code/research/ojas
+          persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/gusset
           ref: ${{ env.GUSSET_REF }}
           path: code/devtools/gusset
+          persist-credentials: false
       - name: Patch unpublished gusset 0.0.3 from checkout
         run: |
           mkdir -p "$GITHUB_WORKSPACE/.cargo"
