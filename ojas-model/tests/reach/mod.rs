@@ -9,10 +9,10 @@
 use std::sync::Mutex;
 
 use ojas_core::{
-    with_backend_methods, AdamWConfig, AffineSpec, AttentionOpts, AutocastMode, Backend,
-    BackendCore, BackendFloat, BackendId, BackendInt, BackendModule, Budget, CeChunk, CeGrads,
-    Conv2dParams, ConvTranspose2dParams, DType, GdnInputs, MuonNs5Config, Numerics, OjasError,
-    OptimizerKind, Tensor,
+    with_backend_methods, AdamConfig, AdamWConfig, AffineSpec, AttentionOpts, AutocastMode,
+    Backend, BackendCore, BackendFloat, BackendId, BackendInt, BackendModule, Budget, CeChunk,
+    CeGrads, Conv2dParams, ConvTranspose2dParams, DType, GdnInputs, MuonNs5Config, Numerics,
+    OjasError, OptimizerKind, RmspropConfig, SgdConfig, Tensor,
 };
 
 /// A fold that keeps nothing: the call table only asks where `lend_host` went.
@@ -149,6 +149,7 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
         g: &t,
         beta: &t,
         initial_state: None,
+        cu_seqlens: None,
     };
     let _ = (&mut m2, &mut m3, &mut gs, &inputs);
     Some(match name {
@@ -214,6 +215,12 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
         "chunked_gdn_backward" => b.chunked_gdn_backward(inputs, &t, &t, None).map(|_| ()),
         "causal_conv1d_silu_forward" => b.causal_conv1d_silu_forward(&t, &t).map(|_| ()),
         "causal_conv1d_silu_backward" => b.causal_conv1d_silu_backward(&t, &t, &t).map(|_| ()),
+        "causal_conv1d_silu_packed_forward" => b
+            .causal_conv1d_silu_packed_forward(&t, &t, &[0, 1])
+            .map(|_| ()),
+        "causal_conv1d_silu_packed_backward" => b
+            .causal_conv1d_silu_packed_backward(&t, &t, &[0, 1], &t)
+            .map(|_| ()),
         "gated_rms_norm_forward" => b.gated_rms_norm_forward(&t, &t, &t, 1.0).map(|_| ()),
         "gated_rms_norm_backward" => b.gated_rms_norm_backward(&t, &t, &t, &t, 1.0).map(|_| ()),
         "rope_partial_forward" => b.rope_partial_forward(&t, &t, &t).map(|_| ()),
@@ -307,6 +314,15 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
             )
             .map(|_| ()),
         "adamw_step_batch" => b.adamw_step_batch(&mut [], 1, 1.0).map(|_| ()),
+        "sgd_step" => b
+            .sgd_step(&mut m, &t, None, 1, SgdConfig::new(1e-3))
+            .map(|_| ()),
+        "adam_step" => b
+            .adam_step(&mut m, &t, &mut m2, &mut m3, 1, AdamConfig::new(1e-3))
+            .map(|_| ()),
+        "rmsprop_step" => b
+            .rmsprop_step(&mut m, &t, &mut m2, None, None, RmspropConfig::new(1e-3))
+            .map(|_| ()),
         "check_grads_finite" => b.check_grads_finite(&[&t], None).map(|_| ()),
         "muon_ns5_step" => b
             .muon_ns5_step(&mut m, &t, &mut m2, MuonNs5Config::nanolab_default())
@@ -383,8 +399,15 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
             .map(|_| ()),
         "cached_attention_forward" => b.cached_attention_forward(&t, &t, &t, 1, None).map(|_| ()),
         "kv_cache_write" => b.kv_cache_write(&mut m, &t, 1).map(|_| ()),
+        "paged_kv_cache_write" => b.paged_kv_cache_write(&mut m, &t, &t).map(|_| ()),
+        "paged_attention_forward" => b
+            .paged_attention_forward(&t, &t, &t, &t, &t, &t, None)
+            .map(|_| ()),
         "dequant_affine_bf16" => b
             .dequant_affine_bf16(&t, &t, &t, AffineSpec::q8())
+            .map(|_| ()),
+        "dequant_fp8_bf16" => b
+            .dequant_fp8_bf16(&t, &t, ojas_core::Fp8Spec::g64())
             .map(|_| ()),
         "linear_q_forward" => b
             .linear_q_forward(&t, &t, &t, &t, AffineSpec::q8())

@@ -48,7 +48,7 @@ fn stress(raisers: usize, syncers: usize, rounds: usize) {
     let mut note: Option<String> = None;
     for round in 0..rounds {
         let recorded = AtomicUsize::new(0);
-        let mut reports: Vec<(u128, u32)> = Vec::new();
+        let mut reports: Vec<(FaultMask, u32)> = Vec::new();
         std::thread::scope(|s| {
             let watchers: Vec<_> = (0..syncers)
                 .map(|_| {
@@ -58,7 +58,11 @@ fn stress(raisers: usize, syncers: usize, rounds: usize) {
                             let last = recorded.load(Ordering::Acquire) == raisers;
                             let own = gpu.ctx.sync_observed().unwrap();
                             let taken = gpu.ctx.take_faults();
-                            seen.extend([own, taken].into_iter().filter(|&p| p != (0, 0)));
+                            seen.extend(
+                                [own, taken]
+                                    .into_iter()
+                                    .filter(|&p| p != (FaultMask::ZERO, 0)),
+                            );
                             if last {
                                 break;
                             }
@@ -81,12 +85,12 @@ fn stress(raisers: usize, syncers: usize, rounds: usize) {
         reports.extend(
             [gpu.ctx.sync_observed().unwrap(), gpu.ctx.take_faults()]
                 .into_iter()
-                .filter(|&p| p != (0, 0)),
+                .filter(|&p| p != (FaultMask::ZERO, 0)),
         );
         total_reports += reports.len();
-        let mut count = [0u32; 128];
+        let mut count = [0u32; FAULT_OPS as usize];
         for &(bits, first) in &reports {
-            let consistent = (1..=FAULT_OPS).contains(&first) && bits & (1u128 << (first - 1)) != 0;
+            let consistent = (1..=FAULT_OPS).contains(&first) && bits.contains_bit(first);
             if !consistent {
                 inconsistent += 1;
                 note.get_or_insert_with(|| {
@@ -94,7 +98,7 @@ fn stress(raisers: usize, syncers: usize, rounds: usize) {
                 });
             }
             for (i, c) in count.iter_mut().enumerate() {
-                *c += u32::from(bits >> i & 1 == 1);
+                *c += u32::from(bits.contains_bit(i as u32 + 1));
             }
         }
         for (i, &c) in count.iter().enumerate() {
@@ -215,10 +219,14 @@ fn a_read_with_every_hold_slot_leased_waits_and_never_shares_or_drops() {
         leases.pop();
         reader.join().unwrap().unwrap()
     });
-    assert_eq!(seen, (1u128 << (id - 1), id));
+    assert_eq!(seen, (FaultMask::bit(id), id));
     drop(leases);
-    assert_eq!(gpu.ctx.sync_observed().unwrap(), (0, 0), "reported once");
-    assert_eq!(gpu.ctx.take_faults(), (0, 0));
+    assert_eq!(
+        gpu.ctx.sync_observed().unwrap(),
+        (FaultMask::ZERO, 0),
+        "reported once"
+    );
+    assert_eq!(gpu.ctx.take_faults(), (FaultMask::ZERO, 0));
 }
 
 /// A read that fails before the host sees its copy leaves the fault in its
@@ -233,11 +241,19 @@ fn an_orphaned_fault_is_reported_once_by_the_next_read_on_another_thread() {
     raise_as(&gpu, id, &buf, 2);
     gpu.ctx.fail_next_read();
     gpu.ctx.sync().expect_err("the injected read failure");
-    assert_eq!(gpu.ctx.take_faults(), (0, 0), "the failed read saw nothing");
+    assert_eq!(
+        gpu.ctx.take_faults(),
+        (FaultMask::ZERO, 0),
+        "the failed read saw nothing"
+    );
     let seen = std::thread::scope(|s| s.spawn(|| gpu.ctx.sync_observed()).join().unwrap()).unwrap();
-    assert_eq!(seen, (1u128 << (id - 1), id));
-    assert_eq!(gpu.ctx.sync_observed().unwrap(), (0, 0), "reported once");
-    assert_eq!(gpu.ctx.take_faults(), (0, 0));
+    assert_eq!(seen, (FaultMask::bit(id), id));
+    assert_eq!(
+        gpu.ctx.sync_observed().unwrap(),
+        (FaultMask::ZERO, 0),
+        "reported once"
+    );
+    assert_eq!(gpu.ctx.take_faults(), (FaultMask::ZERO, 0));
 }
 
 /// More orphans than one hold folds (13), and then every slot orphaned, so a
@@ -252,25 +268,25 @@ fn many_orphans_are_folded_oldest_first_each_reported_once() {
         // Orphan slots a hold never folded (a failed read folds the earlier
         // ones into its own slot, so only a seam leaves this many).
         for id in 1..=orphans {
-            gpu.ctx.adv_set_held(1u128 << (id - 1), id);
+            gpu.ctx.adv_set_held(FaultMask::bit(id), id);
         }
-        let mut union = 0u128;
+        let mut union = FaultMask::ZERO;
         let mut firsts = Vec::new();
         loop {
             let (bits, first) = gpu.ctx.sync_observed().unwrap();
-            if (bits, first) == (0, 0) {
+            if (bits, first) == (FaultMask::ZERO, 0) {
                 break;
             }
-            assert_ne!(
-                bits & (1u128 << (first - 1)),
-                0,
-                "torn ({bits:#x}, {first})"
+            assert!(bits.contains_bit(first), "torn ({bits:#x}, {first})");
+            assert_eq!(
+                union & bits,
+                FaultMask::ZERO,
+                "{orphans}: bits {bits:#x} reported twice"
             );
-            assert_eq!(union & bits, 0, "{orphans}: bits {bits:#x} reported twice");
             union |= bits;
             firsts.push(first);
         }
-        let want = (1u128 << orphans) - 1;
+        let want = FaultMask::low_bits(orphans);
         assert_eq!(union, want, "{orphans} orphans: a fault was lost");
         assert_eq!(firsts[0], 1, "the oldest orphan leads");
         assert!(firsts.windows(2).all(|w| w[0] < w[1]), "{firsts:?}");
@@ -308,18 +324,22 @@ fn folded_orphan_slots_return_to_the_pool() {
         let gpu = WgpuBackend::open(budget).expect("wgpu adapter");
         gpu.sync().unwrap();
         for id in 1..=orphans {
-            gpu.ctx.adv_set_held(1u128 << (id - 1), id);
+            gpu.ctx.adv_set_held(FaultMask::bit(id), id);
         }
-        let mut union = 0u128;
+        let mut union = FaultMask::ZERO;
         loop {
             let (bits, first) = gpu.ctx.sync_observed().unwrap();
-            if (bits, first) == (0, 0) {
+            if (bits, first) == (FaultMask::ZERO, 0) {
                 break;
             }
-            assert_eq!(union & bits, 0, "{orphans}: bits {bits:#x} reported twice");
+            assert_eq!(
+                union & bits,
+                FaultMask::ZERO,
+                "{orphans}: bits {bits:#x} reported twice"
+            );
             union |= bits;
         }
-        let want = (1u128 << orphans) - 1;
+        let want = FaultMask::low_bits(orphans);
         assert_eq!(union, want, "{orphans} orphans: a fault was lost");
         assert_every_hold_slot_is_free(&gpu, &format!("{orphans} orphans"));
     }
@@ -334,15 +354,19 @@ fn failed_reads_do_not_leak_hold_slots() {
     let gpu = WgpuBackend::open(budget.clone()).expect("wgpu adapter");
     gpu.sync().unwrap();
     let buf = bad_buffer(&gpu, &budget);
-    let mut want = 0u128;
+    let mut want = FaultMask::ZERO;
     for id in 1..=10u32 {
         raise_as(&gpu, id, &buf, 2);
-        want |= 1u128 << (id - 1);
+        want |= FaultMask::bit(id);
         gpu.ctx.fail_next_read();
         gpu.ctx.sync().expect_err("the injected read failure");
     }
     let (bits, first) = gpu.ctx.sync_observed().unwrap();
     assert_eq!((bits, first), (want, 1));
-    assert_eq!(gpu.ctx.sync_observed().unwrap(), (0, 0), "reported once");
+    assert_eq!(
+        gpu.ctx.sync_observed().unwrap(),
+        (FaultMask::ZERO, 0),
+        "reported once"
+    );
     assert_every_hold_slot_is_free(&gpu, "ten failed reads");
 }

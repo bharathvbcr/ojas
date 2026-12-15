@@ -46,6 +46,9 @@ fn assert_capabilities_valid(label: &str, numerics: Numerics, caps: BackendCapab
 /// Every trait `op` method [`MetalBackend`] leaves at a refusing trait
 /// default, in trait order.
 const METAL_REFUSED_OPS: &[&str] = &[
+    "sgd_step",
+    "adam_step",
+    "rmsprop_step",
     "broadcast_sub_forward",
     "broadcast_sub_backward",
     "broadcast_div_forward",
