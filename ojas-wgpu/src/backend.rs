@@ -889,6 +889,7 @@ struct RmsBwd<'t> {
 }
 
 /// Device-resident GPU backend. See the module docs for the upload policy.
+#[derive(Clone)]
 pub struct WgpuBackend {
     ctx: WgpuContext,
     budget: Budget,

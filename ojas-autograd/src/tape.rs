@@ -1000,6 +1000,11 @@ impl<B: Backend> Tape<B> {
         &self.backend
     }
 
+    /// Consume the tape and return its underlying backend.
+    pub fn into_backend(self) -> B {
+        self.backend
+    }
+
     /// Whether this tape is currently in training mode (`true` by default).
     pub fn is_training(&self) -> bool {
         self.training

@@ -34,8 +34,9 @@ use ojas_io::{
     replace_dir_with_if, write_checkpoint, IoError, JsonValue, SafeTensors,
 };
 
+use crate::exec::Eval;
 use crate::optim::{extract_grads_and_clear, Optimizer, GRAD_ABS_LIMIT};
-use crate::param::ParamStore;
+use crate::param::{ParamStore, StagingTransaction};
 
 /// Weights file inside an atomic checkpoint directory.
 pub const MODEL_FILE: &str = "model.safetensors";
@@ -196,6 +197,21 @@ impl<B: Backend, O: Optimizer<B>> Trainer<B, O> {
         self.tape.backend()
     }
 
+    /// Consume the trainer and return its underlying backend.
+    pub fn into_backend(self) -> B {
+        self.tape.into_backend()
+    }
+
+    /// Run an evaluation closure against a borrowed [`Eval<&B>`] sharing this
+    /// trainer's backend without cloning it or recording gradients.
+    pub fn with_eval<R>(
+        &self,
+        f: impl FnOnce(&mut Eval<&B>) -> Result<R, OjasError>,
+    ) -> Result<R, OjasError> {
+        let mut eval = Eval::new(self.tape.backend());
+        f(&mut eval)
+    }
+
     /// Executes or returns optimizer.
     pub fn optimizer(&self) -> &O {
         &self.optimizer
@@ -247,6 +263,7 @@ impl<B: Backend, O: Optimizer<B>> Trainer<B, O> {
                 ),
             });
         }
+        let tx = StagingTransaction::begin();
         self.tape.discard_staged();
         let seed = (1.0f64 / batches.len() as f64) as f32;
         let num_params = self.optimizer.params().len();
@@ -354,6 +371,7 @@ impl<B: Backend, O: Optimizer<B>> Trainer<B, O> {
             self.tape.discard_staged();
             return Err(err);
         }
+        tx.commit();
         self.tape.commit_staged();
 
         Ok(StepReport {
