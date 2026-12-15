@@ -11,7 +11,7 @@
 //!   matching Python's `LRSchedule` operation order in `f64`.
 //!
 //! Supported [`Decay`] modes: [`Decay::Cosine`], [`Decay::Wsd`], [`Decay::Constant`],
-//! [`Decay::Linear`], and [`Decay::Step`].
+//! [`Decay::Linear`], [`Decay::Step`], [`Decay::Exponential`], and [`Decay::OneCycle`].
 
 use std::fmt;
 
@@ -83,12 +83,32 @@ pub enum Decay {
         /// Multiplicative decay factor in `(0, 1]`.
         gamma: f64,
     },
+    /// `gamma^(step - warmup)`: smooth per-step exponential decay after warmup.
+    Exponential {
+        /// Multiplicative decay factor per step (`gamma`).
+        gamma: f64,
+    },
+    /// Two-phase cosine 1cycle schedule (Smith & Topin, 2019; PyTorch `OneCycleLR`):
+    /// cosine rise from `peak_lr / div_factor` to `peak_lr` over the first `pct_start`
+    /// fraction of `total_steps`, followed by cosine decay to
+    /// `(peak_lr / div_factor / final_div_factor).max(min_lr)`.
+    OneCycle {
+        /// Fraction of `total_steps` spent rising to `peak_lr`.
+        pct_start: f64,
+        /// Initial learning rate divisor (`initial_lr = peak_lr / div_factor`).
+        div_factor: f64,
+        /// Final learning rate divisor (`final_lr = initial_lr / final_div_factor`).
+        final_div_factor: f64,
+    },
 }
 
 impl Decay {
     /// Validate the decay parameters:
     /// - `Step`: `every > 0` and `gamma` finite in `(0, 1]`
     /// - `Wsd`: `decay_frac` finite in `[0, 1]`
+    /// - `Exponential`: `gamma` finite in `(0, 1]`
+    /// - `OneCycle`: `pct_start` finite in `(0, 1)`, `div_factor` finite `>= 1.0`,
+    ///   `final_div_factor` finite `>= 1.0`
     pub fn validate(&self) -> Result<(), ScheduleError> {
         match *self {
             Self::Step { every, gamma } => {
@@ -107,6 +127,34 @@ impl Decay {
                 if !(decay_frac.is_finite() && (0.0..=1.0).contains(&decay_frac)) {
                     return Err(ScheduleError::Invalid(format!(
                         "wsd decay: decay_frac must be finite and in [0, 1], got {decay_frac}"
+                    )));
+                }
+            }
+            Self::Exponential { gamma } => {
+                if !(gamma.is_finite() && gamma > 0.0 && gamma <= 1.0) {
+                    return Err(ScheduleError::Invalid(format!(
+                        "exponential decay: gamma must be finite and in (0, 1], got {gamma}"
+                    )));
+                }
+            }
+            Self::OneCycle {
+                pct_start,
+                div_factor,
+                final_div_factor,
+            } => {
+                if !(pct_start.is_finite() && pct_start > 0.0 && pct_start < 1.0) {
+                    return Err(ScheduleError::Invalid(format!(
+                        "one_cycle decay: pct_start must be finite and in (0, 1), got {pct_start}"
+                    )));
+                }
+                if !(div_factor.is_finite() && div_factor >= 1.0) {
+                    return Err(ScheduleError::Invalid(format!(
+                        "one_cycle decay: div_factor must be finite and >= 1, got {div_factor}"
+                    )));
+                }
+                if !(final_div_factor.is_finite() && final_div_factor >= 1.0) {
+                    return Err(ScheduleError::Invalid(format!(
+                        "one_cycle decay: final_div_factor must be finite and >= 1, got {final_div_factor}"
                     )));
                 }
             }
@@ -347,6 +395,28 @@ impl LrSchedule {
         Self::new(lr, steps, (steps / 20).max(1), min_lr)
     }
 
+    /// Two-phase cosine 1cycle schedule ([`Decay::OneCycle`]) with `warmup_steps = 0` and
+    /// `min_lr = 0.0`.
+    pub fn one_cycle(
+        peak_lr: f64,
+        total_steps: u64,
+        pct_start: f64,
+        div_factor: f64,
+        final_div_factor: f64,
+    ) -> Result<Self, ScheduleError> {
+        Self::with_decay(
+            peak_lr,
+            total_steps,
+            0,
+            0.0,
+            Decay::OneCycle {
+                pct_start,
+                div_factor,
+                final_div_factor,
+            },
+        )
+    }
+
     /// Peak learning rate reached at the end of warmup.
     pub fn peak_lr(&self) -> f64 {
         self.peak_lr
@@ -381,6 +451,29 @@ impl LrSchedule {
                 total: self.total_steps,
             });
         }
+        if let Decay::OneCycle {
+            pct_start,
+            div_factor,
+            final_div_factor,
+        } = self.decay
+        {
+            if self.total_steps == 1 {
+                return Ok(self.peak_lr);
+            }
+            let initial_lr = self.peak_lr / div_factor;
+            let final_lr = (initial_lr / final_div_factor).max(self.min_lr);
+            let up_end = (((self.total_steps as f64) * pct_start).floor() as u64)
+                .clamp(1, self.total_steps - 1);
+            if step <= up_end {
+                let pct = step as f64 / up_end as f64;
+                let cos_val = 0.5 * (1.0 + (std::f64::consts::PI * pct).cos());
+                return Ok(self.peak_lr + (initial_lr - self.peak_lr) * cos_val);
+            }
+            let down_span = (self.total_steps - 1) - up_end;
+            let pct = (step - up_end) as f64 / down_span as f64;
+            let cos_val = 0.5 * (1.0 + (std::f64::consts::PI * pct).cos());
+            return Ok(final_lr + (self.peak_lr - final_lr) * cos_val);
+        }
         // u64 -> f64 is exact for every value MAX_LOSS_POINTS admits.
         if step < self.warmup_steps {
             return Ok(self.peak_lr * (step + 1) as f64 / self.warmup_steps as f64);
@@ -388,7 +481,7 @@ impl LrSchedule {
         let span = self.total_steps - self.warmup_steps;
         let progress = (step - self.warmup_steps) as f64 / span as f64;
         let decay = match self.decay {
-            Decay::Cosine => 0.5 * (1.0 + crate::cos_f64(std::f64::consts::PI * progress)),
+            Decay::Cosine => 0.5 * (1.0 + (std::f64::consts::PI * progress).cos()),
             Decay::Wsd { decay_frac } => {
                 let decay_steps = (decay_frac * self.total_steps as f64) as u64;
                 let decay_start = self.total_steps - decay_steps;
@@ -408,6 +501,15 @@ impl LrSchedule {
                 })?;
                 gamma.powi(k)
             }
+            Decay::Exponential { gamma } => {
+                let k = i32::try_from(step - self.warmup_steps).map_err(|_| {
+                    ScheduleError::Invalid(format!(
+                        "exponential decay exponent for step {step} does not fit an i32"
+                    ))
+                })?;
+                gamma.powi(k)
+            }
+            Decay::OneCycle { .. } => unreachable!("handled above"),
         };
         Ok(self.min_lr + (self.peak_lr - self.min_lr) * decay)
     }
@@ -427,7 +529,11 @@ impl LrSchedule {
             Decay::Wsd { decay_frac } => {
                 wsd_multiplier(self.warmup_steps, self.total_steps, decay_frac, floor, step)
             }
-            Decay::Constant | Decay::Linear | Decay::Step { .. } => {
+            Decay::Constant
+            | Decay::Linear
+            | Decay::Step { .. }
+            | Decay::Exponential { .. }
+            | Decay::OneCycle { .. } => {
                 let lr = self.lr_at(step).map_err(|e| OjasError::OutOfRange {
                     op: "lr_schedule",
                     detail: e.to_string(),

@@ -594,6 +594,8 @@ pub enum Fault {
     WaitTimeout,
     /// A lost device ([`OjasError::DeviceLost`]), the third timeout in a row.
     DeviceLost,
+    /// An unsupported backend op ([`OjasError::Unsupported`]).
+    Unsupported,
     /// A poisoned wrapper or backend ([`OjasError::Poisoned`]).
     Poisoned,
 }
@@ -618,6 +620,10 @@ impl Fault {
             Fault::Backend => OjasError::Backend {
                 id: BackendId::Cpu,
                 detail: format!("injected fault in {op}"),
+            },
+            Fault::Unsupported => OjasError::Unsupported {
+                op,
+                detail: format!("injected unsupported op {op}"),
             },
         }
     }

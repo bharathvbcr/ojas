@@ -463,15 +463,23 @@ fn unsupported_widths_and_group_sizes_are_out_of_range() {
         (3, 64),
         (2, 64),
         (16, 64),
-        (8, 32),
-        (8, 128),
-        (4, 128),
+        (8, 16),
+        (8, 48),
+        (4, 512),
         (8, 0),
     ] {
         let json = format!(r#"{{"quantization": {{"group_size": {group}, "bits": {bits}}}}}"#);
         match spec_of(&json) {
             Err(AffineLoadError::Core(OjasError::OutOfRange { .. })) => {}
             other => panic!("{json}: {other:?}"),
+        }
+    }
+    // Supported configurable group sizes: 32, 64, 128, 256.
+    for group in [32usize, 64, 128, 256] {
+        for bits in [4usize, 8] {
+            let json = format!(r#"{{"quantization": {{"group_size": {group}, "bits": {bits}}}}}"#);
+            let spec = spec_of(&json).unwrap().unwrap();
+            assert_eq!(spec.group_size(), group);
         }
     }
 }

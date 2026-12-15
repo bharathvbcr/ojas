@@ -32,14 +32,21 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod dp;
 pub mod lappi;
 
 pub use ojas_io::sha256;
 
 /// Curated user-facing training loop, schedule, recipe, and step-provider types for `ojas-train`.
 pub mod prelude {
+    pub use crate::dp::{
+        DataParallelCoordinator, DpConfig, DpError, DpStepOutput, GradientReducer, HostAllReduce,
+    };
     pub use crate::lappi::recipe::{EntryHyper, OptimizerRecipe};
-    pub use crate::lappi::schedule::{Decay, DecayJson, LrSchedule, LrScheduleJson, ScheduleError};
+    pub use crate::lappi::schedule::{
+        Decay, DecayJson, LrSchedule, LrScheduleJson, PlateauMode, ReduceOnPlateau,
+        ReduceOnPlateauConfig, ScheduleError, ThresholdMode,
+    };
     pub use crate::lappi::step::{
         BankMode, ParamSpec, SequenceJob, StepError, StepProvider, StorageDtype,
     };

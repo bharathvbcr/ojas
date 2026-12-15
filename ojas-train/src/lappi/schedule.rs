@@ -74,9 +74,31 @@ pub fn decay_from_json(schedule: &Value) -> Result<Decay, ScheduleError> {
             },
             &["kind", "decay_frac"],
         ),
+        "exponential" => (
+            Decay::Exponential {
+                gamma: member("gamma")?
+                    .as_f64()
+                    .map_err(|_| bad("decay gamma is not a number".into()))?,
+            },
+            &["kind", "gamma"],
+        ),
+        "one_cycle" => (
+            Decay::OneCycle {
+                pct_start: member("pct_start")?
+                    .as_f64()
+                    .map_err(|_| bad("decay pct_start is not a number".into()))?,
+                div_factor: member("div_factor")?
+                    .as_f64()
+                    .map_err(|_| bad("decay div_factor is not a number".into()))?,
+                final_div_factor: member("final_div_factor")?
+                    .as_f64()
+                    .map_err(|_| bad("decay final_div_factor is not a number".into()))?,
+            },
+            &["kind", "pct_start", "div_factor", "final_div_factor"],
+        ),
         other => {
             return Err(bad(format!(
-                "decay kind {other:?} is not constant, linear or step"
+                "decay kind {other:?} is not constant, linear, step, exponential or one_cycle"
             )));
         }
     };
@@ -100,6 +122,20 @@ fn decay_to_json(decay: Decay) -> Result<Option<Value>, PyJsonError> {
             ("kind", Value::from("wsd")),
             ("decay_frac", float(decay_frac)?),
         ])?),
+        Decay::Exponential { gamma } => Some(obj([
+            ("kind", Value::from("exponential")),
+            ("gamma", float(gamma)?),
+        ])?),
+        Decay::OneCycle {
+            pct_start,
+            div_factor,
+            final_div_factor,
+        } => Some(obj([
+            ("kind", Value::from("one_cycle")),
+            ("pct_start", float(pct_start)?),
+            ("div_factor", float(div_factor)?),
+            ("final_div_factor", float(final_div_factor)?),
+        ])?),
     })
 }
 
@@ -116,6 +152,248 @@ pub fn schedule_to_json(schedule: &LrSchedule) -> Result<Value, PyJsonError> {
         pairs.push(("decay", d));
     }
     obj(pairs)
+}
+
+/// Whether [`ReduceOnPlateau`] tracks a metric that should decrease (loss) or increase (accuracy).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlateauMode {
+    /// Metric improves when it decreases (e.g. validation loss).
+    Min,
+    /// Metric improves when it increases (e.g. validation accuracy).
+    Max,
+}
+
+/// How [`ReduceOnPlateau`] compares a new metric against the best seen so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThresholdMode {
+    /// Relative threshold: `best * (1 - threshold)` in `Min`, `best * (1 + threshold)` in `Max`.
+    Rel,
+    /// Absolute threshold: `best - threshold` in `Min`, `best + threshold` in `Max`.
+    Abs,
+}
+
+/// Configuration for [`ReduceOnPlateau`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReduceOnPlateauConfig {
+    /// Initial learning rate before any reductions.
+    pub initial_lr: f64,
+    /// Whether lower (`Min`) or higher (`Max`) metric values represent improvement.
+    pub mode: PlateauMode,
+    /// Multiplicative factor applied when reducing the learning rate (`(0, 1)`).
+    pub factor: f64,
+    /// Number of non-improving observations allowed before reducing the learning rate.
+    pub patience: u64,
+    /// Minimum change required to qualify as a metric improvement.
+    pub threshold: f64,
+    /// How `threshold` is interpreted (`Rel` or `Abs`).
+    pub threshold_mode: ThresholdMode,
+    /// Number of observations to wait after a reduction before resuming normal monitoring.
+    pub cooldown: u64,
+    /// Lower bound on the learning rate.
+    pub min_lr: f64,
+    /// Minimum absolute change required to apply a learning-rate update.
+    pub eps: f64,
+}
+
+impl ReduceOnPlateauConfig {
+    /// Default configuration matching PyTorch's `ReduceLROnPlateau`:
+    /// `mode = Min`, `factor = 0.1`, `patience = 10`, `threshold = 1e-4`,
+    /// `threshold_mode = Rel`, `cooldown = 0`, `min_lr = 0.0`, `eps = 1e-8`.
+    pub fn new(initial_lr: f64) -> Self {
+        Self {
+            initial_lr,
+            mode: PlateauMode::Min,
+            factor: 0.1,
+            patience: 10,
+            threshold: 1e-4,
+            threshold_mode: ThresholdMode::Rel,
+            cooldown: 0,
+            min_lr: 0.0,
+            eps: 1e-8,
+        }
+    }
+
+    /// Set the monitored metric direction (`Min` or `Max`).
+    pub fn with_mode(mut self, mode: PlateauMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Set the multiplicative decay factor applied on plateau.
+    pub fn with_factor(mut self, factor: f64) -> Self {
+        self.factor = factor;
+        self
+    }
+
+    /// Set the number of non-improving observations before reducing the learning rate.
+    pub fn with_patience(mut self, patience: u64) -> Self {
+        self.patience = patience;
+        self
+    }
+
+    /// Set the minimum metric improvement threshold.
+    pub fn with_threshold(mut self, threshold: f64) -> Self {
+        self.threshold = threshold;
+        self
+    }
+
+    /// Set whether `threshold` is relative (`Rel`) or absolute (`Abs`).
+    pub fn with_threshold_mode(mut self, threshold_mode: ThresholdMode) -> Self {
+        self.threshold_mode = threshold_mode;
+        self
+    }
+
+    /// Set the cooldown period after each learning-rate reduction.
+    pub fn with_cooldown(mut self, cooldown: u64) -> Self {
+        self.cooldown = cooldown;
+        self
+    }
+
+    /// Set the lower bound on the learning rate.
+    pub fn with_min_lr(mut self, min_lr: f64) -> Self {
+        self.min_lr = min_lr;
+        self
+    }
+
+    /// Set the minimum absolute learning-rate change required to apply an update.
+    pub fn with_eps(mut self, eps: f64) -> Self {
+        self.eps = eps;
+        self
+    }
+}
+
+/// Metric-driven learning-rate scheduler that reduces the rate by `factor` when a monitored
+/// metric stops improving for `patience + 1` consecutive observations.
+///
+/// Mirrors PyTorch's `torch.optim.lr_scheduler.ReduceLROnPlateau`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReduceOnPlateau {
+    config: ReduceOnPlateauConfig,
+    lr: f64,
+    best: Option<f64>,
+    num_bad_epochs: u64,
+    cooldown_counter: u64,
+}
+
+impl ReduceOnPlateau {
+    /// Validate `config` and construct a new [`ReduceOnPlateau`] scheduler.
+    pub fn new(config: ReduceOnPlateauConfig) -> Result<Self, ScheduleError> {
+        let bad = |m: String| Err(ScheduleError::Invalid(m));
+        if !(config.initial_lr.is_finite() && config.initial_lr > 0.0) {
+            return bad(format!(
+                "reduce_on_plateau: initial_lr must be finite and positive, got {}",
+                config.initial_lr
+            ));
+        }
+        if !(config.factor.is_finite() && config.factor > 0.0 && config.factor < 1.0) {
+            return bad(format!(
+                "reduce_on_plateau: factor must be finite and in (0, 1), got {}",
+                config.factor
+            ));
+        }
+        if !(config.threshold.is_finite() && config.threshold >= 0.0) {
+            return bad(format!(
+                "reduce_on_plateau: threshold must be finite and non-negative, got {}",
+                config.threshold
+            ));
+        }
+        if !(config.min_lr.is_finite()
+            && config.min_lr >= 0.0
+            && config.min_lr <= config.initial_lr)
+        {
+            return bad(format!(
+                "reduce_on_plateau: min_lr must be finite and in [0, initial_lr], got {}",
+                config.min_lr
+            ));
+        }
+        if !(config.eps.is_finite() && config.eps >= 0.0) {
+            return bad(format!(
+                "reduce_on_plateau: eps must be finite and non-negative, got {}",
+                config.eps
+            ));
+        }
+        Ok(Self {
+            lr: config.initial_lr,
+            config,
+            best: None,
+            num_bad_epochs: 0,
+            cooldown_counter: 0,
+        })
+    }
+
+    /// The current learning rate.
+    pub fn current_lr(&self) -> f64 {
+        self.lr
+    }
+
+    /// The best metric value observed so far, or `None` before the first [`Self::step`].
+    pub fn best(&self) -> Option<f64> {
+        self.best
+    }
+
+    /// Number of consecutive non-improving observations since the last improvement or reduction.
+    pub fn num_bad_epochs(&self) -> u64 {
+        self.num_bad_epochs
+    }
+
+    /// Remaining cooldown steps before normal patience counting resumes.
+    pub fn cooldown_counter(&self) -> u64 {
+        self.cooldown_counter
+    }
+
+    /// Configuration this scheduler was created with.
+    pub fn config(&self) -> ReduceOnPlateauConfig {
+        self.config
+    }
+
+    fn is_better(&self, metric: f64, best: f64) -> bool {
+        match (self.config.mode, self.config.threshold_mode) {
+            (PlateauMode::Min, ThresholdMode::Rel) => metric < best * (1.0 - self.config.threshold),
+            (PlateauMode::Min, ThresholdMode::Abs) => metric < best - self.config.threshold,
+            (PlateauMode::Max, ThresholdMode::Rel) => metric > best * (1.0 + self.config.threshold),
+            (PlateauMode::Max, ThresholdMode::Abs) => metric > best + self.config.threshold,
+        }
+    }
+
+    /// Record a new scalar metric observation and return the resulting learning rate.
+    ///
+    /// Refuses non-finite metrics (`NaN` or `±Inf`) without mutating state.
+    pub fn step(&mut self, metric: f64) -> Result<f64, ScheduleError> {
+        if !metric.is_finite() {
+            return Err(ScheduleError::Invalid(format!(
+                "reduce_on_plateau: metric must be finite, got {metric}"
+            )));
+        }
+        match self.best {
+            None => {
+                self.best = Some(metric);
+                self.num_bad_epochs = 0;
+            }
+            Some(best) if self.is_better(metric, best) => {
+                self.best = Some(metric);
+                self.num_bad_epochs = 0;
+            }
+            Some(_) => {
+                self.num_bad_epochs += 1;
+            }
+        }
+
+        if self.cooldown_counter > 0 {
+            self.cooldown_counter -= 1;
+            self.num_bad_epochs = 0;
+        }
+
+        if self.num_bad_epochs > self.config.patience {
+            let new_lr = (self.lr * self.config.factor).max(self.config.min_lr);
+            if self.lr - new_lr > self.config.eps {
+                self.lr = new_lr;
+            }
+            self.cooldown_counter = self.config.cooldown;
+            self.num_bad_epochs = 0;
+        }
+
+        Ok(self.lr)
+    }
 }
 
 #[cfg(test)]

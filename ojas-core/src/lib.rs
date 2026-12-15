@@ -34,6 +34,7 @@ mod dtype;
 mod erf_exact;
 mod error;
 mod exp_exact;
+mod fp8;
 mod gelu_tanh;
 mod hal;
 mod lend;
@@ -58,9 +59,10 @@ mod tensor;
 /// Backend-contract constants and helper functions used by backend implementations.
 pub mod backend_contract {
     pub use crate::backend::{
-        adamw_step_batch_via_scale_grad, attention_scale, broadcast_scalar, check_adamw,
-        clip_scale, next_step, pow_u64, rank_logits, refuse_bf16_operands, refuse_bf16_pointwise,
-        refuse_bf16_table, refuse_unsupported_metal_gdn, refuse_unsupported_metal_general_head_dim,
+        adamw_step_batch_via_scale_grad, attention_scale, broadcast_scalar, check_adam,
+        check_adamw, check_rmsprop, check_sgd, clip_scale, next_step, pow_u64, rank_logits,
+        refuse_bf16_operands, refuse_bf16_pointwise, refuse_bf16_table,
+        refuse_unsupported_metal_gdn, refuse_unsupported_metal_general_head_dim,
         refuse_unsupported_metal_head_dim, require_ns5, sdpa_scale, ADAMW_BETA1, ADAMW_BETA2,
         ADAMW_EPS, CLIP_GRAD_NORM_EPS, GDN_CHECKPOINT_TOKENS, GDN_L2NORM_EPS, METAL_GDN_KEY_DIM,
         METAL_GDN_VALUE_BLOCK, METAL_MAX_GENERAL_HEAD_DIM, METAL_MAX_HEAD_DIM, MUON_NS5_A,
@@ -81,16 +83,17 @@ pub mod prelude {
 
 pub use autocast::{
     bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16, round_f32_to_bf16, round_f32_to_f16,
-    Autocast, AutocastGuard, AutocastMode,
+    Autocast, AutocastGuard, AutocastMode, GradScaler, GradScalerConfig,
 };
 #[doc(hidden)]
 pub use autocast::{AutocastClass, SAM_AUTOCAST_POLICY};
 pub use backend::{
-    AdamWBatchEntry, AdamWConfig, AdamWScalars, AffineGrad, AttentionGrad, AttentionOpts, Backend,
-    BackendCapabilities, BackendCore, BackendFloat, BackendId, BackendInt, BackendModule,
-    BackendOptim, CeChunk, CeGrads, GatedRmsGrad, GdnDecayGrad, GdnForward, GdnGrad, GdnInputs,
-    GemmProvider, LinearCe, MuonNs5Config, Ns5Precision, Numerics, OptimizerKind, PerHeadGateGrad,
-    ValueResidualGrad, BACKEND_METHODS, BACKEND_OP_METHODS,
+    AdamConfig, AdamWBatchEntry, AdamWConfig, AdamWScalars, AffineGrad, AttentionGrad,
+    AttentionOpts, Backend, BackendCapabilities, BackendCore, BackendFloat, BackendId, BackendInt,
+    BackendModule, BackendOptim, CeChunk, CeGrads, GatedRmsGrad, GdnDecayGrad, GdnForward, GdnGrad,
+    GdnInputs, GemmProvider, LinearCe, MuonNs5Config, Ns5Precision, Numerics, OptimizerKind,
+    PerHeadGateGrad, RmspropConfig, SgdConfig, ValueResidualGrad, BACKEND_METHODS,
+    BACKEND_OP_METHODS,
 };
 pub use batch_norm::{BatchNormOut, RunningStats};
 pub use budget::{Budget, BudgetTrimHandler, Reservation, Scratch};
@@ -108,6 +111,7 @@ pub use exp_exact::{
     cos_f64, exp_exact, exp_f64, ln_exact, ln_f64, log1p_exact, log1p_f64, log_sum_exp_exact,
     pow_exact, pow_f64, sin_cos_f64,
 };
+pub use fp8::{FP8_E4M3_MAX, FP8_E4M3_ONE};
 pub use gelu_tanh::{gelu_tanh_backward_exact, gelu_tanh_exact};
 pub use hal::{
     AllocError, FenceError, HostLease, HostLeaseMut, MappedBuffer, Provenance, Timeline,
@@ -122,9 +126,10 @@ pub use op_registry::{
     OpRegistry, OpSpec, RnnNonlinearity, VendorBridge,
 };
 pub use quant::{
-    dequantize_affine_bf16, dequantize_affine_bf16_tensors, quantize_affine, AffineBits,
-    AffineGeometry, AffineQuantized, AffineSpec, PlacedAffine, AFFINE_GROUP_SIZE,
-    AFFINE_ORACLE_MLX_VERSION, AFFINE_QUANTISER_ID,
+    dequantize_affine_bf16, dequantize_affine_bf16_tensors, dequantize_fp8_bf16,
+    dequantize_fp8_bf16_tensors, quantize_affine, quantize_fp8_e4m3, AffineBits, AffineGeometry,
+    AffineQuantized, AffineSpec, Fp8Geometry, Fp8Quantized, Fp8Spec, PlacedAffine, PlacedFp8,
+    AFFINE_GROUP_SIZE, AFFINE_GROUP_SIZES, AFFINE_ORACLE_MLX_VERSION, AFFINE_QUANTISER_ID,
 };
 pub use rng::SplitMix64;
 pub use rope::{mrope_tables, mrope_text_tables, MropeSection};
