@@ -1,0 +1,35 @@
+# ojas-kernelgen
+
+`ojas-kernelgen` is a shared declarative GPU kernel code generator (`#![forbid(unsafe_code)]`, zero runtime dependencies) that compiles a single typed expression IR into four deterministic targets:
+
+- **WGSL** (`ojas-kernels/src/wgsl/generated_math.wgsl`) for `WgpuBackend`
+- **MSL** (`ojas-metal/kernels/generated_math.metal`) for `MetalBackend`
+- **Strict CUDA C** (`--fmad=false`, `#include`-free, deferred `NonFinite` fault-index compatible) for `ojas-cuda`
+- **Rust host mirrors** (`ojas-kernelgen/src/generated_host.rs`) for host parity validation against `CpuBackend`
+
+## Architecture
+
+- **`ir.rs`**: Typed expression IR (`ScalarType`, `BufferDecl`, `ParamDecl`, `UnaryOp`, `BinaryOp`, `Expr`, `Stmt`, `KernelKind`, `KernelSpec`), including a bit-exact counter-based `SplitMix64` dropout RNG node.
+- **`specs.rs`**: Declarative op specifications covering the 20 shared math, dropout, and regression loss kernels (`sub`, `div`, `pow`, `sqrt`, `exp`, `log`, `dropout`, `mse_loss`, `l1_loss`, `huber_loss` forward and backward) plus 18 additional activation, broadcast, reduction, and softmax kernels.
+- **`emit_wgsl.rs`**, **`emit_msl.rs`**, **`emit_cuda.rs`**, **`emit_rust.rs`**: Deterministic target emitters adhering to each backend's buffer layout, workgroup geometry, and deferred non-finite fault-reporting contract.
+- **`generated_host.rs`**: Committed Rust host mirrors verified against `CpuBackend` in unit tests.
+
+## Usage
+
+Verify committed generated artifacts match the IR with zero drift:
+
+```sh
+./scripts/check_kernelgen.sh
+```
+
+Regenerate committed WGSL, MSL, and Rust host mirror files in place:
+
+```sh
+cargo run -p ojas-kernelgen -- --write
+```
+
+Emit the CUDA C kernel module to an external path (for `ojas-cuda`):
+
+```sh
+cargo run -p ojas-kernelgen -- --write --cuda-out ../ojas-cuda/src/generated_ops_kernels.cu
+```

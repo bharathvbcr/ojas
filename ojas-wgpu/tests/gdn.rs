@@ -819,3 +819,118 @@ fn gdn_matches_an_f64_port_of_the_recurrence() {
         assert_normwise(&format!("f64 {name}"), &dl(g, got), w, BOUND);
     }
 }
+
+#[test]
+fn chunked_wy_handles_extreme_negative_resets_positive_gates_and_mixed_chunks() {
+    let g = gpu();
+    let c = cpu();
+
+    let check = |label: &str, x: Ops, d_o: Tensor, d_fin: Tensor| {
+        let want = run(&c, &x, true, &d_o, Some(&d_fin));
+        let dx = x.map(up);
+        let (dd_o, dd_fin) = (up(&d_o), up(&d_fin));
+
+        let seq_fwd = g
+            .chunked_gdn_forward_with(GdnWgpuKernel::Sequential, dx.inputs(true))
+            .unwrap();
+        let seq_bwd = g
+            .chunked_gdn_backward_with(
+                GdnWgpuKernel::Sequential,
+                dx.inputs(true),
+                &seq_fwd.checkpoints,
+                &dd_o,
+                Some(&dd_fin),
+            )
+            .unwrap();
+        compare(
+            &format!("{label} seq"),
+            g,
+            (&seq_fwd, &seq_bwd),
+            (&want.0, &want.1),
+        );
+
+        let chk_fwd = g.chunked_gdn_forward(dx.inputs(true)).unwrap();
+        let chk_bwd = g
+            .chunked_gdn_backward(dx.inputs(true), &chk_fwd.checkpoints, &dd_o, Some(&dd_fin))
+            .unwrap();
+        compare(
+            &format!("{label} chk"),
+            g,
+            (&chk_fwd, &chk_bwd),
+            (&want.0, &want.1),
+        );
+        g.sync().unwrap();
+    };
+
+    // 1. Positive g = +1.5 across 64 tokens with zero state and v = 0 (previously 0.0 * inf = NaN).
+    {
+        let (b, t, h, dk, dv) = (1, 64, 1, 16, 16);
+        let x = Ops {
+            q: rnd(&[b, t, h, dk], 1500, 1.0),
+            k: rnd(&[b, t, h, dk], 1501, 1.0),
+            v: ht(&vec![0.0; b * t * h * dv], &[b, t, h, dv]),
+            g: ht(&vec![1.5; b * t * h], &[b, t, h]),
+            beta: ht(&vec![0.5; b * t * h], &[b, t, h]),
+            s0: ht(&vec![0.0; b * h * dk * dv], &[b, h, dk, dv]),
+        };
+        let d_o = ht(&vec![0.0; b * t * h * dv], &[b, t, h, dv]);
+        let d_fin = ht(&vec![0.0; b * h * dk * dv], &[b, h, dk, dv]);
+        check("pos_g_1.5_zero_state", x, d_o, d_fin);
+    }
+
+    // 2. Extreme negative resets: g[0] = -1e8, g[0] = -1e17, and g[0] = g[1] = -2e38.
+    for (label, g_prefix) in [
+        ("neg_reset_1e8", vec![-1e8f32]),
+        ("neg_reset_1e17", vec![-1e17f32]),
+        ("neg_reset_2e38", vec![-2e38f32, -2e38f32]),
+    ] {
+        let (b, t, h, dk, dv) = (1, 64, 1, 16, 16);
+        let base = problem(b, t, h, dk, dv, 1600);
+        let mut g_vals = vec![-0.1f32; b * t * h];
+        for (i, &gv) in g_prefix.iter().enumerate() {
+            g_vals[i] = gv;
+        }
+        let x = Ops {
+            q: base.q,
+            k: base.k,
+            v: base.v,
+            g: ht(&g_vals, &[b, t, h]),
+            beta: base.beta,
+            s0: base.s0,
+        };
+        let d_o = rnd(&[b, t, h, dv], 1601, 1.0);
+        let d_fin = rnd(&[b, h, dk, dv], 1602, 0.5);
+        check(label, x, d_o, d_fin);
+    }
+
+    // 3. Mixed chunks and mixed heads: WY non-positive resets + predicated sequential positive gates.
+    {
+        let (b, t, h, dk, dv) = (1, 130, 2, 16, 16);
+        let base = problem(b, t, h, dk, dv, 1700);
+        let mut g_vals = vec![-0.1f32; b * t * h];
+        // Chunk 0, head 0: extreme negative reset (WY path).
+        g_vals[0] = -1e8;
+        // Chunk 0, head 1: positive gate (sequential fallback).
+        for ti in 0..64 {
+            g_vals[ti * h + 1] = 0.05;
+        }
+        // Chunk 1, head 0: positive gate (sequential fallback).
+        for ti in 64..128 {
+            g_vals[ti * h] = 0.05;
+        }
+        // Chunk 1, head 1: double -2e38 reset (WY path).
+        g_vals[64 * h + 1] = -2e38;
+        g_vals[65 * h + 1] = -2e38;
+        let x = Ops {
+            q: base.q,
+            k: base.k,
+            v: base.v,
+            g: ht(&g_vals, &[b, t, h]),
+            beta: base.beta,
+            s0: base.s0,
+        };
+        let d_o = rnd(&[b, t, h, dv], 1701, 1.0);
+        let d_fin = rnd(&[b, h, dk, dv], 1702, 0.5);
+        check("mixed_chunks_and_heads", x, d_o, d_fin);
+    }
+}

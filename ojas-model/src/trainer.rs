@@ -57,9 +57,13 @@ use ojas_core::{
 use ojas_cpu::{
     scaled_lr, LrSchedule, OptimGroup, ADAM_HYBRID_WEIGHT_DECAY, MUON_MOMENTUM, MUON_WEIGHT_DECAY,
 };
-use ojas_data::{Batch, BatchSampler, DataError, SamplerConfig, TokenBin};
+use ojas_data::{
+    Batch, BatchSampler, DataError, PrefetchSampler, SamplerConfig, TokenBin,
+    DEFAULT_PREFETCH_STEPS,
+};
 use ojas_io::quote;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::sync::OnceLock;
 
 use crate::block::{bind, forward_loss, ActivationCheckpoint, Rope};
@@ -206,6 +210,7 @@ impl TrainConfig {
         let autocast = match self.autocast {
             AutocastMode::Off => "",
             AutocastMode::Bf16 => "\"autocast\":\"bf16\",",
+            AutocastMode::F16 => "\"autocast\":\"f16\",",
         };
         // Absent when F32, for the same reason.
         let muon_ns5 = match self.muon_ns5 {
@@ -360,8 +365,7 @@ pub struct Trainer<B: Backend> {
     pub(crate) slots: Vec<Slot>,
     pub(crate) rope: Rope,
     pub(crate) step: u64,
-    pub(crate) bin: TokenBin,
-    pub(crate) sampler: SamplerConfig,
+    pub(crate) prefetcher: PrefetchSampler,
     pub(crate) cursor: DataCursor,
     /// Set once an optimizer, sync or settle error left the parameters
     /// partly updated; read through [`Trainer::state`]. Atomic so a `&self`
@@ -654,6 +658,14 @@ impl<B: Backend> Trainer<B> {
     ) -> Result<Self, OjasError> {
         let rope = Rope::new_on(&spec, cfg.seq_len, &backend)?;
         let optimizer_scratch = optimizer_scratch(&backend, slots.iter().map(|s| &s.info))?;
+        let prefetcher = PrefetchSampler::new(
+            Arc::new(bin),
+            sampler,
+            cursor,
+            cfg.accum,
+            DEFAULT_PREFETCH_STEPS,
+        )
+        .map_err(data_error)?;
         Ok(Self {
             spec,
             cfg,
@@ -661,8 +673,7 @@ impl<B: Backend> Trainer<B> {
             slots,
             rope,
             step,
-            bin,
-            sampler,
+            prefetcher,
             cursor,
             poisoned: AtomicBool::new(false),
             poison_cause: OnceLock::new(),
@@ -820,13 +831,13 @@ impl<B: Backend> Trainer<B> {
     pub fn step(&mut self) -> Result<StepReport, OjasError> {
         self.ready_settled()?;
         let before = self.step;
-        let mut sampler = BatchSampler::resume(&self.bin, self.sampler.clone(), self.cursor)
-            .map_err(data_error)?;
-        let mut batches = Vec::with_capacity(self.cfg.accum);
-        for _ in 0..self.cfg.accum {
-            batches.push(sampler.next_batch().map_err(data_error)?);
-        }
-        let after = sampler.cursor();
+        let (batches, after) = match self.prefetcher.next_step() {
+            Ok(step) => step,
+            Err(err) => {
+                let _ = self.prefetcher.reset(self.cursor);
+                return Err(data_error(err));
+            }
+        };
         match self.run(&batches) {
             Ok(report) => {
                 self.cursor = after;
@@ -843,11 +854,13 @@ impl<B: Backend> Trainer<B> {
                     && self.cfg.on_nonfinite == NonFinitePolicy::SkipBatch
                     && matches!(err, OjasError::NonFinite { .. });
                 if !skippable {
+                    let _ = self.prefetcher.reset(self.cursor);
                     return Err(err);
                 }
                 if self.consecutive_skips >= MAX_CONSECUTIVE_SKIPS {
                     // Skipping forever would hide a run that no longer
                     // trains: stop, keep the cursor, and say why.
+                    let _ = self.prefetcher.reset(self.cursor);
                     return Err(OjasError::OutOfRange {
                         op: "Trainer::step",
                         detail: format!(
@@ -1058,7 +1071,7 @@ impl<B: Backend> Trainer<B> {
     fn enter_autocast(backend: &B, mode: AutocastMode) -> Result<Option<AutocastGuard>, OjasError> {
         match mode {
             AutocastMode::Off => Ok(None),
-            AutocastMode::Bf16 => Ok(Some(backend.autocast_region(mode)?)),
+            AutocastMode::Bf16 | AutocastMode::F16 => Ok(Some(backend.autocast_region(mode)?)),
         }
     }
 

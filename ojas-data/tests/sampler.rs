@@ -290,3 +290,77 @@ fn rng_state_layout_is_exact_and_refuses_anything_else() {
         assert!(err.detail().contains("generator"), "{generator}: {err}");
     }
 }
+
+#[test]
+fn prefetch_sampler_matches_batch_sampler_and_resets_cleanly() {
+    use ojas_data::{PrefetchSampler, DEFAULT_PREFETCH_STEPS, MAX_PREFETCH_STEPS};
+    use std::sync::Arc;
+
+    let (_tmp, tokens) = bin(257);
+    let config = cfg(8, 2, 77);
+    let accum = 3;
+
+    // Validate depth and accum bounds.
+    let shared = Arc::new(tokens);
+    assert!(PrefetchSampler::new(
+        Arc::clone(&shared),
+        config.clone(),
+        DataCursor::default(),
+        0,
+        2
+    )
+    .is_err());
+    assert!(PrefetchSampler::new(
+        Arc::clone(&shared),
+        config.clone(),
+        DataCursor::default(),
+        accum,
+        0
+    )
+    .is_err());
+    assert!(PrefetchSampler::new(
+        Arc::clone(&shared),
+        config.clone(),
+        DataCursor::default(),
+        accum,
+        MAX_PREFETCH_STEPS + 1
+    )
+    .is_err());
+
+    let mut direct = BatchSampler::new(&shared, config.clone()).unwrap();
+    let mut prefetch = PrefetchSampler::new(
+        Arc::clone(&shared),
+        config,
+        DataCursor::default(),
+        accum,
+        DEFAULT_PREFETCH_STEPS,
+    )
+    .unwrap();
+
+    let mut saved_cursor = DataCursor::default();
+    let mut saved_step2 = None;
+
+    for step in 0..6 {
+        if step == 2 {
+            saved_cursor = direct.cursor();
+        }
+        let mut want = Vec::with_capacity(accum);
+        for _ in 0..accum {
+            want.push(direct.next_batch().unwrap());
+        }
+        let want_cursor = direct.cursor();
+        let (got, got_cursor) = prefetch.next_step().unwrap();
+        assert_eq!(got, want, "step {step} batches must match bit-for-bit");
+        assert_eq!(got_cursor, want_cursor, "step {step} cursor must match");
+        if step == 2 {
+            saved_step2 = Some((want, want_cursor));
+        }
+    }
+
+    // Reset back to step 2's cursor and verify the drained queue replays step 2 identically.
+    prefetch.reset(saved_cursor).unwrap();
+    let (replayed, replayed_cursor) = prefetch.next_step().unwrap();
+    let (want_batches, want_cursor) = saved_step2.unwrap();
+    assert_eq!(replayed, want_batches);
+    assert_eq!(replayed_cursor, want_cursor);
+}

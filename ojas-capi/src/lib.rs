@@ -24,6 +24,7 @@ mod generate;
 mod load;
 mod model;
 mod owner;
+pub mod plugin;
 mod profile;
 mod session;
 mod tokenize;
@@ -43,7 +44,15 @@ pub use external::{
 pub use generate::{
     argmax, generate_argmax, DECODER_STEP_PREFILL, DECODER_STEP_SAMPLE, GEN_LOGITS,
 };
-pub use load::{inspect, resolve_dir_under_root, resolve_under_root, INLINE_PATH_MAX};
+pub use load::{
+    inspect, resolve_dir_under_root, resolve_under_root, CUDA_REFUSED, DEVICE_CUDA, INLINE_PATH_MAX,
+};
+pub use plugin::{
+    active_cuda_plugin_info, clear_cuda_plugin, make_plugin_info, plugin_root,
+    register_plugin_loader, set_cuda_plugin, set_expected_ojas_pin, set_plugin_root,
+    validate_plugin_info, PluginCallError, PluginInfo, PluginLibrary, PluginLoader, PluginMemory,
+    ValidatedPluginInfo, PLUGIN_ABI_VERSION, PLUGIN_CONTRACT_HASH,
+};
 pub use session::{
     clear_last_error, clear_sessions, last_error, memory_ceiling, reset_sessions, session_count,
     set_last_error, set_memory_ceiling, set_model_root, take_last_error, try_free, DeviceKind,
@@ -414,6 +423,16 @@ pub(crate) fn device_error_on(
 
 /// Constant `SESSION_CAP`.
 pub const SESSION_CAP: usize = session::SESSION_CAP;
+
+/// Version of the custom `ojas_*` C-ABI surface, opcode table
+/// (`ojas-capi/src/engine.rs`), and TLV option-record layout
+/// (`ojas-capi/src/wire.rs`).
+///
+/// Go verifies this value against its own `ojasABIVersion` constant during
+/// package initialization (`go/ffi.go`) via `ojas_abi_version()` and panics
+/// on mismatch. Bump this value whenever an `ojas_*` C symbol, opcode number,
+/// or TLV tag changes.
+pub const OJAS_ABI_VERSION: u32 = 1;
 
 #[cfg(test)]
 mod adversarial_tests;
