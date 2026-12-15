@@ -30,7 +30,9 @@ impl<B: Backend> Eval<B> {
         self.backend
     }
 
-    pub(crate) fn place(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+    /// Place `tensor` onto `self.backend` if it is not already resident on
+    /// `self.backend`; otherwise return a cheap handle clone.
+    pub fn place(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
         match (self.backend.id(), tensor.device()) {
             (BackendId::Cpu, None) => Ok(tensor.clone()),
             (id, Some(dev)) if id == dev => Ok(tensor.clone()),

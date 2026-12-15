@@ -309,6 +309,7 @@ impl DeviceBuffer for MockGpuBuffer {
 #[derive(Default, Debug)]
 struct MockGpuCounters {
     download_calls: AtomicUsize,
+    check_grads_finite_calls: AtomicUsize,
     clip_grad_norm_calls: AtomicUsize,
     adamw_step_batch_calls: AtomicUsize,
     sync_calls: AtomicUsize,
@@ -772,6 +773,17 @@ impl BackendModule for MockGpuBackend {
             .fetch_add(1, Ordering::SeqCst);
         ojas_core::adamw_step_batch_via_scale_grad(self, entries, step, grad_scale)
     }
+    fn check_grads_finite(&self, grads: &[&Tensor], max_abs: Option<f32>) -> Result<(), OjasError> {
+        self.counters
+            .check_grads_finite_calls
+            .fetch_add(1, Ordering::SeqCst);
+        let host_grads: Vec<Tensor> = grads
+            .iter()
+            .map(|g| self.host_of("check_grads_finite", g))
+            .collect::<Result<_, _>>()?;
+        let refs: Vec<&Tensor> = host_grads.iter().collect();
+        self.cpu.check_grads_finite(&refs, max_abs)
+    }
     fn muon_ns5_step(
         &self,
         _: &mut Tensor,
@@ -832,7 +844,10 @@ fn mock_gpu_adamw_trains_with_batch_step_and_zero_grad_downloads() {
         let readbacks_before = budget.device_readbacks();
         let downloads_before = gpu.counters().download_calls.load(Ordering::SeqCst);
         let batch_before = gpu.counters().adamw_step_batch_calls.load(Ordering::SeqCst);
-        let clips_before = gpu.counters().clip_grad_norm_calls.load(Ordering::SeqCst);
+        let finite_before = gpu
+            .counters()
+            .check_grads_finite_calls
+            .load(Ordering::SeqCst);
         let syncs_before = gpu.counters().sync_calls.load(Ordering::SeqCst);
 
         optim
@@ -854,13 +869,16 @@ fn mock_gpu_adamw_trains_with_batch_step_and_zero_grad_downloads() {
             "AdamW::step must dispatch via adamw_step_batch"
         );
         assert_eq!(
-            gpu.counters().clip_grad_norm_calls.load(Ordering::SeqCst),
-            clips_before + 1
+            gpu.counters()
+                .check_grads_finite_calls
+                .load(Ordering::SeqCst),
+            finite_before + 1,
+            "AdamW::step must check finiteness via check_grads_finite"
         );
         assert_eq!(
             gpu.counters().sync_calls.load(Ordering::SeqCst),
-            syncs_before + 1,
-            "AdamW::step must not perform redundant pre-step syncs"
+            syncs_before,
+            "AdamW::step must not perform redundant syncs"
         );
     }
 

@@ -44,7 +44,7 @@ pub struct LoadReport {
 #[derive(Debug)]
 pub(crate) struct ParamInner {
     name: String,
-    tensor: Tensor,
+    pub(crate) tensor: Tensor,
     requires_grad: bool,
     /// Tape `Var`s bound to this parameter during the current forward pass.
     /// Drained by `extract_grads_and_clear` before `Tape::clear()`.

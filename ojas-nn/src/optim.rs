@@ -82,39 +82,17 @@ pub fn extract_grads_and_clear<B: Backend>(
 }
 
 /// Check that every present gradient is finite (and bounded by `max_abs` if
-/// specified) without mutating any parameter or moment.
-///
-/// Runs a device-side global L2 norm check via
-/// [`ojas_core::BackendFloat::clip_grad_norm`] with `max_norm = f32::INFINITY` (which never mutates gradients). When `max_abs`
-/// is `Some(limit)` and `norm <= limit`, every element satisfies `|v| <= limit`
-/// with zero full-gradient host readbacks; only when `norm > limit` are
-/// individual tensors inspected on the host.
+/// specified) on device without mutating any parameter or moment.
 fn check_grads_finite<B: Backend>(
-    op: &'static str,
     backend: &B,
     grads: &[Option<Tensor>],
     max_abs: Option<f32>,
 ) -> Result<(), OjasError> {
-    let mut present: Vec<Tensor> = grads.iter().flatten().cloned().collect();
+    let present: Vec<&Tensor> = grads.iter().flatten().collect();
     if present.is_empty() {
         return Ok(());
     }
-    let norm = backend.clip_grad_norm(&mut present, f32::INFINITY)?;
-    if !norm.is_finite() {
-        return Err(OjasError::NonFinite { op });
-    }
-    if let Some(limit) = max_abs {
-        if norm > limit {
-            for g in &present {
-                let host = backend.download(g)?;
-                let vals = host.to_f32_vec()?;
-                if vals.iter().any(|&v| !v.is_finite() || v.abs() > limit) {
-                    return Err(OjasError::NonFinite { op });
-                }
-            }
-        }
-    }
-    Ok(())
+    backend.check_grads_finite(&present, max_abs)
 }
 
 /// Upload any parameter whose device does not match a non-CPU `backend.id()`.
@@ -397,7 +375,7 @@ impl<B: Backend> AdamW<B> {
             }
         }
         if !skip_finite_check {
-            check_grads_finite(OP, backend, grads, Some(GRAD_ABS_LIMIT))?;
+            check_grads_finite(backend, grads, Some(GRAD_ABS_LIMIT))?;
         }
 
         // Pass 2: mutate parameters and moments in place via batched AdamW.
@@ -440,7 +418,6 @@ impl<B: Backend> AdamW<B> {
         }
         drop(entries);
         drop(guards);
-        backend.sync()?;
         self.step = self
             .step
             .checked_add(1)
@@ -645,7 +622,7 @@ impl<B: Backend> Sgd<B> {
         // Pass 1: validate config and all-or-nothing gradient finiteness.
         self.config.validate()?;
         if !skip_finite_check {
-            check_grads_finite(OP, backend, grads, None)?;
+            check_grads_finite(backend, grads, None)?;
         }
 
         // Pass 2: device-resident parameter updates.
@@ -677,7 +654,6 @@ impl<B: Backend> Sgd<B> {
                 Ok(())
             })?;
         }
-        backend.sync()?;
         self.step = self
             .step
             .checked_add(1)
@@ -892,7 +868,7 @@ impl<B: Backend> Muon<B> {
             }
         }
         if !skip_finite_check {
-            check_grads_finite(OP, backend, grads, None)?;
+            check_grads_finite(backend, grads, None)?;
         }
 
         // Pass 2: apply muon_ns5_step in place.
@@ -901,7 +877,6 @@ impl<B: Backend> Muon<B> {
                 p.with_tensor_mut(|pt| backend.muon_ns5_step(pt, g, m, self.config))?;
             }
         }
-        backend.sync()?;
         self.step = self
             .step
             .checked_add(1)

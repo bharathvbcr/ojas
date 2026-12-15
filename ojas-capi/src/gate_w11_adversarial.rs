@@ -112,10 +112,12 @@ fn the_call_table_covers_every_op() {
     // `broadcast_div`, `abs`, `neg`, `clamp`, `reduce_max`, `reduce_min`,
     // `log_softmax`, `matmul`, `bce_loss`, `bce_with_logits`, `kl_div`,
     // `nll_loss`, forward and backward): compute ops named nowhere in this
-    // file, so they are polled and `refused` rises by 26.
+    // file, so they are polled and `refused` rises by 26. 168 with
+    // `check_grads_finite` (polled read-only validation op, refused before
+    // any device scan, so `refused` rises by one).
     assert_eq!(
         ops.len(),
-        167,
+        168,
         "op count changed: pin the new op's admission"
     );
 }
@@ -224,8 +226,9 @@ fn a_tripped_gate_refuses_polling_ops_without_repolling_and_keeps_commit_ops_ope
     // `upload` is; 111 since `linear_accumulate` (116 ops less five); 136 since
     // the 25 ops above (141 ops less the five in `NEVER_POLL`); 162 since the
     // 26 ops above (167 ops less the five in `NEVER_POLL`), none in
-    // `NEVER_POLL`.
-    assert_eq!(refused, 162);
+    // `NEVER_POLL`; 163 since `check_grads_finite` (168 ops less the five in
+    // `NEVER_POLL`), polled and not in `NEVER_POLL`.
+    assert_eq!(refused, 163);
     assert_eq!(
         polls.load(Ordering::SeqCst),
         1,
