@@ -10,6 +10,7 @@ description = "Training loop, schedules and recipes over ojas. Shell: SHA-256 fo
 [dependencies]
 ojas-autograd = { path = "../ojas-autograd" }
 ojas-core = { path = "../ojas-core" }
+ojas-device = { path = "../ojas-device" }
 ojas-io = { path = "../ojas-io" }
 
 [dev-dependencies]

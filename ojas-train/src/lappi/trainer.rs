@@ -32,6 +32,7 @@
 //! checkpoint that resumes the exact trajectory (the consumed digest of the skipped prefix must
 //! match), and the three termination reasons.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
@@ -51,8 +52,8 @@ use super::run_control::{
 };
 use super::schedule::{Decay, LrSchedule, ScheduleError};
 use super::step::{
-    AdamWHyper, BankMode, BatchStepProvider, CheckpointContext, ParamSpec, RowTargets, SequenceJob,
-    StepError, StepProvider,
+    AdamWHyper, BankMode, BatchStepProvider, CheckpointContext, PackedSequenceJob, ParamSpec,
+    RowTargets, SequenceJob, StepError, StepProvider,
 };
 
 /// `run_control.MAX_GRAD_ACCUM`.
@@ -435,6 +436,22 @@ pub struct MicroBatchPlan {
     pub counts: BatchCounts,
 }
 
+/// A borrowed packed multi-sequence plan that avoids cloning tokens/targets when the
+/// [`StepProvider`] supports packed execution ([`StepProvider::supports_packed`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PackedBatchPlan<'a> {
+    /// Borrowed concatenated input token ids.
+    pub tokens: &'a [u32],
+    /// Borrowed concatenated target token ids.
+    pub targets: &'a [u32],
+    /// Cumulative segment boundary offsets (`[0, ..., tokens.len()]`).
+    pub cu_seqlens: Cow<'a, [u32]>,
+    /// Loss scale applied to every scored row in this packed micro-batch.
+    pub row_scale: f32,
+    /// Row and token counts contributed by this micro-batch.
+    pub counts: BatchCounts,
+}
+
 /// A micro-batch's loss and its named channels (Lappi: `letter`, `span`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MicroLoss {
@@ -456,6 +473,16 @@ pub trait Objective {
 
     /// Plan one micro-batch. Called once per batch, before any of its sequences runs.
     fn plan(&mut self, batch: &Self::Batch) -> Result<MicroBatchPlan, TrainError>;
+
+    /// Optional borrowed packed multi-sequence plan. When [`StepProvider::supports_packed`] is
+    /// true and this returns `Ok(Some(..))`, [`train`] executes the entire micro-batch in a
+    /// single [`StepProvider::accumulate_packed`] call without cloning token/target buffers.
+    fn plan_packed<'b>(
+        &mut self,
+        _batch: &'b Self::Batch,
+    ) -> Result<Option<PackedBatchPlan<'b>>, TrainError> {
+        Ok(None)
+    }
 
     /// Plan one micro-batch by value, avoiding cloning batch vectors when possible.
     /// Defaults to delegating to [`Objective::plan`].
@@ -989,6 +1016,16 @@ trait StepDriver {
         false
     }
 
+    fn try_accumulate_packed(
+        &mut self,
+        _batch: &Self::Batch,
+        _index: u64,
+        _grad_accum: u32,
+        _first_in_group: &mut bool,
+    ) -> Result<Option<(MicroLoss, BatchCounts)>, TrainError> {
+        Ok(None)
+    }
+
     fn accumulate_micro_batch(
         &mut self,
         batch: Self::Batch,
@@ -1022,6 +1059,7 @@ trait StepDriver {
 struct SequenceDriver<'a, P, O> {
     provider: &'a mut P,
     objective: &'a mut O,
+    packed_positions: Vec<u32>,
 }
 
 impl<P: StepProvider, O: Objective> SequenceDriver<'_, P, O> {
@@ -1208,6 +1246,62 @@ impl<P: StepProvider, O: Objective> StepDriver for SequenceDriver<'_, P, O> {
 
     fn can_coalesce_group(&self) -> bool {
         self.objective.host_ref().is_none()
+    }
+
+    fn try_accumulate_packed(
+        &mut self,
+        batch: &Self::Batch,
+        index: u64,
+        grad_accum: u32,
+        first_in_group: &mut bool,
+    ) -> Result<Option<(MicroLoss, BatchCounts)>, TrainError> {
+        if !self.provider.supports_packed() {
+            return Ok(None);
+        }
+        let Some(packed_plan) = self.objective.plan_packed(batch)? else {
+            return Ok(None);
+        };
+        let use_packed = packed_plan.cu_seqlens.len() > 2
+            || !(grad_accum > 1 && self.objective.host_ref().is_none() && *first_in_group);
+        if !use_packed {
+            return Ok(None);
+        }
+        if *first_in_group {
+            if let Some(h) = self.objective.host() {
+                h.zero_grads();
+            }
+        }
+        let mode = if *first_in_group {
+            BankMode::Overwrite
+        } else {
+            BankMode::Add
+        };
+        *first_in_group = false;
+        let n_targets = packed_plan.targets.len();
+        if self.packed_positions.len() < n_targets {
+            let start = self.packed_positions.len();
+            self.packed_positions.reserve(n_targets - start);
+            for p in start..n_targets {
+                self.packed_positions.push(u32::try_from(p).map_err(|_| {
+                    TrainError::Refused(format!("batch {index}: {n_targets} rows overflow u32"))
+                })?);
+            }
+        }
+        let job = PackedSequenceJob {
+            tokens: packed_plan.tokens,
+            cu_seqlens: &packed_plan.cu_seqlens,
+            rows: RowTargets {
+                positions: &self.packed_positions[..n_targets],
+                targets: packed_plan.targets,
+                scale: packed_plan.row_scale,
+            },
+            hidden_at: &[],
+        };
+        let sum = self.provider.accumulate_packed(&job, mode, None)?;
+        let batch_counts = packed_plan.counts;
+        let row_sums = [sum];
+        let loss = self.objective.close(&row_sums)?;
+        Ok(Some((loss, batch_counts)))
     }
 
     fn accumulate_micro_batch(
@@ -1521,6 +1615,7 @@ where
     let mut driver = SequenceDriver {
         provider,
         objective,
+        packed_positions: Vec::new(),
     };
     train_core(&mut driver, batches, cfg, rule, clock, resume, hooks, None)
 }
@@ -1557,6 +1652,7 @@ where
     let mut driver = SequenceDriver {
         provider,
         objective,
+        packed_positions: Vec::new(),
     };
     train_core(
         &mut driver,
@@ -1899,7 +1995,27 @@ where
         last_index = Some(index);
         consumed_in_epoch += 1;
 
-        if cfg.grad_accum > 1 && driver.can_coalesce_group() && first_in_group {
+        if let Some((loss, batch_counts)) =
+            driver.try_accumulate_packed(&batch, index, cfg.grad_accum, &mut first_in_group)?
+        {
+            let where_ = format!("epoch {}, batch {index}", cfg.epoch);
+            if !loss.total.is_finite() {
+                return Err(TrainError::NonFinite(format!(
+                    "the step returned a non-finite loss {} at {where_}. A run that keeps going trains on \
+                     NaN gradients; this step was not applied and no moment moved",
+                    loss.total
+                )));
+            }
+            if let Some((name, v)) = loss.channels.iter().find(|(_, v)| !v.is_finite()) {
+                return Err(TrainError::NonFinite(format!(
+                    "non-finite {name} loss {v} at {where_}"
+                )));
+            }
+            group.losses.push(loss.total);
+            group.channels.push(loss.channels);
+            micro_batches += 1;
+            counts.add(&batch_counts);
+        } else if cfg.grad_accum > 1 && driver.can_coalesce_group() && first_in_group {
             let accum_n = cfg.grad_accum as usize;
             let results = driver.accumulate_group(
                 (index, batch),

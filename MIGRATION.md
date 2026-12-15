@@ -3,6 +3,77 @@
 This guide documents breaking API changes across the `ojas` workspace and how
 to migrate downstream callers.
 
+## `TapeStepProvider` defaults to `RowBatch::Auto` (PR `#224`)
+
+### What changed
+
+`TapeStepProvider` in `ojas-model/src/qwen35/step_provider.rs` now defaults to
+`RowBatch::Auto` instead of `RowBatch::Off`, batching as many same-width
+sequences as fit in the pre-flight budget. Multi-row passes sum weight gradients
+across the batched rows at once, matching the per-row path to floating-point
+rounding rather than bit-for-bit.
+
+### How to migrate
+
+If your workflow or parity test requires bit-identical per-row gradients, opt
+back into single-row passes after constructing the provider:
+
+```rust
+provider.set_row_batch(RowBatch::Off);
+```
+
+## `ojas` umbrella facade aliases and `ojas::train::lappi` deprecated (commit `c42cc510`)
+
+### What changed
+
+In `ojas/src/lib.rs`, the legacy aliases `NanolabTrainConfig`,
+`LappiTrainConfig`, `NanolabLrSchedule`, and `LappiLrSchedule` are marked
+`#[deprecated]` at the crate root and removed from `ojas::prelude`.
+`ojas::train::lappi` is also marked `#[deprecated]` in favor of
+`ojas::train::step_loop`.
+
+### How to migrate
+
+Replace the legacy aliases with their semantic equivalents (all exported in
+`ojas::prelude::*` and at the `ojas` crate root) and import step-loop APIs from
+`ojas::train::step_loop`:
+
+```rust
+// Before:
+// use ojas::{LappiLrSchedule, LappiTrainConfig, NanolabLrSchedule, NanolabTrainConfig};
+// use ojas::train::lappi::schedule::Decay;
+
+// After:
+use ojas::prelude::{GptLrSchedule, GptTrainConfig, StepLoopLrSchedule, StepLoopTrainConfig};
+use ojas::train::step_loop::schedule::Decay;
+```
+
+## `DType` enum expanded with 9 new variants (PR `#111`)
+
+### What changed
+
+`DType` in `ojas-core/src/dtype.rs` (which is not `#[non_exhaustive]`) gained 9
+new variants beyond the original `F32`, `Bf16`, `F16`, and `U32`: `F64`, `I8`,
+`I16`, `I32`, `I64`, `U8`, `Bool`, `Fp8E4M3`, and `Fp8E5M2`. Existing
+exhaustive `match` expressions over `DType` will fail to compile until updated.
+
+### How to migrate
+
+Handle the new variants explicitly or add a fallback arm that returns
+`OjasError::Unsupported` (or your crate's unsupported-dtype error) for dtypes
+your code path does not support:
+
+```rust
+match dtype {
+    DType::F32 => { /* ... */ }
+    DType::Bf16 | DType::F16 => { /* ... */ }
+    other => return Err(OjasError::Unsupported {
+        op: "my_op",
+        reason: format!("unsupported dtype {other:?}"),
+    }),
+}
+```
+
 ## `Tape::grad`, `Tape::take_grad`, and `Tape::backward` (PR `#61`)
 
 ### What changed
