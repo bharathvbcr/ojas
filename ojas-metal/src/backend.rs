@@ -4310,7 +4310,9 @@ impl BackendModule for MetalBackend {
         let dims = linear_backward_weight_dims(input, weight, grad_output)?;
         gemm_operands_fit(OP, dims.rows, dims.in_features, dims.out_features)?;
         let lane = self.lane_of(grad_output, input);
-        // `weight` is not bound: only its shape and dtype were checked above.
+        // `weight` is scanned in place without widening Bf16 to F32 scratch.
+        let w_half = weight.dtype() == DType::Bf16;
+        let w = self.arg(OP, weight, weight.dtype())?;
         let input = self.widened(input)?;
         let grad_output = self.widened(grad_output)?;
         let x = self.f32(OP, &input)?;
@@ -4326,6 +4328,8 @@ impl BackendModule for MetalBackend {
             scratch,
             Cmd::LinearBwdWeight {
                 x,
+                w,
+                w_half,
                 gy,
                 rows: dims.rows,
                 kin: dims.in_features,
