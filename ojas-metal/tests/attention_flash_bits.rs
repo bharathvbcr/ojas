@@ -121,17 +121,19 @@ fn hashes(m: &MetalBackend) -> Vec<(&'static str, u64)> {
         ("causal_d32_t200", causal(m, [1, 2, 200, 32], None)),
         ("causal_d64_t150_w37", causal(m, [1, 2, 150, 64], Some(37))),
     ];
-    m.set_bf16_accumulation(true);
+    let m_bf16 = m.with_bf16_accumulation(true);
     out.push((
         "bf16_x_d32_q100_k333",
-        cross(m, [1, 2, 100, 32], 333, false),
+        cross(&m_bf16, [1, 2, 100, 32], 333, false),
     ));
     out.push((
         "bf16_x_d32_q100_k333_bias",
-        cross(m, [1, 2, 100, 32], 333, true),
+        cross(&m_bf16, [1, 2, 100, 32], 333, true),
     ));
-    out.push(("bf16_causal_d32_t200", causal(m, [1, 2, 200, 32], None)));
-    m.set_bf16_accumulation(false);
+    out.push((
+        "bf16_causal_d32_t200",
+        causal(&m_bf16, [1, 2, 200, 32], None),
+    ));
     out
 }
 
@@ -165,12 +167,11 @@ fn bf16_accumulation_runs_its_own_forward_entry() {
     let m = metal();
     let count = |m: &MetalBackend| (m.kernel_dispatches(F32_D32), m.kernel_dispatches(BF16));
     for bf16 in [false, true] {
-        m.set_bf16_accumulation(bf16);
-        let before = count(&m);
-        let _ = causal(&m, [1, 2, 64, 32], None);
-        let _ = cross(&m, [1, 2, 100, 32], 333, false);
-        let after = count(&m);
-        m.set_bf16_accumulation(false);
+        let mh = m.with_bf16_accumulation(bf16);
+        let before = count(&mh);
+        let _ = causal(&mh, [1, 2, 64, 32], None);
+        let _ = cross(&mh, [1, 2, 100, 32], 333, false);
+        let after = count(&mh);
         let ran = (after.0 - before.0, after.1 - before.1);
         let want = if bf16 { (0, 2) } else { (2, 0) };
         assert_eq!(

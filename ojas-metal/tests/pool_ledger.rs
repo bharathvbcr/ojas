@@ -1,5 +1,5 @@
 //! tessl's buffer pool charging an `ojas_core::Budget` through
-//! `BudgetLedger`: what is charged is the bucket tessl allocates, and a
+//! `OjasBudgetLedger`: what is charged is the bucket tessl allocates, and a
 //! charge is refused exactly when the buckets would pass the cap.
 //!
 //! Needs a Metal device. Nothing here goes through `MetalBackend`: the ledger
@@ -11,8 +11,7 @@
 use std::sync::Arc;
 
 use ojas_core::{Budget, OjasError};
-use ojas_metal::BudgetLedger;
-use tessl::{BufferKind, GpuRuntime, PoolResident};
+use tessl::{BufferKind, GpuRuntime, OjasBudgetLedger, PoolResident};
 
 const MIB: usize = 1 << 20;
 
@@ -23,7 +22,7 @@ fn bucket(n: usize, kind: BufferKind) -> u64 {
 /// `(requested, cap, live)` of a pool error that reads as a refused charge.
 /// `OjasError` has no `PartialEq`, so the numbers are compared, not the error.
 fn refusal(error: &str) -> Option<(u64, u64, u64)> {
-    match BudgetLedger::capacity_error(error) {
+    match OjasBudgetLedger::capacity_error(error) {
         Some(OjasError::CapacityExceeded {
             requested,
             cap,
@@ -34,9 +33,9 @@ fn refusal(error: &str) -> Option<(u64, u64, u64)> {
 }
 
 /// A tessl runtime whose pool charges a child pair of `root`.
-fn runtime_on(root: &Budget) -> (Arc<GpuRuntime>, Arc<BudgetLedger>) {
+fn runtime_on(root: &Budget) -> (Arc<GpuRuntime>, Arc<OjasBudgetLedger>) {
     let rt = GpuRuntime::new().expect("Metal device");
-    let ledger = BudgetLedger::new(root, u64::MAX);
+    let ledger = OjasBudgetLedger::new(root, u64::MAX);
     rt.set_pool_ledger(Some(ledger.as_pool_ledger()))
         .expect("a fresh runtime takes a ledger");
     (rt, ledger)
@@ -228,7 +227,7 @@ fn adversarial_metal_backend_trim_pool_and_child_budget_invariants() {
         "memory pressure invokes trim handler"
     );
 
-    // 5. Verify child budgets on BudgetLedger have NoOpTrim and don't deadlock
-    let ledger = BudgetLedger::new(&root, 16 * MIB as u64);
+    // 5. Verify child budgets on OjasBudgetLedger have NoOpTrim and don't deadlock
+    let ledger = OjasBudgetLedger::new(&root, 16 * MIB as u64);
     assert_eq!(ledger.cached_bytes(), 0);
 }

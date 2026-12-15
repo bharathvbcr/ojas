@@ -27,9 +27,8 @@ use ojas_model::{bind, load_model_from_path, Eval, ModelParams, ModelSpec, Rope}
 use crate::cache::{append, run_pieces, run_pieces_batch, Kv, Ring};
 use crate::decode::{self, check_batch_tokens, check_token, Forward, ForwardBatch};
 use crate::gpt::check_params;
-use crate::sample::{
-    leading_candidates, ranked_candidates, GenerateConfig, SamplingConfig, SplitMix64,
-};
+use crate::readback;
+use crate::sample::{GenerateConfig, SamplingConfig, SplitMix64};
 
 /// Zero-fill source for KV cache initialization: writes `0.0f32` directly into
 /// backend storage via [`ojas_core::upload_from`] with no host staging tensor.
@@ -45,53 +44,6 @@ impl ojas_core::HostSource for ZeroF32 {
             });
         };
         s.extend(std::iter::repeat_n(0.0f32, s.capacity()));
-        Ok(())
-    }
-}
-
-/// [`DeviceDecoder::forward`]'s fold: the lent logits row copied into a
-/// vector the caller reserved for it, so the fold allocates nothing on the
-/// thread it runs on. A window longer than the reservation is refused rather
-/// than grown.
-struct CopyOut(Vec<f32>);
-
-impl ojas_core::HostFold for CopyOut {
-    fn fold(&mut self, _: usize, window: ojas_core::HostSlice<'_>) -> Result<(), OjasError> {
-        let ojas_core::HostSlice::F32(v) = window else {
-            return Err(OjasError::Dtype {
-                op: "DeviceDecoder::forward",
-                expected: DType::F32,
-                got: window.dtype(),
-            });
-        };
-        if v.len() > self.0.capacity() - self.0.len() {
-            return Err(OjasError::Shape {
-                op: "DeviceDecoder::forward",
-                detail: format!("{} logits for a row of {}", v.len(), self.0.capacity()),
-            });
-        }
-        self.0.extend_from_slice(v);
-        Ok(())
-    }
-}
-
-/// [`DeviceDecoder::forward_top`]'s fold for `k` > 1: the lent row ranked
-/// by [`ranked_candidates`] where it lies, with its refusals.
-struct Ranked {
-    k: usize,
-    ranked: Vec<(u32, f32)>,
-}
-
-impl ojas_core::HostFold for Ranked {
-    fn fold(&mut self, _: usize, window: ojas_core::HostSlice<'_>) -> Result<(), OjasError> {
-        let ojas_core::HostSlice::F32(row) = window else {
-            return Err(OjasError::Dtype {
-                op: "DeviceDecoder::forward_top",
-                expected: DType::F32,
-                got: window.dtype(),
-            });
-        };
-        self.ranked = ranked_candidates(row, Some(self.k))?;
         Ok(())
     }
 }
@@ -164,6 +116,7 @@ impl HostTraffic {
 }
 
 const OP: &str = "DeviceDecoder::forward";
+const TOP_OP: &str = "DeviceDecoder::forward_top";
 const DECODE_OP: &str = "DeviceDecoder::decode";
 const STEP_OP: &str = "DeviceDecoder::step";
 
@@ -363,22 +316,13 @@ impl<B: Backend> DeviceDecoder<B> {
     /// reported here and leaves `len` unchanged.
     pub fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, OjasError> {
         let (logits, last) = self.run(tokens)?;
-        self.traffic.readback(&logits)?;
-        let mut row = Vec::new();
-        row.try_reserve_exact(self.spec.vocab)
-            .map_err(|_| OjasError::CapacityExceeded {
-                requested: (self.spec.vocab * 4) as u64,
-                cap: 0,
-                live: 0,
-            })?;
-        let (CopyOut(row), _) = ojas_core::lend(self.eval.backend(), &[&logits], CopyOut(row))?;
-        self.eval.backend().sync()?;
-        if row.len() != self.spec.vocab {
-            return Err(OjasError::Shape {
-                op: OP,
-                detail: format!("{} logits for vocab {}", row.len(), self.spec.vocab),
-            });
-        }
+        let row = readback::readback_logits(
+            self.eval.backend(),
+            &mut self.traffic,
+            &logits,
+            self.spec.vocab,
+            OP,
+        )?;
         append(&mut self.kv, last);
         Ok(row)
     }
@@ -392,19 +336,13 @@ impl<B: Backend> DeviceDecoder<B> {
     /// device with no upload. The same `len` contract as [`Self::forward`].
     pub fn forward_greedy(&mut self, tokens: &[u32]) -> Result<u32, OjasError> {
         let (logits, last) = self.run(tokens)?;
-        let next = self.eval.backend().argmax_rows(&logits)?;
-        let host = self.read_back(&next)?;
-        self.eval.backend().sync()?;
-        let id = match host.u32_slice()? {
-            &[id] => id,
-            other => {
-                return Err(OjasError::Shape {
-                    op: OP,
-                    detail: format!("argmax_rows returned {} ids for one row", other.len()),
-                })
-            }
-        };
-        check_token(OP, id, self.spec.vocab)?;
+        let (id, next) = readback::readback_greedy(
+            self.eval.backend(),
+            &mut self.traffic,
+            &logits,
+            self.spec.vocab,
+            OP,
+        )?;
         append(&mut self.kv, last);
         self.pending = Some((id, next.reshape(&[1, 1])?));
         Ok(id)
@@ -428,45 +366,20 @@ impl<B: Backend> DeviceDecoder<B> {
     /// as [`Self::forward`].
     pub fn forward_top(&mut self, tokens: &[u32], k: usize) -> Result<Vec<(u32, f32)>, OjasError> {
         let (logits, last) = self.run(tokens)?;
-        let (leaders, kept) = if k == 1 {
-            let (values, ids) = self.eval.backend().topk_rows(&logits, 1)?;
-            let host_values = self.read_back(&values)?;
-            let host_ids = self.read_back(&ids)?;
-            self.eval.backend().sync()?;
-            let leaders = leading_candidates(&host_values.to_f32_vec()?, host_ids.u32_slice()?)?;
-            (leaders, Some(ids))
-        } else {
-            // Ranked where the row is lent: no copy of the row is made.
-            if logits.device().is_some() {
-                self.traffic.readback(&logits)?;
-            }
-            let fold = Ranked {
-                k,
-                ranked: Vec::new(),
-            };
-            let (Ranked { ranked, .. }, _) =
-                ojas_core::lend(self.eval.backend(), &[&logits], fold)?;
-            self.eval.backend().sync()?;
-            (ranked, None)
-        };
-        for &(id, _) in &leaders {
-            check_token(OP, id, self.spec.vocab)?;
-        }
+        let (leaders, kept) = readback::readback_top(
+            self.eval.backend(),
+            &mut self.traffic,
+            &logits,
+            self.spec.vocab,
+            k,
+            OP,
+            TOP_OP,
+        )?;
         append(&mut self.kv, last);
         if let (Some(ids), &[(id, _)]) = (kept, leaders.as_slice()) {
             self.pending = Some((id, ids.reshape(&[1, 1])?));
         }
         Ok(leaders)
-    }
-
-    /// `t` on the host: a device tensor is downloaded and counted as a
-    /// readback; a host tensor is shared as it is.
-    fn read_back(&mut self, t: &Tensor) -> Result<Tensor, OjasError> {
-        if t.device().is_none() {
-            return Ok(t.clone());
-        }
-        self.traffic.readback(t)?;
-        self.eval.backend().download(t)
     }
 
     /// Validate `tokens`, run every block over them (writing their keys and
@@ -562,7 +475,7 @@ impl<B: Backend> DeviceDecoder<B> {
                 cap: 0,
                 live: 0,
             })?;
-        let (CopyOut(flat), _) = ojas_core::lend(self.eval.backend(), &[&logits], CopyOut(flat))?;
+        let flat = readback::copy_out(self.eval.backend(), OP, &logits, flat)?;
         self.eval.backend().sync()?;
         if flat.len() != total {
             return Err(OjasError::Shape {
@@ -588,7 +501,7 @@ impl<B: Backend> DeviceDecoder<B> {
     pub fn forward_greedy_batch(&mut self, tokens: &[&[u32]]) -> Result<Vec<u32>, OjasError> {
         let (logits, last) = self.run_batch(tokens)?;
         let next = self.eval.backend().argmax_rows(&logits)?;
-        let host = self.read_back(&next)?;
+        let host = readback::read_back(self.eval.backend(), &mut self.traffic, &next)?;
         self.eval.backend().sync()?;
         let ids = host.u32_slice()?;
         if ids.len() != self.kv.batch_size {
