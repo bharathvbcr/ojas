@@ -54,6 +54,8 @@ jobs:
           ./scripts/check_skips.sh guard
       - name: fmt
         run: ./scripts/fmt_check.sh
+      - name: Generated GPU kernels are fresh (ojas-kernelgen --check)
+        run: ./scripts/check_kernelgen.sh
       - name: clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: clippy (cblas feature)
