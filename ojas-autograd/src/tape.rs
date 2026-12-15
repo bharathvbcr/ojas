@@ -10,13 +10,134 @@
 //! checkpointing).
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use ojas_core::{
     checked_product, inverse_permutation, permute_output_shape, AffineGrad, AttentionOpts,
-    AutocastMode, Backend, BackendId, CeChunk, CeGrads, Conv2dParams, ConvGrad,
-    ConvTranspose2dParams, GdnInputs, OjasError, PlacedAffine, RunningStats, Tensor,
+    AutocastMode, Backend, BackendId, Budget, CeChunk, CeGrads, Conv2dParams, ConvGrad,
+    ConvTranspose2dParams, GdnInputs, OjasError, OpRegistry, OpSpec, PlacedAffine, RunningStats,
+    Tensor,
 };
 use ojas_cpu::CpuBackend;
+
+/// User-defined or bridged differentiable operation recorded onto a [`Tape`].
+///
+/// Both user custom autograd functions and bridged vendor [`OpRegistry`] ops
+/// implement this trait so they participate uniformly in forward recording,
+/// activation checkpoint replay, and reverse-mode VJP propagation (including
+/// tensor-seeded [`Tape::backward_with_grad`]).
+pub trait CustomOp: Send + Sync {
+    /// Human-readable operation name reported in errors and diagnostics.
+    fn name(&self) -> &'static str;
+
+    /// Compute the forward output tensor and any saved tensors required by
+    /// [`CustomOp::backward`].
+    fn forward(&self, inputs: &[Tensor]) -> Result<(Tensor, Vec<Tensor>), OjasError>;
+
+    /// Compute the vector-Jacobian product for each input given `saved` (from
+    /// [`CustomOp::forward`]) and upstream `grad_output`.
+    ///
+    /// The returned vector must have the same length as the `inputs` slice
+    /// passed to `forward`; entries may be `None` for non-differentiable or
+    /// unused inputs.
+    fn backward(
+        &self,
+        saved: &[Tensor],
+        grad_output: &Tensor,
+    ) -> Result<Vec<Option<Tensor>>, OjasError>;
+}
+
+/// Backward callback signature for [`BridgedOp`].
+pub type BridgedBackwardFn = dyn Fn(
+        &OpRegistry,
+        BackendId,
+        &Budget,
+        &[Tensor],
+        &Tensor,
+    ) -> Result<Vec<Option<Tensor>>, OjasError>
+    + Send
+    + Sync;
+
+/// Differentiable [`CustomOp`] adapter that dispatches its forward pass through
+/// an [`OpRegistry`] vendor bridge and computes its VJP with a caller-provided
+/// backward function.
+pub struct BridgedOp {
+    registry: Arc<OpRegistry>,
+    backend_id: BackendId,
+    budget: Budget,
+    spec: OpSpec,
+    backward_fn: Box<BridgedBackwardFn>,
+}
+
+impl BridgedOp {
+    /// Create a differentiable bridged op executing `spec` on `backend_id` via `registry`.
+    pub fn new<F>(
+        registry: Arc<OpRegistry>,
+        backend_id: BackendId,
+        budget: Budget,
+        spec: OpSpec,
+        backward_fn: F,
+    ) -> Self
+    where
+        F: Fn(
+                &OpRegistry,
+                BackendId,
+                &Budget,
+                &[Tensor],
+                &Tensor,
+            ) -> Result<Vec<Option<Tensor>>, OjasError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        Self {
+            registry,
+            backend_id,
+            budget,
+            spec,
+            backward_fn: Box::new(backward_fn),
+        }
+    }
+}
+
+impl CustomOp for BridgedOp {
+    fn name(&self) -> &'static str {
+        self.spec.name()
+    }
+
+    fn forward(&self, inputs: &[Tensor]) -> Result<(Tensor, Vec<Tensor>), OjasError> {
+        let out = self
+            .registry
+            .dispatch(self.backend_id, &self.budget, &self.spec, inputs)?;
+        let primary = out
+            .outputs
+            .first()
+            .cloned()
+            .ok_or_else(|| OjasError::Backend {
+                id: self.backend_id,
+                detail: format!("{}: vendor bridge returned no outputs", self.spec.name()),
+            })?;
+        // Save inputs followed by all bridge outputs so backward can inspect either.
+        let mut saved = Vec::with_capacity(inputs.len() + out.outputs.len());
+        saved.extend_from_slice(inputs);
+        saved.extend(out.outputs);
+        Ok((primary, saved))
+    }
+
+    fn backward(
+        &self,
+        saved: &[Tensor],
+        grad_output: &Tensor,
+    ) -> Result<Vec<Option<Tensor>>, OjasError> {
+        (self.backward_fn)(
+            &self.registry,
+            self.backend_id,
+            &self.budget,
+            saved,
+            grad_output,
+        )
+    }
+}
 
 static NEXT_TAPE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -32,6 +153,16 @@ impl Var {
     /// Raw slot index of this variable on its tape.
     pub fn index(self) -> usize {
         self.index
+    }
+
+    /// Unique identifier of the [`Tape`] that created this variable.
+    pub fn tape_id(self) -> u64 {
+        self.tape_id
+    }
+
+    /// Tape generation when this variable was recorded.
+    pub fn generation(self) -> u64 {
+        self.generation
     }
 }
 
@@ -144,6 +275,8 @@ enum Rec {
         scale: Option<f32>,
         /// [`AttentionOpts::radius`]: a symmetric band, bidirectional only.
         radius: Option<usize>,
+        /// [`AttentionOpts::cu_seqlens`]: packed segment boundaries.
+        cu_seqlens: Option<Vec<u32>>,
     },
     Gate {
         x: usize,
@@ -169,6 +302,7 @@ enum Rec {
         g: usize,
         beta: usize,
         checkpoints: Option<Tensor>,
+        cu_seqlens: Option<Vec<u32>>,
     },
     Silu {
         x: usize,
@@ -183,10 +317,12 @@ enum Rec {
         a_log: usize,
         dt_bias: usize,
     },
-    /// Depthwise causal conv + SiLU from a zero state.
+    /// Depthwise causal conv + SiLU from a zero state (reset at each segment
+    /// boundary when `cu_seqlens` is `Some`).
     Conv1d {
         x: usize,
         w: usize,
+        cu_seqlens: Option<Vec<u32>>,
     },
     /// Gated RMSNorm of `x` with gate `z` and weight `w`.
     GatedRms {
@@ -519,6 +655,12 @@ enum Rec {
         ones: Tensor,
         eps: f32,
     },
+    /// User-defined or bridged [`CustomOp`] node.
+    Custom {
+        inputs: Vec<usize>,
+        op: Arc<dyn CustomOp>,
+        saved: Option<Vec<Tensor>>,
+    },
 }
 
 impl Rec {
@@ -591,6 +733,7 @@ impl Rec {
                 window,
                 scale,
                 radius,
+                cu_seqlens,
             } => Rec::Attn {
                 q: m(q),
                 k: m(k),
@@ -603,6 +746,7 @@ impl Rec {
                 window,
                 scale,
                 radius,
+                cu_seqlens,
             },
             Rec::Gate {
                 x,
@@ -629,6 +773,7 @@ impl Rec {
                 g,
                 beta,
                 checkpoints,
+                cu_seqlens,
             } => Rec::Gdn {
                 q: m(q),
                 k: m(k),
@@ -636,6 +781,7 @@ impl Rec {
                 g: m(g),
                 beta: m(beta),
                 checkpoints,
+                cu_seqlens,
             },
             Rec::Silu { x } => Rec::Silu { x: m(x) },
             Rec::Sigmoid { x } => Rec::Sigmoid { x: m(x) },
@@ -644,7 +790,11 @@ impl Rec {
                 a_log: m(a_log),
                 dt_bias: m(dt_bias),
             },
-            Rec::Conv1d { x, w } => Rec::Conv1d { x: m(x), w: m(w) },
+            Rec::Conv1d { x, w, cu_seqlens } => Rec::Conv1d {
+                x: m(x),
+                w: m(w),
+                cu_seqlens,
+            },
             Rec::GatedRms { x, z, w, eps } => Rec::GatedRms {
                 x: m(x),
                 z: m(z),
@@ -822,6 +972,11 @@ impl Rec {
             Rec::SeqMean { x, key_lens } => Rec::SeqMean { x: m(x), key_lens },
             Rec::L2Norm { x, eps } => Rec::L2Norm { x: m(x), eps },
             Rec::RmsOnes { x, ones, eps } => Rec::RmsOnes { x: m(x), ones, eps },
+            Rec::Custom { inputs, op, saved } => Rec::Custom {
+                inputs: inputs.into_iter().map(m).collect(),
+                op,
+                saved,
+            },
             Rec::Sub { a, b } => Rec::Sub { a: m(a), b: m(b) },
             Rec::Div { a, b } => Rec::Div { a: m(a), b: m(b) },
             Rec::Pow { x, exponent } => Rec::Pow { x: m(x), exponent },
@@ -998,6 +1153,21 @@ impl<B: Backend> Tape<B> {
     /// Executes or returns backend.
     pub fn backend(&self) -> &B {
         &self.backend
+    }
+
+    /// Consume the tape and return its underlying backend.
+    pub fn into_backend(self) -> B {
+        self.backend
+    }
+
+    /// Unique identifier of this tape.
+    pub fn id(&self) -> u64 {
+        self.tape_id
+    }
+
+    /// Current generation counter, incremented on each [`Tape::clear`].
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Whether this tape is currently in training mode (`true` by default).
@@ -1518,6 +1688,40 @@ impl<B: Backend> Tape<B> {
             window,
             scale,
             radius,
+            cu_seqlens: None,
+        })
+    }
+
+    /// Packed multi-sequence causal attention over `[1, H, T_total, D]` with
+    /// segment boundaries `cu_seqlens` (strictly increasing, `0..=T_total`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_packed(
+        &mut self,
+        q: Var,
+        k: Var,
+        v: Var,
+        causal: bool,
+        window: Option<usize>,
+        scale: Option<f32>,
+        cu_seqlens: Vec<u32>,
+    ) -> Result<Var, OjasError> {
+        const OP: &str = "Tape::attention_packed";
+        let q = self.index(q, OP)?;
+        let k = self.index(k, OP)?;
+        let v = self.index(v, OP)?;
+        self.record(Rec::Attn {
+            q,
+            k,
+            v,
+            bias: None,
+            key_lens: None,
+            out: self.values.len(),
+            lse: None,
+            causal,
+            window,
+            scale,
+            radius: None,
+            cu_seqlens: Some(cu_seqlens),
         })
     }
 
@@ -1573,6 +1777,37 @@ impl<B: Backend> Tape<B> {
             g,
             beta,
             checkpoints: None,
+            cu_seqlens: None,
+        })
+    }
+
+    /// Packed multi-sequence gated delta rule resetting state to zero at every
+    /// boundary in `cu_seqlens`.
+    pub fn chunked_gdn_packed(
+        &mut self,
+        q: Var,
+        k: Var,
+        v: Var,
+        g: Var,
+        beta: Var,
+        cu_seqlens: Vec<u32>,
+    ) -> Result<Var, OjasError> {
+        const OP: &str = "Tape::chunked_gdn_packed";
+        let (q, k, v, g, beta) = (
+            self.index(q, OP)?,
+            self.index(k, OP)?,
+            self.index(v, OP)?,
+            self.index(g, OP)?,
+            self.index(beta, OP)?,
+        );
+        self.record(Rec::Gdn {
+            q,
+            k,
+            v,
+            g,
+            beta,
+            checkpoints: None,
+            cu_seqlens: Some(cu_seqlens),
         })
     }
 
@@ -1582,7 +1817,28 @@ impl<B: Backend> Tape<B> {
     pub fn causal_conv1d_silu(&mut self, x: Var, w: Var) -> Result<Var, OjasError> {
         let x = self.index(x, "Tape::causal_conv1d_silu")?;
         let w = self.index(w, "Tape::causal_conv1d_silu")?;
-        self.record(Rec::Conv1d { x, w })
+        self.record(Rec::Conv1d {
+            x,
+            w,
+            cu_seqlens: None,
+        })
+    }
+
+    /// Packed depthwise causal conv + SiLU resetting conv taps at every
+    /// boundary in `cu_seqlens`.
+    pub fn causal_conv1d_silu_packed(
+        &mut self,
+        x: Var,
+        w: Var,
+        cu_seqlens: Vec<u32>,
+    ) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::causal_conv1d_silu_packed")?;
+        let w = self.index(w, "Tape::causal_conv1d_silu_packed")?;
+        self.record(Rec::Conv1d {
+            x,
+            w,
+            cu_seqlens: Some(cu_seqlens),
+        })
     }
 
     /// Gated RMSNorm ([`ojas_core::BackendModule::gated_rms_norm_forward`]): `x` normalized
@@ -2489,6 +2745,7 @@ impl<B: Backend> Tape<B> {
                 window,
                 scale,
                 radius,
+                cu_seqlens,
                 ..
             } => {
                 let opts = AttentionOpts {
@@ -2498,6 +2755,7 @@ impl<B: Backend> Tape<B> {
                     key_lens: key_lens.as_ref(),
                     scale,
                     radius,
+                    cu_seqlens: cu_seqlens.as_deref(),
                 };
                 if !self.grad_enabled {
                     let y = be.attention_forward(&v[q], &v[k], &v[vi], opts)?;
@@ -2516,6 +2774,7 @@ impl<B: Backend> Tape<B> {
                         window,
                         scale,
                         radius,
+                        cu_seqlens,
                     };
                     (y, rec)
                 }
@@ -2547,6 +2806,7 @@ impl<B: Backend> Tape<B> {
                 v: vi,
                 g,
                 beta,
+                cu_seqlens,
                 ..
             } => {
                 let out = be.chunked_gdn_forward(GdnInputs {
@@ -2556,6 +2816,7 @@ impl<B: Backend> Tape<B> {
                     g: &v[g],
                     beta: &v[beta],
                     initial_state: None,
+                    cu_seqlens: cu_seqlens.as_deref(),
                 })?;
                 let rec = Rec::Gdn {
                     q,
@@ -2564,6 +2825,7 @@ impl<B: Backend> Tape<B> {
                     g,
                     beta,
                     checkpoints: Some(out.checkpoints),
+                    cu_seqlens,
                 };
                 (out.output, rec)
             }
@@ -2573,7 +2835,17 @@ impl<B: Backend> Tape<B> {
                 be.gdn_log_decay_forward(&v[a], &v[a_log], &v[dt_bias])?,
                 rec,
             ),
-            Rec::Conv1d { x, w } => (be.causal_conv1d_silu_forward(&v[x], &v[w])?, rec),
+            Rec::Conv1d {
+                x,
+                w,
+                ref cu_seqlens,
+            } => {
+                let y = match cu_seqlens.as_deref() {
+                    Some(cu) => be.causal_conv1d_silu_packed_forward(&v[x], &v[w], cu)?,
+                    None => be.causal_conv1d_silu_forward(&v[x], &v[w])?,
+                };
+                (y, rec)
+            }
             Rec::GatedRms { x, z, w, eps } => {
                 (be.gated_rms_norm_forward(&v[x], &v[z], &v[w], eps)?, rec)
             }
@@ -2780,6 +3052,18 @@ impl<B: Backend> Tape<B> {
                 let y = be.rms_norm_forward(&v[x], &ones, eps)?;
                 (y, Rec::RmsOnes { x, ones, eps })
             }
+            Rec::Custom { inputs, op, .. } => {
+                let in_tensors: Vec<Tensor> = inputs.iter().map(|&i| v[i].clone()).collect();
+                let (y, saved) = op.forward(&in_tensors)?;
+                (
+                    y,
+                    Rec::Custom {
+                        inputs,
+                        op,
+                        saved: Some(saved),
+                    },
+                )
+            }
             Rec::LinearBias { x, w, b } => (be.linear_bias_forward(&v[x], &v[w], &v[b])?, rec),
             Rec::BroadcastAdd { a, b } => (be.broadcast_add_forward(&v[a], &v[b])?, rec),
             Rec::BroadcastMul { a, b } => (be.broadcast_mul_forward(&v[a], &v[b])?, rec),
@@ -2908,6 +3192,61 @@ impl<B: Backend> Tape<B> {
     /// [`Tape::backward_seeded`] with seed 1 on a scalar `var`.
     pub fn backward(&mut self, var: Var) -> Result<(), OjasError> {
         self.backward_seeded(var, 1.0)
+    }
+
+    /// Record a user-defined or bridged [`CustomOp`] node over `inputs`.
+    ///
+    /// Runs [`CustomOp::forward`] immediately, saves its context tensors on the
+    /// tape, and propagates gradients through [`CustomOp::backward`] during
+    /// [`Tape::backward`], [`Tape::backward_seeded`], or
+    /// [`Tape::backward_with_grad`].
+    pub fn apply_custom(
+        &mut self,
+        op: Arc<dyn CustomOp>,
+        inputs: &[Var],
+    ) -> Result<Var, OjasError> {
+        let op_name = op.name();
+        let mut indices = Vec::with_capacity(inputs.len());
+        for &var in inputs {
+            indices.push(self.index(var, op_name)?);
+        }
+        self.record(Rec::Custom {
+            inputs: indices,
+            op,
+            saved: None,
+        })
+    }
+
+    /// Record a bridged vendor operator from [`OpRegistry`] onto the tape as a
+    /// [`CustomOp`] node using `backward_fn` for its VJP.
+    pub fn bridged_op<F>(
+        &mut self,
+        registry: Arc<OpRegistry>,
+        budget: Budget,
+        spec: OpSpec,
+        inputs: &[Var],
+        backward_fn: F,
+    ) -> Result<Var, OjasError>
+    where
+        F: Fn(
+                &OpRegistry,
+                BackendId,
+                &Budget,
+                &[Tensor],
+                &Tensor,
+            ) -> Result<Vec<Option<Tensor>>, OjasError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let op = Arc::new(BridgedOp::new(
+            registry,
+            self.backend.id(),
+            budget,
+            spec,
+            backward_fn,
+        ));
+        self.apply_custom(op, inputs)
     }
 
     /// Run [`Tape::backward`], move the requested leaf gradients out of the
@@ -3259,6 +3598,7 @@ impl<B: Backend> Tape<B> {
                 window,
                 scale,
                 radius,
+                cu_seqlens,
             } => {
                 let lse = lse.ok_or_else(|| self.missing("attention's lse"))?;
                 let opts = AttentionOpts {
@@ -3268,6 +3608,7 @@ impl<B: Backend> Tape<B> {
                     key_lens: key_lens.as_ref(),
                     scale,
                     radius,
+                    cu_seqlens: cu_seqlens.as_deref(),
                 };
                 let bias_grad = bias.is_some_and(|b| !self.is_frozen(b));
                 let g = self.backend.attention_backward(
@@ -3329,6 +3670,7 @@ impl<B: Backend> Tape<B> {
                 g,
                 beta,
                 checkpoints,
+                cu_seqlens,
             } => {
                 let checkpoints = checkpoints.ok_or_else(|| self.missing("GDN checkpoints"))?;
                 let (qv, kv, vv, gv, bv) = (
@@ -3345,6 +3687,7 @@ impl<B: Backend> Tape<B> {
                     g: &gv,
                     beta: &bv,
                     initial_state: None,
+                    cu_seqlens: cu_seqlens.as_deref(),
                 };
                 let gr = self
                     .backend
@@ -3376,9 +3719,14 @@ impl<B: Backend> Tape<B> {
                 self.acc(a_log, g.a_log)?;
                 self.acc(dt_bias, g.dt_bias)
             }
-            Rec::Conv1d { x, w } => {
+            Rec::Conv1d { x, w, cu_seqlens } => {
                 let (xv, wv) = (self.values[x].clone(), self.values[w].clone());
-                let (gx, gw) = self.backend.causal_conv1d_silu_backward(&xv, &wv, grad)?;
+                let (gx, gw) = match cu_seqlens.as_deref() {
+                    Some(cu) => self
+                        .backend
+                        .causal_conv1d_silu_packed_backward(&xv, &wv, cu, grad)?,
+                    None => self.backend.causal_conv1d_silu_backward(&xv, &wv, grad)?,
+                };
                 self.acc(x, gx)?;
                 self.acc(w, gw)
             }
@@ -3753,6 +4101,36 @@ impl<B: Backend> Tape<B> {
                 let (gx, _) = self.backend.rms_norm_backward(&xv, &ones, grad, eps)?;
                 self.acc(x, gx)
             }
+            Rec::Custom { inputs, op, saved } => {
+                let saved_tensors = match saved {
+                    Some(s) => s,
+                    None => {
+                        let in_tensors: Vec<Tensor> =
+                            inputs.iter().map(|&i| self.values[i].clone()).collect();
+                        op.forward(&in_tensors)?.1
+                    }
+                };
+                let grads = op.backward(&saved_tensors, grad)?;
+                if grads.len() != inputs.len() {
+                    return Err(OjasError::Shape {
+                        op: op.name(),
+                        detail: format!(
+                            "CustomOp::backward returned {} gradients for {} inputs",
+                            grads.len(),
+                            inputs.len()
+                        ),
+                    });
+                }
+                for (node, maybe_g) in inputs.into_iter().zip(grads) {
+                    if let Some(g) = maybe_g {
+                        if !self.is_frozen(node) {
+                            let placed = self.place(g)?;
+                            self.acc(node, placed)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
             // A frozen weight: no weight gradient is formed, as for
             // `Rec::Linear`. The input gradient is `linear_backward_input`'s
             // and the bias gradient (unless the bias is frozen too) is the
@@ -3836,10 +4214,15 @@ impl<B: Backend> Tape<B> {
                 // When `grad` is bf16-tagged outside a bf16 region or with an
                 // untagged addend, delegate to `residual_add_backward` so the
                 // resulting gradients carry `COMPUTE_F32` consistently.
-                let keep_shared = !grad.bf16_exact()
+                let keep_shared = (!grad.bf16_exact() && !grad.f16_exact())
                     || (self.backend.autocast_mode()? == AutocastMode::Bf16
+                        && grad.bf16_exact()
                         && self.values[x].bf16_exact()
-                        && self.values[y].bf16_exact());
+                        && self.values[y].bf16_exact())
+                    || (self.backend.autocast_mode()? == AutocastMode::F16
+                        && grad.f16_exact()
+                        && self.values[x].f16_exact()
+                        && self.values[y].f16_exact());
                 if keep_shared {
                     self.acc(x, grad.clone())?;
                     self.acc(y, grad.clone())

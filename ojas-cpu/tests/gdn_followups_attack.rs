@@ -239,6 +239,7 @@ fn inputs(c: &Case) -> GdnInputs<'_> {
         g: &c.g,
         beta: &c.beta,
         initial_state: c.s0.as_ref(),
+        cu_seqlens: None,
     }
 }
 
@@ -953,6 +954,7 @@ fn empty_and_mismatched_shapes_do_not_panic() {
                 g: &g,
                 beta: &beta,
                 initial_state: None,
+                cu_seqlens: None,
             })
             .map(|_| ())
     });
@@ -967,6 +969,7 @@ fn empty_and_mismatched_shapes_do_not_panic() {
                 g: &g,
                 beta: &beta,
                 initial_state: None,
+                cu_seqlens: None,
             })
             .map(|_| ())
     });
@@ -986,6 +989,7 @@ fn empty_and_mismatched_shapes_do_not_panic() {
                 g: &g,
                 beta: &beta,
                 initial_state: None,
+                cu_seqlens: None,
             })
         }));
         let err = got
@@ -1005,6 +1009,7 @@ fn empty_and_mismatched_shapes_do_not_panic() {
             g: &g,
             beta: &beta,
             initial_state: None,
+            cu_seqlens: None,
         })
     }));
     let err = got.expect("Dv=0 panicked").expect_err("Dv=0 Ok");

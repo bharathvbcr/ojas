@@ -57,9 +57,13 @@ use ojas_core::{
 use ojas_cpu::{
     scaled_lr, LrSchedule, OptimGroup, ADAM_HYBRID_WEIGHT_DECAY, MUON_MOMENTUM, MUON_WEIGHT_DECAY,
 };
-use ojas_data::{Batch, BatchSampler, DataError, SamplerConfig, TokenBin};
+use ojas_data::{
+    Batch, BatchSampler, DataError, PrefetchSampler, SamplerConfig, TokenBin,
+    DEFAULT_PREFETCH_STEPS,
+};
 use ojas_io::quote;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::sync::OnceLock;
 
 use crate::block::{bind, forward_loss, ActivationCheckpoint, Rope};
@@ -206,6 +210,7 @@ impl TrainConfig {
         let autocast = match self.autocast {
             AutocastMode::Off => "",
             AutocastMode::Bf16 => "\"autocast\":\"bf16\",",
+            AutocastMode::F16 => "\"autocast\":\"f16\",",
         };
         // Absent when F32, for the same reason.
         let muon_ns5 = match self.muon_ns5 {
@@ -360,8 +365,7 @@ pub struct Trainer<B: Backend> {
     pub(crate) slots: Vec<Slot>,
     pub(crate) rope: Rope,
     pub(crate) step: u64,
-    pub(crate) bin: TokenBin,
-    pub(crate) sampler: SamplerConfig,
+    pub(crate) prefetcher: PrefetchSampler,
     pub(crate) cursor: DataCursor,
     /// Set once an optimizer, sync or settle error left the parameters
     /// partly updated; read through [`Trainer::state`]. Atomic so a `&self`
@@ -514,6 +518,15 @@ impl<B: Backend> Trainer<B> {
     /// into a new allocation on `backend`, so the trainer owns every
     /// parameter and moment alone and the caller's tensors are never
     /// written. Moments start at zero. The run id is fixed here.
+    ///
+    /// Before uploading weights, [`Trainer::new`] probes required backend
+    /// operations (`clip_grad_norm`, `rms_qk_norm_forward`,
+    /// `rope_half_split_forward`, `per_head_sigmoid_gate_forward`, and
+    /// `value_residual_blend_forward` when `spec.n_layers > 1`) so an
+    /// incomplete backend fails at construction with
+    /// [`OjasError::Unsupported`] instead of wasting forward and backward
+    /// compute mid-step. Note that [`Trainer::step`] also requires the
+    /// corresponding backward ops and `muon_ns5_step` / `adamw_step`.
     pub fn new(
         backend: B,
         spec: ModelSpec,
@@ -551,6 +564,7 @@ impl<B: Backend> Trainer<B> {
         backend
             .budget()
             .check_room(state_bytes(&table, &spec, cfg.seq_len)?)?;
+        Self::preflight_backend(&backend, &spec)?;
         let mut slots = Vec::with_capacity(table.len());
         for (info, host) in table.into_iter().zip(params) {
             let value = fresh(&backend, host)?;
@@ -599,6 +613,35 @@ impl<B: Backend> Trainer<B> {
         Ok(sampler)
     }
 
+    /// Lightweight capability probe run at construction / resume so backends
+    /// missing required trainer ops fail with [`OjasError::Unsupported`]
+    /// before allocating weights or wasting a forward/backward pass.
+    ///
+    /// Deliberately avoids invoking `embedding_forward`, `adamw_step`, or
+    /// `muon_ns5_step` so call-recording probes see only real step invocations.
+    pub(crate) fn preflight_backend(backend: &B, spec: &ModelSpec) -> Result<(), OjasError> {
+        let budget = backend.budget();
+        let mut g = [backend.upload(&Tensor::from_f32(&[1.0], &[1], budget)?)?];
+        let _ = backend.clip_grad_norm(&mut g, 2.0)?;
+        drop(g);
+
+        let x = backend.upload(&Tensor::from_f32(&[1.0, 1.0], &[1, 1, 1, 2], budget)?)?;
+        let w = backend.upload(&Tensor::from_f32(&[1.0, 1.0], &[2], budget)?)?;
+        let _ = backend.rms_qk_norm_forward(&x, &x, &w, &w, spec.eps())?;
+        let cos = backend.upload(&Tensor::from_f32(&[1.0, 1.0], &[1, 2], budget)?)?;
+        let sin = backend.upload(&Tensor::from_f32(&[0.0, 0.0], &[1, 2], budget)?)?;
+        let _ = backend.rope_half_split_forward(&x, &cos, &sin)?;
+        let h = backend.upload(&Tensor::from_f32(&[1.0, 1.0], &[1, 1, 2], budget)?)?;
+        let gw = backend.upload(&Tensor::from_f32(&[1.0, 1.0], &[1, 2], budget)?)?;
+        let gb = backend.upload(&Tensor::from_f32(&[0.0], &[1], budget)?)?;
+        let _ = backend.per_head_sigmoid_gate_forward(&h, &gw, &gb, &x)?;
+        if spec.n_layer > 1 {
+            let lambda = backend.upload(&Tensor::from_f32(&[0.5], &[], budget)?)?;
+            let _ = backend.value_residual_blend_forward(&x, &x, &lambda)?;
+        }
+        Ok(())
+    }
+
     /// The one constructor: `slots` follow [`param_table`] and are owned by
     /// the trainer alone. Every check is the caller's, done before.
     #[allow(clippy::too_many_arguments)]
@@ -615,6 +658,14 @@ impl<B: Backend> Trainer<B> {
     ) -> Result<Self, OjasError> {
         let rope = Rope::new_on(&spec, cfg.seq_len, &backend)?;
         let optimizer_scratch = optimizer_scratch(&backend, slots.iter().map(|s| &s.info))?;
+        let prefetcher = PrefetchSampler::new(
+            Arc::new(bin),
+            sampler,
+            cursor,
+            cfg.accum,
+            DEFAULT_PREFETCH_STEPS,
+        )
+        .map_err(data_error)?;
         Ok(Self {
             spec,
             cfg,
@@ -622,8 +673,7 @@ impl<B: Backend> Trainer<B> {
             slots,
             rope,
             step,
-            bin,
-            sampler,
+            prefetcher,
             cursor,
             poisoned: AtomicBool::new(false),
             poison_cause: OnceLock::new(),
@@ -781,13 +831,13 @@ impl<B: Backend> Trainer<B> {
     pub fn step(&mut self) -> Result<StepReport, OjasError> {
         self.ready_settled()?;
         let before = self.step;
-        let mut sampler = BatchSampler::resume(&self.bin, self.sampler.clone(), self.cursor)
-            .map_err(data_error)?;
-        let mut batches = Vec::with_capacity(self.cfg.accum);
-        for _ in 0..self.cfg.accum {
-            batches.push(sampler.next_batch().map_err(data_error)?);
-        }
-        let after = sampler.cursor();
+        let (batches, after) = match self.prefetcher.next_step() {
+            Ok(step) => step,
+            Err(err) => {
+                let _ = self.prefetcher.reset(self.cursor);
+                return Err(data_error(err));
+            }
+        };
         match self.run(&batches) {
             Ok(report) => {
                 self.cursor = after;
@@ -804,11 +854,13 @@ impl<B: Backend> Trainer<B> {
                     && self.cfg.on_nonfinite == NonFinitePolicy::SkipBatch
                     && matches!(err, OjasError::NonFinite { .. });
                 if !skippable {
+                    let _ = self.prefetcher.reset(self.cursor);
                     return Err(err);
                 }
                 if self.consecutive_skips >= MAX_CONSECUTIVE_SKIPS {
                     // Skipping forever would hide a run that no longer
                     // trains: stop, keep the cursor, and say why.
+                    let _ = self.prefetcher.reset(self.cursor);
                     return Err(OjasError::OutOfRange {
                         op: "Trainer::step",
                         detail: format!(
@@ -1019,7 +1071,7 @@ impl<B: Backend> Trainer<B> {
     fn enter_autocast(backend: &B, mode: AutocastMode) -> Result<Option<AutocastGuard>, OjasError> {
         match mode {
             AutocastMode::Off => Ok(None),
-            AutocastMode::Bf16 => Ok(Some(backend.autocast_region(mode)?)),
+            AutocastMode::Bf16 | AutocastMode::F16 => Ok(Some(backend.autocast_region(mode)?)),
         }
     }
 

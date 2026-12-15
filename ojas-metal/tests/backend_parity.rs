@@ -240,9 +240,16 @@ fn bits_of(t: &Tensor) -> Vec<u32> {
 
 #[test]
 fn exact_linear_matches_cpu_bits() {
-    let m = metal().with_numerics(Numerics::Exact);
-    // The shared device flag must not pull Exact linear onto bf16 accumulation.
-    m.set_bf16_accumulation(true);
+    let sibling_bf16 = metal().with_bf16_accumulation(true);
+    let m = sibling_bf16
+        .clone()
+        .with_numerics(Numerics::Exact)
+        .with_bf16_accumulation(true);
+    assert!(!m.bf16_accumulation(), "Exact enforces bf16_accum == false");
+    assert!(
+        sibling_bf16.bf16_accumulation(),
+        "Exact handle must not alter sibling handle's bf16_accum"
+    );
     let c = cpu();
     assert_eq!(m.numerics(), Numerics::Exact);
     assert_eq!(metal().numerics(), Numerics::Fast);
