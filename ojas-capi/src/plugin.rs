@@ -982,12 +982,18 @@ impl DeviceBuffer for PluginDeviceBuffer {
 // Wire encoding / decoding helpers
 // ---------------------------------------------------------------------------
 
-fn dtype_to_wire(dt: DType) -> u32 {
+/// The plugin ABI's code for `dt`. The ABI carries only F32, F16, BF16 and
+/// U32; any other dtype is refused before anything crosses the boundary.
+fn dtype_to_wire(dt: DType, op: &'static str) -> Result<u32, OjasError> {
     match dt {
-        DType::F32 => WIRE_DTYPE_F32,
-        DType::F16 => WIRE_DTYPE_F16,
-        DType::Bf16 => WIRE_DTYPE_BF16,
-        DType::U32 => WIRE_DTYPE_U32,
+        DType::F32 => Ok(WIRE_DTYPE_F32),
+        DType::F16 => Ok(WIRE_DTYPE_F16),
+        DType::Bf16 => Ok(WIRE_DTYPE_BF16),
+        DType::U32 => Ok(WIRE_DTYPE_U32),
+        other => Err(OjasError::Unsupported {
+            op,
+            detail: format!("dtype {other:?} has no encoding in the CUDA plugin ABI"),
+        }),
     }
 }
 
@@ -1094,14 +1100,14 @@ impl WireWriter {
             }
             self.u8(TENSOR_KIND_DEVICE);
             self.u64(pb.tensor_id);
-            self.u32(dtype_to_wire(t.dtype()));
+            self.u32(dtype_to_wire(t.dtype(), op)?);
             self.u64(t.byte_offset() as u64);
             self.usize_slice(t.shape());
             self.usize_slice(t.strides());
             Ok(())
         } else {
             self.u8(TENSOR_KIND_HOST);
-            self.u32(dtype_to_wire(t.dtype()));
+            self.u32(dtype_to_wire(t.dtype(), op)?);
             self.usize_slice(t.shape());
             let bytes = t.to_ne_bytes()?;
             self.u64(bytes.len() as u64);
@@ -1290,6 +1296,10 @@ fn host_tensor_from_ne_bytes(
             op,
             detail: "f16 host tensor transfer across plugin ABI is unsupported".to_string(),
         }),
+        other => Err(OjasError::Unsupported {
+            op,
+            detail: format!("{other:?} host tensor transfer across plugin ABI is unsupported"),
+        }),
     }
 }
 
@@ -1399,18 +1409,14 @@ impl BackendCore for PluginBackend {
                 found: Some(dev_buf.backend()),
             });
         }
+        let wire_dtype = dtype_to_wire(tensor.dtype(), OP)?;
         let bytes = tensor.to_ne_bytes()?;
         let byte_len = bytes.len();
         let reservation = self.budget.try_reserve(byte_len as u64)?;
         let tensor_id = self
             .inner
             .lib
-            .tensor_upload(
-                self.handle(),
-                dtype_to_wire(tensor.dtype()),
-                tensor.shape(),
-                &bytes,
-            )
+            .tensor_upload(self.handle(), wire_dtype, tensor.shape(), &bytes)
             .map_err(|e| e.into_ojas_error(OP))?;
         let dev = Arc::new(PluginDeviceBuffer {
             inner: Arc::clone(&self.inner),
@@ -1562,7 +1568,7 @@ impl BackendFloat for PluginBackend {
     fn fill(&self, shape: &[usize], dtype: DType, value: f32) -> Result<Tensor, OjasError> {
         let mut w = WireWriter::new();
         w.usize_slice(shape);
-        w.u32(dtype_to_wire(dtype));
+        w.u32(dtype_to_wire(dtype, "fill")?);
         w.f32(value);
         self.call_one_tensor(PLUGIN_OP_FILL, "fill", &w.buf)
     }
