@@ -8379,6 +8379,7 @@ mod tests {
             radius: None,
             bias: None,
             key_lens: false,
+            cu_seqlens: false,
         }
     }
 
