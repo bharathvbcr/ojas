@@ -1193,6 +1193,9 @@ fn opcode_zero_a_duplicate_opcode_and_the_retired_step_are_refused() {
     let err =
         gusset::register_engine(crate::OP_LOAD, |_ctx, _input| Ok(Vec::<u8>::new())).unwrap_err();
     assert!(err.contains("already registered"), "{err}");
+    let err = engine::install_engine().unwrap_err();
+    assert!(err.contains("already registered"), "{err}");
+    gusset::clear_engine_handlers();
     engine::install_engine().unwrap();
     let err = call(crate::OP_STEP_RETIRED, &[0u8; 32]).unwrap_err();
     assert!(err.contains("unknown opcode 2"), "{err}");
