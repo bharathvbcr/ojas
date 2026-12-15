@@ -38,6 +38,7 @@
 //! ```
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 mod bpe;
 mod dataloader;
@@ -65,8 +66,8 @@ pub use image::{
 };
 pub use rng::CounterRng;
 pub use sampler::{
-    Batch, BatchSampler, SamplerConfig, SamplerRngState, RNG_GENERATOR_FEISTEL4_SPLITMIX64,
-    RNG_STATE_BYTES, RNG_STATE_VERSION,
+    Batch, BatchSampler, PrefetchSampler, SamplerConfig, SamplerRngState, DEFAULT_PREFETCH_STEPS,
+    MAX_PREFETCH_STEPS, RNG_GENERATOR_FEISTEL4_SPLITMIX64, RNG_STATE_BYTES, RNG_STATE_VERSION,
 };
 pub use tokens::{
     write_fineweb_u16, write_fineweb_u32, write_headerless_u16, write_headerless_u32, BinLayout,

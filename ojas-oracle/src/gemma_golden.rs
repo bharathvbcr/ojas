@@ -28,8 +28,11 @@ pub const MIN_CASES: usize = 22;
 
 /// One fixture case.
 pub struct GoldenCase {
+    /// Op (`op`).
     pub op: String,
+    /// Name (`name`).
     pub name: String,
+    /// Params (`params`).
     pub params: Vec<String>,
     f32_tensors: HashMap<String, (Vec<usize>, Vec<f32>)>,
     f64_tensors: HashMap<String, (Vec<usize>, Vec<f64>)>,
@@ -37,6 +40,7 @@ pub struct GoldenCase {
 }
 
 impl GoldenCase {
+    /// Executes or returns shape.
     pub fn shape(&self, key: &str) -> &[usize] {
         if let Some((shape, _)) = self.f32_tensors.get(key) {
             shape
@@ -49,23 +53,28 @@ impl GoldenCase {
         }
     }
 
+    /// Executes or returns f32 values.
     pub fn f32_values(&self, key: &str) -> &[f32] {
         &self.f32_tensors[key].1
     }
 
+    /// Executes or returns f64 values.
     pub fn f64_values(&self, key: &str) -> &[f64] {
         &self.f64_tensors[key].1
     }
 
+    /// Executes or returns u32 values.
     pub fn u32_values(&self, key: &str) -> &[u32] {
         &self.u32_tensors[key].1
     }
 
+    /// Executes or returns host f32.
     pub fn host_f32(&self, key: &str, budget: &Budget) -> Result<Tensor, OjasError> {
         let (shape, data) = &self.f32_tensors[key];
         Tensor::from_f32(data, shape, budget)
     }
 
+    /// Executes or returns host u32.
     pub fn host_u32(&self, key: &str, budget: &Budget) -> Result<Tensor, OjasError> {
         let (shape, data) = &self.u32_tensors[key];
         Tensor::from_u32(data, shape, budget)
@@ -159,6 +168,7 @@ pub fn parse() -> Vec<GoldenCase> {
     cases
 }
 
+/// Executes or returns max abs diff.
 pub fn max_abs_diff(a: &[f32], b: &[f32]) -> f64 {
     assert_eq!(a.len(), b.len());
     a.iter().zip(b).fold(0.0f64, |m, (&x, &y)| {
@@ -166,6 +176,7 @@ pub fn max_abs_diff(a: &[f32], b: &[f32]) -> f64 {
     })
 }
 
+/// Executes or returns cosine similarity.
 pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
     assert_eq!(a.len(), b.len());
     let mut dot = 0.0f64;
@@ -184,25 +195,34 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
     dot / (norm_a.sqrt() * norm_b.sqrt())
 }
 
+/// Executes or returns l2 norm.
 pub fn l2_norm(a: &[f32]) -> f64 {
     a.iter()
         .fold(0.0f64, |acc, &v| acc + f64::from(v) * f64::from(v))
         .sqrt()
 }
 
+/// Struct `OpRecord`.
 pub struct OpRecord {
+    /// Op (`op`).
     pub op: String,
+    /// Case (`case`).
     pub case: String,
+    /// Max abs (`max_abs`).
     pub max_abs: f64,
+    /// Cosine (`cosine`).
     pub cosine: f64,
 }
 
+/// Struct `Report`.
 pub struct Report {
+    /// Cases run (`cases_run`).
     pub cases_run: usize,
     /// How many records the parsed fixture should have produced, derived by
     /// `expected_records`. `check` asserts the real count equals it, so a
     /// caller needs no hand-written number of its own.
     pub expected_records: usize,
+    /// Records (`records`).
     pub records: Vec<OpRecord>,
 }
 
@@ -231,6 +251,7 @@ pub fn expected_records(cases: &[GoldenCase]) -> usize {
 }
 
 impl Report {
+    /// Executes or returns print.
     pub fn print(&self, backend_name: &str) {
         eprintln!(
             "{backend_name}: Gemma golden tests: {} ops evaluated across {} cases",
