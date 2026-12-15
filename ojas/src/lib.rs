@@ -139,6 +139,21 @@ pub mod model {
     };
 }
 
+/// Curated composable neural-network layers, stateful optimizers, parameter store, and trainer APIs.
+///
+/// Re-exported under `ojas::nn` rather than [`prelude`] so types such as `Eval`, `Trainer`,
+/// `StepReport`, and `LrSchedule` do not collide with the GPT/model training exports in
+/// [`prelude`].
+pub mod nn {
+    pub use ojas_nn::{
+        extract_grads, extract_grads_and_clear, AdamW, AnyModule, BatchNorm2d, Conv2d, Dropout,
+        Embedding, Eval, EvalSequential, Executor, Flatten, Gelu, GroupNorm, LayerNorm, Linear,
+        LoadReport, LrSchedule, Module, MultiOptimizer, Muon, Optimizer, ParamGroup, ParamStore,
+        Parameter, Relu, RmsNorm, Sequential, Sgd, SgdConfig, Sigmoid, Silu, StepReport, Tanh,
+        Trainer, TrainerConfig,
+    };
+}
+
 /// Backend-neutral learning-rate schedules for GPT and step-loop training.
 pub mod schedule {
     pub use crate::{GptLrSchedule, StepLoopLrSchedule};
