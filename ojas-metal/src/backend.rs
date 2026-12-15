@@ -3699,7 +3699,18 @@ impl BackendFloat for MetalBackend {
         const OP: &str = "sub_forward";
         sub_forward_dims(a, b)?;
         let (aa, ba) = (self.f32(OP, a)?, self.f32(OP, b)?);
-        self.one(OP, a.shape(), 0, Cmd::Sub { a: aa, b: ba })
+        self.one(
+            OP,
+            a.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_sub_fwd",
+                inputs: vec![aa, ba],
+                n_outputs: 1,
+                scalars: vec![],
+            },
+        )
     }
 
     fn sub_backward(
@@ -3711,9 +3722,23 @@ impl BackendFloat for MetalBackend {
         self.refuse_non_exact("sub_backward")?;
         const OP: &str = "sub_backward";
         sub_backward_dims(a, b, grad_output)?;
-        let (aa, ba) = (self.f32(OP, a)?, self.f32(OP, b)?);
-        let gy = self.f32(OP, grad_output)?;
-        self.two(OP, a.shape(), b.shape(), Cmd::SubBwd { a: aa, b: ba, gy })
+        let (aa, ba, gy) = (
+            self.f32(OP, a)?,
+            self.f32(OP, b)?,
+            self.f32(OP, grad_output)?,
+        );
+        self.two(
+            OP,
+            a.shape(),
+            b.shape(),
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_sub_bwd",
+                inputs: vec![aa, ba, gy],
+                n_outputs: 2,
+                scalars: vec![],
+            },
+        )
     }
 
     fn div_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
@@ -3721,7 +3746,18 @@ impl BackendFloat for MetalBackend {
         const OP: &str = "div_forward";
         div_forward_dims(a, b)?;
         let (aa, ba) = (self.f32(OP, a)?, self.f32(OP, b)?);
-        self.one(OP, a.shape(), 0, Cmd::Div { a: aa, b: ba })
+        self.one(
+            OP,
+            a.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_div_fwd",
+                inputs: vec![aa, ba],
+                n_outputs: 1,
+                scalars: vec![],
+            },
+        )
     }
 
     fn div_backward(
@@ -3733,9 +3769,23 @@ impl BackendFloat for MetalBackend {
         self.refuse_non_exact("div_backward")?;
         const OP: &str = "div_backward";
         div_backward_dims(a, b, grad_output)?;
-        let (aa, ba) = (self.f32(OP, a)?, self.f32(OP, b)?);
-        let gy = self.f32(OP, grad_output)?;
-        self.two(OP, a.shape(), b.shape(), Cmd::DivBwd { a: aa, b: ba, gy })
+        let (aa, ba, gy) = (
+            self.f32(OP, a)?,
+            self.f32(OP, b)?,
+            self.f32(OP, grad_output)?,
+        );
+        self.two(
+            OP,
+            a.shape(),
+            b.shape(),
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_div_bwd",
+                inputs: vec![aa, ba, gy],
+                n_outputs: 2,
+                scalars: vec![],
+            },
+        )
     }
 
     fn pow_forward(&self, input: &Tensor, exponent: f32) -> Result<Tensor, OjasError> {
@@ -3743,7 +3793,18 @@ impl BackendFloat for MetalBackend {
         const OP: &str = "pow_forward";
         pow_forward_dims(input, exponent)?;
         let x = self.f32(OP, input)?;
-        self.one(OP, input.shape(), 0, Cmd::Pow { x, exponent })
+        self.one(
+            OP,
+            input.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_pow_fwd",
+                inputs: vec![x],
+                n_outputs: 1,
+                scalars: vec![exponent.to_bits()],
+            },
+        )
     }
 
     fn pow_backward(
@@ -3755,9 +3816,19 @@ impl BackendFloat for MetalBackend {
         self.refuse_non_exact("pow_backward")?;
         const OP: &str = "pow_backward";
         pow_backward_dims(input, grad_output, exponent)?;
-        let x = self.f32(OP, input)?;
-        let gy = self.f32(OP, grad_output)?;
-        self.one(OP, input.shape(), 0, Cmd::PowBwd { x, gy, exponent })
+        let (x, gy) = (self.f32(OP, input)?, self.f32(OP, grad_output)?);
+        self.one(
+            OP,
+            input.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_pow_bwd",
+                inputs: vec![x, gy],
+                n_outputs: 1,
+                scalars: vec![exponent.to_bits()],
+            },
+        )
     }
 
     fn sqrt_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
@@ -3765,16 +3836,37 @@ impl BackendFloat for MetalBackend {
         const OP: &str = "sqrt_forward";
         sqrt_forward_dims(input)?;
         let x = self.f32(OP, input)?;
-        self.one(OP, input.shape(), 0, Cmd::Sqrt { x })
+        self.one(
+            OP,
+            input.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_sqrt_fwd",
+                inputs: vec![x],
+                n_outputs: 1,
+                scalars: vec![],
+            },
+        )
     }
 
     fn sqrt_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
         self.refuse_non_exact("sqrt_backward")?;
         const OP: &str = "sqrt_backward";
         sqrt_backward_dims(output, grad_output)?;
-        let y = self.f32(OP, output)?;
-        let gy = self.f32(OP, grad_output)?;
-        self.one(OP, output.shape(), 0, Cmd::SqrtBwd { y, gy })
+        let (y, gy) = (self.f32(OP, output)?, self.f32(OP, grad_output)?);
+        self.one(
+            OP,
+            output.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_sqrt_bwd",
+                inputs: vec![y, gy],
+                n_outputs: 1,
+                scalars: vec![],
+            },
+        )
     }
 
     fn exp_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
@@ -3782,16 +3874,37 @@ impl BackendFloat for MetalBackend {
         const OP: &str = "exp_forward";
         exp_forward_dims(input)?;
         let x = self.f32(OP, input)?;
-        self.one(OP, input.shape(), 0, Cmd::Exp { x })
+        self.one(
+            OP,
+            input.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_exp_fwd",
+                inputs: vec![x],
+                n_outputs: 1,
+                scalars: vec![],
+            },
+        )
     }
 
     fn exp_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
         self.refuse_non_exact("exp_backward")?;
         const OP: &str = "exp_backward";
         exp_backward_dims(output, grad_output)?;
-        let y = self.f32(OP, output)?;
-        let gy = self.f32(OP, grad_output)?;
-        self.one(OP, output.shape(), 0, Cmd::ExpBwd { y, gy })
+        let (y, gy) = (self.f32(OP, output)?, self.f32(OP, grad_output)?);
+        self.one(
+            OP,
+            output.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_exp_bwd",
+                inputs: vec![y, gy],
+                n_outputs: 1,
+                scalars: vec![],
+            },
+        )
     }
 
     fn log_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
@@ -3799,16 +3912,37 @@ impl BackendFloat for MetalBackend {
         const OP: &str = "log_forward";
         log_forward_dims(input)?;
         let x = self.f32(OP, input)?;
-        self.one(OP, input.shape(), 0, Cmd::Log { x })
+        self.one(
+            OP,
+            input.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_log_fwd",
+                inputs: vec![x],
+                n_outputs: 1,
+                scalars: vec![],
+            },
+        )
     }
 
     fn log_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
         self.refuse_non_exact("log_backward")?;
         const OP: &str = "log_backward";
         log_backward_dims(input, grad_output)?;
-        let x = self.f32(OP, input)?;
-        let gy = self.f32(OP, grad_output)?;
-        self.one(OP, input.shape(), 0, Cmd::LogBwd { x, gy })
+        let (x, gy) = (self.f32(OP, input)?, self.f32(OP, grad_output)?);
+        self.one(
+            OP,
+            input.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_log_bwd",
+                inputs: vec![x, gy],
+                n_outputs: 1,
+                scalars: vec![],
+            },
+        )
     }
 
     fn dropout_forward(
@@ -3822,25 +3956,30 @@ impl BackendFloat for MetalBackend {
         const OP: &str = "dropout_forward";
         dropout_forward_dims(input, p)?;
         let scale = if p == 0.0 {
-            1.0f64
+            1.0f32
         } else {
-            1.0f64 / (1.0f64 - f64::from(p))
+            (1.0f64 / (1.0f64 - f64::from(p))) as f32
         };
-        let scale_f32 = scale as f32;
-        if !scale_f32.is_finite() {
+        if !scale.is_finite() {
             return Err(OjasError::NonFinite { op: OP });
         }
-        let x = self.f32(OP, input)?;
         let base = mix_seed_stream(seed, stream);
+        let x = self.f32(OP, input)?;
         self.two(
             OP,
             input.shape(),
             input.shape(),
-            Cmd::Dropout {
-                x,
-                base,
-                p,
-                scale: scale_f32,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_dropout_fwd",
+                inputs: vec![x],
+                n_outputs: 2,
+                scalars: vec![
+                    p.to_bits(),
+                    scale.to_bits(),
+                    base as u32,
+                    (base >> 32) as u32,
+                ],
             },
         )
     }
@@ -3849,9 +3988,19 @@ impl BackendFloat for MetalBackend {
         self.refuse_non_exact("dropout_backward")?;
         const OP: &str = "dropout_backward";
         dropout_backward_dims(mask, grad_output)?;
-        let m = self.f32(OP, mask)?;
-        let gy = self.f32(OP, grad_output)?;
-        self.one(OP, mask.shape(), 0, Cmd::DropoutBwd { mask: m, gy })
+        let (m, gy) = (self.f32(OP, mask)?, self.f32(OP, grad_output)?);
+        self.one(
+            OP,
+            mask.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_dropout_bwd",
+                inputs: vec![m, gy],
+                n_outputs: 1,
+                scalars: vec![],
+            },
+        )
     }
 }
 
@@ -5061,19 +5210,19 @@ impl BackendModule for MetalBackend {
     fn mse_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
         self.refuse_non_exact("mse_loss_forward")?;
         const OP: &str = "mse_loss_forward";
-        let n = mse_loss_forward_dims(pred, target)?;
+        mse_loss_forward_dims(pred, target)?;
         let (p, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
-        let scratch = n.div_ceil(4096);
+        let chunks = pred.num_elements()?.div_ceil(4096);
         self.one(
             OP,
             &[1],
-            scratch,
-            Cmd::RegLoss {
+            chunks,
+            Cmd::GenLossReduce {
                 op: OP,
+                partial_kernel: "ojas_gen_mse_loss_fwd_partial",
                 pred: p,
                 target: t,
-                kind: 0,
-                delta: 1.0,
+                extra: None,
             },
         )
     }
@@ -5083,16 +5232,17 @@ impl BackendModule for MetalBackend {
         const OP: &str = "mse_loss_backward";
         mse_loss_backward_dims(pred, target)?;
         let (p, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
+        let scale = (2.0f64 / pred.num_elements()? as f64) as f32;
         self.one(
             OP,
             pred.shape(),
             0,
-            Cmd::RegLossBwd {
+            Cmd::GenPointwise {
                 op: OP,
-                pred: p,
-                target: t,
-                kind: 0,
-                delta: 1.0,
+                kernel: "ojas_gen_mse_loss_bwd",
+                inputs: vec![p, t],
+                n_outputs: 1,
+                scalars: vec![scale.to_bits()],
             },
         )
     }
@@ -5100,19 +5250,19 @@ impl BackendModule for MetalBackend {
     fn l1_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
         self.refuse_non_exact("l1_loss_forward")?;
         const OP: &str = "l1_loss_forward";
-        let n = l1_loss_forward_dims(pred, target)?;
+        l1_loss_forward_dims(pred, target)?;
         let (p, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
-        let scratch = n.div_ceil(4096);
+        let chunks = pred.num_elements()?.div_ceil(4096);
         self.one(
             OP,
             &[1],
-            scratch,
-            Cmd::RegLoss {
+            chunks,
+            Cmd::GenLossReduce {
                 op: OP,
+                partial_kernel: "ojas_gen_l1_loss_fwd_partial",
                 pred: p,
                 target: t,
-                kind: 1,
-                delta: 1.0,
+                extra: None,
             },
         )
     }
@@ -5122,16 +5272,17 @@ impl BackendModule for MetalBackend {
         const OP: &str = "l1_loss_backward";
         l1_loss_backward_dims(pred, target)?;
         let (p, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
+        let inv_n = (1.0f64 / pred.num_elements()? as f64) as f32;
         self.one(
             OP,
             pred.shape(),
             0,
-            Cmd::RegLossBwd {
+            Cmd::GenPointwise {
                 op: OP,
-                pred: p,
-                target: t,
-                kind: 1,
-                delta: 1.0,
+                kernel: "ojas_gen_l1_loss_bwd",
+                inputs: vec![p, t],
+                n_outputs: 1,
+                scalars: vec![inv_n.to_bits()],
             },
         )
     }
@@ -5144,19 +5295,19 @@ impl BackendModule for MetalBackend {
     ) -> Result<Tensor, OjasError> {
         self.refuse_non_exact("huber_loss_forward")?;
         const OP: &str = "huber_loss_forward";
-        let n = huber_loss_forward_dims(pred, target, delta)?;
+        huber_loss_forward_dims(pred, target, delta)?;
         let (p, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
-        let scratch = n.div_ceil(4096);
+        let chunks = pred.num_elements()?.div_ceil(4096);
         self.one(
             OP,
             &[1],
-            scratch,
-            Cmd::RegLoss {
+            chunks,
+            Cmd::GenLossReduce {
                 op: OP,
+                partial_kernel: "ojas_gen_huber_loss_fwd_partial",
                 pred: p,
                 target: t,
-                kind: 2,
-                delta,
+                extra: Some(delta),
             },
         )
     }
@@ -5171,16 +5322,17 @@ impl BackendModule for MetalBackend {
         const OP: &str = "huber_loss_backward";
         huber_loss_backward_dims(pred, target, delta)?;
         let (p, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
+        let inv_n = (1.0f64 / pred.num_elements()? as f64) as f32;
         self.one(
             OP,
             pred.shape(),
             0,
-            Cmd::RegLossBwd {
+            Cmd::GenPointwise {
                 op: OP,
-                pred: p,
-                target: t,
-                kind: 2,
-                delta,
+                kernel: "ojas_gen_huber_loss_bwd",
+                inputs: vec![p, t],
+                n_outputs: 1,
+                scalars: vec![delta.to_bits(), inv_n.to_bits()],
             },
         )
     }

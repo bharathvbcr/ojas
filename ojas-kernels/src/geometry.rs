@@ -231,26 +231,6 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         "bcast_binary",
         GridKind::Folded("lane i >= word 0 (elements)"),
     ),
-    ("sub_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
-    ("sub_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
-    ("div_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
-    ("div_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
-    ("pow_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
-    ("pow_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
-    ("sqrt_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
-    ("sqrt_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
-    ("exp_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
-    ("exp_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
-    ("log_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
-    ("log_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
-    (
-        "dropout_fwd",
-        GridKind::Folded("lane i >= word 0 (elements)"),
-    ),
-    (
-        "dropout_bwd",
-        GridKind::Folded("lane i >= word 0 (elements)"),
-    ),
     // hybrid.wgsl: one lane per element, or one workgroup per row.
     (
         "conv1d_fwd",
@@ -397,14 +377,6 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     (
         "lce_grad",
         GridKind::Folded("lane i >= word 0 (tile elements)"),
-    ),
-    (
-        "reg_loss_partial",
-        GridKind::Folded("workgroup group >= chunks_of(n, REG_CHUNK)"),
-    ),
-    (
-        "reg_loss_bwd",
-        GridKind::Folded("lane i >= word 0 (elements)"),
     ),
     // layout.wgsl.
     ("permute", GridKind::Folded("lane i >= word 0 (elements)")),
@@ -844,6 +816,91 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     ),
     // fault.wgsl.
     ("fault_hold", GridKind::Single("one workgroup, (1, 1, 1)")),
+    // generated_math.wgsl (emitted by ojas-kernelgen).
+    (
+        "gen_sub_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_sub_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_div_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_div_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_pow_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_pow_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_sqrt_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_sqrt_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_exp_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_exp_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_log_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_log_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_dropout_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_dropout_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_mse_loss_fwd_partial",
+        GridKind::Folded("workgroup group >= chunks_of(word 0, GEN_CHUNK)"),
+    ),
+    (
+        "gen_mse_loss_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_l1_loss_fwd_partial",
+        GridKind::Folded("workgroup group >= chunks_of(word 0, GEN_CHUNK)"),
+    ),
+    (
+        "gen_l1_loss_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_huber_loss_fwd_partial",
+        GridKind::Folded("workgroup group >= chunks_of(word 0, GEN_CHUNK)"),
+    ),
+    (
+        "gen_huber_loss_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_reduce_mean_finish",
+        GridKind::Single("one workgroup, (1, 1, 1)"),
+    ),
 ];
 
 /// Edge of the square output tile one GEMM workgroup owns.
@@ -1268,6 +1325,7 @@ mod tests {
             WgslModule::Gdn,
             WgslModule::GeneralAttention,
             WgslModule::Spatial,
+            WgslModule::GeneratedMath,
         ]
         .into_iter()
         .map(|m| (format!("{m:?}"), wgsl_module(m).unwrap()))

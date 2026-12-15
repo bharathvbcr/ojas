@@ -342,6 +342,30 @@ const KERNELS: &[&str] = &[
     "ojas_gn_sum",
     "ojas_gn_sq",
     "ojas_gn_apply",
+    "ojas_gn_bwd_stats",
+    "ojas_gn_bwd_dx",
+    "ojas_gn_bwd_param",
+    "ojas_gen_sub_fwd",
+    "ojas_gen_sub_bwd",
+    "ojas_gen_div_fwd",
+    "ojas_gen_div_bwd",
+    "ojas_gen_pow_fwd",
+    "ojas_gen_pow_bwd",
+    "ojas_gen_sqrt_fwd",
+    "ojas_gen_sqrt_bwd",
+    "ojas_gen_exp_fwd",
+    "ojas_gen_exp_bwd",
+    "ojas_gen_log_fwd",
+    "ojas_gen_log_bwd",
+    "ojas_gen_dropout_fwd",
+    "ojas_gen_dropout_bwd",
+    "ojas_gen_mse_loss_fwd_partial",
+    "ojas_gen_mse_loss_bwd",
+    "ojas_gen_l1_loss_fwd_partial",
+    "ojas_gen_l1_loss_bwd",
+    "ojas_gen_huber_loss_fwd_partial",
+    "ojas_gen_huber_loss_bwd",
+    "ojas_gen_reduce_mean_finish",
     "ojas_dwconv",
     "ojas_pad_q",
     "ojas_convt_nchw",
@@ -2214,6 +2238,20 @@ impl Worker {
                 batch,
                 eps,
             } => self.group_norm_bwd([x, w, b, gy], geom, batch, eps),
+            Cmd::GenPointwise {
+                op,
+                kernel,
+                inputs,
+                n_outputs,
+                scalars,
+            } => self.gen_pointwise(op, kernel, &inputs, n_outputs, &scalars),
+            Cmd::GenLossReduce {
+                op,
+                partial_kernel,
+                pred,
+                target,
+                extra,
+            } => self.gen_loss_reduce(op, partial_kernel, pred, target, extra),
             Cmd::SdpaBwd { args, geom } => self.sdpa_bwd(args, geom),
             Cmd::AttnBwd {
                 op,
@@ -2357,36 +2395,6 @@ impl Worker {
             Cmd::MulBwd { a, b, gy } => self.mul(a, b, Some(gy)),
             Cmd::Add { x, y } => self.add(x, y),
             Cmd::AddBwd { x, y, gy } => self.add_bwd(x, y, gy),
-            Cmd::Sub { a, b } => self.sub(a, b),
-            Cmd::SubBwd { a, b, gy } => self.sub_bwd(a, b, gy),
-            Cmd::Div { a, b } => self.div(a, b),
-            Cmd::DivBwd { a, b, gy } => self.div_bwd(a, b, gy),
-            Cmd::Pow { x, exponent } => self.pow(x, exponent),
-            Cmd::PowBwd { x, gy, exponent } => self.pow_bwd(x, gy, exponent),
-            Cmd::Sqrt { x } => self.unary_simple("sqrt_forward", "ojas_sqrt_fwd", x),
-            Cmd::SqrtBwd { y, gy } => self.binary_simple("sqrt_backward", "ojas_sqrt_bwd", y, gy),
-            Cmd::Exp { x } => self.unary_simple("exp_forward", "ojas_exp_fwd", x),
-            Cmd::ExpBwd { y, gy } => self.binary_simple("exp_backward", "ojas_exp_bwd", y, gy),
-            Cmd::Log { x } => self.unary_simple("log_forward", "ojas_log_fwd", x),
-            Cmd::LogBwd { x, gy } => self.binary_simple("log_backward", "ojas_log_bwd", x, gy),
-            Cmd::Dropout { x, base, p, scale } => self.dropout(x, base, p, scale),
-            Cmd::DropoutBwd { mask, gy } => {
-                self.binary_simple("dropout_backward", "ojas_dropout_bwd", mask, gy)
-            }
-            Cmd::RegLoss {
-                op,
-                pred,
-                target,
-                kind,
-                delta,
-            } => self.reg_loss(op, pred, target, kind, delta),
-            Cmd::RegLossBwd {
-                op,
-                pred,
-                target,
-                kind,
-                delta,
-            } => self.reg_loss_bwd(op, pred, target, kind, delta),
             Cmd::Ce {
                 logits,
                 targets,
@@ -4562,6 +4570,97 @@ impl Worker {
         Ok(self.keep(vec![dx, dw, db]))
     }
 
+    /// Dispatch a generated elementwise kernel from `kernels/generated_math.metal`.
+    fn gen_pointwise(
+        &mut self,
+        op: &'static str,
+        kernel: &'static str,
+        inputs: &[Arg],
+        n_outputs: usize,
+        scalars: &[u32],
+    ) -> Res<Reply> {
+        if inputs.is_empty() || n_outputs == 0 {
+            return Err(metal_err(format!("{op}: empty inputs or outputs")));
+        }
+        let mut views = Vec::with_capacity(inputs.len());
+        for &a in inputs {
+            views.push(self.view(a)?);
+        }
+        let n = views[0].n;
+        if views.iter().any(|v| v.n != n) {
+            return Err(metal_err(format!("{op}: mismatched element counts")));
+        }
+        let n_u32 = u32::try_from(n).map_err(|_| metal_err(format!("{op}: extent exceeds u32")))?;
+        let mut outs = Vec::with_capacity(n_outputs);
+        for _ in 0..n_outputs {
+            outs.push(self.fresh(n)?);
+        }
+        let st = self.status(op)?;
+        self.k1(kernel, n, |bd| {
+            let mut idx = 0usize;
+            for v in &views {
+                bind(bd, v, idx);
+                idx += 1;
+            }
+            for o in &outs {
+                bind(bd, o, idx);
+                idx += 1;
+            }
+            bind_st(bd, &st, idx);
+            idx += 1;
+            set_u32(bd, n_u32, idx);
+            idx += 1;
+            for &word in scalars {
+                set_u32(bd, word, idx);
+                idx += 1;
+            }
+        })?;
+        Ok(self.keep(outs))
+    }
+
+    /// Dispatch a generated two-stage deterministic scalar reduction from
+    /// `kernels/generated_math.metal`.
+    fn gen_loss_reduce(
+        &mut self,
+        op: &'static str,
+        partial_kernel: &'static str,
+        pred: Arg,
+        target: Arg,
+        extra: Option<f32>,
+    ) -> Res<Reply> {
+        const GEN_CHUNK: usize = 4096;
+        const GEN_THREADS: usize = 256;
+        let (pv, tv) = (self.view(pred)?, self.view(target)?);
+        if pv.n != tv.n || pv.n == 0 {
+            return Err(metal_err(format!("{op}: invalid tensor length")));
+        }
+        let n = pv.n;
+        let n_u32 = u32::try_from(n).map_err(|_| metal_err(format!("{op}: extent exceeds u32")))?;
+        let chunks = n.div_ceil(GEN_CHUNK);
+        let chunks_u32 =
+            u32::try_from(chunks).map_err(|_| metal_err(format!("{op}: chunks exceed u32")))?;
+        let part = self.fresh(chunks)?;
+        let out = self.fresh(1)?;
+        let st = self.status(op)?;
+        self.ktg(partial_kernel, chunks, 1, GEN_THREADS, |bd| {
+            bind(bd, &pv, 0);
+            bind(bd, &tv, 1);
+            bind(bd, &part, 2);
+            bind_st(bd, &st, 3);
+            set_u32(bd, n_u32, 4);
+            if let Some(d) = extra {
+                set_f32(bd, d, 5);
+            }
+        })?;
+        self.ktg("ojas_gen_reduce_mean_finish", 1, 1, GEN_THREADS, |bd| {
+            bind(bd, &part, 0);
+            bind(bd, &out, 1);
+            bind_st(bd, &st, 2);
+            set_u32(bd, chunks_u32, 3);
+            set_f32(bd, n as f32, 4);
+        })?;
+        Ok(self.keep(vec![out]))
+    }
     /// `concat`: one `ojas_concat_part` per input, each writing its rows
     /// into the output at its offset along the axis. Each input is scanned
     /// by its kernel.
@@ -6285,203 +6384,6 @@ impl Worker {
             bind_st(b, &st, 6);
         })?;
         Ok(self.keep(vec![gx, gyy]))
-    }
-
-    fn sub(&mut self, a: Arg, b_arg: Arg) -> Res<Reply> {
-        self.binary_simple("sub_forward", "ojas_sub_fwd", a, b_arg)
-    }
-
-    fn sub_bwd(&mut self, a: Arg, b_arg: Arg, gy: Arg) -> Res<Reply> {
-        const OP: &str = "sub_backward";
-        let (av, bv, gv) = (self.view(a)?, self.view(b_arg)?, self.view(gy)?);
-        let n = u32_of(gv.n)?;
-        let ga = self.fresh(gv.n)?;
-        let gb = self.fresh(gv.n)?;
-        let st = self.status(OP)?;
-        self.k1("ojas_sub_bwd", gv.n, |b| {
-            bind(b, &av, 0);
-            bind(b, &bv, 1);
-            bind(b, &gv, 2);
-            bind(b, &ga, 3);
-            bind(b, &gb, 4);
-            set_u32(b, n, 5);
-            bind_st(b, &st, 6);
-        })?;
-        Ok(self.keep(vec![ga, gb]))
-    }
-
-    fn div(&mut self, a: Arg, b_arg: Arg) -> Res<Reply> {
-        self.binary_simple("div_forward", "ojas_div_fwd", a, b_arg)
-    }
-
-    fn div_bwd(&mut self, a: Arg, b_arg: Arg, gy: Arg) -> Res<Reply> {
-        const OP: &str = "div_backward";
-        let (av, bv, gv) = (self.view(a)?, self.view(b_arg)?, self.view(gy)?);
-        let n = u32_of(gv.n)?;
-        let ga = self.fresh(gv.n)?;
-        let gb = self.fresh(gv.n)?;
-        let st = self.status(OP)?;
-        self.k1("ojas_div_bwd", gv.n, |b| {
-            bind(b, &av, 0);
-            bind(b, &bv, 1);
-            bind(b, &gv, 2);
-            bind(b, &ga, 3);
-            bind(b, &gb, 4);
-            set_u32(b, n, 5);
-            bind_st(b, &st, 6);
-        })?;
-        Ok(self.keep(vec![ga, gb]))
-    }
-
-    fn pow(&mut self, x: Arg, exponent: f32) -> Res<Reply> {
-        const OP: &str = "pow_forward";
-        let xv = self.view(x)?;
-        let n = u32_of(xv.n)?;
-        let out = self.fresh(xv.n)?;
-        let st = self.status(OP)?;
-        self.k1("ojas_pow_fwd", xv.n, |b| {
-            bind(b, &xv, 0);
-            bind(b, &out, 1);
-            set_u32(b, n, 2);
-            set_f32(b, exponent, 3);
-            bind_st(b, &st, 4);
-        })?;
-        Ok(self.keep(vec![out]))
-    }
-
-    fn pow_bwd(&mut self, x: Arg, gy: Arg, exponent: f32) -> Res<Reply> {
-        const OP: &str = "pow_backward";
-        let (xv, gv) = (self.view(x)?, self.view(gy)?);
-        let n = u32_of(xv.n)?;
-        let out = self.fresh(xv.n)?;
-        let st = self.status(OP)?;
-        self.k1("ojas_pow_bwd", xv.n, |b| {
-            bind(b, &xv, 0);
-            bind(b, &gv, 1);
-            bind(b, &out, 2);
-            set_u32(b, n, 3);
-            set_f32(b, exponent, 4);
-            bind_st(b, &st, 5);
-        })?;
-        Ok(self.keep(vec![out]))
-    }
-
-    fn unary_simple(&mut self, op: &'static str, kernel: &'static str, x: Arg) -> Res<Reply> {
-        let xv = self.view(x)?;
-        let n = u32_of(xv.n)?;
-        let out = self.fresh(xv.n)?;
-        let st = self.status(op)?;
-        self.k1(kernel, xv.n, |b| {
-            bind(b, &xv, 0);
-            bind(b, &out, 1);
-            set_u32(b, n, 2);
-            bind_st(b, &st, 3);
-        })?;
-        Ok(self.keep(vec![out]))
-    }
-
-    fn binary_simple(
-        &mut self,
-        op: &'static str,
-        kernel: &'static str,
-        a: Arg,
-        b_arg: Arg,
-    ) -> Res<Reply> {
-        let (av, bv) = (self.view(a)?, self.view(b_arg)?);
-        let n = u32_of(av.n)?;
-        let out = self.fresh(av.n)?;
-        let st = self.status(op)?;
-        self.k1(kernel, av.n, |b| {
-            bind(b, &av, 0);
-            bind(b, &bv, 1);
-            bind(b, &out, 2);
-            set_u32(b, n, 3);
-            bind_st(b, &st, 4);
-        })?;
-        Ok(self.keep(vec![out]))
-    }
-
-    fn dropout(&mut self, x: Arg, base: u64, p: f32, scale: f32) -> Res<Reply> {
-        const OP: &str = "dropout_forward";
-        let xv = self.view(x)?;
-        let n = u32_of(xv.n)?;
-        let out = self.fresh(xv.n)?;
-        let mask = self.fresh(xv.n)?;
-        let st = self.status(OP)?;
-        self.k1("ojas_dropout_fwd", xv.n, |b| {
-            bind(b, &xv, 0);
-            bind(b, &out, 1);
-            bind(b, &mask, 2);
-            set_u32(b, n, 3);
-            set_u32(b, base as u32, 4);
-            set_u32(b, (base >> 32) as u32, 5);
-            set_f32(b, p, 6);
-            set_f32(b, scale, 7);
-            bind_st(b, &st, 8);
-        })?;
-        Ok(self.keep(vec![out, mask]))
-    }
-
-    fn reg_loss(
-        &mut self,
-        op: &'static str,
-        pred: Arg,
-        target: Arg,
-        kind: u32,
-        delta: f32,
-    ) -> Res<Reply> {
-        const REG_CHUNK: usize = 4096;
-        const REG_THREADS: usize = 256;
-        let (pv, tv) = (self.view(pred)?, self.view(target)?);
-        let n = u32_of(pv.n)?;
-        let chunks = pv.n.div_ceil(REG_CHUNK);
-        let chunks_u32 = u32_of(chunks)?;
-        let part = self.fresh(chunks)?;
-        let out = self.fresh(1)?;
-        let st = self.status(op)?;
-        self.ktg("ojas_reg_loss_partial", chunks, 1, REG_THREADS, |b| {
-            bind(b, &pv, 0);
-            bind(b, &tv, 1);
-            bind(b, &part, 2);
-            set_u32(b, n, 3);
-            set_u32(b, kind, 4);
-            set_f32(b, delta, 5);
-            bind_st(b, &st, 6);
-        })?;
-        self.ktg("ojas_reg_loss_finish", 1, 1, REG_THREADS, |b| {
-            bind(b, &part, 0);
-            bind(b, &out, 1);
-            set_u32(b, chunks_u32, 2);
-            set_u32(b, n, 3);
-            bind_st(b, &st, 4);
-        })?;
-        Ok(self.keep(vec![out]))
-    }
-
-    fn reg_loss_bwd(
-        &mut self,
-        op: &'static str,
-        pred: Arg,
-        target: Arg,
-        kind: u32,
-        delta: f32,
-    ) -> Res<Reply> {
-        let (pv, tv) = (self.view(pred)?, self.view(target)?);
-        let n = u32_of(pv.n)?;
-        let inv_n = (1.0f64 / pv.n as f64) as f32;
-        let out = self.fresh(pv.n)?;
-        let st = self.status(op)?;
-        self.k1("ojas_reg_loss_bwd", pv.n, |b| {
-            bind(b, &pv, 0);
-            bind(b, &tv, 1);
-            bind(b, &out, 2);
-            set_u32(b, n, 3);
-            set_u32(b, kind, 4);
-            set_f32(b, delta, 5);
-            set_f32(b, inv_n, 6);
-            bind_st(b, &st, 7);
-        })?;
-        Ok(self.keep(vec![out]))
     }
 
     #[allow(clippy::too_many_arguments)]

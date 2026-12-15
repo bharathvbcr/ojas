@@ -111,8 +111,7 @@ use ojas_core::{
     rms_norm_forward_dims, rms_qk_norm_backward_dims, rms_qk_norm_forward_dims,
     rope_half_split_backward_dims, rope_half_split_forward_dims, rope_partial_backward_dims,
     rope_partial_forward_dims, scale_grad_dims, sdpa_scale, sigmoid_backward_dims,
-    sigmoid_forward_dims, silu_backward_dims, silu_forward_dims, sqrt_backward_dims,
-    sqrt_forward_dims, sub_backward_dims, sub_forward_dims, topk_rows_dims,
+    sigmoid_forward_dims, silu_backward_dims, silu_forward_dims, topk_rows_dims,
     value_residual_blend_backward_dims, value_residual_blend_forward_dims, AdamWConfig,
     AdamWScalars, AffineGrad, AttentionGrad, AttentionOpts, BackendCapabilities, BackendCore,
     BackendFloat, BackendId, BackendInt, BackendModule, BatchNormOut, Budget, CeChunk, CeGrads,
@@ -541,20 +540,6 @@ const MUL_FWD: Kernel = k(Pointwise, "mul_fwd", &[R(2), R(3), W(6)]);
 const MUL_BWD: Kernel = k(Pointwise, "mul_bwd", &[R(2), R(3), R(4), W(6), W(7)]);
 const ADD_FWD: Kernel = k(Pointwise, "add_fwd", &[R(2), R(3), W(6)]);
 const ADD_BWD: Kernel = k(Pointwise, "add_bwd", &[R(2), R(3), R(4), W(6), W(7)]);
-const SUB_FWD: Kernel = k(Pointwise, "sub_fwd", &[R(2), R(3), W(6)]);
-const SUB_BWD: Kernel = k(Pointwise, "sub_bwd", &[R(2), R(3), R(4), W(6), W(7)]);
-const DIV_FWD: Kernel = k(Pointwise, "div_fwd", &[R(2), R(3), W(6)]);
-const DIV_BWD: Kernel = k(Pointwise, "div_bwd", &[R(2), R(3), R(4), W(6), W(7)]);
-const POW_FWD: Kernel = k(Pointwise, "pow_fwd", &[R(2), W(6)]);
-const POW_BWD: Kernel = k(Pointwise, "pow_bwd", &[R(2), R(3), W(6)]);
-const SQRT_FWD: Kernel = k(Pointwise, "sqrt_fwd", &[R(2), W(6)]);
-const SQRT_BWD: Kernel = k(Pointwise, "sqrt_bwd", &[R(2), R(3), W(6)]);
-const EXP_FWD: Kernel = k(Pointwise, "exp_fwd", &[R(2), W(6)]);
-const EXP_BWD: Kernel = k(Pointwise, "exp_bwd", &[R(2), R(3), W(6)]);
-const LOG_FWD: Kernel = k(Pointwise, "log_fwd", &[R(2), W(6)]);
-const LOG_BWD: Kernel = k(Pointwise, "log_bwd", &[R(2), R(3), W(6)]);
-const DROPOUT_FWD: Kernel = k(Pointwise, "dropout_fwd", &[R(2), W(6), W(7)]);
-const DROPOUT_BWD: Kernel = k(Pointwise, "dropout_bwd", &[R(2), R(3), W(6)]);
 const ADD_INPLACE: Kernel = k(Pointwise, "add_inplace", &[R(2), W(6)]);
 const SCALE_K: Kernel = k(Pointwise, "scale", &[R(2), W(6)]);
 const CHECK_FINITE: Kernel = k(Pointwise, "check_finite", &[R(2)]);
@@ -580,8 +565,6 @@ const CE_BWD: Kernel = k(Loss, "ce_bwd", &[R(2), R(3), W(6)]);
 const LCE_STATS: Kernel = k(Loss, "lce_stats", &[R(2), R(3), W(6)]);
 const LCE_FINISH: Kernel = k(Loss, "lce_finish", &[R(2), R(3), W(6)]);
 const LCE_GRAD: Kernel = k(Loss, "lce_grad", &[R(2), R(3), W(6)]);
-const REG_LOSS_PARTIAL: Kernel = k(Loss, "reg_loss_partial", &[R(2), R(7), W(6)]);
-const REG_LOSS_BWD: Kernel = k(Loss, "reg_loss_bwd", &[R(2), R(7), W(6)]);
 /// `norm_partial`'s bindings: the partials, the slot table, the status
 /// words, then [`CLIP_MAX_SLOTS`] gradients from [`CLIP_NORM_BASE`]; a
 /// device binding `k` gradients takes the first `3 + k`.
@@ -2791,10 +2774,8 @@ fn optimizer_scratch(kind: OptimizerKind, rows: usize, cols: usize) -> Result<u6
 }
 
 /// Trait `op` methods supported by [`WgpuBackend`]: every op except `rms_qkv_norm_forward`,
-/// `dequant_affine_bf16` and the elementwise math and regression loss ops (`sub`, `div`, `pow`,
-/// `sqrt`, `exp`, `log`, `dropout`, `mse_loss`, `l1_loss`, `huber_loss`, forward and backward),
-/// which keep the refusing trait default, and `linear_q_forward` / `linear_q_backward_input`,
-/// whose trait defaults reach the refused `dequant_affine_bf16`. Includes the working trait defaults
+/// `dequant_affine_bf16`, `linear_q_forward`, `linear_q_backward_input`, and the ops not yet
+/// ported to wgpu (which keep the refusing trait default). Includes the working trait defaults
 /// (`lend_host`, `scan_f32_grads`, `upload_from`, `causal_sdpa_backward_recompute`,
 /// `linear_accumulate`, `adamw_step_scaled`, `autocast_region`).
 pub const WGPU_SUPPORTED_OPS: &[&str] = &[
@@ -3630,12 +3611,7 @@ impl BackendFloat for WgpuBackend {
     }
 
     fn sub_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
-        let op = SUB_F;
-        sub_forward_dims(a, b)?;
-        let av = self.placed(op, a)?;
-        let bv = self.placed(op, b)?;
-        let mut out = self.pointwise(op, &SUB_FWD, &[&av, &bv], 1, &[])?;
-        out.pop().ok_or_else(|| shape(op, "no output"))
+        self.sub_forward_impl(a, b)
     }
 
     fn sub_backward(
@@ -3644,24 +3620,11 @@ impl BackendFloat for WgpuBackend {
         b: &Tensor,
         grad_output: &Tensor,
     ) -> Result<(Tensor, Tensor), OjasError> {
-        let op = SUB_B;
-        sub_backward_dims(a, b, grad_output)?;
-        let av = self.placed(op, a)?;
-        let bv = self.placed(op, b)?;
-        let gy = self.placed(op, grad_output)?;
-        let mut out = self.pointwise(op, &SUB_BWD, &[&av, &bv, &gy], 2, &[])?;
-        let gb = out.pop().ok_or_else(|| shape(op, "no output"))?;
-        let ga = out.pop().ok_or_else(|| shape(op, "no output"))?;
-        Ok((ga, gb))
+        self.sub_backward_impl(a, b, grad_output)
     }
 
     fn div_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
-        let op = DIV_F;
-        div_forward_dims(a, b)?;
-        let av = self.placed(op, a)?;
-        let bv = self.placed(op, b)?;
-        let mut out = self.pointwise(op, &DIV_FWD, &[&av, &bv], 1, &[])?;
-        out.pop().ok_or_else(|| shape(op, "no output"))
+        self.div_forward_impl(a, b)
     }
 
     fn div_backward(
@@ -3670,23 +3633,11 @@ impl BackendFloat for WgpuBackend {
         b: &Tensor,
         grad_output: &Tensor,
     ) -> Result<(Tensor, Tensor), OjasError> {
-        let op = DIV_B;
-        div_backward_dims(a, b, grad_output)?;
-        let av = self.placed(op, a)?;
-        let bv = self.placed(op, b)?;
-        let gy = self.placed(op, grad_output)?;
-        let mut out = self.pointwise(op, &DIV_BWD, &[&av, &bv, &gy], 2, &[])?;
-        let gb = out.pop().ok_or_else(|| shape(op, "no output"))?;
-        let ga = out.pop().ok_or_else(|| shape(op, "no output"))?;
-        Ok((ga, gb))
+        self.div_backward_impl(a, b, grad_output)
     }
 
     fn pow_forward(&self, input: &Tensor, exponent: f32) -> Result<Tensor, OjasError> {
-        let op = POW_F;
-        pow_forward_dims(input, exponent)?;
-        let xv = self.placed(op, input)?;
-        let mut out = self.pointwise(op, &POW_FWD, &[&xv], 1, &[exponent.to_bits()])?;
-        out.pop().ok_or_else(|| shape(op, "no output"))
+        self.pow_forward_impl(input, exponent)
     }
 
     fn pow_backward(
@@ -3695,63 +3646,31 @@ impl BackendFloat for WgpuBackend {
         grad_output: &Tensor,
         exponent: f32,
     ) -> Result<Tensor, OjasError> {
-        let op = POW_B;
-        pow_backward_dims(input, grad_output, exponent)?;
-        let xv = self.placed(op, input)?;
-        let gy = self.placed(op, grad_output)?;
-        let mut out = self.pointwise(op, &POW_BWD, &[&xv, &gy], 1, &[exponent.to_bits()])?;
-        out.pop().ok_or_else(|| shape(op, "no output"))
+        self.pow_backward_impl(input, grad_output, exponent)
     }
 
     fn sqrt_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
-        let op = SQRT_F;
-        sqrt_forward_dims(input)?;
-        let xv = self.placed(op, input)?;
-        let mut out = self.pointwise(op, &SQRT_FWD, &[&xv], 1, &[])?;
-        out.pop().ok_or_else(|| shape(op, "no output"))
+        self.sqrt_forward_impl(input)
     }
 
     fn sqrt_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
-        let op = SQRT_B;
-        sqrt_backward_dims(output, grad_output)?;
-        let yv = self.placed(op, output)?;
-        let gy = self.placed(op, grad_output)?;
-        let mut out = self.pointwise(op, &SQRT_BWD, &[&yv, &gy], 1, &[])?;
-        out.pop().ok_or_else(|| shape(op, "no output"))
+        self.sqrt_backward_impl(output, grad_output)
     }
 
     fn exp_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
-        let op = EXP_F;
-        exp_forward_dims(input)?;
-        let xv = self.placed(op, input)?;
-        let mut out = self.pointwise(op, &EXP_FWD, &[&xv], 1, &[])?;
-        out.pop().ok_or_else(|| shape(op, "no output"))
+        self.exp_forward_impl(input)
     }
 
     fn exp_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
-        let op = EXP_B;
-        exp_backward_dims(output, grad_output)?;
-        let yv = self.placed(op, output)?;
-        let gy = self.placed(op, grad_output)?;
-        let mut out = self.pointwise(op, &EXP_BWD, &[&yv, &gy], 1, &[])?;
-        out.pop().ok_or_else(|| shape(op, "no output"))
+        self.exp_backward_impl(output, grad_output)
     }
 
     fn log_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
-        let op = LOG_F;
-        log_forward_dims(input)?;
-        let xv = self.placed(op, input)?;
-        let mut out = self.pointwise(op, &LOG_FWD, &[&xv], 1, &[])?;
-        out.pop().ok_or_else(|| shape(op, "no output"))
+        self.log_forward_impl(input)
     }
 
     fn log_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
-        let op = LOG_B;
-        log_backward_dims(input, grad_output)?;
-        let xv = self.placed(op, input)?;
-        let gy = self.placed(op, grad_output)?;
-        let mut out = self.pointwise(op, &LOG_BWD, &[&xv, &gy], 1, &[])?;
-        out.pop().ok_or_else(|| shape(op, "no output"))
+        self.log_backward_impl(input, grad_output)
     }
 
     fn dropout_forward(
@@ -3761,38 +3680,11 @@ impl BackendFloat for WgpuBackend {
         seed: u64,
         stream: u64,
     ) -> Result<(Tensor, Tensor), OjasError> {
-        let op = DROPOUT_F;
-        dropout_forward_dims(input, p)?;
-        let scale = if p == 0.0 {
-            1.0f64
-        } else {
-            1.0f64 / (1.0f64 - f64::from(p))
-        };
-        let scale_f32 = scale as f32;
-        if !scale_f32.is_finite() {
-            return Err(OjasError::NonFinite { op: op.name() });
-        }
-        let xv = self.placed(op, input)?;
-        let base = mix_seed_stream(seed, stream);
-        let extra = [
-            base as u32,
-            (base >> 32) as u32,
-            p.to_bits(),
-            scale_f32.to_bits(),
-        ];
-        let mut out = self.pointwise(op, &DROPOUT_FWD, &[&xv], 2, &extra)?;
-        let mask = out.pop().ok_or_else(|| shape(op, "no mask"))?;
-        let y = out.pop().ok_or_else(|| shape(op, "no output"))?;
-        Ok((y, mask))
+        self.dropout_forward_impl(input, p, seed, stream)
     }
 
     fn dropout_backward(&self, mask: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
-        let op = DROPOUT_B;
-        dropout_backward_dims(mask, grad_output)?;
-        let mv = self.placed(op, mask)?;
-        let gy = self.placed(op, grad_output)?;
-        let mut out = self.pointwise(op, &DROPOUT_BWD, &[&mv, &gy], 1, &[])?;
-        out.pop().ok_or_else(|| shape(op, "no output"))
+        self.dropout_backward_impl(mask, grad_output)
     }
 }
 
@@ -5535,27 +5427,19 @@ impl BackendModule for WgpuBackend {
     }
 
     fn mse_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
-        let op = MSE_F;
-        let n = mse_loss_forward_dims(pred, target)?;
-        self.reg_loss_forward(op, pred, target, n, 0, 1.0)
+        self.mse_loss_forward_impl(pred, target)
     }
 
     fn mse_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
-        let op = MSE_B;
-        let n = mse_loss_backward_dims(pred, target)?;
-        self.reg_loss_backward(op, pred, target, n, 0, 1.0)
+        self.mse_loss_backward_impl(pred, target)
     }
 
     fn l1_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
-        let op = L1_F;
-        let n = l1_loss_forward_dims(pred, target)?;
-        self.reg_loss_forward(op, pred, target, n, 1, 1.0)
+        self.l1_loss_forward_impl(pred, target)
     }
 
     fn l1_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
-        let op = L1_B;
-        let n = l1_loss_backward_dims(pred, target)?;
-        self.reg_loss_backward(op, pred, target, n, 1, 1.0)
+        self.l1_loss_backward_impl(pred, target)
     }
 
     fn huber_loss_forward(
@@ -5564,9 +5448,7 @@ impl BackendModule for WgpuBackend {
         target: &Tensor,
         delta: f32,
     ) -> Result<Tensor, OjasError> {
-        let op = HUBER_F;
-        let n = huber_loss_forward_dims(pred, target, delta)?;
-        self.reg_loss_forward(op, pred, target, n, 2, delta)
+        self.huber_loss_forward_impl(pred, target, delta)
     }
 
     fn huber_loss_backward(
@@ -5575,72 +5457,7 @@ impl BackendModule for WgpuBackend {
         target: &Tensor,
         delta: f32,
     ) -> Result<Tensor, OjasError> {
-        let op = HUBER_B;
-        let n = huber_loss_backward_dims(pred, target, delta)?;
-        self.reg_loss_backward(op, pred, target, n, 2, delta)
-    }
-}
-
-impl WgpuBackend {
-    fn reg_loss_forward(
-        &self,
-        op: Op,
-        pred: &Tensor,
-        target: &Tensor,
-        n: usize,
-        kind: u32,
-        delta: f32,
-    ) -> Result<Tensor, OjasError> {
-        let pv = self.placed(op, pred)?;
-        let tv = self.placed(op, target)?;
-        let groups = n.div_ceil(CHUNK);
-        let grid = self.groups(groups)?;
-        let (y, yb) = self.out(op, &[1])?;
-        let mut job = self.job(op);
-        let pb = bind(op, &mut job, &pv)?;
-        let tb = bind(op, &mut job, &tv)?;
-        let partial = job.scratch((groups as u64) * 4)?;
-        job.dispatch(
-            &REG_LOSS_PARTIAL,
-            &[u(op, n)?, kind, delta.to_bits()],
-            &[&pb, &tb, &partial],
-            grid,
-        )?;
-        job.dispatch(
-            &SUM_FINISH,
-            &[u(op, groups)?, 0, (n as f32).to_bits()],
-            &[&partial, &partial, &yb],
-            (1, 1, 1),
-        )?;
-        job.commit()?;
-        Ok(y)
-    }
-
-    fn reg_loss_backward(
-        &self,
-        op: Op,
-        pred: &Tensor,
-        target: &Tensor,
-        n: usize,
-        kind: u32,
-        delta: f32,
-    ) -> Result<Tensor, OjasError> {
-        let pv = self.placed(op, pred)?;
-        let tv = self.placed(op, target)?;
-        let grid = self.lanes(n)?;
-        let (y, yb) = self.out(op, pv.shape())?;
-        let mut job = self.job(op);
-        let pb = bind(op, &mut job, &pv)?;
-        let tb = bind(op, &mut job, &tv)?;
-        let inv_n = (1.0f64 / n as f64) as f32;
-        job.dispatch(
-            &REG_LOSS_BWD,
-            &[u(op, n)?, kind, delta.to_bits(), inv_n.to_bits()],
-            &[&pb, &tb, &yb],
-            grid,
-        )?;
-        job.commit()?;
-        Ok(y)
+        self.huber_loss_backward_impl(pred, target, delta)
     }
 }
 
@@ -6919,6 +6736,7 @@ fn select_gemm_path(
 }
 
 mod general_attn;
+mod math;
 mod sam;
 mod spatial;
 mod spatial_norm;

@@ -20,6 +20,7 @@ const SOURCES: [&str; 9] = [
     "gemma_ops.metal",
     "ojas_vision.metal",
     "linear_q.metal",
+    "generated_math.metal",
 ];
 
 fn main() {

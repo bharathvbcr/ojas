@@ -599,6 +599,10 @@ fn metal_capabilities_reflect_partial_exact_contract() {
     let required = ["linear_forward", "rms_norm_forward", "group_norm_backward"];
     assert!(exact_im2col.unsupported_ops(&required).is_empty());
     assert_eq!(
+        exact_im2col.unsupported_ops(&["linear_forward", "hypothetical_op"]),
+        vec!["hypothetical_op"]
+    );
+    assert_eq!(
         exact_im2col.non_exact_ops(&required),
         vec!["rms_norm_forward", "group_norm_backward"]
     );

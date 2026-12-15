@@ -4,8 +4,8 @@
 //! below on device-resident tensors at any shape the kernels index, with head dimension
 //! at most `METAL_MAX_GENERAL_HEAD_DIM` (256); the causal attention forward
 //! runs to `METAL_MAX_HEAD_DIM` (512), as does a non-causal `attention_forward`
-//! that routes to tessl's `encoder_attn`. The trait defaults apply to
-//! `group_norm_backward` (refuses) and `autocast_region` (a default on every backend);
+//! that routes to tessl's `encoder_attn`. The trait defaults apply only to
+//! `autocast_region` (a default on every backend);
 //! `causal_sdpa_backward_recompute` is an override that checks the gradient shape, the
 //! forward's validation, the bf16 refusal and the backward's head-dim limit before its forward
 //! (`docs/op-coverage.md`, per-method table). By default every op accumulates in `f32`; callers can
@@ -15,8 +15,9 @@
 //! refuses under that mode with `OjasError::Unsupported`. Its kernels live in
 //! `kernels/ojas_backend.metal`, `kernels/encoder_bwd.metal`,
 //! `kernels/gemma_ops.metal`, `kernels/max_pool.metal`,
-//! `kernels/ojas_vision.metal` (tanh, the sum and mean over one axis), and
-//! `kernels/per_head_gate.metal`. Training goes through `MetalBackend` and the
+//! `kernels/ojas_vision.metal` (tanh, the sum and mean over one axis),
+//! `kernels/per_head_gate.metal`, and `kernels/generated_math.metal` (generated
+//! from `ojas-kernelgen`). Training goes through `MetalBackend` and the
 //! autograd `Tape`; there is no separate Metal training step.
 
 #![forbid(unsafe_code)]
