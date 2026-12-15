@@ -2,6 +2,8 @@ package ojas
 
 /*
 #cgo CFLAGS: -I${SRCDIR}/include
+#cgo noescape ojas_abi_version
+#cgo nocallback ojas_abi_version
 #cgo noescape ojas_engine_init
 #cgo nocallback ojas_engine_init
 #cgo noescape ojas_engine_reset
@@ -12,6 +14,12 @@ package ojas
 #cgo nocallback ojas_take_last_error
 #cgo noescape ojas_set_heap_ceiling
 #cgo nocallback ojas_set_heap_ceiling
+#cgo noescape ojas_set_plugin_root
+#cgo nocallback ojas_set_plugin_root
+#cgo noescape ojas_set_cuda_plugin
+#cgo nocallback ojas_set_cuda_plugin
+#cgo noescape ojas_clear_cuda_plugin
+#cgo nocallback ojas_clear_cuda_plugin
 #include "ojas_engine.h"
 */
 import "C"
@@ -31,6 +39,10 @@ import (
 
 	"github.com/bharathvbcr/gusset"
 )
+
+// ojasABIVersion must match OJAS_ABI_VERSION in ojas-capi/src/lib.rs.
+// Bump both whenever an ojas_* C symbol, opcode number, or TLV tag changes.
+const ojasABIVersion uint32 = 1
 
 // Opcodes of ojas-capi (ojas-capi/src/engine.rs). Opcode 15 sets the
 // process memory ceiling (SetMemoryCeiling); 16 reads the host profile
@@ -337,7 +349,33 @@ func (g *callGate) reopen() {
 	g.closed = false
 }
 
+// abiVersionAtInit records the version verified by init(). It stays 0 if
+// init never ran the check, which lets tests distinguish "verified" from
+// "never checked".
+var abiVersionAtInit uint32
+
+func abiVersion() uint32 {
+	return uint32(C.ojas_abi_version())
+}
+
+func checkABIVersion(got uint32) error {
+	if got != ojasABIVersion {
+		return fmt.Errorf("ojas: ABI version mismatch: Go expects %d, Rust library reports %d", ojasABIVersion, got)
+	}
+	return nil
+}
+
+// mustCheckABIVersion panics when Go and Rust disagree on the ojas C-ABI or
+// wire protocol version, mirroring gusset's fail-fast startup check.
+func mustCheckABIVersion(got uint32) uint32 {
+	if err := checkABIVersion(got); err != nil {
+		panic(err.Error())
+	}
+	return got
+}
+
 func init() {
+	abiVersionAtInit = mustCheckABIVersion(abiVersion())
 	poolSize.Store(1)
 	bufferBudget.Store(defaultBufferBudget)
 	calls.idle.L = &calls.mu
@@ -479,6 +517,43 @@ func setRoot(dir string) error {
 	}
 	runtime.KeepAlive(b)
 	if rc == 0 {
+		return nil
+	}
+	return annotateEngineError(errors.New(lastCError()))
+}
+
+func setPluginRoot(dir string) error {
+	b := []byte(dir)
+	var rc C.int
+	if len(b) > 0 {
+		rc = C.ojas_set_plugin_root((*C.uchar)(unsafe.Pointer(&b[0])), C.size_t(len(b)))
+	} else {
+		rc = C.ojas_set_plugin_root(nil, 0)
+	}
+	runtime.KeepAlive(b)
+	if rc == 0 {
+		return nil
+	}
+	return annotateEngineError(errors.New(lastCError()))
+}
+
+func setCUDAPlugin(relPath string) error {
+	b := []byte(relPath)
+	var rc C.int
+	if len(b) > 0 {
+		rc = C.ojas_set_cuda_plugin((*C.uchar)(unsafe.Pointer(&b[0])), C.size_t(len(b)))
+	} else {
+		rc = C.ojas_set_cuda_plugin(nil, 0)
+	}
+	runtime.KeepAlive(b)
+	if rc == 0 {
+		return nil
+	}
+	return annotateEngineError(errors.New(lastCError()))
+}
+
+func clearCUDAPlugin() error {
+	if C.ojas_clear_cuda_plugin() == 0 {
 		return nil
 	}
 	return annotateEngineError(errors.New(lastCError()))

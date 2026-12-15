@@ -7,7 +7,7 @@ use ojas_core::{
 };
 
 use crate::layers::Sequential;
-use crate::param::Parameter;
+use crate::param::{stage_or_apply, Parameter};
 
 /// Eager inference executor over any [`Backend`]. Never records gradients.
 pub struct Eval<B: Backend> {
@@ -30,12 +30,54 @@ impl<B: Backend> Eval<B> {
         self.backend
     }
 
-    pub(crate) fn place(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+    /// Place `tensor` onto `self.backend` if it is not already resident on
+    /// `self.backend`; otherwise return a cheap handle clone.
+    pub fn place(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
         match (self.backend.id(), tensor.device()) {
             (BackendId::Cpu, None) => Ok(tensor.clone()),
             (id, Some(dev)) if id == dev => Ok(tensor.clone()),
             _ => self.backend.upload(tensor),
         }
+    }
+
+    /// Mean cross-entropy loss over `[rows, classes]` logits and `U32` targets.
+    pub fn cross_entropy(
+        &mut self,
+        logits: &Tensor,
+        targets: &Tensor,
+        ignore: Option<u32>,
+    ) -> Result<Tensor, OjasError> {
+        <Self as Executor>::cross_entropy(self, logits, targets, ignore)
+    }
+
+    /// Scalar `[1]` mean squared error loss.
+    pub fn mse_loss(&mut self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        <Self as Executor>::mse_loss(self, pred, target)
+    }
+
+    /// Scalar `[1]` mean absolute error loss.
+    pub fn l1_loss(&mut self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        <Self as Executor>::l1_loss(self, pred, target)
+    }
+
+    /// Scalar `[1]` Huber loss.
+    pub fn huber_loss(
+        &mut self,
+        pred: &Tensor,
+        target: &Tensor,
+        delta: f32,
+    ) -> Result<Tensor, OjasError> {
+        <Self as Executor>::huber_loss(self, pred, target, delta)
+    }
+
+    /// Softmax over the last axis.
+    pub fn softmax(&mut self, x: &Tensor) -> Result<Tensor, OjasError> {
+        <Self as Executor>::softmax(self, x)
+    }
+
+    /// Column index (`U32 [rows]`) of each row's maximum value in `F32 [rows, cols]`.
+    pub fn argmax(&mut self, x: &Tensor) -> Result<Tensor, OjasError> {
+        <Self as Executor>::argmax(self, x)
     }
 }
 
@@ -112,6 +154,7 @@ pub trait Executor {
         bias: &Self::Value,
         running_mean: &Parameter,
         running_var: &Parameter,
+        training: bool,
         momentum: f32,
         eps: f32,
     ) -> Result<Self::Value, OjasError>;
@@ -298,6 +341,36 @@ pub trait Executor {
 
     /// Executes or returns shape of.
     fn shape_of(&self, x: &Self::Value) -> Result<Vec<usize>, OjasError>;
+
+    /// Compute mean cross-entropy loss over class logits and integer targets.
+    fn cross_entropy(
+        &mut self,
+        logits: &Self::Value,
+        targets: &Tensor,
+        ignore: Option<u32>,
+    ) -> Result<Self::Value, OjasError>;
+
+    /// Compute mean squared error loss between predictions and targets.
+    fn mse_loss(
+        &mut self,
+        pred: &Self::Value,
+        target: &Self::Value,
+    ) -> Result<Self::Value, OjasError>;
+
+    /// Compute mean absolute (L1) loss between predictions and targets.
+    fn l1_loss(
+        &mut self,
+        pred: &Self::Value,
+        target: &Self::Value,
+    ) -> Result<Self::Value, OjasError>;
+
+    /// Compute Huber (smooth L1) loss with threshold `delta`.
+    fn huber_loss(
+        &mut self,
+        pred: &Self::Value,
+        target: &Self::Value,
+        delta: f32,
+    ) -> Result<Self::Value, OjasError>;
 }
 
 impl<B: Backend> Executor for Tape<B> {
@@ -374,21 +447,27 @@ impl<B: Backend> Executor for Tape<B> {
         bias: &Var,
         running_mean: &Parameter,
         running_var: &Parameter,
+        training: bool,
         momentum: f32,
         eps: f32,
     ) -> Result<Var, OjasError> {
-        let rm = running_mean.tensor();
-        let rv = running_var.tensor();
-        let training = self.is_training();
-        let (out, updated) =
-            Tape::batch_norm2d(self, *x, *weight, *bias, &rm, &rv, training, momentum, eps)?;
+        let rm = running_mean.effective_tensor();
+        let rv = running_var.effective_tensor();
+        let effective_training = training && self.is_training();
+        let (out, updated) = Tape::batch_norm2d(
+            self,
+            *x,
+            *weight,
+            *bias,
+            &rm,
+            &rv,
+            effective_training,
+            momentum,
+            eps,
+        )?;
         if let Some(stats) = updated {
-            let rm_param = running_mean.clone();
-            let rv_param = running_var.clone();
-            self.stage_commit(move || {
-                rm_param.set_tensor(stats.mean);
-                rv_param.set_tensor(stats.var);
-            });
+            stage_or_apply(running_mean, stats.mean);
+            stage_or_apply(running_var, stats.var);
         }
         Ok(out)
     }
@@ -645,6 +724,27 @@ impl<B: Backend> Executor for Tape<B> {
     fn shape_of(&self, x: &Var) -> Result<Vec<usize>, OjasError> {
         Ok(self.value(*x)?.shape().to_vec())
     }
+
+    fn cross_entropy(
+        &mut self,
+        logits: &Var,
+        targets: &Tensor,
+        ignore: Option<u32>,
+    ) -> Result<Var, OjasError> {
+        Tape::cross_entropy(self, *logits, targets.clone(), ignore)
+    }
+
+    fn mse_loss(&mut self, pred: &Var, target: &Var) -> Result<Var, OjasError> {
+        Tape::mse_loss(self, *pred, *target)
+    }
+
+    fn l1_loss(&mut self, pred: &Var, target: &Var) -> Result<Var, OjasError> {
+        Tape::l1_loss(self, *pred, *target)
+    }
+
+    fn huber_loss(&mut self, pred: &Var, target: &Var, delta: f32) -> Result<Var, OjasError> {
+        Tape::huber_loss(self, *pred, *target, delta)
+    }
 }
 
 impl<B: Backend> Executor for Eval<B> {
@@ -739,6 +839,7 @@ impl<B: Backend> Executor for Eval<B> {
         bias: &Tensor,
         running_mean: &Parameter,
         running_var: &Parameter,
+        _training: bool,
         _momentum: f32,
         eps: f32,
     ) -> Result<Tensor, OjasError> {
@@ -1044,5 +1145,33 @@ impl<B: Backend> Executor for Eval<B> {
 
     fn shape_of(&self, x: &Tensor) -> Result<Vec<usize>, OjasError> {
         Ok(x.shape().to_vec())
+    }
+
+    fn cross_entropy(
+        &mut self,
+        logits: &Tensor,
+        targets: &Tensor,
+        ignore: Option<u32>,
+    ) -> Result<Tensor, OjasError> {
+        let targets = self.place(targets)?;
+        self.backend
+            .cross_entropy_mean_forward(logits, &targets, ignore)
+    }
+
+    fn mse_loss(&mut self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.mse_loss_forward(pred, target)
+    }
+
+    fn l1_loss(&mut self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.l1_loss_forward(pred, target)
+    }
+
+    fn huber_loss(
+        &mut self,
+        pred: &Tensor,
+        target: &Tensor,
+        delta: f32,
+    ) -> Result<Tensor, OjasError> {
+        self.backend.huber_loss_forward(pred, target, delta)
     }
 }
