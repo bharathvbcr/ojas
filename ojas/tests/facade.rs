@@ -260,6 +260,7 @@ fn facade_submodules_are_accessible() {
     let _ = ojas_ml::device::probe();
     let _ = ojas_ml::infer::SamplingConfig::greedy();
     let _ = ojas_ml::model::ModelSpec::tiny();
+    let _ = ojas_ml::nn::ParamStore::new();
     let _ = ojas_ml::io::parse_json("123").unwrap();
     let _ = ojas_ml::data::CounterRng::new(7);
     let _ = ojas_ml::schedule::CosineSchedule::new(1, 10).unwrap();
@@ -267,6 +268,22 @@ fn facade_submodules_are_accessible() {
     let _ = ojas_ml::train::sha256::sha256(b"facade");
     let _ = ojas_ml::train::step_loop::schedule::Decay::Cosine;
     ojas_ml::autograd::gradients_match(&[1.0], &[1.0], 1e-6, 1e-6).unwrap();
+}
+
+#[test]
+fn nn_module_works_alongside_facade_prelude() {
+    use ojas_ml::nn::Module;
+    use ojas_ml::prelude::*;
+
+    let budget = Budget::new(1 << 20);
+    let cpu = CpuBackend::new(budget.clone());
+    let mut store = ojas_ml::nn::ParamStore::new();
+    let layer = ojas_ml::nn::Linear::new("fc1", 3, 2, true, 7, &budget, &mut store).unwrap();
+    let x = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3], &budget).unwrap();
+    let mut eval = ojas_ml::nn::Eval::new(cpu);
+    let y = layer.forward(&mut eval, x).unwrap();
+    assert_eq!(y.shape(), &[2, 2]);
+    assert_eq!(store.trainable().len(), 2);
 }
 
 #[test]
