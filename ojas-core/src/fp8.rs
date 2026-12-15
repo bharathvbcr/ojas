@@ -1,4 +1,4 @@
-//! Exact host reference bit conversions for IEEE 754 `f16` and OCP FP8
+//! Exact host reference bit conversions for OCP FP8
 //! (`Fp8E4M3` / E4M3FN and `Fp8E5M2`).
 //!
 //! All encodings round to nearest, ties to even (RNE), matching the exact
@@ -16,60 +16,6 @@ fn round_shift(m: u32, shift: u32) -> u32 {
     } else {
         r
     }
-}
-
-/// Exact IEEE 754 binary16 (`f16`) to `f32`, including subnormals, signed
-/// zeros, infinities and NaN payloads.
-pub fn f16_to_f32(bits: u16) -> f32 {
-    let sign = u32::from(bits & 0x8000) << 16;
-    let exp = u32::from((bits >> 10) & 0x1F);
-    let man = u32::from(bits & 0x03FF);
-    match (exp, man) {
-        (0, 0) => f32::from_bits(sign),
-        // man * 2^-24 is exact in f32: man < 2^10 and the result is normal.
-        (0, _) => f32::from_bits(sign | (man as f32 * f32::from_bits(0x3380_0000)).to_bits()),
-        (31, 0) => f32::from_bits(sign | 0x7F80_0000),
-        (31, _) => f32::from_bits(sign | 0x7F80_0000 | (man << 13)),
-        _ => f32::from_bits(sign | ((exp + 112) << 23) | (man << 13)),
-    }
-}
-
-/// Round `f32` to IEEE 754 binary16 (`f16`) using round-to-nearest-even.
-/// `|value| >= 65520` becomes infinity; values at or below `2^-25` in magnitude
-/// become a signed zero.
-pub fn f32_to_f16(value: f32) -> u16 {
-    let bits = value.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let abs = bits & 0x7FFF_FFFF;
-    if abs > 0x7F80_0000 {
-        return sign | 0x7C00 | 0x0200 | ((abs >> 13) & 0x03FF) as u16;
-    }
-    let e = (abs >> 23) as i32 - 127 + 15;
-    if e >= 31 {
-        return sign | 0x7C00;
-    }
-    if e <= 0 {
-        if e < -10 {
-            return sign;
-        }
-        let m = (abs & 0x007F_FFFF) | 0x0080_0000;
-        let shift = (14 - e) as u32;
-        let r = round_shift(m, shift);
-        return sign | r as u16;
-    }
-    let h = ((e as u32) << 10) | ((abs >> 13) & 0x03FF);
-    let rem = abs & 0x1FFF;
-    let h = if rem > 0x1000 || (rem == 0x1000 && (h & 1) == 1) {
-        h + 1
-    } else {
-        h
-    };
-    sign | h as u16
-}
-
-/// Round `value` to `f16` and widen back to `f32`.
-pub fn round_f32_to_f16(value: f32) -> f32 {
-    f16_to_f32(f32_to_f16(value))
 }
 
 /// Maximum finite magnitude representable in OCP FP8 E4M3FN (`(1 + 6/8) * 2^8 = 448.0`).
@@ -257,6 +203,7 @@ mod tests {
 
     #[test]
     fn f16_key_values_round_trip() {
+        use crate::autocast::{f16_to_f32, f32_to_f16};
         assert_eq!(f16_to_f32(f32_to_f16(1.0)), 1.0);
         assert_eq!(f16_to_f32(f32_to_f16(-0.5)), -0.5);
         assert_eq!(f16_to_f32(f32_to_f16(65504.0)), 65504.0);

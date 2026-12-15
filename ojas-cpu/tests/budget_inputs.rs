@@ -609,7 +609,8 @@ fn gdn_chunked_wy_charges_its_documented_scratch_only() {
     let q = f32t(&inputs, t * dk, &[1, t, 1, dk]);
     let k = f32t(&inputs, t * dk, &[1, t, 1, dk]);
     let v = f32t(&inputs, t * dv, &[1, t, 1, dv]);
-    let g = f32t(&inputs, t, &[1, t, 1]);
+    let g_data: Vec<f32> = (0..t).map(|i| -((i % 7) as f32 + 1.0) * 0.0625).collect();
+    let g = Tensor::from_f32(&g_data, &[1, t, 1], &inputs).unwrap();
     let beta = f32t(&inputs, t, &[1, t, 1]);
     let s0 = f32t(&inputs, dk * dv, &[1, 1, dk, dv]);
     let gdn_in = GdnInputs {

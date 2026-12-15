@@ -5,10 +5,10 @@ use ojas_core::{
     avg_pool2d_backward_dims, avg_pool2d_forward_dims, conv2d_backward_dims, conv2d_forward_dims,
     conv_transpose2d_backward_dims, conv_transpose2d_forward_dims,
     interpolate_bilinear_backward_dims, interpolate_bilinear_forward_dims,
-    max_pool2d_backward_dims, max_pool2d_forward_dims, rope_interleaved_backward_dims,
-    rope_interleaved_forward_dims, BilinearDims, Conv2dDims, Conv2dParams, ConvGrad,
-    ConvTranspose2dDims, ConvTranspose2dParams, InterleavedRopeDims, MaxPool2dDims, OjasError,
-    Tensor,
+    max_pool2d_backward_dims, max_pool2d_forward_dims, refuse_bf16_pointwise,
+    rope_interleaved_backward_dims, rope_interleaved_forward_dims, BilinearDims, Conv2dDims,
+    Conv2dParams, ConvGrad, ConvTranspose2dDims, ConvTranspose2dParams, InterleavedRopeDims,
+    MaxPool2dDims, OjasError, Tensor,
 };
 use ojas_kernels::WgslModule;
 
@@ -975,6 +975,7 @@ impl WgpuBackend {
         sin: &Tensor,
     ) -> Result<Tensor, OjasError> {
         let d = rope_interleaved_forward_dims(x, cos, sin)?;
+        refuse_bf16_pointwise(ROPE_INT_F.name(), &[x])?;
         self.rope_interleaved_impl(ROPE_INT_F, d, x, cos, sin, false)
     }
 
@@ -985,6 +986,7 @@ impl WgpuBackend {
         sin: &Tensor,
     ) -> Result<Tensor, OjasError> {
         let d = rope_interleaved_backward_dims(grad_output, cos, sin)?;
+        refuse_bf16_pointwise(ROPE_INT_B.name(), &[grad_output])?;
         self.rope_interleaved_impl(ROPE_INT_B, d, grad_output, cos, sin, true)
     }
 }

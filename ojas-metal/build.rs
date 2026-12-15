@@ -10,7 +10,7 @@ use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 
-const SOURCES: [&str; 8] = [
+const SOURCES: [&str; 10] = [
     "per_head_gate.metal",
     "attn_gen_bwd.metal",
     "ojas_backend.metal",
@@ -19,6 +19,8 @@ const SOURCES: [&str; 8] = [
     "spatial_bwd.metal",
     "gemma_ops.metal",
     "ojas_vision.metal",
+    "linear_q.metal",
+    "generated_math.metal",
 ];
 
 fn main() {

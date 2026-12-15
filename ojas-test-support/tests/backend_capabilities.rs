@@ -351,6 +351,7 @@ fn invoke_op<B: Backend + ?Sized>(
             }];
             b.adamw_step_batch(&mut entries, 1, 0.5)
         }
+        "check_grads_finite" => b.check_grads_finite(&[dev_t], Some(1.0e19)),
         "muon_ns5_step" => b
             .muon_ns5_step(&mut m, dev_t, &mut m2, MuonNs5Config::nanolab_default())
             .map(|_| ()),
@@ -406,10 +407,10 @@ fn invoke_op<B: Backend + ?Sized>(
         "argmax_rows" => b.argmax_rows(dev_t).map(|_| ()),
         "topk_rows" => b.topk_rows(dev_t, 1).map(|_| ()),
         "cast_bf16" => b.cast_bf16(dev_t).map(|_| ()),
-        "to_bf16" => b.to_bf16(dev_t).map(|_| ()),
-        "to_f32" => b.to_f32(dev_t).map(|_| ()),
         "cast_f16" => b.cast_f16(dev_t).map(|_| ()),
+        "to_bf16" => b.to_bf16(dev_t).map(|_| ()),
         "to_f16" => b.to_f16(dev_t).map(|_| ()),
+        "to_f32" => b.to_f32(dev_t).map(|_| ()),
         "cast_fp8_e4m3" => b.cast_fp8_e4m3(dev_t).map(|_| ()),
         "cast_fp8_e5m2" => b.cast_fp8_e5m2(dev_t).map(|_| ()),
         "to_fp8_e4m3" => b.to_fp8_e4m3(dev_t).map(|_| ()),
@@ -675,6 +676,10 @@ fn metal_capabilities_reflect_partial_exact_contract() {
     // Preflight helper check.
     let required = ["linear_forward", "rms_norm_forward", "group_norm_backward"];
     assert!(exact_im2col.unsupported_ops(&required).is_empty());
+    assert_eq!(
+        exact_im2col.unsupported_ops(&["linear_forward", "hypothetical_op"]),
+        vec!["hypothetical_op"]
+    );
     assert_eq!(
         exact_im2col.non_exact_ops(&required),
         vec!["rms_norm_forward", "group_norm_backward"]

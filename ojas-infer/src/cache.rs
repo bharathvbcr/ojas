@@ -132,27 +132,39 @@ impl Ring {
 
 /// Per-layer key and value rings and their [`Ring`].
 pub(crate) struct Kv {
+    pub(crate) batch_size: usize,
     pub(crate) keys: Vec<Tensor>,
     pub(crate) values: Vec<Tensor>,
     pub(crate) ring: Ring,
 }
 
 impl Kv {
-    /// `n_layer` key and value tensors `[1, ring.slots(), n_kv_head,
+    /// `n_layer` key and value tensors `[batch_size, ring.slots(), n_kv_head,
     /// head_dim]` from `alloc`.
     pub(crate) fn new(
-        [n_layer, n_kv_head, head_dim]: [usize; 3],
+        [batch_size, n_layer, n_kv_head, head_dim]: [usize; 4],
         ring: Ring,
         mut alloc: impl FnMut(&[usize]) -> Result<Tensor, OjasError>,
     ) -> Result<Self, OjasError> {
-        let shape = [1, ring.slots(), n_kv_head, head_dim];
+        if batch_size == 0 {
+            return Err(OjasError::Shape {
+                op: "Kv::new",
+                detail: "batch_size must be at least 1".into(),
+            });
+        }
+        let shape = [batch_size, ring.slots(), n_kv_head, head_dim];
         let mut keys = Vec::with_capacity(n_layer);
         let mut values = Vec::with_capacity(n_layer);
         for _ in 0..n_layer {
             keys.push(alloc(&shape)?);
             values.push(alloc(&shape)?);
         }
-        Ok(Self { keys, values, ring })
+        Ok(Self {
+            batch_size,
+            keys,
+            values,
+            ring,
+        })
     }
 }
 
@@ -179,7 +191,10 @@ pub(crate) fn run_pieces<B: Backend>(
         let piece_ids = ids(eval, piece)?;
         let x = blocks(eval, spec, params, kv, &rows, &piece_ids)?;
         if pieces.peek().is_none() {
-            return Ok((head(eval, spec, params, &x, piece.len())?, piece.len()));
+            return Ok((
+                head(eval, spec, params, &x, kv.batch_size, piece.len())?,
+                piece.len(),
+            ));
         }
         eval.backend().sync()?;
         kv.ring.len += piece.len();
@@ -190,10 +205,58 @@ pub(crate) fn run_pieces<B: Backend>(
     })
 }
 
+/// Batched [`run_pieces`]: forwards `batch_tokens` (`batch_size` equal-length
+/// non-empty slices of length `T`, at most [`Ring::remaining`]) at positions
+/// `kv.ring.len()..`, in pieces of at most [`Ring::piece`] tokens, and returns
+/// the last position's `[batch_size, vocab]` logits on `B` with the last
+/// piece's length. `ids` builds a piece's `[batch_size, Tn]` `U32` tensor on
+/// `B` from row-major flat ids.
+pub(crate) fn run_pieces_batch<B: Backend>(
+    eval: &mut Eval<B>,
+    spec: &ModelSpec,
+    params: &ModelParams<Tensor>,
+    kv: &mut Kv,
+    rope: &Rope,
+    batch_tokens: &[&[u32]],
+    mut ids: impl FnMut(&Eval<B>, &[u32], usize, usize) -> Result<Tensor, OjasError>,
+) -> Result<(Tensor, usize), OjasError> {
+    let batch = kv.batch_size;
+    let total_t = batch_tokens.first().map_or(0, |s| s.len());
+    if total_t == 0 {
+        return Err(OjasError::Shape {
+            op: "decode step",
+            detail: "no tokens".into(),
+        });
+    }
+    let piece_cap = kv.ring.piece();
+    let mut offset = 0usize;
+    let mut flat = Vec::with_capacity(batch * piece_cap.min(total_t));
+    while offset < total_t {
+        let tn = (total_t - offset).min(piece_cap);
+        flat.clear();
+        for seq in batch_tokens {
+            flat.extend_from_slice(&seq[offset..offset + tn]);
+        }
+        let rows = rope.slice(kv.ring.len(), tn)?;
+        let piece_ids = ids(eval, &flat, batch, tn)?;
+        let x = blocks(eval, spec, params, kv, &rows, &piece_ids)?;
+        offset += tn;
+        if offset == total_t {
+            return Ok((head(eval, spec, params, &x, batch, tn)?, tn));
+        }
+        eval.backend().sync()?;
+        kv.ring.len += tn;
+    }
+    Err(OjasError::Shape {
+        op: "decode step",
+        detail: "no tokens".into(),
+    })
+}
+
 /// Every block over `ids` at positions `len..len + Tn` (`rope` holds their
 /// rows). Each layer writes its post-RoPE keys and blended values into its
 /// ring with `ojas_core::BackendModule::kv_cache_write`, then attends over the visible
-/// positions with [`Graph::cached_attn`]. Returns the hidden state `[1, Tn,
+/// positions with [`Graph::cached_attn`]. Returns the hidden state `[B, Tn,
 /// n_embd]`.
 fn blocks<B: Backend>(
     eval: &mut Eval<B>,
@@ -203,7 +266,7 @@ fn blocks<B: Backend>(
     rope: &Rope,
     ids: &Tensor,
 ) -> Result<Tensor, OjasError> {
-    let (at, tn, window) = (kv.ring.len, rope.len(), kv.ring.window);
+    let (at, tn, window, batch) = (kv.ring.len, rope.len(), kv.ring.window, kv.batch_size);
     // From here the slots of `at..at + tn` may hold this call's values.
     kv.ring.written = kv.ring.written.max(at + tn);
     let mut x = eval.embedding(&params.tok_emb, ids)?;
@@ -218,7 +281,7 @@ fn blocks<B: Backend>(
             g.kv_cache_write(values, v, at)?;
             g.cached_attn(q, keys, values, at + tn, window)
         };
-        let out = block_with(eval, spec, p, &x, v0.as_ref(), rope, 1, attend)?;
+        let out = block_with(eval, spec, p, &x, v0.as_ref(), rope, batch, attend)?;
         if v0.is_none() {
             v0 = Some(out.raw_v);
         }
@@ -227,18 +290,27 @@ fn blocks<B: Backend>(
     Ok(x)
 }
 
-/// The final norm and the head on the last of `tn` rows of `x`, a view:
-/// nothing is uploaded to pick it. `[1, vocab]` logits.
+/// The final norm and the head on the last of `tn` rows of each batch item in
+/// `x` (`[batch, tn, n_embd]`). Returns `[batch, vocab]` logits.
 fn head<B: Backend>(
     eval: &mut Eval<B>,
     spec: &ModelSpec,
     params: &ModelParams<Tensor>,
     x: &Tensor,
+    batch: usize,
     tn: usize,
 ) -> Result<Tensor, OjasError> {
     let d = spec.n_embd;
-    let row_bytes = d * DType::F32.size();
-    let last = x.narrow((tn - 1) * row_bytes, &[1, d], &[d, 1])?;
+    let last = if batch == 1 {
+        let row_bytes = d * DType::F32.size();
+        x.narrow((tn - 1) * row_bytes, &[1, d], &[d, 1])?
+    } else if tn == 1 {
+        x.reshape(&[batch, d])?
+    } else {
+        eval.backend()
+            .slice(x, 1, tn - 1, 1)?
+            .reshape(&[batch, d])?
+    };
     let h = eval.rms_norm(&last, &params.norm_f, spec.eps())?;
     eval.linear(&h, params.head())
 }

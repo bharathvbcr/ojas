@@ -77,12 +77,22 @@ pub(crate) const GDN_PRODUCTION: GdnKernel = GdnKernel::Chunked;
 const CHUNKED_MIN_TIME: usize = 256;
 const CHUNKED_MIN_DIM: usize = 64;
 
-/// Selects the production kernel for `(exec, d)`.
-fn select_kernel(exec: Exec<'_>, d: GdnDims) -> GdnKernel {
+/// Returns true when any gate value is strictly positive.
+///
+/// The WY formulation multiplies `exp(G_t)` across 64 tokens, which overflows
+/// for positive `g` and can multiply zero states into `0.0 * inf = NaN`.
+/// Chunks with positive `g` route to [`GdnKernel::Sequential`].
+fn has_positive_gate(g: &[f32]) -> bool {
+    g.iter().any(|&gv| gv > 0.0)
+}
+
+/// Selects the production kernel for `(exec, d, g)`.
+fn select_kernel(exec: Exec<'_>, d: GdnDims, g: &[f32]) -> GdnKernel {
     if exec.numerics == Numerics::Fast
         && d.seq > CHUNKED_MIN_TIME
         && d.key_dim >= CHUNKED_MIN_DIM
         && d.value_dim >= CHUNKED_MIN_DIM
+        && !has_positive_gate(g)
     {
         GDN_PRODUCTION
     } else {
@@ -256,7 +266,7 @@ pub(crate) fn forward(
     x: Operands<'_>,
     outs: [&mut [f32]; 3],
 ) -> Result<(), OjasError> {
-    forward_with(select_kernel(exec, d), op, budget, exec, d, x, outs)
+    forward_with(select_kernel(exec, d, x.g), op, budget, exec, d, x, outs)
 }
 
 /// Forward selecting [`GdnKernel::Sequential`] or [`GdnKernel::Chunked`].
@@ -396,7 +406,7 @@ pub(crate) fn backward(
     grads: GradsOut<'_>,
 ) -> Result<(), OjasError> {
     backward_with(
-        select_kernel(exec, d),
+        select_kernel(exec, d, x.g),
         op,
         budget,
         exec,
@@ -613,13 +623,14 @@ fn backward_sequential(
     Ok(())
 }
 
-/// Build the chunk-local WY matrices for `len <= CKPT` tokens:
+/// Build the chunk-local WY matrices for `len <= CKPT` tokens using explicit
+/// per-token decay products `d[i] = exp_exact(gs[i])`:
+/// - `d [len]`: per-token decay `exp_exact(gs[i])`
+/// - `es [len]`: forward products `es[0] = d[0]`, `es[i] = es[i - 1] * d[i]`
+/// - `ws [len]`: backward products `ws[len - 1] = 1.0`, `ws[i] = ws[i + 1] * d[i + 1]`
 /// - `m_mat [len, len]`: lower-inclusive `(Q_c K_c^T) * E`
 /// - `kk [len, len]`: `K_c K_c^T`
 /// - `w_mat [len, len]`: unit lower-triangular `(I + A)^-1`, where strictly-lower `A_ij = beta_i E_ij KK_ij`
-/// - `g_pre [len]`: prefix sum of `g` in `f64`
-/// - `es [len]`: `exp_exact(G[i])`
-/// - `ws [len]`: `exp_exact(G[len-1] - G[i])` (`1.0` at `len - 1`)
 #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 fn build_chunk_wy(
     op: &'static str,
@@ -630,7 +641,7 @@ fn build_chunk_wy(
     kc: &[f32],
     gs: &[f32],
     bs: &[f32],
-    g_pre: &mut [f64],
+    d: &mut [f32],
     es: &mut [f32],
     ws: &mut [f32],
     m_mat: &mut [f32],
@@ -638,19 +649,16 @@ fn build_chunk_wy(
     a_mat: &mut [f32],
     w_mat: &mut [f32],
 ) -> Result<(), OjasError> {
-    let mut acc = 0.0f64;
+    let mut es_acc = 1.0f32;
     for i in 0..len {
-        acc += f64::from(gs[i]);
-        g_pre[i] = acc;
-        es[i] = exp_exact(acc as f32);
+        let di = exp_exact(gs[i]);
+        d[i] = di;
+        es_acc *= di;
+        es[i] = es_acc;
     }
-    let glast = g_pre[len - 1];
-    for i in 0..len {
-        ws[i] = if i + 1 == len {
-            1.0
-        } else {
-            exp_exact((glast - g_pre[i]) as f32)
-        };
+    ws[len - 1] = 1.0;
+    for i in (0..len - 1).rev() {
+        ws[i] = ws[i + 1] * d[i + 1];
     }
 
     let q_view = Mat::row_major(qc, len, dk);
@@ -662,19 +670,17 @@ fn build_chunk_wy(
     a_mat[..len * len].fill(0.0);
     w_mat[..len * len].fill(0.0);
     for r in 0..len {
-        let gr = g_pre[r];
         let br = bs[r];
-        for c in 0..len {
+        for c in (r + 1)..len {
+            m_mat[r * len + c] = 0.0;
+        }
+        // c == r: e = 1.0; m_mat[r * len + r] already holds Q_r . K_r.
+        let mut e = 1.0f32;
+        for c in (0..r).rev() {
+            e *= d[c + 1];
             let idx = r * len + c;
-            if c > r {
-                m_mat[idx] = 0.0;
-            } else if c == r {
-                // e = 1.0; m_mat[idx] already holds Q_r . K_r.
-            } else {
-                let e = exp_exact((gr - g_pre[c]) as f32);
-                m_mat[idx] *= e;
-                a_mat[idx] = (br * e) * kk[idx];
-            }
+            m_mat[idx] *= e;
+            a_mat[idx] = (br * e) * kk[idx];
         }
     }
 
@@ -702,6 +708,9 @@ fn forward_chunked(
     x: Operands<'_>,
     [out, fin, ckpt]: [&mut [f32]; 3],
 ) -> Result<(), OjasError> {
+    if has_positive_gate(x.g) {
+        return forward_sequential(op, budget, exec, d, x, [out, fin, ckpt]);
+    }
     let g = Geom::new(op, &d)?;
     let rows = d.rows();
     let work = g.work(3);
@@ -780,7 +789,7 @@ fn forward_chunked(
             let mut w_mat = vec![0.0f32; max_len * max_len];
             let mut gs = [0.0f32; CKPT];
             let mut bs = [0.0f32; CKPT];
-            let mut g_pre = [0.0f64; CKPT];
+            let mut ds_tok = [0.0f32; CKPT];
             let mut es = [0.0f32; CKPT];
             let mut ws = [0.0f32; CKPT];
 
@@ -810,7 +819,7 @@ fn forward_chunked(
                     &kc[..len * dk],
                     &gs[..len],
                     &bs[..len],
-                    &mut g_pre[..len],
+                    &mut ds_tok[..len],
                     &mut es[..len],
                     &mut ws[..len],
                     &mut m_mat[..len * len],
@@ -913,6 +922,9 @@ fn backward_chunked(
     dfin: Option<&[f32]>,
     grads: GradsOut<'_>,
 ) -> Result<(), OjasError> {
+    if has_positive_gate(x.g) {
+        return backward_sequential(op, budget, exec, d, x, ckpt, d_o, dfin, grads);
+    }
     let g = Geom::new(op, &d)?;
     let rows = d.rows();
     let work = g.work(8);
@@ -1023,7 +1035,7 @@ fn backward_chunked(
 
         let mut gs = [0.0f32; CKPT];
         let mut bs = [0.0f32; CKPT];
-        let mut g_pre = [0.0f64; CKPT];
+        let mut ds_tok = [0.0f32; CKPT];
         let mut es = [0.0f32; CKPT];
         let mut ws = [0.0f32; CKPT];
         let mut xs = [0.0f32; CKPT];
@@ -1063,7 +1075,7 @@ fn backward_chunked(
                 &kc[..len * dk],
                 &gs[..len],
                 &bs[..len],
-                &mut g_pre[..len],
+                &mut ds_tok[..len],
                 &mut es[..len],
                 &mut ws[..len],
                 &mut m_mat[..len * len],
@@ -1158,16 +1170,14 @@ fn backward_chunked(
             gtot[..len * len].fill(0.0);
             dbs[..len * len].fill(0.0);
             for t in 0..len {
-                let gt = g_pre[t];
                 let bt = bs[t];
-                for ii in 0..=t {
+                let mut e = 1.0f32;
+                for ii in (0..=t).rev() {
+                    if ii < t {
+                        e *= ds_tok[ii + 1];
+                    }
                     let idx = t * len + ii;
                     let p = p_mat[idx];
-                    let e = if ii == t {
-                        1.0
-                    } else {
-                        exp_exact((gt - g_pre[ii]) as f32)
-                    };
                     dscore[idx] = e * p;
                     if ii < t {
                         let gm = m_mat[idx] * p;
@@ -1549,5 +1559,248 @@ mod tests {
                 "Exact bits differed between 1 and 4 threads on output {idx}"
             );
         }
+    }
+
+    #[test]
+    fn select_kernel_routes_positive_gate_to_sequential_and_keeps_non_positive_chunked() {
+        let pool = Arc::new(Pool::new(1).unwrap());
+        let fast = Exec {
+            pool: &pool,
+            numerics: Numerics::Fast,
+        };
+        let exact = Exec {
+            pool: &pool,
+            numerics: Numerics::Exact,
+        };
+        let d = GdnDims {
+            batch: 1,
+            seq: 260,
+            heads: 1,
+            key_dim: 64,
+            value_dim: 64,
+            checkpoints: 260usize.div_ceil(CKPT),
+        };
+        let non_pos = vec![-0.1f32; d.rows()];
+        assert_eq!(select_kernel(fast, d, &non_pos), GdnKernel::Chunked);
+        assert_eq!(select_kernel(exact, d, &non_pos), GdnKernel::Sequential);
+
+        let mut extreme_neg = non_pos.clone();
+        extreme_neg[0] = -2e38;
+        extreme_neg[1] = -1e17;
+        extreme_neg[2] = -1e8;
+        extreme_neg[3] = 0.0;
+        assert_eq!(select_kernel(fast, d, &extreme_neg), GdnKernel::Chunked);
+
+        let mut with_pos = non_pos;
+        with_pos[200] = 1e-6;
+        assert_eq!(select_kernel(fast, d, &with_pos), GdnKernel::Sequential);
+    }
+
+    #[test]
+    fn chunked_handles_extreme_negative_resets_positive_gates_and_mixed_chunks() {
+        let budget = Budget::new(1 << 29);
+        let pool = Arc::new(Pool::new(2).unwrap());
+        let exec = Exec {
+            pool: &pool,
+            numerics: Numerics::Fast,
+        };
+
+        let check_case = |label: &str,
+                          d: GdnDims,
+                          g: Vec<f32>,
+                          v: Vec<f32>,
+                          s0: Vec<f32>,
+                          d_o: Vec<f32>,
+                          dfin: Vec<f32>| {
+            let rows = d.rows();
+            let q = lcg_vec(rows * d.key_dim, 101, -1.0, 1.0);
+            let k = lcg_vec(rows * d.key_dim, 102, -1.0, 1.0);
+            let beta = lcg_vec(rows, 103, 0.1, 0.9);
+            let x = Operands {
+                q: &q,
+                k: &k,
+                v: &v,
+                g: &g,
+                beta: &beta,
+                s0: Some(&s0),
+            };
+            let st_len = s0.len();
+            let ck_len = d.batch * d.heads * d.checkpoints * d.key_dim * d.value_dim;
+
+            let (mut o_seq, mut fin_seq, mut ck_seq) = (
+                vec![0.0; rows * d.value_dim],
+                vec![0.0; st_len],
+                vec![0.0; ck_len],
+            );
+            forward_with(
+                GdnKernel::Sequential,
+                "case_fwd_seq",
+                &budget,
+                exec,
+                d,
+                x,
+                [&mut o_seq, &mut fin_seq, &mut ck_seq],
+            )
+            .unwrap();
+
+            let (mut o_chk, mut fin_chk, mut ck_chk) = (
+                vec![0.0; rows * d.value_dim],
+                vec![0.0; st_len],
+                vec![0.0; ck_len],
+            );
+            forward(
+                "case_fwd_prod",
+                &budget,
+                exec,
+                d,
+                x,
+                [&mut o_chk, &mut fin_chk, &mut ck_chk],
+            )
+            .unwrap();
+
+            assert!(rel_err(&o_chk, &o_seq) <= 1e-4, "{label}: o mismatch");
+            assert!(rel_err(&fin_chk, &fin_seq) <= 1e-4, "{label}: fin mismatch");
+            assert!(rel_err(&ck_chk, &ck_seq) <= 1e-4, "{label}: ckpt mismatch");
+
+            let run_bwd = |prod: bool, ck: &[f32]| {
+                let mut dq = vec![0.0; rows * d.key_dim];
+                let mut dk = vec![0.0; rows * d.key_dim];
+                let mut dv = vec![0.0; rows * d.value_dim];
+                let mut dg = vec![0.0; rows];
+                let mut dbeta = vec![0.0; rows];
+                let mut ds0 = vec![0.0; st_len];
+                let grads = GradsOut {
+                    dq: &mut dq,
+                    dk: &mut dk,
+                    dv: &mut dv,
+                    dg: &mut dg,
+                    dbeta: &mut dbeta,
+                    ds0: Some(&mut ds0),
+                };
+                if prod {
+                    backward(
+                        "case_bwd_prod",
+                        &budget,
+                        exec,
+                        d,
+                        x,
+                        ck,
+                        &d_o,
+                        Some(&dfin),
+                        grads,
+                    )
+                } else {
+                    backward_with(
+                        GdnKernel::Sequential,
+                        "case_bwd_seq",
+                        &budget,
+                        exec,
+                        d,
+                        x,
+                        ck,
+                        &d_o,
+                        Some(&dfin),
+                        grads,
+                    )
+                }
+                .unwrap();
+                (dq, dk, dv, dg, dbeta, ds0)
+            };
+
+            let g_seq = run_bwd(false, &ck_seq);
+            let g_chk = run_bwd(true, &ck_chk);
+            assert!(rel_err(&g_chk.0, &g_seq.0) <= 1e-4, "{label}: dq mismatch");
+            assert!(rel_err(&g_chk.1, &g_seq.1) <= 1e-4, "{label}: dk mismatch");
+            assert!(rel_err(&g_chk.2, &g_seq.2) <= 1e-4, "{label}: dv mismatch");
+            assert!(rel_err(&g_chk.3, &g_seq.3) <= 1e-4, "{label}: dg mismatch");
+            assert!(
+                rel_err(&g_chk.4, &g_seq.4) <= 1e-4,
+                "{label}: dbeta mismatch"
+            );
+            assert!(rel_err(&g_chk.5, &g_seq.5) <= 1e-4, "{label}: ds0 mismatch");
+        };
+
+        // Production Fast shape: T = 260 (> 256), Dk = Dv = 64 (>= 64).
+        let d_prod = GdnDims {
+            batch: 1,
+            seq: 260,
+            heads: 1,
+            key_dim: 64,
+            value_dim: 64,
+            checkpoints: 260usize.div_ceil(CKPT),
+        };
+        let rows = d_prod.rows();
+        let st_len = d_prod.batch * d_prod.heads * d_prod.key_dim * d_prod.value_dim;
+        let v_rand = lcg_vec(rows * d_prod.value_dim, 201, -1.0, 1.0);
+        let s0_rand = lcg_vec(st_len, 202, -0.5, 0.5);
+        let do_rand = lcg_vec(rows * d_prod.value_dim, 203, -1.0, 1.0);
+        let dfin_rand = lcg_vec(st_len, 204, -0.5, 0.5);
+
+        // 1. Positive g = +1.5 with zero state and v = 0 (previously 0.0 * inf = NaN).
+        check_case(
+            "pos_g_1.5_zero_state",
+            d_prod,
+            vec![1.5; rows],
+            vec![0.0; rows * d_prod.value_dim],
+            vec![0.0; st_len],
+            vec![0.0; rows * d_prod.value_dim],
+            vec![0.0; st_len],
+        );
+
+        // 2. Extreme negative reset g[0] = -1e8 followed by -0.1.
+        let mut g_1e8 = vec![-0.1; rows];
+        g_1e8[0] = -1e8;
+        check_case(
+            "neg_reset_1e8",
+            d_prod,
+            g_1e8,
+            v_rand.clone(),
+            s0_rand.clone(),
+            do_rand.clone(),
+            dfin_rand.clone(),
+        );
+
+        // 3. Extreme negative reset g[0] = -1e17 followed by -0.1.
+        let mut g_1e17 = vec![-0.1; rows];
+        g_1e17[0] = -1e17;
+        check_case(
+            "neg_reset_1e17",
+            d_prod,
+            g_1e17,
+            v_rand.clone(),
+            s0_rand.clone(),
+            do_rand.clone(),
+            dfin_rand.clone(),
+        );
+
+        // 4. Extreme negative reset g[0] = g[1] = -2e38 followed by -0.1 (previously -inf - (-inf) = NaN).
+        let mut g_2e38 = vec![-0.1; rows];
+        g_2e38[0] = -2e38;
+        g_2e38[1] = -2e38;
+        check_case(
+            "neg_reset_2e38",
+            d_prod,
+            g_2e38,
+            v_rand.clone(),
+            s0_rand.clone(),
+            do_rand.clone(),
+            dfin_rand.clone(),
+        );
+
+        // 5. Mixed chunks: negative resets + positive gate chunk.
+        let mut g_mixed = vec![-0.1; rows];
+        g_mixed[0] = -1e17;
+        g_mixed[70] = -2e38;
+        g_mixed[71] = -2e38;
+        g_mixed[128..192].fill(0.05);
+        check_case(
+            "mixed_chunks",
+            d_prod,
+            g_mixed,
+            v_rand,
+            s0_rand,
+            do_rand,
+            dfin_rand,
+        );
     }
 }
