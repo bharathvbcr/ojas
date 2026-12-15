@@ -475,7 +475,7 @@ impl<B: Backend> DeviceDecoder<B> {
                 cap: 0,
                 live: 0,
             })?;
-        let (CopyOut(flat), _) = ojas_core::lend(self.eval.backend(), &[&logits], CopyOut(flat))?;
+        let flat = readback::copy_out(self.eval.backend(), OP, &logits, flat)?;
         self.eval.backend().sync()?;
         if flat.len() != total {
             return Err(OjasError::Shape {
@@ -501,7 +501,7 @@ impl<B: Backend> DeviceDecoder<B> {
     pub fn forward_greedy_batch(&mut self, tokens: &[&[u32]]) -> Result<Vec<u32>, OjasError> {
         let (logits, last) = self.run_batch(tokens)?;
         let next = self.eval.backend().argmax_rows(&logits)?;
-        let host = self.read_back(&next)?;
+        let host = readback::read_back(self.eval.backend(), &mut self.traffic, &next)?;
         self.eval.backend().sync()?;
         let ids = host.u32_slice()?;
         if ids.len() != self.kv.batch_size {

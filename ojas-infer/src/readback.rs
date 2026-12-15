@@ -58,9 +58,22 @@ impl ojas_core::HostFold for Ranked {
     }
 }
 
+/// Copy the lent F32 window of `t` into `reserved` (already sized by the
+/// caller, never grown here) and return it. The caller counts the transfer
+/// and syncs; `op` names the caller in a dtype or length refusal.
+pub(crate) fn copy_out<B: Backend>(
+    backend: &B,
+    op: &'static str,
+    t: &Tensor,
+    reserved: Vec<f32>,
+) -> Result<Vec<f32>, OjasError> {
+    let (CopyOut { row, .. }, _) = ojas_core::lend(backend, &[t], CopyOut { op, row: reserved })?;
+    Ok(row)
+}
+
 /// `t` on the host: a device tensor is downloaded and counted as a readback;
 /// a host tensor is shared as it is.
-fn read_back<B: Backend>(
+pub(crate) fn read_back<B: Backend>(
     backend: &B,
     traffic: &mut HostTraffic,
     t: &Tensor,
