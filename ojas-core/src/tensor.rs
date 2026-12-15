@@ -279,6 +279,8 @@ pub(crate) const COMPUTE_F32: u8 = 0;
 pub(crate) const COMPUTE_BF16: u8 = 1;
 /// Bits are f16-rounded. Set only by the autocast wrapper after a cast.
 pub(crate) const COMPUTE_F16: u8 = 2;
+/// Bits are fp8-e4m3-rounded. Set only by the autocast wrapper after a cast.
+pub(crate) const COMPUTE_FP8_E4M3: u8 = 3;
 
 /// Magnitude bits of an f32 (the sign cleared).
 const MAGNITUDE: u32 = 0x7fff_ffff;
@@ -2074,6 +2076,10 @@ impl Tensor {
         self.dtype == DType::F32 && self.compute_tag() == COMPUTE_F16
     }
 
+    /// An `F32` tensor whose elements are `Fp8E4M3`-rounded (`COMPUTE_FP8_E4M3`).
+    pub fn fp8_exact(&self) -> bool {
+        self.dtype == DType::F32 && self.compute_tag() == COMPUTE_FP8_E4M3
+    }
     /// Executes or returns shape.
     pub fn shape(&self) -> &[usize] {
         &self.shape

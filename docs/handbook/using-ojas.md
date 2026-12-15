@@ -7,14 +7,14 @@ Conventions. Paths are relative to the ojas repo root. Line numbers were read at
 
 ## Map of the workspace
 
-The workspace members are listed in `Cargo.toml:3-28` (24 crates). The ones this page covers:
+The workspace members are listed in `Cargo.toml:3-29` (25 crates). The ones this page covers:
 
 | Layer | Crates |
 | :--- | :--- |
 | Umbrella facade | `ojas` (`ojas::prelude::*`, opt-in GPU features) |
 | Frozen API, no kernels | `ojas-core` (`#![forbid(unsafe_code)]`, std only: `ojas-core/src/lib.rs:1-9`) |
 | Backends | `ojas-cpu` (Exact reference), `ojas-simd` (Fast GEMM), `ojas-metal`, `ojas-wgpu`, `ojas-hip` |
-| Autograd, neural modules, models, training | `ojas-autograd`, `ojas-nn`, `ojas-model`, `ojas-train`, `ojas-qwen35` |
+| Autograd, neural modules, models, training, distributed | `ojas-autograd`, `ojas-nn`, `ojas-dist`, `ojas-model`, `ojas-train`, `ojas-qwen35` |
 | Serving | `ojas-infer` |
 | Data and IO | `ojas-data`, `ojas-io` |
 | Host boundary | `ojas-capi`, `ojas-gusset-engine`, `go/` |

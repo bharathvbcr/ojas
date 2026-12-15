@@ -84,7 +84,13 @@ impl DType {
         }
     }
 
-    /// Inverse of [`DType::tag`]. An unknown tag is [`crate::OjasError::OutOfRange`].
+    /// Whether this dtype requires checkpoint v2 (any extended dtype with tag `> 3`).
+    pub fn requires_checkpoint_v2(self) -> bool {
+        self.tag() > 3
+    }
+
+    /// Inverse of [`DType::tag`] for all dtypes (`0..=12`). An unknown tag is
+    /// [`crate::OjasError::OutOfRange`].
     pub fn from_tag(tag: u32) -> Result<Self, crate::OjasError> {
         match tag {
             0 => Ok(DType::F32),
@@ -103,6 +109,30 @@ impl DType {
             _ => Err(crate::OjasError::OutOfRange {
                 op: "DType::from_tag",
                 detail: format!("unknown dtype tag {tag}"),
+            }),
+        }
+    }
+
+    /// Inverse of [`DType::tag`] for checkpoint v2 (`0..=12`, including extended and FP8 dtypes).
+    pub fn from_tag_v2(tag: u32) -> Result<Self, crate::OjasError> {
+        Self::from_tag(tag).map_err(|_| crate::OjasError::OutOfRange {
+            op: "DType::from_tag_v2",
+            detail: format!("unknown v2 dtype tag {tag}"),
+        })
+    }
+
+    /// Version-gated inverse of [`DType::tag`]: v1 accepts `0..=3`, v2 accepts `0..=12`.
+    pub fn from_tag_for_version(tag: u32, version: u32) -> Result<Self, crate::OjasError> {
+        match version {
+            1 if tag <= 3 => Self::from_tag(tag),
+            1 => Err(crate::OjasError::OutOfRange {
+                op: "DType::from_tag_for_version",
+                detail: format!("dtype tag {tag} requires checkpoint v2"),
+            }),
+            2 => Self::from_tag_v2(tag),
+            _ => Err(crate::OjasError::OutOfRange {
+                op: "DType::from_tag_for_version",
+                detail: format!("unsupported checkpoint version {version}"),
             }),
         }
     }
@@ -283,6 +313,15 @@ mod tests {
         for tag in [13u32, 14, 255, 1 << 16, u32::MAX] {
             assert!(DType::from_tag(tag).is_err(), "{tag}");
         }
+        for dtype in all {
+            assert_eq!(DType::from_tag_v2(dtype.tag()).unwrap(), dtype);
+            assert_eq!(DType::from_tag_for_version(dtype.tag(), 2).unwrap(), dtype);
+        }
+        for tag in [13u32, 255, 1 << 16, u32::MAX] {
+            assert!(DType::from_tag_v2(tag).is_err(), "{tag}");
+        }
+        assert_eq!(DType::Fp8E4M3.size(), 1);
+        assert_eq!(DType::Fp8E5M2.size(), 1);
     }
 
     #[test]
