@@ -3935,10 +3935,7 @@ impl BackendFloat for WgpuBackend {
     }
 
     fn sub_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
-        ojas_core::sub_forward_dims(a, b)?;
-        let g = ojas_core::ir::ops::sub_forward(a, b)?;
-        let mut outs = self.execute_ir_with_op(SUB_F, "sub_forward", &g, &[a, b])?;
-        Ok(outs.remove(0))
+        self.sub_forward_impl(a, b)
     }
 
     fn sub_backward(
@@ -3947,21 +3944,11 @@ impl BackendFloat for WgpuBackend {
         b: &Tensor,
         grad_output: &Tensor,
     ) -> Result<(Tensor, Tensor), OjasError> {
-        ojas_core::sub_backward_dims(a, b, grad_output)?;
-        self.placed_strided(SUB_B, a)?;
-        self.placed_strided(SUB_B, b)?;
-        let g = ojas_core::ir::ops::sub_backward(grad_output)?;
-        let mut outs = self.execute_ir_with_op(SUB_B, "sub_backward", &g, &[grad_output])?;
-        let ga = outs.remove(0);
-        let gb = outs.remove(0);
-        Ok((ga, gb))
+        self.sub_backward_impl(a, b, grad_output)
     }
 
     fn div_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
-        ojas_core::div_forward_dims(a, b)?;
-        let g = ojas_core::ir::ops::div_forward(a, b)?;
-        let mut outs = self.execute_ir_with_op(DIV_F, "div_forward", &g, &[a, b])?;
-        Ok(outs.remove(0))
+        self.div_forward_impl(a, b)
     }
 
     fn div_backward(
@@ -3970,19 +3957,11 @@ impl BackendFloat for WgpuBackend {
         b: &Tensor,
         grad_output: &Tensor,
     ) -> Result<(Tensor, Tensor), OjasError> {
-        ojas_core::div_backward_dims(a, b, grad_output)?;
-        let g = ojas_core::ir::ops::div_backward(a, b, grad_output)?;
-        let mut outs = self.execute_ir_with_op(DIV_B, "div_backward", &g, &[a, b, grad_output])?;
-        let ga = outs.remove(0);
-        let gb = outs.remove(0);
-        Ok((ga, gb))
+        self.div_backward_impl(a, b, grad_output)
     }
 
     fn pow_forward(&self, input: &Tensor, exponent: f32) -> Result<Tensor, OjasError> {
-        ojas_core::pow_forward_dims(input, exponent)?;
-        let g = ojas_core::ir::ops::pow_forward(input, exponent)?;
-        let mut outs = self.execute_ir_with_op(POW_F, "pow_forward", &g, &[input])?;
-        Ok(outs.remove(0))
+        self.pow_forward_impl(input, exponent)
     }
 
     fn pow_backward(
@@ -3991,54 +3970,31 @@ impl BackendFloat for WgpuBackend {
         grad_output: &Tensor,
         exponent: f32,
     ) -> Result<Tensor, OjasError> {
-        ojas_core::pow_backward_dims(input, grad_output, exponent)?;
-        let g = ojas_core::ir::ops::pow_backward(input, grad_output, exponent)?;
-        let mut outs = self.execute_ir_with_op(POW_B, "pow_backward", &g, &[input, grad_output])?;
-        Ok(outs.remove(0))
+        self.pow_backward_impl(input, grad_output, exponent)
     }
 
     fn sqrt_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
-        ojas_core::sqrt_forward_dims(input)?;
-        let g = ojas_core::ir::ops::sqrt_forward(input)?;
-        let mut outs = self.execute_ir_with_op(SQRT_F, "sqrt_forward", &g, &[input])?;
-        Ok(outs.remove(0))
+        self.sqrt_forward_impl(input)
     }
 
     fn sqrt_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
-        ojas_core::sqrt_backward_dims(output, grad_output)?;
-        let g = ojas_core::ir::ops::sqrt_backward(output, grad_output)?;
-        let mut outs =
-            self.execute_ir_with_op(SQRT_B, "sqrt_backward", &g, &[output, grad_output])?;
-        Ok(outs.remove(0))
+        self.sqrt_backward_impl(output, grad_output)
     }
 
     fn exp_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
-        ojas_core::exp_forward_dims(input)?;
-        let g = ojas_core::ir::ops::exp_forward(input)?;
-        let mut outs = self.execute_ir_with_op(EXP_F, "exp_forward", &g, &[input])?;
-        Ok(outs.remove(0))
+        self.exp_forward_impl(input)
     }
 
     fn exp_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
-        ojas_core::exp_backward_dims(output, grad_output)?;
-        let g = ojas_core::ir::ops::exp_backward(output, grad_output)?;
-        let mut outs =
-            self.execute_ir_with_op(EXP_B, "exp_backward", &g, &[output, grad_output])?;
-        Ok(outs.remove(0))
+        self.exp_backward_impl(output, grad_output)
     }
 
     fn log_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
-        ojas_core::log_forward_dims(input)?;
-        let g = ojas_core::ir::ops::log_forward(input)?;
-        let mut outs = self.execute_ir_with_op(LOG_F, "log_forward", &g, &[input])?;
-        Ok(outs.remove(0))
+        self.log_forward_impl(input)
     }
 
     fn log_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
-        ojas_core::log_backward_dims(input, grad_output)?;
-        let g = ojas_core::ir::ops::log_backward(input, grad_output)?;
-        let mut outs = self.execute_ir_with_op(LOG_B, "log_backward", &g, &[input, grad_output])?;
-        Ok(outs.remove(0))
+        self.log_backward_impl(input, grad_output)
     }
 
     fn dropout_forward(
@@ -4048,20 +4004,11 @@ impl BackendFloat for WgpuBackend {
         seed: u64,
         stream: u64,
     ) -> Result<(Tensor, Tensor), OjasError> {
-        ojas_core::dropout_forward_dims(input, p)?;
-        let g = ojas_core::ir::ops::dropout_forward(input, p, seed, stream)?;
-        let mut outs = self.execute_ir_with_op(DROPOUT_F, "dropout_forward", &g, &[input])?;
-        let out = outs.remove(0);
-        let mask = outs.remove(0);
-        Ok((out, mask))
+        self.dropout_forward_impl(input, p, seed, stream)
     }
 
     fn dropout_backward(&self, mask: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
-        ojas_core::dropout_backward_dims(mask, grad_output)?;
-        let g = ojas_core::ir::ops::dropout_backward(mask, grad_output)?;
-        let mut outs =
-            self.execute_ir_with_op(DROPOUT_B, "dropout_backward", &g, &[mask, grad_output])?;
-        Ok(outs.remove(0))
+        self.dropout_backward_impl(mask, grad_output)
     }
 }
 
@@ -6318,31 +6265,19 @@ impl BackendModule for WgpuBackend {
     }
 
     fn mse_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
-        ojas_core::mse_loss_forward_dims(pred, target)?;
-        let g = ojas_core::ir::ops::mse_loss_forward(pred, target)?;
-        let mut outs = self.execute_ir_with_op(MSE_F, "mse_loss_forward", &g, &[pred, target])?;
-        Ok(outs.remove(0))
+        self.mse_loss_forward_impl(pred, target)
     }
 
     fn mse_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
-        ojas_core::mse_loss_backward_dims(pred, target)?;
-        let g = ojas_core::ir::ops::mse_loss_backward(pred, target)?;
-        let mut outs = self.execute_ir_with_op(MSE_B, "mse_loss_backward", &g, &[pred, target])?;
-        Ok(outs.remove(0))
+        self.mse_loss_backward_impl(pred, target)
     }
 
     fn l1_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
-        ojas_core::l1_loss_forward_dims(pred, target)?;
-        let g = ojas_core::ir::ops::l1_loss_forward(pred, target)?;
-        let mut outs = self.execute_ir_with_op(L1_F, "l1_loss_forward", &g, &[pred, target])?;
-        Ok(outs.remove(0))
+        self.l1_loss_forward_impl(pred, target)
     }
 
     fn l1_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
-        ojas_core::l1_loss_backward_dims(pred, target)?;
-        let g = ojas_core::ir::ops::l1_loss_backward(pred, target)?;
-        let mut outs = self.execute_ir_with_op(L1_B, "l1_loss_backward", &g, &[pred, target])?;
-        Ok(outs.remove(0))
+        self.l1_loss_backward_impl(pred, target)
     }
 
     fn huber_loss_forward(
@@ -6351,11 +6286,7 @@ impl BackendModule for WgpuBackend {
         target: &Tensor,
         delta: f32,
     ) -> Result<Tensor, OjasError> {
-        ojas_core::huber_loss_forward_dims(pred, target, delta)?;
-        let g = ojas_core::ir::ops::huber_loss_forward(pred, target, delta)?;
-        let mut outs =
-            self.execute_ir_with_op(HUBER_F, "huber_loss_forward", &g, &[pred, target])?;
-        Ok(outs.remove(0))
+        self.huber_loss_forward_impl(pred, target, delta)
     }
 
     fn huber_loss_backward(
@@ -6364,11 +6295,7 @@ impl BackendModule for WgpuBackend {
         target: &Tensor,
         delta: f32,
     ) -> Result<Tensor, OjasError> {
-        ojas_core::huber_loss_backward_dims(pred, target, delta)?;
-        let g = ojas_core::ir::ops::huber_loss_backward(pred, target, delta)?;
-        let mut outs =
-            self.execute_ir_with_op(HUBER_B, "huber_loss_backward", &g, &[pred, target])?;
-        Ok(outs.remove(0))
+        self.huber_loss_backward_impl(pred, target, delta)
     }
 }
 
@@ -7659,7 +7586,6 @@ fn select_gemm_path(
 }
 
 mod general_attn;
-#[allow(dead_code)]
 mod math;
 mod sam;
 mod spatial;

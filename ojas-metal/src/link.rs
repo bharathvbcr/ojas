@@ -1342,18 +1342,6 @@ pub(crate) enum Cmd {
         bytes: usize,
         word: u32,
     },
-    /// Strided elementwise / reduction IR kernel dispatch.
-    ExecuteIr {
-        op: &'static str,
-        key: ojas_core::IrCacheKey,
-        msl: String,
-        entry: String,
-        mode: crate::ir_lower::MetalIrMode,
-        meta: Vec<u32>,
-        inputs: Vec<u64>,
-        out_bytes: Vec<usize>,
-        dispatch_count: u32,
-    },
     /// `interpolate_bilinear_forward` on `ojas_bilinear`.
     Bilinear {
         x: Arg,
