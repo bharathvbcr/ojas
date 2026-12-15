@@ -1401,7 +1401,7 @@ impl<B: Backend> TapeStepProvider<B> {
             chunk: cfg.chunk,
             base_id: cfg.base_id,
             preflighted: false,
-            row_batch: RowBatch::Off,
+            row_batch: RowBatch::Auto,
             pass_cap: None,
             row_limits: BTreeMap::new(),
             row_fits: Vec::new(),
@@ -1440,8 +1440,9 @@ impl<B: Backend> TapeStepProvider<B> {
         }
     }
 
-    /// How many sequences of one width the next steps may run in one pass. [`RowBatch::Off`]
-    /// (the default) answers 1 for every width, so the loop runs the per-row path bit for bit.
+    /// How many sequences of one width the next steps may run in one pass. [`RowBatch::Auto`]
+    /// (the default) batches as many same-width rows as fit in the pre-flight budget.
+    /// [`RowBatch::Off`] answers 1 for every width, so the loop runs the per-row path bit for bit.
     /// Anything else sums a pass's weight gradients over its rows at once (`ojas_core::step`,
     /// item 8): the values are the per-row path's to rounding, not its bits. A change forgets
     /// every measured fit.

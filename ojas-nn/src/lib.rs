@@ -69,11 +69,14 @@ pub mod train;
 
 pub use exec::{Eval, Executor};
 pub use layers::{
-    BatchNorm2d, Conv2d, Dropout, Embedding, Flatten, Gelu, GroupNorm, LayerNorm, Linear, Relu,
-    RmsNorm, Sequential, Sigmoid, Silu, Tanh,
+    BatchNorm2d, Conv2d, Dropout, Embedding, EvalSequential, Flatten, Gelu, GroupNorm, LayerNorm,
+    Linear, Relu, RmsNorm, Sequential, Sigmoid, Silu, Tanh,
 };
 pub use module::{AnyModule, Module};
-pub use optim::{extract_grads_and_clear, AdamW, Muon, Optimizer, Sgd, SgdConfig, GRAD_ABS_LIMIT};
+pub use optim::{
+    extract_grads, extract_grads_and_clear, AdamW, MultiOptimizer, Muon, Optimizer, ParamGroup,
+    Sgd, SgdConfig, GRAD_ABS_LIMIT,
+};
 pub use param::{LoadReport, ParamStore, Parameter};
 pub use train::{
     LrSchedule, StepReport, Trainer, TrainerConfig, MODEL_FILE, OPTIM_FILE, STATE_FILE,
