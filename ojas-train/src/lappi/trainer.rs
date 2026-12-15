@@ -80,15 +80,21 @@ const MAX_PROVIDER_FILES: usize = 4096;
 const MAX_PROVIDER_DEPTH: usize = 8;
 
 #[derive(Debug, Clone, PartialEq)]
+/// Enumeration `TrainError`.
 pub enum TrainError {
     /// `TrainerContractViolation`: the run was asked to do something its contract forbids.
     Refused(String),
     /// A non-finite loss or gradient norm. The step it belongs to was not applied.
     NonFinite(String),
+    /// `Step` variant (step).
     Step(StepError),
+    /// `Schedule` variant (schedule).
     Schedule(ScheduleError),
+    /// `RunControl` variant (run control).
     RunControl(RunControlError),
+    /// `Json` variant (json).
     Json(PyJsonError),
+    /// `Io` variant (io).
     Io(String),
 }
 
@@ -385,18 +391,26 @@ pub trait HostParams {
 /// One sequence of a micro-batch, as the objective plans it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SequenceWork {
+    /// Tokens (`tokens`).
     pub tokens: Vec<u32>,
+    /// Positions (`positions`).
     pub positions: Vec<u32>,
+    /// Targets (`targets`).
     pub targets: Vec<u32>,
+    /// Hidden at (`hidden_at`).
     pub hidden_at: Vec<u32>,
 }
 
 /// What a micro-batch contributed to the run's counters.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BatchCounts {
+    /// Supervised tokens (`supervised_tokens`).
     pub supervised_tokens: u64,
+    /// Span rows (`span_rows`).
     pub span_rows: u64,
+    /// Padded positions (`padded_positions`).
     pub padded_positions: u64,
+    /// Total positions (`total_positions`).
     pub total_positions: u64,
 }
 
@@ -412,15 +426,20 @@ impl BatchCounts {
 /// A micro-batch's plan: its sequences, the scale of the provider's own row loss, its counts.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MicroBatchPlan {
+    /// Sequences (`sequences`).
     pub sequences: Vec<SequenceWork>,
+    /// Row scale (`row_scale`).
     pub row_scale: f32,
+    /// Counts (`counts`).
     pub counts: BatchCounts,
 }
 
 /// A micro-batch's loss and its named channels (Lappi: `letter`, `span`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MicroLoss {
+    /// Total (`total`).
     pub total: f64,
+    /// Channels (`channels`).
     pub channels: Vec<(String, f64)>,
 }
 
@@ -428,6 +447,7 @@ pub struct MicroLoss {
 /// and how the micro-batch's loss is formed. Lappi's letter + span objective is
 /// `LetterSpanObjective` (the `objective` module).
 pub trait Objective {
+    /// Public item.
     type Batch: ConsumedBatch;
 
     /// The ledger's run kind (`ft`).
@@ -461,8 +481,11 @@ pub trait Objective {
 /// Why a loop stopped (`TerminationReason`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Termination {
+    /// `DataExhausted` variant (data exhausted).
     DataExhausted,
+    /// `StepsExhausted` variant (steps exhausted).
     StepsExhausted,
+    /// `WallClockCap` variant (wall clock cap).
     WallClockCap,
     /// [`EtaRule`]: the projected run would not finish inside the cap, so it stopped early
     /// rather than be cut off by it.
@@ -470,6 +493,7 @@ pub enum Termination {
 }
 
 impl Termination {
+    /// Executes or returns as str.
     pub fn as_str(&self) -> &'static str {
         match self {
             Termination::DataExhausted => "data_exhausted",
@@ -498,7 +522,9 @@ impl Termination {
 /// was projected by the process that took that step, and is not projected again.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EtaRule {
+    /// At step (`at_step`).
     pub at_step: u64,
+    /// Margin s (`margin_s`).
     pub margin_s: f64,
 }
 
@@ -547,17 +573,24 @@ impl EtaRule {
 /// Write a checkpoint every `every` optimizer steps (and at the end) into `dir`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckpointPolicy {
+    /// Dir (`dir`).
     pub dir: PathBuf,
+    /// Every (`every`).
     pub every: u64,
 }
 
 /// Everything about a run that is recipe rather than data.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrainConfig {
+    /// Schedule (`schedule`).
     pub schedule: LrSchedule,
+    /// Cap (`cap`).
     pub cap: WallClockCap,
+    /// Grad accum (`grad_accum`).
     pub grad_accum: u32,
+    /// Optimizer (`optimizer`).
     pub optimizer: OptimizerRecipe,
+    /// Max grad norm (`max_grad_norm`).
     pub max_grad_norm: f64,
     /// The epoch this call trains. [`train`] runs exactly one; [`train_epochs`] sets it itself.
     pub epoch: u64,
@@ -565,46 +598,66 @@ pub struct TrainConfig {
     /// `total_steps` covers all of them. A checkpoint of a run of more than one epoch records it,
     /// and a resume of another count is refused; a one-epoch checkpoint records nothing.
     pub epochs: u64,
+    /// Seed (`seed`).
     pub seed: u64,
+    /// Checkpoint (`checkpoint`).
     pub checkpoint: Option<CheckpointPolicy>,
+    /// Eta (`eta`).
     pub eta: Option<EtaRule>,
 }
 
 /// One optimizer step, as it was taken.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StepRecord {
+    /// Optimizer step (`optimizer_step`).
     pub optimizer_step: u64,
+    /// Lr (`lr`).
     pub lr: f64,
+    /// Loss (`loss`).
     pub loss: f64,
     /// The global gradient norm before clipping (tower and host together).
     pub grad_norm: f64,
+    /// Clip coefficient (`clip_coefficient`).
     pub clip_coefficient: f64,
 }
 
 /// Handed to `on_progress` after every optimizer step.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Progress {
+    /// Record (`record`).
     pub record: StepRecord,
+    /// Total steps (`total_steps`).
     pub total_steps: u64,
+    /// Micro batches (`micro_batches`).
     pub micro_batches: u64,
+    /// Elapsed s (`elapsed_s`).
     pub elapsed_s: f64,
 }
 
 /// What a loop did, and why it stopped.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrainResult {
+    /// Termination (`termination`).
     pub termination: Termination,
+    /// Optimizer steps (`optimizer_steps`).
     pub optimizer_steps: u64,
+    /// Micro batches (`micro_batches`).
     pub micro_batches: u64,
+    /// Counts (`counts`).
     pub counts: BatchCounts,
+    /// Loss log (`loss_log`).
     pub loss_log: LossLog,
+    /// Steps (`steps`).
     pub steps: Vec<StepRecord>,
     /// Per micro-batch, per channel, in consumption order.
     pub channel_log: Vec<(String, Vec<f64>)>,
+    /// Consumed digest (`consumed_digest`).
     pub consumed_digest: String,
+    /// Consumed n (`consumed_n`).
     pub consumed_n: u64,
     /// The next batch index (`Position.index`).
     pub next_index: u64,
+    /// Wall clock s (`wall_clock_s`).
     pub wall_clock_s: f64,
     /// The checkpoint written at the end, if a policy was given.
     pub final_checkpoint: Option<PathBuf>,
@@ -613,6 +666,7 @@ pub struct TrainResult {
 }
 
 impl TrainResult {
+    /// Executes or returns loss log digest.
     pub fn loss_log_digest(&self) -> Result<String, PyJsonError> {
         self.loss_log.digest()
     }
@@ -623,7 +677,9 @@ impl TrainResult {
 /// ([`ConsumedPrefix::continuing`]), so the digest is never reset between epochs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EpochLink {
+    /// Digest (`digest`).
     pub digest: String,
+    /// N (`n`).
     pub n: u64,
 }
 
@@ -636,27 +692,40 @@ impl EpochLink {
 /// A checkpoint read back: where the run was and what it had done.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResumeState {
+    /// Dir (`dir`).
     pub dir: PathBuf,
+    /// Epoch (`epoch`).
     pub epoch: u64,
     /// How many epochs the run this checkpoint belongs to has (1 when it recorded none).
     pub epochs: u64,
     /// `None` in epoch 0; in a later epoch, what the earlier epochs consumed.
     pub epoch_link: Option<EpochLink>,
+    /// Next index (`next_index`).
     pub next_index: u64,
+    /// Optimizer step (`optimizer_step`).
     pub optimizer_step: u64,
+    /// Seed (`seed`).
     pub seed: u64,
+    /// Schedule (`schedule`).
     pub schedule: LrSchedule,
+    /// Grad accum (`grad_accum`).
     pub grad_accum: u32,
+    /// Loss log (`loss_log`).
     pub loss_log: LossLog,
+    /// Steps (`steps`).
     pub steps: Vec<StepRecord>,
+    /// Channel log (`channel_log`).
     pub channel_log: Vec<(String, Vec<f64>)>,
+    /// Consumed digest (`consumed_digest`).
     pub consumed_digest: String,
     /// The context the checkpoint's provider directory was written under: its own step, seed,
     /// epoch and consumed digest, as `trainer.json` records them. [`ResumeState::advance_to_epoch`]
     /// moves the position (epoch, index, digest) and never this, so a resume hands the provider
     /// the context its files record, not the next epoch's.
     pub provider_context: CheckpointContext,
+    /// Host entries (`host_entries`).
     pub host_entries: Vec<ParamSpec>,
+    /// Host values (`host_values`).
     pub host_values: Vec<Vec<f32>>,
     /// Each host entry's moments and its own AdamW step count.
     pub host_state: Vec<EntryState>,
@@ -665,6 +734,7 @@ pub struct ResumeState {
 /// Optional callbacks.
 #[derive(Default)]
 pub struct Hooks<'h> {
+    /// On progress (`on_progress`).
     pub on_progress: Option<&'h mut dyn FnMut(&Progress)>,
 }
 
@@ -1276,6 +1346,7 @@ where
     )
 }
 
+/// Run the Lappi training loop over sequence batches using a custom [`TableRule`].
 #[allow(clippy::too_many_arguments)]
 pub fn train_with_table<P, O, I>(
     provider: &mut P,
@@ -1858,7 +1929,9 @@ where
 /// The count is the caller's plan (the loop cannot know it: a truncated source also ends with
 /// `DataExhausted`); it is what proves an epoch finished before the next one starts.
 pub struct EpochSource<I> {
+    /// Batches (`batches`).
     pub batches: I,
+    /// Count (`count`).
     pub count: u64,
 }
 

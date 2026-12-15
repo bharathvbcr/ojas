@@ -102,6 +102,7 @@ pub struct ParamRegistry {
 }
 
 impl ParamRegistry {
+    /// Create an empty parameter registry.
     pub fn new() -> Self {
         Self::default()
     }
@@ -161,14 +162,17 @@ impl ParamRegistry {
         Ok(idx)
     }
 
+    /// Slice of registered parameter specifications in registration order.
     pub fn specs(&self) -> &[ParamSpec] {
         &self.specs
     }
 
+    /// Number of registered parameters (trainable and frozen).
     pub fn len(&self) -> usize {
         self.specs.len()
     }
 
+    /// Whether no parameters have been registered.
     pub fn is_empty(&self) -> bool {
         self.specs.is_empty()
     }
@@ -258,14 +262,17 @@ impl<B: Backend, M> TapeModelAdapter<B, M> {
         })
     }
 
+    /// Shared reference to the underlying backend.
     pub fn backend(&self) -> &B {
         &self.backend
     }
 
+    /// Shared reference to the wrapped model.
     pub fn model(&self) -> &M {
         &self.model
     }
 
+    /// Mutable reference to the wrapped model.
     pub fn model_mut(&mut self) -> &mut M {
         &mut self.model
     }

@@ -25,18 +25,26 @@ pub const GRAD_ABS_LIMIT: f32 = 1.844_674_3e19;
 /// whether it held a NaN or infinity), so [`check_all`] need not read it again.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GradKnown {
+    /// Largest absolute value observed in the gradient.
     pub max_abs: f32,
+    /// Whether any gradient element was NaN or infinite.
     pub non_finite: bool,
 }
 
 /// One tensor's step: its parameter, gradient, both moments and the config
 /// (already carrying this entry's learning rate and weight decay).
 pub struct AdamWEntry<'a> {
+    /// Parameter name for diagnostics.
     pub name: &'a str,
+    /// Trainable parameter tensor updated in place.
     pub param: &'a mut Tensor,
+    /// Accumulated gradient tensor for this step.
     pub grad: &'a Tensor,
+    /// First-moment (`m`) buffer updated in place.
     pub moment1: &'a mut Tensor,
+    /// Second-moment (`v`) buffer updated in place.
     pub moment2: &'a mut Tensor,
+    /// Per-parameter AdamW hyperparameters.
     pub config: AdamWConfig,
 }
 
@@ -46,17 +54,23 @@ pub enum OptimError {
     /// Pass 1 found a gradient value that is NaN, infinite or too large to
     /// square. Nothing was written.
     NonFiniteGrad {
+        /// Zero-based entry index in the batch.
         entry: usize,
+        /// Parameter name of the offending entry.
         name: String,
         /// Index of the first such value in row-major order.
         position: usize,
+        /// The offending gradient element value.
         value: f32,
     },
     /// Pass 1 refused entry `entry`'s operands, config or step, or could not
     /// read its gradient. Nothing was written.
     Refused {
+        /// Zero-based entry index in the batch.
         entry: usize,
+        /// Parameter name of the refused entry.
         name: String,
+        /// Underlying backend or validation error.
         source: OjasError,
     },
     /// Pass 1 could not synchronise the backend. Nothing was written.
@@ -64,9 +78,13 @@ pub enum OptimError {
     /// Pass 2: the backend refused entry `entry` after pass 1 passed. The
     /// `applied` entries before it were stepped.
     Applied {
+        /// Zero-based entry index that failed.
         entry: usize,
+        /// Parameter name of the failed entry.
         name: String,
+        /// Number of earlier entries already stepped before the failure.
         applied: usize,
+        /// Underlying backend error.
         source: OjasError,
     },
     /// Pass 2 stepped every entry, then the backend reported a fault on
@@ -336,10 +354,12 @@ impl DeviceAdamW {
         })
     }
 
+    /// Number of optimizer steps completed so far.
     pub fn step_count(&self) -> u64 {
         self.step_count
     }
 
+    /// Per-parameter `(first, second)` device moment buffers.
     pub fn moments(&self) -> &[(Tensor, Tensor)] {
         &self.moments
     }

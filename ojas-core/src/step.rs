@@ -78,7 +78,9 @@ use std::path::{Path, PathBuf};
 /// the trainable subsequence only, in [`StepProvider::parameters`] order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParamSpec {
+    /// Name (`name`).
     pub name: String,
+    /// Shape (`shape`).
     pub shape: Vec<usize>,
     /// Whether the optimizer updates this entry.
     pub trainable: bool,
@@ -90,7 +92,9 @@ pub struct ParamSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StorageDtype {
+    /// `F32` variant (f32).
     F32,
+    /// `Bf16` variant (bf16).
     Bf16,
 }
 
@@ -149,7 +153,9 @@ pub struct CheckpointContext {
 /// Whether a sequence's gradients replace the bank or add to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BankMode {
+    /// `Overwrite` variant (overwrite).
     Overwrite,
+    /// `Add` variant (add).
     Add,
 }
 
@@ -157,8 +163,11 @@ pub enum BankMode {
 /// gradient's weight. `positions[i]` predicts `targets[i]`.
 #[derive(Debug, Clone, Copy)]
 pub struct RowTargets<'a> {
+    /// Positions (`positions`).
     pub positions: &'a [u32],
+    /// Targets (`targets`).
     pub targets: &'a [u32],
+    /// Scale (`scale`).
     pub scale: f32,
 }
 
@@ -167,6 +176,7 @@ pub struct RowTargets<'a> {
 pub struct SequenceJob<'a> {
     /// The unpadded token sequence, positions from 0.
     pub tokens: &'a [u32],
+    /// Rows (`rows`).
     pub rows: RowTargets<'a>,
     /// Distinct positions whose final hidden state a loss outside the model reads.
     pub hidden_at: &'a [u32],
@@ -243,14 +253,20 @@ impl SequenceJob<'_> {
 /// gradients [`StepProvider::adamw_step`] consumes, never to the bank (the module docs' item 5).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AdamWHyper {
+    /// Lr (`lr`).
     pub lr: f64,
+    /// Beta1 (`beta1`).
     pub beta1: f64,
+    /// Beta2 (`beta2`).
     pub beta2: f64,
+    /// Eps (`eps`).
     pub eps: f64,
+    /// Grad scale (`grad_scale`).
     pub grad_scale: f64,
 }
 
 impl AdamWHyper {
+    /// Executes or returns validate.
     pub fn validate(&self) -> Result<(), StepError> {
         let ok = self.lr.is_finite()
             && self.lr > 0.0
@@ -399,6 +415,7 @@ pub fn check_batch_request(width: usize, want: usize) -> Result<(), StepError> {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+/// Enumeration `StepError`.
 pub enum StepError {
     /// The caller asked for something the contract above does not allow.
     Contract(String),
@@ -406,6 +423,7 @@ pub enum StepError {
     Unsupported(String),
     /// The provider's backend failed.
     Backend(String),
+    /// `Io` variant (io).
     Io(String),
 }
 
@@ -656,14 +674,17 @@ pub trait BatchStepProvider<B: ?Sized> {
 pub struct SequenceProviderAdapter<P>(pub P);
 
 impl<P> SequenceProviderAdapter<P> {
+    /// Consume the adapter and return the wrapped [`StepProvider`].
     pub fn into_inner(self) -> P {
         self.0
     }
 
+    /// Shared reference to the wrapped [`StepProvider`].
     pub fn inner(&self) -> &P {
         &self.0
     }
 
+    /// Mutable reference to the wrapped [`StepProvider`].
     pub fn inner_mut(&mut self) -> &mut P {
         &mut self.0
     }

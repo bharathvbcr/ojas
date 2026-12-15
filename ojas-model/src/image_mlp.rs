@@ -18,18 +18,26 @@ pub const STATE_FILE: &str = "image_mlp.safetensors";
 /// Shape and initialization seed of an image MLP classifier.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageMlpSpec {
+    /// Input feature dimension (flattened pixels).
     pub pixels: usize,
+    /// Hidden layer width.
     pub hidden: usize,
+    /// Output class count.
     pub classes: usize,
+    /// Initialization seed.
     pub seed: u64,
 }
 
 /// Micro-batch of normalized `F32` images `[B, pixels]` and `U32` labels `[B]`.
 #[derive(Clone, Debug)]
 pub struct ImageTensorBatch {
+    /// Batch index within the epoch.
     pub index: u64,
+    /// Original dataset indices of the samples in this batch.
     pub sample_indices: Vec<u32>,
+    /// Normalized `F32` image tensor of shape `[B, pixels]`.
     pub images: Tensor,
+    /// `U32` class label tensor of shape `[B]`.
     pub labels: Tensor,
 }
 
@@ -66,18 +74,12 @@ impl ImageMlpModel {
             return Err(StepError::Contract(format!("invalid spec: {spec:?}")));
         }
         let mut reg = ParamRegistry::new();
-        let w1 = (
-            "classifier.w1.weight",
-            [spec.hidden, spec.pixels],
-            spec.pixels,
-        );
-        let w2 = (
-            "classifier.w2.weight",
-            [spec.classes, spec.hidden],
-            spec.hidden,
-        );
-        for (name, shape, fan) in [w1, w2] {
-            let std = (1.0 / (fan as f64).sqrt()) as f32;
+        let layers = [
+            ("classifier.w1.weight", [spec.hidden, spec.pixels]),
+            ("classifier.w2.weight", [spec.classes, spec.hidden]),
+        ];
+        for (name, shape) in layers {
+            let std = (1.0 / (shape[1] as f64).sqrt()) as f32;
             let vals = init_param(name, &shape, Init::Normal { std }, spec.seed)
                 .map_err(|e| StepError::Backend(e.to_string()))?;
             let t = Tensor::from_f32(&vals, &shape, backend.budget())
@@ -134,6 +136,7 @@ fn refused(e: impl std::fmt::Display) -> TrainError {
 }
 
 impl<'a> EpochBatches<'a> {
+    /// Construct a new epoch batch iterator over `set`.
     pub fn new(
         set: &'a ImageSet,
         cfg: ImageSamplerConfig,
@@ -172,26 +175,26 @@ impl Iterator for EpochBatches<'_> {
         };
         let pixels = self.sampler.batch_floats() / self.batch;
         let start = index as usize * self.batch;
-        let mut sample_indices = Vec::with_capacity(got);
-        for o in start..start + got {
-            let Some(i) = self.sampler.index_at(self.epoch, o) else {
-                return Some(Err(refused("bad ordinal")));
-            };
-            let Ok(i32u) = u32::try_from(i) else {
-                return Some(Err(refused("index overflow")));
-            };
-            sample_indices.push(i32u);
-        }
-        let images = Tensor::from_f32(&x[..got * pixels], &[got, pixels], self.budget);
-        let labels = Tensor::from_u32(&y[..got], &[got], self.budget);
-        Some(match (images, labels) {
-            (Ok(images), Ok(labels)) => Ok(ImageTensorBatch {
+        let Some(sample_indices) = (start..start + got)
+            .map(|o| {
+                self.sampler
+                    .index_at(self.epoch, o)
+                    .and_then(|i| u32::try_from(i).ok())
+            })
+            .collect()
+        else {
+            return Some(Err(refused("bad ordinal or index overflow")));
+        };
+        let build = || -> Result<ImageTensorBatch, OjasError> {
+            let images = Tensor::from_f32(&x[..got * pixels], &[got, pixels], self.budget)?;
+            let labels = Tensor::from_u32(&y[..got], &[got], self.budget)?;
+            Ok(ImageTensorBatch {
                 index,
                 sample_indices,
                 images,
                 labels,
-            }),
-            (Err(e), _) | (_, Err(e)) => Err(refused(e)),
-        })
+            })
+        };
+        Some(build().map_err(refused))
     }
 }
