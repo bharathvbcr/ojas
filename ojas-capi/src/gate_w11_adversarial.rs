@@ -115,10 +115,14 @@ fn the_call_table_covers_every_op() {
     // `broadcast_div`, `abs`, `neg`, `clamp`, `reduce_max`, `reduce_min`,
     // `log_softmax`, `matmul`, `bce_loss`, `bce_with_logits`, `kl_div`,
     // `nll_loss`, forward and backward): compute ops named nowhere in this
-    // file, so they are polled and `refused` rises by 26.
+    // file, so they are polled and `refused` rises by 26. 168 with
+    // `check_grads_finite` (polled read-only validation op, refused before
+    // any device scan, so `refused` rises by one). 170 since `cast_f16`
+    // and `to_f16`: compute/conversion ops named nowhere in this file, so they
+    // are polled and `refused` rises by two.
     assert_eq!(
         ops.len(),
-        167,
+        170,
         "op count changed: pin the new op's admission"
     );
 }
@@ -215,10 +219,11 @@ fn a_tripped_gate_refuses_polling_ops_without_repolling_and_keeps_commit_ops_ope
         assert_eq!(was_refused, !uninterruptible, "{name}: {r}");
         refused += usize::from(was_refused);
     }
-    // 167 ops: outside commit phase `download` and `lend_host` poll before
-    // `adamw_step` latches commit phase, while `sync` runs after `adamw_step`
-    // so it stays uninterruptible -> 167 - 3 = 164 refused in this sweep order.
-    assert_eq!(refused, 164);
+    // 170 ops (including `check_grads_finite`, `cast_f16`, and `to_f16` from main):
+    // outside commit phase `download` and `lend_host` poll before `adamw_step`
+    // latches commit phase, while `sync` runs after `adamw_step` so it stays
+    // uninterruptible -> 170 - 3 = 167 refused in this sweep order.
+    assert_eq!(refused, 167);
     assert_eq!(
         polls.load(Ordering::SeqCst),
         1,
