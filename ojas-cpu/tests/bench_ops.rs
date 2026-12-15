@@ -879,6 +879,7 @@ fn gdn_inputs(t: &[Tensor], [q, k, v, g, beta]: [usize; 5]) -> ojas_core::GdnInp
         g: &t[g],
         beta: &t[beta],
         initial_state: None,
+        cu_seqlens: None,
     }
 }
 
