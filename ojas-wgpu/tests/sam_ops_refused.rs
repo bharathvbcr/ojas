@@ -545,7 +545,7 @@ fn every_sam_op_matches_cpu_on_wgpu() {
     }
 
     // Elementwise math, deterministic dropout, and regression losses:
-    // all 20 ops now run through the strided IR pipeline on WgpuBackend and match CpuBackend.
+    // all 20 ops now run natively on WgpuBackend and match CpuBackend.
     {
         let ha = host(36, &[2, 8]);
         let hb_pos = Tensor::from_f32(
