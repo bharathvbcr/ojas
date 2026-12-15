@@ -94,8 +94,8 @@ fn a_non_finite_row_in_a_shared_workgroup_is_reported() {
             other => panic!("{rows}x{dim} row {bad}: {other:?}"),
         }
     }
-    // A row whose sum of squares overflows: rstd is 0 and every output is a
-    // finite 0, so only the denominator check can report it.
+    // A row containing +inf in a shared workgroup: must still report NonFinite
+    // even when max-abs rescaling is active.
     for (rows, dim, bad) in [
         (8usize, 64usize, 6usize),
         (9, 16, 3),
@@ -104,7 +104,7 @@ fn a_non_finite_row_in_a_shared_workgroup_is_reported() {
     ] {
         let mut x = data(9, rows * dim);
         for v in &mut x[bad * dim..(bad + 1) * dim] {
-            *v = 3.0e30;
+            *v = f32::INFINITY;
         }
         let x = g
             .upload(&Tensor::from_f32(&x, &[rows, dim], host_budget()).unwrap())
@@ -113,8 +113,82 @@ fn a_non_finite_row_in_a_shared_workgroup_is_reported() {
         g.rms_norm_forward(&x, &w, RMS_NORM_EPS).unwrap();
         match g.sync() {
             Err(OjasError::NonFinite { op }) => assert_eq!(op, "rms_norm_forward"),
-            other => panic!("overflow {rows}x{dim} row {bad}: {other:?}"),
+            other => panic!("inf {rows}x{dim} row {bad}: {other:?}"),
         }
+    }
+}
+
+#[test]
+fn large_finite_rows_in_shared_workgroups_match_f64_reference() {
+    let g = fresh();
+    for (rows, dim, big_row, scale) in [
+        (8usize, 64usize, 6usize, 3.0e30f32),
+        (9, 16, 3, 2.0e19),
+        (2, 4, 1, 2.0e19),
+        (3, 300, 2, 2.0e19),
+    ] {
+        let mut x = data(11, rows * dim);
+        for (c, v) in x[big_row * dim..(big_row + 1) * dim].iter_mut().enumerate() {
+            let sign = if c % 2 == 0 { 1.0 } else { -1.0 };
+            *v = sign * scale * (1.0 + (c % 5) as f32 * 0.25);
+        }
+        let w = data(12, dim);
+        let gy = data(13, rows * dim);
+
+        // Independent f64 reference for RMSNorm forward and backward.
+        let mut want_y = vec![0.0f32; rows * dim];
+        let mut want_dx = vec![0.0f32; rows * dim];
+        let mut want_dw = vec![0.0f64; dim];
+        let eps = f64::from(RMS_NORM_EPS);
+        for r in 0..rows {
+            let row = &x[r * dim..(r + 1) * dim];
+            let grow = &gy[r * dim..(r + 1) * dim];
+            let sum_sq: f64 = row.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+            let rstd = 1.0 / (sum_sq / dim as f64 + eps).sqrt();
+            let mut dot = 0.0f64;
+            for c in 0..dim {
+                let xhat = f64::from(row[c]) * rstd;
+                let dxhat = f64::from(grow[c]) * f64::from(w[c]);
+                want_y[r * dim + c] = (xhat * f64::from(w[c])) as f32;
+                dot += dxhat * xhat;
+                want_dw[c] += f64::from(grow[c]) * xhat;
+            }
+            let mean = dot / dim as f64;
+            for c in 0..dim {
+                let xhat = f64::from(row[c]) * rstd;
+                let dxhat = f64::from(grow[c]) * f64::from(w[c]);
+                want_dx[r * dim + c] = ((dxhat - xhat * mean) * rstd) as f32;
+            }
+        }
+        let want_dw: Vec<f32> = want_dw.into_iter().map(|v| v as f32).collect();
+
+        let tx = g
+            .upload(&Tensor::from_f32(&x, &[rows, dim], host_budget()).unwrap())
+            .unwrap();
+        let tw = g
+            .upload(&Tensor::from_f32(&w, &[dim], host_budget()).unwrap())
+            .unwrap();
+        let tgy = g
+            .upload(&Tensor::from_f32(&gy, &[rows, dim], host_budget()).unwrap())
+            .unwrap();
+
+        let y = g.rms_norm_forward(&tx, &tw, RMS_NORM_EPS).unwrap();
+        let (dx, dw) = g.rms_norm_backward(&tx, &tw, &tgy, RMS_NORM_EPS).unwrap();
+        g.sync()
+            .unwrap_or_else(|e| panic!("large finite rms {rows}x{dim}: {e:?}"));
+
+        let down_f = |t: &Tensor| g.download(t).unwrap().to_f32_vec().unwrap();
+        close_vec(&format!("large rms fwd {rows}x{dim}"), &down_f(&y), &want_y);
+        close_vec(
+            &format!("large rms dx {rows}x{dim}"),
+            &down_f(&dx),
+            &want_dx,
+        );
+        close_vec(
+            &format!("large rms dw {rows}x{dim}"),
+            &down_f(&dw),
+            &want_dw,
+        );
     }
 }
 

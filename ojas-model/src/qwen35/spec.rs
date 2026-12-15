@@ -18,25 +18,35 @@ pub enum Qwen35Mixer {
 /// The text tower's dims. Every count is positive; see [`Qwen35Spec::validate`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct Qwen35Spec {
+    /// Vocab (`vocab`).
     pub vocab: usize,
+    /// Hidden (`hidden`).
     pub hidden: usize,
+    /// Intermediate (`intermediate`).
     pub intermediate: usize,
+    /// Layers (`layers`).
     pub layers: Vec<Qwen35Mixer>,
     /// Attention query heads, a multiple of `kv_heads`.
     pub q_heads: usize,
+    /// Kv heads (`kv_heads`).
     pub kv_heads: usize,
+    /// Head dim (`head_dim`).
     pub head_dim: usize,
     /// The leading `rotary_dim` of each attention head turn: `head_dim *
     /// partial_rotary_factor`, even.
     pub rotary_dim: usize,
+    /// Rope theta (`rope_theta`).
     pub rope_theta: f64,
     /// Gated delta net heads. The delta rule has no head grouping, so key
     /// and value heads are one count.
     pub gdn_heads: usize,
+    /// Gdn key dim (`gdn_key_dim`).
     pub gdn_key_dim: usize,
+    /// Gdn value dim (`gdn_value_dim`).
     pub gdn_value_dim: usize,
     /// Taps of the depthwise causal conv in front of the delta rule.
     pub conv_width: usize,
+    /// Eps (`eps`).
     pub eps: f32,
     /// Longest sequence the model's config declares, when it declares one. A
     /// sequence longer than this is refused by the provider before any work;

@@ -21,7 +21,7 @@
 //! multiplier at `t = 0` is 1.0 (ft-9c13f472 D3a). A step that does not fit
 //! in an exact `f64` integer, including `u64::MAX`, is refused.
 
-use ojas_core::OjasError;
+use ojas_core::{cos_f64, OjasError};
 
 /// Floor as a fraction of the peak. Nanolab `lr_floor_frac` default.
 pub const COSINE_FLOOR_FRAC: f64 = 0.1;
@@ -54,10 +54,12 @@ impl CosineSchedule {
         })
     }
 
+    /// Executes or returns warmup steps.
     pub fn warmup_steps(self) -> u64 {
         self.warmup_steps
     }
 
+    /// Executes or returns total steps.
     pub fn total_steps(self) -> u64 {
         self.total_steps
     }
@@ -82,8 +84,7 @@ impl CosineSchedule {
         let denom = if span < 1.0 { 1.0 } else { span };
         let t = ((step_f - warmup) / denom).clamp(0.0, 1.0);
         let floor = COSINE_FLOOR_FRAC;
-        let multiplier = floor
-            + (1.0 - floor) * 0.5 * (1.0 + ojas_core::cos_f64_exact(std::f64::consts::PI * t));
+        let multiplier = floor + (1.0 - floor) * 0.5 * (1.0 + cos_f64(std::f64::consts::PI * t));
         if !multiplier.is_finite() {
             return Err(OjasError::NonFinite { op: OP });
         }
@@ -125,6 +126,7 @@ pub struct WsdSchedule {
 }
 
 impl WsdSchedule {
+    /// Creates a new instance.
     pub fn new(warmup_steps: u64, total_steps: u64, decay_frac: f64) -> Result<Self, OjasError> {
         const OP: &str = "wsd_schedule";
         if total_steps == 0 {
@@ -148,14 +150,17 @@ impl WsdSchedule {
         })
     }
 
+    /// Executes or returns warmup steps.
     pub fn warmup_steps(self) -> u64 {
         self.warmup_steps
     }
 
+    /// Executes or returns total steps.
     pub fn total_steps(self) -> u64 {
         self.total_steps
     }
 
+    /// Executes or returns decay frac.
     pub fn decay_frac(self) -> f64 {
         self.decay_frac
     }
@@ -204,11 +209,14 @@ impl WsdSchedule {
 /// `wsd`.
 #[derive(Clone, Copy, Debug)]
 pub enum LrSchedule {
+    /// `Cosine` variant (cosine).
     Cosine(CosineSchedule),
+    /// `Wsd` variant (wsd).
     Wsd(WsdSchedule),
 }
 
 impl LrSchedule {
+    /// Executes or returns warmup steps.
     pub fn warmup_steps(self) -> u64 {
         match self {
             Self::Cosine(s) => s.warmup_steps(),
@@ -216,6 +224,7 @@ impl LrSchedule {
         }
     }
 
+    /// Executes or returns total steps.
     pub fn total_steps(self) -> u64 {
         match self {
             Self::Cosine(s) => s.total_steps(),

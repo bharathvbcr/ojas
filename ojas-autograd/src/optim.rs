@@ -11,17 +11,15 @@
 //! 1. **Pass 1 (validate, mutate nothing)**: checks slice lengths,
 //!    `AdamWConfig`, `step`, `F32` dtypes, matching shapes, unique writability
 //!    of every parameter and existing moment buffer, and verifies gradient
-//!    finiteness on device via [`ojas_core::BackendFloat::clip_grad_norm`] with
-//!    `max_norm = f32::INFINITY`. When the returned global L2 norm is at or
-//!    below `GRAD_ABS_LIMIT`, every gradient element is finite and its square
-//!    is finite in `f32` without any host readback; only when the norm exceeds
-//!    `GRAD_ABS_LIMIT` are individual tensors inspected on the host. Any
+//!    finiteness on device via [`ojas_core::BackendModule::check_grads_finite`]
+//!    with `Some(GRAD_ABS_LIMIT)` so every gradient element is finite and its
+//!    square is finite in `f32` without any host gradient readback. Any
 //!    missing moment buffers are allocated and placed on the backend before
 //!    Pass 2; if any check or budget reservation fails, nothing is mutated and
 //!    no new state is committed.
 //! 2. **Pass 2 (apply)**: commits any newly created moment buffers, calls
-//!    `backend.adamw_step_batch` for the active parameters, advances each
-//!    active parameter's `step` counter, and synchronizes the backend.
+//!    `backend.adamw_step_batch` for the active parameters, and advances each
+//!    active parameter's `step` counter.
 
 use std::collections::BTreeMap;
 
@@ -40,6 +38,7 @@ const GRAD_ABS_LIMIT: f32 = 1.844_674_3e19;
 /// [`crate::Tape::backward_and_take_grads`]), `Option<&Tensor>`, `Tensor`, and
 /// `&Tensor`.
 pub trait GradInput {
+    /// Executes or returns as grad.
     fn as_grad(&self) -> Option<&Tensor>;
 }
 
@@ -94,18 +93,22 @@ impl<B: Backend> AdamW<B> {
         }
     }
 
+    /// Executes or returns backend.
     pub fn backend(&self) -> &B {
         &self.backend
     }
 
+    /// Executes or returns config.
     pub fn config(&self) -> AdamWConfig {
         self.config
     }
 
+    /// Executes or returns set config.
     pub fn set_config(&mut self, config: AdamWConfig) {
         self.config = config;
     }
 
+    /// Executes or returns set lr.
     pub fn set_lr(&mut self, lr: f64) {
         self.config.lr = lr;
     }
@@ -169,7 +172,7 @@ impl<B: Backend> AdamW<B> {
 
         // Pass 1: validate every entry before mutating any parameter or state.
         let mut needed_states: Vec<usize> = Vec::new();
-        let mut present_grads: Vec<Tensor> = Vec::new();
+        let mut present_grads: Vec<&Tensor> = Vec::new();
         for (i, (param, grad_in)) in params.iter_mut().zip(grads.iter()).enumerate() {
             let Some(grad) = grad_in.as_grad() else {
                 continue;
@@ -212,25 +215,11 @@ impl<B: Backend> AdamW<B> {
                 updatable(OP, param)?;
                 needed_states.push(i);
             }
-            present_grads.push(grad.clone());
+            present_grads.push(grad);
         }
-
         if !present_grads.is_empty() {
-            let norm = self
-                .backend
-                .clip_grad_norm(&mut present_grads, f32::INFINITY)?;
-            if !norm.is_finite() {
-                return Err(OjasError::NonFinite { op: OP });
-            }
-            if norm > GRAD_ABS_LIMIT {
-                for grad in &present_grads {
-                    let host = self.backend.download(grad)?;
-                    let values = host.f32_slice()?;
-                    if values.iter().any(|&g| !(g * g).is_finite()) {
-                        return Err(OjasError::NonFinite { op: OP });
-                    }
-                }
-            }
+            self.backend
+                .check_grads_finite(&present_grads, Some(GRAD_ABS_LIMIT))?;
         }
         drop(present_grads);
 
@@ -295,7 +284,7 @@ impl<B: Backend> AdamW<B> {
                 state.step = next_step(state.step)?;
             }
         }
-        self.backend.sync()
+        Ok(())
     }
 }
 

@@ -14,8 +14,8 @@
 //! run.
 
 use ojas_core::{
-    exp_exact, Budget, Conv1dDims, GdnDecayDims, OjasError, PartialRopeDims, RmsDims, Scratch,
-    Tensor,
+    exp_exact, log1p_f64, Budget, Conv1dDims, GdnDecayDims, OjasError, PartialRopeDims, RmsDims,
+    Scratch, Tensor,
 };
 
 use crate::pointwise::sigmoid;
@@ -409,10 +409,16 @@ pub(crate) fn sigmoid_backward(
 }
 
 /// torch's `F.softplus` at its defaults (beta 1, threshold 20): `x` above
-/// 20, `log1p(e^x)` otherwise, computed with pure-Rust deterministic math
-/// ([`ojas_core::softplus_exact`], zero libm calls).
+/// 20, `log1p(e^x)` otherwise. `e^x` is [`exp_exact`]; `log1p` uses the
+/// pinned no-libm [`log1p_f64`] in `f64` and is rounded once, since
+/// `ln(1 + e)` in `f32` loses most of the result where `a + dt_bias` sits
+/// (around -2 to -15).
 fn softplus(x: f32) -> f32 {
-    ojas_core::softplus_exact(x)
+    if x > 20.0 {
+        x
+    } else {
+        log1p_f64(f64::from(exp_exact(x))) as f32
+    }
 }
 
 /// [`ojas_core::BackendModule::gdn_log_decay_forward`]:

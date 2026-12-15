@@ -104,7 +104,9 @@ pub const KEY_RANK: &str = "ojas.adapter.lora_rank";
 pub const KEY_ALPHA: &str = "ojas.adapter.lora_alpha";
 /// Quantizer record: the three keys are all present or all absent.
 pub const KEY_QUANT_FORMAT: &str = "ojas.adapter.quant.format";
+/// Constant `KEY_QUANT_GROUP`.
 pub const KEY_QUANT_GROUP: &str = "ojas.adapter.quant.group_size";
+/// Constant `KEY_QUANT_MLX`.
 pub const KEY_QUANT_MLX: &str = "ojas.adapter.quant.mlx_version";
 /// How the quantised base is held: written only for [`QuantStorage::ResidentPacked`], value
 /// [`QuantStorage::RESIDENT_PACKED`]. Absent means a fake-quant bf16 base (every checkpoint
@@ -188,26 +190,64 @@ pub enum AdapterError {
     /// Save: the LoRA dropout is not 0.
     Dropout(f32),
     /// An entry that cannot be written or was read inconsistently.
-    InvalidEntry { name: String, detail: String },
+    InvalidEntry {
+        /// Name (`name`).
+        name: String,
+        /// Detail (`detail`).
+        detail: String,
+    },
     /// An identity or state field that is malformed.
-    InvalidField { field: &'static str, detail: String },
+    InvalidField {
+        /// Field (`field`).
+        field: &'static str,
+        /// Detail (`detail`).
+        detail: String,
+    },
     /// Save: the target exists and is not an earlier adapter checkpoint.
     TargetRefused(String),
     /// A filesystem or safetensors failure, including a missing or
     /// truncated file.
-    Unreadable { file: String, detail: String },
+    Unreadable {
+        /// File (`file`).
+        file: String,
+        /// Detail (`detail`).
+        detail: String,
+    },
     /// The layout version is not [`ADAPTER_LAYOUT_VERSION`].
-    UnknownVersion { found: String, supported: u32 },
+    UnknownVersion {
+        /// Found (`found`).
+        found: String,
+        /// Supported (`supported`).
+        supported: u32,
+    },
     /// Metadata that is missing or does not parse, or a payload that does
     /// not match its recorded hash.
-    Corrupt { file: String, detail: String },
+    Corrupt {
+        /// File (`file`).
+        file: String,
+        /// Detail (`detail`).
+        detail: String,
+    },
     /// The frozen base's sha256 differs.
-    BaseMismatch { expected: String, found: String },
+    BaseMismatch {
+        /// Expected (`expected`).
+        expected: String,
+        /// Found (`found`).
+        found: String,
+    },
     /// The base file's recorded name differs.
-    BaseFileMismatch { expected: String, found: String },
+    BaseFileMismatch {
+        /// Expected (`expected`).
+        expected: String,
+        /// Found (`found`).
+        found: String,
+    },
     /// The base is one shard (or the index) of a multi-file checkpoint,
     /// which layout 1 does not cover.
-    ShardedBase { file_name: String },
+    ShardedBase {
+        /// File name (`file_name`).
+        file_name: String,
+    },
     /// An entry name that is neither a LoRA `A`/`B` nor one of
     /// [`HOST_ENTRY_NAMES`].
     UnknownEntryName(String),
@@ -215,7 +255,9 @@ pub enum AdapterError {
     /// the error stays small (clippy `result_large_err`): every
     /// `Result<_, AdapterError>` would otherwise carry two inline records.
     QuantizerMismatch {
+        /// Expected (`expected`).
         expected: Option<Box<QuantizerRecord>>,
+        /// Found (`found`).
         found: Option<Box<QuantizerRecord>>,
     },
     /// The run's base is held resident and packed, and the checkpoint was trained over a base
@@ -223,42 +265,75 @@ pub enum AdapterError {
     /// quantizer record (`None`). Its adapters were trained against `dequant(Q)` held dense, and
     /// no opt-in accepts them here. Checked before the base's sha256, which would otherwise
     /// refuse them on the file difference alone.
-    FakeQuantOnResidentBase { found: Option<QuantStorage> },
+    FakeQuantOnResidentBase {
+        /// Found (`found`).
+        found: Option<QuantStorage>,
+    },
     /// The reverse: the checkpoint was trained over a resident packed base and the run's base is
     /// not (`expected` is its storage, or `None` for a dense base).
-    ResidentOnFakeQuantBase { expected: Option<QuantStorage> },
+    ResidentOnFakeQuantBase {
+        /// Expected (`expected`).
+        expected: Option<QuantStorage>,
+    },
     /// A resident base was asked for with a quantizer record that is absent
     /// (`None`) or does not say [`QuantStorage::ResidentPacked`].
-    NotResidentRecord { found: Option<QuantStorage> },
+    NotResidentRecord {
+        /// Found (`found`).
+        found: Option<QuantStorage>,
+    },
     /// The quantizer record and the base's own `config.json` disagree on `field` (`bits`,
     /// `group_size`, or `quantization` when the config names no quantisation).
     ResidentQuantizerDisagrees {
+        /// Field (`field`).
         field: &'static str,
+        /// Record (`record`).
         record: String,
+        /// Config (`config`).
         config: String,
     },
     /// A resident base of this width is not accepted by the loader asked: `load_hf_q8_pinned`
     /// takes 8 bits only, and a 4-bit base is opted into with `load_hf_affine_pinned`.
-    UnsupportedResidentBits { bits: u32 },
+    UnsupportedResidentBits {
+        /// Bits (`bits`).
+        bits: u32,
+    },
     /// A quantised tensor the tower does not wrap (`in_proj_a`, `in_proj_b`, the tied table or
     /// any other). Only the ten adapted kinds are packed; `name` is the tensor.
-    UnexpectedQuantised { name: String },
+    UnexpectedQuantised {
+        /// Name (`name`).
+        name: String,
+    },
     /// A packed linear of the base could not be read. Boxed to keep the error small.
     Affine(Box<AffineLoadError>),
     /// The LoRA rank or alpha differs.
-    LoraMismatch { detail: String },
+    LoraMismatch {
+        /// Detail (`detail`).
+        detail: String,
+    },
     /// An expected entry the checkpoint does not hold.
     MissingEntry(String),
     /// An entry the checkpoint holds that nothing expected.
     ExtraEntry(String),
     /// An entry's dtype or shape is not the expected one.
-    LayoutMismatch { name: String, detail: String },
+    LayoutMismatch {
+        /// Name (`name`).
+        name: String,
+        /// Detail (`detail`).
+        detail: String,
+    },
     /// The two files were written at different steps.
-    StepMismatch { adapters: u64, moments: u64 },
+    StepMismatch {
+        /// Adapters (`adapters`).
+        adapters: u64,
+        /// Moments (`moments`).
+        moments: u64,
+    },
     /// The moments file was written beside a different adapters file than
     /// this one (another run, or another save at the same step).
     PairMismatch {
+        /// Adapters (`adapters`).
         adapters: String,
+        /// Moments pair (`moments_pair`).
         moments_pair: String,
     },
     /// A tensor layer failure while moving values to or from host.
@@ -415,9 +490,13 @@ impl QuantStorage {
 /// existed is byte-identical to what this writer produces for the same fake-quant record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuantizerRecord {
+    /// Format (`format`).
     pub format: String,
+    /// Group size (`group_size`).
     pub group_size: String,
+    /// Mlx version (`mlx_version`).
     pub mlx_version: String,
+    /// Storage (`storage`).
     pub storage: QuantStorage,
     /// Code width of a resident packed base; `None` for [`QuantStorage::FakeQuantBf16`].
     pub bits: Option<u32>,
@@ -427,7 +506,9 @@ pub struct QuantizerRecord {
 /// and its sha256 (64 lowercase hex digits).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShardDigest {
+    /// File name (`file_name`).
     pub file_name: String,
+    /// Sha256 (`sha256`).
     pub sha256: String,
 }
 
@@ -445,10 +526,12 @@ pub struct BaseIdentity {
     /// [`AdapterError::ShardedBase`]. For a sharded base (`shards` non-empty),
     /// this must be the `.index.json` file name.
     pub file_name: String,
+    /// Sha256 (`sha256`).
     pub sha256: String,
     /// Ordered shard manifest for a sharded base (`model.safetensors.index.json`),
     /// sorted strictly by `file_name`. Empty for a single-file base.
     pub shards: Vec<ShardDigest>,
+    /// Quantizer (`quantizer`).
     pub quantizer: Option<QuantizerRecord>,
 }
 
@@ -574,7 +657,9 @@ impl BaseIdentity {
 /// (lowercase hex). Neither is interpreted here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DataState {
+    /// Rng state (`rng_state`).
     pub rng_state: Vec<u8>,
+    /// Consumed digest (`consumed_digest`).
     pub consumed_digest: String,
 }
 
@@ -582,10 +667,15 @@ pub struct DataState {
 /// row-major, all of `shape`'s element count.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AdapterEntry {
+    /// Name (`name`).
     pub name: String,
+    /// Shape (`shape`).
     pub shape: Vec<usize>,
+    /// Values (`values`).
     pub values: Vec<f32>,
+    /// Moment1 (`moment1`).
     pub moment1: Vec<f32>,
+    /// Moment2 (`moment2`).
     pub moment2: Vec<f32>,
 }
 
@@ -641,25 +731,32 @@ pub struct AdapterCheckpoint {
     /// Completed optimiser steps: the schedule step and the next
     /// `adamw_step`'s `step` argument.
     pub step: u64,
+    /// Data (`data`).
     pub data: DataState,
+    /// Base (`base`).
     pub base: BaseIdentity,
+    /// Entries (`entries`).
     pub entries: Vec<AdapterEntry>,
 }
 
 /// One entry a resume expects.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExpectedEntry {
+    /// Name (`name`).
     pub name: String,
+    /// Shape (`shape`).
     pub shape: Vec<usize>,
 }
 
 /// What a resume demands of the checkpoint before it reads a value.
 #[derive(Clone, Debug)]
 pub struct Expected {
+    /// Base (`base`).
     pub base: BaseIdentity,
     /// Rank and alpha must equal the saved ones; the dropout is not
     /// compared (it is never stored).
     pub lora: LoraConfig,
+    /// Entries (`entries`).
     pub entries: Vec<ExpectedEntry>,
 }
 
@@ -957,6 +1054,7 @@ fn check_base_digest(base: &HashedFile, expected: &BaseIdentity) -> Result<(), A
 /// The most bytes a sharded base's index is read to (the cap `CheckpointView` reads an index to).
 const MAX_BASE_INDEX_BYTES: u64 = 16 << 20;
 
+/// Executes or returns verify base checkpoint.
 pub fn verify_base_checkpoint(
     path: &Path,
     expected: &BaseIdentity,

@@ -10,7 +10,7 @@
 //!
 //! Every path here opens its device through [`WgpuContext`], so the adapter
 //! policy and the error capture are one implementation.
-
+#![deny(missing_docs)]
 // Narrow unsafe exemption (docs/pytorch-parity-plan.md): only the single
 // `wgpu::ExperimentalFeatures::enabled()` call in `context.rs` (behind the
 // opt-in `coop-matrix` feature) is permitted to opt out of this lint.
@@ -42,9 +42,13 @@ const WORKGROUP: u32 = 64;
 /// Result of `y = x * scale + bias` on the selected adapter.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AffineF32 {
+    /// Values (`values`).
     pub values: Vec<f32>,
+    /// Adapter name (`adapter_name`).
     pub adapter_name: String,
+    /// Hal (`hal`).
     pub hal: String,
+    /// Vendor (`vendor`).
     pub vendor: String,
     /// False when the buffer was empty and no compute pass was submitted.
     pub dispatched: bool,
