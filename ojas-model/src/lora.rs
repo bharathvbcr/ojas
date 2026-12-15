@@ -36,8 +36,11 @@ pub enum LoraError {
     ZeroRank,
     /// `r` above `min(in, out)`: the update `B A` could not use it.
     RankTooLarge {
+        /// Rank (`rank`).
         rank: usize,
+        /// In features (`in_features`).
         in_features: usize,
+        /// Out features (`out_features`).
         out_features: usize,
     },
     /// `alpha` is NaN, infinite or negative.
@@ -125,14 +128,17 @@ impl LoraConfig {
         })
     }
 
+    /// Executes or returns rank.
     pub fn rank(&self) -> usize {
         self.rank
     }
 
+    /// Executes or returns alpha.
     pub fn alpha(&self) -> f32 {
         self.alpha
     }
 
+    /// Executes or returns dropout.
     pub fn dropout(&self) -> f32 {
         self.dropout
     }
@@ -158,6 +164,7 @@ impl LoraConfig {
 /// A source of random words, injectable so a test can fix the dropout
 /// stream. [`CounterRng`] is the seeded one.
 pub trait Entropy {
+    /// Executes or returns next u64.
     fn next_u64(&mut self) -> u64;
 }
 
@@ -252,7 +259,9 @@ pub fn dropout_mask(
 /// rows of `B` are independent, so the parts are the fused `B` exactly.
 #[derive(Clone, Debug)]
 pub struct LoraSite<V> {
+    /// A (`a`).
     pub a: V,
+    /// B (`b`).
     pub b: Vec<V>,
 }
 
@@ -523,22 +532,27 @@ impl LoraLinear {
         })
     }
 
+    /// Executes or returns config.
     pub fn config(&self) -> &LoraConfig {
         &self.config
     }
 
+    /// Executes or returns a.
     pub fn a(&self) -> &Tensor {
         &self.a
     }
 
+    /// Executes or returns b.
     pub fn b(&self) -> &Tensor {
         &self.b
     }
 
+    /// Executes or returns weight.
     pub fn weight(&self) -> &Tensor {
         &self.weight
     }
 
+    /// Executes or returns is merged.
     pub fn is_merged(&self) -> bool {
         self.original.is_some()
     }

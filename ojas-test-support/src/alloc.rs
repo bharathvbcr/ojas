@@ -33,6 +33,7 @@ pub struct PeakAlloc {
 }
 
 impl PeakAlloc {
+    /// Creates a new instance.
     pub const fn new() -> Self {
         Self {
             live: AtomicUsize::new(0),
