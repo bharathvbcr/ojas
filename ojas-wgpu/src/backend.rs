@@ -97,7 +97,7 @@ use ojas_core::{
     cached_attention_dims, cached_attention_partial_elems, causal_conv1d_silu_backward_dims,
     causal_conv1d_silu_forward_dims, causal_sdpa_backward_dims, causal_sdpa_forward_dims,
     check_grads_finite_dims, checked_product, clip_grad_norm_dims, clip_scale,
-    cross_entropy_mean_backward_dims, cross_entropy_mean_forward_dims, embedding_backward_dims,
+    cross_entropy_mean_backward_dims, cross_entropy_mean_forward_dims, dequant_affine_bf16_dims, embedding_backward_dims,
     embedding_forward_dims, gated_rms_norm_backward_dims,
     gated_rms_norm_forward_dims, gdn_log_decay_backward_dims, gdn_log_decay_forward_dims,
     kv_cache_write_dims, linear_backward_dims, linear_backward_weight_dims, linear_ce_dims,
@@ -110,10 +110,10 @@ use ojas_core::{
     rope_partial_forward_dims, scale_grad_dims, sdpa_scale, sigmoid_backward_dims,
     sigmoid_forward_dims, silu_backward_dims, silu_forward_dims, topk_rows_dims,
     value_residual_blend_backward_dims, value_residual_blend_forward_dims, AdamWConfig,
-    AdamWScalars, AffineGrad, AttentionGrad, AttentionOpts, BackendCapabilities, BackendCore,
-    BackendFloat, BackendId, BackendInt, BackendModule, BatchNormOut, Budget, CeChunk, CeGrads,
-    Conv2dParams, ConvGrad, ConvTranspose2dParams, DType, GatedRmsGrad, GdnDecayGrad, LinearCe,
-    MuonNs5Config, Ns5Precision, Numerics, OjasError, OptimizerKind, PartialRopeDims,
+    AdamWScalars, AffineGrad, AffineSpec, AttentionGrad, AttentionOpts, BackendCapabilities,
+    BackendCore, BackendFloat, BackendId, BackendInt, BackendModule, BatchNormOut, Budget, CeChunk,
+    CeGrads, Conv2dParams, ConvGrad, ConvTranspose2dParams, DType, GatedRmsGrad, GdnDecayGrad,
+    LinearCe, MuonNs5Config, Ns5Precision, Numerics, OjasError, OptimizerKind, PartialRopeDims,
     PerHeadGateGrad, RmsDims, RopeDims, RopeLayout, SdpaDims, Tensor, ValueResidualGrad,
     MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS,
 };
@@ -142,7 +142,7 @@ pub const WGPU_TOPK_MAX_K: usize = 1024;
 /// One fault bit per op, by index. The fault words hold a 128-bit mask
 /// ([`FAULT_OPS`]); `OP_NAMES` may grow to that many, and the build refuses
 /// more.
-const OP_NAMES: [&str; 126] = [
+const OP_NAMES: [&str; 127] = [
     "embedding_forward",
     "embedding_backward",
     "linear_forward",
@@ -269,6 +269,7 @@ const OP_NAMES: [&str; 126] = [
     "huber_loss_backward",
     "adamw_step_batch",
     "check_grads_finite",
+    "dequant_affine_bf16",
 ];
 
 const _: () = assert!(
@@ -415,6 +416,7 @@ const HUBER_F: Op = Op(122);
 const HUBER_B: Op = Op(123);
 const ADAM_BATCH: Op = Op(124);
 const CHECK_GRADS_FINITE_OP: Op = Op(125);
+const DEQUANT_AFFINE: Op = Op(126);
 
 const fn k(module: WgslModule, entry: &'static str, slots: &'static [Slot]) -> Kernel {
     Kernel {
@@ -433,6 +435,7 @@ const PERMUTE_K: Kernel = k(Layout, "permute", &[R(2), R(3), W(4)]);
 const KV_WRITE: Kernel = k(Layout, "kv_write", &[R(2), W(4), R(5)]);
 const WIDEN_BF16: Kernel = k(Layout, "widen_bf16", &[R(2), W(4)]);
 const NARROW_BF16: Kernel = k(Layout, "narrow_bf16", &[R(2), W(4)]);
+const DEQUANT_AFFINE_BF16_K: Kernel = k(Layout, "dequant_affine_bf16", &[R(2), R(3), R(5), W(4)]);
 const CATTN_SPLIT: Kernel = k(CachedAttention, "cattn_split", &[R(2), R(3), R(4), W(5)]);
 const CATTN_MERGE: Kernel = k(CachedAttention, "cattn_merge", &[W(6), R(7)]);
 
@@ -2771,10 +2774,11 @@ fn optimizer_scratch(kind: OptimizerKind, rows: usize, cols: usize) -> Result<u6
 }
 
 /// Trait `op` methods supported by [`WgpuBackend`]: every op except `rms_qkv_norm_forward`,
-/// `dequant_affine_bf16`, `linear_q_forward`, `linear_q_backward_input`, and the ops not yet
-/// ported to wgpu (which keep the refusing trait default). Includes the working trait defaults
+/// and the ops not yet ported to wgpu (which keep the refusing trait default). Includes the
+/// working trait defaults
 /// (`lend_host`, `scan_f32_grads`, `upload_from`, `causal_sdpa_backward_recompute`,
-/// `linear_accumulate`, `adamw_step_scaled`, `autocast_region`).
+/// `linear_accumulate`, `adamw_step_scaled`, `linear_q_forward`,
+/// `linear_q_backward_input`, `autocast_region`).
 pub const WGPU_SUPPORTED_OPS: &[&str] = &[
     "upload",
     "download",
@@ -2908,6 +2912,9 @@ pub const WGPU_SUPPORTED_OPS: &[&str] = &[
     "linear_cross_entropy_mean",
     "cached_attention_forward",
     "kv_cache_write",
+    "dequant_affine_bf16",
+    "linear_q_forward",
+    "linear_q_backward_input",
     "argmax_rows",
     "topk_rows",
     "cast_bf16",
@@ -4882,6 +4889,51 @@ impl BackendModule for WgpuBackend {
         job.global_fault();
         job.dispatch(&KV_WRITE, &words, &[&sb, &cb, &status], grid)?;
         job.commit()
+    }
+
+    /// MLX-exact affine Q4/Q8 group-64 dequantisation to packed bf16.
+    /// Non-finite scales, biases, or overflowing bf16 outputs raise the
+    /// device fault word under `dequant_affine_bf16` at the next sync point.
+    fn dequant_affine_bf16(
+        &self,
+        packed: &Tensor,
+        scales: &Tensor,
+        biases: &Tensor,
+        spec: AffineSpec,
+    ) -> Result<Tensor, OjasError> {
+        let op = DEQUANT_AFFINE;
+        let dims = dequant_affine_bf16_dims(packed, scales, biases, spec)?;
+        let p = self.placed(op, packed)?;
+        let s = self.placed(op, scales)?;
+        let b = self.placed(op, biases)?;
+        let elems = product(op, &[dims.rows, dims.cols])?;
+        let out_words = elems / 2;
+        let bytes = (out_words as u64) * 4;
+        self.ctx.check_bytes(bytes, &self.budget)?;
+        let charge = self.budget.try_reserve(bytes)?;
+        let wb = self
+            .ctx
+            .tensor_buffer(bytes)
+            .map_err(|e| self.refused(e, bytes))?;
+        let raw_out = wb.raw()?.clone();
+        let out = Tensor::from_device_reserved(
+            Arc::new(wb),
+            &[dims.rows, dims.cols],
+            DType::Bf16,
+            charge,
+        )?;
+        let mut job = self.job(op);
+        let p_view = bind(op, &mut job, &p)?;
+        let (s_view, s_first) = bf16_words(op, &mut job, &s)?;
+        let (b_view, b_first) = bf16_words(op, &mut job, &b)?;
+        job.dispatch(
+            &DEQUANT_AFFINE_BF16_K,
+            &[u(op, out_words)?, spec.bits().bits(), s_first, b_first],
+            &[&p_view, &s_view, &b_view, &raw_out],
+            self.lanes(out_words)?,
+        )?;
+        job.commit()?;
+        Ok(out)
     }
 
     /// Mean cross-entropy of `input @ weight^T` with at most `chunk.rows x
