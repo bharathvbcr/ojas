@@ -292,6 +292,10 @@ jobs:
         if: runner.os == 'Linux'
         working-directory: ${{ env.OJAS }}
         run: go run scripts/benchreport/main.go plots -check
+      - name: public docs pass benchmark provenance gate
+        if: runner.os == 'Linux'
+        working-directory: ${{ env.OJAS }}
+        run: go run scripts/benchreport/main.go check-docs
       - name: Build libgusset.a (debug, the profile go/*.pc link)
         working-directory: ${{ env.OJAS }}
         run: cargo build -p ojas-gusset-engine
