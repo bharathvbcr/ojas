@@ -2258,6 +2258,12 @@ impl WgpuBackend {
     ) -> Result<GdnForward, OjasError> {
         let op = GDN_F;
         let d = chunked_gdn_forward_dims(inputs)?;
+        if inputs.cu_seqlens.is_some() {
+            return Err(OjasError::Unsupported {
+                op: op.name(),
+                detail: "wgpu chunked_gdn does not yet support packed cu_seqlens".to_string(),
+            });
+        }
         let qv = self.placed(op, inputs.q)?;
         let kv = self.placed(op, inputs.k)?;
         let vv = self.placed(op, inputs.v)?;
@@ -2419,6 +2425,12 @@ impl WgpuBackend {
     ) -> Result<GdnGrad, OjasError> {
         let op = GDN_B;
         let d = chunked_gdn_backward_dims(inputs, checkpoints, grad_output, grad_final_state)?;
+        if inputs.cu_seqlens.is_some() {
+            return Err(OjasError::Unsupported {
+                op: op.name(),
+                detail: "wgpu chunked_gdn does not yet support packed cu_seqlens".to_string(),
+            });
+        }
         let qv = self.placed(op, inputs.q)?;
         let kv = self.placed(op, inputs.k)?;
         let vv = self.placed(op, inputs.v)?;

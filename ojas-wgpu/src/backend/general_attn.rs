@@ -114,6 +114,12 @@ impl WgpuBackend {
         opts: AttentionOpts<'_>,
         save_lse: bool,
     ) -> Result<(Tensor, Option<Tensor>), OjasError> {
+        if d.cu_seqlens {
+            return Err(OjasError::Unsupported {
+                op: op.name(),
+                detail: "wgpu attention does not yet support packed cu_seqlens".to_string(),
+            });
+        }
         let qv = self.placed(op, q)?;
         let kv = self.placed(op, k)?;
         let vv = self.placed(op, v)?;
@@ -217,6 +223,12 @@ impl WgpuBackend {
     ) -> Result<AttentionGrad, OjasError> {
         let op = ATTN_B;
         let d = attention_backward_dims(q, k, v, output, lse, grad_output, &opts, bias_grad)?;
+        if d.cu_seqlens {
+            return Err(OjasError::Unsupported {
+                op: op.name(),
+                detail: "wgpu attention does not yet support packed cu_seqlens".to_string(),
+            });
+        }
         let qv = self.placed(op, q)?;
         let kv = self.placed(op, k)?;
         let vv = self.placed(op, v)?;
