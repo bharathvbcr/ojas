@@ -197,6 +197,7 @@ impl GptProviderConfig {
             AutocastMode::Off => "",
             AutocastMode::Bf16 => "\"autocast\":\"bf16\",",
             AutocastMode::F16 => "\"autocast\":\"f16\",",
+            AutocastMode::Fp8 => "\"autocast\":\"fp8\",",
         };
         let muon_ns5 = match self.muon_ns5 {
             Ns5Precision::F32 => "",
@@ -1013,10 +1014,13 @@ impl<B: Backend> GptStepProvider<B> {
             .collect()
     }
 
+    /// Non-Off modes enter a region. Off does not call [`ojas_core::BackendCore::autocast_region`].
     fn enter_autocast(backend: &B, mode: AutocastMode) -> Result<Option<AutocastGuard>, OjasError> {
         match mode {
             AutocastMode::Off => Ok(None),
-            AutocastMode::Bf16 | AutocastMode::F16 => Ok(Some(backend.autocast_region(mode)?)),
+            AutocastMode::Bf16 | AutocastMode::F16 | AutocastMode::Fp8 => {
+                Ok(Some(backend.autocast_region(mode)?))
+            }
         }
     }
 

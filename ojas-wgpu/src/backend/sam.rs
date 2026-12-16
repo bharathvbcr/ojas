@@ -220,6 +220,16 @@ impl WgpuBackend {
                 let last = if elems % 2 == 1 { half } else { both };
                 (elems.div_ceil(2), both, last, None)
             }
+            DType::F16 => {
+                let half = ojas_core::f32_to_f16(value) as u32;
+                let both = half | (half << 16);
+                let last = if elems % 2 == 1 { half } else { both };
+                (elems.div_ceil(2), both, last, None)
+            }
+            DType::I32 => {
+                let w = (value as i32) as u32;
+                (elems, w, w, None)
+            }
             other => {
                 return Err(OjasError::Dtype {
                     op: op.name(),
