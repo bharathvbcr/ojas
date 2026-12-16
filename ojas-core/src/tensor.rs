@@ -279,6 +279,8 @@ pub(crate) const COMPUTE_F32: u8 = 0;
 pub(crate) const COMPUTE_BF16: u8 = 1;
 /// Bits are f16-rounded. Set only by the autocast wrapper after a cast.
 pub(crate) const COMPUTE_F16: u8 = 2;
+/// Bits are fp8-e4m3-rounded. Set only by the autocast wrapper after a cast.
+pub(crate) const COMPUTE_FP8_E4M3: u8 = 3;
 
 /// Magnitude bits of an f32 (the sign cleared).
 const MAGNITUDE: u32 = 0x7fff_ffff;
@@ -858,6 +860,93 @@ impl Tensor {
             _ => return Err(storage_mismatch(OP, DType::U32)),
         }
         Ok(tensor)
+    }
+
+    /// Read a single host element at absolute storage element index `elem_idx`
+    /// as `f64`, supporting arbitrary strided host views across all 13 dtypes.
+    pub fn read_host_f64_at_elem(
+        &self,
+        op: &'static str,
+        elem_idx: usize,
+    ) -> Result<f64, OjasError> {
+        let data = self.host_data(op)?;
+        let oob = || OjasError::OutOfRange {
+            op,
+            detail: format!("element index {elem_idx} out of host storage bounds"),
+        };
+        Ok(match (data, self.dtype) {
+            (HostData::F32(v), DType::F32) => f64::from(*v.get(elem_idx).ok_or_else(oob)?),
+            (HostData::F64(v), DType::F64) => *v.get(elem_idx).ok_or_else(oob)?,
+            (HostData::Half(v), DType::Bf16) => f64::from(crate::autocast::bf16_to_f32(
+                *v.get(elem_idx).ok_or_else(oob)?,
+            )),
+            (HostData::Half(v), DType::F16) => {
+                f64::from(crate::dtype::f16_to_f32(*v.get(elem_idx).ok_or_else(oob)?))
+            }
+            (HostData::U8(v), DType::Fp8E4M3) => f64::from(crate::dtype::fp8_e4m3_to_f32(
+                *v.get(elem_idx).ok_or_else(oob)?,
+            )),
+            (HostData::U8(v), DType::Fp8E5M2) => f64::from(crate::dtype::fp8_e5m2_to_f32(
+                *v.get(elem_idx).ok_or_else(oob)?,
+            )),
+            (HostData::I8(v), DType::I8) => f64::from(*v.get(elem_idx).ok_or_else(oob)?),
+            (HostData::I16(v), DType::I16) => f64::from(*v.get(elem_idx).ok_or_else(oob)?),
+            (HostData::I32(v), DType::I32) => f64::from(*v.get(elem_idx).ok_or_else(oob)?),
+            (HostData::I64(v), DType::I64) => *v.get(elem_idx).ok_or_else(oob)? as f64,
+            (HostData::U8(v), DType::U8) => f64::from(*v.get(elem_idx).ok_or_else(oob)?),
+            (HostData::U32(v), DType::U32) => f64::from(*v.get(elem_idx).ok_or_else(oob)?),
+            (HostData::U8(v), DType::Bool) => {
+                if *v.get(elem_idx).ok_or_else(oob)? != 0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            _ => return Err(storage_mismatch(op, self.dtype)),
+        })
+    }
+
+    /// Write a single `f64` value into a uniquely owned contiguous host tensor
+    /// at element index `elem_idx`, converting to `self.dtype`.
+    pub fn write_host_f64_at_elem(
+        &mut self,
+        op: &'static str,
+        elem_idx: usize,
+        value: f64,
+    ) -> Result<(), OjasError> {
+        let dtype = self.dtype;
+        let data = self.host_data_mut(op)?;
+        let oob = || OjasError::OutOfRange {
+            op,
+            detail: format!("element index {elem_idx} out of host storage bounds"),
+        };
+        match (data, dtype) {
+            (HostData::F32(v), DType::F32) => *v.get_mut(elem_idx).ok_or_else(oob)? = value as f32,
+            (HostData::F64(v), DType::F64) => *v.get_mut(elem_idx).ok_or_else(oob)? = value,
+            (HostData::Half(v), DType::Bf16) => {
+                *v.get_mut(elem_idx).ok_or_else(oob)? = crate::autocast::f32_to_bf16(value as f32);
+            }
+            (HostData::Half(v), DType::F16) => {
+                *v.get_mut(elem_idx).ok_or_else(oob)? = crate::dtype::f32_to_f16(value as f32);
+            }
+            (HostData::U8(v), DType::Fp8E4M3) => {
+                *v.get_mut(elem_idx).ok_or_else(oob)? = crate::dtype::f32_to_fp8_e4m3(value as f32);
+            }
+            (HostData::U8(v), DType::Fp8E5M2) => {
+                *v.get_mut(elem_idx).ok_or_else(oob)? = crate::dtype::f32_to_fp8_e5m2(value as f32);
+            }
+            (HostData::I8(v), DType::I8) => *v.get_mut(elem_idx).ok_or_else(oob)? = value as i8,
+            (HostData::I16(v), DType::I16) => *v.get_mut(elem_idx).ok_or_else(oob)? = value as i16,
+            (HostData::I32(v), DType::I32) => *v.get_mut(elem_idx).ok_or_else(oob)? = value as i32,
+            (HostData::I64(v), DType::I64) => *v.get_mut(elem_idx).ok_or_else(oob)? = value as i64,
+            (HostData::U8(v), DType::U8) => *v.get_mut(elem_idx).ok_or_else(oob)? = value as u8,
+            (HostData::U32(v), DType::U32) => *v.get_mut(elem_idx).ok_or_else(oob)? = value as u32,
+            (HostData::U8(v), DType::Bool) => {
+                *v.get_mut(elem_idx).ok_or_else(oob)? = u8::from(value != 0.0);
+            }
+            _ => return Err(storage_mismatch(op, dtype)),
+        }
+        Ok(())
     }
 
     /// Copy raw bf16 bits (`f32` bits `>> 16`) into a new contiguous `Bf16`
@@ -1565,6 +1654,11 @@ impl Tensor {
         }
     }
 
+    /// Build a contiguous `Fp8E4M3` host tensor from raw E4M3FN bytes, charged to `budget`.
+    pub fn from_fp8_bits(bits: &[u8], shape: &[usize], budget: &Budget) -> Result<Self, OjasError> {
+        Self::from_fp8_e4m3_bits(bits, shape, budget)
+    }
+
     /// Whether the contiguous `F32` window holds no NaN or infinity, with
     /// the answer for the whole allocation cached on its storage.
     ///
@@ -2069,6 +2163,10 @@ impl Tensor {
         self.dtype == DType::F32 && self.compute_tag() == COMPUTE_F16
     }
 
+    /// An `F32` tensor whose elements are `Fp8E4M3`-rounded (`COMPUTE_FP8_E4M3`).
+    pub fn fp8_exact(&self) -> bool {
+        self.dtype == DType::F32 && self.compute_tag() == COMPUTE_FP8_E4M3
+    }
     /// Executes or returns shape.
     pub fn shape(&self) -> &[usize] {
         &self.shape

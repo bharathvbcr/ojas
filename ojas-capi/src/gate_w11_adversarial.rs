@@ -116,10 +116,28 @@ fn the_call_table_covers_every_op() {
     // `check_grads_finite` (polled read-only validation op, refused before
     // any device scan, so `refused` rises by one). 170 since `cast_f16`
     // and `to_f16`: compute/conversion ops named nowhere in this file, so they
-    // are polled and `refused` rises by two.
+    // are polled and `refused` rises by two. 172 since
+    // `causal_conv1d_silu_packed_forward` and
+    // `causal_conv1d_silu_packed_backward`: compute ops named nowhere in this
+    // file, so they are polled like `causal_conv1d_silu_{forward,backward}`
+    // and `refused` below rises by two. 175 since `sgd_step`, `adam_step`,
+    // and `rmsprop_step` (polled, refused before any write). 178 since
+    // `dequant_fp8_bf16`, `paged_kv_cache_write`, `paged_attention_forward`.
+    // 179 since `execute_ir`: a compute op named nowhere in this file, so it
+    // is polled and `refused` rises by one. 188 since #227's nine ops, each
+    // polled (none joins `NEVER_POLL`, so `refused` rises by nine): the
+    // four FP8 conversions `cast_fp8_e4m3`, `cast_fp8_e5m2`, `to_fp8_e4m3`,
+    // `to_fp8_e5m2` are polled as `cast_f16`/`to_f16` are; `adagrad_step`
+    // as `adam_step`/`rmsprop_step` are (refused before any write);
+    // `adam_step_batch`, `rmsprop_step_batch`, `adagrad_step_batch` as
+    // `adamw_step_batch` is (polled once before any entry moves, so a cancel
+    // refuses the whole batch); `grad_scaler_unscale_check` as
+    // `check_grads_finite` is (refused before any grad is scaled). None is
+    // called by `Trainer::step` (only `ojas-nn`'s optimizers call them), so
+    // none is a commit op that must run after a cancel.
     assert_eq!(
         ops.len(),
-        170,
+        188,
         "op count changed: pin the new op's admission"
     );
 }
@@ -230,8 +248,17 @@ fn a_tripped_gate_refuses_polling_ops_without_repolling_and_keeps_commit_ops_ope
     // 26 ops above (167 ops less the five in `NEVER_POLL`), none in
     // `NEVER_POLL`; 163 since `check_grads_finite` (168 ops less the five in
     // `NEVER_POLL`), polled and not in `NEVER_POLL`; 165 since `cast_f16` and
-    // `to_f16` (170 ops less the five in `NEVER_POLL`), neither in `NEVER_POLL`.
-    assert_eq!(refused, 165);
+    // `to_f16` (170 ops less the five in `NEVER_POLL`), neither in `NEVER_POLL`;
+    // 167 since `causal_conv1d_silu_packed_forward` and
+    // `causal_conv1d_silu_packed_backward` (172 ops less the five in
+    // `NEVER_POLL`), polled as compute ops; 170 since `sgd_step`, `adam_step`,
+    // and `rmsprop_step` (175 ops less the five in `NEVER_POLL`), none in
+    // `NEVER_POLL`; 173 since `dequant_fp8_bf16`, `paged_kv_cache_write`,
+    // `paged_attention_forward` (178 ops less the five in `NEVER_POLL`);
+    // 174 since `execute_ir` (179 ops less the five in `NEVER_POLL`), not in
+    // `NEVER_POLL`; 183 since #227's nine ops (188 ops less the five in
+    // `NEVER_POLL`), each refused here, which checks they are polled.
+    assert_eq!(refused, 183);
     assert_eq!(
         polls.load(Ordering::SeqCst),
         1,

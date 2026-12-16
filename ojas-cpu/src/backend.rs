@@ -14,7 +14,8 @@ use ojas_core::{
     tanh_backward_dims, tanh_forward_dims, AffineGrad, LinearDims,
 };
 use ojas_core::{
-    causal_conv1d_silu_backward_dims, causal_conv1d_silu_forward_dims, clip_scale,
+    causal_conv1d_silu_backward_dims, causal_conv1d_silu_forward_dims,
+    causal_conv1d_silu_packed_backward_dims, causal_conv1d_silu_packed_forward_dims, clip_scale,
     gated_rms_norm_backward_dims, gated_rms_norm_forward_dims, gdn_log_decay_backward_dims,
     gdn_log_decay_forward_dims, rope_partial_backward_dims, rope_partial_forward_dims,
     sigmoid_backward_dims, sigmoid_forward_dims, AdamWConfig, BackendCapabilities, BackendCore,
@@ -64,9 +65,9 @@ use crate::gdn::{self, GradsOut, Operands as GdnOperands};
 use crate::gemm::whole_call;
 use crate::gemma_ops;
 use crate::hybrid::{
-    conv1d_silu_backward, conv1d_silu_forward, gated_rms_backward, gated_rms_forward,
-    gdn_log_decay_backward, gdn_log_decay_forward, rope_partial, sigmoid_backward, sigmoid_forward,
-    Turn,
+    conv1d_silu_backward, conv1d_silu_forward, conv1d_silu_packed_backward,
+    conv1d_silu_packed_forward, gated_rms_backward, gated_rms_forward, gdn_log_decay_backward,
+    gdn_log_decay_forward, rope_partial, sigmoid_backward, sigmoid_forward, Turn,
 };
 use crate::layout::{concat, fill, permute, slice, slice_backward};
 use crate::linalg::{
@@ -272,6 +273,7 @@ impl CpuBackend {
         let extras = Extras {
             bias: bias.as_ref().map(|[b]| b.values()),
             key_lens: opts.key_lens.map(|t| u32_values(op, t)).transpose()?,
+            cu_seqlens: opts.cu_seqlens,
         };
         let lse_shape = &q.shape()[..q.shape().len().saturating_sub(1)];
         let [out, lse] = fill_outs(op, &self.budget, exec, [q.shape(), lse_shape], |outs| {
@@ -539,6 +541,7 @@ fn gdn_operands<'t>(
         g: vals[3],
         beta: vals[4],
         s0: vals.get(5).copied(),
+        cu_seqlens: inputs.cu_seqlens,
     })
 }
 
@@ -557,6 +560,15 @@ impl BackendCore for CpuBackend {
 
     fn capabilities(&self) -> BackendCapabilities {
         Self::capabilities_for(self.numerics)
+    }
+
+    fn execute_ir(
+        &self,
+        op: &'static str,
+        graph: &ojas_core::IrGraph,
+        inputs: &[&Tensor],
+    ) -> Result<Vec<Tensor>, OjasError> {
+        crate::ir_exec::execute_ir_cpu(op, &self.budget, graph, inputs)
     }
 
     /// A `Bf16` operand is widened into charged `f32` scratch for the
@@ -604,11 +616,90 @@ impl BackendCore for CpuBackend {
         cols: usize,
     ) -> Result<Option<u64>, OjasError> {
         match kind {
-            OptimizerKind::AdamW => Ok(Some(0)),
+            OptimizerKind::AdamW
+            | OptimizerKind::Adam
+            | OptimizerKind::RMSprop
+            | OptimizerKind::Adagrad => Ok(Some(0)),
             OptimizerKind::MuonNs5 => self
                 .muon_headroom("optimizer_scratch_bytes", rows, cols)
                 .map(Some),
         }
+    }
+
+    fn cast_fp8_e4m3(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "cast_fp8_e4m3";
+        if tensor.dtype() != ojas_core::DType::F32 {
+            return Err(OjasError::Dtype {
+                op: OP,
+                expected: ojas_core::DType::F32,
+                got: tensor.dtype(),
+            });
+        }
+        let src = tensor.f32_slice()?;
+        let mut out = Tensor::zeros(tensor.shape(), ojas_core::DType::F32, self.budget())?;
+        for (dst, &s) in out.f32_slice_mut()?.iter_mut().zip(src) {
+            *dst = ojas_core::round_f32_to_fp8_e4m3(s);
+        }
+        Ok(out)
+    }
+
+    fn cast_fp8_e5m2(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "cast_fp8_e5m2";
+        if tensor.dtype() != ojas_core::DType::F32 {
+            return Err(OjasError::Dtype {
+                op: OP,
+                expected: ojas_core::DType::F32,
+                got: tensor.dtype(),
+            });
+        }
+        let src = tensor.f32_slice()?;
+        let mut out = Tensor::zeros(tensor.shape(), ojas_core::DType::F32, self.budget())?;
+        for (dst, &s) in out.f32_slice_mut()?.iter_mut().zip(src) {
+            *dst = ojas_core::round_f32_to_fp8_e5m2(s);
+        }
+        Ok(out)
+    }
+
+    fn to_fp8_e4m3(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "to_fp8_e4m3";
+        match tensor.dtype() {
+            ojas_core::DType::Fp8E4M3 => return Ok(tensor.clone()),
+            ojas_core::DType::F32 => {}
+            got => {
+                return Err(OjasError::Dtype {
+                    op: OP,
+                    expected: ojas_core::DType::F32,
+                    got,
+                })
+            }
+        }
+        let src = tensor.f32_slice()?;
+        let mut out = Tensor::zeros(tensor.shape(), ojas_core::DType::Fp8E4M3, self.budget())?;
+        for (dst, &s) in out.fp8_slice_mut()?.iter_mut().zip(src) {
+            *dst = ojas_core::f32_to_fp8_e4m3(s);
+        }
+        Ok(out)
+    }
+
+    fn to_fp8_e5m2(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "to_fp8_e5m2";
+        match tensor.dtype() {
+            ojas_core::DType::Fp8E5M2 => return Ok(tensor.clone()),
+            ojas_core::DType::F32 => {}
+            got => {
+                return Err(OjasError::Dtype {
+                    op: OP,
+                    expected: ojas_core::DType::F32,
+                    got,
+                })
+            }
+        }
+        let src = tensor.f32_slice()?;
+        let mut out = Tensor::zeros(tensor.shape(), ojas_core::DType::Fp8E5M2, self.budget())?;
+        for (dst, &s) in out.fp8_slice_mut()?.iter_mut().zip(src) {
+            *dst = ojas_core::f32_to_fp8_e5m2(s);
+        }
+        Ok(out)
     }
 }
 
@@ -1762,6 +1853,7 @@ impl BackendModule for CpuBackend {
         let extras = Extras {
             bias: bias.as_ref().map(|[b]| b.values()),
             key_lens: opts.key_lens.map(|t| u32_values(OP, t)).transpose()?,
+            cu_seqlens: opts.cu_seqlens,
         };
         let shapes = [q.shape(), k.shape(), v.shape()];
         let [grad_q, grad_k, grad_v] = fill_outs(OP, &self.budget, exec, shapes, |grads| {
@@ -2014,6 +2106,43 @@ impl BackendModule for CpuBackend {
         let [x, w, gy] = f32_operands(OP, exec, [input, weight, grad_output])?;
         let shapes = [input.shape(), weight.shape()];
         conv1d_silu_backward(OP, &self.budget, exec, dims, x, w, gy, shapes)
+    }
+
+    fn causal_conv1d_silu_packed_forward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        cu_seqlens: &[u32],
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "causal_conv1d_silu_packed_forward";
+        let dims = causal_conv1d_silu_packed_forward_dims(input, weight, cu_seqlens)?;
+        let exec = self.exec();
+        let [x, w] = f32_operands(OP, exec, [input, weight])?;
+        conv1d_silu_packed_forward(
+            OP,
+            &self.budget,
+            exec,
+            dims,
+            x,
+            w,
+            cu_seqlens,
+            input.shape(),
+        )
+    }
+
+    fn causal_conv1d_silu_packed_backward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        cu_seqlens: &[u32],
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        const OP: &str = "causal_conv1d_silu_packed_backward";
+        let dims = causal_conv1d_silu_packed_backward_dims(input, weight, cu_seqlens, grad_output)?;
+        let exec = self.exec();
+        let [x, w, gy] = f32_operands(OP, exec, [input, weight, grad_output])?;
+        let shapes = [input.shape(), weight.shape()];
+        conv1d_silu_packed_backward(OP, &self.budget, exec, dims, x, w, gy, cu_seqlens, shapes)
     }
 
     fn gated_rms_norm_forward(
@@ -2679,6 +2808,180 @@ impl BackendModule for CpuBackend {
         check_grads_finite_host(OP, exec, grads, max_abs)
     }
 
+    fn sgd_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        momentum_buf: Option<&mut Tensor>,
+        step: u64,
+        config: ojas_core::SgdConfig,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "sgd_step";
+        ojas_core::sgd_step_dims(param, grad, momentum_buf.as_deref())?;
+        let exec = self.exec();
+        if let Some(buf) = momentum_buf.as_deref() {
+            f32_layouts(OP, exec, &[&*param, grad, buf])?;
+        } else {
+            f32_layouts(OP, exec, &[&*param, grad])?;
+        }
+        crate::optim::sgd_in_place(OP, exec, param, grad, momentum_buf, step, config)
+    }
+
+    fn adam_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        moment1: &mut Tensor,
+        moment2: &mut Tensor,
+        step: u64,
+        config: ojas_core::AdamConfig,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "adam_step";
+        ojas_core::adam_step_dims(param, grad, moment1, moment2)?;
+        let exec = self.exec();
+        f32_layouts(OP, exec, &[&*param, grad, &*moment1, &*moment2])?;
+        crate::optim::adam_in_place(OP, exec, param, grad, moment1, moment2, step, config, 1.0)
+    }
+
+    fn adam_step_batch(
+        &self,
+        entries: &mut [ojas_core::AdamBatchEntry<'_>],
+        step: u64,
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "adam_step_batch";
+        ojas_core::adam_step_batch_dims(entries, grad_scale)?;
+        let exec = self.exec();
+        for e in entries.iter() {
+            f32_layouts(OP, exec, &[e.param, e.grad, e.moment1, e.moment2])?;
+            ojas_core::check_adam(e.config, step)?;
+        }
+        for e in entries.iter_mut() {
+            crate::optim::adam_in_place(
+                OP, exec, e.param, e.grad, e.moment1, e.moment2, step, e.config, grad_scale,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn rmsprop_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        square_avg: &mut Tensor,
+        momentum_buf: Option<&mut Tensor>,
+        grad_avg: Option<&mut Tensor>,
+        config: ojas_core::RmspropConfig,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "rmsprop_step";
+        ojas_core::rmsprop_step_dims(
+            param,
+            grad,
+            square_avg,
+            momentum_buf.as_deref(),
+            grad_avg.as_deref(),
+        )?;
+        let exec = self.exec();
+        let mut inputs: Vec<&Tensor> = vec![&*param, grad, &*square_avg];
+        if let Some(buf) = momentum_buf.as_deref() {
+            inputs.push(buf);
+        }
+        if let Some(ga) = grad_avg.as_deref() {
+            inputs.push(ga);
+        }
+        f32_layouts(OP, exec, &inputs)?;
+        crate::optim::rmsprop_in_place(
+            OP,
+            exec,
+            param,
+            grad,
+            square_avg,
+            momentum_buf,
+            grad_avg,
+            config,
+            1.0,
+        )
+    }
+
+    fn rmsprop_step_batch(
+        &self,
+        entries: &mut [ojas_core::RMSpropBatchEntry<'_>],
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "rmsprop_step_batch";
+        ojas_core::rmsprop_step_batch_dims(entries, grad_scale)?;
+        let exec = self.exec();
+        for e in entries.iter() {
+            ojas_core::check_rmsprop(e.config, e.momentum_buf.is_some(), e.grad_avg.is_some())?;
+        }
+        for e in entries.iter_mut() {
+            crate::optim::rmsprop_in_place(
+                OP,
+                exec,
+                e.param,
+                e.grad,
+                e.square_avg,
+                e.momentum_buf.as_deref_mut(),
+                e.grad_avg.as_deref_mut(),
+                e.config,
+                grad_scale,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn adagrad_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        state_sum: &mut Tensor,
+        step: u64,
+        config: ojas_core::AdagradConfig,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "adagrad_step";
+        ojas_core::adagrad_step_dims(param, grad, state_sum)?;
+        let exec = self.exec();
+        f32_layouts(OP, exec, &[&*param, grad, &*state_sum])?;
+        crate::optim::adagrad_in_place(OP, exec, param, grad, state_sum, step, config, 1.0)
+    }
+
+    fn adagrad_step_batch(
+        &self,
+        entries: &mut [ojas_core::AdagradBatchEntry<'_>],
+        step: u64,
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "adagrad_step_batch";
+        ojas_core::adagrad_step_batch_dims(entries, grad_scale)?;
+        let exec = self.exec();
+        for e in entries.iter() {
+            f32_layouts(OP, exec, &[e.param, e.grad, e.state_sum])?;
+            ojas_core::check_adagrad(e.config, step)?;
+        }
+        for e in entries.iter_mut() {
+            crate::optim::adagrad_in_place(
+                OP,
+                exec,
+                e.param,
+                e.grad,
+                e.state_sum,
+                step,
+                e.config,
+                grad_scale,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn grad_scaler_unscale_check(
+        &self,
+        grads: &mut [Tensor],
+        inv_scale: f32,
+    ) -> Result<bool, OjasError> {
+        const OP: &str = "grad_scaler_unscale_check";
+        ojas_core::grad_scaler_unscale_check_dims(grads, inv_scale)?;
+        crate::optim::grad_scaler_unscale_check_in_place(OP, self.exec(), grads, inv_scale)
+    }
     fn muon_ns5_step(
         &self,
         param: &mut Tensor,
@@ -2772,6 +3075,47 @@ impl BackendModule for CpuBackend {
         spec: ojas_core::AffineSpec,
     ) -> Result<Tensor, OjasError> {
         ojas_core::dequantize_affine_bf16_tensors(packed, scales, biases, spec, &self.budget)
+    }
+
+    fn dequant_fp8_bf16(
+        &self,
+        data: &Tensor,
+        scales: &Tensor,
+        spec: ojas_core::Fp8Spec,
+    ) -> Result<Tensor, OjasError> {
+        ojas_core::dequantize_fp8_bf16_tensors(data, scales, spec, &self.budget)
+    }
+
+    fn paged_kv_cache_write(
+        &self,
+        cache_pool: &mut Tensor,
+        src: &Tensor,
+        slot_mapping: &Tensor,
+    ) -> Result<(), OjasError> {
+        crate::kv::paged_kv_cache_write("paged_kv_cache_write", cache_pool, src, slot_mapping)
+    }
+
+    fn paged_attention_forward(
+        &self,
+        q: &Tensor,
+        k_pool: &Tensor,
+        v_pool: &Tensor,
+        block_tables: &Tensor,
+        context_lens: &Tensor,
+        query_offsets: &Tensor,
+        window: Option<usize>,
+    ) -> Result<Tensor, OjasError> {
+        crate::kv::paged_attention_forward(
+            "paged_attention_forward",
+            &self.budget,
+            q,
+            k_pool,
+            v_pool,
+            block_tables,
+            context_lens,
+            query_offsets,
+            window,
+        )
     }
 
     fn linear_q_forward(

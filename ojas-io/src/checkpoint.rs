@@ -8,7 +8,10 @@ use crate::error::IoError;
 use crate::open::open_regular_file;
 use crate::posread::ReadAt;
 use crate::replace::replace_with;
-use ojas_core::{read_prefix, CheckpointV1, DType, DataCursor, NamedBlob, OptimizerCheckpoint};
+use ojas_core::{
+    prefix_bytes_for_version, read_prefix_versioned, CheckpointV1, DType, DataCursor, NamedBlob,
+    OptimizerCheckpoint, CHECKPOINT_VERSION, CHECKPOINT_VERSION_V2,
+};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, Write};
 use std::path::Path;
@@ -182,8 +185,24 @@ fn record_len(b: &NamedBlob) -> Result<u64, IoError> {
     add(n, payload)
 }
 
+/// Select checkpoint v2 when any blob uses an FP8 dtype, otherwise v1.
+fn checkpoint_version_for(ckpt: &CheckpointV1) -> u32 {
+    let any_v2 = ckpt
+        .weights
+        .iter()
+        .chain(&ckpt.optimizer.muon_momentum)
+        .chain(&ckpt.optimizer.adamw_first_moment)
+        .chain(&ckpt.optimizer.adamw_second_moment)
+        .any(|b| b.dtype.requires_checkpoint_v2());
+    if any_v2 {
+        CHECKPOINT_VERSION_V2
+    } else {
+        CHECKPOINT_VERSION
+    }
+}
+
 fn write_to(out: &mut impl Write, ckpt: &CheckpointV1) -> Result<(), IoError> {
-    put(out, &ojas_core::prefix_bytes())?;
+    put(out, &prefix_bytes_for_version(checkpoint_version_for(ckpt)))?;
     write_lp(out, &ckpt.config)?;
     put(out, &ckpt.tokenizer_hash)?;
     put(out, &ckpt.git_sha)?;
@@ -207,9 +226,12 @@ fn decode_reader(reader: &mut impl Read, len: u64) -> Result<CheckpointV1, IoErr
     let mut c = In {
         r: reader,
         left: len,
+        version: CHECKPOINT_VERSION,
     };
     let prefix = c.take_array::<12>()?;
-    read_prefix(&prefix).map_err(|e| IoError::new(e.to_string()))?;
+    c.version = read_prefix_versioned(&prefix)
+        .map_err(|e| IoError::new(e.to_string()))?
+        .version;
     let config = c.take_lp()?;
     let tokenizer_hash = c.take_array::<32>()?;
     let git_sha = c.take_array::<20>()?;
@@ -226,7 +248,7 @@ fn decode_reader(reader: &mut impl Read, len: u64) -> Result<CheckpointV1, IoErr
     if c.left != 0 {
         return Err(IoError::new("trailing bytes after checkpoint"));
     }
-    Ok(CheckpointV1 {
+    let ckpt = CheckpointV1 {
         config,
         tokenizer_hash,
         git_sha,
@@ -239,7 +261,18 @@ fn decode_reader(reader: &mut impl Read, len: u64) -> Result<CheckpointV1, IoErr
         step,
         rng_state,
         data_cursor,
-    })
+    };
+    // One encoding per checkpoint: the writer picks v2 only when a blob
+    // needs it, so a v2 header over v1-only blobs is refused rather than
+    // read and re-encoded as different bytes.
+    let want = checkpoint_version_for(&ckpt);
+    if c.version != want {
+        return Err(IoError::new(format!(
+            "checkpoint version {} but its blobs encode as version {want}",
+            c.version
+        )));
+    }
+    Ok(ckpt)
 }
 
 fn validate_list(what: &str, blobs: &[NamedBlob]) -> Result<(), IoError> {
@@ -333,6 +366,7 @@ const MIN_RECORD_BYTES: u64 = 8 + 4 + 4 + 8 + 8;
 struct In<'a, R: Read> {
     r: &'a mut R,
     left: u64,
+    version: u32,
 }
 
 impl<R: Read> In<'_, R> {
@@ -432,7 +466,8 @@ impl<R: Read> In<'_, R> {
         let name = std::str::from_utf8(&name_bytes)
             .map_err(|e| IoError::new(format!("tensor name is not UTF-8: {e}")))?
             .to_string();
-        let dtype = DType::from_tag(self.u32()?).map_err(|e| IoError::new(e.to_string()))?;
+        let dtype = DType::from_tag_for_version(self.u32()?, self.version)
+            .map_err(|e| IoError::new(e.to_string()))?;
         let rank = self.u32()?;
         let rank_us = usize::try_from(rank).map_err(|_| IoError::new("rank exceeds usize"))?;
         let shape_bytes = u64::from(rank)
@@ -585,7 +620,21 @@ mod tests {
     }
 
     fn random_blobs(rng: &mut Mix, tag: &str) -> Vec<NamedBlob> {
-        let dtypes = [DType::F32, DType::Bf16, DType::F16, DType::U32];
+        let dtypes = [
+            DType::F64,
+            DType::F32,
+            DType::Bf16,
+            DType::F16,
+            DType::Fp8E4M3,
+            DType::Fp8E5M2,
+            DType::I8,
+            DType::I16,
+            DType::I32,
+            DType::I64,
+            DType::U8,
+            DType::U32,
+            DType::Bool,
+        ];
         (0..rng.below(4))
             .map(|i| {
                 let dtype = dtypes[rng.below(dtypes.len())];
@@ -868,6 +917,47 @@ mod tests {
         assert!(err.detail().contains("not a regular file"), "{err}");
         let err = read_checkpoint(&dir.0).unwrap_err();
         assert!(err.detail().contains("not a regular file"), "{err}");
+    }
+
+    #[test]
+    fn all_13_dtypes_round_trip_through_checkpoint_tags() {
+        let all = [
+            DType::F64,
+            DType::F32,
+            DType::Bf16,
+            DType::F16,
+            DType::Fp8E4M3,
+            DType::Fp8E5M2,
+            DType::I8,
+            DType::I16,
+            DType::I32,
+            DType::I64,
+            DType::U8,
+            DType::U32,
+            DType::Bool,
+        ];
+        let mut ckpt = sample();
+        ckpt.weights = all
+            .iter()
+            .enumerate()
+            .map(|(i, &dtype)| NamedBlob {
+                name: format!("w.{dtype:?}"),
+                dtype,
+                shape: vec![2, 3],
+                byte_offset: 0,
+                bytes: vec![(i as u8).wrapping_add(1); 6 * dtype.size()],
+            })
+            .collect();
+        let encoded = encode_checkpoint(&ckpt).unwrap();
+        let decoded = decode_checkpoint(&encoded).unwrap();
+        assert_eq!(decoded, ckpt);
+        for (blob, &expected_dtype) in decoded.weights.iter().zip(all.iter()) {
+            assert_eq!(blob.dtype, expected_dtype);
+            assert_eq!(
+                DType::from_tag(expected_dtype.tag()).unwrap(),
+                expected_dtype
+            );
+        }
     }
 
     #[cfg(unix)]

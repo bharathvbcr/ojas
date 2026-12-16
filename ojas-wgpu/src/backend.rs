@@ -90,7 +90,7 @@
 //! and the Metal HAL may contract multiply-adds (AdamW's first moment: every element equals CPU Fast or the contracted form exactly; max gap to CPU Fast 948 ulp, measured once on one adapter (this Mac's), `tests/parity.rs`). Results match the CPU at a
 //! tolerance and are bit-identical across runs on one device.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ojas_core::{
     accumulate_grad_dims, adamw_step_batch_dims, adamw_step_dims, argmax_rows_dims,
@@ -98,10 +98,11 @@ use ojas_core::{
     causal_conv1d_silu_forward_dims, causal_sdpa_backward_dims, causal_sdpa_forward_dims,
     check_grads_finite_dims, checked_product, clip_grad_norm_dims, clip_scale,
     cross_entropy_mean_backward_dims, cross_entropy_mean_forward_dims, dequant_affine_bf16_dims,
-    embedding_backward_dims, embedding_forward_dims, gated_rms_norm_backward_dims,
-    gated_rms_norm_forward_dims, gdn_log_decay_backward_dims, gdn_log_decay_forward_dims,
-    kv_cache_write_dims, linear_backward_dims, linear_backward_weight_dims, linear_ce_dims,
-    linear_forward_dims, mul_backward_dims, mul_forward_dims, muon_ns5_step_dims,
+    dequant_fp8_bf16_dims, embedding_backward_dims, embedding_forward_dims,
+    gated_rms_norm_backward_dims, gated_rms_norm_forward_dims, gdn_log_decay_backward_dims,
+    gdn_log_decay_forward_dims, kv_cache_write_dims, linear_backward_dims,
+    linear_backward_weight_dims, linear_ce_dims, linear_forward_dims, mul_backward_dims,
+    mul_forward_dims, muon_ns5_step_dims, paged_attention_dims, paged_kv_cache_write_dims,
     per_head_sigmoid_gate_backward_dims, per_head_sigmoid_gate_forward_dims, permute_dims,
     refuse_bf16_pointwise, refuse_bf16_table, require_ns5, residual_add_backward_dims,
     residual_add_forward_dims, rms_norm_backward_dims, rms_norm_forward_dims,
@@ -112,7 +113,7 @@ use ojas_core::{
     value_residual_blend_forward_dims, AdamWConfig, AdamWScalars, AffineGrad, AffineSpec,
     AttentionGrad, AttentionOpts, BackendCapabilities, BackendCore, BackendFloat, BackendId,
     BackendInt, BackendModule, BatchNormOut, Budget, CeChunk, CeGrads, Conv2dParams, ConvGrad,
-    ConvTranspose2dParams, DType, GatedRmsGrad, GdnDecayGrad, LinearCe, MuonNs5Config,
+    ConvTranspose2dParams, DType, Fp8Spec, GatedRmsGrad, GdnDecayGrad, LinearCe, MuonNs5Config,
     Ns5Precision, Numerics, OjasError, OptimizerKind, PartialRopeDims, PerHeadGateGrad, RmsDims,
     RopeDims, RopeLayout, SdpaDims, Tensor, ValueResidualGrad, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C,
     MUON_NS_EPS,
@@ -131,18 +132,20 @@ use ojas_kernels::{
 };
 
 use crate::context::{
-    Binding, Job, Kernel, Slot, View, WgpuBuffer, WgpuContext, FAULT_OPS, HOLD_SLOT_BYTES,
+    Binding, FaultMask, Job, Kernel, Pipe, Slot, View, WgpuBuffer, WgpuContext, FAULT_OPS,
+    HOLD_SLOT_BYTES,
 };
+use crate::ir_lower::{lower_to_wgsl, pack_ir_meta, WgpuIrMode, IR_WG_SIZE, WGPU_IR_CAPS};
 
 /// Largest `k` the `topk_rows` kernel takes. It walks the whole row once per
 /// leader, so its cost grows as `k * cols`; sampling's top-k sits far below
 /// this, and a larger `k` belongs to a sort, not `k` selection rounds.
 pub const WGPU_TOPK_MAX_K: usize = 1024;
 
-/// One fault bit per op, by index. The fault words hold a 128-bit mask
+/// One fault bit per op, by index. The fault words hold a 224-bit mask
 /// ([`FAULT_OPS`]); `OP_NAMES` may grow to that many, and the build refuses
 /// more.
-const OP_NAMES: [&str; 127] = [
+const OP_NAMES: [&str; 134] = [
     "embedding_forward",
     "embedding_backward",
     "linear_forward",
@@ -270,6 +273,13 @@ const OP_NAMES: [&str; 127] = [
     "adamw_step_batch",
     "check_grads_finite",
     "dequant_affine_bf16",
+    "sgd_step",
+    "adam_step",
+    "rmsprop_step",
+    "dequant_fp8_bf16",
+    "paged_kv_cache_write",
+    "paged_attention_forward",
+    "execute_ir",
 ];
 
 const _: () = assert!(
@@ -417,6 +427,13 @@ const HUBER_B: Op = Op(123);
 const ADAM_BATCH: Op = Op(124);
 const CHECK_GRADS_FINITE_OP: Op = Op(125);
 const DEQUANT_AFFINE: Op = Op(126);
+const SGD_OP: Op = Op(127);
+const ADAM_L2_OP: Op = Op(128);
+const RMSPROP_OP: Op = Op(129);
+const DEQUANT_FP8: Op = Op(130);
+const PAGED_KVW: Op = Op(131);
+const PAGED_ATTN: Op = Op(132);
+const EXECUTE_IR: Op = Op(133);
 
 const fn k(module: WgslModule, entry: &'static str, slots: &'static [Slot]) -> Kernel {
     Kernel {
@@ -428,16 +445,26 @@ const fn k(module: WgslModule, entry: &'static str, slots: &'static [Slot]) -> K
 
 use Slot::{R, W};
 use WgslModule::{
-    CachedAttention, Gdn, Gemm, GemmBf16, Hybrid, Layout, Loss, Norm, Optim, Pointwise, Reduce,
+    CachedAttention, Gdn, Gemm, GemmBf16, Hybrid, Layout, Loss, Norm, Optim, PagedKv, Pointwise,
+    Quant, Reduce,
 };
 
 const PERMUTE_K: Kernel = k(Layout, "permute", &[R(2), R(3), W(4)]);
 const KV_WRITE: Kernel = k(Layout, "kv_write", &[R(2), W(4), R(5)]);
 const WIDEN_BF16: Kernel = k(Layout, "widen_bf16", &[R(2), W(4)]);
 const NARROW_BF16: Kernel = k(Layout, "narrow_bf16", &[R(2), W(4)]);
-const DEQUANT_AFFINE_BF16_K: Kernel = k(Layout, "dequant_affine_bf16", &[R(2), R(3), R(5), W(4)]);
 const CATTN_SPLIT: Kernel = k(CachedAttention, "cattn_split", &[R(2), R(3), R(4), W(5)]);
 const CATTN_MERGE: Kernel = k(CachedAttention, "cattn_merge", &[W(6), R(7)]);
+const DEQUANT_AFFINE_K: Kernel = k(Quant, "dequant_affine_bf16_flex", &[R(2), R(3), R(4), W(5)]);
+const DEQUANT_FP8_K: Kernel = k(Quant, "dequant_fp8_bf16", &[R(2), R(3), W(5)]);
+const KV_WRITE_TYPED_K: Kernel = k(PagedKv, "kv_write_typed", &[R(2), R(5), W(8)]);
+const CATTN_TYPED_SPLIT_K: Kernel = k(PagedKv, "cattn_typed_split", &[R(2), R(3), R(4), W(9)]);
+const PAGED_KV_WRITE_K: Kernel = k(PagedKv, "paged_kv_write", &[R(2), R(3), R(5), W(8)]);
+const PAGED_ATTN_K: Kernel = k(
+    PagedKv,
+    "paged_attn",
+    &[R(2), R(3), R(4), R(5), R(6), R(7), W(9)],
+);
 
 const GEMM_NT: Kernel = k(Gemm, "gemm_nt", &[R(2), R(3), W(4)]);
 const GEMM_NN: Kernel = k(Gemm, "gemm_nn", &[R(2), R(3), W(4)]);
@@ -616,6 +643,20 @@ const _: () = assert!(
 );
 const ADAM_CHECK: Kernel = k(Optim, "adam_check", &[R(2), W(5), W(6), W(7), W(8)]);
 const ADAM_APPLY: Kernel = k(Optim, "adam_apply", &[R(2), W(5), W(6), W(7), R(9)]);
+const SGD_CHECK: Kernel = k(Optim, "sgd_check", &[R(2), W(5), W(6), W(8)]);
+const SGD_APPLY: Kernel = k(Optim, "sgd_apply", &[R(2), W(5), W(6), R(9)]);
+const ADAM_L2_CHECK: Kernel = k(Optim, "adam_l2_check", &[R(2), W(5), W(6), W(7), W(8)]);
+const ADAM_L2_APPLY: Kernel = k(Optim, "adam_l2_apply", &[R(2), W(5), W(6), W(7), R(9)]);
+const RMSPROP_CHECK: Kernel = k(
+    Optim,
+    "rmsprop_check",
+    &[R(2), W(5), W(6), W(7), W(8), W(10)],
+);
+const RMSPROP_APPLY: Kernel = k(
+    Optim,
+    "rmsprop_apply",
+    &[R(2), W(5), W(6), W(7), R(9), W(10)],
+);
 const CHECK_GRADS_FINITE: Kernel = k(Optim, "check_grads_finite", &[R(2), W(8)]);
 const MUON_MOMENTUM: Kernel = k(Optim, "muon_momentum", &[R(2), R(3), W(5), W(6)]);
 const MUON_NORMALIZE: Kernel = k(Optim, "muon_normalize", &[R(2), W(5), R(9)]);
@@ -779,6 +820,38 @@ fn bf16_words(op: Op, job: &mut Job<'_>, a: &In<'_>) -> Result<(View, u32), Ojas
     Ok((view, first as u32))
 }
 
+fn fp8_words(job: &mut Job<'_>, a: &In<'_>) -> Result<(View, u32), OjasError> {
+    let off = a.t.byte_offset();
+    let first = off % 4;
+    let words = (first + a.elems).div_ceil(4);
+    let view = view_at(job, a.buf.raw()?, (off - first) as u64, words)?;
+    Ok((view, first as u32))
+}
+
+fn kv_cache_view(op: Op, job: &mut Job<'_>, a: &In<'_>) -> Result<(View, u32), OjasError> {
+    let off = a.t.byte_offset();
+    if !off.is_multiple_of(4) {
+        return Err(shape(
+            op,
+            format!("KV cache byte_offset {off} is not 4-byte aligned"),
+        ));
+    }
+    let (words, tag) = match a.t.dtype() {
+        DType::F32 => (a.elems, 0u32),
+        DType::Bf16 => (a.elems.div_ceil(2), 1u32),
+        DType::Fp8E4M3 => (a.elems.div_ceil(4), 2u32),
+        other => {
+            return Err(OjasError::Dtype {
+                op: op.name(),
+                expected: DType::F32,
+                got: other,
+            });
+        }
+    };
+    let view = view_at(job, a.buf.raw()?, off as u64, words)?;
+    Ok((view, tag))
+}
+
 /// The binding of `elems` words at byte `off` of `raw`: in place when `off`
 /// meets the device's storage-offset alignment, otherwise copied into job
 /// scratch (counted in [`crate::CacheStats::offset_copies`]). `off` is a
@@ -871,11 +944,20 @@ struct RmsBwd<'t> {
     gwb: wgpu::Buffer,
 }
 
+/// Cached lowered IR pipeline entry.
+struct CachedIrPipe {
+    pipe: Arc<Pipe>,
+    entry: &'static str,
+    slots: Vec<Slot>,
+    mode: WgpuIrMode,
+}
+
 /// Device-resident GPU backend. See the module docs for the upload policy.
 #[derive(Clone)]
 pub struct WgpuBackend {
     ctx: WgpuContext,
     budget: Budget,
+    ir_cache: Arc<Mutex<ojas_core::IrPipelineCache<Arc<CachedIrPipe>>>>,
 }
 
 /// Where a GEMM's operands sit in their buffers, and whether C accumulates.
@@ -900,7 +982,35 @@ impl WgpuBackend {
 
     /// Run on an existing context (for example one opened with capped limits).
     pub fn with_context(ctx: WgpuContext, budget: Budget) -> Self {
-        Self { ctx, budget }
+        Self {
+            ctx,
+            budget,
+            ir_cache: Arc::new(Mutex::new(ojas_core::IrPipelineCache::with_defaults())),
+        }
+    }
+
+    /// Replace the IR shader pipeline cache bounds (entry cap, byte cap,
+    /// compile deadline) under Gusset bounded-resource limits.
+    pub fn with_ir_cache_bounds(
+        mut self,
+        max_entries: usize,
+        max_bytes: u64,
+        compile_deadline: Option<std::time::Duration>,
+    ) -> Result<Self, OjasError> {
+        self.ir_cache = Arc::new(Mutex::new(ojas_core::IrPipelineCache::new(
+            max_entries,
+            max_bytes,
+            compile_deadline,
+        )?));
+        Ok(self)
+    }
+
+    /// Snapshot of the bounded IR pipeline cache statistics.
+    pub fn ir_cache_stats(&self) -> ojas_core::IrCacheStats {
+        match self.ir_cache.lock() {
+            Ok(g) => g.stats(),
+            Err(p) => p.into_inner().stats(),
+        }
     }
 
     /// Validate and select the arithmetic contract for this backend.
@@ -937,7 +1047,7 @@ impl WgpuBackend {
     /// the caller itself made ([`WgpuContext::read_observing`]): `Ok` when
     /// both are empty, otherwise [`OjasError::NonFinite`] naming the first
     /// op. The pair's first op, observed earlier, wins over `own`'s.
-    fn fault_error(&self, own: (u128, u32)) -> Result<(), OjasError> {
+    fn fault_error(&self, own: (FaultMask, u32)) -> Result<(), OjasError> {
         let (pending_bits, pending_first) = self.ctx.take_faults();
         let bits = own.0 | pending_bits;
         let first = if pending_first != 0 {
@@ -945,7 +1055,7 @@ impl WgpuBackend {
         } else {
             own.1
         };
-        if bits == 0 && first == 0 {
+        if bits.is_empty() && first == 0 {
             return Ok(());
         }
         // The first op in recording order; the lowest set bit only if the
@@ -982,7 +1092,7 @@ impl WgpuBackend {
     /// [`Self::fault_error`] for a caller that made no read of its own: it
     /// reports, and so consumes, whatever the shared pair holds.
     fn faults(&self) -> Result<(), OjasError> {
-        self.fault_error((0, 0))
+        self.fault_error((FaultMask::ZERO, 0))
     }
 
     /// Placement and contiguity of an operand the op's `ojas_core::shapes`
@@ -1007,6 +1117,176 @@ impl WgpuBackend {
         }
         let elems = t.num_elements()?;
         Ok(In { t, buf, elems })
+    }
+
+    /// Placement check for strided / broadcasted IR operands on this context.
+    /// Does not require contiguity because `ir_meta` carries strides and offsets.
+    fn placed_strided<'t>(&self, op: Op, t: &'t Tensor) -> Result<&'t WgpuBuffer, OjasError> {
+        let placement = |found| OjasError::Placement {
+            op: op.name(),
+            expected: Some(BackendId::Wgpu),
+            found,
+        };
+        let dev = t.device_buffer().ok_or_else(|| placement(None))?;
+        let buf = dev
+            .as_any()
+            .downcast_ref::<WgpuBuffer>()
+            .ok_or_else(|| placement(Some(dev.backend())))?;
+        if !self.ctx.same(buf.context()) {
+            return Err(placement(Some(BackendId::Wgpu)));
+        }
+        Ok(buf)
+    }
+
+    /// Execute a validated [`ojas_core::IrGraph`] on this wgpu device under
+    /// fault id `op`, caching the lowered WGSL pipeline in the bounded
+    /// [`ojas_core::IrPipelineCache`].
+    fn execute_ir_with_op(
+        &self,
+        op: Op,
+        op_name: &'static str,
+        graph: &ojas_core::IrGraph,
+        inputs: &[&Tensor],
+    ) -> Result<Vec<Tensor>, OjasError> {
+        graph.validate(op_name)?;
+        graph.check_capabilities(op_name, &WGPU_IR_CAPS)?;
+        if inputs.len() != graph.inputs.len() {
+            return Err(OjasError::Shape {
+                op: op_name,
+                detail: format!(
+                    "IR graph expects {} inputs, got {}",
+                    graph.inputs.len(),
+                    inputs.len()
+                ),
+            });
+        }
+        let mut in_raws: Vec<wgpu::Buffer> = Vec::with_capacity(inputs.len());
+        for (i, (&t, layout)) in inputs.iter().zip(&graph.inputs).enumerate() {
+            if t.dtype() != layout.dtype {
+                return Err(OjasError::Dtype {
+                    op: op_name,
+                    expected: layout.dtype,
+                    got: t.dtype(),
+                });
+            }
+            let actual = ojas_core::IrLayout::from_tensor(op_name, t)?
+                .broadcast_to(op_name, &graph.out_shape)?;
+            if actual.shape != layout.shape {
+                return Err(OjasError::Shape {
+                    op: op_name,
+                    detail: format!(
+                        "IR input {i} broadcast shape {:?} does not match graph layout {:?}",
+                        actual.shape, layout.shape
+                    ),
+                });
+            }
+            let wb = self.placed_strided(op, t)?;
+            in_raws.push(wb.raw()?.clone());
+        }
+
+        let total_elems = product(op, &graph.out_shape)?;
+        let meta = pack_ir_meta(op_name, graph, total_elems)?;
+
+        let key = graph.cache_key();
+        let cached: Arc<CachedIrPipe> = {
+            let mut cache = self.ir_cache.lock().map_err(|_| OjasError::Backend {
+                id: BackendId::Wgpu,
+                detail: "IR pipeline cache mutex poisoned".to_string(),
+            })?;
+            cache.get_or_compile(op_name, key, Some(&self.budget), || {
+                let lowered = lower_to_wgsl(op_name, graph)?;
+                let est_bytes = (lowered.wgsl.len() as u64)
+                    .saturating_mul(4)
+                    .saturating_add(4096);
+                let pipe = self.ctx.compile_ir_pipe(
+                    op_name,
+                    &lowered.wgsl,
+                    lowered.entry,
+                    &lowered.slots,
+                )?;
+                Ok((
+                    Arc::new(CachedIrPipe {
+                        pipe,
+                        entry: lowered.entry,
+                        slots: lowered.slots,
+                        mode: lowered.mode,
+                    }),
+                    est_bytes,
+                ))
+            })?
+        };
+
+        let mut out_tensors: Vec<Tensor> = Vec::with_capacity(graph.outputs.len());
+        let mut out_raws: Vec<wgpu::Buffer> = Vec::with_capacity(graph.outputs.len());
+        let mut reduce_axis_out_elems = total_elems;
+        for out_spec in &graph.outputs {
+            let (dims, dtype) = match *out_spec {
+                ojas_core::IrOutput::Elementwise { dtype, .. } => (graph.out_shape.clone(), dtype),
+                ojas_core::IrOutput::ReduceAll { dtype, .. } => (vec![1], dtype),
+                ojas_core::IrOutput::ReduceAxis { axis, dtype, .. } => {
+                    let mut d = graph.out_shape.clone();
+                    d.remove(axis);
+                    if d.is_empty() {
+                        d.push(1);
+                    }
+                    reduce_axis_out_elems = product(op, &d)?;
+                    (d, dtype)
+                }
+            };
+            let elems = product(op, &dims)?;
+            let raw_bytes = (elems as u64)
+                .checked_mul(dtype.size() as u64)
+                .ok_or_else(|| overflow(op, "IR output byte length overflows"))?;
+            let padded_bytes = raw_bytes.div_ceil(4) * 4;
+            self.ctx.check_bytes(padded_bytes, &self.budget)?;
+            let charge = self.ctx.reserve(&self.budget, padded_bytes)?;
+            let wb = self
+                .ctx
+                .tensor_buffer(padded_bytes)
+                .map_err(|e| self.refused(e, padded_bytes))?;
+            let raw = wb.raw()?.clone();
+            let t = Tensor::from_device_reserved(Arc::new(wb), &dims, dtype, charge)?;
+            out_tensors.push(t);
+            out_raws.push(raw);
+        }
+
+        let mut job = self.job(op);
+        let meta_buf = job.upload_u32(&meta)?;
+        let mut bufs: Vec<&dyn Binding> = Vec::with_capacity(1 + in_raws.len() + out_raws.len());
+        bufs.push(&meta_buf);
+        for b in &in_raws {
+            bufs.push(b);
+        }
+        for b in &out_raws {
+            bufs.push(b);
+        }
+
+        let (grid, dispatch_count) = match cached.mode {
+            WgpuIrMode::Elementwise1 => (
+                self.groups(total_elems.div_ceil(IR_WG_SIZE as usize))?,
+                u(op, total_elems)?,
+            ),
+            WgpuIrMode::Elementwise2 => (
+                self.groups(total_elems.div_ceil(2).div_ceil(IR_WG_SIZE as usize))?,
+                u(op, total_elems)?,
+            ),
+            WgpuIrMode::ReduceAll => ((1, 1, 1), u(op, total_elems)?),
+            WgpuIrMode::ReduceAxis { .. } => (
+                self.groups(reduce_axis_out_elems.div_ceil(IR_WG_SIZE as usize))?,
+                u(op, reduce_axis_out_elems)?,
+            ),
+        };
+
+        job.dispatch_ir(
+            Arc::clone(&cached.pipe),
+            cached.entry,
+            &cached.slots,
+            &[dispatch_count],
+            &bufs,
+            grid,
+        )?;
+        job.commit()?;
+        Ok(out_tensors)
     }
 
     /// Host copy of a U32 tensor's values, kept since its upload.
@@ -1077,6 +1357,24 @@ impl WgpuBackend {
             .map_err(|e| self.refused(e, bytes))?;
         let raw = wb.raw()?.clone();
         let t = Tensor::from_device_reserved(Arc::new(wb), dims, DType::F32, charge)?;
+        Ok((t, raw))
+    }
+
+    /// A new device BF16 tensor (padded to a 4-byte storage multiple).
+    fn out_bf16(&self, op: Op, dims: &[usize]) -> Result<(Tensor, wgpu::Buffer), OjasError> {
+        let elems = product(op, dims)?;
+        let words = elems.div_ceil(2);
+        let bytes = (words as u64)
+            .checked_mul(4)
+            .ok_or_else(|| overflow(op, "byte length overflows"))?;
+        self.ctx.check_bytes(bytes, &self.budget)?;
+        let charge = self.ctx.reserve(&self.budget, bytes)?;
+        let wb = self
+            .ctx
+            .tensor_buffer(bytes)
+            .map_err(|e| self.refused(e, bytes))?;
+        let raw = wb.raw()?.clone();
+        let t = Tensor::from_device_reserved(Arc::new(wb), dims, DType::Bf16, charge)?;
         Ok((t, raw))
     }
 
@@ -2752,7 +3050,10 @@ fn optimizer_scratch(kind: OptimizerKind, rows: usize, cols: usize) -> Result<u6
             .ok_or_else(overflow)
     };
     match kind {
-        OptimizerKind::AdamW => sum(&[Some(b), Some(16)]),
+        OptimizerKind::AdamW
+        | OptimizerKind::Adam
+        | OptimizerKind::RMSprop
+        | OptimizerKind::Adagrad => sum(&[Some(b), Some(16)]),
         OptimizerKind::MuonNs5 => {
             let r = rows.min(cols) as u64;
             let norm = norm_scratch(1, n.div_ceil(CHUNK as u64));
@@ -2778,7 +3079,9 @@ fn optimizer_scratch(kind: OptimizerKind, rows: usize, cols: usize) -> Result<u6
 /// working trait defaults
 /// (`lend_host`, `scan_f32_grads`, `upload_from`, `causal_sdpa_backward_recompute`,
 /// `linear_accumulate`, `adamw_step_scaled`, `linear_q_forward`,
-/// `linear_q_backward_input`, `autocast_region`).
+/// `linear_q_backward_input`, `autocast_region`, and `adam_step_batch` and
+/// `rmsprop_step_batch`, whose defaults run the native `adam_step` and
+/// `rmsprop_step` once per entry).
 pub const WGPU_SUPPORTED_OPS: &[&str] = &[
     "upload",
     "download",
@@ -2902,8 +3205,13 @@ pub const WGPU_SUPPORTED_OPS: &[&str] = &[
     "clip_grad_norm",
     "adamw_step",
     "adamw_step_batch",
+    "adam_step_batch",
+    "rmsprop_step_batch",
     "check_grads_finite",
     "muon_ns5_step",
+    "sgd_step",
+    "adam_step",
+    "rmsprop_step",
     "sync",
     "accumulate_grad",
     "linear_accumulate",
@@ -2912,7 +3220,10 @@ pub const WGPU_SUPPORTED_OPS: &[&str] = &[
     "linear_cross_entropy_mean",
     "cached_attention_forward",
     "kv_cache_write",
+    "paged_kv_cache_write",
+    "paged_attention_forward",
     "dequant_affine_bf16",
+    "dequant_fp8_bf16",
     "linear_q_forward",
     "linear_q_backward_input",
     "argmax_rows",
@@ -2921,6 +3232,7 @@ pub const WGPU_SUPPORTED_OPS: &[&str] = &[
     "to_bf16",
     "to_f32",
     "autocast_region",
+    "execute_ir",
 ];
 
 impl WgpuBackend {
@@ -2946,6 +3258,15 @@ impl BackendCore for WgpuBackend {
 
     fn capabilities(&self) -> BackendCapabilities {
         Self::CAPABILITIES
+    }
+
+    fn execute_ir(
+        &self,
+        op: &'static str,
+        graph: &ojas_core::IrGraph,
+        inputs: &[&Tensor],
+    ) -> Result<Vec<Tensor>, OjasError> {
+        self.execute_ir_with_op(EXECUTE_IR, op, graph, inputs)
     }
 
     /// For GEMM (`linear_forward`, `linear_backward`) and SDPA
@@ -3115,7 +3436,7 @@ impl BackendCore for WgpuBackend {
         };
         let owner = buf.owner();
         let raw = buf.raw()?;
-        let mut seen = (0u128, 0u32);
+        let mut seen = (FaultMask::ZERO, 0u32);
         let read = tensor.to_host_via(&self.budget, |offset, len| {
             let (bytes, bits, first) = owner.read_observing(raw, offset as u64, len as u64)?;
             seen.0 |= bits;
@@ -3131,7 +3452,7 @@ impl BackendCore for WgpuBackend {
             }
             Err(err) => {
                 // An `Err` carries no mask: what earlier pieces saw is deferred.
-                if seen != (0, 0) {
+                if seen != (FaultMask::ZERO, 0) {
                     owner.defer_faults(seen.0, seen.1);
                 }
                 Err(err)
@@ -4690,6 +5011,187 @@ impl BackendModule for WgpuBackend {
         Ok(())
     }
 
+    fn sgd_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        momentum_buf: Option<&mut Tensor>,
+        step: u64,
+        config: ojas_core::SgdConfig,
+    ) -> Result<(), OjasError> {
+        let op = SGD_OP;
+        let n = ojas_core::sgd_step_dims(param, grad, momentum_buf.as_deref())?;
+        self.placed(op, param)?;
+        let gv = self.placed(op, grad)?;
+        if let Some(buf) = momentum_buf.as_deref() {
+            self.placed(op, buf)?;
+        }
+        ojas_core::check_sgd(config, momentum_buf.is_some())?;
+        let grid = self.lanes(n)?;
+        let use_mom = config.momentum != 0.0;
+        let flags = u32::from(config.weight_decay != 0.0)
+            | (u32::from(use_mom) << 1)
+            | (u32::from(step == 0) << 2)
+            | (u32::from(config.nesterov) << 3);
+        let words = [
+            u(op, n)?,
+            (config.lr as f32).to_bits(),
+            (config.momentum as f32).to_bits(),
+            ((1.0 - config.dampening) as f32).to_bits(),
+            (config.weight_decay as f32).to_bits(),
+            flags,
+        ];
+        let pb = exclusive(op, param)?;
+        let mb = if use_mom {
+            Some(exclusive(op, momentum_buf.expect("checked"))?)
+        } else {
+            None
+        };
+        self.refuse_if_pending()?;
+        let mut job = self.job(op);
+        let gb = bind(op, &mut job, &gv)?;
+        let status = job.scratch(16)?;
+        job.clear(&status);
+        let dummy = if mb.is_none() {
+            Some(job.scratch(4)?)
+        } else {
+            None
+        };
+        let mb_ref = mb.as_ref().or(dummy.as_ref()).expect("bound");
+        job.dispatch(&SGD_CHECK, &words, &[&gb, &pb, mb_ref, &status], grid)?;
+        job.dispatch(&SGD_APPLY, &words, &[&gb, &pb, mb_ref, &status], grid)?;
+        job.commit()
+    }
+
+    fn adam_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        moment1: &mut Tensor,
+        moment2: &mut Tensor,
+        step: u64,
+        config: ojas_core::AdamConfig,
+    ) -> Result<(), OjasError> {
+        let op = ADAM_L2_OP;
+        let n = ojas_core::adam_step_dims(param, grad, moment1, moment2)?;
+        self.placed(op, param)?;
+        let gv = self.placed(op, grad)?;
+        self.placed(op, moment1)?;
+        self.placed(op, moment2)?;
+        let s = AdamWScalars::from_adam(config, step)?;
+        let grid = self.lanes(n)?;
+        let flags = u32::from(config.weight_decay != 0.0) | (u32::from(s.lerp_low_f32()) << 1);
+        let words = [
+            u(op, n)?,
+            (s.step_size as f32).to_bits(),
+            (s.bc2_sqrt as f32).to_bits(),
+            (s.eps as f32).to_bits(),
+            s.lerp_high_f32().to_bits(),
+            s.lerp_weight_f32().to_bits(),
+            (s.beta2 as f32).to_bits(),
+            (s.one_minus_b2 as f32).to_bits(),
+            (config.weight_decay as f32).to_bits(),
+            flags,
+        ];
+        let pb = exclusive(op, param)?;
+        let mb = exclusive(op, moment1)?;
+        let vb = exclusive(op, moment2)?;
+        self.refuse_if_pending()?;
+        let mut job = self.job(op);
+        let gb = bind(op, &mut job, &gv)?;
+        let status = job.scratch(16)?;
+        job.clear(&status);
+        job.dispatch(&ADAM_L2_CHECK, &words, &[&gb, &pb, &mb, &vb, &status], grid)?;
+        job.dispatch(&ADAM_L2_APPLY, &words, &[&gb, &pb, &mb, &vb, &status], grid)?;
+        job.commit()
+    }
+
+    fn rmsprop_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        square_avg: &mut Tensor,
+        momentum_buf: Option<&mut Tensor>,
+        grad_avg: Option<&mut Tensor>,
+        config: ojas_core::RmspropConfig,
+    ) -> Result<(), OjasError> {
+        let op = RMSPROP_OP;
+        let n = ojas_core::rmsprop_step_dims(
+            param,
+            grad,
+            square_avg,
+            momentum_buf.as_deref(),
+            grad_avg.as_deref(),
+        )?;
+        self.placed(op, param)?;
+        let gv = self.placed(op, grad)?;
+        self.placed(op, square_avg)?;
+        if let Some(buf) = momentum_buf.as_deref() {
+            self.placed(op, buf)?;
+        }
+        if let Some(ga) = grad_avg.as_deref() {
+            self.placed(op, ga)?;
+        }
+        ojas_core::check_rmsprop(config, momentum_buf.is_some(), grad_avg.is_some())?;
+        let grid = self.lanes(n)?;
+        let use_mom = config.momentum > 0.0;
+        let flags = u32::from(config.weight_decay != 0.0)
+            | (u32::from(use_mom) << 1)
+            | (u32::from(config.centered) << 2);
+        let words = [
+            u(op, n)?,
+            (config.lr as f32).to_bits(),
+            (config.alpha as f32).to_bits(),
+            ((1.0 - config.alpha) as f32).to_bits(),
+            (config.eps as f32).to_bits(),
+            (config.weight_decay as f32).to_bits(),
+            (config.momentum as f32).to_bits(),
+            flags,
+        ];
+        let pb = exclusive(op, param)?;
+        let vb = exclusive(op, square_avg)?;
+        let mb = if use_mom {
+            Some(exclusive(op, momentum_buf.expect("checked"))?)
+        } else {
+            None
+        };
+        let gab = if config.centered {
+            Some(exclusive(op, grad_avg.expect("checked"))?)
+        } else {
+            None
+        };
+        self.refuse_if_pending()?;
+        let mut job = self.job(op);
+        let gb = bind(op, &mut job, &gv)?;
+        let status = job.scratch(16)?;
+        job.clear(&status);
+        let dummy_m = if mb.is_none() {
+            Some(job.scratch(4)?)
+        } else {
+            None
+        };
+        let dummy_g = if gab.is_none() {
+            Some(job.scratch(4)?)
+        } else {
+            None
+        };
+        let mb_ref = mb.as_ref().or(dummy_m.as_ref()).expect("bound");
+        let gab_ref = gab.as_ref().or(dummy_g.as_ref()).expect("bound");
+        job.dispatch(
+            &RMSPROP_CHECK,
+            &words,
+            &[&gb, &pb, &vb, mb_ref, &status, gab_ref],
+            grid,
+        )?;
+        job.dispatch(
+            &RMSPROP_APPLY,
+            &words,
+            &[&gb, &pb, &vb, mb_ref, &status, gab_ref],
+            grid,
+        )?;
+        job.commit()
+    }
+
     /// Newton-Schulz with the CPU reference's semantics: Nesterov
     /// momentum, Frobenius normalization with [`MUON_NS_EPS`] added to the
     /// norm, five steps with [`MUON_NS5_A`]/[`MUON_NS5_B`]/[`MUON_NS5_C`] on
@@ -4874,15 +5376,7 @@ impl BackendModule for WgpuBackend {
         let per_dst = product(op, &[dims.capacity, row])?;
         u(op, product(op, &[dims.batch, per_dst])?)?;
         let n = sv.elems;
-        let grid = self.lanes(n)?;
-        let words = [
-            u(op, n)?,
-            u(op, per_src)?,
-            u(op, per_dst)?,
-            u(op, at % dims.capacity)?,
-            u(op, row)?,
-            u(op, dims.capacity)?,
-        ];
+        let cache_dtype = cache.dtype();
         let cb = exclusive(op, cache)?;
         let mut job = self.job(op);
         let sb = bind(op, &mut job, &sv)?;
@@ -4890,53 +5384,60 @@ impl BackendModule for WgpuBackend {
         job.local_fault(&status);
         self.check_finite(op, &mut job, &sb, n)?;
         job.global_fault();
-        job.dispatch(&KV_WRITE, &words, &[&sb, &cb, &status], grid)?;
+        match cache_dtype {
+            DType::F32 => {
+                let grid = self.lanes(n)?;
+                let words = [
+                    u(op, n)?,
+                    u(op, per_src)?,
+                    u(op, per_dst)?,
+                    u(op, at % dims.capacity)?,
+                    u(op, row)?,
+                    u(op, dims.capacity)?,
+                ];
+                job.dispatch(&KV_WRITE, &words, &[&sb, &cb, &status], grid)?;
+            }
+            DType::Bf16 | DType::Fp8E4M3 => {
+                let (dtype_tag, epw) = match cache_dtype {
+                    DType::Bf16 => (1u32, 2usize),
+                    DType::Fp8E4M3 => (2u32, 4usize),
+                    _ => unreachable!(),
+                };
+                if !row.is_multiple_of(epw) {
+                    return Err(OjasError::Unsupported {
+                        op: op.name(),
+                        detail: format!(
+                            "wgpu {cache_dtype:?} kv_cache_write requires kv_heads * head_dim ({row}) \
+                             to be a multiple of {epw}"
+                        ),
+                    });
+                }
+                let row_words = row / epw;
+                let per_src_words = product(op, &[dims.new, row_words])?;
+                let per_dst_words = product(op, &[dims.capacity, row_words])?;
+                let total_words = product(op, &[dims.batch, per_src_words])?;
+                let grid = self.lanes(total_words)?;
+                let words = [
+                    u(op, total_words)?,
+                    u(op, per_src_words)?,
+                    u(op, per_dst_words)?,
+                    u(op, at % dims.capacity)?,
+                    u(op, row_words)?,
+                    u(op, dims.capacity)?,
+                    dtype_tag,
+                    epw as u32,
+                ];
+                job.dispatch(&KV_WRITE_TYPED_K, &words, &[&sb, &status, &cb], grid)?;
+            }
+            other => {
+                return Err(OjasError::Dtype {
+                    op: op.name(),
+                    expected: DType::F32,
+                    got: other,
+                });
+            }
+        }
         job.commit()
-    }
-
-    /// MLX-exact affine Q4/Q8 group-64 dequantisation to packed bf16.
-    /// Non-finite scales, biases, or overflowing bf16 outputs raise the
-    /// device fault word under `dequant_affine_bf16` at the next sync point.
-    fn dequant_affine_bf16(
-        &self,
-        packed: &Tensor,
-        scales: &Tensor,
-        biases: &Tensor,
-        spec: AffineSpec,
-    ) -> Result<Tensor, OjasError> {
-        let op = DEQUANT_AFFINE;
-        let dims = dequant_affine_bf16_dims(packed, scales, biases, spec)?;
-        let p = self.placed(op, packed)?;
-        let s = self.placed(op, scales)?;
-        let b = self.placed(op, biases)?;
-        let elems = product(op, &[dims.rows, dims.cols])?;
-        let out_words = elems / 2;
-        let bytes = (out_words as u64) * 4;
-        self.ctx.check_bytes(bytes, &self.budget)?;
-        let charge = self.budget.try_reserve(bytes)?;
-        let wb = self
-            .ctx
-            .tensor_buffer(bytes)
-            .map_err(|e| self.refused(e, bytes))?;
-        let raw_out = wb.raw()?.clone();
-        let out = Tensor::from_device_reserved(
-            Arc::new(wb),
-            &[dims.rows, dims.cols],
-            DType::Bf16,
-            charge,
-        )?;
-        let mut job = self.job(op);
-        let p_view = bind(op, &mut job, &p)?;
-        let (s_view, s_first) = bf16_words(op, &mut job, &s)?;
-        let (b_view, b_first) = bf16_words(op, &mut job, &b)?;
-        job.dispatch(
-            &DEQUANT_AFFINE_BF16_K,
-            &[u(op, out_words)?, spec.bits().bits(), s_first, b_first],
-            &[&p_view, &s_view, &b_view, &raw_out],
-            self.lanes(out_words)?,
-        )?;
-        job.commit()?;
-        Ok(out)
     }
 
     /// Mean cross-entropy of `input @ weight^T` with at most `chunk.rows x
@@ -5178,26 +5679,315 @@ impl BackendModule for WgpuBackend {
             0,
             u(op, dims.window.unwrap_or(0))?,
             u(op, origin)?,
+            0,
         ];
         let (y, yb) = self.out(op, qv.shape())?;
         let mut job = self.job(op);
         let qb = bind(op, &mut job, &qv)?;
-        let kb = bind(op, &mut job, &kv)?;
-        let vb = bind(op, &mut job, &vv)?;
         let part = job.scratch((partial as u64) * 4)?;
-        let mut first = 0u32;
-        while first < row_heads_g {
-            let count = (row_heads_g - first).min(max);
-            words[10] = first;
-            job.dispatch(
-                &CATTN_SPLIT,
-                &words,
-                &[&qb, &kb, &vb, &part],
-                (splits_g, count, batch_g),
-            )?;
-            job.dispatch(&CATTN_MERGE, &words, &[&yb, &part], (count, batch_g, 1))?;
-            first += count;
+        if k_cache.dtype() == DType::F32 {
+            let kb = bind(op, &mut job, &kv)?;
+            let vb = bind(op, &mut job, &vv)?;
+            let mut first = 0u32;
+            while first < row_heads_g {
+                let count = (row_heads_g - first).min(max);
+                words[10] = first;
+                job.dispatch(
+                    &CATTN_SPLIT,
+                    &words[..13],
+                    &[&qb, &kb, &vb, &part],
+                    (splits_g, count, batch_g),
+                )?;
+                job.dispatch(
+                    &CATTN_MERGE,
+                    &words[..13],
+                    &[&yb, &part],
+                    (count, batch_g, 1),
+                )?;
+                first += count;
+            }
+        } else {
+            let (kb, dtype_tag) = kv_cache_view(op, &mut job, &kv)?;
+            let (vb, _) = kv_cache_view(op, &mut job, &vv)?;
+            words[13] = dtype_tag;
+            let mut first = 0u32;
+            while first < row_heads_g {
+                let count = (row_heads_g - first).min(max);
+                words[10] = first;
+                job.dispatch(
+                    &CATTN_TYPED_SPLIT_K,
+                    &words,
+                    &[&qb, &kb, &vb, &part],
+                    (splits_g, count, batch_g),
+                )?;
+                job.dispatch(
+                    &CATTN_MERGE,
+                    &words[..13],
+                    &[&yb, &part],
+                    (count, batch_g, 1),
+                )?;
+                first += count;
+            }
         }
+        job.commit()?;
+        Ok(y)
+    }
+
+    fn dequant_affine_bf16(
+        &self,
+        packed: &Tensor,
+        scales: &Tensor,
+        biases: &Tensor,
+        spec: AffineSpec,
+    ) -> Result<Tensor, OjasError> {
+        let op = DEQUANT_AFFINE;
+        let dims = dequant_affine_bf16_dims(packed, scales, biases, spec)?;
+        let pv = self.placed(op, packed)?;
+        let sv = self.placed(op, scales)?;
+        let bv = self.placed(op, biases)?;
+        let elems = product(op, &[dims.rows, dims.cols])?;
+        let pairs = elems.div_ceil(2);
+        let grid = self.lanes(pairs)?;
+        let (y, yb) = self.out_bf16(op, &[dims.rows, dims.cols])?;
+        let mut job = self.job(op);
+        let pb = bind(op, &mut job, &pv)?;
+        let (sb, s_off) = bf16_words(op, &mut job, &sv)?;
+        let (bb, b_off) = bf16_words(op, &mut job, &bv)?;
+        let words = [
+            u(op, pairs)?,
+            u(op, dims.rows)?,
+            u(op, dims.cols)?,
+            spec.bits().bits(),
+            spec.group_size() as u32,
+            u(op, dims.words)?,
+            u(op, dims.groups)?,
+            0u32,
+            s_off,
+            b_off,
+        ];
+        job.dispatch(&DEQUANT_AFFINE_K, &words, &[&pb, &sb, &bb, &yb], grid)?;
+        job.commit()?;
+        Ok(y)
+    }
+
+    fn dequant_fp8_bf16(
+        &self,
+        data: &Tensor,
+        scales: &Tensor,
+        spec: Fp8Spec,
+    ) -> Result<Tensor, OjasError> {
+        let op = DEQUANT_FP8;
+        let dims = dequant_fp8_bf16_dims(data, scales, spec)?;
+        let dv = self.placed(op, data)?;
+        let sv = self.placed(op, scales)?;
+        let elems = product(op, &[dims.rows, dims.cols])?;
+        let pairs = elems.div_ceil(2);
+        let grid = self.lanes(pairs)?;
+        let (y, yb) = self.out_bf16(op, &[dims.rows, dims.cols])?;
+        let mut job = self.job(op);
+        let (db, d_off) = fp8_words(&mut job, &dv)?;
+        let (sb, s_off) = bf16_words(op, &mut job, &sv)?;
+        let words = [
+            u(op, pairs)?,
+            u(op, elems)?,
+            u(op, dims.cols)?,
+            u(op, spec.group_size())?,
+            u(op, dims.groups)?,
+            d_off,
+            s_off,
+        ];
+        job.dispatch(&DEQUANT_FP8_K, &words, &[&db, &sb, &yb], grid)?;
+        job.commit()?;
+        Ok(y)
+    }
+
+    fn paged_kv_cache_write(
+        &self,
+        pool: &mut Tensor,
+        src: &Tensor,
+        slot_mapping: &Tensor,
+    ) -> Result<(), OjasError> {
+        let op = PAGED_KVW;
+        let dims = paged_kv_cache_write_dims(pool, src, slot_mapping)?;
+        self.placed(op, pool)?;
+        let sv = self.placed(op, src)?;
+        let smv = self.placed(op, slot_mapping)?;
+        let total_slots = product(op, &[dims.num_blocks, dims.block_size])?;
+        let slots = self.ids(op, &smv)?;
+        for (t, &slot) in slots.iter().enumerate() {
+            if (slot as usize) >= total_slots {
+                return Err(OjasError::OutOfRange {
+                    op: op.name(),
+                    detail: format!(
+                        "slot_mapping[{t}] = {slot} is outside total pool slots {total_slots}"
+                    ),
+                });
+            }
+        }
+        let row = product(op, &[dims.kv_heads, dims.head_dim])?;
+        let pool_dtype = pool.dtype();
+        let (dtype_tag, epw) = match pool_dtype {
+            DType::F32 => (0u32, 1usize),
+            DType::Bf16 => (1u32, 2usize),
+            DType::Fp8E4M3 => (2u32, 4usize),
+            other => {
+                return Err(OjasError::Dtype {
+                    op: op.name(),
+                    expected: DType::F32,
+                    got: other,
+                });
+            }
+        };
+        if !row.is_multiple_of(epw) {
+            return Err(OjasError::Unsupported {
+                op: op.name(),
+                detail: format!(
+                    "wgpu {pool_dtype:?} paged_kv_cache_write requires kv_heads * head_dim ({row}) \
+                     to be a multiple of {epw}"
+                ),
+            });
+        }
+        let row_words = row / epw;
+        let total_words = product(op, &[dims.num_tokens, row_words])?;
+        let grid = self.lanes(total_words)?;
+        let pb = exclusive(op, pool)?;
+        let mut job = self.job(op);
+        let sb = bind(op, &mut job, &sv)?;
+        let smb = bind(op, &mut job, &smv)?;
+        let status = job.scratch(HOLD_SLOT_BYTES)?;
+        job.local_fault(&status);
+        self.check_finite(op, &mut job, &sb, sv.elems)?;
+        job.global_fault();
+        let words = [
+            u(op, total_words)?,
+            u(op, row_words)?,
+            dtype_tag,
+            epw as u32,
+        ];
+        job.dispatch(&PAGED_KV_WRITE_K, &words, &[&sb, &smb, &status, &pb], grid)?;
+        job.commit()
+    }
+
+    fn paged_attention_forward(
+        &self,
+        q: &Tensor,
+        k_pool: &Tensor,
+        v_pool: &Tensor,
+        block_tables: &Tensor,
+        context_lens: &Tensor,
+        query_offsets: &Tensor,
+        window: Option<usize>,
+    ) -> Result<Tensor, OjasError> {
+        let op = PAGED_ATTN;
+        let dims = paged_attention_dims(
+            q,
+            k_pool,
+            v_pool,
+            block_tables,
+            context_lens,
+            query_offsets,
+            window,
+        )?;
+        let head_dim = u(op, dims.head_dim)?;
+        if head_dim > ATTENTION_MAX_HEAD_DIM {
+            return Err(OjasError::UnsupportedHeadDim {
+                head_dim,
+                limit: ATTENTION_MAX_HEAD_DIM,
+            });
+        }
+        let scale = sdpa_scale(head_dim)?;
+        let qv = self.placed(op, q)?;
+        let kv = self.placed(op, k_pool)?;
+        let vv = self.placed(op, v_pool)?;
+        let btv = self.placed(op, block_tables)?;
+        let clv = self.placed(op, context_lens)?;
+        let qov = self.placed(op, query_offsets)?;
+
+        // Validate indices on the host shadow copies before dispatching.
+        let bt = self.ids(op, &btv)?;
+        let cl = self.ids(op, &clv)?;
+        let qo = self.ids(op, &qov)?;
+        if qo[0] != 0 || qo[dims.num_seqs] as usize != dims.total_q {
+            return Err(OjasError::OutOfRange {
+                op: op.name(),
+                detail: format!(
+                    "query_offsets must start at 0 and end at total_q {}, got [{}..{}]",
+                    dims.total_q, qo[0], qo[dims.num_seqs]
+                ),
+            });
+        }
+        let max_ctx = product(op, &[dims.max_blocks_per_seq, dims.block_size])?;
+        for s in 0..dims.num_seqs {
+            let q_start = qo[s] as usize;
+            let q_end = qo[s + 1] as usize;
+            if q_end < q_start {
+                return Err(OjasError::OutOfRange {
+                    op: op.name(),
+                    detail: format!("query_offsets not monotonic at seq {s}: {q_start} > {q_end}"),
+                });
+            }
+            let tq = q_end - q_start;
+            let ctx_len = cl[s] as usize;
+            if ctx_len < tq {
+                return Err(OjasError::OutOfRange {
+                    op: op.name(),
+                    detail: format!("seq {s}: context_len {ctx_len} < query count {tq}"),
+                });
+            }
+            if ctx_len > max_ctx {
+                return Err(OjasError::OutOfRange {
+                    op: op.name(),
+                    detail: format!(
+                        "seq {s}: context_len {ctx_len} exceeds block table capacity {max_ctx}"
+                    ),
+                });
+            }
+            if tq > 0 {
+                let needed_blocks = ctx_len.div_ceil(dims.block_size);
+                let bt_base = s * dims.max_blocks_per_seq;
+                for lb in 0..needed_blocks {
+                    let blk = bt[bt_base + lb] as usize;
+                    if blk >= dims.num_blocks {
+                        return Err(OjasError::OutOfRange {
+                            op: op.name(),
+                            detail: format!(
+                                "block_tables[{s}, {lb}] = {blk} >= num_blocks {}",
+                                dims.num_blocks
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
+        let total_rows = product(op, &[dims.total_q, dims.heads])?;
+        let grid = self.groups(total_rows)?;
+        let (y, yb) = self.out(op, qv.shape())?;
+        let mut job = self.job(op);
+        let qb = bind(op, &mut job, &qv)?;
+        let (kb, dtype_tag) = kv_cache_view(op, &mut job, &kv)?;
+        let (vb, _) = kv_cache_view(op, &mut job, &vv)?;
+        let btb = bind(op, &mut job, &btv)?;
+        let clb = bind(op, &mut job, &clv)?;
+        let qob = bind(op, &mut job, &qov)?;
+        let words = [
+            u(op, total_rows)?,
+            u(op, dims.heads)?,
+            u(op, dims.kv_heads)?,
+            head_dim,
+            u(op, dims.block_size)?,
+            u(op, dims.max_blocks_per_seq)?,
+            scale.to_bits(),
+            u(op, dims.window.unwrap_or(0))?,
+            dtype_tag,
+            u(op, dims.num_seqs)?,
+        ];
+        job.dispatch(
+            &PAGED_ATTN_K,
+            &words,
+            &[&qb, &kb, &vb, &btb, &clb, &qob, &yb],
+            grid,
+        )?;
         job.commit()?;
         Ok(y)
     }
@@ -5672,16 +6462,18 @@ mod tests {
             .upload(&Tensor::from_f32(&[1.0, f32::NAN], &[2], &budget).unwrap())
             .unwrap();
         let buf = raw_of(&bad);
-        for id in [1, 31, 32, 33, 63, 64, 65, 95, 96, 97, 127, FAULT_OPS] {
+        for id in [
+            1, 31, 32, 33, 63, 64, 65, 95, 96, 97, 127, 128, 129, 192, FAULT_OPS,
+        ] {
             raise_as(&gpu, id, &buf, 2);
             gpu.ctx.sync().unwrap();
             let (bits, first) = gpu.ctx.take_faults();
-            assert_eq!(bits, 1u128 << (id - 1), "id {id}: mask {bits:#x}");
+            assert_eq!(bits, FaultMask::bit(id), "id {id}: mask {bits:#x}");
             assert_eq!(first, id, "id {id}");
         }
         // Every read released exactly what it saw: nothing is held over.
         gpu.ctx.sync().unwrap();
-        assert_eq!(gpu.ctx.take_faults(), (0, 0));
+        assert_eq!(gpu.ctx.take_faults(), (FaultMask::ZERO, 0));
     }
 
     #[test]
@@ -5699,7 +6491,7 @@ mod tests {
         raise_as(&a, id, &raw_of(&bad), 2);
         // A's read observes the fault and hands it to A.
         let seen = a.ctx.sync_observed().unwrap();
-        assert_eq!(seen, (1u128 << (id - 1), id));
+        assert_eq!(seen, (FaultMask::bit(id), id));
         // Another clone syncs before A reports: the observation is A's, not
         // shared, so B is not told it and the pair holds nothing to take.
         let other = std::thread::scope(|s| s.spawn(|| b.sync()).join().unwrap());
@@ -5811,9 +6603,9 @@ mod tests {
             .upload(&Tensor::from_f32(&[1.0, f32::NAN], &[2], &budget).unwrap())
             .unwrap();
         let buf = raw_of(&bad);
-        let ids = [1u32, 9, 33, 64, 65, 97, 128];
+        let ids = [1u32, 9, 33, 64, 65, 97, 128, 129, FAULT_OPS];
         let done = AtomicBool::new(false);
-        let mut reports: Vec<(u128, u32)> = Vec::new();
+        let mut reports: Vec<(FaultMask, u32)> = Vec::new();
         std::thread::scope(|s| {
             let syncers: Vec<_> = (0..3)
                 .map(|_| {
@@ -5849,14 +6641,24 @@ mod tests {
         });
         gpu.ctx.sync().unwrap();
         reports.push(gpu.ctx.take_faults());
-        let raised: u128 = ids.iter().fold(0, |m, id| m | 1u128 << (id - 1));
-        let mut union = 0u128;
+        let raised = ids
+            .iter()
+            .fold(FaultMask::ZERO, |m, &id| m | FaultMask::bit(id));
+        let mut union = FaultMask::ZERO;
         for (bits, first) in reports {
-            assert_eq!(bits == 0, first == 0, "torn pair ({bits:#x}, {first})");
+            assert_eq!(
+                bits.is_empty(),
+                first == 0,
+                "torn pair ({bits:#x}, {first})"
+            );
             if first != 0 {
-                assert_ne!(bits & (1u128 << (first - 1)), 0, "{first} not in {bits:#x}");
+                assert!(bits.contains_bit(first), "{first} not in {bits:#x}");
             }
-            assert_eq!(bits & !raised, 0, "a fault nobody raised: {bits:#x}");
+            assert_eq!(
+                bits & !raised,
+                FaultMask::ZERO,
+                "a fault nobody raised: {bits:#x}"
+            );
             union |= bits;
         }
         assert_eq!(union, raised, "a raised fault was never reported");
@@ -5905,7 +6707,7 @@ mod tests {
                 "{r:?}"
             );
         }
-        assert_eq!(gpu.ctx.take_faults(), (0, 0));
+        assert_eq!(gpu.ctx.take_faults(), (FaultMask::ZERO, 0));
     }
 
     #[test]
@@ -5952,7 +6754,7 @@ mod tests {
                 "{r:?}"
             );
         }
-        assert_eq!(gpu.ctx.take_faults(), (0, 0));
+        assert_eq!(gpu.ctx.take_faults(), (FaultMask::ZERO, 0));
     }
 
     #[test]

@@ -33,6 +33,10 @@ const REFUSED_ON_CPU_UNTIL_IMPLEMENTED: &[&str] = &[];
 /// not classified here.
 const OUTSIDE_THE_SAM_SET: &[&str] = &[
     "accumulate_grad",
+    "adagrad_step",
+    "adagrad_step_batch",
+    "adam_step",
+    "adam_step_batch",
     "adamw_step",
     "adamw_step_scaled",
     "adamw_step_batch",
@@ -45,8 +49,12 @@ const OUTSIDE_THE_SAM_SET: &[&str] = &[
     "capabilities",
     "cast_bf16",
     "cast_f16",
+    "cast_fp8_e4m3",
+    "cast_fp8_e5m2",
     "causal_conv1d_silu_backward",
     "causal_conv1d_silu_forward",
+    "causal_conv1d_silu_packed_backward",
+    "causal_conv1d_silu_packed_forward",
     "causal_sdpa_backward",
     "causal_sdpa_backward_recompute",
     "causal_sdpa_forward",
@@ -57,13 +65,16 @@ const OUTSIDE_THE_SAM_SET: &[&str] = &[
     "cross_entropy_mean_backward",
     "cross_entropy_mean_forward",
     "dequant_affine_bf16",
+    "dequant_fp8_bf16",
     "download",
     "embedding_backward",
     "embedding_forward",
+    "execute_ir",
     "gated_rms_norm_backward",
     "gated_rms_norm_forward",
     "gdn_log_decay_backward",
     "gdn_log_decay_forward",
+    "grad_scaler_unscale_check",
     "id",
     "kv_cache_write",
     "lend_host",
@@ -82,6 +93,8 @@ const OUTSIDE_THE_SAM_SET: &[&str] = &[
     "native_f16_compute",
     "numerics",
     "optimizer_scratch_bytes",
+    "paged_attention_forward",
+    "paged_kv_cache_write",
     "per_head_sigmoid_gate_backward",
     "per_head_sigmoid_gate_backward_saved",
     "per_head_sigmoid_gate_forward",
@@ -94,12 +107,15 @@ const OUTSIDE_THE_SAM_SET: &[&str] = &[
     "rms_qk_norm_backward",
     "rms_qk_norm_forward",
     "rms_qkv_norm_forward",
+    "rmsprop_step",
+    "rmsprop_step_batch",
     "rope_half_split_backward",
     "rope_half_split_forward",
     "rope_partial_backward",
     "rope_partial_forward",
     "scale_grad",
     "scan_f32_grads",
+    "sgd_step",
     "sigmoid_backward",
     "sigmoid_forward",
     "silu_backward",
@@ -108,6 +124,8 @@ const OUTSIDE_THE_SAM_SET: &[&str] = &[
     "to_bf16",
     "to_f16",
     "to_f32",
+    "to_fp8_e4m3",
+    "to_fp8_e5m2",
     "topk_rows",
     "upload",
     "upload_from",
@@ -169,7 +187,9 @@ fn round_scalar(mode: AutocastMode, v: f32) -> f32 {
     match mode {
         AutocastMode::Bf16 => round_f32_to_bf16(v),
         AutocastMode::F16 => round_f32_to_f16(v),
-        AutocastMode::Off => unreachable!("check runs with a half-precision mode"),
+        AutocastMode::Off | AutocastMode::Fp8 => {
+            unreachable!("check runs with a half-precision mode")
+        }
     }
 }
 
@@ -649,7 +669,9 @@ fn tagged_at<B: Backend>(
                 match mode {
                     AutocastMode::Bf16 => auto.cast_bf16(t).unwrap(),
                     AutocastMode::F16 => auto.cast_f16(t).unwrap(),
-                    AutocastMode::Off => unreachable!("check runs with a half-precision mode"),
+                    AutocastMode::Off | AutocastMode::Fp8 => {
+                        unreachable!("check runs with a half-precision mode")
+                    }
                 }
             } else {
                 t.clone()
@@ -705,7 +727,9 @@ fn assert_tags(
                     "{op} ({mode:?}): {what}: output {i} unexpectedly bf16_exact"
                 );
             }
-            AutocastMode::Off => unreachable!("check runs with a half-precision mode"),
+            AutocastMode::Off | AutocastMode::Fp8 => {
+                unreachable!("check runs with a half-precision mode")
+            }
         }
     }
 }
