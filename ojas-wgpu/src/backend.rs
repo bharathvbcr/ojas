@@ -90,7 +90,7 @@
 //! and the Metal HAL may contract multiply-adds (AdamW's first moment: every element equals CPU Fast or the contracted form exactly; max gap to CPU Fast 948 ulp, measured once on one adapter (this Mac's), `tests/parity.rs`). Results match the CPU at a
 //! tolerance and are bit-identical across runs on one device.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ojas_core::{
     accumulate_grad_dims, adamw_step_batch_dims, adamw_step_dims, argmax_rows_dims,
@@ -132,9 +132,10 @@ use ojas_kernels::{
 };
 
 use crate::context::{
-    Binding, FaultMask, Job, Kernel, Slot, View, WgpuBuffer, WgpuContext, FAULT_OPS,
+    Binding, FaultMask, Job, Kernel, Pipe, Slot, View, WgpuBuffer, WgpuContext, FAULT_OPS,
     HOLD_SLOT_BYTES,
 };
+use crate::ir_lower::{lower_to_wgsl, pack_ir_meta, WgpuIrMode, IR_WG_SIZE, WGPU_IR_CAPS};
 
 /// Largest `k` the `topk_rows` kernel takes. It walks the whole row once per
 /// leader, so its cost grows as `k * cols`; sampling's top-k sits far below
@@ -144,7 +145,7 @@ pub const WGPU_TOPK_MAX_K: usize = 1024;
 /// One fault bit per op, by index. The fault words hold a 224-bit mask
 /// ([`FAULT_OPS`]); `OP_NAMES` may grow to that many, and the build refuses
 /// more.
-const OP_NAMES: [&str; 133] = [
+const OP_NAMES: [&str; 134] = [
     "embedding_forward",
     "embedding_backward",
     "linear_forward",
@@ -278,6 +279,7 @@ const OP_NAMES: [&str; 133] = [
     "dequant_fp8_bf16",
     "paged_kv_cache_write",
     "paged_attention_forward",
+    "execute_ir",
 ];
 
 const _: () = assert!(
@@ -431,6 +433,7 @@ const RMSPROP_OP: Op = Op(129);
 const DEQUANT_FP8: Op = Op(130);
 const PAGED_KVW: Op = Op(131);
 const PAGED_ATTN: Op = Op(132);
+const EXECUTE_IR: Op = Op(133);
 
 const fn k(module: WgslModule, entry: &'static str, slots: &'static [Slot]) -> Kernel {
     Kernel {
@@ -941,11 +944,20 @@ struct RmsBwd<'t> {
     gwb: wgpu::Buffer,
 }
 
+/// Cached lowered IR pipeline entry.
+struct CachedIrPipe {
+    pipe: Arc<Pipe>,
+    entry: &'static str,
+    slots: Vec<Slot>,
+    mode: WgpuIrMode,
+}
+
 /// Device-resident GPU backend. See the module docs for the upload policy.
 #[derive(Clone)]
 pub struct WgpuBackend {
     ctx: WgpuContext,
     budget: Budget,
+    ir_cache: Arc<Mutex<ojas_core::IrPipelineCache<Arc<CachedIrPipe>>>>,
 }
 
 /// Where a GEMM's operands sit in their buffers, and whether C accumulates.
@@ -970,7 +982,35 @@ impl WgpuBackend {
 
     /// Run on an existing context (for example one opened with capped limits).
     pub fn with_context(ctx: WgpuContext, budget: Budget) -> Self {
-        Self { ctx, budget }
+        Self {
+            ctx,
+            budget,
+            ir_cache: Arc::new(Mutex::new(ojas_core::IrPipelineCache::with_defaults())),
+        }
+    }
+
+    /// Replace the IR shader pipeline cache bounds (entry cap, byte cap,
+    /// compile deadline) under Gusset bounded-resource limits.
+    pub fn with_ir_cache_bounds(
+        mut self,
+        max_entries: usize,
+        max_bytes: u64,
+        compile_deadline: Option<std::time::Duration>,
+    ) -> Result<Self, OjasError> {
+        self.ir_cache = Arc::new(Mutex::new(ojas_core::IrPipelineCache::new(
+            max_entries,
+            max_bytes,
+            compile_deadline,
+        )?));
+        Ok(self)
+    }
+
+    /// Snapshot of the bounded IR pipeline cache statistics.
+    pub fn ir_cache_stats(&self) -> ojas_core::IrCacheStats {
+        match self.ir_cache.lock() {
+            Ok(g) => g.stats(),
+            Err(p) => p.into_inner().stats(),
+        }
     }
 
     /// Validate and select the arithmetic contract for this backend.
@@ -1077,6 +1117,176 @@ impl WgpuBackend {
         }
         let elems = t.num_elements()?;
         Ok(In { t, buf, elems })
+    }
+
+    /// Placement check for strided / broadcasted IR operands on this context.
+    /// Does not require contiguity because `ir_meta` carries strides and offsets.
+    fn placed_strided<'t>(&self, op: Op, t: &'t Tensor) -> Result<&'t WgpuBuffer, OjasError> {
+        let placement = |found| OjasError::Placement {
+            op: op.name(),
+            expected: Some(BackendId::Wgpu),
+            found,
+        };
+        let dev = t.device_buffer().ok_or_else(|| placement(None))?;
+        let buf = dev
+            .as_any()
+            .downcast_ref::<WgpuBuffer>()
+            .ok_or_else(|| placement(Some(dev.backend())))?;
+        if !self.ctx.same(buf.context()) {
+            return Err(placement(Some(BackendId::Wgpu)));
+        }
+        Ok(buf)
+    }
+
+    /// Execute a validated [`ojas_core::IrGraph`] on this wgpu device under
+    /// fault id `op`, caching the lowered WGSL pipeline in the bounded
+    /// [`ojas_core::IrPipelineCache`].
+    fn execute_ir_with_op(
+        &self,
+        op: Op,
+        op_name: &'static str,
+        graph: &ojas_core::IrGraph,
+        inputs: &[&Tensor],
+    ) -> Result<Vec<Tensor>, OjasError> {
+        graph.validate(op_name)?;
+        graph.check_capabilities(op_name, &WGPU_IR_CAPS)?;
+        if inputs.len() != graph.inputs.len() {
+            return Err(OjasError::Shape {
+                op: op_name,
+                detail: format!(
+                    "IR graph expects {} inputs, got {}",
+                    graph.inputs.len(),
+                    inputs.len()
+                ),
+            });
+        }
+        let mut in_raws: Vec<wgpu::Buffer> = Vec::with_capacity(inputs.len());
+        for (i, (&t, layout)) in inputs.iter().zip(&graph.inputs).enumerate() {
+            if t.dtype() != layout.dtype {
+                return Err(OjasError::Dtype {
+                    op: op_name,
+                    expected: layout.dtype,
+                    got: t.dtype(),
+                });
+            }
+            let actual = ojas_core::IrLayout::from_tensor(op_name, t)?
+                .broadcast_to(op_name, &graph.out_shape)?;
+            if actual.shape != layout.shape {
+                return Err(OjasError::Shape {
+                    op: op_name,
+                    detail: format!(
+                        "IR input {i} broadcast shape {:?} does not match graph layout {:?}",
+                        actual.shape, layout.shape
+                    ),
+                });
+            }
+            let wb = self.placed_strided(op, t)?;
+            in_raws.push(wb.raw()?.clone());
+        }
+
+        let total_elems = product(op, &graph.out_shape)?;
+        let meta = pack_ir_meta(op_name, graph, total_elems)?;
+
+        let key = graph.cache_key();
+        let cached: Arc<CachedIrPipe> = {
+            let mut cache = self.ir_cache.lock().map_err(|_| OjasError::Backend {
+                id: BackendId::Wgpu,
+                detail: "IR pipeline cache mutex poisoned".to_string(),
+            })?;
+            cache.get_or_compile(op_name, key, Some(&self.budget), || {
+                let lowered = lower_to_wgsl(op_name, graph)?;
+                let est_bytes = (lowered.wgsl.len() as u64)
+                    .saturating_mul(4)
+                    .saturating_add(4096);
+                let pipe = self.ctx.compile_ir_pipe(
+                    op_name,
+                    &lowered.wgsl,
+                    lowered.entry,
+                    &lowered.slots,
+                )?;
+                Ok((
+                    Arc::new(CachedIrPipe {
+                        pipe,
+                        entry: lowered.entry,
+                        slots: lowered.slots,
+                        mode: lowered.mode,
+                    }),
+                    est_bytes,
+                ))
+            })?
+        };
+
+        let mut out_tensors: Vec<Tensor> = Vec::with_capacity(graph.outputs.len());
+        let mut out_raws: Vec<wgpu::Buffer> = Vec::with_capacity(graph.outputs.len());
+        let mut reduce_axis_out_elems = total_elems;
+        for out_spec in &graph.outputs {
+            let (dims, dtype) = match *out_spec {
+                ojas_core::IrOutput::Elementwise { dtype, .. } => (graph.out_shape.clone(), dtype),
+                ojas_core::IrOutput::ReduceAll { dtype, .. } => (vec![1], dtype),
+                ojas_core::IrOutput::ReduceAxis { axis, dtype, .. } => {
+                    let mut d = graph.out_shape.clone();
+                    d.remove(axis);
+                    if d.is_empty() {
+                        d.push(1);
+                    }
+                    reduce_axis_out_elems = product(op, &d)?;
+                    (d, dtype)
+                }
+            };
+            let elems = product(op, &dims)?;
+            let raw_bytes = (elems as u64)
+                .checked_mul(dtype.size() as u64)
+                .ok_or_else(|| overflow(op, "IR output byte length overflows"))?;
+            let padded_bytes = raw_bytes.div_ceil(4) * 4;
+            self.ctx.check_bytes(padded_bytes, &self.budget)?;
+            let charge = self.ctx.reserve(&self.budget, padded_bytes)?;
+            let wb = self
+                .ctx
+                .tensor_buffer(padded_bytes)
+                .map_err(|e| self.refused(e, padded_bytes))?;
+            let raw = wb.raw()?.clone();
+            let t = Tensor::from_device_reserved(Arc::new(wb), &dims, dtype, charge)?;
+            out_tensors.push(t);
+            out_raws.push(raw);
+        }
+
+        let mut job = self.job(op);
+        let meta_buf = job.upload_u32(&meta)?;
+        let mut bufs: Vec<&dyn Binding> = Vec::with_capacity(1 + in_raws.len() + out_raws.len());
+        bufs.push(&meta_buf);
+        for b in &in_raws {
+            bufs.push(b);
+        }
+        for b in &out_raws {
+            bufs.push(b);
+        }
+
+        let (grid, dispatch_count) = match cached.mode {
+            WgpuIrMode::Elementwise1 => (
+                self.groups(total_elems.div_ceil(IR_WG_SIZE as usize))?,
+                u(op, total_elems)?,
+            ),
+            WgpuIrMode::Elementwise2 => (
+                self.groups(total_elems.div_ceil(2).div_ceil(IR_WG_SIZE as usize))?,
+                u(op, total_elems)?,
+            ),
+            WgpuIrMode::ReduceAll => ((1, 1, 1), u(op, total_elems)?),
+            WgpuIrMode::ReduceAxis { .. } => (
+                self.groups(reduce_axis_out_elems.div_ceil(IR_WG_SIZE as usize))?,
+                u(op, reduce_axis_out_elems)?,
+            ),
+        };
+
+        job.dispatch_ir(
+            Arc::clone(&cached.pipe),
+            cached.entry,
+            &cached.slots,
+            &[dispatch_count],
+            &bufs,
+            grid,
+        )?;
+        job.commit()?;
+        Ok(out_tensors)
     }
 
     /// Host copy of a U32 tensor's values, kept since its upload.
@@ -2840,7 +3050,10 @@ fn optimizer_scratch(kind: OptimizerKind, rows: usize, cols: usize) -> Result<u6
             .ok_or_else(overflow)
     };
     match kind {
-        OptimizerKind::AdamW => sum(&[Some(b), Some(16)]),
+        OptimizerKind::AdamW
+        | OptimizerKind::Adam
+        | OptimizerKind::RMSprop
+        | OptimizerKind::Adagrad => sum(&[Some(b), Some(16)]),
         OptimizerKind::MuonNs5 => {
             let r = rows.min(cols) as u64;
             let norm = norm_scratch(1, n.div_ceil(CHUNK as u64));
@@ -2866,7 +3079,9 @@ fn optimizer_scratch(kind: OptimizerKind, rows: usize, cols: usize) -> Result<u6
 /// working trait defaults
 /// (`lend_host`, `scan_f32_grads`, `upload_from`, `causal_sdpa_backward_recompute`,
 /// `linear_accumulate`, `adamw_step_scaled`, `linear_q_forward`,
-/// `linear_q_backward_input`, `autocast_region`).
+/// `linear_q_backward_input`, `autocast_region`, and `adam_step_batch` and
+/// `rmsprop_step_batch`, whose defaults run the native `adam_step` and
+/// `rmsprop_step` once per entry).
 pub const WGPU_SUPPORTED_OPS: &[&str] = &[
     "upload",
     "download",
@@ -2990,6 +3205,8 @@ pub const WGPU_SUPPORTED_OPS: &[&str] = &[
     "clip_grad_norm",
     "adamw_step",
     "adamw_step_batch",
+    "adam_step_batch",
+    "rmsprop_step_batch",
     "check_grads_finite",
     "muon_ns5_step",
     "sgd_step",
@@ -3015,6 +3232,7 @@ pub const WGPU_SUPPORTED_OPS: &[&str] = &[
     "to_bf16",
     "to_f32",
     "autocast_region",
+    "execute_ir",
 ];
 
 impl WgpuBackend {
@@ -3040,6 +3258,15 @@ impl BackendCore for WgpuBackend {
 
     fn capabilities(&self) -> BackendCapabilities {
         Self::CAPABILITIES
+    }
+
+    fn execute_ir(
+        &self,
+        op: &'static str,
+        graph: &ojas_core::IrGraph,
+        inputs: &[&Tensor],
+    ) -> Result<Vec<Tensor>, OjasError> {
+        self.execute_ir_with_op(EXECUTE_IR, op, graph, inputs)
     }
 
     /// For GEMM (`linear_forward`, `linear_backward`) and SDPA

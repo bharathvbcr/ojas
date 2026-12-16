@@ -96,6 +96,86 @@ impl HipDevice {
     }
 }
 
+/// Fail-closed RCCL collective adapter for AMD ROCm.
+///
+/// RCCL bindings are not compiled into this build; construction and every
+/// collective operation fail closed rather than silently falling back to CPU.
+#[derive(Debug, Clone)]
+pub struct RcclCollective {
+    rank: usize,
+    world_size: usize,
+}
+
+impl RcclCollective {
+    /// Attempt to open an RCCL communicator for `(rank, world_size)`.
+    ///
+    /// Always fails closed with [`DeviceError::NotCompiled`] when RCCL is not
+    /// compiled into this build.
+    pub fn open(rank: usize, world_size: usize) -> Result<Self, DeviceError> {
+        let _ = (rank, world_size);
+        Err(DeviceError::NotCompiled { kind: Device::Hip })
+    }
+
+    /// Construct a handle for testing fail-closed [`ojas_core::BackendCollective`]
+    /// dispatch without RCCL hardware.
+    pub fn uncompiled(rank: usize, world_size: usize) -> Self {
+        Self { rank, world_size }
+    }
+}
+
+impl ojas_core::BackendCollective for RcclCollective {
+    fn rank(&self) -> usize {
+        self.rank
+    }
+
+    fn world_size(&self) -> usize {
+        self.world_size
+    }
+
+    fn all_reduce(
+        &self,
+        _tensor: &mut ojas_core::Tensor,
+        _op: ojas_core::ReduceOp,
+    ) -> Result<(), ojas_core::OjasError> {
+        Err(ojas_core::OjasError::Unsupported {
+            op: "rccl::all_reduce",
+            detail: "RCCL is not compiled into ojas-hip; refusing silent CPU fallback".to_string(),
+        })
+    }
+
+    fn reduce_scatter(
+        &self,
+        _input: &ojas_core::Tensor,
+        _op: ojas_core::ReduceOp,
+    ) -> Result<ojas_core::Tensor, ojas_core::OjasError> {
+        Err(ojas_core::OjasError::Unsupported {
+            op: "rccl::reduce_scatter",
+            detail: "RCCL is not compiled into ojas-hip; refusing silent CPU fallback".to_string(),
+        })
+    }
+
+    fn all_gather(
+        &self,
+        _input: &ojas_core::Tensor,
+    ) -> Result<ojas_core::Tensor, ojas_core::OjasError> {
+        Err(ojas_core::OjasError::Unsupported {
+            op: "rccl::all_gather",
+            detail: "RCCL is not compiled into ojas-hip; refusing silent CPU fallback".to_string(),
+        })
+    }
+
+    fn broadcast(
+        &self,
+        _tensor: &mut ojas_core::Tensor,
+        _root: usize,
+    ) -> Result<(), ojas_core::OjasError> {
+        Err(ojas_core::OjasError::Unsupported {
+            op: "rccl::broadcast",
+            detail: "RCCL is not compiled into ojas-hip; refusing silent CPU fallback".to_string(),
+        })
+    }
+}
+
 /// Status codes from hip-runtime-sys 0.1.2 `hipError_t`. Only a runtime or
 /// device that is not there is [`DeviceError::NoDevice`]: `hipErrorNotInitialized`
 /// (3), `hipErrorDeinitialized` (4), `hipErrorInsufficientDriver` (35),
@@ -706,6 +786,37 @@ mod tests {
     fn hip_is_not_accepted_as_cpu() {
         let err = device().copy_roundtrip(Device::Cpu, &[1.0]).unwrap_err();
         assert!(matches!(err, DeviceError::DeviceMismatch { .. }));
+    }
+
+    #[test]
+    fn rccl_collective_fails_closed() {
+        use ojas_core::{BackendCollective, Budget, OjasError, ReduceOp, Tensor};
+
+        assert!(matches!(
+            RcclCollective::open(0, 2),
+            Err(DeviceError::NotCompiled { kind: Device::Hip })
+        ));
+        let c = RcclCollective::uncompiled(1, 4);
+        assert_eq!(c.rank(), 1);
+        assert_eq!(c.world_size(), 4);
+        let budget = Budget::new(1 << 16);
+        let mut t = Tensor::from_f32(&[1.0, 2.0], &[2], &budget).unwrap();
+        assert!(matches!(
+            c.all_reduce(&mut t, ReduceOp::Sum),
+            Err(OjasError::Unsupported { .. })
+        ));
+        assert!(matches!(
+            c.reduce_scatter(&t, ReduceOp::Mean),
+            Err(OjasError::Unsupported { .. })
+        ));
+        assert!(matches!(
+            c.all_gather(&t),
+            Err(OjasError::Unsupported { .. })
+        ));
+        assert!(matches!(
+            c.broadcast(&mut t, 0),
+            Err(OjasError::Unsupported { .. })
+        ));
     }
 
     #[cfg(feature = "hip")]

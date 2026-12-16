@@ -126,9 +126,21 @@ fn the_call_table_covers_every_op() {
     // and `refused` below rises by two. 175 since `sgd_step`, `adam_step`,
     // and `rmsprop_step` (polled, refused before any write). 178 since
     // `dequant_fp8_bf16`, `paged_kv_cache_write`, `paged_attention_forward`.
+    // 179 since `execute_ir`: a compute op named nowhere in this file, so it
+    // is polled and `refused` rises by one. 188 since #227's nine ops, each
+    // polled (none joins `NEVER_POLL`, so `refused` rises by nine): the
+    // four FP8 conversions `cast_fp8_e4m3`, `cast_fp8_e5m2`, `to_fp8_e4m3`,
+    // `to_fp8_e5m2` are polled as `cast_f16`/`to_f16` are; `adagrad_step`
+    // as `adam_step`/`rmsprop_step` are (refused before any write);
+    // `adam_step_batch`, `rmsprop_step_batch`, `adagrad_step_batch` as
+    // `adamw_step_batch` is (polled once before any entry moves, so a cancel
+    // refuses the whole batch); `grad_scaler_unscale_check` as
+    // `check_grads_finite` is (refused before any grad is scaled). None is
+    // called by `Trainer::step` (only `ojas-nn`'s optimizers call them), so
+    // none is a commit op that must run after a cancel.
     assert_eq!(
         ops.len(),
-        178,
+        188,
         "op count changed: pin the new op's admission"
     );
 }
@@ -225,13 +237,11 @@ fn a_tripped_gate_refuses_polling_ops_without_repolling_and_keeps_commit_ops_ope
         assert_eq!(was_refused, !uninterruptible, "{name}: {r}");
         refused += usize::from(was_refused);
     }
-    // 178 ops (including `causal_conv1d_silu_packed_{forward,backward}`,
-    // `sgd_step`, `adam_step`, `rmsprop_step`, `dequant_fp8_bf16`,
-    // `paged_kv_cache_write`, and `paged_attention_forward` from main):
+    // 188 ops (including `execute_ir` from #230 and the nine ops from #227):
     // outside commit phase `download` and `lend_host` poll before `adamw_step`
     // latches commit phase, while `sync` runs after `adamw_step` so it stays
-    // uninterruptible -> 178 - 3 = 175 refused in this sweep order.
-    assert_eq!(refused, 175);
+    // uninterruptible -> 188 - 3 = 185 refused in this sweep order.
+    assert_eq!(refused, 185);
     assert_eq!(
         polls.load(Ordering::SeqCst),
         1,

@@ -43,8 +43,8 @@ mod mpsgraph_bridge;
 mod permute;
 
 pub use backend::{
-    ExecutionPolicy, MetalBackend, MetalBuffer, METAL_EXACT_OPS, METAL_SUPPORTED_OPS,
-    METAL_TOPK_MAX_K,
+    ExecutionPolicy, MetalBackend, MetalBuffer, MetalNumerics, METAL_EXACT_OPS,
+    METAL_STRICT_EXACT_SUPPORTED_OPS, METAL_SUPPORTED_OPS, METAL_TOPK_MAX_K,
 };
 pub use link::{
     process_memory_stats, CancelPoll, Conv2dTensorOps, MetalProcessMemory, UploadCounts,
