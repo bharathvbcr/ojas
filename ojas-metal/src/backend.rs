@@ -542,6 +542,7 @@ pub const METAL_SUPPORTED_OPS: &[&str] = &[
     "to_bf16",
     "to_f32",
     "autocast_region",
+    "step_fp8_scaling",
 ];
 
 /// Ops on [`MetalBackend`] that dispatch fixed-order GEMMs under
@@ -583,6 +584,7 @@ pub const METAL_STRICT_EXACT_SUPPORTED_OPS: &[&str] = &[
     "linear_bias_forward",
     "sync",
     "autocast_region",
+    "step_fp8_scaling",
 ];
 
 impl MetalBackend {

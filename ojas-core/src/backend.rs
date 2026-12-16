@@ -1910,6 +1910,15 @@ pub trait BackendCore {
         Ok(AutocastMode::Off)
     }
 
+    /// Advance delayed FP8 per-tensor scaling histories by one step.
+    ///
+    /// Returns `Ok(())` as a no-op on backends without an FP8 delayed-scaling
+    /// table. [`crate::Autocast`] updates its delayed scaling table from the
+    /// `amax` values recorded during the step.
+    fn step_fp8_scaling(&self) -> Result<(), OjasError> {
+        Ok(())
+    }
+
     /// Execute a validated, bounded strided elementwise/reduction [`IrGraph`]
     /// over `inputs` on this backend.
     ///
@@ -2905,6 +2914,83 @@ pub trait BackendModule: BackendCore {
         crate::linear_backward_weight_dims(input, weight, grad_output)?;
         self.linear_backward(input, weight, grad_output)
             .map(|(_, grad_weight)| grad_weight)
+    }
+
+    /// Scaled FP8 E4M3FN `y = (Q(input * input_scale) @ Q(weight * weight_scale)^T) / (input_scale * weight_scale)`
+    /// accumulated in `F32` and returned in `F32`.
+    ///
+    /// Backends without scaled FP8 GEMM support fail closed with [`OjasError::Unsupported`].
+    fn linear_forward_fp8_scaled(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        input_scale: f32,
+        weight_scale: f32,
+    ) -> Result<Tensor, OjasError> {
+        let _ = (input, weight, input_scale, weight_scale);
+        Err(unsupported_op(self.id(), "linear_forward_fp8_scaled"))
+    }
+
+    /// Scaled FP8 E4M3FN `(grad_input, grad_weight)` of [`Self::linear_forward_fp8_scaled`],
+    /// accumulated in `F32` and unscaled once per product.
+    ///
+    /// Backends without scaled FP8 GEMM support fail closed with [`OjasError::Unsupported`].
+    fn linear_backward_fp8_scaled(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        grad_output: &Tensor,
+        input_scale: f32,
+        weight_scale: f32,
+        grad_scale: f32,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        let _ = (
+            input,
+            weight,
+            grad_output,
+            input_scale,
+            weight_scale,
+            grad_scale,
+        );
+        Err(unsupported_op(self.id(), "linear_backward_fp8_scaled"))
+    }
+
+    /// Scaled FP8 E4M3FN `grad_input` alone, accumulated in `F32` and unscaled once by
+    /// `1.0 / (grad_scale * weight_scale)`.
+    ///
+    /// Backends without scaled FP8 GEMM support fail closed with [`OjasError::Unsupported`].
+    fn linear_backward_input_fp8_scaled(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        grad_output: &Tensor,
+        weight_scale: f32,
+        grad_scale: f32,
+    ) -> Result<Tensor, OjasError> {
+        let _ = (input, weight, grad_output, weight_scale, grad_scale);
+        Err(unsupported_op(
+            self.id(),
+            "linear_backward_input_fp8_scaled",
+        ))
+    }
+
+    /// Scaled FP8 E4M3FN `grad_weight` alone, accumulated in `F32` and unscaled once by
+    /// `1.0 / (grad_scale * input_scale)`.
+    ///
+    /// Backends without scaled FP8 GEMM support fail closed with [`OjasError::Unsupported`].
+    fn linear_backward_weight_fp8_scaled(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        grad_output: &Tensor,
+        input_scale: f32,
+        grad_scale: f32,
+    ) -> Result<Tensor, OjasError> {
+        let _ = (input, weight, grad_output, input_scale, grad_scale);
+        Err(unsupported_op(
+            self.id(),
+            "linear_backward_weight_fp8_scaled",
+        ))
     }
 
     /// Executes or returns rms norm forward.
@@ -4401,6 +4487,39 @@ pub trait BackendModule: BackendCore {
         Err(unsupported_op(self.id(), "matmul_backward"))
     }
 
+    /// Scaled FP8 E4M3FN general and batched matrix multiplication
+    /// `(Q(a * a_scale) @ Q(b * b_scale)) / (a_scale * b_scale)`,
+    /// accumulated in `F32` and returned in `F32`.
+    ///
+    /// Backends without scaled FP8 GEMM support fail closed with [`OjasError::Unsupported`].
+    fn matmul_forward_fp8_scaled(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        a_scale: f32,
+        b_scale: f32,
+    ) -> Result<Tensor, OjasError> {
+        let _ = (a, b, a_scale, b_scale);
+        Err(unsupported_op(self.id(), "matmul_forward_fp8_scaled"))
+    }
+
+    /// Scaled FP8 E4M3FN gradients `(grad_a, grad_b)` of [`Self::matmul_forward_fp8_scaled`],
+    /// accumulated in `F32` and unscaled once per product.
+    ///
+    /// Backends without scaled FP8 GEMM support fail closed with [`OjasError::Unsupported`].
+    fn matmul_backward_fp8_scaled(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        grad_output: &Tensor,
+        a_scale: f32,
+        b_scale: f32,
+        grad_scale: f32,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        let _ = (a, b, grad_output, a_scale, b_scale, grad_scale);
+        Err(unsupported_op(self.id(), "matmul_backward_fp8_scaled"))
+    }
+
     /// Scalar `[1]` binary cross-entropy `-mean(target * ln(pred) + (1 - target) * ln(1 - pred))`.
     /// Refuses out-of-domain inputs with [`OjasError::OutOfRange`] or [`OjasError::NonFinite`].
     /// [`crate::bce_loss_forward_dims`] validates.
@@ -4558,6 +4677,10 @@ macro_rules! with_backend_methods {
             op fn linear_backward(&self, input: &$crate::Tensor, weight: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<($crate::Tensor, $crate::Tensor), $crate::OjasError>;
             op fn linear_backward_input(&self, input: &$crate::Tensor, weight: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn linear_backward_weight(&self, input: &$crate::Tensor, weight: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn linear_forward_fp8_scaled(&self, input: &$crate::Tensor, weight: &$crate::Tensor, input_scale: f32, weight_scale: f32) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn linear_backward_fp8_scaled(&self, input: &$crate::Tensor, weight: &$crate::Tensor, grad_output: &$crate::Tensor, input_scale: f32, weight_scale: f32, grad_scale: f32) -> Result<($crate::Tensor, $crate::Tensor), $crate::OjasError>;
+            op fn linear_backward_input_fp8_scaled(&self, input: &$crate::Tensor, weight: &$crate::Tensor, grad_output: &$crate::Tensor, weight_scale: f32, grad_scale: f32) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn linear_backward_weight_fp8_scaled(&self, input: &$crate::Tensor, weight: &$crate::Tensor, grad_output: &$crate::Tensor, input_scale: f32, grad_scale: f32) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn rms_norm_forward(&self, input: &$crate::Tensor, weight: &$crate::Tensor, eps: f32) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn rms_norm_backward(&self, input: &$crate::Tensor, weight: &$crate::Tensor, grad_output: &$crate::Tensor, eps: f32) -> Result<($crate::Tensor, $crate::Tensor), $crate::OjasError>;
             op fn rope_half_split_forward(&self, x: &$crate::Tensor, cos: &$crate::Tensor, sin: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
@@ -4705,6 +4828,8 @@ macro_rules! with_backend_methods {
             op fn log_softmax_backward(&self, output: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn matmul_forward(&self, a: &$crate::Tensor, b: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn matmul_backward(&self, a: &$crate::Tensor, b: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<($crate::Tensor, $crate::Tensor), $crate::OjasError>;
+            op fn matmul_forward_fp8_scaled(&self, a: &$crate::Tensor, b: &$crate::Tensor, a_scale: f32, b_scale: f32) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn matmul_backward_fp8_scaled(&self, a: &$crate::Tensor, b: &$crate::Tensor, grad_output: &$crate::Tensor, a_scale: f32, b_scale: f32, grad_scale: f32) -> Result<($crate::Tensor, $crate::Tensor), $crate::OjasError>;
             op fn bce_loss_forward(&self, pred: &$crate::Tensor, target: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn bce_loss_backward(&self, pred: &$crate::Tensor, target: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn bce_with_logits_forward(&self, logits: &$crate::Tensor, target: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
@@ -4738,6 +4863,7 @@ macro_rules! with_backend_methods {
             op fn to_fp8_e5m2(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn autocast_region(&self, mode: $crate::AutocastMode) -> Result<$crate::AutocastGuard, $crate::OjasError>;
             pure fn autocast_mode(&self) -> Result<$crate::AutocastMode, $crate::OjasError>;
+            op fn step_fp8_scaling(&self) -> Result<(), $crate::OjasError>;
         }
     };
 }
@@ -4839,6 +4965,7 @@ macro_rules! emit_in_group {
     (core, native_f16_compute, $($then:tt)*) => { $($then)* };
     (core, autocast_region, $($then:tt)*) => { $($then)* };
     (core, autocast_mode, $($then:tt)*) => { $($then)* };
+    (core, step_fp8_scaling, $($then:tt)*) => { $($then)* };
     (core, to_bf16, $($then:tt)*) => { $($then)* };
     (core, to_f16, $($then:tt)*) => { $($then)* };
     (core, to_f32, $($then:tt)*) => { $($then)* };
@@ -4929,6 +5056,10 @@ macro_rules! emit_in_group {
     (module, linear_backward, $($then:tt)*) => { $($then)* };
     (module, linear_backward_input, $($then:tt)*) => { $($then)* };
     (module, linear_backward_weight, $($then:tt)*) => { $($then)* };
+    (module, linear_forward_fp8_scaled, $($then:tt)*) => { $($then)* };
+    (module, linear_backward_fp8_scaled, $($then:tt)*) => { $($then)* };
+    (module, linear_backward_input_fp8_scaled, $($then:tt)*) => { $($then)* };
+    (module, linear_backward_weight_fp8_scaled, $($then:tt)*) => { $($then)* };
     (module, rms_norm_forward, $($then:tt)*) => { $($then)* };
     (module, rms_norm_backward, $($then:tt)*) => { $($then)* };
     (module, rope_half_split_forward, $($then:tt)*) => { $($then)* };
@@ -5013,6 +5144,8 @@ macro_rules! emit_in_group {
     (module, huber_loss_backward, $($then:tt)*) => { $($then)* };
     (module, matmul_forward, $($then:tt)*) => { $($then)* };
     (module, matmul_backward, $($then:tt)*) => { $($then)* };
+    (module, matmul_forward_fp8_scaled, $($then:tt)*) => { $($then)* };
+    (module, matmul_backward_fp8_scaled, $($then:tt)*) => { $($then)* };
     (module, bce_loss_forward, $($then:tt)*) => { $($then)* };
     (module, bce_loss_backward, $($then:tt)*) => { $($then)* };
     (module, bce_with_logits_forward, $($then:tt)*) => { $($then)* };
@@ -6069,6 +6202,10 @@ pub(crate) mod tests {
             op(backend.linear_backward(&t, &t, &t)),
             op(backend.linear_backward_input(&t, &t, &t)),
             op(backend.linear_backward_weight(&t, &t, &t)),
+            op(backend.linear_forward_fp8_scaled(&t, &t, 1.0, 1.0)),
+            op(backend.linear_backward_fp8_scaled(&t, &t, &t, 1.0, 1.0, 1.0)),
+            op(backend.linear_backward_input_fp8_scaled(&t, &t, &t, 1.0, 1.0)),
+            op(backend.linear_backward_weight_fp8_scaled(&t, &t, &t, 1.0, 1.0)),
             op(backend.rms_norm_forward(&t, &t, 1e-6)),
             op(backend.rms_norm_backward(&t, &t, &t, 1e-6)),
             op(backend.rope_half_split_forward(&t, &t, &t)),
@@ -6233,6 +6370,8 @@ pub(crate) mod tests {
             op(backend.log_softmax_backward(&t, &t)),
             op(backend.matmul_forward(&t, &t)),
             op(backend.matmul_backward(&t, &t, &t)),
+            op(backend.matmul_forward_fp8_scaled(&t, &t, 1.0, 1.0)),
+            op(backend.matmul_backward_fp8_scaled(&t, &t, &t, 1.0, 1.0, 1.0)),
             op(backend.bce_loss_forward(&t, &t)),
             op(backend.bce_loss_backward(&t, &t)),
             op(backend.bce_with_logits_forward(&t, &t)),
@@ -6263,6 +6402,7 @@ pub(crate) mod tests {
             op(backend.to_fp8_e5m2(&t)),
             op(backend.autocast_region(AutocastMode::Off).map(drop)),
             op(backend.autocast_mode().map(drop)),
+            op(backend.step_fp8_scaling()),
         ];
         let expected = [
             "upload",
@@ -6279,6 +6419,10 @@ pub(crate) mod tests {
             "linear_backward",
             "linear_backward_input",
             "linear_backward_weight",
+            "linear_forward_fp8_scaled",
+            "linear_backward_fp8_scaled",
+            "linear_backward_input_fp8_scaled",
+            "linear_backward_weight_fp8_scaled",
             "rms_norm_forward",
             "rms_norm_backward",
             "rope_half_split_forward",
@@ -6425,6 +6569,8 @@ pub(crate) mod tests {
             "log_softmax_backward",
             "matmul_forward",
             "matmul_backward",
+            "matmul_forward_fp8_scaled",
+            "matmul_backward_fp8_scaled",
             "bce_loss_forward",
             "bce_loss_backward",
             "bce_with_logits_forward",
@@ -6455,6 +6601,7 @@ pub(crate) mod tests {
             "to_fp8_e5m2",
             "autocast_region",
             "autocast_mode",
+            "step_fp8_scaling",
         ];
         // The harness calls every method in the generated list: a method
         // added to the trait and the list but not called here fails.
@@ -6535,6 +6682,7 @@ pub(crate) mod tests {
                     "native_f16_compute",
                     "autocast_region",
                     "autocast_mode",
+                    "step_fp8_scaling",
                     "to_bf16",
                     "to_f16",
                     "to_f32",
@@ -6634,6 +6782,10 @@ pub(crate) mod tests {
                     "linear_backward",
                     "linear_backward_input",
                     "linear_backward_weight",
+                    "linear_forward_fp8_scaled",
+                    "linear_backward_fp8_scaled",
+                    "linear_backward_input_fp8_scaled",
+                    "linear_backward_weight_fp8_scaled",
                     "rms_norm_forward",
                     "rms_norm_backward",
                     "rope_half_split_forward",
@@ -6718,6 +6870,8 @@ pub(crate) mod tests {
                     "huber_loss_backward",
                     "matmul_forward",
                     "matmul_backward",
+                    "matmul_forward_fp8_scaled",
+                    "matmul_backward_fp8_scaled",
                     "bce_loss_forward",
                     "bce_loss_backward",
                     "bce_with_logits_forward",
@@ -7292,6 +7446,42 @@ pub(crate) mod tests {
             "matmul_backward",
         );
         refused(
+            backend
+                .linear_forward_fp8_scaled(&x, &x, 1.0, 1.0)
+                .map(drop),
+            "linear_forward_fp8_scaled",
+        );
+        refused(
+            backend
+                .linear_backward_fp8_scaled(&x, &x, &x, 1.0, 1.0, 1.0)
+                .map(drop),
+            "linear_backward_fp8_scaled",
+        );
+        refused(
+            backend
+                .linear_backward_input_fp8_scaled(&x, &x, &x, 1.0, 1.0)
+                .map(drop),
+            "linear_backward_input_fp8_scaled",
+        );
+        refused(
+            backend
+                .linear_backward_weight_fp8_scaled(&x, &x, &x, 1.0, 1.0)
+                .map(drop),
+            "linear_backward_weight_fp8_scaled",
+        );
+        refused(
+            backend
+                .matmul_forward_fp8_scaled(&x, &x, 1.0, 1.0)
+                .map(drop),
+            "matmul_forward_fp8_scaled",
+        );
+        refused(
+            backend
+                .matmul_backward_fp8_scaled(&x, &x, &x, 1.0, 1.0, 1.0)
+                .map(drop),
+            "matmul_backward_fp8_scaled",
+        );
+        refused(
             backend.bce_loss_forward(&x, &x).map(drop),
             "bce_loss_forward",
         );
@@ -7495,6 +7685,7 @@ pub(crate) mod tests {
         assert_eq!(tight.live_bytes().unwrap(), 8);
 
         assert_eq!(backend.autocast_mode().unwrap(), AutocastMode::Off);
+        backend.step_fp8_scaling().unwrap();
         let guard = backend.autocast_region(AutocastMode::Off).unwrap();
         drop(guard);
         assert!(matches!(

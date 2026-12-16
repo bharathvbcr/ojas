@@ -119,6 +119,18 @@ fn invoke_op<B: Backend + ?Sized>(
         "linear_backward" => b.linear_backward(dev_t, dev_t, dev_t).map(|_| ()),
         "linear_backward_input" => b.linear_backward_input(dev_t, dev_t, dev_t).map(|_| ()),
         "linear_backward_weight" => b.linear_backward_weight(dev_t, dev_t, dev_t).map(|_| ()),
+        "linear_forward_fp8_scaled" => b
+            .linear_forward_fp8_scaled(dev_t, dev_t, 1.0, 1.0)
+            .map(|_| ()),
+        "linear_backward_fp8_scaled" => b
+            .linear_backward_fp8_scaled(dev_t, dev_t, dev_t, 1.0, 1.0, 1.0)
+            .map(|_| ()),
+        "linear_backward_input_fp8_scaled" => b
+            .linear_backward_input_fp8_scaled(dev_t, dev_t, dev_t, 1.0, 1.0)
+            .map(|_| ()),
+        "linear_backward_weight_fp8_scaled" => b
+            .linear_backward_weight_fp8_scaled(dev_t, dev_t, dev_t, 1.0, 1.0)
+            .map(|_| ()),
         "rms_norm_forward" => b.rms_norm_forward(dev_t, dev_t, 1e-6).map(|_| ()),
         "rms_norm_backward" => b.rms_norm_backward(dev_t, dev_t, dev_t, 1e-6).map(|_| ()),
         "rope_half_split_forward" => b.rope_half_split_forward(dev_t, dev_t, dev_t).map(|_| ()),
@@ -303,6 +315,12 @@ fn invoke_op<B: Backend + ?Sized>(
         "log_softmax_backward" => b.log_softmax_backward(dev_t, dev_t).map(|_| ()),
         "matmul_forward" => b.matmul_forward(dev_t, dev_t).map(|_| ()),
         "matmul_backward" => b.matmul_backward(dev_t, dev_t, dev_t).map(|_| ()),
+        "matmul_forward_fp8_scaled" => b
+            .matmul_forward_fp8_scaled(dev_t, dev_t, 1.0, 1.0)
+            .map(|_| ()),
+        "matmul_backward_fp8_scaled" => b
+            .matmul_backward_fp8_scaled(dev_t, dev_t, dev_t, 1.0, 1.0, 1.0)
+            .map(|_| ()),
         "bce_loss_forward" => b.bce_loss_forward(dev_t, dev_t).map(|_| ()),
         "bce_loss_backward" => b.bce_loss_backward(dev_t, dev_t).map(|_| ()),
         "bce_with_logits_forward" => b.bce_with_logits_forward(dev_t, dev_t).map(|_| ()),
@@ -485,6 +503,7 @@ fn invoke_op<B: Backend + ?Sized>(
             b.grad_scaler_unscale_check(&mut gs, 1.0).map(|_| ())
         }
         "autocast_region" => b.autocast_region(AutocastMode::Off).map(|_| ()),
+        "step_fp8_scaling" => b.step_fp8_scaling(),
         "execute_ir" => ojas_core::ir::ops::exp_forward(dev_t)
             .and_then(|g| b.execute_ir("execute_ir", &g, &[dev_t]).map(|_| ())),
         _ => return None,
@@ -601,6 +620,10 @@ fn cpu_capabilities_conform_in_fast_and_exact() {
 /// default, in trait order.
 const METAL_REFUSED_OPS: &[&str] = &[
     "execute_ir",
+    "linear_forward_fp8_scaled",
+    "linear_backward_fp8_scaled",
+    "linear_backward_input_fp8_scaled",
+    "linear_backward_weight_fp8_scaled",
     "adam_step_batch",
     "rmsprop_step_batch",
     "adagrad_step",
@@ -627,6 +650,8 @@ const METAL_REFUSED_OPS: &[&str] = &[
     "log_softmax_backward",
     "matmul_forward",
     "matmul_backward",
+    "matmul_forward_fp8_scaled",
+    "matmul_backward_fp8_scaled",
     "bce_loss_forward",
     "bce_loss_backward",
     "bce_with_logits_forward",

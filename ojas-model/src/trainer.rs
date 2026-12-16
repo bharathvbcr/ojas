@@ -1037,6 +1037,9 @@ impl<B: Backend> Trainer<B> {
             k,
             budget.peak_bytes().saturating_sub(live_before),
         );
+        if self.cfg.autocast == AutocastMode::Fp8 {
+            self.tape.backend().step_fp8_scaling()?;
+        }
         Ok(StepReport {
             loss: weights.report(loss),
             grad_norm,

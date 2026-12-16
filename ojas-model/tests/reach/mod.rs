@@ -175,6 +175,16 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
         "linear_backward" => b.linear_backward(&t, &t, &t).map(|_| ()),
         "linear_backward_input" => b.linear_backward_input(&t, &t, &t).map(|_| ()),
         "linear_backward_weight" => b.linear_backward_weight(&t, &t, &t).map(|_| ()),
+        "linear_forward_fp8_scaled" => b.linear_forward_fp8_scaled(&t, &t, 1.0, 1.0).map(|_| ()),
+        "linear_backward_fp8_scaled" => b
+            .linear_backward_fp8_scaled(&t, &t, &t, 1.0, 1.0, 1.0)
+            .map(|_| ()),
+        "linear_backward_input_fp8_scaled" => b
+            .linear_backward_input_fp8_scaled(&t, &t, &t, 1.0, 1.0)
+            .map(|_| ()),
+        "linear_backward_weight_fp8_scaled" => b
+            .linear_backward_weight_fp8_scaled(&t, &t, &t, 1.0, 1.0)
+            .map(|_| ()),
         "rms_norm_forward" => b.rms_norm_forward(&t, &t, 1.0).map(|_| ()),
         "rms_norm_backward" => b.rms_norm_backward(&t, &t, &t, 1.0).map(|_| ()),
         "rope_half_split_forward" => b.rope_half_split_forward(&t, &t, &t).map(|_| ()),
@@ -386,6 +396,10 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
         "log_softmax_backward" => b.log_softmax_backward(&t, &t).map(|_| ()),
         "matmul_forward" => b.matmul_forward(&t, &t).map(|_| ()),
         "matmul_backward" => b.matmul_backward(&t, &t, &t).map(|_| ()),
+        "matmul_forward_fp8_scaled" => b.matmul_forward_fp8_scaled(&t, &t, 1.0, 1.0).map(|_| ()),
+        "matmul_backward_fp8_scaled" => b
+            .matmul_backward_fp8_scaled(&t, &t, &t, 1.0, 1.0, 1.0)
+            .map(|_| ()),
         "bce_loss_forward" => b.bce_loss_forward(&t, &t).map(|_| ()),
         "bce_loss_backward" => b.bce_loss_backward(&t, &t).map(|_| ()),
         "bce_with_logits_forward" => b.bce_with_logits_forward(&t, &t).map(|_| ()),
@@ -433,6 +447,7 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
         "cast_fp8_e5m2" => b.cast_fp8_e5m2(&t).map(|_| ()),
         "to_fp8_e4m3" => b.to_fp8_e4m3(&t).map(|_| ()),
         "to_fp8_e5m2" => b.to_fp8_e5m2(&t).map(|_| ()),
+        "step_fp8_scaling" => b.step_fp8_scaling(),
         "adam_step_batch" => {
             let mut entries = [ojas_core::AdamBatchEntry {
                 param: &mut m,

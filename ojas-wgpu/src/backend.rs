@@ -3249,6 +3249,7 @@ pub const WGPU_SUPPORTED_OPS: &[&str] = &[
     "to_bf16",
     "to_f32",
     "autocast_region",
+    "step_fp8_scaling",
     "execute_ir",
 ];
 

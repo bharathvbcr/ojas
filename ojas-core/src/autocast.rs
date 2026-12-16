@@ -48,7 +48,7 @@ use crate::dtype::DType;
 use crate::error::OjasError;
 use crate::fp8::FP8_E4M3_MAX;
 use crate::spatial::{Conv2dParams, ConvGrad, ConvTranspose2dParams};
-use crate::tensor::{Tensor, COMPUTE_BF16, COMPUTE_F16, COMPUTE_F32, COMPUTE_FP8_E4M3};
+use crate::tensor::{Tensor, COMPUTE_BF16, COMPUTE_F16, COMPUTE_F32};
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
@@ -60,6 +60,14 @@ use std::thread::{self, ThreadId};
 const POISON_BIT: u32 = 1 << 31;
 const MAX_DEPTH: usize = 64;
 const MAX_THREADS: usize = 64;
+
+/// Delayed-scaling table keys used by [`Autocast`] at scaled FP8 GEMM boundaries.
+const FP8_KEY_LINEAR_INPUT: &str = "linear.input";
+const FP8_KEY_LINEAR_WEIGHT: &str = "linear.weight";
+const FP8_KEY_LINEAR_GRAD_OUTPUT: &str = "linear.grad_output";
+const FP8_KEY_MATMUL_A: &str = "matmul.a";
+const FP8_KEY_MATMUL_B: &str = "matmul.b";
+const FP8_KEY_MATMUL_GRAD_OUTPUT: &str = "matmul.grad_output";
 
 /// Whether the calling thread's innermost region lowers matmul-class ops.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1159,6 +1167,16 @@ impl<B: Backend> Autocast<B> {
         Ok(table.entries.get(key).map(|e| e.scale).unwrap_or(1.0))
     }
 
+    fn record_tensor_amax(&self, key: &str, tensor: &Tensor) -> Result<(), OjasError> {
+        if let Ok(slice) = tensor.f32_slice() {
+            let amax = slice.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
+            if amax.is_finite() {
+                self.record_fp8_amax(key, amax)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Innermost region on this thread is active ([`AutocastMode::Bf16`],
     /// [`AutocastMode::F16`], or [`AutocastMode::Fp8`]).
     ///
@@ -1263,9 +1281,18 @@ impl<B: Backend> Autocast<B> {
     /// autocast-emitted `DType::Bf16`/`DType::F16` tensor is widened to `F32`
     /// (preserving its compute tag) via `to_f32`; an already-rounded `F32`
     /// tensor or an operand outside a region passes through as it is;
-    /// otherwise a rounded 4-byte `F32` copy (`cast_bf16`, `cast_f16`, or `cast_fp8_e4m3`).
+    /// otherwise a rounded 4-byte `F32` copy (`cast_bf16` or `cast_f16`).
+    ///
+    /// Under [`AutocastMode::Fp8`], matmul-class ops without an explicit scaled
+    /// FP8 dispatch fail closed with [`OjasError::Unsupported`].
     fn prep<'a>(&self, tensor: &'a Tensor) -> Result<Operand<'a>, OjasError> {
         let mode = self.active_mode()?;
+        if mode == AutocastMode::Fp8 {
+            return Err(OjasError::Unsupported {
+                op: "autocast_fp8",
+                detail: "op has no scaled FP8 implementation under AutocastMode::Fp8".to_string(),
+            });
+        }
         if matches!(tensor.dtype(), DType::Bf16 | DType::F16) {
             return self.ensure_f32(tensor);
         }
@@ -1283,12 +1310,19 @@ impl<B: Backend> Autocast<B> {
     /// An operand of a matmul-class op that accepts 2-byte half storage
     /// (`DType::Bf16` or `DType::F16`): inside a region, rounds to the region's
     /// precision; outside one, as it is.
+    ///
+    /// Under [`AutocastMode::Fp8`], matmul-class ops without an explicit scaled
+    /// FP8 dispatch fail closed with [`OjasError::Unsupported`].
     fn prep_bf16<'a>(&self, tensor: &'a Tensor) -> Result<Operand<'a>, OjasError> {
-        match HalfPrecision::from_mode(self.active_mode()?) {
+        let mode = self.active_mode()?;
+        if mode == AutocastMode::Fp8 {
+            return Err(OjasError::Unsupported {
+                op: "autocast_fp8",
+                detail: "op has no scaled FP8 implementation under AutocastMode::Fp8".to_string(),
+            });
+        }
+        match HalfPrecision::from_mode(mode) {
             None => Ok(Operand::Same(tensor)),
-            // FP8 has no 2-byte storage path: the operand is prepared as
-            // `prep` prepares an F32-only operand.
-            Some(HalfPrecision::Fp8E4M3) => self.prep(tensor),
             Some(p) => self.prep_rounded(p, tensor),
         }
     }
@@ -1297,8 +1331,6 @@ impl<B: Backend> Autocast<B> {
         match p {
             HalfPrecision::Bf16 => self.inner.native_bf16_compute(),
             HalfPrecision::F16 => self.inner.native_f16_compute(),
-            // FP8 compute is emulated: `F32` storage rounded by `cast_fp8_e4m3`.
-            HalfPrecision::Fp8E4M3 => false,
         }
     }
 
@@ -1326,7 +1358,6 @@ impl<B: Backend> Autocast<B> {
         let rounded = match p {
             HalfPrecision::Bf16 => self.inner.cast_bf16(tensor)?,
             HalfPrecision::F16 => self.inner.cast_f16(tensor)?,
-            HalfPrecision::Fp8E4M3 => self.inner.cast_fp8_e4m3(tensor)?,
         };
         rounded.set_compute_tag(p.compute_tag());
         Ok(rounded)
@@ -1336,7 +1367,6 @@ impl<B: Backend> Autocast<B> {
         let rounded = match p {
             HalfPrecision::Bf16 => self.inner.to_bf16(tensor)?,
             HalfPrecision::F16 => self.inner.to_f16(tensor)?,
-            HalfPrecision::Fp8E4M3 => self.inner.to_fp8_e4m3(tensor)?,
         };
         rounded.set_compute_tag(p.compute_tag());
         Ok(rounded)
@@ -1363,8 +1393,6 @@ impl<B: Backend> Autocast<B> {
     fn emit_bf16(&self, tensor: Tensor) -> Result<Tensor, OjasError> {
         match HalfPrecision::from_mode(self.active_mode()?) {
             None => Ok(tensor),
-            // As `prep_bf16`: FP8 outputs are emitted as `emit` emits them.
-            Some(HalfPrecision::Fp8E4M3) => self.emit(tensor),
             Some(p) => self.emit_rounded(p, tensor),
         }
     }
@@ -1432,24 +1460,23 @@ impl<B: Backend> Autocast<B> {
     }
 }
 
-/// The reduced precision an autocast region rounds to and a compute tag
-/// records: the two 2-byte halves, and FP8 E4M3, which is held as `F32`
-/// storage rounded by `cast_fp8_e4m3` (tagged `COMPUTE_FP8_E4M3`).
+/// The 2-byte half precision an autocast region rounds to and a compute tag
+/// records (`Bf16` or `F16`). FP8 does not participate in half-precision
+/// compute tagging or output re-quantization; it applies delayed scaling only
+/// at explicit scaled-GEMM boundaries and leaves outputs in `F32`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum HalfPrecision {
     Bf16,
     F16,
-    Fp8E4M3,
 }
 
 impl HalfPrecision {
     #[inline]
     fn from_mode(mode: AutocastMode) -> Option<Self> {
         match mode {
-            AutocastMode::Off => None,
+            AutocastMode::Off | AutocastMode::Fp8 => None,
             AutocastMode::Bf16 => Some(Self::Bf16),
             AutocastMode::F16 => Some(Self::F16),
-            AutocastMode::Fp8 => Some(Self::Fp8E4M3),
         }
     }
 
@@ -1458,7 +1485,6 @@ impl HalfPrecision {
         match tag {
             COMPUTE_BF16 => Some(Self::Bf16),
             COMPUTE_F16 => Some(Self::F16),
-            COMPUTE_FP8_E4M3 => Some(Self::Fp8E4M3),
             _ => None,
         }
     }
@@ -1468,7 +1494,6 @@ impl HalfPrecision {
         match dtype {
             DType::Bf16 => Some(Self::Bf16),
             DType::F16 => Some(Self::F16),
-            DType::Fp8E4M3 => Some(Self::Fp8E4M3),
             _ => None,
         }
     }
@@ -1478,7 +1503,6 @@ impl HalfPrecision {
         match self {
             Self::Bf16 => DType::Bf16,
             Self::F16 => DType::F16,
-            Self::Fp8E4M3 => DType::Fp8E4M3,
         }
     }
 
@@ -1487,7 +1511,6 @@ impl HalfPrecision {
         match self {
             Self::Bf16 => COMPUTE_BF16,
             Self::F16 => COMPUTE_F16,
-            Self::Fp8E4M3 => COMPUTE_FP8_E4M3,
         }
     }
 }
@@ -1575,10 +1598,7 @@ impl<B: Backend> BackendCore for Autocast<B> {
 
     fn cast_fp8_e4m3(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
         self.pass()?;
-        if tensor.dtype() == DType::F32 && tensor.compute_tag() == COMPUTE_FP8_E4M3 {
-            return Ok(tensor.clone());
-        }
-        self.round_emulated(HalfPrecision::Fp8E4M3, tensor)
+        self.inner.cast_fp8_e4m3(tensor)
     }
 
     fn cast_fp8_e5m2(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
@@ -1638,6 +1658,11 @@ impl<B: Backend> BackendCore for Autocast<B> {
 
     fn autocast_mode(&self) -> Result<AutocastMode, OjasError> {
         self.active_mode()
+    }
+
+    fn step_fp8_scaling(&self) -> Result<(), OjasError> {
+        self.pass()?;
+        Autocast::step_fp8_scaling(self)
     }
 
     fn upload(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
@@ -2531,6 +2556,18 @@ impl<B: Backend> BackendModule for Autocast<B> {
     }
 
     fn linear_forward(&self, input: &Tensor, weight: &Tensor) -> Result<Tensor, OjasError> {
+        if self.active_mode()? == AutocastMode::Fp8 {
+            let input = self.ensure_f32(input)?;
+            let weight = self.ensure_f32(weight)?;
+            let input_scale = self.fp8_scale_for(FP8_KEY_LINEAR_INPUT)?;
+            let weight_scale = self.fp8_scale_for(FP8_KEY_LINEAR_WEIGHT)?;
+            let out =
+                self.inner
+                    .linear_forward_fp8_scaled(&input, &weight, input_scale, weight_scale)?;
+            self.record_tensor_amax(FP8_KEY_LINEAR_INPUT, &input)?;
+            self.record_tensor_amax(FP8_KEY_LINEAR_WEIGHT, &weight)?;
+            return Ok(self.keep_f32(out));
+        }
         let input = self.prep_bf16(input)?;
         let weight = self.prep_bf16(weight)?;
         let out = self.inner.linear_forward(&input, &weight)?;
@@ -2543,6 +2580,26 @@ impl<B: Backend> BackendModule for Autocast<B> {
         weight: &Tensor,
         grad_output: &Tensor,
     ) -> Result<(Tensor, Tensor), OjasError> {
+        if self.active_mode()? == AutocastMode::Fp8 {
+            let input = self.ensure_f32(input)?;
+            let weight = self.ensure_f32(weight)?;
+            let grad_output = self.ensure_f32(grad_output)?;
+            let input_scale = self.fp8_scale_for(FP8_KEY_LINEAR_INPUT)?;
+            let weight_scale = self.fp8_scale_for(FP8_KEY_LINEAR_WEIGHT)?;
+            let grad_scale = self.fp8_scale_for(FP8_KEY_LINEAR_GRAD_OUTPUT)?;
+            let (grad_input, grad_weight) = self.inner.linear_backward_fp8_scaled(
+                &input,
+                &weight,
+                &grad_output,
+                input_scale,
+                weight_scale,
+                grad_scale,
+            )?;
+            self.record_tensor_amax(FP8_KEY_LINEAR_INPUT, &input)?;
+            self.record_tensor_amax(FP8_KEY_LINEAR_WEIGHT, &weight)?;
+            self.record_tensor_amax(FP8_KEY_LINEAR_GRAD_OUTPUT, &grad_output)?;
+            return Ok((self.keep_f32(grad_input), self.keep_f32(grad_weight)));
+        }
         let input = self.prep_bf16(input)?;
         let weight = self.prep_bf16(weight)?;
         let grad_output = self.prep_bf16(grad_output)?;
@@ -2557,6 +2614,23 @@ impl<B: Backend> BackendModule for Autocast<B> {
         weight: &Tensor,
         grad_output: &Tensor,
     ) -> Result<Tensor, OjasError> {
+        if self.active_mode()? == AutocastMode::Fp8 {
+            let input = self.ensure_f32(input)?;
+            let weight = self.ensure_f32(weight)?;
+            let grad_output = self.ensure_f32(grad_output)?;
+            let weight_scale = self.fp8_scale_for(FP8_KEY_LINEAR_WEIGHT)?;
+            let grad_scale = self.fp8_scale_for(FP8_KEY_LINEAR_GRAD_OUTPUT)?;
+            let grad_input = self.inner.linear_backward_input_fp8_scaled(
+                &input,
+                &weight,
+                &grad_output,
+                weight_scale,
+                grad_scale,
+            )?;
+            self.record_tensor_amax(FP8_KEY_LINEAR_WEIGHT, &weight)?;
+            self.record_tensor_amax(FP8_KEY_LINEAR_GRAD_OUTPUT, &grad_output)?;
+            return Ok(self.keep_f32(grad_input));
+        }
         let input = self.prep_bf16(input)?;
         let weight = self.prep_bf16(weight)?;
         let grad_output = self.prep_bf16(grad_output)?;
@@ -2574,6 +2648,23 @@ impl<B: Backend> BackendModule for Autocast<B> {
         weight: &Tensor,
         grad_output: &Tensor,
     ) -> Result<Tensor, OjasError> {
+        if self.active_mode()? == AutocastMode::Fp8 {
+            let input = self.ensure_f32(input)?;
+            let weight = self.ensure_f32(weight)?;
+            let grad_output = self.ensure_f32(grad_output)?;
+            let input_scale = self.fp8_scale_for(FP8_KEY_LINEAR_INPUT)?;
+            let grad_scale = self.fp8_scale_for(FP8_KEY_LINEAR_GRAD_OUTPUT)?;
+            let grad_weight = self.inner.linear_backward_weight_fp8_scaled(
+                &input,
+                &weight,
+                &grad_output,
+                input_scale,
+                grad_scale,
+            )?;
+            self.record_tensor_amax(FP8_KEY_LINEAR_INPUT, &input)?;
+            self.record_tensor_amax(FP8_KEY_LINEAR_GRAD_OUTPUT, &grad_output)?;
+            return Ok(self.keep_f32(grad_weight));
+        }
         let input = self.prep_bf16(input)?;
         let weight = self.prep_bf16(weight)?;
         let grad_output = self.prep_bf16(grad_output)?;
@@ -2581,6 +2672,90 @@ impl<B: Backend> BackendModule for Autocast<B> {
             .inner
             .linear_backward_weight(&input, &weight, &grad_output)?;
         Ok(self.keep_f32(grad_weight))
+    }
+
+    fn linear_forward_fp8_scaled(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        input_scale: f32,
+        weight_scale: f32,
+    ) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let input = self.ensure_f32(input)?;
+        let weight = self.ensure_f32(weight)?;
+        let out =
+            self.inner
+                .linear_forward_fp8_scaled(&input, &weight, input_scale, weight_scale)?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn linear_backward_fp8_scaled(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        grad_output: &Tensor,
+        input_scale: f32,
+        weight_scale: f32,
+        grad_scale: f32,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        self.pass()?;
+        let input = self.ensure_f32(input)?;
+        let weight = self.ensure_f32(weight)?;
+        let grad_output = self.ensure_f32(grad_output)?;
+        let (gi, gw) = self.inner.linear_backward_fp8_scaled(
+            &input,
+            &weight,
+            &grad_output,
+            input_scale,
+            weight_scale,
+            grad_scale,
+        )?;
+        Ok((self.keep_f32(gi), self.keep_f32(gw)))
+    }
+
+    fn linear_backward_input_fp8_scaled(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        grad_output: &Tensor,
+        weight_scale: f32,
+        grad_scale: f32,
+    ) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let input = self.ensure_f32(input)?;
+        let weight = self.ensure_f32(weight)?;
+        let grad_output = self.ensure_f32(grad_output)?;
+        let gi = self.inner.linear_backward_input_fp8_scaled(
+            &input,
+            &weight,
+            &grad_output,
+            weight_scale,
+            grad_scale,
+        )?;
+        Ok(self.keep_f32(gi))
+    }
+
+    fn linear_backward_weight_fp8_scaled(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        grad_output: &Tensor,
+        input_scale: f32,
+        grad_scale: f32,
+    ) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let input = self.ensure_f32(input)?;
+        let weight = self.ensure_f32(weight)?;
+        let grad_output = self.ensure_f32(grad_output)?;
+        let gw = self.inner.linear_backward_weight_fp8_scaled(
+            &input,
+            &weight,
+            &grad_output,
+            input_scale,
+            grad_scale,
+        )?;
+        Ok(self.keep_f32(gw))
     }
 
     fn rms_norm_forward(
@@ -4151,6 +4326,18 @@ impl<B: Backend> BackendModule for Autocast<B> {
     }
 
     fn matmul_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        if self.active_mode()? == AutocastMode::Fp8 {
+            let a = self.ensure_f32(a)?;
+            let b = self.ensure_f32(b)?;
+            let a_scale = self.fp8_scale_for(FP8_KEY_MATMUL_A)?;
+            let b_scale = self.fp8_scale_for(FP8_KEY_MATMUL_B)?;
+            let out = self
+                .inner
+                .matmul_forward_fp8_scaled(&a, &b, a_scale, b_scale)?;
+            self.record_tensor_amax(FP8_KEY_MATMUL_A, &a)?;
+            self.record_tensor_amax(FP8_KEY_MATMUL_B, &b)?;
+            return Ok(self.keep_f32(out));
+        }
         let a = self.prep(a)?;
         let b = self.prep(b)?;
         let out = self.inner.matmul_forward(&a, &b)?;
@@ -4163,11 +4350,71 @@ impl<B: Backend> BackendModule for Autocast<B> {
         b: &Tensor,
         grad_output: &Tensor,
     ) -> Result<(Tensor, Tensor), OjasError> {
+        if self.active_mode()? == AutocastMode::Fp8 {
+            let a = self.ensure_f32(a)?;
+            let b = self.ensure_f32(b)?;
+            let grad_output = self.ensure_f32(grad_output)?;
+            let a_scale = self.fp8_scale_for(FP8_KEY_MATMUL_A)?;
+            let b_scale = self.fp8_scale_for(FP8_KEY_MATMUL_B)?;
+            let grad_scale = self.fp8_scale_for(FP8_KEY_MATMUL_GRAD_OUTPUT)?;
+            let (ga, gb) = self.inner.matmul_backward_fp8_scaled(
+                &a,
+                &b,
+                &grad_output,
+                a_scale,
+                b_scale,
+                grad_scale,
+            )?;
+            self.record_tensor_amax(FP8_KEY_MATMUL_A, &a)?;
+            self.record_tensor_amax(FP8_KEY_MATMUL_B, &b)?;
+            self.record_tensor_amax(FP8_KEY_MATMUL_GRAD_OUTPUT, &grad_output)?;
+            return Ok((self.keep_f32(ga), self.keep_f32(gb)));
+        }
         let a = self.prep(a)?;
         let b = self.prep(b)?;
         let grad_output = self.prep(grad_output)?;
         let (ga, gb) = self.inner.matmul_backward(&a, &b, &grad_output)?;
         Ok((self.emit(ga)?, self.emit(gb)?))
+    }
+
+    fn matmul_forward_fp8_scaled(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        a_scale: f32,
+        b_scale: f32,
+    ) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let a = self.ensure_f32(a)?;
+        let b = self.ensure_f32(b)?;
+        let out = self
+            .inner
+            .matmul_forward_fp8_scaled(&a, &b, a_scale, b_scale)?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn matmul_backward_fp8_scaled(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        grad_output: &Tensor,
+        a_scale: f32,
+        b_scale: f32,
+        grad_scale: f32,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        self.pass()?;
+        let a = self.ensure_f32(a)?;
+        let b = self.ensure_f32(b)?;
+        let grad_output = self.ensure_f32(grad_output)?;
+        let (ga, gb) = self.inner.matmul_backward_fp8_scaled(
+            &a,
+            &b,
+            &grad_output,
+            a_scale,
+            b_scale,
+            grad_scale,
+        )?;
+        Ok((self.keep_f32(ga), self.keep_f32(gb)))
     }
 
     fn bce_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
@@ -6066,8 +6313,11 @@ mod tests {
             budget: Budget::new(1 << 10),
         };
         let wrapped = Autocast::new(&inner);
-        let checked =
-            every_call_reaches_except(&wrapped, &inner, &["autocast_region", "autocast_mode"]);
+        let checked = every_call_reaches_except(
+            &wrapped,
+            &inner,
+            &["autocast_region", "autocast_mode", "step_fp8_scaling"],
+        );
         assert_eq!(checked, crate::BACKEND_METHODS.len());
     }
 

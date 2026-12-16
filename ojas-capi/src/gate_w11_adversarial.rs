@@ -137,7 +137,7 @@ fn the_call_table_covers_every_op() {
     // none is a commit op that must run after a cancel.
     assert_eq!(
         ops.len(),
-        188,
+        195,
         "op count changed: pin the new op's admission"
     );
 }
@@ -257,8 +257,10 @@ fn a_tripped_gate_refuses_polling_ops_without_repolling_and_keeps_commit_ops_ope
     // `paged_attention_forward` (178 ops less the five in `NEVER_POLL`);
     // 174 since `execute_ir` (179 ops less the five in `NEVER_POLL`), not in
     // `NEVER_POLL`; 183 since #227's nine ops (188 ops less the five in
-    // `NEVER_POLL`), each refused here, which checks they are polled.
-    assert_eq!(refused, 183);
+    // `NEVER_POLL`), each refused here, which checks they are polled; 190
+    // since the seven scaled FP8 GEMM and scaling-step ops (195 ops less the
+    // five in `NEVER_POLL`), each polled.
+    assert_eq!(refused, 190);
     assert_eq!(
         polls.load(Ordering::SeqCst),
         1,
@@ -367,7 +369,7 @@ fn every_op_reaches_the_inner_backend_once_through_every_stack() {
             let before = (reach.count(name), reach.total());
             let result = call(stack, name).unwrap();
             let after = (reach.count(name), reach.total());
-            if has_autocast && name == "autocast_region" {
+            if has_autocast && matches!(name, "autocast_region" | "step_fp8_scaling") {
                 continue;
             }
             match result {
@@ -453,7 +455,9 @@ fn a_cancel_under_either_order_refuses_exactly_the_polling_ops() {
             let result = call(stack, name).unwrap();
             let reached = reach.count(name) - before;
             let never = OLD_NEVER_POLLED.contains(&name);
-            if reached != usize::from(never) || (result.is_ok() && name != "autocast_region") {
+            if reached != usize::from(never)
+                || (result.is_ok() && !matches!(name, "autocast_region" | "step_fp8_scaling"))
+            {
                 problems.push(format!(
                     "{label}/{name}: reached={reached} never_polls={never} ok={}",
                     result.is_ok()

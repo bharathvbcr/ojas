@@ -1638,6 +1638,105 @@ impl BackendModule for CpuBackend {
         })
     }
 
+    fn linear_forward_fp8_scaled(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        input_scale: f32,
+        weight_scale: f32,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "linear_forward_fp8_scaled";
+        let dims = linear_forward_dims(input, weight)?;
+        validate_fp8_scale(OP, input_scale)?;
+        validate_fp8_scale(OP, weight_scale)?;
+        let exec = self.exec();
+        let wide = matmul_operands(OP, exec, &self.budget, [input, weight])?;
+        let [x, w] = wide.each_ref().map(Wide::values);
+        let (_gx, x_q) = scale_and_round_fp8_e4m3(OP, &self.budget, x, input_scale)?;
+        let (_gw, w_q) = scale_and_round_fp8_e4m3(OP, &self.budget, w, weight_scale)?;
+        fill_out(OP, &self.budget, exec, &dims.out_shape, |y| {
+            linear_forward(OP, &self.budget, exec, &x_q, &w_q, &dims, y)?;
+            unscale_fp8_output(OP, y, input_scale, weight_scale)
+        })
+    }
+
+    fn linear_backward_fp8_scaled(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        grad_output: &Tensor,
+        input_scale: f32,
+        weight_scale: f32,
+        grad_scale: f32,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        const OP: &str = "linear_backward_fp8_scaled";
+        let dims = linear_backward_dims(input, weight, grad_output)?;
+        validate_fp8_scale(OP, input_scale)?;
+        validate_fp8_scale(OP, weight_scale)?;
+        validate_fp8_scale(OP, grad_scale)?;
+        let exec = self.exec();
+        let wide = matmul_operands(OP, exec, &self.budget, [input, weight, grad_output])?;
+        let [x, w, g] = wide.each_ref().map(Wide::values);
+        let (_gx, x_q) = scale_and_round_fp8_e4m3(OP, &self.budget, x, input_scale)?;
+        let (_gw, w_q) = scale_and_round_fp8_e4m3(OP, &self.budget, w, weight_scale)?;
+        let (_gg, g_q) = scale_and_round_fp8_e4m3(OP, &self.budget, g, grad_scale)?;
+        let shapes = [input.shape(), weight.shape()];
+        let [grad_x, grad_w] = fill_outs(OP, &self.budget, exec, shapes, |[gx, gw]| {
+            linear_backward(OP, &self.budget, exec, [&x_q, &w_q, &g_q], &dims, [gx, gw])?;
+            unscale_fp8_output(OP, gx, grad_scale, weight_scale)?;
+            unscale_fp8_output(OP, gw, grad_scale, input_scale)
+        })?;
+        Ok((grad_x, grad_w))
+    }
+
+    fn linear_backward_input_fp8_scaled(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        grad_output: &Tensor,
+        weight_scale: f32,
+        grad_scale: f32,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "linear_backward_input_fp8_scaled";
+        let dims = linear_backward_dims(input, weight, grad_output)?;
+        validate_fp8_scale(OP, weight_scale)?;
+        validate_fp8_scale(OP, grad_scale)?;
+        let exec = self.exec();
+        scan_matmul_operand(OP, exec, input)?;
+        let wide = matmul_operands(OP, exec, &self.budget, [weight, grad_output])?;
+        let [w, g] = wide.each_ref().map(Wide::values);
+        let (_gw, w_q) = scale_and_round_fp8_e4m3(OP, &self.budget, w, weight_scale)?;
+        let (_gg, g_q) = scale_and_round_fp8_e4m3(OP, &self.budget, g, grad_scale)?;
+        fill_out(OP, &self.budget, exec, input.shape(), |grad_x| {
+            linear_backward_input(OP, &self.budget, exec, [&w_q, &g_q], &dims, grad_x)?;
+            unscale_fp8_output(OP, grad_x, grad_scale, weight_scale)
+        })
+    }
+
+    fn linear_backward_weight_fp8_scaled(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        grad_output: &Tensor,
+        input_scale: f32,
+        grad_scale: f32,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "linear_backward_weight_fp8_scaled";
+        let dims = linear_backward_weight_dims(input, weight, grad_output)?;
+        validate_fp8_scale(OP, input_scale)?;
+        validate_fp8_scale(OP, grad_scale)?;
+        let exec = self.exec();
+        scan_matmul_operand(OP, exec, weight)?;
+        let wide = matmul_operands(OP, exec, &self.budget, [input, grad_output])?;
+        let [x, g] = wide.each_ref().map(Wide::values);
+        let (_gx, x_q) = scale_and_round_fp8_e4m3(OP, &self.budget, x, input_scale)?;
+        let (_gg, g_q) = scale_and_round_fp8_e4m3(OP, &self.budget, g, grad_scale)?;
+        fill_out(OP, &self.budget, exec, weight.shape(), |grad_w| {
+            linear_backward_weight(OP, &self.budget, exec, [&x_q, &g_q], &dims, grad_w)?;
+            unscale_fp8_output(OP, grad_w, grad_scale, input_scale)
+        })
+    }
+
     fn rms_norm_forward(
         &self,
         input: &Tensor,
@@ -3276,6 +3375,64 @@ impl BackendModule for CpuBackend {
         Ok((grad_a, grad_b))
     }
 
+    fn matmul_forward_fp8_scaled(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        a_scale: f32,
+        b_scale: f32,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "matmul_forward_fp8_scaled";
+        let dims = ojas_core::matmul_forward_dims(a, b)?;
+        validate_fp8_scale(OP, a_scale)?;
+        validate_fp8_scale(OP, b_scale)?;
+        let exec = self.exec();
+        let wide = matmul_operands(OP, exec, &self.budget, [a, b])?;
+        let [av, bv] = wide.each_ref().map(Wide::values);
+        let (_ga, a_q) = scale_and_round_fp8_e4m3(OP, &self.budget, av, a_scale)?;
+        let (_gb, b_q) = scale_and_round_fp8_e4m3(OP, &self.budget, bv, b_scale)?;
+        fill_out(OP, &self.budget, exec, &dims.out_shape, |y| {
+            crate::linalg::matmul_forward(OP, &self.budget, exec, &a_q, &b_q, &dims, y)?;
+            unscale_fp8_output(OP, y, a_scale, b_scale)
+        })
+    }
+
+    fn matmul_backward_fp8_scaled(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        grad_output: &Tensor,
+        a_scale: f32,
+        b_scale: f32,
+        grad_scale: f32,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        const OP: &str = "matmul_backward_fp8_scaled";
+        let dims = ojas_core::matmul_backward_dims(a, b, grad_output)?;
+        validate_fp8_scale(OP, a_scale)?;
+        validate_fp8_scale(OP, b_scale)?;
+        validate_fp8_scale(OP, grad_scale)?;
+        let exec = self.exec();
+        let wide = matmul_operands(OP, exec, &self.budget, [a, b, grad_output])?;
+        let [av, bv, gv] = wide.each_ref().map(Wide::values);
+        let (_ga, a_q) = scale_and_round_fp8_e4m3(OP, &self.budget, av, a_scale)?;
+        let (_gb, b_q) = scale_and_round_fp8_e4m3(OP, &self.budget, bv, b_scale)?;
+        let (_gg, g_q) = scale_and_round_fp8_e4m3(OP, &self.budget, gv, grad_scale)?;
+        let shapes = [a.shape(), b.shape()];
+        let [grad_a, grad_b] = fill_outs(OP, &self.budget, exec, shapes, |[ga, gb]| {
+            crate::linalg::matmul_backward(
+                OP,
+                &self.budget,
+                exec,
+                [&a_q, &b_q, &g_q],
+                &dims,
+                [ga, gb],
+            )?;
+            unscale_fp8_output(OP, ga, grad_scale, b_scale)?;
+            unscale_fp8_output(OP, gb, a_scale, grad_scale)
+        })?;
+        Ok((grad_a, grad_b))
+    }
+
     fn bce_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "bce_loss_forward";
         ojas_core::bce_loss_forward_dims(pred, target)?;
@@ -3366,6 +3523,53 @@ impl BackendModule for CpuBackend {
             ignore_index,
         )
     }
+}
+
+fn validate_fp8_scale(op: &'static str, scale: f32) -> Result<(), OjasError> {
+    if !scale.is_finite() {
+        return Err(OjasError::NonFinite { op });
+    }
+    if scale <= 0.0 {
+        return Err(OjasError::OutOfRange {
+            op,
+            detail: format!("fp8 scale {scale} must be strictly positive"),
+        });
+    }
+    Ok(())
+}
+
+fn scale_and_round_fp8_e4m3(
+    op: &'static str,
+    budget: &Budget,
+    values: &[f32],
+    scale: f32,
+) -> Result<(ojas_core::Reservation, Vec<f32>), OjasError> {
+    let guard = crate::validate::room_for(op, budget, values.len())?;
+    let mut out = Vec::with_capacity(values.len());
+    for &v in values {
+        let q = ojas_core::round_f32_to_fp8_e4m3(v * scale);
+        if !q.is_finite() {
+            return Err(OjasError::NonFinite { op });
+        }
+        out.push(q);
+    }
+    Ok((guard, out))
+}
+
+fn unscale_fp8_output(
+    op: &'static str,
+    out: &mut [f32],
+    scale_a: f32,
+    scale_b: f32,
+) -> Result<(), OjasError> {
+    let inv_scale = 1.0f64 / (f64::from(scale_a) * f64::from(scale_b));
+    if !inv_scale.is_finite() {
+        return Err(OjasError::NonFinite { op });
+    }
+    for v in out.iter_mut() {
+        *v = (f64::from(*v) * inv_scale) as f32;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

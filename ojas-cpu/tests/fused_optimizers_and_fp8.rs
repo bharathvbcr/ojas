@@ -343,8 +343,10 @@ fn fp8_casts_and_f16_fp8_autocast_delayed_scaling() {
         ac_fp8.linear_forward(&a, &b).unwrap()
     };
     assert_eq!(out_fp8.dtype(), DType::F32);
-    // In OCP FP8 E4M3 (3 mantissa bits), 12.5 rounds to even 12.0.
-    assert_eq!(out_fp8.to_f32_vec().unwrap(), vec![-1.5, 5.5, -2.5, 12.0]);
+    // Scaled FP8 GEMM quantizes operands in OCP E4M3FN, accumulates in F32,
+    // and returns an unscaled F32 output without re-quantizing to FP8.
+    assert!(!out_fp8.fp8_exact());
+    assert_eq!(out_fp8.to_f32_vec().unwrap(), vec![-1.5, 5.5, -2.5, 12.5]);
 
     // Verify delayed per-tensor scaling history updates scale deterministically.
     ac_fp8.record_fp8_amax("linear.w", 4.0).unwrap();
@@ -356,4 +358,457 @@ fn fp8_casts_and_f16_fp8_autocast_delayed_scaling() {
     ac_fp8.step_fp8_scaling().unwrap();
     let s2 = ac_fp8.fp8_scale_for("linear.w").unwrap();
     assert!(s2 < s1, "larger amax must decrease scale: {s2} < {s1}");
+}
+
+#[test]
+fn fp8_scaled_gemm_preserves_large_values_and_tiny_gradients() {
+    let budget = Budget::new(1 << 22);
+    let cpu = CpuBackend::new(budget.clone());
+    let ac = Autocast::with_fp8_scaling(
+        cpu.clone(),
+        Fp8DelayedScalingConfig {
+            history_len: 4,
+            margin: 0,
+            ..Fp8DelayedScalingConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Values well above FP8_E4M3_MAX (448.0) would saturate to 448.0 unscaled.
+    let big_x = Tensor::from_f32(&[1000.0, 2000.0, 3000.0, 4000.0], &[2, 2], &budget).unwrap();
+    let big_w = Tensor::from_f32(&[1.0, 0.0, 0.0, 1.0], &[2, 2], &budget).unwrap();
+    // Gradients well below 2^-10 (~9.77e-4) would flush to 0.0 unscaled.
+    let tiny_g = Tensor::from_f32(&[1e-5, -2e-5, 3e-5, -4e-5], &[2, 2], &budget).unwrap();
+
+    // Step 1: records amax for linear.input, linear.weight, linear.grad_output,
+    // matmul.a, matmul.b, matmul.grad_output.
+    {
+        let _guard = ac.autocast_region(AutocastMode::Fp8).unwrap();
+        let _ = ac.linear_forward(&big_x, &big_w).unwrap();
+        let _ = ac.linear_backward(&big_x, &big_w, &tiny_g).unwrap();
+        let _ = ac.matmul_forward(&big_x, &big_w).unwrap();
+        let _ = ac.matmul_backward(&big_x, &big_w, &tiny_g).unwrap();
+    }
+
+    // Advance delayed scaling through the BackendCore trait hook.
+    BackendCore::step_fp8_scaling(&ac).unwrap();
+    assert!(ac.fp8_scale_for("linear.input").unwrap() < 1.0);
+    assert!(ac.fp8_scale_for("linear.grad_output").unwrap() > 1.0);
+    assert!(ac.fp8_scale_for("matmul.a").unwrap() < 1.0);
+    assert!(ac.fp8_scale_for("matmul.grad_output").unwrap() > 1.0);
+
+    // Step 2: delayed scales bring >448.0 and <2^-10 operands into E4M3FN range.
+    let (lin_out, (lin_gx, lin_gw), mm_out, (mm_ga, mm_gb)) = {
+        let _guard = ac.autocast_region(AutocastMode::Fp8).unwrap();
+        let lin_out = ac.linear_forward(&big_x, &big_w).unwrap();
+        let lin_bwd = ac.linear_backward(&big_x, &big_w, &tiny_g).unwrap();
+        let mm_out = ac.matmul_forward(&big_x, &big_w).unwrap();
+        let mm_bwd = ac.matmul_backward(&big_x, &big_w, &tiny_g).unwrap();
+        (lin_out, lin_bwd, mm_out, mm_bwd)
+    };
+
+    // Outputs are F32 and not tagged COMPUTE_FP8_E4M3.
+    assert_eq!(lin_out.dtype(), DType::F32);
+    assert!(!lin_out.fp8_exact());
+    assert_eq!(mm_out.dtype(), DType::F32);
+    assert!(!mm_out.fp8_exact());
+
+    // Large values (>448.0) are preserved instead of saturating to 448.0.
+    let lin_vals = lin_out.to_f32_vec().unwrap();
+    let mm_vals = mm_out.to_f32_vec().unwrap();
+    let expected_big = [1000.0f32, 2000.0, 3000.0, 4000.0];
+    for (got, &exp) in lin_vals.iter().zip(&expected_big) {
+        assert!(
+            (*got - exp).abs() <= exp * 0.1,
+            "linear_forward scaled FP8 saturated: got {got}, expected ~{exp}"
+        );
+    }
+    for (got, &exp) in mm_vals.iter().zip(&expected_big) {
+        assert!(
+            (*got - exp).abs() <= exp * 0.1,
+            "matmul_forward scaled FP8 saturated: got {got}, expected ~{exp}"
+        );
+    }
+
+    // Tiny gradients (<2^-10) are preserved instead of flushing to 0.0.
+    let expected_tiny = [1e-5f32, -2e-5, 3e-5, -4e-5];
+    for (got, &exp) in lin_gx.to_f32_vec().unwrap().iter().zip(&expected_tiny) {
+        assert!(
+            (*got - exp).abs() <= exp.abs() * 0.15 && *got != 0.0,
+            "linear_backward grad_input flushed: got {got}, expected ~{exp}"
+        );
+    }
+    for (got, &exp) in mm_ga.to_f32_vec().unwrap().iter().zip(&expected_tiny) {
+        assert!(
+            (*got - exp).abs() <= exp.abs() * 0.15 && *got != 0.0,
+            "matmul_backward grad_a flushed: got {got}, expected ~{exp}"
+        );
+    }
+    assert!(lin_gw
+        .to_f32_vec()
+        .unwrap()
+        .iter()
+        .all(|v| v.is_finite() && *v != 0.0));
+    assert!(mm_gb
+        .to_f32_vec()
+        .unwrap()
+        .iter()
+        .all(|v| v.is_finite() && *v != 0.0));
+}
+
+#[test]
+fn fp8_pointwise_ops_stay_f32_and_unsupported_paths_fail_closed() {
+    use ojas_core::{Backend, BackendCapabilities, BackendFloat, BackendId, BackendInt, OjasError};
+
+    let budget = Budget::new(1 << 22);
+    let cpu = CpuBackend::new(budget.clone());
+    let ac = Autocast::new(cpu.clone());
+
+    // Pointwise ops following linear_forward under AutocastMode::Fp8 stay in F32
+    // without re-quantizing through cast_fp8_e4m3.
+    let a = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[2, 2], &budget).unwrap();
+    let b = Tensor::from_f32(&[0.5, -1.0, 1.5, 2.0], &[2, 2], &budget).unwrap();
+    let bias =
+        Tensor::from_f32(&[0.123456, 0.234567, 0.345678, 0.456789], &[2, 2], &budget).unwrap();
+
+    let (lin_out, added) = {
+        let _guard = ac.autocast_region(AutocastMode::Fp8).unwrap();
+        let y = ac.linear_forward(&a, &b).unwrap();
+        let z = ac.residual_add_forward(&y, &bias).unwrap();
+        (y, z)
+    };
+    let expected_added = cpu.residual_add_forward(&lin_out, &bias).unwrap();
+    assert!(!lin_out.fp8_exact());
+    assert!(!added.fp8_exact());
+    assert_eq!(
+        added.to_f32_vec().unwrap(),
+        expected_added.to_f32_vec().unwrap(),
+        "pointwise op after FP8 linear_forward must stay exact F32"
+    );
+
+    // Unimplemented FP8 matmul-class ops fail closed with OjasError::Unsupported.
+    {
+        let _guard = ac.autocast_region(AutocastMode::Fp8).unwrap();
+        let q = Tensor::from_f32(&[1.0; 16], &[1, 2, 2, 4], &budget).unwrap();
+        let err = ac.causal_sdpa_forward(&q, &q, &q, None).unwrap_err();
+        assert!(
+            matches!(err, OjasError::Unsupported { .. }),
+            "expected Unsupported for causal_sdpa_forward under Fp8, got {err:?}"
+        );
+    }
+
+    // A backend without scaled FP8 GEMM support fails closed with OjasError::Unsupported.
+    struct NoFp8Backend(Budget);
+    impl BackendCore for NoFp8Backend {
+        fn id(&self) -> BackendId {
+            BackendId::Cpu
+        }
+        fn budget(&self) -> &Budget {
+            &self.0
+        }
+        fn capabilities(&self) -> BackendCapabilities {
+            BackendCapabilities::empty()
+        }
+    }
+    impl BackendFloat for NoFp8Backend {
+        fn silu_forward(&self, _: &Tensor) -> Result<Tensor, OjasError> {
+            Err(OjasError::Unsupported {
+                op: "silu_forward",
+                detail: String::new(),
+            })
+        }
+        fn silu_backward(&self, _: &Tensor, _: &Tensor) -> Result<Tensor, OjasError> {
+            Err(OjasError::Unsupported {
+                op: "silu_backward",
+                detail: String::new(),
+            })
+        }
+        fn mul_forward(&self, _: &Tensor, _: &Tensor) -> Result<Tensor, OjasError> {
+            Err(OjasError::Unsupported {
+                op: "mul_forward",
+                detail: String::new(),
+            })
+        }
+        fn mul_backward(
+            &self,
+            _: &Tensor,
+            _: &Tensor,
+            _: &Tensor,
+        ) -> Result<(Tensor, Tensor), OjasError> {
+            Err(OjasError::Unsupported {
+                op: "mul_backward",
+                detail: String::new(),
+            })
+        }
+        fn residual_add_forward(&self, _: &Tensor, _: &Tensor) -> Result<Tensor, OjasError> {
+            Err(OjasError::Unsupported {
+                op: "residual_add_forward",
+                detail: String::new(),
+            })
+        }
+        fn residual_add_backward(
+            &self,
+            _: &Tensor,
+            _: &Tensor,
+            _: &Tensor,
+        ) -> Result<(Tensor, Tensor), OjasError> {
+            Err(OjasError::Unsupported {
+                op: "residual_add_backward",
+                detail: String::new(),
+            })
+        }
+        fn clip_grad_norm(&self, _: &mut [Tensor], _: f32) -> Result<f32, OjasError> {
+            Err(OjasError::Unsupported {
+                op: "clip_grad_norm",
+                detail: String::new(),
+            })
+        }
+    }
+    impl BackendInt for NoFp8Backend {}
+    impl BackendModule for NoFp8Backend {
+        fn rms_qk_norm_forward(
+            &self,
+            _: &Tensor,
+            _: &Tensor,
+            _: &Tensor,
+            _: &Tensor,
+            _: f32,
+        ) -> Result<(Tensor, Tensor), OjasError> {
+            Err(OjasError::Unsupported {
+                op: "rms_qk_norm_forward",
+                detail: String::new(),
+            })
+        }
+        fn rms_qk_norm_backward(
+            &self,
+            _: &Tensor,
+            _: &Tensor,
+            _: &Tensor,
+            _: &Tensor,
+            _: &Tensor,
+            _: &Tensor,
+            _: f32,
+        ) -> Result<(Tensor, Tensor, Tensor, Tensor), OjasError> {
+            Err(OjasError::Unsupported {
+                op: "rms_qk_norm_backward",
+                detail: String::new(),
+            })
+        }
+        fn per_head_sigmoid_gate_forward(
+            &self,
+            _: &Tensor,
+            _: &Tensor,
+            _: &Tensor,
+            _: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            Err(OjasError::Unsupported {
+                op: "per_head_sigmoid_gate_forward",
+                detail: String::new(),
+            })
+        }
+        fn per_head_sigmoid_gate_backward(
+            &self,
+            _: &Tensor,
+            _: &Tensor,
+            _: &Tensor,
+            _: &Tensor,
+            _: &Tensor,
+        ) -> Result<ojas_core::PerHeadGateGrad, OjasError> {
+            Err(OjasError::Unsupported {
+                op: "per_head_sigmoid_gate_backward",
+                detail: String::new(),
+            })
+        }
+        fn value_residual_blend_forward(
+            &self,
+            _: &Tensor,
+            _: &Tensor,
+            _: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            Err(OjasError::Unsupported {
+                op: "value_residual_blend_forward",
+                detail: String::new(),
+            })
+        }
+        fn value_residual_blend_backward(
+            &self,
+            _: &Tensor,
+            _: &Tensor,
+            _: &Tensor,
+            _: &Tensor,
+        ) -> Result<ojas_core::ValueResidualGrad, OjasError> {
+            Err(OjasError::Unsupported {
+                op: "value_residual_blend_backward",
+                detail: String::new(),
+            })
+        }
+        fn embedding_forward(&self, _: &Tensor, _: &Tensor) -> Result<Tensor, OjasError> {
+            Err(OjasError::Unsupported {
+                op: "embedding_forward",
+                detail: String::new(),
+            })
+        }
+        fn embedding_backward(
+            &self,
+            _: &Tensor,
+            _: &Tensor,
+            _: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            Err(OjasError::Unsupported {
+                op: "embedding_backward",
+                detail: String::new(),
+            })
+        }
+        fn linear_forward(&self, _: &Tensor, _: &Tensor) -> Result<Tensor, OjasError> {
+            panic!("unscaled linear_forward must not be called under AutocastMode::Fp8");
+        }
+        fn linear_backward(
+            &self,
+            _: &Tensor,
+            _: &Tensor,
+            _: &Tensor,
+        ) -> Result<(Tensor, Tensor), OjasError> {
+            panic!("unscaled linear_backward must not be called under AutocastMode::Fp8");
+        }
+        fn rms_norm_forward(&self, _: &Tensor, _: &Tensor, _: f32) -> Result<Tensor, OjasError> {
+            Err(OjasError::Unsupported {
+                op: "rms_norm_forward",
+                detail: String::new(),
+            })
+        }
+        fn rms_norm_backward(
+            &self,
+            _: &Tensor,
+            _: &Tensor,
+            _: &Tensor,
+            _: f32,
+        ) -> Result<(Tensor, Tensor), OjasError> {
+            Err(OjasError::Unsupported {
+                op: "rms_norm_backward",
+                detail: String::new(),
+            })
+        }
+        fn rope_half_split_forward(
+            &self,
+            _: &Tensor,
+            _: &Tensor,
+            _: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            Err(OjasError::Unsupported {
+                op: "rope_half_split_forward",
+                detail: String::new(),
+            })
+        }
+        fn rope_half_split_backward(
+            &self,
+            _: &Tensor,
+            _: &Tensor,
+            _: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            Err(OjasError::Unsupported {
+                op: "rope_half_split_backward",
+                detail: String::new(),
+            })
+        }
+        fn causal_sdpa_forward(
+            &self,
+            _: &Tensor,
+            _: &Tensor,
+            _: &Tensor,
+            _: Option<usize>,
+        ) -> Result<(Tensor, Tensor), OjasError> {
+            Err(OjasError::Unsupported {
+                op: "causal_sdpa_forward",
+                detail: String::new(),
+            })
+        }
+        fn causal_sdpa_backward(
+            &self,
+            _: &Tensor,
+            _: &Tensor,
+            _: &Tensor,
+            _: &Tensor,
+            _: &Tensor,
+            _: &Tensor,
+            _: Option<usize>,
+        ) -> Result<(Tensor, Tensor, Tensor), OjasError> {
+            Err(OjasError::Unsupported {
+                op: "causal_sdpa_backward",
+                detail: String::new(),
+            })
+        }
+        fn cross_entropy_mean_forward(
+            &self,
+            _: &Tensor,
+            _: &Tensor,
+            _: Option<u32>,
+        ) -> Result<Tensor, OjasError> {
+            Err(OjasError::Unsupported {
+                op: "cross_entropy_mean_forward",
+                detail: String::new(),
+            })
+        }
+        fn cross_entropy_mean_backward(
+            &self,
+            _: &Tensor,
+            _: &Tensor,
+            _: Option<u32>,
+        ) -> Result<Tensor, OjasError> {
+            Err(OjasError::Unsupported {
+                op: "cross_entropy_mean_backward",
+                detail: String::new(),
+            })
+        }
+        fn adamw_step(
+            &self,
+            _: &mut Tensor,
+            _: &Tensor,
+            _: &mut Tensor,
+            _: &mut Tensor,
+            _: u64,
+            _: ojas_core::AdamWConfig,
+        ) -> Result<(), OjasError> {
+            Err(OjasError::Unsupported {
+                op: "adamw_step",
+                detail: String::new(),
+            })
+        }
+        fn muon_ns5_step(
+            &self,
+            _: &mut Tensor,
+            _: &Tensor,
+            _: &mut Tensor,
+            _: ojas_core::MuonNs5Config,
+        ) -> Result<(), OjasError> {
+            Err(OjasError::Unsupported {
+                op: "muon_ns5_step",
+                detail: String::new(),
+            })
+        }
+    }
+    let _assert_backend: &dyn Backend = &NoFp8Backend(budget.clone());
+    let no_fp8 = Autocast::new(NoFp8Backend(budget.clone()));
+    let _guard = no_fp8.autocast_region(AutocastMode::Fp8).unwrap();
+    let lin_err = no_fp8.linear_forward(&a, &b).unwrap_err();
+    assert!(
+        matches!(
+            lin_err,
+            OjasError::Unsupported {
+                op: "linear_forward_fp8_scaled",
+                ..
+            }
+        ),
+        "expected Unsupported(linear_forward_fp8_scaled), got {lin_err:?}"
+    );
+    let mm_err = no_fp8.matmul_forward(&a, &b).unwrap_err();
+    assert!(
+        matches!(
+            mm_err,
+            OjasError::Unsupported {
+                op: "matmul_forward_fp8_scaled",
+                ..
+            }
+        ),
+        "expected Unsupported(matmul_forward_fp8_scaled), got {mm_err:?}"
+    );
 }
