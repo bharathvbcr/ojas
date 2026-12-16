@@ -1,6 +1,6 @@
 name: release
 
-# Publishes the 21 publishable ojas workspace crates to crates.io in
+# Publishes the 22 publishable ojas workspace crates to crates.io in
 # topological dependency order (`ojas-core` through `ojas`, `ojas-capi`, and
 # `ojas-gusset-engine`). Internal helper crates (`ojas-test-support`, `xtask`)
 # remain `publish = false`.

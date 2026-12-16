@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Ordered packaging and crates.io publishing helper for the 21 publishable
+# Ordered packaging and crates.io publishing helper for the 22 publishable
 # crates in the ojas workspace.
 #
 # Internal helper crates (`ojas-test-support`, `xtask`) declare `publish = false`
@@ -11,7 +11,7 @@
 #                    full offline `cargo package` on the zero-internal-dep leaf
 #                    crates (`ojas-core`, `ojas-simd`, `ojas-kernelgen`).
 #   --dry-run        Run `cargo publish --workspace --dry-run --no-verify`
-#                    across all 21 publishable crates in dependency order.
+#                    across all 22 publishable crates in dependency order.
 #   --publish        Publish each crate in topological order, skipping versions
 #                    already live on crates.io and waiting for index propagation.
 #
@@ -55,7 +55,7 @@ if [ -z "$MODE" ]; then
   exit 2
 fi
 
-# Topological publish order for all 21 publishable crates in the workspace.
+# Topological publish order for all 22 publishable crates in the workspace.
 CRATES=(
   ojas-core
   ojas-kernelgen
@@ -73,6 +73,7 @@ CRATES=(
   ojas-wgpu
   ojas-model
   ojas-nn
+  ojas-dist
   ojas-infer
   ojas-qwen35
   ojas
