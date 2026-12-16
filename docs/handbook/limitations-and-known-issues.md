@@ -10,13 +10,13 @@ Related pages: [why-ojas](why-ojas.md), [getting-started](getting-started.md), [
 
 ## 1. Backend coverage
 
-The canonical per-method table is [op-coverage.md](../op-coverage.md) (<!--cap:backend.total-->197<!--/cap--> trait methods, one row each, verified from `docs/data/capabilities.json`). This section gives the shape of the gaps, not the cells.
+The canonical per-method table is [op-coverage.md](../op-coverage.md) (<!--cap:backend.total-->198<!--/cap--> trait methods, one row each, verified from `docs/data/capabilities.json`). This section gives the shape of the gaps, not the cells.
 
 | Backend | Compute | The main limits |
 | :--- | :--- | :--- |
-| CPU (`CpuBackend`) | <!--cap:backend.cpu.implemented-->180<!--/cap--> of <!--cap:backend.total-->197<!--/cap--> overrides (the remaining <!--cap:backend.cpu.defaults-->17<!--/cap--> are non-refusing trait defaults); every trait method computes (`ojas-cpu/src/backend.rs` has no `Unsupported`) | Slowest backend for GPU-sized work. bf16 accumulation is not available (README.md:69; see section 3) |
+| CPU (`CpuBackend`) | <!--cap:backend.cpu.implemented-->180<!--/cap--> of <!--cap:backend.total-->198<!--/cap--> overrides (the remaining <!--cap:backend.cpu.defaults-->18<!--/cap--> are non-refusing trait defaults); every trait method computes (`ojas-cpu/src/backend.rs` has no `Unsupported`) | Slowest backend for GPU-sized work. bf16 accumulation is not available (README.md:69; see section 3) |
 | Metal (macOS only, via `tessl`) | Provided by external `ojas-metal` crate in `tessl` | Causal forward head dim up to <!--cap:attention.metal_causal_max_head_dim-->512<!--/cap-->, general/backward head dim up to <!--cap:attention.metal_general_max_head_dim-->256<!--/cap-->, several data-dependent refusals, macOS and Metal 4 only |
-| wgpu | <!--cap:backend.wgpu.implemented-->145<!--/cap--> of <!--cap:backend.total-->197<!--/cap--> overrides: training and decode for the nanolab GPT; the Qwen3.5 hybrid ops (conv1d + SiLU, gated RMSNorm, partial RoPE, sigmoid, GDN log decay, chunked GDN) at a tolerance, not bits, with a Tape layer test; no SAM or encoder ops, no Qwen3.5 `TapeStepProvider` run on it | Refuses the ops listed below by name; head dim at most <!--cap:attention.wgpu_max_head_dim-->256<!--/cap-->; CPU adapters refused unless opted in |
+| wgpu | <!--cap:backend.wgpu.implemented-->145<!--/cap--> of <!--cap:backend.total-->198<!--/cap--> overrides: training and decode for the nanolab GPT; the Qwen3.5 hybrid ops (conv1d + SiLU, gated RMSNorm, partial RoPE, sigmoid, GDN log decay, chunked GDN) at a tolerance, not bits, with a Tape layer test; no SAM or encoder ops, no Qwen3.5 `TapeStepProvider` run on it | Refuses the ops listed below by name; head dim at most <!--cap:attention.wgpu_max_head_dim-->256<!--/cap-->; CPU adapters refused unless opted in |
 | HIP | None. `ojas-hip` is a copy probe, not a `Backend` | Planned only |
 
 ### 1.1 CUDA

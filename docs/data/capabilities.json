@@ -23,6 +23,7 @@
           "native_bf16_compute",
           "native_f16_compute",
           "scan_f32_grads",
+          "step_fp8_scaling",
           "sync",
           "to_bf16",
           "to_f16",
@@ -120,6 +121,7 @@
           "rms_qkv_norm_forward",
           "rmsprop_step_batch",
           "scan_f32_grads",
+          "step_fp8_scaling",
           "to_f16",
           "to_fp8_e4m3",
           "to_fp8_e5m2",
@@ -261,7 +263,7 @@
       "to_fp8_e4m3",
       "to_fp8_e5m2"
     ],
-    "total_methods": 197
+    "total_methods": 198
   },
   "extensions": [
     {

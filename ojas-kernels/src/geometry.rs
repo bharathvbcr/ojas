@@ -394,6 +394,10 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         GridKind::Folded("lane 2 * j >= word 0 (elements)"),
     ),
     (
+        "narrow_f16",
+        GridKind::Folded("lane 2 * j >= word 0 (elements)"),
+    ),
+    (
         "concat_part",
         GridKind::Folded("lane i >= word 0 (elements)"),
     ),
