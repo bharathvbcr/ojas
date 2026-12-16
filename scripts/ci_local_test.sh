@@ -136,6 +136,7 @@ check "1 all present: plain ojas-simd test and +1.97 check ran" $?
 log_lacks "ojas-cuda"; check "1 all present: nothing names ojas-cuda (it is not in this workspace)" $?
 log_has "cargo +nightly-2026-10-05 test -p ojas-simd --release --no-fail-fast"; check "1 all present: dated nightly ojas-simd ran" $?
 log_has "script run_paired_test.sh" && log_has "script ci_local_test.sh" && log_has "script gotip_simd_test.sh"; check "1 all present: self-tests ran (Darwin includes run_paired_test)" $?
+log_has "go run scripts/benchreport/main.go check-docs"; check "1 all present: benchreport check-docs ran" $?
 log_has "script check_skips_test.sh" && log_has "script check_skips.sh guard" && log_has "script check_skips.sh count darwin-gpu "; check "1 all present: the skip gate self-test, guard and count darwin-gpu ran" $?
 log_lacks "script check_skips.sh count linux"; check "1 all present: the Darwin run does not count the linux profile" $?
 has "ojas-hip check: not applicable on macOS" && log_lacks "ojas-hip"; check "1 all present: hip is printed not applicable on Darwin" $?

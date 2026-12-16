@@ -109,6 +109,18 @@ fn check_finite(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) n
     report(x0[i]);
 }
 
+// Reads packed bf16 words in u0 (word 0 = element count, word 1 = first
+// element's half within u0[0], 0 or 1) and raises the fault bit on a
+// non-finite value. Writes nothing.
+@compute @workgroup_size(256, 1, 1)
+fn check_finite_bf16(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let e = pw(1u) + i;
+    let half = (u0[e >> 1u] >> ((e & 1u) * 16u)) & 0xffffu;
+    if ((half & 0x7f80u) == 0x7f80u) { raise(); }
+}
+
 // y0 = x0 * word 1.
 @compute @workgroup_size(256, 1, 1)
 fn scale(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {

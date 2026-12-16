@@ -21,8 +21,13 @@ flowchart TD
 
 Both timers use CPU. Torch uses `SDPBackend.MATH`. The tensors in the torch run were on `cpu`. This torch build also has MPS compiled in; the timed step did not move tensors there.
 
-> [!IMPORTANT]
-> Numbers below are **verified** from the commands in this file, on this machine, 2026-10-01. Two full runs were recorded. The within-run median is the median after dropping the warmup calls listed below. The second process did not repeat the first median closely on the tiny torch step, so both runs are listed and no single speedup is stated.
+> [!WARNING]
+> **Historical and non-reproducible (retracted from headline claims):** The tiny/larger CPU step timings below (2026-10-01) are kept as a historical log only and are not reproducible or quoted as current performance claims:
+> - The PyTorch driver (`/tmp/ojas_cpu_bench.py`) was never committed to this repository.
+> - PyTorch was restricted to eager `SDPBackend.MATH` (without `torch.compile` or default SDPA) and showed a 38% run-to-run swing on the tiny step across two processes.
+> - The larger shape (`B=2, T=32, d=64`) has no frozen PyTorch parity check (`loss` was only checked finite).
+>
+> Clean paired CPU benchmarks using committed harnesses are pending.
 
 ---
 
@@ -98,7 +103,9 @@ flowchart LR
 
 ---
 
-### Final Optimized Step Latency (Linear Tiles, RMSNorm, RoPE, View Reshape)
+### Final Optimized Step Latency (Historical, Non-Reproducible — Linear Tiles, RMSNorm, RoPE, View Reshape)
+
+> Historical log only (uncommitted `/tmp/ojas_cpu_bench.py`, eager `SDPBackend.MATH`, unverified larger-shape parity; not quoted as a headline claim).
 
 After applying contiguous register tiling, slice-based RMSNorm/RoPE, and zero-copy `Tensor::view` reshapes:
 
