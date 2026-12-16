@@ -312,16 +312,18 @@ func (e *RefusalError) Is(target error) bool {
 	}
 }
 
-// Numerics selects a CPU session's arithmetic contract.
+// Numerics selects a session's arithmetic contract.
 type Numerics uint32
 
 const (
-	// NumericsDefault keeps the backend's default.
+	// NumericsDefault keeps the backend's default (NumericsFast on CPU, Metal, and wgpu).
 	NumericsDefault Numerics = 0
-	// NumericsExact is ascending-index f32 without fused multiply-add;
-	// results are bitwise reproducible. CPU only.
+	// NumericsExact is strict ascending-index f32 without fused multiply-add;
+	// results are bitwise reproducible. Supported on CPU devices only; Metal
+	// and wgpu refuse it and advise using a CPU device.
 	NumericsExact Numerics = 1
-	// NumericsFast lets the CPU reorder reductions. CPU only.
+	// NumericsFast allows SIMD, vendor BLAS, and GPU kernels with reordered
+	// reductions. Supported on CPU, Metal, and wgpu.
 	NumericsFast Numerics = 2
 )
 
@@ -345,7 +347,8 @@ type LoadOptions struct {
 	// no room at all is ErrCapacity. LoadModelInfo, NewModelInfo and
 	// ResumeInfo return the budget the model got.
 	BudgetBytes uint64
-	// Numerics is CPU only; Metal and wgpu refuse anything but the default.
+	// Numerics selects the arithmetic tier. NumericsDefault and NumericsFast
+	// are supported on CPU, Metal, and wgpu; NumericsExact is CPU only.
 	Numerics Numerics
 }
 

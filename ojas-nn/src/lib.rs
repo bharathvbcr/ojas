@@ -74,8 +74,8 @@ pub use layers::{
 };
 pub use module::{AnyModule, Module};
 pub use optim::{
-    extract_grads, extract_grads_and_clear, AdamW, MultiOptimizer, Muon, Optimizer, ParamGroup,
-    Sgd, SgdConfig, GRAD_ABS_LIMIT,
+    extract_grads, extract_grads_and_clear, Adagrad, Adam, AdamW, GradScaler, GradScalerConfig,
+    MultiOptimizer, Muon, Optimizer, ParamGroup, RMSprop, Sgd, SgdConfig, GRAD_ABS_LIMIT,
 };
 pub use param::{LoadReport, ParamStore, Parameter};
 pub use train::{

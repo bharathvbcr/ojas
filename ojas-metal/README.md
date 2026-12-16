@@ -4,7 +4,7 @@
 
 It bridges high-throughput GEMM, normalization, and flash-attention kernels from `tessl` with custom MSL (Metal Shading Language) shaders for attention output gating.
 
-Numerics default to `Fast`: linear GEMMs use tessl TensorOps. `with_numerics(Numerics::Exact)` sends linear products and the grouped conv2d GEMM through tessl `gemm_fixed_order_*` (one thread per output, ascending `k`, contraction off). The bf16-accumulation flag does not redirect that path. Depthwise conv, attention, and the other reductions stay on their existing kernels.
+Numerics default to `Fast`: linear GEMMs use tessl TensorOps. `with_numerics(Numerics::Exact)` enables strict `MetalNumerics::StrictExact` mode: `METAL_EXACT_OPS` (linear products and non-depthwise `conv2d_forward` GEMMs) run through tessl `gemm_fixed_order_*` (one thread per output, ascending `k`, contraction off; bf16-accumulation does not redirect it), and every other compute op (including depthwise conv, attention, norms, and reductions) fails closed with `OjasError::Unsupported`. To opt into partial fixed-order GEMMs while allowing other ops to run their fast kernels, use `with_fixed_order_gemm()` (`MetalNumerics::FixedOrderGemm`, which reports `BackendCore::numerics() == Numerics::Fast`).
 
 ---
 

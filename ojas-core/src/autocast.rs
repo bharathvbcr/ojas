@@ -36,17 +36,19 @@
 //! [`Backend`]: crate::Backend
 
 use crate::backend::{
-    AdamConfig, AdamWConfig, AffineGrad, AttentionGrad, AttentionOpts, Backend, BackendCore,
-    BackendFloat, BackendId, BackendInt, BackendModule, BackendOptim, CeChunk, CeGrads,
-    GatedRmsGrad, GdnDecayGrad, GdnForward, GdnGrad, GdnInputs, LinearCe, MuonNs5Config,
-    PerHeadGateGrad, RmspropConfig, SgdConfig, ValueResidualGrad,
+    AdagradBatchEntry, AdagradConfig, AdamBatchEntry, AdamConfig, AdamWConfig, AffineGrad,
+    AttentionGrad, AttentionOpts, Backend, BackendCore, BackendFloat, BackendId, BackendInt,
+    BackendModule, BackendOptim, CeChunk, CeGrads, GatedRmsGrad, GdnDecayGrad, GdnForward, GdnGrad,
+    GdnInputs, LinearCe, MuonNs5Config, PerHeadGateGrad, RMSpropBatchEntry, RmspropConfig,
+    SgdConfig, ValueResidualGrad,
 };
 use crate::batch_norm::{BatchNormOut, RunningStats};
 use crate::budget::Budget;
 use crate::dtype::DType;
 use crate::error::OjasError;
+use crate::fp8::FP8_E4M3_MAX;
 use crate::spatial::{Conv2dParams, ConvGrad, ConvTranspose2dParams};
-use crate::tensor::{Tensor, COMPUTE_BF16, COMPUTE_F16, COMPUTE_F32};
+use crate::tensor::{Tensor, COMPUTE_BF16, COMPUTE_F16, COMPUTE_F32, COMPUTE_FP8_E4M3};
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
@@ -70,6 +72,141 @@ pub enum AutocastMode {
     /// Round operands and activation outputs of matmul-class ops to IEEE f16.
     /// Pair with [`GradScaler`] to prevent gradient underflow and skip steps on overflow.
     F16,
+    /// Lower matmul-class ops to FP8 (E4M3FN) with delayed per-tensor scaling.
+    /// Backends without FP8 support fail closed with [`OjasError::Unsupported`].
+    Fp8,
+}
+
+/// Maximum amax history window length allowed by [`Fp8DelayedScalingConfig`].
+pub const MAX_FP8_HISTORY_LEN: usize = 1024;
+/// Maximum number of distinct named tensors tracked in one [`Autocast`] FP8 scaling table.
+pub const MAX_FP8_TRACKED_TENSORS: usize = 4096;
+
+/// Configuration for delayed per-tensor FP8 dynamic scaling in [`AutocastMode::Fp8`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fp8DelayedScalingConfig {
+    /// Number of recent steps to retain in each tensor's `amax` ring buffer (`1..=MAX_FP8_HISTORY_LEN`).
+    pub history_len: usize,
+    /// Safety margin in powers of two (`scale = fp8_max / (amax * 2^margin)`).
+    pub margin: u32,
+    /// Upper clamp on scale factor to avoid overflow when `amax` is near zero.
+    pub max_scale: f32,
+    /// Lower clamp on scale factor.
+    pub min_scale: f32,
+}
+
+impl Default for Fp8DelayedScalingConfig {
+    fn default() -> Self {
+        Self {
+            history_len: 16,
+            margin: 0,
+            max_scale: 65536.0,
+            min_scale: 1e-6,
+        }
+    }
+}
+
+impl Fp8DelayedScalingConfig {
+    /// Validates that history length, margin, and scale bounds are finite and within range.
+    pub fn validate(&self) -> Result<(), OjasError> {
+        const OP: &str = "Fp8DelayedScalingConfig::validate";
+        if self.history_len == 0 || self.history_len > MAX_FP8_HISTORY_LEN {
+            return Err(OjasError::OutOfRange {
+                op: OP,
+                detail: format!(
+                    "history_len {} must be in 1..={MAX_FP8_HISTORY_LEN}",
+                    self.history_len
+                ),
+            });
+        }
+        if self.margin > 16 {
+            return Err(OjasError::OutOfRange {
+                op: OP,
+                detail: format!("margin {} exceeds maximum 16", self.margin),
+            });
+        }
+        if !self.max_scale.is_finite() || !self.min_scale.is_finite() {
+            return Err(OjasError::NonFinite { op: OP });
+        }
+        if self.min_scale <= 0.0 || self.max_scale < self.min_scale {
+            return Err(OjasError::OutOfRange {
+                op: OP,
+                detail: format!(
+                    "invalid scale bounds [{}, {}]",
+                    self.min_scale, self.max_scale
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Per-tensor delayed scaling state (bounded `amax` ring buffer + current scale).
+#[derive(Clone, Debug)]
+struct Fp8TensorScale {
+    amax_history: Vec<f32>,
+    cursor: usize,
+    scale: f32,
+}
+
+impl Fp8TensorScale {
+    fn new(history_len: usize) -> Result<Self, OjasError> {
+        let mut amax_history = Vec::new();
+        if amax_history.try_reserve_exact(history_len).is_err() {
+            return Err(OjasError::CapacityExceeded {
+                requested: (history_len * std::mem::size_of::<f32>()) as u64,
+                cap: 0,
+                live: 0,
+            });
+        }
+        amax_history.resize(history_len, 0.0);
+        Ok(Self {
+            amax_history,
+            cursor: 0,
+            scale: 1.0,
+        })
+    }
+
+    fn record_amax(&mut self, amax: f32) -> Result<(), OjasError> {
+        if !amax.is_finite() || amax < 0.0 {
+            return Err(OjasError::NonFinite {
+                op: "Autocast::record_fp8_amax",
+            });
+        }
+        let slot = self.cursor % self.amax_history.len();
+        self.amax_history[slot] = self.amax_history[slot].max(amax);
+        Ok(())
+    }
+
+    fn step(&mut self, cfg: Fp8DelayedScalingConfig) {
+        let max_amax = self.amax_history.iter().copied().fold(0.0f32, f32::max);
+        if max_amax > 0.0 {
+            let margin_factor = (1u32 << cfg.margin) as f32;
+            let raw = FP8_E4M3_MAX / (max_amax * margin_factor);
+            if raw.is_finite() {
+                self.scale = raw.clamp(cfg.min_scale, cfg.max_scale);
+            } else {
+                self.scale = cfg.max_scale;
+            }
+        }
+        self.cursor = self.cursor.wrapping_add(1);
+        let next_slot = self.cursor % self.amax_history.len();
+        self.amax_history[next_slot] = 0.0;
+    }
+}
+
+struct Fp8ScalingTable {
+    config: Fp8DelayedScalingConfig,
+    entries: HashMap<String, Fp8TensorScale>,
+}
+
+impl Fp8ScalingTable {
+    fn new(config: Fp8DelayedScalingConfig) -> Self {
+        Self {
+            config,
+            entries: HashMap::new(),
+        }
+    }
 }
 
 /// `bits << 16`. Every bf16 value is an f32.
@@ -784,6 +921,7 @@ struct RegionState {
 struct Shared {
     depth: AtomicU32,
     state: Mutex<RegionState>,
+    fp8_scaling: Mutex<Fp8ScalingTable>,
 }
 
 /// Holds the region mutex. A panic while it is held sets the poison bit, so
@@ -947,12 +1085,82 @@ impl<B: Backend> Autocast<B> {
                     next_id: 0,
                     threads: HashMap::new(),
                 }),
+                fp8_scaling: Mutex::new(Fp8ScalingTable::new(Fp8DelayedScalingConfig::default())),
             }),
         }
     }
 
-    /// Innermost region on this thread is active ([`AutocastMode::Bf16`] or
-    /// [`AutocastMode::F16`]).
+    /// Construct an [`Autocast`] wrapper with a custom [`Fp8DelayedScalingConfig`].
+    pub fn with_fp8_scaling(inner: B, config: Fp8DelayedScalingConfig) -> Result<Self, OjasError> {
+        config.validate()?;
+        Ok(Self {
+            inner,
+            shared: Arc::new(Shared {
+                depth: AtomicU32::new(0),
+                state: Mutex::new(RegionState {
+                    poisoned: false,
+                    next_id: 0,
+                    threads: HashMap::new(),
+                }),
+                fp8_scaling: Mutex::new(Fp8ScalingTable::new(config)),
+            }),
+        })
+    }
+
+    /// Record an observed `amax` for named tensor `key` in the current step's
+    /// FP8 delayed-scaling history.
+    pub fn record_fp8_amax(&self, key: &str, amax: f32) -> Result<(), OjasError> {
+        let mut table = self
+            .shared
+            .fp8_scaling
+            .lock()
+            .map_err(|_| OjasError::Poisoned)?;
+        let history_len = table.config.history_len;
+        if !table.entries.contains_key(key) {
+            if table.entries.len() >= MAX_FP8_TRACKED_TENSORS {
+                return Err(OjasError::CapacityExceeded {
+                    requested: 1,
+                    cap: MAX_FP8_TRACKED_TENSORS as u64,
+                    live: table.entries.len() as u64,
+                });
+            }
+            let entry = Fp8TensorScale::new(history_len)?;
+            table.entries.insert(key.to_string(), entry);
+        }
+        table
+            .entries
+            .get_mut(key)
+            .expect("inserted above")
+            .record_amax(amax)
+    }
+
+    /// Advance all tracked FP8 delayed-scaling histories by one step, updating
+    /// each tensor's scale factor from its bounded `amax` window.
+    pub fn step_fp8_scaling(&self) -> Result<(), OjasError> {
+        let mut table = self
+            .shared
+            .fp8_scaling
+            .lock()
+            .map_err(|_| OjasError::Poisoned)?;
+        let cfg = table.config;
+        for entry in table.entries.values_mut() {
+            entry.step(cfg);
+        }
+        Ok(())
+    }
+
+    /// Current delayed FP8 scale factor for `key` (`1.0` if not yet recorded).
+    pub fn fp8_scale_for(&self, key: &str) -> Result<f32, OjasError> {
+        let table = self
+            .shared
+            .fp8_scaling
+            .lock()
+            .map_err(|_| OjasError::Poisoned)?;
+        Ok(table.entries.get(key).map(|e| e.scale).unwrap_or(1.0))
+    }
+
+    /// Innermost region on this thread is active ([`AutocastMode::Bf16`],
+    /// [`AutocastMode::F16`], or [`AutocastMode::Fp8`]).
     ///
     /// Poison fails closed even when the depth word's low bits are zero.
     pub fn autocast_enabled(&self) -> Result<bool, OjasError> {
@@ -985,7 +1193,8 @@ impl<B: Backend> Autocast<B> {
     }
 
     fn is_bf16_tagged(tensor: &Tensor) -> bool {
-        tensor.compute_tag() == COMPUTE_BF16 || tensor.compute_tag() == COMPUTE_F16
+        let tag = tensor.compute_tag();
+        tag == COMPUTE_BF16 || tag == COMPUTE_F16 || tag == COMPUTE_FP8_E4M3
     }
 
     /// Widen an autocast-emitted 2-byte half operand (`DType::Bf16` tagged
@@ -1044,7 +1253,7 @@ impl<B: Backend> Autocast<B> {
     /// autocast-emitted `DType::Bf16`/`DType::F16` tensor is widened to `F32`
     /// (preserving its compute tag) via `to_f32`; an already-rounded `F32`
     /// tensor or an operand outside a region passes through as it is;
-    /// otherwise a rounded 4-byte `F32` copy (`cast_bf16` or `cast_f16`).
+    /// otherwise a rounded 4-byte `F32` copy (`cast_bf16`, `cast_f16`, or `cast_fp8_e4m3`).
     fn prep<'a>(&self, tensor: &'a Tensor) -> Result<Operand<'a>, OjasError> {
         let mode = self.active_mode()?;
         if tensor.dtype() == DType::Bf16 || tensor.dtype() == DType::F16 {
@@ -1064,17 +1273,24 @@ impl<B: Backend> Autocast<B> {
                 }
                 Ok(Operand::Rounded(self.round_new_f16_f32(tensor)?))
             }
+            AutocastMode::Fp8 => {
+                if tensor.dtype() == DType::Fp8E4M3 || tensor.compute_tag() == COMPUTE_FP8_E4M3 {
+                    return Ok(Operand::Same(tensor));
+                }
+                Ok(Operand::Rounded(self.round_new_fp8(tensor)?))
+            }
         }
     }
 
     /// An operand of a matmul-class op that accepts 2-byte half storage
     /// (`DType::Bf16` or `DType::F16`): inside a region, rounds to the region's
-    /// half precision; outside one, as it is.
+    /// precision; outside one, as it is.
     fn prep_bf16<'a>(&self, tensor: &'a Tensor) -> Result<Operand<'a>, OjasError> {
         match self.active_mode()? {
             AutocastMode::Off => Ok(Operand::Same(tensor)),
             AutocastMode::Bf16 => self.prep_rounded(tensor),
             AutocastMode::F16 => self.prep_rounded_f16(tensor),
+            AutocastMode::Fp8 => self.prep(tensor),
         }
     }
 
@@ -1130,6 +1346,12 @@ impl<B: Backend> Autocast<B> {
         Ok(rounded)
     }
 
+    fn round_new_fp8(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        let rounded = self.inner.cast_fp8_e4m3(tensor)?;
+        rounded.set_compute_tag(COMPUTE_FP8_E4M3);
+        Ok(rounded)
+    }
+
     fn emit(&self, tensor: Tensor) -> Result<Tensor, OjasError> {
         match self.active_mode()? {
             AutocastMode::Off => Ok(tensor),
@@ -1149,6 +1371,12 @@ impl<B: Backend> Autocast<B> {
                 }
                 self.round_new_f16_f32(&tensor)
             }
+            AutocastMode::Fp8 => {
+                if tensor.dtype() == DType::Fp8E4M3 || tensor.compute_tag() == COMPUTE_FP8_E4M3 {
+                    return Ok(tensor);
+                }
+                self.round_new_fp8(&tensor)
+            }
         }
     }
 
@@ -1157,6 +1385,7 @@ impl<B: Backend> Autocast<B> {
             AutocastMode::Off => Ok(tensor),
             AutocastMode::Bf16 => self.emit_rounded(tensor),
             AutocastMode::F16 => self.emit_rounded_f16(tensor),
+            AutocastMode::Fp8 => self.emit(tensor),
         }
     }
 
@@ -1306,12 +1535,36 @@ impl<B: Backend> BackendCore for Autocast<B> {
     fn to_f32(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
         self.pass()?;
         let out = self.inner.to_f32(tensor)?;
-        if tensor.dtype() == DType::Bf16 {
-            out.set_compute_tag(COMPUTE_BF16);
-        } else if tensor.dtype() == DType::F16 {
-            out.set_compute_tag(COMPUTE_F16);
+        match tensor.dtype() {
+            DType::Bf16 => out.set_compute_tag(COMPUTE_BF16),
+            DType::F16 => out.set_compute_tag(COMPUTE_F16),
+            DType::Fp8E4M3 => out.set_compute_tag(COMPUTE_FP8_E4M3),
+            _ => {}
         }
         Ok(out)
+    }
+
+    fn cast_fp8_e4m3(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        if tensor.dtype() == DType::F32 && tensor.compute_tag() == COMPUTE_FP8_E4M3 {
+            return Ok(tensor.clone());
+        }
+        self.round_new_fp8(tensor)
+    }
+
+    fn cast_fp8_e5m2(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        self.inner.cast_fp8_e5m2(tensor)
+    }
+
+    fn to_fp8_e4m3(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        self.inner.to_fp8_e4m3(tensor)
+    }
+
+    fn to_fp8_e5m2(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        self.inner.to_fp8_e5m2(tensor)
     }
 
     fn autocast_region(&self, mode: AutocastMode) -> Result<AutocastGuard, OjasError> {
@@ -1421,6 +1674,16 @@ impl<B: Backend> BackendCore for Autocast<B> {
     fn sync(&self) -> Result<(), OjasError> {
         self.pass()?;
         self.inner.sync()
+    }
+
+    fn execute_ir(
+        &self,
+        op: &'static str,
+        graph: &crate::IrGraph,
+        inputs: &[&Tensor],
+    ) -> Result<Vec<Tensor>, OjasError> {
+        self.pass()?;
+        self.inner.execute_ir(op, graph, inputs)
     }
 }
 
@@ -3809,6 +4072,80 @@ impl<B: Backend> BackendOptim for Autocast<B> {
             self.wrote(e.moment2);
         }
         Ok(())
+    }
+
+    fn adam_step_batch(
+        &self,
+        entries: &mut [AdamBatchEntry<'_>],
+        step: u64,
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        self.pass()?;
+        self.inner.adam_step_batch(entries, step, grad_scale)?;
+        for e in entries.iter() {
+            self.wrote(e.param);
+            self.wrote(e.moment1);
+            self.wrote(e.moment2);
+        }
+        Ok(())
+    }
+
+    fn rmsprop_step_batch(
+        &self,
+        entries: &mut [RMSpropBatchEntry<'_>],
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        self.pass()?;
+        self.inner.rmsprop_step_batch(entries, grad_scale)?;
+        for e in entries.iter() {
+            self.wrote(e.param);
+            self.wrote(e.square_avg);
+        }
+        Ok(())
+    }
+
+    fn adagrad_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        state_sum: &mut Tensor,
+        step: u64,
+        config: AdagradConfig,
+    ) -> Result<(), OjasError> {
+        self.pass()?;
+        self.inner
+            .adagrad_step(param, grad, state_sum, step, config)?;
+        self.wrote(param);
+        self.wrote(state_sum);
+        Ok(())
+    }
+
+    fn adagrad_step_batch(
+        &self,
+        entries: &mut [AdagradBatchEntry<'_>],
+        step: u64,
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        self.pass()?;
+        self.inner.adagrad_step_batch(entries, step, grad_scale)?;
+        for e in entries.iter() {
+            self.wrote(e.param);
+            self.wrote(e.state_sum);
+        }
+        Ok(())
+    }
+
+    fn grad_scaler_unscale_check(
+        &self,
+        grads: &mut [Tensor],
+        inv_scale: f32,
+    ) -> Result<bool, OjasError> {
+        self.pass()?;
+        let ok = self.inner.grad_scaler_unscale_check(grads, inv_scale)?;
+        for g in grads.iter() {
+            self.wrote(g);
+        }
+        Ok(ok)
     }
 
     fn check_grads_finite(&self, grads: &[&Tensor], max_abs: Option<f32>) -> Result<(), OjasError> {

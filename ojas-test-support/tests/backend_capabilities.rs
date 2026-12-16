@@ -16,7 +16,10 @@ use ojas_core::{
     MuonNs5Config, Numerics, OjasError, RmspropConfig, SgdConfig, Tensor, BACKEND_OP_METHODS,
 };
 use ojas_cpu::CpuBackend;
-use ojas_metal::{Conv2dTensorOps, MetalBackend, METAL_EXACT_OPS, METAL_SUPPORTED_OPS};
+use ojas_metal::{
+    Conv2dTensorOps, MetalBackend, MetalNumerics, METAL_EXACT_OPS,
+    METAL_STRICT_EXACT_SUPPORTED_OPS, METAL_SUPPORTED_OPS,
+};
 use ojas_test_support::skip::{open_or_skip, Gpu};
 use ojas_wgpu::WgpuBackend;
 
@@ -434,7 +437,56 @@ fn invoke_op<B: Backend + ?Sized>(
         "to_bf16" => b.to_bf16(dev_t).map(|_| ()),
         "to_f16" => b.to_f16(dev_t).map(|_| ()),
         "to_f32" => b.to_f32(dev_t).map(|_| ()),
+        "cast_fp8_e4m3" => b.cast_fp8_e4m3(dev_t).map(|_| ()),
+        "cast_fp8_e5m2" => b.cast_fp8_e5m2(dev_t).map(|_| ()),
+        "to_fp8_e4m3" => b.to_fp8_e4m3(dev_t).map(|_| ()),
+        "to_fp8_e5m2" => b.to_fp8_e5m2(dev_t).map(|_| ()),
+        "adam_step_batch" => {
+            let mut entries = [ojas_core::AdamBatchEntry {
+                param: &mut m,
+                grad: dev_t,
+                moment1: &mut m2,
+                moment2: &mut m3,
+                config: ojas_core::AdamConfig::new(1e-3),
+            }];
+            b.adam_step_batch(&mut entries, 0, 1.0)
+        }
+        "rmsprop_step_batch" => {
+            let mut entries = [ojas_core::RMSpropBatchEntry {
+                param: &mut m,
+                grad: dev_t,
+                square_avg: &mut m2,
+                momentum_buf: None,
+                grad_avg: None,
+                config: ojas_core::RMSpropConfig::new(1e-3),
+            }];
+            b.rmsprop_step_batch(&mut entries, 1.0)
+        }
+        "adagrad_step" => b
+            .adagrad_step(
+                &mut m,
+                dev_t,
+                &mut m2,
+                0,
+                ojas_core::AdagradConfig::new(1e-2),
+            )
+            .map(|_| ()),
+        "adagrad_step_batch" => {
+            let mut entries = [ojas_core::AdagradBatchEntry {
+                param: &mut m,
+                grad: dev_t,
+                state_sum: &mut m2,
+                config: ojas_core::AdagradConfig::new(1e-2),
+            }];
+            b.adagrad_step_batch(&mut entries, 0, 1.0)
+        }
+        "grad_scaler_unscale_check" => {
+            let mut gs = [m];
+            b.grad_scaler_unscale_check(&mut gs, 1.0).map(|_| ())
+        }
         "autocast_region" => b.autocast_region(AutocastMode::Off).map(|_| ()),
+        "execute_ir" => ojas_core::ir::ops::exp_forward(dev_t)
+            .and_then(|g| b.execute_ir("execute_ir", &g, &[dev_t]).map(|_| ())),
         _ => return None,
     })
 }
@@ -505,6 +557,11 @@ fn default_backend_core_is_fail_closed() {
         budget,
     };
     assert_eq!(
+        Numerics::default(),
+        Numerics::Fast,
+        "Numerics::default() must match BackendCore::numerics() (Numerics::Fast)"
+    );
+    assert_eq!(
         stub.numerics(),
         Numerics::Fast,
         "BackendCore::numerics() must default fail-closed to Numerics::Fast"
@@ -543,6 +600,12 @@ fn cpu_capabilities_conform_in_fast_and_exact() {
 /// Every trait `op` method [`MetalBackend`] leaves at a refusing trait
 /// default, in trait order.
 const METAL_REFUSED_OPS: &[&str] = &[
+    "execute_ir",
+    "adam_step_batch",
+    "rmsprop_step_batch",
+    "adagrad_step",
+    "adagrad_step_batch",
+    "grad_scaler_unscale_check",
     "sgd_step",
     "adam_step",
     "rmsprop_step",
@@ -574,6 +637,10 @@ const METAL_REFUSED_OPS: &[&str] = &[
     "nll_loss_backward",
     "cast_f16",
     "to_f16",
+    "cast_fp8_e4m3",
+    "cast_fp8_e5m2",
+    "to_fp8_e4m3",
+    "to_fp8_e5m2",
 ];
 
 #[test]
@@ -601,6 +668,7 @@ fn metal_capabilities_reflect_partial_exact_contract() {
         Numerics::Exact,
         exact_im2col,
     );
+    assert_eq!(exact_im2col.supported_ops, METAL_STRICT_EXACT_SUPPORTED_OPS);
     assert_eq!(exact_im2col.exact_ops, METAL_EXACT_OPS);
     assert!(exact_im2col.supports_exact("linear_forward"));
     assert!(exact_im2col.supports_exact("linear_backward"));
@@ -608,6 +676,7 @@ fn metal_capabilities_reflect_partial_exact_contract() {
     assert!(exact_im2col.supports_exact("linear_backward_weight"));
     assert!(exact_im2col.supports_exact("linear_bias_forward"));
     assert!(exact_im2col.supports_exact("conv2d_forward"));
+    assert!(!exact_im2col.supports("rms_norm_forward"));
     assert!(!exact_im2col.supports_exact("rms_norm_forward"));
     assert!(!exact_im2col.supports_exact("causal_sdpa_forward"));
     assert!(!exact_im2col.supports_exact("adamw_step"));
@@ -618,12 +687,23 @@ fn metal_capabilities_reflect_partial_exact_contract() {
         Numerics::Exact,
         exact_tops,
     );
+    assert_eq!(exact_tops.supported_ops, METAL_STRICT_EXACT_SUPPORTED_OPS);
     assert!(exact_tops.supports_exact("linear_forward"));
     assert!(!exact_tops.supports_exact("conv2d_forward"));
 
-    // Preflight helper check.
+    // Explicit partial fixed-order GEMM mode reports Numerics::Fast and empty exact_ops.
+    let partial =
+        MetalBackend::capabilities_for_mode(MetalNumerics::FixedOrderGemm, Conv2dTensorOps::Off);
+    assert_capabilities_valid("MetalBackend(FixedOrderGemm)", Numerics::Fast, partial);
+    assert_eq!(partial.supported_ops, METAL_SUPPORTED_OPS);
+    assert!(partial.exact_ops.is_empty());
+
+    // Preflight helper check: in strict Exact mode, non-exact compute ops are unsupported.
     let required = ["linear_forward", "rms_norm_forward", "group_norm_backward"];
-    assert!(exact_im2col.unsupported_ops(&required).is_empty());
+    assert_eq!(
+        exact_im2col.unsupported_ops(&required),
+        vec!["rms_norm_forward", "group_norm_backward"]
+    );
     assert_eq!(
         exact_im2col.unsupported_ops(&["linear_forward", "hypothetical_op"]),
         vec!["hypothetical_op"]
