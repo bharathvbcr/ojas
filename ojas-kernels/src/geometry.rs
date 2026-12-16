@@ -176,6 +176,10 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         "check_finite",
         GridKind::Folded("lane i >= word 0 (elements)"),
     ),
+    (
+        "check_finite_bf16",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
     ("scale", GridKind::Folded("lane i >= word 0 (elements)")),
     ("vr_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
     ("vr_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
@@ -243,6 +247,22 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     ("conv1d_dx", GridKind::Folded("lane i >= word 0 (elements)")),
     (
         "conv1d_dw",
+        GridKind::Folded("lane i >= word 0 (channels * width)"),
+    ),
+    (
+        "conv1d_packed_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "conv1d_packed_dpre",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "conv1d_packed_dx",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "conv1d_packed_dw",
         GridKind::Folded("lane i >= word 0 (channels * width)"),
     ),
     (
@@ -387,6 +407,10 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     ),
     (
         "narrow_bf16",
+        GridKind::Folded("lane 2 * j >= word 0 (elements)"),
+    ),
+    (
+        "narrow_f16",
         GridKind::Folded("lane 2 * j >= word 0 (elements)"),
     ),
     (
@@ -648,6 +672,18 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     (
         "gen_attn_bwd_dbias",
         GridKind::Folded("workgroup idx >= Bb * Hb * Tqb * Tk"),
+    ),
+    (
+        "gen_attn_bwd_dq_packed",
+        GridKind::Folded("workgroup row >= word 12 (B * H * Tq)"),
+    ),
+    (
+        "gen_attn_bwd_dv_packed",
+        GridKind::Folded("workgroup krow >= B * Hkv * Tk"),
+    ),
+    (
+        "gen_attn_bwd_dk_packed",
+        GridKind::Folded("workgroup krow >= B * Hkv * Tk"),
     ),
     // spatial.wgsl.
     ("im2col", GridKind::Folded("lane idx >= total")),
