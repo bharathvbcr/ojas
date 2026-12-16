@@ -3079,7 +3079,9 @@ fn optimizer_scratch(kind: OptimizerKind, rows: usize, cols: usize) -> Result<u6
 /// working trait defaults
 /// (`lend_host`, `scan_f32_grads`, `upload_from`, `causal_sdpa_backward_recompute`,
 /// `linear_accumulate`, `adamw_step_scaled`, `linear_q_forward`,
-/// `linear_q_backward_input`, `autocast_region`).
+/// `linear_q_backward_input`, `autocast_region`, and `adam_step_batch` and
+/// `rmsprop_step_batch`, whose defaults run the native `adam_step` and
+/// `rmsprop_step` once per entry).
 pub const WGPU_SUPPORTED_OPS: &[&str] = &[
     "upload",
     "download",
@@ -3203,6 +3205,8 @@ pub const WGPU_SUPPORTED_OPS: &[&str] = &[
     "clip_grad_norm",
     "adamw_step",
     "adamw_step_batch",
+    "adam_step_batch",
+    "rmsprop_step_batch",
     "check_grads_finite",
     "muon_ns5_step",
     "sgd_step",
