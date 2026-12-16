@@ -29,7 +29,7 @@
 //! ([`crate::check_adamw`], [`crate::clip_scale`]), and device limits such as
 //! [`crate::METAL_MAX_HEAD_DIM`], 32-bit index caps and workgroup limits.
 
-use crate::autocast::{round_f32_to_bf16, round_f32_to_f16};
+use crate::autocast::round_f32_to_bf16;
 use crate::{AttentionOpts, CeChunk, DType, GdnInputs, OjasError, Tensor, GDN_CHECKPOINT_TOKENS};
 
 const EMBEDDING_FORWARD: &str = "embedding_forward";
@@ -3004,9 +3004,14 @@ pub fn concat_dims(inputs: &[&Tensor], axis: usize) -> Result<ConcatDims, OjasEr
 /// [`crate::BackendFloat::fill`]: refused in this order. A `shape` with a zero
 /// extent is [`OjasError::Shape`] (rank 0 is one element); then element and
 /// byte counts that overflow `usize` are [`OjasError::OutOfRange`]; and then
-/// the value, which must be finite ([`OjasError::NonFinite`]) and exactly
-/// representable in `dtype`. Anything else is [`OjasError::OutOfRange`], never
-/// rounded or truncated. Returns the element count.
+/// the value, which must be finite ([`OjasError::NonFinite`], as no op takes
+/// or stores a NaN or an infinity) and exactly representable in `dtype`: any
+/// finite `f32` for `F32`/`F64`; one a bf16 holds bit for bit for `Bf16`; one
+/// an IEEE-754 binary16 holds bit for bit for `F16`; one an FP8 format holds
+/// bit for bit for `Fp8E4M3`/`Fp8E5M2`; an integer in range for signed and
+/// unsigned integer dtypes (`-0.0` is 0); or `0.0`/`1.0` for `Bool`. Anything
+/// else is [`OjasError::OutOfRange`], never rounded or truncated. Returns the
+/// element count.
 pub fn fill_dims(shape: &[usize], dtype: DType, value: f32) -> Result<usize, OjasError> {
     const OP: &str = FILL;
     if shape.contains(&0) {
@@ -3024,7 +3029,7 @@ pub fn fill_dims(shape: &[usize], dtype: DType, value: f32) -> Result<usize, Oja
                 format!("{value:e} is not exactly representable in bf16"),
             ));
         }
-        DType::F16 if round_f32_to_f16(value).to_bits() != value.to_bits() => {
+        DType::F16 if crate::dtype::round_f32_to_f16(value).to_bits() != value.to_bits() => {
             return Err(too_large(
                 OP,
                 format!("{value:e} is not exactly representable in f16"),
@@ -3054,20 +3059,20 @@ pub fn fill_dims(shape: &[usize], dtype: DType, value: f32) -> Result<usize, Oja
                 format!("{value:e} is not an integer in 0..2^32"),
             ));
         }
-        DType::I8 if value.fract() != 0.0 || value < -128.0 || value > 127.0 => {
+        DType::I8 if value.fract() != 0.0 || !(-128.0..=127.0).contains(&value) => {
             return Err(too_large(
                 OP,
                 format!("{value:e} is not an integer in -128..=127"),
             ));
         }
-        DType::I16 if value.fract() != 0.0 || value < -32_768.0 || value > 32_767.0 => {
+        DType::I16 if value.fract() != 0.0 || !(-32768.0..=32767.0).contains(&value) => {
             return Err(too_large(
                 OP,
                 format!("{value:e} is not an integer in -32768..=32767"),
             ));
         }
         DType::I32
-            if value.fract() != 0.0 || value < -2_147_483_648.0 || value >= 2_147_483_648.0 =>
+            if value.fract() != 0.0 || !(-2_147_483_648.0..2_147_483_648.0).contains(&value) =>
         {
             return Err(too_large(
                 OP,
@@ -3076,15 +3081,15 @@ pub fn fill_dims(shape: &[usize], dtype: DType, value: f32) -> Result<usize, Oja
         }
         DType::I64
             if value.fract() != 0.0
-                || value < -9_223_372_036_854_775_808.0
-                || value >= 9_223_372_036_854_775_808.0 =>
+                || !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0)
+                    .contains(&value) =>
         {
             return Err(too_large(
                 OP,
                 format!("{value:e} is not an integer in -2^63..2^63"),
             ));
         }
-        DType::U8 if value.fract() != 0.0 || value < 0.0 || value > 255.0 => {
+        DType::U8 if value.fract() != 0.0 || !(0.0..=255.0).contains(&value) => {
             return Err(too_large(
                 OP,
                 format!("{value:e} is not an integer in 0..=255"),
@@ -3774,6 +3779,119 @@ pub fn adamw_step_batch_dims(
             ADAMW_BATCH,
             &[e.param, e.grad, e.moment1, e.moment2],
         )?);
+    }
+    Ok(lens)
+}
+
+/// [`crate::BackendModule::adam_step_batch`]: `grad_scale` finite and `>= 0`,
+/// and every entry's tensors `F32` with identical non-empty shape.
+pub fn adam_step_batch_dims(
+    entries: &[crate::AdamBatchEntry<'_>],
+    grad_scale: f32,
+) -> Result<Vec<usize>, OjasError> {
+    const OP: &str = "adam_step_batch";
+    if !grad_scale.is_finite() {
+        return Err(OjasError::NonFinite { op: OP });
+    }
+    if grad_scale < 0.0 {
+        return Err(OjasError::OutOfRange {
+            op: OP,
+            detail: format!("grad_scale {grad_scale} is negative"),
+        });
+    }
+    let mut lens = Vec::with_capacity(entries.len());
+    for e in entries {
+        lens.push(same_shape(OP, &[e.param, e.grad, e.moment1, e.moment2])?);
+    }
+    Ok(lens)
+}
+
+/// [`crate::BackendModule::rmsprop_step_batch`]: `grad_scale` finite and `>= 0`,
+/// and every entry's tensors `F32` with identical non-empty shape.
+pub fn rmsprop_step_batch_dims(
+    entries: &[crate::RMSpropBatchEntry<'_>],
+    grad_scale: f32,
+) -> Result<Vec<usize>, OjasError> {
+    const OP: &str = "rmsprop_step_batch";
+    if !grad_scale.is_finite() {
+        return Err(OjasError::NonFinite { op: OP });
+    }
+    if grad_scale < 0.0 {
+        return Err(OjasError::OutOfRange {
+            op: OP,
+            detail: format!("grad_scale {grad_scale} is negative"),
+        });
+    }
+    let mut lens = Vec::with_capacity(entries.len());
+    for e in entries {
+        let mut all = Vec::with_capacity(5);
+        all.push(&*e.param);
+        all.push(e.grad);
+        all.push(&*e.square_avg);
+        if let Some(m) = e.momentum_buf.as_deref() {
+            all.push(m);
+        }
+        if let Some(g) = e.grad_avg.as_deref() {
+            all.push(g);
+        }
+        lens.push(same_shape(OP, &all)?);
+    }
+    Ok(lens)
+}
+
+/// [`crate::BackendModule::adagrad_step`]: `param`, `grad`, and `state_sum`
+/// `F32` with identical non-empty shape.
+pub fn adagrad_step_dims(
+    param: &Tensor,
+    grad: &Tensor,
+    state_sum: &Tensor,
+) -> Result<usize, OjasError> {
+    same_shape("adagrad_step", &[param, grad, state_sum])
+}
+
+/// [`crate::BackendModule::adagrad_step_batch`]: `grad_scale` finite and `>= 0`,
+/// and every entry's tensors `F32` with identical non-empty shape.
+pub fn adagrad_step_batch_dims(
+    entries: &[crate::AdagradBatchEntry<'_>],
+    grad_scale: f32,
+) -> Result<Vec<usize>, OjasError> {
+    const OP: &str = "adagrad_step_batch";
+    if !grad_scale.is_finite() {
+        return Err(OjasError::NonFinite { op: OP });
+    }
+    if grad_scale < 0.0 {
+        return Err(OjasError::OutOfRange {
+            op: OP,
+            detail: format!("grad_scale {grad_scale} is negative"),
+        });
+    }
+    let mut lens = Vec::with_capacity(entries.len());
+    for e in entries {
+        lens.push(same_shape(OP, &[e.param, e.grad, e.state_sum])?);
+    }
+    Ok(lens)
+}
+
+/// [`crate::BackendModule::grad_scaler_unscale_check`]: `inv_scale` finite and
+/// strictly positive, and every gradient tensor `F32` with non-empty shape.
+pub fn grad_scaler_unscale_check_dims(
+    grads: &[Tensor],
+    inv_scale: f32,
+) -> Result<Vec<usize>, OjasError> {
+    const OP: &str = "grad_scaler_unscale_check";
+    if !inv_scale.is_finite() {
+        return Err(OjasError::NonFinite { op: OP });
+    }
+    if inv_scale <= 0.0 {
+        return Err(OjasError::OutOfRange {
+            op: OP,
+            detail: format!("inv_scale {inv_scale} must be > 0"),
+        });
+    }
+    let mut lens = Vec::with_capacity(grads.len());
+    for g in grads {
+        f32_operands(OP, &[g])?;
+        lens.push(g.num_elements()?);
     }
     Ok(lens)
 }
@@ -7733,18 +7851,24 @@ mod tests {
                 );
             }
         }
-        assert_eq!(fill_dims(&[2], DType::F16, 1.0).unwrap(), 2);
-        assert_eq!(fill_dims(&[2], DType::F16, -0.5).unwrap(), 2);
-        assert_eq!(fill_dims(&[2], DType::F64, 1.5).unwrap(), 2);
-        assert_eq!(fill_dims(&[2], DType::I8, -128.0).unwrap(), 2);
-        assert_eq!(fill_dims(&[2], DType::Bool, 1.0).unwrap(), 2);
+        // F16 takes values representable bit-for-bit in IEEE-754 binary16.
+        for value in [0.0, -0.0, 1.0, -2.5, 0.5, 65504.0] {
+            assert_eq!(fill_dims(&[2], DType::F16, value).unwrap(), 2, "{value}");
+        }
+        for value in [0.1, 1.0 / 3.0, 1.0 + f32::EPSILON, 65536.0, f32::MAX] {
+            range_err(fill_dims(&[2], DType::F16, value), op, "f16");
+        }
+        // New standard dtypes accept exact values and refuse non-representable ones.
+        assert_eq!(fill_dims(&[3], DType::F64, 1.25).unwrap(), 3);
+        assert_eq!(fill_dims(&[3], DType::I8, -128.0).unwrap(), 3);
+        range_err(fill_dims(&[3], DType::I8, 128.0), op, "-128..=127");
+        assert_eq!(fill_dims(&[3], DType::I32, -42.0).unwrap(), 3);
+        assert_eq!(fill_dims(&[3], DType::Bool, 1.0).unwrap(), 3);
         assert_eq!(fill_dims(&[2], DType::Fp8E4M3, 1.5).unwrap(), 2);
         assert_eq!(fill_dims(&[2], DType::Fp8E5M2, 1.5).unwrap(), 2);
-        range_err(fill_dims(&[2], DType::F16, 1.0 / 3.0), op, "f16");
-        range_err(fill_dims(&[2], DType::F16, 100_000.0), op, "f16");
-        range_err(fill_dims(&[2], DType::Bool, 2.0), op, "boolean");
-        // A zero extent is a shape error whatever the dtype, F16 and F64 included.
-        for dtype in [DType::F32, DType::Bf16, DType::U32, DType::F16, DType::F64] {
+        range_err(fill_dims(&[3], DType::Bool, 2.0), op, "boolean");
+        // A zero extent is a shape error whatever the dtype.
+        for dtype in DType::ALL {
             shape_err(fill_dims(&[2, 0], dtype, 1.0), op, "empty tensor");
             shape_err(fill_dims(&[0], dtype, f32::NAN), op, "empty tensor");
         }

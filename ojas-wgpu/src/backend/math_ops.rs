@@ -65,7 +65,7 @@ pub(super) const BIN_DIV: u32 = 3;
 
 impl WgpuBackend {
     /// Placement check without requiring contiguity (for zero-copy strided ops).
-    pub(super) fn placed_strided<'t>(&self, op: Op, t: &'t Tensor) -> Result<In<'t>, OjasError> {
+    pub(super) fn placed_strided_in<'t>(&self, op: Op, t: &'t Tensor) -> Result<In<'t>, OjasError> {
         let placement = |found| OjasError::Placement {
             op: op.name(),
             expected: Some(BackendId::Wgpu),
@@ -92,8 +92,8 @@ impl WgpuBackend {
         b: &Tensor,
         mode: u32,
     ) -> Result<Tensor, OjasError> {
-        let av = self.placed_strided(op, a)?;
-        let bv = self.placed_strided(op, b)?;
+        let av = self.placed_strided_in(op, a)?;
+        let bv = self.placed_strided_in(op, b)?;
         let n = dims.out_elems;
         let rank = dims.out_shape.len();
         let grid = self.lanes(n)?;
@@ -154,7 +154,7 @@ impl WgpuBackend {
         mode: u32,
         scalar_bits: u32,
     ) -> Result<Tensor, OjasError> {
-        let av = self.placed_strided(op, input)?;
+        let av = self.placed_strided_in(op, input)?;
         let n = dims.elems;
         let rank = dims.shape.len();
         let grid = self.lanes(n)?;

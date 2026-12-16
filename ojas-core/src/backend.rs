@@ -10,7 +10,8 @@ use crate::autocast::{
 };
 use crate::batch_norm::BatchNormOut;
 use crate::budget::Budget;
-use crate::dtype::DType;
+use crate::dtype::{fp8_e4m3_to_f32, fp8_e5m2_to_f32, DType};
+use crate::ir::IrGraph;
 use crate::lend::{HostFold, Lent};
 use crate::source::{HostSource, Sourced};
 use crate::spatial::{Conv2dParams, ConvGrad, ConvTranspose2dParams};
@@ -90,9 +91,9 @@ pub enum BackendId {
 /// than bitwise.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Numerics {
-    #[default]
     /// `Exact` variant (exact).
     Exact,
+    #[default]
     /// `Fast` variant (fast).
     Fast,
 }
@@ -536,6 +537,34 @@ pub fn check_adamw(config: AdamWConfig, step: u64) -> Result<(u64, f64, f64), Oj
     Ok((next, bc1, bc2))
 }
 
+/// Validate [`AdagradConfig`] and compute the effective step learning rate
+/// `lr / (1 + step * lr_decay)`.
+pub fn check_adagrad(config: AdagradConfig, step: u64) -> Result<f64, OjasError> {
+    const OP: &str = "adagrad_step";
+    let scalars = [config.lr, config.lr_decay, config.weight_decay, config.eps];
+    if scalars.iter().any(|v| !v.is_finite()) {
+        return Err(OjasError::NonFinite { op: OP });
+    }
+    if config.lr < 0.0 || config.lr_decay < 0.0 || config.weight_decay < 0.0 {
+        return Err(OjasError::OutOfRange {
+            op: OP,
+            detail: "adagrad lr, lr_decay, and weight_decay must be >= 0".to_string(),
+        });
+    }
+    if config.eps <= 0.0 {
+        return Err(OjasError::OutOfRange {
+            op: OP,
+            detail: "adagrad eps must be > 0".to_string(),
+        });
+    }
+    let denom = 1.0 + (step as f64) * config.lr_decay;
+    let clr = config.lr / denom;
+    if !clr.is_finite() {
+        return Err(OjasError::NonFinite { op: OP });
+    }
+    Ok(clr)
+}
+
 /// The host-side scalars of one AdamW step, formed once in f64 from a
 /// config and the bias corrections. This is the one owner of the formulas
 /// every backend and the host trainer used to spell out: the decoupled-decay
@@ -905,6 +934,9 @@ pub struct RmspropConfig {
     pub centered: bool,
 }
 
+/// Type alias for [`RmspropConfig`].
+pub type RMSpropConfig = RmspropConfig;
+
 impl RmspropConfig {
     /// Construct an RMSprop configuration with the given learning rate and
     /// PyTorch defaults (`alpha = 0.99`, `eps = 1e-8`, `weight_decay = 0.0`,
@@ -983,6 +1015,31 @@ pub fn check_rmsprop(
     Ok(())
 }
 
+/// Adagrad configuration for [`crate::BackendModule::adagrad_step`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AdagradConfig {
+    /// Learning rate.
+    pub lr: f64,
+    /// Learning rate decay applied per step.
+    pub lr_decay: f64,
+    /// Coupled L2 weight decay coefficient.
+    pub weight_decay: f64,
+    /// Numerical stability epsilon added to the denominator.
+    pub eps: f64,
+}
+
+impl AdagradConfig {
+    /// Creates an `AdagradConfig` with the given learning rate and standard defaults.
+    pub fn new(lr: f64) -> Self {
+        Self {
+            lr,
+            lr_decay: 0.0,
+            weight_decay: 0.0,
+            eps: 1e-10,
+        }
+    }
+}
+
 /// Which optimizer call [`crate::BackendCore::optimizer_scratch_bytes`] sizes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OptimizerKind {
@@ -990,6 +1047,12 @@ pub enum OptimizerKind {
     AdamW,
     /// `MuonNs5` variant (muon ns5).
     MuonNs5,
+    /// `Adam` variant (coupled L2 weight decay Adam).
+    Adam,
+    /// `RMSprop` variant.
+    RMSprop,
+    /// `Adagrad` variant.
+    Adagrad,
 }
 
 /// Precision of the Newton-Schulz iterate in [`crate::BackendModule::muon_ns5_step`].
@@ -1437,13 +1500,14 @@ pub trait BackendCore {
 
     /// Arithmetic contract this backend reports.
     ///
-    /// Defaults fail-closed to [`Numerics::Fast`] so a backend cannot falsely
-    /// advertise [`Numerics::Exact`] by omitting this override. A backend that
-    /// implements [`Numerics::Exact`] must override this explicitly. A backend
-    /// may honor `Exact` for a subset of ops (for example, `MetalBackend`'s
-    /// `Exact` covers its `linear_*` GEMMs and non-TensorOps `conv2d_forward`
-    /// only); inspect [`BackendCore::capabilities`] for per-op `Exact`
-    /// coverage.
+    /// Defaults fail-closed to [`Numerics::Fast`] (matching
+    /// [`Numerics::default`]) so a backend cannot falsely advertise
+    /// [`Numerics::Exact`] by omitting this override. A backend that
+    /// implements strict [`Numerics::Exact`] overrides this explicitly and
+    /// refuses any non-exact op with [`OjasError::Unsupported`] rather than
+    /// silently running fast kernels; partial fixed-order modes must report
+    /// [`Numerics::Fast`]. Inspect [`BackendCore::capabilities`] for the
+    /// supported and exact-mode op sets.
     fn numerics(&self) -> Numerics {
         Numerics::Fast
     }
@@ -1757,49 +1821,97 @@ pub trait BackendCore {
     fn to_f32(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "to_f32";
         match tensor.dtype() {
-            DType::F32 => Ok(tensor.clone()),
+            DType::F32 => return Ok(tensor.clone()),
+            DType::Bf16 | DType::F16 | DType::Fp8E4M3 | DType::Fp8E5M2 => {}
+            got => {
+                return Err(OjasError::Dtype {
+                    op: OP,
+                    expected: DType::F32,
+                    got,
+                })
+            }
+        }
+        refuse_device_cast(OP, tensor)?;
+        let mut out = Tensor::zeros(tensor.shape(), DType::F32, self.budget())?;
+        match tensor.dtype() {
             DType::Bf16 => {
-                refuse_device_cast(OP, tensor)?;
                 let src = tensor.bf16_slice()?;
-                let mut out = Tensor::zeros(tensor.shape(), DType::F32, self.budget())?;
                 for (dst, src) in out.f32_slice_mut()?.iter_mut().zip(src) {
                     *dst = bf16_to_f32(*src);
                 }
-                Ok(out)
             }
             DType::F16 => {
-                refuse_device_cast(OP, tensor)?;
                 let src = tensor.f16_slice()?;
-                let mut out = Tensor::zeros(tensor.shape(), DType::F32, self.budget())?;
                 for (dst, src) in out.f32_slice_mut()?.iter_mut().zip(src) {
                     *dst = f16_to_f32(*src);
                 }
-                Ok(out)
             }
-            got => Err(OjasError::Dtype {
-                op: OP,
-                expected: DType::Bf16,
-                got,
-            }),
+            DType::Fp8E4M3 => {
+                let src = tensor.fp8_slice()?;
+                for (dst, src) in out.f32_slice_mut()?.iter_mut().zip(src) {
+                    *dst = fp8_e4m3_to_f32(*src);
+                }
+            }
+            DType::Fp8E5M2 => {
+                let src = tensor.fp8_slice()?;
+                for (dst, src) in out.f32_slice_mut()?.iter_mut().zip(src) {
+                    *dst = fp8_e5m2_to_f32(*src);
+                }
+            }
+            _ => unreachable!(),
         }
+        Ok(out)
+    }
+
+    /// A new `F32` tensor holding `tensor`'s `F32` values rounded to OCP FP8
+    /// E4M3FN and widened back to `f32`. Backends without FP8 support fail
+    /// closed with [`OjasError::Unsupported`].
+    fn cast_fp8_e4m3(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = tensor;
+        Err(unsupported_op(self.id(), "cast_fp8_e4m3"))
+    }
+
+    /// A new `F32` tensor holding `tensor`'s `F32` values rounded to OCP FP8
+    /// E5M2 and widened back to `f32`. Backends without FP8 support fail closed
+    /// with [`OjasError::Unsupported`].
+    fn cast_fp8_e5m2(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = tensor;
+        Err(unsupported_op(self.id(), "cast_fp8_e5m2"))
+    }
+
+    /// A new `Fp8E4M3` tensor holding `tensor`'s `F32` values rounded to
+    /// nearest even. Backends without FP8 support fail closed with
+    /// [`OjasError::Unsupported`].
+    fn to_fp8_e4m3(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = tensor;
+        Err(unsupported_op(self.id(), "to_fp8_e4m3"))
+    }
+
+    /// A new `Fp8E5M2` tensor holding `tensor`'s `F32` values rounded to
+    /// nearest even. Backends without FP8 support fail closed with
+    /// [`OjasError::Unsupported`].
+    fn to_fp8_e5m2(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = tensor;
+        Err(unsupported_op(self.id(), "to_fp8_e5m2"))
     }
 
     /// Enter an autocast region.
     ///
-    /// [`AutocastMode::Off`] is a no-op guard. [`AutocastMode::Bf16`] and
-    /// [`AutocastMode::F16`] are [`OjasError::Unsupported`] unless the backend
-    /// is [`crate::Autocast`], which owns the region stack.
+    /// [`AutocastMode::Off`] is a no-op guard. Lower-precision modes are
+    /// [`OjasError::Unsupported`] unless the backend is [`crate::Autocast`],
+    /// which owns the region stack.
     fn autocast_region(&self, mode: AutocastMode) -> Result<AutocastGuard, OjasError> {
         match mode {
             AutocastMode::Off => Ok(AutocastGuard::noop()),
-            AutocastMode::Bf16 | AutocastMode::F16 => Err(OjasError::Unsupported {
-                op: "autocast_region",
-                detail: format!(
-                    "{:?} backend has no {:?} autocast region; wrap it in Autocast",
-                    self.id(),
-                    mode
-                ),
-            }),
+            AutocastMode::Bf16 | AutocastMode::F16 | AutocastMode::Fp8 => {
+                Err(OjasError::Unsupported {
+                    op: "autocast_region",
+                    detail: format!(
+                        "{:?} backend has no {mode:?} autocast region; wrap it in Autocast",
+                        self.id()
+                    ),
+                })
+            }
         }
     }
 
@@ -1810,6 +1922,22 @@ pub trait BackendCore {
     /// this thread, or [`OjasError::Poisoned`] if the wrapper is poisoned.
     fn autocast_mode(&self) -> Result<AutocastMode, OjasError> {
         Ok(AutocastMode::Off)
+    }
+
+    /// Execute a validated, bounded strided elementwise/reduction [`IrGraph`]
+    /// over `inputs` on this backend.
+    ///
+    /// Backends enforce strict fail-closed capability checks before lowering
+    /// or dispatching, returning [`OjasError::Dtype`], [`OjasError::Shape`],
+    /// or [`OjasError::Unsupported`] with zero silent CPU fallback.
+    fn execute_ir(
+        &self,
+        op: &'static str,
+        graph: &IrGraph,
+        inputs: &[&Tensor],
+    ) -> Result<Vec<Tensor>, OjasError> {
+        let _ = (op, graph, inputs);
+        Err(unsupported_op(self.id(), "execute_ir"))
     }
 }
 /// Activations, elementwise ops, reductions, and gradient utilities.
@@ -3811,6 +3939,142 @@ pub trait BackendModule: BackendCore {
         Ok(())
     }
 
+    /// Batched multi-tensor Adam step across `entries`, applying `grad_scale`
+    /// to each gradient as it is read.
+    fn adam_step_batch(
+        &self,
+        entries: &mut [AdamBatchEntry<'_>],
+        step: u64,
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        let lens = crate::adam_step_batch_dims(entries, grad_scale)?;
+        if entries.is_empty() {
+            return Ok(());
+        }
+        if grad_scale == 1.0 {
+            for e in entries.iter_mut() {
+                self.adam_step(e.param, e.grad, e.moment1, e.moment2, step, e.config)?;
+            }
+            return Ok(());
+        }
+        let weight = place_host(
+            self,
+            Tensor::from_f32(&[grad_scale], &[1, 1], self.budget())?,
+        )?;
+        for (e, n) in entries.iter_mut().zip(lens) {
+            let flat = e.grad.reshape(&[n, 1])?;
+            let scaled = self
+                .linear_forward(&flat, &weight)?
+                .reshape(e.grad.shape())?;
+            self.adam_step(e.param, &scaled, e.moment1, e.moment2, step, e.config)?;
+        }
+        Ok(())
+    }
+
+    /// Batched multi-tensor RMSprop step across `entries`, applying `grad_scale`
+    /// to each gradient as it is read.
+    fn rmsprop_step_batch(
+        &self,
+        entries: &mut [RMSpropBatchEntry<'_>],
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        let lens = crate::rmsprop_step_batch_dims(entries, grad_scale)?;
+        if entries.is_empty() {
+            return Ok(());
+        }
+        if grad_scale == 1.0 {
+            for e in entries.iter_mut() {
+                self.rmsprop_step(
+                    e.param,
+                    e.grad,
+                    e.square_avg,
+                    e.momentum_buf.as_deref_mut(),
+                    e.grad_avg.as_deref_mut(),
+                    e.config,
+                )?;
+            }
+            return Ok(());
+        }
+        let weight = place_host(
+            self,
+            Tensor::from_f32(&[grad_scale], &[1, 1], self.budget())?,
+        )?;
+        for (e, n) in entries.iter_mut().zip(lens) {
+            let flat = e.grad.reshape(&[n, 1])?;
+            let scaled = self
+                .linear_forward(&flat, &weight)?
+                .reshape(e.grad.shape())?;
+            self.rmsprop_step(
+                e.param,
+                &scaled,
+                e.square_avg,
+                e.momentum_buf.as_deref_mut(),
+                e.grad_avg.as_deref_mut(),
+                e.config,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Fused Adagrad step for one parameter. The default refuses with
+    /// [`OjasError::Unsupported`].
+    fn adagrad_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        state_sum: &mut Tensor,
+        step: u64,
+        config: AdagradConfig,
+    ) -> Result<(), OjasError> {
+        let _ = (param, grad, state_sum, step, config);
+        Err(unsupported_op(self.id(), "adagrad_step"))
+    }
+
+    /// Batched multi-tensor Adagrad step across `entries`, applying `grad_scale`
+    /// to each gradient as it is read.
+    fn adagrad_step_batch(
+        &self,
+        entries: &mut [AdagradBatchEntry<'_>],
+        step: u64,
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        let lens = crate::adagrad_step_batch_dims(entries, grad_scale)?;
+        if entries.is_empty() {
+            return Ok(());
+        }
+        if grad_scale == 1.0 {
+            for e in entries.iter_mut() {
+                self.adagrad_step(e.param, e.grad, e.state_sum, step, e.config)?;
+            }
+            return Ok(());
+        }
+        let weight = place_host(
+            self,
+            Tensor::from_f32(&[grad_scale], &[1, 1], self.budget())?,
+        )?;
+        for (e, n) in entries.iter_mut().zip(lens) {
+            let flat = e.grad.reshape(&[n, 1])?;
+            let scaled = self
+                .linear_forward(&flat, &weight)?
+                .reshape(e.grad.shape())?;
+            self.adagrad_step(e.param, &scaled, e.state_sum, step, e.config)?;
+        }
+        Ok(())
+    }
+
+    /// Fused gradient unscaling and finiteness check across `grads`: multiplies
+    /// every element in place by `inv_scale` and returns `Ok(true)` if all
+    /// unscaled values are finite or `Ok(false)` if any NaN/Inf was observed
+    /// (without requiring host gradient readbacks).
+    fn grad_scaler_unscale_check(
+        &self,
+        grads: &mut [Tensor],
+        inv_scale: f32,
+    ) -> Result<bool, OjasError> {
+        let _ = (grads, inv_scale);
+        Err(unsupported_op(self.id(), "grad_scaler_unscale_check"))
+    }
+
     /// Check that every element of every gradient tensor in `grads` is finite
     /// and, when `max_abs` is `Some(limit)`, satisfies `|v| <= limit`.
     ///
@@ -4299,6 +4563,7 @@ macro_rules! with_backend_methods {
             op fn lend_host(&self, tensors: &[&$crate::Tensor], fold: Box<dyn $crate::HostFold>) -> Result<$crate::Lent, $crate::OjasError>;
             op fn scan_f32_grads(&self, tensors: &[&$crate::Tensor], norm: bool) -> Result<Vec<$crate::GradScanSummary>, $crate::OjasError>;
             op fn upload_from(&self, shape: &[usize], dtype: $crate::DType, source: Box<dyn $crate::HostSource>) -> Result<$crate::Sourced, $crate::OjasError>;
+            op fn execute_ir(&self, op: &'static str, graph: &$crate::IrGraph, inputs: &[&$crate::Tensor]) -> Result<Vec<$crate::Tensor>, $crate::OjasError>;
             op fn permute(&self, input: &$crate::Tensor, dims: &[usize]) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn embedding_forward(&self, table: &$crate::Tensor, token_ids: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn embedding_backward(&self, table: &$crate::Tensor, token_ids: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
@@ -4399,6 +4664,11 @@ macro_rules! with_backend_methods {
             op fn clip_grad_norm(&self, grads: &mut [$crate::Tensor], max_norm: f32) -> Result<f32, $crate::OjasError>;
             op fn adamw_step(&self, param: &mut $crate::Tensor, grad: &$crate::Tensor, moment1: &mut $crate::Tensor, moment2: &mut $crate::Tensor, step: u64, config: $crate::AdamWConfig) -> Result<(), $crate::OjasError>;
             op fn adamw_step_batch(&self, entries: &mut [$crate::AdamWBatchEntry<'_>], step: u64, grad_scale: f32) -> Result<(), $crate::OjasError>;
+            op fn adam_step_batch(&self, entries: &mut [$crate::AdamBatchEntry<'_>], step: u64, grad_scale: f32) -> Result<(), $crate::OjasError>;
+            op fn rmsprop_step_batch(&self, entries: &mut [$crate::RMSpropBatchEntry<'_>], grad_scale: f32) -> Result<(), $crate::OjasError>;
+            op fn adagrad_step(&self, param: &mut $crate::Tensor, grad: &$crate::Tensor, state_sum: &mut $crate::Tensor, step: u64, config: $crate::AdagradConfig) -> Result<(), $crate::OjasError>;
+            op fn adagrad_step_batch(&self, entries: &mut [$crate::AdagradBatchEntry<'_>], step: u64, grad_scale: f32) -> Result<(), $crate::OjasError>;
+            op fn grad_scaler_unscale_check(&self, grads: &mut [$crate::Tensor], inv_scale: f32) -> Result<bool, $crate::OjasError>;
             op fn check_grads_finite(&self, grads: &[&$crate::Tensor], max_abs: Option<f32>) -> Result<(), $crate::OjasError>;
             op fn muon_ns5_step(&self, param: &mut $crate::Tensor, grad: &$crate::Tensor, momentum: &mut $crate::Tensor, config: $crate::MuonNs5Config) -> Result<(), $crate::OjasError>;
             op fn sgd_step(&self, param: &mut $crate::Tensor, grad: &$crate::Tensor, momentum_buf: Option<&mut $crate::Tensor>, step: u64, config: $crate::SgdConfig) -> Result<(), $crate::OjasError>;
@@ -4475,6 +4745,10 @@ macro_rules! with_backend_methods {
             op fn to_bf16(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn to_f16(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn to_f32(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn cast_fp8_e4m3(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn cast_fp8_e5m2(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn to_fp8_e4m3(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn to_fp8_e5m2(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn autocast_region(&self, mode: $crate::AutocastMode) -> Result<$crate::AutocastGuard, $crate::OjasError>;
             pure fn autocast_mode(&self) -> Result<$crate::AutocastMode, $crate::OjasError>;
         }
@@ -4583,7 +4857,12 @@ macro_rules! emit_in_group {
     (core, to_f32, $($then:tt)*) => { $($then)* };
     (core, cast_bf16, $($then:tt)*) => { $($then)* };
     (core, cast_f16, $($then:tt)*) => { $($then)* };
+    (core, cast_fp8_e4m3, $($then:tt)*) => { $($then)* };
+    (core, cast_fp8_e5m2, $($then:tt)*) => { $($then)* };
+    (core, to_fp8_e4m3, $($then:tt)*) => { $($then)* };
+    (core, to_fp8_e5m2, $($then:tt)*) => { $($then)* };
     (core, optimizer_scratch_bytes, $($then:tt)*) => { $($then)* };
+    (core, execute_ir, $($then:tt)*) => { $($then)* };
     (float, permute, $($then:tt)*) => { $($then)* };
     (float, sigmoid_forward, $($then:tt)*) => { $($then)* };
     (float, sigmoid_backward, $($then:tt)*) => { $($then)* };
@@ -4720,6 +4999,11 @@ macro_rules! emit_in_group {
     (module, cross_entropy_mean_backward, $($then:tt)*) => { $($then)* };
     (module, adamw_step, $($then:tt)*) => { $($then)* };
     (module, adamw_step_batch, $($then:tt)*) => { $($then)* };
+    (module, adam_step_batch, $($then:tt)*) => { $($then)* };
+    (module, rmsprop_step_batch, $($then:tt)*) => { $($then)* };
+    (module, adagrad_step, $($then:tt)*) => { $($then)* };
+    (module, adagrad_step_batch, $($then:tt)*) => { $($then)* };
+    (module, grad_scaler_unscale_check, $($then:tt)*) => { $($then)* };
     (module, check_grads_finite, $($then:tt)*) => { $($then)* };
     (module, muon_ns5_step, $($then:tt)*) => { $($then)* };
     (module, sgd_step, $($then:tt)*) => { $($then)* };
@@ -4921,6 +5205,48 @@ pub struct AdamWBatchEntry<'a> {
     pub moment2: &'a mut Tensor,
     /// Config (`config`).
     pub config: AdamWConfig,
+}
+
+/// One entry in a batched [`BackendModule::adam_step_batch`] call.
+pub struct AdamBatchEntry<'a> {
+    /// Parameter tensor updated in place.
+    pub param: &'a mut Tensor,
+    /// Gradient tensor.
+    pub grad: &'a Tensor,
+    /// First-moment buffer updated in place.
+    pub moment1: &'a mut Tensor,
+    /// Second-moment buffer updated in place.
+    pub moment2: &'a mut Tensor,
+    /// Adam hyperparameters for this parameter.
+    pub config: AdamConfig,
+}
+
+/// One entry in a batched [`BackendModule::rmsprop_step_batch`] call.
+pub struct RMSpropBatchEntry<'a> {
+    /// Parameter tensor updated in place.
+    pub param: &'a mut Tensor,
+    /// Gradient tensor.
+    pub grad: &'a Tensor,
+    /// Running average of squared gradients updated in place.
+    pub square_avg: &'a mut Tensor,
+    /// Optional momentum buffer updated in place when `config.momentum > 0.0`.
+    pub momentum_buf: Option<&'a mut Tensor>,
+    /// Optional running average of gradients updated in place when `config.centered` is true.
+    pub grad_avg: Option<&'a mut Tensor>,
+    /// RMSprop hyperparameters for this parameter.
+    pub config: RMSpropConfig,
+}
+
+/// One entry in a batched [`BackendModule::adagrad_step_batch`] call.
+pub struct AdagradBatchEntry<'a> {
+    /// Parameter tensor updated in place.
+    pub param: &'a mut Tensor,
+    /// Gradient tensor.
+    pub grad: &'a Tensor,
+    /// Running sum of squared gradients updated in place.
+    pub state_sum: &'a mut Tensor,
+    /// Adagrad hyperparameters for this parameter.
+    pub config: AdagradConfig,
 }
 
 /// Per-entry [`BackendModule::adamw_step_batch`] helper for backends that
@@ -5742,6 +6068,13 @@ pub(crate) mod tests {
             op(backend
                 .upload_from(&[1], DType::F32, Box::new(NoSource))
                 .map(drop)),
+            op(backend
+                .execute_ir(
+                    "execute_ir",
+                    &crate::ir::ops::sqrt_forward(&t).unwrap(),
+                    &[&t],
+                )
+                .map(drop)),
             op(backend.permute(&t, &[0])),
             op(backend.embedding_forward(&t, &t)),
             op(backend.embedding_backward(&t, &t, &t)),
@@ -5861,6 +6194,11 @@ pub(crate) mod tests {
             op(backend.clip_grad_norm(std::slice::from_mut(&mut m), 1.0)),
             op(backend.adamw_step(&mut m, &t, &mut m2, &mut m3, 0, adamw)),
             op(backend.adamw_step_batch(&mut [], 0, 1.0)),
+            op(backend.adam_step_batch(&mut [], 0, 1.0)),
+            op(backend.rmsprop_step_batch(&mut [], 1.0)),
+            op(backend.adagrad_step(&mut m, &t, &mut m2, 0, AdagradConfig::new(1e-3))),
+            op(backend.adagrad_step_batch(&mut [], 0, 1.0)),
+            op(backend.grad_scaler_unscale_check(std::slice::from_mut(&mut m), 1.0)),
             op(backend.check_grads_finite(&[], None)),
             op(backend.muon_ns5_step(&mut m, &t, &mut m2, muon)),
             op(backend.sgd_step(&mut m, &t, None, 0, SgdConfig::new(1e-3))),
@@ -5933,6 +6271,10 @@ pub(crate) mod tests {
             op(backend.to_bf16(&t)),
             op(backend.to_f16(&t)),
             op(backend.to_f32(&t)),
+            op(backend.cast_fp8_e4m3(&t)),
+            op(backend.cast_fp8_e5m2(&t)),
+            op(backend.to_fp8_e4m3(&t)),
+            op(backend.to_fp8_e5m2(&t)),
             op(backend.autocast_region(AutocastMode::Off).map(drop)),
             op(backend.autocast_mode().map(drop)),
         ];
@@ -5942,6 +6284,7 @@ pub(crate) mod tests {
             "lend_host",
             "scan_f32_grads",
             "upload_from",
+            "execute_ir",
             "permute",
             "embedding_forward",
             "embedding_backward",
@@ -6043,6 +6386,11 @@ pub(crate) mod tests {
             "clip_grad_norm",
             "adamw_step",
             "adamw_step_batch",
+            "adam_step_batch",
+            "rmsprop_step_batch",
+            "adagrad_step",
+            "adagrad_step_batch",
+            "grad_scaler_unscale_check",
             "check_grads_finite",
             "muon_ns5_step",
             "sgd_step",
@@ -6115,6 +6463,10 @@ pub(crate) mod tests {
             "to_bf16",
             "to_f16",
             "to_f32",
+            "cast_fp8_e4m3",
+            "cast_fp8_e5m2",
+            "to_fp8_e4m3",
+            "to_fp8_e5m2",
             "autocast_region",
             "autocast_mode",
         ];
@@ -6203,7 +6555,12 @@ pub(crate) mod tests {
                     "to_f32",
                     "cast_bf16",
                     "cast_f16",
+                    "cast_fp8_e4m3",
+                    "cast_fp8_e5m2",
+                    "to_fp8_e4m3",
+                    "to_fp8_e5m2",
                     "optimizer_scratch_bytes",
+                    "execute_ir",
                 ],
             ),
             (
@@ -6349,6 +6706,11 @@ pub(crate) mod tests {
                     "cross_entropy_mean_backward",
                     "adamw_step",
                     "adamw_step_batch",
+                    "adam_step_batch",
+                    "rmsprop_step_batch",
+                    "adagrad_step",
+                    "adagrad_step_batch",
+                    "grad_scaler_unscale_check",
                     "check_grads_finite",
                     "muon_ns5_step",
                     "sgd_step",

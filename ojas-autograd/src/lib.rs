@@ -36,15 +36,16 @@ mod tiny;
 
 pub use optim::{AdamW, GradInput};
 pub use tape::{
-    BridgedBackwardFn, BridgedOp, CustomForwardOutput, CustomFunction, CustomOp, Grad, Tape, Var,
+    AutogradFunction, BackwardOptions, BridgedBackwardFn, BridgedOp, CustomForwardOutput,
+    CustomFunction, CustomOp, Grad, Tape, Var,
 };
 pub use tiny::{reduce_micrograds, TinyTrain, TokenBatch};
 
 /// Curated user-facing types and gradcheck helpers for `ojas-autograd`.
 pub mod prelude {
     pub use crate::{
-        central_diff, gradients_match, BridgedOp, CustomForwardOutput, CustomFunction, CustomOp,
-        Tape, Var,
+        central_diff, gradients_match, AutogradFunction, BackwardOptions, BridgedOp,
+        CustomForwardOutput, CustomFunction, CustomOp, Tape, Var,
     };
 }
 

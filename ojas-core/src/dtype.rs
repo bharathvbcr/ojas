@@ -34,8 +34,25 @@ pub enum DType {
 }
 
 impl DType {
+    /// Every standard [`DType`] variant in tag order.
+    pub const ALL: [DType; 13] = [
+        DType::F32,
+        DType::Bf16,
+        DType::F16,
+        DType::U32,
+        DType::F64,
+        DType::I8,
+        DType::I16,
+        DType::I32,
+        DType::I64,
+        DType::U8,
+        DType::Bool,
+        DType::Fp8E4M3,
+        DType::Fp8E5M2,
+    ];
+
     /// Width of one element, in bytes.
-    pub fn size(self) -> usize {
+    pub const fn size(self) -> usize {
         match self {
             DType::F64 | DType::I64 => 8,
             DType::F32 | DType::U32 | DType::I32 => 4,
@@ -44,29 +61,51 @@ impl DType {
         }
     }
 
-    /// Whether this dtype represents a floating-point number.
-    pub fn is_floating(self) -> bool {
+    /// `true` for floating-point dtypes (`F64`, `F32`, `Bf16`, `F16`, `Fp8E4M3`, `Fp8E5M2`).
+    pub const fn is_float(self) -> bool {
         matches!(
             self,
-            DType::F32 | DType::F64 | DType::Bf16 | DType::F16 | DType::Fp8E4M3 | DType::Fp8E5M2
+            DType::F64 | DType::F32 | DType::Bf16 | DType::F16 | DType::Fp8E4M3 | DType::Fp8E5M2
         )
+    }
+
+    /// Whether this dtype represents a floating-point number.
+    pub const fn is_floating(self) -> bool {
+        self.is_float()
+    }
+
+    /// `true` for signed integer dtypes (`I8`, `I16`, `I32`, `I64`).
+    pub const fn is_signed_int(self) -> bool {
+        matches!(self, DType::I8 | DType::I16 | DType::I32 | DType::I64)
+    }
+
+    /// `true` for unsigned integer dtypes (`U8`, `U32`).
+    pub const fn is_unsigned_int(self) -> bool {
+        matches!(self, DType::U8 | DType::U32)
+    }
+
+    /// `true` for integer dtypes (signed or unsigned, excluding `Bool`).
+    pub const fn is_int(self) -> bool {
+        self.is_signed_int() || self.is_unsigned_int()
     }
 
     /// Whether this dtype represents a signed or unsigned integer.
-    pub fn is_integer(self) -> bool {
-        matches!(
-            self,
-            DType::I8 | DType::I16 | DType::I32 | DType::I64 | DType::U8 | DType::U32
-        )
+    pub const fn is_integer(self) -> bool {
+        self.is_int()
+    }
+
+    /// `true` for [`DType::Bool`].
+    pub const fn is_bool(self) -> bool {
+        matches!(self, DType::Bool)
     }
 
     /// Whether this dtype is an 8-bit floating-point format (`Fp8E4M3` or `Fp8E5M2`).
-    pub fn is_fp8(self) -> bool {
+    pub const fn is_fp8(self) -> bool {
         matches!(self, DType::Fp8E4M3 | DType::Fp8E5M2)
     }
 
     /// On-disk tag used by checkpoint v1 (tags `0..=3`) and extended dtype tags (`4..=12`).
-    pub fn tag(self) -> u32 {
+    pub const fn tag(self) -> u32 {
         match self {
             DType::F32 => 0,
             DType::Bf16 => 1,
@@ -84,7 +123,13 @@ impl DType {
         }
     }
 
-    /// Inverse of [`DType::tag`]. An unknown tag is [`crate::OjasError::OutOfRange`].
+    /// Whether this dtype requires checkpoint v2 (any extended dtype with tag `> 3`).
+    pub fn requires_checkpoint_v2(self) -> bool {
+        self.tag() > 3
+    }
+
+    /// Inverse of [`DType::tag`] for all dtypes (`0..=12`). An unknown tag is
+    /// [`crate::OjasError::OutOfRange`].
     pub fn from_tag(tag: u32) -> Result<Self, crate::OjasError> {
         match tag {
             0 => Ok(DType::F32),
@@ -106,12 +151,35 @@ impl DType {
             }),
         }
     }
+
+    /// Inverse of [`DType::tag`] for checkpoint v2 (`0..=12`, including extended and FP8 dtypes).
+    pub fn from_tag_v2(tag: u32) -> Result<Self, crate::OjasError> {
+        Self::from_tag(tag).map_err(|_| crate::OjasError::OutOfRange {
+            op: "DType::from_tag_v2",
+            detail: format!("unknown v2 dtype tag {tag}"),
+        })
+    }
+
+    /// Version-gated inverse of [`DType::tag`]: v1 accepts `0..=3`, v2 accepts `0..=12`.
+    pub fn from_tag_for_version(tag: u32, version: u32) -> Result<Self, crate::OjasError> {
+        match version {
+            1 if tag <= 3 => Self::from_tag(tag),
+            1 => Err(crate::OjasError::OutOfRange {
+                op: "DType::from_tag_for_version",
+                detail: format!("dtype tag {tag} requires checkpoint v2"),
+            }),
+            2 => Self::from_tag_v2(tag),
+            _ => Err(crate::OjasError::OutOfRange {
+                op: "DType::from_tag_for_version",
+                detail: format!("unsupported checkpoint version {version}"),
+            }),
+        }
+    }
 }
 
 // IEEE-754 binary16 conversions have one owner, `crate::autocast`; they are
-// re-exported here so `dtype::f16_to_f32` / `dtype::f32_to_f16` keep resolving.
-#[allow(unused_imports)]
-pub use crate::autocast::{f16_to_f32, f32_to_f16};
+// re-exported here so `dtype::f16_to_f32` / `dtype::f32_to_f16` / `dtype::round_f32_to_f16` keep resolving.
+pub use crate::autocast::{f16_to_f32, f32_to_f16, round_f32_to_f16};
 
 /// Returns `true` if the IEEE-754 `F16` bit pattern is finite (neither NaN nor infinity).
 #[inline]
@@ -258,27 +326,13 @@ mod tests {
 
     #[test]
     fn tags_round_trip_and_unknown_tags_are_refused() {
-        let all = [
-            DType::F32,
-            DType::Bf16,
-            DType::F16,
-            DType::U32,
-            DType::F64,
-            DType::I8,
-            DType::I16,
-            DType::I32,
-            DType::I64,
-            DType::U8,
-            DType::Bool,
-            DType::Fp8E4M3,
-            DType::Fp8E5M2,
-        ];
         // Existing v1 checkpoint tags 0..=3 remain unchanged.
         assert_eq!(DType::F32.tag(), 0);
         assert_eq!(DType::Bf16.tag(), 1);
         assert_eq!(DType::F16.tag(), 2);
         assert_eq!(DType::U32.tag(), 3);
-        for dtype in all {
+        for (idx, dtype) in DType::ALL.iter().copied().enumerate() {
+            assert_eq!(dtype.tag(), idx as u32);
             assert_eq!(DType::from_tag(dtype.tag()).unwrap(), dtype);
         }
         for tag in [13u32, 14, 255, 1 << 16, u32::MAX] {
@@ -290,6 +344,15 @@ mod tests {
                 "{tag}"
             );
         }
+        for dtype in DType::ALL {
+            assert_eq!(DType::from_tag_v2(dtype.tag()).unwrap(), dtype);
+            assert_eq!(DType::from_tag_for_version(dtype.tag(), 2).unwrap(), dtype);
+        }
+        for tag in [13u32, 255, 1 << 16, u32::MAX] {
+            assert!(DType::from_tag_v2(tag).is_err(), "{tag}");
+        }
+        assert_eq!(DType::Fp8E4M3.size(), 1);
+        assert_eq!(DType::Fp8E5M2.size(), 1);
     }
 
     #[test]
