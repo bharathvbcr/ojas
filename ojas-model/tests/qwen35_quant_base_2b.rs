@@ -695,7 +695,7 @@ fn a_resident_2b_base_forward_equals_its_dense_twin_bitwise() {
         );
         return;
     }
-    let label = var("OJAS_QUANT_2B_BACKEND").unwrap_or_else(|_| "cpu".to_string());
+    let label = var("OJAS_QUANT_2B_BACKEND").unwrap_or_else(|| "cpu".to_string());
     match label.as_str() {
         "cpu" => {
             let cpu = ojas_cpu::CpuBackend::new(Budget::new(BUDGET))
