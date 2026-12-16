@@ -123,11 +123,23 @@ fn the_call_table_covers_every_op() {
     // and `refused` below rises by two. 175 since `sgd_step`, `adam_step`,
     // and `rmsprop_step` (polled, refused before any write). 178 since
     // `dequant_fp8_bf16`, `paged_kv_cache_write`, `paged_attention_forward`.
-    // 181 since `paged_kv_write`, `paged_kv_attention_forward`, and
+    // 179 since `execute_ir`: a compute op named nowhere in this file, so it
+    // is polled and `refused` rises by one. 188 since #227's nine ops, each
+    // polled (none joins `NEVER_POLL`, so `refused` rises by nine): the
+    // four FP8 conversions `cast_fp8_e4m3`, `cast_fp8_e5m2`, `to_fp8_e4m3`,
+    // `to_fp8_e5m2` are polled as `cast_f16`/`to_f16` are; `adagrad_step`
+    // as `adam_step`/`rmsprop_step` are (refused before any write);
+    // `adam_step_batch`, `rmsprop_step_batch`, `adagrad_step_batch` as
+    // `adamw_step_batch` is (polled once before any entry moves, so a cancel
+    // refuses the whole batch); `grad_scaler_unscale_check` as
+    // `check_grads_finite` is (refused before any grad is scaled). None is
+    // called by `Trainer::step` (only `ojas-nn`'s optimizers call them), so
+    // none is a commit op that must run after a cancel. 191 since
+    // `paged_kv_write`, `paged_kv_attention_forward`, and
     // `linear_quant_forward` (compute ops, all polled).
     assert_eq!(
         ops.len(),
-        181,
+        191,
         "op count changed: pin the new op's admission"
     );
 }
@@ -245,9 +257,12 @@ fn a_tripped_gate_refuses_polling_ops_without_repolling_and_keeps_commit_ops_ope
     // and `rmsprop_step` (175 ops less the five in `NEVER_POLL`), none in
     // `NEVER_POLL`; 173 since `dequant_fp8_bf16`, `paged_kv_cache_write`,
     // `paged_attention_forward` (178 ops less the five in `NEVER_POLL`);
-    // 176 since `paged_kv_write`, `paged_kv_attention_forward`, and
-    // `linear_quant_forward` (181 ops less the five in `NEVER_POLL`).
-    assert_eq!(refused, 176);
+    // 174 since `execute_ir` (179 ops less the five in `NEVER_POLL`), not in
+    // `NEVER_POLL`; 183 since #227's nine ops (188 ops less the five in
+    // `NEVER_POLL`), each refused here, which checks they are polled; 186
+    // since `paged_kv_write`, `paged_kv_attention_forward`, and
+    // `linear_quant_forward` (191 ops less the five in `NEVER_POLL`).
+    assert_eq!(refused, 186);
     assert_eq!(
         polls.load(Ordering::SeqCst),
         1,
