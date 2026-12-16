@@ -1910,6 +1910,15 @@ pub trait BackendCore {
         Ok(AutocastMode::Off)
     }
 
+    /// Advance delayed FP8 per-tensor scaling histories by one step.
+    ///
+    /// No-op on backends that do not manage FP8 delayed scaling state.
+    /// [`crate::Autocast`] overrides this to update its per-tensor scale table
+    /// from the recorded `amax` history window.
+    fn step_fp8_scaling(&self) -> Result<(), OjasError> {
+        Ok(())
+    }
+
     /// Execute a validated, bounded strided elementwise/reduction [`IrGraph`]
     /// over `inputs` on this backend.
     ///
@@ -2882,8 +2891,9 @@ pub trait BackendModule: BackendCore {
     /// `grad_weight` of [`crate::BackendModule::linear_backward`] alone, for a frozen
     /// input (an activation that takes no gradient): the same operands and
     /// the same bits as that path's weight gradient, with no input
-    /// gradient. `weight` supplies the shape and dtype checks (and, on the
-    /// CPU, the finite scan) only, as `input` does for
+    /// gradient. `weight` is not read by the product, but it is checked
+    /// (shape, dtype, finiteness) exactly as the full path checks it, so
+    /// both return the same verdict, as `input` is for
     /// [`Self::linear_backward_input`].
     ///
     /// The default validates with [`crate::linear_backward_weight_dims`]
@@ -4810,6 +4820,7 @@ macro_rules! with_backend_methods {
             op fn to_fp8_e5m2(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn autocast_region(&self, mode: $crate::AutocastMode) -> Result<$crate::AutocastGuard, $crate::OjasError>;
             pure fn autocast_mode(&self) -> Result<$crate::AutocastMode, $crate::OjasError>;
+            pure fn step_fp8_scaling(&self) -> Result<(), $crate::OjasError>;
         }
     };
 }
@@ -4911,6 +4922,7 @@ macro_rules! emit_in_group {
     (core, native_f16_compute, $($then:tt)*) => { $($then)* };
     (core, autocast_region, $($then:tt)*) => { $($then)* };
     (core, autocast_mode, $($then:tt)*) => { $($then)* };
+    (core, step_fp8_scaling, $($then:tt)*) => { $($then)* };
     (core, to_bf16, $($then:tt)*) => { $($then)* };
     (core, to_f16, $($then:tt)*) => { $($then)* };
     (core, to_f32, $($then:tt)*) => { $($then)* };
@@ -6064,6 +6076,9 @@ pub(crate) mod tests {
         fn autocast_mode(&self) -> Result<AutocastMode, OjasError> {
             Err(mark("autocast_mode"))
         }
+        fn step_fp8_scaling(&self) -> Result<(), OjasError> {
+            Err(mark("step_fp8_scaling"))
+        }
         with_backend_methods!(marker_methods, { core });
     }
 
@@ -6358,6 +6373,7 @@ pub(crate) mod tests {
             op(backend.to_fp8_e5m2(&t)),
             op(backend.autocast_region(AutocastMode::Off).map(drop)),
             op(backend.autocast_mode().map(drop)),
+            op(backend.step_fp8_scaling()),
         ];
         let expected = [
             "upload",
@@ -6553,6 +6569,7 @@ pub(crate) mod tests {
             "to_fp8_e5m2",
             "autocast_region",
             "autocast_mode",
+            "step_fp8_scaling",
         ];
         // The harness calls every method in the generated list: a method
         // added to the trait and the list but not called here fails.
@@ -6633,6 +6650,7 @@ pub(crate) mod tests {
                     "native_f16_compute",
                     "autocast_region",
                     "autocast_mode",
+                    "step_fp8_scaling",
                     "to_bf16",
                     "to_f16",
                     "to_f32",

@@ -168,7 +168,8 @@ pub(crate) fn lower_to_wgsl(op: &'static str, graph: &IrGraph) -> Result<Lowered
     }
 
     let mut s = String::with_capacity(4096);
-    // Common header matching ojas-kernels/src/wgsl/common.wgsl.
+    // Shared fault/math prelude from ojas-kernels/src/wgsl/common.wgsl.
+    s.push_str(ojas_kernels::common_wgsl());
     s.push_str(WGSL_IR_PRELUDE);
 
     // Bindings: ir_meta, inputs, outputs.
@@ -193,11 +194,17 @@ pub(crate) fn lower_to_wgsl(op: &'static str, graph: &IrGraph) -> Result<Lowered
             | IrOutput::ReduceAll { dtype, .. }
             | IrOutput::ReduceAxis { dtype, .. } => dtype,
         };
-        let ty = match dtype {
-            DType::F32 => "f32",
-            DType::I32 => "i32",
-            DType::U32 | DType::Bf16 | DType::F16 => "u32",
-            _ => unreachable!("validated by WGPU_IR_CAPS"),
+        let staged_reduce_axis = matches!(mode, WgpuIrMode::ReduceAxis { .. })
+            && matches!(dtype, DType::Bf16 | DType::F16);
+        let ty = if staged_reduce_axis {
+            "f32"
+        } else {
+            match dtype {
+                DType::F32 => "f32",
+                DType::I32 => "i32",
+                DType::U32 | DType::Bf16 | DType::F16 => "u32",
+                _ => unreachable!("validated by WGPU_IR_CAPS"),
+            }
         };
         let _ = writeln!(
             s,
@@ -444,23 +451,33 @@ pub(crate) fn lower_to_wgsl(op: &'static str, graph: &IrGraph) -> Result<Lowered
                 };
                 match dtype {
                     DType::Bf16 => {
-                        let _ = writeln!(s, "    report(r0.o{j});");
-                        let _ = writeln!(s, "    if (has1) {{ report(r1.o{j}); }}");
                         let _ = writeln!(s, "    let b0_{j} = bf16_bits(bitcast<u32>(r0.o{j}));");
                         let _ = writeln!(
                             s,
                             "    let b1_{j} = select(0u, bf16_bits(bitcast<u32>(r1.o{j})), has1);"
                         );
+                        let _ = writeln!(s, "    report(bitcast<f32>(b0_{j} << 16u));");
+                        let _ = writeln!(
+                            s,
+                            "    if (has1) {{ report(bitcast<f32>(b1_{j} << 16u)); }}"
+                        );
                         let _ = writeln!(s, "    out_{j}[word_idx] = b0_{j} | (b1_{j} << 16u);");
                     }
                     DType::F16 => {
-                        let _ = writeln!(s, "    report(r0.o{j});");
-                        let _ = writeln!(s, "    if (has1) {{ report(r1.o{j}); }}");
                         let _ = writeln!(s, "    let v1_{j} = select(0.0f, r1.o{j}, has1);");
                         let _ = writeln!(
                             s,
-                            "    out_{j}[word_idx] = pack2x16float(vec2<f32>(r0.o{j}, v1_{j}));"
+                            "    let p_{j} = pack2x16float(vec2<f32>(r0.o{j}, v1_{j}));"
                         );
+                        let _ = writeln!(
+                            s,
+                            "    report(select(r0.o{j}, bitcast<f32>(0x7f800000u), (p_{j} & 0x7c00u) == 0x7c00u));"
+                        );
+                        let _ = writeln!(
+                            s,
+                            "    if (has1) {{ report(select(r1.o{j}, bitcast<f32>(0x7f800000u), (p_{j} & 0x7c000000u) == 0x7c000000u)); }}"
+                        );
+                        let _ = writeln!(s, "    out_{j}[word_idx] = p_{j};");
                     }
                     _ => {
                         emit_store_scalar(&mut s, j, dtype, "i0", &format!("r0.o{j}"));
@@ -600,7 +617,14 @@ pub(crate) fn lower_to_wgsl(op: &'static str, graph: &IrGraph) -> Result<Lowered
                     s.push_str("    let final_v = acc;\n");
                 }
             }
-            emit_store_scalar_single(&mut s, 0, dtype, "out_idx", "final_v");
+            // 16-bit ReduceAxis writes f32 results into a job-scoped staging
+            // buffer so one thread still handles one output element; a second
+            // narrowing pass packs pairs and checks post-narrowing finiteness.
+            let store_dtype = match dtype {
+                DType::Bf16 | DType::F16 => DType::F32,
+                other => other,
+            };
+            emit_store_scalar_single(&mut s, 0, store_dtype, "out_idx", "final_v");
             s.push_str("}\n");
         }
     }
@@ -654,60 +678,29 @@ fn emit_store_scalar_single(
             );
         }
         DType::Bf16 => {
-            let _ = writeln!(s, "    report({val_expr});");
             let _ = writeln!(
                 s,
-                "    out_{out_idx}[{idx_expr}] = bf16_bits(bitcast<u32>({val_expr}));"
+                "    let b_{out_idx} = bf16_bits(bitcast<u32>({val_expr}));"
             );
+            let _ = writeln!(s, "    report(bitcast<f32>(b_{out_idx} << 16u));");
+            let _ = writeln!(s, "    out_{out_idx}[{idx_expr}] = b_{out_idx};");
         }
         DType::F16 => {
-            let _ = writeln!(s, "    report({val_expr});");
             let _ = writeln!(
                 s,
-                "    out_{out_idx}[{idx_expr}] = pack2x16float(vec2<f32>({val_expr}, 0.0f));"
+                "    let p_{out_idx} = pack2x16float(vec2<f32>({val_expr}, 0.0f));"
             );
+            let _ = writeln!(
+                s,
+                "    report(select({val_expr}, bitcast<f32>(0x7f800000u), (p_{out_idx} & 0x7c00u) == 0x7c00u));"
+            );
+            let _ = writeln!(s, "    out_{out_idx}[{idx_expr}] = p_{out_idx};");
         }
         _ => unreachable!("validated by WGPU_IR_CAPS"),
     }
 }
 
-const WGSL_IR_PRELUDE: &str = r#"// Auto-generated deterministic strided IR WGSL shader.
-struct Params { w: array<vec4<u32>, 4>, }
-@group(0) @binding(0) var<uniform> P: Params;
-@group(0) @binding(1) var<storage, read_write> fault: array<atomic<u32>>;
-
-fn pw(i: u32) -> u32 { return P.w[i >> 2u][i & 3u]; }
-fn nonfinite(x: f32) -> bool { return (bitcast<u32>(x) & 0x7f800000u) == 0x7f800000u; }
-fn claim_first(id: u32) {
-    loop {
-        let r = atomicCompareExchangeWeak(&fault[4], 0u, id);
-        if (r.exchanged || r.old_value != 0u) { break; }
-    }
-}
-fn raise() {
-    let id = pw(15u);
-    if (id == 0u || id > 128u) { return; }
-    let index = id - 1u;
-    let bit = 1u << (index & 31u);
-    let old = atomicOr(&fault[index >> 5u], bit);
-    if ((old & bit) == 0u) { claim_first(id); }
-}
-fn report(x: f32) { if (nonfinite(x)) { raise(); } }
-fn flat_group(wg: vec3<u32>, nwg: vec3<u32>) -> u32 { return wg.y * nwg.x + wg.x; }
-
-fn bf16_bits(w: u32) -> u32 {
-    if ((w & 0x7fffffffu) > 0x7f800000u) {
-        return (w >> 16u) | 0x0040u;
-    }
-    return (w + 0x7fffu + ((w >> 16u) & 1u)) >> 16u;
-}
-fn bf16_round(v: f32) -> f32 { return bitcast<f32>(bf16_bits(bitcast<u32>(v)) << 16u); }
-
-fn sigmoid(x: f32) -> f32 {
-    if (x >= 0.0f) { return 1.0f / (1.0f + exp(-x)); }
-    let z = exp(x);
-    return z / (1.0f + z);
-}
+const WGSL_IR_PRELUDE: &str = r#"// Auto-generated deterministic strided IR WGSL helpers.
 fn ir_tanh(x: f32) -> f32 {
     if (x > 10.0f) { return 1.0f; }
     if (x < -10.0f) { return -1.0f; }
