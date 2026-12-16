@@ -1280,6 +1280,30 @@ impl<B: Backend> Autocast<B> {
         }
     }
 
+    /// Like [`Self::prep`], but routes [`AutocastMode::Fp8`] quantization through
+    /// delayed per-tensor scaling keyed by `key`.
+    fn prep_keyed<'a>(&self, key: &str, tensor: &'a Tensor) -> Result<Operand<'a>, OjasError> {
+        let mode = self.active_mode()?;
+        if matches!(tensor.dtype(), DType::Bf16 | DType::F16) {
+            return self.ensure_f32(tensor);
+        }
+        match HalfPrecision::from_mode(mode) {
+            None => Ok(Operand::Same(tensor)),
+            Some(HalfPrecision::Fp8E4M3) => {
+                if tensor.dtype() == DType::Fp8E4M3 || tensor.compute_tag() == COMPUTE_FP8_E4M3 {
+                    return Ok(Operand::Same(tensor));
+                }
+                Ok(Operand::Rounded(self.round_fp8_scaled(key, tensor)?))
+            }
+            Some(p) => {
+                if tensor.dtype() == p.dtype() || tensor.compute_tag() == p.compute_tag() {
+                    return Ok(Operand::Same(tensor));
+                }
+                Ok(Operand::Rounded(self.round_emulated(p, tensor)?))
+            }
+        }
+    }
+
     /// An operand of a matmul-class op that accepts 2-byte half storage
     /// (`DType::Bf16` or `DType::F16`): inside a region, rounds to the region's
     /// precision; outside one, as it is.
@@ -1289,6 +1313,16 @@ impl<B: Backend> Autocast<B> {
             // FP8 has no 2-byte storage path: the operand is prepared as
             // `prep` prepares an F32-only operand.
             Some(HalfPrecision::Fp8E4M3) => self.prep(tensor),
+            Some(p) => self.prep_rounded(p, tensor),
+        }
+    }
+
+    /// Like [`Self::prep_bf16`], routing [`AutocastMode::Fp8`] operands through
+    /// delayed per-tensor scaling keyed by `key`.
+    fn prep_bf16_keyed<'a>(&self, key: &str, tensor: &'a Tensor) -> Result<Operand<'a>, OjasError> {
+        match HalfPrecision::from_mode(self.active_mode()?) {
+            None => Ok(Operand::Same(tensor)),
+            Some(HalfPrecision::Fp8E4M3) => self.prep_keyed(key, tensor),
             Some(p) => self.prep_rounded(p, tensor),
         }
     }
@@ -1320,6 +1354,59 @@ impl<B: Backend> Autocast<B> {
             return Ok(Operand::Rounded(self.round_native(p, tensor)?));
         }
         Ok(Operand::Rounded(self.round_emulated(p, tensor)?))
+    }
+
+    /// Like [`Self::prep_rounded`], routing [`HalfPrecision::Fp8E4M3`] through
+    /// delayed per-tensor scaling keyed by `key`.
+    fn prep_rounded_keyed<'a>(
+        &self,
+        p: HalfPrecision,
+        key: &str,
+        tensor: &'a Tensor,
+    ) -> Result<Operand<'a>, OjasError> {
+        if p == HalfPrecision::Fp8E4M3 {
+            self.pass()?;
+            if matches!(tensor.dtype(), DType::Bf16 | DType::F16) {
+                return self.ensure_f32(tensor);
+            }
+            if tensor.dtype() == DType::Fp8E4M3 || tensor.compute_tag() == COMPUTE_FP8_E4M3 {
+                return Ok(Operand::Same(tensor));
+            }
+            return Ok(Operand::Rounded(self.round_fp8_scaled(key, tensor)?));
+        }
+        self.prep_rounded(p, tensor)
+    }
+
+    /// Measure `tensor`'s `amax` via `BackendCore::scan_f32_grads`, record it in
+    /// `self.shared.fp8_scaling` under `key`, scale by the current delayed scale
+    /// factor, round with `cast_fp8_e4m3`, and unscale back to `F32` when
+    /// `scale != 1.0`.
+    fn round_fp8_scaled(&self, key: &str, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "Autocast::round_fp8_scaled";
+        if tensor.dtype() != DType::F32 {
+            return self.round_emulated(HalfPrecision::Fp8E4M3, tensor);
+        }
+        let summaries = self.inner.scan_f32_grads(&[tensor], false)?;
+        let summary = summaries.first().copied();
+        if summary.is_some_and(|s| s.non_finite) {
+            return self.round_emulated(HalfPrecision::Fp8E4M3, tensor);
+        }
+        let amax = summary.map_or(0.0, |s| s.max_abs);
+        self.record_fp8_amax(key, amax)?;
+        let scale = self.fp8_scale_for(key)?;
+        let inv_scale = 1.0f32 / scale;
+        if !scale.is_finite() || scale <= 0.0 || !inv_scale.is_finite() {
+            return Err(OjasError::NonFinite { op: OP });
+        }
+        let rounded = if scale == 1.0 {
+            self.inner.cast_fp8_e4m3(tensor)?
+        } else {
+            let scaled = self.inner.scale_forward(tensor, scale)?;
+            let quantized = self.inner.cast_fp8_e4m3(&scaled)?;
+            self.inner.scale_forward(&quantized, inv_scale)?
+        };
+        rounded.set_compute_tag(COMPUTE_FP8_E4M3);
+        Ok(rounded)
     }
 
     fn round_emulated(&self, p: HalfPrecision, tensor: &Tensor) -> Result<Tensor, OjasError> {
@@ -1360,11 +1447,40 @@ impl<B: Backend> Autocast<B> {
         }
     }
 
+    /// Like [`Self::emit`], routing [`AutocastMode::Fp8`] outputs through
+    /// delayed per-tensor scaling keyed by `key`.
+    fn emit_keyed(&self, key: &str, tensor: Tensor) -> Result<Tensor, OjasError> {
+        match HalfPrecision::from_mode(self.active_mode()?) {
+            None => Ok(tensor),
+            Some(HalfPrecision::Fp8E4M3) => {
+                if tensor.dtype() == DType::Fp8E4M3 {
+                    tensor.set_compute_tag(COMPUTE_FP8_E4M3);
+                    return Ok(tensor);
+                }
+                if tensor.compute_tag() == COMPUTE_FP8_E4M3 {
+                    return Ok(tensor);
+                }
+                self.round_fp8_scaled(key, &tensor)
+            }
+            Some(p) => self.emit_precision(p, tensor),
+        }
+    }
+
     fn emit_bf16(&self, tensor: Tensor) -> Result<Tensor, OjasError> {
         match HalfPrecision::from_mode(self.active_mode()?) {
             None => Ok(tensor),
             // As `prep_bf16`: FP8 outputs are emitted as `emit` emits them.
             Some(HalfPrecision::Fp8E4M3) => self.emit(tensor),
+            Some(p) => self.emit_rounded(p, tensor),
+        }
+    }
+
+    /// Like [`Self::emit_bf16`], routing [`AutocastMode::Fp8`] outputs through
+    /// delayed per-tensor scaling keyed by `key`.
+    fn emit_bf16_keyed(&self, key: &str, tensor: Tensor) -> Result<Tensor, OjasError> {
+        match HalfPrecision::from_mode(self.active_mode()?) {
+            None => Ok(tensor),
+            Some(HalfPrecision::Fp8E4M3) => self.emit_keyed(key, tensor),
             Some(p) => self.emit_rounded(p, tensor),
         }
     }
@@ -1383,6 +1499,28 @@ impl<B: Backend> Autocast<B> {
             return self.round_native(p, &tensor);
         }
         self.round_emulated(p, &tensor)
+    }
+
+    /// Like [`Self::emit_rounded`], routing [`HalfPrecision::Fp8E4M3`] outputs
+    /// through delayed per-tensor scaling keyed by `key`.
+    fn emit_rounded_keyed(
+        &self,
+        p: HalfPrecision,
+        key: &str,
+        tensor: Tensor,
+    ) -> Result<Tensor, OjasError> {
+        if p == HalfPrecision::Fp8E4M3 {
+            self.pass()?;
+            if tensor.dtype() == DType::Fp8E4M3 {
+                tensor.set_compute_tag(COMPUTE_FP8_E4M3);
+                return Ok(tensor);
+            }
+            if tensor.compute_tag() == COMPUTE_FP8_E4M3 {
+                return Ok(tensor);
+            }
+            return self.round_fp8_scaled(key, &tensor);
+        }
+        self.emit_rounded(p, tensor)
     }
 
     fn promote(
@@ -1638,6 +1776,12 @@ impl<B: Backend> BackendCore for Autocast<B> {
 
     fn autocast_mode(&self) -> Result<AutocastMode, OjasError> {
         self.active_mode()
+    }
+
+    fn step_fp8_scaling(&self) -> Result<(), OjasError> {
+        self.pass()?;
+        Autocast::step_fp8_scaling(self)?;
+        self.inner.step_fp8_scaling()
     }
 
     fn upload(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
@@ -2531,10 +2675,10 @@ impl<B: Backend> BackendModule for Autocast<B> {
     }
 
     fn linear_forward(&self, input: &Tensor, weight: &Tensor) -> Result<Tensor, OjasError> {
-        let input = self.prep_bf16(input)?;
-        let weight = self.prep_bf16(weight)?;
+        let input = self.prep_bf16_keyed("linear_forward.input", input)?;
+        let weight = self.prep_bf16_keyed("linear_forward.weight", weight)?;
         let out = self.inner.linear_forward(&input, &weight)?;
-        self.emit_bf16(out)
+        self.emit_bf16_keyed("linear_forward.output", out)
     }
 
     fn linear_backward(
@@ -2543,12 +2687,15 @@ impl<B: Backend> BackendModule for Autocast<B> {
         weight: &Tensor,
         grad_output: &Tensor,
     ) -> Result<(Tensor, Tensor), OjasError> {
-        let input = self.prep_bf16(input)?;
-        let weight = self.prep_bf16(weight)?;
-        let grad_output = self.prep_bf16(grad_output)?;
+        let input = self.prep_bf16_keyed("linear_backward.input", input)?;
+        let weight = self.prep_bf16_keyed("linear_backward.weight", weight)?;
+        let grad_output = self.prep_bf16_keyed("linear_backward.grad_output", grad_output)?;
         let (grad_input, grad_weight) =
             self.inner.linear_backward(&input, &weight, &grad_output)?;
-        Ok((self.emit_bf16(grad_input)?, self.keep_f32(grad_weight)))
+        Ok((
+            self.emit_bf16_keyed("linear_backward.grad_input", grad_input)?,
+            self.keep_f32(grad_weight),
+        ))
     }
 
     fn linear_backward_input(
@@ -2557,13 +2704,13 @@ impl<B: Backend> BackendModule for Autocast<B> {
         weight: &Tensor,
         grad_output: &Tensor,
     ) -> Result<Tensor, OjasError> {
-        let input = self.prep_bf16(input)?;
-        let weight = self.prep_bf16(weight)?;
-        let grad_output = self.prep_bf16(grad_output)?;
+        let input = self.prep_bf16_keyed("linear_backward_input.input", input)?;
+        let weight = self.prep_bf16_keyed("linear_backward_input.weight", weight)?;
+        let grad_output = self.prep_bf16_keyed("linear_backward_input.grad_output", grad_output)?;
         let grad_input = self
             .inner
             .linear_backward_input(&input, &weight, &grad_output)?;
-        self.emit_bf16(grad_input)
+        self.emit_bf16_keyed("linear_backward_input.grad_input", grad_input)
     }
 
     /// The weight gradient of [`Self::linear_backward`] alone: the operands
@@ -2574,9 +2721,10 @@ impl<B: Backend> BackendModule for Autocast<B> {
         weight: &Tensor,
         grad_output: &Tensor,
     ) -> Result<Tensor, OjasError> {
-        let input = self.prep_bf16(input)?;
-        let weight = self.prep_bf16(weight)?;
-        let grad_output = self.prep_bf16(grad_output)?;
+        let input = self.prep_bf16_keyed("linear_backward_weight.input", input)?;
+        let weight = self.prep_bf16_keyed("linear_backward_weight.weight", weight)?;
+        let grad_output =
+            self.prep_bf16_keyed("linear_backward_weight.grad_output", grad_output)?;
         let grad_weight = self
             .inner
             .linear_backward_weight(&input, &weight, &grad_output)?;
@@ -2707,11 +2855,14 @@ impl<B: Backend> BackendModule for Autocast<B> {
         v: &Tensor,
         window: Option<usize>,
     ) -> Result<(Tensor, Tensor), OjasError> {
-        let q = self.prep_bf16(q)?;
-        let k = self.prep_bf16(k)?;
-        let v = self.prep_bf16(v)?;
+        let q = self.prep_bf16_keyed("causal_sdpa_forward.q", q)?;
+        let k = self.prep_bf16_keyed("causal_sdpa_forward.k", k)?;
+        let v = self.prep_bf16_keyed("causal_sdpa_forward.v", v)?;
         let (out, lse) = self.inner.causal_sdpa_forward(&q, &k, &v, window)?;
-        Ok((self.emit_bf16(out)?, lse))
+        Ok((
+            self.emit_bf16_keyed("causal_sdpa_forward.output", out)?,
+            lse,
+        ))
     }
 
     /// `lse` is passed through unrounded (see the forward).
@@ -2737,30 +2888,31 @@ impl<B: Backend> BackendModule for Autocast<B> {
         window: Option<usize>,
     ) -> Result<(Tensor, Tensor, Tensor), OjasError> {
         if let Some(p) = Self::half_tag(output) {
-            let q = self.prep_rounded(p, q)?;
-            let k = self.prep_rounded(p, k)?;
-            let v = self.prep_rounded(p, v)?;
-            let grad_output = self.prep_rounded(p, grad_output)?;
+            let q = self.prep_rounded_keyed(p, "causal_sdpa_backward.q", q)?;
+            let k = self.prep_rounded_keyed(p, "causal_sdpa_backward.k", k)?;
+            let v = self.prep_rounded_keyed(p, "causal_sdpa_backward.v", v)?;
+            let grad_output =
+                self.prep_rounded_keyed(p, "causal_sdpa_backward.grad_output", grad_output)?;
             let (gq, gk, gv) =
                 self.inner
                     .causal_sdpa_backward_recompute(&q, &k, &v, &grad_output, window)?;
             return Ok((
-                self.emit_rounded(p, gq)?,
-                self.emit_rounded(p, gk)?,
-                self.emit_rounded(p, gv)?,
+                self.emit_rounded_keyed(p, "causal_sdpa_backward.grad_q", gq)?,
+                self.emit_rounded_keyed(p, "causal_sdpa_backward.grad_k", gk)?,
+                self.emit_rounded_keyed(p, "causal_sdpa_backward.grad_v", gv)?,
             ));
         }
-        let q = self.prep_bf16(q)?;
-        let k = self.prep_bf16(k)?;
-        let v = self.prep_bf16(v)?;
-        let grad_output = self.prep_bf16(grad_output)?;
+        let q = self.prep_bf16_keyed("causal_sdpa_backward.q", q)?;
+        let k = self.prep_bf16_keyed("causal_sdpa_backward.k", k)?;
+        let v = self.prep_bf16_keyed("causal_sdpa_backward.v", v)?;
+        let grad_output = self.prep_bf16_keyed("causal_sdpa_backward.grad_output", grad_output)?;
         let (gq, gk, gv) =
             self.inner
                 .causal_sdpa_backward(&q, &k, &v, output, lse, &grad_output, window)?;
         Ok((
-            self.emit_bf16(gq)?,
-            self.emit_bf16(gk)?,
-            self.emit_bf16(gv)?,
+            self.emit_bf16_keyed("causal_sdpa_backward.grad_q", gq)?,
+            self.emit_bf16_keyed("causal_sdpa_backward.grad_k", gk)?,
+            self.emit_bf16_keyed("causal_sdpa_backward.grad_v", gv)?,
         ))
     }
 
@@ -2775,17 +2927,18 @@ impl<B: Backend> BackendModule for Autocast<B> {
         grad_output: &Tensor,
         window: Option<usize>,
     ) -> Result<(Tensor, Tensor, Tensor), OjasError> {
-        let q = self.prep_bf16(q)?;
-        let k = self.prep_bf16(k)?;
-        let v = self.prep_bf16(v)?;
-        let grad_output = self.prep_bf16(grad_output)?;
+        let q = self.prep_bf16_keyed("causal_sdpa_backward_recompute.q", q)?;
+        let k = self.prep_bf16_keyed("causal_sdpa_backward_recompute.k", k)?;
+        let v = self.prep_bf16_keyed("causal_sdpa_backward_recompute.v", v)?;
+        let grad_output =
+            self.prep_bf16_keyed("causal_sdpa_backward_recompute.grad_output", grad_output)?;
         let (gq, gk, gv) =
             self.inner
                 .causal_sdpa_backward_recompute(&q, &k, &v, &grad_output, window)?;
         Ok((
-            self.emit_bf16(gq)?,
-            self.emit_bf16(gk)?,
-            self.emit_bf16(gv)?,
+            self.emit_bf16_keyed("causal_sdpa_backward_recompute.grad_q", gq)?,
+            self.emit_bf16_keyed("causal_sdpa_backward_recompute.grad_k", gk)?,
+            self.emit_bf16_keyed("causal_sdpa_backward_recompute.grad_v", gv)?,
         ))
     }
 
@@ -2799,16 +2952,19 @@ impl<B: Backend> BackendModule for Autocast<B> {
         v: &Tensor,
         opts: AttentionOpts<'_>,
     ) -> Result<Tensor, OjasError> {
-        let q = self.prep_bf16(q)?;
-        let k = self.prep_bf16(k)?;
-        let v = self.prep_bf16(v)?;
-        let bias = opts.bias.map(|b| self.prep_bf16(b)).transpose()?;
+        let q = self.prep_bf16_keyed("attention_forward.q", q)?;
+        let k = self.prep_bf16_keyed("attention_forward.k", k)?;
+        let v = self.prep_bf16_keyed("attention_forward.v", v)?;
+        let bias = opts
+            .bias
+            .map(|b| self.prep_bf16_keyed("attention_forward.bias", b))
+            .transpose()?;
         let opts = AttentionOpts {
             bias: bias.as_deref(),
             ..opts
         };
         let out = self.inner.attention_forward(&q, &k, &v, opts)?;
-        self.emit_bf16(out)
+        self.emit_bf16_keyed("attention_forward.output", out)
     }
 
     /// The log-sum-exp stays `F32` unrounded, as the causal forward's does.
@@ -2819,20 +2975,26 @@ impl<B: Backend> BackendModule for Autocast<B> {
         v: &Tensor,
         opts: AttentionOpts<'_>,
     ) -> Result<(Tensor, Tensor), OjasError> {
-        let q = self.prep_bf16(q)?;
-        let k = self.prep_bf16(k)?;
-        let v = self.prep_bf16(v)?;
-        let bias = opts.bias.map(|b| self.prep_bf16(b)).transpose()?;
+        let q = self.prep_bf16_keyed("attention_forward_saving.q", q)?;
+        let k = self.prep_bf16_keyed("attention_forward_saving.k", k)?;
+        let v = self.prep_bf16_keyed("attention_forward_saving.v", v)?;
+        let bias = opts
+            .bias
+            .map(|b| self.prep_bf16_keyed("attention_forward_saving.bias", b))
+            .transpose()?;
         let opts = AttentionOpts {
             bias: bias.as_deref(),
             ..opts
         };
         let (out, lse) = self.inner.attention_forward_saving(&q, &k, &v, opts)?;
-        Ok((self.emit_bf16(out)?, lse))
+        Ok((
+            self.emit_bf16_keyed("attention_forward_saving.output", out)?,
+            lse,
+        ))
     }
 
     /// `lse` is passed through unrounded (see the forward). The output is
-    /// never rounded: an untagged one passes through f32, and a bf16-tagged
+    /// never rounded: an untagged one passes through f32, and a half/fp8-tagged
     /// one is replaced by the inner backend's f32 recompute, for the row-sum
     /// reason given on [`Self::causal_sdpa_backward`].
     fn attention_backward(
@@ -2847,11 +3009,15 @@ impl<B: Backend> BackendModule for Autocast<B> {
         bias_grad: bool,
     ) -> Result<AttentionGrad, OjasError> {
         if let Some(p) = Self::half_tag(output) {
-            let q = self.prep_rounded(p, q)?;
-            let k = self.prep_rounded(p, k)?;
-            let v = self.prep_rounded(p, v)?;
-            let grad_output = self.prep_rounded(p, grad_output)?;
-            let bias = opts.bias.map(|b| self.prep_rounded(p, b)).transpose()?;
+            let q = self.prep_rounded_keyed(p, "attention_backward.q", q)?;
+            let k = self.prep_rounded_keyed(p, "attention_backward.k", k)?;
+            let v = self.prep_rounded_keyed(p, "attention_backward.v", v)?;
+            let grad_output =
+                self.prep_rounded_keyed(p, "attention_backward.grad_output", grad_output)?;
+            let bias = opts
+                .bias
+                .map(|b| self.prep_rounded_keyed(p, "attention_backward.bias", b))
+                .transpose()?;
             let opts = AttentionOpts {
                 bias: bias.as_deref(),
                 ..opts
@@ -2870,17 +3036,23 @@ impl<B: Backend> BackendModule for Autocast<B> {
                 bias_grad,
             )?;
             return Ok(AttentionGrad {
-                q: self.emit_rounded(p, grads.q)?,
-                k: self.emit_rounded(p, grads.k)?,
-                v: self.emit_rounded(p, grads.v)?,
-                bias: grads.bias.map(|g| self.emit_rounded(p, g)).transpose()?,
+                q: self.emit_rounded_keyed(p, "attention_backward.grad_q", grads.q)?,
+                k: self.emit_rounded_keyed(p, "attention_backward.grad_k", grads.k)?,
+                v: self.emit_rounded_keyed(p, "attention_backward.grad_v", grads.v)?,
+                bias: grads
+                    .bias
+                    .map(|g| self.emit_rounded_keyed(p, "attention_backward.grad_bias", g))
+                    .transpose()?,
             });
         }
-        let q = self.prep_bf16(q)?;
-        let k = self.prep_bf16(k)?;
-        let v = self.prep_bf16(v)?;
-        let grad_output = self.prep_bf16(grad_output)?;
-        let bias = opts.bias.map(|b| self.prep_bf16(b)).transpose()?;
+        let q = self.prep_bf16_keyed("attention_backward.q", q)?;
+        let k = self.prep_bf16_keyed("attention_backward.k", k)?;
+        let v = self.prep_bf16_keyed("attention_backward.v", v)?;
+        let grad_output = self.prep_bf16_keyed("attention_backward.grad_output", grad_output)?;
+        let bias = opts
+            .bias
+            .map(|b| self.prep_bf16_keyed("attention_backward.bias", b))
+            .transpose()?;
         let opts = AttentionOpts {
             bias: bias.as_deref(),
             ..opts
@@ -2896,10 +3068,13 @@ impl<B: Backend> BackendModule for Autocast<B> {
             bias_grad,
         )?;
         Ok(AttentionGrad {
-            q: self.emit_bf16(grads.q)?,
-            k: self.emit_bf16(grads.k)?,
-            v: self.emit_bf16(grads.v)?,
-            bias: grads.bias.map(|g| self.emit_bf16(g)).transpose()?,
+            q: self.emit_bf16_keyed("attention_backward.grad_q", grads.q)?,
+            k: self.emit_bf16_keyed("attention_backward.grad_k", grads.k)?,
+            v: self.emit_bf16_keyed("attention_backward.grad_v", grads.v)?,
+            bias: grads
+                .bias
+                .map(|g| self.emit_bf16_keyed("attention_backward.grad_bias", g))
+                .transpose()?,
         })
     }
 
@@ -3291,13 +3466,15 @@ impl<B: Backend> BackendModule for Autocast<B> {
         bias: Option<&Tensor>,
         params: Conv2dParams,
     ) -> Result<Tensor, OjasError> {
-        let input = self.prep(input)?;
-        let weight = self.prep(weight)?;
-        let bias = bias.map(|b| self.prep(b)).transpose()?;
+        let input = self.prep_keyed("conv2d_forward.input", input)?;
+        let weight = self.prep_keyed("conv2d_forward.weight", weight)?;
+        let bias = bias
+            .map(|b| self.prep_keyed("conv2d_forward.bias", b))
+            .transpose()?;
         let out = self
             .inner
             .conv2d_forward(&input, &weight, bias.as_deref(), params)?;
-        self.emit(out)
+        self.emit_keyed("conv2d_forward.output", out)
     }
 
     fn conv_transpose2d_forward(
@@ -3339,15 +3516,15 @@ impl<B: Backend> BackendModule for Autocast<B> {
         grad_output: &Tensor,
         params: Conv2dParams,
     ) -> Result<ConvGrad, OjasError> {
-        let input = self.prep(input)?;
-        let weight = self.prep(weight)?;
+        let input = self.prep_keyed("conv2d_backward.input", input)?;
+        let weight = self.prep_keyed("conv2d_backward.weight", weight)?;
         let bias = bias.map(|b| self.ensure_f32(b)).transpose()?;
-        let grad_output = self.prep(grad_output)?;
+        let grad_output = self.prep_keyed("conv2d_backward.grad_output", grad_output)?;
         let grad =
             self.inner
                 .conv2d_backward(&input, &weight, bias.as_deref(), &grad_output, params)?;
         Ok(ConvGrad {
-            input: self.emit(grad.input)?,
+            input: self.emit_keyed("conv2d_backward.grad_input", grad.input)?,
             weight: self.keep_f32(grad.weight),
             bias: grad.bias.map(|b| self.keep_f32(b)),
         })
@@ -4151,10 +4328,10 @@ impl<B: Backend> BackendModule for Autocast<B> {
     }
 
     fn matmul_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
-        let a = self.prep(a)?;
-        let b = self.prep(b)?;
+        let a = self.prep_keyed("matmul_forward.a", a)?;
+        let b = self.prep_keyed("matmul_forward.b", b)?;
         let out = self.inner.matmul_forward(&a, &b)?;
-        self.emit(out)
+        self.emit_keyed("matmul_forward.output", out)
     }
 
     fn matmul_backward(
@@ -4163,11 +4340,14 @@ impl<B: Backend> BackendModule for Autocast<B> {
         b: &Tensor,
         grad_output: &Tensor,
     ) -> Result<(Tensor, Tensor), OjasError> {
-        let a = self.prep(a)?;
-        let b = self.prep(b)?;
-        let grad_output = self.prep(grad_output)?;
+        let a = self.prep_keyed("matmul_backward.a", a)?;
+        let b = self.prep_keyed("matmul_backward.b", b)?;
+        let grad_output = self.prep_keyed("matmul_backward.grad_output", grad_output)?;
         let (ga, gb) = self.inner.matmul_backward(&a, &b, &grad_output)?;
-        Ok((self.emit(ga)?, self.emit(gb)?))
+        Ok((
+            self.emit_keyed("matmul_backward.grad_a", ga)?,
+            self.emit_keyed("matmul_backward.grad_b", gb)?,
+        ))
     }
 
     fn bce_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
@@ -7032,5 +7212,59 @@ mod tests {
         let tagged_f32 = ac.cast_f16(&x_f32).unwrap();
         let roped_f32 = ac.rope_partial_forward(&tagged_f32, &cos, &sin).unwrap();
         assert_eq!(roped_f32.compute_tag(), COMPUTE_F32);
+    }
+
+    #[test]
+    fn round_fp8_scaled_fails_closed_on_non_finite_inv_scale_and_respects_capacity() {
+        let budget = Budget::new(1 << 20);
+        // Very small min_scale so 1.0 / scale overflows f32 to +Inf.
+        let cfg = Fp8DelayedScalingConfig {
+            history_len: 1,
+            margin: 0,
+            min_scale: 1e-40,
+            max_scale: 65536.0,
+        };
+        let ac = Autocast::with_fp8_scaling(Rec::new(budget.clone()), cfg).unwrap();
+        // Force a tiny scale whose reciprocal is non-finite (f32::INFINITY).
+        {
+            let mut table = ac.shared.fp8_scaling.lock().unwrap();
+            let mut entry = Fp8TensorScale::new(1).unwrap();
+            entry.scale = 1e-40;
+            table
+                .entries
+                .insert("linear_forward.input".to_string(), entry);
+        }
+        let x = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[2, 2], &budget).unwrap();
+        let w = Tensor::from_f32(&[1.0, 0.0, 0.0, 1.0], &[2, 2], &budget).unwrap();
+        let _guard = ac.autocast_region(AutocastMode::Fp8).unwrap();
+        let err = ac.linear_forward(&x, &w).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                OjasError::NonFinite {
+                    op: "Autocast::round_fp8_scaled"
+                }
+            ),
+            "expected NonFinite on non-finite 1/scale, got {err:?}"
+        );
+        drop(_guard);
+
+        // Respect MAX_FP8_TRACKED_TENSORS when recording a new op slot.
+        let ac_full = Autocast::new(Rec::new(budget.clone()));
+        for i in 0..MAX_FP8_TRACKED_TENSORS {
+            ac_full.record_fp8_amax(&format!("slot_{i}"), 1.0).unwrap();
+        }
+        let _guard = ac_full.autocast_region(AutocastMode::Fp8).unwrap();
+        let err = ac_full.linear_forward(&x, &w).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                OjasError::CapacityExceeded {
+                    cap,
+                    ..
+                } if cap == MAX_FP8_TRACKED_TENSORS as u64
+            ),
+            "expected CapacityExceeded when table is full, got {err:?}"
+        );
     }
 }
