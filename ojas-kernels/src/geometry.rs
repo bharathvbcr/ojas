@@ -176,6 +176,10 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         "check_finite",
         GridKind::Folded("lane i >= word 0 (elements)"),
     ),
+    (
+        "check_finite_bf16",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
     ("scale", GridKind::Folded("lane i >= word 0 (elements)")),
     ("vr_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
     ("vr_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
@@ -387,6 +391,10 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     ),
     (
         "narrow_bf16",
+        GridKind::Folded("lane 2 * j >= word 0 (elements)"),
+    ),
+    (
+        "narrow_f16",
         GridKind::Folded("lane 2 * j >= word 0 (elements)"),
     ),
     (

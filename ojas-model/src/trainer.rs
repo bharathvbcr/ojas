@@ -1037,6 +1037,12 @@ impl<B: Backend> Trainer<B> {
         };
         // Step 7.
         drop(grads);
+        if self.cfg.autocast == AutocastMode::Fp8 {
+            if let Err(err) = self.tape.backend().step_fp8_scaling() {
+                self.poison(&err);
+                return Err(err);
+            }
+        }
         self.commit(
             next,
             rows,

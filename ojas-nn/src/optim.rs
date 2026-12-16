@@ -1,4 +1,4 @@
-//! Stateful, device-resident, lifecycle-safe optimizers (`AdamW`, `Sgd`, `Muon`).
+//! Stateful, device-resident, lifecycle-safe optimizers (`AdamW`, `Sgd`, `Muon`, `Adam`, `RMSprop`, `Adagrad`).
 //!
 //! Every optimizer:
 //! 1. Allocates and owns its moment/velocity tensors against an explicit [`Budget`].
@@ -360,6 +360,40 @@ fn step_built_in_checked<B: Backend, O: OptimizerCore<B>>(
     step_built_in(opt, backend, grads, skip)
 }
 
+macro_rules! delegate_optimizer_lifecycle {
+    ($B:ident) => {
+        fn validate_step(&self, backend: &$B, grads: &[Option<Tensor>]) -> Result<(), OjasError> {
+            validate_built_in(self, backend, grads, false)
+        }
+
+        fn validate_checked_step(
+            &self,
+            backend: &$B,
+            grads: &[Option<Tensor>],
+            checked_norm_bound: f32,
+        ) -> Result<(), OjasError> {
+            validate_built_in_checked(self, backend, grads, checked_norm_bound)
+        }
+
+        fn step_with_grads(
+            &mut self,
+            backend: &$B,
+            grads: &[Option<Tensor>],
+        ) -> Result<(), OjasError> {
+            step_built_in(self, backend, grads, false)
+        }
+
+        fn step_with_checked_grads(
+            &mut self,
+            backend: &$B,
+            grads: &[Option<Tensor>],
+            checked_norm_bound: f32,
+        ) -> Result<(), OjasError> {
+            step_built_in_checked(self, backend, grads, checked_norm_bound)
+        }
+    };
+}
+
 /// Write optimizer state tensors to `path`, charging temporary host staging
 /// buffers to `backend.budget()`.
 fn save_optim_tensors<B: Backend>(
@@ -491,6 +525,104 @@ fn read_optim_f32_tensor<B: Backend>(
         return Err(OjasError::NonFinite { op });
     }
     backend.upload(&host)
+}
+
+struct FixedSlotCheckpointSpec<const N: usize> {
+    kind: &'static str,
+    save_op: &'static str,
+    load_op: &'static str,
+    slot_suffixes: [&'static str; N],
+    count_label: &'static str,
+}
+
+const ADAMW_CHECKPOINT: FixedSlotCheckpointSpec<2> = FixedSlotCheckpointSpec {
+    kind: "adamw",
+    save_op: "AdamW::save_state",
+    load_op: "AdamW::load_state",
+    slot_suffixes: ["adam_m", "adam_v"],
+    count_label: "moment tensors",
+};
+
+const MUON_CHECKPOINT: FixedSlotCheckpointSpec<1> = FixedSlotCheckpointSpec {
+    kind: "muon",
+    save_op: "Muon::save_state",
+    load_op: "Muon::load_state",
+    slot_suffixes: ["muon_m"],
+    count_label: "momentum tensors",
+};
+
+const ADAM_CHECKPOINT: FixedSlotCheckpointSpec<2> = FixedSlotCheckpointSpec {
+    kind: "adam",
+    save_op: "Adam::save_state",
+    load_op: "Adam::load_state",
+    slot_suffixes: ["adam_m", "adam_v"],
+    count_label: "moment tensors",
+};
+
+const ADAGRAD_CHECKPOINT: FixedSlotCheckpointSpec<1> = FixedSlotCheckpointSpec {
+    kind: "adagrad",
+    save_op: "Adagrad::save_state",
+    load_op: "Adagrad::load_state",
+    slot_suffixes: ["adagrad_s"],
+    count_label: "state tensors",
+};
+
+fn save_fixed_slot_state<B: Backend, const N: usize>(
+    backend: &B,
+    path: &Path,
+    params: &[Parameter],
+    slots: [&[Tensor]; N],
+    step: u64,
+    spec: &FixedSlotCheckpointSpec<N>,
+) -> Result<(), OjasError> {
+    let mut tensors: Vec<(String, &Tensor)> = Vec::with_capacity(params.len() * N);
+    for (i, p) in params.iter().enumerate() {
+        let name = p.name();
+        for (suffix, slot) in spec.slot_suffixes.iter().zip(&slots) {
+            tensors.push((format!("{name}.{suffix}"), &slot[i]));
+        }
+    }
+    let step_str = step.to_string();
+    let meta = [("optimizer", spec.kind), ("step", step_str.as_str())];
+    save_optim_tensors(backend, path, &tensors, &meta, spec.save_op)
+}
+
+fn load_fixed_slot_state<B: Backend, const N: usize>(
+    backend: &B,
+    path: &Path,
+    params: &[Parameter],
+    budget: &Budget,
+    spec: &FixedSlotCheckpointSpec<N>,
+) -> Result<([Vec<Tensor>; N], u64), OjasError> {
+    let (st, step) = open_optim_state(backend, path, spec.kind, spec.load_op)?;
+    let expected_count = params.len() * N;
+    let actual_count = st.names().count();
+    if actual_count != expected_count {
+        return Err(OjasError::Shape {
+            op: spec.load_op,
+            detail: format!(
+                "expected {expected_count} {}, got {actual_count}",
+                spec.count_label
+            ),
+        });
+    }
+    let mut loaded: [Vec<Tensor>; N] = std::array::from_fn(|_| Vec::with_capacity(params.len()));
+    for p in params {
+        let name = p.name();
+        let shape = p.shape();
+        for (suffix, dest) in spec.slot_suffixes.iter().zip(&mut loaded) {
+            let key = format!("{name}.{suffix}");
+            dest.push(read_optim_f32_tensor(
+                backend,
+                &st,
+                &key,
+                &shape,
+                budget,
+                spec.load_op,
+            )?);
+        }
+    }
+    Ok((loaded, step))
 }
 
 /// Stateful device-resident AdamW optimizer wrapping [`ojas_core::BackendOptim::adamw_step`].
@@ -648,31 +780,7 @@ impl<B: Backend> OptimizerCore<B> for AdamW<B> {
 }
 
 impl<B: Backend> Optimizer<B> for AdamW<B> {
-    fn validate_step(&self, backend: &B, grads: &[Option<Tensor>]) -> Result<(), OjasError> {
-        validate_built_in(self, backend, grads, false)
-    }
-
-    fn validate_checked_step(
-        &self,
-        backend: &B,
-        grads: &[Option<Tensor>],
-        checked_norm_bound: f32,
-    ) -> Result<(), OjasError> {
-        validate_built_in_checked(self, backend, grads, checked_norm_bound)
-    }
-
-    fn step_with_grads(&mut self, backend: &B, grads: &[Option<Tensor>]) -> Result<(), OjasError> {
-        step_built_in(self, backend, grads, false)
-    }
-
-    fn step_with_checked_grads(
-        &mut self,
-        backend: &B,
-        grads: &[Option<Tensor>],
-        checked_norm_bound: f32,
-    ) -> Result<(), OjasError> {
-        step_built_in_checked(self, backend, grads, checked_norm_bound)
-    }
+    delegate_optimizer_lifecycle!(B);
 
     fn params(&self) -> &[Parameter] {
         &self.params
@@ -694,40 +802,19 @@ impl<B: Backend> Optimizer<B> for AdamW<B> {
     }
 
     fn save_state(&self, backend: &B, path: &Path) -> Result<(), OjasError> {
-        let mut tensors: Vec<(String, &Tensor)> = Vec::with_capacity(self.params.len() * 2);
-        for ((p, m1), m2) in self.params.iter().zip(&self.moment1).zip(&self.moment2) {
-            let name = p.name();
-            tensors.push((format!("{name}.adam_m"), m1));
-            tensors.push((format!("{name}.adam_v"), m2));
-        }
-        let step_str = self.step.to_string();
-        let meta = [("optimizer", "adamw"), ("step", step_str.as_str())];
-        save_optim_tensors(backend, path, &tensors, &meta, "AdamW::save_state")
+        save_fixed_slot_state(
+            backend,
+            path,
+            &self.params,
+            [&self.moment1, &self.moment2],
+            self.step,
+            &ADAMW_CHECKPOINT,
+        )
     }
 
     fn load_state(&mut self, backend: &B, path: &Path, budget: &Budget) -> Result<(), OjasError> {
-        const OP: &str = "AdamW::load_state";
-        let (st, step) = open_optim_state(backend, path, "adamw", OP)?;
-        let expected_count = self.params.len() * 2;
-        let actual_count = st.names().count();
-        if actual_count != expected_count {
-            return Err(OjasError::Shape {
-                op: OP,
-                detail: format!("expected {expected_count} moment tensors, got {actual_count}"),
-            });
-        }
-        let mut new_m1 = Vec::with_capacity(self.params.len());
-        let mut new_m2 = Vec::with_capacity(self.params.len());
-        for p in &self.params {
-            let name = p.name();
-            let shape = p.shape();
-            let m1 =
-                read_optim_f32_tensor(backend, &st, &format!("{name}.adam_m"), &shape, budget, OP)?;
-            let m2 =
-                read_optim_f32_tensor(backend, &st, &format!("{name}.adam_v"), &shape, budget, OP)?;
-            new_m1.push(m1);
-            new_m2.push(m2);
-        }
+        let ([new_m1, new_m2], step) =
+            load_fixed_slot_state(backend, path, &self.params, budget, &ADAMW_CHECKPOINT)?;
         self.moment1 = new_m1;
         self.moment2 = new_m2;
         self.step = step;
@@ -900,31 +987,7 @@ impl<B: Backend> OptimizerCore<B> for Sgd<B> {
 }
 
 impl<B: Backend> Optimizer<B> for Sgd<B> {
-    fn validate_step(&self, backend: &B, grads: &[Option<Tensor>]) -> Result<(), OjasError> {
-        validate_built_in(self, backend, grads, false)
-    }
-
-    fn validate_checked_step(
-        &self,
-        backend: &B,
-        grads: &[Option<Tensor>],
-        checked_norm_bound: f32,
-    ) -> Result<(), OjasError> {
-        validate_built_in_checked(self, backend, grads, checked_norm_bound)
-    }
-
-    fn step_with_grads(&mut self, backend: &B, grads: &[Option<Tensor>]) -> Result<(), OjasError> {
-        step_built_in(self, backend, grads, false)
-    }
-
-    fn step_with_checked_grads(
-        &mut self,
-        backend: &B,
-        grads: &[Option<Tensor>],
-        checked_norm_bound: f32,
-    ) -> Result<(), OjasError> {
-        step_built_in_checked(self, backend, grads, checked_norm_bound)
-    }
+    delegate_optimizer_lifecycle!(B);
 
     fn params(&self) -> &[Parameter] {
         &self.params
@@ -1149,31 +1212,7 @@ impl<B: Backend> OptimizerCore<B> for Muon<B> {
 }
 
 impl<B: Backend> Optimizer<B> for Muon<B> {
-    fn validate_step(&self, backend: &B, grads: &[Option<Tensor>]) -> Result<(), OjasError> {
-        validate_built_in(self, backend, grads, false)
-    }
-
-    fn validate_checked_step(
-        &self,
-        backend: &B,
-        grads: &[Option<Tensor>],
-        checked_norm_bound: f32,
-    ) -> Result<(), OjasError> {
-        validate_built_in_checked(self, backend, grads, checked_norm_bound)
-    }
-
-    fn step_with_grads(&mut self, backend: &B, grads: &[Option<Tensor>]) -> Result<(), OjasError> {
-        step_built_in(self, backend, grads, false)
-    }
-
-    fn step_with_checked_grads(
-        &mut self,
-        backend: &B,
-        grads: &[Option<Tensor>],
-        checked_norm_bound: f32,
-    ) -> Result<(), OjasError> {
-        step_built_in_checked(self, backend, grads, checked_norm_bound)
-    }
+    delegate_optimizer_lifecycle!(B);
 
     fn params(&self) -> &[Parameter] {
         &self.params
@@ -1195,33 +1234,19 @@ impl<B: Backend> Optimizer<B> for Muon<B> {
     }
 
     fn save_state(&self, backend: &B, path: &Path) -> Result<(), OjasError> {
-        let mut tensors: Vec<(String, &Tensor)> = Vec::with_capacity(self.params.len());
-        for (p, m) in self.params.iter().zip(&self.momentum) {
-            tensors.push((format!("{}.muon_m", p.name()), m));
-        }
-        let step_str = self.step.to_string();
-        let meta = [("optimizer", "muon"), ("step", step_str.as_str())];
-        save_optim_tensors(backend, path, &tensors, &meta, "Muon::save_state")
+        save_fixed_slot_state(
+            backend,
+            path,
+            &self.params,
+            [&self.momentum],
+            self.step,
+            &MUON_CHECKPOINT,
+        )
     }
 
     fn load_state(&mut self, backend: &B, path: &Path, budget: &Budget) -> Result<(), OjasError> {
-        const OP: &str = "Muon::load_state";
-        let (st, step) = open_optim_state(backend, path, "muon", OP)?;
-        let expected_count = self.params.len();
-        let actual_count = st.names().count();
-        if actual_count != expected_count {
-            return Err(OjasError::Shape {
-                op: OP,
-                detail: format!("expected {expected_count} momentum tensors, got {actual_count}"),
-            });
-        }
-        let mut new_momentum = Vec::with_capacity(self.params.len());
-        for p in &self.params {
-            let key = format!("{}.muon_m", p.name());
-            let shape = p.shape();
-            let m = read_optim_f32_tensor(backend, &st, &key, &shape, budget, OP)?;
-            new_momentum.push(m);
-        }
+        let ([new_momentum], step) =
+            load_fixed_slot_state(backend, path, &self.params, budget, &MUON_CHECKPOINT)?;
         self.momentum = new_momentum;
         self.step = step;
         Ok(())
@@ -1274,25 +1299,11 @@ impl<B: Backend> Adam<B> {
     }
 }
 
-impl<B: Backend> Optimizer<B> for Adam<B> {
-    fn step(&mut self, tape: &mut Tape<B>) -> Result<(), OjasError> {
-        let grads = extract_grads_and_clear(tape, &self.params)?;
-        let backend = tape.backend();
-        self.step_with_grads(backend, &grads)
-    }
+impl<B: Backend> OptimizerCore<B> for Adam<B> {
+    const STEP_OP: &'static str = "Adam::step";
+    const GRAD_MAX_ABS: Option<f32> = Some(GRAD_ABS_LIMIT);
 
-    fn step_with_grads(&mut self, backend: &B, grads: &[Option<Tensor>]) -> Result<(), OjasError> {
-        const OP: &str = "Adam::step";
-        if grads.len() != self.params.len() {
-            return Err(OjasError::Shape {
-                op: OP,
-                detail: format!(
-                    "expected {} gradients, got {}",
-                    self.params.len(),
-                    grads.len()
-                ),
-            });
-        }
+    fn validate_core(&self, grads: &[Option<Tensor>]) -> Result<(), OjasError> {
         check_adam(self.config, self.step)?;
         for (((p, g_opt), m1), m2) in self
             .params
@@ -1305,6 +1316,10 @@ impl<B: Backend> Optimizer<B> for Adam<B> {
                 p.with_tensor(|pt| adam_step_dims(pt, g, m1, m2))?;
             }
         }
+        Ok(())
+    }
+
+    fn apply_step(&mut self, backend: &B, grads: &[Option<Tensor>]) -> Result<(), OjasError> {
         let step_before = self.step;
         for (((p, g_opt), m1), m2) in self
             .params
@@ -1318,15 +1333,16 @@ impl<B: Backend> Optimizer<B> for Adam<B> {
             }
         }
         backend.sync()?;
-        self.step = self
-            .step
-            .checked_add(1)
-            .ok_or_else(|| OjasError::OutOfRange {
-                op: OP,
-                detail: "step counter overflow".to_string(),
-            })?;
         Ok(())
     }
+
+    fn step_mut(&mut self) -> &mut u64 {
+        &mut self.step
+    }
+}
+
+impl<B: Backend> Optimizer<B> for Adam<B> {
+    delegate_optimizer_lifecycle!(B);
 
     fn params(&self) -> &[Parameter] {
         &self.params
@@ -1345,40 +1361,19 @@ impl<B: Backend> Optimizer<B> for Adam<B> {
     }
 
     fn save_state(&self, backend: &B, path: &Path) -> Result<(), OjasError> {
-        let mut tensors: Vec<(String, &Tensor)> = Vec::with_capacity(self.params.len() * 2);
-        for ((p, m1), m2) in self.params.iter().zip(&self.moment1).zip(&self.moment2) {
-            let name = p.name();
-            tensors.push((format!("{name}.adam_m"), m1));
-            tensors.push((format!("{name}.adam_v"), m2));
-        }
-        let step_str = self.step.to_string();
-        let meta = [("optimizer", "adam"), ("step", step_str.as_str())];
-        save_optim_tensors(backend, path, &tensors, &meta, "Adam::save_state")
+        save_fixed_slot_state(
+            backend,
+            path,
+            &self.params,
+            [&self.moment1, &self.moment2],
+            self.step,
+            &ADAM_CHECKPOINT,
+        )
     }
 
     fn load_state(&mut self, backend: &B, path: &Path, budget: &Budget) -> Result<(), OjasError> {
-        const OP: &str = "Adam::load_state";
-        let (st, step) = open_optim_state(backend, path, "adam", OP)?;
-        let expected_count = self.params.len() * 2;
-        let actual_count = st.names().count();
-        if actual_count != expected_count {
-            return Err(OjasError::Shape {
-                op: OP,
-                detail: format!("expected {expected_count} moment tensors, got {actual_count}"),
-            });
-        }
-        let mut new_m1 = Vec::with_capacity(self.params.len());
-        let mut new_m2 = Vec::with_capacity(self.params.len());
-        for p in &self.params {
-            let name = p.name();
-            let shape = p.shape();
-            let m1 =
-                read_optim_f32_tensor(backend, &st, &format!("{name}.adam_m"), &shape, budget, OP)?;
-            let m2 =
-                read_optim_f32_tensor(backend, &st, &format!("{name}.adam_v"), &shape, budget, OP)?;
-            new_m1.push(m1);
-            new_m2.push(m2);
-        }
+        let ([new_m1, new_m2], step) =
+            load_fixed_slot_state(backend, path, &self.params, budget, &ADAM_CHECKPOINT)?;
         self.moment1 = new_m1;
         self.moment2 = new_m2;
         self.step = step;
@@ -1437,25 +1432,11 @@ impl<B: Backend> RMSprop<B> {
     }
 }
 
-impl<B: Backend> Optimizer<B> for RMSprop<B> {
-    fn step(&mut self, tape: &mut Tape<B>) -> Result<(), OjasError> {
-        let grads = extract_grads_and_clear(tape, &self.params)?;
-        let backend = tape.backend();
-        self.step_with_grads(backend, &grads)
-    }
+impl<B: Backend> OptimizerCore<B> for RMSprop<B> {
+    const STEP_OP: &'static str = "RMSprop::step";
+    const GRAD_MAX_ABS: Option<f32> = Some(GRAD_ABS_LIMIT);
 
-    fn step_with_grads(&mut self, backend: &B, grads: &[Option<Tensor>]) -> Result<(), OjasError> {
-        const OP: &str = "RMSprop::step";
-        if grads.len() != self.params.len() {
-            return Err(OjasError::Shape {
-                op: OP,
-                detail: format!(
-                    "expected {} gradients, got {}",
-                    self.params.len(),
-                    grads.len()
-                ),
-            });
-        }
+    fn validate_core(&self, grads: &[Option<Tensor>]) -> Result<(), OjasError> {
         check_rmsprop(
             self.config,
             self.momentum_buf.is_some(),
@@ -1474,6 +1455,10 @@ impl<B: Backend> Optimizer<B> for RMSprop<B> {
                 p.with_tensor(|pt| rmsprop_step_dims(pt, g, sq, mb, ga))?;
             }
         }
+        Ok(())
+    }
+
+    fn apply_step(&mut self, backend: &B, grads: &[Option<Tensor>]) -> Result<(), OjasError> {
         for (i, ((p, g_opt), sq)) in self
             .params
             .iter()
@@ -1488,15 +1473,16 @@ impl<B: Backend> Optimizer<B> for RMSprop<B> {
             }
         }
         backend.sync()?;
-        self.step = self
-            .step
-            .checked_add(1)
-            .ok_or_else(|| OjasError::OutOfRange {
-                op: OP,
-                detail: "step counter overflow".to_string(),
-            })?;
         Ok(())
     }
+
+    fn step_mut(&mut self) -> &mut u64 {
+        &mut self.step
+    }
+}
+
+impl<B: Backend> Optimizer<B> for RMSprop<B> {
+    delegate_optimizer_lifecycle!(B);
 
     fn params(&self) -> &[Parameter] {
         &self.params
@@ -1632,31 +1618,21 @@ impl<B: Backend> Adagrad<B> {
     }
 }
 
-impl<B: Backend> Optimizer<B> for Adagrad<B> {
-    fn step(&mut self, tape: &mut Tape<B>) -> Result<(), OjasError> {
-        let grads = extract_grads_and_clear(tape, &self.params)?;
-        let backend = tape.backend();
-        self.step_with_grads(backend, &grads)
-    }
+impl<B: Backend> OptimizerCore<B> for Adagrad<B> {
+    const STEP_OP: &'static str = "Adagrad::step";
+    const GRAD_MAX_ABS: Option<f32> = Some(GRAD_ABS_LIMIT);
 
-    fn step_with_grads(&mut self, backend: &B, grads: &[Option<Tensor>]) -> Result<(), OjasError> {
-        const OP: &str = "Adagrad::step";
-        if grads.len() != self.params.len() {
-            return Err(OjasError::Shape {
-                op: OP,
-                detail: format!(
-                    "expected {} gradients, got {}",
-                    self.params.len(),
-                    grads.len()
-                ),
-            });
-        }
+    fn validate_core(&self, grads: &[Option<Tensor>]) -> Result<(), OjasError> {
         check_adagrad(self.config, self.step)?;
         for ((p, g_opt), s) in self.params.iter().zip(grads).zip(&self.state_sum) {
             if let Some(g) = g_opt {
                 p.with_tensor(|pt| adagrad_step_dims(pt, g, s))?;
             }
         }
+        Ok(())
+    }
+
+    fn apply_step(&mut self, backend: &B, grads: &[Option<Tensor>]) -> Result<(), OjasError> {
         let step_before = self.step;
         for ((p, g_opt), s) in self.params.iter().zip(grads).zip(&mut self.state_sum) {
             if let Some(g) = g_opt {
@@ -1664,15 +1640,16 @@ impl<B: Backend> Optimizer<B> for Adagrad<B> {
             }
         }
         backend.sync()?;
-        self.step = self
-            .step
-            .checked_add(1)
-            .ok_or_else(|| OjasError::OutOfRange {
-                op: OP,
-                detail: "step counter overflow".to_string(),
-            })?;
         Ok(())
     }
+
+    fn step_mut(&mut self) -> &mut u64 {
+        &mut self.step
+    }
+}
+
+impl<B: Backend> Optimizer<B> for Adagrad<B> {
+    delegate_optimizer_lifecycle!(B);
 
     fn params(&self) -> &[Parameter] {
         &self.params
@@ -1691,34 +1668,19 @@ impl<B: Backend> Optimizer<B> for Adagrad<B> {
     }
 
     fn save_state(&self, backend: &B, path: &Path) -> Result<(), OjasError> {
-        let mut tensors: Vec<(String, &Tensor)> = Vec::with_capacity(self.params.len());
-        for (p, s) in self.params.iter().zip(&self.state_sum) {
-            tensors.push((format!("{}.adagrad_s", p.name()), s));
-        }
-        let step_str = self.step.to_string();
-        let meta = [("optimizer", "adagrad"), ("step", step_str.as_str())];
-        save_optim_tensors(backend, path, &tensors, &meta, "Adagrad::save_state")
+        save_fixed_slot_state(
+            backend,
+            path,
+            &self.params,
+            [&self.state_sum],
+            self.step,
+            &ADAGRAD_CHECKPOINT,
+        )
     }
 
     fn load_state(&mut self, backend: &B, path: &Path, budget: &Budget) -> Result<(), OjasError> {
-        const OP: &str = "Adagrad::load_state";
-        let (st, step) = open_optim_state(backend, path, "adagrad", OP)?;
-        let expected_count = self.params.len();
-        let actual_count = st.names().count();
-        if actual_count != expected_count {
-            return Err(OjasError::Shape {
-                op: OP,
-                detail: format!("expected {expected_count} state tensors, got {actual_count}"),
-            });
-        }
-        let mut new_state = Vec::with_capacity(self.params.len());
-        for p in &self.params {
-            let key = format!("{}.adagrad_s", p.name());
-            let shape = p.shape();
-            new_state.push(read_optim_f32_tensor(
-                backend, &st, &key, &shape, budget, OP,
-            )?);
-        }
+        let ([new_state], step) =
+            load_fixed_slot_state(backend, path, &self.params, budget, &ADAGRAD_CHECKPOINT)?;
         self.state_sum = new_state;
         self.step = step;
         Ok(())

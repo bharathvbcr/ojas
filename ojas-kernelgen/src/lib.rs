@@ -8,11 +8,13 @@
 //! - Rust host mirrors (`emit_rust`) for bit-exact validation (`generated_host`)
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 pub mod emit_cuda;
 pub mod emit_msl;
 pub mod emit_rust;
 pub mod emit_wgsl;
+/// Generated Rust host-mirror kernels emitted by [`emit_rust()`] for bit-exact validation.
 #[rustfmt::skip]
 pub mod generated_host;
 pub mod ir;
@@ -95,12 +97,33 @@ mod tests {
     #[test]
     fn cuda_output_is_include_free_and_lint_clean() {
         let cu = generate_cuda();
-        for forbidden in ["#include", "atomic", "atomicAdd", "__expf", "\0"] {
+        for forbidden in [
+            "\0",
+            "#include",
+            "atomic",
+            "atomicAdd",
+            "__expf",
+            "__logf",
+            "__sinf",
+            "__cosf",
+            "__fdividef",
+            "rsqrtf",
+            "expf(",
+            "logf(",
+        ] {
             assert!(
                 !cu.contains(forbidden),
                 "generated CUDA C contains forbidden token `{forbidden}`"
             );
         }
+        assert!(
+            cu.contains("qd_exp("),
+            "generated CUDA C must use qd_exp from act_prelude!()"
+        );
+        assert!(
+            cu.contains("qd_log("),
+            "generated CUDA C must use qd_log from act_prelude!()"
+        );
         let entries = cuda_entry_names(&all_specs());
         assert!(
             entries.len() >= 38,

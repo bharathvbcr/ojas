@@ -301,6 +301,10 @@ pub(crate) fn fill(
             out.fp8_slice_mut()?.fill(ojas_core::f32_to_fp8_e5m2(value));
             Ok(out)
         }
+        other => Err(OjasError::Unsupported {
+            op,
+            detail: format!("dtype {other:?} is not supported by fill"),
+        }),
     }
 }
 
