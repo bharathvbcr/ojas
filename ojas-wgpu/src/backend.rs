@@ -95,7 +95,8 @@ use std::sync::{Arc, Mutex};
 use ojas_core::{
     accumulate_grad_dims, adamw_step_batch_dims, adamw_step_dims, argmax_rows_dims,
     cached_attention_dims, cached_attention_partial_elems, causal_conv1d_silu_backward_dims,
-    causal_conv1d_silu_forward_dims, causal_sdpa_backward_dims, causal_sdpa_forward_dims,
+    causal_conv1d_silu_forward_dims, causal_conv1d_silu_packed_backward_dims,
+    causal_conv1d_silu_packed_forward_dims, causal_sdpa_backward_dims, causal_sdpa_forward_dims,
     check_grads_finite_dims, checked_product, clip_grad_norm_dims, clip_scale,
     cross_entropy_mean_backward_dims, cross_entropy_mean_forward_dims, dequant_affine_bf16_dims,
     dequant_fp8_bf16_dims, embedding_backward_dims, embedding_forward_dims,
@@ -145,7 +146,7 @@ pub const WGPU_TOPK_MAX_K: usize = 1024;
 /// One fault bit per op, by index. The fault words hold a 224-bit mask
 /// ([`FAULT_OPS`]); `OP_NAMES` may grow to that many, and the build refuses
 /// more.
-const OP_NAMES: [&str; 134] = [
+const OP_NAMES: [&str; 136] = [
     "embedding_forward",
     "embedding_backward",
     "linear_forward",
@@ -280,6 +281,8 @@ const OP_NAMES: [&str; 134] = [
     "paged_kv_cache_write",
     "paged_attention_forward",
     "execute_ir",
+    "causal_conv1d_silu_packed_forward",
+    "causal_conv1d_silu_packed_backward",
 ];
 
 const _: () = assert!(
@@ -434,6 +437,8 @@ const DEQUANT_FP8: Op = Op(130);
 const PAGED_KVW: Op = Op(131);
 const PAGED_ATTN: Op = Op(132);
 const EXECUTE_IR: Op = Op(133);
+const CONV_PACKED_F: Op = Op(134);
+const CONV_PACKED_B: Op = Op(135);
 
 const fn k(module: WgslModule, entry: &'static str, slots: &'static [Slot]) -> Kernel {
     Kernel {
@@ -500,6 +505,14 @@ const CONV1D_FWD: Kernel = k(Hybrid, "conv1d_fwd", &[R(2), R(3), W(6)]);
 const CONV1D_DPRE: Kernel = k(Hybrid, "conv1d_dpre", &[R(2), R(3), R(4), W(6)]);
 const CONV1D_DX: Kernel = k(Hybrid, "conv1d_dx", &[R(2), R(3), W(6)]);
 const CONV1D_DW: Kernel = k(Hybrid, "conv1d_dw", &[R(2), R(3), W(6)]);
+const CONV1D_PACKED_FWD: Kernel = k(Hybrid, "conv1d_packed_fwd", &[R(2), R(3), R(9), W(6)]);
+const CONV1D_PACKED_DPRE: Kernel = k(
+    Hybrid,
+    "conv1d_packed_dpre",
+    &[R(2), R(3), R(4), R(9), W(6)],
+);
+const CONV1D_PACKED_DX: Kernel = k(Hybrid, "conv1d_packed_dx", &[R(2), R(3), R(9), W(6)]);
+const CONV1D_PACKED_DW: Kernel = k(Hybrid, "conv1d_packed_dw", &[R(2), R(3), R(9), W(6)]);
 const GATED_RMS_FWD: Kernel = k(Hybrid, "gated_rms_fwd", &[R(2), R(3), R(4), W(6)]);
 /// Seven data bindings: the most any kernel here binds.
 const GATED_RMS_BWD: Kernel = k(
@@ -2268,12 +2281,28 @@ impl WgpuBackend {
             .map(|s| self.placed(op, s))
             .transpose()?;
         self.gdn_caps(op, &d)?;
+        let packed = inputs.cu_seqlens.is_some();
+        let segments: Vec<(usize, usize, usize)> = match inputs.cu_seqlens {
+            None => vec![(0, d.seq, 0)],
+            Some(cu) => {
+                let mut out = Vec::with_capacity(cu.len() - 1);
+                let mut ck_base = 0usize;
+                for w in cu.windows(2) {
+                    let s0 = w[0] as usize;
+                    let s1 = w[1] as usize;
+                    out.push((s0, s1, ck_base));
+                    ck_base += (s1 - s0).div_ceil(GDN_CHECKPOINT_TOKENS);
+                }
+                out
+            }
+        };
         let bh = product(op, &[d.batch, d.heads])?;
         let rows = d.rows();
         let tok_elems = product(op, &[rows, 2 * d.key_dim + d.value_dim + 2])?;
-        let state = product(op, &[bh, d.key_dim, d.value_dim])?;
+        let state_per_seg = product(op, &[bh, d.key_dim, d.value_dim])?;
         self.fits(op, tok_elems)?;
         self.fits(op, product(op, &[rows, 4])?)?;
+        self.fits(op, state_per_seg)?;
         let ck_stride = d.seq.min(GDN_CHECKPOINT_TOKENS);
         let wy_mat = product(op, &[bh, 4096])?;
         let wy_gb = product(op, &[bh, 256])?;
@@ -2285,7 +2314,7 @@ impl WgpuBackend {
         }
         let (rows_grid, state_grid, lane_grid, bh_grid) = (
             self.groups(rows)?,
-            self.lanes(state)?,
+            self.lanes(state_per_seg)?,
             self.lanes(product(op, &[bh, d.value_dim])?)?,
             self.groups(bh)?,
         );
@@ -2307,97 +2336,128 @@ impl WgpuBackend {
             &[&qb, &kb, &vb, &gb, &betab, &tok, &rs],
             rows_grid,
         )?;
-        match &sv {
-            Some(s) => {
-                let sb = bind(op, &mut job, s)?;
-                job.dispatch(&GDN_INIT, &[u(op, state)?, 1], &[&sb, &finb], state_grid)?;
-            }
-            None => job.dispatch(&GDN_INIT, &[u(op, state)?, 0], &[&tok, &finb], state_grid)?,
-        }
-        match kernel {
-            GdnWgpuKernel::Sequential => {
-                for c in 0..d.checkpoints {
-                    let t0 = c * GDN_CHECKPOINT_TOKENS;
-                    let t1 = d.seq.min(t0 + GDN_CHECKPOINT_TOKENS);
+        let cur_state_buf = if packed {
+            Some(job.scratch((state_per_seg as u64) * 4)?)
+        } else {
+            None
+        };
+        let state_buf: &dyn Binding = match &cur_state_buf {
+            Some(b) => b,
+            None => &finb,
+        };
+        let (gc_bt, aq, wm, rbuf, dbuf) = if kernel == GdnWgpuKernel::Chunked {
+            (
+                Some(job.scratch((wy_gb as u64) * 4)?),
+                Some(job.scratch((wy_mat as u64) * 4)?),
+                Some(job.scratch((wy_mat as u64) * 4)?),
+                Some(job.scratch((wy_dv as u64) * 4)?),
+                Some(job.scratch((wy_dv as u64) * 4)?),
+            )
+        } else {
+            (None, None, None, None, None)
+        };
+        let (bh_u, dk_u, dv_u, h_u, t_u, nc_u, cks_u) = (
+            u(op, bh)?,
+            u(op, d.key_dim)?,
+            u(op, d.value_dim)?,
+            u(op, d.heads)?,
+            u(op, d.seq)?,
+            u(op, d.checkpoints)?,
+            u(op, ck_stride)?,
+        );
+        let sb = scale.to_bits();
+        let lanes_u = u(op, bh * d.value_dim)?;
+        let state_u = u(op, state_per_seg)?;
+        for (seg_idx, &(seg_start, seg_end, ck_base)) in segments.iter().enumerate() {
+            match &sv {
+                Some(s) => {
+                    let sb_in = bind(op, &mut job, s)?;
                     job.dispatch(
-                        &GDN_FWD_STEP,
-                        &[
-                            u(op, bh * d.value_dim)?,
-                            u(op, d.key_dim)?,
-                            u(op, d.value_dim)?,
-                            u(op, d.heads)?,
-                            u(op, d.seq)?,
-                            u(op, t0)?,
-                            u(op, t1)?,
-                            u(op, d.checkpoints)?,
-                            scale.to_bits(),
-                            0,
-                        ],
-                        &[&tok, &tok, &finb, &outb, &ckptb],
-                        lane_grid,
+                        &GDN_INIT,
+                        &[state_u, 1, 0, 0],
+                        &[&sb_in, state_buf],
+                        state_grid,
                     )?;
                 }
+                None => job.dispatch(
+                    &GDN_INIT,
+                    &[state_u, 0, 0, 0],
+                    &[&tok, state_buf],
+                    state_grid,
+                )?,
             }
-            GdnWgpuKernel::Chunked => {
-                let gc_bt = job.scratch((wy_gb as u64) * 4)?;
-                let aq = job.scratch((wy_mat as u64) * 4)?;
-                let wm = job.scratch((wy_mat as u64) * 4)?;
-                let rbuf = job.scratch((wy_dv as u64) * 4)?;
-                let dbuf = job.scratch((wy_dv as u64) * 4)?;
-                let (bh_u, dk_u, dv_u, h_u, t_u, nc_u, cks_u) = (
-                    u(op, bh)?,
-                    u(op, d.key_dim)?,
-                    u(op, d.value_dim)?,
-                    u(op, d.heads)?,
-                    u(op, d.seq)?,
-                    u(op, d.checkpoints)?,
-                    u(op, ck_stride)?,
-                );
-                let sb = scale.to_bits();
-                let lanes_u = u(op, bh * d.value_dim)?;
-                for c in 0..d.checkpoints {
-                    let t0 = c * GDN_CHECKPOINT_TOKENS;
-                    let t1 = d.seq.min(t0 + GDN_CHECKPOINT_TOKENS);
-                    let len = t1 - t0;
-                    let (t0_u, t1_u, len_u, c_u) = (u(op, t0)?, u(op, t1)?, u(op, len)?, u(op, c)?);
-                    job.dispatch(
-                        &GDN_WY_PREP,
-                        &[bh_u, dk_u, dv_u, h_u, t_u, t0_u, len_u, sb],
-                        &[&tok, &gc_bt, &aq, &wm],
-                        bh_grid,
-                    )?;
-                    job.dispatch(
-                        &GDN_WY_FWD_R,
-                        &[bh_u, dk_u, dv_u, h_u, t_u, t0_u, len_u, nc_u, c_u, cks_u],
-                        &[&tok, &gc_bt, &finb, &rbuf, &ckptb],
-                        bh_grid,
-                    )?;
-                    job.dispatch(
-                        &GDN_WY_FWD_D,
-                        &[bh_u, len_u, dv_u, cks_u],
-                        &[&wm, &rbuf, &dbuf],
-                        bh_grid,
-                    )?;
-                    job.dispatch(
-                        &GDN_WY_FWD_O,
-                        &[bh_u, dk_u, dv_u, h_u, t_u, t0_u, len_u, sb, cks_u],
-                        &[&tok, &gc_bt, &finb, &aq, &dbuf, &outb],
-                        bh_grid,
-                    )?;
-                    job.dispatch(
-                        &GDN_WY_FWD_S,
-                        &[bh_u, dk_u, dv_u, h_u, t_u, t0_u, len_u, cks_u],
-                        &[&tok, &gc_bt, &dbuf, &finb],
-                        bh_grid,
-                    )?;
-                    // Predicated sequential fallback for heads with any g > 0 in this chunk.
-                    job.dispatch(
-                        &GDN_FWD_STEP,
-                        &[lanes_u, dk_u, dv_u, h_u, t_u, t0_u, t1_u, nc_u, sb, 1],
-                        &[&tok, &gc_bt, &finb, &outb, &ckptb],
-                        lane_grid,
-                    )?;
+            let seg_chunks = (seg_end - seg_start).div_ceil(GDN_CHECKPOINT_TOKENS);
+            for local_c in 0..seg_chunks {
+                let t0 = seg_start + local_c * GDN_CHECKPOINT_TOKENS;
+                let t1 = seg_end.min(t0 + GDN_CHECKPOINT_TOKENS);
+                let len = t1 - t0;
+                let c = ck_base + local_c;
+                let (t0_u, t1_u, len_u, c_u) = (u(op, t0)?, u(op, t1)?, u(op, len)?, u(op, c)?);
+                match kernel {
+                    GdnWgpuKernel::Sequential => {
+                        job.dispatch(
+                            &GDN_FWD_STEP,
+                            &[lanes_u, dk_u, dv_u, h_u, t_u, t0_u, t1_u, nc_u, sb, 0, c_u],
+                            &[&tok, &tok, state_buf, &outb, &ckptb],
+                            lane_grid,
+                        )?;
+                    }
+                    GdnWgpuKernel::Chunked => {
+                        let (gc_bt, aq, wm, rbuf, dbuf) = (
+                            gc_bt.as_ref().unwrap(),
+                            aq.as_ref().unwrap(),
+                            wm.as_ref().unwrap(),
+                            rbuf.as_ref().unwrap(),
+                            dbuf.as_ref().unwrap(),
+                        );
+                        job.dispatch(
+                            &GDN_WY_PREP,
+                            &[bh_u, dk_u, dv_u, h_u, t_u, t0_u, len_u, sb],
+                            &[&tok, gc_bt, aq, wm],
+                            bh_grid,
+                        )?;
+                        job.dispatch(
+                            &GDN_WY_FWD_R,
+                            &[bh_u, dk_u, dv_u, h_u, t_u, t0_u, len_u, nc_u, c_u, cks_u],
+                            &[&tok, gc_bt, state_buf, rbuf, &ckptb],
+                            bh_grid,
+                        )?;
+                        job.dispatch(
+                            &GDN_WY_FWD_D,
+                            &[bh_u, len_u, dv_u, cks_u],
+                            &[wm, rbuf, dbuf],
+                            bh_grid,
+                        )?;
+                        job.dispatch(
+                            &GDN_WY_FWD_O,
+                            &[bh_u, dk_u, dv_u, h_u, t_u, t0_u, len_u, sb, cks_u],
+                            &[&tok, gc_bt, state_buf, aq, dbuf, &outb],
+                            bh_grid,
+                        )?;
+                        job.dispatch(
+                            &GDN_WY_FWD_S,
+                            &[bh_u, dk_u, dv_u, h_u, t_u, t0_u, len_u, cks_u],
+                            &[&tok, gc_bt, dbuf, state_buf],
+                            bh_grid,
+                        )?;
+                        // Predicated sequential fallback for heads with any g > 0 in this chunk.
+                        job.dispatch(
+                            &GDN_FWD_STEP,
+                            &[lanes_u, dk_u, dv_u, h_u, t_u, t0_u, t1_u, nc_u, sb, 1, c_u],
+                            &[&tok, gc_bt, state_buf, &outb, &ckptb],
+                            lane_grid,
+                        )?;
+                    }
                 }
+            }
+            if packed {
+                let dst_off = u(op, seg_idx * state_per_seg)?;
+                job.dispatch(
+                    &GDN_INIT,
+                    &[state_u, 1, 0, dst_off],
+                    &[state_buf, &finb],
+                    state_grid,
+                )?;
             }
         }
         job.commit()?;
@@ -2432,6 +2492,20 @@ impl WgpuBackend {
         let dov = self.placed(op, grad_output)?;
         let dfv = grad_final_state.map(|s| self.placed(op, s)).transpose()?;
         self.gdn_caps(op, &d)?;
+        let segments: Vec<(usize, usize, usize)> = match inputs.cu_seqlens {
+            None => vec![(0, d.seq, 0)],
+            Some(cu) => {
+                let mut out = Vec::with_capacity(cu.len() - 1);
+                let mut ck_base = 0usize;
+                for w in cu.windows(2) {
+                    let s0 = w[0] as usize;
+                    let s1 = w[1] as usize;
+                    out.push((s0, s1, ck_base));
+                    ck_base += (s1 - s0).div_ceil(GDN_CHECKPOINT_TOKENS);
+                }
+                out
+            }
+        };
         let bh = product(op, &[d.batch, d.heads])?;
         let rows = d.rows();
         let tok_elems = product(op, &[rows, 2 * d.key_dim + d.value_dim + 2])?;
@@ -2483,6 +2557,10 @@ impl WgpuBackend {
         let betab = bind(op, &mut job, &bv)?;
         let cb = bind(op, &mut job, &cv)?;
         let dob = bind(op, &mut job, &dov)?;
+        let dfb = match &dfv {
+            Some(f) => Some(bind(op, &mut job, f)?),
+            None => None,
+        };
         // The initial state is not read, but a non-finite one is refused as
         // the CPU's operand scan refuses it.
         if let Some(s) = &sv {
@@ -2507,215 +2585,217 @@ impl WgpuBackend {
             &[&qb, &kb, &vb, &gb, &betab, &tok, &rs],
             rows_grid,
         )?;
-        match &dfv {
-            Some(f) => {
-                let fb = bind(op, &mut job, f)?;
-                job.dispatch(&GDN_INIT, &[u(op, state)?, 1], &[&fb, ds], state_grid)?;
-            }
-            None => job.dispatch(&GDN_INIT, &[u(op, state)?, 0], &[&tok, ds], state_grid)?,
-        }
-        match kernel {
-            GdnWgpuKernel::Sequential => {
-                let ws = job.scratch((ws_elems as u64) * 4)?;
-                for c in (0..d.checkpoints).rev() {
-                    let t0 = c * GDN_CHECKPOINT_TOKENS;
-                    let t1 = d.seq.min(t0 + GDN_CHECKPOINT_TOKENS);
-                    let words = [
-                        u(op, bh * d.value_dim)?,
-                        u(op, d.key_dim)?,
-                        u(op, d.value_dim)?,
-                        u(op, d.heads)?,
-                        u(op, d.seq)?,
-                        u(op, t0)?,
-                        u(op, t1)?,
-                        u(op, d.checkpoints)?,
-                        u(op, c)?,
-                        u(op, ck_stride)?,
-                        0,
-                        0,
-                    ];
-                    job.dispatch(&GDN_BWD_STATES, &words, &[&tok, &cb, &tok, &ws], lane_grid)?;
-                    job.dispatch(
-                        &GDN_BWD_CHUNK,
-                        &[
-                            u(op, bh)?,
-                            u(op, d.key_dim)?,
-                            u(op, d.value_dim)?,
-                            u(op, d.heads)?,
-                            u(op, d.seq)?,
-                            u(op, t0)?,
-                            u(op, t1)?,
-                            scale.to_bits(),
-                            u(op, ck_stride)?,
-                            0,
-                            0,
-                        ],
-                        &[&tok, &dob, &ws, &tok, ds, &dtok],
-                        bh_grid,
-                    )?;
+        let ws = match kernel {
+            GdnWgpuKernel::Sequential => job.scratch((ws_elems as u64) * 4)?,
+            GdnWgpuKernel::Chunked => job.scratch((ws_chunk_elems as u64) * 4)?,
+        };
+        let wy_bufs = if kernel == GdnWgpuKernel::Chunked {
+            Some((
+                job.scratch((wy_gb as u64) * 4)?,
+                job.scratch((wy_gb as u64) * 4)?,
+                job.scratch((wy_mat as u64) * 4)?,
+                job.scratch((wy_mat as u64) * 4)?,
+                job.scratch((wy_mat as u64) * 4)?,
+                job.scratch((wy_mat as u64) * 4)?,
+                job.scratch((wy_mat as u64) * 4)?,
+                job.scratch((wy_dv as u64) * 4)?,
+                job.scratch((wy_dv as u64) * 4)?,
+                job.scratch((wy_dv as u64) * 4)?,
+                job.scratch((wy_dv as u64) * 4)?,
+                job.scratch((wy_dv as u64) * 4)?,
+                job.scratch((wy_dv as u64) * 4)?,
+            ))
+        } else {
+            None
+        };
+        let (bh_u, dk_u, dv_u, h_u, t_u, nc_u, cks_u) = (
+            u(op, bh)?,
+            u(op, d.key_dim)?,
+            u(op, d.value_dim)?,
+            u(op, d.heads)?,
+            u(op, d.seq)?,
+            u(op, d.checkpoints)?,
+            u(op, ck_stride)?,
+        );
+        let sb = scale.to_bits();
+        let state_u = u(op, state)?;
+        let lanes_u = u(op, bh * d.value_dim)?;
+        for (seg_idx, &(seg_start, seg_end, ck_base)) in segments.iter().enumerate().rev() {
+            match &dfb {
+                Some(fb) => {
+                    let src_off = u(op, seg_idx * state)?;
+                    job.dispatch(&GDN_INIT, &[state_u, 1, src_off, 0], &[fb, ds], state_grid)?;
                 }
+                None => job.dispatch(&GDN_INIT, &[state_u, 0, 0, 0], &[&tok, ds], state_grid)?,
             }
-            GdnWgpuKernel::Chunked => {
-                let ws = job.scratch((ws_chunk_elems as u64) * 4)?;
-                let gc_bt = job.scratch((wy_gb as u64) * 4)?;
-                let gterms = job.scratch((wy_gb as u64) * 4)?;
-                let aq = job.scratch((wy_mat as u64) * 4)?;
-                let wm = job.scratch((wy_mat as u64) * 4)?;
-                let dscore = job.scratch((wy_mat as u64) * 4)?;
-                let das_sym = job.scratch((wy_mat as u64) * 4)?;
-                let gbuf = job.scratch((wy_mat as u64) * 4)?;
-                let xbuf = job.scratch((wy_dv as u64) * 4)?;
-                let ybuf = job.scratch((wy_dv as u64) * 4)?;
-                let rbuf = job.scratch((wy_dv as u64) * 4)?;
-                let dbuf = job.scratch((wy_dv as u64) * 4)?;
-                let kds = job.scratch((wy_dv as u64) * 4)?;
-                let drbuf = job.scratch((wy_dv as u64) * 4)?;
-                let (bh_u, dk_u, dv_u, h_u, t_u, nc_u, cks_u) = (
-                    u(op, bh)?,
-                    u(op, d.key_dim)?,
-                    u(op, d.value_dim)?,
-                    u(op, d.heads)?,
-                    u(op, d.seq)?,
-                    u(op, d.checkpoints)?,
-                    u(op, ck_stride)?,
-                );
-                let sb = scale.to_bits();
-                for c in (0..d.checkpoints).rev() {
-                    let t0 = c * GDN_CHECKPOINT_TOKENS;
-                    let len = d.seq.min(t0 + GDN_CHECKPOINT_TOKENS) - t0;
-                    let (t0_u, len_u, c_u) = (u(op, t0)?, u(op, len)?, u(op, c)?);
-                    job.dispatch(
-                        &GDN_WY_PREP,
-                        &[bh_u, dk_u, dv_u, h_u, t_u, t0_u, len_u, sb],
-                        &[&tok, &gc_bt, &aq, &wm],
-                        bh_grid,
-                    )?;
-                    job.dispatch(
-                        &GDN_WY_BWD_XYR,
-                        &[
-                            bh_u, dk_u, dv_u, h_u, t_u, t0_u, len_u, nc_u, c_u, sb, cks_u,
-                        ],
-                        &[&tok, &gc_bt, &cb, &xbuf, &ybuf, &rbuf],
-                        bh_grid,
-                    )?;
-                    job.dispatch(
-                        &GDN_WY_FWD_D,
-                        &[bh_u, len_u, dv_u, cks_u],
-                        &[&wm, &rbuf, &dbuf],
-                        bh_grid,
-                    )?;
-                    job.dispatch(
-                        &GDN_WY_BWD_DD,
-                        &[bh_u, dk_u, dv_u, h_u, t_u, t0_u, len_u, cks_u],
-                        &[&tok, &gc_bt, &dob, &aq, ds, &rbuf, &kds],
-                        bh_grid,
-                    )?;
-                    job.dispatch(
-                        &GDN_WY_BWD_DR,
-                        &[bh_u, len_u, dv_u, cks_u],
-                        &[&wm, &rbuf, &drbuf],
-                        bh_grid,
-                    )?;
-                    job.dispatch(
-                        &GDN_WY_BWD_P_O,
-                        &[bh_u, dv_u, h_u, t_u, t0_u, len_u, cks_u],
-                        &[&dob, &dbuf, &gc_bt, &aq, &dscore, &gbuf],
-                        bh_grid,
-                    )?;
-                    job.dispatch(
-                        &GDN_WY_BWD_P_R,
-                        &[bh_u, dv_u, len_u, cks_u],
-                        &[&drbuf, &dbuf, &gc_bt, &das_sym, &gbuf],
-                        bh_grid,
-                    )?;
-                    job.dispatch(
-                        &GDN_WY_BWD_GTERMS_A,
-                        &[bh_u, dk_u, dv_u, h_u, t_u, t0_u, len_u, cks_u],
-                        &[&tok, &gc_bt, &xbuf, &drbuf, &gterms, &dtok],
-                        bh_grid,
-                    )?;
-                    job.dispatch(
-                        &GDN_WY_BWD_GTERMS_B,
-                        &[bh_u, dv_u, h_u, t_u, t0_u, len_u, cks_u],
-                        &[&dob, &ybuf, &kds, &dbuf, &gc_bt, &gterms],
-                        bh_grid,
-                    )?;
-                    job.dispatch(
-                        &GDN_WY_BWD_DQ,
-                        &[bh_u, dk_u, dv_u, h_u, t_u, t0_u, len_u, nc_u, c_u, sb],
-                        &[&tok, &gc_bt, &dscore, &dob, &cb, &dtok],
-                        bh_grid,
-                    )?;
-                    job.dispatch(
-                        &GDN_WY_BWD_DK1,
-                        &[bh_u, dk_u, dv_u, h_u, t_u, t0_u, len_u, sb],
-                        &[&tok, &dscore, &das_sym, &gc_bt, &dtok],
-                        bh_grid,
-                    )?;
-                    job.dispatch(
-                        &GDN_WY_BWD_DK2,
-                        &[bh_u, dk_u, dv_u, h_u, t_u, t0_u, len_u, nc_u, c_u, cks_u],
-                        &[&gc_bt, &dbuf, &drbuf, &cb, ds, &dtok, &gterms],
-                        bh_grid,
-                    )?;
-                    job.dispatch(
-                        &GDN_WY_BWD_GATES,
-                        &[bh_u, dk_u, dv_u, h_u, t_u, t0_u, len_u],
-                        &[&tok, &gc_bt, &gbuf, &gterms, &dtok],
-                        bh_grid,
-                    )?;
-                    job.dispatch(
-                        &GDN_WY_BWD_DS,
-                        &[bh_u, dk_u, dv_u, h_u, t_u, t0_u, len_u, sb, cks_u],
-                        &[&tok, &gc_bt, &dob, &drbuf, ds],
-                        bh_grid,
-                    )?;
-                    // Predicated sequential fallback for heads with any g > 0 in this chunk.
-                    let t1_u = u(op, t0 + len)?;
-                    let mut bh_off = 0usize;
-                    while bh_off < bh {
-                        let batch = (bh - bh_off).min(ws_heads);
-                        let b_lanes = self.lanes(product(op, &[batch, d.value_dim])?)?;
-                        let b_groups = self.groups(batch)?;
-                        let bh_off_u = u(op, bh_off)?;
-                        job.dispatch(
-                            &GDN_BWD_STATES,
-                            &[
-                                u(op, batch * d.value_dim)?,
-                                dk_u,
-                                dv_u,
-                                h_u,
-                                t_u,
-                                t0_u,
-                                t1_u,
-                                nc_u,
-                                c_u,
-                                cks_u,
-                                1,
-                                bh_off_u,
-                            ],
-                            &[&tok, &cb, &gc_bt, &ws],
-                            b_lanes,
-                        )?;
+            let seg_chunks = (seg_end - seg_start).div_ceil(GDN_CHECKPOINT_TOKENS);
+            for local_c in (0..seg_chunks).rev() {
+                let t0 = seg_start + local_c * GDN_CHECKPOINT_TOKENS;
+                let t1 = seg_end.min(t0 + GDN_CHECKPOINT_TOKENS);
+                let len = t1 - t0;
+                let c = ck_base + local_c;
+                let (t0_u, t1_u, len_u, c_u) = (u(op, t0)?, u(op, t1)?, u(op, len)?, u(op, c)?);
+                match kernel {
+                    GdnWgpuKernel::Sequential => {
+                        let words = [
+                            lanes_u, dk_u, dv_u, h_u, t_u, t0_u, t1_u, nc_u, c_u, cks_u, 0, 0,
+                        ];
+                        job.dispatch(&GDN_BWD_STATES, &words, &[&tok, &cb, &tok, &ws], lane_grid)?;
                         job.dispatch(
                             &GDN_BWD_CHUNK,
-                            &[
-                                u(op, batch)?,
-                                dk_u,
-                                dv_u,
-                                h_u,
-                                t_u,
-                                t0_u,
-                                t1_u,
-                                sb,
-                                cks_u,
-                                1,
-                                bh_off_u,
-                            ],
-                            &[&tok, &dob, &ws, &gc_bt, ds, &dtok],
-                            b_groups,
+                            &[bh_u, dk_u, dv_u, h_u, t_u, t0_u, t1_u, sb, cks_u, 0, 0],
+                            &[&tok, &dob, &ws, &tok, ds, &dtok],
+                            bh_grid,
                         )?;
-                        bh_off += batch;
+                    }
+                    GdnWgpuKernel::Chunked => {
+                        let (
+                            gc_bt,
+                            gterms,
+                            aq,
+                            wm,
+                            dscore,
+                            das_sym,
+                            gbuf,
+                            xbuf,
+                            ybuf,
+                            rbuf,
+                            dbuf,
+                            kds,
+                            drbuf,
+                        ) = wy_bufs.as_ref().unwrap();
+                        job.dispatch(
+                            &GDN_WY_PREP,
+                            &[bh_u, dk_u, dv_u, h_u, t_u, t0_u, len_u, sb],
+                            &[&tok, gc_bt, aq, wm],
+                            bh_grid,
+                        )?;
+                        job.dispatch(
+                            &GDN_WY_BWD_XYR,
+                            &[
+                                bh_u, dk_u, dv_u, h_u, t_u, t0_u, len_u, nc_u, c_u, sb, cks_u,
+                            ],
+                            &[&tok, gc_bt, &cb, xbuf, ybuf, rbuf],
+                            bh_grid,
+                        )?;
+                        job.dispatch(
+                            &GDN_WY_FWD_D,
+                            &[bh_u, len_u, dv_u, cks_u],
+                            &[wm, rbuf, dbuf],
+                            bh_grid,
+                        )?;
+                        job.dispatch(
+                            &GDN_WY_BWD_DD,
+                            &[bh_u, dk_u, dv_u, h_u, t_u, t0_u, len_u, cks_u],
+                            &[&tok, gc_bt, &dob, aq, ds, rbuf, kds],
+                            bh_grid,
+                        )?;
+                        job.dispatch(
+                            &GDN_WY_BWD_DR,
+                            &[bh_u, len_u, dv_u, cks_u],
+                            &[wm, rbuf, drbuf],
+                            bh_grid,
+                        )?;
+                        job.dispatch(
+                            &GDN_WY_BWD_P_O,
+                            &[bh_u, dv_u, h_u, t_u, t0_u, len_u, cks_u],
+                            &[&dob, dbuf, gc_bt, aq, dscore, gbuf],
+                            bh_grid,
+                        )?;
+                        job.dispatch(
+                            &GDN_WY_BWD_P_R,
+                            &[bh_u, dv_u, len_u, cks_u],
+                            &[drbuf, dbuf, gc_bt, das_sym, gbuf],
+                            bh_grid,
+                        )?;
+                        job.dispatch(
+                            &GDN_WY_BWD_GTERMS_A,
+                            &[bh_u, dk_u, dv_u, h_u, t_u, t0_u, len_u, cks_u],
+                            &[&tok, gc_bt, xbuf, drbuf, gterms, &dtok],
+                            bh_grid,
+                        )?;
+                        job.dispatch(
+                            &GDN_WY_BWD_GTERMS_B,
+                            &[bh_u, dv_u, h_u, t_u, t0_u, len_u, cks_u],
+                            &[&dob, ybuf, kds, dbuf, gc_bt, gterms],
+                            bh_grid,
+                        )?;
+                        job.dispatch(
+                            &GDN_WY_BWD_DQ,
+                            &[bh_u, dk_u, dv_u, h_u, t_u, t0_u, len_u, nc_u, c_u, sb],
+                            &[&tok, gc_bt, dscore, &dob, &cb, &dtok],
+                            bh_grid,
+                        )?;
+                        job.dispatch(
+                            &GDN_WY_BWD_DK1,
+                            &[bh_u, dk_u, dv_u, h_u, t_u, t0_u, len_u, sb],
+                            &[&tok, dscore, das_sym, gc_bt, &dtok],
+                            bh_grid,
+                        )?;
+                        job.dispatch(
+                            &GDN_WY_BWD_DK2,
+                            &[bh_u, dk_u, dv_u, h_u, t_u, t0_u, len_u, nc_u, c_u, cks_u],
+                            &[gc_bt, dbuf, drbuf, &cb, ds, &dtok, gterms],
+                            bh_grid,
+                        )?;
+                        job.dispatch(
+                            &GDN_WY_BWD_GATES,
+                            &[bh_u, dk_u, dv_u, h_u, t_u, t0_u, len_u],
+                            &[&tok, gc_bt, gbuf, gterms, &dtok],
+                            bh_grid,
+                        )?;
+                        job.dispatch(
+                            &GDN_WY_BWD_DS,
+                            &[bh_u, dk_u, dv_u, h_u, t_u, t0_u, len_u, sb, cks_u],
+                            &[&tok, gc_bt, &dob, drbuf, ds],
+                            bh_grid,
+                        )?;
+                        // Predicated sequential fallback for heads with any g > 0 in this chunk.
+                        let mut bh_off = 0usize;
+                        while bh_off < bh {
+                            let batch = (bh - bh_off).min(ws_heads);
+                            let b_lanes = self.lanes(product(op, &[batch, d.value_dim])?)?;
+                            let b_groups = self.groups(batch)?;
+                            let bh_off_u = u(op, bh_off)?;
+                            job.dispatch(
+                                &GDN_BWD_STATES,
+                                &[
+                                    u(op, batch * d.value_dim)?,
+                                    dk_u,
+                                    dv_u,
+                                    h_u,
+                                    t_u,
+                                    t0_u,
+                                    t1_u,
+                                    nc_u,
+                                    c_u,
+                                    cks_u,
+                                    1,
+                                    bh_off_u,
+                                ],
+                                &[&tok, &cb, gc_bt, &ws],
+                                b_lanes,
+                            )?;
+                            job.dispatch(
+                                &GDN_BWD_CHUNK,
+                                &[
+                                    u(op, batch)?,
+                                    dk_u,
+                                    dv_u,
+                                    h_u,
+                                    t_u,
+                                    t0_u,
+                                    t1_u,
+                                    sb,
+                                    cks_u,
+                                    1,
+                                    bh_off_u,
+                                ],
+                                &[&tok, &dob, &ws, gc_bt, ds, &dtok],
+                                b_groups,
+                            )?;
+                            bh_off += batch;
+                        }
                     }
                 }
             }
@@ -3166,6 +3246,8 @@ pub const WGPU_SUPPORTED_OPS: &[&str] = &[
     "chunked_gdn_backward",
     "causal_conv1d_silu_forward",
     "causal_conv1d_silu_backward",
+    "causal_conv1d_silu_packed_forward",
+    "causal_conv1d_silu_packed_backward",
     "gated_rms_norm_forward",
     "gated_rms_norm_backward",
     "rope_partial_forward",
@@ -4552,6 +4634,91 @@ impl BackendModule for WgpuBackend {
             u(op, d.batch)?,
         ];
         job.dispatch(&CONV1D_DW, &dw_words, &[&da, &xb, &gwb], grid_w)?;
+        job.commit()?;
+        Ok((gx, gw))
+    }
+
+    fn causal_conv1d_silu_packed_forward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        cu_seqlens: &[u32],
+    ) -> Result<Tensor, OjasError> {
+        let op = CONV_PACKED_F;
+        let d = causal_conv1d_silu_packed_forward_dims(input, weight, cu_seqlens)?;
+        let xv = self.placed(op, input)?;
+        let wv = self.placed(op, weight)?;
+        let n = product(op, &[d.time, d.channels])?;
+        let grid_n = self.lanes(n)?;
+        let (out, outb) = self.out(op, xv.shape())?;
+        let mut job = self.job(op);
+        let xb = bind(op, &mut job, &xv)?;
+        let wb = bind(op, &mut job, &wv)?;
+        let cub = job.upload_u32(cu_seqlens)?;
+        let words = [
+            u(op, n)?,
+            u(op, d.time)?,
+            u(op, d.channels)?,
+            u(op, d.width)?,
+            u(op, cu_seqlens.len() - 1)?,
+        ];
+        job.dispatch(&CONV1D_PACKED_FWD, &words, &[&xb, &wb, &cub, &outb], grid_n)?;
+        job.commit()?;
+        Ok(out)
+    }
+
+    fn causal_conv1d_silu_packed_backward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        cu_seqlens: &[u32],
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        let op = CONV_PACKED_B;
+        let d = causal_conv1d_silu_packed_backward_dims(input, weight, cu_seqlens, grad_output)?;
+        let xv = self.placed(op, input)?;
+        let wv = self.placed(op, weight)?;
+        let gv = self.placed(op, grad_output)?;
+        let n = product(op, &[d.time, d.channels])?;
+        let nw = product(op, &[d.channels, d.width])?;
+        self.fits(op, n)?;
+        let (grid_n, grid_w) = (self.lanes(n)?, self.lanes(nw)?);
+        let (gx, gxb) = self.out(op, xv.shape())?;
+        let (gw, gwb) = self.out(op, wv.shape())?;
+        let mut job = self.job(op);
+        let xb = bind(op, &mut job, &xv)?;
+        let wb = bind(op, &mut job, &wv)?;
+        let gb = bind(op, &mut job, &gv)?;
+        let cub = job.upload_u32(cu_seqlens)?;
+        let da = job.scratch((n as u64) * 4)?;
+        let num_segs = u(op, cu_seqlens.len() - 1)?;
+        let words = [
+            u(op, n)?,
+            u(op, d.time)?,
+            u(op, d.channels)?,
+            u(op, d.width)?,
+            num_segs,
+        ];
+        job.dispatch(
+            &CONV1D_PACKED_DPRE,
+            &words,
+            &[&xb, &wb, &gb, &cub, &da],
+            grid_n,
+        )?;
+        job.dispatch(&CONV1D_PACKED_DX, &words, &[&da, &wb, &cub, &gxb], grid_n)?;
+        let dw_words = [
+            u(op, nw)?,
+            u(op, d.time)?,
+            u(op, d.channels)?,
+            u(op, d.width)?,
+            num_segs,
+        ];
+        job.dispatch(
+            &CONV1D_PACKED_DW,
+            &dw_words,
+            &[&da, &xb, &cub, &gwb],
+            grid_w,
+        )?;
         job.commit()?;
         Ok((gx, gw))
     }
