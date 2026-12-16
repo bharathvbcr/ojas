@@ -975,6 +975,12 @@ impl<B: Backend> GptStepProvider<B> {
             }
         };
         drop(grads);
+        if self.provider_cfg.autocast == AutocastMode::Fp8 {
+            if let Err(err) = self.tape.backend().step_fp8_scaling() {
+                self.poison(&err);
+                return Err(err);
+            }
+        }
         self.commit(
             next,
             rows,

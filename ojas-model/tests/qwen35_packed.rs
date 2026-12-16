@@ -10,13 +10,18 @@
 mod qwen35_common;
 
 use ojas_autograd::Tape;
-use ojas_core::Tensor;
+use ojas_core::{DType, Tensor};
+use ojas_io::sha256::open_sha256_hex;
+use ojas_model::qwen35::adapters::BaseIdentity;
 use ojas_model::qwen35::{
-    bind, forward_hidden, forward_hidden_packed, forward_loss, forward_loss_packed, PackedSegments,
-    Qwen35Tables,
+    bind, forward_hidden, forward_hidden_packed, forward_loss, forward_loss_packed, DeviceHooks,
+    LoraInit, OpenConfig, PackedSegments, Qwen35Tables, TapeStepProvider,
 };
 use ojas_model::{ActivationCheckpoint, Eval, DEFAULT_CE_CHUNK};
-use qwen35_common::lora::to_vec;
+use ojas_train::step::{
+    BankMode, PackedSequenceJob, RowTargets, SequenceJob, StepError, StepProvider,
+};
+use qwen35_common::lora::{config, fixture_sites, lora_file, targets, to_vec};
 use qwen35_common::readout::host;
 use qwen35_common::*;
 
@@ -261,4 +266,308 @@ fn packed_qwen35_loss_and_grads_match_sum_of_independent_segments() {
             "param {p_idx} grad max_diff {max_diff} (peak {peak})"
         );
     }
+}
+
+fn open_provider(
+    widest: usize,
+    s: ojas_model::qwen35::Qwen35Spec,
+) -> TapeStepProvider<ojas_cpu::CpuBackend> {
+    let base_file = "model.safetensors";
+    let sha = open_sha256_hex(&dir().join(base_file)).unwrap().1;
+    let base_id = BaseIdentity {
+        file_name: base_file.to_string(),
+        sha256: sha,
+        shards: Vec::new(),
+        quantizer: None,
+    };
+    let open_cfg = OpenConfig {
+        spec: s,
+        prefix: PREFIX.to_string(),
+        base_path: dir().join(base_file),
+        base_file: None,
+        base_id,
+        linears: DType::F32,
+        table: DType::F32,
+        widest,
+        chunk: DEFAULT_CE_CHUNK,
+        activations: ActivationCheckpoint::Off,
+    };
+    let init = LoraInit {
+        config: config(),
+        targets: targets(),
+        adapters: fixture_sites(&lora_file(), true),
+    };
+    TapeStepProvider::open_lora(cpu(), DeviceHooks::default(), open_cfg, init).unwrap()
+}
+
+#[test]
+fn accumulate_packed_with_external_grad_matches_independent_accumulate() {
+    let seg0 = vec![1u32, 3, 5, 7, 9];
+    let pos0 = vec![0u32, 2, 4];
+    let tgt0 = vec![3u32, 7, 11];
+    let hid0 = vec![1u32, 4];
+
+    let seg1 = vec![2u32, 4, 6, 8, 10, 12];
+    let pos1 = vec![1u32, 3, 5];
+    let tgt1 = vec![6u32, 10, 14];
+    let hid1 = vec![0u32, 5];
+
+    let scale = 0.5f32;
+    let d = spec().hidden;
+
+    // Independent unpacked accumulate calls:
+    let mut unpacked = open_provider(8, spec());
+    let mut cb0 = |pos: &[u32], h: &[f32]| -> Result<Vec<f32>, StepError> {
+        assert_eq!(pos, hid0.as_slice());
+        assert_eq!(h.len(), hid0.len() * d);
+        Ok(h.iter()
+            .enumerate()
+            .map(|(i, x)| 0.05 * x + 0.01 * (i as f32))
+            .collect())
+    };
+    let mut cb1 = |pos: &[u32], h: &[f32]| -> Result<Vec<f32>, StepError> {
+        assert_eq!(pos, hid1.as_slice());
+        assert_eq!(h.len(), hid1.len() * d);
+        let offset = hid0.len() * d;
+        Ok(h.iter()
+            .enumerate()
+            .map(|(i, x)| 0.05 * x + 0.01 * ((i + offset) as f32))
+            .collect())
+    };
+    let loss0 = unpacked
+        .accumulate(
+            &SequenceJob {
+                tokens: &seg0,
+                rows: RowTargets {
+                    positions: &pos0,
+                    targets: &tgt0,
+                    scale,
+                },
+                hidden_at: &hid0,
+            },
+            BankMode::Overwrite,
+            Some(&mut cb0),
+        )
+        .unwrap();
+    let loss1 = unpacked
+        .accumulate(
+            &SequenceJob {
+                tokens: &seg1,
+                rows: RowTargets {
+                    positions: &pos1,
+                    targets: &tgt1,
+                    scale,
+                },
+                hidden_at: &hid1,
+            },
+            BankMode::Add,
+            Some(&mut cb1),
+        )
+        .unwrap();
+    let unpacked_grads = unpacked.read_gradients().unwrap();
+
+    // Single packed accumulate_packed call combining both segments:
+    let mut all_tokens = seg0.clone();
+    all_tokens.extend_from_slice(&seg1);
+    let cu_seqlens = vec![0u32, seg0.len() as u32, all_tokens.len() as u32];
+    let seg1_off = seg0.len() as u32;
+    let mut all_pos = pos0.clone();
+    all_pos.extend(pos1.iter().map(|&p| p + seg1_off));
+    let mut all_tgt = tgt0.clone();
+    all_tgt.extend_from_slice(&tgt1);
+    let mut all_hid = hid0.clone();
+    all_hid.extend(hid1.iter().map(|&p| p + seg1_off));
+
+    let mut packed = open_provider(8, spec());
+    let mut cb_packed = |pos: &[u32], h: &[f32]| -> Result<Vec<f32>, StepError> {
+        assert_eq!(pos, all_hid.as_slice());
+        assert_eq!(h.len(), all_hid.len() * d);
+        Ok(h.iter()
+            .enumerate()
+            .map(|(i, x)| 0.05 * x + 0.01 * (i as f32))
+            .collect())
+    };
+    let packed_loss = packed
+        .accumulate_packed(
+            &PackedSequenceJob {
+                tokens: &all_tokens,
+                cu_seqlens: &cu_seqlens,
+                rows: RowTargets {
+                    positions: &all_pos,
+                    targets: &all_tgt,
+                    scale,
+                },
+                hidden_at: &all_hid,
+            },
+            BankMode::Overwrite,
+            Some(&mut cb_packed),
+        )
+        .unwrap();
+    let packed_grads = packed.read_gradients().unwrap();
+
+    let want_loss = loss0 + loss1;
+    assert!(
+        (packed_loss - want_loss).abs() <= 1e-4,
+        "packed loss {packed_loss} vs unpacked sum {want_loss}"
+    );
+    assert_eq!(packed_grads.len(), unpacked_grads.len());
+    for (idx, (gp, gu)) in packed_grads.iter().zip(&unpacked_grads).enumerate() {
+        let mut max_diff = 0.0f32;
+        let mut peak = 1e-6f32;
+        for (&p, &u) in gp.iter().zip(gu) {
+            max_diff = max_diff.max((p - u).abs());
+            peak = peak.max(u.abs());
+        }
+        assert!(
+            max_diff <= 1e-4 * peak + 1e-6,
+            "packed param {idx} grad max_diff {max_diff} (peak {peak})"
+        );
+    }
+}
+
+#[test]
+fn accumulate_packed_enforces_config_and_callback_contracts() {
+    let mut s = spec();
+    s.reserved_token_ids.push(15);
+    s.max_positions = Some(4);
+    let mut p = open_provider(8, s);
+
+    // Reserved input token
+    let err = p
+        .accumulate_packed(
+            &PackedSequenceJob {
+                tokens: &[1, 15, 3, 4],
+                cu_seqlens: &[0, 2, 4],
+                rows: RowTargets {
+                    positions: &[0],
+                    targets: &[2],
+                    scale: 1.0,
+                },
+                hidden_at: &[],
+            },
+            BankMode::Overwrite,
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, StepError::Contract(ref msg) if msg == "token 15 is reserved (a vision special token); a text-only run refuses it"),
+        "unexpected error: {err:?}"
+    );
+
+    // Reserved row target
+    let err = p
+        .accumulate_packed(
+            &PackedSequenceJob {
+                tokens: &[1, 2, 3, 4],
+                cu_seqlens: &[0, 2, 4],
+                rows: RowTargets {
+                    positions: &[0],
+                    targets: &[15],
+                    scale: 1.0,
+                },
+                hidden_at: &[],
+            },
+            BankMode::Overwrite,
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, StepError::Contract(ref msg) if msg == "row target 15 is reserved (a vision special token); a text-only run cannot train toward it"),
+        "unexpected error: {err:?}"
+    );
+
+    // Packed segment longer than max_positions
+    let err = p
+        .accumulate_packed(
+            &PackedSequenceJob {
+                tokens: &[1, 2, 3, 4, 5, 6],
+                cu_seqlens: &[0, 1, 6],
+                rows: RowTargets {
+                    positions: &[0],
+                    targets: &[2],
+                    scale: 1.0,
+                },
+                hidden_at: &[],
+            },
+            BankMode::Overwrite,
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, StepError::Contract(ref msg) if msg == "a packed segment of 5 tokens is longer than max_position_embeddings 4"),
+        "unexpected error: {err:?}"
+    );
+
+    // Missing external callback when hidden_at is non-empty
+    let err = p
+        .accumulate_packed(
+            &PackedSequenceJob {
+                tokens: &[1, 2, 3, 4],
+                cu_seqlens: &[0, 2, 4],
+                rows: RowTargets {
+                    positions: &[],
+                    targets: &[],
+                    scale: 1.0,
+                },
+                hidden_at: &[1],
+            },
+            BankMode::Overwrite,
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, StepError::Contract(ref msg) if msg == "hidden positions were requested without a gradient callback"),
+        "unexpected error: {err:?}"
+    );
+
+    // Wrong gradient length from callback
+    let mut bad_len = |_: &[u32], _: &[f32]| -> Result<Vec<f32>, StepError> { Ok(vec![0.0; 1]) };
+    let err = p
+        .accumulate_packed(
+            &PackedSequenceJob {
+                tokens: &[1, 2, 3, 4],
+                cu_seqlens: &[0, 2, 4],
+                rows: RowTargets {
+                    positions: &[],
+                    targets: &[],
+                    scale: 1.0,
+                },
+                hidden_at: &[1],
+            },
+            BankMode::Overwrite,
+            Some(&mut bad_len),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, StepError::Contract(ref msg) if msg.starts_with("the outside loss returned 1 values for 1 positions of width ")),
+        "unexpected error: {err:?}"
+    );
+
+    // Non-finite gradient from callback
+    let d = spec().hidden;
+    let mut non_finite = |_: &[u32], _: &[f32]| -> Result<Vec<f32>, StepError> {
+        let mut g = vec![0.0; d];
+        g[0] = f32::NAN;
+        Ok(g)
+    };
+    let err = p
+        .accumulate_packed(
+            &PackedSequenceJob {
+                tokens: &[1, 2, 3, 4],
+                cu_seqlens: &[0, 2, 4],
+                rows: RowTargets {
+                    positions: &[],
+                    targets: &[],
+                    scale: 1.0,
+                },
+                hidden_at: &[1],
+            },
+            BankMode::Overwrite,
+            Some(&mut non_finite),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, StepError::Contract(ref msg) if msg == "the outside loss's gradient is NaN at element 0"),
+        "unexpected error: {err:?}"
+    );
 }

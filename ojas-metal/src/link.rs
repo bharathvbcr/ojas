@@ -1180,10 +1180,14 @@ pub(crate) enum Cmd {
         nout: usize,
         lane: Lane,
     },
-    /// `LinearBwd`'s `grad_w` alone: no input gradient is computed and no
-    /// weight is read, `x` and `gy` feed the one GEMM.
+    /// `LinearBwd`'s `grad_w` alone: no input gradient is computed. `x` and
+    /// `gy` feed the one GEMM; `w` is scanned in place (as f32, or packed
+    /// bf16 when `w_half` is set) without widening scratch, and a
+    /// `freeze_checked` clean mark skips the scan.
     LinearBwdWeight {
         x: Arg,
+        w: Arg,
+        w_half: bool,
         gy: Arg,
         rows: usize,
         kin: usize,
