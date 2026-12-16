@@ -570,6 +570,7 @@ const ADD_BWD: Kernel = k(Pointwise, "add_bwd", &[R(2), R(3), R(4), W(6), W(7)])
 const ADD_INPLACE: Kernel = k(Pointwise, "add_inplace", &[R(2), W(6)]);
 const SCALE_K: Kernel = k(Pointwise, "scale", &[R(2), W(6)]);
 const CHECK_FINITE: Kernel = k(Pointwise, "check_finite", &[R(2)]);
+const CHECK_FINITE_BF16: Kernel = k(Pointwise, "check_finite_bf16", &[R(8)]);
 const VR_FWD: Kernel = k(Pointwise, "vr_fwd", &[R(2), R(3), R(4), W(6)]);
 const VR_BWD: Kernel = k(Pointwise, "vr_bwd", &[R(2), R(4), W(6), W(7)]);
 const GATE_FWD: Kernel = k(Pointwise, "gate_fwd", &[R(2), R(3), R(4), W(6)]);
@@ -2032,6 +2033,22 @@ impl WgpuBackend {
         n: usize,
     ) -> Result<(), OjasError> {
         job.dispatch(&CHECK_FINITE, &[u(op, n)?], &[buf], self.lanes(n)?)
+    }
+
+    /// Raise `op`'s fault bit if any element of `a` (`F32` or `Bf16`) is not
+    /// finite, without allocating F32 widening scratch.
+    fn check_finite_operand(&self, op: Op, job: &mut Job<'_>, a: &In<'_>) -> Result<(), OjasError> {
+        let bound = self.operand_raw(op, job, a)?;
+        if bound.bf16 {
+            job.dispatch(
+                &CHECK_FINITE_BF16,
+                &[u(op, a.elems)?, bound.first],
+                &[&bound.view],
+                self.lanes(a.elems)?,
+            )
+        } else {
+            self.check_finite(op, job, &bound.view, a.elems)
+        }
     }
 
     /// Raise `op`'s fault bit if any of the first `a.elems` values of `buf` is
@@ -4261,6 +4278,7 @@ impl BackendModule for WgpuBackend {
         let gv = self.placed(op, grad_output)?;
         let (gx, gxb) = self.out(op, xv.shape())?;
         let mut job = self.job(op);
+        self.check_finite_operand(op, &mut job, &xv)?;
         let wb = self.operand_raw(op, &mut job, &wv)?;
         let gb = self.operand_raw(op, &mut job, &gv)?;
         self.gemm_operands(
@@ -4292,6 +4310,7 @@ impl BackendModule for WgpuBackend {
         let (gw, gwb) = self.out(op, wv.shape())?;
         let mut job = self.job(op);
         let xb = self.operand_raw(op, &mut job, &xv)?;
+        self.check_finite_operand(op, &mut job, &wv)?;
         let gb = self.operand_raw(op, &mut job, &gv)?;
         self.gemm_operands(
             op,
