@@ -600,6 +600,7 @@ fn cpu_capabilities_conform_in_fast_and_exact() {
 /// Every trait `op` method [`MetalBackend`] leaves at a refusing trait
 /// default, in trait order.
 const METAL_REFUSED_OPS: &[&str] = &[
+    "execute_ir",
     "adam_step_batch",
     "rmsprop_step_batch",
     "adagrad_step",
