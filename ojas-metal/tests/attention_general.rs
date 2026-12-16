@@ -140,10 +140,10 @@ fn check(m: &MetalBackend, c: &Case, seed: u64) {
     // The inference form is the saving form's output, bit for bit on the
     // general kernel. Unmasked attention at head dim 32, 64 or 256 with
     // `Tq <= Tk <= 2.25 Tq` on a TensorOps device is the exception:
-    // `attention_forward` runs tessl's tiled
-    // `encoder_attn` (26x faster at [1, 16, 5184, 64]), whose sums are in
-    // another order, so the two forms agree to the forward tolerance (they
-    // measured 1.5e-7 apart) and no closer.
+    // `attention_forward` runs tessl's tiled `encoder_attn` (paired PyTorch
+    // MPS SDPA benchmarks are pending), whose sums are in another order, so
+    // the two forms agree to the forward tolerance (they measured 1.5e-7
+    // apart) and no closer.
     if routes_to_encoder_attn(m, c) {
         assert!(
             plain_dispatches > saving_dispatches,

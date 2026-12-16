@@ -1018,3 +1018,122 @@ const wantDecodeAB = "| lane | row | before min_ms | after min_ms | after / befo
 // Python 3.14: sum([0.1] * 10) and sum([1e16, 1.0, -1e16]).
 const wantSumTenths = 1.0
 const wantSumCancel = 1.0
+
+func writeCheckDocsRepo(t *testing.T, extra map[string]string) string {
+	t.Helper()
+	files := map[string]string{
+		"README.md":            "# ojas\nClean doc.\n",
+		"ojas-metal/README.md": "# ojas-metal\nClean doc.\n",
+		"docs/status.md":       "# status\nClean doc.\n",
+		"site/index.html":      "<html><body>Clean page</body></html>\n",
+	}
+	for k, v := range extra {
+		files[k] = v
+	}
+	return writeRun(t, files)
+}
+
+func TestCheckDocsPassesOnCleanRepo(t *testing.T) {
+	dir := writeCheckDocsRepo(t, map[string]string{
+		"README.md": "Clean run: `bench/results/2026-11-01-clean/summary.md`.\n",
+		"bench/results/2026-11-01-clean/summary.md": "git: abcdef (dirty files: 0)\n| row | ratio | flag |\n| add | 1.20x |  |\n",
+	})
+	var out, errb bytes.Buffer
+	if code := runCheckDocs(dir, &out, &errb); code != 0 {
+		t.Fatalf("exit %d, stdout %q, stderr %q; want 0", code, out.String(), errb.String())
+	}
+}
+
+func TestCheckDocsRejectsDirtyTree(t *testing.T) {
+	dir := writeCheckDocsRepo(t, map[string]string{
+		"README.md":                              "Quoted: `bench/results/2026-10-02-r5/summary.md`.\n",
+		"bench/results/2026-10-02-r5/summary.md": "git: dab2a12 (dirty files: 227)\n| add | 1.07x |  |\n",
+	})
+	var out, errb bytes.Buffer
+	if code := runCheckDocs(dir, &out, &errb); code == 0 {
+		t.Fatalf("exit 0 on dirty-tree citation; want non-zero")
+	}
+	if !strings.Contains(errb.String(), "dirty git tree (dirty files: 227)") {
+		t.Errorf("stderr %q does not mention dirty git tree", errb.String())
+	}
+}
+
+func TestCheckDocsRejectsNoisyRows(t *testing.T) {
+	summary := "git: abcdef (dirty files: 0)\n| row | ratio | flag |\n| ok_row | 1.10x |  |\n| bad_row | 1.71x | noisy - not quoted |\n"
+
+	// Whole-summary reference fails when summary contains noisy rows.
+	dir := writeCheckDocsRepo(t, map[string]string{
+		"site/index.html":                        "<p>See bench/results/2026-10-02-r5/summary.md</p>\n",
+		"bench/results/2026-10-02-r5/summary.md": summary,
+	})
+	var out, errb bytes.Buffer
+	if code := runCheckDocs(dir, &out, &errb); code == 0 {
+		t.Fatalf("exit 0 on noisy summary citation; want non-zero")
+	}
+	if !strings.Contains(errb.String(), "noisy - not quoted") {
+		t.Errorf("stderr %q does not mention noisy - not quoted", errb.String())
+	}
+
+	// Specific noisy line reference fails.
+	dir2 := writeCheckDocsRepo(t, map[string]string{
+		"README.md":                              "Row: `bench/results/2026-10-02-r5/summary.md:4`.\n",
+		"bench/results/2026-10-02-r5/summary.md": summary,
+	})
+	out.Reset()
+	errb.Reset()
+	if code := runCheckDocs(dir2, &out, &errb); code == 0 {
+		t.Fatalf("exit 0 on noisy row line citation; want non-zero")
+	}
+	if !strings.Contains(errb.String(), "summary.md:4") || !strings.Contains(errb.String(), "noisy - not quoted") {
+		t.Errorf("stderr %q does not identify noisy line 4", errb.String())
+	}
+
+	// Specific clean line reference passes when git tree is clean.
+	dir3 := writeCheckDocsRepo(t, map[string]string{
+		"README.md":                              "Row: `bench/results/2026-10-02-r5/summary.md:3`.\n",
+		"bench/results/2026-10-02-r5/summary.md": summary,
+	})
+	out.Reset()
+	errb.Reset()
+	if code := runCheckDocs(dir3, &out, &errb); code != 0 {
+		t.Fatalf("exit %d on clean row line citation, stderr %q; want 0", code, errb.String())
+	}
+}
+
+func TestCheckDocsRejectsTmpScripts(t *testing.T) {
+	// /tmp/ script directly in a public doc.
+	dir := writeCheckDocsRepo(t, map[string]string{
+		"docs/status.md": "Run `python3 /tmp/ojas_cpu_bench.py`.\n",
+	})
+	var out, errb bytes.Buffer
+	if code := runCheckDocs(dir, &out, &errb); code == 0 {
+		t.Fatalf("exit 0 on /tmp/ script in doc; want non-zero")
+	}
+	if !strings.Contains(errb.String(), "/tmp/ojas_cpu_bench.py") {
+		t.Errorf("stderr %q does not mention /tmp/ojas_cpu_bench.py", errb.String())
+	}
+
+	// /tmp/ script inside a referenced bench/results summary.
+	dir2 := writeCheckDocsRepo(t, map[string]string{
+		"ojas-metal/README.md":                    "See `bench/results/2026-11-02-tmp/summary.md`.\n",
+		"bench/results/2026-11-02-tmp/summary.md": "Command: python3 /tmp/run_bench.py\n",
+	})
+	out.Reset()
+	errb.Reset()
+	if code := runCheckDocs(dir2, &out, &errb); code == 0 {
+		t.Fatalf("exit 0 on /tmp/ script in referenced summary; want non-zero")
+	}
+	if !strings.Contains(errb.String(), "/tmp/run_bench.py") {
+		t.Errorf("stderr %q does not mention /tmp/run_bench.py", errb.String())
+	}
+}
+
+func TestCheckDocsRejectsMissingArtifact(t *testing.T) {
+	dir := writeCheckDocsRepo(t, map[string]string{
+		"README.md": "See `bench/results/does-not-exist/summary.md`.\n",
+	})
+	var out, errb bytes.Buffer
+	if code := runCheckDocs(dir, &out, &errb); code == 0 {
+		t.Fatalf("exit 0 on missing bench/results directory; want non-zero")
+	}
+}

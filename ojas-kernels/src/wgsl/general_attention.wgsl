@@ -6,9 +6,10 @@
 // Words:
 //   0 batch (B), 1 heads (H), 2 kv_heads (Hkv), 3 q_len (Tq), 4 kv_len (Tk),
 //   5 dim (D), 6 scale bits, 7 flags (bit0 causal, bit1 has_bias,
-//   bit2 has_key_lens, bit3 has_window, bit4 has_radius, bit5 write_lse),
+//   bit2 has_key_lens, bit3 has_window, bit4 has_radius, bit5 write_lse,
+//   bit6 has_cu_seqlens),
 //   8 window_or_radius, 9 bias_b (Bb), 10 bias_h (Hb), 11 bias_q (Tqb),
-//   12 bht (B * H * Tq).
+//   12 bht (B * H * Tq), 13 num_segs (when has_cu_seqlens).
 
 @group(0) @binding(2) var<storage, read> x0: array<f32>;
 @group(0) @binding(3) var<storage, read> x1: array<f32>;
@@ -55,6 +56,32 @@ fn key_range(len_in: u32, i: u32) -> vec2<u32> {
     return vec2<u32>(0u, 0u);
 }
 
+fn cu_segment(pos: u32, num_segs: u32) -> vec2<u32> {
+    var lo = 0u;
+    var hi = num_segs;
+    while (lo + 1u < hi) {
+        let mid = (lo + hi) >> 1u;
+        if (u0[mid] <= pos) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return vec2<u32>(u0[lo], u0[lo + 1u]);
+}
+
+fn packed_key_range(i: u32, seg_start: u32) -> vec2<u32> {
+    let flags = pw(7u);
+    let has_window = (flags & 8u) != 0u;
+    let wr = pw(8u);
+    let hi = i + 1u;
+    var lo = seg_start;
+    if (has_window && hi > wr) {
+        lo = max(seg_start, hi - wr);
+    }
+    return vec2<u32>(lo, hi);
+}
+
 fn bias_at(b: u32, h: u32, i: u32, j: u32) -> f32 {
     if ((pw(7u) & 2u) == 0u) {
         return 0.0;
@@ -96,11 +123,17 @@ fn gen_attn_fwd(
     let rep = heads / kv_heads;
     let hkv = h / rep;
 
-    var len = tk;
-    if ((flags & 4u) != 0u) {
-        len = min(u0[b], tk);
+    var rng = vec2<u32>(0u, 0u);
+    if ((flags & 64u) != 0u) {
+        let seg = cu_segment(i, pw(13u));
+        rng = packed_key_range(i, seg.x);
+    } else {
+        var len = tk;
+        if ((flags & 4u) != 0u) {
+            len = min(u0[b], tk);
+        }
+        rng = key_range(len, i);
     }
-    let rng = key_range(len, i);
     let lo = rng.x;
     let hi = rng.y;
 
@@ -192,10 +225,16 @@ fn gen_attn_bwd_delta(
     let delta = tree_sum(d, prod);
     if (d == 0u) {
         var len = tk;
-        if ((flags & 4u) != 0u) {
-            len = min(u0[b], tk);
+        var rng = vec2<u32>(0u, 0u);
+        if ((flags & 64u) != 0u) {
+            let seg = cu_segment(i, pw(13u));
+            rng = packed_key_range(i, seg.x);
+        } else {
+            if ((flags & 4u) != 0u) {
+                len = min(u0[b], tk);
+            }
+            rng = key_range(len, i);
         }
-        let rng = key_range(len, i);
         if (rng.x >= rng.y) {
             y0[row] = 0.0;
             y0[bht + row] = 0.0;
@@ -514,5 +553,211 @@ fn gen_attn_bwd_dbias(
     if (d == 0u) {
         report(acc);
         y0[idx] = acc;
+    }
+}
+
+// Packed backward dQ (cu_seqlens in u0, no bias):
+// x0 = Q, x1 = K, x2 = V, x3 = dO, x5 = stats, u0 = cu_seqlens. y0 = dQ.
+// Grid: fold_grid(B * H * Tq).
+@compute @workgroup_size(256, 1, 1)
+fn gen_attn_bwd_dq_packed(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let row = flat_group(wg, nwg);
+    let bht = pw(12u);
+    if (row >= bht) { return; }
+    let heads = pw(1u);
+    let kv_heads = pw(2u);
+    let tq = pw(3u);
+    let tk = pw(4u);
+    let dim = pw(5u);
+    let scale = pf(6u);
+
+    let bh = row / tq;
+    let i = row - bh * tq;
+    let b = bh / heads;
+    let h = bh - b * heads;
+    let rep = heads / kv_heads;
+    let hkv = h / rep;
+
+    let seg = cu_segment(i, pw(13u));
+    let rng = packed_key_range(i, seg.x);
+    let lo = rng.x;
+    let hi = rng.y;
+
+    let d = lid.x;
+    let live_d = d < dim;
+    let q_base = row * dim;
+    var qv = 0.0;
+    var dov = 0.0;
+    if (live_d) {
+        qv = x0[q_base + d];
+        dov = x3[q_base + d];
+    }
+    let lse = x5[row];
+    let delta = x5[bht + row];
+    let kv_plane = (b * kv_heads + hkv) * tk * dim;
+
+    var dq = 0.0;
+    for (var j = lo; j < hi; j = j + 1u) {
+        let kv_off = kv_plane + j * dim;
+        var kv = 0.0;
+        var vv = 0.0;
+        if (live_d) {
+            kv = x1[kv_off + d];
+            vv = x2[kv_off + d];
+        }
+        let dot_s = tree_sum(d, qv * kv);
+        let dot_dp = tree_sum(d, dov * vv);
+        let s = dot_s * scale;
+        if (d == 0u && nonfinite(s)) {
+            raise();
+        }
+        let p = exp(s - lse);
+        let ds = scale * p * (dot_dp - delta);
+        dq = dq + ds * kv;
+    }
+    if (live_d) {
+        report(dq);
+        y0[q_base + d] = dq;
+    }
+}
+
+// Packed backward dV (cu_seqlens in u0, no bias):
+// x0 = Q, x1 = K, x3 = dO, x5 = stats, u0 = cu_seqlens. y0 = dV.
+// Grid: fold_grid(B * Hkv * Tk).
+@compute @workgroup_size(256, 1, 1)
+fn gen_attn_bwd_dv_packed(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let krow = flat_group(wg, nwg);
+    let batch = pw(0u);
+    let heads = pw(1u);
+    let kv_heads = pw(2u);
+    let tq = pw(3u);
+    let tk = pw(4u);
+    let dim = pw(5u);
+    let scale = pf(6u);
+    let flags = pw(7u);
+    if (krow >= batch * kv_heads * tk) { return; }
+
+    let bhkv = krow / tk;
+    let j = krow - bhkv * tk;
+    let b = bhkv / kv_heads;
+    let hkv = bhkv - b * kv_heads;
+    let rep = heads / kv_heads;
+    let seg = cu_segment(j, pw(13u));
+    var i_hi = seg.y;
+    if ((flags & 8u) != 0u) {
+        i_hi = min(i_hi, j + pw(8u));
+    }
+
+    let d = lid.x;
+    let live_d = d < dim;
+    let k_base = krow * dim;
+    var kv = 0.0;
+    if (live_d) {
+        kv = x1[k_base + d];
+    }
+    var dv = 0.0;
+    for (var r = 0u; r < rep; r = r + 1u) {
+        let h = hkv * rep + r;
+        let q_plane_row = (b * heads + h) * tq;
+        for (var i = j; i < i_hi; i = i + 1u) {
+            let qrow = q_plane_row + i;
+            let q_off = qrow * dim;
+            var qv = 0.0;
+            var dov = 0.0;
+            if (live_d) {
+                qv = x0[q_off + d];
+                dov = x3[q_off + d];
+            }
+            let dot_s = tree_sum(d, qv * kv);
+            let s = dot_s * scale;
+            if (d == 0u && nonfinite(s)) {
+                raise();
+            }
+            let p = exp(s - x5[qrow]);
+            dv = dv + p * dov;
+        }
+    }
+    if (live_d) {
+        report(dv);
+        y0[k_base + d] = dv;
+    }
+}
+
+// Packed backward dK (cu_seqlens in u0, no bias):
+// x0 = Q, x1 = K, x2 = V, x3 = dO, x5 = stats, u0 = cu_seqlens. y0 = dK.
+// Grid: fold_grid(B * Hkv * Tk).
+@compute @workgroup_size(256, 1, 1)
+fn gen_attn_bwd_dk_packed(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let krow = flat_group(wg, nwg);
+    let batch = pw(0u);
+    let heads = pw(1u);
+    let kv_heads = pw(2u);
+    let tq = pw(3u);
+    let tk = pw(4u);
+    let dim = pw(5u);
+    let scale = pf(6u);
+    let flags = pw(7u);
+    let bht = pw(12u);
+    if (krow >= batch * kv_heads * tk) { return; }
+
+    let bhkv = krow / tk;
+    let j = krow - bhkv * tk;
+    let b = bhkv / kv_heads;
+    let hkv = bhkv - b * kv_heads;
+    let rep = heads / kv_heads;
+    let seg = cu_segment(j, pw(13u));
+    var i_hi = seg.y;
+    if ((flags & 8u) != 0u) {
+        i_hi = min(i_hi, j + pw(8u));
+    }
+
+    let d = lid.x;
+    let live_d = d < dim;
+    let k_base = krow * dim;
+    var kv = 0.0;
+    var vv = 0.0;
+    if (live_d) {
+        kv = x1[k_base + d];
+        vv = x2[k_base + d];
+    }
+    var dk = 0.0;
+    for (var r = 0u; r < rep; r = r + 1u) {
+        let h = hkv * rep + r;
+        let q_plane_row = (b * heads + h) * tq;
+        for (var i = j; i < i_hi; i = i + 1u) {
+            let qrow = q_plane_row + i;
+            let q_off = qrow * dim;
+            var qv = 0.0;
+            var dov = 0.0;
+            if (live_d) {
+                qv = x0[q_off + d];
+                dov = x3[q_off + d];
+            }
+            let dot_s = tree_sum(d, qv * kv);
+            let dot_dp = tree_sum(d, dov * vv);
+            let s = dot_s * scale;
+            if (d == 0u && nonfinite(s)) {
+                raise();
+            }
+            let p = exp(s - x5[qrow]);
+            let ds = scale * p * (dot_dp - x5[bht + qrow]);
+            dk = dk + ds * qv;
+        }
+    }
+    if (live_d) {
+        report(dk);
+        y0[k_base + d] = dk;
     }
 }

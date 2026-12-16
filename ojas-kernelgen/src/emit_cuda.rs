@@ -2,10 +2,10 @@
 //!
 //! Conventions matching `ojas-cuda/ojas-cuda/src/ops_kernels.rs` and `small_common.rs`:
 //! - Strictly `#include`-free for NVRTC compilation.
-//! - Uses `QD_GRID_STRIDE(i, n)` from `device_prelude!()` and `qd_check_out(val, fault, code)`
-//!   from `small_prelude!()`.
-//! - Never emits forbidden lint tokens (`atomic`, `atomicAdd`, `#include`, `\0`, `__expf`) in
-//!   code or comments.
+//! - Uses `QD_GRID_STRIDE(i, n)` from `device_prelude!()`, `qd_exp` / `qd_log` from
+//!   `act_prelude!()`, and `qd_check_out(val, fault, code)` from `small_prelude!()`.
+//! - Never emits forbidden lint tokens (`atomic`, `atomicAdd`, `#include`, `\0`, `__expf`,
+//!   `__logf`, `__sinf`, `__cosf`, `__fdividef`, `rsqrtf`, `expf(`, `logf(`) in code or comments.
 //! - Every output element has one writer; reductions use deterministic fixed-chunk or
 //!   ascending `double` (`f64`) accumulation.
 
@@ -590,8 +590,8 @@ fn fmt_expr_cuda(expr: &Expr) -> String {
                 UnaryOp::Neg => format!("(-({x}))"),
                 UnaryOp::Abs => format!("fabsf({x})"),
                 UnaryOp::Sqrt => format!("sqrtf({x})"),
-                UnaryOp::Exp => format!("expf({x})"),
-                UnaryOp::Log => format!("logf({x})"),
+                UnaryOp::Exp => format!("qd_exp({x})"),
+                UnaryOp::Log => format!("qd_log({x})"),
                 UnaryOp::Tanh => format!("tanhf({x})"),
                 UnaryOp::Erf => format!("erff({x})"),
                 UnaryOp::Not => format!("(!({x}))"),

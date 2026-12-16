@@ -21,7 +21,9 @@
 mod common;
 
 use common::{bits, cpu, deferred, down, host, metal, ok, rand, same_bits, same_tensor, up};
-use ojas_core::{BackendCore, BackendFloat, BackendModule, Budget, Numerics, OjasError, Tensor};
+use ojas_core::{
+    f32_to_bf16, BackendCore, BackendFloat, BackendModule, Budget, Numerics, OjasError, Tensor,
+};
 use ojas_metal::MetalBackend;
 
 const ATOL: f32 = 1e-4;
@@ -233,6 +235,42 @@ fn each_op_reports_a_non_finite_operand_at_the_next_sync() {
             &m,
             "linear_backward_weight g",
             m.linear_backward_weight(&x_ok, &w_wt, &g_bad),
+            "linear_backward_weight",
+        );
+        let c = cpu();
+        let x_ok_h = host(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3]);
+        let g_ok_h = host(&[1.0, 2.0, 3.0, 4.0], &[2, 2]);
+        let w_bad_h = host(&[1.0, 0.5, bad, 2.0, 1.5, 0.75], &[2, 3]);
+        assert!(matches!(
+            c.linear_backward_weight(&x_ok_h, &w_bad_h, &g_ok_h),
+            Err(OjasError::NonFinite {
+                op: "linear_backward_weight"
+            })
+        ));
+        let w_bad = up(&m, &w_bad_h);
+        deferred(
+            &m,
+            "linear_backward_weight w f32",
+            m.linear_backward_weight(&x_ok, &w_bad, &w_g),
+            "linear_backward_weight",
+        );
+        let w_bad_bf16_bits: Vec<u16> = [1.0, 0.5, bad, 2.0, 1.5, 0.75]
+            .into_iter()
+            .map(f32_to_bf16)
+            .collect();
+        let w_bad_bf16_h =
+            Tensor::from_bf16_bits(&w_bad_bf16_bits, &[2, 3], &Budget::new(1 << 20)).unwrap();
+        assert!(matches!(
+            c.linear_backward_weight(&x_ok_h, &w_bad_bf16_h, &g_ok_h),
+            Err(OjasError::NonFinite {
+                op: "linear_backward_weight"
+            })
+        ));
+        let w_bad_bf16 = up(&m, &w_bad_bf16_h);
+        deferred(
+            &m,
+            "linear_backward_weight w bf16",
+            m.linear_backward_weight(&x_ok, &w_bad_bf16, &w_g),
             "linear_backward_weight",
         );
     }
