@@ -339,6 +339,8 @@ go run scripts/sitegen/main.go -check
 echo "==> bench charts (site/assets/plots/bench and docs/bench-plots.md must match bench/results)"
 go test -count=1 scripts/benchreport/main.go scripts/benchreport/main_test.go
 go run scripts/benchreport/main.go plots -check
+echo "==> bench doc provenance (public docs must not quote dirty, noisy, or /tmp/ benchmarks)"
+go run scripts/benchreport/main.go check-docs
 cargo build -p ojas-gusset-engine
 (
   cd "$ROOT/go"
