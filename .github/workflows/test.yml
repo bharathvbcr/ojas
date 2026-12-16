@@ -325,8 +325,8 @@ jobs:
 
   deny:
     name: cargo-deny (licenses, advisories, bans, sources)
-    # deny.toml is the policy. The path dependencies (gusset, tessl) are
-    # checked out beside ojas so cargo metadata can resolve the graph.
+    # deny.toml is the policy. gusset is checked out beside ojas so cargo-deny
+    # can resolve the workspace graph prior to gusset 0.0.3 publication.
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -341,9 +341,14 @@ jobs:
           path: code/devtools/gusset
           persist-credentials: false
       - name: Configure local gusset patch (pre-publish)
-        working-directory: ${{ env.OJAS }}
+        # cargo-deny-action runs inside a Docker container where $GITHUB_WORKSPACE
+        # is mounted at /github/workspace and invokes `cargo fetch` from the
+        # workspace root. Writing a relative path in the workspace-root
+        # .cargo/config.toml ensures both `cargo fetch` and `cargo metadata`
+        # resolve the local gusset checkout inside the container.
         run: |
-          printf '\n[patch.crates-io]\ngusset = { path = "%s/code/devtools/gusset/crates/gusset" }\n' "$GITHUB_WORKSPACE" >> .cargo/config.toml
+          mkdir -p .cargo
+          printf '[patch.crates-io]\ngusset = { path = "code/devtools/gusset/crates/gusset" }\n' > .cargo/config.toml
       - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
         with:
           manifest-path: code/research/ojas/Cargo.toml
