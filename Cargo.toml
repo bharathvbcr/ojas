@@ -6,6 +6,7 @@ members = [
     "ojas-cpu",
     "ojas-autograd",
     "ojas-nn",
+    "ojas-dist",
     "ojas-oracle",
     "ojas-data",
     "ojas-io",

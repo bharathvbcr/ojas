@@ -9,7 +9,7 @@
     "implementations": {
       "cpu": {
         "crate": "ojas-cpu",
-        "implemented": 170,
+        "implemented": 180,
         "refusing_defaults": [],
         "trait_defaults": [
           "argmax_rows",
@@ -33,10 +33,11 @@
       },
       "wgpu": {
         "crate": "ojas-wgpu",
-        "implemented": 144,
+        "implemented": 145,
         "refusing_defaults": [
           "abs_backward",
           "abs_forward",
+          "adagrad_step",
           "bce_loss_backward",
           "bce_loss_forward",
           "bce_with_logits_backward",
@@ -45,10 +46,13 @@
           "broadcast_div_forward",
           "broadcast_sub_backward",
           "broadcast_sub_forward",
+          "cast_fp8_e4m3",
+          "cast_fp8_e5m2",
           "causal_conv1d_silu_packed_backward",
           "causal_conv1d_silu_packed_forward",
           "clamp_backward",
           "clamp_forward",
+          "grad_scaler_unscale_check",
           "kl_div_backward",
           "kl_div_forward",
           "log_softmax_backward",
@@ -63,11 +67,16 @@
           "reduce_max_backward",
           "reduce_min",
           "reduce_min_backward",
-          "rms_qkv_norm_forward"
+          "rms_qkv_norm_forward",
+          "to_fp8_e4m3",
+          "to_fp8_e5m2"
         ],
         "trait_defaults": [
           "abs_backward",
           "abs_forward",
+          "adagrad_step",
+          "adagrad_step_batch",
+          "adam_step_batch",
           "adamw_step_scaled",
           "autocast_mode",
           "autocast_region",
@@ -80,11 +89,14 @@
           "broadcast_sub_backward",
           "broadcast_sub_forward",
           "cast_f16",
+          "cast_fp8_e4m3",
+          "cast_fp8_e5m2",
           "causal_conv1d_silu_packed_backward",
           "causal_conv1d_silu_packed_forward",
           "causal_sdpa_backward_recompute",
           "clamp_backward",
           "clamp_forward",
+          "grad_scaler_unscale_check",
           "kl_div_backward",
           "kl_div_forward",
           "lend_host",
@@ -106,8 +118,11 @@
           "reduce_min",
           "reduce_min_backward",
           "rms_qkv_norm_forward",
+          "rmsprop_step_batch",
           "scan_f32_grads",
           "to_f16",
+          "to_fp8_e4m3",
+          "to_fp8_e5m2",
           "upload_from"
         ]
       }
@@ -115,6 +130,7 @@
     "refusing_trait_defaults": [
       "abs_backward",
       "abs_forward",
+      "adagrad_step",
       "adam_step",
       "attention_backward",
       "attention_forward",
@@ -136,6 +152,8 @@
       "broadcast_sub_backward",
       "broadcast_sub_forward",
       "cached_attention_forward",
+      "cast_fp8_e4m3",
+      "cast_fp8_e5m2",
       "causal_conv1d_silu_backward",
       "causal_conv1d_silu_forward",
       "causal_conv1d_silu_packed_backward",
@@ -158,6 +176,7 @@
       "div_forward",
       "dropout_backward",
       "dropout_forward",
+      "execute_ir",
       "exp_backward",
       "exp_forward",
       "fill",
@@ -169,6 +188,7 @@
       "gelu_erf_forward",
       "gelu_tanh_backward",
       "gelu_tanh_forward",
+      "grad_scaler_unscale_check",
       "group_norm_backward",
       "group_norm_forward",
       "huber_loss_backward",
@@ -237,9 +257,11 @@
       "sub_backward",
       "sub_forward",
       "tanh_backward",
-      "tanh_forward"
+      "tanh_forward",
+      "to_fp8_e4m3",
+      "to_fp8_e5m2"
     ],
-    "total_methods": 187
+    "total_methods": 197
   },
   "extensions": [
     {

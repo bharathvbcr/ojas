@@ -255,6 +255,9 @@ fn reported_optimizer_scratch_bounds_the_measured_peak() {
                         AdamWConfig::nanolab(1e-3, 0.0),
                     )
                     .unwrap(),
+                OptimizerKind::Adam | OptimizerKind::RMSprop | OptimizerKind::Adagrad => {
+                    unreachable!("wgpu optimizer scratch test only iterates MuonNs5 and AdamW")
+                }
             }
             g.sync().unwrap();
             let took = g.budget().peak_bytes() - live;
