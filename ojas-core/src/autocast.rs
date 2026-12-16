@@ -1198,7 +1198,7 @@ impl<B: Backend> Autocast<B> {
     }
 
     /// Returns `Some(p)` only when `tensors` is non-empty and every tensor
-    /// carries the same low-precision compute tag `p`.
+    /// carries the same half-precision compute tag `p`.
     #[inline]
     fn common_half_tag(tensors: &[&Tensor]) -> Option<HalfPrecision> {
         let (&first, rest) = tensors.split_first()?;
@@ -1216,7 +1216,7 @@ impl<B: Backend> Autocast<B> {
     /// dtype contract and op name.
     fn ensure_f32<'a>(&self, tensor: &'a Tensor) -> Result<Operand<'a>, OjasError> {
         if let Some(p) = Self::half_tag(tensor) {
-            if p.is_two_byte_half() && tensor.dtype() == p.dtype() {
+            if tensor.dtype() == p.dtype() {
                 let widened = self.inner.to_f32(tensor)?;
                 widened.set_compute_tag(p.compute_tag());
                 return Ok(Operand::Rounded(widened));
@@ -1284,11 +1284,12 @@ impl<B: Backend> Autocast<B> {
     /// (`DType::Bf16` or `DType::F16`): inside a region, rounds to the region's
     /// precision; outside one, as it is.
     fn prep_bf16<'a>(&self, tensor: &'a Tensor) -> Result<Operand<'a>, OjasError> {
-        match self.active_mode()? {
-            AutocastMode::Off => Ok(Operand::Same(tensor)),
-            AutocastMode::Bf16 => self.prep_rounded(HalfPrecision::Bf16, tensor),
-            AutocastMode::F16 => self.prep_rounded(HalfPrecision::F16, tensor),
-            AutocastMode::Fp8 => self.prep(tensor),
+        match HalfPrecision::from_mode(self.active_mode()?) {
+            None => Ok(Operand::Same(tensor)),
+            // FP8 has no 2-byte storage path: the operand is prepared as
+            // `prep` prepares an F32-only operand.
+            Some(HalfPrecision::Fp8E4M3) => self.prep(tensor),
+            Some(p) => self.prep_rounded(p, tensor),
         }
     }
 
@@ -1296,6 +1297,7 @@ impl<B: Backend> Autocast<B> {
         match p {
             HalfPrecision::Bf16 => self.inner.native_bf16_compute(),
             HalfPrecision::F16 => self.inner.native_f16_compute(),
+            // FP8 compute is emulated: `F32` storage rounded by `cast_fp8_e4m3`.
             HalfPrecision::Fp8E4M3 => false,
         }
     }
@@ -1334,7 +1336,7 @@ impl<B: Backend> Autocast<B> {
         let rounded = match p {
             HalfPrecision::Bf16 => self.inner.to_bf16(tensor)?,
             HalfPrecision::F16 => self.inner.to_f16(tensor)?,
-            HalfPrecision::Fp8E4M3 => return self.round_emulated(p, tensor),
+            HalfPrecision::Fp8E4M3 => self.inner.to_fp8_e4m3(tensor)?,
         };
         rounded.set_compute_tag(p.compute_tag());
         Ok(rounded)
@@ -1361,6 +1363,8 @@ impl<B: Backend> Autocast<B> {
     fn emit_bf16(&self, tensor: Tensor) -> Result<Tensor, OjasError> {
         match HalfPrecision::from_mode(self.active_mode()?) {
             None => Ok(tensor),
+            // As `prep_bf16`: FP8 outputs are emitted as `emit` emits them.
+            Some(HalfPrecision::Fp8E4M3) => self.emit(tensor),
             Some(p) => self.emit_rounded(p, tensor),
         }
     }
@@ -1428,6 +1432,9 @@ impl<B: Backend> Autocast<B> {
     }
 }
 
+/// The reduced precision an autocast region rounds to and a compute tag
+/// records: the two 2-byte halves, and FP8 E4M3, which is held as `F32`
+/// storage rounded by `cast_fp8_e4m3` (tagged `COMPUTE_FP8_E4M3`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum HalfPrecision {
     Bf16,
@@ -1464,11 +1471,6 @@ impl HalfPrecision {
             DType::Fp8E4M3 => Some(Self::Fp8E4M3),
             _ => None,
         }
-    }
-
-    #[inline]
-    fn is_two_byte_half(self) -> bool {
-        matches!(self, Self::Bf16 | Self::F16)
     }
 
     #[inline]
@@ -2139,7 +2141,7 @@ impl<B: Backend> BackendFloat for Autocast<B> {
             return Ok(());
         }
         if let Some(p) = Self::half_tag(acc) {
-            if p.is_two_byte_half() && acc.dtype() == p.dtype() {
+            if acc.dtype() == p.dtype() {
                 let widened = self.inner.to_f32(acc)?;
                 widened.set_compute_tag(p.compute_tag());
                 *acc = widened;
@@ -2162,7 +2164,7 @@ impl<B: Backend> BackendFloat for Autocast<B> {
     ) -> Result<(), OjasError> {
         if !self.region()? {
             if let Some(p) = Self::half_tag(acc) {
-                if p.is_two_byte_half() && acc.dtype() == p.dtype() {
+                if acc.dtype() == p.dtype() {
                     let widened = self.inner.to_f32(acc)?;
                     widened.set_compute_tag(p.compute_tag());
                     *acc = widened;
