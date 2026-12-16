@@ -18,6 +18,7 @@
 
 mod backend;
 mod context;
+mod ir_lower;
 mod memory;
 
 pub use backend::{
@@ -29,6 +30,7 @@ pub use context::{
     BIND_CACHE_CAP, DROP_WAIT, FLUSH_AT, MAX_ELEMENTS, MAX_PARKED_DROPS, PARAM_SLOTS,
     POOL_CAP_BYTES, READ_STAGING_BYTES, SCRATCH_FLUSH_AT, STAGING_CACHE_BYTES,
 };
+pub use ir_lower::WGPU_IR_CAPS;
 pub use memory::WgpuMemory;
 
 use ojas_device::{require_kind, Device, DeviceError, DeviceInfo};

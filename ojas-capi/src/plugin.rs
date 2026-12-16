@@ -1380,10 +1380,7 @@ impl BackendCore for PluginBackend {
     }
 
     fn capabilities(&self) -> BackendCapabilities {
-        BackendCapabilities {
-            supported_ops: &[],
-            exact_ops: &[],
-        }
+        BackendCapabilities::empty()
     }
 
     fn bf16_operands(&self) -> bool {
