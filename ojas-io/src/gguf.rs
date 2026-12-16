@@ -6,18 +6,24 @@
 //! charged to [`ojas_core::Budget`].
 
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{BufReader, Read};
 use std::path::Path;
 
 use ojas_core::{bf16_to_f32, fp8_e4m3_to_f32, Budget, DType, Tensor};
 
 use crate::error::IoError;
 use crate::half::f16_to_f32;
-use crate::open::open_regular_file;
+use crate::open::open_nofollow;
+use crate::posread::{read_exact_at, ReadAt};
 
 /// GGUF 4-byte magic (`"GGUF"`).
 pub const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 /// Default tensor data alignment in bytes.
 pub const DEFAULT_GGUF_ALIGNMENT: usize = 32;
+/// Hard cap on total GGUF header (magic, counts, metadata, and tensor table)
+/// bytes parsed from a file or buffer.
+pub const MAX_GGUF_HEADER_BYTES: u64 = 64 * 1024 * 1024;
 /// Hard cap on tensor entries in a single GGUF file.
 pub const MAX_GGUF_TENSORS: u64 = 65_536;
 /// Hard cap on metadata key-value entries in a single GGUF file.
@@ -30,6 +36,8 @@ pub const MAX_GGUF_ARRAY_LEN: u64 = 1_048_576;
 pub const MAX_GGUF_DIMS: u32 = 8;
 /// Hard cap on metadata array nesting depth.
 const MAX_GGUF_DEPTH: usize = 4;
+/// Stack/reader buffer size for streaming header and tensor reads.
+const GGUF_STREAM_BUF_BYTES: usize = 8 * 1024;
 
 /// Supported GGUF tensor element types (`ggml_type`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -192,6 +200,39 @@ pub struct GgufTensorInfo {
     pub byte_len: usize,
 }
 
+enum GgufSource {
+    Memory(Vec<u8>),
+    File(File),
+}
+
+impl GgufSource {
+    fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), IoError> {
+        match self {
+            Self::Memory(bytes) => {
+                let start = usize::try_from(offset)
+                    .map_err(|_| IoError::new("gguf: tensor offset overflows usize"))?;
+                let end = start
+                    .checked_add(dst.len())
+                    .ok_or_else(|| IoError::new("gguf: tensor read range overflows usize"))?;
+                if end > bytes.len() {
+                    return Err(IoError::new(format!(
+                        "gguf: tensor range {start}..{end} exceeds buffer length {}",
+                        bytes.len()
+                    )));
+                }
+                dst.copy_from_slice(&bytes[start..end]);
+                Ok(())
+            }
+            Self::File(file) => read_exact_at(file, dst, offset).map_err(|e| {
+                IoError::io(
+                    format!("gguf: reading tensor bytes at offset {offset}: {e}"),
+                    e,
+                )
+            }),
+        }
+    }
+}
+
 /// A parsed, bounds-checked GGUF v2/v3 file.
 pub struct GgufFile {
     version: u32,
@@ -199,73 +240,101 @@ pub struct GgufFile {
     metadata: BTreeMap<String, GgufValue>,
     tensors: Vec<GgufTensorInfo>,
     index: BTreeMap<String, usize>,
-    data_start: usize,
-    raw: Vec<u8>,
+    data_start: u64,
+    source: GgufSource,
 }
 
-struct Cursor<'a> {
-    bytes: &'a [u8],
-    pos: usize,
+struct GgufReader<R: Read> {
+    inner: R,
+    pos: u64,
+    file_len: u64,
+    max_header_bytes: u64,
 }
 
-impl<'a> Cursor<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
+impl<R: Read> GgufReader<R> {
+    fn new(inner: R, file_len: u64, max_header_bytes: u64) -> Self {
+        Self {
+            inner,
+            pos: 0,
+            file_len,
+            max_header_bytes,
+        }
     }
 
-    fn take(&mut self, n: usize) -> Result<&'a [u8], IoError> {
+    fn check_advance(&self, n: u64) -> Result<u64, IoError> {
         let end = self
             .pos
             .checked_add(n)
             .ok_or_else(|| IoError::new("gguf: cursor offset overflow"))?;
-        if end > self.bytes.len() {
-            return Err(IoError::new(format!(
-                "gguf: unexpected EOF at byte {} (needed {n} bytes, len {})",
-                self.pos,
-                self.bytes.len()
+        if end > self.max_header_bytes {
+            return Err(IoError::refusal(format!(
+                "gguf: header size {end} exceeds cap {}",
+                self.max_header_bytes
             )));
         }
-        let slice = &self.bytes[self.pos..end];
+        if end > self.file_len {
+            return Err(IoError::new(format!(
+                "gguf: unexpected EOF at byte {} (needed {n} bytes, len {})",
+                self.pos, self.file_len
+            )));
+        }
+        Ok(end)
+    }
+
+    fn read_exact_bytes(&mut self, buf: &mut [u8]) -> Result<(), IoError> {
+        let n = u64::try_from(buf.len())
+            .map_err(|_| IoError::new("gguf: read length overflows u64"))?;
+        let end = self.check_advance(n)?;
+        self.inner.read_exact(buf).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                IoError::new(format!(
+                    "gguf: unexpected EOF at byte {} (needed {n} bytes, len {})",
+                    self.pos, self.file_len
+                ))
+            } else {
+                IoError::io(format!("gguf: reading header at byte {}: {e}", self.pos), e)
+            }
+        })?;
         self.pos = end;
-        Ok(slice)
+        Ok(())
+    }
+
+    fn read_array<const N: usize>(&mut self) -> Result<[u8; N], IoError> {
+        let mut buf = [0u8; N];
+        self.read_exact_bytes(&mut buf)?;
+        Ok(buf)
     }
 
     fn u8(&mut self) -> Result<u8, IoError> {
-        Ok(self.take(1)?[0])
+        Ok(self.read_array::<1>()?[0])
     }
 
     fn i8(&mut self) -> Result<i8, IoError> {
-        Ok(self.take(1)?[0] as i8)
+        Ok(self.read_array::<1>()?[0] as i8)
     }
 
     fn u16(&mut self) -> Result<u16, IoError> {
-        let b: [u8; 2] = self.take(2)?.try_into().unwrap();
-        Ok(u16::from_le_bytes(b))
+        Ok(u16::from_le_bytes(self.read_array::<2>()?))
     }
 
     fn i16(&mut self) -> Result<i16, IoError> {
-        let b: [u8; 2] = self.take(2)?.try_into().unwrap();
-        Ok(i16::from_le_bytes(b))
+        Ok(i16::from_le_bytes(self.read_array::<2>()?))
     }
 
     fn u32(&mut self) -> Result<u32, IoError> {
-        let b: [u8; 4] = self.take(4)?.try_into().unwrap();
-        Ok(u32::from_le_bytes(b))
+        Ok(u32::from_le_bytes(self.read_array::<4>()?))
     }
 
     fn i32(&mut self) -> Result<i32, IoError> {
-        let b: [u8; 4] = self.take(4)?.try_into().unwrap();
-        Ok(i32::from_le_bytes(b))
+        Ok(i32::from_le_bytes(self.read_array::<4>()?))
     }
 
     fn u64(&mut self) -> Result<u64, IoError> {
-        let b: [u8; 8] = self.take(8)?.try_into().unwrap();
-        Ok(u64::from_le_bytes(b))
+        Ok(u64::from_le_bytes(self.read_array::<8>()?))
     }
 
     fn i64(&mut self) -> Result<i64, IoError> {
-        let b: [u8; 8] = self.take(8)?.try_into().unwrap();
-        Ok(i64::from_le_bytes(b))
+        Ok(i64::from_le_bytes(self.read_array::<8>()?))
     }
 
     fn f32(&mut self) -> Result<f32, IoError> {
@@ -283,12 +352,16 @@ impl<'a> Cursor<'a> {
                 "gguf: string length {len} exceeds cap {MAX_GGUF_STRING_BYTES}"
             )));
         }
+        // Check both header cap and file length before allocating.
+        let _ = self.check_advance(len)?;
         let n = usize::try_from(len)
             .map_err(|_| IoError::new("gguf: string length overflows usize"))?;
-        let raw = self.take(n)?;
-        std::str::from_utf8(raw)
-            .map(str::to_owned)
-            .map_err(|e| IoError::new(format!("gguf: invalid UTF-8 string: {e}")))
+        let mut raw = Vec::new();
+        raw.try_reserve_exact(n)
+            .map_err(|_| IoError::new(format!("gguf: string allocation of {n} bytes refused")))?;
+        raw.resize(n, 0);
+        self.read_exact_bytes(&mut raw)?;
+        String::from_utf8(raw).map_err(|e| IoError::new(format!("gguf: invalid UTF-8 string: {e}")))
     }
 
     fn value(&mut self, ty: u32, depth: usize) -> Result<GgufValue, IoError> {
@@ -319,6 +392,23 @@ impl<'a> Cursor<'a> {
                         "gguf: array length {len} exceeds cap {MAX_GGUF_ARRAY_LEN}"
                     )));
                 }
+                // Reject impossible array lengths before allocating.
+                let min_elem_bytes: u64 = match elem_ty {
+                    0 | 1 | 7 => 1,
+                    2 | 3 => 2,
+                    4..=6 => 4,
+                    8 | 10 | 11 | 12 => 8,
+                    9 => 12,
+                    other => {
+                        return Err(IoError::new(format!(
+                            "gguf: unsupported metadata value type {other}"
+                        )));
+                    }
+                };
+                let min_total = len
+                    .checked_mul(min_elem_bytes)
+                    .ok_or_else(|| IoError::new("gguf: array byte length overflows u64"))?;
+                let _ = self.check_advance(min_total)?;
                 let n = usize::try_from(len)
                     .map_err(|_| IoError::new("gguf: array length overflows usize"))?;
                 let mut out = Vec::with_capacity(n.min(1024));
@@ -348,161 +438,288 @@ fn align_up(offset: usize, alignment: usize) -> Result<usize, IoError> {
     }
 }
 
+fn align_up_u64(offset: u64, alignment: u64) -> Result<u64, IoError> {
+    let rem = offset % alignment;
+    if rem == 0 {
+        Ok(offset)
+    } else {
+        offset
+            .checked_add(alignment - rem)
+            .ok_or_else(|| IoError::new("gguf: aligned offset overflows u64"))
+    }
+}
+
+struct ParsedGgufHeader {
+    version: u32,
+    alignment: usize,
+    metadata: BTreeMap<String, GgufValue>,
+    tensors: Vec<GgufTensorInfo>,
+    index: BTreeMap<String, usize>,
+    data_start: u64,
+}
+
+fn parse_gguf_header<R: Read>(
+    reader: R,
+    file_len: u64,
+    max_header_bytes: u64,
+) -> Result<ParsedGgufHeader, IoError> {
+    let mut cur = GgufReader::new(reader, file_len, max_header_bytes);
+    let magic = cur.read_array::<4>()?;
+    if &magic != GGUF_MAGIC {
+        return Err(IoError::new(format!(
+            "gguf: invalid magic {:?} (expected {:?})",
+            magic, GGUF_MAGIC
+        )));
+    }
+    let version = cur.u32()?;
+    if !matches!(version, 2 | 3) {
+        return Err(IoError::new(format!(
+            "gguf: unsupported version {version} (expected 2 or 3)"
+        )));
+    }
+    let tensor_count = cur.u64()?;
+    if tensor_count > MAX_GGUF_TENSORS {
+        return Err(IoError::refusal(format!(
+            "gguf: tensor_count {tensor_count} exceeds cap {MAX_GGUF_TENSORS}"
+        )));
+    }
+    let kv_count = cur.u64()?;
+    if kv_count > MAX_GGUF_METADATA {
+        return Err(IoError::refusal(format!(
+            "gguf: metadata_kv_count {kv_count} exceeds cap {MAX_GGUF_METADATA}"
+        )));
+    }
+
+    let mut metadata = BTreeMap::new();
+    for _ in 0..kv_count {
+        let key = cur.string()?;
+        let ty = cur.u32()?;
+        let val = cur.value(ty, 0)?;
+        if metadata.insert(key.clone(), val).is_some() {
+            return Err(IoError::new(format!(
+                "gguf: duplicate metadata key `{key}`"
+            )));
+        }
+    }
+
+    let alignment = match metadata.get("general.alignment") {
+        Some(v) => {
+            let a = v
+                .as_u32()
+                .ok_or_else(|| IoError::new("gguf: general.alignment is not a u32"))?
+                as usize;
+            if a == 0 || !a.is_power_of_two() || a > 65_536 {
+                return Err(IoError::new(format!(
+                    "gguf: invalid general.alignment {a} (must be power of two in 1..=65536)"
+                )));
+            }
+            a
+        }
+        None => DEFAULT_GGUF_ALIGNMENT,
+    };
+
+    let mut tensors = Vec::with_capacity((tensor_count as usize).min(1024));
+    let mut index = BTreeMap::new();
+    for i in 0..(tensor_count as usize) {
+        let name = cur.string()?;
+        if name.is_empty() {
+            return Err(IoError::new("gguf: empty tensor name"));
+        }
+        let n_dims = cur.u32()?;
+        if n_dims == 0 || n_dims > MAX_GGUF_DIMS {
+            return Err(IoError::new(format!(
+                "gguf: tensor `{name}` rank {n_dims} outside 1..={MAX_GGUF_DIMS}"
+            )));
+        }
+        let mut ne = Vec::with_capacity(n_dims as usize);
+        let mut num_elements = 1usize;
+        for _ in 0..n_dims {
+            let d_u64 = cur.u64()?;
+            let d = usize::try_from(d_u64).map_err(|_| {
+                IoError::new(format!("gguf: tensor `{name}` dim {d_u64} overflows usize"))
+            })?;
+            if d == 0 {
+                return Err(IoError::new(format!(
+                    "gguf: tensor `{name}` has zero-length dimension"
+                )));
+            }
+            num_elements = num_elements.checked_mul(d).ok_or_else(|| {
+                IoError::new(format!("gguf: tensor `{name}` element count overflows"))
+            })?;
+            ne.push(d);
+        }
+        // GGUF stores dimensions inner-first (`ne[0]` is fastest-varying); reverse to row-major.
+        ne.reverse();
+        let dtype = GgufDtype::from_u32(cur.u32()?)?;
+        let offset = cur.u64()?;
+        if !offset.is_multiple_of(alignment as u64) {
+            return Err(IoError::new(format!(
+                "gguf: tensor `{name}` offset {offset} is not aligned to {alignment}"
+            )));
+        }
+        let byte_len = dtype.byte_len(num_elements)?;
+        if index.insert(name.clone(), i).is_some() {
+            return Err(IoError::new(format!(
+                "gguf: duplicate tensor name `{name}`"
+            )));
+        }
+        tensors.push(GgufTensorInfo {
+            name,
+            shape: ne,
+            dtype,
+            offset,
+            byte_len,
+        });
+    }
+
+    let data_start = align_up_u64(cur.pos, alignment as u64)?;
+    if data_start > file_len {
+        return Err(IoError::new(format!(
+            "gguf: padded data_start {data_start} exceeds file length {file_len}"
+        )));
+    }
+    let data_len = file_len - data_start;
+    for info in &tensors {
+        let byte_len_u64 = u64::try_from(info.byte_len).map_err(|_| {
+            IoError::new(format!("gguf: tensor `{}` length overflows u64", info.name))
+        })?;
+        let end = info.offset.checked_add(byte_len_u64).ok_or_else(|| {
+            IoError::new(format!("gguf: tensor `{}` end offset overflows", info.name))
+        })?;
+        if end > data_len {
+            return Err(IoError::new(format!(
+                "gguf: tensor `{}` range {}..{end} exceeds data section length {data_len}",
+                info.name, info.offset
+            )));
+        }
+    }
+
+    Ok(ParsedGgufHeader {
+        version,
+        alignment,
+        metadata,
+        tensors,
+        index,
+        data_start,
+    })
+}
+
+fn decode_gguf_f32_chunk(dtype: GgufDtype, raw: &[u8], dst: &mut [f32], out_idx: &mut usize) {
+    match dtype {
+        GgufDtype::F32 => {
+            for &chunk in raw.as_chunks::<4>().0 {
+                dst[*out_idx] = f32::from_le_bytes(chunk);
+                *out_idx += 1;
+            }
+        }
+        GgufDtype::F16 => {
+            for &chunk in raw.as_chunks::<2>().0 {
+                dst[*out_idx] = f16_to_f32(u16::from_le_bytes(chunk));
+                *out_idx += 1;
+            }
+        }
+        GgufDtype::Bf16 => {
+            for &chunk in raw.as_chunks::<2>().0 {
+                dst[*out_idx] = bf16_to_f32(u16::from_le_bytes(chunk));
+                *out_idx += 1;
+            }
+        }
+        GgufDtype::F8E4m3 => {
+            for &b in raw {
+                dst[*out_idx] = fp8_e4m3_to_f32(b);
+                *out_idx += 1;
+            }
+        }
+        GgufDtype::Q4_0 => {
+            // Each 18-byte block: f16 scale d, followed by 16 bytes of 4-bit nibbles.
+            // GGML Q4_0 layout: first 16 elements are low nibbles - 8, next 16 are high nibbles - 8.
+            for blk in raw.as_chunks::<18>().0 {
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let qs = &blk[2..18];
+                for &byte in qs {
+                    let lo = (byte & 0x0F) as i32 - 8;
+                    dst[*out_idx] = (lo as f32) * d;
+                    *out_idx += 1;
+                }
+                for &byte in qs {
+                    let hi = ((byte >> 4) & 0x0F) as i32 - 8;
+                    dst[*out_idx] = (hi as f32) * d;
+                    *out_idx += 1;
+                }
+            }
+        }
+        GgufDtype::Q8_0 => {
+            // Each 34-byte block: f16 scale d, followed by 32 signed i8 values.
+            for blk in raw.as_chunks::<34>().0 {
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                for &q in &blk[2..34] {
+                    dst[*out_idx] = (q as i8 as f32) * d;
+                    *out_idx += 1;
+                }
+            }
+        }
+    }
+}
+
 impl GgufFile {
     /// Parse a GGUF v2/v3 byte buffer, validating header, metadata, and every
     /// tensor's byte range before returning.
     pub fn parse(bytes: Vec<u8>) -> Result<Self, IoError> {
-        let mut cur = Cursor::new(&bytes);
-        let magic = cur.take(4)?;
-        if magic != GGUF_MAGIC {
-            return Err(IoError::new(format!(
-                "gguf: invalid magic {:?} (expected {:?})",
-                magic, GGUF_MAGIC
-            )));
-        }
-        let version = cur.u32()?;
-        if !matches!(version, 2 | 3) {
-            return Err(IoError::new(format!(
-                "gguf: unsupported version {version} (expected 2 or 3)"
-            )));
-        }
-        let tensor_count = cur.u64()?;
-        if tensor_count > MAX_GGUF_TENSORS {
-            return Err(IoError::refusal(format!(
-                "gguf: tensor_count {tensor_count} exceeds cap {MAX_GGUF_TENSORS}"
-            )));
-        }
-        let kv_count = cur.u64()?;
-        if kv_count > MAX_GGUF_METADATA {
-            return Err(IoError::refusal(format!(
-                "gguf: metadata_kv_count {kv_count} exceeds cap {MAX_GGUF_METADATA}"
-            )));
-        }
+        Self::parse_with_header_cap(bytes, MAX_GGUF_HEADER_BYTES)
+    }
 
-        let mut metadata = BTreeMap::new();
-        for _ in 0..kv_count {
-            let key = cur.string()?;
-            let ty = cur.u32()?;
-            let val = cur.value(ty, 0)?;
-            if metadata.insert(key.clone(), val).is_some() {
-                return Err(IoError::new(format!(
-                    "gguf: duplicate metadata key `{key}`"
-                )));
-            }
-        }
-
-        let alignment = match metadata.get("general.alignment") {
-            Some(v) => {
-                let a = v
-                    .as_u32()
-                    .ok_or_else(|| IoError::new("gguf: general.alignment is not a u32"))?
-                    as usize;
-                if a == 0 || !a.is_power_of_two() || a > 65_536 {
-                    return Err(IoError::new(format!(
-                        "gguf: invalid general.alignment {a} (must be power of two in 1..=65536)"
-                    )));
-                }
-                a
-            }
-            None => DEFAULT_GGUF_ALIGNMENT,
-        };
-
-        let mut tensors = Vec::with_capacity((tensor_count as usize).min(1024));
-        let mut index = BTreeMap::new();
-        for i in 0..(tensor_count as usize) {
-            let name = cur.string()?;
-            if name.is_empty() {
-                return Err(IoError::new("gguf: empty tensor name"));
-            }
-            let n_dims = cur.u32()?;
-            if n_dims == 0 || n_dims > MAX_GGUF_DIMS {
-                return Err(IoError::new(format!(
-                    "gguf: tensor `{name}` rank {n_dims} outside 1..={MAX_GGUF_DIMS}"
-                )));
-            }
-            let mut ne = Vec::with_capacity(n_dims as usize);
-            let mut num_elements = 1usize;
-            for _ in 0..n_dims {
-                let d_u64 = cur.u64()?;
-                let d = usize::try_from(d_u64).map_err(|_| {
-                    IoError::new(format!("gguf: tensor `{name}` dim {d_u64} overflows usize"))
-                })?;
-                if d == 0 {
-                    return Err(IoError::new(format!(
-                        "gguf: tensor `{name}` has zero-length dimension"
-                    )));
-                }
-                num_elements = num_elements.checked_mul(d).ok_or_else(|| {
-                    IoError::new(format!("gguf: tensor `{name}` element count overflows"))
-                })?;
-                ne.push(d);
-            }
-            // GGUF stores dimensions inner-first (`ne[0]` is fastest-varying); reverse to row-major.
-            ne.reverse();
-            let dtype = GgufDtype::from_u32(cur.u32()?)?;
-            let offset = cur.u64()?;
-            if !offset.is_multiple_of(alignment as u64) {
-                return Err(IoError::new(format!(
-                    "gguf: tensor `{name}` offset {offset} is not aligned to {alignment}"
-                )));
-            }
-            let byte_len = dtype.byte_len(num_elements)?;
-            if index.insert(name.clone(), i).is_some() {
-                return Err(IoError::new(format!(
-                    "gguf: duplicate tensor name `{name}`"
-                )));
-            }
-            tensors.push(GgufTensorInfo {
-                name,
-                shape: ne,
-                dtype,
-                offset,
-                byte_len,
-            });
-        }
-
-        let data_start = align_up(cur.pos, alignment)?;
-        if data_start > bytes.len() {
-            return Err(IoError::new(format!(
-                "gguf: padded data_start {data_start} exceeds file length {}",
-                bytes.len()
-            )));
-        }
-        let data_len = bytes.len() - data_start;
-        for info in &tensors {
-            let start = usize::try_from(info.offset).map_err(|_| {
-                IoError::new(format!("gguf: tensor `{}` offset overflows", info.name))
-            })?;
-            let end = start.checked_add(info.byte_len).ok_or_else(|| {
-                IoError::new(format!("gguf: tensor `{}` end offset overflows", info.name))
-            })?;
-            if end > data_len {
-                return Err(IoError::new(format!(
-                    "gguf: tensor `{}` range {start}..{end} exceeds data section length {data_len}",
-                    info.name
-                )));
-            }
-        }
-
+    fn parse_with_header_cap(bytes: Vec<u8>, max_header_bytes: u64) -> Result<Self, IoError> {
+        let file_len =
+            u64::try_from(bytes.len()).map_err(|_| IoError::new("gguf: length overflows u64"))?;
+        let header = parse_gguf_header(std::io::Cursor::new(&bytes), file_len, max_header_bytes)?;
         Ok(Self {
-            version,
-            alignment,
-            metadata,
-            tensors,
-            index,
-            data_start,
-            raw: bytes,
+            version: header.version,
+            alignment: header.alignment,
+            metadata: header.metadata,
+            tensors: header.tensors,
+            index: header.index,
+            data_start: header.data_start,
+            source: GgufSource::Memory(bytes),
         })
     }
 
-    /// Open a regular GGUF file (refusing symlinks) and parse it.
+    /// Open a regular GGUF file (refusing final-component symlinks via
+    /// [`crate::open_nofollow`]) and parse only its bounded header and tensor
+    /// table, keeping the file handle open for on-demand streaming tensor reads.
     pub fn open(path: &Path) -> Result<Self, IoError> {
-        use std::io::Read;
-        let (mut file, _len) = open_regular_file(path)?;
-        let mut buf = Vec::new();
-        file.read_to_end(&mut buf)
-            .map_err(|e| IoError::io(format!("reading GGUF {}: {e}", path.display()), e))?;
-        Self::parse(buf)
+        Self::open_with_header_cap(path, MAX_GGUF_HEADER_BYTES)
+    }
+
+    fn open_with_header_cap(path: &Path, max_header_bytes: u64) -> Result<Self, IoError> {
+        let file = open_nofollow(path)?;
+        let meta = file
+            .metadata()
+            .map_err(|e| IoError::io(format!("stat GGUF {}: {e}", path.display()), e))?;
+        if !meta.is_file() {
+            return Err(IoError::new(format!(
+                "{}: not a regular file",
+                path.display()
+            )));
+        }
+        let file_len = meta.len();
+        let cap = usize::try_from(file_len)
+            .unwrap_or(GGUF_STREAM_BUF_BYTES)
+            .clamp(1, GGUF_STREAM_BUF_BYTES);
+        let at = ReadAt {
+            file: &file,
+            pos: 0,
+        };
+        let reader = BufReader::with_capacity(cap, at.take(file_len));
+        let header = parse_gguf_header(reader, file_len, max_header_bytes)?;
+        Ok(Self {
+            version: header.version,
+            alignment: header.alignment,
+            metadata: header.metadata,
+            tensors: header.tensors,
+            index: header.index,
+            data_start: header.data_start,
+            source: GgufSource::File(file),
+        })
     }
 
     /// GGUF format version (2 or 3).
@@ -530,92 +747,127 @@ impl GgufFile {
         self.index.get(name).map(|&i| &self.tensors[i])
     }
 
-    fn tensor_bytes(&self, info: &GgufTensorInfo) -> &[u8] {
-        let start = self.data_start + info.offset as usize;
-        &self.raw[start..start + info.byte_len]
+    fn tensor_abs_offset(&self, info: &GgufTensorInfo) -> Result<u64, IoError> {
+        self.data_start.checked_add(info.offset).ok_or_else(|| {
+            IoError::new(format!(
+                "gguf: tensor `{}` file offset overflows",
+                info.name
+            ))
+        })
     }
 
     /// Decode tensor `name` into a `Budget`-charged `DType::F32` [`Tensor`].
     /// Supports `F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, and `F8E4m3`.
+    ///
+    /// Reserves the exact output byte count from `budget` before allocating any
+    /// decode buffer, then streams tensor blocks directly into the `Budget`-backed
+    /// tensor storage.
     pub fn read_tensor_f32(&self, name: &str, budget: &Budget) -> Result<Tensor, IoError> {
         let info = self
             .tensor_info(name)
             .ok_or_else(|| IoError::new(format!("gguf: missing tensor `{name}`")))?;
-        let raw = self.tensor_bytes(info);
-        let n: usize = info.shape.iter().product();
-        let mut out = Vec::with_capacity(n);
-        match info.dtype {
-            GgufDtype::F32 => {
-                for &chunk in raw.as_chunks::<4>().0 {
-                    out.push(f32::from_le_bytes(chunk));
-                }
+        let abs_offset = self.tensor_abs_offset(info)?;
+        let mut tensor = Tensor::zeros(&info.shape, DType::F32, budget)
+            .map_err(|e| IoError::core(format!("gguf: allocating tensor `{name}`"), e))?;
+        let dst = tensor
+            .f32_slice_mut()
+            .map_err(|e| IoError::core(format!("gguf: accessing tensor `{name}`"), e))?;
+        let mut out_idx = 0usize;
+        match &self.source {
+            GgufSource::Memory(bytes) => {
+                let start = usize::try_from(abs_offset)
+                    .map_err(|_| IoError::new("gguf: tensor offset overflows usize"))?;
+                let end = start
+                    .checked_add(info.byte_len)
+                    .ok_or_else(|| IoError::new("gguf: tensor range overflows usize"))?;
+                decode_gguf_f32_chunk(info.dtype, &bytes[start..end], dst, &mut out_idx);
             }
-            GgufDtype::F16 => {
-                for &chunk in raw.as_chunks::<2>().0 {
-                    out.push(f16_to_f32(u16::from_le_bytes(chunk)));
-                }
-            }
-            GgufDtype::Bf16 => {
-                for &chunk in raw.as_chunks::<2>().0 {
-                    out.push(bf16_to_f32(u16::from_le_bytes(chunk)));
-                }
-            }
-            GgufDtype::F8E4m3 => {
-                for &b in raw {
-                    out.push(fp8_e4m3_to_f32(b));
-                }
-            }
-            GgufDtype::Q4_0 => {
-                // Each 18-byte block: f16 scale d, followed by 16 bytes of 4-bit nibbles.
-                // GGML Q4_0 layout: first 16 elements are low nibbles - 8, next 16 are high nibbles - 8.
-                for blk in raw.as_chunks::<18>().0 {
-                    let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-                    let qs = &blk[2..18];
-                    for &byte in qs {
-                        let lo = (byte & 0x0F) as i32 - 8;
-                        out.push((lo as f32) * d);
-                    }
-                    for &byte in qs {
-                        let hi = ((byte >> 4) & 0x0F) as i32 - 8;
-                        out.push((hi as f32) * d);
-                    }
-                }
-            }
-            GgufDtype::Q8_0 => {
-                // Each 34-byte block: f16 scale d, followed by 32 signed i8 values.
-                for blk in raw.as_chunks::<34>().0 {
-                    let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-                    for &q in &blk[2..34] {
-                        out.push((q as i8 as f32) * d);
-                    }
+            GgufSource::File(_) => {
+                let block_bytes = info.dtype.block_bytes();
+                let chunk_bytes = (GGUF_STREAM_BUF_BYTES / block_bytes).max(1) * block_bytes;
+                let mut stack_buf = [0u8; GGUF_STREAM_BUF_BYTES];
+                let mut remaining = info.byte_len;
+                let mut file_off = abs_offset;
+                while remaining > 0 {
+                    let take = remaining.min(chunk_bytes);
+                    let slice = &mut stack_buf[..take];
+                    self.source.read_exact_at(file_off, slice)?;
+                    decode_gguf_f32_chunk(info.dtype, slice, dst, &mut out_idx);
+                    file_off = file_off
+                        .checked_add(take as u64)
+                        .ok_or_else(|| IoError::new("gguf: tensor read offset overflows"))?;
+                    remaining -= take;
                 }
             }
         }
-        Tensor::from_f32(&out, &info.shape, budget)
-            .map_err(|e| IoError::core(format!("gguf: allocating tensor `{name}`"), e))
+        debug_assert_eq!(out_idx, dst.len());
+        Ok(tensor)
     }
 
     /// Load tensor `name` in its native `DType` (`F32`, `Bf16`, or `Fp8E4m3`),
     /// charged to `budget`.
+    ///
+    /// Reserves the exact output byte count from `budget` before allocating any
+    /// decode buffer.
     pub fn read_tensor_native(&self, name: &str, budget: &Budget) -> Result<Tensor, IoError> {
         let info = self
             .tensor_info(name)
             .ok_or_else(|| IoError::new(format!("gguf: missing tensor `{name}`")))?;
-        let raw = self.tensor_bytes(info);
         match info.dtype {
             GgufDtype::F32 => self.read_tensor_f32(name, budget),
             GgufDtype::Bf16 => {
-                let bits: Vec<u16> = raw
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|&c| u16::from_le_bytes(c))
-                    .collect();
-                Tensor::from_bf16_bits(&bits, &info.shape, budget)
-                    .map_err(|e| IoError::core(format!("gguf: allocating bf16 `{name}`"), e))
+                let abs_offset = self.tensor_abs_offset(info)?;
+                let mut tensor = Tensor::zeros(&info.shape, DType::Bf16, budget)
+                    .map_err(|e| IoError::core(format!("gguf: allocating bf16 `{name}`"), e))?;
+                let dst = tensor
+                    .bf16_slice_mut()
+                    .map_err(|e| IoError::core(format!("gguf: accessing bf16 `{name}`"), e))?;
+                let mut out_idx = 0usize;
+                match &self.source {
+                    GgufSource::Memory(bytes) => {
+                        let start = usize::try_from(abs_offset)
+                            .map_err(|_| IoError::new("gguf: tensor offset overflows usize"))?;
+                        let end = start
+                            .checked_add(info.byte_len)
+                            .ok_or_else(|| IoError::new("gguf: tensor range overflows usize"))?;
+                        for &chunk in bytes[start..end].as_chunks::<2>().0 {
+                            dst[out_idx] = u16::from_le_bytes(chunk);
+                            out_idx += 1;
+                        }
+                    }
+                    GgufSource::File(_) => {
+                        let chunk_bytes = (GGUF_STREAM_BUF_BYTES / 2) * 2;
+                        let mut stack_buf = [0u8; GGUF_STREAM_BUF_BYTES];
+                        let mut remaining = info.byte_len;
+                        let mut file_off = abs_offset;
+                        while remaining > 0 {
+                            let take = remaining.min(chunk_bytes);
+                            let slice = &mut stack_buf[..take];
+                            self.source.read_exact_at(file_off, slice)?;
+                            for &chunk in slice.as_chunks::<2>().0 {
+                                dst[out_idx] = u16::from_le_bytes(chunk);
+                                out_idx += 1;
+                            }
+                            file_off = file_off
+                                .checked_add(take as u64)
+                                .ok_or_else(|| IoError::new("gguf: tensor read offset overflows"))?;
+                            remaining -= take;
+                        }
+                    }
+                }
+                debug_assert_eq!(out_idx, dst.len());
+                Ok(tensor)
             }
-            GgufDtype::F8E4m3 => Tensor::from_fp8_bits(raw, &info.shape, budget)
-                .map_err(|e| IoError::core(format!("gguf: allocating fp8 `{name}`"), e)),
+            GgufDtype::F8E4m3 => {
+                let abs_offset = self.tensor_abs_offset(info)?;
+                let mut tensor = Tensor::zeros(&info.shape, DType::Fp8E4M3, budget)
+                    .map_err(|e| IoError::core(format!("gguf: allocating fp8 `{name}`"), e))?;
+                let dst = tensor
+                    .fp8_slice_mut()
+                    .map_err(|e| IoError::core(format!("gguf: accessing fp8 `{name}`"), e))?;
+                self.source.read_exact_at(abs_offset, dst)?;
+                Ok(tensor)
+            }
             other => Err(IoError::new(format!(
                 "gguf: tensor `{name}` dtype {other:?} has no native ojas DType; use read_tensor_f32"
             ))),
@@ -748,4 +1000,43 @@ pub fn encode_gguf(
         out.extend_from_slice(t.data);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::tmp_dir;
+
+    #[test]
+    fn gguf_header_cap_refuses_oversized_header_in_parse_and_open() {
+        let raw = [0u8; 16];
+        let bytes = encode_gguf(
+            3,
+            &[("general.architecture", GgufValue::String("llama".into()))],
+            &[GgufTensorOut {
+                name: "w",
+                shape: &[4],
+                dtype: GgufDtype::F32,
+                data: &raw,
+            }],
+        )
+        .unwrap();
+
+        let err = GgufFile::parse_with_header_cap(bytes.clone(), 48)
+            .err()
+            .expect("must refuse oversized header");
+        assert!(err.is_refusal(), "expected refusal, got: {err}");
+        assert!(err.detail().contains("exceeds cap"), "{err}");
+
+        let dir = tmp_dir("gguf-hcap");
+        let path = dir.0.join("m.gguf");
+        std::fs::write(&path, &bytes).unwrap();
+        let err = GgufFile::open_with_header_cap(&path, 48)
+            .err()
+            .expect("must refuse oversized header");
+        assert!(err.is_refusal(), "expected refusal, got: {err}");
+        assert!(err.detail().contains("exceeds cap"), "{err}");
+
+        assert!(GgufFile::open_with_header_cap(&path, 1024).is_ok());
+    }
 }

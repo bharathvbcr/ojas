@@ -211,6 +211,11 @@ pub fn stack_tensors(tensors: &[Tensor], budget: &Budget) -> Result<Tensor, Data
             }
             Ok(Tensor::from_fp8_e5m2_bits(&out, &batch_shape, budget)?)
         }
+        other => Err(ojas_core::OjasError::Unsupported {
+            op: "stack_tensors",
+            detail: format!("dtype {other:?} is not supported by stack_tensors"),
+        }
+        .into()),
     }
 }
 

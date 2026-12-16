@@ -8,7 +8,7 @@
 
 use tessl::dispatch::set_u32;
 
-use super::{bind, bind_st, u32_of, Worker, ST_IN, ST_OUT};
+use super::{bind, bind_st, u32_of, Half, Worker, ST_IN, ST_OUT, V};
 use crate::link::{metal_err, Arg, Lane, Reply, Res};
 
 /// Threads of one `ojas_reduce_axis` threadgroup (`VISION_REDUCE_THREADS` in
@@ -132,12 +132,17 @@ impl Worker {
 
     /// `linear_backward_weight`: `gw = gyᵀ @ x` alone, the second product of
     /// `linear_bwd` on the same lane and through the same `gemm_tn`, so its
-    /// bits are that op's `gw`. The operands are checked as the full path
-    /// checks them (`x` and `gy`; there is no weight), and the one GEMM is
-    /// the only product: no input gradient is allocated or computed.
+    /// bits are that op's `gw`. `w` is not read by the product, but it is
+    /// checked in place (`check_operand` for f32, `check_half_operand` for
+    /// packed bf16) so a poisoned weight fails closed without widening scratch
+    /// and a `freeze_checked` clean mark skips the scan. No input gradient is
+    /// allocated or computed.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn linear_bwd_weight(
         &mut self,
         x: Arg,
+        w: Arg,
+        w_half: bool,
         gy: Arg,
         rows: usize,
         kin: usize,
@@ -145,11 +150,24 @@ impl Worker {
         lane: Lane,
     ) -> Res<Reply> {
         const OP: &str = "linear_backward_weight";
+        enum Weight {
+            F32(V),
+            Half(Half),
+        }
         let xv = self.view(x)?;
+        let wv = if w_half {
+            Weight::Half(self.half_view(w)?)
+        } else {
+            Weight::F32(self.view(w)?)
+        };
         let gv = self.view(gy)?;
         let gw = self.fresh(nout * kin)?;
         let st = self.status(OP)?;
         self.check(&st, &xv, ST_IN)?;
+        match &wv {
+            Weight::F32(wv) => self.check_operand(&st, w, wv, ST_IN)?,
+            Weight::Half(wh) => self.check_half_operand(&st, w, wh, ST_IN)?,
+        }
         self.check(&st, &gv, ST_IN)?;
         self.gemm_tn(lane, &gv, &xv, &gw, nout, rows, kin)?;
         self.check(&st, &gw, ST_OUT)?;

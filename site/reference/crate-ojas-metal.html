@@ -243,7 +243,7 @@
 </li>
 <li><strong>General attention</strong> (<code>attention_forward</code>, <code>attention_forward_saving</code>, <code>attention_backward</code>):
 <ul>
-<li>Plain unmasked self-attention ($T_q = T_k$) at D=32, 64, 256 and 512 (<code>ENCODER_ATTN_HEAD_DIMS</code>) routes to <code>tessl encoder_attn</code> between permutes (median 22.8 ms through tessl against 606 ms on ojas&#39;s own kernel at <code>[1, 16, 5184, 64]</code>, <code>bench/results/2026-10-26-attention-vision/README.md:76-79</code>), unless <code>bf16_accumulation()</code> is enabled (in which case it runs on <code>ojas-metal</code>&#39;s <code>bf16</code>-accumulating attention kernels).
+<li>Plain unmasked self-attention ($T_q = T_k$) at D=32, 64, 256 and 512 (<code>ENCODER_ATTN_HEAD_DIMS</code>) routes to <code>tessl encoder_attn</code> between permutes (paired PyTorch MPS SDPA benchmarks are pending; the earlier internal-only timing was run under heavy load without a PyTorch baseline and is not quoted), unless <code>bf16_accumulation()</code> is enabled (in which case it runs on <code>ojas-metal</code>&#39;s <code>bf16</code>-accumulating attention kernels).
 </li>
 <li>Decoupled cross-attention ($T_q \ne T_k$) at D=32, 64, 128 and 256 (<code>FLASH_CROSS_HEAD_DIMS</code>) with at least <code>flash_min_groups()</code> threadgroups runs the native TensorOps flash kernels (<code>ojas_attn_fwd_dD</code>) in one dispatch without $O(m^2)$ pad-q zero-padding (an earlier speedup figure for $5184 \times 5200$ memory cross-attention has no <code>bench/results</code> row and is not quoted; see <code>docs/status.md</code>, M3 row).
 </li>
@@ -261,7 +261,7 @@
 <ul>
 <li><code>conv2d_forward</code> &amp; <code>conv2d_backward</code>: arbitrary stride and padding using <code>ojas_im2col</code> scratch followed by tessl NT GEMM and <code>ojas_conv_nchw</code>; depthwise convolution (<code>groups == in == out</code>) runs the direct single-pass kernel <code>ojas_dwconv</code>.
 </li>
-<li><strong>1x1 Stride-1 Unpadded Route:</strong> When <code>kernel == 1</code>, <code>stride == 1</code>, <code>padding == 0</code>, <code>dilation == 1</code>, and <code>groups == 1</code>, <code>conv2d_forward</code> skips <code>im2col</code> scratch generation entirely and routes directly to tessl NN GEMM per image with no intermediate layout pass. Against the im2col route it replaced, at $[1, 256, 288, 288]$, 256 to 256 with bias: 3.739 against 7.592 ms in f32 ($2.03\times$) and 2.912 against 6.136 ms in bf16-exact ($2.1\times$), min over 3 processes at load 7–10, no torch comparison (<a href="https://github.com/bharathvbcr/ojas/blob/main/bench/results/2026-10-30-gemm-class/summary.md" rel="noopener"><code>bench/results/2026-10-30-gemm-class/summary.md</code></a>).
+<li><strong>1x1 Stride-1 Unpadded Route:</strong> When <code>kernel == 1</code>, <code>stride == 1</code>, <code>padding == 0</code>, <code>dilation == 1</code>, and <code>groups == 1</code>, <code>conv2d_forward</code> skips <code>im2col</code> scratch generation entirely and routes directly to tessl NN GEMM per image with no intermediate layout pass (paired PyTorch MPS benchmarks are pending; the earlier internal-only im2col comparison had no PyTorch baseline and is not quoted).
 </li>
 <li><strong>BF16 GEMM Lane Selection:</strong> <code>conv2d_forward</code> selects the bf16 GEMM lane (<code>Link::lane</code>) when operands are bf16-exact.
 </li>

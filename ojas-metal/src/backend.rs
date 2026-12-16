@@ -4456,7 +4456,9 @@ impl BackendModule for MetalBackend {
         let dims = linear_backward_weight_dims(input, weight, grad_output)?;
         gemm_operands_fit(OP, dims.rows, dims.in_features, dims.out_features)?;
         let lane = self.lane_of(grad_output, input);
-        // `weight` is not bound: only its shape and dtype were checked above.
+        // `weight` is scanned in place without widening Bf16 to F32 scratch.
+        let w_half = weight.dtype() == DType::Bf16;
+        let w = self.arg(OP, weight, weight.dtype())?;
         let input = self.widened(input)?;
         let grad_output = self.widened(grad_output)?;
         let x = self.f32(OP, &input)?;
@@ -4472,6 +4474,8 @@ impl BackendModule for MetalBackend {
             scratch,
             Cmd::LinearBwdWeight {
                 x,
+                w,
+                w_half,
                 gy,
                 rows: dims.rows,
                 kin: dims.in_features,
@@ -4720,8 +4724,8 @@ impl BackendModule for MetalBackend {
     /// no causal mask at head dim 32, 64, 256 or 512 on a TensorOps device,
     /// self- or cross-attention with `0 < Tq <= Tk <= 2.25 Tq`
     /// (`routes_to_encoder_attn`): that call runs tessl's tiled
-    /// `encoder_attn`, 26x faster at `[1, 16, 5184, 64]` (22.8 ms against 606
-    /// ms), whose sums add in another order. It takes grouped-query heads
+    /// `encoder_attn` (paired PyTorch MPS SDPA benchmarks are pending), whose
+    /// sums add in another order. It takes grouped-query heads
     /// (K and V are not expanded), `AttentionOpts::scale`, key lengths and a
     /// `radius` (the last two at `Tq == Tk`). A general head dim 512 runs only
     /// here: it is above `METAL_MAX_GENERAL_HEAD_DIM`, which every other
@@ -5172,6 +5176,7 @@ impl BackendModule for MetalBackend {
         weight: &Tensor,
         cu_seqlens: &[u32],
     ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("causal_conv1d_silu_packed_forward")?;
         causal_conv1d_silu_packed_forward_dims(input, weight, cu_seqlens)?;
         let mut outs = Vec::with_capacity(cu_seqlens.len() - 1);
         for w in cu_seqlens.windows(2) {
@@ -5190,6 +5195,7 @@ impl BackendModule for MetalBackend {
         cu_seqlens: &[u32],
         grad_output: &Tensor,
     ) -> Result<(Tensor, Tensor), OjasError> {
+        self.refuse_non_exact("causal_conv1d_silu_packed_backward")?;
         causal_conv1d_silu_packed_backward_dims(input, weight, cu_seqlens, grad_output)?;
         let mut gxs = Vec::with_capacity(cu_seqlens.len() - 1);
         let mut gw_acc: Option<Tensor> = None;
@@ -6278,6 +6284,7 @@ impl BackendModule for MetalBackend {
         scales: &Tensor,
         spec: ojas_core::Fp8Spec,
     ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("dequant_fp8_bf16")?;
         const OP: &str = "dequant_fp8_bf16";
         let _dims = ojas_core::dequant_fp8_bf16_dims(data, scales, spec)?;
         let _ = self.arg(OP, data, DType::Fp8E4M3)?;
@@ -6294,6 +6301,7 @@ impl BackendModule for MetalBackend {
         src: &Tensor,
         slot_mapping: &Tensor,
     ) -> Result<(), OjasError> {
+        self.refuse_non_exact("paged_kv_cache_write")?;
         const OP: &str = "paged_kv_cache_write";
         let _dims = ojas_core::paged_kv_cache_write_dims(pool, src, slot_mapping)?;
         let _ = self.arg(OP, pool, pool.dtype())?;
@@ -6318,6 +6326,7 @@ impl BackendModule for MetalBackend {
         query_offsets: &Tensor,
         window: Option<usize>,
     ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("paged_attention_forward")?;
         const OP: &str = "paged_attention_forward";
         let _dims = ojas_core::paged_attention_dims(
             q,
