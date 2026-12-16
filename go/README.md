@@ -163,7 +163,7 @@ flowchart TD
 > * **CUDA is refused:** `DeviceCUDA` (5) returns an error naming CUDA and creates no model.
 > * **Thread Constraints:** `DeviceCPUParallel` needs $1 \le \text{Threads} \le 256$ (`MaxCPUThreads`). 0 or more than 256 is an error.
 > * **Auto Thread Sizing:** `DeviceCPUAuto` sizes the CPU pool from this machine's thread ceiling (`SystemProfile`'s `ThreadCeiling`, clamped to `MaxCPUThreads`), factoring in usable CPUs and cgroup CPU quotas. An unreadable CPU count is refused, not guessed.
-> * **Numerics:** `NumericsExact` makes a CPU model bitwise reproducible; Metal and wgpu refuse a Numerics setting.
+> * **Numerics:** `NumericsDefault` and `NumericsFast` work on CPU, Metal, and wgpu (all default to Fast); `NumericsExact` is CPU-only and makes a CPU model bitwise reproducible.
 > * **Memory Ceiling Validation:** `SetMemoryCeiling` replaces the process ceiling (default 1 GiB, or machine hard limit if tighter). It refuses 0, while any model is open, or if the requested bytes exceed the machine's physical RAM or cgroup limit (`ErrCapacity`).
 
 ---
