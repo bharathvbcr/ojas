@@ -127,7 +127,7 @@
       },
       "wgpu": {
         "crate": "ojas-wgpu",
-        "implemented": 145,
+        "implemented": 147,
         "refusing_defaults": [
           "abs_backward",
           "abs_forward",
@@ -142,8 +142,6 @@
           "broadcast_sub_forward",
           "cast_fp8_e4m3",
           "cast_fp8_e5m2",
-          "causal_conv1d_silu_packed_backward",
-          "causal_conv1d_silu_packed_forward",
           "clamp_backward",
           "clamp_forward",
           "grad_scaler_unscale_check",
@@ -185,8 +183,6 @@
           "cast_f16",
           "cast_fp8_e4m3",
           "cast_fp8_e5m2",
-          "causal_conv1d_silu_packed_backward",
-          "causal_conv1d_silu_packed_forward",
           "causal_sdpa_backward_recompute",
           "clamp_backward",
           "clamp_forward",
