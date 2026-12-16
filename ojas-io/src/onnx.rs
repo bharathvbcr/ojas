@@ -811,6 +811,47 @@ fn stream_raw_span_f32(
     Ok(())
 }
 
+/// Decode the `int32_data` varints recorded in `spans` as 16-bit patterns,
+/// handing each to `put` with its index, and return how many there were.
+///
+/// The count was checked against the shape when the model was opened, but a
+/// file-backed model reads the varints again here. If the file changed since,
+/// the count can differ, so a value past `dst_len` or a short count is refused
+/// rather than written out of bounds or returned as a partly filled tensor.
+fn decode_int32_varint_bits(
+    source: &OnnxSource,
+    spans: &[(u64, u64)],
+    name: &str,
+    dst_len: usize,
+    mut put: impl FnMut(usize, u16),
+) -> Result<usize, IoError> {
+    let mut stream = ProtoStream::from_source(source);
+    let mut n = 0usize;
+    for &(offset, len) in spans {
+        stream.pos = offset;
+        stream.limit = offset
+            .checked_add(len)
+            .ok_or_else(|| IoError::new("onnx: varint span offset overflows"))?;
+        while !stream.is_eof() {
+            if n == dst_len {
+                return Err(IoError::new(format!(
+                    "onnx: initializer `{name}` int32_data now holds more than {dst_len} values; \
+                     the file changed after it was opened"
+                )));
+            }
+            put(n, (stream.varint()? as i32) as u16);
+            n += 1;
+        }
+    }
+    if n != dst_len {
+        return Err(IoError::new(format!(
+            "onnx: initializer `{name}` int32_data now holds {n} values, not {dst_len}; \
+             the file changed after it was opened"
+        )));
+    }
+    Ok(n)
+}
+
 impl OnnxModel {
     /// Parse an ONNX `ModelProto` from protobuf bytes.
     pub fn parse(bytes: &[u8]) -> Result<Self, IoError> {
@@ -944,22 +985,15 @@ impl OnnxModel {
                 }
             }
             PayloadRef::Int32VarintSpans(spans) => {
-                let mut stream = ProtoStream::from_source(&self.source);
-                for &(offset, len) in spans {
-                    stream.pos = offset;
-                    stream.limit = offset
-                        .checked_add(len)
-                        .ok_or_else(|| IoError::new("onnx: varint span offset overflows"))?;
-                    while !stream.is_eof() {
-                        let bits = (stream.varint()? as i32) as u16;
-                        dst[out_idx] = match item.info.dtype {
+                let dtype = item.info.dtype;
+                out_idx =
+                    decode_int32_varint_bits(&self.source, spans, name, dst.len(), |i, bits| {
+                        dst[i] = match dtype {
                             OnnxDtype::Bf16 => bf16_to_f32(bits),
                             OnnxDtype::F16 => f16_to_f32(bits),
                             _ => unreachable!(),
                         };
-                        out_idx += 1;
-                    }
-                }
+                    })?;
             }
             PayloadRef::Int64Varint => unreachable!(),
         }
@@ -1015,17 +1049,15 @@ impl OnnxModel {
                         }
                     }
                     PayloadRef::Int32VarintSpans(spans) => {
-                        let mut stream = ProtoStream::from_source(&self.source);
-                        for &(offset, len) in spans {
-                            stream.pos = offset;
-                            stream.limit = offset.checked_add(len).ok_or_else(|| {
-                                IoError::new("onnx: varint span offset overflows")
-                            })?;
-                            while !stream.is_eof() {
-                                dst[out_idx] = (stream.varint()? as i32) as u16;
-                                out_idx += 1;
-                            }
-                        }
+                        out_idx = decode_int32_varint_bits(
+                            &self.source,
+                            spans,
+                            name,
+                            dst.len(),
+                            |i, bits| {
+                                dst[i] = bits;
+                            },
+                        )?;
                     }
                     _ => unreachable!(),
                 }

@@ -797,3 +797,84 @@ fn onnx_open_handles_arbitrary_field_order_and_inline_typed_data() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// An `int32_data` initializer's varints are counted when the model is
+/// opened and decoded again on each read. If the file changes in between
+/// (same inode, rewritten in place), the read must refuse, not index past the
+/// output tensor or hand back a partly filled one.
+#[cfg(unix)]
+#[test]
+fn onnx_int32_data_rewritten_after_open_is_refused_not_panicked() {
+    use std::os::unix::fs::FileExt;
+
+    fn push_varint(out: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(b);
+                break;
+            }
+            out.push(b | 0x80);
+        }
+    }
+    fn push_len(out: &mut Vec<u8>, field: u64, body: &[u8]) {
+        push_varint(out, (field << 3) | 2);
+        push_varint(out, body.len() as u64);
+        out.extend_from_slice(body);
+    }
+
+    // Two bf16 values (0x3f80 = 1.0) as packed int32_data: two 2-byte varints.
+    let packed = [0x80u8, 0x7f, 0x80, 0x7f];
+    let mut tensor = Vec::new();
+    push_varint(&mut tensor, 1 << 3); // dims
+    push_varint(&mut tensor, 2);
+    push_varint(&mut tensor, 2 << 3); // data_type = BFLOAT16
+    push_varint(&mut tensor, 16);
+    push_len(&mut tensor, 8, b"w");
+    push_len(&mut tensor, 5, &packed);
+    let mut graph = Vec::new();
+    push_len(&mut graph, 5, &tensor);
+    let mut model = Vec::new();
+    push_varint(&mut model, 1 << 3); // ir_version
+    push_varint(&mut model, 9);
+    push_len(&mut model, 7, &graph);
+
+    let dir = unique_tmp_dir("int32-rewrite");
+    let path = dir.join("m.onnx");
+    std::fs::write(&path, &model).unwrap();
+    let at = model
+        .windows(packed.len())
+        .position(|w| w == packed)
+        .expect("packed span in model") as u64;
+
+    let budget = Budget::new(1 << 20);
+    // (replacement bytes, what the decoder would now see)
+    let cases: [([u8; 4], &str); 2] = [
+        ([0x01, 0x01, 0x01, 0x01], "four values for two slots"),
+        ([0x81, 0x81, 0x81, 0x01], "one value for two slots"),
+    ];
+    for (bytes, what) in cases {
+        std::fs::write(&path, &model).unwrap();
+        let m = OnnxModel::open(&path).unwrap();
+        let ok = m.read_tensor_f32("w", &budget).unwrap();
+        assert_eq!(as_f32(&ok), &[1.0, 1.0]);
+
+        let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.write_all_at(&bytes, at).unwrap();
+        drop(f);
+
+        let err = m
+            .read_tensor_f32("w", &budget)
+            .err()
+            .unwrap_or_else(|| panic!("read_tensor_f32 accepted {what}"));
+        assert!(err.detail().contains("int32_data"), "{what}: {err}");
+        let err = m
+            .read_tensor_native("w", &budget)
+            .err()
+            .unwrap_or_else(|| panic!("read_tensor_native accepted {what}"));
+        assert!(err.detail().contains("int32_data"), "{what}: {err}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
