@@ -666,6 +666,45 @@ fn autocast_bf16_is_finite_and_moves_a_parameter() {
     }
 }
 
+/// `Trainer` in `AutocastMode::Fp8` records per-tensor `amax` values during
+/// forward/backward and advances delayed FP8 scale factors at the end of every step.
+#[test]
+fn autocast_fp8_advances_delayed_scaling_every_step() {
+    let params = host_params(5);
+    let batches = one_batch();
+    let fp8 = TrainConfig {
+        autocast: AutocastMode::Fp8,
+        ..config(2)
+    };
+    let (_tmp, bin) = token_bin(20_000, 256);
+    let mut t = Trainer::new(
+        Autocast::new(exact(1 << 30)),
+        ModelSpec::tiny(),
+        &params,
+        bin,
+        fp8,
+    )
+    .unwrap();
+    assert_eq!(
+        t.backend().fp8_scale_for("linear_forward.input").unwrap(),
+        1.0
+    );
+    let s1 = t.step_tokens(&batches).unwrap();
+    assert!(s1.loss.is_finite() && s1.grad_norm.is_finite(), "{s1:?}");
+    let scale_after_step_1 = t.backend().fp8_scale_for("linear_forward.input").unwrap();
+    assert_ne!(
+        scale_after_step_1, 1.0,
+        "step 1 must advance delayed FP8 scale from initial 1.0"
+    );
+    assert!(scale_after_step_1.is_finite() && scale_after_step_1 > 0.0);
+
+    // A second step also succeeds and updates delayed scales cleanly.
+    let s2 = t.step_tokens(&batches).unwrap();
+    assert!(s2.loss.is_finite() && s2.grad_norm.is_finite(), "{s2:?}");
+    let scale_after_step_2 = t.backend().fp8_scale_for("linear_forward.input").unwrap();
+    assert!(scale_after_step_2.is_finite() && scale_after_step_2 > 0.0);
+}
+
 /// A raw backend has no region. The step refuses and the trainer stays Ready.
 #[test]
 fn autocast_bf16_on_a_raw_backend_refuses_and_stays_ready() {
