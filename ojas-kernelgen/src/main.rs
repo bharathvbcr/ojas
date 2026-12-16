@@ -1,8 +1,8 @@
 //! CLI for generating or checking GPU kernel artifacts from the shared `ojas-kernelgen` IR.
 //!
 //! Usage:
-//!   cargo run -p ojas-kernelgen -- --write [--cuda-out <path>]
-//!   cargo run -p ojas-kernelgen -- --check [--cuda-out <path>]
+//!   cargo run -p ojas-kernelgen -- --write [--msl-out <path>] [--cuda-out <path>]
+//!   cargo run -p ojas-kernelgen -- --check [--msl-out <path>] [--cuda-out <path>]
 
 #![forbid(unsafe_code)]
 
@@ -15,6 +15,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut mode_write = false;
     let mut mode_check = false;
+    let mut msl_out: Option<PathBuf> = None;
     let mut cuda_out: Option<PathBuf> = None;
 
     let mut i = 0;
@@ -22,6 +23,14 @@ fn main() -> ExitCode {
         match args[i].as_str() {
             "--write" => mode_write = true,
             "--check" => mode_check = true,
+            "--msl-out" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --msl-out requires a path argument");
+                    return ExitCode::FAILURE;
+                }
+                msl_out = Some(PathBuf::from(&args[i]));
+            }
             "--cuda-out" => {
                 i += 1;
                 if i >= args.len() {
@@ -32,7 +41,7 @@ fn main() -> ExitCode {
             }
             other => {
                 eprintln!("error: unknown argument `{other}`");
-                eprintln!("usage: ojas-kernelgen [--write | --check] [--cuda-out <path>]");
+                eprintln!("usage: ojas-kernelgen [--write | --check] [--msl-out <path>] [--cuda-out <path>]");
                 return ExitCode::FAILURE;
             }
         }
@@ -55,14 +64,19 @@ fn main() -> ExitCode {
             ojas_kernelgen::generate_wgsl(),
         ),
         (
-            root.join("ojas-metal/kernels/generated_math.metal"),
-            ojas_kernelgen::generate_msl(),
-        ),
-        (
             root.join("ojas-kernelgen/src/generated_host.rs"),
             ojas_kernelgen::generate_rust_host(),
         ),
     ];
+
+    if let Some(msl_path) = msl_out {
+        targets.push((msl_path, ojas_kernelgen::generate_msl()));
+    } else if root.join("ojas-metal").is_dir() {
+        targets.push((
+            root.join("ojas-metal/kernels/generated_math.metal"),
+            ojas_kernelgen::generate_msl(),
+        ));
+    }
 
     if let Some(cuda_path) = cuda_out {
         targets.push((cuda_path, ojas_kernelgen::generate_cuda()));

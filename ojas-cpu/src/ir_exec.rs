@@ -160,7 +160,7 @@ pub(crate) fn execute_ir_cpu(
                         reg[f.0]
                     }
                 }
-                IrNode::Cast { x, to } => cast_f64_to_dtype_val(reg[x.0], to),
+                IrNode::Cast { x, to } => cast_f64_to_dtype_val(op, reg[x.0], to)?,
                 IrNode::DropoutMask { .. } => {
                     let (base, p, scale) = dropout_params[i].expect("precomputed dropout");
                     if p == 0.0 {
@@ -397,9 +397,12 @@ fn is_finite_for_dtype(v: f64, dtype: DType) -> bool {
     }
 }
 
+/// `v` rounded to `dtype`'s value set, as an IR `Cast` produces it. A dtype
+/// added to the non-exhaustive [`DType`] after this match fails closed with
+/// [`OjasError::Unsupported`] rather than passing `v` through unrounded.
 #[inline]
-fn cast_f64_to_dtype_val(v: f64, dtype: DType) -> f64 {
-    match dtype {
+fn cast_f64_to_dtype_val(op: &'static str, v: f64, dtype: DType) -> Result<f64, OjasError> {
+    Ok(match dtype {
         DType::F64 => v,
         DType::F32 => f64::from(v as f32),
         DType::Bf16 => f64::from(ojas_core::round_f32_to_bf16(v as f32)),
@@ -423,5 +426,11 @@ fn cast_f64_to_dtype_val(v: f64, dtype: DType) -> f64 {
                 0.0
             }
         }
-    }
+        other => {
+            return Err(OjasError::Unsupported {
+                op,
+                detail: format!("execute_ir cannot cast to dtype {other:?}"),
+            })
+        }
+    })
 }
