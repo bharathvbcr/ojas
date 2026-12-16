@@ -7,6 +7,7 @@ members = [
     "ojas-simd",
     "ojas-autograd",
     "ojas-nn",
+    "ojas-dist",
     "ojas-oracle",
     "ojas-data",
     "ojas-io",
