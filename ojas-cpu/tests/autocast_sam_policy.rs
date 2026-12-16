@@ -187,7 +187,9 @@ fn round_scalar(mode: AutocastMode, v: f32) -> f32 {
     match mode {
         AutocastMode::Bf16 => round_f32_to_bf16(v),
         AutocastMode::F16 => round_f32_to_f16(v),
-        AutocastMode::Off => unreachable!("check runs with a half-precision mode"),
+        AutocastMode::Off | AutocastMode::Fp8 => {
+            unreachable!("check runs with a 2-byte half-precision mode")
+        }
     }
 }
 
@@ -667,7 +669,9 @@ fn tagged_at<B: Backend>(
                 match mode {
                     AutocastMode::Bf16 => auto.cast_bf16(t).unwrap(),
                     AutocastMode::F16 => auto.cast_f16(t).unwrap(),
-                    AutocastMode::Off => unreachable!("check runs with a half-precision mode"),
+                    AutocastMode::Off | AutocastMode::Fp8 => {
+                        unreachable!("check runs with a 2-byte half-precision mode")
+                    }
                 }
             } else {
                 t.clone()
@@ -723,7 +727,9 @@ fn assert_tags(
                     "{op} ({mode:?}): {what}: output {i} unexpectedly bf16_exact"
                 );
             }
-            AutocastMode::Off => unreachable!("check runs with a half-precision mode"),
+            AutocastMode::Off | AutocastMode::Fp8 => {
+                unreachable!("check runs with a 2-byte half-precision mode")
+            }
         }
     }
 }
