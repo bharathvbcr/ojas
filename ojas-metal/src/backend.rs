@@ -4724,8 +4724,8 @@ impl BackendModule for MetalBackend {
     /// no causal mask at head dim 32, 64, 256 or 512 on a TensorOps device,
     /// self- or cross-attention with `0 < Tq <= Tk <= 2.25 Tq`
     /// (`routes_to_encoder_attn`): that call runs tessl's tiled
-    /// `encoder_attn`, 26x faster at `[1, 16, 5184, 64]` (22.8 ms against 606
-    /// ms), whose sums add in another order. It takes grouped-query heads
+    /// `encoder_attn` (paired PyTorch MPS SDPA benchmarks are pending), whose
+    /// sums add in another order. It takes grouped-query heads
     /// (K and V are not expanded), `AttentionOpts::scale`, key lengths and a
     /// `radius` (the last two at `Tq == Tk`). A general head dim 512 runs only
     /// here: it is above `METAL_MAX_GENERAL_HEAD_DIM`, which every other
