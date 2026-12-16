@@ -453,6 +453,7 @@ const PERMUTE_K: Kernel = k(Layout, "permute", &[R(2), R(3), W(4)]);
 const KV_WRITE: Kernel = k(Layout, "kv_write", &[R(2), W(4), R(5)]);
 const WIDEN_BF16: Kernel = k(Layout, "widen_bf16", &[R(2), W(4)]);
 const NARROW_BF16: Kernel = k(Layout, "narrow_bf16", &[R(2), W(4)]);
+const NARROW_F16: Kernel = k(Layout, "narrow_f16", &[R(2), W(4)]);
 const CATTN_SPLIT: Kernel = k(CachedAttention, "cattn_split", &[R(2), R(3), R(4), W(5)]);
 const CATTN_MERGE: Kernel = k(CachedAttention, "cattn_merge", &[W(6), R(7)]);
 const DEQUANT_AFFINE_K: Kernel = k(Quant, "dequant_affine_bf16_flex", &[R(2), R(3), R(4), W(5)]);
@@ -570,6 +571,7 @@ const ADD_BWD: Kernel = k(Pointwise, "add_bwd", &[R(2), R(3), R(4), W(6), W(7)])
 const ADD_INPLACE: Kernel = k(Pointwise, "add_inplace", &[R(2), W(6)]);
 const SCALE_K: Kernel = k(Pointwise, "scale", &[R(2), W(6)]);
 const CHECK_FINITE: Kernel = k(Pointwise, "check_finite", &[R(2)]);
+const CHECK_FINITE_BF16: Kernel = k(Pointwise, "check_finite_bf16", &[R(8)]);
 const VR_FWD: Kernel = k(Pointwise, "vr_fwd", &[R(2), R(3), R(4), W(6)]);
 const VR_BWD: Kernel = k(Pointwise, "vr_bwd", &[R(2), R(4), W(6), W(7)]);
 const GATE_FWD: Kernel = k(Pointwise, "gate_fwd", &[R(2), R(3), R(4), W(6)]);
@@ -1254,6 +1256,7 @@ impl WgpuBackend {
         let mut out_tensors: Vec<Tensor> = Vec::with_capacity(graph.outputs.len());
         let mut out_raws: Vec<wgpu::Buffer> = Vec::with_capacity(graph.outputs.len());
         let mut reduce_axis_out_elems = total_elems;
+        let mut reduce_axis_stage_dtype: Option<DType> = None;
         for out_spec in &graph.outputs {
             let (dims, dtype) = match *out_spec {
                 ojas_core::IrOutput::Elementwise { dtype, .. } => (graph.out_shape.clone(), dtype),
@@ -1265,6 +1268,9 @@ impl WgpuBackend {
                         d.push(1);
                     }
                     reduce_axis_out_elems = product(op, &d)?;
+                    if matches!(dtype, DType::Bf16 | DType::F16) {
+                        reduce_axis_stage_dtype = Some(dtype);
+                    }
                     (d, dtype)
                 }
             };
@@ -1287,13 +1293,25 @@ impl WgpuBackend {
 
         let mut job = self.job(op);
         let meta_buf = job.upload_u32(&meta)?;
+        let stage_scratch = if reduce_axis_stage_dtype.is_some() {
+            let scratch_bytes = (reduce_axis_out_elems as u64)
+                .checked_mul(4)
+                .ok_or_else(|| overflow(op, "IR ReduceAxis scratch byte length overflows"))?;
+            Some(job.scratch(scratch_bytes)?)
+        } else {
+            None
+        };
         let mut bufs: Vec<&dyn Binding> = Vec::with_capacity(1 + in_raws.len() + out_raws.len());
         bufs.push(&meta_buf);
         for b in &in_raws {
             bufs.push(b);
         }
-        for b in &out_raws {
-            bufs.push(b);
+        if let Some(ref scratch_buf) = stage_scratch {
+            bufs.push(scratch_buf);
+        } else {
+            for b in &out_raws {
+                bufs.push(b);
+            }
         }
 
         let (grid, dispatch_count) = match cached.mode {
@@ -1320,6 +1338,21 @@ impl WgpuBackend {
             &bufs,
             grid,
         )?;
+        if let (Some(stage_dtype), Some(ref scratch_buf)) = (reduce_axis_stage_dtype, stage_scratch)
+        {
+            let narrow_kernel = match stage_dtype {
+                DType::Bf16 => &NARROW_BF16,
+                DType::F16 => &NARROW_F16,
+                _ => unreachable!("only Bf16 and F16 ReduceAxis stage through f32"),
+            };
+            let words = reduce_axis_out_elems.div_ceil(2);
+            job.dispatch(
+                narrow_kernel,
+                &[u(op, reduce_axis_out_elems)?, 1u32],
+                &[scratch_buf, &out_raws[0]],
+                self.lanes(words)?,
+            )?;
+        }
         job.commit()?;
         Ok(out_tensors)
     }
@@ -2095,6 +2128,22 @@ impl WgpuBackend {
         n: usize,
     ) -> Result<(), OjasError> {
         job.dispatch(&CHECK_FINITE, &[u(op, n)?], &[buf], self.lanes(n)?)
+    }
+
+    /// Raise `op`'s fault bit if any element of `a` (`F32` or `Bf16`) is not
+    /// finite, without allocating F32 widening scratch.
+    fn check_finite_operand(&self, op: Op, job: &mut Job<'_>, a: &In<'_>) -> Result<(), OjasError> {
+        let bound = self.operand_raw(op, job, a)?;
+        if bound.bf16 {
+            job.dispatch(
+                &CHECK_FINITE_BF16,
+                &[u(op, a.elems)?, bound.first],
+                &[&bound.view],
+                self.lanes(a.elems)?,
+            )
+        } else {
+            self.check_finite(op, job, &bound.view, a.elems)
+        }
     }
 
     /// Raise `op`'s fault bit if any of the first `a.elems` values of `buf` is
@@ -4504,6 +4553,7 @@ impl BackendModule for WgpuBackend {
         let gv = self.placed(op, grad_output)?;
         let (gx, gxb) = self.out(op, xv.shape())?;
         let mut job = self.job(op);
+        self.check_finite_operand(op, &mut job, &xv)?;
         let wb = self.operand_raw(op, &mut job, &wv)?;
         let gb = self.operand_raw(op, &mut job, &gv)?;
         self.gemm_operands(
@@ -4535,6 +4585,7 @@ impl BackendModule for WgpuBackend {
         let (gw, gwb) = self.out(op, wv.shape())?;
         let mut job = self.job(op);
         let xb = self.operand_raw(op, &mut job, &xv)?;
+        self.check_finite_operand(op, &mut job, &wv)?;
         let gb = self.operand_raw(op, &mut job, &gv)?;
         self.gemm_operands(
             op,
