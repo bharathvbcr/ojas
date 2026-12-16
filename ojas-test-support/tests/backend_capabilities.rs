@@ -433,7 +433,56 @@ fn invoke_op<B: Backend + ?Sized>(
         "to_bf16" => b.to_bf16(dev_t).map(|_| ()),
         "to_f16" => b.to_f16(dev_t).map(|_| ()),
         "to_f32" => b.to_f32(dev_t).map(|_| ()),
+        "cast_fp8_e4m3" => b.cast_fp8_e4m3(dev_t).map(|_| ()),
+        "cast_fp8_e5m2" => b.cast_fp8_e5m2(dev_t).map(|_| ()),
+        "to_fp8_e4m3" => b.to_fp8_e4m3(dev_t).map(|_| ()),
+        "to_fp8_e5m2" => b.to_fp8_e5m2(dev_t).map(|_| ()),
+        "adam_step_batch" => {
+            let mut entries = [ojas_core::AdamBatchEntry {
+                param: &mut m,
+                grad: dev_t,
+                moment1: &mut m2,
+                moment2: &mut m3,
+                config: ojas_core::AdamConfig::new(1e-3),
+            }];
+            b.adam_step_batch(&mut entries, 0, 1.0)
+        }
+        "rmsprop_step_batch" => {
+            let mut entries = [ojas_core::RMSpropBatchEntry {
+                param: &mut m,
+                grad: dev_t,
+                square_avg: &mut m2,
+                momentum_buf: None,
+                grad_avg: None,
+                config: ojas_core::RMSpropConfig::new(1e-3),
+            }];
+            b.rmsprop_step_batch(&mut entries, 1.0)
+        }
+        "adagrad_step" => b
+            .adagrad_step(
+                &mut m,
+                dev_t,
+                &mut m2,
+                0,
+                ojas_core::AdagradConfig::new(1e-2),
+            )
+            .map(|_| ()),
+        "adagrad_step_batch" => {
+            let mut entries = [ojas_core::AdagradBatchEntry {
+                param: &mut m,
+                grad: dev_t,
+                state_sum: &mut m2,
+                config: ojas_core::AdagradConfig::new(1e-2),
+            }];
+            b.adagrad_step_batch(&mut entries, 0, 1.0)
+        }
+        "grad_scaler_unscale_check" => {
+            let mut gs = [m];
+            b.grad_scaler_unscale_check(&mut gs, 1.0).map(|_| ())
+        }
         "autocast_region" => b.autocast_region(AutocastMode::Off).map(|_| ()),
+        "execute_ir" => ojas_core::ir::ops::exp_forward(dev_t)
+            .and_then(|g| b.execute_ir("execute_ir", &g, &[dev_t]).map(|_| ())),
         _ => return None,
     })
 }
@@ -503,6 +552,11 @@ fn default_backend_core_is_fail_closed() {
         id: BackendId::Hip,
         budget,
     };
+    assert_eq!(
+        Numerics::default(),
+        Numerics::Fast,
+        "Numerics::default() must match BackendCore::numerics() (Numerics::Fast)"
+    );
     assert_eq!(
         stub.numerics(),
         Numerics::Fast,

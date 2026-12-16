@@ -13,6 +13,9 @@ pub const CHECKPOINT_MAGIC: [u8; 8] = *b"OJAS0001";
 /// Constant `CHECKPOINT_VERSION`.
 pub const CHECKPOINT_VERSION: u32 = 1;
 
+/// Checkpoint schema v2 version number (adds `DType::Fp8E4M3` and `DType::Fp8E5M2` tags).
+pub const CHECKPOINT_VERSION_V2: u32 = 2;
+
 /// Magic and version at the front of a checkpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CheckpointPrefix {
@@ -20,17 +23,43 @@ pub struct CheckpointPrefix {
     pub version: u32,
 }
 
-/// Twelve-byte prefix: magic, then version as `u32` little-endian.
+/// Twelve-byte prefix: magic, then version as `u32` little-endian (v1).
 pub fn prefix_bytes() -> [u8; 12] {
+    prefix_bytes_for_version(CHECKPOINT_VERSION)
+}
+
+/// Twelve-byte prefix for checkpoint v2 (FP8-capable schema).
+pub fn prefix_bytes_v2() -> [u8; 12] {
+    prefix_bytes_for_version(CHECKPOINT_VERSION_V2)
+}
+
+/// Twelve-byte prefix for a given checkpoint schema version.
+pub fn prefix_bytes_for_version(version: u32) -> [u8; 12] {
     let mut out = [0u8; 12];
     out[..8].copy_from_slice(&CHECKPOINT_MAGIC);
-    out[8..].copy_from_slice(&CHECKPOINT_VERSION.to_le_bytes());
+    out[8..].copy_from_slice(&version.to_le_bytes());
     out
 }
 
 /// Read [`prefix_bytes`]. A short buffer, a wrong magic, or a version other
 /// than 1 is [`OjasError::OutOfRange`].
 pub fn read_prefix(bytes: &[u8]) -> Result<CheckpointPrefix, OjasError> {
+    let prefix = read_prefix_versioned(bytes)?;
+    if prefix.version != CHECKPOINT_VERSION {
+        return Err(OjasError::OutOfRange {
+            op: "read_prefix",
+            detail: format!(
+                "checkpoint version {} != {CHECKPOINT_VERSION}",
+                prefix.version
+            ),
+        });
+    }
+    Ok(prefix)
+}
+
+/// Read a v1 or v2 checkpoint prefix. Any version outside `{1, 2}` is
+/// [`OjasError::OutOfRange`].
+pub fn read_prefix_versioned(bytes: &[u8]) -> Result<CheckpointPrefix, OjasError> {
     let (magic, rest) = bytes
         .split_at_checked(8)
         .ok_or_else(|| OjasError::OutOfRange {
@@ -54,10 +83,12 @@ pub fn read_prefix(bytes: &[u8]) -> Result<CheckpointPrefix, OjasError> {
         detail: "version bytes are not 4 long".to_string(),
     })?;
     let version = u32::from_le_bytes(buf);
-    if version != CHECKPOINT_VERSION {
+    if version != CHECKPOINT_VERSION && version != CHECKPOINT_VERSION_V2 {
         return Err(OjasError::OutOfRange {
             op: "read_prefix",
-            detail: format!("checkpoint version {version} != {CHECKPOINT_VERSION}"),
+            detail: format!(
+                "checkpoint version {version} not in {{{CHECKPOINT_VERSION}, {CHECKPOINT_VERSION_V2}}}"
+            ),
         });
     }
     Ok(CheckpointPrefix { version })
