@@ -6,38 +6,368 @@
              clippy::double_parens,
              clippy::too_many_arguments,
              clippy::unnecessary_cast,
-             clippy::needless_range_loop
+             clippy::needless_range_loop,
+             clippy::excessive_precision
          )]
          
-/// Safe `pow(x, e)` matching `ojas_core::pow_exact` domain rules.
-pub fn host_pow(x: f32, e: f32) -> f32 {
-if !x.is_finite() || !e.is_finite() {
+const HOST_EXP2_J256: [(u64, u64); 256] = [
+    (0x3ff0000000000000_u64, 0x0000000000000000_u64),
+    (0x3ff00b1afa5abcbf_u64, 0xbc84f6b2a7609f71_u64),
+    (0x3ff0163da9fb3335_u64, 0x3c9b61299ab8cdb7_u64),
+    (0x3ff02168143b0281_u64, 0xbc82bf310fc54eb6_u64),
+    (0x3ff02c9a3e778061_u64, 0xbc719083535b085d_u64),
+    (0x3ff037d42e11bbcc_u64, 0x3c656811eeade11a_u64),
+    (0x3ff04315e86e7f85_u64, 0xbc90a31c1977c96e_u64),
+    (0x3ff04e5f72f654b1_u64, 0x3c84c3793aa0d08d_u64),
+    (0x3ff059b0d3158574_u64, 0x3c8d73e2a475b465_u64),
+    (0x3ff0650a0e3c1f89_u64, 0xbc95cb7b5799c397_u64),
+    (0x3ff0706b29ddf6de_u64, 0xbc8c91dfe2b13c27_u64),
+    (0x3ff07bd42b72a836_u64, 0x3c83233454458700_u64),
+    (0x3ff0874518759bc8_u64, 0x3c6186be4bb284ff_u64),
+    (0x3ff092bdf66607e0_u64, 0xbc968063800a3fd1_u64),
+    (0x3ff09e3ecac6f383_u64, 0x3c91487818316136_u64),
+    (0x3ff0a9c79b1f3919_u64, 0x3c85d16c873d1d38_u64),
+    (0x3ff0b5586cf9890f_u64, 0x3c98a62e4adc610b_u64),
+    (0x3ff0c0f145e46c85_u64, 0x3c94f98906d21cef_u64),
+    (0x3ff0cc922b7247f7_u64, 0x3c901edc16e24f71_u64),
+    (0x3ff0d83b23395dec_u64, 0xbc9bc14de43f316a_u64),
+    (0x3ff0e3ec32d3d1a2_u64, 0x3c403a1727c57b53_u64),
+    (0x3ff0efa55fdfa9c5_u64, 0xbc949db9bc54021b_u64),
+    (0x3ff0fb66affed31b_u64, 0xbc6b9bedc44ebd7b_u64),
+    (0x3ff1073028d7233e_u64, 0x3c8d46eb1692fdd5_u64),
+    (0x3ff11301d0125b51_u64, 0xbc96c51039449b3a_u64),
+    (0x3ff11edbab5e2ab6_u64, 0xbc9ca454f703fb72_u64),
+    (0x3ff12abdc06c31cc_u64, 0xbc51b514b36ca5c7_u64),
+    (0x3ff136a814f204ab_u64, 0xbc67108fba48dcf0_u64),
+    (0x3ff1429aaea92de0_u64, 0xbc932fbf9af1369e_u64),
+    (0x3ff14e95934f312e_u64, 0xbc8b91e839bf44ab_u64),
+    (0x3ff15a98c8a58e51_u64, 0x3c82406ab9eeab0a_u64),
+    (0x3ff166a45471c3c2_u64, 0x3c58f23b82ea1a32_u64),
+    (0x3ff172b83c7d517b_u64, 0xbc819041b9d78a76_u64),
+    (0x3ff17ed48695bbc0_u64, 0x3c709e3fe2ac5a64_u64),
+    (0x3ff18af9388c8dea_u64, 0xbc911023d1970f6c_u64),
+    (0x3ff1972658375d2f_u64, 0x3c94aadd85f17e08_u64),
+    (0x3ff1a35beb6fcb75_u64, 0x3c8e5b4c7b4968e4_u64),
+    (0x3ff1af99f8138a1c_u64, 0x3c97bf85a4b69280_u64),
+    (0x3ff1bbe084045cd4_u64, 0xbc995386352ef607_u64),
+    (0x3ff1c82f95281c6b_u64, 0x3c9009778010f8c9_u64),
+    (0x3ff1d4873168b9aa_u64, 0x3c9e016e00a2643c_u64),
+    (0x3ff1e0e75eb44027_u64, 0xbc96fdd8088cb6de_u64),
+    (0x3ff1ed5022fcd91d_u64, 0xbc91df98027bb78c_u64),
+    (0x3ff1f9c18438ce4d_u64, 0xbc9bf524a097af5c_u64),
+    (0x3ff2063b88628cd6_u64, 0x3c8dc775814a8495_u64),
+    (0x3ff212be3578a819_u64, 0x3c93592d2cfcaac9_u64),
+    (0x3ff21f49917ddc96_u64, 0x3c82a97e9494a5ee_u64),
+    (0x3ff22bdda27912d1_u64, 0x3c8d34fb5577d69f_u64),
+    (0x3ff2387a6e756238_u64, 0x3c99b07eb6c70573_u64),
+    (0x3ff2451ffb82140a_u64, 0x3c8acfcc911ca996_u64),
+    (0x3ff251ce4fb2a63f_u64, 0x3c8ac155bef4f4a4_u64),
+    (0x3ff25e85711ece75_u64, 0x3c93e1a24ac31b2c_u64),
+    (0x3ff26b4565e27cdd_u64, 0x3c82bd339940e9d9_u64),
+    (0x3ff2780e341ddf29_u64, 0x3c9e067c05f9e76c_u64),
+    (0x3ff284dfe1f56381_u64, 0xbc9a4c3a8c3f0d7e_u64),
+    (0x3ff291ba7591bb70_u64, 0xbc82cc7228401cbd_u64),
+    (0x3ff29e9df51fdee1_u64, 0x3c8612e8afad1255_u64),
+    (0x3ff2ab8a66d10f13_u64, 0xbc995743191690a7_u64),
+    (0x3ff2b87fd0dad990_u64, 0xbc410adcd6381aa4_u64),
+    (0x3ff2c57e39771b2f_u64, 0xbc950145a6eb5124_u64),
+    (0x3ff2d285a6e4030b_u64, 0x3c90024754db41d5_u64),
+    (0x3ff2df961f641589_u64, 0x3c9d16cffbbce198_u64),
+    (0x3ff2ecafa93e2f56_u64, 0x3c71ca0f45d52383_u64),
+    (0x3ff2f9d24abd886b_u64, 0xbc653c55532bda93_u64),
+    (0x3ff306fe0a31b715_u64, 0x3c86f46ad23182e4_u64),
+    (0x3ff31432edeeb2fd_u64, 0x3c8959a3f3f3fcd1_u64),
+    (0x3ff32170fc4cd831_u64, 0x3c8a9ce78e18047c_u64),
+    (0x3ff32eb83ba8ea32_u64, 0xbc9c45e83cb4f318_u64),
+    (0x3ff33c08b26416ff_u64, 0x3c932721843659a6_u64),
+    (0x3ff3496266e3fa2d_u64, 0xbc835a75930881a4_u64),
+    (0x3ff356c55f929ff1_u64, 0xbc8b5cee5c4e4628_u64),
+    (0x3ff36431a2de883b_u64, 0xbc8c3144a06cb85e_u64),
+    (0x3ff371a7373aa9cb_u64, 0xbc963aeabf42eae2_u64),
+    (0x3ff37f26231e754a_u64, 0xbc99f5ca9eceb23c_u64),
+    (0x3ff38cae6d05d866_u64, 0xbc9e958d3c9904bd_u64),
+    (0x3ff39a401b7140ef_u64, 0xbc99a9a5fc8e2934_u64),
+    (0x3ff3a7db34e59ff7_u64, 0xbc75e436d661f5e3_u64),
+    (0x3ff3b57fbfec6cf4_u64, 0x3c954c66e26fff18_u64),
+    (0x3ff3c32dc313a8e5_u64, 0xbc9efff8375d29c3_u64),
+    (0x3ff3d0e544ede173_u64, 0x3c7fe8d08c284c71_u64),
+    (0x3ff3dea64c123422_u64, 0x3c8ada0911f09ebc_u64),
+    (0x3ff3ec70df1c5175_u64, 0xbc8af6637b8c9bca_u64),
+    (0x3ff3fa4504ac801c_u64, 0xbc97d023f956f9f3_u64),
+    (0x3ff40822c367a024_u64, 0x3c8bddf8b6f4d048_u64),
+    (0x3ff4160a21f72e2a_u64, 0xbc5ef3691c309278_u64),
+    (0x3ff423fb2709468a_u64, 0xbc98462dc0b314dd_u64),
+    (0x3ff431f5d950a897_u64, 0xbc81c7dde35f7999_u64),
+    (0x3ff43ffa3f84b9d4_u64, 0x3c8880be9704c003_u64),
+    (0x3ff44e086061892d_u64, 0x3c489b7a04ef80d0_u64),
+    (0x3ff45c2042a7d232_u64, 0xbc68641982fb1f8e_u64),
+    (0x3ff46a41ed1d0057_u64, 0x3c9c944bd1648a76_u64),
+    (0x3ff4786d668b3237_u64, 0xbc9c20f0ed445733_u64),
+    (0x3ff486a2b5c13cd0_u64, 0x3c73c1a3b69062f0_u64),
+    (0x3ff494e1e192aed2_u64, 0xbc83b2895e499ea0_u64),
+    (0x3ff4a32af0d7d3de_u64, 0x3c99cb62f3d1be56_u64),
+    (0x3ff4b17dea6db7d7_u64, 0xbc8125b87f2897f0_u64),
+    (0x3ff4bfdad5362a27_u64, 0x3c7d4397afec42e2_u64),
+    (0x3ff4ce41b817c114_u64, 0x3c905e29690abd5d_u64),
+    (0x3ff4dcb299fddd0d_u64, 0x3c98ecdbbc6a7833_u64),
+    (0x3ff4eb2d81d8abff_u64, 0xbc95257d2e5d7a52_u64),
+    (0x3ff4f9b2769d2ca7_u64, 0xbc94b309d25957e3_u64),
+    (0x3ff508417f4531ee_u64, 0x3c7a249b49b7465f_u64),
+    (0x3ff516daa2cf6642_u64, 0xbc8f768569bd93ef_u64),
+    (0x3ff5257de83f4eef_u64, 0xbc7c998d43efef71_u64),
+    (0x3ff5342b569d4f82_u64, 0xbc807abe1db13cad_u64),
+    (0x3ff542e2f4f6ad27_u64, 0x3c87926d192d5f7e_u64),
+    (0x3ff551a4ca5d920f_u64, 0xbc8d689cefede59b_u64),
+    (0x3ff56070dde910d2_u64, 0xbc90fb6e168eebf0_u64),
+    (0x3ff56f4736b527da_u64, 0x3c99bb2c011d93ad_u64),
+    (0x3ff57e27dbe2c4cf_u64, 0xbc90b98c8a57b9c4_u64),
+    (0x3ff58d12d497c7fd_u64, 0x3c8295e15b9a1de8_u64),
+    (0x3ff59c0827ff07cc_u64, 0xbc97e2cee467e60f_u64),
+    (0x3ff5ab07dd485429_u64, 0x3c96324c054647ad_u64),
+    (0x3ff5ba11fba87a03_u64, 0xbc9b77a14c233e1a_u64),
+    (0x3ff5c9268a5946b7_u64, 0x3c3c4b1b816986a2_u64),
+    (0x3ff5d84590998b93_u64, 0xbc9cd6a7a8b45643_u64),
+    (0x3ff5e76f15ad2148_u64, 0x3c9ba6f93080e65e_u64),
+    (0x3ff5f6a320dceb71_u64, 0xbc89eadde3cdcf92_u64),
+    (0x3ff605e1b976dc09_u64, 0xbc93e2429b56de47_u64),
+    (0x3ff6152ae6cdf6f4_u64, 0x3c9e4b3e4ab84c27_u64),
+    (0x3ff6247eb03a5585_u64, 0xbc9383c17e40b497_u64),
+    (0x3ff633dd1d1929fd_u64, 0x3c984710beb964e5_u64),
+    (0x3ff6434634ccc320_u64, 0xbc8c483c759d8933_u64),
+    (0x3ff652b9febc8fb7_u64, 0xbc9ae3d5c9a73e09_u64),
+    (0x3ff6623882552225_u64, 0xbc9bb60987591c34_u64),
+    (0x3ff671c1c70833f6_u64, 0xbc8e8732586c6134_u64),
+    (0x3ff68155d44ca973_u64, 0x3c6038ae44f73e65_u64),
+    (0x3ff690f4b19e9538_u64, 0x3c8804bd9aeb445d_u64),
+    (0x3ff6a09e667f3bcd_u64, 0xbc9bdd3413b26456_u64),
+    (0x3ff6b052fa75173e_u64, 0x3c7a38f52c9a9d0e_u64),
+    (0x3ff6c012750bdabf_u64, 0xbc72895667ff0b0d_u64),
+    (0x3ff6cfdcddd47645_u64, 0x3c9c7aa9b6f17309_u64),
+    (0x3ff6dfb23c651a2f_u64, 0xbc6bbe3a683c88ab_u64),
+    (0x3ff6ef9298593ae5_u64, 0xbc90b9749e1ac8b2_u64),
+    (0x3ff6ff7df9519484_u64, 0xbc883c0f25860ef6_u64),
+    (0x3ff70f7466f42e87_u64, 0x3c59d644d45aa65f_u64),
+    (0x3ff71f75e8ec5f74_u64, 0xbc816e4786887a99_u64),
+    (0x3ff72f8286ead08a_u64, 0xbc920aa02cd62c72_u64),
+    (0x3ff73f9a48a58174_u64, 0xbc90a8d96c65d53c_u64),
+    (0x3ff74fbd35d7cbfd_u64, 0x3c9047fd618a6e1c_u64),
+    (0x3ff75feb564267c9_u64, 0xbc90245957316dd3_u64),
+    (0x3ff77024b1ab6e09_u64, 0x3c9b7877169147f8_u64),
+    (0x3ff780694fde5d3f_u64, 0x3c9866b80a02162d_u64),
+    (0x3ff790b938ac1cf6_u64, 0x3c9349a862aadd3e_u64),
+    (0x3ff7a11473eb0187_u64, 0xbc841577ee04992f_u64),
+    (0x3ff7b17b0976cfdb_u64, 0xbc9bebb58468dc88_u64),
+    (0x3ff7c1ed0130c132_u64, 0x3c9f124cd1164dd6_u64),
+    (0x3ff7d26a62ff86f0_u64, 0x3c91bddbfb72b8b4_u64),
+    (0x3ff7e2f336cf4e62_u64, 0x3c705d02ba15797e_u64),
+    (0x3ff7f3878491c491_u64, 0xbc807f11cf9311ae_u64),
+    (0x3ff80427543e1a12_u64, 0xbc927c86626d972b_u64),
+    (0x3ff814d2add106d9_u64, 0x3c9464370d151d4d_u64),
+    (0x3ff82589994cce13_u64, 0xbc9d4c1dd41532d8_u64),
+    (0x3ff8364c1eb941f7_u64, 0x3c999b9a31df2bd5_u64),
+    (0x3ff8471a4623c7ad_u64, 0xbc88d684a341cdfb_u64),
+    (0x3ff857f4179f5b21_u64, 0xbc5ba748f8b216d0_u64),
+    (0x3ff868d99b4492ed_u64, 0xbc9fc6f89bd4f6ba_u64),
+    (0x3ff879cad931a436_u64, 0x3c85d2d7d2db47bd_u64),
+    (0x3ff88ac7d98a6699_u64, 0x3c9994c2f37cb53a_u64),
+    (0x3ff89bd0a478580f_u64, 0x3c9d53954475202b_u64),
+    (0x3ff8ace5422aa0db_u64, 0x3c96e9f156864b27_u64),
+    (0x3ff8be05bad61778_u64, 0x3c9ecb5efc43446e_u64),
+    (0x3ff8cf3216b5448c_u64, 0xbc70d55e32e9e3aa_u64),
+    (0x3ff8e06a5e0866d9_u64, 0xbc97114a6fc9b2e6_u64),
+    (0x3ff8f1ae99157736_u64, 0x3c85cc13a2e3976c_u64),
+    (0x3ff902fed0282c8a_u64, 0x3c9592ca85fe3fd2_u64),
+    (0x3ff9145b0b91ffc6_u64, 0xbc9dd6792e582524_u64),
+    (0x3ff925c353aa2fe2_u64, 0xbc83455fa639db7f_u64),
+    (0x3ff93737b0cdc5e5_u64, 0xbc675fc781b57ebc_u64),
+    (0x3ff948b82b5f98e5_u64, 0xbc8dc3d6797d2d99_u64),
+    (0x3ff95a44cbc8520f_u64, 0xbc764b7c96a5f039_u64),
+    (0x3ff96bdd9a7670b3_u64, 0xbc5ba5967f19c896_u64),
+    (0x3ff97d829fde4e50_u64, 0xbc9d185b7c1b85d1_u64),
+    (0x3ff98f33e47a22a2_u64, 0x3c7cabdaa24c78ed_u64),
+    (0x3ff9a0f170ca07ba_u64, 0xbc9173bd91cee632_u64),
+    (0x3ff9b2bb4d53fe0d_u64, 0xbc9dd84e4df6d518_u64),
+    (0x3ff9c49182a3f090_u64, 0x3c7c7c46b071f2be_u64),
+    (0x3ff9d674194bb8d5_u64, 0xbc9516bea3dd8233_u64),
+    (0x3ff9e86319e32323_u64, 0x3c7824ca78e64c6e_u64),
+    (0x3ff9fa5e8d07f29e_u64, 0xbc84a9ceaaf1face_u64),
+    (0x3ffa0c667b5de565_u64, 0xbc9359495d1cd533_u64),
+    (0x3ffa1e7aed8eb8bb_u64, 0x3c9c6618ee8be70e_u64),
+    (0x3ffa309bec4a2d33_u64, 0x3c96305c7ddc36ab_u64),
+    (0x3ffa42c980460ad8_u64, 0xbc9aa780589fb120_u64),
+    (0x3ffa5503b23e255d_u64, 0xbc9d2f6edb8d41e1_u64),
+    (0x3ffa674a8af46052_u64, 0x3c650f5630670366_u64),
+    (0x3ffa799e1330b358_u64, 0x3c9bcb7ecac563c7_u64),
+    (0x3ffa8bfe53c12e59_u64, 0xbc94f867b2ba15a9_u64),
+    (0x3ffa9e6b5579fdbf_u64, 0x3c90fac90ef7fd31_u64),
+    (0x3ffab0e521356eba_u64, 0x3c889c31dae94545_u64),
+    (0x3ffac36bbfd3f37a_u64, 0xbc8f9234cae76cd0_u64),
+    (0x3ffad5ff3a3c2774_u64, 0x3c97ef3bb6b1b8e5_u64),
+    (0x3ffae89f995ad3ad_u64, 0x3c97a1cd345dcc81_u64),
+    (0x3ffafb4ce622f2ff_u64, 0xbc94b2fc0f315ecd_u64),
+    (0x3ffb0e07298db666_u64, 0xbc9bdef54c80e425_u64),
+    (0x3ffb20ce6c9a8952_u64, 0x3c94dd024a0756cc_u64),
+    (0x3ffb33a2b84f15fb_u64, 0xbc62805e3084d708_u64),
+    (0x3ffb468415b749b1_u64, 0xbc7f763de9df7c90_u64),
+    (0x3ffb59728de5593a_u64, 0xbc9c71dfbbba6de3_u64),
+    (0x3ffb6c6e29f1c52a_u64, 0x3c92a8f352883f6e_u64),
+    (0x3ffb7f76f2fb5e47_u64, 0xbc75584f7e54ac3b_u64),
+    (0x3ffb928cf22749e4_u64, 0xbc9b721654cb65c6_u64),
+    (0x3ffba5b030a1064a_u64, 0xbc9efcd30e54292e_u64),
+    (0x3ffbb8e0b79a6f1f_u64, 0xbc3f52d1c9696205_u64),
+    (0x3ffbcc1e904bc1d2_u64, 0x3c823dd07a2d9e84_u64),
+    (0x3ffbdf69c3f3a207_u64, 0xbc3c262360ea5b52_u64),
+    (0x3ffbf2c25bd71e09_u64, 0xbc9efdca3f6b9c73_u64),
+    (0x3ffc06286141b33d_u64, 0xbc8d8a5aa1fbca34_u64),
+    (0x3ffc199bdd85529c_u64, 0x3c811065895048dd_u64),
+    (0x3ffc2d1cd9fa652c_u64, 0xbc96e51617c8a5d7_u64),
+    (0x3ffc40ab5fffd07a_u64, 0x3c9b4537e083c60a_u64),
+    (0x3ffc544778fafb22_u64, 0x3c912f072493b5af_u64),
+    (0x3ffc67f12e57d14b_u64, 0x3c92884dff483cad_u64),
+    (0x3ffc7ba88988c933_u64, 0xbc8e76bbbe255559_u64),
+    (0x3ffc8f6d9406e7b5_u64, 0x3c71acbc48805c44_u64),
+    (0x3ffca3405751c4db_u64, 0xbc87f2bed10d08f5_u64),
+    (0x3ffcb720dcef9069_u64, 0x3c7503cbd1e949db_u64),
+    (0x3ffccb0f2e6d1675_u64, 0xbc7d220f86009093_u64),
+    (0x3ffcdf0b555dc3fa_u64, 0xbc8dd83b53829d72_u64),
+    (0x3ffcf3155b5bab74_u64, 0xbc9a08e9b86dff57_u64),
+    (0x3ffd072d4a07897c_u64, 0xbc9cbc3743797a9c_u64),
+    (0x3ffd1b532b08c968_u64, 0x3c955636219a36ee_u64),
+    (0x3ffd2f87080d89f2_u64, 0xbc9d487b719d8578_u64),
+    (0x3ffd43c8eacaa1d6_u64, 0x3c93db53bf5a1614_u64),
+    (0x3ffd5818dcfba487_u64, 0x3c82ed02d75b3707_u64),
+    (0x3ffd6c76e862e6d3_u64, 0x3c5fe87a4a8165a0_u64),
+    (0x3ffd80e316c98398_u64, 0xbc911ec18beddfe8_u64),
+    (0x3ffd955d71ff6075_u64, 0x3c9a052dbb9af6be_u64),
+    (0x3ffda9e603db3285_u64, 0x3c9c2300696db532_u64),
+    (0x3ffdbe7cd63a8315_u64, 0xbc9b76f1926b8be4_u64),
+    (0x3ffdd321f301b460_u64, 0x3c92da5778f018c3_u64),
+    (0x3ffde7d5641c0658_u64, 0xbc9ca5528e79ba8f_u64),
+    (0x3ffdfc97337b9b5f_u64, 0xbc91a5cd4f184b5c_u64),
+    (0x3ffe11676b197d17_u64, 0xbc72b529bd5c7f44_u64),
+    (0x3ffe264614f5a129_u64, 0xbc97b627817a1496_u64),
+    (0x3ffe3b333b16ee12_u64, 0xbc99f4a431fdc68b_u64),
+    (0x3ffe502ee78b3ff6_u64, 0x3c839e8980a9cc8f_u64),
+    (0x3ffe653924676d76_u64, 0xbc863ff87522b735_u64),
+    (0x3ffe7a51fbc74c83_u64, 0x3c92d522ca0c8de2_u64),
+    (0x3ffe8f7977cdb740_u64, 0xbc91089480b054b1_u64),
+    (0x3ffea4afa2a490da_u64, 0xbc9e9c23179c2893_u64),
+    (0x3ffeb9f4867cca6e_u64, 0x3c94832f2293e4f2_u64),
+    (0x3ffecf482d8e67f1_u64, 0xbc9c93f3b411ad8c_u64),
+    (0x3ffee4aaa2188510_u64, 0x3c91c68da487568d_u64),
+    (0x3ffefa1bee615a27_u64, 0x3c9dc7f486a4b6b0_u64),
+    (0x3fff0f9c1cb6412a_u64, 0xbc93220065181d45_u64),
+    (0x3fff252b376bba97_u64, 0x3c93a1a5bf0d8e43_u64),
+    (0x3fff3ac948dd7274_u64, 0xbc795a5a3ed837de_u64),
+    (0x3fff50765b6e4540_u64, 0x3c99d3e12dd8a18b_u64),
+    (0x3fff6632798844f8_u64, 0x3c9fa37b3539343e_u64),
+    (0x3fff7bfdad9cbe14_u64, 0xbc9dbb12d006350a_u64),
+    (0x3fff91d802243c89_u64, 0xbc612ea8a779f689_u64),
+    (0x3fffa7c1819e90d8_u64, 0x3c874853f3a5931e_u64),
+    (0x3fffbdba3692d514_u64, 0xbc79677315098eb6_u64),
+    (0x3fffd3c22b8f71f1_u64, 0x3c62eb74966579e7_u64),
+    (0x3fffe9d96b2a23d9_u64, 0x3c74a6037442fde3_u64),
+];
+
+#[inline(always)]
+fn host_exp_in_range_f64(xd: f64) -> f64 {
+let inv_ln2_256 = f64::from_bits(0x4077_1547_652b_82fe);
+let round_f64 = f64::from_bits(0x4338_0000_0000_0000);
+let ln2_256_hi = f64::from_bits(0x3f66_2e42_fefa_0000);
+let ln2_256_lo = f64::from_bits(0x3cfc_f79a_bc9e_3b3a);
+let c2 = f64::from_bits(0x3fe0_0000_0000_0000);
+let c3 = f64::from_bits(0x3fc5_5555_5555_5555);
+let c4 = f64::from_bits(0x3fa5_5555_5555_5555);
+let kf = (xd * inv_ln2_256 + round_f64) - round_f64;
+let k = kf as i64;
+let r = (xd - kf * ln2_256_hi) - kf * ln2_256_lo;
+let (hi_bits, lo_bits) = HOST_EXP2_J256[(k & 255) as usize];
+let t_hi = f64::from_bits(hi_bits);
+let t_lo = f64::from_bits(lo_bits);
+let p = r + r * r * (c2 + r * (c3 + r * c4));
+let y = t_hi + (t_hi * p + t_lo);
+y * f64::from_bits((((k >> 8) + 1023) as u64) << 52)
+}
+
+#[inline(always)]
+fn host_exp_neg_f64(h: f64) -> f64 {
+let exp_range = f64::from_bits(0x405a_0000_0000_0000);
+let two_exp_range = f64::from_bits(0x406a_0000_0000_0000);
+if h <= exp_range {
+host_exp_in_range_f64(-h)
+} else if h <= two_exp_range {
+host_exp_in_range_f64(-exp_range) * host_exp_in_range_f64(exp_range - h)
+} else {
+0.0
+}
+}
+
+#[inline(always)]
+fn host_ln_wide(x: f64) -> f64 {
+let bits = x.to_bits();
+let mut e = ((bits >> 52) & 0x7ff) as i64 - 1023;
+let mut m = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | (1023u64 << 52));
+if m > f64::from_bits(0x3ff6_a09e_667f_3bcd) {
+m *= 0.5;
+e += 1;
+}
+let z = (m - 1.0) / (m + 1.0);
+let z2 = z * z;
+let mut series = 0.0f64;
+for k in (0..12).rev() {
+series = series * z2 + 1.0 / (2 * k + 1) as f64;
+}
+let ef = e as f64;
+let ln2_hi = f64::from_bits(0x3fe6_2e42_fee0_0000);
+let ln2_lo = f64::from_bits(0x3dea_39ef_3579_3c76);
+ef * ln2_hi + (ef * ln2_lo + 2.0 * z * series)
+}
+
+/// Safe `pow(x, e)` matching `ojas_core::pow_exact` to 0 ULP.
+pub fn host_pow(x: f32, p: f32) -> f32 {
+if !x.is_finite() || !p.is_finite() {
 return f32::NAN;
 }
-if e == 0.0 {
+if p == 0.0 {
 return 1.0;
 }
-if e == 1.0 {
+if p == 1.0 {
 return x;
 }
-if e == 2.0 {
-return x * x;
+if p == 2.0 {
+let xd = f64::from(x);
+return (xd * xd) as f32;
 }
 if x == 0.0 {
-return if e > 0.0 { 0.0 } else { f32::INFINITY };
+return if p > 0.0 { 0.0 } else { f32::INFINITY };
 }
-if x < 0.0 {
-let tr = e.trunc();
-if e != tr {
+let neg = x < 0.0;
+let abs_x = if neg { -f64::from(x) } else { f64::from(x) };
+let sign = if neg {
+let pd = f64::from(p);
+let tr = pd.trunc();
+if pd != tr {
 return f32::NAN;
 }
-let mag = (-x).powf(e);
-if e.abs() < 16_777_216.0 && ((tr as i64) & 1) != 0 {
-return -mag;
+if pd.abs() < 16_777_216.0 && ((tr as i64) & 1) != 0 {
+-1.0f64
+} else {
+1.0f64
 }
-return mag;
-}
-x.powf(e)
+} else {
+1.0f64
+};
+let y = f64::from(p) * host_ln_wide(abs_x);
+let exact_hi = f64::from_bits(0x4056_4000_0000_0000);
+let exact_lo = f64::from_bits(0xc05a_0000_0000_0000);
+let mag = if y > exact_hi {
+f64::INFINITY
+} else if y < exact_lo {
+0.0
+} else {
+host_exp_in_range_f64(y)
+};
+(sign * mag) as f32
 }
 
 /// Bit-exact counter-based SplitMix64 uniform float in `[0, 1)`.
@@ -50,17 +380,73 @@ z ^= z >> 31;
 (z >> 40) as f32 / 16_777_216.0
 }
 
-/// Abramowitz & Stegun 7.1.26 erf approximation (max error < 1.5e-7, pure std).
+/// Deterministic `f64` `tanh(x)` matching `ojas_core::tanh_exact` to 0 ULP.
+pub fn host_tanh(x: f32) -> f32 {
+if x.is_nan() {
+return f32::NAN;
+}
+let xd = f64::from(x);
+let a = xd.abs();
+let t = if a < f64::from_bits(0x3fb9_9999_9999_999a) {
+let a2 = a * a;
+let mut poly = f64::from_bits(0x3f6d_6d3d_0e15_7de0);
+poly = f64::from_bits(0xbf82_26e3_55e6_c23d) + a2 * poly;
+poly = f64::from_bits(0x3f96_64f4_882c_10fa) + a2 * poly;
+poly = f64::from_bits(0xbfab_a1ba_1ba1_ba1c) + a2 * poly;
+poly = f64::from_bits(0x3fc1_1111_1111_1111) + a2 * poly;
+poly = f64::from_bits(0xbfd5_5555_5555_5555) + a2 * poly;
+poly = 1.0 + a2 * poly;
+a * poly
+} else {
+let e = host_exp_neg_f64(2.0 * a);
+(1.0 - e) / (1.0 + e)
+};
+t.copysign(xd) as f32
+}
+
+/// Deterministic `f64` `erf(x)` matching `ojas_core::erf_exact` to 0 ULP.
 pub fn host_erf(x: f32) -> f32 {
-let sign = if x < 0.0 { -1.0f64 } else { 1.0f64 };
-let ax = f64::from(x).abs();
-let t = 1.0 / (1.0 + 0.3275911 * ax);
-let y = 1.0
-- (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t
-+ 0.254829592)
-* t
-* (-ax * ax).exp();
-(sign * y) as f32
+let z = f64::from(x);
+if z.is_nan() {
+return f32::NAN;
+}
+let a = z.abs();
+if a >= f64::from_bits(0x4018_0000_0000_0000) {
+return 1.0f64.copysign(z) as f32;
+}
+let stop = f64::from_bits(0x3c67_0ef5_4646_d497);
+let two_a2 = 2.0 * a * a;
+let mut term = a;
+let mut sum = a;
+let mut denom = 3.0;
+for _ in 0..400 {
+if term <= sum * stop {
+break;
+}
+term = term * two_a2 / denom;
+sum += term;
+denom += 2.0;
+}
+let frac_2_sqrt_pi = f64::from_bits(0x3ff2_0dd7_5042_9b6d);
+let value = (frac_2_sqrt_pi * host_exp_in_range_f64(-(a * a)) * sum).min(1.0);
+value.copysign(z) as f32
+}
+
+/// Overflow-safe `f64` `gelu_tanh_backward` matching `ojas_core::gelu_tanh_backward_exact`.
+pub fn host_gelu_tanh_bwd_scalar(x: f32, g: f32) -> f32 {
+if x.is_nan() {
+return f32::NAN;
+}
+let xd = f64::from(x);
+let sqrt_2_over_pi = f64::from_bits(0x3fe9_8845_33d4_3651);
+let cubic = f64::from_bits(0x3fa6_e4e2_6d48_01f7);
+let u = 2.0 * sqrt_2_over_pi * (xd + cubic * xd * xd * xd);
+let e = host_exp_neg_f64(u.abs());
+let denom = 1.0 + e;
+let s = if u >= 0.0 { 1.0 / denom } else { e / denom };
+let slope = e / (denom * denom);
+let du = 2.0 * sqrt_2_over_pi * (1.0 + 3.0 * cubic * xd * xd);
+(f64::from(g) * (s + xd * slope * du)) as f32
 }
 
 /// Host mirror for `sub_forward`: Elementwise subtraction y = a - b.
@@ -577,7 +963,7 @@ pub fn host_tanh_fwd(
     for i in 0..n {
         let x: f32 = x0[i];
         if !(x).is_finite() { fault = true; }
-        let _y0_v: f32 = (x).tanh();
+        let _y0_v: f32 = host_tanh(x);
         if !_y0_v.is_finite() { fault = true; }
         y0[i] = _y0_v;
     }
@@ -660,7 +1046,7 @@ pub fn host_gelu_tanh_fwd(
         if !(x).is_finite() { fault = true; }
         let x3: f32 = ((x * x) * x);
         let inner: f32 = (0.7978846f32 * (x + (0.044715f32 * x3)));
-        let t: f32 = (inner).tanh();
+        let t: f32 = host_tanh(inner);
         let _y0_v: f32 = ((0.5f32 * x) * (1.0f32 + t));
         if !_y0_v.is_finite() { fault = true; }
         y0[i] = _y0_v;
@@ -680,17 +1066,9 @@ pub fn host_gelu_tanh_bwd(
     for i in 0..n {
         let x: f32 = x0[i];
         let g: f32 = x1[i];
-        if !(x).is_finite() { fault = true; }
-        if !(g).is_finite() { fault = true; }
-        let x2: f32 = (x * x);
-        let x3: f32 = (x2 * x);
-        let inner: f32 = (0.7978846f32 * (x + (0.044715f32 * x3)));
-        let t: f32 = (inner).tanh();
-        let sech2: f32 = (1.0f32 - (t * t));
-        let dinner: f32 = (0.7978846f32 * (1.0f32 + (0.13414499f32 * x2)));
-        let sech2_term: f32 = (if (sech2 == 0.0f32) { 0.0f32 } else { ((0.5f32 * x) * (sech2 * dinner)) });
-        let deriv: f32 = ((0.5f32 * (1.0f32 + t)) + sech2_term);
-        let _y0_v: f32 = (g * deriv);
+        if !x.is_finite() { fault = true; }
+        if !g.is_finite() { fault = true; }
+        let _y0_v: f32 = host_gelu_tanh_bwd_scalar(x, g);
         if !_y0_v.is_finite() { fault = true; }
         y0[i] = _y0_v;
     }
