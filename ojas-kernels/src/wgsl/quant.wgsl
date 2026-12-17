@@ -29,6 +29,40 @@ fn flush_subnormal(x: f32) -> f32 {
     return x;
 }
 
+// Exact fma(scale, code, bias) for bf16 scale/bias and u8 code.
+// scale (<= 8 mantissa bits) * code (<= 8 mantissa bits) fits exactly in f32's
+// 24-bit mantissa, so unfused WGSL fma() (e.g. lavapipe) can only diverge when
+// scale * code overflows f32. Shifting exponents by -16/+16 via u32 bitcasts
+// when |scale| >= 2^112 prevents intermediate overflow while preserving exact
+// single rounding.
+fn exact_fma_bf16(scale: f32, code: f32, bias: f32) -> f32 {
+    let s_u = bitcast<u32>(scale);
+    let s_exp = s_u & 0x7f800000u;
+    if (s_exp >= 0x77800000u && s_exp < 0x7f800000u && code != 0.0) {
+        let b_u = bitcast<u32>(bias);
+        let b_exp = b_u & 0x7f800000u;
+        if (b_exp == 0x7f800000u) {
+            return bias;
+        }
+        let s_scaled = bitcast<f32>(s_u - 0x08000000u);
+        var b_scaled = 0.0;
+        if (b_exp > 0x08000000u) {
+            b_scaled = bitcast<f32>(b_u - 0x08000000u);
+        }
+        let t = fma(s_scaled, code, b_scaled);
+        let t_u = bitcast<u32>(t);
+        let t_exp = t_u & 0x7f800000u;
+        if (t_exp == 0u) {
+            return t;
+        }
+        if (t_exp >= 0x77800000u) {
+            return bitcast<f32>((t_u & 0x80000000u) | 0x7f800000u);
+        }
+        return bitcast<f32>(t_u + 0x08000000u);
+    }
+    return fma(scale, code, bias);
+}
+
 fn fp8_e4m3_to_f32_checked(b: u32) -> f32 {
     let sign = (b & 0x80u) << 24u;
     let exp = (b >> 3u) & 0x0fu;
@@ -86,8 +120,8 @@ fn dequant_affine_bf16_flex(
     let q0 = f32((w >> ((c0 % epw) * bits)) & mask);
     let q1 = f32((w >> ((c1 % epw) * bits)) & mask);
 
-    let v0 = flush_subnormal(fma(s, q0, b));
-    let v1 = flush_subnormal(fma(s, q1, b));
+    let v0 = flush_subnormal(exact_fma_bf16(s, q0, b));
+    let v1 = flush_subnormal(exact_fma_bf16(s, q1, b));
     report(v0);
     report(v1);
     q_out[j] = bf16_bits(bitcast<u32>(v0)) | (bf16_bits(bitcast<u32>(v1)) << 16u);
