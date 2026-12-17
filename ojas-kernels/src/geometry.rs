@@ -673,18 +673,6 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         "gen_attn_bwd_dbias",
         GridKind::Folded("workgroup idx >= Bb * Hb * Tqb * Tk"),
     ),
-    (
-        "gen_attn_bwd_dq_packed",
-        GridKind::Folded("workgroup row >= word 12 (B * H * Tq)"),
-    ),
-    (
-        "gen_attn_bwd_dv_packed",
-        GridKind::Folded("workgroup krow >= B * Hkv * Tk"),
-    ),
-    (
-        "gen_attn_bwd_dk_packed",
-        GridKind::Folded("workgroup krow >= B * Hkv * Tk"),
-    ),
     // spatial.wgsl.
     ("im2col", GridKind::Folded("lane idx >= total")),
     ("col2im", GridKind::Folded("lane idx >= total")),
