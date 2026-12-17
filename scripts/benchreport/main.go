@@ -8,6 +8,7 @@
 //	go run scripts/benchreport/main.go aggregate [-strict] DIR_A DIR_B...  # cross-run direction check
 //	go run scripts/benchreport/main.go plots                     # write site/assets/plots/bench/*.svg and docs/bench-plots.md
 //	go run scripts/benchreport/main.go plots -check              # exit 1 if any chart or the page is stale
+//	go run scripts/benchreport/main.go check-docs [-root DIR]    # exit 1 if public docs quote dirty, noisy, or /tmp/ benchmarks
 //
 // Per-folder summaries (each folder's README names the one it uses):
 //
@@ -64,6 +65,11 @@ func main() {
 		root := fs.String("root", ".", "repository root")
 		fs.Parse(os.Args[2:])
 		os.Exit(runPlots(*root, *check, os.Stdout, os.Stderr))
+	case "check-docs":
+		fs := flag.NewFlagSet("check-docs", flag.ExitOnError)
+		root := fs.String("root", ".", "repository root")
+		fs.Parse(os.Args[2:])
+		os.Exit(runCheckDocs(*root, os.Stdout, os.Stderr))
 	default:
 		if s, ok := summaries[os.Args[1]]; ok {
 			os.Exit(runSummary(s, os.Args[2:], os.Stdout, os.Stderr))
@@ -73,7 +79,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: benchreport aggregate [-strict] OUT_DIR [OUT_DIR...] | plots [-check] [-root DIR] |\n"+
+	fmt.Fprintln(os.Stderr, "usage: benchreport aggregate [-strict] OUT_DIR [OUT_DIR...] | plots [-check] [-root DIR] | check-docs [-root DIR] |\n"+
 		"       bench-ops [-parity FILE] LOG... | cpu-ab OUT_DIR | cpu-ab-linux OUT_DIR | attn-ab AB_TXT |\n"+
 		"       bpe OUT_DIR BASE_LABEL | decode-ab OUT_DIR [KEY] | sweep-fit OUT_DIR")
 	os.Exit(2)
@@ -5419,4 +5425,172 @@ func sweepFit(args []string, w *strings.Builder) (int, error) {
 		}
 	}
 	return problems, nil
+}
+
+// ---------------------------------------------------------------- check-docs provenance gate
+
+var defaultProvenanceDocs = []string{
+	"README.md",
+	"ojas-metal/README.md",
+	"docs/status.md",
+	"site/index.html",
+}
+
+var (
+	reBenchResultRef = regexp.MustCompile(`bench/results/([A-Za-z0-9][A-Za-z0-9._-]*)(?:/([A-Za-z0-9._/-]+))?(?::([0-9,-]+))?`)
+	reDirtyFiles     = regexp.MustCompile(`(?i)dirty files:\s*([0-9]+)`)
+	reTmpScript      = regexp.MustCompile(`(?:^|[\s"'` + "`" + `(>])(/tmp/[A-Za-z0-9._/-]+)`)
+)
+
+func runCheckDocs(root string, stdout, stderr io.Writer) int {
+	violations, err := checkDocs(root, defaultProvenanceDocs)
+	if err != nil {
+		fmt.Fprintf(stderr, "check-docs: %v\n", err)
+		return 1
+	}
+	if len(violations) > 0 {
+		for _, v := range violations {
+			fmt.Fprintln(stderr, v)
+		}
+		return 1
+	}
+	fmt.Fprintf(stdout, "check-docs: ok (%d docs checked)\n", len(defaultProvenanceDocs))
+	return 0
+}
+
+func checkDocs(root string, docFiles []string) ([]string, error) {
+	var violations []string
+	seen := make(map[string]bool)
+	add := func(msg string) {
+		if !seen[msg] {
+			seen[msg] = true
+			violations = append(violations, msg)
+		}
+	}
+
+	for _, doc := range docFiles {
+		docPath := filepath.Join(root, filepath.FromSlash(doc))
+		lines, err := fileLines(docPath)
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", doc, err)
+		}
+		for i, line := range lines {
+			lineNo := i + 1
+			for _, m := range reTmpScript.FindAllStringSubmatch(line, -1) {
+				tmpPath := strings.TrimRight(m[1], ".,;:")
+				add(fmt.Sprintf("%s:%d: uncommitted /tmp/ script path %q", doc, lineNo, tmpPath))
+			}
+			for _, m := range reBenchResultRef.FindAllStringSubmatch(line, -1) {
+				rawRef := m[0]
+				dir := strings.TrimRight(m[1], "./")
+				sub := strings.TrimRight(m[2], "./")
+				lineSpec := m[3]
+				if dir == "" {
+					continue
+				}
+				dirPath := filepath.Join(root, "bench", "results", dir)
+				if info, err := os.Stat(dirPath); err != nil || !info.IsDir() {
+					add(fmt.Sprintf("%s:%d: %s: benchmark directory does not exist", doc, lineNo, rawRef))
+					continue
+				}
+
+				var targets []string
+				targetSeen := make(map[string]bool)
+				addTarget := func(p string) {
+					if !targetSeen[p] {
+						targetSeen[p] = true
+						targets = append(targets, p)
+					}
+				}
+
+				var explicitPath string
+				if sub != "" {
+					explicitPath = filepath.Join(dirPath, filepath.FromSlash(sub))
+					info, err := os.Stat(explicitPath)
+					if err != nil {
+						add(fmt.Sprintf("%s:%d: %s: referenced file does not exist", doc, lineNo, rawRef))
+					} else if !info.IsDir() {
+						addTarget(explicitPath)
+					}
+				}
+				for _, name := range []string{"summary.md", "README.md"} {
+					p := filepath.Join(dirPath, name)
+					if info, err := os.Stat(p); err == nil && !info.IsDir() {
+						addTarget(p)
+					}
+				}
+
+				for _, artPath := range targets {
+					artLines, err := fileLines(artPath)
+					if err != nil {
+						return nil, fmt.Errorf("read %s: %w", artPath, err)
+					}
+					relArt := artPath
+					if rel, err := filepath.Rel(root, artPath); err == nil {
+						relArt = filepath.ToSlash(rel)
+					}
+
+					// 1. Dirty git tree check.
+					for _, al := range artLines {
+						if dm := reDirtyFiles.FindStringSubmatch(al); dm != nil {
+							if n, err := strconv.Atoi(dm[1]); err == nil && n > 0 {
+								add(fmt.Sprintf("%s:%d: %s: %s has dirty git tree (dirty files: %d)", doc, lineNo, rawRef, relArt, n))
+								break
+							}
+						}
+					}
+
+					// 2. Uncommitted /tmp/ script path check in artifact.
+					for _, al := range artLines {
+						if tm := reTmpScript.FindStringSubmatch(al); tm != nil {
+							tmpPath := strings.TrimRight(tm[1], ".,;:")
+							add(fmt.Sprintf("%s:%d: %s: %s references uncommitted /tmp/ path %q", doc, lineNo, rawRef, relArt, tmpPath))
+							break
+						}
+					}
+
+					// 3. Noisy-not-quoted flag check.
+					if lineSpec != "" && artPath == explicitPath {
+						for _, ln := range parseLineSpec(lineSpec) {
+							if ln >= 1 && ln <= len(artLines) && strings.Contains(strings.ToLower(artLines[ln-1]), "noisy - not quoted") {
+								add(fmt.Sprintf("%s:%d: %s: %s:%d is flagged \"noisy - not quoted\"", doc, lineNo, rawRef, relArt, ln))
+							}
+						}
+					} else if lineSpec == "" {
+						for _, al := range artLines {
+							if strings.Contains(strings.ToLower(al), "noisy - not quoted") {
+								add(fmt.Sprintf("%s:%d: %s: %s contains \"noisy - not quoted\" rows", doc, lineNo, rawRef, relArt))
+								break
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return violations, nil
+}
+
+func parseLineSpec(spec string) []int {
+	var out []int
+	for _, part := range strings.Split(spec, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if loStr, hiStr, ok := strings.Cut(part, "-"); ok {
+			lo, err1 := strconv.Atoi(loStr)
+			hi, err2 := strconv.Atoi(hiStr)
+			if err1 == nil && err2 == nil && lo > 0 && hi >= lo {
+				for n := lo; n <= hi; n++ {
+					out = append(out, n)
+				}
+			}
+			continue
+		}
+		if n, err := strconv.Atoi(part); err == nil && n > 0 {
+			out = append(out, n)
+		}
+	}
+	return out
 }

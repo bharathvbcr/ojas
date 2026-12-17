@@ -673,6 +673,12 @@ pub fn register_plugin_loader(loader: Arc<dyn PluginLoader>) {
 /// Configure the trusted root directory from which dynamic plugins may be
 /// loaded. Relative plugin paths are resolved under this directory only.
 pub fn set_plugin_root(path: &str) -> Result<(), String> {
+    if path.len() > crate::INLINE_PATH_MAX {
+        return Err(format!(
+            "plugin root exceeds {} bytes",
+            crate::INLINE_PATH_MAX
+        ));
+    }
     if path.is_empty() || path.contains('\0') {
         return Err("plugin root is empty or contains NUL".to_string());
     }
@@ -711,6 +717,12 @@ pub fn set_expected_ojas_pin(pin: Option<&str>) {
 fn verify_plugin_file(root: &Path, raw: &str) -> Result<VerifiedPluginFile, String> {
     use std::path::Component;
 
+    if raw.len() > crate::INLINE_PATH_MAX {
+        return Err(format!(
+            "cuda plugin: path exceeds {} bytes",
+            crate::INLINE_PATH_MAX
+        ));
+    }
     if raw.is_empty() || raw.contains('\0') {
         return Err("cuda plugin: empty or invalid path".to_string());
     }
@@ -2298,5 +2310,31 @@ mod tests {
         assert!(!has_cuda_plugin());
         reset_plugin_registry_for_tests();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plugin_paths_reject_lengths_exceeding_inline_path_max() {
+        let _guard = crate::tests::guard();
+        reset_plugin_registry_for_tests();
+
+        let oversized_root = "/".to_string() + &"a".repeat(crate::INLINE_PATH_MAX);
+        assert!(oversized_root.len() > crate::INLINE_PATH_MAX);
+        let err = set_plugin_root(&oversized_root).unwrap_err();
+        assert!(
+            err.contains(&crate::INLINE_PATH_MAX.to_string()),
+            "unexpected set_plugin_root error: {err}"
+        );
+
+        let dir = std::env::temp_dir();
+        let oversized_rel = "a".repeat(crate::INLINE_PATH_MAX + 1);
+        let err = verify_plugin_file(&dir, &oversized_rel)
+            .err()
+            .expect("oversized relative path must be rejected");
+        assert!(
+            err.contains(&crate::INLINE_PATH_MAX.to_string()),
+            "unexpected verify_plugin_file error: {err}"
+        );
+
+        reset_plugin_registry_for_tests();
     }
 }

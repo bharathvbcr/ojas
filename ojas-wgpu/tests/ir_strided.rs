@@ -341,6 +341,222 @@ fn execute_ir_propagates_nonfinite_faults_and_f16_overflow() {
     }
 }
 
+fn assert_cpu_nonfinite(res: Result<Vec<Tensor>, OjasError>, label: &str) {
+    assert!(
+        matches!(res, Err(OjasError::NonFinite { .. })),
+        "{label}: expected CPU OjasError::NonFinite, got {res:?}"
+    );
+}
+
+#[test]
+fn execute_ir_nonfinite_parity_cpu_and_wgpu() {
+    let c = cpu();
+
+    // 1. ReduceAll and ReduceAxis across all 4 reduction ops (Sum, Mean, Max, Min)
+    //    and both float (F32, F16, Bf16) and integer (I32, U32) output dtypes,
+    //    for both intermediate NaN (sqrt(-1)) and +Inf (exp(100)).
+    for (fault_kind, vals) in [
+        ("nan_sqrt", vec![1.0f32, -1.0, 2.0, 3.0]),
+        ("inf_exp", vec![0.0f32, 100.0, 1.0, 2.0]),
+    ] {
+        let h_in = Tensor::from_f32(&vals, &[2, 2], host_budget()).unwrap();
+        for rop in [
+            IrReduceOp::Sum,
+            IrReduceOp::Mean,
+            IrReduceOp::Max,
+            IrReduceOp::Min,
+        ] {
+            for out_dtype in [DType::F32, DType::F16, DType::Bf16, DType::I32, DType::U32] {
+                // ReduceAll
+                {
+                    let g = fresh();
+                    let g_in = g.upload(&h_in).unwrap();
+                    let mut bld = IrBuilder::from_tensors("reduce_all_nf", &[&g_in]).unwrap();
+                    let x = bld.input(0);
+                    let faulted = if fault_kind == "nan_sqrt" {
+                        bld.unary(IrUnaryOp::Sqrt, x)
+                    } else {
+                        bld.unary(IrUnaryOp::Exp, x)
+                    };
+                    bld.output_reduce_all(faulted, rop, out_dtype);
+                    let graph = bld.build("reduce_all_nf").unwrap();
+
+                    let label = format!("reduce_all_{fault_kind}_{rop:?}_{out_dtype:?}");
+                    assert_cpu_nonfinite(c.execute_ir("reduce_all_nf", &graph, &[&h_in]), &label);
+                    let g_res = g.execute_ir("reduce_all_nf", &graph, &[&g_in]);
+                    assert_ir_nonfinite(&g, g_res, "reduce_all_nf");
+                }
+
+                // ReduceAxis
+                {
+                    let g = fresh();
+                    let g_in = g.upload(&h_in).unwrap();
+                    let mut bld = IrBuilder::from_tensors("reduce_axis_nf", &[&g_in]).unwrap();
+                    let x = bld.input(0);
+                    let faulted = if fault_kind == "nan_sqrt" {
+                        bld.unary(IrUnaryOp::Sqrt, x)
+                    } else {
+                        bld.unary(IrUnaryOp::Exp, x)
+                    };
+                    bld.output_reduce_axis(faulted, 1, rop, out_dtype);
+                    let graph = bld.build("reduce_axis_nf").unwrap();
+
+                    let label = format!("reduce_axis_{fault_kind}_{rop:?}_{out_dtype:?}");
+                    assert_cpu_nonfinite(c.execute_ir("reduce_axis_nf", &graph, &[&h_in]), &label);
+                    let g_res = g.execute_ir("reduce_axis_nf", &graph, &[&g_in]);
+                    assert_ir_nonfinite(&g, g_res, "reduce_axis_nf");
+                }
+            }
+        }
+    }
+
+    // 2. Elementwise Unary Relu and Sign with intermediate NaN, +Inf, and -Inf
+    //    into F32, I32, and U32 outputs.
+    for uop in [IrUnaryOp::Relu, IrUnaryOp::Sign] {
+        for out_dtype in [DType::F32, DType::I32, DType::U32] {
+            for fault_kind in ["nan_sqrt", "nan_div0", "pos_inf", "neg_inf"] {
+                let g = fresh();
+                let ha = Tensor::from_f32(&[1.0, -4.0, 2.0, 100.0], &[4], host_budget()).unwrap();
+                let hb = Tensor::from_f32(&[1.0, 0.0, 1.0, 1.0], &[4], host_budget()).unwrap();
+                let ga = g.upload(&ha).unwrap();
+                let gb = g.upload(&hb).unwrap();
+
+                let mut bld = IrBuilder::from_tensors("unary_nf", &[&ga, &gb]).unwrap();
+                let x = bld.input(0);
+                let y = bld.input(1);
+                let faulted = match fault_kind {
+                    "nan_sqrt" => bld.unary(IrUnaryOp::Sqrt, x),
+                    "nan_div0" => bld.binary(IrBinaryOp::Div, x, y),
+                    "pos_inf" => bld.unary(IrUnaryOp::Exp, x),
+                    "neg_inf" => {
+                        let ex = bld.unary(IrUnaryOp::Exp, x);
+                        bld.unary(IrUnaryOp::Neg, ex)
+                    }
+                    _ => unreachable!(),
+                };
+                let out = bld.unary(uop, faulted);
+                bld.output_elementwise(out, out_dtype);
+                let graph = bld.build("unary_nf").unwrap();
+
+                let label = format!("elem_{uop:?}_{fault_kind}_{out_dtype:?}");
+                assert_cpu_nonfinite(c.execute_ir("unary_nf", &graph, &[&ha, &hb]), &label);
+                let g_res = g.execute_ir("unary_nf", &graph, &[&ga, &gb]);
+                assert_ir_nonfinite(&g, g_res, "unary_nf");
+            }
+        }
+    }
+
+    // 3. Elementwise Binary Max and Min with NaN / +Inf / -Inf on either side,
+    //    into F32, I32, and U32 outputs.
+    for bop in [IrBinaryOp::Max, IrBinaryOp::Min] {
+        for out_dtype in [DType::F32, DType::I32, DType::U32] {
+            for swap_sides in [false, true] {
+                for fault_kind in ["nan_sqrt", "pos_inf", "neg_inf"] {
+                    let g = fresh();
+                    let ha =
+                        Tensor::from_f32(&[1.0, -4.0, 2.0, 100.0], &[4], host_budget()).unwrap();
+                    let hb = Tensor::from_f32(&[5.0, 5.0, 5.0, 5.0], &[4], host_budget()).unwrap();
+                    let ga = g.upload(&ha).unwrap();
+                    let gb = g.upload(&hb).unwrap();
+
+                    let mut bld = IrBuilder::from_tensors("binary_nf", &[&ga, &gb]).unwrap();
+                    let x = bld.input(0);
+                    let y = bld.input(1);
+                    let faulted = match fault_kind {
+                        "nan_sqrt" => bld.unary(IrUnaryOp::Sqrt, x),
+                        "pos_inf" => bld.unary(IrUnaryOp::Exp, x),
+                        "neg_inf" => {
+                            let ex = bld.unary(IrUnaryOp::Exp, x);
+                            bld.unary(IrUnaryOp::Neg, ex)
+                        }
+                        _ => unreachable!(),
+                    };
+                    let out = if swap_sides {
+                        bld.binary(bop, y, faulted)
+                    } else {
+                        bld.binary(bop, faulted, y)
+                    };
+                    bld.output_elementwise(out, out_dtype);
+                    let graph = bld.build("binary_nf").unwrap();
+
+                    let label = format!("elem_{bop:?}_{fault_kind}_swap{swap_sides}_{out_dtype:?}");
+                    assert_cpu_nonfinite(c.execute_ir("binary_nf", &graph, &[&ha, &hb]), &label);
+                    let g_res = g.execute_ir("binary_nf", &graph, &[&ga, &gb]);
+                    assert_ir_nonfinite(&g, g_res, "binary_nf");
+                }
+            }
+        }
+    }
+
+    // 4. Chained DAG: Sqrt(-1) -> Relu -> Sign -> Max(_, 10.0) -> ReduceAxis(Min) -> I32/U32/F32.
+    for out_dtype in [DType::F32, DType::I32, DType::U32] {
+        let g = fresh();
+        let ha = Tensor::from_f32(&[4.0, -1.0, 9.0, 16.0], &[2, 2], host_budget()).unwrap();
+        let hb = Tensor::from_f32(&[10.0, 10.0, 10.0, 10.0], &[2, 2], host_budget()).unwrap();
+        let ga = g.upload(&ha).unwrap();
+        let gb = g.upload(&hb).unwrap();
+
+        let mut bld = IrBuilder::from_tensors("chained_nan_dag", &[&ga, &gb]).unwrap();
+        let x = bld.input(0);
+        let y = bld.input(1);
+        let sq = bld.unary(IrUnaryOp::Sqrt, x);
+        let rl = bld.unary(IrUnaryOp::Relu, sq);
+        let sg = bld.unary(IrUnaryOp::Sign, rl);
+        let mx = bld.binary(IrBinaryOp::Max, sg, y);
+        bld.output_reduce_axis(mx, 1, IrReduceOp::Min, out_dtype);
+        let graph = bld.build("chained_nan_dag").unwrap();
+
+        assert_cpu_nonfinite(
+            c.execute_ir("chained_nan_dag", &graph, &[&ha, &hb]),
+            &format!("chained_nan_{out_dtype:?}"),
+        );
+        let g_res = g.execute_ir("chained_nan_dag", &graph, &[&ga, &gb]);
+        assert_ir_nonfinite(&g, g_res, "chained_nan_dag");
+    }
+
+    // 5. Finite parity check: Relu, Sign, Max, Min into F32, I32, and U32 outputs match CPU.
+    {
+        let g = gpu();
+        let ha = Tensor::from_f32(&[-3.0, -0.0, 0.0, 2.0, 5.0], &[5], host_budget()).unwrap();
+        let hb = Tensor::from_f32(&[-1.0, 1.0, -2.0, 4.0, 3.0], &[5], host_budget()).unwrap();
+        let ga = up(&ha);
+        let gb = up(&hb);
+
+        let mut bld = IrBuilder::from_tensors("finite_extrema_parity", &[&ga, &gb]).unwrap();
+        let x = bld.input(0);
+        let y = bld.input(1);
+        let rl = bld.unary(IrUnaryOp::Relu, x);
+        let sg = bld.unary(IrUnaryOp::Sign, x);
+        let mx = bld.binary(IrBinaryOp::Max, x, y);
+        let mn = bld.binary(IrBinaryOp::Min, x, y);
+        bld.output_elementwise(rl, DType::F32);
+        bld.output_elementwise(sg, DType::I32);
+        bld.output_elementwise(mx, DType::U32);
+        bld.output_elementwise(mn, DType::F32);
+        let graph = bld.build("finite_extrema_parity").unwrap();
+
+        let c_outs = c
+            .execute_ir("finite_extrema_parity", &graph, &[&ha, &hb])
+            .unwrap();
+        let g_outs = g
+            .execute_ir("finite_extrema_parity", &graph, &[&ga, &gb])
+            .unwrap();
+        for (out_idx, (co, go)) in c_outs.iter().zip(&g_outs).enumerate() {
+            let gh = g.download(go).unwrap();
+            assert_eq!(gh.dtype(), co.dtype());
+            for i in 0..5 {
+                assert_eq!(
+                    gh.read_host_f64_at_elem("finite_extrema_parity", i)
+                        .unwrap(),
+                    co.read_host_f64_at_elem("finite_extrema_parity", i)
+                        .unwrap(),
+                    "output {out_idx} elem {i}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn reduce_axis_16bit_bf16_and_f16_parity_even_and_odd() {
     let g = gpu();

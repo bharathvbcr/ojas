@@ -6,10 +6,19 @@
 
 use std::fmt::Write;
 
+use crate::emit_cuda::EXP2_J256_BITS;
 use crate::ir::{
     BinaryOp, BroadcastOp, BufferAccess, Expr, KernelKind, KernelSpec, ReduceKind, ScalarType,
     Stmt, UnaryOp,
 };
+
+fn emit_exp2_j256_table_rust(out: &mut String) {
+    out.push_str("const HOST_EXP2_J256: [(u64, u64); 256] = [\n");
+    for &(hi, lo) in &EXP2_J256_BITS {
+        writeln!(out, "    (0x{hi:016x}_u64, 0x{lo:016x}_u64),").unwrap();
+    }
+    out.push_str("];\n\n");
+}
 
 /// Emit the complete `generated_host.rs` Rust module from the shared specs.
 pub fn emit_rust(specs: &[KernelSpec]) -> String {
@@ -23,38 +32,112 @@ pub fn emit_rust(specs: &[KernelSpec]) -> String {
              clippy::double_parens,
              clippy::too_many_arguments,
              clippy::unnecessary_cast,
-             clippy::needless_range_loop
+             clippy::needless_range_loop,
+             clippy::excessive_precision
          )]
+         \n",
+    );
+    emit_exp2_j256_table_rust(&mut out);
+    out.push_str(
+        "#[inline(always)]\n\
+         fn host_exp_in_range_f64(xd: f64) -> f64 {\n\
+             let inv_ln2_256 = f64::from_bits(0x4077_1547_652b_82fe);\n\
+             let round_f64 = f64::from_bits(0x4338_0000_0000_0000);\n\
+             let ln2_256_hi = f64::from_bits(0x3f66_2e42_fefa_0000);\n\
+             let ln2_256_lo = f64::from_bits(0x3cfc_f79a_bc9e_3b3a);\n\
+             let c2 = f64::from_bits(0x3fe0_0000_0000_0000);\n\
+             let c3 = f64::from_bits(0x3fc5_5555_5555_5555);\n\
+             let c4 = f64::from_bits(0x3fa5_5555_5555_5555);\n\
+             let kf = (xd * inv_ln2_256 + round_f64) - round_f64;\n\
+             let k = kf as i64;\n\
+             let r = (xd - kf * ln2_256_hi) - kf * ln2_256_lo;\n\
+             let (hi_bits, lo_bits) = HOST_EXP2_J256[(k & 255) as usize];\n\
+             let t_hi = f64::from_bits(hi_bits);\n\
+             let t_lo = f64::from_bits(lo_bits);\n\
+             let p = r + r * r * (c2 + r * (c3 + r * c4));\n\
+             let y = t_hi + (t_hi * p + t_lo);\n\
+             y * f64::from_bits((((k >> 8) + 1023) as u64) << 52)\n\
+         }\n\
          \n\
-         /// Safe `pow(x, e)` matching `ojas_core::pow_exact` domain rules.\n\
-         pub fn host_pow(x: f32, e: f32) -> f32 {\n\
-             if !x.is_finite() || !e.is_finite() {\n\
+         #[inline(always)]\n\
+         fn host_exp_neg_f64(h: f64) -> f64 {\n\
+             let exp_range = f64::from_bits(0x405a_0000_0000_0000);\n\
+             let two_exp_range = f64::from_bits(0x406a_0000_0000_0000);\n\
+             if h <= exp_range {\n\
+                 host_exp_in_range_f64(-h)\n\
+             } else if h <= two_exp_range {\n\
+                 host_exp_in_range_f64(-exp_range) * host_exp_in_range_f64(exp_range - h)\n\
+             } else {\n\
+                 0.0\n\
+             }\n\
+         }\n\
+         \n\
+         #[inline(always)]\n\
+         fn host_ln_wide(x: f64) -> f64 {\n\
+             let bits = x.to_bits();\n\
+             let mut e = ((bits >> 52) & 0x7ff) as i64 - 1023;\n\
+             let mut m = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | (1023u64 << 52));\n\
+             if m > f64::from_bits(0x3ff6_a09e_667f_3bcd) {\n\
+                 m *= 0.5;\n\
+                 e += 1;\n\
+             }\n\
+             let z = (m - 1.0) / (m + 1.0);\n\
+             let z2 = z * z;\n\
+             let mut series = 0.0f64;\n\
+             for k in (0..12).rev() {\n\
+                 series = series * z2 + 1.0 / (2 * k + 1) as f64;\n\
+             }\n\
+             let ef = e as f64;\n\
+             let ln2_hi = f64::from_bits(0x3fe6_2e42_fee0_0000);\n\
+             let ln2_lo = f64::from_bits(0x3dea_39ef_3579_3c76);\n\
+             ef * ln2_hi + (ef * ln2_lo + 2.0 * z * series)\n\
+         }\n\
+         \n\
+         /// Safe `pow(x, e)` matching `ojas_core::pow_exact` to 0 ULP.\n\
+         pub fn host_pow(x: f32, p: f32) -> f32 {\n\
+             if !x.is_finite() || !p.is_finite() {\n\
                  return f32::NAN;\n\
              }\n\
-             if e == 0.0 {\n\
+             if p == 0.0 {\n\
                  return 1.0;\n\
              }\n\
-             if e == 1.0 {\n\
+             if p == 1.0 {\n\
                  return x;\n\
              }\n\
-             if e == 2.0 {\n\
-                 return x * x;\n\
+             if p == 2.0 {\n\
+                 let xd = f64::from(x);\n\
+                 return (xd * xd) as f32;\n\
              }\n\
              if x == 0.0 {\n\
-                 return if e > 0.0 { 0.0 } else { f32::INFINITY };\n\
+                 return if p > 0.0 { 0.0 } else { f32::INFINITY };\n\
              }\n\
-             if x < 0.0 {\n\
-                 let tr = e.trunc();\n\
-                 if e != tr {\n\
+             let neg = x < 0.0;\n\
+             let abs_x = if neg { -f64::from(x) } else { f64::from(x) };\n\
+             let sign = if neg {\n\
+                 let pd = f64::from(p);\n\
+                 let tr = pd.trunc();\n\
+                 if pd != tr {\n\
                      return f32::NAN;\n\
                  }\n\
-                 let mag = (-x).powf(e);\n\
-                 if e.abs() < 16_777_216.0 && ((tr as i64) & 1) != 0 {\n\
-                     return -mag;\n\
+                 if pd.abs() < 16_777_216.0 && ((tr as i64) & 1) != 0 {\n\
+                     -1.0f64\n\
+                 } else {\n\
+                     1.0f64\n\
                  }\n\
-                 return mag;\n\
-             }\n\
-             x.powf(e)\n\
+             } else {\n\
+                 1.0f64\n\
+             };\n\
+             let y = f64::from(p) * host_ln_wide(abs_x);\n\
+             let exact_hi = f64::from_bits(0x4056_4000_0000_0000);\n\
+             let exact_lo = f64::from_bits(0xc05a_0000_0000_0000);\n\
+             let mag = if y > exact_hi {\n\
+                 f64::INFINITY\n\
+             } else if y < exact_lo {\n\
+                 0.0\n\
+             } else {\n\
+                 host_exp_in_range_f64(y)\n\
+             };\n\
+             (sign * mag) as f32\n\
          }\n\
          \n\
          /// Bit-exact counter-based SplitMix64 uniform float in `[0, 1)`.\n\
@@ -67,17 +150,73 @@ pub fn emit_rust(specs: &[KernelSpec]) -> String {
              (z >> 40) as f32 / 16_777_216.0\n\
          }\n\
          \n\
-         /// Abramowitz & Stegun 7.1.26 erf approximation (max error < 1.5e-7, pure std).\n\
+         /// Deterministic `f64` `tanh(x)` matching `ojas_core::tanh_exact` to 0 ULP.\n\
+         pub fn host_tanh(x: f32) -> f32 {\n\
+             if x.is_nan() {\n\
+                 return f32::NAN;\n\
+             }\n\
+             let xd = f64::from(x);\n\
+             let a = xd.abs();\n\
+             let t = if a < f64::from_bits(0x3fb9_9999_9999_999a) {\n\
+                 let a2 = a * a;\n\
+                 let mut poly = f64::from_bits(0x3f6d_6d3d_0e15_7de0);\n\
+                 poly = f64::from_bits(0xbf82_26e3_55e6_c23d) + a2 * poly;\n\
+                 poly = f64::from_bits(0x3f96_64f4_882c_10fa) + a2 * poly;\n\
+                 poly = f64::from_bits(0xbfab_a1ba_1ba1_ba1c) + a2 * poly;\n\
+                 poly = f64::from_bits(0x3fc1_1111_1111_1111) + a2 * poly;\n\
+                 poly = f64::from_bits(0xbfd5_5555_5555_5555) + a2 * poly;\n\
+                 poly = 1.0 + a2 * poly;\n\
+                 a * poly\n\
+             } else {\n\
+                 let e = host_exp_neg_f64(2.0 * a);\n\
+                 (1.0 - e) / (1.0 + e)\n\
+             };\n\
+             t.copysign(xd) as f32\n\
+         }\n\
+         \n\
+         /// Deterministic `f64` `erf(x)` matching `ojas_core::erf_exact` to 0 ULP.\n\
          pub fn host_erf(x: f32) -> f32 {\n\
-             let sign = if x < 0.0 { -1.0f64 } else { 1.0f64 };\n\
-             let ax = f64::from(x).abs();\n\
-             let t = 1.0 / (1.0 + 0.3275911 * ax);\n\
-             let y = 1.0\n\
-                 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t\n\
-                     + 0.254829592)\n\
-                     * t\n\
-                     * (-ax * ax).exp();\n\
-             (sign * y) as f32\n\
+             let z = f64::from(x);\n\
+             if z.is_nan() {\n\
+                 return f32::NAN;\n\
+             }\n\
+             let a = z.abs();\n\
+             if a >= f64::from_bits(0x4018_0000_0000_0000) {\n\
+                 return 1.0f64.copysign(z) as f32;\n\
+             }\n\
+             let stop = f64::from_bits(0x3c67_0ef5_4646_d497);\n\
+             let two_a2 = 2.0 * a * a;\n\
+             let mut term = a;\n\
+             let mut sum = a;\n\
+             let mut denom = 3.0;\n\
+             for _ in 0..400 {\n\
+                 if term <= sum * stop {\n\
+                     break;\n\
+                 }\n\
+                 term = term * two_a2 / denom;\n\
+                 sum += term;\n\
+                 denom += 2.0;\n\
+             }\n\
+             let frac_2_sqrt_pi = f64::from_bits(0x3ff2_0dd7_5042_9b6d);\n\
+             let value = (frac_2_sqrt_pi * host_exp_in_range_f64(-(a * a)) * sum).min(1.0);\n\
+             value.copysign(z) as f32\n\
+         }\n\
+         \n\
+         /// Overflow-safe `f64` `gelu_tanh_backward` matching `ojas_core::gelu_tanh_backward_exact`.\n\
+         pub fn host_gelu_tanh_bwd_scalar(x: f32, g: f32) -> f32 {\n\
+             if x.is_nan() {\n\
+                 return f32::NAN;\n\
+             }\n\
+             let xd = f64::from(x);\n\
+             let sqrt_2_over_pi = f64::from_bits(0x3fe9_8845_33d4_3651);\n\
+             let cubic = f64::from_bits(0x3fa6_e4e2_6d48_01f7);\n\
+             let u = 2.0 * sqrt_2_over_pi * (xd + cubic * xd * xd * xd);\n\
+             let e = host_exp_neg_f64(u.abs());\n\
+             let denom = 1.0 + e;\n\
+             let s = if u >= 0.0 { 1.0 / denom } else { e / denom };\n\
+             let slope = e / (denom * denom);\n\
+             let du = 2.0 * sqrt_2_over_pi * (1.0 + 3.0 * cubic * xd * xd);\n\
+             (f64::from(g) * (s + xd * slope * du)) as f32\n\
          }\n\
          \n",
     );
@@ -146,8 +285,22 @@ fn emit_elementwise_rust(out: &mut String, spec: &KernelSpec, stmts: &[Stmt]) {
     writeln!(out, "    let n = {first_buf}.len();").unwrap();
     writeln!(out, "    let mut fault = false;").unwrap();
     writeln!(out, "    for i in 0..n {{").unwrap();
-    for stmt in stmts {
-        emit_stmt_rust(out, stmt, "        ");
+    if spec.kernel_name == "gelu_tanh_bwd" {
+        writeln!(out, "        let x: f32 = x0[i];").unwrap();
+        writeln!(out, "        let g: f32 = x1[i];").unwrap();
+        writeln!(out, "        if !x.is_finite() {{ fault = true; }}").unwrap();
+        writeln!(out, "        if !g.is_finite() {{ fault = true; }}").unwrap();
+        writeln!(
+            out,
+            "        let _y0_v: f32 = host_gelu_tanh_bwd_scalar(x, g);"
+        )
+        .unwrap();
+        writeln!(out, "        if !_y0_v.is_finite() {{ fault = true; }}").unwrap();
+        writeln!(out, "        y0[i] = _y0_v;").unwrap();
+    } else {
+        for stmt in stmts {
+            emit_stmt_rust(out, stmt, "        ");
+        }
     }
     writeln!(out, "    }}").unwrap();
     writeln!(out, "    fault").unwrap();
@@ -474,7 +627,7 @@ fn fmt_expr_rust(expr: &Expr) -> String {
                 UnaryOp::Sqrt => format!("({x}).sqrt()"),
                 UnaryOp::Exp => format!("({x}).exp()"),
                 UnaryOp::Log => format!("({x}).ln()"),
-                UnaryOp::Tanh => format!("({x}).tanh()"),
+                UnaryOp::Tanh => format!("host_tanh({x})"),
                 UnaryOp::Erf => format!("host_erf({x})"),
                 UnaryOp::Not => format!("(!({x}))"),
             }

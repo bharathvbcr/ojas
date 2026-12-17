@@ -250,6 +250,22 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         GridKind::Folded("lane i >= word 0 (channels * width)"),
     ),
     (
+        "conv1d_packed_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "conv1d_packed_dpre",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "conv1d_packed_dx",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "conv1d_packed_dw",
+        GridKind::Folded("lane i >= word 0 (channels * width)"),
+    ),
+    (
         "gated_rms_fwd",
         GridKind::Folded("workgroup row >= word 0 (rows)"),
     ),

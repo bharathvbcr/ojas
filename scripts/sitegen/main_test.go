@@ -1596,6 +1596,48 @@ func TestReferenceCSSCopyButtonTargetSize(t *testing.T) {
 	}
 }
 
+func TestReferenceCSSProseOverflowWrap(t *testing.T) {
+	cssPath := "site/assets/reference.css"
+	raw, err := os.ReadFile(cssPath)
+	if err != nil {
+		raw, err = os.ReadFile(filepath.Join("..", "..", cssPath))
+	}
+	if err != nil {
+		t.Fatalf("read %s: %v", cssPath, err)
+	}
+	css := string(raw)
+
+	findRule := func(selector string) string {
+		t.Helper()
+		prefix := selector + " {"
+		for _, line := range strings.Split(css, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, prefix) {
+				return trimmed
+			}
+		}
+		t.Fatalf("missing CSS rule for %q in %s", selector, cssPath)
+		return ""
+	}
+
+	proseRule := findRule(".prose-ojas")
+	if !strings.Contains(proseRule, "overflow-wrap: break-word") {
+		t.Errorf(".prose-ojas missing overflow-wrap: break-word: %s", proseRule)
+	}
+
+	inlineCodeRule := findRule(".prose-ojas code")
+	if !strings.Contains(inlineCodeRule, "overflow-wrap: anywhere") {
+		t.Errorf(".prose-ojas code missing overflow-wrap: anywhere: %s", inlineCodeRule)
+	}
+
+	preCodeRule := findRule(".prose-ojas pre code")
+	for _, want := range []string{"overflow-wrap: normal", "white-space: pre"} {
+		if !strings.Contains(preCodeRule, want) {
+			t.Errorf(".prose-ojas pre code missing %q: %s", want, preCodeRule)
+		}
+	}
+}
+
 func TestBlocksSingleAndExtraH1(t *testing.T) {
 	t.Run("single H1 with fenced comment", func(t *testing.T) {
 		md := "# Page Title\n\nIntro paragraph.\n\n```sh\n# not a heading\n```\n\n## First Section\n"
