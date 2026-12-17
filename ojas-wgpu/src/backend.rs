@@ -2328,6 +2328,10 @@ impl WgpuBackend {
         let vb = bind(op, &mut job, &vv)?;
         let gb = bind(op, &mut job, &gv)?;
         let betab = bind(op, &mut job, &bv)?;
+        let sb_in = match &sv {
+            Some(s) => Some(bind(op, &mut job, s)?),
+            None => None,
+        };
         let tok = job.scratch((tok_elems as u64) * 4)?;
         let rs = job.scratch((rows as u64) * 16)?;
         job.dispatch(
@@ -2369,13 +2373,13 @@ impl WgpuBackend {
         let lanes_u = u(op, bh * d.value_dim)?;
         let state_u = u(op, state_per_seg)?;
         for (seg_idx, &(seg_start, seg_end, ck_base)) in segments.iter().enumerate() {
-            match &sv {
-                Some(s) => {
-                    let sb_in = bind(op, &mut job, s)?;
+            match &sb_in {
+                Some(sb) => {
+                    let src_off = u(op, seg_idx * state_per_seg)?;
                     job.dispatch(
                         &GDN_INIT,
-                        &[state_u, 1, 0, 0],
-                        &[&sb_in, state_buf],
+                        &[state_u, 1, src_off, 0],
+                        &[sb, state_buf],
                         state_grid,
                     )?;
                 }
@@ -2492,6 +2496,7 @@ impl WgpuBackend {
         let dov = self.placed(op, grad_output)?;
         let dfv = grad_final_state.map(|s| self.placed(op, s)).transpose()?;
         self.gdn_caps(op, &d)?;
+        let packed = inputs.cu_seqlens.is_some();
         let segments: Vec<(usize, usize, usize)> = match inputs.cu_seqlens {
             None => vec![(0, d.seq, 0)],
             Some(cu) => {
@@ -2510,6 +2515,7 @@ impl WgpuBackend {
         let rows = d.rows();
         let tok_elems = product(op, &[rows, 2 * d.key_dim + d.value_dim + 2])?;
         let state = product(op, &[bh, d.key_dim, d.value_dim])?;
+        let total_state = product(op, &d.state_shape())?;
         let ck_stride = d.seq.min(GDN_CHECKPOINT_TOKENS);
         self.fits(op, tok_elems)?;
         self.fits(op, product(op, &[rows, 4])?)?;
@@ -2565,18 +2571,19 @@ impl WgpuBackend {
         // the CPU's operand scan refuses it.
         if let Some(s) = &sv {
             let sb = bind(op, &mut job, s)?;
-            self.check_finite(op, &mut job, &sb, state)?;
+            self.check_finite(op, &mut job, &sb, total_state)?;
         }
         let tok = job.scratch((tok_elems as u64) * 4)?;
         let dtok = job.scratch((tok_elems as u64) * 4)?;
         let rs = job.scratch((rows as u64) * 16)?;
-        let ds_tmp = match &ds0 {
-            Some(_) => None,
-            None => Some(job.scratch((state as u64) * 4)?),
+        let ds_tmp = if packed || ds0.is_none() {
+            Some(job.scratch((state as u64) * 4)?)
+        } else {
+            None
         };
-        let ds: &dyn Binding = match (&ds0, &ds_tmp) {
-            (Some((_, b)), _) => b,
-            (None, Some(t)) => t,
+        let ds: &dyn Binding = match (&ds_tmp, &ds0) {
+            (Some(t), _) => t,
+            (None, Some((_, b))) => b,
             (None, None) => return Err(shape(op, "no state gradient buffer")),
         };
         job.dispatch(
@@ -2799,11 +2806,17 @@ impl WgpuBackend {
                     }
                 }
             }
+            if packed {
+                if let Some((_, b)) = &ds0 {
+                    let dst_off = u(op, seg_idx * state)?;
+                    job.dispatch(&GDN_INIT, &[state_u, 1, 0, dst_off], &[ds, b], state_grid)?;
+                }
+            }
         }
         // The CPU scans the initial-state gradient like its other outputs; with no
         // initial state the gradient is scratch and is not an output.
         if let Some((_, b)) = &ds0 {
-            self.check_finite(op, &mut job, b, state)?;
+            self.check_finite(op, &mut job, b, total_state)?;
         }
         let dims = [u(op, rows)?, u(op, d.key_dim)?, u(op, d.value_dim)?];
         job.dispatch(

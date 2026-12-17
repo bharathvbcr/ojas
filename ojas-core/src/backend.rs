@@ -1242,8 +1242,9 @@ pub struct GdnInputs<'a> {
     /// Initial state (`initial_state`).
     pub initial_state: Option<&'a Tensor>,
     /// Cumulative segment lengths `[0, T_0, T_0 + T_1, ..., T]` for packed
-    /// multi-sequence GDN scans (`B == 1`, `initial_state == None`). When `Some`,
-    /// the recurrent state resets to zero at every segment boundary in `cu_seqlens`.
+    /// multi-sequence GDN scans (`B == 1`). When `Some`, each segment starts
+    /// from its slice of `initial_state` (`[segments, H, Dk, Dv]`) or zeros
+    /// when `initial_state` is `None`.
     pub cu_seqlens: Option<&'a [u32]>,
 }
 
