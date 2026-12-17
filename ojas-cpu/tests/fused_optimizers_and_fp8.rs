@@ -2,9 +2,10 @@
 //! F16/FP8 casts, and AutocastMode::F16 / AutocastMode::Fp8 delayed scaling on CPU.
 
 use ojas_core::{
-    AdagradBatchEntry, AdagradConfig, AdamBatchEntry, AdamConfig, AttentionOpts, Autocast,
-    AutocastMode, BackendCore, BackendModule, BackendOptim, Budget, Conv2dParams, DType,
-    Fp8DelayedScalingConfig, Numerics, OjasError, RMSpropBatchEntry, RMSpropConfig, Tensor,
+    AdagradBatchEntry, AdagradConfig, AdamBatchEntry, AdamConfig, AffineSpec, AttentionOpts,
+    Autocast, AutocastMode, BackendCore, BackendFloat, BackendModule, BackendOptim, Budget,
+    CeChunk, CeGrads, Conv2dParams, ConvTranspose2dParams, DType, Fp8DelayedScalingConfig,
+    Numerics, OjasError, RMSpropBatchEntry, RMSpropConfig, Tensor,
 };
 use ojas_cpu::CpuBackend;
 
@@ -642,4 +643,449 @@ fn fp8_delayed_scaling_covers_matmul_attention_sdpa_and_conv2d() {
     ac.step_fp8_scaling().unwrap();
     assert!((ac.fp8_scale_for("conv2d_forward.input").unwrap() - 0.448).abs() < 1e-4);
     assert!(ac.fp8_scale_for("conv2d_backward.grad_output").unwrap() > 1.0);
+}
+
+#[test]
+fn fp8_pointwise_ops_stay_f32_and_subsequent_linear_quantizes() {
+    let budget = Budget::new(1 << 24);
+    let cpu = CpuBackend::new(budget.clone());
+    let cfg = Fp8DelayedScalingConfig {
+        history_len: 4,
+        margin: 0,
+        ..Fp8DelayedScalingConfig::default()
+    };
+
+    // 1) Large activations (> 448.0) through linear_forward -> pointwise ops -> second linear_forward.
+    let ac = Autocast::with_fp8_scaling(cpu.clone(), cfg).unwrap();
+    ac.record_fp8_amax("linear_forward.input", 1000.0).unwrap();
+    ac.record_fp8_amax("linear_forward.output", 1000.0).unwrap();
+    ac.step_fp8_scaling().unwrap();
+
+    let x_large = Tensor::from_f32(&[1000.0, 1000.0, 1000.0, 1000.0], &[2, 2], &budget).unwrap();
+    let w_id = Tensor::from_f32(&[1.0, 0.0, 0.0, 1.0], &[2, 2], &budget).unwrap();
+
+    let (lin1, silu, relu, gelu, prod, added) = {
+        let _guard = ac.autocast_region(AutocastMode::Fp8).unwrap();
+        let lin1 = ac.linear_forward(&x_large, &w_id).unwrap();
+        let silu = ac.silu_forward(&lin1).unwrap();
+        let relu = ac.relu_forward(&lin1).unwrap();
+        let gelu = ac.gelu_erf_forward(&lin1).unwrap();
+        let prod = ac.mul_forward(&lin1, &lin1).unwrap();
+        let added = ac.residual_add_forward(&lin1, &lin1).unwrap();
+        (lin1, silu, relu, gelu, prod, added)
+    };
+
+    let lin1_val = lin1.to_f32_vec().unwrap()[0];
+    assert!(
+        (lin1_val - 1000.0).abs() <= 32.0,
+        "linear_forward output should be ~1000.0, got {lin1_val}"
+    );
+    for (name, t, expected) in [
+        ("silu_forward", &silu, lin1_val),
+        ("relu_forward", &relu, lin1_val),
+        ("gelu_erf_forward", &gelu, lin1_val),
+        ("mul_forward", &prod, lin1_val * lin1_val),
+        ("residual_add_forward", &added, lin1_val * 2.0),
+    ] {
+        assert_eq!(t.dtype(), DType::F32, "{name} must stay F32");
+        let v = t.to_f32_vec().unwrap()[0];
+        assert!(
+            v > 448.0 && (v - expected).abs() / expected.abs().max(1.0) < 1e-4,
+            "{name} must preserve scaled value ~{expected} without clamping to 448.0, got {v}"
+        );
+    }
+
+    // A second linear_forward consuming the untagged pointwise output must quantize it
+    // via round_fp8_scaled rather than skipping quantization.
+    let ac_next = Autocast::with_fp8_scaling(cpu.clone(), cfg).unwrap();
+    {
+        let _guard = ac_next.autocast_region(AutocastMode::Fp8).unwrap();
+        // With fresh scale=1.0, round_fp8_scaled quantizes silu (~1000.0) and clamps to 448.0
+        // while recording amax ~1000.0 under linear_forward.input.
+        let lin2_unscaled = ac_next.linear_forward(&silu, &w_id).unwrap();
+        assert_eq!(
+            lin2_unscaled.to_f32_vec().unwrap()[0],
+            448.0,
+            "second linear_forward must quantize untagged pointwise input instead of skipping"
+        );
+    }
+    ac_next.step_fp8_scaling().unwrap();
+    let recorded_scale = ac_next.fp8_scale_for("linear_forward.input").unwrap();
+    assert!(
+        (recorded_scale - (448.0 / lin1_val)).abs() < 1e-2,
+        "second linear_forward must record amax of pointwise output, got scale {recorded_scale}"
+    );
+    // Warm up output scale as well and verify scaled second linear_forward preserves ~1000.0.
+    {
+        let _guard = ac_next.autocast_region(AutocastMode::Fp8).unwrap();
+        let _ = ac_next.linear_forward(&silu, &w_id).unwrap();
+    }
+    ac_next.step_fp8_scaling().unwrap();
+    {
+        let _guard = ac_next.autocast_region(AutocastMode::Fp8).unwrap();
+        let lin2_scaled = ac_next.linear_forward(&silu, &w_id).unwrap();
+        let v = lin2_scaled.to_f32_vec().unwrap()[0];
+        assert!(
+            (v - lin1_val).abs() <= 64.0,
+            "scaled second linear_forward must preserve ~{lin1_val}, got {v}"
+        );
+    }
+
+    // 2) Small activations (< 2^-10) through linear_forward -> pointwise ops must not flush to 0.0.
+    let ac_small = Autocast::with_fp8_scaling(cpu, cfg).unwrap();
+    ac_small
+        .record_fp8_amax("linear_forward.input", 1e-4)
+        .unwrap();
+    ac_small
+        .record_fp8_amax("linear_forward.output", 1e-4)
+        .unwrap();
+    ac_small.step_fp8_scaling().unwrap();
+
+    let x_small = Tensor::from_f32(&[1e-4, 1e-4, 1e-4, 1e-4], &[2, 2], &budget).unwrap();
+    let (s_silu, s_relu, s_gelu, s_mul, s_add) = {
+        let _guard = ac_small.autocast_region(AutocastMode::Fp8).unwrap();
+        let lin = ac_small.linear_forward(&x_small, &w_id).unwrap();
+        (
+            ac_small.silu_forward(&lin).unwrap(),
+            ac_small.relu_forward(&lin).unwrap(),
+            ac_small.gelu_erf_forward(&lin).unwrap(),
+            ac_small.mul_forward(&lin, &lin).unwrap(),
+            ac_small.residual_add_forward(&lin, &lin).unwrap(),
+        )
+    };
+    for (name, t) in [
+        ("silu_forward", &s_silu),
+        ("relu_forward", &s_relu),
+        ("gelu_erf_forward", &s_gelu),
+        ("mul_forward", &s_mul),
+        ("residual_add_forward", &s_add),
+    ] {
+        assert_eq!(t.dtype(), DType::F32, "{name} must stay F32");
+        let v = t.to_f32_vec().unwrap()[0];
+        assert!(
+            v > 0.0,
+            "{name} must not flush small FP8 activation (< 2^-10) to 0.0, got {v}"
+        );
+    }
+}
+
+#[test]
+fn fp8_delayed_scaling_covers_all_13_migrated_matmul_ops() {
+    let budget = Budget::new(1 << 24);
+    let cpu = CpuBackend::new(budget.clone());
+    let ac = Autocast::with_fp8_scaling(
+        cpu,
+        Fp8DelayedScalingConfig {
+            history_len: 4,
+            margin: 0,
+            ..Fp8DelayedScalingConfig::default()
+        },
+    )
+    .unwrap();
+
+    // 1 & 2) linear_bias_forward and linear_bias_backward
+    let x_large = Tensor::from_f32(&[1000.0, 0.0, 0.0, 1000.0], &[2, 2], &budget).unwrap();
+    let w_id = Tensor::from_f32(&[1.0, 0.0, 0.0, 1.0], &[2, 2], &budget).unwrap();
+    let bias_zero = Tensor::from_f32(&[0.0, 0.0], &[2], &budget).unwrap();
+    let g_large = Tensor::from_f32(&[1000.0, 0.0, 0.0, 1000.0], &[2, 2], &budget).unwrap();
+    for _ in 0..2 {
+        let _guard = ac.autocast_region(AutocastMode::Fp8).unwrap();
+        let _ = ac.linear_bias_forward(&x_large, &w_id, &bias_zero).unwrap();
+        let _ = ac
+            .linear_bias_backward(&x_large, &w_id, &bias_zero, &g_large)
+            .unwrap();
+        drop(_guard);
+        ac.step_fp8_scaling().unwrap();
+    }
+    assert!((ac.fp8_scale_for("linear_bias_forward.input").unwrap() - 0.448).abs() < 1e-3);
+    assert!(
+        (ac.fp8_scale_for("linear_bias_backward.grad_output")
+            .unwrap()
+            - 0.448)
+            .abs()
+            < 1e-3
+    );
+    {
+        let _guard = ac.autocast_region(AutocastMode::Fp8).unwrap();
+        let out = ac.linear_bias_forward(&x_large, &w_id, &bias_zero).unwrap();
+        assert!((out.to_f32_vec().unwrap()[0] - 1000.0).abs() <= 32.0);
+        let grad = ac
+            .linear_bias_backward(&x_large, &w_id, &bias_zero, &g_large)
+            .unwrap();
+        assert!((grad.input.to_f32_vec().unwrap()[0] - 1000.0).abs() <= 32.0);
+        assert_eq!(grad.weight.dtype(), DType::F32);
+        assert_eq!(grad.bias.dtype(), DType::F32);
+    }
+
+    // 3 & 4) conv_transpose2d_forward and conv_transpose2d_backward
+    let ct_in = Tensor::from_f32(&[1000.0, 0.0, 0.0, 1000.0], &[1, 1, 2, 2], &budget).unwrap();
+    let ct_w = Tensor::from_f32(&[1.0], &[1, 1, 1, 1], &budget).unwrap();
+    let ct_b = Tensor::from_f32(&[0.0], &[1], &budget).unwrap();
+    let ct_g = Tensor::from_f32(&[1000.0, 0.0, 0.0, 1000.0], &[1, 1, 2, 2], &budget).unwrap();
+    let ct_params = ConvTranspose2dParams {
+        stride: [1, 1],
+        padding: [0, 0],
+        output_padding: [0, 0],
+    };
+    for _ in 0..2 {
+        let _guard = ac.autocast_region(AutocastMode::Fp8).unwrap();
+        let _ = ac
+            .conv_transpose2d_forward(&ct_in, &ct_w, Some(&ct_b), ct_params)
+            .unwrap();
+        let _ = ac
+            .conv_transpose2d_backward(&ct_in, &ct_w, Some(&ct_b), &ct_g, ct_params)
+            .unwrap();
+        drop(_guard);
+        ac.step_fp8_scaling().unwrap();
+    }
+    assert!((ac.fp8_scale_for("conv_transpose2d_forward.input").unwrap() - 0.448).abs() < 1e-3);
+    assert!(
+        (ac.fp8_scale_for("conv_transpose2d_backward.grad_output")
+            .unwrap()
+            - 0.448)
+            .abs()
+            < 1e-3
+    );
+    {
+        let _guard = ac.autocast_region(AutocastMode::Fp8).unwrap();
+        let out = ac
+            .conv_transpose2d_forward(&ct_in, &ct_w, Some(&ct_b), ct_params)
+            .unwrap();
+        assert!((out.to_f32_vec().unwrap()[0] - 1000.0).abs() <= 32.0);
+        let grad = ac
+            .conv_transpose2d_backward(&ct_in, &ct_w, Some(&ct_b), &ct_g, ct_params)
+            .unwrap();
+        assert!((grad.input.to_f32_vec().unwrap()[0] - 1000.0).abs() <= 32.0);
+        assert_eq!(grad.weight.dtype(), DType::F32);
+        assert_eq!(grad.bias.unwrap().dtype(), DType::F32);
+    }
+
+    // 5, 6, 7, 8) per_head_sigmoid_gate_{forward,backward,forward_saving,backward_saved}
+    // Shapes: input [B=1, T=1, C=2], weight [H=1, C=2], bias [H=1], attn_out [B=1, T=1, H=1, D=2].
+    let gate_in = Tensor::from_f32(&[0.0, 0.0], &[1, 1, 2], &budget).unwrap();
+    let gate_w = Tensor::from_f32(&[0.0, 0.0], &[1, 2], &budget).unwrap();
+    let gate_b = Tensor::from_f32(&[10.0], &[1], &budget).unwrap(); // sigmoid(10) ≈ 1.0
+    let gate_attn = Tensor::from_f32(&[1000.0, -1000.0], &[1, 1, 1, 2], &budget).unwrap();
+    let gate_g = Tensor::from_f32(&[1000.0, -1000.0], &[1, 1, 1, 2], &budget).unwrap();
+    let mut saved_scales = None;
+    for _ in 0..2 {
+        let _guard = ac.autocast_region(AutocastMode::Fp8).unwrap();
+        let _ = ac
+            .per_head_sigmoid_gate_forward(&gate_in, &gate_w, &gate_b, &gate_attn)
+            .unwrap();
+        let _ = ac
+            .per_head_sigmoid_gate_backward(&gate_in, &gate_w, &gate_b, &gate_attn, &gate_g)
+            .unwrap();
+        let (_, scales) = ac
+            .per_head_sigmoid_gate_forward_saving(&gate_in, &gate_w, &gate_b, &gate_attn)
+            .unwrap();
+        let scales = scales.unwrap();
+        let _ = ac
+            .per_head_sigmoid_gate_backward_saved(
+                &gate_in, &gate_w, &gate_b, &gate_attn, &gate_g, &scales,
+            )
+            .unwrap();
+        saved_scales = Some(scales);
+        drop(_guard);
+        ac.step_fp8_scaling().unwrap();
+    }
+    for key in [
+        "per_head_sigmoid_gate_forward.attn_out",
+        "per_head_sigmoid_gate_backward.grad_output",
+        "per_head_sigmoid_gate_forward_saving.attn_out",
+        "per_head_sigmoid_gate_backward_saved.grad_output",
+    ] {
+        let s = ac.fp8_scale_for(key).unwrap();
+        assert!(
+            (s - 0.448).abs() < 1e-3,
+            "expected ~0.448 for {key}, got {s}"
+        );
+    }
+    {
+        let _guard = ac.autocast_region(AutocastMode::Fp8).unwrap();
+        let out = ac
+            .per_head_sigmoid_gate_forward(&gate_in, &gate_w, &gate_b, &gate_attn)
+            .unwrap();
+        assert!((out.to_f32_vec().unwrap()[0] - 1000.0).abs() <= 32.0);
+        let (out_s, _) = ac
+            .per_head_sigmoid_gate_forward_saving(&gate_in, &gate_w, &gate_b, &gate_attn)
+            .unwrap();
+        assert!((out_s.to_f32_vec().unwrap()[0] - 1000.0).abs() <= 32.0);
+        let grad = ac
+            .per_head_sigmoid_gate_backward(&gate_in, &gate_w, &gate_b, &gate_attn, &gate_g)
+            .unwrap();
+        assert!((grad.attn_out.to_f32_vec().unwrap()[0] - 1000.0).abs() <= 32.0);
+        assert_eq!(grad.weight.dtype(), DType::F32);
+        assert_eq!(grad.bias.dtype(), DType::F32);
+        let grad_s = ac
+            .per_head_sigmoid_gate_backward_saved(
+                &gate_in,
+                &gate_w,
+                &gate_b,
+                &gate_attn,
+                &gate_g,
+                saved_scales.as_ref().unwrap(),
+            )
+            .unwrap();
+        assert!((grad_s.attn_out.to_f32_vec().unwrap()[0] - 1000.0).abs() <= 32.0);
+        assert_eq!(grad_s.weight.dtype(), DType::F32);
+        assert_eq!(grad_s.bias.dtype(), DType::F32);
+    }
+
+    // 9) linear_cross_entropy_mean
+    let lce_in = Tensor::from_f32(&[1000.0, 0.0, 0.0, 1000.0], &[2, 2], &budget).unwrap();
+    let lce_w = Tensor::from_f32(&[0.001, 0.0, 0.0, 0.001], &[2, 2], &budget).unwrap();
+    let lce_targets = Tensor::from_u32(&[0, 1], &[2], &budget).unwrap();
+    for _ in 0..2 {
+        let _guard = ac.autocast_region(AutocastMode::Fp8).unwrap();
+        let res = ac
+            .linear_cross_entropy_mean(
+                &lce_in,
+                &lce_w,
+                &lce_targets,
+                None,
+                CeChunk { rows: 2, cols: 2 },
+                CeGrads {
+                    input: true,
+                    weight: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(res.grad_weight.unwrap().dtype(), DType::F32);
+        drop(_guard);
+        ac.step_fp8_scaling().unwrap();
+    }
+    assert!((ac.fp8_scale_for("linear_cross_entropy_mean.input").unwrap() - 0.448).abs() < 1e-3);
+    assert!(
+        ac.fp8_scale_for("linear_cross_entropy_mean.weight")
+            .unwrap()
+            > 1.0
+    );
+    assert!(
+        ac.fp8_scale_for("linear_cross_entropy_mean.grad_input")
+            .unwrap()
+            > 1.0
+    );
+
+    // 10) cached_attention_forward
+    let ca_q = Tensor::from_f32(&[1.0, 0.0, 0.0, 1.0], &[1, 1, 1, 4], &budget).unwrap();
+    let ca_k = Tensor::from_f32(&[1.0, 0.0, 0.0, 1.0], &[1, 1, 1, 4], &budget).unwrap();
+    let ca_v = Tensor::from_f32(&[1000.0, -1000.0, 500.0, 0.0], &[1, 1, 1, 4], &budget).unwrap();
+    for _ in 0..2 {
+        let _guard = ac.autocast_region(AutocastMode::Fp8).unwrap();
+        let _ = ac
+            .cached_attention_forward(&ca_q, &ca_k, &ca_v, 1, None)
+            .unwrap();
+        drop(_guard);
+        ac.step_fp8_scaling().unwrap();
+    }
+    assert!(
+        (ac.fp8_scale_for("cached_attention_forward.v_cache")
+            .unwrap()
+            - 0.448)
+            .abs()
+            < 1e-3
+    );
+    {
+        let _guard = ac.autocast_region(AutocastMode::Fp8).unwrap();
+        let out = ac
+            .cached_attention_forward(&ca_q, &ca_k, &ca_v, 1, None)
+            .unwrap();
+        assert!((out.to_f32_vec().unwrap()[0] - 1000.0).abs() <= 32.0);
+    }
+
+    // 11) paged_attention_forward
+    let pa_q = Tensor::from_f32(&[1000.0, 0.0, 0.0, 0.0], &[1, 1, 4], &budget).unwrap();
+    let pa_k = Tensor::from_f32(&[1.0, 0.0, 0.0, 0.0], &[1, 1, 1, 4], &budget).unwrap();
+    let pa_v = Tensor::from_f32(&[1000.0, -1000.0, 500.0, 0.0], &[1, 1, 1, 4], &budget).unwrap();
+    let block_tables = Tensor::from_u32(&[0], &[1, 1], &budget).unwrap();
+    let context_lens = Tensor::from_u32(&[1], &[1], &budget).unwrap();
+    let query_offsets = Tensor::from_u32(&[0, 1], &[2], &budget).unwrap();
+    for _ in 0..2 {
+        let _guard = ac.autocast_region(AutocastMode::Fp8).unwrap();
+        let _ = ac
+            .paged_attention_forward(
+                &pa_q,
+                &pa_k,
+                &pa_v,
+                &block_tables,
+                &context_lens,
+                &query_offsets,
+                None,
+            )
+            .unwrap();
+        drop(_guard);
+        ac.step_fp8_scaling().unwrap();
+    }
+    assert!((ac.fp8_scale_for("paged_attention_forward.q").unwrap() - 0.448).abs() < 1e-3);
+    assert!((ac.fp8_scale_for("paged_attention_forward.output").unwrap() - 0.448).abs() < 1e-3);
+    {
+        let _guard = ac.autocast_region(AutocastMode::Fp8).unwrap();
+        let out = ac
+            .paged_attention_forward(
+                &pa_q,
+                &pa_k,
+                &pa_v,
+                &block_tables,
+                &context_lens,
+                &query_offsets,
+                None,
+            )
+            .unwrap();
+        assert!((out.to_f32_vec().unwrap()[0] - 1000.0).abs() <= 32.0);
+    }
+
+    // 12 & 13) linear_q_forward and linear_q_backward_input
+    // Spec: 4-bit, group_size=64 -> 1 group of 64 inputs = 8 u32 words per row.
+    // Pack code=1 at column 0 and code=0 elsewhere, scale=1.0, bias=0.0 so W[0, 0] = 1.0.
+    let spec = AffineSpec::new(4, 64).unwrap();
+    let mut x_q = vec![0.0f32; 64];
+    x_q[0] = 1000.0;
+    let lq_in = Tensor::from_f32(&x_q, &[1, 64], &budget).unwrap();
+    let mut packed_words = vec![0u32; 8];
+    packed_words[0] = 1u32; // nibble 0 = 1
+    let lq_packed = Tensor::from_u32(&packed_words, &[1, 8], &budget).unwrap();
+    let one_bf16 = ojas_core::f32_to_bf16(1.0);
+    let zero_bf16 = ojas_core::f32_to_bf16(0.0);
+    let lq_scales = Tensor::from_bf16_bits(&[one_bf16], &[1, 1], &budget).unwrap();
+    let lq_biases = Tensor::from_bf16_bits(&[zero_bf16], &[1, 1], &budget).unwrap();
+    let lq_g = Tensor::from_f32(&[1000.0], &[1, 1], &budget).unwrap();
+    for _ in 0..2 {
+        let _guard = ac.autocast_region(AutocastMode::Fp8).unwrap();
+        let _ = ac
+            .linear_q_forward(&lq_in, &lq_packed, &lq_scales, &lq_biases, spec)
+            .unwrap();
+        let _ = ac
+            .linear_q_backward_input(&lq_in, &lq_packed, &lq_scales, &lq_biases, spec, &lq_g)
+            .unwrap();
+        drop(_guard);
+        ac.step_fp8_scaling().unwrap();
+    }
+    assert!((ac.fp8_scale_for("linear_q_forward.input").unwrap() - 0.448).abs() < 1e-3);
+    assert!((ac.fp8_scale_for("linear_q_forward.output").unwrap() - 0.448).abs() < 1e-3);
+    assert!(
+        (ac.fp8_scale_for("linear_q_backward_input.grad_output")
+            .unwrap()
+            - 0.448)
+            .abs()
+            < 1e-3
+    );
+    assert!(
+        (ac.fp8_scale_for("linear_q_backward_input.grad_input")
+            .unwrap()
+            - 0.448)
+            .abs()
+            < 1e-3
+    );
+    {
+        let _guard = ac.autocast_region(AutocastMode::Fp8).unwrap();
+        let out = ac
+            .linear_q_forward(&lq_in, &lq_packed, &lq_scales, &lq_biases, spec)
+            .unwrap();
+        assert!((out.to_f32_vec().unwrap()[0] - 1000.0).abs() <= 32.0);
+        let grad_in = ac
+            .linear_q_backward_input(&lq_in, &lq_packed, &lq_scales, &lq_biases, spec, &lq_g)
+            .unwrap();
+        assert!((grad_in.to_f32_vec().unwrap()[0] - 1000.0).abs() <= 32.0);
+    }
 }

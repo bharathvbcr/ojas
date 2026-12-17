@@ -1373,9 +1373,6 @@ fn gdn_layout(op: &'static str, x: &GdnInputs<'_>) -> Result<GdnDims, OjasError>
                     format!("gdn cu_seqlens requires batch == 1, got {batch}"),
                 ));
             }
-            if x.initial_state.is_some() {
-                return Err(refuse(op, "gdn cu_seqlens does not accept initial_state"));
-            }
             let segs = validate_cu_seqlens(op, cu, seq)?;
             let mut ckpts = 0usize;
             for w in cu.windows(2) {
