@@ -94,28 +94,39 @@ mod tests {
         );
     }
 
+    const FORBIDDEN_CUDA_TOKENS: &[&str] = &[
+        "\0",
+        "#include",
+        "atomic",
+        "atomicAdd",
+        "__expf",
+        "__logf",
+        "__sinf",
+        "__cosf",
+        "__fdividef",
+        "rsqrtf",
+        "expf(",
+        "logf(",
+        "powf(",
+        "tanhf(",
+        "erff(",
+    ];
+
+    fn lint_cuda_source(cu: &str) -> Result<(), String> {
+        for &forbidden in FORBIDDEN_CUDA_TOKENS {
+            if cu.contains(forbidden) {
+                return Err(format!(
+                    "generated CUDA C contains forbidden token `{forbidden}`"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn cuda_output_is_include_free_and_lint_clean() {
         let cu = generate_cuda();
-        for forbidden in [
-            "\0",
-            "#include",
-            "atomic",
-            "atomicAdd",
-            "__expf",
-            "__logf",
-            "__sinf",
-            "__cosf",
-            "__fdividef",
-            "rsqrtf",
-            "expf(",
-            "logf(",
-        ] {
-            assert!(
-                !cu.contains(forbidden),
-                "generated CUDA C contains forbidden token `{forbidden}`"
-            );
-        }
+        lint_cuda_source(&cu).unwrap_or_else(|e| panic!("{e}"));
         assert!(
             cu.contains("qd_exp("),
             "generated CUDA C must use qd_exp from act_prelude!()"
@@ -123,6 +134,14 @@ mod tests {
         assert!(
             cu.contains("qd_log("),
             "generated CUDA C must use qd_log from act_prelude!()"
+        );
+        assert!(
+            cu.contains("qd_gen_tanh("),
+            "generated CUDA C must use deterministic qd_gen_tanh helper"
+        );
+        assert!(
+            cu.contains("qd_gen_erf("),
+            "generated CUDA C must use deterministic qd_gen_erf helper"
         );
         let entries = cuda_entry_names(&all_specs());
         assert!(
@@ -134,6 +153,21 @@ mod tests {
             assert!(
                 cu.contains(&format!("void {entry}(")),
                 "missing CUDA entry `{entry}`"
+            );
+        }
+    }
+
+    #[test]
+    fn cuda_lint_rejects_libdevice_math_tokens() {
+        let clean = generate_cuda();
+        assert!(lint_cuda_source(&clean).is_ok());
+        for bad in ["expf(", "logf(", "powf(", "tanhf(", "erff("] {
+            let poisoned = format!("{clean}\n// {bad}x)");
+            let err =
+                lint_cuda_source(&poisoned).expect_err(&format!("CUDA lint must reject `{bad}`"));
+            assert!(
+                err.contains(bad),
+                "expected error mentioning `{bad}`, got: {err}"
             );
         }
     }
@@ -371,5 +405,25 @@ mod tests {
                 .unwrap(),
             1e-6,
         );
+    }
+
+    #[test]
+    fn gelu_tanh_backward_large_inputs_do_not_produce_nan() {
+        let xs = [1e20f32, -1e20, 1e38, -1e38, 100.0, -100.0];
+        let gs = [1.5f32, -2.0, 0.5, 3.0, -1.0, 2.5];
+        let mut out = [0.0f32; 6];
+        let fault = generated_host::host_gelu_tanh_bwd(&xs, &gs, &mut out);
+        assert!(
+            !fault,
+            "gelu_tanh_backward must not fault on large finite inputs"
+        );
+        // For large positive x, d/dx gelu_tanh(x) == 1.0 -> dx == g.
+        // For large negative x, d/dx gelu_tanh(x) == 0.0 -> dx == 0.0.
+        assert_eq!(out[0], 1.5);
+        assert_eq!(out[1], 0.0);
+        assert_eq!(out[2], 0.5);
+        assert_eq!(out[3], 0.0);
+        assert_eq!(out[4], -1.0);
+        assert_eq!(out[5], 0.0);
     }
 }
