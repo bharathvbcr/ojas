@@ -5,7 +5,8 @@
 //! - Uses `QD_GRID_STRIDE(i, n)` from `device_prelude!()`, `qd_exp` / `qd_log` from
 //!   `act_prelude!()`, and `qd_check_out(val, fault, code)` from `small_prelude!()`.
 //! - Never emits forbidden lint tokens (`atomic`, `atomicAdd`, `#include`, `\0`, `__expf`,
-//!   `__logf`, `__sinf`, `__cosf`, `__fdividef`, `rsqrtf`, `expf(`, `logf(`) in code or comments.
+//!   `__logf`, `__sinf`, `__cosf`, `__fdividef`, `rsqrtf`, `expf(`, `logf(`, `powf(`,
+//!   `tanhf(`, `erff(`) in code or comments.
 //! - Every output element has one writer; reductions use deterministic fixed-chunk or
 //!   ascending `double` (`f64`) accumulation.
 
@@ -41,16 +42,82 @@ pub fn emit_cuda(specs: &[KernelSpec]) -> String {
              if (e == 1.0f) return x;\n\
              if (e == 2.0f) return x * x;\n\
              if (x == 0.0f) return (e > 0.0f) ? 0.0f : qd_gen_inf();\n\
-             if (x < 0.0f) {\n\
+             const bool neg = x < 0.0f;\n\
+             const float abs_x = neg ? -x : x;\n\
+             double sign = 1.0;\n\
+             if (neg) {\n\
                  float tr = truncf(e);\n\
                  if (e != tr) return qd_gen_nan();\n\
-                 float mag = powf(-x, e);\n\
                  if (fabsf(e) < 16777216.0f && ((((long long)tr) & 1LL) != 0LL)) {\n\
-                     return -mag;\n\
+                     sign = -1.0;\n\
                  }\n\
-                 return mag;\n\
              }\n\
-             return powf(x, e);\n\
+             const double y = (double)e * (double)qd_log(abs_x);\n\
+             double mag;\n\
+             if (y > 88.8) {\n\
+                 mag = (double)qd_gen_inf();\n\
+             } else if (y < -104.0) {\n\
+                 mag = 0.0;\n\
+             } else {\n\
+                 mag = (double)qd_exp((float)y);\n\
+             }\n\
+             return (float)(sign * mag);\n\
+         }\n\
+         \n\
+         __device__ __forceinline__ double qd_gen_exp_neg_f64(double h) {\n\
+             if (h <= 104.0) {\n\
+                 return (double)qd_exp((float)(-h));\n\
+             }\n\
+             if (h <= 208.0) {\n\
+                 return (double)qd_exp(-104.0f) * (double)qd_exp((float)(104.0 - h));\n\
+             }\n\
+             return 0.0;\n\
+         }\n\
+         \n\
+         __device__ __forceinline__ float qd_gen_erf(float x) {\n\
+             if (x != x) return x;\n\
+             const double z = (double)x;\n\
+             const double a = z < 0.0 ? -z : z;\n\
+             if (a >= 6.0) {\n\
+                 return (float)copysign(1.0, z);\n\
+             }\n\
+             const double two_a2 = 2.0 * a * a;\n\
+             double term = a;\n\
+             double sum = a;\n\
+             double denom = 3.0;\n\
+             for (int k = 0; k < 400; ++k) {\n\
+                 if (term <= sum * 1e-17) {\n\
+                     break;\n\
+                 }\n\
+                 term = term * two_a2 / denom;\n\
+                 sum = sum + term;\n\
+                 denom = denom + 2.0;\n\
+             }\n\
+             double val = 1.12837916709551257390 * qd_gen_exp_neg_f64(a * a) * sum;\n\
+             if (val > 1.0) val = 1.0;\n\
+             return (float)copysign(val, z);\n\
+         }\n\
+         \n\
+         __device__ __forceinline__ float qd_gen_tanh(float x) {\n\
+             if (x != x) return x;\n\
+             const double xd = (double)x;\n\
+             const double a = xd < 0.0 ? -xd : xd;\n\
+             double t;\n\
+             if (a < 0.1) {\n\
+                 const double a2 = a * a;\n\
+                 const double poly = 1.0\n\
+                     + a2 * (-1.0 / 3.0\n\
+                         + a2 * (2.0 / 15.0\n\
+                             + a2 * (-17.0 / 315.0\n\
+                                 + a2 * (62.0 / 2835.0\n\
+                                     + a2 * (-1382.0 / 155925.0\n\
+                                         + a2 * (21844.0 / 6081075.0))))));\n\
+                 t = a * poly;\n\
+             } else {\n\
+                 const double e = qd_gen_exp_neg_f64(2.0 * a);\n\
+                 t = (1.0 - e) / (1.0 + e);\n\
+             }\n\
+             return (float)copysign(t, xd);\n\
          }\n\
          \n\
          __device__ __forceinline__ float qd_gen_splitmix64_uniform(\n\
@@ -592,8 +659,8 @@ fn fmt_expr_cuda(expr: &Expr) -> String {
                 UnaryOp::Sqrt => format!("sqrtf({x})"),
                 UnaryOp::Exp => format!("qd_exp({x})"),
                 UnaryOp::Log => format!("qd_log({x})"),
-                UnaryOp::Tanh => format!("tanhf({x})"),
-                UnaryOp::Erf => format!("erff({x})"),
+                UnaryOp::Tanh => format!("qd_gen_tanh({x})"),
+                UnaryOp::Erf => format!("qd_gen_erf({x})"),
                 UnaryOp::Not => format!("(!({x}))"),
             }
         }

@@ -688,7 +688,8 @@ pub fn host_gelu_tanh_bwd(
         let t: f32 = (inner).tanh();
         let sech2: f32 = (1.0f32 - (t * t));
         let dinner: f32 = (0.7978846f32 * (1.0f32 + (0.13414499f32 * x2)));
-        let deriv: f32 = ((0.5f32 * (1.0f32 + t)) + ((0.5f32 * x) * (sech2 * dinner)));
+        let sech2_term: f32 = (if (sech2 == 0.0f32) { 0.0f32 } else { ((0.5f32 * x) * (sech2 * dinner)) });
+        let deriv: f32 = ((0.5f32 * (1.0f32 + t)) + sech2_term);
         let _y0_v: f32 = (g * deriv);
         if !_y0_v.is_finite() { fault = true; }
         y0[i] = _y0_v;
