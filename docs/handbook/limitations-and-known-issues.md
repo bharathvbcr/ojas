@@ -127,7 +127,7 @@ Each entry gives its source and date. Status words are the card's or report's ow
 
 - **Main d405669 fails its own ci_local gate** at "bench charts": `benchreport plots -check` reports docs/bench-plots.md stale, because merge 8b9011f added a `bench/results/` folder without regenerating it. The next gate, the site gate, was also stale. Because those gates run before the test step, a ci_local run on main never reaches the workspace tests. The fix is commit c9393da on branch gp/g22-postland (docs and site only), unmerged. Branch postland3 on c9393da: ci_local "OK WITH WAIVED SKIPS", 506 test binaries, 4801 passed, 0 failed, 150 ignored.
 - **The 2026-11-21 land was untested.** BUILD_REPORT-g22 says main d405669 "landed untested on 2026-11-21" (card ft-9f9d0818).
-- **gp/e9-device-skip** (the branch that makes device tests report skips): 3 failing parity asserts fixed, one third copy of a "fixed before measured" bound still red on one wgpu test in the ds3 run (ojas-wgpu/tests/parity.rs, ordinary_rows_are_bit_identical_to_the_commit_before), then "Full gate green (ds4)". Unmerged; criteria C3, C7, C9, C10 open.
+- **gp/e9-device-skip** (the branch that makes device tests report skips): 3 failing parity asserts fixed, one third copy of a "fixed before measured" bound still red on one wgpu test in the ds3 run (`ojas-wgpu/tests/parity.rs`, `ordinary_rows_are_bit_identical_to_the_commit_before`), then "Full gate green (ds4)". Unmerged; criteria C3, C7, C9, C10 open.
 
 ### 7.2 CI card that is older than the evidence
 
