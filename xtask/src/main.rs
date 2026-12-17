@@ -103,8 +103,9 @@ fn run(args: Vec<String>) -> Result<(), String> {
         check_readme_crate_catalog(&root)?;
         check_umbrella_docs(&root)?;
         check_op_coverage_md(&root)?;
+        check_dtype_and_autocast_docs(&root)?;
         println!(
-            "xtask doc-parity: {} is up to date ({} backend methods), workspace crate count, catalog, umbrella docs, and op-coverage.md verified",
+            "xtask doc-parity: {} is up to date ({} backend methods), workspace crate count, catalog, umbrella docs, op-coverage.md, and DType/AutocastMode docs verified",
             out_path.display(),
             caps.total_backend_methods
         );
@@ -509,6 +510,173 @@ fn check_op_coverage_md(root: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+struct EnumInfo {
+    variants: Vec<String>,
+    non_exhaustive: bool,
+}
+
+fn parse_pub_enum(src: &str, enum_name: &str, path_label: &str) -> Result<EnumInfo, String> {
+    let parsed = syn::parse_file(src).map_err(|e| format!("failed to parse {path_label}: {e}"))?;
+    for item in parsed.items {
+        if let syn::Item::Enum(e) = item {
+            if matches!(e.vis, syn::Visibility::Public(_)) && e.ident == enum_name {
+                let non_exhaustive = e.attrs.iter().any(|a| a.path().is_ident("non_exhaustive"));
+                let variants: Vec<String> = e
+                    .variants
+                    .into_iter()
+                    .map(|v| v.ident.to_string())
+                    .collect();
+                if variants.is_empty() {
+                    return Err(format!(
+                        "`pub enum {enum_name}` in {path_label} has 0 variants"
+                    ));
+                }
+                return Ok(EnumInfo {
+                    variants,
+                    non_exhaustive,
+                });
+            }
+        }
+    }
+    Err(format!(
+        "could not find `pub enum {enum_name}` in {path_label}"
+    ))
+}
+
+fn check_dtype_and_autocast_docs(root: &Path) -> Result<(), String> {
+    let dtype_rs = fs::read_to_string(root.join("ojas-core/src/dtype.rs"))
+        .map_err(|e| format!("failed to read ojas-core/src/dtype.rs: {e}"))?;
+    let autocast_rs = fs::read_to_string(root.join("ojas-core/src/autocast.rs"))
+        .map_err(|e| format!("failed to read ojas-core/src/autocast.rs: {e}"))?;
+    let readme = fs::read_to_string(root.join("README.md"))
+        .map_err(|e| format!("failed to read README.md: {e}"))?;
+    let dtype_policy = fs::read_to_string(root.join("docs/dtype-policy.md"))
+        .map_err(|e| format!("failed to read docs/dtype-policy.md: {e}"))?;
+    let specs = fs::read_to_string(root.join("docs/handbook/specifications.md"))
+        .map_err(|e| format!("failed to read docs/handbook/specifications.md: {e}"))?;
+    let using_ojas = fs::read_to_string(root.join("docs/handbook/using-ojas.md"))
+        .map_err(|e| format!("failed to read docs/handbook/using-ojas.md: {e}"))?;
+    let limitations = fs::read_to_string(
+        root.join("docs/handbook/limitations-and-known-issues.md"),
+    )
+    .map_err(|e| format!("failed to read docs/handbook/limitations-and-known-issues.md: {e}"))?;
+    let migration = fs::read_to_string(root.join("MIGRATION.md"))
+        .map_err(|e| format!("failed to read MIGRATION.md: {e}"))?;
+
+    validate_dtype_and_autocast_docs(
+        &dtype_rs,
+        &autocast_rs,
+        &readme,
+        &dtype_policy,
+        &specs,
+        &using_ojas,
+        &limitations,
+        &migration,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_dtype_and_autocast_docs(
+    dtype_rs: &str,
+    autocast_rs: &str,
+    readme: &str,
+    dtype_policy: &str,
+    specs: &str,
+    using_ojas: &str,
+    limitations: &str,
+    migration: &str,
+) -> Result<(), String> {
+    let dtype = parse_pub_enum(dtype_rs, "DType", "ojas-core/src/dtype.rs")?;
+    let autocast = parse_pub_enum(autocast_rs, "AutocastMode", "ojas-core/src/autocast.rs")?;
+
+    // Every DType variant must appear in each public doc that enumerates DType.
+    for (doc_name, content) in [
+        ("README.md", readme),
+        ("docs/dtype-policy.md", dtype_policy),
+        ("docs/handbook/specifications.md", specs),
+        ("docs/handbook/using-ojas.md", using_ojas),
+        ("docs/handbook/limitations-and-known-issues.md", limitations),
+    ] {
+        let missing: Vec<&str> = dtype
+            .variants
+            .iter()
+            .map(String::as_str)
+            .filter(|v| !contains_identifier(content, v))
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "{doc_name} is missing {} DType variant(s) from ojas-core/src/dtype.rs: {}",
+                missing.len(),
+                missing.join(", ")
+            ));
+        }
+    }
+
+    // Every AutocastMode variant must appear in each doc's AutocastMode specification sentence.
+    for (doc_name, content) in [
+        ("docs/dtype-policy.md", dtype_policy),
+        ("docs/handbook/specifications.md", specs),
+        ("docs/handbook/using-ojas.md", using_ojas),
+    ] {
+        let scope = autocast_spec_sentence(content).unwrap_or(content);
+        let missing: Vec<&str> = autocast
+            .variants
+            .iter()
+            .map(String::as_str)
+            .filter(|v| !contains_identifier(scope, v))
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "{doc_name} is missing {} AutocastMode variant(s) from ojas-core/src/autocast.rs: {}",
+                missing.len(),
+                missing.join(", ")
+            ));
+        }
+    }
+
+    // Reject stale claims about DType::U8 when U8 is a live DType variant.
+    if dtype.variants.iter().any(|v| v == "U8") {
+        let lower_lim = limitations.to_ascii_lowercase();
+        if lower_lim.contains("no `dtype u8`") || lower_lim.contains("no `dtype::u8`") {
+            return Err(
+                "docs/handbook/limitations-and-known-issues.md claims there is no DType U8, contradicting ojas-core/src/dtype.rs"
+                    .to_string(),
+            );
+        }
+    }
+
+    // Verify MIGRATION.md stays consistent with #[non_exhaustive] on DType.
+    if dtype.non_exhaustive {
+        let lower_mig = migration.to_ascii_lowercase();
+        if lower_mig.contains("not `#[non_exhaustive]`")
+            || lower_mig.contains("not #[non_exhaustive]")
+        {
+            return Err(
+                "MIGRATION.md claims DType is not #[non_exhaustive], contradicting ojas-core/src/dtype.rs"
+                    .to_string(),
+            );
+        }
+        if !migration.contains("#[non_exhaustive]") {
+            return Err(
+                "MIGRATION.md does not document #[non_exhaustive] on DType from ojas-core/src/dtype.rs"
+                    .to_string(),
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn autocast_spec_sentence(content: &str) -> Option<&str> {
+    let idx = content.find("`AutocastMode`")?;
+    let rest = &content[idx..];
+    let end = rest
+        .find(". ")
+        .or_else(|| rest.find('\n'))
+        .unwrap_or(rest.len());
+    Some(&rest[..end])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -584,5 +752,90 @@ mod tests {
             err.contains("deprecated alias `NanolabTrainConfig`"),
             "unexpected: {err}"
         );
+    }
+
+    #[test]
+    fn dtype_and_autocast_doc_validator_catches_drift() {
+        let dtype_rs = r#"
+            #[non_exhaustive]
+            pub enum DType { F32, Bf16, F16, U32, U8, Fp8E4M3 }
+        "#;
+        let autocast_rs = r#"
+            pub enum AutocastMode { Off, Bf16, F16, Fp8 }
+        "#;
+        let ok_doc = "DType: F32, Bf16, F16, U32, U8, Fp8E4M3. AutocastMode: Off, Bf16, F16, Fp8.";
+        let ok_mig = "DType is marked #[non_exhaustive].";
+
+        assert!(validate_dtype_and_autocast_docs(
+            dtype_rs,
+            autocast_rs,
+            ok_doc,
+            ok_doc,
+            ok_doc,
+            ok_doc,
+            ok_doc,
+            ok_mig,
+        )
+        .is_ok());
+
+        // Missing a DType variant in README.md fails.
+        let stale_readme = "DType: F32, Bf16, F16, U32.";
+        let err = validate_dtype_and_autocast_docs(
+            dtype_rs,
+            autocast_rs,
+            stale_readme,
+            ok_doc,
+            ok_doc,
+            ok_doc,
+            ok_doc,
+            ok_mig,
+        )
+        .unwrap_err();
+        assert!(err.contains("Fp8E4M3"), "unexpected: {err}");
+
+        // Missing AutocastMode::Fp8 in docs/dtype-policy.md fails.
+        let stale_policy = "DType: F32, Bf16, F16, U32, U8, Fp8E4M3. AutocastMode: Off, Bf16, F16.";
+        let err = validate_dtype_and_autocast_docs(
+            dtype_rs,
+            autocast_rs,
+            ok_doc,
+            stale_policy,
+            ok_doc,
+            ok_doc,
+            ok_doc,
+            ok_mig,
+        )
+        .unwrap_err();
+        assert!(err.contains("Fp8"), "unexpected: {err}");
+
+        // Stale "no `DType U8`" claim fails.
+        let stale_lim = "DType: F32, Bf16, F16, U32, U8, Fp8E4M3. There is no `DType U8` in ojas.";
+        let err = validate_dtype_and_autocast_docs(
+            dtype_rs,
+            autocast_rs,
+            ok_doc,
+            ok_doc,
+            ok_doc,
+            ok_doc,
+            stale_lim,
+            ok_mig,
+        )
+        .unwrap_err();
+        assert!(err.contains("no DType U8"), "unexpected: {err}");
+
+        // Stale "not `#[non_exhaustive]`" claim in MIGRATION.md fails.
+        let stale_mig = "DType (which is not `#[non_exhaustive]`) gained variants.";
+        let err = validate_dtype_and_autocast_docs(
+            dtype_rs,
+            autocast_rs,
+            ok_doc,
+            ok_doc,
+            ok_doc,
+            ok_doc,
+            ok_doc,
+            stale_mig,
+        )
+        .unwrap_err();
+        assert!(err.contains("not #[non_exhaustive]"), "unexpected: {err}");
     }
 }
