@@ -575,6 +575,7 @@ name = "ojas-capi"
 version = "0.1.0"
 dependencies = [
  "gusset",
+ "ojas-autograd",
  "ojas-core",
  "ojas-cpu",
  "ojas-data",
@@ -1066,7 +1067,7 @@ dependencies = [
 
 [[package]]
 name = "tessl"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "block2",
  "dispatch2",

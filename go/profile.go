@@ -140,10 +140,11 @@ const (
 	allProfileFields = 30
 	// flagBandwidth asks the engine to measure (or reuse) copy bandwidth.
 	flagBandwidth uint32 = 1
-	// flagDeviceMetal and flagDeviceWgpu ask the engine to open that device
-	// and plan against its probe.
+	// flagDeviceMetal, flagDeviceWgpu, and flagDeviceCUDA ask the engine to
+	// probe that device and plan against its memory report.
 	flagDeviceMetal uint32 = 2
 	flagDeviceWgpu  uint32 = 4
+	flagDeviceCUDA  uint32 = 8
 	profileEntry           = 9
 )
 
@@ -187,8 +188,10 @@ func DeviceProfile(ctx context.Context, budget uint64, device uint32) (Profile, 
 		flag = flagDeviceMetal
 	case DeviceWgpu:
 		flag = flagDeviceWgpu
+	case DeviceCUDA:
+		flag = flagDeviceCUDA
 	default:
-		return Profile{}, fmt.Errorf("device profile: device %d has no memory probe; use DeviceMetal or DeviceWgpu", device)
+		return Profile{}, fmt.Errorf("device profile: device %d has no memory probe; use DeviceMetal, DeviceWgpu, or DeviceCUDA", device)
 	}
 	if budget == 0 {
 		budget = ^uint64(0)
@@ -261,7 +264,7 @@ func decodeProfile(out []byte) (Profile, error) {
 			return Profile{}, fmt.Errorf("system profile: field %d is a flag, got %d", i, r[i].Value)
 		}
 	}
-	if p := r[20]; p.Known && p.Value != uint64(DeviceMetal) && p.Value != uint64(DeviceWgpu) {
+	if p := r[20]; p.Known && p.Value != uint64(DeviceMetal) && p.Value != uint64(DeviceWgpu) && p.Value != uint64(DeviceCUDA) {
 		return Profile{}, fmt.Errorf("system profile: probe device %d", p.Value)
 	}
 	return Profile{

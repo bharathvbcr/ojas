@@ -103,6 +103,8 @@ pub enum Kind {
     Bytes32,
     /// A whole number of little-endian `u32`s.
     U32s,
+    /// A whole number of little-endian `f32`s.
+    F32s,
 }
 
 /// A parsed option record: each accepted tag at most once.
@@ -133,7 +135,7 @@ impl<'a> Fields<'a> {
                 Kind::U32 | Kind::F32 => len == 4,
                 Kind::U64 | Kind::F64 => len == 8,
                 Kind::Bytes32 => len == 32,
-                Kind::U32s => len.is_multiple_of(4),
+                Kind::U32s | Kind::F32s => len.is_multiple_of(4),
                 Kind::Str => {
                     if len > MAX_STR {
                         return Err(format!("shape: {name} exceeds {MAX_STR} bytes"));
@@ -204,6 +206,17 @@ impl<'a> Fields<'a> {
                 .collect()
         })
     }
+
+    pub fn f32s(&self, tag: u32) -> Option<Vec<f32>> {
+        self.raw(tag, Kind::F32s).map(|(_, b)| {
+            b.as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(f32::from_le_bytes)
+                .collect()
+        })
+    }
 }
 
 /// `value`, or the error that the required field `tag` is missing.
@@ -263,6 +276,34 @@ pub mod tag {
     pub const STOP: u32 = 54;
     pub const PROMPT: u32 = 55;
     pub const CAPACITY: u32 = 56;
+
+    // Scoring and branched-mask decoder tags (ABI v2).
+    pub const CANDIDATE_TOKENS: u32 = 60;
+    pub const TARGETS: u32 = 61;
+    pub const ATTN_MASK: u32 = 62;
+    pub const MASK_SHAPE: u32 = 63;
+    pub const POOL_MODE: u32 = 64;
+    pub const KEEP_KV: u32 = 65;
+
+    // LoRA adapter tags (ABI v2).
+    pub const LORA_RANK: u32 = 70;
+    pub const LORA_ALPHA: u32 = 71;
+    pub const LORA_DROPOUT: u32 = 72;
+    pub const LORA_TARGETS: u32 = 73;
+
+    // Training objective tags (ABI v2: BCE and DPO).
+    pub const OBJECTIVE: u32 = 80;
+    pub const DPO_BETA: u32 = 81;
+    pub const DPO_LORA_REF_TOGGLE: u32 = 82;
+    pub const BCE_POS_WEIGHT: u32 = 83;
+    pub const BCE_TARGETS: u32 = 84;
+    pub const BCE_WEIGHTS: u32 = 85;
+    pub const BCE_MASK: u32 = 86;
+    pub const CHOSEN_IDS: u32 = 87;
+    pub const REJECTED_IDS: u32 = 88;
+    pub const PROMPT_LEN: u32 = 89;
+    pub const REF_CHOSEN_LOGP: u32 = 90;
+    pub const REF_REJECTED_LOGP: u32 = 91;
 }
 
 const TAG_NAMES: &[(u32, &str)] = &[
@@ -308,6 +349,28 @@ const TAG_NAMES: &[(u32, &str)] = &[
     (tag::STOP, "stop"),
     (tag::PROMPT, "prompt"),
     (tag::CAPACITY, "capacity"),
+    (tag::CANDIDATE_TOKENS, "candidate_tokens"),
+    (tag::TARGETS, "targets"),
+    (tag::ATTN_MASK, "attn_mask"),
+    (tag::MASK_SHAPE, "mask_shape"),
+    (tag::POOL_MODE, "pool_mode"),
+    (tag::KEEP_KV, "keep_kv"),
+    (tag::LORA_RANK, "lora_rank"),
+    (tag::LORA_ALPHA, "lora_alpha"),
+    (tag::LORA_DROPOUT, "lora_dropout"),
+    (tag::LORA_TARGETS, "lora_targets"),
+    (tag::OBJECTIVE, "objective"),
+    (tag::DPO_BETA, "dpo_beta"),
+    (tag::DPO_LORA_REF_TOGGLE, "dpo_lora_ref_toggle"),
+    (tag::BCE_POS_WEIGHT, "bce_pos_weight"),
+    (tag::BCE_TARGETS, "bce_targets"),
+    (tag::BCE_WEIGHTS, "bce_weights"),
+    (tag::BCE_MASK, "bce_mask"),
+    (tag::CHOSEN_IDS, "chosen_ids"),
+    (tag::REJECTED_IDS, "rejected_ids"),
+    (tag::PROMPT_LEN, "prompt_len"),
+    (tag::REF_CHOSEN_LOGP, "ref_chosen_logp"),
+    (tag::REF_REJECTED_LOGP, "ref_rejected_logp"),
 ];
 
 /// The `(tag, name, kind)` of `tag`, for an opcode's allow-list.
@@ -364,8 +427,21 @@ impl Writer {
         self.raw(tag, &bytes)
     }
 
+    pub fn f32s(self, tag: u32, v: &[f32]) -> Self {
+        let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+        self.raw(tag, &bytes)
+    }
+
     pub fn finish(self) -> Vec<u8> {
         let mut out = self.count.to_le_bytes().to_vec();
+        out.extend_from_slice(&self.body);
+        out
+    }
+
+    pub fn finish_after(self, prefix: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(prefix.len() + 4 + self.body.len());
+        out.extend_from_slice(prefix);
+        out.extend_from_slice(&self.count.to_le_bytes());
         out.extend_from_slice(&self.body);
         out
     }

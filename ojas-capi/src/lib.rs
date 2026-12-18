@@ -22,30 +22,39 @@ mod gate_adversarial;
 mod gate_w11_adversarial;
 mod generate;
 mod load;
+mod lora;
 mod model;
 mod owner;
 pub mod plugin;
 mod profile;
+mod score;
 mod session;
 mod tokenize;
 mod train;
 mod wire;
 
 pub use engine::{
-    dispatch, install_engine, OP_DECODER_CLOSE, OP_DECODER_LEN, OP_DECODER_OPEN, OP_DECODER_RESET,
-    OP_DECODER_STEP, OP_DECODER_TRUNCATE, OP_FREE, OP_GENERATE, OP_INSPECT, OP_LOAD, OP_NEW,
-    OP_RESUME, OP_SAMPLE, OP_SAVE, OP_SET_MEMORY_CEILING, OP_STEP_RETIRED, OP_SYSTEM_PROFILE,
-    OP_TOKENIZE, OP_TOKENIZER, OP_TRAIN_OPEN, OP_TRAIN_STEP,
+    dispatch, install_engine, OP_CLEAR_CUDA_PLUGIN, OP_DECODER_CLOSE, OP_DECODER_LEN,
+    OP_DECODER_OPEN, OP_DECODER_RESET, OP_DECODER_STEP, OP_DECODER_TRUNCATE, OP_FREE, OP_GENERATE,
+    OP_INSPECT, OP_LOAD, OP_LORA_ATTACH, OP_LORA_DETACH, OP_LORA_SAVE, OP_LORA_TOGGLE, OP_NEW,
+    OP_RESUME, OP_SAMPLE, OP_SAVE, OP_SCORE, OP_SET_CUDA_PLUGIN, OP_SET_MEMORY_CEILING,
+    OP_SET_MODEL_ROOT, OP_SET_PLUGIN_ROOT, OP_STEP_RETIRED, OP_SYSTEM_PROFILE, OP_TOKENIZE,
+    OP_TOKENIZER, OP_TRAIN_OPEN, OP_TRAIN_STEP,
 };
 pub use external::{
     register_external_device_provider, unregister_external_device_provider, ExternalDeviceProvider,
     ExternalMemory,
 };
 pub use generate::{
-    argmax, generate_argmax, DECODER_STEP_PREFILL, DECODER_STEP_SAMPLE, GEN_LOGITS,
+    argmax, generate_argmax, DECODER_STEP_LOGITS, DECODER_STEP_LOG_PROBS, DECODER_STEP_POOLED,
+    DECODER_STEP_PREFILL, DECODER_STEP_SAMPLE, GEN_LOGITS,
 };
 pub use load::{
     inspect, resolve_dir_under_root, resolve_under_root, CUDA_REFUSED, DEVICE_CUDA, INLINE_PATH_MAX,
+};
+pub use lora::{
+    LORA_TARGET_ALL, LORA_TARGET_ATTN, LORA_TARGET_DOWN, LORA_TARGET_GATE, LORA_TARGET_K,
+    LORA_TARGET_O, LORA_TARGET_Q, LORA_TARGET_UP, LORA_TARGET_V,
 };
 pub use plugin::{
     active_cuda_plugin_info, clear_cuda_plugin, make_plugin_info, plugin_root,
@@ -53,11 +62,13 @@ pub use plugin::{
     validate_plugin_info, PluginCallError, PluginInfo, PluginLibrary, PluginLoader, PluginMemory,
     ValidatedPluginInfo, PLUGIN_ABI_VERSION, PLUGIN_CONTRACT_HASH,
 };
+pub use score::{POOL_LAST, POOL_MEAN, POOL_SUM, SCORE_LOGITS, SCORE_LOG_PROBS, SCORE_POOLED};
 pub use session::{
     clear_last_error, clear_sessions, last_error, memory_ceiling, reset_sessions, session_count,
     set_last_error, set_memory_ceiling, set_model_root, take_last_error, try_free, DeviceKind,
     Session, DEFAULT_MEMORY_CEILING_BYTES,
 };
+pub use train::{OBJ_BCE_LOGITS, OBJ_DPO, OBJ_NEXT_TOKEN_CE, STEP_BCE, STEP_DPO};
 
 /// The in-band kinds the Go side maps to sentinel errors (`go/ffi.go`).
 ///
@@ -432,8 +443,10 @@ pub const SESSION_CAP: usize = session::SESSION_CAP;
 /// package initialization (`go/ffi.go`) via `ojas_abi_version()` and panics
 /// on mismatch. Bump this value whenever an `ojas_*` C symbol, opcode number,
 /// or TLV tag changes.
-pub const OJAS_ABI_VERSION: u32 = 1;
+pub const OJAS_ABI_VERSION: u32 = 2;
 
+#[cfg(test)]
+mod abi_v2_tests;
 #[cfg(test)]
 mod adversarial_tests;
 #[cfg(test)]

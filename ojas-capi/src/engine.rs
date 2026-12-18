@@ -24,6 +24,15 @@
 //! | 20 DECODER_TRUNCATE | `id: u64, len: u32` | empty |
 //! | 21 DECODER_RESET | `id: u64` | empty |
 //! | 22 DECODER_CLOSE | `id: u64` | empty |
+//! | 23 SCORE | `id: u64, mode: u32, {prompt, batch?, candidate_tokens?, targets?, attn_mask?, mask_shape?, pool_mode?}` | `count: u32, rows: u32, cols: u32, values: [f32; count]` |
+//! | 24 LORA_ATTACH | `id: u64, {lora_rank, lora_alpha, lora_dropout?, lora_targets?, seed?}` | `tensors: u32` |
+//! | 25 LORA_TOGGLE | `id: u64, enabled: u8` | `enabled: u8` |
+//! | 26 LORA_SAVE | `id: u64`, relative path | empty |
+//! | 27 LORA_DETACH | `id: u64` | empty |
+//! | 28 SET_MODEL_ROOT | utf-8 directory path | empty |
+//! | 29 SET_PLUGIN_ROOT | utf-8 directory path | empty |
+//! | 30 SET_CUDA_PLUGIN | utf-8 relative path | empty |
+//! | 31 CLEAR_CUDA_PLUGIN | empty | empty |
 //!
 //! A new session's `budget` is the bytes its budget allows: the caller's
 //! `budget` (or the default), or less when the device plan cut it to the
@@ -45,7 +54,7 @@ use std::sync::Mutex;
 
 use crate::gate::Check;
 use crate::generate::{self, GEN_LOGITS};
-use crate::{load, session, tokenize, train};
+use crate::{load, lora, plugin, score, session, tokenize, train};
 
 /// Constant `OP_LOAD`.
 pub const OP_LOAD: u32 = 1;
@@ -95,8 +104,27 @@ pub const OP_DECODER_TRUNCATE: u32 = 20;
 pub const OP_DECODER_RESET: u32 = 21;
 /// Close a session's open decoder and release its KV-cache memory.
 pub const OP_DECODER_CLOSE: u32 = 22;
+/// Score a prompt (logits, token log-probabilities, or pooled scores) with
+/// optional 4D branched attention masks.
+pub const OP_SCORE: u32 = 23;
+/// Attach a LoRA adapter to a live session.
+pub const OP_LORA_ATTACH: u32 = 24;
+/// Enable or disable a session's attached LoRA adapter without freeing it.
+pub const OP_LORA_TOGGLE: u32 = 25;
+/// Save a session's attached LoRA adapter weights to safetensors under model root.
+pub const OP_LORA_SAVE: u32 = 26;
+/// Detach a session's LoRA adapter and release its budget charge.
+pub const OP_LORA_DETACH: u32 = 27;
+/// Set the process-wide model root directory via the bounded worker pool.
+pub const OP_SET_MODEL_ROOT: u32 = 28;
+/// Set the process-wide CUDA plugin root directory via the bounded worker pool.
+pub const OP_SET_PLUGIN_ROOT: u32 = 29;
+/// Load and register a CUDA plugin library via the bounded worker pool.
+pub const OP_SET_CUDA_PLUGIN: u32 = 30;
+/// Unregister the active CUDA plugin via the bounded worker pool.
+pub const OP_CLEAR_CUDA_PLUGIN: u32 = 31;
 
-const OPCODES: [u32; 20] = [
+const OPCODES: [u32; 29] = [
     OP_LOAD,
     OP_GENERATE,
     OP_FREE,
@@ -117,6 +145,15 @@ const OPCODES: [u32; 20] = [
     OP_DECODER_TRUNCATE,
     OP_DECODER_RESET,
     OP_DECODER_CLOSE,
+    OP_SCORE,
+    OP_LORA_ATTACH,
+    OP_LORA_TOGGLE,
+    OP_LORA_SAVE,
+    OP_LORA_DETACH,
+    OP_SET_MODEL_ROOT,
+    OP_SET_PLUGIN_ROOT,
+    OP_SET_CUDA_PLUGIN,
+    OP_CLEAR_CUDA_PLUGIN,
 ];
 
 /// Executes or returns install engine.
@@ -165,7 +202,7 @@ pub(crate) fn session_result(session: session::Session) -> Vec<u8> {
 /// Calls that allocate model-sized memory. Under critical memory pressure
 /// they are refused before any work; FREE, SAVE and the queries still run,
 /// so a host can always release memory and checkpoint.
-const ALLOCATING_OPS: [u32; 8] = [
+const ALLOCATING_OPS: [u32; 10] = [
     OP_LOAD,
     OP_NEW,
     OP_TRAIN_OPEN,
@@ -174,6 +211,8 @@ const ALLOCATING_OPS: [u32; 8] = [
     OP_SAMPLE,
     OP_GENERATE,
     OP_DECODER_OPEN,
+    OP_SCORE,
+    OP_LORA_ATTACH,
 ];
 
 /// Refuse `opcode` when it allocates and the kernel reports critical
@@ -231,6 +270,17 @@ fn dispatch_bytes(ctx: &JobContext, input: &[u8]) -> Result<Vec<u8>, String> {
         }
         OP_DECODER_RESET => generate::decoder_reset_request(input, check).map(|()| Vec::new()),
         OP_DECODER_CLOSE => generate::decoder_close_request(input, check).map(|()| Vec::new()),
+        OP_SCORE => score::score_request(input, check),
+        OP_LORA_ATTACH => {
+            lora::attach_request(input, check).map(|count| count.to_le_bytes().to_vec())
+        }
+        OP_LORA_TOGGLE => lora::toggle_request(input, check).map(|enabled| vec![enabled]),
+        OP_LORA_SAVE => lora::save_request(input, check).map(|()| Vec::new()),
+        OP_LORA_DETACH => lora::detach_request(input, check).map(|()| Vec::new()),
+        OP_SET_MODEL_ROOT => op_set_model_root(input),
+        OP_SET_PLUGIN_ROOT => op_set_plugin_root(input),
+        OP_SET_CUDA_PLUGIN => op_set_cuda_plugin(input),
+        OP_CLEAR_CUDA_PLUGIN => op_clear_cuda_plugin(input),
         other => Err(format!("unknown opcode {other}")),
     }
 }
@@ -274,6 +324,44 @@ fn op_set_memory_ceiling(input: &[u8]) -> Result<Vec<u8>, String> {
     }
     let bytes = crate::wire::Reader::new(input).u64()?;
     session::set_memory_ceiling(bytes)?;
+    Ok(Vec::new())
+}
+
+fn op_set_model_root(input: &[u8]) -> Result<Vec<u8>, String> {
+    let path = std::str::from_utf8(input)
+        .map_err(|_| "set_model_root: shape: path is not utf-8".to_string())?;
+    if path.contains('\0') {
+        return Err("set_model_root: shape: path contains NUL".to_string());
+    }
+    session::set_model_root(path)?;
+    Ok(Vec::new())
+}
+
+fn op_set_plugin_root(input: &[u8]) -> Result<Vec<u8>, String> {
+    let path = std::str::from_utf8(input)
+        .map_err(|_| "set_plugin_root: shape: path is not utf-8".to_string())?;
+    if path.contains('\0') {
+        return Err("set_plugin_root: shape: path contains NUL".to_string());
+    }
+    plugin::set_plugin_root(path)?;
+    Ok(Vec::new())
+}
+
+fn op_set_cuda_plugin(input: &[u8]) -> Result<Vec<u8>, String> {
+    let path = std::str::from_utf8(input)
+        .map_err(|_| "set_cuda_plugin: shape: path is not utf-8".to_string())?;
+    if path.contains('\0') {
+        return Err("set_cuda_plugin: shape: path contains NUL".to_string());
+    }
+    plugin::set_cuda_plugin(path)?;
+    Ok(Vec::new())
+}
+
+fn op_clear_cuda_plugin(input: &[u8]) -> Result<Vec<u8>, String> {
+    if !input.is_empty() {
+        return Err("clear_cuda_plugin: shape: payload must be empty".to_string());
+    }
+    plugin::clear_cuda_plugin();
     Ok(Vec::new())
 }
 

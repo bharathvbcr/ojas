@@ -51,7 +51,7 @@ import (
 
 // ojasABIVersion must match OJAS_ABI_VERSION in ojas-capi/src/lib.rs.
 // Bump both whenever an ojas_* C symbol, opcode number, or TLV tag changes.
-const ojasABIVersion uint32 = 1
+const ojasABIVersion uint32 = 2
 
 // Opcodes of ojas-capi (ojas-capi/src/engine.rs). Opcode 15 sets the
 // process memory ceiling (SetMemoryCeiling); 16 reads the host profile
@@ -78,11 +78,25 @@ const (
 	opDecoderTrunc           uint32 = 20
 	opDecoderReset           uint32 = 21
 	opDecoderClose           uint32 = 22
+	opScore                  uint32 = 23
+	opLoRAAttach             uint32 = 24
+	opLoRAToggle             uint32 = 25
+	opLoRASave               uint32 = 26
+	opLoRADetach             uint32 = 27
+	opSetModelRoot           uint32 = 28
+	opSetPluginRoot          uint32 = 29
+	opSetCUDAPlugin          uint32 = 30
+	opClearCUDAPlugin        uint32 = 31
 	genLogits                uint32 = 1
 	stepSampled              uint32 = 0
 	stepTokens               uint32 = 1
+	stepBCE                  uint32 = 2
+	stepDPO                  uint32 = 3
 	decoderSample            uint32 = 0
 	decoderPrefill           uint32 = 1
+	decoderScoreLogits       uint32 = 2
+	decoderScoreLogProbs     uint32 = 3
+	decoderScorePooled       uint32 = 4
 	tokenizeText             uint32 = 1
 	tokenizeIDs              uint32 = 2
 	tokenizeLossy            uint32 = 3
@@ -179,6 +193,34 @@ const (
 	tagStop        uint32 = 54
 	tagPrompt      uint32 = 55
 	tagCapacity    uint32 = 56
+
+	// Scoring and branched-mask decoder tags (ABI v2).
+	tagCandidateTokens uint32 = 60
+	tagTargets         uint32 = 61
+	tagAttnMask        uint32 = 62
+	tagMaskShape       uint32 = 63
+	tagPoolMode        uint32 = 64
+	tagKeepKV          uint32 = 65
+
+	// LoRA adapter tags (ABI v2).
+	tagLoRARank    uint32 = 70
+	tagLoRAAlpha   uint32 = 71
+	tagLoRADropout uint32 = 72
+	tagLoRATargets uint32 = 73
+
+	// Training objective tags (ABI v2: BCE and DPO).
+	tagObjective        uint32 = 80
+	tagDPOBeta          uint32 = 81
+	tagDPOLoRARefToggle uint32 = 82
+	tagBCEPosWeight     uint32 = 83
+	tagBCETargets       uint32 = 84
+	tagBCEWeights       uint32 = 85
+	tagBCEMask          uint32 = 86
+	tagChosenIDs        uint32 = 87
+	tagRejectedIDs      uint32 = 88
+	tagPromptLen        uint32 = 89
+	tagRefChosenLogP    uint32 = 90
+	tagRefRejectedLogP  uint32 = 91
 )
 
 // record writes one option record: count u32, then tag u32, len u32, value
@@ -220,6 +262,14 @@ func (r *record) u32s(tag uint32, v []uint32) *record {
 	b := make([]byte, 0, 4*len(v))
 	for _, x := range v {
 		b = binary.LittleEndian.AppendUint32(b, x)
+	}
+	return r.raw(tag, b)
+}
+
+func (r *record) f32s(tag uint32, v []float32) *record {
+	b := make([]byte, 0, 4*len(v))
+	for _, x := range v {
+		b = binary.LittleEndian.AppendUint32(b, math.Float32bits(x))
 	}
 	return r.raw(tag, b)
 }

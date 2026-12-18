@@ -109,6 +109,34 @@ impl<B: Backend + Clone> Model<B> {
             }
         }
     }
+
+    /// Mutable slice of resident weights for in-place objective optimizer steps.
+    pub fn resident_mut(&mut self) -> Result<&mut [Tensor], OjasError> {
+        match &mut self.weights {
+            Weights::Resident(w) => Ok(w.as_mut_slice()),
+            Weights::Training(_) => Err(OjasError::Unsupported {
+                op: "train",
+                detail: "cannot mutate resident weights while a next-token trainer is open"
+                    .to_string(),
+            }),
+        }
+    }
+
+    /// Replace the resident weights in place (used by objective trainers when
+    /// no LoRA adapter is attached).
+    pub fn replace_resident(&mut self, weights: Vec<Tensor>) -> Result<(), OjasError> {
+        match &mut self.weights {
+            Weights::Resident(w) => {
+                *w = weights;
+                Ok(())
+            }
+            Weights::Training(_) => Err(OjasError::Unsupported {
+                op: "train",
+                detail: "cannot replace resident weights while a next-token trainer is open"
+                    .to_string(),
+            }),
+        }
+    }
 }
 
 pub enum Engine {
@@ -189,6 +217,12 @@ pub struct ModelState {
     /// Set when a training step invalidates an open decoder so subsequent
     /// decoder operations report the cause clearly.
     pub decoder_invalidated: bool,
+    /// Session-bound LoRA adapter, declared before `lease` so its charges
+    /// release back to the session budget before the lease drops.
+    pub lora: Option<crate::lora::LoraState>,
+    /// Session-bound BCE / DPO objective trainer, declared before `lease` so
+    /// optimizer moment buffers release before the lease drops.
+    pub objective: Option<crate::train::ObjectiveTrainer>,
     pub tokenizer: Option<Bpe>,
     pub slot: Arc<CancelSlot>,
     /// Declared last so it drops after the engine has released its charge:
@@ -470,6 +504,8 @@ pub fn state_on(
         engine,
         decoder: None,
         decoder_invalidated: false,
+        lora: None,
+        objective: None,
         tokenizer: None,
         slot,
         lease,

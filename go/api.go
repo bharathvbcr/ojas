@@ -64,11 +64,14 @@ import (
 )
 
 // SetModelRoot is the directory every relative path is resolved under.
+// It runs through the bounded Gusset worker pool and honors ctx cancellation
+// and deadlines.
 func SetModelRoot(ctx context.Context, dir string) error {
 	if ctx == nil {
 		return errors.New("ojas: nil context")
 	}
-	return setRoot(dir)
+	_, err := callEngine(ctx, opSetModelRoot, []byte(dir))
+	return err
 }
 
 // SetPluginRoot configures the trusted root directory from which dynamic
@@ -80,7 +83,8 @@ func SetPluginRoot(ctx context.Context, dir string) error {
 	if ctx == nil {
 		return errors.New("ojas: nil context")
 	}
-	return setPluginRoot(dir)
+	_, err := callEngine(ctx, opSetPluginRoot, []byte(dir))
+	return err
 }
 
 // SetCUDAPlugin resolves relPath under SetPluginRoot's directory, verifies its
@@ -93,7 +97,8 @@ func SetCUDAPlugin(ctx context.Context, relPath string) error {
 	if ctx == nil {
 		return errors.New("ojas: nil context")
 	}
-	return setCUDAPlugin(relPath)
+	_, err := callEngine(ctx, opSetCUDAPlugin, []byte(relPath))
+	return err
 }
 
 // ClearCUDAPlugin deactivates the currently active CUDA plugin so subsequent
@@ -102,7 +107,8 @@ func ClearCUDAPlugin(ctx context.Context) error {
 	if ctx == nil {
 		return errors.New("ojas: nil context")
 	}
-	return clearCUDAPlugin()
+	_, err := callEngine(ctx, opClearCUDAPlugin, nil)
+	return err
 }
 
 // Device selectors for LoadOptions.Device.
@@ -517,6 +523,20 @@ type TrainConfig struct {
 	// so an off payload stays the bytes it had before the field existed.
 	// 1 is bf16. Any other value is refused.
 	Autocast uint32
+	// Objective selects the training loss (ObjectiveNextTokenCE,
+	// ObjectiveBCELogits, or ObjectiveDPO). Zero is ObjectiveNextTokenCE.
+	Objective TrainObjective
+	// DPOBeta is the inverse-temperature beta for ObjectiveDPO (default 0.1
+	// when zero).
+	DPOBeta float32
+	// DPOLoRARefToggle, when non-nil for ObjectiveDPO, controls whether
+	// reference log-probabilities are computed by toggling the session's
+	// attached LoRA adapter off (true, default) or supplied by the caller
+	// (false).
+	DPOLoRARefToggle *bool
+	// BCEPosWeight is the positive-class weight for ObjectiveBCELogits
+	// (default 1.0 when zero).
+	BCEPosWeight float32
 }
 
 // NanolabTrainConfig is cfg with nanolab's optimizer defaults: Muon 0.025,
@@ -530,7 +550,9 @@ func NanolabTrainConfig(tokenBin string, batch, seq, accum uint32, seed uint64, 
 }
 
 func (c TrainConfig) put(r *record) *record {
-	r.str(tagTokenBin, c.TokenBin).u32(tagBinFormat, uint32(c.BinFormat))
+	if c.Objective == ObjectiveNextTokenCE || c.TokenBin != "" {
+		r.str(tagTokenBin, c.TokenBin).u32(tagBinFormat, uint32(c.BinFormat))
+	}
 	r.u32(tagBatch, c.Batch).u32(tagSeq, c.Seq).u32(tagAccum, c.Accum).u64(tagDataSeed, c.Seed)
 	r.u32(tagSchedule, uint32(c.Schedule.Kind)).u64(tagWarmup, c.Schedule.Warmup).u64(tagTotal, c.Schedule.Total)
 	if c.Schedule.Kind == ScheduleWSD {
@@ -543,6 +565,22 @@ func (c TrainConfig) put(r *record) *record {
 	}
 	if c.Autocast != 0 {
 		r.u32(tagAutocast, c.Autocast)
+	}
+	if c.Objective != ObjectiveNextTokenCE {
+		r.u32(tagObjective, uint32(c.Objective))
+	}
+	if c.DPOBeta != 0 {
+		r.f32(tagDPOBeta, c.DPOBeta)
+	}
+	if c.DPOLoRARefToggle != nil {
+		if *c.DPOLoRARefToggle {
+			r.u32(tagDPOLoRARefToggle, 1)
+		} else {
+			r.u32(tagDPOLoRARefToggle, 0)
+		}
+	}
+	if c.BCEPosWeight != 0 {
+		r.f32(tagBCEPosWeight, c.BCEPosWeight)
 	}
 	return r
 }

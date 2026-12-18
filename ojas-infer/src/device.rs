@@ -364,6 +364,151 @@ impl<B: Backend> DeviceDecoder<B> {
         )
     }
 
+    /// Forward `tokens` against the current KV-cache prefix and return all
+    /// `tokens.len()` rows of logits (`[tokens.len(), vocab]`) on the device.
+    ///
+    /// When `attn_bias` is `Some`, it must be a 4D additive score bias shaped
+    /// `[1, 1_or_n_head, tokens.len(), self.len() + tokens.len()]` (finite
+    /// values; `0.0` attends, large negative masks out) and runs general
+    /// scaled dot-product attention (`BackendModule::attention_forward`) over
+    /// the cached prefix K/V concatenated with the new tokens' K/V.
+    ///
+    /// When `keep_kv` is `true`, the new tokens' K/V entries are appended to
+    /// the cache and `self.len()` advances by `tokens.len()` once synced.
+    /// When `keep_kv` is `false`, `self.len()` is left at the prefix length so
+    /// subsequent candidate branches can score against the exact same prefix.
+    pub fn forward_scored(
+        &mut self,
+        tokens: &[u32],
+        attn_bias: Option<&Tensor>,
+        keep_kv: bool,
+    ) -> Result<Tensor, OjasError> {
+        const SCORE_OP: &str = "DeviceDecoder::forward_scored";
+        self.pending = None;
+        self.pending_batch = None;
+        if self.kv.batch_size != 1 {
+            return Err(OjasError::Shape {
+                op: SCORE_OP,
+                detail: format!(
+                    "forward_scored requires batch_size 1, got {}",
+                    self.kv.batch_size
+                ),
+            });
+        }
+        if tokens.is_empty() {
+            return Err(OjasError::Shape {
+                op: SCORE_OP,
+                detail: "no tokens".into(),
+            });
+        }
+        for &id in tokens {
+            check_token(SCORE_OP, id, self.spec.vocab)?;
+        }
+        if tokens.len() > self.remaining() {
+            return Err(self.refusal(tokens.len()));
+        }
+        let prefix_len = self.kv.ring.len();
+        let tn = tokens.len();
+        if attn_bias.is_some() && prefix_len > self.kv.ring.slots() {
+            return Err(OjasError::Unsupported {
+                op: SCORE_OP,
+                detail: "branched attention mask is unsupported on a wrapped sliding-window ring"
+                    .into(),
+            });
+        }
+
+        let budget = self.eval.backend().budget().clone();
+        let ids = Tensor::from_u32(tokens, &[1, tn], &budget)?;
+        self.traffic.upload(&ids)?;
+        let rows = self.rope.slice(prefix_len, tn)?;
+        let window = self.kv.ring.window();
+
+        let bias_dev = match attn_bias {
+            Some(b) => Some(if b.device().is_some() {
+                b.clone()
+            } else {
+                self.eval.backend().upload(b)?
+            }),
+            None => None,
+        };
+
+        let mut x = {
+            use ojas_model::Graph;
+            self.eval.embedding(&self.params.tok_emb, &ids)?
+        };
+        let mut v0: Option<Tensor> = None;
+
+        const SWAP: [usize; 4] = [0, 2, 1, 3];
+        for (p, (keys, values)) in self
+            .params
+            .blocks
+            .iter()
+            .zip(self.kv.keys.iter_mut().zip(self.kv.values.iter_mut()))
+        {
+            let attend = |g: &mut Eval<B>, q: &Tensor, k: &Tensor, v: &Tensor| {
+                if let Some(bias) = bias_dev.as_ref() {
+                    if keep_kv {
+                        g.backend().kv_cache_write(keys, k, prefix_len)?;
+                        g.backend().kv_cache_write(values, v, prefix_len)?;
+                    }
+                    let (k_full, v_full) = if prefix_len > 0 {
+                        let k_pre = g.backend().slice(keys, 1, 0, prefix_len)?;
+                        let v_pre = g.backend().slice(values, 1, 0, prefix_len)?;
+                        let kf = g.backend().concat(&[&k_pre, k], 1)?;
+                        let vf = g.backend().concat(&[&v_pre, v], 1)?;
+                        (kf, vf)
+                    } else {
+                        (k.clone(), v.clone())
+                    };
+                    let qh = g.backend().permute(q, &SWAP)?;
+                    let kh = g.backend().permute(&k_full, &SWAP)?;
+                    let vh = g.backend().permute(&v_full, &SWAP)?;
+                    let opts = ojas_core::AttentionOpts {
+                        causal: false,
+                        window,
+                        bias: Some(bias),
+                        ..Default::default()
+                    };
+                    let y = g.backend().attention_forward(&qh, &kh, &vh, opts)?;
+                    g.backend().permute(&y, &SWAP)
+                } else {
+                    use ojas_model::Graph;
+                    g.kv_cache_write(keys, k, prefix_len)?;
+                    g.kv_cache_write(values, v, prefix_len)?;
+                    g.cached_attn(q, keys, values, prefix_len + tn, window)
+                }
+            };
+            let out = ojas_model::block_with(
+                &mut self.eval,
+                &self.spec,
+                p,
+                &x,
+                v0.as_ref(),
+                &rows,
+                1,
+                attend,
+            )?;
+            if v0.is_none() {
+                v0 = Some(out.raw_v);
+            }
+            x = out.x;
+        }
+
+        let flat = x.reshape(&[tn, self.spec.n_embd])?;
+        let logits = {
+            use ojas_model::Graph;
+            let h = self
+                .eval
+                .rms_norm(&flat, &self.params.norm_f, self.spec.eps())?;
+            self.eval.linear(&h, self.params.head())?
+        };
+        self.eval.backend().sync()?;
+        if keep_kv {
+            append(&mut self.kv, tn);
+        }
+        Ok(logits)
+    }
+
     /// Forward `tokens` at positions `len..len + tokens.len()` (a prefill
     /// when there are several), append their keys and values, and return
     /// the last position's logits, `[vocab]`. One read of that row, in one

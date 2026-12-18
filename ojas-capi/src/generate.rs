@@ -11,7 +11,7 @@
 //! seed, a token budget and stop tokens. Each forward reads back one
 //! `[vocab]` logit row.
 
-use ojas_core::{Backend, OjasError};
+use ojas_core::{Backend, BackendCore, OjasError};
 use ojas_infer::{argmax_token, DeviceDecoder, GenerateConfig, SamplingConfig, SplitMix64};
 use ojas_model::ModelParams;
 
@@ -26,6 +26,12 @@ pub const GEN_LOGITS: u32 = 1;
 pub const DECODER_STEP_SAMPLE: u32 = 0;
 /// Decoder step mode: prefill prompt tokens into the KV cache.
 pub const DECODER_STEP_PREFILL: u32 = 1;
+/// Decoder step mode: score tokens and return selected or full logits.
+pub const DECODER_STEP_LOGITS: u32 = 2;
+/// Decoder step mode: score tokens and return token log-probabilities.
+pub const DECODER_STEP_LOG_PROBS: u32 = 3;
+/// Decoder step mode: score tokens and return pooled scores.
+pub const DECODER_STEP_POOLED: u32 = 4;
 
 /// Argmax of `logits`.
 pub fn argmax(logits: &[f32]) -> Result<u32, String> {
@@ -86,15 +92,17 @@ pub fn sample_request(bytes: &[u8], mut check: Check) -> Result<Vec<u32>, String
     let session = session::require(id)?;
     let mut guard = session.lock_state()?;
     let state = &mut *guard;
+    let lora = state.lora.as_ref();
     let armed = state.slot.arm(check);
     on_model!(&state.engine, m => {
-        let ids = sample_on(m, &prompt, &cfg).map_err(|e| armed.report("sample", &e));
+        let ids = sample_on(m, lora, &prompt, &cfg).map_err(|e| armed.report("sample", &e));
         m.finished("sample", ids)
     })
 }
 
 fn sample_on<B: Backend + Clone>(
     m: &Model<B>,
+    lora: Option<&crate::lora::LoraState>,
     prompt: &[u32],
     cfg: &GenerateConfig,
 ) -> Result<Vec<u32>, OjasError> {
@@ -112,7 +120,7 @@ fn sample_on<B: Backend + Clone>(
         .len()
         .saturating_add(cfg.max_new_tokens.saturating_sub(1));
     let capacity = needed.clamp(1, m.spec.max_seq);
-    let params = ModelParams::from_flat(&m.spec, m.params()?)?;
+    let params = ModelParams::from_flat(&m.spec, crate::lora::effective_params(m, lora)?)?;
     let mut decoder = DeviceDecoder::new(m.backend.clone(), &m.spec, &params, capacity)?;
     decoder.generate(prompt, cfg)
 }
@@ -161,9 +169,10 @@ fn parse_sampling_fields(
 
 fn open_decoder_on<B: Backend + Clone>(
     m: &Model<B>,
+    lora: Option<&crate::lora::LoraState>,
     capacity: usize,
 ) -> Result<DeviceDecoder<B>, OjasError> {
-    let params = ModelParams::from_flat(&m.spec, m.params()?)?;
+    let params = ModelParams::from_flat(&m.spec, crate::lora::effective_params(m, lora)?)?;
     DeviceDecoder::new(m.backend.clone(), &m.spec, &params, capacity)
 }
 
@@ -244,23 +253,28 @@ pub fn decoder_open_request(bytes: &[u8], mut check: Check) -> Result<u32, Strin
     let cap_u32 =
         u32::try_from(capacity).map_err(|_| "decoder_open: capacity exceeds u32".to_string())?;
 
+    let lora = state.lora.as_ref();
     let armed = state.slot.arm(check);
     let decoder = match &state.engine {
         Engine::Cpu(m) => {
-            let d = open_decoder_on(m, capacity).map_err(|e| armed.report("decoder_open", &e));
+            let d =
+                open_decoder_on(m, lora, capacity).map_err(|e| armed.report("decoder_open", &e));
             m.finished("decoder_open", d).map(DecoderEngine::Cpu)?
         }
         #[cfg(target_os = "macos")]
         Engine::Metal(m) => {
-            let d = open_decoder_on(m, capacity).map_err(|e| armed.report("decoder_open", &e));
+            let d =
+                open_decoder_on(m, lora, capacity).map_err(|e| armed.report("decoder_open", &e));
             m.finished("decoder_open", d).map(DecoderEngine::Metal)?
         }
         Engine::Wgpu(m) => {
-            let d = open_decoder_on(m, capacity).map_err(|e| armed.report("decoder_open", &e));
+            let d =
+                open_decoder_on(m, lora, capacity).map_err(|e| armed.report("decoder_open", &e));
             m.finished("decoder_open", d).map(DecoderEngine::Wgpu)?
         }
         Engine::External(m) => {
-            let d = open_decoder_on(m, capacity).map_err(|e| armed.report("decoder_open", &e));
+            let d =
+                open_decoder_on(m, lora, capacity).map_err(|e| armed.report("decoder_open", &e));
             m.finished("decoder_open", d).map(DecoderEngine::External)?
         }
     };
@@ -288,7 +302,7 @@ pub fn decoder_step_request(bytes: &[u8], mut check: Check) -> Result<Vec<u8>, S
     let mut r = Reader::new(bytes);
     let id = r.u64()?;
     let mode = r.u32()?;
-    if mode != DECODER_STEP_SAMPLE && mode != DECODER_STEP_PREFILL {
+    if mode > DECODER_STEP_POOLED {
         return Err(format!("decoder_step: shape: unknown mode {mode}"));
     }
     let f = Fields::read(
@@ -300,10 +314,30 @@ pub fn decoder_step_request(bytes: &[u8], mut check: Check) -> Result<Vec<u8>, S
             field(tag::TOP_P, Kind::F32),
             field(tag::SEED, Kind::U64),
             field(tag::STOP, Kind::U32s),
+            field(tag::CANDIDATE_TOKENS, Kind::U32s),
+            field(tag::TARGETS, Kind::U32s),
+            field(tag::ATTN_MASK, Kind::F32s),
+            field(tag::MASK_SHAPE, Kind::U32s),
+            field(tag::POOL_MODE, Kind::U32),
+            field(tag::KEEP_KV, Kind::U32),
         ],
     )?;
     r.finish()?;
     let prompt = f.u32s(tag::PROMPT);
+    let candidates = f.u32s(tag::CANDIDATE_TOKENS);
+    let targets = f.u32s(tag::TARGETS);
+    let attn_mask = f.f32s(tag::ATTN_MASK);
+    let mask_shape = f.u32s(tag::MASK_SHAPE);
+    let pool_mode = f.u32(tag::POOL_MODE).unwrap_or(crate::score::POOL_MEAN);
+    let keep_kv = match f.u32(tag::KEEP_KV) {
+        None | Some(1) => true,
+        Some(0) => false,
+        Some(other) => {
+            return Err(format!(
+                "decoder_step: shape: keep_kv must be 0 or 1, got {other}"
+            ));
+        }
+    };
     let mut override_cfg = parse_sampling_fields(&f)?;
     if let Some((ref sampling, _, _)) = override_cfg {
         sampling
@@ -393,6 +427,69 @@ pub fn decoder_step_request(bytes: &[u8], mut check: Check) -> Result<Vec<u8>, S
             let kv_len_u32 = u32::try_from(kv_len)
                 .map_err(|_| "decoder_step: kv length exceeds u32".to_string())?;
             Ok(kv_len_u32.to_le_bytes().to_vec())
+        }
+        DECODER_STEP_LOGITS | DECODER_STEP_LOG_PROBS | DECODER_STEP_POOLED => {
+            let tokens = prompt.as_deref().unwrap_or(&[]);
+            if tokens.is_empty() {
+                return Err("decoder_step: shape: prompt is required for scoring modes".to_string());
+            }
+            let score_mode = match mode {
+                DECODER_STEP_LOGITS => crate::score::SCORE_LOGITS,
+                DECODER_STEP_LOG_PROBS => crate::score::SCORE_LOG_PROBS,
+                DECODER_STEP_POOLED => crate::score::SCORE_POOLED,
+                _ => unreachable!(),
+            };
+            let spec = state.engine.spec();
+            let step_res = on_decoder!(&mut dec.decoder, d => (|| -> Result<_, OjasError> {
+                let prefix_len = d.len();
+                let tk = prefix_len
+                    .checked_add(tokens.len())
+                    .ok_or_else(|| OjasError::OutOfRange {
+                        op: "decoder_step",
+                        detail: "kv length overflows".into(),
+                    })?;
+                let budget = d.backend().budget().clone();
+                let bias = crate::score::build_attn_mask(
+                    "decoder_step",
+                    attn_mask.as_deref(),
+                    mask_shape.as_deref(),
+                    1,
+                    spec.n_head,
+                    tokens.len(),
+                    tk,
+                    &budget,
+                )?;
+                let logits = d.forward_scored(tokens, bias.as_ref(), keep_kv)?;
+                let (rows, cols, values) = crate::score::extract_scores(
+                    d.backend(),
+                    &logits,
+                    score_mode,
+                    1,
+                    tokens.len(),
+                    spec.vocab,
+                    candidates.as_deref(),
+                    targets.as_deref(),
+                    pool_mode,
+                )?;
+                Ok((d.len(), rows, cols, values))
+            })())
+            .map_err(|e| armed.report("decoder_step", &e));
+            let (kv_len, rows, cols, values) =
+                on_model!(&state.engine, m => m.finished("decoder_step", step_res))?;
+            dec.last_token = None;
+            let kv_len_u32 = u32::try_from(kv_len)
+                .map_err(|_| "decoder_step: kv length exceeds u32".to_string())?;
+            let count = u32::try_from(values.len())
+                .map_err(|_| "decoder_step: output length exceeds u32".to_string())?;
+            let mut out = Vec::with_capacity(16 + values.len() * 4);
+            out.extend_from_slice(&kv_len_u32.to_le_bytes());
+            out.extend_from_slice(&count.to_le_bytes());
+            out.extend_from_slice(&rows.to_le_bytes());
+            out.extend_from_slice(&cols.to_le_bytes());
+            for &v in &values {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(out)
         }
         _ => unreachable!(),
     }
