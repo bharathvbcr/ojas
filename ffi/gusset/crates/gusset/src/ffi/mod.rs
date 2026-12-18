@@ -44,10 +44,11 @@ assert_eq_align!(AbiLayout, u32);
 
 /// Current Gusset ABI version.
 ///
-/// Bumped to 2 when `AllocStats` joined the verified set and `AbiLayout` itself grew
-/// from 28 to 36 bytes. A Go binary built against version 1 refuses to start against
-/// this library, which is the intended outcome: its `AbiLayout` is the wrong size.
-pub const GUSSET_ABI_VERSION: u32 = 2;
+/// Bumped to 3 when `AllocStats` grew from 24 to 48 bytes with
+/// `device_live_bytes`, `unified_device_bytes`, and `parked_drops`. A Go binary
+/// built against version 2 refuses to start against this library, which is the
+/// intended outcome: its `AllocStats` is the wrong size.
+pub const GUSSET_ABI_VERSION: u32 = 3;
 
 /// Byte budget for the log ring.
 const LOG_RING_CAPACITY: usize = 65536;
@@ -791,17 +792,11 @@ pub unsafe extern "C" fn gusset_status_free(status: *mut FfiStatus) {
 #[no_mangle]
 pub unsafe extern "C" fn gusset_alloc_stats(out: *mut AllocStats) {
     if !out.is_null() {
-        let stats = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(get_alloc_stats)) {
-            Ok(s) => s,
-            Err(payload) => {
-                drop_panic_payload(payload);
-                AllocStats {
-                    live_bytes: 0,
-                    peak_bytes: 0,
-                    alloc_count: 0,
-                }
-            }
-        };
+        // `COUNTERS.snapshot()` and the atomic hook load are panic-free; any
+        // panic inside a registered external memory hook is caught and disposed
+        // of by `read_external_memory` so the fast path pays no `catch_unwind`
+        // overhead when no hook is installed.
+        let stats = get_alloc_stats();
         unsafe {
             ptr::write(out, stats);
         }

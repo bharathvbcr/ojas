@@ -90,15 +90,17 @@ pub use autocast::{
     MAX_FP8_HISTORY_LEN, MAX_FP8_TRACKED_TENSORS,
 };
 #[doc(hidden)]
-pub use autocast::{AutocastClass, SAM_AUTOCAST_POLICY};
+pub use autocast::{
+    AutocastClass, AutocastDtypeBoundary, AUTOCAST_DTYPE_BOUNDARY_POLICY, SAM_AUTOCAST_POLICY,
+};
 pub use backend::{
     AdagradBatchEntry, AdagradConfig, AdamBatchEntry, AdamConfig, AdamWBatchEntry, AdamWConfig,
     AdamWScalars, AffineGrad, AttentionGrad, AttentionOpts, Backend, BackendCapabilities,
-    BackendCore, BackendFloat, BackendId, BackendInt, BackendModule, BackendOptim, CeChunk,
-    CeGrads, GatedRmsGrad, GdnDecayGrad, GdnForward, GdnGrad, GdnInputs, GemmProvider, LinearCe,
-    MuonNs5Config, Ns5Precision, Numerics, OptimizerKind, PerHeadGateGrad, RMSpropBatchEntry,
-    RMSpropConfig, RmspropConfig, SgdConfig, ValueResidualGrad, BACKEND_METHODS,
-    BACKEND_OP_METHODS,
+    BackendCore, BackendFloat, BackendId, BackendInt, BackendModule, BackendOptim, BceOpts,
+    CeChunk, CeGrads, GatedRmsGrad, GdnDecayGrad, GdnForward, GdnGrad, GdnInputs, GemmProvider,
+    LinearCe, MuonNs5Config, Ns5Precision, Numerics, OptimizerKind, PerHeadGateGrad,
+    RMSpropBatchEntry, RMSpropConfig, RmspropConfig, SgdConfig, SubnormalMode, ValueResidualGrad,
+    BACKEND_METHODS, BACKEND_OP_METHODS,
 };
 pub use batch_norm::{BatchNormOut, RunningStats};
 pub use budget::{Budget, BudgetTrimHandler, Reservation, Scratch};
@@ -157,7 +159,8 @@ pub use schedule::{
 };
 pub use shapes::{
     broadcast_shapes, causal_sdpa_grad_shape, inverse_permutation, permute_output_shape,
-    AttentionBias, RopeLayout, MAX_BROADCAST_RANK, MAX_PERMUTE_RANK,
+    resolve_paged_kv_slots, AttentionBias, RopeLayout, MAX_BROADCAST_RANK, MAX_PERMUTE_RANK,
+    PAGED_KV_SKIP_SLOT,
 };
 pub use source::{
     fill_f32, fill_half, upload_by_staging, upload_from, upload_from_in_place, HostSink,

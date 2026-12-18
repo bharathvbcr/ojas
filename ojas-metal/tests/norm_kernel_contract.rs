@@ -298,7 +298,7 @@ mod common;
 #[cfg(target_os = "macos")]
 mod runtime {
     use super::common::{cpu, deferred, host, metal, ok, same_tensor, up};
-    use ojas_core::{BackendCore, BackendModule, OjasError};
+    use ojas_core::{BackendCore, BackendFloat, BackendModule, OjasError};
 
     const EPS: f32 = 1e-5;
 
@@ -316,7 +316,7 @@ mod runtime {
             c.l2_normalize_backward(&x_ov, &g_ov, L2_EPS),
         );
         for bf16 in [false, true] {
-            m.set_bf16_accumulation(bf16);
+            let m = m.with_bf16_accumulation(bf16);
             let got_fwd = ok("metal l2 fwd ov", m.l2_normalize_forward(&dx_ov, L2_EPS));
             let got_bwd = ok(
                 "metal l2 bwd ov",
@@ -334,7 +334,7 @@ mod runtime {
         for eps in [1e-12f32, 1e-30f32] {
             let want_bwd_uf = ok("cpu l2 bwd uf", c.l2_normalize_backward(&x_uf, &g_uf, eps));
             for bf16 in [false, true] {
-                m.set_bf16_accumulation(bf16);
+                let m = m.with_bf16_accumulation(bf16);
                 match m.l2_normalize_backward(&dx_uf, &dg_uf, eps) {
                     Ok(got) => {
                         ok("sync", m.sync());
@@ -348,12 +348,11 @@ mod runtime {
         }
 
         let x_nan = up(&m, &host(&[f32::NAN, 1.0], &[1, 2]));
-        m.set_bf16_accumulation(true);
+        let m = m.with_bf16_accumulation(true);
         let r = m.l2_normalize_forward(&x_nan, L2_EPS);
         deferred(&m, "l2 fwd nan", r, "l2_normalize_forward");
         let r = m.l2_normalize_backward(&x_nan, &dg_ov, L2_EPS);
         deferred(&m, "l2 bwd nan", r, "l2_normalize_backward");
-        m.set_bf16_accumulation(false);
     }
 
     #[test]
@@ -374,7 +373,7 @@ mod runtime {
         );
 
         for bf16 in [false, true] {
-            m.set_bf16_accumulation(bf16);
+            let m = m.with_bf16_accumulation(bf16);
             let rtol = if bf16 { 2e-2 } else { 1e-4 };
             let got_ln = ok("metal ln fwd ov", m.layer_norm_forward(&dx, &dw, &db, EPS));
             let got_grms = ok(
@@ -412,12 +411,11 @@ mod runtime {
         }
 
         let x_nan = up(&m, &host(&[2.0e19, f32::NAN], &[1, 2]));
-        m.set_bf16_accumulation(true);
+        let m = m.with_bf16_accumulation(true);
         let r = m.layer_norm_forward(&x_nan, &dw, &db, EPS);
         deferred(&m, "ln fwd nan", r, "layer_norm_forward");
         let r = m.gated_rms_norm_forward(&x_nan, &dz, &dw, EPS);
         deferred(&m, "grms fwd nan", r, "gated_rms_norm_forward");
-        m.set_bf16_accumulation(false);
     }
 
     #[test]
@@ -493,7 +491,7 @@ mod runtime {
         );
 
         for bf16 in [false, true] {
-            m.set_bf16_accumulation(bf16);
+            let m = m.with_bf16_accumulation(bf16);
             let rtol = if bf16 { 2e-2 } else { 1e-4 };
             let got_ln = ok(
                 "metal ln bwd ov",
@@ -525,7 +523,7 @@ mod runtime {
         }
 
         let x_nan = up(&m, &host(&[2.0e19, f32::NAN, 1.0e19, -1.0e19], &[1, 4]));
-        m.set_bf16_accumulation(false);
+        let m = m.with_bf16_accumulation(false);
         let r = m.layer_norm_backward(&x_nan, &dw, &db, &dgy_ln, EPS);
         deferred(&m, "ln bwd nan", r, "layer_norm_backward");
     }
