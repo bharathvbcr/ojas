@@ -123,11 +123,11 @@ impl Ring {
             .and_then(|n| n.checked_mul(4))
             .unwrap_or(u64::MAX);
         let live = (self.len as u64).saturating_mul(width);
-        OjasError::CapacityExceeded {
-            requested: live.saturating_add((extra as u64).saturating_mul(width)),
-            cap: (self.capacity as u64).saturating_mul(width),
+        OjasError::capacity_exceeded(
+            live.saturating_add((extra as u64).saturating_mul(width)),
+            (self.capacity as u64).saturating_mul(width),
             live,
-        }
+        )
     }
 
     /// Forget every position.

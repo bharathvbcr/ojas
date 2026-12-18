@@ -701,7 +701,7 @@ fn backward_rows(
         }
         let bias = g.bias_row(extras.bias, b, h, i);
         for j in keys.clone() {
-            let mut score = dot_up(q_row, row(k, j, dim)) * scale;
+            let mut score = super::scaled_dot(q_row, row(k, j, dim), scale);
             if let Some(bias) = bias {
                 score += bias[j];
             }
@@ -810,7 +810,7 @@ pub(crate) fn bias_backward(
                     }
                     let brow = g.bias_row(extras.bias, b, h, i);
                     for j in keys.clone() {
-                        let mut score = dot_up(q_row, row(kh, j, g.dim)) * g.scale;
+                        let mut score = super::scaled_dot(q_row, row(kh, j, g.dim), g.scale);
                         if let Some(brow) = brow {
                             score += brow[j];
                         }

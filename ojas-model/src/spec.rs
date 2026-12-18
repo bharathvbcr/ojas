@@ -28,7 +28,7 @@ pub const SPEC_FORMAT_V2: &str = "ojas-spec-v2";
 /// The `arch` value this crate reads and writes.
 pub const SPEC_ARCH: &str = "nanolab-gpt";
 /// Longest spec JSON accepted.
-const MAX_SPEC_BYTES: usize = 64 << 10;
+pub(crate) const MAX_SPEC_BYTES: usize = 64 << 10;
 
 /// Most transformer blocks a spec may declare. `param_table` builds about
 /// 14 named rows per block before any budget is consulted, so a spec read
