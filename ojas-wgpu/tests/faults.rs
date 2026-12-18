@@ -8,7 +8,8 @@ mod common;
 
 use common::*;
 use ojas_core::{
-    AdamWConfig, BackendCore, BackendFloat, BackendModule, DType, MuonNs5Config, OjasError, Tensor,
+    AdamWConfig, BackendCore, BackendFloat, BackendModule, BackendOptim, DType, MuonNs5Config,
+    OjasError, Tensor,
 };
 use ojas_wgpu::WgpuBackend;
 

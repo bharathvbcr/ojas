@@ -12,7 +12,13 @@ use syn::{Expr, ImplItem, Item, Lit, Stmt, TraitItem, Type};
 
 use crate::json;
 
-const BACKEND_TRAITS: &[&str] = &["BackendCore", "BackendFloat", "BackendInt", "BackendModule"];
+const BACKEND_TRAITS: &[&str] = &[
+    "BackendCore",
+    "BackendFloat",
+    "BackendInt",
+    "BackendModule",
+    "BackendOptim",
+];
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct SiblingDep {
@@ -671,6 +677,7 @@ mod tests {
             }
             pub trait BackendInt {}
             pub trait BackendModule {}
+            pub trait BackendOptim {}
 
             macro_rules! with_backend_methods {
                 ($cb:ident, $ctx:tt) => {

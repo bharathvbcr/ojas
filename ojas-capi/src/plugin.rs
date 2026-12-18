@@ -37,8 +37,8 @@ use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 use ojas_core::{
     AdamWConfig, AffineSpec, BackendCapabilities, BackendCore, BackendFloat, BackendId, BackendInt,
-    BackendModule, Budget, CeChunk, CeGrads, DType, DeviceBuffer, LinearCe, MuonNs5Config,
-    Ns5Precision, Numerics, OjasError, PerHeadGateGrad, Tensor, ValueResidualGrad,
+    BackendModule, BackendOptim, Budget, CeChunk, CeGrads, DType, DeviceBuffer, LinearCe,
+    MuonNs5Config, Ns5Precision, Numerics, OjasError, PerHeadGateGrad, Tensor, ValueResidualGrad,
 };
 use ojas_device::{Device, DeviceError, MemoryArchitecture, MemoryReport};
 
@@ -1592,30 +1592,6 @@ impl BackendFloat for PluginBackend {
         self.call_one_tensor(PLUGIN_OP_SCALE_FWD, "scale_forward", &w.buf)
     }
 
-    fn clip_grad_norm(&self, grads: &mut [Tensor], max_norm: f32) -> Result<f32, OjasError> {
-        let mut w = WireWriter::new();
-        w.u32(grads.len() as u32);
-        for g in grads.iter() {
-            w.tensor(self, g, "clip_grad_norm")?;
-        }
-        w.f32(max_norm);
-        let resp = self.call_op(PLUGIN_OP_CLIP_GRAD_NORM, "clip_grad_norm", &w.buf)?;
-        let mut r = WireReader::new(&resp);
-        let norm = r.f32("clip_grad_norm")?;
-        for g in grads.iter_mut() {
-            *g = r.tensor(self, "clip_grad_norm")?;
-        }
-        Ok(norm)
-    }
-
-    fn accumulate_grad(&self, acc: &mut Tensor, grad: &Tensor) -> Result<(), OjasError> {
-        let mut w = WireWriter::new();
-        w.tensor(self, acc, "accumulate_grad")?;
-        w.tensor(self, grad, "accumulate_grad")?;
-        *acc = self.call_one_tensor(PLUGIN_OP_ACCUMULATE_GRAD, "accumulate_grad", &w.buf)?;
-        Ok(())
-    }
-
     fn linear_accumulate(
         &self,
         acc: &mut Tensor,
@@ -1627,14 +1603,6 @@ impl BackendFloat for PluginBackend {
         w.tensor(self, input, "linear_accumulate")?;
         w.tensor(self, weight, "linear_accumulate")?;
         *acc = self.call_one_tensor(PLUGIN_OP_LINEAR_ACCUMULATE, "linear_accumulate", &w.buf)?;
-        Ok(())
-    }
-
-    fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
-        let mut w = WireWriter::new();
-        w.tensor(self, grad, "scale_grad")?;
-        w.f32(scale);
-        *grad = self.call_one_tensor(PLUGIN_OP_SCALE_GRAD, "scale_grad", &w.buf)?;
         Ok(())
     }
 }
@@ -1980,60 +1948,6 @@ impl BackendModule for PluginBackend {
         )
     }
 
-    fn adamw_step(
-        &self,
-        param: &mut Tensor,
-        grad: &Tensor,
-        moment1: &mut Tensor,
-        moment2: &mut Tensor,
-        step: u64,
-        config: AdamWConfig,
-    ) -> Result<(), OjasError> {
-        let mut w = WireWriter::new();
-        w.tensor(self, param, "adamw_step")?;
-        w.tensor(self, grad, "adamw_step")?;
-        w.tensor(self, moment1, "adamw_step")?;
-        w.tensor(self, moment2, "adamw_step")?;
-        w.u64(step);
-        w.f64(config.lr);
-        w.f64(config.beta1);
-        w.f64(config.beta2);
-        w.f64(config.eps);
-        w.f64(config.weight_decay);
-        let resp = self.call_op(PLUGIN_OP_ADAMW_STEP, "adamw_step", &w.buf)?;
-        let mut r = WireReader::new(&resp);
-        *param = r.tensor(self, "adamw_step")?;
-        *moment1 = r.tensor(self, "adamw_step")?;
-        *moment2 = r.tensor(self, "adamw_step")?;
-        Ok(())
-    }
-
-    fn muon_ns5_step(
-        &self,
-        param: &mut Tensor,
-        grad: &Tensor,
-        momentum: &mut Tensor,
-        config: MuonNs5Config,
-    ) -> Result<(), OjasError> {
-        let mut w = WireWriter::new();
-        w.tensor(self, param, "muon_ns5_step")?;
-        w.tensor(self, grad, "muon_ns5_step")?;
-        w.tensor(self, momentum, "muon_ns5_step")?;
-        w.f64(config.lr);
-        w.f64(config.momentum);
-        w.f64(config.weight_decay);
-        w.bool(config.nesterov);
-        w.u8(match config.ns5 {
-            Ns5Precision::F32 => 0,
-            Ns5Precision::Bf16 => 1,
-        });
-        let resp = self.call_op(PLUGIN_OP_MUON_NS5_STEP, "muon_ns5_step", &w.buf)?;
-        let mut r = WireReader::new(&resp);
-        *param = r.tensor(self, "muon_ns5_step")?;
-        *momentum = r.tensor(self, "muon_ns5_step")?;
-        Ok(())
-    }
-
     fn linear_cross_entropy_mean(
         &self,
         input: &Tensor,
@@ -2112,6 +2026,94 @@ impl BackendModule for PluginBackend {
         });
         w.usize(spec.group_size());
         self.call_one_tensor(PLUGIN_OP_DEQUANT_AFFINE_BF16, "dequant_affine_bf16", &w.buf)
+    }
+}
+
+impl BackendOptim for PluginBackend {
+    fn clip_grad_norm(&self, grads: &mut [Tensor], max_norm: f32) -> Result<f32, OjasError> {
+        let mut w = WireWriter::new();
+        w.u32(grads.len() as u32);
+        for g in grads.iter() {
+            w.tensor(self, g, "clip_grad_norm")?;
+        }
+        w.f32(max_norm);
+        let resp = self.call_op(PLUGIN_OP_CLIP_GRAD_NORM, "clip_grad_norm", &w.buf)?;
+        let mut r = WireReader::new(&resp);
+        let norm = r.f32("clip_grad_norm")?;
+        for g in grads.iter_mut() {
+            *g = r.tensor(self, "clip_grad_norm")?;
+        }
+        Ok(norm)
+    }
+
+    fn accumulate_grad(&self, acc: &mut Tensor, grad: &Tensor) -> Result<(), OjasError> {
+        let mut w = WireWriter::new();
+        w.tensor(self, acc, "accumulate_grad")?;
+        w.tensor(self, grad, "accumulate_grad")?;
+        *acc = self.call_one_tensor(PLUGIN_OP_ACCUMULATE_GRAD, "accumulate_grad", &w.buf)?;
+        Ok(())
+    }
+
+    fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
+        let mut w = WireWriter::new();
+        w.tensor(self, grad, "scale_grad")?;
+        w.f32(scale);
+        *grad = self.call_one_tensor(PLUGIN_OP_SCALE_GRAD, "scale_grad", &w.buf)?;
+        Ok(())
+    }
+
+    fn adamw_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        moment1: &mut Tensor,
+        moment2: &mut Tensor,
+        step: u64,
+        config: AdamWConfig,
+    ) -> Result<(), OjasError> {
+        let mut w = WireWriter::new();
+        w.tensor(self, param, "adamw_step")?;
+        w.tensor(self, grad, "adamw_step")?;
+        w.tensor(self, moment1, "adamw_step")?;
+        w.tensor(self, moment2, "adamw_step")?;
+        w.u64(step);
+        w.f64(config.lr);
+        w.f64(config.beta1);
+        w.f64(config.beta2);
+        w.f64(config.eps);
+        w.f64(config.weight_decay);
+        let resp = self.call_op(PLUGIN_OP_ADAMW_STEP, "adamw_step", &w.buf)?;
+        let mut r = WireReader::new(&resp);
+        *param = r.tensor(self, "adamw_step")?;
+        *moment1 = r.tensor(self, "adamw_step")?;
+        *moment2 = r.tensor(self, "adamw_step")?;
+        Ok(())
+    }
+
+    fn muon_ns5_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        momentum: &mut Tensor,
+        config: MuonNs5Config,
+    ) -> Result<(), OjasError> {
+        let mut w = WireWriter::new();
+        w.tensor(self, param, "muon_ns5_step")?;
+        w.tensor(self, grad, "muon_ns5_step")?;
+        w.tensor(self, momentum, "muon_ns5_step")?;
+        w.f64(config.lr);
+        w.f64(config.momentum);
+        w.f64(config.weight_decay);
+        w.bool(config.nesterov);
+        w.u8(match config.ns5 {
+            Ns5Precision::F32 => 0,
+            Ns5Precision::Bf16 => 1,
+        });
+        let resp = self.call_op(PLUGIN_OP_MUON_NS5_STEP, "muon_ns5_step", &w.buf)?;
+        let mut r = WireReader::new(&resp);
+        *param = r.tensor(self, "muon_ns5_step")?;
+        *momentum = r.tensor(self, "muon_ns5_step")?;
+        Ok(())
     }
 }
 

@@ -7,10 +7,11 @@
 //! `slice_backward`, `residual_add_backward`) copy `u16` elements directly
 //! after validating layout and finiteness.
 
+use ojas_core::shapes::{ConcatDims, PartialRopeDims, RopeDims, SliceDims};
+use ojas_core::spatial::InterleavedRopeDims;
 use ojas_core::{
     bf16_to_f32, f32_to_bf16, gelu_erf_backward_exact, gelu_erf_exact, gelu_tanh_backward_exact,
-    gelu_tanh_exact, Budget, ConcatDims, DType, InterleavedRopeDims, OjasError, PartialRopeDims,
-    RopeDims, RopeLayout, Scratch, SliceDims, Tensor,
+    gelu_tanh_exact, Budget, DType, OjasError, RopeLayout, Scratch, Tensor,
 };
 
 use crate::pointwise::sigmoid;
