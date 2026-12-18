@@ -7236,7 +7236,12 @@ mod tests {
     /// can, and nothing is resident when tessl refuses it.
     fn oversize_worker() -> (Worker, Arc<Waits>) {
         let waits = Arc::new(Waits::default());
-        let w = Worker::open(Arc::clone(&waits), Budget::new(1 << 44)).expect("Metal device");
+        let w = Worker::open(
+            Arc::clone(&waits),
+            Budget::new(1 << 44),
+            Arc::new(crate::link::CancelState::default()),
+        )
+        .expect("Metal device");
         (w, waits)
     }
 
@@ -7499,8 +7504,12 @@ mod tests {
     /// `(0, 100, 4)` names a `[4, 100]` weight the buffer cannot hold.
     #[test]
     fn the_fixed_order_gemm_lane_refuses_what_the_fast_lane_refuses() {
-        let mut w =
-            Worker::open(Arc::new(Waits::default()), Budget::new(8 << 30)).expect("Metal device");
+        let mut w = Worker::open(
+            Arc::new(Waits::default()),
+            Budget::new(8 << 30),
+            Arc::new(crate::link::CancelState::default()),
+        )
+        .expect("Metal device");
         let x = upload(&mut w, &pattern(64, 1));
         let wt = upload(&mut w, &pattern(64, 2));
         let gy = upload(&mut w, &pattern(64, 3));
@@ -7814,8 +7823,12 @@ mod tests {
             }
             v
         };
-        let mut dev =
-            Worker::open(Arc::new(Waits::default()), Budget::new(8 << 30)).expect("Metal device");
+        let mut dev = Worker::open(
+            Arc::new(Waits::default()),
+            Budget::new(8 << 30),
+            Arc::new(crate::link::CancelState::default()),
+        )
+        .expect("Metal device");
         let mut out = Vec::new();
         // `(class, has subnormal operands, case)`. Single-term products
         // (n = 1, m = 1) put a subnormal operand alone in an output; the wider
@@ -8056,8 +8069,12 @@ mod tests {
     /// parity tests' tolerance. One past the compiled width is refused.
     #[test]
     fn tiled_backward_matches_cpu_at_head_dims_up_to_256() {
-        let mut w =
-            Worker::open(Arc::new(Waits::default()), Budget::new(8 << 30)).expect("Metal device");
+        let mut w = Worker::open(
+            Arc::new(Waits::default()),
+            Budget::new(8 << 30),
+            Arc::new(crate::link::CancelState::default()),
+        )
+        .expect("Metal device");
         let cpu = ojas_cpu::CpuBackend::new(Budget::new(8 << 30))
             .with_numerics(ojas_core::Numerics::Exact);
         for (bh, t, d) in [
@@ -8214,7 +8231,12 @@ mod tests {
     #[test]
     fn forward_past_512_is_refused_and_257_to_512_run_the_512_kernel() {
         let waits = Arc::new(Waits::default());
-        let mut w = Worker::open(waits.clone(), Budget::new(8 << 30)).expect("Metal device");
+        let mut w = Worker::open(
+            waits.clone(),
+            Budget::new(8 << 30),
+            Arc::new(crate::link::CancelState::default()),
+        )
+        .expect("Metal device");
         let over = ATTN_MAX_HEAD_DIM + 1;
         let x = upload(&mut w, &pattern(4 * over as usize, 2));
         let geom = |d: u32| SdpaGeom {
@@ -8265,8 +8287,12 @@ mod tests {
     /// the parity tests' tolerance.
     #[test]
     fn forward_matches_cpu_at_head_dims_up_to_256() {
-        let mut w =
-            Worker::open(Arc::new(Waits::default()), Budget::new(8 << 30)).expect("Metal device");
+        let mut w = Worker::open(
+            Arc::new(Waits::default()),
+            Budget::new(8 << 30),
+            Arc::new(crate::link::CancelState::default()),
+        )
+        .expect("Metal device");
         let cpu = ojas_cpu::CpuBackend::new(Budget::new(8 << 30))
             .with_numerics(ojas_core::Numerics::Exact);
         for (bh, t, d) in [
