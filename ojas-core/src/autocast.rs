@@ -153,12 +153,11 @@ impl Fp8TensorScale {
     fn new(history_len: usize) -> Result<Self, OjasError> {
         let mut amax_history = Vec::new();
         if amax_history.try_reserve_exact(history_len).is_err() {
-            return Err(OjasError::CapacityExceeded {
-                requested: (history_len * std::mem::size_of::<f32>()) as u64,
-                cap: 0,
-                live: 0,
-                detail: None,
-            });
+            return Err(OjasError::capacity_exceeded(
+                (history_len * std::mem::size_of::<f32>()) as u64,
+                0,
+                0,
+            ));
         }
         amax_history.resize(history_len, 0.0);
         Ok(Self {
@@ -1119,12 +1118,11 @@ impl<B: Backend> Autocast<B> {
         let history_len = table.config.history_len;
         if !table.entries.contains_key(key) {
             if table.entries.len() >= MAX_FP8_TRACKED_TENSORS {
-                return Err(OjasError::CapacityExceeded {
-                    requested: 1,
-                    cap: MAX_FP8_TRACKED_TENSORS as u64,
-                    live: table.entries.len() as u64,
-                    detail: None,
-                });
+                return Err(OjasError::capacity_exceeded(
+                    1,
+                    MAX_FP8_TRACKED_TENSORS as u64,
+                    table.entries.len() as u64,
+                ));
             }
             let entry = Fp8TensorScale::new(history_len)?;
             table.entries.insert(key.to_string(), entry);
@@ -4090,13 +4088,17 @@ impl<B: Backend> BackendModule for Autocast<B> {
 
     fn bce_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
         self.pass()?;
-        let out = self.inner.bce_loss_forward(pred, target)?;
+        let pred = self.ensure_f32(pred)?;
+        let target = self.ensure_f32(target)?;
+        let out = self.inner.bce_loss_forward(&pred, &target)?;
         Ok(self.keep_f32(out))
     }
 
     fn bce_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
         self.pass()?;
-        let out = self.inner.bce_loss_backward(pred, target)?;
+        let pred = self.ensure_f32(pred)?;
+        let target = self.ensure_f32(target)?;
+        let out = self.inner.bce_loss_backward(&pred, &target)?;
         Ok(self.keep_f32(out))
     }
 
@@ -4106,7 +4108,9 @@ impl<B: Backend> BackendModule for Autocast<B> {
         target: &Tensor,
     ) -> Result<Tensor, OjasError> {
         self.pass()?;
-        let out = self.inner.bce_with_logits_forward(logits, target)?;
+        let logits = self.ensure_f32(logits)?;
+        let target = self.ensure_f32(target)?;
+        let out = self.inner.bce_with_logits_forward(&logits, &target)?;
         Ok(self.keep_f32(out))
     }
 
@@ -4116,7 +4120,9 @@ impl<B: Backend> BackendModule for Autocast<B> {
         target: &Tensor,
     ) -> Result<Tensor, OjasError> {
         self.pass()?;
-        let out = self.inner.bce_with_logits_backward(logits, target)?;
+        let logits = self.ensure_f32(logits)?;
+        let target = self.ensure_f32(target)?;
+        let out = self.inner.bce_with_logits_backward(&logits, &target)?;
         Ok(self.keep_f32(out))
     }
 
@@ -4926,6 +4932,70 @@ mod tests {
             finite(OP, input)?;
             finite(OP, weight)?;
             dirty(self.budget(), input.shape())
+        }
+
+        fn bce_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+            const OP: &str = "bce_loss_forward";
+            for t in [pred, target] {
+                if t.dtype() != DType::F32 {
+                    return Err(OjasError::Dtype {
+                        op: OP,
+                        expected: DType::F32,
+                        got: t.dtype(),
+                    });
+                }
+            }
+            Tensor::from_f32(&[0.5], &[1], self.budget())
+        }
+
+        fn bce_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+            const OP: &str = "bce_loss_backward";
+            for t in [pred, target] {
+                if t.dtype() != DType::F32 {
+                    return Err(OjasError::Dtype {
+                        op: OP,
+                        expected: DType::F32,
+                        got: t.dtype(),
+                    });
+                }
+            }
+            dirty(self.budget(), pred.shape())
+        }
+
+        fn bce_with_logits_forward(
+            &self,
+            logits: &Tensor,
+            target: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            const OP: &str = "bce_with_logits_forward";
+            for t in [logits, target] {
+                if t.dtype() != DType::F32 {
+                    return Err(OjasError::Dtype {
+                        op: OP,
+                        expected: DType::F32,
+                        got: t.dtype(),
+                    });
+                }
+            }
+            Tensor::from_f32(&[0.5], &[1], self.budget())
+        }
+
+        fn bce_with_logits_backward(
+            &self,
+            logits: &Tensor,
+            target: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            const OP: &str = "bce_with_logits_backward";
+            for t in [logits, target] {
+                if t.dtype() != DType::F32 {
+                    return Err(OjasError::Dtype {
+                        op: OP,
+                        expected: DType::F32,
+                        got: t.dtype(),
+                    });
+                }
+            }
+            dirty(self.budget(), logits.shape())
         }
 
         fn linear_backward(
@@ -7306,6 +7376,73 @@ mod tests {
             assert_eq!(emitted.dtype(), DType::F32);
             assert_eq!(emitted.compute_tag(), COMPUTE_F32);
             assert_eq!(emitted.to_f32_vec().unwrap(), vals);
+        }
+    }
+
+    #[test]
+    fn bce_ops_widen_tagged_bf16_and_f16_operands_to_f32() {
+        let budget = Budget::new(1 << 20);
+        let ac = Autocast::new(Rec::new(budget.clone()));
+        let pred_f32 = Tensor::from_f32(&[0.25, 0.75], &[2], &budget).unwrap();
+        let target_f32 = Tensor::from_f32(&[0.0, 1.0], &[2], &budget).unwrap();
+
+        for (mode, tag) in [
+            (AutocastMode::Bf16, COMPUTE_BF16),
+            (AutocastMode::F16, COMPUTE_F16),
+        ] {
+            let _guard = ac.autocast_region(mode).unwrap();
+            let (pred_half, target_half) = match mode {
+                AutocastMode::Bf16 => (
+                    ac.to_bf16(&pred_f32).unwrap(),
+                    ac.to_bf16(&target_f32).unwrap(),
+                ),
+                AutocastMode::F16 => (
+                    ac.to_f16(&pred_f32).unwrap(),
+                    ac.to_f16(&target_f32).unwrap(),
+                ),
+                _ => unreachable!(),
+            };
+
+            // Untagged caller-owned half tensors are left untouched so inner rejects dtype.
+            assert!(matches!(
+                ac.bce_loss_forward(&pred_half, &target_half),
+                Err(OjasError::Dtype {
+                    op: "bce_loss_forward",
+                    ..
+                })
+            ));
+
+            // Autocast-emitted (tagged) half operands are widened to F32 via ensure_f32.
+            pred_half.set_compute_tag(tag);
+            target_half.set_compute_tag(tag);
+
+            let before = ac.inner.to_f32_calls.load(Ordering::Relaxed);
+            let fwd = ac.bce_loss_forward(&pred_half, &target_half).unwrap();
+            assert_eq!(fwd.dtype(), DType::F32);
+            assert_eq!(fwd.compute_tag(), COMPUTE_F32);
+            assert_eq!(ac.inner.to_f32_calls.load(Ordering::Relaxed) - before, 2);
+
+            let before = ac.inner.to_f32_calls.load(Ordering::Relaxed);
+            let bwd = ac.bce_loss_backward(&pred_half, &target_half).unwrap();
+            assert_eq!(bwd.dtype(), DType::F32);
+            assert_eq!(bwd.compute_tag(), COMPUTE_F32);
+            assert_eq!(ac.inner.to_f32_calls.load(Ordering::Relaxed) - before, 2);
+
+            let before = ac.inner.to_f32_calls.load(Ordering::Relaxed);
+            let lfwd = ac
+                .bce_with_logits_forward(&pred_half, &target_half)
+                .unwrap();
+            assert_eq!(lfwd.dtype(), DType::F32);
+            assert_eq!(lfwd.compute_tag(), COMPUTE_F32);
+            assert_eq!(ac.inner.to_f32_calls.load(Ordering::Relaxed) - before, 2);
+
+            let before = ac.inner.to_f32_calls.load(Ordering::Relaxed);
+            let lbwd = ac
+                .bce_with_logits_backward(&pred_half, &target_half)
+                .unwrap();
+            assert_eq!(lbwd.dtype(), DType::F32);
+            assert_eq!(lbwd.compute_tag(), COMPUTE_F32);
+            assert_eq!(ac.inner.to_f32_calls.load(Ordering::Relaxed) - before, 2);
         }
     }
 }
