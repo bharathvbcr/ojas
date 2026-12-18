@@ -126,6 +126,11 @@ if not isinstance(members, list) or not members:
 
 member_names = []
 for rel in members:
+    # Independently versioned monorepo sub-projects (e.g. extensions/tessl,
+    # ffi/gusset) keep their own semver cadence rather than lockstepping with
+    # the ojas workspace version.
+    if rel.startswith(("extensions/", "ffi/")):
+        continue
     m_path = root / rel / "Cargo.toml"
     if not m_path.is_file():
         sys.exit(f"error: workspace member manifest missing: {m_path}")

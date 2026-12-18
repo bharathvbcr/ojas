@@ -142,9 +142,9 @@ use ojas_core::{AdamWConfig, Backend, BackendId, Budget, CeChunk, DType, OjasErr
 use ojas_data::CounterRng;
 use ojas_io::sha256::HashedFile;
 use ojas_train::lappi::step::{
-    accumulate_rows, check_batch, check_batch_request, check_per_entry, AdamWHyper, BankMode,
-    CheckpointContext, HiddenGrad, ParamSpec, RowBatch, RowTargets, SequenceJob, StepError,
-    StepProvider, StorageDtype,
+    accumulate_rows, check_batch, check_batch_request, check_per_entry, BankMode,
+    CheckpointContext, HiddenGrad, PackedSequenceJob, ParamSpec, RowBatch, RowTargets, SequenceJob,
+    StepError, StepProvider, StorageDtype,
 };
 
 use crate::block::ActivationCheckpoint;
@@ -161,9 +161,9 @@ use crate::qwen35::optim::{
 };
 use crate::qwen35::params::is_wrapped_tensor;
 use crate::qwen35::{
-    bind_frozen_base, forward_hidden_lora_base, fuse_grads, hf_tensors, load_hf_affine_pinned,
-    place_hf_hashed, place_hf_pinned, FrozenWeight, HfKind, LoraForward, LoraTarget, Qwen35Lora,
-    Qwen35Mixer, Qwen35Params, Qwen35Spec, Qwen35Tables,
+    bind_frozen_base, forward_hidden_lora_base, forward_hidden_packed_lora_base, fuse_grads,
+    hf_tensors, load_hf_affine_pinned, place_hf_hashed, place_hf_pinned, FrozenWeight, HfKind,
+    LoraForward, LoraTarget, Qwen35Lora, Qwen35Mixer, Qwen35Params, Qwen35Spec, Qwen35Tables,
 };
 use ojas_io::JsonValue;
 
@@ -462,15 +462,12 @@ fn contract(detail: impl Into<String>) -> StepError {
     StepError::Contract(detail.into())
 }
 
-/// The refusals that depend on the model's config (`Qwen35Spec::reserved_token_ids` and
-/// `max_positions`), the one owner both [`TapeStepProvider::accumulate`]'s path and
-/// [`TapeStepProvider::preflight`]'s dry run go through, before any gather, loss or tape
-/// write: a token id in the reserved set, as an input or as a row target (a text-only run
-/// must neither embed a vision special token nor train toward one), and a sequence longer
-/// than `max_positions` when the config sets one.
-fn check_config_limits(spec: &Qwen35Spec, job: &SequenceJob<'_>) -> Result<(), StepError> {
-    if let Some(id) = job
-        .tokens
+fn check_reserved_tokens(
+    spec: &Qwen35Spec,
+    tokens: &[u32],
+    targets: &[u32],
+) -> Result<(), StepError> {
+    if let Some(id) = tokens
         .iter()
         .find(|id| spec.reserved_token_ids.contains(id))
     {
@@ -478,9 +475,7 @@ fn check_config_limits(spec: &Qwen35Spec, job: &SequenceJob<'_>) -> Result<(), S
             "token {id} is reserved (a vision special token); a text-only run refuses it"
         )));
     }
-    if let Some(id) = job
-        .rows
-        .targets
+    if let Some(id) = targets
         .iter()
         .find(|id| spec.reserved_token_ids.contains(id))
     {
@@ -489,11 +484,40 @@ fn check_config_limits(spec: &Qwen35Spec, job: &SequenceJob<'_>) -> Result<(), S
              toward it"
         )));
     }
+    Ok(())
+}
+
+/// The refusals that depend on the model's config (`Qwen35Spec::reserved_token_ids` and
+/// `max_positions`), the one owner both [`TapeStepProvider::accumulate`]'s path and
+/// [`TapeStepProvider::preflight`]'s dry run go through, before any gather, loss or tape
+/// write: a token id in the reserved set, as an input or as a row target (a text-only run
+/// must neither embed a vision special token nor train toward one), and a sequence longer
+/// than `max_positions` when the config sets one.
+fn check_config_limits(spec: &Qwen35Spec, job: &SequenceJob<'_>) -> Result<(), StepError> {
+    check_reserved_tokens(spec, job.tokens, job.rows.targets)?;
     if let Some(max) = spec.max_positions {
         if job.tokens.len() > max {
             return Err(contract(format!(
                 "a sequence of {} tokens is longer than max_position_embeddings {max}",
                 job.tokens.len()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Config-limit checks for a [`PackedSequenceJob`]: reserved token ids and
+/// per-segment `max_positions`.
+fn check_packed_config_limits(
+    spec: &Qwen35Spec,
+    job: &PackedSequenceJob<'_>,
+) -> Result<(), StepError> {
+    check_reserved_tokens(spec, job.tokens, job.rows.targets)?;
+    if let Some(max) = spec.max_positions {
+        let widest = job.max_segment_len();
+        if widest > max {
+            return Err(contract(format!(
+                "a packed segment of {widest} tokens is longer than max_position_embeddings {max}"
             )));
         }
     }
@@ -715,30 +739,60 @@ fn refuse_unseedable<K: Backend>(backend: &K, seed: f32, budget: &Budget) -> Res
     probe.backward_seeded(leaf, seed)
 }
 
+/// Execution mode for [`run_pass`]: either an unpacked batch of equal-width
+/// sequences or one packed multi-sequence job.
+enum PassMode<'a, 'b> {
+    Unpacked(&'a [SequenceJob<'b>]),
+    Packed(&'a PackedSequenceJob<'b>),
+}
+
+impl<'a, 'b> PassMode<'a, 'b> {
+    fn row(&self, r: usize) -> (&RowTargets<'b>, &'b [u32]) {
+        match self {
+            Self::Unpacked(jobs) => (&jobs[r].rows, jobs[r].hidden_at),
+            Self::Packed(job) => (&job.rows, job.hidden_at),
+        }
+    }
+}
+
 /// One pass on a fresh tape over `backend`, which is dropped before this
-/// returns: `jobs` (one width, at least one; the caller has checked each) as
-/// the rows of one `[jobs.len(), t]` forward and one backward. See the module
-/// docs for the backward's root.
+/// returns: either an unpacked batch of `jobs` (one width, at least one; the
+/// caller has checked each) as the rows of one `[jobs.len(), t]` forward, or a
+/// packed multi-sequence job as a `[1, t]` forward, followed by one backward
+/// and one closing `backend.sync()`. See the module docs for the backward's
+/// root.
 ///
-/// One job is the per-row step exactly: its CE seeds the backward
-/// (`backward_seeded`), or the outside loss's dot product is the root, or the
-/// two are combined as `seed * ce + dot`. With several jobs each row keeps its
-/// own CE (so its own value) and the root is `sum_r seed_r * ce_r` plus one dot
-/// product over every row's outside positions; each CE still receives exactly
-/// its row's seed. The weight gradients the backward leaves are sums over the
-/// pass's `jobs.len() * t` positions in the backend's own fixed order.
+/// One job (or a packed job) is the per-row step exactly: its CE seeds the
+/// backward (`backward_seeded`), or the outside loss's dot product is the root,
+/// or the two are combined as `seed * ce + dot`. With several unpacked jobs
+/// each row keeps its own CE (so its own value) and the root is
+/// `sum_r seed_r * ce_r` plus one dot product over every row's outside
+/// positions; each CE still receives exactly its row's seed. The weight
+/// gradients the backward leaves are sums over the pass's `n_rows * t`
+/// positions in the backend's own fixed order.
 fn run_pass<K: Backend>(
     backend: &K,
     seq: &Seq<'_>,
-    jobs: &[SequenceJob<'_>],
+    mode: PassMode<'_, '_>,
     external: Option<&mut HiddenGrad<'_>>,
 ) -> Result<SeqOut, Fail> {
     let spec = seq.spec;
-    let t = jobs.first().map_or(0, |j| j.tokens.len());
-    let (n_rows, d) = (jobs.len(), spec.hidden);
+    let d = spec.hidden;
     let budget = backend.budget().clone();
-    let all_tokens: Vec<u32> = jobs.iter().flat_map(|j| j.tokens.iter().copied()).collect();
-    let ids = Tensor::from_u32(&all_tokens, &[n_rows, t], &budget)?;
+    let (n_rows, t, ids) = match mode {
+        PassMode::Unpacked(jobs) => {
+            let t = jobs.first().map_or(0, |j| j.tokens.len());
+            let n_rows = jobs.len();
+            let all_tokens: Vec<u32> = jobs.iter().flat_map(|j| j.tokens.iter().copied()).collect();
+            let ids = Tensor::from_u32(&all_tokens, &[n_rows, t], &budget)?;
+            (n_rows, t, ids)
+        }
+        PassMode::Packed(job) => {
+            let t = job.tokens.len();
+            let ids = Tensor::from_u32(job.tokens, &[1, t], &budget)?;
+            (1, t, ids)
+        }
+    };
     let mut tape = Tape::new(backend);
 
     let (params, lora_fwd, leaf_vars) = match seq.trainable {
@@ -785,15 +839,27 @@ fn run_pass<K: Backend>(
         }
     };
 
-    let h = forward_hidden_lora_base(
-        &mut tape,
-        spec,
-        &params,
-        lora_fwd.as_ref(),
-        &ids,
-        seq.tables,
-        seq.activations,
-    )?;
+    let h = match mode {
+        PassMode::Unpacked(_) => forward_hidden_lora_base(
+            &mut tape,
+            spec,
+            &params,
+            lora_fwd.as_ref(),
+            &ids,
+            seq.tables,
+            seq.activations,
+        )?,
+        PassMode::Packed(job) => forward_hidden_packed_lora_base(
+            &mut tape,
+            spec,
+            &params,
+            lora_fwd.as_ref(),
+            &ids,
+            job.cu_seqlens,
+            seq.tables,
+            seq.activations,
+        )?,
+    };
     let table = tape.reshape(h, &[n_rows * t, d])?;
 
     // Each row's CE over its own positions (flat `r * t + p`), in row order: the
@@ -801,16 +867,17 @@ fn run_pass<K: Backend>(
     let mut ces: Vec<(Var, f32)> = Vec::new();
     let mut losses: Vec<Tensor> = Vec::new();
     let mut scored: Vec<(usize, usize)> = Vec::new();
-    for (r, job) in jobs.iter().enumerate() {
-        let n = job.rows.positions.len();
+    for r in 0..n_rows {
+        let (rows, _) = mode.row(r);
+        let n = rows.positions.len();
         if n == 0 {
             continue;
         }
-        let scale = job.rows.scale;
+        let scale = rows.scale;
         let base = (r * t) as u32;
-        let flat: Vec<u32> = job.rows.positions.iter().map(|&p| base + p).collect();
+        let flat: Vec<u32> = rows.positions.iter().map(|&p| base + p).collect();
         let x = gather(&mut tape, table, &flat, &budget)?;
-        let targets = Tensor::from_u32(job.rows.targets, &[n], &budget)?;
+        let targets = Tensor::from_u32(rows.targets, &[n], &budget)?;
         if scale > 0.0 {
             let loss = tape.linear_cross_entropy(x, params.embed, targets, None, seq.chunk)?;
             losses.push(tape.value(loss)?.clone());
@@ -828,12 +895,11 @@ fn run_pass<K: Backend>(
         values[r] = f64::from(*v) * n as f64;
     }
 
-    let hidden_flat: Vec<u32> = jobs
-        .iter()
-        .enumerate()
-        .flat_map(|(r, j)| {
+    let hidden_flat: Vec<u32> = (0..n_rows)
+        .flat_map(|r| {
+            let (_, hidden_at) = mode.row(r);
             let base = (r * t) as u32;
-            j.hidden_at.iter().map(move |&p| base + p)
+            hidden_at.iter().map(move |&p| base + p)
         })
         .collect();
     let ext: Option<Var> = if hidden_flat.is_empty() {
@@ -1500,15 +1566,16 @@ impl<B: Backend> TapeStepProvider<B> {
         let seq = self.seq();
         let mut zero =
             |_: &[u32], h: &[f32]| -> Result<Vec<f32>, StepError> { Ok(vec![0.0; h.len()]) };
-        let ran = run_pass(&scratch, &seq, &jobs, Some(&mut zero)).and_then(|out| {
-            let mut bank = AdapterBank::new(self.bank.entries().to_vec())
-                .map_err(|e| Fail::Core(bank_to_ojas(e)))?;
-            for (i, g) in out.grads.into_iter().enumerate() {
-                fold_grad(&mut bank, &scratch, i, BankMode::Overwrite, g)
+        let ran =
+            run_pass(&scratch, &seq, PassMode::Unpacked(&jobs), Some(&mut zero)).and_then(|out| {
+                let mut bank = AdapterBank::new(self.bank.entries().to_vec())
                     .map_err(|e| Fail::Core(bank_to_ojas(e)))?;
-            }
-            Ok(())
-        });
+                for (i, g) in out.grads.into_iter().enumerate() {
+                    fold_grad(&mut bank, &scratch, i, BankMode::Overwrite, g)
+                        .map_err(|e| Fail::Core(bank_to_ojas(e)))?;
+                }
+                Ok(())
+            });
         drop(scratch);
         let fits = match ran {
             Ok(()) => true,
@@ -1705,7 +1772,8 @@ impl<B: Backend> TapeStepProvider<B> {
             };
             let bank = &mut self.bank;
             let result = hook(backend_ref, shape, mode, job, &mut || {
-                let out = run_pass(backend_ref, &seq, &[*job], None).map_err(Fail::into_step)?;
+                let out = run_pass(backend_ref, &seq, PassMode::Unpacked(&[*job]), None)
+                    .map_err(Fail::into_step)?;
                 for (i, grad) in out.grads.into_iter().enumerate() {
                     if let Err(e) = fold_grad(bank, backend_ref, i, mode, grad) {
                         bank.clear();
@@ -1717,8 +1785,13 @@ impl<B: Backend> TapeStepProvider<B> {
             self.graph_step_hook = Some(hook);
             return result;
         }
-        let out =
-            run_pass(&self.backend, &self.seq(), &[*job], external).map_err(Fail::into_step)?;
+        let out = run_pass(
+            &self.backend,
+            &self.seq(),
+            PassMode::Unpacked(&[*job]),
+            external,
+        )
+        .map_err(Fail::into_step)?;
         self.fold_pass(out.grads, out.dequants, mode)?;
         Ok(out.values.first().copied().unwrap_or(0.0))
     }
@@ -1775,10 +1848,38 @@ impl<B: Backend> TapeStepProvider<B> {
                 self.row_batch.as_string()
             )));
         }
-        let out = run_pass(&self.backend, &self.seq(), jobs, external).map_err(Fail::into_step)?;
+        let out = run_pass(
+            &self.backend,
+            &self.seq(),
+            PassMode::Unpacked(jobs),
+            external,
+        )
+        .map_err(Fail::into_step)?;
         self.fold_pass(out.grads, out.dequants, mode)?;
         self.multi_row_passes += 1;
         Ok(out.values)
+    }
+
+    fn accumulate_packed_into_bank(
+        &mut self,
+        job: &PackedSequenceJob<'_>,
+        mode: BankMode,
+        external: Option<&mut HiddenGrad<'_>>,
+    ) -> Result<f64, StepError> {
+        self.require_ready()?;
+        job.validate(self.spec.vocab)?;
+        check_packed_config_limits(&self.spec, job)?;
+        let widest = job.max_segment_len();
+        if widest > self.widest {
+            return Err(contract(format!(
+                "a packed segment of {widest} tokens is wider than the {} the tables were built for",
+                self.widest
+            )));
+        }
+        let out = run_pass(&self.backend, &self.seq(), PassMode::Packed(job), external)
+            .map_err(Fail::into_step)?;
+        self.fold_pass(out.grads, out.dequants, mode)?;
+        Ok(out.values.into_iter().next().unwrap_or(0.0))
     }
 
     fn seq(&self) -> Seq<'_> {
@@ -2046,8 +2147,8 @@ impl<B: Backend> TapeStepProvider<B> {
                 let mut zero = |_: &[u32], h: &[f32]| -> Result<Vec<f32>, StepError> {
                     Ok(vec![0.0; h.len()])
                 };
-                let out =
-                    run_pass(&scratch, &seq, &[job], Some(&mut zero)).map_err(Fail::into_ojas)?;
+                let out = run_pass(&scratch, &seq, PassMode::Unpacked(&[job]), Some(&mut zero))
+                    .map_err(Fail::into_ojas)?;
                 let mut bank =
                     AdapterBank::new(self.bank.entries().to_vec()).map_err(bank_to_ojas)?;
                 for (i, g) in out.grads.into_iter().enumerate() {
@@ -2074,7 +2175,7 @@ fn adamw_batch<'a>(
     grads: &'a [Tensor],
     names: &'a [String],
     leaf_entry: &'a [usize],
-    hyper: &AdamWHyper,
+    hyper: &AdamWConfig,
     lr_scale: &[f64],
     weight_decay: &[f64],
 ) -> Vec<AdamWEntry<'a>> {
@@ -2096,6 +2197,7 @@ fn adamw_batch<'a>(
                 beta2: hyper.beta2,
                 eps: hyper.eps,
                 weight_decay: weight_decay[entry],
+                grad_scale: 1.0,
             },
         })
         .collect()
@@ -2212,6 +2314,23 @@ impl<B: Backend> StepProvider for TapeStepProvider<B> {
         result
     }
 
+    fn supports_packed(&self) -> bool {
+        true
+    }
+
+    fn accumulate_packed(
+        &mut self,
+        job: &PackedSequenceJob<'_>,
+        mode: BankMode,
+        external: Option<&mut HiddenGrad<'_>>,
+    ) -> Result<f64, StepError> {
+        let result = self.accumulate_packed_into_bank(job, mode, external);
+        if result.is_err() && mode == BankMode::Overwrite {
+            self.bank.clear();
+        }
+        result
+    }
+
     /// Under [`RowBatch::Off`], 1. Otherwise the count the choice allows (`want` under `Auto`,
     /// at most `n` under `Rows(n)`), held to what one pass fits: on a provider that has passed a
     /// pre-flight, by dry runs under the pre-flight's cap ([`TapeStepProvider::row_fits`] lists
@@ -2288,7 +2407,7 @@ impl<B: Backend> StepProvider for TapeStepProvider<B> {
     /// values.
     fn adamw_step(
         &mut self,
-        hyper: &AdamWHyper,
+        hyper: &AdamWConfig,
         step: u64,
         lr_scale: &[f64],
         weight_decay: &[f64],

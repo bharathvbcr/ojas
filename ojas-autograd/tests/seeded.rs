@@ -12,7 +12,9 @@ mod common;
 
 use common::{bits, data, fill_like, gate_g6, grads, host_bits, ones_like, record, Resident};
 use ojas_autograd::{Grad, Tape};
-use ojas_core::{BackendFloat, BackendId, Budget, CeChunk, Numerics, OjasError, Tensor};
+use ojas_core::{
+    BackendFloat, BackendId, BackendOptim, Budget, CeChunk, Numerics, OjasError, Tensor,
+};
 use ojas_cpu::CpuBackend;
 
 fn cpu_exact() -> CpuBackend {

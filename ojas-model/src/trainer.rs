@@ -10,7 +10,7 @@
 //!    micro-batch with `w_i > 0`: clear the tape, bind every parameter as a
 //!    leaf, forward through every block and the fused head,
 //!    `backward_seeded(loss, w_i)`, then `take_grad` and
-//!    [`ojas_core::BackendFloat::accumulate_grad`] into trainer-owned buffers. Losses are
+//!    [`ojas_core::BackendOptim::accumulate_grad`] into trainer-owned buffers. Losses are
 //!    weighted and summed on the device. A micro-batch whose targets are all
 //!    ignored has `w_i = 0` and is not run (its ids are still checked); a
 //!    step whose targets are all ignored is [`OjasError::NonFinite`].
@@ -50,9 +50,10 @@
 //! never mixed.
 
 use ojas_autograd::Tape;
+use ojas_core::backend_contract::next_step;
 use ojas_core::{
-    next_step, AdamWConfig, AutocastGuard, AutocastMode, Backend, BackendId, CeChunk, DType,
-    DataCursor, MuonNs5Config, Ns5Precision, OjasError, OptimizerKind, Tensor,
+    AdamWConfig, AutocastGuard, AutocastMode, Backend, BackendId, CeChunk, DType, DataCursor,
+    MuonNs5Config, Ns5Precision, OjasError, OptimizerKind, Tensor,
 };
 use ojas_cpu::{
     scaled_lr, LrSchedule, OptimGroup, ADAM_HYBRID_WEIGHT_DECAY, MUON_MOMENTUM, MUON_WEIGHT_DECAY,
@@ -131,7 +132,7 @@ pub struct TrainConfig {
     /// AdamW peak LR for the embedding and every vector.
     pub adam_lr: f64,
     /// Global-norm clip: finite and positive. 0 is refused by
-    /// [`Self::validate`], since torch's and [`ojas_core::clip_scale`]'s 0
+    /// [`Self::validate`], since torch's and [`ojas_core::backend_contract::clip_scale`]'s 0
     /// zeroes every gradient; there is no "off" value.
     pub grad_clip: f32,
     /// On nonfinite (`on_nonfinite`).
@@ -197,9 +198,14 @@ impl TrainConfig {
     /// `tokenizer_hash` and `git_sha` are not included; the checkpoint
     /// holds them in their own fields.
     pub fn to_json(&self) -> String {
-        let (schedule, decay_frac) = match self.schedule {
-            LrSchedule::Cosine(_) => ("cosine", 0.0),
-            LrSchedule::Wsd(s) => ("wsd", s.decay_frac()),
+        let (schedule, decay_frac) = match self.schedule.decay() {
+            ojas_core::Decay::Cosine => ("cosine", 0.0),
+            ojas_core::Decay::Wsd { decay_frac } => ("wsd", decay_frac),
+            ojas_core::Decay::Constant => ("constant", 0.0),
+            ojas_core::Decay::Linear => ("linear", 0.0),
+            ojas_core::Decay::Step { .. } => ("step", 0.0),
+            ojas_core::Decay::Exponential { .. } => ("exponential", 0.0),
+            ojas_core::Decay::OneCycle { .. } => ("one_cycle", 0.0),
         };
         let on_nonfinite = match self.on_nonfinite {
             NonFinitePolicy::Abort => "abort",
@@ -211,6 +217,7 @@ impl TrainConfig {
             AutocastMode::Off => "",
             AutocastMode::Bf16 => "\"autocast\":\"bf16\",",
             AutocastMode::F16 => "\"autocast\":\"f16\",",
+            AutocastMode::Fp8 => "\"autocast\":\"fp8\",",
         };
         // Absent when F32, for the same reason.
         let muon_ns5 = match self.muon_ns5 {
@@ -264,7 +271,7 @@ impl TrainConfig {
         // (`train.py:347`), multiplies every gradient by 0, and so does
         // `clip_scale`, so a 0 run would never learn.
         //
-        // `+inf` is refused too, though `ojas_core::clip_scale` accepts it
+        // `+inf` is refused too, though `ojas_core::backend_contract::clip_scale` accepts it
         // as torch does (measure only, coefficient 1; ft-9c13f472 D3b):
         // [`Self::to_json`] prints floats with `{:?}`, which writes `inf`,
         // not a JSON number, and the config is saved in every checkpoint.
@@ -518,6 +525,15 @@ impl<B: Backend> Trainer<B> {
     /// into a new allocation on `backend`, so the trainer owns every
     /// parameter and moment alone and the caller's tensors are never
     /// written. Moments start at zero. The run id is fixed here.
+    ///
+    /// Before uploading weights, [`Trainer::new`] probes required backend
+    /// operations (`clip_grad_norm`, `rms_qk_norm_forward`,
+    /// `rope_half_split_forward`, `per_head_sigmoid_gate_forward`, and
+    /// `value_residual_blend_forward` when `spec.n_layers > 1`) so an
+    /// incomplete backend fails at construction with
+    /// [`OjasError::Unsupported`] instead of wasting forward and backward
+    /// compute mid-step. Note that [`Trainer::step`] also requires the
+    /// corresponding backward ops and `muon_ns5_step` / `adamw_step`.
     pub fn new(
         backend: B,
         spec: ModelSpec,
@@ -555,6 +571,7 @@ impl<B: Backend> Trainer<B> {
         backend
             .budget()
             .check_room(state_bytes(&table, &spec, cfg.seq_len)?)?;
+        Self::preflight_backend(&backend, &spec)?;
         let mut slots = Vec::with_capacity(table.len());
         for (info, host) in table.into_iter().zip(params) {
             let value = fresh(&backend, host)?;
@@ -601,6 +618,35 @@ impl<B: Backend> Trainer<B> {
         };
         BatchSampler::resume(bin, sampler.clone(), cursor).map_err(data_error)?;
         Ok(sampler)
+    }
+
+    /// Lightweight capability probe run at construction / resume so backends
+    /// missing required trainer ops fail with [`OjasError::Unsupported`]
+    /// before allocating weights or wasting a forward/backward pass.
+    ///
+    /// Deliberately avoids invoking `embedding_forward`, `adamw_step`, or
+    /// `muon_ns5_step` so call-recording probes see only real step invocations.
+    pub(crate) fn preflight_backend(backend: &B, spec: &ModelSpec) -> Result<(), OjasError> {
+        let budget = backend.budget();
+        let mut g = [backend.upload(&Tensor::from_f32(&[1.0], &[1], budget)?)?];
+        let _ = backend.clip_grad_norm(&mut g, 2.0)?;
+        drop(g);
+
+        let x = backend.upload(&Tensor::from_f32(&[1.0, 1.0], &[1, 1, 1, 2], budget)?)?;
+        let w = backend.upload(&Tensor::from_f32(&[1.0, 1.0], &[2], budget)?)?;
+        let _ = backend.rms_qk_norm_forward(&x, &x, &w, &w, spec.eps())?;
+        let cos = backend.upload(&Tensor::from_f32(&[1.0, 1.0], &[1, 2], budget)?)?;
+        let sin = backend.upload(&Tensor::from_f32(&[0.0, 0.0], &[1, 2], budget)?)?;
+        let _ = backend.rope_half_split_forward(&x, &cos, &sin)?;
+        let h = backend.upload(&Tensor::from_f32(&[1.0, 1.0], &[1, 1, 2], budget)?)?;
+        let gw = backend.upload(&Tensor::from_f32(&[1.0, 1.0], &[1, 2], budget)?)?;
+        let gb = backend.upload(&Tensor::from_f32(&[0.0], &[1], budget)?)?;
+        let _ = backend.per_head_sigmoid_gate_forward(&h, &gw, &gb, &x)?;
+        if spec.n_layer > 1 {
+            let lambda = backend.upload(&Tensor::from_f32(&[0.5], &[], budget)?)?;
+            let _ = backend.value_residual_blend_forward(&x, &x, &lambda)?;
+        }
+        Ok(())
     }
 
     /// The one constructor: `slots` follow [`param_table`] and are owned by
@@ -991,6 +1037,12 @@ impl<B: Backend> Trainer<B> {
         };
         // Step 7.
         drop(grads);
+        if self.cfg.autocast == AutocastMode::Fp8 {
+            if let Err(err) = self.tape.backend().step_fp8_scaling() {
+                self.poison(&err);
+                return Err(err);
+            }
+        }
         self.commit(
             next,
             rows,
@@ -1028,11 +1080,13 @@ impl<B: Backend> Trainer<B> {
             .collect()
     }
 
-    /// Bf16 enters a region. Off does not call [`ojas_core::BackendCore::autocast_region`].
+    /// Non-Off modes enter a region. Off does not call [`ojas_core::BackendCore::autocast_region`].
     fn enter_autocast(backend: &B, mode: AutocastMode) -> Result<Option<AutocastGuard>, OjasError> {
         match mode {
             AutocastMode::Off => Ok(None),
-            AutocastMode::Bf16 | AutocastMode::F16 => Ok(Some(backend.autocast_region(mode)?)),
+            AutocastMode::Bf16 | AutocastMode::F16 | AutocastMode::Fp8 => {
+                Ok(Some(backend.autocast_region(mode)?))
+            }
         }
     }
 
@@ -1437,7 +1491,7 @@ mod tests {
         std::fs::write(&path, &tokens).unwrap();
         let bin = TokenBin::open_headerless(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
-        let schedule = LrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
+        let schedule = LrSchedule::from(CosineSchedule::new(2, 40).unwrap());
         let cfg = TrainConfig::nanolab(2, 32, 1, 1337, schedule);
         let backend = CpuBackend::new(Budget::new(1 << 30)).with_numerics(Numerics::Exact);
         let mut t = Trainer::new(backend, spec, &params, bin, cfg).unwrap();

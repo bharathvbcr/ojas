@@ -1,4 +1,4 @@
-//! `ojas_core::BackendFloat::accumulate_grad` on wgpu (T2, gate G2): `acc += grad` in the
+//! `ojas_core::BackendOptim::accumulate_grad` on wgpu (T2, gate G2): `acc += grad` in the
 //! accumulator's own buffer when it is the sole owner, bit-identical to the
 //! CPU reference (`Numerics::Exact`); a shared accumulator gets a new buffer
 //! and the other handle is untouched. Non-finite sums are deferred like every
@@ -12,7 +12,7 @@ mod common;
 use std::sync::Arc;
 
 use common::*;
-use ojas_core::{BackendCore, BackendFloat, BackendModule, Budget, OjasError, Tensor};
+use ojas_core::{BackendCore, BackendOptim, Budget, OjasError, Tensor};
 use ojas_test_support::refusal::refuses_and_leaves_live_unchanged;
 use ojas_wgpu::WgpuBackend;
 
@@ -255,6 +255,9 @@ fn reported_optimizer_scratch_bounds_the_measured_peak() {
                         AdamWConfig::nanolab(1e-3, 0.0),
                     )
                     .unwrap(),
+                OptimizerKind::Adam | OptimizerKind::RMSprop | OptimizerKind::Adagrad => {
+                    unreachable!("wgpu optimizer scratch test only iterates MuonNs5 and AdamW")
+                }
             }
             g.sync().unwrap();
             let took = g.budget().peak_bytes() - live;

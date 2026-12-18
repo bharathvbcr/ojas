@@ -37,8 +37,8 @@ use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 use ojas_core::{
     AdamWConfig, AffineSpec, BackendCapabilities, BackendCore, BackendFloat, BackendId, BackendInt,
-    BackendModule, Budget, CeChunk, CeGrads, DType, DeviceBuffer, LinearCe, MuonNs5Config,
-    Ns5Precision, Numerics, OjasError, PerHeadGateGrad, Tensor, ValueResidualGrad,
+    BackendModule, BackendOptim, Budget, CeChunk, CeGrads, DType, DeviceBuffer, LinearCe,
+    MuonNs5Config, Ns5Precision, Numerics, OjasError, PerHeadGateGrad, Tensor, ValueResidualGrad,
 };
 use ojas_device::{Device, DeviceError, MemoryArchitecture, MemoryReport};
 
@@ -528,11 +528,7 @@ impl PluginCallError {
     /// Converts this plugin call error into an [`OjasError`] tagged with `op`.
     pub fn into_ojas_error(self, op: &'static str) -> OjasError {
         match self.code {
-            PLUGIN_ERR_OJAS_CAPACITY => OjasError::CapacityExceeded {
-                requested: 0,
-                cap: 0,
-                live: 0,
-            },
+            PLUGIN_ERR_OJAS_CAPACITY => OjasError::capacity_exceeded(0, 0, 0),
             PLUGIN_ERR_OJAS_NONFINITE => OjasError::NonFinite { op },
             PLUGIN_ERR_OJAS_UNSUPPORTED => OjasError::Unsupported {
                 op,
@@ -673,6 +669,12 @@ pub fn register_plugin_loader(loader: Arc<dyn PluginLoader>) {
 /// Configure the trusted root directory from which dynamic plugins may be
 /// loaded. Relative plugin paths are resolved under this directory only.
 pub fn set_plugin_root(path: &str) -> Result<(), String> {
+    if path.len() > crate::INLINE_PATH_MAX {
+        return Err(format!(
+            "plugin root exceeds {} bytes",
+            crate::INLINE_PATH_MAX
+        ));
+    }
     if path.is_empty() || path.contains('\0') {
         return Err("plugin root is empty or contains NUL".to_string());
     }
@@ -711,6 +713,12 @@ pub fn set_expected_ojas_pin(pin: Option<&str>) {
 fn verify_plugin_file(root: &Path, raw: &str) -> Result<VerifiedPluginFile, String> {
     use std::path::Component;
 
+    if raw.len() > crate::INLINE_PATH_MAX {
+        return Err(format!(
+            "cuda plugin: path exceeds {} bytes",
+            crate::INLINE_PATH_MAX
+        ));
+    }
     if raw.is_empty() || raw.contains('\0') {
         return Err("cuda plugin: empty or invalid path".to_string());
     }
@@ -1580,30 +1588,6 @@ impl BackendFloat for PluginBackend {
         self.call_one_tensor(PLUGIN_OP_SCALE_FWD, "scale_forward", &w.buf)
     }
 
-    fn clip_grad_norm(&self, grads: &mut [Tensor], max_norm: f32) -> Result<f32, OjasError> {
-        let mut w = WireWriter::new();
-        w.u32(grads.len() as u32);
-        for g in grads.iter() {
-            w.tensor(self, g, "clip_grad_norm")?;
-        }
-        w.f32(max_norm);
-        let resp = self.call_op(PLUGIN_OP_CLIP_GRAD_NORM, "clip_grad_norm", &w.buf)?;
-        let mut r = WireReader::new(&resp);
-        let norm = r.f32("clip_grad_norm")?;
-        for g in grads.iter_mut() {
-            *g = r.tensor(self, "clip_grad_norm")?;
-        }
-        Ok(norm)
-    }
-
-    fn accumulate_grad(&self, acc: &mut Tensor, grad: &Tensor) -> Result<(), OjasError> {
-        let mut w = WireWriter::new();
-        w.tensor(self, acc, "accumulate_grad")?;
-        w.tensor(self, grad, "accumulate_grad")?;
-        *acc = self.call_one_tensor(PLUGIN_OP_ACCUMULATE_GRAD, "accumulate_grad", &w.buf)?;
-        Ok(())
-    }
-
     fn linear_accumulate(
         &self,
         acc: &mut Tensor,
@@ -1615,14 +1599,6 @@ impl BackendFloat for PluginBackend {
         w.tensor(self, input, "linear_accumulate")?;
         w.tensor(self, weight, "linear_accumulate")?;
         *acc = self.call_one_tensor(PLUGIN_OP_LINEAR_ACCUMULATE, "linear_accumulate", &w.buf)?;
-        Ok(())
-    }
-
-    fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
-        let mut w = WireWriter::new();
-        w.tensor(self, grad, "scale_grad")?;
-        w.f32(scale);
-        *grad = self.call_one_tensor(PLUGIN_OP_SCALE_GRAD, "scale_grad", &w.buf)?;
         Ok(())
     }
 }
@@ -1968,60 +1944,6 @@ impl BackendModule for PluginBackend {
         )
     }
 
-    fn adamw_step(
-        &self,
-        param: &mut Tensor,
-        grad: &Tensor,
-        moment1: &mut Tensor,
-        moment2: &mut Tensor,
-        step: u64,
-        config: AdamWConfig,
-    ) -> Result<(), OjasError> {
-        let mut w = WireWriter::new();
-        w.tensor(self, param, "adamw_step")?;
-        w.tensor(self, grad, "adamw_step")?;
-        w.tensor(self, moment1, "adamw_step")?;
-        w.tensor(self, moment2, "adamw_step")?;
-        w.u64(step);
-        w.f64(config.lr);
-        w.f64(config.beta1);
-        w.f64(config.beta2);
-        w.f64(config.eps);
-        w.f64(config.weight_decay);
-        let resp = self.call_op(PLUGIN_OP_ADAMW_STEP, "adamw_step", &w.buf)?;
-        let mut r = WireReader::new(&resp);
-        *param = r.tensor(self, "adamw_step")?;
-        *moment1 = r.tensor(self, "adamw_step")?;
-        *moment2 = r.tensor(self, "adamw_step")?;
-        Ok(())
-    }
-
-    fn muon_ns5_step(
-        &self,
-        param: &mut Tensor,
-        grad: &Tensor,
-        momentum: &mut Tensor,
-        config: MuonNs5Config,
-    ) -> Result<(), OjasError> {
-        let mut w = WireWriter::new();
-        w.tensor(self, param, "muon_ns5_step")?;
-        w.tensor(self, grad, "muon_ns5_step")?;
-        w.tensor(self, momentum, "muon_ns5_step")?;
-        w.f64(config.lr);
-        w.f64(config.momentum);
-        w.f64(config.weight_decay);
-        w.bool(config.nesterov);
-        w.u8(match config.ns5 {
-            Ns5Precision::F32 => 0,
-            Ns5Precision::Bf16 => 1,
-        });
-        let resp = self.call_op(PLUGIN_OP_MUON_NS5_STEP, "muon_ns5_step", &w.buf)?;
-        let mut r = WireReader::new(&resp);
-        *param = r.tensor(self, "muon_ns5_step")?;
-        *momentum = r.tensor(self, "muon_ns5_step")?;
-        Ok(())
-    }
-
     fn linear_cross_entropy_mean(
         &self,
         input: &Tensor,
@@ -2100,6 +2022,94 @@ impl BackendModule for PluginBackend {
         });
         w.usize(spec.group_size());
         self.call_one_tensor(PLUGIN_OP_DEQUANT_AFFINE_BF16, "dequant_affine_bf16", &w.buf)
+    }
+}
+
+impl BackendOptim for PluginBackend {
+    fn clip_grad_norm(&self, grads: &mut [Tensor], max_norm: f32) -> Result<f32, OjasError> {
+        let mut w = WireWriter::new();
+        w.u32(grads.len() as u32);
+        for g in grads.iter() {
+            w.tensor(self, g, "clip_grad_norm")?;
+        }
+        w.f32(max_norm);
+        let resp = self.call_op(PLUGIN_OP_CLIP_GRAD_NORM, "clip_grad_norm", &w.buf)?;
+        let mut r = WireReader::new(&resp);
+        let norm = r.f32("clip_grad_norm")?;
+        for g in grads.iter_mut() {
+            *g = r.tensor(self, "clip_grad_norm")?;
+        }
+        Ok(norm)
+    }
+
+    fn accumulate_grad(&self, acc: &mut Tensor, grad: &Tensor) -> Result<(), OjasError> {
+        let mut w = WireWriter::new();
+        w.tensor(self, acc, "accumulate_grad")?;
+        w.tensor(self, grad, "accumulate_grad")?;
+        *acc = self.call_one_tensor(PLUGIN_OP_ACCUMULATE_GRAD, "accumulate_grad", &w.buf)?;
+        Ok(())
+    }
+
+    fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
+        let mut w = WireWriter::new();
+        w.tensor(self, grad, "scale_grad")?;
+        w.f32(scale);
+        *grad = self.call_one_tensor(PLUGIN_OP_SCALE_GRAD, "scale_grad", &w.buf)?;
+        Ok(())
+    }
+
+    fn adamw_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        moment1: &mut Tensor,
+        moment2: &mut Tensor,
+        step: u64,
+        config: AdamWConfig,
+    ) -> Result<(), OjasError> {
+        let mut w = WireWriter::new();
+        w.tensor(self, param, "adamw_step")?;
+        w.tensor(self, grad, "adamw_step")?;
+        w.tensor(self, moment1, "adamw_step")?;
+        w.tensor(self, moment2, "adamw_step")?;
+        w.u64(step);
+        w.f64(config.lr);
+        w.f64(config.beta1);
+        w.f64(config.beta2);
+        w.f64(config.eps);
+        w.f64(config.weight_decay);
+        let resp = self.call_op(PLUGIN_OP_ADAMW_STEP, "adamw_step", &w.buf)?;
+        let mut r = WireReader::new(&resp);
+        *param = r.tensor(self, "adamw_step")?;
+        *moment1 = r.tensor(self, "adamw_step")?;
+        *moment2 = r.tensor(self, "adamw_step")?;
+        Ok(())
+    }
+
+    fn muon_ns5_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        momentum: &mut Tensor,
+        config: MuonNs5Config,
+    ) -> Result<(), OjasError> {
+        let mut w = WireWriter::new();
+        w.tensor(self, param, "muon_ns5_step")?;
+        w.tensor(self, grad, "muon_ns5_step")?;
+        w.tensor(self, momentum, "muon_ns5_step")?;
+        w.f64(config.lr);
+        w.f64(config.momentum);
+        w.f64(config.weight_decay);
+        w.bool(config.nesterov);
+        w.u8(match config.ns5 {
+            Ns5Precision::F32 => 0,
+            Ns5Precision::Bf16 => 1,
+        });
+        let resp = self.call_op(PLUGIN_OP_MUON_NS5_STEP, "muon_ns5_step", &w.buf)?;
+        let mut r = WireReader::new(&resp);
+        *param = r.tensor(self, "muon_ns5_step")?;
+        *momentum = r.tensor(self, "muon_ns5_step")?;
+        Ok(())
     }
 }
 
@@ -2301,5 +2311,31 @@ mod tests {
         assert!(!has_cuda_plugin());
         reset_plugin_registry_for_tests();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plugin_paths_reject_lengths_exceeding_inline_path_max() {
+        let _guard = crate::tests::guard();
+        reset_plugin_registry_for_tests();
+
+        let oversized_root = "/".to_string() + &"a".repeat(crate::INLINE_PATH_MAX);
+        assert!(oversized_root.len() > crate::INLINE_PATH_MAX);
+        let err = set_plugin_root(&oversized_root).unwrap_err();
+        assert!(
+            err.contains(&crate::INLINE_PATH_MAX.to_string()),
+            "unexpected set_plugin_root error: {err}"
+        );
+
+        let dir = std::env::temp_dir();
+        let oversized_rel = "a".repeat(crate::INLINE_PATH_MAX + 1);
+        let err = verify_plugin_file(&dir, &oversized_rel)
+            .err()
+            .expect("oversized relative path must be rejected");
+        assert!(
+            err.contains(&crate::INLINE_PATH_MAX.to_string()),
+            "unexpected verify_plugin_file error: {err}"
+        );
+
+        reset_plugin_registry_for_tests();
     }
 }

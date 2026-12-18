@@ -1100,6 +1100,7 @@ impl<B: Backend> Executor for Eval<B> {
                 key_lens: key_lens.as_ref(),
                 scale: None,
                 radius: None,
+                cu_seqlens: None,
             },
         )
     }

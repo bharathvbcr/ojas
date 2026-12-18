@@ -57,6 +57,8 @@ fn args() -> R<Args> {
     let mode = match a[1].as_str() {
         "f32" => AutocastMode::Off,
         "bf16" => AutocastMode::Bf16,
+        "f16" => AutocastMode::F16,
+        "fp8" => AutocastMode::Fp8,
         other => return Err(fail(format!("precision {other}; {usage}"))),
     };
     let num = |i: usize, default: usize| -> R<usize> {
@@ -99,7 +101,7 @@ fn token_bin(len: usize, vocab: u32) -> TokenBin {
 
 fn row<B: Backend>(backend: B, a: &Args) -> R<String> {
     let spec = ModelSpec::nanolab_124m();
-    let schedule = LrSchedule::Cosine(CosineSchedule::new(1, 1000)?);
+    let schedule = LrSchedule::from(CosineSchedule::new(1, 1000)?);
     let mut cfg = TrainConfig::nanolab(a.batch, a.seq, 1, 1337, schedule);
     cfg.autocast = a.mode;
     cfg.activations = a.activations;
@@ -127,6 +129,7 @@ fn row<B: Backend>(backend: B, a: &Args) -> R<String> {
         AutocastMode::Off => "f32",
         AutocastMode::Bf16 => "bf16",
         AutocastMode::F16 => "f16",
+        AutocastMode::Fp8 => "fp8",
     };
     let fmt = |v: &[f64]| {
         v.iter()

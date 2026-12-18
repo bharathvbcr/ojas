@@ -10,9 +10,10 @@
 mod common;
 
 use common::{f32t, u32t, SplitMix64};
+use ojas_core::backend_contract::GDN_CHECKPOINT_TOKENS;
 use ojas_core::{
-    round_f32_to_bf16, AttentionOpts, Autocast, AutocastMode, BackendCore, BackendModule, Budget,
-    GdnInputs, MuonNs5Config, Numerics, OjasError, Tensor, GDN_CHECKPOINT_TOKENS,
+    round_f32_to_bf16, AttentionOpts, Autocast, AutocastMode, BackendCore, BackendModule,
+    BackendOptim, Budget, GdnInputs, MuonNs5Config, Numerics, OjasError, Tensor,
 };
 use ojas_cpu::{
     causal_sdpa_backward_gauge_projected, check_i8_accumulator_bound,
@@ -341,6 +342,7 @@ fn t6_chunked_gdn_fp32_scan_state_stability_under_bf16_autocast() {
             g: &g,
             beta: &beta,
             initial_state: Some(&s0),
+            cu_seqlens: None,
         })
         .unwrap();
 
@@ -353,6 +355,7 @@ fn t6_chunked_gdn_fp32_scan_state_stability_under_bf16_autocast() {
             g: &g,
             beta: &beta,
             initial_state: Some(&s0),
+            cu_seqlens: None,
         };
         let fwd = ac_bf16.chunked_gdn_forward(inputs).unwrap();
         let bwd = ac_bf16

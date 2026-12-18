@@ -62,11 +62,18 @@ fn is_non_finite(e: &OjasError) -> bool {
 // --- spec ----------------------------------------------------------------------------------
 
 #[test]
-fn spec_accepts_only_4_or_8_bits_and_group_64() {
+fn spec_accepts_only_4_or_8_bits_and_supported_group_sizes() {
     assert_eq!(AffineSpec::new(8, 64).unwrap(), AffineSpec::q8());
     assert_eq!(AffineSpec::new(4, 64).unwrap(), AffineSpec::q4());
     assert_eq!(AffineSpec::q8().bits(), AffineBits::Q8);
     assert_eq!(AffineSpec::q4().group_size(), 64);
+    for group in [32usize, 64, 128, 256] {
+        for bits in [4u32, 8] {
+            let spec = AffineSpec::new(bits, group).unwrap();
+            assert_eq!(spec.bits().bits(), bits);
+            assert_eq!(spec.group_size(), group);
+        }
+    }
     for bits in [0u32, 1, 2, 3, 5, 6, 7, 16, 32, u32::MAX] {
         assert!(
             matches!(AffineSpec::new(bits, 64), Err(OjasError::OutOfRange { .. })),
@@ -77,7 +84,7 @@ fn spec_accepts_only_4_or_8_bits_and_group_64() {
             Err(OjasError::OutOfRange { .. })
         ));
     }
-    for group in [0usize, 1, 16, 32, 63, 65, 128, usize::MAX] {
+    for group in [0usize, 1, 16, 48, 63, 65, 512, usize::MAX] {
         assert!(
             matches!(AffineSpec::new(8, group), Err(OjasError::OutOfRange { .. })),
             "group {group}"

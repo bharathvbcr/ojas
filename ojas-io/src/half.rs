@@ -22,6 +22,7 @@ pub fn f32_to_bf16(value: f32) -> u16 {
 }
 
 /// Exact, including subnormals, signed zeros, infinities and NaN payloads.
+/// The conversion lives in `ojas_core` so autocast and checkpoints share one implementation.
 pub fn f16_to_f32(bits: u16) -> f32 {
     ojas_core::f16_to_f32(bits)
 }
@@ -30,6 +31,26 @@ pub fn f16_to_f32(bits: u16) -> f32 {
 /// below `2^-25` in magnitude become a signed zero.
 pub fn f32_to_f16(value: f32) -> u16 {
     ojas_core::f32_to_f16(value)
+}
+
+/// Exact OCP FP8 E4M3FN to `f32`.
+pub fn fp8_e4m3_to_f32(bits: u8) -> f32 {
+    ojas_core::fp8_e4m3_to_f32(bits)
+}
+
+/// Round `f32` to OCP FP8 E4M3FN (round-to-nearest-even, saturating finite overflow).
+pub fn f32_to_fp8_e4m3(value: f32) -> u8 {
+    ojas_core::f32_to_fp8_e4m3(value)
+}
+
+/// Exact OCP FP8 E5M2 to `f32`.
+pub fn fp8_e5m2_to_f32(bits: u8) -> f32 {
+    ojas_core::fp8_e5m2_to_f32(bits)
+}
+
+/// Round `f32` to OCP FP8 E5M2 (round-to-nearest-even).
+pub fn f32_to_fp8_e5m2(value: f32) -> u8 {
+    ojas_core::f32_to_fp8_e5m2(value)
 }
 
 /// Whole blocks of `B` elements go first, over slices the borrow checker can

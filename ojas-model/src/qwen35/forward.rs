@@ -21,6 +21,7 @@
 //!
 //! The MLP is SwiGLU `down(silu(gate(h)) * up(h))`.
 
+use ojas_core::shapes::validate_cu_seqlens;
 use ojas_core::{
     mrope_text_tables, Backend, Budget, CeChunk, DType, MropeSection, OjasError, Tensor,
 };
@@ -713,7 +714,7 @@ pub fn forward_loss_lora_base<G: Graph>(
             format!("targets {:?} for ids {:?}", targets.shape(), ids.shape()),
         ));
     }
-    let h = tower(g, OP, spec, params, lora, ids, tables, activations)?;
+    let h = tower(g, OP, spec, params, lora, ids, None, tables, activations)?;
     let rows = batch * seq;
     let h = g.reshape(&h, &[rows, spec.hidden])?;
     let targets = targets.reshape(&[rows])?;
@@ -788,13 +789,258 @@ pub fn forward_hidden_lora_base<G: Graph>(
         params,
         lora,
         ids,
+        None,
         tables,
         activations,
     )
 }
 
+/// Validated segment boundaries for a packed `[1, T_total]` sequence batch.
+///
+/// `cu_seqlens` starts at 0, is strictly increasing, and ends at `T_total`.
+/// Every segment receives independent RoPE positions `0..seg_len`, causal
+/// attention masked to its own segment, and zero-reset conv1d + GDN state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackedSegments {
+    cu_seqlens: Vec<u32>,
+}
+
+impl PackedSegments {
+    const OP: &'static str = "qwen35::PackedSegments";
+
+    /// Validate and wrap a cumulative segment-length table `[0, ..., total_len]`.
+    pub fn new(cu_seqlens: Vec<u32>) -> Result<Self, OjasError> {
+        let Some(&last) = cu_seqlens.last() else {
+            return Err(shape(Self::OP, "cu_seqlens cannot be empty".into()));
+        };
+        validate_cu_seqlens(Self::OP, &cu_seqlens, last as usize)?;
+        Ok(Self { cu_seqlens })
+    }
+
+    /// Build a validated [`PackedSegments`] from individual positive segment lengths.
+    pub fn from_lengths(lengths: &[usize]) -> Result<Self, OjasError> {
+        if lengths.is_empty() {
+            return Err(shape(
+                Self::OP,
+                "packed batch requires at least one segment".into(),
+            ));
+        }
+        let mut cu = Vec::with_capacity(lengths.len() + 1);
+        cu.push(0u32);
+        let mut acc = 0usize;
+        for (i, &len) in lengths.iter().enumerate() {
+            if len == 0 {
+                return Err(shape(Self::OP, format!("segment {i} has length 0")));
+            }
+            acc = acc
+                .checked_add(len)
+                .ok_or_else(|| shape(Self::OP, "packed total length overflows".into()))?;
+            let end = u32::try_from(acc)
+                .map_err(|_| shape(Self::OP, format!("packed offset {acc} overflows u32")))?;
+            cu.push(end);
+        }
+        Self::new(cu)
+    }
+
+    /// Cumulative segment boundary offsets (`[0, ..., total_len]`).
+    pub fn cu_seqlens(&self) -> &[u32] {
+        &self.cu_seqlens
+    }
+
+    /// Total number of tokens across all packed segments.
+    pub fn total_len(&self) -> usize {
+        self.cu_seqlens.last().copied().unwrap_or(0) as usize
+    }
+
+    /// Number of packed segments.
+    pub fn num_segments(&self) -> usize {
+        self.cu_seqlens.len().saturating_sub(1)
+    }
+
+    /// Length of the longest individual segment.
+    pub fn max_segment_len(&self) -> usize {
+        self.cu_seqlens
+            .windows(2)
+            .map(|w| (w[1] - w[0]) as usize)
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+/// Packed multi-sequence [`forward_hidden`]: `ids` is `[1, T_total]` with
+/// segment boundaries `cu_seqlens`. Each segment resets RoPE positions,
+/// attention visibility, causal conv1d state, and GDN state.
+#[allow(clippy::too_many_arguments)]
+pub fn forward_hidden_packed<G: Graph>(
+    g: &mut G,
+    spec: &Qwen35Spec,
+    params: &Qwen35Params<G::V>,
+    ids: &Tensor,
+    cu_seqlens: &[u32],
+    tables: &Qwen35Tables,
+    activations: ActivationCheckpoint,
+) -> Result<G::V, OjasError> {
+    forward_hidden_packed_lora(g, spec, params, None, ids, cu_seqlens, tables, activations)
+}
+
+/// [`forward_hidden_packed`] with optional LoRA branches.
+#[allow(clippy::too_many_arguments)]
+pub fn forward_hidden_packed_lora<G: Graph>(
+    g: &mut G,
+    spec: &Qwen35Spec,
+    params: &Qwen35Params<G::V>,
+    lora: Option<&LoraForward<G::V>>,
+    ids: &Tensor,
+    cu_seqlens: &[u32],
+    tables: &Qwen35Tables,
+    activations: ActivationCheckpoint,
+) -> Result<G::V, OjasError> {
+    forward_hidden_packed_lora_base(
+        g,
+        spec,
+        &params.frozen_view(),
+        lora,
+        ids,
+        cu_seqlens,
+        tables,
+        activations,
+    )
+}
+
+/// [`forward_hidden_packed_lora`] over a base that may hold packed weights.
+#[allow(clippy::too_many_arguments)]
+pub fn forward_hidden_packed_lora_base<G: Graph>(
+    g: &mut G,
+    spec: &Qwen35Spec,
+    params: &Qwen35Params<G::V, FrozenWeight<G::V>>,
+    lora: Option<&LoraForward<G::V>>,
+    ids: &Tensor,
+    cu_seqlens: &[u32],
+    tables: &Qwen35Tables,
+    activations: ActivationCheckpoint,
+) -> Result<G::V, OjasError> {
+    tower(
+        g,
+        "qwen35::forward_hidden_packed",
+        spec,
+        params,
+        lora,
+        ids,
+        Some(cu_seqlens),
+        tables,
+        activations,
+    )
+}
+
+/// Packed multi-sequence [`forward_loss`]: `ids` and `targets` are `[1, T_total]`
+/// with segment boundaries `cu_seqlens`.
+#[allow(clippy::too_many_arguments)]
+pub fn forward_loss_packed<G: Graph>(
+    g: &mut G,
+    spec: &Qwen35Spec,
+    params: &Qwen35Params<G::V>,
+    ids: &Tensor,
+    targets: &Tensor,
+    cu_seqlens: &[u32],
+    tables: &Qwen35Tables,
+    ignore: Option<u32>,
+    chunk: CeChunk,
+    activations: ActivationCheckpoint,
+) -> Result<G::V, OjasError> {
+    forward_loss_packed_lora(
+        g,
+        spec,
+        params,
+        None,
+        ids,
+        targets,
+        cu_seqlens,
+        tables,
+        ignore,
+        chunk,
+        activations,
+    )
+}
+
+/// [`forward_loss_packed`] with optional LoRA branches.
+#[allow(clippy::too_many_arguments)]
+pub fn forward_loss_packed_lora<G: Graph>(
+    g: &mut G,
+    spec: &Qwen35Spec,
+    params: &Qwen35Params<G::V>,
+    lora: Option<&LoraForward<G::V>>,
+    ids: &Tensor,
+    targets: &Tensor,
+    cu_seqlens: &[u32],
+    tables: &Qwen35Tables,
+    ignore: Option<u32>,
+    chunk: CeChunk,
+    activations: ActivationCheckpoint,
+) -> Result<G::V, OjasError> {
+    forward_loss_packed_lora_base(
+        g,
+        spec,
+        &params.frozen_view(),
+        lora,
+        ids,
+        targets,
+        cu_seqlens,
+        tables,
+        ignore,
+        chunk,
+        activations,
+    )
+}
+
+/// [`forward_loss_packed_lora`] over a base that may hold packed weights.
+#[allow(clippy::too_many_arguments)]
+pub fn forward_loss_packed_lora_base<G: Graph>(
+    g: &mut G,
+    spec: &Qwen35Spec,
+    params: &Qwen35Params<G::V, FrozenWeight<G::V>>,
+    lora: Option<&LoraForward<G::V>>,
+    ids: &Tensor,
+    targets: &Tensor,
+    cu_seqlens: &[u32],
+    tables: &Qwen35Tables,
+    ignore: Option<u32>,
+    chunk: CeChunk,
+    activations: ActivationCheckpoint,
+) -> Result<G::V, OjasError> {
+    const OP: &str = "qwen35::forward_loss_packed";
+    spec.validate()?;
+    let &[batch, seq] = ids.shape() else {
+        return Err(shape(
+            OP,
+            format!("ids {:?} are not [batch, time]", ids.shape()),
+        ));
+    };
+    if targets.shape() != ids.shape() {
+        return Err(shape(
+            OP,
+            format!("targets {:?} for ids {:?}", targets.shape(), ids.shape()),
+        ));
+    }
+    let h = tower(
+        g,
+        OP,
+        spec,
+        params,
+        lora,
+        ids,
+        Some(cu_seqlens),
+        tables,
+        activations,
+    )?;
+    let rows = batch * seq;
+    let h = g.reshape(&h, &[rows, spec.hidden])?;
+    let targets = targets.reshape(&[rows])?;
+    g.lin_ce(&h, &params.embed, &targets, ignore, chunk)
+}
+
 /// The one implementation behind [`forward_hidden_lora`] and
-/// [`forward_loss_lora`]; `op` names the public entry in its errors.
+/// [`forward_loss_lora`] (and their packed counterparts); `op` names the public
+/// entry in its errors.
 #[allow(clippy::too_many_arguments)]
 fn tower<G: Graph>(
     g: &mut G,
@@ -803,6 +1049,7 @@ fn tower<G: Graph>(
     params: &Qwen35Params<G::V, FrozenWeight<G::V>>,
     lora: Option<&LoraForward<G::V>>,
     ids: &Tensor,
+    cu_seqlens: Option<&[u32]>,
     tables: &Qwen35Tables,
     activations: ActivationCheckpoint,
 ) -> Result<G::V, OjasError> {
@@ -813,7 +1060,7 @@ fn tower<G: Graph>(
             format!("ids {:?} are not [batch, time]", ids.shape()),
         ));
     };
-    if seq == 0 || seq > tables.len() {
+    if seq == 0 {
         return Err(shape(
             op,
             format!("{seq} positions for tables of {}", tables.len()),
@@ -829,8 +1076,59 @@ fn tower<G: Graph>(
             ),
         ));
     }
-    // Rows `0..seq` of the tables: a view, wherever they live.
-    let (cos, sin) = tables.slice(0, seq)?;
+    let r = spec.rotary_dim;
+    let (cos, sin) = if let Some(cu) = cu_seqlens {
+        if batch != 1 {
+            return Err(shape(
+                op,
+                format!("packed forward requires batch 1, got {batch}"),
+            ));
+        }
+        validate_cu_seqlens(op, cu, seq)?;
+        let max_seg = cu
+            .windows(2)
+            .map(|w| (w[1] - w[0]) as usize)
+            .max()
+            .unwrap_or(0);
+        if max_seg > tables.len() {
+            return Err(shape(
+                op,
+                format!(
+                    "segment of {max_seg} positions for tables of {}",
+                    tables.len()
+                ),
+            ));
+        }
+        if cu.len() == 2 {
+            (
+                tables.cos.narrow(0, &[seq, r], &[r, 1])?,
+                tables.sin.narrow(0, &[seq, r], &[r, 1])?,
+            )
+        } else {
+            let mut cos_parts = Vec::with_capacity(cu.len() - 1);
+            let mut sin_parts = Vec::with_capacity(cu.len() - 1);
+            for w in cu.windows(2) {
+                let len = (w[1] - w[0]) as usize;
+                cos_parts.push(tables.cos.narrow(0, &[len, r], &[r, 1])?);
+                sin_parts.push(tables.sin.narrow(0, &[len, r], &[r, 1])?);
+            }
+            let cos_refs: Vec<&Tensor> = cos_parts.iter().collect();
+            let sin_refs: Vec<&Tensor> = sin_parts.iter().collect();
+            (
+                g.concat_tensors(&cos_refs, 0)?,
+                g.concat_tensors(&sin_refs, 0)?,
+            )
+        }
+    } else {
+        if seq > tables.len() {
+            return Err(shape(
+                op,
+                format!("{seq} positions for tables of {}", tables.len()),
+            ));
+        }
+        // Rows `0..seq` of the tables: a view, wherever they live.
+        tables.slice(0, seq)?
+    };
     // Every `1 + w` before any layer: a checkpointed segment refuses a leaf
     // recorded inside it, and the ones are leaves on a tape.
     let norms = precompute_norms(g, params, tables)?;
@@ -841,6 +1139,7 @@ fn tower<G: Graph>(
         seq,
         cos: &cos,
         sin: &sin,
+        cu_seqlens,
     };
     if let Some(lora) = lora {
         if lora.sites.layers.len() != params.layers.len() {
@@ -907,11 +1206,11 @@ pub fn forward_hidden_cached<B: Backend>(
     }
     let pos = cache.len;
     if tn > cache.remaining() {
-        return Err(OjasError::CapacityExceeded {
-            requested: pos.saturating_add(tn) as u64,
-            cap: cache.max_seq as u64,
-            live: pos as u64,
-        });
+        return Err(OjasError::capacity_exceeded(
+            pos.saturating_add(tn) as u64,
+            cache.max_seq as u64,
+            pos as u64,
+        ));
     }
     if params.layers.len() != spec.layers.len()
         || norms.layers.len() != spec.layers.len()
@@ -934,6 +1233,7 @@ pub fn forward_hidden_cached<B: Backend>(
         seq: tn,
         cos: &cos,
         sin: &sin,
+        cu_seqlens: None,
     };
     let frozen_params = params.frozen_view();
     let mut x = eval.embedding(&frozen_params.embed, ids)?;
@@ -1272,6 +1572,7 @@ struct Dims<'a> {
     seq: usize,
     cos: &'a Tensor,
     sin: &'a Tensor,
+    cu_seqlens: Option<&'a [u32]>,
 }
 
 fn layer<G: Graph>(
@@ -1358,8 +1659,14 @@ fn gated_delta_net<G: Graph>(
         lc,
         h,
         d,
-        |g, _part, y, conv| g.conv1d_silu(y, conv),
-        |g, q, k, v, decay, beta| g.gdn(q, k, v, decay, beta),
+        |g, _part, y, conv| match d.cu_seqlens {
+            Some(cu) => g.conv1d_silu_packed(y, conv, cu),
+            None => g.conv1d_silu(y, conv),
+        },
+        |g, q, k, v, decay, beta| match d.cu_seqlens {
+            Some(cu) => g.gdn_packed(q, k, v, decay, beta, cu),
+            None => g.gdn(q, k, v, decay, beta),
+        },
     )
 }
 
@@ -1429,7 +1736,10 @@ fn attention<G: Graph>(
         let q = g.permute(q, &SWAP_TIME_HEADS)?;
         let k = g.permute(k, &SWAP_TIME_HEADS)?;
         let v = g.permute(v, &SWAP_TIME_HEADS)?;
-        let a = g.sdpa(&q, &k, &v, None)?;
+        let a = match d.cu_seqlens {
+            Some(cu) => g.attention_packed(&q, &k, &v, true, None, None, cu)?,
+            None => g.sdpa(&q, &k, &v, None)?,
+        };
         g.permute(&a, &SWAP_TIME_HEADS)
     })
 }
