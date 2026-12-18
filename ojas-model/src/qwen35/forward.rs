@@ -315,6 +315,41 @@ pub struct Qwen35CacheStep {
     gdn_updates: Vec<GdnLayerUpdate>,
 }
 
+enum Qwen35LayerSnapshot {
+    Attention {
+        k: Option<Tensor>,
+        v: Option<Tensor>,
+        kv_heads: usize,
+        head_dim: usize,
+    },
+    GatedDeltaNet {
+        state: Option<Tensor>,
+        conv_q: Option<Tensor>,
+        conv_k: Option<Tensor>,
+        conv_v: Option<Tensor>,
+    },
+}
+
+/// Immutable, device-resident prefix snapshot captured from a
+/// [`Qwen35HybridCache`], charged to the backend's [`Budget`].
+pub struct Qwen35CacheSnapshot {
+    layers: Vec<Qwen35LayerSnapshot>,
+    len: usize,
+    conv_width: usize,
+}
+
+impl Qwen35CacheSnapshot {
+    /// Number of prefix token positions captured in this snapshot.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether this snapshot captures zero prefix positions.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
 /// Device-resident hybrid cache for incremental batch-1 Qwen3.5 decoding.
 pub struct Qwen35HybridCache {
     layers: Vec<Qwen35LayerCache>,
@@ -446,6 +481,332 @@ impl Qwen35HybridCache {
             }
         }
         self.len += step.tokens;
+    }
+
+    /// Capture an immutable device-resident prefix snapshot of this cache's
+    /// Attention K/V prefix (`0..len`) and GatedDeltaNet states, charging all
+    /// newly allocated snapshot buffers to `backend.budget()`.
+    ///
+    /// Refuses upfront with [`OjasError::CapacityExceeded`] before allocating
+    /// any layer buffer when the snapshot exceeds the backend's budget.
+    pub fn snapshot<B: Backend + ?Sized>(
+        &self,
+        backend: &B,
+    ) -> Result<Qwen35CacheSnapshot, OjasError> {
+        const OP: &str = "Qwen35HybridCache::snapshot";
+        let mut total_bytes = 0u64;
+        if self.len > 0 {
+            for layer in &self.layers {
+                if let Qwen35LayerCache::Attention { k, .. } = layer {
+                    let &[1, _, kv_heads, head_dim] = k.shape() else {
+                        return Err(shape(
+                            OP,
+                            format!("unexpected attention cache shape {:?}", k.shape()),
+                        ));
+                    };
+                    let layer_bytes = [self.len, kv_heads, head_dim, 2, DType::F32.size()]
+                        .iter()
+                        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                        .and_then(|b| u64::try_from(b).ok())
+                        .ok_or_else(|| OjasError::OutOfRange {
+                            op: OP,
+                            detail: "snapshot buffer byte length overflows".into(),
+                        })?;
+                    total_bytes = total_bytes.checked_add(layer_bytes).ok_or_else(|| {
+                        OjasError::OutOfRange {
+                            op: OP,
+                            detail: "total snapshot byte length overflows".into(),
+                        }
+                    })?;
+                }
+            }
+            if total_bytes > 0 {
+                drop(backend.budget().try_reserve(total_bytes)?);
+            }
+        }
+
+        let alloc_zeros = |dims: &[usize]| -> Result<Tensor, OjasError> {
+            let host = Tensor::zeros(dims, DType::F32, backend.budget())?;
+            let resident = backend.upload(&host)?;
+            drop(host);
+            Ok(resident)
+        };
+
+        let mut layers = Vec::with_capacity(self.layers.len());
+        for layer in &self.layers {
+            match layer {
+                Qwen35LayerCache::Attention { k, v } => {
+                    let &[1, _, kv_heads, head_dim] = k.shape() else {
+                        return Err(shape(
+                            OP,
+                            format!("unexpected attention cache shape {:?}", k.shape()),
+                        ));
+                    };
+                    if self.len == 0 {
+                        layers.push(Qwen35LayerSnapshot::Attention {
+                            k: None,
+                            v: None,
+                            kv_heads,
+                            head_dim,
+                        });
+                    } else {
+                        let row = kv_heads * head_dim;
+                        let prefix_shape = [1, self.len, kv_heads, head_dim];
+                        let prefix_strides = [self.len * row, row, head_dim, 1];
+                        let k_view = k.narrow(0, &prefix_shape, &prefix_strides)?;
+                        let v_view = v.narrow(0, &prefix_shape, &prefix_strides)?;
+                        let mut snap_k = alloc_zeros(&prefix_shape)?;
+                        let mut snap_v = alloc_zeros(&prefix_shape)?;
+                        backend.kv_cache_write(&mut snap_k, &k_view, 0)?;
+                        backend.kv_cache_write(&mut snap_v, &v_view, 0)?;
+                        layers.push(Qwen35LayerSnapshot::Attention {
+                            k: Some(snap_k),
+                            v: Some(snap_v),
+                            kv_heads,
+                            head_dim,
+                        });
+                    }
+                }
+                Qwen35LayerCache::GatedDeltaNet {
+                    state,
+                    conv_q,
+                    conv_k,
+                    conv_v,
+                } => {
+                    layers.push(Qwen35LayerSnapshot::GatedDeltaNet {
+                        state: state.clone(),
+                        conv_q: conv_q.clone(),
+                        conv_k: conv_k.clone(),
+                        conv_v: conv_v.clone(),
+                    });
+                }
+            }
+        }
+        Ok(Qwen35CacheSnapshot {
+            layers,
+            len: self.len,
+            conv_width: self.conv_width,
+        })
+    }
+
+    /// Restore this cache to the exact prefix state captured in `snapshot`
+    /// without mutating `snapshot`.
+    pub fn restore<B: Backend + ?Sized>(
+        &mut self,
+        backend: &B,
+        snapshot: &Qwen35CacheSnapshot,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "Qwen35HybridCache::restore";
+        if snapshot.layers.len() != self.layers.len() {
+            return Err(shape(
+                OP,
+                format!(
+                    "snapshot layer count {} != cache layer count {}",
+                    snapshot.layers.len(),
+                    self.layers.len()
+                ),
+            ));
+        }
+        if snapshot.conv_width != self.conv_width {
+            return Err(shape(
+                OP,
+                format!(
+                    "snapshot conv_width {} != cache conv_width {}",
+                    snapshot.conv_width, self.conv_width
+                ),
+            ));
+        }
+        if snapshot.len > self.max_seq {
+            return Err(OjasError::CapacityExceeded {
+                requested: snapshot.len as u64,
+                cap: self.max_seq as u64,
+                live: self.len as u64,
+                detail: None,
+            });
+        }
+        // Validate every layer kind and shape before mutating self.
+        for (idx, (dst, src)) in self.layers.iter().zip(&snapshot.layers).enumerate() {
+            match (dst, src) {
+                (
+                    Qwen35LayerCache::Attention { k, .. },
+                    Qwen35LayerSnapshot::Attention {
+                        kv_heads, head_dim, ..
+                    },
+                ) => {
+                    let &[1, _, dkvh, dhd] = k.shape() else {
+                        return Err(shape(
+                            OP,
+                            format!(
+                                "layer {idx}: unexpected attention cache shape {:?}",
+                                k.shape()
+                            ),
+                        ));
+                    };
+                    if (dkvh, dhd) != (*kv_heads, *head_dim) {
+                        return Err(shape(
+                            OP,
+                            format!(
+                                "layer {idx}: snapshot attention dims ({kv_heads}, {head_dim}) != cache ({dkvh}, {dhd})"
+                            ),
+                        ));
+                    }
+                }
+                (
+                    Qwen35LayerCache::GatedDeltaNet { .. },
+                    Qwen35LayerSnapshot::GatedDeltaNet { .. },
+                ) => {}
+                _ => {
+                    return Err(shape(
+                        OP,
+                        format!("layer {idx}: mixer kind mismatch between cache and snapshot"),
+                    ));
+                }
+            }
+        }
+
+        for (dst, src) in self.layers.iter_mut().zip(&snapshot.layers) {
+            match (dst, src) {
+                (
+                    Qwen35LayerCache::Attention { k, v },
+                    Qwen35LayerSnapshot::Attention {
+                        k: snap_k,
+                        v: snap_v,
+                        ..
+                    },
+                ) => {
+                    if let (Some(sk), Some(sv)) = (snap_k, snap_v) {
+                        backend.kv_cache_write(k, sk, 0)?;
+                        backend.kv_cache_write(v, sv, 0)?;
+                    }
+                }
+                (
+                    Qwen35LayerCache::GatedDeltaNet {
+                        state,
+                        conv_q,
+                        conv_k,
+                        conv_v,
+                    },
+                    Qwen35LayerSnapshot::GatedDeltaNet {
+                        state: s,
+                        conv_q: cq,
+                        conv_k: ck,
+                        conv_v: cv,
+                    },
+                ) => {
+                    *state = s.clone();
+                    *conv_q = cq.clone();
+                    *conv_k = ck.clone();
+                    *conv_v = cv.clone();
+                }
+                _ => unreachable!("validated layer kinds above"),
+            }
+        }
+        self.len = snapshot.len;
+        Ok(())
+    }
+
+    /// Fork an independent [`Qwen35HybridCache`] initialized with a copy of
+    /// this cache's current prefix state (`0..len`), charged to
+    /// `backend.budget()`.
+    pub fn fork<B: Backend + ?Sized>(&self, backend: &B) -> Result<Self, OjasError> {
+        const OP: &str = "Qwen35HybridCache::fork";
+        let mut total_bytes = 0u64;
+        for layer in &self.layers {
+            if let Qwen35LayerCache::Attention { k, .. } = layer {
+                let &[1, max_seq, kv_heads, head_dim] = k.shape() else {
+                    return Err(shape(
+                        OP,
+                        format!("unexpected attention cache shape {:?}", k.shape()),
+                    ));
+                };
+                let layer_bytes = [max_seq, kv_heads, head_dim, 2, DType::F32.size()]
+                    .iter()
+                    .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                    .and_then(|b| u64::try_from(b).ok())
+                    .ok_or_else(|| OjasError::OutOfRange {
+                        op: OP,
+                        detail: "fork cache byte length overflows".into(),
+                    })?;
+                total_bytes =
+                    total_bytes
+                        .checked_add(layer_bytes)
+                        .ok_or_else(|| OjasError::OutOfRange {
+                            op: OP,
+                            detail: "total fork cache byte length overflows".into(),
+                        })?;
+            }
+        }
+        if total_bytes > 0 {
+            drop(backend.budget().try_reserve(total_bytes)?);
+        }
+
+        let alloc_zeros = |dims: &[usize]| -> Result<Tensor, OjasError> {
+            let host = Tensor::zeros(dims, DType::F32, backend.budget())?;
+            let resident = backend.upload(&host)?;
+            drop(host);
+            Ok(resident)
+        };
+
+        let mut layers = Vec::with_capacity(self.layers.len());
+        for layer in &self.layers {
+            match layer {
+                Qwen35LayerCache::Attention { k, v } => {
+                    let &[1, max_seq, kv_heads, head_dim] = k.shape() else {
+                        return Err(shape(
+                            OP,
+                            format!("unexpected attention cache shape {:?}", k.shape()),
+                        ));
+                    };
+                    let kv_shape = [1, max_seq, kv_heads, head_dim];
+                    let mut new_k = alloc_zeros(&kv_shape)?;
+                    let mut new_v = alloc_zeros(&kv_shape)?;
+                    if self.len > 0 {
+                        let row = kv_heads * head_dim;
+                        let prefix_shape = [1, self.len, kv_heads, head_dim];
+                        let prefix_strides = [self.len * row, row, head_dim, 1];
+                        let k_view = k.narrow(0, &prefix_shape, &prefix_strides)?;
+                        let v_view = v.narrow(0, &prefix_shape, &prefix_strides)?;
+                        backend.kv_cache_write(&mut new_k, &k_view, 0)?;
+                        backend.kv_cache_write(&mut new_v, &v_view, 0)?;
+                    }
+                    layers.push(Qwen35LayerCache::Attention { k: new_k, v: new_v });
+                }
+                Qwen35LayerCache::GatedDeltaNet {
+                    state,
+                    conv_q,
+                    conv_k,
+                    conv_v,
+                } => {
+                    layers.push(Qwen35LayerCache::GatedDeltaNet {
+                        state: state.clone(),
+                        conv_q: conv_q.clone(),
+                        conv_k: conv_k.clone(),
+                        conv_v: conv_v.clone(),
+                    });
+                }
+            }
+        }
+        Ok(Self {
+            layers,
+            conv_zeros_qk: self.conv_zeros_qk.clone(),
+            conv_zeros_v: self.conv_zeros_v.clone(),
+            len: self.len,
+            max_seq: self.max_seq,
+            conv_width: self.conv_width,
+        })
+    }
+
+    /// Allocate a new [`Qwen35HybridCache`] for `spec` with capacity `max_seq`
+    /// and initialize it from `snapshot`, charged to `backend.budget()`.
+    pub fn fork_from_snapshot<B: Backend + ?Sized>(
+        backend: &B,
+        spec: &Qwen35Spec,
+        max_seq: usize,
+        snapshot: &Qwen35CacheSnapshot,
+    ) -> Result<Self, OjasError> {
+        let mut cache = Self::new(backend, spec, max_seq)?;
+        cache.restore(backend, snapshot)?;
+        Ok(cache)
     }
 }
 
