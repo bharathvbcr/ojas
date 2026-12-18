@@ -362,3 +362,20 @@ Where the nanolab `Trainer` and its ops differ from PyTorch or from nanolab itse
 | Consecutive `SkipBatch` skips (D9) | After `MAX_CONSECUTIVE_SKIPS` = 8 skipped non-finite steps in a row, the next returns `OutOfRange` (not a new variant) and keeps the cursor. Any committed step (`step` or `step_tokens`) clears the count; the count is in memory, so a save and resume restarts it at 0. | nanolab has no skip policy. | Const, not a `TrainConfig` field (a field would change `to_json`, every run id and every checkpoint compare). | `skip_batch_stops_skipping_after_eight_in_a_row`, `a_committed_step_resets_the_skip_count`, `abort_never_escalates`, `skip_batch_advances_the_cursor_and_abort_keeps_it` (unchanged) |
 | Resume scan (D9) | `Trainer::resume_from` refuses a non-finite model weight or optimizer moment with `NonFinite` before any trainer exists (`OjasError::NonFinite` carries only a `&'static str` op, so naming the tensor needs a new error variant, which is an owner item). `load_params` still does not scan: its tests load such files on purpose (`load.rs` header). | torch `load_state_dict` does not scan. | Scan on resume, record beside `load.rs`. | `a_non_finite_weight_or_moment_is_refused_on_resume` |
 | `label_smoothing` and class `weight` on CE (crit 10) | Not implemented. | `F.cross_entropy(weight=, label_smoothing=)`. | **Split into its own card** (Fable D10): it changes nine `cross_entropy_mean_*` impls, needs Metal kernels and torch goldens, and collides with the fused path in `image_mlp.rs` and the W2 macro rows. | none |
+
+## 10. Native Tape DPO ops & single-model LoRA preference alignment
+
+Direct Preference Optimization (DPO) is implemented natively across the full backend, autograd, data, model, and trainer stack without duplicating frozen base weights:
+
+- **Backend & Tape ops (`ojas-core`, `ojas-cpu`, `ojas-metal`, `ojas-wgpu`, `ojas-cuda`, `ojas-autograd`)**:
+  - `log_sigmoid_forward` / `log_sigmoid_backward`, `softplus_forward` / `softplus_backward`, and `sequence_log_probs_forward` / `sequence_log_probs_backward` (with `ignore_index` masking and `ln(1+S)` collapsed-row stability) are first-class `BackendFloat` methods with fail-closed `OjasError::Unsupported` defaults, `AutocastClass::Reduction` f32 policy, pure `*_dims` validators, and deterministic no-libm `Numerics::Exact` CPU implementations.
+  - Exposed on `Tape` as `Tape::log_sigmoid`, `Tape::softplus`, and `Tape::sequence_log_probs` with backward rules and `Tape::checkpoint` replay support.
+- **Single-model LoRA unified pair graph (`ojas-model`)**:
+  - `StepProvider::score_reference_log_probs` executes a forward-only pass with `lora: None` over the already-loaded frozen base weights (`Trainable::Lora::base`), avoiding any second copy of base weights.
+  - `StepProvider::accumulate_preference_pair` runs both `chosen` and `rejected` sequences on a single unified `Tape` sharing one set of LoRA leaf `Var`s, computing `-log_sigmoid(beta * ((lp_c - lp_r) - (ref_c - ref_r)))` (plus optional auxiliary SFT NLL regularization) directly on-tape, with full `ActivationCheckpoint::Blocks` support. `SequenceJob::validate` continues to strictly enforce `rows.scale >= 0.0`.
+- **Dataset & Trainer (`ojas-data`, `ojas-train`)**:
+  - `PreferencePairDataset` stores validated `(prompt, chosen, rejected)` token pairs and optional cached reference log-probabilities under explicit `Budget` accounting.
+  - `DpoConfig`, `DpoObjective`, and `train_dpo` drive `accumulate_preference_pair`, logging DPO loss, reward margins, and reward accuracy while reusing `grad_sq_norm`, `adamw_step`, and `save_state_with` checkpointing.
+- **Online RL / GRPO scope boundary**:
+  - Online rollout-based RL (GRPO / PPO with on-policy generation and verifier loops) remains **explicitly deferred** until offline DPO alignment plateaus on target benchmarks.
+

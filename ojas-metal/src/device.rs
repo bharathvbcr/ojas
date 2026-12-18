@@ -291,6 +291,7 @@ const KERNELS: &[&str] = &[
     "ojas_scale_multi",
     "ojas_ce_fused",
     "ojas_ce_mean",
+    "ojas_seq_log_probs_fused",
     "ojas_rms_fwd",
     "ojas_rms_bwd_rows",
     "ojas_rms_bwd_w_part",
@@ -364,6 +365,10 @@ const KERNELS: &[&str] = &[
     "ojas_gen_l1_loss_bwd",
     "ojas_gen_huber_loss_fwd_partial",
     "ojas_gen_huber_loss_bwd",
+    "ojas_gen_log_sigmoid_fwd",
+    "ojas_gen_log_sigmoid_bwd",
+    "ojas_gen_softplus_fwd",
+    "ojas_gen_softplus_bwd",
     "ojas_gen_reduce_mean_finish",
     "ojas_dwconv",
     "ojas_pad_q",
@@ -2403,6 +2408,14 @@ impl Worker {
                 valid,
                 grad,
             } => self.ce(logits, targets, rows, vocab, ignore, valid, grad),
+            Cmd::SeqLogProbs {
+                logits,
+                targets,
+                grad_output,
+                rows,
+                vocab,
+                ignore,
+            } => self.seq_log_probs(logits, targets, grad_output, rows, vocab, ignore),
             Cmd::ClipNorm { grads } => self.clip_norm(&grads),
             Cmd::Scale { op, grads, scale } => self.scale(op, &grads, scale),
             Cmd::Accumulate { acc, g, in_place } => self.accumulate(acc, g, in_place),
@@ -6443,6 +6456,54 @@ impl Worker {
         })?;
         self.check(&st, &loss, ST_OUT)?;
         Ok(self.keep(vec![loss]))
+    }
+
+    fn seq_log_probs(
+        &mut self,
+        logits: Arg,
+        targets: Arg,
+        grad_output: Option<Arg>,
+        rows: u32,
+        vocab: u32,
+        ignore: Option<u32>,
+    ) -> Res<Reply> {
+        let is_grad = grad_output.is_some();
+        let op = if is_grad {
+            "sequence_log_probs_backward"
+        } else {
+            "sequence_log_probs_forward"
+        };
+        let lv = self.view(logits)?;
+        let tv = self.view(targets)?;
+        let gv = match grad_output {
+            Some(g) => Some(self.view(g)?),
+            None => None,
+        };
+        let out_rows = self.fresh(rows as usize)?;
+        let grad_logits = if is_grad {
+            Some(self.fresh(lv.n)?)
+        } else {
+            None
+        };
+        let st = self.status(op)?;
+        self.ktg("ojas_seq_log_probs_fused", rows as usize, 1, 256, |b| {
+            bind(b, &lv, 0);
+            bind(b, &tv, 1);
+            bind_st(b, &st, 2);
+            bind(b, &out_rows, 3);
+            bind(b, gv.as_ref().unwrap_or(&out_rows), 4);
+            bind(b, grad_logits.as_ref().unwrap_or(&out_rows), 5);
+            set_u32(b, rows, 6);
+            set_u32(b, vocab, 7);
+            set_u32(b, u32::from(ignore.is_some()), 8);
+            set_u32(b, ignore.unwrap_or(0), 9);
+            set_u32(b, u32::from(is_grad), 10);
+        })?;
+        if let Some(g) = grad_logits {
+            Ok(self.keep(vec![g]))
+        } else {
+            Ok(self.keep(vec![out_rows]))
+        }
     }
 
     /// The global L2 norm of `grads`: tessl's [`SqNormPlan`] over every

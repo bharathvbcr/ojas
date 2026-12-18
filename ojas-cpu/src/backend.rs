@@ -1537,6 +1537,84 @@ impl BackendFloat for CpuBackend {
             output.shape(),
         )
     }
+
+    fn log_sigmoid_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "log_sigmoid_forward";
+        ojas_core::log_sigmoid_forward_dims(input)?;
+        let [x] = f32_operands(OP, self.exec(), [input])?;
+        crate::math_ops::log_sigmoid_forward(OP, &self.budget, self.exec(), x, input.shape())
+    }
+
+    fn log_sigmoid_backward(
+        &self,
+        input: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "log_sigmoid_backward";
+        ojas_core::log_sigmoid_backward_dims(input, grad_output)?;
+        let [x, gy] = f32_operands(OP, self.exec(), [input, grad_output])?;
+        crate::math_ops::log_sigmoid_backward(OP, &self.budget, self.exec(), x, gy, input.shape())
+    }
+
+    fn softplus_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "softplus_forward";
+        ojas_core::softplus_forward_dims(input)?;
+        let [x] = f32_operands(OP, self.exec(), [input])?;
+        crate::math_ops::softplus_forward(OP, &self.budget, self.exec(), x, input.shape())
+    }
+
+    fn softplus_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "softplus_backward";
+        ojas_core::softplus_backward_dims(input, grad_output)?;
+        let [x, gy] = f32_operands(OP, self.exec(), [input, grad_output])?;
+        crate::math_ops::softplus_backward(OP, &self.budget, self.exec(), x, gy, input.shape())
+    }
+
+    fn sequence_log_probs_forward(
+        &self,
+        logits: &Tensor,
+        targets: &Tensor,
+        ignore_index: Option<u32>,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "sequence_log_probs_forward";
+        let dims = ojas_core::sequence_log_probs_forward_dims(logits, targets)?;
+        let [x] = f32_operands(OP, self.exec(), [logits])?;
+        let t = u32_values(OP, targets)?;
+        crate::math_ops::sequence_log_probs_forward(
+            OP,
+            &self.budget,
+            self.exec(),
+            x,
+            t,
+            ignore_index,
+            dims,
+            targets.shape(),
+        )
+    }
+
+    fn sequence_log_probs_backward(
+        &self,
+        logits: &Tensor,
+        targets: &Tensor,
+        grad_output: &Tensor,
+        ignore_index: Option<u32>,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "sequence_log_probs_backward";
+        let dims = ojas_core::sequence_log_probs_backward_dims(logits, targets, grad_output)?;
+        let [x, gy] = f32_operands(OP, self.exec(), [logits, grad_output])?;
+        let t = u32_values(OP, targets)?;
+        crate::math_ops::sequence_log_probs_backward(
+            OP,
+            &self.budget,
+            self.exec(),
+            x,
+            t,
+            gy,
+            ignore_index,
+            dims,
+            logits.shape(),
+        )
+    }
 }
 
 impl BackendInt for CpuBackend {}

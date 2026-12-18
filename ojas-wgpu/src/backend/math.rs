@@ -7,16 +7,17 @@ use ojas_core::{
     div_backward_dims, div_forward_dims, dropout_backward_dims, dropout_forward_dims,
     exp_backward_dims, exp_forward_dims, huber_loss_backward_dims, huber_loss_forward_dims,
     l1_loss_backward_dims, l1_loss_forward_dims, log_backward_dims, log_forward_dims,
-    mix_seed_stream, mse_loss_backward_dims, mse_loss_forward_dims, pow_backward_dims,
-    pow_forward_dims, sqrt_backward_dims, sqrt_forward_dims, sub_backward_dims, sub_forward_dims,
-    OjasError, Tensor,
+    log_sigmoid_backward_dims, log_sigmoid_forward_dims, mix_seed_stream, mse_loss_backward_dims,
+    mse_loss_forward_dims, pow_backward_dims, pow_forward_dims, softplus_backward_dims,
+    softplus_forward_dims, sqrt_backward_dims, sqrt_forward_dims, sub_backward_dims,
+    sub_forward_dims, OjasError, Tensor,
 };
 use ojas_kernels::WgslModule;
 
 use super::{
     bind, k, shape, u, Kernel, Op, WgpuBackend, DIV_B, DIV_F, DROPOUT_B, DROPOUT_F, EXP_B, EXP_F,
-    HUBER_B, HUBER_F, L1_B, L1_F, LOG_B, LOG_F, MSE_B, MSE_F, POW_B, POW_F, SQRT_B, SQRT_F, SUB_B,
-    SUB_F,
+    HUBER_B, HUBER_F, L1_B, L1_F, LOG_B, LOG_F, LOG_SIGMOID_B, LOG_SIGMOID_F, MSE_B, MSE_F, POW_B,
+    POW_F, SOFTPLUS_B, SOFTPLUS_F, SQRT_B, SQRT_F, SUB_B, SUB_F,
 };
 use crate::context::{Slot::R, Slot::W};
 
@@ -64,6 +65,22 @@ const GEN_LOG_FWD: Kernel = k(WgslModule::GeneratedMath, "gen_log_fwd", &[R(2), 
 const GEN_LOG_BWD: Kernel = k(
     WgslModule::GeneratedMath,
     "gen_log_bwd",
+    &[R(2), R(3), W(5)],
+);
+const GEN_LOG_SIGMOID_FWD: Kernel = k(
+    WgslModule::GeneratedMath,
+    "gen_log_sigmoid_fwd",
+    &[R(2), W(5)],
+);
+const GEN_LOG_SIGMOID_BWD: Kernel = k(
+    WgslModule::GeneratedMath,
+    "gen_log_sigmoid_bwd",
+    &[R(2), R(3), W(5)],
+);
+const GEN_SOFTPLUS_FWD: Kernel = k(WgslModule::GeneratedMath, "gen_softplus_fwd", &[R(2), W(5)]);
+const GEN_SOFTPLUS_BWD: Kernel = k(
+    WgslModule::GeneratedMath,
+    "gen_softplus_bwd",
     &[R(2), R(3), W(5)],
 );
 const GEN_DROPOUT_FWD: Kernel = k(
@@ -282,6 +299,48 @@ impl WgpuBackend {
         let xv = self.placed(op, input)?;
         let gv = self.placed(op, grad_output)?;
         let mut out = self.pointwise(op, &GEN_LOG_BWD, &[&xv, &gv], 1, &[])?;
+        out.pop().ok_or_else(|| shape(op, "no output"))
+    }
+
+    pub(super) fn log_sigmoid_forward_impl(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        let op = LOG_SIGMOID_F;
+        log_sigmoid_forward_dims(input)?;
+        let xv = self.placed(op, input)?;
+        let mut out = self.pointwise(op, &GEN_LOG_SIGMOID_FWD, &[&xv], 1, &[])?;
+        out.pop().ok_or_else(|| shape(op, "no output"))
+    }
+
+    pub(super) fn log_sigmoid_backward_impl(
+        &self,
+        input: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        let op = LOG_SIGMOID_B;
+        log_sigmoid_backward_dims(input, grad_output)?;
+        let xv = self.placed(op, input)?;
+        let gv = self.placed(op, grad_output)?;
+        let mut out = self.pointwise(op, &GEN_LOG_SIGMOID_BWD, &[&xv, &gv], 1, &[])?;
+        out.pop().ok_or_else(|| shape(op, "no output"))
+    }
+
+    pub(super) fn softplus_forward_impl(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        let op = SOFTPLUS_F;
+        softplus_forward_dims(input)?;
+        let xv = self.placed(op, input)?;
+        let mut out = self.pointwise(op, &GEN_SOFTPLUS_FWD, &[&xv], 1, &[])?;
+        out.pop().ok_or_else(|| shape(op, "no output"))
+    }
+
+    pub(super) fn softplus_backward_impl(
+        &self,
+        input: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        let op = SOFTPLUS_B;
+        softplus_backward_dims(input, grad_output)?;
+        let xv = self.placed(op, input)?;
+        let gv = self.placed(op, grad_output)?;
+        let mut out = self.pointwise(op, &GEN_SOFTPLUS_BWD, &[&xv, &gv], 1, &[])?;
         out.pop().ok_or_else(|| shape(op, "no output"))
     }
 

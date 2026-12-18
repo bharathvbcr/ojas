@@ -6,7 +6,7 @@
 
 use crate::error::DataError;
 use crate::image::{ImageError, ImageSet, Normalization, MAX_CHANNELS};
-use ojas_core::{Budget, OjasError, Scratch, Tensor};
+use ojas_core::{Budget, OjasError, Reservation, Scratch, Tensor};
 use std::borrow::Borrow;
 use std::fmt;
 use std::marker::PhantomData;
@@ -563,5 +563,430 @@ impl<S: Borrow<ImageSet>> Dataset for ImageDataset<S> {
         let image = Tensor::from_scratch(scratch, &[c, h, w])?;
         let label = Tensor::from_u32(&[u32::from(set.label(index))], &[], &self.budget)?;
         Ok((image, label))
+    }
+}
+
+/// A single preference-learning `(prompt, chosen, rejected)` token pair with
+/// optional cached reference-policy log-probabilities.
+///
+/// The prompt prefix is shared between the preferred (`chosen`) and
+/// dispreferred (`rejected`) completions. When `ref_chosen_logp` and
+/// `ref_rejected_logp` are both `Some`, DPO training can skip the reference
+/// forward pass for this pair.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreferencePair {
+    /// Prompt token IDs (may be empty if completions include their own prefix).
+    pub prompt: Vec<u32>,
+    /// Preferred completion token IDs.
+    pub chosen: Vec<u32>,
+    /// Dispreferred completion token IDs.
+    pub rejected: Vec<u32>,
+    /// Optional cached reference log-probability sum over `chosen` completion tokens.
+    pub ref_chosen_logp: Option<f32>,
+    /// Optional cached reference log-probability sum over `rejected` completion tokens.
+    pub ref_rejected_logp: Option<f32>,
+}
+
+impl PreferencePair {
+    /// Construct a preference pair without cached reference log-probabilities.
+    pub fn new(prompt: Vec<u32>, chosen: Vec<u32>, rejected: Vec<u32>) -> Self {
+        Self {
+            prompt,
+            chosen,
+            rejected,
+            ref_chosen_logp: None,
+            ref_rejected_logp: None,
+        }
+    }
+
+    /// Attach cached reference log-probabilities to this pair.
+    pub fn with_ref_logps(mut self, ref_chosen_logp: f32, ref_rejected_logp: f32) -> Self {
+        self.ref_chosen_logp = Some(ref_chosen_logp);
+        self.ref_rejected_logp = Some(ref_rejected_logp);
+        self
+    }
+
+    /// Return `Some((ref_chosen_logp, ref_rejected_logp))` when both cached
+    /// reference log-probabilities are present.
+    pub fn ref_logps(&self) -> Option<(f32, f32)> {
+        match (self.ref_chosen_logp, self.ref_rejected_logp) {
+            (Some(c), Some(r)) => Some((c, r)),
+            _ => None,
+        }
+    }
+
+    /// Build next-token `(inputs, targets)` for `prompt ++ chosen`, masking
+    /// prompt target positions with `ignore_index`.
+    pub fn chosen_inputs_and_targets(&self, ignore_index: u32) -> (Vec<u32>, Vec<u32>) {
+        build_completion_inputs_targets(&self.prompt, &self.chosen, ignore_index)
+    }
+
+    /// Build next-token `(inputs, targets)` for `prompt ++ rejected`, masking
+    /// prompt target positions with `ignore_index`.
+    pub fn rejected_inputs_and_targets(&self, ignore_index: u32) -> (Vec<u32>, Vec<u32>) {
+        build_completion_inputs_targets(&self.prompt, &self.rejected, ignore_index)
+    }
+}
+
+fn build_completion_inputs_targets(
+    prompt: &[u32],
+    completion: &[u32],
+    ignore_index: u32,
+) -> (Vec<u32>, Vec<u32>) {
+    let total = prompt.len() + completion.len();
+    debug_assert!(total >= 2);
+    let seq_len = total - 1;
+    let mut full = Vec::with_capacity(total);
+    full.extend_from_slice(prompt);
+    full.extend_from_slice(completion);
+
+    let inputs = full[..seq_len].to_vec();
+    let mut targets = full[1..].to_vec();
+    let mask_count = prompt.len().saturating_sub(1);
+    for t in &mut targets[..mask_count] {
+        *t = ignore_index;
+    }
+    (inputs, targets)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PairSpan {
+    prompt_start: usize,
+    chosen_start: usize,
+    rejected_start: usize,
+    end: usize,
+    ref_chosen_logp: Option<f32>,
+    ref_rejected_logp: Option<f32>,
+}
+
+/// [`Budget`]-charged in-memory dataset of [`PreferencePair`] token pairs for
+/// preference alignment (e.g. DPO).
+///
+/// All token IDs are stored in a contiguous [`Scratch<u32>`] allocation and
+/// per-pair metadata is reserved against the caller's [`Budget`]. Invalid token
+/// IDs, empty completions, half-present or non-finite cached reference
+/// log-probabilities, and budget overruns are refused with typed
+/// [`DatasetError`]s.
+pub struct PreferencePairDataset {
+    tokens: Scratch<u32>,
+    spans: Vec<PairSpan>,
+    _span_reservation: Reservation,
+    vocab_size: u32,
+}
+
+impl fmt::Debug for PreferencePairDataset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreferencePairDataset")
+            .field("len", &self.spans.len())
+            .field("total_tokens", &self.tokens.len())
+            .field("vocab_size", &self.vocab_size)
+            .finish()
+    }
+}
+
+impl PreferencePairDataset {
+    /// Validate and store `pairs` under `budget`, checking that every token ID
+    /// is `< vocab_size` and every completion has at least one scored target
+    /// token.
+    pub fn new(
+        pairs: &[PreferencePair],
+        vocab_size: u32,
+        budget: &Budget,
+    ) -> Result<Self, DatasetError> {
+        if pairs.is_empty() {
+            return Err(DatasetError::Empty {
+                detail: "PreferencePairDataset requires at least one pair".to_string(),
+            });
+        }
+        if vocab_size == 0 {
+            return Err(DatasetError::InvalidConfig {
+                detail: "PreferencePairDataset requires vocab_size > 0".to_string(),
+            });
+        }
+
+        let mut total_tokens = 0usize;
+        for (i, pair) in pairs.iter().enumerate() {
+            if pair.chosen.is_empty() {
+                return Err(DatasetError::Empty {
+                    detail: format!("pair {i} has empty chosen completion"),
+                });
+            }
+            if pair.rejected.is_empty() {
+                return Err(DatasetError::Empty {
+                    detail: format!("pair {i} has empty rejected completion"),
+                });
+            }
+            if pair.prompt.len().saturating_add(pair.chosen.len()) < 2 {
+                return Err(DatasetError::InvalidConfig {
+                    detail: format!(
+                        "pair {i} prompt + chosen has fewer than 2 tokens (need at least 1 next-token target)"
+                    ),
+                });
+            }
+            if pair.prompt.len().saturating_add(pair.rejected.len()) < 2 {
+                return Err(DatasetError::InvalidConfig {
+                    detail: format!(
+                        "pair {i} prompt + rejected has fewer than 2 tokens (need at least 1 next-token target)"
+                    ),
+                });
+            }
+            for (field, slice) in [
+                ("prompt", pair.prompt.as_slice()),
+                ("chosen", pair.chosen.as_slice()),
+                ("rejected", pair.rejected.as_slice()),
+            ] {
+                for (pos, &tok) in slice.iter().enumerate() {
+                    if tok >= vocab_size {
+                        return Err(DatasetError::InvalidConfig {
+                            detail: format!(
+                                "pair {i} {field}[{pos}] token {tok} >= vocab_size {vocab_size}"
+                            ),
+                        });
+                    }
+                }
+            }
+            match (pair.ref_chosen_logp, pair.ref_rejected_logp) {
+                (Some(rc), Some(rr)) => {
+                    if !rc.is_finite() || !rr.is_finite() {
+                        return Err(DatasetError::InvalidConfig {
+                            detail: format!(
+                                "pair {i} cached reference log-probabilities must be finite (got chosen={rc}, rejected={rr})"
+                            ),
+                        });
+                    }
+                }
+                (None, None) => {}
+                _ => {
+                    return Err(DatasetError::InvalidConfig {
+                        detail: format!(
+                            "pair {i} must provide both ref_chosen_logp and ref_rejected_logp or neither"
+                        ),
+                    });
+                }
+            }
+            let pair_tokens = pair
+                .prompt
+                .len()
+                .checked_add(pair.chosen.len())
+                .and_then(|n| n.checked_add(pair.rejected.len()))
+                .ok_or_else(|| DatasetError::ShapeMismatch {
+                    detail: "preference pair token count overflows usize".to_string(),
+                })?;
+            total_tokens = total_tokens.checked_add(pair_tokens).ok_or_else(|| {
+                DatasetError::ShapeMismatch {
+                    detail: "PreferencePairDataset total token count overflows usize".to_string(),
+                }
+            })?;
+        }
+
+        let span_bytes = pairs
+            .len()
+            .checked_mul(std::mem::size_of::<PairSpan>())
+            .ok_or_else(|| DatasetError::ShapeMismatch {
+                detail: "PreferencePairDataset metadata byte size overflows usize".to_string(),
+            })?;
+        let span_reservation = budget.try_reserve(u64::try_from(span_bytes).unwrap_or(u64::MAX))?;
+        let mut tokens = Scratch::<u32>::try_alloc(total_tokens, budget)?;
+        let dst = tokens.as_mut_slice();
+        let mut spans = Vec::with_capacity(pairs.len());
+        let mut cursor = 0usize;
+        for pair in pairs {
+            let prompt_start = cursor;
+            dst[cursor..cursor + pair.prompt.len()].copy_from_slice(&pair.prompt);
+            cursor += pair.prompt.len();
+            let chosen_start = cursor;
+            dst[cursor..cursor + pair.chosen.len()].copy_from_slice(&pair.chosen);
+            cursor += pair.chosen.len();
+            let rejected_start = cursor;
+            dst[cursor..cursor + pair.rejected.len()].copy_from_slice(&pair.rejected);
+            cursor += pair.rejected.len();
+            spans.push(PairSpan {
+                prompt_start,
+                chosen_start,
+                rejected_start,
+                end: cursor,
+                ref_chosen_logp: pair.ref_chosen_logp,
+                ref_rejected_logp: pair.ref_rejected_logp,
+            });
+        }
+
+        Ok(Self {
+            tokens,
+            spans,
+            _span_reservation: span_reservation,
+            vocab_size,
+        })
+    }
+
+    /// Vocabulary size validated for every token in this dataset.
+    pub fn vocab_size(&self) -> u32 {
+        self.vocab_size
+    }
+
+    /// Total number of stored tokens across all pairs (prompt + chosen + rejected).
+    pub fn total_tokens(&self) -> usize {
+        self.tokens.len()
+    }
+
+    /// Update the cached reference log-probabilities for the pair at `index`.
+    pub fn set_ref_logps(
+        &mut self,
+        index: usize,
+        ref_chosen_logp: f32,
+        ref_rejected_logp: f32,
+    ) -> Result<(), DatasetError> {
+        let len = self.spans.len();
+        let span = self
+            .spans
+            .get_mut(index)
+            .ok_or(DatasetError::IndexOutOfBounds { index, len })?;
+        if !ref_chosen_logp.is_finite() || !ref_rejected_logp.is_finite() {
+            return Err(DatasetError::InvalidConfig {
+                detail: format!(
+                    "pair {index} cached reference log-probabilities must be finite (got chosen={ref_chosen_logp}, rejected={ref_rejected_logp})"
+                ),
+            });
+        }
+        span.ref_chosen_logp = Some(ref_chosen_logp);
+        span.ref_rejected_logp = Some(ref_rejected_logp);
+        Ok(())
+    }
+}
+
+impl Dataset for PreferencePairDataset {
+    type Item = PreferencePair;
+
+    fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    fn get(&self, index: usize) -> Result<Self::Item, DatasetError> {
+        let len = self.spans.len();
+        let span = self
+            .spans
+            .get(index)
+            .ok_or(DatasetError::IndexOutOfBounds { index, len })?;
+        let data = self.tokens.as_slice();
+        Ok(PreferencePair {
+            prompt: data[span.prompt_start..span.chosen_start].to_vec(),
+            chosen: data[span.chosen_start..span.rejected_start].to_vec(),
+            rejected: data[span.rejected_start..span.end].to_vec(),
+            ref_chosen_logp: span.ref_chosen_logp,
+            ref_rejected_logp: span.ref_rejected_logp,
+        })
+    }
+}
+
+#[cfg(test)]
+mod preference_pair_tests {
+    use super::*;
+
+    #[test]
+    fn preference_pair_dataset_round_trip_budget_and_masking() {
+        let budget = Budget::new(64 * 1024);
+        let before = budget.live_bytes().unwrap();
+
+        let p0 = PreferencePair::new(vec![1, 2], vec![3, 4, 5], vec![6, 7]);
+        let p1 =
+            PreferencePair::new(vec![], vec![8, 9], vec![10, 11, 12]).with_ref_logps(-1.25, -2.5);
+        let mut ds = PreferencePairDataset::new(&[p0.clone(), p1.clone()], 32, &budget).unwrap();
+        assert_eq!(ds.len(), 2);
+        assert!(!ds.is_empty());
+        assert_eq!(ds.vocab_size(), 32);
+        assert_eq!(ds.total_tokens(), 2 + 3 + 2 + 2 + 3);
+        assert!(budget.live_bytes().unwrap() > before);
+
+        assert_eq!(ds.get(0).unwrap(), p0);
+        assert_eq!(ds.get(1).unwrap(), p1);
+        assert_eq!(ds.get(0).unwrap().ref_logps(), None);
+        assert_eq!(ds.get(1).unwrap().ref_logps(), Some((-1.25, -2.5)));
+
+        // Masking alignment: prompt=[1, 2], chosen=[3, 4, 5] -> inputs=[1, 2, 3, 4], targets=[IGNORE, 3, 4, 5].
+        let (ci, ct) = ds.get(0).unwrap().chosen_inputs_and_targets(999);
+        assert_eq!(ci, vec![1, 2, 3, 4]);
+        assert_eq!(ct, vec![999, 3, 4, 5]);
+        let (ri, rt) = ds.get(0).unwrap().rejected_inputs_and_targets(999);
+        assert_eq!(ri, vec![1, 2, 6]);
+        assert_eq!(rt, vec![999, 6, 7]);
+
+        // Empty prompt: chosen=[8, 9] -> inputs=[8], targets=[9] (no ignored positions).
+        let (ci1, ct1) = ds.get(1).unwrap().chosen_inputs_and_targets(999);
+        assert_eq!(ci1, vec![8]);
+        assert_eq!(ct1, vec![9]);
+
+        // Caching ref log-probs after construction.
+        ds.set_ref_logps(0, -0.5, -1.5).unwrap();
+        assert_eq!(ds.get(0).unwrap().ref_logps(), Some((-0.5, -1.5)));
+        assert!(matches!(
+            ds.set_ref_logps(0, f32::NAN, -1.0),
+            Err(DatasetError::InvalidConfig { .. })
+        ));
+        assert!(matches!(
+            ds.get(2),
+            Err(DatasetError::IndexOutOfBounds { index: 2, len: 2 })
+        ));
+
+        drop(ds);
+        assert_eq!(budget.live_bytes().unwrap(), before);
+    }
+
+    #[test]
+    fn preference_pair_dataset_refuses_invalid_inputs_and_budget_overrun() {
+        let budget = Budget::new(64 * 1024);
+
+        // Empty dataset.
+        assert!(matches!(
+            PreferencePairDataset::new(&[], 16, &budget),
+            Err(DatasetError::Empty { .. })
+        ));
+        // Zero vocab.
+        let valid = PreferencePair::new(vec![1], vec![2], vec![3]);
+        assert!(matches!(
+            PreferencePairDataset::new(std::slice::from_ref(&valid), 0, &budget),
+            Err(DatasetError::InvalidConfig { .. })
+        ));
+        // Empty completion.
+        let empty_chosen = PreferencePair::new(vec![1], vec![], vec![2]);
+        assert!(matches!(
+            PreferencePairDataset::new(&[empty_chosen], 16, &budget),
+            Err(DatasetError::Empty { .. })
+        ));
+        // Empty prompt + 1-token completion (no next-token target).
+        let too_short = PreferencePair::new(vec![], vec![2], vec![3, 4]);
+        assert!(matches!(
+            PreferencePairDataset::new(&[too_short], 16, &budget),
+            Err(DatasetError::InvalidConfig { .. })
+        ));
+        // Token out of vocab range.
+        let oob = PreferencePair::new(vec![1], vec![16], vec![3]);
+        assert!(matches!(
+            PreferencePairDataset::new(&[oob], 16, &budget),
+            Err(DatasetError::InvalidConfig { .. })
+        ));
+        // Half-present ref log-probs.
+        let half_ref = PreferencePair {
+            prompt: vec![1],
+            chosen: vec![2],
+            rejected: vec![3],
+            ref_chosen_logp: Some(-1.0),
+            ref_rejected_logp: None,
+        };
+        assert!(matches!(
+            PreferencePairDataset::new(&[half_ref], 16, &budget),
+            Err(DatasetError::InvalidConfig { .. })
+        ));
+        // Non-finite ref log-probs.
+        let inf_ref =
+            PreferencePair::new(vec![1], vec![2], vec![3]).with_ref_logps(f32::INFINITY, -1.0);
+        assert!(matches!(
+            PreferencePairDataset::new(&[inf_ref], 16, &budget),
+            Err(DatasetError::InvalidConfig { .. })
+        ));
+        // Tight budget triggers OverBudget.
+        let tiny_budget = Budget::new(16);
+        assert!(matches!(
+            PreferencePairDataset::new(&[valid], 16, &tiny_budget),
+            Err(DatasetError::OverBudget { .. })
+        ));
     }
 }

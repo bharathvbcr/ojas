@@ -1585,6 +1585,14 @@ pub(crate) enum Cmd {
         valid: u32,
         grad: bool,
     },
+    SeqLogProbs {
+        logits: Arg,
+        targets: Arg,
+        grad_output: Option<Arg>,
+        rows: u32,
+        vocab: u32,
+        ignore: Option<u32>,
+    },
     /// Checks every gradient, waits, reports a pending fault (this
     /// command's included), and otherwise returns the global L2 norm.
     ClipNorm {

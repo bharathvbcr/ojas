@@ -563,6 +563,130 @@ pub fn shared_specs() -> Vec<KernelSpec> {
             },
             targets: TargetMask::ALL,
         },
+        // 21. log_sigmoid_forward: y0 = log(sigmoid(x)) via stable Sterbenz log1p(exp(-|x|))
+        KernelSpec {
+            op_name: "log_sigmoid_forward",
+            kernel_name: "log_sigmoid_fwd",
+            doc: "Numerically stable elementwise log(sigmoid(x)).",
+            buffers: vec![read_f32("x0"), write_f32("y0")],
+            params: vec![],
+            kind: KernelKind::Elementwise {
+                stmts: vec![
+                    let_f32("x", load("x0")),
+                    check_finite(var("x")),
+                    let_f32("u", unary(Exp, unary(Neg, unary(Abs, var("x"))))),
+                    let_f32("s", binary(Add, f32_lit(1.0), var("u"))),
+                    let_f32("d", binary(Sub, var("s"), f32_lit(1.0))),
+                    let_f32(
+                        "lp",
+                        select(
+                            binary(Eq, var("d"), f32_lit(0.0)),
+                            var("u"),
+                            binary(Mul, var("u"), binary(Div, unary(Log, var("s")), var("d"))),
+                        ),
+                    ),
+                    store(
+                        "y0",
+                        select(
+                            binary(Ge, var("x"), f32_lit(0.0)),
+                            unary(Neg, var("lp")),
+                            binary(Sub, var("x"), var("lp")),
+                        ),
+                    ),
+                ],
+            },
+            targets: TargetMask::ALL,
+        },
+        // 22. log_sigmoid_backward: y0 = g * sigmoid(-x)
+        KernelSpec {
+            op_name: "log_sigmoid_backward",
+            kernel_name: "log_sigmoid_bwd",
+            doc: "Log-sigmoid backward: dx = g * sigmoid(-x).",
+            buffers: vec![read_f32("x0"), read_f32("x1"), write_f32("y0")],
+            params: vec![],
+            kind: KernelKind::Elementwise {
+                stmts: vec![
+                    let_f32("x", load("x0")),
+                    let_f32("g", load("x1")),
+                    check_finite(var("x")),
+                    check_finite(var("g")),
+                    let_f32("u", unary(Exp, unary(Neg, unary(Abs, var("x"))))),
+                    let_f32("denom", binary(Add, f32_lit(1.0), var("u"))),
+                    let_f32(
+                        "s_neg",
+                        select(
+                            binary(Ge, var("x"), f32_lit(0.0)),
+                            binary(Div, var("u"), var("denom")),
+                            binary(Div, f32_lit(1.0), var("denom")),
+                        ),
+                    ),
+                    store("y0", binary(Mul, var("g"), var("s_neg"))),
+                ],
+            },
+            targets: TargetMask::ALL,
+        },
+        // 23. softplus_forward: y0 = log(1 + exp(x)) via stable Sterbenz log1p(exp(-|x|))
+        KernelSpec {
+            op_name: "softplus_forward",
+            kernel_name: "softplus_fwd",
+            doc: "Numerically stable elementwise softplus(x) = log(1 + exp(x)).",
+            buffers: vec![read_f32("x0"), write_f32("y0")],
+            params: vec![],
+            kind: KernelKind::Elementwise {
+                stmts: vec![
+                    let_f32("x", load("x0")),
+                    check_finite(var("x")),
+                    let_f32("u", unary(Exp, unary(Neg, unary(Abs, var("x"))))),
+                    let_f32("s", binary(Add, f32_lit(1.0), var("u"))),
+                    let_f32("d", binary(Sub, var("s"), f32_lit(1.0))),
+                    let_f32(
+                        "lp",
+                        select(
+                            binary(Eq, var("d"), f32_lit(0.0)),
+                            var("u"),
+                            binary(Mul, var("u"), binary(Div, unary(Log, var("s")), var("d"))),
+                        ),
+                    ),
+                    store(
+                        "y0",
+                        select(
+                            binary(Ge, var("x"), f32_lit(0.0)),
+                            binary(Add, var("x"), var("lp")),
+                            var("lp"),
+                        ),
+                    ),
+                ],
+            },
+            targets: TargetMask::ALL,
+        },
+        // 24. softplus_backward: y0 = g * sigmoid(x)
+        KernelSpec {
+            op_name: "softplus_backward",
+            kernel_name: "softplus_bwd",
+            doc: "Softplus backward: dx = g * sigmoid(x).",
+            buffers: vec![read_f32("x0"), read_f32("x1"), write_f32("y0")],
+            params: vec![],
+            kind: KernelKind::Elementwise {
+                stmts: vec![
+                    let_f32("x", load("x0")),
+                    let_f32("g", load("x1")),
+                    check_finite(var("x")),
+                    check_finite(var("g")),
+                    let_f32("u", unary(Exp, unary(Neg, unary(Abs, var("x"))))),
+                    let_f32("denom", binary(Add, f32_lit(1.0), var("u"))),
+                    let_f32(
+                        "sig",
+                        select(
+                            binary(Ge, var("x"), f32_lit(0.0)),
+                            binary(Div, f32_lit(1.0), var("denom")),
+                            binary(Div, var("u"), var("denom")),
+                        ),
+                    ),
+                    store("y0", binary(Mul, var("g"), var("sig"))),
+                ],
+            },
+            targets: TargetMask::ALL,
+        },
     ]
 }
 

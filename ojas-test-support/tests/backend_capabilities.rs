@@ -301,6 +301,16 @@ fn invoke_op<B: Backend + ?Sized>(
         "reduce_min_backward" => b.reduce_min_backward(dev_t, dev_t, 0).map(|_| ()),
         "log_softmax_forward" => b.log_softmax_forward(dev_t).map(|_| ()),
         "log_softmax_backward" => b.log_softmax_backward(dev_t, dev_t).map(|_| ()),
+        "log_sigmoid_forward" => b.log_sigmoid_forward(dev_t).map(|_| ()),
+        "log_sigmoid_backward" => b.log_sigmoid_backward(dev_t, dev_t).map(|_| ()),
+        "softplus_forward" => b.softplus_forward(dev_t).map(|_| ()),
+        "softplus_backward" => b.softplus_backward(dev_t, dev_t).map(|_| ()),
+        "sequence_log_probs_forward" => {
+            b.sequence_log_probs_forward(dev_t, dev_t, None).map(|_| ())
+        }
+        "sequence_log_probs_backward" => b
+            .sequence_log_probs_backward(dev_t, dev_t, dev_t, None)
+            .map(|_| ()),
         "matmul_forward" => b.matmul_forward(dev_t, dev_t).map(|_| ()),
         "matmul_backward" => b.matmul_backward(dev_t, dev_t, dev_t).map(|_| ()),
         "bce_loss_forward" => b.bce_loss_forward(dev_t, dev_t).map(|_| ()),

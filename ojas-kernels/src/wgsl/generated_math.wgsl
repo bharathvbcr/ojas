@@ -439,6 +439,72 @@ fn gen_huber_loss_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgro
     y0[i] = _y0_v;
 }
 
+// log_sigmoid_forward: Numerically stable elementwise log(sigmoid(x)).
+@compute @workgroup_size(256, 1, 1)
+fn gen_log_sigmoid_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = gen_lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let x = x0[i];
+    report(x);
+    let u = exp((-(abs(x))));
+    let s = (1.0 + u);
+    let d = (s - 1.0);
+    let lp = select((u * (log(s) / d)), u, (d == 0.0));
+    let _y0_v = select((x - lp), (-(lp)), (x >= 0.0));
+    report(_y0_v);
+    y0[i] = _y0_v;
+}
+
+// log_sigmoid_backward: Log-sigmoid backward: dx = g * sigmoid(-x).
+@compute @workgroup_size(256, 1, 1)
+fn gen_log_sigmoid_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = gen_lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let x = x0[i];
+    let g = x1[i];
+    report(x);
+    report(g);
+    let u = exp((-(abs(x))));
+    let denom = (1.0 + u);
+    let s_neg = select((1.0 / denom), (u / denom), (x >= 0.0));
+    let _y0_v = (g * s_neg);
+    report(_y0_v);
+    y0[i] = _y0_v;
+}
+
+// softplus_forward: Numerically stable elementwise softplus(x) = log(1 + exp(x)).
+@compute @workgroup_size(256, 1, 1)
+fn gen_softplus_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = gen_lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let x = x0[i];
+    report(x);
+    let u = exp((-(abs(x))));
+    let s = (1.0 + u);
+    let d = (s - 1.0);
+    let lp = select((u * (log(s) / d)), u, (d == 0.0));
+    let _y0_v = select(lp, (x + lp), (x >= 0.0));
+    report(_y0_v);
+    y0[i] = _y0_v;
+}
+
+// softplus_backward: Softplus backward: dx = g * sigmoid(x).
+@compute @workgroup_size(256, 1, 1)
+fn gen_softplus_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = gen_lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let x = x0[i];
+    let g = x1[i];
+    report(x);
+    report(g);
+    let u = exp((-(abs(x))));
+    let denom = (1.0 + u);
+    let sig = select((u / denom), (1.0 / denom), (x >= 0.0));
+    let _y0_v = (g * sig);
+    report(_y0_v);
+    y0[i] = _y0_v;
+}
+
 // Stage 2 of deterministic BlockReduceMean: sum chunk partials and divide by n.
 // Words: 0 = partial count, 1 = n as f32 bits.
 @compute @workgroup_size(256, 1, 1)

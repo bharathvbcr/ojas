@@ -106,6 +106,12 @@ const REDUCE_MIN: &str = "reduce_min";
 const REDUCE_MIN_BACKWARD: &str = "reduce_min_backward";
 const LOG_SOFTMAX_FORWARD: &str = "log_softmax_forward";
 const LOG_SOFTMAX_BACKWARD: &str = "log_softmax_backward";
+const LOG_SIGMOID_FORWARD: &str = "log_sigmoid_forward";
+const LOG_SIGMOID_BACKWARD: &str = "log_sigmoid_backward";
+const SOFTPLUS_FORWARD: &str = "softplus_forward";
+const SOFTPLUS_BACKWARD: &str = "softplus_backward";
+const SEQUENCE_LOG_PROBS_FORWARD: &str = "sequence_log_probs_forward";
+const SEQUENCE_LOG_PROBS_BACKWARD: &str = "sequence_log_probs_backward";
 const MATMUL_FORWARD: &str = "matmul_forward";
 const MATMUL_BACKWARD: &str = "matmul_backward";
 const BCE_LOSS_FORWARD: &str = "bce_loss_forward";
@@ -3276,6 +3282,51 @@ pub fn log_softmax_backward_dims(
         rows: f32_product(OP, lead)?,
         dim,
     })
+}
+
+/// [`crate::BackendFloat::log_sigmoid_forward`]: one `F32` tensor of any rank.
+/// Returns its element count.
+pub fn log_sigmoid_forward_dims(input: &Tensor) -> Result<usize, OjasError> {
+    same_shape(LOG_SIGMOID_FORWARD, &[input])
+}
+
+/// [`crate::BackendFloat::log_sigmoid_backward`]: `grad_output` shaped like `input`, both `F32`.
+pub fn log_sigmoid_backward_dims(input: &Tensor, grad_output: &Tensor) -> Result<usize, OjasError> {
+    same_shape(LOG_SIGMOID_BACKWARD, &[input, grad_output])
+}
+
+/// [`crate::BackendFloat::softplus_forward`]: one `F32` tensor of any rank.
+/// Returns its element count.
+pub fn softplus_forward_dims(input: &Tensor) -> Result<usize, OjasError> {
+    same_shape(SOFTPLUS_FORWARD, &[input])
+}
+
+/// [`crate::BackendFloat::softplus_backward`]: `grad_output` shaped like `input`, both `F32`.
+pub fn softplus_backward_dims(input: &Tensor, grad_output: &Tensor) -> Result<usize, OjasError> {
+    same_shape(SOFTPLUS_BACKWARD, &[input, grad_output])
+}
+
+/// [`crate::BackendFloat::sequence_log_probs_forward`]: `logits` `F32` `[..., vocab]`
+/// (rank 1 or more) and `targets` `U32` shaped like the logits' leading axes.
+pub fn sequence_log_probs_forward_dims(
+    logits: &Tensor,
+    targets: &Tensor,
+) -> Result<CeDims, OjasError> {
+    ce_dims(SEQUENCE_LOG_PROBS_FORWARD, logits, targets)
+}
+
+/// [`crate::BackendFloat::sequence_log_probs_backward`]: `logits` `F32` `[..., vocab]`,
+/// `targets` `U32` shaped like the leading axes, and `grad_output` `F32` shaped like `targets`.
+pub fn sequence_log_probs_backward_dims(
+    logits: &Tensor,
+    targets: &Tensor,
+    grad_output: &Tensor,
+) -> Result<CeDims, OjasError> {
+    const OP: &str = SEQUENCE_LOG_PROBS_BACKWARD;
+    let dims = ce_dims(OP, logits, targets)?;
+    f32_operand(OP, grad_output)?;
+    same(OP, targets.shape(), grad_output.shape())?;
+    Ok(dims)
 }
 
 /// Largest rank [`crate::BackendFloat::permute`] accepts.

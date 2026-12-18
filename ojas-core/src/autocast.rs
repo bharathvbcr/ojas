@@ -883,6 +883,12 @@ pub const SAM_AUTOCAST_POLICY: &[(&str, AutocastClass)] = &[
     ),
     ("log_softmax_forward", AutocastClass::Reduction),
     ("log_softmax_backward", AutocastClass::Reduction),
+    ("log_sigmoid_forward", AutocastClass::Reduction),
+    ("log_sigmoid_backward", AutocastClass::Reduction),
+    ("softplus_forward", AutocastClass::Reduction),
+    ("softplus_backward", AutocastClass::Reduction),
+    ("sequence_log_probs_forward", AutocastClass::Reduction),
+    ("sequence_log_probs_backward", AutocastClass::Reduction),
     (
         "matmul_forward",
         AutocastClass::Matmul {
@@ -2603,6 +2609,61 @@ impl<B: Backend> BackendFloat for Autocast<B> {
     ) -> Result<Tensor, OjasError> {
         self.pass()?;
         let out = self.inner.log_softmax_backward(output, grad_output)?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn log_sigmoid_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let out = self.inner.log_sigmoid_forward(input)?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn log_sigmoid_backward(
+        &self,
+        input: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let out = self.inner.log_sigmoid_backward(input, grad_output)?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn softplus_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let out = self.inner.softplus_forward(input)?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn softplus_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let out = self.inner.softplus_backward(input, grad_output)?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn sequence_log_probs_forward(
+        &self,
+        logits: &Tensor,
+        targets: &Tensor,
+        ignore_index: Option<u32>,
+    ) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let out = self
+            .inner
+            .sequence_log_probs_forward(logits, targets, ignore_index)?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn sequence_log_probs_backward(
+        &self,
+        logits: &Tensor,
+        targets: &Tensor,
+        grad_output: &Tensor,
+        ignore_index: Option<u32>,
+    ) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let out =
+            self.inner
+                .sequence_log_probs_backward(logits, targets, grad_output, ignore_index)?;
         Ok(self.keep_f32(out))
     }
 }

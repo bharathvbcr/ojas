@@ -1597,6 +1597,116 @@ kernel void ojas_ce_fused(
     if (bad_out) atomic_store_explicit(&st[ST_OUT], 1u, memory_order_relaxed);
 }
 
+/// Per-position token log-probability gather (forward and backward).
+/// Forward writes `out_rows[r] = log_softmax(logits[r])[targets[r]]` (0.0 for ignored rows).
+/// Backward writes `grad_logits[r, c] = grad_output[r] * (1[c == t] - softmax(logits[r])[c])`.
+kernel void ojas_seq_log_probs_fused(
+    device const float *logits [[buffer(0)]],
+    device const uint *targets [[buffer(1)]],
+    device atomic_uint *st [[buffer(2)]],
+    device float *out_rows [[buffer(3)]],
+    device const float *grad_out [[buffer(4)]],
+    device float *grad_logits [[buffer(5)]],
+    constant uint &rows [[buffer(6)]],
+    constant uint &vocab [[buffer(7)]],
+    constant uint &has_ignore [[buffer(8)]],
+    constant uint &ignore [[buffer(9)]],
+    constant uint &write_grad [[buffer(10)]],
+    uint r [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]])
+{
+    threadgroup float2 sh[CE_TG];
+    if (r >= rows) return;
+    const uint t = targets[r];
+    const bool skip = (has_ignore != 0u && t == ignore) || t >= vocab;
+    const ulong base = (ulong)r * vocab;
+    bool bad = false;
+    float m = -INFINITY;
+    float s = 0.0f;
+    for (uint c = lane; c < vocab; c += CE_TG) {
+        const float x = logits[base + c];
+        if (!isfinite(x)) {
+            bad = true;
+            continue;
+        }
+        if (x > m) {
+            s = s * precise::exp(m - x) + 1.0f;
+            m = x;
+        } else {
+            s += precise::exp(x - m);
+        }
+    }
+    float gy = 0.0f;
+    if (write_grad != 0u) {
+        gy = grad_out[r];
+        if (lane == 0u && !isfinite(gy)) bad = true;
+    }
+    if (bad) atomic_store_explicit(&st[ST_IN], 1u, memory_order_relaxed);
+    if (skip) {
+        if (write_grad == 0u) {
+            if (lane == 0u) out_rows[r] = 0.0f;
+        } else {
+            for (uint c = lane; c < vocab; c += CE_TG) grad_logits[base + c] = 0.0f;
+        }
+        return;
+    }
+    sh[lane] = float2(m, s);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint off = CE_TG / 2u; off > 0u; off >>= 1u) {
+        if (lane < off) sh[lane] = ce_merge(sh[lane], sh[lane + off]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float mx = sh[0].x;
+    const float sum = sh[0].y;
+    float other = 0.0f;
+    if (logits[base + t] == mx && sum == 1.0f) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float acc = 0.0f;
+        for (uint c = lane; c < vocab; c += CE_TG) {
+            const float x = logits[base + c];
+            if (c != t && isfinite(x)) acc += precise::exp(x - mx);
+        }
+        sh[lane].y = acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint off = CE_TG / 2u; off > 0u; off >>= 1u) {
+            if (lane < off) sh[lane].y += sh[lane + off].y;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        other = sh[0].y;
+    }
+    if (write_grad == 0u) {
+        if (lane == 0u) {
+            const float lp = other > 0.0f
+                ? -ce_log1p(other)
+                : (logits[base + t] - (mx + precise::log(sum)));
+            if (!isfinite(lp)) atomic_store_explicit(&st[ST_OUT], 1u, memory_order_relaxed);
+            out_rows[r] = lp;
+        }
+        return;
+    }
+    if (other > 0.0f) {
+        const float one_plus = 1.0f + other;
+        bool bad_out = false;
+        for (uint c = lane; c < vocab; c += CE_TG) {
+            const float g = c == t
+                ? gy * precise::divide(other, one_plus)
+                : -gy * precise::divide(precise::exp(logits[base + c] - mx), one_plus);
+            bad_out = bad_out || !isfinite(g);
+            grad_logits[base + c] = g;
+        }
+        if (bad_out) atomic_store_explicit(&st[ST_OUT], 1u, memory_order_relaxed);
+        return;
+    }
+    bool bad_out = false;
+    for (uint c = lane; c < vocab; c += CE_TG) {
+        const float p = precise::divide(precise::exp(logits[base + c] - mx), sum);
+        const float g = c == t ? gy * (1.0f - p) : -gy * p;
+        bad_out = bad_out || !isfinite(g);
+        grad_logits[base + c] = g;
+    }
+    if (bad_out) atomic_store_explicit(&st[ST_OUT], 1u, memory_order_relaxed);
+}
+
 // ------------------------------------------- linear cross-entropy (T3) ---
 //
 // The logits of `input @ weight^T` exist one [rr, cc] tile at a time (tessl
