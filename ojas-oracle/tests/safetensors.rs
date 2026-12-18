@@ -2,7 +2,7 @@
 
 mod support;
 
-use ojas_oracle::safetensors::{SafeTensors, StDtype, MAX_HEADER_BYTES};
+use ojas_oracle::safetensors::{FixtureSafeTensors, StDtype, MAX_HEADER_BYTES};
 use support::{build, build_with_header, f32_raw, json_str, Raw};
 
 #[test]
@@ -20,7 +20,7 @@ fn round_trips_values_metadata_and_escapes() {
         ],
         &[("k", meta_value)],
     );
-    let st = SafeTensors::parse(&bytes).unwrap();
+    let st = FixtureSafeTensors::parse(&bytes).unwrap();
     assert_eq!(
         st.f32s("w").unwrap(),
         vec![1.0, -2.5, 0.0, f32::MIN_POSITIVE]
@@ -36,7 +36,7 @@ fn round_trips_values_metadata_and_escapes() {
 fn unicode_escapes_and_surrogate_pairs_decode() {
     let header = r#"{"__metadata__":{"k":"é😀\/\n"}}"#;
     let bytes = build_with_header(header, &[]);
-    let st = SafeTensors::parse(&bytes).unwrap();
+    let st = FixtureSafeTensors::parse(&bytes).unwrap();
     assert_eq!(st.metadata("k"), Some("é\u{1F600}/\n"));
     for bad in [
         r#""\ud83d""#,
@@ -47,7 +47,7 @@ fn unicode_escapes_and_surrogate_pairs_decode() {
     ] {
         let header = format!(r#"{{"__metadata__":{{"k":{bad}}}}}"#);
         assert!(
-            SafeTensors::parse(&build_with_header(&header, &[])).is_err(),
+            FixtureSafeTensors::parse(&build_with_header(&header, &[])).is_err(),
             "{bad}"
         );
     }
@@ -61,7 +61,7 @@ fn one(dtype: &str, shape: &str, offsets: &str, data_len: usize) -> Vec<u8> {
 
 #[test]
 fn malformed_layouts_are_refused() {
-    assert!(SafeTensors::parse(&one("F32", "[2]", "[0,8]", 8)).is_ok());
+    assert!(FixtureSafeTensors::parse(&one("F32", "[2]", "[0,8]", 8)).is_ok());
     let cases = [
         ("unsupported dtype", one("BF16", "[2]", "[0,4]", 4)),
         ("size disagrees with shape", one("F32", "[2]", "[0,4]", 4)),
@@ -78,38 +78,41 @@ fn malformed_layouts_are_refused() {
         ),
     ];
     for (what, bytes) in cases {
-        assert!(SafeTensors::parse(&bytes).is_err(), "{what}");
+        assert!(FixtureSafeTensors::parse(&bytes).is_err(), "{what}");
     }
     let overlap = r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]},"b":{"dtype":"F32","shape":[1],"data_offsets":[4,8]}}"#;
-    assert!(SafeTensors::parse(&build_with_header(overlap, &[0; 8])).is_err());
+    assert!(FixtureSafeTensors::parse(&build_with_header(overlap, &[0; 8])).is_err());
     let extra_key = r#"{"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4],"x":1}}"#;
-    assert!(SafeTensors::parse(&build_with_header(extra_key, &[0; 4])).is_err());
+    assert!(FixtureSafeTensors::parse(&build_with_header(extra_key, &[0; 4])).is_err());
     let dup = r#"{"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"a":{"dtype":"F32","shape":[1],"data_offsets":[4,8]}}"#;
-    assert!(SafeTensors::parse(&build_with_header(dup, &[0; 8])).is_err());
+    assert!(FixtureSafeTensors::parse(&build_with_header(dup, &[0; 8])).is_err());
     let meta_number = r#"{"__metadata__":{"k":1}}"#;
-    assert!(SafeTensors::parse(&build_with_header(meta_number, &[])).is_err());
+    assert!(FixtureSafeTensors::parse(&build_with_header(meta_number, &[])).is_err());
     let empty_name = r#"{"":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
-    assert!(SafeTensors::parse(&build_with_header(empty_name, &[0; 4])).is_err());
+    assert!(FixtureSafeTensors::parse(&build_with_header(empty_name, &[0; 4])).is_err());
 }
 
 #[test]
 fn truncated_and_oversized_headers_are_refused() {
     let good = one("F32", "[1]", "[0,4]", 4);
     for cut in 0..good.len() {
-        assert!(SafeTensors::parse(&good[..cut]).is_err(), "cut at {cut}");
+        assert!(
+            FixtureSafeTensors::parse(&good[..cut]).is_err(),
+            "cut at {cut}"
+        );
     }
     let mut huge = ((MAX_HEADER_BYTES + 1) as u64).to_le_bytes().to_vec();
     huge.extend(vec![b' '; 16]);
-    assert!(SafeTensors::parse(&huge).is_err());
+    assert!(FixtureSafeTensors::parse(&huge).is_err());
     let mut lying = (u64::MAX).to_le_bytes().to_vec();
     lying.extend_from_slice(b"{}");
-    assert!(SafeTensors::parse(&lying).is_err());
+    assert!(FixtureSafeTensors::parse(&lying).is_err());
     assert!(
-        SafeTensors::parse(&build_with_header("[]", &[])).is_err(),
+        FixtureSafeTensors::parse(&build_with_header("[]", &[])).is_err(),
         "not an object"
     );
     assert!(
-        SafeTensors::parse(&build_with_header("{} x", &[])).is_err(),
+        FixtureSafeTensors::parse(&build_with_header("{} x", &[])).is_err(),
         "trailing header bytes"
     );
 }

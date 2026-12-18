@@ -21,9 +21,9 @@
 //!
 //! The MLP is SwiGLU `down(silu(gate(h)) * up(h))`.
 
+use ojas_core::shapes::validate_cu_seqlens;
 use ojas_core::{
-    mrope_text_tables, validate_cu_seqlens, Backend, Budget, CeChunk, DType, MropeSection,
-    OjasError, Tensor,
+    mrope_text_tables, Backend, Budget, CeChunk, DType, MropeSection, OjasError, Tensor,
 };
 
 use crate::block::ActivationCheckpoint;

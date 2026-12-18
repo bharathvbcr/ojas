@@ -12,7 +12,7 @@ use ojas_cpu::CpuBackend;
 use ojas_io::sha256::open_sha256_hex;
 use ojas_model::qwen35::adapters::BaseIdentity;
 use ojas_model::qwen35::{DeviceHooks, LoraInit, OpenConfig, TapeStepProvider};
-use ojas_train::lappi::step::{AdamWHyper, BankMode, RowTargets, SequenceJob, StepProvider};
+use ojas_train::lappi::step::{AdamWConfig, BankMode, RowTargets, SequenceJob, StepProvider};
 use qwen35_common::lora::*;
 use qwen35_common::*;
 
@@ -69,12 +69,13 @@ fn bench_one_step() {
     let n = p.parameters().iter().filter(|s| s.trainable).count();
     let lr_scale = vec![1.0; n];
     let wd = vec![0.01; n];
-    let hyper = AdamWHyper {
+    let hyper = AdamWConfig {
         lr: 1e-3,
         beta1: 0.9,
         beta2: 0.999,
         eps: 1e-8,
         grad_scale: 0.5,
+        weight_decay: 0.0,
     };
     let (mut step_min, mut norm_min) = (u128::MAX, u128::MAX);
     for rep in 0..REPS {

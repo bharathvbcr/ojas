@@ -7,7 +7,7 @@ Conventions. Paths are relative to the ojas repo root. Line numbers were read at
 
 ## Map of the workspace
 
-The workspace members are listed in `Cargo.toml:3-29` (25 crates). The ones this page covers:
+The workspace members are listed in `Cargo.toml:3-33` (29 crates). The ones this page covers:
 
 | Layer | Crates |
 | :--- | :--- |
