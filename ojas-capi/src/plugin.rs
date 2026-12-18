@@ -528,11 +528,7 @@ impl PluginCallError {
     /// Converts this plugin call error into an [`OjasError`] tagged with `op`.
     pub fn into_ojas_error(self, op: &'static str) -> OjasError {
         match self.code {
-            PLUGIN_ERR_OJAS_CAPACITY => OjasError::CapacityExceeded {
-                requested: 0,
-                cap: 0,
-                live: 0,
-            },
+            PLUGIN_ERR_OJAS_CAPACITY => OjasError::capacity_exceeded(0, 0, 0),
             PLUGIN_ERR_OJAS_NONFINITE => OjasError::NonFinite { op },
             PLUGIN_ERR_OJAS_UNSUPPORTED => OjasError::Unsupported {
                 op,
