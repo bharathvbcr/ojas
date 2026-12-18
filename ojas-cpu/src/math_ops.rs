@@ -743,17 +743,6 @@ pub(crate) fn log_softmax_backward(
 }
 
 #[inline]
-fn log_sigmoid_scalar_f64(x: f32) -> f32 {
-    let xd = f64::from(x);
-    let y = if xd >= 0.0 {
-        -log1p_f64(exp_f64(-xd))
-    } else {
-        xd - log1p_f64(exp_f64(xd))
-    };
-    y as f32
-}
-
-#[inline]
 fn sigmoid_f64(xd: f64) -> f64 {
     if xd >= 0.0 {
         1.0 / (1.0 + exp_f64(-xd))
@@ -772,29 +761,6 @@ fn softplus_scalar_f64(x: f32) -> f32 {
         log1p_f64(exp_f64(xd))
     };
     y as f32
-}
-
-pub(crate) fn log_sigmoid_forward(
-    op: &'static str,
-    budget: &Budget,
-    exec: Exec<'_>,
-    x: &[f32],
-    out_shape: &[usize],
-) -> Result<Tensor, OjasError> {
-    unary_map(op, budget, exec, out_shape, x, log_sigmoid_scalar_f64)
-}
-
-pub(crate) fn log_sigmoid_backward(
-    op: &'static str,
-    budget: &Budget,
-    exec: Exec<'_>,
-    x: &[f32],
-    grad_y: &[f32],
-    out_shape: &[usize],
-) -> Result<Tensor, OjasError> {
-    binary_map(op, budget, exec, out_shape, x, grad_y, |v, g| {
-        (f64::from(g) * sigmoid_f64(-f64::from(v))) as f32
-    })
 }
 
 pub(crate) fn softplus_forward(
@@ -1590,6 +1556,39 @@ pub(crate) fn bce_with_logits_backward(
             e / (1.0 + e)
         };
         ((sig - f64::from(t)) * inv_n) as f32
+    })
+}
+
+pub(crate) fn log_sigmoid_forward(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    shape: &[usize],
+    input: &[f32],
+) -> Result<Tensor, OjasError> {
+    unary_map(op, budget, exec, shape, input, |x| {
+        let xd = f64::from(x);
+        (xd.min(0.0) - log1p_f64(exp_f64(-xd.abs()))) as f32
+    })
+}
+
+pub(crate) fn log_sigmoid_backward(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    shape: &[usize],
+    input: &[f32],
+    grad_output: &[f32],
+) -> Result<Tensor, OjasError> {
+    binary_map(op, budget, exec, shape, input, grad_output, |x, g| {
+        let xd = f64::from(x);
+        let sig_neg = if xd <= 0.0 {
+            1.0 / (1.0 + exp_f64(xd))
+        } else {
+            let e = exp_f64(-xd);
+            e / (1.0 + e)
+        };
+        (f64::from(g) * sig_neg) as f32
     })
 }
 

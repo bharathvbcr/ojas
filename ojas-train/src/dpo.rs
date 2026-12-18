@@ -98,7 +98,7 @@ pub fn softplus_f64(x: f64) -> f64 {
 /// in `f64`, using [`ojas_core::exp_f64`] and [`ojas_core::log1p_f64`].
 ///
 /// Numerically stable across the entire finite `f64` range and bit-identical
-/// across platforms (zero `libm` calls). Matches [`ojas_core::BackendFloat::log_sigmoid_forward`]
+/// across platforms (zero `libm` calls). Matches [`ojas_core::BackendModule::log_sigmoid_forward`]
 /// and [`Tape::log_sigmoid`].
 #[inline]
 pub fn log_sigmoid_f64(x: f64) -> f64 {
@@ -1133,7 +1133,7 @@ mod tests {
 
     #[test]
     fn log_sigmoid_f64_matches_neg_softplus_and_backend_op() {
-        use ojas_core::{BackendFloat, Numerics};
+        use ojas_core::{BackendModule, Numerics};
         use ojas_cpu::CpuBackend;
 
         let xs = [-500.0, -50.0, -3.5, -1.0, 0.0, 1.0, 3.5, 50.0, 500.0];

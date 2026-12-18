@@ -368,10 +368,11 @@ const KERNELS: &[&str] = &[
     "ojas_gen_l1_loss_bwd",
     "ojas_gen_huber_loss_fwd_partial",
     "ojas_gen_huber_loss_bwd",
-    "ojas_gen_log_sigmoid_fwd",
-    "ojas_gen_log_sigmoid_bwd",
     "ojas_gen_softplus_fwd",
     "ojas_gen_softplus_bwd",
+    "ojas_gen_diff_max_partial",
+    "ojas_gen_diff_max_finish",
+    "ojas_gen_reduce_max_scaled_finish",
     "ojas_gen_reduce_mean_finish",
     "ojas_gen_reduce_masked_finish",
     "ojas_gen_mask_count_partial",
@@ -1475,6 +1476,30 @@ impl Worker {
         })
     }
 
+    /// A byte window of `a` (`a.n` 1-byte elements from byte `a.off`).
+    fn byte_view(&self, a: Arg) -> Res<V> {
+        let buf = self
+            .bufs
+            .get(&a.id)
+            .ok_or_else(|| metal_err(format!("unknown device buffer {}", a.id)))?;
+        let end =
+            a.n.checked_add(a.off)
+                .ok_or_else(|| metal_err("device window overflows"))?;
+        if end > buf.nbytes() {
+            return Err(metal_err(format!(
+                "byte window [{}, {end}) does not fit device buffer {} of {} bytes",
+                a.off,
+                a.id,
+                buf.nbytes()
+            )));
+        }
+        Ok(V {
+            buf: buf.clone(),
+            off: a.off,
+            n: a.n,
+        })
+    }
+
     /// A device allocation. See [`Self::retrying`].
     fn alloc(&self, bytes: usize) -> Res<GpuBuffer> {
         let buf = self.retrying(bytes, || self.try_alloc(bytes))?;
@@ -2206,9 +2231,10 @@ impl Worker {
                 v,
                 bias,
                 lens,
+                mask,
                 geom,
                 extra,
-            } => self.attn_gen(op, [q, k, v], bias, lens, geom, extra),
+            } => self.attn_gen(op, [q, k, v], bias, lens, mask, geom, extra),
             Cmd::Conv2d {
                 op,
                 x,
@@ -2320,6 +2346,18 @@ impl Worker {
                 target,
                 extra,
             } => self.gen_loss_reduce(op, partial_kernel, pred, target, extra),
+            Cmd::GenMaxScaledLossReduce {
+                op,
+                partial_kernel,
+                loss_kind,
+                pred,
+                target,
+                extra,
+            } => {
+                self.gen_max_scaled_loss_reduce(op, partial_kernel, loss_kind, pred, target, extra)
+            }
+            Cmd::LogSigmoidFwd { input } => self.log_sigmoid_fwd(input),
+            Cmd::LogSigmoidBwd { input, grad_output } => self.log_sigmoid_bwd(input, grad_output),
             Cmd::GenLogSoftmax {
                 op,
                 kernel,
@@ -2383,8 +2421,9 @@ impl Worker {
                 args,
                 bias,
                 lens,
+                mask,
                 geom,
-            } => self.attn_gen_bwd(op, args, bias, lens, geom),
+            } => self.attn_gen_bwd(op, args, bias, lens, mask, geom),
             Cmd::Gate {
                 x,
                 w,
@@ -2638,6 +2677,120 @@ impl Worker {
             } => self.cln_bwd([x, w, b, gy], geom, eps),
             Cmd::GeluErfBwd { x, gy } => self.gelu_erf_bwd(x, gy),
             Cmd::SoftmaxBwd { y, gy, rows, dim } => self.softmax_bwd(y, gy, rows, dim),
+            Cmd::ExactRmsNormFwd {
+                x,
+                w,
+                rows,
+                dim,
+                eps,
+            } => self.exact_rms_norm_fwd(x, w, rows, dim, eps),
+            Cmd::ExactRmsNormBwd {
+                x,
+                w,
+                gy,
+                rows,
+                dim,
+                eps,
+            } => self.exact_rms_norm_bwd(x, w, gy, rows, dim, eps),
+            Cmd::ExactSoftmaxFwd { x, rows, dim } => self.exact_softmax_fwd(x, rows, dim),
+            Cmd::ExactSoftmaxBwd { y, gy, rows, dim } => self.exact_softmax_bwd(y, gy, rows, dim),
+            Cmd::ExactCausalSdpaFwd {
+                q,
+                k,
+                v,
+                total_heads,
+                time,
+                dim,
+                scale,
+                kv_heads,
+                heads,
+                window,
+            } => self.exact_causal_sdpa_fwd(
+                q,
+                k,
+                v,
+                total_heads,
+                time,
+                dim,
+                scale,
+                kv_heads,
+                heads,
+                window,
+            ),
+            Cmd::ExactCausalSdpaBwd {
+                q,
+                k,
+                v,
+                out,
+                lse,
+                gy,
+                total_heads,
+                time,
+                dim,
+                scale,
+                kv_heads,
+                heads,
+                window,
+            } => self.exact_causal_sdpa_bwd(
+                q,
+                k,
+                v,
+                out,
+                lse,
+                gy,
+                total_heads,
+                time,
+                dim,
+                scale,
+                kv_heads,
+                heads,
+                window,
+            ),
+            Cmd::ExactCeFwd {
+                logits,
+                targets,
+                rows,
+                vocab,
+                has_ignore,
+                ignore_index,
+                denom,
+            } => self.exact_ce_fwd(
+                logits,
+                targets,
+                rows,
+                vocab,
+                has_ignore,
+                ignore_index,
+                denom,
+            ),
+            Cmd::ExactCeBwd {
+                logits,
+                targets,
+                rows,
+                vocab,
+                has_ignore,
+                ignore_index,
+                denom,
+            } => self.exact_ce_bwd(
+                logits,
+                targets,
+                rows,
+                vocab,
+                has_ignore,
+                ignore_index,
+                denom,
+            ),
+            Cmd::ExactUnary { kernel, x } => self.exact_unary(kernel, x),
+            Cmd::ExactBinary { kernel, a, b } => self.exact_binary(kernel, a, b),
+            Cmd::ExactScaleFwd { x, scale } => self.exact_scale_fwd(x, scale),
+            Cmd::ExactAdamW {
+                p,
+                g,
+                m,
+                v,
+                flags,
+                f64_scalars,
+            } => self.exact_adamw(p, g, m, v, flags, f64_scalars),
             Cmd::BcastGrad {
                 op,
                 g,
@@ -3878,12 +4031,14 @@ impl Worker {
     /// log-sum-exp. Every operand is scanned for NaN and infinity first, as
     /// the CPU refuses one wherever it sits; a score that overflows sets the
     /// output word.
+    #[allow(clippy::too_many_arguments)]
     fn attn_gen(
         &mut self,
         op: &'static str,
         [q, k, v]: [Arg; 3],
         bias: Option<Arg>,
         lens: Option<Arg>,
+        mask: Option<Arg>,
         g: AttnGeom,
         extra: AttnExtra,
     ) -> Res<Reply> {
@@ -3920,6 +4075,7 @@ impl Worker {
         let (qv, kv, vv) = (self.view(q)?, self.view(k)?, self.view(v)?);
         let bv = bias.map(|a| self.view(a)).transpose()?;
         let lv = lens.map(|a| self.view(a)).transpose()?;
+        let mv = mask.map(|a| self.byte_view(a)).transpose()?;
         let (q_len, kv_len, d) = (g.q_len as usize, g.kv_len as usize, g.d as usize);
         let planes = g.bh as usize;
         let q_n = planes * q_len * d;
@@ -3927,12 +4083,16 @@ impl Worker {
         let bias_n = g
             .bias
             .map(|[b, h, t]| b as usize * h as usize * t as usize * kv_len);
+        let mask_n = g
+            .mask
+            .map(|[b, h, t]| b as usize * h as usize * t as usize * kv_len);
         let batches = planes / g.heads as usize;
         let fits = qv.n == q_n
             && kv.n == kv_n
             && vv.n == kv_n
             && bv.as_ref().map(|b| b.n) == bias_n
             && lv.as_ref().map(|l| l.n) == g.has_lens.then_some(batches)
+            && mv.as_ref().map(|m| m.n) == mask_n
             && planes.is_multiple_of(g.heads as usize);
         if !fits {
             return Err(metal_err(format!(
@@ -4094,14 +4254,20 @@ impl Worker {
                 | (u32::from(banded) << 3)
                 | (u32::from(extra.dead_rows) << 4)
                 | bf16_flag
-                | (u32::from(extra.allow_neg_inf_bias) << 6);
+                | (u32::from(extra.allow_neg_inf_bias) << 6)
+                | (u32::from(g.mask.is_some()) << 7);
             // `W` is the causal window, or the radius of the symmetric band
             // (the two never meet: the validator refuses a radius with a window).
             let window = if banded { extra.radius } else { g.window };
             let [bias_b, bias_h, bias_q] = g.bias.unwrap_or([1, 1, 1]);
+            let [mask_b, mask_h, mask_q] = g.mask.unwrap_or([1, 1, 1]);
             // A buffer the kernel does not read this call is still bound:
             // Metal's validation wants every declared argument set.
-            let (bias_buf, lens_buf) = (bv.as_ref().unwrap_or(&qv), lv.as_ref().unwrap_or(&qv));
+            let (bias_buf, lens_buf, mask_buf) = (
+                bv.as_ref().unwrap_or(&qv),
+                lv.as_ref().unwrap_or(&qv),
+                mv.as_ref().unwrap_or(&qv),
+            );
             self.ktg(
                 "ojas_attn_gen_fwd",
                 q_len.div_ceil(ROWS_PER_TG),
@@ -4127,6 +4293,10 @@ impl Worker {
                     set_u32(b, bias_h, 16);
                     set_u32(b, bias_q, 17);
                     set_f32(b, scale, 18);
+                    bind(b, mask_buf, 19);
+                    set_u32(b, mask_b, 20);
+                    set_u32(b, mask_h, 21);
+                    set_u32(b, mask_q, 22);
                 },
             )?;
         }
@@ -4800,6 +4970,93 @@ impl Worker {
         Ok(self.keep(vec![out]))
     }
 
+    /// Dispatch a generated two-pass max-rescaled deterministic scalar reduction
+    /// from `kernels/generated_math.metal`.
+    fn gen_max_scaled_loss_reduce(
+        &mut self,
+        op: &'static str,
+        partial_kernel: &'static str,
+        loss_kind: u32,
+        pred: Arg,
+        target: Arg,
+        extra: Option<f32>,
+    ) -> Res<Reply> {
+        const GEN_CHUNK: usize = 4096;
+        const GEN_THREADS: usize = 256;
+        let (pv, tv) = (self.view(pred)?, self.view(target)?);
+        if pv.n != tv.n || pv.n == 0 {
+            return Err(metal_err(format!("{op}: invalid tensor length")));
+        }
+        let n = pv.n;
+        let n_u32 = u32::try_from(n).map_err(|_| metal_err(format!("{op}: extent exceeds u32")))?;
+        let chunks = n.div_ceil(GEN_CHUNK);
+        let chunks_u32 =
+            u32::try_from(chunks).map_err(|_| metal_err(format!("{op}: chunks exceed u32")))?;
+        let part = self.fresh(chunks)?;
+        let max_buf = self.fresh(1)?;
+        let out = self.fresh(1)?;
+        let st = self.status(op)?;
+        self.ktg("ojas_gen_diff_max_partial", chunks, 1, GEN_THREADS, |bd| {
+            bind(bd, &pv, 0);
+            bind(bd, &tv, 1);
+            bind(bd, &part, 2);
+            bind_st(bd, &st, 3);
+            set_u32(bd, n_u32, 4);
+        })?;
+        self.ktg("ojas_gen_diff_max_finish", 1, 1, GEN_THREADS, |bd| {
+            bind(bd, &part, 0);
+            bind(bd, &max_buf, 1);
+            set_u32(bd, chunks_u32, 2);
+        })?;
+        self.ktg(partial_kernel, chunks, 1, GEN_THREADS, |bd| {
+            bind(bd, &pv, 0);
+            bind(bd, &tv, 1);
+            bind(bd, &max_buf, 2);
+            bind(bd, &part, 3);
+            bind_st(bd, &st, 4);
+            set_u32(bd, n_u32, 5);
+            if let Some(d) = extra {
+                set_f32(bd, d, 6);
+            }
+        })?;
+        self.ktg(
+            "ojas_gen_reduce_max_scaled_finish",
+            1,
+            1,
+            GEN_THREADS,
+            |bd| {
+                bind(bd, &part, 0);
+                bind(bd, &max_buf, 1);
+                bind(bd, &out, 2);
+                bind_st(bd, &st, 3);
+                set_u32(bd, chunks_u32, 4);
+                set_f32(bd, n as f32, 5);
+                set_u32(bd, loss_kind, 6);
+                set_f32(bd, extra.unwrap_or(0.0), 7);
+            },
+        )?;
+        Ok(self.keep(vec![out]))
+    }
+
+    fn log_sigmoid_fwd(&mut self, input: Arg) -> Res<Reply> {
+        const OP: &str = "log_sigmoid_forward";
+        let xv = self.view(input)?;
+        if xv.n == 0 {
+            return Err(metal_err(format!("{OP}: invalid tensor length")));
+        }
+        let n = xv.n;
+        let n_u32 = u32::try_from(n).map_err(|_| metal_err(format!("{OP}: extent exceeds u32")))?;
+        let out = self.fresh(n)?;
+        let st = self.status(OP)?;
+        self.k1("tessl_log_sigmoid_fwd", n, |bd| {
+            bind(bd, &xv, 0);
+            bind(bd, &out, 1);
+            bind_st(bd, &st, 2);
+            set_u32(bd, n_u32, 3);
+        })?;
+        Ok(self.keep(vec![out]))
+    }
+
     fn gen_log_softmax(
         &mut self,
         op: &'static str,
@@ -4829,6 +5086,7 @@ impl Worker {
         Ok(self.keep(vec![out]))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn gen_nll_fwd(
         &mut self,
         op: &'static str,
@@ -4875,6 +5133,27 @@ impl Worker {
         Ok(self.keep(vec![out]))
     }
 
+    fn log_sigmoid_bwd(&mut self, input: Arg, grad_output: Arg) -> Res<Reply> {
+        const OP: &str = "log_sigmoid_backward";
+        let (xv, gv) = (self.view(input)?, self.view(grad_output)?);
+        if xv.n != gv.n || xv.n == 0 {
+            return Err(metal_err(format!("{OP}: invalid tensor length")));
+        }
+        let n = xv.n;
+        let n_u32 = u32::try_from(n).map_err(|_| metal_err(format!("{OP}: extent exceeds u32")))?;
+        let out = self.fresh(n)?;
+        let st = self.status(OP)?;
+        self.k1("tessl_log_sigmoid_bwd", n, |bd| {
+            bind(bd, &xv, 0);
+            bind(bd, &gv, 1);
+            bind(bd, &out, 2);
+            bind_st(bd, &st, 3);
+            set_u32(bd, n_u32, 4);
+        })?;
+        Ok(self.keep(vec![out]))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn gen_nll_bwd(
         &mut self,
         op: &'static str,
@@ -5097,6 +5376,7 @@ impl Worker {
         }
         Ok(self.keep(vec![out]))
     }
+
     /// `concat`: one `ojas_concat_part` per input, each writing its rows
     /// into the output at its offset along the axis. Each input is scanned
     /// by its kernel.
@@ -6799,6 +7079,264 @@ impl Worker {
             set_u32(b, bf16, 5);
         })?;
         Ok(self.keep(vec![y]))
+    }
+
+    // --- Safe-math, fixed-order Numerics::Exact dispatches (`tessl::exact_ops`) ---
+
+    fn exact_rms_norm_fwd(&mut self, x: Arg, w: Arg, rows: u32, dim: u32, eps: f32) -> Res<Reply> {
+        let (xv, wv) = (self.view(x)?, self.view(w)?);
+        let y = self.fresh(xv.n)?;
+        tessl::exact_ops::rms_norm_fwd_f32(
+            &self.rt, &xv.buf, xv.off, &wv.buf, wv.off, &y.buf, y.off, rows, dim, eps,
+        )
+        .map_err(metal_err)?;
+        Ok(self.keep(vec![y]))
+    }
+
+    fn exact_rms_norm_bwd(
+        &mut self,
+        x: Arg,
+        w: Arg,
+        gy: Arg,
+        rows: u32,
+        dim: u32,
+        eps: f32,
+    ) -> Res<Reply> {
+        let (xv, wv, gv) = (self.view(x)?, self.view(w)?, self.view(gy)?);
+        let gx = self.fresh(xv.n)?;
+        let gw = self.fresh(wv.n)?;
+        let rstd = self.fresh(rows as usize)?;
+        tessl::exact_ops::rms_norm_bwd_dx_f32(
+            &self.rt, &xv.buf, xv.off, &wv.buf, wv.off, &gv.buf, gv.off, &gx.buf, gx.off,
+            &rstd.buf, rows, dim, eps,
+        )
+        .map_err(metal_err)?;
+        tessl::exact_ops::rms_norm_bwd_dw_f32(
+            &self.rt, &xv.buf, xv.off, &rstd.buf, &gv.buf, gv.off, &gw.buf, gw.off, rows, dim,
+        )
+        .map_err(metal_err)?;
+        Ok(self.keep(vec![gx, gw]))
+    }
+
+    fn exact_softmax_fwd(&mut self, x: Arg, rows: u32, dim: u32) -> Res<Reply> {
+        let xv = self.view(x)?;
+        let y = self.fresh(xv.n)?;
+        tessl::exact_ops::softmax_fwd_f32(&self.rt, &xv.buf, xv.off, &y.buf, y.off, rows, dim)
+            .map_err(metal_err)?;
+        Ok(self.keep(vec![y]))
+    }
+
+    fn exact_softmax_bwd(&mut self, y: Arg, gy: Arg, rows: u32, dim: u32) -> Res<Reply> {
+        let (yv, gv) = (self.view(y)?, self.view(gy)?);
+        let gx = self.fresh(yv.n)?;
+        tessl::exact_ops::softmax_bwd_f32(
+            &self.rt, &yv.buf, yv.off, &gv.buf, gv.off, &gx.buf, gx.off, rows, dim,
+        )
+        .map_err(metal_err)?;
+        Ok(self.keep(vec![gx]))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exact_causal_sdpa_fwd(
+        &mut self,
+        q: Arg,
+        k: Arg,
+        v: Arg,
+        total_heads: u32,
+        time: u32,
+        dim: u32,
+        scale: f32,
+        kv_heads: u32,
+        heads: u32,
+        window: u32,
+    ) -> Res<Reply> {
+        let (qv, kv, vv) = (self.view(q)?, self.view(k)?, self.view(v)?);
+        let out = self.fresh(qv.n)?;
+        let lse = self.fresh((total_heads as usize) * (time as usize))?;
+        let params = tessl::exact_ops::ExactSdpaParams {
+            total_heads,
+            time,
+            dim,
+            scale,
+            kv_heads,
+            heads,
+            window,
+        };
+        tessl::exact_ops::causal_sdpa_fwd_f32(
+            &self.rt, &qv.buf, qv.off, &kv.buf, kv.off, &vv.buf, vv.off, &out.buf, out.off,
+            &lse.buf, lse.off, params,
+        )
+        .map_err(metal_err)?;
+        Ok(self.keep(vec![out, lse]))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exact_causal_sdpa_bwd(
+        &mut self,
+        q: Arg,
+        k: Arg,
+        v: Arg,
+        out: Arg,
+        lse: Arg,
+        gy: Arg,
+        total_heads: u32,
+        time: u32,
+        dim: u32,
+        scale: f32,
+        kv_heads: u32,
+        heads: u32,
+        window: u32,
+    ) -> Res<Reply> {
+        let (qv, kv, vv) = (self.view(q)?, self.view(k)?, self.view(v)?);
+        let (ov, lv, gyv) = (self.view(out)?, self.view(lse)?, self.view(gy)?);
+        let delta = self.fresh((total_heads as usize) * (time as usize))?;
+        let gq = self.fresh(qv.n)?;
+        let gk = self.fresh(kv.n)?;
+        let gv = self.fresh(vv.n)?;
+        let params = tessl::exact_ops::ExactSdpaParams {
+            total_heads,
+            time,
+            dim,
+            scale,
+            kv_heads,
+            heads,
+            window,
+        };
+        tessl::exact_ops::causal_sdpa_bwd_f32(
+            &self.rt, &qv.buf, qv.off, &kv.buf, kv.off, &vv.buf, vv.off, &ov.buf, ov.off, &lv.buf,
+            lv.off, &gyv.buf, gyv.off, &delta.buf, &gq.buf, gq.off, &gk.buf, gk.off, &gv.buf,
+            gv.off, params,
+        )
+        .map_err(metal_err)?;
+        Ok(self.keep(vec![gq, gk, gv]))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exact_ce_fwd(
+        &mut self,
+        logits: Arg,
+        targets: Arg,
+        rows: u32,
+        vocab: u32,
+        has_ignore: bool,
+        ignore_index: u32,
+        denom: f32,
+    ) -> Res<Reply> {
+        let (lv, tv) = (self.view(logits)?, self.view(targets)?);
+        let row_loss = self.fresh(rows as usize)?;
+        let out = self.fresh(1)?;
+        let params = tessl::exact_ops::ExactCeParams {
+            rows,
+            vocab,
+            has_ignore: u32::from(has_ignore),
+            ignore_index,
+            denom,
+        };
+        tessl::exact_ops::ce_fwd_rows_f32(
+            &self.rt,
+            &lv.buf,
+            lv.off,
+            &tv.buf,
+            tv.off,
+            &row_loss.buf,
+            params,
+        )
+        .map_err(metal_err)?;
+        tessl::exact_ops::ce_fwd_mean_f32(&self.rt, &row_loss.buf, &out.buf, out.off, rows, denom)
+            .map_err(metal_err)?;
+        Ok(self.keep(vec![out]))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exact_ce_bwd(
+        &mut self,
+        logits: Arg,
+        targets: Arg,
+        rows: u32,
+        vocab: u32,
+        has_ignore: bool,
+        ignore_index: u32,
+        denom: f32,
+    ) -> Res<Reply> {
+        let (lv, tv) = (self.view(logits)?, self.view(targets)?);
+        let grad = self.fresh(lv.n)?;
+        let params = tessl::exact_ops::ExactCeParams {
+            rows,
+            vocab,
+            has_ignore: u32::from(has_ignore),
+            ignore_index,
+            denom,
+        };
+        tessl::exact_ops::ce_bwd_f32(
+            &self.rt, &lv.buf, lv.off, &tv.buf, tv.off, &grad.buf, grad.off, params,
+        )
+        .map_err(metal_err)?;
+        Ok(self.keep(vec![grad]))
+    }
+
+    fn exact_unary(&mut self, kernel: &'static str, x: Arg) -> Res<Reply> {
+        let xv = self.view(x)?;
+        let y = self.fresh(xv.n)?;
+        let n = u32_of(xv.n)?;
+        tessl::exact_ops::unary_f32(&self.rt, kernel, &xv.buf, xv.off, &y.buf, y.off, n)
+            .map_err(metal_err)?;
+        Ok(self.keep(vec![y]))
+    }
+
+    fn exact_binary(&mut self, kernel: &'static str, a: Arg, b: Arg) -> Res<Reply> {
+        let (av, bv) = (self.view(a)?, self.view(b)?);
+        let y = self.fresh(av.n)?;
+        let n = u32_of(av.n)?;
+        tessl::exact_ops::binary_f32(
+            &self.rt, kernel, &av.buf, av.off, &bv.buf, bv.off, &y.buf, y.off, n,
+        )
+        .map_err(metal_err)?;
+        Ok(self.keep(vec![y]))
+    }
+
+    fn exact_scale_fwd(&mut self, x: Arg, scale: f32) -> Res<Reply> {
+        let xv = self.view(x)?;
+        let y = self.fresh(xv.n)?;
+        let n = u32_of(xv.n)?;
+        tessl::exact_ops::scale_fwd_f32(&self.rt, &xv.buf, xv.off, &y.buf, y.off, n, scale)
+            .map_err(metal_err)?;
+        Ok(self.keep(vec![y]))
+    }
+
+    fn exact_adamw(
+        &mut self,
+        p: Arg,
+        g: Arg,
+        m: Arg,
+        v: Arg,
+        flags: u32,
+        f64_scalars: [f64; 8],
+    ) -> Res<Reply> {
+        let (pv, gv, mv, vv) = (self.view(p)?, self.view(g)?, self.view(m)?, self.view(v)?);
+        let n = u32_of(pv.n)?;
+        let bad = self.fresh(1)?;
+        let _ = self.k1("ojas_fill_u32", 1, |b| {
+            bind(b, &bad, 0);
+            set_u32(b, 0u32, 1);
+            set_u32(b, 1u32, 2);
+        });
+        tessl::exact_ops::adamw_step_f32(
+            &self.rt,
+            &pv.buf,
+            pv.off,
+            &gv.buf,
+            gv.off,
+            &mv.buf,
+            mv.off,
+            &vv.buf,
+            vv.off,
+            &bad.buf,
+            n,
+            flags,
+            f64_scalars,
+        )
+        .map_err(metal_err)?;
+        Ok(Reply::Done)
     }
 
     /// Both gradients are copies of `gy`, written in one pass that also

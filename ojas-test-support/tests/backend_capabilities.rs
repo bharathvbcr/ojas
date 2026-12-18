@@ -302,8 +302,6 @@ fn invoke_op<B: Backend + ?Sized>(
         "reduce_min_backward" => b.reduce_min_backward(dev_t, dev_t, 0).map(|_| ()),
         "log_softmax_forward" => b.log_softmax_forward(dev_t).map(|_| ()),
         "log_softmax_backward" => b.log_softmax_backward(dev_t, dev_t).map(|_| ()),
-        "log_sigmoid_forward" => b.log_sigmoid_forward(dev_t).map(|_| ()),
-        "log_sigmoid_backward" => b.log_sigmoid_backward(dev_t, dev_t).map(|_| ()),
         "softplus_forward" => b.softplus_forward(dev_t).map(|_| ()),
         "softplus_backward" => b.softplus_backward(dev_t, dev_t).map(|_| ()),
         "sequence_log_probs_forward" => {
@@ -330,6 +328,8 @@ fn invoke_op<B: Backend + ?Sized>(
         "bce_with_logits_with_opts_backward" => b
             .bce_with_logits_with_opts_backward(dev_t, dev_t, None, ojas_core::BceOpts::default())
             .map(|_| ()),
+        "log_sigmoid_forward" => b.log_sigmoid_forward(dev_t).map(|_| ()),
+        "log_sigmoid_backward" => b.log_sigmoid_backward(dev_t, dev_t).map(|_| ()),
         "kl_div_forward" => b.kl_div_forward(dev_t, dev_t).map(|_| ()),
         "kl_div_backward" => b.kl_div_backward(dev_t, dev_t).map(|_| ()),
         "nll_loss_forward" => b.nll_loss_forward(dev_t, dev_t, None).map(|_| ()),
@@ -423,6 +423,9 @@ fn invoke_op<B: Backend + ?Sized>(
             .map(|_| ()),
         "cached_attention_forward" => b
             .cached_attention_forward(dev_t, dev_t, dev_t, 1, None)
+            .map(|_| ()),
+        "cached_attention_masked_forward" => b
+            .cached_attention_masked_forward(dev_t, dev_t, dev_t, 1, None, None)
             .map(|_| ()),
         "cached_attention_forward_with_bias" => b
             .cached_attention_forward_with_bias(dev_t, dev_t, dev_t, 1, None, None, false)
@@ -662,6 +665,7 @@ const METAL_REFUSED_OPS: &[&str] = &[
     "matmul_forward",
     "matmul_backward",
     "cached_attention_forward_with_bias",
+    "dequant_fp8_bf16",
     "paged_kv_cache_write",
     "paged_kv_copy_blocks",
     "paged_attention_forward",
@@ -708,13 +712,19 @@ fn metal_capabilities_reflect_partial_exact_contract() {
     assert!(exact_im2col.supports_exact("linear_backward_weight"));
     assert!(exact_im2col.supports_exact("linear_bias_forward"));
     assert!(exact_im2col.supports_exact("conv2d_forward"));
-    // #228's Metal Exact RMSNorm/softmax/SDPA/CE/AdamW dispatch needs
-    // `tessl::exact_ops`, which tessl does not have yet, so Metal still
-    // refuses those ops under Exact.
-    assert!(!exact_im2col.supports("rms_norm_forward"));
-    assert!(!exact_im2col.supports_exact("rms_norm_forward"));
-    assert!(!exact_im2col.supports_exact("causal_sdpa_forward"));
-    assert!(!exact_im2col.supports_exact("adamw_step"));
+    // Metal Exact covers all CORE_EXACT_OPS via tessl::exact_ops + fixed-order GEMM.
+    assert!(
+        exact_im2col
+            .non_exact_ops(ojas_core::CORE_EXACT_OPS)
+            .is_empty(),
+        "Metal Exact missing CORE_EXACT_OPS: {:?}",
+        exact_im2col.non_exact_ops(ojas_core::CORE_EXACT_OPS)
+    );
+    assert!(exact_im2col.supports("rms_norm_forward"));
+    assert!(exact_im2col.supports_exact("rms_norm_forward"));
+    assert!(exact_im2col.supports_exact("causal_sdpa_forward"));
+    assert!(exact_im2col.supports_exact("causal_sdpa_backward"));
+    assert!(exact_im2col.supports_exact("adamw_step"));
     assert!(!exact_im2col.supports("chunked_gdn_forward"));
     assert!(!exact_im2col.supports_exact("chunked_gdn_forward"));
     assert!(!exact_im2col.supports_exact("muon_ns5_step"));
@@ -740,7 +750,7 @@ fn metal_capabilities_reflect_partial_exact_contract() {
     let required = ["linear_forward", "rms_norm_forward", "group_norm_backward"];
     assert_eq!(
         exact_im2col.unsupported_ops(&required),
-        vec!["rms_norm_forward", "group_norm_backward"]
+        vec!["group_norm_backward"]
     );
     assert_eq!(
         exact_im2col.unsupported_ops(&["linear_forward", "hypothetical_op"]),
@@ -748,7 +758,7 @@ fn metal_capabilities_reflect_partial_exact_contract() {
     );
     assert_eq!(
         exact_im2col.non_exact_ops(&required),
-        vec!["rms_norm_forward", "group_norm_backward"]
+        vec!["group_norm_backward"]
     );
 }
 
