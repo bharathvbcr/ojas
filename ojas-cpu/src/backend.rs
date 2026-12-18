@@ -81,7 +81,7 @@ use crate::optim::{
 use crate::pointwise::{
     add_backward, add_forward, ce_input, cross_entropy_grad, embedding_backward, embedding_forward,
     embedding_forward_bf16, gate_backward, gate_forward, mul_backward, mul_forward, silu_backward,
-    silu_forward, value_residual_backward, value_residual_forward,
+    silu_forward, swiglu_backward, swiglu_forward, value_residual_backward, value_residual_forward,
 };
 use crate::pool::{Exec, Pool};
 use crate::spatial::{
@@ -293,8 +293,13 @@ impl CpuBackend {
     ) -> Result<Tensor, OjasError> {
         const OP: &str = "rms_norm_forward";
         let exec = self.exec();
-        let [x, w] = f32_operands(OP, exec, [input, weight])?;
-        rms_forward(OP, &self.budget, exec, x, w, dims, eps, input.shape())
+        let wide = matmul_operands(OP, exec, &self.budget, [input, weight])?;
+        let [x, w] = wide.each_ref().map(Wide::values);
+        let y = rms_forward(OP, &self.budget, exec, x, w, dims, eps, input.shape())?;
+        if input.dtype() == DType::Bf16 {
+            return crate::bf16_ops::round_f32_to_bf16_tensor(OP, &self.budget, &y);
+        }
+        Ok(y)
     }
 
     /// RMSNorm backward after its validator (see [`Self::rms_norm_fwd`]).
@@ -308,11 +313,22 @@ impl CpuBackend {
     ) -> Result<(Tensor, Tensor), OjasError> {
         const OP: &str = "rms_norm_backward";
         let exec = self.exec();
-        let ins = f32_operands(OP, exec, [input, weight, grad_output])?;
+        let wide = matmul_operands(OP, exec, &self.budget, [input, weight, grad_output])?;
+        let ins = wide.each_ref().map(Wide::values);
         let shapes = [input.shape(), weight.shape()];
         let [grad_x, grad_w] = fill_outs(OP, &self.budget, self.exec(), shapes, |grads| {
             rms_backward(OP, &self.budget, exec, ins, dims, eps, grads)
         })?;
+        let grad_x = if input.dtype() == DType::Bf16 {
+            crate::bf16_ops::round_f32_to_bf16_tensor(OP, &self.budget, &grad_x)?
+        } else {
+            grad_x
+        };
+        let grad_w = if weight.dtype() == DType::Bf16 {
+            crate::bf16_ops::round_f32_to_bf16_tensor(OP, &self.budget, &grad_w)?
+        } else {
+            grad_w
+        };
         Ok((grad_x, grad_w))
     }
 
@@ -2080,6 +2096,40 @@ impl BackendModule for CpuBackend {
                 })
             }
         }
+    }
+
+    fn swiglu_forward(&self, gate: &Tensor, up: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "swiglu_forward";
+        ojas_core::swiglu_forward_dims(gate, up)?;
+        let exec = self.exec();
+        if gate.dtype() == DType::Bf16 {
+            return crate::bf16_ops::swiglu_forward_bf16(OP, &self.budget, exec, gate, up);
+        }
+        let [g, u] = f32_operands(OP, exec, [gate, up])?;
+        swiglu_forward(OP, &self.budget, exec, g, u, gate.shape())
+    }
+
+    fn swiglu_backward(
+        &self,
+        gate: &Tensor,
+        up: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        const OP: &str = "swiglu_backward";
+        ojas_core::swiglu_backward_dims(gate, up, grad_output)?;
+        let exec = self.exec();
+        if gate.dtype() == DType::Bf16 {
+            return crate::bf16_ops::swiglu_backward_bf16(
+                OP,
+                &self.budget,
+                exec,
+                gate,
+                up,
+                grad_output,
+            );
+        }
+        let [g, u, dy] = f32_operands(OP, exec, [gate, up, grad_output])?;
+        swiglu_backward(OP, &self.budget, exec, g, u, dy, gate.shape())
     }
 
     fn causal_conv1d_silu_forward(

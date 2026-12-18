@@ -131,7 +131,9 @@ pub use quant::{
     AFFINE_GROUP_SIZE, AFFINE_GROUP_SIZES, AFFINE_ORACLE_MLX_VERSION, AFFINE_QUANTISER_ID,
 };
 pub use rng::SplitMix64;
-pub use rope::{mrope_tables, mrope_text_tables, MropeSection};
+pub use rope::{
+    mrope_tables, mrope_text_tables, rope_tables_1d, rope_tables_2d, MropeSection, RopeScaling,
+};
 pub use shapes::{
     abs_backward_dims, abs_forward_dims, accumulate_grad_dims, adagrad_step_batch_dims,
     adagrad_step_dims, adam_step_batch_dims, adam_step_dims, adamw_step_batch_dims,
@@ -177,13 +179,14 @@ pub use shapes::{
     sgd_step_dims, sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims,
     silu_forward_dims, slice_backward_dims, slice_dims, softmax_backward_dims,
     softmax_forward_dims, sqrt_backward_dims, sqrt_forward_dims, sub_backward_dims,
-    sub_forward_dims, tanh_backward_dims, tanh_forward_dims, topk_rows_dims, validate_cu_seqlens,
-    value_residual_blend_backward_dims, value_residual_blend_forward_dims, AffineDims,
-    AttentionBias, AttentionDims, BroadcastDims, BroadcastMetadata, CeDims, ChannelNormDims,
-    ConcatDims, Conv1dDims, EmbeddingDims, Fp8Dims, GateDims, GdnDecayDims, GdnDims, GroupNormDims,
-    KvDims, LinearCeDims, LinearDims, LinearQDims, MatmulDims, MuonDims, PagedAttentionDims,
-    PagedKvWriteDims, PartialRopeDims, ReduceDims, RmsDims, RopeDims, RopeLayout, SdpaDims,
-    SeqMeanDims, SliceDims, MAX_BROADCAST_RANK, MAX_PERMUTE_RANK,
+    sub_forward_dims, swiglu_backward_dims, swiglu_forward_dims, tanh_backward_dims,
+    tanh_forward_dims, topk_rows_dims, validate_cu_seqlens, value_residual_blend_backward_dims,
+    value_residual_blend_forward_dims, AffineDims, AttentionBias, AttentionDims, BroadcastDims,
+    BroadcastMetadata, CeDims, ChannelNormDims, ConcatDims, Conv1dDims, EmbeddingDims, Fp8Dims,
+    GateDims, GdnDecayDims, GdnDims, GroupNormDims, KvDims, LinearCeDims, LinearDims, LinearQDims,
+    MatmulDims, MuonDims, PagedAttentionDims, PagedKvWriteDims, PartialRopeDims, ReduceDims,
+    RmsDims, RopeDims, RopeLayout, SdpaDims, SeqMeanDims, SliceDims, MAX_BROADCAST_RANK,
+    MAX_PERMUTE_RANK,
 };
 pub use source::{
     fill_f32, fill_half, source_dims, upload_by_staging, upload_from, upload_from_in_place,

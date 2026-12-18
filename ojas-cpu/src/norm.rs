@@ -322,6 +322,7 @@ fn check_rope_tables(
     let need = match layout {
         RopeLayout::Same => product(op, &[rows, dim])?,
         RopeLayout::TimeDim { time, .. } => product(op, &[time, dim])?,
+        RopeLayout::BatchTimeDim { batch, time, .. } => product(op, &[batch, time, dim])?,
     };
     if cos.len() != need || sin.len() != need {
         return Err(shape(op, "rope cos/sin length does not match shape"));
@@ -342,6 +343,7 @@ fn coeff_row<'a>(
             let time_index = (row / heads) % time;
             time_index * dim
         }
+        RopeLayout::BatchTimeDim { heads, .. } => (row / heads) * dim,
     };
     (&cos[base..base + dim], &sin[base..base + dim])
 }

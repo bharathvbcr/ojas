@@ -90,6 +90,8 @@ pub struct Qwen35TextConfig {
     pub rotary_dim: u32,
     /// RoPE base frequency.
     pub rope_theta: f64,
+    /// Optional RoPE scaling configuration parsed from `text_config.rope_scaling`.
+    pub rope_scaling: Option<ojas_core::RopeScaling>,
     /// RMSNorm epsilon.
     pub rms_norm_eps: f64,
     /// MRoPE settings, when the config has them.
@@ -456,15 +458,10 @@ impl Qwen35TextConfig {
                 )))
             }
         }
-        match member(tc, "rope_scaling")? {
-            None | Some(JsonValue::Null) => {}
-            Some(v) => {
-                return Err(cfg_err(format!(
-                    "text_config.rope_scaling is {}; only plain RoPE is implemented",
-                    shown(v)
-                )))
-            }
-        }
+        let rope_scaling = match member(tc, "rope_scaling")? {
+            None | Some(JsonValue::Null) => None,
+            Some(v) => Some(parse_rope_scaling(v)?),
+        };
         let ties: Vec<&JsonValue> = [
             member(&root, "tie_word_embeddings")?,
             member(tc, "tie_word_embeddings")?,
@@ -748,6 +745,7 @@ impl Qwen35TextConfig {
             head_dim,
             rotary_dim,
             rope_theta: theta,
+            rope_scaling,
             rms_norm_eps: eps,
             mrope,
             max_position_embeddings,
@@ -931,5 +929,131 @@ fn check_rope_type(v: Option<&JsonValue>, path: &str) -> Result<()> {
             "{path} is {}; only \"default\" is implemented",
             shown(v)
         ))),
+    }
+}
+
+fn parse_rope_scaling(v: &JsonValue) -> Result<ojas_core::RopeScaling> {
+    let JsonValue::Object(_) = v else {
+        return Err(cfg_err(format!(
+            "text_config.rope_scaling is {}, not an object",
+            shown(v)
+        )));
+    };
+    let kind_val = member(v, "rope_type")?
+        .or(member(v, "type")?)
+        .ok_or_else(|| cfg_err("text_config.rope_scaling is missing rope_type/type"))?;
+    let JsonValue::String(kind) = kind_val else {
+        return Err(cfg_err(format!(
+            "text_config.rope_scaling.rope_type is {}, not a string",
+            shown(kind_val)
+        )));
+    };
+    let req_f64 = |key: &str| -> Result<f64> {
+        let val = member(v, key)?
+            .ok_or_else(|| cfg_err(format!("text_config.rope_scaling.{key} is missing")))?;
+        float_of(val, &format!("text_config.rope_scaling.{key}"))
+    };
+    let req_usize = |key: &str| -> Result<usize> {
+        let val = member(v, key)?
+            .ok_or_else(|| cfg_err(format!("text_config.rope_scaling.{key} is missing")))?;
+        let n = uint_of(val, &format!("text_config.rope_scaling.{key}"))?;
+        usize::try_from(n).map_err(|_| {
+            cfg_err(format!(
+                "text_config.rope_scaling.{key} value {n} overflows usize"
+            ))
+        })
+    };
+    let opt_f64 = |key: &str| -> Result<Option<f64>> {
+        match member(v, key)? {
+            None | Some(JsonValue::Null) => Ok(None),
+            Some(val) => Ok(Some(float_of(
+                val,
+                &format!("text_config.rope_scaling.{key}"),
+            )?)),
+        }
+    };
+    let scaling = match kind.as_str() {
+        "default" => ojas_core::RopeScaling::Default,
+        "linear" => ojas_core::RopeScaling::Linear {
+            factor: req_f64("factor")?,
+        },
+        "dynamic" => ojas_core::RopeScaling::DynamicNtk {
+            factor: req_f64("factor")?,
+            original_max_position_embeddings: req_usize("original_max_position_embeddings")?,
+        },
+        "yarn" => ojas_core::RopeScaling::Yarn {
+            factor: req_f64("factor")?,
+            original_max_position_embeddings: req_usize("original_max_position_embeddings")?,
+            beta_fast: opt_f64("beta_fast")?.unwrap_or(32.0),
+            beta_slow: opt_f64("beta_slow")?.unwrap_or(1.0),
+            attention_factor: opt_f64("attention_factor")?,
+        },
+        "llama3" => ojas_core::RopeScaling::Llama3 {
+            factor: req_f64("factor")?,
+            low_freq_factor: req_f64("low_freq_factor")?,
+            high_freq_factor: req_f64("high_freq_factor")?,
+            original_max_position_embeddings: req_usize("original_max_position_embeddings")?,
+        },
+        other => {
+            return Err(cfg_err(format!(
+                "text_config.rope_scaling.rope_type {other:?} is not supported"
+            )));
+        }
+    };
+    scaling
+        .validate("qwen35_config")
+        .map_err(|e| cfg_err(format!("text_config.rope_scaling invalid: {e}")))?;
+    Ok(scaling)
+}
+
+#[cfg(test)]
+mod rope_scaling_tests {
+    use ojas_core::RopeScaling;
+    use ojas_io::parse_hf_json;
+
+    use super::parse_rope_scaling;
+
+    #[test]
+    fn parses_all_five_rope_scaling_variants() {
+        let cases = [
+            (r#"{"rope_type": "default"}"#, RopeScaling::Default),
+            (
+                r#"{"type": "linear", "factor": 2.5}"#,
+                RopeScaling::Linear { factor: 2.5 },
+            ),
+            (
+                r#"{"rope_type": "dynamic", "factor": 4.0, "original_max_position_embeddings": 8192}"#,
+                RopeScaling::DynamicNtk {
+                    factor: 4.0,
+                    original_max_position_embeddings: 8192,
+                },
+            ),
+            (
+                r#"{"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 32768, "beta_fast": 32.0, "beta_slow": 1.0, "attention_factor": 1.1}"#,
+                RopeScaling::Yarn {
+                    factor: 4.0,
+                    original_max_position_embeddings: 32768,
+                    beta_fast: 32.0,
+                    beta_slow: 1.0,
+                    attention_factor: Some(1.1),
+                },
+            ),
+            (
+                r#"{"rope_type": "llama3", "factor": 8.0, "low_freq_factor": 1.0, "high_freq_factor": 4.0, "original_max_position_embeddings": 8192}"#,
+                RopeScaling::Llama3 {
+                    factor: 8.0,
+                    low_freq_factor: 1.0,
+                    high_freq_factor: 4.0,
+                    original_max_position_embeddings: 8192,
+                },
+            ),
+        ];
+        for (json, expected) in cases {
+            let v = parse_hf_json(json, "test").unwrap();
+            assert_eq!(parse_rope_scaling(&v).unwrap(), expected);
+        }
+        // Unknown rope_type is refused.
+        let bad = parse_hf_json(r#"{"rope_type": "unknown", "factor": 2.0}"#, "test").unwrap();
+        assert!(parse_rope_scaling(&bad).is_err());
     }
 }

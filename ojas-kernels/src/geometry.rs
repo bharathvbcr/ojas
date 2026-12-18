@@ -164,6 +164,14 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     ),
     ("silu_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
     ("silu_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    (
+        "swiglu_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "swiglu_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
     ("mul_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
     ("mul_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
     ("add_fwd", GridKind::Folded("lane i >= word 0 (elements)")),

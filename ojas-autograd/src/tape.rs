@@ -362,6 +362,10 @@ enum Rec<B: Backend> {
     Silu {
         x: usize,
     },
+    Swiglu {
+        gate: usize,
+        up: usize,
+    },
     Sigmoid {
         x: usize,
     },
@@ -843,6 +847,10 @@ impl<B: Backend> Clone for Rec<B> {
                 cu_seqlens: cu_seqlens.clone(),
             },
             Rec::Silu { x } => Rec::Silu { x: *x },
+            Rec::Swiglu { gate, up } => Rec::Swiglu {
+                gate: *gate,
+                up: *up,
+            },
             Rec::Sigmoid { x } => Rec::Sigmoid { x: *x },
             Rec::GdnDecay { a, a_log, dt_bias } => Rec::GdnDecay {
                 a: *a,
@@ -1265,6 +1273,10 @@ impl<B: Backend> Rec<B> {
                 cu_seqlens,
             },
             Rec::Silu { x } => Rec::Silu { x: m(x) },
+            Rec::Swiglu { gate, up } => Rec::Swiglu {
+                gate: m(gate),
+                up: m(up),
+            },
             Rec::Sigmoid { x } => Rec::Sigmoid { x: m(x) },
             Rec::GdnDecay { a, a_log, dt_bias } => Rec::GdnDecay {
                 a: m(a),
@@ -2154,11 +2166,10 @@ impl<B: Backend> Tape<B> {
     /// `k` and `v` `[B, Hkv, T, D]`, and an optional sliding `window`. The
     /// row log-sum-exp is kept on the tape for the backward.
     ///
-    /// On Metal a head dim of 257 to 512 runs the forward (the 512 kernel)
-    /// and records, but the Metal backward stops at 256
-    /// (`ojas_core::METAL_MAX_GENERAL_HEAD_DIM`): `backward` fails with
-    /// `OjasError::UnsupportedHeadDim`, so training at those widths fails at
-    /// the first backward. The tape itself does not check the device limit.
+    /// On Metal head dims up to 512 (`ojas_core::METAL_MAX_HEAD_DIM`) run both
+    /// forward and backward on TensorOps-capable devices; larger head dims
+    /// fail with `OjasError::UnsupportedHeadDim`. The tape itself does not
+    /// check the device limit.
     pub fn causal_sdpa(
         &mut self,
         q: Var,
@@ -2429,6 +2440,14 @@ impl<B: Backend> Tape<B> {
     pub fn silu(&mut self, x: Var) -> Result<Var, OjasError> {
         let x = self.index(x, "Tape::silu")?;
         self.record(Rec::Silu { x })
+    }
+
+    /// Fused SwiGLU activation (`silu(gate) * up`) via
+    /// [`ojas_core::BackendModule::swiglu_forward`].
+    pub fn swiglu(&mut self, gate: Var, up: Var) -> Result<Var, OjasError> {
+        const OP: &str = "Tape::swiglu";
+        let (gate, up) = (self.index(gate, OP)?, self.index(up, OP)?);
+        self.record(Rec::Swiglu { gate, up })
     }
 
     /// 2D convolution ([`ojas_core::BackendModule::conv2d_forward`]): `x` `[N, C, H, W]`, `w`
@@ -3377,6 +3396,7 @@ impl<B: Backend> Tape<B> {
                 (out.output, rec)
             }
             Rec::Silu { x } => (be.silu_forward(&v[x])?, rec),
+            Rec::Swiglu { gate, up } => (be.swiglu_forward(&v[gate], &v[up])?, rec),
             Rec::Sigmoid { x } => (be.sigmoid_forward(&v[x])?, rec),
             Rec::GdnDecay { a, a_log, dt_bias } => (
                 be.gdn_log_decay_forward(&v[a], &v[a_log], &v[dt_bias])?,
@@ -4181,6 +4201,32 @@ impl<B: Backend> Tape<B> {
                 }
                 Ok(())
             }
+            Rec::Swiglu { gate, up } => {
+                let vg = self.var_at(gate);
+                let vu = self.var_at(up);
+                let s = self.sigmoid(vg)?;
+                if !self.is_frozen(gate) {
+                    let ones = self.backend.fill(
+                        self.values[gate].shape(),
+                        self.values[gate].dtype(),
+                        1.0,
+                    )?;
+                    let ones_v = self.frozen_leaf(ones)?;
+                    let one_minus_s = self.sub(ones_v, s)?;
+                    let g_one_minus_s = self.mul(vg, one_minus_s)?;
+                    let one_plus = self.add(ones_v, g_one_minus_s)?;
+                    let deriv = self.mul(s, one_plus)?;
+                    let gu = self.mul(g, vu)?;
+                    let dgate = self.mul(gu, deriv)?;
+                    self.acc_graph(gvars, gate, dgate)?;
+                }
+                if !self.is_frozen(up) {
+                    let silu_g = self.mul(vg, s)?;
+                    let dup = self.mul(g, silu_g)?;
+                    self.acc_graph(gvars, up, dup)?;
+                }
+                Ok(())
+            }
             Rec::Linear { x, w } => {
                 let vx = self.var_at(x);
                 let vw = self.var_at(w);
@@ -4643,6 +4689,13 @@ impl<B: Backend> Tape<B> {
                 let xv = self.values[x].clone();
                 let gx = self.backend.silu_backward(&xv, grad)?;
                 self.acc(x, gx)
+            }
+            Rec::Swiglu { gate, up } => {
+                let gv = self.values[gate].clone();
+                let uv = self.values[up].clone();
+                let (dg, du) = self.backend.swiglu_backward(&gv, &uv, grad)?;
+                self.acc(gate, dg)?;
+                self.acc(up, du)
             }
             Rec::Sigmoid { x } => {
                 let xv = self.values[x].clone();
@@ -5476,4 +5529,61 @@ fn scalar_seed(grad: &Tensor) -> Result<f32, OjasError> {
         });
     }
     Ok(data[0])
+}
+
+#[cfg(test)]
+mod swiglu_tape_tests {
+    use ojas_core::{BackendModule, Budget, Tensor};
+    use ojas_cpu::CpuBackend;
+
+    use super::Tape;
+
+    #[test]
+    fn tape_swiglu_matches_backend_forward_and_backward() {
+        let budget = Budget::new(1 << 22);
+        let cpu = CpuBackend::new(budget.clone());
+        let gate_t =
+            Tensor::from_f32(&[-1.5, -0.5, 0.25, 1.0, 2.0, -0.1], &[2, 3], &budget).unwrap();
+        let up_t = Tensor::from_f32(&[0.5, -1.2, 0.8, 1.5, -0.3, 0.9], &[2, 3], &budget).unwrap();
+        let seed_t =
+            Tensor::from_f32(&[1.0, -0.5, 0.25, 0.75, -1.0, 0.4], &[2, 3], &budget).unwrap();
+
+        let mut tape = Tape::new(&cpu);
+        let g = tape.leaf(gate_t.clone()).unwrap();
+        let u = tape.leaf(up_t.clone()).unwrap();
+        let s = tape.leaf(seed_t.clone()).unwrap();
+        let y = tape.swiglu(g, u).unwrap();
+        let y_val = tape.value(y).unwrap().to_f32_vec().unwrap();
+
+        let expected_y = cpu
+            .swiglu_forward(&gate_t, &up_t)
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        assert_eq!(y_val, expected_y);
+
+        let weighted = tape.mul(y, s).unwrap();
+        let flat = tape.reshape(weighted, &[6]).unwrap();
+        let loss = tape.reduce_sum(flat, 0).unwrap();
+        tape.backward(loss).unwrap();
+        let (expected_dg, expected_du) = cpu.swiglu_backward(&gate_t, &up_t, &seed_t).unwrap();
+        assert_eq!(
+            tape.grad(g)
+                .unwrap()
+                .present()
+                .unwrap()
+                .to_f32_vec()
+                .unwrap(),
+            expected_dg.to_f32_vec().unwrap()
+        );
+        assert_eq!(
+            tape.grad(u)
+                .unwrap()
+                .present()
+                .unwrap()
+                .to_f32_vec()
+                .unwrap(),
+            expected_du.to_f32_vec().unwrap()
+        );
+    }
 }

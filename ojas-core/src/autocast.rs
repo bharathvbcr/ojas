@@ -3269,6 +3269,28 @@ impl<B: Backend> BackendModule for Autocast<B> {
         })
     }
 
+    /// Fused SwiGLU follows pointwise rounding rules, matching `silu` and `mul`.
+    fn swiglu_forward(&self, gate: &Tensor, up: &Tensor) -> Result<Tensor, OjasError> {
+        let on = self.region()?;
+        let (gate, up) = self.align_pointwise_2(gate, up)?;
+        let tagged = Self::common_half_tag(&[&gate, &up]);
+        let out = self.inner.swiglu_forward(&gate, &up)?;
+        self.promote(on, tagged, out)
+    }
+
+    fn swiglu_backward(
+        &self,
+        gate: &Tensor,
+        up: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        let on = self.region()?;
+        let (gate, up, grad_output) = self.align_pointwise_3(gate, up, grad_output)?;
+        let tagged = Self::common_half_tag(&[&gate, &up, &grad_output]);
+        let (dg, du) = self.inner.swiglu_backward(&gate, &up, &grad_output)?;
+        Ok((self.promote(on, tagged, dg)?, self.promote(on, tagged, du)?))
+    }
+
     /// The Qwen3.5 hybrid-layer ops below are not matmul-class: always f32,
     /// operands passed as given and every output tagged f32, as for the
     /// gated delta rule.

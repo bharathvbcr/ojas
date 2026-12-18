@@ -323,6 +323,48 @@ kernel void ojas_silu_bwd(
     if (!isfinite(r)) ojas_flag(st, ST_OUT);
 }
 
+kernel void ojas_swiglu_fwd(
+    device const float *gate [[buffer(0)]],
+    device const float *up [[buffer(1)]],
+    device float *y [[buffer(2)]],
+    constant uint &n [[buffer(3)]],
+    device atomic_uint *st [[buffer(4)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= n) return;
+    const float g = gate[i];
+    const float u = up[i];
+    const float r = (g * ojas_sigmoid_ref(g)) * u;
+    y[i] = r;
+    if (!isfinite(g) || !isfinite(u)) ojas_flag(st, ST_IN);
+    if (!isfinite(r)) ojas_flag(st, ST_OUT);
+}
+
+kernel void ojas_swiglu_bwd(
+    device const float *gate [[buffer(0)]],
+    device const float *up [[buffer(1)]],
+    device const float *grad_out [[buffer(2)]],
+    device float *grad_gate [[buffer(3)]],
+    device float *grad_up [[buffer(4)]],
+    constant uint &n [[buffer(5)]],
+    device atomic_uint *st [[buffer(6)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= n) return;
+    const float g = gate[i];
+    const float u = up[i];
+    const float go = grad_out[i];
+    const float s = ojas_sigmoid_ref(g);
+    const float silu = g * s;
+    const float dsilu = s * (1.0f + g * (1.0f - s));
+    const float gg = go * u * dsilu;
+    const float gu = go * silu;
+    grad_gate[i] = gg;
+    grad_up[i] = gu;
+    if (!isfinite(g) || !isfinite(u) || !isfinite(go)) ojas_flag(st, ST_IN);
+    if (!isfinite(gg) || !isfinite(gu)) ojas_flag(st, ST_OUT);
+}
+
 // `gy * s(x) * s(-x)`: `s * (1 - s)` without the cancellation above x ~ 17,
 // where `s` rounds to 1 in f32 (the CPU's expression).
 kernel void ojas_sigmoid_fwd(
@@ -982,7 +1024,9 @@ kernel void ojas_rope(
         if (!isfinite(ya) || !isfinite(yb)) ojas_flag(st, ST_OUT);
         return;
     }
-    const ulong cbase = mode == 0u ? base : (ulong)((row / heads) % time) * rot;
+    const ulong cbase = mode == 0u
+        ? base
+        : (mode == 3u ? (ulong)(row / heads) * rot : (ulong)((row / heads) % time) * rot);
     const float a = x[base + col];
     const float b = x[base + col + half_rot];
     const float c1 = cs[cbase + col];
@@ -3535,6 +3579,51 @@ OJAS_ATTN_TILED(64)
 OJAS_ATTN_TILED(128)
 OJAS_ATTN_TILED(256)
 OJAS_ATTN_FWD(512, 8)
+
+// 512-dim causal attention backward on 8 simdgroups (256 threads); dkv splits
+// D into two 256-wide register tiles so live accumulators stay at 64 floats/thread.
+kernel void ojas_attn_bwd_dq_d512(
+    device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],
+    device const float *v [[buffer(2)]], device const float *dout [[buffer(3)]],
+    device const float *lse [[buffer(4)]], device const float *dvec [[buffer(5)]],
+    device float *dq [[buffer(6)]], constant uint &T [[buffer(7)]],
+    constant uint &D_raw [[buffer(8)]], constant uint &rep [[buffer(9)]],
+    constant uint &W [[buffer(10)]], constant float &scale [[buffer(11)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup float S[ATT_BQ * ATT_BK];
+    threadgroup float dP[ATT_BQ * ATT_BK];
+    threadgroup float r0[ATT_BQ];
+    threadgroup float r1[ATT_BQ];
+    const uint flags = AGB_CAUSAL | ((D_raw & 0x80000000u) != 0u ? AGB_BF16_ACCUM : 0u);
+    const uint D = D_raw & 0x7fffffffu;
+    agb_dq_body<512, 8>(ATT_INPUTS, lse, dvec, ATT_UNREAD_F, ATT_UNREAD_U, dq,
+                        AgbMask{T, T, W, 0u, flags}, D, 1u, rep,
+                        AgbBias{1u, 1u, 1u}, scale, tgpig, tid, S, dP, r0, r1);
+}
+
+kernel void ojas_attn_bwd_dkv_d512(
+    device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],
+    device const float *v [[buffer(2)]], device const float *dout [[buffer(3)]],
+    device const float *lse [[buffer(4)]], device const float *dvec [[buffer(5)]],
+    device float *dk [[buffer(6)]], device float *dv [[buffer(7)]],
+    constant uint &T [[buffer(8)]], constant uint &D_raw [[buffer(9)]],
+    constant uint &rep [[buffer(10)]], constant uint &W [[buffer(11)]],
+    constant float &scale [[buffer(12)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup float Pt[ATT_BQ * ATT_BK];
+    threadgroup float dSt[ATT_BQ * ATT_BK];
+    threadgroup float c0[ATT_BQ];
+    threadgroup float c1[ATT_BQ];
+    const uint flags = AGB_CAUSAL | ((D_raw & 0x80000000u) != 0u ? AGB_BF16_ACCUM : 0u);
+    const uint D = D_raw & 0x7fffffffu;
+    agb_dkv_body_split512(ATT_INPUTS, lse, dvec, ATT_UNREAD_F, ATT_UNREAD_U, dk, dv,
+                          AgbMask{T, T, W, 0u, flags}, D, 1u, rep,
+                          AgbBias{1u, 1u, 1u}, scale, tgpig, tid, Pt, dSt, c0, c1);
+}
 
 /* The forward under bf16 accumulation (`attn_fwd_bf16_body`), at every head
    dim the f32 entries cover: its loops run to the runtime D. Same buffers and

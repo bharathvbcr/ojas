@@ -130,15 +130,16 @@ use ojas_core::{
     rope_partial_backward_dims, rope_partial_forward_dims, scale_forward_dims,
     sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims, silu_forward_dims, slice_dims,
     softmax_forward_dims, sqrt_backward_dims, sqrt_forward_dims, sub_backward_dims,
-    sub_forward_dims, topk_rows_dims, value_residual_blend_backward_dims,
-    value_residual_blend_forward_dims, AdamWConfig, AdamWScalars, AffineGrad, AttentionDims,
-    AttentionOpts, BackendCapabilities, BackendCore, BackendFloat, BackendId, BackendInt,
-    BackendModule, BroadcastDims, Budget, BudgetTrimHandler, CeChunk, CeGrads, Conv1dDims,
-    Conv2dDims, Conv2dParams, ConvGrad, ConvTranspose2dDims, ConvTranspose2dParams, DType,
-    DeviceBuffer, GateDims, GatedRmsGrad, GdnDecayGrad, GdnDims, GdnForward, GdnGrad, GdnInputs,
-    InterleavedRopeDims, LinearCe, MuonNs5Config, Ns5Precision, Numerics, OjasError, OptimizerKind,
-    PartialRopeDims, PerHeadGateGrad, Reservation, RmsDims, RopeDims, RopeLayout, SdpaDims, Tensor,
-    ValueResidualGrad, GDN_CHECKPOINT_TOKENS, MAX_PERMUTE_RANK,
+    sub_forward_dims, swiglu_backward_dims, swiglu_forward_dims, topk_rows_dims,
+    value_residual_blend_backward_dims, value_residual_blend_forward_dims, AdamWConfig,
+    AdamWScalars, AffineGrad, AttentionDims, AttentionOpts, BackendCapabilities, BackendCore,
+    BackendFloat, BackendId, BackendInt, BackendModule, BroadcastDims, Budget, BudgetTrimHandler,
+    CeChunk, CeGrads, Conv1dDims, Conv2dDims, Conv2dParams, ConvGrad, ConvTranspose2dDims,
+    ConvTranspose2dParams, DType, DeviceBuffer, GateDims, GatedRmsGrad, GdnDecayGrad, GdnDims,
+    GdnForward, GdnGrad, GdnInputs, InterleavedRopeDims, LinearCe, MuonNs5Config, Ns5Precision,
+    Numerics, OjasError, OptimizerKind, PartialRopeDims, PerHeadGateGrad, Reservation, RmsDims,
+    RopeDims, RopeLayout, SdpaDims, Tensor, ValueResidualGrad, GDN_CHECKPOINT_TOKENS,
+    MAX_PERMUTE_RANK,
 };
 
 use crate::layout::{CONV1D_BWD_ROWS, CONV1D_WIDTHS, GATED_RMS_BWD_MAX_DIM, GATED_RMS_BWD_ROWS};
@@ -456,6 +457,8 @@ pub const METAL_SUPPORTED_OPS: &[&str] = &[
     "rope_interleaved_backward",
     "silu_forward",
     "silu_backward",
+    "swiglu_forward",
+    "swiglu_backward",
     "mul_forward",
     "mul_backward",
     "residual_add_forward",
@@ -1601,6 +1604,39 @@ impl MetalBackend {
         self.one(OP, tensor.shape(), 0, Cmd::ToF32 { x })
     }
 
+    /// Widen a `Bf16` operand to `F32` on the device under `op`, or clone an
+    /// `F32` operand as-is. Zero host fallback.
+    fn widen_for(&self, op: &'static str, tensor: &Tensor) -> Res<Tensor> {
+        match tensor.dtype() {
+            DType::Bf16 => {
+                let x = self.arg(op, tensor, DType::Bf16)?;
+                self.one(op, tensor.shape(), 0, Cmd::ToF32 { x })
+            }
+            _ => Ok(tensor.clone()),
+        }
+    }
+
+    /// Narrow an `F32` output back to `Bf16` on the device when `dtype == Bf16`.
+    fn narrow_for(&self, op: &'static str, tensor: Tensor, dtype: DType) -> Res<Tensor> {
+        if dtype != DType::Bf16 {
+            return Ok(tensor);
+        }
+        let x = self.f32(op, &tensor)?;
+        let bytes = x.n.checked_mul(2).ok_or_else(|| overflow(op))?;
+        let reservation = self.budget.try_reserve(bytes as u64)?;
+        let nb = match self.link.call(Cmd::ToBf16 { x })? {
+            Reply::Bufs(mut v) if v.len() == 1 => v.remove(0),
+            other => return Err(metal_err(format!("{op}: device returned {other:?}"))),
+        };
+        let buf: Arc<dyn DeviceBuffer> = Arc::new(MetalBuffer {
+            id: nb.id,
+            len: nb.bytes,
+            link: Arc::clone(&self.link),
+            ids: None,
+        });
+        Tensor::from_device_reserved(buf, tensor.shape(), DType::Bf16, reservation)
+    }
+
     /// A U32 tensor, with its ids range-checked against `limit` on the host
     /// (`ignore` is skipped). Returns the count of ids neither ignored nor
     /// out of range. The first out-of-range position is
@@ -2077,6 +2113,14 @@ impl MetalBackend {
             *slot = self.f32(op, t)?;
         }
         let geom = sdpa_launch(op, dims, window, true)?;
+        if geom.d > ojas_core::METAL_MAX_GENERAL_HEAD_DIM && !self.link.has_tensorops() {
+            return Err(OjasError::Unsupported {
+                op,
+                detail: "Metal's 512-dim attention backward runs on the TensorOps matrix units, \
+                         which this device lacks"
+                    .to_string(),
+            });
+        }
         let scratch = product(op, lse_shape(q.shape()))?;
         let mut out = self
             .outputs_with(
@@ -2273,9 +2317,12 @@ fn gated_rms_geom(op: &'static str, d: &RmsDims) -> Res<(u32, u32)> {
 /// The partial rope kernel's `(rows, dim, rotary, mode)` of validated `d`.
 fn rope_partial_geom(op: &'static str, d: &PartialRopeDims) -> Res<([u32; 3], RopeMode)> {
     u32_dim(op, product(op, &[d.rows, d.dim])?)?;
-    let mode = RopeMode::TimeDim {
-        time: u32_dim(op, d.time)?,
-        heads: u32_dim(op, d.heads)?,
+    let time = u32_dim(op, d.time)?;
+    let heads = u32_dim(op, d.heads)?;
+    let mode = if d.batched {
+        RopeMode::BatchTimeDim { time, heads }
+    } else {
+        RopeMode::TimeDim { time, heads }
     };
     Ok((
         [
@@ -2451,6 +2498,10 @@ fn rope_mode(op: &'static str, dims: &RopeDims) -> Res<(u32, u32, RopeMode)> {
     let mode = match dims.layout {
         RopeLayout::Same => RopeMode::Same,
         RopeLayout::TimeDim { time, heads } => RopeMode::TimeDim {
+            time: u32_dim(op, time)?,
+            heads: u32_dim(op, heads)?,
+        },
+        RopeLayout::BatchTimeDim { time, heads, .. } => RopeMode::BatchTimeDim {
             time: u32_dim(op, time)?,
             heads: u32_dim(op, heads)?,
         },
@@ -2695,14 +2746,10 @@ fn sdpa_launch(
     op: &'static str,
     dims: &SdpaDims,
     window: Option<usize>,
-    backward: bool,
+    _backward: bool,
 ) -> Res<SdpaGeom> {
     let d = u32_dim(op, dims.head_dim)?;
-    if backward {
-        refuse_unsupported_metal_general_head_dim(BackendId::Metal, d)?;
-    } else {
-        refuse_unsupported_metal_head_dim(BackendId::Metal, d)?;
-    }
+    refuse_unsupported_metal_head_dim(BackendId::Metal, d)?;
     let bh = product(op, &[dims.batch, dims.heads])?;
     let rep = if dims.kv_heads == dims.heads {
         1
@@ -2727,9 +2774,13 @@ fn sdpa_launch(
 /// Metal's head-dim cap: a device limit, so after the validator (D9). The
 /// kernel forms positions in `i32`, so both lengths stay below it. A window
 /// of at least `Tk` arrives as `None` and is sent as `0`.
-fn attn_launch(op: &'static str, dims: &AttentionDims) -> Res<AttnGeom> {
+fn attn_launch_with_cap(op: &'static str, dims: &AttentionDims, backward: bool) -> Res<AttnGeom> {
     let d = u32_dim(op, dims.head_dim)?;
-    refuse_unsupported_metal_general_head_dim(BackendId::Metal, d)?;
+    if backward {
+        refuse_unsupported_metal_head_dim(BackendId::Metal, d)?;
+    } else {
+        refuse_unsupported_metal_general_head_dim(BackendId::Metal, d)?;
+    }
     let bh = product(op, &[dims.batch, dims.heads])?;
     let positions = |n: usize| {
         i32::try_from(n)
@@ -2764,6 +2815,14 @@ fn attn_launch(op: &'static str, dims: &AttentionDims) -> Res<AttnGeom> {
         per_split: 0,
         flash: false,
     })
+}
+
+fn attn_launch(op: &'static str, dims: &AttentionDims) -> Res<AttnGeom> {
+    attn_launch_with_cap(op, dims, false)
+}
+
+fn attn_bwd_launch(op: &'static str, dims: &AttentionDims) -> Res<AttnGeom> {
+    attn_launch_with_cap(op, dims, true)
 }
 
 /// Keys per tile of `ojas_xattn_part_dD` (`XA_TILE`) and its threadgroup's
@@ -3563,19 +3622,24 @@ impl BackendFloat for MetalBackend {
         self.refuse_non_exact("silu_forward")?;
         const OP: &str = "silu_forward";
         silu_forward_dims(input)?;
-        refuse_bf16_pointwise(OP, &[input])?;
-        let x = self.f32(OP, input)?;
-        self.one(OP, input.shape(), 0, Cmd::Silu { x })
+        let out_dt = input.dtype();
+        let xw = self.widen_for(OP, input)?;
+        let x = self.f32(OP, &xw)?;
+        let y = self.one(OP, input.shape(), 0, Cmd::Silu { x })?;
+        self.narrow_for(OP, y, out_dt)
     }
 
     fn silu_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
         self.refuse_non_exact("silu_backward")?;
         const OP: &str = "silu_backward";
         silu_backward_dims(input, grad_output)?;
-        refuse_bf16_pointwise(OP, &[input, grad_output])?;
-        let x = self.f32(OP, input)?;
-        let gy = self.f32(OP, grad_output)?;
-        self.one(OP, input.shape(), 0, Cmd::SiluBwd { x, gy })
+        let out_dt = input.dtype();
+        let xw = self.widen_for(OP, input)?;
+        let gyw = self.widen_for(OP, grad_output)?;
+        let x = self.f32(OP, &xw)?;
+        let gy = self.f32(OP, &gyw)?;
+        let y = self.one(OP, input.shape(), 0, Cmd::SiluBwd { x, gy })?;
+        self.narrow_for(OP, y, out_dt)
     }
 
     fn mul_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
@@ -4494,8 +4558,11 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("rms_norm_forward")?;
         const OP: &str = "rms_norm_forward";
         let dims = rms_norm_forward_dims(input, weight, eps)?;
-        let side = self.rms_side(OP, dims, input, weight, None)?;
-        self.one(
+        let out_dt = input.dtype();
+        let xw = self.widen_for(OP, input)?;
+        let ww = self.widen_for(OP, weight)?;
+        let side = self.rms_side(OP, dims, &xw, &ww, None)?;
+        let y = self.one(
             OP,
             input.shape(),
             0,
@@ -4503,7 +4570,8 @@ impl BackendModule for MetalBackend {
                 sides: vec![side],
                 eps,
             },
-        )
+        )?;
+        self.narrow_for(OP, y, out_dt)
     }
 
     fn rms_norm_backward(
@@ -4516,7 +4584,11 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("rms_norm_backward")?;
         const OP: &str = "rms_norm_backward";
         let dims = rms_norm_backward_dims(input, weight, grad_output, eps)?;
-        let side = self.rms_side(OP, dims, input, weight, Some(grad_output))?;
+        let out_dt = input.dtype();
+        let xw = self.widen_for(OP, input)?;
+        let ww = self.widen_for(OP, weight)?;
+        let gyw = self.widen_for(OP, grad_output)?;
+        let side = self.rms_side(OP, dims, &xw, &ww, Some(&gyw))?;
         let mut v = self
             .outputs(
                 OP,
@@ -4529,7 +4601,10 @@ impl BackendModule for MetalBackend {
             )?
             .into_iter();
         match (v.next(), v.next()) {
-            (Some(a), Some(b)) => Ok((a, b)),
+            (Some(a), Some(b)) => Ok((
+                self.narrow_for(OP, a, out_dt)?,
+                self.narrow_for(OP, b, out_dt)?,
+            )),
             _ => Err(metal_err(format!("{OP}: missing outputs"))),
         }
     }
@@ -4543,7 +4618,6 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("rope_half_split_forward")?;
         const OP: &str = "rope_half_split_forward";
         let dims = rope_half_split_forward_dims(x, cos, sin)?;
-        refuse_bf16_pointwise(OP, &[x])?;
         rope(self, OP, &dims, x, cos, sin, false)
     }
 
@@ -4556,8 +4630,57 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("rope_half_split_backward")?;
         const OP: &str = "rope_half_split_backward";
         let dims = rope_half_split_backward_dims(grad_output, cos, sin)?;
-        refuse_bf16_pointwise(OP, &[grad_output])?;
         rope(self, OP, &dims, grad_output, cos, sin, true)
+    }
+
+    fn swiglu_forward(&self, gate: &Tensor, up: &Tensor) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("swiglu_forward")?;
+        const OP: &str = "swiglu_forward";
+        swiglu_forward_dims(gate, up)?;
+        let out_dt = gate.dtype();
+        let gw = self.widen_for(OP, gate)?;
+        let uw = self.widen_for(OP, up)?;
+        let ga = self.f32(OP, &gw)?;
+        let ua = self.f32(OP, &uw)?;
+        let y = self.one(OP, gate.shape(), 0, Cmd::Swiglu { gate: ga, up: ua })?;
+        self.narrow_for(OP, y, out_dt)
+    }
+
+    fn swiglu_backward(
+        &self,
+        gate: &Tensor,
+        up: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        self.refuse_non_exact("swiglu_backward")?;
+        const OP: &str = "swiglu_backward";
+        swiglu_backward_dims(gate, up, grad_output)?;
+        let out_dt = gate.dtype();
+        let gw = self.widen_for(OP, gate)?;
+        let uw = self.widen_for(OP, up)?;
+        let gow = self.widen_for(OP, grad_output)?;
+        let ga = self.f32(OP, &gw)?;
+        let ua = self.f32(OP, &uw)?;
+        let goa = self.f32(OP, &gow)?;
+        let mut v = self
+            .outputs(
+                OP,
+                &[gate.shape(), up.shape()],
+                0,
+                Cmd::SwigluBwd {
+                    gate: ga,
+                    up: ua,
+                    gy: goa,
+                },
+            )?
+            .into_iter();
+        match (v.next(), v.next()) {
+            (Some(a), Some(b)) => Ok((
+                self.narrow_for(OP, a, out_dt)?,
+                self.narrow_for(OP, b, out_dt)?,
+            )),
+            _ => Err(metal_err(format!("{OP}: missing outputs"))),
+        }
     }
 
     fn rms_qk_norm_forward(
@@ -5334,7 +5457,6 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("rope_partial_forward")?;
         const OP: &str = "rope_partial_forward";
         let dims = rope_partial_forward_dims(x, cos, sin)?;
-        refuse_bf16_pointwise(OP, &[x])?;
         rope_partial(self, OP, &dims, [x, cos, sin], false)
     }
 
@@ -5347,7 +5469,6 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("rope_partial_backward")?;
         const OP: &str = "rope_partial_backward";
         let dims = rope_partial_backward_dims(grad_output, cos, sin)?;
-        refuse_bf16_pointwise(OP, &[grad_output])?;
         rope_partial(self, OP, &dims, [grad_output, cos, sin], true)
     }
 
@@ -5360,7 +5481,6 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("rope_interleaved_forward")?;
         const OP: &str = "rope_interleaved_forward";
         let dims = rope_interleaved_forward_dims(x, cos, sin)?;
-        refuse_bf16_pointwise(OP, &[x])?;
         rope_interleaved(self, OP, &dims, [x, cos, sin], false)
     }
 
@@ -5373,7 +5493,6 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("rope_interleaved_backward")?;
         const OP: &str = "rope_interleaved_backward";
         let dims = rope_interleaved_backward_dims(grad_output, cos, sin)?;
-        refuse_bf16_pointwise(OP, &[grad_output])?;
         rope_interleaved(self, OP, &dims, [grad_output, cos, sin], true)
     }
 
@@ -6778,9 +6897,11 @@ fn rope(
     sin: &Tensor,
     backward: bool,
 ) -> Res<Tensor> {
-    let (xa, ca, sa) = (be.f32(op, x)?, be.f32(op, cos)?, be.f32(op, sin)?);
+    let out_dt = x.dtype();
+    let xw = be.widen_for(op, x)?;
+    let (xa, ca, sa) = (be.f32(op, &xw)?, be.f32(op, cos)?, be.f32(op, sin)?);
     let (rows, dim, mode) = rope_mode(op, dims)?;
-    be.one(
+    let y = be.one(
         op,
         x.shape(),
         0,
@@ -6795,7 +6916,8 @@ fn rope(
             mode,
             backward,
         },
-    )
+    )?;
+    be.narrow_for(op, y, out_dt)
 }
 
 /// Partial rope of validated `dims`: the leading `rotary` of each head
@@ -6807,9 +6929,11 @@ fn rope_partial(
     [x, cos, sin]: [&Tensor; 3],
     backward: bool,
 ) -> Res<Tensor> {
-    let (xa, ca, sa) = (be.f32(op, x)?, be.f32(op, cos)?, be.f32(op, sin)?);
+    let out_dt = x.dtype();
+    let xw = be.widen_for(op, x)?;
+    let (xa, ca, sa) = (be.f32(op, &xw)?, be.f32(op, cos)?, be.f32(op, sin)?);
     let ([rows, dim, rotary], mode) = rope_partial_geom(op, dims)?;
-    be.one(
+    let y = be.one(
         op,
         x.shape(),
         0,
@@ -6824,7 +6948,8 @@ fn rope_partial(
             mode,
             backward,
         },
-    )
+    )?;
+    be.narrow_for(op, y, out_dt)
 }
 
 /// Interleaved rope of validated `dims` on `ojas_rope` (mode 2): every pair
@@ -6836,14 +6961,16 @@ fn rope_interleaved(
     [x, cos, sin]: [&Tensor; 3],
     backward: bool,
 ) -> Res<Tensor> {
-    let (xa, ca, sa) = (be.f32(op, x)?, be.f32(op, cos)?, be.f32(op, sin)?);
+    let out_dt = x.dtype();
+    let xw = be.widen_for(op, x)?;
+    let (xa, ca, sa) = (be.f32(op, &xw)?, be.f32(op, cos)?, be.f32(op, sin)?);
     u32_dim(op, product(op, &[dims.rows, dims.dim])?)?;
     let mode = RopeMode::Interleaved {
         time: u32_dim(op, dims.time)?,
         heads: u32_dim(op, dims.heads)?,
     };
     let dim = u32_dim(op, dims.dim)?;
-    be.one(
+    let y = be.one(
         op,
         x.shape(),
         0,
@@ -6858,7 +6985,8 @@ fn rope_interleaved(
             mode,
             backward,
         },
-    )
+    )?;
+    be.narrow_for(op, y, out_dt)
 }
 
 fn ce(
@@ -9570,6 +9698,8 @@ mod portable_tests {
         check("sigmoid_backward", b.sigmoid_backward(&t, &t).map(drop));
         check("silu_forward", b.silu_forward(&t).map(drop));
         check("silu_backward", b.silu_backward(&t, &t).map(drop));
+        check("swiglu_forward", b.swiglu_forward(&t, &t).map(drop));
+        check("swiglu_backward", b.swiglu_backward(&t, &t, &t).map(drop));
         check("mul_forward", b.mul_forward(&t, &t).map(drop));
         check("mul_backward", b.mul_backward(&t, &t, &t).map(drop));
         check(

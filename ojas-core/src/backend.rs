@@ -255,28 +255,27 @@ pub const RMS_NORM_EPS: f32 = 1e-6;
 /// the denominator even when the coefficient is clamped to 1.
 pub const CLIP_GRAD_NORM_EPS: f32 = 1e-6;
 
-/// `MetalBackend`'s causal attention *forward* refuses a head dimension above
-/// this.
+/// `MetalBackend`'s tiled causal attention forward and tiled attention backward
+/// refuse a head dimension above this.
 ///
-/// The tiled forward kernels are instantiated for widths 16, 32, 64, 128, 256
-/// and 512, and a head dimension pads up to the next width (so 320 runs on the
-/// 512 kernel). Nothing is clamped: a larger head dimension is
-/// [`OjasError::UnsupportedHeadDim`]. The other attention kernels ojas builds
-/// (the backward, the general attention kernels, cached attention) stop at
-/// [`METAL_MAX_GENERAL_HEAD_DIM`]; a non-causal `attention_forward` that
-/// routes to tessl's `encoder_attn` is that kernel's own limit (it runs 512). `WgpuBackend` is not covered by either: its
-/// limit is `ojas_kernels::ATTENTION_MAX_HEAD_DIM` (256, one WebGPU workgroup
-/// of 256 invocations). The separate tiny training step in
-/// `ojas-metal/src/gpu.rs` accepts only 64 and refuses anything else as a
-/// shape error.
+/// The tiled forward and backward kernels are instantiated for widths 16, 32,
+/// 64, 128, 256 and 512, and a head dimension pads up to the next width (so
+/// 320 runs on the 512 kernel). Nothing is clamped: a larger head dimension is
+/// [`OjasError::UnsupportedHeadDim`]. The remaining general scalar attention
+/// kernels ojas builds (the scalar general forward, split-K kernels and cached
+/// attention) stop at [`METAL_MAX_GENERAL_HEAD_DIM`]; a non-causal
+/// `attention_forward` that routes to tessl's `encoder_attn` is that kernel's
+/// own limit (it runs 512). `WgpuBackend` is not covered by either: its limit
+/// is `ojas_kernels::ATTENTION_MAX_HEAD_DIM` (256, one WebGPU workgroup of 256
+/// invocations). The separate tiny training step in `ojas-metal/src/gpu.rs`
+/// accepts only 64 and refuses anything else as a shape error.
 pub const METAL_MAX_HEAD_DIM: u32 = 512;
 
-/// The head dimension the other attention kernels ojas builds for Metal stop at: the tiled
-/// backward (`ojas_attn_bwd_*`, `ojas_attn_gen_bwd_*`; two accumulators of
-/// the head width a thread cannot hold at 512), the scalar general forward
-/// (eight values per lane of a 32-lane simdgroup), the split-K kernels and
-/// cached attention. A model whose attention runs the whole stack on Metal
-/// preflights against this, not [`METAL_MAX_HEAD_DIM`].
+/// The head dimension the scalar general attention forward, split-K kernels
+/// and cached attention ojas builds for Metal stop at (eight values per lane
+/// of a 32-lane simdgroup). The tiled causal forward and tiled attention
+/// backward (`ojas_attn_bwd_*`, `ojas_attn_gen_bwd_*`, with split-register
+/// 512-dim tiling) support up to [`METAL_MAX_HEAD_DIM`] (512).
 pub const METAL_MAX_GENERAL_HEAD_DIM: u32 = 256;
 
 const _: () = assert!(METAL_MAX_GENERAL_HEAD_DIM <= METAL_MAX_HEAD_DIM);
@@ -3241,6 +3240,29 @@ pub trait BackendModule: BackendCore {
         })
     }
 
+    /// Fused SwiGLU activation: `out = silu(gate) * up`.
+    ///
+    /// `gate` and `up` must have identical shape and dtype (`F32` or `Bf16`);
+    /// [`crate::swiglu_forward_dims`] validates both. The default refuses with
+    /// [`OjasError::Unsupported`].
+    fn swiglu_forward(&self, gate: &Tensor, up: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = (gate, up);
+        Err(unsupported_op(self.id(), "swiglu_forward"))
+    }
+
+    /// `(grad_gate, grad_up)` of [`Self::swiglu_forward`] for `grad_output`
+    /// shaped like `gate` and `up`. [`crate::swiglu_backward_dims`] validates
+    /// all three. The default refuses with [`OjasError::Unsupported`].
+    fn swiglu_backward(
+        &self,
+        gate: &Tensor,
+        up: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        let _ = (gate, up, grad_output);
+        Err(unsupported_op(self.id(), "swiglu_backward"))
+    }
+
     /// Depthwise causal convolution over time, then SiLU: Qwen3.5's
     /// `conv1d` in front of the gated delta rule, from a zero state.
     ///
@@ -4589,6 +4611,8 @@ macro_rules! with_backend_methods {
             op fn value_residual_blend_backward(&self, value: &$crate::Tensor, value0: &$crate::Tensor, lambda: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<$crate::ValueResidualGrad, $crate::OjasError>;
             op fn chunked_gdn_forward(&self, inputs: $crate::GdnInputs<'_>) -> Result<$crate::GdnForward, $crate::OjasError>;
             op fn chunked_gdn_backward(&self, inputs: $crate::GdnInputs<'_>, checkpoints: &$crate::Tensor, grad_output: &$crate::Tensor, grad_final_state: Option<&$crate::Tensor>) -> Result<$crate::GdnGrad, $crate::OjasError>;
+            op fn swiglu_forward(&self, gate: &$crate::Tensor, up: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn swiglu_backward(&self, gate: &$crate::Tensor, up: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<($crate::Tensor, $crate::Tensor), $crate::OjasError>;
             op fn causal_conv1d_silu_forward(&self, input: &$crate::Tensor, weight: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn causal_conv1d_silu_backward(&self, input: &$crate::Tensor, weight: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<($crate::Tensor, $crate::Tensor), $crate::OjasError>;
             op fn causal_conv1d_silu_packed_forward(&self, input: &$crate::Tensor, weight: &$crate::Tensor, cu_seqlens: &[u32]) -> Result<$crate::Tensor, $crate::OjasError>;
@@ -4962,6 +4986,8 @@ macro_rules! emit_in_group {
     (module, value_residual_blend_backward, $($then:tt)*) => { $($then)* };
     (module, chunked_gdn_forward, $($then:tt)*) => { $($then)* };
     (module, chunked_gdn_backward, $($then:tt)*) => { $($then)* };
+    (module, swiglu_forward, $($then:tt)*) => { $($then)* };
+    (module, swiglu_backward, $($then:tt)*) => { $($then)* };
     (module, causal_conv1d_silu_forward, $($then:tt)*) => { $($then)* };
     (module, causal_conv1d_silu_backward, $($then:tt)*) => { $($then)* };
     (module, causal_conv1d_silu_packed_forward, $($then:tt)*) => { $($then)* };
@@ -6111,6 +6137,8 @@ pub(crate) mod tests {
             op(backend.value_residual_blend_backward(&t, &t, &t, &t)),
             op(backend.chunked_gdn_forward(gdn).map(drop)),
             op(backend.chunked_gdn_backward(gdn, &t, &t, None).map(drop)),
+            op(backend.swiglu_forward(&t, &t)),
+            op(backend.swiglu_backward(&t, &t, &t)),
             op(backend.causal_conv1d_silu_forward(&t, &t)),
             op(backend.causal_conv1d_silu_backward(&t, &t, &t)),
             op(backend.causal_conv1d_silu_packed_forward(&t, &t, &[0, 1])),
@@ -6316,6 +6344,8 @@ pub(crate) mod tests {
             "value_residual_blend_backward",
             "chunked_gdn_forward",
             "chunked_gdn_backward",
+            "swiglu_forward",
+            "swiglu_backward",
             "causal_conv1d_silu_forward",
             "causal_conv1d_silu_backward",
             "causal_conv1d_silu_packed_forward",
@@ -6673,6 +6703,8 @@ pub(crate) mod tests {
                     "value_residual_blend_backward",
                     "chunked_gdn_forward",
                     "chunked_gdn_backward",
+                    "swiglu_forward",
+                    "swiglu_backward",
                     "causal_conv1d_silu_forward",
                     "causal_conv1d_silu_backward",
                     "causal_conv1d_silu_packed_forward",
@@ -7009,6 +7041,11 @@ pub(crate) mod tests {
         refused(
             backend.chunked_gdn_backward(gdn, &q, &q, None).map(drop),
             "chunked_gdn_backward",
+        );
+        refused(backend.swiglu_forward(&x, &x).map(drop), "swiglu_forward");
+        refused(
+            backend.swiglu_backward(&x, &x, &x).map(drop),
+            "swiglu_backward",
         );
         refused(
             backend.causal_conv1d_silu_forward(&x, &x).map(drop),

@@ -320,8 +320,8 @@ fn gated_dw_term(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) 
 }
 
 // ---- partial RoPE. Words: 0 elements (rows * dim), 1 dim, 2 rotary, 3 heads,
-// 4 time, 5 direction (0 forward, 1 backward). x0 = x or grad_output,
-// x1 = cos, x2 = sin ([time, rotary]). One lane per element: columns past
+// 4 time, 5 flags (bit 0: 0 forward / 1 backward; bit 1: 0 [time, rotary] / 2 [batch, time, rotary]).
+// x0 = x or grad_output, x1 = cos, x2 = sin. One lane per element: columns past
 // rotary copy, the others compute their pair's half in the CPU's expressions.
 @compute @workgroup_size(256, 1, 1)
 fn rope_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
@@ -337,7 +337,12 @@ fn rope_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) n
     if (col >= rotary) {
         put0(i, own);
     } else {
-        let coeff = ((row / pw(3u)) % pw(4u)) * rotary;
+        let flags = pw(5u);
+        let direction = flags & 1u;
+        var coeff = ((row / pw(3u)) % pw(4u)) * rotary;
+        if ((flags & 2u) != 0u) {
+            coeff = (row / pw(3u)) * rotary;
+        }
         if (col < half) {
             let b = x0[i + half];
             let c1 = x1[coeff + col];
@@ -346,7 +351,7 @@ fn rope_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) n
             report(c1);
             report(s1);
             report(s2);
-            if (pw(5u) == 0u) {
+            if (direction == 0u) {
                 put0(i, own * c1 + (-b) * s1);
             } else {
                 put0(i, own * c1 + b * s2);
@@ -359,7 +364,7 @@ fn rope_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) n
             report(c2);
             report(s2);
             report(s1);
-            if (pw(5u) == 0u) {
+            if (direction == 0u) {
                 put0(i, own * c2 + a * s2);
             } else {
                 put0(i, -a * s1 + own * c2);
