@@ -60,6 +60,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod decision;
 pub mod exec;
 pub mod hf;
 pub mod layers;
@@ -69,6 +70,10 @@ pub mod param;
 pub mod train;
 pub mod transformer;
 
+pub use decision::{
+    binary_focal_loss_with_logits, binary_margin_loss, BinaryDecisionHead, FocalLossConfig,
+    MarginLossConfig,
+};
 pub use exec::{Eval, Executor};
 pub use layers::{
     BatchNorm2d, Conv2d, Dropout, Embedding, EvalSequential, Flatten, Gelu, GroupNorm, LayerNorm,
