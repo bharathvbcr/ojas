@@ -636,9 +636,11 @@ impl MetalBackend {
     /// the `metal` feature, this is [`OjasError::Unsupported`].
     pub fn new(budget: Budget) -> Result<Self, OjasError> {
         let waits = Arc::new(Waits::default());
-        let (tx, device) = crate::device::spawn(Arc::clone(&waits), budget.clone())?;
+        let cancel = Arc::new(crate::link::CancelState::default());
+        let (tx, device) =
+            crate::device::spawn(Arc::clone(&waits), budget.clone(), Arc::clone(&cancel))?;
         let conv_tops = Conv2dTensorOps::from_env()?;
-        let link = Arc::new(Link::new(tx, device, waits, budget.cap_bytes()));
+        let link = Arc::new(Link::new(tx, device, waits, budget.cap_bytes(), cancel));
 
         // Wire automatic cache trim hook: when host or backend reservations hit
         // capacity, evict idle pool freelist buffers to reclaim headroom.
@@ -654,6 +656,34 @@ impl MetalBackend {
             budget,
             policy: ExecutionPolicy::new(Numerics::Fast, false, conv_tops),
         })
+    }
+
+    /// Install or clear a per-call cancellation callback polled between
+    /// bounded Metal command batches and wait slices.
+    pub fn set_cancel_poll(&self, poll: Option<crate::link::CancelPoll>) {
+        self.link.set_cancel_poll(poll);
+    }
+
+    /// Mark whether the backend is currently in a non-abortable trainer commit
+    /// phase (`adamw_step` / `muon_ns5_step` through closing `sync`/`download`).
+    pub fn set_commit_phase(&self, in_commit: bool) {
+        self.link.set_commit_phase(in_commit);
+    }
+
+    /// Configure the wait slice between cancellation polls on blocking Metal waits.
+    pub fn set_chunk_wait(&self, wait: std::time::Duration) {
+        self.link.set_chunk_wait(wait);
+    }
+
+    /// Current wait slice between cancellation polls.
+    pub fn chunk_wait(&self) -> std::time::Duration {
+        self.link.chunk_wait()
+    }
+
+    /// Configure the maximum compute dispatches encoded before committing a
+    /// chunk while cancellation is armed.
+    pub fn set_chunk_dispatches(&self, dispatches: usize) {
+        self.link.set_chunk_dispatches(dispatches);
     }
 
     /// Same device and budget, different arithmetic contract.
@@ -9469,17 +9499,18 @@ mod portable_tests {
         ExecutionPolicy, MetalBackend, MetalNumerics, METAL_EXACT_OPS,
         METAL_STRICT_EXACT_SUPPORTED_OPS, METAL_SUPPORTED_OPS,
     };
-    use crate::link::{Conv2dTensorOps, DeviceInfo, Link, Waits};
+    use crate::link::{CancelState, Conv2dTensorOps, DeviceInfo, Link, Waits};
 
     fn dummy_backend() -> MetalBackend {
         let budget = Budget::new(1 << 20);
         let waits = Arc::new(Waits::default());
+        let cancel = Arc::new(CancelState::default());
         let (tx, _rx) = mpsc::channel();
         let device = DeviceInfo {
             name: "stub-metal".to_string(),
             tensorops: true,
         };
-        let link = Arc::new(Link::new(tx, device, waits, budget.cap_bytes()));
+        let link = Arc::new(Link::new(tx, device, waits, budget.cap_bytes(), cancel));
         MetalBackend {
             link,
             budget,
