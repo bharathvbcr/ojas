@@ -46,6 +46,97 @@ for (uint k = 0u; k < GEN_THREADS / 32u; ++k) total += sh[k];
 return total;
 }
 
+// Extended-range float: value = m * 2^e, with |m| in [1, 2) for finite non-zero values.
+struct GenWideFloat {
+float m;
+int e;
+};
+
+inline GenWideFloat gen_wide_normalize(float m, int e) {
+const uint u = as_type<uint>(m);
+const uint exp_bits = u & 0x7f800000u;
+if (exp_bits == 0x7f800000u || (u & 0x7fffffffu) == 0u) {
+return GenWideFloat{m, 0};
+}
+if (exp_bits == 0u) {
+const uint u2 = as_type<uint>(m * 16777216.0f);
+const int de = (int)((u2 >> 23u) & 0xffu) - 127 - 24;
+const float mn = as_type<float>((u2 & 0x807fffffu) | 0x3f800000u);
+return GenWideFloat{mn, e + de};
+}
+const int de = (int)((u >> 23u) & 0xffu) - 127;
+const float mn = as_type<float>((u & 0x807fffffu) | 0x3f800000u);
+return GenWideFloat{mn, e + de};
+}
+
+inline GenWideFloat gen_wide_from_f32(float x) {
+return gen_wide_normalize(x, 0);
+}
+
+inline GenWideFloat gen_wide_neg(GenWideFloat a) {
+return GenWideFloat{-a.m, a.e};
+}
+
+inline GenWideFloat gen_wide_abs(GenWideFloat a) {
+return GenWideFloat{fabs(a.m), a.e};
+}
+
+inline GenWideFloat gen_wide_add(GenWideFloat a, GenWideFloat b) {
+const uint ua = as_type<uint>(a.m);
+const uint ub = as_type<uint>(b.m);
+if ((ua & 0x7f800000u) == 0x7f800000u || (ub & 0x7f800000u) == 0x7f800000u) {
+return GenWideFloat{a.m + b.m, 0};
+}
+if ((ua & 0x7fffffffu) == 0u) {
+if ((ub & 0x7fffffffu) == 0u) return GenWideFloat{a.m + b.m, 0};
+return b;
+}
+if ((ub & 0x7fffffffu) == 0u) return a;
+if (a.e < b.e) {
+GenWideFloat tmp = a;
+a = b;
+b = tmp;
+}
+const int diff = a.e - b.e;
+if (diff > 26) return a;
+const float scale = as_type<float>((uint)(127 - diff) << 23u);
+return gen_wide_normalize(a.m + b.m * scale, a.e);
+}
+
+inline GenWideFloat gen_wide_sub(GenWideFloat a, GenWideFloat b) {
+return gen_wide_add(a, gen_wide_neg(b));
+}
+
+inline GenWideFloat gen_wide_mul(GenWideFloat a, GenWideFloat b) {
+return gen_wide_normalize(a.m * b.m, a.e + b.e);
+}
+
+inline GenWideFloat gen_wide_div(GenWideFloat a, GenWideFloat b) {
+return gen_wide_normalize(precise::divide(a.m, b.m), a.e - b.e);
+}
+
+inline float gen_wide_to_f32(GenWideFloat a) {
+const uint u = as_type<uint>(a.m);
+const uint exp_bits = u & 0x7f800000u;
+if (exp_bits == 0x7f800000u || (u & 0x7fffffffu) == 0u) {
+return a.m;
+}
+const uint sign_bit = u & 0x80000000u;
+if (a.e > 127) {
+return as_type<float>(sign_bit | 0x7f800000u);
+}
+if (a.e >= -126) {
+const uint biased = (uint)(a.e + 127) << 23u;
+return as_type<float>((u & 0x807fffffu) | biased);
+}
+if (a.e >= -150) {
+const int shift = a.e + 126;
+const float scaled = as_type<float>((u & 0x807fffffu) | ((uint)(127 + shift) << 23u));
+return scaled * as_type<float>(0x00800000u);
+}
+return as_type<float>(sign_bit);
+}
+
 // sub_forward: Elementwise subtraction y = a - b.
 kernel void ojas_gen_sub_fwd(
     device const float *x0 [[buffer(0)]],
@@ -142,8 +233,11 @@ kernel void ojas_gen_div_bwd(
     if (!isfinite(b)) bad_in = true;
     if (!isfinite(g)) bad_in = true;
     const bool zero_b = (b == 0.0f);
-    const float ga = ((zero_b) ? (NAN) : (precise::divide(g, b)));
-    const float gb = ((zero_b) ? (NAN) : (precise::divide(((-(g)) * a), (b * b))));
+    const GenWideFloat aw = gen_wide_from_f32(a);
+    const GenWideFloat bw = gen_wide_from_f32(b);
+    const GenWideFloat gw = gen_wide_from_f32(g);
+    const float ga = ((zero_b) ? (NAN) : (gen_wide_to_f32(gen_wide_div(gw, bw))));
+    const float gb = ((zero_b) ? (NAN) : (gen_wide_to_f32(gen_wide_div(gen_wide_mul(gen_wide_neg(gw), aw), gen_wide_mul(bw, bw)))));
     const float _y0_v = ga;
     if (!isfinite(_y0_v)) bad_out = true;
     y0[i] = _y0_v;
@@ -193,7 +287,10 @@ kernel void ojas_gen_pow_bwd(
     const float e = p_exponent;
     if (!isfinite(x)) bad_in = true;
     if (!isfinite(g)) bad_in = true;
-    const float dx = (((e == 0.0f)) ? (0.0f) : ((((e == 1.0f)) ? (g) : ((((e == 2.0f)) ? (((2.0f * x) * g)) : (((g * e) * gen_pow(x, (e - 1.0f)))))))));
+    const GenWideFloat xw = gen_wide_from_f32(x);
+    const GenWideFloat gw = gen_wide_from_f32(g);
+    const GenWideFloat ew = gen_wide_from_f32(e);
+    const float dx = (((e == 0.0f)) ? (0.0f) : ((((e == 1.0f)) ? (g) : ((((e == 2.0f)) ? (gen_wide_to_f32(gen_wide_mul(gen_wide_mul(gen_wide_from_f32(2.0f), xw), gw))) : (gen_wide_to_f32(gen_wide_mul(gen_wide_mul(gw, ew), gen_wide_from_f32(gen_pow(x, (e - 1.0f)))))))))));
     const float _y0_v = dx;
     if (!isfinite(_y0_v)) bad_out = true;
     y0[i] = _y0_v;
@@ -238,7 +335,7 @@ kernel void ojas_gen_sqrt_bwd(
     const float g = x1[i];
     if (!isfinite(y)) bad_in = true;
     if (!isfinite(g)) bad_in = true;
-    const float dx = (((y <= 0.0f)) ? (NAN) : (precise::divide(g, (2.0f * y))));
+    const float dx = (((y <= 0.0f)) ? (NAN) : (gen_wide_to_f32(gen_wide_div(gen_wide_from_f32(g), gen_wide_mul(gen_wide_from_f32(2.0f), gen_wide_from_f32(y))))));
     const float _y0_v = dx;
     if (!isfinite(_y0_v)) bad_out = true;
     y0[i] = _y0_v;

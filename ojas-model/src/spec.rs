@@ -36,7 +36,7 @@ pub const SPEC_FORMAT_V3: &str = "ojas-spec-v3";
 /// The default `arch` value for `nanolab-gpt` checkpoints.
 pub const SPEC_ARCH: &str = "nanolab-gpt";
 /// Longest spec or config JSON accepted.
-const MAX_SPEC_BYTES: usize = 64 << 10;
+pub(crate) const MAX_SPEC_BYTES: usize = 64 << 10;
 
 /// Most transformer blocks a spec may declare. `param_table` builds up to
 /// 17 named rows per block before any budget is consulted, so a spec read

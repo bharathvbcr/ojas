@@ -22,10 +22,9 @@
 //! - `state`: the masters and AdamW-moment directory format on disk through
 //!   ojas-io (shard planner, streaming writer, checked reader).
 //!
-//! Off macOS the crate is empty: tessl builds only there.
+//! The crate compiles on all hosts; only the macOS `tessl` config cross-check
+//! is gated to `target_os = "macos"`.
 
-#![cfg_attr(not(target_os = "macos"), allow(rustdoc::broken_intra_doc_links))]
-#![cfg(target_os = "macos")]
 #![deny(missing_docs)]
 
 pub mod config;

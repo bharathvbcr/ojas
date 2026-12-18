@@ -118,6 +118,9 @@ typedef struct {
     size_t live_bytes;
     size_t peak_bytes;
     size_t alloc_count;
+    size_t device_live_bytes;
+    size_t unified_device_bytes;
+    size_t parked_drops;
 } AllocStats;
 
 typedef struct GussetHandle GussetHandle;

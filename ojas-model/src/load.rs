@@ -23,10 +23,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use ojas_core::{Budget, DType, OjasError, Tensor};
-use ojas_io::{parse_json, CheckpointView, SafeTensors, StDtype, TensorSource};
+use ojas_io::{parse_json, read_regular_text, CheckpointView, SafeTensors, StDtype, TensorSource};
 
 use crate::names::{param_table, ModelParams};
-use crate::spec::{ModelSpec, SPEC_METADATA_KEY};
+use crate::spec::{ModelSpec, MAX_SPEC_BYTES, SPEC_METADATA_KEY};
 
 /// The `torch.compile` wrapper prefix nanolab checkpoints may carry.
 pub const COMPILED_PREFIX: &str = "_orig_mod.";
@@ -80,10 +80,10 @@ pub fn load_model_from_path(
     let mut pre_resolved = spec.copied();
     if pre_resolved.is_none() && path.is_dir() {
         let config_path = path.join("config.json");
-        if config_path.is_file() {
-            let text = std::fs::read_to_string(&config_path)
-                .map_err(|e| refuse(format!("reading {}: {e}", config_path.display())))?;
-            pre_resolved = Some(parse_config_json(&text)?);
+        match read_regular_text(&config_path, MAX_SPEC_BYTES as u64, "config.json") {
+            Ok(text) => pre_resolved = Some(parse_config_json(&text)?),
+            Err(e) if e.io_kind() == Some(std::io::ErrorKind::NotFound) => {}
+            Err(e) => return Err(refuse(e.detail().to_string())),
         }
     }
     let view = CheckpointView::open(path)
@@ -100,12 +100,17 @@ pub fn load_model_from_path(
                     path.parent().unwrap_or_else(|| Path::new("."))
                 };
                 let config_path = config_dir.join("config.json");
-                let text = std::fs::read_to_string(&config_path).map_err(|_| {
-                    refuse(format!(
-                        "no {SPEC_METADATA_KEY:?} metadata, explicit ModelSpec, or {}",
-                        config_path.display()
-                    ))
-                })?;
+                let text = read_regular_text(&config_path, MAX_SPEC_BYTES as u64, "config.json")
+                    .map_err(|e| {
+                        if e.io_kind() == Some(std::io::ErrorKind::NotFound) {
+                            refuse(format!(
+                                "no {SPEC_METADATA_KEY:?} metadata, explicit ModelSpec, or {}",
+                                config_path.display()
+                            ))
+                        } else {
+                            refuse(e.detail().to_string())
+                        }
+                    })?;
                 parse_config_json(&text)?
             }
         }
@@ -525,5 +530,87 @@ mod tests {
         ));
         assert_eq!(budget.live_bytes().unwrap(), 0);
         let _ = std::fs::remove_dir_all(&moe_dir);
+    }
+
+    fn write_minimal_checkpoint_without_metadata(dir: &Path, spec: &ModelSpec) {
+        let table = param_table(spec).unwrap();
+        let encoded: Vec<(String, Vec<u64>, Vec<u8>)> = table
+            .iter()
+            .enumerate()
+            .map(|(i, info)| {
+                let vals = sample_values(i as u32 + 1, info.numel());
+                let bytes = encode_f32_as(StDtype::F32, &vals).unwrap();
+                let shape = info.shape.iter().map(|&d| d as u64).collect();
+                (info.name.clone(), shape, bytes)
+            })
+            .collect();
+        let items: Vec<TensorOut<'_>> = encoded
+            .iter()
+            .map(|(name, shape, data)| TensorOut {
+                name,
+                dtype: StDtype::F32,
+                shape,
+                data,
+            })
+            .collect();
+        write_safetensors(&dir.join("model.safetensors"), &items, &[]).unwrap();
+    }
+
+    #[test]
+    fn load_model_from_path_refuses_oversized_config_json() {
+        let spec = tiny_spec(true);
+        let dir = tmp_dir("oversized-config");
+        write_minimal_checkpoint_without_metadata(&dir, &spec);
+
+        let config_path = dir.join("config.json");
+        std::fs::write(&config_path, vec![b' '; MAX_SPEC_BYTES + 1]).unwrap();
+
+        let err = load_model_from_path(&dir, None, &Budget::new(1 << 20)).unwrap_err();
+        assert!(
+            matches!(&err, OjasError::Shape { op: "load_params", detail } if detail.contains("config.json")),
+            "expected Shape refusal naming config.json, got {err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_model_from_path_refuses_fifo_config_json_without_blocking() {
+        let spec = tiny_spec(true);
+        let dir = tmp_dir("fifo-config");
+        write_minimal_checkpoint_without_metadata(&dir, &spec);
+
+        // A symlink to a regular config.json continues to load cleanly.
+        let real_cfg = dir.join("real-config.json");
+        std::fs::write(&real_cfg, spec.to_json().unwrap()).unwrap();
+        let config_path = dir.join("config.json");
+        std::os::unix::fs::symlink(&real_cfg, &config_path).unwrap();
+        let (resolved, _) = load_model_from_path(&dir, None, &Budget::new(1 << 20)).unwrap();
+        assert_eq!(resolved, spec);
+        std::fs::remove_file(&config_path).unwrap();
+
+        // A FIFO at config.json must be refused without blocking.
+        let made = std::process::Command::new("/usr/bin/mkfifo")
+            .arg(&config_path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let load_dir = dir.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(load_model_from_path(&load_dir, None, &Budget::new(1 << 20)));
+        });
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("FIFO config.json blocked load_model_from_path");
+        let err = got.unwrap_err();
+        assert!(
+            matches!(&err, OjasError::Shape { op: "load_params", detail } if detail.contains("not a regular file")),
+            "expected Shape refusal for non-regular file, got {err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

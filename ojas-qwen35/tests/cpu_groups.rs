@@ -1,8 +1,6 @@
 //! Per-entry learning-rate scales and weight decays from a caller's group
 //! spec, built against the real 2B's map on the CPU.
 
-#![cfg(target_os = "macos")]
-
 use ojas_qwen35::{
     tower_tensors, GroupSpec, LrRule, OptimizerPlan, Qwen35TextConfig, Select, WdRule,
 };

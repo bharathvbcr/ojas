@@ -46,7 +46,10 @@ pub mod pool;
 
 // Convenient re-exports
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use alloc::{get_alloc_stats, AllocStats, BufferAlloc, Counting, ALLOCATOR_API, BUFFER_ALIGN};
+pub use alloc::{
+    get_alloc_stats, host_live_bytes, set_external_memory_hook, AllocStats, BufferAlloc, Counting,
+    ExternalMemoryStats, ALLOCATOR_API, BUFFER_ALIGN,
+};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use ffi::status::{FfiStatus, FFI_BAD_ARG, FFI_ERR, FFI_OK, FFI_PANIC, FFI_POISONED};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
