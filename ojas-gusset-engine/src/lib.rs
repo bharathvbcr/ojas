@@ -55,8 +55,8 @@ fn over_ceiling(request: usize, added: usize) -> bool {
     if ceiling == NO_HEAP_CEILING {
         return false;
     }
-    // Atomic loads only: this allocates nothing.
-    let live = gusset::get_alloc_stats().live_bytes as u64;
+    // Atomic load only: this allocates nothing and never calls external hooks.
+    let live = gusset::host_live_bytes() as u64;
     live.saturating_add(added as u64) > ceiling
 }
 
@@ -121,13 +121,43 @@ pub extern "C" fn ojas_set_heap_ceiling(bytes: u64) -> u64 {
     HEAP_CEILING.swap(bytes, Ordering::Relaxed)
 }
 
-/// Maximum byte length accepted by [`ojas_set_model_root`].
+/// Maximum byte length accepted by [`ojas_set_model_root`],
+/// [`ojas_set_plugin_root`], and [`ojas_set_cuda_plugin`].
 ///
 /// Matches [`ojas_capi::INLINE_PATH_MAX`] (4096 bytes) and is bounded by
 /// `isize::MAX as usize` so `std::slice::from_raw_parts` is never called with
 /// an out-of-range length.
 pub const MAX_MODEL_ROOT_BYTES: usize = ojas_capi::INLINE_PATH_MAX;
 const _: () = assert!(MAX_MODEL_ROOT_BYTES <= isize::MAX as usize);
+
+/// Read and validate an FFI UTF-8 path argument bounded by
+/// [`MAX_MODEL_ROOT_BYTES`].
+///
+/// # Safety
+/// When `len` is non-zero and at most [`MAX_MODEL_ROOT_BYTES`], `ptr` must be
+/// readable for `len` bytes for the lifetime `'a`. `ptr` may be null when
+/// `len` is 0.
+unsafe fn read_ffi_path_arg<'a>(
+    ptr: *const u8,
+    len: usize,
+    label: &str,
+) -> Result<&'a str, String> {
+    let bytes = if len == 0 {
+        &[][..]
+    } else if ptr.is_null() {
+        return Err(format!("{label} pointer is null"));
+    } else if len > MAX_MODEL_ROOT_BYTES {
+        return Err(format!(
+            "{label} length {len} exceeds maximum of {MAX_MODEL_ROOT_BYTES} bytes"
+        ));
+    } else {
+        // SAFETY: `len` is non-zero and at most `MAX_MODEL_ROOT_BYTES`
+        // (`<= isize::MAX as usize`), `ptr` is non-null, and the caller
+        // keeps `ptr` valid for `len` bytes for `'a`.
+        unsafe { std::slice::from_raw_parts(ptr, len) }
+    };
+    std::str::from_utf8(bytes).map_err(|_| format!("{label} is not utf-8"))
+}
 
 /// # Safety
 /// When `len` is non-zero and at most [`MAX_MODEL_ROOT_BYTES`], `ptr` is
@@ -136,26 +166,12 @@ const _: () = assert!(MAX_MODEL_ROOT_BYTES <= isize::MAX as usize);
 #[no_mangle]
 pub unsafe extern "C" fn ojas_set_model_root(ptr: *const u8, len: usize) -> i32 {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let bytes = if len == 0 {
-            &[][..]
-        } else if ptr.is_null() {
-            ojas_capi::set_last_error("model root pointer is null");
-            return -1;
-        } else if len > MAX_MODEL_ROOT_BYTES {
-            ojas_capi::set_last_error(format!(
-                "model root length {len} exceeds maximum of {MAX_MODEL_ROOT_BYTES} bytes"
-            ));
-            return -1;
-        } else {
-            // SAFETY: `len` is non-zero and at most `MAX_MODEL_ROOT_BYTES`
-            // (`<= isize::MAX as usize`), `ptr` is non-null, and the caller
-            // keeps `ptr` valid for `len` bytes until return.
-            unsafe { std::slice::from_raw_parts(ptr, len) }
-        };
-        let text = match std::str::from_utf8(bytes) {
+        // SAFETY: caller upholds this function's `# Safety` contract for the
+        // duration of this call.
+        let text = match unsafe { read_ffi_path_arg(ptr, len, "model root") } {
             Ok(text) => text,
-            Err(_) => {
-                ojas_capi::set_last_error("model root is not utf-8");
+            Err(err) => {
+                ojas_capi::set_last_error(err);
                 return -1;
             }
         };
@@ -179,6 +195,15 @@ pub unsafe extern "C" fn ojas_set_model_root(ptr: *const u8, len: usize) -> i32 
     }
 }
 
+fn external_memory_stats() -> gusset::ExternalMemoryStats {
+    let stats = ojas_capi::device_memory_stats();
+    gusset::ExternalMemoryStats {
+        device_live_bytes: usize::try_from(stats.device_live_bytes).unwrap_or(usize::MAX),
+        unified_device_bytes: usize::try_from(stats.unified_device_bytes).unwrap_or(usize::MAX),
+        parked_drops: stats.parked_drops,
+    }
+}
+
 /// Registers ojas's opcode handlers on the first successful call.
 ///
 /// Registers only ojas's opcodes via `gusset::register_engine`, leaving
@@ -192,6 +217,7 @@ pub extern "C" fn ojas_engine_init() -> i32 {
         ojas_capi::register_plugin_loader(Arc::new(plugin_dl::DlPluginLoader));
         match ojas_capi::install_engine() {
             Ok(()) => {
+                gusset::set_external_memory_hook(Some(external_memory_stats));
                 ojas_capi::clear_last_error();
                 0
             }
@@ -213,26 +239,18 @@ pub extern "C" fn ojas_engine_init() -> i32 {
 /// Configure the trusted plugin root directory.
 ///
 /// # Safety
-/// `ptr` is readable for `len` bytes for the duration of this call, or
-/// `ptr` is null when `len` is 0.
+/// When `len` is non-zero and at most [`MAX_MODEL_ROOT_BYTES`], `ptr` is
+/// readable for `len` bytes for the duration of this call. `ptr` may be null
+/// when `len` is 0. The bytes are copied before return.
 #[no_mangle]
 pub unsafe extern "C" fn ojas_set_plugin_root(ptr: *const u8, len: usize) -> i32 {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let bytes = if ptr.is_null() {
-            if len == 0 {
-                &[][..]
-            } else {
-                ojas_capi::set_last_error("plugin root pointer is null");
-                return -1;
-            }
-        } else {
-            // SAFETY: caller guarantees `ptr` is readable for `len` bytes.
-            unsafe { std::slice::from_raw_parts(ptr, len) }
-        };
-        let text = match std::str::from_utf8(bytes) {
+        // SAFETY: caller upholds this function's `# Safety` contract for the
+        // duration of this call.
+        let text = match unsafe { read_ffi_path_arg(ptr, len, "plugin root") } {
             Ok(text) => text,
-            Err(_) => {
-                ojas_capi::set_last_error("plugin root is not utf-8");
+            Err(err) => {
+                ojas_capi::set_last_error(err);
                 return -1;
             }
         };
@@ -260,30 +278,22 @@ pub unsafe extern "C" fn ojas_set_plugin_root(ptr: *const u8, len: usize) -> i32
 /// configured plugin root.
 ///
 /// # Safety
-/// `ptr` is readable for `len` bytes for the duration of this call, or
-/// `ptr` is null when `len` is 0.
+/// When `len` is non-zero and at most [`MAX_MODEL_ROOT_BYTES`], `ptr` is
+/// readable for `len` bytes for the duration of this call. `ptr` may be null
+/// when `len` is 0. The bytes are copied before return.
 #[no_mangle]
 pub unsafe extern "C" fn ojas_set_cuda_plugin(ptr: *const u8, len: usize) -> i32 {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        ojas_capi::register_plugin_loader(Arc::new(plugin_dl::DlPluginLoader));
-        let bytes = if ptr.is_null() {
-            if len == 0 {
-                &[][..]
-            } else {
-                ojas_capi::set_last_error("cuda plugin path pointer is null");
-                return -1;
-            }
-        } else {
-            // SAFETY: caller guarantees `ptr` is readable for `len` bytes.
-            unsafe { std::slice::from_raw_parts(ptr, len) }
-        };
-        let text = match std::str::from_utf8(bytes) {
+        // SAFETY: caller upholds this function's `# Safety` contract for the
+        // duration of this call.
+        let text = match unsafe { read_ffi_path_arg(ptr, len, "cuda plugin path") } {
             Ok(text) => text,
-            Err(_) => {
-                ojas_capi::set_last_error("cuda plugin path is not utf-8");
+            Err(err) => {
+                ojas_capi::set_last_error(err);
                 return -1;
             }
         };
+        ojas_capi::register_plugin_loader(Arc::new(plugin_dl::DlPluginLoader));
         match ojas_capi::set_cuda_plugin(text) {
             Ok(_) => {
                 ojas_capi::clear_last_error();
@@ -714,6 +724,27 @@ int32_t ojas_plugin_dispatch(uint64_t h, uint32_t op, const uint8_t* rq, size_t 
     }
 
     #[test]
+    fn external_memory_hook_surfaces_device_stats_without_affecting_heap_ceiling() {
+        let _serial = serial();
+        assert_eq!(ojas_engine_init(), 0);
+        // `get_alloc_stats()` invokes the registered external memory hook
+        // cleanly without panicking or recursing into the allocator.
+        let stats = gusset::get_alloc_stats();
+        let dev = ojas_capi::device_memory_stats();
+        assert_eq!(
+            stats.device_live_bytes,
+            usize::try_from(dev.device_live_bytes).unwrap_or(usize::MAX)
+        );
+        assert_eq!(
+            stats.unified_device_bytes,
+            usize::try_from(dev.unified_device_bytes).unwrap_or(usize::MAX)
+        );
+        assert_eq!(stats.parked_drops, dev.parked_drops);
+        // `host_live_bytes()` reads only the host heap atomic counter.
+        assert!(gusset::host_live_bytes() <= stats.peak_bytes);
+    }
+
+    #[test]
     fn set_model_root_rejects_oversized_lengths_before_slice_creation() {
         let _serial = serial();
         let buf = *b"/";
@@ -772,5 +803,155 @@ int32_t ojas_plugin_dispatch(uint64_t h, uint32_t op, const uint8_t* rq, size_t 
             ojas_capi::last_error()
         );
         assert_eq!(ojas_capi::last_error(), "");
+    }
+
+    #[test]
+    fn set_plugin_root_rejects_oversized_lengths_before_slice_creation() {
+        let _serial = serial();
+        let buf = *b"/";
+
+        for len in [
+            MAX_MODEL_ROOT_BYTES + 1,
+            (isize::MAX as usize) + 1,
+            usize::MAX,
+        ] {
+            ojas_capi::clear_last_error();
+            // SAFETY: `len > MAX_MODEL_ROOT_BYTES` is rejected before
+            // `std::slice::from_raw_parts` is called, so `buf` is never read
+            // past its 1-byte extent.
+            let rc = unsafe { ojas_set_plugin_root(buf.as_ptr(), len) };
+            assert_eq!(rc, -1, "len={len} must be rejected");
+            let err = ojas_capi::last_error();
+            assert!(!err.is_empty(), "len={len} must set a last error");
+            assert!(
+                err.contains(&MAX_MODEL_ROOT_BYTES.to_string()),
+                "len={len} error should mention the limit: {err}"
+            );
+        }
+
+        // Preserve empty/null/non-UTF-8 handling.
+        ojas_capi::clear_last_error();
+        // SAFETY: null pointer with zero length is explicitly allowed.
+        assert_eq!(unsafe { ojas_set_plugin_root(std::ptr::null(), 0) }, -1);
+        assert_eq!(
+            ojas_capi::last_error(),
+            "plugin root is empty or contains NUL"
+        );
+
+        ojas_capi::clear_last_error();
+        // SAFETY: non-null pointer with zero length returns an empty slice.
+        assert_eq!(unsafe { ojas_set_plugin_root(buf.as_ptr(), 0) }, -1);
+        assert_eq!(
+            ojas_capi::last_error(),
+            "plugin root is empty or contains NUL"
+        );
+
+        ojas_capi::clear_last_error();
+        // SAFETY: null pointer with non-zero length is rejected before reading.
+        assert_eq!(unsafe { ojas_set_plugin_root(std::ptr::null(), 1) }, -1);
+        assert_eq!(ojas_capi::last_error(), "plugin root pointer is null");
+
+        let bad_utf8 = [0xffu8];
+        ojas_capi::clear_last_error();
+        // SAFETY: `bad_utf8` is readable for 1 byte.
+        assert_eq!(
+            unsafe { ojas_set_plugin_root(bad_utf8.as_ptr(), bad_utf8.len()) },
+            -1
+        );
+        assert_eq!(ojas_capi::last_error(), "plugin root is not utf-8");
+
+        // Valid directory path continues to succeed and clear last error.
+        let dir = std::env::temp_dir();
+        let dir_str = dir.to_str().expect("temp_dir is valid UTF-8");
+        assert!(dir_str.len() <= MAX_MODEL_ROOT_BYTES);
+        // SAFETY: `dir_str` is readable for `dir_str.len()` bytes.
+        let rc = unsafe { ojas_set_plugin_root(dir_str.as_ptr(), dir_str.len()) };
+        assert_eq!(
+            rc,
+            0,
+            "valid directory should succeed: {}",
+            ojas_capi::last_error()
+        );
+        assert_eq!(ojas_capi::last_error(), "");
+    }
+
+    #[test]
+    fn set_cuda_plugin_rejects_oversized_lengths_before_slice_creation() {
+        let _serial = serial();
+        let buf = *b"/";
+
+        // Configure a valid plugin root so zero-length and valid-length paths
+        // exercise downstream validation rather than stopping at "not configured".
+        let dir = std::env::temp_dir();
+        let dir_str = dir.to_str().expect("temp_dir is valid UTF-8");
+        // SAFETY: `dir_str` is readable for `dir_str.len()` bytes.
+        assert_eq!(
+            unsafe { ojas_set_plugin_root(dir_str.as_ptr(), dir_str.len()) },
+            0
+        );
+
+        for len in [
+            MAX_MODEL_ROOT_BYTES + 1,
+            (isize::MAX as usize) + 1,
+            usize::MAX,
+        ] {
+            ojas_capi::clear_last_error();
+            // SAFETY: `len > MAX_MODEL_ROOT_BYTES` is rejected before
+            // `std::slice::from_raw_parts` is called, so `buf` is never read
+            // past its 1-byte extent.
+            let rc = unsafe { ojas_set_cuda_plugin(buf.as_ptr(), len) };
+            assert_eq!(rc, -1, "len={len} must be rejected");
+            let err = ojas_capi::last_error();
+            assert!(!err.is_empty(), "len={len} must set a last error");
+            assert!(
+                err.contains(&MAX_MODEL_ROOT_BYTES.to_string()),
+                "len={len} error should mention the limit: {err}"
+            );
+        }
+
+        // Preserve empty/null/non-UTF-8 handling.
+        ojas_capi::clear_last_error();
+        // SAFETY: null pointer with zero length is explicitly allowed.
+        assert_eq!(unsafe { ojas_set_cuda_plugin(std::ptr::null(), 0) }, -1);
+        assert_eq!(
+            ojas_capi::last_error(),
+            "cuda plugin: empty or invalid path"
+        );
+
+        ojas_capi::clear_last_error();
+        // SAFETY: non-null pointer with zero length returns an empty slice.
+        assert_eq!(unsafe { ojas_set_cuda_plugin(buf.as_ptr(), 0) }, -1);
+        assert_eq!(
+            ojas_capi::last_error(),
+            "cuda plugin: empty or invalid path"
+        );
+
+        ojas_capi::clear_last_error();
+        // SAFETY: null pointer with non-zero length is rejected before reading.
+        assert_eq!(unsafe { ojas_set_cuda_plugin(std::ptr::null(), 1) }, -1);
+        assert_eq!(ojas_capi::last_error(), "cuda plugin path pointer is null");
+
+        let bad_utf8 = [0xffu8];
+        ojas_capi::clear_last_error();
+        // SAFETY: `bad_utf8` is readable for 1 byte.
+        assert_eq!(
+            unsafe { ojas_set_cuda_plugin(bad_utf8.as_ptr(), bad_utf8.len()) },
+            -1
+        );
+        assert_eq!(ojas_capi::last_error(), "cuda plugin path is not utf-8");
+
+        // A valid-length relative path proceeds to normal filesystem verification.
+        let missing = "definitely_missing_cuda_plugin_test.so";
+        ojas_capi::clear_last_error();
+        // SAFETY: `missing` is readable for `missing.len()` bytes.
+        assert_eq!(
+            unsafe { ojas_set_cuda_plugin(missing.as_ptr(), missing.len()) },
+            -1
+        );
+        assert!(
+            ojas_capi::last_error().contains("missing file"),
+            "expected missing file error, got: {}",
+            ojas_capi::last_error()
+        );
     }
 }

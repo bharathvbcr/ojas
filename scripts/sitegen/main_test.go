@@ -208,6 +208,10 @@ const fixtureCaps = `{
     "metal_general_max_head_dim": 256,
     "wgpu_max_head_dim": 256
   },
+  "autocast_mode": {
+    "non_exhaustive": false,
+    "variants": ["Off", "Bf16", "F16", "Fp8"]
+  },
   "backends": {
     "implementations": {
       "cpu": {
@@ -238,6 +242,10 @@ const fixtureCaps = `{
     },
     "refusing_trait_defaults": ["group_norm_backward"],
     "total_methods": 120
+  },
+  "dtype": {
+    "non_exhaustive": true,
+    "variants": ["F32", "Bf16", "F16", "U32", "F64", "I8", "I16", "I32", "I64", "U8", "Bool", "Fp8E4M3", "Fp8E5M2"]
   },
   "extensions": [
     {
@@ -1592,6 +1600,48 @@ func TestReferenceCSSCopyButtonTargetSize(t *testing.T) {
 	for _, want := range []string{"grid-column: 1 / -1", "grid-row: 2", "min-width: 0", "border-radius: 0 0 .75rem .75rem"} {
 		if !strings.Contains(preRule, want) {
 			t.Errorf(".prose-ojas .code pre missing %q: %s", want, preRule)
+		}
+	}
+}
+
+func TestReferenceCSSProseOverflowWrap(t *testing.T) {
+	cssPath := "site/assets/reference.css"
+	raw, err := os.ReadFile(cssPath)
+	if err != nil {
+		raw, err = os.ReadFile(filepath.Join("..", "..", cssPath))
+	}
+	if err != nil {
+		t.Fatalf("read %s: %v", cssPath, err)
+	}
+	css := string(raw)
+
+	findRule := func(selector string) string {
+		t.Helper()
+		prefix := selector + " {"
+		for _, line := range strings.Split(css, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, prefix) {
+				return trimmed
+			}
+		}
+		t.Fatalf("missing CSS rule for %q in %s", selector, cssPath)
+		return ""
+	}
+
+	proseRule := findRule(".prose-ojas")
+	if !strings.Contains(proseRule, "overflow-wrap: break-word") {
+		t.Errorf(".prose-ojas missing overflow-wrap: break-word: %s", proseRule)
+	}
+
+	inlineCodeRule := findRule(".prose-ojas code")
+	if !strings.Contains(inlineCodeRule, "overflow-wrap: anywhere") {
+		t.Errorf(".prose-ojas code missing overflow-wrap: anywhere: %s", inlineCodeRule)
+	}
+
+	preCodeRule := findRule(".prose-ojas pre code")
+	for _, want := range []string{"overflow-wrap: normal", "white-space: pre"} {
+		if !strings.Contains(preCodeRule, want) {
+			t.Errorf(".prose-ojas pre code missing %q: %s", want, preCodeRule)
 		}
 	}
 }

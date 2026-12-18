@@ -19,9 +19,9 @@
 //!   hardware FMA (`aarch64` or `target_feature = "fma"`) and `acc + a * b`
 //!   elsewhere, matching `gemm.rs` and remaining independent of thread count.
 
+use ojas_core::shapes::LinearQDims;
 use ojas_core::{
-    bf16_to_f32, f32_to_bf16, AffineBits, AffineSpec, LinearQDims, Numerics, OjasError,
-    AFFINE_GROUP_SIZE,
+    bf16_to_f32, f32_to_bf16, AffineBits, AffineSpec, Numerics, OjasError, AFFINE_GROUP_SIZE,
 };
 
 use crate::pool::{scoped, Exec};

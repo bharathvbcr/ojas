@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use ojas_train::lappi::mock::ToyProvider;
 use ojas_train::lappi::recipe::{BETA1, EPS, WEIGHT_DECAY};
-use ojas_train::lappi::step::{AdamWHyper, StepProvider};
+use ojas_train::lappi::step::{AdamWConfig, StepProvider};
 
 #[test]
 #[ignore = "timing; run by hand"]
@@ -22,12 +22,13 @@ fn host_adamw_step_cost() {
                 *x = (((i + j) % 977) as f32 - 488.0) * 1e-3;
             }
         }
-        let h = AdamWHyper {
+        let h = AdamWConfig {
             lr: 1e-3,
             beta1: BETA1,
             beta2: 0.999,
             eps: EPS,
             grad_scale: 1.0,
+            weight_decay: 0.0,
         };
         let ones = vec![1.0; entries];
         let wd = vec![WEIGHT_DECAY; entries];

@@ -810,15 +810,23 @@ pub fn cuda_extended_specs() -> Vec<KernelSpec> {
                         ),
                     ),
                     let_f32(
-                        "deriv",
-                        binary(
-                            Add,
-                            binary(Mul, f32_lit(0.5), binary(Add, f32_lit(1.0), var("t"))),
+                        "sech2_term",
+                        select(
+                            binary(Eq, var("sech2"), f32_lit(0.0)),
+                            f32_lit(0.0),
                             binary(
                                 Mul,
                                 binary(Mul, f32_lit(0.5), var("x")),
                                 binary(Mul, var("sech2"), var("dinner")),
                             ),
+                        ),
+                    ),
+                    let_f32(
+                        "deriv",
+                        binary(
+                            Add,
+                            binary(Mul, f32_lit(0.5), binary(Add, f32_lit(1.0), var("t"))),
+                            var("sech2_term"),
                         ),
                     ),
                     store("y0", binary(Mul, var("g"), var("deriv"))),

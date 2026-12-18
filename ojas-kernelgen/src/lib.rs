@@ -94,28 +94,39 @@ mod tests {
         );
     }
 
+    const FORBIDDEN_CUDA_TOKENS: &[&str] = &[
+        "\0",
+        "#include",
+        "atomic",
+        "atomicAdd",
+        "__expf",
+        "__logf",
+        "__sinf",
+        "__cosf",
+        "__fdividef",
+        "rsqrtf",
+        "expf(",
+        "logf(",
+        "powf(",
+        "tanhf(",
+        "erff(",
+    ];
+
+    fn lint_cuda_source(cu: &str) -> Result<(), String> {
+        for &forbidden in FORBIDDEN_CUDA_TOKENS {
+            if cu.contains(forbidden) {
+                return Err(format!(
+                    "generated CUDA C contains forbidden token `{forbidden}`"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn cuda_output_is_include_free_and_lint_clean() {
         let cu = generate_cuda();
-        for forbidden in [
-            "\0",
-            "#include",
-            "atomic",
-            "atomicAdd",
-            "__expf",
-            "__logf",
-            "__sinf",
-            "__cosf",
-            "__fdividef",
-            "rsqrtf",
-            "expf(",
-            "logf(",
-        ] {
-            assert!(
-                !cu.contains(forbidden),
-                "generated CUDA C contains forbidden token `{forbidden}`"
-            );
-        }
+        lint_cuda_source(&cu).unwrap_or_else(|e| panic!("{e}"));
         assert!(
             cu.contains("qd_exp("),
             "generated CUDA C must use qd_exp from act_prelude!()"
@@ -124,6 +135,21 @@ mod tests {
             cu.contains("qd_log("),
             "generated CUDA C must use qd_log from act_prelude!()"
         );
+        for required in [
+            "QD_GEN_EXP2_J256_HI",
+            "QD_GEN_EXP2_J256_LO",
+            "qd_gen_exp_in_range_f64(",
+            "qd_gen_ln_wide(",
+            "qd_gen_pow(",
+            "qd_gen_tanh(",
+            "qd_gen_erf(",
+            "qd_gen_gelu_tanh_bwd_scalar(",
+        ] {
+            assert!(
+                cu.contains(required),
+                "generated CUDA C must contain `{required}`"
+            );
+        }
         let entries = cuda_entry_names(&all_specs());
         assert!(
             entries.len() >= 38,
@@ -134,6 +160,21 @@ mod tests {
             assert!(
                 cu.contains(&format!("void {entry}(")),
                 "missing CUDA entry `{entry}`"
+            );
+        }
+    }
+
+    #[test]
+    fn cuda_lint_rejects_libdevice_math_tokens() {
+        let clean = generate_cuda();
+        assert!(lint_cuda_source(&clean).is_ok());
+        for bad in ["expf(", "logf(", "powf(", "tanhf(", "erff("] {
+            let poisoned = format!("{clean}\n// {bad}x)");
+            let err =
+                lint_cuda_source(&poisoned).expect_err(&format!("CUDA lint must reject `{bad}`"));
+            assert!(
+                err.contains(bad),
+                "expected error mentioning `{bad}`, got: {err}"
             );
         }
     }
@@ -371,5 +412,213 @@ mod tests {
                 .unwrap(),
             1e-6,
         );
+    }
+
+    #[test]
+    fn gelu_tanh_backward_large_inputs_do_not_produce_nan() {
+        let xs = [1e20f32, -1e20, 1e38, -1e38, 100.0, -100.0];
+        let gs = [1.5f32, -2.0, 0.5, 3.0, -1.0, 2.5];
+        let mut out = [0.0f32; 6];
+        let fault = generated_host::host_gelu_tanh_bwd(&xs, &gs, &mut out);
+        assert!(
+            !fault,
+            "gelu_tanh_backward must not fault on large finite inputs"
+        );
+        // For large positive x, d/dx gelu_tanh(x) == 1.0 -> dx == g.
+        // For large negative x, d/dx gelu_tanh(x) == 0.0 -> dx == 0.0.
+        assert_eq!(out[0], 1.5);
+        assert_eq!(out[1], 0.0);
+        assert_eq!(out[2], 0.5);
+        assert_eq!(out[3], 0.0);
+        assert_eq!(out[4], -1.0);
+        assert_eq!(out[5], 0.0);
+    }
+
+    #[test]
+    fn exp2_j256_bits_matches_ojas_core() {
+        let core_src = include_str!("../../ojas-core/src/exp2_j256.rs");
+        let mut core_pairs = Vec::with_capacity(256);
+        for line in core_src.lines() {
+            let mut rest = line;
+            let mut vals = Vec::new();
+            while let Some(idx) = rest.find("f64::from_bits(0x") {
+                let hex_start = idx + "f64::from_bits(0x".len();
+                let hex_end = hex_start + rest[hex_start..].find(')').expect("closing paren");
+                let v = u64::from_str_radix(&rest[hex_start..hex_end], 16).expect("hex u64");
+                vals.push(v);
+                rest = &rest[hex_end + 1..];
+            }
+            if vals.len() == 2 {
+                core_pairs.push((vals[0], vals[1]));
+            }
+        }
+        assert_eq!(core_pairs.len(), 256);
+        assert_eq!(core_pairs.as_slice(), &emit_cuda::EXP2_J256_BITS);
+    }
+
+    #[test]
+    fn host_pow_tanh_erf_and_gelu_tanh_bwd_match_ojas_core_to_zero_ulp() {
+        use ojas_core::{erf_exact, gelu_tanh_backward_exact, pow_exact, tanh_exact};
+
+        // Edge cases, subnormals, negative bases with integer/fractional exponents, and random pairs.
+        let bases = [
+            0.0f32,
+            -0.0,
+            f32::from_bits(1),           // smallest positive subnormal
+            f32::from_bits(0x8000_0001), // smallest negative subnormal
+            f32::from_bits(0x007f_ffff), // largest subnormal
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            1e-20,
+            -1e-20,
+            0.25,
+            -0.25,
+            0.5,
+            -0.5,
+            1.0,
+            -1.0,
+            1.5,
+            -1.5,
+            2.0,
+            -2.0,
+            std::f32::consts::PI,
+            -std::f32::consts::PI,
+            100.0,
+            -100.0,
+            1e20,
+            -1e20,
+            f32::MAX,
+            f32::MIN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+        let exponents = [
+            0.0f32,
+            -0.0,
+            1.0,
+            -1.0,
+            2.0,
+            -2.0,
+            3.0,
+            -3.0,
+            4.0,
+            -4.0,
+            0.5,
+            -0.5,
+            1.5,
+            -1.5,
+            2.5,
+            -2.5,
+            16_777_215.0,
+            -16_777_215.0,
+            16_777_216.0,
+            -16_777_216.0,
+            100.0,
+            -100.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+        for &x in &bases {
+            for &p in &exponents {
+                let got = generated_host::host_pow(x, p);
+                let want = pow_exact(x, p);
+                if want.is_nan() {
+                    assert!(got.is_nan(), "pow({x:e}, {p:e}): got {got}, want NaN");
+                } else {
+                    assert_eq!(
+                        got.to_bits(),
+                        want.to_bits(),
+                        "pow({x:e}, {p:e}): got {got:e} ({:#010x}), want {want:e} ({:#010x})",
+                        got.to_bits(),
+                        want.to_bits()
+                    );
+                }
+            }
+        }
+
+        // Deterministic SplitMix64 sweep of 2048 random (x, p) pairs.
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut next_u32 = || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            ((z ^ (z >> 31)) >> 32) as u32
+        };
+        for _ in 0..2048 {
+            let x = f32::from_bits(next_u32());
+            let p = ((next_u32() as f64 / u32::MAX as f64) * 16.0 - 8.0) as f32;
+            let got = generated_host::host_pow(x, p);
+            let want = pow_exact(x, p);
+            if want.is_nan() {
+                assert!(got.is_nan(), "pow({x:e}, {p:e}): got {got}, want NaN");
+            } else {
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "pow({x:e}, {p:e}): got {got:e} ({:#010x}), want {want:e} ({:#010x})",
+                    got.to_bits(),
+                    want.to_bits()
+                );
+            }
+        }
+
+        // tanh and erf 0-ULP parity with ojas_core::tanh_exact / erf_exact.
+        for &x in &bases {
+            let got_t = generated_host::host_tanh(x);
+            let want_t = tanh_exact(x);
+            if want_t.is_nan() {
+                assert!(got_t.is_nan(), "tanh({x:e}): got {got_t}, want NaN");
+            } else {
+                assert_eq!(
+                    got_t.to_bits(),
+                    want_t.to_bits(),
+                    "tanh({x:e}): got {got_t:e}, want {want_t:e}"
+                );
+            }
+            let got_e = generated_host::host_erf(x);
+            let want_e = erf_exact(x);
+            if want_e.is_nan() {
+                assert!(got_e.is_nan(), "erf({x:e}): got {got_e}, want NaN");
+            } else {
+                assert_eq!(
+                    got_e.to_bits(),
+                    want_e.to_bits(),
+                    "erf({x:e}): got {got_e:e}, want {want_e:e}"
+                );
+            }
+        }
+
+        // gelu_tanh_bwd overflow guard on large finite inputs (must not form 0 * +Inf = NaN).
+        let large_x = [
+            -f32::MAX,
+            -1e20,
+            -100.0,
+            -10.0,
+            -1.0,
+            0.0,
+            1.0,
+            10.0,
+            100.0,
+            1e20,
+            f32::MAX,
+        ];
+        let gs = [1.0f32; 11];
+        let mut out = [0.0f32; 11];
+        let fault = generated_host::host_gelu_tanh_bwd(&large_x, &gs, &mut out);
+        assert!(
+            !fault,
+            "gelu_tanh_bwd must not fault on large finite inputs: {out:?}"
+        );
+        for (&x, &got) in large_x.iter().zip(&out) {
+            let want = gelu_tanh_backward_exact(x, 1.0);
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "gelu_tanh_bwd({x:e}, 1.0): got {got:e}, want {want:e}"
+            );
+        }
     }
 }
