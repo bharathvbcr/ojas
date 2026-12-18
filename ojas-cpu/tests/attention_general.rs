@@ -271,6 +271,7 @@ impl Built {
             causal: c.causal,
             window: c.window,
             bias: self.bias.as_ref(),
+            mask: None,
             key_lens: self.lens.as_ref(),
             cu_seqlens: None,
             scale: c.scale,
