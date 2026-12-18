@@ -552,7 +552,6 @@ pub const METAL_SUPPORTED_OPS: &[&str] = &[
     "cached_attention_forward",
     "kv_cache_write",
     "dequant_affine_bf16",
-    "dequant_fp8_bf16",
     "linear_q_forward",
     "linear_q_backward_input",
     "argmax_rows",
@@ -604,6 +603,26 @@ pub const METAL_STRICT_EXACT_SUPPORTED_OPS: &[&str] = &[
     "autocast_region",
 ];
 
+/// Structured Metal numerics metadata for benchmark and parity reports.
+///
+/// Records Apple GPU subnormal flush-to-zero behavior and the exact/supported
+/// op scope so cross-backend parity reports can flag subnormal-sensitive diffs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MetalNumericsMetadata {
+    /// Requested `BackendCore::numerics` mode (`Numerics::Fast` or `Numerics::Exact`).
+    pub numerics: Numerics,
+    /// Hardware subnormal handling mode (`SubnormalMode::FlushToZero` on Apple GPU).
+    pub subnormals: ojas_core::SubnormalMode,
+    /// Convenience boolean indicating whether subnormals are flushed to zero.
+    pub subnormals_flushed_to_zero: bool,
+    /// Ops covered by fixed-order exact kernels in this configuration.
+    pub exact_ops: &'static [&'static str],
+    /// Ops supported by `MetalBackend` in this configuration.
+    pub supported_ops: &'static [&'static str],
+    /// Human-readable caveat describing subnormal FTZ and `Numerics::Exact` scope.
+    pub caveat: &'static str,
+}
+
 impl MetalBackend {
     /// Capability descriptor for a [`MetalBackend`] configured with `numerics`
     /// and `conv2d_tensorops`.
@@ -644,6 +663,30 @@ impl MetalBackend {
         conv2d_tensorops: Conv2dTensorOps,
     ) -> BackendCapabilities {
         Self::capabilities_for(mode.backend_numerics(), conv2d_tensorops)
+    }
+
+    /// Structured Metal numerics metadata for benchmark and numerical parity
+    /// reports, recording Apple GPU subnormal flush-to-zero behavior and the
+    /// exact/supported op scope under the requested mode.
+    pub const fn benchmark_numerics_metadata(
+        numerics: Numerics,
+        conv2d_tensorops: Conv2dTensorOps,
+    ) -> MetalNumericsMetadata {
+        let caps = Self::capabilities_for(numerics, conv2d_tensorops);
+        MetalNumericsMetadata {
+            numerics,
+            subnormals: caps.subnormals,
+            subnormals_flushed_to_zero: matches!(
+                caps.subnormals,
+                ojas_core::SubnormalMode::FlushToZero
+            ),
+            exact_ops: caps.exact_ops,
+            supported_ops: caps.supported_ops,
+            caveat: "Apple GPU fixed-order GEMMs flush subnormal values (operands, products, \
+                     and results) to zero under Numerics::Exact, and cover only linear_* plus \
+                     non-depthwise conv2d_forward; subnormal-sensitive parity diffs against \
+                     CPU Exact are expected.",
+        }
     }
 
     /// Open the default Metal device on its own thread. Off macOS, or without
@@ -6563,15 +6606,15 @@ impl BackendModule for MetalBackend {
         const OP: &str = "dequant_affine_bf16";
         let dims = ojas_core::shapes::dequant_affine_bf16_dims(packed, scales, biases, spec)?;
         if spec.group_size() != ojas_core::AFFINE_GROUP_SIZE {
-            let _ = self.arg(OP, packed, DType::U32)?;
-            let _ = self.arg(OP, scales, DType::Bf16)?;
-            let _ = self.arg(OP, biases, DType::Bf16)?;
-            let ph = self.download(packed)?;
-            let sh = self.download(scales)?;
-            let bh = self.download(biases)?;
-            let q = ojas_core::AffineQuantized::from_parts(spec, dims.rows, dims.cols, ph, sh, bh)?;
-            let out_h = ojas_core::dequantize_affine_bf16(&q, &self.budget)?;
-            return self.upload(&out_h);
+            return Err(OjasError::Unsupported {
+                op: OP,
+                detail: format!(
+                    "ojas-metal has no native Metal kernel for affine group_size={} \
+                     (only group_size={} is supported on Metal); refusing silent CPU download",
+                    spec.group_size(),
+                    ojas_core::AFFINE_GROUP_SIZE,
+                ),
+            });
         }
         let operands = [
             ("packed", self.arg(OP, packed, DType::U32)?),
@@ -6630,12 +6673,12 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("dequant_fp8_bf16")?;
         const OP: &str = "dequant_fp8_bf16";
         let _dims = ojas_core::shapes::dequant_fp8_bf16_dims(data, scales, spec)?;
-        let _ = self.arg(OP, data, DType::Fp8E4M3)?;
-        let _ = self.arg(OP, scales, DType::Bf16)?;
-        let dh = self.download(data)?;
-        let sh = self.download(scales)?;
-        let out_h = ojas_core::dequantize_fp8_bf16_tensors(&dh, &sh, spec, &self.budget)?;
-        self.upload(&out_h)
+        Err(OjasError::Unsupported {
+            op: OP,
+            detail: "ojas-metal has no native Metal FP8 dequantization kernel; \
+                     refusing silent CPU download"
+                .to_string(),
+        })
     }
 
     fn linear_q_forward(
@@ -9601,6 +9644,71 @@ mod portable_tests {
                 .conv2d_tensorops(),
             Conv2dTensorOps::Off
         );
+    }
+
+    #[test]
+    fn non_64_affine_and_fp8_dequant_refuse_unsupported_without_host_download() {
+        let b = dummy_backend();
+        let budget = b.budget();
+
+        // Non-64 affine group sizes must fail closed with OjasError::Unsupported
+        // instead of downloading tensors to host CPU.
+        for &gs in &[32usize, 128, 256] {
+            for &bits in &[4u32, 8u32] {
+                let spec = ojas_core::AffineSpec::new(bits, gs).unwrap();
+                let words = spec.words_per_group();
+                let packed = Tensor::from_u32(&vec![0u32; words], &[1, words], budget).unwrap();
+                let scales = Tensor::from_bf16_bits(&[0x3f80u16], &[1, 1], budget).unwrap();
+                let biases = Tensor::from_bf16_bits(&[0u16], &[1, 1], budget).unwrap();
+                let err = b
+                    .dequant_affine_bf16(&packed, &scales, &biases, spec)
+                    .expect_err("non-64 affine dequant must fail closed");
+                match err {
+                    OjasError::Unsupported { op, detail } => {
+                        assert_eq!(op, "dequant_affine_bf16");
+                        assert!(
+                            detail.contains("refusing silent CPU download"),
+                            "unexpected detail: {detail}"
+                        );
+                    }
+                    other => panic!("expected OjasError::Unsupported, got {other:?}"),
+                }
+            }
+        }
+
+        // FP8 dequantization must fail closed with OjasError::Unsupported and must
+        // not appear in METAL_SUPPORTED_OPS.
+        assert!(
+            !METAL_SUPPORTED_OPS.contains(&"dequant_fp8_bf16"),
+            "dequant_fp8_bf16 must not be listed as supported without a native Metal kernel"
+        );
+        let fp8_spec = ojas_core::Fp8Spec::g64();
+        let data = Tensor::from_fp8_e4m3_bits(&[0u8; 64], &[1, 64], budget).unwrap();
+        let scales = Tensor::from_bf16_bits(&[0x3f80u16], &[1, 1], budget).unwrap();
+        let err = b
+            .dequant_fp8_bf16(&data, &scales, fp8_spec)
+            .expect_err("fp8 dequant must fail closed");
+        match err {
+            OjasError::Unsupported { op, detail } => {
+                assert_eq!(op, "dequant_fp8_bf16");
+                assert!(
+                    detail.contains("refusing silent CPU download"),
+                    "unexpected detail: {detail}"
+                );
+            }
+            other => panic!("expected OjasError::Unsupported, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn benchmark_numerics_metadata_records_subnormal_ftz_and_exact_scope() {
+        let meta = MetalBackend::benchmark_numerics_metadata(Numerics::Exact, Conv2dTensorOps::Off);
+        assert_eq!(meta.numerics, Numerics::Exact);
+        assert_eq!(meta.subnormals, ojas_core::SubnormalMode::FlushToZero);
+        assert!(meta.subnormals_flushed_to_zero);
+        assert_eq!(meta.exact_ops, METAL_EXACT_OPS);
+        assert_eq!(meta.supported_ops, METAL_STRICT_EXACT_SUPPORTED_OPS);
+        assert!(meta.caveat.contains("subnormal"));
     }
 
     #[test]
