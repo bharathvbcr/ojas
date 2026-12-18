@@ -648,12 +648,12 @@ let pw_len = pw(1u);
 let has_weight = pw(2u);
 let has_mask = pw(3u);
 var dom_ok = true;
-var active = true;
+var is_active = true;
 if (has_mask != 0u) {
 let mv = x4[i];
 report(mv);
 if (mv < 0.0) { dom_ok = false; }
-if (mv == 0.0) { active = false; }
+if (mv == 0.0) { is_active = false; }
 }
 var pw_v = 1.0;
 if (pw_len != 0u) {
@@ -681,7 +681,7 @@ if (t != 1.0) {
 if (p == 1.0) { term2 = gen_nan(); } else { term2 = (1.0 - t) * log(1.0 - p); }
 }
 let loss_i = select(gen_nan(), -w_v * (term1 + term2), pt_ok);
-let out_v = select(select(gen_nan(), 0.0, dom_ok), loss_i, active);
+let out_v = select(select(gen_nan(), 0.0, dom_ok), loss_i, is_active);
 report(out_v);
 y0[i] = out_v;
 }
@@ -703,12 +703,12 @@ for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {
 let i = start + j * 256u + lid.x;
 if (i < n) {
 var dom_ok = true;
-var active = true;
+var is_active = true;
 if (has_mask != 0u) {
 let mv = x4[i];
 report(mv);
 if (mv < 0.0) { dom_ok = false; }
-if (mv == 0.0) { active = false; }
+if (mv == 0.0) { is_active = false; }
 }
 var pw_v = 1.0;
 if (pw_len != 0u) {
@@ -736,7 +736,7 @@ if (t != 1.0) {
 if (p == 1.0) { term2 = gen_nan(); } else { term2 = (1.0 - t) * log(1.0 - p); }
 }
 let loss_i = select(gen_nan(), -w_v * (term1 + term2), pt_ok);
-if (active) {
+if (is_active) {
 report(loss_i);
 acc_s = acc_s + loss_i;
 acc_c = acc_c + 1.0;
@@ -766,12 +766,12 @@ let has_mask = pw(3u);
 let grad_mode = pw(4u);
 let scale = pf(5u);
 var dom_ok = true;
-var active = true;
+var is_active = true;
 if (has_mask != 0u) {
 let mv = x4[i];
 report(mv);
 if (mv < 0.0) { dom_ok = false; }
-if (mv == 0.0) { active = false; }
+if (mv == 0.0) { is_active = false; }
 }
 var pw_v = 1.0;
 if (pw_len != 0u) {
@@ -801,7 +801,7 @@ let pt_ok = dom_ok && p > 0.0 && p < 1.0 && t >= 0.0 && t <= 1.0;
 let num = (1.0 - t) * p - pw_v * t * (1.0 - p);
 let den = p * (1.0 - p);
 let d_i = select(gen_nan(), num / den, pt_ok);
-let out_v = select(select(gen_nan(), 0.0, dom_ok), d_i * w_v * g_v * scale, active);
+let out_v = select(select(gen_nan(), 0.0, dom_ok), d_i * w_v * g_v * scale, is_active);
 report(out_v);
 y0[i] = out_v;
 }
@@ -816,12 +816,12 @@ let pw_len = pw(1u);
 let has_weight = pw(2u);
 let has_mask = pw(3u);
 var dom_ok = true;
-var active = true;
+var is_active = true;
 if (has_mask != 0u) {
 let mv = x4[i];
 report(mv);
 if (mv < 0.0) { dom_ok = false; }
-if (mv == 0.0) { active = false; }
+if (mv == 0.0) { is_active = false; }
 }
 var pw_v = 1.0;
 if (pw_len != 0u) {
@@ -844,7 +844,7 @@ let log_term = max_neg_x + log(1.0 + exp(-abs(x)));
 let log_weight = 1.0 + (pw_v - 1.0) * t;
 let raw_loss = (1.0 - t) * x + log_weight * log_term;
 let loss_i = select(gen_nan(), w_v * raw_loss, dom_ok);
-let out_v = select(select(gen_nan(), 0.0, dom_ok), loss_i, active);
+let out_v = select(select(gen_nan(), 0.0, dom_ok), loss_i, is_active);
 report(out_v);
 y0[i] = out_v;
 }
@@ -866,12 +866,12 @@ for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {
 let i = start + j * 256u + lid.x;
 if (i < n) {
 var dom_ok = true;
-var active = true;
+var is_active = true;
 if (has_mask != 0u) {
 let mv = x4[i];
 report(mv);
 if (mv < 0.0) { dom_ok = false; }
-if (mv == 0.0) { active = false; }
+if (mv == 0.0) { is_active = false; }
 }
 var pw_v = 1.0;
 if (pw_len != 0u) {
@@ -894,7 +894,7 @@ let log_term = max_neg_x + log(1.0 + exp(-abs(x)));
 let log_weight = 1.0 + (pw_v - 1.0) * t;
 let raw_loss = (1.0 - t) * x + log_weight * log_term;
 let loss_i = select(gen_nan(), w_v * raw_loss, dom_ok);
-if (active) {
+if (is_active) {
 report(loss_i);
 acc_s = acc_s + loss_i;
 acc_c = acc_c + 1.0;
@@ -924,12 +924,12 @@ let has_mask = pw(3u);
 let grad_mode = pw(4u);
 let scale = pf(5u);
 var dom_ok = true;
-var active = true;
+var is_active = true;
 if (has_mask != 0u) {
 let mv = x4[i];
 report(mv);
 if (mv < 0.0) { dom_ok = false; }
-if (mv == 0.0) { active = false; }
+if (mv == 0.0) { is_active = false; }
 }
 var pw_v = 1.0;
 if (pw_len != 0u) {
@@ -963,7 +963,7 @@ let e = exp(x);
 sig = e / (1.0 + e);
 }
 let d_i = select(gen_nan(), sig * (1.0 + (pw_v - 1.0) * t) - pw_v * t, dom_ok);
-let out_v = select(select(gen_nan(), 0.0, dom_ok), d_i * w_v * g_v * scale, active);
+let out_v = select(select(gen_nan(), 0.0, dom_ok), d_i * w_v * g_v * scale, is_active);
 report(out_v);
 y0[i] = out_v;
 }

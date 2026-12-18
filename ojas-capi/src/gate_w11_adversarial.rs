@@ -141,10 +141,14 @@ fn the_call_table_covers_every_op() {
     // `cached_attention_forward_with_bias`: a compute op named nowhere in
     // this file, so it is polled like `cached_attention_forward` and
     // `refused` rises by one. `paged_kv_copy_blocks` (polled, refused
-    // before any write) likewise.
+    // before any write) likewise. 194 since #287's four BCE-with-options ops
+    // (`bce_loss_with_opts_{forward,backward}`,
+    // `bce_with_logits_with_opts_{forward,backward}`): compute ops named
+    // nowhere in this file, polled like `bce_loss_forward`, so `refused`
+    // rises by four.
     assert_eq!(
         ops.len(),
-        189,
+        194,
         "op count changed: pin the new op's admission"
     );
 }
@@ -245,8 +249,9 @@ fn a_tripped_gate_refuses_polling_ops_without_repolling_and_keeps_commit_ops_ope
     // `cached_attention_forward_with_bias`, `paged_kv_copy_blocks`): outside
     // commit phase `download` and `lend_host` poll before `adamw_step`
     // latches commit phase, while `sync` runs after `adamw_step` so it stays
-    // uninterruptible -> 189 - 3 = 186 refused in this sweep order.
-    assert_eq!(refused, 186);
+    // uninterruptible; with #287's four BCE-with-options ops that is
+    // 194 - 3 = 191 refused in this sweep order.
+    assert_eq!(refused, 191);
     assert_eq!(
         polls.load(Ordering::SeqCst),
         1,

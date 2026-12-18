@@ -142,6 +142,7 @@ impl CpuBackend {
                 Numerics::Exact => BACKEND_OP_METHODS,
                 Numerics::Fast => &[],
             },
+            subnormals: ojas_core::SubnormalMode::Preserve,
         }
     }
 

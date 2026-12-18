@@ -8,7 +8,7 @@
 
 use ojas_core::shapes::{BroadcastDims, CeDims, ReduceDims, RmsDims};
 use ojas_core::{
-    exp_exact, exp_f64, ln_exact, ln_f64, log1p_exact, log1p_f64, mix_seed_stream, pow_exact,
+    exp_exact, exp_f64, ln_exact, ln_f64, log1p_f64, mix_seed_stream, pow_exact,
     splitmix64_counter, Budget, LossReduction, OjasError, Scratch, Tensor,
 };
 

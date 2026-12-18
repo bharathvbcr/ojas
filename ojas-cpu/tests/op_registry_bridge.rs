@@ -708,6 +708,9 @@ fn recurrent_ops_preserve_validation_and_shape_error_messages() {
             )
             .unwrap_err();
         assert_shape_error(bad_weights, expected_op, weight_msg);
+    }
+}
+
 #[test]
 fn bridge_bce_matches_exact_golden_bits_and_refuses_invalid_probabilities() {
     let budget = Budget::new(1 << 20);

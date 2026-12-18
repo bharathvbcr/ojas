@@ -153,12 +153,11 @@ impl Fp8TensorScale {
     fn new(history_len: usize) -> Result<Self, OjasError> {
         let mut amax_history = Vec::new();
         if amax_history.try_reserve_exact(history_len).is_err() {
-            return Err(OjasError::CapacityExceeded {
-                requested: (history_len * std::mem::size_of::<f32>()) as u64,
-                cap: 0,
-                live: 0,
-                detail: None,
-            });
+            return Err(OjasError::capacity_exceeded(
+                (history_len * std::mem::size_of::<f32>()) as u64,
+                0,
+                0,
+            ));
         }
         amax_history.resize(history_len, 0.0);
         Ok(Self {
@@ -1242,6 +1241,22 @@ pub const AUTOCAST_DTYPE_BOUNDARY_POLICY: &[(&str, AutocastDtypeBoundary)] = &[
     ("bce_loss_forward", AutocastDtypeBoundary::F32Boundary),
     ("bce_loss_backward", AutocastDtypeBoundary::F32Boundary),
     (
+        "bce_loss_with_opts_forward",
+        AutocastDtypeBoundary::F32Boundary,
+    ),
+    (
+        "bce_loss_with_opts_backward",
+        AutocastDtypeBoundary::F32Boundary,
+    ),
+    (
+        "bce_with_logits_with_opts_forward",
+        AutocastDtypeBoundary::F32Boundary,
+    ),
+    (
+        "bce_with_logits_with_opts_backward",
+        AutocastDtypeBoundary::F32Boundary,
+    ),
+    (
         "bce_with_logits_forward",
         AutocastDtypeBoundary::F32Boundary,
     ),
@@ -1265,6 +1280,11 @@ pub const AUTOCAST_DTYPE_BOUNDARY_POLICY: &[(&str, AutocastDtypeBoundary)] = &[
     ("dequant_affine_bf16", AutocastDtypeBoundary::ControlOrCast),
     ("dequant_fp8_bf16", AutocastDtypeBoundary::ControlOrCast),
     ("paged_kv_cache_write", AutocastDtypeBoundary::F32Boundary),
+    ("paged_kv_copy_blocks", AutocastDtypeBoundary::StorageOrView),
+    (
+        "cached_attention_forward_with_bias",
+        AutocastDtypeBoundary::MatmulClass,
+    ),
     (
         "paged_attention_forward",
         AutocastDtypeBoundary::MatmulClass,
@@ -1499,12 +1519,11 @@ impl<B: Backend> Autocast<B> {
         let history_len = table.config.history_len;
         if !table.entries.contains_key(key) {
             if table.entries.len() >= MAX_FP8_TRACKED_TENSORS {
-                return Err(OjasError::CapacityExceeded {
-                    requested: 1,
-                    cap: MAX_FP8_TRACKED_TENSORS as u64,
-                    live: table.entries.len() as u64,
-                    detail: None,
-                });
+                return Err(OjasError::capacity_exceeded(
+                    1,
+                    MAX_FP8_TRACKED_TENSORS as u64,
+                    table.entries.len() as u64,
+                ));
             }
             let entry = Fp8TensorScale::new(history_len)?;
             table.entries.insert(key.to_string(), entry);
@@ -7206,6 +7225,64 @@ mod tests {
             )
         }
 
+        fn bce_loss_with_opts_forward(
+            &self,
+            pred: &Tensor,
+            target: &Tensor,
+            _opts: crate::BceOpts<'_>,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "bce_loss_with_opts_forward",
+                &[pred, target],
+                &[1],
+                self.budget(),
+            )
+        }
+
+        fn bce_loss_with_opts_backward(
+            &self,
+            pred: &Tensor,
+            target: &Tensor,
+            _grad_output: Option<&Tensor>,
+            _opts: crate::BceOpts<'_>,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "bce_loss_with_opts_backward",
+                &[pred, target],
+                pred.shape(),
+                self.budget(),
+            )
+        }
+
+        fn bce_with_logits_with_opts_forward(
+            &self,
+            logits: &Tensor,
+            target: &Tensor,
+            _opts: crate::BceOpts<'_>,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "bce_with_logits_with_opts_forward",
+                &[logits, target],
+                &[1],
+                self.budget(),
+            )
+        }
+
+        fn bce_with_logits_with_opts_backward(
+            &self,
+            logits: &Tensor,
+            target: &Tensor,
+            _grad_output: Option<&Tensor>,
+            _opts: crate::BceOpts<'_>,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "bce_with_logits_with_opts_backward",
+                &[logits, target],
+                logits.shape(),
+                self.budget(),
+            )
+        }
+
         fn kl_div_forward(
             &self,
             log_probs: &Tensor,
@@ -9670,6 +9747,26 @@ mod tests {
             "bce_loss_backward" => vec![ac.bce_loss_backward(half_a, half_b)?],
             "bce_with_logits_forward" => vec![ac.bce_with_logits_forward(half_a, half_b)?],
             "bce_with_logits_backward" => vec![ac.bce_with_logits_backward(half_a, half_b)?],
+            "bce_loss_with_opts_forward" => {
+                vec![ac.bce_loss_with_opts_forward(half_a, half_b, crate::BceOpts::default())?]
+            }
+            "bce_loss_with_opts_backward" => vec![ac.bce_loss_with_opts_backward(
+                half_a,
+                half_b,
+                None,
+                crate::BceOpts::default(),
+            )?],
+            "bce_with_logits_with_opts_forward" => vec![ac.bce_with_logits_with_opts_forward(
+                half_a,
+                half_b,
+                crate::BceOpts::default(),
+            )?],
+            "bce_with_logits_with_opts_backward" => vec![ac.bce_with_logits_with_opts_backward(
+                half_a,
+                half_b,
+                None,
+                crate::BceOpts::default(),
+            )?],
             "kl_div_forward" => vec![ac.kl_div_forward(half_a, half_b)?],
             "kl_div_backward" => vec![ac.kl_div_backward(half_a, half_b)?],
             "nll_loss_forward" => vec![ac.nll_loss_forward(half_a, u32_ids, None)?],

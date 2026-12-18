@@ -556,12 +556,12 @@ fn emit_bce_opts_fwd_wgsl(out: &mut String, spec: &KernelSpec, from_logits: bool
              let has_weight = pw(2u);\n\
              let has_mask = pw(3u);\n\
              var dom_ok = true;\n\
-             var active = true;\n\
+             var is_active = true;\n\
              if (has_mask != 0u) {{\n\
                  let mv = x4[i];\n\
                  report(mv);\n\
                  if (mv < 0.0) {{ dom_ok = false; }}\n\
-                 if (mv == 0.0) {{ active = false; }}\n\
+                 if (mv == 0.0) {{ is_active = false; }}\n\
              }}\n\
              var pw_v = 1.0;\n\
              if (pw_len != 0u) {{\n\
@@ -576,7 +576,7 @@ fn emit_bce_opts_fwd_wgsl(out: &mut String, spec: &KernelSpec, from_logits: bool
                  if (w_v < 0.0) {{ dom_ok = false; }}\n\
              }}\n\
              {body}\n\
-             let out_v = select(select(gen_nan(), 0.0, dom_ok), loss_i, active);\n\
+             let out_v = select(select(gen_nan(), 0.0, dom_ok), loss_i, is_active);\n\
              report(out_v);\n\
              y0[i] = out_v;\n\
          }}\n",
@@ -608,12 +608,12 @@ fn emit_bce_opts_fwd_wgsl(out: &mut String, spec: &KernelSpec, from_logits: bool
                  let i = start + j * 256u + lid.x;\n\
                  if (i < n) {{\n\
                      var dom_ok = true;\n\
-                     var active = true;\n\
+                     var is_active = true;\n\
                      if (has_mask != 0u) {{\n\
                          let mv = x4[i];\n\
                          report(mv);\n\
                          if (mv < 0.0) {{ dom_ok = false; }}\n\
-                         if (mv == 0.0) {{ active = false; }}\n\
+                         if (mv == 0.0) {{ is_active = false; }}\n\
                      }}\n\
                      var pw_v = 1.0;\n\
                      if (pw_len != 0u) {{\n\
@@ -628,7 +628,7 @@ fn emit_bce_opts_fwd_wgsl(out: &mut String, spec: &KernelSpec, from_logits: bool
                          if (w_v < 0.0) {{ dom_ok = false; }}\n\
                      }}\n\
                      {body}\n\
-                     if (active) {{\n\
+                     if (is_active) {{\n\
                          report(loss_i);\n\
                          acc_s = acc_s + loss_i;\n\
                          acc_c = acc_c + 1.0;\n\
@@ -689,12 +689,12 @@ fn emit_bce_opts_bwd_wgsl(out: &mut String, spec: &KernelSpec, from_logits: bool
              let grad_mode = pw(4u);\n\
              let scale = pf(5u);\n\
              var dom_ok = true;\n\
-             var active = true;\n\
+             var is_active = true;\n\
              if (has_mask != 0u) {{\n\
                  let mv = x4[i];\n\
                  report(mv);\n\
                  if (mv < 0.0) {{ dom_ok = false; }}\n\
-                 if (mv == 0.0) {{ active = false; }}\n\
+                 if (mv == 0.0) {{ is_active = false; }}\n\
              }}\n\
              var pw_v = 1.0;\n\
              if (pw_len != 0u) {{\n\
@@ -717,7 +717,7 @@ fn emit_bce_opts_bwd_wgsl(out: &mut String, spec: &KernelSpec, from_logits: bool
                  report(g_v);\n\
              }}\n\
              {deriv}\n\
-             let out_v = select(select(gen_nan(), 0.0, dom_ok), d_i * w_v * g_v * scale, active);\n\
+             let out_v = select(select(gen_nan(), 0.0, dom_ok), d_i * w_v * g_v * scale, is_active);\n\
              report(out_v);\n\
              y0[i] = out_v;\n\
          }}\n",

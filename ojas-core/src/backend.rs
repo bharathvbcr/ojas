@@ -98,15 +98,34 @@ pub enum Numerics {
     Fast,
 }
 
+/// How a backend handles IEEE-754 `f32` subnormal values under
+/// [`Numerics::Exact`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SubnormalMode {
+    /// IEEE-754 subnormals are preserved (no FTZ / DAZ).
+    ///
+    /// Examples: CPU (`CpuBackend`) and CUDA (`--ftz=false`).
+    Preserve,
+    /// Hardware or driver flushes subnormal operands, intermediates, and/or
+    /// results to zero (FTZ).
+    ///
+    /// Example: Apple GPUs on Metal (`MetalBackend`), where FTZ is a hardware
+    /// property that cannot be disabled by compiler flags, and portable WGSL
+    /// (`WgpuBackend`), where the shading language permits FTZ.
+    #[default]
+    FlushToZero,
+}
+
 /// Machine-readable per-op support and [`Numerics::Exact`] coverage for a
 /// backend.
 ///
 /// Returned by [`BackendCore::capabilities`]. Every op name is an `op` method
 /// name from [`BACKEND_OP_METHODS`].
 ///
-/// Defaults fail-closed to empty slices (no ops supported, no ops exact), so a
-/// backend that omits [`BackendCore::capabilities`] cannot falsely advertise
-/// op support or [`Numerics::Exact`] semantics.
+/// Defaults fail-closed to empty slices (no ops supported, no ops exact) and
+/// [`SubnormalMode::FlushToZero`], so a backend that omits
+/// [`BackendCore::capabilities`] cannot falsely advertise op support,
+/// [`Numerics::Exact`] semantics, or IEEE-754 subnormal preservation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BackendCapabilities {
     /// Trait `op` methods supported by this backend (excluding ops that
@@ -116,15 +135,26 @@ pub struct BackendCapabilities {
     /// backend handle's active configuration. Always empty when
     /// [`BackendCore::numerics`] returns [`Numerics::Fast`].
     pub exact_ops: &'static [&'static str],
+    /// How this backend handles IEEE-754 `f32` subnormals under
+    /// [`Numerics::Exact`].
+    pub subnormals: SubnormalMode,
 }
 
 impl BackendCapabilities {
-    /// An empty, fail-closed capability descriptor (no supported or exact ops).
+    /// An empty, fail-closed capability descriptor (no supported or exact ops,
+    /// conservative [`SubnormalMode::FlushToZero`]).
     pub const fn empty() -> Self {
         Self {
             supported_ops: &[],
             exact_ops: &[],
+            subnormals: SubnormalMode::FlushToZero,
         }
+    }
+
+    /// `true` if this backend preserves IEEE-754 `f32` subnormals under
+    /// [`Numerics::Exact`].
+    pub const fn preserves_subnormals(&self) -> bool {
+        matches!(self.subnormals, SubnormalMode::Preserve)
     }
 
     /// `true` if `op` is listed in [`Self::supported_ops`].
@@ -6260,6 +6290,7 @@ pub(crate) mod tests {
             BackendCapabilities {
                 supported_ops: &["linear_forward"],
                 exact_ops: &[],
+                subnormals: SubnormalMode::FlushToZero,
             }
         }
         fn bf16_operands(&self) -> bool {
@@ -6807,6 +6838,7 @@ pub(crate) mod tests {
             BackendCapabilities {
                 supported_ops: &["linear_forward"],
                 exact_ops: &[],
+                subnormals: SubnormalMode::FlushToZero,
             }
         );
         assert!(backend.bf16_operands(), "bf16_operands did not reach inner");

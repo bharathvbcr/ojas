@@ -21,7 +21,7 @@ mod common;
 
 use common::{bits, down, host, metal, ok, rand, up};
 use ojas_core::{
-    bf16_to_f32, f32_to_bf16, Autocast, AutocastMode, BackendCore, BackendFloat, BackendModule,
+    bf16_to_f32, f32_to_bf16, Autocast, AutocastMode, BackendCore, BackendModule, BackendOptim,
     OjasError, Tensor,
 };
 use ojas_metal::MetalBackend;

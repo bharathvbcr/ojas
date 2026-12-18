@@ -716,6 +716,9 @@ fn bce_exact_golden_vectors_match_bit_for_bit() {
             "threads={threads} logits_bwd golden"
         );
     }
+}
+
+#[test]
 fn bce_ops_match_golden_u32_bits_and_are_thread_count_invariant() {
     let b = Budget::new(64 << 20);
 
