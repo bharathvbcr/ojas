@@ -153,11 +153,11 @@ impl Fp8TensorScale {
     fn new(history_len: usize) -> Result<Self, OjasError> {
         let mut amax_history = Vec::new();
         if amax_history.try_reserve_exact(history_len).is_err() {
-            return Err(OjasError::CapacityExceeded {
-                requested: (history_len * std::mem::size_of::<f32>()) as u64,
-                cap: 0,
-                live: 0,
-            });
+            return Err(OjasError::capacity_exceeded(
+                (history_len * std::mem::size_of::<f32>()) as u64,
+                0,
+                0,
+            ));
         }
         amax_history.resize(history_len, 0.0);
         Ok(Self {
@@ -1118,11 +1118,11 @@ impl<B: Backend> Autocast<B> {
         let history_len = table.config.history_len;
         if !table.entries.contains_key(key) {
             if table.entries.len() >= MAX_FP8_TRACKED_TENSORS {
-                return Err(OjasError::CapacityExceeded {
-                    requested: 1,
-                    cap: MAX_FP8_TRACKED_TENSORS as u64,
-                    live: table.entries.len() as u64,
-                });
+                return Err(OjasError::capacity_exceeded(
+                    1,
+                    MAX_FP8_TRACKED_TENSORS as u64,
+                    table.entries.len() as u64,
+                ));
             }
             let entry = Fp8TensorScale::new(history_len)?;
             table.entries.insert(key.to_string(), entry);
