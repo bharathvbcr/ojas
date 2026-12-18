@@ -7,7 +7,8 @@
 //! index 0 upward in `f32` without `mul_add`, and the bits do not depend on
 //! the thread count.
 
-use ojas_core::{Budget, LinearDims, MatmulDims, OjasError, Scratch};
+use ojas_core::shapes::{LinearDims, MatmulDims};
+use ojas_core::{Budget, OjasError, Scratch};
 
 use crate::gemm::{fma, gemm_out, scratch, single_task, whole_call, Mat, TASK_MACS};
 use crate::pool::{scoped, Exec};
@@ -63,7 +64,7 @@ pub(crate) fn transpose(
 
 /// `x` is `[rows, in]`, `weight` is `[out, in]`, and the output `y`
 /// (`[rows, out]`, zeroed, charged by the caller) is written in place;
-/// `dims` comes from [`ojas_core::linear_forward_dims`]. The operands are
+/// `dims` comes from [`ojas_core::shapes::linear_forward_dims`]. The operands are
 /// read where they are (a tensor's own storage), so beside the output only
 /// the GEMM scratch is charged.
 pub(crate) fn linear_forward(
@@ -90,7 +91,7 @@ pub(crate) fn linear_forward(
 
 /// `grad_x` (`[rows, in]`) and `grad_w` (`[out, in]`) for `grad_y`
 /// `[rows, out]`, written into `grads` (zeroed, charged by the caller);
-/// `dims` comes from [`ojas_core::linear_backward_dims`]. The operands are
+/// `dims` comes from [`ojas_core::shapes::linear_backward_dims`]. The operands are
 /// read where they are, as in [`linear_forward`].
 ///
 /// When the forward has one row and the weight gradient would be a Fast
@@ -291,7 +292,7 @@ fn matmul_batch_indices(dims: &MatmulDims, mut bi: usize) -> (usize, usize) {
 }
 
 /// General and batched matrix multiplication `a @ b` into `y` (zeroed, charged
-/// by caller). `dims` comes from [`ojas_core::matmul_forward_dims`].
+/// by caller). `dims` comes from [`ojas_core::shapes::matmul_forward_dims`].
 pub(crate) fn matmul_forward(
     op: &'static str,
     budget: &Budget,
@@ -325,7 +326,7 @@ pub(crate) fn matmul_forward(
 }
 
 /// Gradients `(grad_a, grad_b)` of batched `a @ b` into zeroed buffers charged
-/// by caller. `dims` comes from [`ojas_core::matmul_backward_dims`].
+/// by caller. `dims` comes from [`ojas_core::shapes::matmul_backward_dims`].
 /// When a batch axis is broadcast, slice gradients are accumulated in ascending
 /// batch order in `f64` and rounded once to `f32`, keeping `Numerics::Exact`
 /// bit-identical across thread counts.

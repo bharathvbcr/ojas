@@ -15,15 +15,21 @@
     clippy::redundant_pattern_matching
 )]
 
+use ojas_core::shapes::{
+    channel_layer_norm_forward_dims, concat_dims, group_norm_forward_dims,
+    l2_normalize_forward_dims, rms_qkv_norm_forward_dims, seq_mean_forward_dims,
+    slice_backward_dims, slice_dims,
+};
+use ojas_core::spatial::{
+    conv2d_backward_dims, conv2d_forward_dims, conv_transpose2d_backward_dims,
+    conv_transpose2d_forward_dims, interpolate_bilinear_backward_dims,
+    interpolate_bilinear_forward_dims, max_pool2d_backward_dims, max_pool2d_forward_dims,
+    rope_interleaved_forward_dims,
+};
 use ojas_core::{
-    axial_rope_2d_tables, channel_layer_norm_forward_dims, concat_dims, conv2d_backward_dims,
-    conv2d_forward_dims, conv_transpose2d_backward_dims, conv_transpose2d_forward_dims,
-    gelu_tanh_backward_exact, gelu_tanh_exact, group_norm_forward_dims,
-    interpolate_bilinear_backward_dims, interpolate_bilinear_forward_dims,
-    l2_normalize_forward_dims, max_pool2d_backward_dims, max_pool2d_forward_dims,
-    rms_qkv_norm_forward_dims, rope_interleaved_forward_dims, seq_mean_forward_dims,
-    slice_backward_dims, slice_dims, AttentionOpts, BackendCore, BackendFloat, BackendModule,
-    Budget, Conv2dParams, ConvTranspose2dParams, Numerics, OjasError, Tensor,
+    axial_rope_2d_tables, gelu_tanh_backward_exact, gelu_tanh_exact, AttentionOpts, BackendCore,
+    BackendFloat, BackendModule, Budget, Conv2dParams, ConvTranspose2dParams, Numerics, OjasError,
+    Tensor,
 };
 use ojas_cpu::CpuBackend;
 

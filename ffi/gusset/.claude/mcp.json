@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "devmap": {
+      "args": [
+        "mcp"
+      ],
+      "command": "devmap",
+      "type": "stdio"
+    }
+  }
+}

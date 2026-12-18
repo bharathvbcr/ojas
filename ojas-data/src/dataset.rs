@@ -118,6 +118,7 @@ impl From<OjasError> for DatasetError {
                 requested,
                 cap,
                 live,
+                ..
             } => Self::OverBudget {
                 requested,
                 cap,

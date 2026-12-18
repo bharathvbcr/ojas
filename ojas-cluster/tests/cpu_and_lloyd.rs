@@ -9,9 +9,10 @@ use ojas_cluster::{
     assign_cpu_bf16, assign_cpu_f32, assign_cpu_tensor, fit_cpu, lloyd_fit, CpuMath, CpuPool,
     CpuSession, EmeansConfig, LloydConfig, SplitMix64, UNASSIGNED_LABEL,
 };
+use ojas_core::backend_contract::CPU_THREAD_CEILING;
 use ojas_core::{
     BackendId, Budget, DType, DeviceBuffer, FenceError, HostLease, HostLeaseMut, MappedBuffer,
-    OjasError, Tensor, Timeline, CPU_THREAD_CEILING,
+    OjasError, Tensor, Timeline,
 };
 
 #[derive(Debug)]

@@ -21,11 +21,14 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use ojas_core::backend_contract::{sdpa_scale, window_start};
+use ojas_core::shapes::{
+    cached_attention_dims, cached_attention_with_bias_dims, kv_cache_write_dims,
+    paged_attention_dims, paged_kv_cache_write_dims, KvDims,
+};
 use ojas_core::{
-    bf16_to_f32, cached_attention_dims, cached_attention_with_bias_dims, exp_exact, f32_to_bf16,
-    f32_to_fp8_e4m3, fp8_e4m3_is_finite, fp8_e4m3_to_f32, kv_cache_write_dims,
-    paged_attention_dims, paged_kv_cache_write_dims, sdpa_scale, window_start, Budget, DType,
-    KvDims, OjasError, Tensor,
+    bf16_to_f32, exp_exact, f32_to_bf16, f32_to_fp8_e4m3, fp8_e4m3_is_finite, fp8_e4m3_to_f32,
+    Budget, DType, OjasError, Tensor,
 };
 
 use crate::attn::{mix_values, score_rows, softmax_range, TASK_WORK};
