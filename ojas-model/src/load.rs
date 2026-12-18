@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use ojas_core::{Budget, DType, OjasError, Tensor};
-use ojas_io::{read_regular_text, CheckpointView, SafeTensors, StDtype, TensorSource};
+use ojas_io::{parse_json, read_regular_text, CheckpointView, SafeTensors, StDtype, TensorSource};
 
 use crate::names::{param_table, ModelParams};
 use crate::spec::{ModelSpec, MAX_SPEC_BYTES, SPEC_METADATA_KEY};
@@ -63,23 +63,33 @@ pub fn load_model(
     Ok((spec, params))
 }
 
-/// Load a nanolab GPT checkpoint from a `.safetensors` file, a
-/// `model.safetensors.index.json`, or a directory containing either, via
-/// [`CheckpointView`].
+/// Load a dense transformer checkpoint (`nanolab-gpt`, `llama`, `qwen2`, or
+/// `mistral`) from a `.safetensors` file, a `model.safetensors.index.json`,
+/// or a directory containing either, via [`CheckpointView`].
 ///
 /// When `spec` is `Some`, it is used directly and `__metadata__["ojas.spec"]`
 /// is not required. When `spec` is `None`, the loader reads
 /// `__metadata__["ojas.spec"]` (for single-file checkpoints) or a sibling
-/// `config.json` in `ojas-spec` JSON format.
+/// `config.json` in either `ojas-spec` JSON format or Hugging Face
+/// `config.json` format.
 pub fn load_model_from_path(
     path: &Path,
     spec: Option<&ModelSpec>,
     budget: &Budget,
 ) -> Result<(ModelSpec, ModelParams<Tensor>), OjasError> {
+    let mut pre_resolved = spec.copied();
+    if pre_resolved.is_none() && path.is_dir() {
+        let config_path = path.join("config.json");
+        match read_regular_text(&config_path, MAX_SPEC_BYTES as u64, "config.json") {
+            Ok(text) => pre_resolved = Some(parse_config_json(&text)?),
+            Err(e) if e.io_kind() == Some(std::io::ErrorKind::NotFound) => {}
+            Err(e) => return Err(refuse(e.detail().to_string())),
+        }
+    }
     let view = CheckpointView::open(path)
         .map_err(|e| refuse(format!("{}: {}", path.display(), e.detail())))?;
-    let resolved = match spec {
-        Some(s) => *s,
+    let resolved = match pre_resolved {
+        Some(s) => s,
         None => {
             if let Some(text) = view.metadata().and_then(|m| m.get(SPEC_METADATA_KEY)) {
                 ModelSpec::from_json(text)?
@@ -101,13 +111,24 @@ pub fn load_model_from_path(
                             refuse(e.detail().to_string())
                         }
                     })?;
-                ModelSpec::from_json(&text)?
+                parse_config_json(&text)?
             }
         }
     };
     let flat = load_params(&resolved, &view, budget)?;
     let params = ModelParams::from_flat(&resolved, flat)?;
     Ok((resolved, params))
+}
+
+/// Parse `config.json` as either a Hugging Face config (when `"model_type"` is
+/// present) or an `ojas-spec` JSON (`ojas-spec-v1`/`v2`/`v3`).
+fn parse_config_json(text: &str) -> Result<ModelSpec, OjasError> {
+    if let Ok(root) = parse_json(text) {
+        if root.field_opt("model_type").ok().flatten().is_some() {
+            return ModelSpec::from_hf_config_json(text);
+        }
+    }
+    ModelSpec::from_json(text)
 }
 
 /// Every parameter of `spec` from `source` (a single [`SafeTensors`] file or a
@@ -262,6 +283,7 @@ mod tests {
             rms_eps: 1e-5,
             window: None,
             tie_embeddings,
+            ..ModelSpec::tiny()
         }
     }
 
@@ -391,6 +413,123 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loads_hf_llama_qwen2_and_mistral_from_config_json_and_refuses_moe() {
+        let cases: &[(&str, ModelSpec, &str)] = &[
+            (
+                "llama",
+                ModelSpec::llama_tiny(),
+                r#"{
+                    "model_type": "llama",
+                    "vocab_size": 128,
+                    "hidden_size": 32,
+                    "intermediate_size": 64,
+                    "num_hidden_layers": 2,
+                    "num_attention_heads": 4,
+                    "num_key_value_heads": 2,
+                    "head_dim": 8,
+                    "max_position_embeddings": 32,
+                    "rms_norm_eps": 1e-5,
+                    "rope_theta": 500000.0,
+                    "tie_word_embeddings": false
+                }"#,
+            ),
+            (
+                "qwen2",
+                ModelSpec::qwen2_tiny(),
+                r#"{
+                    "model_type": "qwen2",
+                    "vocab_size": 128,
+                    "hidden_size": 32,
+                    "intermediate_size": 64,
+                    "num_hidden_layers": 2,
+                    "num_attention_heads": 4,
+                    "num_key_value_heads": 2,
+                    "head_dim": 8,
+                    "max_position_embeddings": 32,
+                    "rms_norm_eps": 1e-6,
+                    "rope_theta": 1000000.0,
+                    "tie_word_embeddings": false
+                }"#,
+            ),
+            (
+                "mistral",
+                ModelSpec::mistral_tiny(),
+                r#"{
+                    "model_type": "mistral",
+                    "vocab_size": 128,
+                    "hidden_size": 32,
+                    "intermediate_size": 64,
+                    "num_hidden_layers": 2,
+                    "num_attention_heads": 4,
+                    "num_key_value_heads": 2,
+                    "head_dim": 8,
+                    "max_position_embeddings": 32,
+                    "rms_norm_eps": 1e-5,
+                    "rope_theta": 10000.0,
+                    "tie_word_embeddings": false,
+                    "sliding_window": 8
+                }"#,
+            ),
+        ];
+
+        for (tag, expected_spec, cfg_json) in cases {
+            let dir = tmp_dir(&format!("hf-{tag}"));
+            std::fs::write(dir.join("config.json"), cfg_json).unwrap();
+            let table = param_table(expected_spec).unwrap();
+            let mut encoded: Vec<(String, Vec<u64>, Vec<u8>)> = Vec::with_capacity(table.len());
+            for (idx, info) in table.iter().enumerate() {
+                let mut bytes = Vec::with_capacity(info.numel() * 2);
+                for j in 0..info.numel() {
+                    let v = (((idx * 17 + j * 13) % 41) as f32 - 20.0) * 0.02;
+                    bytes.extend_from_slice(&ojas_io::f32_to_bf16(v).to_le_bytes());
+                }
+                let shape: Vec<u64> = info.shape.iter().map(|&d| d as u64).collect();
+                encoded.push((info.name.clone(), shape, bytes));
+            }
+            let tensors: Vec<TensorOut<'_>> = encoded
+                .iter()
+                .map(|(name, shape, data)| TensorOut {
+                    name,
+                    dtype: StDtype::BF16,
+                    shape,
+                    data,
+                })
+                .collect();
+            write_safetensors(&dir.join("model.safetensors"), &tensors, &[]).unwrap();
+
+            let total_f32_bytes: u64 = table.iter().map(|t| (t.numel() * 4) as u64).sum();
+            let tight = Budget::new(total_f32_bytes - 4);
+            assert!(matches!(
+                load_model_from_path(&dir, None, &tight),
+                Err(OjasError::CapacityExceeded { .. })
+            ));
+            assert_eq!(tight.live_bytes().unwrap(), 0);
+
+            let budget = Budget::new(total_f32_bytes * 2);
+            let (resolved, params) = load_model_from_path(&dir, None, &budget).unwrap();
+            assert_eq!(resolved, *expected_spec, "{tag}");
+            assert_eq!(params.blocks[0].q_bias.is_some(), expected_spec.qkv_bias);
+            assert_eq!(params.lm_head.is_some(), !expected_spec.tie_embeddings);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Unsupported MoE config fails closed before reading or allocating weights.
+        let moe_dir = tmp_dir("hf-moe");
+        std::fs::write(
+            moe_dir.join("config.json"),
+            r#"{"model_type":"mixtral","vocab_size":256,"hidden_size":64,"intermediate_size":128,"num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,"max_position_embeddings":32}"#,
+        )
+        .unwrap();
+        let budget = Budget::new(1 << 20);
+        assert!(matches!(
+            load_model_from_path(&moe_dir, None, &budget),
+            Err(OjasError::Unsupported { .. })
+        ));
+        assert_eq!(budget.live_bytes().unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&moe_dir);
     }
 
     fn write_minimal_checkpoint_without_metadata(dir: &Path, spec: &ModelSpec) {

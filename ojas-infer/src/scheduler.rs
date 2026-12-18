@@ -851,7 +851,7 @@ impl<B: Backend> ContinuousBatchScheduler<B> {
                     1,
                     attend,
                 )?;
-                if v0.is_none() {
+                if self.spec.value_residual && v0.is_none() {
                     v0 = Some(out.raw_v);
                 }
                 x = out.x;
