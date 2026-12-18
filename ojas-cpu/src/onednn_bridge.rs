@@ -12,7 +12,7 @@ use ojas_core::{
     add_broadcast_metadata, bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16, f32_to_fp8_e4m3,
     f32_to_fp8_e5m2, fp8_e4m3_to_f32, fp8_e5m2_to_f32, mix_seed_stream, mul_broadcast_metadata,
     splitmix64_counter, BackendId, BridgeContext, Budget, Conv3dParams, DType, LossReduction,
-    OjasError, OpKind, OpSpec, RnnNonlinearity, StridedDescriptor, Tensor, VendorBridge,
+    Numerics, OjasError, OpKind, OpSpec, RnnNonlinearity, StridedDescriptor, Tensor, VendorBridge,
 };
 
 /// oneDNN-backed CPU vendor bridge for [`ojas_core::OpRegistry`].
@@ -1045,7 +1045,15 @@ impl VendorBridge for OneDnnBridge {
             OpSpec::Gru { hidden_size } => exec_gru(op, inputs, descriptors, hidden_size, budget),
             OpSpec::Conv3d(params) => exec_conv3d(op, inputs, descriptors, params, budget),
             OpSpec::MseLoss { reduction } => exec_mse(op, inputs, descriptors, reduction, budget),
-            OpSpec::BceLoss { reduction } => exec_bce(op, inputs, descriptors, reduction, budget),
+            OpSpec::BceLoss { reduction } => {
+                if ctx.numerics() == Numerics::Exact {
+                    return Err(OjasError::Unsupported {
+                        op,
+                        detail: "OneDnnBridge does not support OpSpec::BceLoss under Numerics::Exact; use BackendModule::bce_loss_forward or opt into Numerics::Fast".to_string(),
+                    });
+                }
+                exec_bce(op, inputs, descriptors, reduction, budget)
+            }
             OpSpec::KlDivLoss {
                 reduction,
                 log_target,

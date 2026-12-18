@@ -24,7 +24,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use crate::{BackendId, Budget, DType, OjasError, Reservation, StridedDescriptor, Tensor};
+use crate::{
+    BackendId, Budget, DType, Numerics, OjasError, Reservation, StridedDescriptor, Tensor,
+};
 
 /// High-level operator category dispatched through [`OpRegistry`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -238,21 +240,35 @@ impl OpSpec {
 pub struct BridgeContext {
     budget: Budget,
     backend_id: BackendId,
+    numerics: Numerics,
     pinned_buffers: Vec<Tensor>,
     workspace_reservations: Vec<Reservation>,
     workspace_bytes: u64,
 }
 
 impl BridgeContext {
-    /// Create a new context pinning `inputs` against `budget`.
+    /// Create a new context pinning `inputs` against `budget` under
+    /// [`Numerics::Exact`] by default.
     pub fn new(backend_id: BackendId, budget: Budget, inputs: &[Tensor]) -> Self {
         Self {
             budget,
             backend_id,
+            numerics: Numerics::Exact,
             pinned_buffers: inputs.to_vec(),
             workspace_reservations: Vec::new(),
             workspace_bytes: 0,
         }
+    }
+
+    /// Configure the [`Numerics`] mode governing this bridged execution.
+    pub fn with_numerics(mut self, numerics: Numerics) -> Self {
+        self.numerics = numerics;
+        self
+    }
+
+    /// Numerics mode governing this bridged call.
+    pub fn numerics(&self) -> Numerics {
+        self.numerics
     }
 
     /// Backend targeted by this bridged call.
@@ -402,9 +418,9 @@ impl OpRegistry {
         list.iter().rev().any(|b| b.supports(op, dtypes))
     }
 
-    /// Dispatch `spec` on `backend_id` with `inputs`, wrapping the call with
-    /// strided descriptor extraction, buffer lifetime pinning, workspace budget
-    /// reservation, and post-op non-finite validation.
+    /// Dispatch `spec` on `backend_id` with `inputs` under [`Numerics::Exact`],
+    /// wrapping the call with strided descriptor extraction, buffer lifetime
+    /// pinning, workspace budget reservation, and post-op non-finite validation.
     ///
     /// Returns [`OjasError::Unsupported`] if no bridge is registered for
     /// `backend_id` and `(spec, dtypes)` — never silently downloads to host.
@@ -412,6 +428,24 @@ impl OpRegistry {
         &self,
         backend_id: BackendId,
         budget: &Budget,
+        spec: &OpSpec,
+        inputs: &[Tensor],
+    ) -> Result<BridgeOutput, OjasError> {
+        self.dispatch_with_numerics(backend_id, budget, Numerics::Exact, spec, inputs)
+    }
+
+    /// Dispatch `spec` on `backend_id` with `inputs` under the requested
+    /// [`Numerics`] mode, wrapping the call with strided descriptor extraction,
+    /// buffer lifetime pinning, workspace budget reservation, and post-op
+    /// non-finite validation.
+    ///
+    /// Returns [`OjasError::Unsupported`] if no bridge is registered for
+    /// `backend_id` and `(spec, dtypes)` — never silently downloads to host.
+    pub fn dispatch_with_numerics(
+        &self,
+        backend_id: BackendId,
+        budget: &Budget,
+        numerics: Numerics,
         spec: &OpSpec,
         inputs: &[Tensor],
     ) -> Result<BridgeOutput, OjasError> {
@@ -447,7 +481,8 @@ impl OpRegistry {
                 })?
         };
 
-        let mut ctx = BridgeContext::new(backend_id, budget.clone(), inputs);
+        let mut ctx =
+            BridgeContext::new(backend_id, budget.clone(), inputs).with_numerics(numerics);
         let ws_bytes = bridge.workspace_estimate(spec, &descriptors)?;
         ctx.reserve_workspace(ws_bytes)?;
 
@@ -614,5 +649,96 @@ mod tests {
                 op: "op_registry::matmul"
             }
         ));
+    }
+
+    #[test]
+    fn bridge_context_defaults_to_exact_and_propagates_numerics() {
+        struct NumericsCheckBridge {
+            expected: Numerics,
+        }
+
+        impl VendorBridge for NumericsCheckBridge {
+            fn name(&self) -> &'static str {
+                "numerics-check"
+            }
+
+            fn backend_id(&self) -> BackendId {
+                BackendId::Cpu
+            }
+
+            fn supports(&self, op: OpKind, _dtypes: &[DType]) -> bool {
+                op == OpKind::Matmul
+            }
+
+            fn workspace_estimate(
+                &self,
+                _spec: &OpSpec,
+                _descriptors: &[StridedDescriptor],
+            ) -> Result<usize, OjasError> {
+                Ok(0)
+            }
+
+            fn execute(
+                &self,
+                spec: &OpSpec,
+                _inputs: &[Tensor],
+                _descriptors: &[StridedDescriptor],
+                ctx: &mut BridgeContext,
+            ) -> Result<Vec<Tensor>, OjasError> {
+                if ctx.numerics() != self.expected {
+                    return Err(OjasError::Unsupported {
+                        op: spec.name(),
+                        detail: format!("unexpected numerics {:?}", ctx.numerics()),
+                    });
+                }
+                Ok(vec![Tensor::from_f32(&[1.0], &[1], ctx.budget())?])
+            }
+        }
+
+        let budget = Budget::new(1 << 20);
+        let a = Tensor::from_f32(&[1.0], &[1], &budget).unwrap();
+        let ctx = BridgeContext::new(BackendId::Cpu, budget.clone(), std::slice::from_ref(&a));
+        assert_eq!(ctx.numerics(), Numerics::Exact);
+        assert_eq!(ctx.with_numerics(Numerics::Fast).numerics(), Numerics::Fast);
+
+        let reg_exact = OpRegistry::new();
+        reg_exact
+            .register(Arc::new(NumericsCheckBridge {
+                expected: Numerics::Exact,
+            }))
+            .unwrap();
+        let spec = OpSpec::Matmul {
+            transpose_a: false,
+            transpose_b: false,
+        };
+        reg_exact
+            .dispatch(BackendId::Cpu, &budget, &spec, &[a.clone(), a.clone()])
+            .unwrap();
+        assert!(matches!(
+            reg_exact.dispatch_with_numerics(
+                BackendId::Cpu,
+                &budget,
+                Numerics::Fast,
+                &spec,
+                &[a.clone(), a.clone()],
+            ),
+            Err(OjasError::Unsupported { .. })
+        ));
+
+        let reg_fast = OpRegistry::new();
+        reg_fast
+            .register(Arc::new(NumericsCheckBridge {
+                expected: Numerics::Fast,
+            }))
+            .unwrap();
+        reg_fast
+            .dispatch_with_numerics(
+                BackendId::Cpu,
+                &budget,
+                Numerics::Fast,
+                &spec,
+                &[a.clone(), a],
+            )
+            .unwrap();
     }
 }

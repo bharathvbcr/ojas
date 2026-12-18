@@ -7,8 +7,9 @@
 //! counts under [`ojas_core::Numerics::Exact`].
 
 use ojas_core::{
-    exp_exact, ln_exact, mix_seed_stream, pow_exact, splitmix64_counter, BroadcastDims, Budget,
-    CeDims, OjasError, ReduceDims, RmsDims, Scratch, Tensor,
+    exp_exact, exp_f64, ln_exact, ln_f64, log1p_f64, mix_seed_stream, pow_exact,
+    splitmix64_counter, BroadcastDims, Budget, CeDims, OjasError, ReduceDims, RmsDims, Scratch,
+    Tensor,
 };
 
 use crate::encoder_ops::Operand;
@@ -921,14 +922,14 @@ pub(crate) fn bce_loss_forward(
         } else if pd == 0.0 {
             return Err(nonfinite(op));
         } else {
-            td * pd.ln()
+            td * ln_f64(pd)
         };
         let term2 = if td == 1.0 {
             0.0
         } else if pd == 1.0 {
             return Err(nonfinite(op));
         } else {
-            (1.0 - td) * (1.0 - pd).ln()
+            (1.0 - td) * ln_f64(1.0 - pd)
         };
         sum += -(term1 + term2);
     }
@@ -984,7 +985,7 @@ pub(crate) fn bce_with_logits_forward(
         let xd = f64::from(x);
         let td = f64::from(t);
         let max_val = xd.max(0.0);
-        sum += max_val - xd * td + (-xd.abs()).exp().ln_1p();
+        sum += max_val - xd * td + log1p_f64(exp_f64(-xd.abs()));
     }
     let mean = (sum / logits.len() as f64) as f32;
     if !mean.is_finite() {
@@ -1005,9 +1006,9 @@ pub(crate) fn bce_with_logits_backward(
     binary_map(op, budget, exec, shape, logits, target, |x, t| {
         let xd = f64::from(x);
         let sig = if xd >= 0.0 {
-            1.0 / (1.0 + (-xd).exp())
+            1.0 / (1.0 + exp_f64(-xd))
         } else {
-            let e = xd.exp();
+            let e = exp_f64(xd);
             e / (1.0 + e)
         };
         ((sig - f64::from(t)) * inv_n) as f32
