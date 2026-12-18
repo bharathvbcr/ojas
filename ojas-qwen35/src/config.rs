@@ -740,10 +740,9 @@ impl Qwen35TextConfig {
                 .ok_or_else(|| cfg_err("text_config.rms_norm_eps is missing"))?,
             "text_config.rms_norm_eps",
         )?;
-        let eps_f32 = eps as f32;
-        if !(eps.is_finite() && eps > 0.0 && eps_f32.is_finite() && eps_f32 > 0.0) {
+        if !(eps.is_finite() && eps > 0.0) {
             return Err(cfg_err(format!(
-                "text_config.rms_norm_eps {eps} must be finite and positive (and representable as a finite positive f32)"
+                "text_config.rms_norm_eps {eps} must be finite and positive"
             )));
         }
         let eps_f32 = eps as f32;
