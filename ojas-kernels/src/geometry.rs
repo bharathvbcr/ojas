@@ -390,6 +390,14 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     ("ce_fwd", GridKind::Folded("workgroup row >= word 0 (rows)")),
     ("ce_bwd", GridKind::Folded("workgroup row >= word 0 (rows)")),
     (
+        "seq_log_probs_fwd",
+        GridKind::Folded("workgroup row >= word 0 (rows)"),
+    ),
+    (
+        "seq_log_probs_bwd",
+        GridKind::Folded("workgroup row >= word 0 (rows)"),
+    ),
+    (
         "lce_stats",
         GridKind::Folded("workgroup row >= word 0 (tile rows)"),
     ),
@@ -969,6 +977,22 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     ),
     (
         "gen_huber_loss_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_log_sigmoid_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_log_sigmoid_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_softplus_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_softplus_bwd",
         GridKind::Folded("lane i >= word 0 (elements)"),
     ),
     (
