@@ -104,16 +104,9 @@ pub struct Qwen35TextConfig {
     /// They switch transformers to multimodal positions, so a sequence
     /// holding one is refused.
     pub reserved_token_ids: Vec<(String, u32)>,
+    #[cfg(target_os = "macos")]
+    pub(crate) tessl: tessl::qwen35_model::Qwen35Config,
 }
-
-/// GDN key head dimension supported by the Qwen3.5 training kernels.
-const GDN_TRAIN_DK: u32 = 128;
-
-/// GDN value head tile size supported by the Qwen3.5 training kernels.
-const GDN_TRAIN_BV: u32 = 16;
-
-/// Full-attention head dimension supported by the Qwen3.5 training kernels.
-const ATTN_TRAIN_HEAD_DIM: u32 = 256;
 
 /// `text_config` keys this module reads (each is checked below).
 const TEXT_READ: &[&str] = &[
@@ -216,6 +209,26 @@ const CONV_KERNEL_RANGE: std::ops::RangeInclusive<u32> = 2..=8;
 /// Upper bound on `num_hidden_layers` so a malformed config cannot force an
 /// unbounded `layers` allocation when `layer_types` is omitted.
 const MAX_HIDDEN_LAYERS: u32 = 1024;
+
+#[cfg(target_os = "macos")]
+const GDN_TRAIN_DK: u32 = tessl::gdn_train::GDN_TRAIN_DK;
+#[cfg(not(target_os = "macos"))]
+const GDN_TRAIN_DK: u32 = 128;
+
+#[cfg(target_os = "macos")]
+const GDN_KEY_DIM: u32 = tessl::qwen35::GDN_KEY_DIM;
+#[cfg(not(target_os = "macos"))]
+const GDN_KEY_DIM: u32 = 128;
+
+#[cfg(target_os = "macos")]
+const GDN_TRAIN_BV: u32 = tessl::gdn_train::GDN_TRAIN_BV;
+#[cfg(not(target_os = "macos"))]
+const GDN_TRAIN_BV: u32 = 16;
+
+#[cfg(target_os = "macos")]
+const ATTN_TRAIN_HEAD_DIM: u32 = tessl::attn_train::ATTN_TRAIN_HEAD_DIM;
+#[cfg(not(target_os = "macos"))]
+const ATTN_TRAIN_HEAD_DIM: u32 = 256;
 
 fn cfg_err(detail: impl Into<String>) -> Qwen35Error {
     Qwen35Error::Config(detail.into())
@@ -564,7 +577,7 @@ impl Qwen35TextConfig {
 
         // GDN.
         let gdn_key_dim = dim(tc, "linear_key_head_dim")?;
-        if gdn_key_dim != GDN_TRAIN_DK {
+        if gdn_key_dim != GDN_TRAIN_DK || gdn_key_dim != GDN_KEY_DIM {
             return Err(cfg_err(format!(
                 "text_config.linear_key_head_dim {gdn_key_dim} is not supported: the GDN kernels are compiled for {GDN_TRAIN_DK}"
             )));
@@ -746,7 +759,13 @@ impl Qwen35TextConfig {
             Some(v) => Some(uint_of(v, "text_config.max_position_embeddings")?),
         };
 
-        Ok(Self {
+        // tessl's own reading of the same text: its refusals stay canonical,
+        // and its shape is the one the model is built from.
+        #[cfg(target_os = "macos")]
+        let tessl_cfg = tessl::qwen35_model::Qwen35Config::from_config_json(text)
+            .map_err(|e| cfg_err(format!("tessl: {e}")))?;
+
+        let cfg = Self {
             hidden,
             intermediate,
             vocab,
@@ -766,7 +785,98 @@ impl Qwen35TextConfig {
             max_position_embeddings,
             tower_prefix,
             reserved_token_ids,
-        })
+            #[cfg(target_os = "macos")]
+            tessl: tessl_cfg,
+        };
+        #[cfg(target_os = "macos")]
+        cfg.cross_check()?;
+        Ok(cfg)
+    }
+
+    /// Every field tessl's parser also reads must be the same value.
+    #[cfg(target_os = "macos")]
+    fn cross_check(&self) -> Result<()> {
+        let t = &self.tessl;
+        let kinds: Vec<LayerKind> = t
+            .layers
+            .iter()
+            .map(|k| match k {
+                tessl::qwen35_model::LayerKind::LinearAttention => LayerKind::LinearAttention,
+                tessl::qwen35_model::LayerKind::FullAttention => LayerKind::FullAttention,
+            })
+            .collect();
+        let pairs: [(&str, String, String); 14] = [
+            ("hidden_size", t.hidden.to_string(), self.hidden.to_string()),
+            (
+                "intermediate_size",
+                t.intermediate.to_string(),
+                self.intermediate.to_string(),
+            ),
+            ("vocab_size", t.vocab.to_string(), self.vocab.to_string()),
+            (
+                "layer_types",
+                format!("{kinds:?}"),
+                format!("{:?}", self.layers),
+            ),
+            (
+                "linear_num_key_heads",
+                t.gdn.k_heads().to_string(),
+                self.gdn_key_heads.to_string(),
+            ),
+            (
+                "linear_num_value_heads",
+                t.gdn.v_heads().to_string(),
+                self.gdn_value_heads.to_string(),
+            ),
+            (
+                "linear_value_head_dim",
+                t.gdn.v_dim().to_string(),
+                self.gdn_value_dim.to_string(),
+            ),
+            (
+                "linear_conv_kernel_dim",
+                t.conv_kernel.to_string(),
+                self.conv_kernel.to_string(),
+            ),
+            (
+                "num_attention_heads",
+                t.attn.q_heads().to_string(),
+                self.q_heads.to_string(),
+            ),
+            (
+                "num_key_value_heads",
+                t.attn.kv_heads().to_string(),
+                self.kv_heads.to_string(),
+            ),
+            (
+                "head_dim",
+                t.attn.head_dim().to_string(),
+                self.head_dim.to_string(),
+            ),
+            (
+                "rotary_dim",
+                t.rotary_dim.to_string(),
+                self.rotary_dim.to_string(),
+            ),
+            (
+                "rope_theta (f32)",
+                t.rope_theta.to_string(),
+                (self.rope_theta as f32).to_string(),
+            ),
+            (
+                "rms_norm_eps (f32)",
+                t.rms_norm_eps.to_string(),
+                (self.rms_norm_eps as f32).to_string(),
+            ),
+        ];
+        for (name, theirs, ours) in pairs {
+            if theirs != ours {
+                return Err(cfg_err(format!(
+                    "{name}: tessl reads {theirs}, ojas-qwen35 reads {ours}; refusing a config the two parsers disagree on"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Parameters (elements) of the text tower: what f32 masters, a gradient

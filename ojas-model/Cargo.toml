@@ -5,11 +5,12 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-publish = true
+publish.workspace = true
 description = "The nanolab GPT written once: spec, names, init, the block over Tape and Eval, and the device trainer."
-# Large binary safetensors test fixtures (~13 MiB) push the .crate over
-# crates.io's 10 MiB upload limit and are only used by workspace integration tests.
-exclude = ["tests/fixtures/**"]
+# Large binary safetensors fixture directories (~13 MiB) push the .crate over
+# crates.io's 10 MiB upload limit; keep top-level JSON fixtures (such as
+# `lm_plan_wave7_main.json`) included so unit tests compile from the archive.
+exclude = ["tests/fixtures/*/"]
 
 # Make or verify a quantised base and its twin (`qwen35::quant_base`).
 [[bin]]

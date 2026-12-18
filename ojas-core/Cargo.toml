@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-publish = true
+publish.workspace = true
 description = "Frozen ojas API: tensors, errors, backend trait, checkpoint schema."
 
 [features]
