@@ -1193,6 +1193,9 @@ fn opcode_zero_a_duplicate_opcode_and_the_retired_step_are_refused() {
     let err =
         gusset::register_engine(crate::OP_LOAD, |_ctx, _input| Ok(Vec::<u8>::new())).unwrap_err();
     assert!(err.contains("already registered"), "{err}");
+    let err = engine::install_engine().unwrap_err();
+    assert!(err.contains("already registered"), "{err}");
+    gusset::clear_engine_handlers();
     engine::install_engine().unwrap();
     let err = call(crate::OP_STEP_RETIRED, &[0u8; 32]).unwrap_err();
     assert!(err.contains("unknown opcode 2"), "{err}");
@@ -1290,8 +1293,8 @@ fn device_fields_select_cpu_parallel_and_bound_its_thread_count() {
     }
     for (numerics, device, want) in [
         (3u32, load::DEVICE_CPU, "unknown numerics"),
-        (1, load::DEVICE_METAL, "fixed by"),
-        (2, load::DEVICE_WGPU, "fixed by"),
+        (1, load::DEVICE_METAL, "CPU"),
+        (1, load::DEVICE_WGPU, "CPU"),
     ] {
         let p = placement(Writer::default(), device, 1)
             .u32(tag::NUMERICS, numerics)
@@ -1299,6 +1302,21 @@ fn device_fields_select_cpu_parallel_and_bound_its_thread_count() {
             .finish();
         let err = load::load_request(&p, never()).unwrap_err();
         assert!(err.contains(want), "{numerics} {device}: {err}");
+    }
+    // NumericsFast (2) is accepted on Metal and wgpu because GPU backends run Fast.
+    for (device, want_device) in [
+        (load::DEVICE_METAL, crate::DeviceKind::Metal),
+        (load::DEVICE_WGPU, crate::DeviceKind::Wgpu),
+    ] {
+        let p = placement(Writer::default(), device, 1)
+            .u32(tag::NUMERICS, 2)
+            .finish();
+        let mut r = crate::wire::Reader::new(&p);
+        let fields = crate::wire::Fields::read(&mut r, &load::PLACEMENT_FIELDS).expect("fields");
+        r.finish().expect("finish");
+        let parsed = load::placement(&fields).expect("NumericsFast should be accepted on GPU");
+        assert_eq!(parsed.device, want_device);
+        assert_eq!(parsed.numerics, Some(ojas_core::Numerics::Fast));
     }
     let err = load::load_request(
         &Writer::default()
@@ -1616,7 +1634,7 @@ fn preflight_refuses_before_the_device_opens() {
         numerics: None,
     };
     load::preflight("load", &metal(1 << 30), &spec).unwrap();
-    let limit = ojas_core::METAL_MAX_GENERAL_HEAD_DIM as usize;
+    let limit = ojas_core::backend_contract::METAL_MAX_GENERAL_HEAD_DIM as usize;
     let wide = ojas_model::ModelSpec {
         head_dim: limit,
         ..spec
@@ -1760,14 +1778,39 @@ fn every_error_kind_has_a_distinct_prefix_that_go_decodes() {
 #[test]
 fn error_kinds_follow_the_ojas_error_variant() {
     use crate::{kind_of, ojas_error, ErrorKind};
-    use ojas_core::{BackendId, OjasError};
+    use ojas_core::{BackendId, CapacityCause, CapacityDetail, OjasError};
     let cases = [
         (
-            OjasError::CapacityExceeded {
-                requested: 2,
-                cap: 1,
-                live: 0,
-            },
+            OjasError::capacity_exceeded(2, 1, 0),
+            Some(ErrorKind::Capacity),
+        ),
+        (
+            OjasError::capacity_exceeded_with(
+                Some(64 << 20),
+                Some(32 << 20),
+                Some(128 << 20),
+                CapacityDetail::new(CapacityCause::ArenaFragmentation)
+                    .with_op("alloc act")
+                    .with_device(0, "GPU", Some(80 << 30)),
+            ),
+            Some(ErrorKind::Capacity),
+        ),
+        (
+            OjasError::capacity_exceeded_with(
+                Some(128 << 20),
+                Some(64 << 20),
+                Some(16 << 20),
+                CapacityDetail::new(CapacityCause::KernelCache).with_op("NvrtcCache k1"),
+            ),
+            Some(ErrorKind::Capacity),
+        ),
+        (
+            OjasError::capacity_exceeded_with(
+                Some(1024),
+                None,
+                None,
+                CapacityDetail::new(CapacityCause::DriverOom).with_op("cuStreamCreate"),
+            ),
             Some(ErrorKind::Capacity),
         ),
         (OjasError::NonFinite { op: "x" }, Some(ErrorKind::NonFinite)),
@@ -1943,6 +1986,27 @@ fn readbacks_during<T>(budget: &Budget, f: impl FnOnce() -> T) -> (T, (u64, u64)
     (out, (calls_after - calls, bytes_after - bytes))
 }
 
+/// `(windows, bytes)` of every device read charged to `budget`'s tree while
+/// `f` runs: the readbacks [`readbacks_during`] counts plus the in-place
+/// lends of [`ojas_core::lend`] ([`Budget::host_lends`]). A backend whose
+/// device memory the host can address (Metal) lends a device tensor in place
+/// instead of copying it back, so it is counted under `host_lends`, not
+/// `device_readbacks`; a backend that copies (wgpu) counts it as a
+/// readback. Each tensor read is counted once under one counter or the
+/// other, so the sum is the same read on either backend.
+fn device_reads_during<T>(budget: &Budget, f: impl FnOnce() -> T) -> (T, (u64, u64)) {
+    let (lends, lend_bytes) = budget.host_lends();
+    let (out, (calls, bytes)) = readbacks_during(budget, f);
+    let (lends_after, lend_bytes_after) = budget.host_lends();
+    (
+        out,
+        (
+            calls + (lends_after - lends),
+            bytes + (lend_bytes_after - lend_bytes),
+        ),
+    )
+}
+
 /// A device buffer that holds its bytes on the host, so a test can read back
 /// without a device.
 #[derive(Debug)]
@@ -2040,12 +2104,15 @@ fn assert_device_steps_match_cpu(device: session::Session, dir: &Path) {
         // device tensor, so its own budget can only show a read by construction;
         // a device read made during the CPU step is charged to the device
         // session's budget, which the outer counter watches.
-        let ((on_cpu, cpu_reads), dev_reads_in_cpu_step) = readbacks_during(&device_budget, || {
-            readbacks_during(&cpu_budget, || {
-                call(crate::OP_TRAIN_STEP, &sampled_payload(cpu.id))
-            })
-        });
-        let (on_dev, dev_reads) = readbacks_during(&device_budget, || {
+        let ((on_cpu, cpu_reads), dev_reads_in_cpu_step) =
+            device_reads_during(&device_budget, || {
+                readbacks_during(&cpu_budget, || {
+                    call(crate::OP_TRAIN_STEP, &sampled_payload(cpu.id))
+                })
+            });
+        // The trainer reads the loss with `ojas_core::lend` (#107): copied
+        // back on wgpu, lent in place on Metal; either way one 4-byte read.
+        let (on_dev, dev_reads) = device_reads_during(&device_budget, || {
             call(crate::OP_TRAIN_STEP, &sampled_payload(device.id))
         });
         let on_cpu = step_out(&on_cpu.unwrap());
@@ -2578,7 +2645,7 @@ fn gpu_numerics_refusal_emits_structured_refusal_header() {
     let err = load::load_request(&payload, never()).unwrap_err();
     assert_eq!(
         err,
-        "ojas:REFUSAL[class=unsupported,device=wgpu,reason=unsupported_numerics]: load: numerics is fixed by the Metal and wgpu backends"
+        "ojas:REFUSAL[class=unsupported,device=wgpu,reason=unsupported_numerics]: load: Numerics::Exact is supported only on CPU devices; use a CPU device (DeviceCPU, DeviceCPUParallel, or DeviceCPUAuto) for Exact numerics, or Numerics::Fast / default on GPU backends"
     );
 }
 
@@ -2643,5 +2710,143 @@ fn external_provider_handles_device_cuda_and_reverts_when_unregistered() {
         load_device(load::DEVICE_CUDA, 1, "model.safetensors").unwrap_err(),
         crate::cuda_refused()
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An external `DEVICE_CUDA` provider's `memory_probe` feeds
+/// `ResourcePlan::derive`: tight headroom cuts the session budget via
+/// `rebudget`, zero available headroom refuses with `E_CAPACITY`, and `open`
+/// errors surface without leaking leased budget bytes.
+#[test]
+fn external_provider_memory_probe_rebudget_and_open_errors() {
+    use ojas_core::{Backend, Budget};
+    use ojas_device::{Device, DeviceError, MemoryArchitecture, MemoryReport};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    struct ProbedProvider {
+        memory: Option<crate::ExternalMemory>,
+        open_err: Option<fn() -> DeviceError>,
+        rebudgeted: Arc<AtomicU64>,
+    }
+
+    impl crate::ExternalDeviceProvider for ProbedProvider {
+        fn open(&self, budget: Budget) -> Result<Arc<dyn Backend + Send + Sync>, DeviceError> {
+            if let Some(err) = self.open_err {
+                return Err(err());
+            }
+            Ok(Arc::new(ojas_cpu::CpuBackend::new(budget)))
+        }
+
+        fn memory_probe(
+            &self,
+            _backend: &(dyn Backend + Send + Sync),
+        ) -> Option<crate::ExternalMemory> {
+            self.memory
+        }
+
+        fn rebudget(
+            &self,
+            backend: Arc<dyn Backend + Send + Sync>,
+            budget: Budget,
+        ) -> Arc<dyn Backend + Send + Sync> {
+            self.rebudgeted.store(budget.cap_bytes(), Ordering::SeqCst);
+            backend
+        }
+    }
+
+    struct UnregisterGuard(u32);
+    impl Drop for UnregisterGuard {
+        fn drop(&mut self) {
+            let _ = crate::unregister_external_device_provider(self.0);
+        }
+    }
+
+    let _g = guard();
+    let dir = std::env::temp_dir().join(format!("ojas-capi-ext-probe-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.safetensors"), model_bytes(None)).unwrap();
+    session::set_model_root(dir.to_str().unwrap()).unwrap();
+
+    // 1. Tight memory probe: ResourcePlan::derive cuts the 1 GiB default budget
+    //    to the probed headroom and invokes `rebudget` with the smaller cap.
+    let rebudgeted = Arc::new(AtomicU64::new(0));
+    let tight = crate::ExternalMemory {
+        kind: Device::Cuda,
+        memory_bytes: MemoryReport::Known(64 << 20),
+        resident_bytes: MemoryReport::Known(0),
+        pool_cache_bytes: MemoryReport::Known(0),
+        architecture: MemoryArchitecture::Discrete,
+    };
+    crate::register_external_device_provider(
+        load::DEVICE_CUDA,
+        Arc::new(ProbedProvider {
+            memory: Some(tight),
+            open_err: None,
+            rebudgeted: Arc::clone(&rebudgeted),
+        }),
+    )
+    .unwrap();
+    {
+        let _unreg = UnregisterGuard(load::DEVICE_CUDA);
+        let ext = load_device(load::DEVICE_CUDA, 1, "model.safetensors").unwrap();
+        let cut = rebudgeted.load(Ordering::SeqCst);
+        assert!(
+            cut > 0 && cut < load::DEFAULT_BUDGET_BYTES,
+            "expected rebudget below default 1 GiB, got {cut}"
+        );
+        let id = ext.id;
+        drop(ext);
+        session::try_free(id).unwrap();
+        assert_eq!(crate::memory_ceiling().unwrap().1, 0, "leaked budget bytes");
+    }
+
+    // 2. Zero available headroom (resident == total): refused with E_CAPACITY, no leaked lease.
+    crate::register_external_device_provider(
+        load::DEVICE_CUDA,
+        Arc::new(ProbedProvider {
+            memory: Some(crate::ExternalMemory {
+                kind: Device::Cuda,
+                memory_bytes: MemoryReport::Known(64 << 20),
+                resident_bytes: MemoryReport::Known(64 << 20),
+                pool_cache_bytes: MemoryReport::Known(0),
+                architecture: MemoryArchitecture::Discrete,
+            }),
+            open_err: None,
+            rebudgeted: Arc::new(AtomicU64::new(0)),
+        }),
+    )
+    .unwrap();
+    {
+        let _unreg = UnregisterGuard(load::DEVICE_CUDA);
+        let err = load_device(load::DEVICE_CUDA, 1, "model.safetensors").unwrap_err();
+        assert!(
+            err.starts_with("ojas:E_CAPACITY:"),
+            "expected E_CAPACITY on 0 available bytes, got {err}"
+        );
+        assert_eq!(crate::memory_ceiling().unwrap().1, 0, "leaked budget bytes");
+    }
+
+    // 3. DeviceError::NoDevice surfaces cleanly and leaks no budget bytes.
+    crate::register_external_device_provider(
+        load::DEVICE_CUDA,
+        Arc::new(ProbedProvider {
+            memory: None,
+            open_err: Some(|| DeviceError::NoDevice {
+                kind: Device::Cuda,
+                detail: "no CUDA GPU present".to_string(),
+            }),
+            rebudgeted: Arc::new(AtomicU64::new(0)),
+        }),
+    )
+    .unwrap();
+    {
+        let _unreg = UnregisterGuard(load::DEVICE_CUDA);
+        let err = load_device(load::DEVICE_CUDA, 1, "model.safetensors").unwrap_err();
+        assert!(err.contains("no CUDA GPU present"), "{err}");
+        assert_eq!(crate::memory_ceiling().unwrap().1, 0, "leaked budget bytes");
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }

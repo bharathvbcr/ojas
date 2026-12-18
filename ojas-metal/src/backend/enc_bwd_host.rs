@@ -23,12 +23,12 @@
 //!
 //! None of it is bit-identical to the CPU; all of it repeats bit for bit.
 
-use ojas_core::{
-    broadcast_add_backward_dims, broadcast_mul_backward_dims, broadcast_shapes,
-    channel_layer_norm_backward_dims, gelu_erf_backward_dims, layer_norm_backward_dims,
-    linear_bias_backward_dims, softmax_backward_dims, AffineGrad, BackendModule, BroadcastDims,
-    OjasError, Tensor,
+use ojas_core::shapes::{
+    broadcast_add_backward_dims, broadcast_mul_backward_dims, channel_layer_norm_backward_dims,
+    gelu_erf_backward_dims, layer_norm_backward_dims, linear_bias_backward_dims,
+    softmax_backward_dims, BroadcastDims,
 };
+use ojas_core::{broadcast_shapes, AffineGrad, BackendModule, OjasError, Tensor};
 
 use super::{gated_rms_geom, metal_err, overflow, product, u32_dim, MetalBackend, Res};
 use crate::encoder_bwd::{BcastGradGeom, ClnBwdGeom, LnBwdGeom};
@@ -143,6 +143,7 @@ impl MetalBackend {
     ) -> Res<Tensor> {
         const OP: &str = "gelu_erf_backward";
         gelu_erf_backward_dims(input, grad_output)?;
+        ojas_core::backend_contract::refuse_bf16_pointwise(OP, &[input, grad_output])?;
         let (x, gy) = (self.f32(OP, input)?, self.f32(OP, grad_output)?);
         self.one(OP, input.shape(), 0, Cmd::GeluErfBwd { x, gy })
     }

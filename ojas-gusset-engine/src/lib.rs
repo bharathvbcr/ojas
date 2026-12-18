@@ -6,6 +6,9 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+mod plugin_dl;
 
 // Counting is installed so `gusset.Stats` and `AdviseMemoryLimit` can see Rust
 // heap bytes. It forwards each allocation to `System` and returns a null
@@ -52,8 +55,8 @@ fn over_ceiling(request: usize, added: usize) -> bool {
     if ceiling == NO_HEAP_CEILING {
         return false;
     }
-    // Atomic loads only: this allocates nothing.
-    let live = gusset::get_alloc_stats().live_bytes as u64;
+    // Atomic load only: this allocates nothing and never calls external hooks.
+    let live = gusset::host_live_bytes() as u64;
     live.saturating_add(added as u64) > ceiling
 }
 
@@ -91,6 +94,18 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Ceiling<A> {
     }
 }
 
+/// Returns the compiled C-ABI and wire protocol version
+/// ([`ojas_capi::OJAS_ABI_VERSION`]).
+///
+/// Pure, panic-free, allocation-free, and safe to call before
+/// [`ojas_engine_init`]. Called by Go during package initialization and engine
+/// startup to fail fast when Go and Rust builds disagree on the `ojas_*`
+/// exports, opcode table, or TLV layout. Does not touch `LAST_ERROR`.
+#[no_mangle]
+pub extern "C" fn ojas_abi_version() -> u32 {
+    ojas_capi::OJAS_ABI_VERSION
+}
+
 /// Sets the Rust heap ceiling and returns the previous one.
 /// [`NO_HEAP_CEILING`] (`u64::MAX`) removes it.
 ///
@@ -107,13 +122,43 @@ pub extern "C" fn ojas_set_heap_ceiling(bytes: u64) -> u64 {
     HEAP_CEILING.swap(bytes, Ordering::Relaxed)
 }
 
-/// Maximum byte length accepted by [`ojas_set_model_root`].
+/// Maximum byte length accepted by [`ojas_set_model_root`],
+/// [`ojas_set_plugin_root`], and [`ojas_set_cuda_plugin`].
 ///
 /// Matches [`ojas_capi::INLINE_PATH_MAX`] (4096 bytes) and is bounded by
 /// `isize::MAX as usize` so `std::slice::from_raw_parts` is never called with
 /// an out-of-range length.
 pub const MAX_MODEL_ROOT_BYTES: usize = ojas_capi::INLINE_PATH_MAX;
 const _: () = assert!(MAX_MODEL_ROOT_BYTES <= isize::MAX as usize);
+
+/// Read and validate an FFI UTF-8 path argument bounded by
+/// [`MAX_MODEL_ROOT_BYTES`].
+///
+/// # Safety
+/// When `len` is non-zero and at most [`MAX_MODEL_ROOT_BYTES`], `ptr` must be
+/// readable for `len` bytes for the lifetime `'a`. `ptr` may be null when
+/// `len` is 0.
+unsafe fn read_ffi_path_arg<'a>(
+    ptr: *const u8,
+    len: usize,
+    label: &str,
+) -> Result<&'a str, String> {
+    let bytes = if len == 0 {
+        &[][..]
+    } else if ptr.is_null() {
+        return Err(format!("{label} pointer is null"));
+    } else if len > MAX_MODEL_ROOT_BYTES {
+        return Err(format!(
+            "{label} length {len} exceeds maximum of {MAX_MODEL_ROOT_BYTES} bytes"
+        ));
+    } else {
+        // SAFETY: `len` is non-zero and at most `MAX_MODEL_ROOT_BYTES`
+        // (`<= isize::MAX as usize`), `ptr` is non-null, and the caller
+        // keeps `ptr` valid for `len` bytes for `'a`.
+        unsafe { std::slice::from_raw_parts(ptr, len) }
+    };
+    std::str::from_utf8(bytes).map_err(|_| format!("{label} is not utf-8"))
+}
 
 /// # Safety
 /// When `len` is non-zero and at most [`MAX_MODEL_ROOT_BYTES`], `ptr` is
@@ -122,26 +167,12 @@ const _: () = assert!(MAX_MODEL_ROOT_BYTES <= isize::MAX as usize);
 #[no_mangle]
 pub unsafe extern "C" fn ojas_set_model_root(ptr: *const u8, len: usize) -> i32 {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let bytes = if len == 0 {
-            &[][..]
-        } else if ptr.is_null() {
-            ojas_capi::set_last_error("model root pointer is null");
-            return -1;
-        } else if len > MAX_MODEL_ROOT_BYTES {
-            ojas_capi::set_last_error(format!(
-                "model root length {len} exceeds maximum of {MAX_MODEL_ROOT_BYTES} bytes"
-            ));
-            return -1;
-        } else {
-            // SAFETY: `len` is non-zero and at most `MAX_MODEL_ROOT_BYTES`
-            // (`<= isize::MAX as usize`), `ptr` is non-null, and the caller
-            // keeps `ptr` valid for `len` bytes until return.
-            unsafe { std::slice::from_raw_parts(ptr, len) }
-        };
-        let text = match std::str::from_utf8(bytes) {
+        // SAFETY: caller upholds this function's `# Safety` contract for the
+        // duration of this call.
+        let text = match unsafe { read_ffi_path_arg(ptr, len, "model root") } {
             Ok(text) => text,
-            Err(_) => {
-                ojas_capi::set_last_error("model root is not utf-8");
+            Err(err) => {
+                ojas_capi::set_last_error(err);
                 return -1;
             }
         };
@@ -165,31 +196,137 @@ pub unsafe extern "C" fn ojas_set_model_root(ptr: *const u8, len: usize) -> i32 
     }
 }
 
-/// Registers opcode handlers on the first successful call.
+fn external_memory_stats() -> gusset::ExternalMemoryStats {
+    let stats = ojas_capi::device_memory_stats();
+    gusset::ExternalMemoryStats {
+        device_live_bytes: usize::try_from(stats.device_live_bytes).unwrap_or(usize::MAX),
+        unified_device_bytes: usize::try_from(stats.unified_device_bytes).unwrap_or(usize::MAX),
+        parked_drops: stats.parked_drops,
+    }
+}
+
+/// Registers ojas's opcode handlers on the first successful call.
 ///
-/// A later call is a no-op: it does not clear or reinstall handlers.
-/// The first call runs gusset's `clear_engine_handlers` before installing
-/// ojas opcodes, which removes handlers already registered in the process.
-/// That clear is left as gusset defines it. Later calls do not clear again.
+/// Registers only ojas's opcodes via `gusset::register_engine`, leaving
+/// unrelated handlers already registered in the process intact. If another
+/// component already registered one of ojas's opcodes, initialization fails
+/// and leaves the existing handler in place. A later call after a successful
+/// install is a no-op: it does not clear or reinstall handlers.
 #[no_mangle]
 pub extern "C" fn ojas_engine_init() -> i32 {
-    let result =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-            || match ojas_capi::install_engine() {
-                Ok(()) => {
-                    ojas_capi::clear_last_error();
-                    0
-                }
-                Err(err) => {
-                    ojas_capi::set_last_error(err);
-                    -1
-                }
-            },
-        ));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ojas_capi::register_plugin_loader(Arc::new(plugin_dl::DlPluginLoader));
+        match ojas_capi::install_engine() {
+            Ok(()) => {
+                gusset::set_external_memory_hook(Some(external_memory_stats));
+                ojas_capi::clear_last_error();
+                0
+            }
+            Err(err) => {
+                ojas_capi::set_last_error(err);
+                -1
+            }
+        }
+    }));
     match result {
         Ok(code) => code,
         Err(_) => {
             ojas_capi::set_last_error("Rust panic in ojas_engine_init");
+            -2
+        }
+    }
+}
+
+/// Configure the trusted plugin root directory.
+///
+/// # Safety
+/// When `len` is non-zero and at most [`MAX_MODEL_ROOT_BYTES`], `ptr` is
+/// readable for `len` bytes for the duration of this call. `ptr` may be null
+/// when `len` is 0. The bytes are copied before return.
+#[no_mangle]
+pub unsafe extern "C" fn ojas_set_plugin_root(ptr: *const u8, len: usize) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: caller upholds this function's `# Safety` contract for the
+        // duration of this call.
+        let text = match unsafe { read_ffi_path_arg(ptr, len, "plugin root") } {
+            Ok(text) => text,
+            Err(err) => {
+                ojas_capi::set_last_error(err);
+                return -1;
+            }
+        };
+        match ojas_capi::set_plugin_root(text) {
+            Ok(()) => {
+                ojas_capi::clear_last_error();
+                0
+            }
+            Err(err) => {
+                ojas_capi::set_last_error(err);
+                -1
+            }
+        }
+    }));
+    match result {
+        Ok(code) => code,
+        Err(_) => {
+            ojas_capi::set_last_error("Rust panic in ojas_set_plugin_root");
+            -2
+        }
+    }
+}
+
+/// Resolve, verify, handshake, and activate a CUDA plugin relative to the
+/// configured plugin root.
+///
+/// # Safety
+/// When `len` is non-zero and at most [`MAX_MODEL_ROOT_BYTES`], `ptr` is
+/// readable for `len` bytes for the duration of this call. `ptr` may be null
+/// when `len` is 0. The bytes are copied before return.
+#[no_mangle]
+pub unsafe extern "C" fn ojas_set_cuda_plugin(ptr: *const u8, len: usize) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: caller upholds this function's `# Safety` contract for the
+        // duration of this call.
+        let text = match unsafe { read_ffi_path_arg(ptr, len, "cuda plugin path") } {
+            Ok(text) => text,
+            Err(err) => {
+                ojas_capi::set_last_error(err);
+                return -1;
+            }
+        };
+        ojas_capi::register_plugin_loader(Arc::new(plugin_dl::DlPluginLoader));
+        match ojas_capi::set_cuda_plugin(text) {
+            Ok(_) => {
+                ojas_capi::clear_last_error();
+                0
+            }
+            Err(err) => {
+                ojas_capi::set_last_error(err);
+                -1
+            }
+        }
+    }));
+    match result {
+        Ok(code) => code,
+        Err(_) => {
+            ojas_capi::set_last_error("Rust panic in ojas_set_cuda_plugin");
+            -2
+        }
+    }
+}
+
+/// Deactivate the active CUDA plugin.
+#[no_mangle]
+pub extern "C" fn ojas_clear_cuda_plugin() -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ojas_capi::clear_cuda_plugin();
+        ojas_capi::clear_last_error();
+        0
+    }));
+    match result {
+        Ok(code) => code,
+        Err(_) => {
+            ojas_capi::set_last_error("Rust panic in ojas_clear_cuda_plugin");
             -2
         }
     }
@@ -370,24 +507,6 @@ mod tests {
         ojas_capi::clear_last_error();
     }
 
-    /// Every opcode `ojas_engine_init` installs.
-    const OPCODES: [u32; 14] = [
-        ojas_capi::OP_LOAD,
-        ojas_capi::OP_GENERATE,
-        ojas_capi::OP_FREE,
-        ojas_capi::OP_NEW,
-        ojas_capi::OP_TRAIN_OPEN,
-        ojas_capi::OP_TRAIN_STEP,
-        ojas_capi::OP_SAVE,
-        ojas_capi::OP_RESUME,
-        ojas_capi::OP_TOKENIZER,
-        ojas_capi::OP_TOKENIZE,
-        ojas_capi::OP_SAMPLE,
-        ojas_capi::OP_INSPECT,
-        ojas_capi::OP_SET_MEMORY_CEILING,
-        ojas_capi::OP_SYSTEM_PROFILE,
-    ];
-
     /// `opcode` is registered with gusset, found by asking to register it: a
     /// duplicate is refused and the first handler stays.
     fn is_registered(opcode: u32) -> bool {
@@ -400,38 +519,313 @@ mod tests {
         }
     }
 
+    #[test]
+    fn abi_version_matches_capi_and_leaves_last_error_untouched() {
+        let _serial = serial();
+        ojas_capi::set_last_error("keep me");
+        assert_eq!(ojas_abi_version(), ojas_capi::OJAS_ABI_VERSION);
+        assert!(ojas_abi_version() >= 1);
+        assert_eq!(ojas_capi::last_error(), "keep me");
+        ojas_capi::clear_last_error();
+    }
+
     /// `ojas_engine_init` may be called again, and from many threads at once.
-    /// Every call reports success. The first installs the ojas opcodes, and a
-    /// later call neither clears the registry (which would drop a handler
-    /// another component registered after the install) nor registers again.
+    /// Every call reports success. The first installs the ojas opcodes without
+    /// clearing handlers registered before startup, and a later call neither
+    /// clears the registry (which would drop a handler another component
+    /// registered before or after the install) nor registers again.
     #[test]
     fn engine_init_installs_once_and_a_second_call_changes_nothing() {
         let _serial = serial();
+
+        // A handler registered before the first init, on an opcode ojas does
+        // not use, must survive startup.
+        const PRE_EXISTING_COMPONENT: u32 = 9_998;
+        assert!(!ojas_capi::engine::OPCODES.contains(&PRE_EXISTING_COMPONENT));
+        assert!(
+            !is_registered(PRE_EXISTING_COMPONENT),
+            "the probe registers it before first init"
+        );
+
         let codes: Vec<i32> = std::thread::scope(|scope| {
             let racers: Vec<_> = (0..8).map(|_| scope.spawn(|| ojas_engine_init())).collect();
             racers.into_iter().map(|r| r.join().unwrap()).collect()
         });
         assert_eq!(codes, [0; 8], "racing first calls");
         assert_eq!(ojas_capi::last_error(), "");
-        for op in OPCODES {
+        assert!(
+            is_registered(PRE_EXISTING_COMPONENT),
+            "first init cleared a handler registered before startup"
+        );
+        for op in ojas_capi::engine::OPCODES {
             assert!(is_registered(op), "opcode {op} is not installed");
         }
 
         // A handler registered after the install, on an opcode ojas does not
         // use, must outlive another init: a clear would drop it.
         const OTHER_COMPONENT: u32 = 9_999;
-        assert!(!OPCODES.contains(&OTHER_COMPONENT));
+        assert!(!ojas_capi::engine::OPCODES.contains(&OTHER_COMPONENT));
         assert!(!is_registered(OTHER_COMPONENT), "the probe registers it");
         ojas_capi::set_last_error("stale");
         assert_eq!(ojas_engine_init(), 0, "a second call");
         assert_eq!(ojas_capi::last_error(), "", "success clears the error");
         assert!(
+            is_registered(PRE_EXISTING_COMPONENT),
+            "a second init cleared a pre-existing component's handler"
+        );
+        assert!(
             is_registered(OTHER_COMPONENT),
             "a second init cleared another component's handler"
         );
-        for op in OPCODES {
+        for op in ojas_capi::engine::OPCODES {
             assert!(is_registered(op), "opcode {op} was lost by a second init");
         }
+    }
+
+    /// End-to-end POSIX `dlopen` test:
+    /// - verifies `ojas_set_plugin_root` / `ojas_set_cuda_plugin` / `ojas_clear_cuda_plugin`;
+    /// - refuses a mismatched-ABI shared library cleanly without activating it;
+    /// - if sibling `libojas_cuda.so` is built, loads it via `dlopen`, passes the
+    ///   ABI v1 handshake, and confirms `ojas_clear_cuda_plugin` restores clean state.
+    #[test]
+    fn dlopen_cuda_plugin_handshake_and_mismatch_refusal() {
+        let _serial = serial();
+        assert_eq!(ojas_engine_init(), 0);
+        ojas_clear_cuda_plugin();
+
+        let dir =
+            std::env::temp_dir().join(format!("ojas-gusset-dlopen-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let root_str = dir.to_str().unwrap();
+        assert_eq!(
+            unsafe { ojas_set_plugin_root(root_str.as_ptr(), root_str.len()) },
+            0
+        );
+
+        // Compile a tiny mock shared library with a mismatched ABI version (99)
+        // if a C compiler is available, and verify handshake refusal.
+        let bad_c = dir.join("bad_abi.c");
+        let bad_so = dir.join("libbad_abi.so");
+        std::fs::write(
+            &bad_c,
+            r#"
+#include <stdint.h>
+#include <stddef.h>
+typedef struct {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    uint32_t struct_align;
+    uint32_t device_code;
+    uint64_t capabilities;
+    uint8_t contract_hash[32];
+    uint8_t plugin_name[64];
+    uint32_t plugin_name_len;
+    uint8_t ojas_pin[64];
+    uint32_t ojas_pin_len;
+} PluginInfo;
+int32_t ojas_plugin_info(PluginInfo* out) {
+    if (!out) return -3;
+    out->abi_version = 99;
+    out->struct_size = (uint32_t)sizeof(PluginInfo);
+    out->struct_align = (uint32_t)_Alignof(PluginInfo);
+    out->device_code = 5;
+    out->capabilities = 0;
+    out->plugin_name_len = 0;
+    out->ojas_pin_len = 0;
+    return 0;
+}
+uint32_t ojas_plugin_abi_fields(uint32_t* offsets, uint32_t* sizes, uint32_t cap) {
+    (void)offsets; (void)sizes; (void)cap;
+    return 20;
+}
+int32_t ojas_plugin_open(uint64_t b, uint64_t* h, uint8_t* e, size_t ec, size_t* el) { return -10; }
+int32_t ojas_plugin_rebudget(uint64_t h, uint64_t b, uint64_t* o, uint8_t* e, size_t ec, size_t* el) { return -10; }
+int32_t ojas_plugin_close(uint64_t h) { return 0; }
+int32_t ojas_plugin_memory_probe(uint64_t h, void* m, uint8_t* e, size_t ec, size_t* el) { return -10; }
+int32_t ojas_plugin_tensor_upload(uint64_t h, uint32_t d, const size_t* s, size_t sl, const uint8_t* p, size_t pl, uint64_t* id, uint8_t* e, size_t ec, size_t* el) { return -10; }
+int32_t ojas_plugin_tensor_download(uint64_t h, uint64_t id, size_t o, size_t l, uint8_t* d, size_t dc, size_t* ol, uint8_t* e, size_t ec, size_t* el) { return -10; }
+int32_t ojas_plugin_tensor_free(uint64_t h, uint64_t id) { return 0; }
+int32_t ojas_plugin_dispatch(uint64_t h, uint32_t op, const uint8_t* rq, size_t rql, uint8_t* rs, size_t rsc, size_t* rsl, uint8_t* e, size_t ec, size_t* el) { return -10; }
+"#,
+        )
+        .unwrap();
+
+        let status = std::process::Command::new("cc")
+            .args([
+                "-shared",
+                "-fPIC",
+                bad_c.to_str().unwrap(),
+                "-o",
+                bad_so.to_str().unwrap(),
+            ])
+            .status();
+        if let Ok(st) = status {
+            if st.success() {
+                let rel = "libbad_abi.so";
+                let rc = unsafe { ojas_set_cuda_plugin(rel.as_ptr(), rel.len()) };
+                assert_eq!(rc, -1, "mismatched ABI version must be refused");
+                let err = ojas_capi::last_error();
+                assert!(
+                    err.contains("ABI mismatch"),
+                    "expected ABI mismatch, got: {err}"
+                );
+                assert!(ojas_capi::active_cuda_plugin_info().is_none());
+
+                // Also verify that a shared library with matching ABI version
+                // (2) and struct sizes/alignments but swapped equal-width
+                // fields in PluginMemory is refused by ojas_plugin_abi_fields.
+                let swapped_c = dir.join("swapped_fields.c");
+                let swapped_so = dir.join("libswapped_fields.so");
+                let host_fields = ojas_capi::plugin_abi_field_layout();
+                let mut offsets = host_fields.offsets;
+                offsets.swap(17, 18); // swap PluginMemory.resident_bytes and pool_cache_bytes
+                let offsets_init = offsets
+                    .iter()
+                    .map(|v| v.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sizes_init = host_fields
+                    .sizes
+                    .iter()
+                    .map(|v| v.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                std::fs::write(
+                    &swapped_c,
+                    format!(
+                        r#"
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+typedef struct {{
+    uint32_t abi_version;
+    uint32_t struct_size;
+    uint32_t struct_align;
+    uint32_t device_code;
+    uint64_t capabilities;
+    uint8_t contract_hash[32];
+    uint8_t plugin_name[64];
+    uint32_t plugin_name_len;
+    uint8_t ojas_pin[64];
+    uint32_t ojas_pin_len;
+}} PluginInfo;
+int32_t ojas_plugin_info(PluginInfo* out) {{
+    if (!out) return -3;
+    memset(out, 0, sizeof(*out));
+    out->abi_version = {abi_ver};
+    out->struct_size = (uint32_t)sizeof(PluginInfo);
+    out->struct_align = (uint32_t)_Alignof(PluginInfo);
+    out->device_code = 5;
+    memcpy(out->contract_hash, "ojas-cuda-plugin-abi-v2:20261218", 32);
+    memcpy(out->plugin_name, "swapped", 7);
+    out->plugin_name_len = 7;
+    memcpy(out->ojas_pin, "deadbeef", 8);
+    out->ojas_pin_len = 8;
+    return 0;
+}}
+uint32_t ojas_plugin_abi_fields(uint32_t* offsets, uint32_t* sizes, uint32_t cap) {{
+    static const uint32_t k_offsets[20] = {{ {offsets_init} }};
+    static const uint32_t k_sizes[20] = {{ {sizes_init} }};
+    uint32_t n = cap < 20 ? cap : 20;
+    for (uint32_t i = 0; i < n; i++) {{
+        if (offsets) offsets[i] = k_offsets[i];
+        if (sizes) sizes[i] = k_sizes[i];
+    }}
+    return 20;
+}}
+int32_t ojas_plugin_open(uint64_t b, uint64_t* h, uint8_t* e, size_t ec, size_t* el) {{ return -10; }}
+int32_t ojas_plugin_rebudget(uint64_t h, uint64_t b, uint64_t* o, uint8_t* e, size_t ec, size_t* el) {{ return -10; }}
+int32_t ojas_plugin_close(uint64_t h) {{ return 0; }}
+int32_t ojas_plugin_memory_probe(uint64_t h, void* m, uint8_t* e, size_t ec, size_t* el) {{ return -10; }}
+int32_t ojas_plugin_tensor_upload(uint64_t h, uint32_t d, const size_t* s, size_t sl, const uint8_t* p, size_t pl, uint64_t* id, uint8_t* e, size_t ec, size_t* el) {{ return -10; }}
+int32_t ojas_plugin_tensor_download(uint64_t h, uint64_t id, size_t o, size_t l, uint8_t* d, size_t dc, size_t* ol, uint8_t* e, size_t ec, size_t* el) {{ return -10; }}
+int32_t ojas_plugin_tensor_free(uint64_t h, uint64_t id) {{ return 0; }}
+int32_t ojas_plugin_dispatch(uint64_t h, uint32_t op, const uint8_t* rq, size_t rql, uint8_t* rs, size_t rsc, size_t* rsl, uint8_t* e, size_t ec, size_t* el) {{ return -10; }}
+"#,
+                        abi_ver = ojas_capi::plugin::PLUGIN_ABI_VERSION,
+                    ),
+                )
+                .unwrap();
+                let st2 = std::process::Command::new("cc")
+                    .args([
+                        "-shared",
+                        "-fPIC",
+                        swapped_c.to_str().unwrap(),
+                        "-o",
+                        swapped_so.to_str().unwrap(),
+                    ])
+                    .status()
+                    .unwrap();
+                assert!(st2.success(), "cc failed on swapped_fields.c");
+                let rel_swapped = "libswapped_fields.so";
+                let rc = unsafe { ojas_set_cuda_plugin(rel_swapped.as_ptr(), rel_swapped.len()) };
+                assert_eq!(rc, -1, "swapped PluginMemory fields must be refused");
+                let err = ojas_capi::last_error();
+                assert!(
+                    err.contains("PluginMemory.resident_bytes"),
+                    "expected PluginMemory.resident_bytes mismatch, got: {err}"
+                );
+                assert!(ojas_capi::active_cuda_plugin_info().is_none());
+            }
+        }
+
+        // If sibling libojas_cuda.so exists, copy it into the trusted root and
+        // verify full dlopen + ABI v1 handshake + symlink refusal + clear.
+        let sibling_so = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../ojas-cuda/target/debug/libojas_cuda.so");
+        if sibling_so.is_file() {
+            let dst = dir.join("libojas_cuda.so");
+            std::fs::copy(&sibling_so, &dst).unwrap();
+            let link = dir.join("symlink_cuda.so");
+            std::os::unix::fs::symlink(&dst, &link).unwrap();
+
+            let bad_link = "symlink_cuda.so";
+            assert_eq!(
+                unsafe { ojas_set_cuda_plugin(bad_link.as_ptr(), bad_link.len()) },
+                -1
+            );
+            assert!(ojas_capi::last_error().contains("symbolic link"));
+
+            let good = "libojas_cuda.so";
+            assert_eq!(
+                unsafe { ojas_set_cuda_plugin(good.as_ptr(), good.len()) },
+                0,
+                "valid libojas_cuda.so failed handshake: {}",
+                ojas_capi::last_error()
+            );
+            assert!(ojas_capi::active_cuda_plugin_info().is_some());
+            let info = ojas_capi::active_cuda_plugin_info().unwrap();
+            assert_eq!(info.plugin_name, "ojas-cuda");
+            assert_eq!(info.abi_version, ojas_capi::plugin::PLUGIN_ABI_VERSION);
+            assert_eq!(info.device_code, 5);
+        }
+
+        ojas_clear_cuda_plugin();
+        assert!(ojas_capi::active_cuda_plugin_info().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_memory_hook_surfaces_device_stats_without_affecting_heap_ceiling() {
+        let _serial = serial();
+        assert_eq!(ojas_engine_init(), 0);
+        // `get_alloc_stats()` invokes the registered external memory hook
+        // cleanly without panicking or recursing into the allocator.
+        let stats = gusset::get_alloc_stats();
+        let dev = ojas_capi::device_memory_stats();
+        assert_eq!(
+            stats.device_live_bytes,
+            usize::try_from(dev.device_live_bytes).unwrap_or(usize::MAX)
+        );
+        assert_eq!(
+            stats.unified_device_bytes,
+            usize::try_from(dev.unified_device_bytes).unwrap_or(usize::MAX)
+        );
+        assert_eq!(stats.parked_drops, dev.parked_drops);
+        // `host_live_bytes()` reads only the host heap atomic counter.
+        assert!(gusset::host_live_bytes() <= stats.peak_bytes);
     }
 
     #[test]
@@ -493,5 +887,155 @@ mod tests {
             ojas_capi::last_error()
         );
         assert_eq!(ojas_capi::last_error(), "");
+    }
+
+    #[test]
+    fn set_plugin_root_rejects_oversized_lengths_before_slice_creation() {
+        let _serial = serial();
+        let buf = *b"/";
+
+        for len in [
+            MAX_MODEL_ROOT_BYTES + 1,
+            (isize::MAX as usize) + 1,
+            usize::MAX,
+        ] {
+            ojas_capi::clear_last_error();
+            // SAFETY: `len > MAX_MODEL_ROOT_BYTES` is rejected before
+            // `std::slice::from_raw_parts` is called, so `buf` is never read
+            // past its 1-byte extent.
+            let rc = unsafe { ojas_set_plugin_root(buf.as_ptr(), len) };
+            assert_eq!(rc, -1, "len={len} must be rejected");
+            let err = ojas_capi::last_error();
+            assert!(!err.is_empty(), "len={len} must set a last error");
+            assert!(
+                err.contains(&MAX_MODEL_ROOT_BYTES.to_string()),
+                "len={len} error should mention the limit: {err}"
+            );
+        }
+
+        // Preserve empty/null/non-UTF-8 handling.
+        ojas_capi::clear_last_error();
+        // SAFETY: null pointer with zero length is explicitly allowed.
+        assert_eq!(unsafe { ojas_set_plugin_root(std::ptr::null(), 0) }, -1);
+        assert_eq!(
+            ojas_capi::last_error(),
+            "plugin root is empty or contains NUL"
+        );
+
+        ojas_capi::clear_last_error();
+        // SAFETY: non-null pointer with zero length returns an empty slice.
+        assert_eq!(unsafe { ojas_set_plugin_root(buf.as_ptr(), 0) }, -1);
+        assert_eq!(
+            ojas_capi::last_error(),
+            "plugin root is empty or contains NUL"
+        );
+
+        ojas_capi::clear_last_error();
+        // SAFETY: null pointer with non-zero length is rejected before reading.
+        assert_eq!(unsafe { ojas_set_plugin_root(std::ptr::null(), 1) }, -1);
+        assert_eq!(ojas_capi::last_error(), "plugin root pointer is null");
+
+        let bad_utf8 = [0xffu8];
+        ojas_capi::clear_last_error();
+        // SAFETY: `bad_utf8` is readable for 1 byte.
+        assert_eq!(
+            unsafe { ojas_set_plugin_root(bad_utf8.as_ptr(), bad_utf8.len()) },
+            -1
+        );
+        assert_eq!(ojas_capi::last_error(), "plugin root is not utf-8");
+
+        // Valid directory path continues to succeed and clear last error.
+        let dir = std::env::temp_dir();
+        let dir_str = dir.to_str().expect("temp_dir is valid UTF-8");
+        assert!(dir_str.len() <= MAX_MODEL_ROOT_BYTES);
+        // SAFETY: `dir_str` is readable for `dir_str.len()` bytes.
+        let rc = unsafe { ojas_set_plugin_root(dir_str.as_ptr(), dir_str.len()) };
+        assert_eq!(
+            rc,
+            0,
+            "valid directory should succeed: {}",
+            ojas_capi::last_error()
+        );
+        assert_eq!(ojas_capi::last_error(), "");
+    }
+
+    #[test]
+    fn set_cuda_plugin_rejects_oversized_lengths_before_slice_creation() {
+        let _serial = serial();
+        let buf = *b"/";
+
+        // Configure a valid plugin root so zero-length and valid-length paths
+        // exercise downstream validation rather than stopping at "not configured".
+        let dir = std::env::temp_dir();
+        let dir_str = dir.to_str().expect("temp_dir is valid UTF-8");
+        // SAFETY: `dir_str` is readable for `dir_str.len()` bytes.
+        assert_eq!(
+            unsafe { ojas_set_plugin_root(dir_str.as_ptr(), dir_str.len()) },
+            0
+        );
+
+        for len in [
+            MAX_MODEL_ROOT_BYTES + 1,
+            (isize::MAX as usize) + 1,
+            usize::MAX,
+        ] {
+            ojas_capi::clear_last_error();
+            // SAFETY: `len > MAX_MODEL_ROOT_BYTES` is rejected before
+            // `std::slice::from_raw_parts` is called, so `buf` is never read
+            // past its 1-byte extent.
+            let rc = unsafe { ojas_set_cuda_plugin(buf.as_ptr(), len) };
+            assert_eq!(rc, -1, "len={len} must be rejected");
+            let err = ojas_capi::last_error();
+            assert!(!err.is_empty(), "len={len} must set a last error");
+            assert!(
+                err.contains(&MAX_MODEL_ROOT_BYTES.to_string()),
+                "len={len} error should mention the limit: {err}"
+            );
+        }
+
+        // Preserve empty/null/non-UTF-8 handling.
+        ojas_capi::clear_last_error();
+        // SAFETY: null pointer with zero length is explicitly allowed.
+        assert_eq!(unsafe { ojas_set_cuda_plugin(std::ptr::null(), 0) }, -1);
+        assert_eq!(
+            ojas_capi::last_error(),
+            "cuda plugin: empty or invalid path"
+        );
+
+        ojas_capi::clear_last_error();
+        // SAFETY: non-null pointer with zero length returns an empty slice.
+        assert_eq!(unsafe { ojas_set_cuda_plugin(buf.as_ptr(), 0) }, -1);
+        assert_eq!(
+            ojas_capi::last_error(),
+            "cuda plugin: empty or invalid path"
+        );
+
+        ojas_capi::clear_last_error();
+        // SAFETY: null pointer with non-zero length is rejected before reading.
+        assert_eq!(unsafe { ojas_set_cuda_plugin(std::ptr::null(), 1) }, -1);
+        assert_eq!(ojas_capi::last_error(), "cuda plugin path pointer is null");
+
+        let bad_utf8 = [0xffu8];
+        ojas_capi::clear_last_error();
+        // SAFETY: `bad_utf8` is readable for 1 byte.
+        assert_eq!(
+            unsafe { ojas_set_cuda_plugin(bad_utf8.as_ptr(), bad_utf8.len()) },
+            -1
+        );
+        assert_eq!(ojas_capi::last_error(), "cuda plugin path is not utf-8");
+
+        // A valid-length relative path proceeds to normal filesystem verification.
+        let missing = "definitely_missing_cuda_plugin_test.so";
+        ojas_capi::clear_last_error();
+        // SAFETY: `missing` is readable for `missing.len()` bytes.
+        assert_eq!(
+            unsafe { ojas_set_cuda_plugin(missing.as_ptr(), missing.len()) },
+            -1
+        );
+        assert!(
+            ojas_capi::last_error().contains("missing file"),
+            "expected missing file error, got: {}",
+            ojas_capi::last_error()
+        );
     }
 }

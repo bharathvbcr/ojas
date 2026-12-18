@@ -306,6 +306,7 @@ fn general_attention_variants_match_cpu() {
             radius: None,
             bias: Some(&bias),
             key_lens: Some(&lens),
+            cu_seqlens: None,
         };
         let copts = AttentionOpts {
             bias: Some(&hbias),
@@ -346,6 +347,7 @@ fn general_attention_variants_match_cpu() {
             radius: None,
             bias: None,
             key_lens: None,
+            cu_seqlens: None,
         };
         let (cy, clse) = c.attention_forward_saving(&hq, &hk, &hv, opts).unwrap();
         let (gy, glse) = g.attention_forward_saving(&q, &k, &v, opts).unwrap();
@@ -376,6 +378,7 @@ fn general_attention_variants_match_cpu() {
             radius: Some(2),
             bias: Some(&bias),
             key_lens: None,
+            cu_seqlens: None,
         };
         let copts = AttentionOpts {
             bias: Some(&hbias),
@@ -729,6 +732,7 @@ fn sam_backward_ops_are_bit_deterministic() {
         radius: None,
         bias: None,
         key_lens: None,
+        cu_seqlens: None,
     };
     let (ay, alse) = g.attention_forward_saving(&q, &k, &v, opts).unwrap();
     let a1 = g
@@ -909,6 +913,7 @@ fn e2e_transformer_block_training_matches_cpu() {
         radius: None,
         bias: None,
         key_lens: None,
+        cu_seqlens: None,
     };
     let lr = 0.03;
     for _ in 0..3 {
@@ -1013,4 +1018,368 @@ fn e2e_transformer_block_training_matches_cpu() {
     close("e2e.tx.bo", &gbo, &cbo);
     close("e2e.tx.wf", &gwf, &cwf);
     close("e2e.tx.bf", &gbf, &cbf);
+}
+
+#[test]
+fn large_finite_norm_and_gelu_tanh_parity_matches_cpu() {
+    let g = &fresh();
+    let c = cpu();
+    let t = |vals: &[f32], shape: &[usize]| Tensor::from_f32(vals, shape, host_budget()).unwrap();
+    let up_f = |x: &Tensor| g.upload(x).unwrap();
+    let down_f = |x: &Tensor| g.download(x).unwrap().to_f32_vec().unwrap();
+
+    // 1. L2 normalize forward & backward on [2e19, 2e19] (and mixed shared workgroup).
+    {
+        let hx = t(&[2.0e19, 2.0e19], &[1, 2]);
+        let hdy = t(&[1.0, 0.0], &[1, 2]);
+        let cy = c.l2_normalize_forward(&hx, 1e-6).unwrap();
+        let cdx = c.l2_normalize_backward(&hx, &hdy, 1e-6).unwrap();
+        let gy = g.l2_normalize_forward(&up_f(&hx), 1e-6).unwrap();
+        let gdx = g
+            .l2_normalize_backward(&up_f(&hx), &up_f(&hdy), 1e-6)
+            .unwrap();
+        g.sync().expect("l2_normalize large finite must not fault");
+        close_vec("l2.large.fwd", &down_f(&gy), &cy.to_f32_vec().unwrap());
+        let got_dx = down_f(&gdx);
+        let want_dx = cdx.to_f32_vec().unwrap();
+        close_vec("l2.large.bwd", &got_dx, &want_dx);
+        assert!(
+            got_dx.iter().all(|v| v.is_finite() && *v != 0.0),
+            "l2_normalize_backward must return non-zero finite gradients: {got_dx:?}"
+        );
+
+        // Mixed normal + overflowing rows sharing a workgroup.
+        let hx_mix = t(
+            &[1.0, 2.0, -3.0, 4.0, 2.0e19, -2.0e19, 3.0e19, -1.0e19],
+            &[2, 4],
+        );
+        let hdy_mix = t(&[0.5, -0.25, 1.0, 0.75, 1.0, 0.0, -0.5, 0.25], &[2, 4]);
+        let cy_mix = c.l2_normalize_forward(&hx_mix, 1e-6).unwrap();
+        let cdx_mix = c.l2_normalize_backward(&hx_mix, &hdy_mix, 1e-6).unwrap();
+        let gy_mix = g.l2_normalize_forward(&up_f(&hx_mix), 1e-6).unwrap();
+        let gdx_mix = g
+            .l2_normalize_backward(&up_f(&hx_mix), &up_f(&hdy_mix), 1e-6)
+            .unwrap();
+        g.sync().expect("l2_normalize mixed rows must not fault");
+        close_vec(
+            "l2.mixed.fwd",
+            &down_f(&gy_mix),
+            &cy_mix.to_f32_vec().unwrap(),
+        );
+        close_vec(
+            "l2.mixed.bwd",
+            &down_f(&gdx_mix),
+            &cdx_mix.to_f32_vec().unwrap(),
+        );
+    }
+
+    // 2. LayerNorm forward & backward on large finite inputs (including shared workgroup).
+    {
+        let hx = t(
+            &[-2.0e19, 2.0e19, -1.0e19, 3.0e19, 0.5, -0.25, 1.5, -0.75],
+            &[2, 4],
+        );
+        let hw = t(&[1.2, 0.8, 1.5, 0.5], &[4]);
+        let hb = t(&[0.1, -0.2, 0.3, -0.1], &[4]);
+        let hdy = t(&[0.5, -0.5, 1.0, -0.25, 0.3, 0.7, -0.4, 0.2], &[2, 4]);
+        let cy = c.layer_norm_forward(&hx, &hw, &hb, 1e-5).unwrap();
+        let cg = c.layer_norm_backward(&hx, &hw, &hb, &hdy, 1e-5).unwrap();
+        let gy = g
+            .layer_norm_forward(&up_f(&hx), &up_f(&hw), &up_f(&hb), 1e-5)
+            .unwrap();
+        let gg = g
+            .layer_norm_backward(&up_f(&hx), &up_f(&hw), &up_f(&hb), &up_f(&hdy), 1e-5)
+            .unwrap();
+        g.sync().expect("layer_norm large finite must not fault");
+        close_vec("ln.large.fwd", &down_f(&gy), &cy.to_f32_vec().unwrap());
+        close_vec(
+            "ln.large.dx",
+            &down_f(&gg.input),
+            &cg.input.to_f32_vec().unwrap(),
+        );
+        close_vec(
+            "ln.large.dw",
+            &down_f(&gg.weight),
+            &cg.weight.to_f32_vec().unwrap(),
+        );
+        close_vec(
+            "ln.large.db",
+            &down_f(&gg.bias),
+            &cg.bias.to_f32_vec().unwrap(),
+        );
+    }
+
+    // 3. BatchNorm2d moderate-element overflow (±1e19 across 4 elements: 4 * 1e38 > f32::MAX)
+    //    and multi-chunk reduction (count > 4096).
+    {
+        let hx = t(&[1.0e19, -1.0e19, 1.0e19, -1.0e19], &[2, 1, 1, 2]);
+        let hw = t(&[1.0], &[1]);
+        let hb = t(&[0.0], &[1]);
+        let hrm = t(&[0.0], &[1]);
+        let hrv = t(&[1.0], &[1]);
+        let co = c
+            .batch_norm_forward(&hx, &hw, &hb, &hrm, &hrv, true, 0.1, 1e-5)
+            .unwrap();
+        let go = g
+            .batch_norm_forward(
+                &up_f(&hx),
+                &up_f(&hw),
+                &up_f(&hb),
+                &up_f(&hrm),
+                &up_f(&hrv),
+                true,
+                0.1,
+                1e-5,
+            )
+            .unwrap();
+        g.sync().expect("batch_norm ±1e19 x 4 must not fault");
+        close_vec(
+            "bn.mod_ovf.y",
+            &down_f(&go.output),
+            &co.output.to_f32_vec().unwrap(),
+        );
+        close_vec(
+            "bn.mod_ovf.invstd",
+            &down_f(&go.saved_invstd),
+            &co.saved_invstd.to_f32_vec().unwrap(),
+        );
+        close_vec(
+            "bn.mod_ovf.rv",
+            &down_f(&go.running.as_ref().unwrap().var),
+            &co.running.as_ref().unwrap().var.to_f32_vec().unwrap(),
+        );
+
+        // Multi-chunk BatchNorm (1 x 1 x 64 x 65 = 4160 > 4096 => chunks = 2) with ±2e19.
+        let count = 64 * 65;
+        let big_bn: Vec<f32> = (0..count)
+            .map(|i| {
+                if i < 4096 {
+                    if i % 2 == 0 {
+                        1.0e19
+                    } else {
+                        -1.0e19
+                    }
+                } else if i % 2 == 0 {
+                    2.0e19
+                } else {
+                    -2.0e19
+                }
+            })
+            .collect();
+        let hx_mc = t(&big_bn, &[1, 1, 64, 65]);
+        let co_mc = c
+            .batch_norm_forward(&hx_mc, &hw, &hb, &hrm, &hrv, true, 0.1, 1e-5)
+            .unwrap();
+        let go_mc = g
+            .batch_norm_forward(
+                &up_f(&hx_mc),
+                &up_f(&hw),
+                &up_f(&hb),
+                &up_f(&hrm),
+                &up_f(&hrv),
+                true,
+                0.1,
+                1e-5,
+            )
+            .unwrap();
+        g.sync()
+            .expect("batch_norm multi-chunk ±2e19 must not fault");
+        close_vec(
+            "bn.mc.y",
+            &down_f(&go_mc.output),
+            &co_mc.output.to_f32_vec().unwrap(),
+        );
+        close_vec(
+            "bn.mc.invstd",
+            &down_f(&go_mc.saved_invstd),
+            &co_mc.saved_invstd.to_f32_vec().unwrap(),
+        );
+        close_vec(
+            "bn.mc.rv",
+            &down_f(&go_mc.running.as_ref().unwrap().var),
+            &co_mc.running.as_ref().unwrap().var.to_f32_vec().unwrap(),
+        );
+    }
+
+    // 4. GroupNorm forward & backward on large finite inputs (single-chunk and multi-chunk).
+    {
+        let hx = t(
+            &[-2.0e19, 2.0e19, -1.0e19, 3.0e19, 0.5, -0.5, 1.5, -1.5],
+            &[1, 2, 2, 2],
+        );
+        let hw = t(&[1.2, 0.8], &[2]);
+        let hb = t(&[0.1, -0.2], &[2]);
+        let hdy = t(
+            &[0.5, -0.5, 1.0, -0.25, 0.25, 0.5, -0.75, 0.1],
+            &[1, 2, 2, 2],
+        );
+        let cy = c.group_norm_forward(&hx, &hw, &hb, 2, 1e-5).unwrap();
+        let cg = c.group_norm_backward(&hx, &hw, &hb, &hdy, 2, 1e-5).unwrap();
+        let gy = g
+            .group_norm_forward(&up_f(&hx), &up_f(&hw), &up_f(&hb), 2, 1e-5)
+            .unwrap();
+        let gg = g
+            .group_norm_backward(&up_f(&hx), &up_f(&hw), &up_f(&hb), &up_f(&hdy), 2, 1e-5)
+            .unwrap();
+        g.sync().expect("group_norm large finite must not fault");
+        close_vec("gn.large.fwd", &down_f(&gy), &cy.to_f32_vec().unwrap());
+        close_vec(
+            "gn.large.dx",
+            &down_f(&gg.input),
+            &cg.input.to_f32_vec().unwrap(),
+        );
+        close_vec(
+            "gn.large.dw",
+            &down_f(&gg.weight),
+            &cg.weight.to_f32_vec().unwrap(),
+        );
+        close_vec(
+            "gn.large.db",
+            &down_f(&gg.bias),
+            &cg.bias.to_f32_vec().unwrap(),
+        );
+
+        // Multi-chunk GroupNorm (group_size = 4160 > 4096 => chunks = 2).
+        let gs = 64 * 65;
+        let big_gn: Vec<f32> = (0..gs)
+            .map(|i| {
+                let mag = if i < 4096 { 1.0e19 } else { 2.0e19 };
+                if i % 2 == 0 {
+                    mag
+                } else {
+                    -mag
+                }
+            })
+            .collect();
+        let hx_mc = t(&big_gn, &[1, 1, 64, 65]);
+        let hw1 = t(&[1.0], &[1]);
+        let hb1 = t(&[0.0], &[1]);
+        let cy_mc = c.group_norm_forward(&hx_mc, &hw1, &hb1, 1, 1e-5).unwrap();
+        let gy_mc = g
+            .group_norm_forward(&up_f(&hx_mc), &up_f(&hw1), &up_f(&hb1), 1, 1e-5)
+            .unwrap();
+        g.sync().expect("group_norm multi-chunk must not fault");
+        close_vec("gn.mc.fwd", &down_f(&gy_mc), &cy_mc.to_f32_vec().unwrap());
+    }
+
+    // 5. ChannelLayerNorm forward & backward on large finite inputs.
+    {
+        // Shape [1, 4, 1, 2]: position 0 has large finite values, position 1 has normal values.
+        let hx = t(
+            &[
+                -2.0e19, 0.5, // c=0
+                2.0e19, -0.25, // c=1
+                -1.0e19, 1.5, // c=2
+                3.0e19, -0.75, // c=3
+            ],
+            &[1, 4, 1, 2],
+        );
+        let hw = t(&[1.2, 0.8, 1.5, 0.5], &[4]);
+        let hb = t(&[0.1, -0.2, 0.3, -0.1], &[4]);
+        let hdy = t(&[0.5, 0.3, -0.5, 0.7, 1.0, -0.4, -0.25, 0.2], &[1, 4, 1, 2]);
+        let cy = c.channel_layer_norm_forward(&hx, &hw, &hb, 1e-5).unwrap();
+        let cg = c
+            .channel_layer_norm_backward(&hx, &hw, &hb, &hdy, 1e-5)
+            .unwrap();
+        let gy = g
+            .channel_layer_norm_forward(&up_f(&hx), &up_f(&hw), &up_f(&hb), 1e-5)
+            .unwrap();
+        let gg = g
+            .channel_layer_norm_backward(&up_f(&hx), &up_f(&hw), &up_f(&hb), &up_f(&hdy), 1e-5)
+            .unwrap();
+        g.sync()
+            .expect("channel_layer_norm large finite must not fault");
+        close_vec("cln.large.fwd", &down_f(&gy), &cy.to_f32_vec().unwrap());
+        close_vec(
+            "cln.large.dx",
+            &down_f(&gg.input),
+            &cg.input.to_f32_vec().unwrap(),
+        );
+        close_vec(
+            "cln.large.dw",
+            &down_f(&gg.weight),
+            &cg.weight.to_f32_vec().unwrap(),
+        );
+        close_vec(
+            "cln.large.db",
+            &down_f(&gg.bias),
+            &cg.bias.to_f32_vec().unwrap(),
+        );
+    }
+
+    // 6. GELU-tanh backward on saturated large finite inputs.
+    {
+        let hx = t(
+            &[2.0e19, -2.0e19, 1.0e30, -1.0e30, 12.0, -12.0, 0.5, -0.5],
+            &[8],
+        );
+        let hdy = t(&[1.5, -2.0, 0.75, 3.0, -1.25, 2.5, 0.8, -0.4], &[8]);
+        let cdx = c.gelu_tanh_backward(&hx, &hdy).unwrap();
+        let gdx = g.gelu_tanh_backward(&up_f(&hx), &up_f(&hdy)).unwrap();
+        g.sync()
+            .expect("gelu_tanh_backward large finite must not fault");
+        close_vec(
+            "gelu_tanh.large.bwd",
+            &down_f(&gdx),
+            &cdx.to_f32_vec().unwrap(),
+        );
+    }
+}
+
+#[test]
+fn l2_norm_bwd_and_bn_running_var_report_real_nonfinite_faults() {
+    let g = &fresh();
+    let c = cpu();
+    let t = |vals: &[f32], shape: &[usize]| Tensor::from_f32(vals, shape, host_budget()).unwrap();
+
+    // Real +inf and NaN in l2_normalize_backward must always set the fault bit.
+    for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+        for dy_vals in [[1.0f32, 0.0], [0.0, 0.0]] {
+            let x = g.upload(&t(&[bad, 1.0], &[1, 2])).unwrap();
+            let dy = g.upload(&t(&dy_vals, &[1, 2])).unwrap();
+            let _ = g.l2_normalize_backward(&x, &dy, 1e-6).unwrap();
+            assert_eq!(
+                nonfinite_op(g.sync()),
+                "l2_normalize_backward",
+                "l2_normalize_backward must fault on x=[{bad:?}, 1.0], dy={dy_vals:?}"
+            );
+            g.sync().expect("fault reported once");
+        }
+    }
+
+    // Real running_var overflow in batch_norm_forward must still raise NonFinite, matching CPU.
+    let hx = t(&[1.0e20, -1.0e20, 1.0e20, -1.0e20], &[2, 1, 1, 2]);
+    let hw = t(&[1.0], &[1]);
+    let hb = t(&[0.0], &[1]);
+    let hrm = t(&[0.0], &[1]);
+    let hrv = t(&[1.0], &[1]);
+    assert!(matches!(
+        c.batch_norm_forward(&hx, &hw, &hb, &hrm, &hrv, true, 0.1, 1e-5),
+        Err(OjasError::NonFinite {
+            op: "batch_norm_forward"
+        })
+    ));
+    let _ = g
+        .batch_norm_forward(
+            &g.upload(&hx).unwrap(),
+            &g.upload(&hw).unwrap(),
+            &g.upload(&hb).unwrap(),
+            &g.upload(&hrm).unwrap(),
+            &g.upload(&hrv).unwrap(),
+            true,
+            0.1,
+            1e-5,
+        )
+        .unwrap();
+    assert_eq!(nonfinite_op(g.sync()), "batch_norm_forward");
+    g.sync().expect("fault reported once");
+
+    // gelu_tanh_backward must still raise NonFinite on actual Inf/NaN even with |v| >= 12.0 guard.
+    for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+        let x = g.upload(&t(&[bad, 1.0], &[2])).unwrap();
+        let dy = g.upload(&t(&[1.0, 1.0], &[2])).unwrap();
+        let _ = g.gelu_tanh_backward(&x, &dy).unwrap();
+        assert_eq!(nonfinite_op(g.sync()), "gelu_tanh_backward");
+        g.sync().expect("fault reported once");
+    }
 }

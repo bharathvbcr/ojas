@@ -26,8 +26,11 @@ use crate::gate::{CancelSlot, Gated};
 mod reach;
 use reach::{call, op_names, Reach};
 
-/// The ops `Gated` never polls (`enter(op, false)`): the trainer's optimizer
-/// ops and finish (`sync`, `lend_host`, `download`).
+/// The optimizer commit ops that never poll and latch the commit phase.
+const COMMIT_ONLY: [&str; 2] = ["adamw_step", "muon_ns5_step"];
+
+/// The ops that never poll once the trainer commit phase is latched (optimizer
+/// steps plus the closing `sync`, `lend_host`, and `download`).
 const OLD_NEVER_POLLED: [&str; 5] = [
     "download",
     "lend_host",
@@ -112,10 +115,32 @@ fn the_call_table_covers_every_op() {
     // `broadcast_div`, `abs`, `neg`, `clamp`, `reduce_max`, `reduce_min`,
     // `log_softmax`, `matmul`, `bce_loss`, `bce_with_logits`, `kl_div`,
     // `nll_loss`, forward and backward): compute ops named nowhere in this
-    // file, so they are polled and `refused` rises by 26.
+    // file, so they are polled and `refused` rises by 26. 168 with
+    // `check_grads_finite` (polled read-only validation op, refused before
+    // any device scan, so `refused` rises by one). 170 since `cast_f16`
+    // and `to_f16`: compute/conversion ops named nowhere in this file, so they
+    // are polled and `refused` rises by two. 172 since
+    // `causal_conv1d_silu_packed_forward` and
+    // `causal_conv1d_silu_packed_backward`: compute ops named nowhere in this
+    // file, so they are polled like `causal_conv1d_silu_{forward,backward}`
+    // and `refused` below rises by two. 175 since `sgd_step`, `adam_step`,
+    // and `rmsprop_step` (polled, refused before any write). 178 since
+    // `dequant_fp8_bf16`, `paged_kv_cache_write`, `paged_attention_forward`.
+    // 179 since `execute_ir`: a compute op named nowhere in this file, so it
+    // is polled and `refused` rises by one. 188 since #227's nine ops, each
+    // polled (none joins `NEVER_POLL`, so `refused` rises by nine): the
+    // four FP8 conversions `cast_fp8_e4m3`, `cast_fp8_e5m2`, `to_fp8_e4m3`,
+    // `to_fp8_e5m2` are polled as `cast_f16`/`to_f16` are; `adagrad_step`
+    // as `adam_step`/`rmsprop_step` are (refused before any write);
+    // `adam_step_batch`, `rmsprop_step_batch`, `adagrad_step_batch` as
+    // `adamw_step_batch` is (polled once before any entry moves, so a cancel
+    // refuses the whole batch); `grad_scaler_unscale_check` as
+    // `check_grads_finite` is (refused before any grad is scaled). None is
+    // called by `Trainer::step` (only `ojas-nn`'s optimizers call them), so
+    // none is a commit op that must run after a cancel.
     assert_eq!(
         ops.len(),
-        167,
+        188,
         "op count changed: pin the new op's admission"
     );
 }
@@ -127,7 +152,7 @@ fn the_call_table_covers_every_op() {
 #[test]
 fn per_op_admission_matches_the_pre_change_gate() {
     for name in op_names() {
-        let never = OLD_NEVER_POLLED.contains(&name);
+        let never = COMMIT_ONLY.contains(&name);
 
         // No check armed: every op reaches the inner backend once.
         let slot = Arc::new(CancelSlot::default());
@@ -197,35 +222,26 @@ fn a_tripped_gate_refuses_polling_ops_without_repolling_and_keeps_commit_ops_ope
     let polls = Arc::new(AtomicUsize::new(0));
     let armed = slot.arm(cancelling(&polls));
     let mut refused = 0;
+    let mut in_commit = false;
     for name in op_names() {
+        if COMMIT_ONLY.contains(&name) {
+            in_commit = true;
+        }
         let r = call(&g, name).unwrap().unwrap_err();
         let was_refused = r.to_string().contains("refused after");
-        assert_eq!(
-            was_refused,
-            !OLD_NEVER_POLLED.contains(&name),
-            "{name}: {r}"
-        );
+        let uninterruptible = if in_commit {
+            OLD_NEVER_POLLED.contains(&name)
+        } else {
+            COMMIT_ONLY.contains(&name)
+        };
+        assert_eq!(was_refused, !uninterruptible, "{name}: {r}");
         refused += usize::from(was_refused);
     }
-    // 90 ops less the four commit ops; 79 since the three spatial backwards,
-    // 86 since the seven encoder backwards, 92 since the six
-    // EmbeddingGemma 2 and SAM-training ops, 94 since the two vision backwards
-    // (relu_backward, slice_backward: 98 ops less the four commit ops; 95 since rms_qkv_norm_forward);
-    // 97 since seq_mean_backward and l2_normalize_backward (101 ops less the
-    // same four commit ops in OLD_NEVER_POLLED). Both new ops being refused is
-    // the assertion that they are gated as compute ops: a commit op would have
-    // left this at 95. 98 since dequant_affine_bf16 (102 ops less the same four):
-    // it is generated through `Gated::admit` and is not in NEVER_POLL.
-    // 105 since the seven vision ops (109 ops less the same four); 109 since
-    // the four CNN ops (113 ops less the same four); `lend_host` (114 ops) is
-    // in `NEVER_POLL` alongside `download` because `Trainer::read_loss` now
-    // finishes `Trainer::step` via `ojas_core::lend` after `sync` (109 refused);
-    // 110 since `upload_from` (115 ops less the five in `NEVER_POLL`), polled as
-    // `upload` is; 111 since `linear_accumulate` (116 ops less five); 136 since
-    // the 25 ops above (141 ops less the five in `NEVER_POLL`); 162 since the
-    // 26 ops above (167 ops less the five in `NEVER_POLL`), none in
-    // `NEVER_POLL`.
-    assert_eq!(refused, 162);
+    // 188 ops (including `execute_ir` from #230 and the nine ops from #227):
+    // outside commit phase `download` and `lend_host` poll before `adamw_step`
+    // latches commit phase, while `sync` runs after `adamw_step` so it stays
+    // uninterruptible -> 188 - 3 = 185 refused in this sweep order.
+    assert_eq!(refused, 185);
     assert_eq!(
         polls.load(Ordering::SeqCst),
         1,
@@ -415,11 +431,19 @@ fn a_cancel_under_either_order_refuses_exactly_the_polling_ops() {
         problems: &mut Vec<String>,
     ) {
         let _armed = slot.arm(cancelling(&Arc::new(AtomicUsize::new(0))));
+        let mut in_commit = false;
         for name in op_names() {
+            if COMMIT_ONLY.contains(&name) {
+                in_commit = true;
+            }
             let before = reach.count(name);
             let result = call(stack, name).unwrap();
             let reached = reach.count(name) - before;
-            let never = OLD_NEVER_POLLED.contains(&name);
+            let never = if in_commit {
+                OLD_NEVER_POLLED.contains(&name)
+            } else {
+                COMMIT_ONLY.contains(&name)
+            };
             if reached != usize::from(never) || (result.is_ok() && name != "autocast_region") {
                 problems.push(format!(
                     "{label}/{name}: reached={reached} never_polls={never} ok={}",
@@ -604,6 +628,13 @@ impl<B: Backend> BackendModule for Tripper<B> {
     );
 }
 
+impl<B: Backend> ojas_core::BackendOptim for Tripper<B> {
+    ojas_core::with_backend_methods!(
+        forward_backend_methods,
+        { self, self.inner, admit, forward_backend_keep, optim}
+    );
+}
+
 struct TempBin(std::path::PathBuf);
 impl Drop for TempBin {
     fn drop(&mut self) {
@@ -632,7 +663,7 @@ fn token_bin() -> (TempBin, TokenBin) {
 }
 
 fn config(autocast: AutocastMode) -> TrainConfig {
-    let schedule = LrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
+    let schedule = LrSchedule::from(CosineSchedule::new(2, 40).unwrap());
     TrainConfig {
         autocast,
         ..TrainConfig::nanolab(2, 32, 2, 1337, schedule)

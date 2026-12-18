@@ -38,12 +38,14 @@ pub const DEVICE_WGPU: u32 = 3;
 /// opt-in adaptivity. `threads` is not read. Memory budgets are unchanged:
 /// they stay the caller's, under the process ceiling.
 pub const DEVICE_CPU_AUTO: u32 = 4;
-/// CUDA: reserved and refused ([`CUDA_REFUSED`]) at decode, before a file is
-/// read or a device opened, for load, new and resume alike. CUDA is a separate
-/// extension outside this repository, and this crate does not link it.
+/// CUDA: routed to the [`crate::ExternalDeviceProvider`] registered for
+/// `DEVICE_CUDA` (for example via `ojas-cuda`'s `capi` feature). When no
+/// provider is registered — the default build, which does not link the
+/// separate CUDA extension — it is refused ([`CUDA_REFUSED`]) at decode,
+/// before a file is read or a device opened, for load, new and resume alike.
 pub const DEVICE_CUDA: u32 = 5;
 
-/// The error for [`DEVICE_CUDA`].
+/// The refusal error for [`DEVICE_CUDA`] when no provider is registered.
 pub const CUDA_REFUSED: &str = "load: device 5 (CUDA) is refused: this build has no CUDA \
      backend, and the C ABI does not link the separate CUDA extension";
 
@@ -261,11 +263,13 @@ pub(crate) const PLACEMENT_FIELDS: [(u32, &str, Kind); 4] = [
 ];
 
 /// Device 0 CPU, 1 CPU parallel (`threads` 1..=256), 2 Metal, 3 wgpu,
-/// 4 CPU auto ([`auto_threads`]); default CPU. 5 CUDA is refused
-/// ([`DEVICE_CUDA`]). `threads` is read only for CPU parallel. `budget` (bytes,
-/// non-zero) defaults to [`DEFAULT_BUDGET_BYTES`]; one above the process
-/// ceiling is refused when the device opens. `numerics` 1 Exact or
-/// 2 Fast is CPU only; absent keeps the backend's default.
+/// 4 CPU auto ([`auto_threads`]), 5 CUDA ([`DEVICE_CUDA`], routed to a
+/// registered [`crate::ExternalDeviceProvider`] or refused with
+/// [`CUDA_REFUSED`] when none is installed); default CPU. `threads` is read
+/// only for CPU parallel. `budget` (bytes, non-zero) defaults to
+/// [`DEFAULT_BUDGET_BYTES`]; one above the process ceiling is refused when the
+/// device opens. `numerics` 1 Exact is CPU only; 2 Fast and absent (default
+/// Fast) are accepted on CPU, Metal, and wgpu.
 pub(crate) fn placement(f: &Fields<'_>) -> Result<Placement, String> {
     let device = match f.u32(tag::DEVICE).unwrap_or(DEVICE_CPU) {
         DEVICE_CPU => DeviceKind::Cpu { threads: 1 },
@@ -285,7 +289,9 @@ pub(crate) fn placement(f: &Fields<'_>) -> Result<Placement, String> {
         DEVICE_METAL => DeviceKind::Metal,
         DEVICE_WGPU => DeviceKind::Wgpu,
         DEVICE_CUDA => {
-            if crate::external::has_external_provider(DEVICE_CUDA) {
+            if crate::external::has_external_provider(DEVICE_CUDA)
+                || crate::plugin::has_cuda_plugin()
+            {
                 DeviceKind::External(DEVICE_CUDA)
             } else {
                 return Err(crate::cuda_refused());
@@ -315,7 +321,7 @@ pub(crate) fn placement(f: &Fields<'_>) -> Result<Placement, String> {
         Some(2) => Some(Numerics::Fast),
         Some(other) => return Err(format!("load: unknown numerics {other}")),
     };
-    if numerics.is_some() && !matches!(device, DeviceKind::Cpu { .. }) {
+    if numerics == Some(Numerics::Exact) && !matches!(device, DeviceKind::Cpu { .. }) {
         let refusal_device = match device {
             DeviceKind::Metal => Some(crate::RefusalDevice::Metal),
             DeviceKind::Wgpu => Some(crate::RefusalDevice::Wgpu),
@@ -324,7 +330,9 @@ pub(crate) fn placement(f: &Fields<'_>) -> Result<Placement, String> {
         };
         return Err(crate::refusal(
             crate::Refusal::unsupported(refusal_device, crate::RefusalReason::UnsupportedNumerics),
-            "load: numerics is fixed by the Metal and wgpu backends",
+            "load: Numerics::Exact is supported only on CPU devices; use a CPU device \
+             (DeviceCPU, DeviceCPUParallel, or DeviceCPUAuto) for Exact numerics, or \
+             Numerics::Fast / default on GPU backends",
         ));
     }
     Ok(Placement {
@@ -359,8 +367,11 @@ pub(crate) fn preflight(op: &str, placement: &Placement, spec: &ModelSpec) -> Re
     if placement.device == DeviceKind::Metal {
         // `validate` proved head_dim fits u32.
         let head_dim = u32::try_from(spec.head_dim).unwrap_or(u32::MAX);
-        ojas_core::refuse_unsupported_metal_general_head_dim(BackendId::Metal, head_dim)
-            .map_err(|e| crate::ojas_error_on(op, &e, Some(crate::RefusalDevice::Metal)))?;
+        ojas_core::backend_contract::refuse_unsupported_metal_general_head_dim(
+            BackendId::Metal,
+            head_dim,
+        )
+        .map_err(|e| crate::ojas_error_on(op, &e, Some(crate::RefusalDevice::Metal)))?;
     }
     let bytes = ojas_model::param_bytes(spec).map_err(|e| crate::ojas_error(op, &e))?;
     if bytes > placement.budget_bytes {

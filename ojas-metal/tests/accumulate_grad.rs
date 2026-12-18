@@ -1,4 +1,4 @@
-//! `ojas_core::BackendFloat::accumulate_grad` on Metal (T2, gate G2): `acc += grad` in place
+//! `ojas_core::BackendOptim::accumulate_grad` on Metal (T2, gate G2): `acc += grad` in place
 //! when `acc` solely owns its device buffer, bit-identical to the CPU
 //! reference, and a non-finite sum leaves `acc` bit-identical.
 #![cfg(all(target_os = "macos", feature = "metal"))]
@@ -8,7 +8,7 @@ mod common;
 use std::sync::Arc;
 
 use common::*;
-use ojas_core::{BackendCore, BackendFloat, Budget, OjasError, Tensor};
+use ojas_core::{BackendCore, BackendOptim, Budget, OjasError, Tensor};
 use ojas_metal::MetalBackend;
 
 const OP: &str = "accumulate_grad";

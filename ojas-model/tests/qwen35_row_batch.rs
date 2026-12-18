@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 
 use ojas_core::{
     forward_backend_methods, BackendCore, BackendFloat, BackendId, BackendInt, BackendModule,
-    Budget, DType, Numerics, Tensor,
+    BackendOptim, Budget, DType, Numerics, Tensor,
 };
 use ojas_cpu::CpuBackend;
 use ojas_io::sha256::open_sha256_hex;
@@ -204,7 +204,8 @@ fn one_sequence_and_every_sequence_under_off_are_the_per_row_path_bit_for_bit() 
     let want = rows.read_gradients().unwrap();
 
     let mut off = open();
-    assert_eq!(off.row_batch(), RowBatch::Off, "Off is the default");
+    assert_eq!(off.row_batch(), RowBatch::Auto, "Auto is the default");
+    off.set_row_batch(RowBatch::Off);
     assert_eq!(off.batch_rows(W, 3), Ok(1));
     let mut calls = Vec::new();
     let got_values = as_pass(&mut off, &jobs, &mut calls).unwrap();
@@ -341,6 +342,10 @@ impl BackendInt for DeviceLike {
 
 impl BackendModule for DeviceLike {
     ojas_core::with_backend_methods!(forward_backend_methods, { self, self.0, none, all_but_id, module});
+}
+
+impl BackendOptim for DeviceLike {
+    ojas_core::with_backend_methods!(forward_backend_methods, { self, self.0, none, all_but_id, optim});
 }
 
 fn device() -> TapeStepProvider<DeviceLike> {

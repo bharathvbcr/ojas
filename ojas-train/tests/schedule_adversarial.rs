@@ -14,10 +14,12 @@ use ojas_train::lappi::mock::ToyProvider;
 use ojas_train::lappi::pyjson::{dumps, CANONICAL};
 use ojas_train::lappi::recipe::OptimizerRecipe;
 use ojas_train::lappi::run_control::{ConsumedPrefix, MonotonicClock, WallClockCap};
-use ojas_train::lappi::schedule::{Decay, LrSchedule, ScheduleError, MAX_LOSS_POINTS};
+use ojas_train::lappi::schedule::{
+    Decay, DecayJson, LrSchedule, LrScheduleJson, ScheduleError, MAX_LOSS_POINTS,
+};
 use ojas_train::lappi::trainer::{
-    train, BatchCounts, CheckpointPolicy, ConsumedBatch, Hooks, HostParams, MicroBatchPlan,
-    MicroLoss, Objective, ResumeState, SequenceWork, TrainConfig, TrainError,
+    train, BatchCounts, CheckpointPolicy, ConsumedBatch, Hooks, HostParams, LappiTrainConfig,
+    MicroBatchPlan, MicroLoss, Objective, ResumeState, SequenceWork, TrainError,
 };
 
 // ---------------------------------------------------------------- helpers
@@ -767,8 +769,8 @@ fn scratch(tag: &str) -> PathBuf {
     root
 }
 
-fn cfg(schedule: LrSchedule, dir: PathBuf) -> TrainConfig {
-    TrainConfig {
+fn cfg(schedule: LrSchedule, dir: PathBuf) -> LappiTrainConfig {
+    LappiTrainConfig {
         schedule,
         cap: WallClockCap::new(3600.0).unwrap(),
         grad_accum: 1,
@@ -1091,7 +1093,7 @@ fn from_json_still_reports_the_missing_member_of_an_object() {
 fn from_json_refuses_explicit_cosine_with_the_unknown_kind_message() {
     assert_eq!(
         from_json_message(r#"{"decay": {"kind":"cosine"}}"#),
-        r#"decay kind "cosine" is not constant, linear or step"#,
+        r#"decay kind "cosine" is not constant, linear, step, exponential or one_cycle"#,
         "explicit cosine: wrong message"
     );
 }

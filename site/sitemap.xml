@@ -40,18 +40,23 @@
   <url><loc>https://ojas.vbcr.dev/reference/audit-phase3.html</loc></url>
   <url><loc>https://ojas.vbcr.dev/reference/audit-resources.html</loc></url>
   <url><loc>https://ojas.vbcr.dev/reference/readme.html</loc></url>
+  <url><loc>https://ojas.vbcr.dev/reference/crate-extensions-tessl.html</loc></url>
+  <url><loc>https://ojas.vbcr.dev/reference/crate-ffi-gusset-crates-gusset.html</loc></url>
   <url><loc>https://ojas.vbcr.dev/reference/crate-ojas.html</loc></url>
   <url><loc>https://ojas.vbcr.dev/reference/crate-ojas-autograd.html</loc></url>
+  <url><loc>https://ojas.vbcr.dev/reference/crate-ojas-calibrate.html</loc></url>
   <url><loc>https://ojas.vbcr.dev/reference/crate-ojas-capi.html</loc></url>
   <url><loc>https://ojas.vbcr.dev/reference/crate-ojas-cluster.html</loc></url>
   <url><loc>https://ojas.vbcr.dev/reference/crate-ojas-core.html</loc></url>
   <url><loc>https://ojas.vbcr.dev/reference/crate-ojas-cpu.html</loc></url>
   <url><loc>https://ojas.vbcr.dev/reference/crate-ojas-data.html</loc></url>
   <url><loc>https://ojas.vbcr.dev/reference/crate-ojas-device.html</loc></url>
+  <url><loc>https://ojas.vbcr.dev/reference/crate-ojas-dist.html</loc></url>
   <url><loc>https://ojas.vbcr.dev/reference/crate-ojas-gusset-engine.html</loc></url>
   <url><loc>https://ojas.vbcr.dev/reference/crate-ojas-hip.html</loc></url>
   <url><loc>https://ojas.vbcr.dev/reference/crate-ojas-infer.html</loc></url>
   <url><loc>https://ojas.vbcr.dev/reference/crate-ojas-io.html</loc></url>
+  <url><loc>https://ojas.vbcr.dev/reference/crate-ojas-kernelgen.html</loc></url>
   <url><loc>https://ojas.vbcr.dev/reference/crate-ojas-kernels.html</loc></url>
   <url><loc>https://ojas.vbcr.dev/reference/crate-ojas-metal.html</loc></url>
   <url><loc>https://ojas.vbcr.dev/reference/crate-ojas-model.html</loc></url>

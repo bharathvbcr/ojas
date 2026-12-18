@@ -31,11 +31,11 @@
 //!   runs: it is the constant of tessl's kernel and the one `F.normalize`
 //!   uses, and any other value is `OjasError::Unsupported`, never ignored.
 
-use ojas_core::{
+use ojas_core::shapes::{
     gelu_tanh_backward_dims, gelu_tanh_forward_dims, l2_normalize_backward_dims,
-    l2_normalize_forward_dims, seq_mean_backward_dims, seq_mean_forward_dims, DType, OjasError,
-    Tensor,
+    l2_normalize_forward_dims, seq_mean_backward_dims, seq_mean_forward_dims,
 };
+use ojas_core::{DType, OjasError, Tensor};
 
 use super::{copied_elems, plus, product, u32_dim, MetalBackend, Res};
 use crate::gemma_ops::{SeqMeanGeom, L2_EPS};
@@ -46,6 +46,7 @@ impl MetalBackend {
     pub(super) fn gemma_gelu_tanh_forward(&self, input: &Tensor) -> Res<Tensor> {
         const OP: &str = "gelu_tanh_forward";
         gelu_tanh_forward_dims(input)?;
+        ojas_core::backend_contract::refuse_bf16_pointwise(OP, &[input])?;
         let x = self.f32(OP, input)?;
         self.one(OP, input.shape(), 0, Cmd::GeluTanh { x })
     }
@@ -59,6 +60,7 @@ impl MetalBackend {
     ) -> Res<Tensor> {
         const OP: &str = "gelu_tanh_backward";
         gelu_tanh_backward_dims(input, grad_output)?;
+        ojas_core::backend_contract::refuse_bf16_pointwise(OP, &[input, grad_output])?;
         let (x, gy) = (self.f32(OP, input)?, self.f32(OP, grad_output)?);
         self.one(OP, input.shape(), 0, Cmd::GeluTanhBwd { x, gy })
     }

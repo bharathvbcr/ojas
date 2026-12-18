@@ -10,7 +10,7 @@ use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 
-const SOURCES: [&str; 8] = [
+const SOURCES: [&str; 10] = [
     "per_head_gate.metal",
     "attn_gen_bwd.metal",
     "ojas_backend.metal",
@@ -19,6 +19,8 @@ const SOURCES: [&str; 8] = [
     "spatial_bwd.metal",
     "gemma_ops.metal",
     "ojas_vision.metal",
+    "linear_q.metal",
+    "generated_math.metal",
 ];
 
 fn main() {
@@ -97,8 +99,8 @@ fn main() {
     println!("cargo:rustc-env=OJAS_GATE_METALLIB={}", lib.display());
 }
 
-/// Headers of tessl's kernel directory that `ojas_backend.metal` and `gemma_ops.metal` include.
-const SHARED_HEADERS: [&str; 2] = ["qwen35_adamw_math.h", "act.h"];
+/// Headers of tessl's kernel directory included by `ojas-metal`'s `.metal` files.
+const SHARED_HEADERS: [&str; 3] = ["qwen35_adamw_math.h", "act.h", "norm_rescale.h"];
 
 fn xcrun(args: &[&str]) -> String {
     let out = Command::new("xcrun")

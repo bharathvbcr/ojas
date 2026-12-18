@@ -27,54 +27,11 @@ use ojas_model::{Eval, Graph};
 
 use crate::decode::{self, check_token, Forward, Pick};
 use crate::device::HostTraffic;
-use crate::sample::{leading_candidates, ranked_candidates, GenerateConfig};
+use crate::readback;
+use crate::sample::GenerateConfig;
 
 const OP: &str = "Qwen35Decoder::forward";
-
-/// [`Qwen35Decoder::forward`]'s fold: copy the lent `[1, vocab]` logits row
-/// into a pre-reserved vector.
-struct CopyOut(Vec<f32>);
-
-impl ojas_core::HostFold for CopyOut {
-    fn fold(&mut self, _: usize, window: ojas_core::HostSlice<'_>) -> Result<(), OjasError> {
-        let ojas_core::HostSlice::F32(v) = window else {
-            return Err(OjasError::Dtype {
-                op: OP,
-                expected: DType::F32,
-                got: window.dtype(),
-            });
-        };
-        if v.len() > self.0.capacity() - self.0.len() {
-            return Err(OjasError::Shape {
-                op: OP,
-                detail: format!("{} logits for a row of {}", v.len(), self.0.capacity()),
-            });
-        }
-        self.0.extend_from_slice(v);
-        Ok(())
-    }
-}
-
-/// [`Qwen35Decoder::forward_top`]'s fold for `k > 1`: rank the lent row in
-/// place with [`ranked_candidates`].
-struct Ranked {
-    k: usize,
-    ranked: Vec<(u32, f32)>,
-}
-
-impl ojas_core::HostFold for Ranked {
-    fn fold(&mut self, _: usize, window: ojas_core::HostSlice<'_>) -> Result<(), OjasError> {
-        let ojas_core::HostSlice::F32(row) = window else {
-            return Err(OjasError::Dtype {
-                op: "Qwen35Decoder::forward_top",
-                expected: DType::F32,
-                got: window.dtype(),
-            });
-        };
-        self.ranked = ranked_candidates(row, Some(self.k))?;
-        Ok(())
-    }
-}
+const TOP_OP: &str = "Qwen35Decoder::forward_top";
 
 /// An `Eval`-backed Qwen3.5 text decoder with a device-resident hybrid cache
 /// on any [`Backend`].
@@ -200,11 +157,11 @@ impl<B: Backend> Qwen35Decoder<B> {
     }
 
     fn refusal(&self, needed: usize) -> OjasError {
-        OjasError::CapacityExceeded {
-            requested: self.cache.len().saturating_add(needed) as u64,
-            cap: self.cache.max_seq() as u64,
-            live: self.cache.len() as u64,
-        }
+        OjasError::capacity_exceeded(
+            self.cache.len().saturating_add(needed) as u64,
+            self.cache.max_seq() as u64,
+            self.cache.len() as u64,
+        )
     }
 
     /// Forward `tokens` at positions `len..len + tokens.len()`, update the
@@ -212,22 +169,13 @@ impl<B: Backend> Qwen35Decoder<B> {
     /// logits on the host.
     pub fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, OjasError> {
         let (logits, step) = self.run(tokens)?;
-        self.traffic.readback(&logits)?;
-        let mut row = Vec::new();
-        row.try_reserve_exact(self.spec.vocab)
-            .map_err(|_| OjasError::CapacityExceeded {
-                requested: (self.spec.vocab * 4) as u64,
-                cap: 0,
-                live: 0,
-            })?;
-        let (CopyOut(row), _) = ojas_core::lend(self.eval.backend(), &[&logits], CopyOut(row))?;
-        self.eval.backend().sync()?;
-        if row.len() != self.spec.vocab {
-            return Err(OjasError::Shape {
-                op: OP,
-                detail: format!("{} logits for vocab {}", row.len(), self.spec.vocab),
-            });
-        }
+        let row = readback::readback_logits(
+            self.eval.backend(),
+            &mut self.traffic,
+            &logits,
+            self.spec.vocab,
+            OP,
+        )?;
         self.cache.commit(step);
         Ok(row)
     }
@@ -237,19 +185,13 @@ impl<B: Backend> Qwen35Decoder<B> {
     /// for the next step.
     pub fn forward_greedy(&mut self, tokens: &[u32]) -> Result<u32, OjasError> {
         let (logits, step) = self.run(tokens)?;
-        let next = self.eval.backend().argmax_rows(&logits)?;
-        let host = self.read_back(&next)?;
-        self.eval.backend().sync()?;
-        let id = match host.u32_slice()? {
-            &[id] => id,
-            other => {
-                return Err(OjasError::Shape {
-                    op: OP,
-                    detail: format!("argmax_rows returned {} ids for one row", other.len()),
-                })
-            }
-        };
-        check_token(OP, id, self.spec.vocab)?;
+        let (id, next) = readback::readback_greedy(
+            self.eval.backend(),
+            &mut self.traffic,
+            &logits,
+            self.spec.vocab,
+            OP,
+        )?;
         self.cache.commit(step);
         self.pending = Some((id, next.reshape(&[1, 1])?));
         Ok(id)
@@ -262,42 +204,20 @@ impl<B: Backend> Qwen35Decoder<B> {
     /// [`ojas_core::lend`].
     pub fn forward_top(&mut self, tokens: &[u32], k: usize) -> Result<Vec<(u32, f32)>, OjasError> {
         let (logits, step) = self.run(tokens)?;
-        let (leaders, kept) = if k == 1 {
-            let (values, ids) = self.eval.backend().topk_rows(&logits, 1)?;
-            let host_values = self.read_back(&values)?;
-            let host_ids = self.read_back(&ids)?;
-            self.eval.backend().sync()?;
-            let leaders = leading_candidates(&host_values.to_f32_vec()?, host_ids.u32_slice()?)?;
-            (leaders, Some(ids))
-        } else {
-            if logits.device().is_some() {
-                self.traffic.readback(&logits)?;
-            }
-            let fold = Ranked {
-                k,
-                ranked: Vec::new(),
-            };
-            let (Ranked { ranked, .. }, _) =
-                ojas_core::lend(self.eval.backend(), &[&logits], fold)?;
-            self.eval.backend().sync()?;
-            (ranked, None)
-        };
-        for &(id, _) in &leaders {
-            check_token(OP, id, self.spec.vocab)?;
-        }
+        let (leaders, kept) = readback::readback_top(
+            self.eval.backend(),
+            &mut self.traffic,
+            &logits,
+            self.spec.vocab,
+            k,
+            OP,
+            TOP_OP,
+        )?;
         self.cache.commit(step);
         if let (Some(ids), &[(id, _)]) = (kept, leaders.as_slice()) {
             self.pending = Some((id, ids.reshape(&[1, 1])?));
         }
         Ok(leaders)
-    }
-
-    fn read_back(&mut self, t: &Tensor) -> Result<Tensor, OjasError> {
-        if t.device().is_none() {
-            return Ok(t.clone());
-        }
-        self.traffic.readback(t)?;
-        self.eval.backend().download(t)
     }
 
     fn run(&mut self, tokens: &[u32]) -> Result<(Tensor, Qwen35CacheStep), OjasError> {

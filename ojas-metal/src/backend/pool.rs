@@ -6,9 +6,8 @@
 //! Parity with the CPU is bitwise: the same first-maximum tie rule, the same
 //! ascending gather order, and no arithmetic but one add per covered window.
 
-use ojas_core::{
-    max_pool2d_backward_dims, max_pool2d_forward_dims, MaxPool2dDims, OjasError, Tensor,
-};
+use ojas_core::spatial::{max_pool2d_backward_dims, max_pool2d_forward_dims, MaxPool2dDims};
+use ojas_core::{OjasError, Tensor};
 
 use super::{product, u32_dim, MetalBackend};
 use crate::link::{Cmd, PoolGeom, Res};

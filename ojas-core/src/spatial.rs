@@ -14,7 +14,9 @@
 //! calls it before it reserves budget or dispatches. A malformed call is
 //! refused with the same variant, op name and detail on every backend.
 
-use crate::shapes::{f32_operand, f32_operands, f32_product, rank4, refuse, same, too_large};
+use crate::shapes::{
+    f32_operand, f32_operands, f32_product, pointwise_operand, rank4, refuse, same, too_large,
+};
 use crate::{Backend, Budget, DType, OjasError, Tensor};
 
 const CONV2D: &str = "conv2d_forward";
@@ -628,7 +630,8 @@ fn rope_interleaved_layout(
     cos: &Tensor,
     sin: &Tensor,
 ) -> Result<InterleavedRopeDims, OjasError> {
-    f32_operands(op, &[x, cos, sin])?;
+    pointwise_operand(op, x)?;
+    f32_operands(op, &[cos, sin])?;
     let [batch, time, heads, dim] = rank4(op, "x", x)?;
     if dim % 2 != 0 {
         return Err(refuse(op, format!("head dim {dim} must be even")));
@@ -746,11 +749,11 @@ pub fn axial_rope_2d_tables(
     let _freqs_hold = budget.try_reserve(freq_bytes as u64)?;
     let mut freqs: Vec<f32> = Vec::new();
     if freqs.try_reserve_exact(quarter).is_err() {
-        return Err(OjasError::CapacityExceeded {
-            requested: freq_bytes as u64,
-            cap: budget.cap_bytes(),
-            live: budget.live_bytes()?,
-        });
+        return Err(OjasError::capacity_exceeded(
+            freq_bytes as u64,
+            budget.cap_bytes(),
+            budget.live_bytes()?,
+        ));
     }
     freqs.extend((0..quarter).map(|j| 1.0 / theta32.powf((4 * j) as f32 / head_dim as f32)));
     let mut cos = Tensor::zeros(&[tokens, half], DType::F32, budget)?;

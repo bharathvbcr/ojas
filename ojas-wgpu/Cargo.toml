@@ -1,6 +1,6 @@
 [package]
 name = "ojas-wgpu"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -13,9 +13,9 @@ description = "Portable GPU path. One WGSL compute shader, launched through wgpu
 coop-matrix = []
 
 [dependencies]
-ojas-device = { path = "../ojas-device" }
-ojas-kernels = { path = "../ojas-kernels" }
-ojas-core = { path = "../ojas-core" }
+ojas-device = { version = "0.1.0", path = "../ojas-device" }
+ojas-kernels = { version = "0.1.0", path = "../ojas-kernels" }
+ojas-core = { version = "0.1.0", path = "../ojas-core" }
 # crates.io wgpu 30.0.1, published 2026-08-22. Default features include metal,
 # vulkan, dx12, gles, and wgsl. This crate selects the HAL at runtime.
 wgpu = "=30.0.1"
@@ -23,7 +23,19 @@ wgpu = "=30.0.1"
 # returns a Future. This blocks that future on a native thread.
 pollster = "=1.0.1"
 
+[target.'cfg(not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))'.dependencies]
+# Matches wgpu-hal 30.0.1's transitive ash version in Cargo.lock for read-only
+# Vulkan VK_EXT_memory_budget / physical device memory heap queries.
+ash = { version = "0.38.0", default-features = false }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# Matches wgpu-hal 30.0.1's transitive windows version in Cargo.lock for
+# read-only DXGI adapter video memory queries.
+windows = { version = "0.62.2", default-features = false, features = ["Win32_Graphics_Dxgi"] }
+
 [dev-dependencies]
 ojas-cpu = { path = "../ojas-cpu" }
+ojas-kernelgen = { path = "../ojas-kernelgen" }
+ojas-nn = { path = "../ojas-nn" }
 ojas-oracle = { path = "../ojas-oracle" }
 ojas-test-support = { path = "../ojas-test-support" }

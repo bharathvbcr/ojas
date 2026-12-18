@@ -18,9 +18,9 @@
 //!   at most (outputs reading it in y) * (outputs reading it in x) products,
 //!   which the tests bound.
 
-use ojas_core::{
-    interpolate_bilinear_backward_dims, relu_backward_dims, slice_backward_dims, Tensor,
-};
+use ojas_core::shapes::{relu_backward_dims, slice_backward_dims};
+use ojas_core::spatial::interpolate_bilinear_backward_dims;
+use ojas_core::Tensor;
 
 use super::{bilinear_scale, overflow, product, u32_dim, MetalBackend, Res};
 use crate::link::{AxisTable, BilinearGeom, Cmd};
@@ -85,6 +85,7 @@ impl MetalBackend {
     pub(super) fn vision_relu_backward(&self, input: &Tensor, grad_output: &Tensor) -> Res<Tensor> {
         const OP: &str = "relu_backward";
         relu_backward_dims(input, grad_output)?;
+        ojas_core::backend_contract::refuse_bf16_pointwise(OP, &[input, grad_output])?;
         let (x, gy) = (self.f32(OP, input)?, self.f32(OP, grad_output)?);
         self.one(OP, input.shape(), 0, Cmd::ReluBwd { x, gy })
     }
@@ -99,6 +100,7 @@ impl MetalBackend {
     ) -> Res<Tensor> {
         const OP: &str = "slice_backward";
         let dims = slice_backward_dims(grad_output, in_shape, axis, start)?;
+        ojas_core::backend_contract::refuse_bf16_pointwise(OP, &[grad_output])?;
         let g = self.f32(OP, grad_output)?;
         u32_dim(OP, product(OP, in_shape)?)?;
         let cmd = Cmd::SliceBwd {

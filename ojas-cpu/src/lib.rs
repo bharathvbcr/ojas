@@ -32,7 +32,7 @@
 //! `mul_add` per value, the same on every platform.
 //! Off macOS those GEMMs use `ojas_simd::sgemm_tile`, which keeps the
 //! thread-count guarantee. Any positive head dimension is computed here; the
-//! Metal limits are `ojas_core::refuse_unsupported_metal_head_dim` (the causal forward) and `ojas_core::refuse_unsupported_metal_general_head_dim` (the backward, general and cached attention).
+//! Metal limits are `ojas_core::backend_contract::refuse_unsupported_metal_head_dim` (the causal forward) and `ojas_core::backend_contract::refuse_unsupported_metal_general_head_dim` (the backward, general and cached attention).
 //!
 //! Where Fast and Exact agree, as the tests assert it. "Bit-equal" means the
 //! test compares bits; a tolerance is `max |fast - ref| / max |ref|` per
@@ -85,6 +85,7 @@
 mod accum;
 mod attn;
 mod backend;
+mod bf16_ops;
 mod cnn_ops;
 mod encoder_ops;
 mod exp;
@@ -93,11 +94,15 @@ mod gdn;
 mod gemm;
 mod gemma_ops;
 mod hybrid;
+mod ir_exec;
 mod kv;
 mod layout;
 mod linalg;
+mod linear_q;
 mod math_ops;
 mod norm;
+#[cfg(feature = "onednn")]
+mod onednn_bridge;
 mod optim;
 mod pointwise;
 mod pool;
@@ -110,6 +115,8 @@ mod vision_ops;
 
 pub use backend::CpuBackend;
 pub use gemm::FAST_WHOLE_CALL_MACS;
+#[cfg(feature = "onednn")]
+pub use onednn_bridge::OneDnnBridge;
 pub use quant_sparse::{
     causal_sdpa_backward_gauge_projected, check_i8_accumulator_bound,
     cross_entropy_mean_backward_exact_margin, QuantizedWeightI8, Sparse24Weight,
@@ -126,7 +133,7 @@ pub use train::{
 /// Curated user-facing backend, schedule, and optimizer types for `ojas-cpu`.
 pub mod prelude {
     pub use crate::{
-        CosineSchedule, CpuBackend, GradAccumulator, HybridOptimizer, HybridParam, LrSchedule,
-        OptimGroup, WsdSchedule,
+        clip_grads, mean_micrograds, optim_group, scaled_lr, CosineSchedule, CpuBackend,
+        GradAccumulator, HybridOptimizer, HybridParam, LrSchedule, OptimGroup, WsdSchedule,
     };
 }

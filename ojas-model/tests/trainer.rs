@@ -28,7 +28,7 @@ fn exact(cap: u64) -> CpuBackend {
 }
 
 fn config(accum: usize) -> TrainConfig {
-    let schedule = LrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
+    let schedule = LrSchedule::from(CosineSchedule::new(2, 40).unwrap());
     TrainConfig::nanolab(BATCH, SEQ, accum, 1337, schedule)
 }
 
@@ -290,7 +290,7 @@ fn skip_batch_advances_the_cursor_and_abort_keeps_it() {
 #[test]
 fn a_schedule_refusal_comes_before_any_work() {
     let cfg = TrainConfig {
-        schedule: LrSchedule::Wsd(WsdSchedule::new(1, 3, 0.2).unwrap()),
+        schedule: LrSchedule::from(WsdSchedule::new(1, 3, 0.2).unwrap()),
         ..config(1)
     };
     let (_tmp, mut t) = trainer(Probe::new(exact(1 << 30)), cfg);
@@ -666,6 +666,45 @@ fn autocast_bf16_is_finite_and_moves_a_parameter() {
     }
 }
 
+/// `Trainer` in `AutocastMode::Fp8` records per-tensor `amax` values during
+/// forward/backward and advances delayed FP8 scale factors at the end of every step.
+#[test]
+fn autocast_fp8_advances_delayed_scaling_every_step() {
+    let params = host_params(5);
+    let batches = one_batch();
+    let fp8 = TrainConfig {
+        autocast: AutocastMode::Fp8,
+        ..config(2)
+    };
+    let (_tmp, bin) = token_bin(20_000, 256);
+    let mut t = Trainer::new(
+        Autocast::new(exact(1 << 30)),
+        ModelSpec::tiny(),
+        &params,
+        bin,
+        fp8,
+    )
+    .unwrap();
+    assert_eq!(
+        t.backend().fp8_scale_for("linear_forward.input").unwrap(),
+        1.0
+    );
+    let s1 = t.step_tokens(&batches).unwrap();
+    assert!(s1.loss.is_finite() && s1.grad_norm.is_finite(), "{s1:?}");
+    let scale_after_step_1 = t.backend().fp8_scale_for("linear_forward.input").unwrap();
+    assert_ne!(
+        scale_after_step_1, 1.0,
+        "step 1 must advance delayed FP8 scale from initial 1.0"
+    );
+    assert!(scale_after_step_1.is_finite() && scale_after_step_1 > 0.0);
+
+    // A second step also succeeds and updates delayed scales cleanly.
+    let s2 = t.step_tokens(&batches).unwrap();
+    assert!(s2.loss.is_finite() && s2.grad_norm.is_finite(), "{s2:?}");
+    let scale_after_step_2 = t.backend().fp8_scale_for("linear_forward.input").unwrap();
+    assert!(scale_after_step_2.is_finite() && scale_after_step_2 > 0.0);
+}
+
 /// A raw backend has no region. The step refuses and the trainer stays Ready.
 #[test]
 fn autocast_bf16_on_a_raw_backend_refuses_and_stays_ready() {
@@ -1015,7 +1054,7 @@ fn a_huge_grad_clip_clips_nothing_and_inf_is_refused_naming_torch() {
 /// nanolab's `_warmup_mult` does.
 #[test]
 fn warmup_zero_trains_at_the_peak_from_step_zero() {
-    let schedule = LrSchedule::Cosine(CosineSchedule::new(0, 40).unwrap());
+    let schedule = LrSchedule::from(CosineSchedule::new(0, 40).unwrap());
     let cfg = TrainConfig::nanolab(BATCH, SEQ, 1, 1337, schedule);
     let (_tmp, mut t) = trainer(exact(1 << 30), cfg);
     let first = t.step().unwrap();
@@ -1454,4 +1493,34 @@ fn a_save_that_settles_into_a_lost_device_leaves_the_checkpoint_alone() {
     assert!(matches!(err, OjasError::DeviceLost { .. }), "{err:?}");
     assert_eq!(t.state(), TrainState::Poisoned);
     assert_eq!(ckpt_files(&dirs.ckpt()), at_one);
+}
+
+/// A backend that refuses a required trainer op fails at `Trainer::new` with
+/// `OjasError::Unsupported` before uploading model weights or wasting any
+/// forward/backward compute.
+#[test]
+fn trainer_new_preflight_refuses_unsupported_backend_ops_before_stepping() {
+    for op in ["clip_grad_norm", "rope_half_split_forward"] {
+        let (_tmp, bin) = token_bin(20_000, 256);
+        let probe = Probe::new(exact(1 << 30));
+        probe.fail(op, 0, Fault::Unsupported);
+        let err = match Trainer::new(&probe, ModelSpec::tiny(), &host_params(5), bin, config(1)) {
+            Ok(_) => panic!("Trainer::new succeeded despite unsupported {op}"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, OjasError::Unsupported { op: got, .. } if got == op),
+            "{op}: got {err:?}"
+        );
+        assert_eq!(
+            probe.count("embedding_forward"),
+            0,
+            "{op}: forward ran despite preflight refusal"
+        );
+        assert_eq!(
+            probe.budget().live_bytes().unwrap(),
+            0,
+            "{op}: weights leaked after preflight refusal"
+        );
+    }
 }

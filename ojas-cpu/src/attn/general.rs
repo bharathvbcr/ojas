@@ -4,7 +4,7 @@
 //!
 //! Layout is `[batch, heads, time, head_dim]`; K and V have `kv_heads`
 //! heads and `Tk` positions. Scale is `1/sqrt(head_dim)` unless the options
-//! carry one ([`ojas_core::attention_scale`]). Every mask these
+//! carry one ([`ojas_core::backend_contract::attention_scale`]). Every mask these
 //! options can express leaves each query a contiguous run of keys
 //! ([`Geom::keys`]), so the row kernels of [`super`] (`score_range`,
 //! `softmax_range`, `mix_values`) apply unchanged and give the same bits as
@@ -27,7 +27,9 @@
 
 use std::ops::Range;
 
-use ojas_core::{attention_scale, exp_exact, AttentionBias, AttentionDims, Budget, OjasError};
+use ojas_core::backend_contract::attention_scale;
+use ojas_core::shapes::AttentionDims;
+use ojas_core::{exp_exact, AttentionBias, Budget, OjasError};
 
 use super::{
     add_into_exact, bwd_chunk_cuts, dot_up, fill_parts, mix_values, pack_keys, row, saxpy_up,
@@ -43,12 +45,19 @@ type Out<'a> = [&'a mut [f32]; 2];
 /// `[grad_q, grad_k, grad_v]`, zeroed values the caller charged.
 type Grads<'a> = [&'a mut [f32]; 3];
 
-/// The operands of one pass, besides Q, K and V: the bias values and the
-/// key lengths, each when the options carry one.
+/// The operands of one pass, besides Q, K and V: the bias values, the
+/// key lengths, and packed segment boundaries, each when the options carry one.
 #[derive(Clone, Copy)]
 pub(crate) struct Extras<'a> {
     pub(crate) bias: Option<&'a [f32]>,
     pub(crate) key_lens: Option<&'a [u32]>,
+    pub(crate) cu_seqlens: Option<&'a [u32]>,
+}
+
+/// Segment `[start, end)` containing token `pos` in a validated `cu_seqlens`.
+fn segment_bounds(cu: &[u32], pos: usize) -> Range<usize> {
+    let idx = cu.partition_point(|&c| (c as usize) <= pos) - 1;
+    (cu[idx] as usize)..(cu[idx + 1] as usize)
 }
 
 /// Kernel geometry from [`AttentionDims`].
@@ -158,6 +167,34 @@ impl Geom {
             )
         } else {
             (0, len)
+        };
+        if lo < hi {
+            lo..hi
+        } else {
+            0..0
+        }
+    }
+
+    /// Keys query `i` sees, restricted to its packed segment when `cu_seqlens`
+    /// is present.
+    fn keys_for(&self, len: usize, i: usize, cu_seqlens: Option<&[u32]>) -> Range<usize> {
+        let Some(cu) = cu_seqlens else {
+            return self.keys(len, i);
+        };
+        let seg = segment_bounds(cu, i);
+        let (lo, hi) = if self.causal {
+            let seen = i + 1;
+            let lo = self
+                .window
+                .map_or(seg.start, |w| seg.start.max(seen.saturating_sub(w)));
+            (lo, seen)
+        } else if let Some(r) = self.radius {
+            (
+                seg.start.max(i.saturating_sub(r)),
+                seg.end.min(i.saturating_add(r).saturating_add(1)),
+            )
+        } else {
+            (seg.start, seg.end)
         };
         if lo < hi {
             lo..hi
@@ -398,7 +435,7 @@ fn forward_rows(
     for i in rows.clone() {
         cancel()?;
         let local = i - rows.start;
-        let keys = g.keys(len, i);
+        let keys = g.keys_for(len, i, extras.cu_seqlens);
         if keys.is_empty() {
             // Zeros out, and 0 for a log-sum-exp that is not finite.
             continue;
@@ -651,7 +688,7 @@ fn backward_rows(
     let mut dprobs = vec![0.0f32; g.kv_len];
     for i in rows.clone() {
         cancel()?;
-        let keys = g.keys(len, i);
+        let keys = g.keys_for(len, i, extras.cu_seqlens);
         if keys.is_empty() {
             continue;
         }
@@ -664,7 +701,7 @@ fn backward_rows(
         }
         let bias = g.bias_row(extras.bias, b, h, i);
         for j in keys.clone() {
-            let mut score = dot_up(q_row, row(k, j, dim)) * scale;
+            let mut score = super::scaled_dot(q_row, row(k, j, dim), scale);
             if let Some(bias) = bias {
                 score += bias[j];
             }
@@ -760,7 +797,7 @@ pub(crate) fn bias_backward(
                 );
                 for i in 0..g.q_len {
                     cancel()?;
-                    let keys = g.keys(len, i);
+                    let keys = g.keys_for(len, i, extras.cu_seqlens);
                     if keys.is_empty() {
                         continue;
                     }
@@ -773,7 +810,7 @@ pub(crate) fn bias_backward(
                     }
                     let brow = g.bias_row(extras.bias, b, h, i);
                     for j in keys.clone() {
-                        let mut score = dot_up(q_row, row(kh, j, g.dim)) * g.scale;
+                        let mut score = super::scaled_dot(q_row, row(kh, j, g.dim), g.scale);
                         if let Some(brow) = brow {
                             score += brow[j];
                         }

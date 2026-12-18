@@ -19,8 +19,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{mpsc, Arc};
 use std::thread;
 
-use crate::pool_ledger::BudgetLedger;
-use ojas_core::{sdpa_scale, Budget, OjasError, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS};
+use ojas_core::backend_contract::{sdpa_scale, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS};
+use ojas_core::{Budget, OjasError};
 use tessl::dispatch::{self, set_f32, set_gpu_buf_offset, set_u32, Binder};
 use tessl::embedgemma2::{encoder_attn, EncoderAttnDims};
 use tessl::gdn_train::{
@@ -35,7 +35,7 @@ use tessl::qwen35_bwd::{
 use tessl::runtime::GpuRuntime;
 use tessl::sq_norm::{decode_sq_norm, SqNormPlan, SqWindow};
 use tessl::tensor::{gpu_copy, GpuBuffer, Tensor as TT};
-use tessl::DType;
+use tessl::{DType, OjasBudgetLedger};
 
 use crate::layout::{BF16_GEMM_TILE, CONV1D_BWD_ROWS, GATED_RMS_BWD_ROWS};
 use crate::link::Conv2dTensorOps;
@@ -43,10 +43,11 @@ use crate::link::Conv2dTensorOps;
 use crate::link::DequantFail;
 use crate::link::{
     cached_attn_origin, cached_attn_part, cached_attn_splits, copied_at, device_lost, metal_err,
-    norm_chunks, reduce_groups, rms_w_chunks, Arg, AttnExtra, AttnGeom, BilinearGeom, Cmd,
-    Conv1dGeom, ConvGeom, DeviceInfo, EmbedRows, EncAttnGeom, FoldBox, GdnArgs, GroupNormGeom,
-    Lane, LceGeom, LendArg, LendOutcome, Msg, NewBuf, ReadAs, Reply, Res, RmsSide, RopeMode,
-    RunBox, SdpaGeom, SourceBox, SourceOutcome, UploadRoute, Wait, Waits, SQ_OUT_WORDS,
+    norm_chunks, record_process_memory, reduce_groups, rms_w_chunks, Arg, AttnExtra, AttnGeom,
+    BilinearGeom, CancelState, Cmd, Conv1dGeom, ConvGeom, DeviceInfo, EmbedRows, EncAttnGeom,
+    FoldBox, GdnArgs, GroupNormGeom, Lane, LceGeom, LendArg, LendOutcome, MetalDeviceLease, Msg,
+    NewBuf, ReadAs, Reply, Res, RmsSide, RopeMode, RunBox, SdpaGeom, SourceBox, SourceOutcome,
+    UploadRoute, Wait, Waits, SQ_OUT_WORDS,
 };
 use crate::permute::{self, Plan};
 
@@ -208,13 +209,13 @@ const XA_ROWS: usize = 128;
 const GN_THREADS: usize = 256;
 const ATTN_ROWS: usize = 32;
 /// Largest head dim the tiled attention *forward* is compiled for
-/// (`ojas_attn_fwd_d512`). Equal to `ojas_core::METAL_MAX_HEAD_DIM`
+/// (`ojas_attn_fwd_d512`). Equal to `ojas_core::backend_contract::METAL_MAX_HEAD_DIM`
 /// (a test holds them together).
 const ATTN_MAX_HEAD_DIM: u32 = 512;
 /// Largest head dim of every other attention kernel: the tiled backward
 /// (`ojas_attn_bwd_*`, `ojas_attn_gen_bwd_*`), the scalar general forward
 /// (`AG_PER_LANE` 8 over 32 lanes), the split-K kernels and cached attention.
-/// Equal to `ojas_core::METAL_MAX_GENERAL_HEAD_DIM`.
+/// Equal to `ojas_core::backend_contract::METAL_MAX_GENERAL_HEAD_DIM`.
 const ATTN_MAX_GENERAL_HEAD_DIM: u32 = 256;
 /// Threads of the 512-wide forward: 8 simdgroups, so a thread holds the same
 /// 64 floats of the output accumulator the 256 entry does on 4 (see
@@ -232,6 +233,7 @@ const CA_THREADS: usize = 1024;
 /// fails if one is missing, not the first op that needs it.
 const KERNELS: &[&str] = &[
     "ojas_check_finite",
+    "ojas_check_finite_bound",
     "ojas_upload_words",
     "ojas_adamw_check",
     "ojas_adamw_apply",
@@ -341,6 +343,30 @@ const KERNELS: &[&str] = &[
     "ojas_gn_sum",
     "ojas_gn_sq",
     "ojas_gn_apply",
+    "ojas_gn_bwd_stats",
+    "ojas_gn_bwd_dx",
+    "ojas_gn_bwd_param",
+    "ojas_gen_sub_fwd",
+    "ojas_gen_sub_bwd",
+    "ojas_gen_div_fwd",
+    "ojas_gen_div_bwd",
+    "ojas_gen_pow_fwd",
+    "ojas_gen_pow_bwd",
+    "ojas_gen_sqrt_fwd",
+    "ojas_gen_sqrt_bwd",
+    "ojas_gen_exp_fwd",
+    "ojas_gen_exp_bwd",
+    "ojas_gen_log_fwd",
+    "ojas_gen_log_bwd",
+    "ojas_gen_dropout_fwd",
+    "ojas_gen_dropout_bwd",
+    "ojas_gen_mse_loss_fwd_partial",
+    "ojas_gen_mse_loss_bwd",
+    "ojas_gen_l1_loss_fwd_partial",
+    "ojas_gen_l1_loss_bwd",
+    "ojas_gen_huber_loss_fwd_partial",
+    "ojas_gen_huber_loss_bwd",
+    "ojas_gen_reduce_mean_finish",
     "ojas_dwconv",
     "ojas_pad_q",
     "ojas_convt_nchw",
@@ -373,6 +399,11 @@ const KERNELS: &[&str] = &[
     "ojas_conv1d_silu_fwd",
     "ojas_conv1d_silu_bwd_dx",
     "ojas_conv1d_silu_bwd_dw",
+    "ojas_linear_q_fwd_exact",
+    "ojas_linear_q_fwd_gemv",
+    "ojas_linear_q_fwd_tiled",
+    "ojas_linear_q_bwd_exact",
+    "ojas_linear_q_bwd_tiled",
 ];
 
 /// tessl's dims for a dense GDN call (one key head per value head).
@@ -415,8 +446,12 @@ pub(crate) fn gdn_forward_transient_elems(
 }
 
 /// Start the device thread and wait until its runtime is up.
-pub(crate) fn spawn(waits: Arc<Waits>, budget: Budget) -> Res<(mpsc::Sender<Msg>, DeviceInfo)> {
-    spawn_with(move || Worker::open(waits, budget))
+pub(crate) fn spawn(
+    waits: Arc<Waits>,
+    budget: Budget,
+    cancel: Arc<CancelState>,
+) -> Res<(mpsc::Sender<Msg>, DeviceInfo)> {
+    spawn_with(move || Worker::open(waits, budget, cancel))
 }
 
 /// As [`spawn`], with the opener the tests can fail. A failed or panicked
@@ -712,12 +747,15 @@ fn classify_alloc(e: &str) -> AllocFailure {
 struct Worker {
     rt: Arc<GpuRuntime>,
     #[allow(dead_code)]
-    ledger: Arc<BudgetLedger>,
+    ledger: Arc<OjasBudgetLedger>,
     bufs: HashMap<u64, GpuBuffer>,
     next_id: u64,
     poisoned: bool,
     /// Waited commits, shared with every handle (`MetalBackend::waits`).
     waits: Arc<Waits>,
+    cancel: Arc<CancelState>,
+    has_unified_memory: bool,
+    _device_lease: MetalDeviceLease,
     slab: GpuBuffer,
     /// The dequant ring, `DEQUANT_FAULT_WORDS` one-word buffers.
     fault_words: Vec<GpuBuffer>,
@@ -746,13 +784,18 @@ fn device_ledger_cap(ws: u64) -> u64 {
 }
 
 impl Worker {
-    fn open(waits: Arc<Waits>, budget: Budget) -> Res<Self> {
-        Self::open_reporting(waits, budget, |ws| ws)
+    fn open(waits: Arc<Waits>, budget: Budget, cancel: Arc<CancelState>) -> Res<Self> {
+        Self::open_reporting(waits, budget, cancel, |ws| ws)
     }
 
     /// [`Self::open`], reading the device's `recommended_working_set`
     /// through `report`: a test hook for a device that reports none (`0`).
-    fn open_reporting(waits: Arc<Waits>, budget: Budget, report: impl Fn(u64) -> u64) -> Res<Self> {
+    fn open_reporting(
+        waits: Arc<Waits>,
+        budget: Budget,
+        cancel: Arc<CancelState>,
+        report: impl Fn(u64) -> u64,
+    ) -> Res<Self> {
         #[cfg(test)]
         let lease = crate::gauge::lease();
         let rt = GpuRuntime::new().map_err(metal_err)?;
@@ -762,7 +805,7 @@ impl Worker {
 
         let ws = report(rt.memory_info().recommended_working_set);
         let device_budget = Budget::new(device_ledger_cap(ws));
-        let ledger = BudgetLedger::new(&device_budget, pool_cap);
+        let ledger = OjasBudgetLedger::new(&device_budget, pool_cap);
         rt.set_pool_ledger(Some(ledger.as_pool_ledger()))
             .map_err(metal_err)?;
 
@@ -827,6 +870,9 @@ impl Worker {
             #[cfg(test)]
             force_at: None,
         };
+        let has_unified_memory = rt.memory_info().has_unified_memory;
+        let device_lease = MetalDeviceLease::acquire();
+        record_process_memory(rt.current_allocated_bytes(), has_unified_memory);
         Ok(Self {
             rt,
             ledger,
@@ -834,6 +880,9 @@ impl Worker {
             next_id: 1,
             poisoned: false,
             waits,
+            cancel,
+            has_unified_memory,
+            _device_lease: device_lease,
             slab,
             fault_words,
             spare,
@@ -1022,9 +1071,11 @@ impl Worker {
 
     fn memory(&self) -> crate::MetalMemory {
         let info = self.rt.memory_info();
+        let allocated = self.rt.current_allocated_bytes();
+        record_process_memory(allocated, info.has_unified_memory);
         crate::MetalMemory {
             recommended_working_set: info.recommended_working_set,
-            allocated: self.rt.current_allocated_bytes(),
+            allocated,
             peak_allocated: self.rt.peak_allocated_bytes(),
             has_unified_memory: info.has_unified_memory,
             pool_cache_cap: info.pool_cache_cap as u64,
@@ -1161,10 +1212,17 @@ impl Worker {
         if alloc > cap {
             return self.settle(Scan::All, Wait::MemCap);
         }
-        if alloc > WS_GROWTH && limit.is_some_and(|l| self.rt.current_allocated_bytes() > l) {
+        let allocated = self.rt.current_allocated_bytes();
+        record_process_memory(allocated, self.has_unified_memory);
+        if alloc > WS_GROWTH && limit.is_some_and(|l| allocated > l) {
             return self.settle(Scan::All, Wait::WorkingSet);
         }
-        if since >= overlap {
+        let effective_overlap = if self.cancel.is_armed() && !self.cancel.in_commit_phase() {
+            overlap.min(self.cancel.chunk_dispatches())
+        } else {
+            overlap
+        };
+        if since >= effective_overlap {
             self.rt.commit(false).map_err(|e| self.rt_err(e))?;
             self.book.borrow_mut().since_overlap = 0;
         }
@@ -1430,7 +1488,7 @@ impl Worker {
             Err(e) => e,
         };
         for step in 0..2 {
-            if let Some(err) = BudgetLedger::capacity_error(&failed) {
+            if let Some(err) = OjasBudgetLedger::capacity_error(&failed) {
                 if step == 0 {
                     self.recycle()?;
                     failed = match run() {
@@ -1457,17 +1515,17 @@ impl Worker {
                 Err(e) => e,
             };
         }
-        if let Some(err) = BudgetLedger::capacity_error(&failed) {
+        if let Some(err) = OjasBudgetLedger::capacity_error(&failed) {
             return Err(err);
         }
         if classify_alloc(&failed) == AllocFailure::Other {
             return Err(metal_err(failed));
         }
-        Err(OjasError::CapacityExceeded {
-            requested: bytes as u64,
-            cap: self.rt.memory_info().recommended_working_set,
-            live: self.rt.current_allocated_bytes(),
-        })
+        Err(OjasError::capacity_exceeded(
+            bytes as u64,
+            self.rt.memory_info().recommended_working_set,
+            self.rt.current_allocated_bytes(),
+        ))
     }
 
     /// gdn backward's scratch, retried like any device allocation.
@@ -2208,6 +2266,20 @@ impl Worker {
                 batch,
                 eps,
             } => self.group_norm_bwd([x, w, b, gy], geom, batch, eps),
+            Cmd::GenPointwise {
+                op,
+                kernel,
+                inputs,
+                n_outputs,
+                scalars,
+            } => self.gen_pointwise(op, kernel, &inputs, n_outputs, &scalars),
+            Cmd::GenLossReduce {
+                op,
+                partial_kernel,
+                pred,
+                target,
+                extra,
+            } => self.gen_loss_reduce(op, partial_kernel, pred, target, extra),
             Cmd::SdpaBwd { args, geom } => self.sdpa_bwd(args, geom),
             Cmd::AttnBwd {
                 op,
@@ -2299,6 +2371,36 @@ impl Worker {
                 rows,
                 cols,
             } => self.dequant_affine([packed, scales, biases], bits, [rows, cols]),
+            Cmd::LinearQForward {
+                x,
+                packed,
+                scales,
+                biases,
+                bits,
+                rows,
+                kin,
+                nout,
+                exact,
+            } => self.linear_q_forward(x, [packed, scales, biases], bits, [rows, kin, nout], exact),
+            Cmd::LinearQBackwardInput {
+                x,
+                packed,
+                scales,
+                biases,
+                gy,
+                bits,
+                rows,
+                kin,
+                nout,
+                exact,
+            } => self.linear_q_backward_input(
+                x,
+                [packed, scales, biases],
+                gy,
+                bits,
+                [rows, kin, nout],
+                exact,
+            ),
             Cmd::Silu { x } => self.silu(x, None),
             Cmd::SiluBwd { x, gy } => self.silu(x, Some(gy)),
             Cmd::Sigmoid { x } => self.sigmoid(x, None),
@@ -2321,36 +2423,6 @@ impl Worker {
             Cmd::MulBwd { a, b, gy } => self.mul(a, b, Some(gy)),
             Cmd::Add { x, y } => self.add(x, y),
             Cmd::AddBwd { x, y, gy } => self.add_bwd(x, y, gy),
-            Cmd::Sub { a, b } => self.sub(a, b),
-            Cmd::SubBwd { a, b, gy } => self.sub_bwd(a, b, gy),
-            Cmd::Div { a, b } => self.div(a, b),
-            Cmd::DivBwd { a, b, gy } => self.div_bwd(a, b, gy),
-            Cmd::Pow { x, exponent } => self.pow(x, exponent),
-            Cmd::PowBwd { x, gy, exponent } => self.pow_bwd(x, gy, exponent),
-            Cmd::Sqrt { x } => self.unary_simple("sqrt_forward", "ojas_sqrt_fwd", x),
-            Cmd::SqrtBwd { y, gy } => self.binary_simple("sqrt_backward", "ojas_sqrt_bwd", y, gy),
-            Cmd::Exp { x } => self.unary_simple("exp_forward", "ojas_exp_fwd", x),
-            Cmd::ExpBwd { y, gy } => self.binary_simple("exp_backward", "ojas_exp_bwd", y, gy),
-            Cmd::Log { x } => self.unary_simple("log_forward", "ojas_log_fwd", x),
-            Cmd::LogBwd { x, gy } => self.binary_simple("log_backward", "ojas_log_bwd", x, gy),
-            Cmd::Dropout { x, base, p, scale } => self.dropout(x, base, p, scale),
-            Cmd::DropoutBwd { mask, gy } => {
-                self.binary_simple("dropout_backward", "ojas_dropout_bwd", mask, gy)
-            }
-            Cmd::RegLoss {
-                op,
-                pred,
-                target,
-                kind,
-                delta,
-            } => self.reg_loss(op, pred, target, kind, delta),
-            Cmd::RegLossBwd {
-                op,
-                pred,
-                target,
-                kind,
-                delta,
-            } => self.reg_loss_bwd(op, pred, target, kind, delta),
             Cmd::Ce {
                 logits,
                 targets,
@@ -2405,6 +2477,8 @@ impl Worker {
                 v,
                 scalars,
             } => self.adamw(p, g, m, v, &scalars),
+            Cmd::AdamWBatch { entries } => self.adamw_batch(&entries),
+            Cmd::CheckGradsFinite { grads, max_abs } => self.check_grads_finite(&grads, max_abs),
             Cmd::Muon {
                 p,
                 g,
@@ -2473,12 +2547,14 @@ impl Worker {
             Cmd::ReduceAxisBwd { g, dims, mean } => self.reduce_axis_bwd(g, dims, mean),
             Cmd::LinearBwdWeight {
                 x,
+                w,
+                w_half,
                 gy,
                 rows,
                 kin,
                 nout,
                 lane,
-            } => self.linear_bwd_weight(x, gy, rows, kin, nout, lane),
+            } => self.linear_bwd_weight(x, w, w_half, gy, rows, kin, nout, lane),
             Cmd::SeqMean { x, lens, geom } => self.seq_mean(x, lens, geom),
             Cmd::SeqMeanBwd { grad, lens, geom } => self.seq_mean_bwd(grad, lens, geom),
             Cmd::L2Normalize { x, rows, dim } => self.l2_normalize(x, rows, dim),
@@ -2786,6 +2862,10 @@ impl Worker {
                     };
                     catch_unwind(AssertUnwindSafe(|| fold.fold(index, window)))
                 }
+                other => Ok(Err(OjasError::Unsupported {
+                    op: "lend_host",
+                    detail: format!("Metal lend_host does not support dtype {other:?}"),
+                })),
             };
             match folded {
                 Ok(Ok(())) => {}
@@ -3304,17 +3384,11 @@ impl Worker {
             let c = self.tt(&y, &[rows, nout])?;
             let bias_t = self.aligned_vec(&bv, nout)?;
             tessl::gemm::gemm_nt_bf16_bias(&a, &b, &c, &bias_t, false).map_err(metal_err)?;
-        } else if lane == Lane::ExactF32 && self.rt.has_tensorops() {
-            let a = self.mat(&xv, rows, kin)?;
-            let b = self.mat(&wv, nout, kin)?;
-            let c = self.tt(&y, &[rows, nout])?;
-            let bias_t = self.aligned_vec(&bv, nout)?;
-            tessl::gemm::gemm_nt_f32_bias(&a, &b, &c, &bias_t).map_err(metal_err)?;
         } else {
-            // FixedOrder or non-TensorOps f32: run the GEMM, then add bias in
-            // place (`ojas_bias_rows`), which checks each sum so no output scan
-            // and no second buffer are needed. Bit for bit `linear_forward`
-            // followed by `broadcast_add_forward`.
+            // f32: the exact-f32 GEMM, then the bias added in place by a pass
+            // that checks each sum (`ojas_bias_rows`), so no output scan and
+            // no second buffer. Bit for bit `linear_forward` followed by
+            // `broadcast_add_forward`.
             self.gemm_nt(lane, &xv, &wv, &y, rows, kin, nout)?;
             let (r, c) = (u32_of(rows)?, u32_of(nout)?);
             self.k2("ojas_bias_rows", nout, rows, |b| {
@@ -3587,7 +3661,7 @@ impl Worker {
 
     /// Compiled width of the tiled attention *forward* (`ojas_attn_fwd_d*`).
     /// Their threadgroup memory does not grow with the head dim, so they are
-    /// built up to 512; `ojas_core::METAL_MAX_HEAD_DIM` may refuse less
+    /// built up to 512; `ojas_core::backend_contract::METAL_MAX_HEAD_DIM` may refuse less
     /// before a call gets here. The backward has no 512 entry:
     /// [`Self::attn_bwd_width`].
     fn attn_width(d: u32) -> Res<u32> {
@@ -4524,6 +4598,97 @@ impl Worker {
         Ok(self.keep(vec![dx, dw, db]))
     }
 
+    /// Dispatch a generated elementwise kernel from `kernels/generated_math.metal`.
+    fn gen_pointwise(
+        &mut self,
+        op: &'static str,
+        kernel: &'static str,
+        inputs: &[Arg],
+        n_outputs: usize,
+        scalars: &[u32],
+    ) -> Res<Reply> {
+        if inputs.is_empty() || n_outputs == 0 {
+            return Err(metal_err(format!("{op}: empty inputs or outputs")));
+        }
+        let mut views = Vec::with_capacity(inputs.len());
+        for &a in inputs {
+            views.push(self.view(a)?);
+        }
+        let n = views[0].n;
+        if views.iter().any(|v| v.n != n) {
+            return Err(metal_err(format!("{op}: mismatched element counts")));
+        }
+        let n_u32 = u32::try_from(n).map_err(|_| metal_err(format!("{op}: extent exceeds u32")))?;
+        let mut outs = Vec::with_capacity(n_outputs);
+        for _ in 0..n_outputs {
+            outs.push(self.fresh(n)?);
+        }
+        let st = self.status(op)?;
+        self.k1(kernel, n, |bd| {
+            let mut idx = 0usize;
+            for v in &views {
+                bind(bd, v, idx);
+                idx += 1;
+            }
+            for o in &outs {
+                bind(bd, o, idx);
+                idx += 1;
+            }
+            bind_st(bd, &st, idx);
+            idx += 1;
+            set_u32(bd, n_u32, idx);
+            idx += 1;
+            for &word in scalars {
+                set_u32(bd, word, idx);
+                idx += 1;
+            }
+        })?;
+        Ok(self.keep(outs))
+    }
+
+    /// Dispatch a generated two-stage deterministic scalar reduction from
+    /// `kernels/generated_math.metal`.
+    fn gen_loss_reduce(
+        &mut self,
+        op: &'static str,
+        partial_kernel: &'static str,
+        pred: Arg,
+        target: Arg,
+        extra: Option<f32>,
+    ) -> Res<Reply> {
+        const GEN_CHUNK: usize = 4096;
+        const GEN_THREADS: usize = 256;
+        let (pv, tv) = (self.view(pred)?, self.view(target)?);
+        if pv.n != tv.n || pv.n == 0 {
+            return Err(metal_err(format!("{op}: invalid tensor length")));
+        }
+        let n = pv.n;
+        let n_u32 = u32::try_from(n).map_err(|_| metal_err(format!("{op}: extent exceeds u32")))?;
+        let chunks = n.div_ceil(GEN_CHUNK);
+        let chunks_u32 =
+            u32::try_from(chunks).map_err(|_| metal_err(format!("{op}: chunks exceed u32")))?;
+        let part = self.fresh(chunks)?;
+        let out = self.fresh(1)?;
+        let st = self.status(op)?;
+        self.ktg(partial_kernel, chunks, 1, GEN_THREADS, |bd| {
+            bind(bd, &pv, 0);
+            bind(bd, &tv, 1);
+            bind(bd, &part, 2);
+            bind_st(bd, &st, 3);
+            set_u32(bd, n_u32, 4);
+            if let Some(d) = extra {
+                set_f32(bd, d, 5);
+            }
+        })?;
+        self.ktg("ojas_gen_reduce_mean_finish", 1, 1, GEN_THREADS, |bd| {
+            bind(bd, &part, 0);
+            bind(bd, &out, 1);
+            bind_st(bd, &st, 2);
+            set_u32(bd, chunks_u32, 3);
+            set_f32(bd, n as f32, 4);
+        })?;
+        Ok(self.keep(vec![out]))
+    }
     /// `concat`: one `ojas_concat_part` per input, each writing its rows
     /// into the output at its offset along the axis. Each input is scanned
     /// by its kernel.
@@ -5769,6 +5934,151 @@ impl Worker {
         }]))
     }
 
+    fn linear_q_quant_bufs(
+        &self,
+        op: &'static str,
+        [packed, scales, biases]: [Arg; 3],
+        bits: ojas_core::AffineBits,
+        nout: usize,
+        kin: usize,
+    ) -> Res<[GpuBuffer; 3]> {
+        let per_word = bits.codes_per_word();
+        let groups = kin / ojas_core::AFFINE_GROUP_SIZE;
+        let words = kin / per_word;
+        let expected = [
+            ("packed", packed, nout.checked_mul(words), 4usize),
+            ("scales", scales, nout.checked_mul(groups), 2usize),
+            ("biases", biases, nout.checked_mul(groups), 2usize),
+        ];
+        let mut out = Vec::with_capacity(3);
+        for (name, a, elems, elem_bytes) in expected {
+            if a.off != 0 {
+                return Err(OjasError::Unsupported {
+                    op,
+                    detail: format!(
+                        "{op} binds quantised operands at offset 0; {name} window at byte {}",
+                        a.off
+                    ),
+                });
+            }
+            let want = elems.ok_or_else(|| metal_err(format!("{op}: {name} size overflows")))?;
+            let buf = self
+                .bufs
+                .get(&a.id)
+                .ok_or_else(|| metal_err(format!("unknown device buffer {}", a.id)))?;
+            if want
+                .checked_mul(elem_bytes)
+                .is_none_or(|bytes| bytes > buf.nbytes())
+            {
+                return Err(metal_err(format!(
+                    "{op}: device buffer {} of {} bytes is shorter than its {want} elements",
+                    a.id,
+                    buf.nbytes()
+                )));
+            }
+            out.push(buf.clone());
+        }
+        Ok([out.remove(0), out.remove(0), out.remove(0)])
+    }
+
+    fn linear_q_forward(
+        &mut self,
+        x: Arg,
+        quant: [Arg; 3],
+        bits: ojas_core::AffineBits,
+        [rows, kin, nout]: [u32; 3],
+        exact: bool,
+    ) -> Res<Reply> {
+        const OP: &str = "linear_q_forward";
+        let (rows_n, kin_n, nout_n) = (rows as usize, kin as usize, nout as usize);
+        let xv = self.view(x)?;
+        let [packed_b, scales_b, biases_b] =
+            self.linear_q_quant_bufs(OP, quant, bits, nout_n, kin_n)?;
+        let y_elems = rows_n
+            .checked_mul(nout_n)
+            .ok_or_else(|| metal_err(format!("{OP}: output size overflows")))?;
+        let y = self.fresh(y_elems)?;
+        let st = self.status(OP)?;
+        self.check(&st, &xv, ST_IN)?;
+        let bit_width = bits.bits();
+        let bind_args = |b: &mut Binder<'_>| {
+            bind(b, &xv, 0);
+            set_gpu_buf_offset(b, &packed_b, 0, 1);
+            set_gpu_buf_offset(b, &scales_b, 0, 2);
+            set_gpu_buf_offset(b, &biases_b, 0, 3);
+            bind(b, &y, 4);
+            set_u32(b, rows, 5);
+            set_u32(b, kin, 6);
+            set_u32(b, nout, 7);
+            set_u32(b, bit_width, 8);
+            bind_st(b, &st, 9);
+        };
+        if exact {
+            self.k2("ojas_linear_q_fwd_exact", nout_n, rows_n, bind_args)?;
+        } else if rows_n <= 4 {
+            self.ktg("ojas_linear_q_fwd_gemv", nout_n, rows_n, 32, bind_args)?;
+        } else {
+            self.ktg(
+                "ojas_linear_q_fwd_tiled",
+                nout_n.div_ceil(32),
+                rows_n.div_ceil(32),
+                256,
+                bind_args,
+            )?;
+        }
+        Ok(self.keep(vec![y]))
+    }
+
+    fn linear_q_backward_input(
+        &mut self,
+        x: Arg,
+        quant: [Arg; 3],
+        gy: Arg,
+        bits: ojas_core::AffineBits,
+        [rows, kin, nout]: [u32; 3],
+        exact: bool,
+    ) -> Res<Reply> {
+        const OP: &str = "linear_q_backward_input";
+        let (rows_n, kin_n, nout_n) = (rows as usize, kin as usize, nout as usize);
+        let xv = self.view(x)?;
+        let gv = self.view(gy)?;
+        let [packed_b, scales_b, biases_b] =
+            self.linear_q_quant_bufs(OP, quant, bits, nout_n, kin_n)?;
+        let dx_elems = rows_n
+            .checked_mul(kin_n)
+            .ok_or_else(|| metal_err(format!("{OP}: output size overflows")))?;
+        let dx = self.fresh(dx_elems)?;
+        let st = self.status(OP)?;
+        self.check(&st, &xv, ST_IN)?;
+        self.check(&st, &gv, ST_IN)?;
+        let bit_width = bits.bits();
+        let bind_args = |b: &mut Binder<'_>| {
+            bind(b, &gv, 0);
+            set_gpu_buf_offset(b, &packed_b, 0, 1);
+            set_gpu_buf_offset(b, &scales_b, 0, 2);
+            set_gpu_buf_offset(b, &biases_b, 0, 3);
+            bind(b, &dx, 4);
+            set_u32(b, rows, 5);
+            set_u32(b, kin, 6);
+            set_u32(b, nout, 7);
+            set_u32(b, bit_width, 8);
+            bind_st(b, &st, 9);
+        };
+        if exact {
+            self.k2("ojas_linear_q_bwd_exact", kin_n, rows_n, bind_args)?;
+        } else {
+            let groups = kin_n / ojas_core::AFFINE_GROUP_SIZE;
+            self.ktg(
+                "ojas_linear_q_bwd_tiled",
+                groups,
+                rows_n.div_ceil(32),
+                256,
+                bind_args,
+            )?;
+        }
+        Ok(self.keep(vec![dx]))
+    }
+
     fn silu(&mut self, x: Arg, gy: Option<Arg>) -> Res<Reply> {
         let op = if gy.is_some() {
             "silu_backward"
@@ -6102,203 +6412,6 @@ impl Worker {
             bind_st(b, &st, 6);
         })?;
         Ok(self.keep(vec![gx, gyy]))
-    }
-
-    fn sub(&mut self, a: Arg, b_arg: Arg) -> Res<Reply> {
-        self.binary_simple("sub_forward", "ojas_sub_fwd", a, b_arg)
-    }
-
-    fn sub_bwd(&mut self, a: Arg, b_arg: Arg, gy: Arg) -> Res<Reply> {
-        const OP: &str = "sub_backward";
-        let (av, bv, gv) = (self.view(a)?, self.view(b_arg)?, self.view(gy)?);
-        let n = u32_of(gv.n)?;
-        let ga = self.fresh(gv.n)?;
-        let gb = self.fresh(gv.n)?;
-        let st = self.status(OP)?;
-        self.k1("ojas_sub_bwd", gv.n, |b| {
-            bind(b, &av, 0);
-            bind(b, &bv, 1);
-            bind(b, &gv, 2);
-            bind(b, &ga, 3);
-            bind(b, &gb, 4);
-            set_u32(b, n, 5);
-            bind_st(b, &st, 6);
-        })?;
-        Ok(self.keep(vec![ga, gb]))
-    }
-
-    fn div(&mut self, a: Arg, b_arg: Arg) -> Res<Reply> {
-        self.binary_simple("div_forward", "ojas_div_fwd", a, b_arg)
-    }
-
-    fn div_bwd(&mut self, a: Arg, b_arg: Arg, gy: Arg) -> Res<Reply> {
-        const OP: &str = "div_backward";
-        let (av, bv, gv) = (self.view(a)?, self.view(b_arg)?, self.view(gy)?);
-        let n = u32_of(gv.n)?;
-        let ga = self.fresh(gv.n)?;
-        let gb = self.fresh(gv.n)?;
-        let st = self.status(OP)?;
-        self.k1("ojas_div_bwd", gv.n, |b| {
-            bind(b, &av, 0);
-            bind(b, &bv, 1);
-            bind(b, &gv, 2);
-            bind(b, &ga, 3);
-            bind(b, &gb, 4);
-            set_u32(b, n, 5);
-            bind_st(b, &st, 6);
-        })?;
-        Ok(self.keep(vec![ga, gb]))
-    }
-
-    fn pow(&mut self, x: Arg, exponent: f32) -> Res<Reply> {
-        const OP: &str = "pow_forward";
-        let xv = self.view(x)?;
-        let n = u32_of(xv.n)?;
-        let out = self.fresh(xv.n)?;
-        let st = self.status(OP)?;
-        self.k1("ojas_pow_fwd", xv.n, |b| {
-            bind(b, &xv, 0);
-            bind(b, &out, 1);
-            set_u32(b, n, 2);
-            set_f32(b, exponent, 3);
-            bind_st(b, &st, 4);
-        })?;
-        Ok(self.keep(vec![out]))
-    }
-
-    fn pow_bwd(&mut self, x: Arg, gy: Arg, exponent: f32) -> Res<Reply> {
-        const OP: &str = "pow_backward";
-        let (xv, gv) = (self.view(x)?, self.view(gy)?);
-        let n = u32_of(xv.n)?;
-        let out = self.fresh(xv.n)?;
-        let st = self.status(OP)?;
-        self.k1("ojas_pow_bwd", xv.n, |b| {
-            bind(b, &xv, 0);
-            bind(b, &gv, 1);
-            bind(b, &out, 2);
-            set_u32(b, n, 3);
-            set_f32(b, exponent, 4);
-            bind_st(b, &st, 5);
-        })?;
-        Ok(self.keep(vec![out]))
-    }
-
-    fn unary_simple(&mut self, op: &'static str, kernel: &'static str, x: Arg) -> Res<Reply> {
-        let xv = self.view(x)?;
-        let n = u32_of(xv.n)?;
-        let out = self.fresh(xv.n)?;
-        let st = self.status(op)?;
-        self.k1(kernel, xv.n, |b| {
-            bind(b, &xv, 0);
-            bind(b, &out, 1);
-            set_u32(b, n, 2);
-            bind_st(b, &st, 3);
-        })?;
-        Ok(self.keep(vec![out]))
-    }
-
-    fn binary_simple(
-        &mut self,
-        op: &'static str,
-        kernel: &'static str,
-        a: Arg,
-        b_arg: Arg,
-    ) -> Res<Reply> {
-        let (av, bv) = (self.view(a)?, self.view(b_arg)?);
-        let n = u32_of(av.n)?;
-        let out = self.fresh(av.n)?;
-        let st = self.status(op)?;
-        self.k1(kernel, av.n, |b| {
-            bind(b, &av, 0);
-            bind(b, &bv, 1);
-            bind(b, &out, 2);
-            set_u32(b, n, 3);
-            bind_st(b, &st, 4);
-        })?;
-        Ok(self.keep(vec![out]))
-    }
-
-    fn dropout(&mut self, x: Arg, base: u64, p: f32, scale: f32) -> Res<Reply> {
-        const OP: &str = "dropout_forward";
-        let xv = self.view(x)?;
-        let n = u32_of(xv.n)?;
-        let out = self.fresh(xv.n)?;
-        let mask = self.fresh(xv.n)?;
-        let st = self.status(OP)?;
-        self.k1("ojas_dropout_fwd", xv.n, |b| {
-            bind(b, &xv, 0);
-            bind(b, &out, 1);
-            bind(b, &mask, 2);
-            set_u32(b, n, 3);
-            set_u32(b, base as u32, 4);
-            set_u32(b, (base >> 32) as u32, 5);
-            set_f32(b, p, 6);
-            set_f32(b, scale, 7);
-            bind_st(b, &st, 8);
-        })?;
-        Ok(self.keep(vec![out, mask]))
-    }
-
-    fn reg_loss(
-        &mut self,
-        op: &'static str,
-        pred: Arg,
-        target: Arg,
-        kind: u32,
-        delta: f32,
-    ) -> Res<Reply> {
-        const REG_CHUNK: usize = 4096;
-        const REG_THREADS: usize = 256;
-        let (pv, tv) = (self.view(pred)?, self.view(target)?);
-        let n = u32_of(pv.n)?;
-        let chunks = pv.n.div_ceil(REG_CHUNK);
-        let chunks_u32 = u32_of(chunks)?;
-        let part = self.fresh(chunks)?;
-        let out = self.fresh(1)?;
-        let st = self.status(op)?;
-        self.ktg("ojas_reg_loss_partial", chunks, 1, REG_THREADS, |b| {
-            bind(b, &pv, 0);
-            bind(b, &tv, 1);
-            bind(b, &part, 2);
-            set_u32(b, n, 3);
-            set_u32(b, kind, 4);
-            set_f32(b, delta, 5);
-            bind_st(b, &st, 6);
-        })?;
-        self.ktg("ojas_reg_loss_finish", 1, 1, REG_THREADS, |b| {
-            bind(b, &part, 0);
-            bind(b, &out, 1);
-            set_u32(b, chunks_u32, 2);
-            set_u32(b, n, 3);
-            bind_st(b, &st, 4);
-        })?;
-        Ok(self.keep(vec![out]))
-    }
-
-    fn reg_loss_bwd(
-        &mut self,
-        op: &'static str,
-        pred: Arg,
-        target: Arg,
-        kind: u32,
-        delta: f32,
-    ) -> Res<Reply> {
-        let (pv, tv) = (self.view(pred)?, self.view(target)?);
-        let n = u32_of(pv.n)?;
-        let inv_n = (1.0f64 / pv.n as f64) as f32;
-        let out = self.fresh(pv.n)?;
-        let st = self.status(op)?;
-        self.k1("ojas_reg_loss_bwd", pv.n, |b| {
-            bind(b, &pv, 0);
-            bind(b, &tv, 1);
-            bind(b, &out, 2);
-            set_u32(b, n, 3);
-            set_u32(b, kind, 4);
-            set_f32(b, delta, 5);
-            set_f32(b, inv_n, 6);
-            bind_st(b, &st, 7);
-        })?;
-        Ok(self.keep(vec![out]))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6842,6 +6955,92 @@ impl Worker {
         Ok(Reply::Done)
     }
 
+    /// Fused multi-tensor AdamW step: every entry runs `ojas_adamw_check` into
+    /// one shared status slot before any entry runs `ojas_adamw_apply`, all in
+    /// one command buffer with zero host wait and all-or-nothing rollback.
+    fn adamw_batch(&mut self, entries: &[crate::link::AdamWBatchArgs]) -> Res<Reply> {
+        const OP: &str = "adamw_step_batch";
+        if entries.is_empty() {
+            return Ok(Reply::Done);
+        }
+        let mut prepared = Vec::with_capacity(entries.len());
+        for e in entries {
+            for written in [e.p, e.m, e.v] {
+                self.writable(OP, written)?;
+            }
+            let (pv, gv, mv, vv) = (
+                self.view(e.p)?,
+                self.view(e.g)?,
+                self.view(e.m)?,
+                self.view(e.v)?,
+            );
+            let n = pv.n;
+            let n_u = u32_of(n)?;
+            let bytes: Vec<u8> = e.scalars.iter().flat_map(|x| x.to_ne_bytes()).collect();
+            prepared.push((pv, gv, mv, vv, n, n_u, bytes));
+        }
+        let st = self.status(OP)?;
+        for (pv, gv, mv, vv, n, n_u, bytes) in &prepared {
+            self.k1("ojas_adamw_check", *n, |b| {
+                bind(b, pv, 0);
+                bind(b, gv, 1);
+                bind(b, mv, 2);
+                bind(b, vv, 3);
+                bind_st(b, &st, 4);
+                set_u32(b, *n_u, 5);
+                b.bind_bytes(bytes, 6);
+            })?;
+        }
+        for (pv, gv, mv, vv, n, n_u, bytes) in &prepared {
+            self.k1("ojas_adamw_apply", *n, |b| {
+                bind(b, pv, 0);
+                bind(b, gv, 1);
+                bind(b, mv, 2);
+                bind(b, vv, 3);
+                bind_st(b, &st, 4);
+                set_u32(b, *n_u, 5);
+                b.bind_bytes(bytes, 6);
+            })?;
+        }
+        Ok(Reply::Done)
+    }
+
+    /// Check all gradients on device for finiteness and optional `|v| <= max_abs`
+    /// using one shared status slot, then settle once.
+    fn check_grads_finite(&mut self, grads: &[Arg], max_abs: Option<f32>) -> Res<Reply> {
+        const OP: &str = "check_grads_finite";
+        if grads.is_empty() {
+            return Ok(Reply::Done);
+        }
+        let mut views = Vec::with_capacity(grads.len());
+        for &g in grads {
+            let v = self.view(g)?;
+            let n_u = u32_of(v.n)?;
+            views.push((v, n_u));
+        }
+        let (has_limit, limit) = match max_abs {
+            Some(l) => (1u32, l),
+            None => (0u32, 0.0f32),
+        };
+        let st = self.status(OP)?;
+        for (v, n_u) in &views {
+            self.k1(
+                "ojas_check_finite_bound",
+                v.n.div_ceil(CHECK_PER_THREAD),
+                |b| {
+                    bind(b, v, 0);
+                    bind_st(b, &st, 1);
+                    set_u32(b, *n_u, 2);
+                    set_u32(b, ST_IN, 3);
+                    set_u32(b, has_limit, 4);
+                    set_f32(b, limit, 5);
+                },
+            )?;
+        }
+        self.settle(Scan::All, Wait::Sync)?;
+        Ok(Reply::Done)
+    }
+
     /// Momentum, Nesterov, five Newton-Schulz iterations with tessl GEMMs,
     /// then the update. Written back only if every stage is finite.
     ///
@@ -7031,7 +7230,12 @@ mod tests {
     /// can, and nothing is resident when tessl refuses it.
     fn oversize_worker() -> (Worker, Arc<Waits>) {
         let waits = Arc::new(Waits::default());
-        let w = Worker::open(Arc::clone(&waits), Budget::new(1 << 44)).expect("Metal device");
+        let w = Worker::open(
+            Arc::clone(&waits),
+            Budget::new(1 << 44),
+            Arc::new(crate::link::CancelState::default()),
+        )
+        .expect("Metal device");
         (w, waits)
     }
 
@@ -7294,8 +7498,12 @@ mod tests {
     /// `(0, 100, 4)` names a `[4, 100]` weight the buffer cannot hold.
     #[test]
     fn the_fixed_order_gemm_lane_refuses_what_the_fast_lane_refuses() {
-        let mut w =
-            Worker::open(Arc::new(Waits::default()), Budget::new(8 << 30)).expect("Metal device");
+        let mut w = Worker::open(
+            Arc::new(Waits::default()),
+            Budget::new(8 << 30),
+            Arc::new(crate::link::CancelState::default()),
+        )
+        .expect("Metal device");
         let x = upload(&mut w, &pattern(64, 1));
         let wt = upload(&mut w, &pattern(64, 2));
         let gy = upload(&mut w, &pattern(64, 3));
@@ -7609,8 +7817,12 @@ mod tests {
             }
             v
         };
-        let mut dev =
-            Worker::open(Arc::new(Waits::default()), Budget::new(8 << 30)).expect("Metal device");
+        let mut dev = Worker::open(
+            Arc::new(Waits::default()),
+            Budget::new(8 << 30),
+            Arc::new(crate::link::CancelState::default()),
+        )
+        .expect("Metal device");
         let mut out = Vec::new();
         // `(class, has subnormal operands, case)`. Single-term products
         // (n = 1, m = 1) put a subnormal operand alone in an output; the wider
@@ -7851,8 +8063,12 @@ mod tests {
     /// parity tests' tolerance. One past the compiled width is refused.
     #[test]
     fn tiled_backward_matches_cpu_at_head_dims_up_to_256() {
-        let mut w =
-            Worker::open(Arc::new(Waits::default()), Budget::new(8 << 30)).expect("Metal device");
+        let mut w = Worker::open(
+            Arc::new(Waits::default()),
+            Budget::new(8 << 30),
+            Arc::new(crate::link::CancelState::default()),
+        )
+        .expect("Metal device");
         let cpu = ojas_cpu::CpuBackend::new(Budget::new(8 << 30))
             .with_numerics(ojas_core::Numerics::Exact);
         for (bh, t, d) in [
@@ -7947,10 +8163,13 @@ mod tests {
     /// The two limits are `ojas_core`'s, so the three layers cannot drift.
     #[test]
     fn attention_width_buckets_and_limits_agree_with_core() {
-        assert_eq!(ATTN_MAX_HEAD_DIM, ojas_core::METAL_MAX_HEAD_DIM);
+        assert_eq!(
+            ATTN_MAX_HEAD_DIM,
+            ojas_core::backend_contract::METAL_MAX_HEAD_DIM
+        );
         assert_eq!(
             ATTN_MAX_GENERAL_HEAD_DIM,
-            ojas_core::METAL_MAX_GENERAL_HEAD_DIM
+            ojas_core::backend_contract::METAL_MAX_GENERAL_HEAD_DIM
         );
         for (d, want) in [
             (1u32, 16u32),
@@ -8006,7 +8225,12 @@ mod tests {
     #[test]
     fn forward_past_512_is_refused_and_257_to_512_run_the_512_kernel() {
         let waits = Arc::new(Waits::default());
-        let mut w = Worker::open(waits.clone(), Budget::new(8 << 30)).expect("Metal device");
+        let mut w = Worker::open(
+            waits.clone(),
+            Budget::new(8 << 30),
+            Arc::new(crate::link::CancelState::default()),
+        )
+        .expect("Metal device");
         let over = ATTN_MAX_HEAD_DIM + 1;
         let x = upload(&mut w, &pattern(4 * over as usize, 2));
         let geom = |d: u32| SdpaGeom {
@@ -8057,8 +8281,12 @@ mod tests {
     /// the parity tests' tolerance.
     #[test]
     fn forward_matches_cpu_at_head_dims_up_to_256() {
-        let mut w =
-            Worker::open(Arc::new(Waits::default()), Budget::new(8 << 30)).expect("Metal device");
+        let mut w = Worker::open(
+            Arc::new(Waits::default()),
+            Budget::new(8 << 30),
+            Arc::new(crate::link::CancelState::default()),
+        )
+        .expect("Metal device");
         let cpu = ojas_cpu::CpuBackend::new(Budget::new(8 << 30))
             .with_numerics(ojas_core::Numerics::Exact);
         for (bh, t, d) in [
@@ -8188,8 +8416,13 @@ mod adv_ws {
         assert_eq!(device_ledger_cap(0), u64::MAX);
         assert_eq!(device_ledger_cap(48 << 30), 48 << 30);
         assert_eq!(device_ledger_cap(1), 1);
-        let w = Worker::open_reporting(Arc::new(Waits::default()), Budget::new(1 << 30), |_| 0)
-            .expect("Metal device");
+        let w = Worker::open_reporting(
+            Arc::new(Waits::default()),
+            Budget::new(1 << 30),
+            Arc::new(CancelState::default()),
+            |_| 0,
+        )
+        .expect("Metal device");
         assert_eq!(w.book.borrow().ws_limit, None);
         w.alloc(1 << 20)
             .expect("an allocation on a device that reports no working set");

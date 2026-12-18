@@ -270,8 +270,11 @@ func TestDeviceProfileShowsTheMetalProbeAndItsRoom(t *testing.T) {
 	}
 }
 
-// wgpu reports no memory size: its room stays unknown, never a default,
-// and the session budget is the caller's cut only by what is known.
+// wgpu reports a memory size only where its HAL has a budget probe (Vulkan
+// VK_EXT_memory_budget or DEVICE_LOCAL heaps, DXGI on Windows; not Metal or
+// GL). Without one the room stays unknown, never a default; with one the room
+// is known and fits inside it. Either way the session budget is the caller's
+// cut only by what is known.
 func TestDeviceProfileShowsTheWgpuProbe(t *testing.T) {
 	harness(t)
 	w, err := DeviceProfile(context.Background(), 1<<30, DeviceWgpu)
@@ -284,8 +287,14 @@ func TestDeviceProfileShowsTheWgpuProbe(t *testing.T) {
 		}
 		t.Skipf("no wgpu adapter: %v", err)
 	}
-	if w.ProbeDevice != (Reading{uint64(DeviceWgpu), true}) || w.DeviceMemoryBytes.Known || w.DeviceRoomBytes.Known {
+	if w.ProbeDevice != (Reading{uint64(DeviceWgpu), true}) || w.DeviceMemoryBytes.Known != w.DeviceRoomBytes.Known {
 		t.Fatalf("wgpu probe fields: %+v", w)
+	}
+	if w.DeviceMemoryBytes.Known && (w.DeviceMemoryBytes.Value == 0 || w.DeviceRoomBytes.Value > w.DeviceMemoryBytes.Value) {
+		t.Fatalf("wgpu room outside the probed memory: %+v", w)
+	}
+	if w.DeviceRoomBytes.Known && w.SharedBudget.Value == 1 && w.DeviceRoomBytes.Value > w.DeviceBudgetBytes.Value {
+		t.Fatalf("wgpu room above the shared budget: %+v", w)
 	}
 	if !w.DeviceBudgetBytes.Known || w.DeviceBudgetBytes.Value > 1<<30 || !w.WgpuDropsParked.Known {
 		t.Fatalf("wgpu plan: %+v", w)

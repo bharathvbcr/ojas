@@ -176,6 +176,10 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         "check_finite",
         GridKind::Folded("lane i >= word 0 (elements)"),
     ),
+    (
+        "check_finite_bf16",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
     ("scale", GridKind::Folded("lane i >= word 0 (elements)")),
     ("vr_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
     ("vr_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
@@ -231,26 +235,6 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         "bcast_binary",
         GridKind::Folded("lane i >= word 0 (elements)"),
     ),
-    ("sub_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
-    ("sub_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
-    ("div_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
-    ("div_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
-    ("pow_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
-    ("pow_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
-    ("sqrt_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
-    ("sqrt_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
-    ("exp_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
-    ("exp_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
-    ("log_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
-    ("log_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
-    (
-        "dropout_fwd",
-        GridKind::Folded("lane i >= word 0 (elements)"),
-    ),
-    (
-        "dropout_bwd",
-        GridKind::Folded("lane i >= word 0 (elements)"),
-    ),
     // hybrid.wgsl: one lane per element, or one workgroup per row.
     (
         "conv1d_fwd",
@@ -263,6 +247,22 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     ("conv1d_dx", GridKind::Folded("lane i >= word 0 (elements)")),
     (
         "conv1d_dw",
+        GridKind::Folded("lane i >= word 0 (channels * width)"),
+    ),
+    (
+        "conv1d_packed_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "conv1d_packed_dpre",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "conv1d_packed_dx",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "conv1d_packed_dw",
         GridKind::Folded("lane i >= word 0 (channels * width)"),
     ),
     (
@@ -398,14 +398,6 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         "lce_grad",
         GridKind::Folded("lane i >= word 0 (tile elements)"),
     ),
-    (
-        "reg_loss_partial",
-        GridKind::Folded("workgroup group >= chunks_of(n, REG_CHUNK)"),
-    ),
-    (
-        "reg_loss_bwd",
-        GridKind::Folded("lane i >= word 0 (elements)"),
-    ),
     // layout.wgsl.
     ("permute", GridKind::Folded("lane i >= word 0 (elements)")),
     ("kv_write", GridKind::Folded("lane i >= word 0 (elements)")),
@@ -418,6 +410,10 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         GridKind::Folded("lane 2 * j >= word 0 (elements)"),
     ),
     (
+        "narrow_f16",
+        GridKind::Folded("lane 2 * j >= word 0 (elements)"),
+    ),
+    (
         "concat_part",
         GridKind::Folded("lane i >= word 0 (elements)"),
     ),
@@ -426,6 +422,10 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     (
         "fill_words",
         GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "dequant_affine_bf16",
+        GridKind::Folded("lane j >= word 0 (output words)"),
     ),
     // norm.wgsl: `256 / width` rows per workgroup, or spatial norm reductions.
     (
@@ -543,6 +543,28 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     ),
     (
         "adam_apply",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    ("sgd_check", GridKind::Folded("lane i >= word 0 (elements)")),
+    ("sgd_apply", GridKind::Folded("lane i >= word 0 (elements)")),
+    (
+        "adam_l2_check",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "adam_l2_apply",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "rmsprop_check",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "rmsprop_apply",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "check_grads_finite",
         GridKind::Folded("lane i >= word 0 (elements)"),
     ),
     (
@@ -775,6 +797,34 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         "cattn_merge",
         GridKind::Exact("grid (row-heads in dispatches of at most max, batch), each axis exact"),
     ),
+    // quant.wgsl.
+    (
+        "dequant_affine_bf16_flex",
+        GridKind::Folded("lane j >= word 0 (output u32 pairs)"),
+    ),
+    (
+        "dequant_fp8_bf16",
+        GridKind::Folded("lane j >= word 0 (output u32 pairs)"),
+    ),
+    // paged_kv.wgsl.
+    (
+        "kv_write_typed",
+        GridKind::Folded("lane i >= word 0 (output u32 words)"),
+    ),
+    (
+        "cattn_typed_split",
+        GridKind::Exact(
+            "grid (splits, row-heads in dispatches of at most max, batch), each axis exact",
+        ),
+    ),
+    (
+        "paged_kv_write",
+        GridKind::Folded("lane i >= word 0 (output u32 words)"),
+    ),
+    (
+        "paged_attn",
+        GridKind::Folded("workgroup row_id >= word 0 (n_tokens * heads)"),
+    ),
     // gemm.wgsl: gemm_grid is (ceil(n / tile), ceil(m / tile)), each axis
     // checked; edge tiles guard their rows and columns.
     (
@@ -840,6 +890,91 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     ),
     // fault.wgsl.
     ("fault_hold", GridKind::Single("one workgroup, (1, 1, 1)")),
+    // generated_math.wgsl (emitted by ojas-kernelgen).
+    (
+        "gen_sub_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_sub_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_div_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_div_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_pow_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_pow_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_sqrt_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_sqrt_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_exp_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_exp_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_log_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_log_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_dropout_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_dropout_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_mse_loss_fwd_partial",
+        GridKind::Folded("workgroup group >= chunks_of(word 0, GEN_CHUNK)"),
+    ),
+    (
+        "gen_mse_loss_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_l1_loss_fwd_partial",
+        GridKind::Folded("workgroup group >= chunks_of(word 0, GEN_CHUNK)"),
+    ),
+    (
+        "gen_l1_loss_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_huber_loss_fwd_partial",
+        GridKind::Folded("workgroup group >= chunks_of(word 0, GEN_CHUNK)"),
+    ),
+    (
+        "gen_huber_loss_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_reduce_mean_finish",
+        GridKind::Single("one workgroup, (1, 1, 1)"),
+    ),
 ];
 
 /// Edge of the square output tile one GEMM workgroup owns.
@@ -925,7 +1060,7 @@ pub fn gemm_grid(m: usize, n: usize, max_per_dim: u32) -> Result<(u32, u32), Oja
 /// smallest tiles in 16 KiB of shared memory either.
 ///
 /// This limit is WGSL's only. Metal's causal forward is built at 512
-/// (`ojas_core::METAL_MAX_HEAD_DIM`), so the two differ on purpose; raising
+/// (`ojas_core::backend_contract::METAL_MAX_HEAD_DIM`), so the two differ on purpose; raising
 /// this to match would break `@workgroup_size` on a default WebGPU adapter.
 /// Unifying the constants is ft-6964cdbd.
 pub const ATTENTION_MAX_HEAD_DIM: u32 = 256;
@@ -1036,10 +1171,8 @@ pub fn attention_tiles(head_dim: u32, max_shared_bytes: u32) -> Result<Attention
         });
     }
     let dp = attention_padded_dim(head_dim);
-    let refuse = |requested: u32| OjasError::CapacityExceeded {
-        requested: u64::from(requested),
-        cap: u64::from(max_shared_bytes),
-        live: 0,
+    let refuse = |requested: u32| {
+        OjasError::capacity_exceeded(u64::from(requested), u64::from(max_shared_bytes), 0)
     };
     const FWD: [(u32, u32); 12] = [
         (32, 32),
@@ -1264,6 +1397,9 @@ mod tests {
             WgslModule::Gdn,
             WgslModule::GeneralAttention,
             WgslModule::Spatial,
+            WgslModule::Quant,
+            WgslModule::PagedKv,
+            WgslModule::GeneratedMath,
         ]
         .into_iter()
         .map(|m| (format!("{m:?}"), wgsl_module(m).unwrap()))

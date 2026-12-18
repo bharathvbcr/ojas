@@ -15,7 +15,7 @@
 //! 5. Per-head gate (it reads `h`, not `x`), `o_proj`, residual.
 //! 6. `norm2`, SwiGLU `down(silu(gate(h2)) * up(h2))`, residual.
 
-use ojas_core::{Backend, Budget, CeChunk, DType, OjasError, Tensor};
+use ojas_core::{pow_f64, sin_cos_f64, Backend, Budget, CeChunk, DType, OjasError, Tensor};
 
 use crate::graph::Graph;
 use crate::names::{BlockParams, ModelParams};
@@ -80,6 +80,28 @@ impl Rope {
         Self::rows(spec, 0, seq_len, budget)
     }
 
+    /// Build a [`Rope`] from pre-gathered `[len, head_dim]` `cos` and `sin`
+    /// tables (e.g. arbitrary per-token positions for ragged continuous batches).
+    pub fn from_tables(cos: Tensor, sin: Tensor) -> Result<Self, OjasError> {
+        if cos.shape().len() != 2 || cos.shape() != sin.shape() || cos.shape()[0] == 0 {
+            return Err(OjasError::Shape {
+                op: "Rope::from_tables",
+                detail: format!(
+                    "expected matching non-empty 2D [len, dim] tables, got {:?} and {:?}",
+                    cos.shape(),
+                    sin.shape()
+                ),
+            });
+        }
+        let len = cos.shape()[0];
+        Ok(Self {
+            cos,
+            sin,
+            start: 0,
+            len,
+        })
+    }
+
     /// Positions `start..start + len`: `inv_i = base^(-2i / head_dim)`,
     /// angle `pos * inv_i`, then `cat(freqs, freqs)` as nanolab's
     /// `build_rope_cache`. Angles are formed in f64 and rounded once, with
@@ -116,8 +138,8 @@ impl Rope {
             for row in 0..len {
                 let pos = (start + row) as f64;
                 for i in 0..half {
-                    let inv = spec.rope_base.powf(-((2 * i) as f64) / dim as f64);
-                    let (s, c) = (pos * inv).sin_cos();
+                    let inv = pow_f64(spec.rope_base, -((2 * i) as f64) / dim as f64);
+                    let (s, c) = sin_cos_f64(pos * inv);
                     let at = row * dim;
                     cos[at + i] = c as f32;
                     cos[at + half + i] = c as f32;

@@ -1116,8 +1116,27 @@ func TestCPUParallelThreadCountIsBounded(t *testing.T) {
 	if err := Free(context.Background(), auto); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := LoadModel(context.Background(), "model.safetensors", LoadOptions{Device: DeviceMetal, Numerics: NumericsExact}); err == nil || !strings.Contains(err.Error(), "fixed by") {
-		t.Fatalf("numerics on Metal: %v", err)
+	for _, dev := range []uint32{DeviceMetal, DeviceWgpu} {
+		if _, err := LoadModel(context.Background(), "model.safetensors", LoadOptions{Device: dev, Numerics: NumericsExact}); err == nil || !strings.Contains(err.Error(), "CPU") {
+			t.Fatalf("NumericsExact on device %d: %v", dev, err)
+		}
+	}
+	// NumericsFast is accepted on CPU as well as Metal and wgpu (never refused
+	// for numerics placement; on a host without Metal/wgpu it may fail only at
+	// device open).
+	fastCPU := trainedModel(t, LoadOptions{Device: DeviceCPU, Numerics: NumericsFast})
+	if err := Free(context.Background(), fastCPU); err != nil {
+		t.Fatal(err)
+	}
+	for _, dev := range []uint32{DeviceMetal, DeviceWgpu} {
+		id, err := LoadModel(context.Background(), "model.safetensors", LoadOptions{Device: dev, Numerics: NumericsFast})
+		if err == nil {
+			if freeErr := Free(context.Background(), id); freeErr != nil {
+				t.Fatal(freeErr)
+			}
+		} else if strings.Contains(err.Error(), "Numerics") || strings.Contains(err.Error(), "numerics") {
+			t.Fatalf("NumericsFast on device %d was refused for numerics: %v", dev, err)
+		}
 	}
 }
 
@@ -1310,5 +1329,34 @@ func TestCancelledSaveCheckpointThenCloseIsNotStuck(t *testing.T) {
 		if _, ok := got[name]; !ok {
 			t.Fatalf("the model root lost %q", name)
 		}
+	}
+}
+
+func TestInit_VerifiedOjasABIVersionAgainstLiveLibrary(t *testing.T) {
+	if abiVersionAtInit != ojasABIVersion {
+		t.Fatalf("init did not verify ojas ABI version: got %d, want %d", abiVersionAtInit, ojasABIVersion)
+	}
+	if live := abiVersion(); live != abiVersionAtInit {
+		t.Fatalf("init verified ABI version %d, but live library reports %d", abiVersionAtInit, live)
+	}
+}
+
+func TestMustCheckABIVersion_PanicsOnMismatch(t *testing.T) {
+	if got := mustCheckABIVersion(ojasABIVersion); got != ojasABIVersion {
+		t.Fatalf("mustCheckABIVersion(%d) = %d, want %d", ojasABIVersion, got, ojasABIVersion)
+	}
+
+	for _, drifted := range []uint32{0, ojasABIVersion + 1, ^uint32(0)} {
+		t.Run(fmt.Sprintf("version_%d", drifted), func(t *testing.T) {
+			defer func() {
+				v := recover()
+				msg, _ := v.(string)
+				if !strings.Contains(msg, "ABI version mismatch") {
+					t.Fatalf("want panic naming ABI version mismatch, got %v", v)
+				}
+			}()
+			mustCheckABIVersion(drifted)
+			t.Fatalf("mustCheckABIVersion(%d) did not panic", drifted)
+		})
 	}
 }

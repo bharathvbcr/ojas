@@ -1,6 +1,8 @@
 package ojas
 
 /*
+#cgo noescape ojas_abi_version
+#cgo nocallback ojas_abi_version
 #cgo noescape ojas_engine_init
 #cgo nocallback ojas_engine_init
 #cgo noescape ojas_engine_reset
@@ -11,11 +13,21 @@ package ojas
 #cgo nocallback ojas_take_last_error
 #cgo noescape ojas_set_heap_ceiling
 #cgo nocallback ojas_set_heap_ceiling
+#cgo noescape ojas_set_plugin_root
+#cgo nocallback ojas_set_plugin_root
+#cgo noescape ojas_set_cuda_plugin
+#cgo nocallback ojas_set_cuda_plugin
+#cgo noescape ojas_clear_cuda_plugin
+#cgo nocallback ojas_clear_cuda_plugin
 #include <stddef.h>
 #include <stdint.h>
+uint32_t ojas_abi_version(void);
 int ojas_engine_init(void);
 void ojas_engine_reset(void);
 int ojas_set_model_root(const unsigned char *ptr, size_t len);
+int ojas_set_plugin_root(const unsigned char *ptr, size_t len);
+int ojas_set_cuda_plugin(const unsigned char *ptr, size_t len);
+int ojas_clear_cuda_plugin(void);
 size_t ojas_take_last_error(unsigned char *dst, size_t cap);
 uint64_t ojas_set_heap_ceiling(uint64_t bytes);
 */
@@ -36,6 +48,15 @@ import (
 
 	"github.com/bharathvbcr/gusset"
 )
+
+// ojasABIVersion must match OJAS_ABI_VERSION in ojas-capi/src/lib.rs.
+// Bump both whenever an ojas_* C symbol, opcode number, or TLV tag changes.
+// Verified against ojas_abi_version() during package init and engine startup.
+const ojasABIVersion uint32 = 1
+
+// abiVersionFn queries the linked static library's C-ABI version. Replaced in
+// tests to simulate linking a mismatched libgusset.a archive.
+var abiVersionFn = abiVersion
 
 // Opcodes of ojas-capi (ojas-capi/src/engine.rs). Opcode 15 sets the
 // process memory ceiling (SetMemoryCeiling); 16 reads the host profile
@@ -84,11 +105,14 @@ const (
 
 	inlineLimit = 4096
 
-	// defaultBufferBudget is the production live-NewBuffer cap. One gusset
-	// buffer may be 1 GiB, and NewBuffer runs before the pool semaphore, so
-	// an unlimited budget lets every queued caller hold that much. 64 MiB
-	// is shared across those callers. 0 means unlimited; tests pass 0 or a
-	// tiny cap through SetBufferBudget before the handle opens.
+	// defaultBufferBudget is the production unified per-handle Gusset buffer
+	// cap (covering caller NewBuffer inputs, Rust-backed result buffers from
+	// CallBuffer/WaitBuffer, and Rust worker BufferAlloc allocations, with
+	// admission backpressure when full). One gusset buffer may be 1 GiB, and
+	// NewBuffer runs before the pool semaphore, so an unlimited budget lets
+	// every queued caller hold that much. 64 MiB is shared across callers.
+	// 0 means unlimited; tests pass 0 or a tiny cap through SetBufferBudget
+	// before the handle opens.
 	defaultBufferBudget int64 = 64 << 20
 
 	// memoryGovernorInterval bounds how often an opted-in governor calls
@@ -342,7 +366,36 @@ func (g *callGate) reopen() {
 	g.closed = false
 }
 
+// abiVersionAtInit records the version verified by init(). It stays 0 if
+// init never ran the check, which lets tests distinguish "verified" from
+// "never checked".
+var abiVersionAtInit uint32
+
+func abiVersion() uint32 {
+	return uint32(C.ojas_abi_version())
+}
+
+func checkABIVersion(got uint32) error {
+	if got != ojasABIVersion {
+		return fmt.Errorf(
+			"ojas: C-ABI version mismatch: libgusset.a reports ABI %d, Go client expects %d; rebuild libgusset.a or update github.com/bharathvbcr/ojas/go",
+			got, ojasABIVersion,
+		)
+	}
+	return nil
+}
+
+// mustCheckABIVersion panics when Go and Rust disagree on the ojas C-ABI or
+// wire protocol version, mirroring gusset's fail-fast startup check.
+func mustCheckABIVersion(got uint32) uint32 {
+	if err := checkABIVersion(got); err != nil {
+		panic(err.Error())
+	}
+	return got
+}
+
 func init() {
+	abiVersionAtInit = mustCheckABIVersion(abiVersion())
 	poolSize.Store(1)
 	bufferBudget.Store(defaultBufferBudget)
 	calls.idle.L = &calls.mu
@@ -380,9 +433,12 @@ func WithDerivedPoolSize() error {
 	return SetPoolSize(n)
 }
 
-// SetBufferBudget sets the live NewBuffer cap used by the next Open.
-// bytes == 0 leaves the budget unlimited. A negative value is refused.
-// The production default, applied when this is not called, is 64 MiB.
+// SetBufferBudget sets the unified per-handle Gusset buffer cap used by the
+// next Open. The cap governs caller NewBuffer allocations, Rust-backed result
+// buffers (with admission backpressure on new submissions when full), and
+// Rust worker BufferAlloc allocations. bytes == 0 leaves the budget unlimited.
+// A negative value is refused. The production default, applied when this is
+// not called, is 64 MiB.
 func SetBufferBudget(bytes int64) error {
 	if bytes < 0 {
 		return errors.New("ojas: buffer budget is negative")
@@ -442,6 +498,9 @@ func refreshMemoryGovernor() {
 }
 
 func engineInit() error {
+	if err := checkABIVersion(abiVersionFn()); err != nil {
+		return err
+	}
 	if C.ojas_engine_init() == 0 {
 		return nil
 	}
@@ -484,6 +543,43 @@ func setRoot(dir string) error {
 	}
 	runtime.KeepAlive(b)
 	if rc == 0 {
+		return nil
+	}
+	return annotateEngineError(errors.New(lastCError()))
+}
+
+func setPluginRoot(dir string) error {
+	b := []byte(dir)
+	var rc C.int
+	if len(b) > 0 {
+		rc = C.ojas_set_plugin_root((*C.uchar)(unsafe.Pointer(&b[0])), C.size_t(len(b)))
+	} else {
+		rc = C.ojas_set_plugin_root(nil, 0)
+	}
+	runtime.KeepAlive(b)
+	if rc == 0 {
+		return nil
+	}
+	return annotateEngineError(errors.New(lastCError()))
+}
+
+func setCUDAPlugin(relPath string) error {
+	b := []byte(relPath)
+	var rc C.int
+	if len(b) > 0 {
+		rc = C.ojas_set_cuda_plugin((*C.uchar)(unsafe.Pointer(&b[0])), C.size_t(len(b)))
+	} else {
+		rc = C.ojas_set_cuda_plugin(nil, 0)
+	}
+	runtime.KeepAlive(b)
+	if rc == 0 {
+		return nil
+	}
+	return annotateEngineError(errors.New(lastCError()))
+}
+
+func clearCUDAPlugin() error {
+	if C.ojas_clear_cuda_plugin() == 0 {
 		return nil
 	}
 	return annotateEngineError(errors.New(lastCError()))

@@ -11,6 +11,7 @@
 @group(0) @binding(6) var<storage, read_write> y0: array<f32>;
 @group(0) @binding(7) var<storage, read_write> y1: array<f32>;
 @group(0) @binding(8) var<storage, read_write> y2: array<f32>;
+@group(0) @binding(9) var<storage, read> u0: array<u32>;
 
 fn lane_index(wg: vec3<u32>, nwg: vec3<u32>, lid: vec3<u32>) -> u32 {
     return flat_group(wg, nwg) * 256u + lid.x;
@@ -119,6 +120,115 @@ fn conv1d_dw(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg:
             if (t + j >= width - 1u) {
                 let src = t + j - (width - 1u);
                 acc = acc + x0[(b * time + t) * channels + c] * x1[(b * time + src) * channels + c];
+            }
+        }
+    }
+    report(acc);
+    y0[c * width + j] = acc;
+}
+
+// ---- packed causal conv1d + SiLU (batch == 1, cu_seqlens in u0).
+// Words: 0 elements, 1 time, 2 channels, 3 width, 4 num_segs.
+
+fn cu_segment(pos: u32, num_segs: u32) -> vec2<u32> {
+    var lo = 0u;
+    var hi = num_segs;
+    while (lo + 1u < hi) {
+        let mid = (lo + hi) >> 1u;
+        if (u0[mid] <= pos) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return vec2<u32>(u0[lo], u0[lo + 1u]);
+}
+
+fn conv_pre_packed(i: u32) -> f32 {
+    let channels = pw(2u);
+    let width = pw(3u);
+    let num_segs = pw(4u);
+    let t = i / channels;
+    let c = i % channels;
+    let seg = cu_segment(t, num_segs);
+    let seg_start = seg.x;
+    var acc = 0.0;
+    for (var j = 0u; j < width; j = j + 1u) {
+        let w = x1[c * width + j];
+        report(w);
+        if (t + j >= width - 1u) {
+            let src = t + j - (width - 1u);
+            if (src >= seg_start) {
+                let v = x0[src * channels + c];
+                report(v);
+                acc = acc + w * v;
+            }
+        }
+    }
+    return acc;
+}
+
+// x0 = x, x1 = weight, u0 = cu_seqlens. y0 = silu(conv_packed).
+@compute @workgroup_size(256, 1, 1)
+fn conv1d_packed_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    put0(i, silu_of(conv_pre_packed(i)));
+}
+
+// x0 = x, x1 = weight, x2 = grad_output, u0 = cu_seqlens. y0 = da.
+@compute @workgroup_size(256, 1, 1)
+fn conv1d_packed_dpre(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let gy = x2[i];
+    report(gy);
+    put0(i, gy * silu_slope(conv_pre_packed(i)));
+}
+
+// x0 = da, x1 = weight, u0 = cu_seqlens. y0 = gx.
+@compute @workgroup_size(256, 1, 1)
+fn conv1d_packed_dx(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let channels = pw(2u);
+    let width = pw(3u);
+    let num_segs = pw(4u);
+    let s = i / channels;
+    let c = i % channels;
+    let seg = cu_segment(s, num_segs);
+    let seg_end = seg.y;
+    var acc = 0.0;
+    for (var j = 0u; j < width; j = j + 1u) {
+        let t = s + (width - 1u) - j;
+        if (t < seg_end) {
+            acc = acc + x1[c * width + j] * x0[t * channels + c];
+        }
+    }
+    put0(i, acc);
+}
+
+// Words: 0 elements (C*K), 1 time, 2 channels, 3 width, 4 num_segs.
+// x0 = da, x1 = x, u0 = cu_seqlens. y0 = gw.
+@compute @workgroup_size(256, 1, 1)
+fn conv1d_packed_dw(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let channels = pw(2u);
+    let width = pw(3u);
+    let num_segs = pw(4u);
+    let j = i / channels;
+    let c = i % channels;
+    var acc = 0.0;
+    for (var seg = 0u; seg < num_segs; seg = seg + 1u) {
+        let seg_start = u0[seg];
+        let seg_end = u0[seg + 1u];
+        for (var t = seg_start; t < seg_end; t = t + 1u) {
+            if (t + j >= width - 1u) {
+                let src = t + j - (width - 1u);
+                if (src >= seg_start) {
+                    acc = acc + x0[t * channels + c] * x1[src * channels + c];
+                }
             }
         }
     }

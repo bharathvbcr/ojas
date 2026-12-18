@@ -71,6 +71,40 @@ func SetModelRoot(ctx context.Context, dir string) error {
 	return setRoot(dir)
 }
 
+// SetPluginRoot configures the trusted root directory from which dynamic
+// backend plugins (such as libojas_cuda.so / libojas_cuda.dylib) may be
+// loaded. Relative plugin paths passed to SetCUDAPlugin are resolved strictly
+// under this directory with O_NOFOLLOW identity checks; absolute paths,
+// parent traversals (..), and symlinks are refused.
+func SetPluginRoot(ctx context.Context, dir string) error {
+	if ctx == nil {
+		return errors.New("ojas: nil context")
+	}
+	return setPluginRoot(dir)
+}
+
+// SetCUDAPlugin resolves relPath under SetPluginRoot's directory, verifies its
+// file identity without following symlinks, loads the shared library once via
+// dlopen, validates the versioned Gusset plugin ABI handshake (ABI version,
+// struct layout, device code, and contract hash), caches the handle, and
+// activates it for DeviceCUDA sessions. On any path, loader, or ABI mismatch
+// error, no plugin is activated and existing state is left unchanged.
+func SetCUDAPlugin(ctx context.Context, relPath string) error {
+	if ctx == nil {
+		return errors.New("ojas: nil context")
+	}
+	return setCUDAPlugin(relPath)
+}
+
+// ClearCUDAPlugin deactivates the currently active CUDA plugin so subsequent
+// DeviceCUDA sessions fail closed until a compatible plugin is configured.
+func ClearCUDAPlugin(ctx context.Context) error {
+	if ctx == nil {
+		return errors.New("ojas: nil context")
+	}
+	return clearCUDAPlugin()
+}
+
 // Device selectors for LoadOptions.Device.
 //
 // DeviceCPU and DeviceCPUParallel compute on the CPU. DeviceCPUParallel
@@ -94,9 +128,18 @@ func SetModelRoot(ctx context.Context, dir string) error {
 // call synchronizes before it returns, so it never comes from an earlier
 // call.
 //
-// DeviceCUDA is reserved and refused: LoadModel, NewModel and Resume return
-// an error naming CUDA and create nothing. The CUDA backend is the separate
-// ojas-cuda extension, which this engine does not link.
+// DeviceCUDA runs on NVIDIA CUDA. The session uses an external CUDA provider
+// (such as ojas-cuda's capi feature) when one has been registered in this
+// process; otherwise it uses a dynamically loaded ojas-cuda shared library
+// configured via SetPluginRoot and SetCUDAPlugin. Either way the budget,
+// cancellation and synchronization rules are those of DeviceMetal and
+// DeviceWgpu. Because ojas-cuda is maintained outside the public ojas
+// repository, libgusset.a does not link CUDA at compile time. With neither a
+// registered provider nor a compatible loaded plugin, LoadModel, NewModel and
+// Resume refuse DeviceCUDA with an error naming CUDA, create nothing and never
+// fall back to CPU; when a plugin fails ABI version or contract hash
+// verification, SetCUDAPlugin returns a version mismatch error before any
+// session is created.
 const (
 	DeviceCPU         uint32 = deviceCPU
 	DeviceCPUParallel uint32 = deviceCPUParallel
@@ -269,16 +312,18 @@ func (e *RefusalError) Is(target error) bool {
 	}
 }
 
-// Numerics selects a CPU session's arithmetic contract.
+// Numerics selects a session's arithmetic contract.
 type Numerics uint32
 
 const (
-	// NumericsDefault keeps the backend's default.
+	// NumericsDefault keeps the backend's default (NumericsFast on CPU, Metal, and wgpu).
 	NumericsDefault Numerics = 0
-	// NumericsExact is ascending-index f32 without fused multiply-add;
-	// results are bitwise reproducible. CPU only.
+	// NumericsExact is strict ascending-index f32 without fused multiply-add;
+	// results are bitwise reproducible. Supported on CPU devices only; Metal
+	// and wgpu refuse it and advise using a CPU device.
 	NumericsExact Numerics = 1
-	// NumericsFast lets the CPU reorder reductions. CPU only.
+	// NumericsFast allows SIMD, vendor BLAS, and GPU kernels with reordered
+	// reductions. Supported on CPU, Metal, and wgpu.
 	NumericsFast Numerics = 2
 )
 
@@ -302,7 +347,8 @@ type LoadOptions struct {
 	// no room at all is ErrCapacity. LoadModelInfo, NewModelInfo and
 	// ResumeInfo return the budget the model got.
 	BudgetBytes uint64
-	// Numerics is CPU only; Metal and wgpu refuse anything but the default.
+	// Numerics selects the arithmetic tier. NumericsDefault and NumericsFast
+	// are supported on CPU, Metal, and wgpu; NumericsExact is CPU only.
 	Numerics Numerics
 }
 

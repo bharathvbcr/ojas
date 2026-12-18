@@ -1,9 +1,10 @@
 //! Axis permutation, concatenation and slicing along an axis, and a constant
 //! fill: values move or are written, nothing is computed.
 
-use ojas_core::{permute_dims, Budget, ConcatDims, DType, OjasError, Scratch, SliceDims, Tensor};
+use ojas_core::shapes::{permute_dims, ConcatDims, SliceDims};
 #[cfg(target_os = "macos")]
 use ojas_core::{BackendId, Numerics};
+use ojas_core::{Budget, DType, OjasError, Scratch, Tensor};
 
 use crate::pool::{scoped, Exec};
 
@@ -114,7 +115,7 @@ pub(crate) fn permute(
 /// rows are appended in order, so each output value is written once, by a
 /// copy. The output is the only charge. Bits are the inputs' bits.
 ///
-/// `dims` comes from [`ojas_core::concat_dims`], which refused the shapes
+/// `dims` comes from [`ojas_core::shapes::concat_dims`], which refused the shapes
 /// first. Then a device tensor or a strided view, and a NaN or infinity in
 /// any input, as every other CPU op refuses one.
 pub(crate) fn concat(
@@ -156,7 +157,7 @@ pub(crate) fn concat(
 
 /// `input.narrow(axis, start, len).contiguous()` of a host f32 tensor: for
 /// every outer index one contiguous run of `len * inner` values. `dims`
-/// comes from [`ojas_core::slice_dims`]. Refused after it as
+/// comes from [`ojas_core::shapes::slice_dims`]. Refused after it as
 /// [`concat`] refuses its inputs.
 pub(crate) fn slice(
     op: &'static str,
@@ -221,7 +222,7 @@ pub(crate) fn slice_backward(
 }
 
 /// A tensor of `shape` and `dtype` with every element `value`. `dtype` and
-/// `value` come from [`ojas_core::fill_dims`], which refused a value the
+/// `value` come from [`ojas_core::shapes::fill_dims`], which refused a value the
 /// dtype cannot hold exactly: an `F32` fill stores `value`'s bits, a `U32`
 /// fill its integer, a `Bf16` fill the high half of its bits (the low half is
 /// clear). The output is the only charge, and nothing is read. An `F32` or
@@ -241,6 +242,11 @@ pub(crate) fn fill(
             let out = Scratch::<f32>::try_extend(n, budget, |v| v.resize(n, value))?;
             Tensor::from_scratch(out, shape)
         }
+        DType::F64 => {
+            let mut out = Tensor::zeros(shape, DType::F64, budget)?;
+            out.f64_slice_mut()?.fill(f64::from(value));
+            Ok(out)
+        }
         DType::U32 => {
             let out = Scratch::<u32>::try_extend(n, budget, |v| v.resize(n, value as u32))?;
             Tensor::from_scratch(out, shape)
@@ -250,10 +256,54 @@ pub(crate) fn fill(
             out.bf16_slice_mut()?.fill((value.to_bits() >> 16) as u16);
             Ok(out)
         }
-        got => Err(OjasError::Dtype {
+        DType::F16 => {
+            let mut out = Tensor::zeros(shape, DType::F16, budget)?;
+            out.f16_slice_mut()?.fill(ojas_core::f32_to_f16(value));
+            Ok(out)
+        }
+        DType::I8 => {
+            let mut out = Tensor::zeros(shape, DType::I8, budget)?;
+            out.i8_slice_mut()?.fill(value as i8);
+            Ok(out)
+        }
+        DType::I16 => {
+            let mut out = Tensor::zeros(shape, DType::I16, budget)?;
+            out.i16_slice_mut()?.fill(value as i16);
+            Ok(out)
+        }
+        DType::I32 => {
+            let mut out = Tensor::zeros(shape, DType::I32, budget)?;
+            out.i32_slice_mut()?.fill(value as i32);
+            Ok(out)
+        }
+        DType::I64 => {
+            let mut out = Tensor::zeros(shape, DType::I64, budget)?;
+            out.i64_slice_mut()?.fill(value as i64);
+            Ok(out)
+        }
+        DType::U8 => {
+            let mut out = Tensor::zeros(shape, DType::U8, budget)?;
+            out.u8_slice_mut()?.fill(value as u8);
+            Ok(out)
+        }
+        DType::Bool => {
+            let mut out = Tensor::zeros(shape, DType::Bool, budget)?;
+            out.bool_slice_mut()?.fill(u8::from(value != 0.0));
+            Ok(out)
+        }
+        DType::Fp8E4M3 => {
+            let mut out = Tensor::zeros(shape, DType::Fp8E4M3, budget)?;
+            out.fp8_slice_mut()?.fill(ojas_core::f32_to_fp8_e4m3(value));
+            Ok(out)
+        }
+        DType::Fp8E5M2 => {
+            let mut out = Tensor::zeros(shape, DType::Fp8E5M2, budget)?;
+            out.fp8_slice_mut()?.fill(ojas_core::f32_to_fp8_e5m2(value));
+            Ok(out)
+        }
+        other => Err(OjasError::Unsupported {
             op,
-            expected: DType::F32,
-            got,
+            detail: format!("dtype {other:?} is not supported by fill"),
         }),
     }
 }

@@ -12,9 +12,10 @@
 //! sees only what the op itself charges. The backend is single-threaded
 //! (`CpuBackend::new`), so the per-task terms are one task's.
 
+use ojas_core::backend_contract::{GDN_CHECKPOINT_TOKENS, RMS_NORM_EPS};
 use ojas_core::{
-    BackendFloat, BackendModule, Budget, CeChunk, CeGrads, GdnInputs, OjasError, Tensor,
-    GDN_CHECKPOINT_TOKENS, RMS_NORM_EPS,
+    BackendFloat, BackendModule, BackendOptim, Budget, CeChunk, CeGrads, GdnInputs, OjasError,
+    Tensor,
 };
 use ojas_cpu::CpuBackend;
 
@@ -547,6 +548,7 @@ impl Gdn {
             g: &self.g,
             beta: &self.beta,
             initial_state: Some(&self.s0),
+            cu_seqlens: None,
         }
     }
 }
@@ -609,7 +611,8 @@ fn gdn_chunked_wy_charges_its_documented_scratch_only() {
     let q = f32t(&inputs, t * dk, &[1, t, 1, dk]);
     let k = f32t(&inputs, t * dk, &[1, t, 1, dk]);
     let v = f32t(&inputs, t * dv, &[1, t, 1, dv]);
-    let g = f32t(&inputs, t, &[1, t, 1]);
+    let g_data: Vec<f32> = (0..t).map(|i| -((i % 7) as f32 + 1.0) * 0.0625).collect();
+    let g = Tensor::from_f32(&g_data, &[1, t, 1], &inputs).unwrap();
     let beta = f32t(&inputs, t, &[1, t, 1]);
     let s0 = f32t(&inputs, dk * dv, &[1, 1, dk, dv]);
     let gdn_in = GdnInputs {
@@ -619,6 +622,7 @@ fn gdn_chunked_wy_charges_its_documented_scratch_only() {
         g: &g,
         beta: &beta,
         initial_state: Some(&s0),
+        cu_seqlens: None,
     };
     let max_len = GDN_CHECKPOINT_TOKENS;
     // Fast GEMM scratch for (m=64, k=64, n=64), as `gemm::scratch` charges
