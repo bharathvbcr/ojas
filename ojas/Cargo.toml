@@ -15,6 +15,7 @@ hip = ["dep:ojas-hip"]
 
 [dependencies]
 ojas-autograd = { path = "../ojas-autograd" }
+ojas-calibrate = { path = "../ojas-calibrate" }
 ojas-core = { path = "../ojas-core" }
 ojas-cpu = { path = "../ojas-cpu" }
 ojas-data = { path = "../ojas-data" }

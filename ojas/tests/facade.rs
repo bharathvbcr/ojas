@@ -266,7 +266,36 @@ fn facade_submodules_are_accessible() {
     let _ = ojas::data::DataLoaderConfig::new(4);
     let _ = ojas::train::sha256::sha256(b"facade");
     let _ = ojas::train::step_loop::schedule::Decay::Cosine;
+    let _ = ojas::calibrate::TemperatureScaler::new(1.0).unwrap();
     ojas::autograd::gradients_match(&[1.0], &[1.0], 1e-6, 1e-6).unwrap();
+}
+
+#[test]
+fn calibrate_module_works_through_facade() {
+    use ojas::calibrate::{
+        BinningStrategy, CalibrationReport, DualThresholdObjective, DualThresholdPolicy,
+        DualThresholdSolver, TemperatureConfig, TemperatureScaler,
+    };
+    use ojas::core::Budget;
+
+    let budget = Budget::new(1 << 20);
+    let logits = [-3.0, -1.5, -0.5, 0.5, 1.5, 3.0];
+    let labels = [false, false, false, true, true, true];
+    let scaler =
+        TemperatureScaler::fit_binary(&logits, &labels, &TemperatureConfig::default(), &budget)
+            .unwrap();
+    let probs = scaler.calibrate_binary(&logits, &budget).unwrap();
+    let report =
+        CalibrationReport::binary(&probs, &labels, 3, BinningStrategy::FixedWidth, &budget)
+            .unwrap();
+    assert!(report.ece.is_finite());
+
+    let sol =
+        DualThresholdSolver::solve(&probs, &labels, &DualThresholdObjective::default(), &budget)
+            .unwrap();
+    let encoded = sol.policy.to_json();
+    let decoded = DualThresholdPolicy::from_json(&encoded).unwrap();
+    assert_eq!(sol.policy, decoded);
 }
 
 #[test]
