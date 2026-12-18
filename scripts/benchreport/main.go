@@ -5441,7 +5441,35 @@ var (
 	reBenchResultRef = regexp.MustCompile(`bench/results/([A-Za-z0-9][A-Za-z0-9._-]*)(?:/([A-Za-z0-9._/-]+))?(?::([0-9,-]+))?`)
 	reDirtyFiles     = regexp.MustCompile(`(?i)dirty files:\s*([0-9]+)`)
 	reTmpScript      = regexp.MustCompile(`(?:^|[\s"'` + "`" + `(>])(/tmp/[A-Za-z0-9._/-]+)`)
+	reProvenanceItem = regexp.MustCompile("^\\s*-\\s*`([^`]+)`")
+	reRefusedVerdict = regexp.MustCompile(`(?i)(?:no verdict|refused by bench_paired|"(?:verdict|status)"\s*:\s*"refused")`)
 )
+
+func resolveBenchResultsBase(root, doc string) string {
+	docDir := filepath.Dir(filepath.Join(root, filepath.FromSlash(doc)))
+	localBase := filepath.Join(docDir, "bench", "results")
+	if info, err := os.Stat(localBase); err == nil && info.IsDir() {
+		return localBase
+	}
+	return filepath.Join(root, "bench", "results")
+}
+
+func loadImportedArtifacts(resultsBase string) map[string]bool {
+	imported := make(map[string]bool)
+	lines, err := fileLines(filepath.Join(resultsBase, "PROVENANCE.md"))
+	if err != nil {
+		return imported
+	}
+	for _, line := range lines {
+		if m := reProvenanceItem.FindStringSubmatch(line); m != nil {
+			name := strings.TrimSpace(m[1])
+			if name != "" {
+				imported[filepath.ToSlash(name)] = true
+			}
+		}
+	}
+	return imported
+}
 
 func runCheckDocs(root string, stdout, stderr io.Writer) int {
 	violations, err := checkDocs(root, defaultProvenanceDocs)
@@ -5459,20 +5487,6 @@ func runCheckDocs(root string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func resolveBenchResultEntry(root, docPath, entry string) (string, os.FileInfo, bool) {
-	docDir := filepath.Dir(docPath)
-	candidates := []string{filepath.Join(root, "bench", "results", entry)}
-	if docDir != root {
-		candidates = append([]string{filepath.Join(docDir, "bench", "results", entry)}, candidates...)
-	}
-	for _, p := range candidates {
-		if info, err := os.Stat(p); err == nil {
-			return p, info, true
-		}
-	}
-	return candidates[0], nil, false
-}
-
 func checkDocs(root string, docFiles []string) ([]string, error) {
 	var violations []string
 	seen := make(map[string]bool)
@@ -5483,12 +5497,24 @@ func checkDocs(root string, docFiles []string) ([]string, error) {
 		}
 	}
 
+	importedCache := make(map[string]map[string]bool)
+	getImported := func(resultsBase string) map[string]bool {
+		if m, ok := importedCache[resultsBase]; ok {
+			return m
+		}
+		m := loadImportedArtifacts(resultsBase)
+		importedCache[resultsBase] = m
+		return m
+	}
+
 	for _, doc := range docFiles {
 		docPath := filepath.Join(root, filepath.FromSlash(doc))
 		lines, err := fileLines(docPath)
 		if err != nil {
 			return nil, fmt.Errorf("read %s: %w", doc, err)
 		}
+		resultsBase := resolveBenchResultsBase(root, doc)
+		imported := getImported(resultsBase)
 		for i, line := range lines {
 			lineNo := i + 1
 			for _, m := range reTmpScript.FindAllStringSubmatch(line, -1) {
@@ -5497,14 +5523,23 @@ func checkDocs(root string, docFiles []string) ([]string, error) {
 			}
 			for _, m := range reBenchResultRef.FindAllStringSubmatch(line, -1) {
 				rawRef := m[0]
-				dir := strings.TrimRight(m[1], "./")
+				first := strings.TrimRight(m[1], "./")
 				sub := strings.TrimRight(m[2], "./")
 				lineSpec := m[3]
-				if dir == "" {
+				if first == "" {
 					continue
 				}
-				entryPath, info, ok := resolveBenchResultEntry(root, docPath, dir)
-				if !ok {
+				refRel := first
+				if sub != "" {
+					refRel = first + "/" + sub
+				}
+				if imported[refRel] || imported[first] {
+					add(fmt.Sprintf("%s:%d: %s: listed as an imported artifact in PROVENANCE.md", doc, lineNo, rawRef))
+				}
+
+				firstPath := filepath.Join(resultsBase, first)
+				info, err := os.Stat(firstPath)
+				if err != nil {
 					add(fmt.Sprintf("%s:%d: %s: benchmark artifact does not exist", doc, lineNo, rawRef))
 					continue
 				}
@@ -5522,13 +5557,13 @@ func checkDocs(root string, docFiles []string) ([]string, error) {
 				if !info.IsDir() {
 					if sub != "" {
 						add(fmt.Sprintf("%s:%d: %s: referenced file does not exist", doc, lineNo, rawRef))
-						continue
+					} else {
+						explicitPath = firstPath
+						addTarget(firstPath)
 					}
-					explicitPath = entryPath
-					addTarget(entryPath)
 				} else {
 					if sub != "" {
-						explicitPath = filepath.Join(entryPath, filepath.FromSlash(sub))
+						explicitPath = filepath.Join(firstPath, filepath.FromSlash(sub))
 						subInfo, err := os.Stat(explicitPath)
 						if err != nil {
 							add(fmt.Sprintf("%s:%d: %s: referenced file does not exist", doc, lineNo, rawRef))
@@ -5537,7 +5572,7 @@ func checkDocs(root string, docFiles []string) ([]string, error) {
 						}
 					}
 					for _, name := range []string{"summary.md", "README.md"} {
-						p := filepath.Join(entryPath, name)
+						p := filepath.Join(firstPath, name)
 						if subInfo, err := os.Stat(p); err == nil && !subInfo.IsDir() {
 							addTarget(p)
 						}
@@ -5552,6 +5587,11 @@ func checkDocs(root string, docFiles []string) ([]string, error) {
 					relArt := artPath
 					if rel, err := filepath.Rel(root, artPath); err == nil {
 						relArt = filepath.ToSlash(rel)
+					}
+					if relToBase, err := filepath.Rel(resultsBase, artPath); err == nil {
+						if imported[filepath.ToSlash(relToBase)] || imported[filepath.Base(artPath)] {
+							add(fmt.Sprintf("%s:%d: %s: %s is listed as an imported artifact in PROVENANCE.md", doc, lineNo, rawRef, relArt))
+						}
 					}
 
 					// 1. Dirty git tree check.
@@ -5586,6 +5626,30 @@ func checkDocs(root string, docFiles []string) ([]string, error) {
 								add(fmt.Sprintf("%s:%d: %s: %s contains \"noisy - not quoted\" rows", doc, lineNo, rawRef, relArt))
 								break
 							}
+						}
+					}
+
+					// 4. EXCEEDS 10% drift check (case-sensitive: matches the tuning harness flag, not prose).
+					if lineSpec != "" && artPath == explicitPath {
+						for _, ln := range parseLineSpec(lineSpec) {
+							if ln >= 1 && ln <= len(artLines) && strings.Contains(artLines[ln-1], "EXCEEDS 10%") {
+								add(fmt.Sprintf("%s:%d: %s: %s:%d is flagged \"EXCEEDS 10%%\"", doc, lineNo, rawRef, relArt, ln))
+							}
+						}
+					} else if lineSpec == "" {
+						for _, al := range artLines {
+							if strings.Contains(al, "EXCEEDS 10%") {
+								add(fmt.Sprintf("%s:%d: %s: %s contains \"EXCEEDS 10%%\" drift warning", doc, lineNo, rawRef, relArt))
+								break
+							}
+						}
+					}
+
+					// 5. Refused paired verdict check.
+					for _, al := range artLines {
+						if reRefusedVerdict.MatchString(al) {
+							add(fmt.Sprintf("%s:%d: %s: %s records a refused paired verdict", doc, lineNo, rawRef, relArt))
+							break
 						}
 					}
 				}
