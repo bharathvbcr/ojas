@@ -98,15 +98,34 @@ pub enum Numerics {
     Fast,
 }
 
+/// How a backend handles IEEE-754 `f32` subnormal values under
+/// [`Numerics::Exact`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SubnormalMode {
+    /// IEEE-754 subnormals are preserved (no FTZ / DAZ).
+    ///
+    /// Examples: CPU (`CpuBackend`) and CUDA (`--ftz=false`).
+    Preserve,
+    /// Hardware or driver flushes subnormal operands, intermediates, and/or
+    /// results to zero (FTZ).
+    ///
+    /// Example: Apple GPUs on Metal (`MetalBackend`), where FTZ is a hardware
+    /// property that cannot be disabled by compiler flags, and portable WGSL
+    /// (`WgpuBackend`), where the shading language permits FTZ.
+    #[default]
+    FlushToZero,
+}
+
 /// Machine-readable per-op support and [`Numerics::Exact`] coverage for a
 /// backend.
 ///
 /// Returned by [`BackendCore::capabilities`]. Every op name is an `op` method
 /// name from [`BACKEND_OP_METHODS`].
 ///
-/// Defaults fail-closed to empty slices (no ops supported, no ops exact), so a
-/// backend that omits [`BackendCore::capabilities`] cannot falsely advertise
-/// op support or [`Numerics::Exact`] semantics.
+/// Defaults fail-closed to empty slices (no ops supported, no ops exact) and
+/// [`SubnormalMode::FlushToZero`], so a backend that omits
+/// [`BackendCore::capabilities`] cannot falsely advertise op support,
+/// [`Numerics::Exact`] semantics, or IEEE-754 subnormal preservation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BackendCapabilities {
     /// Trait `op` methods supported by this backend (excluding ops that
@@ -116,15 +135,26 @@ pub struct BackendCapabilities {
     /// backend handle's active configuration. Always empty when
     /// [`BackendCore::numerics`] returns [`Numerics::Fast`].
     pub exact_ops: &'static [&'static str],
+    /// How this backend handles IEEE-754 `f32` subnormals under
+    /// [`Numerics::Exact`].
+    pub subnormals: SubnormalMode,
 }
 
 impl BackendCapabilities {
-    /// An empty, fail-closed capability descriptor (no supported or exact ops).
+    /// An empty, fail-closed capability descriptor (no supported or exact ops,
+    /// conservative [`SubnormalMode::FlushToZero`]).
     pub const fn empty() -> Self {
         Self {
             supported_ops: &[],
             exact_ops: &[],
+            subnormals: SubnormalMode::FlushToZero,
         }
+    }
+
+    /// `true` if this backend preserves IEEE-754 `f32` subnormals under
+    /// [`Numerics::Exact`].
+    pub const fn preserves_subnormals(&self) -> bool {
+        matches!(self.subnormals, SubnormalMode::Preserve)
     }
 
     /// `true` if `op` is listed in [`Self::supported_ops`].
@@ -1198,9 +1228,11 @@ pub struct PerHeadGateGrad {
 ///
 /// `bias` is added to the scores before the softmax: `F32` (or `Bf16`)
 /// `[Bb, Hb, Tqb, Tk]` with `Bb` in `{1, B}`, `Hb` in `{1, H}` and `Tqb` in
-/// `{1, Tq}`; an extent of 1 broadcasts. A bias is finite, as every operand
-/// is; a mask that hides a key is `key_lens`, `causal`, `window` or
-/// `radius`, not a large negative number.
+/// `{1, Tq}`; an extent of 1 broadcasts. By default (`allow_neg_inf_bias == false`)
+/// every bias element must be finite; setting `allow_neg_inf_bias = true`
+/// permits `-inf` entries to mask keys (emitting `0.0` output and `0.0`
+/// log-sum-exp for all-masked rows, and `0.0` bias gradient for `-inf`
+/// entries) while still rejecting `NaN` and `+inf` with [`OjasError::NonFinite`].
 ///
 /// `AttentionOpts` is not on the C ABI; build it with `..Default::default()`
 /// so a field added later does not break the call.
@@ -1224,6 +1256,44 @@ pub struct AttentionOpts<'a> {
     /// (`cu_seqlens[s] <= i < cu_seqlens[s + 1]`) attends only to keys in
     /// `cu_seqlens[s]..=i`, isolating segments completely.
     pub cu_seqlens: Option<&'a [u32]>,
+    /// Permit `-inf` entries in `bias` to mask keys (`0.0` visible, `-inf`
+    /// hidden, as in PyTorch 4D float attention masks). Defaults to `false`
+    /// so standard callers retain strict finite-bias validation. Even when
+    /// `true`, `NaN` and `+inf` in `bias` (and any non-finite value in non-bias
+    /// operands) still fail closed with [`OjasError::NonFinite`].
+    pub allow_neg_inf_bias: bool,
+}
+
+/// Options for configurable binary cross-entropy losses
+/// ([`crate::BackendModule::bce_loss_with_opts_forward`],
+/// [`crate::BackendModule::bce_with_logits_with_opts_forward`], and their
+/// backward counterparts).
+///
+/// Build with `..BceOpts::default()` so fields added later do not break callers.
+#[derive(Clone, Copy, Debug)]
+pub struct BceOpts<'a> {
+    /// Reduction mode applied across active (unmasked) elements.
+    /// Defaults to [`crate::LossReduction::Mean`].
+    pub reduction: crate::LossReduction,
+    /// Optional positive-class weight (`pos_weight >= 0`), shaped `[1]`,
+    /// `[last_dim]`, or identical to `target`. When `None`, positive terms use `1.0`.
+    pub pos_weight: Option<&'a Tensor>,
+    /// Optional per-element sample weight (`weight >= 0`), shaped identically to `target`.
+    pub weight: Option<&'a Tensor>,
+    /// Optional ignore mask (`mask >= 0`), shaped identically to `target`.
+    /// `0.0` masks (ignores) an element; positive values include it.
+    pub mask: Option<&'a Tensor>,
+}
+
+impl Default for BceOpts<'_> {
+    fn default() -> Self {
+        Self {
+            reduction: crate::LossReduction::Mean,
+            pos_weight: None,
+            weight: None,
+            mask: None,
+        }
+    }
 }
 
 /// Gradients of [`crate::BackendModule::attention_backward`].
@@ -3914,6 +3984,42 @@ pub trait BackendModule: BackendCore {
         Err(unsupported_op(self.id(), "cached_attention_forward"))
     }
 
+    /// [`crate::BackendModule::cached_attention_forward`] with an optional 4D
+    /// additive float bias mask `[Bb, Hb, Tqb, kv_len]` broadcasting to
+    /// `[B, H, Tq, kv_len]` for prefix-cached branched scoring.
+    ///
+    /// When `allow_neg_inf_bias` is `true`, `-inf` entries in `bias` mask out
+    /// the corresponding cache positions (and rows whose visible keys are all
+    /// masked emit `0.0`), while `NaN` and `+inf` still fail closed with
+    /// [`OjasError::NonFinite`]. When `bias` is `None`, matches
+    /// [`crate::BackendModule::cached_attention_forward`]. Validate with
+    /// [`cached_attention_with_bias_dims`](crate::shapes::cached_attention_with_bias_dims).
+    #[allow(clippy::too_many_arguments)]
+    fn cached_attention_forward_with_bias(
+        &self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        kv_len: usize,
+        window: Option<usize>,
+        bias: Option<&Tensor>,
+        allow_neg_inf_bias: bool,
+    ) -> Result<Tensor, OjasError> {
+        let _ = (
+            q,
+            k_cache,
+            v_cache,
+            kv_len,
+            window,
+            bias,
+            allow_neg_inf_bias,
+        );
+        Err(unsupported_op(
+            self.id(),
+            "cached_attention_forward_with_bias",
+        ))
+    }
+
     /// Write `src` (`[B, Tn, Hkv, D]`) into `cache` (`[B, Tcap, Hkv, D]`) at
     /// time positions `at..at + Tn`: position `j` goes to slot `j % Tcap`,
     /// so `Tn <= Tcap` and the cache is a ring.
@@ -3970,6 +4076,12 @@ pub trait BackendModule: BackendCore {
     /// Write `src` (`[N, Hkv, D]`) into a paged KV cache pool (`[num_blocks, block_size, Hkv, D]`)
     /// at the flat physical slots given by `slot_mapping` (`[N]` `U32`, where slot `s` maps to
     /// block `s / block_size`, offset `s % block_size`). `cache_pool` must be uniquely owned.
+    ///
+    /// If `slot_mapping` contains duplicate slot indices, writes follow deterministic
+    /// last-writer-wins order: the highest token index `t` targeting a given slot wins across
+    /// the entire `[Hkv, D]` row with no torn writes. Any slot index `>= num_blocks * block_size`
+    /// fails with [`OjasError::OutOfRange`] before any pool write occurs.
+    ///
     /// Validated by [`crate::shapes::paged_kv_cache_write_dims`].
     fn paged_kv_cache_write(
         &self,
@@ -3979,6 +4091,20 @@ pub trait BackendModule: BackendCore {
     ) -> Result<(), OjasError> {
         let _ = (cache_pool, src, slot_mapping);
         Err(unsupported_op(self.id(), "paged_kv_cache_write"))
+    }
+
+    /// Copy whole physical blocks inside a paged KV cache pool (`[num_blocks, block_size, Hkv, D]`)
+    /// according to `block_mapping` (`[num_pairs, 2]` `U32`, where each row is
+    /// `[src_block, dst_block]`). `cache_pool` must be uniquely owned, all destination blocks must
+    /// be distinct, and no destination block may appear as a source block.
+    /// Validated by [`crate::shapes::paged_kv_copy_blocks_dims`].
+    fn paged_kv_copy_blocks(
+        &self,
+        cache_pool: &mut Tensor,
+        block_mapping: &Tensor,
+    ) -> Result<(), OjasError> {
+        let _ = (cache_pool, block_mapping);
+        Err(unsupported_op(self.id(), "paged_kv_copy_blocks"))
     }
 
     /// Causal paged attention over ragged query batches `q` (`[total_q, H, D]`, `F32`) reading
@@ -4129,41 +4255,135 @@ pub trait BackendModule: BackendCore {
     }
 
     /// Scalar `[1]` binary cross-entropy `-mean(target * ln(pred) + (1 - target) * ln(1 - pred))`.
+    /// Delegates to [`Self::bce_loss_with_opts_forward`] with unweighted
+    /// [`crate::LossReduction::Mean`].
     /// Refuses out-of-domain inputs with [`OjasError::OutOfRange`] or [`OjasError::NonFinite`].
     /// [`crate::shapes::bce_loss_forward_dims`] validates.
     fn bce_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
-        let _ = (pred, target);
-        Err(unsupported_op(self.id(), "bce_loss_forward"))
+        self.bce_loss_with_opts_forward(pred, target, BceOpts::default())
+            .map_err(|e| match e {
+                OjasError::Unsupported {
+                    op: "bce_loss_with_opts_forward",
+                    ..
+                } => unsupported_op(self.id(), "bce_loss_forward"),
+                other => other,
+            })
     }
 
     /// Gradient of [`Self::bce_loss_forward`] w.r.t. `pred`: `(pred - target) / (pred * (1 - pred) * N)`.
+    /// Delegates to [`Self::bce_loss_with_opts_backward`] with unweighted
+    /// [`crate::LossReduction::Mean`].
     /// [`crate::shapes::bce_loss_backward_dims`] validates.
     fn bce_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
-        let _ = (pred, target);
-        Err(unsupported_op(self.id(), "bce_loss_backward"))
+        self.bce_loss_with_opts_backward(pred, target, None, BceOpts::default())
+            .map_err(|e| match e {
+                OjasError::Unsupported {
+                    op: "bce_loss_with_opts_backward",
+                    ..
+                } => unsupported_op(self.id(), "bce_loss_backward"),
+                other => other,
+            })
+    }
+
+    /// Configurable binary cross-entropy loss supporting [`BceOpts`]
+    /// (`pos_weight`, per-element `weight`, ignore `mask`, and [`crate::LossReduction`]).
+    /// All-masked reductions under [`crate::LossReduction::Mean`] return [`OjasError::NonFinite`].
+    /// [`crate::shapes::bce_loss_with_opts_forward_dims`] validates.
+    fn bce_loss_with_opts_forward(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        opts: BceOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        let _ = (pred, target, opts);
+        Err(unsupported_op(self.id(), "bce_loss_with_opts_forward"))
+    }
+
+    /// Gradient of [`Self::bce_loss_with_opts_forward`] w.r.t. `pred`.
+    /// When `grad_output` is `None`, an upstream gradient of `1.0` is used.
+    /// [`crate::shapes::bce_loss_with_opts_backward_dims`] validates.
+    fn bce_loss_with_opts_backward(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        grad_output: Option<&Tensor>,
+        opts: BceOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        let _ = (pred, target, grad_output, opts);
+        Err(unsupported_op(self.id(), "bce_loss_with_opts_backward"))
     }
 
     /// Scalar `[1]` numerically stable binary cross-entropy from logits:
     /// `mean(max(x, 0) - x * t + ln(1 + exp(-|x|)))`.
+    /// Delegates to [`Self::bce_with_logits_with_opts_forward`] with unweighted
+    /// [`crate::LossReduction::Mean`].
     /// [`crate::shapes::bce_with_logits_forward_dims`] validates.
     fn bce_with_logits_forward(
         &self,
         logits: &Tensor,
         target: &Tensor,
     ) -> Result<Tensor, OjasError> {
-        let _ = (logits, target);
-        Err(unsupported_op(self.id(), "bce_with_logits_forward"))
+        self.bce_with_logits_with_opts_forward(logits, target, BceOpts::default())
+            .map_err(|e| match e {
+                OjasError::Unsupported {
+                    op: "bce_with_logits_with_opts_forward",
+                    ..
+                } => unsupported_op(self.id(), "bce_with_logits_forward"),
+                other => other,
+            })
     }
 
     /// Gradient of [`Self::bce_with_logits_forward`] w.r.t. `logits`: `(sigmoid(x) - t) / N`.
+    /// Delegates to [`Self::bce_with_logits_with_opts_backward`] with unweighted
+    /// [`crate::LossReduction::Mean`].
     /// [`crate::shapes::bce_with_logits_backward_dims`] validates.
     fn bce_with_logits_backward(
         &self,
         logits: &Tensor,
         target: &Tensor,
     ) -> Result<Tensor, OjasError> {
-        let _ = (logits, target);
-        Err(unsupported_op(self.id(), "bce_with_logits_backward"))
+        self.bce_with_logits_with_opts_backward(logits, target, None, BceOpts::default())
+            .map_err(|e| match e {
+                OjasError::Unsupported {
+                    op: "bce_with_logits_with_opts_backward",
+                    ..
+                } => unsupported_op(self.id(), "bce_with_logits_backward"),
+                other => other,
+            })
+    }
+
+    /// Configurable numerically stable binary cross-entropy from logits supporting [`BceOpts`]
+    /// (`pos_weight`, per-element `weight`, ignore `mask`, and [`crate::LossReduction`]).
+    /// All-masked reductions under [`crate::LossReduction::Mean`] return [`OjasError::NonFinite`].
+    /// [`crate::shapes::bce_with_logits_with_opts_forward_dims`] validates.
+    fn bce_with_logits_with_opts_forward(
+        &self,
+        logits: &Tensor,
+        target: &Tensor,
+        opts: BceOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        let _ = (logits, target, opts);
+        Err(unsupported_op(
+            self.id(),
+            "bce_with_logits_with_opts_forward",
+        ))
+    }
+
+    /// Gradient of [`Self::bce_with_logits_with_opts_forward`] w.r.t. `logits`.
+    /// When `grad_output` is `None`, an upstream gradient of `1.0` is used.
+    /// [`crate::shapes::bce_with_logits_with_opts_backward_dims`] validates.
+    fn bce_with_logits_with_opts_backward(
+        &self,
+        logits: &Tensor,
+        target: &Tensor,
+        grad_output: Option<&Tensor>,
+        opts: BceOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        let _ = (logits, target, grad_output, opts);
+        Err(unsupported_op(
+            self.id(),
+            "bce_with_logits_with_opts_backward",
+        ))
     }
 
     /// Elementwise numerically stable `log(sigmoid(x)) = min(x, 0) - ln(1 + exp(-|x|))`.
@@ -4796,8 +5016,12 @@ macro_rules! with_backend_methods {
             op fn matmul_backward(&self, a: &$crate::Tensor, b: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<($crate::Tensor, $crate::Tensor), $crate::OjasError>;
             op fn bce_loss_forward(&self, pred: &$crate::Tensor, target: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn bce_loss_backward(&self, pred: &$crate::Tensor, target: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn bce_loss_with_opts_forward(&self, pred: &$crate::Tensor, target: &$crate::Tensor, opts: $crate::BceOpts<'_>) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn bce_loss_with_opts_backward(&self, pred: &$crate::Tensor, target: &$crate::Tensor, grad_output: Option<&$crate::Tensor>, opts: $crate::BceOpts<'_>) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn bce_with_logits_forward(&self, logits: &$crate::Tensor, target: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn bce_with_logits_backward(&self, logits: &$crate::Tensor, target: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn bce_with_logits_with_opts_forward(&self, logits: &$crate::Tensor, target: &$crate::Tensor, opts: $crate::BceOpts<'_>) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn bce_with_logits_with_opts_backward(&self, logits: &$crate::Tensor, target: &$crate::Tensor, grad_output: Option<&$crate::Tensor>, opts: $crate::BceOpts<'_>) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn log_sigmoid_forward(&self, input: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn log_sigmoid_backward(&self, input: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn kl_div_forward(&self, log_probs: &$crate::Tensor, targets: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
@@ -4806,10 +5030,12 @@ macro_rules! with_backend_methods {
             op fn nll_loss_backward(&self, log_probs: &$crate::Tensor, targets: &$crate::Tensor, ignore_index: Option<u32>) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn linear_cross_entropy_mean(&self, input: &$crate::Tensor, weight: &$crate::Tensor, targets: &$crate::Tensor, ignore_index: Option<u32>, chunk: $crate::CeChunk, grads: $crate::CeGrads) -> Result<$crate::LinearCe, $crate::OjasError>;
             op fn cached_attention_forward(&self, q: &$crate::Tensor, k_cache: &$crate::Tensor, v_cache: &$crate::Tensor, kv_len: usize, window: Option<usize>) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn cached_attention_forward_with_bias(&self, q: &$crate::Tensor, k_cache: &$crate::Tensor, v_cache: &$crate::Tensor, kv_len: usize, window: Option<usize>, bias: Option<&$crate::Tensor>, allow_neg_inf_bias: bool) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn kv_cache_write(&self, cache: &mut $crate::Tensor, src: &$crate::Tensor, at: usize) -> Result<(), $crate::OjasError>;
             op fn dequant_affine_bf16(&self, packed: &$crate::Tensor, scales: &$crate::Tensor, biases: &$crate::Tensor, spec: $crate::AffineSpec) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn dequant_fp8_bf16(&self, data: &$crate::Tensor, scales: &$crate::Tensor, spec: $crate::Fp8Spec) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn paged_kv_cache_write(&self, cache_pool: &mut $crate::Tensor, src: &$crate::Tensor, slot_mapping: &$crate::Tensor) -> Result<(), $crate::OjasError>;
+            op fn paged_kv_copy_blocks(&self, cache_pool: &mut $crate::Tensor, block_mapping: &$crate::Tensor) -> Result<(), $crate::OjasError>;
             op fn paged_attention_forward(&self, q: &$crate::Tensor, k_pool: &$crate::Tensor, v_pool: &$crate::Tensor, block_tables: &$crate::Tensor, context_lens: &$crate::Tensor, query_offsets: &$crate::Tensor, window: Option<usize>) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn linear_q_forward(&self, input: &$crate::Tensor, packed: &$crate::Tensor, scales: &$crate::Tensor, biases: &$crate::Tensor, spec: $crate::AffineSpec) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn linear_q_backward_input(&self, input: &$crate::Tensor, packed: &$crate::Tensor, scales: &$crate::Tensor, biases: &$crate::Tensor, spec: $crate::AffineSpec, grad_output: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
@@ -5075,10 +5301,12 @@ macro_rules! emit_in_group {
     (module, cross_entropy_mean_backward, $($then:tt)*) => { $($then)* };
     (module, linear_cross_entropy_mean, $($then:tt)*) => { $($then)* };
     (module, cached_attention_forward, $($then:tt)*) => { $($then)* };
+    (module, cached_attention_forward_with_bias, $($then:tt)*) => { $($then)* };
     (module, kv_cache_write, $($then:tt)*) => { $($then)* };
     (module, dequant_affine_bf16, $($then:tt)*) => { $($then)* };
     (module, dequant_fp8_bf16, $($then:tt)*) => { $($then)* };
     (module, paged_kv_cache_write, $($then:tt)*) => { $($then)* };
+    (module, paged_kv_copy_blocks, $($then:tt)*) => { $($then)* };
     (module, paged_attention_forward, $($then:tt)*) => { $($then)* };
     (module, linear_q_forward, $($then:tt)*) => { $($then)* };
     (module, linear_q_backward_input, $($then:tt)*) => { $($then)* };
@@ -5092,8 +5320,12 @@ macro_rules! emit_in_group {
     (module, matmul_backward, $($then:tt)*) => { $($then)* };
     (module, bce_loss_forward, $($then:tt)*) => { $($then)* };
     (module, bce_loss_backward, $($then:tt)*) => { $($then)* };
+    (module, bce_loss_with_opts_forward, $($then:tt)*) => { $($then)* };
+    (module, bce_loss_with_opts_backward, $($then:tt)*) => { $($then)* };
     (module, bce_with_logits_forward, $($then:tt)*) => { $($then)* };
     (module, bce_with_logits_backward, $($then:tt)*) => { $($then)* };
+    (module, bce_with_logits_with_opts_forward, $($then:tt)*) => { $($then)* };
+    (module, bce_with_logits_with_opts_backward, $($then:tt)*) => { $($then)* };
     (module, log_sigmoid_forward, $($then:tt)*) => { $($then)* };
     (module, log_sigmoid_backward, $($then:tt)*) => { $($then)* };
     (module, kl_div_forward, $($then:tt)*) => { $($then)* };
@@ -6080,6 +6312,7 @@ pub(crate) mod tests {
             BackendCapabilities {
                 supported_ops: &["linear_forward"],
                 exact_ops: &[],
+                subnormals: SubnormalMode::FlushToZero,
             }
         }
         fn bf16_operands(&self) -> bool {
@@ -6355,8 +6588,12 @@ pub(crate) mod tests {
             op(backend.matmul_backward(&t, &t, &t)),
             op(backend.bce_loss_forward(&t, &t)),
             op(backend.bce_loss_backward(&t, &t)),
+            op(backend.bce_loss_with_opts_forward(&t, &t, BceOpts::default())),
+            op(backend.bce_loss_with_opts_backward(&t, &t, None, BceOpts::default())),
             op(backend.bce_with_logits_forward(&t, &t)),
             op(backend.bce_with_logits_backward(&t, &t)),
+            op(backend.bce_with_logits_with_opts_forward(&t, &t, BceOpts::default())),
+            op(backend.bce_with_logits_with_opts_backward(&t, &t, None, BceOpts::default())),
             op(backend.log_sigmoid_forward(&t)),
             op(backend.log_sigmoid_backward(&t, &t)),
             op(backend.kl_div_forward(&t, &t)),
@@ -6365,10 +6602,12 @@ pub(crate) mod tests {
             op(backend.nll_loss_backward(&t, &t, None)),
             op(backend.linear_cross_entropy_mean(&t, &t, &t, None, chunk, CeGrads::BOTH)),
             op(backend.cached_attention_forward(&t, &t, &t, 1, None)),
+            op(backend.cached_attention_forward_with_bias(&t, &t, &t, 1, None, None, false)),
             op(backend.kv_cache_write(&mut m, &t, 0)),
             op(backend.dequant_affine_bf16(&t, &t, &t, crate::AffineSpec::q8())),
             op(backend.dequant_fp8_bf16(&t, &t, crate::Fp8Spec::g64())),
             op(backend.paged_kv_cache_write(&mut m, &t, &t)),
+            op(backend.paged_kv_copy_blocks(&mut m, &t)),
             op(backend.paged_attention_forward(&t, &t, &t, &t, &t, &t, None)),
             op(backend.linear_q_forward(&t, &t, &t, &t, crate::AffineSpec::q8())),
             op(backend.linear_q_backward_input(&t, &t, &t, &t, crate::AffineSpec::q8(), &t)),
@@ -6550,8 +6789,12 @@ pub(crate) mod tests {
             "matmul_backward",
             "bce_loss_forward",
             "bce_loss_backward",
+            "bce_loss_with_opts_forward",
+            "bce_loss_with_opts_backward",
             "bce_with_logits_forward",
             "bce_with_logits_backward",
+            "bce_with_logits_with_opts_forward",
+            "bce_with_logits_with_opts_backward",
             "log_sigmoid_forward",
             "log_sigmoid_backward",
             "kl_div_forward",
@@ -6560,10 +6803,12 @@ pub(crate) mod tests {
             "nll_loss_backward",
             "linear_cross_entropy_mean",
             "cached_attention_forward",
+            "cached_attention_forward_with_bias",
             "kv_cache_write",
             "dequant_affine_bf16",
             "dequant_fp8_bf16",
             "paged_kv_cache_write",
+            "paged_kv_copy_blocks",
             "paged_attention_forward",
             "linear_q_forward",
             "linear_q_backward_input",
@@ -6619,6 +6864,7 @@ pub(crate) mod tests {
             BackendCapabilities {
                 supported_ops: &["linear_forward"],
                 exact_ops: &[],
+                subnormals: SubnormalMode::FlushToZero,
             }
         );
         assert!(backend.bf16_operands(), "bf16_operands did not reach inner");
@@ -6814,10 +7060,12 @@ pub(crate) mod tests {
                     "cross_entropy_mean_backward",
                     "linear_cross_entropy_mean",
                     "cached_attention_forward",
+                    "cached_attention_forward_with_bias",
                     "kv_cache_write",
                     "dequant_affine_bf16",
                     "dequant_fp8_bf16",
                     "paged_kv_cache_write",
+                    "paged_kv_copy_blocks",
                     "paged_attention_forward",
                     "linear_q_forward",
                     "linear_q_backward_input",
@@ -6831,8 +7079,12 @@ pub(crate) mod tests {
                     "matmul_backward",
                     "bce_loss_forward",
                     "bce_loss_backward",
+                    "bce_loss_with_opts_forward",
+                    "bce_loss_with_opts_backward",
                     "bce_with_logits_forward",
                     "bce_with_logits_backward",
+                    "bce_with_logits_with_opts_forward",
+                    "bce_with_logits_with_opts_backward",
                     "log_sigmoid_forward",
                     "log_sigmoid_backward",
                     "kl_div_forward",
@@ -7071,6 +7323,12 @@ pub(crate) mod tests {
                 .map(drop),
             "cached_attention_forward",
         );
+        refused(
+            backend
+                .cached_attention_forward_with_bias(&q, &q, &q, 1, None, None, false)
+                .map(drop),
+            "cached_attention_forward_with_bias",
+        );
         let mut cache = Tensor::from_f32(&[7.0; 8], &[1, 2, 1, 4], &budget).unwrap();
         refused(backend.kv_cache_write(&mut cache, &q, 0), "kv_cache_write");
         let codes = Tensor::from_u32(&[0; 16], &[1, 16], &budget).unwrap();
@@ -7094,6 +7352,11 @@ pub(crate) mod tests {
         refused(
             backend.paged_kv_cache_write(&mut pool, &src_p, &slots),
             "paged_kv_cache_write",
+        );
+        let bm = Tensor::from_u32(&[0, 0], &[1, 2], &budget).unwrap();
+        refused(
+            backend.paged_kv_copy_blocks(&mut pool, &bm),
+            "paged_kv_copy_blocks",
         );
         let bt = Tensor::from_u32(&[0], &[1, 1], &budget).unwrap();
         let cl = Tensor::from_u32(&[1], &[1], &budget).unwrap();
@@ -7435,12 +7698,36 @@ pub(crate) mod tests {
             "bce_loss_backward",
         );
         refused(
+            backend
+                .bce_loss_with_opts_forward(&x, &x, BceOpts::default())
+                .map(drop),
+            "bce_loss_with_opts_forward",
+        );
+        refused(
+            backend
+                .bce_loss_with_opts_backward(&x, &x, None, BceOpts::default())
+                .map(drop),
+            "bce_loss_with_opts_backward",
+        );
+        refused(
             backend.bce_with_logits_forward(&x, &x).map(drop),
             "bce_with_logits_forward",
         );
         refused(
             backend.bce_with_logits_backward(&x, &x).map(drop),
             "bce_with_logits_backward",
+        );
+        refused(
+            backend
+                .bce_with_logits_with_opts_forward(&x, &x, BceOpts::default())
+                .map(drop),
+            "bce_with_logits_with_opts_forward",
+        );
+        refused(
+            backend
+                .bce_with_logits_with_opts_backward(&x, &x, None, BceOpts::default())
+                .map(drop),
+            "bce_with_logits_with_opts_backward",
         );
         refused(
             backend.log_sigmoid_forward(&x).map(drop),

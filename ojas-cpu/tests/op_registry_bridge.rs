@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use ojas_core::{
     f16_to_f32, f32_to_f16, f32_to_fp8_e4m3, f32_to_fp8_e5m2, fp8_e4m3_to_f32, fp8_e5m2_to_f32,
-    BackendFloat, BackendId, Budget, Conv3dParams, DType, LossReduction, Numerics, OjasError,
-    OpKind, OpRegistry, OpSpec, RnnNonlinearity, Tensor,
+    BackendFloat, BackendId, BackendModule, Budget, Conv3dParams, DType, LossReduction, Numerics,
+    OjasError, OpKind, OpRegistry, OpSpec, RnnNonlinearity, Tensor,
 };
 use ojas_cpu::{CpuBackend, OneDnnBridge};
 
@@ -708,5 +708,185 @@ fn recurrent_ops_preserve_validation_and_shape_error_messages() {
             )
             .unwrap_err();
         assert_shape_error(bad_weights, expected_op, weight_msg);
+    }
+}
+
+#[test]
+fn bridge_bce_matches_exact_golden_bits_and_refuses_invalid_probabilities() {
+    let budget = Budget::new(1 << 20);
+    let reg = registry_with_onednn();
+
+    // Valid inputs including non-singular boundaries (0.0 with 0.0, 1.0 with 1.0).
+    let pred = Tensor::from_f32(&[0.2, 0.8, 0.5, 0.125, 0.0, 1.0], &[6], &budget).unwrap();
+    let target = Tensor::from_f32(&[0.0, 1.0, 0.5, 0.75, 0.0, 1.0], &[6], &budget).unwrap();
+
+    // Mean reduction must match CpuBackend::bce_loss_forward bit-for-bit across thread counts.
+    let bridge_mean = reg
+        .dispatch(
+            BackendId::Cpu,
+            &budget,
+            &OpSpec::BceLoss {
+                reduction: LossReduction::Mean,
+            },
+            &[pred.clone(), target.clone()],
+        )
+        .unwrap();
+    let bridge_mean_bits: Vec<u32> = bridge_mean.outputs[0]
+        .to_f32_vec()
+        .unwrap()
+        .into_iter()
+        .map(f32::to_bits)
+        .collect();
+
+    for threads in [1usize, 2, 4] {
+        let cpu = CpuBackend::with_threads(budget.clone(), threads)
+            .unwrap()
+            .with_numerics(Numerics::Exact);
+        let cpu_mean_bits: Vec<u32> = cpu
+            .bce_loss_forward(&pred, &target)
+            .unwrap()
+            .to_f32_vec()
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect();
+        assert_eq!(
+            bridge_mean_bits, cpu_mean_bits,
+            "OneDnnBridge BceLoss(Mean) must match CpuBackend bit-for-bit ({threads} threads)"
+        );
+    }
+
+    // Sum and None reductions preserve exact pure-f64 ln_f64 bits and output dtypes/shapes.
+    let bridge_sum = reg
+        .dispatch(
+            BackendId::Cpu,
+            &budget,
+            &OpSpec::BceLoss {
+                reduction: LossReduction::Sum,
+            },
+            &[pred.clone(), target.clone()],
+        )
+        .unwrap();
+    assert_eq!(bridge_sum.outputs[0].shape(), &[1]);
+    assert_eq!(bridge_sum.outputs[0].dtype(), DType::F32);
+
+    let bridge_none = reg
+        .dispatch(
+            BackendId::Cpu,
+            &budget,
+            &OpSpec::BceLoss {
+                reduction: LossReduction::None,
+            },
+            &[pred.clone(), target.clone()],
+        )
+        .unwrap();
+    assert_eq!(bridge_none.outputs[0].shape(), &[6]);
+    assert_eq!(bridge_none.outputs[0].dtype(), DType::F32);
+
+    let bridge_sum_bits: Vec<u32> = bridge_sum.outputs[0]
+        .to_f32_vec()
+        .unwrap()
+        .into_iter()
+        .map(f32::to_bits)
+        .collect();
+    let bridge_none_bits: Vec<u32> = bridge_none.outputs[0]
+        .to_f32_vec()
+        .unwrap()
+        .into_iter()
+        .map(f32::to_bits)
+        .collect();
+
+    const GOLDEN_MEAN: [u32; 1] = [0x3ee9_2a27];
+    const GOLDEN_SUM: [u32; 1] = [0x402e_df9d];
+    const GOLDEN_NONE: [u32; 6] = [
+        0x3e64_7fbe,
+        0x3e64_7fbd,
+        0x3f31_7218,
+        0x3fcb_e63f,
+        0x8000_0000,
+        0x8000_0000,
+    ];
+    assert_eq!(bridge_mean_bits, GOLDEN_MEAN);
+    assert_eq!(bridge_sum_bits, GOLDEN_SUM);
+    assert_eq!(bridge_none_bits, GOLDEN_NONE);
+
+    // Out-of-range pred or target must fail closed with OjasError::OutOfRange (never silently clamp).
+    let valid = Tensor::from_f32(&[0.5, 0.5], &[2], &budget).unwrap();
+    for (label, p, t) in [
+        (
+            "pred < 0",
+            Tensor::from_f32(&[-0.01, 0.5], &[2], &budget).unwrap(),
+            valid.clone(),
+        ),
+        (
+            "pred > 1",
+            Tensor::from_f32(&[0.5, 1.01], &[2], &budget).unwrap(),
+            valid.clone(),
+        ),
+        (
+            "target < 0",
+            valid.clone(),
+            Tensor::from_f32(&[-0.1, 0.5], &[2], &budget).unwrap(),
+        ),
+        (
+            "target > 1",
+            valid.clone(),
+            Tensor::from_f32(&[0.5, 1.2], &[2], &budget).unwrap(),
+        ),
+    ] {
+        let err = reg
+            .dispatch(
+                BackendId::Cpu,
+                &budget,
+                &OpSpec::BceLoss {
+                    reduction: LossReduction::Mean,
+                },
+                &[p, t],
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, OjasError::OutOfRange { .. }),
+            "{label}: expected OjasError::OutOfRange, got {err:?}"
+        );
+    }
+
+    // Singular boundaries (pred == 0 with target > 0, pred == 1 with target < 1) and
+    // non-finite inputs must fail closed with OjasError::NonFinite.
+    for (label, p, t) in [
+        (
+            "pred == 0, target > 0",
+            Tensor::from_f32(&[0.0, 0.5], &[2], &budget).unwrap(),
+            valid.clone(),
+        ),
+        (
+            "pred == 1, target < 1",
+            Tensor::from_f32(&[1.0, 0.5], &[2], &budget).unwrap(),
+            valid.clone(),
+        ),
+        (
+            "pred == NaN",
+            Tensor::from_f32(&[f32::NAN, 0.5], &[2], &budget).unwrap(),
+            valid.clone(),
+        ),
+        (
+            "target == Inf",
+            valid.clone(),
+            Tensor::from_f32(&[f32::INFINITY, 0.5], &[2], &budget).unwrap(),
+        ),
+    ] {
+        let err = reg
+            .dispatch(
+                BackendId::Cpu,
+                &budget,
+                &OpSpec::BceLoss {
+                    reduction: LossReduction::Mean,
+                },
+                &[p, t],
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, OjasError::NonFinite { .. }),
+            "{label}: expected OjasError::NonFinite, got {err:?}"
+        );
     }
 }

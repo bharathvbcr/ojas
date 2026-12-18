@@ -22,7 +22,8 @@ mod ir_lower;
 mod memory;
 
 pub use backend::{
-    GdnWgpuKernel, WgpuBackend, GDN_WGPU_PRODUCTION, WGPU_SUPPORTED_OPS, WGPU_TOPK_MAX_K,
+    GdnWgpuKernel, WgpuBackend, GDN_WGPU_PRODUCTION, WGPU_EXACT_OPS, WGPU_SUPPORTED_OPS,
+    WGPU_TOPK_MAX_K,
 };
 pub use context::{
     drop_stats, process_memory_stats, CacheStats, CancelPoll, DropStats, WgpuBuffer, WgpuContext,

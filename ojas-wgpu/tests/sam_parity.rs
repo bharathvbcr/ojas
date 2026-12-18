@@ -307,6 +307,7 @@ fn general_attention_variants_match_cpu() {
             bias: Some(&bias),
             key_lens: Some(&lens),
             cu_seqlens: None,
+            allow_neg_inf_bias: false,
         };
         let copts = AttentionOpts {
             bias: Some(&hbias),
@@ -348,6 +349,7 @@ fn general_attention_variants_match_cpu() {
             bias: None,
             key_lens: None,
             cu_seqlens: None,
+            allow_neg_inf_bias: false,
         };
         let (cy, clse) = c.attention_forward_saving(&hq, &hk, &hv, opts).unwrap();
         let (gy, glse) = g.attention_forward_saving(&q, &k, &v, opts).unwrap();
@@ -379,6 +381,7 @@ fn general_attention_variants_match_cpu() {
             bias: Some(&bias),
             key_lens: None,
             cu_seqlens: None,
+            allow_neg_inf_bias: false,
         };
         let copts = AttentionOpts {
             bias: Some(&hbias),
@@ -733,6 +736,7 @@ fn sam_backward_ops_are_bit_deterministic() {
         bias: None,
         key_lens: None,
         cu_seqlens: None,
+        allow_neg_inf_bias: false,
     };
     let (ay, alse) = g.attention_forward_saving(&q, &k, &v, opts).unwrap();
     let a1 = g
@@ -914,6 +918,7 @@ fn e2e_transformer_block_training_matches_cpu() {
         bias: None,
         key_lens: None,
         cu_seqlens: None,
+        allow_neg_inf_bias: false,
     };
     let lr = 0.03;
     for _ in 0..3 {
@@ -1380,6 +1385,93 @@ fn l2_norm_bwd_and_bn_running_var_report_real_nonfinite_faults() {
         let dy = g.upload(&t(&[1.0, 1.0], &[2])).unwrap();
         let _ = g.gelu_tanh_backward(&x, &dy).unwrap();
         assert_eq!(nonfinite_op(g.sync()), "gelu_tanh_backward");
+        g.sync().expect("fault reported once");
+    }
+}
+
+#[test]
+fn wgpu_attention_neg_inf_bias_masking_parity_and_faults() {
+    let g = gpu();
+    let c = cpu();
+    let (b, h, hkv, tq, tk, d) = (1, 4, 2, 5, 5, 8);
+    let hq = host(901, &[b, h, tq, d]);
+    let hk = host(902, &[b, hkv, tk, d]);
+    let hv = host(903, &[b, hkv, tk, d]);
+    let hdy = host(904, &[b, h, tq, d]);
+    // Branched mask with row 4 completely masked (-inf).
+    let mut mask = vec![f32::NEG_INFINITY; tq * tk];
+    mask[0] = 0.0;
+    mask[tk] = 0.0;
+    mask[tk + 1] = 0.1;
+    mask[2 * tk] = 0.0;
+    mask[2 * tk + 2] = -0.2;
+    mask[3 * tk] = 0.0;
+    mask[3 * tk + 1] = 0.05;
+    mask[3 * tk + 3] = 0.2;
+    let budget = Budget::new(16 * 1024 * 1024);
+    let hbias = Tensor::from_f32(&mask, &[1, 1, tq, tk], &budget).unwrap();
+
+    let q = g.upload(&hq).unwrap();
+    let k = g.upload(&hk).unwrap();
+    let v = g.upload(&hv).unwrap();
+    let dy = g.upload(&hdy).unwrap();
+    let bias = g.upload(&hbias).unwrap();
+
+    // 1. Default allow_neg_inf_bias = false faults on -inf.
+    let def_opts = AttentionOpts {
+        bias: Some(&bias),
+        ..AttentionOpts::default()
+    };
+    let _ = g.attention_forward(&q, &k, &v, def_opts).unwrap();
+    assert!(matches!(g.sync(), Err(OjasError::NonFinite { .. })));
+    g.sync().expect("fault reported once");
+
+    // 2. Opt-in allow_neg_inf_bias = true matches CPU for forward, lse, and backward (including dbias).
+    let copts = AttentionOpts {
+        bias: Some(&hbias),
+        allow_neg_inf_bias: true,
+        ..AttentionOpts::default()
+    };
+    let gopts = AttentionOpts {
+        bias: Some(&bias),
+        allow_neg_inf_bias: true,
+        ..AttentionOpts::default()
+    };
+    let (cy, clse) = c.attention_forward_saving(&hq, &hk, &hv, copts).unwrap();
+    let (gy, glse) = g.attention_forward_saving(&q, &k, &v, gopts).unwrap();
+    close("neg_inf_bias.fwd", &gy, &cy);
+    close("neg_inf_bias.lse", &glse, &clse);
+
+    let cg = c
+        .attention_backward(&hq, &hk, &hv, &cy, &clse, &hdy, copts, true)
+        .unwrap();
+    let gg = g
+        .attention_backward(&q, &k, &v, &gy, &glse, &dy, gopts, true)
+        .unwrap();
+    close("neg_inf_bias.dq", &gg.q, &cg.q);
+    close("neg_inf_bias.dk", &gg.k, &cg.k);
+    close("neg_inf_bias.dv", &gg.v, &cg.v);
+    close(
+        "neg_inf_bias.dbias",
+        gg.bias.as_ref().unwrap(),
+        cg.bias.as_ref().unwrap(),
+    );
+
+    // 3. NaN and +inf still fault even when allow_neg_inf_bias = true (including masked-out causal positions).
+    for bad in [f32::NAN, f32::INFINITY] {
+        let mut bad_mask = mask.clone();
+        bad_mask[1] = bad;
+        let gbad = g
+            .upload(&Tensor::from_f32(&bad_mask, &[1, 1, tq, tk], &budget).unwrap())
+            .unwrap();
+        let bad_opts = AttentionOpts {
+            causal: true,
+            bias: Some(&gbad),
+            allow_neg_inf_bias: true,
+            ..AttentionOpts::default()
+        };
+        let _ = g.attention_forward(&q, &k, &v, bad_opts).unwrap();
+        assert!(matches!(g.sync(), Err(OjasError::NonFinite { .. })));
         g.sync().expect("fault reported once");
     }
 }
