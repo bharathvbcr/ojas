@@ -304,6 +304,8 @@ fn disable_fp_contract(src: &Path) -> bool {
         "emeans.metal",
         // Typed ring/paged KV attention without FMA contraction drift.
         "kv_paged.metal",
+        // Fixed-order safe-math Numerics::Exact non-GEMM kernels (never in FAST_MATH_ALLOWLIST).
+        "exact_ops.metal",
     ];
     src.file_name()
         .and_then(|name| name.to_str())

@@ -4,7 +4,7 @@
 
 use ojas_core::{
     AdamWConfig, BackendCore, BackendFloat, BackendModule, BackendOptim, Budget, DType, Numerics,
-    OjasError, SubnormalMode, Tensor,
+    OjasError, SubnormalMode, Tensor, CORE_EXACT_OPS,
 };
 use ojas_cpu::CpuBackend;
 use ojas_test_support::skip::{open_or_skip, Gpu};
@@ -54,6 +54,11 @@ fn wgpu_exact_core_ops_match_cpu_exact_bit_for_bit() {
     assert_eq!(gpu.capabilities().exact_ops, WGPU_EXACT_OPS);
     assert_eq!(gpu.capabilities().subnormals, SubnormalMode::FlushToZero);
     assert_eq!(cpu.capabilities().subnormals, SubnormalMode::Preserve);
+    assert!(
+        gpu.capabilities().non_exact_ops(CORE_EXACT_OPS).is_empty(),
+        "WgpuBackend missing CORE_EXACT_OPS: {:?}",
+        gpu.capabilities().non_exact_ops(CORE_EXACT_OPS)
+    );
 
     // 1. GEMM: linear_forward, linear_backward, linear_bias_forward
     let x_h = Tensor::from_f32(&data(7 * 19, 1), &[7, 19], &budget).unwrap();
@@ -143,6 +148,8 @@ fn wgpu_exact_core_ops_match_cpu_exact_bit_for_bit() {
     let q_d = gpu.upload(&q_h).unwrap();
     let k_d = gpu.upload(&k_h).unwrap();
     let v_d = gpu.upload(&v_h).unwrap();
+    let sdpa_gy_h = Tensor::from_f32(&data(2 * 4 * 9 * 16, 33), &[2, 4, 9, 16], &budget).unwrap();
+    let sdpa_gy_d = gpu.upload(&sdpa_gy_h).unwrap();
 
     for window in [None, Some(4)] {
         let (out_cpu, lse_cpu) = cpu.causal_sdpa_forward(&q_h, &k_h, &v_h, window).unwrap();
@@ -156,6 +163,27 @@ fn wgpu_exact_core_ops_match_cpu_exact_bit_for_bit() {
             &format!("causal_sdpa_forward({window:?}).lse"),
             &gpu.download(&lse_d).unwrap(),
             &lse_cpu,
+        );
+        let (gq_cpu, gk_cpu, gv_cpu) = cpu
+            .causal_sdpa_backward(&q_h, &k_h, &v_h, &out_cpu, &lse_cpu, &sdpa_gy_h, window)
+            .unwrap();
+        let (gq_d, gk_d, gv_d) = gpu
+            .causal_sdpa_backward(&q_d, &k_d, &v_d, &out_d, &lse_d, &sdpa_gy_d, window)
+            .unwrap();
+        assert_bits_eq(
+            &format!("causal_sdpa_backward({window:?}).gq"),
+            &gpu.download(&gq_d).unwrap(),
+            &gq_cpu,
+        );
+        assert_bits_eq(
+            &format!("causal_sdpa_backward({window:?}).gk"),
+            &gpu.download(&gk_d).unwrap(),
+            &gk_cpu,
+        );
+        assert_bits_eq(
+            &format!("causal_sdpa_backward({window:?}).gv"),
+            &gpu.download(&gv_d).unwrap(),
+            &gv_cpu,
         );
     }
 

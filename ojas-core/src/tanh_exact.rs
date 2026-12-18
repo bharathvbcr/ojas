@@ -32,14 +32,13 @@ fn tanh_series(a: f64) -> f64 {
     a * poly
 }
 
-/// `tanh(x)` formed in `f64` and rounded once to `f32`, the same bits on every
-/// platform. NaN stays NaN; an infinity is `+-1` (the backend refuses a
-/// non-finite operand before this runs).
-pub fn tanh_exact(x: f32) -> f32 {
-    if x.is_nan() {
-        return f32::NAN;
+/// `tanh(x)` formed in pure-Rust `f64` arithmetic without calling platform
+/// `libm`, so the bits are identical across platforms. NaN stays NaN; an
+/// infinity is `+-1.0`; `-0.0` preserves its sign.
+pub fn tanh_f64(xd: f64) -> f64 {
+    if xd.is_nan() {
+        return f64::NAN;
     }
-    let xd = f64::from(x);
     let a = xd.abs();
     let t = if a < SERIES_BELOW {
         tanh_series(a)
@@ -47,7 +46,17 @@ pub fn tanh_exact(x: f32) -> f32 {
         let e = exp_neg(2.0 * a);
         (1.0 - e) / (1.0 + e)
     };
-    t.copysign(xd) as f32
+    t.copysign(xd)
+}
+
+/// `tanh(x)` formed in `f64` and rounded once to `f32`, the same bits on every
+/// platform. NaN stays NaN; an infinity is `+-1` (the backend refuses a
+/// non-finite operand before this runs).
+pub fn tanh_exact(x: f32) -> f32 {
+    if x.is_nan() {
+        return f32::NAN;
+    }
+    tanh_f64(f64::from(x)) as f32
 }
 
 /// `dy * (1 - y^2)` from the forward's output `y`, formed in `f64` and rounded
