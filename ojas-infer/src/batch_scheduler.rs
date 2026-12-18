@@ -683,7 +683,7 @@ impl<B: Backend> BatchScheduler<B> {
                     bsz,
                     attend,
                 )?;
-                if v0.is_none() {
+                if self.spec.value_residual && v0.is_none() {
                     v0 = Some(out.raw_v);
                 }
                 x = out.x;
@@ -705,7 +705,7 @@ impl<B: Backend> BatchScheduler<B> {
                     &bt_dev,
                     &sl_dev,
                 )?;
-                if v0.is_none() {
+                if self.spec.value_residual && v0.is_none() {
                     v0 = Some(raw_v);
                 }
                 x = next_x;
@@ -719,6 +719,13 @@ impl<B: Backend> BatchScheduler<B> {
             .rms_norm(&x2d, &self.params.norm_f, self.spec.eps())?;
         self.eval.linear(&h, self.params.head())
     }
+}
+
+fn require_block_param<'a>(opt: &'a Option<Tensor>, name: &str) -> Result<&'a Tensor, OjasError> {
+    opt.as_ref().ok_or_else(|| OjasError::Shape {
+        op: "run_varpos_decode_block",
+        detail: format!("spec enables {name}, but BlockParams::{name} is None"),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -741,15 +748,36 @@ fn run_varpos_decode_block<B: Backend>(
     let (nh, nkv, dh) = (spec.n_head, spec.n_kv_head, spec.head_dim);
     let eps = spec.eps();
 
-    // 1. Batched norm1 & QKV projections.
+    // 1. Batched norm1 & QKV projections (with optional QKV bias).
     let h = eval.rms_norm(x, &p.norm1, eps)?;
-    let q = eval.linear(&h, &p.q_proj)?.reshape(&[bsz, 1, nh, dh])?;
-    let k = eval.linear(&h, &p.k_proj)?.reshape(&[bsz, 1, nkv, dh])?;
-    let raw_v = eval.linear(&h, &p.v_proj)?.reshape(&[bsz, 1, nkv, dh])?;
+    let (q_lin, k_lin, v_lin) = if spec.qkv_bias {
+        let qb = require_block_param(&p.q_bias, "q_bias")?;
+        let kb = require_block_param(&p.k_bias, "k_bias")?;
+        let vb = require_block_param(&p.v_bias, "v_bias")?;
+        (
+            eval.linear_bias(&h, &p.q_proj, qb)?,
+            eval.linear_bias(&h, &p.k_proj, kb)?,
+            eval.linear_bias(&h, &p.v_proj, vb)?,
+        )
+    } else {
+        (
+            eval.linear(&h, &p.q_proj)?,
+            eval.linear(&h, &p.k_proj)?,
+            eval.linear(&h, &p.v_proj)?,
+        )
+    };
+    let q = q_lin.reshape(&[bsz, 1, nh, dh])?;
+    let k = k_lin.reshape(&[bsz, 1, nkv, dh])?;
+    let raw_v = v_lin.reshape(&[bsz, 1, nkv, dh])?;
 
-    // 2. Batched QK-norm, per-sequence RoPE at each sequence's own position.
-    let q = eval.rms_norm(&q, &p.q_norm, eps)?;
-    let k = eval.rms_norm(&k, &p.k_norm, eps)?;
+    // 2. Optional batched QK-norm, per-sequence RoPE at each sequence's own position.
+    let (q, k) = if spec.qk_norm {
+        let qn = require_block_param(&p.q_norm, "q_norm")?;
+        let kn = require_block_param(&p.k_norm, "k_norm")?;
+        (eval.rms_norm(&q, qn, eps)?, eval.rms_norm(&k, kn, eps)?)
+    } else {
+        (q, k)
+    };
 
     let mut q_parts = Vec::with_capacity(bsz);
     let mut k_parts = Vec::with_capacity(bsz);
@@ -765,10 +793,17 @@ fn run_varpos_decode_block<B: Backend>(
     let q = eval.backend().concat(&q_refs, 0)?;
     let k = eval.backend().concat(&k_refs, 0)?;
 
-    // 3. Batched value residual blend.
-    let v = match v0 {
-        Some(v0) => eval.vres(&raw_v, v0, &p.vr_lambda)?,
-        None => raw_v.clone(),
+    // 3. Optional batched value residual blend.
+    let v = if spec.value_residual {
+        match v0 {
+            Some(v0) => {
+                let vr = require_block_param(&p.vr_lambda, "vr_lambda")?;
+                eval.vres(&raw_v, v0, vr)?
+            }
+            None => raw_v.clone(),
+        }
+    } else {
+        raw_v.clone()
     };
 
     // 4. Single batched paged_kv_write + single batched paged_kv_attention_forward.
@@ -803,8 +838,14 @@ fn run_varpos_decode_block<B: Backend>(
         spec.attention_window(),
     )?;
 
-    // 5. Batched gate, o_proj, residual.
-    let y = eval.gate(&h, &p.gate_w, &p.gate_b, &y)?;
+    // 5. Optional batched gate, o_proj, residual.
+    let y = if spec.gated_attention {
+        let gw = require_block_param(&p.gate_w, "gate_w")?;
+        let gb = require_block_param(&p.gate_b, "gate_b")?;
+        eval.gate(&h, gw, gb, &y)?
+    } else {
+        y
+    };
     let y = y.reshape(&[bsz, 1, spec.q_width()])?;
     let o = eval.linear(&y, &p.o_proj)?;
     let x = eval.add(x, &o)?;
