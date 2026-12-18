@@ -28,7 +28,7 @@ use ojas_model::qwen35::{
     load_hf_affine_pinned, lora_targets, BaseReport, BaseStorageKind, DeviceHooks, LoraInit,
     OpenConfig, TapeStepProvider, LORA_KINDS,
 };
-use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
+use ojas_model::ActivationCheckpoint;
 use ojas_train::lappi::step::{
     BankMode, CheckpointContext, RowTargets, SequenceJob, StepError, StepProvider,
 };
@@ -92,18 +92,16 @@ fn cfg(
     record: Option<QuantizerRecord>,
     activations: ActivationCheckpoint,
 ) -> OpenConfig {
-    OpenConfig {
-        spec: spec(),
-        prefix: PREFIX.to_string(),
-        base_path: path.to_path_buf(),
-        base_file: None,
-        base_id: identity_of(path, record),
-        linears: DType::Bf16,
-        table: DType::Bf16,
-        widest: 16,
-        chunk: DEFAULT_CE_CHUNK,
-        activations,
-    }
+    OpenConfig::new(
+        spec(),
+        PREFIX.to_string(),
+        path.to_path_buf(),
+        identity_of(path, record),
+        16,
+    )
+    .with_linears(DType::Bf16)
+    .with_table(DType::Bf16)
+    .with_activations(activations)
 }
 
 fn resident_cfg(arm: Arm, activations: ActivationCheckpoint) -> OpenConfig {

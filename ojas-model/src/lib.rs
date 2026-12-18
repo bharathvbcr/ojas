@@ -69,8 +69,9 @@ pub use gguf_load::{GgufFeedForward, GgufLinear};
 pub use onnx_exec::{OnnxLowerError, OnnxProgram};
 
 pub use block::{
-    bind, block, block_with, causal_attention, forward_hidden, forward_logits, forward_loss,
-    ActivationCheckpoint, BlockOut, Rope,
+    bind, bind_frozen, block, block_with, block_with_lora, causal_attention, forward_hidden,
+    forward_hidden_with_lora, forward_logits, forward_logits_with_lora, forward_loss,
+    forward_loss_with_lora, ActivationCheckpoint, BlockOut, Rope,
 };
 pub use checkpoint::{
     check_save_target, SaveError, SavePoll, MODEL_FILE, OPTIM_FILE, RUN_METADATA_KEY, STATE_FILE,
@@ -81,12 +82,14 @@ pub use init::{fnv1a, init_params, init_values};
 pub use load::{
     load_model, load_model_from_path, load_params, load_spec, COMPILED_PREFIX, LM_HEAD,
 };
+pub use lora::{BlockLora, LoraConfig, LoraError, LoraPair, LoraTargets, ModelLora};
 pub use names::{
-    param_bytes, param_count, param_table, BlockParams, Init, ModelParams, ParamInfo, BLOCK_PARAMS,
-    INIT_STD,
+    block_param_count, param_bytes, param_count, param_table, BlockParams, Init, ModelParams,
+    ParamInfo, BLOCK_PARAMS, INIT_STD,
 };
 pub use spec::{
-    swiglu_hidden, ModelSpec, MAX_LAYERS, SPEC_ARCH, SPEC_FORMAT, SPEC_FORMAT_V2, SPEC_METADATA_KEY,
+    swiglu_hidden, ModelArch, ModelSpec, MAX_LAYERS, SPEC_ARCH, SPEC_FORMAT, SPEC_FORMAT_V2,
+    SPEC_FORMAT_V3, SPEC_METADATA_KEY,
 };
 pub use trainer::{
     MomentsRef, NonFinitePolicy, StepReport, TrainConfig, TrainState, Trainer, DEFAULT_CE_CHUNK,
