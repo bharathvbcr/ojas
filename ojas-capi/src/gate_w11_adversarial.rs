@@ -137,12 +137,19 @@ fn the_call_table_covers_every_op() {
     // refuses the whole batch); `grad_scaler_unscale_check` as
     // `check_grads_finite` is (refused before any grad is scaled). None is
     // called by `Trainer::step` (only `ojas-nn`'s optimizers call them), so
-    // none is a commit op that must run after a cancel. 191 since
-    // `paged_kv_write`, `paged_kv_attention_forward`, and
-    // `linear_quant_forward` (compute ops, all polled).
+    // none is a commit op that must run after a cancel. 189 since
+    // `cached_attention_forward_with_bias`: a compute op named nowhere in
+    // this file, so it is polled like `cached_attention_forward` and
+    // `refused` rises by one. `paged_kv_copy_blocks` (polled, refused
+    // before any write) likewise. 194 since #287's four BCE-with-options ops
+    // (`bce_loss_with_opts_{forward,backward}`,
+    // `bce_with_logits_with_opts_{forward,backward}`): compute ops named
+    // nowhere in this file, polled like `bce_loss_forward`, so `refused`
+    // rises by four. 197 since `paged_kv_write`, `paged_kv_attention_forward`,
+    // and `linear_quant_forward` (compute ops, all polled).
     assert_eq!(
         ops.len(),
-        191,
+        197,
         "op count changed: pin the new op's admission"
     );
 }
@@ -239,12 +246,12 @@ fn a_tripped_gate_refuses_polling_ops_without_repolling_and_keeps_commit_ops_ope
         assert_eq!(was_refused, !uninterruptible, "{name}: {r}");
         refused += usize::from(was_refused);
     }
-    // 191 ops (188 on main plus `paged_kv_write`, `paged_kv_attention_forward`,
+    // 197 ops (194 on main plus `paged_kv_write`, `paged_kv_attention_forward`,
     // and `linear_quant_forward`): outside commit phase `download` and
     // `lend_host` poll before `adamw_step` latches commit phase, while `sync`
-    // runs after `adamw_step` so it stays uninterruptible -> 191 - 3 = 188
+    // runs after `adamw_step` so it stays uninterruptible -> 197 - 3 = 194
     // refused in this sweep order.
-    assert_eq!(refused, 188);
+    assert_eq!(refused, 194);
     assert_eq!(
         polls.load(Ordering::SeqCst),
         1,
