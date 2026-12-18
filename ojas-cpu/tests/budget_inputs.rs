@@ -125,16 +125,17 @@ fn cases(inputs: &Budget) -> Vec<Case> {
         // Under `Numerics::Fast`, causal SDPA runs the unified blocked GEMM
         // engine (`flash::forward`). For `[1, 2, 4, 4]` on one thread
         // (`nq = width = dim = 4`, `inflight = 1`), the task holds
-        // `nq*dim (16) + 2*nq (8) + nq*width (16) + 2*gemm_scratch(4,4,4)`,
-        // where each `4×4×4` GEMM is under the whole-call cutoff and packs
-        // one 6-row A panel and one 16-wide B panel (`6·4 + 16·4 = 88`),
-        // for 216 floats of scratch beside the 32-float output and 8-float
-        // row log-sum-exp; the case keeps only the output.
+        // `2*nq*dim (32, q_scaled + o) + 2*nq (8) + nq*width (16) +
+        // 2*gemm_scratch(4,4,4)`, where each `4×4×4` GEMM is under the
+        // whole-call cutoff and packs one 6-row A panel and one 16-wide B
+        // panel (`6·4 + 16·4 = 88`), for 232 floats of scratch beside the
+        // 32-float output and 8-float row log-sum-exp; the case keeps only
+        // the output.
         Case {
             name: "causal_sdpa_forward",
             input_bytes: 96 * F32,
             output_bytes: 32 * F32,
-            peak_bytes: (32 + 8 + 216) * F32,
+            peak_bytes: (32 + 8 + 232) * F32,
             run: {
                 let q = qkv.clone();
                 Box::new(move |cpu| cpu.causal_sdpa_forward(&q, &q, &q, None).map(|(y, _)| y))
@@ -338,8 +339,8 @@ fn an_invalid_later_operand_is_reported_before_any_charge() {
 /// Under `Numerics::Fast` it runs the unified blocked GEMM engine
 /// (`flash::backward`): for `[1, 2, 4, 4]` on one thread
 /// (`nq = width = dim = 4`, `planes = 2`, `chunks = 1`, `inflight = 1`),
-/// scratch is `partials (2*4*2*4 = 64)` plus `per_task (16 + 4 + 32 + 32 +
-/// 5*88 = 524)` = 588 floats beside the three 32-float gradients. Under
+/// scratch is `partials (2*4*2*4 = 64)` plus `per_task (16 + 16 + 4 + 32 +
+/// 32 + 5*88 = 540)` = 604 floats beside the three 32-float gradients. Under
 /// `Numerics::Exact` the per-row kernel holds `2 * time` = 8 floats of row
 /// scratch beside the three gradients.
 #[test]
@@ -353,7 +354,7 @@ fn sdpa_backward_charges_its_three_gradients_and_its_row_scratch_only() {
     let outputs = 3 * 32 * F32;
     exact_peak(
         "causal_sdpa_backward (fast)",
-        outputs + 588 * F32,
+        outputs + 604 * F32,
         outputs,
         |cpu| cpu.causal_sdpa_backward(&qkv, &qkv, &qkv, &out, &lse, &gy, None),
     );

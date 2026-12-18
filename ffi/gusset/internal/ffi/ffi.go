@@ -235,7 +235,7 @@ const AbiTypeCount = 4
 // AbiFieldCount is the number of named fields across those structs, in the
 // same struct order and in each struct's declaration order. It has to match
 // the count Rust returns from gusset_abi_fields; a mismatch is a refused start.
-const AbiFieldCount = 17
+const AbiFieldCount = 20
 
 // AbiFieldNames labels AbiFieldCount for panic text. The index is the contract.
 var AbiFieldNames = [AbiFieldCount]string{
@@ -256,6 +256,9 @@ var AbiFieldNames = [AbiFieldCount]string{
 	"AllocStats.live_bytes",
 	"AllocStats.peak_bytes",
 	"AllocStats.alloc_count",
+	"AllocStats.device_live_bytes",
+	"AllocStats.unified_device_bytes",
+	"AllocStats.parked_drops",
 }
 
 // FlagDiagnosticEngine opts a submission into the built-in diagnostic engine.
@@ -287,9 +290,12 @@ type AbiLayout struct {
 
 // AllocStats is the Go representation of AllocStats.
 type AllocStats struct {
-	LiveBytes  uint64
-	PeakBytes  uint64
-	AllocCount uint64
+	LiveBytes          uint64
+	PeakBytes          uint64
+	AllocCount         uint64
+	DeviceLiveBytes    uint64
+	UnifiedDeviceBytes uint64
+	ParkedDrops        uint64
 }
 
 // AbiLayout retrieves the runtime ABI layout from Rust.
@@ -352,6 +358,9 @@ func LocalFieldLayout() (offsets, sizes [AbiFieldCount]uint32) {
 		uint32(unsafe.Offsetof(stats.live_bytes)),
 		uint32(unsafe.Offsetof(stats.peak_bytes)),
 		uint32(unsafe.Offsetof(stats.alloc_count)),
+		uint32(unsafe.Offsetof(stats.device_live_bytes)),
+		uint32(unsafe.Offsetof(stats.unified_device_bytes)),
+		uint32(unsafe.Offsetof(stats.parked_drops)),
 	}
 	sizes = [AbiFieldCount]uint32{
 		uint32(unsafe.Sizeof(header.trace_id)),
@@ -371,6 +380,9 @@ func LocalFieldLayout() (offsets, sizes [AbiFieldCount]uint32) {
 		uint32(unsafe.Sizeof(stats.live_bytes)),
 		uint32(unsafe.Sizeof(stats.peak_bytes)),
 		uint32(unsafe.Sizeof(stats.alloc_count)),
+		uint32(unsafe.Sizeof(stats.device_live_bytes)),
+		uint32(unsafe.Sizeof(stats.unified_device_bytes)),
+		uint32(unsafe.Sizeof(stats.parked_drops)),
 	}
 	return offsets, sizes
 }
@@ -607,14 +619,20 @@ func CancelAll(h unsafe.Pointer) error {
 	return checkStatus(C.gusset_cancel_all((*C.GussetHandle)(h), &st), &st)
 }
 
-// AllocStats retrieves allocator statistics.
+// GetAllocStats retrieves allocator and external device memory statistics.
 func GetAllocStats() AllocStats {
 	var cStats C.AllocStats
 	C.gusset_alloc_stats(&cStats)
+	if unsafe.Sizeof(cStats) == unsafe.Sizeof(AllocStats{}) {
+		return *(*AllocStats)(unsafe.Pointer(&cStats))
+	}
 	return AllocStats{
-		LiveBytes:  uint64(cStats.live_bytes),
-		PeakBytes:  uint64(cStats.peak_bytes),
-		AllocCount: uint64(cStats.alloc_count),
+		LiveBytes:          uint64(cStats.live_bytes),
+		PeakBytes:          uint64(cStats.peak_bytes),
+		AllocCount:         uint64(cStats.alloc_count),
+		DeviceLiveBytes:    uint64(cStats.device_live_bytes),
+		UnifiedDeviceBytes: uint64(cStats.unified_device_bytes),
+		ParkedDrops:        uint64(cStats.parked_drops),
 	}
 }
 

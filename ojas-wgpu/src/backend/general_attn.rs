@@ -81,6 +81,9 @@ fn attn_words(
     if d.cu_seqlens {
         flags |= 64;
     }
+    if d.allow_neg_inf_bias {
+        flags |= 128;
+    }
     let (bb, bh, bq) = match d.bias {
         Some(b) => (u(op, b.batch)?, u(op, b.heads)?, u(op, b.queries)?),
         None => (1, 1, 1),
@@ -105,7 +108,7 @@ fn attn_words(
 }
 
 fn attn_is_masked(d: &AttentionDims, has_key_lens: bool) -> bool {
-    d.causal || d.window.is_some() || d.radius.is_some() || has_key_lens
+    d.causal || d.window.is_some() || d.radius.is_some() || has_key_lens || d.allow_neg_inf_bias
 }
 
 impl WgpuBackend {
@@ -159,7 +162,11 @@ impl WgpuBackend {
             self.check_finite_f32(op, &mut job, &kv, &kb)?;
             self.check_finite_f32(op, &mut job, &vv, &vb)?;
             if let (Some(bv), Some(bb)) = (&bias_v, &bb) {
-                self.check_finite_f32(op, &mut job, bv, bb)?;
+                if d.allow_neg_inf_bias {
+                    self.check_bias_neg_inf_f32(op, &mut job, bv, bb)?;
+                } else {
+                    self.check_finite_f32(op, &mut job, bv, bb)?;
+                }
             }
         }
         let b_ref: &dyn crate::context::Binding = match &bb {
@@ -290,7 +297,11 @@ impl WgpuBackend {
             self.check_finite_f32(op, &mut job, &lsev, &lseb)?;
             self.check_finite_f32(op, &mut job, &dov, &dob)?;
             if let (Some(bv), Some(bb)) = (&bias_v, &bb) {
-                self.check_finite_f32(op, &mut job, bv, bb)?;
+                if d.allow_neg_inf_bias {
+                    self.check_bias_neg_inf_f32(op, &mut job, bv, bb)?;
+                } else {
+                    self.check_finite_f32(op, &mut job, bv, bb)?;
+                }
             }
         }
         let b_ref: &dyn crate::context::Binding = match &bb {

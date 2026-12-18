@@ -672,3 +672,421 @@ fn general_attention_fast_budget_enforces_capacity_exceeded() {
     };
     assert!(with_room(&be, 128, &bwd_op).is_none());
 }
+
+/// Numerics parity gate for the unified `Numerics::Fast` blocked GEMM engine
+/// against `Numerics::Exact` across all converged kernel paths:
+/// - opt-in `-inf` bias masking (partial and all-`-inf` masked rows, forward +
+///   backward + `bias_grad`, plus default refusal when `allow_neg_inf_bias = false`),
+/// - pre-scaled Q large-magnitude score recovery (`q · k` overflows `f32` while
+///   `(q · k) * scale` is finite) and fail-closed overflow refusal,
+/// - causal+window, symmetric radius, `key_lens` dead rows, `cu_seqlens` packed
+///   segments, cross-attention (`Tq != Tk`), GQA, and broadcast bias layouts,
+/// - bit-identical output and gradients across 1 vs 4 threads.
+#[test]
+fn fast_general_attention_numerics_parity_gate() {
+    use ojas_core::{AttentionOpts, OjasError};
+
+    let _serial = serial();
+    let fast1 = backend(1, Numerics::Fast);
+    let fast4 = backend(4, Numerics::Fast);
+    let exact = backend(4, Numerics::Exact);
+
+    let mk = |shape: &[usize], seed: u64, scale: f32| -> Tensor {
+        let mut s = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let n: usize = shape.iter().product();
+        let mut v = Vec::with_capacity(n);
+        for _ in 0..n {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let x = ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0;
+            v.push(x * scale);
+        }
+        Tensor::from_f32(&v, shape, &Budget::new(HUGE)).unwrap()
+    };
+
+    let assert_close = |label: &str, got: &[f32], want: &[f32], tol: f32| {
+        assert_eq!(got.len(), want.len(), "{label}: length mismatch");
+        let mut worst = 0.0f32;
+        for (&a, &b) in got.iter().zip(want.iter()) {
+            assert!(
+                a.is_finite() && b.is_finite(),
+                "{label}: non-finite ({a}, {b})"
+            );
+            worst = worst.max((a - b).abs());
+        }
+        assert!(worst <= tol, "{label}: max_diff {worst} > {tol}");
+    };
+
+    // 1. Opt-in `-inf` bias masking (partial + all-`-inf` rows) across broadcast
+    //    layouts, forward + backward + bias_grad + default refusal.
+    {
+        let (b, h, hkv, tq, tk, d) = (2usize, 4usize, 2usize, 10usize, 12usize, 16usize);
+        let q = mk(&[b, h, tq, d], 0x101, 0.5);
+        let k = mk(&[b, hkv, tk, d], 0x102, 0.5);
+        let v = mk(&[b, hkv, tk, d], 0x103, 0.5);
+        let gy = mk(&[b, h, tq, d], 0x104, 0.5);
+
+        for (tag, bshape) in [
+            ("full", [b, h, tq, tk]),
+            ("shared", [1, 1, tq, tk]),
+            ("head_row", [1, h, 1, tk]),
+        ] {
+            let [bb, bh, bq, bk] = bshape;
+            let mut bdata = vec![0.0f32; bb * bh * bq * bk];
+            for (idx, slot) in bdata.iter_mut().enumerate() {
+                let row = (idx / bk) % bq;
+                let col = idx % bk;
+                *slot = if bq > 1 && row == bq - 1 {
+                    // Entire last query row masked with `-inf`.
+                    f32::NEG_INFINITY
+                } else if (row + col) % 3 == 0 && col != 1 {
+                    f32::NEG_INFINITY
+                } else {
+                    ((idx % 7) as f32 - 3.0) * 0.1
+                };
+            }
+            let bias = Tensor::from_f32(&bdata, &bshape, &Budget::new(HUGE)).unwrap();
+
+            // Default (`allow_neg_inf_bias = false`) must refuse `-inf` in bias.
+            let default_opts = AttentionOpts {
+                bias: Some(&bias),
+                ..AttentionOpts::default()
+            };
+            assert!(
+                matches!(
+                    fast1.attention_forward(&q, &k, &v, default_opts),
+                    Err(OjasError::NonFinite {
+                        op: "attention_forward"
+                    })
+                ),
+                "neg_inf default refusal ({tag})"
+            );
+
+            // Opt-in (`allow_neg_inf_bias = true`) must match Exact and be thread-deterministic.
+            let opts = AttentionOpts {
+                bias: Some(&bias),
+                allow_neg_inf_bias: true,
+                ..AttentionOpts::default()
+            };
+            let (y1, lse1) = fast1.attention_forward_saving(&q, &k, &v, opts).unwrap();
+            let g1 = fast1
+                .attention_backward(&q, &k, &v, &y1, &lse1, &gy, opts, true)
+                .unwrap();
+            let (y4, lse4) = fast4.attention_forward_saving(&q, &k, &v, opts).unwrap();
+            let g4 = fast4
+                .attention_backward(&q, &k, &v, &y4, &lse4, &gy, opts, true)
+                .unwrap();
+            let (ye, lsee) = exact.attention_forward_saving(&q, &k, &v, opts).unwrap();
+            let ge = exact
+                .attention_backward(&q, &k, &v, &ye, &lsee, &gy, opts, true)
+                .unwrap();
+
+            assert_eq!(y1.f32_slice().unwrap(), y4.f32_slice().unwrap());
+            assert_eq!(lse1.f32_slice().unwrap(), lse4.f32_slice().unwrap());
+            assert_eq!(g1.q.f32_slice().unwrap(), g4.q.f32_slice().unwrap());
+            assert_eq!(g1.k.f32_slice().unwrap(), g4.k.f32_slice().unwrap());
+            assert_eq!(g1.v.f32_slice().unwrap(), g4.v.f32_slice().unwrap());
+            assert_eq!(
+                g1.bias.as_ref().unwrap().f32_slice().unwrap(),
+                g4.bias.as_ref().unwrap().f32_slice().unwrap()
+            );
+
+            assert_close(
+                &format!("neg_inf/{tag}/y"),
+                y4.f32_slice().unwrap(),
+                ye.f32_slice().unwrap(),
+                2e-5,
+            );
+            assert_close(
+                &format!("neg_inf/{tag}/lse"),
+                lse4.f32_slice().unwrap(),
+                lsee.f32_slice().unwrap(),
+                2e-5,
+            );
+            assert_close(
+                &format!("neg_inf/{tag}/dq"),
+                g4.q.f32_slice().unwrap(),
+                ge.q.f32_slice().unwrap(),
+                1e-4,
+            );
+            assert_close(
+                &format!("neg_inf/{tag}/dk"),
+                g4.k.f32_slice().unwrap(),
+                ge.k.f32_slice().unwrap(),
+                1e-4,
+            );
+            assert_close(
+                &format!("neg_inf/{tag}/dv"),
+                g4.v.f32_slice().unwrap(),
+                ge.v.f32_slice().unwrap(),
+                1e-4,
+            );
+            assert_close(
+                &format!("neg_inf/{tag}/dbias"),
+                g4.bias.as_ref().unwrap().f32_slice().unwrap(),
+                ge.bias.as_ref().unwrap().f32_slice().unwrap(),
+                1e-4,
+            );
+
+            // All-`-inf` last query row must produce exact zeros for y, lse, and dQ.
+            if bq > 1 {
+                let y_s = y4.f32_slice().unwrap();
+                let lse_s = lse4.f32_slice().unwrap();
+                let dq_s = g4.q.f32_slice().unwrap();
+                for plane in 0..b * h {
+                    let row_idx = plane * tq + (tq - 1);
+                    assert_eq!(lse_s[row_idx].to_bits(), 0.0f32.to_bits());
+                    for c in 0..d {
+                        assert_eq!(y_s[row_idx * d + c].to_bits(), 0.0f32.to_bits());
+                        assert_eq!(dq_s[row_idx * d + c].to_bits(), 0.0f32.to_bits());
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Pre-scaled Q large-magnitude score recovery and fail-closed overflow
+    //    on general attention (forward + backward + bias_grad) under Fast & Exact.
+    {
+        let (t, d) = (6usize, 16usize); // scale = 0.25
+        let mut q_rec = vec![0.0f32; t * d];
+        let mut k_rec = vec![0.0f32; t * d];
+        let mut v_rec = vec![0.0f32; t * d];
+        for row in 0..t {
+            for c in 0..4 {
+                q_rec[row * d + c] = 1e20;
+                k_rec[row * d + c] = if row == 0 { 1e18 } else { -1e18 };
+            }
+            for c in 0..d {
+                v_rec[row * d + c] = (row as f32) * 0.25 + (c as f32) * 0.05;
+            }
+        }
+        let q_t = Tensor::from_f32(&q_rec, &[1, 1, t, d], &Budget::new(HUGE)).unwrap();
+        let k_t = Tensor::from_f32(&k_rec, &[1, 1, t, d], &Budget::new(HUGE)).unwrap();
+        let v_t = Tensor::from_f32(&v_rec, &[1, 1, t, d], &Budget::new(HUGE)).unwrap();
+        let gy_t =
+            Tensor::from_f32(&vec![0.1f32; t * d], &[1, 1, t, d], &Budget::new(HUGE)).unwrap();
+        let bias_t =
+            Tensor::from_f32(&vec![0.0f32; t * t], &[1, 1, t, t], &Budget::new(HUGE)).unwrap();
+
+        let opts = AttentionOpts {
+            causal: true,
+            bias: Some(&bias_t),
+            ..AttentionOpts::default()
+        };
+        let (yf, lsef) = fast4
+            .attention_forward_saving(&q_t, &k_t, &v_t, opts)
+            .unwrap();
+        let gf = fast4
+            .attention_backward(&q_t, &k_t, &v_t, &yf, &lsef, &gy_t, opts, true)
+            .unwrap();
+        let (ye, lsee) = exact
+            .attention_forward_saving(&q_t, &k_t, &v_t, opts)
+            .unwrap();
+        let ge = exact
+            .attention_backward(&q_t, &k_t, &v_t, &ye, &lsee, &gy_t, opts, true)
+            .unwrap();
+
+        assert_close(
+            "large_q/y",
+            yf.f32_slice().unwrap(),
+            ye.f32_slice().unwrap(),
+            1e-5,
+        );
+        assert_close(
+            "large_q/dq",
+            gf.q.f32_slice().unwrap(),
+            ge.q.f32_slice().unwrap(),
+            1e-4,
+        );
+        assert_close(
+            "large_q/dk",
+            gf.k.f32_slice().unwrap(),
+            ge.k.f32_slice().unwrap(),
+            1e-4,
+        );
+        assert_close(
+            "large_q/dv",
+            gf.v.f32_slice().unwrap(),
+            ge.v.f32_slice().unwrap(),
+            1e-4,
+        );
+        assert_close(
+            "large_q/dbias",
+            gf.bias.as_ref().unwrap().f32_slice().unwrap(),
+            ge.bias.as_ref().unwrap().f32_slice().unwrap(),
+            1e-4,
+        );
+
+        // True scaled-score overflow must fail closed on Fast general attention.
+        let mut q_ovf = vec![0.0f32; t * d];
+        let mut k_ovf = vec![0.0f32; t * d];
+        for row in 0..t {
+            q_ovf[row * d] = 1e25;
+        }
+        k_ovf[0] = -1e25;
+        let qo = Tensor::from_f32(&q_ovf, &[1, 1, t, d], &Budget::new(HUGE)).unwrap();
+        let ko = Tensor::from_f32(&k_ovf, &[1, 1, t, d], &Budget::new(HUGE)).unwrap();
+        assert!(matches!(
+            fast4.attention_forward(&qo, &ko, &v_t, AttentionOpts::default()),
+            Err(OjasError::NonFinite {
+                op: "attention_forward"
+            })
+        ));
+    }
+
+    // 3. Mask & layout matrix: causal+window, symmetric radius, key_lens+dead_rows,
+    //    and cu_seqlens packed segments across short and medium sequence lengths.
+    {
+        let (b, h, hkv, t, d) = (2usize, 4usize, 2usize, 40usize, 24usize);
+        let q = mk(&[b, h, t, d], 0x201, 0.4);
+        let k = mk(&[b, hkv, t, d], 0x202, 0.4);
+        let v = mk(&[b, hkv, t, d], 0x203, 0.4);
+        let gy = mk(&[b, h, t, d], 0x204, 0.4);
+        let key_lens = Tensor::from_u32(&[25u32, 40u32], &[b], &Budget::new(HUGE)).unwrap();
+        let cu_seqlens = [0u32, 13, 29, 40];
+        let bias = mk(&[1, h, t, t], 0x205, 0.2);
+
+        let cases: Vec<(&str, AttentionOpts<'_>, bool)> = vec![
+            (
+                "causal_window_bias",
+                AttentionOpts {
+                    causal: true,
+                    window: Some(12),
+                    bias: Some(&bias),
+                    ..AttentionOpts::default()
+                },
+                true,
+            ),
+            (
+                "radius",
+                AttentionOpts {
+                    radius: Some(6),
+                    ..AttentionOpts::default()
+                },
+                false,
+            ),
+            (
+                "key_lens_dead_rows",
+                AttentionOpts {
+                    key_lens: Some(&key_lens),
+                    ..AttentionOpts::default()
+                },
+                false,
+            ),
+        ];
+
+        let run_case = |tag: &str,
+                        q: &Tensor,
+                        k: &Tensor,
+                        v: &Tensor,
+                        gy: &Tensor,
+                        opts: AttentionOpts<'_>,
+                        bias_grad: bool| {
+            let (y1, lse1) = fast1.attention_forward_saving(q, k, v, opts).unwrap();
+            let g1 = fast1
+                .attention_backward(q, k, v, &y1, &lse1, gy, opts, bias_grad)
+                .unwrap();
+            let (y4, lse4) = fast4.attention_forward_saving(q, k, v, opts).unwrap();
+            let g4 = fast4
+                .attention_backward(q, k, v, &y4, &lse4, gy, opts, bias_grad)
+                .unwrap();
+            let (ye, lsee) = exact.attention_forward_saving(q, k, v, opts).unwrap();
+            let ge = exact
+                .attention_backward(q, k, v, &ye, &lsee, gy, opts, bias_grad)
+                .unwrap();
+
+            assert_eq!(
+                y1.f32_slice().unwrap(),
+                y4.f32_slice().unwrap(),
+                "{tag}/y det"
+            );
+            assert_eq!(
+                lse1.f32_slice().unwrap(),
+                lse4.f32_slice().unwrap(),
+                "{tag}/lse det"
+            );
+            assert_eq!(
+                g1.q.f32_slice().unwrap(),
+                g4.q.f32_slice().unwrap(),
+                "{tag}/dq det"
+            );
+            assert_eq!(
+                g1.k.f32_slice().unwrap(),
+                g4.k.f32_slice().unwrap(),
+                "{tag}/dk det"
+            );
+            assert_eq!(
+                g1.v.f32_slice().unwrap(),
+                g4.v.f32_slice().unwrap(),
+                "{tag}/dv det"
+            );
+
+            assert_close(
+                &format!("{tag}/y"),
+                y4.f32_slice().unwrap(),
+                ye.f32_slice().unwrap(),
+                2e-5,
+            );
+            assert_close(
+                &format!("{tag}/lse"),
+                lse4.f32_slice().unwrap(),
+                lsee.f32_slice().unwrap(),
+                2e-5,
+            );
+            assert_close(
+                &format!("{tag}/dq"),
+                g4.q.f32_slice().unwrap(),
+                ge.q.f32_slice().unwrap(),
+                1e-4,
+            );
+            assert_close(
+                &format!("{tag}/dk"),
+                g4.k.f32_slice().unwrap(),
+                ge.k.f32_slice().unwrap(),
+                1e-4,
+            );
+            assert_close(
+                &format!("{tag}/dv"),
+                g4.v.f32_slice().unwrap(),
+                ge.v.f32_slice().unwrap(),
+                1e-4,
+            );
+            if bias_grad {
+                assert_eq!(
+                    g1.bias.as_ref().unwrap().f32_slice().unwrap(),
+                    g4.bias.as_ref().unwrap().f32_slice().unwrap(),
+                    "{tag}/dbias det"
+                );
+                assert_close(
+                    &format!("{tag}/dbias"),
+                    g4.bias.as_ref().unwrap().f32_slice().unwrap(),
+                    ge.bias.as_ref().unwrap().f32_slice().unwrap(),
+                    1e-4,
+                );
+            }
+        };
+
+        for (tag, opts, bias_grad) in cases {
+            run_case(tag, &q, &k, &v, &gy, opts, bias_grad);
+        }
+
+        // Packed segments (`cu_seqlens`) require `batch == 1`.
+        let qp = mk(&[1, h, t, d], 0x301, 0.4);
+        let kp = mk(&[1, hkv, t, d], 0x302, 0.4);
+        let vp = mk(&[1, hkv, t, d], 0x303, 0.4);
+        let gyp = mk(&[1, h, t, d], 0x304, 0.4);
+        run_case(
+            "cu_seqlens_packed",
+            &qp,
+            &kp,
+            &vp,
+            &gyp,
+            AttentionOpts {
+                causal: true,
+                cu_seqlens: Some(&cu_seqlens),
+                ..AttentionOpts::default()
+            },
+            false,
+        );
+    }
+}

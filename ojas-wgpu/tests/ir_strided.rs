@@ -523,7 +523,139 @@ fn execute_ir_nonfinite_parity_cpu_and_wgpu() {
         assert_ir_nonfinite(&g, g_res, "chained_nan_dag");
     }
 
-    // 5. Finite parity check: Relu, Sign, Max, Min into F32, I32, and U32 outputs match CPU.
+    // 5. PowConst(0.0) and Pow with non-finite base or exponent must report OjasError::NonFinite
+    //    on both CPU and wgpu.
+    for fault_kind in ["nan_sqrt", "pos_inf", "neg_inf"] {
+        // PowConst(0.0) on non-finite base
+        {
+            let g = fresh();
+            let ha = Tensor::from_f32(&[1.0, -4.0, 2.0, 100.0], &[4], host_budget()).unwrap();
+            let ga = g.upload(&ha).unwrap();
+
+            let mut bld = IrBuilder::from_tensors("pow_const0_nf", &[&ga]).unwrap();
+            let x = bld.input(0);
+            let faulted = match fault_kind {
+                "nan_sqrt" => bld.unary(IrUnaryOp::Sqrt, x),
+                "pos_inf" => bld.unary(IrUnaryOp::Exp, x),
+                "neg_inf" => {
+                    let ex = bld.unary(IrUnaryOp::Exp, x);
+                    bld.unary(IrUnaryOp::Neg, ex)
+                }
+                _ => unreachable!(),
+            };
+            let out = bld.unary(IrUnaryOp::PowConst(0.0), faulted);
+            bld.output_elementwise(out, DType::F32);
+            let graph = bld.build("pow_const0_nf").unwrap();
+
+            let label = format!("pow_const0_{fault_kind}");
+            assert_cpu_nonfinite(c.execute_ir("pow_const0_nf", &graph, &[&ha]), &label);
+            let g_res = g.execute_ir("pow_const0_nf", &graph, &[&ga]);
+            assert_ir_nonfinite(&g, g_res, "pow_const0_nf");
+        }
+
+        // Binary Pow with non-finite base (exponent 0.0) and non-finite exponent
+        // (both positive and negative bases).
+        for (case_label, base_vals, swap_fault_to_exp) in [
+            ("nf_base_exp0", [0.0f32, 0.0, 0.0, 0.0], false),
+            ("pos_base_nf_exp", [2.0f32, 2.0, 2.0, 2.0], true),
+            ("neg_base_nf_exp", [-2.0f32, -2.0, -2.0, -2.0], true),
+        ] {
+            let g = fresh();
+            let ha = Tensor::from_f32(&[1.0, -4.0, 2.0, 100.0], &[4], host_budget()).unwrap();
+            let hb = Tensor::from_f32(&base_vals, &[4], host_budget()).unwrap();
+            let ga = g.upload(&ha).unwrap();
+            let gb = g.upload(&hb).unwrap();
+
+            let mut bld = IrBuilder::from_tensors("pow_bin_nf", &[&ga, &gb]).unwrap();
+            let x = bld.input(0);
+            let y = bld.input(1);
+            let faulted = match fault_kind {
+                "nan_sqrt" => bld.unary(IrUnaryOp::Sqrt, x),
+                "pos_inf" => bld.unary(IrUnaryOp::Exp, x),
+                "neg_inf" => {
+                    let ex = bld.unary(IrUnaryOp::Exp, x);
+                    bld.unary(IrUnaryOp::Neg, ex)
+                }
+                _ => unreachable!(),
+            };
+            let out = if swap_fault_to_exp {
+                bld.binary(IrBinaryOp::Pow, y, faulted)
+            } else {
+                bld.binary(IrBinaryOp::Pow, faulted, y)
+            };
+            bld.output_elementwise(out, DType::F32);
+            let graph = bld.build("pow_bin_nf").unwrap();
+
+            let label = format!("pow_bin_{case_label}_{fault_kind}");
+            assert_cpu_nonfinite(c.execute_ir("pow_bin_nf", &graph, &[&ha, &hb]), &label);
+            let g_res = g.execute_ir("pow_bin_nf", &graph, &[&ga, &gb]);
+            assert_ir_nonfinite(&g, g_res, "pow_bin_nf");
+        }
+    }
+
+    // 6. HuberGrad with NaN, +Inf, and -Inf diff must report OjasError::NonFinite on both CPU and wgpu.
+    for fault_kind in ["nan_sqrt", "pos_inf", "neg_inf"] {
+        let g = fresh();
+        let ha = Tensor::from_f32(&[1.0, -4.0, 2.0, 100.0], &[4], host_budget()).unwrap();
+        let ga = g.upload(&ha).unwrap();
+
+        let mut bld = IrBuilder::from_tensors("huber_grad_nf", &[&ga]).unwrap();
+        let x = bld.input(0);
+        let faulted = match fault_kind {
+            "nan_sqrt" => bld.unary(IrUnaryOp::Sqrt, x),
+            "pos_inf" => bld.unary(IrUnaryOp::Exp, x),
+            "neg_inf" => {
+                let ex = bld.unary(IrUnaryOp::Exp, x);
+                bld.unary(IrUnaryOp::Neg, ex)
+            }
+            _ => unreachable!(),
+        };
+        let out = bld.push(ojas_core::IrNode::HuberGrad {
+            diff: faulted,
+            delta: 1.0,
+            inv_n: 0.25,
+        });
+        bld.output_elementwise(out, DType::F32);
+        let graph = bld.build("huber_grad_nf").unwrap();
+
+        let label = format!("huber_grad_{fault_kind}");
+        assert_cpu_nonfinite(c.execute_ir("huber_grad_nf", &graph, &[&ha]), &label);
+        let g_res = g.execute_ir("huber_grad_nf", &graph, &[&ga]);
+        assert_ir_nonfinite(&g, g_res, "huber_grad_nf");
+    }
+
+    // 7. Intermediate Cast to I32 and U32 must preserve non-finite intermediates into outputs.
+    for cast_dtype in [DType::I32, DType::U32] {
+        for out_dtype in [DType::F32, DType::I32, DType::U32] {
+            for fault_kind in ["nan_sqrt", "pos_inf", "neg_inf"] {
+                let g = fresh();
+                let ha = Tensor::from_f32(&[1.0, -4.0, 2.0, 100.0], &[4], host_budget()).unwrap();
+                let ga = g.upload(&ha).unwrap();
+
+                let mut bld = IrBuilder::from_tensors("cast_nf", &[&ga]).unwrap();
+                let x = bld.input(0);
+                let faulted = match fault_kind {
+                    "nan_sqrt" => bld.unary(IrUnaryOp::Sqrt, x),
+                    "pos_inf" => bld.unary(IrUnaryOp::Exp, x),
+                    "neg_inf" => {
+                        let ex = bld.unary(IrUnaryOp::Exp, x);
+                        bld.unary(IrUnaryOp::Neg, ex)
+                    }
+                    _ => unreachable!(),
+                };
+                let casted = bld.cast(faulted, cast_dtype);
+                bld.output_elementwise(casted, out_dtype);
+                let graph = bld.build("cast_nf").unwrap();
+
+                let label = format!("cast_{cast_dtype:?}_{fault_kind}_{out_dtype:?}");
+                assert_cpu_nonfinite(c.execute_ir("cast_nf", &graph, &[&ha]), &label);
+                let g_res = g.execute_ir("cast_nf", &graph, &[&ga]);
+                assert_ir_nonfinite(&g, g_res, "cast_nf");
+            }
+        }
+    }
+
+    // 8. Finite parity check: Relu, Sign, Max, Min into F32, I32, and U32 outputs match CPU.
     {
         let g = gpu();
         let ha = Tensor::from_f32(&[-3.0, -0.0, 0.0, 2.0, 5.0], &[5], host_budget()).unwrap();
@@ -561,6 +693,81 @@ fn execute_ir_nonfinite_parity_cpu_and_wgpu() {
                         .unwrap(),
                     "output {out_idx} elem {i}"
                 );
+            }
+        }
+    }
+
+    // 9. Finite parity check: PowConst, Pow, HuberGrad, and intermediate I32/U32 Cast match CPU.
+    {
+        let g = gpu();
+        let ha = Tensor::from_f32(&[-3.0, -0.5, 0.0, 2.0, 5.0], &[5], host_budget()).unwrap();
+        let hb = Tensor::from_f32(&[3.0, 0.0, 2.0, 4.0, 2.0], &[5], host_budget()).unwrap();
+        let ga = up(&ha);
+        let gb = up(&hb);
+
+        // PowConst, Pow, HuberGrad (3 outputs)
+        {
+            let mut bld = IrBuilder::from_tensors("finite_pow_huber_parity", &[&ga, &gb]).unwrap();
+            let x = bld.input(0);
+            let y = bld.input(1);
+            let p0 = bld.unary(IrUnaryOp::PowConst(0.0), x);
+            let pb = bld.binary(IrBinaryOp::Pow, x, y);
+            let hg = bld.push(ojas_core::IrNode::HuberGrad {
+                diff: x,
+                delta: 1.5,
+                inv_n: 0.2,
+            });
+            bld.output_elementwise(p0, DType::F32);
+            bld.output_elementwise(pb, DType::F32);
+            bld.output_elementwise(hg, DType::F32);
+            let graph = bld.build("finite_pow_huber_parity").unwrap();
+
+            let c_outs = c
+                .execute_ir("finite_pow_huber_parity", &graph, &[&ha, &hb])
+                .unwrap();
+            let g_outs = g
+                .execute_ir("finite_pow_huber_parity", &graph, &[&ga, &gb])
+                .unwrap();
+            for (out_idx, (co, go)) in c_outs.iter().zip(&g_outs).enumerate() {
+                let gh = g.download(go).unwrap();
+                assert_eq!(gh.dtype(), co.dtype());
+                for i in 0..5 {
+                    let got = gh
+                        .read_host_f64_at_elem("finite_pow_huber_parity", i)
+                        .unwrap();
+                    let want = co
+                        .read_host_f64_at_elem("finite_pow_huber_parity", i)
+                        .unwrap();
+                    assert!(
+                        (got - want).abs() <= 1e-5,
+                        "pow_huber output {out_idx} elem {i}: got={got} want={want}"
+                    );
+                }
+            }
+        }
+
+        // Intermediate Cast to I32 and U32 (2 outputs)
+        {
+            let mut bld = IrBuilder::from_tensors("finite_cast_parity", &[&ga]).unwrap();
+            let x = bld.input(0);
+            let ci = bld.cast(x, DType::I32);
+            let cu = bld.cast(x, DType::U32);
+            bld.output_elementwise(ci, DType::F32);
+            bld.output_elementwise(cu, DType::F32);
+            let graph = bld.build("finite_cast_parity").unwrap();
+
+            let c_outs = c.execute_ir("finite_cast_parity", &graph, &[&ha]).unwrap();
+            let g_outs = g.execute_ir("finite_cast_parity", &graph, &[&ga]).unwrap();
+            for (out_idx, (co, go)) in c_outs.iter().zip(&g_outs).enumerate() {
+                let gh = g.download(go).unwrap();
+                assert_eq!(gh.dtype(), co.dtype());
+                for i in 0..5 {
+                    assert_eq!(
+                        gh.read_host_f64_at_elem("finite_cast_parity", i).unwrap(),
+                        co.read_host_f64_at_elem("finite_cast_parity", i).unwrap(),
+                        "cast output {out_idx} elem {i}"
+                    );
+                }
             }
         }
     }

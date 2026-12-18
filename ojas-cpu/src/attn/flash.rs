@@ -123,6 +123,7 @@ pub(super) fn forward(
         op,
         &[
             mul(op, nq, g.dim)?,
+            mul(op, nq, g.dim)?,
             2 * nq,
             mul(op, nq, width)?,
             scratch(op, sx, nq, g.dim, width)?,
@@ -167,7 +168,12 @@ pub(super) fn forward(
         let sx = fast(&inner);
         let kv = g.kv_plane(plane) * kv_stride;
         let span = kv + lo * dim..kv + hi * dim;
-        let qm = rows_of(q, plane * q_stride, qb, nq, dim);
+        let q_at = plane * q_stride + qb * dim;
+        let q_scaled: Vec<f32> = q[q_at..q_at + nq * dim]
+            .iter()
+            .map(|&val| val * g.scale)
+            .collect();
+        let qm = Mat::row_major(&q_scaled, nq, dim);
         let km = Mat::row_major(&k[span.clone()], nk, dim);
         let mut s = gemm(op, sx, &qm, &km.t())?;
         let (inv, row_lse) = softmax_rows(op, &mut s, &g, extras, (batch, head), len, qb, nq, lo)?;
@@ -255,6 +261,7 @@ pub(super) fn backward(
         op,
         &[
             mul(op, nq, dim)?,
+            mul(op, nq, dim)?,
             nq,
             mul(op, 2 * nq, width)?,
             mul(op, 2 * width, dim)?,
@@ -321,11 +328,17 @@ pub(super) fn backward(
                 let nk = hi - lo;
                 let span = kv + lo * dim..kv + hi * dim;
                 let qm = rows_of(q, base, qb, nq, dim);
+                let q_at = base + qb * dim;
+                let q_scaled: Vec<f32> = q[q_at..q_at + nq * dim]
+                    .iter()
+                    .map(|&val| val * g.scale)
+                    .collect();
+                let qsm = Mat::row_major(&q_scaled, nq, dim);
                 let gm = rows_of(grad_y, base, qb, nq, dim);
                 let km = Mat::row_major(&k[span.clone()], nk, dim);
                 let vm = Mat::row_major(&v[span], nk, dim);
                 let rows = plane * g.q_len + qb..plane * g.q_len + qb + nq;
-                let mut p = gemm(op, sx, &qm, &km.t())?;
+                let mut p = gemm(op, sx, &qsm, &km.t())?;
                 probs_from_lse(
                     op,
                     &mut p,
@@ -401,6 +414,7 @@ pub(super) fn bias_backward(
     let per_task = sum(
         op,
         &[
+            mul(op, nq, g.dim)?,
             mul(op, 2 * nq, width)?,
             mul(op, scratch(op, sx, nq, g.dim, width)?, 2)?,
         ],
@@ -440,12 +454,17 @@ pub(super) fn bias_backward(
                     let (lo, hi) = (k_block.start, k_block.end);
                     let nk = hi - lo;
                     let span = kv + lo * dim..kv + hi * dim;
-                    let qm = rows_of(q, base, qb, nq, dim);
+                    let q_at = base + qb * dim;
+                    let q_scaled: Vec<f32> = q[q_at..q_at + nq * dim]
+                        .iter()
+                        .map(|&val| val * g.scale)
+                        .collect();
+                    let qsm = Mat::row_major(&q_scaled, nq, dim);
                     let gm = rows_of(grad_y, base, qb, nq, dim);
                     let km = Mat::row_major(&k[span.clone()], nk, dim);
                     let vm = Mat::row_major(&v[span], nk, dim);
                     let rows = plane * g.q_len + qb..plane * g.q_len + qb + nq;
-                    let mut p = gemm(op, sx, &qm, &km.t())?;
+                    let mut p = gemm(op, sx, &qsm, &km.t())?;
                     probs_from_lse(
                         op,
                         &mut p,
@@ -503,6 +522,7 @@ fn softmax_rows(
     nq: usize,
     lo: usize,
 ) -> Result<(Vec<f32>, Vec<f32>), OjasError> {
+    let c = std::f32::consts::LOG2_E;
     let width = s.len() / nq.max(1);
     let mut inv = Vec::with_capacity(nq);
     let mut lse = Vec::with_capacity(nq);
@@ -515,20 +535,45 @@ fn softmax_rows(
             continue;
         }
         let span = keys.start - lo..keys.end - lo;
-        let (c, max) = if let Some(brow) = g.bias_row(extras.bias, batch, head, qb + i) {
-            for (slot, &bv) in row[span.clone()].iter_mut().zip(&brow[keys]) {
-                *slot = *slot * g.scale + bv;
+        let max = if let Some(brow) = g.bias_row(extras.bias, batch, head, qb + i) {
+            if g.allow_neg_inf_bias {
+                let mut any = false;
+                let mut max = f32::NEG_INFINITY;
+                for (slot, &bv) in row[span.clone()].iter_mut().zip(&brow[keys]) {
+                    if bv == f32::NEG_INFINITY {
+                        *slot = f32::NEG_INFINITY;
+                        continue;
+                    }
+                    let v = *slot + bv;
+                    if !v.is_finite() {
+                        return Err(nonfinite(op));
+                    }
+                    *slot = v;
+                    if !any || v > max {
+                        max = v;
+                        any = true;
+                    }
+                }
+                if !any {
+                    row.fill(0.0);
+                    inv.push(0.0);
+                    lse.push(0.0);
+                    continue;
+                }
+                max
+            } else {
+                for (slot, &bv) in row[span.clone()].iter_mut().zip(&brow[keys]) {
+                    *slot += bv;
+                }
+                max_finite(&row[span.clone()]).ok_or_else(|| nonfinite(op))?
             }
-            let max = max_finite(&row[span.clone()]).ok_or_else(|| nonfinite(op))?;
-            (std::f32::consts::LOG2_E, max)
         } else {
-            let max = max_finite(&row[span.clone()]).ok_or_else(|| nonfinite(op))?;
-            (g.scale * std::f32::consts::LOG2_E, max)
+            max_finite(&row[span.clone()]).ok_or_else(|| nonfinite(op))?
         };
         let off = -(max * c);
         let total = exp2_affine(&mut row[span.clone()], c, off);
         inv.push(1.0 / total);
-        let row_lse = -f64::from(off) * std::f64::consts::LN_2 + f64::from(total).ln();
+        let row_lse = f64::from(max) + f64::from(total).ln();
         lse.push(row_lse as f32);
         row[..span.start].fill(0.0);
         row[span.end..].fill(0.0);
@@ -536,9 +581,10 @@ fn softmax_rows(
     Ok((inv, lse))
 }
 
-/// Rebuilds `P = e^(scale·s + bias - lse)` from raw scores `s` and forward
-/// `lse`, zero outside each row's live key span. Empty/dead rows produce
-/// all-zero probabilities without checking `lse`.
+/// Rebuilds `P = e^(s + bias - lse)` from pre-scaled scores `s = (scale·q)·k`
+/// and forward `lse`, zero outside each row's live key span. Empty/dead rows
+/// (and rows where every visible key is `-inf`-masked) produce all-zero
+/// probabilities without checking `lse`.
 #[allow(clippy::too_many_arguments)]
 fn probs_from_lse(
     op: &'static str,
@@ -551,6 +597,7 @@ fn probs_from_lse(
     lo: usize,
     lse: &[f32],
 ) -> Result<(), OjasError> {
+    let c = std::f32::consts::LOG2_E;
     let width = s.len() / lse.len().max(1);
     for (i, (row, &l)) in s.chunks_exact_mut(width).zip(lse).enumerate() {
         let keys = g.keys_for(len, qb + i, extras.cu_seqlens);
@@ -562,19 +609,42 @@ fn probs_from_lse(
             return Err(nonfinite(op));
         }
         let span = keys.start - lo..keys.end - lo;
-        let (c, max) = if let Some(brow) = g.bias_row(extras.bias, batch, head, qb + i) {
-            for (slot, &bv) in row[span.clone()].iter_mut().zip(&brow[keys]) {
-                *slot = *slot * g.scale + bv;
+        let max = if let Some(brow) = g.bias_row(extras.bias, batch, head, qb + i) {
+            if g.allow_neg_inf_bias {
+                let mut any = false;
+                let mut max = f32::NEG_INFINITY;
+                for (slot, &bv) in row[span.clone()].iter_mut().zip(&brow[keys]) {
+                    if bv == f32::NEG_INFINITY {
+                        *slot = f32::NEG_INFINITY;
+                        continue;
+                    }
+                    let v = *slot + bv;
+                    if !v.is_finite() {
+                        return Err(nonfinite(op));
+                    }
+                    *slot = v;
+                    if !any || v > max {
+                        max = v;
+                        any = true;
+                    }
+                }
+                if !any {
+                    row.fill(0.0);
+                    continue;
+                }
+                max
+            } else {
+                for (slot, &bv) in row[span.clone()].iter_mut().zip(&brow[keys]) {
+                    *slot += bv;
+                }
+                max_finite(&row[span.clone()]).ok_or_else(|| nonfinite(op))?
             }
-            let max = max_finite(&row[span.clone()]).ok_or_else(|| nonfinite(op))?;
-            (std::f32::consts::LOG2_E, max)
         } else {
-            let max = max_finite(&row[span.clone()]).ok_or_else(|| nonfinite(op))?;
-            (g.scale * std::f32::consts::LOG2_E, max)
+            max_finite(&row[span.clone()]).ok_or_else(|| nonfinite(op))?
         };
         let off = -(max * c);
         exp2_affine(&mut row[span.clone()], c, off);
-        let corr = (-f64::from(l) * std::f64::consts::LOG2_E - f64::from(off)).exp2() as f32;
+        let corr = (f64::from(max) - f64::from(l)).exp() as f32;
         for p in &mut row[span.clone()] {
             *p *= corr;
         }

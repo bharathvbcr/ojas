@@ -16,6 +16,7 @@ const FLAG_BIAS: u32 = 2;
 const FLAG_LENS: u32 = 4;
 const FLAG_DEAD_ROWS: u32 = 8;
 const FLAG_BF16_ACCUM: u32 = 16;
+const FLAG_ALLOW_NEG_INF_BIAS: u32 = 32;
 
 /// Query rows of one tile (`ATT_BQ`), and key rows (`ATT_BK`).
 const TILE_Q: usize = ATTN_ROWS;
@@ -128,7 +129,11 @@ impl Worker {
             self.check_attn_operand(&st, gy, &gv, g.bf16_native, ST_IN)?;
         }
         if let (Some(a), Some(x)) = (bias, bv.as_ref()) {
-            self.check_operand(&st, a, x, ST_IN)?;
+            if geom.allow_neg_inf_bias {
+                self.check_bias_neg_inf(&st, x, ST_IN)?;
+            } else {
+                self.check_operand(&st, a, x, ST_IN)?;
+            }
         }
 
         let rows = u32_of(rows_n)?;
@@ -157,6 +162,11 @@ impl Worker {
             | (if geom.dead_rows { FLAG_DEAD_ROWS } else { 0 })
             | (if self.bf16_accum() {
                 FLAG_BF16_ACCUM
+            } else {
+                0
+            })
+            | (if geom.allow_neg_inf_bias {
+                FLAG_ALLOW_NEG_INF_BIAS
             } else {
                 0
             });
