@@ -873,6 +873,160 @@ mod tests {
     }
 
     #[test]
+    fn regression_loss_two_pass_max_rescaled_extreme_ranges() {
+        let budget = Budget::new(32 * 1024 * 1024);
+        let cpu = CpuBackend::new(budget.clone());
+
+        let assert_rel_close = |name: &str, got: f32, want: f32, rel_tol: f32| {
+            assert!(
+                got.is_finite() && want.is_finite(),
+                "{name}: expected finite values, got={got:e}, want={want:e}"
+            );
+            let denom = want.abs().max(f32::MIN_POSITIVE);
+            let rel = (got - want).abs() / denom;
+            assert!(
+                rel <= rel_tol,
+                "{name}: got {got:e}, want {want:e} (rel_err {rel:e} > {rel_tol:e})"
+            );
+        };
+
+        // 1. Forward MSE overflow avoidance: single large element whose square overflows f32,
+        //    but mean is finite (1e40 / 1000 = 1e37).
+        let mut p_mse_big = vec![0.0f32; 1000];
+        p_mse_big[0] = 1e20;
+        let t_zeros_1000 = vec![0.0f32; 1000];
+        let (got, fault) = generated_host::host_mse_loss_fwd(&p_mse_big, &t_zeros_1000);
+        let want = cpu
+            .mse_loss_forward(
+                &Tensor::from_f32(&p_mse_big, &[1000], &budget).unwrap(),
+                &Tensor::from_f32(&t_zeros_1000, &[1000], &budget).unwrap(),
+            )
+            .unwrap()
+            .to_f32_vec()
+            .unwrap()[0];
+        assert!(!fault, "mse_fwd big outlier must not fault");
+        assert_rel_close("mse_fwd_big_outlier", got, want, 1e-5);
+
+        // 2. Forward MSE sum overflow avoidance: 4 * (1.5e19)^2 = 9e38 overflows sum, mean = 2.25e38.
+        let p_mse_sum = vec![1.5e19f32; 4];
+        let t_zeros_4 = vec![0.0f32; 4];
+        let (got, fault) = generated_host::host_mse_loss_fwd(&p_mse_sum, &t_zeros_4);
+        let want = cpu
+            .mse_loss_forward(
+                &Tensor::from_f32(&p_mse_sum, &[4], &budget).unwrap(),
+                &Tensor::from_f32(&t_zeros_4, &[4], &budget).unwrap(),
+            )
+            .unwrap()
+            .to_f32_vec()
+            .unwrap()[0];
+        assert!(!fault, "mse_fwd sum overflow witness must not fault");
+        assert_rel_close("mse_fwd_sum_overflow", got, want, 1e-5);
+
+        // 3. Forward L1 near-FLT_MAX opposite-sign inputs: p - t overflows, mean = FLT_MAX.
+        let p_l1_opp = [f32::MAX, 0.0];
+        let t_l1_opp = [-f32::MAX, 0.0];
+        let (got, fault) = generated_host::host_l1_loss_fwd(&p_l1_opp, &t_l1_opp);
+        let want = cpu
+            .l1_loss_forward(
+                &Tensor::from_f32(&p_l1_opp, &[2], &budget).unwrap(),
+                &Tensor::from_f32(&t_l1_opp, &[2], &budget).unwrap(),
+            )
+            .unwrap()
+            .to_f32_vec()
+            .unwrap()[0];
+        assert!(!fault, "l1_fwd opposite-sign FLT_MAX must not fault");
+        assert_rel_close("l1_fwd_opposite_flt_max", got, want, 1e-5);
+
+        // 4. Forward Huber near-FLT_MAX opposite-sign (linear branch) and quadratic-branch overflow.
+        let (got, fault) = generated_host::host_huber_loss_fwd(&p_l1_opp, &t_l1_opp, 1.0);
+        let want = cpu
+            .huber_loss_forward(
+                &Tensor::from_f32(&p_l1_opp, &[2], &budget).unwrap(),
+                &Tensor::from_f32(&t_l1_opp, &[2], &budget).unwrap(),
+                1.0,
+            )
+            .unwrap()
+            .to_f32_vec()
+            .unwrap()[0];
+        assert!(!fault, "huber_fwd opposite-sign FLT_MAX must not fault");
+        assert_rel_close("huber_fwd_opposite_flt_max", got, want, 1e-5);
+
+        let mut p_hub_quad = vec![0.0f32; 1000];
+        p_hub_quad[0] = 3e19;
+        let (got, fault) = generated_host::host_huber_loss_fwd(&p_hub_quad, &t_zeros_1000, 1e20);
+        let want = cpu
+            .huber_loss_forward(
+                &Tensor::from_f32(&p_hub_quad, &[1000], &budget).unwrap(),
+                &Tensor::from_f32(&t_zeros_1000, &[1000], &budget).unwrap(),
+                1e20,
+            )
+            .unwrap()
+            .to_f32_vec()
+            .unwrap()[0];
+        assert!(!fault, "huber_fwd quadratic outlier must not fault");
+        assert_rel_close("huber_fwd_quad_outlier", got, want, 1e-5);
+
+        // 5. Tiny-magnitude (1e-20f) MSE with large n (5000): must stay non-zero (1e-40f).
+        let p_tiny = vec![1e-20f32; 5000];
+        let t_tiny = vec![0.0f32; 5000];
+        let (got, fault) = generated_host::host_mse_loss_fwd(&p_tiny, &t_tiny);
+        let want = cpu
+            .mse_loss_forward(
+                &Tensor::from_f32(&p_tiny, &[5000], &budget).unwrap(),
+                &Tensor::from_f32(&t_tiny, &[5000], &budget).unwrap(),
+            )
+            .unwrap()
+            .to_f32_vec()
+            .unwrap()[0];
+        assert!(!fault, "mse_fwd tiny magnitude must not fault");
+        assert!(got > 0.0, "mse_fwd tiny magnitude must not underflow to 0");
+        assert_rel_close("mse_fwd_tiny_1e-20", got, want, 1e-3);
+
+        // 6. Backward MSE on opposite-sign large inputs with n >= 2.
+        let p_bwd = [2e38f32, -2e38, 0.0];
+        let t_bwd = [-2e38f32, 2e38, 0.0];
+        let mut grad = [0.0f32; 3];
+        let fault = generated_host::host_mse_loss_bwd(&p_bwd, &t_bwd, &mut grad, 2.0 / 3.0);
+        let want_bwd = cpu
+            .mse_loss_backward(
+                &Tensor::from_f32(&p_bwd, &[3], &budget).unwrap(),
+                &Tensor::from_f32(&t_bwd, &[3], &budget).unwrap(),
+            )
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        assert!(!fault, "mse_bwd opposite-sign large inputs must not fault");
+        for (i, (&g, &w)) in grad.iter().zip(&want_bwd).enumerate() {
+            assert_rel_close(&format!("mse_bwd_opp[{i}]"), g, w, 1e-5);
+        }
+
+        // 7. Zero-difference inputs return 0.0 with no fault.
+        let same = vec![42.25f32; 16];
+        assert_eq!(
+            generated_host::host_mse_loss_fwd(&same, &same),
+            (0.0, false)
+        );
+        assert_eq!(generated_host::host_l1_loss_fwd(&same, &same), (0.0, false));
+        assert_eq!(
+            generated_host::host_huber_loss_fwd(&same, &same, 1.0),
+            (0.0, false)
+        );
+
+        // 8. True overflow still flags fault.
+        let (_, fault_mse_ovf) = generated_host::host_mse_loss_fwd(&[1e20; 4], &[0.0; 4]);
+        assert!(fault_mse_ovf, "true MSE overflow must fault");
+        let (_, fault_l1_ovf) = generated_host::host_l1_loss_fwd(&[f32::MAX], &[-f32::MAX]);
+        assert!(fault_l1_ovf, "true L1 overflow must fault");
+        let (_, fault_hub_ovf) =
+            generated_host::host_huber_loss_fwd(&[f32::MAX], &[-f32::MAX], 2.0);
+        assert!(fault_hub_ovf, "true Huber overflow must fault");
+
+        // 9. Non-finite inputs still flag fault.
+        let (_, fault_nan) = generated_host::host_mse_loss_fwd(&[f32::NAN, 1.0], &[0.0, 0.0]);
+        assert!(fault_nan, "NaN input must fault");
+    }
+
+    #[test]
     fn wide_float_ir_validates_and_emits_all_four_targets() {
         use crate::ir::{
             binary, check_finite, f32_lit, let_f32, let_wide, load, narrow, read_f32, select,
