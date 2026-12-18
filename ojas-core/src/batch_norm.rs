@@ -36,7 +36,7 @@ pub struct RunningStats {
 /// lets the backward need neither `eps` nor the running statistics.
 ///
 /// `running` is `Some` exactly when the forward was in training mode, as
-/// [`crate::ConvGrad::bias`] is `Some` exactly when the forward had a bias:
+/// [`crate::spatial::ConvGrad::bias`] is `Some` exactly when the forward had a bias:
 /// an eval forward updates nothing and returns no copies.
 #[derive(Clone, Debug)]
 pub struct BatchNormOut {
