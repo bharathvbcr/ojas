@@ -684,9 +684,9 @@ pub(crate) fn log_softmax_forward(
                 let md = f64::from(m);
                 let mut sum_exp = 0.0f64;
                 for &v in x_row {
-                    sum_exp += (f64::from(v) - md).exp();
+                    sum_exp += exp_f64(f64::from(v) - md);
                 }
-                let lse = md + sum_exp.ln();
+                let lse = md + ln_f64(sum_exp);
                 for (d, &v) in d_row.iter_mut().zip(x_row) {
                     *d = (f64::from(v) - lse) as f32;
                 }
@@ -733,7 +733,7 @@ pub(crate) fn log_softmax_backward(
                     sum_g += f64::from(g);
                 }
                 for ((d, &lv), &g) in d_row.iter_mut().zip(y_row).zip(g_row) {
-                    *d = (f64::from(g) - f64::from(lv).exp() * sum_g) as f32;
+                    *d = (f64::from(g) - exp_f64(f64::from(lv)) * sum_g) as f32;
                 }
             }
             Ok(())
@@ -1154,14 +1154,14 @@ pub(crate) fn bce_loss_forward(
         } else if pd == 0.0 {
             return Err(nonfinite(op));
         } else {
-            td * pd.ln()
+            td * ln_f64(pd)
         };
         let term2 = if td == 1.0 {
             0.0
         } else if pd == 1.0 {
             return Err(nonfinite(op));
         } else {
-            (1.0 - td) * (1.0 - pd).ln()
+            (1.0 - td) * ln_f64(1.0 - pd)
         };
         sum += -(term1 + term2);
     }
@@ -1217,7 +1217,7 @@ pub(crate) fn bce_with_logits_forward(
         let xd = f64::from(x);
         let td = f64::from(t);
         let max_val = xd.max(0.0);
-        sum += max_val - xd * td + (-xd.abs()).exp().ln_1p();
+        sum += max_val - xd * td + log1p_f64(exp_f64(-xd.abs()));
     }
     let mean = (sum / logits.len() as f64) as f32;
     if !mean.is_finite() {
@@ -1238,9 +1238,9 @@ pub(crate) fn bce_with_logits_backward(
     binary_map(op, budget, exec, shape, logits, target, |x, t| {
         let xd = f64::from(x);
         let sig = if xd >= 0.0 {
-            1.0 / (1.0 + (-xd).exp())
+            1.0 / (1.0 + exp_f64(-xd))
         } else {
-            let e = xd.exp();
+            let e = exp_f64(xd);
             e / (1.0 + e)
         };
         ((sig - f64::from(t)) * inv_n) as f32
@@ -1263,7 +1263,7 @@ pub(crate) fn kl_div_forward(
         }
         if q > 0.0 {
             let qd = f64::from(q);
-            sum += qd * (qd.ln() - f64::from(lp));
+            sum += qd * (ln_f64(qd) - f64::from(lp));
         }
     }
     let mean = (sum / log_probs.len() as f64) as f32;

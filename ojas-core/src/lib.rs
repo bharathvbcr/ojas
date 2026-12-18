@@ -113,7 +113,7 @@ pub use dtype::{
     fp8_e4m3_to_f32, fp8_e5m2_is_finite, fp8_e5m2_to_f32, DType,
 };
 pub use erf_exact::{erf_exact, erf_f64, gelu_erf_backward_exact, gelu_erf_exact};
-pub use error::OjasError;
+pub use error::{fmt_bytes, CapacityCause, CapacityDetail, OjasError};
 pub use exp_exact::{
     cos_f64, exp_exact, exp_f64, ln_exact, ln_f64, log1p_exact, log1p_f64, log_sum_exp_exact,
     pow_exact, pow_f64, sin_cos_f64,

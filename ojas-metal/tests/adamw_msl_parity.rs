@@ -28,7 +28,7 @@ use std::process::Command;
 
 use common::*;
 use ojas_core::backend_contract::check_adamw;
-use ojas_core::{AdamWConfig, BackendCore, BackendModule, OjasError};
+use ojas_core::{AdamWConfig, BackendCore, BackendOptim, OjasError};
 use tessl::dispatch::{dispatch_1d, set_gpu_buf_offset, set_u32};
 use tessl::runtime::GpuRuntime;
 

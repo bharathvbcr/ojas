@@ -1526,11 +1526,11 @@ impl Worker {
         if classify_alloc(&failed) == AllocFailure::Other {
             return Err(metal_err(failed));
         }
-        Err(OjasError::CapacityExceeded {
-            requested: bytes as u64,
-            cap: self.rt.memory_info().recommended_working_set,
-            live: self.rt.current_allocated_bytes(),
-        })
+        Err(OjasError::capacity_exceeded(
+            bytes as u64,
+            self.rt.memory_info().recommended_working_set,
+            self.rt.current_allocated_bytes(),
+        ))
     }
 
     /// gdn backward's scratch, retried like any device allocation.
@@ -3397,17 +3397,11 @@ impl Worker {
             let c = self.tt(&y, &[rows, nout])?;
             let bias_t = self.aligned_vec(&bv, nout)?;
             tessl::gemm::gemm_nt_bf16_bias(&a, &b, &c, &bias_t, false).map_err(metal_err)?;
-        } else if lane == Lane::ExactF32 && self.rt.has_tensorops() {
-            let a = self.mat(&xv, rows, kin)?;
-            let b = self.mat(&wv, nout, kin)?;
-            let c = self.tt(&y, &[rows, nout])?;
-            let bias_t = self.aligned_vec(&bv, nout)?;
-            tessl::gemm::gemm_nt_f32_bias(&a, &b, &c, &bias_t).map_err(metal_err)?;
         } else {
-            // FixedOrder or non-TensorOps f32: run the GEMM, then add bias in
-            // place (`ojas_bias_rows`), which checks each sum so no output scan
-            // and no second buffer are needed. Bit for bit `linear_forward`
-            // followed by `broadcast_add_forward`.
+            // f32: the exact-f32 GEMM, then the bias added in place by a pass
+            // that checks each sum (`ojas_bias_rows`), so no output scan and
+            // no second buffer. Bit for bit `linear_forward` followed by
+            // `broadcast_add_forward`.
             self.gemm_nt(lane, &xv, &wv, &y, rows, kin, nout)?;
             let (r, c) = (u32_of(rows)?, u32_of(nout)?);
             self.k2("ojas_bias_rows", nout, rows, |b| {
@@ -7297,7 +7291,12 @@ mod tests {
     /// can, and nothing is resident when tessl refuses it.
     fn oversize_worker() -> (Worker, Arc<Waits>) {
         let waits = Arc::new(Waits::default());
-        let w = Worker::open(Arc::clone(&waits), Budget::new(1 << 44)).expect("Metal device");
+        let w = Worker::open(
+            Arc::clone(&waits),
+            Budget::new(1 << 44),
+            Arc::new(crate::link::CancelState::default()),
+        )
+        .expect("Metal device");
         (w, waits)
     }
 
@@ -7560,8 +7559,12 @@ mod tests {
     /// `(0, 100, 4)` names a `[4, 100]` weight the buffer cannot hold.
     #[test]
     fn the_fixed_order_gemm_lane_refuses_what_the_fast_lane_refuses() {
-        let mut w =
-            Worker::open(Arc::new(Waits::default()), Budget::new(8 << 30)).expect("Metal device");
+        let mut w = Worker::open(
+            Arc::new(Waits::default()),
+            Budget::new(8 << 30),
+            Arc::new(crate::link::CancelState::default()),
+        )
+        .expect("Metal device");
         let x = upload(&mut w, &pattern(64, 1));
         let wt = upload(&mut w, &pattern(64, 2));
         let gy = upload(&mut w, &pattern(64, 3));
@@ -7875,8 +7878,12 @@ mod tests {
             }
             v
         };
-        let mut dev =
-            Worker::open(Arc::new(Waits::default()), Budget::new(8 << 30)).expect("Metal device");
+        let mut dev = Worker::open(
+            Arc::new(Waits::default()),
+            Budget::new(8 << 30),
+            Arc::new(crate::link::CancelState::default()),
+        )
+        .expect("Metal device");
         let mut out = Vec::new();
         // `(class, has subnormal operands, case)`. Single-term products
         // (n = 1, m = 1) put a subnormal operand alone in an output; the wider
@@ -8117,8 +8124,12 @@ mod tests {
     /// parity tests' tolerance. One past the compiled width is refused.
     #[test]
     fn tiled_backward_matches_cpu_at_head_dims_up_to_256() {
-        let mut w =
-            Worker::open(Arc::new(Waits::default()), Budget::new(8 << 30)).expect("Metal device");
+        let mut w = Worker::open(
+            Arc::new(Waits::default()),
+            Budget::new(8 << 30),
+            Arc::new(crate::link::CancelState::default()),
+        )
+        .expect("Metal device");
         let cpu = ojas_cpu::CpuBackend::new(Budget::new(8 << 30))
             .with_numerics(ojas_core::Numerics::Exact);
         for (bh, t, d) in [
@@ -8275,7 +8286,12 @@ mod tests {
     #[test]
     fn forward_past_512_is_refused_and_257_to_512_run_the_512_kernel() {
         let waits = Arc::new(Waits::default());
-        let mut w = Worker::open(waits.clone(), Budget::new(8 << 30)).expect("Metal device");
+        let mut w = Worker::open(
+            waits.clone(),
+            Budget::new(8 << 30),
+            Arc::new(crate::link::CancelState::default()),
+        )
+        .expect("Metal device");
         let over = ATTN_MAX_HEAD_DIM + 1;
         let x = upload(&mut w, &pattern(4 * over as usize, 2));
         let geom = |d: u32| SdpaGeom {
@@ -8326,8 +8342,12 @@ mod tests {
     /// the parity tests' tolerance.
     #[test]
     fn forward_matches_cpu_at_head_dims_up_to_256() {
-        let mut w =
-            Worker::open(Arc::new(Waits::default()), Budget::new(8 << 30)).expect("Metal device");
+        let mut w = Worker::open(
+            Arc::new(Waits::default()),
+            Budget::new(8 << 30),
+            Arc::new(crate::link::CancelState::default()),
+        )
+        .expect("Metal device");
         let cpu = ojas_cpu::CpuBackend::new(Budget::new(8 << 30))
             .with_numerics(ojas_core::Numerics::Exact);
         for (bh, t, d) in [

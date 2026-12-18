@@ -403,11 +403,7 @@ fn try_reserve_f32(op: &'static str, data: &mut Vec<f32>, len: usize) -> Result<
             detail: "allocation byte length overflows".to_string(),
         })?;
     if data.try_reserve_exact(len).is_err() {
-        return Err(OjasError::CapacityExceeded {
-            requested: bytes,
-            cap: bytes,
-            live: 0,
-        });
+        return Err(OjasError::capacity_exceeded(bytes, bytes, 0));
     }
     Ok(())
 }

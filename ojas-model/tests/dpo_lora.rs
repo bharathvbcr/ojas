@@ -405,19 +405,19 @@ fn dpo_contract_refusals_and_sequence_job_scale_preserved() {
 #[test]
 fn train_dpo_end_to_end_with_preference_pair_dataset_is_bit_identical_in_exact_mode() {
     use ojas_data::{Dataset, PreferencePair, PreferencePairDataset};
-    use ojas_train::dpo::{train_dpo, DpoConfig, DpoObjective, DpoPairInput};
+    use ojas_train::dpo::{train_dpo, DpoObjective, DpoPairInput, TapeDpoConfig};
 
     let ds_budget = Budget::new(1024 * 1024);
     let raw_pairs = vec![
-        PreferencePair::new(vec![1, 2], vec![3, 4, 5], vec![6, 7, 8, 9]),
-        PreferencePair::new(vec![2, 3], vec![4, 5, 6], vec![7, 8, 9]),
+        PreferencePair::new(&[1, 2], &[3, 4, 5], &[6, 7, 8, 9]),
+        PreferencePair::new(&[2, 3], &[4, 5, 6], &[7, 8, 9]),
     ];
-    let dataset = PreferencePairDataset::new(&raw_pairs, spec().vocab as u32, &ds_budget).unwrap();
+    let dataset = PreferencePairDataset::new(raw_pairs, spec().vocab, ds_budget).unwrap();
 
     let run_once = || {
         let budget = Budget::new(64 * 1024 * 1024);
         let mut provider = open_lora_provider(12, ActivationCheckpoint::Blocks, budget);
-        let cfg = DpoConfig {
+        let cfg = TapeDpoConfig {
             beta: 0.2,
             sft_weight: 0.05,
             lr: 2e-2,
@@ -429,13 +429,7 @@ fn train_dpo_end_to_end_with_preference_pair_dataset_is_bit_identical_in_exact_m
         let obj = DpoObjective::new(cfg).unwrap();
         let stream = (0..6).map(|i| {
             let p = dataset.get(i % dataset.len()).unwrap();
-            DpoPairInput {
-                prompt: p.prompt,
-                chosen: p.chosen,
-                rejected: p.rejected,
-                ref_chosen_logp: p.ref_chosen_logp.map(f64::from),
-                ref_rejected_logp: p.ref_rejected_logp.map(f64::from),
-            }
+            DpoPairInput::from_preference_pair(&p)
         });
         train_dpo(&mut provider, &obj, stream, |_| {}).unwrap()
     };

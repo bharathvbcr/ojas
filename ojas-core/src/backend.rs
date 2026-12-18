@@ -2691,14 +2691,14 @@ pub trait BackendFloat: BackendCore + BackendModule {
     }
 
     /// Numerically stable elementwise `log(sigmoid(input))`.
-    /// [`crate::log_sigmoid_forward_dims`] validates.
+    /// [`crate::shapes::log_sigmoid_forward_dims`] validates.
     fn log_sigmoid_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         let _ = input;
         Err(unsupported_op(self.id(), "log_sigmoid_forward"))
     }
 
     /// Gradient of [`Self::log_sigmoid_forward`]: `grad_output * sigmoid(-input)`.
-    /// [`crate::log_sigmoid_backward_dims`] validates.
+    /// [`crate::shapes::log_sigmoid_backward_dims`] validates.
     fn log_sigmoid_backward(
         &self,
         input: &Tensor,
@@ -2709,14 +2709,14 @@ pub trait BackendFloat: BackendCore + BackendModule {
     }
 
     /// Numerically stable elementwise `softplus(input) = log(1 + exp(input))`.
-    /// [`crate::softplus_forward_dims`] validates.
+    /// [`crate::shapes::softplus_forward_dims`] validates.
     fn softplus_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         let _ = input;
         Err(unsupported_op(self.id(), "softplus_forward"))
     }
 
     /// Gradient of [`Self::softplus_forward`]: `grad_output * sigmoid(input)`.
-    /// [`crate::softplus_backward_dims`] validates.
+    /// [`crate::shapes::softplus_backward_dims`] validates.
     fn softplus_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
         let _ = (input, grad_output);
         Err(unsupported_op(self.id(), "softplus_backward"))
@@ -2725,7 +2725,7 @@ pub trait BackendFloat: BackendCore + BackendModule {
     /// Per-position token log-probability gather:
     /// `out[r] = log_softmax(logits[r])[targets[r]]` for non-ignored rows, and `0.0`
     /// where `ignore_index == Some(targets[r])`.
-    /// [`crate::sequence_log_probs_forward_dims`] validates.
+    /// [`crate::shapes::sequence_log_probs_forward_dims`] validates.
     fn sequence_log_probs_forward(
         &self,
         logits: &Tensor,
@@ -2739,7 +2739,7 @@ pub trait BackendFloat: BackendCore + BackendModule {
     /// Gradient of [`Self::sequence_log_probs_forward`] with respect to `logits`:
     /// `grad_logits[r, v] = grad_output[r] * (1[v == targets[r]] - softmax(logits[r])[v])`
     /// for non-ignored rows, and `0.0` where `ignore_index == Some(targets[r])`.
-    /// [`crate::sequence_log_probs_backward_dims`] validates.
+    /// [`crate::shapes::sequence_log_probs_backward_dims`] validates.
     fn sequence_log_probs_backward(
         &self,
         logits: &Tensor,
@@ -7710,7 +7710,8 @@ pub(crate) mod tests {
             Err(OjasError::CapacityExceeded {
                 requested: 8,
                 cap: 8,
-                live: 8
+                live: 8,
+                ..
             })
         ));
         assert_eq!(tight.live_bytes().unwrap(), 8);
