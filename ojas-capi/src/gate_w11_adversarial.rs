@@ -156,10 +156,13 @@ fn the_call_table_covers_every_op() {
     // (`bce_loss_with_opts_{forward,backward}`,
     // `bce_with_logits_with_opts_{forward,backward}`): compute ops named
     // nowhere in this file, polled like `bce_loss_forward`, so `refused`
-    // rises by four.
+    // rises by four. 195 since `cached_attention_masked_forward`: a compute
+    // op named nowhere in this file, polled like `cached_attention_forward`,
+    // so `refused` rises by one. 197 since `log_sigmoid_{forward,backward}`
+    // (#298): compute ops named nowhere in this file, so `refused` rises by two.
     assert_eq!(
         ops.len(),
-        194,
+        197,
         "op count changed: pin the new op's admission"
     );
 }
@@ -256,15 +259,16 @@ fn a_tripped_gate_refuses_polling_ops_without_repolling_and_keeps_commit_ops_ope
         assert_eq!(was_refused, !uninterruptible, "{name}: {r}");
         refused += usize::from(was_refused);
     }
-    // 194 ops (including `execute_ir` from #230, the nine ops from #227,
-    // `cached_attention_forward_with_bias`, `paged_kv_copy_blocks`, and #287's
-    // four BCE-with-options ops): outside commit phase `download` and
-    // `lend_host` poll before `adamw_step` latches commit phase, while the six
-    // optimizer commit ops (`adamw_step`, `muon_ns5_step`, `adam_step`,
-    // `sgd_step`, `adamw_step_batch`, `adam_step_batch`) and `sync` (which
-    // runs after `adamw_step`) stay uninterruptible -> 194 - 7 = 187 refused
-    // in this sweep order.
-    assert_eq!(refused, 187);
+    // 197 ops (including `execute_ir` from #230, the nine ops from #227,
+    // `cached_attention_forward_with_bias`, `paged_kv_copy_blocks`, #287's
+    // four BCE-with-options ops, `cached_attention_masked_forward`, and #298's
+    // two `log_sigmoid` ops): outside commit phase `download` and `lend_host`
+    // poll before `adamw_step` latches commit phase, while the six optimizer
+    // commit ops (`adamw_step`, `muon_ns5_step`, `adam_step`, `sgd_step`,
+    // `adamw_step_batch`, `adam_step_batch`) and `sync` (which runs after
+    // `adamw_step`) stay uninterruptible -> 197 - 7 = 190 refused in this
+    // sweep order.
+    assert_eq!(refused, 190);
     assert_eq!(
         polls.load(Ordering::SeqCst),
         1,
