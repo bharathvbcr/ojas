@@ -563,6 +563,358 @@ pub fn shared_specs() -> Vec<KernelSpec> {
             },
             targets: TargetMask::ALL,
         },
+        // 21. bce_loss_forward: -mean(t * ln(p) + (1 - t) * ln(1 - p))
+        KernelSpec {
+            op_name: "bce_loss_forward",
+            kernel_name: "bce_loss_fwd",
+            doc: "Binary cross-entropy loss reduction: -mean(t * ln(p) + (1 - t) * ln(1 - p)).",
+            buffers: vec![read_f32("x0"), read_f32("x1"), write_f32("y0")],
+            params: vec![],
+            kind: KernelKind::BlockReduceMean {
+                map_stmts: vec![
+                    let_f32("p", load("x0")),
+                    let_f32("t", load("x1")),
+                    check_finite(var("p")),
+                    check_finite(var("t")),
+                    let_bool(
+                        "dom_ok",
+                        binary(
+                            And,
+                            binary(
+                                And,
+                                binary(Ge, var("p"), f32_lit(0.0)),
+                                binary(Le, var("p"), f32_lit(1.0)),
+                            ),
+                            binary(
+                                And,
+                                binary(Ge, var("t"), f32_lit(0.0)),
+                                binary(Le, var("t"), f32_lit(1.0)),
+                            ),
+                        ),
+                    ),
+                    let_f32(
+                        "term1",
+                        select(
+                            binary(Eq, var("t"), f32_lit(0.0)),
+                            f32_lit(0.0),
+                            select(
+                                binary(Eq, var("p"), f32_lit(0.0)),
+                                nan_f32(),
+                                binary(Mul, var("t"), unary(Log, var("p"))),
+                            ),
+                        ),
+                    ),
+                    let_f32(
+                        "term2",
+                        select(
+                            binary(Eq, var("t"), f32_lit(1.0)),
+                            f32_lit(0.0),
+                            select(
+                                binary(Eq, var("p"), f32_lit(1.0)),
+                                nan_f32(),
+                                binary(
+                                    Mul,
+                                    binary(Sub, f32_lit(1.0), var("t")),
+                                    unary(Log, binary(Sub, f32_lit(1.0), var("p"))),
+                                ),
+                            ),
+                        ),
+                    ),
+                ],
+                term: select(
+                    var("dom_ok"),
+                    unary(Neg, binary(Add, var("term1"), var("term2"))),
+                    nan_f32(),
+                ),
+            },
+            targets: TargetMask::ALL,
+        },
+        // 22. bce_loss_backward: (p - t) / (p * (1 - p) * N)
+        KernelSpec {
+            op_name: "bce_loss_backward",
+            kernel_name: "bce_loss_bwd",
+            doc: "BCE loss backward: dpred = (pred - target) / (pred * (1 - pred) * N).",
+            buffers: vec![read_f32("x0"), read_f32("x1"), write_f32("y0")],
+            params: vec![param_f32("inv_n")],
+            kind: KernelKind::Elementwise {
+                stmts: vec![
+                    let_f32("p", load("x0")),
+                    let_f32("t", load("x1")),
+                    check_finite(var("p")),
+                    check_finite(var("t")),
+                    let_bool(
+                        "dom_ok",
+                        binary(
+                            And,
+                            binary(
+                                And,
+                                binary(Gt, var("p"), f32_lit(0.0)),
+                                binary(Lt, var("p"), f32_lit(1.0)),
+                            ),
+                            binary(
+                                And,
+                                binary(Ge, var("t"), f32_lit(0.0)),
+                                binary(Le, var("t"), f32_lit(1.0)),
+                            ),
+                        ),
+                    ),
+                    let_f32(
+                        "dx",
+                        select(
+                            var("dom_ok"),
+                            binary(
+                                Mul,
+                                binary(
+                                    Div,
+                                    binary(Sub, var("p"), var("t")),
+                                    binary(Mul, var("p"), binary(Sub, f32_lit(1.0), var("p"))),
+                                ),
+                                param("inv_n"),
+                            ),
+                            nan_f32(),
+                        ),
+                    ),
+                    store("y0", var("dx")),
+                ],
+            },
+            targets: TargetMask::ALL,
+        },
+        // 23. bce_with_logits_forward: mean(max(x, 0) - x * t + ln(1 + exp(-|x|)))
+        KernelSpec {
+            op_name: "bce_with_logits_forward",
+            kernel_name: "bce_with_logits_fwd",
+            doc: "Numerically stable BCE-with-logits forward reduction.",
+            buffers: vec![read_f32("x0"), read_f32("x1"), write_f32("y0")],
+            params: vec![],
+            kind: KernelKind::BlockReduceMean {
+                map_stmts: vec![
+                    let_f32("x", load("x0")),
+                    let_f32("t", load("x1")),
+                    check_finite(var("x")),
+                    check_finite(var("t")),
+                    let_f32("mx", binary(Max, var("x"), f32_lit(0.0))),
+                    let_f32("ax", unary(Abs, var("x"))),
+                    let_f32(
+                        "l1p",
+                        unary(
+                            Log,
+                            binary(Add, f32_lit(1.0), unary(Exp, unary(Neg, var("ax")))),
+                        ),
+                    ),
+                ],
+                term: binary(
+                    Add,
+                    binary(Sub, var("mx"), binary(Mul, var("x"), var("t"))),
+                    var("l1p"),
+                ),
+            },
+            targets: TargetMask::ALL,
+        },
+        // 24. bce_with_logits_backward: (sigmoid(x) - t) / N
+        KernelSpec {
+            op_name: "bce_with_logits_backward",
+            kernel_name: "bce_with_logits_bwd",
+            doc: "BCE-with-logits backward: dlogits = (sigmoid(x) - t) / N.",
+            buffers: vec![read_f32("x0"), read_f32("x1"), write_f32("y0")],
+            params: vec![param_f32("inv_n")],
+            kind: KernelKind::Elementwise {
+                stmts: vec![
+                    let_f32("x", load("x0")),
+                    let_f32("t", load("x1")),
+                    check_finite(var("x")),
+                    check_finite(var("t")),
+                    let_f32(
+                        "sig",
+                        select(
+                            binary(Ge, var("x"), f32_lit(0.0)),
+                            binary(
+                                Div,
+                                f32_lit(1.0),
+                                binary(Add, f32_lit(1.0), unary(Exp, unary(Neg, var("x")))),
+                            ),
+                            binary(
+                                Div,
+                                unary(Exp, var("x")),
+                                binary(Add, f32_lit(1.0), unary(Exp, var("x"))),
+                            ),
+                        ),
+                    ),
+                    store(
+                        "y0",
+                        binary(Mul, binary(Sub, var("sig"), var("t")), param("inv_n")),
+                    ),
+                ],
+            },
+            targets: TargetMask::ALL,
+        },
+        // 25. bce_loss_with_opts_forward
+        KernelSpec {
+            op_name: "bce_loss_with_opts_forward",
+            kernel_name: "bce_loss_opts_fwd",
+            doc: "Configurable BCE loss forward (pos_weight, weight, mask, reduction).",
+            buffers: vec![
+                read_f32("x0"),
+                read_f32("x1"),
+                read_f32("x2"),
+                read_f32("x3"),
+                read_f32("x4"),
+                write_f32("y0"),
+                write_f32("y1"),
+            ],
+            params: vec![],
+            kind: KernelKind::BceOptsForward { from_logits: false },
+            targets: TargetMask::ALL,
+        },
+        // 26. bce_loss_with_opts_backward
+        KernelSpec {
+            op_name: "bce_loss_with_opts_backward",
+            kernel_name: "bce_loss_opts_bwd",
+            doc: "Configurable BCE loss backward (pos_weight, weight, mask, grad_output).",
+            buffers: vec![
+                read_f32("x0"),
+                read_f32("x1"),
+                read_f32("x2"),
+                read_f32("x3"),
+                read_f32("x4"),
+                read_f32("x5"),
+                write_f32("y0"),
+            ],
+            params: vec![],
+            kind: KernelKind::BceOptsBackward { from_logits: false },
+            targets: TargetMask::ALL,
+        },
+        // 27. bce_with_logits_with_opts_forward
+        KernelSpec {
+            op_name: "bce_with_logits_with_opts_forward",
+            kernel_name: "bce_with_logits_opts_fwd",
+            doc: "Configurable BCE-with-logits forward (pos_weight, weight, mask, reduction).",
+            buffers: vec![
+                read_f32("x0"),
+                read_f32("x1"),
+                read_f32("x2"),
+                read_f32("x3"),
+                read_f32("x4"),
+                write_f32("y0"),
+                write_f32("y1"),
+            ],
+            params: vec![],
+            kind: KernelKind::BceOptsForward { from_logits: true },
+            targets: TargetMask::ALL,
+        },
+        // 28. bce_with_logits_with_opts_backward
+        KernelSpec {
+            op_name: "bce_with_logits_with_opts_backward",
+            kernel_name: "bce_with_logits_opts_bwd",
+            doc: "Configurable BCE-with-logits backward (pos_weight, weight, mask, grad_output).",
+            buffers: vec![
+                read_f32("x0"),
+                read_f32("x1"),
+                read_f32("x2"),
+                read_f32("x3"),
+                read_f32("x4"),
+                read_f32("x5"),
+                write_f32("y0"),
+            ],
+            params: vec![],
+            kind: KernelKind::BceOptsBackward { from_logits: true },
+            targets: TargetMask::ALL,
+        },
+        // 29. kl_div_forward: mean(q * (ln(q) - log_probs))
+        KernelSpec {
+            op_name: "kl_div_forward",
+            kernel_name: "kl_div_fwd",
+            doc: "KL divergence forward reduction: mean(targets * (ln(targets) - log_probs)).",
+            buffers: vec![read_f32("x0"), read_f32("x1"), write_f32("y0")],
+            params: vec![],
+            kind: KernelKind::BlockReduceMean {
+                map_stmts: vec![
+                    let_f32("lp", load("x0")),
+                    let_f32("q", load("x1")),
+                    check_finite(var("lp")),
+                    check_finite(var("q")),
+                ],
+                term: select(
+                    binary(Lt, var("q"), f32_lit(0.0)),
+                    nan_f32(),
+                    select(
+                        binary(Eq, var("q"), f32_lit(0.0)),
+                        f32_lit(0.0),
+                        binary(Mul, var("q"), binary(Sub, unary(Log, var("q")), var("lp"))),
+                    ),
+                ),
+            },
+            targets: TargetMask::ALL,
+        },
+        // 30. kl_div_backward: -targets / N
+        KernelSpec {
+            op_name: "kl_div_backward",
+            kernel_name: "kl_div_bwd",
+            doc: "KL divergence backward: dlog_probs = -targets / N.",
+            buffers: vec![read_f32("x0"), read_f32("x1"), write_f32("y0")],
+            params: vec![param_f32("inv_n")],
+            kind: KernelKind::Elementwise {
+                stmts: vec![
+                    let_f32("lp", load("x0")),
+                    let_f32("q", load("x1")),
+                    check_finite(var("lp")),
+                    check_finite(var("q")),
+                    let_f32(
+                        "dx",
+                        select(
+                            binary(Lt, var("q"), f32_lit(0.0)),
+                            nan_f32(),
+                            select(
+                                binary(Eq, var("q"), f32_lit(0.0)),
+                                f32_lit(0.0),
+                                binary(Mul, unary(Neg, var("q")), param("inv_n")),
+                            ),
+                        ),
+                    ),
+                    store("y0", var("dx")),
+                ],
+            },
+            targets: TargetMask::ALL,
+        },
+        // 31. log_softmax_forward
+        KernelSpec {
+            op_name: "log_softmax_forward",
+            kernel_name: "log_softmax_fwd",
+            doc: "Numerically stable row-wise log-softmax forward.",
+            buffers: vec![read_f32("x0"), write_f32("y0")],
+            params: vec![],
+            kind: KernelKind::RowLogSoftmaxForward,
+            targets: TargetMask::ALL,
+        },
+        // 32. log_softmax_backward
+        KernelSpec {
+            op_name: "log_softmax_backward",
+            kernel_name: "log_softmax_bwd",
+            doc: "Row-wise log-softmax backward: dx = g - exp(y) * sum(g).",
+            buffers: vec![read_f32("x0"), read_f32("x1"), write_f32("y0")],
+            params: vec![],
+            kind: KernelKind::RowLogSoftmaxBackward,
+            targets: TargetMask::ALL,
+        },
+        // 33. nll_loss_forward
+        KernelSpec {
+            op_name: "nll_loss_forward",
+            kernel_name: "nll_loss_fwd",
+            doc: "Negative log-likelihood forward reduction over log_probs and u32 targets.",
+            buffers: vec![read_f32("x0"), write_f32("y0")],
+            params: vec![],
+            kind: KernelKind::NllLossForward,
+            targets: TargetMask::ALL,
+        },
+        // 34. nll_loss_backward
+        KernelSpec {
+            op_name: "nll_loss_backward",
+            kernel_name: "nll_loss_bwd",
+            doc: "Negative log-likelihood backward scattering -1/valid to target indices.",
+            buffers: vec![read_f32("x0"), write_f32("y0")],
+            params: vec![],
+            kind: KernelKind::NllLossBackward,
+            targets: TargetMask::ALL,
+        },
     ]
 }
 

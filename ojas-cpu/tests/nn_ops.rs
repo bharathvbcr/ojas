@@ -427,4 +427,182 @@ fn new_ops_domain_and_shape_refusals() {
             ..
         })
     ));
+
+    // Configurable BCE: all-masked Mean -> NonFinite, negative options -> OutOfRange
+    let zeros_mask = Tensor::from_f32(&[0.0, 0.0], &[2], &b).unwrap();
+    let neg_opt = Tensor::from_f32(&[-0.5, 1.0], &[2], &b).unwrap();
+    assert!(matches!(
+        be.bce_with_logits_with_opts_forward(
+            &x,
+            &x,
+            ojas_core::BceOpts {
+                reduction: ojas_core::LossReduction::Mean,
+                mask: Some(&zeros_mask),
+                ..ojas_core::BceOpts::default()
+            }
+        ),
+        Err(OjasError::NonFinite {
+            op: "bce_with_logits_with_opts_forward"
+        })
+    ));
+    assert!(matches!(
+        be.bce_with_logits_with_opts_backward(
+            &x,
+            &x,
+            None,
+            ojas_core::BceOpts {
+                reduction: ojas_core::LossReduction::Mean,
+                mask: Some(&zeros_mask),
+                ..ojas_core::BceOpts::default()
+            }
+        ),
+        Err(OjasError::NonFinite {
+            op: "bce_with_logits_with_opts_backward"
+        })
+    ));
+    assert!(matches!(
+        be.bce_loss_with_opts_forward(
+            &x,
+            &x,
+            ojas_core::BceOpts {
+                pos_weight: Some(&neg_opt),
+                ..ojas_core::BceOpts::default()
+            }
+        ),
+        Err(OjasError::OutOfRange {
+            op: "bce_loss_with_opts_forward",
+            ..
+        })
+    ));
+    assert!(matches!(
+        be.bce_loss_with_opts_forward(
+            &x,
+            &x,
+            ojas_core::BceOpts {
+                weight: Some(&neg_opt),
+                ..ojas_core::BceOpts::default()
+            }
+        ),
+        Err(OjasError::OutOfRange {
+            op: "bce_loss_with_opts_forward",
+            ..
+        })
+    ));
+    assert!(matches!(
+        be.bce_loss_with_opts_forward(
+            &x,
+            &x,
+            ojas_core::BceOpts {
+                mask: Some(&neg_opt),
+                ..ojas_core::BceOpts::default()
+            }
+        ),
+        Err(OjasError::OutOfRange {
+            op: "bce_loss_with_opts_forward",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn configurable_bce_and_exact_losses_are_bit_identical_across_thread_counts() {
+    let b = Budget::new(1 << 24);
+    let b1 = CpuBackend::with_threads(b.clone(), 1)
+        .unwrap()
+        .with_numerics(Numerics::Exact);
+    let b4 = CpuBackend::with_threads(b.clone(), 4)
+        .unwrap()
+        .with_numerics(Numerics::Exact);
+
+    let probs = Tensor::from_f32(
+        &[
+            0.1, 0.25, 0.5, 0.75, 0.9, 0.2, 0.6, 0.8, 0.15, 0.35, 0.45, 0.65, 0.85, 0.3, 0.7, 0.55,
+        ],
+        &[4, 4],
+        &b,
+    )
+    .unwrap();
+    let logits = Tensor::from_f32(
+        &[
+            -2.0, -1.0, 0.0, 1.0, 2.0, -0.5, 0.5, 1.5, -1.5, 0.25, -0.25, 0.75, -0.75, 3.0, -3.0,
+            0.1,
+        ],
+        &[4, 4],
+        &b,
+    )
+    .unwrap();
+    let targ = Tensor::from_f32(
+        &[
+            0.0, 1.0, 0.5, 1.0, 0.0, 0.2, 0.8, 1.0, 1.0, 0.0, 0.5, 0.0, 1.0, 0.4, 0.6, 0.0,
+        ],
+        &[4, 4],
+        &b,
+    )
+    .unwrap();
+    let pw = Tensor::from_f32(&[2.0, 0.5, 1.5, 3.0], &[4], &b).unwrap();
+    let w = Tensor::from_f32(
+        &[
+            1.0, 2.0, 0.5, 1.5, 0.75, 1.25, 2.5, 0.25, 1.0, 0.5, 1.5, 2.0, 0.8, 1.2, 0.4, 1.6,
+        ],
+        &[4, 4],
+        &b,
+    )
+    .unwrap();
+    let mask = Tensor::from_f32(
+        &[
+            1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0,
+        ],
+        &[4, 4],
+        &b,
+    )
+    .unwrap();
+    let targets = Tensor::from_u32(&[0, 3, 2, 1], &[4], &b).unwrap();
+
+    let run = |be: &CpuBackend| -> Vec<Vec<u32>> {
+        let mut out = Vec::new();
+        let lsm = be.log_softmax_forward(&logits).unwrap();
+        out.push(bits(&lsm));
+        out.push(bits(&be.log_softmax_backward(&lsm, &logits).unwrap()));
+        out.push(bits(&be.bce_loss_forward(&probs, &targ).unwrap()));
+        out.push(bits(&be.bce_loss_backward(&probs, &targ).unwrap()));
+        out.push(bits(&be.bce_with_logits_forward(&logits, &targ).unwrap()));
+        out.push(bits(&be.bce_with_logits_backward(&logits, &targ).unwrap()));
+        out.push(bits(&be.kl_div_forward(&lsm, &probs).unwrap()));
+        out.push(bits(&be.kl_div_backward(&lsm, &probs).unwrap()));
+        out.push(bits(&be.nll_loss_forward(&lsm, &targets, None).unwrap()));
+        out.push(bits(&be.nll_loss_backward(&lsm, &targets, None).unwrap()));
+        for red in [
+            ojas_core::LossReduction::Mean,
+            ojas_core::LossReduction::Sum,
+            ojas_core::LossReduction::None,
+        ] {
+            let opts = ojas_core::BceOpts {
+                reduction: red,
+                pos_weight: Some(&pw),
+                weight: Some(&w),
+                mask: Some(&mask),
+            };
+            out.push(bits(
+                &be.bce_loss_with_opts_forward(&probs, &targ, opts).unwrap(),
+            ));
+            out.push(bits(
+                &be.bce_loss_with_opts_backward(&probs, &targ, None, opts)
+                    .unwrap(),
+            ));
+            out.push(bits(
+                &be.bce_with_logits_with_opts_forward(&logits, &targ, opts)
+                    .unwrap(),
+            ));
+            out.push(bits(
+                &be.bce_with_logits_with_opts_backward(&logits, &targ, None, opts)
+                    .unwrap(),
+            ));
+        }
+        out
+    };
+    assert_eq!(
+        run(&b1),
+        run(&b4),
+        "Numerics::Exact must be bit-identical across 1 vs 4 threads"
+    );
 }

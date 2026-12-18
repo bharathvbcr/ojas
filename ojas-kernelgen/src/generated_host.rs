@@ -7,6 +7,7 @@
              clippy::too_many_arguments,
              clippy::unnecessary_cast,
              clippy::needless_range_loop,
+             clippy::manual_range_contains,
              clippy::excessive_precision
          )]
          
@@ -911,6 +912,481 @@ pub fn host_huber_loss_bwd(
         y0[i] = _y0_v;
     }
     fault
+}
+
+/// Host mirror for `bce_loss_forward`: Binary cross-entropy loss reduction: -mean(t * ln(p) + (1 - t) * ln(1 - p)).
+/// Returns `(mean, non_finite)`.
+pub fn host_bce_loss_fwd(
+    x0: &[f32],
+    x1: &[f32],
+) -> (f32, bool) {
+    let n = x0.len();
+    let mut fault = false;
+    let mut sum = 0.0f64;
+    for i in 0..n {
+        let p: f32 = x0[i];
+        let t: f32 = x1[i];
+        if !(p).is_finite() { fault = true; }
+        if !(t).is_finite() { fault = true; }
+        let dom_ok: bool = (((p >= 0.0f32) && (p <= 1.0f32)) && ((t >= 0.0f32) && (t <= 1.0f32)));
+        let term1: f32 = (if (t == 0.0f32) { 0.0f32 } else { (if (p == 0.0f32) { f32::NAN } else { (t * (p).ln()) }) });
+        let term2: f32 = (if (t == 1.0f32) { 0.0f32 } else { (if (p == 1.0f32) { f32::NAN } else { ((1.0f32 - t) * ((1.0f32 - p)).ln()) }) });
+        let t_val: f32 = (if dom_ok { (-((term1 + term2))) } else { f32::NAN });
+        if !t_val.is_finite() { fault = true; }
+        sum += f64::from(t_val);
+    }
+    let mean = (sum / n as f64) as f32;
+    if !mean.is_finite() { fault = true; }
+    (mean, fault)
+}
+
+/// Host mirror for `bce_loss_backward`: BCE loss backward: dpred = (pred - target) / (pred * (1 - pred) * N).
+/// Returns `true` if any input or output was non-finite.
+pub fn host_bce_loss_bwd(
+    x0: &[f32],
+    x1: &[f32],
+    y0: &mut [f32],
+    p_inv_n: f32,
+) -> bool {
+    let n = x0.len();
+    let mut fault = false;
+    for i in 0..n {
+        let p: f32 = x0[i];
+        let t: f32 = x1[i];
+        if !(p).is_finite() { fault = true; }
+        if !(t).is_finite() { fault = true; }
+        let dom_ok: bool = (((p > 0.0f32) && (p < 1.0f32)) && ((t >= 0.0f32) && (t <= 1.0f32)));
+        let dx: f32 = (if dom_ok { (((p - t) / (p * (1.0f32 - p))) * p_inv_n) } else { f32::NAN });
+        let _y0_v: f32 = dx;
+        if !_y0_v.is_finite() { fault = true; }
+        y0[i] = _y0_v;
+    }
+    fault
+}
+
+/// Host mirror for `bce_with_logits_forward`: Numerically stable BCE-with-logits forward reduction.
+/// Returns `(mean, non_finite)`.
+pub fn host_bce_with_logits_fwd(
+    x0: &[f32],
+    x1: &[f32],
+) -> (f32, bool) {
+    let n = x0.len();
+    let mut fault = false;
+    let mut sum = 0.0f64;
+    for i in 0..n {
+        let x: f32 = x0[i];
+        let t: f32 = x1[i];
+        if !(x).is_finite() { fault = true; }
+        if !(t).is_finite() { fault = true; }
+        let mx: f32 = (x).max(0.0f32);
+        let ax: f32 = (x).abs();
+        let l1p: f32 = ((1.0f32 + ((-(ax))).exp())).ln();
+        let t_val: f32 = ((mx - (x * t)) + l1p);
+        if !t_val.is_finite() { fault = true; }
+        sum += f64::from(t_val);
+    }
+    let mean = (sum / n as f64) as f32;
+    if !mean.is_finite() { fault = true; }
+    (mean, fault)
+}
+
+/// Host mirror for `bce_with_logits_backward`: BCE-with-logits backward: dlogits = (sigmoid(x) - t) / N.
+/// Returns `true` if any input or output was non-finite.
+pub fn host_bce_with_logits_bwd(
+    x0: &[f32],
+    x1: &[f32],
+    y0: &mut [f32],
+    p_inv_n: f32,
+) -> bool {
+    let n = x0.len();
+    let mut fault = false;
+    for i in 0..n {
+        let x: f32 = x0[i];
+        let t: f32 = x1[i];
+        if !(x).is_finite() { fault = true; }
+        if !(t).is_finite() { fault = true; }
+        let sig: f32 = (if (x >= 0.0f32) { (1.0f32 / (1.0f32 + ((-(x))).exp())) } else { ((x).exp() / (1.0f32 + (x).exp())) });
+        let _y0_v: f32 = ((sig - t) * p_inv_n);
+        if !_y0_v.is_finite() { fault = true; }
+        y0[i] = _y0_v;
+    }
+    fault
+}
+
+/// Host mirror for `bce_loss_with_opts_forward`: Configurable BCE loss forward (pos_weight, weight, mask, reduction).
+pub fn host_bce_loss_opts_fwd(
+x0: &[f32], x1: &[f32], pos_weight: Option<&[f32]>, weight: Option<&[f32]>, mask: Option<&[f32]>,
+mode: u32, out: &mut [f32],
+) -> bool {
+let mut fault = false;
+let mut sum = 0.0f64;
+let mut valid = 0usize;
+for i in 0..x0.len() {
+let mut dom_ok = true;
+let mut active = true;
+if let Some(m) = mask {
+let mv = m[i];
+if !mv.is_finite() { fault = true; }
+if mv < 0.0 { dom_ok = false; }
+if mv == 0.0 { active = false; }
+}
+let mut pw_v = 1.0f32;
+if let Some(pw) = pos_weight {
+pw_v = pw[i % pw.len()];
+if !pw_v.is_finite() { fault = true; }
+if pw_v < 0.0 { dom_ok = false; }
+}
+let mut w_v = 1.0f32;
+if let Some(w) = weight {
+w_v = w[i];
+if !w_v.is_finite() { fault = true; }
+if w_v < 0.0 { dom_ok = false; }
+}
+let p = x0[i]; let t = x1[i];
+if !p.is_finite() || !t.is_finite() { fault = true; }
+let pt_ok = dom_ok && (0.0..=1.0).contains(&p) && (0.0..=1.0).contains(&t);
+let td = f64::from(t);
+let term1 = if t == 0.0 || pw_v == 0.0 { 0.0 } else if p == 0.0 { f64::NAN } else { f64::from(pw_v) * td * f64::from(p).ln() };
+let term2 = if t == 1.0 { 0.0 } else if p == 1.0 { f64::NAN } else { (1.0 - td) * (-f64::from(p)).ln_1p() };
+let loss_d = if pt_ok { -f64::from(w_v) * (term1 + term2) } else { f64::NAN };
+if mode == 2 {
+let v = if active { loss_d as f32 } else if dom_ok { 0.0 } else { f32::NAN };
+if !v.is_finite() { fault = true; }
+out[i] = v;
+} else if active {
+if !loss_d.is_finite() { fault = true; }
+sum += loss_d;
+valid += 1;
+} else if !dom_ok {
+fault = true;
+}
+}
+if mode == 0 {
+let res = if valid == 0 { f32::NAN } else { (sum / valid as f64) as f32 };
+if !res.is_finite() { fault = true; }
+out[0] = res;
+} else if mode == 1 {
+let res = sum as f32;
+if !res.is_finite() { fault = true; }
+out[0] = res;
+}
+fault
+}
+
+/// Host mirror for `bce_loss_with_opts_backward`: Configurable BCE loss backward (pos_weight, weight, mask, grad_output).
+pub fn host_bce_loss_opts_bwd(
+x0: &[f32], x1: &[f32], pos_weight: Option<&[f32]>, weight: Option<&[f32]>, mask: Option<&[f32]>,
+grad_output: Option<&[f32]>, mode: u32, dx: &mut [f32],
+) -> bool {
+let mut fault = false;
+let mut valid = 0usize;
+if let Some(m) = mask {
+for &mv in m {
+if !mv.is_finite() || mv < 0.0 { fault = true; }
+if mv > 0.0 { valid += 1; }
+}
+} else {
+valid = x0.len();
+}
+let scale = if mode == 0 {
+if valid == 0 { fault = true; f64::NAN } else { 1.0 / valid as f64 }
+} else {
+1.0
+};
+for i in 0..x0.len() {
+let mut dom_ok = true;
+let mut active = true;
+if let Some(m) = mask {
+let mv = m[i];
+if !mv.is_finite() { fault = true; }
+if mv < 0.0 { dom_ok = false; }
+if mv == 0.0 { active = false; }
+}
+let mut pw_v = 1.0f32;
+if let Some(pw) = pos_weight {
+pw_v = pw[i % pw.len()];
+if !pw_v.is_finite() { fault = true; }
+if pw_v < 0.0 { dom_ok = false; }
+}
+let mut w_v = 1.0f32;
+if let Some(w) = weight {
+w_v = w[i];
+if !w_v.is_finite() { fault = true; }
+if w_v < 0.0 { dom_ok = false; }
+}
+let g_v = match grad_output {
+None => 1.0f64,
+Some(go) => {
+let gv = if mode == 2 { go[i] } else { go[0] };
+if !gv.is_finite() { fault = true; }
+f64::from(gv)
+}
+};
+let p = x0[i]; let t = x1[i];
+if !p.is_finite() || !t.is_finite() { fault = true; }
+let pt_ok = dom_ok && p > 0.0 && p < 1.0 && (0.0..=1.0).contains(&t);
+let pd = f64::from(p); let td = f64::from(t);
+let num = (1.0 - td) * pd - f64::from(pw_v) * td * (1.0 - pd);
+let den = pd * (1.0 - pd);
+let d_i = if pt_ok { num / den } else { f64::NAN };
+let out_v = if active { (d_i * f64::from(w_v) * g_v * scale) as f32 } else if dom_ok { 0.0 } else { f32::NAN };
+if !out_v.is_finite() { fault = true; }
+dx[i] = out_v;
+}
+fault
+}
+
+/// Host mirror for `bce_with_logits_with_opts_forward`: Configurable BCE-with-logits forward (pos_weight, weight, mask, reduction).
+pub fn host_bce_with_logits_opts_fwd(
+x0: &[f32], x1: &[f32], pos_weight: Option<&[f32]>, weight: Option<&[f32]>, mask: Option<&[f32]>,
+mode: u32, out: &mut [f32],
+) -> bool {
+let mut fault = false;
+let mut sum = 0.0f64;
+let mut valid = 0usize;
+for i in 0..x0.len() {
+let mut dom_ok = true;
+let mut active = true;
+if let Some(m) = mask {
+let mv = m[i];
+if !mv.is_finite() { fault = true; }
+if mv < 0.0 { dom_ok = false; }
+if mv == 0.0 { active = false; }
+}
+let mut pw_v = 1.0f32;
+if let Some(pw) = pos_weight {
+pw_v = pw[i % pw.len()];
+if !pw_v.is_finite() { fault = true; }
+if pw_v < 0.0 { dom_ok = false; }
+}
+let mut w_v = 1.0f32;
+if let Some(w) = weight {
+w_v = w[i];
+if !w_v.is_finite() { fault = true; }
+if w_v < 0.0 { dom_ok = false; }
+}
+let x = x0[i]; let t = x1[i];
+if !x.is_finite() || !t.is_finite() { fault = true; }
+let xd = f64::from(x); let td = f64::from(t);
+let max_neg_x = (-xd).max(0.0);
+let log_term = max_neg_x + (-xd.abs()).exp().ln_1p();
+let log_weight = 1.0 + (f64::from(pw_v) - 1.0) * td;
+let loss_d = if dom_ok { f64::from(w_v) * ((1.0 - td) * xd + log_weight * log_term) } else { f64::NAN };
+if mode == 2 {
+let v = if active { loss_d as f32 } else if dom_ok { 0.0 } else { f32::NAN };
+if !v.is_finite() { fault = true; }
+out[i] = v;
+} else if active {
+if !loss_d.is_finite() { fault = true; }
+sum += loss_d;
+valid += 1;
+} else if !dom_ok {
+fault = true;
+}
+}
+if mode == 0 {
+let res = if valid == 0 { f32::NAN } else { (sum / valid as f64) as f32 };
+if !res.is_finite() { fault = true; }
+out[0] = res;
+} else if mode == 1 {
+let res = sum as f32;
+if !res.is_finite() { fault = true; }
+out[0] = res;
+}
+fault
+}
+
+/// Host mirror for `bce_with_logits_with_opts_backward`: Configurable BCE-with-logits backward (pos_weight, weight, mask, grad_output).
+pub fn host_bce_with_logits_opts_bwd(
+x0: &[f32], x1: &[f32], pos_weight: Option<&[f32]>, weight: Option<&[f32]>, mask: Option<&[f32]>,
+grad_output: Option<&[f32]>, mode: u32, dx: &mut [f32],
+) -> bool {
+let mut fault = false;
+let mut valid = 0usize;
+if let Some(m) = mask {
+for &mv in m {
+if !mv.is_finite() || mv < 0.0 { fault = true; }
+if mv > 0.0 { valid += 1; }
+}
+} else {
+valid = x0.len();
+}
+let scale = if mode == 0 {
+if valid == 0 { fault = true; f64::NAN } else { 1.0 / valid as f64 }
+} else {
+1.0
+};
+for i in 0..x0.len() {
+let mut dom_ok = true;
+let mut active = true;
+if let Some(m) = mask {
+let mv = m[i];
+if !mv.is_finite() { fault = true; }
+if mv < 0.0 { dom_ok = false; }
+if mv == 0.0 { active = false; }
+}
+let mut pw_v = 1.0f32;
+if let Some(pw) = pos_weight {
+pw_v = pw[i % pw.len()];
+if !pw_v.is_finite() { fault = true; }
+if pw_v < 0.0 { dom_ok = false; }
+}
+let mut w_v = 1.0f32;
+if let Some(w) = weight {
+w_v = w[i];
+if !w_v.is_finite() { fault = true; }
+if w_v < 0.0 { dom_ok = false; }
+}
+let g_v = match grad_output {
+None => 1.0f64,
+Some(go) => {
+let gv = if mode == 2 { go[i] } else { go[0] };
+if !gv.is_finite() { fault = true; }
+f64::from(gv)
+}
+};
+let x = x0[i]; let t = x1[i];
+if !x.is_finite() || !t.is_finite() { fault = true; }
+let td = f64::from(t);
+let sig = if x >= 0.0 { 1.0 / (1.0 + (-f64::from(x)).exp()) } else { let e = f64::from(x).exp(); e / (1.0 + e) };
+let d_i = if dom_ok { sig * (1.0 + (f64::from(pw_v) - 1.0) * td) - f64::from(pw_v) * td } else { f64::NAN };
+let out_v = if active { (d_i * f64::from(w_v) * g_v * scale) as f32 } else if dom_ok { 0.0 } else { f32::NAN };
+if !out_v.is_finite() { fault = true; }
+dx[i] = out_v;
+}
+fault
+}
+
+/// Host mirror for `kl_div_forward`: KL divergence forward reduction: mean(targets * (ln(targets) - log_probs)).
+/// Returns `(mean, non_finite)`.
+pub fn host_kl_div_fwd(
+    x0: &[f32],
+    x1: &[f32],
+) -> (f32, bool) {
+    let n = x0.len();
+    let mut fault = false;
+    let mut sum = 0.0f64;
+    for i in 0..n {
+        let lp: f32 = x0[i];
+        let q: f32 = x1[i];
+        if !(lp).is_finite() { fault = true; }
+        if !(q).is_finite() { fault = true; }
+        let t_val: f32 = (if (q < 0.0f32) { f32::NAN } else { (if (q == 0.0f32) { 0.0f32 } else { (q * ((q).ln() - lp)) }) });
+        if !t_val.is_finite() { fault = true; }
+        sum += f64::from(t_val);
+    }
+    let mean = (sum / n as f64) as f32;
+    if !mean.is_finite() { fault = true; }
+    (mean, fault)
+}
+
+/// Host mirror for `kl_div_backward`: KL divergence backward: dlog_probs = -targets / N.
+/// Returns `true` if any input or output was non-finite.
+pub fn host_kl_div_bwd(
+    x0: &[f32],
+    x1: &[f32],
+    y0: &mut [f32],
+    p_inv_n: f32,
+) -> bool {
+    let n = x0.len();
+    let mut fault = false;
+    for i in 0..n {
+        let lp: f32 = x0[i];
+        let q: f32 = x1[i];
+        if !(lp).is_finite() { fault = true; }
+        if !(q).is_finite() { fault = true; }
+        let dx: f32 = (if (q < 0.0f32) { f32::NAN } else { (if (q == 0.0f32) { 0.0f32 } else { ((-(q)) * p_inv_n) }) });
+        let _y0_v: f32 = dx;
+        if !_y0_v.is_finite() { fault = true; }
+        y0[i] = _y0_v;
+    }
+    fault
+}
+
+/// Host mirror for `log_softmax_forward`: Numerically stable row-wise log-softmax forward.
+pub fn host_log_softmax_fwd(x: &[f32], out: &mut [f32], rows: usize, cols: usize) -> bool {
+let mut fault = false;
+for r in 0..rows {
+let base = r * cols;
+let mut peak = f32::NEG_INFINITY;
+for c in 0..cols {
+let v = x[base + c];
+if !v.is_finite() { fault = true; }
+if v > peak { peak = v; }
+}
+let mut sum = 0.0f64;
+for c in 0..cols {
+sum += (f64::from(x[base + c]) - f64::from(peak)).exp();
+}
+let lse = f64::from(peak) + sum.ln();
+for c in 0..cols {
+let res = (f64::from(x[base + c]) - lse) as f32;
+if !res.is_finite() { fault = true; }
+out[base + c] = res;
+}
+}
+fault
+}
+
+/// Host mirror for `log_softmax_backward`: Row-wise log-softmax backward: dx = g - exp(y) * sum(g).
+pub fn host_log_softmax_bwd(y: &[f32], g: &[f32], dx: &mut [f32], rows: usize, cols: usize) -> bool {
+let mut fault = false;
+for r in 0..rows {
+let base = r * cols;
+let mut sum_g = 0.0f64;
+for c in 0..cols {
+let yv = y[base + c];
+let gv = g[base + c];
+if !yv.is_finite() || !gv.is_finite() { fault = true; }
+sum_g += f64::from(gv);
+}
+for c in 0..cols {
+let res = (f64::from(g[base + c]) - f64::from(y[base + c]).exp() * sum_g) as f32;
+if !res.is_finite() { fault = true; }
+dx[base + c] = res;
+}
+}
+fault
+}
+
+/// Host mirror for `nll_loss_forward`: Negative log-likelihood forward reduction over log_probs and u32 targets.
+pub fn host_nll_loss_fwd(log_probs: &[f32], targets: &[u32], rows: usize, cols: usize, ignore_index: Option<u32>) -> (f32, bool) {
+let mut fault = false;
+let mut sum = 0.0f64;
+let mut valid = 0usize;
+for r in 0..rows {
+let t = targets[r];
+if ignore_index == Some(t) { continue; }
+if (t as usize) >= cols { fault = true; continue; }
+let lp = log_probs[r * cols + t as usize];
+if !lp.is_finite() { fault = true; }
+sum -= f64::from(lp);
+valid += 1;
+}
+if valid == 0 { return (f32::NAN, true); }
+let mean = (sum / valid as f64) as f32;
+if !mean.is_finite() { fault = true; }
+(mean, fault)
+}
+
+/// Host mirror for `nll_loss_backward`: Negative log-likelihood backward scattering -1/valid to target indices.
+pub fn host_nll_loss_bwd(log_probs: &[f32], targets: &[u32], dx: &mut [f32], rows: usize, cols: usize, ignore_index: Option<u32>, scale: f32) -> bool {
+let mut fault = false;
+for r in 0..rows {
+let t = targets[r];
+for c in 0..cols {
+let idx = r * cols + c;
+if !log_probs[idx].is_finite() { fault = true; }
+let mut res = 0.0f32;
+if ignore_index != Some(t) {
+if (t as usize) >= cols { res = f32::NAN; }
+else if c == t as usize { res = scale; }
+}
+if !res.is_finite() { fault = true; }
+dx[idx] = res;
+}
+}
+fault
 }
 
 /// Host mirror for `relu_forward`: ReLU activation forward: y = max(x, 0).

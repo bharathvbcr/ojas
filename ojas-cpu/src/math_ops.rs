@@ -7,8 +7,8 @@
 //! counts under [`ojas_core::Numerics::Exact`].
 
 use ojas_core::{
-    exp_exact, ln_exact, mix_seed_stream, pow_exact, splitmix64_counter, BroadcastDims, Budget,
-    CeDims, OjasError, ReduceDims, RmsDims, Scratch, Tensor,
+    exp_exact, ln_exact, log1p_exact, mix_seed_stream, pow_exact, splitmix64_counter,
+    BroadcastDims, Budget, CeDims, LossReduction, OjasError, ReduceDims, RmsDims, Scratch, Tensor,
 };
 
 use crate::encoder_ops::Operand;
@@ -683,9 +683,9 @@ pub(crate) fn log_softmax_forward(
                 let md = f64::from(m);
                 let mut sum_exp = 0.0f64;
                 for &v in x_row {
-                    sum_exp += (f64::from(v) - md).exp();
+                    sum_exp += f64::from(exp_exact(v - m));
                 }
-                let lse = md + sum_exp.ln();
+                let lse = md + f64::from(ln_exact(sum_exp as f32));
                 for (d, &v) in d_row.iter_mut().zip(x_row) {
                     *d = (f64::from(v) - lse) as f32;
                 }
@@ -732,7 +732,7 @@ pub(crate) fn log_softmax_backward(
                     sum_g += f64::from(g);
                 }
                 for ((d, &lv), &g) in d_row.iter_mut().zip(y_row).zip(g_row) {
-                    *d = (f64::from(g) - f64::from(lv).exp() * sum_g) as f32;
+                    *d = (f64::from(g) - f64::from(exp_exact(lv)) * sum_g) as f32;
                 }
             }
             Ok(())
@@ -894,14 +894,79 @@ pub(crate) fn broadcast_div_grad(
     scanned_f32(op, exec, out, grad_shape)
 }
 
-pub(crate) fn bce_loss_forward(
+pub(crate) struct BceSlices<'a> {
+    pub(crate) reduction: LossReduction,
+    pub(crate) pos_weight: Option<&'a [f32]>,
+    pub(crate) weight: Option<&'a [f32]>,
+    pub(crate) mask: Option<&'a [f32]>,
+}
+
+fn validate_bce_opt_values(op: &'static str, opts: &BceSlices<'_>) -> Result<(), OjasError> {
+    if let Some(pw) = opts.pos_weight {
+        for &v in pw {
+            if v < 0.0 {
+                return Err(OjasError::OutOfRange {
+                    op,
+                    detail: format!("bce pos_weight {v} must be non-negative"),
+                });
+            }
+        }
+    }
+    if let Some(w) = opts.weight {
+        for &v in w {
+            if v < 0.0 {
+                return Err(OjasError::OutOfRange {
+                    op,
+                    detail: format!("bce weight {v} must be non-negative"),
+                });
+            }
+        }
+    }
+    if let Some(m) = opts.mask {
+        for &v in m {
+            if v < 0.0 {
+                return Err(OjasError::OutOfRange {
+                    op,
+                    detail: format!("bce mask {v} must be non-negative"),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn ln_one_minus_exact(p: f32) -> f64 {
+    if p <= 0.5 {
+        // 1 - p = 1 / (1 + p / (1 - p)), and q = p / (1 - p) is in [0, 1],
+        // avoiding cancellation for small p while staying inside log1p_exact's [0, 1] domain.
+        let q = (f64::from(p) / (1.0 - f64::from(p))) as f32;
+        -f64::from(log1p_exact(q))
+    } else {
+        // Sterbenz's lemma: 1.0 - p is exact in f32 for p in (0.5, 1.0].
+        f64::from(ln_exact(1.0 - p))
+    }
+}
+
+pub(crate) fn bce_loss_with_opts_forward(
     op: &'static str,
     budget: &Budget,
+    shape: &[usize],
     pred: &[f32],
     target: &[f32],
+    opts: BceSlices<'_>,
 ) -> Result<Tensor, OjasError> {
+    validate_bce_opt_values(op, &opts)?;
+    let n = pred.len();
+    let mut elem_out = match opts.reduction {
+        LossReduction::None => Some(Scratch::<f32>::try_alloc(n, budget)?),
+        LossReduction::Mean | LossReduction::Sum => None,
+    };
     let mut sum = 0.0f64;
-    for (&p, &t) in pred.iter().zip(target) {
+    let mut valid = 0usize;
+    for i in 0..n {
+        let p = pred[i];
+        let t = target[i];
         if !(0.0..=1.0).contains(&p) {
             return Err(OjasError::OutOfRange {
                 op,
@@ -914,29 +979,166 @@ pub(crate) fn bce_loss_forward(
                 detail: format!("bce_loss target {t} must be in [0, 1]"),
             });
         }
-        let pd = f64::from(p);
+        let active = opts.mask.is_none_or(|m| m[i] != 0.0);
+        if !active {
+            if let Some(buf) = elem_out.as_mut() {
+                buf.as_mut_slice()[i] = 0.0;
+            }
+            continue;
+        }
+        valid += 1;
+        let pw = opts
+            .pos_weight
+            .map_or(1.0f64, |pw| f64::from(pw[i % pw.len()]));
+        let w = opts.weight.map_or(1.0f64, |w| f64::from(w[i]));
         let td = f64::from(t);
-        let term1 = if td == 0.0 {
+        let term1 = if td == 0.0 || pw == 0.0 {
             0.0
-        } else if pd == 0.0 {
+        } else if p == 0.0 {
             return Err(nonfinite(op));
         } else {
-            td * pd.ln()
+            pw * td * f64::from(ln_exact(p))
         };
         let term2 = if td == 1.0 {
             0.0
-        } else if pd == 1.0 {
+        } else if p == 1.0 {
             return Err(nonfinite(op));
         } else {
-            (1.0 - td) * (1.0 - pd).ln()
+            (1.0 - td) * ln_one_minus_exact(p)
         };
-        sum += -(term1 + term2);
+        let loss_i = -w * (term1 + term2);
+        if !loss_i.is_finite() {
+            return Err(nonfinite(op));
+        }
+        if let Some(buf) = elem_out.as_mut() {
+            let v = loss_i as f32;
+            if !v.is_finite() {
+                return Err(nonfinite(op));
+            }
+            buf.as_mut_slice()[i] = v;
+        } else {
+            sum += loss_i;
+        }
     }
-    let mean = (sum / pred.len() as f64) as f32;
-    if !mean.is_finite() {
-        return Err(nonfinite(op));
+    match opts.reduction {
+        LossReduction::None => {
+            let buf = elem_out.expect("allocated for LossReduction::None");
+            Tensor::from_f32(buf.as_slice(), shape, budget)
+        }
+        LossReduction::Sum => {
+            let val = sum as f32;
+            if !val.is_finite() {
+                return Err(nonfinite(op));
+            }
+            Tensor::from_f32(&[val], &[1], budget)
+        }
+        LossReduction::Mean => {
+            if valid == 0 {
+                return Err(nonfinite(op));
+            }
+            let mean = (sum / valid as f64) as f32;
+            if !mean.is_finite() {
+                return Err(nonfinite(op));
+            }
+            Tensor::from_f32(&[mean], &[1], budget)
+        }
     }
-    Tensor::from_f32(&[mean], &[1], budget)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bce_loss_with_opts_backward(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    shape: &[usize],
+    pred: &[f32],
+    target: &[f32],
+    grad_output: Option<&[f32]>,
+    opts: BceSlices<'_>,
+) -> Result<Tensor, OjasError> {
+    validate_bce_opt_values(op, &opts)?;
+    let n = pred.len();
+    let mut valid = 0usize;
+    for i in 0..n {
+        let p = pred[i];
+        let t = target[i];
+        if !(0.0..=1.0).contains(&p) {
+            return Err(OjasError::OutOfRange {
+                op,
+                detail: format!("bce_loss pred {p} must be in [0, 1]"),
+            });
+        }
+        if !(0.0..=1.0).contains(&t) {
+            return Err(OjasError::OutOfRange {
+                op,
+                detail: format!("bce_loss target {t} must be in [0, 1]"),
+            });
+        }
+        if opts.mask.is_none_or(|m| m[i] != 0.0) {
+            valid += 1;
+        }
+    }
+    let scale_factor = match opts.reduction {
+        LossReduction::Mean => {
+            if valid == 0 {
+                return Err(nonfinite(op));
+            }
+            1.0f64 / valid as f64
+        }
+        LossReduction::Sum | LossReduction::None => 1.0f64,
+    };
+    let mut out = Scratch::<f32>::try_alloc(n, budget)?;
+    scoped::chunks_into_n(exec, [out.as_mut_slice()], n, [1], CHUNK, |range, [dst]| {
+        for (local_i, i) in range.enumerate() {
+            if !opts.mask.is_none_or(|m| m[i] != 0.0) {
+                dst[local_i] = 0.0;
+                continue;
+            }
+            let p = pred[i];
+            let t = target[i];
+            if p == 0.0 || p == 1.0 {
+                dst[local_i] = f32::NAN;
+                continue;
+            }
+            let pd = f64::from(p);
+            let td = f64::from(t);
+            let pw = opts
+                .pos_weight
+                .map_or(1.0f64, |pw| f64::from(pw[i % pw.len()]));
+            let w = opts.weight.map_or(1.0f64, |w| f64::from(w[i]));
+            let g = match (grad_output, opts.reduction) {
+                (None, _) => 1.0f64,
+                (Some(go), LossReduction::None) => f64::from(go[i]),
+                (Some(go), LossReduction::Mean | LossReduction::Sum) => f64::from(go[0]),
+            };
+            let num = (1.0 - td) * pd - pw * td * (1.0 - pd);
+            let den = pd * (1.0 - pd);
+            dst[local_i] = ((num / den) * w * g * scale_factor) as f32;
+        }
+        Ok(())
+    })?;
+    scanned_f32(op, exec, out, shape)
+}
+
+pub(crate) fn bce_loss_forward(
+    op: &'static str,
+    budget: &Budget,
+    pred: &[f32],
+    target: &[f32],
+) -> Result<Tensor, OjasError> {
+    bce_loss_with_opts_forward(
+        op,
+        budget,
+        &[pred.len()],
+        pred,
+        target,
+        BceSlices {
+            reduction: LossReduction::Mean,
+            pos_weight: None,
+            weight: None,
+            mask: None,
+        },
+    )
 }
 
 pub(crate) fn bce_loss_backward(
@@ -947,30 +1149,153 @@ pub(crate) fn bce_loss_backward(
     pred: &[f32],
     target: &[f32],
 ) -> Result<Tensor, OjasError> {
-    for (&p, &t) in pred.iter().zip(target) {
-        if !(0.0..=1.0).contains(&p) {
-            return Err(OjasError::OutOfRange {
-                op,
-                detail: format!("bce_loss pred {p} must be in [0, 1]"),
-            });
+    bce_loss_with_opts_backward(
+        op,
+        budget,
+        exec,
+        shape,
+        pred,
+        target,
+        None,
+        BceSlices {
+            reduction: LossReduction::Mean,
+            pos_weight: None,
+            weight: None,
+            mask: None,
+        },
+    )
+}
+
+pub(crate) fn bce_with_logits_with_opts_forward(
+    op: &'static str,
+    budget: &Budget,
+    shape: &[usize],
+    logits: &[f32],
+    target: &[f32],
+    opts: BceSlices<'_>,
+) -> Result<Tensor, OjasError> {
+    validate_bce_opt_values(op, &opts)?;
+    let n = logits.len();
+    let mut elem_out = match opts.reduction {
+        LossReduction::None => Some(Scratch::<f32>::try_alloc(n, budget)?),
+        LossReduction::Mean | LossReduction::Sum => None,
+    };
+    let mut sum = 0.0f64;
+    let mut valid = 0usize;
+    for i in 0..n {
+        let active = opts.mask.is_none_or(|m| m[i] != 0.0);
+        if !active {
+            if let Some(buf) = elem_out.as_mut() {
+                buf.as_mut_slice()[i] = 0.0;
+            }
+            continue;
         }
-        if !(0.0..=1.0).contains(&t) {
-            return Err(OjasError::OutOfRange {
-                op,
-                detail: format!("bce_loss target {t} must be in [0, 1]"),
-            });
+        valid += 1;
+        let x = logits[i];
+        let xd = f64::from(x);
+        let td = f64::from(target[i]);
+        let pw = opts
+            .pos_weight
+            .map_or(1.0f64, |pw| f64::from(pw[i % pw.len()]));
+        let w = opts.weight.map_or(1.0f64, |w| f64::from(w[i]));
+        let max_neg_x = (-xd).max(0.0);
+        let log_term = max_neg_x + f64::from(log1p_exact(exp_exact(-x.abs())));
+        let log_weight = 1.0 + (pw - 1.0) * td;
+        let loss_i = w * ((1.0 - td) * xd + log_weight * log_term);
+        if !loss_i.is_finite() {
+            return Err(nonfinite(op));
+        }
+        if let Some(buf) = elem_out.as_mut() {
+            let v = loss_i as f32;
+            if !v.is_finite() {
+                return Err(nonfinite(op));
+            }
+            buf.as_mut_slice()[i] = v;
+        } else {
+            sum += loss_i;
         }
     }
-    let inv_n = 1.0f64 / pred.len() as f64;
-    binary_map(op, budget, exec, shape, pred, target, |p, t| {
-        if p == 0.0 || p == 1.0 {
-            f32::NAN
-        } else {
-            let pd = f64::from(p);
-            let td = f64::from(t);
-            (((pd - td) / (pd * (1.0 - pd))) * inv_n) as f32
+    match opts.reduction {
+        LossReduction::None => {
+            let buf = elem_out.expect("allocated for LossReduction::None");
+            Tensor::from_f32(buf.as_slice(), shape, budget)
         }
-    })
+        LossReduction::Sum => {
+            let val = sum as f32;
+            if !val.is_finite() {
+                return Err(nonfinite(op));
+            }
+            Tensor::from_f32(&[val], &[1], budget)
+        }
+        LossReduction::Mean => {
+            if valid == 0 {
+                return Err(nonfinite(op));
+            }
+            let mean = (sum / valid as f64) as f32;
+            if !mean.is_finite() {
+                return Err(nonfinite(op));
+            }
+            Tensor::from_f32(&[mean], &[1], budget)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bce_with_logits_with_opts_backward(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    shape: &[usize],
+    logits: &[f32],
+    target: &[f32],
+    grad_output: Option<&[f32]>,
+    opts: BceSlices<'_>,
+) -> Result<Tensor, OjasError> {
+    validate_bce_opt_values(op, &opts)?;
+    let n = logits.len();
+    let valid = match opts.mask {
+        None => n,
+        Some(m) => m.iter().filter(|&&v| v != 0.0).count(),
+    };
+    let scale_factor = match opts.reduction {
+        LossReduction::Mean => {
+            if valid == 0 {
+                return Err(nonfinite(op));
+            }
+            1.0f64 / valid as f64
+        }
+        LossReduction::Sum | LossReduction::None => 1.0f64,
+    };
+    let mut out = Scratch::<f32>::try_alloc(n, budget)?;
+    scoped::chunks_into_n(exec, [out.as_mut_slice()], n, [1], CHUNK, |range, [dst]| {
+        for (local_i, i) in range.enumerate() {
+            if !opts.mask.is_none_or(|m| m[i] != 0.0) {
+                dst[local_i] = 0.0;
+                continue;
+            }
+            let x = logits[i];
+            let td = f64::from(target[i]);
+            let pw = opts
+                .pos_weight
+                .map_or(1.0f64, |pw| f64::from(pw[i % pw.len()]));
+            let w = opts.weight.map_or(1.0f64, |w| f64::from(w[i]));
+            let g = match (grad_output, opts.reduction) {
+                (None, _) => 1.0f64,
+                (Some(go), LossReduction::None) => f64::from(go[i]),
+                (Some(go), LossReduction::Mean | LossReduction::Sum) => f64::from(go[0]),
+            };
+            let sig = if x >= 0.0 {
+                1.0 / (1.0 + f64::from(exp_exact(-x)))
+            } else {
+                let e = f64::from(exp_exact(x));
+                e / (1.0 + e)
+            };
+            let d_i = sig * (1.0 + (pw - 1.0) * td) - pw * td;
+            dst[local_i] = (d_i * w * g * scale_factor) as f32;
+        }
+        Ok(())
+    })?;
+    scanned_f32(op, exec, out, shape)
 }
 
 pub(crate) fn bce_with_logits_forward(
@@ -979,18 +1304,19 @@ pub(crate) fn bce_with_logits_forward(
     logits: &[f32],
     target: &[f32],
 ) -> Result<Tensor, OjasError> {
-    let mut sum = 0.0f64;
-    for (&x, &t) in logits.iter().zip(target) {
-        let xd = f64::from(x);
-        let td = f64::from(t);
-        let max_val = xd.max(0.0);
-        sum += max_val - xd * td + (-xd.abs()).exp().ln_1p();
-    }
-    let mean = (sum / logits.len() as f64) as f32;
-    if !mean.is_finite() {
-        return Err(nonfinite(op));
-    }
-    Tensor::from_f32(&[mean], &[1], budget)
+    bce_with_logits_with_opts_forward(
+        op,
+        budget,
+        &[logits.len()],
+        logits,
+        target,
+        BceSlices {
+            reduction: LossReduction::Mean,
+            pos_weight: None,
+            weight: None,
+            mask: None,
+        },
+    )
 }
 
 pub(crate) fn bce_with_logits_backward(
@@ -1001,17 +1327,21 @@ pub(crate) fn bce_with_logits_backward(
     logits: &[f32],
     target: &[f32],
 ) -> Result<Tensor, OjasError> {
-    let inv_n = 1.0f64 / logits.len() as f64;
-    binary_map(op, budget, exec, shape, logits, target, |x, t| {
-        let xd = f64::from(x);
-        let sig = if xd >= 0.0 {
-            1.0 / (1.0 + (-xd).exp())
-        } else {
-            let e = xd.exp();
-            e / (1.0 + e)
-        };
-        ((sig - f64::from(t)) * inv_n) as f32
-    })
+    bce_with_logits_with_opts_backward(
+        op,
+        budget,
+        exec,
+        shape,
+        logits,
+        target,
+        None,
+        BceSlices {
+            reduction: LossReduction::Mean,
+            pos_weight: None,
+            weight: None,
+            mask: None,
+        },
+    )
 }
 
 pub(crate) fn kl_div_forward(
@@ -1030,7 +1360,7 @@ pub(crate) fn kl_div_forward(
         }
         if q > 0.0 {
             let qd = f64::from(q);
-            sum += qd * (qd.ln() - f64::from(lp));
+            sum += qd * (f64::from(ln_exact(q)) - f64::from(lp));
         }
     }
     let mean = (sum / log_probs.len() as f64) as f32;

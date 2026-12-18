@@ -110,8 +110,12 @@ const MATMUL_FORWARD: &str = "matmul_forward";
 const MATMUL_BACKWARD: &str = "matmul_backward";
 const BCE_LOSS_FORWARD: &str = "bce_loss_forward";
 const BCE_LOSS_BACKWARD: &str = "bce_loss_backward";
+const BCE_LOSS_WITH_OPTS_FORWARD: &str = "bce_loss_with_opts_forward";
+const BCE_LOSS_WITH_OPTS_BACKWARD: &str = "bce_loss_with_opts_backward";
 const BCE_WITH_LOGITS_FORWARD: &str = "bce_with_logits_forward";
 const BCE_WITH_LOGITS_BACKWARD: &str = "bce_with_logits_backward";
+const BCE_WITH_LOGITS_WITH_OPTS_FORWARD: &str = "bce_with_logits_with_opts_forward";
+const BCE_WITH_LOGITS_WITH_OPTS_BACKWARD: &str = "bce_with_logits_with_opts_backward";
 const KL_DIV_FORWARD: &str = "kl_div_forward";
 const KL_DIV_BACKWARD: &str = "kl_div_backward";
 const NLL_LOSS_FORWARD: &str = "nll_loss_forward";
@@ -2406,6 +2410,76 @@ pub fn bce_loss_backward_dims(pred: &Tensor, target: &Tensor) -> Result<usize, O
     same_shape(BCE_LOSS_BACKWARD, &[pred, target])
 }
 
+fn validate_bce_opts(
+    op: &'static str,
+    input: &Tensor,
+    target: &Tensor,
+    grad_output: Option<&Tensor>,
+    opts: crate::BceOpts<'_>,
+) -> Result<usize, OjasError> {
+    let n = same_shape(op, &[input, target])?;
+    let shape = target.shape();
+    if let Some(pw) = opts.pos_weight {
+        f32_operands(op, &[pw])?;
+        let pw_shape = pw.shape();
+        let last_dim = shape.last().copied().unwrap_or(1);
+        let valid_shape = pw_shape == shape || pw_shape == [1] || pw_shape == [last_dim];
+        if !valid_shape {
+            return Err(refuse(
+                op,
+                format!(
+                    "pos_weight shape {pw_shape:?} must match target {shape:?}, [1], or [{last_dim}]"
+                ),
+            ));
+        }
+    }
+    if let Some(w) = opts.weight {
+        same_shape(op, &[target, w])?;
+    }
+    if let Some(m) = opts.mask {
+        same_shape(op, &[target, m])?;
+    }
+    if let Some(g) = grad_output {
+        f32_operands(op, &[g])?;
+        match opts.reduction {
+            crate::LossReduction::Mean | crate::LossReduction::Sum => {
+                if g.shape() != [1] {
+                    return Err(refuse(
+                        op,
+                        format!(
+                            "grad_output shape {:?} must be [1] for reduced BCE",
+                            g.shape()
+                        ),
+                    ));
+                }
+            }
+            crate::LossReduction::None => {
+                same_shape(op, &[target, g])?;
+            }
+        }
+    }
+    Ok(n)
+}
+
+/// [`crate::BackendModule::bce_loss_with_opts_forward`]: validates `pred`, `target`, and [`crate::BceOpts`].
+pub fn bce_loss_with_opts_forward_dims(
+    pred: &Tensor,
+    target: &Tensor,
+    opts: crate::BceOpts<'_>,
+) -> Result<usize, OjasError> {
+    validate_bce_opts(BCE_LOSS_WITH_OPTS_FORWARD, pred, target, None, opts)
+}
+
+/// [`crate::BackendModule::bce_loss_with_opts_backward`]: validates `pred`, `target`, optional `grad_output`, and [`crate::BceOpts`].
+pub fn bce_loss_with_opts_backward_dims(
+    pred: &Tensor,
+    target: &Tensor,
+    grad_output: Option<&Tensor>,
+    opts: crate::BceOpts<'_>,
+) -> Result<usize, OjasError> {
+    validate_bce_opts(BCE_LOSS_WITH_OPTS_BACKWARD, pred, target, grad_output, opts)
+}
+
 /// [`crate::BackendModule::bce_with_logits_forward`]: `logits` and `target` of one shape, `F32`.
 pub fn bce_with_logits_forward_dims(logits: &Tensor, target: &Tensor) -> Result<usize, OjasError> {
     same_shape(BCE_WITH_LOGITS_FORWARD, &[logits, target])
@@ -2414,6 +2488,37 @@ pub fn bce_with_logits_forward_dims(logits: &Tensor, target: &Tensor) -> Result<
 /// [`crate::BackendModule::bce_with_logits_backward`]: `logits` and `target` of one shape, `F32`.
 pub fn bce_with_logits_backward_dims(logits: &Tensor, target: &Tensor) -> Result<usize, OjasError> {
     same_shape(BCE_WITH_LOGITS_BACKWARD, &[logits, target])
+}
+
+/// [`crate::BackendModule::bce_with_logits_with_opts_forward`]: validates `logits`, `target`, and [`crate::BceOpts`].
+pub fn bce_with_logits_with_opts_forward_dims(
+    logits: &Tensor,
+    target: &Tensor,
+    opts: crate::BceOpts<'_>,
+) -> Result<usize, OjasError> {
+    validate_bce_opts(
+        BCE_WITH_LOGITS_WITH_OPTS_FORWARD,
+        logits,
+        target,
+        None,
+        opts,
+    )
+}
+
+/// [`crate::BackendModule::bce_with_logits_with_opts_backward`]: validates `logits`, `target`, optional `grad_output`, and [`crate::BceOpts`].
+pub fn bce_with_logits_with_opts_backward_dims(
+    logits: &Tensor,
+    target: &Tensor,
+    grad_output: Option<&Tensor>,
+    opts: crate::BceOpts<'_>,
+) -> Result<usize, OjasError> {
+    validate_bce_opts(
+        BCE_WITH_LOGITS_WITH_OPTS_BACKWARD,
+        logits,
+        target,
+        grad_output,
+        opts,
+    )
 }
 
 /// [`crate::BackendModule::kl_div_forward`]: `log_probs` and `targets` of one shape, `F32`.

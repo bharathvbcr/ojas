@@ -1176,6 +1176,38 @@ pub struct AttentionOpts<'a> {
     pub cu_seqlens: Option<&'a [u32]>,
 }
 
+/// Options for configurable binary cross-entropy losses
+/// ([`crate::BackendModule::bce_loss_with_opts_forward`],
+/// [`crate::BackendModule::bce_with_logits_with_opts_forward`], and their
+/// backward counterparts).
+///
+/// Build with `..BceOpts::default()` so fields added later do not break callers.
+#[derive(Clone, Copy, Debug)]
+pub struct BceOpts<'a> {
+    /// Reduction mode applied across active (unmasked) elements.
+    /// Defaults to [`crate::LossReduction::Mean`].
+    pub reduction: crate::LossReduction,
+    /// Optional positive-class weight (`pos_weight >= 0`), shaped `[1]`,
+    /// `[last_dim]`, or identical to `target`. When `None`, positive terms use `1.0`.
+    pub pos_weight: Option<&'a Tensor>,
+    /// Optional per-element sample weight (`weight >= 0`), shaped identically to `target`.
+    pub weight: Option<&'a Tensor>,
+    /// Optional ignore mask (`mask >= 0`), shaped identically to `target`.
+    /// `0.0` masks (ignores) an element; positive values include it.
+    pub mask: Option<&'a Tensor>,
+}
+
+impl Default for BceOpts<'_> {
+    fn default() -> Self {
+        Self {
+            reduction: crate::LossReduction::Mean,
+            pos_weight: None,
+            weight: None,
+            mask: None,
+        }
+    }
+}
+
 /// Gradients of [`crate::BackendModule::attention_backward`].
 #[derive(Clone, Debug)]
 pub struct AttentionGrad {
@@ -4412,41 +4444,135 @@ pub trait BackendModule: BackendCore {
     }
 
     /// Scalar `[1]` binary cross-entropy `-mean(target * ln(pred) + (1 - target) * ln(1 - pred))`.
+    /// Delegates to [`Self::bce_loss_with_opts_forward`] with unweighted
+    /// [`crate::LossReduction::Mean`].
     /// Refuses out-of-domain inputs with [`OjasError::OutOfRange`] or [`OjasError::NonFinite`].
     /// [`crate::bce_loss_forward_dims`] validates.
     fn bce_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
-        let _ = (pred, target);
-        Err(unsupported_op(self.id(), "bce_loss_forward"))
+        self.bce_loss_with_opts_forward(pred, target, BceOpts::default())
+            .map_err(|e| match e {
+                OjasError::Unsupported {
+                    op: "bce_loss_with_opts_forward",
+                    ..
+                } => unsupported_op(self.id(), "bce_loss_forward"),
+                other => other,
+            })
     }
 
     /// Gradient of [`Self::bce_loss_forward`] w.r.t. `pred`: `(pred - target) / (pred * (1 - pred) * N)`.
+    /// Delegates to [`Self::bce_loss_with_opts_backward`] with unweighted
+    /// [`crate::LossReduction::Mean`].
     /// [`crate::bce_loss_backward_dims`] validates.
     fn bce_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
-        let _ = (pred, target);
-        Err(unsupported_op(self.id(), "bce_loss_backward"))
+        self.bce_loss_with_opts_backward(pred, target, None, BceOpts::default())
+            .map_err(|e| match e {
+                OjasError::Unsupported {
+                    op: "bce_loss_with_opts_backward",
+                    ..
+                } => unsupported_op(self.id(), "bce_loss_backward"),
+                other => other,
+            })
+    }
+
+    /// Configurable binary cross-entropy loss supporting [`BceOpts`]
+    /// (`pos_weight`, per-element `weight`, ignore `mask`, and [`crate::LossReduction`]).
+    /// All-masked reductions under [`crate::LossReduction::Mean`] return [`OjasError::NonFinite`].
+    /// [`crate::bce_loss_with_opts_forward_dims`] validates.
+    fn bce_loss_with_opts_forward(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        opts: BceOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        let _ = (pred, target, opts);
+        Err(unsupported_op(self.id(), "bce_loss_with_opts_forward"))
+    }
+
+    /// Gradient of [`Self::bce_loss_with_opts_forward`] w.r.t. `pred`.
+    /// When `grad_output` is `None`, an upstream gradient of `1.0` is used.
+    /// [`crate::bce_loss_with_opts_backward_dims`] validates.
+    fn bce_loss_with_opts_backward(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        grad_output: Option<&Tensor>,
+        opts: BceOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        let _ = (pred, target, grad_output, opts);
+        Err(unsupported_op(self.id(), "bce_loss_with_opts_backward"))
     }
 
     /// Scalar `[1]` numerically stable binary cross-entropy from logits:
     /// `mean(max(x, 0) - x * t + ln(1 + exp(-|x|)))`.
+    /// Delegates to [`Self::bce_with_logits_with_opts_forward`] with unweighted
+    /// [`crate::LossReduction::Mean`].
     /// [`crate::bce_with_logits_forward_dims`] validates.
     fn bce_with_logits_forward(
         &self,
         logits: &Tensor,
         target: &Tensor,
     ) -> Result<Tensor, OjasError> {
-        let _ = (logits, target);
-        Err(unsupported_op(self.id(), "bce_with_logits_forward"))
+        self.bce_with_logits_with_opts_forward(logits, target, BceOpts::default())
+            .map_err(|e| match e {
+                OjasError::Unsupported {
+                    op: "bce_with_logits_with_opts_forward",
+                    ..
+                } => unsupported_op(self.id(), "bce_with_logits_forward"),
+                other => other,
+            })
     }
 
     /// Gradient of [`Self::bce_with_logits_forward`] w.r.t. `logits`: `(sigmoid(x) - t) / N`.
+    /// Delegates to [`Self::bce_with_logits_with_opts_backward`] with unweighted
+    /// [`crate::LossReduction::Mean`].
     /// [`crate::bce_with_logits_backward_dims`] validates.
     fn bce_with_logits_backward(
         &self,
         logits: &Tensor,
         target: &Tensor,
     ) -> Result<Tensor, OjasError> {
-        let _ = (logits, target);
-        Err(unsupported_op(self.id(), "bce_with_logits_backward"))
+        self.bce_with_logits_with_opts_backward(logits, target, None, BceOpts::default())
+            .map_err(|e| match e {
+                OjasError::Unsupported {
+                    op: "bce_with_logits_with_opts_backward",
+                    ..
+                } => unsupported_op(self.id(), "bce_with_logits_backward"),
+                other => other,
+            })
+    }
+
+    /// Configurable numerically stable binary cross-entropy from logits supporting [`BceOpts`]
+    /// (`pos_weight`, per-element `weight`, ignore `mask`, and [`crate::LossReduction`]).
+    /// All-masked reductions under [`crate::LossReduction::Mean`] return [`OjasError::NonFinite`].
+    /// [`crate::bce_with_logits_with_opts_forward_dims`] validates.
+    fn bce_with_logits_with_opts_forward(
+        &self,
+        logits: &Tensor,
+        target: &Tensor,
+        opts: BceOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        let _ = (logits, target, opts);
+        Err(unsupported_op(
+            self.id(),
+            "bce_with_logits_with_opts_forward",
+        ))
+    }
+
+    /// Gradient of [`Self::bce_with_logits_with_opts_forward`] w.r.t. `logits`.
+    /// When `grad_output` is `None`, an upstream gradient of `1.0` is used.
+    /// [`crate::bce_with_logits_with_opts_backward_dims`] validates.
+    fn bce_with_logits_with_opts_backward(
+        &self,
+        logits: &Tensor,
+        target: &Tensor,
+        grad_output: Option<&Tensor>,
+        opts: BceOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        let _ = (logits, target, grad_output, opts);
+        Err(unsupported_op(
+            self.id(),
+            "bce_with_logits_with_opts_backward",
+        ))
     }
 
     /// Scalar `[1]` mean Kullback-Leibler divergence `mean(targets * (ln(targets) - log_probs))`.
@@ -4717,8 +4843,12 @@ macro_rules! with_backend_methods {
             op fn matmul_backward(&self, a: &$crate::Tensor, b: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<($crate::Tensor, $crate::Tensor), $crate::OjasError>;
             op fn bce_loss_forward(&self, pred: &$crate::Tensor, target: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn bce_loss_backward(&self, pred: &$crate::Tensor, target: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn bce_loss_with_opts_forward(&self, pred: &$crate::Tensor, target: &$crate::Tensor, opts: $crate::BceOpts<'_>) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn bce_loss_with_opts_backward(&self, pred: &$crate::Tensor, target: &$crate::Tensor, grad_output: Option<&$crate::Tensor>, opts: $crate::BceOpts<'_>) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn bce_with_logits_forward(&self, logits: &$crate::Tensor, target: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn bce_with_logits_backward(&self, logits: &$crate::Tensor, target: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn bce_with_logits_with_opts_forward(&self, logits: &$crate::Tensor, target: &$crate::Tensor, opts: $crate::BceOpts<'_>) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn bce_with_logits_with_opts_backward(&self, logits: &$crate::Tensor, target: &$crate::Tensor, grad_output: Option<&$crate::Tensor>, opts: $crate::BceOpts<'_>) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn kl_div_forward(&self, log_probs: &$crate::Tensor, targets: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn kl_div_backward(&self, log_probs: &$crate::Tensor, targets: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn nll_loss_forward(&self, log_probs: &$crate::Tensor, targets: &$crate::Tensor, ignore_index: Option<u32>) -> Result<$crate::Tensor, $crate::OjasError>;
@@ -5027,8 +5157,12 @@ macro_rules! emit_in_group {
     (module, matmul_backward, $($then:tt)*) => { $($then)* };
     (module, bce_loss_forward, $($then:tt)*) => { $($then)* };
     (module, bce_loss_backward, $($then:tt)*) => { $($then)* };
+    (module, bce_loss_with_opts_forward, $($then:tt)*) => { $($then)* };
+    (module, bce_loss_with_opts_backward, $($then:tt)*) => { $($then)* };
     (module, bce_with_logits_forward, $($then:tt)*) => { $($then)* };
     (module, bce_with_logits_backward, $($then:tt)*) => { $($then)* };
+    (module, bce_with_logits_with_opts_forward, $($then:tt)*) => { $($then)* };
+    (module, bce_with_logits_with_opts_backward, $($then:tt)*) => { $($then)* };
     (module, kl_div_forward, $($then:tt)*) => { $($then)* };
     (module, kl_div_backward, $($then:tt)*) => { $($then)* };
     (module, nll_loss_forward, $($then:tt)*) => { $($then)* };
@@ -6250,8 +6384,12 @@ pub(crate) mod tests {
             op(backend.matmul_backward(&t, &t, &t)),
             op(backend.bce_loss_forward(&t, &t)),
             op(backend.bce_loss_backward(&t, &t)),
+            op(backend.bce_loss_with_opts_forward(&t, &t, BceOpts::default())),
+            op(backend.bce_loss_with_opts_backward(&t, &t, None, BceOpts::default())),
             op(backend.bce_with_logits_forward(&t, &t)),
             op(backend.bce_with_logits_backward(&t, &t)),
+            op(backend.bce_with_logits_with_opts_forward(&t, &t, BceOpts::default())),
+            op(backend.bce_with_logits_with_opts_backward(&t, &t, None, BceOpts::default())),
             op(backend.kl_div_forward(&t, &t)),
             op(backend.kl_div_backward(&t, &t)),
             op(backend.nll_loss_forward(&t, &t, None)),
@@ -6443,8 +6581,12 @@ pub(crate) mod tests {
             "matmul_backward",
             "bce_loss_forward",
             "bce_loss_backward",
+            "bce_loss_with_opts_forward",
+            "bce_loss_with_opts_backward",
             "bce_with_logits_forward",
             "bce_with_logits_backward",
+            "bce_with_logits_with_opts_forward",
+            "bce_with_logits_with_opts_backward",
             "kl_div_forward",
             "kl_div_backward",
             "nll_loss_forward",
@@ -6738,8 +6880,12 @@ pub(crate) mod tests {
                     "matmul_backward",
                     "bce_loss_forward",
                     "bce_loss_backward",
+                    "bce_loss_with_opts_forward",
+                    "bce_loss_with_opts_backward",
                     "bce_with_logits_forward",
                     "bce_with_logits_backward",
+                    "bce_with_logits_with_opts_forward",
+                    "bce_with_logits_with_opts_backward",
                     "kl_div_forward",
                     "kl_div_backward",
                     "nll_loss_forward",
@@ -7318,12 +7464,36 @@ pub(crate) mod tests {
             "bce_loss_backward",
         );
         refused(
+            backend
+                .bce_loss_with_opts_forward(&x, &x, BceOpts::default())
+                .map(drop),
+            "bce_loss_with_opts_forward",
+        );
+        refused(
+            backend
+                .bce_loss_with_opts_backward(&x, &x, None, BceOpts::default())
+                .map(drop),
+            "bce_loss_with_opts_backward",
+        );
+        refused(
             backend.bce_with_logits_forward(&x, &x).map(drop),
             "bce_with_logits_forward",
         );
         refused(
             backend.bce_with_logits_backward(&x, &x).map(drop),
             "bce_with_logits_backward",
+        );
+        refused(
+            backend
+                .bce_with_logits_with_opts_forward(&x, &x, BceOpts::default())
+                .map(drop),
+            "bce_with_logits_with_opts_forward",
+        );
+        refused(
+            backend
+                .bce_with_logits_with_opts_backward(&x, &x, None, BceOpts::default())
+                .map(drop),
+            "bce_with_logits_with_opts_backward",
         );
         refused(backend.kl_div_forward(&x, &x).map(drop), "kl_div_forward");
         refused(backend.kl_div_backward(&x, &x).map(drop), "kl_div_backward");

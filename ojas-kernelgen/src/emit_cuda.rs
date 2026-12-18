@@ -274,6 +274,7 @@ pub fn emit_cuda(specs: &[KernelSpec]) -> String {
     );
 
     let mut has_block_reduce = false;
+    let mut has_bce_opts = false;
     for spec in specs {
         if !spec.targets.cuda {
             continue;
@@ -304,6 +305,27 @@ pub fn emit_cuda(specs: &[KernelSpec]) -> String {
             KernelKind::RowSoftmaxBackward => {
                 emit_softmax_bwd_cuda(&mut out, spec);
             }
+            KernelKind::RowLogSoftmaxForward => {
+                emit_log_softmax_fwd_cuda(&mut out, spec);
+            }
+            KernelKind::RowLogSoftmaxBackward => {
+                emit_log_softmax_bwd_cuda(&mut out, spec);
+            }
+            KernelKind::NllLossForward => {
+                has_block_reduce = true;
+                emit_nll_loss_fwd_cuda(&mut out, spec);
+            }
+            KernelKind::NllLossBackward => {
+                emit_nll_loss_bwd_cuda(&mut out, spec);
+            }
+            KernelKind::BceOptsForward { from_logits } => {
+                has_bce_opts = true;
+                emit_bce_opts_fwd_cuda(&mut out, spec, *from_logits);
+            }
+            KernelKind::BceOptsBackward { from_logits } => {
+                has_bce_opts = true;
+                emit_bce_opts_bwd_cuda(&mut out, spec, *from_logits);
+            }
         }
     }
 
@@ -331,6 +353,102 @@ pub fn emit_cuda(specs: &[KernelSpec]) -> String {
                      qd_check_out(mean, fault, code);\n\
                      out[0] = mean;\n\
                  }\n\
+             }\n\n",
+        );
+    }
+
+    if has_bce_opts {
+        out.push_str(
+            "// Stage 2 of masked BCE reduction: sum f64 chunk losses and active counts.\n\
+             extern \"C\" __global__ void qd_gen_reduce_masked_finish_f32(\n\
+                 const double* part_s, const double* part_c, float* out,\n\
+                 unsigned long long count, unsigned int mode,\n\
+                 unsigned int* fault, unsigned int code)\n\
+             {\n\
+                 __shared__ double sh_s[256];\n\
+                 __shared__ double sh_c[256];\n\
+                 unsigned int tid = threadIdx.x;\n\
+                 double acc_s = 0.0;\n\
+                 double acc_c = 0.0;\n\
+                 for (unsigned long long j = (unsigned long long)tid; j < count; j += 256ULL) {\n\
+                     acc_s += part_s[j];\n\
+                     acc_c += part_c[j];\n\
+                 }\n\
+                 sh_s[tid] = acc_s;\n\
+                 sh_c[tid] = acc_c;\n\
+                 __syncthreads();\n\
+                 for (unsigned int s = 128u; s > 0u; s >>= 1u) {\n\
+                     if (tid < s) {\n\
+                         sh_s[tid] += sh_s[tid + s];\n\
+                         sh_c[tid] += sh_c[tid + s];\n\
+                     }\n\
+                     __syncthreads();\n\
+                 }\n\
+                 if (tid == 0u) {\n\
+                     float res = (float)sh_s[0];\n\
+                     if (mode == 0u) {\n\
+                         res = (sh_c[0] == 0.0) ? qd_gen_nan() : (float)(sh_s[0] / sh_c[0]);\n\
+                     }\n\
+                     qd_check_out(res, fault, code);\n\
+                     out[0] = res;\n\
+                 }\n\
+             }\n\n\
+             // Stage 1 active-element count for masked BCE backward Mean.\n\
+             extern \"C\" __global__ void qd_gen_mask_count_partial_f32(\n\
+                 const float* mask, double* part, unsigned long long n,\n\
+                 unsigned int* fault, unsigned int code)\n\
+             {\n\
+                 __shared__ double sh[256];\n\
+                 unsigned long long group = (unsigned long long)blockIdx.x;\n\
+                 unsigned long long start = group * 4096ULL;\n\
+                 unsigned int tid = threadIdx.x;\n\
+                 double acc = 0.0;\n\
+                 for (unsigned int j = 0u; j < 16u; ++j) {\n\
+                     unsigned long long i = start + (unsigned long long)(j * 256u + tid);\n\
+                     if (i < n) {\n\
+                         float mv = mask[i];\n\
+                         qd_check_out(mv, fault, code);\n\
+                         if (mv < 0.0f) qd_check_out(qd_gen_nan(), fault, code);\n\
+                         if (mv > 0.0f) acc += 1.0;\n\
+                     }\n\
+                 }\n\
+                 sh[tid] = acc;\n\
+                 __syncthreads();\n\
+                 for (unsigned int s = 128u; s > 0u; s >>= 1u) {\n\
+                     if (tid < s) sh[tid] += sh[tid + s];\n\
+                     __syncthreads();\n\
+                 }\n\
+                 if (tid == 0u) part[group] = sh[0];\n\
+             }\n\n\
+             // Stage 2 active-element scale for masked BCE backward Mean.\n\
+             extern \"C\" __global__ void qd_gen_mask_scale_finish_f32(\n\
+                 const double* part, const float* grad, float* out,\n\
+                 unsigned long long count, unsigned int has_grad,\n\
+                 unsigned int* fault, unsigned int code)\n\
+             {\n\
+                 __shared__ double sh[256];\n\
+                 unsigned int tid = threadIdx.x;\n\
+                 double acc = 0.0;\n\
+                 for (unsigned long long j = (unsigned long long)tid; j < count; j += 256ULL) {\n\
+                     acc += part[j];\n\
+                 }\n\
+                 sh[tid] = acc;\n\
+                 __syncthreads();\n\
+                 for (unsigned int s = 128u; s > 0u; s >>= 1u) {\n\
+                     if (tid < s) sh[tid] += sh[tid + s];\n\
+                     __syncthreads();\n\
+                 }\n\
+                 if (tid == 0u) {\n\
+                     double g = 1.0;\n\
+                     if (has_grad != 0u) {\n\
+                         float gv = grad[0];\n\
+                         qd_check_out(gv, fault, code);\n\
+                         g = (double)gv;\n\
+                     }\n\
+                     float res = (sh[0] > 0.0) ? (float)(g / sh[0]) : qd_gen_nan();\n\
+                     qd_check_out(res, fault, code);\n\
+                     out[0] = res;\n\
+                 }\n\
              }\n",
         );
     }
@@ -342,14 +460,24 @@ pub fn emit_cuda(specs: &[KernelSpec]) -> String {
 pub fn cuda_entry_names(specs: &[KernelSpec]) -> Vec<String> {
     let mut names = Vec::new();
     let mut has_block_reduce = false;
+    let mut has_bce_opts = false;
     for spec in specs {
         if !spec.targets.cuda {
             continue;
         }
         match &spec.kind {
-            KernelKind::BlockReduceMean { .. } => {
+            KernelKind::BlockReduceMean { .. } | KernelKind::NllLossForward => {
                 has_block_reduce = true;
                 names.push(format!("qd_gen_{}_partial_f32", spec.kernel_name));
+            }
+            KernelKind::BceOptsForward { .. } => {
+                has_bce_opts = true;
+                names.push(format!("qd_gen_{}_elem_f32", spec.kernel_name));
+                names.push(format!("qd_gen_{}_partial_f32", spec.kernel_name));
+            }
+            KernelKind::BceOptsBackward { .. } => {
+                has_bce_opts = true;
+                names.push(format!("qd_gen_{}_f32", spec.kernel_name));
             }
             _ => {
                 names.push(format!("qd_gen_{}_f32", spec.kernel_name));
@@ -359,7 +487,379 @@ pub fn cuda_entry_names(specs: &[KernelSpec]) -> Vec<String> {
     if has_block_reduce {
         names.push("qd_gen_reduce_mean_finish_f32".to_string());
     }
+    if has_bce_opts {
+        names.push("qd_gen_reduce_masked_finish_f32".to_string());
+        names.push("qd_gen_mask_count_partial_f32".to_string());
+        names.push("qd_gen_mask_scale_finish_f32".to_string());
+    }
     names
+}
+
+fn emit_log_softmax_fwd_cuda(out: &mut String, spec: &KernelSpec) {
+    writeln!(out, "// {}: {}", spec.op_name, spec.doc).unwrap();
+    writeln!(
+        out,
+        "extern \"C\" __global__ void qd_gen_{}_f32(\n\
+             const float* x, float* out,\n\
+             unsigned long long rows, unsigned long long cols,\n\
+             unsigned int* fault, unsigned int code)\n\
+         {{\n\
+             __shared__ float sh_max[256];\n\
+             __shared__ double sh_sum[256];\n\
+             unsigned long long row = (unsigned long long)blockIdx.x;\n\
+             if (row >= rows) return;\n\
+             unsigned int tid = threadIdx.x;\n\
+             unsigned long long base = row * cols;\n\
+             float local_max = -3.40282347e+38f;\n\
+             for (unsigned long long c = (unsigned long long)tid; c < cols; c += 256ULL) {{\n\
+                 float v = x[base + c];\n\
+                 qd_check_out(v, fault, code);\n\
+                 if (v > local_max) local_max = v;\n\
+             }}\n\
+             sh_max[tid] = local_max;\n\
+             __syncthreads();\n\
+             for (unsigned int s = 128u; s > 0u; s >>= 1u) {{\n\
+                 if (tid < s && sh_max[tid + s] > sh_max[tid]) sh_max[tid] = sh_max[tid + s];\n\
+                 __syncthreads();\n\
+             }}\n\
+             float peak = sh_max[0];\n\
+             double local_sum = 0.0;\n\
+             for (unsigned long long c = (unsigned long long)tid; c < cols; c += 256ULL) {{\n\
+                 local_sum += (double)qd_exp(x[base + c] - peak);\n\
+             }}\n\
+             sh_sum[tid] = local_sum;\n\
+             __syncthreads();\n\
+             for (unsigned int s = 128u; s > 0u; s >>= 1u) {{\n\
+                 if (tid < s) sh_sum[tid] += sh_sum[tid + s];\n\
+                 __syncthreads();\n\
+             }}\n\
+             double lse = (double)peak + (double)qd_log((float)sh_sum[0]);\n\
+             for (unsigned long long c = (unsigned long long)tid; c < cols; c += 256ULL) {{\n\
+                 float res = (float)((double)x[base + c] - lse);\n\
+                 qd_check_out(res, fault, code);\n\
+                 out[base + c] = res;\n\
+             }}\n\
+         }}\n",
+        spec.kernel_name
+    )
+    .unwrap();
+}
+
+fn emit_log_softmax_bwd_cuda(out: &mut String, spec: &KernelSpec) {
+    writeln!(out, "// {}: {}", spec.op_name, spec.doc).unwrap();
+    writeln!(
+        out,
+        "extern \"C\" __global__ void qd_gen_{}_f32(\n\
+             const float* y, const float* g, float* dx,\n\
+             unsigned long long rows, unsigned long long cols,\n\
+             unsigned int* fault, unsigned int code)\n\
+         {{\n\
+             __shared__ double sh_sum[256];\n\
+             unsigned long long row = (unsigned long long)blockIdx.x;\n\
+             if (row >= rows) return;\n\
+             unsigned int tid = threadIdx.x;\n\
+             unsigned long long base = row * cols;\n\
+             double local_sum = 0.0;\n\
+             for (unsigned long long c = (unsigned long long)tid; c < cols; c += 256ULL) {{\n\
+                 float yv = y[base + c];\n\
+                 float gv = g[base + c];\n\
+                 qd_check_out(yv, fault, code);\n\
+                 qd_check_out(gv, fault, code);\n\
+                 local_sum += (double)gv;\n\
+             }}\n\
+             sh_sum[tid] = local_sum;\n\
+             __syncthreads();\n\
+             for (unsigned int s = 128u; s > 0u; s >>= 1u) {{\n\
+                 if (tid < s) sh_sum[tid] += sh_sum[tid + s];\n\
+                 __syncthreads();\n\
+             }}\n\
+             double sum_g = sh_sum[0];\n\
+             for (unsigned long long c = (unsigned long long)tid; c < cols; c += 256ULL) {{\n\
+                 float res = (float)((double)g[base + c] - (double)qd_exp(y[base + c]) * sum_g);\n\
+                 qd_check_out(res, fault, code);\n\
+                 dx[base + c] = res;\n\
+             }}\n\
+         }}\n",
+        spec.kernel_name
+    )
+    .unwrap();
+}
+
+fn emit_nll_loss_fwd_cuda(out: &mut String, spec: &KernelSpec) {
+    writeln!(out, "// {} (stage 1 partial): {}", spec.op_name, spec.doc).unwrap();
+    writeln!(
+        out,
+        "extern \"C\" __global__ void qd_gen_{}_partial_f32(\n\
+             const float* x0, const unsigned int* u0, double* y0,\n\
+             unsigned long long rows, unsigned long long cols,\n\
+             unsigned int has_ignore, unsigned int ignore_idx,\n\
+             unsigned int* fault, unsigned int code)\n\
+         {{\n\
+             __shared__ double sh[256];\n\
+             unsigned long long group = (unsigned long long)blockIdx.x;\n\
+             unsigned long long start = group * 4096ULL;\n\
+             unsigned int tid = threadIdx.x;\n\
+             double acc = 0.0;\n\
+             for (unsigned int j = 0u; j < 16u; ++j) {{\n\
+                 unsigned long long r = start + (unsigned long long)(j * 256u + tid);\n\
+                 if (r < rows) {{\n\
+                     unsigned int t = u0[r];\n\
+                     if (has_ignore == 0u || t != ignore_idx) {{\n\
+                         if ((unsigned long long)t >= cols) {{\n\
+                             qd_check_out(qd_gen_nan(), fault, code);\n\
+                         }} else {{\n\
+                             float lp = x0[r * cols + (unsigned long long)t];\n\
+                             qd_check_out(lp, fault, code);\n\
+                             acc -= (double)lp;\n\
+                         }}\n\
+                     }}\n\
+                 }}\n\
+             }}\n\
+             sh[tid] = acc;\n\
+             __syncthreads();\n\
+             for (unsigned int s = 128u; s > 0u; s >>= 1u) {{\n\
+                 if (tid < s) sh[tid] += sh[tid + s];\n\
+                 __syncthreads();\n\
+             }}\n\
+             if (tid == 0u) {{\n\
+                 float chk = (float)sh[0];\n\
+                 qd_check_out(chk, fault, code);\n\
+                 y0[group] = sh[0];\n\
+             }}\n\
+         }}\n",
+        spec.kernel_name
+    )
+    .unwrap();
+}
+
+fn emit_nll_loss_bwd_cuda(out: &mut String, spec: &KernelSpec) {
+    writeln!(out, "// {}: {}", spec.op_name, spec.doc).unwrap();
+    writeln!(
+        out,
+        "extern \"C\" __global__ void qd_gen_{}_f32(\n\
+             const float* x0, const unsigned int* u0, float* y0,\n\
+             unsigned long long rows, unsigned long long cols,\n\
+             unsigned int has_ignore, unsigned int ignore_idx, float scale,\n\
+             unsigned int* fault, unsigned int code)\n\
+         {{\n\
+             unsigned long long total = rows * cols;\n\
+             QD_GRID_STRIDE(i, total) {{\n\
+                 float lp = x0[i];\n\
+                 qd_check_out(lp, fault, code);\n\
+                 unsigned long long r = i / cols;\n\
+                 unsigned long long c = i - r * cols;\n\
+                 unsigned int t = u0[r];\n\
+                 float res = 0.0f;\n\
+                 if (has_ignore == 0u || t != ignore_idx) {{\n\
+                     if ((unsigned long long)t >= cols) {{ res = qd_gen_nan(); }}\n\
+                     else if (c == (unsigned long long)t) {{ res = scale; }}\n\
+                 }}\n\
+                 qd_check_out(res, fault, code);\n\
+                 y0[i] = res;\n\
+             }}\n\
+         }}\n",
+        spec.kernel_name
+    )
+    .unwrap();
+}
+
+fn emit_bce_opts_fwd_cuda(out: &mut String, spec: &KernelSpec, from_logits: bool) {
+    let body = if from_logits {
+        "float x = x0[i]; float t = x1[i];\n\
+         qd_check_out(x, fault, code); qd_check_out(t, fault, code);\n\
+         double xd = (double)x; double td = (double)t;\n\
+         double max_neg_x = (-xd > 0.0) ? -xd : 0.0;\n\
+         double log_term = max_neg_x + (double)qd_log(1.0f + qd_exp(-fabsf(x)));\n\
+         double log_weight = 1.0 + ((double)pw_v - 1.0) * td;\n\
+         double loss_d = dom_ok ? ((double)w_v * ((1.0 - td) * xd + log_weight * log_term)) : (double)qd_gen_nan();"
+    } else {
+        "float p = x0[i]; float t = x1[i];\n\
+         qd_check_out(p, fault, code); qd_check_out(t, fault, code);\n\
+         bool pt_ok = dom_ok && p >= 0.0f && p <= 1.0f && t >= 0.0f && t <= 1.0f;\n\
+         double td = (double)t;\n\
+         double term1 = (t == 0.0f || pw_v == 0.0f) ? 0.0 : ((p == 0.0f) ? (double)qd_gen_nan() : ((double)pw_v * td * (double)qd_log(p)));\n\
+         double term2 = (t == 1.0f) ? 0.0 : ((p == 1.0f) ? (double)qd_gen_nan() : ((1.0 - td) * (double)qd_log(1.0f - p)));\n\
+         double loss_d = pt_ok ? (-(double)w_v * (term1 + term2)) : (double)qd_gen_nan();"
+    };
+
+    writeln!(out, "// {} (elementwise): {}", spec.op_name, spec.doc).unwrap();
+    writeln!(
+        out,
+        "extern \"C\" __global__ void qd_gen_{}_elem_f32(\n\
+             const float* x0, const float* x1, const float* x2, const float* x3, const float* x4,\n\
+             float* y0, unsigned long long n, unsigned long long pw_len,\n\
+             unsigned int has_weight, unsigned int has_mask,\n\
+             unsigned int* fault, unsigned int code)\n\
+         {{\n\
+             QD_GRID_STRIDE(i, n) {{\n\
+                 bool dom_ok = true;\n\
+                 bool active = true;\n\
+                 if (has_mask != 0u) {{\n\
+                     float mv = x4[i];\n\
+                     qd_check_out(mv, fault, code);\n\
+                     if (mv < 0.0f) dom_ok = false;\n\
+                     if (mv == 0.0f) active = false;\n\
+                 }}\n\
+                 float pw_v = 1.0f;\n\
+                 if (pw_len != 0ULL) {{\n\
+                     pw_v = x2[i % pw_len];\n\
+                     qd_check_out(pw_v, fault, code);\n\
+                     if (pw_v < 0.0f) dom_ok = false;\n\
+                 }}\n\
+                 float w_v = 1.0f;\n\
+                 if (has_weight != 0u) {{\n\
+                     w_v = x3[i];\n\
+                     qd_check_out(w_v, fault, code);\n\
+                     if (w_v < 0.0f) dom_ok = false;\n\
+                 }}\n\
+                 {body}\n\
+                 float out_v = active ? (float)loss_d : (dom_ok ? 0.0f : qd_gen_nan());\n\
+                 qd_check_out(out_v, fault, code);\n\
+                 y0[i] = out_v;\n\
+             }}\n\
+         }}\n",
+        spec.kernel_name
+    )
+    .unwrap();
+
+    writeln!(out, "// {} (stage 1 partial): {}", spec.op_name, spec.doc).unwrap();
+    writeln!(
+        out,
+        "extern \"C\" __global__ void qd_gen_{}_partial_f32(\n\
+             const float* x0, const float* x1, const float* x2, const float* x3, const float* x4,\n\
+             double* y0, double* y1, unsigned long long n, unsigned long long pw_len,\n\
+             unsigned int has_weight, unsigned int has_mask,\n\
+             unsigned int* fault, unsigned int code)\n\
+         {{\n\
+             __shared__ double sh_s[256];\n\
+             __shared__ double sh_c[256];\n\
+             unsigned long long group = (unsigned long long)blockIdx.x;\n\
+             unsigned long long start = group * 4096ULL;\n\
+             unsigned int tid = threadIdx.x;\n\
+             double acc_s = 0.0;\n\
+             double acc_c = 0.0;\n\
+             for (unsigned int j = 0u; j < 16u; ++j) {{\n\
+                 unsigned long long i = start + (unsigned long long)(j * 256u + tid);\n\
+                 if (i < n) {{\n\
+                     bool dom_ok = true;\n\
+                     bool active = true;\n\
+                     if (has_mask != 0u) {{\n\
+                         float mv = x4[i];\n\
+                         qd_check_out(mv, fault, code);\n\
+                         if (mv < 0.0f) dom_ok = false;\n\
+                         if (mv == 0.0f) active = false;\n\
+                     }}\n\
+                     float pw_v = 1.0f;\n\
+                     if (pw_len != 0ULL) {{\n\
+                         pw_v = x2[i % pw_len];\n\
+                         qd_check_out(pw_v, fault, code);\n\
+                         if (pw_v < 0.0f) dom_ok = false;\n\
+                     }}\n\
+                     float w_v = 1.0f;\n\
+                     if (has_weight != 0u) {{\n\
+                         w_v = x3[i];\n\
+                         qd_check_out(w_v, fault, code);\n\
+                         if (w_v < 0.0f) dom_ok = false;\n\
+                     }}\n\
+                     {body}\n\
+                     if (active) {{\n\
+                         float chk = (float)loss_d;\n\
+                         qd_check_out(chk, fault, code);\n\
+                         acc_s += loss_d;\n\
+                         acc_c += 1.0;\n\
+                     }} else if (!dom_ok) {{\n\
+                         qd_check_out(qd_gen_nan(), fault, code);\n\
+                     }}\n\
+                 }}\n\
+             }}\n\
+             sh_s[tid] = acc_s;\n\
+             sh_c[tid] = acc_c;\n\
+             __syncthreads();\n\
+             for (unsigned int s = 128u; s > 0u; s >>= 1u) {{\n\
+                 if (tid < s) {{\n\
+                     sh_s[tid] += sh_s[tid + s];\n\
+                     sh_c[tid] += sh_c[tid + s];\n\
+                 }}\n\
+                 __syncthreads();\n\
+             }}\n\
+             if (tid == 0u) {{\n\
+                 float chk = (float)sh_s[0];\n\
+                 qd_check_out(chk, fault, code);\n\
+                 y0[group] = sh_s[0];\n\
+                 y1[group] = sh_c[0];\n\
+             }}\n\
+         }}\n",
+        spec.kernel_name
+    )
+    .unwrap();
+}
+
+fn emit_bce_opts_bwd_cuda(out: &mut String, spec: &KernelSpec, from_logits: bool) {
+    let deriv = if from_logits {
+        "float x = x0[i]; float t = x1[i];\n\
+         qd_check_out(x, fault, code); qd_check_out(t, fault, code);\n\
+         double td = (double)t;\n\
+         double sig = (x >= 0.0f) ? (1.0 / (1.0 + (double)qd_exp(-x))) : ((double)qd_exp(x) / (1.0 + (double)qd_exp(x)));\n\
+         double d_i = dom_ok ? (sig * (1.0 + ((double)pw_v - 1.0) * td) - (double)pw_v * td) : (double)qd_gen_nan();"
+    } else {
+        "float p = x0[i]; float t = x1[i];\n\
+         qd_check_out(p, fault, code); qd_check_out(t, fault, code);\n\
+         bool pt_ok = dom_ok && p > 0.0f && p < 1.0f && t >= 0.0f && t <= 1.0f;\n\
+         double pd = (double)p; double td = (double)t;\n\
+         double num = (1.0 - td) * pd - (double)pw_v * td * (1.0 - pd);\n\
+         double den = pd * (1.0 - pd);\n\
+         double d_i = pt_ok ? (num / den) : (double)qd_gen_nan();"
+    };
+
+    writeln!(out, "// {}: {}", spec.op_name, spec.doc).unwrap();
+    writeln!(
+        out,
+        "extern \"C\" __global__ void qd_gen_{}_f32(\n\
+             const float* x0, const float* x1, const float* x2, const float* x3, const float* x4, const float* x5,\n\
+             float* y0, unsigned long long n, unsigned long long pw_len,\n\
+             unsigned int has_weight, unsigned int has_mask, unsigned int grad_mode, float scale,\n\
+             unsigned int* fault, unsigned int code)\n\
+         {{\n\
+             QD_GRID_STRIDE(i, n) {{\n\
+                 bool dom_ok = true;\n\
+                 bool active = true;\n\
+                 if (has_mask != 0u) {{\n\
+                     float mv = x4[i];\n\
+                     qd_check_out(mv, fault, code);\n\
+                     if (mv < 0.0f) dom_ok = false;\n\
+                     if (mv == 0.0f) active = false;\n\
+                 }}\n\
+                 float pw_v = 1.0f;\n\
+                 if (pw_len != 0ULL) {{\n\
+                     pw_v = x2[i % pw_len];\n\
+                     qd_check_out(pw_v, fault, code);\n\
+                     if (pw_v < 0.0f) dom_ok = false;\n\
+                 }}\n\
+                 float w_v = 1.0f;\n\
+                 if (has_weight != 0u) {{\n\
+                     w_v = x3[i];\n\
+                     qd_check_out(w_v, fault, code);\n\
+                     if (w_v < 0.0f) dom_ok = false;\n\
+                 }}\n\
+                 double g_v = 1.0;\n\
+                 if (grad_mode == 1u) {{\n\
+                     float gv = x5[0];\n\
+                     qd_check_out(gv, fault, code);\n\
+                     g_v = (double)gv;\n\
+                 }} else if (grad_mode == 2u) {{\n\
+                     float gv = x5[i];\n\
+                     qd_check_out(gv, fault, code);\n\
+                     g_v = (double)gv;\n\
+                 }}\n\
+                 {deriv}\n\
+                 float out_v = active ? (float)(d_i * (double)w_v * g_v * (double)scale) : (dom_ok ? 0.0f : qd_gen_nan());\n\
+                 qd_check_out(out_v, fault, code);\n\
+                 y0[i] = out_v;\n\
+             }}\n\
+         }}\n",
+        spec.kernel_name
+    )
+    .unwrap();
 }
 
 fn emit_elementwise_cuda(out: &mut String, spec: &KernelSpec, stmts: &[Stmt]) {

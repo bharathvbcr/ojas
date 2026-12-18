@@ -4,19 +4,25 @@
 //! `ojas-kernels/src/wgsl/generated_math.wgsl` (`WgslModule::GeneratedMath`).
 
 use ojas_core::{
+    bce_loss_backward_dims, bce_loss_forward_dims, bce_loss_with_opts_backward_dims,
+    bce_loss_with_opts_forward_dims, bce_with_logits_backward_dims, bce_with_logits_forward_dims,
+    bce_with_logits_with_opts_backward_dims, bce_with_logits_with_opts_forward_dims,
     div_backward_dims, div_forward_dims, dropout_backward_dims, dropout_forward_dims,
     exp_backward_dims, exp_forward_dims, huber_loss_backward_dims, huber_loss_forward_dims,
-    l1_loss_backward_dims, l1_loss_forward_dims, log_backward_dims, log_forward_dims,
-    mix_seed_stream, mse_loss_backward_dims, mse_loss_forward_dims, pow_backward_dims,
-    pow_forward_dims, sqrt_backward_dims, sqrt_forward_dims, sub_backward_dims, sub_forward_dims,
-    OjasError, Tensor,
+    kl_div_backward_dims, kl_div_forward_dims, l1_loss_backward_dims, l1_loss_forward_dims,
+    log_backward_dims, log_forward_dims, log_softmax_backward_dims, log_softmax_forward_dims,
+    mix_seed_stream, mse_loss_backward_dims, mse_loss_forward_dims, nll_loss_backward_dims,
+    nll_loss_forward_dims, pow_backward_dims, pow_forward_dims, sqrt_backward_dims,
+    sqrt_forward_dims, sub_backward_dims, sub_forward_dims, BceOpts, LossReduction, OjasError,
+    Tensor,
 };
 use ojas_kernels::WgslModule;
 
 use super::{
-    bind, k, shape, u, Kernel, Op, WgpuBackend, DIV_B, DIV_F, DROPOUT_B, DROPOUT_F, EXP_B, EXP_F,
-    HUBER_B, HUBER_F, L1_B, L1_F, LOG_B, LOG_F, MSE_B, MSE_F, POW_B, POW_F, SQRT_B, SQRT_F, SUB_B,
-    SUB_F,
+    bind, k, shape, u, Kernel, Op, WgpuBackend, BCE_B, BCE_F, BCE_OPTS_B, BCE_OPTS_F, BWL_B, BWL_F,
+    BWL_OPTS_B, BWL_OPTS_F, DIV_B, DIV_F, DROPOUT_B, DROPOUT_F, EXP_B, EXP_F, HUBER_B, HUBER_F,
+    KL_B, KL_F, L1_B, L1_F, LOG_B, LOG_F, LOG_SOFTMAX_B, LOG_SOFTMAX_F, MSE_B, MSE_F, NLL_B, NLL_F,
+    POW_B, POW_F, SQRT_B, SQRT_F, SUB_B, SUB_F,
 };
 use crate::context::{Slot::R, Slot::W};
 
@@ -110,6 +116,101 @@ const GEN_REDUCE_MEAN_FINISH: Kernel = k(
     WgslModule::GeneratedMath,
     "gen_reduce_mean_finish",
     &[R(2), W(5)],
+);
+const GEN_REDUCE_MASKED_FINISH: Kernel = k(
+    WgslModule::GeneratedMath,
+    "gen_reduce_masked_finish",
+    &[R(2), R(3), W(5)],
+);
+const GEN_MASK_COUNT_PARTIAL: Kernel = k(
+    WgslModule::GeneratedMath,
+    "gen_mask_count_partial",
+    &[R(2), W(5)],
+);
+const GEN_MASK_SCALE_FINISH: Kernel = k(
+    WgslModule::GeneratedMath,
+    "gen_mask_scale_finish",
+    &[R(2), R(3), W(5)],
+);
+const GEN_BCE_PARTIAL: Kernel = k(
+    WgslModule::GeneratedMath,
+    "gen_bce_loss_fwd_partial",
+    &[R(2), R(3), W(5)],
+);
+const GEN_BCE_BWD: Kernel = k(
+    WgslModule::GeneratedMath,
+    "gen_bce_loss_bwd",
+    &[R(2), R(3), W(5)],
+);
+const GEN_BCE_OPTS_FWD_PARTIAL: Kernel = k(
+    WgslModule::GeneratedMath,
+    "gen_bce_loss_opts_fwd_partial",
+    &[R(2), R(3), R(4), R(8), R(9), W(5), W(6)],
+);
+const GEN_BCE_OPTS_FWD_ELEM: Kernel = k(
+    WgslModule::GeneratedMath,
+    "gen_bce_loss_opts_fwd_elem",
+    &[R(2), R(3), R(4), R(8), R(9), W(5)],
+);
+const GEN_BCE_OPTS_BWD: Kernel = k(
+    WgslModule::GeneratedMath,
+    "gen_bce_loss_opts_bwd",
+    &[R(2), R(3), R(4), R(8), R(9), R(10), W(5)],
+);
+const GEN_BWL_PARTIAL: Kernel = k(
+    WgslModule::GeneratedMath,
+    "gen_bce_with_logits_fwd_partial",
+    &[R(2), R(3), W(5)],
+);
+const GEN_BWL_BWD: Kernel = k(
+    WgslModule::GeneratedMath,
+    "gen_bce_with_logits_bwd",
+    &[R(2), R(3), W(5)],
+);
+const GEN_BWL_OPTS_FWD_PARTIAL: Kernel = k(
+    WgslModule::GeneratedMath,
+    "gen_bce_with_logits_opts_fwd_partial",
+    &[R(2), R(3), R(4), R(8), R(9), W(5), W(6)],
+);
+const GEN_BWL_OPTS_FWD_ELEM: Kernel = k(
+    WgslModule::GeneratedMath,
+    "gen_bce_with_logits_opts_fwd_elem",
+    &[R(2), R(3), R(4), R(8), R(9), W(5)],
+);
+const GEN_BWL_OPTS_BWD: Kernel = k(
+    WgslModule::GeneratedMath,
+    "gen_bce_with_logits_opts_bwd",
+    &[R(2), R(3), R(4), R(8), R(9), R(10), W(5)],
+);
+const GEN_KL_PARTIAL: Kernel = k(
+    WgslModule::GeneratedMath,
+    "gen_kl_div_fwd_partial",
+    &[R(2), R(3), W(5)],
+);
+const GEN_KL_BWD: Kernel = k(
+    WgslModule::GeneratedMath,
+    "gen_kl_div_bwd",
+    &[R(2), R(3), W(5)],
+);
+const GEN_LOG_SOFTMAX_FWD: Kernel = k(
+    WgslModule::GeneratedMath,
+    "gen_log_softmax_fwd",
+    &[R(2), W(5)],
+);
+const GEN_LOG_SOFTMAX_BWD: Kernel = k(
+    WgslModule::GeneratedMath,
+    "gen_log_softmax_bwd",
+    &[R(2), R(3), W(5)],
+);
+const GEN_NLL_PARTIAL: Kernel = k(
+    WgslModule::GeneratedMath,
+    "gen_nll_loss_fwd_partial",
+    &[R(2), R(7), W(5)],
+);
+const GEN_NLL_BWD: Kernel = k(
+    WgslModule::GeneratedMath,
+    "gen_nll_loss_bwd",
+    &[R(2), R(7), W(5)],
 );
 
 impl WgpuBackend {
@@ -412,5 +513,441 @@ impl WgpuBackend {
             &[delta.to_bits(), inv_n.to_bits()],
         )?;
         out.pop().ok_or_else(|| shape(op, "no output"))
+    }
+
+    pub(super) fn log_softmax_forward_impl(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        let op = LOG_SOFTMAX_F;
+        let d = log_softmax_forward_dims(input)?;
+        let xv = self.placed(op, input)?;
+        let grid = self.groups(d.rows)?;
+        let (out_t, out_b) = self.out(op, xv.shape())?;
+        let mut job = self.job(op);
+        let xb = bind(op, &mut job, &xv)?;
+        job.dispatch(
+            &GEN_LOG_SOFTMAX_FWD,
+            &[u(op, d.rows)?, u(op, d.dim)?],
+            &[&xb, &out_b],
+            grid,
+        )?;
+        job.commit()?;
+        Ok(out_t)
+    }
+
+    pub(super) fn log_softmax_backward_impl(
+        &self,
+        output: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        let op = LOG_SOFTMAX_B;
+        let d = log_softmax_backward_dims(output, grad_output)?;
+        let yv = self.placed(op, output)?;
+        let gv = self.placed(op, grad_output)?;
+        let grid = self.groups(d.rows)?;
+        let (out_t, out_b) = self.out(op, yv.shape())?;
+        let mut job = self.job(op);
+        let yb = bind(op, &mut job, &yv)?;
+        let gb = bind(op, &mut job, &gv)?;
+        job.dispatch(
+            &GEN_LOG_SOFTMAX_BWD,
+            &[u(op, d.rows)?, u(op, d.dim)?],
+            &[&yb, &gb, &out_b],
+            grid,
+        )?;
+        job.commit()?;
+        Ok(out_t)
+    }
+
+    pub(super) fn bce_loss_forward_impl(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        let op = BCE_F;
+        bce_loss_forward_dims(pred, target)?;
+        self.regression_loss_reduce(op, &GEN_BCE_PARTIAL, pred, target, &[])
+    }
+
+    pub(super) fn bce_loss_backward_impl(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        let op = BCE_B;
+        bce_loss_backward_dims(pred, target)?;
+        let pv = self.placed(op, pred)?;
+        let tv = self.placed(op, target)?;
+        let inv_n = (1.0f64 / pv.elems as f64) as f32;
+        let mut out = self.pointwise(op, &GEN_BCE_BWD, &[&pv, &tv], 1, &[inv_n.to_bits()])?;
+        out.pop().ok_or_else(|| shape(op, "no output"))
+    }
+
+    pub(super) fn bce_with_logits_forward_impl(
+        &self,
+        logits: &Tensor,
+        target: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        let op = BWL_F;
+        bce_with_logits_forward_dims(logits, target)?;
+        self.regression_loss_reduce(op, &GEN_BWL_PARTIAL, logits, target, &[])
+    }
+
+    pub(super) fn bce_with_logits_backward_impl(
+        &self,
+        logits: &Tensor,
+        target: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        let op = BWL_B;
+        bce_with_logits_backward_dims(logits, target)?;
+        let lv = self.placed(op, logits)?;
+        let tv = self.placed(op, target)?;
+        let inv_n = (1.0f64 / lv.elems as f64) as f32;
+        let mut out = self.pointwise(op, &GEN_BWL_BWD, &[&lv, &tv], 1, &[inv_n.to_bits()])?;
+        out.pop().ok_or_else(|| shape(op, "no output"))
+    }
+
+    fn bce_opts_forward_common(
+        &self,
+        op: Op,
+        partial_kernel: &Kernel,
+        elem_kernel: &Kernel,
+        input: &Tensor,
+        target: &Tensor,
+        opts: BceOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        let xv = self.placed(op, input)?;
+        let tv = self.placed(op, target)?;
+        let pwv = opts.pos_weight.map(|t| self.placed(op, t)).transpose()?;
+        let wv = opts.weight.map(|t| self.placed(op, t)).transpose()?;
+        let mv = opts.mask.map(|t| self.placed(op, t)).transpose()?;
+        let n = xv.elems;
+        let pw_len = pwv.as_ref().map_or(0usize, |v| v.elems);
+        let has_weight = u32::from(wv.is_some());
+        let has_mask = u32::from(mv.is_some());
+        let words = [u(op, n)?, u(op, pw_len)?, has_weight, has_mask];
+        match opts.reduction {
+            LossReduction::None => {
+                let grid = self.groups(n.div_ceil(256))?;
+                let (out_t, out_b) = self.out(op, xv.shape())?;
+                let mut job = self.job(op);
+                let xb = bind(op, &mut job, &xv)?;
+                let tb = bind(op, &mut job, &tv)?;
+                let pwb = pwv.as_ref().map(|v| bind(op, &mut job, v)).transpose()?;
+                let wb = wv.as_ref().map(|v| bind(op, &mut job, v)).transpose()?;
+                let mb = mv.as_ref().map(|v| bind(op, &mut job, v)).transpose()?;
+                job.dispatch(
+                    elem_kernel,
+                    &words,
+                    &[
+                        &xb,
+                        &tb,
+                        pwb.as_ref().unwrap_or(&xb),
+                        wb.as_ref().unwrap_or(&xb),
+                        mb.as_ref().unwrap_or(&xb),
+                        &out_b,
+                    ],
+                    grid,
+                )?;
+                job.commit()?;
+                Ok(out_t)
+            }
+            LossReduction::Mean | LossReduction::Sum => {
+                let mode = u32::from(matches!(opts.reduction, LossReduction::Sum));
+                let chunks = n.div_ceil(GEN_CHUNK);
+                let grid = self.groups(chunks)?;
+                let (out_t, out_b) = self.out(op, &[1])?;
+                let mut job = self.job(op);
+                let xb = bind(op, &mut job, &xv)?;
+                let tb = bind(op, &mut job, &tv)?;
+                let pwb = pwv.as_ref().map(|v| bind(op, &mut job, v)).transpose()?;
+                let wb = wv.as_ref().map(|v| bind(op, &mut job, v)).transpose()?;
+                let mb = mv.as_ref().map(|v| bind(op, &mut job, v)).transpose()?;
+                let part_s = job.scratch((chunks as u64) * 4)?;
+                let part_c = job.scratch((chunks as u64) * 4)?;
+                job.dispatch(
+                    partial_kernel,
+                    &words,
+                    &[
+                        &xb,
+                        &tb,
+                        pwb.as_ref().unwrap_or(&xb),
+                        wb.as_ref().unwrap_or(&xb),
+                        mb.as_ref().unwrap_or(&xb),
+                        &part_s,
+                        &part_c,
+                    ],
+                    grid,
+                )?;
+                job.dispatch(
+                    &GEN_REDUCE_MASKED_FINISH,
+                    &[u(op, chunks)?, mode],
+                    &[&part_s, &part_c, &out_b],
+                    (1, 1, 1),
+                )?;
+                job.commit()?;
+                Ok(out_t)
+            }
+        }
+    }
+
+    fn bce_opts_backward_common(
+        &self,
+        op: Op,
+        bwd_kernel: &Kernel,
+        input: &Tensor,
+        target: &Tensor,
+        grad_output: Option<&Tensor>,
+        opts: BceOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        let xv = self.placed(op, input)?;
+        let tv = self.placed(op, target)?;
+        let pwv = opts.pos_weight.map(|t| self.placed(op, t)).transpose()?;
+        let wv = opts.weight.map(|t| self.placed(op, t)).transpose()?;
+        let mv = opts.mask.map(|t| self.placed(op, t)).transpose()?;
+        let gv = grad_output.map(|t| self.placed(op, t)).transpose()?;
+        let n = xv.elems;
+        let pw_len = pwv.as_ref().map_or(0usize, |v| v.elems);
+        let has_weight = u32::from(wv.is_some());
+        let has_mask = u32::from(mv.is_some());
+        let grid = self.groups(n.div_ceil(256))?;
+        let (out_t, out_b) = self.out(op, xv.shape())?;
+        let mut job = self.job(op);
+        let xb = bind(op, &mut job, &xv)?;
+        let tb = bind(op, &mut job, &tv)?;
+        let pwb = pwv.as_ref().map(|v| bind(op, &mut job, v)).transpose()?;
+        let wb = wv.as_ref().map(|v| bind(op, &mut job, v)).transpose()?;
+        let mb = mv.as_ref().map(|v| bind(op, &mut job, v)).transpose()?;
+        let gb = gv.as_ref().map(|v| bind(op, &mut job, v)).transpose()?;
+
+        if matches!(opts.reduction, LossReduction::Mean) && mb.is_some() {
+            let chunks = n.div_ceil(GEN_CHUNK);
+            let cgrid = self.groups(chunks)?;
+            let part_c = job.scratch((chunks as u64) * 4)?;
+            let scale_buf = job.scratch(4)?;
+            job.dispatch(
+                &GEN_MASK_COUNT_PARTIAL,
+                &[u(op, n)?],
+                &[mb.as_ref().unwrap_or(&xb), &part_c],
+                cgrid,
+            )?;
+            job.dispatch(
+                &GEN_MASK_SCALE_FINISH,
+                &[u(op, chunks)?, u32::from(gb.is_some())],
+                &[&part_c, gb.as_ref().unwrap_or(&xb), &scale_buf],
+                (1, 1, 1),
+            )?;
+            job.dispatch(
+                bwd_kernel,
+                &[
+                    u(op, n)?,
+                    u(op, pw_len)?,
+                    has_weight,
+                    has_mask,
+                    1u32,
+                    1.0f32.to_bits(),
+                ],
+                &[
+                    &xb,
+                    &tb,
+                    pwb.as_ref().unwrap_or(&xb),
+                    wb.as_ref().unwrap_or(&xb),
+                    mb.as_ref().unwrap_or(&xb),
+                    &scale_buf,
+                    &out_b,
+                ],
+                grid,
+            )?;
+        } else {
+            let scale = match opts.reduction {
+                LossReduction::Mean => (1.0f64 / n as f64) as f32,
+                LossReduction::Sum | LossReduction::None => 1.0f32,
+            };
+            let grad_mode = match (opts.reduction, gb.is_some()) {
+                (_, false) => 0u32,
+                (LossReduction::None, true) => 2u32,
+                (LossReduction::Mean | LossReduction::Sum, true) => 1u32,
+            };
+            job.dispatch(
+                bwd_kernel,
+                &[
+                    u(op, n)?,
+                    u(op, pw_len)?,
+                    has_weight,
+                    has_mask,
+                    grad_mode,
+                    scale.to_bits(),
+                ],
+                &[
+                    &xb,
+                    &tb,
+                    pwb.as_ref().unwrap_or(&xb),
+                    wb.as_ref().unwrap_or(&xb),
+                    mb.as_ref().unwrap_or(&xb),
+                    gb.as_ref().unwrap_or(&xb),
+                    &out_b,
+                ],
+                grid,
+            )?;
+        }
+        job.commit()?;
+        Ok(out_t)
+    }
+
+    pub(super) fn bce_loss_with_opts_forward_impl(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        opts: BceOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        let op = BCE_OPTS_F;
+        bce_loss_with_opts_forward_dims(pred, target, opts)?;
+        self.bce_opts_forward_common(
+            op,
+            &GEN_BCE_OPTS_FWD_PARTIAL,
+            &GEN_BCE_OPTS_FWD_ELEM,
+            pred,
+            target,
+            opts,
+        )
+    }
+
+    pub(super) fn bce_loss_with_opts_backward_impl(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        grad_output: Option<&Tensor>,
+        opts: BceOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        let op = BCE_OPTS_B;
+        bce_loss_with_opts_backward_dims(pred, target, grad_output, opts)?;
+        self.bce_opts_backward_common(op, &GEN_BCE_OPTS_BWD, pred, target, grad_output, opts)
+    }
+
+    pub(super) fn bce_with_logits_with_opts_forward_impl(
+        &self,
+        logits: &Tensor,
+        target: &Tensor,
+        opts: BceOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        let op = BWL_OPTS_F;
+        bce_with_logits_with_opts_forward_dims(logits, target, opts)?;
+        self.bce_opts_forward_common(
+            op,
+            &GEN_BWL_OPTS_FWD_PARTIAL,
+            &GEN_BWL_OPTS_FWD_ELEM,
+            logits,
+            target,
+            opts,
+        )
+    }
+
+    pub(super) fn bce_with_logits_with_opts_backward_impl(
+        &self,
+        logits: &Tensor,
+        target: &Tensor,
+        grad_output: Option<&Tensor>,
+        opts: BceOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        let op = BWL_OPTS_B;
+        bce_with_logits_with_opts_backward_dims(logits, target, grad_output, opts)?;
+        self.bce_opts_backward_common(op, &GEN_BWL_OPTS_BWD, logits, target, grad_output, opts)
+    }
+
+    pub(super) fn kl_div_forward_impl(
+        &self,
+        log_probs: &Tensor,
+        targets: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        let op = KL_F;
+        kl_div_forward_dims(log_probs, targets)?;
+        self.regression_loss_reduce(op, &GEN_KL_PARTIAL, log_probs, targets, &[])
+    }
+
+    pub(super) fn kl_div_backward_impl(
+        &self,
+        log_probs: &Tensor,
+        targets: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        let op = KL_B;
+        kl_div_backward_dims(log_probs, targets)?;
+        let lpv = self.placed(op, log_probs)?;
+        let tv = self.placed(op, targets)?;
+        let inv_n = (1.0f64 / lpv.elems as f64) as f32;
+        let mut out = self.pointwise(op, &GEN_KL_BWD, &[&lpv, &tv], 1, &[inv_n.to_bits()])?;
+        out.pop().ok_or_else(|| shape(op, "no output"))
+    }
+
+    pub(super) fn nll_loss_forward_impl(
+        &self,
+        log_probs: &Tensor,
+        targets: &Tensor,
+        ignore_index: Option<u32>,
+    ) -> Result<Tensor, OjasError> {
+        let op = NLL_F;
+        let d = nll_loss_forward_dims(log_probs, targets)?;
+        let (rows, vocab) = (d.rows, d.vocab);
+        let lpv = self.placed(op, log_probs)?;
+        let tv = self.placed(op, targets)?;
+        let (ignore, valid) = self.ce_targets(op, &tv, vocab, ignore_index)?;
+        let chunks = rows.div_ceil(GEN_CHUNK);
+        let grid = self.groups(chunks)?;
+        let (out_t, out_b) = self.out(op, &[1])?;
+        let mut job = self.job(op);
+        let lpb = bind(op, &mut job, &lpv)?;
+        let tb = bind(op, &mut job, &tv)?;
+        let part = job.scratch((chunks as u64) * 4)?;
+        job.dispatch(
+            &GEN_NLL_PARTIAL,
+            &[
+                u(op, rows)?,
+                u(op, vocab)?,
+                u32::from(ignore_index.is_some()),
+                ignore,
+            ],
+            &[&lpb, &tb, &part],
+            grid,
+        )?;
+        job.dispatch(
+            &GEN_REDUCE_MEAN_FINISH,
+            &[u(op, chunks)?, (valid as f32).to_bits()],
+            &[&part, &out_b],
+            (1, 1, 1),
+        )?;
+        job.commit()?;
+        Ok(out_t)
+    }
+
+    pub(super) fn nll_loss_backward_impl(
+        &self,
+        log_probs: &Tensor,
+        targets: &Tensor,
+        ignore_index: Option<u32>,
+    ) -> Result<Tensor, OjasError> {
+        let op = NLL_B;
+        let d = nll_loss_backward_dims(log_probs, targets)?;
+        let (rows, vocab) = (d.rows, d.vocab);
+        let lpv = self.placed(op, log_probs)?;
+        let tv = self.placed(op, targets)?;
+        let (ignore, valid) = self.ce_targets(op, &tv, vocab, ignore_index)?;
+        let total = rows * vocab;
+        let grid = self.groups(total.div_ceil(256))?;
+        let (out_t, out_b) = self.out(op, lpv.shape())?;
+        let mut job = self.job(op);
+        let lpb = bind(op, &mut job, &lpv)?;
+        let tb = bind(op, &mut job, &tv)?;
+        let scale = (-1.0f64 / valid as f64) as f32;
+        job.dispatch(
+            &GEN_NLL_BWD,
+            &[
+                u(op, total)?,
+                u(op, vocab)?,
+                u32::from(ignore_index.is_some()),
+                ignore,
+                scale.to_bits(),
+            ],
+            &[&lpb, &tb, &out_b],
+            grid,
+        )?;
+        job.commit()?;
+        Ok(out_t)
     }
 }
