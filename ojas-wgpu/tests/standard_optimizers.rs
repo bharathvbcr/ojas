@@ -2,7 +2,7 @@
 //! against `CpuBackend` (`Numerics::Fast`).
 
 use ojas_core::{
-    AdamConfig, BackendCore, BackendModule, Budget, Numerics, OjasError, RmspropConfig, SgdConfig,
+    AdamConfig, BackendCore, BackendOptim, Budget, Numerics, OjasError, RmspropConfig, SgdConfig,
     Tensor,
 };
 use ojas_cpu::CpuBackend;

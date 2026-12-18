@@ -38,9 +38,9 @@
 use crate::backend::{
     AdagradBatchEntry, AdagradConfig, AdamBatchEntry, AdamConfig, AdamWConfig, AffineGrad,
     AttentionGrad, AttentionOpts, Backend, BackendCore, BackendFloat, BackendId, BackendInt,
-    BackendModule, CeChunk, CeGrads, GatedRmsGrad, GdnDecayGrad, GdnForward, GdnGrad, GdnInputs,
-    LinearCe, MuonNs5Config, PerHeadGateGrad, RMSpropBatchEntry, RmspropConfig, SgdConfig,
-    ValueResidualGrad,
+    BackendModule, BackendOptim, CeChunk, CeGrads, GatedRmsGrad, GdnDecayGrad, GdnForward, GdnGrad,
+    GdnInputs, LinearCe, MuonNs5Config, PerHeadGateGrad, RMSpropBatchEntry, RmspropConfig,
+    SgdConfig, ValueResidualGrad,
 };
 use crate::batch_norm::{BatchNormOut, RunningStats};
 use crate::budget::Budget;
@@ -157,6 +157,7 @@ impl Fp8TensorScale {
                 requested: (history_len * std::mem::size_of::<f32>()) as u64,
                 cap: 0,
                 live: 0,
+                detail: None,
             });
         }
         amax_history.resize(history_len, 0.0);
@@ -1492,6 +1493,7 @@ impl<B: Backend> Autocast<B> {
                     requested: 1,
                     cap: MAX_FP8_TRACKED_TENSORS as u64,
                     live: table.entries.len() as u64,
+                    detail: None,
                 });
             }
             let entry = Fp8TensorScale::new(history_len)?;
@@ -2307,7 +2309,7 @@ impl<B: Backend> BackendFloat for Autocast<B> {
         Ok(out)
     }
 
-    /// A constant is exact in its dtype ([`crate::fill_dims`] refuses a value
+    /// A constant is exact in its dtype ([`crate::shapes::fill_dims`] refuses a value
     /// that is not), so nothing is rounded and the output keeps the backend's
     /// tag.
     fn fill(&self, shape: &[usize], dtype: DType, value: f32) -> Result<Tensor, OjasError> {
@@ -2595,44 +2597,6 @@ impl<B: Backend> BackendFloat for Autocast<B> {
         Ok((self.promote(on, tagged, gx)?, self.promote(on, tagged, gy)?))
     }
 
-    fn clip_grad_norm(&self, grads: &mut [Tensor], max_norm: f32) -> Result<f32, OjasError> {
-        self.pass()?;
-        let norm = self.inner.clip_grad_norm(grads, max_norm)?;
-        for grad in grads.iter() {
-            self.wrote(grad);
-        }
-        Ok(norm)
-    }
-
-    /// Outside a region, or for an operand not sharing a half-precision tag,
-    /// the inner sum, recorded f32 (a trainer's micro-batch accumulators,
-    /// which it adds with the region closed). Inside a region two gradients
-    /// sharing the same half-precision tag add as
-    /// [`crate::BackendFloat::residual_add_forward`] does here, the sum
-    /// rounded: that is a tape's gradient fan-in, which composed that op until
-    /// 2026-10-07 and keeps its bits.
-    fn accumulate_grad(&self, acc: &mut Tensor, grad: &Tensor) -> Result<(), OjasError> {
-        let on = self.region()?;
-        let common = Self::common_half_tag(&[acc, grad]);
-        let grad = self.ensure_f32(grad)?;
-        if on && common.is_some() {
-            let acc_f32 = self.ensure_f32(acc)?;
-            crate::accumulate_grad_dims(&acc_f32, &grad)?;
-            *acc = self.residual_add_forward(&acc_f32, &grad)?;
-            return Ok(());
-        }
-        if let Some(p) = Self::half_tag(acc) {
-            if acc.dtype() == p.dtype() {
-                let widened = self.inner.to_f32(acc)?;
-                widened.set_compute_tag(p.compute_tag());
-                *acc = widened;
-            }
-        }
-        self.inner.accumulate_grad(acc, &grad)?;
-        self.wrote(acc);
-        Ok(())
-    }
-
     /// Outside a region the inner op, as every pass-through op. Inside one, this wrapper's own
     /// [`BackendModule::linear_forward`] (rounded operands, rounded and tagged product) and then
     /// its [`BackendFloat::residual_add_forward`], so the sum is the one those two calls make
@@ -2656,36 +2620,9 @@ impl<B: Backend> BackendFloat for Autocast<B> {
             return Ok(());
         }
         let acc_f32 = self.ensure_f32(acc)?;
-        crate::linear_accumulate_dims(&acc_f32, input, weight)?;
+        crate::shapes::linear_accumulate_dims(&acc_f32, input, weight)?;
         let product = self.linear_forward(input, weight)?;
         *acc = self.residual_add_forward(&acc_f32, &product)?;
-        Ok(())
-    }
-
-    fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
-        self.pass()?;
-        self.inner.scale_grad(grad, scale)?;
-        self.wrote(grad);
-        Ok(())
-    }
-
-    fn adamw_step_scaled(
-        &self,
-        param: &mut Tensor,
-        grad: &Tensor,
-        moment1: &mut Tensor,
-        moment2: &mut Tensor,
-        step: u64,
-        config: AdamWConfig,
-        grad_scale: f32,
-    ) -> Result<(), OjasError> {
-        self.pass()?;
-        let grad = self.ensure_f32(grad)?;
-        self.inner
-            .adamw_step_scaled(param, &grad, moment1, moment2, step, config, grad_scale)?;
-        self.wrote(param);
-        self.wrote(moment1);
-        self.wrote(moment2);
         Ok(())
     }
 
@@ -4305,204 +4242,6 @@ impl<B: Backend> BackendModule for Autocast<B> {
             .cross_entropy_mean_backward(&logits, targets, ignore_index)
     }
 
-    fn adamw_step(
-        &self,
-        param: &mut Tensor,
-        grad: &Tensor,
-        moment1: &mut Tensor,
-        moment2: &mut Tensor,
-        step: u64,
-        config: AdamWConfig,
-    ) -> Result<(), OjasError> {
-        self.pass()?;
-        let grad = self.ensure_f32(grad)?;
-        self.inner
-            .adamw_step(param, &grad, moment1, moment2, step, config)?;
-        self.wrote(param);
-        self.wrote(moment1);
-        self.wrote(moment2);
-        Ok(())
-    }
-
-    fn adamw_step_batch(
-        &self,
-        entries: &mut [crate::AdamWBatchEntry<'_>],
-        step: u64,
-        grad_scale: f32,
-    ) -> Result<(), OjasError> {
-        self.pass()?;
-        self.inner.adamw_step_batch(entries, step, grad_scale)?;
-        for e in entries.iter() {
-            self.wrote(e.param);
-            self.wrote(e.moment1);
-            self.wrote(e.moment2);
-        }
-        Ok(())
-    }
-
-    fn adam_step_batch(
-        &self,
-        entries: &mut [AdamBatchEntry<'_>],
-        step: u64,
-        grad_scale: f32,
-    ) -> Result<(), OjasError> {
-        self.pass()?;
-        self.inner.adam_step_batch(entries, step, grad_scale)?;
-        for e in entries.iter() {
-            self.wrote(e.param);
-            self.wrote(e.moment1);
-            self.wrote(e.moment2);
-        }
-        Ok(())
-    }
-
-    fn rmsprop_step_batch(
-        &self,
-        entries: &mut [RMSpropBatchEntry<'_>],
-        grad_scale: f32,
-    ) -> Result<(), OjasError> {
-        self.pass()?;
-        self.inner.rmsprop_step_batch(entries, grad_scale)?;
-        for e in entries.iter() {
-            self.wrote(e.param);
-            self.wrote(e.square_avg);
-        }
-        Ok(())
-    }
-
-    fn adagrad_step(
-        &self,
-        param: &mut Tensor,
-        grad: &Tensor,
-        state_sum: &mut Tensor,
-        step: u64,
-        config: AdagradConfig,
-    ) -> Result<(), OjasError> {
-        self.pass()?;
-        let grad = self.ensure_f32(grad)?;
-        self.inner
-            .adagrad_step(param, &grad, state_sum, step, config)?;
-        self.wrote(param);
-        self.wrote(state_sum);
-        Ok(())
-    }
-
-    fn adagrad_step_batch(
-        &self,
-        entries: &mut [AdagradBatchEntry<'_>],
-        step: u64,
-        grad_scale: f32,
-    ) -> Result<(), OjasError> {
-        self.pass()?;
-        self.inner.adagrad_step_batch(entries, step, grad_scale)?;
-        for e in entries.iter() {
-            self.wrote(e.param);
-            self.wrote(e.state_sum);
-        }
-        Ok(())
-    }
-
-    fn grad_scaler_unscale_check(
-        &self,
-        grads: &mut [Tensor],
-        inv_scale: f32,
-    ) -> Result<bool, OjasError> {
-        self.pass()?;
-        let ok = self.inner.grad_scaler_unscale_check(grads, inv_scale)?;
-        for g in grads.iter() {
-            self.wrote(g);
-        }
-        Ok(ok)
-    }
-
-    fn check_grads_finite(&self, grads: &[&Tensor], max_abs: Option<f32>) -> Result<(), OjasError> {
-        self.pass()?;
-        self.inner.check_grads_finite(grads, max_abs)
-    }
-
-    fn muon_ns5_step(
-        &self,
-        param: &mut Tensor,
-        grad: &Tensor,
-        momentum: &mut Tensor,
-        config: MuonNs5Config,
-    ) -> Result<(), OjasError> {
-        self.pass()?;
-        let grad = self.ensure_f32(grad)?;
-        self.inner.muon_ns5_step(param, &grad, momentum, config)?;
-        self.wrote(param);
-        self.wrote(momentum);
-        Ok(())
-    }
-
-    fn sgd_step(
-        &self,
-        param: &mut Tensor,
-        grad: &Tensor,
-        mut momentum_buf: Option<&mut Tensor>,
-        step: u64,
-        config: SgdConfig,
-    ) -> Result<(), OjasError> {
-        self.pass()?;
-        let grad = self.ensure_f32(grad)?;
-        self.inner
-            .sgd_step(param, &grad, momentum_buf.as_deref_mut(), step, config)?;
-        self.wrote(param);
-        if let Some(buf) = momentum_buf {
-            self.wrote(buf);
-        }
-        Ok(())
-    }
-
-    fn adam_step(
-        &self,
-        param: &mut Tensor,
-        grad: &Tensor,
-        moment1: &mut Tensor,
-        moment2: &mut Tensor,
-        step: u64,
-        config: AdamConfig,
-    ) -> Result<(), OjasError> {
-        self.pass()?;
-        let grad = self.ensure_f32(grad)?;
-        self.inner
-            .adam_step(param, &grad, moment1, moment2, step, config)?;
-        self.wrote(param);
-        self.wrote(moment1);
-        self.wrote(moment2);
-        Ok(())
-    }
-
-    fn rmsprop_step(
-        &self,
-        param: &mut Tensor,
-        grad: &Tensor,
-        square_avg: &mut Tensor,
-        mut momentum_buf: Option<&mut Tensor>,
-        mut grad_avg: Option<&mut Tensor>,
-        config: RmspropConfig,
-    ) -> Result<(), OjasError> {
-        self.pass()?;
-        let grad = self.ensure_f32(grad)?;
-        self.inner.rmsprop_step(
-            param,
-            &grad,
-            square_avg,
-            momentum_buf.as_deref_mut(),
-            grad_avg.as_deref_mut(),
-            config,
-        )?;
-        self.wrote(param);
-        self.wrote(square_avg);
-        if let Some(buf) = momentum_buf {
-            self.wrote(buf);
-        }
-        if let Some(ga) = grad_avg {
-            self.wrote(ga);
-        }
-        Ok(())
-    }
-
     fn linear_cross_entropy_mean(
         &self,
         input: &Tensor,
@@ -4823,6 +4562,271 @@ impl<B: Backend> BackendModule for Autocast<B> {
             .inner
             .nll_loss_backward(&log_probs, targets, ignore_index)?;
         Ok(self.keep_f32(out))
+    }
+}
+
+impl<B: Backend> BackendOptim for Autocast<B> {
+    fn clip_grad_norm(&self, grads: &mut [Tensor], max_norm: f32) -> Result<f32, OjasError> {
+        self.pass()?;
+        let norm = self.inner.clip_grad_norm(grads, max_norm)?;
+        for grad in grads.iter() {
+            self.wrote(grad);
+        }
+        Ok(norm)
+    }
+
+    /// Outside a region, or for an operand not sharing a half-precision tag,
+    /// the inner sum, recorded f32 (a trainer's micro-batch accumulators,
+    /// which it adds with the region closed). Inside a region two gradients
+    /// sharing the same half-precision tag add as
+    /// [`crate::BackendFloat::residual_add_forward`] does here, the sum
+    /// rounded: that is a tape's gradient fan-in, which composed that op until
+    /// 2026-10-07 and keeps its bits.
+    fn accumulate_grad(&self, acc: &mut Tensor, grad: &Tensor) -> Result<(), OjasError> {
+        let on = self.region()?;
+        let common = Self::common_half_tag(&[acc, grad]);
+        let grad = self.ensure_f32(grad)?;
+        if on && common.is_some() {
+            let acc_f32 = self.ensure_f32(acc)?;
+            crate::shapes::accumulate_grad_dims(&acc_f32, &grad)?;
+            *acc = self.residual_add_forward(&acc_f32, &grad)?;
+            return Ok(());
+        }
+        if let Some(p) = Self::half_tag(acc) {
+            if acc.dtype() == p.dtype() {
+                let widened = self.inner.to_f32(acc)?;
+                widened.set_compute_tag(p.compute_tag());
+                *acc = widened;
+            }
+        }
+        self.inner.accumulate_grad(acc, &grad)?;
+        self.wrote(acc);
+        Ok(())
+    }
+
+    fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
+        self.pass()?;
+        self.inner.scale_grad(grad, scale)?;
+        self.wrote(grad);
+        Ok(())
+    }
+
+    fn adamw_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        moment1: &mut Tensor,
+        moment2: &mut Tensor,
+        step: u64,
+        config: AdamWConfig,
+    ) -> Result<(), OjasError> {
+        self.pass()?;
+        let grad = self.ensure_f32(grad)?;
+        self.inner
+            .adamw_step(param, &grad, moment1, moment2, step, config)?;
+        self.wrote(param);
+        self.wrote(moment1);
+        self.wrote(moment2);
+        Ok(())
+    }
+
+    fn adamw_step_scaled(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        moment1: &mut Tensor,
+        moment2: &mut Tensor,
+        step: u64,
+        config: AdamWConfig,
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        self.pass()?;
+        let grad = self.ensure_f32(grad)?;
+        self.inner
+            .adamw_step_scaled(param, &grad, moment1, moment2, step, config, grad_scale)?;
+        self.wrote(param);
+        self.wrote(moment1);
+        self.wrote(moment2);
+        Ok(())
+    }
+
+    fn adamw_step_batch(
+        &self,
+        entries: &mut [crate::AdamWBatchEntry<'_>],
+        step: u64,
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        self.pass()?;
+        self.inner.adamw_step_batch(entries, step, grad_scale)?;
+        for e in entries.iter() {
+            self.wrote(e.param);
+            self.wrote(e.moment1);
+            self.wrote(e.moment2);
+        }
+        Ok(())
+    }
+
+    fn adam_step_batch(
+        &self,
+        entries: &mut [AdamBatchEntry<'_>],
+        step: u64,
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        self.pass()?;
+        self.inner.adam_step_batch(entries, step, grad_scale)?;
+        for e in entries.iter() {
+            self.wrote(e.param);
+            self.wrote(e.moment1);
+            self.wrote(e.moment2);
+        }
+        Ok(())
+    }
+
+    fn rmsprop_step_batch(
+        &self,
+        entries: &mut [RMSpropBatchEntry<'_>],
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        self.pass()?;
+        self.inner.rmsprop_step_batch(entries, grad_scale)?;
+        for e in entries.iter() {
+            self.wrote(e.param);
+            self.wrote(e.square_avg);
+        }
+        Ok(())
+    }
+
+    fn adagrad_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        state_sum: &mut Tensor,
+        step: u64,
+        config: AdagradConfig,
+    ) -> Result<(), OjasError> {
+        self.pass()?;
+        let grad = self.ensure_f32(grad)?;
+        self.inner
+            .adagrad_step(param, &grad, state_sum, step, config)?;
+        self.wrote(param);
+        self.wrote(state_sum);
+        Ok(())
+    }
+
+    fn adagrad_step_batch(
+        &self,
+        entries: &mut [AdagradBatchEntry<'_>],
+        step: u64,
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        self.pass()?;
+        self.inner.adagrad_step_batch(entries, step, grad_scale)?;
+        for e in entries.iter() {
+            self.wrote(e.param);
+            self.wrote(e.state_sum);
+        }
+        Ok(())
+    }
+
+    fn grad_scaler_unscale_check(
+        &self,
+        grads: &mut [Tensor],
+        inv_scale: f32,
+    ) -> Result<bool, OjasError> {
+        self.pass()?;
+        let ok = self.inner.grad_scaler_unscale_check(grads, inv_scale)?;
+        for g in grads.iter() {
+            self.wrote(g);
+        }
+        Ok(ok)
+    }
+
+    fn check_grads_finite(&self, grads: &[&Tensor], max_abs: Option<f32>) -> Result<(), OjasError> {
+        self.pass()?;
+        self.inner.check_grads_finite(grads, max_abs)
+    }
+
+    fn muon_ns5_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        momentum: &mut Tensor,
+        config: MuonNs5Config,
+    ) -> Result<(), OjasError> {
+        self.pass()?;
+        let grad = self.ensure_f32(grad)?;
+        self.inner.muon_ns5_step(param, &grad, momentum, config)?;
+        self.wrote(param);
+        self.wrote(momentum);
+        Ok(())
+    }
+
+    fn sgd_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        mut momentum_buf: Option<&mut Tensor>,
+        step: u64,
+        config: SgdConfig,
+    ) -> Result<(), OjasError> {
+        self.pass()?;
+        let grad = self.ensure_f32(grad)?;
+        self.inner
+            .sgd_step(param, &grad, momentum_buf.as_deref_mut(), step, config)?;
+        self.wrote(param);
+        if let Some(buf) = momentum_buf {
+            self.wrote(buf);
+        }
+        Ok(())
+    }
+
+    fn adam_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        moment1: &mut Tensor,
+        moment2: &mut Tensor,
+        step: u64,
+        config: AdamConfig,
+    ) -> Result<(), OjasError> {
+        self.pass()?;
+        let grad = self.ensure_f32(grad)?;
+        self.inner
+            .adam_step(param, &grad, moment1, moment2, step, config)?;
+        self.wrote(param);
+        self.wrote(moment1);
+        self.wrote(moment2);
+        Ok(())
+    }
+
+    fn rmsprop_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        square_avg: &mut Tensor,
+        mut momentum_buf: Option<&mut Tensor>,
+        mut grad_avg: Option<&mut Tensor>,
+        config: RmspropConfig,
+    ) -> Result<(), OjasError> {
+        self.pass()?;
+        let grad = self.ensure_f32(grad)?;
+        self.inner.rmsprop_step(
+            param,
+            &grad,
+            square_avg,
+            momentum_buf.as_deref_mut(),
+            grad_avg.as_deref_mut(),
+            config,
+        )?;
+        self.wrote(param);
+        self.wrote(square_avg);
+        if let Some(buf) = momentum_buf {
+            self.wrote(buf);
+        }
+        if let Some(ga) = grad_avg {
+            self.wrote(ga);
+        }
+        Ok(())
     }
 }
 
@@ -5244,14 +5248,6 @@ mod tests {
                 write_like(y.dtype(), &g, y.shape(), self.budget())?,
             ))
         }
-
-        fn clip_grad_norm(&self, grads: &mut [Tensor], _max_norm: f32) -> Result<f32, OjasError> {
-            for grad in grads.iter() {
-                finite("clip_grad_norm", grad)?;
-            }
-            Ok(1.0)
-        }
-
         fn concat(&self, inputs: &[&Tensor], _axis: usize) -> Result<Tensor, OjasError> {
             let mut vals = Vec::new();
             for t in inputs {
@@ -5439,39 +5435,6 @@ mod tests {
                 x.shape(),
                 self.budget(),
             )
-        }
-
-        fn accumulate_grad(&self, acc: &mut Tensor, grad: &Tensor) -> Result<(), OjasError> {
-            let g = require_f32("accumulate_grad", grad)?;
-            if acc.shape() != grad.shape() {
-                return Err(OjasError::Shape {
-                    op: "accumulate_grad",
-                    detail: "shapes differ".into(),
-                });
-            }
-            let a = acc.f32_slice_mut()?;
-            for (dst, &src) in a.iter_mut().zip(g.iter()) {
-                *dst += src;
-            }
-            Ok(())
-        }
-
-        fn adamw_step_scaled(
-            &self,
-            param: &mut Tensor,
-            grad: &Tensor,
-            _moment1: &mut Tensor,
-            _moment2: &mut Tensor,
-            _step: u64,
-            _config: AdamWConfig,
-            _grad_scale: f32,
-        ) -> Result<(), OjasError> {
-            let g = require_f32("adamw_step_scaled", grad)?;
-            let p = param.f32_slice_mut()?;
-            for (dst, &src) in p.iter_mut().zip(g.iter()) {
-                *dst -= src * 0.01;
-            }
-            Ok(())
         }
 
         fn sub_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
@@ -6356,75 +6319,6 @@ mod tests {
             )
         }
 
-        fn adamw_step(
-            &self,
-            param: &mut Tensor,
-            grad: &Tensor,
-            _moment1: &mut Tensor,
-            _moment2: &mut Tensor,
-            _step: u64,
-            _config: AdamWConfig,
-        ) -> Result<(), OjasError> {
-            let g = require_f32("adamw_step", grad)?;
-            finite("adamw_step", grad)?;
-            note(&self.grad_bits, grad);
-            if let Ok(p) = param.f32_slice_mut() {
-                for (dst, &src) in p.iter_mut().zip(g.iter()) {
-                    *dst -= src * 0.01;
-                }
-            }
-            Ok(())
-        }
-
-        fn adamw_step_batch(
-            &self,
-            entries: &mut [crate::AdamWBatchEntry<'_>],
-            _step: u64,
-            grad_scale: f32,
-        ) -> Result<(), OjasError> {
-            if !grad_scale.is_finite() {
-                return Err(OjasError::NonFinite {
-                    op: "adamw_step_batch",
-                });
-            }
-            for e in entries.iter() {
-                finite("adamw_step_batch", e.grad)?;
-                note(&self.grad_bits, e.grad);
-            }
-            Ok(())
-        }
-
-        fn check_grads_finite(
-            &self,
-            grads: &[&Tensor],
-            max_abs: Option<f32>,
-        ) -> Result<(), OjasError> {
-            crate::check_grads_finite_dims(grads, max_abs)?;
-            for g in grads {
-                finite("check_grads_finite", g)?;
-                note(&self.grad_bits, g);
-            }
-            Ok(())
-        }
-
-        fn muon_ns5_step(
-            &self,
-            param: &mut Tensor,
-            grad: &Tensor,
-            _momentum: &mut Tensor,
-            _config: MuonNs5Config,
-        ) -> Result<(), OjasError> {
-            let g = require_f32("muon_ns5_step", grad)?;
-            finite("muon_ns5_step", grad)?;
-            note(&self.grad_bits, grad);
-            if let Ok(p) = param.f32_slice_mut() {
-                for (dst, &src) in p.iter_mut().zip(g.iter()) {
-                    *dst -= src * 0.01;
-                }
-            }
-            Ok(())
-        }
-
         fn linear_cross_entropy_mean(
             &self,
             input: &Tensor,
@@ -7022,72 +6916,6 @@ mod tests {
             })
         }
 
-        fn adagrad_step(
-            &self,
-            param: &mut Tensor,
-            grad: &Tensor,
-            _state_sum: &mut Tensor,
-            _step: u64,
-            _config: AdagradConfig,
-        ) -> Result<(), OjasError> {
-            let g = require_f32("adagrad_step", grad)?;
-            let p = param.f32_slice_mut()?;
-            for (dst, &src) in p.iter_mut().zip(g.iter()) {
-                *dst -= src * 0.01;
-            }
-            Ok(())
-        }
-
-        fn sgd_step(
-            &self,
-            param: &mut Tensor,
-            grad: &Tensor,
-            _momentum_buf: Option<&mut Tensor>,
-            _step: u64,
-            _config: SgdConfig,
-        ) -> Result<(), OjasError> {
-            let g = require_f32("sgd_step", grad)?;
-            let p = param.f32_slice_mut()?;
-            for (dst, &src) in p.iter_mut().zip(g.iter()) {
-                *dst -= src * 0.01;
-            }
-            Ok(())
-        }
-
-        fn adam_step(
-            &self,
-            param: &mut Tensor,
-            grad: &Tensor,
-            _moment1: &mut Tensor,
-            _moment2: &mut Tensor,
-            _step: u64,
-            _config: AdamConfig,
-        ) -> Result<(), OjasError> {
-            let g = require_f32("adam_step", grad)?;
-            let p = param.f32_slice_mut()?;
-            for (dst, &src) in p.iter_mut().zip(g.iter()) {
-                *dst -= src * 0.01;
-            }
-            Ok(())
-        }
-
-        fn rmsprop_step(
-            &self,
-            param: &mut Tensor,
-            grad: &Tensor,
-            _square_avg: &mut Tensor,
-            _momentum_buf: Option<&mut Tensor>,
-            _grad_avg: Option<&mut Tensor>,
-            _config: RmspropConfig,
-        ) -> Result<(), OjasError> {
-            let g = require_f32("rmsprop_step", grad)?;
-            let p = param.f32_slice_mut()?;
-            for (dst, &src) in p.iter_mut().zip(g.iter()) {
-                *dst -= src * 0.01;
-            }
-            Ok(())
-        }
-
         fn mse_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
             f32_mix_out("mse_loss_forward", &[pred, target], &[1], self.budget())
         }
@@ -7248,6 +7076,183 @@ mod tests {
         let n: usize = shape.iter().product();
         let vals: Vec<f32> = (0..n).map(|i| acc + (i as f32) * 0.0625).collect();
         Tensor::from_f32(&vals, shape, budget)
+    }
+
+    impl BackendOptim for Rec {
+        fn clip_grad_norm(&self, grads: &mut [Tensor], _max_norm: f32) -> Result<f32, OjasError> {
+            for grad in grads.iter() {
+                finite("clip_grad_norm", grad)?;
+            }
+            Ok(1.0)
+        }
+
+        fn accumulate_grad(&self, acc: &mut Tensor, grad: &Tensor) -> Result<(), OjasError> {
+            let g = require_f32("accumulate_grad", grad)?;
+            if acc.shape() != grad.shape() {
+                return Err(OjasError::Shape {
+                    op: "accumulate_grad",
+                    detail: "shapes differ".into(),
+                });
+            }
+            let a = acc.f32_slice_mut()?;
+            for (dst, &src) in a.iter_mut().zip(g.iter()) {
+                *dst += src;
+            }
+            Ok(())
+        }
+
+        fn adamw_step(
+            &self,
+            param: &mut Tensor,
+            grad: &Tensor,
+            _moment1: &mut Tensor,
+            _moment2: &mut Tensor,
+            _step: u64,
+            _config: AdamWConfig,
+        ) -> Result<(), OjasError> {
+            let g = require_f32("adamw_step", grad)?;
+            finite("adamw_step", grad)?;
+            note(&self.grad_bits, grad);
+            if let Ok(p) = param.f32_slice_mut() {
+                for (dst, &src) in p.iter_mut().zip(g.iter()) {
+                    *dst -= src * 0.01;
+                }
+            }
+            Ok(())
+        }
+
+        fn adamw_step_scaled(
+            &self,
+            param: &mut Tensor,
+            grad: &Tensor,
+            _moment1: &mut Tensor,
+            _moment2: &mut Tensor,
+            _step: u64,
+            _config: AdamWConfig,
+            _grad_scale: f32,
+        ) -> Result<(), OjasError> {
+            let g = require_f32("adamw_step_scaled", grad)?;
+            let p = param.f32_slice_mut()?;
+            for (dst, &src) in p.iter_mut().zip(g.iter()) {
+                *dst -= src * 0.01;
+            }
+            Ok(())
+        }
+
+        fn adamw_step_batch(
+            &self,
+            entries: &mut [crate::AdamWBatchEntry<'_>],
+            _step: u64,
+            grad_scale: f32,
+        ) -> Result<(), OjasError> {
+            if !grad_scale.is_finite() {
+                return Err(OjasError::NonFinite {
+                    op: "adamw_step_batch",
+                });
+            }
+            for e in entries.iter() {
+                finite("adamw_step_batch", e.grad)?;
+                note(&self.grad_bits, e.grad);
+            }
+            Ok(())
+        }
+
+        fn adagrad_step(
+            &self,
+            param: &mut Tensor,
+            grad: &Tensor,
+            _state_sum: &mut Tensor,
+            _step: u64,
+            _config: AdagradConfig,
+        ) -> Result<(), OjasError> {
+            let g = require_f32("adagrad_step", grad)?;
+            let p = param.f32_slice_mut()?;
+            for (dst, &src) in p.iter_mut().zip(g.iter()) {
+                *dst -= src * 0.01;
+            }
+            Ok(())
+        }
+
+        fn check_grads_finite(
+            &self,
+            grads: &[&Tensor],
+            max_abs: Option<f32>,
+        ) -> Result<(), OjasError> {
+            crate::shapes::check_grads_finite_dims(grads, max_abs)?;
+            for g in grads {
+                finite("check_grads_finite", g)?;
+                note(&self.grad_bits, g);
+            }
+            Ok(())
+        }
+
+        fn muon_ns5_step(
+            &self,
+            param: &mut Tensor,
+            grad: &Tensor,
+            _momentum: &mut Tensor,
+            _config: MuonNs5Config,
+        ) -> Result<(), OjasError> {
+            let g = require_f32("muon_ns5_step", grad)?;
+            finite("muon_ns5_step", grad)?;
+            note(&self.grad_bits, grad);
+            if let Ok(p) = param.f32_slice_mut() {
+                for (dst, &src) in p.iter_mut().zip(g.iter()) {
+                    *dst -= src * 0.01;
+                }
+            }
+            Ok(())
+        }
+
+        fn sgd_step(
+            &self,
+            param: &mut Tensor,
+            grad: &Tensor,
+            _momentum_buf: Option<&mut Tensor>,
+            _step: u64,
+            _config: SgdConfig,
+        ) -> Result<(), OjasError> {
+            let g = require_f32("sgd_step", grad)?;
+            let p = param.f32_slice_mut()?;
+            for (dst, &src) in p.iter_mut().zip(g.iter()) {
+                *dst -= src * 0.01;
+            }
+            Ok(())
+        }
+
+        fn adam_step(
+            &self,
+            param: &mut Tensor,
+            grad: &Tensor,
+            _moment1: &mut Tensor,
+            _moment2: &mut Tensor,
+            _step: u64,
+            _config: AdamConfig,
+        ) -> Result<(), OjasError> {
+            let g = require_f32("adam_step", grad)?;
+            let p = param.f32_slice_mut()?;
+            for (dst, &src) in p.iter_mut().zip(g.iter()) {
+                *dst -= src * 0.01;
+            }
+            Ok(())
+        }
+
+        fn rmsprop_step(
+            &self,
+            param: &mut Tensor,
+            grad: &Tensor,
+            _square_avg: &mut Tensor,
+            _momentum_buf: Option<&mut Tensor>,
+            _grad_avg: Option<&mut Tensor>,
+            _config: RmspropConfig,
+        ) -> Result<(), OjasError> {
+            let g = require_f32("rmsprop_step", grad)?;
+            let p = param.f32_slice_mut()?;
+            for (dst, &src) in p.iter_mut().zip(g.iter()) {
+                *dst -= src * 0.01;
+            }
+            Ok(())
+        }
     }
 
     fn read_f32_or_bf16(tensor: &Tensor) -> Result<Vec<f32>, OjasError> {
@@ -8048,7 +8053,8 @@ mod tests {
             OjasError::CapacityExceeded {
                 requested: 4,
                 cap: 8,
-                live: 8
+                live: 8,
+                ..
             }
         ));
         assert_eq!(autocast.inner.linear_calls.load(Ordering::Relaxed), 0);
@@ -9727,6 +9733,73 @@ mod tests {
                     "untagged {mode:?} op `{op}` must not widen caller-owned half tensor"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn bce_ops_widen_tagged_bf16_and_f16_operands_to_f32() {
+        let budget = Budget::new(1 << 20);
+        let ac = Autocast::new(Rec::new(budget.clone()));
+        let pred_f32 = Tensor::from_f32(&[0.25, 0.75], &[2], &budget).unwrap();
+        let target_f32 = Tensor::from_f32(&[0.0, 1.0], &[2], &budget).unwrap();
+
+        for (mode, tag) in [
+            (AutocastMode::Bf16, COMPUTE_BF16),
+            (AutocastMode::F16, COMPUTE_F16),
+        ] {
+            let _guard = ac.autocast_region(mode).unwrap();
+            let (pred_half, target_half) = match mode {
+                AutocastMode::Bf16 => (
+                    ac.to_bf16(&pred_f32).unwrap(),
+                    ac.to_bf16(&target_f32).unwrap(),
+                ),
+                AutocastMode::F16 => (
+                    ac.to_f16(&pred_f32).unwrap(),
+                    ac.to_f16(&target_f32).unwrap(),
+                ),
+                _ => unreachable!(),
+            };
+
+            // Untagged caller-owned half tensors are left untouched so inner rejects dtype.
+            assert!(matches!(
+                ac.bce_loss_forward(&pred_half, &target_half),
+                Err(OjasError::Dtype {
+                    op: "bce_loss_forward",
+                    ..
+                })
+            ));
+
+            // Autocast-emitted (tagged) half operands are widened to F32 via ensure_f32.
+            pred_half.set_compute_tag(tag);
+            target_half.set_compute_tag(tag);
+
+            let before = ac.inner.to_f32_calls.load(Ordering::Relaxed);
+            let fwd = ac.bce_loss_forward(&pred_half, &target_half).unwrap();
+            assert_eq!(fwd.dtype(), DType::F32);
+            assert_eq!(fwd.compute_tag(), COMPUTE_F32);
+            assert_eq!(ac.inner.to_f32_calls.load(Ordering::Relaxed) - before, 2);
+
+            let before = ac.inner.to_f32_calls.load(Ordering::Relaxed);
+            let bwd = ac.bce_loss_backward(&pred_half, &target_half).unwrap();
+            assert_eq!(bwd.dtype(), DType::F32);
+            assert_eq!(bwd.compute_tag(), COMPUTE_F32);
+            assert_eq!(ac.inner.to_f32_calls.load(Ordering::Relaxed) - before, 2);
+
+            let before = ac.inner.to_f32_calls.load(Ordering::Relaxed);
+            let lfwd = ac
+                .bce_with_logits_forward(&pred_half, &target_half)
+                .unwrap();
+            assert_eq!(lfwd.dtype(), DType::F32);
+            assert_eq!(lfwd.compute_tag(), COMPUTE_F32);
+            assert_eq!(ac.inner.to_f32_calls.load(Ordering::Relaxed) - before, 2);
+
+            let before = ac.inner.to_f32_calls.load(Ordering::Relaxed);
+            let lbwd = ac
+                .bce_with_logits_backward(&pred_half, &target_half)
+                .unwrap();
+            assert_eq!(lbwd.dtype(), DType::F32);
+            assert_eq!(lbwd.compute_tag(), COMPUTE_F32);
+            assert_eq!(ac.inner.to_f32_calls.load(Ordering::Relaxed) - before, 2);
         }
     }
 }

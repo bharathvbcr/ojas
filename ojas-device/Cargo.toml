@@ -1,6 +1,6 @@
 [package]
 name = "ojas-device"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -8,7 +8,7 @@ publish.workspace = true
 description = "Explicit device selection. No silent CPU fallback."
 
 [dependencies]
-ojas-core = { path = "../ojas-core" }
+ojas-core = { version = "0.1.0", path = "../ojas-core" }
 
 # libc 0.2.189 is already in Cargo.lock. Used for the macOS sysctls and,
 # on Linux, `sysconf(_SC_PAGESIZE)`; `getloadavg` on both.

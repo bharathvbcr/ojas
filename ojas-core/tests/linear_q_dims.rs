@@ -1,7 +1,5 @@
-use ojas_core::{
-    linear_q_backward_input_dims, linear_q_forward_dims, quantize_affine, AffineSpec, Budget,
-    DType, OjasError, Tensor,
-};
+use ojas_core::shapes::{linear_q_backward_input_dims, linear_q_forward_dims};
+use ojas_core::{quantize_affine, AffineSpec, Budget, DType, OjasError, Tensor};
 
 fn budget() -> Budget {
     Budget::new(1 << 24)
