@@ -57,12 +57,11 @@ fn fq8() -> PathBuf {
 }
 
 fn identity(path: &Path, quantizer: Option<QuantizerRecord>) -> BaseIdentity {
-    BaseIdentity {
-        file_name: path.file_name().unwrap().to_str().unwrap().to_string(),
-        sha256: open_sha256_hex(path).unwrap().1,
+    BaseIdentity::single(
+        path.file_name().unwrap().to_str().unwrap().to_string(),
+        open_sha256_hex(path).unwrap().1,
         quantizer,
-        shards: Vec::new(),
-    }
+    )
 }
 
 fn twin_record() -> QuantizerRecord {
@@ -81,18 +80,16 @@ fn open_config(
     storage: DType,
     a: ActivationCheckpoint,
 ) -> OpenConfig {
-    OpenConfig {
-        spec: spec(),
-        prefix: PREFIX.to_string(),
-        base_path: path.to_path_buf(),
-        base_file: None,
-        base_id: identity(path, q),
-        linears: storage,
-        table: storage,
-        widest: 16,
-        chunk: DEFAULT_CE_CHUNK,
-        activations: a,
-    }
+    OpenConfig::new(
+        spec(),
+        PREFIX.to_string(),
+        path.to_path_buf(),
+        identity(path, q),
+        16,
+    )
+    .with_linears(storage)
+    .with_table(storage)
+    .with_activations(a)
 }
 
 fn init() -> LoraInit {

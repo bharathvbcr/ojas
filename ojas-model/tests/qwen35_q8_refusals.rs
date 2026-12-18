@@ -578,13 +578,7 @@ fn a_fake_quant_checkpoint_does_not_resume_on_a_resident_base() {
     let back = read_adapter_checkpoint(&dir, &expecting(&ckpt, fake_identity())).unwrap();
     assert_eq!(back.base, fake_identity());
     // A dense base has no quantizer record at all, and is no more resident.
-    let (tmp, ckpt) = saved(
-        "dense-on-q8",
-        BaseIdentity {
-            quantizer: None,
-            ..fake_identity()
-        },
-    );
+    let (tmp, ckpt) = saved("dense-on-q8", fake_identity().with_quantizer(None));
     match read_adapter_checkpoint(&tmp.0.join("ckpt"), &expecting(&ckpt, q8_identity())) {
         Err(AdapterError::FakeQuantOnResidentBase { found }) => assert_eq!(found, None),
         other => panic!("{:?}", other.map(|_| ())),
@@ -601,10 +595,7 @@ fn a_resident_checkpoint_does_not_resume_on_a_fake_quant_base_and_round_trips() 
         }
         other => panic!("{:?}", other.map(|_| ())),
     }
-    let dense = BaseIdentity {
-        quantizer: None,
-        ..q8_identity()
-    };
+    let dense = q8_identity().with_quantizer(None);
     match read_adapter_checkpoint(&dir, &expecting(&ckpt, dense)) {
         Err(AdapterError::ResidentOnFakeQuantBase { expected }) => assert_eq!(expected, None),
         other => panic!("{:?}", other.map(|_| ())),

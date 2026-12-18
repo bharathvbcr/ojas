@@ -621,6 +621,317 @@ impl LoraLinear {
     }
 }
 
+/// Which linear projections of a transformer block carry LoRA adapters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoraTargets {
+    /// Query projection (`q_proj`).
+    pub q_proj: bool,
+    /// Key projection (`k_proj`).
+    pub k_proj: bool,
+    /// Value projection (`v_proj`).
+    pub v_proj: bool,
+    /// Output projection (`o_proj`).
+    pub o_proj: bool,
+    /// SwiGLU gate projection (`ffn_gate` / `mlp.gate_proj`).
+    pub ffn_gate: bool,
+    /// SwiGLU up projection (`ffn_up` / `mlp.up_proj`).
+    pub ffn_up: bool,
+    /// SwiGLU down projection (`ffn_down` / `mlp.down_proj`).
+    pub ffn_down: bool,
+}
+
+impl LoraTargets {
+    /// Target `q_proj` and `v_proj` only.
+    pub const fn qv() -> Self {
+        Self {
+            q_proj: true,
+            k_proj: false,
+            v_proj: true,
+            o_proj: false,
+            ffn_gate: false,
+            ffn_up: false,
+            ffn_down: false,
+        }
+    }
+
+    /// Target all four attention projections (`q_proj`, `k_proj`, `v_proj`, `o_proj`).
+    pub const fn attention() -> Self {
+        Self {
+            q_proj: true,
+            k_proj: true,
+            v_proj: true,
+            o_proj: true,
+            ffn_gate: false,
+            ffn_up: false,
+            ffn_down: false,
+        }
+    }
+
+    /// Target all seven attention and MLP linear projections.
+    pub const fn all_linear() -> Self {
+        Self {
+            q_proj: true,
+            k_proj: true,
+            v_proj: true,
+            o_proj: true,
+            ffn_gate: true,
+            ffn_up: true,
+            ffn_down: true,
+        }
+    }
+
+    /// True if at least one projection is targeted.
+    pub const fn any(&self) -> bool {
+        self.q_proj
+            || self.k_proj
+            || self.v_proj
+            || self.o_proj
+            || self.ffn_gate
+            || self.ffn_up
+            || self.ffn_down
+    }
+}
+
+/// Low-rank adapter `(A, B)` for one linear projection:
+/// `y = base + (alpha / r) * (x A^T) B^T`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoraPair<V> {
+    /// Down-projection `A` (`[r, in]`).
+    pub a: V,
+    /// Up-projection `B` (`[out, r]`).
+    pub b: V,
+    /// Optional frozen scale constant (`[out, r]`, filled with `alpha / r`)
+    /// when `alpha / r != 1.0`; `None` when scaling is `1.0`.
+    pub scale: Option<V>,
+}
+
+/// Optional per-projection LoRA adapters for one transformer block.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlockLora<V> {
+    /// Adapter for `q_proj`.
+    pub q_proj: Option<LoraPair<V>>,
+    /// Adapter for `k_proj`.
+    pub k_proj: Option<LoraPair<V>>,
+    /// Adapter for `v_proj`.
+    pub v_proj: Option<LoraPair<V>>,
+    /// Adapter for `o_proj`.
+    pub o_proj: Option<LoraPair<V>>,
+    /// Adapter for `ffn_gate` / `mlp.gate_proj`.
+    pub ffn_gate: Option<LoraPair<V>>,
+    /// Adapter for `ffn_up` / `mlp.up_proj`.
+    pub ffn_up: Option<LoraPair<V>>,
+    /// Adapter for `ffn_down` / `mlp.down_proj`.
+    pub ffn_down: Option<LoraPair<V>>,
+}
+
+impl<V> Default for BlockLora<V> {
+    fn default() -> Self {
+        Self {
+            q_proj: None,
+            k_proj: None,
+            v_proj: None,
+            o_proj: None,
+            ffn_gate: None,
+            ffn_up: None,
+            ffn_down: None,
+        }
+    }
+}
+
+/// Per-block LoRA adapters for a full transformer model, with an enabled toggle.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelLora<V> {
+    /// Shared LoRA configuration (`rank`, `alpha`, `dropout`).
+    pub config: LoraConfig,
+    /// Whether adapters are active during forward passes. When `false`,
+    /// forward passes skip all LoRA ops and reproduce base model logits bit-for-bit.
+    pub enabled: bool,
+    /// Per-layer adapters (length `spec.n_layer`).
+    pub blocks: Vec<BlockLora<V>>,
+}
+
+impl ModelLora<Tensor> {
+    /// Initialize per-projection LoRA adapters for `spec` with deterministic
+    /// per-name seeding (`seed ^ fnv1a(name)`), charging every tensor to `budget`.
+    pub fn init(
+        spec: &crate::spec::ModelSpec,
+        config: LoraConfig,
+        targets: LoraTargets,
+        seed: u64,
+        budget: &Budget,
+    ) -> Result<Self, LoraError> {
+        spec.validate()?;
+        if !targets.any() {
+            return Err(LoraError::Mismatch(
+                "LoraTargets must select at least one projection".into(),
+            ));
+        }
+        let scale = config.scaling();
+        let make_pair =
+            |prefix: &str, inn: usize, out: usize| -> Result<LoraPair<Tensor>, LoraError> {
+                config.check_shape(inn, out)?;
+                let a_name = format!("{prefix}.lora_A.weight");
+                let mut rng = CounterRng::new(seed ^ crate::init::fnv1a(a_name.as_bytes()));
+                let a = init_a(&config, inn, &mut rng, budget)?;
+                let b = init_b(&config, out, budget)?;
+                let scale_t = if scale == 1.0 {
+                    None
+                } else {
+                    let n = element_count(&[out, config.rank], budget)?;
+                    Some(Tensor::from_f32(
+                        &vec![scale; n],
+                        &[out, config.rank],
+                        budget,
+                    )?)
+                };
+                Ok(LoraPair {
+                    a,
+                    b,
+                    scale: scale_t,
+                })
+            };
+        let mut blocks = Vec::with_capacity(spec.n_layer);
+        for layer in 0..spec.n_layer {
+            let is_hf = spec.arch.is_hf();
+            let (m, ffn) = if is_hf {
+                (
+                    format!("model.layers.{layer}.self_attn"),
+                    format!("model.layers.{layer}.mlp"),
+                )
+            } else {
+                (
+                    format!("blocks.{layer}.mixer"),
+                    format!("blocks.{layer}.ffn"),
+                )
+            };
+            let (d, q, kv, hidden) = (spec.n_embd, spec.q_width(), spec.kv_width(), spec.hidden);
+            let q_proj = if targets.q_proj {
+                Some(make_pair(&format!("{m}.q_proj"), d, q)?)
+            } else {
+                None
+            };
+            let k_proj = if targets.k_proj {
+                Some(make_pair(&format!("{m}.k_proj"), d, kv)?)
+            } else {
+                None
+            };
+            let v_proj = if targets.v_proj {
+                Some(make_pair(&format!("{m}.v_proj"), d, kv)?)
+            } else {
+                None
+            };
+            let o_proj = if targets.o_proj {
+                Some(make_pair(&format!("{m}.o_proj"), q, d)?)
+            } else {
+                None
+            };
+            let ffn_gate = if targets.ffn_gate {
+                let name = if is_hf {
+                    format!("{ffn}.gate_proj")
+                } else {
+                    format!("{ffn}.gate")
+                };
+                Some(make_pair(&name, d, hidden)?)
+            } else {
+                None
+            };
+            let ffn_up = if targets.ffn_up {
+                let name = if is_hf {
+                    format!("{ffn}.up_proj")
+                } else {
+                    format!("{ffn}.up")
+                };
+                Some(make_pair(&name, d, hidden)?)
+            } else {
+                None
+            };
+            let ffn_down = if targets.ffn_down {
+                let name = if is_hf {
+                    format!("{ffn}.down_proj")
+                } else {
+                    format!("{ffn}.down")
+                };
+                Some(make_pair(&name, hidden, d)?)
+            } else {
+                None
+            };
+            blocks.push(BlockLora {
+                q_proj,
+                k_proj,
+                v_proj,
+                o_proj,
+                ffn_gate,
+                ffn_up,
+                ffn_down,
+            });
+        }
+        Ok(Self {
+            config,
+            enabled: true,
+            blocks,
+        })
+    }
+
+    /// Bind adapter tensors into `g`. When `self.enabled` is `false`, no
+    /// adapter tensors are bound and an empty (disabled) [`ModelLora`] is
+    /// returned so the forward graph matches the base model bit-for-bit.
+    pub fn bind<G: Graph>(&self, g: &mut G) -> Result<ModelLora<G::V>, OjasError> {
+        if !self.enabled {
+            return Ok(ModelLora {
+                config: self.config,
+                enabled: false,
+                blocks: (0..self.blocks.len())
+                    .map(|_| BlockLora::default())
+                    .collect(),
+            });
+        }
+        let bind_pair = |g: &mut G,
+                         p: &Option<LoraPair<Tensor>>|
+         -> Result<Option<LoraPair<G::V>>, OjasError> {
+            match p {
+                None => Ok(None),
+                Some(pair) => Ok(Some(LoraPair {
+                    a: g.param(&pair.a)?,
+                    b: g.param(&pair.b)?,
+                    scale: match &pair.scale {
+                        Some(s) => Some(g.frozen(s)?),
+                        None => None,
+                    },
+                })),
+            }
+        };
+        let mut blocks = Vec::with_capacity(self.blocks.len());
+        for b in &self.blocks {
+            blocks.push(BlockLora {
+                q_proj: bind_pair(g, &b.q_proj)?,
+                k_proj: bind_pair(g, &b.k_proj)?,
+                v_proj: bind_pair(g, &b.v_proj)?,
+                o_proj: bind_pair(g, &b.o_proj)?,
+                ffn_gate: bind_pair(g, &b.ffn_gate)?,
+                ffn_up: bind_pair(g, &b.ffn_up)?,
+                ffn_down: bind_pair(g, &b.ffn_down)?,
+            });
+        }
+        Ok(ModelLora {
+            config: self.config,
+            enabled: true,
+            blocks,
+        })
+    }
+}
+
+impl<V> ModelLora<V> {
+    /// Enable or disable LoRA adapter application during forward passes.
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+    }
+
+    /// Whether LoRA adapters are currently enabled.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
