@@ -657,6 +657,7 @@ const METAL_REFUSED_OPS: &[&str] = &[
     "matmul_forward",
     "matmul_backward",
     "cached_attention_forward_with_bias",
+    "dequant_fp8_bf16",
     "paged_kv_cache_write",
     "paged_kv_copy_blocks",
     "paged_attention_forward",
