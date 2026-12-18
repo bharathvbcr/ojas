@@ -66,7 +66,9 @@ const EMEANS: &str = include_str!("../kernels/emeans.metal");
 const EMEANS_RS: &str = include_str!("../src/emeans.rs");
 const QWEN35_TRAIN_STORAGE: &str = include_str!("../kernels/qwen35_train_storage.metal");
 const DEQUANT_AFFINE: &str = include_str!("../kernels/dequant_affine.metal");
+const DEQUANT_FP8: &str = include_str!("../kernels/dequant_fp8.metal");
 const DEQUANT_RS: &str = include_str!("../src/dequant.rs");
+const KV_PAGED: &str = include_str!("../kernels/kv_paged.metal");
 const TIMESFM3: &str = include_str!("../kernels/timesfm3.metal");
 const TIMESFM3_RS: &str = include_str!("../src/timesfm3.rs");
 const WHISPER: &str = include_str!("../kernels/whisper.metal");
@@ -81,6 +83,7 @@ const INSPECTED_KERNELS: &[&str] = &[
     "conv2d_tensorops.metal",
     "cross_entropy.metal",
     "dequant_affine.metal",
+    "dequant_fp8.metal",
     "embed_lookup.metal",
     "embed_pool.metal",
     "embedgemma2_vision.metal",
@@ -102,6 +105,7 @@ const INSPECTED_KERNELS: &[&str] = &[
     "gemv_q8.metal",
     "gqa_decode.metal",
     "i8_w8a8.metal",
+    "kv_paged.metal",
     "kv_store.metal",
     "matmul_simdgroup.metal",
     "mtl_tensor.metal",
@@ -1024,6 +1028,47 @@ fn dequant_affine_offsets_are_widened() {
         "g.is_power_of_two() && g >= 32 && g.is_multiple_of(8)",
         "dequant group size premise",
     );
+}
+
+#[test]
+fn dequant_fp8_and_kv_paged_offsets_are_widened() {
+    for (needle, what) in [
+        ("const ulong elem_idx = (ulong)i;", "dequant_fp8 elem_idx"),
+        ("const ulong group = elem_idx >> group_shift;", "dequant_fp8 group"),
+        ("data[(ulong)data_first + elem_idx]", "dequant_fp8 data read"),
+        ("scales[(ulong)scales_first + group]", "dequant_fp8 scales read"),
+    ] {
+        require(DEQUANT_FP8, needle, what);
+    }
+    for (needle, what) in [
+        ("x[(ulong)first + (ulong)j]", "check_finite_fp8 read"),
+        (
+            "const ulong dst_idx = (ulong)cache_first + (ulong)b * cap_span + (ulong)slot * row + (r - t * row);",
+            "kv_write_typed dst_idx",
+        ),
+        (
+            "const ulong qbase = (((ulong)b * tq + i) * heads + hh) * d;",
+            "cached_attn_typed qbase",
+        ),
+        (
+            "const ulong pb = ((((ulong)b * tq + i) * heads + hh) * splits + split) * (d + 2u);",
+            "cached_attn_typed pb",
+        ),
+        (
+            "const ulong at = pb + (ulong)s * (d + 2u);",
+            "cached_attn_merge split offset",
+        ),
+        (
+            "const ulong dst_idx = (ulong)pool_first + (ulong)slot * row + col;",
+            "paged_kv_write dst_idx",
+        ),
+        (
+            "const ulong kb = ((ulong)blk * block_size + off) * row_stride + (ulong)kh * d;",
+            "paged_attn kb",
+        ),
+    ] {
+        require(KV_PAGED, needle, what);
+    }
 }
 
 /// Segment means read [rows, D] and write [S, D]; normalize walks rows spaced

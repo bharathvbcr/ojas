@@ -69,7 +69,7 @@ inf_nan_constants() {
 compile() { # compile <src> <std> <out.ll>
   local src="$1" std="$2" ll="$3" extra=()
   case "$(basename "$src")" in
-    qwen35_adamw.metal|i8_w8a8.metal|w4a8_tensorops.metal|gqa_decode.metal|matmul_fixed_order.metal|emeans.metal)
+    qwen35_adamw.metal|i8_w8a8.metal|w4a8_tensorops.metal|gqa_decode.metal|matmul_fixed_order.metal|emeans.metal|kv_paged.metal)
       extra=(-ffp-contract=off) ;;
   esac
   "$METAL" "-std=$std" -O2 -fmetal-math-mode=fast -isysroot "$SDK" \

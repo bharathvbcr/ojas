@@ -1946,9 +1946,9 @@ pub(crate) enum Cmd {
     /// buffers, byte offset 0: tessl binds them there) expanded into a new
     /// `Bf16` buffer of `rows * cols` elements. `bits` is the **ojas**
     /// width, because this file also builds without tessl; the device
-    /// thread maps it (`affine.rs`). Group sizes accepted by tessl
-    /// (`32`, `64`, `128`) dispatch tessl's kernel with a ring fault word;
-    /// `256` dispatches `ojas_dequant_affine_bf16` with a status slot.
+    /// thread maps it (`affine.rs`). All group sizes (`32`, `64`, `128`,
+    /// `256`) dispatch `tessl::dequant::dequant_affine_bf16` with a ring
+    /// fault word.
     DequantAffine {
         packed: Arg,
         scales: Arg,

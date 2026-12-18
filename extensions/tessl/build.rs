@@ -302,6 +302,8 @@ fn disable_fp_contract(src: &Path) -> bool {
         "matmul_fixed_order.metal",
         // Deterministic CSR 256-slice gather + EMA update without FMA contraction drift.
         "emeans.metal",
+        // Typed ring/paged KV attention without FMA contraction drift.
+        "kv_paged.metal",
     ];
     src.file_name()
         .and_then(|name| name.to_str())

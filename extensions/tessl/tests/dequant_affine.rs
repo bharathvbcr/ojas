@@ -328,7 +328,7 @@ fn matches_the_host_formula_bit_for_bit_on_the_2b_shapes() {
 fn matches_on_odd_row_counts_every_group_size_and_a_reused_oversized_scratch() {
     with_gpu(|rt| {
         let mut rng = Rng(0x0dd);
-        assert_eq!(DEQUANT_AFFINE_GROUP_SIZES, [32, 64, 128]);
+        assert_eq!(DEQUANT_AFFINE_GROUP_SIZES, [32, 64, 128, 256]);
         // One scratch for every shape, as ojas-metal reuses one across layers;
         // sized for the largest and refilled with the sentinel before each use.
         let scratch = rt.alloc_buffer(65 * 256 * 2).expect("scratch");
@@ -910,7 +910,7 @@ fn refuse(
 fn unsupported_group_sizes_and_ragged_columns_are_refused() {
     with_gpu(|rt| {
         let (c, b, out) = tiny(rt, 2, 128, 64, 8);
-        for gs in [0u32, 1, 8, 16, 48, 96, 256, 512] {
+        for gs in [0u32, 1, 8, 16, 48, 96, 512] {
             let e = refuse(
                 rt,
                 AffineBits::Q8,

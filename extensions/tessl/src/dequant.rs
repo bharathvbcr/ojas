@@ -23,8 +23,8 @@
 //!   (a scratch reused across layers of different shapes); only the first
 //!   `rows * cols` elements are written and the rest are left alone.
 //!
-//! `group_size` is 32, 64 or 128 (MLX's domain below 256; the kernel takes the
-//! group as a shift). Anything else is refused.
+//! `group_size` is 32, 64, 128 or 256 (the kernel takes the group as a shift).
+//! Anything else is refused.
 //!
 //! # Non-finite results: the fault word
 //!
@@ -63,15 +63,18 @@ use std::sync::Arc;
 
 use objc2_metal::{MTLResource, MTLStorageMode};
 
-use crate::dispatch::{dispatch_1d, set_gpu_buf, set_u32};
-use crate::nn::{require, require_disjoint_writes, QuantShape};
+use crate::dispatch::{dispatch_1d, set_gpu_buf, set_gpu_buf_offset, set_u32};
+use crate::nn::{require, require_disjoint_writes, validate_buffer_byte_range, QuantShape};
 use crate::runtime::GpuRuntime;
 use crate::tensor::GpuBuffer;
 
-/// Group sizes the kernel accepts. Each is a power of two (the kernel indexes a
-/// group by shift) and a multiple of the 8 codes of a q4 word, so one word
-/// never straddles two groups.
-pub const DEQUANT_AFFINE_GROUP_SIZES: [u32; 3] = [32, 64, 128];
+/// Group sizes the affine dequant kernel accepts. Each is a power of two (the
+/// kernel indexes a group by shift) and a multiple of the 8 codes of a q4 word,
+/// so one word never straddles two groups.
+pub const DEQUANT_AFFINE_GROUP_SIZES: [u32; 4] = [32, 64, 128, 256];
+
+/// Group sizes the OCP FP8 E4M3FN block-scaled dequant kernel accepts.
+pub const DEQUANT_FP8_GROUP_SIZES: [u32; 4] = [32, 64, 128, 256];
 
 // `plan` relies on this in place of a whole-word check on `cols * bits`: `cols %
 // group_size == 0` and `8 | group_size` give `8 | cols`, so `cols * 4` and
@@ -351,4 +354,94 @@ pub fn dequant_affine_q4_bf16(
     shape: QuantShape,
 ) -> Result<(), String> {
     dequant_affine_bf16(rt, AffineBits::Q4, bank, out, fault, shape)
+}
+
+/// Operands for [`dequant_fp8_e4m3_bf16`].
+///
+/// `data` and `scales` are bound at 4-byte-aligned byte offsets (`*_base`) with
+/// element offsets (`*_first`) within those bindings. `status` is a status slab
+/// at 4-byte-aligned byte offset `status_offset` holding at least 2 `u32` words
+/// (`[in_fault, out_fault]`).
+pub struct DequantFp8Args<'a> {
+    /// FP8 E4M3FN data buffer (`u8`, `[rows, cols]`).
+    pub data: &'a GpuBuffer,
+    /// 4-byte-aligned byte offset into `data`.
+    pub data_base: usize,
+    /// Element offset (`u8` elements) within `data` starting at `data_base`.
+    pub data_first: u32,
+    /// BF16 scales buffer (`u16`, `[rows, cols / group_size]`).
+    pub scales: &'a GpuBuffer,
+    /// 4-byte-aligned byte offset into `scales`.
+    pub scales_base: usize,
+    /// Element offset (`u16` elements) within `scales` starting at `scales_base`.
+    pub scales_first: u32,
+    /// Destination BF16 buffer (`u16`, `[rows, cols]`, starting at offset 0).
+    pub out: &'a GpuBuffer,
+    /// Status buffer holding at least 2 `u32` words at `status_offset`.
+    pub status: &'a GpuBuffer,
+    /// 4-byte-aligned byte offset into `status`.
+    pub status_offset: usize,
+    /// Number of matrix rows.
+    pub rows: u32,
+    /// Number of matrix columns (must be a multiple of `group_size`).
+    pub cols: u32,
+    /// Elements per scale group (must be in [`DEQUANT_FP8_GROUP_SIZES`]).
+    pub group_size: u32,
+}
+
+/// Dequantise an OCP FP8 E4M3FN block-scaled matrix into BF16 (`dequant_fp8_e4m3_bf16`).
+///
+/// Raises `status[0]` on non-finite inputs (FP8 NaN or non-finite BF16 scale)
+/// and `status[1]` on non-finite outputs.
+pub fn dequant_fp8_e4m3_bf16(rt: &Arc<GpuRuntime>, args: &DequantFp8Args<'_>) -> Result<(), String> {
+    const ENTRY: &str = "dequant_fp8_e4m3_bf16";
+    if !DEQUANT_FP8_GROUP_SIZES.contains(&args.group_size) {
+        return Err(format!(
+            "{ENTRY}: group_size {} is outside the supported set {DEQUANT_FP8_GROUP_SIZES:?}",
+            args.group_size
+        ));
+    }
+    if !args.cols.is_multiple_of(args.group_size) {
+        return Err(format!(
+            "{ENTRY}: cols {} is not a multiple of group_size {}",
+            args.cols, args.group_size
+        ));
+    }
+    if !args.data_base.is_multiple_of(4) || !args.scales_base.is_multiple_of(4) || !args.status_offset.is_multiple_of(4)
+    {
+        return Err(format!("{ENTRY}: buffer base offsets must be 4-byte aligned"));
+    }
+    let (rows, cols) = (args.rows as usize, args.cols as usize);
+    let elems = product(&[rows, cols], ENTRY)?;
+    if elems > u32::MAX as usize {
+        return Err(format!("{ENTRY}: {elems} elements exceed Metal uint indexing"));
+    }
+    let groups = product(&[rows, cols / args.group_size as usize], ENTRY)?;
+    let data_bytes = (args.data_first as usize)
+        .checked_add(elems)
+        .ok_or_else(|| format!("{ENTRY}: data range overflows usize"))?;
+    let scales_elems = (args.scales_first as usize)
+        .checked_add(groups)
+        .ok_or_else(|| format!("{ENTRY}: scales range overflows usize"))?;
+    let scales_bytes = product(&[scales_elems, 2], ENTRY)?;
+    let out_bytes = product(&[elems, 2], ENTRY)?;
+    validate_buffer_byte_range(rt, args.data, args.data_base, data_bytes, "dequant_fp8 data")?;
+    validate_buffer_byte_range(rt, args.scales, args.scales_base, scales_bytes, "dequant_fp8 scales")?;
+    validate_buffer_byte_range(rt, args.out, 0, out_bytes, "dequant_fp8 out")?;
+    validate_buffer_byte_range(rt, args.status, args.status_offset, 8, "dequant_fp8 status")?;
+    if elems == 0 {
+        return Ok(());
+    }
+    let group_shift = args.group_size.trailing_zeros();
+    let pipeline = rt.pipeline(ENTRY)?;
+    dispatch_1d(rt, &pipeline, elems, |bnd| {
+        set_gpu_buf_offset(bnd, args.data, args.data_base, 0);
+        set_gpu_buf_offset(bnd, args.scales, args.scales_base, 1);
+        set_gpu_buf_offset(bnd, args.out, 0, 2);
+        set_gpu_buf_offset(bnd, args.status, args.status_offset, 3);
+        set_u32(bnd, elems as u32, 4);
+        set_u32(bnd, group_shift, 5);
+        set_u32(bnd, args.data_first, 6);
+        set_u32(bnd, args.scales_first, 7);
+    })
 }

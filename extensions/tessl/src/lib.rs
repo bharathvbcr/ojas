@@ -77,6 +77,7 @@
 //! | [`tensor`] | [`Tensor`], [`GpuBuffer`], [`DType`], and the f16/bf16 conversions |
 //! | [`dispatch`] | `Binder`, argument-table encoding, threadgroup dispatch helpers |
 //! | [`decode_icb`], [`cb_replay`] | Indirect Command Buffer capture and ping-pong replay |
+//! | [`kv_paged`] | Typed KV cache writes (`Bf16`/`Fp8E4M3`), split cached attention, paged KV cache writes, and paged grouped-query causal attention |
 //! | [`ops`] | Elementwise helpers that are not part of a larger kernel family |
 //! | `mtl_tensor` | Quantized `MTLTensor` prep, behind the `quant-prep` feature |
 //! | [`ab_flags`], [`infer_trace`], [`icb_smoke`], [`npy`] | Tuning switches, tracing, smoke tests, and `.npy` I/O for benchmark parity |
@@ -118,7 +119,7 @@
 //!
 //! # Kernels
 //!
-//! 49 Metal sources compile to 414 kernel entry points: RMSNorm, gated MLP
+//! 51 Metal sources compile to 421 kernel entry points: RMSNorm, gated MLP
 //! activations, flash attention (sliding-window and global), fused
 //! RMSNorm+QKV+RoPE, MLX-format Q4 GEMV/GEMM, Q8 GEMV and a per-group matmul2d
 //! GEMM, an exact int8×int8 GEMM, W4A8, decode-only GQA, a fixed-order f32
@@ -278,6 +279,7 @@ pub mod gemm;
 mod i8_pipeline;
 pub mod icb_smoke;
 pub mod infer_trace;
+pub mod kv_paged;
 mod loader;
 pub mod media;
 #[cfg(feature = "quant-prep")]

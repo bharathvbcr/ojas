@@ -6701,8 +6701,8 @@ impl BackendModule for MetalBackend {
     }
 
     /// Validated by [`paged_attention_dims`] and host shadow index checks
-    /// before reserving output memory and dispatching `ojas_paged_attn` for
-    /// `F32`, `Bf16`, and `Fp8E4M3` pools.
+    /// before reserving output memory and dispatching `tessl::kv_paged::paged_attn`
+    /// for `F32`, `Bf16`, and `Fp8E4M3` pools.
     #[allow(clippy::too_many_arguments)]
     fn paged_attention_forward(
         &self,
@@ -6818,9 +6818,9 @@ impl BackendModule for MetalBackend {
         )
     }
 
-    /// Dequantised on the device by tessl's `dequant_affine_{q4,q8}_bf16`
-    /// (for group sizes 32, 64, 128) or `ojas_dequant_affine_bf16` (for group
-    /// size 256), into a new `Bf16` `[rows, cols]` tensor. Order:
+    /// Dequantised on the device by `tessl::dequant::dequant_affine_bf16`
+    /// (for all group sizes 32, 64, 128, 256), into a new `Bf16` `[rows, cols]`
+    /// tensor. Order:
     /// [`ojas_core::shapes::dequant_affine_bf16_dims`] (shape first), then each
     /// operand's placement, device, dtype and contiguity, then the offset refusal below, then the
     /// output is charged, then one device command. A non-finite result is not seen here: the
@@ -6898,9 +6898,10 @@ impl BackendModule for MetalBackend {
         Tensor::from_device_reserved(buf, &[dims.rows, dims.cols], DType::Bf16, reservation)
     }
 
-    /// Dequantised on the device by `ojas_dequant_fp8_bf16`, into a new `Bf16`
-    /// `[rows, cols]` tensor. Non-finite FP8 codes, scales, or outputs surface
-    /// as [`OjasError::NonFinite`] named `dequant_fp8_bf16` at the next sync.
+    /// Dequantised on the device by `tessl::dequant::dequant_fp8_e4m3_bf16`,
+    /// into a new `Bf16` `[rows, cols]` tensor. Non-finite FP8 codes, scales,
+    /// or outputs surface as [`OjasError::NonFinite`] named `dequant_fp8_bf16`
+    /// at the next sync.
     fn dequant_fp8_bf16(
         &self,
         data: &Tensor,
