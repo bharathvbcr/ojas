@@ -18,7 +18,7 @@
     "implementations": {
       "cpu": {
         "crate": "ojas-cpu",
-        "implemented": 184,
+        "implemented": 182,
         "refusing_defaults": [],
         "trait_defaults": [
           "argmax_rows",
@@ -43,12 +43,16 @@
       },
       "metal": {
         "crate": "ojas-metal",
-        "implemented": 155,
+        "implemented": 149,
         "refusing_defaults": [
           "abs_backward",
           "abs_forward",
           "adagrad_step",
           "adam_step",
+          "bce_loss_backward",
+          "bce_loss_forward",
+          "bce_with_logits_backward",
+          "bce_with_logits_forward",
           "broadcast_div_backward",
           "broadcast_div_forward",
           "broadcast_sub_backward",
@@ -90,6 +94,10 @@
           "adamw_step_scaled",
           "autocast_mode",
           "autocast_region",
+          "bce_loss_backward",
+          "bce_loss_forward",
+          "bce_with_logits_backward",
+          "bce_with_logits_forward",
           "broadcast_div_backward",
           "broadcast_div_forward",
           "broadcast_sub_backward",
@@ -132,11 +140,15 @@
       },
       "wgpu": {
         "crate": "ojas-wgpu",
-        "implemented": 155,
+        "implemented": 149,
         "refusing_defaults": [
           "abs_backward",
           "abs_forward",
           "adagrad_step",
+          "bce_loss_backward",
+          "bce_loss_forward",
+          "bce_with_logits_backward",
+          "bce_with_logits_forward",
           "broadcast_div_backward",
           "broadcast_div_forward",
           "broadcast_sub_backward",
@@ -173,6 +185,10 @@
           "adamw_step_scaled",
           "autocast_mode",
           "autocast_region",
+          "bce_loss_backward",
+          "bce_loss_forward",
+          "bce_with_logits_backward",
+          "bce_with_logits_forward",
           "broadcast_div_backward",
           "broadcast_div_forward",
           "broadcast_sub_backward",
@@ -230,9 +246,7 @@
       "bce_loss_backward",
       "bce_loss_forward",
       "bce_with_logits_backward",
-      "bce_with_logits_backward_opts",
       "bce_with_logits_forward",
-      "bce_with_logits_forward_opts",
       "broadcast_add_backward",
       "broadcast_add_forward",
       "broadcast_div_backward",
@@ -353,7 +367,7 @@
       "to_fp8_e4m3",
       "to_fp8_e5m2"
     ],
-    "total_methods": 202
+    "total_methods": 200
   },
   "dtype": {
     "non_exhaustive": true,

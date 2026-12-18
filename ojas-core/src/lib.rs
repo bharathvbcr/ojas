@@ -94,11 +94,11 @@ pub use autocast::{AutocastClass, SAM_AUTOCAST_POLICY};
 pub use backend::{
     AdagradBatchEntry, AdagradConfig, AdamBatchEntry, AdamConfig, AdamWBatchEntry, AdamWConfig,
     AdamWScalars, AffineGrad, AttentionGrad, AttentionOpts, Backend, BackendCapabilities,
-    BackendCore, BackendFloat, BackendId, BackendInt, BackendModule, BackendOptim,
-    BceWithLogitsOptions, CeChunk, CeGrads, GatedRmsGrad, GdnDecayGrad, GdnForward, GdnGrad,
-    GdnInputs, GemmProvider, LinearCe, MuonNs5Config, Ns5Precision, Numerics, OptimizerKind,
-    PerHeadGateGrad, RMSpropBatchEntry, RMSpropConfig, Reduction, RmspropConfig, SgdConfig,
-    ValueResidualGrad, BACKEND_METHODS, BACKEND_OP_METHODS,
+    BackendCore, BackendFloat, BackendId, BackendInt, BackendModule, BackendOptim, CeChunk,
+    CeGrads, GatedRmsGrad, GdnDecayGrad, GdnForward, GdnGrad, GdnInputs, GemmProvider, LinearCe,
+    MuonNs5Config, Ns5Precision, Numerics, OptimizerKind, PerHeadGateGrad, RMSpropBatchEntry,
+    RMSpropConfig, RmspropConfig, SgdConfig, ValueResidualGrad, BACKEND_METHODS,
+    BACKEND_OP_METHODS,
 };
 pub use batch_norm::{BatchNormOut, RunningStats};
 pub use budget::{Budget, BudgetTrimHandler, Reservation, Scratch};

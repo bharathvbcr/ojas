@@ -619,14 +619,6 @@ enum Rec<B: Backend> {
         logits: usize,
         target: usize,
     },
-    BceWithLogitsOpts {
-        logits: usize,
-        target: usize,
-        pos_weight: Option<Tensor>,
-        weight: Option<Tensor>,
-        reduction: ojas_core::Reduction,
-        validate_target: bool,
-    },
     LogSigmoid {
         x: usize,
     },
@@ -1138,21 +1130,6 @@ impl<B: Backend> Clone for Rec<B> {
                 logits: *logits,
                 target: *target,
             },
-            Rec::BceWithLogitsOpts {
-                logits,
-                target,
-                pos_weight,
-                weight,
-                reduction,
-                validate_target,
-            } => Rec::BceWithLogitsOpts {
-                logits: *logits,
-                target: *target,
-                pos_weight: pos_weight.clone(),
-                weight: weight.clone(),
-                reduction: *reduction,
-                validate_target: *validate_target,
-            },
             Rec::LogSigmoid { x } => Rec::LogSigmoid { x: *x },
             Rec::KlDiv { log_probs, targets } => Rec::KlDiv {
                 log_probs: *log_probs,
@@ -1561,21 +1538,6 @@ impl<B: Backend> Rec<B> {
             Rec::BceWithLogits { logits, target } => Rec::BceWithLogits {
                 logits: m(logits),
                 target: m(target),
-            },
-            Rec::BceWithLogitsOpts {
-                logits,
-                target,
-                pos_weight,
-                weight,
-                reduction,
-                validate_target,
-            } => Rec::BceWithLogitsOpts {
-                logits: m(logits),
-                target: m(target),
-                pos_weight,
-                weight,
-                reduction,
-                validate_target,
             },
             Rec::LogSigmoid { x } => Rec::LogSigmoid { x: m(x) },
             Rec::KlDiv { log_probs, targets } => Rec::KlDiv {
@@ -2836,31 +2798,6 @@ impl<B: Backend> Tape<B> {
         self.record(Rec::BceWithLogits { logits, target })
     }
 
-    /// Weighted, masked, and reduced fused binary cross-entropy with logits
-    /// ([`ojas_core::BackendModule::bce_with_logits_forward_opts`]).
-    pub fn bce_with_logits_opts(
-        &mut self,
-        logits: Var,
-        target: Var,
-        pos_weight: Option<Tensor>,
-        weight: Option<Tensor>,
-        reduction: ojas_core::Reduction,
-        validate_target: bool,
-    ) -> Result<Var, OjasError> {
-        let logits = self.index(logits, "Tape::bce_with_logits_opts")?;
-        let target = self.index(target, "Tape::bce_with_logits_opts")?;
-        let pos_weight = pos_weight.map(|t| self.place(t)).transpose()?;
-        let weight = weight.map(|t| self.place(t)).transpose()?;
-        self.record(Rec::BceWithLogitsOpts {
-            logits,
-            target,
-            pos_weight,
-            weight,
-            reduction,
-            validate_target,
-        })
-    }
-
     /// Elementwise numerically stable `log(sigmoid(x))`
     /// ([`ojas_core::BackendModule::log_sigmoid_forward`]).
     pub fn log_sigmoid(&mut self, x: Var) -> Result<Var, OjasError> {
@@ -3638,33 +3575,6 @@ impl<B: Backend> Tape<B> {
             Rec::BceLoss { pred, target } => (be.bce_loss_forward(&v[pred], &v[target])?, rec),
             Rec::BceWithLogits { logits, target } => {
                 (be.bce_with_logits_forward(&v[logits], &v[target])?, rec)
-            }
-            Rec::BceWithLogitsOpts {
-                logits,
-                target,
-                pos_weight,
-                weight,
-                reduction,
-                validate_target,
-            } => {
-                let opts = ojas_core::BceWithLogitsOptions {
-                    pos_weight: pos_weight.as_ref(),
-                    weight: weight.as_ref(),
-                    reduction,
-                    validate_target,
-                };
-                let y = be.bce_with_logits_forward_opts(&v[logits], &v[target], opts)?;
-                (
-                    y,
-                    Rec::BceWithLogitsOpts {
-                        logits,
-                        target,
-                        pos_weight,
-                        weight,
-                        reduction,
-                        validate_target,
-                    },
-                )
             }
             Rec::LogSigmoid { x } => (be.log_sigmoid_forward(&v[x])?, rec),
             Rec::KlDiv { log_probs, targets } => {
@@ -5123,31 +5033,6 @@ impl<B: Backend> Tape<B> {
                     .bce_with_logits_backward(&self.values[logits], &self.values[target])?;
                 let scaled = self.scale_loss_grad(raw, grad, seed)?;
                 self.acc(logits, scaled)
-            }
-            Rec::BceWithLogitsOpts {
-                logits,
-                target,
-                pos_weight,
-                weight,
-                reduction,
-                validate_target,
-            } => {
-                if !matches!(reduction, ojas_core::Reduction::None) {
-                    require_scalar(grad)?;
-                }
-                let opts = ojas_core::BceWithLogitsOptions {
-                    pos_weight: pos_weight.as_ref(),
-                    weight: weight.as_ref(),
-                    reduction,
-                    validate_target,
-                };
-                let gx = self.backend.bce_with_logits_backward_opts(
-                    &self.values[logits],
-                    &self.values[target],
-                    grad,
-                    opts,
-                )?;
-                self.acc(logits, gx)
             }
             Rec::LogSigmoid { x } => {
                 let xv = self.values[x].clone();

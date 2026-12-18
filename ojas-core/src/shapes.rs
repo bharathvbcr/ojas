@@ -116,8 +116,6 @@ const BCE_LOSS_FORWARD: &str = "bce_loss_forward";
 const BCE_LOSS_BACKWARD: &str = "bce_loss_backward";
 const BCE_WITH_LOGITS_FORWARD: &str = "bce_with_logits_forward";
 const BCE_WITH_LOGITS_BACKWARD: &str = "bce_with_logits_backward";
-const BCE_WITH_LOGITS_FORWARD_OPTS: &str = "bce_with_logits_forward_opts";
-const BCE_WITH_LOGITS_BACKWARD_OPTS: &str = "bce_with_logits_backward_opts";
 const LOG_SIGMOID_FORWARD: &str = "log_sigmoid_forward";
 const LOG_SIGMOID_BACKWARD: &str = "log_sigmoid_backward";
 const KL_DIV_FORWARD: &str = "kl_div_forward";
@@ -2422,121 +2420,6 @@ pub fn bce_with_logits_forward_dims(logits: &Tensor, target: &Tensor) -> Result<
 /// [`crate::BackendModule::bce_with_logits_backward`]: `logits` and `target` of one shape, `F32`.
 pub fn bce_with_logits_backward_dims(logits: &Tensor, target: &Tensor) -> Result<usize, OjasError> {
     same_shape(BCE_WITH_LOGITS_BACKWARD, &[logits, target])
-}
-
-/// How `pos_weight` indexes into `logits` in weighted BCE with logits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PosWeightMode {
-    /// No `pos_weight` tensor (equivalent to `1.0`).
-    None,
-    /// Scalar `[1]` broadcast across every element.
-    Scalar,
-    /// Trailing dimension `[C]` where `C == logits.shape().last()`, indexed by `i % C`.
-    Trailing(usize),
-    /// Exact same shape as `logits`, indexed elementwise by `i`.
-    Elementwise,
-}
-
-/// Validated geometry for [`crate::BackendModule::bce_with_logits_forward_opts`]
-/// and [`crate::BackendModule::bce_with_logits_backward_opts`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BceWithLogitsDims {
-    /// Total number of elements in `logits` and `target`.
-    pub elems: usize,
-    /// Indexing mode for optional `pos_weight`.
-    pub pos_weight_mode: PosWeightMode,
-    /// Whether a per-element `weight` tensor was supplied.
-    pub has_weight: bool,
-    /// Requested reduction mode.
-    pub reduction: crate::Reduction,
-    /// Whether `[0, 1]` target range validation is enabled.
-    pub validate_target: bool,
-}
-
-fn validate_bce_opts_common(
-    op: &'static str,
-    logits: &Tensor,
-    target: &Tensor,
-    opts: crate::BceWithLogitsOptions<'_>,
-) -> Result<BceWithLogitsDims, OjasError> {
-    let elems = same_shape(op, &[logits, target])?;
-    let pos_weight_mode = match opts.pos_weight {
-        None => PosWeightMode::None,
-        Some(pw) => {
-            f32_operands(op, &[pw])?;
-            let pw_shape = pw.shape();
-            let l_shape = logits.shape();
-            if pw_shape == l_shape {
-                PosWeightMode::Elementwise
-            } else if pw_shape == [1] {
-                PosWeightMode::Scalar
-            } else if pw_shape.len() == 1 && l_shape.last().copied() == Some(pw_shape[0]) {
-                PosWeightMode::Trailing(pw_shape[0])
-            } else {
-                return Err(refuse(
-                    op,
-                    format!(
-                        "pos_weight shape {pw_shape:?} must match logits {l_shape:?}, [1], or trailing dim"
-                    ),
-                ));
-            }
-        }
-    };
-    let has_weight = match opts.weight {
-        None => false,
-        Some(w) => {
-            same_shape(op, &[logits, w])?;
-            true
-        }
-    };
-    Ok(BceWithLogitsDims {
-        elems,
-        pos_weight_mode,
-        has_weight,
-        reduction: opts.reduction,
-        validate_target: opts.validate_target,
-    })
-}
-
-/// [`crate::BackendModule::bce_with_logits_forward_opts`]: validates `logits`, `target`,
-/// optional `pos_weight`, and optional `weight`.
-pub fn bce_with_logits_forward_opts_dims(
-    logits: &Tensor,
-    target: &Tensor,
-    opts: crate::BceWithLogitsOptions<'_>,
-) -> Result<BceWithLogitsDims, OjasError> {
-    validate_bce_opts_common(BCE_WITH_LOGITS_FORWARD_OPTS, logits, target, opts)
-}
-
-/// [`crate::BackendModule::bce_with_logits_backward_opts`]: validates `logits`, `target`,
-/// `grad_output` (shape `logits.shape()` for `Reduction::None`, `[1]` for `Mean`/`Sum`),
-/// optional `pos_weight`, and optional `weight`.
-pub fn bce_with_logits_backward_opts_dims(
-    logits: &Tensor,
-    target: &Tensor,
-    grad_output: &Tensor,
-    opts: crate::BceWithLogitsOptions<'_>,
-) -> Result<BceWithLogitsDims, OjasError> {
-    let dims = validate_bce_opts_common(BCE_WITH_LOGITS_BACKWARD_OPTS, logits, target, opts)?;
-    match opts.reduction {
-        crate::Reduction::None => {
-            same_shape(BCE_WITH_LOGITS_BACKWARD_OPTS, &[logits, grad_output])?;
-        }
-        crate::Reduction::Mean | crate::Reduction::Sum => {
-            f32_operands(BCE_WITH_LOGITS_BACKWARD_OPTS, &[grad_output])?;
-            if grad_output.shape() != [1] {
-                return Err(refuse(
-                    BCE_WITH_LOGITS_BACKWARD_OPTS,
-                    format!(
-                        "grad_output shape {:?} must be [1] for {:?} reduction",
-                        grad_output.shape(),
-                        opts.reduction
-                    ),
-                ));
-            }
-        }
-    }
-    Ok(dims)
 }
 
 /// [`crate::BackendModule::log_sigmoid_forward`]: `input` is `F32`, non-empty.

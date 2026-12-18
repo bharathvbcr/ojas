@@ -4,21 +4,18 @@
 //! `ojas-kernels/src/wgsl/generated_math.wgsl` (`WgslModule::GeneratedMath`).
 
 use ojas_core::shapes::{
-    bce_loss_backward_dims, bce_loss_forward_dims, bce_with_logits_backward_dims,
-    bce_with_logits_backward_opts_dims, bce_with_logits_forward_dims,
-    bce_with_logits_forward_opts_dims, div_backward_dims, div_forward_dims, dropout_backward_dims,
-    dropout_forward_dims, exp_backward_dims, exp_forward_dims, huber_loss_backward_dims,
-    huber_loss_forward_dims, l1_loss_backward_dims, l1_loss_forward_dims, log_backward_dims,
-    log_forward_dims, log_sigmoid_backward_dims, log_sigmoid_forward_dims, mse_loss_backward_dims,
+    div_backward_dims, div_forward_dims, dropout_backward_dims, dropout_forward_dims,
+    exp_backward_dims, exp_forward_dims, huber_loss_backward_dims, huber_loss_forward_dims,
+    l1_loss_backward_dims, l1_loss_forward_dims, log_backward_dims, log_forward_dims,
+    log_sigmoid_backward_dims, log_sigmoid_forward_dims, mse_loss_backward_dims,
     mse_loss_forward_dims, pow_backward_dims, pow_forward_dims, sqrt_backward_dims,
-    sqrt_forward_dims, sub_backward_dims, sub_forward_dims, PosWeightMode,
+    sqrt_forward_dims, sub_backward_dims, sub_forward_dims,
 };
-use ojas_core::{mix_seed_stream, BceWithLogitsOptions, OjasError, Reduction, Tensor};
+use ojas_core::{mix_seed_stream, OjasError, Tensor};
 use ojas_kernels::WgslModule;
 
 use super::{
-    bind, k, shape, u, Kernel, Op, WgpuBackend, BCE_LOGITS_B, BCE_LOGITS_F, BCE_LOGITS_OPTS_B,
-    BCE_LOGITS_OPTS_F, BCE_LOSS_B, BCE_LOSS_F, DIV_B, DIV_F, DROPOUT_B, DROPOUT_F, EXP_B, EXP_F,
+    bind, k, shape, u, Kernel, Op, WgpuBackend, DIV_B, DIV_F, DROPOUT_B, DROPOUT_F, EXP_B, EXP_F,
     HUBER_B, HUBER_F, L1_B, L1_F, LOG_B, LOG_F, LOG_SIGMOID_B, LOG_SIGMOID_F, MSE_B, MSE_F, POW_B,
     POW_F, SQRT_B, SQRT_F, SUB_B, SUB_F,
 };
@@ -116,28 +113,6 @@ const GEN_REDUCE_MEAN_FINISH: Kernel = k(
     &[R(2), W(5)],
 );
 
-const BCE_LOSS_FWD_PARTIAL: Kernel = k(
-    WgslModule::Loss,
-    "bce_loss_fwd_partial",
-    &[R(2), R(7), W(6)],
-);
-const BCE_LOSS_BWD_K: Kernel = k(WgslModule::Loss, "bce_loss_bwd", &[R(2), R(7), W(6)]);
-const BCE_LOGITS_FWD_ELEM: Kernel = k(
-    WgslModule::Loss,
-    "bce_logits_fwd_elem",
-    &[R(2), R(7), R(8), R(9), W(6)],
-);
-const BCE_LOGITS_FWD_PARTIAL: Kernel = k(
-    WgslModule::Loss,
-    "bce_logits_fwd_partial",
-    &[R(2), R(7), R(8), R(9), W(6)],
-);
-const BCE_REDUCE_FINISH: Kernel = k(WgslModule::Loss, "bce_reduce_finish", &[R(2), W(6)]);
-const BCE_LOGITS_BWD_K: Kernel = k(
-    WgslModule::Loss,
-    "bce_logits_bwd",
-    &[R(2), R(7), R(8), R(9), R(10), W(6)],
-);
 const LOG_SIGMOID_FWD_K: Kernel = k(WgslModule::Loss, "log_sigmoid_fwd", &[R(2), W(6)]);
 const LOG_SIGMOID_BWD_K: Kernel = k(WgslModule::Loss, "log_sigmoid_bwd", &[R(2), R(7), W(6)]);
 
@@ -441,266 +416,6 @@ impl WgpuBackend {
             &[delta.to_bits(), inv_n.to_bits()],
         )?;
         out.pop().ok_or_else(|| shape(op, "no output"))
-    }
-
-    pub(super) fn bce_loss_forward_impl(
-        &self,
-        pred: &Tensor,
-        target: &Tensor,
-    ) -> Result<Tensor, OjasError> {
-        let op = BCE_LOSS_F;
-        bce_loss_forward_dims(pred, target)?;
-        let pv = self.placed(op, pred)?;
-        let tv = self.placed(op, target)?;
-        let n = pv.elems;
-        let chunks = n.div_ceil(GEN_CHUNK);
-        let grid = self.groups(chunks)?;
-        let (out_t, out_b) = self.out(op, &[1])?;
-        let mut job = self.job(op);
-        let pb = bind(op, &mut job, &pv)?;
-        let tb = bind(op, &mut job, &tv)?;
-        let part = job.scratch((chunks as u64) * 4)?;
-        job.dispatch(
-            &BCE_LOSS_FWD_PARTIAL,
-            &[u(op, n)?],
-            &[&pb, &tb, &part],
-            grid,
-        )?;
-        job.dispatch(
-            &BCE_REDUCE_FINISH,
-            &[u(op, chunks)?, (n as f32).to_bits()],
-            &[&part, &out_b],
-            (1, 1, 1),
-        )?;
-        job.commit()?;
-        Ok(out_t)
-    }
-
-    pub(super) fn bce_loss_backward_impl(
-        &self,
-        pred: &Tensor,
-        target: &Tensor,
-    ) -> Result<Tensor, OjasError> {
-        let op = BCE_LOSS_B;
-        bce_loss_backward_dims(pred, target)?;
-        let pv = self.placed(op, pred)?;
-        let tv = self.placed(op, target)?;
-        let n = pv.elems;
-        let grid = self.groups(n.div_ceil(256))?;
-        let (out_t, out_b) = self.out(op, pred.shape())?;
-        let inv_n = (1.0f64 / n as f64) as f32;
-        let mut job = self.job(op);
-        let pb = bind(op, &mut job, &pv)?;
-        let tb = bind(op, &mut job, &tv)?;
-        job.dispatch(
-            &BCE_LOSS_BWD_K,
-            &[u(op, n)?, inv_n.to_bits()],
-            &[&pb, &tb, &out_b],
-            grid,
-        )?;
-        job.commit()?;
-        Ok(out_t)
-    }
-
-    pub(super) fn bce_with_logits_forward_impl(
-        &self,
-        logits: &Tensor,
-        target: &Tensor,
-    ) -> Result<Tensor, OjasError> {
-        let op = BCE_LOGITS_F;
-        bce_with_logits_forward_dims(logits, target)?;
-        self.bce_with_logits_forward_dispatch(op, logits, target, BceWithLogitsOptions::default())
-    }
-
-    pub(super) fn bce_with_logits_backward_impl(
-        &self,
-        logits: &Tensor,
-        target: &Tensor,
-    ) -> Result<Tensor, OjasError> {
-        let op = BCE_LOGITS_B;
-        bce_with_logits_backward_dims(logits, target)?;
-        self.bce_with_logits_backward_dispatch(
-            op,
-            logits,
-            target,
-            None,
-            BceWithLogitsOptions::default(),
-        )
-    }
-
-    pub(super) fn bce_with_logits_forward_opts_impl(
-        &self,
-        logits: &Tensor,
-        target: &Tensor,
-        opts: BceWithLogitsOptions<'_>,
-    ) -> Result<Tensor, OjasError> {
-        let op = BCE_LOGITS_OPTS_F;
-        bce_with_logits_forward_opts_dims(logits, target, opts)?;
-        self.bce_with_logits_forward_dispatch(op, logits, target, opts)
-    }
-
-    pub(super) fn bce_with_logits_backward_opts_impl(
-        &self,
-        logits: &Tensor,
-        target: &Tensor,
-        grad_output: &Tensor,
-        opts: BceWithLogitsOptions<'_>,
-    ) -> Result<Tensor, OjasError> {
-        let op = BCE_LOGITS_OPTS_B;
-        bce_with_logits_backward_opts_dims(logits, target, grad_output, opts)?;
-        self.bce_with_logits_backward_dispatch(op, logits, target, Some(grad_output), opts)
-    }
-
-    fn bce_with_logits_forward_dispatch(
-        &self,
-        op: Op,
-        logits: &Tensor,
-        target: &Tensor,
-        opts: BceWithLogitsOptions<'_>,
-    ) -> Result<Tensor, OjasError> {
-        let dims = bce_with_logits_forward_opts_dims(logits, target, opts)?;
-        let xv = self.placed(op, logits)?;
-        let tv = self.placed(op, target)?;
-        let pwv = opts.pos_weight.map(|t| self.placed(op, t)).transpose()?;
-        let wv = opts.weight.map(|t| self.placed(op, t)).transpose()?;
-        let (pw_mode, pw_stride) = match dims.pos_weight_mode {
-            PosWeightMode::None => (0u32, 1u32),
-            PosWeightMode::Scalar => (1u32, 1u32),
-            PosWeightMode::Trailing(c) => (2u32, u(op, c)?),
-            PosWeightMode::Elementwise => (3u32, 1u32),
-        };
-        let has_weight = u32::from(dims.has_weight);
-        let validate_target = u32::from(dims.validate_target);
-        let n = dims.elems;
-        let words = [u(op, n)?, pw_mode, pw_stride, has_weight, validate_target];
-
-        match dims.reduction {
-            Reduction::None => {
-                let grid = self.groups(n.div_ceil(256))?;
-                let (out_t, out_b) = self.out(op, logits.shape())?;
-                let mut job = self.job(op);
-                let xb = bind(op, &mut job, &xv)?;
-                let tb = bind(op, &mut job, &tv)?;
-                let pwb = match &pwv {
-                    Some(v) => bind(op, &mut job, v)?,
-                    None => xb.clone(),
-                };
-                let wb = match &wv {
-                    Some(v) => bind(op, &mut job, v)?,
-                    None => xb.clone(),
-                };
-                job.dispatch(
-                    &BCE_LOGITS_FWD_ELEM,
-                    &words,
-                    &[&xb, &tb, &pwb, &wb, &out_b],
-                    grid,
-                )?;
-                job.commit()?;
-                Ok(out_t)
-            }
-            Reduction::Mean | Reduction::Sum => {
-                let chunks = n.div_ceil(GEN_CHUNK);
-                let grid = self.groups(chunks)?;
-                let (out_t, out_b) = self.out(op, &[1])?;
-                let mut job = self.job(op);
-                let xb = bind(op, &mut job, &xv)?;
-                let tb = bind(op, &mut job, &tv)?;
-                let pwb = match &pwv {
-                    Some(v) => bind(op, &mut job, v)?,
-                    None => xb.clone(),
-                };
-                let wb = match &wv {
-                    Some(v) => bind(op, &mut job, v)?,
-                    None => xb.clone(),
-                };
-                let part = job.scratch((chunks as u64) * 4)?;
-                job.dispatch(
-                    &BCE_LOGITS_FWD_PARTIAL,
-                    &words,
-                    &[&xb, &tb, &pwb, &wb, &part],
-                    grid,
-                )?;
-                let denom: f32 = match dims.reduction {
-                    Reduction::Mean => n as f32,
-                    Reduction::Sum => 1.0,
-                    Reduction::None => unreachable!(),
-                };
-                job.dispatch(
-                    &BCE_REDUCE_FINISH,
-                    &[u(op, chunks)?, denom.to_bits()],
-                    &[&part, &out_b],
-                    (1, 1, 1),
-                )?;
-                job.commit()?;
-                Ok(out_t)
-            }
-        }
-    }
-
-    fn bce_with_logits_backward_dispatch(
-        &self,
-        op: Op,
-        logits: &Tensor,
-        target: &Tensor,
-        grad_output: Option<&Tensor>,
-        opts: BceWithLogitsOptions<'_>,
-    ) -> Result<Tensor, OjasError> {
-        let dims = bce_with_logits_forward_opts_dims(logits, target, opts)?;
-        let xv = self.placed(op, logits)?;
-        let tv = self.placed(op, target)?;
-        let pwv = opts.pos_weight.map(|t| self.placed(op, t)).transpose()?;
-        let wv = opts.weight.map(|t| self.placed(op, t)).transpose()?;
-        let gv = grad_output.map(|t| self.placed(op, t)).transpose()?;
-        let (pw_mode, pw_stride) = match dims.pos_weight_mode {
-            PosWeightMode::None => (0u32, 1u32),
-            PosWeightMode::Scalar => (1u32, 1u32),
-            PosWeightMode::Trailing(c) => (2u32, u(op, c)?),
-            PosWeightMode::Elementwise => (3u32, 1u32),
-        };
-        let has_weight = u32::from(dims.has_weight);
-        let validate_target = u32::from(dims.validate_target);
-        let red_code = match dims.reduction {
-            Reduction::None => 0u32,
-            Reduction::Mean => 1u32,
-            Reduction::Sum => 2u32,
-        };
-        let n = dims.elems;
-        let inv_n = (1.0f64 / n as f64) as f32;
-        let has_go = u32::from(gv.is_some());
-        let grid = self.groups(n.div_ceil(256))?;
-        let (out_t, out_b) = self.out(op, logits.shape())?;
-        let mut job = self.job(op);
-        let xb = bind(op, &mut job, &xv)?;
-        let tb = bind(op, &mut job, &tv)?;
-        let pwb = match &pwv {
-            Some(v) => bind(op, &mut job, v)?,
-            None => xb.clone(),
-        };
-        let wb = match &wv {
-            Some(v) => bind(op, &mut job, v)?,
-            None => xb.clone(),
-        };
-        let gb = match &gv {
-            Some(v) => bind(op, &mut job, v)?,
-            None => xb.clone(),
-        };
-        job.dispatch(
-            &BCE_LOGITS_BWD_K,
-            &[
-                u(op, n)?,
-                pw_mode,
-                pw_stride,
-                has_weight,
-                validate_target,
-                red_code,
-                inv_n.to_bits(),
-                has_go,
-            ],
-            &[&xb, &tb, &pwb, &wb, &gb, &out_b],
-            grid,
-        )?;
-        job.commit()?;
-        Ok(out_t)
     }
 
     pub(super) fn log_sigmoid_forward_impl(&self, input: &Tensor) -> Result<Tensor, OjasError> {

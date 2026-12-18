@@ -1240,36 +1240,6 @@ pub struct AttentionGrad {
     pub bias: Option<Tensor>,
 }
 
-/// Reduction mode for elementwise losses such as binary cross-entropy.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum Reduction {
-    /// Return per-element losses with the same shape as the input.
-    None,
-    /// Return the scalar `[1]` arithmetic mean across all elements.
-    #[default]
-    Mean,
-    /// Return the scalar `[1]` sum across all elements.
-    Sum,
-}
-
-/// Options for weighted and reduced binary cross-entropy with logits
-/// ([`crate::BackendModule::bce_with_logits_forward_opts`] and
-/// [`crate::BackendModule::bce_with_logits_backward_opts`]).
-///
-/// Build with `..Default::default()` so fields added later do not break callers.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct BceWithLogitsOptions<'a> {
-    /// Optional positive-class weight (`F32`, shape `[1]`, `[last_dim]`, or same shape as `logits`).
-    pub pos_weight: Option<&'a Tensor>,
-    /// Optional per-element weight or mask (`F32`, same shape as `logits`).
-    pub weight: Option<&'a Tensor>,
-    /// Reduction mode (`None`, `Mean`, or `Sum`). Defaults to [`Reduction::Mean`].
-    pub reduction: Reduction,
-    /// When `true`, validate that all target values lie in `[0, 1]`, refusing
-    /// out-of-range targets with [`OjasError::OutOfRange`].
-    pub validate_target: bool,
-}
-
 /// Gradients of the value-residual blend. `lambda` is the scalar parameter.
 #[derive(Clone, Debug)]
 pub struct ValueResidualGrad {
@@ -4196,34 +4166,6 @@ pub trait BackendModule: BackendCore {
         Err(unsupported_op(self.id(), "bce_with_logits_backward"))
     }
 
-    /// Weighted, masked, and reduced numerically stable binary cross-entropy from logits.
-    /// Supports optional `pos_weight`, per-element `weight`, `Reduction::{None, Mean, Sum}`,
-    /// and optional `[0, 1]` target validation.
-    /// [`crate::shapes::bce_with_logits_forward_opts_dims`] validates.
-    fn bce_with_logits_forward_opts(
-        &self,
-        logits: &Tensor,
-        target: &Tensor,
-        opts: BceWithLogitsOptions<'_>,
-    ) -> Result<Tensor, OjasError> {
-        let _ = (logits, target, opts);
-        Err(unsupported_op(self.id(), "bce_with_logits_forward_opts"))
-    }
-
-    /// Gradient of [`Self::bce_with_logits_forward_opts`] w.r.t. `logits`, supporting both
-    /// scalar `[1]` (`Mean`/`Sum`) and unreduced (`None`) `grad_output`.
-    /// [`crate::shapes::bce_with_logits_backward_opts_dims`] validates.
-    fn bce_with_logits_backward_opts(
-        &self,
-        logits: &Tensor,
-        target: &Tensor,
-        grad_output: &Tensor,
-        opts: BceWithLogitsOptions<'_>,
-    ) -> Result<Tensor, OjasError> {
-        let _ = (logits, target, grad_output, opts);
-        Err(unsupported_op(self.id(), "bce_with_logits_backward_opts"))
-    }
-
     /// Elementwise numerically stable `log(sigmoid(x)) = min(x, 0) - ln(1 + exp(-|x|))`.
     /// [`crate::shapes::log_sigmoid_forward_dims`] validates.
     fn log_sigmoid_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
@@ -4856,8 +4798,6 @@ macro_rules! with_backend_methods {
             op fn bce_loss_backward(&self, pred: &$crate::Tensor, target: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn bce_with_logits_forward(&self, logits: &$crate::Tensor, target: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn bce_with_logits_backward(&self, logits: &$crate::Tensor, target: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
-            op fn bce_with_logits_forward_opts(&self, logits: &$crate::Tensor, target: &$crate::Tensor, opts: $crate::BceWithLogitsOptions<'_>) -> Result<$crate::Tensor, $crate::OjasError>;
-            op fn bce_with_logits_backward_opts(&self, logits: &$crate::Tensor, target: &$crate::Tensor, grad_output: &$crate::Tensor, opts: $crate::BceWithLogitsOptions<'_>) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn log_sigmoid_forward(&self, input: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn log_sigmoid_backward(&self, input: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn kl_div_forward(&self, log_probs: &$crate::Tensor, targets: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
@@ -5154,8 +5094,6 @@ macro_rules! emit_in_group {
     (module, bce_loss_backward, $($then:tt)*) => { $($then)* };
     (module, bce_with_logits_forward, $($then:tt)*) => { $($then)* };
     (module, bce_with_logits_backward, $($then:tt)*) => { $($then)* };
-    (module, bce_with_logits_forward_opts, $($then:tt)*) => { $($then)* };
-    (module, bce_with_logits_backward_opts, $($then:tt)*) => { $($then)* };
     (module, log_sigmoid_forward, $($then:tt)*) => { $($then)* };
     (module, log_sigmoid_backward, $($then:tt)*) => { $($then)* };
     (module, kl_div_forward, $($then:tt)*) => { $($then)* };
@@ -6419,8 +6357,6 @@ pub(crate) mod tests {
             op(backend.bce_loss_backward(&t, &t)),
             op(backend.bce_with_logits_forward(&t, &t)),
             op(backend.bce_with_logits_backward(&t, &t)),
-            op(backend.bce_with_logits_forward_opts(&t, &t, BceWithLogitsOptions::default())),
-            op(backend.bce_with_logits_backward_opts(&t, &t, &t, BceWithLogitsOptions::default())),
             op(backend.log_sigmoid_forward(&t)),
             op(backend.log_sigmoid_backward(&t, &t)),
             op(backend.kl_div_forward(&t, &t)),
@@ -6616,8 +6552,6 @@ pub(crate) mod tests {
             "bce_loss_backward",
             "bce_with_logits_forward",
             "bce_with_logits_backward",
-            "bce_with_logits_forward_opts",
-            "bce_with_logits_backward_opts",
             "log_sigmoid_forward",
             "log_sigmoid_backward",
             "kl_div_forward",
@@ -6899,8 +6833,6 @@ pub(crate) mod tests {
                     "bce_loss_backward",
                     "bce_with_logits_forward",
                     "bce_with_logits_backward",
-                    "bce_with_logits_forward_opts",
-                    "bce_with_logits_backward_opts",
                     "log_sigmoid_forward",
                     "log_sigmoid_backward",
                     "kl_div_forward",
@@ -7509,18 +7441,6 @@ pub(crate) mod tests {
         refused(
             backend.bce_with_logits_backward(&x, &x).map(drop),
             "bce_with_logits_backward",
-        );
-        refused(
-            backend
-                .bce_with_logits_forward_opts(&x, &x, BceWithLogitsOptions::default())
-                .map(drop),
-            "bce_with_logits_forward_opts",
-        );
-        refused(
-            backend
-                .bce_with_logits_backward_opts(&x, &x, &x, BceWithLogitsOptions::default())
-                .map(drop),
-            "bce_with_logits_backward_opts",
         );
         refused(
             backend.log_sigmoid_forward(&x).map(drop),
