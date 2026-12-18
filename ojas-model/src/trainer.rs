@@ -777,6 +777,7 @@ impl<B: Backend> Trainer<B> {
                 detail: format!("seq_len {} exceeds max_seq {}", cfg.seq_len, spec.max_seq),
             });
         }
+        let _shard_digest = bin.validate_and_sha256(spec.vocab).map_err(data_error)?;
         let sampler = SamplerConfig {
             seq_len: cfg.seq_len,
             batch: cfg.batch,

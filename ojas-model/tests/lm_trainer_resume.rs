@@ -112,7 +112,9 @@ fn batches(n: u64) -> Vec<Result<WindowBatch, TrainError>> {
 fn run(p: &mut P, dir: &Path, n_batches: u64, resume: Option<ResumeState>) -> TrainResult {
     train(
         p,
-        &mut NextToken::new(ACCUM).unwrap(),
+        &mut NextToken::new(ACCUM)
+            .unwrap()
+            .with_shard_digest("a".repeat(64)),
         batches(n_batches),
         &config_for(dir),
         &MonotonicClock::new(),
@@ -233,7 +235,9 @@ fn the_moments_survive_a_checkpoint_round_trip_through_the_provider() {
     // Resuming only to the checkpoint's own step takes no step; the loaded state is what is read.
     let r2 = train_with_after_step(
         &mut q,
-        &mut NextToken::new(ACCUM).unwrap(),
+        &mut NextToken::new(ACCUM)
+            .unwrap()
+            .with_shard_digest("a".repeat(64)),
         batches(STEPS * u64::from(ACCUM)),
         &LappiTrainConfig {
             checkpoint: None,
@@ -259,7 +263,9 @@ fn the_moments_survive_a_checkpoint_round_trip_through_the_provider() {
     let state2 = ResumeState::read(r.final_checkpoint.as_ref().unwrap()).unwrap();
     let r3 = train(
         &mut u,
-        &mut NextToken::new(ACCUM).unwrap(),
+        &mut NextToken::new(ACCUM)
+            .unwrap()
+            .with_shard_digest("a".repeat(64)),
         batches(STEPS * u64::from(ACCUM))
             .into_iter()
             .take((CKPT_EVERY as usize + 1) * ACCUM as usize),
