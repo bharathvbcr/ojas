@@ -352,6 +352,7 @@ fn small_spec() -> ModelSpec {
         rms_eps: 1e-6,
         tie_embeddings: true,
         window: None,
+        ..ModelSpec::tiny()
     }
 }
 
@@ -560,12 +561,15 @@ fn check_block_gradients(window: Option<usize>) {
         q_proj: vars[3],
         k_proj: vars[4],
         v_proj: vars[5],
+        q_bias: None,
+        k_bias: None,
+        v_bias: None,
         o_proj: vars[6],
-        q_norm: vars[7],
-        k_norm: vars[8],
-        gate_w: vars[9],
-        gate_b: vars[10],
-        vr_lambda: vars[11],
+        q_norm: Some(vars[7]),
+        k_norm: Some(vars[8]),
+        gate_w: Some(vars[9]),
+        gate_b: Some(vars[10]),
+        vr_lambda: Some(vars[11]),
         norm2: vars[12],
         ffn_gate: vars[13],
         ffn_up: vars[14],
@@ -1036,7 +1040,11 @@ fn block_with_hands_attention_the_cache_layout() {
     assert_eq!(tensor_bits(&got.raw_v), tensor_bits(&want.raw_v));
     // The v handed to attention is the blend with layer 0's raw v.
     let blended = eval
-        .vres(&want.raw_v, &l0.raw_v, &p.blocks[1].vr_lambda)
+        .vres(
+            &want.raw_v,
+            &l0.raw_v,
+            p.blocks[1].vr_lambda.as_ref().unwrap(),
+        )
         .unwrap();
     assert_eq!(
         tensor_bits(&handed_v.unwrap()),

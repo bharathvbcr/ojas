@@ -23,6 +23,7 @@ fn test_spec() -> ModelSpec {
         rope_base: 10_000.0,
         rms_eps: 1e-5,
         window: None,
+        ..ModelSpec::tiny()
     }
 }
 
