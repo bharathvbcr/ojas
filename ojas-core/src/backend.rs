@@ -74,16 +74,16 @@ pub enum BackendId {
 /// thread counts.
 ///
 /// **GPU backends under `Numerics::Exact`**:
-/// - `MetalBackend` routes only the 6 fixed-order GEMM ops (`linear_forward`,
-///   `linear_backward`, `linear_backward_input`, `linear_backward_weight`,
-///   `linear_bias_forward`, and non-depthwise `conv2d_forward`) to
-///   [`GemmProvider::TesslFixedOrder`] and fails closed with
-///   [`OjasError::Unsupported`] on every other compute op rather than silently
-///   running fast kernels. Apple GPU fixed-order GEMMs flush subnormal values
-///   (operands, products, partial sums, and results) to zero, so Metal `Exact`
-///   matches CPU `Exact` bit-for-bit only on normal values.
-/// - `CudaBackend` and `WgpuBackend` support only `Numerics::Fast` and reject
-///   `Numerics::Exact` with [`OjasError::Unsupported`].
+/// - Every GPU backend (`CudaBackend`, `MetalBackend`, `WgpuBackend`) exposes
+///   the shared [`CORE_EXACT_OPS`] baseline in [`BackendCapabilities::exact_ops`]
+///   using fixed-order, contraction-disabled kernels and fails closed with
+///   [`OjasError::Unsupported`] on any op outside its `exact_ops`.
+/// - `CudaBackend` compiles exact kernels with `--ftz=false` and reports
+///   [`SubnormalMode::Preserve`], matching CPU `Exact` bit-for-bit across all
+///   values.
+/// - `MetalBackend` (Apple GPU hardware FTZ) and `WgpuBackend` (portable WGSL
+///   FTZ) report [`SubnormalMode::FlushToZero`], matching CPU `Exact`
+///   bit-for-bit on all normal values.
 ///
 /// `Fast` may fuse multiply-adds, use SIMD intrinsics or a vendor BLAS, and
 /// reorder within a reduction; the bits still must not depend on the thread
@@ -115,6 +115,45 @@ pub enum SubnormalMode {
     #[default]
     FlushToZero,
 }
+
+/// Shared baseline of core transformer training ops that every backend
+/// supporting [`Numerics::Exact`] (CPU, CUDA, Metal, and wgpu) must cover in
+/// [`BackendCapabilities::exact_ops`].
+///
+/// Covers linear/GEMM, RMSNorm, softmax, elementwise activations/binary ops,
+/// cross-entropy loss, causal scaled dot-product attention (forward and
+/// backward), and AdamW optimizer steps. Any op outside a backend's
+/// `exact_ops` must fail closed with [`OjasError::Unsupported`] under
+/// [`Numerics::Exact`].
+pub const CORE_EXACT_OPS: &[&str] = &[
+    "linear_forward",
+    "linear_backward",
+    "linear_backward_input",
+    "linear_backward_weight",
+    "linear_bias_forward",
+    "linear_accumulate",
+    "rms_norm_forward",
+    "rms_norm_backward",
+    "softmax_forward",
+    "softmax_backward",
+    "relu_forward",
+    "relu_backward",
+    "silu_forward",
+    "silu_backward",
+    "sigmoid_forward",
+    "sigmoid_backward",
+    "mul_forward",
+    "mul_backward",
+    "residual_add_forward",
+    "residual_add_backward",
+    "scale_forward",
+    "cross_entropy_mean_forward",
+    "cross_entropy_mean_backward",
+    "causal_sdpa_forward",
+    "causal_sdpa_backward",
+    "adamw_step",
+    "adamw_step_scaled",
+];
 
 /// Machine-readable per-op support and [`Numerics::Exact`] coverage for a
 /// backend.
