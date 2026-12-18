@@ -688,6 +688,22 @@ fn every_sam_op_matches_cpu_on_wgpu() {
         );
         record("huber_loss_backward");
 
+        // log_sigmoid parity against CPU.
+        let hgo_elem = host(91, &[2, 8]);
+        let dgo_elem = up(&hgo_elem);
+        close(
+            "log_sigmoid_forward",
+            &g.log_sigmoid_forward(&da).unwrap(),
+            &c.log_sigmoid_forward(&ha).unwrap(),
+        );
+        record("log_sigmoid_forward");
+        close(
+            "log_sigmoid_backward",
+            &g.log_sigmoid_backward(&da, &dgo_elem).unwrap(),
+            &c.log_sigmoid_backward(&ha, &hgo_elem).unwrap(),
+        );
+        record("log_sigmoid_backward");
+
         // log_softmax
         let clsm = c.log_softmax_forward(&hx).unwrap();
         let glsm = g.log_softmax_forward(&x).unwrap();
@@ -818,20 +834,6 @@ fn every_sam_op_matches_cpu_on_wgpu() {
                 .unwrap(),
         );
         record("bce_with_logits_with_opts_backward");
-
-        // log_sigmoid
-        close(
-            "log_sigmoid_forward",
-            &g.log_sigmoid_forward(&x).unwrap(),
-            &c.log_sigmoid_forward(&hx).unwrap(),
-        );
-        record("log_sigmoid_forward");
-        close(
-            "log_sigmoid_backward",
-            &g.log_sigmoid_backward(&x, &dtarg).unwrap(),
-            &c.log_sigmoid_backward(&hx, &htarg).unwrap(),
-        );
-        record("log_sigmoid_backward");
 
         // kl_div
         close(

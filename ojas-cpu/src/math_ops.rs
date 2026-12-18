@@ -1370,12 +1370,7 @@ pub(crate) fn log_sigmoid_forward(
 ) -> Result<Tensor, OjasError> {
     unary_map(op, budget, exec, shape, input, |x| {
         let xd = f64::from(x);
-        let y = if xd >= 0.0 {
-            -log1p_f64(exp_f64(-xd))
-        } else {
-            xd - log1p_f64(exp_f64(xd))
-        };
-        y as f32
+        (xd.min(0.0) - log1p_f64(exp_f64(-xd.abs()))) as f32
     })
 }
 
@@ -1389,11 +1384,11 @@ pub(crate) fn log_sigmoid_backward(
 ) -> Result<Tensor, OjasError> {
     binary_map(op, budget, exec, shape, input, grad_output, |x, g| {
         let xd = f64::from(x);
-        let sig_neg = if xd >= 0.0 {
+        let sig_neg = if xd <= 0.0 {
+            1.0 / (1.0 + exp_f64(xd))
+        } else {
             let e = exp_f64(-xd);
             e / (1.0 + e)
-        } else {
-            1.0 / (1.0 + exp_f64(xd))
         };
         (f64::from(g) * sig_neg) as f32
     })
