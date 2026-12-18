@@ -5616,13 +5616,17 @@ impl BackendModule for MetalBackend {
         mse_loss_forward_dims(pred, target)?;
         let (p, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
         let chunks = pred.num_elements()?.div_ceil(4096);
+        let scratch = chunks
+            .checked_add(1)
+            .ok_or_else(|| metal_err(format!("{OP}: scratch size overflows")))?;
         self.one(
             OP,
             &[1],
-            chunks,
+            scratch,
             Cmd::GenLossReduce {
                 op: OP,
                 partial_kernel: "ojas_gen_mse_loss_fwd_partial",
+                loss_kind: 0,
                 pred: p,
                 target: t,
                 extra: None,
@@ -5656,13 +5660,17 @@ impl BackendModule for MetalBackend {
         l1_loss_forward_dims(pred, target)?;
         let (p, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
         let chunks = pred.num_elements()?.div_ceil(4096);
+        let scratch = chunks
+            .checked_add(1)
+            .ok_or_else(|| metal_err(format!("{OP}: scratch size overflows")))?;
         self.one(
             OP,
             &[1],
-            chunks,
+            scratch,
             Cmd::GenLossReduce {
                 op: OP,
                 partial_kernel: "ojas_gen_l1_loss_fwd_partial",
+                loss_kind: 1,
                 pred: p,
                 target: t,
                 extra: None,
@@ -5701,13 +5709,17 @@ impl BackendModule for MetalBackend {
         huber_loss_forward_dims(pred, target, delta)?;
         let (p, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
         let chunks = pred.num_elements()?.div_ceil(4096);
+        let scratch = chunks
+            .checked_add(1)
+            .ok_or_else(|| metal_err(format!("{OP}: scratch size overflows")))?;
         self.one(
             OP,
             &[1],
-            chunks,
+            scratch,
             Cmd::GenLossReduce {
                 op: OP,
                 partial_kernel: "ojas_gen_huber_loss_fwd_partial",
+                loss_kind: 2,
                 pred: p,
                 target: t,
                 extra: Some(delta),

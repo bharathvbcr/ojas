@@ -14,7 +14,7 @@ use std::fmt::Write;
 
 use crate::ir::{
     BinaryOp, BroadcastOp, BufferAccess, Expr, KernelKind, KernelSpec, ReduceKind, ScalarType,
-    Stmt, UnaryOp,
+    ScaledLossKind, Stmt, UnaryOp,
 };
 
 /// `2^(j/256)` for `j in 0..256` as `(hi_bits, lo_bits)`, matching `ojas-core/src/exp2_j256.rs`.
@@ -286,6 +286,10 @@ pub fn emit_cuda(specs: &[KernelSpec]) -> String {
                 has_block_reduce = true;
                 emit_block_reduce_cuda(&mut out, spec, map_stmts, term);
             }
+            KernelKind::BlockReduceMaxScaledMean { loss } => {
+                has_block_reduce = true;
+                emit_block_reduce_max_scaled_cuda(&mut out, spec, *loss);
+            }
             KernelKind::BroadcastForward { op } => {
                 emit_broadcast_fwd_cuda(&mut out, spec, *op);
             }
@@ -347,7 +351,7 @@ pub fn cuda_entry_names(specs: &[KernelSpec]) -> Vec<String> {
             continue;
         }
         match &spec.kind {
-            KernelKind::BlockReduceMean { .. } => {
+            KernelKind::BlockReduceMean { .. } | KernelKind::BlockReduceMaxScaledMean { .. } => {
                 has_block_reduce = true;
                 names.push(format!("qd_gen_{}_partial_f32", spec.kernel_name));
             }
@@ -468,6 +472,95 @@ fn emit_block_reduce_cuda(out: &mut String, spec: &KernelSpec, map_stmts: &[Stmt
     writeln!(out, "            float t_val = {term_expr};").unwrap();
     writeln!(out, "            qd_check_out(t_val, fault, code);").unwrap();
     writeln!(out, "            acc += (double)t_val;").unwrap();
+    writeln!(out, "        }}").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "    sh[tid] = acc;").unwrap();
+    writeln!(out, "    __syncthreads();").unwrap();
+    writeln!(out, "    for (unsigned int s = 128u; s > 0u; s >>= 1u) {{").unwrap();
+    writeln!(out, "        if (tid < s) sh[tid] += sh[tid + s];").unwrap();
+    writeln!(out, "        __syncthreads();").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "    if (tid == 0u) {{").unwrap();
+    writeln!(out, "        y0[grp] = sh[0];").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "}}\n").unwrap();
+}
+
+fn emit_block_reduce_max_scaled_cuda(out: &mut String, spec: &KernelSpec, loss: ScaledLossKind) {
+    writeln!(
+        out,
+        "// {} (stage 1 f64 partial): {}",
+        spec.op_name, spec.doc
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "extern \"C\" __global__ void qd_gen_{}_partial_f32(",
+        spec.kernel_name
+    )
+    .unwrap();
+    for buf in &spec.buffers {
+        match buf.access {
+            BufferAccess::Read => writeln!(out, "    const float* {},", buf.name).unwrap(),
+            BufferAccess::Write => writeln!(out, "    double* {},", buf.name).unwrap(),
+        }
+    }
+    for p in &spec.params {
+        let ty = match p.ty {
+            ScalarType::F32 => "float",
+            ScalarType::U32 => "unsigned int",
+            other => panic!("unsupported CUDA param type {other:?}"),
+        };
+        writeln!(out, "    {ty} p_{},", p.name).unwrap();
+    }
+    writeln!(
+        out,
+        "    unsigned long long n, unsigned int* fault, unsigned int code)"
+    )
+    .unwrap();
+    writeln!(out, "{{").unwrap();
+    writeln!(out, "    __shared__ double sh[256];").unwrap();
+    writeln!(
+        out,
+        "    unsigned long long grp = (unsigned long long)blockIdx.x;"
+    )
+    .unwrap();
+    writeln!(out, "    unsigned int tid = threadIdx.x;").unwrap();
+    writeln!(out, "    unsigned long long start = grp * 4096ULL;").unwrap();
+    writeln!(out, "    double acc = 0.0;").unwrap();
+    writeln!(
+        out,
+        "    for (unsigned long long j = 0ULL; j < 16ULL; ++j) {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "        unsigned long long i = start + j * 256ULL + (unsigned long long)tid;"
+    )
+    .unwrap();
+    writeln!(out, "        if (i < n) {{").unwrap();
+    writeln!(out, "            const float p = x0[i];").unwrap();
+    writeln!(out, "            const float t = x1[i];").unwrap();
+    writeln!(out, "            qd_check_out(p, fault, code);").unwrap();
+    writeln!(out, "            qd_check_out(t, fault, code);").unwrap();
+    writeln!(out, "            const double d = (double)p - (double)t;").unwrap();
+    match loss {
+        ScaledLossKind::Mse => {
+            writeln!(out, "            acc += d * d;").unwrap();
+        }
+        ScaledLossKind::L1 => {
+            writeln!(out, "            acc += (d < 0.0) ? -d : d;").unwrap();
+        }
+        ScaledLossKind::Huber => {
+            writeln!(out, "            const double a = (d < 0.0) ? -d : d;").unwrap();
+            writeln!(out, "            const double dd = (double)p_delta;").unwrap();
+            writeln!(
+                out,
+                "            acc += (a <= dd) ? (0.5 * a * a) : (dd * (a - 0.5 * dd));"
+            )
+            .unwrap();
+        }
+    }
     writeln!(out, "        }}").unwrap();
     writeln!(out, "    }}").unwrap();
     writeln!(out, "    sh[tid] = acc;").unwrap();
@@ -816,6 +909,7 @@ fn fmt_expr_cuda(expr: &Expr) -> String {
                 UnaryOp::Tanh => format!("qd_gen_tanh({x})"),
                 UnaryOp::Erf => format!("qd_gen_erf({x})"),
                 UnaryOp::Not => format!("(!({x}))"),
+                UnaryOp::IsFinite => format!("qd_gen_isfinite({x})"),
             }
         }
         Expr::Binary(op, lhs, rhs) => {

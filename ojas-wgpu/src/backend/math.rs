@@ -79,7 +79,7 @@ const GEN_DROPOUT_BWD: Kernel = k(
 const GEN_MSE_PARTIAL: Kernel = k(
     WgslModule::GeneratedMath,
     "gen_mse_loss_fwd_partial",
-    &[R(2), R(3), W(5)],
+    &[R(2), R(3), R(4), W(5)],
 );
 const GEN_MSE_BWD: Kernel = k(
     WgslModule::GeneratedMath,
@@ -89,7 +89,7 @@ const GEN_MSE_BWD: Kernel = k(
 const GEN_L1_PARTIAL: Kernel = k(
     WgslModule::GeneratedMath,
     "gen_l1_loss_fwd_partial",
-    &[R(2), R(3), W(5)],
+    &[R(2), R(3), R(4), W(5)],
 );
 const GEN_L1_BWD: Kernel = k(
     WgslModule::GeneratedMath,
@@ -99,17 +99,27 @@ const GEN_L1_BWD: Kernel = k(
 const GEN_HUBER_PARTIAL: Kernel = k(
     WgslModule::GeneratedMath,
     "gen_huber_loss_fwd_partial",
-    &[R(2), R(3), W(5)],
+    &[R(2), R(3), R(4), W(5)],
 );
 const GEN_HUBER_BWD: Kernel = k(
     WgslModule::GeneratedMath,
     "gen_huber_loss_bwd",
     &[R(2), R(3), W(5)],
 );
-const GEN_REDUCE_MEAN_FINISH: Kernel = k(
+const GEN_DIFF_MAX_PARTIAL: Kernel = k(
     WgslModule::GeneratedMath,
-    "gen_reduce_mean_finish",
+    "gen_diff_max_partial",
+    &[R(2), R(3), W(5)],
+);
+const GEN_DIFF_MAX_FINISH: Kernel = k(
+    WgslModule::GeneratedMath,
+    "gen_diff_max_finish",
     &[R(2), W(5)],
+);
+const GEN_REDUCE_MAX_SCALED_FINISH: Kernel = k(
+    WgslModule::GeneratedMath,
+    "gen_reduce_max_scaled_finish",
+    &[R(2), R(3), W(5)],
 );
 
 impl WgpuBackend {
@@ -117,9 +127,10 @@ impl WgpuBackend {
         &self,
         op: Op,
         partial_kernel: &Kernel,
+        loss_kind: u32,
         pred: &Tensor,
         target: &Tensor,
-        extra: &[u32],
+        delta: Option<f32>,
     ) -> Result<Tensor, OjasError> {
         let pv = self.placed(op, pred)?;
         let tv = self.placed(op, target)?;
@@ -131,13 +142,30 @@ impl WgpuBackend {
         let pb = bind(op, &mut job, &pv)?;
         let tb = bind(op, &mut job, &tv)?;
         let part = job.scratch((chunks as u64) * 4)?;
-        let mut words = vec![u(op, n)?];
-        words.extend_from_slice(extra);
-        job.dispatch(partial_kernel, &words, &[&pb, &tb, &part], grid)?;
+        let max_buf = job.scratch(4)?;
+        let n_u32 = u(op, n)?;
+        let chunks_u32 = u(op, chunks)?;
+        job.dispatch(&GEN_DIFF_MAX_PARTIAL, &[n_u32], &[&pb, &tb, &part], grid)?;
         job.dispatch(
-            &GEN_REDUCE_MEAN_FINISH,
-            &[u(op, chunks)?, (n as f32).to_bits()],
-            &[&part, &out_b],
+            &GEN_DIFF_MAX_FINISH,
+            &[chunks_u32],
+            &[&part, &max_buf],
+            (1, 1, 1),
+        )?;
+        let mut words = vec![n_u32];
+        if let Some(d) = delta {
+            words.push(d.to_bits());
+        }
+        job.dispatch(partial_kernel, &words, &[&pb, &tb, &max_buf, &part], grid)?;
+        job.dispatch(
+            &GEN_REDUCE_MAX_SCALED_FINISH,
+            &[
+                chunks_u32,
+                (n as f32).to_bits(),
+                loss_kind,
+                delta.unwrap_or(0.0).to_bits(),
+            ],
+            &[&part, &max_buf, &out_b],
             (1, 1, 1),
         )?;
         job.commit()?;
@@ -341,7 +369,7 @@ impl WgpuBackend {
     ) -> Result<Tensor, OjasError> {
         let op = MSE_F;
         mse_loss_forward_dims(pred, target)?;
-        self.regression_loss_reduce(op, &GEN_MSE_PARTIAL, pred, target, &[])
+        self.regression_loss_reduce(op, &GEN_MSE_PARTIAL, 0, pred, target, None)
     }
 
     pub(super) fn mse_loss_backward_impl(
@@ -365,7 +393,7 @@ impl WgpuBackend {
     ) -> Result<Tensor, OjasError> {
         let op = L1_F;
         l1_loss_forward_dims(pred, target)?;
-        self.regression_loss_reduce(op, &GEN_L1_PARTIAL, pred, target, &[])
+        self.regression_loss_reduce(op, &GEN_L1_PARTIAL, 1, pred, target, None)
     }
 
     pub(super) fn l1_loss_backward_impl(
@@ -390,7 +418,7 @@ impl WgpuBackend {
     ) -> Result<Tensor, OjasError> {
         let op = HUBER_F;
         huber_loss_forward_dims(pred, target, delta)?;
-        self.regression_loss_reduce(op, &GEN_HUBER_PARTIAL, pred, target, &[delta.to_bits()])
+        self.regression_loss_reduce(op, &GEN_HUBER_PARTIAL, 2, pred, target, Some(delta))
     }
 
     pub(super) fn huber_loss_backward_impl(

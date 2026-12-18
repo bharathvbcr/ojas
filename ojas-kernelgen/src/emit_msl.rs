@@ -10,7 +10,9 @@
 
 use std::fmt::Write;
 
-use crate::ir::{BinaryOp, BufferAccess, Expr, KernelKind, KernelSpec, ScalarType, Stmt, UnaryOp};
+use crate::ir::{
+    BinaryOp, BufferAccess, Expr, KernelKind, KernelSpec, ScalarType, ScaledLossKind, Stmt, UnaryOp,
+};
 
 /// Emit the complete `generated_math.metal` shader source from the shared specs.
 pub fn emit_msl(specs: &[KernelSpec]) -> String {
@@ -63,10 +65,22 @@ pub fn emit_msl(specs: &[KernelSpec]) -> String {
              }\n\
              return total;\n\
          }\n\
+         \n\
+         inline float gen_block_max(float v, threadgroup float *sh, uint tid, uint sg, uint lane) {\n\
+             v = simd_max(v);\n\
+             if (lane == 0u) sh[sg] = v;\n\
+             threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             float peak = 0.0f;\n\
+             if (tid == 0u) {\n\
+                 for (uint k = 0u; k < GEN_THREADS / 32u; ++k) peak = fmax(peak, sh[k]);\n\
+             }\n\
+             return peak;\n\
+         }\n\
          \n",
     );
 
     let mut has_block_reduce = false;
+    let mut has_max_scaled_reduce = false;
     for spec in specs {
         if !spec.targets.msl {
             continue;
@@ -78,6 +92,10 @@ pub fn emit_msl(specs: &[KernelSpec]) -> String {
             KernelKind::BlockReduceMean { map_stmts, term } => {
                 has_block_reduce = true;
                 emit_block_reduce_msl(&mut out, spec, map_stmts, term);
+            }
+            KernelKind::BlockReduceMaxScaledMean { loss } => {
+                has_max_scaled_reduce = true;
+                emit_block_reduce_max_scaled_msl(&mut out, spec, *loss);
             }
             _ => {}
         }
@@ -108,6 +126,114 @@ pub fn emit_msl(specs: &[KernelSpec]) -> String {
                          atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);\n\
                      }\n\
                      out[0] = mean;\n\
+                 }\n\
+             }\n",
+        );
+    }
+
+    if has_max_scaled_reduce {
+        out.push_str(
+            "// Pass 1 stage 1 of two-pass max-rescaled loss reduction: max |0.5 * p - 0.5 * t| per chunk.\n\
+             kernel void ojas_gen_diff_max_partial(\n\
+                 device const float *x0 [[buffer(0)]],\n\
+                 device const float *x1 [[buffer(1)]],\n\
+                 device float *y0 [[buffer(2)]],\n\
+                 device atomic_uint *st [[buffer(3)]],\n\
+                 constant uint &n [[buffer(4)]],\n\
+                 uint tg [[threadgroup_position_in_grid]],\n\
+                 uint tid [[thread_index_in_threadgroup]],\n\
+                 uint sg [[simdgroup_index_in_threadgroup]],\n\
+                 uint lane [[thread_index_in_simdgroup]])\n\
+             {\n\
+                 threadgroup float sh[GEN_THREADS / 32u];\n\
+                 const uint start = tg * GEN_CHUNK;\n\
+                 bool bad_in = false;\n\
+                 float m_acc = 0.0f;\n\
+                 for (uint j = 0u; j < GEN_CHUNK / GEN_THREADS; ++j) {\n\
+                     const uint i = start + j * GEN_THREADS + tid;\n\
+                     if (i < n) {\n\
+                         const float p = x0[i];\n\
+                         const float t = x1[i];\n\
+                         if (!isfinite(p) || !isfinite(t)) {\n\
+                             bad_in = true;\n\
+                         } else {\n\
+                             m_acc = fmax(m_acc, fabs(0.5f * p - 0.5f * t));\n\
+                         }\n\
+                     }\n\
+                 }\n\
+                 if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);\n\
+                 float peak = gen_block_max(m_acc, sh, tid, sg, lane);\n\
+                 if (tid == 0u) {\n\
+                     y0[tg] = peak;\n\
+                 }\n\
+             }\n\
+             \n\
+             // Pass 1 stage 2 of two-pass max-rescaled loss reduction: reduce chunk maxima to scalar M.\n\
+             kernel void ojas_gen_diff_max_finish(\n\
+                 device const float *part [[buffer(0)]],\n\
+                 device float *out_max [[buffer(1)]],\n\
+                 constant uint &count [[buffer(2)]],\n\
+                 uint tid [[thread_index_in_threadgroup]],\n\
+                 uint sg [[simdgroup_index_in_threadgroup]],\n\
+                 uint lane [[thread_index_in_simdgroup]])\n\
+             {\n\
+                 threadgroup float sh[GEN_THREADS / 32u];\n\
+                 float m_acc = 0.0f;\n\
+                 for (uint j = tid; j < count; j += GEN_THREADS) {\n\
+                     m_acc = fmax(m_acc, part[j]);\n\
+                 }\n\
+                 float peak = gen_block_max(m_acc, sh, tid, sg, lane);\n\
+                 if (tid == 0u) {\n\
+                     out_max[0] = peak;\n\
+                 }\n\
+             }\n\
+             \n\
+             // Pass 2 stage 2 of two-pass max-rescaled loss reduction: sum scaled partials, divide by n, and rescale.\n\
+             // loss_kind: 0 = MSE, 1 = L1, 2 = Huber.\n\
+             kernel void ojas_gen_reduce_max_scaled_finish(\n\
+                 device const float *part [[buffer(0)]],\n\
+                 device const float *scale_buf [[buffer(1)]],\n\
+                 device float *out [[buffer(2)]],\n\
+                 device atomic_uint *st [[buffer(3)]],\n\
+                 constant uint &count [[buffer(4)]],\n\
+                 constant float &n_f32 [[buffer(5)]],\n\
+                 constant uint &loss_kind [[buffer(6)]],\n\
+                 constant float &delta [[buffer(7)]],\n\
+                 uint tid [[thread_index_in_threadgroup]],\n\
+                 uint sg [[simdgroup_index_in_threadgroup]],\n\
+                 uint lane [[thread_index_in_simdgroup]])\n\
+             {\n\
+                 threadgroup float sh[GEN_THREADS / 32u];\n\
+                 float acc = 0.0f;\n\
+                 for (uint j = tid; j < count; j += GEN_THREADS) {\n\
+                     acc += part[j];\n\
+                 }\n\
+                 float total = gen_block_sum(acc, sh, tid, sg, lane);\n\
+                 if (tid == 0u) {\n\
+                     const float m = scale_buf[0];\n\
+                     float res = 0.0f;\n\
+                     if (m > 0.0f) {\n\
+                         const float mean = precise::divide(total, n_f32);\n\
+                         if (loss_kind == 0u) {\n\
+                             const float s = 2.0f * m;\n\
+                             res = s * (s * mean);\n\
+                         } else if (loss_kind == 1u) {\n\
+                             res = (2.0f * mean) * m;\n\
+                         } else {\n\
+                             if (0.5f * delta >= m) {\n\
+                                 const float s = 2.0f * m;\n\
+                                 res = s * (s * mean);\n\
+                             } else if (delta <= 1.0f) {\n\
+                                 res = ((2.0f * delta) * mean) * m;\n\
+                             } else {\n\
+                                 res = ((2.0f * mean) * m) * delta;\n\
+                             }\n\
+                         }\n\
+                     }\n\
+                     if (!isfinite(res)) {\n\
+                         atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);\n\
+                     }\n\
+                     out[0] = res;\n\
                  }\n\
              }\n",
         );
@@ -239,6 +365,112 @@ fn emit_block_reduce_msl(out: &mut String, spec: &KernelSpec, map_stmts: &[Stmt]
     writeln!(out, "}}\n").unwrap();
 }
 
+fn emit_block_reduce_max_scaled_msl(out: &mut String, spec: &KernelSpec, loss: ScaledLossKind) {
+    writeln!(
+        out,
+        "// {} (pass 2 stage 1 max-scaled partial): {}",
+        spec.op_name, spec.doc
+    )
+    .unwrap();
+    writeln!(out, "kernel void ojas_gen_{}_partial(", spec.kernel_name).unwrap();
+    writeln!(out, "    device const float *x0 [[buffer(0)]],").unwrap();
+    writeln!(out, "    device const float *x1 [[buffer(1)]],").unwrap();
+    writeln!(out, "    device const float *scale_buf [[buffer(2)]],").unwrap();
+    writeln!(out, "    device float *y0 [[buffer(3)]],").unwrap();
+    writeln!(out, "    device atomic_uint *st [[buffer(4)]],").unwrap();
+    writeln!(out, "    constant uint &n [[buffer(5)]],").unwrap();
+    for (bidx, p) in (6usize..).zip(spec.params.iter()) {
+        let ty = match p.ty {
+            ScalarType::F32 => "float",
+            ScalarType::U32 => "uint",
+            other => panic!("unsupported MSL param type {other:?}"),
+        };
+        writeln!(out, "    constant {ty} &p_{} [[buffer({bidx})]],", p.name).unwrap();
+    }
+    writeln!(out, "    uint tg [[threadgroup_position_in_grid]],").unwrap();
+    writeln!(out, "    uint tid [[thread_index_in_threadgroup]],").unwrap();
+    writeln!(out, "    uint sg [[simdgroup_index_in_threadgroup]],").unwrap();
+    writeln!(out, "    uint lane [[thread_index_in_simdgroup]])").unwrap();
+    writeln!(out, "{{").unwrap();
+    writeln!(out, "    threadgroup float sh[GEN_THREADS / 32u];").unwrap();
+    writeln!(out, "    const uint start = tg * GEN_CHUNK;").unwrap();
+    writeln!(out, "    const float m = scale_buf[0];").unwrap();
+    writeln!(out, "    float acc = 0.0f;").unwrap();
+    writeln!(out, "    if (m > 0.0f) {{").unwrap();
+    if loss == ScaledLossKind::Huber {
+        writeln!(out, "        const float half_delta = 0.5f * p_delta;").unwrap();
+        writeln!(out, "        const bool quad_only = (half_delta >= m);").unwrap();
+        writeln!(
+            out,
+            "        const float d_scaled = quad_only ? 1.0f : precise::divide(half_delta, m);"
+        )
+        .unwrap();
+    }
+    writeln!(
+        out,
+        "        for (uint j = 0u; j < GEN_CHUNK / GEN_THREADS; ++j) {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "            const uint i = start + j * GEN_THREADS + tid;"
+    )
+    .unwrap();
+    writeln!(out, "            if (i < n) {{").unwrap();
+    writeln!(out, "                const float p = x0[i];").unwrap();
+    writeln!(out, "                const float t = x1[i];").unwrap();
+    writeln!(out, "                if (isfinite(p) && isfinite(t)) {{").unwrap();
+    writeln!(
+        out,
+        "                    const float u = precise::divide(0.5f * p - 0.5f * t, m);"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "                    const float ua = fmin(fabs(u), 1.0f);"
+    )
+    .unwrap();
+    match loss {
+        ScaledLossKind::Mse => {
+            writeln!(out, "                    acc += ua * ua;").unwrap();
+        }
+        ScaledLossKind::L1 => {
+            writeln!(out, "                    acc += ua;").unwrap();
+        }
+        ScaledLossKind::Huber => {
+            writeln!(out, "                    if (quad_only) {{").unwrap();
+            writeln!(out, "                        acc += 0.5f * (ua * ua);").unwrap();
+            writeln!(out, "                    }} else if (ua < d_scaled) {{").unwrap();
+            writeln!(
+                out,
+                "                        acc += 0.5f * ua * precise::divide(ua, d_scaled);"
+            )
+            .unwrap();
+            writeln!(out, "                    }} else {{").unwrap();
+            writeln!(out, "                        acc += ua - 0.5f * d_scaled;").unwrap();
+            writeln!(out, "                    }}").unwrap();
+        }
+    }
+    writeln!(out, "                }}").unwrap();
+    writeln!(out, "            }}").unwrap();
+    writeln!(out, "        }}").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(
+        out,
+        "    float total = gen_block_sum(acc, sh, tid, sg, lane);"
+    )
+    .unwrap();
+    writeln!(out, "    if (tid == 0u) {{").unwrap();
+    writeln!(
+        out,
+        "        if (!isfinite(total)) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);"
+    )
+    .unwrap();
+    writeln!(out, "        y0[tg] = total;").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "}}\n").unwrap();
+}
+
 fn emit_stmt_msl(out: &mut String, stmt: &Stmt, indent: &str) {
     match stmt {
         Stmt::Let { name, ty, value } => {
@@ -302,6 +534,7 @@ fn fmt_expr_msl(expr: &Expr) -> String {
                 UnaryOp::Tanh => format!("precise::tanh({x})"),
                 UnaryOp::Erf => panic!("erf not emitted in MSL target"),
                 UnaryOp::Not => format!("(!({x}))"),
+                UnaryOp::IsFinite => format!("isfinite({x})"),
             }
         }
         Expr::Binary(op, lhs, rhs) => {

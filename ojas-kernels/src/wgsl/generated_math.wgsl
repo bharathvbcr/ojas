@@ -307,25 +307,27 @@ fn gen_dropout_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups
     y0[i] = _y0_v;
 }
 
-// mse_loss_forward (stage 1 partial): Mean squared error loss reduction: mean((pred - target)^2).
+// mse_loss_forward (pass 2 stage 1 max-scaled partial): Mean squared error loss reduction: mean((pred - target)^2).
 @compute @workgroup_size(256, 1, 1)
 fn gen_mse_loss_fwd_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let group = flat_group(wg, nwg);
     let n = pw(0u);
     if (group >= chunks_of(n, GEN_CHUNK)) { return; }
     let start = group * GEN_CHUNK;
+    let m = x2[0];
     var acc = 0.0;
-    for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {
-        let i = start + j * 256u + lid.x;
-        if (i < n) {
-            let p = x0[i];
-            let t = x1[i];
-            report(p);
-            report(t);
-            let d = (p - t);
-            let t_val = (d * d);
-            report(t_val);
-            acc = acc + t_val;
+    if (m > 0.0) {
+        for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {
+            let i = start + j * 256u + lid.x;
+            if (i < n) {
+                let p = x0[i];
+                let t = x1[i];
+                if (!nonfinite(p) && !nonfinite(t)) {
+                    let u = (0.5 * p - 0.5 * t) / m;
+                    let ua = min(abs(u), 1.0);
+                    acc = acc + ua * ua;
+                }
+            }
         }
     }
     let total = tree_sum(lid.x, acc);
@@ -344,29 +346,34 @@ fn gen_mse_loss_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroup
     let t = x1[i];
     report(p);
     report(t);
-    let _y0_v = (pf(1u) * (p - t));
+    let d = (p - t);
+    let s = pf(1u);
+    let _y0_v = select(((s * p) - (s * t)), (s * d), (!nonfinite(d)));
     report(_y0_v);
     y0[i] = _y0_v;
 }
 
-// l1_loss_forward (stage 1 partial): Mean absolute error loss reduction: mean(|pred - target|).
+// l1_loss_forward (pass 2 stage 1 max-scaled partial): Mean absolute error loss reduction: mean(|pred - target|).
 @compute @workgroup_size(256, 1, 1)
 fn gen_l1_loss_fwd_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let group = flat_group(wg, nwg);
     let n = pw(0u);
     if (group >= chunks_of(n, GEN_CHUNK)) { return; }
     let start = group * GEN_CHUNK;
+    let m = x2[0];
     var acc = 0.0;
-    for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {
-        let i = start + j * 256u + lid.x;
-        if (i < n) {
-            let p = x0[i];
-            let t = x1[i];
-            report(p);
-            report(t);
-            let t_val = abs((p - t));
-            report(t_val);
-            acc = acc + t_val;
+    if (m > 0.0) {
+        for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {
+            let i = start + j * 256u + lid.x;
+            if (i < n) {
+                let p = x0[i];
+                let t = x1[i];
+                if (!nonfinite(p) && !nonfinite(t)) {
+                    let u = (0.5 * p - 0.5 * t) / m;
+                    let ua = min(abs(u), 1.0);
+                    acc = acc + ua;
+                }
+            }
         }
     }
     let total = tree_sum(lid.x, acc);
@@ -393,26 +400,36 @@ fn gen_l1_loss_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups
     y0[i] = _y0_v;
 }
 
-// huber_loss_forward (stage 1 partial): Huber loss reduction with threshold delta > 0.
+// huber_loss_forward (pass 2 stage 1 max-scaled partial): Huber loss reduction with threshold delta > 0.
 @compute @workgroup_size(256, 1, 1)
 fn gen_huber_loss_fwd_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let group = flat_group(wg, nwg);
     let n = pw(0u);
     if (group >= chunks_of(n, GEN_CHUNK)) { return; }
     let start = group * GEN_CHUNK;
+    let m = x2[0];
     var acc = 0.0;
-    for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {
-        let i = start + j * 256u + lid.x;
-        if (i < n) {
-            let p = x0[i];
-            let t = x1[i];
-            report(p);
-            report(t);
-            let a = abs((p - t));
-            let dd = pf(1u);
-            let t_val = select((dd * (a - (0.5 * dd))), (0.5 * (a * a)), (a <= dd));
-            report(t_val);
-            acc = acc + t_val;
+    if (m > 0.0) {
+        let half_delta = 0.5 * pf(1u);
+        let quad_only = (half_delta >= m);
+        let d_scaled = select(half_delta / m, 1.0, quad_only);
+        for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {
+            let i = start + j * 256u + lid.x;
+            if (i < n) {
+                let p = x0[i];
+                let t = x1[i];
+                if (!nonfinite(p) && !nonfinite(t)) {
+                    let u = (0.5 * p - 0.5 * t) / m;
+                    let ua = min(abs(u), 1.0);
+                    if (quad_only) {
+                        acc = acc + 0.5 * (ua * ua);
+                    } else if (ua < d_scaled) {
+                        acc = acc + 0.5 * ua * (ua / d_scaled);
+                    } else {
+                        acc = acc + (ua - 0.5 * d_scaled);
+                    }
+                }
+            }
         }
     }
     let total = tree_sum(lid.x, acc);
@@ -439,10 +456,53 @@ fn gen_huber_loss_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgro
     y0[i] = _y0_v;
 }
 
-// Stage 2 of deterministic BlockReduceMean: sum chunk partials and divide by n.
-// Words: 0 = partial count, 1 = n as f32 bits.
+// Pass 1 stage 1 of two-pass max-rescaled loss reduction: max |0.5 * p - 0.5 * t| per chunk.
+// Words: 0 = n.
 @compute @workgroup_size(256, 1, 1)
-fn gen_reduce_mean_finish(@builtin(local_invocation_id) lid: vec3<u32>) {
+fn gen_diff_max_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+let group = flat_group(wg, nwg);
+let n = pw(0u);
+if (group >= chunks_of(n, GEN_CHUNK)) { return; }
+let start = group * GEN_CHUNK;
+var m_acc = 0.0;
+for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {
+let i = start + j * 256u + lid.x;
+if (i < n) {
+let p = x0[i];
+let t = x1[i];
+report(p);
+report(t);
+if (!nonfinite(p) && !nonfinite(t)) {
+m_acc = max(m_acc, abs(0.5 * p - 0.5 * t));
+}
+}
+}
+let peak = tree_max(lid.x, m_acc);
+if (lid.x == 0u) {
+y0[group] = peak;
+}
+}
+
+// Pass 1 stage 2 of two-pass max-rescaled loss reduction: reduce chunk maxima to scalar M.
+// Words: 0 = partial count.
+@compute @workgroup_size(256, 1, 1)
+fn gen_diff_max_finish(@builtin(local_invocation_id) lid: vec3<u32>) {
+let count = pw(0u);
+var m_acc = 0.0;
+for (var j = lid.x; j < count; j = j + 256u) {
+m_acc = max(m_acc, x0[j]);
+}
+let peak = tree_max(lid.x, m_acc);
+if (lid.x == 0u) {
+y0[0] = peak;
+}
+}
+
+// Pass 2 stage 2 of two-pass max-rescaled loss reduction: sum scaled partials, divide by n, and rescale.
+// Buffers: x0 = part, x1 = scale_buf, y0 = out.
+// Words: 0 = partial count, 1 = n as f32 bits, 2 = loss_kind (0=MSE, 1=L1, 2=Huber), 3 = delta as f32 bits.
+@compute @workgroup_size(256, 1, 1)
+fn gen_reduce_max_scaled_finish(@builtin(local_invocation_id) lid: vec3<u32>) {
 let count = pw(0u);
 var acc = 0.0;
 for (var j = lid.x; j < count; j = j + 256u) {
@@ -450,8 +510,29 @@ acc = acc + x0[j];
 }
 let total = tree_sum(lid.x, acc);
 if (lid.x == 0u) {
-let out = total / pf(1u);
-report(out);
-y0[0] = out;
+let m = x1[0];
+var res = 0.0;
+if (m > 0.0) {
+let mean = total / pf(1u);
+let loss_kind = pw(2u);
+if (loss_kind == 0u) {
+let s = 2.0 * m;
+res = s * (s * mean);
+} else if (loss_kind == 1u) {
+res = (2.0 * mean) * m;
+} else {
+let delta = pf(3u);
+if (0.5 * delta >= m) {
+let s = 2.0 * m;
+res = s * (s * mean);
+} else if (delta <= 1.0) {
+res = ((2.0 * delta) * mean) * m;
+} else {
+res = ((2.0 * mean) * m) * delta;
+}
+}
+}
+report(res);
+y0[0] = res;
 }
 }

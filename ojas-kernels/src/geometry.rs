@@ -972,7 +972,15 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         GridKind::Folded("lane i >= word 0 (elements)"),
     ),
     (
-        "gen_reduce_mean_finish",
+        "gen_diff_max_partial",
+        GridKind::Folded("workgroup group >= chunks_of(word 0, GEN_CHUNK)"),
+    ),
+    (
+        "gen_diff_max_finish",
+        GridKind::Single("one workgroup, (1, 1, 1)"),
+    ),
+    (
+        "gen_reduce_max_scaled_finish",
         GridKind::Single("one workgroup, (1, 1, 1)"),
     ),
 ];

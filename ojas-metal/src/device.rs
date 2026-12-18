@@ -364,7 +364,9 @@ const KERNELS: &[&str] = &[
     "ojas_gen_l1_loss_bwd",
     "ojas_gen_huber_loss_fwd_partial",
     "ojas_gen_huber_loss_bwd",
-    "ojas_gen_reduce_mean_finish",
+    "ojas_gen_diff_max_partial",
+    "ojas_gen_diff_max_finish",
+    "ojas_gen_reduce_max_scaled_finish",
     "ojas_dwconv",
     "ojas_pad_q",
     "ojas_convt_nchw",
@@ -2247,10 +2249,11 @@ impl Worker {
             Cmd::GenLossReduce {
                 op,
                 partial_kernel,
+                loss_kind,
                 pred,
                 target,
                 extra,
-            } => self.gen_loss_reduce(op, partial_kernel, pred, target, extra),
+            } => self.gen_loss_reduce(op, partial_kernel, loss_kind, pred, target, extra),
             Cmd::SdpaBwd { args, geom } => self.sdpa_bwd(args, geom),
             Cmd::AttnBwd {
                 op,
@@ -4629,6 +4632,7 @@ impl Worker {
         &mut self,
         op: &'static str,
         partial_kernel: &'static str,
+        loss_kind: u32,
         pred: Arg,
         target: Arg,
         extra: Option<f32>,
@@ -4645,25 +4649,48 @@ impl Worker {
         let chunks_u32 =
             u32::try_from(chunks).map_err(|_| metal_err(format!("{op}: chunks exceed u32")))?;
         let part = self.fresh(chunks)?;
+        let max_buf = self.fresh(1)?;
         let out = self.fresh(1)?;
         let st = self.status(op)?;
-        self.ktg(partial_kernel, chunks, 1, GEN_THREADS, |bd| {
+        self.ktg("ojas_gen_diff_max_partial", chunks, 1, GEN_THREADS, |bd| {
             bind(bd, &pv, 0);
             bind(bd, &tv, 1);
             bind(bd, &part, 2);
             bind_st(bd, &st, 3);
             set_u32(bd, n_u32, 4);
+        })?;
+        self.ktg("ojas_gen_diff_max_finish", 1, 1, GEN_THREADS, |bd| {
+            bind(bd, &part, 0);
+            bind(bd, &max_buf, 1);
+            set_u32(bd, chunks_u32, 2);
+        })?;
+        self.ktg(partial_kernel, chunks, 1, GEN_THREADS, |bd| {
+            bind(bd, &pv, 0);
+            bind(bd, &tv, 1);
+            bind(bd, &max_buf, 2);
+            bind(bd, &part, 3);
+            bind_st(bd, &st, 4);
+            set_u32(bd, n_u32, 5);
             if let Some(d) = extra {
-                set_f32(bd, d, 5);
+                set_f32(bd, d, 6);
             }
         })?;
-        self.ktg("ojas_gen_reduce_mean_finish", 1, 1, GEN_THREADS, |bd| {
-            bind(bd, &part, 0);
-            bind(bd, &out, 1);
-            bind_st(bd, &st, 2);
-            set_u32(bd, chunks_u32, 3);
-            set_f32(bd, n as f32, 4);
-        })?;
+        self.ktg(
+            "ojas_gen_reduce_max_scaled_finish",
+            1,
+            1,
+            GEN_THREADS,
+            |bd| {
+                bind(bd, &part, 0);
+                bind(bd, &max_buf, 1);
+                bind(bd, &out, 2);
+                bind_st(bd, &st, 3);
+                set_u32(bd, chunks_u32, 4);
+                set_f32(bd, n as f32, 5);
+                set_u32(bd, loss_kind, 6);
+                set_f32(bd, extra.unwrap_or(0.0), 7);
+            },
+        )?;
         Ok(self.keep(vec![out]))
     }
     /// `concat`: one `ojas_concat_part` per input, each writing its rows
