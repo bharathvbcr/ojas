@@ -78,7 +78,7 @@ fn measure(run: &Run, inline: bool) -> Option<Vec<Step>> {
     let spec = run.spec;
     let params = init_params(&spec, 5, &Budget::new(run.budget)).unwrap();
     let (_tmp, bin) = token_bin(run.tokens, spec.vocab as u32);
-    let schedule = LrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
+    let schedule = LrSchedule::from(CosineSchedule::new(2, 40).unwrap());
     let config = TrainConfig::nanolab(run.batch, run.seq, run.accum, 1337, schedule);
     let mut t = Trainer::new(backend, spec, &params, bin, config).unwrap();
     t.step().unwrap();

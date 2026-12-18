@@ -7,17 +7,16 @@
 use std::path::PathBuf;
 
 use ojas_autograd::Tape;
-use ojas_core::{Budget, DType, Numerics, OjasError, Tensor};
+use ojas_core::{Budget, Numerics, OjasError, Tensor};
 use ojas_cpu::CpuBackend;
 use ojas_model::lora::LoraConfig;
 use ojas_model::qwen35::adapters::BaseIdentity;
 use ojas_model::qwen35::{
     DeviceHooks, LoraInit, LoraTarget, OpenConfig, Qwen35Spec, TapeStepProvider,
 };
-use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
 use ojas_train::lappi::lm::{NextToken, WindowBatch};
 use ojas_train::lappi::run_control::MonotonicClock;
-use ojas_train::lappi::trainer::{train, Hooks, TrainConfig};
+use ojas_train::lappi::trainer::{train, Hooks, LappiTrainConfig};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -114,8 +113,8 @@ fn using_ojas_autograd_snippet_runs() {
         "docs/handbook/using-ojas.md must handle typed Grad from Tape::grad"
     );
     assert!(
-        md.contains("base_file: None,"),
-        "docs/handbook/using-ojas.md OpenConfig snippet must include base_file: None"
+        md.contains("OpenConfig::new("),
+        "docs/handbook/using-ojas.md OpenConfig snippet must use OpenConfig::new"
     );
 }
 
@@ -127,25 +126,14 @@ fn compile_check_using_ojas_lora_open_config(
     targets: Vec<LoraTarget>,
     adapters: ojas_model::qwen35::Qwen35Lora<ojas_model::lora::LoraSite<Tensor>>,
     batches: Vec<WindowBatch>,
-    train_cfg: &TrainConfig,
+    train_cfg: &LappiTrainConfig,
 ) {
     let backend = CpuBackend::new(Budget::new(1 << 30)).with_numerics(Numerics::Exact);
     let lora_cfg = LoraConfig::new(4, 8.0, 0.0).unwrap();
     let mut provider = TapeStepProvider::open_lora(
         backend,
         DeviceHooks::default(),
-        OpenConfig {
-            spec,
-            prefix: "model.".to_string(),
-            base_path,
-            base_file: None,
-            base_id,
-            linears: DType::F32,
-            table: DType::F32,
-            widest: 16,
-            chunk: DEFAULT_CE_CHUNK,
-            activations: ActivationCheckpoint::Off,
-        },
+        OpenConfig::new(spec, "model.".to_string(), base_path, base_id, 16),
         LoraInit {
             config: lora_cfg,
             targets,

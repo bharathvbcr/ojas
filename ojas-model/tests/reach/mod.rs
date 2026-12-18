@@ -133,6 +133,10 @@ impl BackendModule for Reach {
     with_backend_methods!(reach_methods, { self, module});
 }
 
+impl ojas_core::BackendOptim for Reach {
+    with_backend_methods!(reach_methods, { self, optim});
+}
+
 /// Call op `name` on `b` with minimal operands. `None` when the table has no
 /// such op (the caller asserts the table covers `ojas_core::BACKEND_METHODS`).
 pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasError>> {
@@ -159,6 +163,13 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
         "scan_f32_grads" => b.scan_f32_grads(&[&t], true).map(|_| ()),
         "upload_from" => b
             .upload_from(&[1], DType::F32, Box::new(NoSource))
+            .map(|_| ()),
+        "execute_ir" => b
+            .execute_ir(
+                "execute_ir",
+                &ojas_core::ir::ops::sqrt_forward(&t).unwrap(),
+                &[&t],
+            )
             .map(|_| ()),
         "permute" => b.permute(&t, &[0usize]).map(|_| ()),
         "embedding_forward" => b.embedding_forward(&t, &t).map(|_| ()),
@@ -381,8 +392,20 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
         "matmul_backward" => b.matmul_backward(&t, &t, &t).map(|_| ()),
         "bce_loss_forward" => b.bce_loss_forward(&t, &t).map(|_| ()),
         "bce_loss_backward" => b.bce_loss_backward(&t, &t).map(|_| ()),
+        "bce_loss_with_opts_forward" => b
+            .bce_loss_with_opts_forward(&t, &t, ojas_core::BceOpts::default())
+            .map(|_| ()),
+        "bce_loss_with_opts_backward" => b
+            .bce_loss_with_opts_backward(&t, &t, None, ojas_core::BceOpts::default())
+            .map(|_| ()),
         "bce_with_logits_forward" => b.bce_with_logits_forward(&t, &t).map(|_| ()),
         "bce_with_logits_backward" => b.bce_with_logits_backward(&t, &t).map(|_| ()),
+        "bce_with_logits_with_opts_forward" => b
+            .bce_with_logits_with_opts_forward(&t, &t, ojas_core::BceOpts::default())
+            .map(|_| ()),
+        "bce_with_logits_with_opts_backward" => b
+            .bce_with_logits_with_opts_backward(&t, &t, None, ojas_core::BceOpts::default())
+            .map(|_| ()),
         "kl_div_forward" => b.kl_div_forward(&t, &t).map(|_| ()),
         "kl_div_backward" => b.kl_div_backward(&t, &t).map(|_| ()),
         "nll_loss_forward" => b.nll_loss_forward(&t, &t, None).map(|_| ()),
@@ -398,8 +421,12 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
             )
             .map(|_| ()),
         "cached_attention_forward" => b.cached_attention_forward(&t, &t, &t, 1, None).map(|_| ()),
+        "cached_attention_forward_with_bias" => b
+            .cached_attention_forward_with_bias(&t, &t, &t, 1, None, None, false)
+            .map(|_| ()),
         "kv_cache_write" => b.kv_cache_write(&mut m, &t, 1).map(|_| ()),
         "paged_kv_cache_write" => b.paged_kv_cache_write(&mut m, &t, &t).map(|_| ()),
+        "paged_kv_copy_blocks" => b.paged_kv_copy_blocks(&mut m, &t).map(|_| ()),
         "paged_attention_forward" => b
             .paged_attention_forward(&t, &t, &t, &t, &t, &t, None)
             .map(|_| ()),
@@ -422,6 +449,47 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
         "to_bf16" => b.to_bf16(&t).map(|_| ()),
         "to_f16" => b.to_f16(&t).map(|_| ()),
         "to_f32" => b.to_f32(&t).map(|_| ()),
+        "cast_fp8_e4m3" => b.cast_fp8_e4m3(&t).map(|_| ()),
+        "cast_fp8_e5m2" => b.cast_fp8_e5m2(&t).map(|_| ()),
+        "to_fp8_e4m3" => b.to_fp8_e4m3(&t).map(|_| ()),
+        "to_fp8_e5m2" => b.to_fp8_e5m2(&t).map(|_| ()),
+        "adam_step_batch" => {
+            let mut entries = [ojas_core::AdamBatchEntry {
+                param: &mut m,
+                grad: &t,
+                moment1: &mut m2,
+                moment2: &mut m3,
+                config: ojas_core::AdamConfig::new(1e-3),
+            }];
+            b.adam_step_batch(&mut entries, 0, 1.0)
+        }
+        "rmsprop_step_batch" => {
+            let mut entries = [ojas_core::RMSpropBatchEntry {
+                param: &mut m,
+                grad: &t,
+                square_avg: &mut m2,
+                momentum_buf: None,
+                grad_avg: None,
+                config: ojas_core::RMSpropConfig::new(1e-3),
+            }];
+            b.rmsprop_step_batch(&mut entries, 1.0)
+        }
+        "adagrad_step" => b
+            .adagrad_step(&mut m, &t, &mut m2, 0, ojas_core::AdagradConfig::new(1e-2))
+            .map(|_| ()),
+        "adagrad_step_batch" => {
+            let mut entries = [ojas_core::AdagradBatchEntry {
+                param: &mut m,
+                grad: &t,
+                state_sum: &mut m2,
+                config: ojas_core::AdagradConfig::new(1e-2),
+            }];
+            b.adagrad_step_batch(&mut entries, 0, 1.0)
+        }
+        "grad_scaler_unscale_check" => {
+            let mut gs = [m];
+            b.grad_scaler_unscale_check(&mut gs, 1.0).map(|_| ())
+        }
         "autocast_region" => b.autocast_region(AutocastMode::Bf16).map(|_| ()),
         _ => return None,
     })

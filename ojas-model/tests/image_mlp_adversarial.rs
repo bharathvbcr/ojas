@@ -7,7 +7,7 @@ use ojas_core::{Budget, Numerics, Tensor};
 use ojas_cpu::CpuBackend;
 use ojas_model::image_mlp::{ImageMlpModel, ImageMlpSpec, ImageTensorBatch, STATE_FILE};
 use ojas_train::lappi::step::{
-    AdamWHyper, BankMode, BatchStepProvider, CheckpointContext, StepError,
+    AdamWConfig, BankMode, BatchStepProvider, CheckpointContext, StepError,
 };
 
 static DIRS: AtomicU64 = AtomicU64::new(0);
@@ -102,12 +102,13 @@ fn add_before_overwrite_and_wrong_step_are_refused() {
     assert!(matches!(p.grad_sq_norm(), Err(StepError::Contract(_))));
 
     p.accumulate(&batch, BankMode::Overwrite).unwrap();
-    let hyper = AdamWHyper {
+    let hyper = AdamWConfig {
         lr: 1e-3,
         beta1: 0.9,
         beta2: 0.999,
         eps: 1e-8,
         grad_scale: 1.0,
+        weight_decay: 0.0,
     };
     // Step 2 instead of 1 must be refused without moving parameters.
     let before = p.read_parameters().unwrap();
@@ -125,12 +126,13 @@ fn checkpoint_load_rejects_mismatched_metadata_atomically() {
     let mut p = ImageMlpModel::open(cpu(), spec()).unwrap();
     let batch = sample_batch(&budget, 2, 16, 1);
     p.accumulate(&batch, BankMode::Overwrite).unwrap();
-    let hyper = AdamWHyper {
+    let hyper = AdamWConfig {
         lr: 1e-3,
         beta1: 0.9,
         beta2: 0.999,
         eps: 1e-8,
         grad_scale: 1.0,
+        weight_decay: 0.0,
     };
     p.adamw_step(&hyper, 1, &[1.0, 1.0], &[0.0, 0.0]).unwrap();
 

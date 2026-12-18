@@ -147,14 +147,18 @@
 <p class="ref-nav-cat">Crates</p>
 <ul>
 <li><a href="readme.html">Project README</a></li>
+<li><a href="crate-extensions-tessl.html">extensions-tessl</a></li>
+<li><a href="crate-ffi-gusset-crates-gusset.html">ffi-gusset-crates-gusset</a></li>
 <li><a href="crate-ojas.html">ojas</a></li>
 <li><a href="crate-ojas-autograd.html">ojas-autograd</a></li>
+<li><a href="crate-ojas-calibrate.html">ojas-calibrate</a></li>
 <li><a href="crate-ojas-capi.html">ojas-capi</a></li>
 <li><a href="crate-ojas-cluster.html">ojas-cluster</a></li>
 <li><a href="crate-ojas-core.html">ojas-core</a></li>
 <li><a href="crate-ojas-cpu.html">ojas-cpu</a></li>
 <li><a href="crate-ojas-data.html">ojas-data</a></li>
 <li><a href="crate-ojas-device.html">ojas-device</a></li>
+<li><a href="crate-ojas-dist.html">ojas-dist</a></li>
 <li><a href="crate-ojas-gusset-engine.html">ojas-gusset-engine</a></li>
 <li><a href="crate-ojas-hip.html">ojas-hip</a></li>
 <li><a href="crate-ojas-infer.html">ojas-infer</a></li>
@@ -192,7 +196,16 @@
         Bwd --&gt; Opt[&#34;AdamW Step (wq, norm_weight)&#34;]
     end</pre><figcaption id="diagram-1-title">CPU versus PyTorch regression benchmark graph</figcaption></figure>
 <p>Both timers use CPU. Torch uses <code>SDPBackend.MATH</code>. The tensors in the torch run were on <code>cpu</code>. This torch build also has MPS compiled in; the timed step did not move tensors there.</p>
-<aside class="alert alert-important"><p class="alert-title">Important</p><p>Numbers below are <strong>verified</strong> from the commands in this file, on this machine, 2026-10-01. Two full runs were recorded. The within-run median is the median after dropping the warmup calls listed below. The second process did not repeat the first median closely on the tiny torch step, so both runs are listed and no single speedup is stated.</p>
+<aside class="alert alert-warning"><p class="alert-title">Warning</p><p><strong>Historical and non-reproducible (retracted from headline claims):</strong> The tiny/larger CPU step timings below (2026-10-01) are kept as a historical log only and are not reproducible or quoted as current performance claims:</p>
+<ul>
+<li>The PyTorch driver (<code>/tmp/ojas_cpu_bench.py</code>) was never committed to this repository.
+</li>
+<li>PyTorch was restricted to eager <code>SDPBackend.MATH</code> (without <code>torch.compile</code> or default SDPA) and showed a 38% run-to-run swing on the tiny step across two processes.
+</li>
+<li>The larger shape (<code>B=2, T=32, d=64</code>) has no frozen PyTorch parity check (<code>loss</code> was only checked finite).
+</li>
+</ul>
+<p>Clean paired CPU benchmarks using committed harnesses are pending.</p>
 </aside>
 <hr>
 <h2 id="toolchain--system-profile">Toolchain &amp; System Profile <a class="anchor" href="#toolchain--system-profile" aria-label="Link to this section">#</a></h2>
@@ -249,7 +262,9 @@ python3 /tmp/ojas_cpu_bench.py</code></pre></div>
 </tbody></table></div>
 <p><em>Readable scale:</em> Rust tiny ~46–60 µs vs Torch tiny ~0.98–1.76 ms. Rust larger ~7.83–8.67 ms vs Torch larger ~1.71–1.92 ms.</p>
 <hr>
-<h3 id="final-optimized-step-latency-linear-tiles-rmsnorm-rope-view-reshape">Final Optimized Step Latency (Linear Tiles, RMSNorm, RoPE, View Reshape) <a class="anchor" href="#final-optimized-step-latency-linear-tiles-rmsnorm-rope-view-reshape" aria-label="Link to this section">#</a></h3>
+<h3 id="final-optimized-step-latency-historical-non-reproducible--linear-tiles-rmsnorm-rope-view-reshape">Final Optimized Step Latency (Historical, Non-Reproducible — Linear Tiles, RMSNorm, RoPE, View Reshape) <a class="anchor" href="#final-optimized-step-latency-historical-non-reproducible--linear-tiles-rmsnorm-rope-view-reshape" aria-label="Link to this section">#</a></h3>
+<blockquote><p>Historical log only (uncommitted <code>/tmp/ojas_cpu_bench.py</code>, eager <code>SDPBackend.MATH</code>, unverified larger-shape parity; not quoted as a headline claim).</p>
+</blockquote>
 <p>After applying contiguous register tiling, slice-based RMSNorm/RoPE, and zero-copy <code>Tensor::view</code> reshapes:</p>
 <div class="table-wrap"><table>
 <thead><tr><th>Run</th><th>Shape</th><th style="text-align:right">Rust median</th><th style="text-align:right">Torch CPU median</th></tr></thead>
@@ -546,7 +561,7 @@ python3 /tmp/ojas_cpu_bench.py</code></pre></div>
 <li><a href="#mathematical-correctness">Mathematical Correctness</a></li>
 <li><a href="#progression-of-latency-optimizations">Progression of Latency Optimizations</a></li>
 <li class="sub"><a href="#initial-baseline-medians">Initial Baseline Medians</a></li>
-<li class="sub"><a href="#final-optimized-step-latency-linear-tiles-rmsnorm-rope-view-reshape">Final Optimized Step Latency (Linear Tiles, RMSNorm, RoPE, View Reshape)</a></li>
+<li class="sub"><a href="#final-optimized-step-latency-historical-non-reproducible--linear-tiles-rmsnorm-rope-view-reshape">Final Optimized Step Latency (Historical, Non-Reproducible — Linear Tiles, RMSNorm, RoPE, View Reshape)</a></li>
 <li><a href="#single-linear-projection-benchmark">Single Linear Projection Benchmark</a></li>
 <li class="sub"><a href="#earlier-medians-exact-only-before-the-2026-10-01-overhead-work">Earlier medians (Exact only, before the 2026-10-01 overhead work)</a></li>
 <li class="sub"><a href="#2026-10-01-both-tiers-symmetric-min-of-n">2026-10-01: both tiers, symmetric min-of-N</a></li>

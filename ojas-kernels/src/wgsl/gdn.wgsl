@@ -124,23 +124,25 @@ fn gdn_prep(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: 
     }
 }
 
-// Words: 0 elements, 1 has source (1: copy x0, 0: zeros). y0 = dst. Checks the
-// source finite, which is how an initial state or a final-state gradient is
-// refused when it is not.
+// Words: 0 elements, 1 has source (1: copy x0, 0: zeros), 2 src_off, 3 dst_off.
+// y0 = dst. Checks the source finite, which is how an initial state or a
+// final-state gradient is refused when it is not.
 @compute @workgroup_size(256, 1, 1)
 fn gdn_init_state(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let i = lane_index(wg, nwg, lid);
     if (i >= pw(0u)) { return; }
+    let dst = pw(3u) + i;
     if (pw(1u) == 1u) {
-        put0(i, x0[i]);
+        put0(dst, x0[pw(2u) + i]);
     } else {
-        y0[i] = 0.0;
+        y0[dst] = 0.0;
     }
 }
 
 // The forward over tokens [t0, t1) of one 64-token chunk. Words: 0 lanes
 // (B * H * Dv), 1 dk, 2 dv, 3 heads, 4 T, 5 t0, 6 t1, 7 chunks, 8 scale bits,
-// 9 predicated (0 = unconditional, 1 = run only when x1[bh * 256] < 0).
+// 9 predicated (0 = unconditional, 1 = run only when x1[bh * 256] < 0),
+// 10 chunk_idx (checkpoint slot written at ti == t0).
 // x0 = tok, x1 = gc_bt (dummy when word 9 == 0). y0 = the state, updated in
 // place (initialised from s0 or zeros), y1 = out [B, T, H, Dv],
 // y2 = checkpoints [B, H, chunks, Dk, Dv]. Lane i is (bh = i / Dv, column j = i % Dv).
@@ -164,8 +166,8 @@ fn gdn_fwd_step(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) n
     for (var ti = pw(5u); ti < pw(6u); ti = ti + 1u) {
         let row = (b * time + ti) * heads + h;
         let tb = row * ts;
-        if (ti % CK == 0u) {
-            let c = ti / CK;
+        if (ti == pw(5u)) {
+            let c = pw(10u);
             for (var ik = 0u; ik < dk; ik = ik + 1u) {
                 y2[((bh * pw(7u) + c) * dk + ik) * dv + j] = y0[(bh * dk + ik) * dv + j];
             }

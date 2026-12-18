@@ -60,13 +60,20 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod decision;
 pub mod exec;
+pub mod hf;
 pub mod layers;
 pub mod module;
 pub mod optim;
 pub mod param;
 pub mod train;
+pub mod transformer;
 
+pub use decision::{
+    binary_focal_loss_with_logits, binary_margin_loss, BinaryDecisionHead, FocalLossConfig,
+    MarginLossConfig,
+};
 pub use exec::{Eval, Executor};
 pub use layers::{
     BatchNorm2d, Conv2d, Dropout, Embedding, EvalSequential, Flatten, Gelu, GroupNorm, LayerNorm,
@@ -74,11 +81,15 @@ pub use layers::{
 };
 pub use module::{AnyModule, Module};
 pub use optim::{
-    extract_grads, extract_grads_and_clear, AdamW, MultiOptimizer, Muon, Optimizer, ParamGroup,
-    Sgd, SgdConfig, GRAD_ABS_LIMIT,
+    extract_grads, extract_grads_and_clear, Adagrad, Adam, AdamW, GradScaler, GradScalerConfig,
+    MultiOptimizer, Muon, Optimizer, ParamGroup, RMSprop, Sgd, SgdConfig, GRAD_ABS_LIMIT,
 };
 pub use param::{LoadReport, ParamStore, Parameter};
 pub use train::{
     LrSchedule, StepReport, Trainer, TrainerConfig, MODEL_FILE, OPTIM_FILE, STATE_FILE,
     STATE_FORMAT,
+};
+pub use transformer::{
+    DenseArchitecture, DenseCausalLm, DenseCausalLmConfig, GroupedQueryAttention, RotaryEmbedding,
+    SwiGluMlp, TransformerBlock,
 };

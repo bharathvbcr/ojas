@@ -331,11 +331,15 @@ impl<'a> BatchSampler<'a> {
     }
 }
 
+/// Sentinel target id written at EOS boundary positions in [`PackedBatch::targets`]
+/// so downstream next-token losses skip cross-document transitions.
+pub const PACKED_IGNORE_TARGET: u32 = u32::MAX;
+
 /// Version of the [`PackedSamplerState`] checkpoint layout.
-pub const PACKED_STATE_VERSION: u32 = 1;
+pub const PACKED_STATE_VERSION: u32 = 2;
 
 /// Encoded length in bytes of [`PackedSamplerState`].
-pub const PACKED_STATE_BYTES: usize = 36;
+pub const PACKED_STATE_BYTES: usize = 76;
 
 /// Configuration for deterministic multi-shard sequence packing and async
 /// prefetching ([`MultiShardPacker`] and [`PackedPrefetchSampler`]).
@@ -358,7 +362,8 @@ pub struct PackedSamplerConfig {
 /// Versioned checkpoint state for [`MultiShardPacker`] / [`PackedPrefetchSampler`].
 ///
 /// Refuses incompatible resume configs (different version, generator, seed,
-/// `pack_tokens`, `seq_len`, shard count, or total window count).
+/// `pack_tokens`, `seq_len`, shard count, total window count, `eos_token`, or
+/// ordered shard content digest).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PackedSamplerState {
     /// Permutation seed used to shuffle windows.
@@ -371,6 +376,10 @@ pub struct PackedSamplerState {
     pub shard_count: u32,
     /// Total number of windows across all shards.
     pub total_windows: u64,
+    /// Optional EOS token id used for segment splitting and target masking.
+    pub eos_token: Option<u32>,
+    /// Ordered SHA-256 digest over each shard's width, token count, and token bytes.
+    pub shards_digest: [u8; 32],
 }
 
 impl PackedSamplerState {
@@ -384,11 +393,26 @@ impl PackedSamplerState {
         out[20..24].copy_from_slice(&self.seq_len.to_le_bytes());
         out[24..28].copy_from_slice(&self.shard_count.to_le_bytes());
         out[28..36].copy_from_slice(&self.total_windows.to_le_bytes());
+        let (has_eos, eos_val) = match self.eos_token {
+            Some(eos) => (1u32, eos),
+            None => (0u32, 0u32),
+        };
+        out[36..40].copy_from_slice(&has_eos.to_le_bytes());
+        out[40..44].copy_from_slice(&eos_val.to_le_bytes());
+        out[44..76].copy_from_slice(&self.shards_digest);
         out
     }
 
     /// Decode a versioned binary record produced by [`Self::encode`].
     pub fn decode(bytes: &[u8]) -> Result<Self, DataError> {
+        if bytes.len() >= 4 {
+            let version = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+            if version != PACKED_STATE_VERSION {
+                return Err(DataError::new(format!(
+                    "packed_state: version {version}, expected {PACKED_STATE_VERSION}"
+                )));
+            }
+        }
         let bytes: &[u8; PACKED_STATE_BYTES] = bytes.try_into().map_err(|_| {
             DataError::new(format!(
                 "packed_state: {} bytes, v{PACKED_STATE_VERSION} layout is {PACKED_STATE_BYTES}",
@@ -397,24 +421,47 @@ impl PackedSamplerState {
         })?;
         let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
         let u64_at = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
-        let version = u32_at(0);
-        if version != PACKED_STATE_VERSION {
-            return Err(DataError::new(format!(
-                "packed_state: version {version}, expected {PACKED_STATE_VERSION}"
-            )));
-        }
         let generator = u32_at(4);
         if generator != RNG_GENERATOR_FEISTEL4_SPLITMIX64 {
             return Err(DataError::new(format!(
                 "packed_state: generator {generator}, expected {RNG_GENERATOR_FEISTEL4_SPLITMIX64}"
             )));
         }
+        let has_eos = u32_at(36);
+        let eos_val = u32_at(40);
+        let eos_token = match has_eos {
+            0 => {
+                if eos_val != 0 {
+                    return Err(DataError::new(format!(
+                        "packed_state: non-zero eos payload {eos_val} when eos_token is None"
+                    )));
+                }
+                None
+            }
+            1 => {
+                if eos_val == PACKED_IGNORE_TARGET {
+                    return Err(DataError::new(
+                        "packed_state: eos_token cannot equal PACKED_IGNORE_TARGET",
+                    ));
+                }
+                Some(eos_val)
+            }
+            other => {
+                return Err(DataError::new(format!(
+                    "packed_state: invalid eos_token flag {other}, expected 0 or 1"
+                )));
+            }
+        };
+        let mut shards_digest = [0u8; 32];
+        shards_digest.copy_from_slice(&bytes[44..76]);
         Ok(Self {
             seed: u64_at(8),
             pack_tokens: u32_at(16),
             seq_len: u32_at(20),
             shard_count: u32_at(24),
             total_windows: u64_at(28),
+            eos_token,
+            shards_digest,
         })
     }
 
@@ -424,6 +471,7 @@ impl PackedSamplerState {
         cfg: &PackedSamplerConfig,
         shard_count: usize,
         total_windows: u64,
+        shards_digest: &[u8; 32],
     ) -> Result<(), DataError> {
         if self.seed != cfg.seed {
             return Err(DataError::new(format!(
@@ -455,6 +503,17 @@ impl PackedSamplerState {
                 self.total_windows, total_windows
             )));
         }
+        if self.eos_token != cfg.eos_token {
+            return Err(DataError::new(format!(
+                "packed_state: eos_token {:?} does not match config {:?}",
+                self.eos_token, cfg.eos_token
+            )));
+        }
+        if self.shards_digest != *shards_digest {
+            return Err(DataError::new(
+                "packed_state: ordered shard digest does not match configured shards",
+            ));
+        }
         Ok(())
     }
 }
@@ -466,6 +525,7 @@ pub struct PackedBatch {
     /// Concatenated input token ids for all packed segments.
     pub tokens: Vec<u32>,
     /// Concatenated next-token targets aligned with `tokens`.
+    /// EOS boundary positions carry [`PACKED_IGNORE_TARGET`] when `eos_token` is set.
     pub targets: Vec<u32>,
     /// Cumulative segment boundary offsets (`[0, ..., tokens.len()]`).
     pub cu_seqlens: Vec<u32>,
@@ -494,6 +554,7 @@ pub struct MultiShardPacker {
     shards: Vec<std::sync::Arc<TokenBin>>,
     /// Prefix sums of window counts per shard (`len == shards.len() + 1`).
     shard_prefix: Vec<u64>,
+    shards_digest: [u8; 32],
     total_windows: u64,
     half_bits: u32,
     cfg: PackedSamplerConfig,
@@ -538,6 +599,11 @@ impl MultiShardPacker {
                 "packed sampler: prefetch_depth must be >= 1",
             ));
         }
+        if cfg.eos_token == Some(PACKED_IGNORE_TARGET) {
+            return Err(DataError::new(
+                "packed sampler: eos_token cannot equal PACKED_IGNORE_TARGET",
+            ));
+        }
         u32::try_from(cfg.pack_tokens)
             .map_err(|_| DataError::new("packed sampler: pack_tokens exceeds u32"))?;
         u32::try_from(cfg.seq_len)
@@ -550,6 +616,8 @@ impl MultiShardPacker {
         let mut shard_prefix = Vec::with_capacity(shards.len() + 1);
         shard_prefix.push(0u64);
         let mut total_windows = 0u64;
+        let mut hasher = ojas_io::sha256::Sha256::new();
+        hasher.update(&(shards.len() as u64).to_le_bytes());
         for (i, bin) in shards.iter().enumerate() {
             if bin.len() < t + 1 {
                 return Err(DataError::new(format!(
@@ -563,9 +631,11 @@ impl MultiShardPacker {
                 .checked_add(w)
                 .ok_or_else(|| DataError::new("packed sampler: total window count overflows"))?;
             shard_prefix.push(total_windows);
+            bin.update_content_digest(&mut hasher)?;
         }
+        let shards_digest = hasher.finalize();
         if let Some(st) = state {
-            st.verify_compatible(&cfg, shards.len(), total_windows)?;
+            st.verify_compatible(&cfg, shards.len(), total_windows, &shards_digest)?;
         }
         if cursor.token_index >= total_windows {
             return Err(DataError::new(format!(
@@ -586,6 +656,7 @@ impl MultiShardPacker {
         Ok(Self {
             shards,
             shard_prefix,
+            shards_digest,
             total_windows,
             half_bits,
             cfg,
@@ -618,6 +689,8 @@ impl MultiShardPacker {
             seq_len: self.cfg.seq_len as u32,
             shard_count: self.shards.len() as u32,
             total_windows: self.total_windows,
+            eos_token: self.cfg.eos_token,
+            shards_digest: self.shards_digest,
         }
     }
 
@@ -699,7 +772,7 @@ impl MultiShardPacker {
         tokens
             .try_reserve_exact(total_tokens)
             .and_then(|_| targets.try_reserve_exact(total_tokens))
-            .and_then(|_| cu_seqlens.try_reserve_exact(windows_per_pack + 1))
+            .and_then(|_| cu_seqlens.try_reserve_exact(max_cu_len))
             .map_err(|_| DataError::new("packed sampler: host allocation refused"))?;
         cu_seqlens.push(0u32);
 
@@ -712,6 +785,7 @@ impl MultiShardPacker {
                 let mut seg_start = 0usize;
                 for (i, &tok) in self.row[..seg_len].iter().enumerate() {
                     if tok == eos {
+                        targets[base_offset + i] = PACKED_IGNORE_TARGET;
                         let end = base_offset + i + 1;
                         cu_seqlens.push(end as u32);
                         seg_start = i + 1;

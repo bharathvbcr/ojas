@@ -50,9 +50,9 @@ use super::run_control::{
     cursor_digest, hex, Clock, ConsumedPrefix, LossLog, LossPoint, RunClock, RunControlError,
     WallClockCap,
 };
-use super::schedule::{Decay, LrSchedule, ScheduleError};
+use super::schedule::{Decay, DecayJson, LrSchedule, LrScheduleJson, ScheduleError};
 use super::step::{
-    AdamWHyper, BankMode, BatchStepProvider, CheckpointContext, PackedSequenceJob, ParamSpec,
+    AdamWConfig, BankMode, BatchStepProvider, CheckpointContext, PackedSequenceJob, ParamSpec,
     RowTargets, SequenceJob, StepError, StepProvider,
 };
 
@@ -442,8 +442,12 @@ pub struct MicroBatchPlan {
 pub struct PackedBatchPlan<'a> {
     /// Borrowed concatenated input token ids.
     pub tokens: &'a [u32],
-    /// Borrowed concatenated target token ids.
-    pub targets: &'a [u32],
+    /// Optional explicit scored token positions in `0..tokens.len()`.
+    /// When `None`, every position `0..targets.len()` is scored.
+    pub positions: Option<Vec<u32>>,
+    /// Concatenated target token ids aligned with `positions` (or `0..tokens.len()` when
+    /// `positions` is `None`).
+    pub targets: Cow<'a, [u32]>,
     /// Cumulative segment boundary offsets (`[0, ..., tokens.len()]`).
     pub cu_seqlens: Cow<'a, [u32]>,
     /// Loss scale applied to every scored row in this packed micro-batch.
@@ -621,7 +625,7 @@ pub struct CheckpointPolicy {
 
 /// Everything about a run that is recipe rather than data.
 #[derive(Debug, Clone, PartialEq)]
-pub struct TrainConfig {
+pub struct LappiTrainConfig {
     /// Schedule (`schedule`).
     pub schedule: LrSchedule,
     /// Cap (`cap`).
@@ -943,7 +947,7 @@ pub fn train<P, O, I>(
     provider: &mut P,
     objective: &mut O,
     batches: I,
-    cfg: &TrainConfig,
+    cfg: &LappiTrainConfig,
     clock: &dyn Clock,
     resume: Option<ResumeState>,
     hooks: &mut Hooks<'_>,
@@ -988,7 +992,7 @@ trait StepDriver {
     #[allow(clippy::too_many_arguments)]
     fn step_optimizer(
         &mut self,
-        hyper: &AdamWHyper,
+        hyper: &AdamWConfig,
         step: u64,
         lr: f64,
         coef: f64,
@@ -1010,6 +1014,10 @@ trait StepDriver {
 
     fn shard_digest(&self) -> Option<&str> {
         None
+    }
+
+    fn requires_shard_digest(&self) -> bool {
+        false
     }
 
     fn can_coalesce_group(&self) -> bool {
@@ -1176,7 +1184,7 @@ impl<P: StepProvider, O: Objective> StepDriver for SequenceDriver<'_, P, O> {
 
     fn step_optimizer(
         &mut self,
-        hyper: &AdamWHyper,
+        hyper: &AdamWConfig,
         step: u64,
         lr: f64,
         coef: f64,
@@ -1244,6 +1252,10 @@ impl<P: StepProvider, O: Objective> StepDriver for SequenceDriver<'_, P, O> {
         self.objective.shard_digest()
     }
 
+    fn requires_shard_digest(&self) -> bool {
+        true
+    }
+
     fn can_coalesce_group(&self) -> bool {
         self.objective.host_ref().is_none()
     }
@@ -1277,22 +1289,27 @@ impl<P: StepProvider, O: Objective> StepDriver for SequenceDriver<'_, P, O> {
             BankMode::Add
         };
         *first_in_group = false;
-        let n_targets = packed_plan.targets.len();
-        if self.packed_positions.len() < n_targets {
-            let start = self.packed_positions.len();
-            self.packed_positions.reserve(n_targets - start);
-            for p in start..n_targets {
-                self.packed_positions.push(u32::try_from(p).map_err(|_| {
-                    TrainError::Refused(format!("batch {index}: {n_targets} rows overflow u32"))
-                })?);
+        let positions_slice: &[u32] = if let Some(ref pos) = packed_plan.positions {
+            pos.as_slice()
+        } else {
+            let n_targets = packed_plan.targets.len();
+            if self.packed_positions.len() < n_targets {
+                let start = self.packed_positions.len();
+                self.packed_positions.reserve(n_targets - start);
+                for p in start..n_targets {
+                    self.packed_positions.push(u32::try_from(p).map_err(|_| {
+                        TrainError::Refused(format!("batch {index}: {n_targets} rows overflow u32"))
+                    })?);
+                }
             }
-        }
+            &self.packed_positions[..n_targets]
+        };
         let job = PackedSequenceJob {
             tokens: packed_plan.tokens,
             cu_seqlens: &packed_plan.cu_seqlens,
             rows: RowTargets {
-                positions: &self.packed_positions[..n_targets],
-                targets: packed_plan.targets,
+                positions: positions_slice,
+                targets: &packed_plan.targets,
                 scale: packed_plan.row_scale,
             },
             hidden_at: &[],
@@ -1451,7 +1468,7 @@ where
 
     fn step_optimizer(
         &mut self,
-        hyper: &AdamWHyper,
+        hyper: &AdamWConfig,
         step: u64,
         _lr: f64,
         _coef: f64,
@@ -1518,7 +1535,7 @@ where
 pub fn train_batches<P, B, I>(
     provider: &mut P,
     batches: I,
-    cfg: &TrainConfig,
+    cfg: &LappiTrainConfig,
     clock: &dyn Clock,
     resume: Option<ResumeState>,
     hooks: &mut Hooks<'_>,
@@ -1544,7 +1561,7 @@ where
 pub fn train_batches_with_table<P, B, I>(
     provider: &mut P,
     batches: I,
-    cfg: &TrainConfig,
+    cfg: &LappiTrainConfig,
     rule: TableRule<'_>,
     clock: &dyn Clock,
     resume: Option<ResumeState>,
@@ -1567,7 +1584,7 @@ where
 pub fn train_batches_with_after_step<P, B, I>(
     provider: &mut P,
     batches: I,
-    cfg: &TrainConfig,
+    cfg: &LappiTrainConfig,
     rule: TableRule<'_>,
     clock: &dyn Clock,
     resume: Option<ResumeState>,
@@ -1601,7 +1618,7 @@ pub fn train_with_table<P, O, I>(
     provider: &mut P,
     objective: &mut O,
     batches: I,
-    cfg: &TrainConfig,
+    cfg: &LappiTrainConfig,
     rule: TableRule<'_>,
     clock: &dyn Clock,
     resume: Option<ResumeState>,
@@ -1637,7 +1654,7 @@ pub fn train_with_after_step<P, O, I>(
     provider: &mut P,
     objective: &mut O,
     batches: I,
-    cfg: &TrainConfig,
+    cfg: &LappiTrainConfig,
     rule: TableRule<'_>,
     clock: &dyn Clock,
     resume: Option<ResumeState>,
@@ -1670,7 +1687,7 @@ where
 fn train_core<D, I>(
     driver: &mut D,
     batches: I,
-    cfg: &TrainConfig,
+    cfg: &LappiTrainConfig,
     rule: TableRule<'_>,
     clock: &dyn Clock,
     resume: Option<ResumeState>,
@@ -1745,7 +1762,7 @@ where
     let lr_scale: Vec<f64> = provider_rows.iter().map(|e| e.lr_scale).collect();
     let weight_decay: Vec<f64> = provider_rows.iter().map(|e| e.weight_decay).collect();
     let host_rows = host_rows.to_vec();
-    // One AdamWHyper serves every entry, so eps and the betas must be one value across the table.
+    // One AdamWConfig serves every entry, so eps and the betas must be one value across the table.
     let Some(first) = table.first() else {
         return Err(TrainError::Refused(
             "the model has no parameters to train".into(),
@@ -1776,6 +1793,14 @@ where
         .collect::<Result<_, _>>()?;
 
     let shard_digest = driver.shard_digest().map(str::to_owned);
+    if (cfg.checkpoint.is_some() || resume.is_some())
+        && driver.requires_shard_digest()
+        && shard_digest.as_deref().is_none_or(str::is_empty)
+    {
+        return Err(TrainError::Refused(
+            "checkpointed or resumed runs require a non-empty objective shard_digest".into(),
+        ));
+    }
     let mut optimizer_step = 0u64;
     let mut log = LossLog::new();
     let mut steps: Vec<StepRecord> = Vec::new();
@@ -2127,12 +2152,13 @@ where
         let coef = recipe::clip_coefficient(sq, cfg.max_grad_norm).map_err(|e| {
             TrainError::NonFinite(format!("at {where_}: {e}; this step was not applied"))
         })?;
-        let hyper = AdamWHyper {
+        let hyper = AdamWConfig {
             lr,
             beta1,
             beta2,
             eps,
             grad_scale: coef,
+            weight_decay: 0.0,
         };
         let t = optimizer_step + 1;
         driver.step_optimizer(
@@ -2320,7 +2346,7 @@ pub fn train_epochs<P, O, I, F>(
     provider: &mut P,
     objective: &mut O,
     source: F,
-    cfg: &TrainConfig,
+    cfg: &LappiTrainConfig,
     clock: &dyn Clock,
     resume: Option<ResumeState>,
     hooks: &mut Hooks<'_>,
@@ -2350,7 +2376,7 @@ pub fn train_epochs_with_table<P, O, I, F>(
     provider: &mut P,
     objective: &mut O,
     mut source: F,
-    cfg: &TrainConfig,
+    cfg: &LappiTrainConfig,
     rule: TableRule<'_>,
     clock: &dyn Clock,
     resume: Option<ResumeState>,
@@ -2470,7 +2496,7 @@ where
 pub fn train_batches_epochs<P, B, I, F>(
     provider: &mut P,
     mut source: F,
-    cfg: &TrainConfig,
+    cfg: &LappiTrainConfig,
     clock: &dyn Clock,
     resume: Option<ResumeState>,
     hooks: &mut Hooks<'_>,

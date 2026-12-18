@@ -20,9 +20,9 @@ use ojas_model::qwen35::adapters::{QuantStorage, QuantizerRecord};
 use ojas_model::qwen35::{
     lora_targets, BaseStorageKind, DeviceHooks, LoraInit, OpenConfig, TapeStepProvider, LORA_KINDS,
 };
-use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
+use ojas_model::ActivationCheckpoint;
 use ojas_train::lappi::step::{
-    AdamWHyper, BankMode, RowTargets, SequenceJob, StepError, StepProvider,
+    AdamWConfig, BankMode, RowTargets, SequenceJob, StepError, StepProvider,
 };
 use qwen35_common::lora::*;
 use qwen35_common::*;
@@ -38,18 +38,16 @@ fn hooks() -> DeviceHooks<MetalBackend> {
 }
 
 fn cfg(path: &Path, record: QuantizerRecord, activations: ActivationCheckpoint) -> OpenConfig {
-    OpenConfig {
-        spec: spec(),
-        prefix: PREFIX.to_string(),
-        base_path: path.to_path_buf(),
-        base_file: None,
-        base_id: identity_of(path, Some(record)),
-        linears: DType::Bf16,
-        table: DType::Bf16,
-        widest: 16,
-        chunk: DEFAULT_CE_CHUNK,
-        activations,
-    }
+    OpenConfig::new(
+        spec(),
+        PREFIX.to_string(),
+        path.to_path_buf(),
+        identity_of(path, Some(record)),
+        16,
+    )
+    .with_linears(DType::Bf16)
+    .with_table(DType::Bf16)
+    .with_activations(activations)
 }
 
 fn init(twin: &Path) -> LoraInit {
@@ -112,12 +110,13 @@ type Seen = (Vec<u64>, Vec<Vec<u32>>, Vec<Vec<u32>>, u64);
 fn run(p: &mut M) -> Vec<Seen> {
     let n = p.parameters().iter().filter(|s| s.trainable).count();
     let (lr_scale, wd) = (vec![1.0; n], vec![0.01; n]);
-    let hyper = AdamWHyper {
+    let hyper = AdamWConfig {
         lr: 5e-3,
         beta1: 0.9,
         beta2: 0.999,
         eps: 1e-8,
         grad_scale: 0.5,
+        weight_decay: 0.0,
     };
     (0..2)
         .map(|s| {

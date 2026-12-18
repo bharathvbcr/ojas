@@ -128,12 +128,11 @@ impl Made {
 
     /// The packed file pinned to the sha256 the manifest records.
     fn packed_identity(&self) -> BaseIdentity {
-        BaseIdentity {
-            file_name: self.manifest.packed.file_name.clone(),
-            sha256: self.manifest.packed.sha256.clone(),
-            quantizer: Some(self.record(QuantStorage::ResidentPacked, Some(self.manifest.bits))),
-            shards: Vec::new(),
-        }
+        BaseIdentity::single(
+            self.manifest.packed.file_name.clone(),
+            self.manifest.packed.sha256.clone(),
+            Some(self.record(QuantStorage::ResidentPacked, Some(self.manifest.bits))),
+        )
     }
 
     fn twin_path(&self) -> PathBuf {
@@ -142,12 +141,11 @@ impl Made {
 
     /// The twin file pinned to the sha256 the manifest records.
     fn twin_identity(&self) -> BaseIdentity {
-        BaseIdentity {
-            file_name: self.manifest.twin.file_name.clone(),
-            sha256: self.manifest.twin.sha256.clone(),
-            quantizer: Some(self.record(QuantStorage::FakeQuantBf16, None)),
-            shards: Vec::new(),
-        }
+        BaseIdentity::single(
+            self.manifest.twin.file_name.clone(),
+            self.manifest.twin.sha256.clone(),
+            Some(self.record(QuantStorage::FakeQuantBf16, None)),
+        )
     }
 }
 

@@ -23,8 +23,8 @@ mkdir -p "$ROOT/scripts" "$ROOT/bench" "$ROOT/go" "$STUBS" "$BIN" "$tmp/home" "$
 printf '[workspace.package]\nrust-version = "1.97"\n' >"$ROOT/Cargo.toml"
 for s in ci_local.sh gotip.sh simd_bench.sh; do cp "$SRC/$s" "$ROOT/scripts/$s"; done
 # Every other script ci_local calls: log its name and succeed.
-for s in check_siblings.sh check_tracked_targets_test.sh check_tracked_targets_adversarial_test.sh \
-  check_ignore_reasons_test.sh check_siblings_test.sh parity_check_test.sh gotip_simd_test.sh \
+for s in check_tracked_targets_test.sh check_tracked_targets_adversarial_test.sh \
+  check_ignore_reasons_test.sh parity_check_test.sh gotip_simd_test.sh \
   ci_local_test.sh fmt_check.sh check_tracked_targets.sh check_ignore_reasons.sh \
   check_skips_test.sh check_skips.sh check_site_contrast.sh; do
   printf '#!/usr/bin/env bash\necho "script %s $*" >>"$STUB_LOG"\n[ "${STUB_RC3_SCRIPT:-}" = "%s" ] && exit 3\nexit 0\n' "$s" "$s" >"$ROOT/scripts/$s"
@@ -134,6 +134,7 @@ check "1 all present: plain ojas-simd test and +1.97 check ran" $?
 log_lacks "ojas-cuda"; check "1 all present: nothing names ojas-cuda (it is not in this workspace)" $?
 log_has "cargo +nightly-2026-10-05 test -p ojas-simd --release --no-fail-fast"; check "1 all present: dated nightly ojas-simd ran" $?
 log_has "script run_paired_test.sh" && log_has "script ci_local_test.sh" && log_has "script gotip_simd_test.sh"; check "1 all present: self-tests ran (Darwin includes run_paired_test)" $?
+log_has "go run scripts/benchreport/main.go check-docs"; check "1 all present: benchreport check-docs ran" $?
 log_has "script check_skips_test.sh" && log_has "script check_skips.sh guard" && log_has "script check_skips.sh count darwin-gpu "; check "1 all present: the skip gate self-test, guard and count darwin-gpu ran" $?
 log_lacks "script check_skips.sh count linux"; check "1 all present: the Darwin run does not count the linux profile" $?
 has "ojas-hip check: not applicable on macOS" && log_lacks "ojas-hip"; check "1 all present: hip is printed not applicable on Darwin" $?
@@ -147,9 +148,9 @@ run "$HEAVY" MAC_HEAVY_LABEL=x -- "${BASE[@]}" gotip
 [[ "$rc" -eq 0 ]] && [[ "$(cnt mac_heavy)" -eq 0 ]]; check "2 MAC_HEAVY_LABEL set: wrapper not invoked, rc 0" $?
 has "already under mac_heavy (x)"; check "2 MAC_HEAVY_LABEL set: says so" $?
 
-# 3. No wrapper anywhere: fail closed before any cargo.
+# 3. No wrapper configured (OJAS_MAC_HEAVY unset): runs directly without failing closed.
 run -- "${BASE[@]}" gotip
-[[ "$rc" -eq 1 ]] && has "OJAS_MAC_HEAVY" && log_lacks "cargo"; check "3 no wrapper: rc 1, names OJAS_MAC_HEAVY, no cargo (got $rc)" $?
+[[ "$rc" -eq 0 ]] && [[ "$(cnt mac_heavy)" -eq 0 ]] && log_has "cargo clippy" && has "OJAS_MAC_HEAVY unset"; check "3 no wrapper: runs unlocked, rc 0 (got $rc)" $?
 run OJAS_MAC_HEAVY="$tmp/nonexistent" -- "${BASE[@]}" gotip
 [[ "$rc" -eq 64 ]] && log_lacks "cargo"; check "3b OJAS_MAC_HEAVY not a file: rc 64 (got $rc)" $?
 

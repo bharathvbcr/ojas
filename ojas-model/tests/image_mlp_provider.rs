@@ -19,7 +19,7 @@ use ojas_train::lappi::run_control::{MonotonicClock, WallClockCap};
 use ojas_train::lappi::schedule::LrSchedule;
 use ojas_train::lappi::step::BatchStepProvider;
 use ojas_train::lappi::trainer::{
-    CheckpointPolicy, EpochSource, Hooks, ResumeState, TrainConfig, TrainResult,
+    CheckpointPolicy, EpochSource, Hooks, LappiTrainConfig, ResumeState, TrainResult,
 };
 use ojas_train::{parameters_digest, train, train_epochs};
 
@@ -112,8 +112,8 @@ fn cpu() -> CpuBackend {
     CpuBackend::new(Budget::new(8 << 30)).with_numerics(Numerics::Exact)
 }
 
-fn config(total_steps: u64, checkpoint: Option<CheckpointPolicy>) -> TrainConfig {
-    TrainConfig {
+fn config(total_steps: u64, checkpoint: Option<CheckpointPolicy>) -> LappiTrainConfig {
+    LappiTrainConfig {
         schedule: LrSchedule::new(LR, total_steps, 1, LR / 10.0).unwrap(),
         cap: WallClockCap::new(3600.0).unwrap(),
         grad_accum: 1,

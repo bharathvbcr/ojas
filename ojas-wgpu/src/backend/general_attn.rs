@@ -1,10 +1,11 @@
 //! General scaled dot-product attention (`attention_forward`,
 //! `attention_forward_saving`, `attention_backward`).
 
-use ojas_core::{
-    attention_backward_dims, attention_forward_dims, attention_forward_saving_dims,
-    attention_scale, AttentionDims, AttentionGrad, AttentionOpts, OjasError, Tensor,
+use ojas_core::backend_contract::attention_scale;
+use ojas_core::shapes::{
+    attention_backward_dims, attention_forward_dims, attention_forward_saving_dims, AttentionDims,
 };
+use ojas_core::{AttentionGrad, AttentionOpts, OjasError, Tensor};
 use ojas_kernels::{WgslModule, ATTENTION_MAX_HEAD_DIM};
 
 use super::{bind, k, product, u, Kernel, Op, WgpuBackend, ATTN_B, ATTN_F, ATTN_FS};
@@ -47,7 +48,8 @@ fn attn_words(
     scale: f32,
     has_key_lens: bool,
     write_lse: bool,
-) -> Result<[u32; 13], OjasError> {
+    num_segs: usize,
+) -> Result<[u32; 14], OjasError> {
     if d.head_dim > ATTENTION_MAX_HEAD_DIM as usize {
         return Err(OjasError::UnsupportedHeadDim {
             head_dim: d.head_dim.min(u32::MAX as usize) as u32,
@@ -76,6 +78,12 @@ fn attn_words(
     if write_lse {
         flags |= 32;
     }
+    if d.cu_seqlens {
+        flags |= 64;
+    }
+    if d.allow_neg_inf_bias {
+        flags |= 128;
+    }
     let (bb, bh, bq) = match d.bias {
         Some(b) => (u(op, b.batch)?, u(op, b.heads)?, u(op, b.queries)?),
         None => (1, 1, 1),
@@ -95,11 +103,12 @@ fn attn_words(
         bh,
         bq,
         u(op, bht)?,
+        u(op, num_segs)?,
     ])
 }
 
 fn attn_is_masked(d: &AttentionDims, has_key_lens: bool) -> bool {
-    d.causal || d.window.is_some() || d.radius.is_some() || has_key_lens
+    d.causal || d.window.is_some() || d.radius.is_some() || has_key_lens || d.allow_neg_inf_bias
 }
 
 impl WgpuBackend {
@@ -119,9 +128,10 @@ impl WgpuBackend {
         let vv = self.placed(op, v)?;
         let bias_v = opts.bias.map(|b| self.placed(op, b)).transpose()?;
         let kl_v = opts.key_lens.map(|l| self.placed(op, l)).transpose()?;
+        let num_segs = opts.cu_seqlens.map_or(0, |cu| cu.len() - 1);
         let dim_u32 = u(op, d.head_dim)?;
         let scale = attention_scale(dim_u32, opts.scale)?;
-        let words = attn_words(op, &d, scale, kl_v.is_some(), save_lse)?;
+        let words = attn_words(op, &d, scale, kl_v.is_some(), save_lse, num_segs)?;
         let bht = product(op, &[d.batch, d.heads, d.q_len])?;
         let grid = self.groups(bht)?;
         let (out, out_b) = self.out(op, qv.shape())?;
@@ -143,21 +153,30 @@ impl WgpuBackend {
             Some(lv) => Some(bind(op, &mut job, lv)?),
             None => None,
         };
+        let cub = match opts.cu_seqlens {
+            Some(cu) => Some(job.upload_u32(cu)?),
+            None => None,
+        };
         if attn_is_masked(&d, kl_v.is_some()) {
             self.check_finite_f32(op, &mut job, &qv, &qb)?;
             self.check_finite_f32(op, &mut job, &kv, &kb)?;
             self.check_finite_f32(op, &mut job, &vv, &vb)?;
             if let (Some(bv), Some(bb)) = (&bias_v, &bb) {
-                self.check_finite_f32(op, &mut job, bv, bb)?;
+                if d.allow_neg_inf_bias {
+                    self.check_bias_neg_inf_f32(op, &mut job, bv, bb)?;
+                } else {
+                    self.check_finite_f32(op, &mut job, bv, bb)?;
+                }
             }
         }
         let b_ref: &dyn crate::context::Binding = match &bb {
             Some(b) => b,
             None => &dummy_r,
         };
-        let kl_ref: &dyn crate::context::Binding = match &klb {
-            Some(l) => l,
-            None => &dummy_r,
+        let u0_ref: &dyn crate::context::Binding = match (&cub, &klb) {
+            (Some(c), _) => c,
+            (None, Some(l)) => l,
+            (None, None) => &dummy_r,
         };
         let dummy_lse = if saved.is_none() {
             Some(job.scratch(4)?)
@@ -172,7 +191,7 @@ impl WgpuBackend {
         job.dispatch(
             &GEN_ATTN_FWD,
             &words,
-            &[&qb, &kb, &vb, b_ref, kl_ref, &out_b, lse_ref],
+            &[&qb, &kb, &vb, b_ref, u0_ref, &out_b, lse_ref],
             grid,
         )?;
         job.commit()?;
@@ -225,9 +244,10 @@ impl WgpuBackend {
         let dov = self.placed(op, grad_output)?;
         let bias_v = opts.bias.map(|b| self.placed(op, b)).transpose()?;
         let kl_v = opts.key_lens.map(|l| self.placed(op, l)).transpose()?;
+        let num_segs = opts.cu_seqlens.map_or(0, |cu| cu.len() - 1);
         let dim_u32 = u(op, d.head_dim)?;
         let scale = attention_scale(dim_u32, opts.scale)?;
-        let words = attn_words(op, &d, scale, kl_v.is_some(), false)?;
+        let words = attn_words(op, &d, scale, kl_v.is_some(), false, num_segs)?;
 
         let bht = product(op, &[d.batch, d.heads, d.q_len])?;
         let bhkvt = product(op, &[d.batch, d.kv_heads, d.kv_len])?;
@@ -265,6 +285,10 @@ impl WgpuBackend {
             Some(lv) => Some(bind(op, &mut job, lv)?),
             None => None,
         };
+        let cub = match opts.cu_seqlens {
+            Some(cu) => Some(job.upload_u32(cu)?),
+            None => None,
+        };
         if attn_is_masked(&d, kl_v.is_some()) {
             self.check_finite_f32(op, &mut job, &qv, &qb)?;
             self.check_finite_f32(op, &mut job, &kv, &kb)?;
@@ -273,41 +297,57 @@ impl WgpuBackend {
             self.check_finite_f32(op, &mut job, &lsev, &lseb)?;
             self.check_finite_f32(op, &mut job, &dov, &dob)?;
             if let (Some(bv), Some(bb)) = (&bias_v, &bb) {
-                self.check_finite_f32(op, &mut job, bv, bb)?;
+                if d.allow_neg_inf_bias {
+                    self.check_bias_neg_inf_f32(op, &mut job, bv, bb)?;
+                } else {
+                    self.check_finite_f32(op, &mut job, bv, bb)?;
+                }
             }
         }
         let b_ref: &dyn crate::context::Binding = match &bb {
             Some(b) => b,
             None => &dummy_r,
         };
-        let kl_ref: &dyn crate::context::Binding = match &klb {
-            Some(l) => l,
-            None => &dummy_r,
+        let u0_ref: &dyn crate::context::Binding = match (&cub, &klb) {
+            (Some(c), _) => c,
+            (None, Some(l)) => l,
+            (None, None) => &dummy_r,
+        };
+        // Backward dQ/dV/dK reuse binding 6 (x4) for `cu_seqlens` when packed so
+        // every kernel stays at or below the 8-storage-buffer WebGPU limit (7 data
+        // slots plus the binding 1 fault buffer). `attention_layout` in
+        // `ojas-core/src/shapes.rs` forbids combining `cu_seqlens` with `bias`,
+        // `key_lens`, or `radius`, so `x4` is never used as a bias buffer when
+        // `d.cu_seqlens` is true.
+        let x4_ref: &dyn crate::context::Binding = if d.cu_seqlens {
+            cub.as_ref().expect("cu_seqlens")
+        } else {
+            b_ref
         };
 
         let stats = job.scratch((stats_elems as u64) * 4)?;
         job.dispatch(
             &GEN_ATTN_BWD_DELTA,
             &words,
-            &[&ob, &dob, &lseb, kl_ref, &stats],
+            &[&ob, &dob, &lseb, u0_ref, &stats],
             q_grid,
         )?;
         job.dispatch(
             &GEN_ATTN_BWD_DQ,
             &words,
-            &[&qb, &kb, &vb, &dob, b_ref, &stats, &gqb],
+            &[&qb, &kb, &vb, &dob, x4_ref, &stats, &gqb],
             q_grid,
         )?;
         job.dispatch(
             &GEN_ATTN_BWD_DV,
             &words,
-            &[&qb, &kb, &dob, b_ref, &stats, &gvb],
+            &[&qb, &kb, &dob, x4_ref, &stats, &gvb],
             kv_grid,
         )?;
         job.dispatch(
             &GEN_ATTN_BWD_DK,
             &words,
-            &[&qb, &kb, &vb, &dob, b_ref, &stats, &gkb],
+            &[&qb, &kb, &vb, &dob, x4_ref, &stats, &gkb],
             kv_grid,
         )?;
         let bias_out = if let Some((gb_t, gb_b)) = gbias {

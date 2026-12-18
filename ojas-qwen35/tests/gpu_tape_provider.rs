@@ -105,10 +105,10 @@ use ojas_model::qwen35::{
     load_hf, lora_targets, DeviceHooks, LoraInit, LoraTarget, OpenConfig, Qwen35Lora, Qwen35Spec,
     TapeStepProvider, LORA_KINDS,
 };
-use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
+use ojas_model::ActivationCheckpoint;
 use ojas_qwen35::Snapshot;
 use ojas_train::lappi::step::{
-    AdamWHyper, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError, StepProvider,
+    AdamWConfig, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError, StepProvider,
 };
 
 use common::{single_weights_file, snapshot_dir};
@@ -215,12 +215,11 @@ fn base_identity(path: &Path) -> BaseIdentity {
             .map(str::to_string)
     });
     let sha256 = blob.unwrap_or_else(|| open_sha256_hex(path).unwrap().1);
-    BaseIdentity {
-        file_name: path.file_name().unwrap().to_string_lossy().into_owned(),
+    BaseIdentity::single(
+        path.file_name().unwrap().to_string_lossy().into_owned(),
         sha256,
-        shards: Vec::new(),
-        quantizer: None,
-    }
+        None,
+    )
 }
 
 /// Rank 4 / alpha 8 adapters from `qwen35_tiny_lora` (`A` random, `B` non-zero),
@@ -254,18 +253,13 @@ fn tiny_adapters(t: &Tiny) -> Qwen35Lora<LoraSite<Tensor>> {
 
 fn open_tiny<B: Backend>(backend: B, hooks: DeviceHooks<B>) -> P<B> {
     let t = tiny();
-    let cfg = OpenConfig {
-        spec: t.spec.clone(),
-        prefix: t.prefix.clone(),
-        base_path: t.base_path.clone(),
-        base_file: None,
-        base_id: t.base_id.clone(),
-        linears: DType::F32,
-        table: DType::F32,
-        widest: TINY_WIDEST,
-        chunk: DEFAULT_CE_CHUNK,
-        activations: ActivationCheckpoint::Off,
-    };
+    let cfg = OpenConfig::new(
+        t.spec.clone(),
+        t.prefix.clone(),
+        t.base_path.clone(),
+        t.base_id.clone(),
+        TINY_WIDEST,
+    );
     let lora = LoraInit {
         config: LoraConfig::new(RANK, ALPHA, 0.0).unwrap(),
         adapters: tiny_adapters(&t),
@@ -373,13 +367,14 @@ fn outside(_: &[u32], hidden: &[f32]) -> Result<Vec<f32>, StepError> {
     Ok(hidden.iter().map(|x| 0.01 * x).collect())
 }
 
-fn hyper(grad_scale: f64) -> AdamWHyper {
-    AdamWHyper {
+fn hyper(grad_scale: f64) -> AdamWConfig {
+    AdamWConfig {
         lr: 5e-3,
         beta1: 0.9,
         beta2: 0.999,
         eps: 1e-8,
         grad_scale,
+        weight_decay: 0.0,
     }
 }
 
@@ -769,18 +764,10 @@ fn open_2b(tokens: usize) -> P<MetalBackend> {
         (targets, adapters)
     };
     let backend = MetalBackend::new(Budget::new(KR_DEVICE_BUDGET)).unwrap();
-    let cfg = OpenConfig {
-        spec,
-        prefix,
-        base_id: base_identity(&base_path),
-        base_path,
-        base_file: None,
-        linears: DType::Bf16,
-        table: DType::Bf16,
-        widest: tokens,
-        chunk: DEFAULT_CE_CHUNK,
-        activations: ActivationCheckpoint::Blocks,
-    };
+    let cfg = OpenConfig::new(spec, prefix, base_path, base_identity(&base_path), tokens)
+        .with_linears(DType::Bf16)
+        .with_table(DType::Bf16)
+        .with_activations(ActivationCheckpoint::Blocks);
     let mut p = TapeStepProvider::open_lora(
         backend,
         metal_hooks(),
@@ -841,12 +828,13 @@ fn kr_step(p: &mut P<MetalBackend>, step: u64, tokens: usize) -> f64 {
     };
     let loss = p.accumulate(&job, BankMode::Overwrite, None).unwrap();
     let entries = n_trainable(p);
-    let hyper = AdamWHyper {
+    let hyper = AdamWConfig {
         lr: 1e-4,
         beta1: 0.9,
         beta2: 0.999,
         eps: 1e-8,
         grad_scale: 1.0,
+        weight_decay: 0.0,
     };
     let next = p.step_count() + 1;
     p.adamw_step(&hyper, next, &vec![1.0; entries], &vec![0.01; entries])

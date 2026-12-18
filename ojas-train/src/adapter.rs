@@ -18,8 +18,8 @@ use std::path::{Path, PathBuf};
 use ojas_autograd::{Tape, Var};
 use ojas_core::{
     step::{
-        check_per_entry, AdamWHyper, BankMode, BatchStepProvider, CheckpointContext, ParamSpec,
-        StepError, StorageDtype,
+        check_per_entry, BankMode, BatchStepProvider, CheckpointContext, ParamSpec, StepError,
+        StorageDtype,
     },
     AdamWConfig, Backend, BackendId, DType, OjasError, Tensor,
 };
@@ -405,7 +405,7 @@ where
 
     fn adamw_step(
         &mut self,
-        hyper: &AdamWHyper,
+        hyper: &AdamWConfig,
         step: u64,
         lr_scale: &[f64],
         weight_decay: &[f64],
@@ -436,6 +436,7 @@ where
                 beta2: hyper.beta2,
                 eps: hyper.eps,
                 weight_decay: weight_decay[k],
+                grad_scale: 1.0,
             })
             .collect();
 

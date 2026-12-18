@@ -1,6 +1,6 @@
 //! Reusable device-resident, all-or-nothing AdamW optimizer.
 //!
-//! [`ojas_core::BackendModule::adamw_step`] updates one parameter at a time.
+//! [`ojas_core::BackendOptim::adamw_step`] updates one parameter at a time.
 //! [`adamw_all_or_nothing`] (and its split passes [`check_all`] / [`apply_all`])
 //! wraps it in two passes so a non-finite gradient, bad config, or shared buffer
 //! in entry `k` refuses the whole step before entry `0` moves.
@@ -12,9 +12,10 @@
 
 use std::fmt;
 
+use ojas_core::backend_contract::check_adamw;
+use ojas_core::shapes::adamw_step_dims;
 use ojas_core::{
-    adamw_step_dims, check_adamw, step::ParamSpec, AdamWConfig, Backend, BackendId, Budget, DType,
-    OjasError, Tensor,
+    step::ParamSpec, AdamWConfig, Backend, BackendId, Budget, DType, OjasError, Tensor,
 };
 
 /// The largest f32 whose square is a finite f32 (`2^64 - 2^40`, just under
@@ -136,7 +137,7 @@ impl fmt::Display for OptimError {
 impl std::error::Error for OptimError {}
 
 /// Step every entry once at `step` (the count before this update, as
-/// [`ojas_core::BackendModule::adamw_step`] takes it), or none. `budget` is
+/// [`ojas_core::BackendOptim::adamw_step`] takes it), or none. `budget` is
 /// charged for one downloaded gradient at a time.
 pub fn adamw_all_or_nothing<B: Backend + ?Sized>(
     backend: &B,
@@ -231,7 +232,7 @@ pub fn apply_all<B: Backend + ?Sized>(
     backend.sync().map_err(OptimError::SyncAfterApply)
 }
 
-/// Queue [`ojas_core::BackendFloat::adamw_step_scaled`] for every entry in
+/// Queue [`ojas_core::BackendOptim::adamw_step_scaled`] for every entry in
 /// order with `grad_scale`, without calling [`ojas_core::BackendCore::sync`].
 /// Intended for callers that perform a single step-boundary finiteness check
 /// and sync after queuing the full optimizer pass.

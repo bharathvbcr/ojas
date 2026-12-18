@@ -23,7 +23,7 @@
 //!   and a bf16 table), rank 16 / alpha 16 adapters (f32, `A` random and `B`
 //!   zero) on the ten `LoraKind` linears of every layer, `forward_loss_lora`
 //!   (the fused tied head over every position), `backward`, and one
-//!   `ojas_core::BackendModule::adamw_step` per adapter tensor with both moments resident.
+//!   `ojas_core::BackendOptim::adamw_step` per adapter tensor with both moments resident.
 //!   `QWEN35_MEM_CKPT` is `on` (every layer a checkpointed segment, the
 //!   default) or `off`. One warmup step, then three timed steps: the row
 //!   carries the first step's wall, every step's wall, tokens/s as the mean
@@ -122,7 +122,7 @@ use ojas_model::qwen35::{
 };
 
 use ojas_autograd::{Grad, Tape, Var};
-use ojas_core::{BackendCore, BackendModule, Budget, DType, Tensor};
+use ojas_core::{BackendCore, BackendModule, BackendOptim, Budget, DType, Tensor};
 use ojas_io::sha256::open_sha256_hex;
 use ojas_io::SafeTensors;
 use ojas_metal::{MetalBackend, UploadCounts, WaitCounts};
@@ -641,6 +641,7 @@ impl LoraTrainer {
                 beta2: 0.999,
                 eps: 1e-8,
                 weight_decay: 0.0,
+                grad_scale: 1.0,
             },
             checkpoint,
             steps: 0,
@@ -1144,12 +1145,11 @@ fn provider_base_identity(path: &std::path::Path) -> BaseIdentity {
             .map(str::to_string)
     });
     let sha256 = blob.unwrap_or_else(|| open_sha256_hex(path).unwrap().1);
-    BaseIdentity {
-        file_name: path.file_name().unwrap().to_string_lossy().into_owned(),
+    BaseIdentity::single(
+        path.file_name().unwrap().to_string_lossy().into_owned(),
         sha256,
-        shards: Vec::new(),
-        quantizer: None,
-    }
+        None,
+    )
 }
 
 /// One provider step's mean cross-entropy and its two phases' device-complete
@@ -1196,12 +1196,13 @@ fn provider_step(
     m.sync()
         .map_err(|e| ("sync accumulate", format!("{e:?}")))?;
     let accumulate_ms = ms(started.elapsed());
-    let hyper = lstep::AdamWHyper {
+    let hyper = lstep::AdamWConfig {
         lr: LORA_LR,
         beta1: 0.9,
         beta2: 0.999,
         eps: 1e-8,
         grad_scale,
+        weight_decay: 0.0,
     };
     let next = p.step_count() + 1;
     let optimizer = Instant::now();
@@ -1273,18 +1274,16 @@ fn tape_provider(snap: &Snapshot, ids: &[u32], mut r: Row, clip: bool) -> Row {
         (targets, adapters)
     };
     r.num("adapter_sites", targets.len() as u64);
-    let open_cfg = OpenConfig {
+    let open_cfg = OpenConfig::new(
         spec,
-        prefix: cfg.tower_prefix.clone(),
-        base_id: provider_base_identity(&weights),
-        base_path: weights,
-        base_file: None,
-        linears: DType::Bf16,
-        table: DType::Bf16,
-        widest: n,
-        chunk: DEFAULT_CE_CHUNK,
-        activations: checkpoint,
-    };
+        cfg.tower_prefix.clone(),
+        weights,
+        provider_base_identity(&weights),
+        n,
+    )
+    .with_linears(DType::Bf16)
+    .with_table(DType::Bf16)
+    .with_activations(checkpoint);
     let hooks = DeviceHooks {
         freeze: Some(Box::new(|b: &MetalBackend, t: &Tensor| b.freeze_checked(t))),
         rebind: Some(Box::new(|b: &MetalBackend, budget: Budget| {

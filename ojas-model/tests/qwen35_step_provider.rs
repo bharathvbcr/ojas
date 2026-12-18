@@ -34,7 +34,7 @@ use std::sync::{Arc, OnceLock};
 
 use ojas_core::{
     forward_backend_methods, BackendCore, BackendFloat, BackendId, BackendInt, BackendModule,
-    DType, Numerics, Tensor,
+    Numerics, Tensor,
 };
 use ojas_cpu::CpuBackend;
 use ojas_io::sha256::{open_sha256_hex, HashedFile};
@@ -43,9 +43,9 @@ use ojas_model::lora::LoraConfig;
 use ojas_model::preflight::{Calibration, Point};
 use ojas_model::qwen35::adapters::{lora_a_name, lora_b_name, BaseIdentity};
 use ojas_model::qwen35::{hf_tensors, DeviceHooks, LoraInit, OpenConfig, TapeStepProvider};
-use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
+use ojas_model::ActivationCheckpoint;
 use ojas_train::lappi::step::{
-    AdamWHyper, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError, StepProvider,
+    AdamWConfig, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError, StepProvider,
 };
 use qwen35_common::lora::*;
 use qwen35_common::*;
@@ -87,27 +87,17 @@ fn base_identity() -> BaseIdentity {
     let sha = SHA
         .get_or_init(|| open_sha256_hex(&dir().join(BASE_FILE)).unwrap().1)
         .clone();
-    BaseIdentity {
-        file_name: BASE_FILE.to_string(),
-        sha256: sha,
-        shards: Vec::new(),
-        quantizer: None,
-    }
+    BaseIdentity::single(BASE_FILE.to_string(), sha, None)
 }
 
 fn open_config(widest: usize) -> OpenConfig {
-    OpenConfig {
-        spec: spec(),
-        prefix: PREFIX.to_string(),
-        base_path: dir().join(BASE_FILE),
-        base_file: None,
-        base_id: base_identity(),
-        linears: DType::F32,
-        table: DType::F32,
+    OpenConfig::new(
+        spec(),
+        PREFIX.to_string(),
+        dir().join(BASE_FILE),
+        base_identity(),
         widest,
-        chunk: DEFAULT_CE_CHUNK,
-        activations: ActivationCheckpoint::Off,
-    }
+    )
 }
 
 fn lora_init(nonzero_b: bool) -> LoraInit {
@@ -190,13 +180,14 @@ fn outside(_: &[u32], hidden: &[f32]) -> Result<Vec<f32>, StepError> {
     Ok(hidden.iter().map(|x| 0.01 * x).collect())
 }
 
-fn hyper(grad_scale: f64) -> AdamWHyper {
-    AdamWHyper {
+fn hyper(grad_scale: f64) -> AdamWConfig {
+    AdamWConfig {
         lr: 5e-3,
         beta1: 0.9,
         beta2: 0.999,
         eps: 1e-8,
         grad_scale,
+        weight_decay: 0.0,
     }
 }
 
@@ -792,6 +783,10 @@ impl BackendInt for DeviceLike {
 
 impl BackendModule for DeviceLike {
     ojas_core::with_backend_methods!(forward_backend_methods, { self, self.0, none, all_but_id, module});
+}
+
+impl ojas_core::BackendOptim for DeviceLike {
+    ojas_core::with_backend_methods!(forward_backend_methods, { self, self.0, none, all_but_id, optim});
 }
 
 fn device_like() -> DeviceLike {
@@ -2104,11 +2099,12 @@ fn step_boundary_nonfinite_fault_injection_halts_before_committing_step() {
     let n_entries = p.parameters().iter().filter(|s| s.trainable).count();
     let lr_scale = vec![1.0; n_entries];
     let wd = vec![0.0; n_entries];
-    let hyper = AdamWHyper {
+    let hyper = AdamWConfig {
         lr: 1e-3,
         beta1: 0.9,
         beta2: 0.95,
         eps: 1e-8,
+        weight_decay: 0.0,
         grad_scale: 1.0,
     };
 
@@ -2120,4 +2116,53 @@ fn step_boundary_nonfinite_fault_injection_halts_before_committing_step() {
     );
     // Step counter must NOT have been incremented!
     assert_eq!(p.step_count(), 0);
+}
+
+#[test]
+fn open_config_and_base_identity_builders_cover_all_fields() {
+    use ojas_core::{CeChunk, DType};
+    use ojas_model::qwen35::adapters::{QuantStorage, QuantizerRecord, ShardDigest};
+
+    let shard = ShardDigest {
+        file_name: "model-00001-of-00001.safetensors".to_string(),
+        sha256: "a".repeat(64),
+    };
+    let q = QuantizerRecord {
+        format: "mlx-affine-8".to_string(),
+        group_size: "64".to_string(),
+        mlx_version: "0.24.0".to_string(),
+        storage: QuantStorage::FakeQuantBf16,
+        bits: None,
+    };
+    let single = BaseIdentity::single("model.safetensors", "b".repeat(64), None)
+        .with_quantizer(Some(q.clone()));
+    assert_eq!(single.file_name, "model.safetensors");
+    assert_eq!(single.sha256, "b".repeat(64));
+    assert!(single.shards.is_empty());
+    assert_eq!(single.quantizer, Some(q.clone()));
+
+    let sharded = BaseIdentity::sharded(
+        "model.safetensors.index.json",
+        "c".repeat(64),
+        vec![shard.clone()],
+        None,
+    )
+    .with_shards(vec![shard.clone()]);
+    assert_eq!(sharded.shards, vec![shard]);
+
+    let chunk = CeChunk { rows: 16, cols: 64 };
+    let hashed = Arc::new(HashedFile::open(&dir().join(BASE_FILE)).unwrap());
+    let cfg = OpenConfig::new(spec(), PREFIX, dir().join(BASE_FILE), base_identity(), 32)
+        .with_base_file(Arc::clone(&hashed))
+        .with_linears(DType::Bf16)
+        .with_table(DType::Bf16)
+        .with_chunk(chunk)
+        .with_activations(ActivationCheckpoint::Blocks);
+    assert_eq!(cfg.prefix, PREFIX);
+    assert_eq!(cfg.widest, 32);
+    assert!(cfg.base_file.is_some());
+    assert_eq!(cfg.linears, DType::Bf16);
+    assert_eq!(cfg.table, DType::Bf16);
+    assert_eq!(cfg.chunk, chunk);
+    assert_eq!(cfg.activations, ActivationCheckpoint::Blocks);
 }

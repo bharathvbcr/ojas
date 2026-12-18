@@ -123,11 +123,11 @@ impl Ring {
             .and_then(|n| n.checked_mul(4))
             .unwrap_or(u64::MAX);
         let live = (self.len as u64).saturating_mul(width);
-        OjasError::CapacityExceeded {
-            requested: live.saturating_add((extra as u64).saturating_mul(width)),
-            cap: (self.capacity as u64).saturating_mul(width),
+        OjasError::capacity_exceeded(
+            live.saturating_add((extra as u64).saturating_mul(width)),
+            (self.capacity as u64).saturating_mul(width),
             live,
-        }
+        )
     }
 
     /// Forget every position.
@@ -318,7 +318,7 @@ fn blocks<B: Backend>(
             g.cached_attn(q, keys, values, at + tn, window)
         };
         let out = block_with(eval, spec, p, &x, v0.as_ref(), rope, batch, attend)?;
-        if v0.is_none() {
+        if spec.value_residual && v0.is_none() {
             v0 = Some(out.raw_v);
         }
         x = out.x;

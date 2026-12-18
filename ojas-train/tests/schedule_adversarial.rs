@@ -14,10 +14,12 @@ use ojas_train::lappi::mock::ToyProvider;
 use ojas_train::lappi::pyjson::{dumps, CANONICAL};
 use ojas_train::lappi::recipe::OptimizerRecipe;
 use ojas_train::lappi::run_control::{ConsumedPrefix, MonotonicClock, WallClockCap};
-use ojas_train::lappi::schedule::{Decay, LrSchedule, ScheduleError, MAX_LOSS_POINTS};
+use ojas_train::lappi::schedule::{
+    Decay, DecayJson, LrSchedule, LrScheduleJson, ScheduleError, MAX_LOSS_POINTS,
+};
 use ojas_train::lappi::trainer::{
-    train, BatchCounts, CheckpointPolicy, ConsumedBatch, Hooks, HostParams, MicroBatchPlan,
-    MicroLoss, Objective, ResumeState, SequenceWork, TrainConfig, TrainError,
+    train, BatchCounts, CheckpointPolicy, ConsumedBatch, Hooks, HostParams, LappiTrainConfig,
+    MicroBatchPlan, MicroLoss, Objective, ResumeState, SequenceWork, TrainError,
 };
 
 // ---------------------------------------------------------------- helpers
@@ -719,6 +721,10 @@ impl Objective for NextToken {
         "ft"
     }
 
+    fn shard_digest(&self) -> Option<&str> {
+        Some("0000000000000000000000000000000000000000000000000000000000000000")
+    }
+
     fn plan(&mut self, batch: &Batch) -> Result<MicroBatchPlan, TrainError> {
         let tokens: Vec<u32> = (0..5).map(|k| ((batch.0 * 3 + k * 2) % 8) as u32).collect();
         Ok(MicroBatchPlan {
@@ -767,8 +773,8 @@ fn scratch(tag: &str) -> PathBuf {
     root
 }
 
-fn cfg(schedule: LrSchedule, dir: PathBuf) -> TrainConfig {
-    TrainConfig {
+fn cfg(schedule: LrSchedule, dir: PathBuf) -> LappiTrainConfig {
+    LappiTrainConfig {
         schedule,
         cap: WallClockCap::new(3600.0).unwrap(),
         grad_accum: 1,

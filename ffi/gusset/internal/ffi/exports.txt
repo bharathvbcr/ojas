@@ -1,0 +1,17 @@
+gusset_abi_fields
+gusset_abi_layout
+gusset_alloc_stats
+gusset_buf_alloc
+gusset_buf_free
+gusset_cancel
+gusset_cancel_all
+gusset_drain_logs
+gusset_handle_close
+gusset_handle_open
+gusset_handle_ring
+gusset_init
+gusset_ring_release
+gusset_shutdown
+gusset_status_free
+gusset_submit
+gusset_take

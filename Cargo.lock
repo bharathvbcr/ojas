@@ -244,6 +244,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "gusset-example"
+version = "0.0.3"
+dependencies = [
+ "gusset",
+ "libc",
+]
+
+[[package]]
 name = "half"
 version = "2.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -451,6 +459,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "numcheck"
+version = "0.1.0"
+
+[[package]]
 name = "objc2"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -545,6 +557,7 @@ name = "ojas"
 version = "0.1.0"
 dependencies = [
  "ojas-autograd",
+ "ojas-calibrate",
  "ojas-core",
  "ojas-cpu",
  "ojas-data",
@@ -568,6 +581,14 @@ dependencies = [
  "ojas-metal",
  "ojas-test-support",
  "ojas-wgpu",
+]
+
+[[package]]
+name = "ojas-calibrate"
+version = "0.1.0"
+dependencies = [
+ "ojas-core",
+ "ojas-io",
 ]
 
 [[package]]
@@ -631,6 +652,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ojas-dist"
+version = "0.1.0"
+dependencies = [
+ "ojas-autograd",
+ "ojas-core",
+ "ojas-cpu",
+ "ojas-io",
+ "ojas-nn",
+]
+
+[[package]]
 name = "ojas-gusset-engine"
 version = "0.1.0"
 dependencies = [
@@ -644,6 +676,7 @@ name = "ojas-hip"
 version = "0.1.0"
 dependencies = [
  "hip-runtime-sys",
+ "ojas-core",
  "ojas-device",
 ]
 
@@ -778,6 +811,7 @@ dependencies = [
  "ojas-autograd",
  "ojas-core",
  "ojas-cpu",
+ "ojas-data",
  "ojas-device",
  "ojas-io",
 ]
@@ -786,6 +820,7 @@ dependencies = [
 name = "ojas-wgpu"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "ojas-core",
  "ojas-cpu",
  "ojas-device",
@@ -796,6 +831,7 @@ dependencies = [
  "ojas-test-support",
  "pollster",
  "wgpu",
+ "windows",
 ]
 
 [[package]]
@@ -1060,6 +1096,7 @@ dependencies = [
  "block2",
  "dispatch2",
  "libc",
+ "numcheck",
  "objc2",
  "objc2-foundation",
  "objc2-metal",

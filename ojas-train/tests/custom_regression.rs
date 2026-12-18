@@ -15,7 +15,7 @@ use ojas_train::lappi::run_control::{ConsumedPrefix, MonotonicClock, WallClockCa
 use ojas_train::lappi::schedule::LrSchedule;
 use ojas_train::lappi::step::BatchStepProvider;
 use ojas_train::lappi::trainer::{
-    CheckpointPolicy, ConsumedBatch, Hooks, ResumeState, TrainConfig, TrainError,
+    CheckpointPolicy, ConsumedBatch, Hooks, LappiTrainConfig, ResumeState, TrainError,
 };
 use ojas_train::{parameters_digest, train, ModelStep, ParamRegistry, TapeModelAdapter};
 
@@ -161,8 +161,8 @@ fn make_batches(count: u64, budget: &Budget) -> Vec<Result<RegressionBatch, Trai
         .collect()
 }
 
-fn train_cfg(total_steps: u64, checkpoint: Option<CheckpointPolicy>) -> TrainConfig {
-    TrainConfig {
+fn train_cfg(total_steps: u64, checkpoint: Option<CheckpointPolicy>) -> LappiTrainConfig {
+    LappiTrainConfig {
         schedule: LrSchedule::new(1e-2, total_steps, 1, 1e-3).unwrap(),
         cap: WallClockCap::new(3600.0).unwrap(),
         grad_accum: 2,

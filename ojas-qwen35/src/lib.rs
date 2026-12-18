@@ -22,9 +22,9 @@
 //! - `state`: the masters and AdamW-moment directory format on disk through
 //!   ojas-io (shard planner, streaming writer, checked reader).
 //!
-//! Off macOS the crate is empty: tessl builds only there.
+//! All modules compile on every platform; on macOS, `config` additionally
+//! cross-checks its parsed fields against tessl's reader.
 
-#![cfg(target_os = "macos")]
 #![deny(missing_docs)]
 
 pub mod config;
