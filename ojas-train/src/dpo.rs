@@ -25,7 +25,7 @@ use ojas_core::step::{
     AdamWConfig, AdapterMode, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError,
     StepProvider,
 };
-use ojas_core::{exp_f64, log1p_f64};
+use ojas_core::{exp_f64, log1p_f64, Backend, OjasError, Tensor};
 use ojas_data::{CounterRng, DatasetError, PreferencePair, PreferencePairDataset};
 use ojas_io::sha256::{to_hex, Sha256};
 
@@ -38,6 +38,8 @@ pub enum DpoError {
     Dataset(DatasetError),
     /// Underlying [`StepProvider`] failed or refused an unsupported operation.
     Provider(StepError),
+    /// Underlying [`Backend`] op failed (for example `log_sigmoid_forward` or `log_sigmoid_backward`).
+    Backend(OjasError),
     /// A non-finite reference log-probability, policy loss, margin, weight, or
     /// gradient norm was encountered; the step stopped before `adamw_step`.
     NonFinite(String),
@@ -49,6 +51,7 @@ impl fmt::Display for DpoError {
             Self::InvalidConfig(msg) => write!(f, "dpo invalid config: {msg}"),
             Self::Dataset(err) => write!(f, "dpo dataset error: {err}"),
             Self::Provider(err) => write!(f, "dpo provider error: {err}"),
+            Self::Backend(err) => write!(f, "dpo backend error: {err}"),
             Self::NonFinite(msg) => write!(f, "dpo non-finite value: {msg}"),
         }
     }
@@ -59,6 +62,7 @@ impl std::error::Error for DpoError {
         match self {
             Self::Dataset(e) => Some(e),
             Self::Provider(e) => Some(e),
+            Self::Backend(e) => Some(e),
             Self::InvalidConfig(_) | Self::NonFinite(_) => None,
         }
     }
@@ -73,6 +77,12 @@ impl From<DatasetError> for DpoError {
 impl From<StepError> for DpoError {
     fn from(err: StepError) -> Self {
         Self::Provider(err)
+    }
+}
+
+impl From<OjasError> for DpoError {
+    fn from(err: OjasError) -> Self {
+        Self::Backend(err)
     }
 }
 
@@ -183,6 +193,102 @@ pub fn dpo_eval_pair(
 
     let loss = softplus_f64(-margin);
     let weight = beta * sigmoid_f64(-margin) / (accum as f64);
+    let chosen_scale = weight;
+    let rejected_scale = -weight;
+    if !loss.is_finite() || !chosen_scale.is_finite() || !rejected_scale.is_finite() {
+        return Err(DpoError::NonFinite(format!(
+            "loss={loss}, chosen_scale={chosen_scale}, rejected_scale={rejected_scale}"
+        )));
+    }
+
+    Ok(DpoPairEval {
+        policy_chosen_logp,
+        policy_rejected_logp,
+        ref_chosen_logp,
+        ref_rejected_logp,
+        reward_chosen,
+        reward_rejected,
+        margin,
+        loss,
+        chosen_scale,
+        rejected_scale,
+    })
+}
+
+/// Evaluate DPO loss `-log_sigmoid(margins)` and its gradient `-sigmoid(-margins)`
+/// directly on `backend` without moving data to host `f64`.
+///
+/// Both returned tensors stay resident on `backend` with the same shape as `margins`.
+pub fn dpo_loss_on_backend<B: Backend + ?Sized>(
+    backend: &B,
+    margins: &Tensor,
+) -> Result<(Tensor, Tensor), DpoError> {
+    let log_sig = backend.log_sigmoid_forward(margins)?;
+    let loss = backend.scale_forward(&log_sig, -1.0)?;
+    let neg_ones = backend.fill(margins.shape(), margins.dtype(), -1.0)?;
+    let d_margin = backend.log_sigmoid_backward(margins, &neg_ones)?;
+    Ok((loss, d_margin))
+}
+
+/// Evaluate one DPO preference pair using [`Backend::log_sigmoid_forward`] and
+/// [`Backend::log_sigmoid_backward`] on `backend` instead of host `f64`
+/// `softplus_f64` / `sigmoid_f64`.
+pub fn dpo_eval_pair_on_backend<B: Backend + ?Sized>(
+    backend: &B,
+    policy_chosen_logp: f64,
+    policy_rejected_logp: f64,
+    ref_chosen_logp: f64,
+    ref_rejected_logp: f64,
+    beta: f64,
+    accum: usize,
+) -> Result<DpoPairEval, DpoError> {
+    if !(beta.is_finite() && beta > 0.0) {
+        return Err(DpoError::InvalidConfig(format!(
+            "beta must be finite and > 0, got {beta}"
+        )));
+    }
+    if accum == 0 {
+        return Err(DpoError::InvalidConfig(
+            "grad_accum_steps must be at least 1".to_string(),
+        ));
+    }
+    for (name, v) in [
+        ("policy_chosen_logp", policy_chosen_logp),
+        ("policy_rejected_logp", policy_rejected_logp),
+        ("ref_chosen_logp", ref_chosen_logp),
+        ("ref_rejected_logp", ref_rejected_logp),
+    ] {
+        if !v.is_finite() {
+            return Err(DpoError::NonFinite(format!("{name} is {v}")));
+        }
+    }
+
+    let reward_chosen = beta * (policy_chosen_logp - ref_chosen_logp);
+    let reward_rejected = beta * (policy_rejected_logp - ref_rejected_logp);
+    let margin = reward_chosen - reward_rejected;
+    if !margin.is_finite() {
+        return Err(DpoError::NonFinite(format!("margin is {margin}")));
+    }
+    let margin_f32 = margin as f32;
+    let scale_f32 = (beta / (accum as f64)) as f32;
+    if !margin_f32.is_finite() || !scale_f32.is_finite() {
+        return Err(DpoError::NonFinite(format!(
+            "margin_f32={margin_f32}, scale_f32={scale_f32}"
+        )));
+    }
+
+    let budget = backend.budget();
+    let margin_h = Tensor::from_f32(&[margin_f32], &[1], budget)?;
+    let scale_h = Tensor::from_f32(&[scale_f32], &[1], budget)?;
+    let margin_d = backend.upload(&margin_h)?;
+    let scale_d = backend.upload(&scale_h)?;
+
+    let log_sig_d = backend.log_sigmoid_forward(&margin_d)?;
+    let loss_d = backend.scale_forward(&log_sig_d, -1.0)?;
+    let weight_d = backend.log_sigmoid_backward(&margin_d, &scale_d)?;
+
+    let loss = f64::from(backend.download(&loss_d)?.to_f32_vec()?[0]);
+    let weight = f64::from(backend.download(&weight_d)?.to_f32_vec()?[0]);
     let chosen_scale = weight;
     let rejected_scale = -weight;
     if !loss.is_finite() || !chosen_scale.is_finite() || !rejected_scale.is_finite() {
@@ -540,6 +646,32 @@ impl DpoTrainer {
         provider: &mut P,
         dataset: &mut PreferencePairDataset,
     ) -> Result<DpoStepMetrics, DpoError> {
+        self.step_with_eval(provider, dataset, dpo_eval_pair)
+    }
+
+    /// Execute one DPO optimizer step evaluating the `log_sigmoid` loss and
+    /// gradient weight on `backend` via [`dpo_eval_pair_on_backend`] instead of
+    /// host `f64` `softplus_f64` / `sigmoid_f64`.
+    pub fn step_on_backend<P: StepProvider, B: Backend + ?Sized>(
+        &mut self,
+        provider: &mut P,
+        backend: &B,
+        dataset: &mut PreferencePairDataset,
+    ) -> Result<DpoStepMetrics, DpoError> {
+        self.step_with_eval(provider, dataset, |pc, pr, rc, rr, beta, accum| {
+            dpo_eval_pair_on_backend(backend, pc, pr, rc, rr, beta, accum)
+        })
+    }
+
+    fn step_with_eval<P: StepProvider, F>(
+        &mut self,
+        provider: &mut P,
+        dataset: &mut PreferencePairDataset,
+        mut eval_pair: F,
+    ) -> Result<DpoStepMetrics, DpoError>
+    where
+        F: FnMut(f64, f64, f64, f64, f64, usize) -> Result<DpoPairEval, DpoError>,
+    {
         if dataset.vocab_size() > provider.vocab_size() {
             return Err(DpoError::InvalidConfig(format!(
                 "dataset vocab_size {} exceeds provider vocab_size {}",
@@ -596,8 +728,8 @@ impl DpoTrainer {
                 )));
             }
 
-            // 3. Exact host f64 DPO margin, loss, and signed gradient scales.
-            let eval = dpo_eval_pair(
+            // 3. DPO margin, loss, and signed gradient scales.
+            let eval = eval_pair(
                 -pol_chosen_ce,
                 -pol_rejected_ce,
                 ref_chosen_logp,
@@ -981,5 +1113,67 @@ mod tests {
         ));
         assert_eq!(p2.step, 0);
         assert_eq!(p2.adapter, w0);
+    }
+
+    #[test]
+    fn dpo_backend_log_sigmoid_matches_f64_reference_and_drives_trainer() {
+        let budget = Budget::new(1 << 20);
+        let backend = ojas_cpu::CpuBackend::new(budget.clone());
+
+        // 1. Batch device-resident dpo_loss_on_backend matches softplus(-m) and -sigmoid(-m)
+        let margins_v = [-80.0f32, -5.0, -0.5, 0.0, 0.5, 5.0, 80.0];
+        let margins = Tensor::from_f32(&margins_v, &[margins_v.len()], &budget).unwrap();
+        let (loss_t, d_margin_t) = dpo_loss_on_backend(&backend, &margins).unwrap();
+        let loss_v = loss_t.to_f32_vec().unwrap();
+        let dm_v = d_margin_t.to_f32_vec().unwrap();
+        for (i, &m) in margins_v.iter().enumerate() {
+            let md = f64::from(m);
+            let want_loss = softplus_f64(-md) as f32;
+            let want_dm = (-sigmoid_f64(-md)) as f32;
+            assert!(
+                (loss_v[i] - want_loss).abs() <= 1e-5 * want_loss.abs().max(1.0),
+                "loss[{i}]: got {} want {want_loss}",
+                loss_v[i]
+            );
+            assert!(
+                (dm_v[i] - want_dm).abs() <= 1e-5 * want_dm.abs().max(1.0),
+                "d_margin[{i}]: got {} want {want_dm}",
+                dm_v[i]
+            );
+        }
+
+        // 2. Single-pair dpo_eval_pair_on_backend matches dpo_eval_pair within f32 tolerance
+        let host_eval = dpo_eval_pair(-2.0, -4.0, -2.5, -3.5, 0.2, 4).unwrap();
+        let be_eval = dpo_eval_pair_on_backend(&backend, -2.0, -4.0, -2.5, -3.5, 0.2, 4).unwrap();
+        assert!((be_eval.loss - host_eval.loss).abs() < 1e-6);
+        assert!((be_eval.chosen_scale - host_eval.chosen_scale).abs() < 1e-6);
+        assert!((be_eval.rejected_scale - host_eval.rejected_scale).abs() < 1e-6);
+
+        // 3. DpoTrainer::step_on_backend matches DpoTrainer::step within f32 tolerance
+        let pairs = vec![
+            PreferencePair::new(&[1, 2], &[3, 4], &[5, 6]),
+            PreferencePair::new(&[2, 3], &[4, 5], &[6, 7]),
+        ];
+        let mut ds_host = PreferencePairDataset::new(pairs.clone(), 16, budget.clone()).unwrap();
+        let mut ds_be = PreferencePairDataset::new(pairs, 16, budget).unwrap();
+        let cfg = DpoConfig {
+            beta: 0.2,
+            grad_accum_steps: 2,
+            lr: 1e-2,
+            ..DpoConfig::default()
+        };
+        let mut p_host = AnalyticDpoProvider::new();
+        let mut p_be = AnalyticDpoProvider::new();
+        let mut t_host = DpoTrainer::new(cfg.clone()).unwrap();
+        let mut t_be = DpoTrainer::new(cfg).unwrap();
+
+        let m_host = t_host.step(&mut p_host, &mut ds_host).unwrap();
+        let m_be = t_be
+            .step_on_backend(&mut p_be, &backend, &mut ds_be)
+            .unwrap();
+        assert_eq!(m_be.step, m_host.step);
+        assert!((m_be.loss - m_host.loss).abs() < 1e-5);
+        assert!((m_be.mean_margin - m_host.mean_margin).abs() < 1e-6);
+        assert!((p_be.adapter - p_host.adapter).abs() < 1e-5);
     }
 }

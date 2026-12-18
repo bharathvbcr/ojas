@@ -581,6 +581,70 @@ fn run_scoring_losses_second_order<B: Backend>(make_backend: impl Fn() -> B, lab
             &format!("{label} lsm+nll+kl 2nd"),
         );
     }
+
+    // 5. log_sigmoid: first-order + second-order gradient penalty d/dx sum((d/dx sum(log_sigmoid(x)))^2)
+    {
+        let x_vals = [-2.5f32, -0.7, 0.0, 0.8, 2.2, 4.0];
+        let x_f64: Vec<f64> = x_vals.iter().map(|&v| f64::from(v)).collect();
+        let f_f64 = |xs: &[f64]| -> f64 {
+            xs.iter()
+                .map(|&v| {
+                    if v >= 0.0 {
+                        -(-v).exp().ln_1p()
+                    } else {
+                        v - v.exp().ln_1p()
+                    }
+                })
+                .sum()
+        };
+        let gp_f64 = |xs: &[f64]| -> f64 {
+            xs.iter()
+                .map(|&v| {
+                    let s_neg = 1.0 / (1.0 + v.exp());
+                    s_neg * s_neg
+                })
+                .sum()
+        };
+
+        let mut tape = Tape::new(make_backend());
+        let x = tape
+            .leaf(Tensor::from_f32(&x_vals, &[6], &budget).unwrap())
+            .unwrap();
+        let ls = tape.log_sigmoid(x).unwrap();
+        let loss = tape.reduce_sum(ls, 0).unwrap();
+        let seed = Tensor::from_f32(&[1.0], &[], &budget).unwrap();
+        tape.backward_with_grad_opts(loss, seed, BackwardOptions { create_graph: true })
+            .unwrap();
+        let gx = match tape.grad_var(x).unwrap() {
+            Grad::Present(v) => v,
+            other => panic!("{label} log_sigmoid 1st: got {other:?}"),
+        };
+        let got_1st = download_f32(tape.backend(), tape.value(gx).unwrap());
+        assert_close(
+            &got_1st,
+            &central_diff_grad(&x_f64, f_f64),
+            1e-4,
+            1e-4,
+            &format!("{label} log_sigmoid 1st"),
+        );
+
+        let sq = tape.pow(gx, 2.0).unwrap();
+        let pen = tape.reduce_sum(sq, 0).unwrap();
+        tape.clear_grads();
+        tape.backward_with_grad(pen, Tensor::from_f32(&[1.0], &[], &budget).unwrap())
+            .unwrap();
+        let got_2nd = match tape.grad(x).unwrap() {
+            Grad::Present(t) => download_f32(tape.backend(), t),
+            other => panic!("{label} log_sigmoid 2nd: got {other:?}"),
+        };
+        assert_close(
+            &got_2nd,
+            &central_diff_grad(&x_f64, gp_f64),
+            1e-3,
+            1e-3,
+            &format!("{label} log_sigmoid 2nd"),
+        );
+    }
 }
 
 #[test]

@@ -1840,3 +1840,49 @@ pub fn host_softmax_bwd(y: &[f32], g: &[f32], dx: &mut [f32], rows: usize, cols:
     fault
 }
 
+/// Host mirror for `log_sigmoid_forward`: Elementwise numerically stable log-sigmoid: ln(sigmoid(x)) = -softplus(-x).
+/// Returns `true` if any input or output was non-finite.
+pub fn host_log_sigmoid_fwd(
+    x0: &[f32],
+    y0: &mut [f32],
+) -> bool {
+    let n = x0.len();
+    let mut fault = false;
+    for i in 0..n {
+        let x: f32 = x0[i];
+        if !(x).is_finite() { fault = true; }
+        let ax: f32 = (x).abs();
+        let e: f32 = ((-(ax))).exp();
+        let l1p: f32 = (if (e <= 0.001f32) { (e - ((e * e) * (0.5f32 - (0.33333334f32 * e)))) } else { ((1.0f32 + e)).ln() });
+        let out: f32 = (if (x >= 0.0f32) { (-(l1p)) } else { (x - l1p) });
+        let _y0_v: f32 = out;
+        if !_y0_v.is_finite() { fault = true; }
+        y0[i] = _y0_v;
+    }
+    fault
+}
+
+/// Host mirror for `log_sigmoid_backward`: Log-sigmoid backward: dx = grad_output * sigmoid(-x).
+/// Returns `true` if any input or output was non-finite.
+pub fn host_log_sigmoid_bwd(
+    x0: &[f32],
+    x1: &[f32],
+    y0: &mut [f32],
+) -> bool {
+    let n = x0.len();
+    let mut fault = false;
+    for i in 0..n {
+        let x: f32 = x0[i];
+        let g: f32 = x1[i];
+        if !(x).is_finite() { fault = true; }
+        if !(g).is_finite() { fault = true; }
+        let ax: f32 = (x).abs();
+        let e: f32 = ((-(ax))).exp();
+        let sig_neg: f32 = (if (x >= 0.0f32) { (e / (1.0f32 + e)) } else { (1.0f32 / (1.0f32 + e)) });
+        let _y0_v: f32 = (((f64::from(g) * f64::from(sig_neg))) as f32);
+        if !_y0_v.is_finite() { fault = true; }
+        y0[i] = _y0_v;
+    }
+    fault
+}
+

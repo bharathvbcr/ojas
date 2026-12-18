@@ -150,7 +150,7 @@ pub const WGPU_TOPK_MAX_K: usize = 1024;
 /// One fault bit per op, by index. The fault words hold a 224-bit mask
 /// ([`FAULT_OPS`]); `OP_NAMES` may grow to that many, and the build refuses
 /// more.
-const OP_NAMES: [&str; 151] = [
+const OP_NAMES: [&str; 153] = [
     "embedding_forward",
     "embedding_backward",
     "linear_forward",
@@ -302,6 +302,8 @@ const OP_NAMES: [&str; 151] = [
     "nll_loss_forward",
     "nll_loss_backward",
     "paged_kv_copy_blocks",
+    "log_sigmoid_forward",
+    "log_sigmoid_backward",
 ];
 
 const _: () = assert!(
@@ -473,6 +475,8 @@ const KL_B: Op = Op(147);
 const NLL_F: Op = Op(148);
 const NLL_B: Op = Op(149);
 const PAGED_KVCB: Op = Op(150);
+const LOG_SIGMOID_F: Op = Op(151);
+const LOG_SIGMOID_B: Op = Op(152);
 
 const fn k(module: WgslModule, entry: &'static str, slots: &'static [Slot]) -> Kernel {
     Kernel {
@@ -3492,6 +3496,8 @@ pub const WGPU_SUPPORTED_OPS: &[&str] = &[
     "bce_with_logits_backward",
     "bce_with_logits_with_opts_forward",
     "bce_with_logits_with_opts_backward",
+    "log_sigmoid_forward",
+    "log_sigmoid_backward",
     "kl_div_forward",
     "kl_div_backward",
     "nll_loss_forward",
@@ -6530,6 +6536,20 @@ impl BackendModule for WgpuBackend {
     ) -> Result<Tensor, OjasError> {
         self.require_exact("bce_with_logits_with_opts_backward")?;
         self.bce_with_logits_with_opts_backward_impl(logits, target, grad_output, opts)
+    }
+
+    fn log_sigmoid_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.require_exact("log_sigmoid_forward")?;
+        self.log_sigmoid_forward_impl(input)
+    }
+
+    fn log_sigmoid_backward(
+        &self,
+        input: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.require_exact("log_sigmoid_backward")?;
+        self.log_sigmoid_backward_impl(input, grad_output)
     }
 
     fn kl_div_forward(&self, log_probs: &Tensor, targets: &Tensor) -> Result<Tensor, OjasError> {

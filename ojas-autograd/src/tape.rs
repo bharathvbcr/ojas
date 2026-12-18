@@ -367,6 +367,9 @@ enum Rec<B: Backend> {
     Sigmoid {
         x: usize,
     },
+    LogSigmoid {
+        x: usize,
+    },
     /// The gated delta rule's log decay of `a` with per-head `a_log` and
     /// `dt_bias`.
     GdnDecay {
@@ -864,6 +867,7 @@ impl<B: Backend> Clone for Rec<B> {
             },
             Rec::Silu { x } => Rec::Silu { x: *x },
             Rec::Sigmoid { x } => Rec::Sigmoid { x: *x },
+            Rec::LogSigmoid { x } => Rec::LogSigmoid { x: *x },
             Rec::GdnDecay { a, a_log, dt_bias } => Rec::GdnDecay {
                 a: *a,
                 a_log: *a_log,
@@ -1318,6 +1322,7 @@ impl<B: Backend> Rec<B> {
             },
             Rec::Silu { x } => Rec::Silu { x: m(x) },
             Rec::Sigmoid { x } => Rec::Sigmoid { x: m(x) },
+            Rec::LogSigmoid { x } => Rec::LogSigmoid { x: m(x) },
             Rec::GdnDecay { a, a_log, dt_bias } => Rec::GdnDecay {
                 a: m(a),
                 a_log: m(a_log),
@@ -2519,6 +2524,12 @@ impl<B: Backend> Tape<B> {
         self.record(Rec::Sigmoid { x })
     }
 
+    /// Elementwise numerically stable log-sigmoid ([`ojas_core::BackendModule::log_sigmoid_forward`]).
+    pub fn log_sigmoid(&mut self, x: Var) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::log_sigmoid")?;
+        self.record(Rec::LogSigmoid { x })
+    }
+
     /// The gated delta rule's log decay ([`ojas_core::BackendModule::gdn_log_decay_forward`]):
     /// `-exp(a_log) * softplus(a + dt_bias)`, `a` `[..., H]`, `a_log` and
     /// `dt_bias` `[H]`. Its output is the `g` of [`Tape::chunked_gdn`].
@@ -3546,6 +3557,7 @@ impl<B: Backend> Tape<B> {
             }
             Rec::Silu { x } => (be.silu_forward(&v[x])?, rec),
             Rec::Sigmoid { x } => (be.sigmoid_forward(&v[x])?, rec),
+            Rec::LogSigmoid { x } => (be.log_sigmoid_forward(&v[x])?, rec),
             Rec::GdnDecay { a, a_log, dt_bias } => (
                 be.gdn_log_decay_forward(&v[a], &v[a_log], &v[dt_bias])?,
                 rec,
@@ -4426,6 +4438,16 @@ impl<B: Backend> Tape<B> {
                 }
                 Ok(())
             }
+            Rec::LogSigmoid { x } => {
+                if !self.is_frozen(x) {
+                    let vx = self.var_at(x);
+                    let neg_x = self.scale(vx, -1.0)?;
+                    let sig_neg = self.sigmoid(neg_x)?;
+                    let gx = self.mul(g, sig_neg)?;
+                    self.acc_graph(gvars, x, gx)?;
+                }
+                Ok(())
+            }
             Rec::Silu { x } => {
                 if !self.is_frozen(x) {
                     let vx = self.var_at(x);
@@ -5099,6 +5121,11 @@ impl<B: Backend> Tape<B> {
             Rec::Sigmoid { x } => {
                 let xv = self.values[x].clone();
                 let gx = self.backend.sigmoid_backward(&xv, grad)?;
+                self.acc(x, gx)
+            }
+            Rec::LogSigmoid { x } => {
+                let xv = self.values[x].clone();
+                let gx = self.backend.log_sigmoid_backward(&xv, grad)?;
                 self.acc(x, gx)
             }
             Rec::GdnDecay { a, a_log, dt_bias } => {

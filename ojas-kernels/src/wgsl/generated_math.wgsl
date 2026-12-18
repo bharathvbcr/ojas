@@ -1126,6 +1126,39 @@ report(res);
 y0[i] = res;
 }
 
+// log_sigmoid_forward: Elementwise numerically stable log-sigmoid: ln(sigmoid(x)) = -softplus(-x).
+@compute @workgroup_size(256, 1, 1)
+fn gen_log_sigmoid_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = gen_lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let x = x0[i];
+    report(x);
+    let ax = abs(x);
+    let e = exp((-(ax)));
+    let l1p = select(log((1.0 + e)), (e - ((e * e) * (0.5 - (0.33333334 * e)))), (e <= 0.001));
+    let out = select((x - l1p), (-(l1p)), (x >= 0.0));
+    let _y0_v = out;
+    report(_y0_v);
+    y0[i] = _y0_v;
+}
+
+// log_sigmoid_backward: Log-sigmoid backward: dx = grad_output * sigmoid(-x).
+@compute @workgroup_size(256, 1, 1)
+fn gen_log_sigmoid_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = gen_lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let x = x0[i];
+    let g = x1[i];
+    report(x);
+    report(g);
+    let ax = abs(x);
+    let e = exp((-(ax)));
+    let sig_neg = select((1.0 / (1.0 + e)), (e / (1.0 + e)), (x >= 0.0));
+    let _y0_v = gen_wide_to_f32(gen_wide_mul(gen_wide_from_f32(g), gen_wide_from_f32(sig_neg)));
+    report(_y0_v);
+    y0[i] = _y0_v;
+}
+
 // Stage 2 of deterministic BlockReduceMean: sum chunk partials and divide by n.
 // Words: 0 = partial count, 1 = n as f32 bits.
 @compute @workgroup_size(256, 1, 1)

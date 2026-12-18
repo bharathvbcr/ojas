@@ -120,6 +120,8 @@ const BCE_WITH_LOGITS_FORWARD: &str = "bce_with_logits_forward";
 const BCE_WITH_LOGITS_BACKWARD: &str = "bce_with_logits_backward";
 const BCE_WITH_LOGITS_WITH_OPTS_FORWARD: &str = "bce_with_logits_with_opts_forward";
 const BCE_WITH_LOGITS_WITH_OPTS_BACKWARD: &str = "bce_with_logits_with_opts_backward";
+const LOG_SIGMOID_FORWARD: &str = "log_sigmoid_forward";
+const LOG_SIGMOID_BACKWARD: &str = "log_sigmoid_backward";
 const KL_DIV_FORWARD: &str = "kl_div_forward";
 const KL_DIV_BACKWARD: &str = "kl_div_backward";
 const NLL_LOSS_FORWARD: &str = "nll_loss_forward";
@@ -2525,6 +2527,16 @@ pub fn bce_with_logits_with_opts_backward_dims(
         grad_output,
         opts,
     )
+}
+
+/// [`crate::BackendModule::log_sigmoid_forward`]: `input`, `F32`, non-empty.
+pub fn log_sigmoid_forward_dims(input: &Tensor) -> Result<usize, OjasError> {
+    same_shape(LOG_SIGMOID_FORWARD, &[input])
+}
+
+/// [`crate::BackendModule::log_sigmoid_backward`]: `input` and `grad_output` of one shape, `F32`.
+pub fn log_sigmoid_backward_dims(input: &Tensor, grad_output: &Tensor) -> Result<usize, OjasError> {
+    same_shape(LOG_SIGMOID_BACKWARD, &[input, grad_output])
 }
 
 /// [`crate::BackendModule::kl_div_forward`]: `log_probs` and `targets` of one shape, `F32`.

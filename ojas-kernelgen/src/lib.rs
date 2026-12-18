@@ -583,6 +583,33 @@ mod tests {
         ));
         assert!(y1[0].is_nan());
 
+        // log_sigmoid (normal + extreme values)
+        let ls_in = [-1000.0f32, -80.0, -15.0, -2.5, 0.0, 2.5, 15.0, 1000.0];
+        let ls_t = Tensor::from_f32(&ls_in, &[2, 4], &budget).unwrap();
+        let mut ls_y = vec![0.0f32; 8];
+        assert!(!generated_host::host_log_sigmoid_fwd(&ls_in, &mut ls_y));
+        let cpu_ls_y = cpu
+            .log_sigmoid_forward(&ls_t)
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        assert_close("log_sigmoid_fwd", &ls_y, &cpu_ls_y, 1e-5);
+
+        let mut ls_dx = vec![0.0f32; 8];
+        assert!(!generated_host::host_log_sigmoid_bwd(
+            &ls_in, &g_data, &mut ls_dx
+        ));
+        let cpu_ls_dx = cpu
+            .log_sigmoid_backward(&ls_t, &g)
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        assert_close("log_sigmoid_bwd", &ls_dx, &cpu_ls_dx, 1e-5);
+        assert!(generated_host::host_log_sigmoid_fwd(
+            &[f32::NAN; 8],
+            &mut ls_y
+        ));
+
         // log_softmax
         let mut lsm = vec![0.0f32; 8];
         assert!(!generated_host::host_log_softmax_fwd(

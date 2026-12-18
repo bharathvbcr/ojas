@@ -864,3 +864,84 @@ fn bce_ops_match_golden_u32_bits_and_are_thread_count_invariant() {
     assert_eq!(r1, r2, "large BCE 1 vs 2 threads differed");
     assert_eq!(r1, r4, "large BCE 1 vs 4 threads differed");
 }
+
+#[test]
+fn log_sigmoid_forward_backward_exact_extremes_and_oom() {
+    let b = Budget::new(1 << 24);
+    let be = cpu(1);
+    let xs = vec![
+        -1000.0f32, -80.0, -15.0, -2.5, -0.5, 0.0, 0.5, 2.5, 15.0, 80.0, 1000.0,
+    ];
+    let gs = vec![
+        1.5f32, -0.75, 2.0, -1.0, 0.25, 1.0, -0.5, 3.0, -2.0, 0.5, -1.25,
+    ];
+    let x = Tensor::from_f32(&xs, &[xs.len()], &b).unwrap();
+    let g = Tensor::from_f32(&gs, &[gs.len()], &b).unwrap();
+
+    let y = be.log_sigmoid_forward(&x).unwrap();
+    let dx = be.log_sigmoid_backward(&x, &g).unwrap();
+    let yv = y.to_f32_vec().unwrap();
+    let dxv = dx.to_f32_vec().unwrap();
+
+    for i in 0..xs.len() {
+        let xd = f64::from(xs[i]);
+        let ref_y = if xd >= 0.0 {
+            -(-xd).exp().ln_1p()
+        } else {
+            xd - xd.exp().ln_1p()
+        } as f32;
+        let ref_sig_neg = if xd >= 0.0 {
+            let e = (-xd).exp();
+            e / (1.0 + e)
+        } else {
+            1.0 / (1.0 + xd.exp())
+        };
+        let ref_dx = (f64::from(gs[i]) * ref_sig_neg) as f32;
+        assert!(yv[i].is_finite(), "log_sigmoid_forward[{i}] not finite");
+        assert!(dxv[i].is_finite(), "log_sigmoid_backward[{i}] not finite");
+        assert!(
+            (yv[i] - ref_y).abs() <= 1e-6 * ref_y.abs().max(1.0),
+            "log_sigmoid_forward[{i}]: got {} expected {ref_y}",
+            yv[i]
+        );
+        assert!(
+            (dxv[i] - ref_dx).abs() <= 1e-6 * ref_dx.abs().max(1.0),
+            "log_sigmoid_backward[{i}]: got {} expected {ref_dx}",
+            dxv[i]
+        );
+    }
+
+    // Thread-count invariance (bit-identical)
+    let y4 = cpu(4).log_sigmoid_forward(&x).unwrap();
+    let dx4 = cpu(4).log_sigmoid_backward(&x, &g).unwrap();
+    assert_eq!(bits(&y), bits(&y4));
+    assert_eq!(bits(&dx), bits(&dx4));
+
+    // Non-finite inputs refused
+    let nan_t = Tensor::from_f32(&[0.0, f32::NAN], &[2], &b).unwrap();
+    let ok2 = Tensor::from_f32(&[1.0, 1.0], &[2], &b).unwrap();
+    assert!(matches!(
+        be.log_sigmoid_forward(&nan_t),
+        Err(OjasError::NonFinite {
+            op: "log_sigmoid_forward"
+        })
+    ));
+    assert!(matches!(
+        be.log_sigmoid_backward(&nan_t, &ok2),
+        Err(OjasError::NonFinite {
+            op: "log_sigmoid_backward"
+        })
+    ));
+
+    // Budget OOM refusal
+    let tiny = Budget::new(16);
+    let tiny_be = CpuBackend::with_threads(tiny.clone(), 1).unwrap();
+    assert!(matches!(
+        tiny_be.log_sigmoid_forward(&x),
+        Err(OjasError::CapacityExceeded { .. })
+    ));
+    assert!(matches!(
+        tiny_be.log_sigmoid_backward(&x, &g),
+        Err(OjasError::CapacityExceeded { .. })
+    ));
+}

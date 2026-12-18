@@ -520,6 +520,8 @@ pub const METAL_SUPPORTED_OPS: &[&str] = &[
     "bce_with_logits_backward",
     "bce_with_logits_with_opts_forward",
     "bce_with_logits_with_opts_backward",
+    "log_sigmoid_forward",
+    "log_sigmoid_backward",
     "kl_div_forward",
     "kl_div_backward",
     "nll_loss_forward",
@@ -5978,6 +5980,48 @@ impl BackendModule for MetalBackend {
                 mask: m,
                 grad_output: g,
                 mode,
+            },
+        )
+    }
+
+    fn log_sigmoid_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("log_sigmoid_forward")?;
+        const OP: &str = "log_sigmoid_forward";
+        ojas_core::shapes::log_sigmoid_forward_dims(input)?;
+        let x = self.f32(OP, input)?;
+        self.one(
+            OP,
+            input.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_log_sigmoid_fwd",
+                inputs: vec![x],
+                n_outputs: 1,
+                scalars: vec![],
+            },
+        )
+    }
+
+    fn log_sigmoid_backward(
+        &self,
+        input: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("log_sigmoid_backward")?;
+        const OP: &str = "log_sigmoid_backward";
+        ojas_core::shapes::log_sigmoid_backward_dims(input, grad_output)?;
+        let (x, g) = (self.f32(OP, input)?, self.f32(OP, grad_output)?);
+        self.one(
+            OP,
+            input.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_log_sigmoid_bwd",
+                inputs: vec![x, g],
+                n_outputs: 1,
+                scalars: vec![],
             },
         )
     }

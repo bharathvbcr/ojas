@@ -4386,6 +4386,24 @@ pub trait BackendModule: BackendCore {
         ))
     }
 
+    /// Elementwise numerically stable log-sigmoid: `ln(sigmoid(x)) = -softplus(-x)`.
+    /// [`crate::shapes::log_sigmoid_forward_dims`] validates.
+    fn log_sigmoid_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = input;
+        Err(unsupported_op(self.id(), "log_sigmoid_forward"))
+    }
+
+    /// Gradient of [`Self::log_sigmoid_forward`] w.r.t. `input`: `grad_output * sigmoid(-x)`.
+    /// [`crate::shapes::log_sigmoid_backward_dims`] validates.
+    fn log_sigmoid_backward(
+        &self,
+        input: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        let _ = (input, grad_output);
+        Err(unsupported_op(self.id(), "log_sigmoid_backward"))
+    }
+
     /// Scalar `[1]` mean Kullback-Leibler divergence `mean(targets * (ln(targets) - log_probs))`.
     /// Refuses negative `targets` with [`OjasError::OutOfRange`].
     /// [`crate::shapes::kl_div_forward_dims`] validates.
@@ -5004,6 +5022,8 @@ macro_rules! with_backend_methods {
             op fn bce_with_logits_backward(&self, logits: &$crate::Tensor, target: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn bce_with_logits_with_opts_forward(&self, logits: &$crate::Tensor, target: &$crate::Tensor, opts: $crate::BceOpts<'_>) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn bce_with_logits_with_opts_backward(&self, logits: &$crate::Tensor, target: &$crate::Tensor, grad_output: Option<&$crate::Tensor>, opts: $crate::BceOpts<'_>) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn log_sigmoid_forward(&self, input: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn log_sigmoid_backward(&self, input: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn kl_div_forward(&self, log_probs: &$crate::Tensor, targets: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn kl_div_backward(&self, log_probs: &$crate::Tensor, targets: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn nll_loss_forward(&self, log_probs: &$crate::Tensor, targets: &$crate::Tensor, ignore_index: Option<u32>) -> Result<$crate::Tensor, $crate::OjasError>;
@@ -5306,6 +5326,8 @@ macro_rules! emit_in_group {
     (module, bce_with_logits_backward, $($then:tt)*) => { $($then)* };
     (module, bce_with_logits_with_opts_forward, $($then:tt)*) => { $($then)* };
     (module, bce_with_logits_with_opts_backward, $($then:tt)*) => { $($then)* };
+    (module, log_sigmoid_forward, $($then:tt)*) => { $($then)* };
+    (module, log_sigmoid_backward, $($then:tt)*) => { $($then)* };
     (module, kl_div_forward, $($then:tt)*) => { $($then)* };
     (module, kl_div_backward, $($then:tt)*) => { $($then)* };
     (module, nll_loss_forward, $($then:tt)*) => { $($then)* };
@@ -6572,6 +6594,8 @@ pub(crate) mod tests {
             op(backend.bce_with_logits_backward(&t, &t)),
             op(backend.bce_with_logits_with_opts_forward(&t, &t, BceOpts::default())),
             op(backend.bce_with_logits_with_opts_backward(&t, &t, None, BceOpts::default())),
+            op(backend.log_sigmoid_forward(&t)),
+            op(backend.log_sigmoid_backward(&t, &t)),
             op(backend.kl_div_forward(&t, &t)),
             op(backend.kl_div_backward(&t, &t)),
             op(backend.nll_loss_forward(&t, &t, None)),
@@ -6771,6 +6795,8 @@ pub(crate) mod tests {
             "bce_with_logits_backward",
             "bce_with_logits_with_opts_forward",
             "bce_with_logits_with_opts_backward",
+            "log_sigmoid_forward",
+            "log_sigmoid_backward",
             "kl_div_forward",
             "kl_div_backward",
             "nll_loss_forward",
@@ -7059,6 +7085,8 @@ pub(crate) mod tests {
                     "bce_with_logits_backward",
                     "bce_with_logits_with_opts_forward",
                     "bce_with_logits_with_opts_backward",
+                    "log_sigmoid_forward",
+                    "log_sigmoid_backward",
                     "kl_div_forward",
                     "kl_div_backward",
                     "nll_loss_forward",
@@ -7700,6 +7728,14 @@ pub(crate) mod tests {
                 .bce_with_logits_with_opts_backward(&x, &x, None, BceOpts::default())
                 .map(drop),
             "bce_with_logits_with_opts_backward",
+        );
+        refused(
+            backend.log_sigmoid_forward(&x).map(drop),
+            "log_sigmoid_forward",
+        );
+        refused(
+            backend.log_sigmoid_backward(&x, &x).map(drop),
+            "log_sigmoid_backward",
         );
         refused(backend.kl_div_forward(&x, &x).map(drop), "kl_div_forward");
         refused(backend.kl_div_backward(&x, &x).map(drop), "kl_div_backward");

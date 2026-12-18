@@ -819,6 +819,20 @@ fn every_sam_op_matches_cpu_on_wgpu() {
         );
         record("bce_with_logits_with_opts_backward");
 
+        // log_sigmoid
+        close(
+            "log_sigmoid_forward",
+            &g.log_sigmoid_forward(&x).unwrap(),
+            &c.log_sigmoid_forward(&hx).unwrap(),
+        );
+        record("log_sigmoid_forward");
+        close(
+            "log_sigmoid_backward",
+            &g.log_sigmoid_backward(&x, &dtarg).unwrap(),
+            &c.log_sigmoid_backward(&hx, &htarg).unwrap(),
+        );
+        record("log_sigmoid_backward");
+
         // kl_div
         close(
             "kl_div_forward",

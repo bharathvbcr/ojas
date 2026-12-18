@@ -50,8 +50,8 @@ pub mod prelude {
         DataParallelCoordinator, DpConfig, DpError, DpStepOutput, GradientReducer, HostAllReduce,
     };
     pub use crate::dpo::{
-        dpo_eval_pair, sigmoid_f64, softplus_f64, DpoConfig, DpoError, DpoPairEval, DpoStepMetrics,
-        DpoTrainer,
+        dpo_eval_pair, dpo_eval_pair_on_backend, dpo_loss_on_backend, sigmoid_f64, softplus_f64,
+        DpoConfig, DpoError, DpoPairEval, DpoStepMetrics, DpoTrainer,
     };
     pub use crate::lappi::recipe::{EntryHyper, OptimizerRecipe};
     pub use crate::lappi::schedule::{

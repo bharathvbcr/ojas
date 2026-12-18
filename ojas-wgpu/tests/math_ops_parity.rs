@@ -95,6 +95,30 @@ fn wgpu_generated_math_ops_match_host_mirrors_and_multi_chunk_losses() {
         .unwrap();
     assert_close("huber_5000_cpu", &g_hub, &c_hub, 1e-4);
 
+    // log_sigmoid forward + backward parity vs CPU and generated_host.
+    let g_ls = gpu
+        .download(&gpu.log_sigmoid_forward(&pred_d).unwrap())
+        .unwrap()
+        .to_f32_vec()
+        .unwrap();
+    let c_ls = cpu
+        .log_sigmoid_forward(&pred_h)
+        .unwrap()
+        .to_f32_vec()
+        .unwrap();
+    assert_close("log_sigmoid_fwd_5000", &g_ls, &c_ls, 1e-5);
+    let g_ls_bwd = gpu
+        .download(&gpu.log_sigmoid_backward(&pred_d, &target_d).unwrap())
+        .unwrap()
+        .to_f32_vec()
+        .unwrap();
+    let c_ls_bwd = cpu
+        .log_sigmoid_backward(&pred_h, &target_h)
+        .unwrap()
+        .to_f32_vec()
+        .unwrap();
+    assert_close("log_sigmoid_bwd_5000", &g_ls_bwd, &c_ls_bwd, 1e-5);
+
     // Non-finite fault on division by zero.
     let zero_h = Tensor::from_f32(&[1.0, 0.0, 2.0, 3.0], &[4], &b).unwrap();
     let num_h = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[4], &b).unwrap();

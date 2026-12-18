@@ -1419,6 +1419,56 @@ if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);
 if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
 }
 
+// log_sigmoid_forward: Elementwise numerically stable log-sigmoid: ln(sigmoid(x)) = -softplus(-x).
+kernel void ojas_gen_log_sigmoid_fwd(
+    device const float *x0 [[buffer(0)]],
+    device float *y0 [[buffer(1)]],
+    device atomic_uint *st [[buffer(2)]],
+    constant uint &n [[buffer(3)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= n) return;
+    bool bad_in = false;
+    bool bad_out = false;
+    const float x = x0[i];
+    if (!isfinite(x)) bad_in = true;
+    const float ax = fabs(x);
+    const float e = precise::exp((-(ax)));
+    const float l1p = (((e <= 0.001f)) ? ((e - ((e * e) * (0.5f - (0.33333334f * e))))) : (precise::log((1.0f + e))));
+    const float out = (((x >= 0.0f)) ? ((-(l1p))) : ((x - l1p)));
+    const float _y0_v = out;
+    if (!isfinite(_y0_v)) bad_out = true;
+    y0[i] = _y0_v;
+    if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);
+    if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
+}
+
+// log_sigmoid_backward: Log-sigmoid backward: dx = grad_output * sigmoid(-x).
+kernel void ojas_gen_log_sigmoid_bwd(
+    device const float *x0 [[buffer(0)]],
+    device const float *x1 [[buffer(1)]],
+    device float *y0 [[buffer(2)]],
+    device atomic_uint *st [[buffer(3)]],
+    constant uint &n [[buffer(4)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= n) return;
+    bool bad_in = false;
+    bool bad_out = false;
+    const float x = x0[i];
+    const float g = x1[i];
+    if (!isfinite(x)) bad_in = true;
+    if (!isfinite(g)) bad_in = true;
+    const float ax = fabs(x);
+    const float e = precise::exp((-(ax)));
+    const float sig_neg = (((x >= 0.0f)) ? (precise::divide(e, (1.0f + e))) : (precise::divide(1.0f, (1.0f + e))));
+    const float _y0_v = gen_wide_to_f32(gen_wide_mul(gen_wide_from_f32(g), gen_wide_from_f32(sig_neg)));
+    if (!isfinite(_y0_v)) bad_out = true;
+    y0[i] = _y0_v;
+    if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);
+    if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
+}
+
 // Stage 2 of deterministic BlockReduceMean: sum chunk partials and divide by n.
 kernel void ojas_gen_reduce_mean_finish(
 device const float *part [[buffer(0)]],

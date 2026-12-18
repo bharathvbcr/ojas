@@ -381,6 +381,8 @@ const KERNELS: &[&str] = &[
     "ojas_gen_bce_with_logits_opts_fwd_elem",
     "ojas_gen_bce_with_logits_opts_fwd_partial",
     "ojas_gen_bce_with_logits_opts_bwd",
+    "ojas_gen_log_sigmoid_fwd",
+    "ojas_gen_log_sigmoid_bwd",
     "ojas_gen_kl_div_fwd_partial",
     "ojas_gen_kl_div_bwd",
     "ojas_gen_log_softmax_fwd",

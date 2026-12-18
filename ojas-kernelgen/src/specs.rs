@@ -1334,5 +1334,82 @@ pub fn cuda_extended_specs() -> Vec<KernelSpec> {
             kind: KernelKind::RowSoftmaxBackward,
             targets: TargetMask::CUDA_AND_RUST,
         },
+        // 39. log_sigmoid_forward: ln(sigmoid(x)) = -softplus(-x)
+        KernelSpec {
+            op_name: "log_sigmoid_forward",
+            kernel_name: "log_sigmoid_fwd",
+            doc: "Elementwise numerically stable log-sigmoid: ln(sigmoid(x)) = -softplus(-x).",
+            buffers: vec![read_f32("x0"), write_f32("y0")],
+            params: vec![],
+            kind: KernelKind::Elementwise {
+                stmts: vec![
+                    let_f32("x", load("x0")),
+                    check_finite(var("x")),
+                    let_f32("ax", unary(Abs, var("x"))),
+                    let_f32("e", unary(Exp, unary(Neg, var("ax")))),
+                    let_f32(
+                        "l1p",
+                        select(
+                            binary(Le, var("e"), f32_lit(1.0e-3)),
+                            binary(
+                                Sub,
+                                var("e"),
+                                binary(
+                                    Mul,
+                                    binary(Mul, var("e"), var("e")),
+                                    binary(
+                                        Sub,
+                                        f32_lit(0.5),
+                                        binary(Mul, f32_lit(0.33333334), var("e")),
+                                    ),
+                                ),
+                            ),
+                            unary(Log, binary(Add, f32_lit(1.0), var("e"))),
+                        ),
+                    ),
+                    let_f32(
+                        "out",
+                        select(
+                            binary(Ge, var("x"), f32_lit(0.0)),
+                            unary(Neg, var("l1p")),
+                            binary(Sub, var("x"), var("l1p")),
+                        ),
+                    ),
+                    store("y0", var("out")),
+                ],
+            },
+            targets: TargetMask::ALL,
+        },
+        // 40. log_sigmoid_backward: dx = g * sigmoid(-x)
+        KernelSpec {
+            op_name: "log_sigmoid_backward",
+            kernel_name: "log_sigmoid_bwd",
+            doc: "Log-sigmoid backward: dx = grad_output * sigmoid(-x).",
+            buffers: vec![read_f32("x0"), read_f32("x1"), write_f32("y0")],
+            params: vec![],
+            kind: KernelKind::Elementwise {
+                stmts: vec![
+                    let_f32("x", load("x0")),
+                    let_f32("g", load("x1")),
+                    check_finite(var("x")),
+                    check_finite(var("g")),
+                    let_f32("ax", unary(Abs, var("x"))),
+                    let_f32("e", unary(Exp, unary(Neg, var("ax")))),
+                    let_f32(
+                        "sig_neg",
+                        select(
+                            binary(Ge, var("x"), f32_lit(0.0)),
+                            binary(Div, var("e"), binary(Add, f32_lit(1.0), var("e"))),
+                            binary(Div, f32_lit(1.0), binary(Add, f32_lit(1.0), var("e"))),
+                        ),
+                    ),
+                    store(
+                        "y0",
+                        narrow(binary(Mul, widen(var("g")), widen(var("sig_neg")))),
+                    ),
+                ],
+            },
+            targets: TargetMask::ALL,
+        },
     ]
 }
