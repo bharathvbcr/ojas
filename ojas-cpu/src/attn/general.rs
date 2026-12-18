@@ -479,7 +479,7 @@ fn forward_rows(
                     continue;
                 }
                 any_visible = true;
-                let mut s = dot_up(q_row, row(k, j, dim)) * g.scale;
+                let mut s = super::scaled_dot(q_row, row(k, j, dim), g.scale);
                 if let Some(bias) = brow {
                     s += bias[j];
                 }
@@ -781,7 +781,7 @@ fn backward_rows(
             if mrow.is_some_and(|m| m[j] == 0) {
                 continue;
             }
-            let mut score = dot_up(q_row, row(k, j, dim)) * scale;
+            let mut score = super::scaled_dot(q_row, row(k, j, dim), scale);
             if let Some(bias) = bias {
                 score += bias[j];
             }
@@ -897,7 +897,7 @@ pub(crate) fn bias_backward(
                         if mrow.is_some_and(|m| m[j] == 0) {
                             continue;
                         }
-                        let mut score = dot_up(q_row, row(kh, j, g.dim)) * g.scale;
+                        let mut score = super::scaled_dot(q_row, row(kh, j, g.dim), g.scale);
                         if let Some(brow) = brow {
                             score += brow[j];
                         }

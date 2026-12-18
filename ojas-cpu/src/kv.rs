@@ -31,7 +31,7 @@ use ojas_core::{
     AttentionMask, Budget, DType, OjasError, Tensor,
 };
 
-use crate::attn::{dot_up, mix_values, saxpy_up, score_rows, softmax_range, TASK_WORK};
+use crate::attn::{mix_values, saxpy_up, scaled_dot, score_rows, softmax_range, TASK_WORK};
 use crate::pool::Exec;
 use crate::validate::{
     all_finite, bool_values, check_f32, fill_out, nonfinite, product, room_for, shape, Shared,
@@ -282,7 +282,7 @@ pub(crate) fn cached_attention_masked_forward(
                         any_visible = true;
                         let slot = j % capacity;
                         let k_row = &kh[slot * stride..slot * stride + d];
-                        let sc = dot_up(q_row, k_row) * scale;
+                        let sc = scaled_dot(q_row, k_row, scale);
                         if !sc.is_finite() {
                             return Err(nonfinite(op));
                         }
@@ -387,7 +387,15 @@ fn cached_attention_masked_low_prec(
                     for (c, &qc) in q_row.iter().enumerate() {
                         dot += qc * kv.read_checked(op, kb + c)?;
                     }
-                    let sc = dot * scale;
+                    let sc = if dot.is_finite() {
+                        dot * scale
+                    } else {
+                        let mut dot64 = 0.0f64;
+                        for (c, &qc) in q_row.iter().enumerate() {
+                            dot64 += f64::from(qc) * f64::from(kv.read_checked(op, kb + c)?);
+                        }
+                        (dot64 * f64::from(scale)) as f32
+                    };
                     if !sc.is_finite() {
                         return Err(nonfinite(op));
                     }
@@ -737,7 +745,15 @@ fn cached_attention_low_prec(
                     for (c, &qc) in q_row.iter().enumerate() {
                         dot += qc * kv.read_checked(op, kb + c)?;
                     }
-                    let sc = dot * scale;
+                    let sc = if dot.is_finite() {
+                        dot * scale
+                    } else {
+                        let mut dot64 = 0.0f64;
+                        for (c, &qc) in q_row.iter().enumerate() {
+                            dot64 += f64::from(qc) * f64::from(kv.read_checked(op, kb + c)?);
+                        }
+                        (dot64 * f64::from(scale)) as f32
+                    };
                     if !sc.is_finite() {
                         return Err(nonfinite(op));
                     }
@@ -942,7 +958,15 @@ pub(crate) fn paged_attention_forward(
                     for (c, &qc) in q_row.iter().enumerate() {
                         dot += qc * kv.read_checked(op, kb + c)?;
                     }
-                    let sc = dot * scale;
+                    let sc = if dot.is_finite() {
+                        dot * scale
+                    } else {
+                        let mut dot64 = 0.0f64;
+                        for (c, &qc) in q_row.iter().enumerate() {
+                            dot64 += f64::from(qc) * f64::from(kv.read_checked(op, kb + c)?);
+                        }
+                        (dot64 * f64::from(scale)) as f32
+                    };
                     if !sc.is_finite() {
                         return Err(nonfinite(op));
                     }

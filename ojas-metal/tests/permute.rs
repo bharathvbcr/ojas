@@ -299,7 +299,8 @@ fn the_output_is_charged_to_the_budget() {
             Err(OjasError::CapacityExceeded {
                 requested: 16384,
                 cap: 20480,
-                live: 16384
+                live: 16384,
+                ..
             })
         ),
         "{r:?}"

@@ -29,6 +29,7 @@
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 // tessl's kernel directory (`DEP_TESSL_KERNELS`, passed as -I by build.rs).
 #include "qwen35_adamw_math.h"
+#include "norm_rescale.h"
 using namespace metal;
 
 #define ST_IN 0u
@@ -4033,62 +4034,22 @@ kernel void ojas_ln_fwd(
 {
     if (r >= rows || dim == 0u) return;
     const ulong base = (ulong)r * dim;
-    const float fd = (float)dim;
-    float sum = 0.0f;
-    for (uint c = 0u; c < dim; ++c) {
-        sum = ojas_bf16(sum + ojas_bf16(x[base + c]));
-    }
-    const float mean = precise::divide(sum, fd);
-    const float mean_b = ojas_bf16(mean);
-    float sq = 0.0f;
-    for (uint c = 0u; c < dim; ++c) {
-        const float d = ojas_bf16(ojas_bf16(x[base + c]) - mean_b);
-        sq = ojas_bf16(sq + ojas_bf16(d * d));
-    }
-    const float var = precise::divide(sq, fd);
-    if (isfinite(mean) && isfinite(var)) {
-        const float inv = precise::divide(1.0f, precise::sqrt(var + eps));
-        for (uint c = 0u; c < dim; ++c) {
-            y[base + c] = (x[base + c] - mean) * inv * w[c] + b[c];
-        }
-        return;
-    }
-    float m = 0.0f;
-    for (uint c = 0u; c < dim; ++c) {
-        m = max(m, fabs(x[base + c]));
-    }
-    if (!isfinite(m) || !(m > 0.0f)) {
+    const TesslLnStats stats = tessl_norm_ln_stats_serial(x + base, dim, eps, 1u);
+    if (!stats.ok) {
         device uint *yb = (device uint *)y;
         for (uint c = 0u; c < dim; ++c) {
-            yb[base + c] = 0x7fc00000u;
+            yb[base + c] = TESSL_NORM_QNAN_BITS;
         }
         return;
     }
-    float sum_u = 0.0f;
-    for (uint c = 0u; c < dim; ++c) {
-        sum_u = ojas_bf16(sum_u + ojas_bf16(precise::divide(x[base + c], m)));
-    }
-    const float mean_u = precise::divide(sum_u, fd);
-    const float mean_ub = ojas_bf16(mean_u);
-    float sq_u = 0.0f;
-    for (uint c = 0u; c < dim; ++c) {
-        const float u = ojas_bf16(precise::divide(x[base + c], m));
-        const float d = ojas_bf16(u - mean_ub);
-        sq_u = ojas_bf16(sq_u + ojas_bf16(d * d));
-    }
-    const float var_u = precise::divide(sq_u, fd);
-    if (!isfinite(mean_u) || !isfinite(var_u)) {
-        device uint *yb = (device uint *)y;
+    if (!stats.scaled) {
         for (uint c = 0u; c < dim; ++c) {
-            yb[base + c] = 0x7fc00000u;
+            y[base + c] = (x[base + c] - stats.mean) * stats.inv * w[c] + b[c];
         }
         return;
     }
-    const float eps_u = precise::divide(precise::divide(eps, m), m);
-    const float denom_u = var_u + eps_u;
-    const float inv_u = (denom_u > 0.0f) ? precise::divide(1.0f, precise::sqrt(denom_u)) : 0.0f;
     for (uint c = 0u; c < dim; ++c) {
-        y[base + c] = (precise::divide(x[base + c], m) - mean_u) * inv_u * w[c] + b[c];
+        y[base + c] = (precise::divide(x[base + c], stats.scale) - stats.mean) * stats.inv * w[c] + b[c];
     }
 }
 
@@ -4104,49 +4065,26 @@ kernel void ojas_gated_rms_fwd(
 {
     if (r >= rows || dim == 0u) return;
     const ulong base = (ulong)r * dim;
-    float ss = 0.0f;
-    for (uint c = 0u; c < dim; ++c) {
-        const float v = ojas_bf16(x[base + c]);
-        ss = ojas_bf16(ss + ojas_bf16(v * v));
+    const TesslRmsStats stats = tessl_norm_rms_rstd_serial(x + base, dim, eps, 1u);
+    if (!stats.ok) {
+        device uint *yb = (device uint *)y;
+        for (uint c = 0u; c < dim; ++c) {
+            yb[base + c] = TESSL_NORM_QNAN_BITS;
+        }
+        return;
     }
-    if (isfinite(ss)) {
-        const float inv = precise::divide(1.0f, precise::sqrt(precise::divide(ss, (float)dim) + eps));
+    if (!stats.scaled) {
         for (uint c = 0u; c < dim; ++c) {
             const float zv = z[base + c];
             const float silu_z = precise::divide(zv, 1.0f + precise::exp(-zv));
-            y[base + c] = (x[base + c] * inv * w[c]) * silu_z;
+            y[base + c] = (x[base + c] * stats.inv * w[c]) * silu_z;
         }
         return;
     }
-    float m = 0.0f;
-    for (uint c = 0u; c < dim; ++c) {
-        m = max(m, fabs(x[base + c]));
-    }
-    if (!isfinite(m) || !(m > 0.0f)) {
-        device uint *yb = (device uint *)y;
-        for (uint c = 0u; c < dim; ++c) {
-            yb[base + c] = 0x7fc00000u;
-        }
-        return;
-    }
-    float ss_u = 0.0f;
-    for (uint c = 0u; c < dim; ++c) {
-        const float u = ojas_bf16(precise::divide(x[base + c], m));
-        ss_u = ojas_bf16(ss_u + ojas_bf16(u * u));
-    }
-    if (!isfinite(ss_u)) {
-        device uint *yb = (device uint *)y;
-        for (uint c = 0u; c < dim; ++c) {
-            yb[base + c] = 0x7fc00000u;
-        }
-        return;
-    }
-    const float eps_u = precise::divide(precise::divide(eps, m), m);
-    const float inv_u = precise::divide(1.0f, precise::sqrt(precise::divide(ss_u, (float)dim) + eps_u));
     for (uint c = 0u; c < dim; ++c) {
         const float zv = z[base + c];
         const float silu_z = precise::divide(zv, 1.0f + precise::exp(-zv));
-        y[base + c] = (precise::divide(x[base + c], m) * inv_u * w[c]) * silu_z;
+        y[base + c] = (precise::divide(x[base + c], stats.scale) * stats.inv * w[c]) * silu_z;
     }
 }
 
@@ -4178,13 +4116,10 @@ kernel void ojas_gated_rms_bwd_part(
     for (uint r = r0; r < r1; ++r) {
         const ulong base = (ulong)r * dim;
         if (tid == 0u) {
-            float ss = 0.0f;
-            for (uint c = 0u; c < dim; ++c) {
-                const float v = ojas_bf16(x[base + c]);
-                ss = ojas_bf16(ss + ojas_bf16(v * v));
-            }
-            if (isfinite(ss)) {
-                const float inv = precise::divide(1.0f, precise::sqrt(precise::divide(ss, (float)dim) + eps));
+            const TesslRmsStats stats = tessl_norm_rms_rstd_serial(x + base, dim, eps, 1u);
+            if (!stats.ok) {
+                shared_mode = 2u;
+            } else if (!stats.scaled) {
                 float dot = 0.0f;
                 for (uint c = 0u; c < dim; ++c) {
                     const float zv = z[base + c];
@@ -4193,45 +4128,24 @@ kernel void ojas_gated_rms_bwd_part(
                     const float a = ojas_bf16(ojas_bf16(gy[base + c]) * ojas_bf16(w[c]) * ojas_bf16(silu_z));
                     dot = ojas_bf16(dot + ojas_bf16(a * ojas_bf16(x[base + c])));
                 }
-                shared_stats[0] = inv;
-                shared_stats[1] = precise::divide(dot * inv * inv, (float)dim);
+                shared_stats[0] = stats.inv;
+                shared_stats[1] = precise::divide(dot * stats.inv * stats.inv, (float)dim);
                 shared_stats[2] = 1.0f;
                 shared_mode = 0u;
             } else {
-                float m = 0.0f;
+                float dot_u = 0.0f;
                 for (uint c = 0u; c < dim; ++c) {
-                    m = max(m, fabs(x[base + c]));
+                    const float zv = z[base + c];
+                    const float sig = precise::divide(1.0f, 1.0f + precise::exp(-zv));
+                    const float silu_z = zv * sig;
+                    const float a = ojas_bf16(ojas_bf16(gy[base + c]) * ojas_bf16(w[c]) * ojas_bf16(silu_z));
+                    const float u = ojas_bf16(precise::divide(x[base + c], stats.scale));
+                    dot_u = ojas_bf16(dot_u + ojas_bf16(a * u));
                 }
-                if (!isfinite(m) || !(m > 0.0f)) {
-                    shared_mode = 2u;
-                } else {
-                    float ss_u = 0.0f;
-                    for (uint c = 0u; c < dim; ++c) {
-                        const float u = ojas_bf16(precise::divide(x[base + c], m));
-                        ss_u = ojas_bf16(ss_u + ojas_bf16(u * u));
-                    }
-                    if (!isfinite(ss_u)) {
-                        shared_mode = 2u;
-                    } else {
-                        const float eps_u = precise::divide(precise::divide(eps, m), m);
-                        const float inv_u = precise::divide(
-                            1.0f,
-                            precise::sqrt(precise::divide(ss_u, (float)dim) + eps_u));
-                        float dot_u = 0.0f;
-                        for (uint c = 0u; c < dim; ++c) {
-                            const float zv = z[base + c];
-                            const float sig = precise::divide(1.0f, 1.0f + precise::exp(-zv));
-                            const float silu_z = zv * sig;
-                            const float a = ojas_bf16(ojas_bf16(gy[base + c]) * ojas_bf16(w[c]) * ojas_bf16(silu_z));
-                            const float u = ojas_bf16(precise::divide(x[base + c], m));
-                            dot_u = ojas_bf16(dot_u + ojas_bf16(a * u));
-                        }
-                        shared_stats[0] = inv_u;
-                        shared_stats[1] = precise::divide(dot_u * inv_u * inv_u, (float)dim);
-                        shared_stats[2] = m;
-                        shared_mode = 1u;
-                    }
-                }
+                shared_stats[0] = stats.inv;
+                shared_stats[1] = precise::divide(dot_u * stats.inv * stats.inv, (float)dim);
+                shared_stats[2] = stats.scale;
+                shared_mode = 1u;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -4241,9 +4155,9 @@ kernel void ojas_gated_rms_bwd_part(
             device uint *dzb = (device uint *)dz;
             device uint *dwb = (device uint *)dw_part;
             for (uint c = tid; c < dim; c += 256u) {
-                dxb[base + c] = 0x7fc00000u;
-                dzb[base + c] = 0x7fc00000u;
-                dwb[part_base + c] = 0x7fc00000u;
+                dxb[base + c] = TESSL_NORM_QNAN_BITS;
+                dzb[base + c] = TESSL_NORM_QNAN_BITS;
+                dwb[part_base + c] = TESSL_NORM_QNAN_BITS;
             }
         } else if (mode == 1u) {
             const float inv_u = shared_stats[0];

@@ -162,7 +162,7 @@ var errHandlePoisoned = &ffi.Error{
 // header drifting from the Rust structs.
 const (
 	// ExpectedAbiVersion is the version gusset_abi_layout must report.
-	ExpectedAbiVersion = 2
+	ExpectedAbiVersion = 3
 	// ExpectedHeaderSize is size_of CallHeader, in bytes.
 	ExpectedHeaderSize = 40
 	// ExpectedStatusSize is size_of FfiStatus, in bytes.
@@ -171,7 +171,7 @@ const (
 	// version-2 size so an older caller's buffer is never overwritten.
 	ExpectedLayoutSize = 36
 	// ExpectedStatsSize is size_of AllocStats, in bytes.
-	ExpectedStatsSize = 24
+	ExpectedStatsSize = 48
 
 	// ExpectedHeaderAlign is align_of CallHeader, in bytes.
 	ExpectedHeaderAlign = 8
