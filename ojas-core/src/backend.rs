@@ -7596,7 +7596,8 @@ pub(crate) mod tests {
             Err(OjasError::CapacityExceeded {
                 requested: 8,
                 cap: 8,
-                live: 8
+                live: 8,
+                ..
             })
         ));
         assert_eq!(tight.live_bytes().unwrap(), 8);

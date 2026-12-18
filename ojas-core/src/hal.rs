@@ -188,21 +188,27 @@ impl From<AllocError> for OjasError {
                 requested,
                 cap,
                 live,
-            }
-            | AllocError::Exhausted {
+            } => OjasError::capacity_exceeded(requested, cap, live),
+            AllocError::Exhausted {
                 requested,
                 cap,
                 live,
-            }
-            | AllocError::TooLarge {
+            } => OjasError::capacity_exceeded_with(
+                Some(requested),
+                Some(cap),
+                Some(live),
+                crate::CapacityDetail::new(crate::CapacityCause::DeviceMemory),
+            ),
+            AllocError::TooLarge {
                 requested,
                 cap,
                 live,
-            } => OjasError::CapacityExceeded {
-                requested,
-                cap,
-                live,
-            },
+            } => OjasError::capacity_exceeded_with(
+                Some(requested),
+                Some(cap),
+                Some(live),
+                crate::CapacityDetail::new(crate::CapacityCause::TooLarge),
+            ),
             AllocError::InvalidAlignment {
                 requested,
                 alignment,
@@ -749,29 +755,41 @@ mod tests {
 
     #[test]
     fn capacity_kinds_map_to_capacity_exceeded_with_the_same_numbers() {
-        for e in [
-            AllocError::OverBudget {
-                requested: 64,
-                cap: 100,
-                live: 90,
-            },
-            AllocError::Exhausted {
-                requested: 64,
-                cap: 100,
-                live: 90,
-            },
-            AllocError::TooLarge {
-                requested: 64,
-                cap: 100,
-                live: 90,
-            },
+        for (e, want_cause) in [
+            (
+                AllocError::OverBudget {
+                    requested: 64,
+                    cap: 100,
+                    live: 90,
+                },
+                crate::CapacityCause::BudgetCap,
+            ),
+            (
+                AllocError::Exhausted {
+                    requested: 64,
+                    cap: 100,
+                    live: 90,
+                },
+                crate::CapacityCause::DeviceMemory,
+            ),
+            (
+                AllocError::TooLarge {
+                    requested: 64,
+                    cap: 100,
+                    live: 90,
+                },
+                crate::CapacityCause::TooLarge,
+            ),
         ] {
             assert_eq!(e.requested(), Some(64));
-            match OjasError::from(e.clone()) {
+            let mapped = OjasError::from(e.clone());
+            assert_eq!(mapped.capacity_cause(), Some(want_cause), "{e}");
+            match mapped {
                 OjasError::CapacityExceeded {
                     requested,
                     cap,
                     live,
+                    ..
                 } => assert_eq!((requested, cap, live), (64, 100, 90), "{e}"),
                 other => panic!("{e} became {other}"),
             }

@@ -4,8 +4,6 @@
 //! typed error that names the fault, or accepted with the single-file result;
 //! none may panic, hang or be silently accepted. Nothing here touches the GPU.
 
-#![cfg(target_os = "macos")]
-
 use std::path::{Path, PathBuf};
 
 use ojas_io::{write_safetensors, SafeTensors, StDtype, TensorOut};

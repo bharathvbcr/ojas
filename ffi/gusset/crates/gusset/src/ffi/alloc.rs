@@ -2,7 +2,7 @@
 #![allow(unsafe_code)]
 
 use std::alloc::{GlobalAlloc, Layout};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
 use std::alloc::{AllocError, Allocator, Global, System};
 use std::ptr::NonNull;
@@ -22,6 +22,27 @@ pub const ALLOCATOR_API: bool = true;
 /// caller may rely on 64-byte alignment whichever path produced the buffer.
 pub const BUFFER_ALIGN: usize = 64;
 
+/// External (e.g. GPU/VRAM) memory and teardown telemetry reported alongside
+/// the Rust host heap counters.
+///
+/// Engines that manage device memory outside Rust's `GlobalAlloc` (such as
+/// Metal or wgpu) register a hook via [`set_external_memory_hook`] returning
+/// this struct. `unified_device_bytes` is the subset of `device_live_bytes`
+/// backed by unified/shared system RAM and **must exclude** any host-side
+/// staging buffers already tracked by [`Counting`] so `AdviseMemoryLimit`
+/// never double-counts them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExternalMemoryStats {
+    /// Total currently resident device memory bytes across GPU backends
+    /// (both discrete and unified memory).
+    pub device_live_bytes: usize,
+    /// Portion of `device_live_bytes` backed by unified/shared system RAM
+    /// (excluding host staging allocations already counted by [`Counting`]).
+    pub unified_device_bytes: usize,
+    /// Number of parked background drop threads holding GPU devices/memory.
+    pub parked_drops: usize,
+}
+
 /// Global allocator statistics for cross-language memory management.
 ///
 /// Each field saturates: once it reaches `i64::MAX` (`usize::MAX / 2`) it reads
@@ -30,12 +51,19 @@ pub const BUFFER_ALIGN: usize = 64;
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AllocStats {
-    /// Currently allocated bytes across the Rust runtime.
+    /// Currently allocated bytes across the Rust runtime (host heap + Gusset buffers).
     pub live_bytes: usize,
-    /// Peak allocated bytes since process start.
+    /// Peak allocated bytes since process start (host heap + Gusset buffers).
     pub peak_bytes: usize,
     /// Total number of allocations made.
     pub alloc_count: usize,
+    /// Currently resident external/device memory bytes reported by registered engines.
+    pub device_live_bytes: usize,
+    /// Portion of `device_live_bytes` backed by unified/shared system RAM
+    /// (included in `AdviseMemoryLimit` alongside `live_bytes`).
+    pub unified_device_bytes: usize,
+    /// Number of parked background drop threads holding GPU devices/memory.
+    pub parked_drops: usize,
 }
 
 /// A value that owns its cache lines, so nothing else shares one with it.
@@ -237,13 +265,17 @@ impl Counters {
     }
 
     /// Three independent loads (see the type's docs on what that does and does
-    /// not promise), each reported as [`reported`] does.
+    /// not promise), each reported as [`reported`] does. External device fields
+    /// are populated by [`get_alloc_stats`].
     #[inline]
     fn snapshot(&self) -> AllocStats {
         AllocStats {
             live_bytes: reported(self.hot.live.load(Ordering::Relaxed)),
             peak_bytes: reported(self.peak.load(Ordering::Relaxed)),
             alloc_count: reported(self.hot.count.load(Ordering::Relaxed)),
+            device_live_bytes: 0,
+            unified_device_bytes: 0,
+            parked_drops: 0,
         }
     }
 }
@@ -600,15 +632,98 @@ impl BufferAlloc {
     }
 }
 
-/// Returns current allocator statistics without performing any allocations.
+/// Registered external memory hook function pointer (`fn() -> ExternalMemoryStats`),
+/// or null when none is installed. Stored as an `AtomicPtr` so registration and
+/// reads are lock-free and never allocate.
+static EXTERNAL_MEMORY_HOOK: Padded<AtomicPtr<()>> =
+    Padded::new(AtomicPtr::new(std::ptr::null_mut()));
+
+/// Registers (or clears, with `None`) a process-wide hook that reports
+/// external device memory (such as Metal VRAM or wgpu reserved bytes) and
+/// parked drop telemetry alongside the Rust host heap counters.
 ///
-/// The three fields are read one after another, not as one atomic snapshot, so
+/// The hook is invoked when [`get_alloc_stats`] / `gusset_alloc_stats` runs.
+/// Callers implementing a `GlobalAlloc` ceiling check should call
+/// [`host_live_bytes`] instead of [`get_alloc_stats`] so allocator hot paths
+/// never invoke external device probes.
+///
+/// Returns the previously registered hook, if any.
+pub fn set_external_memory_hook(
+    hook: Option<fn() -> ExternalMemoryStats>,
+) -> Option<fn() -> ExternalMemoryStats> {
+    let new_ptr = match hook {
+        Some(f) => f as *mut (),
+        None => std::ptr::null_mut(),
+    };
+    let prev = EXTERNAL_MEMORY_HOOK.swap(new_ptr, Ordering::AcqRel);
+    if prev.is_null() {
+        None
+    } else {
+        // SAFETY: `EXTERNAL_MEMORY_HOOK` only ever stores null or a valid
+        // `fn() -> ExternalMemoryStats` pointer written by this function.
+        Some(unsafe { std::mem::transmute::<*mut (), fn() -> ExternalMemoryStats>(prev) })
+    }
+}
+
+/// Invokes a non-null external memory hook inside a panic firewall so a
+/// panicking adopter hook never unwinds across `gusset_alloc_stats` and never
+/// penalizes the common no-hook fast path with `catch_unwind` setup.
+#[cold]
+#[inline(never)]
+fn invoke_external_memory_hook(ptr: *mut ()) -> ExternalMemoryStats {
+    // SAFETY: `EXTERNAL_MEMORY_HOOK` only ever stores null or a valid
+    // `fn() -> ExternalMemoryStats` pointer written by `set_external_memory_hook`.
+    let hook = unsafe { std::mem::transmute::<*mut (), fn() -> ExternalMemoryStats>(ptr) };
+    let ext = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(hook)) {
+        Ok(ext) => ext,
+        Err(payload) => {
+            crate::ffi::guard::drop_panic_payload(payload);
+            return ExternalMemoryStats::default();
+        }
+    };
+    ExternalMemoryStats {
+        device_live_bytes: reported(ext.device_live_bytes),
+        unified_device_bytes: reported(ext.unified_device_bytes.min(ext.device_live_bytes)),
+        parked_drops: reported(ext.parked_drops),
+    }
+}
+
+/// Reads external memory stats from the registered hook, if any.
+#[inline]
+fn read_external_memory() -> ExternalMemoryStats {
+    let ptr = EXTERNAL_MEMORY_HOOK.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return ExternalMemoryStats::default();
+    }
+    invoke_external_memory_hook(ptr)
+}
+
+/// Returns current Rust host heap live bytes via a single atomic load without
+/// invoking external memory hooks or performing any allocations.
+///
+/// Safe to call from inside a `GlobalAlloc` wrapper (such as a heap ceiling).
+#[inline]
+pub fn host_live_bytes() -> usize {
+    reported(COUNTERS.hot.live.load(Ordering::Relaxed))
+}
+
+/// Returns current allocator statistics without performing any allocations in
+/// Gusset itself.
+///
+/// The host fields are read one after another, not as one atomic snapshot, so
 /// under concurrent allocation they can describe slightly different moments (and
-/// `peak_bytes` can briefly trail `live_bytes`). Each field is exact until it
-/// saturates and then reads `usize::MAX`.
+/// `peak_bytes` can briefly trail `live_bytes`). If an external memory hook is
+/// registered via [`set_external_memory_hook`], its reading populates
+/// `device_live_bytes`, `unified_device_bytes`, and `parked_drops`. Each field
+/// is exact until it saturates and then reads `usize::MAX`.
 #[inline]
 pub fn get_alloc_stats() -> AllocStats {
-    COUNTERS.snapshot()
+    let mut stats = COUNTERS.snapshot();
+    let ext = read_external_memory();
+    stats.device_live_bytes = ext.device_live_bytes;
+    stats.unified_device_bytes = ext.unified_device_bytes;
+    stats.parked_drops = ext.parked_drops;
+    stats
 }
 
 /// Counts `size` bytes of Gusset buffer memory. Always counted here.
@@ -771,7 +886,79 @@ mod tests {
              live total and the count are written on"
         );
         // The C ABI struct is untouched by any of this.
-        assert_eq!(size_of::<AllocStats>(), 3 * size_of::<usize>());
+        assert_eq!(size_of::<AllocStats>(), 6 * size_of::<usize>());
+    }
+
+    #[test]
+    fn external_memory_hook_reports_device_bytes_and_clamps_unified_and_saturation() {
+        fn sample_hook() -> ExternalMemoryStats {
+            ExternalMemoryStats {
+                device_live_bytes: 64 << 20,
+                unified_device_bytes: 48 << 20,
+                parked_drops: 2,
+            }
+        }
+        fn over_unified_hook() -> ExternalMemoryStats {
+            ExternalMemoryStats {
+                device_live_bytes: 16 << 20,
+                unified_device_bytes: 32 << 20,
+                parked_drops: 0,
+            }
+        }
+        fn saturated_hook() -> ExternalMemoryStats {
+            ExternalMemoryStats {
+                device_live_bytes: usize::MAX,
+                unified_device_bytes: usize::MAX,
+                parked_drops: usize::MAX,
+            }
+        }
+
+        let prev = set_external_memory_hook(Some(sample_hook));
+        let st = get_alloc_stats();
+        assert_eq!(st.device_live_bytes, 64 << 20);
+        assert_eq!(st.unified_device_bytes, 48 << 20);
+        assert_eq!(st.parked_drops, 2);
+        // `host_live_bytes` only reads host counters, never external device bytes.
+        assert_eq!(host_live_bytes(), st.live_bytes);
+
+        // `unified_device_bytes` is clamped to `device_live_bytes`.
+        let prev2 = set_external_memory_hook(Some(over_unified_hook));
+        assert!(prev2.is_some());
+        let st2 = get_alloc_stats();
+        assert_eq!(st2.device_live_bytes, 16 << 20);
+        assert_eq!(st2.unified_device_bytes, 16 << 20);
+
+        // Saturated external values read as `usize::MAX`.
+        set_external_memory_hook(Some(saturated_hook));
+        let st3 = get_alloc_stats();
+        assert_eq!(st3.device_live_bytes, usize::MAX);
+        assert_eq!(st3.unified_device_bytes, usize::MAX);
+        assert_eq!(st3.parked_drops, usize::MAX);
+
+        // Restoring `None` clears external stats back to zero.
+        set_external_memory_hook(prev);
+        if prev.is_none() {
+            let cleared = get_alloc_stats();
+            assert_eq!(cleared.device_live_bytes, 0);
+            assert_eq!(cleared.unified_device_bytes, 0);
+            assert_eq!(cleared.parked_drops, 0);
+        }
+    }
+
+    #[test]
+    fn external_memory_hook_panic_is_contained_and_preserves_host_stats() {
+        fn panicking_hook() -> ExternalMemoryStats {
+            panic!("simulated external memory hook failure");
+        }
+
+        let prev = set_external_memory_hook(Some(panicking_hook));
+        let st = get_alloc_stats();
+        set_external_memory_hook(prev);
+
+        assert_eq!(st.live_bytes, host_live_bytes());
+        assert_eq!(st.device_live_bytes, 0);
+        assert_eq!(st.unified_device_bytes, 0);
+        assert_eq!(st.parked_drops, 0);
     }
 
     #[test]

@@ -1206,11 +1206,11 @@ pub fn forward_hidden_cached<B: Backend>(
     }
     let pos = cache.len;
     if tn > cache.remaining() {
-        return Err(OjasError::CapacityExceeded {
-            requested: pos.saturating_add(tn) as u64,
-            cap: cache.max_seq as u64,
-            live: pos as u64,
-        });
+        return Err(OjasError::capacity_exceeded(
+            pos.saturating_add(tn) as u64,
+            cache.max_seq as u64,
+            pos as u64,
+        ));
     }
     if params.layers.len() != spec.layers.len()
         || norms.layers.len() != spec.layers.len()
