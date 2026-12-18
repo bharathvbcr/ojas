@@ -32,6 +32,11 @@ fn main(
 }
 
 const COMMON: &str = include_str!("wgsl/common.wgsl");
+
+/// Shared WGSL prelude (`common.wgsl`) prepended to every module.
+pub const fn common_wgsl() -> &'static str {
+    COMMON
+}
 const TREE: &str = include_str!("wgsl/tree.wgsl");
 const GEMM: &str = include_str!("wgsl/gemm.wgsl");
 const GEMM_COOP: &str = include_str!("wgsl/gemm_coop.wgsl");

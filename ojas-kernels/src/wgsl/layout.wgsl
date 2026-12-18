@@ -113,16 +113,48 @@ fn widen_f16(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg:
 
 // narrow_bf16: src's f32 words rounded to bf16 (bf16_bits) and packed. One
 // lane per output word. Word 0: element count; an odd count leaves the high
-// half of the last word zero. A NaN is a value here, so this never raises.
+// half of the last word zero. Word 1: non-zero raises on post-narrowing
+// non-finite values via report() (0 for to_bf16, where a NaN is a value).
 @compute @workgroup_size(256, 1, 1)
 fn narrow_bf16(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let j = flat_group(wg, nwg) * 256u + lid.x;
     let n = pw(0u);
     let e = 2u * j;
     if (e >= n) { return; }
+    let lo = bf16_bits(src[e]);
     var hi = 0u;
-    if (e + 1u < n) { hi = bf16_bits(src[e + 1u]); }
-    dst[j] = bf16_bits(src[e]) | (hi << 16u);
+    let has_hi = e + 1u < n;
+    if (has_hi) { hi = bf16_bits(src[e + 1u]); }
+    if (pw(1u) != 0u) {
+        report(bitcast<f32>(lo << 16u));
+        if (has_hi) { report(bitcast<f32>(hi << 16u)); }
+    }
+    dst[j] = lo | (hi << 16u);
+}
+
+// narrow_f16: src's f32 words rounded to IEEE-754 f16 (pack2x16float) and
+// packed. One lane per output word. Word 0: element count; an odd count
+// leaves the high half of the last word zero. Word 1: non-zero raises on
+// post-narrowing non-finite values via report() (including f16 overflow above
+// 65504.0).
+@compute @workgroup_size(256, 1, 1)
+fn narrow_f16(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let j = flat_group(wg, nwg) * 256u + lid.x;
+    let n = pw(0u);
+    let e = 2u * j;
+    if (e >= n) { return; }
+    let v0 = bitcast<f32>(src[e]);
+    let has_hi = e + 1u < n;
+    var v1 = 0.0f;
+    if (has_hi) { v1 = bitcast<f32>(src[e + 1u]); }
+    let packed = pack2x16float(vec2<f32>(v0, v1));
+    if (pw(1u) != 0u) {
+        report(select(v0, bitcast<f32>(0x7f800000u), (packed & 0x7c00u) == 0x7c00u));
+        if (has_hi) {
+            report(select(v1, bitcast<f32>(0x7f800000u), (packed & 0x7c000000u) == 0x7c000000u));
+        }
+    }
+    dst[j] = packed;
 }
 
 // concat_part: copies one input [outer, in_axis, inner] into

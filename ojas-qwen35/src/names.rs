@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use ojas_io::{CheckpointView, StDtype, TensorSource, INDEX_FILE_NAME};
+use ojas_io::{CheckpointView, StDtype, INDEX_FILE_NAME};
 
 use crate::config::{LayerKind, Qwen35TextConfig};
 use crate::error::{Qwen35Error, Result};

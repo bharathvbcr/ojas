@@ -2,14 +2,15 @@
 //! `pow`, `sqrt`, `exp`, `log`), seeded `dropout`, and regression losses
 //! (`mse_loss`, `l1_loss`, `huber_loss`) on `WgpuBackend`.
 
-use ojas_core::{
+use ojas_core::shapes::{
     div_backward_dims, div_forward_dims, dropout_backward_dims, dropout_forward_dims,
     exp_backward_dims, exp_forward_dims, huber_loss_backward_dims, huber_loss_forward_dims,
     l1_loss_backward_dims, l1_loss_forward_dims, log_backward_dims, log_forward_dims,
-    mix_seed_stream, mse_loss_backward_dims, mse_loss_forward_dims, pow_backward_dims,
-    pow_forward_dims, sqrt_backward_dims, sqrt_forward_dims, strided_unary_dims, sub_backward_dims,
-    sub_forward_dims, BackendId, DType, OjasError, StridedBroadcastDims, StridedUnaryDims, Tensor,
+    mse_loss_backward_dims, mse_loss_forward_dims, pow_backward_dims, pow_forward_dims,
+    sqrt_backward_dims, sqrt_forward_dims, strided_unary_dims, sub_backward_dims, sub_forward_dims,
+    StridedBroadcastDims, StridedUnaryDims,
 };
+use ojas_core::{mix_seed_stream, BackendId, DType, OjasError, Tensor};
 use ojas_kernels::WgslModule;
 
 use super::{
@@ -289,7 +290,7 @@ impl WgpuBackend {
             let da_full = self.div_forward_impl(grad_output, b)?;
             let ratio = self.div_forward_impl(a, b)?;
             let neg_ratio = self.scale_forward_impl(&ratio, -1.0)?;
-            let mul_dims = ojas_core::mul_forward_dims(&da_full, &neg_ratio)?;
+            let mul_dims = ojas_core::shapes::mul_forward_dims(&da_full, &neg_ratio)?;
             let db_full = self.strided_binary_impl(op, &mul_dims, &da_full, &neg_ratio, BIN_MUL)?;
             let ga = self.reduce_to_shape(op, &da_full, a.shape())?;
             let gb = self.reduce_to_shape(op, &db_full, b.shape())?;

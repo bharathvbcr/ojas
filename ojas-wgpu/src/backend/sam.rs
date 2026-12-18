@@ -3,18 +3,19 @@
 
 use std::sync::Arc;
 
-use ojas_core::{
+use ojas_core::backend_contract::refuse_bf16_pointwise;
+use ojas_core::shapes::{
     broadcast_add_backward_dims, broadcast_add_forward_dims, broadcast_mul_backward_dims,
-    broadcast_mul_forward_dims, concat_dims, f32_to_bf16, fill_dims, gelu_erf_backward_dims,
+    broadcast_mul_forward_dims, concat_dims, fill_dims, gelu_erf_backward_dims,
     gelu_erf_forward_dims, gelu_tanh_backward_dims, gelu_tanh_forward_dims,
     l2_normalize_backward_dims, l2_normalize_forward_dims, layer_norm_backward_dims,
     layer_norm_forward_dims, linear_bias_backward_dims, linear_bias_forward_dims,
     reduce_mean_backward_dims, reduce_mean_dims, reduce_sum_backward_dims, reduce_sum_dims,
-    refuse_bf16_pointwise, relu_backward_dims, relu_forward_dims, scale_forward_dims,
-    seq_mean_backward_dims, seq_mean_forward_dims, slice_backward_dims, slice_dims,
-    softmax_backward_dims, softmax_forward_dims, tanh_backward_dims, tanh_forward_dims, AffineGrad,
-    BroadcastDims, DType, OjasError, RmsDims, Tensor,
+    relu_backward_dims, relu_forward_dims, scale_forward_dims, seq_mean_backward_dims,
+    seq_mean_forward_dims, slice_backward_dims, slice_dims, softmax_backward_dims,
+    softmax_forward_dims, tanh_backward_dims, tanh_forward_dims, BroadcastDims, RmsDims,
 };
+use ojas_core::{f32_to_bf16, AffineGrad, DType, OjasError, Tensor};
 use ojas_kernels::WgslModule;
 
 use super::{
@@ -119,7 +120,7 @@ impl WgpuBackend {
         if input.dtype() == DType::F32 && input.is_contiguous()? {
             self.unary_elem(RELU_F, &RELU_FWD, input)
         } else {
-            let dims = ojas_core::strided_unary_dims(RELU_F.name(), input)?;
+            let dims = ojas_core::shapes::strided_unary_dims(RELU_F.name(), input)?;
             self.strided_unary_impl(RELU_F, &dims, input, super::math_ops::UNARY_RELU, 0)
         }
     }
@@ -139,7 +140,7 @@ impl WgpuBackend {
         if input.dtype() == DType::F32 && input.is_contiguous()? {
             self.unary_elem(TANH_F, &TANH_FWD, input)
         } else {
-            let dims = ojas_core::strided_unary_dims(TANH_F.name(), input)?;
+            let dims = ojas_core::shapes::strided_unary_dims(TANH_F.name(), input)?;
             self.strided_unary_impl(TANH_F, &dims, input, super::math_ops::UNARY_TANH, 0)
         }
     }
@@ -159,7 +160,7 @@ impl WgpuBackend {
         if input.dtype() == DType::F32 && input.is_contiguous()? {
             self.unary_elem(GELU_ERF_F, &GELU_ERF_FWD, input)
         } else {
-            let dims = ojas_core::strided_unary_dims(GELU_ERF_F.name(), input)?;
+            let dims = ojas_core::shapes::strided_unary_dims(GELU_ERF_F.name(), input)?;
             self.strided_unary_impl(GELU_ERF_F, &dims, input, super::math_ops::UNARY_GELU_ERF, 0)
         }
     }
@@ -180,7 +181,7 @@ impl WgpuBackend {
         if input.dtype() == DType::F32 && input.is_contiguous()? {
             self.unary_elem(GELU_TANH_F, &GELU_TANH_FWD, input)
         } else {
-            let dims = ojas_core::strided_unary_dims(GELU_TANH_F.name(), input)?;
+            let dims = ojas_core::shapes::strided_unary_dims(GELU_TANH_F.name(), input)?;
             self.strided_unary_impl(
                 GELU_TANH_F,
                 &dims,
@@ -223,7 +224,7 @@ impl WgpuBackend {
             job.commit()?;
             Ok(y)
         } else {
-            let dims = ojas_core::strided_unary_dims(op.name(), input)?;
+            let dims = ojas_core::shapes::strided_unary_dims(op.name(), input)?;
             self.strided_unary_impl(
                 op,
                 &dims,

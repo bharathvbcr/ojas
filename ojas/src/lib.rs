@@ -25,14 +25,14 @@
 /// GPT trainer configuration (`ojas_model::TrainConfig`).
 pub type GptTrainConfig = ojas_model::TrainConfig;
 
-/// Step-loop trainer configuration (`ojas_train::lappi::trainer::TrainConfig`).
-pub type StepLoopTrainConfig = ojas_train::lappi::trainer::TrainConfig;
+/// Step-loop trainer configuration (`ojas_train::lappi::trainer::LappiTrainConfig`).
+pub type StepLoopTrainConfig = ojas_train::lappi::trainer::LappiTrainConfig;
 
-/// GPT learning-rate schedule (`ojas_cpu::LrSchedule`).
-pub type GptLrSchedule = ojas_cpu::LrSchedule;
+/// GPT learning-rate schedule (`ojas_core::LrSchedule`).
+pub type GptLrSchedule = ojas_core::LrSchedule;
 
-/// Step-loop learning-rate schedule (`ojas_train::lappi::schedule::LrSchedule`).
-pub type StepLoopLrSchedule = ojas_train::lappi::schedule::LrSchedule;
+/// Step-loop learning-rate schedule (`ojas_core::LrSchedule`).
+pub type StepLoopLrSchedule = ojas_core::LrSchedule;
 
 /// Legacy alias for [`GptTrainConfig`].
 #[deprecated(note = "use `GptTrainConfig` instead")]
@@ -53,9 +53,6 @@ pub type LappiLrSchedule = StepLoopLrSchedule;
 /// Safetensors archive reader (`ojas_io::SafeTensors`).
 pub type SafeTensors<'a> = ojas_io::SafeTensors<'a>;
 
-/// Step-provider AdamW hyperparameters (`ojas_core::step::AdamWHyper`).
-pub type StepAdamWHyper = ojas_core::step::AdamWHyper;
-
 /// Curated core tensor, budget, backend trait, autocast, and step-provider APIs.
 ///
 /// Excludes internal `*_dims` shape validators and backend hardware constants.
@@ -63,11 +60,11 @@ pub mod core {
     pub use ojas_core::{
         step, AdamConfig, AdamWConfig, AffineBits, AffineQuantized, AffineSpec, AttentionBias,
         AttentionOpts, Autocast, AutocastGuard, AutocastMode, Backend, BackendCore, BackendFloat,
-        BackendId, BackendInt, BackendModule, Budget, BudgetTrimHandler, CeChunk, CheckpointPrefix,
-        CheckpointV1, DType, DataCursor, DeviceBuffer, GradScaler, GradScalerConfig, HostElement,
-        MuonNs5Config, NamedBlob, Ns5Precision, Numerics, OjasError, OptimizerCheckpoint,
-        OptimizerKind, PlacedAffine, Reservation, RmspropConfig, RopeLayout, Scratch, SgdConfig,
-        Tensor,
+        BackendId, BackendInt, BackendModule, BackendOptim, Budget, BudgetTrimHandler, CeChunk,
+        CheckpointPrefix, CheckpointV1, DType, DataCursor, DeviceBuffer, GradScaler,
+        GradScalerConfig, HostElement, LrSchedule, MuonNs5Config, NamedBlob, Ns5Precision,
+        Numerics, OjasError, OptimizerCheckpoint, OptimizerKind, PlacedAffine, Reservation,
+        RmspropConfig, RopeLayout, Scratch, SgdConfig, Tensor,
     };
 }
 
@@ -75,6 +72,16 @@ pub mod core {
 pub mod autograd {
     pub use ojas_autograd::{
         central_diff, gradients_match, reduce_micrograds, Tape, TinyTrain, TokenBatch, Var,
+    };
+}
+
+/// Curated post-hoc probability calibration, reliability diagnostics, and dual-threshold selective classification APIs.
+pub mod calibrate {
+    pub use ojas_calibrate::{
+        BinningStrategy, CalibrationReport, Calibrator, DecisionOutcome, DualThresholdObjective,
+        DualThresholdPolicy, DualThresholdSolution, DualThresholdSolver, IsotonicCalibrator,
+        PlattConfig, PlattScaler, ReliabilityBin, RiskCoveragePoint, TemperatureConfig,
+        TemperatureScaler, SCHEMA_VERSION,
     };
 }
 
@@ -147,11 +154,12 @@ pub mod model {
 /// [`prelude`].
 pub mod nn {
     pub use ojas_nn::{
-        extract_grads, extract_grads_and_clear, AdamW, AnyModule, BatchNorm2d, Conv2d, Dropout,
-        Embedding, Eval, EvalSequential, Executor, Flatten, Gelu, GroupNorm, LayerNorm, Linear,
-        LoadReport, LrSchedule, Module, MultiOptimizer, Muon, Optimizer, ParamGroup, ParamStore,
-        Parameter, Relu, RmsNorm, Sequential, Sgd, SgdConfig, Sigmoid, Silu, StepReport, Tanh,
-        Trainer, TrainerConfig,
+        extract_grads, extract_grads_and_clear, AdamW, AnyModule, BatchNorm2d, Conv2d,
+        DenseArchitecture, DenseCausalLm, DenseCausalLmConfig, Dropout, Embedding, Eval,
+        EvalSequential, Executor, Flatten, Gelu, GroupNorm, GroupedQueryAttention, LayerNorm,
+        Linear, LoadReport, LrSchedule, Module, MultiOptimizer, Muon, Optimizer, ParamGroup,
+        ParamStore, Parameter, Relu, RmsNorm, RotaryEmbedding, Sequential, Sgd, SgdConfig, Sigmoid,
+        Silu, StepReport, SwiGluMlp, Tanh, Trainer, TrainerConfig, TransformerBlock,
     };
 }
 
@@ -191,8 +199,7 @@ pub use ojas_hip as hip;
 pub mod prelude {
     pub use crate::schedule::{scaled_lr, CosineSchedule, Decay, WsdSchedule};
     pub use crate::{
-        GptLrSchedule, GptTrainConfig, SafeTensors, StepAdamWHyper, StepLoopLrSchedule,
-        StepLoopTrainConfig,
+        GptLrSchedule, GptTrainConfig, SafeTensors, StepLoopLrSchedule, StepLoopTrainConfig,
     };
     pub use ojas_autograd::prelude::*;
     pub use ojas_core::prelude::*;

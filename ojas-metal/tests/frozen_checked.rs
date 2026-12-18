@@ -17,7 +17,7 @@ mod common;
 
 use common::{deferred, down, host, host_u32, ids, metal, ok, rand, up};
 use ojas_core::{
-    AdamWConfig, BackendCore, BackendFloat, BackendModule, CeChunk, CeGrads, DType, OjasError,
+    AdamWConfig, BackendCore, BackendModule, BackendOptim, CeChunk, CeGrads, DType, OjasError,
     Tensor,
 };
 use ojas_metal::MetalBackend;
@@ -85,6 +85,12 @@ fn freezing_is_one_scan_and_a_linear_over_a_frozen_weight_skips_it() {
         assert_eq!(d_live, d_frozen + 1, "bf16={bf16}: dX skips one scan");
         ok("sync", m.sync());
         assert_eq!(bits(&dx_live), bits(&dx_frozen), "bf16={bf16}: dX bits");
+
+        let (dw_live, d_live) = counted(&m, || m.linear_backward_weight(&x, &live, &g));
+        let (dw_frozen, d_frozen) = counted(&m, || m.linear_backward_weight(&x, &frozen, &g));
+        assert_eq!(d_live, d_frozen + 1, "bf16={bf16}: dW skips one scan");
+        ok("sync", m.sync());
+        assert_eq!(bits(&dw_live), bits(&dw_frozen), "bf16={bf16}: dW bits");
     }
 }
 
