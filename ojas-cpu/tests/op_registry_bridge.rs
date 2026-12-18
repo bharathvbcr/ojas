@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use ojas_core::{
     f16_to_f32, f32_to_f16, f32_to_fp8_e4m3, f32_to_fp8_e5m2, fp8_e4m3_to_f32, fp8_e5m2_to_f32,
-    BackendFloat, BackendId, Budget, Conv3dParams, DType, LossReduction, OjasError, OpKind,
-    OpRegistry, OpSpec, RnnNonlinearity, Tensor,
+    BackendFloat, BackendId, Budget, Conv3dParams, DType, LossReduction, Numerics, OjasError,
+    OpKind, OpRegistry, OpSpec, RnnNonlinearity, Tensor,
 };
 use ojas_cpu::{CpuBackend, OneDnnBridge};
 
@@ -366,9 +366,10 @@ fn conv3d_recurrent_dropout_and_losses_execute_through_bridge() {
     assert!((mse.outputs[0].to_f32_vec().unwrap()[0] - 0.04).abs() < 1e-6);
 
     let bce = reg
-        .dispatch(
+        .dispatch_with_numerics(
             BackendId::Cpu,
             &budget,
+            Numerics::Fast,
             &OpSpec::BceLoss {
                 reduction: LossReduction::Mean,
             },
@@ -392,6 +393,65 @@ fn conv3d_recurrent_dropout_and_losses_execute_through_bridge() {
         )
         .unwrap();
     assert!(kl.outputs[0].to_f32_vec().unwrap()[0].abs() < 1e-6);
+}
+
+#[test]
+fn onednn_bce_loss_fails_closed_under_exact_and_allows_fast() {
+    let budget = Budget::new(1 << 20);
+    let reg = registry_with_onednn();
+    let pred = Tensor::from_f32(&[0.2, 0.8], &[2], &budget).unwrap();
+    let target = Tensor::from_f32(&[0.0, 1.0], &[2], &budget).unwrap();
+    let spec = OpSpec::BceLoss {
+        reduction: LossReduction::Mean,
+    };
+
+    // Default dispatch uses Numerics::Exact and must fail closed with Unsupported.
+    let err_default = reg
+        .dispatch(
+            BackendId::Cpu,
+            &budget,
+            &spec,
+            &[pred.clone(), target.clone()],
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err_default,
+        OjasError::Unsupported {
+            op: "op_registry::bce_loss",
+            ..
+        }
+    ));
+
+    // Explicit Numerics::Exact must also fail closed with Unsupported.
+    let err_exact = reg
+        .dispatch_with_numerics(
+            BackendId::Cpu,
+            &budget,
+            Numerics::Exact,
+            &spec,
+            &[pred.clone(), target.clone()],
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err_exact,
+        OjasError::Unsupported {
+            op: "op_registry::bce_loss",
+            ..
+        }
+    ));
+
+    // Non-exact Numerics::Fast retains legacy clamping behavior.
+    let boundary_pred = Tensor::from_f32(&[0.0, 1.0], &[2], &budget).unwrap();
+    let fast_out = reg
+        .dispatch_with_numerics(
+            BackendId::Cpu,
+            &budget,
+            Numerics::Fast,
+            &spec,
+            &[boundary_pred, target],
+        )
+        .unwrap();
+    assert!(fast_out.outputs[0].to_f32_vec().unwrap()[0].is_finite());
 }
 
 #[test]
