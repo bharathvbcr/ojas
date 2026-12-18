@@ -38,7 +38,7 @@
 //!   rows.
 
 use ojas_core::{Backend, Budget, OjasError};
-use ojas_io::parse_json;
+use ojas_io::{parse_json, read_regular_text};
 use std::fmt;
 use std::path::Path;
 
@@ -333,17 +333,8 @@ impl Calibration {
     /// Fit from a `rows.jsonl` on disk. A missing, oversized or unreadable
     /// file is a [`PreflightError::Calibration`], never an empty pass.
     pub fn from_rows_path(path: &Path, snapshot: &str) -> Result<Self, PreflightError> {
-        let shown = path.display();
-        let len = std::fs::metadata(path)
-            .map_err(|e| calibration(format!("{shown}: {e}")))?
-            .len();
-        if len > MAX_ROWS_BYTES {
-            return Err(calibration(format!(
-                "{shown}: {len} bytes exceeds the {MAX_ROWS_BYTES} byte limit"
-            )));
-        }
-        let text =
-            std::fs::read_to_string(path).map_err(|e| calibration(format!("{shown}: {e}")))?;
+        let text = read_regular_text(path, MAX_ROWS_BYTES, "rows file limit")
+            .map_err(|e| calibration(e.detail().to_string()))?;
         Self::from_rows_text(&text, snapshot)
     }
 
@@ -564,4 +555,69 @@ fn calibration(detail: String) -> PreflightError {
 
 fn invalid(detail: String) -> PreflightError {
     PreflightError::InvalidInput { detail }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ojas-model-preflight-test-{}-{}-{id}",
+            std::process::id(),
+            tag
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn from_rows_path_refuses_oversized_file() {
+        let dir = tmp_dir("oversized-rows");
+        let rows = dir.join("rows.jsonl");
+        let f = std::fs::File::create(&rows).unwrap();
+        f.set_len(MAX_ROWS_BYTES + 1).unwrap();
+        drop(f);
+
+        let err = Calibration::from_rows_path(&rows, "test-snapshot").unwrap_err();
+        assert!(
+            matches!(&err, PreflightError::Calibration { detail } if detail.contains("rows file limit")),
+            "expected Calibration refusal naming rows file limit, got {err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn from_rows_path_refuses_fifo_without_blocking() {
+        let dir = tmp_dir("fifo-rows");
+        let rows_fifo = dir.join("rows.jsonl");
+        let made = std::process::Command::new("/usr/bin/mkfifo")
+            .arg(&rows_fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let fifo = rows_fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Calibration::from_rows_path(&fifo, "test-snapshot"));
+        });
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("FIFO rows.jsonl blocked Calibration::from_rows_path");
+        let err = got.unwrap_err();
+        assert!(
+            matches!(&err, PreflightError::Calibration { detail } if detail.contains("not a regular file")),
+            "expected Calibration refusal for non-regular file, got {err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
