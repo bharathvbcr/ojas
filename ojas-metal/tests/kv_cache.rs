@@ -670,3 +670,214 @@ fn paged_kv_cache_write_duplicate_slots_match_cpu_across_dtypes() {
         }
     }
 }
+
+#[test]
+fn paged_kv_copy_blocks_matches_cpu_and_rejects_invalid_mappings() {
+    use ojas_core::DType;
+    use ojas_cpu::CpuBackend;
+
+    let m = metal();
+    let b = ojas_core::Budget::new(64 * 1024 * 1024);
+    let c = CpuBackend::new(b.clone());
+
+    let num_blocks = 6usize;
+    let block_size = 4usize;
+    let kv_heads = 2usize;
+    let head_dim = 16usize;
+
+    let slot_vals = [0u32, 1, 2, 3, 4, 5, 8, 9];
+    let slot_map = ok(
+        "slots",
+        Tensor::from_u32(&slot_vals, &[slot_vals.len()], &b),
+    );
+    let src = rand(&[slot_vals.len(), kv_heads, head_dim], 888, 1.5);
+    let mapping_host = ok(
+        "mapping",
+        Tensor::from_u32(&[0, 3, 1, 4, 2, 5], &[3, 2], &b),
+    );
+
+    for dtype in [DType::F32, DType::Bf16, DType::Fp8E4M3] {
+        let mut cpool = ok(
+            "cpu pool",
+            Tensor::zeros(&[num_blocks, block_size, kv_heads, head_dim], dtype, &b),
+        );
+        let mut mpool = up(&m, &cpool);
+        ok(
+            "cpu write",
+            c.paged_kv_cache_write(&mut cpool, &src, &slot_map),
+        );
+        ok(
+            "metal write",
+            m.paged_kv_cache_write(&mut mpool, &up(&m, &src), &up(&m, &slot_map)),
+        );
+        ok(
+            "cpu copy",
+            c.paged_kv_copy_blocks(&mut cpool, &mapping_host),
+        );
+        ok(
+            "metal copy",
+            m.paged_kv_copy_blocks(&mut mpool, &up(&m, &mapping_host)),
+        );
+        ok("sync", m.sync());
+        let mhost = ok("download", m.download(&mpool));
+
+        match dtype {
+            DType::F32 => assert_eq!(
+                ok("m f32", mhost.f32_slice())
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .collect::<Vec<u32>>(),
+                ok("c f32", cpool.f32_slice())
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .collect::<Vec<u32>>(),
+                "F32 paged_kv_copy_blocks parity mismatch"
+            ),
+            DType::Bf16 => assert_eq!(
+                ok("m bf16", mhost.bf16_slice()),
+                ok("c bf16", cpool.bf16_slice()),
+                "BF16 paged_kv_copy_blocks parity mismatch"
+            ),
+            DType::Fp8E4M3 => assert_eq!(
+                ok("m fp8", mhost.fp8_slice()),
+                ok("c fp8", cpool.fp8_slice()),
+                "FP8 paged_kv_copy_blocks parity mismatch"
+            ),
+            _ => unreachable!(),
+        }
+    }
+
+    // Validation error cases: out-of-range, duplicate destination, src-dst overlap.
+    let mut pool = up(
+        &m,
+        &ok(
+            "pool",
+            Tensor::zeros(
+                &[num_blocks, block_size, kv_heads, head_dim],
+                DType::F32,
+                &b,
+            ),
+        ),
+    );
+    let oob_src = up(&m, &ok("oob_src", Tensor::from_u32(&[6, 1], &[1, 2], &b)));
+    assert!(matches!(
+        m.paged_kv_copy_blocks(&mut pool, &oob_src),
+        Err(OjasError::OutOfRange {
+            op: "paged_kv_copy_blocks",
+            ..
+        })
+    ));
+    let oob_dst = up(&m, &ok("oob_dst", Tensor::from_u32(&[0, 6], &[1, 2], &b)));
+    assert!(matches!(
+        m.paged_kv_copy_blocks(&mut pool, &oob_dst),
+        Err(OjasError::OutOfRange {
+            op: "paged_kv_copy_blocks",
+            ..
+        })
+    ));
+    let dup_dst = up(
+        &m,
+        &ok("dup_dst", Tensor::from_u32(&[0, 3, 1, 3], &[2, 2], &b)),
+    );
+    assert!(matches!(
+        m.paged_kv_copy_blocks(&mut pool, &dup_dst),
+        Err(OjasError::Shape {
+            op: "paged_kv_copy_blocks",
+            ..
+        })
+    ));
+    let overlap = up(
+        &m,
+        &ok("overlap", Tensor::from_u32(&[0, 1, 1, 2], &[2, 2], &b)),
+    );
+    assert!(matches!(
+        m.paged_kv_copy_blocks(&mut pool, &overlap),
+        Err(OjasError::Shape {
+            op: "paged_kv_copy_blocks",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn paged_attention_forward_matches_cpu_across_dtypes() {
+    use ojas_core::DType;
+    use ojas_cpu::CpuBackend;
+
+    let m = metal();
+    let b = ojas_core::Budget::new(64 * 1024 * 1024);
+    let c = CpuBackend::new(b.clone());
+
+    let num_blocks = 6usize;
+    let block_size = 4usize;
+    let heads = 4usize;
+    let kv_heads = 2usize;
+    let head_dim = 16usize;
+
+    let slot_vals = [0u32, 1, 2, 3, 4, 5, 8, 9, 10];
+    let slot_map = ok(
+        "slots",
+        Tensor::from_u32(&slot_vals, &[slot_vals.len()], &b),
+    );
+    let k_src = rand(&[slot_vals.len(), kv_heads, head_dim], 901, 0.8);
+    let v_src = rand(&[slot_vals.len(), kv_heads, head_dim], 902, 0.8);
+
+    // Sequence 0: 2 queries at ctx_len 6 (blocks [0, 1]); sequence 1: 1 query at ctx_len 3 (block [2]).
+    let q = rand(&[3, heads, head_dim], 903, 0.8);
+    let bt = ok("bt", Tensor::from_u32(&[0, 1, 2, 0], &[2, 2], &b));
+    let cl = ok("cl", Tensor::from_u32(&[6, 3], &[2], &b));
+    let qo = ok("qo", Tensor::from_u32(&[0, 2, 3], &[3], &b));
+
+    for dtype in [DType::F32, DType::Bf16, DType::Fp8E4M3] {
+        let mut ck = ok(
+            "ck",
+            Tensor::zeros(&[num_blocks, block_size, kv_heads, head_dim], dtype, &b),
+        );
+        let mut cv = ok(
+            "cv",
+            Tensor::zeros(&[num_blocks, block_size, kv_heads, head_dim], dtype, &b),
+        );
+        ok("ck w", c.paged_kv_cache_write(&mut ck, &k_src, &slot_map));
+        ok("cv w", c.paged_kv_cache_write(&mut cv, &v_src, &slot_map));
+
+        let mut mk = up(&m, &ck);
+        let mut mv = up(&m, &cv);
+        ok(
+            "mk w",
+            m.paged_kv_cache_write(&mut mk, &up(&m, &k_src), &up(&m, &slot_map)),
+        );
+        ok(
+            "mv w",
+            m.paged_kv_cache_write(&mut mv, &up(&m, &v_src), &up(&m, &slot_map)),
+        );
+
+        let cpu_out = ok(
+            "cpu attn",
+            c.paged_attention_forward(&q, &ck, &cv, &bt, &cl, &qo, None),
+        );
+        let metal_out = ok(
+            "metal attn",
+            m.paged_attention_forward(
+                &up(&m, &q),
+                &mk,
+                &mv,
+                &up(&m, &bt),
+                &up(&m, &cl),
+                &up(&m, &qo),
+                None,
+            ),
+        );
+        let got = down(&metal_out);
+        let want = ok("cpu vec", cpu_out.to_f32_vec());
+        assert_eq!(got.len(), want.len());
+        let max_diff = got
+            .iter()
+            .zip(&want)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-4,
+            "paged_attention_forward({dtype:?}) max_diff {max_diff} >= 1e-4"
+        );
+    }
+}
