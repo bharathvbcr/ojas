@@ -5810,6 +5810,7 @@ impl BackendModule for WgpuBackend {
         mask: Option<&Tensor>,
     ) -> Result<Tensor, OjasError> {
         let op = CACHED_ATTN_MASKED;
+        self.require_exact(op.name())?;
         let (dims, _) = ojas_core::shapes::cached_attention_masked_dims(
             q, k_cache, v_cache, kv_len, window, mask,
         )?;
