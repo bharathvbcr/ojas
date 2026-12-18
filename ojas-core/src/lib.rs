@@ -90,7 +90,9 @@ pub use autocast::{
     MAX_FP8_HISTORY_LEN, MAX_FP8_TRACKED_TENSORS,
 };
 #[doc(hidden)]
-pub use autocast::{AutocastClass, SAM_AUTOCAST_POLICY};
+pub use autocast::{
+    AutocastClass, AutocastDtypeBoundary, AUTOCAST_DTYPE_BOUNDARY_POLICY, SAM_AUTOCAST_POLICY,
+};
 pub use backend::{
     AdagradBatchEntry, AdagradConfig, AdamBatchEntry, AdamConfig, AdamWBatchEntry, AdamWConfig,
     AdamWScalars, AffineGrad, AttentionGrad, AttentionOpts, Backend, BackendCapabilities,
