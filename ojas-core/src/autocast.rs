@@ -905,12 +905,425 @@ pub const SAM_AUTOCAST_POLICY: &[(&str, AutocastClass)] = &[
     ),
     ("bce_loss_forward", AutocastClass::Reduction),
     ("bce_loss_backward", AutocastClass::Reduction),
+    ("bce_loss_with_opts_forward", AutocastClass::Reduction),
+    ("bce_loss_with_opts_backward", AutocastClass::Reduction),
     ("bce_with_logits_forward", AutocastClass::Reduction),
     ("bce_with_logits_backward", AutocastClass::Reduction),
+    (
+        "bce_with_logits_with_opts_forward",
+        AutocastClass::Reduction,
+    ),
+    (
+        "bce_with_logits_with_opts_backward",
+        AutocastClass::Reduction,
+    ),
     ("kl_div_forward", AutocastClass::Reduction),
     ("kl_div_backward", AutocastClass::Reduction),
     ("nll_loss_forward", AutocastClass::Reduction),
     ("nll_loss_backward", AutocastClass::Reduction),
+];
+
+/// Native half-precision dtype-boundary contract for every `op` method in
+/// [`crate::BACKEND_OP_METHODS`].
+///
+/// When `native_bf16_compute()` or `native_f16_compute()` is enabled on the
+/// inner backend, matmul-class ops emit 2-byte `DType::Bf16` / `DType::F16`
+/// tensors carrying `COMPUTE_BF16` / `COMPUTE_F16`. Every op must explicitly
+/// declare how [`Autocast`] handles those tagged half-precision operands.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutocastDtypeBoundary {
+    /// Inner backend requires `DType::F32` on float tensor operands (or widens
+    /// `F32` cache writes): [`Autocast`] must widen tagged 2-byte half operands
+    /// via `ensure_f32` while leaving untagged caller-owned half tensors
+    /// untouched.
+    F32Boundary,
+    /// Pointwise op that executes natively on matching half-precision operands
+    /// (via `align_pointwise_*` or direct pass-through + `promote`).
+    NativeHalfPointwise,
+    /// Matmul, convolution, attention, gated-projection, or fused linear-CE op
+    /// that lowers operands via `prep` / `prep_keyed` and emits via `emit` /
+    /// `emit_keyed`.
+    MatmulClass,
+    /// Host/device transfer, view/slice/concat/fill, or table lookup that
+    /// preserves storage dtype (with mixed-dtype widening in `concat`).
+    StorageOrView,
+    /// Explicit dtype cast, dequantization, region control, IR execution, or
+    /// synchronization.
+    ControlOrCast,
+    /// In-place F32 master-gradient inspection/scaling or batch optimizer step
+    /// operating on caller-owned F32 slices or entry structs.
+    MasterGradOrBatchOptimizer,
+}
+
+/// Exhaustive native-half dtype-boundary policy for every `op` method in
+/// [`crate::BACKEND_OP_METHODS`], in trait order.
+///
+/// Enforced by unit tests in `ojas-core/src/autocast.rs` (completeness against
+/// `BACKEND_OP_METHODS` and runtime native `Bf16`/`F16` audit of every
+/// [`AutocastDtypeBoundary::F32Boundary`] op) and statically checked by
+/// `xtask/src/capabilities.rs`.
+#[doc(hidden)]
+pub const AUTOCAST_DTYPE_BOUNDARY_POLICY: &[(&str, AutocastDtypeBoundary)] = &[
+    ("upload", AutocastDtypeBoundary::StorageOrView),
+    ("download", AutocastDtypeBoundary::StorageOrView),
+    ("lend_host", AutocastDtypeBoundary::StorageOrView),
+    (
+        "scan_f32_grads",
+        AutocastDtypeBoundary::MasterGradOrBatchOptimizer,
+    ),
+    ("upload_from", AutocastDtypeBoundary::StorageOrView),
+    ("execute_ir", AutocastDtypeBoundary::ControlOrCast),
+    ("permute", AutocastDtypeBoundary::StorageOrView),
+    ("embedding_forward", AutocastDtypeBoundary::StorageOrView),
+    ("embedding_backward", AutocastDtypeBoundary::F32Boundary),
+    ("linear_forward", AutocastDtypeBoundary::MatmulClass),
+    ("linear_backward", AutocastDtypeBoundary::MatmulClass),
+    ("linear_backward_input", AutocastDtypeBoundary::MatmulClass),
+    ("linear_backward_weight", AutocastDtypeBoundary::MatmulClass),
+    ("rms_norm_forward", AutocastDtypeBoundary::F32Boundary),
+    ("rms_norm_backward", AutocastDtypeBoundary::F32Boundary),
+    (
+        "rope_half_split_forward",
+        AutocastDtypeBoundary::F32Boundary,
+    ),
+    (
+        "rope_half_split_backward",
+        AutocastDtypeBoundary::F32Boundary,
+    ),
+    ("rms_qk_norm_forward", AutocastDtypeBoundary::F32Boundary),
+    ("rms_qk_norm_backward", AutocastDtypeBoundary::F32Boundary),
+    ("rms_qkv_norm_forward", AutocastDtypeBoundary::F32Boundary),
+    ("causal_sdpa_forward", AutocastDtypeBoundary::MatmulClass),
+    ("causal_sdpa_backward", AutocastDtypeBoundary::MatmulClass),
+    (
+        "causal_sdpa_backward_recompute",
+        AutocastDtypeBoundary::MatmulClass,
+    ),
+    ("attention_forward", AutocastDtypeBoundary::MatmulClass),
+    (
+        "attention_forward_saving",
+        AutocastDtypeBoundary::MatmulClass,
+    ),
+    ("attention_backward", AutocastDtypeBoundary::MatmulClass),
+    (
+        "per_head_sigmoid_gate_forward",
+        AutocastDtypeBoundary::MatmulClass,
+    ),
+    (
+        "per_head_sigmoid_gate_backward",
+        AutocastDtypeBoundary::MatmulClass,
+    ),
+    (
+        "per_head_sigmoid_gate_forward_saving",
+        AutocastDtypeBoundary::MatmulClass,
+    ),
+    (
+        "per_head_sigmoid_gate_backward_saved",
+        AutocastDtypeBoundary::MatmulClass,
+    ),
+    (
+        "value_residual_blend_forward",
+        AutocastDtypeBoundary::F32Boundary,
+    ),
+    (
+        "value_residual_blend_backward",
+        AutocastDtypeBoundary::F32Boundary,
+    ),
+    ("chunked_gdn_forward", AutocastDtypeBoundary::F32Boundary),
+    ("chunked_gdn_backward", AutocastDtypeBoundary::F32Boundary),
+    (
+        "causal_conv1d_silu_forward",
+        AutocastDtypeBoundary::F32Boundary,
+    ),
+    (
+        "causal_conv1d_silu_backward",
+        AutocastDtypeBoundary::F32Boundary,
+    ),
+    (
+        "causal_conv1d_silu_packed_forward",
+        AutocastDtypeBoundary::F32Boundary,
+    ),
+    (
+        "causal_conv1d_silu_packed_backward",
+        AutocastDtypeBoundary::F32Boundary,
+    ),
+    ("gated_rms_norm_forward", AutocastDtypeBoundary::F32Boundary),
+    (
+        "gated_rms_norm_backward",
+        AutocastDtypeBoundary::F32Boundary,
+    ),
+    ("rope_partial_forward", AutocastDtypeBoundary::F32Boundary),
+    ("rope_partial_backward", AutocastDtypeBoundary::F32Boundary),
+    ("sigmoid_forward", AutocastDtypeBoundary::F32Boundary),
+    ("sigmoid_backward", AutocastDtypeBoundary::F32Boundary),
+    ("gdn_log_decay_forward", AutocastDtypeBoundary::F32Boundary),
+    ("gdn_log_decay_backward", AutocastDtypeBoundary::F32Boundary),
+    ("conv2d_forward", AutocastDtypeBoundary::MatmulClass),
+    (
+        "conv_transpose2d_forward",
+        AutocastDtypeBoundary::MatmulClass,
+    ),
+    ("max_pool2d_forward", AutocastDtypeBoundary::F32Boundary),
+    ("conv2d_backward", AutocastDtypeBoundary::MatmulClass),
+    (
+        "conv_transpose2d_backward",
+        AutocastDtypeBoundary::MatmulClass,
+    ),
+    ("max_pool2d_backward", AutocastDtypeBoundary::F32Boundary),
+    ("avg_pool2d_forward", AutocastDtypeBoundary::F32Boundary),
+    ("avg_pool2d_backward", AutocastDtypeBoundary::F32Boundary),
+    ("batch_norm_forward", AutocastDtypeBoundary::F32Boundary),
+    ("batch_norm_backward", AutocastDtypeBoundary::F32Boundary),
+    (
+        "interpolate_bilinear_forward",
+        AutocastDtypeBoundary::F32Boundary,
+    ),
+    (
+        "interpolate_bilinear_backward",
+        AutocastDtypeBoundary::F32Boundary,
+    ),
+    (
+        "rope_interleaved_forward",
+        AutocastDtypeBoundary::F32Boundary,
+    ),
+    (
+        "rope_interleaved_backward",
+        AutocastDtypeBoundary::F32Boundary,
+    ),
+    ("silu_forward", AutocastDtypeBoundary::NativeHalfPointwise),
+    ("silu_backward", AutocastDtypeBoundary::NativeHalfPointwise),
+    ("mul_forward", AutocastDtypeBoundary::NativeHalfPointwise),
+    ("mul_backward", AutocastDtypeBoundary::NativeHalfPointwise),
+    (
+        "residual_add_forward",
+        AutocastDtypeBoundary::NativeHalfPointwise,
+    ),
+    (
+        "residual_add_backward",
+        AutocastDtypeBoundary::NativeHalfPointwise,
+    ),
+    ("layer_norm_forward", AutocastDtypeBoundary::F32Boundary),
+    ("layer_norm_backward", AutocastDtypeBoundary::F32Boundary),
+    (
+        "channel_layer_norm_forward",
+        AutocastDtypeBoundary::F32Boundary,
+    ),
+    (
+        "channel_layer_norm_backward",
+        AutocastDtypeBoundary::F32Boundary,
+    ),
+    ("group_norm_forward", AutocastDtypeBoundary::F32Boundary),
+    ("group_norm_backward", AutocastDtypeBoundary::F32Boundary),
+    (
+        "gelu_erf_forward",
+        AutocastDtypeBoundary::NativeHalfPointwise,
+    ),
+    (
+        "gelu_erf_backward",
+        AutocastDtypeBoundary::NativeHalfPointwise,
+    ),
+    (
+        "gelu_tanh_forward",
+        AutocastDtypeBoundary::NativeHalfPointwise,
+    ),
+    (
+        "gelu_tanh_backward",
+        AutocastDtypeBoundary::NativeHalfPointwise,
+    ),
+    ("relu_forward", AutocastDtypeBoundary::NativeHalfPointwise),
+    ("relu_backward", AutocastDtypeBoundary::NativeHalfPointwise),
+    ("tanh_forward", AutocastDtypeBoundary::F32Boundary),
+    ("tanh_backward", AutocastDtypeBoundary::F32Boundary),
+    ("reduce_sum", AutocastDtypeBoundary::F32Boundary),
+    ("reduce_sum_backward", AutocastDtypeBoundary::F32Boundary),
+    ("reduce_mean", AutocastDtypeBoundary::F32Boundary),
+    ("reduce_mean_backward", AutocastDtypeBoundary::F32Boundary),
+    ("concat", AutocastDtypeBoundary::StorageOrView),
+    ("slice", AutocastDtypeBoundary::StorageOrView),
+    ("slice_backward", AutocastDtypeBoundary::StorageOrView),
+    ("fill", AutocastDtypeBoundary::StorageOrView),
+    ("linear_bias_forward", AutocastDtypeBoundary::MatmulClass),
+    ("linear_bias_backward", AutocastDtypeBoundary::MatmulClass),
+    ("broadcast_add_forward", AutocastDtypeBoundary::F32Boundary),
+    ("broadcast_add_backward", AutocastDtypeBoundary::F32Boundary),
+    ("broadcast_mul_forward", AutocastDtypeBoundary::F32Boundary),
+    ("broadcast_mul_backward", AutocastDtypeBoundary::F32Boundary),
+    ("scale_forward", AutocastDtypeBoundary::F32Boundary),
+    ("softmax_forward", AutocastDtypeBoundary::F32Boundary),
+    ("softmax_backward", AutocastDtypeBoundary::F32Boundary),
+    ("seq_mean_forward", AutocastDtypeBoundary::F32Boundary),
+    ("seq_mean_backward", AutocastDtypeBoundary::F32Boundary),
+    ("l2_normalize_forward", AutocastDtypeBoundary::F32Boundary),
+    ("l2_normalize_backward", AutocastDtypeBoundary::F32Boundary),
+    (
+        "cross_entropy_mean_forward",
+        AutocastDtypeBoundary::F32Boundary,
+    ),
+    (
+        "cross_entropy_mean_backward",
+        AutocastDtypeBoundary::F32Boundary,
+    ),
+    (
+        "clip_grad_norm",
+        AutocastDtypeBoundary::MasterGradOrBatchOptimizer,
+    ),
+    ("adamw_step", AutocastDtypeBoundary::F32Boundary),
+    (
+        "adamw_step_batch",
+        AutocastDtypeBoundary::MasterGradOrBatchOptimizer,
+    ),
+    (
+        "adam_step_batch",
+        AutocastDtypeBoundary::MasterGradOrBatchOptimizer,
+    ),
+    (
+        "rmsprop_step_batch",
+        AutocastDtypeBoundary::MasterGradOrBatchOptimizer,
+    ),
+    ("adagrad_step", AutocastDtypeBoundary::F32Boundary),
+    (
+        "adagrad_step_batch",
+        AutocastDtypeBoundary::MasterGradOrBatchOptimizer,
+    ),
+    (
+        "grad_scaler_unscale_check",
+        AutocastDtypeBoundary::MasterGradOrBatchOptimizer,
+    ),
+    (
+        "check_grads_finite",
+        AutocastDtypeBoundary::MasterGradOrBatchOptimizer,
+    ),
+    ("muon_ns5_step", AutocastDtypeBoundary::F32Boundary),
+    ("sgd_step", AutocastDtypeBoundary::F32Boundary),
+    ("adam_step", AutocastDtypeBoundary::F32Boundary),
+    ("rmsprop_step", AutocastDtypeBoundary::F32Boundary),
+    ("sync", AutocastDtypeBoundary::ControlOrCast),
+    ("accumulate_grad", AutocastDtypeBoundary::F32Boundary),
+    ("linear_accumulate", AutocastDtypeBoundary::MatmulClass),
+    (
+        "scale_grad",
+        AutocastDtypeBoundary::MasterGradOrBatchOptimizer,
+    ),
+    ("adamw_step_scaled", AutocastDtypeBoundary::F32Boundary),
+    ("sub_forward", AutocastDtypeBoundary::F32Boundary),
+    ("sub_backward", AutocastDtypeBoundary::F32Boundary),
+    ("div_forward", AutocastDtypeBoundary::F32Boundary),
+    ("div_backward", AutocastDtypeBoundary::F32Boundary),
+    ("pow_forward", AutocastDtypeBoundary::F32Boundary),
+    ("pow_backward", AutocastDtypeBoundary::F32Boundary),
+    ("sqrt_forward", AutocastDtypeBoundary::F32Boundary),
+    ("sqrt_backward", AutocastDtypeBoundary::F32Boundary),
+    ("exp_forward", AutocastDtypeBoundary::F32Boundary),
+    ("exp_backward", AutocastDtypeBoundary::F32Boundary),
+    ("log_forward", AutocastDtypeBoundary::F32Boundary),
+    ("log_backward", AutocastDtypeBoundary::F32Boundary),
+    ("dropout_forward", AutocastDtypeBoundary::F32Boundary),
+    ("dropout_backward", AutocastDtypeBoundary::F32Boundary),
+    ("mse_loss_forward", AutocastDtypeBoundary::F32Boundary),
+    ("mse_loss_backward", AutocastDtypeBoundary::F32Boundary),
+    ("l1_loss_forward", AutocastDtypeBoundary::F32Boundary),
+    ("l1_loss_backward", AutocastDtypeBoundary::F32Boundary),
+    ("huber_loss_forward", AutocastDtypeBoundary::F32Boundary),
+    ("huber_loss_backward", AutocastDtypeBoundary::F32Boundary),
+    ("broadcast_sub_forward", AutocastDtypeBoundary::F32Boundary),
+    ("broadcast_sub_backward", AutocastDtypeBoundary::F32Boundary),
+    ("broadcast_div_forward", AutocastDtypeBoundary::F32Boundary),
+    ("broadcast_div_backward", AutocastDtypeBoundary::F32Boundary),
+    ("abs_forward", AutocastDtypeBoundary::F32Boundary),
+    ("abs_backward", AutocastDtypeBoundary::F32Boundary),
+    ("neg_forward", AutocastDtypeBoundary::F32Boundary),
+    ("neg_backward", AutocastDtypeBoundary::F32Boundary),
+    ("clamp_forward", AutocastDtypeBoundary::F32Boundary),
+    ("clamp_backward", AutocastDtypeBoundary::F32Boundary),
+    ("reduce_max", AutocastDtypeBoundary::F32Boundary),
+    ("reduce_max_backward", AutocastDtypeBoundary::F32Boundary),
+    ("reduce_min", AutocastDtypeBoundary::F32Boundary),
+    ("reduce_min_backward", AutocastDtypeBoundary::F32Boundary),
+    ("log_softmax_forward", AutocastDtypeBoundary::F32Boundary),
+    ("log_softmax_backward", AutocastDtypeBoundary::F32Boundary),
+    ("log_sigmoid_forward", AutocastDtypeBoundary::F32Boundary),
+    ("log_sigmoid_backward", AutocastDtypeBoundary::F32Boundary),
+    ("softplus_forward", AutocastDtypeBoundary::F32Boundary),
+    ("softplus_backward", AutocastDtypeBoundary::F32Boundary),
+    (
+        "sequence_log_probs_forward",
+        AutocastDtypeBoundary::F32Boundary,
+    ),
+    (
+        "sequence_log_probs_backward",
+        AutocastDtypeBoundary::F32Boundary,
+    ),
+    ("matmul_forward", AutocastDtypeBoundary::MatmulClass),
+    ("matmul_backward", AutocastDtypeBoundary::MatmulClass),
+    ("bce_loss_forward", AutocastDtypeBoundary::F32Boundary),
+    ("bce_loss_backward", AutocastDtypeBoundary::F32Boundary),
+    (
+        "bce_loss_with_opts_forward",
+        AutocastDtypeBoundary::F32Boundary,
+    ),
+    (
+        "bce_loss_with_opts_backward",
+        AutocastDtypeBoundary::F32Boundary,
+    ),
+    (
+        "bce_with_logits_with_opts_forward",
+        AutocastDtypeBoundary::F32Boundary,
+    ),
+    (
+        "bce_with_logits_with_opts_backward",
+        AutocastDtypeBoundary::F32Boundary,
+    ),
+    (
+        "bce_with_logits_forward",
+        AutocastDtypeBoundary::F32Boundary,
+    ),
+    (
+        "bce_with_logits_backward",
+        AutocastDtypeBoundary::F32Boundary,
+    ),
+    ("kl_div_forward", AutocastDtypeBoundary::F32Boundary),
+    ("kl_div_backward", AutocastDtypeBoundary::F32Boundary),
+    ("nll_loss_forward", AutocastDtypeBoundary::F32Boundary),
+    ("nll_loss_backward", AutocastDtypeBoundary::F32Boundary),
+    (
+        "linear_cross_entropy_mean",
+        AutocastDtypeBoundary::MatmulClass,
+    ),
+    (
+        "cached_attention_forward",
+        AutocastDtypeBoundary::MatmulClass,
+    ),
+    ("kv_cache_write", AutocastDtypeBoundary::F32Boundary),
+    ("dequant_affine_bf16", AutocastDtypeBoundary::ControlOrCast),
+    ("dequant_fp8_bf16", AutocastDtypeBoundary::ControlOrCast),
+    ("paged_kv_cache_write", AutocastDtypeBoundary::F32Boundary),
+    ("paged_kv_copy_blocks", AutocastDtypeBoundary::StorageOrView),
+    (
+        "cached_attention_forward_with_bias",
+        AutocastDtypeBoundary::MatmulClass,
+    ),
+    (
+        "paged_attention_forward",
+        AutocastDtypeBoundary::MatmulClass,
+    ),
+    ("linear_q_forward", AutocastDtypeBoundary::MatmulClass),
+    (
+        "linear_q_backward_input",
+        AutocastDtypeBoundary::MatmulClass,
+    ),
+    ("argmax_rows", AutocastDtypeBoundary::F32Boundary),
+    ("topk_rows", AutocastDtypeBoundary::F32Boundary),
+    ("cast_bf16", AutocastDtypeBoundary::ControlOrCast),
+    ("cast_f16", AutocastDtypeBoundary::ControlOrCast),
+    ("to_bf16", AutocastDtypeBoundary::ControlOrCast),
+    ("to_f16", AutocastDtypeBoundary::ControlOrCast),
+    ("to_f32", AutocastDtypeBoundary::ControlOrCast),
+    ("cast_fp8_e4m3", AutocastDtypeBoundary::ControlOrCast),
+    ("cast_fp8_e5m2", AutocastDtypeBoundary::ControlOrCast),
+    ("to_fp8_e4m3", AutocastDtypeBoundary::ControlOrCast),
+    ("to_fp8_e5m2", AutocastDtypeBoundary::ControlOrCast),
+    ("autocast_region", AutocastDtypeBoundary::ControlOrCast),
 ];
 
 struct Frame {
@@ -2409,8 +2822,10 @@ impl<B: Backend> BackendFloat for Autocast<B> {
 
     fn broadcast_sub_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
         let on = self.region()?;
-        let tagged = Self::common_half_tag(&[a, b]);
-        let out = self.inner.broadcast_sub_forward(a, b)?;
+        let a = self.ensure_f32(a)?;
+        let b = self.ensure_f32(b)?;
+        let tagged = Self::common_half_tag(&[&a, &b]);
+        let out = self.inner.broadcast_sub_forward(&a, &b)?;
         self.promote(on, tagged, out)
     }
 
@@ -2421,15 +2836,20 @@ impl<B: Backend> BackendFloat for Autocast<B> {
         grad_output: &Tensor,
     ) -> Result<(Tensor, Tensor), OjasError> {
         let on = self.region()?;
-        let tagged = Self::common_half_tag(&[a, b, grad_output]);
-        let (ga, gb) = self.inner.broadcast_sub_backward(a, b, grad_output)?;
+        let a = self.ensure_f32(a)?;
+        let b = self.ensure_f32(b)?;
+        let grad_output = self.ensure_f32(grad_output)?;
+        let tagged = Self::common_half_tag(&[&a, &b, &grad_output]);
+        let (ga, gb) = self.inner.broadcast_sub_backward(&a, &b, &grad_output)?;
         Ok((self.promote(on, tagged, ga)?, self.promote(on, tagged, gb)?))
     }
 
     fn broadcast_div_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
         let on = self.region()?;
-        let tagged = Self::common_half_tag(&[a, b]);
-        let out = self.inner.broadcast_div_forward(a, b)?;
+        let a = self.ensure_f32(a)?;
+        let b = self.ensure_f32(b)?;
+        let tagged = Self::common_half_tag(&[&a, &b]);
+        let out = self.inner.broadcast_div_forward(&a, &b)?;
         self.promote(on, tagged, out)
     }
 
@@ -2440,43 +2860,52 @@ impl<B: Backend> BackendFloat for Autocast<B> {
         grad_output: &Tensor,
     ) -> Result<(Tensor, Tensor), OjasError> {
         let on = self.region()?;
-        let tagged = Self::common_half_tag(&[a, b, grad_output]);
-        let (ga, gb) = self.inner.broadcast_div_backward(a, b, grad_output)?;
+        let a = self.ensure_f32(a)?;
+        let b = self.ensure_f32(b)?;
+        let grad_output = self.ensure_f32(grad_output)?;
+        let tagged = Self::common_half_tag(&[&a, &b, &grad_output]);
+        let (ga, gb) = self.inner.broadcast_div_backward(&a, &b, &grad_output)?;
         Ok((self.promote(on, tagged, ga)?, self.promote(on, tagged, gb)?))
     }
 
     fn abs_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         let on = self.region()?;
-        let tagged = Self::half_tag(input);
-        let out = self.inner.abs_forward(input)?;
+        let input = self.ensure_f32(input)?;
+        let tagged = Self::half_tag(&input);
+        let out = self.inner.abs_forward(&input)?;
         self.promote(on, tagged, out)
     }
 
     fn abs_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
         let on = self.region()?;
-        let tagged = Self::common_half_tag(&[input, grad_output]);
-        let out = self.inner.abs_backward(input, grad_output)?;
+        let input = self.ensure_f32(input)?;
+        let grad_output = self.ensure_f32(grad_output)?;
+        let tagged = Self::common_half_tag(&[&input, &grad_output]);
+        let out = self.inner.abs_backward(&input, &grad_output)?;
         self.promote(on, tagged, out)
     }
 
     fn neg_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         let on = self.region()?;
-        let tagged = Self::half_tag(input);
-        let out = self.inner.neg_forward(input)?;
+        let input = self.ensure_f32(input)?;
+        let tagged = Self::half_tag(&input);
+        let out = self.inner.neg_forward(&input)?;
         self.promote(on, tagged, out)
     }
 
     fn neg_backward(&self, grad_output: &Tensor) -> Result<Tensor, OjasError> {
         let on = self.region()?;
-        let tagged = Self::half_tag(grad_output);
-        let out = self.inner.neg_backward(grad_output)?;
+        let grad_output = self.ensure_f32(grad_output)?;
+        let tagged = Self::half_tag(&grad_output);
+        let out = self.inner.neg_backward(&grad_output)?;
         self.promote(on, tagged, out)
     }
 
     fn clamp_forward(&self, input: &Tensor, min: f32, max: f32) -> Result<Tensor, OjasError> {
         let on = self.region()?;
-        let tagged = Self::half_tag(input);
-        let out = self.inner.clamp_forward(input, min, max)?;
+        let input = self.ensure_f32(input)?;
+        let tagged = Self::half_tag(&input);
+        let out = self.inner.clamp_forward(&input, min, max)?;
         self.promote(on, tagged, out)
     }
 
@@ -2488,15 +2917,18 @@ impl<B: Backend> BackendFloat for Autocast<B> {
         max: f32,
     ) -> Result<Tensor, OjasError> {
         let on = self.region()?;
-        let tagged = Self::common_half_tag(&[input, grad_output]);
-        let out = self.inner.clamp_backward(input, grad_output, min, max)?;
+        let input = self.ensure_f32(input)?;
+        let grad_output = self.ensure_f32(grad_output)?;
+        let tagged = Self::common_half_tag(&[&input, &grad_output]);
+        let out = self.inner.clamp_backward(&input, &grad_output, min, max)?;
         self.promote(on, tagged, out)
     }
 
     fn reduce_max(&self, input: &Tensor, axis: usize) -> Result<Tensor, OjasError> {
         let on = self.region()?;
-        let tagged = Self::half_tag(input);
-        let out = self.inner.reduce_max(input, axis)?;
+        let input = self.ensure_f32(input)?;
+        let tagged = Self::half_tag(&input);
+        let out = self.inner.reduce_max(&input, axis)?;
         self.promote(on, tagged, out)
     }
 
@@ -2507,15 +2939,18 @@ impl<B: Backend> BackendFloat for Autocast<B> {
         axis: usize,
     ) -> Result<Tensor, OjasError> {
         let on = self.region()?;
-        let tagged = Self::half_tag(grad_output);
-        let out = self.inner.reduce_max_backward(input, grad_output, axis)?;
+        let input = self.ensure_f32(input)?;
+        let grad_output = self.ensure_f32(grad_output)?;
+        let tagged = Self::half_tag(&grad_output);
+        let out = self.inner.reduce_max_backward(&input, &grad_output, axis)?;
         self.promote(on, tagged, out)
     }
 
     fn reduce_min(&self, input: &Tensor, axis: usize) -> Result<Tensor, OjasError> {
         let on = self.region()?;
-        let tagged = Self::half_tag(input);
-        let out = self.inner.reduce_min(input, axis)?;
+        let input = self.ensure_f32(input)?;
+        let tagged = Self::half_tag(&input);
+        let out = self.inner.reduce_min(&input, axis)?;
         self.promote(on, tagged, out)
     }
 
@@ -2526,14 +2961,17 @@ impl<B: Backend> BackendFloat for Autocast<B> {
         axis: usize,
     ) -> Result<Tensor, OjasError> {
         let on = self.region()?;
-        let tagged = Self::half_tag(grad_output);
-        let out = self.inner.reduce_min_backward(input, grad_output, axis)?;
+        let input = self.ensure_f32(input)?;
+        let grad_output = self.ensure_f32(grad_output)?;
+        let tagged = Self::half_tag(&grad_output);
+        let out = self.inner.reduce_min_backward(&input, &grad_output, axis)?;
         self.promote(on, tagged, out)
     }
 
     fn log_softmax_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         self.pass()?;
-        let out = self.inner.log_softmax_forward(input)?;
+        let input = self.ensure_f32(input)?;
+        let out = self.inner.log_softmax_forward(&input)?;
         Ok(self.keep_f32(out))
     }
 
@@ -2543,13 +2981,16 @@ impl<B: Backend> BackendFloat for Autocast<B> {
         grad_output: &Tensor,
     ) -> Result<Tensor, OjasError> {
         self.pass()?;
-        let out = self.inner.log_softmax_backward(output, grad_output)?;
+        let output = self.ensure_f32(output)?;
+        let grad_output = self.ensure_f32(grad_output)?;
+        let out = self.inner.log_softmax_backward(&output, &grad_output)?;
         Ok(self.keep_f32(out))
     }
 
     fn log_sigmoid_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         self.pass()?;
-        let out = self.inner.log_sigmoid_forward(input)?;
+        let input = self.ensure_f32(input)?;
+        let out = self.inner.log_sigmoid_forward(&input)?;
         Ok(self.keep_f32(out))
     }
 
@@ -2559,19 +3000,24 @@ impl<B: Backend> BackendFloat for Autocast<B> {
         grad_output: &Tensor,
     ) -> Result<Tensor, OjasError> {
         self.pass()?;
-        let out = self.inner.log_sigmoid_backward(input, grad_output)?;
+        let input = self.ensure_f32(input)?;
+        let grad_output = self.ensure_f32(grad_output)?;
+        let out = self.inner.log_sigmoid_backward(&input, &grad_output)?;
         Ok(self.keep_f32(out))
     }
 
     fn softplus_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         self.pass()?;
-        let out = self.inner.softplus_forward(input)?;
+        let input = self.ensure_f32(input)?;
+        let out = self.inner.softplus_forward(&input)?;
         Ok(self.keep_f32(out))
     }
 
     fn softplus_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
         self.pass()?;
-        let out = self.inner.softplus_backward(input, grad_output)?;
+        let input = self.ensure_f32(input)?;
+        let grad_output = self.ensure_f32(grad_output)?;
+        let out = self.inner.softplus_backward(&input, &grad_output)?;
         Ok(self.keep_f32(out))
     }
 
@@ -2582,9 +3028,10 @@ impl<B: Backend> BackendFloat for Autocast<B> {
         ignore_index: Option<u32>,
     ) -> Result<Tensor, OjasError> {
         self.pass()?;
+        let logits = self.ensure_f32(logits)?;
         let out = self
             .inner
-            .sequence_log_probs_forward(logits, targets, ignore_index)?;
+            .sequence_log_probs_forward(&logits, targets, ignore_index)?;
         Ok(self.keep_f32(out))
     }
 
@@ -2596,9 +3043,11 @@ impl<B: Backend> BackendFloat for Autocast<B> {
         ignore_index: Option<u32>,
     ) -> Result<Tensor, OjasError> {
         self.pass()?;
+        let logits = self.ensure_f32(logits)?;
+        let grad_output = self.ensure_f32(grad_output)?;
         let out =
             self.inner
-                .sequence_log_probs_backward(logits, targets, grad_output, ignore_index)?;
+                .sequence_log_probs_backward(&logits, targets, &grad_output, ignore_index)?;
         Ok(self.keep_f32(out))
     }
 }
@@ -2920,7 +3369,13 @@ impl<B: Backend> BackendModule for Autocast<B> {
         let v = self.prep_bf16_keyed("attention_forward.v", v)?;
         let bias = opts
             .bias
-            .map(|b| self.prep_bf16_keyed("attention_forward.bias", b))
+            .map(|b| {
+                if opts.allow_neg_inf_bias {
+                    Ok(Operand::Same(b))
+                } else {
+                    self.prep_bf16_keyed("attention_forward.bias", b)
+                }
+            })
             .transpose()?;
         let opts = AttentionOpts {
             bias: bias.as_deref(),
@@ -2943,7 +3398,13 @@ impl<B: Backend> BackendModule for Autocast<B> {
         let v = self.prep_bf16_keyed("attention_forward_saving.v", v)?;
         let bias = opts
             .bias
-            .map(|b| self.prep_bf16_keyed("attention_forward_saving.bias", b))
+            .map(|b| {
+                if opts.allow_neg_inf_bias {
+                    Ok(Operand::Same(b))
+                } else {
+                    self.prep_bf16_keyed("attention_forward_saving.bias", b)
+                }
+            })
             .transpose()?;
         let opts = AttentionOpts {
             bias: bias.as_deref(),
@@ -2979,7 +3440,13 @@ impl<B: Backend> BackendModule for Autocast<B> {
                 self.prep_rounded_keyed(p, "attention_backward.grad_output", grad_output)?;
             let bias = opts
                 .bias
-                .map(|b| self.prep_rounded_keyed(p, "attention_backward.bias", b))
+                .map(|b| {
+                    if opts.allow_neg_inf_bias {
+                        Ok(Operand::Same(b))
+                    } else {
+                        self.prep_rounded_keyed(p, "attention_backward.bias", b)
+                    }
+                })
                 .transpose()?;
             let opts = AttentionOpts {
                 bias: bias.as_deref(),
@@ -3014,7 +3481,13 @@ impl<B: Backend> BackendModule for Autocast<B> {
         let grad_output = self.prep_bf16_keyed("attention_backward.grad_output", grad_output)?;
         let bias = opts
             .bias
-            .map(|b| self.prep_bf16_keyed("attention_backward.bias", b))
+            .map(|b| {
+                if opts.allow_neg_inf_bias {
+                    Ok(Operand::Same(b))
+                } else {
+                    self.prep_bf16_keyed("attention_backward.bias", b)
+                }
+            })
             .transpose()?;
         let opts = AttentionOpts {
             bias: bias.as_deref(),
@@ -3303,9 +3776,11 @@ impl<B: Backend> BackendModule for Autocast<B> {
         cu_seqlens: &[u32],
     ) -> Result<Tensor, OjasError> {
         self.pass()?;
+        let input = self.ensure_f32(input)?;
+        let weight = self.ensure_f32(weight)?;
         let out = self
             .inner
-            .causal_conv1d_silu_packed_forward(input, weight, cu_seqlens)?;
+            .causal_conv1d_silu_packed_forward(&input, &weight, cu_seqlens)?;
         Ok(self.keep_f32(out))
     }
 
@@ -3317,11 +3792,14 @@ impl<B: Backend> BackendModule for Autocast<B> {
         grad_output: &Tensor,
     ) -> Result<(Tensor, Tensor), OjasError> {
         self.pass()?;
+        let input = self.ensure_f32(input)?;
+        let weight = self.ensure_f32(weight)?;
+        let grad_output = self.ensure_f32(grad_output)?;
         let (gx, gw) = self.inner.causal_conv1d_silu_packed_backward(
-            input,
-            weight,
+            &input,
+            &weight,
             cu_seqlens,
-            grad_output,
+            &grad_output,
         )?;
         Ok((self.keep_f32(gx), self.keep_f32(gw)))
     }
@@ -3945,6 +4423,40 @@ impl<B: Backend> BackendModule for Autocast<B> {
         self.emit_keyed("cached_attention_forward.output", out)
     }
 
+    fn cached_attention_forward_with_bias(
+        &self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        kv_len: usize,
+        window: Option<usize>,
+        bias: Option<&Tensor>,
+        allow_neg_inf_bias: bool,
+    ) -> Result<Tensor, OjasError> {
+        let q = self.prep_keyed("cached_attention_forward.q", q)?;
+        let k_cache = self.prep_keyed("cached_attention_forward.k_cache", k_cache)?;
+        let v_cache = self.prep_keyed("cached_attention_forward.v_cache", v_cache)?;
+        let bias = bias
+            .map(|b| {
+                if allow_neg_inf_bias {
+                    Ok(Operand::Same(b))
+                } else {
+                    self.prep_keyed("attention_forward.bias", b)
+                }
+            })
+            .transpose()?;
+        let out = self.inner.cached_attention_forward_with_bias(
+            &q,
+            &k_cache,
+            &v_cache,
+            kv_len,
+            window,
+            bias.as_deref(),
+            allow_neg_inf_bias,
+        )?;
+        self.emit_keyed("cached_attention_forward.output", out)
+    }
+
     fn kv_cache_write(&self, cache: &mut Tensor, src: &Tensor, at: usize) -> Result<(), OjasError> {
         self.pass()?;
         let src = self.ensure_f32(src)?;
@@ -3983,8 +4495,20 @@ impl<B: Backend> BackendModule for Autocast<B> {
         slot_mapping: &Tensor,
     ) -> Result<(), OjasError> {
         self.pass()?;
+        let src = self.ensure_f32(src)?;
         self.inner
-            .paged_kv_cache_write(cache_pool, src, slot_mapping)?;
+            .paged_kv_cache_write(cache_pool, &src, slot_mapping)?;
+        self.wrote(cache_pool);
+        Ok(())
+    }
+
+    fn paged_kv_copy_blocks(
+        &self,
+        cache_pool: &mut Tensor,
+        block_mapping: &Tensor,
+    ) -> Result<(), OjasError> {
+        self.pass()?;
+        self.inner.paged_kv_copy_blocks(cache_pool, block_mapping)?;
         self.wrote(cache_pool);
         Ok(())
     }
@@ -4152,6 +4676,56 @@ impl<B: Backend> BackendModule for Autocast<B> {
         Ok(self.keep_f32(out))
     }
 
+    fn bce_loss_with_opts_forward(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        opts: crate::BceOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let pred = self.ensure_f32(pred)?;
+        let target = self.ensure_f32(target)?;
+        let pw = opts.pos_weight.map(|t| self.ensure_f32(t)).transpose()?;
+        let w = opts.weight.map(|t| self.ensure_f32(t)).transpose()?;
+        let m = opts.mask.map(|t| self.ensure_f32(t)).transpose()?;
+        let opts_f32 = crate::BceOpts {
+            reduction: opts.reduction,
+            pos_weight: pw.as_deref(),
+            weight: w.as_deref(),
+            mask: m.as_deref(),
+        };
+        let out = self
+            .inner
+            .bce_loss_with_opts_forward(&pred, &target, opts_f32)?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn bce_loss_with_opts_backward(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        grad_output: Option<&Tensor>,
+        opts: crate::BceOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let pred = self.ensure_f32(pred)?;
+        let target = self.ensure_f32(target)?;
+        let g = grad_output.map(|t| self.ensure_f32(t)).transpose()?;
+        let pw = opts.pos_weight.map(|t| self.ensure_f32(t)).transpose()?;
+        let w = opts.weight.map(|t| self.ensure_f32(t)).transpose()?;
+        let m = opts.mask.map(|t| self.ensure_f32(t)).transpose()?;
+        let opts_f32 = crate::BceOpts {
+            reduction: opts.reduction,
+            pos_weight: pw.as_deref(),
+            weight: w.as_deref(),
+            mask: m.as_deref(),
+        };
+        let out = self
+            .inner
+            .bce_loss_with_opts_backward(&pred, &target, g.as_deref(), opts_f32)?;
+        Ok(self.keep_f32(out))
+    }
+
     fn bce_with_logits_forward(
         &self,
         logits: &Tensor,
@@ -4176,15 +4750,72 @@ impl<B: Backend> BackendModule for Autocast<B> {
         Ok(self.keep_f32(out))
     }
 
+    fn bce_with_logits_with_opts_forward(
+        &self,
+        logits: &Tensor,
+        target: &Tensor,
+        opts: crate::BceOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let logits = self.ensure_f32(logits)?;
+        let target = self.ensure_f32(target)?;
+        let pw = opts.pos_weight.map(|t| self.ensure_f32(t)).transpose()?;
+        let w = opts.weight.map(|t| self.ensure_f32(t)).transpose()?;
+        let m = opts.mask.map(|t| self.ensure_f32(t)).transpose()?;
+        let opts_f32 = crate::BceOpts {
+            reduction: opts.reduction,
+            pos_weight: pw.as_deref(),
+            weight: w.as_deref(),
+            mask: m.as_deref(),
+        };
+        let out = self
+            .inner
+            .bce_with_logits_with_opts_forward(&logits, &target, opts_f32)?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn bce_with_logits_with_opts_backward(
+        &self,
+        logits: &Tensor,
+        target: &Tensor,
+        grad_output: Option<&Tensor>,
+        opts: crate::BceOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let logits = self.ensure_f32(logits)?;
+        let target = self.ensure_f32(target)?;
+        let g = grad_output.map(|t| self.ensure_f32(t)).transpose()?;
+        let pw = opts.pos_weight.map(|t| self.ensure_f32(t)).transpose()?;
+        let w = opts.weight.map(|t| self.ensure_f32(t)).transpose()?;
+        let m = opts.mask.map(|t| self.ensure_f32(t)).transpose()?;
+        let opts_f32 = crate::BceOpts {
+            reduction: opts.reduction,
+            pos_weight: pw.as_deref(),
+            weight: w.as_deref(),
+            mask: m.as_deref(),
+        };
+        let out = self.inner.bce_with_logits_with_opts_backward(
+            &logits,
+            &target,
+            g.as_deref(),
+            opts_f32,
+        )?;
+        Ok(self.keep_f32(out))
+    }
+
     fn kl_div_forward(&self, log_probs: &Tensor, targets: &Tensor) -> Result<Tensor, OjasError> {
         self.pass()?;
-        let out = self.inner.kl_div_forward(log_probs, targets)?;
+        let log_probs = self.ensure_f32(log_probs)?;
+        let targets = self.ensure_f32(targets)?;
+        let out = self.inner.kl_div_forward(&log_probs, &targets)?;
         Ok(self.keep_f32(out))
     }
 
     fn kl_div_backward(&self, log_probs: &Tensor, targets: &Tensor) -> Result<Tensor, OjasError> {
         self.pass()?;
-        let out = self.inner.kl_div_backward(log_probs, targets)?;
+        let log_probs = self.ensure_f32(log_probs)?;
+        let targets = self.ensure_f32(targets)?;
+        let out = self.inner.kl_div_backward(&log_probs, &targets)?;
         Ok(self.keep_f32(out))
     }
 
@@ -4195,9 +4826,10 @@ impl<B: Backend> BackendModule for Autocast<B> {
         ignore_index: Option<u32>,
     ) -> Result<Tensor, OjasError> {
         self.pass()?;
+        let log_probs = self.ensure_f32(log_probs)?;
         let out = self
             .inner
-            .nll_loss_forward(log_probs, targets, ignore_index)?;
+            .nll_loss_forward(&log_probs, targets, ignore_index)?;
         Ok(self.keep_f32(out))
     }
 
@@ -4208,9 +4840,10 @@ impl<B: Backend> BackendModule for Autocast<B> {
         ignore_index: Option<u32>,
     ) -> Result<Tensor, OjasError> {
         self.pass()?;
+        let log_probs = self.ensure_f32(log_probs)?;
         let out = self
             .inner
-            .nll_loss_backward(log_probs, targets, ignore_index)?;
+            .nll_loss_backward(&log_probs, targets, ignore_index)?;
         Ok(self.keep_f32(out))
     }
 }
@@ -4355,8 +4988,9 @@ impl<B: Backend> BackendOptim for Autocast<B> {
         config: AdagradConfig,
     ) -> Result<(), OjasError> {
         self.pass()?;
+        let grad = self.ensure_f32(grad)?;
         self.inner
-            .adagrad_step(param, grad, state_sum, step, config)?;
+            .adagrad_step(param, &grad, state_sum, step, config)?;
         self.wrote(param);
         self.wrote(state_sum);
         Ok(())
@@ -4673,18 +5307,6 @@ mod tests {
         }
     }
 
-    macro_rules! unsup {
-        ($name:ident ($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty) => {
-            fn $name(&self, $($arg: $ty),*) -> Result<$ret, OjasError> {
-                let _ = ($($arg),*);
-                Err(OjasError::Unsupported {
-                    op: stringify!($name),
-                    detail: "recording backend".into(),
-                })
-            }
-        };
-    }
-
     impl BackendCore for Rec {
         fn id(&self) -> BackendId {
             BackendId::Cpu
@@ -4918,9 +5540,556 @@ mod tests {
             let n = vals.len();
             write_like(dtype, &vals, &[n], self.budget())
         }
+
+        fn sigmoid_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+            f32_mix_out("sigmoid_forward", &[input], input.shape(), self.budget())
+        }
+
+        fn sigmoid_backward(
+            &self,
+            input: &Tensor,
+            grad_output: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "sigmoid_backward",
+                &[input, grad_output],
+                input.shape(),
+                self.budget(),
+            )
+        }
+
+        fn tanh_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+            f32_mix_out("tanh_forward", &[input], input.shape(), self.budget())
+        }
+
+        fn tanh_backward(
+            &self,
+            output: &Tensor,
+            grad_output: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "tanh_backward",
+                &[output, grad_output],
+                output.shape(),
+                self.budget(),
+            )
+        }
+
+        fn reduce_sum(&self, input: &Tensor, _axis: usize) -> Result<Tensor, OjasError> {
+            f32_mix_out("reduce_sum", &[input], &[1], self.budget())
+        }
+
+        fn reduce_sum_backward(
+            &self,
+            grad_output: &Tensor,
+            in_shape: &[usize],
+            _axis: usize,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "reduce_sum_backward",
+                &[grad_output],
+                in_shape,
+                self.budget(),
+            )
+        }
+
+        fn reduce_mean(&self, input: &Tensor, _axis: usize) -> Result<Tensor, OjasError> {
+            f32_mix_out("reduce_mean", &[input], &[1], self.budget())
+        }
+
+        fn reduce_mean_backward(
+            &self,
+            grad_output: &Tensor,
+            in_shape: &[usize],
+            _axis: usize,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "reduce_mean_backward",
+                &[grad_output],
+                in_shape,
+                self.budget(),
+            )
+        }
+
+        fn broadcast_add_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+            f32_mix_out("broadcast_add_forward", &[a, b], a.shape(), self.budget())
+        }
+
+        fn broadcast_add_backward(
+            &self,
+            a: &Tensor,
+            b: &Tensor,
+            grad_output: &Tensor,
+        ) -> Result<(Tensor, Tensor), OjasError> {
+            Ok((
+                f32_mix_out(
+                    "broadcast_add_backward",
+                    &[a, b, grad_output],
+                    a.shape(),
+                    self.budget(),
+                )?,
+                f32_mix_out(
+                    "broadcast_add_backward",
+                    &[b, a, grad_output],
+                    b.shape(),
+                    self.budget(),
+                )?,
+            ))
+        }
+
+        fn broadcast_mul_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+            f32_mix_out("broadcast_mul_forward", &[a, b], a.shape(), self.budget())
+        }
+
+        fn broadcast_mul_backward(
+            &self,
+            a: &Tensor,
+            b: &Tensor,
+            grad_output: &Tensor,
+        ) -> Result<(Tensor, Tensor), OjasError> {
+            Ok((
+                f32_mix_out(
+                    "broadcast_mul_backward",
+                    &[a, b, grad_output],
+                    a.shape(),
+                    self.budget(),
+                )?,
+                f32_mix_out(
+                    "broadcast_mul_backward",
+                    &[b, a, grad_output],
+                    b.shape(),
+                    self.budget(),
+                )?,
+            ))
+        }
+
+        fn scale_forward(&self, input: &Tensor, _scale: f32) -> Result<Tensor, OjasError> {
+            f32_mix_out("scale_forward", &[input], input.shape(), self.budget())
+        }
+
+        fn softmax_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+            f32_mix_out("softmax_forward", &[input], input.shape(), self.budget())
+        }
+
+        fn softmax_backward(
+            &self,
+            output: &Tensor,
+            grad_output: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "softmax_backward",
+                &[output, grad_output],
+                output.shape(),
+                self.budget(),
+            )
+        }
+
+        fn seq_mean_forward(&self, x: &Tensor, _key_lens: &Tensor) -> Result<Tensor, OjasError> {
+            f32_mix_out("seq_mean_forward", &[x], x.shape(), self.budget())
+        }
+
+        fn seq_mean_backward(
+            &self,
+            x: &Tensor,
+            _key_lens: &Tensor,
+            grad_output: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "seq_mean_backward",
+                &[x, grad_output],
+                x.shape(),
+                self.budget(),
+            )
+        }
+
+        fn l2_normalize_forward(&self, x: &Tensor, _eps: f32) -> Result<Tensor, OjasError> {
+            f32_mix_out("l2_normalize_forward", &[x], x.shape(), self.budget())
+        }
+
+        fn l2_normalize_backward(
+            &self,
+            x: &Tensor,
+            grad_output: &Tensor,
+            _eps: f32,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "l2_normalize_backward",
+                &[x, grad_output],
+                x.shape(),
+                self.budget(),
+            )
+        }
+
+        fn sub_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+            f32_mix_out("sub_forward", &[a, b], a.shape(), self.budget())
+        }
+
+        fn sub_backward(
+            &self,
+            a: &Tensor,
+            b: &Tensor,
+            grad_output: &Tensor,
+        ) -> Result<(Tensor, Tensor), OjasError> {
+            Ok((
+                f32_mix_out(
+                    "sub_backward",
+                    &[a, b, grad_output],
+                    a.shape(),
+                    self.budget(),
+                )?,
+                f32_mix_out(
+                    "sub_backward",
+                    &[b, a, grad_output],
+                    b.shape(),
+                    self.budget(),
+                )?,
+            ))
+        }
+
+        fn div_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+            f32_mix_out("div_forward", &[a, b], a.shape(), self.budget())
+        }
+
+        fn div_backward(
+            &self,
+            a: &Tensor,
+            b: &Tensor,
+            grad_output: &Tensor,
+        ) -> Result<(Tensor, Tensor), OjasError> {
+            Ok((
+                f32_mix_out(
+                    "div_backward",
+                    &[a, b, grad_output],
+                    a.shape(),
+                    self.budget(),
+                )?,
+                f32_mix_out(
+                    "div_backward",
+                    &[b, a, grad_output],
+                    b.shape(),
+                    self.budget(),
+                )?,
+            ))
+        }
+
+        fn pow_forward(&self, input: &Tensor, _exponent: f32) -> Result<Tensor, OjasError> {
+            f32_mix_out("pow_forward", &[input], input.shape(), self.budget())
+        }
+
+        fn pow_backward(
+            &self,
+            input: &Tensor,
+            grad_output: &Tensor,
+            _exponent: f32,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "pow_backward",
+                &[input, grad_output],
+                input.shape(),
+                self.budget(),
+            )
+        }
+
+        fn sqrt_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+            f32_mix_out("sqrt_forward", &[input], input.shape(), self.budget())
+        }
+
+        fn sqrt_backward(
+            &self,
+            output: &Tensor,
+            grad_output: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "sqrt_backward",
+                &[output, grad_output],
+                output.shape(),
+                self.budget(),
+            )
+        }
+
+        fn exp_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+            f32_mix_out("exp_forward", &[input], input.shape(), self.budget())
+        }
+
+        fn exp_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "exp_backward",
+                &[output, grad_output],
+                output.shape(),
+                self.budget(),
+            )
+        }
+
+        fn log_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+            f32_mix_out("log_forward", &[input], input.shape(), self.budget())
+        }
+
+        fn log_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "log_backward",
+                &[input, grad_output],
+                input.shape(),
+                self.budget(),
+            )
+        }
+
+        fn dropout_forward(
+            &self,
+            input: &Tensor,
+            _p: f32,
+            _seed: u64,
+            _stream: u64,
+        ) -> Result<(Tensor, Tensor), OjasError> {
+            Ok((
+                f32_mix_out("dropout_forward", &[input], input.shape(), self.budget())?,
+                f32_mix_out("dropout_forward", &[input], input.shape(), self.budget())?,
+            ))
+        }
+
+        fn dropout_backward(
+            &self,
+            mask: &Tensor,
+            grad_output: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "dropout_backward",
+                &[mask, grad_output],
+                mask.shape(),
+                self.budget(),
+            )
+        }
+
+        fn broadcast_sub_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+            f32_mix_out("broadcast_sub_forward", &[a, b], a.shape(), self.budget())
+        }
+
+        fn broadcast_sub_backward(
+            &self,
+            a: &Tensor,
+            b: &Tensor,
+            grad_output: &Tensor,
+        ) -> Result<(Tensor, Tensor), OjasError> {
+            Ok((
+                f32_mix_out(
+                    "broadcast_sub_backward",
+                    &[a, b, grad_output],
+                    a.shape(),
+                    self.budget(),
+                )?,
+                f32_mix_out(
+                    "broadcast_sub_backward",
+                    &[b, a, grad_output],
+                    b.shape(),
+                    self.budget(),
+                )?,
+            ))
+        }
+
+        fn broadcast_div_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+            f32_mix_out("broadcast_div_forward", &[a, b], a.shape(), self.budget())
+        }
+
+        fn broadcast_div_backward(
+            &self,
+            a: &Tensor,
+            b: &Tensor,
+            grad_output: &Tensor,
+        ) -> Result<(Tensor, Tensor), OjasError> {
+            Ok((
+                f32_mix_out(
+                    "broadcast_div_backward",
+                    &[a, b, grad_output],
+                    a.shape(),
+                    self.budget(),
+                )?,
+                f32_mix_out(
+                    "broadcast_div_backward",
+                    &[b, a, grad_output],
+                    b.shape(),
+                    self.budget(),
+                )?,
+            ))
+        }
+
+        fn abs_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+            f32_mix_out("abs_forward", &[input], input.shape(), self.budget())
+        }
+
+        fn abs_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "abs_backward",
+                &[input, grad_output],
+                input.shape(),
+                self.budget(),
+            )
+        }
+
+        fn neg_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+            f32_mix_out("neg_forward", &[input], input.shape(), self.budget())
+        }
+
+        fn neg_backward(&self, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "neg_backward",
+                &[grad_output],
+                grad_output.shape(),
+                self.budget(),
+            )
+        }
+
+        fn clamp_forward(&self, input: &Tensor, _min: f32, _max: f32) -> Result<Tensor, OjasError> {
+            f32_mix_out("clamp_forward", &[input], input.shape(), self.budget())
+        }
+
+        fn clamp_backward(
+            &self,
+            input: &Tensor,
+            grad_output: &Tensor,
+            _min: f32,
+            _max: f32,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "clamp_backward",
+                &[input, grad_output],
+                input.shape(),
+                self.budget(),
+            )
+        }
+
+        fn reduce_max(&self, input: &Tensor, _axis: usize) -> Result<Tensor, OjasError> {
+            f32_mix_out("reduce_max", &[input], &[1], self.budget())
+        }
+
+        fn reduce_max_backward(
+            &self,
+            input: &Tensor,
+            grad_output: &Tensor,
+            _axis: usize,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "reduce_max_backward",
+                &[input, grad_output],
+                input.shape(),
+                self.budget(),
+            )
+        }
+
+        fn reduce_min(&self, input: &Tensor, _axis: usize) -> Result<Tensor, OjasError> {
+            f32_mix_out("reduce_min", &[input], &[1], self.budget())
+        }
+
+        fn reduce_min_backward(
+            &self,
+            input: &Tensor,
+            grad_output: &Tensor,
+            _axis: usize,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "reduce_min_backward",
+                &[input, grad_output],
+                input.shape(),
+                self.budget(),
+            )
+        }
+
+        fn log_softmax_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "log_softmax_forward",
+                &[input],
+                input.shape(),
+                self.budget(),
+            )
+        }
+
+        fn log_softmax_backward(
+            &self,
+            output: &Tensor,
+            grad_output: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "log_softmax_backward",
+                &[output, grad_output],
+                output.shape(),
+                self.budget(),
+            )
+        }
+
+        fn log_sigmoid_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "log_sigmoid_forward",
+                &[input],
+                input.shape(),
+                self.budget(),
+            )
+        }
+
+        fn log_sigmoid_backward(
+            &self,
+            input: &Tensor,
+            grad_output: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "log_sigmoid_backward",
+                &[input, grad_output],
+                input.shape(),
+                self.budget(),
+            )
+        }
+
+        fn softplus_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+            f32_mix_out("softplus_forward", &[input], input.shape(), self.budget())
+        }
+
+        fn softplus_backward(
+            &self,
+            input: &Tensor,
+            grad_output: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "softplus_backward",
+                &[input, grad_output],
+                input.shape(),
+                self.budget(),
+            )
+        }
+
+        fn sequence_log_probs_forward(
+            &self,
+            logits: &Tensor,
+            _targets: &Tensor,
+            _ignore_index: Option<u32>,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out("sequence_log_probs_forward", &[logits], &[1], self.budget())
+        }
+
+        fn sequence_log_probs_backward(
+            &self,
+            logits: &Tensor,
+            _targets: &Tensor,
+            grad_output: &Tensor,
+            _ignore_index: Option<u32>,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "sequence_log_probs_backward",
+                &[logits, grad_output],
+                logits.shape(),
+                self.budget(),
+            )
+        }
     }
 
-    impl BackendInt for Rec {}
+    impl BackendInt for Rec {
+        fn argmax_rows(&self, x: &Tensor) -> Result<Tensor, OjasError> {
+            let _ = require_f32("argmax_rows", x)?;
+            Tensor::from_u32(&[0], &[1], self.budget())
+        }
+
+        fn topk_rows(&self, x: &Tensor, _k: usize) -> Result<(Tensor, Tensor), OjasError> {
+            let vals = f32_mix_out("topk_rows", &[x], &[1], self.budget())?;
+            let idx = Tensor::from_u32(&[0], &[1], self.budget())?;
+            Ok((vals, idx))
+        }
+    }
 
     impl BackendModule for Rec {
         fn embedding_forward(
@@ -4970,9 +6139,20 @@ mod tests {
             Tensor::from_f32(&data, &shape, self.budget())
         }
 
-        unsup!(
-            embedding_backward(table: &Tensor, token_ids: &Tensor, grad_output: &Tensor) -> Tensor
-        );
+        fn embedding_backward(
+            &self,
+            table: &Tensor,
+            _token_ids: &Tensor,
+            grad_output: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            let _ = require_f32("embedding_backward", grad_output)?;
+            f32_mix_out(
+                "embedding_backward",
+                &[grad_output],
+                table.shape(),
+                self.budget(),
+            )
+        }
 
         fn linear_forward(&self, input: &Tensor, weight: &Tensor) -> Result<Tensor, OjasError> {
             const OP: &str = "linear_forward";
@@ -4982,70 +6162,6 @@ mod tests {
             finite(OP, input)?;
             finite(OP, weight)?;
             dirty(self.budget(), input.shape())
-        }
-
-        fn bce_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
-            const OP: &str = "bce_loss_forward";
-            for t in [pred, target] {
-                if t.dtype() != DType::F32 {
-                    return Err(OjasError::Dtype {
-                        op: OP,
-                        expected: DType::F32,
-                        got: t.dtype(),
-                    });
-                }
-            }
-            Tensor::from_f32(&[0.5], &[1], self.budget())
-        }
-
-        fn bce_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
-            const OP: &str = "bce_loss_backward";
-            for t in [pred, target] {
-                if t.dtype() != DType::F32 {
-                    return Err(OjasError::Dtype {
-                        op: OP,
-                        expected: DType::F32,
-                        got: t.dtype(),
-                    });
-                }
-            }
-            dirty(self.budget(), pred.shape())
-        }
-
-        fn bce_with_logits_forward(
-            &self,
-            logits: &Tensor,
-            target: &Tensor,
-        ) -> Result<Tensor, OjasError> {
-            const OP: &str = "bce_with_logits_forward";
-            for t in [logits, target] {
-                if t.dtype() != DType::F32 {
-                    return Err(OjasError::Dtype {
-                        op: OP,
-                        expected: DType::F32,
-                        got: t.dtype(),
-                    });
-                }
-            }
-            Tensor::from_f32(&[0.5], &[1], self.budget())
-        }
-
-        fn bce_with_logits_backward(
-            &self,
-            logits: &Tensor,
-            target: &Tensor,
-        ) -> Result<Tensor, OjasError> {
-            const OP: &str = "bce_with_logits_backward";
-            for t in [logits, target] {
-                if t.dtype() != DType::F32 {
-                    return Err(OjasError::Dtype {
-                        op: OP,
-                        expected: DType::F32,
-                        got: t.dtype(),
-                    });
-                }
-            }
-            dirty(self.budget(), logits.shape())
         }
 
         fn linear_backward(
@@ -5097,44 +6213,113 @@ mod tests {
             Tensor::from_f32(&y, input.shape(), self.budget())
         }
 
-        unsup!(
-            rms_norm_backward(
-                input: &Tensor,
-                weight: &Tensor,
-                grad_output: &Tensor,
-                eps: f32,
-            ) -> (Tensor, Tensor)
-        );
-        unsup!(
-            rms_qk_norm_forward(
-                q: &Tensor,
-                k: &Tensor,
-                q_weight: &Tensor,
-                k_weight: &Tensor,
-                eps: f32,
-            ) -> (Tensor, Tensor)
-        );
-        unsup!(
-            rms_qk_norm_backward(
-                q: &Tensor,
-                k: &Tensor,
-                q_weight: &Tensor,
-                k_weight: &Tensor,
-                grad_q: &Tensor,
-                grad_k: &Tensor,
-                eps: f32,
-            ) -> (Tensor, Tensor, Tensor, Tensor)
-        );
-        unsup!(
-            rms_qkv_norm_forward(
-                q: &Tensor,
-                k: &Tensor,
-                v: &Tensor,
-                q_weight: Option<&Tensor>,
-                k_weight: Option<&Tensor>,
-                eps: f32,
-            ) -> (Tensor, Tensor, Tensor)
-        );
+        fn rms_norm_backward(
+            &self,
+            input: &Tensor,
+            weight: &Tensor,
+            grad_output: &Tensor,
+            _eps: f32,
+        ) -> Result<(Tensor, Tensor), OjasError> {
+            Ok((
+                f32_mix_out(
+                    "rms_norm_backward",
+                    &[input, weight, grad_output],
+                    input.shape(),
+                    self.budget(),
+                )?,
+                f32_mix_out(
+                    "rms_norm_backward",
+                    &[weight, input, grad_output],
+                    weight.shape(),
+                    self.budget(),
+                )?,
+            ))
+        }
+
+        fn rms_qk_norm_forward(
+            &self,
+            q: &Tensor,
+            k: &Tensor,
+            q_weight: &Tensor,
+            k_weight: &Tensor,
+            _eps: f32,
+        ) -> Result<(Tensor, Tensor), OjasError> {
+            Ok((
+                f32_mix_out(
+                    "rms_qk_norm_forward",
+                    &[q, q_weight],
+                    q.shape(),
+                    self.budget(),
+                )?,
+                f32_mix_out(
+                    "rms_qk_norm_forward",
+                    &[k, k_weight],
+                    k.shape(),
+                    self.budget(),
+                )?,
+            ))
+        }
+
+        fn rms_qk_norm_backward(
+            &self,
+            q: &Tensor,
+            k: &Tensor,
+            q_weight: &Tensor,
+            k_weight: &Tensor,
+            grad_q: &Tensor,
+            grad_k: &Tensor,
+            _eps: f32,
+        ) -> Result<(Tensor, Tensor, Tensor, Tensor), OjasError> {
+            Ok((
+                f32_mix_out(
+                    "rms_qk_norm_backward",
+                    &[q, q_weight, grad_q],
+                    q.shape(),
+                    self.budget(),
+                )?,
+                f32_mix_out(
+                    "rms_qk_norm_backward",
+                    &[k, k_weight, grad_k],
+                    k.shape(),
+                    self.budget(),
+                )?,
+                f32_mix_out(
+                    "rms_qk_norm_backward",
+                    &[q_weight, q, grad_q],
+                    q_weight.shape(),
+                    self.budget(),
+                )?,
+                f32_mix_out(
+                    "rms_qk_norm_backward",
+                    &[k_weight, k, grad_k],
+                    k_weight.shape(),
+                    self.budget(),
+                )?,
+            ))
+        }
+
+        fn rms_qkv_norm_forward(
+            &self,
+            q: &Tensor,
+            k: &Tensor,
+            v: &Tensor,
+            q_weight: Option<&Tensor>,
+            k_weight: Option<&Tensor>,
+            _eps: f32,
+        ) -> Result<(Tensor, Tensor, Tensor), OjasError> {
+            let mut inputs = vec![q, k, v];
+            if let Some(qw) = q_weight {
+                inputs.push(qw);
+            }
+            if let Some(kw) = k_weight {
+                inputs.push(kw);
+            }
+            Ok((
+                f32_mix_out("rms_qkv_norm_forward", &inputs, q.shape(), self.budget())?,
+                f32_mix_out("rms_qkv_norm_forward", &inputs, k.shape(), self.budget())?,
+                f32_mix_out("rms_qkv_norm_forward", &inputs, v.shape(), self.budget())?,
+            ))
+        }
 
         fn rope_half_split_forward(
             &self,
@@ -5466,13 +6651,19 @@ mod tests {
             Tensor::from_f32(&[sum / count as f32], &[1], self.budget())
         }
 
-        unsup!(
-            cross_entropy_mean_backward(
-                logits: &Tensor,
-                targets: &Tensor,
-                ignore_index: Option<u32>,
-            ) -> Tensor
-        );
+        fn cross_entropy_mean_backward(
+            &self,
+            logits: &Tensor,
+            _targets: &Tensor,
+            _ignore_index: Option<u32>,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "cross_entropy_mean_backward",
+                &[logits],
+                logits.shape(),
+                self.budget(),
+            )
+        }
 
         fn linear_cross_entropy_mean(
             &self,
@@ -5522,13 +6713,33 @@ mod tests {
             dirty(self.budget(), q.shape())
         }
 
+        fn cached_attention_forward_with_bias(
+            &self,
+            q: &Tensor,
+            k_cache: &Tensor,
+            v_cache: &Tensor,
+            _kv_len: usize,
+            _window: Option<usize>,
+            _bias: Option<&Tensor>,
+            _allow_neg_inf_bias: bool,
+        ) -> Result<Tensor, OjasError> {
+            const OP: &str = "cached_attention_forward_with_bias";
+            note(&self.seen_input, q);
+            note(&self.seen_k, k_cache);
+            note(&self.seen_weight, v_cache);
+            finite(OP, q)?;
+            finite(OP, k_cache)?;
+            finite(OP, v_cache)?;
+            dirty(self.budget(), q.shape())
+        }
+
         fn kv_cache_write(
             &self,
             cache: &mut Tensor,
             src: &Tensor,
             _at: usize,
         ) -> Result<(), OjasError> {
-            let src = src.f32_slice()?;
+            let src = require_f32("kv_cache_write", src)?;
             let cache = cache.f32_slice_mut()?;
             if src.len() > cache.len() {
                 return Err(OjasError::Shape {
@@ -5539,6 +6750,756 @@ mod tests {
             cache[..src.len()].copy_from_slice(src);
             Ok(())
         }
+
+        fn paged_kv_cache_write(
+            &self,
+            cache_pool: &mut Tensor,
+            src: &Tensor,
+            _slot_mapping: &Tensor,
+        ) -> Result<(), OjasError> {
+            let src = require_f32("paged_kv_cache_write", src)?;
+            let pool = cache_pool.f32_slice_mut()?;
+            for (dst, &s) in pool.iter_mut().zip(src.iter()) {
+                *dst = s;
+            }
+            Ok(())
+        }
+
+        fn chunked_gdn_forward(&self, inputs: GdnInputs<'_>) -> Result<GdnForward, OjasError> {
+            let mut list = vec![inputs.q, inputs.k, inputs.v, inputs.g, inputs.beta];
+            if let Some(st) = inputs.initial_state {
+                list.push(st);
+            }
+            Ok(GdnForward {
+                output: f32_mix_out(
+                    "chunked_gdn_forward",
+                    &list,
+                    inputs.v.shape(),
+                    self.budget(),
+                )?,
+                final_state: f32_mix_out(
+                    "chunked_gdn_forward",
+                    &list,
+                    inputs.q.shape(),
+                    self.budget(),
+                )?,
+                checkpoints: f32_mix_out(
+                    "chunked_gdn_forward",
+                    &list,
+                    inputs.g.shape(),
+                    self.budget(),
+                )?,
+            })
+        }
+
+        fn chunked_gdn_backward(
+            &self,
+            inputs: GdnInputs<'_>,
+            checkpoints: &Tensor,
+            grad_output: &Tensor,
+            grad_final_state: Option<&Tensor>,
+        ) -> Result<GdnGrad, OjasError> {
+            let mut list = vec![
+                inputs.q,
+                inputs.k,
+                inputs.v,
+                inputs.g,
+                inputs.beta,
+                checkpoints,
+                grad_output,
+            ];
+            if let Some(st) = inputs.initial_state {
+                list.push(st);
+            }
+            if let Some(gf) = grad_final_state {
+                list.push(gf);
+            }
+            Ok(GdnGrad {
+                q: f32_mix_out(
+                    "chunked_gdn_backward",
+                    &list,
+                    inputs.q.shape(),
+                    self.budget(),
+                )?,
+                k: f32_mix_out(
+                    "chunked_gdn_backward",
+                    &list,
+                    inputs.k.shape(),
+                    self.budget(),
+                )?,
+                v: f32_mix_out(
+                    "chunked_gdn_backward",
+                    &list,
+                    inputs.v.shape(),
+                    self.budget(),
+                )?,
+                g: f32_mix_out(
+                    "chunked_gdn_backward",
+                    &list,
+                    inputs.g.shape(),
+                    self.budget(),
+                )?,
+                beta: f32_mix_out(
+                    "chunked_gdn_backward",
+                    &list,
+                    inputs.beta.shape(),
+                    self.budget(),
+                )?,
+                initial_state: inputs
+                    .initial_state
+                    .map(|st| f32_mix_out("chunked_gdn_backward", &list, st.shape(), self.budget()))
+                    .transpose()?,
+            })
+        }
+
+        fn causal_conv1d_silu_forward(
+            &self,
+            input: &Tensor,
+            weight: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "causal_conv1d_silu_forward",
+                &[input, weight],
+                input.shape(),
+                self.budget(),
+            )
+        }
+
+        fn causal_conv1d_silu_backward(
+            &self,
+            input: &Tensor,
+            weight: &Tensor,
+            grad_output: &Tensor,
+        ) -> Result<(Tensor, Tensor), OjasError> {
+            Ok((
+                f32_mix_out(
+                    "causal_conv1d_silu_backward",
+                    &[input, weight, grad_output],
+                    input.shape(),
+                    self.budget(),
+                )?,
+                f32_mix_out(
+                    "causal_conv1d_silu_backward",
+                    &[weight, input, grad_output],
+                    weight.shape(),
+                    self.budget(),
+                )?,
+            ))
+        }
+
+        fn causal_conv1d_silu_packed_forward(
+            &self,
+            input: &Tensor,
+            weight: &Tensor,
+            _cu_seqlens: &[u32],
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "causal_conv1d_silu_packed_forward",
+                &[input, weight],
+                input.shape(),
+                self.budget(),
+            )
+        }
+
+        fn causal_conv1d_silu_packed_backward(
+            &self,
+            input: &Tensor,
+            weight: &Tensor,
+            _cu_seqlens: &[u32],
+            grad_output: &Tensor,
+        ) -> Result<(Tensor, Tensor), OjasError> {
+            Ok((
+                f32_mix_out(
+                    "causal_conv1d_silu_packed_backward",
+                    &[input, weight, grad_output],
+                    input.shape(),
+                    self.budget(),
+                )?,
+                f32_mix_out(
+                    "causal_conv1d_silu_packed_backward",
+                    &[weight, input, grad_output],
+                    weight.shape(),
+                    self.budget(),
+                )?,
+            ))
+        }
+
+        fn gated_rms_norm_forward(
+            &self,
+            input: &Tensor,
+            gate: &Tensor,
+            weight: &Tensor,
+            _eps: f32,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "gated_rms_norm_forward",
+                &[input, gate, weight],
+                input.shape(),
+                self.budget(),
+            )
+        }
+
+        fn gated_rms_norm_backward(
+            &self,
+            input: &Tensor,
+            gate: &Tensor,
+            weight: &Tensor,
+            grad_output: &Tensor,
+            _eps: f32,
+        ) -> Result<GatedRmsGrad, OjasError> {
+            Ok(GatedRmsGrad {
+                input: f32_mix_out(
+                    "gated_rms_norm_backward",
+                    &[input, gate, weight, grad_output],
+                    input.shape(),
+                    self.budget(),
+                )?,
+                gate: f32_mix_out(
+                    "gated_rms_norm_backward",
+                    &[gate, input, weight, grad_output],
+                    gate.shape(),
+                    self.budget(),
+                )?,
+                weight: f32_mix_out(
+                    "gated_rms_norm_backward",
+                    &[weight, input, gate, grad_output],
+                    weight.shape(),
+                    self.budget(),
+                )?,
+            })
+        }
+
+        fn gdn_log_decay_forward(
+            &self,
+            a: &Tensor,
+            a_log: &Tensor,
+            dt_bias: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "gdn_log_decay_forward",
+                &[a, a_log, dt_bias],
+                a.shape(),
+                self.budget(),
+            )
+        }
+
+        fn gdn_log_decay_backward(
+            &self,
+            a: &Tensor,
+            a_log: &Tensor,
+            dt_bias: &Tensor,
+            grad_output: &Tensor,
+        ) -> Result<GdnDecayGrad, OjasError> {
+            Ok(GdnDecayGrad {
+                input: f32_mix_out(
+                    "gdn_log_decay_backward",
+                    &[a, a_log, dt_bias, grad_output],
+                    a.shape(),
+                    self.budget(),
+                )?,
+                a_log: f32_mix_out(
+                    "gdn_log_decay_backward",
+                    &[a_log, a, dt_bias, grad_output],
+                    a_log.shape(),
+                    self.budget(),
+                )?,
+                dt_bias: f32_mix_out(
+                    "gdn_log_decay_backward",
+                    &[dt_bias, a, a_log, grad_output],
+                    dt_bias.shape(),
+                    self.budget(),
+                )?,
+            })
+        }
+
+        fn max_pool2d_forward(
+            &self,
+            input: &Tensor,
+            _kernel: [usize; 2],
+            _stride: [usize; 2],
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out("max_pool2d_forward", &[input], input.shape(), self.budget())
+        }
+
+        fn max_pool2d_backward(
+            &self,
+            input: &Tensor,
+            grad_output: &Tensor,
+            _kernel: [usize; 2],
+            _stride: [usize; 2],
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "max_pool2d_backward",
+                &[input, grad_output],
+                input.shape(),
+                self.budget(),
+            )
+        }
+
+        fn avg_pool2d_forward(
+            &self,
+            input: &Tensor,
+            _kernel: [usize; 2],
+            _stride: [usize; 2],
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out("avg_pool2d_forward", &[input], input.shape(), self.budget())
+        }
+
+        fn avg_pool2d_backward(
+            &self,
+            input: &Tensor,
+            grad_output: &Tensor,
+            _kernel: [usize; 2],
+            _stride: [usize; 2],
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "avg_pool2d_backward",
+                &[input, grad_output],
+                input.shape(),
+                self.budget(),
+            )
+        }
+
+        fn batch_norm_forward(
+            &self,
+            input: &Tensor,
+            weight: &Tensor,
+            bias: &Tensor,
+            running_mean: &Tensor,
+            running_var: &Tensor,
+            training: bool,
+            _momentum: f32,
+            _eps: f32,
+        ) -> Result<BatchNormOut, OjasError> {
+            let list = [input, weight, bias, running_mean, running_var];
+            Ok(BatchNormOut {
+                output: f32_mix_out("batch_norm_forward", &list, input.shape(), self.budget())?,
+                saved_mean: f32_mix_out(
+                    "batch_norm_forward",
+                    &list,
+                    running_mean.shape(),
+                    self.budget(),
+                )?,
+                saved_invstd: f32_mix_out(
+                    "batch_norm_forward",
+                    &list,
+                    running_var.shape(),
+                    self.budget(),
+                )?,
+                running: if training {
+                    Some(RunningStats {
+                        mean: f32_mix_out(
+                            "batch_norm_forward",
+                            &list,
+                            running_mean.shape(),
+                            self.budget(),
+                        )?,
+                        var: f32_mix_out(
+                            "batch_norm_forward",
+                            &list,
+                            running_var.shape(),
+                            self.budget(),
+                        )?,
+                    })
+                } else {
+                    None
+                },
+            })
+        }
+
+        fn batch_norm_backward(
+            &self,
+            input: &Tensor,
+            weight: &Tensor,
+            saved_mean: &Tensor,
+            saved_invstd: &Tensor,
+            grad_output: &Tensor,
+            _training: bool,
+        ) -> Result<AffineGrad, OjasError> {
+            let list = [input, weight, saved_mean, saved_invstd, grad_output];
+            Ok(AffineGrad {
+                input: f32_mix_out("batch_norm_backward", &list, input.shape(), self.budget())?,
+                weight: f32_mix_out("batch_norm_backward", &list, weight.shape(), self.budget())?,
+                bias: f32_mix_out("batch_norm_backward", &list, weight.shape(), self.budget())?,
+            })
+        }
+
+        fn interpolate_bilinear_forward(
+            &self,
+            input: &Tensor,
+            _out_size: [usize; 2],
+            _align_corners: bool,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "interpolate_bilinear_forward",
+                &[input],
+                input.shape(),
+                self.budget(),
+            )
+        }
+
+        fn interpolate_bilinear_backward(
+            &self,
+            input: &Tensor,
+            grad_output: &Tensor,
+            _align_corners: bool,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "interpolate_bilinear_backward",
+                &[input, grad_output],
+                input.shape(),
+                self.budget(),
+            )
+        }
+
+        fn rope_interleaved_forward(
+            &self,
+            x: &Tensor,
+            cos: &Tensor,
+            sin: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            let y = rope_apply(x, cos, sin, false)?;
+            write_like(x.dtype(), &y, x.shape(), self.budget())
+        }
+
+        fn rope_interleaved_backward(
+            &self,
+            grad_output: &Tensor,
+            cos: &Tensor,
+            sin: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            let y = rope_apply(grad_output, cos, sin, true)?;
+            write_like(grad_output.dtype(), &y, grad_output.shape(), self.budget())
+        }
+
+        fn layer_norm_forward(
+            &self,
+            input: &Tensor,
+            weight: &Tensor,
+            bias: &Tensor,
+            _eps: f32,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "layer_norm_forward",
+                &[input, weight, bias],
+                input.shape(),
+                self.budget(),
+            )
+        }
+
+        fn layer_norm_backward(
+            &self,
+            input: &Tensor,
+            weight: &Tensor,
+            bias: &Tensor,
+            grad_output: &Tensor,
+            _eps: f32,
+        ) -> Result<AffineGrad, OjasError> {
+            let list = [input, weight, bias, grad_output];
+            Ok(AffineGrad {
+                input: f32_mix_out("layer_norm_backward", &list, input.shape(), self.budget())?,
+                weight: f32_mix_out("layer_norm_backward", &list, weight.shape(), self.budget())?,
+                bias: f32_mix_out("layer_norm_backward", &list, bias.shape(), self.budget())?,
+            })
+        }
+
+        fn channel_layer_norm_forward(
+            &self,
+            input: &Tensor,
+            weight: &Tensor,
+            bias: &Tensor,
+            _eps: f32,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "channel_layer_norm_forward",
+                &[input, weight, bias],
+                input.shape(),
+                self.budget(),
+            )
+        }
+
+        fn channel_layer_norm_backward(
+            &self,
+            input: &Tensor,
+            weight: &Tensor,
+            bias: &Tensor,
+            grad_output: &Tensor,
+            _eps: f32,
+        ) -> Result<AffineGrad, OjasError> {
+            let list = [input, weight, bias, grad_output];
+            Ok(AffineGrad {
+                input: f32_mix_out(
+                    "channel_layer_norm_backward",
+                    &list,
+                    input.shape(),
+                    self.budget(),
+                )?,
+                weight: f32_mix_out(
+                    "channel_layer_norm_backward",
+                    &list,
+                    weight.shape(),
+                    self.budget(),
+                )?,
+                bias: f32_mix_out(
+                    "channel_layer_norm_backward",
+                    &list,
+                    bias.shape(),
+                    self.budget(),
+                )?,
+            })
+        }
+
+        fn group_norm_forward(
+            &self,
+            input: &Tensor,
+            weight: &Tensor,
+            bias: &Tensor,
+            _groups: usize,
+            _eps: f32,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "group_norm_forward",
+                &[input, weight, bias],
+                input.shape(),
+                self.budget(),
+            )
+        }
+
+        fn group_norm_backward(
+            &self,
+            input: &Tensor,
+            weight: &Tensor,
+            bias: &Tensor,
+            grad_output: &Tensor,
+            _groups: usize,
+            _eps: f32,
+        ) -> Result<AffineGrad, OjasError> {
+            let list = [input, weight, bias, grad_output];
+            Ok(AffineGrad {
+                input: f32_mix_out("group_norm_backward", &list, input.shape(), self.budget())?,
+                weight: f32_mix_out("group_norm_backward", &list, weight.shape(), self.budget())?,
+                bias: f32_mix_out("group_norm_backward", &list, bias.shape(), self.budget())?,
+            })
+        }
+
+        fn mse_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+            f32_mix_out("mse_loss_forward", &[pred, target], &[1], self.budget())
+        }
+
+        fn mse_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "mse_loss_backward",
+                &[pred, target],
+                pred.shape(),
+                self.budget(),
+            )
+        }
+
+        fn l1_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+            f32_mix_out("l1_loss_forward", &[pred, target], &[1], self.budget())
+        }
+
+        fn l1_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "l1_loss_backward",
+                &[pred, target],
+                pred.shape(),
+                self.budget(),
+            )
+        }
+
+        fn huber_loss_forward(
+            &self,
+            pred: &Tensor,
+            target: &Tensor,
+            _delta: f32,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out("huber_loss_forward", &[pred, target], &[1], self.budget())
+        }
+
+        fn huber_loss_backward(
+            &self,
+            pred: &Tensor,
+            target: &Tensor,
+            _delta: f32,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "huber_loss_backward",
+                &[pred, target],
+                pred.shape(),
+                self.budget(),
+            )
+        }
+
+        fn bce_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+            f32_mix_out("bce_loss_forward", &[pred, target], &[1], self.budget())
+        }
+
+        fn bce_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "bce_loss_backward",
+                &[pred, target],
+                pred.shape(),
+                self.budget(),
+            )
+        }
+
+        fn bce_with_logits_forward(
+            &self,
+            logits: &Tensor,
+            target: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "bce_with_logits_forward",
+                &[logits, target],
+                &[1],
+                self.budget(),
+            )
+        }
+
+        fn bce_with_logits_backward(
+            &self,
+            logits: &Tensor,
+            target: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "bce_with_logits_backward",
+                &[logits, target],
+                logits.shape(),
+                self.budget(),
+            )
+        }
+
+        fn bce_loss_with_opts_forward(
+            &self,
+            pred: &Tensor,
+            target: &Tensor,
+            _opts: crate::BceOpts<'_>,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "bce_loss_with_opts_forward",
+                &[pred, target],
+                &[1],
+                self.budget(),
+            )
+        }
+
+        fn bce_loss_with_opts_backward(
+            &self,
+            pred: &Tensor,
+            target: &Tensor,
+            _grad_output: Option<&Tensor>,
+            _opts: crate::BceOpts<'_>,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "bce_loss_with_opts_backward",
+                &[pred, target],
+                pred.shape(),
+                self.budget(),
+            )
+        }
+
+        fn bce_with_logits_with_opts_forward(
+            &self,
+            logits: &Tensor,
+            target: &Tensor,
+            _opts: crate::BceOpts<'_>,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "bce_with_logits_with_opts_forward",
+                &[logits, target],
+                &[1],
+                self.budget(),
+            )
+        }
+
+        fn bce_with_logits_with_opts_backward(
+            &self,
+            logits: &Tensor,
+            target: &Tensor,
+            _grad_output: Option<&Tensor>,
+            _opts: crate::BceOpts<'_>,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "bce_with_logits_with_opts_backward",
+                &[logits, target],
+                logits.shape(),
+                self.budget(),
+            )
+        }
+
+        fn kl_div_forward(
+            &self,
+            log_probs: &Tensor,
+            targets: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out("kl_div_forward", &[log_probs, targets], &[1], self.budget())
+        }
+
+        fn kl_div_backward(
+            &self,
+            log_probs: &Tensor,
+            targets: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "kl_div_backward",
+                &[log_probs, targets],
+                log_probs.shape(),
+                self.budget(),
+            )
+        }
+
+        fn nll_loss_forward(
+            &self,
+            log_probs: &Tensor,
+            _targets: &Tensor,
+            _ignore_index: Option<u32>,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out("nll_loss_forward", &[log_probs], &[1], self.budget())
+        }
+
+        fn nll_loss_backward(
+            &self,
+            log_probs: &Tensor,
+            _targets: &Tensor,
+            _ignore_index: Option<u32>,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "nll_loss_backward",
+                &[log_probs],
+                log_probs.shape(),
+                self.budget(),
+            )
+        }
+    }
+
+    fn require_f32<'a>(op: &'static str, tensor: &'a Tensor) -> Result<&'a [f32], OjasError> {
+        if tensor.dtype() != DType::F32 {
+            return Err(OjasError::Dtype {
+                op,
+                expected: DType::F32,
+                got: tensor.dtype(),
+            });
+        }
+        tensor.f32_slice()
+    }
+
+    fn f32_mix_out(
+        op: &'static str,
+        inputs: &[&Tensor],
+        shape: &[usize],
+        budget: &Budget,
+    ) -> Result<Tensor, OjasError> {
+        let mut acc = 0.25f32;
+        for t in inputs {
+            let sl = require_f32(op, t)?;
+            for &v in sl {
+                acc = acc * 0.5 + v * 0.25;
+            }
+        }
+        let n: usize = shape.iter().product();
+        let vals: Vec<f32> = (0..n).map(|i| acc + (i as f32) * 0.0625).collect();
+        Tensor::from_f32(&vals, shape, budget)
     }
 
     impl BackendOptim for Rec {
@@ -5549,17 +7510,56 @@ mod tests {
             Ok(1.0)
         }
 
+        fn accumulate_grad(&self, acc: &mut Tensor, grad: &Tensor) -> Result<(), OjasError> {
+            let g = require_f32("accumulate_grad", grad)?;
+            if acc.shape() != grad.shape() {
+                return Err(OjasError::Shape {
+                    op: "accumulate_grad",
+                    detail: "shapes differ".into(),
+                });
+            }
+            let a = acc.f32_slice_mut()?;
+            for (dst, &src) in a.iter_mut().zip(g.iter()) {
+                *dst += src;
+            }
+            Ok(())
+        }
+
         fn adamw_step(
             &self,
-            _param: &mut Tensor,
+            param: &mut Tensor,
             grad: &Tensor,
             _moment1: &mut Tensor,
             _moment2: &mut Tensor,
             _step: u64,
             _config: AdamWConfig,
         ) -> Result<(), OjasError> {
+            let g = require_f32("adamw_step", grad)?;
             finite("adamw_step", grad)?;
             note(&self.grad_bits, grad);
+            if let Ok(p) = param.f32_slice_mut() {
+                for (dst, &src) in p.iter_mut().zip(g.iter()) {
+                    *dst -= src * 0.01;
+                }
+            }
+            Ok(())
+        }
+
+        fn adamw_step_scaled(
+            &self,
+            param: &mut Tensor,
+            grad: &Tensor,
+            _moment1: &mut Tensor,
+            _moment2: &mut Tensor,
+            _step: u64,
+            _config: AdamWConfig,
+            _grad_scale: f32,
+        ) -> Result<(), OjasError> {
+            let g = require_f32("adamw_step_scaled", grad)?;
+            let p = param.f32_slice_mut()?;
+            for (dst, &src) in p.iter_mut().zip(g.iter()) {
+                *dst -= src * 0.01;
+            }
             Ok(())
         }
 
@@ -5581,6 +7581,22 @@ mod tests {
             Ok(())
         }
 
+        fn adagrad_step(
+            &self,
+            param: &mut Tensor,
+            grad: &Tensor,
+            _state_sum: &mut Tensor,
+            _step: u64,
+            _config: AdagradConfig,
+        ) -> Result<(), OjasError> {
+            let g = require_f32("adagrad_step", grad)?;
+            let p = param.f32_slice_mut()?;
+            for (dst, &src) in p.iter_mut().zip(g.iter()) {
+                *dst -= src * 0.01;
+            }
+            Ok(())
+        }
+
         fn check_grads_finite(
             &self,
             grads: &[&Tensor],
@@ -5596,13 +7612,69 @@ mod tests {
 
         fn muon_ns5_step(
             &self,
-            _param: &mut Tensor,
+            param: &mut Tensor,
             grad: &Tensor,
             _momentum: &mut Tensor,
             _config: MuonNs5Config,
         ) -> Result<(), OjasError> {
+            let g = require_f32("muon_ns5_step", grad)?;
             finite("muon_ns5_step", grad)?;
             note(&self.grad_bits, grad);
+            if let Ok(p) = param.f32_slice_mut() {
+                for (dst, &src) in p.iter_mut().zip(g.iter()) {
+                    *dst -= src * 0.01;
+                }
+            }
+            Ok(())
+        }
+
+        fn sgd_step(
+            &self,
+            param: &mut Tensor,
+            grad: &Tensor,
+            _momentum_buf: Option<&mut Tensor>,
+            _step: u64,
+            _config: SgdConfig,
+        ) -> Result<(), OjasError> {
+            let g = require_f32("sgd_step", grad)?;
+            let p = param.f32_slice_mut()?;
+            for (dst, &src) in p.iter_mut().zip(g.iter()) {
+                *dst -= src * 0.01;
+            }
+            Ok(())
+        }
+
+        fn adam_step(
+            &self,
+            param: &mut Tensor,
+            grad: &Tensor,
+            _moment1: &mut Tensor,
+            _moment2: &mut Tensor,
+            _step: u64,
+            _config: AdamConfig,
+        ) -> Result<(), OjasError> {
+            let g = require_f32("adam_step", grad)?;
+            let p = param.f32_slice_mut()?;
+            for (dst, &src) in p.iter_mut().zip(g.iter()) {
+                *dst -= src * 0.01;
+            }
+            Ok(())
+        }
+
+        fn rmsprop_step(
+            &self,
+            param: &mut Tensor,
+            grad: &Tensor,
+            _square_avg: &mut Tensor,
+            _momentum_buf: Option<&mut Tensor>,
+            _grad_avg: Option<&mut Tensor>,
+            _config: RmspropConfig,
+        ) -> Result<(), OjasError> {
+            let g = require_f32("rmsprop_step", grad)?;
+            let p = param.f32_slice_mut()?;
+            for (dst, &src) in p.iter_mut().zip(g.iter()) {
+                *dst -= src * 0.01;
+            }
             Ok(())
         }
     }
@@ -5646,8 +7718,8 @@ mod tests {
     ) -> Result<Vec<f32>, OjasError> {
         const OP: &str = "rope_half_split_forward";
         let xv = read_f32_or_bf16(x)?;
-        let cv = cos.f32_slice()?;
-        let sv = sin.f32_slice()?;
+        let cv = require_f32(OP, cos)?;
+        let sv = require_f32(OP, sin)?;
         if xv.len() != cv.len() || xv.len() != sv.len() {
             return Err(OjasError::Shape {
                 op: OP,
@@ -7426,6 +9498,695 @@ mod tests {
             assert_eq!(emitted.dtype(), DType::F32);
             assert_eq!(emitted.compute_tag(), COMPUTE_F32);
             assert_eq!(emitted.to_f32_vec().unwrap(), vals);
+        }
+    }
+
+    #[test]
+    fn autocast_dtype_boundary_policy_matches_backend_op_methods() {
+        use std::collections::BTreeSet;
+
+        let expected: BTreeSet<&str> = crate::BACKEND_OP_METHODS.iter().copied().collect();
+        let mut seen = BTreeSet::new();
+        for &(op, _policy) in AUTOCAST_DTYPE_BOUNDARY_POLICY {
+            assert!(
+                seen.insert(op),
+                "duplicate entry `{op}` in AUTOCAST_DTYPE_BOUNDARY_POLICY"
+            );
+        }
+
+        let missing: Vec<&str> = expected.difference(&seen).copied().collect();
+        let stale: Vec<&str> = seen.difference(&expected).copied().collect();
+        assert!(
+            missing.is_empty() && stale.is_empty(),
+            "AUTOCAST_DTYPE_BOUNDARY_POLICY out of sync with BACKEND_OP_METHODS: missing={missing:?}, stale={stale:?}"
+        );
+    }
+
+    fn tensor_as_f32_bits(t: &Tensor) -> Vec<u32> {
+        match t.dtype() {
+            DType::F32 => t.f32_slice().unwrap().iter().map(|v| v.to_bits()).collect(),
+            DType::Bf16 => t
+                .bf16_slice()
+                .unwrap()
+                .iter()
+                .map(|&b| bf16_to_f32(b).to_bits())
+                .collect(),
+            DType::F16 => t
+                .f16_slice()
+                .unwrap()
+                .iter()
+                .map(|&b| f16_to_f32(b).to_bits())
+                .collect(),
+            DType::U32 => t.u32_slice().unwrap().to_vec(),
+            other => panic!("unexpected dtype {other:?}"),
+        }
+    }
+
+    struct BoundaryInputs<'a> {
+        half_a: &'a Tensor,
+        half_b: &'a Tensor,
+        half_c: &'a Tensor,
+        half_1d: &'a Tensor,
+        half_scalar: &'a Tensor,
+        u32_ids: &'a Tensor,
+    }
+
+    /// Invoke a single `F32Boundary` op on `ac` using autocast-emitted half
+    /// operands (`half_a`, `half_b`, `half_c` of shape `[2, 4]`, plus `half_1d`
+    /// of shape `[4]`, `half_scalar` of shape `[1]`, `u32_ids` of shape `[2]`)
+    /// and return all observable output/mutated tensors.
+    fn invoke_f32_boundary_op(
+        op: &'static str,
+        ac: &Autocast<Rec>,
+        budget: &Budget,
+        inputs: &BoundaryInputs<'_>,
+    ) -> Result<Vec<Tensor>, OjasError> {
+        let &BoundaryInputs {
+            half_a,
+            half_b,
+            half_c,
+            half_1d,
+            half_scalar,
+            u32_ids,
+        } = inputs;
+        let mut f32_param = Tensor::from_f32(
+            &[0.5, -0.25, 0.75, 1.0, -0.5, 0.25, 0.125, -0.75],
+            &[2, 4],
+            budget,
+        )?;
+        let mut f32_state1 = Tensor::zeros(&[2, 4], DType::F32, budget)?;
+        let mut f32_state2 = Tensor::zeros(&[2, 4], DType::F32, budget)?;
+        let cu_seqlens = [0u32, 2];
+
+        Ok(match op {
+            "embedding_backward" => vec![ac.embedding_backward(&f32_param, u32_ids, half_b)?],
+            "rms_norm_forward" => vec![ac.rms_norm_forward(half_a, half_1d, 1e-5)?],
+            "rms_norm_backward" => {
+                let (gx, gw) = ac.rms_norm_backward(half_a, half_1d, half_b, 1e-5)?;
+                vec![gx, gw]
+            }
+            "rope_half_split_forward" => vec![ac.rope_half_split_forward(half_a, half_b, half_c)?],
+            "rope_half_split_backward" => {
+                vec![ac.rope_half_split_backward(half_a, half_b, half_c)?]
+            }
+            "rms_qk_norm_forward" => {
+                let (q, k) = ac.rms_qk_norm_forward(half_a, half_b, half_1d, half_1d, 1e-5)?;
+                vec![q, k]
+            }
+            "rms_qk_norm_backward" => {
+                let (gq, gk, gqw, gkw) = ac
+                    .rms_qk_norm_backward(half_a, half_b, half_1d, half_1d, half_c, half_a, 1e-5)?;
+                vec![gq, gk, gqw, gkw]
+            }
+            "rms_qkv_norm_forward" => {
+                let (q, k, v) = ac.rms_qkv_norm_forward(
+                    half_a,
+                    half_b,
+                    half_c,
+                    Some(half_1d),
+                    Some(half_1d),
+                    1e-5,
+                )?;
+                vec![q, k, v]
+            }
+            "value_residual_blend_forward" => {
+                vec![ac.value_residual_blend_forward(half_a, half_b, half_scalar)?]
+            }
+            "value_residual_blend_backward" => {
+                let g = ac.value_residual_blend_backward(half_a, half_b, half_scalar, half_c)?;
+                vec![g.value, g.value0, g.lambda]
+            }
+            "chunked_gdn_forward" => {
+                let out = ac.chunked_gdn_forward(GdnInputs {
+                    q: half_a,
+                    k: half_b,
+                    v: half_c,
+                    g: half_1d,
+                    beta: half_1d,
+                    initial_state: Some(half_a),
+                    cu_seqlens: None,
+                })?;
+                vec![out.output, out.final_state, out.checkpoints]
+            }
+            "chunked_gdn_backward" => {
+                let g = ac.chunked_gdn_backward(
+                    GdnInputs {
+                        q: half_a,
+                        k: half_b,
+                        v: half_c,
+                        g: half_1d,
+                        beta: half_1d,
+                        initial_state: Some(half_a),
+                        cu_seqlens: None,
+                    },
+                    half_1d,
+                    half_c,
+                    Some(half_b),
+                )?;
+                vec![g.q, g.k, g.v, g.g, g.beta, g.initial_state.unwrap()]
+            }
+            "causal_conv1d_silu_forward" => vec![ac.causal_conv1d_silu_forward(half_a, half_b)?],
+            "causal_conv1d_silu_backward" => {
+                let (gx, gw) = ac.causal_conv1d_silu_backward(half_a, half_b, half_c)?;
+                vec![gx, gw]
+            }
+            "causal_conv1d_silu_packed_forward" => {
+                vec![ac.causal_conv1d_silu_packed_forward(half_a, half_b, &cu_seqlens)?]
+            }
+            "causal_conv1d_silu_packed_backward" => {
+                let (gx, gw) =
+                    ac.causal_conv1d_silu_packed_backward(half_a, half_b, &cu_seqlens, half_c)?;
+                vec![gx, gw]
+            }
+            "gated_rms_norm_forward" => {
+                vec![ac.gated_rms_norm_forward(half_a, half_b, half_1d, 1e-5)?]
+            }
+            "gated_rms_norm_backward" => {
+                let g = ac.gated_rms_norm_backward(half_a, half_b, half_1d, half_c, 1e-5)?;
+                vec![g.input, g.gate, g.weight]
+            }
+            "rope_partial_forward" => vec![ac.rope_partial_forward(half_a, half_b, half_c)?],
+            "rope_partial_backward" => vec![ac.rope_partial_backward(half_a, half_b, half_c)?],
+            "sigmoid_forward" => vec![ac.sigmoid_forward(half_a)?],
+            "sigmoid_backward" => vec![ac.sigmoid_backward(half_a, half_b)?],
+            "gdn_log_decay_forward" => vec![ac.gdn_log_decay_forward(half_a, half_b, half_c)?],
+            "gdn_log_decay_backward" => {
+                let g = ac.gdn_log_decay_backward(half_a, half_b, half_c, half_a)?;
+                vec![g.input, g.a_log, g.dt_bias]
+            }
+            "max_pool2d_forward" => vec![ac.max_pool2d_forward(half_a, [2, 2], [2, 2])?],
+            "max_pool2d_backward" => {
+                vec![ac.max_pool2d_backward(half_a, half_b, [2, 2], [2, 2])?]
+            }
+            "avg_pool2d_forward" => vec![ac.avg_pool2d_forward(half_a, [2, 2], [2, 2])?],
+            "avg_pool2d_backward" => {
+                vec![ac.avg_pool2d_backward(half_a, half_b, [2, 2], [2, 2])?]
+            }
+            "batch_norm_forward" => {
+                let out = ac.batch_norm_forward(
+                    half_a, half_1d, half_1d, half_1d, half_1d, true, 0.1, 1e-5,
+                )?;
+                let running = out.running.unwrap();
+                vec![
+                    out.output,
+                    out.saved_mean,
+                    out.saved_invstd,
+                    running.mean,
+                    running.var,
+                ]
+            }
+            "batch_norm_backward" => {
+                let g = ac.batch_norm_backward(half_a, half_1d, half_1d, half_1d, half_b, true)?;
+                vec![g.input, g.weight, g.bias]
+            }
+            "interpolate_bilinear_forward" => {
+                vec![ac.interpolate_bilinear_forward(half_a, [2, 4], false)?]
+            }
+            "interpolate_bilinear_backward" => {
+                vec![ac.interpolate_bilinear_backward(half_a, half_b, false)?]
+            }
+            "rope_interleaved_forward" => {
+                vec![ac.rope_interleaved_forward(half_a, half_b, half_c)?]
+            }
+            "rope_interleaved_backward" => {
+                vec![ac.rope_interleaved_backward(half_a, half_b, half_c)?]
+            }
+            "layer_norm_forward" => vec![ac.layer_norm_forward(half_a, half_1d, half_1d, 1e-5)?],
+            "layer_norm_backward" => {
+                let g = ac.layer_norm_backward(half_a, half_1d, half_1d, half_b, 1e-5)?;
+                vec![g.input, g.weight, g.bias]
+            }
+            "channel_layer_norm_forward" => {
+                vec![ac.channel_layer_norm_forward(half_a, half_1d, half_1d, 1e-5)?]
+            }
+            "channel_layer_norm_backward" => {
+                let g = ac.channel_layer_norm_backward(half_a, half_1d, half_1d, half_b, 1e-5)?;
+                vec![g.input, g.weight, g.bias]
+            }
+            "group_norm_forward" => {
+                vec![ac.group_norm_forward(half_a, half_1d, half_1d, 2, 1e-5)?]
+            }
+            "group_norm_backward" => {
+                let g = ac.group_norm_backward(half_a, half_1d, half_1d, half_b, 2, 1e-5)?;
+                vec![g.input, g.weight, g.bias]
+            }
+            "tanh_forward" => vec![ac.tanh_forward(half_a)?],
+            "tanh_backward" => vec![ac.tanh_backward(half_a, half_b)?],
+            "reduce_sum" => vec![ac.reduce_sum(half_a, 1)?],
+            "reduce_sum_backward" => vec![ac.reduce_sum_backward(half_scalar, &[2, 4], 1)?],
+            "reduce_mean" => vec![ac.reduce_mean(half_a, 1)?],
+            "reduce_mean_backward" => vec![ac.reduce_mean_backward(half_scalar, &[2, 4], 1)?],
+            "broadcast_add_forward" => vec![ac.broadcast_add_forward(half_a, half_b)?],
+            "broadcast_add_backward" => {
+                let (ga, gb) = ac.broadcast_add_backward(half_a, half_b, half_c)?;
+                vec![ga, gb]
+            }
+            "broadcast_mul_forward" => vec![ac.broadcast_mul_forward(half_a, half_b)?],
+            "broadcast_mul_backward" => {
+                let (ga, gb) = ac.broadcast_mul_backward(half_a, half_b, half_c)?;
+                vec![ga, gb]
+            }
+            "scale_forward" => vec![ac.scale_forward(half_a, 0.5)?],
+            "softmax_forward" => vec![ac.softmax_forward(half_a)?],
+            "softmax_backward" => vec![ac.softmax_backward(half_a, half_b)?],
+            "seq_mean_forward" => vec![ac.seq_mean_forward(half_a, u32_ids)?],
+            "seq_mean_backward" => vec![ac.seq_mean_backward(half_a, u32_ids, half_b)?],
+            "l2_normalize_forward" => vec![ac.l2_normalize_forward(half_a, 1e-5)?],
+            "l2_normalize_backward" => vec![ac.l2_normalize_backward(half_a, half_b, 1e-5)?],
+            "cross_entropy_mean_forward" => {
+                vec![ac.cross_entropy_mean_forward(half_a, u32_ids, None)?]
+            }
+            "cross_entropy_mean_backward" => {
+                vec![ac.cross_entropy_mean_backward(half_a, u32_ids, None)?]
+            }
+            "adamw_step" => {
+                ac.adamw_step(
+                    &mut f32_param,
+                    half_a,
+                    &mut f32_state1,
+                    &mut f32_state2,
+                    1,
+                    AdamWConfig::nanolab(1e-3, 0.01),
+                )?;
+                vec![f32_param]
+            }
+            "adagrad_step" => {
+                ac.adagrad_step(
+                    &mut f32_param,
+                    half_a,
+                    &mut f32_state1,
+                    1,
+                    AdagradConfig::new(1e-2),
+                )?;
+                vec![f32_param]
+            }
+            "muon_ns5_step" => {
+                ac.muon_ns5_step(
+                    &mut f32_param,
+                    half_a,
+                    &mut f32_state1,
+                    MuonNs5Config::nanolab_default(),
+                )?;
+                vec![f32_param]
+            }
+            "sgd_step" => {
+                ac.sgd_step(
+                    &mut f32_param,
+                    half_a,
+                    Some(&mut f32_state1),
+                    1,
+                    SgdConfig::new(1e-2),
+                )?;
+                vec![f32_param]
+            }
+            "adam_step" => {
+                ac.adam_step(
+                    &mut f32_param,
+                    half_a,
+                    &mut f32_state1,
+                    &mut f32_state2,
+                    1,
+                    AdamConfig::new(1e-3),
+                )?;
+                vec![f32_param]
+            }
+            "rmsprop_step" => {
+                ac.rmsprop_step(
+                    &mut f32_param,
+                    half_a,
+                    &mut f32_state1,
+                    None,
+                    None,
+                    RmspropConfig::new(1e-2),
+                )?;
+                vec![f32_param]
+            }
+            "accumulate_grad" => {
+                ac.accumulate_grad(&mut f32_param, half_a)?;
+                vec![f32_param]
+            }
+            "adamw_step_scaled" => {
+                ac.adamw_step_scaled(
+                    &mut f32_param,
+                    half_a,
+                    &mut f32_state1,
+                    &mut f32_state2,
+                    1,
+                    AdamWConfig::nanolab(1e-3, 0.01),
+                    1.0,
+                )?;
+                vec![f32_param]
+            }
+            "sub_forward" => vec![ac.sub_forward(half_a, half_b)?],
+            "sub_backward" => {
+                let (ga, gb) = ac.sub_backward(half_a, half_b, half_c)?;
+                vec![ga, gb]
+            }
+            "div_forward" => vec![ac.div_forward(half_a, half_b)?],
+            "div_backward" => {
+                let (ga, gb) = ac.div_backward(half_a, half_b, half_c)?;
+                vec![ga, gb]
+            }
+            "pow_forward" => vec![ac.pow_forward(half_a, 2.0)?],
+            "pow_backward" => vec![ac.pow_backward(half_a, half_b, 2.0)?],
+            "sqrt_forward" => vec![ac.sqrt_forward(half_a)?],
+            "sqrt_backward" => vec![ac.sqrt_backward(half_a, half_b)?],
+            "exp_forward" => vec![ac.exp_forward(half_a)?],
+            "exp_backward" => vec![ac.exp_backward(half_a, half_b)?],
+            "log_forward" => vec![ac.log_forward(half_a)?],
+            "log_backward" => vec![ac.log_backward(half_a, half_b)?],
+            "dropout_forward" => {
+                let (out, mask) = ac.dropout_forward(half_a, 0.1, 7, 0)?;
+                vec![out, mask]
+            }
+            "dropout_backward" => vec![ac.dropout_backward(half_a, half_b)?],
+            "mse_loss_forward" => vec![ac.mse_loss_forward(half_a, half_b)?],
+            "mse_loss_backward" => vec![ac.mse_loss_backward(half_a, half_b)?],
+            "l1_loss_forward" => vec![ac.l1_loss_forward(half_a, half_b)?],
+            "l1_loss_backward" => vec![ac.l1_loss_backward(half_a, half_b)?],
+            "huber_loss_forward" => vec![ac.huber_loss_forward(half_a, half_b, 1.0)?],
+            "huber_loss_backward" => vec![ac.huber_loss_backward(half_a, half_b, 1.0)?],
+            "broadcast_sub_forward" => vec![ac.broadcast_sub_forward(half_a, half_b)?],
+            "broadcast_sub_backward" => {
+                let (ga, gb) = ac.broadcast_sub_backward(half_a, half_b, half_c)?;
+                vec![ga, gb]
+            }
+            "broadcast_div_forward" => vec![ac.broadcast_div_forward(half_a, half_b)?],
+            "broadcast_div_backward" => {
+                let (ga, gb) = ac.broadcast_div_backward(half_a, half_b, half_c)?;
+                vec![ga, gb]
+            }
+            "abs_forward" => vec![ac.abs_forward(half_a)?],
+            "abs_backward" => vec![ac.abs_backward(half_a, half_b)?],
+            "neg_forward" => vec![ac.neg_forward(half_a)?],
+            "neg_backward" => vec![ac.neg_backward(half_a)?],
+            "clamp_forward" => vec![ac.clamp_forward(half_a, -1.0, 1.0)?],
+            "clamp_backward" => vec![ac.clamp_backward(half_a, half_b, -1.0, 1.0)?],
+            "reduce_max" => vec![ac.reduce_max(half_a, 1)?],
+            "reduce_max_backward" => vec![ac.reduce_max_backward(half_a, half_b, 1)?],
+            "reduce_min" => vec![ac.reduce_min(half_a, 1)?],
+            "reduce_min_backward" => vec![ac.reduce_min_backward(half_a, half_b, 1)?],
+            "log_softmax_forward" => vec![ac.log_softmax_forward(half_a)?],
+            "log_softmax_backward" => vec![ac.log_softmax_backward(half_a, half_b)?],
+            "log_sigmoid_forward" => vec![ac.log_sigmoid_forward(half_a)?],
+            "log_sigmoid_backward" => vec![ac.log_sigmoid_backward(half_a, half_b)?],
+            "softplus_forward" => vec![ac.softplus_forward(half_a)?],
+            "softplus_backward" => vec![ac.softplus_backward(half_a, half_b)?],
+            "sequence_log_probs_forward" => {
+                vec![ac.sequence_log_probs_forward(half_a, u32_ids, None)?]
+            }
+            "sequence_log_probs_backward" => {
+                vec![ac.sequence_log_probs_backward(half_a, u32_ids, half_b, None)?]
+            }
+            "bce_loss_forward" => vec![ac.bce_loss_forward(half_a, half_b)?],
+            "bce_loss_backward" => vec![ac.bce_loss_backward(half_a, half_b)?],
+            "bce_with_logits_forward" => vec![ac.bce_with_logits_forward(half_a, half_b)?],
+            "bce_with_logits_backward" => vec![ac.bce_with_logits_backward(half_a, half_b)?],
+            "bce_loss_with_opts_forward" => {
+                vec![ac.bce_loss_with_opts_forward(half_a, half_b, crate::BceOpts::default())?]
+            }
+            "bce_loss_with_opts_backward" => vec![ac.bce_loss_with_opts_backward(
+                half_a,
+                half_b,
+                None,
+                crate::BceOpts::default(),
+            )?],
+            "bce_with_logits_with_opts_forward" => vec![ac.bce_with_logits_with_opts_forward(
+                half_a,
+                half_b,
+                crate::BceOpts::default(),
+            )?],
+            "bce_with_logits_with_opts_backward" => vec![ac.bce_with_logits_with_opts_backward(
+                half_a,
+                half_b,
+                None,
+                crate::BceOpts::default(),
+            )?],
+            "kl_div_forward" => vec![ac.kl_div_forward(half_a, half_b)?],
+            "kl_div_backward" => vec![ac.kl_div_backward(half_a, half_b)?],
+            "nll_loss_forward" => vec![ac.nll_loss_forward(half_a, u32_ids, None)?],
+            "nll_loss_backward" => vec![ac.nll_loss_backward(half_a, u32_ids, None)?],
+            "kv_cache_write" => {
+                ac.kv_cache_write(&mut f32_param, half_a, 0)?;
+                vec![f32_param]
+            }
+            "paged_kv_cache_write" => {
+                ac.paged_kv_cache_write(&mut f32_param, half_a, u32_ids)?;
+                vec![f32_param]
+            }
+            "argmax_rows" => vec![ac.argmax_rows(half_a)?],
+            "topk_rows" => {
+                let (vals, idx) = ac.topk_rows(half_a, 1)?;
+                vec![vals, idx]
+            }
+            other => panic!("missing F32Boundary audit arm for op `{other}`"),
+        })
+    }
+
+    #[test]
+    fn native_half_f32_boundary_audit_covers_every_f32_boundary_op() {
+        use std::collections::BTreeSet;
+
+        let f32_boundary_ops: Vec<&'static str> = AUTOCAST_DTYPE_BOUNDARY_POLICY
+            .iter()
+            .filter_map(|&(op, policy)| {
+                (policy == AutocastDtypeBoundary::F32Boundary).then_some(op)
+            })
+            .collect();
+        assert!(!f32_boundary_ops.is_empty());
+
+        let vals_a = [0.75f32, 0.25, 0.5, 1.25, 0.625, 0.375, 0.875, 0.5];
+        let vals_b = [0.5f32, 0.75, 0.25, 0.625, 0.375, 0.875, 0.5, 0.25];
+        let vals_c = [0.25f32, 0.5, 0.75, 0.375, 0.875, 0.625, 0.25, 0.5];
+        let vals_1d = [0.5f32, 0.75, 0.25, 0.625];
+        let vals_scalar = [0.5f32];
+
+        for (mode, expected_native_dtype, expected_tag) in [
+            (AutocastMode::Bf16, DType::Bf16, COMPUTE_BF16),
+            (AutocastMode::F16, DType::F16, COMPUTE_F16),
+        ] {
+            let emu_budget = Budget::new(1 << 24);
+            let emu_ac = Autocast::new(Rec::new(emu_budget.clone()).taking_bf16());
+
+            let nat_budget = Budget::new(1 << 24);
+            let nat_rec = match mode {
+                AutocastMode::Bf16 => Rec::new(nat_budget.clone()).with_native_bf16_compute(),
+                AutocastMode::F16 => Rec::new(nat_budget.clone()).with_native_f16_compute(),
+                _ => unreachable!(),
+            };
+            let nat_ac = Autocast::new(nat_rec);
+
+            let make_tagged = |ac: &Autocast<Rec>,
+                               budget: &Budget,
+                               vals: &[f32],
+                               shape: &[usize],
+                               native: bool| {
+                let f32_t = Tensor::from_f32(vals, shape, budget).unwrap();
+                let t = if native {
+                    match mode {
+                        AutocastMode::Bf16 => ac.inner.to_bf16(&f32_t).unwrap(),
+                        AutocastMode::F16 => ac.inner.to_f16(&f32_t).unwrap(),
+                        _ => unreachable!(),
+                    }
+                } else {
+                    match mode {
+                        AutocastMode::Bf16 => ac.inner.cast_bf16(&f32_t).unwrap(),
+                        AutocastMode::F16 => ac.inner.cast_f16(&f32_t).unwrap(),
+                        _ => unreachable!(),
+                    }
+                };
+                t.set_compute_tag(expected_tag);
+                t
+            };
+
+            let emu_a = make_tagged(&emu_ac, &emu_budget, &vals_a, &[2, 4], false);
+            let emu_b = make_tagged(&emu_ac, &emu_budget, &vals_b, &[2, 4], false);
+            let emu_c = make_tagged(&emu_ac, &emu_budget, &vals_c, &[2, 4], false);
+            let emu_1d = make_tagged(&emu_ac, &emu_budget, &vals_1d, &[4], false);
+            let emu_scalar = make_tagged(&emu_ac, &emu_budget, &vals_scalar, &[1], false);
+            let emu_u32 = Tensor::from_u32(&[0, 1], &[2], &emu_budget).unwrap();
+
+            let nat_a = make_tagged(&nat_ac, &nat_budget, &vals_a, &[2, 4], true);
+            let nat_b = make_tagged(&nat_ac, &nat_budget, &vals_b, &[2, 4], true);
+            let nat_c = make_tagged(&nat_ac, &nat_budget, &vals_c, &[2, 4], true);
+            let nat_1d = make_tagged(&nat_ac, &nat_budget, &vals_1d, &[4], true);
+            let nat_scalar = make_tagged(&nat_ac, &nat_budget, &vals_scalar, &[1], true);
+            let nat_u32 = Tensor::from_u32(&[0, 1], &[2], &nat_budget).unwrap();
+
+            assert_eq!(nat_a.dtype(), expected_native_dtype);
+            assert_eq!(emu_a.dtype(), DType::F32);
+
+            let _emu_guard = emu_ac.autocast_region(mode).unwrap();
+            let _nat_guard = nat_ac.autocast_region(mode).unwrap();
+
+            let emu_inputs = BoundaryInputs {
+                half_a: &emu_a,
+                half_b: &emu_b,
+                half_c: &emu_c,
+                half_1d: &emu_1d,
+                half_scalar: &emu_scalar,
+                u32_ids: &emu_u32,
+            };
+            let nat_inputs = BoundaryInputs {
+                half_a: &nat_a,
+                half_b: &nat_b,
+                half_c: &nat_c,
+                half_1d: &nat_1d,
+                half_scalar: &nat_scalar,
+                u32_ids: &nat_u32,
+            };
+
+            let mut tested = BTreeSet::new();
+            for &op in &f32_boundary_ops {
+                let to_f32_before = nat_ac.inner.to_f32_calls.load(Ordering::Relaxed);
+                let emu_outs = invoke_f32_boundary_op(op, &emu_ac, &emu_budget, &emu_inputs)
+                    .unwrap_or_else(|e| {
+                        panic!("emulated {mode:?} failed for F32Boundary op `{op}`: {e:?}")
+                    });
+
+                let nat_outs = invoke_f32_boundary_op(op, &nat_ac, &nat_budget, &nat_inputs)
+                    .unwrap_or_else(|e| {
+                        panic!("native {mode:?} failed for F32Boundary op `{op}`: {e:?}")
+                    });
+
+                let to_f32_after = nat_ac.inner.to_f32_calls.load(Ordering::Relaxed);
+                assert!(
+                    to_f32_after > to_f32_before,
+                    "native {mode:?} op `{op}` did not widen half operand via to_f32"
+                );
+                assert_eq!(
+                    emu_ac.inner.to_f32_calls.load(Ordering::Relaxed),
+                    0,
+                    "emulated {mode:?} op `{op}` unexpectedly called to_f32"
+                );
+
+                assert_eq!(
+                    emu_outs.len(),
+                    nat_outs.len(),
+                    "{mode:?} op `{op}` output count mismatch"
+                );
+                for (idx, (e_out, n_out)) in emu_outs.iter().zip(nat_outs.iter()).enumerate() {
+                    assert_eq!(
+                        tensor_as_f32_bits(e_out),
+                        tensor_as_f32_bits(n_out),
+                        "{mode:?} op `{op}` output[{idx}] bit-for-bit parity mismatch"
+                    );
+                    if matches!(op, "rope_partial_forward" | "rope_partial_backward") {
+                        assert_eq!(
+                            n_out.compute_tag(),
+                            expected_tag,
+                            "{mode:?} op `{op}` native output[{idx}] should preserve half compute_tag"
+                        );
+                        assert_eq!(
+                            e_out.compute_tag(),
+                            COMPUTE_F32,
+                            "{mode:?} op `{op}` emulated output[{idx}] should keep F32 compute_tag"
+                        );
+                    } else {
+                        assert_eq!(
+                            e_out.compute_tag(),
+                            n_out.compute_tag(),
+                            "{mode:?} op `{op}` output[{idx}] compute_tag mismatch"
+                        );
+                    }
+                }
+                tested.insert(op);
+            }
+
+            assert_eq!(tested.len(), f32_boundary_ops.len());
+        }
+    }
+
+    #[test]
+    fn untagged_half_operands_are_not_widened_on_fixed_f32_boundary_ops() {
+        const FIXED_28: &[&str] = &[
+            "causal_conv1d_silu_packed_forward",
+            "causal_conv1d_silu_packed_backward",
+            "broadcast_sub_forward",
+            "broadcast_sub_backward",
+            "broadcast_div_forward",
+            "broadcast_div_backward",
+            "abs_forward",
+            "abs_backward",
+            "neg_forward",
+            "neg_backward",
+            "clamp_forward",
+            "clamp_backward",
+            "reduce_max",
+            "reduce_max_backward",
+            "reduce_min",
+            "reduce_min_backward",
+            "log_softmax_forward",
+            "log_softmax_backward",
+            "bce_loss_forward",
+            "bce_loss_backward",
+            "bce_with_logits_forward",
+            "bce_with_logits_backward",
+            "kl_div_forward",
+            "kl_div_backward",
+            "nll_loss_forward",
+            "nll_loss_backward",
+            "adagrad_step",
+            "paged_kv_cache_write",
+        ];
+
+        for mode in [AutocastMode::Bf16, AutocastMode::F16] {
+            let budget = Budget::new(1 << 22);
+            let rec = match mode {
+                AutocastMode::Bf16 => Rec::new(budget.clone()).with_native_bf16_compute(),
+                AutocastMode::F16 => Rec::new(budget.clone()).with_native_f16_compute(),
+                _ => unreachable!(),
+            };
+            let ac = Autocast::new(rec);
+
+            let make_untagged = |shape: &[usize]| {
+                let n: usize = shape.iter().product();
+                let f32_t = Tensor::from_f32(&vec![0.5; n], shape, &budget).unwrap();
+                let t = match mode {
+                    AutocastMode::Bf16 => ac.inner.to_bf16(&f32_t).unwrap(),
+                    AutocastMode::F16 => ac.inner.to_f16(&f32_t).unwrap(),
+                    _ => unreachable!(),
+                };
+                assert_eq!(t.compute_tag(), COMPUTE_F32);
+                t
+            };
+
+            let u_a = make_untagged(&[2, 4]);
+            let u_b = make_untagged(&[2, 4]);
+            let u_c = make_untagged(&[2, 4]);
+            let u_1d = make_untagged(&[4]);
+            let u_scalar = make_untagged(&[1]);
+            let u32_ids = Tensor::from_u32(&[0, 1], &[2], &budget).unwrap();
+
+            let inputs = BoundaryInputs {
+                half_a: &u_a,
+                half_b: &u_b,
+                half_c: &u_c,
+                half_1d: &u_1d,
+                half_scalar: &u_scalar,
+                u32_ids: &u32_ids,
+            };
+
+            let _guard = ac.autocast_region(mode).unwrap();
+            for &op in FIXED_28 {
+                let before = ac.inner.to_f32_calls.load(Ordering::Relaxed);
+                let err = invoke_f32_boundary_op(op, &ac, &budget, &inputs).unwrap_err();
+                assert!(
+                    matches!(
+                        err,
+                        OjasError::Dtype {
+                            expected: DType::F32,
+                            ..
+                        }
+                    ),
+                    "untagged {mode:?} op `{op}` should fail with Dtype(expected: F32), got {err:?}"
+                );
+                assert_eq!(
+                    ac.inner.to_f32_calls.load(Ordering::Relaxed),
+                    before,
+                    "untagged {mode:?} op `{op}` must not widen caller-owned half tensor"
+                );
+            }
         }
     }
 

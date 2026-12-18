@@ -46,6 +46,7 @@ const OUTSIDE_THE_SAM_SET: &[&str] = &[
     "bf16_operands",
     "budget",
     "cached_attention_forward",
+    "cached_attention_forward_with_bias",
     "capabilities",
     "cast_bf16",
     "cast_f16",
@@ -95,6 +96,7 @@ const OUTSIDE_THE_SAM_SET: &[&str] = &[
     "optimizer_scratch_bytes",
     "paged_attention_forward",
     "paged_kv_cache_write",
+    "paged_kv_copy_blocks",
     "per_head_sigmoid_gate_backward",
     "per_head_sigmoid_gate_backward_saved",
     "per_head_sigmoid_gate_forward",
@@ -420,8 +422,26 @@ fn arguments(op: &str) -> Vec<Tensor> {
         "bce_loss_forward" | "bce_loss_backward" => {
             vec![prob(&[3, 8], 75), prob(&[3, 8], 76)]
         }
+        "bce_loss_with_opts_forward" | "bce_loss_with_opts_backward" => {
+            vec![
+                prob(&[3, 8], 75),
+                prob(&[3, 8], 76),
+                prob(&[8], 175),
+                prob(&[3, 8], 176),
+                prob(&[3, 8], 177),
+            ]
+        }
         "bce_with_logits_forward" | "bce_with_logits_backward" => {
             vec![tensor(&[3, 8], 77, 2.0), prob(&[3, 8], 78)]
+        }
+        "bce_with_logits_with_opts_forward" | "bce_with_logits_with_opts_backward" => {
+            vec![
+                tensor(&[3, 8], 77, 2.0),
+                prob(&[3, 8], 78),
+                prob(&[8], 178),
+                prob(&[3, 8], 179),
+                prob(&[3, 8], 180),
+            ]
         }
         "kl_div_forward" | "kl_div_backward" => {
             vec![tensor(&[3, 8], 79, 2.0), prob(&[3, 8], 80)]
@@ -635,8 +655,50 @@ fn try_call<B: Backend>(op: &str, backend: &B, a: &[Tensor]) -> Result<Vec<Tenso
             .map(|(ga, gb)| vec![ga, gb]),
         "bce_loss_forward" => one(backend.bce_loss_forward(&a[0], &a[1])),
         "bce_loss_backward" => one(backend.bce_loss_backward(&a[0], &a[1])),
+        "bce_loss_with_opts_forward" => one(backend.bce_loss_with_opts_forward(
+            &a[0],
+            &a[1],
+            ojas_core::BceOpts {
+                reduction: ojas_core::LossReduction::Mean,
+                pos_weight: Some(&a[2]),
+                weight: Some(&a[3]),
+                mask: Some(&a[4]),
+            },
+        )),
+        "bce_loss_with_opts_backward" => one(backend.bce_loss_with_opts_backward(
+            &a[0],
+            &a[1],
+            None,
+            ojas_core::BceOpts {
+                reduction: ojas_core::LossReduction::Mean,
+                pos_weight: Some(&a[2]),
+                weight: Some(&a[3]),
+                mask: Some(&a[4]),
+            },
+        )),
         "bce_with_logits_forward" => one(backend.bce_with_logits_forward(&a[0], &a[1])),
         "bce_with_logits_backward" => one(backend.bce_with_logits_backward(&a[0], &a[1])),
+        "bce_with_logits_with_opts_forward" => one(backend.bce_with_logits_with_opts_forward(
+            &a[0],
+            &a[1],
+            ojas_core::BceOpts {
+                reduction: ojas_core::LossReduction::Mean,
+                pos_weight: Some(&a[2]),
+                weight: Some(&a[3]),
+                mask: Some(&a[4]),
+            },
+        )),
+        "bce_with_logits_with_opts_backward" => one(backend.bce_with_logits_with_opts_backward(
+            &a[0],
+            &a[1],
+            None,
+            ojas_core::BceOpts {
+                reduction: ojas_core::LossReduction::Mean,
+                pos_weight: Some(&a[2]),
+                weight: Some(&a[3]),
+                mask: Some(&a[4]),
+            },
+        )),
         "kl_div_forward" => one(backend.kl_div_forward(&a[0], &a[1])),
         "kl_div_backward" => one(backend.kl_div_backward(&a[0], &a[1])),
         "nll_loss_forward" => one(backend.nll_loss_forward(&a[0], &nll_targets, None)),

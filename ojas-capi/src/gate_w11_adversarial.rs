@@ -137,14 +137,22 @@ fn the_call_table_covers_every_op() {
     // refuses the whole batch); `grad_scaler_unscale_check` as
     // `check_grads_finite` is (refused before any grad is scaled). None is
     // called by `Trainer::step` (only `ojas-nn`'s optimizers call them), so
-    // none is a commit op that must run after a cancel. 194 since the six
-    // native Tape DPO ops (`log_sigmoid_forward`, `log_sigmoid_backward`,
-    // `softplus_forward`, `softplus_backward`, `sequence_log_probs_forward`,
+    // none is a commit op that must run after a cancel. 189 since
+    // `cached_attention_forward_with_bias`: a compute op named nowhere in
+    // this file, so it is polled like `cached_attention_forward` and
+    // `refused` rises by one. `paged_kv_copy_blocks` (polled, refused
+    // before any write) likewise. 194 since #287's four BCE-with-options ops
+    // (`bce_loss_with_opts_{forward,backward}`,
+    // `bce_with_logits_with_opts_{forward,backward}`): compute ops named
+    // nowhere in this file, polled like `bce_loss_forward`, so `refused`
+    // rises by four. 200 since the six native Tape DPO ops
+    // (`log_sigmoid_forward`, `log_sigmoid_backward`, `softplus_forward`,
+    // `softplus_backward`, `sequence_log_probs_forward`,
     // `sequence_log_probs_backward`): compute ops named nowhere in this file,
     // so they are polled (none joins `NEVER_POLL`) and `refused` rises by six.
     assert_eq!(
         ops.len(),
-        194,
+        200,
         "op count changed: pin the new op's admission"
     );
 }
@@ -241,12 +249,13 @@ fn a_tripped_gate_refuses_polling_ops_without_repolling_and_keeps_commit_ops_ope
         assert_eq!(was_refused, !uninterruptible, "{name}: {r}");
         refused += usize::from(was_refused);
     }
-    // 194 ops (including `execute_ir` from #230, the nine ops from #227, and
-    // the six native Tape DPO ops): outside commit phase `download` and
-    // `lend_host` poll before `adamw_step` latches commit phase, while `sync`
-    // runs after `adamw_step` so it stays uninterruptible -> 194 - 3 = 191
-    // refused in this sweep order.
-    assert_eq!(refused, 191);
+    // 200 ops (including `execute_ir` from #230, the nine ops from #227,
+    // `cached_attention_forward_with_bias`, `paged_kv_copy_blocks`, #287's
+    // four BCE-with-options ops, and the six native Tape DPO ops): outside
+    // commit phase `download` and `lend_host` poll before `adamw_step`
+    // latches commit phase, while `sync` runs after `adamw_step` so it stays
+    // uninterruptible -> 200 - 3 = 197 refused in this sweep order.
+    assert_eq!(refused, 197);
     assert_eq!(
         polls.load(Ordering::SeqCst),
         1,

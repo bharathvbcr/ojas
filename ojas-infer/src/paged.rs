@@ -48,6 +48,7 @@ impl PagedKvConfig {
 pub struct BlockTable {
     blocks: Vec<u32>,
     len: usize,
+    pending_cow: Option<(u32, u32)>,
 }
 
 impl BlockTable {
@@ -71,6 +72,12 @@ impl BlockTable {
         self.blocks.len()
     }
 
+    /// Uncommitted copy-on-write `(src_block, dst_block)` pair created by
+    /// [`PagedKvPool::reserve_slots`], if any.
+    pub fn pending_cow(&self) -> Option<(u32, u32)> {
+        self.pending_cow
+    }
+
     /// Physical slot (`block_id * block_size + offset`) for logical position `pos`,
     /// or `None` if `pos` is not covered by the allocated blocks.
     pub fn slot_for(&self, pos: usize, block_size: usize) -> Option<u32> {
@@ -90,6 +97,7 @@ pub struct PagedKvPool {
     pub(crate) keys: Vec<Tensor>,
     pub(crate) values: Vec<Tensor>,
     free_blocks: Vec<u32>,
+    ref_counts: Vec<u32>,
     block_size: usize,
     num_blocks: usize,
     n_layer: usize,
@@ -173,11 +181,13 @@ impl PagedKvPool {
 
         // Stack-ordered free list (popping gives block 0, 1, 2, ... first).
         let free_blocks: Vec<u32> = (0..config.num_blocks as u32).rev().collect();
+        let ref_counts = vec![0u32; config.num_blocks];
 
         Ok(Self {
             keys,
             values,
             free_blocks,
+            ref_counts,
             block_size: config.block_size,
             num_blocks: config.num_blocks,
             n_layer: spec.n_layer,
@@ -231,28 +241,80 @@ impl PagedKvPool {
             * self.kv_dtype.bytes_per_element()
     }
 
+    /// Current reference count of physical block `block_id`, or `0` if out of
+    /// range or unallocated.
+    pub fn ref_count(&self, block_id: u32) -> usize {
+        self.ref_counts.get(block_id as usize).copied().unwrap_or(0) as usize
+    }
+
+    /// Fork `src` into a new [`BlockTable`] sharing all physical blocks of
+    /// `src` with zero block copies, incrementing every shared block's
+    /// reference count by 1.
+    pub fn fork_sequence(&mut self, src: &BlockTable) -> BlockTable {
+        for &blk in &src.blocks {
+            if let Some(rc) = self.ref_counts.get_mut(blk as usize) {
+                *rc += 1;
+            }
+        }
+        BlockTable {
+            blocks: src.blocks.clone(),
+            len: src.len,
+            pending_cow: None,
+        }
+    }
+
+    /// Whether appending `additional_tokens` to `table` requires a
+    /// copy-on-write duplication of its partially filled shared tail block.
+    pub fn needs_cow(&self, table: &BlockTable, additional_tokens: usize) -> bool {
+        if additional_tokens == 0 || table.len.is_multiple_of(self.block_size) {
+            return false;
+        }
+        table
+            .blocks
+            .last()
+            .is_some_and(|&blk| self.ref_count(blk) > 1)
+    }
+
     /// How many additional physical blocks `table` needs to hold
-    /// `table.len() + additional_tokens` tokens.
+    /// `table.len() + additional_tokens` tokens (including a copy-on-write
+    /// block when `table` ends inside a shared partially filled tail block).
     pub fn blocks_needed_for(&self, table: &BlockTable, additional_tokens: usize) -> usize {
         let new_len = table.len.saturating_add(additional_tokens);
         let total_needed = new_len.div_ceil(self.block_size);
-        total_needed.saturating_sub(table.blocks.len())
+        let growth = total_needed.saturating_sub(table.blocks.len());
+        growth + usize::from(self.needs_cow(table, additional_tokens))
     }
 
     /// Reserve physical blocks for `additional_tokens` on `table` and return
     /// `(slot_mapping, newly_allocated_blocks)`.
     ///
+    /// If `table` ends inside a shared partially filled tail block
+    /// (`ref_count > 1`), allocates a private copy-on-write block, replaces
+    /// the tail entry in `table`, updates reference counts, and records the
+    /// `(src_block, dst_block)` copy pair in [`BlockTable::pending_cow`]. The
+    /// caller must execute [`Self::copy_cow_blocks`] on the active backend
+    /// before writing new tokens into the returned slots.
+    ///
     /// Does **not** advance `table.len` until [`Self::commit`] is called; if
     /// the subsequent forward pass fails, call [`Self::rollback`] with
-    /// `newly_allocated_blocks` to return them to the free list.
+    /// `newly_allocated_blocks` to return newly allocated blocks and restore
+    /// any copy-on-write tail swap and reference counts.
     ///
-    /// Refuses with [`OjasError::CapacityExceeded`] without mutating `table`
-    /// or the free list when fewer blocks are free than required.
+    /// Refuses with [`OjasError::CapacityExceeded`] without mutating `table`,
+    /// reference counts, or the free list when fewer blocks are free than
+    /// required.
     pub fn reserve_slots(
         &mut self,
         table: &mut BlockTable,
         additional_tokens: usize,
     ) -> Result<(Vec<u32>, usize), OjasError> {
+        if table.pending_cow.is_some() {
+            return Err(OjasError::Shape {
+                op: "PagedKvPool::reserve_slots",
+                detail: "block table already has an uncommitted copy-on-write reservation".into(),
+            });
+        }
+        let cow = self.needs_cow(table, additional_tokens);
         let need = self.blocks_needed_for(table, additional_tokens);
         if need > self.free_blocks.len() {
             let bb = self.block_bytes();
@@ -263,8 +325,22 @@ impl PagedKvPool {
                 live,
             ));
         }
-        for _ in 0..need {
+        let growth = need - usize::from(cow);
+        if cow {
+            let new_blk = self.free_blocks.pop().expect("checked free_blocks.len()");
+            let last = table
+                .blocks
+                .last_mut()
+                .expect("needs_cow implies non-empty block table");
+            let old_blk = *last;
+            *last = new_blk;
+            self.ref_counts[old_blk as usize] -= 1;
+            self.ref_counts[new_blk as usize] = 1;
+            table.pending_cow = Some((old_blk, new_blk));
+        }
+        for _ in 0..growth {
             let blk = self.free_blocks.pop().expect("checked free_blocks.len()");
+            self.ref_counts[blk as usize] = 1;
             table.blocks.push(blk);
         }
         let mut slots = Vec::with_capacity(additional_tokens);
@@ -276,25 +352,106 @@ impl PagedKvPool {
         Ok((slots, need))
     }
 
+    /// Execute copy-on-write block copies `(src_block, dst_block)` across all
+    /// layers (both K and V pools) on `backend`, charging the `block_mapping`
+    /// transfer tensor to `backend.budget()`.
+    pub fn copy_cow_blocks<B: Backend>(
+        &mut self,
+        backend: &B,
+        pairs: &[(u32, u32)],
+    ) -> Result<(), OjasError> {
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let mut flat = Vec::with_capacity(pairs.len() * 2);
+        for &(src_blk, dst_blk) in pairs {
+            flat.push(src_blk);
+            flat.push(dst_blk);
+        }
+        let mapping_host = Tensor::from_u32(&flat, &[pairs.len(), 2], backend.budget())?;
+        let mapping_dev = backend.upload(&mapping_host)?;
+        drop(mapping_host);
+        for layer_idx in 0..self.n_layer {
+            backend.paged_kv_copy_blocks(&mut self.keys[layer_idx], &mapping_dev)?;
+            backend.paged_kv_copy_blocks(&mut self.values[layer_idx], &mapping_dev)?;
+        }
+        Ok(())
+    }
+
+    /// Reserve slots on `table` and immediately execute any required
+    /// copy-on-write block duplication on `backend`, charging the copy
+    /// metadata to `backend.budget()`.
+    ///
+    /// All-or-nothing: if pool capacity, `backend.budget()`, or
+    /// `backend.paged_kv_copy_blocks` fails, `table`, reference counts, and
+    /// `free_blocks` are restored unchanged.
+    pub fn reserve_slots_with_cow<B: Backend>(
+        &mut self,
+        backend: &B,
+        table: &mut BlockTable,
+        additional_tokens: usize,
+    ) -> Result<(Vec<u32>, usize), OjasError> {
+        if self.needs_cow(table, additional_tokens) {
+            // Pre-check budget for the [1, 2] U32 mapping tensor before mutating state.
+            let mapping_bytes = (2 * std::mem::size_of::<u32>()) as u64;
+            drop(backend.budget().try_reserve(mapping_bytes)?);
+        }
+        let (slots, newly_allocated) = self.reserve_slots(table, additional_tokens)?;
+        if let Some(pair) = table.pending_cow {
+            if let Err(e) = self.copy_cow_blocks(backend, &[pair]) {
+                self.rollback(table, newly_allocated);
+                return Err(e);
+            }
+        }
+        Ok((slots, newly_allocated))
+    }
+
     /// Commit `additional_tokens` after a forward step succeeds.
     pub fn commit(&self, table: &mut BlockTable, additional_tokens: usize) {
         table.len += additional_tokens;
+        table.pending_cow = None;
     }
 
     /// Roll back `newly_allocated_blocks` popped by [`Self::reserve_slots`] when
-    /// a forward step fails before commit.
+    /// a forward step fails before commit, restoring any copy-on-write tail
+    /// block swap and decrementing reference counts (returning blocks to
+    /// `free_blocks` only when their reference count reaches zero).
     pub fn rollback(&mut self, table: &mut BlockTable, newly_allocated_blocks: usize) {
-        for _ in 0..newly_allocated_blocks {
+        let cow = table.pending_cow.take();
+        let growth = newly_allocated_blocks.saturating_sub(usize::from(cow.is_some()));
+        for _ in 0..growth {
             if let Some(blk) = table.blocks.pop() {
-                self.free_blocks.push(blk);
+                let rc = &mut self.ref_counts[blk as usize];
+                *rc = rc.saturating_sub(1);
+                if *rc == 0 {
+                    self.free_blocks.push(blk);
+                }
+            }
+        }
+        if let Some((old_blk, new_blk)) = cow {
+            if let Some(last) = table.blocks.last_mut() {
+                *last = old_blk;
+            }
+            self.ref_counts[old_blk as usize] += 1;
+            let rc = &mut self.ref_counts[new_blk as usize];
+            *rc = rc.saturating_sub(1);
+            if *rc == 0 {
+                self.free_blocks.push(new_blk);
             }
         }
     }
 
-    /// Free every physical block owned by `table` back to the pool.
+    /// Decrement reference counts for every physical block referenced by
+    /// `table` and return a block to `free_blocks` only when its count reaches
+    /// zero.
     pub fn free_sequence(&mut self, table: &mut BlockTable) {
+        table.pending_cow = None;
         while let Some(blk) = table.blocks.pop() {
-            self.free_blocks.push(blk);
+            let rc = &mut self.ref_counts[blk as usize];
+            *rc = rc.saturating_sub(1);
+            if *rc == 0 {
+                self.free_blocks.push(blk);
+            }
         }
         table.len = 0;
     }

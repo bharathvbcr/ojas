@@ -350,8 +350,8 @@ pub(crate) fn lower_to_wgsl(op: &'static str, graph: &IrGraph) -> Result<Lowered
                     DType::F16 => {
                         format!("unpack2x16float(pack2x16float(vec2<f32>({xv}, 0.0f))).x")
                     }
-                    DType::I32 => format!("f32(i32({xv}))"),
-                    DType::U32 => format!("f32(u32(max({xv}, 0.0f)))"),
+                    DType::I32 => format!("ir_cast_i32({xv})"),
+                    DType::U32 => format!("ir_cast_u32({xv})"),
                     DType::F32 => xv,
                     _ => unreachable!("validated by WGPU_IR_CAPS"),
                 };
@@ -741,6 +741,14 @@ fn ir_sign(x: f32) -> f32 {
     if (x < 0.0f) { return -1.0f; }
     return 0.0f;
 }
+fn ir_cast_i32(x: f32) -> f32 {
+    if (nonfinite(x)) { return x; }
+    return f32(i32(x));
+}
+fn ir_cast_u32(x: f32) -> f32 {
+    if (nonfinite(x)) { return x; }
+    return f32(u32(max(x, 0.0f)));
+}
 fn qnan() -> f32 { return bitcast<f32>(0x7fc00000u); }
 fn safe_div(a: f32, b: f32) -> f32 {
     if (b == 0.0f) { return qnan(); }
@@ -758,6 +766,7 @@ fn safe_exp(x: f32) -> f32 {
     return exp(x);
 }
 fn safe_pow(x: f32, e: f32) -> f32 {
+    if (nonfinite(x) || nonfinite(e)) { return qnan(); }
     if (e == 0.0f) { return 1.0f; }
     if (e == 1.0f) { return x; }
     if (e == 2.0f) { return x * x; }
@@ -781,6 +790,7 @@ fn ir_huber_elem(diff: f32, delta: f32) -> f32 {
     return delta * (a - 0.5f * delta);
 }
 fn ir_huber_grad(diff: f32, delta: f32, inv_n: f32) -> f32 {
+    if (nonfinite(diff)) { return diff; }
     let a = abs(diff);
     if (a <= delta) { return diff * inv_n; }
     return select(-delta, delta, diff > 0.0f) * inv_n;
@@ -917,6 +927,51 @@ mod tests {
         assert!(
             main_src.contains("report(res.o1);\n    out_1[flat] = u32(max(res.o1, 0.0f));"),
             "missing report before U32 store:\n{main_src}"
+        );
+    }
+
+    #[test]
+    fn lowered_wgsl_guards_pow_huber_grad_and_integer_casts() {
+        let budget = Budget::new(1 << 20);
+        let a = Tensor::from_f32(&[1.0, 2.0], &[2], &budget).unwrap();
+
+        let mut bld = IrBuilder::from_tensors("wgsl_nf_guards", &[&a]).unwrap();
+        let x = bld.input(0);
+        let p = bld.unary(IrUnaryOp::PowConst(0.0), x);
+        let hg = bld.push(IrNode::HuberGrad {
+            diff: p,
+            delta: 1.0,
+            inv_n: 0.5,
+        });
+        let ci = bld.cast(hg, DType::I32);
+        let cu = bld.cast(ci, DType::U32);
+        bld.output_elementwise(cu, DType::F32);
+        let graph = bld.build("wgsl_nf_guards").unwrap();
+
+        let lowered = lower_to_wgsl("wgsl_nf_guards", &graph).unwrap();
+        let dag_start = lowered.wgsl.find("fn eval_dag(").unwrap();
+        let dag_end = lowered.wgsl[dag_start..].find("}\n\n").unwrap() + dag_start;
+        let eval_dag_src = &lowered.wgsl[dag_start..dag_end];
+
+        assert!(
+            eval_dag_src.contains("ir_cast_i32("),
+            "missing ir_cast_i32 in eval_dag:\n{eval_dag_src}"
+        );
+        assert!(
+            eval_dag_src.contains("ir_cast_u32("),
+            "missing ir_cast_u32 in eval_dag:\n{eval_dag_src}"
+        );
+        assert!(
+            lowered
+                .wgsl
+                .contains("fn safe_pow(x: f32, e: f32) -> f32 {\n    if (nonfinite(x) || nonfinite(e)) { return qnan(); }"),
+            "missing nonfinite guard in safe_pow"
+        );
+        assert!(
+            lowered
+                .wgsl
+                .contains("fn ir_huber_grad(diff: f32, delta: f32, inv_n: f32) -> f32 {\n    if (nonfinite(diff)) { return diff; }"),
+            "missing nonfinite guard in ir_huber_grad"
         );
     }
 }
