@@ -55,8 +55,8 @@ fn over_ceiling(request: usize, added: usize) -> bool {
     if ceiling == NO_HEAP_CEILING {
         return false;
     }
-    // Atomic loads only: this allocates nothing.
-    let live = gusset::get_alloc_stats().live_bytes as u64;
+    // Atomic load only: this allocates nothing and never calls external hooks.
+    let live = gusset::host_live_bytes() as u64;
     live.saturating_add(added as u64) > ceiling
 }
 
@@ -195,6 +195,15 @@ pub unsafe extern "C" fn ojas_set_model_root(ptr: *const u8, len: usize) -> i32 
     }
 }
 
+fn external_memory_stats() -> gusset::ExternalMemoryStats {
+    let stats = ojas_capi::device_memory_stats();
+    gusset::ExternalMemoryStats {
+        device_live_bytes: usize::try_from(stats.device_live_bytes).unwrap_or(usize::MAX),
+        unified_device_bytes: usize::try_from(stats.unified_device_bytes).unwrap_or(usize::MAX),
+        parked_drops: stats.parked_drops,
+    }
+}
+
 /// Registers ojas's opcode handlers on the first successful call.
 ///
 /// Registers only ojas's opcodes via `gusset::register_engine`, leaving
@@ -208,6 +217,7 @@ pub extern "C" fn ojas_engine_init() -> i32 {
         ojas_capi::register_plugin_loader(Arc::new(plugin_dl::DlPluginLoader));
         match ojas_capi::install_engine() {
             Ok(()) => {
+                gusset::set_external_memory_hook(Some(external_memory_stats));
                 ojas_capi::clear_last_error();
                 0
             }
@@ -711,6 +721,27 @@ int32_t ojas_plugin_dispatch(uint64_t h, uint32_t op, const uint8_t* rq, size_t 
         ojas_clear_cuda_plugin();
         assert!(ojas_capi::active_cuda_plugin_info().is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_memory_hook_surfaces_device_stats_without_affecting_heap_ceiling() {
+        let _serial = serial();
+        assert_eq!(ojas_engine_init(), 0);
+        // `get_alloc_stats()` invokes the registered external memory hook
+        // cleanly without panicking or recursing into the allocator.
+        let stats = gusset::get_alloc_stats();
+        let dev = ojas_capi::device_memory_stats();
+        assert_eq!(
+            stats.device_live_bytes,
+            usize::try_from(dev.device_live_bytes).unwrap_or(usize::MAX)
+        );
+        assert_eq!(
+            stats.unified_device_bytes,
+            usize::try_from(dev.unified_device_bytes).unwrap_or(usize::MAX)
+        );
+        assert_eq!(stats.parked_drops, dev.parked_drops);
+        // `host_live_bytes()` reads only the host heap atomic counter.
+        assert!(gusset::host_live_bytes() <= stats.peak_bytes);
     }
 
     #[test]

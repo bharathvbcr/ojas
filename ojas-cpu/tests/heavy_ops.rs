@@ -14,7 +14,7 @@ mod common;
 
 use common::{bits, SplitMix64};
 use ojas_core::{
-    exp_exact, AdamWConfig, BackendFloat, BackendModule, Budget, MuonNs5Config, Numerics,
+    exp_exact, AdamWConfig, BackendModule, BackendOptim, Budget, MuonNs5Config, Numerics,
     OjasError, Tensor,
 };
 use ojas_cpu::CpuBackend;
@@ -452,7 +452,7 @@ fn clip_charges_nothing() {
         let mut ts = tensors(&grads);
         let norm = be.clip_grad_norm(&mut ts, 1.0).unwrap();
         assert_eq!(be.budget().live_bytes().unwrap(), 0);
-        let scale = ojas_core::clip_scale(1.0, norm).unwrap();
+        let scale = ojas_core::backend_contract::clip_scale(1.0, norm).unwrap();
         assert!(scale < 1.0);
         for (t, g) in ts.iter().zip(&grads) {
             let want: Vec<f32> = g.iter().map(|&x| x * scale).collect();
@@ -492,8 +492,8 @@ fn adam_reference(
     c: AdamWConfig,
 ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
     let step = step_before + 1;
-    let bc1 = 1.0 - ojas_core::pow_u64(c.beta1, step);
-    let bc2 = 1.0 - ojas_core::pow_u64(c.beta2, step);
+    let bc1 = 1.0 - ojas_core::backend_contract::pow_u64(c.beta1, step);
+    let bc2 = 1.0 - ojas_core::backend_contract::pow_u64(c.beta2, step);
     let (mut ps, mut ms, mut vs) = (Vec::new(), Vec::new(), Vec::new());
     for i in 0..p.len() {
         let gi = f64::from(g[i]);
@@ -536,8 +536,8 @@ fn adam_reference_fast(
     c: AdamWConfig,
 ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
     let step = step_before + 1;
-    let bc1 = 1.0 - ojas_core::pow_u64(c.beta1, step);
-    let bc2 = 1.0 - ojas_core::pow_u64(c.beta2, step);
+    let bc1 = 1.0 - ojas_core::backend_contract::pow_u64(c.beta1, step);
+    let bc2 = 1.0 - ojas_core::backend_contract::pow_u64(c.beta2, step);
     let beta2 = c.beta2 as f32;
     let one_minus_b1 = (1.0 - c.beta1) as f32;
     // ft-9c13f472 D5: torch's f32 `1 - weight`, with the branch on the f32

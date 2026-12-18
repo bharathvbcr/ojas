@@ -257,11 +257,11 @@ impl PagedKvPool {
         if need > self.free_blocks.len() {
             let bb = self.block_bytes();
             let live = (self.used_blocks() as u64).saturating_mul(bb);
-            return Err(OjasError::CapacityExceeded {
-                requested: live.saturating_add((need as u64).saturating_mul(bb)),
-                cap: (self.num_blocks as u64).saturating_mul(bb),
+            return Err(OjasError::capacity_exceeded(
+                live.saturating_add((need as u64).saturating_mul(bb)),
+                (self.num_blocks as u64).saturating_mul(bb),
                 live,
-            });
+            ));
         }
         for _ in 0..need {
             let blk = self.free_blocks.pop().expect("checked free_blocks.len()");

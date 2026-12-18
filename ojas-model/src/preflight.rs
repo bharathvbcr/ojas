@@ -518,6 +518,7 @@ where
             requested,
             cap,
             live,
+            ..
         }) => Err(PreflightError::Refused(PreflightRefusal {
             tokens,
             bucket: tokens,

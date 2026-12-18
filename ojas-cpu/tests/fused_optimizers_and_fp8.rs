@@ -3,9 +3,9 @@
 
 use ojas_core::{
     AdagradBatchEntry, AdagradConfig, AdamBatchEntry, AdamConfig, AffineSpec, AttentionOpts,
-    Autocast, AutocastMode, BackendCore, BackendFloat, BackendModule, Budget, CeChunk, CeGrads,
-    Conv2dParams, ConvTranspose2dParams, DType, Fp8DelayedScalingConfig, Numerics, OjasError,
-    RMSpropBatchEntry, RMSpropConfig, Tensor,
+    Autocast, AutocastMode, BackendCore, BackendFloat, BackendModule, BackendOptim, Budget,
+    CeChunk, CeGrads, Conv2dParams, ConvTranspose2dParams, DType, Fp8DelayedScalingConfig,
+    Numerics, OjasError, RMSpropBatchEntry, RMSpropConfig, Tensor,
 };
 use ojas_cpu::CpuBackend;
 

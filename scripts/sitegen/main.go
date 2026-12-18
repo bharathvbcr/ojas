@@ -1784,9 +1784,6 @@ func parseCapabilities(b []byte, name string) (*capabilitiesData, error) {
 	if c.Attention.MetalCausalMaxHeadDim <= 0 || c.Attention.MetalGeneralMaxHeadDim <= 0 || c.Attention.WgpuMaxHeadDim <= 0 {
 		return nil, fmt.Errorf("%s: attention max head dims must be positive", name)
 	}
-	if len(c.Siblings) == 0 {
-		return nil, fmt.Errorf("%s: siblings must list required workspace path dependencies", name)
-	}
 	for _, s := range c.Siblings {
 		if s.Name == "" || s.CheckoutPath == "" || s.Repo == "" {
 			return nil, fmt.Errorf("%s: sibling entry has empty name, checkout_path, or repo", name)
@@ -2025,8 +2022,10 @@ func containsString(items []string, target string) bool {
 // test harnesses and are not required to carry a public README or root catalog
 // row.
 var internalWorkspaceCrates = map[string]bool{
-	"ojas-test-support": true,
-	"xtask":             true,
+	"ojas-test-support":                true,
+	"xtask":                            true,
+	"extensions/tessl/numcheck":        true,
+	"ffi/gusset/crates/gusset-example": true,
 }
 
 // checkCrateDocs verifies that every non-internal workspace member in
