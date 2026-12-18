@@ -137,6 +137,24 @@ fn unknown_keys_are_refused_by_name() {
 }
 
 #[test]
+fn sparse_moe_keys_are_refused_fail_closed() {
+    for (key, value) in [
+        ("num_experts", "128"),
+        ("moe_intermediate_size", "1408"),
+        ("decoder_sparse_step", "1"),
+        ("unknown_future_knob", "true"),
+    ] {
+        refused(
+            &mutate(
+                "\"head_dim\": 256,",
+                &format!("\"head_dim\": 256, \"{key}\": {value},"),
+            ),
+            &format!("text_config.{key}"),
+        );
+    }
+}
+
+#[test]
 fn shapes_the_training_kernels_do_not_run_are_refused() {
     refused(
         &mutate("\"head_dim\": 256", "\"head_dim\": 128"),

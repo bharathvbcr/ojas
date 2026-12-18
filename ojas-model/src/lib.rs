@@ -59,6 +59,7 @@ mod load;
 pub mod lora;
 mod names;
 pub mod preflight;
+pub mod qwen3;
 pub mod qwen35;
 mod spec;
 mod trainer;

@@ -5,14 +5,94 @@
 //! `ojas-qwen35`'s `tape_spec` builds the same spec on macOS; this reader exists so hosts where
 //! that crate does not build read the same fields the same way.
 
-use ojas_io::{parse_json, IoError};
+use ojas_io::{parse_json, IoError, JsonValue};
 
 use super::spec::{Qwen35Mixer, Qwen35Spec};
 use crate::preflight::{Calibration, Point, PreflightError};
 use crate::ActivationCheckpoint;
 
+/// Root keys accepted in a Qwen3.5 conditional-generation `config.json`
+/// (matching `ojas-qwen35/src/config.rs`'s `ROOT_READ` + `ROOT_INERT`).
+const ROOT_ALLOWED: &[&str] = &[
+    "architectures",
+    "dtype",
+    "image_token_id",
+    "model_type",
+    "text_config",
+    "tie_word_embeddings",
+    "torch_dtype",
+    "transformers_version",
+    "video_token_id",
+    "vision_config",
+    "vision_end_token_id",
+    "vision_start_token_id",
+];
+
+/// `text_config` keys accepted in a Qwen3.5 `config.json`
+/// (matching `ojas-qwen35/src/config.rs`'s `TEXT_READ` + `TEXT_INERT`).
+const TEXT_ALLOWED: &[&str] = &[
+    "architectures",
+    "attention_bias",
+    "attention_dropout",
+    "attn_output_gate",
+    "bos_token_id",
+    "dtype",
+    "eos_token_id",
+    "full_attention_interval",
+    "head_dim",
+    "hidden_act",
+    "hidden_size",
+    "initializer_range",
+    "intermediate_size",
+    "layer_types",
+    "linear_conv_kernel_dim",
+    "linear_key_head_dim",
+    "linear_num_key_heads",
+    "linear_num_value_heads",
+    "linear_value_head_dim",
+    "mamba_ssm_dtype",
+    "max_position_embeddings",
+    "mlp_only_layers",
+    "model_type",
+    "mtp_num_hidden_layers",
+    "mtp_use_dedicated_embeddings",
+    "num_attention_heads",
+    "num_hidden_layers",
+    "num_key_value_heads",
+    "pad_token_id",
+    "partial_rotary_factor",
+    "rms_norm_eps",
+    "rope_parameters",
+    "rope_scaling",
+    "rope_theta",
+    "rope_type",
+    "tie_word_embeddings",
+    "torch_dtype",
+    "transformers_version",
+    "use_cache",
+    "vocab_size",
+];
+
+/// `rope_parameters` keys accepted in a Qwen3.5 `config.json`.
+const ROPE_ALLOWED: &[&str] = &[
+    "mrope_interleaved",
+    "mrope_section",
+    "partial_rotary_factor",
+    "rope_theta",
+    "rope_type",
+];
+
 fn e(what: &'static str) -> impl FnOnce(IoError) -> String {
     move |err| format!("{what}: {err:?}")
+}
+
+/// Fail-closed key allowlist check matching `ojas-qwen35/src/config.rs::refuse_unknown_keys`.
+fn refuse_unknown_keys(obj: &JsonValue, allowed: &[&str], where_: &str) -> Result<(), String> {
+    if obj.as_object().is_err() {
+        return Err(format!("{where_} is not an object"));
+    }
+    obj.deny_unknown_keys_at(where_, allowed)
+        .map_err(|err| format!("{}; refusing rather than ignoring it", err.detail()))
 }
 
 /// config.json of Qwen/Qwen3.5-2B-Base at revision b1485b2f..., as a spec.
@@ -51,7 +131,9 @@ pub fn qwen3_5_2b_spec() -> Qwen35Spec {
 /// refused.
 pub fn spec_from_hf_config(text: &str) -> Result<Qwen35Spec, String> {
     let root = parse_json(text).map_err(e("config.json"))?;
+    refuse_unknown_keys(&root, ROOT_ALLOWED, "config")?;
     let tc = root.field("text_config").map_err(e("text_config"))?;
+    refuse_unknown_keys(tc, TEXT_ALLOWED, "text_config")?;
     let u = |k: &str| -> Result<usize, String> {
         let v = tc.get_u64(k).map_err(e("text_config field"))?;
         usize::try_from(v).map_err(|_| format!("{k} = {v} exceeds usize"))
@@ -67,6 +149,7 @@ pub fn spec_from_hf_config(text: &str) -> Result<Qwen35Spec, String> {
         })
         .collect::<Result<Vec<_>, String>>()?;
     let rope = tc.field("rope_parameters").map_err(e("rope_parameters"))?;
+    refuse_unknown_keys(rope, ROPE_ALLOWED, "text_config.rope_parameters")?;
     let head_dim = u("head_dim")?;
     let factor = rope
         .get_f64("partial_rotary_factor")
@@ -256,5 +339,37 @@ mod tests {
     fn off_keeps_more_per_token_than_blocks() {
         assert!(step_line(ActivationCheckpoint::Off).1 > step_line(ActivationCheckpoint::Blocks).1);
         assert!(step_calibration(1, ActivationCheckpoint::Off, 0).is_ok());
+    }
+
+    #[test]
+    fn moe_and_unknown_keys_are_refused_fail_closed() {
+        let base = config(&layer_types(), "0.25");
+        for (key, value) in [
+            ("num_experts", "128"),
+            ("moe_intermediate_size", "1408"),
+            ("decoder_sparse_step", "1"),
+            ("unknown_future_knob", "true"),
+        ] {
+            // Injected at top level
+            let top = base.replacen('{', &format!(r#"{{"{key}":{value},"#), 1);
+            let err = spec_from_hf_config(&top).expect_err(&format!("top-level {key} must fail"));
+            assert!(
+                err.contains(key),
+                "top-level refusal should name {key}, got: {err}"
+            );
+
+            // Injected inside text_config
+            let nested = base.replacen(
+                r#""text_config":{"#,
+                &format!(r#""text_config":{{"{key}":{value},"#),
+                1,
+            );
+            let err =
+                spec_from_hf_config(&nested).expect_err(&format!("text_config.{key} must fail"));
+            assert!(
+                err.contains(key),
+                "text_config refusal should name {key}, got: {err}"
+            );
+        }
     }
 }
