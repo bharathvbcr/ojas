@@ -19,6 +19,9 @@ pub const MAX_FIELDS: u32 = 64;
 /// Longest string field, the same cap as an inline load path.
 pub const MAX_STR: usize = crate::load::INLINE_PATH_MAX;
 
+/// Longest JSON string field (e.g. serialized isotonic calibrator knots).
+pub const MAX_LONG_STR: usize = 1 << 20;
+
 pub struct Reader<'a> {
     rest: &'a [u8],
 }
@@ -99,10 +102,14 @@ pub enum Kind {
     F64,
     /// UTF-8 without NUL, at most [`MAX_STR`] bytes.
     Str,
+    /// UTF-8 without NUL, at most [`MAX_LONG_STR`] bytes (e.g. calibrator JSON).
+    LongStr,
     /// Exactly 32 raw bytes.
     Bytes32,
     /// A whole number of little-endian `u32`s.
     U32s,
+    /// A whole number of little-endian `f32`s.
+    F32s,
 }
 
 /// A parsed option record: each accepted tag at most once.
@@ -133,10 +140,18 @@ impl<'a> Fields<'a> {
                 Kind::U32 | Kind::F32 => len == 4,
                 Kind::U64 | Kind::F64 => len == 8,
                 Kind::Bytes32 => len == 32,
-                Kind::U32s => len.is_multiple_of(4),
+                Kind::U32s | Kind::F32s => len.is_multiple_of(4),
                 Kind::Str => {
                     if len > MAX_STR {
                         return Err(format!("shape: {name} exceeds {MAX_STR} bytes"));
+                    }
+                    let text = std::str::from_utf8(value)
+                        .map_err(|_| format!("shape: {name} is not utf-8"))?;
+                    !text.contains('\0')
+                }
+                Kind::LongStr => {
+                    if len > MAX_LONG_STR {
+                        return Err(format!("shape: {name} exceeds {MAX_LONG_STR} bytes"));
                     }
                     let text = std::str::from_utf8(value)
                         .map_err(|_| format!("shape: {name} is not utf-8"))?;
@@ -191,6 +206,7 @@ impl<'a> Fields<'a> {
     pub fn str(&self, tag: u32) -> Option<&'a str> {
         // Validated as UTF-8 by `read`.
         self.raw(tag, Kind::Str)
+            .or_else(|| self.raw(tag, Kind::LongStr))
             .and_then(|(_, b)| std::str::from_utf8(b).ok())
     }
 
@@ -201,6 +217,17 @@ impl<'a> Fields<'a> {
                 .iter()
                 .copied()
                 .map(u32::from_le_bytes)
+                .collect()
+        })
+    }
+
+    pub fn f32s(&self, tag: u32) -> Option<Vec<f32>> {
+        self.raw(tag, Kind::F32s).map(|(_, b)| {
+            b.as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(f32::from_le_bytes)
                 .collect()
         })
     }
@@ -263,6 +290,52 @@ pub mod tag {
     pub const STOP: u32 = 54;
     pub const PROMPT: u32 = 55;
     pub const CAPACITY: u32 = 56;
+
+    // ABI v2: binary decision model and BCE training (60..=69).
+    pub const IN_FEATURES: u32 = 60;
+    pub const USE_BIAS: u32 = 61;
+    pub const DROPOUT_P: u32 = 62;
+    pub const WEIGHT_DECAY: u32 = 63;
+    pub const FEATURES: u32 = 64;
+    pub const LABELS_F32: u32 = 65;
+    pub const SAMPLE_WEIGHTS: u32 = 66;
+    pub const POS_WEIGHT: u32 = 67;
+    pub const LR: u32 = 68;
+
+    // ABI v2: post-hoc calibration and dual-threshold policies (70..=91).
+    pub const CALIBRATOR_KIND: u32 = 70;
+    pub const CALIBRATOR_JSON: u32 = 71;
+    pub const LOGITS: u32 = 72;
+    pub const PROBS: u32 = 73;
+    pub const LABELS_U32: u32 = 74;
+    pub const MAX_ITERS: u32 = 75;
+    pub const TOL: u32 = 76;
+    pub const MIN_TEMP: u32 = 77;
+    pub const MAX_TEMP: u32 = 78;
+    pub const DAMPING: u32 = 79;
+    pub const L2_REG: u32 = 80;
+    pub const TARGET_SMOOTHING: u32 = 81;
+    pub const NUM_BINS: u32 = 82;
+    pub const BINNING: u32 = 83;
+    pub const T_LOW: u32 = 84;
+    pub const T_HIGH: u32 = 85;
+    pub const MAX_SELECTIVE_RISK: u32 = 86;
+    pub const MIN_COVERAGE: u32 = 87;
+    pub const FP_COST: u32 = 88;
+    pub const FN_COST: u32 = 89;
+    pub const ABSTAIN_COST: u32 = 90;
+    pub const MAX_CANDIDATES: u32 = 91;
+
+    // ABI v2: LoRA-toggled DPO alignment (92..=100).
+    pub const LORA_ENABLED: u32 = 92;
+    pub const LORA_RANK: u32 = 93;
+    pub const LORA_ALPHA: u32 = 94;
+    pub const LORA_DROPOUT: u32 = 95;
+    pub const LORA_TARGETS: u32 = 96;
+    pub const DPO_BETA: u32 = 97;
+    pub const CHOSEN: u32 = 98;
+    pub const REJECTED: u32 = 99;
+    pub const PROMPT_LEN: u32 = 100;
 }
 
 const TAG_NAMES: &[(u32, &str)] = &[
@@ -308,6 +381,46 @@ const TAG_NAMES: &[(u32, &str)] = &[
     (tag::STOP, "stop"),
     (tag::PROMPT, "prompt"),
     (tag::CAPACITY, "capacity"),
+    (tag::IN_FEATURES, "in_features"),
+    (tag::USE_BIAS, "use_bias"),
+    (tag::DROPOUT_P, "dropout_p"),
+    (tag::WEIGHT_DECAY, "weight_decay"),
+    (tag::FEATURES, "features"),
+    (tag::LABELS_F32, "labels_f32"),
+    (tag::SAMPLE_WEIGHTS, "sample_weights"),
+    (tag::POS_WEIGHT, "pos_weight"),
+    (tag::LR, "lr"),
+    (tag::CALIBRATOR_KIND, "calibrator_kind"),
+    (tag::CALIBRATOR_JSON, "calibrator_json"),
+    (tag::LOGITS, "logits"),
+    (tag::PROBS, "probs"),
+    (tag::LABELS_U32, "labels_u32"),
+    (tag::MAX_ITERS, "max_iters"),
+    (tag::TOL, "tol"),
+    (tag::MIN_TEMP, "min_temp"),
+    (tag::MAX_TEMP, "max_temp"),
+    (tag::DAMPING, "damping"),
+    (tag::L2_REG, "l2_reg"),
+    (tag::TARGET_SMOOTHING, "target_smoothing"),
+    (tag::NUM_BINS, "num_bins"),
+    (tag::BINNING, "binning"),
+    (tag::T_LOW, "t_low"),
+    (tag::T_HIGH, "t_high"),
+    (tag::MAX_SELECTIVE_RISK, "max_selective_risk"),
+    (tag::MIN_COVERAGE, "min_coverage"),
+    (tag::FP_COST, "fp_cost"),
+    (tag::FN_COST, "fn_cost"),
+    (tag::ABSTAIN_COST, "abstain_cost"),
+    (tag::MAX_CANDIDATES, "max_candidates"),
+    (tag::LORA_ENABLED, "lora_enabled"),
+    (tag::LORA_RANK, "lora_rank"),
+    (tag::LORA_ALPHA, "lora_alpha"),
+    (tag::LORA_DROPOUT, "lora_dropout"),
+    (tag::LORA_TARGETS, "lora_targets"),
+    (tag::DPO_BETA, "dpo_beta"),
+    (tag::CHOSEN, "chosen"),
+    (tag::REJECTED, "rejected"),
+    (tag::PROMPT_LEN, "prompt_len"),
 ];
 
 /// The `(tag, name, kind)` of `tag`, for an opcode's allow-list.
@@ -360,6 +473,11 @@ impl Writer {
     }
 
     pub fn u32s(self, tag: u32, v: &[u32]) -> Self {
+        let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+        self.raw(tag, &bytes)
+    }
+
+    pub fn f32s(self, tag: u32, v: &[f32]) -> Self {
         let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
         self.raw(tag, &bytes)
     }

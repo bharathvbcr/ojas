@@ -13,6 +13,10 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod calibrate;
+mod control;
+mod decision;
+mod dpo;
 pub mod engine;
 mod external;
 mod gate;
@@ -32,10 +36,12 @@ mod train;
 mod wire;
 
 pub use engine::{
-    dispatch, install_engine, OP_DECODER_CLOSE, OP_DECODER_LEN, OP_DECODER_OPEN, OP_DECODER_RESET,
-    OP_DECODER_STEP, OP_DECODER_TRUNCATE, OP_FREE, OP_GENERATE, OP_INSPECT, OP_LOAD, OP_NEW,
-    OP_RESUME, OP_SAMPLE, OP_SAVE, OP_SET_MEMORY_CEILING, OP_STEP_RETIRED, OP_SYSTEM_PROFILE,
-    OP_TOKENIZE, OP_TOKENIZER, OP_TRAIN_OPEN, OP_TRAIN_STEP,
+    dispatch, install_engine, OP_CALIBRATE_APPLY, OP_CALIBRATE_FIT, OP_CALIBRATE_REPORT,
+    OP_CONTROL, OP_DECISION_BCE_STEP, OP_DECISION_NEW, OP_DECISION_SCORE, OP_DECODER_CLOSE,
+    OP_DECODER_LEN, OP_DECODER_OPEN, OP_DECODER_RESET, OP_DECODER_STEP, OP_DECODER_TRUNCATE,
+    OP_DPO_OPEN, OP_DPO_STEP, OP_FREE, OP_GENERATE, OP_INSPECT, OP_LOAD, OP_NEW, OP_RESUME,
+    OP_SAMPLE, OP_SAVE, OP_SET_MEMORY_CEILING, OP_STEP_RETIRED, OP_SYSTEM_PROFILE,
+    OP_THRESHOLD_EVAL, OP_THRESHOLD_SOLVE, OP_TOKENIZE, OP_TOKENIZER, OP_TRAIN_OPEN, OP_TRAIN_STEP,
 };
 pub use external::{
     register_external_device_provider, unregister_external_device_provider, ExternalDeviceProvider,
@@ -80,7 +86,14 @@ pub use session::{
 /// Version history:
 /// - `1`: Initial versioned C-ABI baseline (opcodes 1, 3..=16; opcode 2
 ///   retired as [`OP_STEP_RETIRED`]; `PROFILE_VERSION = 1`).
-pub const OJAS_ABI_VERSION: u32 = 1;
+/// - `2`: Added pooled control-plane execution (`OP_CONTROL`), binary decision
+///   scoring & BCE training (`OP_DECISION_NEW`, `OP_DECISION_SCORE`,
+///   `OP_DECISION_BCE_STEP`), post-hoc calibration & dual-threshold policies
+///   (`OP_CALIBRATE_FIT`, `OP_CALIBRATE_APPLY`, `OP_CALIBRATE_REPORT`,
+///   `OP_THRESHOLD_SOLVE`, `OP_THRESHOLD_EVAL`), LoRA-toggled DPO alignment
+///   (`OP_DPO_OPEN`, `OP_DPO_STEP`), `FLAG_DEVICE_CUDA` in `OP_SYSTEM_PROFILE`,
+///   and CUDA plugin VRAM aggregation in `device_memory_stats`.
+pub const OJAS_ABI_VERSION: u32 = 2;
 
 /// The in-band kinds the Go side maps to sentinel errors (`go/ffi.go`).
 ///
@@ -466,6 +479,7 @@ pub struct DeviceMemoryStats {
 /// double-counting host staging or overlapping Metal allocations.
 pub fn device_memory_stats() -> DeviceMemoryStats {
     let wgpu = ojas_wgpu::process_memory_stats();
+    let (cuda_live, cuda_unified) = plugin::cuda_plugin_memory_stats();
     #[cfg(target_os = "macos")]
     {
         let metal = ojas_metal::process_memory_stats();
@@ -474,19 +488,21 @@ pub fn device_memory_stats() -> DeviceMemoryStats {
         // Metal's process-wide reading when active to avoid double-counting.
         if metal.device_live_bytes > 0 {
             return DeviceMemoryStats {
-                device_live_bytes: metal.device_live_bytes,
-                unified_device_bytes: metal.unified_device_bytes,
+                device_live_bytes: metal.device_live_bytes.saturating_add(cuda_live),
+                unified_device_bytes: metal.unified_device_bytes.saturating_add(cuda_unified),
                 parked_drops: wgpu.parked_drops,
             };
         }
     }
     DeviceMemoryStats {
-        device_live_bytes: wgpu.device_live_bytes,
-        unified_device_bytes: wgpu.unified_device_bytes,
+        device_live_bytes: wgpu.device_live_bytes.saturating_add(cuda_live),
+        unified_device_bytes: wgpu.unified_device_bytes.saturating_add(cuda_unified),
         parked_drops: wgpu.parked_drops,
     }
 }
 
+#[cfg(test)]
+mod abi_v2_tests;
 #[cfg(test)]
 mod adversarial_tests;
 #[cfg(test)]

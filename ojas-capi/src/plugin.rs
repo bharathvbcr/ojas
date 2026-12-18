@@ -1051,6 +1051,66 @@ pub(crate) fn rebudget_cuda_plugin(backend: &PluginBackend, budget: Budget) -> P
     }
 }
 
+/// Live CUDA plugin backend handles tracked via weak references for non-blocking
+/// external memory telemetry (`crate::device_memory_stats`).
+static LIVE_PLUGIN_HANDLES: LazyLock<Mutex<Vec<std::sync::Weak<PluginBackendInner>>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Non-blocking CUDA plugin VRAM telemetry `(live_bytes, unified_bytes)` for
+/// [`crate::device_memory_stats`].
+///
+/// Prefers any live opened plugin backend handle (using `try_lock` so it never
+/// blocks an active call) and falls back to probing the active plugin with
+/// handle `0` if no session handle is open.
+pub(crate) fn cuda_plugin_memory_stats() -> (u64, u64) {
+    let extract = |mem: PluginMemory| -> Option<(u64, u64)> {
+        let ext = mem.to_external_memory().ok()?;
+        let live = match ext.resident_bytes {
+            MemoryReport::Known(b) => b,
+            MemoryReport::Unknown => 0,
+        };
+        let unified = if ext.architecture == MemoryArchitecture::Unified {
+            live
+        } else {
+            0
+        };
+        Some((live, unified))
+    };
+
+    if let Ok(mut list) = LIVE_PLUGIN_HANDLES.try_lock() {
+        list.retain(|w| w.strong_count() > 0);
+        for weak in list.iter() {
+            if let Some(inner) = weak.upgrade() {
+                if let Ok(handle_guard) = inner.handle.try_lock() {
+                    let h = *handle_guard;
+                    drop(handle_guard);
+                    if h != 0 {
+                        if let Ok(mem) = inner.lib.memory_probe(h) {
+                            if let Some(stats) = extract(mem) {
+                                return stats;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(reg) = REGISTRY.try_read() {
+        if let Some(ref loaded) = reg.active_cuda {
+            let lib = Arc::clone(&loaded.lib);
+            drop(reg);
+            if let Ok(mem) = lib.memory_probe(0) {
+                if let Some(stats) = extract(mem) {
+                    return stats;
+                }
+            }
+        }
+    }
+
+    (0, 0)
+}
+
 /// Open a [`PluginBackend`] directly from the active CUDA plugin.
 pub(crate) fn open_cuda_plugin_backend(budget: Budget) -> Result<PluginBackend, DeviceError> {
     let loaded = {
@@ -1062,14 +1122,16 @@ pub(crate) fn open_cuda_plugin_backend(budget: Budget) -> Result<PluginBackend, 
         .lib
         .open(budget.cap_bytes())
         .map_err(PluginCallError::into_device_error)?;
-    Ok(PluginBackend {
-        inner: Arc::new(PluginBackendInner {
-            lib: Arc::clone(&loaded.lib),
-            info: loaded.info.clone(),
-            handle: Mutex::new(handle),
-        }),
-        budget,
-    })
+    let inner = Arc::new(PluginBackendInner {
+        lib: Arc::clone(&loaded.lib),
+        info: loaded.info.clone(),
+        handle: Mutex::new(handle),
+    });
+    if let Ok(mut list) = LIVE_PLUGIN_HANDLES.lock() {
+        list.retain(|w| w.strong_count() > 0);
+        list.push(Arc::downgrade(&inner));
+    }
+    Ok(PluginBackend { inner, budget })
 }
 
 struct PluginBackendInner {

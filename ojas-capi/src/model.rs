@@ -223,6 +223,10 @@ pub struct ModelState {
     /// Set when a training step invalidates an open decoder so subsequent
     /// decoder operations report the cause clearly.
     pub decoder_invalidated: bool,
+    /// Persistent DPO trainer state, declared before `lease` so its device
+    /// buffers and LoRA adapters are released back to the session budget before
+    /// the lease drops.
+    pub dpo: Option<crate::dpo::DpoSessionState>,
     pub tokenizer: Option<Bpe>,
     pub slot: Arc<CancelSlot>,
     /// Declared last so it drops after the engine has released its charge:
@@ -527,6 +531,7 @@ pub fn state_on(
         engine,
         decoder: None,
         decoder_invalidated: false,
+        dpo: None,
         tokenizer: None,
         slot,
         lease,
