@@ -40,6 +40,7 @@ fn gpt_spec(tie_embeddings: bool) -> ModelSpec {
         rms_eps: 1e-5,
         window: None,
         tie_embeddings,
+        ..ModelSpec::tiny()
     }
 }
 

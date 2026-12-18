@@ -17,12 +17,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
-use ojas_core::{DType, Tensor};
+use ojas_core::Tensor;
 use ojas_cpu::CpuBackend;
 use ojas_io::sha256::open_sha256_hex;
 use ojas_model::qwen35::adapters::BaseIdentity;
 use ojas_model::qwen35::{DeviceHooks, LoraInit, OpenConfig, TapeStepProvider};
-use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
 use ojas_train::step::{
     AdamWConfig, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError, StepProvider,
 };
@@ -84,27 +83,17 @@ fn base_identity() -> BaseIdentity {
     let sha = SHA
         .get_or_init(|| open_sha256_hex(&dir().join(BASE_FILE)).unwrap().1)
         .clone();
-    BaseIdentity {
-        file_name: BASE_FILE.to_string(),
-        sha256: sha,
-        shards: Vec::new(),
-        quantizer: None,
-    }
+    BaseIdentity::single(BASE_FILE.to_string(), sha, None)
 }
 
 fn open_config(widest: usize) -> OpenConfig {
-    OpenConfig {
-        spec: spec(),
-        prefix: PREFIX.to_string(),
-        base_path: dir().join(BASE_FILE),
-        base_file: None,
-        base_id: base_identity(),
-        linears: DType::F32,
-        table: DType::F32,
+    OpenConfig::new(
+        spec(),
+        PREFIX.to_string(),
+        dir().join(BASE_FILE),
+        base_identity(),
         widest,
-        chunk: DEFAULT_CE_CHUNK,
-        activations: ActivationCheckpoint::Off,
-    }
+    )
 }
 
 fn lora_init(nonzero_b: bool) -> LoraInit {

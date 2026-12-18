@@ -7,6 +7,7 @@
 //! against the snapshot. Every refusal below mutates that text and first
 //! asserts the mutation happened, so no case passes vacuously.
 
+use ojas_qwen35::config::MAX_HIDDEN_LAYERS;
 use ojas_qwen35::{LayerKind, Qwen35Error, Qwen35TextConfig};
 
 const REAL: &str = include_str!("fixtures/qwen35_2b_base_config.json");
@@ -467,8 +468,35 @@ fn oversized_num_hidden_layers_without_layer_types_is_refused() {
 }
 
 #[test]
+fn unbounded_num_hidden_layers_is_refused_before_allocating() {
+    // Strip layer_types so the parser would fall back to `(0..n_layers).map(...).collect()`.
+    let start = REAL.find("\"layer_types\": [").unwrap();
+    let end = REAL[start..].find("],").unwrap() + start + 2;
+    let without_layer_types = format!("{}{}", &REAL[..start], &REAL[end..]);
+    assert!(!without_layer_types.contains("\"layer_types\""));
+
+    // Huge u32::MAX must be refused without OOM.
+    let huge = without_layer_types.replacen(
+        "\"num_hidden_layers\": 24",
+        &format!("\"num_hidden_layers\": {}", u32::MAX),
+        1,
+    );
+    assert_ne!(huge, without_layer_types);
+    refused(&huge, "exceeds maximum supported");
+
+    // Just over MAX_HIDDEN_LAYERS must also be refused.
+    let over = without_layer_types.replacen(
+        "\"num_hidden_layers\": 24",
+        &format!("\"num_hidden_layers\": {}", MAX_HIDDEN_LAYERS + 1),
+        1,
+    );
+    assert_ne!(over, without_layer_types);
+    refused(&over, "exceeds maximum supported");
+}
+
+#[test]
 fn rms_norm_eps_f32_underflow_and_overflow_are_refused() {
-    for bad in ["1e-50", "1e-46", "1e300"] {
+    for bad in ["1e-50", "1e-46", "1e300", "1e40"] {
         refused(
             &mutate(
                 "\"rms_norm_eps\": 1e-06",

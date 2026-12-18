@@ -18,14 +18,14 @@ use std::sync::OnceLock;
 
 use ojas_core::{
     forward_backend_methods, BackendCore, BackendFloat, BackendId, BackendInt, BackendModule,
-    BackendOptim, Budget, DType, Numerics, Tensor,
+    BackendOptim, Budget, Numerics, Tensor,
 };
 use ojas_cpu::CpuBackend;
 use ojas_io::sha256::open_sha256_hex;
 use ojas_model::preflight::{Calibration, Point};
 use ojas_model::qwen35::adapters::BaseIdentity;
 use ojas_model::qwen35::{DeviceHooks, LoraInit, OpenConfig, RowFit, TapeStepProvider};
-use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
+use ojas_model::ActivationCheckpoint;
 use ojas_train::step::{BankMode, RowBatch, RowTargets, SequenceJob, StepError, StepProvider};
 use qwen35_common::lora::*;
 use qwen35_common::*;
@@ -42,27 +42,17 @@ fn base_identity() -> BaseIdentity {
     let sha = SHA
         .get_or_init(|| open_sha256_hex(&dir().join(BASE_FILE)).unwrap().1)
         .clone();
-    BaseIdentity {
-        file_name: BASE_FILE.to_string(),
-        sha256: sha,
-        quantizer: None,
-        shards: Vec::new(),
-    }
+    BaseIdentity::single(BASE_FILE.to_string(), sha, None)
 }
 
 fn open_config() -> OpenConfig {
-    OpenConfig {
-        spec: spec(),
-        prefix: PREFIX.to_string(),
-        base_path: dir().join(BASE_FILE),
-        base_file: None,
-        base_id: base_identity(),
-        linears: DType::F32,
-        table: DType::F32,
-        widest: WIDEST,
-        chunk: DEFAULT_CE_CHUNK,
-        activations: ActivationCheckpoint::Off,
-    }
+    OpenConfig::new(
+        spec(),
+        PREFIX.to_string(),
+        dir().join(BASE_FILE),
+        base_identity(),
+        WIDEST,
+    )
 }
 
 fn lora_init() -> LoraInit {

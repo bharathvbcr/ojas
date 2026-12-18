@@ -18,6 +18,7 @@
 use ojas_core::{pow_f64, sin_cos_f64, Backend, Budget, CeChunk, DType, OjasError, Tensor};
 
 use crate::graph::Graph;
+use crate::lora::{lora_down, lora_up, scaled_b, BlockLora, LoraPair, ModelLora};
 use crate::names::{BlockParams, ModelParams};
 use crate::spec::ModelSpec;
 
@@ -334,11 +335,11 @@ pub fn causal_attention<G: Graph>(
 /// `kv_cache_write` and [`Graph::cached_attn`]).
 ///
 /// `attn(g, q, k, v)` receives, in time-major `[B, T, heads, D]` layout:
-/// - `q` `[B, T, n_head, head_dim]` after QK-norm and RoPE;
-/// - `k` `[B, T, n_kv_head, head_dim]` after QK-norm and RoPE, the layout
-///   `ojas_core::BackendModule::kv_cache_write` takes;
-/// - `v` `[B, T, n_kv_head, head_dim]` after the value residual (the blended
-///   `v`, which is what a KV cache holds; the raw `v` is in [`BlockOut`]).
+/// - `q` `[B, T, n_head, head_dim]` after optional QK-norm and RoPE;
+/// - `k` `[B, T, n_kv_head, head_dim]` after optional QK-norm and RoPE, the
+///   layout `ojas_core::BackendModule::kv_cache_write` takes;
+/// - `v` `[B, T, n_kv_head, head_dim]` after the optional value residual (the
+///   blended `v`, which is what a KV cache holds; the raw `v` is in [`BlockOut`]).
 ///
 /// It returns the attention output `[B, T, n_head, head_dim]`, the layout
 /// `Graph::cached_attn` produces. Everything before and after it is the
@@ -354,45 +355,175 @@ pub fn block_with<G: Graph>(
     batch: usize,
     attn: impl FnOnce(&mut G, &G::V, &G::V, &G::V) -> Result<G::V, OjasError>,
 ) -> Result<BlockOut<G::V>, OjasError> {
+    block_with_lora(g, spec, p, None, 1.0, x, v0, rope, batch, attn)
+}
+
+fn linear_opt<G: Graph>(
+    g: &mut G,
+    x: &G::V,
+    w: &G::V,
+    bias: Option<&G::V>,
+    lora: Option<&LoraPair<G::V>>,
+    lora_scale: f32,
+) -> Result<G::V, OjasError> {
+    let base = match bias {
+        Some(b) => g.linear_bias(x, w, b)?,
+        None => g.linear(x, w)?,
+    };
+    match lora {
+        Some(pair) => {
+            let h = lora_down(g, x, &pair.a, None)?;
+            let b_eff = scaled_b(g, &pair.b, lora_scale, pair.scale.as_ref())?;
+            lora_up(g, base, &h, &b_eff)
+        }
+        None => Ok(base),
+    }
+}
+
+fn require_param<'a, V>(opt: &'a Option<V>, name: &str) -> Result<&'a V, OjasError> {
+    opt.as_ref().ok_or_else(|| OjasError::Shape {
+        op: "block_with",
+        detail: format!("spec enables {name}, but BlockParams::{name} is None"),
+    })
+}
+
+/// [`block_with`] with optional per-projection LoRA adapters.
+///
+/// When `spec.qk_norm`, `spec.value_residual`, `spec.gated_attention`, or
+/// `spec.qkv_bias` is `false`, the corresponding op is skipped and its
+/// `Option<V>` parameter in `BlockParams` is not read. When `lora` is `None`,
+/// no adapter ops are emitted.
+#[allow(clippy::too_many_arguments)]
+pub fn block_with_lora<G: Graph>(
+    g: &mut G,
+    spec: &ModelSpec,
+    p: &BlockParams<G::V>,
+    lora: Option<&BlockLora<G::V>>,
+    lora_scale: f32,
+    x: &G::V,
+    v0: Option<&G::V>,
+    rope: &Rope,
+    batch: usize,
+    attn: impl FnOnce(&mut G, &G::V, &G::V, &G::V) -> Result<G::V, OjasError>,
+) -> Result<BlockOut<G::V>, OjasError> {
     let (t, dh) = (rope.len(), spec.head_dim);
     let (nh, nkv) = (spec.n_head, spec.n_kv_head);
-    // 1. norm1, projections.
+    // 1. norm1, projections (with optional QKV bias and optional LoRA).
     let h = g.rms_norm(x, &p.norm1, spec.eps())?;
-    let q = g.linear(&h, &p.q_proj)?;
+    let (qb, kb, vb) = if spec.qkv_bias {
+        (
+            Some(require_param(&p.q_bias, "q_bias")?),
+            Some(require_param(&p.k_bias, "k_bias")?),
+            Some(require_param(&p.v_bias, "v_bias")?),
+        )
+    } else {
+        (None, None, None)
+    };
+    let q = linear_opt(
+        g,
+        &h,
+        &p.q_proj,
+        qb,
+        lora.and_then(|l| l.q_proj.as_ref()),
+        lora_scale,
+    )?;
     let q = g.reshape(&q, &[batch, t, nh, dh])?;
-    let k = g.linear(&h, &p.k_proj)?;
+    let k = linear_opt(
+        g,
+        &h,
+        &p.k_proj,
+        kb,
+        lora.and_then(|l| l.k_proj.as_ref()),
+        lora_scale,
+    )?;
     let k = g.reshape(&k, &[batch, t, nkv, dh])?;
-    let v = g.linear(&h, &p.v_proj)?;
+    let v = linear_opt(
+        g,
+        &h,
+        &p.v_proj,
+        vb,
+        lora.and_then(|l| l.v_proj.as_ref()),
+        lora_scale,
+    )?;
     let raw_v = g.reshape(&v, &[batch, t, nkv, dh])?;
-    // 2. QK-norm, then RoPE.
-    let q = g.rms_norm(&q, &p.q_norm, spec.eps())?;
-    let k = g.rms_norm(&k, &p.k_norm, spec.eps())?;
+    // 2. Optional QK-norm, then RoPE.
+    let (q, k) = if spec.qk_norm {
+        let qn = require_param(&p.q_norm, "q_norm")?;
+        let kn = require_param(&p.k_norm, "k_norm")?;
+        (
+            g.rms_norm(&q, qn, spec.eps())?,
+            g.rms_norm(&k, kn, spec.eps())?,
+        )
+    } else {
+        (q, k)
+    };
     let q = g.rope(&q, &rope.cos, &rope.sin)?;
     let k = g.rope(&k, &rope.cos, &rope.sin)?;
-    // 3. Value residual.
-    let v = match v0 {
-        Some(v0) => g.vres(&raw_v, v0, &p.vr_lambda)?,
-        None => raw_v.clone(),
+    // 3. Optional value residual.
+    let v = if spec.value_residual {
+        match v0 {
+            Some(v0) => {
+                let vr = require_param(&p.vr_lambda, "vr_lambda")?;
+                g.vres(&raw_v, v0, vr)?
+            }
+            None => raw_v.clone(),
+        }
+    } else {
+        raw_v.clone()
     };
     // 4. Attention, time-major in and out.
     let y = attn(g, &q, &k, &v)?;
-    // 5. Gate on h, o_proj, residual.
-    let y = g.gate(&h, &p.gate_w, &p.gate_b, &y)?;
+    // 5. Optional per-head gate on h, o_proj, residual.
+    let y = if spec.gated_attention {
+        let gw = require_param(&p.gate_w, "gate_w")?;
+        let gb = require_param(&p.gate_b, "gate_b")?;
+        g.gate(&h, gw, gb, &y)?
+    } else {
+        y
+    };
     let y = g.reshape(&y, &[batch, t, spec.q_width()])?;
-    let o = g.linear(&y, &p.o_proj)?;
+    let o = linear_opt(
+        g,
+        &y,
+        &p.o_proj,
+        None,
+        lora.and_then(|l| l.o_proj.as_ref()),
+        lora_scale,
+    )?;
     let x = g.add(x, &o)?;
     // 6. norm2, SwiGLU, residual.
     let h2 = g.rms_norm(&x, &p.norm2, spec.eps())?;
-    let a = g.linear(&h2, &p.ffn_gate)?;
+    let a = linear_opt(
+        g,
+        &h2,
+        &p.ffn_gate,
+        None,
+        lora.and_then(|l| l.ffn_gate.as_ref()),
+        lora_scale,
+    )?;
     let a = g.silu(&a)?;
-    let u = g.linear(&h2, &p.ffn_up)?;
+    let u = linear_opt(
+        g,
+        &h2,
+        &p.ffn_up,
+        None,
+        lora.and_then(|l| l.ffn_up.as_ref()),
+        lora_scale,
+    )?;
     let m = g.mul(&a, &u)?;
-    let down = g.linear(&m, &p.ffn_down)?;
+    let down = linear_opt(
+        g,
+        &m,
+        &p.ffn_down,
+        None,
+        lora.and_then(|l| l.ffn_down.as_ref()),
+        lora_scale,
+    )?;
     let x = g.add(&x, &down)?;
     Ok(BlockOut { x, raw_v })
 }
 
-/// Bring every parameter (in [`crate::param_table`] order) into `g`.
+/// Bring every parameter (in [`crate::param_table`] order) into `g` as a trainable leaf.
 pub fn bind<G: Graph>(
     g: &mut G,
     spec: &ModelSpec,
@@ -401,6 +532,20 @@ pub fn bind<G: Graph>(
     let flat = params
         .iter()
         .map(|t| g.param(t))
+        .collect::<Result<Vec<_>, _>>()?;
+    ModelParams::from_flat(spec, flat)
+}
+
+/// Bring every parameter (in [`crate::param_table`] order) into `g` as a frozen
+/// leaf ([`Graph::frozen`]), for LoRA fine-tuning where base weights receive no gradients.
+pub fn bind_frozen<G: Graph>(
+    g: &mut G,
+    spec: &ModelSpec,
+    params: &[Tensor],
+) -> Result<ModelParams<G::V>, OjasError> {
+    let flat = params
+        .iter()
+        .map(|t| g.frozen(t))
         .collect::<Result<Vec<_>, _>>()?;
     ModelParams::from_flat(spec, flat)
 }
@@ -472,7 +617,22 @@ pub fn forward_hidden<G: Graph>(
     ids: &Tensor,
     rope: &Rope,
 ) -> Result<G::V, OjasError> {
-    hidden(g, spec, params, ids, rope, ActivationCheckpoint::Off)
+    hidden(g, spec, params, None, ids, rope, ActivationCheckpoint::Off)
+}
+
+/// [`forward_hidden`] with optional per-projection LoRA adapters.
+///
+/// When `lora` is `None` or `lora.enabled` is `false`, no LoRA ops are emitted
+/// and the output is bit-identical to [`forward_hidden`].
+pub fn forward_hidden_with_lora<G: Graph>(
+    g: &mut G,
+    spec: &ModelSpec,
+    params: &ModelParams<G::V>,
+    lora: Option<&ModelLora<G::V>>,
+    ids: &Tensor,
+    rope: &Rope,
+) -> Result<G::V, OjasError> {
+    hidden(g, spec, params, lora, ids, rope, ActivationCheckpoint::Off)
 }
 
 /// [`forward_hidden`], each block a checkpointed segment under
@@ -481,6 +641,7 @@ pub(crate) fn hidden<G: Graph>(
     g: &mut G,
     spec: &ModelSpec,
     params: &ModelParams<G::V>,
+    lora: Option<&ModelLora<G::V>>,
     ids: &Tensor,
     rope: &Rope,
     activations: ActivationCheckpoint,
@@ -496,20 +657,59 @@ pub(crate) fn hidden<G: Graph>(
             ),
         });
     }
+    let active_lora = lora.filter(|l| l.enabled);
+    if let Some(l) = active_lora {
+        if l.blocks.len() != spec.n_layer {
+            return Err(OjasError::Shape {
+                op: "forward",
+                detail: format!(
+                    "{} LoRA blocks for n_layer {}",
+                    l.blocks.len(),
+                    spec.n_layer
+                ),
+            });
+        }
+    }
+    let lora_scale = active_lora.map_or(1.0, |l| l.config.scaling());
+    let window = spec.attention_window();
     let mut x = g.embedding(&params.tok_emb, ids)?;
     let mut v0: Option<G::V> = None;
-    for p in &params.blocks {
+    for (idx, p) in params.blocks.iter().enumerate() {
+        let block_lora = active_lora.map(|l| &l.blocks[idx]);
         let (next, raw_v) = match activations {
             ActivationCheckpoint::Off => {
-                let out = block(g, spec, p, &x, v0.as_ref(), rope, batch)?;
+                let out = block_with_lora(
+                    g,
+                    spec,
+                    p,
+                    block_lora,
+                    lora_scale,
+                    &x,
+                    v0.as_ref(),
+                    rope,
+                    batch,
+                    |g, q, k, v| causal_attention(g, q, k, v, window),
+                )?;
                 (out.x, Some(out.raw_v))
             }
             ActivationCheckpoint::Blocks => {
-                // Only layer 0's raw `v` is read later, so only its segment
-                // keeps a second output.
-                let first = v0.is_none();
+                // Only layer 0's raw `v` is read later (and only when
+                // value_residual is enabled), so only its segment keeps a
+                // second output.
+                let first = spec.value_residual && v0.is_none();
                 let mut outs = g.checkpoint(|g| {
-                    let out = block(g, spec, p, &x, v0.as_ref(), rope, batch)?;
+                    let out = block_with_lora(
+                        g,
+                        spec,
+                        p,
+                        block_lora,
+                        lora_scale,
+                        &x,
+                        v0.as_ref(),
+                        rope,
+                        batch,
+                        |g, q, k, v| causal_attention(g, q, k, v, window),
+                    )?;
                     Ok(if first {
                         vec![out.x, out.raw_v]
                     } else {
@@ -524,7 +724,7 @@ pub(crate) fn hidden<G: Graph>(
                 (next, raw_v)
             }
         };
-        if v0.is_none() {
+        if spec.value_residual && v0.is_none() {
             v0 = raw_v;
         }
         x = next;
@@ -540,7 +740,22 @@ pub fn forward_logits<G: Graph>(
     ids: &Tensor,
     rope: &Rope,
 ) -> Result<G::V, OjasError> {
-    let h = forward_hidden(g, spec, params, ids, rope)?;
+    forward_logits_with_lora(g, spec, params, None, ids, rope)
+}
+
+/// [`forward_logits`] with optional per-projection LoRA adapters.
+///
+/// When `lora` is `None` or `lora.enabled` is `false`, reproduces base model
+/// logits bit-for-bit.
+pub fn forward_logits_with_lora<G: Graph>(
+    g: &mut G,
+    spec: &ModelSpec,
+    params: &ModelParams<G::V>,
+    lora: Option<&ModelLora<G::V>>,
+    ids: &Tensor,
+    rope: &Rope,
+) -> Result<G::V, OjasError> {
+    let h = forward_hidden_with_lora(g, spec, params, lora, ids, rope)?;
     g.linear(&h, params.head())
 }
 
@@ -560,6 +775,34 @@ pub fn forward_loss<G: Graph>(
     chunk: CeChunk,
     activations: ActivationCheckpoint,
 ) -> Result<G::V, OjasError> {
+    forward_loss_with_lora(
+        g,
+        spec,
+        params,
+        None,
+        ids,
+        targets,
+        rope,
+        ignore,
+        chunk,
+        activations,
+    )
+}
+
+/// [`forward_loss`] with optional per-projection LoRA adapters.
+#[allow(clippy::too_many_arguments)]
+pub fn forward_loss_with_lora<G: Graph>(
+    g: &mut G,
+    spec: &ModelSpec,
+    params: &ModelParams<G::V>,
+    lora: Option<&ModelLora<G::V>>,
+    ids: &Tensor,
+    targets: &Tensor,
+    rope: &Rope,
+    ignore: Option<u32>,
+    chunk: CeChunk,
+    activations: ActivationCheckpoint,
+) -> Result<G::V, OjasError> {
     let (batch, seq) = batch_dims(g, spec, ids, rope)?;
     let rows = batch * seq;
     let flat_ok = targets.shape() == [rows] || targets.shape() == [batch, seq];
@@ -570,7 +813,7 @@ pub fn forward_loss<G: Graph>(
         });
     }
     let targets = targets.reshape(&[rows])?;
-    let h = hidden(g, spec, params, ids, rope, activations)?;
+    let h = hidden(g, spec, params, lora, ids, rope, activations)?;
     let h = g.reshape(&h, &[rows, spec.n_embd])?;
     g.lin_ce(&h, params.head(), &targets, ignore, chunk)
 }

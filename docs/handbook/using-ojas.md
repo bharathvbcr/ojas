@@ -302,18 +302,11 @@ fn run_lora(
     let mut provider = TapeStepProvider::open_lora(
         backend,
         DeviceHooks::default(),
-        OpenConfig {
-            spec,
-            prefix: "model.".to_string(),
-            base_path,
-            base_file: None,
-            base_id,
-            linears: DType::F32,
-            table: DType::F32,
-            widest: 16,
-            chunk: DEFAULT_CE_CHUNK,
-            activations: ActivationCheckpoint::Off,
-        },
+        OpenConfig::new(spec, "model.", base_path, base_id, 16)
+            .with_linears(DType::F32)
+            .with_table(DType::F32)
+            .with_chunk(DEFAULT_CE_CHUNK)
+            .with_activations(ActivationCheckpoint::Off),
         LoraInit { config: lora_cfg, targets, adapters },
     )
     .unwrap();

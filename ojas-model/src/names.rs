@@ -54,79 +54,155 @@ impl ParamInfo {
 }
 
 /// One block's parameters, in the canonical order of the fields.
+///
+/// Optional fields (`q_bias`, `k_bias`, `v_bias`, `q_norm`, `k_norm`,
+/// `gate_w`, `gate_b`, `vr_lambda`) are `Some` when enabled in [`ModelSpec`]
+/// and `None` otherwise.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BlockParams<V> {
-    /// Norm1 (`norm1`).
+    /// Norm1 (`norm1` / `input_layernorm`).
     pub norm1: V,
     /// Q proj (`q_proj`).
     pub q_proj: V,
+    /// Optional Q proj bias (`q_proj.bias`, present when `spec.qkv_bias` is true).
+    pub q_bias: Option<V>,
     /// K proj (`k_proj`).
     pub k_proj: V,
+    /// Optional K proj bias (`k_proj.bias`, present when `spec.qkv_bias` is true).
+    pub k_bias: Option<V>,
     /// V proj (`v_proj`).
     pub v_proj: V,
+    /// Optional V proj bias (`v_proj.bias`, present when `spec.qkv_bias` is true).
+    pub v_bias: Option<V>,
     /// O proj (`o_proj`).
     pub o_proj: V,
-    /// Q norm (`q_norm`).
-    pub q_norm: V,
-    /// K norm (`k_norm`).
-    pub k_norm: V,
-    /// Gate w (`gate_w`).
-    pub gate_w: V,
-    /// Gate b (`gate_b`).
-    pub gate_b: V,
-    /// Vr lambda (`vr_lambda`).
-    pub vr_lambda: V,
-    /// Norm2 (`norm2`).
+    /// Optional Q norm (`q_norm`, present when `spec.qk_norm` is true).
+    pub q_norm: Option<V>,
+    /// Optional K norm (`k_norm`, present when `spec.qk_norm` is true).
+    pub k_norm: Option<V>,
+    /// Optional per-head attention gate weight (`gate_w`, present when `spec.gated_attention` is true).
+    pub gate_w: Option<V>,
+    /// Optional per-head attention gate bias (`gate_b`, present when `spec.gated_attention` is true).
+    pub gate_b: Option<V>,
+    /// Optional value residual lambda (`vr_lambda`, present when `spec.value_residual` is true).
+    pub vr_lambda: Option<V>,
+    /// Norm2 (`norm2` / `post_attention_layernorm`).
     pub norm2: V,
-    /// Ffn gate (`ffn_gate`).
+    /// Ffn gate (`ffn_gate` / `mlp.gate_proj`).
     pub ffn_gate: V,
-    /// Ffn up (`ffn_up`).
+    /// Ffn up (`ffn_up` / `mlp.up_proj`).
     pub ffn_up: V,
-    /// Ffn down (`ffn_down`).
+    /// Ffn down (`ffn_down` / `mlp.down_proj`).
     pub ffn_down: V,
 }
 
-/// Fields per block. `BlockParams::from_iter` and `BlockParams::push_into`
-/// read and write exactly this many, in field order.
+/// Fields per block for a legacy `nanolab-gpt` spec (all custom toggles on, no QKV bias).
 pub const BLOCK_PARAMS: usize = 14;
 
+/// Number of parameter tensors per transformer block for `spec`.
+pub const fn block_param_count(spec: &ModelSpec) -> usize {
+    9 + if spec.qkv_bias { 3 } else { 0 }
+        + if spec.qk_norm { 2 } else { 0 }
+        + if spec.gated_attention { 2 } else { 0 }
+        + if spec.value_residual { 1 } else { 0 }
+}
+
 impl<V> BlockParams<V> {
-    fn from_iter(items: &mut impl Iterator<Item = V>) -> Option<Self> {
+    fn from_iter(spec: &ModelSpec, items: &mut impl Iterator<Item = V>) -> Option<Self> {
+        let norm1 = items.next()?;
+        let q_proj = items.next()?;
+        let q_bias = if spec.qkv_bias {
+            Some(items.next()?)
+        } else {
+            None
+        };
+        let k_proj = items.next()?;
+        let k_bias = if spec.qkv_bias {
+            Some(items.next()?)
+        } else {
+            None
+        };
+        let v_proj = items.next()?;
+        let v_bias = if spec.qkv_bias {
+            Some(items.next()?)
+        } else {
+            None
+        };
+        let o_proj = items.next()?;
+        let (q_norm, k_norm) = if spec.qk_norm {
+            (Some(items.next()?), Some(items.next()?))
+        } else {
+            (None, None)
+        };
+        let (gate_w, gate_b) = if spec.gated_attention {
+            (Some(items.next()?), Some(items.next()?))
+        } else {
+            (None, None)
+        };
+        let vr_lambda = if spec.value_residual {
+            Some(items.next()?)
+        } else {
+            None
+        };
+        let norm2 = items.next()?;
+        let ffn_gate = items.next()?;
+        let ffn_up = items.next()?;
+        let ffn_down = items.next()?;
         Some(Self {
-            norm1: items.next()?,
-            q_proj: items.next()?,
-            k_proj: items.next()?,
-            v_proj: items.next()?,
-            o_proj: items.next()?,
-            q_norm: items.next()?,
-            k_norm: items.next()?,
-            gate_w: items.next()?,
-            gate_b: items.next()?,
-            vr_lambda: items.next()?,
-            norm2: items.next()?,
-            ffn_gate: items.next()?,
-            ffn_up: items.next()?,
-            ffn_down: items.next()?,
+            norm1,
+            q_proj,
+            q_bias,
+            k_proj,
+            k_bias,
+            v_proj,
+            v_bias,
+            o_proj,
+            q_norm,
+            k_norm,
+            gate_w,
+            gate_b,
+            vr_lambda,
+            norm2,
+            ffn_gate,
+            ffn_up,
+            ffn_down,
         })
     }
 
     fn push_into(self, out: &mut Vec<V>) {
-        out.extend([
-            self.norm1,
-            self.q_proj,
-            self.k_proj,
-            self.v_proj,
-            self.o_proj,
-            self.q_norm,
-            self.k_norm,
-            self.gate_w,
-            self.gate_b,
-            self.vr_lambda,
-            self.norm2,
-            self.ffn_gate,
-            self.ffn_up,
-            self.ffn_down,
-        ]);
+        out.push(self.norm1);
+        out.push(self.q_proj);
+        if let Some(b) = self.q_bias {
+            out.push(b);
+        }
+        out.push(self.k_proj);
+        if let Some(b) = self.k_bias {
+            out.push(b);
+        }
+        out.push(self.v_proj);
+        if let Some(b) = self.v_bias {
+            out.push(b);
+        }
+        out.push(self.o_proj);
+        if let Some(q) = self.q_norm {
+            out.push(q);
+        }
+        if let Some(k) = self.k_norm {
+            out.push(k);
+        }
+        if let Some(gw) = self.gate_w {
+            out.push(gw);
+        }
+        if let Some(gb) = self.gate_b {
+            out.push(gb);
+        }
+        if let Some(vr) = self.vr_lambda {
+            out.push(vr);
+        }
+        out.push(self.norm2);
+        out.push(self.ffn_gate);
+        out.push(self.ffn_up);
+        out.push(self.ffn_down);
     }
 }
 
@@ -135,11 +211,11 @@ impl<V> BlockParams<V> {
 /// `lm_head` holds the separate `[vocab, n_embd]` output projection.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelParams<V> {
-    /// Tok emb (`tok_emb`).
+    /// Tok emb (`tok_emb` / `model.embed_tokens`).
     pub tok_emb: V,
-    /// Blocks (`blocks`).
+    /// Blocks (`blocks` / `model.layers`).
     pub blocks: Vec<BlockParams<V>>,
-    /// Norm f (`norm_f`).
+    /// Norm f (`norm_f` / `model.norm`).
     pub norm_f: V,
     /// Lm head (`lm_head`).
     pub lm_head: Option<V>,
@@ -152,8 +228,8 @@ impl<V> ModelParams<V> {
     }
 
     /// Build from values in [`param_table`] order. The count must be
-    /// `param_count(spec)` (`2 + BLOCK_PARAMS * n_layer` when tied, plus 1
-    /// for `lm_head.weight` when untied).
+    /// `param_count(spec)` (`2 + block_param_count(spec) * n_layer` when tied,
+    /// plus 1 for `lm_head.weight` when untied).
     pub fn from_flat(spec: &ModelSpec, flat: Vec<V>) -> Result<Self, OjasError> {
         let want = param_count(spec)?;
         if flat.len() != want {
@@ -170,7 +246,7 @@ impl<V> ModelParams<V> {
         let tok_emb = items.next().ok_or_else(missing)?;
         let mut blocks = Vec::with_capacity(spec.n_layer);
         for _ in 0..spec.n_layer {
-            blocks.push(BlockParams::from_iter(&mut items).ok_or_else(missing)?);
+            blocks.push(BlockParams::from_iter(spec, &mut items).ok_or_else(missing)?);
         }
         let norm_f = items.next().ok_or_else(missing)?;
         let lm_head = if spec.tie_embeddings {
@@ -202,11 +278,12 @@ impl<V> ModelParams<V> {
     }
 }
 
-/// `2 + 14 * n_layer` when `tie_embeddings` is true, or `3 + 14 * n_layer` when untied.
+/// `2 + block_param_count(spec) * n_layer` when `tie_embeddings` is true, or
+/// `3 + block_param_count(spec) * n_layer` when untied.
 pub fn param_count(spec: &ModelSpec) -> Result<usize, OjasError> {
     let base = if spec.tie_embeddings { 2 } else { 3 };
     spec.n_layer
-        .checked_mul(BLOCK_PARAMS)
+        .checked_mul(block_param_count(spec))
         .and_then(|n| n.checked_add(base))
         .ok_or_else(|| OjasError::OutOfRange {
             op: "param_count",
@@ -228,12 +305,17 @@ pub fn param_bytes(spec: &ModelSpec) -> Result<u64, OjasError> {
     })
 }
 
-/// The §2 table for `spec`, in canonical order.
+/// The parameter table for `spec`, in canonical order.
+///
+/// Uses `nanolab-gpt` `state_dict` names for [`crate::ModelArch::NanolabGpt`]
+/// and Hugging Face `model.*` names for `Llama`, `Qwen2`, and `Mistral`.
 pub fn param_table(spec: &ModelSpec) -> Result<Vec<ParamInfo>, OjasError> {
     spec.validate()?;
     let (d, v, hidden) = (spec.n_embd, spec.vocab, spec.hidden);
     let (q, kv, dh, nh) = (spec.q_width(), spec.kv_width(), spec.head_dim, spec.n_head);
     let normal = Init::Normal { std: INIT_STD };
+    let is_hf = spec.arch.is_hf();
+    let out_proj_init = if is_hf { normal } else { Init::Zeros };
     let mut rows = Vec::with_capacity(param_count(spec)?);
     let mut push = |name: String, shape: Vec<usize>, init: Init, embedding: bool, trains: bool| {
         let group = optim_group(shape.len(), embedding);
@@ -245,17 +327,32 @@ pub fn param_table(spec: &ModelSpec) -> Result<Vec<ParamInfo>, OjasError> {
             trains,
         });
     };
-    push("tok_emb.weight".into(), vec![v, d], normal, true, true);
+    let emb_name = if is_hf {
+        "model.embed_tokens.weight"
+    } else {
+        "tok_emb.weight"
+    };
+    push(emb_name.into(), vec![v, d], normal, true, true);
     for i in 0..spec.n_layer {
-        let p = format!("blocks.{i}");
-        let m = format!("{p}.mixer");
-        push(
-            format!("{p}.norm1.weight"),
-            vec![d],
-            Init::Ones,
-            false,
-            true,
-        );
+        let (p, m, ffn) = if is_hf {
+            (
+                format!("model.layers.{i}"),
+                format!("model.layers.{i}.self_attn"),
+                format!("model.layers.{i}.mlp"),
+            )
+        } else {
+            (
+                format!("blocks.{i}"),
+                format!("blocks.{i}.mixer"),
+                format!("blocks.{i}.ffn"),
+            )
+        };
+        let norm1_name = if is_hf {
+            format!("{p}.input_layernorm.weight")
+        } else {
+            format!("{p}.norm1.weight")
+        };
+        push(norm1_name, vec![d], Init::Ones, false, true);
         push(
             format!("{m}.q_proj.weight"),
             vec![q, d],
@@ -263,6 +360,15 @@ pub fn param_table(spec: &ModelSpec) -> Result<Vec<ParamInfo>, OjasError> {
             false,
             true,
         );
+        if spec.qkv_bias {
+            push(
+                format!("{m}.q_proj.bias"),
+                vec![q],
+                Init::Zeros,
+                false,
+                true,
+            );
+        }
         push(
             format!("{m}.k_proj.weight"),
             vec![kv, d],
@@ -270,6 +376,15 @@ pub fn param_table(spec: &ModelSpec) -> Result<Vec<ParamInfo>, OjasError> {
             false,
             true,
         );
+        if spec.qkv_bias {
+            push(
+                format!("{m}.k_proj.bias"),
+                vec![kv],
+                Init::Zeros,
+                false,
+                true,
+            );
+        }
         push(
             format!("{m}.v_proj.weight"),
             vec![kv, d],
@@ -277,69 +392,83 @@ pub fn param_table(spec: &ModelSpec) -> Result<Vec<ParamInfo>, OjasError> {
             false,
             true,
         );
-        // `_zero_init_output_projections` (model.py:239-240,263-271).
+        if spec.qkv_bias {
+            push(
+                format!("{m}.v_proj.bias"),
+                vec![kv],
+                Init::Zeros,
+                false,
+                true,
+            );
+        }
+        // `_zero_init_output_projections` for nanolab-gpt; normal for HF.
         push(
             format!("{m}.o_proj.weight"),
             vec![d, q],
-            Init::Zeros,
+            out_proj_init,
             false,
             true,
         );
-        push(
-            format!("{m}.q_norm.weight"),
-            vec![dh],
-            Init::Ones,
-            false,
-            true,
-        );
-        push(
-            format!("{m}.k_norm.weight"),
-            vec![dh],
-            Init::Ones,
-            false,
-            true,
-        );
-        // mixers.py zeroes the gate weight, then `self.apply(_init_weights)`
-        // in GPT.__init__ redraws it from N(0, 0.02) and zeroes the bias.
-        push(format!("{m}.gate.weight"), vec![nh, d], normal, false, true);
-        push(format!("{m}.gate.bias"), vec![nh], Init::Zeros, false, true);
-        push(
-            format!("{m}.vr_lambda"),
-            vec![1],
-            Init::Zeros,
-            false,
-            i != 0,
-        );
-        push(
-            format!("{p}.norm2.weight"),
-            vec![d],
-            Init::Ones,
-            false,
-            true,
-        );
-        push(
-            format!("{p}.ffn.gate.weight"),
-            vec![hidden, d],
-            normal,
-            false,
-            true,
-        );
-        push(
-            format!("{p}.ffn.up.weight"),
-            vec![hidden, d],
-            normal,
-            false,
-            true,
-        );
-        push(
-            format!("{p}.ffn.down.weight"),
-            vec![d, hidden],
-            Init::Zeros,
-            false,
-            true,
-        );
+        if spec.qk_norm {
+            push(
+                format!("{m}.q_norm.weight"),
+                vec![dh],
+                Init::Ones,
+                false,
+                true,
+            );
+            push(
+                format!("{m}.k_norm.weight"),
+                vec![dh],
+                Init::Ones,
+                false,
+                true,
+            );
+        }
+        if spec.gated_attention {
+            // mixers.py zeroes the gate weight, then `self.apply(_init_weights)`
+            // in GPT.__init__ redraws it from N(0, 0.02) and zeroes the bias.
+            push(format!("{m}.gate.weight"), vec![nh, d], normal, false, true);
+            push(format!("{m}.gate.bias"), vec![nh], Init::Zeros, false, true);
+        }
+        if spec.value_residual {
+            push(
+                format!("{m}.vr_lambda"),
+                vec![1],
+                Init::Zeros,
+                false,
+                i != 0,
+            );
+        }
+        let norm2_name = if is_hf {
+            format!("{p}.post_attention_layernorm.weight")
+        } else {
+            format!("{p}.norm2.weight")
+        };
+        push(norm2_name, vec![d], Init::Ones, false, true);
+        let (gate_name, up_name, down_name) = if is_hf {
+            (
+                format!("{ffn}.gate_proj.weight"),
+                format!("{ffn}.up_proj.weight"),
+                format!("{ffn}.down_proj.weight"),
+            )
+        } else {
+            (
+                format!("{ffn}.gate.weight"),
+                format!("{ffn}.up.weight"),
+                format!("{ffn}.down.weight"),
+            )
+        };
+        push(gate_name, vec![hidden, d], normal, false, true);
+        push(up_name, vec![hidden, d], normal, false, true);
+        push(down_name, vec![d, hidden], out_proj_init, false, true);
     }
-    push("norm_f.weight".into(), vec![d], Init::Ones, false, true);
+    let norm_f_name = if is_hf {
+        "model.norm.weight"
+    } else {
+        "norm_f.weight"
+    };
+    push(norm_f_name.into(), vec![d], Init::Ones, false, true);
     if !spec.tie_embeddings {
         push("lm_head.weight".into(), vec![v, d], normal, true, true);
     }
@@ -368,11 +497,11 @@ mod tests {
             (&b.k_proj, "blocks.1.mixer.k_proj.weight"),
             (&b.v_proj, "blocks.1.mixer.v_proj.weight"),
             (&b.o_proj, "blocks.1.mixer.o_proj.weight"),
-            (&b.q_norm, "blocks.1.mixer.q_norm.weight"),
-            (&b.k_norm, "blocks.1.mixer.k_norm.weight"),
-            (&b.gate_w, "blocks.1.mixer.gate.weight"),
-            (&b.gate_b, "blocks.1.mixer.gate.bias"),
-            (&b.vr_lambda, "blocks.1.mixer.vr_lambda"),
+            (b.q_norm.as_ref().unwrap(), "blocks.1.mixer.q_norm.weight"),
+            (b.k_norm.as_ref().unwrap(), "blocks.1.mixer.k_norm.weight"),
+            (b.gate_w.as_ref().unwrap(), "blocks.1.mixer.gate.weight"),
+            (b.gate_b.as_ref().unwrap(), "blocks.1.mixer.gate.bias"),
+            (b.vr_lambda.as_ref().unwrap(), "blocks.1.mixer.vr_lambda"),
             (&b.norm2, "blocks.1.norm2.weight"),
             (&b.ffn_gate, "blocks.1.ffn.gate.weight"),
             (&b.ffn_up, "blocks.1.ffn.up.weight"),
@@ -491,5 +620,42 @@ mod tests {
         assert!(ModelParams::from_flat(&spec, vec![0u8; n - 1]).is_err());
         assert!(ModelParams::from_flat(&spec, vec![0u8; n + 1]).is_err());
         assert!(ModelParams::from_flat(&spec, vec![0u8; n]).is_ok());
+    }
+
+    #[test]
+    fn hf_architectures_emit_hf_tensor_names_and_round_trip_flat() {
+        for (spec, expected_block_params, has_qkv_bias) in [
+            (ModelSpec::llama_tiny(), 9, false),
+            (ModelSpec::qwen2_tiny(), 12, true),
+            (ModelSpec::mistral_tiny(), 9, false),
+        ] {
+            assert_eq!(block_param_count(&spec), expected_block_params);
+            let rows = param_table(&spec).unwrap();
+            assert_eq!(rows.len(), param_count(&spec).unwrap());
+            assert_eq!(rows[0].name, "model.embed_tokens.weight");
+            assert_eq!(rows[1].name, "model.layers.0.input_layernorm.weight");
+            let names: Vec<String> = rows.iter().map(|r| r.name.clone()).collect();
+            assert_eq!(
+                names
+                    .iter()
+                    .any(|n| n == "model.layers.0.self_attn.q_proj.bias"),
+                has_qkv_bias
+            );
+            assert!(names
+                .iter()
+                .any(|n| n == "model.layers.0.mlp.gate_proj.weight"));
+            assert!(names.iter().any(|n| n == "model.norm.weight"));
+            assert_eq!(
+                names.iter().any(|n| n == "lm_head.weight"),
+                !spec.tie_embeddings
+            );
+
+            let structured = ModelParams::from_flat(&spec, names.clone()).unwrap();
+            assert_eq!(structured.blocks[0].q_bias.is_some(), has_qkv_bias);
+            assert!(structured.blocks[0].q_norm.is_none());
+            assert!(structured.blocks[0].gate_w.is_none());
+            assert!(structured.blocks[0].vr_lambda.is_none());
+            assert_eq!(structured.into_flat(), names);
+        }
     }
 }

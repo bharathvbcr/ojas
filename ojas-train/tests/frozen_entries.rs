@@ -81,7 +81,9 @@ fn run<P: StepProvider>(
 ) -> TrainResult {
     Trainer::new(provider, config(steps, checkpoint))
         .train(
-            &mut NextToken::new(1).expect("objective"),
+            &mut NextToken::new(1)
+                .expect("objective")
+                .with_shard_digest("f".repeat(64)),
             batches(n_batches).into_iter().map(Ok::<_, TrainError>),
             &MonotonicClock::new(),
             resume,
@@ -399,7 +401,9 @@ fn across_epochs_every_loaded_context_is_one_the_checkpoint_was_saved_under() {
     cfg.epochs = 3;
     let r = Trainer::new(&mut p, cfg)
         .train_epochs(
-            &mut NextToken::new(1).expect("objective"),
+            &mut NextToken::new(1)
+                .expect("objective")
+                .with_shard_digest("f".repeat(64)),
             |epoch| {
                 Ok(EpochSource {
                     batches: batches(2 + epoch)

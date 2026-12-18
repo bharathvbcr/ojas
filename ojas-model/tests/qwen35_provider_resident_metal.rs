@@ -20,7 +20,7 @@ use ojas_model::qwen35::adapters::{QuantStorage, QuantizerRecord};
 use ojas_model::qwen35::{
     lora_targets, BaseStorageKind, DeviceHooks, LoraInit, OpenConfig, TapeStepProvider, LORA_KINDS,
 };
-use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
+use ojas_model::ActivationCheckpoint;
 use ojas_train::step::{AdamWConfig, BankMode, RowTargets, SequenceJob, StepError, StepProvider};
 use qwen35_common::lora::*;
 use qwen35_common::*;
@@ -36,18 +36,16 @@ fn hooks() -> DeviceHooks<MetalBackend> {
 }
 
 fn cfg(path: &Path, record: QuantizerRecord, activations: ActivationCheckpoint) -> OpenConfig {
-    OpenConfig {
-        spec: spec(),
-        prefix: PREFIX.to_string(),
-        base_path: path.to_path_buf(),
-        base_file: None,
-        base_id: identity_of(path, Some(record)),
-        linears: DType::Bf16,
-        table: DType::Bf16,
-        widest: 16,
-        chunk: DEFAULT_CE_CHUNK,
-        activations,
-    }
+    OpenConfig::new(
+        spec(),
+        PREFIX.to_string(),
+        path.to_path_buf(),
+        identity_of(path, Some(record)),
+        16,
+    )
+    .with_linears(DType::Bf16)
+    .with_table(DType::Bf16)
+    .with_activations(activations)
 }
 
 fn init(twin: &Path) -> LoraInit {
