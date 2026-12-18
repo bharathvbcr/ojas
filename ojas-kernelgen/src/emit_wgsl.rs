@@ -124,6 +124,7 @@ pub fn emit_wgsl(specs: &[KernelSpec]) -> String {
                  if (e > 0.0) { return 0.0; }\n\
                  return gen_inf();\n\
              }\n\
+             if (e == 3.0) { return (x * x) * x; }\n\
              if (x < 0.0) {\n\
                  let tr = trunc(e);\n\
                  if (e != tr) { return gen_nan(); }\n\

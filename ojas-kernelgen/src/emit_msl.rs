@@ -105,6 +105,7 @@ pub fn emit_msl(specs: &[KernelSpec]) -> String {
              if (e == 1.0f) return x;\n\
              if (e == 2.0f) return x * x;\n\
              if (x == 0.0f) return (e > 0.0f) ? 0.0f : INFINITY;\n\
+             if (e == 3.0f) return (x * x) * x;\n\
              if (x < 0.0f) {\n\
                  float tr = trunc(e);\n\
                  if (e != tr) return NAN;\n\

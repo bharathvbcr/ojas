@@ -106,6 +106,7 @@ if (x == 0.0) {
 if (e > 0.0) { return 0.0; }
 return gen_inf();
 }
+if (e == 3.0) { return (x * x) * x; }
 if (x < 0.0) {
 let tr = trunc(e);
 if (e != tr) { return gen_nan(); }

@@ -87,6 +87,7 @@ if (e == 0.0f) return 1.0f;
 if (e == 1.0f) return x;
 if (e == 2.0f) return x * x;
 if (x == 0.0f) return (e > 0.0f) ? 0.0f : INFINITY;
+if (e == 3.0f) return (x * x) * x;
 if (x < 0.0f) {
 float tr = trunc(e);
 if (e != tr) return NAN;
