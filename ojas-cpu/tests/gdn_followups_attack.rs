@@ -5,9 +5,11 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use ojas_core::backend_contract::{
+    sdpa_scale, GDN_CHECKPOINT_TOKENS, GDN_L2NORM_EPS, RMS_NORM_EPS,
+};
 use ojas_core::{
-    exp_exact, sdpa_scale, BackendFloat, BackendModule, Budget, GdnInputs, Numerics, OjasError,
-    Tensor, GDN_CHECKPOINT_TOKENS, GDN_L2NORM_EPS, RMS_NORM_EPS,
+    exp_exact, BackendFloat, BackendModule, Budget, GdnInputs, Numerics, OjasError, Tensor,
 };
 use ojas_cpu::CpuBackend;
 
@@ -239,6 +241,7 @@ fn inputs(c: &Case) -> GdnInputs<'_> {
         g: &c.g,
         beta: &c.beta,
         initial_state: c.s0.as_ref(),
+        cu_seqlens: None,
     }
 }
 
@@ -953,6 +956,7 @@ fn empty_and_mismatched_shapes_do_not_panic() {
                 g: &g,
                 beta: &beta,
                 initial_state: None,
+                cu_seqlens: None,
             })
             .map(|_| ())
     });
@@ -967,6 +971,7 @@ fn empty_and_mismatched_shapes_do_not_panic() {
                 g: &g,
                 beta: &beta,
                 initial_state: None,
+                cu_seqlens: None,
             })
             .map(|_| ())
     });
@@ -986,6 +991,7 @@ fn empty_and_mismatched_shapes_do_not_panic() {
                 g: &g,
                 beta: &beta,
                 initial_state: None,
+                cu_seqlens: None,
             })
         }));
         let err = got
@@ -1005,6 +1011,7 @@ fn empty_and_mismatched_shapes_do_not_panic() {
             g: &g,
             beta: &beta,
             initial_state: None,
+            cu_seqlens: None,
         })
     }));
     let err = got.expect("Dv=0 panicked").expect_err("Dv=0 Ok");

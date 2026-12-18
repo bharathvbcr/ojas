@@ -51,9 +51,12 @@ pub mod step_provider;
 
 pub use forward::{
     bind, bind_frozen, bind_frozen_base, forward_hidden, forward_hidden_cached,
-    forward_hidden_lora, forward_hidden_lora_base, forward_loss, forward_loss_lora,
-    forward_loss_lora_base, gather_rows, precompute_norms, LoraForward, Qwen35CacheStep,
-    Qwen35HybridCache, Qwen35LayerCache, Qwen35LayerNorms, Qwen35Norms, Qwen35Tables, RightPadded,
+    forward_hidden_lora, forward_hidden_lora_base, forward_hidden_packed,
+    forward_hidden_packed_lora, forward_hidden_packed_lora_base, forward_loss, forward_loss_lora,
+    forward_loss_lora_base, forward_loss_packed, forward_loss_packed_lora,
+    forward_loss_packed_lora_base, gather_rows, precompute_norms, LoraForward, PackedSegments,
+    Qwen35CacheSnapshot, Qwen35CacheStep, Qwen35HybridCache, Qwen35LayerCache, Qwen35LayerNorms,
+    Qwen35Norms, Qwen35Tables, RightPadded,
 };
 pub use params::{
     deinterleave_affine, fuse_grads, hf_tensors, load_hf, load_hf_affine_pinned, load_hf_pinned,

@@ -1,12 +1,12 @@
 [package]
 name = "ojas-simd"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 rust-version.workspace = true
-publish = true
+publish.workspace = true
 readme = "README.md"
 description = "Fast-tier f32 GEMM: NEON and AVX2+FMA micro-kernels, portable mul_add fallback, optional Accelerate or CBLAS."
 keywords = ["simd", "gemm", "neon", "avx2", "ojas"]

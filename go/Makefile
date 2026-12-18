@@ -18,11 +18,10 @@ endif
 .PHONY: engine test test-prebuilt test-artifact
 
 engine:
-	cd .. && cargo build -p ojas-gusset-engine
-	../scripts/strip_bitcode.sh ../target/debug/libgusset.a ../target/gusset-stage/debug/libgusset.a
+	$(GO) run ./cmd/ojas-fetch-lib -build-local -print-pkg-config-path >/dev/null
 
-test: engine
-	PKG_CONFIG_PATH="$(PC_DIR)" $(GO) test -a -tags gusset_pkgconfig -count=1 -timeout 20m ./...
+test:
+	$(GO) run ./cmd/ojas-fetch-lib -build-local -- $(GO) test -a -tags gusset_pkgconfig -count=1 -timeout 20m ./...
 
 test-prebuilt:
 	$(GO) run ./cmd/ojas-fetch-lib -- $(GO) test -tags gusset_pkgconfig -count=1 -timeout 20m ./...

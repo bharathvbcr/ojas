@@ -7,18 +7,18 @@ Conventions. Paths are relative to the ojas repo root. Line numbers were read at
 
 ## Map of the workspace
 
-The workspace members are listed in `Cargo.toml:3-28` (24 crates). The ones this page covers:
+The workspace members are listed in `Cargo.toml:3-34` (30 crates). The ones this page covers:
 
 | Layer | Crates |
 | :--- | :--- |
 | Umbrella facade | `ojas` (`ojas::prelude::*`, opt-in GPU features) |
 | Frozen API, no kernels | `ojas-core` (`#![forbid(unsafe_code)]`, std only: `ojas-core/src/lib.rs:1-9`) |
 | Backends | `ojas-cpu` (Exact reference), `ojas-simd` (Fast GEMM), `ojas-metal`, `ojas-wgpu`, `ojas-hip` |
-| Autograd, neural modules, models, training | `ojas-autograd`, `ojas-nn`, `ojas-model`, `ojas-train`, `ojas-qwen35` |
+| Autograd, neural modules, models, training, distributed | `ojas-autograd`, `ojas-nn`, `ojas-dist`, `ojas-model`, `ojas-train`, `ojas-qwen35` |
 | Serving | `ojas-infer` |
 | Data and IO | `ojas-data`, `ojas-io` |
 | Host boundary | `ojas-capi`, `ojas-gusset-engine`, `go/` |
-| Extras | `ojas-cluster`, `ojas-oracle`, `ojas-device`, `ojas-kernels`, `ojas-test-support`, `xtask` |
+| Extras | `ojas-calibrate`, `ojas-cluster`, `ojas-oracle`, `ojas-device`, `ojas-kernels`, `ojas-test-support`, `xtask` |
 
 Running things (commands that exist in the repo): the per-crate form is `cargo test -p <crate> --release --no-fail-fast -- --test-threads=1` (`README.md:417`); the lint gate is `cargo clippy --workspace --all-targets -- -D warnings` (`README.md:482`); Go is `go test -a -tags gusset_pkgconfig ./...` with `PKG_CONFIG_PATH` pointing at the `.pc` directory (`.github/workflows/test.yml:226`). On a machine without a Metal 4 GPU, `README.md:485` documents `OJAS_ALLOW_NO_GPU=1`, which turns a GPU backend that cannot open into a printed SKIP; never set it when reporting GPU results. For test counts and run provenance see [status.md](../status.md) and [docs/data/test-runs.json](../data/test-runs.json); this page quotes none of them.
 
@@ -34,7 +34,7 @@ Running things (commands that exist in the repo): the per-crate form is `cargo t
 | `BACKEND_METHODS` (the op-name list a unit test keeps in step with the trait) | `ojas-core/src/backend.rs:3090`, test at `:4436` |
 | `Tensor`, `Tensor::zeros`, `Tensor::from_f32`, `Tensor::reshape` | `ojas-core/src/tensor.rs:116`, `:423`, `:506`, `:1646` |
 | `Budget`, `Budget::new` (byte cap; every allocation is charged) | `ojas-core/src/budget.rs:19`, `:81` |
-| `DType` (F32, Bf16, F16, U32) | `ojas-core/src/dtype.rs:5` |
+| `DType` (<!--xtask:dtype.plain_list-->F32, Bf16, F16, U32, F64, I8, I16, I32, I64, U8, Bool, Fp8E4M3, Fp8E5M2<!--/xtask-->) | `ojas-core/src/dtype.rs` |
 | `CpuBackend`, `CpuBackend::with_threads`, `with_numerics` | `ojas-cpu/src/backend.rs:109`, `:126`, `:135` |
 | `MetalBackend::new` (macOS with the `metal` feature only) | `ojas-metal/src/backend.rs:283`, gate at `ojas-metal/src/lib.rs:45-46` |
 
@@ -65,12 +65,12 @@ Depth: [ojas-core README](../../ojas-core/README.md), [dtype-policy.md](../dtype
 
 | Tier | Contract | Source |
 | :--- | :--- | :--- |
-| `Numerics::Exact` (the enum and trait default, not the backends' starting tier; opt in with `CpuBackend::with_numerics(Numerics::Exact)`, `ojas-cpu/src/backend.rs:135`) | Reductions in ascending index order in f32, no fused multiply-add, bits independent of thread count. `ln` still comes from the platform libm, so a loss matches across thread counts, not across platforms. | `ojas-core/src/backend.rs:27-45` |
-| `Numerics::Fast` | May fuse, use SIMD or a vendor BLAS, reorder inside a reduction; bits still independent of thread count; compared to Exact at a stated tolerance. | `ojas-core/src/backend.rs:27-45` |
+| `Numerics::Fast` (the enum default `Numerics::default()`, `BackendCore::numerics()` trait default, and every concrete backend's starting tier) | May fuse, use SIMD or a vendor BLAS, reorder inside a reduction; bits still independent of thread count; compared to Exact at a stated tolerance. | `ojas-core/src/backend.rs:68-73` |
+| `Numerics::Exact` (opt in with `.with_numerics(Numerics::Exact)`) | Reductions in ascending index order in f32, no fused multiply-add, bits independent of thread count. `ln` still comes from the platform libm, so a loss matches across thread counts, not across platforms. Strict: any backend reporting `Numerics::Exact` refuses non-exact ops with `OjasError::Unsupported` instead of silently running fast kernels. | `ojas-core/src/backend.rs:68-73` |
 
-`GemmProvider::select(numerics, backend)` (`ojas-core/src/backend.rs:56`, `:83`) maps the pair to an implementation: Exact picks the CPU reference or tessl's fixed-order Metal GEMM; Fast picks Accelerate on macOS CPU, tessl TensorOps on Metal, a portable tile elsewhere. Accelerate, MPS and MLX never serve Exact. `BackendCore::numerics` (`ojas-core/src/backend.rs:948`) reports a backend's tier: the trait default is Exact (and so is `Numerics::default()`, `ojas-core/src/backend.rs:40-45`), but the concrete backends start at Fast: `CpuBackend::new` and `with_threads` (`ojas-cpu/src/backend.rs:116-131`) and `MetalBackend` (`ojas-metal/src/backend.rs:301`). Opt in to the reference tier with `.with_numerics(Numerics::Exact)` (`ojas-cpu/src/backend.rs:135`).
+`GemmProvider::select(numerics, backend)` (`ojas-core/src/backend.rs:135-190`) maps the pair to an implementation: Exact picks the CPU reference or tessl's fixed-order Metal GEMM; Fast picks Accelerate on macOS CPU, tessl TensorOps on Metal, a portable tile elsewhere. Accelerate, MPS and MLX never serve Exact. `Numerics::default()`, `BackendCore::numerics()` (`ojas-core/src/backend.rs:1037-1048`), `CpuBackend::new` / `with_threads` (`ojas-cpu/src/backend.rs:140-156`), `MetalBackend::new` (`ojas-metal/src/backend.rs`), and `WgpuBackend` all default to `Numerics::Fast`. Opt in to strict bit-reproducible execution with `.with_numerics(Numerics::Exact)` (full op coverage on `CpuBackend`; on `MetalBackend`, strict `Exact` covers `METAL_EXACT_OPS` and fails closed with `OjasError::Unsupported` on all other compute ops). To benchmark Metal's fixed-order GEMMs while allowing other ops to run fast, opt in explicitly with `MetalBackend::with_fixed_order_gemm()` (`MetalNumerics::FixedOrderGemm`, which reports `BackendCore::numerics() == Numerics::Fast`). In the C/Go loader (`LoadOptions.Numerics`), `NumericsDefault` and `NumericsFast` work on CPU, Metal, and wgpu, while `NumericsExact` is CPU-only.
 
-**bf16 autocast.** `Autocast<B>` (`ojas-core/src/autocast.rs`) wraps any `Backend` (including the private, optional `ojas-cuda` sibling's `CudaBackend`; `ojas` itself never depends on `ojas-cuda`). `Autocast<B>` implements `Clone` whenever `B: Clone`, sharing the same per-thread region stack via `Arc`. `AutocastMode` supports `Off` and `Bf16` only (there is no `F16` mode). `autocast_region(AutocastMode::Bf16)` (`ojas-core/src/backend.rs`) returns an `AutocastGuard` (`ojas-core/src/autocast.rs`); while it is alive, matmul-class ops on that thread round untagged f32 operands and activation outputs:
+**Mixed-precision autocast.** `Autocast<B>` (`ojas-core/src/autocast.rs`) wraps any `Backend` (including the private, optional `ojas-cuda` sibling's `CudaBackend`; `ojas` itself never depends on `ojas-cuda`). `Autocast<B>` implements `Clone` whenever `B: Clone`, sharing the same per-thread region stack via `Arc`. `AutocastMode` supports <!--xtask:autocast_mode.code_list-->`Off`, `Bf16`, `F16`, and `Fp8`<!--/xtask-->. `autocast_region(AutocastMode::Bf16)` (`ojas-core/src/backend.rs`) returns an `AutocastGuard` (`ojas-core/src/autocast.rs`); while it is alive, matmul-class ops on that thread round untagged f32 operands and activation outputs:
 - On backends where `BackendCore::native_bf16_compute()` is `true`, ops that accept `Bf16` operands allocate 2-byte `DType::Bf16` copies via `to_bf16` (cutting saved activation memory in half).
 - On backends where `native_bf16_compute()` is `false` (CPU and wgpu), copies stay 4-byte rounded `F32` tensors via `cast_bf16` so those backends avoid double 2-byte plus 4-byte widening scratch.
 
@@ -98,7 +98,7 @@ The trainer applies the same switch from config: `TrainConfig::autocast` (`ojas-
 - `autocast_region(Bf16)` on a bare backend is `OjasError::Unsupported`: only `Autocast` owns the region stack (`ojas-core/src/backend.rs:1174-1190`). Wrap first.
 - The guard is not `Send`, and a region is a per-thread stack shared across an `Autocast` value and its clones, not a process global (`ojas-core/src/autocast.rs`). Bind the guard (`#[must_use]`); dropping guards out of order removes only the dropped guard's own frame without poisoning the wrapper.
 - Norms, embeddings, the loss, the optimizer and the gated delta rule stay f32 inside a region (`ojas-core/src/autocast.rs:11-13`). A bf16 region does not make a model "a bf16 model".
-- Exact is not exact everywhere: on Metal only the linear products and `conv2d_forward` GEMMs honour it (`ojas-core/src/backend.rs:944-947`), and the Apple GPU flushes subnormals to zero, so CPU-Exact bit identity holds only when no value is subnormal (`ojas-core/src/backend.rs:59-65`).
+- Strict `Numerics::Exact` on Metal covers only `METAL_EXACT_OPS` (`linear_*` and non-depthwise `conv2d_forward`) and refuses all other compute ops with `OjasError::Unsupported`; use `CpuBackend::with_numerics(Numerics::Exact)` for full Exact op coverage, or `MetalBackend::with_fixed_order_gemm()` for explicit partial fixed-order GEMM mode (which reports `Numerics::Fast`). The Apple GPU fixed-order GEMMs also flush subnormals to zero, so CPU-Exact bit identity holds only when no value is subnormal (`ojas-core/src/backend.rs:147-153`).
 
 Depth: [dtype-policy.md](../dtype-policy.md), [bench-gpu-vs-torch.md](../bench-gpu-vs-torch.md), [ojas-simd README](../../ojas-simd/README.md) (the Fast tier).
 

@@ -32,6 +32,7 @@
 //! checkpoint that resumes the exact trajectory (the consumed digest of the skipped prefix must
 //! match), and the three termination reasons.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
@@ -49,10 +50,10 @@ use super::run_control::{
     cursor_digest, hex, Clock, ConsumedPrefix, LossLog, LossPoint, RunClock, RunControlError,
     WallClockCap,
 };
-use super::schedule::{Decay, LrSchedule, ScheduleError};
+use super::schedule::{Decay, DecayJson, LrSchedule, LrScheduleJson, ScheduleError};
 use super::step::{
-    AdamWHyper, BankMode, CheckpointContext, ParamSpec, RowTargets, SequenceJob, StepError,
-    StepProvider,
+    AdamWConfig, BankMode, CheckpointContext, PackedSequenceJob, ParamSpec, RowTargets,
+    SequenceJob, StepError, StepProvider,
 };
 
 /// `run_control.MAX_GRAD_ACCUM`.
@@ -435,6 +436,26 @@ pub struct MicroBatchPlan {
     pub counts: BatchCounts,
 }
 
+/// A borrowed packed multi-sequence plan that avoids cloning tokens/targets when the
+/// [`StepProvider`] supports packed execution ([`StepProvider::supports_packed`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PackedBatchPlan<'a> {
+    /// Borrowed concatenated input token ids.
+    pub tokens: &'a [u32],
+    /// Optional explicit scored token positions in `0..tokens.len()`.
+    /// When `None`, every position `0..targets.len()` is scored.
+    pub positions: Option<Vec<u32>>,
+    /// Concatenated target token ids aligned with `positions` (or `0..tokens.len()` when
+    /// `positions` is `None`).
+    pub targets: Cow<'a, [u32]>,
+    /// Cumulative segment boundary offsets (`[0, ..., tokens.len()]`).
+    pub cu_seqlens: Cow<'a, [u32]>,
+    /// Loss scale applied to every scored row in this packed micro-batch.
+    pub row_scale: f32,
+    /// Row and token counts contributed by this micro-batch.
+    pub counts: BatchCounts,
+}
+
 /// A micro-batch's loss and its named channels (Lappi: `letter`, `span`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MicroLoss {
@@ -456,6 +477,16 @@ pub trait Objective {
 
     /// Plan one micro-batch. Called once per batch, before any of its sequences runs.
     fn plan(&mut self, batch: &Self::Batch) -> Result<MicroBatchPlan, TrainError>;
+
+    /// Optional borrowed packed multi-sequence plan. When [`StepProvider::supports_packed`] is
+    /// true and this returns `Ok(Some(..))`, [`train`] executes the entire micro-batch in a
+    /// single [`StepProvider::accumulate_packed`] call without cloning token/target buffers.
+    fn plan_packed<'b>(
+        &mut self,
+        _batch: &'b Self::Batch,
+    ) -> Result<Option<PackedBatchPlan<'b>>, TrainError> {
+        Ok(None)
+    }
 
     /// Plan one micro-batch by value, avoiding cloning batch vectors when possible.
     /// Defaults to delegating to [`Objective::plan`].
@@ -594,7 +625,7 @@ pub struct CheckpointPolicy {
 
 /// Everything about a run that is recipe rather than data.
 #[derive(Debug, Clone, PartialEq)]
-pub struct TrainConfig {
+pub struct LappiTrainConfig {
     /// Schedule (`schedule`).
     pub schedule: LrSchedule,
     /// Cap (`cap`).
@@ -916,7 +947,7 @@ pub fn train<P, O, I>(
     provider: &mut P,
     objective: &mut O,
     batches: I,
-    cfg: &TrainConfig,
+    cfg: &LappiTrainConfig,
     clock: &dyn Clock,
     resume: Option<ResumeState>,
     hooks: &mut Hooks<'_>,
@@ -949,7 +980,7 @@ pub fn train_with_table<P, O, I>(
     provider: &mut P,
     objective: &mut O,
     batches: I,
-    cfg: &TrainConfig,
+    cfg: &LappiTrainConfig,
     rule: TableRule<'_>,
     clock: &dyn Clock,
     resume: Option<ResumeState>,
@@ -982,7 +1013,7 @@ pub fn train_with_after_step<P, O, I>(
     provider: &mut P,
     objective: &mut O,
     batches: I,
-    cfg: &TrainConfig,
+    cfg: &LappiTrainConfig,
     rule: TableRule<'_>,
     clock: &dyn Clock,
     resume: Option<ResumeState>,
@@ -1012,7 +1043,7 @@ fn train_core<P, O, I>(
     provider: &mut P,
     objective: &mut O,
     batches: I,
-    cfg: &TrainConfig,
+    cfg: &LappiTrainConfig,
     rule: TableRule<'_>,
     clock: &dyn Clock,
     resume: Option<ResumeState>,
@@ -1091,7 +1122,7 @@ where
     let lr_scale: Vec<f64> = provider_rows.iter().map(|e| e.lr_scale).collect();
     let weight_decay: Vec<f64> = provider_rows.iter().map(|e| e.weight_decay).collect();
     let host_rows = host_rows.to_vec();
-    // One AdamWHyper serves every entry, so eps and the betas must be one value across the table.
+    // One AdamWConfig serves every entry, so eps and the betas must be one value across the table.
     let Some(first) = table.first() else {
         return Err(TrainError::Refused(
             "the model has no parameters to train".into(),
@@ -1295,6 +1326,7 @@ where
     let mut first_in_group = true;
     let mut last_checkpoint: Option<PathBuf> = None;
     let mut eta_projected_s: Option<f64> = None;
+    let mut packed_positions: Vec<u32> = Vec::new();
     let termination;
 
     loop {
@@ -1342,9 +1374,83 @@ where
         consumed_in_epoch += 1;
 
         let width = provider.hidden_size();
-        if cfg.grad_accum > 1 && objective.host_ref().is_none() && first_in_group {
+        let packed_plan = if provider.supports_packed() {
+            objective.plan_packed(&batch)?
+        } else {
+            None
+        };
+        let use_packed = match &packed_plan {
+            Some(p) => {
+                p.cu_seqlens.len() > 2
+                    || !(cfg.grad_accum > 1 && objective.host_ref().is_none() && first_in_group)
+            }
+            None => false,
+        };
+        if use_packed {
+            let packed_plan = packed_plan.unwrap();
+            if first_in_group {
+                if let Some(h) = objective.host() {
+                    h.zero_grads();
+                }
+            }
+            let mode = if first_in_group {
+                BankMode::Overwrite
+            } else {
+                BankMode::Add
+            };
+            first_in_group = false;
+            let positions_slice: &[u32] = if let Some(ref pos) = packed_plan.positions {
+                pos.as_slice()
+            } else {
+                let n_targets = packed_plan.targets.len();
+                if packed_positions.len() < n_targets {
+                    let start = packed_positions.len();
+                    packed_positions.reserve(n_targets - start);
+                    for p in start..n_targets {
+                        packed_positions.push(u32::try_from(p).map_err(|_| {
+                            TrainError::Refused(format!(
+                                "batch {index}: {n_targets} rows overflow u32"
+                            ))
+                        })?);
+                    }
+                }
+                &packed_positions[..n_targets]
+            };
+            let job = PackedSequenceJob {
+                tokens: packed_plan.tokens,
+                cu_seqlens: &packed_plan.cu_seqlens,
+                rows: RowTargets {
+                    positions: positions_slice,
+                    targets: &packed_plan.targets,
+                    scale: packed_plan.row_scale,
+                },
+                hidden_at: &[],
+            };
+            let sum = provider.accumulate_packed(&job, mode, None)?;
+            let batch_counts = packed_plan.counts;
+            let row_sums = [sum];
+            let loss = objective.close(&row_sums)?;
+            let where_ = format!("epoch {}, batch {index}", cfg.epoch);
+            if !loss.total.is_finite() {
+                return Err(TrainError::NonFinite(format!(
+                    "the step returned a non-finite loss {} at {where_}. A run that keeps going trains on \
+                     NaN gradients; this step was not applied and no moment moved",
+                    loss.total
+                )));
+            }
+            if let Some((name, v)) = loss.channels.iter().find(|(_, v)| !v.is_finite()) {
+                return Err(TrainError::NonFinite(format!(
+                    "non-finite {name} loss {v} at {where_}"
+                )));
+            }
+            group.losses.push(loss.total);
+            group.channels.push(loss.channels);
+            micro_batches += 1;
+            counts.add(&batch_counts);
+        } else if cfg.grad_accum > 1 && objective.host_ref().is_none() && first_in_group {
             // Pull and plan the full accumulation group so sequences of equal width across
             // micro-batches can coalesce into multi-row passes through `accumulate_batch`.
+            drop(packed_plan);
             let accum_n = cfg.grad_accum as usize;
             let mut plans: Vec<(u64, MicroBatchPlan)> = Vec::with_capacity(accum_n);
             let first_plan = objective.plan_owned(batch)?;
@@ -1556,6 +1662,7 @@ where
                 }
             }
         } else {
+            drop(packed_plan);
             let plan = objective.plan_owned(batch)?;
             if plan.sequences.is_empty() {
                 return Err(TrainError::Refused(format!(
@@ -1689,12 +1796,13 @@ where
         let coef = recipe::clip_coefficient(sq, cfg.max_grad_norm).map_err(|e| {
             TrainError::NonFinite(format!("at {where_}: {e}; this step was not applied"))
         })?;
-        let hyper = AdamWHyper {
+        let hyper = AdamWConfig {
             lr,
             beta1,
             beta2,
             eps,
             grad_scale: coef,
+            weight_decay: 0.0,
         };
         let t = optimizer_step + 1;
         // One snapshot of the host tensors serves the shape check, the refusal check and the
@@ -1908,7 +2016,7 @@ pub fn train_epochs<P, O, I, F>(
     provider: &mut P,
     objective: &mut O,
     source: F,
-    cfg: &TrainConfig,
+    cfg: &LappiTrainConfig,
     clock: &dyn Clock,
     resume: Option<ResumeState>,
     hooks: &mut Hooks<'_>,
@@ -1938,7 +2046,7 @@ pub fn train_epochs_with_table<P, O, I, F>(
     provider: &mut P,
     objective: &mut O,
     mut source: F,
-    cfg: &TrainConfig,
+    cfg: &LappiTrainConfig,
     rule: TableRule<'_>,
     clock: &dyn Clock,
     resume: Option<ResumeState>,

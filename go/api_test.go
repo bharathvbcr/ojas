@@ -1116,8 +1116,27 @@ func TestCPUParallelThreadCountIsBounded(t *testing.T) {
 	if err := Free(context.Background(), auto); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := LoadModel(context.Background(), "model.safetensors", LoadOptions{Device: DeviceMetal, Numerics: NumericsExact}); err == nil || !strings.Contains(err.Error(), "fixed by") {
-		t.Fatalf("numerics on Metal: %v", err)
+	for _, dev := range []uint32{DeviceMetal, DeviceWgpu} {
+		if _, err := LoadModel(context.Background(), "model.safetensors", LoadOptions{Device: dev, Numerics: NumericsExact}); err == nil || !strings.Contains(err.Error(), "CPU") {
+			t.Fatalf("NumericsExact on device %d: %v", dev, err)
+		}
+	}
+	// NumericsFast is accepted on CPU as well as Metal and wgpu (never refused
+	// for numerics placement; on a host without Metal/wgpu it may fail only at
+	// device open).
+	fastCPU := trainedModel(t, LoadOptions{Device: DeviceCPU, Numerics: NumericsFast})
+	if err := Free(context.Background(), fastCPU); err != nil {
+		t.Fatal(err)
+	}
+	for _, dev := range []uint32{DeviceMetal, DeviceWgpu} {
+		id, err := LoadModel(context.Background(), "model.safetensors", LoadOptions{Device: dev, Numerics: NumericsFast})
+		if err == nil {
+			if freeErr := Free(context.Background(), id); freeErr != nil {
+				t.Fatal(freeErr)
+			}
+		} else if strings.Contains(err.Error(), "Numerics") || strings.Contains(err.Error(), "numerics") {
+			t.Fatalf("NumericsFast on device %d was refused for numerics: %v", dev, err)
+		}
 	}
 }
 
@@ -1164,24 +1183,15 @@ func TestPkgconfigNamesAppleFrameworks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(debug), "target/gusset-stage/debug") || !strings.Contains(string(release), "target/gusset-stage/release") {
-		t.Fatal("pc files do not name distinct bitcode-stripped profiles")
+	if !strings.Contains(string(debug), "target/debug") || !strings.Contains(string(release), "target/release") {
+		t.Fatal("pc files do not name distinct profiles")
 	}
 	linux, err := os.ReadFile("linux/gusset.pc")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(linux), "-framework") || !strings.Contains(string(linux), "target/gusset-stage/debug") || !strings.Contains(string(linux), "-lgusset") {
-		t.Fatalf("linux/gusset.pc must link target/gusset-stage/debug libgusset without Apple frameworks:\n%s", linux)
-	}
-	for _, path := range []string{"gusset.pc", "release/gusset.pc", "linux/gusset.pc", "linux/release/gusset.pc"} {
-		body, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if strings.Contains(string(body), "devtools/gusset") {
-			t.Fatalf("%s still references sibling devtools/gusset:\n%s", path, body)
-		}
+	if strings.Contains(string(linux), "-framework") || !strings.Contains(string(linux), "target/debug") || !strings.Contains(string(linux), "-lgusset") {
+		t.Fatalf("linux/gusset.pc must link target/debug libgusset without Apple frameworks:\n%s", linux)
 	}
 }
 

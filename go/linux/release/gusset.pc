@@ -1,6 +1,6 @@
 prefix=${pcfiledir}/../../..
-libdir=${prefix}/target/gusset-stage/release
-includedir=${pcfiledir}/../../include
+libdir=${prefix}/target/release
+includedir=${prefix}/ffi/gusset/internal/ffi
 
 Name: gusset
 Description: ojas umbrella staticlib (libgusset.a), Linux, release profile

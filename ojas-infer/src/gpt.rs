@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use crate::cache::{append, run_pieces, run_pieces_batch, Kv, Ring};
+use crate::cache::{append, run_pieces, run_pieces_batch, Kv, KvCacheDType, Ring};
 use crate::decode::{self, check_batch_tokens, check_token, Forward, ForwardBatch};
 use crate::sample::GenerateConfig;
 use ojas_core::{BackendCore, Budget, DType, Numerics, OjasError, Tensor};
@@ -133,6 +133,7 @@ pub(crate) fn check_params(
 pub struct KvCache {
     n_kv_head: usize,
     head_dim: usize,
+    kv_dtype: KvCacheDType,
     kv: Kv,
     finished: Vec<bool>,
 }
@@ -147,7 +148,27 @@ impl KvCache {
         max_len: usize,
         budget: &Budget,
     ) -> Result<Self, OjasError> {
-        Self::new_batched(1, n_layer, n_kv_head, head_dim, max_len, budget)
+        Self::new_batched_with_dtype(
+            1,
+            n_layer,
+            n_kv_head,
+            head_dim,
+            max_len,
+            KvCacheDType::F32,
+            budget,
+        )
+    }
+
+    /// Like [`Self::new`], storing KV tensors in `kv_dtype` (`F32`, `Bf16`, or `Fp8E4m3`).
+    pub fn new_with_dtype(
+        n_layer: usize,
+        n_kv_head: usize,
+        head_dim: usize,
+        max_len: usize,
+        kv_dtype: KvCacheDType,
+        budget: &Budget,
+    ) -> Result<Self, OjasError> {
+        Self::new_batched_with_dtype(1, n_layer, n_kv_head, head_dim, max_len, kv_dtype, budget)
     }
 
     /// `n_layer` layers of `[batch_size, max_len, n_kv_head, head_dim]`
@@ -160,12 +181,34 @@ impl KvCache {
         max_len: usize,
         budget: &Budget,
     ) -> Result<Self, OjasError> {
+        Self::new_batched_with_dtype(
+            batch_size,
+            n_layer,
+            n_kv_head,
+            head_dim,
+            max_len,
+            KvCacheDType::F32,
+            budget,
+        )
+    }
+
+    /// [`Self::new_batched`] storing KV tensors in `kv_dtype` (`F32`, `Bf16`, or `Fp8E4m3`).
+    pub fn new_batched_with_dtype(
+        batch_size: usize,
+        n_layer: usize,
+        n_kv_head: usize,
+        head_dim: usize,
+        max_len: usize,
+        kv_dtype: KvCacheDType,
+        budget: &Budget,
+    ) -> Result<Self, OjasError> {
         Self::with_ring(
             batch_size,
             n_layer,
             n_kv_head,
             head_dim,
             Ring::new(None, max_len),
+            kv_dtype,
             budget,
         )
     }
@@ -174,7 +217,17 @@ impl KvCache {
     /// ring of `2W - 1` slots when the model's sliding window `W` is below
     /// `max_len`, for batch size 1.
     pub fn for_model(model: &CpuGpt, max_len: usize, budget: &Budget) -> Result<Self, OjasError> {
-        Self::for_model_batched(model, 1, max_len, budget)
+        Self::for_model_batched_with_dtype(model, 1, max_len, KvCacheDType::F32, budget)
+    }
+
+    /// Like [`Self::for_model`], storing KV tensors in `kv_dtype`.
+    pub fn for_model_with_dtype(
+        model: &CpuGpt,
+        max_len: usize,
+        kv_dtype: KvCacheDType,
+        budget: &Budget,
+    ) -> Result<Self, OjasError> {
+        Self::for_model_batched_with_dtype(model, 1, max_len, kv_dtype, budget)
     }
 
     /// A batched cache shaped for `model`, holding `batch_size` sequences of
@@ -185,9 +238,43 @@ impl KvCache {
         max_len: usize,
         budget: &Budget,
     ) -> Result<Self, OjasError> {
+        Self::for_model_batched_with_dtype(model, batch_size, max_len, KvCacheDType::F32, budget)
+    }
+
+    /// Like [`Self::for_model_batched`], storing KV tensors in `kv_dtype`.
+    pub fn for_model_batched_with_dtype(
+        model: &CpuGpt,
+        batch_size: usize,
+        max_len: usize,
+        kv_dtype: KvCacheDType,
+        budget: &Budget,
+    ) -> Result<Self, OjasError> {
         let s = model.spec();
         let ring = Ring::new(s.attention_window(), max_len);
-        Self::with_ring(batch_size, s.n_layer, s.n_kv_head, s.head_dim, ring, budget)
+        Self::with_ring(
+            batch_size,
+            s.n_layer,
+            s.n_kv_head,
+            s.head_dim,
+            ring,
+            kv_dtype,
+            budget,
+        )
+    }
+
+    /// Storage precision of this KV cache.
+    pub fn kv_dtype(&self) -> KvCacheDType {
+        self.kv_dtype
+    }
+
+    /// Total logical element bytes of the stored KV tensors.
+    pub fn kv_bytes(&self) -> usize {
+        2 * self.kv.batch_size
+            * self.kv.keys.len()
+            * self.kv.ring.slots()
+            * self.n_kv_head
+            * self.head_dim
+            * self.kv_dtype.bytes_per_element()
     }
 
     fn with_ring(
@@ -196,6 +283,7 @@ impl KvCache {
         n_kv_head: usize,
         head_dim: usize,
         ring: Ring,
+        kv_dtype: KvCacheDType,
         budget: &Budget,
     ) -> Result<Self, OjasError> {
         if batch_size == 0 {
@@ -208,6 +296,7 @@ impl KvCache {
             op: "KvCache::new",
             detail: "cache length overflows".into(),
         };
+        let dtype = kv_dtype.dtype();
         let bytes = [
             batch_size,
             ring.slots(),
@@ -215,7 +304,7 @@ impl KvCache {
             head_dim,
             n_layer,
             2,
-            DType::F32.size(),
+            dtype.size(),
         ]
         .iter()
         .try_fold(1usize, |n, &d| n.checked_mul(d))
@@ -224,11 +313,12 @@ impl KvCache {
         // The whole request is refused as one, before any layer exists.
         drop(budget.try_reserve(bytes)?);
         let kv = Kv::new([batch_size, n_layer, n_kv_head, head_dim], ring, |shape| {
-            Tensor::zeros(shape, DType::F32, budget)
+            Tensor::zeros(shape, dtype, budget)
         })?;
         Ok(Self {
             n_kv_head,
             head_dim,
+            kv_dtype,
             kv,
             finished: vec![false; batch_size],
         })
@@ -1053,7 +1143,8 @@ mod tests {
                 OjasError::CapacityExceeded {
                     requested: 128,
                     cap: 100,
-                    live: 40
+                    live: 40,
+                    ..
                 }
             ),
             "{err}"

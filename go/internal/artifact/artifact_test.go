@@ -323,3 +323,76 @@ func TestValidateVersionRejectsTraversal(t *testing.T) {
 		}
 	}
 }
+
+func TestFetchRevalidatesCorruptedCachedArchive(t *testing.T) {
+	target := Target{GOOS: "linux", GOARCH: "amd64"}
+	abiJSON, err := json.Marshal(ABIMetadata{
+		GussetABIVersion: ExpectedGussetABIVersion,
+		GussetVersion:    "0.0.3",
+		OjasVersion:      "0.1.0",
+		Target:           target.String(),
+		PanicMode:        "unwind",
+		BitcodeStripped:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	origArchive := []byte("!<arch>\noriginal-verified-bytes")
+	archiveBytes := buildTestTarGz(t, map[string][]byte{
+		"libgusset.a":           origArchive,
+		"abi.json":              abiJSON,
+		"include/gusset.h":      []byte("#define FFI_OK 0\n"),
+		"include/ojas_engine.h": []byte("int ojas_engine_init(void);\n"),
+	})
+	tarName := ArchiveName("v0.1.0", target)
+	sumsBody := sha256Hex(archiveBytes) + "  " + tarName + "\n"
+
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		switch r.URL.Path {
+		case "/v0.1.0/SHA256SUMS":
+			_, _ = w.Write([]byte(sumsBody))
+		case "/v0.1.0/" + tarName:
+			_, _ = w.Write(archiveBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	opts := FetchOptions{
+		Version:    "v0.1.0",
+		BaseURL:    srv.URL,
+		CacheDir:   t.TempDir(),
+		GOOS:       target.GOOS,
+		GOARCH:     target.GOARCH,
+		HTTPClient: srv.Client(),
+	}
+	res, err := Fetch(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("initial Fetch failed: %v", err)
+	}
+	hitsAfterFirst := hits
+
+	// Corrupt the cached libgusset.a on disk.
+	if err := os.WriteFile(res.ArchivePath, []byte("!<arch>\ncorrupted-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Next Fetch must detect the digest mismatch and re-download the clean archive.
+	res2, err := Fetch(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("Fetch after cache corruption failed: %v", err)
+	}
+	if hits <= hitsAfterFirst {
+		t.Fatalf("expected re-download after cache corruption, but HTTP hits stayed at %d", hits)
+	}
+	gotBytes, err := os.ReadFile(res2.ArchivePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotBytes, origArchive) {
+		t.Fatalf("restored archive bytes = %q, want %q", gotBytes, origArchive)
+	}
+}

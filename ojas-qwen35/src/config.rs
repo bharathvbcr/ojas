@@ -104,6 +104,7 @@ pub struct Qwen35TextConfig {
     /// They switch transformers to multimodal positions, so a sequence
     /// holding one is refused.
     pub reserved_token_ids: Vec<(String, u32)>,
+    #[cfg(target_os = "macos")]
     pub(crate) tessl: tessl::qwen35_model::Qwen35Config,
 }
 
@@ -204,6 +205,30 @@ const ROPE_KEYS: &[&str] = &[
 /// tessl's `conv1d_silu` refuses widths outside this range
 /// (`tessl/src/qwen35.rs`, the `kernel_width must be 2..=8` check).
 const CONV_KERNEL_RANGE: std::ops::RangeInclusive<u32> = 2..=8;
+
+/// Upper bound on `num_hidden_layers` so a malformed config cannot force an
+/// unbounded `layers` allocation when `layer_types` is omitted.
+const MAX_HIDDEN_LAYERS: u32 = 1024;
+
+#[cfg(target_os = "macos")]
+const GDN_TRAIN_DK: u32 = tessl::gdn_train::GDN_TRAIN_DK;
+#[cfg(not(target_os = "macos"))]
+const GDN_TRAIN_DK: u32 = 128;
+
+#[cfg(target_os = "macos")]
+const GDN_KEY_DIM: u32 = tessl::qwen35::GDN_KEY_DIM;
+#[cfg(not(target_os = "macos"))]
+const GDN_KEY_DIM: u32 = 128;
+
+#[cfg(target_os = "macos")]
+const GDN_TRAIN_BV: u32 = tessl::gdn_train::GDN_TRAIN_BV;
+#[cfg(not(target_os = "macos"))]
+const GDN_TRAIN_BV: u32 = 16;
+
+#[cfg(target_os = "macos")]
+const ATTN_TRAIN_HEAD_DIM: u32 = tessl::attn_train::ATTN_TRAIN_HEAD_DIM;
+#[cfg(not(target_os = "macos"))]
+const ATTN_TRAIN_HEAD_DIM: u32 = 256;
 
 fn cfg_err(detail: impl Into<String>) -> Qwen35Error {
     Qwen35Error::Config(detail.into())
@@ -488,6 +513,11 @@ impl Qwen35TextConfig {
         let intermediate = dim(tc, "intermediate_size")?;
         let vocab = dim(tc, "vocab_size")?;
         let n_layers = dim(tc, "num_hidden_layers")?;
+        if n_layers > MAX_HIDDEN_LAYERS {
+            return Err(cfg_err(format!(
+                "text_config.num_hidden_layers {n_layers} exceeds maximum {MAX_HIDDEN_LAYERS}"
+            )));
+        }
         let interval = match member(tc, "full_attention_interval")? {
             Some(_) => Some(dim(tc, "full_attention_interval")?),
             None => None,
@@ -547,12 +577,9 @@ impl Qwen35TextConfig {
 
         // GDN.
         let gdn_key_dim = dim(tc, "linear_key_head_dim")?;
-        if gdn_key_dim != tessl::gdn_train::GDN_TRAIN_DK
-            || gdn_key_dim != tessl::qwen35::GDN_KEY_DIM
-        {
+        if gdn_key_dim != GDN_TRAIN_DK || gdn_key_dim != GDN_KEY_DIM {
             return Err(cfg_err(format!(
-                "text_config.linear_key_head_dim {gdn_key_dim} is not supported: the GDN kernels are compiled for {}",
-                tessl::gdn_train::GDN_TRAIN_DK
+                "text_config.linear_key_head_dim {gdn_key_dim} is not supported: the GDN kernels are compiled for {GDN_TRAIN_DK}"
             )));
         }
         let gdn_key_heads = dim(tc, "linear_num_key_heads")?;
@@ -566,10 +593,9 @@ impl Qwen35TextConfig {
             )));
         }
         let gdn_value_dim = dim(tc, "linear_value_head_dim")?;
-        if !gdn_value_dim.is_multiple_of(tessl::gdn_train::GDN_TRAIN_BV) {
+        if !gdn_value_dim.is_multiple_of(GDN_TRAIN_BV) {
             return Err(cfg_err(format!(
-                "text_config.linear_value_head_dim {gdn_value_dim} is not a multiple of {}, the GDN training tile",
-                tessl::gdn_train::GDN_TRAIN_BV
+                "text_config.linear_value_head_dim {gdn_value_dim} is not a multiple of {GDN_TRAIN_BV}, the GDN training tile"
             )));
         }
         let conv_kernel = dim(tc, "linear_conv_kernel_dim")?;
@@ -589,10 +615,9 @@ impl Qwen35TextConfig {
             )));
         }
         let head_dim = dim(tc, "head_dim")?;
-        if head_dim != tessl::attn_train::ATTN_TRAIN_HEAD_DIM {
+        if head_dim != ATTN_TRAIN_HEAD_DIM {
             return Err(cfg_err(format!(
-                "text_config.head_dim {head_dim} is not supported: the attention training kernels are compiled for {}",
-                tessl::attn_train::ATTN_TRAIN_HEAD_DIM
+                "text_config.head_dim {head_dim} is not supported: the attention training kernels are compiled for {ATTN_TRAIN_HEAD_DIM}"
             )));
         }
 
@@ -723,6 +748,12 @@ impl Qwen35TextConfig {
                 "text_config.rms_norm_eps {eps} must be finite and positive"
             )));
         }
+        let eps_f32 = eps as f32;
+        if !(eps_f32.is_finite() && eps_f32 > 0.0_f32) {
+            return Err(cfg_err(format!(
+                "text_config.rms_norm_eps {eps} must be finite and positive as f32 (got {eps_f32})"
+            )));
+        }
         let max_position_embeddings = match member(tc, "max_position_embeddings")? {
             None => None,
             Some(v) => Some(uint_of(v, "text_config.max_position_embeddings")?),
@@ -730,6 +761,7 @@ impl Qwen35TextConfig {
 
         // tessl's own reading of the same text: its refusals stay canonical,
         // and its shape is the one the model is built from.
+        #[cfg(target_os = "macos")]
         let tessl_cfg = tessl::qwen35_model::Qwen35Config::from_config_json(text)
             .map_err(|e| cfg_err(format!("tessl: {e}")))?;
 
@@ -753,13 +785,16 @@ impl Qwen35TextConfig {
             max_position_embeddings,
             tower_prefix,
             reserved_token_ids,
+            #[cfg(target_os = "macos")]
             tessl: tessl_cfg,
         };
+        #[cfg(target_os = "macos")]
         cfg.cross_check()?;
         Ok(cfg)
     }
 
     /// Every field tessl's parser also reads must be the same value.
+    #[cfg(target_os = "macos")]
     fn cross_check(&self) -> Result<()> {
         let t = &self.tessl;
         let kinds: Vec<LayerKind> = t

@@ -1,12 +1,12 @@
 [package]
 name = "ojas-core"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 rust-version.workspace = true
-publish = true
+publish.workspace = true
 readme = "README.md"
 description = "Frozen ojas API: tensors, errors, backend trait, checkpoint schema."
 keywords = ["ml", "tensor", "deep-learning", "training", "ojas"]

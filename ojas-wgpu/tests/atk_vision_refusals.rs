@@ -300,3 +300,133 @@ fn linear_backward_weight_refuses_a_malformed_call_under_its_own_name_on_wgpu() 
         other => panic!("expected Dtype, got {other:?}"),
     }
 }
+
+#[test]
+fn linear_backward_input_and_weight_refuse_nonfinite_unread_operands_f32_and_bf16() {
+    let c = cpu();
+    let (rows, kin, nout) = (3usize, 5usize, 7usize);
+    let base_x = data(71, rows * kin);
+    let base_w = data(72, nout * kin);
+    let base_gy = data(73, rows * nout);
+
+    let make_tensor = |vals: &[f32], shape: &[usize], bf16: bool| -> Tensor {
+        if bf16 {
+            let bits: Vec<u16> = vals.iter().copied().map(f32_to_bf16).collect();
+            Tensor::from_bf16_bits(&bits, shape, host_budget()).unwrap()
+        } else {
+            Tensor::from_f32(vals, shape, host_budget()).unwrap()
+        }
+    };
+
+    for bf16 in [false, true] {
+        let hx_ok = make_tensor(&base_x, &[rows, kin], bf16);
+        let hw_ok = make_tensor(&base_w, &[nout, kin], bf16);
+        let hgy_ok = make_tensor(&base_gy, &[rows, nout], bf16);
+
+        for (tag, bad) in [
+            ("nan", f32::NAN),
+            ("+inf", f32::INFINITY),
+            ("-inf", f32::NEG_INFINITY),
+        ] {
+            for pos in [0usize, rows * kin - 1] {
+                let mut x_vals = base_x.clone();
+                x_vals[pos] = bad;
+                let hx_bad = make_tensor(&x_vals, &[rows, kin], bf16);
+
+                // CPU reference fails closed with NonFinite under op's own name.
+                assert!(
+                    matches!(
+                        c.linear_backward_input(&hx_bad, &hw_ok, &hgy_ok),
+                        Err(OjasError::NonFinite {
+                            op: "linear_backward_input"
+                        })
+                    ),
+                    "cpu linear_backward_input bf16={bf16} {tag} pos={pos}"
+                );
+
+                // wgpu must match CPU fail-closed parity.
+                let g = fresh();
+                let x = g.upload(&hx_bad).unwrap();
+                let w = g.upload(&hw_ok).unwrap();
+                let gy = g.upload(&hgy_ok).unwrap();
+                let res = g.linear_backward_input(&x, &w, &gy).and_then(|_| g.sync());
+                assert!(
+                    matches!(
+                        res,
+                        Err(OjasError::NonFinite {
+                            op: "linear_backward_input"
+                        })
+                    ),
+                    "wgpu linear_backward_input bf16={bf16} {tag} pos={pos}: got {res:?}"
+                );
+            }
+
+            for pos in [0usize, nout * kin - 1] {
+                let mut w_vals = base_w.clone();
+                w_vals[pos] = bad;
+                let hw_bad = make_tensor(&w_vals, &[nout, kin], bf16);
+
+                assert!(
+                    matches!(
+                        c.linear_backward_weight(&hx_ok, &hw_bad, &hgy_ok),
+                        Err(OjasError::NonFinite {
+                            op: "linear_backward_weight"
+                        })
+                    ),
+                    "cpu linear_backward_weight bf16={bf16} {tag} pos={pos}"
+                );
+
+                let g = fresh();
+                let x = g.upload(&hx_ok).unwrap();
+                let w = g.upload(&hw_bad).unwrap();
+                let gy = g.upload(&hgy_ok).unwrap();
+                let res = g.linear_backward_weight(&x, &w, &gy).and_then(|_| g.sync());
+                assert!(
+                    matches!(
+                        res,
+                        Err(OjasError::NonFinite {
+                            op: "linear_backward_weight"
+                        })
+                    ),
+                    "wgpu linear_backward_weight bf16={bf16} {tag} pos={pos}: got {res:?}"
+                );
+            }
+        }
+    }
+
+    // Mid-word Bf16 slice (byte_offset == 2, first == 1): a NaN in the
+    // excluded prefix/suffix element must not trigger a false positive, while
+    // a NaN inside the slice must be refused.
+    let g = fresh();
+    let hw = make_tensor(&base_w, &[nout, kin], true);
+    let hgy = make_tensor(&base_gy, &[rows, nout], true);
+    let mut padded = Vec::with_capacity(rows * kin + 2);
+    padded.push(f32_to_bf16(f32::NAN));
+    padded.extend(base_x.iter().copied().map(f32_to_bf16));
+    padded.push(f32_to_bf16(f32::INFINITY));
+    let full_clean = Tensor::from_bf16_bits(&padded, &[rows * kin + 2], host_budget()).unwrap();
+    let dev_full = g.upload(&full_clean).unwrap();
+    let x_slice_clean = dev_full.view(&[rows, kin], &[kin, 1], 2).unwrap();
+    assert_eq!(x_slice_clean.byte_offset(), 2);
+    let w = g.upload(&hw).unwrap();
+    let gy = g.upload(&hgy).unwrap();
+    g.linear_backward_input(&x_slice_clean, &w, &gy).unwrap();
+    g.sync().unwrap();
+
+    padded[1 + rows * kin - 1] = f32_to_bf16(f32::NEG_INFINITY);
+    let full_bad = Tensor::from_bf16_bits(&padded, &[rows * kin + 2], host_budget()).unwrap();
+    let dev_full_bad = g.upload(&full_bad).unwrap();
+    let x_slice_bad = dev_full_bad.view(&[rows, kin], &[kin, 1], 2).unwrap();
+    let res = g
+        .linear_backward_input(&x_slice_bad, &w, &gy)
+        .and_then(|_| g.sync());
+    assert!(
+        matches!(
+            res,
+            Err(OjasError::NonFinite {
+                op: "linear_backward_input"
+            })
+        ),
+        "mid-word bf16 slice with -inf inside must fail: got {res:?}"
+    );
+}

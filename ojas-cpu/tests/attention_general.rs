@@ -272,8 +272,10 @@ impl Built {
             window: c.window,
             bias: self.bias.as_ref(),
             key_lens: self.lens.as_ref(),
+            cu_seqlens: None,
             scale: c.scale,
             radius: c.radius,
+            allow_neg_inf_bias: false,
         }
     }
 }
@@ -716,7 +718,9 @@ fn an_explicit_scale_equal_to_the_default_is_the_default_bit_for_bit() {
     let be = backend(1, Numerics::Exact);
     for d in [8usize, 16, 5] {
         let base = Case::new(1, 2, 2, 6, 7, d).lens(&[7]);
-        let same = base.clone().scale(ojas_core::sdpa_scale(d as u32).unwrap());
+        let same = base
+            .clone()
+            .scale(ojas_core::backend_contract::sdpa_scale(d as u32).unwrap());
         assert_eq!(run_bits(&be, &same, 31), run_bits(&be, &base, 31), "d {d}");
     }
 }
@@ -1124,4 +1128,185 @@ fn chunked_backward_refuses_budget_without_partial_scratch() {
             "threads {threads}: {err:?}"
         );
     }
+}
+
+#[test]
+fn neg_inf_bias_default_rejected_and_opt_in_masked_branched() {
+    // 4D branched mask: Tq = Tk = 6, B = 1, H = 4, Hkv = 2, D = 8.
+    // Shared prefix [0, 1]; branch A [2, 3]; branch B [4, 5] cannot see [2, 3];
+    // row 5 is completely masked (-inf across all keys) to verify 0.0 out & lse.
+    let (b, h, hkv, tq, tk, d) = (1, 4, 2, 6, 6, 8);
+    let make = |n: usize, seed: u64| -> Vec<f32> {
+        (0..n)
+            .map(|i| (((i as f32 + seed as f32 * 0.13) * 0.37).sin()) * 0.5)
+            .collect()
+    };
+    let q_data = make(b * h * tq * d, 7101);
+    let k_data = make(b * hkv * tk * d, 7102);
+    let v_data = make(b * hkv * tk * d, 7103);
+    let gy_data = make(b * h * tq * d, 7104);
+    let mut bias_data = vec![f32::NEG_INFINITY; tq * tk];
+    // Prefix: causal on [0, 1]
+    bias_data[0] = 0.0;
+    bias_data[tk] = 0.0;
+    bias_data[tk + 1] = 0.1;
+    // Branch A: [2, 3] sees prefix + causal within branch A
+    for i in 2..=3 {
+        for j in 0..=i {
+            bias_data[i * tk + j] = 0.05 * (j as f32);
+        }
+    }
+    // Branch B: row 4 sees prefix [0, 1] and self [4], not branch A [2, 3]
+    bias_data[4 * tk] = 0.0;
+    bias_data[4 * tk + 1] = -0.2;
+    bias_data[4 * tk + 4] = 0.3;
+    // Row 5 stays all -inf (all-masked row)
+
+    let q = tensor(&q_data, &[b, h, tq, d]);
+    let k = tensor(&k_data, &[b, hkv, tk, d]);
+    let v = tensor(&v_data, &[b, hkv, tk, d]);
+    let gy = tensor(&gy_data, &[b, h, tq, d]);
+    let bias = tensor(&bias_data, &[1, 1, tq, tk]);
+
+    let be1 = backend(1, Numerics::Exact);
+    let be4 = backend(4, Numerics::Exact);
+
+    // 1. Default allow_neg_inf_bias == false MUST reject -inf with NonFinite.
+    let default_opts = AttentionOpts {
+        bias: Some(&bias),
+        ..AttentionOpts::default()
+    };
+    assert!(!default_opts.allow_neg_inf_bias);
+    assert!(matches!(
+        be1.attention_forward(&q, &k, &v, default_opts),
+        Err(OjasError::NonFinite { .. })
+    ));
+    assert!(matches!(
+        be1.attention_forward_saving(&q, &k, &v, default_opts),
+        Err(OjasError::NonFinite { .. })
+    ));
+
+    // 2. Opt-in allow_neg_inf_bias == true succeeds and is bit-identical across thread counts.
+    let opts = AttentionOpts {
+        bias: Some(&bias),
+        allow_neg_inf_bias: true,
+        ..AttentionOpts::default()
+    };
+    let y1 = be1.attention_forward(&q, &k, &v, opts).unwrap();
+    let (ys1, lse1) = be1.attention_forward_saving(&q, &k, &v, opts).unwrap();
+    let g1 = be1
+        .attention_backward(&q, &k, &v, &ys1, &lse1, &gy, opts, true)
+        .unwrap();
+    let y4 = be4.attention_forward(&q, &k, &v, opts).unwrap();
+    let (ys4, lse4) = be4.attention_forward_saving(&q, &k, &v, opts).unwrap();
+    let g4 = be4
+        .attention_backward(&q, &k, &v, &ys4, &lse4, &gy, opts, true)
+        .unwrap();
+
+    assert_eq!(bits(&y1), bits(&ys1));
+    assert_eq!(bits(&y1), bits(&y4));
+    assert_eq!(bits(&lse1), bits(&lse4));
+    assert_eq!(bits(&g1.q), bits(&g4.q));
+    assert_eq!(bits(&g1.k), bits(&g4.k));
+    assert_eq!(bits(&g1.v), bits(&g4.v));
+    assert_eq!(
+        bits(g1.bias.as_ref().unwrap()),
+        bits(g4.bias.as_ref().unwrap())
+    );
+
+    // 3. All-masked row 5 outputs exact 0.0 and lse = 0.0; -inf bias entries have dbias == 0.0.
+    let ys_sl = ys1.f32_slice().unwrap();
+    let lse_sl = lse1.f32_slice().unwrap();
+    let db_sl = g1.bias.as_ref().unwrap().f32_slice().unwrap();
+    for head in 0..h {
+        let row = head * tq + 5;
+        assert_eq!(lse_sl[row], 0.0, "all-masked row lse must be 0.0");
+        for c in 0..d {
+            assert_eq!(ys_sl[row * d + c], 0.0, "all-masked row out must be 0.0");
+        }
+    }
+    for (idx, (&bv, &dbv)) in bias_data.iter().zip(db_sl.iter()).enumerate() {
+        assert!(dbv.is_finite(), "dbias[{idx}] must be finite");
+        if bv == f32::NEG_INFINITY {
+            assert_eq!(dbv, 0.0, "dbias[{idx}] at -inf must be 0.0");
+        }
+    }
+
+    // 4. Verify against direct f64 masked softmax reference.
+    let scale = 1.0 / (d as f64).sqrt();
+    let rep = h / hkv;
+    for head in 0..h {
+        let kvh = head / rep;
+        for i in 0..tq {
+            let mut scores = Vec::new();
+            let mut ks = Vec::new();
+            for j in 0..tk {
+                let bv = bias_data[i * tk + j];
+                if bv == f32::NEG_INFINITY {
+                    continue;
+                }
+                let mut dot = 0.0f64;
+                for c in 0..d {
+                    dot += f64::from(q_data[((head * tq + i) * d) + c])
+                        * f64::from(k_data[((kvh * tk + j) * d) + c]);
+                }
+                scores.push(dot * scale + f64::from(bv));
+                ks.push(j);
+            }
+            let row = head * tq + i;
+            if scores.is_empty() {
+                assert_eq!(lse_sl[row], 0.0);
+                continue;
+            }
+            let m = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let exps: Vec<f64> = scores.iter().map(|s| (s - m).exp()).collect();
+            let sum: f64 = exps.iter().sum();
+            let ref_lse = m + sum.ln();
+            assert!((f64::from(lse_sl[row]) - ref_lse).abs() < 1e-5);
+            for c in 0..d {
+                let mut ref_o = 0.0f64;
+                for (&e, &j) in exps.iter().zip(ks.iter()) {
+                    ref_o += (e / sum) * f64::from(v_data[((kvh * tk + j) * d) + c]);
+                }
+                assert!((f64::from(ys_sl[row * d + c]) - ref_o).abs() < 1e-5);
+            }
+        }
+    }
+
+    // 5. NaN and +inf in bias STILL fail with NonFinite even when allow_neg_inf_bias == true
+    //    (including in a causally masked-out position).
+    for bad in [f32::NAN, f32::INFINITY] {
+        let mut bad_bias = bias_data.clone();
+        bad_bias[1] = bad; // upper-triangular (masked out by causal)
+        let bad_t = tensor(&bad_bias, &[1, 1, tq, tk]);
+        let bad_opts = AttentionOpts {
+            causal: true,
+            bias: Some(&bad_t),
+            allow_neg_inf_bias: true,
+            ..AttentionOpts::default()
+        };
+        assert!(matches!(
+            be1.attention_forward(&q, &k, &v, bad_opts),
+            Err(OjasError::NonFinite { .. })
+        ));
+    }
+
+    // 6. Non-bias Q with -inf STILL fails with NonFinite even when allow_neg_inf_bias == true.
+    let mut bad_q = q_data.clone();
+    bad_q[0] = f32::NEG_INFINITY;
+    let bad_q_t = tensor(&bad_q, &[b, h, tq, d]);
+    assert!(matches!(
+        be1.attention_forward(&bad_q_t, &k, &v, opts),
+        Err(OjasError::NonFinite { .. })
+    ));
+
+    // 7. Bf16 bias with -inf works when allow_neg_inf_bias == true.
+    let bias_bf16 = ojas_core::BackendCore::cast_bf16(&be1, &bias).unwrap();
+    let bf16_opts = AttentionOpts {
+        bias: Some(&bias_bf16),
+        allow_neg_inf_bias: true,
+        ..AttentionOpts::default()
+    };
+    let y_bf16 = be1.attention_forward(&q, &k, &v, bf16_opts).unwrap();
+    assert!(y_bf16.f32_slice().unwrap().iter().all(|x| x.is_finite()));
 }

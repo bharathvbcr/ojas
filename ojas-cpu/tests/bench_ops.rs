@@ -33,9 +33,10 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use ojas_core::backend_contract::RMS_NORM_EPS;
 use ojas_core::{
-    AdamWConfig, BackendCore, BackendFloat, BackendModule, Budget, CeChunk, CeGrads, DType,
-    MuonNs5Config, Ns5Precision, Numerics, OjasError, Tensor, RMS_NORM_EPS,
+    AdamWConfig, BackendCore, BackendFloat, BackendModule, BackendOptim, Budget, CeChunk, CeGrads,
+    DType, MuonNs5Config, Ns5Precision, Numerics, OjasError, Tensor,
 };
 use ojas_cpu::CpuBackend;
 
@@ -879,6 +880,7 @@ fn gdn_inputs(t: &[Tensor], [q, k, v, g, beta]: [usize; 5]) -> ojas_core::GdnInp
         g: &t[g],
         beta: &t[beta],
         initial_state: None,
+        cu_seqlens: None,
     }
 }
 

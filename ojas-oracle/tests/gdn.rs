@@ -75,6 +75,7 @@ impl Problem {
             g: &self.g,
             beta: &self.beta,
             initial_state: self.s0.as_ref(),
+            cu_seqlens: None,
         }
     }
 }

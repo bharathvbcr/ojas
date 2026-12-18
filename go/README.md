@@ -163,22 +163,20 @@ flowchart TD
 > * **CUDA is refused:** `DeviceCUDA` (5) returns an error naming CUDA and creates no model.
 > * **Thread Constraints:** `DeviceCPUParallel` needs $1 \le \text{Threads} \le 256$ (`MaxCPUThreads`). 0 or more than 256 is an error.
 > * **Auto Thread Sizing:** `DeviceCPUAuto` sizes the CPU pool from this machine's thread ceiling (`SystemProfile`'s `ThreadCeiling`, clamped to `MaxCPUThreads`), factoring in usable CPUs and cgroup CPU quotas. An unreadable CPU count is refused, not guessed.
-> * **Numerics:** `NumericsExact` makes a CPU model bitwise reproducible; Metal and wgpu refuse a Numerics setting.
+> * **Numerics:** `NumericsDefault` and `NumericsFast` work on CPU, Metal, and wgpu (all default to Fast); `NumericsExact` is CPU-only and makes a CPU model bitwise reproducible.
 > * **Memory Ceiling Validation:** `SetMemoryCeiling` replaces the process ceiling (default 1 GiB, or machine hard limit if tighter). It refuses 0, while any model is open, or if the requested bytes exceed the machine's physical RAM or cgroup limit (`ErrCapacity`).
 
 ---
 
 ## Installation & Testing
 
-`github.com/bharathvbcr/ojas/go` has zero `replace` directives in `go.mod` and bundles its C-ABI headers (`include/gusset.h` and `include/ojas_engine.h`). No sibling repositories are required.
+`github.com/bharathvbcr/ojas/go` builds directly inside the unified `ojas` monorepo (`ffi/gusset` in-tree) and also bundles its C-ABI headers (`include/gusset.h` and `include/ojas_engine.h`) for standalone prebuilt artifact consumption. No external sibling repositories are required.
 
 ### Option 1: Prebuilt `libgusset.a` (no Rust toolchain required)
 
-External Go projects can install the module and fetch the checksum- and ABI-verified `libgusset.a` release archive for `darwin/arm64`, `linux/amd64`, or `linux/arm64`:
+External Go projects can fetch a checksum- and ABI-verified `libgusset.a` release archive for `darwin/arm64`, `linux/amd64`, or `linux/arm64`:
 
 ```bash
-go get github.com/bharathvbcr/ojas/go
-
 # Download, SHA-256 verify, and ABI-check the prebuilt archive, then run go test:
 go run github.com/bharathvbcr/ojas/go/cmd/ojas-fetch-lib -- \
   go test -tags gusset_pkgconfig -v -count=1 ./...
@@ -196,16 +194,16 @@ Every prebuilt archive is built with `panic = "unwind"` (Gusset R2), stripped of
 ### Option 2: Build locally from source (contributors with Rust)
 
 ```bash
-# 1. Build the umbrella Rust static library and strip LLVM bitcode for Go 1.27
+# 1. Build the umbrella Rust static library archive
 cargo build -p ojas-gusset-engine
-./scripts/strip_bitcode.sh target/debug/libgusset.a target/gusset-stage/debug/libgusset.a
 
-# 2. Run the Go tests against the staged archive (macOS: $PWD; Linux: $PWD/linux)
+# 2. Run the Go tests with pkg-config linking against target/debug/libgusset.a
+#    (macOS: $PWD; Linux: $PWD/linux).
 #    -a is required after rebuilding libgusset.a because Go's build cache does not track it.
 cd go && PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -v -count=1 ./...
 ```
 
-Or use the convenience Makefile / CLI fallback:
+Or use the convenience Makefile / CLI helper (which also strips LLVM bitcode via `scripts/strip_bitcode.sh` into `target/gusset-stage/debug`):
 
 ```bash
 make -C go test

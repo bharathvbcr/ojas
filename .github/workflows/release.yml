@@ -1,19 +1,23 @@
-name: release
+name: Release
 
-# Coordinated release pipeline for ojas:
-#   1. Publishes publishable crates in dependency order:
-#        ojas-simd -> ojas-core -> ojas-io
-#      (Downstream tessl then releases against published ojas-core & ojas-io,
-#       followed by ojas-metal / ojas-qwen35.)
-#   2. Builds release `libgusset.a` staticlibs (preserving `panic = "unwind"`),
-#      strips LLVM bitcode via `scripts/strip_bitcode.sh` so Go 1.27 cgo flag
-#      checks pass, packages bundled C headers + `abi.json`, verifies via
-#      `ojas-fetch-lib` + `go test` without invoking Cargo, and publishes
-#      checksum-verified archives (`SHA256SUMS`) to GitHub Releases for:
-#        - darwin-arm64
-#        - linux-amd64
-#        - linux-arm64
-
+# Tag-triggered GitHub Release workflow for the ojas workspace.
+#
+# Gates (all fail closed):
+#   * Releasing (a `v*` tag push, or workflow_dispatch with dry_run=false)
+#     requires `test.yml` to have concluded `success` for exactly $GITHUB_SHA
+#     (scripts/require_green_ci.sh). A missing, running, failed, or unqueryable
+#     run blocks the release.
+#   * Releasing requires a `v*` tag whose version equals `[workspace.package]
+#     version` in Cargo.toml. A workflow_dispatch from a branch is only ever a
+#     dry run.
+#   * `scripts/check_release_ready.sh` verifies clean tree, lockstep workspace
+#     version inheritance across all members, Cargo.lock parity, SECURITY.md,
+#     and CHANGELOG.md formatting (including absence of draft/merge-block
+#     markers).
+#   * crates.io uploads are intentionally NOT enabled here until crate-naming
+#     and path-dependency blockers are resolved separately.
+#   * The GitHub Release is created with `--target "$GITHUB_SHA"` from the
+#     matching CHANGELOG.md section.
 on:
   push:
     tags:
@@ -21,203 +25,72 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: 'Dry run only (verify packaging & prebuilt Go archives without uploading)'
+        description: 'Validate release readiness only (do not create GitHub Release)'
         type: boolean
         default: true
 
 permissions:
   contents: write
-
-env:
-  CARGO_TERM_COLOR: always
-  GO_VERSION: "1.27.x"
+  actions: read   # require_green_ci.sh lists workflow runs
 
 jobs:
-  publish-crates:
-    name: publish crates (ojas-simd -> ojas-core -> ojas-io)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Rust toolchain
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-      - name: Verify crate versions and packaging
-        run: |
-          set -euo pipefail
-          for pkg in ojas-simd ojas-core ojas-io; do
-            echo "==> cargo package --list -p $pkg"
-            cargo package --locked --list -p "$pkg" >/dev/null
-          done
-      - name: Publish in dependency order
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: |
-          set -euo pipefail
-          DRY_RUN="${{ github.event_name == 'workflow_dispatch' && inputs.dry_run == true }}"
-          if [[ "$DRY_RUN" == "true" ]]; then
-            echo "Dry run: skipping live crates.io upload (ojas-simd -> ojas-core -> ojas-io)"
-            cargo package --locked --no-verify -p ojas-simd
-            cargo package --locked --no-verify -p ojas-core
-            cargo package --locked --no-verify -p ojas-io
-            exit 0
-          fi
-          if [[ -z "${CARGO_REGISTRY_TOKEN:-}" ]]; then
-            echo "error: CARGO_REGISTRY_TOKEN secret is not set" >&2
-            exit 1
-          fi
-          for pkg in ojas-simd ojas-core ojas-io; do
-            echo "==> Publishing $pkg"
-            if cargo publish --locked -p "$pkg" 2>&1 | tee "$RUNNER_TEMP/publish-$pkg.log"; then
-              sleep 15
-            elif grep -Eq 'already uploaded|crate version .* already exists' "$RUNNER_TEMP/publish-$pkg.log"; then
-              echo "$pkg already published — continuing"
-            else
-              exit 1
-            fi
-          done
-
-  build-go-artifacts:
-    name: prebuilt libgusset (${{ matrix.goos }}-${{ matrix.goarch }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-latest
-            goos: darwin
-            goarch: arm64
-          - os: ubuntu-24.04
-            goos: linux
-            goarch: amd64
-          - os: ubuntu-24.04-arm
-            goos: linux
-            goarch: arm64
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Select the newest Xcode
-        if: runner.os == 'macOS'
-        run: |
-          xcode=$(find /Applications -maxdepth 1 -name "Xcode*.app" | sort -V | tail -1)
-          sudo xcode-select -s "$xcode/Contents/Developer"
-      - name: Rust toolchain
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          cache: false
-      - name: Determine release version
-        id: ver
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ "$GITHUB_REF_TYPE" == "tag" && "$GITHUB_REF_NAME" == v* ]]; then
-            VERSION="$GITHUB_REF_NAME"
-          else
-            ver="$(sed -n 's/^version = "\(.*\)"/\1/p' ojas-core/Cargo.toml | head -1)"
-            VERSION="v${ver}"
-          fi
-          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
-            echo "error: invalid release version '$VERSION'" >&2
-            exit 1
-          fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-      - name: Build release libgusset.a and strip LLVM bitcode
-        shell: bash
-        run: |
-          set -euo pipefail
-          grep -q 'panic = "unwind"' Cargo.toml
-          cargo build --release --locked -p ojas-gusset-engine
-          ./scripts/strip_bitcode.sh target/release/libgusset.a target/gusset-stage/release/libgusset.a
-      - name: Package libgusset tarball, abi.json, and SHA256SUMS
-        shell: bash
-        env:
-          VERSION: ${{ steps.ver.outputs.version }}
-          TARGET: ${{ matrix.goos }}-${{ matrix.goarch }}
-        run: |
-          set -euo pipefail
-          PKG_DIR="$RUNNER_TEMP/pkg-$TARGET"
-          DIST_DIR="dist/$VERSION"
-          mkdir -p "$PKG_DIR/include" "$DIST_DIR"
-
-          cp target/gusset-stage/release/libgusset.a "$PKG_DIR/libgusset.a"
-          cp go/include/gusset.h go/include/ojas_engine.h "$PKG_DIR/include/"
-          cat > "$PKG_DIR/abi.json" <<EOF
-          {
-            "gusset_abi_version": 2,
-            "gusset_version": "0.0.3",
-            "ojas_version": "${VERSION#v}",
-            "target": "${TARGET}",
-            "panic_mode": "unwind",
-            "bitcode_stripped": true
-          }
-          EOF
-
-          ARCHIVE="libgusset-${VERSION}-${TARGET}.tar.gz"
-          tar -C "$PKG_DIR" -czf "$DIST_DIR/$ARCHIVE" libgusset.a abi.json include
-          (cd "$DIST_DIR" && shasum -a 256 "$ARCHIVE" > "SHA256SUMS.${TARGET}")
-      - name: Verify prebuilt archive via ojas-fetch-lib + go test (no Cargo)
-        working-directory: go
-        shell: bash
-        env:
-          VERSION: ${{ steps.ver.outputs.version }}
-          TARGET: ${{ matrix.goos }}-${{ matrix.goarch }}
-        run: |
-          set -euo pipefail
-          DIST_ROOT="$(cd ../dist && pwd)"
-          cp "$DIST_ROOT/$VERSION/SHA256SUMS.${TARGET}" "$DIST_ROOT/$VERSION/SHA256SUMS"
-          go run ./cmd/ojas-fetch-lib \
-            -version "$VERSION" \
-            -base-url "file://$DIST_ROOT" \
-            -cache-dir "$RUNNER_TEMP/fetch-cache" \
-            -force \
-            -- go test -tags gusset_pkgconfig -count=1 -timeout 20m ./...
-      - uses: actions/upload-artifact@v4
-        with:
-          name: libgusset-${{ matrix.goos }}-${{ matrix.goarch }}
-          path: dist/
-
-  publish-release:
-    name: publish GitHub Release with SHA256SUMS
-    needs: [publish-crates, build-go-artifacts]
-    if: ${{ github.event_name == 'push' || inputs.dry_run == false }}
+  release:
+    name: verify + release
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/download-artifact@v4
         with:
-          pattern: libgusset-*
-          path: dist-all
-          merge-multiple: true
-      - name: Combine SHA256SUMS and upload GitHub Release
+          persist-credentials: false
+
+      - name: Require green CI for this exact commit
+        if: ${{ github.event_name == 'push' || inputs.dry_run == false }}
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          chmod +x scripts/require_green_ci.sh
+          ./scripts/require_green_ci.sh "$GITHUB_SHA" test.yml
+
+      - name: Tag matches Cargo.toml workspace version
+        run: |
+          set -euo pipefail
+          VERSION="$(python3 -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["version"])')"
+          if [[ -z "$VERSION" ]]; then
+            echo "error: could not parse [workspace.package] version from Cargo.toml" >&2
+            exit 1
+          fi
+          if [[ "${{ github.event_name }}" == "push" || "${{ inputs.dry_run }}" == "false" ]]; then
+            if [[ "$GITHUB_REF_TYPE" != "tag" || "$GITHUB_REF_NAME" != v* ]]; then
+              echo "error: releasing requires a v* tag ref, got $GITHUB_REF_TYPE '$GITHUB_REF_NAME'" >&2
+              exit 1
+            fi
+            TAG="${GITHUB_REF_NAME#v}"
+            if [[ "$TAG" != "$VERSION" ]]; then
+              echo "error: tag v$TAG does not match Cargo.toml workspace version $VERSION" >&2
+              exit 1
+            fi
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Release readiness gate
+        run: |
+          chmod +x scripts/check_release_ready.sh scripts/check_release_ready_test.sh
+          ./scripts/check_release_ready_test.sh
+          ./scripts/check_release_ready.sh
+
+      - name: Create GitHub Release from CHANGELOG
+        if: ${{ github.event_name == 'push' || inputs.dry_run == false }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_REF_TYPE" == "tag" && "$GITHUB_REF_NAME" == v* ]]; then
-            TAG="$GITHUB_REF_NAME"
-          else
-            ver="$(sed -n 's/^version = "\(.*\)"/\1/p' ojas-core/Cargo.toml | head -1)"
-            TAG="v${ver}"
-          fi
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
-            echo "error: invalid release tag '$TAG'" >&2
-            exit 1
-          fi
-          DIR="dist-all/$TAG"
-          cat "$DIR"/SHA256SUMS.* > "$DIR/SHA256SUMS"
-          rm -f "$DIR"/SHA256SUMS.*
-          (cd "$DIR" && sha256sum -c SHA256SUMS)
+          TAG="v${VERSION}"
+          BODY_FILE="$(mktemp)"
+          trap 'rm -f "$BODY_FILE"' EXIT
+          ./scripts/check_release_ready.sh --extract-changelog "$VERSION" >"$BODY_FILE"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$DIR"/libgusset-*.tar.gz "$DIR/SHA256SUMS" --clobber
+            echo "GitHub Release $TAG already exists; leaving it"
           else
-            gh release create "$TAG" "$DIR"/libgusset-*.tar.gz "$DIR/SHA256SUMS" \
-              --target "$GITHUB_SHA" \
-              --title "ojas $TAG" \
-              --generate-notes
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "ojas ${VERSION}" --notes-file "$BODY_FILE"
           fi

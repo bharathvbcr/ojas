@@ -1,6 +1,6 @@
 [package]
 name = "ojas-metal"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -17,13 +17,11 @@ metal = ["dep:tessl"]
 mpsgraph = []
 
 [dependencies]
-ojas-core = { path = "../ojas-core" }
-ojas-device = { path = "../ojas-device" }
+ojas-core = { version = "0.1.0", path = "../ojas-core" }
+ojas-device = { version = "0.1.0", path = "../ojas-device" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# Pinned remote dependency (macOS-only, optional); switches to a crates.io
-# version once tessl releases on top of published ojas-core and ojas-io.
-tessl = { git = "https://github.com/bharathvbcr/tessl", rev = "61b7229f1d1bbc6cebbe1541c83ef55c31ff50fe", optional = true }
+tessl = { version = "0.2.0", path = "../extensions/tessl", optional = true }
 
 [dev-dependencies]
 ojas-cpu = { path = "../ojas-cpu" }

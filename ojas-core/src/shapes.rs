@@ -26,11 +26,15 @@
 //! Not checked here, and still each backend's: placement, contiguity
 //! (non-contiguous metadata is legal; see [`Tensor`]), NaN and infinity,
 //! token-id and target ranges, optimizer and clip scalars
-//! ([`crate::check_adamw`], [`crate::clip_scale`]), and device limits such as
-//! [`crate::METAL_MAX_HEAD_DIM`], 32-bit index caps and workgroup limits.
+//! ([`crate::backend_contract::check_adamw`], [`crate::backend_contract::clip_scale`]), and device limits such as
+//! [`crate::backend_contract::METAL_MAX_HEAD_DIM`], 32-bit index caps and workgroup limits.
 
 use crate::autocast::round_f32_to_bf16;
-use crate::{AttentionOpts, CeChunk, DType, GdnInputs, OjasError, Tensor, GDN_CHECKPOINT_TOKENS};
+use crate::backend::GDN_CHECKPOINT_TOKENS;
+use crate::{AttentionOpts, CeChunk, DType, GdnInputs, OjasError, Tensor};
+
+pub use crate::batch_norm::{batch_norm_backward_dims, batch_norm_forward_dims, BatchNormDims};
+pub use crate::source::source_dims;
 
 const EMBEDDING_FORWARD: &str = "embedding_forward";
 const EMBEDDING_BACKWARD: &str = "embedding_backward";
@@ -51,6 +55,8 @@ const GDN_FORWARD: &str = "chunked_gdn_forward";
 const GDN_BACKWARD: &str = "chunked_gdn_backward";
 const CONV1D_FORWARD: &str = "causal_conv1d_silu_forward";
 const CONV1D_BACKWARD: &str = "causal_conv1d_silu_backward";
+const CONV1D_PACKED_FORWARD: &str = "causal_conv1d_silu_packed_forward";
+const CONV1D_PACKED_BACKWARD: &str = "causal_conv1d_silu_packed_backward";
 const GATED_RMS_FORWARD: &str = "gated_rms_norm_forward";
 const GATED_RMS_BACKWARD: &str = "gated_rms_norm_backward";
 const ROPE_PARTIAL_FORWARD: &str = "rope_partial_forward";
@@ -85,6 +91,9 @@ const L1_LOSS_FORWARD: &str = "l1_loss_forward";
 const L1_LOSS_BACKWARD: &str = "l1_loss_backward";
 const HUBER_LOSS_FORWARD: &str = "huber_loss_forward";
 const HUBER_LOSS_BACKWARD: &str = "huber_loss_backward";
+const SGD: &str = "sgd_step";
+const ADAM: &str = "adam_step";
+const RMSPROP: &str = "rmsprop_step";
 const BROADCAST_SUB_FORWARD: &str = "broadcast_sub_forward";
 const BROADCAST_SUB_BACKWARD: &str = "broadcast_sub_backward";
 const BROADCAST_DIV_FORWARD: &str = "broadcast_div_forward";
@@ -105,8 +114,12 @@ const MATMUL_FORWARD: &str = "matmul_forward";
 const MATMUL_BACKWARD: &str = "matmul_backward";
 const BCE_LOSS_FORWARD: &str = "bce_loss_forward";
 const BCE_LOSS_BACKWARD: &str = "bce_loss_backward";
+const BCE_LOSS_WITH_OPTS_FORWARD: &str = "bce_loss_with_opts_forward";
+const BCE_LOSS_WITH_OPTS_BACKWARD: &str = "bce_loss_with_opts_backward";
 const BCE_WITH_LOGITS_FORWARD: &str = "bce_with_logits_forward";
 const BCE_WITH_LOGITS_BACKWARD: &str = "bce_with_logits_backward";
+const BCE_WITH_LOGITS_WITH_OPTS_FORWARD: &str = "bce_with_logits_with_opts_forward";
+const BCE_WITH_LOGITS_WITH_OPTS_BACKWARD: &str = "bce_with_logits_with_opts_backward";
 const KL_DIV_FORWARD: &str = "kl_div_forward";
 const KL_DIV_BACKWARD: &str = "kl_div_backward";
 const NLL_LOSS_FORWARD: &str = "nll_loss_forward";
@@ -386,17 +399,21 @@ pub struct AttentionDims {
     /// to query `i` when `|i - j| <= radius`. At least 1; always `None` with
     /// `causal` or a `window`, when `Tq != Tk`, and for a radius of at least
     /// `Tk - 1`. The `f32` score scale is not here (this type is `Eq`):
-    /// backends read it with [`crate::attention_scale`].
+    /// backends read it with [`crate::backend_contract::attention_scale`].
     pub radius: Option<usize>,
     /// Bias (`bias`).
     pub bias: Option<AttentionBias>,
     /// A `key_lens` tensor `[B]` was given.
     pub key_lens: bool,
+    /// Cumulative segment offsets `cu_seqlens` were given for packed causal attention.
+    pub cu_seqlens: bool,
+    /// Permit `-inf` entries in `bias` to mask keys (`AttentionOpts::allow_neg_inf_bias`).
+    pub allow_neg_inf_bias: bool,
 }
 
 /// Dimensions of the gated delta rule ([`crate::GdnInputs`]): `q`, `k`
 /// `[B, T, H, Dk]`, `v` `[B, T, H, Dv]`, `g`, `beta` `[B, T, H]`, states
-/// `[B, H, Dk, Dv]`, checkpoints `[B, H, checkpoints, Dk, Dv]`. Every one of
+/// `[segments, H, Dk, Dv]`, checkpoints `[B, H, checkpoints, Dk, Dv]`. Every one of
 /// those tensors' `f32` byte counts fits `usize`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GdnDims {
@@ -410,8 +427,12 @@ pub struct GdnDims {
     pub key_dim: usize,
     /// Value dim (`value_dim`).
     pub value_dim: usize,
-    /// `ceil(seq / GDN_CHECKPOINT_TOKENS)`.
+    /// `ceil(seq / GDN_CHECKPOINT_TOKENS)` when unpacked, or
+    /// `sum_s ceil(T_s / GDN_CHECKPOINT_TOKENS)` when `cu_seqlens` is given.
     pub checkpoints: usize,
+    /// Number of independent sequences: `batch` when unpacked, or
+    /// `cu_seqlens.len() - 1` when packed (`batch == 1`).
+    pub segments: usize,
 }
 
 impl GdnDims {
@@ -420,9 +441,9 @@ impl GdnDims {
         self.batch * self.seq * self.heads
     }
 
-    /// `[B, H, Dk, Dv]`.
+    /// `[segments, H, Dk, Dv]` (`[B, H, Dk, Dv]` when unpacked).
     pub fn state_shape(&self) -> [usize; 4] {
-        [self.batch, self.heads, self.key_dim, self.value_dim]
+        [self.segments, self.heads, self.key_dim, self.value_dim]
     }
 
     /// `[B, H, checkpoints, Dk, Dv]`.
@@ -1276,6 +1297,44 @@ pub fn per_head_sigmoid_gate_backward_dims(
     gate_layout(OP, input, weight, bias, attn_out)
 }
 
+/// Validate cumulative segment lengths `cu_seqlens` for a packed `[1, total_seq, ...]`
+/// sequence: must have at least 2 entries, start at 0, strictly increase, and end at
+/// `total_seq`. Returns the number of segments `S = cu_seqlens.len() - 1`.
+pub fn validate_cu_seqlens(
+    op: &'static str,
+    cu_seqlens: &[u32],
+    total_seq: usize,
+) -> Result<usize, OjasError> {
+    if cu_seqlens.len() < 2 {
+        return Err(refuse(op, "cu_seqlens must have at least 2 entries [0, T]"));
+    }
+    if cu_seqlens[0] != 0 {
+        return Err(refuse(
+            op,
+            format!("cu_seqlens[0] is {}, expected 0", cu_seqlens[0]),
+        ));
+    }
+    for (i, w) in cu_seqlens.windows(2).enumerate() {
+        if w[1] <= w[0] {
+            return Err(refuse(
+                op,
+                format!(
+                    "cu_seqlens segment {i} is empty or non-increasing ({} -> {})",
+                    w[0], w[1]
+                ),
+            ));
+        }
+    }
+    let last = *cu_seqlens.last().unwrap() as usize;
+    if last != total_seq {
+        return Err(refuse(
+            op,
+            format!("cu_seqlens ends at {last}, expected total seq {total_seq}"),
+        ));
+    }
+    Ok(cu_seqlens.len() - 1)
+}
+
 fn gdn_layout(op: &'static str, x: &GdnInputs<'_>) -> Result<GdnDims, OjasError> {
     let &[batch, seq, heads, key_dim] = x.q.shape() else {
         return Err(refuse(op, "gdn q must be rank 4 [B, T, H, Dk]"));
@@ -1311,13 +1370,34 @@ fn gdn_layout(op: &'static str, x: &GdnInputs<'_>) -> Result<GdnDims, OjasError>
             ));
         }
     }
+    let (segments, checkpoints) = match x.cu_seqlens {
+        None => (batch, seq.div_ceil(GDN_CHECKPOINT_TOKENS)),
+        Some(cu) => {
+            if batch != 1 {
+                return Err(refuse(
+                    op,
+                    format!("gdn cu_seqlens requires batch == 1, got {batch}"),
+                ));
+            }
+            let segs = validate_cu_seqlens(op, cu, seq)?;
+            let mut ckpts = 0usize;
+            for w in cu.windows(2) {
+                let len = (w[1] - w[0]) as usize;
+                ckpts = ckpts
+                    .checked_add(len.div_ceil(GDN_CHECKPOINT_TOKENS))
+                    .ok_or_else(|| refuse(op, "gdn packed checkpoint count overflows"))?;
+            }
+            (segs, ckpts)
+        }
+    };
     let dims = GdnDims {
         batch,
         seq,
         heads,
         key_dim,
         value_dim,
-        checkpoints: seq.div_ceil(GDN_CHECKPOINT_TOKENS),
+        checkpoints,
+        segments,
     };
     if let Some(s0) = x.initial_state {
         if s0.shape() != dims.state_shape() {
@@ -1461,6 +1541,48 @@ pub fn causal_conv1d_silu_backward_dims(
     f32_operands(OP, &[input, weight, grad_output])?;
     same(OP, input.shape(), grad_output.shape())?;
     conv1d_layout(OP, input, weight)
+}
+
+/// [`crate::BackendModule::causal_conv1d_silu_packed_forward`]: `input` `[1, T, C]`,
+/// `weight` `[C, K]`, both `F32`, and `cu_seqlens` `[0, T_0, ..., T]`.
+pub fn causal_conv1d_silu_packed_forward_dims(
+    input: &Tensor,
+    weight: &Tensor,
+    cu_seqlens: &[u32],
+) -> Result<Conv1dDims, OjasError> {
+    const OP: &str = CONV1D_PACKED_FORWARD;
+    f32_operands(OP, &[input, weight])?;
+    let d = conv1d_layout(OP, input, weight)?;
+    if d.batch != 1 {
+        return Err(refuse(
+            OP,
+            format!("packed conv1d requires batch == 1, got {}", d.batch),
+        ));
+    }
+    validate_cu_seqlens(OP, cu_seqlens, d.time)?;
+    Ok(d)
+}
+
+/// [`crate::BackendModule::causal_conv1d_silu_packed_backward`]: the forward's operands
+/// and `grad_output` shaped like `input`.
+pub fn causal_conv1d_silu_packed_backward_dims(
+    input: &Tensor,
+    weight: &Tensor,
+    cu_seqlens: &[u32],
+    grad_output: &Tensor,
+) -> Result<Conv1dDims, OjasError> {
+    const OP: &str = CONV1D_PACKED_BACKWARD;
+    f32_operands(OP, &[input, weight, grad_output])?;
+    same(OP, input.shape(), grad_output.shape())?;
+    let d = conv1d_layout(OP, input, weight)?;
+    if d.batch != 1 {
+        return Err(refuse(
+            OP,
+            format!("packed conv1d requires batch == 1, got {}", d.batch),
+        ));
+    }
+    validate_cu_seqlens(OP, cu_seqlens, d.time)?;
+    Ok(d)
 }
 
 /// [`crate::BackendModule::gated_rms_norm_forward`]: `input` and `gate` of one
@@ -1691,14 +1813,14 @@ pub fn residual_add_backward_dims(
     same_shape_pointwise(ADD_BACKWARD, &[x, y, grad_output])
 }
 
-/// [`crate::BackendFloat::accumulate_grad`]: `grad` shaped like `acc`, both `F32`
+/// [`crate::BackendOptim::accumulate_grad`]: `grad` shaped like `acc`, both `F32`
 /// (the rules of [`residual_add_forward_dims`], reported as
 /// `accumulate_grad`). Returns the element count.
 pub fn accumulate_grad_dims(acc: &Tensor, grad: &Tensor) -> Result<usize, OjasError> {
     same_shape(ACCUMULATE_GRAD, &[acc, grad])
 }
 
-/// [`crate::BackendFloat::scale_grad`]: an `F32` `grad` of any rank. Returns the
+/// [`crate::BackendOptim::scale_grad`]: an `F32` `grad` of any rank. Returns the
 /// element count.
 pub fn scale_grad_dims(grad: &Tensor) -> Result<usize, OjasError> {
     f32_operand(SCALE_GRAD, grad)
@@ -2294,6 +2416,76 @@ pub fn bce_loss_backward_dims(pred: &Tensor, target: &Tensor) -> Result<usize, O
     same_shape(BCE_LOSS_BACKWARD, &[pred, target])
 }
 
+fn validate_bce_opts(
+    op: &'static str,
+    input: &Tensor,
+    target: &Tensor,
+    grad_output: Option<&Tensor>,
+    opts: crate::BceOpts<'_>,
+) -> Result<usize, OjasError> {
+    let n = same_shape(op, &[input, target])?;
+    let shape = target.shape();
+    if let Some(pw) = opts.pos_weight {
+        f32_operands(op, &[pw])?;
+        let pw_shape = pw.shape();
+        let last_dim = shape.last().copied().unwrap_or(1);
+        let valid_shape = pw_shape == shape || pw_shape == [1] || pw_shape == [last_dim];
+        if !valid_shape {
+            return Err(refuse(
+                op,
+                format!(
+                    "pos_weight shape {pw_shape:?} must match target {shape:?}, [1], or [{last_dim}]"
+                ),
+            ));
+        }
+    }
+    if let Some(w) = opts.weight {
+        same_shape(op, &[target, w])?;
+    }
+    if let Some(m) = opts.mask {
+        same_shape(op, &[target, m])?;
+    }
+    if let Some(g) = grad_output {
+        f32_operands(op, &[g])?;
+        match opts.reduction {
+            crate::LossReduction::Mean | crate::LossReduction::Sum => {
+                if g.shape() != [1] {
+                    return Err(refuse(
+                        op,
+                        format!(
+                            "grad_output shape {:?} must be [1] for reduced BCE",
+                            g.shape()
+                        ),
+                    ));
+                }
+            }
+            crate::LossReduction::None => {
+                same_shape(op, &[target, g])?;
+            }
+        }
+    }
+    Ok(n)
+}
+
+/// [`crate::BackendModule::bce_loss_with_opts_forward`]: validates `pred`, `target`, and [`crate::BceOpts`].
+pub fn bce_loss_with_opts_forward_dims(
+    pred: &Tensor,
+    target: &Tensor,
+    opts: crate::BceOpts<'_>,
+) -> Result<usize, OjasError> {
+    validate_bce_opts(BCE_LOSS_WITH_OPTS_FORWARD, pred, target, None, opts)
+}
+
+/// [`crate::BackendModule::bce_loss_with_opts_backward`]: validates `pred`, `target`, optional `grad_output`, and [`crate::BceOpts`].
+pub fn bce_loss_with_opts_backward_dims(
+    pred: &Tensor,
+    target: &Tensor,
+    grad_output: Option<&Tensor>,
+    opts: crate::BceOpts<'_>,
+) -> Result<usize, OjasError> {
+    validate_bce_opts(BCE_LOSS_WITH_OPTS_BACKWARD, pred, target, grad_output, opts)
+}
+
 /// [`crate::BackendModule::bce_with_logits_forward`]: `logits` and `target` of one shape, `F32`.
 pub fn bce_with_logits_forward_dims(logits: &Tensor, target: &Tensor) -> Result<usize, OjasError> {
     same_shape(BCE_WITH_LOGITS_FORWARD, &[logits, target])
@@ -2302,6 +2494,37 @@ pub fn bce_with_logits_forward_dims(logits: &Tensor, target: &Tensor) -> Result<
 /// [`crate::BackendModule::bce_with_logits_backward`]: `logits` and `target` of one shape, `F32`.
 pub fn bce_with_logits_backward_dims(logits: &Tensor, target: &Tensor) -> Result<usize, OjasError> {
     same_shape(BCE_WITH_LOGITS_BACKWARD, &[logits, target])
+}
+
+/// [`crate::BackendModule::bce_with_logits_with_opts_forward`]: validates `logits`, `target`, and [`crate::BceOpts`].
+pub fn bce_with_logits_with_opts_forward_dims(
+    logits: &Tensor,
+    target: &Tensor,
+    opts: crate::BceOpts<'_>,
+) -> Result<usize, OjasError> {
+    validate_bce_opts(
+        BCE_WITH_LOGITS_WITH_OPTS_FORWARD,
+        logits,
+        target,
+        None,
+        opts,
+    )
+}
+
+/// [`crate::BackendModule::bce_with_logits_with_opts_backward`]: validates `logits`, `target`, optional `grad_output`, and [`crate::BceOpts`].
+pub fn bce_with_logits_with_opts_backward_dims(
+    logits: &Tensor,
+    target: &Tensor,
+    grad_output: Option<&Tensor>,
+    opts: crate::BceOpts<'_>,
+) -> Result<usize, OjasError> {
+    validate_bce_opts(
+        BCE_WITH_LOGITS_WITH_OPTS_BACKWARD,
+        logits,
+        target,
+        grad_output,
+        opts,
+    )
 }
 
 /// [`crate::BackendModule::kl_div_forward`]: `log_probs` and `targets` of one shape, `F32`.
@@ -2608,9 +2831,14 @@ pub fn concat_dims(inputs: &[&Tensor], axis: usize) -> Result<ConcatDims, OjasEr
 /// [`crate::BackendFloat::fill`]: refused in this order. A `shape` with a zero
 /// extent is [`OjasError::Shape`] (rank 0 is one element); then element and
 /// byte counts that overflow `usize` are [`OjasError::OutOfRange`]; and then
-/// the value, which must be finite ([`OjasError::NonFinite`]) and exactly
-/// representable in `dtype`. Anything else is [`OjasError::OutOfRange`], never
-/// rounded or truncated. Returns the element count.
+/// the value, which must be finite ([`OjasError::NonFinite`], as no op takes
+/// or stores a NaN or an infinity) and exactly representable in `dtype`: any
+/// finite `f32` for `F32`/`F64`; one a bf16 holds bit for bit for `Bf16`; one
+/// an IEEE-754 binary16 holds bit for bit for `F16`; one an FP8 format holds
+/// bit for bit for `Fp8E4M3`/`Fp8E5M2`; an integer in range for signed and
+/// unsigned integer dtypes (`-0.0` is 0); or `0.0`/`1.0` for `Bool`. Anything
+/// else is [`OjasError::OutOfRange`], never rounded or truncated. Returns the
+/// element count.
 pub fn fill_dims(shape: &[usize], dtype: DType, value: f32) -> Result<usize, OjasError> {
     const OP: &str = FILL;
     if shape.contains(&0) {
@@ -2628,10 +2856,7 @@ pub fn fill_dims(shape: &[usize], dtype: DType, value: f32) -> Result<usize, Oja
                 format!("{value:e} is not exactly representable in bf16"),
             ));
         }
-        DType::F16
-            if crate::dtype::f16_to_f32(crate::dtype::f32_to_f16(value)).to_bits()
-                != value.to_bits() =>
-        {
+        DType::F16 if crate::dtype::round_f32_to_f16(value).to_bits() != value.to_bits() => {
             return Err(too_large(
                 OP,
                 format!("{value:e} is not exactly representable in f16"),
@@ -2661,20 +2886,20 @@ pub fn fill_dims(shape: &[usize], dtype: DType, value: f32) -> Result<usize, Oja
                 format!("{value:e} is not an integer in 0..2^32"),
             ));
         }
-        DType::I8 if value.fract() != 0.0 || value < -128.0 || value > 127.0 => {
+        DType::I8 if value.fract() != 0.0 || !(-128.0..=127.0).contains(&value) => {
             return Err(too_large(
                 OP,
                 format!("{value:e} is not an integer in -128..=127"),
             ));
         }
-        DType::I16 if value.fract() != 0.0 || value < -32_768.0 || value > 32_767.0 => {
+        DType::I16 if value.fract() != 0.0 || !(-32768.0..=32767.0).contains(&value) => {
             return Err(too_large(
                 OP,
                 format!("{value:e} is not an integer in -32768..=32767"),
             ));
         }
         DType::I32
-            if value.fract() != 0.0 || value < -2_147_483_648.0 || value >= 2_147_483_648.0 =>
+            if value.fract() != 0.0 || !(-2_147_483_648.0..2_147_483_648.0).contains(&value) =>
         {
             return Err(too_large(
                 OP,
@@ -2683,15 +2908,15 @@ pub fn fill_dims(shape: &[usize], dtype: DType, value: f32) -> Result<usize, Oja
         }
         DType::I64
             if value.fract() != 0.0
-                || value < -9_223_372_036_854_775_808.0
-                || value >= 9_223_372_036_854_775_808.0 =>
+                || !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0)
+                    .contains(&value) =>
         {
             return Err(too_large(
                 OP,
                 format!("{value:e} is not an integer in -2^63..2^63"),
             ));
         }
-        DType::U8 if value.fract() != 0.0 || value < 0.0 || value > 255.0 => {
+        DType::U8 if value.fract() != 0.0 || !(0.0..=255.0).contains(&value) => {
             return Err(too_large(
                 OP,
                 format!("{value:e} is not an integer in 0..=255"),
@@ -3282,9 +3507,9 @@ pub fn nll_loss_backward_dims(log_probs: &Tensor, targets: &Tensor) -> Result<Ce
     ce_dims(NLL_LOSS_BACKWARD, log_probs, targets)
 }
 
-/// [`crate::BackendFloat::clip_grad_norm`]: at least one gradient, each `F32` of
+/// [`crate::BackendOptim::clip_grad_norm`]: at least one gradient, each `F32` of
 /// any rank and any shape. Returns the total element count, whose `f32`
-/// bytes fit `usize`. `max_norm` is checked by [`crate::clip_scale`].
+/// bytes fit `usize`. `max_norm` is checked by [`crate::backend_contract::clip_scale`].
 pub fn clip_grad_norm_dims(grads: &[Tensor]) -> Result<usize, OjasError> {
     const OP: &str = CLIP;
     if grads.is_empty() {
@@ -3303,9 +3528,9 @@ pub fn clip_grad_norm_dims(grads: &[Tensor]) -> Result<usize, OjasError> {
     Ok(total)
 }
 
-/// [`crate::BackendModule::adamw_step`]: `param`, `grad`, `moment1` and `moment2`
+/// [`crate::BackendOptim::adamw_step`]: `param`, `grad`, `moment1` and `moment2`
 /// `F32`, each later one shaped like `param`. Returns the element count.
-/// The config and step are checked by [`crate::check_adamw`].
+/// The config and step are checked by [`crate::backend_contract::check_adamw`].
 pub fn adamw_step_dims(
     param: &Tensor,
     grad: &Tensor,
@@ -3315,10 +3540,53 @@ pub fn adamw_step_dims(
     same_shape(ADAMW, &[param, grad, moment1, moment2])
 }
 
-/// [`crate::BackendModule::adamw_step_batch`]: `grad_scale` finite and `>= 0`,
+/// [`crate::BackendOptim::sgd_step`]: `param`, `grad`, and optional
+/// `momentum_buf` `F32`, each shaped like `param`. Returns the element count.
+pub fn sgd_step_dims(
+    param: &Tensor,
+    grad: &Tensor,
+    momentum_buf: Option<&Tensor>,
+) -> Result<usize, OjasError> {
+    match momentum_buf {
+        Some(buf) => same_shape(SGD, &[param, grad, buf]),
+        None => same_shape(SGD, &[param, grad]),
+    }
+}
+
+/// [`crate::BackendOptim::adam_step`]: `param`, `grad`, `moment1` and `moment2`
+/// `F32`, each later one shaped like `param`. Returns the element count.
+/// The config and step are checked by [`crate::backend_contract::check_adam`].
+pub fn adam_step_dims(
+    param: &Tensor,
+    grad: &Tensor,
+    moment1: &Tensor,
+    moment2: &Tensor,
+) -> Result<usize, OjasError> {
+    same_shape(ADAM, &[param, grad, moment1, moment2])
+}
+
+/// [`crate::BackendOptim::rmsprop_step`]: `param`, `grad`, `square_avg`, and
+/// optional `momentum_buf` / `grad_avg` `F32`, each shaped like `param`.
+/// Returns the element count.
+pub fn rmsprop_step_dims(
+    param: &Tensor,
+    grad: &Tensor,
+    square_avg: &Tensor,
+    momentum_buf: Option<&Tensor>,
+    grad_avg: Option<&Tensor>,
+) -> Result<usize, OjasError> {
+    match (momentum_buf, grad_avg) {
+        (Some(m), Some(g)) => same_shape(RMSPROP, &[param, grad, square_avg, m, g]),
+        (Some(m), None) => same_shape(RMSPROP, &[param, grad, square_avg, m]),
+        (None, Some(g)) => same_shape(RMSPROP, &[param, grad, square_avg, g]),
+        (None, None) => same_shape(RMSPROP, &[param, grad, square_avg]),
+    }
+}
+
+/// [`crate::BackendOptim::adamw_step_batch`]: `grad_scale` finite and `>= 0`,
 /// and for every entry `param`, `grad`, `moment1` and `moment2` `F32` with
 /// identical non-empty shape. Returns each entry's element count in order.
-/// Each entry's config and step are checked by [`crate::check_adamw`].
+/// Each entry's config and step are checked by [`crate::backend_contract::check_adamw`].
 pub fn adamw_step_batch_dims(
     entries: &[crate::AdamWBatchEntry<'_>],
     grad_scale: f32,
@@ -3342,7 +3610,120 @@ pub fn adamw_step_batch_dims(
     Ok(lens)
 }
 
-/// [`crate::BackendModule::check_grads_finite`]: `max_abs` (when `Some`) finite
+/// [`crate::BackendOptim::adam_step_batch`]: `grad_scale` finite and `>= 0`,
+/// and every entry's tensors `F32` with identical non-empty shape.
+pub fn adam_step_batch_dims(
+    entries: &[crate::AdamBatchEntry<'_>],
+    grad_scale: f32,
+) -> Result<Vec<usize>, OjasError> {
+    const OP: &str = "adam_step_batch";
+    if !grad_scale.is_finite() {
+        return Err(OjasError::NonFinite { op: OP });
+    }
+    if grad_scale < 0.0 {
+        return Err(OjasError::OutOfRange {
+            op: OP,
+            detail: format!("grad_scale {grad_scale} is negative"),
+        });
+    }
+    let mut lens = Vec::with_capacity(entries.len());
+    for e in entries {
+        lens.push(same_shape(OP, &[e.param, e.grad, e.moment1, e.moment2])?);
+    }
+    Ok(lens)
+}
+
+/// [`crate::BackendOptim::rmsprop_step_batch`]: `grad_scale` finite and `>= 0`,
+/// and every entry's tensors `F32` with identical non-empty shape.
+pub fn rmsprop_step_batch_dims(
+    entries: &[crate::RMSpropBatchEntry<'_>],
+    grad_scale: f32,
+) -> Result<Vec<usize>, OjasError> {
+    const OP: &str = "rmsprop_step_batch";
+    if !grad_scale.is_finite() {
+        return Err(OjasError::NonFinite { op: OP });
+    }
+    if grad_scale < 0.0 {
+        return Err(OjasError::OutOfRange {
+            op: OP,
+            detail: format!("grad_scale {grad_scale} is negative"),
+        });
+    }
+    let mut lens = Vec::with_capacity(entries.len());
+    for e in entries {
+        let mut all = Vec::with_capacity(5);
+        all.push(&*e.param);
+        all.push(e.grad);
+        all.push(&*e.square_avg);
+        if let Some(m) = e.momentum_buf.as_deref() {
+            all.push(m);
+        }
+        if let Some(g) = e.grad_avg.as_deref() {
+            all.push(g);
+        }
+        lens.push(same_shape(OP, &all)?);
+    }
+    Ok(lens)
+}
+
+/// [`crate::BackendOptim::adagrad_step`]: `param`, `grad`, and `state_sum`
+/// `F32` with identical non-empty shape.
+pub fn adagrad_step_dims(
+    param: &Tensor,
+    grad: &Tensor,
+    state_sum: &Tensor,
+) -> Result<usize, OjasError> {
+    same_shape("adagrad_step", &[param, grad, state_sum])
+}
+
+/// [`crate::BackendOptim::adagrad_step_batch`]: `grad_scale` finite and `>= 0`,
+/// and every entry's tensors `F32` with identical non-empty shape.
+pub fn adagrad_step_batch_dims(
+    entries: &[crate::AdagradBatchEntry<'_>],
+    grad_scale: f32,
+) -> Result<Vec<usize>, OjasError> {
+    const OP: &str = "adagrad_step_batch";
+    if !grad_scale.is_finite() {
+        return Err(OjasError::NonFinite { op: OP });
+    }
+    if grad_scale < 0.0 {
+        return Err(OjasError::OutOfRange {
+            op: OP,
+            detail: format!("grad_scale {grad_scale} is negative"),
+        });
+    }
+    let mut lens = Vec::with_capacity(entries.len());
+    for e in entries {
+        lens.push(same_shape(OP, &[e.param, e.grad, e.state_sum])?);
+    }
+    Ok(lens)
+}
+
+/// [`crate::BackendOptim::grad_scaler_unscale_check`]: `inv_scale` finite and
+/// strictly positive, and every gradient tensor `F32` with non-empty shape.
+pub fn grad_scaler_unscale_check_dims(
+    grads: &[Tensor],
+    inv_scale: f32,
+) -> Result<Vec<usize>, OjasError> {
+    const OP: &str = "grad_scaler_unscale_check";
+    if !inv_scale.is_finite() {
+        return Err(OjasError::NonFinite { op: OP });
+    }
+    if inv_scale <= 0.0 {
+        return Err(OjasError::OutOfRange {
+            op: OP,
+            detail: format!("inv_scale {inv_scale} must be > 0"),
+        });
+    }
+    let mut lens = Vec::with_capacity(grads.len());
+    for g in grads {
+        f32_operands(OP, &[g])?;
+        lens.push(g.num_elements()?);
+    }
+    Ok(lens)
+}
+
+/// [`crate::BackendOptim::check_grads_finite`]: `max_abs` (when `Some`) finite
 /// and `>= 0`, and every gradient tensor `F32` with non-empty shape. Returns
 /// each gradient's element count in order.
 pub fn check_grads_finite_dims(
@@ -3369,7 +3750,7 @@ pub fn check_grads_finite_dims(
     Ok(lens)
 }
 
-/// [`crate::BackendModule::muon_ns5_step`]: `param` a rank-2 `F32` matrix, `grad`
+/// [`crate::BackendOptim::muon_ns5_step`]: `param` a rank-2 `F32` matrix, `grad`
 /// and then `momentum` shaped like it. The config is the backend's.
 pub fn muon_ns5_step_dims(
     param: &Tensor,
@@ -3610,6 +3991,30 @@ fn attention_layout(
             ));
         }
     }
+    if let Some(cu) = opts.cu_seqlens {
+        if !opts.causal {
+            return Err(refuse(op, "attention cu_seqlens requires causal = true"));
+        }
+        if batch != 1 {
+            return Err(refuse(
+                op,
+                format!("attention cu_seqlens requires batch == 1, got {batch}"),
+            ));
+        }
+        if q_len != kv_len {
+            return Err(refuse(
+                op,
+                format!("attention cu_seqlens requires q_len ({q_len}) == kv_len ({kv_len})"),
+            ));
+        }
+        if opts.key_lens.is_some() || opts.radius.is_some() || opts.bias.is_some() {
+            return Err(refuse(
+                op,
+                "attention cu_seqlens cannot be combined with key_lens, radius, or bias",
+            ));
+        }
+        validate_cu_seqlens(op, cu, q_len)?;
+    }
     Ok(AttentionDims {
         batch,
         heads,
@@ -3622,6 +4027,8 @@ fn attention_layout(
         radius: opts.radius.filter(|&r| r < kv_len.saturating_sub(1)),
         bias,
         key_lens: opts.key_lens.is_some(),
+        cu_seqlens: opts.cu_seqlens.is_some(),
+        allow_neg_inf_bias: opts.allow_neg_inf_bias,
     })
 }
 
@@ -3762,6 +4169,35 @@ pub(crate) fn rank4(
 /// the ring: the span from the oldest visible position to `kv_len - 1`,
 /// `kv_len` without a window and `min(kv_len, Tq + window - 1)` with one,
 /// is at most `Tcap`.
+/// Check a KV cache tensor's dtype: `F32`, `Bf16`, or `Fp8E4m3`.
+fn kv_cache_operand(op: &'static str, t: &Tensor) -> Result<DType, OjasError> {
+    let dt = t.dtype();
+    if matches!(dt, DType::F32 | DType::Bf16 | DType::Fp8E4M3) {
+        Ok(dt)
+    } else {
+        Err(OjasError::Dtype {
+            op,
+            expected: DType::F32,
+            got: dt,
+        })
+    }
+}
+
+/// Check a KV write source tensor's dtype: `F32` or matching `cache_dtype`.
+fn kv_src_operand(op: &'static str, src: &Tensor, cache_dtype: DType) -> Result<(), OjasError> {
+    let dt = src.dtype();
+    if dt == DType::F32 || dt == cache_dtype {
+        Ok(())
+    } else {
+        Err(OjasError::Dtype {
+            op,
+            expected: DType::F32,
+            got: dt,
+        })
+    }
+}
+
+/// Check the operands of [`crate::BackendModule::cached_attention_forward`].
 pub fn cached_attention_dims(
     q: &Tensor,
     k_cache: &Tensor,
@@ -3772,9 +4208,16 @@ pub fn cached_attention_dims(
     const OP: &str = "cached_attention_forward";
     f32_operand(OP, q)?;
     let [batch, tq, heads, head_dim] = rank4(OP, "q", q)?;
-    f32_operand(OP, k_cache)?;
+    let k_dt = kv_cache_operand(OP, k_cache)?;
     let k = rank4(OP, "k_cache", k_cache)?;
-    f32_operand(OP, v_cache)?;
+    let v_dt = kv_cache_operand(OP, v_cache)?;
+    if v_dt != k_dt {
+        return Err(OjasError::Dtype {
+            op: OP,
+            expected: k_dt,
+            got: v_dt,
+        });
+    }
     let v = rank4(OP, "v_cache", v_cache)?;
     if k != v {
         return Err(refuse(OP, format!("k_cache {k:?} != v_cache {v:?}")));
@@ -3833,6 +4276,65 @@ pub fn cached_attention_dims(
     })
 }
 
+/// Check the operands of [`crate::BackendModule::cached_attention_forward_with_bias`]:
+/// all [`cached_attention_dims`] checks, plus an optional rank-4 `F32`/`Bf16`
+/// bias `[Bb, Hb, Tqb, kv_len]` broadcasting to `[B, H, Tq, kv_len]`.
+pub fn cached_attention_with_bias_dims(
+    q: &Tensor,
+    k_cache: &Tensor,
+    v_cache: &Tensor,
+    kv_len: usize,
+    window: Option<usize>,
+    bias: Option<&Tensor>,
+) -> Result<(KvDims, Option<AttentionBias>), OjasError> {
+    const OP: &str = "cached_attention_forward_with_bias";
+    let dims = cached_attention_dims(q, k_cache, v_cache, kv_len, window).map_err(|e| match e {
+        OjasError::Shape { detail, .. } => OjasError::Shape { op: OP, detail },
+        OjasError::Dtype { expected, got, .. } => OjasError::Dtype {
+            op: OP,
+            expected,
+            got,
+        },
+        OjasError::OutOfRange { detail, .. } => OjasError::OutOfRange { op: OP, detail },
+        other => other,
+    })?;
+    let bias_dims = match bias {
+        None => None,
+        Some(bias) => {
+            matmul_operand(OP, bias)?;
+            let &[bb, bh, bq, bk] = bias.shape() else {
+                return Err(refuse(
+                    OP,
+                    format!(
+                        "cached attention bias {:?} must be rank 4 [Bb, Hb, Tqb, kv_len]",
+                        bias.shape()
+                    ),
+                ));
+            };
+            let fits = |extent: usize, full: usize| extent == 1 || extent == full;
+            if !(fits(bb, dims.batch) && fits(bh, dims.heads) && fits(bq, dims.new) && bk == kv_len)
+            {
+                return Err(refuse(
+                    OP,
+                    format!(
+                        "cached attention bias {:?} does not broadcast to [{}, {}, {}, {kv_len}]",
+                        bias.shape(),
+                        dims.batch,
+                        dims.heads,
+                        dims.new
+                    ),
+                ));
+            }
+            Some(AttentionBias {
+                batch: bb,
+                heads: bh,
+                queries: bq,
+            })
+        }
+    };
+    Ok((dims, bias_dims))
+}
+
 /// Check the operands of [`crate::BackendModule::kv_cache_write`]: `F32` `cache
 /// [B, Tcap, Hkv, D]` and `src [B, Tn, Hkv, D]`, every dimension non-zero,
 /// `Tn <= Tcap`, and `at + Tn` without overflow. Position `at + t` goes to
@@ -3840,9 +4342,9 @@ pub fn cached_attention_dims(
 /// past `Tcap` is a plain prefix.
 pub fn kv_cache_write_dims(cache: &Tensor, src: &Tensor, at: usize) -> Result<KvDims, OjasError> {
     const OP: &str = "kv_cache_write";
-    f32_operand(OP, cache)?;
+    let cache_dt = kv_cache_operand(OP, cache)?;
     let [batch, capacity, kv_heads, head_dim] = rank4(OP, "cache", cache)?;
-    f32_operand(OP, src)?;
+    kv_src_operand(OP, src, cache_dt)?;
     let [sb, tn, sh, sd] = rank4(OP, "src", src)?;
     if [sb, sh, sd] != [batch, kv_heads, head_dim] {
         return Err(refuse(
@@ -3981,6 +4483,418 @@ fn dequant_affine_bf16_dims_op(
         cols,
         groups,
         words,
+    })
+}
+
+/// Dimensions of a checked [`crate::BackendModule::dequant_fp8_bf16`] call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fp8Dims {
+    /// Number of rows in the weight matrix.
+    pub rows: usize,
+    /// Number of columns in the weight matrix.
+    pub cols: usize,
+    /// Number of quantisation groups per row.
+    pub groups: usize,
+}
+
+/// Check the operands of [`crate::BackendModule::dequant_fp8_bf16`]: `data` is `Fp8E4m3 [rows, cols]`,
+/// `scales` is `Bf16 [rows, groups]`, with `cols == groups * spec.group_size()`.
+pub fn dequant_fp8_bf16_dims(
+    data: &Tensor,
+    scales: &Tensor,
+    spec: crate::Fp8Spec,
+) -> Result<Fp8Dims, OjasError> {
+    const OP: &str = "dequant_fp8_bf16";
+    operand(OP, data, DType::Fp8E4M3)?;
+    operand(OP, scales, DType::Bf16)?;
+    let (rows, cols) = rank2(OP, "data", data)?;
+    let (srows, groups) = rank2(OP, "scales", scales)?;
+    if srows != rows {
+        return Err(refuse(
+            OP,
+            format!(
+                "rows disagree: data {:?}, scales {:?}",
+                data.shape(),
+                scales.shape()
+            ),
+        ));
+    }
+    let geometry = spec.geometry(OP, rows, cols)?;
+    if groups != geometry.groups {
+        return Err(refuse(
+            OP,
+            format!(
+                "scales has {groups} groups per row for cols {cols}; group size {} needs {}",
+                spec.group_size(),
+                geometry.groups
+            ),
+        ));
+    }
+    Ok(Fp8Dims { rows, cols, groups })
+}
+
+/// Validated dimensions of [`crate::BackendModule::paged_kv_cache_write`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PagedKvWriteDims {
+    /// Total physical blocks in the KV cache pool.
+    pub num_blocks: usize,
+    /// Number of token slots per physical block.
+    pub block_size: usize,
+    /// Number of tokens being written in this call.
+    pub num_tokens: usize,
+    /// Number of KV heads.
+    pub kv_heads: usize,
+    /// Per-head dimension.
+    pub head_dim: usize,
+    /// Element dtype stored in the KV cache pool.
+    pub cache_dtype: DType,
+}
+
+/// Check the operands of [`crate::BackendModule::paged_kv_cache_write`]:
+/// `cache_pool` `[num_blocks, block_size, Hkv, D]` (`F32 | Bf16 | Fp8E4m3`),
+/// `src` `[N, Hkv, D]` (`F32` or matching `cache_pool.dtype()`),
+/// `slot_mapping` `[N]` (`U32`).
+pub fn paged_kv_cache_write_dims(
+    cache_pool: &Tensor,
+    src: &Tensor,
+    slot_mapping: &Tensor,
+) -> Result<PagedKvWriteDims, OjasError> {
+    const OP: &str = "paged_kv_cache_write";
+    let cache_dtype = kv_cache_operand(OP, cache_pool)?;
+    let [num_blocks, block_size, kv_heads, head_dim] = rank4(OP, "cache_pool", cache_pool)?;
+    kv_src_operand(OP, src, cache_dtype)?;
+    let [num_tokens, sh, sd] = match src.shape() {
+        &[n, h, d] => [n, h, d],
+        other => {
+            return Err(refuse(
+                OP,
+                format!("src rank {} != 3 [N, Hkv, D] ({other:?})", other.len()),
+            ))
+        }
+    };
+    operand(OP, slot_mapping, DType::U32)?;
+    let &[sm_n] = slot_mapping.shape() else {
+        return Err(refuse(
+            OP,
+            format!(
+                "slot_mapping rank {} != 1 [N] ({:?})",
+                slot_mapping.shape().len(),
+                slot_mapping.shape()
+            ),
+        ));
+    };
+    if [num_blocks, block_size, kv_heads, head_dim, num_tokens, sm_n].contains(&0) {
+        return Err(refuse(
+            OP,
+            format!(
+                "zero dimension in cache_pool {:?}, src {:?}, or slot_mapping {:?}",
+                cache_pool.shape(),
+                src.shape(),
+                slot_mapping.shape()
+            ),
+        ));
+    }
+    if [sh, sd] != [kv_heads, head_dim] {
+        return Err(refuse(
+            OP,
+            format!(
+                "src {:?} does not match cache_pool {:?}",
+                src.shape(),
+                cache_pool.shape()
+            ),
+        ));
+    }
+    if sm_n != num_tokens {
+        return Err(refuse(
+            OP,
+            format!("slot_mapping length {sm_n} != src token count {num_tokens}"),
+        ));
+    }
+    num_blocks
+        .checked_mul(block_size)
+        .ok_or_else(|| too_large(OP, "num_blocks * block_size overflows"))?;
+    Ok(PagedKvWriteDims {
+        num_blocks,
+        block_size,
+        num_tokens,
+        kv_heads,
+        head_dim,
+        cache_dtype,
+    })
+}
+
+/// Internal skip sentinel written into a masked paged-KV `slot_mapping` to suppress
+/// superseded earlier writes to a duplicated slot.
+pub const PAGED_KV_SKIP_SLOT: u32 = u32::MAX;
+
+/// Validate `slot_mapping` indices for [`crate::BackendModule::paged_kv_cache_write`] and
+/// resolve duplicate slot indices to deterministic last-writer-wins order.
+///
+/// Rejects `total_slots > u32::MAX as usize` so [`PAGED_KV_SKIP_SLOT`] (`u32::MAX`) stays
+/// reserved as an internal skip sentinel, and rejects any slot `>= total_slots` with
+/// [`OjasError::OutOfRange`].
+///
+/// Returns `Ok(None)` when all slots are unique (allowing GPU backends to reuse the
+/// existing device `slot_mapping` buffer without extra allocation), or
+/// `Ok(Some(masked_slots))` where every superseded earlier occurrence of a repeated slot
+/// is replaced with [`PAGED_KV_SKIP_SLOT`].
+pub fn resolve_paged_kv_slots(
+    op: &'static str,
+    slots: &[u32],
+    total_slots: usize,
+) -> Result<Option<Vec<u32>>, OjasError> {
+    if u32::try_from(total_slots).is_err() {
+        return Err(OjasError::OutOfRange {
+            op,
+            detail: format!(
+                "total pool slots {total_slots} exceeds u32::MAX ({}) reserved for skip sentinel",
+                PAGED_KV_SKIP_SLOT
+            ),
+        });
+    }
+    if slots.len() <= 1 {
+        if let Some(&slot) = slots.first() {
+            if (slot as usize) >= total_slots {
+                return Err(OjasError::OutOfRange {
+                    op,
+                    detail: format!("slot_mapping[0] = {slot} >= total pool slots {total_slots}"),
+                });
+            }
+        }
+        return Ok(None);
+    }
+
+    let mut last_seen = std::collections::HashMap::with_capacity(slots.len());
+    let mut masked: Option<Vec<u32>> = None;
+    for (t, &slot) in slots.iter().enumerate() {
+        if (slot as usize) >= total_slots {
+            return Err(OjasError::OutOfRange {
+                op,
+                detail: format!("slot_mapping[{t}] = {slot} >= total pool slots {total_slots}"),
+            });
+        }
+        if let Some(prev) = last_seen.insert(slot, t) {
+            let buf = masked.get_or_insert_with(|| slots.to_vec());
+            buf[prev] = PAGED_KV_SKIP_SLOT;
+        }
+    }
+    Ok(masked)
+}
+
+/// Validated dimensions of [`crate::BackendModule::paged_kv_copy_blocks`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PagedKvCopyBlocksDims {
+    /// Total physical blocks in the KV cache pool.
+    pub num_blocks: usize,
+    /// Number of token slots per physical block.
+    pub block_size: usize,
+    /// Number of KV heads.
+    pub kv_heads: usize,
+    /// Per-head dimension.
+    pub head_dim: usize,
+    /// Number of `(src_block, dst_block)` pairs to copy.
+    pub num_pairs: usize,
+    /// Element dtype stored in the KV cache pool.
+    pub cache_dtype: DType,
+}
+
+/// Check the operands of [`crate::BackendModule::paged_kv_copy_blocks`]:
+/// `cache_pool` `[num_blocks, block_size, Hkv, D]` (`F32 | Bf16 | Fp8E4m3`),
+/// `block_mapping` `[num_pairs, 2]` (`U32`, each row `[src_block, dst_block]`).
+pub fn paged_kv_copy_blocks_dims(
+    cache_pool: &Tensor,
+    block_mapping: &Tensor,
+) -> Result<PagedKvCopyBlocksDims, OjasError> {
+    const OP: &str = "paged_kv_copy_blocks";
+    let cache_dtype = kv_cache_operand(OP, cache_pool)?;
+    let [num_blocks, block_size, kv_heads, head_dim] = rank4(OP, "cache_pool", cache_pool)?;
+    operand(OP, block_mapping, DType::U32)?;
+    let (num_pairs, pair_cols) = rank2(OP, "block_mapping", block_mapping)?;
+    if pair_cols != 2 {
+        return Err(refuse(
+            OP,
+            format!(
+                "block_mapping shape {:?} must have 2 columns [src_block, dst_block]",
+                block_mapping.shape()
+            ),
+        ));
+    }
+    if [num_blocks, block_size, kv_heads, head_dim, num_pairs].contains(&0) {
+        return Err(refuse(
+            OP,
+            format!(
+                "zero dimension in cache_pool {:?} or block_mapping {:?}",
+                cache_pool.shape(),
+                block_mapping.shape()
+            ),
+        ));
+    }
+    let block_elems = block_size
+        .checked_mul(kv_heads)
+        .and_then(|v| v.checked_mul(head_dim))
+        .ok_or_else(|| too_large(OP, "block_size * kv_heads * head_dim overflows"))?;
+    num_blocks
+        .checked_mul(block_elems)
+        .ok_or_else(|| too_large(OP, "pool element count overflows"))?;
+    num_pairs
+        .checked_mul(block_elems)
+        .ok_or_else(|| too_large(OP, "num_pairs * block_elems overflows"))?;
+    Ok(PagedKvCopyBlocksDims {
+        num_blocks,
+        block_size,
+        kv_heads,
+        head_dim,
+        num_pairs,
+        cache_dtype,
+    })
+}
+
+/// Validated dimensions of [`crate::BackendModule::paged_attention_forward`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PagedAttentionDims {
+    /// Total packed query tokens across all sequences in the batch.
+    pub total_q: usize,
+    /// Number of sequences in the batch.
+    pub num_seqs: usize,
+    /// Width of each sequence's block table row.
+    pub max_blocks_per_seq: usize,
+    /// Total physical blocks in the KV cache pool.
+    pub num_blocks: usize,
+    /// Number of token slots per physical block.
+    pub block_size: usize,
+    /// Number of query heads.
+    pub heads: usize,
+    /// Number of KV heads.
+    pub kv_heads: usize,
+    /// Per-head dimension.
+    pub head_dim: usize,
+    /// Element dtype stored in the KV cache pools.
+    pub cache_dtype: DType,
+    /// Optional sliding attention window length.
+    pub window: Option<usize>,
+}
+
+/// Check the operands of [`crate::BackendModule::paged_attention_forward`]:
+/// `q` `[total_q, H, D]` (`F32`),
+/// `k_pool`, `v_pool` `[num_blocks, block_size, Hkv, D]` (same dtype in `F32 | Bf16 | Fp8E4m3`),
+/// `block_tables` `[num_seqs, max_blocks_per_seq]` (`U32`),
+/// `context_lens` `[num_seqs]` (`U32`),
+/// `query_offsets` `[num_seqs + 1]` (`U32`),
+/// `window` optional sliding window (`>= 1`).
+pub fn paged_attention_dims(
+    q: &Tensor,
+    k_pool: &Tensor,
+    v_pool: &Tensor,
+    block_tables: &Tensor,
+    context_lens: &Tensor,
+    query_offsets: &Tensor,
+    window: Option<usize>,
+) -> Result<PagedAttentionDims, OjasError> {
+    const OP: &str = "paged_attention_forward";
+    f32_operand(OP, q)?;
+    let [total_q, heads, head_dim] = match q.shape() {
+        &[tq, h, d] => [tq, h, d],
+        other => {
+            return Err(refuse(
+                OP,
+                format!("q rank {} != 3 [total_q, H, D] ({other:?})", other.len()),
+            ))
+        }
+    };
+    let cache_dtype = kv_cache_operand(OP, k_pool)?;
+    let k = rank4(OP, "k_pool", k_pool)?;
+    let v_dt = kv_cache_operand(OP, v_pool)?;
+    if v_dt != cache_dtype {
+        return Err(OjasError::Dtype {
+            op: OP,
+            expected: cache_dtype,
+            got: v_dt,
+        });
+    }
+    let v = rank4(OP, "v_pool", v_pool)?;
+    if k != v {
+        return Err(refuse(OP, format!("k_pool {k:?} != v_pool {v:?}")));
+    }
+    let [num_blocks, block_size, kv_heads, kd] = k;
+    operand(OP, block_tables, DType::U32)?;
+    let (num_seqs, max_blocks_per_seq) = rank2(OP, "block_tables", block_tables)?;
+    operand(OP, context_lens, DType::U32)?;
+    let &[cl_seqs] = context_lens.shape() else {
+        return Err(refuse(
+            OP,
+            format!(
+                "context_lens rank {} != 1 [num_seqs] ({:?})",
+                context_lens.shape().len(),
+                context_lens.shape()
+            ),
+        ));
+    };
+    operand(OP, query_offsets, DType::U32)?;
+    let &[qo_len] = query_offsets.shape() else {
+        return Err(refuse(
+            OP,
+            format!(
+                "query_offsets rank {} != 1 [num_seqs + 1] ({:?})",
+                query_offsets.shape().len(),
+                query_offsets.shape()
+            ),
+        ));
+    };
+    if [
+        total_q,
+        heads,
+        head_dim,
+        num_blocks,
+        block_size,
+        kv_heads,
+        num_seqs,
+        max_blocks_per_seq,
+    ]
+    .contains(&0)
+    {
+        return Err(refuse(OP, "zero dimension in paged_attention_forward"));
+    }
+    if kd != head_dim {
+        return Err(refuse(
+            OP,
+            format!("q head_dim {head_dim} != pool head_dim {kd}"),
+        ));
+    }
+    if heads % kv_heads != 0 {
+        return Err(refuse(
+            OP,
+            format!("{heads} query heads over {kv_heads} kv heads"),
+        ));
+    }
+    if cl_seqs != num_seqs {
+        return Err(refuse(
+            OP,
+            format!("context_lens len {cl_seqs} != block_tables num_seqs {num_seqs}"),
+        ));
+    }
+    if qo_len != num_seqs + 1 {
+        return Err(refuse(
+            OP,
+            format!(
+                "query_offsets len {qo_len} != num_seqs + 1 ({})",
+                num_seqs + 1
+            ),
+        ));
+    }
+    if window == Some(0) {
+        return Err(refuse(OP, "attention window must be at least 1"));
+    }
+    Ok(PagedAttentionDims {
+        total_q,
+        num_seqs,
+        max_blocks_per_seq,
+        num_blocks,
+        block_size,
+        heads,
+        kv_heads,
+        head_dim,
+        cache_dtype,
+        window,
     })
 }
 
@@ -5427,6 +6341,7 @@ mod tests {
             g: x,
             beta: x,
             initial_state: Some(x),
+            cu_seqlens: None,
         }
     }
 
@@ -5439,6 +6354,7 @@ mod tests {
             g: &t[3],
             beta: &t[4],
             initial_state: Some(&t[5]),
+            cu_seqlens: None,
         }
     }
 
@@ -5472,6 +6388,7 @@ mod tests {
                 key_dim: 4,
                 value_dim: 3,
                 checkpoints: 2,
+                segments: 1,
             }
         );
         assert_eq!(dims.rows(), 130);
@@ -5499,6 +6416,7 @@ mod tests {
                 g: &gb,
                 beta: &gb,
                 initial_state: None,
+                cu_seqlens: None,
             };
             assert_eq!(
                 chunked_gdn_forward_dims(x).unwrap().checkpoints,
@@ -6907,16 +7825,24 @@ mod tests {
                 );
             }
         }
-        assert_eq!(fill_dims(&[2], DType::F16, 1.0).unwrap(), 2);
-        assert_eq!(fill_dims(&[2], DType::F64, 1.5).unwrap(), 2);
-        assert_eq!(fill_dims(&[2], DType::I8, -128.0).unwrap(), 2);
-        assert_eq!(fill_dims(&[2], DType::Bool, 1.0).unwrap(), 2);
+        // F16 takes values representable bit-for-bit in IEEE-754 binary16.
+        for value in [0.0, -0.0, 1.0, -2.5, 0.5, 65504.0] {
+            assert_eq!(fill_dims(&[2], DType::F16, value).unwrap(), 2, "{value}");
+        }
+        for value in [0.1, 1.0 / 3.0, 1.0 + f32::EPSILON, 65536.0, f32::MAX] {
+            range_err(fill_dims(&[2], DType::F16, value), op, "f16");
+        }
+        // New standard dtypes accept exact values and refuse non-representable ones.
+        assert_eq!(fill_dims(&[3], DType::F64, 1.25).unwrap(), 3);
+        assert_eq!(fill_dims(&[3], DType::I8, -128.0).unwrap(), 3);
+        range_err(fill_dims(&[3], DType::I8, 128.0), op, "-128..=127");
+        assert_eq!(fill_dims(&[3], DType::I32, -42.0).unwrap(), 3);
+        assert_eq!(fill_dims(&[3], DType::Bool, 1.0).unwrap(), 3);
         assert_eq!(fill_dims(&[2], DType::Fp8E4M3, 1.5).unwrap(), 2);
         assert_eq!(fill_dims(&[2], DType::Fp8E5M2, 1.5).unwrap(), 2);
-        range_err(fill_dims(&[2], DType::F16, 1.0 / 3.0), op, "f16");
-        range_err(fill_dims(&[2], DType::Bool, 2.0), op, "boolean");
-        // A zero extent is a shape error whatever the dtype, F16 included.
-        for dtype in [DType::F32, DType::Bf16, DType::U32, DType::F16] {
+        range_err(fill_dims(&[3], DType::Bool, 2.0), op, "boolean");
+        // A zero extent is a shape error whatever the dtype.
+        for dtype in DType::ALL {
             shape_err(fill_dims(&[2, 0], dtype, 1.0), op, "empty tensor");
             shape_err(fill_dims(&[0], dtype, f32::NAN), op, "empty tensor");
         }
@@ -7378,5 +8304,79 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn resolve_paged_kv_slots_masks_duplicates_and_checks_bounds() {
+        const OP: &str = "paged_kv_cache_write";
+
+        // Empty, single, and unique batches return Ok(None) with no masking needed.
+        assert_eq!(resolve_paged_kv_slots(OP, &[], 16).unwrap(), None);
+        assert_eq!(resolve_paged_kv_slots(OP, &[7], 16).unwrap(), None);
+        assert_eq!(
+            resolve_paged_kv_slots(OP, &[0, 5, 15, 2], 16).unwrap(),
+            None
+        );
+
+        // Single duplicate pair: earlier occurrence is masked, later occurrence wins.
+        assert_eq!(
+            resolve_paged_kv_slots(OP, &[3, 1, 3, 2], 16).unwrap(),
+            Some(vec![PAGED_KV_SKIP_SLOT, 1, 3, 2])
+        );
+
+        // Repeated 3+ times and all-same batches keep only the final occurrence.
+        assert_eq!(
+            resolve_paged_kv_slots(OP, &[4, 4, 4, 4], 16).unwrap(),
+            Some(vec![
+                PAGED_KV_SKIP_SLOT,
+                PAGED_KV_SKIP_SLOT,
+                PAGED_KV_SKIP_SLOT,
+                4,
+            ])
+        );
+        assert_eq!(
+            resolve_paged_kv_slots(OP, &[2, 5, 2, 7, 5, 2], 16).unwrap(),
+            Some(vec![
+                PAGED_KV_SKIP_SLOT,
+                PAGED_KV_SKIP_SLOT,
+                PAGED_KV_SKIP_SLOT,
+                7,
+                5,
+                2,
+            ])
+        );
+
+        // Out-of-range slots fail even when preceded by duplicates or on single-element input.
+        assert!(matches!(
+            resolve_paged_kv_slots(OP, &[16], 16),
+            Err(OjasError::OutOfRange { op: OP, .. })
+        ));
+        assert!(matches!(
+            resolve_paged_kv_slots(OP, &[1, 1, 16], 16),
+            Err(OjasError::OutOfRange { op: OP, .. })
+        ));
+
+        // total_slots == u32::MAX allows slots < u32::MAX and rejects u32::MAX itself.
+        let max_valid_total = u32::MAX as usize;
+        assert_eq!(
+            resolve_paged_kv_slots(OP, &[0, u32::MAX - 1], max_valid_total).unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_paged_kv_slots(OP, &[u32::MAX - 1, u32::MAX - 1], max_valid_total).unwrap(),
+            Some(vec![PAGED_KV_SKIP_SLOT, u32::MAX - 1])
+        );
+        assert!(matches!(
+            resolve_paged_kv_slots(OP, &[u32::MAX], max_valid_total),
+            Err(OjasError::OutOfRange { op: OP, .. })
+        ));
+
+        // total_slots == u32::MAX + 1 is rejected on 64-bit targets to keep u32::MAX reserved.
+        if let Some(too_many_slots) = max_valid_total.checked_add(1) {
+            assert!(matches!(
+                resolve_paged_kv_slots(OP, &[0], too_many_slots),
+                Err(OjasError::OutOfRange { op: OP, .. })
+            ));
+        }
     }
 }

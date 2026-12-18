@@ -121,7 +121,8 @@ func buildLocalArchive(release bool) (string, error) {
 	}
 
 	built := filepath.Join(repoRoot, "target", profile, "libgusset.a")
-	staged := filepath.Join(repoRoot, "target", "gusset-stage", profile, "libgusset.a")
+	stageDir := filepath.Join(repoRoot, "target", "gusset-stage", profile)
+	staged := filepath.Join(stageDir, "libgusset.a")
 	stripCmd := exec.Command("./scripts/strip_bitcode.sh", built, staged)
 	stripCmd.Dir = repoRoot
 	stripCmd.Stdout = os.Stderr
@@ -130,18 +131,15 @@ func buildLocalArchive(release bool) (string, error) {
 		return "", fmt.Errorf("strip_bitcode.sh: %w", err)
 	}
 
-	switch runtime.GOOS {
-	case "linux":
-		if release {
-			return filepath.Join(repoRoot, "go", "linux", "release"), nil
-		}
-		return filepath.Join(repoRoot, "go", "linux"), nil
-	default:
-		if release {
-			return filepath.Join(repoRoot, "go", "release"), nil
-		}
-		return filepath.Join(repoRoot, "go"), nil
+	target, err := artifact.ResolveTarget(runtime.GOOS, runtime.GOARCH)
+	if err != nil {
+		return "", err
 	}
+	includeDir := filepath.Join(repoRoot, "go", "include")
+	if _, err := artifact.WritePkgConfigWithInclude(stageDir, includeDir, target, "0.0.3"); err != nil {
+		return "", fmt.Errorf("write local gusset.pc: %w", err)
+	}
+	return stageDir, nil
 }
 
 func findRepoRoot() (string, error) {

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use common::Probe;
 use ojas_core::{
     forward_backend_methods, BackendCore, BackendFloat, BackendId, BackendInt, BackendModule,
-    Budget, OjasError, Tensor,
+    BackendOptim, Budget, OjasError, Tensor,
 };
 use ojas_cpu::CpuBackend;
 use reach::{call, op_names, Reach};
@@ -73,6 +73,13 @@ impl BackendModule for Spy {
             detail: "spy:recompute".into(),
         })
     }
+}
+
+impl ojas_core::BackendOptim for Spy {
+    ojas_core::with_backend_methods!(
+        forward_backend_methods,
+        { self, self.inner, none, all_but_recompute, optim}
+    );
 }
 
 #[test]

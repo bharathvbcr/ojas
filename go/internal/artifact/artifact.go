@@ -239,22 +239,29 @@ func Fetch(ctx context.Context, opts FetchOptions) (*FetchResult, error) {
 
 	destDir := filepath.Join(opts.CacheDir, opts.Version, target.String())
 	archivePath := filepath.Join(destDir, "libgusset.a")
+	archiveSumPath := filepath.Join(destDir, "libgusset.a.sha256")
 	pcPath := filepath.Join(destDir, "gusset.pc")
 	abiPath := filepath.Join(destDir, "abi.json")
 	includeDir := filepath.Join(destDir, "include")
 
-	// Reuse a valid cached extraction unless Force is requested.
+	// Reuse a valid cached extraction unless Force is requested. Revalidate the
+	// extracted libgusset.a against its recorded SHA-256 so corrupted or altered
+	// cached archives are never silently reused.
 	if !opts.Force {
 		if abi, err := readAndValidateABI(abiPath, target); err == nil {
-			if st, err := os.Stat(archivePath); err == nil && st.Size() > 0 {
-				if _, err := os.Stat(pcPath); err == nil {
-					return &FetchResult{
-						Dir:         destDir,
-						ArchivePath: archivePath,
-						PCFilePath:  pcPath,
-						IncludeDir:  includeDir,
-						ABI:         abi,
-					}, nil
+			if sumBytes, err := os.ReadFile(archiveSumPath); err == nil {
+				cachedSum := strings.TrimSpace(string(sumBytes))
+				if err := VerifySHA256(archivePath, cachedSum); err == nil {
+					if _, err := os.Stat(pcPath); err == nil {
+						return &FetchResult{
+							Dir:         destDir,
+							ArchivePath: archivePath,
+							PCFilePath:  pcPath,
+							IncludeDir:  includeDir,
+							SHA256:      cachedSum,
+							ABI:         abi,
+						}, nil
+					}
 				}
 			}
 		}
@@ -316,9 +323,17 @@ func Fetch(ctx context.Context, opts FetchOptions) (*FetchResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	st, err := os.Stat(filepath.Join(stageDir, "libgusset.a"))
+	stagedArchive := filepath.Join(stageDir, "libgusset.a")
+	st, err := os.Stat(stagedArchive)
 	if err != nil || st.Size() == 0 {
 		return nil, errors.New("ojas/artifact: archive missing non-empty libgusset.a")
+	}
+	libSum, err := hashFileSHA256(stagedArchive)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(filepath.Join(stageDir, "libgusset.a.sha256"), []byte(libSum+"\n"), 0o644); err != nil {
+		return nil, err
 	}
 
 	if _, err := WritePkgConfig(stageDir, target, abi.GussetVersion); err != nil {
@@ -345,10 +360,33 @@ func Fetch(ctx context.Context, opts FetchOptions) (*FetchResult, error) {
 	}, nil
 }
 
-// WritePkgConfig writes a self-contained gusset.pc into dir for target.
+func hashFileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// WritePkgConfig writes a self-contained gusset.pc into dir for target,
+// pointing includedir at ${prefix}/include.
 func WritePkgConfig(dir string, t Target, gussetVersion string) (string, error) {
+	return WritePkgConfigWithInclude(dir, "${prefix}/include", t, gussetVersion)
+}
+
+// WritePkgConfigWithInclude writes a self-contained gusset.pc into dir for
+// target with an explicit includedir value.
+func WritePkgConfigWithInclude(dir, includeDir string, t Target, gussetVersion string) (string, error) {
 	if gussetVersion == "" {
 		gussetVersion = "0.0.3"
+	}
+	if includeDir == "" {
+		includeDir = "${prefix}/include"
 	}
 	var libs string
 	switch t.GOOS {
@@ -362,14 +400,14 @@ func WritePkgConfig(dir string, t Target, gussetVersion string) (string, error) 
 
 	content := fmt.Sprintf(`prefix=${pcfiledir}
 libdir=${prefix}
-includedir=${prefix}/include
+includedir=%s
 
 Name: gusset
 Description: ojas umbrella staticlib (libgusset.a), prebuilt %s
 Version: %s
 Libs: %s
 Cflags: -I${includedir}
-`, t.String(), gussetVersion, libs)
+`, includeDir, t.String(), gussetVersion, libs)
 
 	pcPath := filepath.Join(dir, "gusset.pc")
 	if err := os.WriteFile(pcPath, []byte(content), 0o644); err != nil {

@@ -147,14 +147,18 @@
 <p class="ref-nav-cat">Crates</p>
 <ul>
 <li><a href="readme.html">Project README</a></li>
+<li><a href="crate-extensions-tessl.html">extensions-tessl</a></li>
+<li><a href="crate-ffi-gusset-crates-gusset.html">ffi-gusset-crates-gusset</a></li>
 <li><a href="crate-ojas.html" class="current" aria-current="page">ojas</a></li>
 <li><a href="crate-ojas-autograd.html">ojas-autograd</a></li>
+<li><a href="crate-ojas-calibrate.html">ojas-calibrate</a></li>
 <li><a href="crate-ojas-capi.html">ojas-capi</a></li>
 <li><a href="crate-ojas-cluster.html">ojas-cluster</a></li>
 <li><a href="crate-ojas-core.html">ojas-core</a></li>
 <li><a href="crate-ojas-cpu.html">ojas-cpu</a></li>
 <li><a href="crate-ojas-data.html">ojas-data</a></li>
 <li><a href="crate-ojas-device.html">ojas-device</a></li>
+<li><a href="crate-ojas-dist.html">ojas-dist</a></li>
 <li><a href="crate-ojas-gusset-engine.html">ojas-gusset-engine</a></li>
 <li><a href="crate-ojas-hip.html">ojas-hip</a></li>
 <li><a href="crate-ojas-infer.html">ojas-infer</a></li>
@@ -177,7 +181,7 @@
       <article class="prose-ojas">
 <h1 id="ojas">ojas <a class="anchor" href="#ojas" aria-label="Link to this section">#</a></h1>
 <p><code>ojas</code> is the curated umbrella facade crate for the <strong>ojas</strong> deep learning framework.</p>
-<p>Import <code>ojas::prelude::*</code> to bring backend traits, tensors, budgets, CPU execution, autograd, model training, data loading, IO, and disambiguated config/schedule aliases (<code>NanolabTrainConfig</code>, <code>LappiTrainConfig</code>, <code>NanolabLrSchedule</code>, <code>LappiLrSchedule</code>) into scope in one line.</p>
+<p>Import <code>ojas::prelude::*</code> to bring backend traits, tensors, budgets, CPU execution, autograd, model training, data loading, IO, and disambiguated config/schedule aliases (<code>GptTrainConfig</code>, <code>StepLoopTrainConfig</code>, <code>GptLrSchedule</code>, <code>StepLoopLrSchedule</code>) into scope in one line. Composable neural-network layers, stateful optimizers, and generic training helpers are re-exported under <code>ojas::nn</code>.</p>
 <p>Heavy GPU backends are opt-in via Cargo features (<code>wgpu</code>, <code>metal</code>, <code>hip</code>) so lightweight callers do not pull in GPU dependencies by default.</p>
 <h2 id="quick-example">Quick Example <a class="anchor" href="#quick-example" aria-label="Link to this section">#</a></h2>
 <p>Run the facade quickstart example on CPU:</p>
@@ -189,7 +193,7 @@ cargo test -p ojas --doc</code></pre></div>
       </article>
       <p class="ref-source">Rendered from <a href="https://github.com/bharathvbcr/ojas/blob/main/ojas/README.md" rel="noopener"><code>ojas/README.md</code></a>. If this page and the repository disagree, the repository wins.</p>
       <nav class="ref-pager" aria-label="Previous and next">
-        <a href="readme.html" rel="prev"><span>Previous</span>Project README</a>
+        <a href="crate-ffi-gusset-crates-gusset.html" rel="prev"><span>Previous</span>ffi-gusset-crates-gusset</a>
         <a href="crate-ojas-autograd.html" rel="next" class="next"><span>Next</span>ojas-autograd</a>
       </nav>
     </main>

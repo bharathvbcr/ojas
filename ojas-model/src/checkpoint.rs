@@ -838,6 +838,7 @@ impl<B: Backend> Trainer<B> {
         // Every tensor below is charged as it is read; refuse before the
         // first read when the whole state cannot fit.
         budget.check_room(crate::trainer::state_bytes(&table, &spec, cfg.seq_len)?)?;
+        Self::preflight_backend(&backend, &spec)?;
         // Each tensor is streamed in bounded chunks straight into `backend`'s
         // storage via `ojas_core::upload_from` (`SourceRoute::Direct` on CPU
         // and Metal; staged fallback elsewhere) and scanned for finiteness
@@ -891,7 +892,7 @@ mod tests {
             16,
             2,
             7,
-            LrSchedule::Wsd(WsdSchedule::new(2, 40, 0.2).unwrap()),
+            LrSchedule::from(WsdSchedule::new(2, 40, 0.2).unwrap()),
         )
     }
 
@@ -922,7 +923,7 @@ mod tests {
                 "warmup_steps"
             ]
         );
-        let cosine = LrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
+        let cosine = LrSchedule::from(CosineSchedule::new(2, 40).unwrap());
         let variants = [
             TrainConfig { accum: 3, ..base },
             TrainConfig {
@@ -949,7 +950,7 @@ mod tests {
                 ..base
             },
             TrainConfig {
-                schedule: LrSchedule::Wsd(WsdSchedule::new(2, 40, 0.25).unwrap()),
+                schedule: LrSchedule::from(WsdSchedule::new(2, 40, 0.25).unwrap()),
                 ..base
             },
             TrainConfig {
@@ -978,11 +979,11 @@ mod tests {
             },
             TrainConfig { seq_len: 8, ..base },
             TrainConfig {
-                schedule: LrSchedule::Wsd(WsdSchedule::new(2, 41, 0.2).unwrap()),
+                schedule: LrSchedule::from(WsdSchedule::new(2, 41, 0.2).unwrap()),
                 ..base
             },
             TrainConfig {
-                schedule: LrSchedule::Wsd(WsdSchedule::new(3, 40, 0.2).unwrap()),
+                schedule: LrSchedule::from(WsdSchedule::new(3, 40, 0.2).unwrap()),
                 ..base
             },
             TrainConfig {
