@@ -21,11 +21,12 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use ojas_autograd::{Tape, Var};
 use ojas_core::step::{
-    AdamWConfig, AdapterMode, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError,
-    StepProvider,
+    AdamWConfig, AdapterMode, BankMode, CheckpointContext, PreferencePairJob, RowTargets,
+    SequenceJob, StepError, StepProvider,
 };
-use ojas_core::{exp_f64, log1p_f64};
+use ojas_core::{exp_f64, log1p_f64, Backend, OjasError, Tensor};
 use ojas_data::{CounterRng, DatasetError, PreferencePair, PreferencePairDataset};
 use ojas_io::sha256::{to_hex, Sha256};
 
@@ -90,6 +91,24 @@ pub fn softplus_f64(x: f64) -> f64 {
         x + log1p_f64(exp_f64(-x))
     } else {
         log1p_f64(exp_f64(x))
+    }
+}
+
+/// Deterministic, no-libm `log_sigmoid(x) = ln(sigmoid(x)) = -ln(1 + e^{-x})`
+/// in `f64`, using [`ojas_core::exp_f64`] and [`ojas_core::log1p_f64`].
+///
+/// Numerically stable across the entire finite `f64` range and bit-identical
+/// across platforms (zero `libm` calls). Matches [`ojas_core::BackendFloat::log_sigmoid_forward`]
+/// and [`Tape::log_sigmoid`].
+#[inline]
+pub fn log_sigmoid_f64(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    if x >= 0.0 {
+        -log1p_f64(exp_f64(-x))
+    } else {
+        x - log1p_f64(exp_f64(x))
     }
 }
 
@@ -181,7 +200,7 @@ pub fn dpo_eval_pair(
         return Err(DpoError::NonFinite(format!("margin is {margin}")));
     }
 
-    let loss = softplus_f64(-margin);
+    let loss = -log_sigmoid_f64(margin);
     let weight = beta * sigmoid_f64(-margin) / (accum as f64);
     let chosen_scale = weight;
     let rejected_scale = -weight;
@@ -203,6 +222,76 @@ pub fn dpo_eval_pair(
         chosen_scale,
         rejected_scale,
     })
+}
+
+/// Build the scalar DPO loss `-log_sigmoid(beta * ((pi_c - pi_r) - (ref_c - ref_r)))`
+/// directly on an autograd [`Tape`] using [`Tape::log_sigmoid`].
+///
+/// `policy_chosen_logp` and `policy_rejected_logp` must be scalar (`[]`) variables
+/// on `tape` representing the policy completion log-probability sums.
+/// `ref_chosen_logp` and `ref_rejected_logp` are the frozen reference completion
+/// log-probability sums, and `beta` must be finite and strictly positive.
+pub fn dpo_margin_loss_on_tape<B: Backend>(
+    tape: &mut Tape<B>,
+    policy_chosen_logp: Var,
+    policy_rejected_logp: Var,
+    ref_chosen_logp: f32,
+    ref_rejected_logp: f32,
+    beta: f32,
+) -> Result<Var, OjasError> {
+    if !(beta.is_finite() && beta > 0.0) {
+        return Err(OjasError::OutOfRange {
+            op: "dpo_margin_loss_on_tape",
+            detail: format!("beta must be finite and > 0, got {beta}"),
+        });
+    }
+    let ref_margin = ref_chosen_logp - ref_rejected_logp;
+    if !ref_chosen_logp.is_finite() || !ref_rejected_logp.is_finite() || !ref_margin.is_finite() {
+        return Err(OjasError::NonFinite {
+            op: "dpo_margin_loss_on_tape",
+        });
+    }
+    let budget = tape.backend().budget().clone();
+    let ref_margin_var = tape.frozen_leaf(Tensor::from_f32(&[ref_margin], &[], &budget)?)?;
+    let policy_margin = tape.sub(policy_chosen_logp, policy_rejected_logp)?;
+    let delta = tape.sub(policy_margin, ref_margin_var)?;
+    let scaled_margin = tape.scale(delta, beta)?;
+    let log_sig = tape.log_sigmoid(scaled_margin)?;
+    tape.scale(log_sig, -1.0)
+}
+
+/// Build the scalar DPO loss directly from chosen and rejected logit tensors on
+/// an autograd [`Tape`] using [`Tape::sequence_log_probs`] and [`Tape::log_sigmoid`].
+///
+/// For each branch, computes per-token completion log-probabilities via
+/// [`Tape::sequence_log_probs`] (skipping `ignore_index` prompt positions when
+/// provided), sums them via [`Tape::reduce_sum`], and applies
+/// [`dpo_margin_loss_on_tape`].
+#[allow(clippy::too_many_arguments)]
+pub fn dpo_logits_loss_on_tape<B: Backend>(
+    tape: &mut Tape<B>,
+    chosen_logits: Var,
+    chosen_targets: Tensor,
+    rejected_logits: Var,
+    rejected_targets: Tensor,
+    ignore_index: Option<u32>,
+    ref_chosen_logp: f32,
+    ref_rejected_logp: f32,
+    beta: f32,
+) -> Result<Var, OjasError> {
+    let chosen_tok_lp = tape.sequence_log_probs(chosen_logits, chosen_targets, ignore_index)?;
+    let policy_chosen_logp = tape.reduce_sum(chosen_tok_lp, 0)?;
+    let rejected_tok_lp =
+        tape.sequence_log_probs(rejected_logits, rejected_targets, ignore_index)?;
+    let policy_rejected_logp = tape.reduce_sum(rejected_tok_lp, 0)?;
+    dpo_margin_loss_on_tape(
+        tape,
+        policy_chosen_logp,
+        policy_rejected_logp,
+        ref_chosen_logp,
+        ref_rejected_logp,
+        beta,
+    )
 }
 
 /// Configuration for [`DpoTrainer`].
@@ -558,87 +647,146 @@ impl DpoTrainer {
         let mut ref_passes = 0u64;
         let mut step_indices = Vec::with_capacity(accum);
 
-        for pair_slot in 0..accum {
-            let pair_idx = self.next_pair_index(ds_len);
-            step_indices.push((self.epoch, pair_idx));
-            let pair = dataset.pair(pair_idx)?.clone();
-            let (chosen_buf, rejected_buf) = pair_buffers(&pair)?;
+        if provider.supports_device_dpo() {
+            let mut pair_meta = Vec::with_capacity(accum);
+            for pair_slot in 0..accum {
+                let pair_idx = self.next_pair_index(ds_len);
+                step_indices.push((self.epoch, pair_idx));
+                let pair = dataset.pair(pair_idx)?.clone();
+                let (chosen_buf, rejected_buf) = pair_buffers(&pair)?;
+                let mode = if pair_slot == 0 {
+                    BankMode::Overwrite
+                } else {
+                    BankMode::Add
+                };
+                let pair_job = PreferencePairJob {
+                    chosen: chosen_buf.as_job(0.0),
+                    rejected: rejected_buf.as_job(0.0),
+                    beta: self.config.beta,
+                    accum,
+                    cached_ref_logps: pair.ref_logps,
+                };
+                provider.accumulate_preference_pair(&pair_job, mode)?;
+                pair_meta.push((pair_idx, pair.ref_logps.is_none()));
+            }
 
-            // 1. Frozen reference log-probabilities (cache hit or AdapterMode::Disabled).
-            let (ref_chosen_logp, ref_rejected_logp) = if let Some(cached) = pair.ref_logps {
-                cached
-            } else {
-                let ref_chosen_ce =
-                    provider.score_forward(&chosen_buf.as_job(0.0), AdapterMode::Disabled)?;
-                let ref_rejected_ce =
-                    provider.score_forward(&rejected_buf.as_job(0.0), AdapterMode::Disabled)?;
-                if !ref_chosen_ce.is_finite() || !ref_rejected_ce.is_finite() {
+            let reports = provider.finish_preference_step()?;
+            if reports.len() != accum {
+                return Err(DpoError::Provider(StepError::Contract(format!(
+                    "finish_preference_step returned {} reports for {accum} pairs",
+                    reports.len()
+                ))));
+            }
+            for ((pair_idx, was_uncached), rep) in pair_meta.into_iter().zip(reports) {
+                if !rep.loss.is_finite()
+                    || !rep.margin.is_finite()
+                    || !rep.reward_chosen.is_finite()
+                    || !rep.reward_rejected.is_finite()
+                    || !rep.ref_chosen_logp.is_finite()
+                    || !rep.ref_rejected_logp.is_finite()
+                {
                     return Err(DpoError::NonFinite(format!(
-                        "pair {pair_idx}: reference cross-entropy ({ref_chosen_ce}, {ref_rejected_ce}) is not finite"
+                        "pair {pair_idx}: non-finite device DPO report {rep:?}"
                     )));
                 }
-                ref_passes += 2;
-                let logps = (-ref_chosen_ce, -ref_rejected_ce);
-                if self.config.cache_reference_logps {
-                    dataset.set_ref_logps(pair_idx, logps.0, logps.1)?;
+                if was_uncached && self.config.cache_reference_logps {
+                    dataset.set_ref_logps(pair_idx, rep.ref_chosen_logp, rep.ref_rejected_logp)?;
                 }
-                logps
-            };
-
-            // 2. Policy forward-only scoring (AdapterMode::Enabled, no backward).
-            let pol_chosen_ce =
-                provider.score_forward(&chosen_buf.as_job(0.0), AdapterMode::Enabled)?;
-            let pol_rejected_ce =
-                provider.score_forward(&rejected_buf.as_job(0.0), AdapterMode::Enabled)?;
-            if !pol_chosen_ce.is_finite() || !pol_rejected_ce.is_finite() {
-                return Err(DpoError::NonFinite(format!(
-                    "pair {pair_idx}: policy cross-entropy ({pol_chosen_ce}, {pol_rejected_ce}) is not finite"
-                )));
+                ref_passes += rep.ref_forward_passes;
+                loss_sum += rep.loss;
+                margin_sum += rep.margin;
+                reward_chosen_sum += rep.reward_chosen;
+                reward_rejected_sum += rep.reward_rejected;
+                if rep.margin > 0.0 {
+                    positive_margins += 1;
+                }
             }
+        } else {
+            for pair_slot in 0..accum {
+                let pair_idx = self.next_pair_index(ds_len);
+                step_indices.push((self.epoch, pair_idx));
+                let pair = dataset.pair(pair_idx)?.clone();
+                let (chosen_buf, rejected_buf) = pair_buffers(&pair)?;
 
-            // 3. Exact host f64 DPO margin, loss, and signed gradient scales.
-            let eval = dpo_eval_pair(
-                -pol_chosen_ce,
-                -pol_rejected_ce,
-                ref_chosen_logp,
-                ref_rejected_logp,
-                self.config.beta,
-                accum,
-            )?;
+                // 1. Frozen reference log-probabilities (cache hit or AdapterMode::Disabled).
+                let (ref_chosen_logp, ref_rejected_logp) = if let Some(cached) = pair.ref_logps {
+                    cached
+                } else {
+                    let ref_chosen_ce =
+                        provider.score_forward(&chosen_buf.as_job(0.0), AdapterMode::Disabled)?;
+                    let ref_rejected_ce =
+                        provider.score_forward(&rejected_buf.as_job(0.0), AdapterMode::Disabled)?;
+                    if !ref_chosen_ce.is_finite() || !ref_rejected_ce.is_finite() {
+                        return Err(DpoError::NonFinite(format!(
+                            "pair {pair_idx}: reference cross-entropy ({ref_chosen_ce}, {ref_rejected_ce}) is not finite"
+                        )));
+                    }
+                    ref_passes += 2;
+                    let logps = (-ref_chosen_ce, -ref_rejected_ce);
+                    if self.config.cache_reference_logps {
+                        dataset.set_ref_logps(pair_idx, logps.0, logps.1)?;
+                    }
+                    logps
+                };
 
-            let chosen_scale = quantize_dpo_scale(eval.chosen_scale, "chosen_scale")?;
-            let rejected_scale = quantize_dpo_scale(eval.rejected_scale, "rejected_scale")?;
+                // 2. Policy forward-only scoring (AdapterMode::Enabled, no backward).
+                let pol_chosen_ce =
+                    provider.score_forward(&chosen_buf.as_job(0.0), AdapterMode::Enabled)?;
+                let pol_rejected_ce =
+                    provider.score_forward(&rejected_buf.as_job(0.0), AdapterMode::Enabled)?;
+                if !pol_chosen_ce.is_finite() || !pol_rejected_ce.is_finite() {
+                    return Err(DpoError::NonFinite(format!(
+                        "pair {pair_idx}: policy cross-entropy ({pol_chosen_ce}, {pol_rejected_ce}) is not finite"
+                    )));
+                }
 
-            // 4. Sequential signed-scale gradient accumulation (one sequence graph at a time).
-            let chosen_mode = if pair_slot == 0 {
-                BankMode::Overwrite
-            } else {
-                BankMode::Add
-            };
-            let chosen_acc_ce =
-                provider.accumulate_signed(&chosen_buf.as_job(chosen_scale), chosen_mode, None)?;
-            if !chosen_acc_ce.is_finite() {
-                return Err(DpoError::NonFinite(format!(
-                    "pair {pair_idx}: chosen accumulate cross-entropy is {chosen_acc_ce}"
-                )));
-            }
-            let rejected_acc_ce = provider.accumulate_signed(
-                &rejected_buf.as_job(rejected_scale),
-                BankMode::Add,
-                None,
-            )?;
-            if !rejected_acc_ce.is_finite() {
-                return Err(DpoError::NonFinite(format!(
-                    "pair {pair_idx}: rejected accumulate cross-entropy is {rejected_acc_ce}"
-                )));
-            }
+                // 3. Exact host f64 DPO margin, loss, and signed gradient scales.
+                let eval = dpo_eval_pair(
+                    -pol_chosen_ce,
+                    -pol_rejected_ce,
+                    ref_chosen_logp,
+                    ref_rejected_logp,
+                    self.config.beta,
+                    accum,
+                )?;
 
-            loss_sum += eval.loss;
-            margin_sum += eval.margin;
-            reward_chosen_sum += eval.reward_chosen;
-            reward_rejected_sum += eval.reward_rejected;
-            if eval.margin > 0.0 {
-                positive_margins += 1;
+                let chosen_scale = quantize_dpo_scale(eval.chosen_scale, "chosen_scale")?;
+                let rejected_scale = quantize_dpo_scale(eval.rejected_scale, "rejected_scale")?;
+
+                // 4. Sequential signed-scale gradient accumulation (one sequence graph at a time).
+                let chosen_mode = if pair_slot == 0 {
+                    BankMode::Overwrite
+                } else {
+                    BankMode::Add
+                };
+                let chosen_acc_ce = provider.accumulate_signed(
+                    &chosen_buf.as_job(chosen_scale),
+                    chosen_mode,
+                    None,
+                )?;
+                if !chosen_acc_ce.is_finite() {
+                    return Err(DpoError::NonFinite(format!(
+                        "pair {pair_idx}: chosen accumulate cross-entropy is {chosen_acc_ce}"
+                    )));
+                }
+                let rejected_acc_ce = provider.accumulate_signed(
+                    &rejected_buf.as_job(rejected_scale),
+                    BankMode::Add,
+                    None,
+                )?;
+                if !rejected_acc_ce.is_finite() {
+                    return Err(DpoError::NonFinite(format!(
+                        "pair {pair_idx}: rejected accumulate cross-entropy is {rejected_acc_ce}"
+                    )));
+                }
+
+                loss_sum += eval.loss;
+                margin_sum += eval.margin;
+                reward_chosen_sum += eval.reward_chosen;
+                reward_rejected_sum += eval.reward_rejected;
+                if eval.margin > 0.0 {
+                    positive_margins += 1;
+                }
             }
         }
 
@@ -981,5 +1129,139 @@ mod tests {
         ));
         assert_eq!(p2.step, 0);
         assert_eq!(p2.adapter, w0);
+    }
+
+    #[test]
+    fn log_sigmoid_f64_matches_neg_softplus_and_backend_op() {
+        use ojas_core::{BackendFloat, Numerics};
+        use ojas_cpu::CpuBackend;
+
+        let xs = [-500.0, -50.0, -3.5, -1.0, 0.0, 1.0, 3.5, 50.0, 500.0];
+        for &x in &xs {
+            let ls = log_sigmoid_f64(x);
+            let neg_sp = -softplus_f64(-x);
+            assert!(ls.is_finite(), "log_sigmoid_f64({x}) must be finite");
+            assert_eq!(
+                ls.to_bits(),
+                neg_sp.to_bits(),
+                "log_sigmoid_f64({x}) must match -softplus_f64(-{x}) bit-for-bit"
+            );
+        }
+        assert!(log_sigmoid_f64(f64::NAN).is_nan());
+
+        let be = CpuBackend::new(Budget::new(1 << 20)).with_numerics(Numerics::Exact);
+        let f32_xs: Vec<f32> = [-30.0, -5.0, -0.5, 0.0, 0.5, 5.0, 30.0].to_vec();
+        let t = Tensor::from_f32(&f32_xs, &[f32_xs.len()], be.budget()).unwrap();
+        let out = be.log_sigmoid_forward(&t).unwrap().to_f32_vec().unwrap();
+        for (&x, &y) in f32_xs.iter().zip(&out) {
+            let expected = log_sigmoid_f64(f64::from(x)) as f32;
+            assert!(
+                (y - expected).abs() <= 1e-6,
+                "x={x}: backend={y}, host={expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn dpo_tape_loss_builders_match_host_dpo_eval_pair() {
+        use ojas_core::Numerics;
+        use ojas_cpu::CpuBackend;
+
+        let be = CpuBackend::new(Budget::new(1 << 20)).with_numerics(Numerics::Exact);
+        let budget = be.budget().clone();
+
+        // 1. Margin-level Tape DPO loss & gradients match dpo_eval_pair.
+        let pol_c = -2.75f32;
+        let pol_r = -3.50f32;
+        let ref_c = -3.00f32;
+        let ref_r = -3.25f32;
+        let beta = 0.25f32;
+
+        let mut tape = Tape::new(&be);
+        let vc = tape
+            .leaf(Tensor::from_f32(&[pol_c], &[], &budget).unwrap())
+            .unwrap();
+        let vr = tape
+            .leaf(Tensor::from_f32(&[pol_r], &[], &budget).unwrap())
+            .unwrap();
+        let loss_var = dpo_margin_loss_on_tape(&mut tape, vc, vr, ref_c, ref_r, beta).unwrap();
+        let tape_loss = tape.value(loss_var).unwrap().to_f32_vec().unwrap()[0];
+        tape.backward(loss_var).unwrap();
+        let g_c = tape
+            .take_grad(vc)
+            .unwrap()
+            .present()
+            .unwrap()
+            .to_f32_vec()
+            .unwrap()[0];
+        let g_r = tape
+            .take_grad(vr)
+            .unwrap()
+            .present()
+            .unwrap()
+            .to_f32_vec()
+            .unwrap()[0];
+
+        let eval = dpo_eval_pair(
+            f64::from(pol_c),
+            f64::from(pol_r),
+            f64::from(ref_c),
+            f64::from(ref_r),
+            f64::from(beta),
+            1,
+        )
+        .unwrap();
+        assert!((f64::from(tape_loss) - eval.loss).abs() < 1e-6);
+        // d(loss)/d(pol_c) = -beta * sigmoid(-margin) = -eval.chosen_scale
+        // d(loss)/d(pol_r) = +beta * sigmoid(-margin) = -eval.rejected_scale
+        assert!((f64::from(g_c) + eval.chosen_scale).abs() < 1e-6);
+        assert!((f64::from(g_r) + eval.rejected_scale).abs() < 1e-6);
+
+        // 2. Logit-level Tape DPO loss using PreferencePair prompt masking (ignore_index).
+        let pair = PreferencePair::new(&[0, 1], &[2, 3], &[1, 0]);
+        let (ci, ct) = pair.chosen_inputs_and_targets(u32::MAX);
+        let (ri, rt) = pair.rejected_inputs_and_targets(u32::MAX);
+        let vocab = 4usize;
+        let chosen_logits_data: Vec<f32> = (0..(ci.len() * vocab))
+            .map(|i| ((i as f32) * 0.17).sin())
+            .collect();
+        let rejected_logits_data: Vec<f32> = (0..(ri.len() * vocab))
+            .map(|i| ((i as f32) * 0.23).cos())
+            .collect();
+
+        let mut tape2 = Tape::new(&be);
+        let lc_var = tape2
+            .leaf(Tensor::from_f32(&chosen_logits_data, &[ci.len(), vocab], &budget).unwrap())
+            .unwrap();
+        let lr_var = tape2
+            .leaf(Tensor::from_f32(&rejected_logits_data, &[ri.len(), vocab], &budget).unwrap())
+            .unwrap();
+        let ct_t = Tensor::from_u32(&ct, &[ct.len()], &budget).unwrap();
+        let rt_t = Tensor::from_u32(&rt, &[rt.len()], &budget).unwrap();
+        let loss2 = dpo_logits_loss_on_tape(
+            &mut tape2,
+            lc_var,
+            ct_t,
+            lr_var,
+            rt_t,
+            Some(u32::MAX),
+            ref_c,
+            ref_r,
+            beta,
+        )
+        .unwrap();
+        let loss2_val = tape2.value(loss2).unwrap().to_f32_vec().unwrap()[0];
+        assert!(loss2_val.is_finite() && loss2_val > 0.0);
+        tape2.backward(loss2).unwrap();
+        let glc = tape2
+            .take_grad(lc_var)
+            .unwrap()
+            .present()
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        // Prompt target position 0 was masked with ignore_index -> zero gradient on row 0.
+        assert!(glc[..vocab].iter().all(|&g| g == 0.0));
+        assert!(glc[vocab..].iter().any(|&g| g != 0.0));
     }
 }

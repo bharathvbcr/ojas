@@ -150,7 +150,7 @@ pub const WGPU_TOPK_MAX_K: usize = 1024;
 /// One fault bit per op, by index. The fault words hold a 224-bit mask
 /// ([`FAULT_OPS`]); `OP_NAMES` may grow to that many, and the build refuses
 /// more.
-const OP_NAMES: [&str; 151] = [
+const OP_NAMES: [&str; 157] = [
     "embedding_forward",
     "embedding_backward",
     "linear_forward",
@@ -302,6 +302,12 @@ const OP_NAMES: [&str; 151] = [
     "nll_loss_forward",
     "nll_loss_backward",
     "paged_kv_copy_blocks",
+    "log_sigmoid_forward",
+    "log_sigmoid_backward",
+    "softplus_forward",
+    "softplus_backward",
+    "sequence_log_probs_forward",
+    "sequence_log_probs_backward",
 ];
 
 const _: () = assert!(
@@ -473,6 +479,12 @@ const KL_B: Op = Op(147);
 const NLL_F: Op = Op(148);
 const NLL_B: Op = Op(149);
 const PAGED_KVCB: Op = Op(150);
+const LOG_SIGMOID_F: Op = Op(151);
+const LOG_SIGMOID_B: Op = Op(152);
+const SOFTPLUS_F: Op = Op(153);
+const SOFTPLUS_B: Op = Op(154);
+const SEQ_LOG_PROBS_F: Op = Op(155);
+const SEQ_LOG_PROBS_B: Op = Op(156);
 
 const fn k(module: WgslModule, entry: &'static str, slots: &'static [Slot]) -> Kernel {
     Kernel {
@@ -640,6 +652,8 @@ const EMBED_FWD: Kernel = k(Loss, "embed_fwd", &[R(2), R(3), W(6)]);
 const EMBED_BWD: Kernel = k(Loss, "embed_bwd", &[R(2), R(3), R(4), R(5), W(6)]);
 const CE_FWD: Kernel = k(Loss, "ce_fwd", &[R(2), R(3), W(6)]);
 const CE_BWD: Kernel = k(Loss, "ce_bwd", &[R(2), R(3), W(6)]);
+const SEQ_LOG_PROBS_FWD: Kernel = k(Loss, "seq_log_probs_fwd", &[R(2), R(3), W(6)]);
+const SEQ_LOG_PROBS_BWD: Kernel = k(Loss, "seq_log_probs_bwd", &[R(2), R(3), R(7), W(6)]);
 const LCE_STATS: Kernel = k(Loss, "lce_stats", &[R(2), R(3), W(6)]);
 const LCE_FINISH: Kernel = k(Loss, "lce_finish", &[R(2), R(3), W(6)]);
 const LCE_GRAD: Kernel = k(Loss, "lce_grad", &[R(2), R(3), W(6)]);
@@ -3294,6 +3308,28 @@ impl WgpuBackend {
         let valid = valid_targets(op, ids, vocab, ignore)?;
         Ok((ignore.unwrap_or(0), valid))
     }
+
+    fn seq_log_prob_targets(
+        &self,
+        op: Op,
+        targets: &In<'_>,
+        vocab: usize,
+        ignore: Option<u32>,
+    ) -> Result<u32, OjasError> {
+        let ids = self.ids(op, targets)?;
+        for (n, &id) in ids.iter().enumerate() {
+            if ignore == Some(id) {
+                continue;
+            }
+            if (id as usize) >= vocab {
+                return Err(OjasError::OutOfRange {
+                    op: op.name(),
+                    detail: format!("target {id} at {n} is outside vocab {vocab}"),
+                });
+            }
+        }
+        Ok(ignore.unwrap_or(0))
+    }
 }
 
 /// Every token id below `vocab`, on the upload's host copy.
@@ -3542,6 +3578,12 @@ pub const WGPU_SUPPORTED_OPS: &[&str] = &[
     "to_f32",
     "autocast_region",
     "execute_ir",
+    "log_sigmoid_forward",
+    "log_sigmoid_backward",
+    "softplus_forward",
+    "softplus_backward",
+    "sequence_log_probs_forward",
+    "sequence_log_probs_backward",
 ];
 
 /// Ops on [`WgpuBackend`] that execute fixed-order, non-FMA kernels (or
@@ -4368,6 +4410,101 @@ impl BackendFloat for WgpuBackend {
     fn dropout_backward(&self, mask: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
         self.require_exact("dropout_backward")?;
         self.dropout_backward_impl(mask, grad_output)
+    }
+
+    fn log_sigmoid_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.require_exact("log_sigmoid_forward")?;
+        self.log_sigmoid_forward_impl(input)
+    }
+
+    fn log_sigmoid_backward(
+        &self,
+        input: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.require_exact("log_sigmoid_backward")?;
+        self.log_sigmoid_backward_impl(input, grad_output)
+    }
+
+    fn softplus_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.require_exact("softplus_forward")?;
+        self.softplus_forward_impl(input)
+    }
+
+    fn softplus_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        self.require_exact("softplus_backward")?;
+        self.softplus_backward_impl(input, grad_output)
+    }
+
+    fn sequence_log_probs_forward(
+        &self,
+        logits: &Tensor,
+        targets: &Tensor,
+        ignore_index: Option<u32>,
+    ) -> Result<Tensor, OjasError> {
+        self.require_exact("sequence_log_probs_forward")?;
+        let op = SEQ_LOG_PROBS_F;
+        let d = ojas_core::shapes::sequence_log_probs_forward_dims(logits, targets)?;
+        let (rows, vocab) = (d.rows, d.vocab);
+        let lv = self.placed(op, logits)?;
+        let tv = self.placed(op, targets)?;
+        let ignore = self.seq_log_prob_targets(op, &tv, vocab, ignore_index)?;
+        let grid = self.groups(rows)?;
+        self.fits(op, rows)?;
+        let (y, yb) = self.out(op, tv.shape())?;
+        let mut job = self.job(op);
+        let lb = bind(op, &mut job, &lv)?;
+        let tb = bind(op, &mut job, &tv)?;
+        job.dispatch(
+            &SEQ_LOG_PROBS_FWD,
+            &[
+                u(op, rows)?,
+                u(op, vocab)?,
+                u32::from(ignore_index.is_some()),
+                ignore,
+            ],
+            &[&lb, &tb, &yb],
+            grid,
+        )?;
+        job.commit()?;
+        Ok(y)
+    }
+
+    fn sequence_log_probs_backward(
+        &self,
+        logits: &Tensor,
+        targets: &Tensor,
+        grad_output: &Tensor,
+        ignore_index: Option<u32>,
+    ) -> Result<Tensor, OjasError> {
+        self.require_exact("sequence_log_probs_backward")?;
+        let op = SEQ_LOG_PROBS_B;
+        let d = ojas_core::shapes::sequence_log_probs_backward_dims(logits, targets, grad_output)?;
+        let (rows, vocab) = (d.rows, d.vocab);
+        let lv = self.placed(op, logits)?;
+        let tv = self.placed(op, targets)?;
+        let gv = self.placed(op, grad_output)?;
+        let ignore = self.seq_log_prob_targets(op, &tv, vocab, ignore_index)?;
+        let grid = self.groups(rows)?;
+        self.fits(op, rows)?;
+        let (y, yb) = self.out(op, lv.shape())?;
+        let mut job = self.job(op);
+        let lb = bind(op, &mut job, &lv)?;
+        let tb = bind(op, &mut job, &tv)?;
+        let gb = bind(op, &mut job, &gv)?;
+        job.dispatch(
+            &SEQ_LOG_PROBS_BWD,
+            &[
+                u(op, rows)?,
+                u(op, vocab)?,
+                u32::from(ignore_index.is_some()),
+                ignore,
+            ],
+            &[&lb, &tb, &gb, &yb],
+            grid,
+        )?;
+        job.commit()?;
+        Ok(y)
     }
 }
 

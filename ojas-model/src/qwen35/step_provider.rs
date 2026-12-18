@@ -143,8 +143,8 @@ use ojas_data::CounterRng;
 use ojas_io::sha256::HashedFile;
 use ojas_train::lappi::step::{
     accumulate_rows, check_batch, check_batch_request, check_per_entry, AdapterMode, BankMode,
-    CheckpointContext, HiddenGrad, PackedSequenceJob, ParamSpec, RowBatch, RowTargets, SequenceJob,
-    StepError, StepProvider, StorageDtype,
+    CheckpointContext, HiddenGrad, PackedSequenceJob, ParamSpec, PreferencePairJob,
+    PreferencePairReport, RowBatch, RowTargets, SequenceJob, StepError, StepProvider, StorageDtype,
 };
 
 use crate::block::ActivationCheckpoint;
@@ -913,6 +913,176 @@ fn run_score_forward<K: Backend>(
     Ok(value)
 }
 
+/// Device-resident `[1]` completion log-probability sum without `backend.sync()`
+/// or host readback.
+fn run_score_forward_device<K: Backend>(
+    backend: &K,
+    seq: &Seq<'_>,
+    job: &SequenceJob<'_>,
+    adapters: AdapterMode,
+) -> Result<Tensor, Fail> {
+    let spec = seq.spec;
+    let d = spec.hidden;
+    let budget = backend.budget().clone();
+    let t = job.tokens.len();
+    if job.rows.positions.is_empty() {
+        return Ok(backend.fill(&[1], DType::F32, 0.0)?);
+    }
+    let ids = Tensor::from_u32(job.tokens, &[1, t], &budget)?;
+    let mut tape = Tape::new(backend);
+
+    let (params, lora_fwd) = match seq.trainable {
+        Trainable::Lora {
+            base,
+            config,
+            targets,
+        } => {
+            let params = bind_frozen_base(&mut tape, base)?;
+            let lora_fwd = match adapters {
+                AdapterMode::Disabled => None,
+                AdapterMode::Enabled => {
+                    let mut sites = Qwen35Lora::<LoraSite<Var>>::empty(spec);
+                    let mut at = 0usize;
+                    for target in targets {
+                        let a = tape.frozen_leaf(leaf_at(seq.leaves, at)?.clone())?;
+                        at += 1;
+                        let mut b = Vec::with_capacity(target.out_parts.len());
+                        for _ in &target.out_parts {
+                            let part = tape.frozen_leaf(leaf_at(seq.leaves, at)?.clone())?;
+                            at += 1;
+                            b.push(part);
+                        }
+                        let slot = sites.slot_mut(target.layer, target.kind).ok_or_else(|| {
+                            contract(format!("{}: no such LoRA slot", target.name))
+                        })?;
+                        *slot = Some(LoraSite { a, b });
+                    }
+                    let mut rng = CounterRng::new(0);
+                    let fwd = LoraForward::new(&mut tape, sites, config, 1, t, &mut rng, &budget)?;
+                    Some(fwd)
+                }
+            };
+            (params, lora_fwd)
+        }
+        Trainable::Full { .. } => {
+            return Err(Fail::Step(StepError::Unsupported(
+                "on-device preference-pair accumulation requires Trainable::Lora".into(),
+            )));
+        }
+    };
+
+    let h = forward_hidden_lora_base(
+        &mut tape,
+        spec,
+        &params,
+        lora_fwd.as_ref(),
+        &ids,
+        seq.tables,
+        seq.activations,
+    )?;
+    let table = tape.reshape(h, &[t, d])?;
+    let n = job.rows.positions.len();
+    let x = gather(&mut tape, table, job.rows.positions, &budget)?;
+    let targets = Tensor::from_u32(job.rows.targets, &[n], &budget)?;
+    let mean_ce = tape
+        .linear_cross_entropy_value(x, params.embed, &targets, None, seq.chunk)?
+        .reshape(&[1])?;
+    let sum_logp = backend.scale_forward(&mean_ce, -(n as f32))?;
+    drop(tape);
+    Ok(sum_logp)
+}
+
+/// Single-sequence backward weighted by a device-resident `[1]` `ce_weight`
+/// scalar tensor (for `w * ce_mean`), without calling `backend.sync()`.
+fn run_dpo_weighted_backward<K: Backend>(
+    backend: &K,
+    seq: &Seq<'_>,
+    job: &SequenceJob<'_>,
+    ce_weight: Tensor,
+) -> Result<(Vec<LeafGrad>, u64), Fail> {
+    let spec = seq.spec;
+    let d = spec.hidden;
+    let budget = backend.budget().clone();
+    if job.rows.positions.is_empty() {
+        return Ok((seq.leaves.iter().map(|_| LeafGrad::Zero).collect(), 0));
+    }
+    let t = job.tokens.len();
+    let ids = Tensor::from_u32(job.tokens, &[1, t], &budget)?;
+    let mut tape = Tape::new(backend);
+
+    let (params, lora_fwd, leaf_vars) = match seq.trainable {
+        Trainable::Lora {
+            base,
+            config,
+            targets,
+        } => {
+            let params = bind_frozen_base(&mut tape, base)?;
+            let mut sites = Qwen35Lora::<LoraSite<Var>>::empty(spec);
+            let mut vars = Vec::with_capacity(seq.leaves.len());
+            let mut at = 0usize;
+            for target in targets {
+                let a = tape.leaf(leaf_at(seq.leaves, at)?.clone())?;
+                at += 1;
+                vars.push(a);
+                let mut b = Vec::with_capacity(target.out_parts.len());
+                for _ in &target.out_parts {
+                    let part = tape.leaf(leaf_at(seq.leaves, at)?.clone())?;
+                    at += 1;
+                    vars.push(part);
+                    b.push(part);
+                }
+                let slot = sites
+                    .slot_mut(target.layer, target.kind)
+                    .ok_or_else(|| contract(format!("{}: no such LoRA slot", target.name)))?;
+                *slot = Some(LoraSite { a, b });
+            }
+            let mut rng = CounterRng::new(0);
+            let fwd = LoraForward::new(&mut tape, sites, config, 1, t, &mut rng, &budget)?;
+            (params, Some(fwd), vars)
+        }
+        Trainable::Full { .. } => {
+            return Err(Fail::Step(StepError::Unsupported(
+                "on-device preference-pair accumulation requires Trainable::Lora".into(),
+            )));
+        }
+    };
+
+    let h = forward_hidden_lora_base(
+        &mut tape,
+        spec,
+        &params,
+        lora_fwd.as_ref(),
+        &ids,
+        seq.tables,
+        seq.activations,
+    )?;
+    let table = tape.reshape(h, &[t, d])?;
+    let n = job.rows.positions.len();
+    let x = gather(&mut tape, table, job.rows.positions, &budget)?;
+    let targets = Tensor::from_u32(job.rows.targets, &[n], &budget)?;
+    let ce = tape.linear_cross_entropy(x, params.embed, targets, None, seq.chunk)?;
+    let ce_1d = tape.reshape(ce, &[1])?;
+    let w_leaf = tape.frozen_leaf(ce_weight)?;
+    let root = tape.mul(w_leaf, ce_1d)?;
+    tape.backward(root)?;
+
+    let grads = leaf_vars
+        .iter()
+        .map(|v| {
+            tape.take_grad(*v)?
+                .present()
+                .map(LeafGrad::Dense)
+                .ok_or_else(|| OjasError::OutOfRange {
+                    op: "TapeStepProvider",
+                    detail: format!("leaf {} has no gradient after the backward", v.index()),
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let dequants = tape.dequants();
+    drop(tape);
+    Ok((grads, dequants))
+}
+
 /// Execution mode for [`run_pass`]: either an unpacked batch of equal-width
 /// sequences or one packed multi-sequence job.
 enum PassMode<'a, 'b> {
@@ -1248,6 +1418,18 @@ pub struct RowFit {
 /// over 1..=count takes at most `log2(count) + 1`, so 40 covers any `usize`.
 const MAX_FIT_TRIES: usize = 40;
 
+/// Device-resident `[1]` scalar tensors queued by [`StepProvider::accumulate_preference_pair`]
+/// and read back in a single sync by [`StepProvider::finish_preference_step`].
+struct PendingDpoPair {
+    loss: Tensor,
+    margin: Tensor,
+    reward_chosen: Tensor,
+    reward_rejected: Tensor,
+    ref_chosen_logp: Tensor,
+    ref_rejected_logp: Tensor,
+    ref_forward_passes: u64,
+}
+
 /// The Qwen3.5 Tape tower, driven one sequence at a time. See the module docs.
 pub struct TapeStepProvider<B: Backend> {
     backend: B,
@@ -1296,6 +1478,7 @@ pub struct TapeStepProvider<B: Backend> {
     device_optim_hook: Option<DeviceOptimHook<B>>,
     step_boundary_check_hook: Option<StepBoundaryCheckHook<B>>,
     graph_step_hook: Option<GraphStepHook<B>>,
+    pending_dpo: Vec<PendingDpoPair>,
 }
 
 /// How many leaves each Hugging Face tensor of [`hf_tensors`] is made of:
@@ -1671,6 +1854,7 @@ impl<B: Backend> TapeStepProvider<B> {
             device_optim_hook: None,
             step_boundary_check_hook: None,
             graph_step_hook: None,
+            pending_dpo: Vec::new(),
         })
     }
 
@@ -2560,6 +2744,204 @@ impl<B: Backend> StepProvider for TapeStepProvider<B> {
             self.bank.clear();
         }
         result
+    }
+
+    fn supports_device_dpo(&self) -> bool {
+        matches!(self.trainable, Trainable::Lora { .. })
+            && matches!(self.execution_policy, StepExecutionPolicy::Eager)
+    }
+
+    fn accumulate_preference_pair(
+        &mut self,
+        pair: &PreferencePairJob<'_>,
+        mode: BankMode,
+    ) -> Result<(), StepError> {
+        if !self.supports_device_dpo() {
+            return Err(StepError::Unsupported(
+                "on-device preference-pair accumulation requires Trainable::Lora and \
+                 StepExecutionPolicy::Eager"
+                    .into(),
+            ));
+        }
+        let result = (|| -> Result<(), StepError> {
+            self.require_ready()?;
+            pair.validate(self.spec.vocab)?;
+            check_config_limits(&self.spec, &pair.chosen)?;
+            check_config_limits(&self.spec, &pair.rejected)?;
+            if pair.chosen.tokens.len() > self.widest || pair.rejected.tokens.len() > self.widest {
+                return Err(contract(format!(
+                    "preference pair sequence lengths ({}, {}) exceed widest {}",
+                    pair.chosen.tokens.len(),
+                    pair.rejected.tokens.len(),
+                    self.widest
+                )));
+            }
+            if mode == BankMode::Overwrite {
+                self.pending_dpo.clear();
+                self.dequants_pending = 0;
+            }
+            let budget = self.backend.budget().clone();
+            let seq = self.seq();
+
+            // 1. Reference log-probs on device (cache upload or AdapterMode::Disabled).
+            let (ref_c_lp, ref_r_lp, ref_passes) = match pair.cached_ref_logps {
+                Some((rc, rr)) => {
+                    let rc_t = self
+                        .backend
+                        .upload(&Tensor::from_f32(&[rc as f32], &[1], &budget).map_err(core_err)?)
+                        .map_err(core_err)?;
+                    let rr_t = self
+                        .backend
+                        .upload(&Tensor::from_f32(&[rr as f32], &[1], &budget).map_err(core_err)?)
+                        .map_err(core_err)?;
+                    (rc_t, rr_t, 0u64)
+                }
+                None => {
+                    let rc_t = run_score_forward_device(
+                        &self.backend,
+                        &seq,
+                        &pair.chosen,
+                        AdapterMode::Disabled,
+                    )
+                    .map_err(Fail::into_step)?;
+                    let rr_t = run_score_forward_device(
+                        &self.backend,
+                        &seq,
+                        &pair.rejected,
+                        AdapterMode::Disabled,
+                    )
+                    .map_err(Fail::into_step)?;
+                    (rc_t, rr_t, 2u64)
+                }
+            };
+
+            // 2. Policy log-probs on device (AdapterMode::Enabled, no sync).
+            let pol_c_lp =
+                run_score_forward_device(&self.backend, &seq, &pair.chosen, AdapterMode::Enabled)
+                    .map_err(Fail::into_step)?;
+            let pol_r_lp =
+                run_score_forward_device(&self.backend, &seq, &pair.rejected, AdapterMode::Enabled)
+                    .map_err(Fail::into_step)?;
+
+            // 3. On-device DPO margin, softplus(-margin) loss, and sigmoid(-margin) weights.
+            let beta_f32 = pair.beta as f32;
+            let diff_c = self
+                .backend
+                .sub_forward(&pol_c_lp, &ref_c_lp)
+                .map_err(core_err)?;
+            let diff_r = self
+                .backend
+                .sub_forward(&pol_r_lp, &ref_r_lp)
+                .map_err(core_err)?;
+            let reward_chosen = self
+                .backend
+                .scale_forward(&diff_c, beta_f32)
+                .map_err(core_err)?;
+            let reward_rejected = self
+                .backend
+                .scale_forward(&diff_r, beta_f32)
+                .map_err(core_err)?;
+            let margin = self
+                .backend
+                .sub_forward(&reward_chosen, &reward_rejected)
+                .map_err(core_err)?;
+            let neg_margin = self
+                .backend
+                .scale_forward(&margin, -1.0)
+                .map_err(core_err)?;
+            let loss = self
+                .backend
+                .softplus_forward(&neg_margin)
+                .map_err(core_err)?;
+            let sig_neg_margin = self
+                .backend
+                .sigmoid_forward(&neg_margin)
+                .map_err(core_err)?;
+
+            let n_c = pair.chosen.rows.positions.len() as f64;
+            let n_r = pair.rejected.rows.positions.len() as f64;
+            let chosen_coeff = (pair.beta * n_c / (pair.accum as f64)) as f32;
+            let rejected_coeff = -(pair.beta * n_r / (pair.accum as f64)) as f32;
+            let ce_w_c = self
+                .backend
+                .scale_forward(&sig_neg_margin, chosen_coeff)
+                .map_err(core_err)?;
+            let ce_w_r = self
+                .backend
+                .scale_forward(&sig_neg_margin, rejected_coeff)
+                .map_err(core_err)?;
+
+            // 4. Sequential single-sequence chosen then rejected backward (no sync).
+            let (chosen_grads, chosen_dq) =
+                run_dpo_weighted_backward(&self.backend, &seq, &pair.chosen, ce_w_c)
+                    .map_err(Fail::into_step)?;
+            let (rejected_grads, rejected_dq) =
+                run_dpo_weighted_backward(&self.backend, &seq, &pair.rejected, ce_w_r)
+                    .map_err(Fail::into_step)?;
+
+            for (i, g) in chosen_grads.into_iter().enumerate() {
+                fold_grad(&mut self.bank, &self.backend, i, mode, g).map_err(bank_err)?;
+            }
+            for (i, g) in rejected_grads.into_iter().enumerate() {
+                fold_grad(&mut self.bank, &self.backend, i, BankMode::Add, g).map_err(bank_err)?;
+            }
+            self.dequants_pending += chosen_dq + rejected_dq;
+            self.pending_dpo.push(PendingDpoPair {
+                loss,
+                margin,
+                reward_chosen,
+                reward_rejected,
+                ref_chosen_logp: ref_c_lp,
+                ref_rejected_logp: ref_r_lp,
+                ref_forward_passes: ref_passes,
+            });
+            Ok(())
+        })();
+        if result.is_err() && mode == BankMode::Overwrite {
+            self.bank.clear();
+            self.pending_dpo.clear();
+        }
+        result
+    }
+
+    fn finish_preference_step(&mut self) -> Result<Vec<PreferencePairReport>, StepError> {
+        if !self.supports_device_dpo() {
+            return Err(StepError::Unsupported(
+                "on-device preference-pair accumulation requires Trainable::Lora and \
+                 StepExecutionPolicy::Eager"
+                    .into(),
+            ));
+        }
+        let pending = std::mem::take(&mut self.pending_dpo);
+        self.backend.sync().map_err(core_err)?;
+        let mut refs: Vec<&Tensor> = Vec::with_capacity(pending.len() * 6);
+        for p in &pending {
+            refs.push(&p.loss);
+            refs.push(&p.margin);
+            refs.push(&p.reward_chosen);
+            refs.push(&p.reward_rejected);
+            refs.push(&p.ref_chosen_logp);
+            refs.push(&p.ref_rejected_logp);
+        }
+        let vals = if refs.is_empty() {
+            Vec::new()
+        } else {
+            scalars(&self.backend, &refs).map_err(core_err)?
+        };
+        let mut reports = Vec::with_capacity(pending.len());
+        for (idx, p) in pending.into_iter().enumerate() {
+            let base = idx * 6;
+            reports.push(PreferencePairReport {
+                loss: f64::from(vals[base]),
+                margin: f64::from(vals[base + 1]),
+                reward_chosen: f64::from(vals[base + 2]),
+                reward_rejected: f64::from(vals[base + 3]),
+                ref_chosen_logp: f64::from(vals[base + 4]),
+                ref_rejected_logp: f64::from(vals[base + 5]),
+                ref_forward_passes: p.ref_forward_passes,
+            });
+        }
+        Ok(reports)
     }
 
     fn supports_packed(&self) -> bool {

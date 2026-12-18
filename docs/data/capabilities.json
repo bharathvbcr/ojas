@@ -18,7 +18,7 @@
     "implementations": {
       "cpu": {
         "crate": "ojas-cpu",
-        "implemented": 186,
+        "implemented": 192,
         "refusing_defaults": [],
         "trait_defaults": [
           "argmax_rows",
@@ -43,7 +43,7 @@
       },
       "metal": {
         "crate": "ojas-metal",
-        "implemented": 161,
+        "implemented": 167,
         "refusing_defaults": [
           "abs_backward",
           "abs_forward",
@@ -124,7 +124,7 @@
       },
       "wgpu": {
         "crate": "ojas-wgpu",
-        "implemented": 163,
+        "implemented": 169,
         "refusing_defaults": [
           "abs_backward",
           "abs_forward",
@@ -279,6 +279,8 @@
       "linear_cross_entropy_mean",
       "log_backward",
       "log_forward",
+      "log_sigmoid_backward",
+      "log_sigmoid_forward",
       "log_softmax_backward",
       "log_softmax_forward",
       "matmul_backward",
@@ -316,6 +318,8 @@
       "scale_forward",
       "seq_mean_backward",
       "seq_mean_forward",
+      "sequence_log_probs_backward",
+      "sequence_log_probs_forward",
       "sgd_step",
       "sigmoid_backward",
       "sigmoid_forward",
@@ -323,6 +327,8 @@
       "slice_backward",
       "softmax_backward",
       "softmax_forward",
+      "softplus_backward",
+      "softplus_forward",
       "sqrt_backward",
       "sqrt_forward",
       "sub_backward",
@@ -332,7 +338,7 @@
       "to_fp8_e4m3",
       "to_fp8_e5m2"
     ],
-    "total_methods": 204
+    "total_methods": 210
   },
   "dtype": {
     "non_exhaustive": true,

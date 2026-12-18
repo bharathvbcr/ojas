@@ -883,6 +883,12 @@ pub const SAM_AUTOCAST_POLICY: &[(&str, AutocastClass)] = &[
     ),
     ("log_softmax_forward", AutocastClass::Reduction),
     ("log_softmax_backward", AutocastClass::Reduction),
+    ("log_sigmoid_forward", AutocastClass::Reduction),
+    ("log_sigmoid_backward", AutocastClass::Reduction),
+    ("softplus_forward", AutocastClass::Reduction),
+    ("softplus_backward", AutocastClass::Reduction),
+    ("sequence_log_probs_forward", AutocastClass::Reduction),
+    ("sequence_log_probs_backward", AutocastClass::Reduction),
     (
         "matmul_forward",
         AutocastClass::Matmul {
@@ -1236,6 +1242,18 @@ pub const AUTOCAST_DTYPE_BOUNDARY_POLICY: &[(&str, AutocastDtypeBoundary)] = &[
     ("reduce_min_backward", AutocastDtypeBoundary::F32Boundary),
     ("log_softmax_forward", AutocastDtypeBoundary::F32Boundary),
     ("log_softmax_backward", AutocastDtypeBoundary::F32Boundary),
+    ("log_sigmoid_forward", AutocastDtypeBoundary::F32Boundary),
+    ("log_sigmoid_backward", AutocastDtypeBoundary::F32Boundary),
+    ("softplus_forward", AutocastDtypeBoundary::F32Boundary),
+    ("softplus_backward", AutocastDtypeBoundary::F32Boundary),
+    (
+        "sequence_log_probs_forward",
+        AutocastDtypeBoundary::F32Boundary,
+    ),
+    (
+        "sequence_log_probs_backward",
+        AutocastDtypeBoundary::F32Boundary,
+    ),
     ("matmul_forward", AutocastDtypeBoundary::MatmulClass),
     ("matmul_backward", AutocastDtypeBoundary::MatmulClass),
     ("bce_loss_forward", AutocastDtypeBoundary::F32Boundary),
@@ -2966,6 +2984,70 @@ impl<B: Backend> BackendFloat for Autocast<B> {
         let output = self.ensure_f32(output)?;
         let grad_output = self.ensure_f32(grad_output)?;
         let out = self.inner.log_softmax_backward(&output, &grad_output)?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn log_sigmoid_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let input = self.ensure_f32(input)?;
+        let out = self.inner.log_sigmoid_forward(&input)?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn log_sigmoid_backward(
+        &self,
+        input: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let input = self.ensure_f32(input)?;
+        let grad_output = self.ensure_f32(grad_output)?;
+        let out = self.inner.log_sigmoid_backward(&input, &grad_output)?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn softplus_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let input = self.ensure_f32(input)?;
+        let out = self.inner.softplus_forward(&input)?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn softplus_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let input = self.ensure_f32(input)?;
+        let grad_output = self.ensure_f32(grad_output)?;
+        let out = self.inner.softplus_backward(&input, &grad_output)?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn sequence_log_probs_forward(
+        &self,
+        logits: &Tensor,
+        targets: &Tensor,
+        ignore_index: Option<u32>,
+    ) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let logits = self.ensure_f32(logits)?;
+        let out = self
+            .inner
+            .sequence_log_probs_forward(&logits, targets, ignore_index)?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn sequence_log_probs_backward(
+        &self,
+        logits: &Tensor,
+        targets: &Tensor,
+        grad_output: &Tensor,
+        ignore_index: Option<u32>,
+    ) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let logits = self.ensure_f32(logits)?;
+        let grad_output = self.ensure_f32(grad_output)?;
+        let out =
+            self.inner
+                .sequence_log_probs_backward(&logits, targets, &grad_output, ignore_index)?;
         Ok(self.keep_f32(out))
     }
 }
@@ -5928,6 +6010,69 @@ mod tests {
                 "log_softmax_backward",
                 &[output, grad_output],
                 output.shape(),
+                self.budget(),
+            )
+        }
+
+        fn log_sigmoid_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "log_sigmoid_forward",
+                &[input],
+                input.shape(),
+                self.budget(),
+            )
+        }
+
+        fn log_sigmoid_backward(
+            &self,
+            input: &Tensor,
+            grad_output: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "log_sigmoid_backward",
+                &[input, grad_output],
+                input.shape(),
+                self.budget(),
+            )
+        }
+
+        fn softplus_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+            f32_mix_out("softplus_forward", &[input], input.shape(), self.budget())
+        }
+
+        fn softplus_backward(
+            &self,
+            input: &Tensor,
+            grad_output: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "softplus_backward",
+                &[input, grad_output],
+                input.shape(),
+                self.budget(),
+            )
+        }
+
+        fn sequence_log_probs_forward(
+            &self,
+            logits: &Tensor,
+            _targets: &Tensor,
+            _ignore_index: Option<u32>,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out("sequence_log_probs_forward", &[logits], &[1], self.budget())
+        }
+
+        fn sequence_log_probs_backward(
+            &self,
+            logits: &Tensor,
+            _targets: &Tensor,
+            grad_output: &Tensor,
+            _ignore_index: Option<u32>,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "sequence_log_probs_backward",
+                &[logits, grad_output],
+                logits.shape(),
                 self.budget(),
             )
         }
@@ -9743,6 +9888,16 @@ mod tests {
             "reduce_min_backward" => vec![ac.reduce_min_backward(half_a, half_b, 1)?],
             "log_softmax_forward" => vec![ac.log_softmax_forward(half_a)?],
             "log_softmax_backward" => vec![ac.log_softmax_backward(half_a, half_b)?],
+            "log_sigmoid_forward" => vec![ac.log_sigmoid_forward(half_a)?],
+            "log_sigmoid_backward" => vec![ac.log_sigmoid_backward(half_a, half_b)?],
+            "softplus_forward" => vec![ac.softplus_forward(half_a)?],
+            "softplus_backward" => vec![ac.softplus_backward(half_a, half_b)?],
+            "sequence_log_probs_forward" => {
+                vec![ac.sequence_log_probs_forward(half_a, u32_ids, None)?]
+            }
+            "sequence_log_probs_backward" => {
+                vec![ac.sequence_log_probs_backward(half_a, u32_ids, half_b, None)?]
+            }
             "bce_loss_forward" => vec![ac.bce_loss_forward(half_a, half_b)?],
             "bce_loss_backward" => vec![ac.bce_loss_backward(half_a, half_b)?],
             "bce_with_logits_forward" => vec![ac.bce_with_logits_forward(half_a, half_b)?],
