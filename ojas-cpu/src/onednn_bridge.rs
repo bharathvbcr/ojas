@@ -11,7 +11,7 @@
 use ojas_core::shapes::{add_broadcast_metadata, mul_broadcast_metadata};
 use ojas_core::{
     bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16, f32_to_fp8_e4m3, f32_to_fp8_e5m2,
-    fp8_e4m3_to_f32, fp8_e5m2_to_f32, mix_seed_stream, splitmix64_counter, BackendId,
+    fp8_e4m3_to_f32, fp8_e5m2_to_f32, ln_f64, mix_seed_stream, splitmix64_counter, BackendId,
     BridgeContext, Budget, Conv3dParams, DType, LossReduction, Numerics, OjasError, OpKind, OpSpec,
     RnnNonlinearity, StridedDescriptor, Tensor, VendorBridge,
 };
@@ -961,14 +961,43 @@ fn exec_bce(
     }
     let p = read_strided_f64(op, &inputs[0], &descs[0])?;
     let t = read_strided_f64(op, &inputs[1], &descs[1])?;
-    let elem: Vec<f64> = p
-        .iter()
-        .zip(t.iter())
-        .map(|(&pv, &tv)| {
-            let p_clamped = pv.clamp(1e-12, 1.0 - 1e-12);
-            -(tv * p_clamped.ln() + (1.0 - tv) * (1.0 - p_clamped).ln())
-        })
-        .collect();
+    let mut elem = Vec::with_capacity(p.len());
+    for (&pv, &tv) in p.iter().zip(t.iter()) {
+        if !pv.is_finite() || !tv.is_finite() {
+            return Err(OjasError::NonFinite { op });
+        }
+        if !(0.0..=1.0).contains(&pv) {
+            return Err(OjasError::OutOfRange {
+                op,
+                detail: format!("bce_loss pred {pv} must be in [0, 1]"),
+            });
+        }
+        if !(0.0..=1.0).contains(&tv) {
+            return Err(OjasError::OutOfRange {
+                op,
+                detail: format!("bce_loss target {tv} must be in [0, 1]"),
+            });
+        }
+        let term1 = if tv == 0.0 {
+            0.0
+        } else if pv == 0.0 {
+            return Err(OjasError::NonFinite { op });
+        } else {
+            tv * ln_f64(pv)
+        };
+        let term2 = if tv == 1.0 {
+            0.0
+        } else if pv == 1.0 {
+            return Err(OjasError::NonFinite { op });
+        } else {
+            (1.0 - tv) * ln_f64(1.0 - pv)
+        };
+        let loss = -(term1 + term2);
+        if !loss.is_finite() {
+            return Err(OjasError::NonFinite { op });
+        }
+        elem.push(loss);
+    }
     reduce_loss(
         op,
         &elem,
