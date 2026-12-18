@@ -3185,7 +3185,7 @@ impl Job<'_> {
     }
 
     /// Copy `size` bytes from `src_offset` within `src`'s bound range to
-    /// `dst_offset` within `dst`.
+    /// `dst_offset` in `dst`.
     pub fn copy_to(
         &mut self,
         src: &dyn Binding,

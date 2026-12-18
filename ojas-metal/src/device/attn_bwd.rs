@@ -170,10 +170,13 @@ impl Worker {
             | (if g.mask.is_some() { FLAG_MASK } else { 0 });
         let [bias_b, bias_h, bias_q] = g.bias.unwrap_or([1, 1, 1]);
         let [mask_b, mask_h, mask_q] = g.mask.unwrap_or([1, 1, 1]);
-        let mask_first = mv.as_ref().map_or(0u32, |m| m.first as u32);
         // A buffer the kernel does not read this call is still bound:
         // Metal's validation wants every declared argument set.
-        let (bias_buf, lens_buf) = (bv.as_ref().unwrap_or(&qv), nv.as_ref().unwrap_or(&qv));
+        let (bias_buf, lens_buf, mask_buf) = (
+            bv.as_ref().unwrap_or(&qv),
+            nv.as_ref().unwrap_or(&qv),
+            mv.as_ref().unwrap_or(&qv),
+        );
         let common = |b: &mut Binder<'_>| {
             bind(b, &qv, 0);
             bind(b, &kv, 1);
@@ -186,7 +189,7 @@ impl Worker {
         };
         // The mask and the geometry, from buffer index `at` on: Tq, Tk, D, H,
         // rep, flags, W, R, and the bias extents and the scale.
-        let mask = |b: &mut Binder<'_>, at: usize| {
+        let params = |b: &mut Binder<'_>, at: usize| {
             set_u32(b, g.q_len, at);
             set_u32(b, g.kv_len, at + 1);
             set_u32(b, g.d, at + 2);
@@ -200,16 +203,11 @@ impl Worker {
             set_u32(b, bias_q, at + 10);
             set_f32(b, geom.scale, at + 11);
         };
-        let bind_bool_mask = |b: &mut Binder<'_>, at: usize| {
-            if let Some(m) = mv.as_ref() {
-                bind_bytes(b, m, at);
-            } else {
-                bind(b, &qv, at);
-            }
+        let mask4d = |b: &mut Binder<'_>, at: usize| {
+            bind(b, mask_buf, at);
             set_u32(b, mask_b, at + 1);
             set_u32(b, mask_h, at + 2);
             set_u32(b, mask_q, at + 3);
-            set_u32(b, mask_first, at + 4);
         };
         self.ktg(
             &format!("ojas_attn_gen_bwd_dq_d{width}"),
@@ -219,8 +217,8 @@ impl Worker {
             |b| {
                 common(b);
                 bind(b, &dq, 8);
-                mask(b, 9);
-                bind_bool_mask(b, 21);
+                params(b, 9);
+                mask4d(b, 21);
             },
         )?;
         self.ktg(
@@ -232,8 +230,8 @@ impl Worker {
                 common(b);
                 bind(b, &dk, 8);
                 bind(b, &dv, 9);
-                mask(b, 10);
-                bind_bool_mask(b, 22);
+                params(b, 10);
+                mask4d(b, 22);
             },
         )?;
         if let (Some(dbias), Some([bb, bh, bq])) = (dbias.as_ref(), g.bias) {
@@ -254,9 +252,9 @@ impl Worker {
                 |b| {
                     common(b);
                     bind(b, dbias, 8);
-                    mask(b, 9);
+                    params(b, 9);
                     set_u32(b, batch_count, 21);
-                    bind_bool_mask(b, 22);
+                    mask4d(b, 22);
                 },
             )?;
         }

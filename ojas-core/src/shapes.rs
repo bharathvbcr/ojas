@@ -120,6 +120,8 @@ const BCE_WITH_LOGITS_FORWARD: &str = "bce_with_logits_forward";
 const BCE_WITH_LOGITS_BACKWARD: &str = "bce_with_logits_backward";
 const BCE_WITH_LOGITS_WITH_OPTS_FORWARD: &str = "bce_with_logits_with_opts_forward";
 const BCE_WITH_LOGITS_WITH_OPTS_BACKWARD: &str = "bce_with_logits_with_opts_backward";
+const LOG_SIGMOID_FORWARD: &str = "log_sigmoid_forward";
+const LOG_SIGMOID_BACKWARD: &str = "log_sigmoid_backward";
 const KL_DIV_FORWARD: &str = "kl_div_forward";
 const KL_DIV_BACKWARD: &str = "kl_div_backward";
 const NLL_LOSS_FORWARD: &str = "nll_loss_forward";
@@ -368,10 +370,10 @@ pub struct AttentionBias {
     pub queries: usize,
 }
 
-/// The 4D boolean visibility mask of [`crate::AttentionOpts::mask`] or
-/// [`crate::BackendModule::cached_attention_masked_forward`]: each field is
-/// `1` (the mask broadcasts along that axis) or the full extent of the axis it
-/// matches (`B`, `H`, `Tq`). Its last axis is always `Tk` (or `kv_len`).
+/// The 4D boolean mask of [`crate::AttentionOpts`] and
+/// [`crate::BackendModule::cached_attention_masked_forward`]: each field is `1`
+/// (the mask broadcasts along that axis) or the full extent of the axis it
+/// matches (`B`, `H`, `Tq`). Its last axis is always `Tk`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AttentionMask {
     /// Batch (`batch`).
@@ -417,14 +419,14 @@ pub struct AttentionDims {
     pub radius: Option<usize>,
     /// Bias (`bias`).
     pub bias: Option<AttentionBias>,
+    /// Explicit 4D boolean mask (`mask`).
+    pub mask: Option<AttentionMask>,
     /// A `key_lens` tensor `[B]` was given.
     pub key_lens: bool,
     /// Cumulative segment offsets `cu_seqlens` were given for packed causal attention.
     pub cu_seqlens: bool,
     /// Permit `-inf` entries in `bias` to mask keys (`AttentionOpts::allow_neg_inf_bias`).
     pub allow_neg_inf_bias: bool,
-    /// Optional 4D `DType::Bool` visibility mask (`AttentionOpts::mask`).
-    pub mask: Option<AttentionMask>,
 }
 
 /// Dimensions of the gated delta rule ([`crate::GdnInputs`]): `q`, `k`
@@ -2543,6 +2545,16 @@ pub fn bce_with_logits_with_opts_backward_dims(
     )
 }
 
+/// [`crate::BackendModule::log_sigmoid_forward`]: `input` is `F32`, non-empty.
+pub fn log_sigmoid_forward_dims(input: &Tensor) -> Result<usize, OjasError> {
+    same_shape(LOG_SIGMOID_FORWARD, &[input])
+}
+
+/// [`crate::BackendModule::log_sigmoid_backward`]: `input` and `grad_output` of one shape, `F32`.
+pub fn log_sigmoid_backward_dims(input: &Tensor, grad_output: &Tensor) -> Result<usize, OjasError> {
+    same_shape(LOG_SIGMOID_BACKWARD, &[input, grad_output])
+}
+
 /// [`crate::BackendModule::kl_div_forward`]: `log_probs` and `targets` of one shape, `F32`.
 pub fn kl_div_forward_dims(log_probs: &Tensor, targets: &Tensor) -> Result<usize, OjasError> {
     same_shape(KL_DIV_FORWARD, &[log_probs, targets])
@@ -3999,14 +4011,6 @@ fn attention_layout(
             })
         }
     };
-    if let Some(lens) = opts.key_lens {
-        if lens.shape() != [batch] {
-            return Err(refuse(
-                op,
-                format!("attention key_lens {:?} != [{batch}]", lens.shape()),
-            ));
-        }
-    }
     let mask = match opts.mask {
         None => None,
         Some(mask) => {
@@ -4036,6 +4040,14 @@ fn attention_layout(
             })
         }
     };
+    if let Some(lens) = opts.key_lens {
+        if lens.shape() != [batch] {
+            return Err(refuse(
+                op,
+                format!("attention key_lens {:?} != [{batch}]", lens.shape()),
+            ));
+        }
+    }
     if let Some(cu) = opts.cu_seqlens {
         if !opts.causal {
             return Err(refuse(op, "attention cu_seqlens requires causal = true"));
@@ -4075,24 +4087,24 @@ fn attention_layout(
         window: opts.window.filter(|&w| w < kv_len),
         radius: opts.radius.filter(|&r| r < kv_len.saturating_sub(1)),
         bias,
+        mask,
         key_lens: opts.key_lens.is_some(),
         cu_seqlens: opts.cu_seqlens.is_some(),
         allow_neg_inf_bias: opts.allow_neg_inf_bias,
-        mask,
     })
 }
 
 /// The dtype of each operand that `opts` carries: the bias a bf16-operand
-/// slot, the key lengths `U32`, and the visibility mask `Bool`.
+/// slot, the mask `Bool`, the key lengths `U32`.
 fn attention_opts_operands(op: &'static str, opts: &AttentionOpts<'_>) -> Result<(), OjasError> {
     if let Some(bias) = opts.bias {
         matmul_operand(op, bias)?;
     }
-    if let Some(lens) = opts.key_lens {
-        operand(op, lens, DType::U32)?;
-    }
     if let Some(mask) = opts.mask {
         operand(op, mask, DType::Bool)?;
+    }
+    if let Some(lens) = opts.key_lens {
+        operand(op, lens, DType::U32)?;
     }
     Ok(())
 }
@@ -4258,48 +4270,116 @@ pub fn cached_attention_dims(
     kv_len: usize,
     window: Option<usize>,
 ) -> Result<KvDims, OjasError> {
-    const OP: &str = "cached_attention_forward";
-    f32_operand(OP, q)?;
-    let [batch, tq, heads, head_dim] = rank4(OP, "q", q)?;
-    let k_dt = kv_cache_operand(OP, k_cache)?;
-    let k = rank4(OP, "k_cache", k_cache)?;
-    let v_dt = kv_cache_operand(OP, v_cache)?;
+    cached_attention_dims_for(
+        "cached_attention_forward",
+        q,
+        k_cache,
+        v_cache,
+        kv_len,
+        window,
+    )
+}
+
+/// Check the operands of [`crate::BackendModule::cached_attention_masked_forward`]:
+/// [`cached_attention_dims`] rules plus an optional 4D `DType::Bool` `mask` of
+/// shape `[Bm, Hm, Tqm, kv_len]` with `Bm in {1, B}`, `Hm in {1, H}`, and
+/// `Tqm in {1, Tq}`.
+pub fn cached_attention_masked_dims(
+    q: &Tensor,
+    k_cache: &Tensor,
+    v_cache: &Tensor,
+    kv_len: usize,
+    window: Option<usize>,
+    mask: Option<&Tensor>,
+) -> Result<(KvDims, Option<AttentionMask>), OjasError> {
+    const OP: &str = "cached_attention_masked_forward";
+    let dims = cached_attention_dims_for(OP, q, k_cache, v_cache, kv_len, window)?;
+    let mask_dims = match mask {
+        None => None,
+        Some(mask) => {
+            operand(OP, mask, DType::Bool)?;
+            let &[mb, mh, mq, mk] = mask.shape() else {
+                return Err(refuse(
+                    OP,
+                    format!(
+                        "cached attention mask {:?} must be rank 4 [Bm, Hm, Tqm, kv_len]",
+                        mask.shape()
+                    ),
+                ));
+            };
+            let fits = |extent: usize, full: usize| extent == 1 || extent == full;
+            if !(fits(mb, dims.batch) && fits(mh, dims.heads) && fits(mq, dims.new) && mk == kv_len)
+            {
+                return Err(refuse(
+                    OP,
+                    format!(
+                        "cached attention mask {:?} does not broadcast to [{}, {}, {}, {kv_len}]",
+                        mask.shape(),
+                        dims.batch,
+                        dims.heads,
+                        dims.new
+                    ),
+                ));
+            }
+            Some(AttentionMask {
+                batch: mb,
+                heads: mh,
+                queries: mq,
+            })
+        }
+    };
+    Ok((dims, mask_dims))
+}
+
+fn cached_attention_dims_for(
+    op: &'static str,
+    q: &Tensor,
+    k_cache: &Tensor,
+    v_cache: &Tensor,
+    kv_len: usize,
+    window: Option<usize>,
+) -> Result<KvDims, OjasError> {
+    f32_operand(op, q)?;
+    let [batch, tq, heads, head_dim] = rank4(op, "q", q)?;
+    let k_dt = kv_cache_operand(op, k_cache)?;
+    let k = rank4(op, "k_cache", k_cache)?;
+    let v_dt = kv_cache_operand(op, v_cache)?;
     if v_dt != k_dt {
         return Err(OjasError::Dtype {
-            op: OP,
+            op,
             expected: k_dt,
             got: v_dt,
         });
     }
-    let v = rank4(OP, "v_cache", v_cache)?;
+    let v = rank4(op, "v_cache", v_cache)?;
     if k != v {
-        return Err(refuse(OP, format!("k_cache {k:?} != v_cache {v:?}")));
+        return Err(refuse(op, format!("k_cache {k:?} != v_cache {v:?}")));
     }
     let [kb, capacity, kv_heads, kd] = k;
     if kb != batch || kd != head_dim {
         return Err(refuse(
-            OP,
+            op,
             format!("q {:?} and cache {k:?} disagree", q.shape()),
         ));
     }
     if [batch, tq, heads, head_dim, capacity, kv_heads].contains(&0) {
         return Err(refuse(
-            OP,
+            op,
             format!("zero dimension in q {:?} or cache {k:?}", q.shape()),
         ));
     }
     if heads % kv_heads != 0 {
         return Err(refuse(
-            OP,
+            op,
             format!("{heads} query heads over {kv_heads} kv heads"),
         ));
     }
     if window == Some(0) {
-        return Err(refuse(OP, "attention window must be at least 1"));
+        return Err(refuse(op, "attention window must be at least 1"));
     }
     if kv_len < tq {
         return Err(OjasError::OutOfRange {
-            op: OP,
+            op,
             detail: format!("kv_len {kv_len} is below the {tq} new positions"),
         });
     }
@@ -4311,7 +4391,7 @@ pub fn cached_attention_dims(
     };
     if span > capacity {
         return Err(OjasError::OutOfRange {
-            op: OP,
+            op,
             detail: format!(
                 "the {span} positions read up to kv_len {kv_len} (window {window:?}) exceed \
                  cache capacity {capacity}"
@@ -4386,65 +4466,6 @@ pub fn cached_attention_with_bias_dims(
         }
     };
     Ok((dims, bias_dims))
-}
-
-/// Check the operands of [`crate::BackendModule::cached_attention_masked_forward`]:
-/// all [`cached_attention_dims`] checks, plus an optional rank-4 `DType::Bool`
-/// mask `[Bm, Hm, Tqm, kv_len]` broadcasting to `[B, H, Tq, kv_len]`.
-pub fn cached_attention_masked_dims(
-    q: &Tensor,
-    k_cache: &Tensor,
-    v_cache: &Tensor,
-    kv_len: usize,
-    window: Option<usize>,
-    mask: Option<&Tensor>,
-) -> Result<(KvDims, Option<AttentionMask>), OjasError> {
-    const OP: &str = "cached_attention_masked_forward";
-    let dims = cached_attention_dims(q, k_cache, v_cache, kv_len, window).map_err(|e| match e {
-        OjasError::Shape { detail, .. } => OjasError::Shape { op: OP, detail },
-        OjasError::Dtype { expected, got, .. } => OjasError::Dtype {
-            op: OP,
-            expected,
-            got,
-        },
-        OjasError::OutOfRange { detail, .. } => OjasError::OutOfRange { op: OP, detail },
-        other => other,
-    })?;
-    let mask_dims = match mask {
-        None => None,
-        Some(mask) => {
-            operand(OP, mask, DType::Bool)?;
-            let &[mb, mh, mq, mk] = mask.shape() else {
-                return Err(refuse(
-                    OP,
-                    format!(
-                        "cached attention mask {:?} must be rank 4 [Bm, Hm, Tqm, kv_len]",
-                        mask.shape()
-                    ),
-                ));
-            };
-            let fits = |extent: usize, full: usize| extent == 1 || extent == full;
-            if !(fits(mb, dims.batch) && fits(mh, dims.heads) && fits(mq, dims.new) && mk == kv_len)
-            {
-                return Err(refuse(
-                    OP,
-                    format!(
-                        "cached attention mask {:?} does not broadcast to [{}, {}, {}, {kv_len}]",
-                        mask.shape(),
-                        dims.batch,
-                        dims.heads,
-                        dims.new
-                    ),
-                ));
-            }
-            Some(AttentionMask {
-                batch: mb,
-                heads: mh,
-                queries: mq,
-            })
-        }
-    };
-    Ok((dims, mask_dims))
 }
 
 /// Check the operands of [`crate::BackendModule::kv_cache_write`]: `F32` `cache
@@ -7558,6 +7579,154 @@ mod tests {
     }
 
     #[test]
+    fn attention_mask_4d_bool_validation_and_broadcast_extents() {
+        let b = budget();
+        let q = f(&[2, 4, 3, 8]);
+        let k = f(&[2, 2, 5, 8]);
+        let v = f(&[2, 2, 5, 8]);
+        let o = f(&[2, 4, 3, 8]);
+        let lse = f(&[2, 4, 3]);
+        let bool_t = |shape: &[usize]| Tensor::zeros(shape, DType::Bool, &b).unwrap();
+
+        // Valid broadcast extents: [1,1,1,Tk], [1,1,Tq,Tk], [B,1,1,Tk], [B,H,Tq,Tk].
+        for shape in [
+            [1, 1, 1, 5],
+            [1, 1, 3, 5],
+            [2, 1, 1, 5],
+            [2, 4, 3, 5],
+            [1, 4, 1, 5],
+        ] {
+            let m = bool_t(&shape);
+            let opts = AttentionOpts {
+                mask: Some(&m),
+                ..AttentionOpts::default()
+            };
+            let d = attention_forward_dims(&q, &k, &v, &opts).unwrap();
+            assert_eq!(
+                d.mask,
+                Some(AttentionMask {
+                    batch: shape[0],
+                    heads: shape[1],
+                    queries: shape[2],
+                })
+            );
+            let db = attention_backward_dims(&q, &k, &v, &o, &lse, &o, &opts, false).unwrap();
+            assert_eq!(db.mask, d.mask);
+        }
+
+        // Non-Bool dtype rejected with Dtype.
+        for (bad, got) in [
+            (f(&[1, 1, 3, 5]), DType::F32),
+            (u(&[1, 1, 3, 5]), DType::U32),
+        ] {
+            let opts = AttentionOpts {
+                mask: Some(&bad),
+                ..AttentionOpts::default()
+            };
+            dtype_err(
+                attention_forward_dims(&q, &k, &v, &opts),
+                "attention_forward",
+                DType::Bool,
+                got,
+            );
+            dtype_err(
+                attention_backward_dims(&q, &k, &v, &o, &lse, &o, &opts, false),
+                "attention_backward",
+                DType::Bool,
+                got,
+            );
+        }
+
+        // Wrong rank rejected with Shape.
+        for bad_shape in [&[3, 5][..], &[1, 3, 5][..], &[1, 1, 1, 3, 5][..]] {
+            let bad = bool_t(bad_shape);
+            let opts = AttentionOpts {
+                mask: Some(&bad),
+                ..AttentionOpts::default()
+            };
+            shape_err(
+                attention_forward_dims(&q, &k, &v, &opts),
+                "attention_forward",
+                "rank 4",
+            );
+        }
+
+        // Invalid broadcast extents rejected with Shape.
+        for bad_shape in [
+            [3, 1, 1, 5], // Bm not in {1, B=2}
+            [1, 2, 1, 5], // Hm not in {1, H=4}
+            [1, 1, 2, 5], // Tqm not in {1, Tq=3}
+            [1, 1, 3, 4], // Tk != kv_len=5
+        ] {
+            let bad = bool_t(&bad_shape);
+            let opts = AttentionOpts {
+                mask: Some(&bad),
+                ..AttentionOpts::default()
+            };
+            assert!(
+                matches!(
+                    attention_forward_dims(&q, &k, &v, &opts),
+                    Err(OjasError::Shape {
+                        op: "attention_forward",
+                        ..
+                    })
+                ),
+                "expected Shape error for mask {bad_shape:?}"
+            );
+        }
+
+        // cu_seqlens + mask rejected with Shape.
+        let qp = f(&[1, 4, 5, 8]);
+        let kp = f(&[1, 2, 5, 8]);
+        let mp = bool_t(&[1, 1, 5, 5]);
+        let cu = [0u32, 2, 5];
+        shape_err(
+            attention_forward_dims(
+                &qp,
+                &kp,
+                &kp,
+                &AttentionOpts {
+                    mask: Some(&mp),
+                    cu_seqlens: Some(&cu),
+                    ..AttentionOpts::default()
+                },
+            ),
+            "attention_forward",
+            "cu_seqlens",
+        );
+
+        // cached_attention_masked_dims validation.
+        let qc = f(&[2, 3, 4, 8]);
+        let kc = f(&[2, 6, 2, 8]);
+        let vc = f(&[2, 6, 2, 8]);
+        let (kv_d, m_d) =
+            cached_attention_masked_dims(&qc, &kc, &vc, 5, None, Some(&bool_t(&[2, 1, 3, 5])))
+                .unwrap();
+        assert_eq!(kv_d.batch, 2);
+        assert_eq!(
+            m_d,
+            Some(AttentionMask {
+                batch: 2,
+                heads: 1,
+                queries: 3,
+            })
+        );
+        let (_, m_none) = cached_attention_masked_dims(&qc, &kc, &vc, 5, None, None).unwrap();
+        assert_eq!(m_none, None);
+        dtype_err(
+            cached_attention_masked_dims(&qc, &kc, &vc, 5, None, Some(&f(&[1, 1, 3, 5]))),
+            "cached_attention_masked_forward",
+            DType::Bool,
+            DType::F32,
+        );
+        shape_err(
+            cached_attention_masked_dims(&qc, &kc, &vc, 5, None, Some(&bool_t(&[1, 1, 3, 6]))),
+            "cached_attention_masked_forward",
+            "does not broadcast",
+        );
+    }
+
+    #[test]
     fn gelu_tanh_dims_are_the_erf_contract_under_their_own_names() {
         let x = f(&[3, 4]);
         assert_eq!(gelu_tanh_forward_dims(&x).unwrap(), 12);
@@ -8489,165 +8658,6 @@ mod tests {
                 resolve_paged_kv_slots(OP, &[0], too_many_slots),
                 Err(OjasError::OutOfRange { op: OP, .. })
             ));
-        }
-    }
-
-    #[test]
-    fn attention_bool_mask_validation_and_broadcast() {
-        let op = "attention_forward";
-        let q = f(&[2, 4, 3, 8]);
-        let k = f(&[2, 2, 5, 8]);
-        let v = f(&[2, 2, 5, 8]);
-        let budget = Budget::new(u64::MAX);
-        let mk_bool = |shape: &[usize]| {
-            let n: usize = shape.iter().product();
-            Tensor::from_bool(&vec![true; n], shape, &budget).unwrap()
-        };
-
-        // Valid full and broadcast shapes.
-        for shape in [
-            [2, 4, 3, 5],
-            [1, 4, 3, 5],
-            [2, 1, 3, 5],
-            [2, 4, 1, 5],
-            [1, 1, 1, 5],
-        ] {
-            let m = mk_bool(&shape);
-            let opts = AttentionOpts {
-                mask: Some(&m),
-                ..Default::default()
-            };
-            let d = attention_forward_dims(&q, &k, &v, &opts).unwrap();
-            assert_eq!(
-                d.mask,
-                Some(AttentionMask {
-                    batch: shape[0],
-                    heads: shape[1],
-                    queries: shape[2],
-                })
-            );
-        }
-
-        // Non-Bool dtype is refused with OjasError::Dtype.
-        let bad_f32 = f(&[2, 4, 3, 5]);
-        assert!(matches!(
-            attention_forward_dims(
-                &q,
-                &k,
-                &v,
-                &AttentionOpts {
-                    mask: Some(&bad_f32),
-                    ..Default::default()
-                }
-            ),
-            Err(OjasError::Dtype { op: o, .. }) if o == op
-        ));
-
-        // Non-rank-4 shapes are refused with OjasError::Shape.
-        for bad_rank in [&[3, 5][..], &[2, 3, 5][..], &[1, 2, 4, 3, 5][..]] {
-            let m = mk_bool(bad_rank);
-            shape_err(
-                attention_forward_dims(
-                    &q,
-                    &k,
-                    &v,
-                    &AttentionOpts {
-                        mask: Some(&m),
-                        ..Default::default()
-                    },
-                ),
-                op,
-                "rank 4",
-            );
-        }
-
-        // Invalid broadcast dimensions or mismatched kv_len are refused.
-        for bad_shape in [[3, 4, 3, 5], [2, 3, 3, 5], [2, 4, 2, 5], [2, 4, 3, 4]] {
-            let m = mk_bool(&bad_shape);
-            shape_err(
-                attention_forward_dims(
-                    &q,
-                    &k,
-                    &v,
-                    &AttentionOpts {
-                        mask: Some(&m),
-                        ..Default::default()
-                    },
-                ),
-                op,
-                "mask",
-            );
-        }
-
-        // Combining cu_seqlens with mask is refused.
-        let q1 = f(&[1, 4, 4, 8]);
-        let k1 = f(&[1, 2, 4, 8]);
-        let m1 = mk_bool(&[1, 1, 4, 4]);
-        let cu = [0u32, 2, 4];
-        shape_err(
-            attention_forward_dims(
-                &q1,
-                &k1,
-                &k1,
-                &AttentionOpts {
-                    causal: true,
-                    cu_seqlens: Some(&cu),
-                    mask: Some(&m1),
-                    ..Default::default()
-                },
-            ),
-            op,
-            "cu_seqlens",
-        );
-    }
-
-    #[test]
-    fn cached_attention_masked_dims_rules() {
-        let op = "cached_attention_masked_forward";
-        let q = f(&[2, 3, 4, 8]);
-        let kc = f(&[2, 10, 2, 8]);
-        let vc = f(&[2, 10, 2, 8]);
-        let budget = Budget::new(u64::MAX);
-        let mk_bool = |shape: &[usize]| {
-            let n: usize = shape.iter().product();
-            Tensor::from_bool(&vec![true; n], shape, &budget).unwrap()
-        };
-
-        // None mask matches cached_attention_dims.
-        let (d0, m0) = cached_attention_masked_dims(&q, &kc, &vc, 6, None, None).unwrap();
-        assert_eq!(d0.batch, 2);
-        assert_eq!(d0.new, 3);
-        assert_eq!(m0, None);
-
-        // Valid full and broadcast masks against kv_len = 6.
-        for shape in [[2, 4, 3, 6], [1, 1, 3, 6], [2, 1, 1, 6]] {
-            let m = mk_bool(&shape);
-            let (_, md) = cached_attention_masked_dims(&q, &kc, &vc, 6, None, Some(&m)).unwrap();
-            assert_eq!(
-                md,
-                Some(AttentionMask {
-                    batch: shape[0],
-                    heads: shape[1],
-                    queries: shape[2],
-                })
-            );
-        }
-
-        // Non-Bool mask refused.
-        let bad_f32 = f(&[2, 4, 3, 6]);
-        assert!(matches!(
-            cached_attention_masked_dims(&q, &kc, &vc, 6, None, Some(&bad_f32)),
-            Err(OjasError::Dtype { op: o, .. }) if o == op
-        ));
-
-        // Wrong rank / wrong kv_len / wrong broadcast refused.
-        for bad_shape in [&[3, 6][..], &[2, 4, 3, 5][..], &[3, 4, 3, 6][..]] {
-            let m = mk_bool(bad_shape);
-            shape_err(
-                cached_attention_masked_dims(&q, &kc, &vc, 6, None, Some(&m)),
-                op,
-                "mask",
-            );
         }
     }
 }

@@ -46,13 +46,14 @@ type Out<'a> = [&'a mut [f32]; 2];
 type Grads<'a> = [&'a mut [f32]; 3];
 
 /// The operands of one pass, besides Q, K and V: the bias values, the
-/// key lengths, packed segment boundaries, and optional 4D boolean mask.
+/// explicit 4D boolean mask, the key lengths, and packed segment boundaries,
+/// each when the options carry one.
 #[derive(Clone, Copy)]
 pub(crate) struct Extras<'a> {
     pub(crate) bias: Option<&'a [f32]>,
+    pub(crate) mask: Option<&'a [u8]>,
     pub(crate) key_lens: Option<&'a [u32]>,
     pub(crate) cu_seqlens: Option<&'a [u32]>,
-    pub(crate) mask: Option<&'a [u8]>,
 }
 
 /// Segment `[start, end)` containing token `pos` in a validated `cu_seqlens`.
@@ -75,8 +76,8 @@ pub(crate) struct Geom {
     window: Option<usize>,
     radius: Option<usize>,
     bias: Option<AttentionBias>,
-    allow_neg_inf_bias: bool,
     mask: Option<AttentionMask>,
+    allow_neg_inf_bias: bool,
 }
 
 impl Geom {
@@ -105,8 +106,8 @@ impl Geom {
             window: dims.window,
             radius: dims.radius,
             bias: dims.bias,
-            allow_neg_inf_bias: dims.allow_neg_inf_bias,
             mask: dims.mask,
+            allow_neg_inf_bias: dims.allow_neg_inf_bias,
         })
     }
 
@@ -527,6 +528,63 @@ fn forward_rows(
             // Zeros out, and 0 for a log-sum-exp that is not finite.
             continue;
         }
+        if let Some(mrow) = g.mask_row(extras.mask, b, h, i) {
+            let q_row = row(q, i, dim);
+            let brow = g.bias_row(extras.bias, b, h, i);
+            let mut max_s = f32::NEG_INFINITY;
+            let mut any_visible = false;
+            for j in keys.clone() {
+                if mrow[j] == 0 {
+                    continue;
+                }
+                if let Some(bias) = brow {
+                    if g.allow_neg_inf_bias && bias[j] == f32::NEG_INFINITY {
+                        scores[j] = f32::NEG_INFINITY;
+                        continue;
+                    }
+                }
+                any_visible = true;
+                let mut s = super::scaled_dot(q_row, row(k, j, dim), g.scale);
+                if let Some(bias) = brow {
+                    s += bias[j];
+                }
+                if !s.is_finite() {
+                    return Err(nonfinite(op));
+                }
+                scores[j] = s;
+                max_s = max_s.max(s);
+            }
+            if !any_visible {
+                // Fully masked row: output is 0.0, lse is 0.0.
+                continue;
+            }
+            let mut sum = 0.0f32;
+            for j in keys.clone() {
+                if mrow[j] == 0
+                    || (g.allow_neg_inf_bias && brow.is_some_and(|b| b[j] == f32::NEG_INFINITY))
+                {
+                    continue;
+                }
+                let e = exp_exact(scores[j] - max_s);
+                probs[j] = e;
+                sum += e;
+            }
+            if !(sum.is_finite() && sum > 0.0) {
+                return Err(nonfinite(op));
+            }
+            lse[local] = log_sum_exp_exact(max_s, sum);
+            let out_row = &mut out[local * dim..(local + 1) * dim];
+            for j in keys {
+                if mrow[j] == 0
+                    || (g.allow_neg_inf_bias && brow.is_some_and(|b| b[j] == f32::NEG_INFINITY))
+                {
+                    continue;
+                }
+                let p = probs[j] / sum;
+                saxpy_up(out_row, row(v, j, dim), p);
+            }
+            continue;
+        }
         score_range(
             op,
             &packed,
@@ -543,17 +601,9 @@ fn forward_rows(
             keys.clone(),
             g.allow_neg_inf_bias,
         )?;
-        let mrow = g.mask_row(extras.mask, b, h, i);
-        if let Some(mrow) = mrow {
-            for j in keys.clone() {
-                if mrow[j] == 0 {
-                    scores[j] = f32::NEG_INFINITY;
-                }
-            }
-        }
-        if (g.allow_neg_inf_bias && extras.bias.is_some()) || mrow.is_some() {
+        if g.allow_neg_inf_bias && extras.bias.is_some() {
             let Some(row_lse) = softmax_range_masked(op, &scores, &mut probs, keys.clone())? else {
-                // Every visible key was masked: leave `out` zeroed and `lse = 0.0`.
+                // Every visible key was masked by `-inf`: leave `out` zeroed and `lse = 0.0`.
                 continue;
             };
             lse[local] = row_lse;

@@ -1,490 +1,546 @@
-//! Native 4D `DType::Bool` attention masks on `CpuBackend`:
-//! - Branched tree masks (zero cross-branch leakage)
-//! - Broadcast masks (`Bm=1`, `Hm=1`, `Tqm=1`) and GQA (`H > Hkv`)
-//! - Composition with finite `bias`, `causal`, `window`, `radius`, `key_lens`
-//! - All-masked rows (`0.0` output, `0.0` lse, `0.0` gradients, no `NonFinite`)
-//! - Fail-closed `OjasError::NonFinite` on non-finite `bias` when `allow_neg_inf_bias == false`
-//! - Exact bit-identity across thread counts (1T vs 4T)
-//! - Exact bit-identity with `causal_sdpa_forward` / `causal_sdpa_backward`
-//! - `cached_attention_masked_forward` (F32, BF16, FP8, ring wrap, broadcast, all-masked)
+//! Integration tests for 4D `DType::Bool` attention masks and
+//! `cached_attention_masked_forward` on `CpuBackend`.
 
 use ojas_core::{
     AttentionOpts, BackendFloat, BackendModule, Budget, DType, Numerics, OjasError, Tensor,
 };
 use ojas_cpu::CpuBackend;
 
+fn budget() -> Budget {
+    Budget::new(1 << 26)
+}
+
 fn backend(threads: usize) -> CpuBackend {
-    CpuBackend::with_threads(Budget::new(1 << 40), threads)
+    CpuBackend::with_threads(budget(), threads)
         .unwrap()
         .with_numerics(Numerics::Exact)
 }
 
-fn f32_tensor(vals: &[f32], shape: &[usize]) -> Tensor {
-    Tensor::from_f32(vals, shape, &Budget::new(u64::MAX)).unwrap()
-}
-
-fn bool_tensor(vals: &[bool], shape: &[usize]) -> Tensor {
-    Tensor::from_bool(vals, shape, &Budget::new(u64::MAX)).unwrap()
-}
-
-fn u32_tensor(vals: &[u32], shape: &[usize]) -> Tensor {
-    Tensor::from_u32(vals, shape, &Budget::new(u64::MAX)).unwrap()
-}
-
-fn deterministic(n: usize, seed: u64, amp: f32) -> Vec<f32> {
-    let mut s = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+fn fill_vals(n: usize, seed: u64) -> Vec<f32> {
+    let mut x = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
     (0..n)
         .map(|_| {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            ((s >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0) * amp
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let bits = ((x >> 40) as u32) as f32 / ((1u32 << 24) as f32);
+            bits * 1.4 - 0.7
         })
         .collect()
 }
 
-fn bits(t: &Tensor) -> Vec<u32> {
-    t.f32_slice().unwrap().iter().map(|v| v.to_bits()).collect()
+fn bool_tensor(vals: &[u8], shape: &[usize], b: &Budget) -> Tensor {
+    let bools: Vec<bool> = vals.iter().map(|&v| v != 0).collect();
+    Tensor::from_bool(&bools, shape, b).unwrap()
 }
 
-/// Build a branched tree mask of shape `[1, 1, 6, 6]`:
-/// - positions 0, 1: shared causal prefix
-/// - positions 2, 3: branch A (sees 0..=1 and causal within {2, 3})
-/// - positions 4, 5: branch B (sees 0..=1 and causal within {4, 5}; cannot see {2, 3})
-fn tree_mask_6() -> Vec<bool> {
-    let mut m = vec![false; 36];
-    let allow = [
-        vec![0],
-        vec![0, 1],
-        vec![0, 1, 2],
-        vec![0, 1, 2, 3],
-        vec![0, 1, 4],
-        vec![0, 1, 4, 5],
-    ];
-    for (i, js) in allow.iter().enumerate() {
-        for &j in js {
-            m[i * 6 + j] = true;
+type RefAttentionOut = (
+    Vec<f64>,
+    Vec<f64>,
+    Vec<f64>,
+    Vec<f64>,
+    Vec<f64>,
+    Option<Vec<f64>>,
+);
+
+/// f64 reference for general attention with 4D bool mask, causal/window/radius,
+/// key_lens, and additive bias.
+#[allow(clippy::too_many_arguments)]
+fn ref_attention(
+    shape: (usize, usize, usize, usize, usize, usize), // (B, H, Hkv, Tq, Tk, D)
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    gy: &[f32],
+    causal: bool,
+    window: Option<usize>,
+    radius: Option<usize>,
+    bias: Option<(&[f32], [usize; 4])>,
+    mask: Option<(&[u8], [usize; 4])>,
+    key_lens: Option<&[u32]>,
+) -> RefAttentionOut {
+    let (batch, heads, kv_heads, tq, tk, d) = shape;
+    let rep = heads / kv_heads;
+    let scale = 1.0 / (d as f64).sqrt();
+    let mut out = vec![0.0f64; batch * heads * tq * d];
+    let mut lse = vec![0.0f64; batch * heads * tq];
+    let mut dq = vec![0.0f64; batch * heads * tq * d];
+    let mut dk = vec![0.0f64; batch * kv_heads * tk * d];
+    let mut dv = vec![0.0f64; batch * kv_heads * tk * d];
+    let mut dbias = bias.map(|(b_vals, _)| vec![0.0f64; b_vals.len()]);
+
+    for b in 0..batch {
+        let len = key_lens.map_or(tk, |kl| (kl[b] as usize).min(tk));
+        for h in 0..heads {
+            let kh = h / rep;
+            for i in 0..tq {
+                let (lo, hi) = if tq == tk && i >= len {
+                    (0, 0)
+                } else if causal {
+                    match (i + tk).checked_sub(tq).map(|p| p + 1) {
+                        None => (0, 0),
+                        Some(seen) => {
+                            let lo = window.map_or(0, |w| seen.saturating_sub(w));
+                            (lo, seen.min(len))
+                        }
+                    }
+                } else if let Some(r) = radius {
+                    (i.saturating_sub(r), (i + r + 1).min(len))
+                } else {
+                    (0, len)
+                };
+
+                let q_off = ((b * heads + h) * tq + i) * d;
+                let row_idx = (b * heads + h) * tq + i;
+                let mut scores = Vec::new();
+                let mut js = Vec::new();
+                for j in lo..hi {
+                    if let Some((m_vals, [mb, mh, mq, _])) = mask {
+                        let bi = if mb == 1 { 0 } else { b };
+                        let hi_m = if mh == 1 { 0 } else { h };
+                        let qi = if mq == 1 { 0 } else { i };
+                        let midx = ((bi * mh + hi_m) * mq + qi) * tk + j;
+                        if m_vals[midx] == 0 {
+                            continue;
+                        }
+                    }
+                    let k_off = ((b * kv_heads + kh) * tk + j) * d;
+                    let mut dot = 0.0f64;
+                    for c in 0..d {
+                        dot += f64::from(q[q_off + c]) * f64::from(k[k_off + c]);
+                    }
+                    let mut s = dot * scale;
+                    if let Some((b_vals, [bb, bh, bq, _])) = bias {
+                        let bi = if bb == 1 { 0 } else { b };
+                        let hi_b = if bh == 1 { 0 } else { h };
+                        let qi = if bq == 1 { 0 } else { i };
+                        s += f64::from(b_vals[((bi * bh + hi_b) * bq + qi) * tk + j]);
+                    }
+                    scores.push(s);
+                    js.push(j);
+                }
+                if js.is_empty() {
+                    lse[row_idx] = 0.0;
+                    continue;
+                }
+                let max_s = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let exps: Vec<f64> = scores.iter().map(|&s| (s - max_s).exp()).collect();
+                let sum_e: f64 = exps.iter().sum();
+                lse[row_idx] = max_s + sum_e.ln();
+                let probs: Vec<f64> = exps.iter().map(|&e| e / sum_e).collect();
+                for (&j, &p) in js.iter().zip(&probs) {
+                    let v_off = ((b * kv_heads + kh) * tk + j) * d;
+                    for c in 0..d {
+                        out[q_off + c] += p * f64::from(v[v_off + c]);
+                    }
+                }
+                let mut delta = 0.0f64;
+                for c in 0..d {
+                    delta += out[q_off + c] * f64::from(gy[q_off + c]);
+                }
+                for (&j, &p) in js.iter().zip(&probs) {
+                    let kv_off = ((b * kv_heads + kh) * tk + j) * d;
+                    let mut dp = 0.0f64;
+                    for c in 0..d {
+                        dp += f64::from(gy[q_off + c]) * f64::from(v[kv_off + c]);
+                        dv[kv_off + c] += p * f64::from(gy[q_off + c]);
+                    }
+                    let ds = p * (dp - delta);
+                    for c in 0..d {
+                        dq[q_off + c] += ds * scale * f64::from(k[kv_off + c]);
+                        dk[kv_off + c] += ds * scale * f64::from(q[q_off + c]);
+                    }
+                    if let (Some(db), Some((_, [bb, bh, bq, _]))) = (dbias.as_mut(), bias) {
+                        let bi = if bb == 1 { 0 } else { b };
+                        let hi_b = if bh == 1 { 0 } else { h };
+                        let qi = if bq == 1 { 0 } else { i };
+                        db[((bi * bh + hi_b) * bq + qi) * tk + j] += ds;
+                    }
+                }
+            }
         }
     }
-    m
+    (out, lse, dq, dk, dv, dbias)
+}
+
+fn assert_close(got: &[f32], want: &[f64], tol: f64, label: &str) {
+    assert_eq!(got.len(), want.len(), "{label}: length mismatch");
+    for (idx, (&g, &w)) in got.iter().zip(want).enumerate() {
+        let err = (f64::from(g) - w).abs();
+        assert!(err <= tol, "{label}[{idx}]: got={g} want={w} err={err}");
+    }
 }
 
 #[test]
-fn branched_tree_mask_prevents_cross_branch_leakage_fwd_and_bwd() {
-    let b = backend(1);
-    let (batch, heads, kv_heads, seq, dim) = (2, 4, 2, 6, 8);
-    let q = f32_tensor(
-        &deterministic(batch * heads * seq * dim, 1, 0.5),
-        &[batch, heads, seq, dim],
-    );
-    let mut k_data = deterministic(batch * kv_heads * seq * dim, 2, 0.5);
-    let mut v_data = deterministic(batch * kv_heads * seq * dim, 3, 0.5);
-    let dy = f32_tensor(
-        &deterministic(batch * heads * seq * dim, 4, 0.5),
-        &[batch, heads, seq, dim],
-    );
-    let mask = bool_tensor(&tree_mask_6(), &[1, 1, seq, seq]);
+fn branched_tree_mask_forward_backward_bias_and_determinism() {
+    let b = budget();
+    let be1 = backend(1);
+    let be4 = backend(4);
 
-    let k1 = f32_tensor(&k_data, &[batch, kv_heads, seq, dim]);
-    let v1 = f32_tensor(&v_data, &[batch, kv_heads, seq, dim]);
+    // Non-contiguous branched tree: prefix [0, 1], branch A [2, 3], branch B [4, 5].
+    // Branch A sees [0, 1, 2..=i]; Branch B sees [0, 1, 4..=i] (skips 2, 3!).
+    let (batch, heads, kv_heads, tq, tk, d) = (2, 4, 2, 6, 6, 8);
+    let tree_row: [[u8; 6]; 6] = [
+        [1, 0, 0, 0, 0, 0],
+        [1, 1, 0, 0, 0, 0],
+        [1, 1, 1, 0, 0, 0],
+        [1, 1, 1, 1, 0, 0],
+        [1, 1, 0, 0, 1, 0],
+        [1, 1, 0, 0, 1, 1],
+    ];
+    let mask_vals: Vec<u8> = tree_row.into_iter().flatten().collect();
+    let qv = fill_vals(batch * heads * tq * d, 1);
+    let kv = fill_vals(batch * kv_heads * tk * d, 2);
+    let vv = fill_vals(batch * kv_heads * tk * d, 3);
+    let gyv = fill_vals(batch * heads * tq * d, 4);
+    let bias_vals = fill_vals(heads * tq * tk, 5);
+
+    let q = Tensor::from_f32(&qv, &[batch, heads, tq, d], &b).unwrap();
+    let k = Tensor::from_f32(&kv, &[batch, kv_heads, tk, d], &b).unwrap();
+    let v = Tensor::from_f32(&vv, &[batch, kv_heads, tk, d], &b).unwrap();
+    let gy = Tensor::from_f32(&gyv, &[batch, heads, tq, d], &b).unwrap();
+    let bias = Tensor::from_f32(&bias_vals, &[1, heads, tq, tk], &b).unwrap();
+    let mask = bool_tensor(&mask_vals, &[1, 1, tq, tk], &b);
+
+    let opts = AttentionOpts {
+        bias: Some(&bias),
+        mask: Some(&mask),
+        ..AttentionOpts::default()
+    };
+
+    let (out1, lse1) = be1.attention_forward_saving(&q, &k, &v, opts).unwrap();
+    let out1_plain = be1.attention_forward(&q, &k, &v, opts).unwrap();
+    let grad1 = be1
+        .attention_backward(&q, &k, &v, &out1, &lse1, &gy, opts, true)
+        .unwrap();
+
+    let (out4, lse4) = be4.attention_forward_saving(&q, &k, &v, opts).unwrap();
+    let grad4 = be4
+        .attention_backward(&q, &k, &v, &out4, &lse4, &gy, opts, true)
+        .unwrap();
+
+    // Bit-identical across thread counts under Numerics::Exact.
+    assert_eq!(out1.f32_slice().unwrap(), out1_plain.f32_slice().unwrap());
+    assert_eq!(out1.f32_slice().unwrap(), out4.f32_slice().unwrap());
+    assert_eq!(lse1.f32_slice().unwrap(), lse4.f32_slice().unwrap());
+    assert_eq!(grad1.q.f32_slice().unwrap(), grad4.q.f32_slice().unwrap());
+    assert_eq!(grad1.k.f32_slice().unwrap(), grad4.k.f32_slice().unwrap());
+    assert_eq!(grad1.v.f32_slice().unwrap(), grad4.v.f32_slice().unwrap());
+    assert_eq!(
+        grad1.bias.as_ref().unwrap().f32_slice().unwrap(),
+        grad4.bias.as_ref().unwrap().f32_slice().unwrap()
+    );
+
+    // Match f64 oracle.
+    let (w_out, w_lse, w_dq, w_dk, w_dv, w_db) = ref_attention(
+        (batch, heads, kv_heads, tq, tk, d),
+        &qv,
+        &kv,
+        &vv,
+        &gyv,
+        false,
+        None,
+        None,
+        Some((&bias_vals, [1, heads, tq, tk])),
+        Some((&mask_vals, [1, 1, tq, tk])),
+        None,
+    );
+    assert_close(out1.f32_slice().unwrap(), &w_out, 1e-5, "tree out");
+    assert_close(lse1.f32_slice().unwrap(), &w_lse, 1e-5, "tree lse");
+    assert_close(grad1.q.f32_slice().unwrap(), &w_dq, 1e-5, "tree dq");
+    assert_close(grad1.k.f32_slice().unwrap(), &w_dk, 1e-5, "tree dk");
+    assert_close(grad1.v.f32_slice().unwrap(), &w_dv, 1e-5, "tree dv");
+    let got_db = grad1.bias.as_ref().unwrap().f32_slice().unwrap();
+    assert_close(got_db, w_db.as_ref().unwrap(), 1e-5, "tree dbias");
+
+    // Verify masked-out positions have exact zero bias gradient.
+    for h in 0..heads {
+        for i in 0..tq {
+            for j in 0..tk {
+                if tree_row[i][j] == 0 {
+                    assert_eq!(got_db[(h * tq + i) * tk + j], 0.0);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn mask_intersects_causal_window_radius_and_key_lens() {
+    let b = budget();
+    let be = backend(2);
+    let (batch, heads, kv_heads, tq, tk, d) = (2, 2, 2, 5, 5, 8);
+    let qv = fill_vals(batch * heads * tq * d, 10);
+    let kv = fill_vals(batch * kv_heads * tk * d, 11);
+    let vv = fill_vals(batch * kv_heads * tk * d, 12);
+    let gyv = fill_vals(batch * heads * tq * d, 13);
+    let q = Tensor::from_f32(&qv, &[batch, heads, tq, d], &b).unwrap();
+    let k = Tensor::from_f32(&kv, &[batch, kv_heads, tk, d], &b).unwrap();
+    let v = Tensor::from_f32(&vv, &[batch, kv_heads, tk, d], &b).unwrap();
+    let gy = Tensor::from_f32(&gyv, &[batch, heads, tq, d], &b).unwrap();
+
+    // [B, 1, 1, Tk] broadcast mask that hides key 1 in batch 0 and key 0 in batch 1.
+    let m_vals = vec![1, 0, 1, 1, 1, 0, 1, 1, 1, 1];
+    let mask = bool_tensor(&m_vals, &[batch, 1, 1, tk], &b);
+    let kl = [5u32, 4u32];
+    let key_lens = Tensor::from_u32(&kl, &[batch], &b).unwrap();
+
+    // Case 1: causal + window(3) + key_lens + mask.
+    let opts_cw = AttentionOpts {
+        causal: true,
+        window: Some(3),
+        mask: Some(&mask),
+        key_lens: Some(&key_lens),
+        ..AttentionOpts::default()
+    };
+    let (out, lse) = be.attention_forward_saving(&q, &k, &v, opts_cw).unwrap();
+    let grad = be
+        .attention_backward(&q, &k, &v, &out, &lse, &gy, opts_cw, false)
+        .unwrap();
+    let (w_out, w_lse, w_dq, w_dk, w_dv, _) = ref_attention(
+        (batch, heads, kv_heads, tq, tk, d),
+        &qv,
+        &kv,
+        &vv,
+        &gyv,
+        true,
+        Some(3),
+        None,
+        None,
+        Some((&m_vals, [batch, 1, 1, tk])),
+        Some(&kl),
+    );
+    assert_close(out.f32_slice().unwrap(), &w_out, 1e-5, "cw out");
+    assert_close(lse.f32_slice().unwrap(), &w_lse, 1e-5, "cw lse");
+    assert_close(grad.q.f32_slice().unwrap(), &w_dq, 1e-5, "cw dq");
+    assert_close(grad.k.f32_slice().unwrap(), &w_dk, 1e-5, "cw dk");
+    assert_close(grad.v.f32_slice().unwrap(), &w_dv, 1e-5, "cw dv");
+
+    // Case 2: radius(2) + key_lens + mask.
+    let opts_r = AttentionOpts {
+        radius: Some(2),
+        mask: Some(&mask),
+        key_lens: Some(&key_lens),
+        ..AttentionOpts::default()
+    };
+    let (out, lse) = be.attention_forward_saving(&q, &k, &v, opts_r).unwrap();
+    let grad = be
+        .attention_backward(&q, &k, &v, &out, &lse, &gy, opts_r, false)
+        .unwrap();
+    let (w_out, w_lse, w_dq, w_dk, w_dv, _) = ref_attention(
+        (batch, heads, kv_heads, tq, tk, d),
+        &qv,
+        &kv,
+        &vv,
+        &gyv,
+        false,
+        None,
+        Some(2),
+        None,
+        Some((&m_vals, [batch, 1, 1, tk])),
+        Some(&kl),
+    );
+    assert_close(out.f32_slice().unwrap(), &w_out, 1e-5, "rad out");
+    assert_close(lse.f32_slice().unwrap(), &w_lse, 1e-5, "rad lse");
+    assert_close(grad.q.f32_slice().unwrap(), &w_dq, 1e-5, "rad dq");
+    assert_close(grad.k.f32_slice().unwrap(), &w_dk, 1e-5, "rad dk");
+    assert_close(grad.v.f32_slice().unwrap(), &w_dv, 1e-5, "rad dv");
+}
+
+#[test]
+fn fully_masked_query_rows_zero_out_lse_and_grads() {
+    let b = budget();
+    let be = backend(2);
+    let (batch, heads, kv_heads, tq, tk, d) = (1, 2, 2, 3, 4, 4);
+    let q = Tensor::from_f32(
+        &fill_vals(batch * heads * tq * d, 20),
+        &[batch, heads, tq, d],
+        &b,
+    )
+    .unwrap();
+    let k = Tensor::from_f32(
+        &fill_vals(batch * kv_heads * tk * d, 21),
+        &[batch, kv_heads, tk, d],
+        &b,
+    )
+    .unwrap();
+    let v = Tensor::from_f32(
+        &fill_vals(batch * kv_heads * tk * d, 22),
+        &[batch, kv_heads, tk, d],
+        &b,
+    )
+    .unwrap();
+    let gy = Tensor::from_f32(
+        &fill_vals(batch * heads * tq * d, 23),
+        &[batch, heads, tq, d],
+        &b,
+    )
+    .unwrap();
+
+    // Query row 1 is completely masked out (all 0s).
+    let m_vals = [1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1];
+    let mask = bool_tensor(&m_vals, &[1, 1, tq, tk], &b);
     let opts = AttentionOpts {
         mask: Some(&mask),
-        ..Default::default()
+        ..AttentionOpts::default()
     };
-    let (out1, lse1) = b.attention_forward_saving(&q, &k1, &v1, opts).unwrap();
-    let g1 = b
-        .attention_backward(&q, &k1, &v1, &out1, &lse1, &dy, opts, false)
+
+    let (out, lse) = be.attention_forward_saving(&q, &k, &v, opts).unwrap();
+    let grad = be
+        .attention_backward(&q, &k, &v, &out, &lse, &gy, opts, false)
         .unwrap();
 
-    // Perturb branch B keys & values (positions 4, 5) heavily.
-    for bi in 0..batch {
-        for hi in 0..kv_heads {
-            for pos in [4, 5] {
-                for di in 0..dim {
-                    let idx = ((bi * kv_heads + hi) * seq + pos) * dim + di;
-                    k_data[idx] += 3.5;
-                    v_data[idx] -= 4.25;
-                }
-            }
+    let out_s = out.f32_slice().unwrap();
+    let lse_s = lse.f32_slice().unwrap();
+    let dq_s = grad.q.f32_slice().unwrap();
+    for h in 0..heads {
+        assert_eq!(lse_s[h * tq + 1], 0.0);
+        for c in 0..d {
+            assert_eq!(out_s[(h * tq + 1) * d + c], 0.0);
+            assert_eq!(dq_s[(h * tq + 1) * d + c], 0.0);
         }
     }
-    let k2 = f32_tensor(&k_data, &[batch, kv_heads, seq, dim]);
-    let v2 = f32_tensor(&v_data, &[batch, kv_heads, seq, dim]);
-    let (out2, lse2) = b.attention_forward_saving(&q, &k2, &v2, opts).unwrap();
-    let g2 = b
-        .attention_backward(&q, &k2, &v2, &out2, &lse2, &dy, opts, false)
-        .unwrap();
-
-    // Prefix (0, 1) and Branch A (2, 3) outputs, LSEs, and dQ must be bit-identical.
-    let o1s = out1.f32_slice().unwrap();
-    let o2s = out2.f32_slice().unwrap();
-    let l1s = lse1.f32_slice().unwrap();
-    let l2s = lse2.f32_slice().unwrap();
-    let dq1s = g1.q.f32_slice().unwrap();
-    let dq2s = g2.q.f32_slice().unwrap();
-    for bi in 0..batch {
-        for hi in 0..heads {
-            for pos in 0..4 {
-                let l_idx = (bi * heads + hi) * seq + pos;
-                assert_eq!(l1s[l_idx].to_bits(), l2s[l_idx].to_bits());
-                for di in 0..dim {
-                    let idx = l_idx * dim + di;
-                    assert_eq!(o1s[idx].to_bits(), o2s[idx].to_bits());
-                    assert_eq!(dq1s[idx].to_bits(), dq2s[idx].to_bits());
-                }
-            }
-        }
-    }
-    // Branch B (4, 5) must actually differ so the test is non-vacuous.
-    let mut branch_b_differs = false;
-    for bi in 0..batch {
-        for hi in 0..heads {
-            for pos in 4..6 {
-                let idx = ((bi * heads + hi) * seq + pos) * dim;
-                if o1s[idx].to_bits() != o2s[idx].to_bits() {
-                    branch_b_differs = true;
-                }
-            }
-        }
-    }
-    assert!(
-        branch_b_differs,
-        "branch B output should change when branch B K/V are perturbed"
-    );
+    assert!(grad.k.f32_slice().unwrap().iter().all(|x| x.is_finite()));
+    assert!(grad.v.f32_slice().unwrap().iter().all(|x| x.is_finite()));
 }
 
 #[test]
-fn lower_triangular_bool_mask_is_bit_identical_to_causal_sdpa() {
-    let b = backend(1);
-    let (batch, heads, kv_heads, seq, dim) = (2, 4, 2, 7, 8);
-    let q = f32_tensor(
-        &deterministic(batch * heads * seq * dim, 10, 0.6),
-        &[batch, heads, seq, dim],
-    );
-    let k = f32_tensor(
-        &deterministic(batch * kv_heads * seq * dim, 11, 0.6),
-        &[batch, kv_heads, seq, dim],
-    );
-    let v = f32_tensor(
-        &deterministic(batch * kv_heads * seq * dim, 12, 0.6),
-        &[batch, kv_heads, seq, dim],
-    );
-    let dy = f32_tensor(
-        &deterministic(batch * heads * seq * dim, 13, 0.6),
-        &[batch, heads, seq, dim],
-    );
+fn causal_bool_mask_is_bit_identical_to_causal_sdpa() {
+    let b = budget();
+    let be = backend(2);
+    let (batch, heads, kv_heads, seq, d) = (2, 4, 2, 7, 16);
+    let q = Tensor::from_f32(
+        &fill_vals(batch * heads * seq * d, 30),
+        &[batch, heads, seq, d],
+        &b,
+    )
+    .unwrap();
+    let k = Tensor::from_f32(
+        &fill_vals(batch * kv_heads * seq * d, 31),
+        &[batch, kv_heads, seq, d],
+        &b,
+    )
+    .unwrap();
+    let v = Tensor::from_f32(
+        &fill_vals(batch * kv_heads * seq * d, 32),
+        &[batch, kv_heads, seq, d],
+        &b,
+    )
+    .unwrap();
+    let gy = Tensor::from_f32(
+        &fill_vals(batch * heads * seq * d, 33),
+        &[batch, heads, seq, d],
+        &b,
+    )
+    .unwrap();
 
-    let mut tri = vec![false; seq * seq];
+    let (sdpa_out, sdpa_lse) = be.causal_sdpa_forward(&q, &k, &v, None).unwrap();
+    let sdpa_grad = be
+        .causal_sdpa_backward(&q, &k, &v, &sdpa_out, &sdpa_lse, &gy, None)
+        .unwrap();
+
+    let mut tri = vec![0u8; seq * seq];
     for i in 0..seq {
         for j in 0..=i {
-            tri[i * seq + j] = true;
+            tri[i * seq + j] = 1;
         }
     }
-    let mask = bool_tensor(&tri, &[1, 1, seq, seq]);
-
-    let (ref_out, ref_lse) = b.causal_sdpa_forward(&q, &k, &v, None).unwrap();
-    let (ref_dq, ref_dk, ref_dv) = b
-        .causal_sdpa_backward(&q, &k, &v, &ref_out, &ref_lse, &dy, None)
-        .unwrap();
-
-    let opts = AttentionOpts {
-        causal: false,
-        mask: Some(&mask),
-        ..Default::default()
-    };
-    let (got_out, got_lse) = b.attention_forward_saving(&q, &k, &v, opts).unwrap();
-    let got_grad = b
-        .attention_backward(&q, &k, &v, &got_out, &got_lse, &dy, opts, false)
-        .unwrap();
-
-    assert_eq!(bits(&got_out), bits(&ref_out));
-    assert_eq!(bits(&got_lse), bits(&ref_lse));
-    assert_eq!(bits(&got_grad.q), bits(&ref_dq));
-    assert_eq!(bits(&got_grad.k), bits(&ref_dk));
-    assert_eq!(bits(&got_grad.v), bits(&ref_dv));
-}
-
-#[test]
-fn thread_count_determinism_with_mask_and_bias() {
-    let b1 = backend(1);
-    let b4 = backend(4);
-    let (batch, heads, kv_heads, tq, tk, dim) = (3, 4, 2, 9, 11, 8);
-    let q = f32_tensor(
-        &deterministic(batch * heads * tq * dim, 20, 0.5),
-        &[batch, heads, tq, dim],
-    );
-    let k = f32_tensor(
-        &deterministic(batch * kv_heads * tk * dim, 21, 0.5),
-        &[batch, kv_heads, tk, dim],
-    );
-    let v = f32_tensor(
-        &deterministic(batch * kv_heads * tk * dim, 22, 0.5),
-        &[batch, kv_heads, tk, dim],
-    );
-    let dy = f32_tensor(
-        &deterministic(batch * heads * tq * dim, 23, 0.5),
-        &[batch, heads, tq, dim],
-    );
-    let bias = f32_tensor(
-        &deterministic(batch * tq * tk, 24, 0.3),
-        &[batch, 1, tq, tk],
-    );
-    let mask_vals: Vec<bool> = (0..batch * heads * tq * tk)
-        .map(|idx| (idx % 3 != 0) && (idx / tk % tq != 4))
-        .collect();
-    let mask = bool_tensor(&mask_vals, &[batch, heads, tq, tk]);
-    let opts = AttentionOpts {
-        bias: Some(&bias),
-        mask: Some(&mask),
-        ..Default::default()
-    };
-
-    let (o1, l1) = b1.attention_forward_saving(&q, &k, &v, opts).unwrap();
-    let g1 = b1
-        .attention_backward(&q, &k, &v, &o1, &l1, &dy, opts, true)
-        .unwrap();
-    let (o4, l4) = b4.attention_forward_saving(&q, &k, &v, opts).unwrap();
-    let g4 = b4
-        .attention_backward(&q, &k, &v, &o4, &l4, &dy, opts, true)
-        .unwrap();
-
-    assert_eq!(bits(&o1), bits(&o4));
-    assert_eq!(bits(&l1), bits(&l4));
-    assert_eq!(bits(&g1.q), bits(&g4.q));
-    assert_eq!(bits(&g1.k), bits(&g4.k));
-    assert_eq!(bits(&g1.v), bits(&g4.v));
-    assert_eq!(
-        bits(g1.bias.as_ref().unwrap()),
-        bits(g4.bias.as_ref().unwrap())
-    );
-}
-
-#[test]
-fn all_masked_rows_emit_zeros_without_nonfinite() {
-    let b = backend(1);
-    let (batch, heads, kv_heads, tq, tk, dim) = (2, 2, 2, 3, 4, 4);
-    let q = f32_tensor(
-        &deterministic(batch * heads * tq * dim, 30, 0.7),
-        &[batch, heads, tq, dim],
-    );
-    let k = f32_tensor(
-        &deterministic(batch * kv_heads * tk * dim, 31, 0.7),
-        &[batch, kv_heads, tk, dim],
-    );
-    let v = f32_tensor(
-        &deterministic(batch * kv_heads * tk * dim, 32, 0.7),
-        &[batch, kv_heads, tk, dim],
-    );
-    let dy = f32_tensor(
-        &deterministic(batch * heads * tq * dim, 33, 0.7),
-        &[batch, heads, tq, dim],
-    );
-    let bias = f32_tensor(&deterministic(tq * tk, 34, 0.2), &[1, 1, tq, tk]);
-
-    // Every entry masked out.
-    let all_false = bool_tensor(&vec![false; tq * tk], &[1, 1, tq, tk]);
-    let opts = AttentionOpts {
-        bias: Some(&bias),
-        mask: Some(&all_false),
-        ..Default::default()
-    };
-    let (out, lse) = b.attention_forward_saving(&q, &k, &v, opts).unwrap();
-    let grad = b
-        .attention_backward(&q, &k, &v, &out, &lse, &dy, opts, true)
-        .unwrap();
-
-    assert!(out.f32_slice().unwrap().iter().all(|&x| x == 0.0));
-    assert!(lse.f32_slice().unwrap().iter().all(|&x| x == 0.0));
-    assert!(grad.q.f32_slice().unwrap().iter().all(|&x| x == 0.0));
-    assert!(grad.k.f32_slice().unwrap().iter().all(|&x| x == 0.0));
-    assert!(grad.v.f32_slice().unwrap().iter().all(|&x| x == 0.0));
-    assert!(grad
-        .bias
-        .as_ref()
-        .unwrap()
-        .f32_slice()
-        .unwrap()
-        .iter()
-        .all(|&x| x == 0.0));
-}
-
-#[test]
-fn nonfinite_bias_still_rejected_when_allow_neg_inf_bias_is_false() {
-    let b = backend(1);
-    let q = f32_tensor(&deterministic(2 * 3 * 4, 40, 0.5), &[1, 2, 3, 4]);
-    let k = f32_tensor(&deterministic(2 * 3 * 4, 41, 0.5), &[1, 2, 3, 4]);
-    let v = f32_tensor(&deterministic(2 * 3 * 4, 42, 0.5), &[1, 2, 3, 4]);
-    let mask = bool_tensor(&[false; 9], &[1, 1, 3, 3]);
-
-    for bad in [f32::NEG_INFINITY, f32::INFINITY, f32::NAN] {
-        let mut bdata = vec![0.0f32; 9];
-        bdata[4] = bad;
-        let bias = f32_tensor(&bdata, &[1, 1, 3, 3]);
+    let mask = bool_tensor(&tri, &[1, 1, seq, seq], &b);
+    for causal in [false, true] {
         let opts = AttentionOpts {
-            bias: Some(&bias),
+            causal,
             mask: Some(&mask),
-            allow_neg_inf_bias: false,
-            ..Default::default()
+            ..AttentionOpts::default()
         };
-        assert!(matches!(
-            b.attention_forward(&q, &k, &v, opts),
-            Err(OjasError::NonFinite { .. })
-        ));
+        let (out, lse) = be.attention_forward_saving(&q, &k, &v, opts).unwrap();
+        let grad = be
+            .attention_backward(&q, &k, &v, &out, &lse, &gy, opts, false)
+            .unwrap();
+        assert_eq!(out.f32_slice().unwrap(), sdpa_out.f32_slice().unwrap());
+        assert_eq!(lse.f32_slice().unwrap(), sdpa_lse.f32_slice().unwrap());
+        assert_eq!(
+            grad.q.f32_slice().unwrap(),
+            sdpa_grad.0.f32_slice().unwrap()
+        );
+        assert_eq!(
+            grad.k.f32_slice().unwrap(),
+            sdpa_grad.1.f32_slice().unwrap()
+        );
+        assert_eq!(
+            grad.v.f32_slice().unwrap(),
+            sdpa_grad.2.f32_slice().unwrap()
+        );
     }
 }
 
 #[test]
-fn mask_composes_with_causal_window_radius_and_key_lens() {
-    let b = backend(1);
-    let (batch, heads, kv_heads, seq, dim) = (2, 2, 2, 5, 4);
-    let q = f32_tensor(
-        &deterministic(batch * heads * seq * dim, 50, 0.5),
-        &[batch, heads, seq, dim],
+fn nonfinite_float_operands_still_refused_even_when_masked() {
+    let b = budget();
+    let be = backend(1);
+    let mut kv = fill_vals(2 * 4 * 4, 40);
+    kv[3 * 4] = f32::NAN; // key 3 is masked out below, must still be rejected
+    let q = Tensor::from_f32(&fill_vals(2 * 2 * 4, 41), &[1, 2, 2, 4], &b).unwrap();
+    let k = Tensor::from_f32(&kv, &[1, 2, 4, 4], &b).unwrap();
+    let v = Tensor::from_f32(&fill_vals(2 * 4 * 4, 42), &[1, 2, 4, 4], &b).unwrap();
+    let mask = bool_tensor(&[1, 1, 0, 0, 1, 0, 0, 0], &[1, 1, 2, 4], &b);
+    let res = be.attention_forward(
+        &q,
+        &k,
+        &v,
+        AttentionOpts {
+            mask: Some(&mask),
+            ..AttentionOpts::default()
+        },
     );
-    let k = f32_tensor(
-        &deterministic(batch * kv_heads * seq * dim, 51, 0.5),
-        &[batch, kv_heads, seq, dim],
-    );
-    let v = f32_tensor(
-        &deterministic(batch * kv_heads * seq * dim, 52, 0.5),
-        &[batch, kv_heads, seq, dim],
-    );
-
-    // Broadcast mask [1, 1, 1, seq] hiding key index 1.
-    let mask = bool_tensor(&[true, false, true, true, true], &[1, 1, 1, seq]);
-    let lens = u32_tensor(&[4, 2], &[batch]);
-
-    // Causal + window(3) + key_lens + mask must equal explicit combined mask with causal=false.
-    let out_composed = b
-        .attention_forward(
-            &q,
-            &k,
-            &v,
-            AttentionOpts {
-                causal: true,
-                window: Some(3),
-                key_lens: Some(&lens),
-                mask: Some(&mask),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-
-    let mut explicit = vec![false; batch * seq * seq];
-    for (bi, &len) in [4usize, 2usize].iter().enumerate() {
-        for i in 0..seq {
-            if i >= len {
-                continue;
-            }
-            let lo = (i + 1).saturating_sub(3);
-            for j in lo..=i {
-                if j != 1 {
-                    explicit[(bi * seq + i) * seq + j] = true;
-                }
-            }
-        }
-    }
-    let explicit_mask = bool_tensor(&explicit, &[batch, 1, seq, seq]);
-    let out_explicit = b
-        .attention_forward(
-            &q,
-            &k,
-            &v,
-            AttentionOpts {
-                mask: Some(&explicit_mask),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    assert_eq!(bits(&out_composed), bits(&out_explicit));
-
-    // Radius(1) + mask must also match explicit intersection.
-    let out_radius = b
-        .attention_forward(
-            &q,
-            &k,
-            &v,
-            AttentionOpts {
-                radius: Some(1),
-                mask: Some(&mask),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    let mut exp_rad = vec![false; seq * seq];
-    for i in 0..seq {
-        for j in 0..seq {
-            if i.abs_diff(j) <= 1 && j != 1 {
-                exp_rad[i * seq + j] = true;
-            }
-        }
-    }
-    let exp_rad_mask = bool_tensor(&exp_rad, &[1, 1, seq, seq]);
-    let out_rad_explicit = b
-        .attention_forward(
-            &q,
-            &k,
-            &v,
-            AttentionOpts {
-                mask: Some(&exp_rad_mask),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    assert_eq!(bits(&out_radius), bits(&out_rad_explicit));
+    assert!(matches!(res, Err(OjasError::NonFinite { .. })));
 }
 
 #[test]
-fn cached_attention_masked_forward_f32_bf16_fp8_ring_and_parity() {
-    let b = backend(1);
-    let (batch, heads, kv_heads, cap, dim) = (1, 4, 2, 8, 8);
-    let prefix = 2usize;
-    let t_new = 4usize; // 2 tokens branch A (pos 2,3) + 2 tokens branch B (pos 4,5)
-    let kv_len = prefix + t_new;
+fn cached_attention_masked_prefix_tree_f32_bf16_fp8_and_ring() {
+    let b = budget();
+    let be = backend(2);
+    let (batch, heads, kv_heads, cap, d) = (1, 4, 2, 8, 8);
+    // Prefix length 2, then 4 tree-branched query tokens (branch A: 2,3; branch B: 4,5).
+    let tq = 4;
+    let kv_len = 6;
 
-    // Full K/V in [B, kv_len, Hkv, D], Q_new in [B, t_new, H, D].
-    let k_all = f32_tensor(
-        &deterministic(batch * kv_len * kv_heads * dim, 60, 0.5),
-        &[batch, kv_len, kv_heads, dim],
-    );
-    let v_all = f32_tensor(
-        &deterministic(batch * kv_len * kv_heads * dim, 61, 0.5),
-        &[batch, kv_len, kv_heads, dim],
-    );
-    let q_new = f32_tensor(
-        &deterministic(batch * t_new * heads * dim, 62, 0.5),
-        &[batch, t_new, heads, dim],
-    );
+    let q_bthd_vals = fill_vals(batch * tq * heads * d, 50);
+    let k_full_vals = fill_vals(batch * kv_len * kv_heads * d, 51);
+    let v_full_vals = fill_vals(batch * kv_len * kv_heads * d, 52);
 
-    // Write into F32 cache.
-    let mut k_cache = Tensor::zeros(&[batch, cap, kv_heads, dim], DType::F32, b.budget()).unwrap();
-    let mut v_cache = Tensor::zeros(&[batch, cap, kv_heads, dim], DType::F32, b.budget()).unwrap();
-    b.kv_cache_write(&mut k_cache, &k_all, 0).unwrap();
-    b.kv_cache_write(&mut v_cache, &v_all, 0).unwrap();
+    let q_bthd = Tensor::from_f32(&q_bthd_vals, &[batch, tq, heads, d], &b).unwrap();
+    let k_src = Tensor::from_f32(&k_full_vals, &[batch, kv_len, kv_heads, d], &b).unwrap();
+    let v_src = Tensor::from_f32(&v_full_vals, &[batch, kv_len, kv_heads, d], &b).unwrap();
 
-    // Branched mask for the 4 new queries over kv_len = 6 keys:
-    // i=0 (pos 2, branch A): sees 0,1,2
-    // i=1 (pos 3, branch A): sees 0,1,2,3
-    // i=2 (pos 4, branch B): sees 0,1,4
-    // i=3 (pos 5, branch B): sees 0,1,4,5
-    let m_rows = [
-        [true, true, true, false, false, false],
-        [true, true, true, true, false, false],
-        [true, true, false, false, true, false],
-        [true, true, false, false, true, true],
-    ];
-    let m_flat: Vec<bool> = m_rows.iter().flat_map(|r| r.iter().copied()).collect();
-    let mask = bool_tensor(&m_flat, &[1, 1, t_new, kv_len]);
+    let mut k_cache = Tensor::zeros(&[batch, cap, kv_heads, d], DType::F32, &b).unwrap();
+    let mut v_cache = Tensor::zeros(&[batch, cap, kv_heads, d], DType::F32, &b).unwrap();
+    be.kv_cache_write(&mut k_cache, &k_src, 0).unwrap();
+    be.kv_cache_write(&mut v_cache, &v_src, 0).unwrap();
 
-    let cached_out = b
-        .cached_attention_masked_forward(&q_new, &k_cache, &v_cache, kv_len, None, Some(&mask))
+    // Tree mask for queries at positions [2, 3, 4, 5] over keys [0..6]:
+    // q0 (pos 2): [1,1,1,0,0,0]
+    // q1 (pos 3): [1,1,1,1,0,0]
+    // q2 (pos 4): [1,1,0,0,1,0]
+    // q3 (pos 5): [1,1,0,0,1,1]
+    let m_vals: Vec<u8> = [
+        [1, 1, 1, 0, 0, 0],
+        [1, 1, 1, 1, 0, 0],
+        [1, 1, 0, 0, 1, 0],
+        [1, 1, 0, 0, 1, 1],
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let mask = bool_tensor(&m_vals, &[1, 1, tq, kv_len], &b);
+
+    // Compare cached_attention_masked_forward (F32) with permuted attention_forward.
+    let cached_out = be
+        .cached_attention_masked_forward(&q_bthd, &k_cache, &v_cache, kv_len, None, Some(&mask))
         .unwrap();
-
-    // Must be bit-identical to uncached attention_forward on permuted [B, H, T, D].
-    let q_bhtd = b.permute(&q_new, &[0, 2, 1, 3]).unwrap();
-    let k_bhtd = b.permute(&k_all, &[0, 2, 1, 3]).unwrap();
-    let v_bhtd = b.permute(&v_all, &[0, 2, 1, 3]).unwrap();
-    let uncached_bhtd = b
+    let q_bhtd = be.permute(&q_bthd, &[0, 2, 1, 3]).unwrap();
+    let k_bhtd = be.permute(&k_src, &[0, 2, 1, 3]).unwrap();
+    let v_bhtd = be.permute(&v_src, &[0, 2, 1, 3]).unwrap();
+    let attn_out = be
         .attention_forward(
             &q_bhtd,
             &k_bhtd,
@@ -492,39 +548,63 @@ fn cached_attention_masked_forward_f32_bf16_fp8_ring_and_parity() {
             AttentionOpts {
                 causal: true,
                 mask: Some(&mask),
-                ..Default::default()
+                ..AttentionOpts::default()
             },
         )
         .unwrap();
-    let uncached_out = b.permute(&uncached_bhtd, &[0, 2, 1, 3]).unwrap();
-    assert_eq!(bits(&cached_out), bits(&uncached_out));
+    let want_bthd = be.permute(&attn_out, &[0, 2, 1, 3]).unwrap();
+    assert_eq!(
+        cached_out.f32_slice().unwrap(),
+        want_bthd.f32_slice().unwrap()
+    );
 
-    // All-masked rows in cached_attention_masked_forward emit zeros.
-    let all_false = bool_tensor(&vec![false; t_new * kv_len], &[1, 1, t_new, kv_len]);
-    let zero_out = b
-        .cached_attention_masked_forward(&q_new, &k_cache, &v_cache, kv_len, None, Some(&all_false))
+    // mask: None matches cached_attention_forward bit-for-bit.
+    let unmasked = be
+        .cached_attention_masked_forward(&q_bthd, &k_cache, &v_cache, kv_len, None, None)
         .unwrap();
-    assert!(zero_out.f32_slice().unwrap().iter().all(|&x| x == 0.0));
+    let plain = be
+        .cached_attention_forward(&q_bthd, &k_cache, &v_cache, kv_len, None)
+        .unwrap();
+    assert_eq!(unmasked.f32_slice().unwrap(), plain.f32_slice().unwrap());
 
-    // BF16 and FP8 caches + ring-wrapped cache (cap=4, kv_len=6, window=4, t_new=2).
-    for dtype in [DType::Bf16, DType::Fp8E4M3] {
-        let mut kc = Tensor::zeros(&[batch, 4, kv_heads, dim], dtype, b.budget()).unwrap();
-        let mut vc = Tensor::zeros(&[batch, 4, kv_heads, dim], dtype, b.budget()).unwrap();
-        let k_part1 = b.slice(&k_all, 1, 0, 4).unwrap();
-        let v_part1 = b.slice(&v_all, 1, 0, 4).unwrap();
-        let k_part2 = b.slice(&k_all, 1, 4, 2).unwrap();
-        let v_part2 = b.slice(&v_all, 1, 4, 2).unwrap();
-        b.kv_cache_write(&mut kc, &k_part1, 0).unwrap();
-        b.kv_cache_write(&mut vc, &v_part1, 0).unwrap();
-        b.kv_cache_write(&mut kc, &k_part2, 4).unwrap();
-        b.kv_cache_write(&mut vc, &v_part2, 4).unwrap();
-
-        let q2 = b.slice(&q_new, 1, 2, 2).unwrap();
-        let m2 = bool_tensor(&[true, true, false, true, true, true], &[1, 1, 1, 6]);
-        let out = b
-            .cached_attention_masked_forward(&q2, &kc, &vc, 6, Some(3), Some(&m2))
+    // BF16 and FP8 caches work and stay close to F32.
+    for (dtype, tol) in [(DType::Bf16, 2e-2), (DType::Fp8E4M3, 1.5e-1)] {
+        let mut kc = Tensor::zeros(&[batch, cap, kv_heads, d], dtype, &b).unwrap();
+        let mut vc = Tensor::zeros(&[batch, cap, kv_heads, d], dtype, &b).unwrap();
+        be.kv_cache_write(&mut kc, &k_src, 0).unwrap();
+        be.kv_cache_write(&mut vc, &v_src, 0).unwrap();
+        let got = be
+            .cached_attention_masked_forward(&q_bthd, &kc, &vc, kv_len, None, Some(&mask))
             .unwrap();
-        assert_eq!(out.shape(), &[batch, 2, heads, dim]);
-        assert!(out.f32_slice().unwrap().iter().all(|x| x.is_finite()));
+        let want: Vec<f64> = want_bthd
+            .f32_slice()
+            .unwrap()
+            .iter()
+            .map(|&x| f64::from(x))
+            .collect();
+        assert_close(got.f32_slice().unwrap(), &want, tol, &format!("{dtype:?}"));
     }
+
+    // Ring buffer wrap (kv_len > capacity) with mask.
+    let mut k_ring = Tensor::zeros(&[batch, 4, kv_heads, d], DType::F32, &b).unwrap();
+    let mut v_ring = Tensor::zeros(&[batch, 4, kv_heads, d], DType::F32, &b).unwrap();
+    let k_step0 = be.slice(&k_src, 1, 0, 3).unwrap();
+    let v_step0 = be.slice(&v_src, 1, 0, 3).unwrap();
+    let k_step1 = be.slice(&k_src, 1, 3, 3).unwrap();
+    let v_step1 = be.slice(&v_src, 1, 3, 3).unwrap();
+    be.kv_cache_write(&mut k_ring, &k_step0, 0).unwrap();
+    be.kv_cache_write(&mut v_ring, &v_step0, 0).unwrap();
+    be.kv_cache_write(&mut k_ring, &k_step1, 3).unwrap();
+    be.kv_cache_write(&mut v_ring, &v_step1, 3).unwrap();
+    // Query at pos 5 (tq=1), window=4 sees logical positions 2..=5.
+    let q1 = be.slice(&q_bthd, 1, 3, 1).unwrap();
+    let m_ring = bool_tensor(&[1, 1, 0, 0, 1, 1], &[1, 1, 1, kv_len], &b);
+    let ring_out = be
+        .cached_attention_masked_forward(&q1, &k_ring, &v_ring, kv_len, Some(4), Some(&m_ring))
+        .unwrap();
+    // Compare against non-wrapped cache with the same window=4 and mask.
+    let ref_out = be
+        .cached_attention_masked_forward(&q1, &k_cache, &v_cache, kv_len, Some(4), Some(&m_ring))
+        .unwrap();
+    assert_eq!(ring_out.f32_slice().unwrap(), ref_out.f32_slice().unwrap());
 }

@@ -8,10 +8,9 @@
 //   5 dim (D), 6 scale bits, 7 flags (bit0 causal, bit1 has_bias,
 //   bit2 has_key_lens, bit3 has_window, bit4 has_radius, bit5 write_lse,
 //   bit6 has_cu_seqlens, bit7 allow_neg_inf_bias, bit8 has_mask,
-//   bit9 mask_b_eq_1, bit10 mask_h_eq_1, bit11 mask_q_eq_1,
-//   bits12..13 mask_first_byte),
+//   bit9 mask_b_is_1, bit10 mask_h_is_1, bit11 mask_q_is_1),
 //   8 window_or_radius, 9 bias_b (Bb), 10 bias_h (Hb), 11 bias_q (Tqb),
-//   12 bht (B * H * Tq), 13 num_segs (when has_cu_seqlens).
+//   12 bht (B * H * Tq), 13 num_segs (when has_cu_seqlens) or mask_word_offset (when has_mask).
 
 @group(0) @binding(2) var<storage, read> x0: array<f32>;
 @group(0) @binding(3) var<storage, read> x1: array<f32>;
@@ -122,41 +121,35 @@ fn bias_at(b: u32, h: u32, i: u32, j: u32) -> f32 {
     return x4[((bi * bh + hi) * bq + qi) * tk + j];
 }
 
-fn mask_byte_index(b: u32, h: u32, i: u32, j: u32) -> u32 {
+fn mask_idx(b: u32, h: u32, i: u32, j: u32) -> u32 {
     let flags = pw(7u);
-    let mb = select(pw(0u), 1u, (flags & 512u) != 0u);
-    let mh = select(pw(1u), 1u, (flags & 1024u) != 0u);
-    let mq = select(pw(3u), 1u, (flags & 2048u) != 0u);
-    let first = (flags >> 12u) & 3u;
+    let heads = pw(1u);
+    let tq = pw(3u);
     let tk = pw(4u);
-    let bi = select(b, 0u, mb == 1u);
-    let hi = select(h, 0u, mh == 1u);
-    let qi = select(i, 0u, mq == 1u);
-    return first + (((bi * mh + hi) * mq + qi) * tk + j);
+    let mh = select(heads, 1u, (flags & 1024u) != 0u);
+    let mq = select(tq, 1u, (flags & 2048u) != 0u);
+    let bi = select(b, 0u, (flags & 512u) != 0u);
+    let hi = select(h, 0u, (flags & 1024u) != 0u);
+    let qi = select(i, 0u, (flags & 2048u) != 0u);
+    return ((bi * mh + hi) * mq + qi) * tk + j;
 }
 
-fn mask_u0_allows(b: u32, h: u32, i: u32, j: u32) -> bool {
-    let flags = pw(7u);
-    if ((flags & 256u) == 0u) {
+fn mask_allows_u0(b: u32, h: u32, i: u32, j: u32) -> bool {
+    if ((pw(7u) & 256u) == 0u) {
         return true;
     }
-    let kl_words = select(0u, pw(0u), (flags & 4u) != 0u);
-    let idx = mask_byte_index(b, h, i, j);
-    let word = u0[kl_words + (idx >> 2u)];
-    let shift = (idx & 3u) * 8u;
-    return ((word >> shift) & 255u) != 0u;
+    let idx = mask_idx(b, h, i, j);
+    let w = u0[pw(13u) + (idx >> 2u)];
+    return ((w >> ((idx & 3u) * 8u)) & 255u) != 0u;
 }
 
-fn mask_stats_allows(b: u32, h: u32, i: u32, j: u32) -> bool {
-    let flags = pw(7u);
-    if ((flags & 256u) == 0u) {
+fn mask_allows_x5(b: u32, h: u32, i: u32, j: u32) -> bool {
+    if ((pw(7u) & 256u) == 0u) {
         return true;
     }
-    let base = 2u * pw(12u) + pw(0u);
-    let idx = mask_byte_index(b, h, i, j);
-    let word = bitcast<u32>(x5[base + (idx >> 2u)]);
-    let shift = (idx & 3u) * 8u;
-    return ((word >> shift) & 255u) != 0u;
+    let idx = mask_idx(b, h, i, j);
+    let w = bitcast<u32>(x5[pw(13u) + (idx >> 2u)]);
+    return ((w >> ((idx & 3u) * 8u)) & 255u) != 0u;
 }
 
 // Forward: x0 = Q, x1 = K, x2 = V, x4 = bias (dummy if unused), u0 = key_lens (dummy if unused).
@@ -225,7 +218,7 @@ fn gen_attn_fwd(
     var acc = 0.0;
     var has_any = false;
     for (var j = lo; j < hi; j = j + 1u) {
-        if (!mask_u0_allows(b, h, i, j)) {
+        if (!mask_allows_u0(b, h, i, j)) {
             continue;
         }
         let bval = bias_at(b, h, i, j);
@@ -401,7 +394,7 @@ fn gen_attn_bwd_dq(
     let allow_neg_inf = (flags & 128u) != 0u;
     var dq = 0.0;
     for (var j = lo; j < hi; j = j + 1u) {
-        if (!mask_stats_allows(b, h, i, j)) {
+        if (!mask_allows_x5(b, h, i, j)) {
             continue;
         }
         let bval = bias_at(b, h, i, j);
@@ -497,9 +490,7 @@ fn gen_attn_bwd_dv(
             if (!packed) {
                 let rng = key_range(len, i);
                 if (j < rng.x || j >= rng.y) { continue; }
-            }
-            if (!mask_stats_allows(b, h, i, j)) {
-                continue;
+                if (!mask_allows_x5(b, h, i, j)) { continue; }
             }
             let bval = bias_at(b, h, i, j);
             if (allow_neg_inf && is_neg_inf(bval)) {
@@ -596,9 +587,7 @@ fn gen_attn_bwd_dk(
             if (!packed) {
                 let rng = key_range(len, i);
                 if (j < rng.x || j >= rng.y) { continue; }
-            }
-            if (!mask_stats_allows(b, h, i, j)) {
-                continue;
+                if (!mask_allows_x5(b, h, i, j)) { continue; }
             }
             let bval = bias_at(b, h, i, j);
             if (allow_neg_inf && is_neg_inf(bval)) {
@@ -694,7 +683,7 @@ fn gen_attn_bwd_dbias(
             for (var i = q_lo; i < q_hi; i = i + 1u) {
                 let rng = key_range(len, i);
                 if (j < rng.x || j >= rng.y) { continue; }
-                if (!mask_stats_allows(b, h, i, j)) { continue; }
+                if (!mask_allows_x5(b, h, i, j)) { continue; }
                 let qrow = (b * heads + h) * tq + i;
                 let q_off = qrow * dim;
                 var qv = 0.0;

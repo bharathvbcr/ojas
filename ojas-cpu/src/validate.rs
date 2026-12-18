@@ -415,7 +415,6 @@ pub(crate) fn u32_values<'t>(op: &'static str, t: &'t Tensor) -> Result<&'t [u32
     t.u32_slice()
 }
 
-/// The values of a contiguous host `Bool` tensor (`0` = false, non-zero = true).
 pub(crate) fn bool_values<'t>(op: &'static str, t: &'t Tensor) -> Result<&'t [u8], OjasError> {
     check_layout(op, t, DType::Bool)?;
     t.bool_slice()

@@ -2,7 +2,9 @@
 //! symmetric per-channel `INT8` linear kernels with `i32` accumulator overflow guards
 //! ($K \le 131,071$), and Wanda `2:4` structured-sparse slow-weight compression.
 
-use ojas_core::{BackendId, Budget, DType, OjasError, Tensor};
+use ojas_core::{
+    exp_exact, ln_exact, log1p_exact, log1p_f64, BackendId, Budget, DType, OjasError, Tensor,
+};
 
 /// Maximum safe inner dimension $K$ for symmetric `i8 x i8 -> i32` GEMM accumulation
 /// without saturation: $\lfloor (2^{31} - 1) / 127^2 \rfloor = 133,128 \implies K_{\max} = 131,071 = 2^{17} - 1$.
@@ -113,7 +115,7 @@ pub fn cross_entropy_mean_backward_exact_margin(
             let mut s_other = 0.0f32;
             for (c, &z) in row.iter().enumerate() {
                 if c != target_col {
-                    let e = (z - max_val).exp();
+                    let e = exp_exact(z - max_val);
                     g_row[c] = e;
                     s_other += e;
                 }
@@ -128,11 +130,15 @@ pub fn cross_entropy_mean_backward_exact_margin(
                 }
             }
             g_row[target_col] = -(s_other / d) / denom;
-            total_loss += s_other.ln_1p();
+            total_loss += if s_other <= 1.0 {
+                log1p_exact(s_other)
+            } else {
+                log1p_f64(f64::from(s_other)) as f32
+            };
         } else {
             let mut sum = 0.0f32;
             for (c, &z) in row.iter().enumerate() {
-                let e = (z - max_val).exp();
+                let e = exp_exact(z - max_val);
                 g_row[c] = e;
                 sum += e;
             }
@@ -143,7 +149,7 @@ pub fn cross_entropy_mean_backward_exact_margin(
                 *slot = (*slot / sum) / denom;
             }
             g_row[target_col] -= 1.0 / denom;
-            total_loss += max_val + sum.ln() - picked;
+            total_loss += max_val + ln_exact(sum) - picked;
         }
     }
 
@@ -247,7 +253,7 @@ pub fn causal_sdpa_backward_gauge_projected(
                     let v_row = &v_vals[kv_plane + j * dim..kv_plane + (j + 1) * dim];
                     let score: f32 =
                         q_row.iter().zip(k_row).map(|(&x, &y)| x * y).sum::<f32>() * scale;
-                    let p = (score - row_lse).exp();
+                    let p = exp_exact(score - row_lse);
                     let dp: f32 = gy_row.iter().zip(v_row).map(|(&g, &vv)| g * vv).sum();
                     if !(p.is_finite() && dp.is_finite()) {
                         return Err(nonfinite_err(OP));
@@ -515,5 +521,73 @@ mod tests {
         // Three non-zeros in the tail of 3 values form no block: not checked.
         assert!(weight(vec![1.0, 0.0, 2.0, 0.0, 1.0, 2.0, 3.0]).verify_24_invariant());
         assert!(weight(Vec::new()).verify_24_invariant());
+    }
+
+    #[test]
+    fn exact_margin_cross_entropy_uses_ojas_core_exact_math() {
+        let budget = Budget::new(1 << 20);
+        // Row 0: picked == max_val with s_other <= 1.0 (exercises exp_exact + log1p_exact).
+        // Row 1: picked == max_val with tied logits and s_other == 2.0 > 1.0 (exercises exp_exact + log1p_f64).
+        // Row 2: picked < max_val (exercises exp_exact + ln_exact).
+        let logits_vals = [
+            12.0f32, 0.0, -3.5, // row 0: target = 0
+            0.0, 0.0, 0.0, // row 1: target = 1 (s_other = 2.0)
+            -1.0, 2.5, 0.5, // row 2: target = 2
+        ];
+        let targets_vals = [0u32, 1, 2];
+        let logits = Tensor::from_f32(&logits_vals, &[3, 3], &budget).unwrap();
+        let targets = Tensor::from_u32(&targets_vals, &[3], &budget).unwrap();
+
+        let (loss, grad) =
+            cross_entropy_mean_backward_exact_margin(&logits, &targets, None, &budget).unwrap();
+
+        let s0 = exp_exact(0.0 - 12.0) + exp_exact(-3.5 - 12.0);
+        let l0 = log1p_exact(s0);
+        let s1 = exp_exact(0.0) + exp_exact(0.0);
+        let l1 = log1p_f64(f64::from(s1)) as f32;
+        let sum2 = exp_exact(-1.0 - 2.5) + exp_exact(0.0) + exp_exact(0.5 - 2.5);
+        let l2 = 2.5 + ln_exact(sum2) - 0.5;
+        let expected_loss = ((l0 + l1) + l2) / 3.0;
+        assert_eq!(loss.to_bits(), expected_loss.to_bits());
+
+        let g = grad.to_f32_vec().unwrap();
+        let d0 = 1.0f32 + s0;
+        assert_eq!(g[0].to_bits(), (-(s0 / d0) / 3.0).to_bits());
+        assert_eq!(g[1].to_bits(), ((exp_exact(-12.0) / d0) / 3.0).to_bits());
+        assert_eq!(g[2].to_bits(), ((exp_exact(-15.5) / d0) / 3.0).to_bits());
+    }
+
+    #[test]
+    fn causal_sdpa_backward_gauge_projected_uses_exp_exact() {
+        let budget = Budget::new(1 << 20);
+        let q = Tensor::from_f32(&[0.5, -0.25, 1.0, 0.75], &[1, 1, 2, 2], &budget).unwrap();
+        let k = Tensor::from_f32(&[-0.5, 0.25, 0.75, -1.0], &[1, 1, 2, 2], &budget).unwrap();
+        let v = Tensor::from_f32(&[1.0, 0.5, -0.5, 1.5], &[1, 1, 2, 2], &budget).unwrap();
+        let gy = Tensor::from_f32(&[0.25, -0.75, 0.5, 0.25], &[1, 1, 2, 2], &budget).unwrap();
+
+        let scale = 1.0f32 / 2.0f32.sqrt();
+        let s00 = (0.5 * -0.5 + (-0.25) * 0.25) * scale;
+        let s10 = (1.0 * -0.5 + 0.75 * 0.25) * scale;
+        let s11 = (1.0 * 0.75 - 0.75) * scale;
+        let m1 = s10.max(s11);
+        let lse0 = s00;
+        let lse1 = m1 + ln_exact(exp_exact(s10 - m1) + exp_exact(s11 - m1));
+        let lse = Tensor::from_f32(&[lse0, lse1], &[1, 1, 2], &budget).unwrap();
+
+        let (_gq, _gk, gv) =
+            causal_sdpa_backward_gauge_projected(&q, &k, &v, &lse, &gy, None, &budget).unwrap();
+        let gv_vals = gv.to_f32_vec().unwrap();
+
+        let p00 = exp_exact(s00 - lse0);
+        let p10 = exp_exact(s10 - lse1);
+        let p11 = exp_exact(s11 - lse1);
+        let want_gv0_0 = p00 * 0.25 + p10 * 0.5;
+        let want_gv0_1 = p00 * (-0.75) + p10 * 0.25;
+        let want_gv1_0 = p11 * 0.5;
+        let want_gv1_1 = p11 * 0.25;
+        assert_eq!(gv_vals[0].to_bits(), want_gv0_0.to_bits());
+        assert_eq!(gv_vals[1].to_bits(), want_gv0_1.to_bits());
+        assert_eq!(gv_vals[2].to_bits(), want_gv1_0.to_bits());
+        assert_eq!(gv_vals[3].to_bits(), want_gv1_1.to_bits());
     }
 }

@@ -271,12 +271,12 @@ impl Built {
             causal: c.causal,
             window: c.window,
             bias: self.bias.as_ref(),
+            mask: None,
             key_lens: self.lens.as_ref(),
             cu_seqlens: None,
             scale: c.scale,
             radius: c.radius,
             allow_neg_inf_bias: false,
-            mask: None,
         }
     }
 }

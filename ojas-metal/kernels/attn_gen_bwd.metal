@@ -33,7 +33,7 @@ kernel void ojas_attn_gen_bwd_dq_d##DM(                                       \
     constant uint &bias_q [[buffer(19)]], constant float &scale [[buffer(20)]], \
     device const uchar *mask [[buffer(21)]],                                  \
     constant uint &mask_b [[buffer(22)]], constant uint &mask_h [[buffer(23)]], \
-    constant uint &mask_q [[buffer(24)]], constant uint &mask_first [[buffer(25)]], \
+    constant uint &mask_q [[buffer(24)]],                                     \
     uint2 tgpig [[threadgroup_position_in_grid]],                             \
     uint tid [[thread_index_in_threadgroup]])                                 \
 {                                                                             \
@@ -44,8 +44,8 @@ kernel void ojas_attn_gen_bwd_dq_d##DM(                                       \
     agb_dq_body<DM>(AGB_INPUTS, lse, dvec, bias, lens, mask, dq,              \
                     AgbMask{Tq, Tk, W, R, flags}, D, H, rep,                  \
                     AgbBias{bias_b, bias_h, bias_q},                          \
-                    AgbBoolMask{mask_b, mask_h, mask_q, mask_first},          \
-                    scale, tgpig, tid, S, dP, r0, r1);                        \
+                    AgbMask4d{mask_b, mask_h, mask_q}, scale, tgpig, tid,     \
+                    S, dP, r0, r1);                                           \
 }                                                                             \
 kernel void ojas_attn_gen_bwd_dkv_d##DM(                                      \
     device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], \
@@ -61,7 +61,7 @@ kernel void ojas_attn_gen_bwd_dkv_d##DM(                                      \
     constant uint &bias_q [[buffer(20)]], constant float &scale [[buffer(21)]], \
     device const uchar *mask [[buffer(22)]],                                  \
     constant uint &mask_b [[buffer(23)]], constant uint &mask_h [[buffer(24)]], \
-    constant uint &mask_q [[buffer(25)]], constant uint &mask_first [[buffer(26)]], \
+    constant uint &mask_q [[buffer(25)]],                                     \
     uint2 tgpig [[threadgroup_position_in_grid]],                             \
     uint tid [[thread_index_in_threadgroup]])                                 \
 {                                                                             \
@@ -72,8 +72,8 @@ kernel void ojas_attn_gen_bwd_dkv_d##DM(                                      \
     agb_dkv_body<DM>(AGB_INPUTS, lse, dvec, bias, lens, mask, dk, dv,         \
                      AgbMask{Tq, Tk, W, R, flags}, D, H, rep,                 \
                      AgbBias{bias_b, bias_h, bias_q},                         \
-                     AgbBoolMask{mask_b, mask_h, mask_q, mask_first},         \
-                     scale, tgpig, tid, Pt, dSt, c0, c1);                     \
+                     AgbMask4d{mask_b, mask_h, mask_q}, scale, tgpig, tid,    \
+                     Pt, dSt, c0, c1);                                        \
 }                                                                             \
 kernel void ojas_attn_gen_bwd_dbias_d##DM(                                    \
     device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], \
@@ -90,7 +90,7 @@ kernel void ojas_attn_gen_bwd_dbias_d##DM(                                    \
     constant uint &B [[buffer(21)]],                                          \
     device const uchar *mask [[buffer(22)]],                                  \
     constant uint &mask_b [[buffer(23)]], constant uint &mask_h [[buffer(24)]], \
-    constant uint &mask_q [[buffer(25)]], constant uint &mask_first [[buffer(26)]], \
+    constant uint &mask_q [[buffer(25)]],                                     \
     uint2 tgpig [[threadgroup_position_in_grid]],                             \
     uint tid [[thread_index_in_threadgroup]])                                 \
 {                                                                             \
@@ -101,8 +101,8 @@ kernel void ojas_attn_gen_bwd_dbias_d##DM(                                    \
     agb_dbias_body<DM>(AGB_INPUTS, lse, dvec, bias, lens, mask, dbias,        \
                        AgbMask{Tq, Tk, W, R, flags}, D, B, H, rep,            \
                        AgbBias{bias_b, bias_h, bias_q},                       \
-                       AgbBoolMask{mask_b, mask_h, mask_q, mask_first},       \
-                       scale, tgpig, tid, S, dP, r0, r1);                     \
+                       AgbMask4d{mask_b, mask_h, mask_q}, scale, tgpig, tid,  \
+                       S, dP, r0, r1);                                        \
 }
 
 OJAS_ATTN_GEN_BWD(16)
