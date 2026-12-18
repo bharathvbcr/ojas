@@ -8,9 +8,10 @@
 //!   `reduce_sum`, `reduce_mean`, `softmax` (forward and backward).
 
 use crate::ir::{
-    binary, check_finite, f32_lit, let_bool, let_f32, load, nan_f32, param, param_f32, param_u32,
-    read_f32, select, store, unary, var, write_f32, BinaryOp, BroadcastOp, Expr, KernelKind,
-    KernelSpec, ReduceKind, ScaledLossKind, TargetMask, UnaryOp,
+    binary, check_finite, f32_lit, let_bool, let_f32, let_wide, load, nan_f32, narrow, param,
+    param_f32, param_u32, read_f32, select, store, unary, var, wide_lit, widen, write_f32,
+    BinaryOp, BroadcastOp, Expr, KernelKind, KernelSpec, ReduceKind, ScaledLossKind, TargetMask,
+    UnaryOp,
 };
 
 /// Returns all kernel specifications in canonical deterministic order.
@@ -95,7 +96,7 @@ pub fn shared_specs() -> Vec<KernelSpec> {
             },
             targets: TargetMask::ALL,
         },
-        // 4. div_backward: ga = g / b, gb = (-g * a) / (b * b)
+        // 4. div_backward: ga = g / b, gb = (-g * a) / (b * b) in WideFloat
         KernelSpec {
             op_name: "div_backward",
             kernel_name: "div_bwd",
@@ -117,20 +118,27 @@ pub fn shared_specs() -> Vec<KernelSpec> {
                     check_finite(var("b")),
                     check_finite(var("g")),
                     let_bool("zero_b", binary(Eq, var("b"), f32_lit(0.0))),
+                    let_wide("aw", widen(var("a"))),
+                    let_wide("bw", widen(var("b"))),
+                    let_wide("gw", widen(var("g"))),
                     let_f32(
                         "ga",
-                        select(var("zero_b"), nan_f32(), binary(Div, var("g"), var("b"))),
+                        select(
+                            var("zero_b"),
+                            nan_f32(),
+                            narrow(binary(Div, var("gw"), var("bw"))),
+                        ),
                     ),
                     let_f32(
                         "gb",
                         select(
                             var("zero_b"),
                             nan_f32(),
-                            binary(
+                            narrow(binary(
                                 Div,
-                                binary(Mul, unary(Neg, var("g")), var("a")),
-                                binary(Mul, var("b"), var("b")),
-                            ),
+                                binary(Mul, unary(Neg, var("gw")), var("aw")),
+                                binary(Mul, var("bw"), var("bw")),
+                            )),
                         ),
                     ),
                     store("y0", var("ga")),
@@ -155,7 +163,7 @@ pub fn shared_specs() -> Vec<KernelSpec> {
             },
             targets: TargetMask::ALL,
         },
-        // 6. pow_backward: y0 = g * exponent * x^(exponent - 1)
+        // 6. pow_backward: y0 = g * exponent * x^(exponent - 1) in WideFloat
         KernelSpec {
             op_name: "pow_backward",
             kernel_name: "pow_bwd",
@@ -169,6 +177,9 @@ pub fn shared_specs() -> Vec<KernelSpec> {
                     let_f32("e", param("exponent")),
                     check_finite(var("x")),
                     check_finite(var("g")),
+                    let_wide("xw", widen(var("x"))),
+                    let_wide("gw", widen(var("g"))),
+                    let_wide("ew", widen(var("e"))),
                     let_f32(
                         "dx",
                         select(
@@ -179,12 +190,20 @@ pub fn shared_specs() -> Vec<KernelSpec> {
                                 var("g"),
                                 select(
                                     binary(Eq, var("e"), f32_lit(2.0)),
-                                    binary(Mul, binary(Mul, f32_lit(2.0), var("x")), var("g")),
-                                    binary(
+                                    narrow(binary(
                                         Mul,
-                                        binary(Mul, var("g"), var("e")),
-                                        binary(Pow, var("x"), binary(Sub, var("e"), f32_lit(1.0))),
-                                    ),
+                                        binary(Mul, wide_lit(2.0), var("xw")),
+                                        var("gw"),
+                                    )),
+                                    narrow(binary(
+                                        Mul,
+                                        binary(Mul, var("gw"), var("ew")),
+                                        widen(binary(
+                                            Pow,
+                                            var("x"),
+                                            binary(Sub, var("e"), f32_lit(1.0)),
+                                        )),
+                                    )),
                                 ),
                             ),
                         ),
@@ -218,7 +237,7 @@ pub fn shared_specs() -> Vec<KernelSpec> {
             },
             targets: TargetMask::ALL,
         },
-        // 8. sqrt_backward: y0 = if output <= 0 { NaN } else { g / (2 * output) }
+        // 8. sqrt_backward: y0 = if output <= 0 { NaN } else { g / (2 * output) } in WideFloat
         KernelSpec {
             op_name: "sqrt_backward",
             kernel_name: "sqrt_bwd",
@@ -236,7 +255,11 @@ pub fn shared_specs() -> Vec<KernelSpec> {
                         select(
                             binary(Le, var("y"), f32_lit(0.0)),
                             nan_f32(),
-                            binary(Div, var("g"), binary(Mul, f32_lit(2.0), var("y"))),
+                            narrow(binary(
+                                Div,
+                                widen(var("g")),
+                                binary(Mul, wide_lit(2.0), widen(var("y"))),
+                            )),
                         ),
                     ),
                     store("y0", var("dx")),

@@ -775,4 +775,203 @@ mod tests {
         let (_, fault_nan) = generated_host::host_mse_loss_fwd(&[f32::NAN, 1.0], &[0.0, 0.0]);
         assert!(fault_nan, "NaN input must fault");
     }
+
+    #[test]
+    fn wide_float_ir_validates_and_emits_all_four_targets() {
+        use crate::ir::{
+            binary, check_finite, f32_lit, let_f32, let_wide, load, narrow, read_f32, select,
+            store, unary, validate_spec, var, wide_lit, widen, write_f32, BinaryOp, BufferAccess,
+            BufferDecl, KernelKind, KernelSpec, ParamDecl, ScalarType, TargetMask, UnaryOp,
+        };
+
+        // 1. WideFloat in buffer or param must be rejected by validate_spec.
+        let bad_buf_spec = KernelSpec {
+            op_name: "bad_wide_buf",
+            kernel_name: "bad_wide_buf",
+            doc: "Invalid WideFloat buffer.",
+            buffers: vec![
+                BufferDecl {
+                    name: "x0",
+                    ty: ScalarType::WideFloat,
+                    access: BufferAccess::Read,
+                },
+                write_f32("y0"),
+            ],
+            params: vec![],
+            kind: KernelKind::Elementwise { stmts: vec![] },
+            targets: TargetMask::ALL,
+        };
+        assert!(
+            validate_spec(&bad_buf_spec).is_err(),
+            "WideFloat must be forbidden in BufferDecl"
+        );
+
+        let bad_param_spec = KernelSpec {
+            op_name: "bad_wide_param",
+            kernel_name: "bad_wide_param",
+            doc: "Invalid WideFloat param.",
+            buffers: vec![read_f32("x0"), write_f32("y0")],
+            params: vec![ParamDecl {
+                name: "alpha",
+                ty: ScalarType::WideFloat,
+            }],
+            kind: KernelKind::Elementwise { stmts: vec![] },
+            targets: TargetMask::ALL,
+        };
+        assert!(
+            validate_spec(&bad_param_spec).is_err(),
+            "WideFloat must be forbidden in ParamDecl"
+        );
+
+        // 2. Valid WideFloat local-intermediate spec emits cleanly on all 4 targets.
+        let wide_spec = KernelSpec {
+            op_name: "wide_test",
+            kernel_name: "wide_test",
+            doc: "Test WideFloat lowering across all four targets.",
+            buffers: vec![read_f32("x0"), read_f32("x1"), write_f32("y0")],
+            params: vec![],
+            kind: KernelKind::Elementwise {
+                stmts: vec![
+                    let_f32("a", load("x0")),
+                    let_f32("b", load("x1")),
+                    check_finite(var("a")),
+                    check_finite(var("b")),
+                    let_wide("aw", widen(var("a"))),
+                    let_wide("bw", widen(var("b"))),
+                    let_wide(
+                        "sum",
+                        binary(
+                            BinaryOp::Add,
+                            unary(UnaryOp::Abs, var("aw")),
+                            binary(BinaryOp::Sub, var("bw"), wide_lit(2.0)),
+                        ),
+                    ),
+                    let_wide(
+                        "picked",
+                        select(
+                            binary(BinaryOp::Gt, var("a"), f32_lit(0.0)),
+                            binary(BinaryOp::Div, unary(UnaryOp::Neg, var("sum")), var("bw")),
+                            binary(BinaryOp::Mul, var("aw"), var("bw")),
+                        ),
+                    ),
+                    store("y0", narrow(var("picked"))),
+                ],
+            },
+            targets: TargetMask::ALL,
+        };
+        validate_spec(&wide_spec).expect("valid WideFloat spec must pass validation");
+
+        let cu = emit_cuda(std::slice::from_ref(&wide_spec));
+        lint_cuda_source(&cu).expect("WideFloat CUDA output must pass NVRTC lint");
+        assert!(cu.contains("const double aw = ((double)(a));"));
+        assert!(cu.contains("fabs(aw)"));
+
+        let rs = emit_rust(std::slice::from_ref(&wide_spec));
+        assert!(rs.contains("let aw: f64 = f64::from(a);"));
+        assert!(rs.contains("as f32"));
+
+        let msl = emit_msl(std::slice::from_ref(&wide_spec));
+        assert!(msl.contains("struct GenWideFloat"));
+        assert!(msl.contains("const GenWideFloat aw = gen_wide_from_f32(a);"));
+        assert!(msl.contains("gen_wide_to_f32(picked)"));
+
+        let wgsl = emit_wgsl(std::slice::from_ref(&wide_spec));
+        assert!(wgsl.contains("struct GenWideFloat"));
+        assert!(wgsl.contains("let aw = gen_wide_from_f32(a);"));
+        assert!(wgsl.contains("gen_wide_select("));
+        assert!(wgsl.contains("gen_wide_to_f32(picked)"));
+    }
+
+    #[test]
+    fn wide_float_backward_witnesses_match_cpu_bit_for_bit() {
+        let budget = Budget::new(4 * 1024 * 1024);
+        let cpu = CpuBackend::new(budget.clone());
+
+        // Witness 1..3: div_backward (b^2 overflow, b^2 underflow, -g*a numerator overflow).
+        let div_cases: &[(f32, f32, f32)] = &[
+            (1.0e38, 1.0e20, 1.0),       // b^2 overflows f32 (silent 0 in f32)
+            (1.0e-30, 1.0e-20, 1.0e-10), // b^2 and -g*a underflow f32 (spurious NaN in f32)
+            (1.0e25, 1.0e15, 1.0e20),    // -g*a overflows f32 while gb is finite
+            (1.0e38, 1.0e20, 1.0e10),    // both -g*a and b^2 overflow f32 while gb is finite
+        ];
+        for &(a, b, g) in div_cases {
+            let ta = Tensor::from_f32(&[a], &[1], &budget).unwrap();
+            let tb = Tensor::from_f32(&[b], &[1], &budget).unwrap();
+            let tg = Tensor::from_f32(&[g], &[1], &budget).unwrap();
+            let (cga, cgb) = cpu.div_backward(&ta, &tb, &tg).unwrap();
+            let want_ga = cga.to_f32_vec().unwrap()[0];
+            let want_gb = cgb.to_f32_vec().unwrap()[0];
+
+            let (mut ga, mut gb) = ([0.0f32; 1], [0.0f32; 1]);
+            let fault = generated_host::host_div_bwd(&[a], &[b], &[g], &mut ga, &mut gb);
+            assert!(!fault, "div_bwd({a:e}, {b:e}, {g:e}) must not fault");
+            assert_eq!(ga[0].to_bits(), want_ga.to_bits(), "div_bwd ga mismatch");
+            assert_eq!(gb[0].to_bits(), want_gb.to_bits(), "div_bwd gb mismatch");
+        }
+
+        // Witness 4: sqrt_backward (2 * y overflows f32 -> silent 0 in f32).
+        for &(y, g) in &[
+            (2.0e38f32, 1.0e38f32),
+            (2.0e38f32, 1.0f32),
+            (f32::MAX, f32::MAX),
+        ] {
+            let ty = Tensor::from_f32(&[y], &[1], &budget).unwrap();
+            let tg = Tensor::from_f32(&[g], &[1], &budget).unwrap();
+            let want = cpu.sqrt_backward(&ty, &tg).unwrap().to_f32_vec().unwrap()[0];
+
+            let mut dx = [0.0f32; 1];
+            let fault = generated_host::host_sqrt_bwd(&[y], &[g], &mut dx);
+            assert!(!fault, "sqrt_bwd({y:e}, {g:e}) must not fault");
+            assert_eq!(dx[0].to_bits(), want.to_bits(), "sqrt_bwd dx mismatch");
+        }
+
+        // Witness 5 & 6: pow_backward (2 * x overflows for e=2; g * e overflows for general e).
+        for &(x, g, e) in &[
+            (2.0e38f32, 0.25f32, 2.0f32),
+            (f32::MAX, 0.0f32, 2.0f32),
+            (0.5f32, 1.0e38f32, 4.0f32),
+            (0.25f32, 2.0e38f32, 3.0f32),
+        ] {
+            let tx = Tensor::from_f32(&[x], &[1], &budget).unwrap();
+            let tg = Tensor::from_f32(&[g], &[1], &budget).unwrap();
+            let want = cpu.pow_backward(&tx, &tg, e).unwrap().to_f32_vec().unwrap()[0];
+
+            let mut dx = [0.0f32; 1];
+            let fault = generated_host::host_pow_bwd(&[x], &[g], &mut dx, e);
+            assert!(!fault, "pow_bwd({x:e}, {g:e}, {e}) must not fault");
+            assert_eq!(dx[0].to_bits(), want.to_bits(), "pow_bwd dx mismatch");
+        }
+
+        // True overflow and domain errors must still fault.
+        let (mut ga, mut gb) = ([0.0f32; 1], [0.0f32; 1]);
+        assert!(generated_host::host_div_bwd(
+            &[1.0],
+            &[0.0],
+            &[1.0],
+            &mut ga,
+            &mut gb
+        ));
+        assert!(generated_host::host_div_bwd(
+            &[1.0e30],
+            &[1.0e-10],
+            &[1.0e20],
+            &mut ga,
+            &mut gb
+        ));
+
+        let mut dx = [0.0f32; 1];
+        assert!(generated_host::host_sqrt_bwd(&[0.0], &[1.0], &mut dx));
+        assert!(generated_host::host_sqrt_bwd(
+            &[1.0e-30],
+            &[1.0e20],
+            &mut dx
+        ));
+        assert!(generated_host::host_pow_bwd(
+            &[1.0e30],
+            &[1.0e20],
+            &mut dx,
+            2.0
+        ));
+        assert!(generated_host::host_pow_bwd(&[-1.0], &[1.0], &mut dx, 2.5));
+    }
 }

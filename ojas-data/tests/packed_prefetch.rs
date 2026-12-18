@@ -5,7 +5,7 @@ use std::sync::Arc;
 use ojas_core::Budget;
 use ojas_data::{
     DataCursor, MultiShardPacker, PackedPrefetchSampler, PackedSamplerConfig, PackedSamplerState,
-    TokenBin, PACKED_STATE_VERSION,
+    TokenBin, PACKED_IGNORE_TARGET, PACKED_STATE_BYTES, PACKED_STATE_VERSION,
 };
 use ojas_io::sha256::sha256_hex;
 
@@ -160,6 +160,18 @@ fn multi_shard_packer_and_prefetch_sampler_match_and_split_on_eos() {
             "expected multiple packed segments, got cu_seqlens={:?}",
             sb.cu_seqlens
         );
+        // Every EOS token position must carry PACKED_IGNORE_TARGET; non-EOS positions
+        // must never be masked (even when their target is EOS).
+        let mut saw_eos = false;
+        for (&tok, &tgt) in sb.tokens.iter().zip(sb.targets.iter()) {
+            if tok == eos {
+                saw_eos = true;
+                assert_eq!(tgt, PACKED_IGNORE_TARGET);
+            } else {
+                assert_ne!(tgt, PACKED_IGNORE_TARGET);
+            }
+        }
+        assert!(saw_eos, "expected at least one EOS token in packed batch");
         sync_batches.push(sb);
         async_batches.push(ab);
     }
@@ -247,11 +259,22 @@ fn packed_sampler_state_round_trip_and_refuses_incompatible_configs() {
 
     let state = packer.state();
     let encoded = state.encode();
+    assert_eq!(encoded.len(), PACKED_STATE_BYTES);
     let decoded = PackedSamplerState::decode(&encoded).unwrap();
     assert_eq!(decoded, state);
     assert!(decoded
-        .verify_compatible(&cfg, 1, packer.total_windows())
+        .verify_compatible(&cfg, 1, packer.total_windows(), &state.shards_digest)
         .is_ok());
+
+    // v1 36-byte checkpoint must be rejected cleanly with a version mismatch error
+    let mut v1_bytes = [0u8; 36];
+    v1_bytes[0..4].copy_from_slice(&1u32.to_le_bytes());
+    let v1_err = PackedSamplerState::decode(&v1_bytes).unwrap_err();
+    assert!(
+        v1_err.detail().contains("version 1"),
+        "expected version mismatch error for v1 state, got: {}",
+        v1_err.detail()
+    );
 
     // Wrong version
     let mut bad_ver = encoded;
@@ -267,32 +290,185 @@ fn packed_sampler_state_round_trip_and_refuses_incompatible_configs() {
     let mut wrong_seed = cfg.clone();
     wrong_seed.seed += 1;
     assert!(decoded
-        .verify_compatible(&wrong_seed, 1, packer.total_windows())
+        .verify_compatible(&wrong_seed, 1, packer.total_windows(), &state.shards_digest)
         .is_err());
 
     // Wrong pack_tokens
     let mut wrong_pack = cfg.clone();
     wrong_pack.pack_tokens += 16;
     assert!(decoded
-        .verify_compatible(&wrong_pack, 1, packer.total_windows())
+        .verify_compatible(&wrong_pack, 1, packer.total_windows(), &state.shards_digest)
         .is_err());
 
     // Wrong seq_len
     let mut wrong_seq = cfg.clone();
     wrong_seq.seq_len += 8;
     assert!(decoded
-        .verify_compatible(&wrong_seq, 1, packer.total_windows())
+        .verify_compatible(&wrong_seq, 1, packer.total_windows(), &state.shards_digest)
         .is_err());
 
     // Wrong shard count
     assert!(decoded
-        .verify_compatible(&cfg, 2, packer.total_windows())
+        .verify_compatible(&cfg, 2, packer.total_windows(), &state.shards_digest)
         .is_err());
 
     // Wrong total_windows
     assert!(decoded
-        .verify_compatible(&cfg, 1, packer.total_windows() + 1)
+        .verify_compatible(&cfg, 1, packer.total_windows() + 1, &state.shards_digest)
+        .is_err());
+
+    // Wrong eos_token (changed id or None)
+    let mut wrong_eos_id = cfg.clone();
+    wrong_eos_id.eos_token = Some(1);
+    assert!(decoded
+        .verify_compatible(
+            &wrong_eos_id,
+            1,
+            packer.total_windows(),
+            &state.shards_digest
+        )
+        .is_err());
+    let mut wrong_eos_none = cfg.clone();
+    wrong_eos_none.eos_token = None;
+    assert!(decoded
+        .verify_compatible(
+            &wrong_eos_none,
+            1,
+            packer.total_windows(),
+            &state.shards_digest
+        )
+        .is_err());
+
+    // Wrong shard digest
+    let mut bad_digest = state.shards_digest;
+    bad_digest[0] ^= 0xff;
+    assert!(decoded
+        .verify_compatible(&cfg, 1, packer.total_windows(), &bad_digest)
         .is_err());
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dense_eos_reserves_exact_max_cu_seqlens_and_masks_only_eos_positions() {
+    let eos = 7u32;
+    // Shard filled entirely with EOS tokens exercises worst-case cu_seqlens length (total_tokens + 1).
+    let all_eos = Arc::new(TokenBin::from_u32(vec![eos; 65]));
+    let cfg = PackedSamplerConfig {
+        seed: 11,
+        seq_len: 16,
+        pack_tokens: 32,
+        eos_token: Some(eos),
+        prefetch_depth: 1,
+    };
+    let budget = Budget::new(1024 * 1024);
+    let mut packer = MultiShardPacker::new(vec![all_eos], cfg.clone(), budget).unwrap();
+    let batch = packer.next_packed().unwrap();
+    assert_eq!(batch.tokens.len(), 32);
+    assert_eq!(batch.cu_seqlens.len(), 33);
+    assert_eq!(batch.cu_seqlens.capacity(), 33);
+    assert!(batch.targets.iter().all(|&t| t == PACKED_IGNORE_TARGET));
+
+    // Also verify a mixed document shard masks only EOS positions and keeps targets predicting EOS.
+    let mixed = Arc::new(TokenBin::from_u32(vec![
+        10, 11, eos, 20, 21, eos, 30, 31, 32,
+    ]));
+    let mixed_cfg = PackedSamplerConfig {
+        seed: 1,
+        seq_len: 8,
+        pack_tokens: 8,
+        eos_token: Some(eos),
+        prefetch_depth: 1,
+    };
+    let mut mixed_packer =
+        MultiShardPacker::new(vec![mixed], mixed_cfg, Budget::new(1024 * 1024)).unwrap();
+    let mb = mixed_packer.next_packed().unwrap();
+    assert_eq!(mb.tokens, vec![10, 11, eos, 20, 21, eos, 30, 31]);
+    assert_eq!(
+        mb.targets,
+        vec![
+            11,
+            eos,
+            PACKED_IGNORE_TARGET,
+            21,
+            eos,
+            PACKED_IGNORE_TARGET,
+            31,
+            32
+        ]
+    );
+    assert_eq!(mb.cu_seqlens, vec![0, 3, 6, 8]);
+    assert_eq!(mb.cu_seqlens.capacity(), 9);
+
+    // Setting eos_token == PACKED_IGNORE_TARGET must be refused.
+    let bad_cfg = PackedSamplerConfig {
+        eos_token: Some(PACKED_IGNORE_TARGET),
+        ..cfg
+    };
+    assert!(MultiShardPacker::new(
+        vec![Arc::new(TokenBin::from_u32(vec![1u32; 65]))],
+        bad_cfg,
+        Budget::new(1024 * 1024),
+    )
+    .is_err());
+}
+
+#[test]
+fn resume_rejects_swapped_equal_size_shards_and_changed_eos_or_content() {
+    let s0 = Arc::new(TokenBin::from_u32((0..65u32).collect::<Vec<_>>()));
+    let s1 = Arc::new(TokenBin::from_u32((100..165u32).collect::<Vec<_>>()));
+    let mut s1_modified_vec: Vec<u32> = (100..165u32).collect();
+    s1_modified_vec[10] = 999;
+    let s1_modified = Arc::new(TokenBin::from_u32(s1_modified_vec));
+
+    let cfg = PackedSamplerConfig {
+        seed: 5,
+        seq_len: 16,
+        pack_tokens: 32,
+        eos_token: Some(0),
+        prefetch_depth: 1,
+    };
+    let budget = Budget::new(1024 * 1024);
+    let packer = MultiShardPacker::new(
+        vec![Arc::clone(&s0), Arc::clone(&s1)],
+        cfg.clone(),
+        budget.clone(),
+    )
+    .unwrap();
+    let state = packer.state();
+
+    // Swapped equal-size shards (same shard_count and total_windows, different order) must fail.
+    let err_swapped = MultiShardPacker::resume(
+        vec![Arc::clone(&s1), Arc::clone(&s0)],
+        cfg.clone(),
+        DataCursor::default(),
+        Some(&state),
+        budget.clone(),
+    )
+    .unwrap_err();
+    assert!(err_swapped.detail().contains("digest"));
+
+    // Modified shard content (same shard_count and total_windows) must fail.
+    let err_modified = MultiShardPacker::resume(
+        vec![Arc::clone(&s0), s1_modified],
+        cfg.clone(),
+        DataCursor::default(),
+        Some(&state),
+        budget.clone(),
+    )
+    .unwrap_err();
+    assert!(err_modified.detail().contains("digest"));
+
+    // Changed eos_token must fail.
+    let mut cfg_other_eos = cfg.clone();
+    cfg_other_eos.eos_token = Some(2);
+    let err_eos = MultiShardPacker::resume(
+        vec![Arc::clone(&s0), Arc::clone(&s1)],
+        cfg_other_eos,
+        DataCursor::default(),
+        Some(&state),
+        budget,
+    )
+    .unwrap_err();
+    assert!(err_eos.detail().contains("eos_token"));
 }

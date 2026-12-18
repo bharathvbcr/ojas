@@ -155,6 +155,13 @@ impl BackendModule for Gate {
     );
 }
 
+impl ojas_core::BackendOptim for Gate {
+    ojas_core::with_backend_methods!(
+        forward_backend_methods,
+        { self, self.inner, none, all_but_pad_ops, optim}
+    );
+}
+
 impl Gate {
     fn new(refuse_fill: bool, refuse_concat: bool, refuse_slice: bool) -> Self {
         Gate {

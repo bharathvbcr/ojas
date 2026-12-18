@@ -8,8 +8,8 @@ use std::fmt::Write;
 
 use crate::emit_cuda::EXP2_J256_BITS;
 use crate::ir::{
-    BinaryOp, BroadcastOp, BufferAccess, Expr, KernelKind, KernelSpec, ReduceKind, ScalarType,
-    ScaledLossKind, Stmt, UnaryOp,
+    validate_spec, BinaryOp, BroadcastOp, BufferAccess, Expr, KernelKind, KernelSpec, ReduceKind,
+    ScalarType, ScaledLossKind, Stmt, UnaryOp,
 };
 
 fn emit_exp2_j256_table_rust(out: &mut String) {
@@ -225,6 +225,7 @@ pub fn emit_rust(specs: &[KernelSpec]) -> String {
         if !spec.targets.rust {
             continue;
         }
+        validate_spec(spec).unwrap_or_else(|e| panic!("{e}"));
         match &spec.kind {
             KernelKind::Elementwise { stmts } => {
                 emit_elementwise_rust(&mut out, spec, stmts);
@@ -280,6 +281,7 @@ fn emit_elementwise_rust(out: &mut String, spec: &KernelSpec, stmts: &[Stmt]) {
             ScalarType::U32 => "u32",
             ScalarType::U64 => "u64",
             ScalarType::Bool => "bool",
+            ScalarType::WideFloat => panic!("WideFloat is not allowed in kernel params"),
         };
         writeln!(out, "    p_{}: {ty},", p.name).unwrap();
     }
@@ -325,6 +327,7 @@ fn emit_block_reduce_rust(out: &mut String, spec: &KernelSpec, map_stmts: &[Stmt
             ScalarType::U32 => "u32",
             ScalarType::U64 => "u64",
             ScalarType::Bool => "bool",
+            ScalarType::WideFloat => panic!("WideFloat is not allowed in kernel params"),
         };
         writeln!(out, "    p_{}: {ty},", p.name).unwrap();
     }
@@ -363,6 +366,7 @@ fn emit_block_reduce_max_scaled_rust(out: &mut String, spec: &KernelSpec, loss: 
             ScalarType::U32 => "u32",
             ScalarType::U64 => "u64",
             ScalarType::Bool => "bool",
+            ScalarType::WideFloat => panic!("WideFloat is not allowed in kernel params"),
         };
         writeln!(out, "    p_{}: {ty},", p.name).unwrap();
     }
@@ -673,6 +677,7 @@ fn emit_stmt_rust(out: &mut String, stmt: &Stmt, indent: &str) {
         Stmt::Let { name, ty, value } => {
             let ty_str = match ty {
                 ScalarType::F32 => "f32",
+                ScalarType::WideFloat => "f64",
                 ScalarType::U32 => "u32",
                 ScalarType::U64 => "u64",
                 ScalarType::Bool => "bool",
@@ -711,15 +716,32 @@ fn fmt_f32_rust(v: f32) -> String {
     }
 }
 
+fn fmt_f64_rust(v: f64) -> String {
+    if v == 0.0 {
+        if v.is_sign_negative() {
+            "-0.0f64".to_string()
+        } else {
+            "0.0f64".to_string()
+        }
+    } else if v.fract() == 0.0 && v.abs() < 1e15 {
+        format!("{v:.1}f64")
+    } else {
+        format!("{v:?}f64")
+    }
+}
+
 fn fmt_expr_rust(expr: &Expr) -> String {
     match expr {
         Expr::Var(name) => (*name).to_string(),
         Expr::Param(name) => format!("p_{name}"),
         Expr::ConstF32(v) => fmt_f32_rust(*v),
+        Expr::ConstWide(v) => fmt_f64_rust(*v),
         Expr::NanF32 => "f32::NAN".to_string(),
         Expr::ConstU32(v) => format!("{v}u32"),
         Expr::ConstBool(b) => if *b { "true" } else { "false" }.to_string(),
         Expr::Load { buf } => format!("{buf}[i]"),
+        Expr::WidenF32(inner) => format!("f64::from({})", fmt_expr_rust(inner)),
+        Expr::NarrowF32(inner) => format!("(({}) as f32)", fmt_expr_rust(inner)),
         Expr::Unary(op, inner) => {
             let x = fmt_expr_rust(inner);
             match op {

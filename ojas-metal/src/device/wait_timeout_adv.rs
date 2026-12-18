@@ -15,7 +15,12 @@ use ojas_core::BackendId;
 const REAL: &str = "Metal 4 SharedEvent wait budget exceeded (timed out): waited 1 ms for lifetime event value 7 (reached 3, submitted 7); the GPU work may only be slow, so the runtime is not poisoned: retry";
 
 fn worker() -> Worker {
-    Worker::open(Arc::new(Waits::default()), Budget::new(1 << 40)).expect("Metal device")
+    Worker::open(
+        Arc::new(Waits::default()),
+        Budget::new(1 << 40),
+        Arc::new(crate::link::CancelState::default()),
+    )
+    .expect("Metal device")
 }
 
 fn backend(detail: &str) -> OjasError {
@@ -85,11 +90,7 @@ fn a_real_timeout_text_is_wait_timeout_and_everything_else_keeps_its_kind() {
 
     for typed in [
         OjasError::Poisoned,
-        OjasError::CapacityExceeded {
-            requested: 1,
-            cap: 1,
-            live: 1,
-        },
+        OjasError::capacity_exceeded(1, 1, 1),
         OjasError::wait_timeout(BackendId::Metal, 9, "already typed"),
     ] {
         let kept = format!("{typed:?}");

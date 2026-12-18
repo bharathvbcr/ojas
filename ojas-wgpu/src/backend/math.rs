@@ -3,14 +3,14 @@
 //! All 20 ops dispatch kernels emitted by `ojas-kernelgen` into
 //! `ojas-kernels/src/wgsl/generated_math.wgsl` (`WgslModule::GeneratedMath`).
 
-use ojas_core::{
+use ojas_core::shapes::{
     div_backward_dims, div_forward_dims, dropout_backward_dims, dropout_forward_dims,
     exp_backward_dims, exp_forward_dims, huber_loss_backward_dims, huber_loss_forward_dims,
     l1_loss_backward_dims, l1_loss_forward_dims, log_backward_dims, log_forward_dims,
-    mix_seed_stream, mse_loss_backward_dims, mse_loss_forward_dims, pow_backward_dims,
-    pow_forward_dims, sqrt_backward_dims, sqrt_forward_dims, sub_backward_dims, sub_forward_dims,
-    OjasError, Tensor,
+    mse_loss_backward_dims, mse_loss_forward_dims, pow_backward_dims, pow_forward_dims,
+    sqrt_backward_dims, sqrt_forward_dims, sub_backward_dims, sub_forward_dims,
 };
+use ojas_core::{mix_seed_stream, OjasError, Tensor};
 use ojas_kernels::WgslModule;
 
 use super::{
