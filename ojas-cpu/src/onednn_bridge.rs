@@ -148,8 +148,25 @@ fn require_inputs(op: &'static str, inputs: &[Tensor], min: usize) -> Result<(),
     Ok(())
 }
 
+#[inline]
 fn sigmoid_f64(x: f64) -> f64 {
-    1.0 / (1.0 + (-x).exp())
+    if x >= 0.0 {
+        1.0 / (1.0 + ojas_core::exp_f64(-x))
+    } else {
+        let e = ojas_core::exp_f64(x);
+        e / (1.0 + e)
+    }
+}
+
+#[inline]
+fn tanh_f64(x: f64) -> f64 {
+    if x >= 0.0 {
+        let e = ojas_core::exp_f64(-2.0 * x);
+        (1.0 - e) / (1.0 + e)
+    } else {
+        let e = ojas_core::exp_f64(2.0 * x);
+        (e - 1.0) / (e + 1.0)
+    }
 }
 
 fn exec_matmul(
@@ -574,7 +591,7 @@ fn exec_rnn(
             );
             for v in h_out.iter_mut() {
                 *v = match nonlinearity {
-                    RnnNonlinearity::Tanh => v.tanh(),
+                    RnnNonlinearity::Tanh => tanh_f64(*v),
                     RnnNonlinearity::Relu => v.max(0.0),
                 };
             }
@@ -653,10 +670,10 @@ fn exec_lstm(
             for j in 0..hidden_size {
                 let ig = sigmoid_f64(gates[j]);
                 let fg = sigmoid_f64(gates[hidden_size + j]);
-                let gg = gates[2 * hidden_size + j].tanh();
+                let gg = tanh_f64(gates[2 * hidden_size + j]);
                 let og = sigmoid_f64(gates[3 * hidden_size + j]);
                 let c_new = fg * c[n * hidden_size + j] + ig * gg;
-                let h_new = og * c_new.tanh();
+                let h_new = og * tanh_f64(c_new);
                 c[n * hidden_size + j] = c_new;
                 h[n * hidden_size + j] = h_new;
                 output[(t * batch + n) * hidden_size + j] = h_new;
@@ -730,7 +747,7 @@ fn exec_gru(
             for j in 0..hidden_size {
                 let r = sigmoid_f64(g_ih[j] + g_hh[j]);
                 let z = sigmoid_f64(g_ih[hidden_size + j] + g_hh[hidden_size + j]);
-                let n_gate = (g_ih[2 * hidden_size + j] + r * g_hh[2 * hidden_size + j]).tanh();
+                let n_gate = tanh_f64(g_ih[2 * hidden_size + j] + r * g_hh[2 * hidden_size + j]);
                 let h_new = (1.0 - z) * n_gate + z * h_prev[j];
                 h[n * hidden_size + j] = h_new;
                 output[(t * batch + n) * hidden_size + j] = h_new;
@@ -1027,9 +1044,9 @@ fn exec_kldiv(
         .zip(t.iter())
         .map(|(&log_p, &tv)| {
             if log_target {
-                tv.exp() * (tv - log_p)
+                ojas_core::exp_f64(tv) * (tv - log_p)
             } else if tv > 0.0 {
-                tv * (tv.ln() - log_p)
+                tv * (ojas_core::ln_f64(tv) - log_p)
             } else {
                 0.0
             }

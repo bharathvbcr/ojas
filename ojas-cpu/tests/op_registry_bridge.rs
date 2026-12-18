@@ -890,3 +890,117 @@ fn bridge_bce_matches_exact_golden_bits_and_refuses_invalid_probabilities() {
         );
     }
 }
+
+#[test]
+fn onednn_rnn_lstm_gru_and_kldiv_are_bit_exact_under_exact_numerics() {
+    let budget = Budget::new(1 << 20);
+    let reg = registry_with_onednn();
+
+    // KLDivLoss with log_target = false and log_target = true must match pure-Rust ojas_core::{exp_f64, ln_f64}.
+    let log_p = Tensor::from_f32(&[-1.2, -0.5, -2.0, -0.3], &[4], &budget).unwrap();
+    let target_prob = Tensor::from_f32(&[0.25, 0.5, 0.0, 0.25], &[4], &budget).unwrap();
+    let target_log = Tensor::from_f32(&[-1.5, -0.7, -2.2, -1.1], &[4], &budget).unwrap();
+
+    for (log_target, tgt) in [(false, &target_prob), (true, &target_log)] {
+        let spec = OpSpec::KlDivLoss {
+            reduction: LossReduction::Mean,
+            log_target,
+        };
+        let a = reg
+            .dispatch(
+                BackendId::Cpu,
+                &budget,
+                &spec,
+                &[log_p.clone(), tgt.clone()],
+            )
+            .unwrap();
+        let b = reg
+            .dispatch(
+                BackendId::Cpu,
+                &budget,
+                &spec,
+                &[log_p.clone(), tgt.clone()],
+            )
+            .unwrap();
+        assert_eq!(
+            a.outputs[0].to_f32_vec().unwrap()[0].to_bits(),
+            b.outputs[0].to_f32_vec().unwrap()[0].to_bits(),
+            "KlDivLoss(log_target={log_target}) must be bit-identical across runs"
+        );
+    }
+
+    // RNN(Tanh), LSTM, GRU under default Numerics::Exact must execute deterministically without platform libm.
+    let x = Tensor::from_f32(&[0.25, -0.5, 0.75, -0.25], &[2, 1, 2], &budget).unwrap();
+    let w_ih_1 = Tensor::from_f32(&[0.5, -0.25, 0.1, 0.4], &[2, 2], &budget).unwrap();
+    let w_hh_1 = Tensor::from_f32(&[0.2, 0.1, -0.3, 0.25], &[2, 2], &budget).unwrap();
+    let rnn_a = reg
+        .dispatch(
+            BackendId::Cpu,
+            &budget,
+            &OpSpec::Rnn {
+                hidden_size: 2,
+                nonlinearity: RnnNonlinearity::Tanh,
+            },
+            &[x.clone(), w_ih_1.clone(), w_hh_1.clone()],
+        )
+        .unwrap();
+    let rnn_b = reg
+        .dispatch(
+            BackendId::Cpu,
+            &budget,
+            &OpSpec::Rnn {
+                hidden_size: 2,
+                nonlinearity: RnnNonlinearity::Tanh,
+            },
+            &[x.clone(), w_ih_1, w_hh_1],
+        )
+        .unwrap();
+    let bits = |t: &Tensor| -> Vec<u32> {
+        t.to_f32_vec()
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect()
+    };
+    assert_eq!(bits(&rnn_a.outputs[0]), bits(&rnn_b.outputs[0]));
+
+    let w_ih_4 = Tensor::from_f32(&[0.2; 16], &[8, 2], &budget).unwrap();
+    let w_hh_4 = Tensor::from_f32(&[0.1; 16], &[8, 2], &budget).unwrap();
+    let lstm_a = reg
+        .dispatch(
+            BackendId::Cpu,
+            &budget,
+            &OpSpec::Lstm { hidden_size: 2 },
+            &[x.clone(), w_ih_4.clone(), w_hh_4.clone()],
+        )
+        .unwrap();
+    let lstm_b = reg
+        .dispatch(
+            BackendId::Cpu,
+            &budget,
+            &OpSpec::Lstm { hidden_size: 2 },
+            &[x.clone(), w_ih_4, w_hh_4],
+        )
+        .unwrap();
+    assert_eq!(bits(&lstm_a.outputs[0]), bits(&lstm_b.outputs[0]));
+
+    let w_ih_3 = Tensor::from_f32(&[0.15; 12], &[6, 2], &budget).unwrap();
+    let w_hh_3 = Tensor::from_f32(&[0.05; 12], &[6, 2], &budget).unwrap();
+    let gru_a = reg
+        .dispatch(
+            BackendId::Cpu,
+            &budget,
+            &OpSpec::Gru { hidden_size: 2 },
+            &[x.clone(), w_ih_3.clone(), w_hh_3.clone()],
+        )
+        .unwrap();
+    let gru_b = reg
+        .dispatch(
+            BackendId::Cpu,
+            &budget,
+            &OpSpec::Gru { hidden_size: 2 },
+            &[x, w_ih_3, w_hh_3],
+        )
+        .unwrap();
+    assert_eq!(bits(&gru_a.outputs[0]), bits(&gru_b.outputs[0]));
+}

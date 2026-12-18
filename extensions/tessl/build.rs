@@ -300,6 +300,8 @@ fn disable_fp_contract(src: &Path) -> bool {
         "gqa_decode.metal",
         // Numerics::Exact linear products: acc + (a * b), two roundings.
         "matmul_fixed_order.metal",
+        // Numerics::Exact non-GEMM fixed-order kernels (safe math + no contraction).
+        "exact_ops.metal",
         // Deterministic CSR 256-slice gather + EMA update without FMA contraction drift.
         "emeans.metal",
     ];
@@ -508,10 +510,15 @@ fn collect_headers(dir: &Path, out: &mut Vec<PathBuf>) {
 
 /// The one flag list every compile uses. `werror` adds `-Wall -Werror`.
 fn metal_args(sdk: &str, src: &Path, metal_std: &str, werror: bool) -> Vec<String> {
+    let math_mode = if disable_fp_contract(src) {
+        "-fmetal-math-mode=safe"
+    } else {
+        "-fmetal-math-mode=fast"
+    };
     let mut args: Vec<String> = [
         &format!("-std={metal_std}")[..],
         "-O2",
-        "-fmetal-math-mode=fast",
+        math_mode,
         "-isysroot",
         sdk,
         "-mmacosx-version-min=26.0",

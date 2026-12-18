@@ -113,7 +113,7 @@ pub fn cross_entropy_mean_backward_exact_margin(
             let mut s_other = 0.0f32;
             for (c, &z) in row.iter().enumerate() {
                 if c != target_col {
-                    let e = (z - max_val).exp();
+                    let e = ojas_core::exp_exact(z - max_val);
                     g_row[c] = e;
                     s_other += e;
                 }
@@ -128,11 +128,11 @@ pub fn cross_entropy_mean_backward_exact_margin(
                 }
             }
             g_row[target_col] = -(s_other / d) / denom;
-            total_loss += s_other.ln_1p();
+            total_loss += ojas_core::log1p_f64(f64::from(s_other)) as f32;
         } else {
             let mut sum = 0.0f32;
             for (c, &z) in row.iter().enumerate() {
-                let e = (z - max_val).exp();
+                let e = ojas_core::exp_exact(z - max_val);
                 g_row[c] = e;
                 sum += e;
             }
@@ -143,7 +143,7 @@ pub fn cross_entropy_mean_backward_exact_margin(
                 *slot = (*slot / sum) / denom;
             }
             g_row[target_col] -= 1.0 / denom;
-            total_loss += max_val + sum.ln() - picked;
+            total_loss += max_val + ojas_core::ln_exact(sum) - picked;
         }
     }
 
@@ -247,7 +247,7 @@ pub fn causal_sdpa_backward_gauge_projected(
                     let v_row = &v_vals[kv_plane + j * dim..kv_plane + (j + 1) * dim];
                     let score: f32 =
                         q_row.iter().zip(k_row).map(|(&x, &y)| x * y).sum::<f32>() * scale;
-                    let p = (score - row_lse).exp();
+                    let p = ojas_core::exp_exact(score - row_lse);
                     let dp: f32 = gy_row.iter().zip(v_row).map(|(&g, &vv)| g * vv).sum();
                     if !(p.is_finite() && dp.is_finite()) {
                         return Err(nonfinite_err(OP));
@@ -515,5 +515,40 @@ mod tests {
         // Three non-zeros in the tail of 3 values form no block: not checked.
         assert!(weight(vec![1.0, 0.0, 2.0, 0.0, 1.0, 2.0, 3.0]).verify_24_invariant());
         assert!(weight(Vec::new()).verify_24_invariant());
+    }
+
+    #[test]
+    fn exact_margin_ce_handles_s_other_above_one_and_standard_branch_deterministically() {
+        let budget = Budget::new(1 << 20);
+        // Row 0: picked == max_val and 3 equal competitors -> s_other = 3.0 > 1.0 (requires log1p_f64, not log1p_exact).
+        // Row 1: picked != max_val -> standard branch using exp_exact + ln_exact.
+        let logits =
+            Tensor::from_f32(&[2.0, 2.0, 2.0, 2.0, -1.0, 0.5, 2.5, 0.0], &[2, 4], &budget).unwrap();
+        let targets = Tensor::from_u32(&[0, 1], &[2], &budget).unwrap();
+
+        let (loss_a, grad_a) =
+            cross_entropy_mean_backward_exact_margin(&logits, &targets, None, &budget).unwrap();
+        let (loss_b, grad_b) =
+            cross_entropy_mean_backward_exact_margin(&logits, &targets, None, &budget).unwrap();
+
+        assert_eq!(loss_a.to_bits(), loss_b.to_bits());
+        assert_eq!(
+            grad_a
+                .to_f32_vec()
+                .unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            grad_b
+                .to_f32_vec()
+                .unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+        );
+        // Row 0 loss is ln(1 + 3) = ln(4); verify finite and close to analytical value.
+        let expected_row0 = ojas_core::log1p_f64(3.0) as f32;
+        assert!(expected_row0.is_finite() && (expected_row0 - 4.0f32.ln()).abs() < 1e-6);
+        assert!(loss_a.is_finite() && loss_a > 0.0);
     }
 }

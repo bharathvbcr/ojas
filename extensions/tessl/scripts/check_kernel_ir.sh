@@ -67,12 +67,13 @@ inf_nan_constants() {
 }
 
 compile() { # compile <src> <std> <out.ll>
-  local src="$1" std="$2" ll="$3" extra=()
+  local src="$1" std="$2" ll="$3" math_mode="-fmetal-math-mode=fast" extra=()
   case "$(basename "$src")" in
-    qwen35_adamw.metal|i8_w8a8.metal|w4a8_tensorops.metal|gqa_decode.metal|matmul_fixed_order.metal|emeans.metal)
+    qwen35_adamw.metal|i8_w8a8.metal|w4a8_tensorops.metal|gqa_decode.metal|matmul_fixed_order.metal|exact_ops.metal|emeans.metal)
+      math_mode="-fmetal-math-mode=safe"
       extra=(-ffp-contract=off) ;;
   esac
-  "$METAL" "-std=$std" -O2 -fmetal-math-mode=fast -isysroot "$SDK" \
+  "$METAL" "-std=$std" -O2 "$math_mode" -isysroot "$SDK" \
     -mmacosx-version-min=26.0 ${extra[@]+"${extra[@]}"} \
     -S -emit-llvm "$src" -o "$ll" 2>"$ll.err"
 }

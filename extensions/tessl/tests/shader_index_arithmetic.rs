@@ -69,6 +69,7 @@ const DEQUANT_AFFINE: &str = include_str!("../kernels/dequant_affine.metal");
 const DEQUANT_RS: &str = include_str!("../src/dequant.rs");
 const TIMESFM3: &str = include_str!("../kernels/timesfm3.metal");
 const TIMESFM3_RS: &str = include_str!("../src/timesfm3.rs");
+const EXACT_OPS: &str = include_str!("../kernels/exact_ops.metal");
 const WHISPER: &str = include_str!("../kernels/whisper.metal");
 
 /// Every `.metal` file this suite inspects.
@@ -88,6 +89,7 @@ const INSPECTED_KERNELS: &[&str] = &[
     "embedgemma2_text.metal",
     "emeans.metal",
     "encoder_attn.metal",
+    "exact_ops.metal",
     "flash_attn_decode.metal",
     "flash_attn_global_h512.metal",
     "flash_attn_rows.metal",
@@ -1401,6 +1403,27 @@ fn timesfm3_addresses_are_widened_and_rows_are_host_capped() {
     require(DISPATCH_RS, "if n > u32::MAX as usize {", label);
     require(TIMESFM3_RS, "pub const MAX_ROWS: usize = 8192;", label);
     require(TIMESFM3_RS, "if rows > MAX_ROWS {", label);
+}
+
+/// Every 2D/3D offset in `exact_ops.metal` widens to `ulong` before multiplying.
+#[test]
+fn exact_ops_offsets_are_widened() {
+    let label = "exact_ops.metal wide offsets";
+    require(EXACT_OPS, "ulong base = (ulong)row * (ulong)dim;", label);
+    require(EXACT_OPS, "ulong off = (ulong)r * (ulong)dim + (ulong)col;", label);
+    require(
+        EXACT_OPS,
+        "if ((ulong)idx >= (ulong)p.total_heads * (ulong)p.time) return;",
+        label,
+    );
+    require(EXACT_OPS, "ulong q_off = (ulong)idx * (ulong)p.dim;", label);
+    require(
+        EXACT_OPS,
+        "ulong kv_head_off = (ulong)kvh * (ulong)p.time * (ulong)p.dim;",
+        label,
+    );
+    require(EXACT_OPS, "ulong base = (ulong)row * (ulong)p.vocab;", label);
+    forbid(EXACT_OPS, "if (idx >= p.total_heads * p.time) return;", label);
 }
 
 /// Every `.metal` file under `kernels/` is either inspected by this file or listed
