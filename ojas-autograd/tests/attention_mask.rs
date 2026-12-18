@@ -22,7 +22,7 @@ fn fill_vals(n: usize, seed: u64) -> Vec<f32> {
         .collect()
 }
 
-fn grad_slice<'a>(g: Grad<&'a Tensor>) -> &'a [f32] {
+fn grad_slice(g: Grad<&Tensor>) -> &[f32] {
     match g {
         Grad::Present(t) => t.f32_slice().unwrap(),
         other => panic!("expected Present grad, got {other:?}"),

@@ -34,6 +34,15 @@ fn bool_tensor(vals: &[u8], shape: &[usize], b: &Budget) -> Tensor {
     Tensor::from_bool(&bools, shape, b).unwrap()
 }
 
+type RefAttentionOut = (
+    Vec<f64>,
+    Vec<f64>,
+    Vec<f64>,
+    Vec<f64>,
+    Vec<f64>,
+    Option<Vec<f64>>,
+);
+
 /// f64 reference for general attention with 4D bool mask, causal/window/radius,
 /// key_lens, and additive bias.
 #[allow(clippy::too_many_arguments)]
@@ -49,14 +58,7 @@ fn ref_attention(
     bias: Option<(&[f32], [usize; 4])>,
     mask: Option<(&[u8], [usize; 4])>,
     key_lens: Option<&[u32]>,
-) -> (
-    Vec<f64>,
-    Vec<f64>,
-    Vec<f64>,
-    Vec<f64>,
-    Vec<f64>,
-    Option<Vec<f64>>,
-) {
+) -> RefAttentionOut {
     let (batch, heads, kv_heads, tq, tk, d) = shape;
     let rep = heads / kv_heads;
     let scale = 1.0 / (d as f64).sqrt();
@@ -475,11 +477,11 @@ fn causal_bool_mask_is_bit_identical_to_causal_sdpa() {
 fn nonfinite_float_operands_still_refused_even_when_masked() {
     let b = budget();
     let be = backend(1);
-    let mut kv = fill_vals(1 * 2 * 4 * 4, 40);
+    let mut kv = fill_vals(2 * 4 * 4, 40);
     kv[3 * 4] = f32::NAN; // key 3 is masked out below, must still be rejected
-    let q = Tensor::from_f32(&fill_vals(1 * 2 * 2 * 4, 41), &[1, 2, 2, 4], &b).unwrap();
+    let q = Tensor::from_f32(&fill_vals(2 * 2 * 4, 41), &[1, 2, 2, 4], &b).unwrap();
     let k = Tensor::from_f32(&kv, &[1, 2, 4, 4], &b).unwrap();
-    let v = Tensor::from_f32(&fill_vals(1 * 2 * 4 * 4, 42), &[1, 2, 4, 4], &b).unwrap();
+    let v = Tensor::from_f32(&fill_vals(2 * 4 * 4, 42), &[1, 2, 4, 4], &b).unwrap();
     let mask = bool_tensor(&[1, 1, 0, 0, 1, 0, 0, 0], &[1, 1, 2, 4], &b);
     let res = be.attention_forward(
         &q,
