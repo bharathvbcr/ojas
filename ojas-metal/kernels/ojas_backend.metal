@@ -63,6 +63,27 @@ kernel void ojas_check_finite(
     }
 }
 
+/// Sets `st[word]` when any of `x[0..n)` is NaN or `+inf` (`-inf` is allowed).
+kernel void ojas_check_bias_neg_inf(
+    device const float *x [[buffer(0)]],
+    device atomic_uint *st [[buffer(1)]],
+    constant uint &n [[buffer(2)]],
+    constant uint &word [[buffer(3)]],
+    uint i [[thread_position_in_grid]],
+    uint stride [[threads_per_grid]])
+{
+    if (i >= n || word >= ST_WORDS) return;
+    bool bad = false;
+    for (uint j = i;; j += stride) {
+        const float v = x[j];
+        bad = bad || isnan(v) || (isinf(v) && v > 0.0f);
+        if (n - j <= stride) break;
+    }
+    if (bad) {
+        atomic_store_explicit(&st[word], 1u, memory_order_relaxed);
+    }
+}
+
 /// Sets `st[word]` when any of `x[0..n)` is non-finite or (when `has_limit != 0`)
 /// has `fabs(x[j]) > limit`.
 kernel void ojas_check_finite_bound(
@@ -3668,8 +3689,16 @@ kernel void ojas_attn_gen_fwd(
     float m = -INFINITY;
     float l = 0.0f;
     bool bad = false;
+    const bool allow_neg_inf = (flags & 64u) != 0u;
     const float scale_bf = ojas_bf16(scale);
     for (uint j = lo; j < hi; ++j) {
+        float bv = 0.0f;
+        if ((flags & 2u) != 0u) {
+            bv = bias[bias_at + j];
+            if (allow_neg_inf && isinf(bv) && bv < 0.0f) {
+                continue;
+            }
+        }
         const ulong kv_at = kv_base + (ulong)j * D;
         float s;
         if (bf16_acc) {
@@ -3678,7 +3707,7 @@ kernel void ojas_attn_gen_fwd(
                 dot = ojas_bf16(dot + ojas_bf16(ojas_bf16(q[q_at + c]) * ojas_bf16(k[kv_at + c])));
             }
             s = ojas_bf16(dot * scale_bf);
-            if ((flags & 2u) != 0u) s = ojas_bf16(s + ojas_bf16(bias[bias_at + j]));
+            if ((flags & 2u) != 0u) s = ojas_bf16(s + ojas_bf16(bv));
         } else {
             float part = 0.0f;
             for (uint t = 0u; t < AG_PER_LANE; ++t) {
@@ -3686,7 +3715,7 @@ kernel void ojas_attn_gen_fwd(
                 if (c < D) part += qv[t] * k[kv_at + c];
             }
             s = simd_sum(part) * scale;
-            if ((flags & 2u) != 0u) s += bias[bias_at + j];
+            if ((flags & 2u) != 0u) s += bv;
         }
         // `s` is the same on every lane, so this branch is uniform.
         if (!isfinite(s)) {
@@ -4481,274 +4510,6 @@ kernel void ojas_strided_unary(
     if (!isfinite(out)) ojas_flag(st, ST_OUT);
     y[i] = out;
 }
-
-kernel void ojas_sub_bwd(
-    device const float *a [[buffer(0)]],
-    device const float *b [[buffer(1)]],
-    device const float *gy [[buffer(2)]],
-    device float *ga [[buffer(3)]],
-    device float *gb [[buffer(4)]],
-    constant uint &n [[buffer(5)]],
-    device atomic_uint *st [[buffer(6)]],
-    uint i [[thread_position_in_grid]])
-{
-    if (i >= n) return;
-    float av = a[i], bv = b[i], g = gy[i];
-    if (!isfinite(av) || !isfinite(bv) || !isfinite(g)) ojas_flag(st, ST_IN);
-    ga[i] = g;
-    gb[i] = -g;
-}
-
-kernel void ojas_div_bwd(
-    device const float *a [[buffer(0)]],
-    device const float *b [[buffer(1)]],
-    device const float *gy [[buffer(2)]],
-    device float *ga [[buffer(3)]],
-    device float *gb [[buffer(4)]],
-    constant uint &n [[buffer(5)]],
-    device atomic_uint *st [[buffer(6)]],
-    uint i [[thread_position_in_grid]])
-{
-    if (i >= n) return;
-    float av = a[i], bv = b[i], g = gy[i];
-    if (!isfinite(av) || !isfinite(bv) || !isfinite(g)) ojas_flag(st, ST_IN);
-    if (bv == 0.0f) {
-        ojas_flag(st, ST_OUT);
-        ga[i] = NAN;
-        gb[i] = NAN;
-        return;
-    }
-    float da = g / bv;
-    float db = -g * av / (bv * bv);
-    if (!isfinite(da) || !isfinite(db)) ojas_flag(st, ST_OUT);
-    ga[i] = da;
-    gb[i] = db;
-}
-
-kernel void ojas_pow_bwd(
-    device const float *x [[buffer(0)]],
-    device const float *gy [[buffer(1)]],
-    device float *gx [[buffer(2)]],
-    constant uint &n [[buffer(3)]],
-    constant float &e [[buffer(4)]],
-    device atomic_uint *st [[buffer(5)]],
-    uint i [[thread_position_in_grid]])
-{
-    if (i >= n) return;
-    float xv = x[i], g = gy[i];
-    if (!isfinite(xv) || !isfinite(g)) ojas_flag(st, ST_IN);
-    float out = (e == 0.0f) ? 0.0f : (g * e * ojas_pow_safe(xv, e - 1.0f, st));
-    if (!isfinite(out)) ojas_flag(st, ST_OUT);
-    gx[i] = out;
-}
-
-kernel void ojas_sqrt_bwd(
-    device const float *y [[buffer(0)]],
-    device const float *gy [[buffer(1)]],
-    device float *gx [[buffer(2)]],
-    constant uint &n [[buffer(3)]],
-    device atomic_uint *st [[buffer(4)]],
-    uint i [[thread_position_in_grid]])
-{
-    if (i >= n) return;
-    float yv = y[i], g = gy[i];
-    if (!isfinite(yv) || !isfinite(g)) ojas_flag(st, ST_IN);
-    if (yv <= 0.0f) { ojas_flag(st, ST_OUT); gx[i] = NAN; return; }
-    float out = g / (2.0f * yv);
-    if (!isfinite(out)) ojas_flag(st, ST_OUT);
-    gx[i] = out;
-}
-
-kernel void ojas_exp_bwd(
-    device const float *y [[buffer(0)]],
-    device const float *gy [[buffer(1)]],
-    device float *gx [[buffer(2)]],
-    constant uint &n [[buffer(3)]],
-    device atomic_uint *st [[buffer(4)]],
-    uint i [[thread_position_in_grid]])
-{
-    if (i >= n) return;
-    float yv = y[i], g = gy[i];
-    if (!isfinite(yv) || !isfinite(g)) ojas_flag(st, ST_IN);
-    float out = g * yv;
-    if (!isfinite(out)) ojas_flag(st, ST_OUT);
-    gx[i] = out;
-}
-
-kernel void ojas_log_bwd(
-    device const float *x [[buffer(0)]],
-    device const float *gy [[buffer(1)]],
-    device float *gx [[buffer(2)]],
-    constant uint &n [[buffer(3)]],
-    device atomic_uint *st [[buffer(4)]],
-    uint i [[thread_position_in_grid]])
-{
-    if (i >= n) return;
-    float xv = x[i], g = gy[i];
-    if (!isfinite(xv) || !isfinite(g)) ojas_flag(st, ST_IN);
-    if (xv <= 0.0f) { ojas_flag(st, ST_OUT); gx[i] = NAN; return; }
-    float out = g / xv;
-    if (!isfinite(out)) ojas_flag(st, ST_OUT);
-    gx[i] = out;
-}
-
-inline ulong ojas_splitmix64_counter(ulong base, ulong counter) {
-    ulong z = base + (counter + 1ul) * 0x9e3779b97f4a7c15ul;
-    z = (z ^ (z >> 30u)) * 0xbf58476d1ce4e5b9ul;
-    z = (z ^ (z >> 27u)) * 0x94d049bb133111ebul;
-    return z ^ (z >> 31u);
-}
-
-kernel void ojas_dropout_fwd(
-    device const float *x [[buffer(0)]],
-    device float *out [[buffer(1)]],
-    device float *mask [[buffer(2)]],
-    constant uint &n [[buffer(3)]],
-    constant float &p [[buffer(4)]],
-    constant float &scale [[buffer(5)]],
-    constant ulong &base [[buffer(6)]],
-    device atomic_uint *st [[buffer(7)]],
-    uint i [[thread_position_in_grid]])
-{
-    if (i >= n) return;
-    float xv = x[i];
-    if (!isfinite(xv)) ojas_flag(st, ST_IN);
-    if (p == 0.0f) {
-        out[i] = xv;
-        mask[i] = 1.0f;
-        return;
-    }
-    ulong word = ojas_splitmix64_counter(base, (ulong)i);
-    float u = float(word >> 40u) / 16777216.0f;
-    if (u >= p) {
-        float r = xv * scale;
-        if (!isfinite(r)) ojas_flag(st, ST_OUT);
-        out[i] = r;
-        mask[i] = scale;
-    } else {
-        out[i] = 0.0f;
-        mask[i] = 0.0f;
-    }
-}
-
-kernel void ojas_dropout_bwd(
-    device const float *mask [[buffer(0)]],
-    device const float *gy [[buffer(1)]],
-    device float *gx [[buffer(2)]],
-    constant uint &n [[buffer(3)]],
-    device atomic_uint *st [[buffer(4)]],
-    uint i [[thread_position_in_grid]])
-{
-    if (i >= n) return;
-    float m = mask[i], g = gy[i];
-    if (!isfinite(m) || !isfinite(g)) ojas_flag(st, ST_IN);
-    float out = (m == 0.0f) ? 0.0f : (g * m);
-    if (!isfinite(out)) ojas_flag(st, ST_OUT);
-    gx[i] = out;
-}
-
-kernel void ojas_loss_partial(
-    device const float *pred [[buffer(0)]],
-    device const float *target [[buffer(1)]],
-    device float *partials [[buffer(2)]],
-    constant uint &n [[buffer(3)]],
-    constant uint &mode [[buffer(4)]],
-    constant float &delta [[buffer(5)]],
-    device atomic_uint *st [[buffer(6)]],
-    uint gid [[threadgroup_position_in_grid]],
-    uint lid [[thread_position_in_threadgroup]])
-{
-    threadgroup float scratch[256];
-    const uint start = gid * 4096u;
-    float acc = 0.0f;
-    for (uint j = 0u; j < 16u; ++j) {
-        uint idx = start + j * 256u + lid;
-        if (idx < n) {
-            float p = pred[idx];
-            float t = target[idx];
-            if (!isfinite(p) || !isfinite(t)) ojas_flag(st, ST_IN);
-            float d = p - t;
-            if (mode == 0u) acc += d * d;
-            else if (mode == 1u) acc += fabs(d);
-            else {
-                float ad = fabs(d);
-                acc += (ad <= delta) ? (0.5f * ad * ad) : (delta * (ad - 0.5f * delta));
-            }
-        }
-    }
-    scratch[lid] = acc;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint s = 128u; s > 0u; s >>= 1u) {
-        if (lid < s) scratch[lid] += scratch[lid + s];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (lid == 0u) {
-        if (!isfinite(scratch[0])) ojas_flag(st, ST_OUT);
-        partials[gid] = scratch[0];
-    }
-}
-
-kernel void ojas_loss_finish(
-    device const float *partials [[buffer(0)]],
-    device float *out [[buffer(1)]],
-    constant uint &chunks [[buffer(2)]],
-    constant float &inv_n [[buffer(3)]],
-    device atomic_uint *st [[buffer(4)]],
-    uint lid [[thread_position_in_threadgroup]])
-{
-    threadgroup float scratch[256];
-    float acc = 0.0f;
-    for (uint i = lid; i < chunks; i += 256u) {
-        acc += partials[i];
-    }
-    scratch[lid] = acc;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint s = 128u; s > 0u; s >>= 1u) {
-        if (lid < s) scratch[lid] += scratch[lid + s];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (lid == 0u) {
-        float mean = scratch[0] * inv_n;
-        if (!isfinite(mean)) ojas_flag(st, ST_OUT);
-        out[0] = mean;
-    }
-}
-
-kernel void ojas_loss_bwd(
-    device const float *pred [[buffer(0)]],
-    device const float *target [[buffer(1)]],
-    device float *gp [[buffer(2)]],
-    constant uint &n [[buffer(3)]],
-    constant uint &mode [[buffer(4)]],
-    constant float &delta [[buffer(5)]],
-    constant float &inv_n [[buffer(6)]],
-    device atomic_uint *st [[buffer(7)]],
-    uint i [[thread_position_in_grid]])
-{
-    if (i >= n) return;
-    float p = pred[i], t = target[i];
-    if (!isfinite(p) || !isfinite(t)) ojas_flag(st, ST_IN);
-    float d = p - t;
-    float g = 0.0f;
-    if (mode == 0u) g = 2.0f * d * inv_n;
-    else if (mode == 1u) g = (d > 0.0f) ? inv_n : ((d < 0.0f) ? -inv_n : 0.0f);
-    else {
-        if (fabs(d) <= delta) g = d * inv_n;
-        else if (d > 0.0f) g = delta * inv_n;
-        else g = -delta * inv_n;
-    }
-    if (!isfinite(g)) ojas_flag(st, ST_OUT);
-    gp[i] = g;
-}
-
-// ------------------------------------------------ group norm backward ---
-//
-// Multi-pass GroupNorm backward matching `ojas_gn_sum`, `ojas_gn_sq`, and
-// `ojas_gn_apply`:
-//   1. `ojas_gn_sum` + `ojas_gn_sq` produce `part_sum`, `part_dev`, `part_sq`
-//   2. `ojas_gn_bwd_stats` accumulates per-chunk `sum(g * w)` and `sum(g * w * xhat)`
-//   3. `ojas_gn_bwd_dx` writes `dx = rstd * (g * w - mean_gw - xhat * mean_gwx)`
-//   4. `ojas_gn_bwd_param` accumulates `dw[c]` and `db[c]` per channel over batch & spatial
 
 kernel void ojas_gn_bwd_stats(
     device const float *x [[buffer(0)]],

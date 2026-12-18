@@ -56,6 +56,10 @@ jobs:
         run: |
           ./scripts/check_skips_test.sh
           ./scripts/check_skips.sh guard
+      - name: Exact BCE kernels avoid std libm and silent clamping
+        run: |
+          ./scripts/check_bce_exact_math_test.sh
+          ./scripts/check_bce_exact_math.sh
       - name: fmt
         run: ./scripts/fmt_check.sh
       - name: Generated GPU kernels are fresh (ojas-kernelgen --check)

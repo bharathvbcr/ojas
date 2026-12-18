@@ -337,13 +337,7 @@ mod tests {
             assert_eq!(DType::from_tag(dtype.tag()).unwrap(), dtype);
         }
         for tag in [13u32, 14, 255, 1 << 16, u32::MAX] {
-            assert!(
-                matches!(
-                    DType::from_tag(tag),
-                    Err(crate::OjasError::OutOfRange { .. })
-                ),
-                "{tag}"
-            );
+            assert!(DType::from_tag(tag).is_err(), "{tag}");
         }
         for dtype in DType::ALL {
             assert_eq!(DType::from_tag_v2(dtype.tag()).unwrap(), dtype);

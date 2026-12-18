@@ -244,6 +244,84 @@ fn f16_window_finite(exec: Exec<'_>, bits: &[u16]) -> Result<bool, OjasError> {
     Ok(finite.into_iter().all(|ok| ok))
 }
 
+/// No `NaN` or `+inf` in `values` (`-inf` is permitted).
+fn window_finite_or_neg_inf(exec: Exec<'_>, values: &[f32]) -> Result<bool, OjasError> {
+    let blocks: Vec<&[f32]> = values.chunks(WIDEN_BLOCK).collect();
+    let ok = scoped::map(exec, blocks.len(), |i| {
+        Ok(blocks[i]
+            .iter()
+            .all(|&v| v.is_finite() || v == f32::NEG_INFINITY))
+    })?;
+    Ok(ok.into_iter().all(|v| v))
+}
+
+/// No bf16 `NaN` or `+inf` in `bits` (`-inf` = `0xff80` is permitted).
+fn bf16_window_finite_or_neg_inf(exec: Exec<'_>, bits: &[u16]) -> Result<bool, OjasError> {
+    const EXPONENT: u16 = 0x7f80;
+    const NEG_INF: u16 = 0xff80;
+    let blocks: Vec<&[u16]> = bits.chunks(WIDEN_BLOCK).collect();
+    let ok = scoped::map(exec, blocks.len(), |i| {
+        Ok(blocks[i]
+            .iter()
+            .all(|&b| (b & EXPONENT != EXPONENT) || b == NEG_INF))
+    })?;
+    Ok(ok.into_iter().all(|v| v))
+}
+
+/// No f16 `NaN` or `+inf` in `bits` (`-inf` = `0xfc00` is permitted).
+fn f16_window_finite_or_neg_inf(exec: Exec<'_>, bits: &[u16]) -> Result<bool, OjasError> {
+    const EXPONENT: u16 = 0x7c00;
+    const NEG_INF: u16 = 0xfc00;
+    let blocks: Vec<&[u16]> = bits.chunks(WIDEN_BLOCK).collect();
+    let ok = scoped::map(exec, blocks.len(), |i| {
+        Ok(blocks[i]
+            .iter()
+            .all(|&b| (b & EXPONENT != EXPONENT) || b == NEG_INF))
+    })?;
+    Ok(ok.into_iter().all(|v| v))
+}
+
+/// An attention bias operand (`F32`, `Bf16`, or `F16`): when `allow_neg_inf` is
+/// `false`, identical to [`matmul_operands`]; when `true`, permits `-inf`
+/// entries for key masking while still refusing `NaN` and `+inf` with
+/// [`OjasError::NonFinite`].
+pub(crate) fn bias_operand<'t>(
+    op: &'static str,
+    exec: Exec<'_>,
+    budget: &Budget,
+    t: &'t Tensor,
+    allow_neg_inf: bool,
+) -> Result<Wide<'t>, OjasError> {
+    if !allow_neg_inf {
+        let [w] = matmul_operands(op, exec, budget, [t])?;
+        return Ok(w);
+    }
+    check_layout(op, t, matmul_dtype(t))?;
+    match t.dtype() {
+        DType::Bf16 => {
+            let bits = t.bf16_slice()?;
+            if !bf16_window_finite_or_neg_inf(exec, bits)? {
+                return Err(nonfinite(op));
+            }
+            Ok(Wide::Widened(widen_bf16(exec, budget, bits)?))
+        }
+        DType::F16 => {
+            let bits = t.f16_slice()?;
+            if !f16_window_finite_or_neg_inf(exec, bits)? {
+                return Err(nonfinite(op));
+            }
+            Ok(Wide::Widened(widen_f16(exec, budget, bits)?))
+        }
+        _ => {
+            let vals = t.f32_slice()?;
+            if !window_finite_or_neg_inf(exec, vals)? {
+                return Err(nonfinite(op));
+            }
+            Ok(Wide::Read(vals))
+        }
+    }
+}
+
 /// Check layout and finiteness of every `Bf16` operand in argument order,
 /// returning each tensor's `u16` bits read in place. Nothing is copied or charged.
 pub(crate) fn check_bf16s<'t>(
