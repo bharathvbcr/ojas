@@ -51,7 +51,12 @@ import (
 
 // ojasABIVersion must match OJAS_ABI_VERSION in ojas-capi/src/lib.rs.
 // Bump both whenever an ojas_* C symbol, opcode number, or TLV tag changes.
+// Verified against ojas_abi_version() during package init and engine startup.
 const ojasABIVersion uint32 = 1
+
+// abiVersionFn queries the linked static library's C-ABI version. Replaced in
+// tests to simulate linking a mismatched libgusset.a archive.
+var abiVersionFn = abiVersion
 
 // Opcodes of ojas-capi (ojas-capi/src/engine.rs). Opcode 15 sets the
 // process memory ceiling (SetMemoryCeiling); 16 reads the host profile
@@ -372,7 +377,10 @@ func abiVersion() uint32 {
 
 func checkABIVersion(got uint32) error {
 	if got != ojasABIVersion {
-		return fmt.Errorf("ojas: ABI version mismatch: Go expects %d, Rust library reports %d", ojasABIVersion, got)
+		return fmt.Errorf(
+			"ojas: C-ABI version mismatch: libgusset.a reports ABI %d, Go client expects %d; rebuild libgusset.a or update github.com/bharathvbcr/ojas/go",
+			got, ojasABIVersion,
+		)
 	}
 	return nil
 }
@@ -490,6 +498,9 @@ func refreshMemoryGovernor() {
 }
 
 func engineInit() error {
+	if err := checkABIVersion(abiVersionFn()); err != nil {
+		return err
+	}
 	if C.ojas_engine_init() == 0 {
 		return nil
 	}

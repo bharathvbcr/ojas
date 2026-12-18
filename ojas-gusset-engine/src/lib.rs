@@ -97,9 +97,10 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Ceiling<A> {
 /// Returns the compiled C-ABI and wire protocol version
 /// ([`ojas_capi::OJAS_ABI_VERSION`]).
 ///
-/// Called by Go during package initialization to fail fast when Go and Rust
-/// builds disagree on the `ojas_*` exports, opcode table, or TLV layout.
-/// Does not touch `LAST_ERROR`.
+/// Pure, panic-free, allocation-free, and safe to call before
+/// [`ojas_engine_init`]. Called by Go during package initialization and engine
+/// startup to fail fast when Go and Rust builds disagree on the `ojas_*`
+/// exports, opcode table, or TLV layout. Does not touch `LAST_ERROR`.
 #[no_mangle]
 pub extern "C" fn ojas_abi_version() -> u32 {
     ojas_capi::OJAS_ABI_VERSION
@@ -523,6 +524,7 @@ mod tests {
         let _serial = serial();
         ojas_capi::set_last_error("keep me");
         assert_eq!(ojas_abi_version(), ojas_capi::OJAS_ABI_VERSION);
+        assert!(ojas_abi_version() >= 1);
         assert_eq!(ojas_capi::last_error(), "keep me");
         ojas_capi::clear_last_error();
     }
