@@ -31,6 +31,12 @@
 //! thread count, reduced in ascending chunk order) for passes above
 //! `2 * TASK_WORK`; `sdpa_gq` and the smaller shapes did not move.
 //!
+//! The fifteen `sdpa_*` digests were re-recorded when exact attention score
+//! dot products moved to `f64` accumulation before multiplying by `scale` and
+//! narrowing to `f32`, aligning with CUDA's wider score accumulation so
+//! boundary inputs with raw `q · k > f32::MAX` and finite `(q · k) * scale`
+//! recover identically on CPU and CUDA; no other digest moved.
+//!
 //! Every digest but `ce_loss` is now plain `f32` arithmetic, `sqrt` and
 //! `exp_exact`, so it holds on every platform. `ce_loss` still takes the
 //! log-sum from libm `f32::ln`; it is checked only on Apple silicon, where it
@@ -253,21 +259,21 @@ const GOLDEN: &[(&str, u64)] = &[
     ("muon_m 130x70", 0xf6c65cf8d4c4b1de),
     ("muon_p 97x97", 0xd36ca0970420b395),
     ("muon_m 97x97", 0x79f473d9606dbbc2),
-    ("sdpa_fwd [2, 3, 33, 24]", 0xe99bd019cac5e4ba),
-    ("sdpa_lse [2, 3, 33, 24]", 0x7218eeeaabff1f8e),
-    ("sdpa_gq [2, 3, 33, 24]", 0x021e59535014e38a),
-    ("sdpa_gk [2, 3, 33, 24]", 0x80dfd92d419580fe),
-    ("sdpa_gv [2, 3, 33, 24]", 0x7b39e6ba82d138c6),
-    ("sdpa_fwd [1, 2, 300, 64]", 0x4eea62887d667b58),
-    ("sdpa_lse [1, 2, 300, 64]", 0xb2303c82e11e1a67),
-    ("sdpa_gq [1, 2, 300, 64]", 0x2f4057e424cd36f6),
-    ("sdpa_gk [1, 2, 300, 64]", 0xa150384aedbc9197),
-    ("sdpa_gv [1, 2, 300, 64]", 0x970833fb8a6904bb),
-    ("sdpa_fwd [2, 2, 64, 16]", 0x0ee154d24d440900),
-    ("sdpa_lse [2, 2, 64, 16]", 0x6a9eb7059b4ec9d6),
-    ("sdpa_gq [2, 2, 64, 16]", 0x1d3ea501f5f90084),
-    ("sdpa_gk [2, 2, 64, 16]", 0xe36b4785136a2c4e),
-    ("sdpa_gv [2, 2, 64, 16]", 0xb6ad6baac6cc8a37),
+    ("sdpa_fwd [2, 3, 33, 24]", 0x9dc4b31c8d1bae51),
+    ("sdpa_lse [2, 3, 33, 24]", 0xa54463640255b767),
+    ("sdpa_gq [2, 3, 33, 24]", 0x055bf8c3f065cfe0),
+    ("sdpa_gk [2, 3, 33, 24]", 0x8b1e9914b9646b75),
+    ("sdpa_gv [2, 3, 33, 24]", 0x45530f8351842990),
+    ("sdpa_fwd [1, 2, 300, 64]", 0xdf18964525178925),
+    ("sdpa_lse [1, 2, 300, 64]", 0x369f6c11d3495d3f),
+    ("sdpa_gq [1, 2, 300, 64]", 0x7d02124ae78550cc),
+    ("sdpa_gk [1, 2, 300, 64]", 0xfe50ee1177912657),
+    ("sdpa_gv [1, 2, 300, 64]", 0xe1c8a20095dac472),
+    ("sdpa_fwd [2, 2, 64, 16]", 0x6d561df51b3c518d),
+    ("sdpa_lse [2, 2, 64, 16]", 0xe2c8dd3637cbf4ac),
+    ("sdpa_gq [2, 2, 64, 16]", 0x336b3533af1e12ae),
+    ("sdpa_gk [2, 2, 64, 16]", 0x45c2cae70a12ebca),
+    ("sdpa_gv [2, 2, 64, 16]", 0x2aa81a7a49b740cb),
     ("rms_fwd", 0xabd4e1316a27eb03),
     ("rms_gx", 0xc9443895dbb5a0be),
     ("rms_gw", 0x4f69a30da2e929e3),

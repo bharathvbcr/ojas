@@ -304,20 +304,22 @@ pub(crate) fn score_range(
         end: keys,
     } = keys;
     while j + 8 <= keys {
-        let mut acc = [0.0f32; 8];
+        let mut acc = [0.0f64; 8];
         for (lane, &qv) in packed.chunks_exact(time).zip(q_row) {
+            let qv = f64::from(qv);
             let tile = &lane[j..j + 8];
-            acc[0] += qv * tile[0];
-            acc[1] += qv * tile[1];
-            acc[2] += qv * tile[2];
-            acc[3] += qv * tile[3];
-            acc[4] += qv * tile[4];
-            acc[5] += qv * tile[5];
-            acc[6] += qv * tile[6];
-            acc[7] += qv * tile[7];
+            acc[0] += qv * f64::from(tile[0]);
+            acc[1] += qv * f64::from(tile[1]);
+            acc[2] += qv * f64::from(tile[2]);
+            acc[3] += qv * f64::from(tile[3]);
+            acc[4] += qv * f64::from(tile[4]);
+            acc[5] += qv * f64::from(tile[5]);
+            acc[6] += qv * f64::from(tile[6]);
+            acc[7] += qv * f64::from(tile[7]);
         }
+        let scale64 = f64::from(scale);
         for lane in 0..8 {
-            let score = acc[lane] * scale;
+            let score = (acc[lane] * scale64) as f32;
             if !score.is_finite() {
                 return Err(nonfinite(op));
             }
@@ -325,12 +327,13 @@ pub(crate) fn score_range(
         }
         j += 8;
     }
+    let scale64 = f64::from(scale);
     while j < keys {
-        let mut dot = 0.0f32;
+        let mut dot = 0.0f64;
         for (lane, &qv) in packed.chunks_exact(time).zip(q_row) {
-            dot += qv * lane[j];
+            dot += f64::from(qv) * f64::from(lane[j]);
         }
-        let score = dot * scale;
+        let score = (dot * scale64) as f32;
         if !score.is_finite() {
             return Err(nonfinite(op));
         }
@@ -358,8 +361,9 @@ pub(crate) fn score_rows(
         start: mut j,
         end: keys,
     } = keys;
-    let mut emit = |j: usize, dot: f32| {
-        let score = dot * scale;
+    let scale64 = f64::from(scale);
+    let mut emit = |j: usize, dot: f64| {
+        let score = (dot * scale64) as f32;
         if !score.is_finite() {
             return Err(nonfinite(op));
         }
@@ -368,10 +372,11 @@ pub(crate) fn score_rows(
     };
     while j + 8 <= keys {
         let rows: [&[f32]; 8] = std::array::from_fn(|lane| strided_row(k, j + lane, dim, stride));
-        let mut acc = [0.0f32; 8];
+        let mut acc = [0.0f64; 8];
         for (d, &qv) in q_row.iter().enumerate() {
+            let qv = f64::from(qv);
             for lane in 0..8 {
-                acc[lane] += qv * rows[lane][d];
+                acc[lane] += qv * f64::from(rows[lane][d]);
             }
         }
         for (lane, dot) in acc.into_iter().enumerate() {
@@ -380,7 +385,7 @@ pub(crate) fn score_rows(
         j += 8;
     }
     while j < keys {
-        emit(j, dot_up(q_row, strided_row(k, j, dim, stride)))?;
+        emit(j, dot_up_f64(q_row, strided_row(k, j, dim, stride)))?;
         j += 1;
     }
     Ok(())
@@ -696,8 +701,9 @@ fn backward_rows(
         if !(row_lse.is_finite() && expected.is_finite()) {
             return Err(nonfinite(op));
         }
+        let scale64 = f64::from(scale);
         for j in keys.clone() {
-            let score = dot_up(q_row, row(k, j, dim)) * scale;
+            let score = (dot_up_f64(q_row, row(k, j, dim)) * scale64) as f32;
             if !score.is_finite() {
                 return Err(nonfinite(op));
             }
@@ -740,6 +746,16 @@ fn dot_up(a: &[f32], b: &[f32]) -> f32 {
     let mut acc = 0.0f32;
     for (x, y) in a.iter().zip(b) {
         acc += *x * *y;
+    }
+    acc
+}
+
+/// Sum `f64::from(a[d]) * f64::from(b[d])` for `d` from 0 upward so raw
+/// attention dot products do not overflow `f32` before scaling.
+pub(crate) fn dot_up_f64(a: &[f32], b: &[f32]) -> f64 {
+    let mut acc = 0.0f64;
+    for (x, y) in a.iter().zip(b) {
+        acc += f64::from(*x) * f64::from(*y);
     }
     acc
 }
