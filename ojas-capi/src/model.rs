@@ -189,6 +189,9 @@ pub struct ModelState {
     /// Set when a training step invalidates an open decoder so subsequent
     /// decoder operations report the cause clearly.
     pub decoder_invalidated: bool,
+    /// Compiled workloads (scoring, BCE, DPO) attached to this model, declared
+    /// before `lease` so their device tensors drop before the ceiling lease.
+    pub workloads: crate::workload::WorkloadTable,
     pub tokenizer: Option<Bpe>,
     pub slot: Arc<CancelSlot>,
     /// Declared last so it drops after the engine has released its charge:
@@ -470,6 +473,7 @@ pub fn state_on(
         engine,
         decoder: None,
         decoder_invalidated: false,
+        workloads: crate::workload::WorkloadTable::default(),
         tokenizer: None,
         slot,
         lease,

@@ -51,33 +51,65 @@ import (
 
 // ojasABIVersion must match OJAS_ABI_VERSION in ojas-capi/src/lib.rs.
 // Bump both whenever an ojas_* C symbol, opcode number, or TLV tag changes.
-const ojasABIVersion uint32 = 1
+const ojasABIVersion uint32 = 2
 
 // Opcodes of ojas-capi (ojas-capi/src/engine.rs). Opcode 15 sets the
 // process memory ceiling (SetMemoryCeiling); 16 reads the host profile
-// (SystemProfile). Opcode 2 (the payload-only Step) and opcode 5 (the
-// former test-only panic opcode) are retired and not reused.
+// (SystemProfile); 23 dispatches control-plane setters and CUDA device
+// profiling (OP_CONTROL); 24 and 25 compile and run versioned workload
+// manifests (OP_WORKLOAD_OPEN, OP_WORKLOAD_RUN). Opcode 2 (the payload-only
+// Step) and opcode 5 (the former test-only panic opcode) are retired and not
+// reused.
 const (
-	opLoad                   uint32 = 1
-	opGenerate               uint32 = 3
-	opFree                   uint32 = 4
-	opNew                    uint32 = 6
-	opTrainOpen              uint32 = 7
-	opTrainStep              uint32 = 8
-	opSave                   uint32 = 9
-	opResume                 uint32 = 10
-	opTokenizer              uint32 = 11
-	opTokenize               uint32 = 12
-	opSample                 uint32 = 13
-	opInspect                uint32 = 14
-	opSetCeiling             uint32 = 15
-	opSystemProfile          uint32 = 16
-	opDecoderOpen            uint32 = 17
-	opDecoderStep            uint32 = 18
-	opDecoderLen             uint32 = 19
-	opDecoderTrunc           uint32 = 20
-	opDecoderReset           uint32 = 21
-	opDecoderClose           uint32 = 22
+	opLoad          uint32 = 1
+	opGenerate      uint32 = 3
+	opFree          uint32 = 4
+	opNew           uint32 = 6
+	opTrainOpen     uint32 = 7
+	opTrainStep     uint32 = 8
+	opSave          uint32 = 9
+	opResume        uint32 = 10
+	opTokenizer     uint32 = 11
+	opTokenize      uint32 = 12
+	opSample        uint32 = 13
+	opInspect       uint32 = 14
+	opSetCeiling    uint32 = 15
+	opSystemProfile uint32 = 16
+	opDecoderOpen   uint32 = 17
+	opDecoderStep   uint32 = 18
+	opDecoderLen    uint32 = 19
+	opDecoderTrunc  uint32 = 20
+	opDecoderReset  uint32 = 21
+	opDecoderClose  uint32 = 22
+	opControl       uint32 = 23
+	opWorkloadOpen  uint32 = 24
+	opWorkloadRun   uint32 = 25
+
+	controlSetModelRoot    uint32 = 1
+	controlSetPluginRoot   uint32 = 2
+	controlSetCUDAPlugin   uint32 = 3
+	controlClearCUDAPlugin uint32 = 4
+	controlProfileCUDA     uint32 = 5
+
+	workloadManifestVersion uint32 = 1
+	workloadKindScoring     uint32 = 1
+	workloadKindBCETrain    uint32 = 2
+	workloadKindDPOTrain    uint32 = 3
+	workloadKindGRPO        uint32 = 4
+
+	workloadActionRun        uint32 = 1
+	workloadActionToggleLoRA uint32 = 2
+	workloadActionClose      uint32 = 3
+
+	scoreOutputLogits   uint32 = 1
+	scoreOutputLogProbs uint32 = 2
+	scoreOutputBoth     uint32 = 3
+
+	bcePoolLastToken uint32 = 0
+	bcePoolPerToken  uint32 = 1
+
+	graphFlagRecursive       uint32 = 1 << 0
+	graphFlagGRPORollout     uint32 = 1 << 1
 	genLogits                uint32 = 1
 	stepSampled              uint32 = 0
 	stepTokens               uint32 = 1
@@ -179,6 +211,33 @@ const (
 	tagStop        uint32 = 54
 	tagPrompt      uint32 = 55
 	tagCapacity    uint32 = 56
+
+	tagWorkloadMaxBatch       uint32 = 70
+	tagWorkloadMaxSeq         uint32 = 71
+	tagWorkloadOutputMode     uint32 = 72
+	tagWorkloadUse4DMask      uint32 = 73
+	tagWorkloadPrefixSharing  uint32 = 74
+	tagWorkloadLoRARank       uint32 = 75
+	tagWorkloadLoRAAlpha      uint32 = 76
+	tagWorkloadLoRADropout    uint32 = 77
+	tagWorkloadLoRAEnabled    uint32 = 78
+	tagWorkloadLR             uint32 = 79
+	tagWorkloadWeightDecay    uint32 = 80
+	tagWorkloadBeta           uint32 = 81
+	tagWorkloadTokens         uint32 = 82
+	tagWorkloadPrefixTokens   uint32 = 83
+	tagWorkloadMask4D         uint32 = 84
+	tagWorkloadMaskShape      uint32 = 85
+	tagWorkloadTargets        uint32 = 86
+	tagWorkloadWeights        uint32 = 87
+	tagWorkloadChosenTokens   uint32 = 88
+	tagWorkloadRejectedTokens uint32 = 89
+	tagWorkloadChosenSeq      uint32 = 90
+	tagWorkloadRejectedSeq    uint32 = 91
+	tagWorkloadPromptLen      uint32 = 92
+	tagWorkloadSaveDir        uint32 = 93
+	tagWorkloadGraphFlags     uint32 = 94
+	tagWorkloadPooling        uint32 = 95
 )
 
 // record writes one option record: count u32, then tag u32, len u32, value
@@ -220,6 +279,14 @@ func (r *record) u32s(tag uint32, v []uint32) *record {
 	b := make([]byte, 0, 4*len(v))
 	for _, x := range v {
 		b = binary.LittleEndian.AppendUint32(b, x)
+	}
+	return r.raw(tag, b)
+}
+
+func (r *record) f32s(tag uint32, v []float32) *record {
+	b := make([]byte, 0, 4*len(v))
+	for _, x := range v {
+		b = binary.LittleEndian.AppendUint32(b, math.Float32bits(x))
 	}
 	return r.raw(tag, b)
 }

@@ -64,23 +64,30 @@ import (
 )
 
 // SetModelRoot is the directory every relative path is resolved under.
+// Dispatched via OP_CONTROL inside the Gusset worker pool so ctx cancellation
+// and deadlines are honored.
 func SetModelRoot(ctx context.Context, dir string) error {
 	if ctx == nil {
 		return errors.New("ojas: nil context")
 	}
-	return setRoot(dir)
+	payload := new(record).str(tagPath, dir).bytes(binary.LittleEndian.AppendUint32(nil, controlSetModelRoot))
+	_, err := callEngine(ctx, opControl, payload)
+	return err
 }
 
 // SetPluginRoot configures the trusted root directory from which dynamic
 // backend plugins (such as libojas_cuda.so / libojas_cuda.dylib) may be
 // loaded. Relative plugin paths passed to SetCUDAPlugin are resolved strictly
 // under this directory with O_NOFOLLOW identity checks; absolute paths,
-// parent traversals (..), and symlinks are refused.
+// parent traversals (..), and symlinks are refused. Dispatched via OP_CONTROL
+// inside the Gusset worker pool so ctx cancellation and deadlines are honored.
 func SetPluginRoot(ctx context.Context, dir string) error {
 	if ctx == nil {
 		return errors.New("ojas: nil context")
 	}
-	return setPluginRoot(dir)
+	payload := new(record).str(tagPath, dir).bytes(binary.LittleEndian.AppendUint32(nil, controlSetPluginRoot))
+	_, err := callEngine(ctx, opControl, payload)
+	return err
 }
 
 // SetCUDAPlugin resolves relPath under SetPluginRoot's directory, verifies its
@@ -89,20 +96,28 @@ func SetPluginRoot(ctx context.Context, dir string) error {
 // struct layout, device code, and contract hash), caches the handle, and
 // activates it for DeviceCUDA sessions. On any path, loader, or ABI mismatch
 // error, no plugin is activated and existing state is left unchanged.
+// Dispatched via OP_CONTROL inside the Gusset worker pool so ctx cancellation
+// and deadlines are honored.
 func SetCUDAPlugin(ctx context.Context, relPath string) error {
 	if ctx == nil {
 		return errors.New("ojas: nil context")
 	}
-	return setCUDAPlugin(relPath)
+	payload := new(record).str(tagPath, relPath).bytes(binary.LittleEndian.AppendUint32(nil, controlSetCUDAPlugin))
+	_, err := callEngine(ctx, opControl, payload)
+	return err
 }
 
 // ClearCUDAPlugin deactivates the currently active CUDA plugin so subsequent
 // DeviceCUDA sessions fail closed until a compatible plugin is configured.
+// Dispatched via OP_CONTROL inside the Gusset worker pool so ctx cancellation
+// and deadlines are honored.
 func ClearCUDAPlugin(ctx context.Context) error {
 	if ctx == nil {
 		return errors.New("ojas: nil context")
 	}
-	return clearCUDAPlugin()
+	payload := new(record).bytes(binary.LittleEndian.AppendUint32(nil, controlClearCUDAPlugin))
+	_, err := callEngine(ctx, opControl, payload)
+	return err
 }
 
 // Device selectors for LoadOptions.Device.

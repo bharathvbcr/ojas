@@ -103,6 +103,8 @@ pub enum Kind {
     Bytes32,
     /// A whole number of little-endian `u32`s.
     U32s,
+    /// A whole number of little-endian `f32`s.
+    F32s,
 }
 
 /// A parsed option record: each accepted tag at most once.
@@ -133,7 +135,7 @@ impl<'a> Fields<'a> {
                 Kind::U32 | Kind::F32 => len == 4,
                 Kind::U64 | Kind::F64 => len == 8,
                 Kind::Bytes32 => len == 32,
-                Kind::U32s => len.is_multiple_of(4),
+                Kind::U32s | Kind::F32s => len.is_multiple_of(4),
                 Kind::Str => {
                     if len > MAX_STR {
                         return Err(format!("shape: {name} exceeds {MAX_STR} bytes"));
@@ -204,6 +206,17 @@ impl<'a> Fields<'a> {
                 .collect()
         })
     }
+
+    pub fn f32s(&self, tag: u32) -> Option<Vec<f32>> {
+        self.raw(tag, Kind::F32s).map(|(_, b)| {
+            b.as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(f32::from_le_bytes)
+                .collect()
+        })
+    }
 }
 
 /// `value`, or the error that the required field `tag` is missing.
@@ -263,6 +276,33 @@ pub mod tag {
     pub const STOP: u32 = 54;
     pub const PROMPT: u32 = 55;
     pub const CAPACITY: u32 = 56;
+
+    pub const WORKLOAD_MAX_BATCH: u32 = 70;
+    pub const WORKLOAD_MAX_SEQ: u32 = 71;
+    pub const WORKLOAD_OUTPUT_MODE: u32 = 72;
+    pub const WORKLOAD_USE_4D_MASK: u32 = 73;
+    pub const WORKLOAD_PREFIX_SHARING: u32 = 74;
+    pub const WORKLOAD_LORA_RANK: u32 = 75;
+    pub const WORKLOAD_LORA_ALPHA: u32 = 76;
+    pub const WORKLOAD_LORA_DROPOUT: u32 = 77;
+    pub const WORKLOAD_LORA_ENABLED: u32 = 78;
+    pub const WORKLOAD_LR: u32 = 79;
+    pub const WORKLOAD_WEIGHT_DECAY: u32 = 80;
+    pub const WORKLOAD_BETA: u32 = 81;
+    pub const WORKLOAD_TOKENS: u32 = 82;
+    pub const WORKLOAD_PREFIX_TOKENS: u32 = 83;
+    pub const WORKLOAD_MASK_4D: u32 = 84;
+    pub const WORKLOAD_MASK_SHAPE: u32 = 85;
+    pub const WORKLOAD_TARGETS: u32 = 86;
+    pub const WORKLOAD_WEIGHTS: u32 = 87;
+    pub const WORKLOAD_CHOSEN_TOKENS: u32 = 88;
+    pub const WORKLOAD_REJECTED_TOKENS: u32 = 89;
+    pub const WORKLOAD_CHOSEN_SEQ: u32 = 90;
+    pub const WORKLOAD_REJECTED_SEQ: u32 = 91;
+    pub const WORKLOAD_PROMPT_LEN: u32 = 92;
+    pub const WORKLOAD_SAVE_DIR: u32 = 93;
+    pub const WORKLOAD_GRAPH_FLAGS: u32 = 94;
+    pub const WORKLOAD_POOLING: u32 = 95;
 }
 
 const TAG_NAMES: &[(u32, &str)] = &[
@@ -308,6 +348,32 @@ const TAG_NAMES: &[(u32, &str)] = &[
     (tag::STOP, "stop"),
     (tag::PROMPT, "prompt"),
     (tag::CAPACITY, "capacity"),
+    (tag::WORKLOAD_MAX_BATCH, "max_batch"),
+    (tag::WORKLOAD_MAX_SEQ, "max_seq"),
+    (tag::WORKLOAD_OUTPUT_MODE, "output_mode"),
+    (tag::WORKLOAD_USE_4D_MASK, "use_4d_mask"),
+    (tag::WORKLOAD_PREFIX_SHARING, "prefix_sharing"),
+    (tag::WORKLOAD_LORA_RANK, "lora_rank"),
+    (tag::WORKLOAD_LORA_ALPHA, "lora_alpha"),
+    (tag::WORKLOAD_LORA_DROPOUT, "lora_dropout"),
+    (tag::WORKLOAD_LORA_ENABLED, "lora_enabled"),
+    (tag::WORKLOAD_LR, "lr"),
+    (tag::WORKLOAD_WEIGHT_DECAY, "weight_decay"),
+    (tag::WORKLOAD_BETA, "beta"),
+    (tag::WORKLOAD_TOKENS, "tokens"),
+    (tag::WORKLOAD_PREFIX_TOKENS, "prefix_tokens"),
+    (tag::WORKLOAD_MASK_4D, "mask_4d"),
+    (tag::WORKLOAD_MASK_SHAPE, "mask_shape"),
+    (tag::WORKLOAD_TARGETS, "targets"),
+    (tag::WORKLOAD_WEIGHTS, "weights"),
+    (tag::WORKLOAD_CHOSEN_TOKENS, "chosen_tokens"),
+    (tag::WORKLOAD_REJECTED_TOKENS, "rejected_tokens"),
+    (tag::WORKLOAD_CHOSEN_SEQ, "chosen_seq"),
+    (tag::WORKLOAD_REJECTED_SEQ, "rejected_seq"),
+    (tag::WORKLOAD_PROMPT_LEN, "prompt_len"),
+    (tag::WORKLOAD_SAVE_DIR, "save_dir"),
+    (tag::WORKLOAD_GRAPH_FLAGS, "graph_flags"),
+    (tag::WORKLOAD_POOLING, "pooling"),
 ];
 
 /// The `(tag, name, kind)` of `tag`, for an opcode's allow-list.
@@ -360,6 +426,11 @@ impl Writer {
     }
 
     pub fn u32s(self, tag: u32, v: &[u32]) -> Self {
+        let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+        self.raw(tag, &bytes)
+    }
+
+    pub fn f32s(self, tag: u32, v: &[f32]) -> Self {
         let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
         self.raw(tag, &bytes)
     }

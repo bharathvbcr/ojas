@@ -95,8 +95,15 @@ pub const OP_DECODER_TRUNCATE: u32 = 20;
 pub const OP_DECODER_RESET: u32 = 21;
 /// Close a session's open decoder and release its KV-cache memory.
 pub const OP_DECODER_CLOSE: u32 = 22;
+/// Unified control-plane opcode: model/plugin root setters, CUDA plugin
+/// activation/clear, and `DeviceCUDA` memory profiling inside the Gusset pool.
+pub const OP_CONTROL: u32 = 23;
+/// Compile and validate a versioned TLV workload manifest (scoring, BCE, DPO).
+pub const OP_WORKLOAD_OPEN: u32 = 24;
+/// Execute a batch/step, toggle LoRA, or close a compiled workload handle.
+pub const OP_WORKLOAD_RUN: u32 = 25;
 
-const OPCODES: [u32; 20] = [
+const OPCODES: [u32; 23] = [
     OP_LOAD,
     OP_GENERATE,
     OP_FREE,
@@ -117,6 +124,9 @@ const OPCODES: [u32; 20] = [
     OP_DECODER_TRUNCATE,
     OP_DECODER_RESET,
     OP_DECODER_CLOSE,
+    OP_CONTROL,
+    OP_WORKLOAD_OPEN,
+    OP_WORKLOAD_RUN,
 ];
 
 /// Executes or returns install engine.
@@ -165,7 +175,7 @@ pub(crate) fn session_result(session: session::Session) -> Vec<u8> {
 /// Calls that allocate model-sized memory. Under critical memory pressure
 /// they are refused before any work; FREE, SAVE and the queries still run,
 /// so a host can always release memory and checkpoint.
-const ALLOCATING_OPS: [u32; 8] = [
+const ALLOCATING_OPS: [u32; 10] = [
     OP_LOAD,
     OP_NEW,
     OP_TRAIN_OPEN,
@@ -174,6 +184,8 @@ const ALLOCATING_OPS: [u32; 8] = [
     OP_SAMPLE,
     OP_GENERATE,
     OP_DECODER_OPEN,
+    OP_WORKLOAD_OPEN,
+    OP_WORKLOAD_RUN,
 ];
 
 /// Refuse `opcode` when it allocates and the kernel reports critical
@@ -231,6 +243,9 @@ fn dispatch_bytes(ctx: &JobContext, input: &[u8]) -> Result<Vec<u8>, String> {
         }
         OP_DECODER_RESET => generate::decoder_reset_request(input, check).map(|()| Vec::new()),
         OP_DECODER_CLOSE => generate::decoder_close_request(input, check).map(|()| Vec::new()),
+        OP_CONTROL => crate::control::control_request(input, check),
+        OP_WORKLOAD_OPEN => crate::workload::open_request(input, check),
+        OP_WORKLOAD_RUN => crate::workload::run_request(input, check),
         other => Err(format!("unknown opcode {other}")),
     }
 }

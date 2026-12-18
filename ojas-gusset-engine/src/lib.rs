@@ -497,7 +497,7 @@ mod tests {
     }
 
     /// Every opcode `ojas_engine_init` installs.
-    const OPCODES: [u32; 14] = [
+    const OPCODES: [u32; 17] = [
         ojas_capi::OP_LOAD,
         ojas_capi::OP_GENERATE,
         ojas_capi::OP_FREE,
@@ -512,6 +512,9 @@ mod tests {
         ojas_capi::OP_INSPECT,
         ojas_capi::OP_SET_MEMORY_CEILING,
         ojas_capi::OP_SYSTEM_PROFILE,
+        ojas_capi::OP_CONTROL,
+        ojas_capi::OP_WORKLOAD_OPEN,
+        ojas_capi::OP_WORKLOAD_RUN,
     ];
 
     /// `opcode` is registered with gusset, found by asking to register it: a

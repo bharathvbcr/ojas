@@ -190,6 +190,31 @@ fn probe_device(
     }
 }
 
+/// Probe CUDA device memory via a registered [`crate::ExternalDeviceProvider`]
+/// or active dynamic CUDA plugin (`ojas_plugin_memory_probe`), polling `check`
+/// while opening on a short-lived thread. Fails closed with [`crate::cuda_refused`]
+/// when neither is configured.
+pub fn profile_cuda_request(caller: u64, mut check: Check) -> Result<Vec<u8>, String> {
+    if caller == 0 {
+        return Err("system profile: budget is 0 bytes".to_string());
+    }
+    check()?;
+    let budget = ojas_core::Budget::new(caller);
+    let opened = if let Some(provider) =
+        crate::external::external_provider(crate::load::DEVICE_CUDA)
+    {
+        let backend = crate::owner::open_external(std::sync::Arc::clone(&provider), budget, check)?;
+        model::Opened::External { backend, provider }
+    } else if crate::plugin::has_cuda_plugin() {
+        let backend = crate::owner::open_cuda_plugin(budget, check)?;
+        model::Opened::CudaPlugin(backend)
+    } else {
+        return Err(crate::cuda_refused());
+    };
+    let device = model::device_probe(&opened)?.map(|p| (p, crate::load::DEVICE_CUDA));
+    Ok(encode_profile_with_device(caller, 0, device))
+}
+
 /// Empty plans against `u64::MAX`, which reports the host limits alone.
 pub fn profile_request(input: &[u8], check: Check) -> Result<Vec<u8>, String> {
     let mut r = crate::wire::Reader::new(input);
@@ -211,6 +236,14 @@ pub fn profile_request(input: &[u8], check: Check) -> Result<Vec<u8>, String> {
         return Err("system profile: budget is 0 bytes".to_string());
     }
     let device = probe_device(flags, caller, check)?;
+    Ok(encode_profile_with_device(caller, flags, device))
+}
+
+fn encode_profile_with_device(
+    caller: u64,
+    flags: u32,
+    device: Option<(DeviceProbe, u32)>,
+) -> Vec<u8> {
     let profile = probe_system();
     let mut plan = match &device {
         Some((probe, _)) => model::device_plan(caller, probe, &profile),
@@ -301,7 +334,7 @@ pub fn profile_request(input: &[u8], check: Check) -> Result<Vec<u8>, String> {
         out.push(known);
         out.extend_from_slice(&value.to_le_bytes());
     }
-    Ok(out)
+    out
 }
 
 #[cfg(test)]

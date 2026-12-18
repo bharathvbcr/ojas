@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod control;
 mod engine;
 mod external;
 mod gate;
@@ -30,12 +31,18 @@ mod session;
 mod tokenize;
 mod train;
 mod wire;
+mod workload;
 
+pub use control::{
+    CONTROL_CLEAR_CUDA_PLUGIN, CONTROL_PROFILE_CUDA, CONTROL_SET_CUDA_PLUGIN,
+    CONTROL_SET_MODEL_ROOT, CONTROL_SET_PLUGIN_ROOT,
+};
 pub use engine::{
-    dispatch, install_engine, OP_DECODER_CLOSE, OP_DECODER_LEN, OP_DECODER_OPEN, OP_DECODER_RESET,
-    OP_DECODER_STEP, OP_DECODER_TRUNCATE, OP_FREE, OP_GENERATE, OP_INSPECT, OP_LOAD, OP_NEW,
-    OP_RESUME, OP_SAMPLE, OP_SAVE, OP_SET_MEMORY_CEILING, OP_STEP_RETIRED, OP_SYSTEM_PROFILE,
-    OP_TOKENIZE, OP_TOKENIZER, OP_TRAIN_OPEN, OP_TRAIN_STEP,
+    dispatch, install_engine, OP_CONTROL, OP_DECODER_CLOSE, OP_DECODER_LEN, OP_DECODER_OPEN,
+    OP_DECODER_RESET, OP_DECODER_STEP, OP_DECODER_TRUNCATE, OP_FREE, OP_GENERATE, OP_INSPECT,
+    OP_LOAD, OP_NEW, OP_RESUME, OP_SAMPLE, OP_SAVE, OP_SET_MEMORY_CEILING, OP_STEP_RETIRED,
+    OP_SYSTEM_PROFILE, OP_TOKENIZE, OP_TOKENIZER, OP_TRAIN_OPEN, OP_TRAIN_STEP, OP_WORKLOAD_OPEN,
+    OP_WORKLOAD_RUN,
 };
 pub use external::{
     register_external_device_provider, unregister_external_device_provider, ExternalDeviceProvider,
@@ -57,6 +64,12 @@ pub use session::{
     clear_last_error, clear_sessions, last_error, memory_ceiling, reset_sessions, session_count,
     set_last_error, set_memory_ceiling, set_model_root, take_last_error, try_free, DeviceKind,
     Session, DEFAULT_MEMORY_CEILING_BYTES,
+};
+pub use workload::{
+    BCE_POOL_LAST_TOKEN, BCE_POOL_PER_TOKEN, GRAPH_FLAG_GRPO_ROLLOUT, GRAPH_FLAG_RECURSIVE,
+    SCORE_OUTPUT_BOTH, SCORE_OUTPUT_LOGITS, SCORE_OUTPUT_LOG_PROBS, WORKLOAD_ACTION_CLOSE,
+    WORKLOAD_ACTION_RUN, WORKLOAD_ACTION_TOGGLE_LORA, WORKLOAD_KIND_BCE_TRAIN,
+    WORKLOAD_KIND_DPO_TRAIN, WORKLOAD_KIND_GRPO, WORKLOAD_KIND_SCORING, WORKLOAD_MANIFEST_VERSION,
 };
 
 /// The in-band kinds the Go side maps to sentinel errors (`go/ffi.go`).
@@ -432,7 +445,7 @@ pub const SESSION_CAP: usize = session::SESSION_CAP;
 /// package initialization (`go/ffi.go`) via `ojas_abi_version()` and panics
 /// on mismatch. Bump this value whenever an `ojas_*` C symbol, opcode number,
 /// or TLV tag changes.
-pub const OJAS_ABI_VERSION: u32 = 1;
+pub const OJAS_ABI_VERSION: u32 = 2;
 
 #[cfg(test)]
 mod adversarial_tests;

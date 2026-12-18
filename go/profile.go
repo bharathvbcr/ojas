@@ -175,12 +175,24 @@ func SystemProfile(ctx context.Context, budget uint64, measureBandwidth bool) (P
 
 // DeviceProfile is SystemProfile planned against a device's own memory
 // probe, as a load on that device plans its session budget: device is
-// DeviceMetal or DeviceWgpu. The engine opens the device on a short-lived
-// thread (ctx cancels the wait), reads what it reports, and closes it; the
-// device fields say which probe was used and the room it reported. budget 0
-// asks for the host and device limits alone. A device that does not open
-// returns a *RefusalError matching ErrDeviceUnavailable, never a CPU profile.
+// DeviceMetal, DeviceWgpu, or DeviceCUDA. The engine opens the device on a
+// short-lived thread (ctx cancels the wait), reads what it reports, and closes
+// it; the device fields say which probe was used and the room it reported.
+// budget 0 asks for the host and device limits alone. A device that does not
+// open returns a *RefusalError matching ErrDeviceUnavailable, never a CPU
+// profile.
 func DeviceProfile(ctx context.Context, budget uint64, device uint32) (Profile, error) {
+	if device == DeviceCUDA {
+		if budget == 0 {
+			budget = ^uint64(0)
+		}
+		payload := new(record).u64(tagBudget, budget).bytes(binary.LittleEndian.AppendUint32(nil, controlProfileCUDA))
+		out, err := callEngine(ctx, opControl, payload)
+		if err != nil {
+			return Profile{}, err
+		}
+		return decodeProfile(out)
+	}
 	var flag uint32
 	switch device {
 	case DeviceMetal:
@@ -188,7 +200,7 @@ func DeviceProfile(ctx context.Context, budget uint64, device uint32) (Profile, 
 	case DeviceWgpu:
 		flag = flagDeviceWgpu
 	default:
-		return Profile{}, fmt.Errorf("device profile: device %d has no memory probe; use DeviceMetal or DeviceWgpu", device)
+		return Profile{}, fmt.Errorf("device profile: device %d has no memory probe; use DeviceMetal, DeviceWgpu, or DeviceCUDA", device)
 	}
 	if budget == 0 {
 		budget = ^uint64(0)
@@ -261,7 +273,7 @@ func decodeProfile(out []byte) (Profile, error) {
 			return Profile{}, fmt.Errorf("system profile: field %d is a flag, got %d", i, r[i].Value)
 		}
 	}
-	if p := r[20]; p.Known && p.Value != uint64(DeviceMetal) && p.Value != uint64(DeviceWgpu) {
+	if p := r[20]; p.Known && p.Value != uint64(DeviceMetal) && p.Value != uint64(DeviceWgpu) && p.Value != uint64(DeviceCUDA) {
 		return Profile{}, fmt.Errorf("system profile: probe device %d", p.Value)
 	}
 	return Profile{

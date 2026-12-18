@@ -575,6 +575,7 @@ name = "ojas-capi"
 version = "0.1.0"
 dependencies = [
  "gusset",
+ "ojas-autograd",
  "ojas-core",
  "ojas-cpu",
  "ojas-data",
