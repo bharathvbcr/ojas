@@ -478,6 +478,7 @@ const NLL_B: Op = Op(149);
 const PAGED_KVCB: Op = Op(150);
 const LOG_SIGMOID_F: Op = Op(151);
 const LOG_SIGMOID_B: Op = Op(152);
+const CACHED_ATTN_MASKED: Op = Op(153);
 
 const fn k(module: WgslModule, entry: &'static str, slots: &'static [Slot]) -> Kernel {
     Kernel {
@@ -5808,7 +5809,7 @@ impl BackendModule for WgpuBackend {
         window: Option<usize>,
         mask: Option<&Tensor>,
     ) -> Result<Tensor, OjasError> {
-        let op = Op((OP_NAMES.len() - 1) as u32);
+        let op = CACHED_ATTN_MASKED;
         let (dims, _) = ojas_core::shapes::cached_attention_masked_dims(
             q, k_cache, v_cache, kv_len, window, mask,
         )?;
