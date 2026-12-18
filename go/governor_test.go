@@ -172,6 +172,26 @@ func TestBufferBudgetRefusesAQueuedNewBuffer(t *testing.T) {
 }
 
 func TestBufferBudgetUnifiedBackpressureAndRustCap(t *testing.T) {
+	// Direct ErrBufferBudget errors always survive annotateEngineError.
+	if got := annotateEngineError(gusset.ErrBufferBudget); !errors.Is(got, gusset.ErrBufferBudget) {
+		t.Fatalf("annotateEngineError dropped gusset.ErrBufferBudget: %v", got)
+	}
+
+	// Detect whether the linked gusset checkout includes unified per-handle
+	// buffer budget governance (bharathvbcr/gusset#165): on gusset@main prior
+	// to #165, Rust-side budget exhaustion errors and Submit admission
+	// backpressure do not exist yet.
+	rustBudgetErr := &gusset.Error{Code: 1, Msg: "handle buffer budget exhausted; Free buffers before allocating more"}
+	if !errors.Is(rustBudgetErr, gusset.ErrBufferBudget) {
+		t.Skip("linked gusset does not include unified buffer budget governance (bharathvbcr/gusset#165)")
+	}
+
+	// A Rust-originated buffer budget error retains gusset.ErrBufferBudget
+	// through annotateEngineError.
+	if got := annotateEngineError(rustBudgetErr); !errors.Is(got, gusset.ErrBufferBudget) {
+		t.Fatalf("annotateEngineError dropped gusset.ErrBufferBudget: %v", got)
+	}
+
 	if err := Close(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -213,13 +233,6 @@ func TestBufferBudgetUnifiedBackpressureAndRustCap(t *testing.T) {
 	// Once released, engine calls proceed normally.
 	if _, err := SystemProfile(context.Background(), 0, false); err != nil {
 		t.Fatalf("SystemProfile after freeing buffer failed: %v", err)
-	}
-
-	// A Rust-originated buffer budget error retains gusset.ErrBufferBudget
-	// through annotateEngineError.
-	rustBudgetErr := &gusset.Error{Code: 1, Msg: "handle buffer budget exhausted; Free buffers before allocating more"}
-	if got := annotateEngineError(rustBudgetErr); !errors.Is(got, gusset.ErrBufferBudget) {
-		t.Fatalf("annotateEngineError dropped gusset.ErrBufferBudget: %v", got)
 	}
 }
 
