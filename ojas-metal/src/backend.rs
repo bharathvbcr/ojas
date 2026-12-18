@@ -7043,15 +7043,13 @@ impl BackendModule for MetalBackend {
         const OP: &str = "dequant_affine_bf16";
         let dims = ojas_core::shapes::dequant_affine_bf16_dims(packed, scales, biases, spec)?;
         if spec.group_size() != ojas_core::AFFINE_GROUP_SIZE {
-            let _ = self.arg(OP, packed, DType::U32)?;
-            let _ = self.arg(OP, scales, DType::Bf16)?;
-            let _ = self.arg(OP, biases, DType::Bf16)?;
             return Err(OjasError::Unsupported {
                 op: OP,
                 detail: format!(
-                    "Metal {OP} only supports group_size == {} (got {}); no host-CPU fallback",
+                    "ojas-metal has no native Metal kernel for affine group_size={} \
+                     (only group_size={} is supported on Metal); refusing silent CPU download",
+                    spec.group_size(),
                     ojas_core::AFFINE_GROUP_SIZE,
-                    spec.group_size()
                 ),
             });
         }
@@ -7112,14 +7110,11 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("dequant_fp8_bf16")?;
         const OP: &str = "dequant_fp8_bf16";
         let _dims = ojas_core::shapes::dequant_fp8_bf16_dims(data, scales, spec)?;
-        let _ = self.arg(OP, data, DType::Fp8E4M3)?;
-        let _ = self.arg(OP, scales, DType::Bf16)?;
         Err(OjasError::Unsupported {
             op: OP,
-            detail: format!(
-                "Metal {OP} has no native Metal kernel yet (group_size={}); no host-CPU fallback",
-                spec.group_size()
-            ),
+            detail: "ojas-metal has no native Metal FP8 dequantization kernel; \
+                     refusing silent CPU download"
+                .to_string(),
         })
     }
 
