@@ -3,7 +3,7 @@
 //!
 //! Tracks `moment1`, `moment2`, and `step` per parameter tensor on any
 //! [`Backend`], delegating parameter updates to
-//! [`ojas_core::BackendModule::adamw_step_batch`].
+//! [`ojas_core::BackendOptim::adamw_step_batch`].
 //!
 //! [`AdamW::step`] runs in two passes, matching the safety model of
 //! `ojas-model/src/qwen35/optim.rs`:
@@ -23,10 +23,9 @@
 
 use std::collections::BTreeMap;
 
-use ojas_core::{
-    adamw_step_dims, check_adamw, next_step, AdamWBatchEntry, AdamWConfig, Backend, BackendId,
-    DType, OjasError, Tensor,
-};
+use ojas_core::backend_contract::{check_adamw, next_step};
+use ojas_core::shapes::adamw_step_dims;
+use ojas_core::{AdamWBatchEntry, AdamWConfig, Backend, BackendId, DType, OjasError, Tensor};
 use ojas_cpu::CpuBackend;
 
 /// Largest f32 whose square is finite (`2^64 - 2^40`).

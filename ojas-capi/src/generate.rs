@@ -252,13 +252,16 @@ pub fn sample_request(bytes: &[u8], mut check: Check) -> Result<Vec<u32>, String
     let init_res = on_model!(&mut state.engine, m => {
         ensure_sample_pool(m).map_err(|e| crate::ojas_error("sample", &e))
     });
-    if let Err(err) = init_res {
-        return on_model!(&mut state.engine, m => m.finished("sample", Err(err)));
-    }
     let armed = state.slot.arm(check);
+    if let Err(err) = init_res {
+        return on_model!(&mut state.engine, m => m.finished("sample", &armed, Err(err)));
+    }
     on_model!(&mut state.engine, m => {
-        let ids = sample_on(m, &prompt, &cfg).map_err(|e| armed.report("sample", &e));
-        m.finished("sample", ids)
+        let ids = m
+            .settle_pending(&armed)
+            .and_then(|()| sample_on(m, &prompt, &cfg))
+            .map_err(|e| armed.report("sample", &e));
+        m.finished("sample", &armed, ids)
     })
 }
 
@@ -306,6 +309,7 @@ fn sample_on<B: Backend + Clone>(
             requested: (needed as u64).saturating_mul(width),
             cap: (m.spec.max_seq as u64).saturating_mul(width),
             live: 0,
+            detail: None,
         });
     }
     ensure_sample_pool(m)?;
@@ -478,20 +482,24 @@ pub fn decoder_open_request(bytes: &[u8], mut check: Check) -> Result<u32, Strin
     let decoder = match &state.engine {
         Engine::Cpu(m) => {
             let d = open_decoder_on(m, capacity).map_err(|e| armed.report("decoder_open", &e));
-            m.finished("decoder_open", d).map(DecoderEngine::Cpu)?
+            m.finished("decoder_open", &armed, d)
+                .map(DecoderEngine::Cpu)?
         }
         #[cfg(target_os = "macos")]
         Engine::Metal(m) => {
             let d = open_decoder_on(m, capacity).map_err(|e| armed.report("decoder_open", &e));
-            m.finished("decoder_open", d).map(DecoderEngine::Metal)?
+            m.finished("decoder_open", &armed, d)
+                .map(DecoderEngine::Metal)?
         }
         Engine::Wgpu(m) => {
             let d = open_decoder_on(m, capacity).map_err(|e| armed.report("decoder_open", &e));
-            m.finished("decoder_open", d).map(DecoderEngine::Wgpu)?
+            m.finished("decoder_open", &armed, d)
+                .map(DecoderEngine::Wgpu)?
         }
         Engine::External(m) => {
             let d = open_decoder_on(m, capacity).map_err(|e| armed.report("decoder_open", &e));
-            m.finished("decoder_open", d).map(DecoderEngine::External)?
+            m.finished("decoder_open", &armed, d)
+                .map(DecoderEngine::External)?
         }
     };
     state.decoder = Some(DecoderState {
@@ -591,7 +599,7 @@ pub fn decoder_step_request(bytes: &[u8], mut check: Check) -> Result<Vec<u8>, S
             }
             .map_err(|e| armed.report("decoder_step", &e));
             let (tok, kv_len) =
-                on_model!(&state.engine, m => m.finished("decoder_step", step_res))?;
+                on_model!(&state.engine, m => m.finished("decoder_step", &armed, step_res))?;
             if let Some((sampling, rng, stop_tokens)) = override_cfg {
                 dec.sampling = sampling;
                 dec.rng = rng;
@@ -613,7 +621,8 @@ pub fn decoder_step_request(bytes: &[u8], mut check: Check) -> Result<Vec<u8>, S
                 d.forward(tokens).map(|_| d.len())
             })
             .map_err(|e| armed.report("decoder_step", &e));
-            let kv_len = on_model!(&state.engine, m => m.finished("decoder_step", prefill_res))?;
+            let kv_len =
+                on_model!(&state.engine, m => m.finished("decoder_step", &armed, prefill_res))?;
             if let Some((sampling, rng, stop_tokens)) = override_cfg {
                 dec.sampling = sampling;
                 dec.rng = rng;

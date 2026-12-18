@@ -19,7 +19,7 @@ use std::any::Any;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use ojas_core::{
-    BackendCore, BackendId, BackendModule, Budget, CeChunk, CeGrads, Conv2dParams,
+    BackendCore, BackendId, BackendModule, BackendOptim, Budget, CeChunk, CeGrads, Conv2dParams,
     ConvTranspose2dParams, DType, DeviceBuffer, MuonNs5Config, OjasError, Tensor,
 };
 use ojas_metal::MetalBackend;

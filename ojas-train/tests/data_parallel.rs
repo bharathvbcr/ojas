@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use ojas_core::{BackendCore, BackendModule, Budget, Numerics, SgdConfig, Tensor};
+use ojas_core::{BackendCore, BackendModule, BackendOptim, Budget, Numerics, SgdConfig, Tensor};
 use ojas_cpu::CpuBackend;
 use ojas_device::{Device, DeviceInfo};
 use ojas_train::dp::{DataParallelCoordinator, DpConfig, DpError, GradientReducer, HostAllReduce};

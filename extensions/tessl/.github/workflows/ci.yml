@@ -1,0 +1,681 @@
+name: CI
+
+# tessl builds against the sibling ojas checkout through two mandatory path
+# dependencies (Cargo.toml: `ojas-core`, `ojas-io` at `../ojas/...`), so cargo
+# cannot resolve this manifest at all without ojas on disk — before a test, a
+# lint or a build script runs. ojas is public: github.com/bharathvbcr/ojas.
+#
+# The checkout layout below reproduces the relative path, and is the mirror
+# image of ojas's own (ojas/.github/workflows/test.yml, which checks tessl out
+# beside itself):
+#   $GITHUB_WORKSPACE/code/research/tessl   <- this repository
+#   $GITHUB_WORKSPACE/code/research/ojas
+# gusset is deliberately absent: tessl's own graph does not reach it (verified
+# by `cargo metadata --locked` in exactly this two-checkout layout), and the one
+# command that did walk the whole ojas workspace — `cargo fmt --all`, which
+# formats local path dependencies too — is no longer used here. See the `fmt`
+# job.
+#
+# OJAS_REF picks the sibling commit, the way ojas's TESSL_REF picks tessl's. It
+# defaults to main, so a run only reproduces a local tree whose ojas changes
+# have been pushed.
+#
+# Every job that runs cargo therefore needs both checkouts and
+# `defaults.run.working-directory`. `kernel-emulator` is the exception and says
+# so at its own steps: it runs no cargo at all. Action inputs are NOT affected by that
+# default, so every path handed to an action (setup-python's
+# cache-dependency-path, setup-go's go-version-file, rust-cache's workspaces)
+# is spelled from $GITHUB_WORKSPACE.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      ojas_ref:
+        description: ojas ref
+        default: main
+
+env:
+  CARGO_TERM_COLOR: always
+  OJAS_REF: ${{ inputs.ojas_ref || 'main' }}
+
+# A newer push to the same branch supersedes an in-flight run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Formatting is the only check that does not need a Metal toolchain, because
+  # rustfmt parses rather than builds. It runs on Linux so a broken macOS image
+  # cannot hide a formatting regression.
+  # ---------------------------------------------------------------------------
+  fmt:
+    name: fmt
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: code/research/tessl
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: code/research/tessl
+      - uses: actions/checkout@v4
+        with:
+          repository: bharathvbcr/ojas
+          ref: ${{ env.OJAS_REF }}
+          path: code/research/ojas
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Sibling checkouts resolve (ojas)
+        # This job has no rust-cache step, so this really is the first cargo in
+        # it. Elsewhere the step sits ahead of rust-cache, whose restore runs
+        # `cargo metadata` itself.
+        #
+        # Cargo resolves ../ojas/ojas-core and ../ojas/ojas-io before it does
+        # anything else, and its error for an absent sibling names a package
+        # and a searched path, which reads like a dependency problem rather
+        # than a layout one: that is how this repository's CI stayed red while
+        # every job failed ahead of its own first step. --network because a
+        # fresh runner's cargo registry cache is cold, and --offline cannot
+        # resolve a graph whose crates are not cached (measured: it fails on
+        # `block2`, naming the crates.io index).
+        run: ./scripts/check_siblings.sh --network
+
+      # Not `cargo fmt --all`: that formats local path dependencies too, so with
+      # ojas checked out beside tessl it would reach into ojas-core and ojas-io
+      # and hold this repository's CI to a sibling's formatting. Worse, its
+      # `cargo metadata` call loads the whole ojas workspace, which path-depends
+      # on gusset, and fails outright without a third checkout. The script
+      # covers exactly tessl's own packages. ojas does the same, for the same
+      # reason (ojas/scripts/fmt_check.sh).
+      - run: ./scripts/fmt_check.sh
+
+  # ---------------------------------------------------------------------------
+  # The Qwen3.5 kernels on a CPU emulator, against transformers' own code.
+  #
+  # Linux, because it needs no Metal toolchain: tools/msl_emu compiles the
+  # kernel sources as C++ and runs every threadgroup on real threads. Four
+  # passes, each catching what the others cannot, plus the whole-model check
+  # (a small random Qwen3_5ForCausalLM through every kernel and tessl's own
+  # flash_attn_rows, against the model's logits): plain (numerics, three
+  # threadgroup orders that must agree bit for bit), fast-math (the on-device
+  # error bounds under perturbed transcendentals), AddressSanitizer (any
+  # out-of-bounds device or threadgroup access), ThreadSanitizer (missing
+  # barriers). The host-contract case also holds src/qwen35.rs's buffer binds
+  # and constants to the kernel signatures.
+  # ---------------------------------------------------------------------------
+  kernel-emulator:
+    name: qwen35 kernels (CPU emulator vs transformers)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: code/research/tessl
+    steps:
+      # The one job with no ojas checkout, because it is the one job that runs
+      # no cargo: the dialect lint is a bare `rustc` (which reads no manifest)
+      # and everything else is python, so nothing here resolves a path
+      # dependency (`rg -n '\bcargo\b' tools/msl_emu/` matches nothing). It is
+      # still checked out at the same nested path as every other job so the
+      # layout is uniform. ADD AN OJAS CHECKOUT, like the jobs below, before
+      # adding any cargo step here.
+      - uses: actions/checkout@v4
+        with:
+          path: code/research/tessl
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: code/research/tessl/tools/msl_emu/requirements.txt
+      - uses: dtolnay/rust-toolchain@stable
+      - name: MSL dialect lint
+        # No Metal compiler on Linux: fail instead on any construct the Qwen3.5
+        # kernels use that no compiling tessl kernel uses and nobody reviewed.
+        # The lint is std-only (the crate itself does not build on Linux), so a
+        # bare rustc compiles it.
+        run: |
+          rustc --edition 2021 -O -o "$RUNNER_TEMP/dialect_lint" src/bin/dialect_lint.rs
+          "$RUNNER_TEMP/dialect_lint"
+      - name: Install the oracle
+        run: pip install -r tools/msl_emu/requirements.txt --extra-index-url https://download.pytorch.org/whl/cpu
+      - name: Emulator vs transformers
+        run: python3 tools/msl_emu/check_qwen35.py
+      - name: Whole model vs transformers (prefill, cached decode, shared snapshot)
+        run: python3 tools/msl_emu/check_qwen35_model.py
+      - name: Fast-math bounds
+        # MSL_EMU_OUT=/tmp/emu-* here and in the sanitizer steps below stays a
+        # fixed path (ft-bc7a0de6): this job owns its ubuntu-latest VM alone, each
+        # step uses its own name (emu-fast, emu-asan, emu-tsan), and a fixed path
+        # here cannot be shared with a peer run.
+        run: MSL_EMU_OUT=/tmp/emu-fast python3 tools/msl_emu/check_qwen35.py --fast-math
+      - name: Let the sanitizers map their shadow memory
+        # Recent runner kernels randomise mmap with 32 bits, which leaves ASan
+        # and TSan no room for their fixed shadow ranges ("unexpected memory
+        # mapping"). 28 is the long-standing default.
+        run: sudo sysctl -w vm.mmap_rnd_bits=28
+      - name: AddressSanitizer
+        run: |
+          MSL_EMU_SANITIZE=address MSL_EMU_OUT=/tmp/emu-asan python3 tools/msl_emu/check_qwen35.py
+          MSL_EMU_SANITIZE=address MSL_EMU_OUT=/tmp/emu-asan python3 tools/msl_emu/check_qwen35_model.py
+      - name: ThreadSanitizer
+        # Every case is slow under TSan; these cover each kernel's barrier structure.
+        run: >-
+          MSL_EMU_SANITIZE=thread MSL_EMU_OUT=/tmp/emu-tsan TSAN_OPTIONS=halt_on_error=1
+          python3 tools/msl_emu/check_qwen35.py
+          -k chunk_T65,chunk_ws,recurrent_T7,recurrent_in_place,gated_norm,score,conv_short,qk_norm,attn_gate,sq_sum_pieces
+
+  # ---------------------------------------------------------------------------
+  # Everything that compiles, on a runner that can compile shaders.
+  #
+  # `build.rs` AOT-compiles kernels/*.metal by shelling out to `xcrun metal`, so
+  # this is not only the test job's problem: `cargo check` and `cargo clippy`
+  # both run build scripts, and neither can succeed without the Metal compiler.
+  # That compiler is NOT part of Xcode. Locally it resolves to
+  # `~/Library/Developer/DVTDownloads/MetalToolchain/.../metal`, which is a
+  # separately downloaded cryptex component. On a fresh runner it is absent, and
+  # without the download step below every cargo invocation here dies inside
+  # build.rs with a spawn failure that names no cause.
+  # ---------------------------------------------------------------------------
+  check:
+    name: build + clippy + docs
+    runs-on: macos-26
+    defaults:
+      run:
+        working-directory: code/research/tessl
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: code/research/tessl
+          # Full history for this tessl checkout only (ft-bab435ce): the
+          # fixture-provenance test in scripts/hosted_tests.sh resolves each
+          # fixture MANIFEST's generator_commit in git history, and the
+          # default fetch-depth of 1 holds only the tip commit. The ojas
+          # checkout below does not need it.
+          fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          repository: bharathvbcr/ojas
+          ref: ${{ env.OJAS_REF }}
+          path: code/research/ojas
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Sibling checkouts resolve (ojas)
+        # The first thing in this job that touches cargo, and deliberately
+        # ahead of rust-cache: that action's restore runs `cargo metadata`
+        # itself, so a preflight placed after it is not first and cargo's own
+        # error for an absent sibling lands above this message in the log.
+        #
+        # Cargo resolves ../ojas/ojas-core and ../ojas/ojas-io before it does
+        # anything else, and its error for an absent sibling names a package
+        # and a searched path, which reads like a dependency problem rather
+        # than a layout one: that is how this repository's CI stayed red while
+        # every job failed ahead of its own first step. --network because a
+        # fresh runner's cargo registry cache is cold, and --offline cannot
+        # resolve a graph whose crates are not cached (measured: it fails on
+        # `block2`, naming the crates.io index).
+        run: ./scripts/check_siblings.sh --network
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: code/research/tessl
+      - name: Python for the source-text gates
+        # The parity harness below needs numpy.
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: code/research/tessl/tools/msl_emu/requirements.txt
+
+      - name: Report the toolchain this runner actually has
+        # Recorded rather than assumed: the image's default Xcode floats, and
+        # GitHub has already announced one move for macOS 26. If a future image
+        # ships an Xcode whose Metal compiler rejects these kernels, the version
+        # that did it is in the log.
+        run: |
+          echo "xcode-select: $(xcode-select -p)"
+          xcodebuild -version
+          sw_vers
+
+      - name: Install the Metal Toolchain
+        # Idempotent: already-present is the common case once the cache warms,
+        # and downloading takes minutes.
+        run: |
+          if xcrun --find metal >/dev/null 2>&1; then
+            echo "Metal compiler already present: $(xcrun --find metal)"
+          else
+            echo "Metal compiler absent; downloading the component"
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+
+      - name: Prove the Metal compiler runs
+        # `-downloadComponent` can report success while leaving nothing runnable.
+        # A component that failed to install and one that installed correctly
+        # must not produce the same CI result, so this asserts the compiler
+        # actually executes before anything depends on it.
+        run: |
+          xcrun --find metal
+          xcrun metal --version
+
+      - name: Build
+        run: cargo build --release --all-targets
+
+      - name: Clippy
+        run: cargo clippy --release --all-targets -- -D warnings
+
+      - name: Clippy (quant-prep)
+        # `mtl_tensor` is compiled only with `quant-prep`, so the run above
+        # never sees it.
+        run: cargo clippy --release --all-targets --features quant-prep -- -D warnings
+
+      - name: Rustdoc
+        # `[package.metadata.docs.rs]` renders this crate for
+        # aarch64-apple-darwin, so the configuration readers see is the one
+        # checked here.
+        run: cargo doc --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+      - name: Device-free tests, device hidden
+        # Every cargo test that constructs no GpuRuntime, run on every push
+        # instead of waiting for the gated GPU runner: the whole device-free
+        # integration binaries, plus the device-free tests that live in mixed
+        # files and in the library, listed in scripts/hosted_tests.txt.
+        #
+        # scripts/hosted_tests.sh is the one guard for every invocation. It fails
+        # on a filter that runs zero tests (cargo exits 0 on that), on an
+        # `--exact` name that matches nothing, and on a malformed list. It runs the
+        # tests under a sandbox profile that denies IOKit, so the Metal device is
+        # invisible even if this runner exposes one: a test that opens a device
+        # fails here, it is never skipped. tests/hosted_selection.rs keeps the
+        # list honest from source, and tests/hosted_tests_script.rs holds the
+        # guard to failing.
+        run: scripts/hosted_tests.sh
+
+      - name: Hosted manifest is complete
+        # Every test that passes with the device hidden must be selected by
+        # scripts/hosted_tests.txt, or hosted CI never runs it (a new test in a
+        # mixed file, a src/bin unit test). tests/hosted_completeness.rs lists
+        # every test binary, runs the unselected tests by name under the same
+        # IOKit-denying sandbox and fails on any that passes. It is an `outside`
+        # entry because it starts those sandboxed children itself and
+        # sandbox-exec does not nest.
+        run: scripts/hosted_tests.sh --outside
+
+      - name: Comparator lanes, host-only tests
+        # The MLX/torch comparison lanes are the only parity tooling still in
+        # Python (the scorer, the ladder, the kernel census and the attention
+        # tuner are Rust bins with cargo tests). The file checks the masking
+        # rule and the external-lane files (numpy) and the CPU contracts of the
+        # torch lanes (torch and transformers: a tiny Qwen3.5, no MLX, no GPU).
+        # Installing only numpy used to fail at `import embedgemma2_torch`.
+        # The pin is tools/msl_emu/requirements.txt, the same file the
+        # kernel-emulator job installs, so there is one place to bump it.
+        # No `--extra-index-url` here: that CPU index is for the Linux job.
+        # On macOS the PyPI wheel is the one that runs these CPU tests.
+        # A non-zero exit fails the job.
+        run: |
+          python3 -m pip install -r tools/msl_emu/requirements.txt
+          python3 -I bench/test_comparator_lanes.py
+
+      - name: Kernel IR fast-math scan (tune rigs included)
+        # Compiles every kernels/*.metal, tune included (TESSL_GEMM_TUNE adds
+        # kernels/tune/*.metal exactly as build.rs does), to LLVM IR with
+        # build.rs's flags and fails on an inf/NaN constant, an fcmp uno/ord, or
+        # an isfinite site whose bit test did not survive. Exit 77 means "no
+        # Metal compiler"; the step before already proved there is one on this
+        # runner, so a skip here is a misconfiguration and fails like any other
+        # non-zero exit. tests/check_kernel_ir_planted.rs plants a -INFINITY and
+        # holds the script to catching it.
+        run: TESSL_GEMM_TUNE=1 scripts/check_kernel_ir.sh
+
+  # ---------------------------------------------------------------------------
+  # The Go binding (go/): the umbrella engine archive (gusset plus tessl, so it
+  # needs the Metal toolchain like `check`), the engine's Rust tests, gofmt, go
+  # vet and the Go unit tests, which open no device. `make -C go unit` is the
+  # same command scripts/ci_local.sh runs. The device tier (`make -C go device`,
+  # the Go path against tessl's own C ABI bit for bit) needs a GPU and runs in
+  # the `gpu` job; the real-checkpoint tier needs the snapshot and stays local.
+  # ---------------------------------------------------------------------------
+  go:
+    name: Go binding (unit tier)
+    runs-on: macos-26
+    defaults:
+      run:
+        working-directory: code/research/tessl
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: code/research/tessl
+      - uses: actions/checkout@v4
+        with:
+          repository: bharathvbcr/ojas
+          ref: ${{ env.OJAS_REF }}
+          path: code/research/ojas
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Sibling checkouts resolve (ojas)
+        # The first thing in this job that touches cargo, and deliberately
+        # ahead of rust-cache: that action's restore runs `cargo metadata`
+        # itself, so a preflight placed after it is not first and cargo's own
+        # error for an absent sibling lands above this message in the log.
+        #
+        # Cargo resolves ../ojas/ojas-core and ../ojas/ojas-io before it does
+        # anything else, and its error for an absent sibling names a package
+        # and a searched path, which reads like a dependency problem rather
+        # than a layout one: that is how this repository's CI stayed red while
+        # every job failed ahead of its own first step. --network because a
+        # fresh runner's cargo registry cache is cold, and --offline cannot
+        # resolve a graph whose crates are not cached (measured: it fails on
+        # `block2`, naming the crates.io index).
+        run: ./scripts/check_siblings.sh --network
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # The engine builds into its own target dir (go/Makefile --target-dir).
+          workspaces: code/research/tessl/go/engine -> target
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: code/research/tessl/go/go.mod
+          cache-dependency-path: code/research/tessl/go/go.sum
+
+      - name: Install the Metal Toolchain
+        run: |
+          if xcrun --find metal >/dev/null 2>&1; then
+            echo "Metal compiler already present: $(xcrun --find metal)"
+          else
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun metal --version
+
+      - name: Engine, gofmt, go vet and the Go unit tests
+        run: make -C go unit
+
+  # ---------------------------------------------------------------------------
+  # The GPU suite. Answered by running it, on 2026-08-31.
+  #
+  # This job was written to gate on `macos-26` because the question could not be
+  # settled from documentation: macOS 26 supplies the Metal 4 API and these
+  # runners do expose a Metal device — sparsl's probe disproved the opposite
+  # assumption — but MPP TensorOps `matmul2d` needs the neural accelerators on
+  # M5-class silicon, and the runner image manifest documents no GPU at all.
+  #
+  # It ran, and the device probe failed. Everything upstream of it succeeded:
+  # the Metal Toolchain installed, `xcrun metal --version` executed, and the
+  # `check` job compiled every kernel source and linted clean on the same
+  # image. So the shaders build on a hosted runner; what fails is executing
+  # them. Whether the runner has no Metal 4 device or a device without
+  # TensorOps, the consequence for this workflow is identical.
+  #
+  # Applied here is the remedy this comment named in advance: the job moves to
+  # the gated self-hosted runner. NOT `continue-on-error`, which would make a
+  # suite that could not run report the same green as one that ran and passed.
+  #
+  # Gated on a repository variable rather than merely targeting `self-hosted`,
+  # because a job whose runner labels match nothing queues indefinitely instead
+  # of skipping. Set HAS_METAL_RUNNER to `true` under
+  # Settings -> Secrets and variables -> Actions -> Variables once an M5-class
+  # runner is registered; until then this skips, and the README's Known Gaps
+  # table says so rather than implying the suite runs unattended.
+  #
+  # Fork exposure: this is a public repository, and GitHub says self-hosted
+  # runners "should almost never be used for public repositories" because anyone
+  # who can fork and open a pull request can try to compromise the runner
+  # (docs.github.com, "Secure use reference"). The `if` below is NOT a security
+  # boundary: a pull_request run executes on the PR's merge ref
+  # (refs/pull/N/merge; docs.github.com, "Events that trigger workflows"), whose
+  # workflow file the fork's author controls, so a PR can simply delete the
+  # condition. It only stops an unmodified workflow from queueing fork PRs on
+  # the runner by accident. The real controls are owner settings, which nothing
+  # here asserts are set:
+  #   1. Settings -> Actions -> General -> "Approval for running fork pull
+  #      request workflows from contributors": choose "Require approval for all
+  #      external contributors" (docs.github.com, "Managing GitHub Actions
+  #      settings for a repository").
+  #   2. Restrict the runner with a runner group limited to selected
+  #      repositories (docs.github.com, "Secure use reference").
+  # Do not register a runner on this repository without both.
+  # tests/ci_workflow_gates.rs holds every job that is not provably GitHub-hosted
+  # to this guard, so the accidental case stays closed.
+  # ---------------------------------------------------------------------------
+  gpu:
+    name: GPU suite on bare metal
+    if: ${{ vars.HAS_METAL_RUNNER == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: [self-hosted, macOS, ARM64]
+    defaults:
+      run:
+        working-directory: code/research/tessl
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: code/research/tessl
+      - uses: actions/checkout@v4
+        with:
+          repository: bharathvbcr/ojas
+          ref: ${{ env.OJAS_REF }}
+          path: code/research/ojas
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Sibling checkouts resolve (ojas)
+        # The first thing in this job that touches cargo, and deliberately
+        # ahead of rust-cache: that action's restore runs `cargo metadata`
+        # itself, so a preflight placed after it is not first and cargo's own
+        # error for an absent sibling lands above this message in the log.
+        #
+        # Cargo resolves ../ojas/ojas-core and ../ojas/ojas-io before it does
+        # anything else, and its error for an absent sibling names a package
+        # and a searched path, which reads like a dependency problem rather
+        # than a layout one: that is how this repository's CI stayed red while
+        # every job failed ahead of its own first step. --network because a
+        # fresh runner's cargo registry cache is cold, and --offline cannot
+        # resolve a graph whose crates are not cached (measured: it fails on
+        # `block2`, naming the crates.io index).
+        run: ./scripts/check_siblings.sh --network
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: code/research/tessl
+      - name: Install the Metal Toolchain
+        run: |
+          if xcrun --find metal >/dev/null 2>&1; then
+            echo "Metal compiler already present: $(xcrun --find metal)"
+          else
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun metal --version
+
+      - name: Report which GPU this runner has
+        # Printed before anything depends on it, so a later kernel failure can be
+        # read against the hardware that produced it instead of guessing.
+        run: system_profiler SPDisplaysDataType | head -20
+
+      - name: Device probe
+        # The example constructs a GpuRuntime, prints the chipset, and checks a
+        # known GEMM result. It is the narrowest thing that distinguishes "no
+        # Metal 4 device" from "device present, TensorOps unusable" from
+        # "working", and it runs before the suite so the distinction appears at
+        # the top of the log rather than inside the full suite.
+        run: cargo run --release --example gemm
+
+      - name: Full suite
+        # --test-threads=1 is mandatory, not tuning. GPU tests share default
+        # command encoders across threads and are not safe to run concurrently.
+        #
+        # This covers doc tests too: passing a harness argument does not
+        # suppress them, and the `Doc-tests tessl` section is part of the suite.
+        run: cargo test --release -- --test-threads=1
+
+      - name: mtl_tensor tests (quant-prep)
+        # `mtl_tensor` is compiled only with `quant-prep`, so the full suite
+        # above builds none of its tests, and the MSRV job only `cargo check`s
+        # it. Its device tests call straight into the Metal driver — a
+        # stride-less descriptor once segfaulted there on every call — so they
+        # need this runner, not just a compile.
+        #
+        # The filter is checked to have matched: a filter that selects nothing
+        # also exits 0, and that must not read as a pass.
+        run: |
+          out=$(cargo test --release --features quant-prep --lib mtl_tensor:: -- --test-threads=1 2>&1) || { echo "$out"; exit 1; }
+          echo "$out"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed' <<<"$out" || { echo "mtl_tensor filter matched no tests"; exit 1; }
+
+      - name: Examples run, since the README says they do
+        # The quickstart claims these "are compiled and run as examples, so they
+        # cannot drift from the API". That claim is only true if something runs
+        # them.
+        run: |
+          cargo run --release --example nn_layer
+          cargo run --release --example epilogue_cost
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: code/research/tessl/go/go.mod
+          cache-dependency-path: code/research/tessl/go/go.sum
+
+      - name: Go binding device tests
+        # The Go package against tessl's own C ABI on the tiny checkpoint, bit
+        # for bit (go/Makefile `device`: tests/go_fixtures.rs writes the
+        # fixtures, and TESSL_GO_REQUIRE_DEVICE makes a missing one a failure,
+        # not a skip). Needs the device, so it runs here and not in `go`.
+        run: make -C go device
+
+  # ---------------------------------------------------------------------------
+  # Unverified, `rust-version` is just a string in a manifest, so this builds
+  # against exactly the toolchain Cargo.toml declares.
+  #
+  # The version is READ OUT of Cargo.toml rather than written here, as ojas does
+  # (ojas/.github/workflows/test.yml, its `msrv` job). A hard-coded toolchain is
+  # how this job came to install 1.82 for a crate that cannot build below 1.97:
+  # the manifest and the job drifted apart silently, and the job name said 1.82
+  # too. Read from the one source of truth and they cannot.
+  #
+  # `--locked` because the MSRV promise is about building the shipped lockfile,
+  # not about whatever a fresh resolve happens to pick today.
+  # ---------------------------------------------------------------------------
+  msrv:
+    name: MSRV (the rust-version Cargo.toml declares)
+    runs-on: macos-26
+    defaults:
+      run:
+        working-directory: code/research/tessl
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: code/research/tessl
+      - uses: actions/checkout@v4
+        with:
+          repository: bharathvbcr/ojas
+          ref: ${{ env.OJAS_REF }}
+          path: code/research/ojas
+      - name: Rust toolchain at the declared rust-version
+        # `test -n` so a renamed or reformatted field fails here instead of
+        # quietly installing whatever `rustup default ""` would pick.
+        run: |
+          msrv=$(sed -n 's/^rust-version = "\([0-9.]*\)"/\1/p' Cargo.toml)
+          test -n "$msrv"
+          rustup toolchain install "$msrv" --profile minimal
+          rustup default "$msrv"
+          rustc --version
+      - name: Sibling checkouts resolve (ojas)
+        # The first thing in this job that touches cargo, and deliberately
+        # ahead of rust-cache: that action's restore runs `cargo metadata`
+        # itself, so a preflight placed after it is not first and cargo's own
+        # error for an absent sibling lands above this message in the log.
+        #
+        # Cargo resolves ../ojas/ojas-core and ../ojas/ojas-io before it does
+        # anything else, and its error for an absent sibling names a package
+        # and a searched path, which reads like a dependency problem rather
+        # than a layout one: that is how this repository's CI stayed red while
+        # every job failed ahead of its own first step. --network because a
+        # fresh runner's cargo registry cache is cold, and --offline cannot
+        # resolve a graph whose crates are not cached (measured: it fails on
+        # `block2`, naming the crates.io index).
+        run: ./scripts/check_siblings.sh --network
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: code/research/tessl
+      - name: Install the Metal Toolchain
+        run: |
+          if xcrun --find metal >/dev/null 2>&1; then
+            echo "Metal compiler already present"
+          else
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun metal --version
+      - name: Check the library and all targets
+        # `--all-targets` also builds the `numcheck` path dev-dependency, whose
+        # own floor is the same one since 2026-11-12 (it said 1.82 before), so the
+        # tests are held to the same toolchain as the library.
+        run: cargo check --locked --all-targets
+      - name: Check with quant-prep enabled
+        # The feature is off by default, which means nothing else in this
+        # workflow compiles `mtl_tensor`'s quantized path. A feature that is
+        # never built is a feature that has already broken.
+        run: cargo check --locked --features quant-prep
+
+  # ---------------------------------------------------------------------------
+  # Bare-metal measurement, for numbers rather than coverage.
+  #
+  # A hosted runner is virtualised and shared, so timings from one describe the
+  # runner, not the hardware anyone runs this on. Every GFLOP/s figure in the
+  # README came from an M5 Pro; this is where a regression against those would
+  # show up.
+  #
+  # Gated on a repository variable rather than merely targeting `self-hosted`,
+  # because a job whose runner labels match nothing queues indefinitely instead
+  # of skipping. Set HAS_METAL_RUNNER to `true` under
+  # Settings -> Secrets and variables -> Actions -> Variables once a runner
+  # exists.
+  #
+  # Same guard as the `gpu` job. See the comment there: the guard is not a
+  # security boundary, and the owner settings listed there are the real controls.
+  # ---------------------------------------------------------------------------
+  bench:
+    name: GEMM sweep on bare metal
+    if: ${{ vars.HAS_METAL_RUNNER == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: [self-hosted, macOS, ARM64]
+    defaults:
+      run:
+        working-directory: code/research/tessl
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: code/research/tessl
+      - uses: actions/checkout@v4
+        with:
+          repository: bharathvbcr/ojas
+          ref: ${{ env.OJAS_REF }}
+          path: code/research/ojas
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Sibling checkouts resolve (ojas)
+        # The first thing in this job that touches cargo, and deliberately
+        # ahead of rust-cache: that action's restore runs `cargo metadata`
+        # itself, so a preflight placed after it is not first and cargo's own
+        # error for an absent sibling lands above this message in the log.
+        #
+        # Cargo resolves ../ojas/ojas-core and ../ojas/ojas-io before it does
+        # anything else, and its error for an absent sibling names a package
+        # and a searched path, which reads like a dependency problem rather
+        # than a layout one: that is how this repository's CI stayed red while
+        # every job failed ahead of its own first step. --network because a
+        # fresh runner's cargo registry cache is cold, and --offline cannot
+        # resolve a graph whose crates are not cached (measured: it fails on
+        # `block2`, naming the crates.io index).
+        run: ./scripts/check_siblings.sh --network
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: code/research/tessl
+      # No `cargo test` here: the `gpu` job above runs the suite on this same
+      # runner. This job is for numbers.
+      - name: Bit-exact parity probe against the reference SIMD path
+        run: cargo run --release --bin probe_gemm_parity
+      - name: GEMM sweep
+        # Not a gate — the numbers land in the job log so a throughput
+        # regression is visible without anyone running it by hand.
+        run: cargo run --release --bin bench_gemm_sweep

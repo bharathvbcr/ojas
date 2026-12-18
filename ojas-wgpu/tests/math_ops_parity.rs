@@ -257,3 +257,120 @@ fn image_classifier_converges_on_wgpu_backend() {
         "expected WgpuBackend image_classifier loss to drop: start={first_loss:.4}, end={last_loss:.4}"
     );
 }
+
+fn ulp_distance(a: f32, b: f32) -> u32 {
+    if a == 0.0 && b == 0.0 {
+        return 0;
+    }
+    let to_ordered = |x: f32| -> i64 {
+        let bits = x.to_bits() as i32;
+        if bits < 0 {
+            i64::from(i32::MIN) - i64::from(bits)
+        } else {
+            i64::from(bits)
+        }
+    };
+    (to_ordered(a) - to_ordered(b)).unsigned_abs() as u32
+}
+
+#[test]
+fn wgpu_wide_float_backward_witnesses_match_cpu_within_two_ulp() {
+    let b = Budget::new(16 * 1024 * 1024);
+    let gpu = WgpuBackend::open(b.clone()).expect("wgpu adapter");
+    let cpu = CpuBackend::new(b.clone());
+
+    // div_backward witnesses (b^2 overflow, b^2 underflow, -g*a overflow, double overflow).
+    let div_a = [1.0e38f32, 1.0e-30, 1.0e25, 1.0e38];
+    let div_b = [1.0e20f32, 1.0e-20, 1.0e15, 1.0e20];
+    let div_g = [1.0f32, 1.0e-10, 1.0e20, 1.0e10];
+    let ta = Tensor::from_f32(&div_a, &[4], &b).unwrap();
+    let tb = Tensor::from_f32(&div_b, &[4], &b).unwrap();
+    let tg = Tensor::from_f32(&div_g, &[4], &b).unwrap();
+    let (cga, cgb) = cpu.div_backward(&ta, &tb, &tg).unwrap();
+    let (da, db, dg) = (
+        gpu.upload(&ta).unwrap(),
+        gpu.upload(&tb).unwrap(),
+        gpu.upload(&tg).unwrap(),
+    );
+    let (gga, ggb) = gpu.div_backward(&da, &db, &dg).unwrap();
+    let gga_v = gpu.download(&gga).unwrap().to_f32_vec().unwrap();
+    let ggb_v = gpu.download(&ggb).unwrap().to_f32_vec().unwrap();
+    for (i, (&got, &want)) in gga_v.iter().zip(&cga.to_f32_vec().unwrap()).enumerate() {
+        assert!(got.is_finite() && want.is_finite());
+        assert!(
+            ulp_distance(got, want) <= 2,
+            "wgpu div_bwd ga[{i}]: got {got:e}, want {want:e} (ulp={})",
+            ulp_distance(got, want)
+        );
+    }
+    for (i, (&got, &want)) in ggb_v.iter().zip(&cgb.to_f32_vec().unwrap()).enumerate() {
+        assert!(got.is_finite() && want.is_finite());
+        assert!(
+            ulp_distance(got, want) <= 2,
+            "wgpu div_bwd gb[{i}]: got {got:e}, want {want:e} (ulp={})",
+            ulp_distance(got, want)
+        );
+    }
+
+    // sqrt_backward witness (2*y overflow -> silent 0 in f32).
+    let sy = Tensor::from_f32(&[2.0e38, 2.0e38, f32::MAX], &[3], &b).unwrap();
+    let sg = Tensor::from_f32(&[1.0e38, 1.0, f32::MAX], &[3], &b).unwrap();
+    let cs = cpu.sqrt_backward(&sy, &sg).unwrap().to_f32_vec().unwrap();
+    let gs = gpu
+        .download(
+            &gpu.sqrt_backward(&gpu.upload(&sy).unwrap(), &gpu.upload(&sg).unwrap())
+                .unwrap(),
+        )
+        .unwrap()
+        .to_f32_vec()
+        .unwrap();
+    for (i, (&got, &want)) in gs.iter().zip(&cs).enumerate() {
+        assert!(got.is_finite() && want.is_finite());
+        assert!(
+            ulp_distance(got, want) <= 2,
+            "wgpu sqrt_bwd[{i}]: got {got:e}, want {want:e} (ulp={})",
+            ulp_distance(got, want)
+        );
+    }
+
+    // pow_backward witnesses (e=2 with 2*x overflow; general e=4 with g*e overflow).
+    for &(x, g, e) in &[
+        (2.0e38f32, 0.25f32, 2.0f32),
+        (f32::MAX, 0.0f32, 2.0f32),
+        (0.5f32, 1.0e38f32, 4.0f32),
+    ] {
+        let tx = Tensor::from_f32(&[x], &[1], &b).unwrap();
+        let tg = Tensor::from_f32(&[g], &[1], &b).unwrap();
+        let want = cpu.pow_backward(&tx, &tg, e).unwrap().to_f32_vec().unwrap()[0];
+        let got = gpu
+            .download(
+                &gpu.pow_backward(&gpu.upload(&tx).unwrap(), &gpu.upload(&tg).unwrap(), e)
+                    .unwrap(),
+            )
+            .unwrap()
+            .to_f32_vec()
+            .unwrap()[0];
+        assert!(got.is_finite() && want.is_finite());
+        assert!(
+            ulp_distance(got, want) <= 2,
+            "wgpu pow_bwd({x:e}, {g:e}, {e}): got {got:e}, want {want:e} (ulp={})",
+            ulp_distance(got, want)
+        );
+    }
+
+    // True overflow must still raise NonFinite on WgpuBackend.
+    let ox = gpu
+        .upload(&Tensor::from_f32(&[1.0e30], &[1], &b).unwrap())
+        .unwrap();
+    let og = gpu
+        .upload(&Tensor::from_f32(&[1.0e20], &[1], &b).unwrap())
+        .unwrap();
+    let bad = gpu.pow_backward(&ox, &og, 2.0).unwrap();
+    let err = gpu
+        .download(&bad)
+        .expect_err("true overflow in pow_backward must raise NonFinite");
+    assert!(
+        matches!(err, OjasError::NonFinite { op: "pow_backward" }),
+        "unexpected error: {err:?}"
+    );
+}

@@ -197,9 +197,9 @@ fn bounded_ir_shader_cache_enforces_budget_and_reuses_across_shapes() {
         .with_ir_cache_bounds(4, 256 * 1024, Some(Duration::from_nanos(0)))
         .unwrap();
     let d_tight = tight.upload(&h).unwrap();
-    let g_exp_tight = ir::ops::exp_forward(&d_tight).unwrap();
+    let g_tight = ir::ops::exp_forward(&d_tight).unwrap();
     let err = tight
-        .execute_ir("exp_forward", &g_exp_tight, &[&d_tight])
+        .execute_ir("exp_forward", &g_tight, &[&d_tight])
         .unwrap_err();
     assert!(
         matches!(err, OjasError::Unsupported { .. }),

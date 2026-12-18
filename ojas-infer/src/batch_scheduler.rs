@@ -258,6 +258,7 @@ impl<B: Backend> BatchScheduler<B> {
                 requested: (self.active.len() + 1) as u64,
                 cap: self.config.max_concurrent_requests as u64,
                 live: self.active.len() as u64,
+                detail: None,
             });
         }
         if req.prompt.is_empty() {

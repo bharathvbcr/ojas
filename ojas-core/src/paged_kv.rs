@@ -450,6 +450,7 @@ impl KvBlockPool {
                 requested: bpb,
                 cap: self.reserved_bytes,
                 live: self.reserved_bytes,
+                detail: None,
             });
         };
         self.in_use[block_id as usize] = true;
@@ -476,6 +477,7 @@ impl KvBlockPool {
                 requested: (missing as u64).saturating_mul(bpb),
                 cap: self.reserved_bytes,
                 live: (self.live_blocks() as u64).saturating_mul(bpb),
+                detail: None,
             });
         }
         for _ in 0..missing {

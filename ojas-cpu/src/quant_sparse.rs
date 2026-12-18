@@ -513,8 +513,9 @@ pub(crate) fn linear_quant_forward_cpu(
     rows: usize,
     cols: usize,
 ) -> Result<Tensor, OjasError> {
-    let dims =
-        ojas_core::linear_quant_forward_dims(input, packed, scales, biases, scheme, rows, cols)?;
+    let dims = ojas_core::shapes::linear_quant_forward_dims(
+        input, packed, scales, biases, scheme, rows, cols,
+    )?;
     let in_rows = dims.linear.rows;
     let out_shape = dims.linear.out_shape;
 

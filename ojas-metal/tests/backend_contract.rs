@@ -11,7 +11,8 @@ use std::thread;
 
 use common::*;
 use ojas_core::{
-    AdamWConfig, BackendCore, BackendFloat, BackendId, BackendModule, Budget, OjasError, Tensor,
+    AdamWConfig, BackendCore, BackendFloat, BackendId, BackendModule, BackendOptim, Budget,
+    OjasError, Tensor,
 };
 use ojas_metal::MetalBackend;
 
@@ -361,14 +362,14 @@ fn an_all_ignored_batch_is_non_finite() {
 fn head_dim_above_64_is_refused_not_truncated() {
     let m = metal();
     // Derived from the core limit, so raising it keeps this a refusal test.
-    let over = ojas_core::METAL_MAX_HEAD_DIM + 16;
+    let over = ojas_core::backend_contract::METAL_MAX_HEAD_DIM + 16;
     let q = up(&m, &rand(&[1, 1, 4, over as usize], 1, 1.0));
     let r = m.causal_sdpa_forward(&q, &q, &q, None).map(|(y, _)| y);
     assert!(
         matches!(
             r,
             Err(OjasError::UnsupportedHeadDim { head_dim, limit })
-                if head_dim == over && limit == ojas_core::METAL_MAX_HEAD_DIM
+                if head_dim == over && limit == ojas_core::backend_contract::METAL_MAX_HEAD_DIM
         ),
         "{r:?}"
     );
@@ -502,7 +503,8 @@ fn over_budget_outputs_are_capacity_exceeded_before_device_allocation() {
             Err(OjasError::CapacityExceeded {
                 requested: 16384,
                 cap: 20480,
-                live: 16384
+                live: 16384,
+                ..
             })
         ),
         "{r:?}"
