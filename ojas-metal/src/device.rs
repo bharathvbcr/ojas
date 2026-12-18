@@ -241,12 +241,19 @@ const KERNELS: &[&str] = &[
     "ojas_acc_check",
     "ojas_acc_apply",
     "ojas_kv_write",
+    "ojas_kv_write_typed",
     "ojas_lce_stats",
     "ojas_lce_loss",
     "ojas_lce_grad",
     "ojas_add_into",
     "ojas_cached_attn",
+    "ojas_cached_attn_typed",
     "ojas_cached_attn_merge",
+    "ojas_paged_kv_write",
+    "ojas_paged_attn",
+    "ojas_dequant_affine_bf16",
+    "ojas_dequant_fp8_bf16",
+    "ojas_check_finite_fp8",
     "ojas_permute",
     "ojas_permute_runs",
     "ojas_permute_tile",
@@ -537,6 +544,25 @@ struct Half {
     base: usize,
     first: usize,
     n: usize,
+}
+
+/// A contiguous `F32`, `Bf16`, or `Fp8E4M3` window bound at a 4-byte boundary
+/// `base`, with element index `first` within that binding and `n` elements.
+#[derive(Clone)]
+struct ByteView {
+    buf: GpuBuffer,
+    base: usize,
+    first: usize,
+    n: usize,
+}
+
+fn kv_dtype_tag(op: &'static str, dtype: ojas_core::DType) -> Res<u32> {
+    match dtype {
+        ojas_core::DType::F32 => Ok(0),
+        ojas_core::DType::Bf16 => Ok(1),
+        ojas_core::DType::Fp8E4M3 => Ok(2),
+        other => Err(metal_err(format!("{op}: unsupported KV dtype {other:?}"))),
+    }
 }
 
 fn bind(b: &mut Binder<'_>, v: &V, index: usize) {
@@ -1450,6 +1476,36 @@ impl Worker {
         })
     }
 
+    /// A contiguous `F32`, `Bf16`, or `Fp8E4M3` window of `a`, bound at the
+    /// 4-byte boundary at or below `a.off`.
+    fn byte_view(&self, a: Arg, dtype: ojas_core::DType) -> Res<ByteView> {
+        let elem = dtype.size();
+        let buf = self
+            .bufs
+            .get(&a.id)
+            .cloned()
+            .ok_or_else(|| metal_err(format!("unknown device buffer {}", a.id)))?;
+        let end =
+            a.n.checked_mul(elem)
+                .and_then(|b| b.checked_add(a.off))
+                .ok_or_else(|| metal_err("device window overflows"))?;
+        if !a.off.is_multiple_of(elem) || end > buf.nbytes() {
+            return Err(metal_err(format!(
+                "{dtype:?} window [{}, {end}) does not fit device buffer {} of {} bytes",
+                a.off,
+                a.id,
+                buf.nbytes()
+            )));
+        }
+        let base = a.off & !3;
+        Ok(ByteView {
+            buf,
+            base,
+            first: (a.off - base) / elem,
+            n: a.n,
+        })
+    }
+
     /// A device allocation. See [`Self::retrying`].
     fn alloc(&self, bytes: usize) -> Res<GpuBuffer> {
         let buf = self.retrying(bytes, || self.try_alloc(bytes))?;
@@ -1761,6 +1817,22 @@ impl Worker {
             h.n.div_ceil(CHECK_PER_THREAD),
             |b| {
                 set_gpu_buf_offset(b, &h.buf, h.base, 0);
+                bind_st(b, st, 1);
+                set_u32(b, n, 2);
+                set_u32(b, word, 3);
+                set_u32(b, first, 4);
+            },
+        )
+    }
+
+    /// [`Self::check`] of an FP8 E4M3FN window, on its bits.
+    fn check_fp8(&self, st: &St, v: &ByteView, word: u32) -> Res<()> {
+        let (n, first) = (u32_of(v.n)?, u32_of(v.first)?);
+        self.k1(
+            "ojas_check_finite_fp8",
+            v.n.div_ceil(CHECK_PER_THREAD),
+            |b| {
+                set_gpu_buf_offset(b, &v.buf, v.base, 0);
                 bind_st(b, st, 1);
                 set_u32(b, n, 2);
                 set_u32(b, word, 3);
@@ -2368,9 +2440,17 @@ impl Worker {
                 scales,
                 biases,
                 bits,
+                group_size,
                 rows,
                 cols,
-            } => self.dequant_affine([packed, scales, biases], bits, [rows, cols]),
+            } => self.dequant_affine([packed, scales, biases], bits, group_size, [rows, cols]),
+            Cmd::DequantFp8 {
+                data,
+                scales,
+                rows,
+                cols,
+                group_size,
+            } => self.dequant_fp8(data, scales, [rows, cols], group_size),
             Cmd::LinearQForward {
                 x,
                 packed,
@@ -2447,6 +2527,7 @@ impl Worker {
                 q,
                 k,
                 v,
+                cache_dtype,
                 batch,
                 tq,
                 heads,
@@ -2459,17 +2540,72 @@ impl Worker {
                 q,
                 k,
                 v,
+                cache_dtype,
                 [batch, tq, heads, kv_heads, d, cap, kv_len, window],
             ),
             Cmd::KvWrite {
                 cache,
                 src,
+                cache_dtype,
+                src_dtype,
                 batch,
                 tn,
                 cap,
                 row,
                 at,
-            } => self.kv_write(cache, src, batch, tn, cap, row, at),
+            } => self.kv_write(cache, src, cache_dtype, src_dtype, batch, tn, cap, row, at),
+            Cmd::PagedKvWrite {
+                pool,
+                src,
+                slot_mapping,
+                pool_dtype,
+                src_dtype,
+                num_tokens,
+                row,
+            } => self.paged_kv_write(
+                pool,
+                src,
+                slot_mapping,
+                pool_dtype,
+                src_dtype,
+                num_tokens,
+                row,
+            ),
+            Cmd::PagedAttn {
+                q,
+                k_pool,
+                v_pool,
+                block_tables,
+                context_lens,
+                query_offsets,
+                cache_dtype,
+                total_q,
+                num_seqs,
+                max_blocks_per_seq,
+                block_size,
+                heads,
+                kv_heads,
+                d,
+                window,
+            } => self.paged_attn(
+                q,
+                k_pool,
+                v_pool,
+                block_tables,
+                context_lens,
+                query_offsets,
+                cache_dtype,
+                [
+                    total_q,
+                    num_seqs,
+                    max_blocks_per_seq,
+                    block_size,
+                    heads,
+                    kv_heads,
+                    d,
+                    window,
+                ],
+            ),
             Cmd::AdamW {
                 p,
                 g,
@@ -5833,16 +5969,16 @@ impl Worker {
         &mut self,
         [packed, scales, biases]: [Arg; 3],
         bits: ojas_core::AffineBits,
+        group_size: u32,
         [rows, cols]: [u32; 2],
     ) -> Res<Reply> {
         const OP: &str = "dequant_affine_bf16";
-        let tessl_bits = crate::affine::checked_tessl_bits(bits).map_err(metal_err)?;
         let (rows_n, cols_n) = (rows as usize, cols as usize);
         // The size arithmetic has one owner: the host's `AffineSpec::geometry`.
         let ojas_core::AffineGeometry {
             groups: groups_per_row,
             words: words_per_row,
-        } = ojas_core::AffineSpec::new(bits.bits(), ojas_core::AFFINE_GROUP_SIZE)?
+        } = ojas_core::AffineSpec::new(bits.bits(), group_size as usize)?
             .geometry(OP, rows_n, cols_n)?;
         let sizes = [
             (packed, 4, rows_n.checked_mul(words_per_row)),
@@ -5882,58 +6018,159 @@ impl Worker {
             .checked_mul(2)
             .ok_or_else(|| metal_err(format!("{OP}: size overflows")))?;
         let out = self.alloc(out_bytes.next_multiple_of(4))?;
-        let word = self.take_fault_word()?;
-        if let Err(e) = self.status_entry(OP, Some(word)) {
-            self.book.borrow_mut().free_words.push(word);
-            return Err(e);
+        if tessl::dequant::DEQUANT_AFFINE_GROUP_SIZES.contains(&group_size) {
+            let tessl_bits =
+                crate::affine::checked_tessl_bits(bits, group_size).map_err(metal_err)?;
+            let word = self.take_fault_word()?;
+            if let Err(e) = self.status_entry(OP, Some(word)) {
+                self.book.borrow_mut().free_words.push(word);
+                return Err(e);
+            }
+            // The kernel flags a non-finite output in the ring word this entry holds, so the output
+            // is known finite once that word is read, and a later use need not scan it again: the
+            // mark is the one `freeze` earns from its scan, withdrawn by the same `scan` when the
+            // word is raised (`clean_of`). The link is made here, on the entry just pushed, so the
+            // dispatch below stays the last step that can fail; the mark itself is inserted only after
+            // it. It is derived (`from`), not frozen: a write to the output withdraws it in
+            // `writable` instead of being refused, and a direct widened copy inherits it
+            // (`widen_bf16`) and loses it with this one. Until the scan reads the word, a use of the
+            // output runs unscanned, and a fault is still reported at the next sync under this op:
+            // the entry precedes every entry a use records, so no later op's name can win.
+            let id = self.next_id;
+            self.next_id += 1;
+            self.book
+                .borrow_mut()
+                .pending
+                .last_mut()
+                .expect("status_entry just pushed this dequant's entry")
+                .clean_of = Some(id);
+            #[cfg(test)]
+            {
+                self.injected_dequant_failure(DequantFail::Dispatch)?;
+            }
+            tessl::dequant::dequant_affine_bf16(
+                &self.rt,
+                tessl_bits,
+                tessl::dequant::DequantAffineBank {
+                    packed: &bufs[0],
+                    scales: &bufs[1],
+                    biases: &bufs[2],
+                },
+                &out,
+                &self.fault_words[word],
+                tessl::nn::QuantShape {
+                    rows,
+                    cols,
+                    group_size,
+                },
+            )
+            .map_err(metal_err)?;
+            self.bufs.insert(id, out);
+            self.book.borrow_mut().clean.insert(
+                id,
+                Clean {
+                    windows: vec![(0, out_bytes)],
+                    from: Some(packed.id),
+                },
+            );
+            return Ok(Reply::Bufs(vec![NewBuf {
+                id,
+                bytes: out_bytes,
+            }]));
         }
-        // The kernel flags a non-finite output in the ring word this entry holds, so the output
-        // is known finite once that word is read, and a later use need not scan it again: the
-        // mark is the one `freeze` earns from its scan, withdrawn by the same `scan` when the
-        // word is raised (`clean_of`). The link is made here, on the entry just pushed, so the
-        // dispatch below stays the last step that can fail; the mark itself is inserted only after
-        // it. It is derived (`from`), not frozen: a write to the output withdraws it in
-        // `writable` instead of being refused, and a direct widened copy inherits it
-        // (`widen_bf16`) and loses it with this one. Until the scan reads the word, a use of the
-        // output runs unscanned, and a fault is still reported at the next sync under this op:
-        // the entry precedes every entry a use records, so no later op's name can win.
+
+        // Group size outside tessl's [32, 64, 128] (specifically 256): run
+        // ojas_dequant_affine_bf16 with the standard status slab.
+        if !group_size.is_power_of_two() || !group_size.is_multiple_of(8) {
+            return Err(OjasError::Unsupported {
+                op: OP,
+                detail: format!("unsupported affine group_size {group_size}"),
+            });
+        }
+        let n_words = rows_n
+            .checked_mul(words_per_row)
+            .ok_or_else(|| metal_err(format!("{OP}: size overflows")))?;
+        let n_words_u32 = u32_of(n_words)?;
+        let group_shift = group_size.trailing_zeros();
+        let st = self.status(OP)?;
+        self.k1("ojas_dequant_affine_bf16", n_words, |b| {
+            set_gpu_buf_offset(b, &bufs[0], 0, 0);
+            set_gpu_buf_offset(b, &bufs[1], 0, 1);
+            set_gpu_buf_offset(b, &bufs[2], 0, 2);
+            set_gpu_buf_offset(b, &out, 0, 3);
+            bind_st(b, &st, 4);
+            set_u32(b, n_words_u32, 5);
+            set_u32(b, bits.bits(), 6);
+            set_u32(b, group_shift, 7);
+        })?;
         let id = self.next_id;
         self.next_id += 1;
-        self.book
-            .borrow_mut()
-            .pending
-            .last_mut()
-            .expect("status_entry just pushed this dequant's entry")
-            .clean_of = Some(id);
-        #[cfg(test)]
-        {
-            self.injected_dequant_failure(DequantFail::Dispatch)?;
-        }
-        tessl::dequant::dequant_affine_bf16(
-            &self.rt,
-            tessl_bits,
-            tessl::dequant::DequantAffineBank {
-                packed: &bufs[0],
-                scales: &bufs[1],
-                biases: &bufs[2],
-            },
-            &out,
-            &self.fault_words[word],
-            tessl::nn::QuantShape {
-                rows,
-                cols,
-                group_size: ojas_core::AFFINE_GROUP_SIZE as u32,
-            },
-        )
-        .map_err(metal_err)?;
         self.bufs.insert(id, out);
-        self.book.borrow_mut().clean.insert(
+        Ok(Reply::Bufs(vec![NewBuf {
             id,
-            Clean {
-                windows: vec![(0, out_bytes)],
-                from: Some(packed.id),
-            },
-        );
+            bytes: out_bytes,
+        }]))
+    }
+
+    /// `dequant_fp8_bf16`: OCP FP8 E4M3FN `data` `[rows, cols]` and `Bf16`
+    /// `scales` `[rows, cols / group_size]` expanded into a new `Bf16` buffer.
+    fn dequant_fp8(
+        &mut self,
+        data: Arg,
+        scales: Arg,
+        [rows, cols]: [u32; 2],
+        group_size: u32,
+    ) -> Res<Reply> {
+        const OP: &str = "dequant_fp8_bf16";
+        if !group_size.is_power_of_two() {
+            return Err(OjasError::Unsupported {
+                op: OP,
+                detail: format!("unsupported FP8 group_size {group_size}"),
+            });
+        }
+        let (rows_n, cols_n) = (rows as usize, cols as usize);
+        let elems = rows_n
+            .checked_mul(cols_n)
+            .ok_or_else(|| metal_err(format!("{OP}: size overflows")))?;
+        let out_bytes = elems
+            .checked_mul(2)
+            .ok_or_else(|| metal_err(format!("{OP}: size overflows")))?;
+        let dv = self.byte_view(data, ojas_core::DType::Fp8E4M3)?;
+        let sv = self.half_view(scales)?;
+        if dv.n != elems {
+            return Err(metal_err(format!(
+                "{OP}: data window {} != expected {elems}",
+                dv.n
+            )));
+        }
+        let expected_groups = rows_n
+            .checked_mul(cols_n / group_size as usize)
+            .ok_or_else(|| metal_err(format!("{OP}: size overflows")))?;
+        if sv.n != expected_groups {
+            return Err(metal_err(format!(
+                "{OP}: scales window {} != expected {expected_groups}",
+                sv.n
+            )));
+        }
+        let n_elems = u32_of(elems)?;
+        let data_first = u32_of(dv.first)?;
+        let scales_first = u32_of(sv.first)?;
+        let group_shift = group_size.trailing_zeros();
+        let out = self.alloc(out_bytes.next_multiple_of(4))?;
+        let st = self.status(OP)?;
+        self.k1("ojas_dequant_fp8_bf16", elems, |b| {
+            set_gpu_buf_offset(b, &dv.buf, dv.base, 0);
+            set_gpu_buf_offset(b, &sv.buf, sv.base, 1);
+            set_gpu_buf_offset(b, &out, 0, 2);
+            bind_st(b, &st, 3);
+            set_u32(b, n_elems, 4);
+            set_u32(b, group_shift, 5);
+            set_u32(b, data_first, 6);
+            set_u32(b, scales_first, 7);
+        })?;
+        let id = self.next_id;
+        self.next_id += 1;
+        self.bufs.insert(id, out);
         Ok(Reply::Bufs(vec![NewBuf {
             id,
             bytes: out_bytes,
@@ -6777,8 +7014,15 @@ impl Worker {
     }
 
     /// One threadgroup of [`CA_THREADS`] per (query, head) and batch; the
-    /// finite checks are inside `ojas_cached_attn` (see its comment).
-    fn cached_attn(&mut self, q: Arg, k: Arg, v: Arg, dims: [u32; 8]) -> Res<Reply> {
+    /// finite checks are inside `ojas_cached_attn` / `ojas_cached_attn_typed`.
+    fn cached_attn(
+        &mut self,
+        q: Arg,
+        k: Arg,
+        v: Arg,
+        cache_dtype: ojas_core::DType,
+        dims: [u32; 8],
+    ) -> Res<Reply> {
         const OP: &str = "cached_attention_forward";
         let [batch, tq, heads, kv_heads, d, cap, kv_len, window] = dims;
         if tq == 0 || tq > kv_len {
@@ -6795,7 +7039,7 @@ impl Worker {
             });
         }
         let scale = sdpa_scale(d)?;
-        let (qv, kv, vv) = (self.view(q)?, self.view(k)?, self.view(v)?);
+        let qv = self.view(q)?;
         let out = self.fresh(qv.n)?;
         let st = self.status(OP)?;
         let groups = tq as usize * heads as usize;
@@ -6812,31 +7056,68 @@ impl Worker {
         };
         let splits = u32_of(splits)?;
         let splits_flag = splits | if self.bf16_accum() { 0x8000_0000 } else { 0 };
-        self.ktg(
-            "ojas_cached_attn",
-            groups * splits as usize,
-            batch as usize,
-            CA_THREADS,
-            |b| {
-                bind(b, &qv, 0);
-                bind(b, &kv, 1);
-                bind(b, &vv, 2);
-                bind(b, &out, 3);
-                bind_st(b, &st, 4);
-                set_u32(b, tq, 5);
-                set_u32(b, heads, 6);
-                set_u32(b, kv_heads, 7);
-                set_u32(b, d, 8);
-                set_u32(b, cap, 9);
-                set_u32(b, kv_len, 10);
-                set_f32(b, scale, 11);
-                set_u32(b, splits_flag, 12);
-                set_u32(b, chunk, 13);
-                bind(b, &part, 14);
-                set_u32(b, window, 15);
-                set_u32(b, origin, 16);
-            },
-        )?;
+        if cache_dtype == ojas_core::DType::F32 {
+            let (kv, vv) = (self.view(k)?, self.view(v)?);
+            self.ktg(
+                "ojas_cached_attn",
+                groups * splits as usize,
+                batch as usize,
+                CA_THREADS,
+                |b| {
+                    bind(b, &qv, 0);
+                    bind(b, &kv, 1);
+                    bind(b, &vv, 2);
+                    bind(b, &out, 3);
+                    bind_st(b, &st, 4);
+                    set_u32(b, tq, 5);
+                    set_u32(b, heads, 6);
+                    set_u32(b, kv_heads, 7);
+                    set_u32(b, d, 8);
+                    set_u32(b, cap, 9);
+                    set_u32(b, kv_len, 10);
+                    set_f32(b, scale, 11);
+                    set_u32(b, splits_flag, 12);
+                    set_u32(b, chunk, 13);
+                    bind(b, &part, 14);
+                    set_u32(b, window, 15);
+                    set_u32(b, origin, 16);
+                },
+            )?;
+        } else {
+            let dtype_tag = kv_dtype_tag(OP, cache_dtype)?;
+            let kv = self.byte_view(k, cache_dtype)?;
+            let vv = self.byte_view(v, cache_dtype)?;
+            let k_first = u32_of(kv.first)?;
+            let v_first = u32_of(vv.first)?;
+            self.ktg(
+                "ojas_cached_attn_typed",
+                groups * splits as usize,
+                batch as usize,
+                CA_THREADS,
+                |b| {
+                    bind(b, &qv, 0);
+                    set_gpu_buf_offset(b, &kv.buf, kv.base, 1);
+                    set_gpu_buf_offset(b, &vv.buf, vv.base, 2);
+                    bind(b, &out, 3);
+                    bind_st(b, &st, 4);
+                    set_u32(b, tq, 5);
+                    set_u32(b, heads, 6);
+                    set_u32(b, kv_heads, 7);
+                    set_u32(b, d, 8);
+                    set_u32(b, cap, 9);
+                    set_u32(b, kv_len, 10);
+                    set_f32(b, scale, 11);
+                    set_u32(b, splits_flag, 12);
+                    set_u32(b, chunk, 13);
+                    bind(b, &part, 14);
+                    set_u32(b, window, 15);
+                    set_u32(b, origin, 16);
+                    set_u32(b, dtype_tag, 17);
+                    set_u32(b, k_first, 18);
+                    set_u32(b, v_first, 19);
+                },
+            )?;
+        }
         if splits > 1 {
             self.ktg(
                 "ojas_cached_attn_merge",
@@ -6855,12 +7136,15 @@ impl Worker {
         Ok(self.keep(vec![out]))
     }
 
-    /// Check `src`, then `ojas_kv_write` copies it in only if it was finite.
+    /// Check `src`, then `ojas_kv_write` / `ojas_kv_write_typed` copies it in
+    /// only if it was finite.
     #[allow(clippy::too_many_arguments)]
     fn kv_write(
         &mut self,
         cache: Arg,
         src: Arg,
+        cache_dtype: ojas_core::DType,
+        src_dtype: ojas_core::DType,
         batch: u32,
         tn: u32,
         cap: u32,
@@ -6869,7 +7153,6 @@ impl Worker {
     ) -> Res<Reply> {
         const OP: &str = "kv_cache_write";
         self.writable(OP, cache)?;
-        let (cv, sv) = (self.view(cache)?, self.view(src)?);
         let span = u32_of(tn as usize * row as usize)?;
         let cap_span = u32_of(cap as usize * row as usize)?;
         if tn > cap || cap == 0 {
@@ -6878,17 +7161,64 @@ impl Worker {
             )));
         }
         let at_slot = at % cap;
-        if sv.n != batch as usize * span as usize || cv.n != batch as usize * cap_span as usize {
+        let expected_src = batch as usize * span as usize;
+        let expected_cache = batch as usize * cap_span as usize;
+        if cache_dtype == ojas_core::DType::F32 {
+            let (cv, sv) = (self.view(cache)?, self.view(src)?);
+            if sv.n != expected_src || cv.n != expected_cache {
+                return Err(metal_err(format!(
+                    "{OP}: windows do not match the dimensions"
+                )));
+            }
+            let n = u32_of(sv.n)?;
+            let st = self.status(OP)?;
+            self.check(&st, &sv, ST_IN)?;
+            self.k1("ojas_kv_write", sv.n, |b| {
+                bind(b, &sv, 0);
+                bind(b, &cv, 1);
+                bind_st(b, &st, 2);
+                set_u32(b, n, 3);
+                set_u32(b, span, 4);
+                set_u32(b, cap_span, 5);
+                set_u32(b, at_slot, 6);
+                set_u32(b, row, 7);
+                set_u32(b, cap, 8);
+            })?;
+            return Ok(Reply::Done);
+        }
+
+        let cache_tag = kv_dtype_tag(OP, cache_dtype)?;
+        let src_tag = kv_dtype_tag(OP, src_dtype)?;
+        let cv = self.byte_view(cache, cache_dtype)?;
+        let sv = self.byte_view(src, src_dtype)?;
+        if sv.n != expected_src || cv.n != expected_cache {
             return Err(metal_err(format!(
                 "{OP}: windows do not match the dimensions"
             )));
         }
         let n = u32_of(sv.n)?;
+        let src_first = u32_of(sv.first)?;
+        let cache_first = u32_of(cv.first)?;
         let st = self.status(OP)?;
-        self.check(&st, &sv, ST_IN)?;
-        self.k1("ojas_kv_write", sv.n, |b| {
-            bind(b, &sv, 0);
-            bind(b, &cv, 1);
+        match src_dtype {
+            ojas_core::DType::F32 => {
+                let sv_f32 = self.view(src)?;
+                self.check(&st, &sv_f32, ST_IN)?;
+            }
+            ojas_core::DType::Bf16 => {
+                let sh = self.half_view(src)?;
+                self.check_half(&st, &sh, ST_IN)?;
+            }
+            ojas_core::DType::Fp8E4M3 => {
+                self.check_fp8(&st, &sv, ST_IN)?;
+            }
+            other => {
+                return Err(metal_err(format!("{OP}: unsupported src dtype {other:?}")));
+            }
+        }
+        self.k1("ojas_kv_write_typed", sv.n, |b| {
+            set_gpu_buf_offset(b, &sv.buf, sv.base, 0);
+            set_gpu_buf_offset(b, &cv.buf, cv.base, 1);
             bind_st(b, &st, 2);
             set_u32(b, n, 3);
             set_u32(b, span, 4);
@@ -6896,8 +7226,138 @@ impl Worker {
             set_u32(b, at_slot, 6);
             set_u32(b, row, 7);
             set_u32(b, cap, 8);
+            set_u32(b, cache_tag, 9);
+            set_u32(b, src_tag, 10);
+            set_u32(b, src_first, 11);
+            set_u32(b, cache_first, 12);
         })?;
         Ok(Reply::Done)
+    }
+
+    /// Check `src`, then `ojas_paged_kv_write` scatters it into `pool` by
+    /// `slot_mapping` only if `src` is finite.
+    #[allow(clippy::too_many_arguments)]
+    fn paged_kv_write(
+        &mut self,
+        pool: Arg,
+        src: Arg,
+        slot_mapping: Arg,
+        pool_dtype: ojas_core::DType,
+        src_dtype: ojas_core::DType,
+        num_tokens: u32,
+        row: u32,
+    ) -> Res<Reply> {
+        const OP: &str = "paged_kv_cache_write";
+        self.writable(OP, pool)?;
+        let pool_tag = kv_dtype_tag(OP, pool_dtype)?;
+        let src_tag = kv_dtype_tag(OP, src_dtype)?;
+        let pv = self.byte_view(pool, pool_dtype)?;
+        let sv = self.byte_view(src, src_dtype)?;
+        let smv = self.view(slot_mapping)?;
+        let expected_src = num_tokens as usize * row as usize;
+        if sv.n != expected_src || smv.n != num_tokens as usize {
+            return Err(metal_err(format!(
+                "{OP}: windows do not match the dimensions"
+            )));
+        }
+        let n = u32_of(sv.n)?;
+        let src_first = u32_of(sv.first)?;
+        let pool_first = u32_of(pv.first)?;
+        let st = self.status(OP)?;
+        match src_dtype {
+            ojas_core::DType::F32 => {
+                let sv_f32 = self.view(src)?;
+                self.check(&st, &sv_f32, ST_IN)?;
+            }
+            ojas_core::DType::Bf16 => {
+                let sh = self.half_view(src)?;
+                self.check_half(&st, &sh, ST_IN)?;
+            }
+            ojas_core::DType::Fp8E4M3 => {
+                self.check_fp8(&st, &sv, ST_IN)?;
+            }
+            other => {
+                return Err(metal_err(format!("{OP}: unsupported src dtype {other:?}")));
+            }
+        }
+        self.k1("ojas_paged_kv_write", sv.n, |b| {
+            set_gpu_buf_offset(b, &sv.buf, sv.base, 0);
+            set_gpu_buf_offset(b, &pv.buf, pv.base, 1);
+            bind(b, &smv, 2);
+            bind_st(b, &st, 3);
+            set_u32(b, n, 4);
+            set_u32(b, row, 5);
+            set_u32(b, pool_tag, 6);
+            set_u32(b, src_tag, 7);
+            set_u32(b, src_first, 8);
+            set_u32(b, pool_first, 9);
+        })?;
+        Ok(Reply::Done)
+    }
+
+    /// One threadgroup of [`CA_THREADS`] per `(head, token)` over paged KV
+    /// pools (`F32`, `Bf16`, or `Fp8E4M3`), with folded `ST_IN`/`ST_OUT` checks.
+    #[allow(clippy::too_many_arguments)]
+    fn paged_attn(
+        &mut self,
+        q: Arg,
+        k_pool: Arg,
+        v_pool: Arg,
+        block_tables: Arg,
+        context_lens: Arg,
+        query_offsets: Arg,
+        cache_dtype: ojas_core::DType,
+        dims: [u32; 8],
+    ) -> Res<Reply> {
+        const OP: &str = "paged_attention_forward";
+        let [total_q, num_seqs, max_blocks, block_size, heads, kv_heads, d, window] = dims;
+        if d > ATTN_MAX_GENERAL_HEAD_DIM {
+            return Err(OjasError::UnsupportedHeadDim {
+                head_dim: d,
+                limit: ATTN_MAX_GENERAL_HEAD_DIM,
+            });
+        }
+        let scale = sdpa_scale(d)?;
+        let dtype_tag = kv_dtype_tag(OP, cache_dtype)?;
+        let qv = self.view(q)?;
+        let kv = self.byte_view(k_pool, cache_dtype)?;
+        let vv = self.byte_view(v_pool, cache_dtype)?;
+        let btv = self.view(block_tables)?;
+        let clv = self.view(context_lens)?;
+        let qov = self.view(query_offsets)?;
+        let k_first = u32_of(kv.first)?;
+        let v_first = u32_of(vv.first)?;
+        let out = self.fresh(qv.n)?;
+        let st = self.status(OP)?;
+        let flags = dtype_tag | if self.bf16_accum() { 0x8000_0000 } else { 0 };
+        self.ktg(
+            "ojas_paged_attn",
+            heads as usize,
+            total_q as usize,
+            CA_THREADS,
+            |b| {
+                bind(b, &qv, 0);
+                set_gpu_buf_offset(b, &kv.buf, kv.base, 1);
+                set_gpu_buf_offset(b, &vv.buf, vv.base, 2);
+                bind(b, &btv, 3);
+                bind(b, &clv, 4);
+                bind(b, &qov, 5);
+                bind(b, &out, 6);
+                bind_st(b, &st, 7);
+                set_u32(b, heads, 8);
+                set_u32(b, kv_heads, 9);
+                set_u32(b, d, 10);
+                set_u32(b, block_size, 11);
+                set_u32(b, max_blocks, 12);
+                set_u32(b, num_seqs, 13);
+                set_f32(b, scale, 14);
+                set_u32(b, window, 15);
+                set_u32(b, flags, 16);
+                set_u32(b, k_first, 17);
+                set_u32(b, v_first, 18);
+            },
+        )?;
+        Ok(self.keep(vec![out]))
     }
 
     /// `ojas_acc_check` decides (inputs and every sum finite), then

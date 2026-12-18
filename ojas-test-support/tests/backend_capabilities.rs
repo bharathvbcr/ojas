@@ -635,8 +635,6 @@ const METAL_REFUSED_OPS: &[&str] = &[
     "kl_div_backward",
     "nll_loss_forward",
     "nll_loss_backward",
-    "paged_kv_cache_write",
-    "paged_attention_forward",
     "cast_f16",
     "to_f16",
     "cast_fp8_e4m3",

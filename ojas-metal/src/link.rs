@@ -1610,11 +1610,13 @@ pub(crate) enum Cmd {
     /// Grouped-query causal attention of `q [B, Tq, H, D]` against the
     /// `kv_len` positions written to the rings `k`, `v [B, cap, Hkv, D]`
     /// (position `j` in slot `j % cap`), each query seeing the last
-    /// `window` of them (`0`: all).
+    /// `window` of them (`0`: all). `cache_dtype` is `F32`, `Bf16`, or
+    /// `Fp8E4M3`.
     CachedAttn {
         q: Arg,
         k: Arg,
         v: Arg,
+        cache_dtype: ojas_core::DType,
         batch: u32,
         tq: u32,
         heads: u32,
@@ -1625,15 +1627,51 @@ pub(crate) enum Cmd {
         window: u32,
     },
     /// `cache[b, (at + t) % cap] = src[b, t]`, in place, only if `src` is
-    /// finite. `row` is `Hkv * D`.
+    /// finite. `row` is `Hkv * D`. Supports `F32`, `Bf16`, and `Fp8E4M3`
+    /// caches with `F32` or matching `src_dtype`.
     KvWrite {
         cache: Arg,
         src: Arg,
+        cache_dtype: ojas_core::DType,
+        src_dtype: ojas_core::DType,
         batch: u32,
         tn: u32,
         cap: u32,
         row: u32,
         at: u32,
+    },
+    /// `pool[slot_mapping[t]] = src[t]`, in place, only if `src` is finite.
+    /// `row` is `Hkv * D`. Supports `F32`, `Bf16`, and `Fp8E4M3` pools with
+    /// `F32` or matching `src_dtype`.
+    PagedKvWrite {
+        pool: Arg,
+        src: Arg,
+        slot_mapping: Arg,
+        pool_dtype: ojas_core::DType,
+        src_dtype: ojas_core::DType,
+        num_tokens: u32,
+        row: u32,
+    },
+    /// Paged grouped-query causal attention of packed `q [total_q, H, D]`
+    /// against `k_pool`, `v_pool [num_blocks, block_size, Hkv, D]` (`F32`,
+    /// `Bf16`, or `Fp8E4M3`) indexed by `block_tables`, `context_lens`, and
+    /// `query_offsets`.
+    PagedAttn {
+        q: Arg,
+        k_pool: Arg,
+        v_pool: Arg,
+        block_tables: Arg,
+        context_lens: Arg,
+        query_offsets: Arg,
+        cache_dtype: ojas_core::DType,
+        total_q: u32,
+        num_seqs: u32,
+        max_blocks_per_seq: u32,
+        block_size: u32,
+        heads: u32,
+        kv_heads: u32,
+        d: u32,
+        window: u32,
     },
     /// `acc += g`, written only if every input and sum is finite. In place
     /// when `in_place`; otherwise into a new buffer that starts as a copy of
@@ -1830,16 +1868,28 @@ pub(crate) enum Cmd {
     /// buffers, byte offset 0: tessl binds them there) expanded into a new
     /// `Bf16` buffer of `rows * cols` elements. `bits` is the **ojas**
     /// width, because this file also builds without tessl; the device
-    /// thread maps it (`affine.rs`). The kernel's non-finite flag goes to
-    /// one word of the fault ring, which the next scan turns into
-    /// `NonFinite { op: "dequant_affine_bf16" }`.
+    /// thread maps it (`affine.rs`). Group sizes accepted by tessl
+    /// (`32`, `64`, `128`) dispatch tessl's kernel with a ring fault word;
+    /// `256` dispatches `ojas_dequant_affine_bf16` with a status slot.
     DequantAffine {
         packed: Arg,
         scales: Arg,
         biases: Arg,
         bits: ojas_core::AffineBits,
+        group_size: u32,
         rows: u32,
         cols: u32,
+    },
+    /// `dequant_fp8_bf16`: OCP FP8 E4M3FN `data` `[rows, cols]` and `Bf16`
+    /// `scales` `[rows, cols / group_size]` expanded into a new `Bf16` buffer
+    /// of `rows * cols` elements. Non-finite codes, scales, or outputs raise
+    /// `NonFinite { op: "dequant_fp8_bf16" }` at the next sync point.
+    DequantFp8 {
+        data: Arg,
+        scales: Arg,
+        rows: u32,
+        cols: u32,
+        group_size: u32,
     },
     /// Fused `linear_q_forward`: `y = x @ dequant(packed, scales, biases)^T`
     /// without materialising `[out, in]` bf16 weights.

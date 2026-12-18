@@ -43,7 +43,7 @@
       },
       "metal": {
         "crate": "ojas-metal",
-        "implemented": 147,
+        "implemented": 149,
         "refusing_defaults": [
           "abs_backward",
           "abs_forward",
@@ -73,8 +73,6 @@
           "neg_forward",
           "nll_loss_backward",
           "nll_loss_forward",
-          "paged_attention_forward",
-          "paged_kv_cache_write",
           "reduce_max",
           "reduce_max_backward",
           "reduce_min",
@@ -122,8 +120,6 @@
           "neg_forward",
           "nll_loss_backward",
           "nll_loss_forward",
-          "paged_attention_forward",
-          "paged_kv_cache_write",
           "reduce_max",
           "reduce_max_backward",
           "reduce_min",
