@@ -37,9 +37,9 @@ pub trait DeviceBuffer: Any + Send + Sync + fmt::Debug {
     /// - Metal reports it at the next
     ///   [`BackendCore::sync`](crate::BackendCore::sync),
     ///   [`BackendCore::download`](crate::BackendCore::download),
-    ///   [`BackendFloat::clip_grad_norm`](crate::BackendFloat::clip_grad_norm)
+    ///   [`BackendOptim::clip_grad_norm`](crate::BackendOptim::clip_grad_norm)
     ///   or `MetalBackend::with_runtime`.
-    ///   [`BackendModule::adamw_step`](crate::BackendModule::adamw_step)
+    ///   [`BackendOptim::adamw_step`](crate::BackendOptim::adamw_step)
     ///   neither reports nor clears it.
     /// - wgpu defers the fault the read observed to one pair shared by every
     ///   thread of the context, which the next `sync`, `download`,
@@ -279,6 +279,8 @@ pub(crate) const COMPUTE_F32: u8 = 0;
 pub(crate) const COMPUTE_BF16: u8 = 1;
 /// Bits are f16-rounded. Set only by the autocast wrapper after a cast.
 pub(crate) const COMPUTE_F16: u8 = 2;
+/// Bits are fp8-e4m3-rounded. Set only by the autocast wrapper after a cast.
+pub(crate) const COMPUTE_FP8_E4M3: u8 = 3;
 
 /// Magnitude bits of an f32 (the sign cleared).
 const MAGNITUDE: u32 = 0x7fff_ffff;
@@ -503,11 +505,11 @@ pub struct StridedDescriptor {
 fn try_copy<T: Copy>(src: &[T]) -> Result<Vec<T>, OjasError> {
     let mut v = Vec::new();
     if v.try_reserve_exact(src.len()).is_err() {
-        return Err(OjasError::CapacityExceeded {
-            requested: std::mem::size_of_val(src) as u64,
-            cap: 0,
-            live: 0,
-        });
+        return Err(OjasError::capacity_exceeded(
+            std::mem::size_of_val(src) as u64,
+            0,
+            0,
+        ));
     }
     v.extend_from_slice(src);
     Ok(v)
@@ -640,11 +642,11 @@ impl Tensor {
         let Some(data) = HostData::try_zeroed(dtype, nbytes / dtype.size()) else {
             // Release first so `live` does not count the refused request.
             drop(reservation);
-            return Err(OjasError::CapacityExceeded {
-                requested: nbytes_u64,
-                cap: budget.cap_bytes(),
-                live: budget.live_bytes()?,
-            });
+            return Err(OjasError::capacity_exceeded(
+                nbytes_u64,
+                budget.cap_bytes(),
+                budget.live_bytes()?,
+            ));
         };
         let tensor = Self {
             storage: Arc::new(Storage::new(Payload::Host(data), reservation)),
@@ -794,11 +796,11 @@ impl Tensor {
         // decode below, and an error drops the half-built data first.
         let Some(mut data) = HostData::try_with_capacity(dtype, total / dtype.size()) else {
             drop(reservation);
-            return Err(OjasError::CapacityExceeded {
-                requested: total_u64,
-                cap: budget.cap_bytes(),
-                live: budget.live_bytes()?,
-            }
+            return Err(OjasError::capacity_exceeded(
+                total_u64,
+                budget.cap_bytes(),
+                budget.live_bytes()?,
+            )
             .into());
         };
         let chunk_len = total.min(LE_READ_CHUNK_BYTES);
@@ -858,6 +860,93 @@ impl Tensor {
             _ => return Err(storage_mismatch(OP, DType::U32)),
         }
         Ok(tensor)
+    }
+
+    /// Read a single host element at absolute storage element index `elem_idx`
+    /// as `f64`, supporting arbitrary strided host views across all 13 dtypes.
+    pub fn read_host_f64_at_elem(
+        &self,
+        op: &'static str,
+        elem_idx: usize,
+    ) -> Result<f64, OjasError> {
+        let data = self.host_data(op)?;
+        let oob = || OjasError::OutOfRange {
+            op,
+            detail: format!("element index {elem_idx} out of host storage bounds"),
+        };
+        Ok(match (data, self.dtype) {
+            (HostData::F32(v), DType::F32) => f64::from(*v.get(elem_idx).ok_or_else(oob)?),
+            (HostData::F64(v), DType::F64) => *v.get(elem_idx).ok_or_else(oob)?,
+            (HostData::Half(v), DType::Bf16) => f64::from(crate::autocast::bf16_to_f32(
+                *v.get(elem_idx).ok_or_else(oob)?,
+            )),
+            (HostData::Half(v), DType::F16) => {
+                f64::from(crate::dtype::f16_to_f32(*v.get(elem_idx).ok_or_else(oob)?))
+            }
+            (HostData::U8(v), DType::Fp8E4M3) => f64::from(crate::dtype::fp8_e4m3_to_f32(
+                *v.get(elem_idx).ok_or_else(oob)?,
+            )),
+            (HostData::U8(v), DType::Fp8E5M2) => f64::from(crate::dtype::fp8_e5m2_to_f32(
+                *v.get(elem_idx).ok_or_else(oob)?,
+            )),
+            (HostData::I8(v), DType::I8) => f64::from(*v.get(elem_idx).ok_or_else(oob)?),
+            (HostData::I16(v), DType::I16) => f64::from(*v.get(elem_idx).ok_or_else(oob)?),
+            (HostData::I32(v), DType::I32) => f64::from(*v.get(elem_idx).ok_or_else(oob)?),
+            (HostData::I64(v), DType::I64) => *v.get(elem_idx).ok_or_else(oob)? as f64,
+            (HostData::U8(v), DType::U8) => f64::from(*v.get(elem_idx).ok_or_else(oob)?),
+            (HostData::U32(v), DType::U32) => f64::from(*v.get(elem_idx).ok_or_else(oob)?),
+            (HostData::U8(v), DType::Bool) => {
+                if *v.get(elem_idx).ok_or_else(oob)? != 0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            _ => return Err(storage_mismatch(op, self.dtype)),
+        })
+    }
+
+    /// Write a single `f64` value into a uniquely owned contiguous host tensor
+    /// at element index `elem_idx`, converting to `self.dtype`.
+    pub fn write_host_f64_at_elem(
+        &mut self,
+        op: &'static str,
+        elem_idx: usize,
+        value: f64,
+    ) -> Result<(), OjasError> {
+        let dtype = self.dtype;
+        let data = self.host_data_mut(op)?;
+        let oob = || OjasError::OutOfRange {
+            op,
+            detail: format!("element index {elem_idx} out of host storage bounds"),
+        };
+        match (data, dtype) {
+            (HostData::F32(v), DType::F32) => *v.get_mut(elem_idx).ok_or_else(oob)? = value as f32,
+            (HostData::F64(v), DType::F64) => *v.get_mut(elem_idx).ok_or_else(oob)? = value,
+            (HostData::Half(v), DType::Bf16) => {
+                *v.get_mut(elem_idx).ok_or_else(oob)? = crate::autocast::f32_to_bf16(value as f32);
+            }
+            (HostData::Half(v), DType::F16) => {
+                *v.get_mut(elem_idx).ok_or_else(oob)? = crate::dtype::f32_to_f16(value as f32);
+            }
+            (HostData::U8(v), DType::Fp8E4M3) => {
+                *v.get_mut(elem_idx).ok_or_else(oob)? = crate::dtype::f32_to_fp8_e4m3(value as f32);
+            }
+            (HostData::U8(v), DType::Fp8E5M2) => {
+                *v.get_mut(elem_idx).ok_or_else(oob)? = crate::dtype::f32_to_fp8_e5m2(value as f32);
+            }
+            (HostData::I8(v), DType::I8) => *v.get_mut(elem_idx).ok_or_else(oob)? = value as i8,
+            (HostData::I16(v), DType::I16) => *v.get_mut(elem_idx).ok_or_else(oob)? = value as i16,
+            (HostData::I32(v), DType::I32) => *v.get_mut(elem_idx).ok_or_else(oob)? = value as i32,
+            (HostData::I64(v), DType::I64) => *v.get_mut(elem_idx).ok_or_else(oob)? = value as i64,
+            (HostData::U8(v), DType::U8) => *v.get_mut(elem_idx).ok_or_else(oob)? = value as u8,
+            (HostData::U32(v), DType::U32) => *v.get_mut(elem_idx).ok_or_else(oob)? = value as u32,
+            (HostData::U8(v), DType::Bool) => {
+                *v.get_mut(elem_idx).ok_or_else(oob)? = u8::from(value != 0.0);
+            }
+            _ => return Err(storage_mismatch(op, dtype)),
+        }
+        Ok(())
     }
 
     /// Copy raw bf16 bits (`f32` bits `>> 16`) into a new contiguous `Bf16`
@@ -1381,11 +1470,7 @@ impl Tensor {
             })?;
         let mut out = Vec::new();
         if out.try_reserve_exact(total_bytes).is_err() {
-            return Err(OjasError::CapacityExceeded {
-                requested: total_bytes as u64,
-                cap: 0,
-                live: 0,
-            });
+            return Err(OjasError::capacity_exceeded(total_bytes as u64, 0, 0));
         }
         let base_elem = self.byte_offset / elem_size;
         let data = self.host_data(OP)?;
@@ -1450,11 +1535,11 @@ impl Tensor {
         let Some(mut data) = HostData::try_with_capacity(self.dtype, nbytes / self.dtype.size())
         else {
             drop(reservation);
-            return Err(OjasError::CapacityExceeded {
-                requested: nbytes_u64,
-                cap: budget.cap_bytes(),
-                live: budget.live_bytes()?,
-            });
+            return Err(OjasError::capacity_exceeded(
+                nbytes_u64,
+                budget.cap_bytes(),
+                budget.live_bytes()?,
+            ));
         };
         data.extend_decoded(&ne_bytes, Endian::Native);
         let strides = contiguous_strides(&self.shape)?;
@@ -1805,11 +1890,7 @@ impl Tensor {
         let len = w.len * self.dtype.size();
         let mut out = Vec::new();
         if out.try_reserve_exact(len).is_err() {
-            return Err(OjasError::CapacityExceeded {
-                requested: len as u64,
-                cap: 0,
-                live: 0,
-            });
+            return Err(OjasError::capacity_exceeded(len as u64, 0, 0));
         }
         out.resize(len, 0);
         self.write_ne_bytes(&mut out)?;
@@ -1836,11 +1917,7 @@ impl Tensor {
         let per = (piece / size).max(1).min(w.len.max(1));
         let mut buf = Vec::new();
         if buf.try_reserve_exact(per * size).is_err() {
-            return Err(OjasError::CapacityExceeded {
-                requested: (per * size) as u64,
-                cap: 0,
-                live: 0,
-            });
+            return Err(OjasError::capacity_exceeded((per * size) as u64, 0, 0));
         }
         fn walk<T: Copy, const N: usize>(
             values: &[T],
@@ -2074,6 +2151,10 @@ impl Tensor {
         self.dtype == DType::F32 && self.compute_tag() == COMPUTE_F16
     }
 
+    /// An `F32` tensor whose elements are `Fp8E4M3`-rounded (`COMPUTE_FP8_E4M3`).
+    pub fn fp8_exact(&self) -> bool {
+        self.dtype == DType::F32 && self.compute_tag() == COMPUTE_FP8_E4M3
+    }
     /// Executes or returns shape.
     pub fn shape(&self) -> &[usize] {
         &self.shape
@@ -2613,11 +2694,11 @@ impl Tensor {
         let Some(mut data) = HostData::try_with_capacity(self.dtype, len / size) else {
             drop(transient);
             drop(reservation);
-            return Err(OjasError::CapacityExceeded {
-                requested: len_u64,
-                cap: budget.cap_bytes(),
-                live: budget.live_bytes()?,
-            });
+            return Err(OjasError::capacity_exceeded(
+                len_u64,
+                budget.cap_bytes(),
+                budget.live_bytes()?,
+            ));
         };
         let mut done = 0usize;
         while done < len {
@@ -3015,6 +3096,7 @@ mod tests {
                 requested,
                 cap,
                 live,
+                ..
             } => {
                 assert_eq!(requested, (elems * 4) as u64);
                 assert_eq!(cap, u64::MAX);

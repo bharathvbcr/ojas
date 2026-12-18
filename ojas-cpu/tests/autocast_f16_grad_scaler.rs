@@ -3,7 +3,7 @@
 
 use ojas_core::{
     f16_to_f32, f32_to_f16, round_f32_to_f16, Autocast, AutocastMode, BackendCore, BackendModule,
-    Budget, GradScaler, GradScalerConfig, Numerics, SgdConfig, Tensor,
+    BackendOptim, Budget, GradScaler, GradScalerConfig, Numerics, SgdConfig, Tensor,
 };
 use ojas_cpu::CpuBackend;
 

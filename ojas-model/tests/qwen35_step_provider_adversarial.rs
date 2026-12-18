@@ -24,7 +24,7 @@ use ojas_model::qwen35::adapters::BaseIdentity;
 use ojas_model::qwen35::{DeviceHooks, LoraInit, OpenConfig, TapeStepProvider};
 use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
 use ojas_train::lappi::step::{
-    AdamWHyper, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError, StepProvider,
+    AdamWConfig, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError, StepProvider,
 };
 use qwen35_common::lora::*;
 use qwen35_common::*;
@@ -171,13 +171,14 @@ fn job(t: usize, salt: usize, scale: f32) -> Job {
     }
 }
 
-fn hyper(grad_scale: f64) -> AdamWHyper {
-    AdamWHyper {
+fn hyper(grad_scale: f64) -> AdamWConfig {
+    AdamWConfig {
         lr: 5e-3,
         beta1: 0.9,
         beta2: 0.999,
         eps: 1e-8,
         grad_scale,
+        weight_decay: 0.0,
     }
 }
 
@@ -389,7 +390,7 @@ fn check_all_and_apply_all_agree_over_seeded_random_batches() {
         // The oracle, independent of optim.rs: the scale is a finite f32 and
         // every scaled gradient squares to a finite f32.
         let s32 = scale as f32;
-        // `AdamWHyper::validate` refuses a non-positive or non-finite scale up front.
+        // `AdamWConfig::validate` refuses a non-positive or non-finite scale up front.
         let mut want_ok = scale.is_finite() && scale > 0.0 && s32.is_finite();
         if want_ok {
             'leaves: for i in 0..n {

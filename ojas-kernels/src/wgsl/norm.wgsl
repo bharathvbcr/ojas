@@ -56,81 +56,21 @@ fn any_lane(lane: u32, cond: bool) -> bool {
     return workgroupUniformLoad(&ovf_gate) != 0u;
 }
 
-fn row_rstd(lane: u32, s: Seg, dim: u32) -> f32 {
+fn strided_rstd(lane: u32, s: Seg, base: u32, stride: u32, count: u32, mean: f32, subtract_mean: bool) -> f32 {
     let width = pw(3u);
     let eps = pf(2u);
-    var acc = 0.0;
-    if (s.live) {
-        let base = s.row * dim;
-        for (var c = s.at; c < dim; c = c + width) {
-            let v = x0[base + c];
-            acc = acc + v * v;
-        }
-    }
-    let sum_sq = seg_sum(lane, width, acc);
-    let denom = sum_sq / f32(dim) + eps;
-    let need = s.live && nonfinite(denom);
-    var rstd = 0.0;
-    if (!need) {
-        if (s.live && s.at == 0u && !(denom > 0.0)) {
-            raise();
-        }
-        rstd = 1.0 / sqrt(denom);
-    }
-    if (any_lane(lane, s.at == 0u && need)) {
-        var local_max = 0.0;
-        if (need) {
-            let base = s.row * dim;
-            for (var c = s.at; c < dim; c = c + width) {
-                let xv = x0[base + c];
-                report(xv);
-                local_max = max(local_max, abs(xv));
-            }
-        }
-        let m = seg_max(lane, width, local_max);
-        let ok_m = need && !nonfinite(m) && m > 0.0;
-        var sq_u = 0.0;
-        if (ok_m) {
-            let base = s.row * dim;
-            for (var c = s.at; c < dim; c = c + width) {
-                let u = x0[base + c] / m;
-                sq_u = sq_u + u * u;
-            }
-        }
-        let sum_sq_u = seg_sum(lane, width, sq_u);
-        if (need) {
-            if (!ok_m || nonfinite(sum_sq_u)) {
-                if (s.at == 0u) {
-                    raise();
-                }
-            } else {
-                let denom_u = sum_sq_u / f32(dim) + (eps / m) / m;
-                if (nonfinite(denom_u) || !(denom_u > 0.0)) {
-                    if (s.at == 0u) {
-                        raise();
-                    }
-                } else {
-                    rstd = (1.0 / sqrt(denom_u)) / m;
-                }
-            }
-        }
-    }
-    return rstd;
-}
-
-fn row_dev_rstd(lane: u32, s: Seg, dim: u32, mean: f32) -> f32 {
-    let width = pw(3u);
-    let eps = pf(2u);
-    let base = s.row * dim;
     var sq = 0.0;
     if (s.live) {
-        for (var c = s.at; c < dim; c = c + width) {
-            let d = x0[base + c] - mean;
+        for (var c = s.at; c < count; c = c + width) {
+            var d = x0[base + c * stride];
+            if (subtract_mean) {
+                d = d - mean;
+            }
             sq = sq + d * d;
         }
     }
     let sum_sq = seg_sum(lane, width, sq);
-    let denom = sum_sq / f32(dim) + eps;
+    let denom = sum_sq / f32(count) + eps;
     let need = s.live && nonfinite(denom);
     var rstd = 0.0;
     if (!need) {
@@ -142,11 +82,14 @@ fn row_dev_rstd(lane: u32, s: Seg, dim: u32, mean: f32) -> f32 {
     if (any_lane(lane, s.at == 0u && need)) {
         var local_max = 0.0;
         if (need) {
-            if (s.at == 0u) {
+            if (subtract_mean && s.at == 0u) {
                 report(mean);
             }
-            for (var c = s.at; c < dim; c = c + width) {
-                let d = x0[base + c] - mean;
+            for (var c = s.at; c < count; c = c + width) {
+                var d = x0[base + c * stride];
+                if (subtract_mean) {
+                    d = d - mean;
+                }
                 report(d);
                 local_max = max(local_max, abs(d));
             }
@@ -155,8 +98,12 @@ fn row_dev_rstd(lane: u32, s: Seg, dim: u32, mean: f32) -> f32 {
         let ok_m = need && !nonfinite(m) && m > 0.0;
         var sq_u = 0.0;
         if (ok_m) {
-            for (var c = s.at; c < dim; c = c + width) {
-                let u = (x0[base + c] - mean) / m;
+            for (var c = s.at; c < count; c = c + width) {
+                var d = x0[base + c * stride];
+                if (subtract_mean) {
+                    d = d - mean;
+                }
+                let u = d / m;
                 sq_u = sq_u + u * u;
             }
         }
@@ -167,7 +114,7 @@ fn row_dev_rstd(lane: u32, s: Seg, dim: u32, mean: f32) -> f32 {
                     raise();
                 }
             } else {
-                let denom_u = sum_sq_u / f32(dim) + (eps / m) / m;
+                let denom_u = sum_sq_u / f32(count) + (eps / m) / m;
                 if (nonfinite(denom_u) || !(denom_u > 0.0)) {
                     if (s.at == 0u) {
                         raise();
@@ -187,9 +134,9 @@ fn rms_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: v
     if (flat_group(wg, nwg) * (256u / pw(3u)) >= pw(0u)) { return; }
     let dim = pw(1u);
     let s = seg_of(wg, nwg, lid.x);
-    let rstd = row_rstd(lid.x, s, dim);
-    if (!s.live) { return; }
     let base = s.row * dim;
+    let rstd = strided_rstd(lid.x, s, base, 1u, dim, 0.0, false);
+    if (!s.live) { return; }
     for (var c = s.at; c < dim; c = c + pw(3u)) {
         let v = x0[base + c] * rstd * x1[c];
         report(v);
@@ -204,8 +151,8 @@ fn rms_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: v
     let dim = pw(1u);
     let width = pw(3u);
     let s = seg_of(wg, nwg, lid.x);
-    let rstd = row_rstd(lid.x, s, dim);
     let base = s.row * dim;
+    let rstd = strided_rstd(lid.x, s, base, 1u, dim, 0.0, false);
     var acc = 0.0;
     if (s.live) {
         for (var c = s.at; c < dim; c = c + width) {
@@ -245,7 +192,7 @@ fn layer_norm_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups)
         }
     }
     let mean = seg_sum(lid.x, width, sum) / f32(dim);
-    let rstd = row_dev_rstd(lid.x, s, dim, mean);
+    let rstd = strided_rstd(lid.x, s, base, 1u, dim, mean, true);
     if (!s.live) { return; }
     for (var c = s.at; c < dim; c = c + width) {
         let v = (x0[base + c] - mean) * rstd * x1[c] + x2[c];
@@ -270,7 +217,7 @@ fn layer_norm_bwd_rows(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgr
         }
     }
     let mean = seg_sum(lid.x, width, sum) / f32(dim);
-    let rstd = row_dev_rstd(lid.x, s, dim, mean);
+    let rstd = strided_rstd(lid.x, s, base, 1u, dim, mean, true);
     var sum_dxhat = 0.0;
     var sum_dxhat_xhat = 0.0;
     if (s.live) {
@@ -1103,68 +1050,6 @@ fn chan_pair_finish(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroup
 // ---- ChannelLayerNorm ([N, C, H, W], normalize across C at each (n, s)) ----
 // Words: 0 rows (N*S), 1 channels (C), 2 eps bits, 3 width, 4 spatial (S).
 // x0 = x, x1 = weight [C], x2 = bias [C]. y0 = y.
-fn cln_rstd(lane: u32, s: Seg, ch: u32, sp: u32, img_base: u32, mean: f32) -> f32 {
-    let width = pw(3u);
-    let eps = pf(2u);
-    var sq = 0.0;
-    if (s.live) {
-        for (var c = s.at; c < ch; c = c + width) {
-            let d = x0[img_base + c * sp] - mean;
-            sq = sq + d * d;
-        }
-    }
-    let sum_sq = seg_sum(lane, width, sq);
-    let denom = sum_sq / f32(ch) + eps;
-    let need = s.live && nonfinite(denom);
-    var rstd = 0.0;
-    if (!need) {
-        if (s.live && s.at == 0u && !(denom > 0.0)) {
-            raise();
-        }
-        rstd = 1.0 / sqrt(denom);
-    }
-    if (any_lane(lane, s.at == 0u && need)) {
-        var local_max = 0.0;
-        if (need) {
-            if (s.at == 0u) {
-                report(mean);
-            }
-            for (var c = s.at; c < ch; c = c + width) {
-                let d = x0[img_base + c * sp] - mean;
-                report(d);
-                local_max = max(local_max, abs(d));
-            }
-        }
-        let m = seg_max(lane, width, local_max);
-        let ok_m = need && !nonfinite(m) && m > 0.0;
-        var sq_u = 0.0;
-        if (ok_m) {
-            for (var c = s.at; c < ch; c = c + width) {
-                let u = (x0[img_base + c * sp] - mean) / m;
-                sq_u = sq_u + u * u;
-            }
-        }
-        let sum_sq_u = seg_sum(lane, width, sq_u);
-        if (need) {
-            if (!ok_m || nonfinite(sum_sq_u)) {
-                if (s.at == 0u) {
-                    raise();
-                }
-            } else {
-                let denom_u = sum_sq_u / f32(ch) + (eps / m) / m;
-                if (nonfinite(denom_u) || !(denom_u > 0.0)) {
-                    if (s.at == 0u) {
-                        raise();
-                    }
-                } else {
-                    rstd = (1.0 / sqrt(denom_u)) / m;
-                }
-            }
-        }
-    }
-    return rstd;
-}
-
 @compute @workgroup_size(256, 1, 1)
 fn cln_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     if (flat_group(wg, nwg) * (256u / pw(3u)) >= pw(0u)) { return; }
@@ -1182,7 +1067,7 @@ fn cln_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: v
         }
     }
     let mean = seg_sum(lid.x, width, sum) / f32(ch);
-    let rstd = cln_rstd(lid.x, s, ch, sp, img_base, mean);
+    let rstd = strided_rstd(lid.x, s, img_base, sp, ch, mean, true);
     if (!s.live) { return; }
     for (var c = s.at; c < ch; c = c + width) {
         let off = img_base + c * sp;
@@ -1212,7 +1097,7 @@ fn cln_bwd_pos(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw
         }
     }
     let mean = seg_sum(lid.x, width, sum) / f32(ch);
-    let rstd = cln_rstd(lid.x, s, ch, sp, img_base, mean);
+    let rstd = strided_rstd(lid.x, s, img_base, sp, ch, mean, true);
     var sum_dxhat = 0.0;
     var sum_dxhat_xhat = 0.0;
     if (s.live) {

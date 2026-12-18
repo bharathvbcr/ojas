@@ -14,7 +14,12 @@ use ojas_core::{AffineBits, Tensor};
 const OP: &str = "dequant_affine_bf16";
 
 fn worker() -> Worker {
-    Worker::open(Arc::new(Waits::default()), Budget::new(1 << 36)).expect("Metal device")
+    Worker::open(
+        Arc::new(Waits::default()),
+        Budget::new(1 << 36),
+        Arc::new(crate::link::CancelState::default()),
+    )
+    .expect("Metal device")
 }
 
 fn host() -> Budget {

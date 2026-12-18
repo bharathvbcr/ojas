@@ -1,6 +1,6 @@
 [package]
 name = "ojas-train"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -10,6 +10,7 @@ description = "Training loop, schedules and recipes over ojas. Shell: SHA-256 fo
 
 [dependencies]
 ojas-core = { version = "0.1.0", path = "../ojas-core" }
+ojas-data = { version = "0.1.0", path = "../ojas-data" }
 ojas-device = { version = "0.1.0", path = "../ojas-device" }
 ojas-io = { version = "0.1.0", path = "../ojas-io" }
 

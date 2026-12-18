@@ -24,7 +24,7 @@ use std::thread;
 
 use common::*;
 use ojas_core::{
-    AdamWConfig, BackendCore, BackendFloat, BackendId, BackendModule, Budget, DType, OjasError,
+    AdamWConfig, BackendCore, BackendFloat, BackendId, BackendOptim, Budget, DType, OjasError,
     Tensor,
 };
 use tessl::shared_buf::SharedAlloc;
