@@ -2,7 +2,7 @@
 //! symmetric per-channel `INT8` linear kernels with `i32` accumulator overflow guards
 //! ($K \le 131,071$), and Wanda `2:4` structured-sparse slow-weight compression.
 
-use ojas_core::{BackendId, Budget, DType, OjasError, Tensor};
+use ojas_core::{exp_exact, ln_exact, log1p_f64, BackendId, Budget, DType, OjasError, Tensor};
 
 /// Maximum safe inner dimension $K$ for symmetric `i8 x i8 -> i32` GEMM accumulation
 /// without saturation: $\lfloor (2^{31} - 1) / 127^2 \rfloor = 133,128 \implies K_{\max} = 131,071 = 2^{17} - 1$.
@@ -113,7 +113,7 @@ pub fn cross_entropy_mean_backward_exact_margin(
             let mut s_other = 0.0f32;
             for (c, &z) in row.iter().enumerate() {
                 if c != target_col {
-                    let e = (z - max_val).exp();
+                    let e = exp_exact(z - max_val);
                     g_row[c] = e;
                     s_other += e;
                 }
@@ -128,11 +128,11 @@ pub fn cross_entropy_mean_backward_exact_margin(
                 }
             }
             g_row[target_col] = -(s_other / d) / denom;
-            total_loss += s_other.ln_1p();
+            total_loss += log1p_f64(f64::from(s_other)) as f32;
         } else {
             let mut sum = 0.0f32;
             for (c, &z) in row.iter().enumerate() {
-                let e = (z - max_val).exp();
+                let e = exp_exact(z - max_val);
                 g_row[c] = e;
                 sum += e;
             }
@@ -143,7 +143,7 @@ pub fn cross_entropy_mean_backward_exact_margin(
                 *slot = (*slot / sum) / denom;
             }
             g_row[target_col] -= 1.0 / denom;
-            total_loss += max_val + sum.ln() - picked;
+            total_loss += max_val + ln_exact(sum) - picked;
         }
     }
 
@@ -247,7 +247,7 @@ pub fn causal_sdpa_backward_gauge_projected(
                     let v_row = &v_vals[kv_plane + j * dim..kv_plane + (j + 1) * dim];
                     let score: f32 =
                         q_row.iter().zip(k_row).map(|(&x, &y)| x * y).sum::<f32>() * scale;
-                    let p = (score - row_lse).exp();
+                    let p = exp_exact(score - row_lse);
                     let dp: f32 = gy_row.iter().zip(v_row).map(|(&g, &vv)| g * vv).sum();
                     if !(p.is_finite() && dp.is_finite()) {
                         return Err(nonfinite_err(OP));
