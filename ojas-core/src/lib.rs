@@ -100,7 +100,7 @@ pub use backend::{
     CeChunk, CeGrads, GatedRmsGrad, GdnDecayGrad, GdnForward, GdnGrad, GdnInputs, GemmProvider,
     LinearCe, MuonNs5Config, Ns5Precision, Numerics, OptimizerKind, PerHeadGateGrad,
     RMSpropBatchEntry, RMSpropConfig, RmspropConfig, SgdConfig, SubnormalMode, ValueResidualGrad,
-    BACKEND_METHODS, BACKEND_OP_METHODS,
+    BACKEND_METHODS, BACKEND_OP_METHODS, CORE_EXACT_OPS,
 };
 pub use batch_norm::{BatchNormOut, RunningStats};
 pub use budget::{Budget, BudgetTrimHandler, Reservation, Scratch};
@@ -171,7 +171,7 @@ pub use spatial::{
     axial_rope_2d_tables, pixel_shuffle, pixel_unshuffle, window_merge, window_partition,
     Conv2dParams, ConvGrad, ConvTranspose2dParams,
 };
-pub use tanh_exact::{tanh_backward_exact, tanh_exact};
+pub use tanh_exact::{tanh_backward_exact, tanh_exact, tanh_f64};
 pub use tensor::{
     f32_all_finite, mix_seed_stream, splitmix64_counter, stream_key, DeviceBuffer, HostElement,
     StridedDescriptor, Tensor, LE_READ_CHUNK_BYTES, READBACK_CHUNK_BYTES,
