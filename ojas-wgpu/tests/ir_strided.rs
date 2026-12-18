@@ -159,7 +159,8 @@ fn bounded_ir_shader_cache_enforces_budget_and_reuses_across_shapes() {
         let h2 = host(11, shape);
         let d1 = backend.upload(&h1).unwrap();
         let d2 = backend.upload(&h2).unwrap();
-        let _ = backend.sub_forward(&d1, &d2).unwrap();
+        let g = ir::ops::sub_forward(&d1, &d2).unwrap();
+        let _ = backend.execute_ir("sub_forward", &g, &[&d1, &d2]).unwrap();
     }
     let stats = backend.ir_cache_stats();
     assert_eq!(
@@ -175,9 +176,12 @@ fn bounded_ir_shader_cache_enforces_budget_and_reuses_across_shapes() {
     // Inserting more distinct graphs than max_entries=2 evicts LRU cleanly.
     let h = host(20, &[2, 4]);
     let d = backend.upload(&h).unwrap();
-    let _ = backend.exp_forward(&d).unwrap();
-    let _ = backend.pow_forward(&d, 2.0).unwrap();
-    let _ = backend.pow_forward(&d, 3.0).unwrap();
+    let g_exp = ir::ops::exp_forward(&d).unwrap();
+    let g_pow2 = ir::ops::pow_forward(&d, 2.0).unwrap();
+    let g_pow3 = ir::ops::pow_forward(&d, 3.0).unwrap();
+    let _ = backend.execute_ir("exp_forward", &g_exp, &[&d]).unwrap();
+    let _ = backend.execute_ir("pow_forward", &g_pow2, &[&d]).unwrap();
+    let _ = backend.execute_ir("pow_forward", &g_pow3, &[&d]).unwrap();
     let stats2 = backend.ir_cache_stats();
     assert!(
         stats2.live_entries <= 2,
@@ -191,7 +195,10 @@ fn bounded_ir_shader_cache_enforces_budget_and_reuses_across_shapes() {
         .with_ir_cache_bounds(4, 256 * 1024, Some(Duration::from_nanos(0)))
         .unwrap();
     let d_tight = tight.upload(&h).unwrap();
-    let err = tight.exp_forward(&d_tight).unwrap_err();
+    let g_tight = ir::ops::exp_forward(&d_tight).unwrap();
+    let err = tight
+        .execute_ir("exp_forward", &g_tight, &[&d_tight])
+        .unwrap_err();
     assert!(
         matches!(err, OjasError::Unsupported { .. }),
         "expected deadline failure, got {err:?}"
