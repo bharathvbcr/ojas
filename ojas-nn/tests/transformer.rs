@@ -833,7 +833,7 @@ fn hf_config_parser_supports_llama_qwen2_mistral_and_rejects_unsupported() {
         "intermediate_size": 48,
         "num_hidden_layers": 1,
         "num_attention_heads": 4,
-        "rope_scaling": {"type": "yarn", "factor": 4.0}
+        "rope_scaling": {"type": "su", "factor": 4.0}
     }"#;
     assert!(matches!(
         DenseCausalLmConfig::from_hf_json(bad_rope),
@@ -1265,4 +1265,130 @@ fn tight_budget_returns_capacity_exceeded_cleanly() {
     drop(model);
     drop(store);
     assert_eq!(init_budget.live_bytes().unwrap(), 0);
+}
+
+#[test]
+fn hf_config_parses_all_rope_scaling_modes_and_builds_scaled_rope() {
+    use ojas_core::{rope_tables_1d, RopeScaling};
+
+    let cases: &[(&str, RopeScaling)] = &[
+        (r#"{"rope_type": "default"}"#, RopeScaling::Default),
+        (
+            r#"{"type": "linear", "factor": 2.0}"#,
+            RopeScaling::Linear { factor: 2.0 },
+        ),
+        (
+            r#"{"rope_type": "dynamic", "factor": 2.5, "original_max_position_embeddings": 8}"#,
+            RopeScaling::DynamicNtk {
+                factor: 2.5,
+                original_max_position_embeddings: 8,
+            },
+        ),
+        (
+            r#"{"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 8, "beta_fast": 32.0, "beta_slow": 1.0, "attention_factor": 1.1}"#,
+            RopeScaling::Yarn {
+                factor: 4.0,
+                original_max_position_embeddings: 8,
+                beta_fast: 32.0,
+                beta_slow: 1.0,
+                attention_factor: Some(1.1),
+            },
+        ),
+        (
+            r#"{"rope_type": "llama3", "factor": 8.0, "low_freq_factor": 1.0, "high_freq_factor": 4.0, "original_max_position_embeddings": 8}"#,
+            RopeScaling::Llama3 {
+                factor: 8.0,
+                low_freq_factor: 1.0,
+                high_freq_factor: 4.0,
+                original_max_position_embeddings: 8,
+            },
+        ),
+    ];
+
+    let (budget, backend) = exact_cpu(64 * 1024 * 1024);
+    for (scaling_json, expected) in cases {
+        let json = format!(
+            r#"{{
+                "model_type": "llama",
+                "vocab_size": 16,
+                "hidden_size": 16,
+                "intermediate_size": 24,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 2,
+                "max_position_embeddings": 16,
+                "rope_theta": 10000.0,
+                "rope_scaling": {scaling_json}
+            }}"#
+        );
+        let cfg = DenseCausalLmConfig::from_hf_json(&json).unwrap();
+        assert_eq!(cfg.rope_scaling, *expected);
+
+        let rope = RotaryEmbedding::new_with_scaling(
+            cfg.head_dim,
+            cfg.max_position_embeddings,
+            cfg.rope_theta,
+            cfg.rope_scaling,
+            &budget,
+        )
+        .unwrap();
+        assert_eq!(rope.rope_scaling(), *expected);
+        if *expected != RopeScaling::Default {
+            let pos: Vec<u32> = (0..cfg.max_position_embeddings as u32).collect();
+            let (ref_cos, ref_sin) =
+                rope_tables_1d(&pos, cfg.head_dim, cfg.rope_theta, *expected, &budget).unwrap();
+            assert_eq!(
+                rope.cos().f32_slice().unwrap(),
+                ref_cos.f32_slice().unwrap()
+            );
+            assert_eq!(
+                rope.sin().f32_slice().unwrap(),
+                ref_sin.f32_slice().unwrap()
+            );
+        }
+
+        let mut store = ParamStore::new();
+        let model = DenseCausalLm::new(cfg, 7, &budget, &mut store).unwrap();
+        let ids = Tensor::from_u32(&[1, 2, 3, 4], &[1, 4], &budget).unwrap();
+        let targets = Tensor::from_u32(&[2, 3, 4, 5], &[1, 4], &budget).unwrap();
+        let mut tape = Tape::new(backend.clone());
+        let loss = model.forward_loss(&mut tape, &ids, &targets, None).unwrap();
+        assert!(tape.value(loss).unwrap().f32_slice().unwrap()[0].is_finite());
+        tape.backward(loss).unwrap();
+        let grads = extract_grads_and_clear(&mut tape, &store.trainable()).unwrap();
+        assert!(!grads.is_empty());
+    }
+}
+
+#[test]
+fn swiglu_mlp_uses_fused_swiglu_forward_and_backward() {
+    let (budget, backend) = exact_cpu(64 * 1024 * 1024);
+    let mut store = ParamStore::new();
+    let mlp = SwiGluMlp::new("mlp", 8, 12, false, 11, &budget, &mut store).unwrap();
+    let x = Tensor::randn_seeded(&[2, 3, 8], 19, 0, &budget).unwrap();
+
+    // Eval forward must match Tape forward bit-for-bit on Exact CPU.
+    let mut eval = Eval::new(backend.clone());
+    let eval_out = mlp.forward(&mut eval, x.clone()).unwrap();
+
+    let mut tape = Tape::new(backend.clone());
+    let x_var = tape.leaf(x.clone()).unwrap();
+    let tape_out = mlp.forward(&mut tape, x_var).unwrap();
+    assert_eq!(
+        eval_out.f32_slice().unwrap(),
+        tape.value(tape_out).unwrap().f32_slice().unwrap()
+    );
+
+    // Verify backward gradients through fused swiglu_backward are finite and non-zero.
+    let target = Tensor::randn_seeded(&[2, 3, 8], 23, 0, &budget).unwrap();
+    let target_var = tape.frozen_leaf(target).unwrap();
+    let loss = tape.mse_loss(tape_out, target_var).unwrap();
+    tape.backward(loss).unwrap();
+    let x_grad = match tape.grad(x_var).unwrap() {
+        ojas_autograd::Grad::Present(t) => t.f32_slice().unwrap().to_vec(),
+        other => panic!("expected Grad::Present, got {other:?}"),
+    };
+    assert!(x_grad.iter().all(|v| v.is_finite()));
+    assert!(x_grad.iter().any(|v| v.abs() > 1e-6));
+    let grads = extract_grads_and_clear(&mut tape, &store.trainable()).unwrap();
+    assert_eq!(grads.len(), 3);
 }

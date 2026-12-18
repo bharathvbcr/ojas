@@ -86,7 +86,7 @@ use crate::optim::{
 use crate::pointwise::{
     add_backward, add_forward, ce_input, cross_entropy_grad, embedding_backward, embedding_forward,
     embedding_forward_bf16, gate_backward, gate_forward, mul_backward, mul_forward, silu_backward,
-    silu_forward, value_residual_backward, value_residual_forward,
+    silu_forward, swiglu_backward, swiglu_forward, value_residual_backward, value_residual_forward,
 };
 use crate::pool::{Exec, Pool};
 use crate::spatial::{
@@ -2032,6 +2032,40 @@ impl BackendModule for CpuBackend {
                 })
             }
         }
+    }
+
+    fn swiglu_forward(&self, gate: &Tensor, up: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "swiglu_forward";
+        ojas_core::shapes::swiglu_forward_dims(gate, up)?;
+        let exec = self.exec();
+        if gate.dtype() == DType::Bf16 {
+            return crate::bf16_ops::swiglu_forward_bf16(OP, &self.budget, exec, gate, up);
+        }
+        let [g, u] = f32_operands(OP, exec, [gate, up])?;
+        swiglu_forward(OP, &self.budget, exec, g, u, gate.shape())
+    }
+
+    fn swiglu_backward(
+        &self,
+        gate: &Tensor,
+        up: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        const OP: &str = "swiglu_backward";
+        ojas_core::shapes::swiglu_backward_dims(gate, up, grad_output)?;
+        let exec = self.exec();
+        if gate.dtype() == DType::Bf16 {
+            return crate::bf16_ops::swiglu_backward_bf16(
+                OP,
+                &self.budget,
+                exec,
+                gate,
+                up,
+                grad_output,
+            );
+        }
+        let [g, u, dy] = f32_operands(OP, exec, [gate, up, grad_output])?;
+        swiglu_backward(OP, &self.budget, exec, g, u, dy, gate.shape())
     }
 
     fn causal_conv1d_silu_forward(

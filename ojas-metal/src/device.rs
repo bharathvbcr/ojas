@@ -260,6 +260,8 @@ const KERNELS: &[&str] = &[
     "ojas_f32_to_bf16",
     "ojas_silu_fwd",
     "ojas_silu_bwd",
+    "ojas_swiglu_fwd",
+    "ojas_swiglu_bwd",
     "ojas_sigmoid_fwd",
     "ojas_relu_fwd",
     "ojas_tanh_fwd",
@@ -2495,6 +2497,8 @@ impl Worker {
             ),
             Cmd::Silu { x } => self.silu(x, None),
             Cmd::SiluBwd { x, gy } => self.silu(x, Some(gy)),
+            Cmd::Swiglu { gate, up } => self.swiglu(gate, up, None),
+            Cmd::SwigluBwd { gate, up, gy } => self.swiglu(gate, up, Some(gy)),
             Cmd::Sigmoid { x } => self.sigmoid(x, None),
             Cmd::Relu { x } => self.relu(x),
             Cmd::SigmoidBwd { x, gy } => self.sigmoid(x, Some(gy)),
@@ -3693,6 +3697,7 @@ impl Worker {
             RopeMode::Same => (0u32, 1u32, 1u32),
             RopeMode::TimeDim { time, heads } => (1, time, heads),
             RopeMode::Interleaved { time, heads } => (2, time, heads),
+            RopeMode::BatchTimeDim { time, heads } => (3, time, heads),
         };
         let st = self.status(op)?;
         let covers_all = rows > 0
@@ -3700,7 +3705,7 @@ impl Worker {
             && heads > 0
             && time > 0
             && (mode_u == 0 || (rows / heads) >= time)
-            && (mode_u == 1 || rotary == dim);
+            && (mode_u == 1 || mode_u == 3 || rotary == dim);
         if !covers_all {
             for v in [&xv, &cv, &sv] {
                 self.check(&st, v, ST_IN)?;
@@ -6502,6 +6507,46 @@ impl Worker {
             })?,
         }
         Ok(self.keep(vec![y]))
+    }
+
+    fn swiglu(&mut self, gate: Arg, up: Arg, gy: Option<Arg>) -> Res<Reply> {
+        let op = if gy.is_some() {
+            "swiglu_backward"
+        } else {
+            "swiglu_forward"
+        };
+        let gv = self.view(gate)?;
+        let uv = self.view(up)?;
+        let gov = gy.map(|g| self.view(g)).transpose()?;
+        let n = u32_of(gv.n)?;
+        let st = self.status(op)?;
+        match &gov {
+            None => {
+                let y = self.fresh(gv.n)?;
+                self.k1("ojas_swiglu_fwd", gv.n, |b| {
+                    bind(b, &gv, 0);
+                    bind(b, &uv, 1);
+                    bind(b, &y, 2);
+                    set_u32(b, n, 3);
+                    bind_st(b, &st, 4);
+                })?;
+                Ok(self.keep(vec![y]))
+            }
+            Some(go) => {
+                let gg = self.fresh(gv.n)?;
+                let gu = self.fresh(gv.n)?;
+                self.k1("ojas_swiglu_bwd", gv.n, |b| {
+                    bind(b, &gv, 0);
+                    bind(b, &uv, 1);
+                    bind(b, go, 2);
+                    bind(b, &gg, 3);
+                    bind(b, &gu, 4);
+                    set_u32(b, n, 5);
+                    bind_st(b, &st, 6);
+                })?;
+                Ok(self.keep(vec![gg, gu]))
+            }
+        }
     }
 
     fn sigmoid(&mut self, x: Arg, gy: Option<Arg>) -> Res<Reply> {

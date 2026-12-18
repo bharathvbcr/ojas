@@ -5,7 +5,7 @@
 //! code path and produce bit-identical outputs under `Numerics::Exact` CPU.
 //! Every parameter and RoPE cache tensor is charged to an explicit [`Budget`].
 
-use ojas_core::{BackendCore, Budget, DType, OjasError, Tensor};
+use ojas_core::{rope_tables_1d, BackendCore, Budget, DType, OjasError, RopeScaling, Tensor};
 
 use crate::exec::Executor;
 use crate::layers::{Embedding, Linear, RmsNorm};
@@ -31,6 +31,7 @@ pub struct RotaryEmbedding {
     head_dim: usize,
     max_seq_len: usize,
     rope_theta: f64,
+    rope_scaling: RopeScaling,
 }
 
 impl RotaryEmbedding {
@@ -42,6 +43,24 @@ impl RotaryEmbedding {
         head_dim: usize,
         max_seq_len: usize,
         rope_theta: f64,
+        budget: &Budget,
+    ) -> Result<Self, OjasError> {
+        Self::new_with_scaling(
+            head_dim,
+            max_seq_len,
+            rope_theta,
+            RopeScaling::Default,
+            budget,
+        )
+    }
+
+    /// Build deterministic `cos` and `sin` tables for positions `0..max_seq_len`
+    /// under the specified [`RopeScaling`] mode.
+    pub fn new_with_scaling(
+        head_dim: usize,
+        max_seq_len: usize,
+        rope_theta: f64,
+        rope_scaling: RopeScaling,
         budget: &Budget,
     ) -> Result<Self, OjasError> {
         const OP: &str = "RotaryEmbedding::new";
@@ -63,12 +82,31 @@ impl RotaryEmbedding {
                 detail: format!("rope_theta ({rope_theta}) must be finite and > 0"),
             });
         }
+        rope_scaling.validate(OP)?;
         let n = max_seq_len
             .checked_mul(head_dim)
             .ok_or_else(|| OjasError::OutOfRange {
                 op: OP,
                 detail: format!("RoPE table size {max_seq_len} * {head_dim} overflows usize"),
             })?;
+
+        if rope_scaling != RopeScaling::Default {
+            let max_u32 = u32::try_from(max_seq_len).map_err(|_| OjasError::OutOfRange {
+                op: OP,
+                detail: format!("max_seq_len ({max_seq_len}) exceeds u32::MAX"),
+            })?;
+            let positions: Vec<u32> = (0..max_u32).collect();
+            let (cos_t, sin_t) =
+                rope_tables_1d(&positions, head_dim, rope_theta, rope_scaling, budget)?;
+            return Ok(Self {
+                cos: cos_t,
+                sin: sin_t,
+                head_dim,
+                max_seq_len,
+                rope_theta,
+                rope_scaling,
+            });
+        }
 
         let mut cos_t = Tensor::zeros(&[max_seq_len, head_dim], DType::F32, budget)?;
         let mut sin_t = Tensor::zeros(&[max_seq_len, head_dim], DType::F32, budget)?;
@@ -98,7 +136,13 @@ impl RotaryEmbedding {
             head_dim,
             max_seq_len,
             rope_theta,
+            rope_scaling,
         })
+    }
+
+    /// RoPE scaling configuration used to build this table.
+    pub fn rope_scaling(&self) -> RopeScaling {
+        self.rope_scaling
     }
 
     /// Head dimension (`D`) of this rotary table.
@@ -561,9 +605,8 @@ impl SwiGluMlp {
 impl Module for SwiGluMlp {
     fn forward<E: Executor>(&self, exec: &mut E, input: E::Value) -> Result<E::Value, OjasError> {
         let gate = self.gate_proj.forward(exec, input.clone())?;
-        let gate = exec.silu(&gate)?;
         let up = self.up_proj.forward(exec, input)?;
-        let hidden = exec.mul(&gate, &up)?;
+        let hidden = exec.swiglu(&gate, &up)?;
         self.down_proj.forward(exec, hidden)
     }
 }
@@ -730,6 +773,8 @@ pub struct DenseCausalLmConfig {
     pub rms_norm_eps: f32,
     /// RoPE base frequency (`rope_theta`).
     pub rope_theta: f64,
+    /// RoPE frequency/position scaling configuration (`rope_scaling`).
+    pub rope_scaling: RopeScaling,
     /// Optional causal sliding window (`sliding_window`).
     pub sliding_window: Option<usize>,
     /// Whether Q, K, and V linear projections include additive bias terms.
@@ -773,6 +818,7 @@ impl DenseCausalLmConfig {
             max_position_embeddings,
             rms_norm_eps: 1e-6,
             rope_theta: 10_000.0,
+            rope_scaling: RopeScaling::Default,
             sliding_window: None,
             attention_bias: false,
             attention_output_bias: false,
@@ -814,6 +860,7 @@ impl DenseCausalLmConfig {
             max_position_embeddings,
             rms_norm_eps: 1e-6,
             rope_theta: 1_000_000.0,
+            rope_scaling: RopeScaling::Default,
             sliding_window: None,
             attention_bias: true,
             attention_output_bias: false,
@@ -855,6 +902,7 @@ impl DenseCausalLmConfig {
             max_position_embeddings,
             rms_norm_eps: 1e-5,
             rope_theta: 10_000.0,
+            rope_scaling: RopeScaling::Default,
             sliding_window,
             attention_bias: false,
             attention_output_bias: false,
@@ -934,6 +982,7 @@ impl DenseCausalLmConfig {
                 detail: format!("rope_theta ({}) must be finite and > 0", self.rope_theta),
             });
         }
+        self.rope_scaling.validate(OP)?;
         if self.sliding_window == Some(0) {
             return Err(OjasError::Shape {
                 op: OP,
@@ -1001,10 +1050,11 @@ impl DenseCausalLm {
         store: &mut ParamStore,
     ) -> Result<Self, OjasError> {
         config.validate()?;
-        let rope = RotaryEmbedding::new(
+        let rope = RotaryEmbedding::new_with_scaling(
             config.head_dim,
             config.max_position_embeddings,
             config.rope_theta,
+            config.rope_scaling,
             budget,
         )?;
         let embed_tokens = Embedding::new(

@@ -270,6 +270,8 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
         "rope_interleaved_backward" => b.rope_interleaved_backward(&t, &t, &t).map(|_| ()),
         "silu_forward" => b.silu_forward(&t).map(|_| ()),
         "silu_backward" => b.silu_backward(&t, &t).map(|_| ()),
+        "swiglu_forward" => b.swiglu_forward(&t, &t).map(|_| ()),
+        "swiglu_backward" => b.swiglu_backward(&t, &t, &t).map(|_| ()),
         "mul_forward" => b.mul_forward(&t, &t).map(|_| ()),
         "mul_backward" => b.mul_backward(&t, &t, &t).map(|_| ()),
         "residual_add_forward" => b.residual_add_forward(&t, &t).map(|_| ()),

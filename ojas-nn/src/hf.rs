@@ -10,7 +10,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use ojas_core::{Backend, Budget, DType, OjasError, Tensor};
+use ojas_core::{Backend, Budget, DType, OjasError, RopeScaling, Tensor};
 use ojas_io::{
     parse_json_with, read_regular_text, CheckpointView, JsonLimits, JsonValue, StDtype,
     TensorSource,
@@ -105,9 +105,7 @@ impl DenseCausalLmConfig {
                 });
             }
         }
-        if let Some(scaling) = opt_non_null(&root, "rope_scaling") {
-            validate_rope_scaling(OP, scaling)?;
-        }
+        let rope_scaling_val = opt_non_null(&root, "rope_scaling");
 
         let vocab_size = req_usize(&root, "vocab_size", OP)?;
         let hidden_size = req_usize(&root, "hidden_size", OP)?;
@@ -158,6 +156,10 @@ impl DenseCausalLmConfig {
         }
 
         let rope_theta = read_rope_theta(&root, OP)?;
+        let rope_scaling = match rope_scaling_val {
+            Some(scaling) => parse_rope_scaling(OP, scaling, max_position_embeddings)?,
+            None => RopeScaling::Default,
+        };
 
         let use_sliding_window = match opt_non_null(&root, "use_sliding_window") {
             Some(v) => v.as_bool().map_err(|e| OjasError::Shape {
@@ -228,6 +230,7 @@ impl DenseCausalLmConfig {
             max_position_embeddings,
             rms_norm_eps,
             rope_theta,
+            rope_scaling,
             sliding_window,
             attention_bias,
             attention_output_bias,
@@ -431,34 +434,88 @@ fn read_rope_theta(root: &JsonValue, op: &'static str) -> Result<f64, OjasError>
     Ok(10_000.0)
 }
 
-fn validate_rope_scaling(op: &'static str, scaling: &JsonValue) -> Result<(), OjasError> {
+fn parse_rope_scaling(
+    op: &'static str,
+    scaling: &JsonValue,
+    default_orig_max_pos: usize,
+) -> Result<RopeScaling, OjasError> {
     let _ = scaling.as_object().map_err(|e| OjasError::Shape {
         op,
         detail: format!("rope_scaling: {e}"),
     })?;
     let kind_val = opt_non_null(scaling, "rope_type").or_else(|| opt_non_null(scaling, "type"));
-    match kind_val {
-        Some(v) => {
-            let kind = v.as_str().map_err(|e| OjasError::Shape {
-                op,
-                detail: format!("rope_scaling type: {e}"),
-            })?;
-            if kind == "default" {
-                Ok(())
-            } else {
-                Err(OjasError::Unsupported {
-                    op,
-                    detail: format!(
-                        "unsupported rope_scaling type '{kind}' (only null or 'default' is supported)"
-                    ),
-                })
-            }
-        }
-        None => Err(OjasError::Unsupported {
+    let kind = match kind_val {
+        Some(v) => v.as_str().map_err(|e| OjasError::Shape {
             op,
-            detail: "unsupported rope_scaling object without 'default' type".to_string(),
-        }),
-    }
+            detail: format!("rope_scaling type: {e}"),
+        })?,
+        None => {
+            return Err(OjasError::Unsupported {
+                op,
+                detail: "unsupported rope_scaling object without 'rope_type' or 'type'".to_string(),
+            });
+        }
+    };
+
+    let req_f64 = |key: &str| -> Result<f64, OjasError> {
+        let v = opt_non_null(scaling, key).ok_or_else(|| OjasError::Shape {
+            op,
+            detail: format!("rope_scaling.{key} is required for type '{kind}'"),
+        })?;
+        v.as_f64().map_err(|e| OjasError::Shape {
+            op,
+            detail: format!("rope_scaling.{key}: {e}"),
+        })
+    };
+    let opt_f64 = |key: &str| -> Result<Option<f64>, OjasError> {
+        match opt_non_null(scaling, key) {
+            Some(v) => v.as_f64().map(Some).map_err(|e| OjasError::Shape {
+                op,
+                detail: format!("rope_scaling.{key}: {e}"),
+            }),
+            None => Ok(None),
+        }
+    };
+    let orig_max_pos = || -> Result<usize, OjasError> {
+        match opt_non_null(scaling, "original_max_position_embeddings") {
+            Some(v) => json_to_usize(v, "rope_scaling.original_max_position_embeddings", op),
+            None => Ok(default_orig_max_pos),
+        }
+    };
+
+    let parsed = match kind {
+        "default" => RopeScaling::Default,
+        "linear" => RopeScaling::Linear {
+            factor: req_f64("factor")?,
+        },
+        "dynamic" => RopeScaling::DynamicNtk {
+            factor: req_f64("factor")?,
+            original_max_position_embeddings: orig_max_pos()?,
+        },
+        "yarn" => RopeScaling::Yarn {
+            factor: req_f64("factor")?,
+            original_max_position_embeddings: orig_max_pos()?,
+            beta_fast: opt_f64("beta_fast")?.unwrap_or(32.0),
+            beta_slow: opt_f64("beta_slow")?.unwrap_or(1.0),
+            attention_factor: opt_f64("attention_factor")?,
+        },
+        "llama3" => RopeScaling::Llama3 {
+            factor: req_f64("factor")?,
+            low_freq_factor: opt_f64("low_freq_factor")?.unwrap_or(1.0),
+            high_freq_factor: opt_f64("high_freq_factor")?.unwrap_or(4.0),
+            original_max_position_embeddings: orig_max_pos()?,
+        },
+        other => {
+            return Err(OjasError::Unsupported {
+                op,
+                detail: format!(
+                    "unsupported rope_scaling type '{other}' (expected 'default', 'linear', 'dynamic', 'yarn', or 'llama3')"
+                ),
+            });
+        }
+    };
+    parsed.validate(op)?;
+    Ok(parsed)
 }
 
 fn validate_hf_dtype(op: &'static str, name: &str, dtype: StDtype) -> Result<(), OjasError> {

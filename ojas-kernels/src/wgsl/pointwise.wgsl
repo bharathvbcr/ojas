@@ -54,6 +54,36 @@ fn silu_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: 
     put0(i, x1[i] * s * (1.0 + v * (1.0 - s)));
 }
 
+// x0 = gate, x1 = up. y0 = silu(gate) * up.
+@compute @workgroup_size(256, 1, 1)
+fn swiglu_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let g = x0[i];
+    let u = x1[i];
+    report(g);
+    report(u);
+    put0(i, (g * sigmoid(g)) * u);
+}
+
+// x0 = gate, x1 = up, x2 = grad_output. y0 = grad_gate, y1 = grad_up.
+@compute @workgroup_size(256, 1, 1)
+fn swiglu_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let g = x0[i];
+    let u = x1[i];
+    let go = x2[i];
+    report(g);
+    report(u);
+    report(go);
+    let s = sigmoid(g);
+    let silu = g * s;
+    let dsilu = s * (1.0 + g * (1.0 - s));
+    put0(i, go * u * dsilu);
+    put1(i, go * silu);
+}
+
 @compute @workgroup_size(256, 1, 1)
 fn mul_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let i = lane_index(wg, nwg, lid);
@@ -237,7 +267,7 @@ fn gate_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: 
 }
 
 // Half-split RoPE. One lane per (row, column < half).
-// Words: 0 rows*half, 1 dim, 2 layout (0 same shape, 1 [time, dim] tables),
+// Words: 0 rows*half, 1 dim, 2 layout (0 same shape, 1 [time, dim], 2 [batch, time, dim]),
 // 3 heads, 4 time, 5 direction (0 forward, 1 backward).
 // x0 = x or grad_output, x1 = cos, x2 = sin.
 @compute @workgroup_size(256, 1, 1)
@@ -251,6 +281,8 @@ fn rope(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3
     var coeff = row * dim;
     if (pw(2u) == 1u) {
         coeff = ((row / pw(3u)) % pw(4u)) * dim;
+    } else if (pw(2u) == 2u) {
+        coeff = (row / pw(3u)) * dim;
     }
     let base = row * dim;
     let a = x0[base + col];
