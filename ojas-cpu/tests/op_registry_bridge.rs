@@ -366,9 +366,10 @@ fn conv3d_recurrent_dropout_and_losses_execute_through_bridge() {
     assert!((mse.outputs[0].to_f32_vec().unwrap()[0] - 0.04).abs() < 1e-6);
 
     let bce = reg
-        .dispatch(
+        .dispatch_with_numerics(
             BackendId::Cpu,
             &budget,
+            Numerics::Fast,
             &OpSpec::BceLoss {
                 reduction: LossReduction::Mean,
             },
@@ -466,7 +467,8 @@ fn bridge_bce_matches_exact_golden_bits_and_refuses_invalid_probabilities() {
     let pred = Tensor::from_f32(&[0.2, 0.8, 0.5, 0.125, 0.0, 1.0], &[6], &budget).unwrap();
     let target = Tensor::from_f32(&[0.0, 1.0, 0.5, 0.75, 0.0, 1.0], &[6], &budget).unwrap();
 
-    // Mean reduction must match CpuBackend::bce_loss_forward bit-for-bit across thread counts.
+    // Mean reduction must match CpuBackend::bce_loss_forward bit-for-bit across thread counts
+    // under both default (Numerics::Exact) and explicit Numerics::Exact / Numerics::Fast dispatch.
     let bridge_mean = reg
         .dispatch(
             BackendId::Cpu,
@@ -483,6 +485,30 @@ fn bridge_bce_matches_exact_golden_bits_and_refuses_invalid_probabilities() {
         .into_iter()
         .map(f32::to_bits)
         .collect();
+
+    for numerics in [Numerics::Exact, Numerics::Fast] {
+        let out = reg
+            .dispatch_with_numerics(
+                BackendId::Cpu,
+                &budget,
+                numerics,
+                &OpSpec::BceLoss {
+                    reduction: LossReduction::Mean,
+                },
+                &[pred.clone(), target.clone()],
+            )
+            .unwrap();
+        let bits: Vec<u32> = out.outputs[0]
+            .to_f32_vec()
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect();
+        assert_eq!(
+            bits, bridge_mean_bits,
+            "OneDnnBridge BceLoss(Mean) under {numerics:?} must match default exact dispatch"
+        );
+    }
 
     for threads in [1usize, 2, 4] {
         let cpu = CpuBackend::with_threads(budget.clone(), threads)
@@ -634,5 +660,199 @@ fn bridge_bce_matches_exact_golden_bits_and_refuses_invalid_probabilities() {
             matches!(err, OjasError::NonFinite { .. }),
             "{label}: expected OjasError::NonFinite, got {err:?}"
         );
+    }
+}
+
+fn sigmoid_ref(x: f64) -> f64 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+#[test]
+fn recurrent_ops_support_optional_biases_and_initial_states() {
+    let budget = Budget::new(1 << 20);
+    let reg = registry_with_onednn();
+
+    // RNN (Tanh) with b_ih, b_hh, and initial h0: T=2, N=1, I=2, H=2
+    let x = Tensor::from_f32(&[1.0, 2.0, 0.5, -1.0], &[2, 1, 2], &budget).unwrap();
+    let w_ih = Tensor::from_f32(&[1.0, 0.0, 0.0, 1.0], &[2, 2], &budget).unwrap();
+    let w_hh = Tensor::from_f32(&[0.5, 0.0, 0.0, -0.5], &[2, 2], &budget).unwrap();
+    let b_ih = Tensor::from_f32(&[0.1, -0.2], &[2], &budget).unwrap();
+    let b_hh = Tensor::from_f32(&[0.3, 0.4], &[2], &budget).unwrap();
+    let h0 = Tensor::from_f32(&[0.5, -0.25], &[1, 2], &budget).unwrap();
+
+    let rnn = reg
+        .dispatch(
+            BackendId::Cpu,
+            &budget,
+            &OpSpec::Rnn {
+                hidden_size: 2,
+                nonlinearity: RnnNonlinearity::Tanh,
+            },
+            &[x, w_ih, w_hh, b_ih, b_hh, h0],
+        )
+        .unwrap();
+    assert_eq!(rnn.outputs.len(), 2);
+    assert_eq!(rnn.outputs[0].shape(), &[2, 1, 2]);
+    assert_eq!(rnn.outputs[1].shape(), &[1, 2]);
+
+    let h1_0 = (1.0f64 + 0.1 + 0.5 * 0.5 + 0.3).tanh();
+    let h1_1 = (2.0f64 - 0.2 + (-0.5) * (-0.25) + 0.4).tanh();
+    let h2_0 = (0.5f64 + 0.1 + 0.5 * h1_0 + 0.3).tanh();
+    let h2_1 = (-1.0f64 - 0.2 + (-0.5) * h1_1 + 0.4).tanh();
+    let rnn_out = rnn.outputs[0].to_f32_vec().unwrap();
+    let rnn_h = rnn.outputs[1].to_f32_vec().unwrap();
+    for (got, expected) in rnn_out
+        .iter()
+        .zip([h1_0 as f32, h1_1 as f32, h2_0 as f32, h2_1 as f32])
+    {
+        assert!(
+            (got - expected).abs() < 1e-5,
+            "got {got}, expected {expected}"
+        );
+    }
+    for (got, expected) in rnn_h.iter().zip([h2_0 as f32, h2_1 as f32]) {
+        assert!(
+            (got - expected).abs() < 1e-5,
+            "got {got}, expected {expected}"
+        );
+    }
+
+    // LSTM with b_ih, b_hh, initial h0, and initial c0: T=1, N=1, I=1, H=1
+    let lstm_x = Tensor::from_f32(&[1.0], &[1, 1, 1], &budget).unwrap();
+    let lstm_w_ih = Tensor::from_f32(&[0.5, -0.5, 1.0, 0.25], &[4, 1], &budget).unwrap();
+    let lstm_w_hh = Tensor::from_f32(&[0.2, 0.3, -0.4, 0.1], &[4, 1], &budget).unwrap();
+    let lstm_b_ih = Tensor::from_f32(&[0.1, 0.2, 0.3, 0.4], &[4], &budget).unwrap();
+    let lstm_b_hh = Tensor::from_f32(&[-0.1, 0.05, -0.2, 0.15], &[4], &budget).unwrap();
+    let lstm_h0 = Tensor::from_f32(&[0.5], &[1, 1], &budget).unwrap();
+    let lstm_c0 = Tensor::from_f32(&[0.75], &[1, 1], &budget).unwrap();
+
+    let lstm = reg
+        .dispatch(
+            BackendId::Cpu,
+            &budget,
+            &OpSpec::Lstm { hidden_size: 1 },
+            &[
+                lstm_x, lstm_w_ih, lstm_w_hh, lstm_b_ih, lstm_b_hh, lstm_h0, lstm_c0,
+            ],
+        )
+        .unwrap();
+    assert_eq!(lstm.outputs.len(), 3);
+    assert_eq!(lstm.outputs[0].shape(), &[1, 1, 1]);
+    assert_eq!(lstm.outputs[1].shape(), &[1, 1]);
+    assert_eq!(lstm.outputs[2].shape(), &[1, 1]);
+
+    let g0 = 0.5f64 * 1.0 + 0.1 + 0.2 * 0.5 - 0.1;
+    let g1 = -0.5f64 * 1.0 + 0.2 + 0.3 * 0.5 + 0.05;
+    let g2 = 1.0f64 * 1.0 + 0.3 + (-0.4) * 0.5 - 0.2;
+    let g3 = 0.25f64 * 1.0 + 0.4 + 0.1 * 0.5 + 0.15;
+    let c1 = sigmoid_ref(g1) * 0.75 + sigmoid_ref(g0) * g2.tanh();
+    let h1 = sigmoid_ref(g3) * c1.tanh();
+    assert!((lstm.outputs[0].to_f32_vec().unwrap()[0] - h1 as f32).abs() < 1e-5);
+    assert!((lstm.outputs[1].to_f32_vec().unwrap()[0] - h1 as f32).abs() < 1e-5);
+    assert!((lstm.outputs[2].to_f32_vec().unwrap()[0] - c1 as f32).abs() < 1e-5);
+
+    // GRU with b_ih, b_hh, and initial h0: T=1, N=1, I=1, H=1
+    let gru_x = Tensor::from_f32(&[1.0], &[1, 1, 1], &budget).unwrap();
+    let gru_w_ih = Tensor::from_f32(&[0.4, -0.3, 0.6], &[3, 1], &budget).unwrap();
+    let gru_w_hh = Tensor::from_f32(&[0.2, 0.5, -0.7], &[3, 1], &budget).unwrap();
+    let gru_b_ih = Tensor::from_f32(&[0.1, -0.2, 0.3], &[3], &budget).unwrap();
+    let gru_b_hh = Tensor::from_f32(&[-0.15, 0.25, -0.05], &[3], &budget).unwrap();
+    let gru_h0 = Tensor::from_f32(&[0.8], &[1, 1], &budget).unwrap();
+
+    let gru = reg
+        .dispatch(
+            BackendId::Cpu,
+            &budget,
+            &OpSpec::Gru { hidden_size: 1 },
+            &[gru_x, gru_w_ih, gru_w_hh, gru_b_ih, gru_b_hh, gru_h0],
+        )
+        .unwrap();
+    assert_eq!(gru.outputs.len(), 2);
+    assert_eq!(gru.outputs[0].shape(), &[1, 1, 1]);
+    assert_eq!(gru.outputs[1].shape(), &[1, 1]);
+
+    let g_ih = [0.4f64 + 0.1, -0.3 - 0.2, 0.6 + 0.3];
+    let g_hh = [0.2f64 * 0.8 - 0.15, 0.5 * 0.8 + 0.25, -0.7 * 0.8 - 0.05];
+    let r = sigmoid_ref(g_ih[0] + g_hh[0]);
+    let z = sigmoid_ref(g_ih[1] + g_hh[1]);
+    let n_gate = (g_ih[2] + r * g_hh[2]).tanh();
+    let gru_h1 = (1.0 - z) * n_gate + z * 0.8;
+    assert!((gru.outputs[0].to_f32_vec().unwrap()[0] - gru_h1 as f32).abs() < 1e-5);
+    assert!((gru.outputs[1].to_f32_vec().unwrap()[0] - gru_h1 as f32).abs() < 1e-5);
+}
+
+fn assert_shape_error(err: OjasError, expected_op: &str, expected_detail: &str) {
+    match err {
+        OjasError::Shape { op, detail } => {
+            assert_eq!(op, expected_op);
+            assert_eq!(detail, expected_detail);
+        }
+        other => panic!("expected OjasError::Shape, got {other:?}"),
+    }
+}
+
+#[test]
+fn recurrent_ops_preserve_validation_and_shape_error_messages() {
+    let budget = Budget::new(1 << 20);
+    let reg = registry_with_onednn();
+
+    let seq3d = Tensor::zeros(&[1, 1, 2], DType::F32, &budget).unwrap();
+    let seq2d = Tensor::zeros(&[1, 2], DType::F32, &budget).unwrap();
+    let bad_w = Tensor::zeros(&[1, 1], DType::F32, &budget).unwrap();
+
+    let cases: &[(OpSpec, &str, &str, &str)] = &[
+        (
+            OpSpec::Rnn {
+                hidden_size: 2,
+                nonlinearity: RnnNonlinearity::Tanh,
+            },
+            "op_registry::rnn",
+            "RNN input must have shape [T, N, I]",
+            "RNN weight shapes do not match hidden/input size",
+        ),
+        (
+            OpSpec::Lstm { hidden_size: 2 },
+            "op_registry::lstm",
+            "LSTM input must have shape [T, N, I]",
+            "LSTM weight shapes do not match 4*hidden_size",
+        ),
+        (
+            OpSpec::Gru { hidden_size: 2 },
+            "op_registry::gru",
+            "GRU input must have shape [T, N, I]",
+            "GRU weight shapes do not match 3*hidden_size",
+        ),
+    ];
+
+    for (spec, expected_op, input_msg, weight_msg) in cases {
+        let too_few = reg
+            .dispatch(
+                BackendId::Cpu,
+                &budget,
+                spec,
+                &[seq3d.clone(), bad_w.clone()],
+            )
+            .unwrap_err();
+        assert_shape_error(too_few, expected_op, "expected at least 3 inputs, got 2");
+
+        let bad_rank = reg
+            .dispatch(
+                BackendId::Cpu,
+                &budget,
+                spec,
+                &[seq2d.clone(), bad_w.clone(), bad_w.clone()],
+            )
+            .unwrap_err();
+        assert_shape_error(bad_rank, expected_op, input_msg);
+
+        let bad_weights = reg
+            .dispatch(
+                BackendId::Cpu,
+                &budget,
+                spec,
+                &[seq3d.clone(), bad_w.clone(), bad_w.clone()],
+            )
+            .unwrap_err();
+        assert_shape_error(bad_weights, expected_op, weight_msg);
     }
 }

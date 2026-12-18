@@ -9,7 +9,7 @@
 mod common;
 
 use common::*;
-use ojas_core::{BackendCore, BackendFloat, BackendModule, Numerics, Tensor};
+use ojas_core::{BackendCore, BackendFloat, BackendModule, BackendOptim, Numerics, Tensor};
 
 /// GEMM-based ops: K-length dot products of values in [-1, 1].
 const GEMM_ATOL: f32 = 2e-5;

@@ -10,6 +10,12 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const DEFAULT_OUTPUT: &str = "docs/data/capabilities.json";
+const DOC_PARITY_MARKER_FILES: &[&str] = &[
+    "README.md",
+    "docs/dtype-policy.md",
+    "docs/handbook/specifications.md",
+    "docs/handbook/using-ojas.md",
+];
 
 fn main() -> ExitCode {
     match run(env::args().skip(1).collect()) {
@@ -99,14 +105,17 @@ fn run(args: Vec<String>) -> Result<(), String> {
                 out_path.display()
             ));
         }
+        check_generated_doc_blocks(&root, &caps)?;
         check_workspace_member_count(&root)?;
         check_readme_crate_catalog(&root)?;
         check_umbrella_docs(&root)?;
         check_op_coverage_md(&root)?;
         println!(
-            "xtask doc-parity: {} is up to date ({} backend methods), workspace crate count, catalog, umbrella docs, and op-coverage.md verified",
+            "xtask doc-parity: {} is up to date ({} backend methods, {} DType variants, {} AutocastMode variants), generated doc blocks, workspace crate count, catalog, umbrella docs, and op-coverage.md verified",
             out_path.display(),
-            caps.total_backend_methods
+            caps.total_backend_methods,
+            caps.dtype.variants.len(),
+            caps.autocast_mode.variants.len()
         );
         return Ok(());
     }
@@ -117,12 +126,135 @@ fn run(args: Vec<String>) -> Result<(), String> {
     }
     fs::write(&out_path, rendered)
         .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+    let updated_docs = write_generated_doc_blocks(&root, &caps)?;
     println!(
-        "xtask doc-parity: wrote {} ({} backend methods)",
+        "xtask doc-parity: wrote {} ({} backend methods, {} DType variants, {} AutocastMode variants) and synced {} generated doc file(s)",
         out_path.display(),
-        caps.total_backend_methods
+        caps.total_backend_methods,
+        caps.dtype.variants.len(),
+        caps.autocast_mode.variants.len(),
+        updated_docs
     );
     Ok(())
+}
+
+fn format_code_list(items: &[String]) -> String {
+    let quoted: Vec<String> = items.iter().map(|s| format!("`{s}`")).collect();
+    match quoted.len() {
+        0 => "none".to_string(),
+        1 => quoted[0].clone(),
+        2 => format!("{} and {}", quoted[0], quoted[1]),
+        n => format!("{}, and {}", quoted[..n - 1].join(", "), quoted[n - 1]),
+    }
+}
+
+fn format_plain_list(items: &[String]) -> String {
+    items.join(", ")
+}
+
+fn format_tag_list(items: &[String]) -> String {
+    items
+        .iter()
+        .enumerate()
+        .map(|(idx, name)| format!("{idx}={name}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn xtask_marker_value(key: &str, caps: &capabilities::Capabilities) -> Result<String, String> {
+    match key {
+        "dtype.code_list" => Ok(format_code_list(&caps.dtype.variants)),
+        "dtype.plain_list" => Ok(format_plain_list(&caps.dtype.variants)),
+        "dtype.tag_list" => Ok(format_tag_list(&caps.dtype.variants)),
+        "autocast_mode.code_list" => Ok(format_code_list(&caps.autocast_mode.variants)),
+        other => Err(format!("unknown xtask doc-parity marker key `{other}`")),
+    }
+}
+
+fn render_xtask_spans(
+    doc_name: &str,
+    content: &str,
+    caps: &capabilities::Capabilities,
+) -> Result<(String, usize), String> {
+    const OPEN_PREFIX: &str = "<!--xtask:";
+    const OPEN_SUFFIX: &str = "-->";
+    const CLOSE_TAG: &str = "<!--/xtask-->";
+
+    let mut out = String::with_capacity(content.len());
+    let mut rest = content;
+    let mut count = 0usize;
+
+    while let Some(open_idx) = rest.find(OPEN_PREFIX) {
+        out.push_str(&rest[..open_idx]);
+        let after_prefix = &rest[open_idx + OPEN_PREFIX.len()..];
+        let Some(key_end) = after_prefix.find(OPEN_SUFFIX) else {
+            return Err(format!("{doc_name}: unclosed `{OPEN_PREFIX}` marker"));
+        };
+        let key = after_prefix[..key_end].trim();
+        let after_open = &after_prefix[key_end + OPEN_SUFFIX.len()..];
+        let Some(close_idx) = after_open.find(CLOSE_TAG) else {
+            return Err(format!(
+                "{doc_name}: missing `{CLOSE_TAG}` for marker `{OPEN_PREFIX}{key}{OPEN_SUFFIX}`"
+            ));
+        };
+        let rendered_val = xtask_marker_value(key, caps)?;
+        out.push_str(OPEN_PREFIX);
+        out.push_str(key);
+        out.push_str(OPEN_SUFFIX);
+        out.push_str(&rendered_val);
+        out.push_str(CLOSE_TAG);
+        rest = &after_open[close_idx + CLOSE_TAG.len()..];
+        count += 1;
+    }
+
+    out.push_str(rest);
+    Ok((out, count))
+}
+
+fn check_generated_doc_blocks(
+    root: &Path,
+    caps: &capabilities::Capabilities,
+) -> Result<(), String> {
+    for rel in DOC_PARITY_MARKER_FILES {
+        let path = root.join(rel);
+        let existing =
+            fs::read_to_string(&path).map_err(|e| format!("failed to read {rel}: {e}"))?;
+        let (rendered, count) = render_xtask_spans(rel, &existing, caps)?;
+        if count == 0 {
+            return Err(format!(
+                "{rel} contains no `<!--xtask:...-->` markers; add generated DType/AutocastMode markers"
+            ));
+        }
+        if existing != rendered {
+            return Err(format!(
+                "{rel} has stale generated `<!--xtask:...-->` block(s); run `cargo run -p xtask -- doc-parity`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn write_generated_doc_blocks(
+    root: &Path,
+    caps: &capabilities::Capabilities,
+) -> Result<usize, String> {
+    let mut total = 0usize;
+    for rel in DOC_PARITY_MARKER_FILES {
+        let path = root.join(rel);
+        let existing =
+            fs::read_to_string(&path).map_err(|e| format!("failed to read {rel}: {e}"))?;
+        let (rendered, count) = render_xtask_spans(rel, &existing, caps)?;
+        if count == 0 {
+            return Err(format!(
+                "{rel} contains no `<!--xtask:...-->` markers; add generated DType/AutocastMode markers"
+            ));
+        }
+        if existing != rendered {
+            fs::write(&path, rendered).map_err(|e| format!("failed to write {rel}: {e}"))?;
+        }
+        total += 1;
+    }
+    Ok(total)
 }
 
 fn parse_workspace_members(cargo_toml: &str) -> Result<Vec<String>, String> {
@@ -584,5 +716,58 @@ mod tests {
             err.contains("deprecated alias `NanolabTrainConfig`"),
             "unexpected: {err}"
         );
+    }
+
+    #[test]
+    fn renders_and_validates_xtask_enum_doc_markers() {
+        let caps = capabilities::Capabilities {
+            schema_version: 1,
+            siblings: vec![],
+            extensions: vec![],
+            total_backend_methods: 0,
+            refusing_trait_defaults: vec![],
+            backends: vec![],
+            attention: capabilities::AttentionCaps {
+                metal_causal_max_head_dim: 512,
+                metal_general_max_head_dim: 256,
+                wgpu_max_head_dim: 256,
+                gqa_training_supported: true,
+            },
+            dtype: capabilities::EnumInfo {
+                non_exhaustive: true,
+                variants: vec!["F32".into(), "Bf16".into(), "U8".into()],
+            },
+            autocast_mode: capabilities::EnumInfo {
+                non_exhaustive: false,
+                variants: vec!["Off".into(), "Bf16".into(), "F16".into(), "Fp8".into()],
+            },
+        };
+
+        let doc = "DTypes: <!--xtask:dtype.code_list-->old<!--/xtask-->.\n\
+                   Plain: <!--xtask:dtype.plain_list-->old<!--/xtask-->.\n\
+                   Tags: <!--xtask:dtype.tag_list-->old<!--/xtask-->.\n\
+                   Modes: <!--xtask:autocast_mode.code_list-->old<!--/xtask-->.\n";
+        let (rendered, count) = render_xtask_spans("sample.md", doc, &caps).unwrap();
+        assert_eq!(count, 4);
+        assert!(
+            rendered.contains("<!--xtask:dtype.code_list-->`F32`, `Bf16`, and `U8`<!--/xtask-->")
+        );
+        assert!(rendered.contains("<!--xtask:dtype.plain_list-->F32, Bf16, U8<!--/xtask-->"));
+        assert!(rendered.contains("<!--xtask:dtype.tag_list-->0=F32, 1=Bf16, 2=U8<!--/xtask-->"));
+        assert!(rendered.contains(
+            "<!--xtask:autocast_mode.code_list-->`Off`, `Bf16`, `F16`, and `Fp8`<!--/xtask-->"
+        ));
+
+        let (again, count2) = render_xtask_spans("sample.md", &rendered, &caps).unwrap();
+        assert_eq!(count2, 4);
+        assert_eq!(again, rendered);
+
+        let err =
+            render_xtask_spans("bad.md", "<!--xtask:unknown-->x<!--/xtask-->", &caps).unwrap_err();
+        assert!(err.contains("unknown xtask doc-parity marker key"));
+
+        let err = render_xtask_spans("bad.md", "<!--xtask:dtype.code_list-->unclosed", &caps)
+            .unwrap_err();
+        assert!(err.contains("missing `<!--/xtask-->`"));
     }
 }

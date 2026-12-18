@@ -575,3 +575,114 @@ fn bce_ops_match_golden_u32_bits_and_are_thread_count_invariant() {
     assert_eq!(r1, r2, "large BCE 1 vs 2 threads differed");
     assert_eq!(r1, r4, "large BCE 1 vs 4 threads differed");
 }
+
+#[test]
+fn bce_exact_golden_vectors_match_bit_for_bit() {
+    use ojas_core::{exp_f64, ln_f64, log1p_f64};
+
+    let b = Budget::new(1 << 20);
+    let pred_vals = [0.1f32, 0.25, 0.5, 0.75, 0.9];
+    let logit_vals = [-4.0f32, -0.75, 0.0, 0.75, 4.0];
+    let target_vals = [0.0f32, 1.0, 0.5, 0.25, 1.0];
+
+    let pred = Tensor::from_f32(&pred_vals, &[5], &b).unwrap();
+    let logits = Tensor::from_f32(&logit_vals, &[5], &b).unwrap();
+    let target = Tensor::from_f32(&target_vals, &[5], &b).unwrap();
+
+    // Independent pure-f64 reference using ojas_core exact helpers.
+    let expected_bce_fwd = {
+        let mut sum = 0.0f64;
+        for (&p, &t) in pred_vals.iter().zip(&target_vals) {
+            let pd = f64::from(p);
+            let td = f64::from(t);
+            let t1 = if td == 0.0 { 0.0 } else { td * ln_f64(pd) };
+            let t2 = if td == 1.0 {
+                0.0
+            } else {
+                (1.0 - td) * ln_f64(1.0 - pd)
+            };
+            sum += -(t1 + t2);
+        }
+        vec![((sum / pred_vals.len() as f64) as f32).to_bits()]
+    };
+    let expected_bce_bwd: Vec<u32> = pred_vals
+        .iter()
+        .zip(&target_vals)
+        .map(|(&p, &t)| {
+            let pd = f64::from(p);
+            let td = f64::from(t);
+            ((((pd - td) / (pd * (1.0 - pd))) * (1.0 / pred_vals.len() as f64)) as f32).to_bits()
+        })
+        .collect();
+    let expected_logits_fwd = {
+        let mut sum = 0.0f64;
+        for (&x, &t) in logit_vals.iter().zip(&target_vals) {
+            let xd = f64::from(x);
+            let td = f64::from(t);
+            sum += xd.max(0.0) - xd * td + log1p_f64(exp_f64(-xd.abs()));
+        }
+        vec![((sum / logit_vals.len() as f64) as f32).to_bits()]
+    };
+    let expected_logits_bwd: Vec<u32> = logit_vals
+        .iter()
+        .zip(&target_vals)
+        .map(|(&x, &t)| {
+            let xd = f64::from(x);
+            let sig = if xd >= 0.0 {
+                1.0 / (1.0 + exp_f64(-xd))
+            } else {
+                let e = exp_f64(xd);
+                e / (1.0 + e)
+            };
+            (((sig - f64::from(t)) * (1.0 / logit_vals.len() as f64)) as f32).to_bits()
+        })
+        .collect();
+
+    // Pinned cross-platform golden u32 vectors (verified bit-identical across Linux/macOS).
+    const GOLDEN_BCE_FWD: [u32; 1] = [0x3f2e_2c20];
+    const GOLDEN_BCE_BWD: [u32; 5] = [
+        0x3e63_8e39,
+        0xbf4c_cccd,
+        0x0000_0000,
+        0x3f08_8889,
+        0xbe63_8e39,
+    ];
+    const GOLDEN_LOGITS_FWD: [u32; 1] = [0x3f10_29cd];
+    const GOLDEN_LOGITS_BWD: [u32; 5] = [
+        0x3b6b_bfb5,
+        0xbe0b_1886,
+        0x0000_0000,
+        0x3daf_caa6,
+        0xbb6b_bfb5,
+    ];
+
+    for threads in [1, 4] {
+        let be = cpu(threads);
+        let bce_fwd = bits(&be.bce_loss_forward(&pred, &target).unwrap());
+        let bce_bwd = bits(&be.bce_loss_backward(&pred, &target).unwrap());
+        let logits_fwd = bits(&be.bce_with_logits_forward(&logits, &target).unwrap());
+        let logits_bwd = bits(&be.bce_with_logits_backward(&logits, &target).unwrap());
+
+        assert_eq!(bce_fwd, expected_bce_fwd, "threads={threads} bce_fwd ref");
+        assert_eq!(bce_bwd, expected_bce_bwd, "threads={threads} bce_bwd ref");
+        assert_eq!(
+            logits_fwd, expected_logits_fwd,
+            "threads={threads} logits_fwd ref"
+        );
+        assert_eq!(
+            logits_bwd, expected_logits_bwd,
+            "threads={threads} logits_bwd ref"
+        );
+
+        assert_eq!(bce_fwd, GOLDEN_BCE_FWD, "threads={threads} bce_fwd golden");
+        assert_eq!(bce_bwd, GOLDEN_BCE_BWD, "threads={threads} bce_bwd golden");
+        assert_eq!(
+            logits_fwd, GOLDEN_LOGITS_FWD,
+            "threads={threads} logits_fwd golden"
+        );
+        assert_eq!(
+            logits_bwd, GOLDEN_LOGITS_BWD,
+            "threads={threads} logits_bwd golden"
+        );
+    }
+}

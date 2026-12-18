@@ -438,25 +438,39 @@ fn matvec_add(
     }
 }
 
-fn exec_rnn(
+struct RecurrentInputs {
+    t_steps: usize,
+    batch: usize,
+    input_size: usize,
+    gates_dim: usize,
+    dtype: DType,
+    x: Vec<f64>,
+    w_ih: Vec<f64>,
+    w_hh: Vec<f64>,
+    b_ih: Option<Vec<f64>>,
+    b_hh: Option<Vec<f64>>,
+    h: Vec<f64>,
+    output: Vec<f64>,
+}
+
+fn prepare_recurrent_inputs(
     op: &'static str,
     inputs: &[Tensor],
     descs: &[StridedDescriptor],
     hidden_size: usize,
-    nonlinearity: RnnNonlinearity,
-    budget: &Budget,
-) -> Result<Vec<Tensor>, OjasError> {
+    gate_multiplier: usize,
+    input_shape_err: &'static str,
+    weight_shape_err: &'static str,
+) -> Result<RecurrentInputs, OjasError> {
     require_inputs(op, inputs, 3)?;
     let (dx, dw_ih, dw_hh) = (&descs[0], &descs[1], &descs[2]);
     if dx.shape.len() != 3 {
-        return Err(shape_err(op, "RNN input must have shape [T, N, I]"));
+        return Err(shape_err(op, input_shape_err));
     }
     let (t_steps, batch, input_size) = (dx.shape[0], dx.shape[1], dx.shape[2]);
-    if dw_ih.shape != [hidden_size, input_size] || dw_hh.shape != [hidden_size, hidden_size] {
-        return Err(shape_err(
-            op,
-            "RNN weight shapes do not match hidden/input size",
-        ));
+    let gates_dim = gate_multiplier * hidden_size;
+    if dw_ih.shape != [gates_dim, input_size] || dw_hh.shape != [gates_dim, hidden_size] {
+        return Err(shape_err(op, weight_shape_err));
     }
     let x = read_strided_f64(op, &inputs[0], dx)?;
     let w_ih = read_strided_f64(op, &inputs[1], dw_ih)?;
@@ -471,12 +485,77 @@ fn exec_rnn(
     } else {
         None
     };
-    let mut h = if inputs.len() > 5 {
+    let h = if inputs.len() > 5 {
         read_strided_f64(op, &inputs[5], &descs[5])?
     } else {
         vec![0.0f64; batch * hidden_size]
     };
-    let mut output = vec![0.0f64; t_steps * batch * hidden_size];
+    let output = vec![0.0f64; t_steps * batch * hidden_size];
+    Ok(RecurrentInputs {
+        t_steps,
+        batch,
+        input_size,
+        gates_dim,
+        dtype: dx.dtype,
+        x,
+        w_ih,
+        w_hh,
+        b_ih,
+        b_hh,
+        h,
+        output,
+    })
+}
+
+fn encode_recurrent_outputs(
+    op: &'static str,
+    output: &[f64],
+    h: &[f64],
+    cell_state: Option<&[f64]>,
+    output_shape: [usize; 3],
+    dtype: DType,
+    budget: &Budget,
+) -> Result<Vec<Tensor>, OjasError> {
+    let state_shape = [output_shape[1], output_shape[2]];
+    let mut tensors = Vec::with_capacity(if cell_state.is_some() { 3 } else { 2 });
+    tensors.push(write_typed_f64(op, output, &output_shape, dtype, budget)?);
+    tensors.push(write_typed_f64(op, h, &state_shape, dtype, budget)?);
+    if let Some(c) = cell_state {
+        tensors.push(write_typed_f64(op, c, &state_shape, dtype, budget)?);
+    }
+    Ok(tensors)
+}
+
+fn exec_rnn(
+    op: &'static str,
+    inputs: &[Tensor],
+    descs: &[StridedDescriptor],
+    hidden_size: usize,
+    nonlinearity: RnnNonlinearity,
+    budget: &Budget,
+) -> Result<Vec<Tensor>, OjasError> {
+    let RecurrentInputs {
+        t_steps,
+        batch,
+        input_size,
+        dtype,
+        x,
+        w_ih,
+        w_hh,
+        b_ih,
+        b_hh,
+        mut h,
+        mut output,
+        ..
+    } = prepare_recurrent_inputs(
+        op,
+        inputs,
+        descs,
+        hidden_size,
+        1,
+        "RNN input must have shape [T, N, I]",
+        "RNN weight shapes do not match hidden/input size",
+    )?;
     let mut next_h = vec![0.0f64; batch * hidden_size];
     for t in 0..t_steps {
         for n in 0..batch {
@@ -504,16 +583,15 @@ fn exec_rnn(
         }
         h.copy_from_slice(&next_h);
     }
-    Ok(vec![
-        write_typed_f64(
-            op,
-            &output,
-            &[t_steps, batch, hidden_size],
-            dx.dtype,
-            budget,
-        )?,
-        write_typed_f64(op, &h, &[batch, hidden_size], dx.dtype, budget)?,
-    ])
+    encode_recurrent_outputs(
+        op,
+        &output,
+        &h,
+        None,
+        [t_steps, batch, hidden_size],
+        dtype,
+        budget,
+    )
 }
 
 fn exec_lstm(
@@ -523,43 +601,33 @@ fn exec_lstm(
     hidden_size: usize,
     budget: &Budget,
 ) -> Result<Vec<Tensor>, OjasError> {
-    require_inputs(op, inputs, 3)?;
-    let (dx, dw_ih, dw_hh) = (&descs[0], &descs[1], &descs[2]);
-    if dx.shape.len() != 3 {
-        return Err(shape_err(op, "LSTM input must have shape [T, N, I]"));
-    }
-    let (t_steps, batch, input_size) = (dx.shape[0], dx.shape[1], dx.shape[2]);
-    let gates_dim = 4 * hidden_size;
-    if dw_ih.shape != [gates_dim, input_size] || dw_hh.shape != [gates_dim, hidden_size] {
-        return Err(shape_err(
-            op,
-            "LSTM weight shapes do not match 4*hidden_size",
-        ));
-    }
-    let x = read_strided_f64(op, &inputs[0], dx)?;
-    let w_ih = read_strided_f64(op, &inputs[1], dw_ih)?;
-    let w_hh = read_strided_f64(op, &inputs[2], dw_hh)?;
-    let b_ih = if inputs.len() > 3 {
-        Some(read_strided_f64(op, &inputs[3], &descs[3])?)
-    } else {
-        None
-    };
-    let b_hh = if inputs.len() > 4 {
-        Some(read_strided_f64(op, &inputs[4], &descs[4])?)
-    } else {
-        None
-    };
-    let mut h = if inputs.len() > 5 {
-        read_strided_f64(op, &inputs[5], &descs[5])?
-    } else {
-        vec![0.0f64; batch * hidden_size]
-    };
+    let RecurrentInputs {
+        t_steps,
+        batch,
+        input_size,
+        gates_dim,
+        dtype,
+        x,
+        w_ih,
+        w_hh,
+        b_ih,
+        b_hh,
+        mut h,
+        mut output,
+    } = prepare_recurrent_inputs(
+        op,
+        inputs,
+        descs,
+        hidden_size,
+        4,
+        "LSTM input must have shape [T, N, I]",
+        "LSTM weight shapes do not match 4*hidden_size",
+    )?;
     let mut c = if inputs.len() > 6 {
         read_strided_f64(op, &inputs[6], &descs[6])?
     } else {
         vec![0.0f64; batch * hidden_size]
     };
-    let mut output = vec![0.0f64; t_steps * batch * hidden_size];
     let mut gates = vec![0.0f64; gates_dim];
     for t in 0..t_steps {
         for n in 0..batch {
@@ -595,17 +663,15 @@ fn exec_lstm(
             }
         }
     }
-    Ok(vec![
-        write_typed_f64(
-            op,
-            &output,
-            &[t_steps, batch, hidden_size],
-            dx.dtype,
-            budget,
-        )?,
-        write_typed_f64(op, &h, &[batch, hidden_size], dx.dtype, budget)?,
-        write_typed_f64(op, &c, &[batch, hidden_size], dx.dtype, budget)?,
-    ])
+    encode_recurrent_outputs(
+        op,
+        &output,
+        &h,
+        Some(&c),
+        [t_steps, batch, hidden_size],
+        dtype,
+        budget,
+    )
 }
 
 fn exec_gru(
@@ -615,38 +681,28 @@ fn exec_gru(
     hidden_size: usize,
     budget: &Budget,
 ) -> Result<Vec<Tensor>, OjasError> {
-    require_inputs(op, inputs, 3)?;
-    let (dx, dw_ih, dw_hh) = (&descs[0], &descs[1], &descs[2]);
-    if dx.shape.len() != 3 {
-        return Err(shape_err(op, "GRU input must have shape [T, N, I]"));
-    }
-    let (t_steps, batch, input_size) = (dx.shape[0], dx.shape[1], dx.shape[2]);
-    let gates_dim = 3 * hidden_size;
-    if dw_ih.shape != [gates_dim, input_size] || dw_hh.shape != [gates_dim, hidden_size] {
-        return Err(shape_err(
-            op,
-            "GRU weight shapes do not match 3*hidden_size",
-        ));
-    }
-    let x = read_strided_f64(op, &inputs[0], dx)?;
-    let w_ih = read_strided_f64(op, &inputs[1], dw_ih)?;
-    let w_hh = read_strided_f64(op, &inputs[2], dw_hh)?;
-    let b_ih = if inputs.len() > 3 {
-        Some(read_strided_f64(op, &inputs[3], &descs[3])?)
-    } else {
-        None
-    };
-    let b_hh = if inputs.len() > 4 {
-        Some(read_strided_f64(op, &inputs[4], &descs[4])?)
-    } else {
-        None
-    };
-    let mut h = if inputs.len() > 5 {
-        read_strided_f64(op, &inputs[5], &descs[5])?
-    } else {
-        vec![0.0f64; batch * hidden_size]
-    };
-    let mut output = vec![0.0f64; t_steps * batch * hidden_size];
+    let RecurrentInputs {
+        t_steps,
+        batch,
+        input_size,
+        gates_dim,
+        dtype,
+        x,
+        w_ih,
+        w_hh,
+        b_ih,
+        b_hh,
+        mut h,
+        mut output,
+    } = prepare_recurrent_inputs(
+        op,
+        inputs,
+        descs,
+        hidden_size,
+        3,
+        "GRU input must have shape [T, N, I]",
+        "GRU weight shapes do not match 3*hidden_size",
+    )?;
     let mut g_ih = vec![0.0f64; gates_dim];
     let mut g_hh = vec![0.0f64; gates_dim];
     for t in 0..t_steps {
@@ -681,16 +737,15 @@ fn exec_gru(
             }
         }
     }
-    Ok(vec![
-        write_typed_f64(
-            op,
-            &output,
-            &[t_steps, batch, hidden_size],
-            dx.dtype,
-            budget,
-        )?,
-        write_typed_f64(op, &h, &[batch, hidden_size], dx.dtype, budget)?,
-    ])
+    encode_recurrent_outputs(
+        op,
+        &output,
+        &h,
+        None,
+        [t_steps, batch, hidden_size],
+        dtype,
+        budget,
+    )
 }
 
 fn exec_conv3d(

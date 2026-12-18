@@ -99,6 +99,7 @@ fn adamw_scalars(hyper: &AdamWHyper, step: u64, weight_decay: f64) -> Result<[f3
         beta2: hyper.beta2,
         eps: hyper.eps,
         weight_decay,
+        grad_scale: hyper.grad_scale,
     };
     let step_before = step.saturating_sub(1);
     let s = ojas_core::AdamWScalars::new(config, step_before).map_err(|e| format!("adamw_step: {e}"))?;

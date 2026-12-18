@@ -684,9 +684,9 @@ pub(crate) fn log_softmax_forward(
                 let md = f64::from(m);
                 let mut sum_exp = 0.0f64;
                 for &v in x_row {
-                    sum_exp += (f64::from(v) - md).exp();
+                    sum_exp += exp_f64(f64::from(v) - md);
                 }
-                let lse = md + sum_exp.ln();
+                let lse = md + ln_f64(sum_exp);
                 for (d, &v) in d_row.iter_mut().zip(x_row) {
                     *d = (f64::from(v) - lse) as f32;
                 }
@@ -733,7 +733,7 @@ pub(crate) fn log_softmax_backward(
                     sum_g += f64::from(g);
                 }
                 for ((d, &lv), &g) in d_row.iter_mut().zip(y_row).zip(g_row) {
-                    *d = (f64::from(g) - f64::from(lv).exp() * sum_g) as f32;
+                    *d = (f64::from(g) - exp_f64(f64::from(lv)) * sum_g) as f32;
                 }
             }
             Ok(())
@@ -1031,7 +1031,7 @@ pub(crate) fn kl_div_forward(
         }
         if q > 0.0 {
             let qd = f64::from(q);
-            sum += qd * (qd.ln() - f64::from(lp));
+            sum += qd * (ln_f64(qd) - f64::from(lp));
         }
     }
     let mean = (sum / log_probs.len() as f64) as f32;
