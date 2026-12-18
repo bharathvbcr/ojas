@@ -244,17 +244,18 @@ const KERNELS: &[&str] = &[
     "ojas_acc_check",
     "ojas_acc_apply",
     "ojas_kv_write",
-    "ojas_kv_write_typed",
+    "tessl_kv_write_typed",
     "ojas_lce_stats",
     "ojas_lce_loss",
     "ojas_lce_grad",
     "ojas_add_into",
     "ojas_cached_attn",
-    "ojas_cached_attn_typed",
+    "tessl_cached_attn_typed",
     "ojas_cached_attn_merge",
-    "ojas_paged_kv_check",
-    "ojas_paged_kv_write",
-    "ojas_paged_attn",
+    "tessl_kv_attn_merge",
+    "tessl_paged_kv_check",
+    "tessl_paged_kv_write",
+    "tessl_paged_attn",
     "ojas_permute",
     "ojas_permute_runs",
     "ojas_permute_tile",
@@ -264,7 +265,7 @@ const KERNELS: &[&str] = &[
     "ojas_round_bf16",
     "ojas_bf16_to_f32",
     "ojas_check_finite_bf16",
-    "ojas_check_finite_fp8",
+    "tessl_check_finite_fp8",
     "ojas_f32_to_bf16",
     "ojas_silu_fwd",
     "ojas_silu_bwd",
@@ -1893,7 +1894,7 @@ impl Worker {
                 });
             }
             KvDtype::Bf16 => "ojas_check_finite_bf16",
-            KvDtype::Fp8E4M3 => "ojas_check_finite_fp8",
+            KvDtype::Fp8E4M3 => "tessl_check_finite_fp8",
         };
         self.k1(kernel, v.n.div_ceil(CHECK_PER_THREAD), |b| {
             set_gpu_buf_offset(b, &v.buf, v.base, 0);
@@ -7471,7 +7472,7 @@ impl Worker {
     }
 
     /// One threadgroup of [`CA_THREADS`] per (query, head) and batch; the
-    /// finite checks are inside `ojas_cached_attn` / `ojas_cached_attn_typed`.
+    /// finite checks are inside `ojas_cached_attn` / `tessl_cached_attn_typed`.
     fn cached_attn(
         &mut self,
         q: Arg,
@@ -7544,7 +7545,7 @@ impl Worker {
             let (kv, vv) = (self.typed_view(k, kv_dtype)?, self.typed_view(v, kv_dtype)?);
             let (k_first, v_first) = (u32_of(kv.first)?, u32_of(vv.first)?);
             self.ktg(
-                "ojas_cached_attn_typed",
+                "tessl_cached_attn_typed",
                 groups * splits as usize,
                 batch as usize,
                 CA_THREADS,
@@ -7573,24 +7574,23 @@ impl Worker {
             )?;
         }
         if splits > 1 {
-            self.ktg(
-                "ojas_cached_attn_merge",
-                groups,
-                batch as usize,
-                d as usize,
-                |b| {
-                    bind(b, &part, 0);
-                    bind(b, &out, 1);
-                    bind_st(b, &st, 2);
-                    set_u32(b, d, 3);
-                    set_u32(b, splits_flag, 4);
-                },
-            )?;
+            let merge_kernel = if kv_dtype == KvDtype::F32 {
+                "ojas_cached_attn_merge"
+            } else {
+                "tessl_kv_attn_merge"
+            };
+            self.ktg(merge_kernel, groups, batch as usize, d as usize, |b| {
+                bind(b, &part, 0);
+                bind(b, &out, 1);
+                bind_st(b, &st, 2);
+                set_u32(b, d, 3);
+                set_u32(b, splits_flag, 4);
+            })?;
         }
         Ok(self.keep(vec![out]))
     }
 
-    /// Check `src`, then `ojas_kv_write` / `ojas_kv_write_typed` copies it in
+    /// Check `src`, then `ojas_kv_write` / `tessl_kv_write_typed` copies it in
     /// only if it was finite.
     #[allow(clippy::too_many_arguments)]
     fn kv_write(
@@ -7649,7 +7649,7 @@ impl Worker {
         }
         let (n, cache_first, src_first) = (u32_of(sv.n)?, u32_of(cv.first)?, u32_of(sv.first)?);
         self.check_typed(&st, &sv, ST_IN)?;
-        self.k1("ojas_kv_write_typed", sv.n, |b| {
+        self.k1("tessl_kv_write_typed", sv.n, |b| {
             set_gpu_buf_offset(b, &sv.buf, sv.base, 0);
             set_gpu_buf_offset(b, &cv.buf, cv.base, 1);
             bind_st(b, &st, 2);
@@ -7699,7 +7699,7 @@ impl Worker {
         self.check_typed(&st, &sv, ST_IN)?;
         if check_slots {
             self.k1(
-                "ojas_paged_kv_check",
+                "tessl_paged_kv_check",
                 smv.n.div_ceil(CHECK_PER_THREAD),
                 |b| {
                     bind(b, &smv, 0);
@@ -7709,7 +7709,7 @@ impl Worker {
                 },
             )?;
         }
-        self.k1("ojas_paged_kv_write", sv.n, |b| {
+        self.k1("tessl_paged_kv_write", sv.n, |b| {
             set_gpu_buf_offset(b, &sv.buf, sv.base, 0);
             bind(b, &smv, 1);
             set_gpu_buf_offset(b, &pv.buf, pv.base, 2);
@@ -7726,7 +7726,7 @@ impl Worker {
     }
 
     /// Native paged attention with on-device bounds/finiteness checks and
-    /// split-KV merge via `ojas_cached_attn_merge`.
+    /// split-KV merge via `tessl_kv_attn_merge`.
     #[allow(clippy::too_many_arguments)]
     fn paged_attn(
         &mut self,
@@ -7770,7 +7770,7 @@ impl Worker {
         let splits_flag = splits_u32 | if self.bf16_accum() { 0x8000_0000 } else { 0 };
         let (k_first, v_first) = (u32_of(kv.first)?, u32_of(vv.first)?);
         self.ktg(
-            "ojas_paged_attn",
+            "tessl_paged_attn",
             groups * splits_usize,
             1,
             CA_THREADS,
@@ -7801,7 +7801,7 @@ impl Worker {
             },
         )?;
         if splits_usize > 1 {
-            self.ktg("ojas_cached_attn_merge", groups, 1, d as usize, |b| {
+            self.ktg("tessl_kv_attn_merge", groups, 1, d as usize, |b| {
                 bind(b, &part, 0);
                 bind(b, &out, 1);
                 bind_st(b, &st, 2);
