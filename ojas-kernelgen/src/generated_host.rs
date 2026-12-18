@@ -537,8 +537,11 @@ pub fn host_div_bwd(
         if !(b).is_finite() { fault = true; }
         if !(g).is_finite() { fault = true; }
         let zero_b: bool = (b == 0.0f32);
-        let ga: f32 = (if zero_b { f32::NAN } else { (g / b) });
-        let gb: f32 = (if zero_b { f32::NAN } else { (((-(g)) * a) / (b * b)) });
+        let aw: f64 = f64::from(a);
+        let bw: f64 = f64::from(b);
+        let gw: f64 = f64::from(g);
+        let ga: f32 = (if zero_b { f32::NAN } else { (((gw / bw)) as f32) });
+        let gb: f32 = (if zero_b { f32::NAN } else { (((((-(gw)) * aw) / (bw * bw))) as f32) });
         let _y0_v: f32 = ga;
         if !_y0_v.is_finite() { fault = true; }
         y0[i] = _y0_v;
@@ -584,7 +587,10 @@ pub fn host_pow_bwd(
         let e: f32 = p_exponent;
         if !(x).is_finite() { fault = true; }
         if !(g).is_finite() { fault = true; }
-        let dx: f32 = (if (e == 0.0f32) { 0.0f32 } else { (if (e == 1.0f32) { g } else { (if (e == 2.0f32) { ((2.0f32 * x) * g) } else { ((g * e) * host_pow(x, (e - 1.0f32))) }) }) });
+        let xw: f64 = f64::from(x);
+        let gw: f64 = f64::from(g);
+        let ew: f64 = f64::from(e);
+        let dx: f32 = (if (e == 0.0f32) { 0.0f32 } else { (if (e == 1.0f32) { g } else { (if (e == 2.0f32) { ((((2.0f64 * xw) * gw)) as f32) } else { ((((gw * ew) * f64::from(host_pow(x, (e - 1.0f32))))) as f32) }) }) });
         let _y0_v: f32 = dx;
         if !_y0_v.is_finite() { fault = true; }
         y0[i] = _y0_v;
@@ -625,7 +631,7 @@ pub fn host_sqrt_bwd(
         let g: f32 = x1[i];
         if !(y).is_finite() { fault = true; }
         if !(g).is_finite() { fault = true; }
-        let dx: f32 = (if (y <= 0.0f32) { f32::NAN } else { (g / (2.0f32 * y)) });
+        let dx: f32 = (if (y <= 0.0f32) { f32::NAN } else { (((f64::from(g) / (2.0f64 * f64::from(y)))) as f32) });
         let _y0_v: f32 = dx;
         if !_y0_v.is_finite() { fault = true; }
         y0[i] = _y0_v;

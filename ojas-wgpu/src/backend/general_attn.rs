@@ -1,10 +1,11 @@
 //! General scaled dot-product attention (`attention_forward`,
 //! `attention_forward_saving`, `attention_backward`).
 
-use ojas_core::{
-    attention_backward_dims, attention_forward_dims, attention_forward_saving_dims,
-    attention_scale, AttentionDims, AttentionGrad, AttentionOpts, OjasError, Tensor,
+use ojas_core::backend_contract::attention_scale;
+use ojas_core::shapes::{
+    attention_backward_dims, attention_forward_dims, attention_forward_saving_dims, AttentionDims,
 };
+use ojas_core::{AttentionGrad, AttentionOpts, OjasError, Tensor};
 use ojas_kernels::{WgslModule, ATTENTION_MAX_HEAD_DIM};
 
 use super::{bind, k, product, u, Kernel, Op, WgpuBackend, ATTN_B, ATTN_F, ATTN_FS};
