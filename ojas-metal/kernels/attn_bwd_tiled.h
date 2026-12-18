@@ -70,6 +70,7 @@ using namespace mpp::tensor_ops;
 #define AGB_DEAD_ROWS 8u
 #define AGB_BF16_ACCUM 16u
 #define AGB_ALLOW_NEG_INF_BIAS 32u
+#define AGB_MASK 64u
 
 #ifndef OJAS_BF16_DEFINED
 #define OJAS_BF16_DEFINED
@@ -99,6 +100,23 @@ struct AgbBias {
     uint h;
     uint q;
 };
+
+/// The 4D boolean mask extents `[batch, heads, queries]`; an extent of 1 broadcasts.
+struct AgbMask4d {
+    uint b;
+    uint h;
+    uint q;
+};
+
+/// Whether the optional 4D boolean mask allows `(b, h, i, j)`.
+inline bool agb_mask_allows(
+    AgbMask m, AgbMask4d md, device const uchar *mask, uint b, uint h, uint i, uint j)
+{
+    if ((m.flags & AGB_MASK) == 0u) { return true; }
+    const ulong plane = (ulong)(md.b == 1u ? 0u : b) * md.h + (md.h == 1u ? 0u : h);
+    const ulong idx = (plane * md.q + (ulong)(md.q == 1u ? 0u : i)) * m.Tk + j;
+    return mask[idx] != 0u;
+}
 
 /// Keys of batch row `b` that exist: `min(lens[b], Tk)`, or `Tk`.
 inline uint agb_len(AgbMask m, device const uint *lens, uint b)
@@ -199,8 +217,8 @@ template <int DM>
 inline void agb_dq_body(
     device float *Q, device float *K, device float *V, device float *dO,
     device const float *lse, device const float *dvec,
-    device const float *bias, device const uint *lens, device float *dQ,
-    AgbMask m, uint D, uint H, uint rep, AgbBias bd, float scale,
+    device const float *bias, device const uint *lens, device const uchar *mask, device float *dQ,
+    AgbMask m, uint D, uint H, uint rep, AgbBias bd, AgbMask4d md, float scale,
     uint2 tgpig, uint tid,
     threadgroup float *S, threadgroup float *dP, threadgroup float *lse_row,
     threadgroup float *d_row)
@@ -251,7 +269,7 @@ inline void agb_dq_body(
                 if (rr < nq && c < nk) {
                     const uint lo = lo_reg[e], hi = hi_reg[e];
                     const uint kj = kb + c;
-                    if (kj >= lo && kj < hi) {
+                    if (kj >= lo && kj < hi && agb_mask_allows(m, md, mask, b, h, q0 + rr, kj)) {
                         const float bv = biased ? bias[agb_bias_row(m, bd, b, h, q0 + rr) + kj] : 0.0f;
                         if (!(biased && allow_neg_inf && isinf(bv) && bv < 0.0f)) {
                             const ulong q_at = base + (ulong)(q0 + rr) * D;
@@ -328,7 +346,7 @@ inline void agb_dq_body(
             if (rr < nq) {
                 const uint lo = lo_reg[e], hi = hi_reg[e];
                 const uint kj = kb + c;
-                if (kj >= lo && kj < hi) {
+                if (kj >= lo && kj < hi && agb_mask_allows(m, md, mask, b, h, q0 + rr, kj)) {
                     const float bv = biased ? bias[agb_bias_row(m, bd, b, h, q0 + rr) + kj] : 0.0f;
                     if (!(biased && allow_neg_inf && isinf(bv) && bv < 0.0f)) {
                         float s = S[i] * scale;
@@ -356,8 +374,9 @@ template <int DM>
 inline void agb_dkv_body(
     device float *Q, device float *K, device float *V, device float *dO,
     device const float *lse, device const float *dvec,
-    device const float *bias, device const uint *lens, device float *dK, device float *dV,
-    AgbMask m, uint D, uint H, uint rep, AgbBias bd, float scale,
+    device const float *bias, device const uint *lens, device const uchar *mask,
+    device float *dK, device float *dV,
+    AgbMask m, uint D, uint H, uint rep, AgbBias bd, AgbMask4d md, float scale,
     uint2 tgpig, uint tid,
     threadgroup float *Pt, threadgroup float *dSt, threadgroup float *lse_col,
     threadgroup float *d_col)
@@ -403,7 +422,7 @@ inline void agb_dkv_body(
                     float ds = 0.0f;
                     if (c < nk && rr < nq) {
                         const uint kj = k0 + c;
-                        if (kj >= lo && kj < hi) {
+                        if (kj >= lo && kj < hi && agb_mask_allows(m, md, mask, b, h, qb + rr, kj)) {
                             const float bv = biased ? bias[agb_bias_row(m, bd, b, h, qb + rr) + kj] : 0.0f;
                             if (!(biased && allow_neg_inf && isinf(bv) && bv < 0.0f)) {
                                 const ulong q_at = base + (ulong)(qb + rr) * D;
@@ -500,7 +519,7 @@ inline void agb_dkv_body(
                 float ds = 0.0f;
                 if (c < nk && rr_lane < nq) {
                     const uint kj = k0 + c;
-                    if (kj >= lo && kj < hi) {
+                    if (kj >= lo && kj < hi && agb_mask_allows(m, md, mask, b, h, qb + rr_lane, kj)) {
                         const float bv = biased ? bias[bias_row + kj] : 0.0f;
                         if (!(biased && allow_neg_inf && isinf(bv) && bv < 0.0f)) {
                             float s = Pt[i] * scale;
@@ -538,8 +557,8 @@ template <int DM>
 inline void agb_dbias_body(
     device float *Q, device float *K, device float *V, device float *dO,
     device const float *lse, device const float *dvec,
-    device const float *bias, device const uint *lens, device float *dBias,
-    AgbMask m, uint D, uint B, uint H, uint rep, AgbBias bd, float scale,
+    device const float *bias, device const uint *lens, device const uchar *mask, device float *dBias,
+    AgbMask m, uint D, uint B, uint H, uint rep, AgbBias bd, AgbMask4d md, float scale,
     uint2 tgpig, uint tid,
     threadgroup float *S, threadgroup float *dP, threadgroup float *lse_row,
     threadgroup float *d_row)
@@ -637,7 +656,7 @@ inline void agb_dbias_body(
                         uint lo, hi;
                         agb_range(m, len, qb + rr, lo, hi);
                         const uint kj = k0 + c;
-                        if (kj >= lo && kj < hi) {
+                        if (kj >= lo && kj < hi && agb_mask_allows(m, md, mask, b, h, qb + rr, kj)) {
                             const float bv = bias[agb_bias_row(m, bd, b, h, qb + rr) + kj];
                             if (!(allow_neg_inf && isinf(bv) && bv < 0.0f)) {
                                 if (bf16_acc) {

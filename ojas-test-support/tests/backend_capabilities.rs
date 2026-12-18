@@ -416,6 +416,9 @@ fn invoke_op<B: Backend + ?Sized>(
         "cached_attention_forward" => b
             .cached_attention_forward(dev_t, dev_t, dev_t, 1, None)
             .map(|_| ()),
+        "cached_attention_masked_forward" => b
+            .cached_attention_masked_forward(dev_t, dev_t, dev_t, 1, None, None)
+            .map(|_| ()),
         "cached_attention_forward_with_bias" => b
             .cached_attention_forward_with_bias(dev_t, dev_t, dev_t, 1, None, None, false)
             .map(|_| ()),

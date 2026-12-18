@@ -95,9 +95,9 @@ use crate::spatial::{
     rope_interleaved,
 };
 use crate::validate::{
-    alloc_f32, check_f32s, f32_checked, f32_layouts, f32_operands, f32_values, fill_out, fill_outs,
-    headroom, matmul_operands, nonfinite_first, payload_bytes, product, scan_matmul_operand,
-    scanned_f32, trusted_finite_f32, u32_values, Wide,
+    alloc_f32, bool_values, check_f32s, f32_checked, f32_layouts, f32_operands, f32_values,
+    fill_out, fill_outs, headroom, matmul_operands, nonfinite_first, payload_bytes, product,
+    scan_matmul_operand, scanned_f32, trusted_finite_f32, u32_values, Wide,
 };
 use crate::vision_ops;
 use ojas_core::shapes::{
@@ -281,6 +281,7 @@ impl CpuBackend {
             .transpose()?;
         let extras = Extras {
             bias: bias.as_ref().map(Wide::values),
+            mask: opts.mask.map(|t| bool_values(op, t)).transpose()?,
             key_lens: opts.key_lens.map(|t| u32_values(op, t)).transpose()?,
             cu_seqlens: opts.cu_seqlens,
         };
@@ -1804,6 +1805,7 @@ impl BackendModule for CpuBackend {
             .transpose()?;
         let extras = Extras {
             bias: bias.as_ref().map(Wide::values),
+            mask: opts.mask.map(|t| bool_values(OP, t)).transpose()?,
             key_lens: opts.key_lens.map(|t| u32_values(OP, t)).transpose()?,
             cu_seqlens: opts.cu_seqlens,
         };
@@ -2741,6 +2743,27 @@ impl BackendModule for CpuBackend {
             [q, k_cache, v_cache],
             kv_len,
             window,
+        )
+    }
+
+    fn cached_attention_masked_forward(
+        &self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        kv_len: usize,
+        window: Option<usize>,
+        mask: Option<&Tensor>,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "cached_attention_masked_forward";
+        crate::kv::cached_attention_masked_forward(
+            OP,
+            &self.budget,
+            self.exec(),
+            [q, k_cache, v_cache],
+            kv_len,
+            window,
+            mask,
         )
     }
 

@@ -108,11 +108,12 @@ use ojas_core::backend_contract::{
 use ojas_core::shapes::{
     accumulate_grad_dims, adamw_step_batch_dims, adamw_step_dims, argmax_rows_dims,
     attention_forward_dims, attention_forward_saving_dims, broadcast_add_forward_dims,
-    broadcast_mul_forward_dims, cached_attention_dims, causal_conv1d_silu_backward_dims,
-    causal_conv1d_silu_forward_dims, causal_conv1d_silu_packed_backward_dims,
-    causal_conv1d_silu_packed_forward_dims, causal_sdpa_backward_dims, causal_sdpa_forward_dims,
-    channel_layer_norm_forward_dims, check_grads_finite_dims, chunked_gdn_backward_dims,
-    chunked_gdn_forward_dims, clip_grad_norm_dims, concat_dims, cross_entropy_mean_backward_dims,
+    broadcast_mul_forward_dims, cached_attention_dims, cached_attention_masked_dims,
+    causal_conv1d_silu_backward_dims, causal_conv1d_silu_forward_dims,
+    causal_conv1d_silu_packed_backward_dims, causal_conv1d_silu_packed_forward_dims,
+    causal_sdpa_backward_dims, causal_sdpa_forward_dims, channel_layer_norm_forward_dims,
+    check_grads_finite_dims, chunked_gdn_backward_dims, chunked_gdn_forward_dims,
+    clip_grad_norm_dims, concat_dims, cross_entropy_mean_backward_dims,
     cross_entropy_mean_forward_dims, div_backward_dims, div_forward_dims, dropout_backward_dims,
     dropout_forward_dims, embedding_backward_dims, embedding_forward_dims, exp_backward_dims,
     exp_forward_dims, fill_dims, gated_rms_norm_backward_dims, gated_rms_norm_forward_dims,
@@ -552,6 +553,7 @@ pub const METAL_SUPPORTED_OPS: &[&str] = &[
     "adamw_step_scaled",
     "linear_cross_entropy_mean",
     "cached_attention_forward",
+    "cached_attention_masked_forward",
     "kv_cache_write",
     "dequant_affine_bf16",
     "dequant_fp8_bf16",
@@ -1294,6 +1296,7 @@ impl MetalBackend {
             &dims,
             [&q, &k, &v],
             bias.as_ref(),
+            opts.mask,
             (opts.key_lens, opts.scale),
             kernel,
             NoRoom::Refuse,
@@ -1327,6 +1330,7 @@ impl MetalBackend {
             &dims,
             [&q, &k, &v],
             bias.as_ref(),
+            opts.mask,
             (opts.key_lens, opts.scale),
             NoRoom::Refuse,
         )
@@ -1993,16 +1997,18 @@ impl MetalBackend {
     /// heads read their KV head in place. A call with a radius, or with key
     /// lengths and `Tq == Tk` (dead query rows), runs the scalar kernel: the
     /// flash and split-K kernels have neither rule. `masks` is the call's `(key_lens, scale)`.
+    #[allow(clippy::too_many_arguments)]
     fn attn_forward(
         &self,
         op: &'static str,
         dims: &AttentionDims,
         qkv: [&Tensor; 3],
         bias: Option<&Tensor>,
+        mask: Option<&Tensor>,
         masks: (Option<&Tensor>, Option<f32>),
         no_room: NoRoom,
     ) -> Res<(Tensor, Tensor)> {
-        self.attn_forward_with(op, dims, qkv, bias, masks, AttnKernel::Auto, no_room)
+        self.attn_forward_with(op, dims, qkv, bias, mask, masks, AttnKernel::Auto, no_room)
     }
 
     /// [`Self::attn_forward`] with the kernel family chosen: what the
@@ -2016,6 +2022,7 @@ impl MetalBackend {
         dims: &AttentionDims,
         [q, k, v]: [&Tensor; 3],
         bias: Option<&Tensor>,
+        mask: Option<&Tensor>,
         (key_lens, scale): (Option<&Tensor>, Option<f32>),
         kernel: AttnKernel,
         no_room: NoRoom,
@@ -2023,6 +2030,7 @@ impl MetalBackend {
         let (qa, ka, va) = (self.f32(op, q)?, self.f32(op, k)?, self.f32(op, v)?);
         let bias_arg = bias.map(|b| self.f32(op, b)).transpose()?;
         let lens_arg = key_lens.map(|l| self.arg(op, l, DType::U32)).transpose()?;
+        let mask_arg = mask.map(|m| self.arg(op, m, DType::Bool)).transpose()?;
         let geom = attn_launch(op, dims)?;
         let extra = attn_extra(op, dims, scale)?;
         let scalar_only = extra.scalar_only();
@@ -2034,6 +2042,7 @@ impl MetalBackend {
             v: va,
             bias: bias_arg,
             lens: lens_arg,
+            mask: mask_arg,
             geom,
             extra,
         };
@@ -2718,6 +2727,7 @@ fn routes_to_encoder_attn_within(dims: &AttentionDims, tensorops: bool, max_rati
         && !dims.causal
         && dims.window.is_none()
         && dims.bias.is_none()
+        && dims.mask.is_none()
         && padded_ok
         && masks_ok
         && dims.kv_heads > 0
@@ -2736,6 +2746,7 @@ fn attn_extra(op: &'static str, dims: &AttentionDims, scale: Option<f32>) -> Res
         scale: attention_scale(u32_dim(op, dims.head_dim)?, scale)?,
         radius: dims.radius.map_or(Ok(0), |r| u32_dim(op, r))?,
         dead_rows: dims.key_lens && dims.q_len == dims.kv_len,
+        has_mask: dims.mask.is_some(),
         allow_neg_inf_bias: dims.allow_neg_inf_bias,
     })
 }
@@ -2810,6 +2821,16 @@ fn attn_launch(op: &'static str, dims: &AttentionDims) -> Res<AttnGeom> {
                     u32_dim(op, b.batch)?,
                     u32_dim(op, b.heads)?,
                     u32_dim(op, b.queries)?,
+                ])
+            })
+            .transpose()?,
+        mask: dims
+            .mask
+            .map(|m| {
+                Ok::<_, OjasError>([
+                    u32_dim(op, m.batch)?,
+                    u32_dim(op, m.heads)?,
+                    u32_dim(op, m.queries)?,
                 ])
             })
             .transpose()?,
@@ -4778,6 +4799,7 @@ impl BackendModule for MetalBackend {
             &dims,
             [&q, &k, &v],
             bias.as_ref(),
+            opts.mask,
             (opts.key_lens, opts.scale),
             NoRoom::Refuse,
         )
@@ -4838,6 +4860,7 @@ impl BackendModule for MetalBackend {
             &dims,
             [&q, &k, &v],
             bias.as_ref(),
+            opts.mask,
             (opts.key_lens, opts.scale),
             NoRoom::Refuse,
         )
@@ -6546,6 +6569,59 @@ impl BackendModule for MetalBackend {
                 window,
             },
         )
+    }
+
+    fn cached_attention_masked_forward(
+        &self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        kv_len: usize,
+        window: Option<usize>,
+        mask: Option<&Tensor>,
+    ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("cached_attention_masked_forward")?;
+        const OP: &str = "cached_attention_masked_forward";
+        let (dims, _mask_dims) =
+            cached_attention_masked_dims(q, k_cache, v_cache, kv_len, window, mask)?;
+        let Some(mask) = mask else {
+            return self.cached_attention_forward(q, k_cache, v_cache, kv_len, window);
+        };
+        if k_cache.dtype() != DType::F32 {
+            return Err(OjasError::Unsupported {
+                op: OP,
+                detail: format!(
+                    "Metal cached_attention_masked_forward requires F32 KV cache, got {:?}",
+                    k_cache.dtype()
+                ),
+            });
+        }
+        if kv_len > dims.capacity {
+            return Err(OjasError::Unsupported {
+                op: OP,
+                detail: format!(
+                    "Metal cached_attention_masked_forward requires kv_len ({kv_len}) <= capacity ({})",
+                    dims.capacity
+                ),
+            });
+        }
+        let k_slice = self.slice(k_cache, 1, 0, kv_len)?;
+        let v_slice = self.slice(v_cache, 1, 0, kv_len)?;
+        let qp = self.permute(q, &[0, 2, 1, 3])?;
+        let kp = self.permute(&k_slice, &[0, 2, 1, 3])?;
+        let vp = self.permute(&v_slice, &[0, 2, 1, 3])?;
+        let out_p = self.attention_forward(
+            &qp,
+            &kp,
+            &vp,
+            AttentionOpts {
+                causal: true,
+                window,
+                mask: Some(mask),
+                ..AttentionOpts::default()
+            },
+        )?;
+        self.permute(&out_p, &[0, 2, 1, 3])
     }
 
     /// Validated by [`kv_cache_write_dims`] (so `Tn > Tcap` is refused
@@ -9162,6 +9238,7 @@ mod tests {
             window: None,
             radius: None,
             bias: None,
+            mask: None,
             key_lens: false,
             cu_seqlens: false,
         }
@@ -9338,6 +9415,17 @@ mod tests {
                 },
             ),
             (
+                "4d bool mask",
+                AttentionDims {
+                    mask: Some(ojas_core::AttentionMask {
+                        batch: 1,
+                        heads: 1,
+                        queries: 1,
+                    }),
+                    ..base
+                },
+            ),
+            (
                 "key lengths with Tq != Tk",
                 AttentionDims {
                     key_lens: true,
@@ -9467,6 +9555,22 @@ mod tests {
         assert!(!cross.dead_rows, "a cross-attention length has no dead row");
         assert!(!cross.scalar_only());
 
+        let masked = attn_extra(
+            "test",
+            &AttentionDims {
+                mask: Some(ojas_core::AttentionMask {
+                    batch: 1,
+                    heads: 1,
+                    queries: 1,
+                }),
+                ..base
+            },
+            None,
+        )
+        .expect("mask");
+        assert!(masked.has_mask);
+        assert!(masked.scalar_only());
+
         assert!(matches!(
             attn_extra("test", &base, Some(f32::NAN)),
             Err(OjasError::NonFinite { .. })
@@ -9492,6 +9596,7 @@ mod tests {
                             causal: false,
                             window: 0,
                             bias: None,
+                            mask: None,
                             has_lens: false,
                             splits: 0,
                             per_split: 0,
@@ -9523,6 +9628,7 @@ mod tests {
             causal: true,
             window: 0,
             bias: None,
+            mask: None,
             has_lens: false,
             splits: 0,
             per_split: 0,

@@ -322,6 +322,8 @@ enum Rec<B: Backend> {
         v: usize,
         bias: Option<usize>,
         key_lens: Option<Tensor>,
+        /// [`AttentionOpts::mask`]: optional rank-4 `DType::Bool` visibility mask.
+        mask: Option<Tensor>,
         out: usize,
         lse: Option<Tensor>,
         causal: bool,
@@ -807,6 +809,7 @@ impl<B: Backend> Clone for Rec<B> {
                 v,
                 bias,
                 key_lens,
+                mask,
                 out,
                 lse,
                 causal,
@@ -821,6 +824,7 @@ impl<B: Backend> Clone for Rec<B> {
                 v: *v,
                 bias: *bias,
                 key_lens: key_lens.clone(),
+                mask: mask.clone(),
                 out: *out,
                 lse: lse.clone(),
                 causal: *causal,
@@ -1262,6 +1266,7 @@ impl<B: Backend> Rec<B> {
                 v,
                 bias,
                 key_lens,
+                mask,
                 out,
                 lse,
                 causal,
@@ -1276,6 +1281,7 @@ impl<B: Backend> Rec<B> {
                 v: m(v),
                 bias: bias.map(m),
                 key_lens,
+                mask,
                 out: m(out),
                 lse,
                 causal,
@@ -2309,6 +2315,29 @@ impl<B: Backend> Tape<B> {
         )
     }
 
+    /// [`Tape::attention_with`] with an optional rank-4 `DType::Bool`
+    /// visibility `mask` (`[Bm, Hm, Tqm, Tk]`, non-zero allows, `0` hides).
+    /// The mask is treated as a non-differentiable constant and preserved
+    /// across checkpoint recomputation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_masked(
+        &mut self,
+        q: Var,
+        k: Var,
+        v: Var,
+        bias: Option<Var>,
+        key_lens: Option<Tensor>,
+        mask: Option<Tensor>,
+        causal: bool,
+        window: Option<usize>,
+        scale: Option<f32>,
+        radius: Option<usize>,
+    ) -> Result<Var, OjasError> {
+        self.attention_inner(
+            q, k, v, bias, key_lens, mask, causal, window, scale, radius, false,
+        )
+    }
+
     /// [`Tape::attention_with`] with [`AttentionOpts::allow_neg_inf_bias`]:
     /// when `allow_neg_inf_bias` is `true`, `-inf` entries in `bias` mask out
     /// the corresponding key positions in softmax and receive `0.0` gradient
@@ -2327,18 +2356,50 @@ impl<B: Backend> Tape<B> {
         radius: Option<usize>,
         allow_neg_inf_bias: bool,
     ) -> Result<Var, OjasError> {
+        self.attention_inner(
+            q,
+            k,
+            v,
+            bias,
+            key_lens,
+            None,
+            causal,
+            window,
+            scale,
+            radius,
+            allow_neg_inf_bias,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attention_inner(
+        &mut self,
+        q: Var,
+        k: Var,
+        v: Var,
+        bias: Option<Var>,
+        key_lens: Option<Tensor>,
+        mask: Option<Tensor>,
+        causal: bool,
+        window: Option<usize>,
+        scale: Option<f32>,
+        radius: Option<usize>,
+        allow_neg_inf_bias: bool,
+    ) -> Result<Var, OjasError> {
         const OP: &str = "Tape::attention";
         let q = self.index(q, OP)?;
         let k = self.index(k, OP)?;
         let v = self.index(v, OP)?;
         let bias = bias.map(|b| self.index(b, OP)).transpose()?;
         let key_lens = key_lens.map(|t| self.place(t)).transpose()?;
+        let mask = mask.map(|t| self.place(t)).transpose()?;
         self.record(Rec::Attn {
             q,
             k,
             v,
             bias,
             key_lens,
+            mask,
             out: self.values.len(),
             lse: None,
             causal,
@@ -2373,6 +2434,7 @@ impl<B: Backend> Tape<B> {
             v,
             bias: None,
             key_lens: None,
+            mask: None,
             out: self.values.len(),
             lse: None,
             causal,
@@ -3465,6 +3527,7 @@ impl<B: Backend> Tape<B> {
                 v: vi,
                 bias,
                 key_lens,
+                mask,
                 causal,
                 window,
                 scale,
@@ -3478,6 +3541,7 @@ impl<B: Backend> Tape<B> {
                     window,
                     bias: bias.map(|b| &v[b]),
                     key_lens: key_lens.as_ref(),
+                    mask: mask.as_ref(),
                     scale,
                     radius,
                     cu_seqlens: cu_seqlens.as_deref(),
@@ -3494,6 +3558,7 @@ impl<B: Backend> Tape<B> {
                         v: vi,
                         bias,
                         key_lens,
+                        mask,
                         out: v.len(),
                         lse: Some(lse),
                         causal,
@@ -4996,6 +5061,7 @@ impl<B: Backend> Tape<B> {
                 v,
                 bias,
                 key_lens,
+                mask,
                 out,
                 lse,
                 causal,
@@ -5011,6 +5077,7 @@ impl<B: Backend> Tape<B> {
                     window,
                     bias: bias.map(|b| &self.values[b]),
                     key_lens: key_lens.as_ref(),
+                    mask: mask.as_ref(),
                     scale,
                     radius,
                     cu_seqlens: cu_seqlens.as_deref(),
