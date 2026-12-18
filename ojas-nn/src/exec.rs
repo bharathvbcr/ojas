@@ -1097,6 +1097,7 @@ impl<B: Backend> Executor for Eval<B> {
                 causal,
                 window,
                 bias,
+                mask: None,
                 key_lens: key_lens.as_ref(),
                 scale: None,
                 radius: None,

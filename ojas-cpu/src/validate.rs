@@ -357,6 +357,11 @@ pub(crate) fn u32_values<'t>(op: &'static str, t: &'t Tensor) -> Result<&'t [u32
     t.u32_slice()
 }
 
+pub(crate) fn bool_values<'t>(op: &'static str, t: &'t Tensor) -> Result<&'t [u8], OjasError> {
+    check_layout(op, t, DType::Bool)?;
+    t.bool_slice()
+}
+
 /// [`all_finite`] over `window`, in [`PAR_SCAN_VALUES`] blocks on scoped
 /// threads; one block runs on the calling thread with no spawn. Operands
 /// ([`check_f32s`]) and new outputs ([`fill_outs`]) are scanned with it.

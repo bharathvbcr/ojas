@@ -2728,6 +2728,7 @@ enum Step {
         src: wgpu::Buffer,
         src_offset: u64,
         dst: wgpu::Buffer,
+        dst_offset: u64,
         size: u64,
     },
 }
@@ -2898,10 +2899,24 @@ impl Job<'_> {
     /// Copy `size` bytes from `src_offset` within `src`'s bound range to the
     /// start of `dst`.
     pub fn copy(&mut self, src: &dyn Binding, src_offset: u64, dst: &wgpu::Buffer, size: u64) {
+        self.copy_to(src, src_offset, dst, 0, size);
+    }
+
+    /// Copy `size` bytes from `src_offset` within `src`'s bound range to
+    /// `dst_offset` in `dst`.
+    pub fn copy_to(
+        &mut self,
+        src: &dyn Binding,
+        src_offset: u64,
+        dst: &wgpu::Buffer,
+        dst_offset: u64,
+        size: u64,
+    ) {
         self.steps.push(Step::Copy {
             src: src.buffer().clone(),
             src_offset: src.range().0 + src_offset,
             dst: dst.clone(),
+            dst_offset,
             size,
         });
     }
@@ -3017,9 +3032,10 @@ impl Job<'_> {
                     src,
                     src_offset,
                     dst,
+                    dst_offset,
                     size,
                 } => {
-                    encoder.copy_buffer_to_buffer(src, *src_offset, dst, 0, *size);
+                    encoder.copy_buffer_to_buffer(src, *src_offset, dst, *dst_offset, *size);
                     i += 1;
                 }
             }

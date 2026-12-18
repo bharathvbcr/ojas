@@ -1149,8 +1149,16 @@ pub struct PerHeadGateGrad {
 /// `bias` is added to the scores before the softmax: `F32` (or `Bf16`)
 /// `[Bb, Hb, Tqb, Tk]` with `Bb` in `{1, B}`, `Hb` in `{1, H}` and `Tqb` in
 /// `{1, Tq}`; an extent of 1 broadcasts. A bias is finite, as every operand
-/// is; a mask that hides a key is `key_lens`, `causal`, `window` or
+/// is; a mask that hides a key is `mask`, `key_lens`, `causal`, `window` or
 /// `radius`, not a large negative number.
+///
+/// `mask` is an explicit boolean visibility predicate: `DType::Bool`
+/// `[Bm, Hm, Tqm, Tk]` with `Bm` in `{1, B}`, `Hm` in `{1, H}`, and `Tqm` in
+/// `{1, Tq}`; an extent of 1 broadcasts. Non-zero bytes allow attention and `0`
+/// bytes hide keys. When combined with `causal`, `window`, `radius`, or
+/// `key_lens`, the visible key sets are intersected. Cannot be combined with
+/// `cu_seqlens`. A query row with no visible keys outputs `0.0`, stores `0.0`
+/// in `lse`, and produces zero gradients.
 ///
 /// `AttentionOpts` is not on the C ABI; build it with `..Default::default()`
 /// so a field added later does not break the call.
@@ -1162,6 +1170,9 @@ pub struct AttentionOpts<'a> {
     pub window: Option<usize>,
     /// Bias (`bias`).
     pub bias: Option<&'a Tensor>,
+    /// Explicit 4D boolean visibility mask (`DType::Bool`, `[Bm, Hm, Tqm, Tk]`).
+    /// Non-zero bytes allow attention and `0` bytes hide keys.
+    pub mask: Option<&'a Tensor>,
     /// Key lens (`key_lens`).
     pub key_lens: Option<&'a Tensor>,
     /// The score scale; `None` is `1 / sqrt(D)`. See [`attention_scale`].
@@ -1170,7 +1181,7 @@ pub struct AttentionOpts<'a> {
     pub radius: Option<usize>,
     /// Cumulative segment lengths `[0, T_0, T_0 + T_1, ..., T]` for packed
     /// multi-sequence causal attention (`B == 1`, `Tq == Tk == T`, `causal == true`,
-    /// no `key_lens`, `radius`, or `bias`). When `Some`, query `i` in segment `s`
+    /// no `key_lens`, `radius`, `bias`, or `mask`). When `Some`, query `i` in segment `s`
     /// (`cu_seqlens[s] <= i < cu_seqlens[s + 1]`) attends only to keys in
     /// `cu_seqlens[s]..=i`, isolating segments completely.
     pub cu_seqlens: Option<&'a [u32]>,
@@ -4204,6 +4215,29 @@ pub trait BackendModule: BackendCore {
         Err(unsupported_op(self.id(), "cached_attention_forward"))
     }
 
+    /// Masked causal attention against a KV cache for prefix-cached branched
+    /// scoring and tree evaluation.
+    ///
+    /// Matches [`Self::cached_attention_forward`] with an optional 4D
+    /// `DType::Bool` `mask` of shape `[Bm, Hm, Tqm, kv_len]` (`Bm in {1, B}`,
+    /// `Hm in {1, H}`, `Tqm in {1, Tq}`). Non-zero bytes allow attention and
+    /// `0` bytes hide keys, intersected with the causal/window visibility set
+    /// [`KvDims::visible`](crate::KvDims::visible). A query row whose visible
+    /// key set is empty outputs `0.0`. Validate with
+    /// [`cached_attention_masked_dims`](crate::cached_attention_masked_dims).
+    fn cached_attention_masked_forward(
+        &self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        kv_len: usize,
+        window: Option<usize>,
+        mask: Option<&Tensor>,
+    ) -> Result<Tensor, OjasError> {
+        let _ = (q, k_cache, v_cache, kv_len, window, mask);
+        Err(unsupported_op(self.id(), "cached_attention_masked_forward"))
+    }
+
     /// Write `src` (`[B, Tn, Hkv, D]`) into `cache` (`[B, Tcap, Hkv, D]`) at
     /// time positions `at..at + Tn`: position `j` goes to slot `j % Tcap`,
     /// so `Tn <= Tcap` and the cache is a ring.
@@ -4725,6 +4759,7 @@ macro_rules! with_backend_methods {
             op fn nll_loss_backward(&self, log_probs: &$crate::Tensor, targets: &$crate::Tensor, ignore_index: Option<u32>) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn linear_cross_entropy_mean(&self, input: &$crate::Tensor, weight: &$crate::Tensor, targets: &$crate::Tensor, ignore_index: Option<u32>, chunk: $crate::CeChunk, grads: $crate::CeGrads) -> Result<$crate::LinearCe, $crate::OjasError>;
             op fn cached_attention_forward(&self, q: &$crate::Tensor, k_cache: &$crate::Tensor, v_cache: &$crate::Tensor, kv_len: usize, window: Option<usize>) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn cached_attention_masked_forward(&self, q: &$crate::Tensor, k_cache: &$crate::Tensor, v_cache: &$crate::Tensor, kv_len: usize, window: Option<usize>, mask: Option<&$crate::Tensor>) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn kv_cache_write(&self, cache: &mut $crate::Tensor, src: &$crate::Tensor, at: usize) -> Result<(), $crate::OjasError>;
             op fn dequant_affine_bf16(&self, packed: &$crate::Tensor, scales: &$crate::Tensor, biases: &$crate::Tensor, spec: $crate::AffineSpec) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn dequant_fp8_bf16(&self, data: &$crate::Tensor, scales: &$crate::Tensor, spec: $crate::Fp8Spec) -> Result<$crate::Tensor, $crate::OjasError>;
@@ -5010,6 +5045,7 @@ macro_rules! emit_in_group {
     (module, rmsprop_step, $($then:tt)*) => { $($then)* };
     (module, linear_cross_entropy_mean, $($then:tt)*) => { $($then)* };
     (module, cached_attention_forward, $($then:tt)*) => { $($then)* };
+    (module, cached_attention_masked_forward, $($then:tt)*) => { $($then)* };
     (module, kv_cache_write, $($then:tt)*) => { $($then)* };
     (module, dequant_affine_bf16, $($then:tt)*) => { $($then)* };
     (module, dequant_fp8_bf16, $($then:tt)*) => { $($then)* };
@@ -6258,6 +6294,7 @@ pub(crate) mod tests {
             op(backend.nll_loss_backward(&t, &t, None)),
             op(backend.linear_cross_entropy_mean(&t, &t, &t, None, chunk, CeGrads::BOTH)),
             op(backend.cached_attention_forward(&t, &t, &t, 1, None)),
+            op(backend.cached_attention_masked_forward(&t, &t, &t, 1, None, None)),
             op(backend.kv_cache_write(&mut m, &t, 0)),
             op(backend.dequant_affine_bf16(&t, &t, &t, crate::AffineSpec::q8())),
             op(backend.dequant_fp8_bf16(&t, &t, crate::Fp8Spec::g64())),
@@ -6451,6 +6488,7 @@ pub(crate) mod tests {
             "nll_loss_backward",
             "linear_cross_entropy_mean",
             "cached_attention_forward",
+            "cached_attention_masked_forward",
             "kv_cache_write",
             "dequant_affine_bf16",
             "dequant_fp8_bf16",
@@ -6721,6 +6759,7 @@ pub(crate) mod tests {
                     "rmsprop_step",
                     "linear_cross_entropy_mean",
                     "cached_attention_forward",
+                    "cached_attention_masked_forward",
                     "kv_cache_write",
                     "dequant_affine_bf16",
                     "dequant_fp8_bf16",
@@ -6953,6 +6992,12 @@ pub(crate) mod tests {
                 .cached_attention_forward(&q, &q, &q, 1, None)
                 .map(drop),
             "cached_attention_forward",
+        );
+        refused(
+            backend
+                .cached_attention_masked_forward(&q, &q, &q, 1, None, None)
+                .map(drop),
+            "cached_attention_masked_forward",
         );
         let mut cache = Tensor::from_f32(&[7.0; 8], &[1, 2, 1, 4], &budget).unwrap();
         refused(backend.kv_cache_write(&mut cache, &q, 0), "kv_cache_write");

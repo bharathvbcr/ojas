@@ -27,7 +27,10 @@
 
 use std::ops::Range;
 
-use ojas_core::{attention_scale, exp_exact, AttentionBias, AttentionDims, Budget, OjasError};
+use ojas_core::{
+    attention_scale, exp_exact, log_sum_exp_exact, AttentionBias, AttentionDims, AttentionMask,
+    Budget, OjasError,
+};
 
 use super::{
     add_into_exact, bwd_chunk_cuts, dot_up, fill_parts, mix_values, pack_keys, row, saxpy_up,
@@ -44,10 +47,12 @@ type Out<'a> = [&'a mut [f32]; 2];
 type Grads<'a> = [&'a mut [f32]; 3];
 
 /// The operands of one pass, besides Q, K and V: the bias values, the
-/// key lengths, and packed segment boundaries, each when the options carry one.
+/// explicit 4D boolean mask, the key lengths, and packed segment boundaries,
+/// each when the options carry one.
 #[derive(Clone, Copy)]
 pub(crate) struct Extras<'a> {
     pub(crate) bias: Option<&'a [f32]>,
+    pub(crate) mask: Option<&'a [u8]>,
     pub(crate) key_lens: Option<&'a [u32]>,
     pub(crate) cu_seqlens: Option<&'a [u32]>,
 }
@@ -72,6 +77,7 @@ pub(crate) struct Geom {
     window: Option<usize>,
     radius: Option<usize>,
     bias: Option<AttentionBias>,
+    mask: Option<AttentionMask>,
 }
 
 impl Geom {
@@ -100,6 +106,7 @@ impl Geom {
             window: dims.window,
             radius: dims.radius,
             bias: dims.bias,
+            mask: dims.mask,
         })
     }
 
@@ -131,6 +138,12 @@ impl Geom {
     fn checked_bias_len(&self, op: &'static str) -> Result<Option<usize>, OjasError> {
         self.bias
             .map(|b| product(op, &[b.batch, b.heads, b.queries, self.kv_len]))
+            .transpose()
+    }
+
+    fn checked_mask_len(&self, op: &'static str) -> Result<Option<usize>, OjasError> {
+        self.mask
+            .map(|m| product(op, &[m.batch, m.heads, m.queries, self.kv_len]))
             .transpose()
     }
 
@@ -221,6 +234,21 @@ impl Geom {
         Some(&data[at..at + self.kv_len])
     }
 
+    /// The `Tk` boolean mask bytes for query `i` of head `h` of batch `b`.
+    fn mask_row<'a>(
+        &self,
+        mask: Option<&'a [u8]>,
+        b: usize,
+        h: usize,
+        i: usize,
+    ) -> Option<&'a [u8]> {
+        let (data, shape) = (mask?, self.mask?);
+        let pick = |extent: usize, at: usize| if extent == 1 { 0 } else { at };
+        let plane = pick(shape.batch, b) * shape.heads + pick(shape.heads, h);
+        let at = (plane * shape.queries + pick(shape.queries, i)) * self.kv_len;
+        Some(&data[at..at + self.kv_len])
+    }
+
     /// Multiply-adds of one pass over every key: `B*H*Tq*Tk*D`.
     fn work(&self) -> usize {
         self.batch
@@ -304,6 +332,10 @@ fn check_extras(
     let bias_len = g.checked_bias_len(op)?;
     if extras.bias.map(<[f32]>::len) != bias_len {
         return Err(shape(op, "attention bias data does not match its shape"));
+    }
+    let mask_len = g.checked_mask_len(op)?;
+    if extras.mask.map(<[u8]>::len) != mask_len {
+        return Err(shape(op, "attention mask data does not match its shape"));
     }
     if batch_lens && extras.key_lens.is_some_and(|l| l.len() != g.batch) {
         return Err(shape(
@@ -436,6 +468,53 @@ fn forward_rows(
         let keys = g.keys_for(len, i, extras.cu_seqlens);
         if keys.is_empty() {
             // Zeros out, and 0 for a log-sum-exp that is not finite.
+            continue;
+        }
+        if let Some(mrow) = g.mask_row(extras.mask, b, h, i) {
+            let q_row = row(q, i, dim);
+            let brow = g.bias_row(extras.bias, b, h, i);
+            let mut max_s = f32::NEG_INFINITY;
+            let mut any_visible = false;
+            for j in keys.clone() {
+                if mrow[j] == 0 {
+                    continue;
+                }
+                any_visible = true;
+                let mut s = dot_up(q_row, row(k, j, dim)) * g.scale;
+                if let Some(bias) = brow {
+                    s += bias[j];
+                }
+                if !s.is_finite() {
+                    return Err(nonfinite(op));
+                }
+                scores[j] = s;
+                max_s = max_s.max(s);
+            }
+            if !any_visible {
+                // Fully masked row: output is 0.0, lse is 0.0.
+                continue;
+            }
+            let mut sum = 0.0f32;
+            for j in keys.clone() {
+                if mrow[j] == 0 {
+                    continue;
+                }
+                let e = exp_exact(scores[j] - max_s);
+                probs[j] = e;
+                sum += e;
+            }
+            if !(sum.is_finite() && sum > 0.0) {
+                return Err(nonfinite(op));
+            }
+            lse[local] = log_sum_exp_exact(max_s, sum);
+            let out_row = &mut out[local * dim..(local + 1) * dim];
+            for j in keys {
+                if mrow[j] == 0 {
+                    continue;
+                }
+                let p = probs[j] / sum;
+                saxpy_up(out_row, row(v, j, dim), p);
+            }
             continue;
         }
         score_range(
@@ -698,7 +777,11 @@ fn backward_rows(
             return Err(nonfinite(op));
         }
         let bias = g.bias_row(extras.bias, b, h, i);
+        let mrow = g.mask_row(extras.mask, b, h, i);
         for j in keys.clone() {
+            if mrow.is_some_and(|m| m[j] == 0) {
+                continue;
+            }
             let mut score = dot_up(q_row, row(k, j, dim)) * scale;
             if let Some(bias) = bias {
                 score += bias[j];
@@ -715,6 +798,9 @@ fn backward_rows(
         }
         let local_i = i - rows.start;
         for j in keys {
+            if mrow.is_some_and(|m| m[j] == 0) {
+                continue;
+            }
             let p = probs[j];
             let coef = scale * (p * (dprobs[j] - expected));
             let local_j = j - klo;
@@ -807,7 +893,11 @@ pub(crate) fn bias_backward(
                         return Err(nonfinite(op));
                     }
                     let brow = g.bias_row(extras.bias, b, h, i);
+                    let mrow = g.mask_row(extras.mask, b, h, i);
                     for j in keys.clone() {
+                        if mrow.is_some_and(|m| m[j] == 0) {
+                            continue;
+                        }
                         let mut score = dot_up(q_row, row(kh, j, g.dim)) * g.scale;
                         if let Some(brow) = brow {
                             score += brow[j];
@@ -821,6 +911,9 @@ pub(crate) fn bias_backward(
                     }
                     let target = if bias.queries == 1 { 0 } else { i };
                     for j in keys {
+                        if mrow.is_some_and(|m| m[j] == 0) {
+                            continue;
+                        }
                         part[target * g.kv_len + j] += probs[j] * (dprobs[j] - expected);
                     }
                 }

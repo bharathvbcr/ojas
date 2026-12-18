@@ -569,6 +569,7 @@ pub(crate) struct AttnGeom {
     pub causal: bool,
     pub window: u32,
     pub bias: Option<[u32; 3]>,
+    pub mask: Option<[u32; 3]>,
     pub has_lens: bool,
     /// Key ranges of the split-K tiled kernel (`ojas_xattn_part_dD`), each
     /// `per_split` keys; `0` runs the scalar `ojas_attn_gen_fwd`. Only a
@@ -609,12 +610,13 @@ pub(crate) struct AttnExtra {
     pub scale: f32,
     pub radius: u32,
     pub dead_rows: bool,
+    pub has_mask: bool,
 }
 
 impl AttnExtra {
     /// Whether only the scalar kernel can run the call.
     pub(crate) fn scalar_only(&self) -> bool {
-        self.radius != 0 || self.dead_rows
+        self.radius != 0 || self.dead_rows || self.has_mask
     }
 }
 
@@ -1231,6 +1233,7 @@ pub(crate) enum Cmd {
         v: Arg,
         bias: Option<Arg>,
         lens: Option<Arg>,
+        mask: Option<Arg>,
         geom: AttnGeom,
         extra: AttnExtra,
     },
@@ -1765,6 +1768,7 @@ pub(crate) enum Cmd {
         args: [Arg; 6],
         bias: Option<Arg>,
         lens: Option<Arg>,
+        mask: Option<Arg>,
         geom: AttnBwdGeom,
     },
     /// `gelu_tanh_forward` (`kernels/gemma_ops.metal`): torch's

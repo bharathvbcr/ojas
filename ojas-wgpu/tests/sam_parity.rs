@@ -307,6 +307,7 @@ fn general_attention_variants_match_cpu() {
             bias: Some(&bias),
             key_lens: Some(&lens),
             cu_seqlens: None,
+            mask: None,
         };
         let copts = AttentionOpts {
             bias: Some(&hbias),
@@ -348,6 +349,7 @@ fn general_attention_variants_match_cpu() {
             bias: None,
             key_lens: None,
             cu_seqlens: None,
+            mask: None,
         };
         let (cy, clse) = c.attention_forward_saving(&hq, &hk, &hv, opts).unwrap();
         let (gy, glse) = g.attention_forward_saving(&q, &k, &v, opts).unwrap();
@@ -379,6 +381,7 @@ fn general_attention_variants_match_cpu() {
             bias: Some(&bias),
             key_lens: None,
             cu_seqlens: None,
+            mask: None,
         };
         let copts = AttentionOpts {
             bias: Some(&hbias),
@@ -733,6 +736,7 @@ fn sam_backward_ops_are_bit_deterministic() {
         bias: None,
         key_lens: None,
         cu_seqlens: None,
+        mask: None,
     };
     let (ay, alse) = g.attention_forward_saving(&q, &k, &v, opts).unwrap();
     let a1 = g
@@ -914,6 +918,7 @@ fn e2e_transformer_block_training_matches_cpu() {
         bias: None,
         key_lens: None,
         cu_seqlens: None,
+        mask: None,
     };
     let lr = 0.03;
     for _ in 0..3 {

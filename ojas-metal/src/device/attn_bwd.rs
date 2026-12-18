@@ -16,6 +16,7 @@ const FLAG_BIAS: u32 = 2;
 const FLAG_LENS: u32 = 4;
 const FLAG_DEAD_ROWS: u32 = 8;
 const FLAG_BF16_ACCUM: u32 = 16;
+const FLAG_MASK: u32 = 32;
 
 /// Query rows of one tile (`ATT_BQ`), and key rows (`ATT_BK`).
 const TILE_Q: usize = ATTN_ROWS;
@@ -38,6 +39,7 @@ impl Worker {
         [q, k, v, o, lse, gy]: [Arg; 6],
         bias: Option<Arg>,
         lens: Option<Arg>,
+        mask: Option<Arg>,
         geom: AttnBwdGeom,
     ) -> Res<Reply> {
         let g = geom.attn;
@@ -77,6 +79,7 @@ impl Worker {
         let (ov, lv, gv) = (self.view(o)?, self.view(lse)?, self.view(gy)?);
         let bv = bias.map(|a| self.view(a)).transpose()?;
         let nv = lens.map(|a| self.view(a)).transpose()?;
+        let mv = mask.map(|a| self.byte_view(a)).transpose()?;
         let (q_len, kv_len, d) = (g.q_len as usize, g.kv_len as usize, g.d as usize);
         let planes = g.bh as usize;
         let batches = planes / g.heads as usize;
@@ -86,6 +89,9 @@ impl Worker {
         let bias_n = g
             .bias
             .map(|[b, h, t]| b as usize * h as usize * t as usize * kv_len);
+        let mask_n = g
+            .mask
+            .map(|[b, h, t]| b as usize * h as usize * t as usize * kv_len);
         let fits = qv.n == q_n
             && ov.n == q_n
             && gv.n == q_n
@@ -93,7 +99,8 @@ impl Worker {
             && vv.n == kv_n
             && lv.n == rows_n
             && bv.as_ref().map(|b| b.n) == bias_n
-            && nv.as_ref().map(|l| l.n) == g.has_lens.then_some(batches);
+            && nv.as_ref().map(|l| l.n) == g.has_lens.then_some(batches)
+            && mv.as_ref().map(|m| m.n) == mask_n;
         if !fits {
             return Err(metal_err(format!(
                 "{op}: buffers do not hold {planes} query planes of [{q_len}, {d}], {} kv planes \
@@ -149,11 +156,17 @@ impl Worker {
                 FLAG_BF16_ACCUM
             } else {
                 0
-            });
+            })
+            | (if g.mask.is_some() { FLAG_MASK } else { 0 });
         let [bias_b, bias_h, bias_q] = g.bias.unwrap_or([1, 1, 1]);
+        let [mask_b, mask_h, mask_q] = g.mask.unwrap_or([1, 1, 1]);
         // A buffer the kernel does not read this call is still bound:
         // Metal's validation wants every declared argument set.
-        let (bias_buf, lens_buf) = (bv.as_ref().unwrap_or(&qv), nv.as_ref().unwrap_or(&qv));
+        let (bias_buf, lens_buf, mask_buf) = (
+            bv.as_ref().unwrap_or(&qv),
+            nv.as_ref().unwrap_or(&qv),
+            mv.as_ref().unwrap_or(&qv),
+        );
         let common = |b: &mut Binder<'_>| {
             bind(b, &qv, 0);
             bind(b, &kv, 1);
@@ -166,7 +179,7 @@ impl Worker {
         };
         // The mask and the geometry, from buffer index `at` on: Tq, Tk, D, H,
         // rep, flags, W, R, and the bias extents and the scale.
-        let mask = |b: &mut Binder<'_>, at: usize| {
+        let params = |b: &mut Binder<'_>, at: usize| {
             set_u32(b, g.q_len, at);
             set_u32(b, g.kv_len, at + 1);
             set_u32(b, g.d, at + 2);
@@ -180,6 +193,12 @@ impl Worker {
             set_u32(b, bias_q, at + 10);
             set_f32(b, geom.scale, at + 11);
         };
+        let mask4d = |b: &mut Binder<'_>, at: usize| {
+            bind(b, mask_buf, at);
+            set_u32(b, mask_b, at + 1);
+            set_u32(b, mask_h, at + 2);
+            set_u32(b, mask_q, at + 3);
+        };
         self.ktg(
             &format!("ojas_attn_gen_bwd_dq_d{width}"),
             q_len.div_ceil(TILE_Q),
@@ -188,7 +207,8 @@ impl Worker {
             |b| {
                 common(b);
                 bind(b, &dq, 8);
-                mask(b, 9);
+                params(b, 9);
+                mask4d(b, 21);
             },
         )?;
         self.ktg(
@@ -200,7 +220,8 @@ impl Worker {
                 common(b);
                 bind(b, &dk, 8);
                 bind(b, &dv, 9);
-                mask(b, 10);
+                params(b, 10);
+                mask4d(b, 22);
             },
         )?;
         if let (Some(dbias), Some([bb, bh, bq])) = (dbias.as_ref(), g.bias) {
@@ -221,8 +242,9 @@ impl Worker {
                 |b| {
                     common(b);
                     bind(b, dbias, 8);
-                    mask(b, 9);
+                    params(b, 9);
                     set_u32(b, batch_count, 21);
+                    mask4d(b, 22);
                 },
             )?;
         }

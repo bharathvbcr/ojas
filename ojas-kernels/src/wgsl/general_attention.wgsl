@@ -7,9 +7,10 @@
 //   0 batch (B), 1 heads (H), 2 kv_heads (Hkv), 3 q_len (Tq), 4 kv_len (Tk),
 //   5 dim (D), 6 scale bits, 7 flags (bit0 causal, bit1 has_bias,
 //   bit2 has_key_lens, bit3 has_window, bit4 has_radius, bit5 write_lse,
-//   bit6 has_cu_seqlens),
+//   bit6 has_cu_seqlens, bit7 has_mask, bit8 mask_b_is_1, bit9 mask_h_is_1,
+//   bit10 mask_q_is_1),
 //   8 window_or_radius, 9 bias_b (Bb), 10 bias_h (Hb), 11 bias_q (Tqb),
-//   12 bht (B * H * Tq), 13 num_segs (when has_cu_seqlens).
+//   12 bht (B * H * Tq), 13 num_segs (when has_cu_seqlens) or mask_word_offset (when has_mask).
 
 @group(0) @binding(2) var<storage, read> x0: array<f32>;
 @group(0) @binding(3) var<storage, read> x1: array<f32>;
@@ -116,6 +117,37 @@ fn bias_at(b: u32, h: u32, i: u32, j: u32) -> f32 {
     return x4[((bi * bh + hi) * bq + qi) * tk + j];
 }
 
+fn mask_idx(b: u32, h: u32, i: u32, j: u32) -> u32 {
+    let flags = pw(7u);
+    let heads = pw(1u);
+    let tq = pw(3u);
+    let tk = pw(4u);
+    let mh = select(heads, 1u, (flags & 512u) != 0u);
+    let mq = select(tq, 1u, (flags & 1024u) != 0u);
+    let bi = select(b, 0u, (flags & 256u) != 0u);
+    let hi = select(h, 0u, (flags & 512u) != 0u);
+    let qi = select(i, 0u, (flags & 1024u) != 0u);
+    return ((bi * mh + hi) * mq + qi) * tk + j;
+}
+
+fn mask_allows_u0(b: u32, h: u32, i: u32, j: u32) -> bool {
+    if ((pw(7u) & 128u) == 0u) {
+        return true;
+    }
+    let idx = mask_idx(b, h, i, j);
+    let w = u0[pw(13u) + (idx >> 2u)];
+    return ((w >> ((idx & 3u) * 8u)) & 255u) != 0u;
+}
+
+fn mask_allows_x5(b: u32, h: u32, i: u32, j: u32) -> bool {
+    if ((pw(7u) & 128u) == 0u) {
+        return true;
+    }
+    let idx = mask_idx(b, h, i, j);
+    let w = bitcast<u32>(x5[pw(13u) + (idx >> 2u)]);
+    return ((w >> ((idx & 3u) * 8u)) & 255u) != 0u;
+}
+
 // Forward: x0 = Q, x1 = K, x2 = V, x4 = bias (dummy if unused), u0 = key_lens (dummy if unused).
 // y0 = O, y1 = lse (dummy if write_lse == 0).
 // Grid: fold_grid(B * H * Tq), 1 workgroup per query row.
@@ -179,7 +211,12 @@ fn gen_attn_fwd(
     var m = -3.40282347e38;
     var l = 0.0;
     var acc = 0.0;
+    var any_visible = false;
     for (var j = lo; j < hi; j = j + 1u) {
+        if (!mask_allows_u0(b, h, i, j)) {
+            continue;
+        }
+        any_visible = true;
         let kv_off = kv_plane + j * dim;
         var kv = 0.0;
         var vv = 0.0;
@@ -198,6 +235,15 @@ fn gen_attn_fwd(
         l = l * alpha + p;
         acc = acc * alpha + p * vv;
         m = new_m;
+    }
+    if (!any_visible) {
+        if (live_d) {
+            y0[q_base + d] = 0.0;
+        }
+        if ((flags & 32u) != 0u && d == 0u) {
+            y1[row] = 0.0;
+        }
+        return;
     }
     let inv_l = 1.0 / l;
     if (live_d) {
@@ -332,6 +378,7 @@ fn gen_attn_bwd_dq(
 
     var dq = 0.0;
     for (var j = lo; j < hi; j = j + 1u) {
+        if (!mask_allows_x5(b, h, i, j)) { continue; }
         let kv_off = kv_plane + j * dim;
         var kv = 0.0;
         var vv = 0.0;
@@ -420,6 +467,7 @@ fn gen_attn_bwd_dv(
             if (!packed) {
                 let rng = key_range(len, i);
                 if (j < rng.x || j >= rng.y) { continue; }
+                if (!mask_allows_x5(b, h, i, j)) { continue; }
             }
             let qrow = q_plane_row + i;
             let q_off = qrow * dim;
@@ -511,6 +559,7 @@ fn gen_attn_bwd_dk(
             if (!packed) {
                 let rng = key_range(len, i);
                 if (j < rng.x || j >= rng.y) { continue; }
+                if (!mask_allows_x5(b, h, i, j)) { continue; }
             }
             let qrow = q_plane_row + i;
             let q_off = qrow * dim;
@@ -595,6 +644,7 @@ fn gen_attn_bwd_dbias(
             for (var i = q_lo; i < q_hi; i = i + 1u) {
                 let rng = key_range(len, i);
                 if (j < rng.x || j >= rng.y) { continue; }
+                if (!mask_allows_x5(b, h, i, j)) { continue; }
                 let qrow = (b * heads + h) * tq + i;
                 let q_off = qrow * dim;
                 var qv = 0.0;

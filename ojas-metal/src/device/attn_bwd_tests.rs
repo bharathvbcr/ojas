@@ -171,6 +171,7 @@ impl Device {
                 causal: false,
                 window: 0,
                 bias: bias.map(|(_, shape)| shape),
+                mask: None,
                 has_lens: lens.is_some(),
                 splits: 0,
                 per_split: 0,
@@ -187,6 +188,7 @@ impl Device {
             args: [qa, ka, va, oa, la, ga],
             bias: bias_arg,
             lens: lens_arg,
+            mask: None,
             geom,
         })? {
             Reply::Bufs(b) => b,

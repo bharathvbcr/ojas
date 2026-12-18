@@ -146,7 +146,7 @@ pub const WGPU_TOPK_MAX_K: usize = 1024;
 /// One fault bit per op, by index. The fault words hold a 224-bit mask
 /// ([`FAULT_OPS`]); `OP_NAMES` may grow to that many, and the build refuses
 /// more.
-const OP_NAMES: [&str; 136] = [
+const OP_NAMES: [&str; 137] = [
     "embedding_forward",
     "embedding_backward",
     "linear_forward",
@@ -283,6 +283,7 @@ const OP_NAMES: [&str; 136] = [
     "execute_ir",
     "causal_conv1d_silu_packed_forward",
     "causal_conv1d_silu_packed_backward",
+    "cached_attention_masked_forward",
 ];
 
 const _: () = assert!(
@@ -816,6 +817,18 @@ fn bind(op: Op, job: &mut Job<'_>, a: &In<'_>) -> Result<View, OjasError> {
         ));
     }
     view_at(job, a.buf.raw()?, off as u64, a.elems)
+}
+
+fn bool_words(op: Op, job: &mut Job<'_>, a: &In<'_>) -> Result<View, OjasError> {
+    let off = a.t.byte_offset();
+    if !off.is_multiple_of(4) {
+        return Err(shape(
+            op,
+            format!("bool mask byte_offset {off} is not 4-byte aligned"),
+        ));
+    }
+    let words = a.elems.div_ceil(4);
+    view_at(job, a.buf.raw()?, off as u64, words)
 }
 
 /// The words holding `a`'s bf16 elements, and the half (0 low, 1 high) of the
@@ -3363,6 +3376,7 @@ pub const WGPU_SUPPORTED_OPS: &[&str] = &[
     "adamw_step_scaled",
     "linear_cross_entropy_mean",
     "cached_attention_forward",
+    "cached_attention_masked_forward",
     "kv_cache_write",
     "paged_kv_cache_write",
     "paged_attention_forward",
@@ -5962,6 +5976,63 @@ impl BackendModule for WgpuBackend {
         }
         job.commit()?;
         Ok(y)
+    }
+
+    fn cached_attention_masked_forward(
+        &self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        kv_len: usize,
+        window: Option<usize>,
+        mask: Option<&Tensor>,
+    ) -> Result<Tensor, OjasError> {
+        let op = Op((OP_NAMES.len() - 1) as u32);
+        let (dims, _) =
+            ojas_core::cached_attention_masked_dims(q, k_cache, v_cache, kv_len, window, mask)?;
+        let Some(mask_t) = mask else {
+            return self.cached_attention_forward(q, k_cache, v_cache, kv_len, window);
+        };
+        let _ = self.placed(op, q)?;
+        let _ = self.placed(op, k_cache)?;
+        let _ = self.placed(op, v_cache)?;
+        let _ = self.placed(op, mask_t)?;
+        if kv_len > dims.capacity {
+            return Err(OjasError::Unsupported {
+                op: "cached_attention_masked_forward",
+                detail: "wgpu cached_attention_masked_forward requires kv_len <= capacity"
+                    .to_string(),
+            });
+        }
+        let (k_f32, v_f32) = match k_cache.dtype() {
+            DType::F32 => (k_cache.clone(), v_cache.clone()),
+            DType::Bf16 => (self.to_f32(k_cache)?, self.to_f32(v_cache)?),
+            other => {
+                return Err(OjasError::Unsupported {
+                    op: "cached_attention_masked_forward",
+                    detail: format!(
+                        "wgpu cached_attention_masked_forward does not support {other:?} cache"
+                    ),
+                });
+            }
+        };
+        let k_seq = self.slice(&k_f32, 1, 0, kv_len)?;
+        let v_seq = self.slice(&v_f32, 1, 0, kv_len)?;
+        let q_bhtd = self.permute(q, &[0, 2, 1, 3])?;
+        let k_bhtd = self.permute(&k_seq, &[0, 2, 1, 3])?;
+        let v_bhtd = self.permute(&v_seq, &[0, 2, 1, 3])?;
+        let out_bhtd = self.attention_forward(
+            &q_bhtd,
+            &k_bhtd,
+            &v_bhtd,
+            AttentionOpts {
+                causal: true,
+                window: dims.window,
+                mask: Some(mask_t),
+                ..Default::default()
+            },
+        )?;
+        self.permute(&out_bhtd, &[0, 2, 1, 3])
     }
 
     fn dequant_affine_bf16(

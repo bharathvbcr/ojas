@@ -567,6 +567,26 @@ impl BackendModule for Resident {
             window,
         )?)
     }
+    fn cached_attention_masked_forward(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        kv_len: usize,
+        window: Option<usize>,
+        mask: Option<&Tensor>,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "cached_attention_masked_forward";
+        let mh = mask.map(|m| self.h(OP, m)).transpose()?;
+        self.d(self.cpu.cached_attention_masked_forward(
+            &self.h(OP, q)?,
+            &self.h(OP, k)?,
+            &self.h(OP, v)?,
+            kv_len,
+            window,
+            mh.as_ref(),
+        )?)
+    }
     fn kv_cache_write(&self, cache: &mut Tensor, src: &Tensor, at: usize) -> Result<(), OjasError> {
         const OP: &str = "kv_cache_write";
         Self::unique(OP, cache)?;
