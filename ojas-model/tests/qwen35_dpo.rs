@@ -78,11 +78,17 @@ fn base_identity() -> BaseIdentity {
 }
 
 fn open_config(widest: usize) -> OpenConfig {
-    OpenConfig::new(spec(), PREFIX, dir().join(BASE_FILE), base_identity(), widest)
-        .with_linears(DType::F32)
-        .with_table(DType::F32)
-        .with_chunk(DEFAULT_CE_CHUNK)
-        .with_activations(ActivationCheckpoint::Off)
+    OpenConfig::new(
+        spec(),
+        PREFIX,
+        dir().join(BASE_FILE),
+        base_identity(),
+        widest,
+    )
+    .with_linears(DType::F32)
+    .with_table(DType::F32)
+    .with_chunk(DEFAULT_CE_CHUNK)
+    .with_activations(ActivationCheckpoint::Off)
 }
 
 fn open_lora(widest: usize, nonzero_b: bool) -> P {
