@@ -6,8 +6,8 @@ use std::any::Any;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use ojas_core::{
-    bf16_to_f32, f32_to_bf16, BackendCore, BackendId, BackendModule, Budget, Conv2dParams, DType,
-    DeviceBuffer, MuonNs5Config, Numerics, OjasError, Tensor,
+    bf16_to_f32, f32_to_bf16, BackendCore, BackendId, BackendModule, BackendOptim, Budget,
+    Conv2dParams, DType, DeviceBuffer, MuonNs5Config, Numerics, OjasError, Tensor,
 };
 use ojas_metal::MetalBackend;
 
