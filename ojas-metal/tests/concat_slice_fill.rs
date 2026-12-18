@@ -10,10 +10,8 @@
 mod common;
 
 use common::*;
-use ojas_core::{
-    concat_dims, fill_dims, slice_dims, BackendCore, BackendFloat, BackendModule, Budget, DType,
-    OjasError, Tensor,
-};
+use ojas_core::shapes::{concat_dims, fill_dims, slice_dims};
+use ojas_core::{BackendCore, BackendFloat, BackendModule, Budget, DType, OjasError, Tensor};
 use ojas_metal::MetalBackend;
 
 fn bytes(t: &Tensor) -> Vec<u8> {

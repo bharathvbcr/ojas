@@ -244,6 +244,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "gusset-example"
+version = "0.0.3"
+dependencies = [
+ "gusset",
+ "libc",
+]
+
+[[package]]
 name = "half"
 version = "2.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -449,6 +457,10 @@ dependencies = [
  "autocfg",
  "libm",
 ]
+
+[[package]]
+name = "numcheck"
+version = "0.1.0"
 
 [[package]]
 name = "objc2"
@@ -806,6 +818,7 @@ dependencies = [
 name = "ojas-wgpu"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "ojas-core",
  "ojas-cpu",
  "ojas-device",
@@ -816,6 +829,7 @@ dependencies = [
  "ojas-test-support",
  "pollster",
  "wgpu",
+ "windows",
 ]
 
 [[package]]
@@ -1080,6 +1094,7 @@ dependencies = [
  "block2",
  "dispatch2",
  "libc",
+ "numcheck",
  "objc2",
  "objc2-foundation",
  "objc2-metal",

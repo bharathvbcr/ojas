@@ -17,7 +17,7 @@ const SHARD_NAMES: [&str; 2] = [
 ];
 
 fn tiny_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tessl/tests/fixtures/qwen35_train")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../extensions/tessl/tests/fixtures/qwen35_train")
 }
 
 fn scratch(name: &str) -> PathBuf {
