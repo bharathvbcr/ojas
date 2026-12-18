@@ -5432,6 +5432,7 @@ func sweepFit(args []string, w *strings.Builder) (int, error) {
 var defaultProvenanceDocs = []string{
 	"README.md",
 	"ojas-metal/README.md",
+	"extensions/tessl/README.md",
 	"docs/status.md",
 	"site/index.html",
 }
@@ -5456,6 +5457,20 @@ func runCheckDocs(root string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "check-docs: ok (%d docs checked)\n", len(defaultProvenanceDocs))
 	return 0
+}
+
+func resolveBenchResultEntry(root, docPath, entry string) (string, os.FileInfo, bool) {
+	docDir := filepath.Dir(docPath)
+	candidates := []string{filepath.Join(root, "bench", "results", entry)}
+	if docDir != root {
+		candidates = append([]string{filepath.Join(docDir, "bench", "results", entry)}, candidates...)
+	}
+	for _, p := range candidates {
+		if info, err := os.Stat(p); err == nil {
+			return p, info, true
+		}
+	}
+	return candidates[0], nil, false
 }
 
 func checkDocs(root string, docFiles []string) ([]string, error) {
@@ -5488,9 +5503,9 @@ func checkDocs(root string, docFiles []string) ([]string, error) {
 				if dir == "" {
 					continue
 				}
-				dirPath := filepath.Join(root, "bench", "results", dir)
-				if info, err := os.Stat(dirPath); err != nil || !info.IsDir() {
-					add(fmt.Sprintf("%s:%d: %s: benchmark directory does not exist", doc, lineNo, rawRef))
+				entryPath, info, ok := resolveBenchResultEntry(root, docPath, dir)
+				if !ok {
+					add(fmt.Sprintf("%s:%d: %s: benchmark artifact does not exist", doc, lineNo, rawRef))
 					continue
 				}
 
@@ -5504,19 +5519,28 @@ func checkDocs(root string, docFiles []string) ([]string, error) {
 				}
 
 				var explicitPath string
-				if sub != "" {
-					explicitPath = filepath.Join(dirPath, filepath.FromSlash(sub))
-					info, err := os.Stat(explicitPath)
-					if err != nil {
+				if !info.IsDir() {
+					if sub != "" {
 						add(fmt.Sprintf("%s:%d: %s: referenced file does not exist", doc, lineNo, rawRef))
-					} else if !info.IsDir() {
-						addTarget(explicitPath)
+						continue
 					}
-				}
-				for _, name := range []string{"summary.md", "README.md"} {
-					p := filepath.Join(dirPath, name)
-					if info, err := os.Stat(p); err == nil && !info.IsDir() {
-						addTarget(p)
+					explicitPath = entryPath
+					addTarget(entryPath)
+				} else {
+					if sub != "" {
+						explicitPath = filepath.Join(entryPath, filepath.FromSlash(sub))
+						subInfo, err := os.Stat(explicitPath)
+						if err != nil {
+							add(fmt.Sprintf("%s:%d: %s: referenced file does not exist", doc, lineNo, rawRef))
+						} else if !subInfo.IsDir() {
+							addTarget(explicitPath)
+						}
+					}
+					for _, name := range []string{"summary.md", "README.md"} {
+						p := filepath.Join(entryPath, name)
+						if subInfo, err := os.Stat(p); err == nil && !subInfo.IsDir() {
+							addTarget(p)
+						}
 					}
 				}
 
