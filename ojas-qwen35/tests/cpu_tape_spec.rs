@@ -13,7 +13,7 @@ const REAL: &str = include_str!("fixtures/qwen35_2b_base_config.json");
 
 fn tiny() -> Qwen35TextConfig {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tessl/tests/fixtures/qwen35_train/config.json");
+        .join("../extensions/tessl/tests/fixtures/qwen35_train/config.json");
     Qwen35TextConfig::from_file(&path).unwrap()
 }
 
