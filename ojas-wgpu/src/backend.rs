@@ -150,7 +150,7 @@ pub const WGPU_TOPK_MAX_K: usize = 1024;
 /// One fault bit per op, by index. The fault words hold a 224-bit mask
 /// ([`FAULT_OPS`]); `OP_NAMES` may grow to that many, and the build refuses
 /// more.
-const OP_NAMES: [&str; 136] = [
+const OP_NAMES: [&str; 150] = [
     "embedding_forward",
     "embedding_backward",
     "linear_forward",
@@ -287,6 +287,20 @@ const OP_NAMES: [&str; 136] = [
     "execute_ir",
     "causal_conv1d_silu_packed_forward",
     "causal_conv1d_silu_packed_backward",
+    "log_softmax_forward",
+    "log_softmax_backward",
+    "bce_loss_forward",
+    "bce_loss_backward",
+    "bce_loss_with_opts_forward",
+    "bce_loss_with_opts_backward",
+    "bce_with_logits_forward",
+    "bce_with_logits_backward",
+    "bce_with_logits_with_opts_forward",
+    "bce_with_logits_with_opts_backward",
+    "kl_div_forward",
+    "kl_div_backward",
+    "nll_loss_forward",
+    "nll_loss_backward",
 ];
 
 const _: () = assert!(
@@ -443,6 +457,20 @@ const PAGED_ATTN: Op = Op(132);
 const EXECUTE_IR: Op = Op(133);
 const CONV_PACKED_F: Op = Op(134);
 const CONV_PACKED_B: Op = Op(135);
+const LOG_SOFTMAX_F: Op = Op(136);
+const LOG_SOFTMAX_B: Op = Op(137);
+const BCE_F: Op = Op(138);
+const BCE_B: Op = Op(139);
+const BCE_OPTS_F: Op = Op(140);
+const BCE_OPTS_B: Op = Op(141);
+const BWL_F: Op = Op(142);
+const BWL_B: Op = Op(143);
+const BWL_OPTS_F: Op = Op(144);
+const BWL_OPTS_B: Op = Op(145);
+const KL_F: Op = Op(146);
+const KL_B: Op = Op(147);
+const NLL_F: Op = Op(148);
+const NLL_B: Op = Op(149);
 
 const fn k(module: WgslModule, entry: &'static str, slots: &'static [Slot]) -> Kernel {
     Kernel {
@@ -3330,6 +3358,8 @@ pub const WGPU_SUPPORTED_OPS: &[&str] = &[
     "scale_forward",
     "softmax_forward",
     "softmax_backward",
+    "log_softmax_forward",
+    "log_softmax_backward",
     "seq_mean_forward",
     "seq_mean_backward",
     "l2_normalize_forward",
@@ -3342,6 +3372,18 @@ pub const WGPU_SUPPORTED_OPS: &[&str] = &[
     "l1_loss_backward",
     "huber_loss_forward",
     "huber_loss_backward",
+    "bce_loss_forward",
+    "bce_loss_backward",
+    "bce_loss_with_opts_forward",
+    "bce_loss_with_opts_backward",
+    "bce_with_logits_forward",
+    "bce_with_logits_backward",
+    "bce_with_logits_with_opts_forward",
+    "bce_with_logits_with_opts_backward",
+    "kl_div_forward",
+    "kl_div_backward",
+    "nll_loss_forward",
+    "nll_loss_backward",
     "sub_forward",
     "sub_backward",
     "div_forward",
@@ -4019,6 +4061,18 @@ impl BackendFloat for WgpuBackend {
 
     fn sqrt_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
         self.sqrt_backward_impl(output, grad_output)
+    }
+
+    fn log_softmax_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.log_softmax_forward_impl(input)
+    }
+
+    fn log_softmax_backward(
+        &self,
+        output: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.log_softmax_backward_impl(output, grad_output)
     }
 
     fn exp_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
@@ -5907,6 +5961,94 @@ impl BackendModule for WgpuBackend {
         delta: f32,
     ) -> Result<Tensor, OjasError> {
         self.huber_loss_backward_impl(pred, target, delta)
+    }
+
+    fn bce_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        self.bce_loss_forward_impl(pred, target)
+    }
+
+    fn bce_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        self.bce_loss_backward_impl(pred, target)
+    }
+
+    fn bce_loss_with_opts_forward(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        opts: ojas_core::BceOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        self.bce_loss_with_opts_forward_impl(pred, target, opts)
+    }
+
+    fn bce_loss_with_opts_backward(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        grad_output: Option<&Tensor>,
+        opts: ojas_core::BceOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        self.bce_loss_with_opts_backward_impl(pred, target, grad_output, opts)
+    }
+
+    fn bce_with_logits_forward(
+        &self,
+        logits: &Tensor,
+        target: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.bce_with_logits_forward_impl(logits, target)
+    }
+
+    fn bce_with_logits_backward(
+        &self,
+        logits: &Tensor,
+        target: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.bce_with_logits_backward_impl(logits, target)
+    }
+
+    fn bce_with_logits_with_opts_forward(
+        &self,
+        logits: &Tensor,
+        target: &Tensor,
+        opts: ojas_core::BceOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        self.bce_with_logits_with_opts_forward_impl(logits, target, opts)
+    }
+
+    fn bce_with_logits_with_opts_backward(
+        &self,
+        logits: &Tensor,
+        target: &Tensor,
+        grad_output: Option<&Tensor>,
+        opts: ojas_core::BceOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        self.bce_with_logits_with_opts_backward_impl(logits, target, grad_output, opts)
+    }
+
+    fn kl_div_forward(&self, log_probs: &Tensor, targets: &Tensor) -> Result<Tensor, OjasError> {
+        self.kl_div_forward_impl(log_probs, targets)
+    }
+
+    fn kl_div_backward(&self, log_probs: &Tensor, targets: &Tensor) -> Result<Tensor, OjasError> {
+        self.kl_div_backward_impl(log_probs, targets)
+    }
+
+    fn nll_loss_forward(
+        &self,
+        log_probs: &Tensor,
+        targets: &Tensor,
+        ignore_index: Option<u32>,
+    ) -> Result<Tensor, OjasError> {
+        self.nll_loss_forward_impl(log_probs, targets, ignore_index)
+    }
+
+    fn nll_loss_backward(
+        &self,
+        log_probs: &Tensor,
+        targets: &Tensor,
+        ignore_index: Option<u32>,
+    ) -> Result<Tensor, OjasError> {
+        self.nll_loss_backward_impl(log_probs, targets, ignore_index)
     }
 }
 

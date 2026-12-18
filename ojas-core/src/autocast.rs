@@ -900,8 +900,18 @@ pub const SAM_AUTOCAST_POLICY: &[(&str, AutocastClass)] = &[
     ),
     ("bce_loss_forward", AutocastClass::Reduction),
     ("bce_loss_backward", AutocastClass::Reduction),
+    ("bce_loss_with_opts_forward", AutocastClass::Reduction),
+    ("bce_loss_with_opts_backward", AutocastClass::Reduction),
     ("bce_with_logits_forward", AutocastClass::Reduction),
     ("bce_with_logits_backward", AutocastClass::Reduction),
+    (
+        "bce_with_logits_with_opts_forward",
+        AutocastClass::Reduction,
+    ),
+    (
+        "bce_with_logits_with_opts_backward",
+        AutocastClass::Reduction,
+    ),
     ("kl_div_forward", AutocastClass::Reduction),
     ("kl_div_backward", AutocastClass::Reduction),
     ("nll_loss_forward", AutocastClass::Reduction),
@@ -4496,6 +4506,56 @@ impl<B: Backend> BackendModule for Autocast<B> {
         Ok(self.keep_f32(out))
     }
 
+    fn bce_loss_with_opts_forward(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        opts: crate::BceOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let pred = self.ensure_f32(pred)?;
+        let target = self.ensure_f32(target)?;
+        let pw = opts.pos_weight.map(|t| self.ensure_f32(t)).transpose()?;
+        let w = opts.weight.map(|t| self.ensure_f32(t)).transpose()?;
+        let m = opts.mask.map(|t| self.ensure_f32(t)).transpose()?;
+        let opts_f32 = crate::BceOpts {
+            reduction: opts.reduction,
+            pos_weight: pw.as_deref(),
+            weight: w.as_deref(),
+            mask: m.as_deref(),
+        };
+        let out = self
+            .inner
+            .bce_loss_with_opts_forward(&pred, &target, opts_f32)?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn bce_loss_with_opts_backward(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        grad_output: Option<&Tensor>,
+        opts: crate::BceOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let pred = self.ensure_f32(pred)?;
+        let target = self.ensure_f32(target)?;
+        let g = grad_output.map(|t| self.ensure_f32(t)).transpose()?;
+        let pw = opts.pos_weight.map(|t| self.ensure_f32(t)).transpose()?;
+        let w = opts.weight.map(|t| self.ensure_f32(t)).transpose()?;
+        let m = opts.mask.map(|t| self.ensure_f32(t)).transpose()?;
+        let opts_f32 = crate::BceOpts {
+            reduction: opts.reduction,
+            pos_weight: pw.as_deref(),
+            weight: w.as_deref(),
+            mask: m.as_deref(),
+        };
+        let out = self
+            .inner
+            .bce_loss_with_opts_backward(&pred, &target, g.as_deref(), opts_f32)?;
+        Ok(self.keep_f32(out))
+    }
+
     fn bce_with_logits_forward(
         &self,
         logits: &Tensor,
@@ -4517,6 +4577,59 @@ impl<B: Backend> BackendModule for Autocast<B> {
         let logits = self.ensure_f32(logits)?;
         let target = self.ensure_f32(target)?;
         let out = self.inner.bce_with_logits_backward(&logits, &target)?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn bce_with_logits_with_opts_forward(
+        &self,
+        logits: &Tensor,
+        target: &Tensor,
+        opts: crate::BceOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let logits = self.ensure_f32(logits)?;
+        let target = self.ensure_f32(target)?;
+        let pw = opts.pos_weight.map(|t| self.ensure_f32(t)).transpose()?;
+        let w = opts.weight.map(|t| self.ensure_f32(t)).transpose()?;
+        let m = opts.mask.map(|t| self.ensure_f32(t)).transpose()?;
+        let opts_f32 = crate::BceOpts {
+            reduction: opts.reduction,
+            pos_weight: pw.as_deref(),
+            weight: w.as_deref(),
+            mask: m.as_deref(),
+        };
+        let out = self
+            .inner
+            .bce_with_logits_with_opts_forward(&logits, &target, opts_f32)?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn bce_with_logits_with_opts_backward(
+        &self,
+        logits: &Tensor,
+        target: &Tensor,
+        grad_output: Option<&Tensor>,
+        opts: crate::BceOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let logits = self.ensure_f32(logits)?;
+        let target = self.ensure_f32(target)?;
+        let g = grad_output.map(|t| self.ensure_f32(t)).transpose()?;
+        let pw = opts.pos_weight.map(|t| self.ensure_f32(t)).transpose()?;
+        let w = opts.weight.map(|t| self.ensure_f32(t)).transpose()?;
+        let m = opts.mask.map(|t| self.ensure_f32(t)).transpose()?;
+        let opts_f32 = crate::BceOpts {
+            reduction: opts.reduction,
+            pos_weight: pw.as_deref(),
+            weight: w.as_deref(),
+            mask: m.as_deref(),
+        };
+        let out = self.inner.bce_with_logits_with_opts_backward(
+            &logits,
+            &target,
+            g.as_deref(),
+            opts_f32,
+        )?;
         Ok(self.keep_f32(out))
     }
 

@@ -975,6 +975,82 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         "gen_reduce_mean_finish",
         GridKind::Single("one workgroup, (1, 1, 1)"),
     ),
+    (
+        "gen_reduce_masked_finish",
+        GridKind::Single("one workgroup, (1, 1, 1)"),
+    ),
+    (
+        "gen_mask_count_partial",
+        GridKind::Folded("workgroup group >= chunks_of(word 0, GEN_CHUNK)"),
+    ),
+    (
+        "gen_mask_scale_finish",
+        GridKind::Single("one workgroup, (1, 1, 1)"),
+    ),
+    (
+        "gen_bce_loss_fwd_partial",
+        GridKind::Folded("workgroup group >= chunks_of(word 0, GEN_CHUNK)"),
+    ),
+    (
+        "gen_bce_loss_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_bce_loss_opts_fwd_partial",
+        GridKind::Folded("workgroup group >= chunks_of(word 0, GEN_CHUNK)"),
+    ),
+    (
+        "gen_bce_loss_opts_fwd_elem",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_bce_loss_opts_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_bce_with_logits_fwd_partial",
+        GridKind::Folded("workgroup group >= chunks_of(word 0, GEN_CHUNK)"),
+    ),
+    (
+        "gen_bce_with_logits_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_bce_with_logits_opts_fwd_partial",
+        GridKind::Folded("workgroup group >= chunks_of(word 0, GEN_CHUNK)"),
+    ),
+    (
+        "gen_bce_with_logits_opts_fwd_elem",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_bce_with_logits_opts_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_kl_div_fwd_partial",
+        GridKind::Folded("workgroup group >= chunks_of(word 0, GEN_CHUNK)"),
+    ),
+    (
+        "gen_kl_div_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_log_softmax_fwd",
+        GridKind::Folded("workgroup row >= word 0 (rows)"),
+    ),
+    (
+        "gen_log_softmax_bwd",
+        GridKind::Folded("workgroup row >= word 0 (rows)"),
+    ),
+    (
+        "gen_nll_loss_fwd_partial",
+        GridKind::Folded("workgroup group >= chunks_of(word 0, GEN_CHUNK)"),
+    ),
+    (
+        "gen_nll_loss_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
 ];
 
 /// Edge of the square output tile one GEMM workgroup owns.

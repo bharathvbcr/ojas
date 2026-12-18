@@ -365,6 +365,20 @@ Three limits are not repeated per row, so a row that hits only these is still Im
 | `l1_loss_backward` | `BackendModule` | Implemented | Implemented | Implemented |
 | `huber_loss_forward` | `BackendModule` | Implemented | Implemented | Implemented |
 | `huber_loss_backward` | `BackendModule` | Implemented | Implemented | Implemented |
+| `log_softmax_forward` | `BackendFloat` | Implemented | Implemented | Implemented |
+| `log_softmax_backward` | `BackendFloat` | Implemented | Implemented | Implemented |
+| `bce_loss_forward` | `BackendModule` | Implemented | Implemented | Implemented |
+| `bce_loss_backward` | `BackendModule` | Implemented | Implemented | Implemented |
+| `bce_loss_with_opts_forward` | `BackendModule` | Implemented | Implemented | Implemented |
+| `bce_loss_with_opts_backward` | `BackendModule` | Implemented | Implemented | Implemented |
+| `bce_with_logits_forward` | `BackendModule` | Implemented | Implemented | Implemented |
+| `bce_with_logits_backward` | `BackendModule` | Implemented | Implemented | Implemented |
+| `bce_with_logits_with_opts_forward` | `BackendModule` | Implemented | Implemented | Implemented |
+| `bce_with_logits_with_opts_backward` | `BackendModule` | Implemented | Implemented | Implemented |
+| `kl_div_forward` | `BackendModule` | Implemented | Implemented | Implemented |
+| `kl_div_backward` | `BackendModule` | Implemented | Implemented | Implemented |
+| `nll_loss_forward` | `BackendModule` | Implemented | Implemented | Implemented |
+| `nll_loss_backward` | `BackendModule` | Implemented | Implemented | Implemented |
 
 ## Model coverage by backend
 

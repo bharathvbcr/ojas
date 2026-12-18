@@ -10,7 +10,7 @@ Related pages: [why-ojas](why-ojas.md), [getting-started](getting-started.md), [
 
 ## 1. Backend coverage
 
-The canonical per-method table is [op-coverage.md](../op-coverage.md) (<!--cap:backend.total-->198<!--/cap--> trait methods, one row each, verified from `docs/data/capabilities.json`). This section gives the shape of the gaps, not the cells.
+The canonical per-method table is [op-coverage.md](../op-coverage.md) (<!--cap:backend.total-->202<!--/cap--> trait methods, one row each, verified from `docs/data/capabilities.json`). This section gives the shape of the gaps, not the cells.
 
 | Backend | Compute | The main limits |
 | :--- | :--- | :--- |
