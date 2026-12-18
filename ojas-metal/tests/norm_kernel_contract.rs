@@ -180,10 +180,12 @@ fn norm_rescale_header_is_included_registered_and_used_by_all_norm_kernels() {
     }
     let sibling_header =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tessl/kernels/norm_rescale.h");
-    if sibling_header.parent().is_some_and(std::path::Path::is_dir) {
+    if sibling_header.is_file() {
+        let header_src = std::fs::read_to_string(&sibling_header)
+            .unwrap_or_else(|e| panic!("failed reading {}: {e}", sibling_header.display()));
         assert!(
-            sibling_header.is_file(),
-            "canonical header missing at {}",
+            header_src.contains("TESSL_NORM_RESCALE_H"),
+            "canonical header at {} missing TESSL_NORM_RESCALE_H guard",
             sibling_header.display()
         );
     }
@@ -253,9 +255,13 @@ fn contract_fails_if_any_norm_kernel_drops_norm_rescale_header_or_helper() {
 
 #[test]
 fn norm_kernels_do_not_drift_against_sibling_tessl_checkout() {
-    let sibling_kernels =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tessl/ojas-metal/kernels");
-    if !sibling_kernels.is_dir() {
+    let sibling_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tessl");
+    let sibling_header = sibling_root.join("kernels/norm_rescale.h");
+    let sibling_kernels = sibling_root.join("ojas-metal/kernels");
+    // CI checks out sibling `tessl` at `main`, which may predate the companion
+    // PR that introduces `kernels/norm_rescale.h`. Enforce zero kernel drift
+    // whenever the sibling checkout carries `norm_rescale.h`.
+    if !sibling_header.is_file() || !sibling_kernels.is_dir() {
         return;
     }
     for &(file_name, kernel, _) in RESCALE_KERNEL_CONTRACTS {
