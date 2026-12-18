@@ -67,9 +67,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::OnceLock;
 
-use crate::block::{bind, forward_loss, ActivationCheckpoint, Rope};
+use crate::block::{
+    bind, bind_frozen, forward_loss, forward_loss_with_lora, ActivationCheckpoint, Rope,
+};
 use crate::init::{fnv1a, fnv1a_extend};
-use crate::names::{param_table, ParamInfo};
+use crate::lora::{BlockLora, LoraConfig, LoraPair, LoraTargets, ModelLora};
+use crate::names::{param_table, Init, ParamInfo};
 use crate::spec::ModelSpec;
 
 /// nanolab `matrix_lr`: the Muon peak learning rate.
@@ -364,12 +367,23 @@ pub(crate) struct Slot {
     pub(crate) initial_lr: f64,
 }
 
-/// The nanolab trainer on any [`Backend`].
+pub(crate) struct LoraTrainState {
+    pub(crate) config: LoraConfig,
+    pub(crate) targets: LoraTargets,
+    pub(crate) enabled: bool,
+    /// Trainable LoRA `A` and `B` slots in layer/projection order (`A`, `B`, `A`, `B`, ...).
+    pub(crate) slots: Vec<Slot>,
+    /// Optional frozen scale constants (one per `(A, B)` pair when `alpha / r != 1.0`).
+    pub(crate) scales: Vec<Option<Tensor>>,
+}
+
+/// The dense transformer trainer on any [`Backend`].
 pub struct Trainer<B: Backend> {
     pub(crate) spec: ModelSpec,
     pub(crate) cfg: TrainConfig,
     pub(crate) tape: Tape<B>,
     pub(crate) slots: Vec<Slot>,
+    pub(crate) lora: Option<LoraTrainState>,
     pub(crate) rope: Rope,
     pub(crate) step: u64,
     pub(crate) prefetcher: PrefetchSampler,
@@ -594,6 +608,158 @@ impl<B: Backend> Trainer<B> {
         Self::assemble(backend, spec, cfg, bin, sampler, slots, 0, cursor, run)
     }
 
+    /// A LoRA trainer at step 0 and cursor `(0, 0)`: every base weight in
+    /// `params` is frozen (zero optimizer moments, never updated) and only
+    /// the per-projection LoRA adapters (`A`, `B`) selected by `targets` are
+    /// trained with AdamW.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_lora(
+        backend: B,
+        spec: ModelSpec,
+        params: &[Tensor],
+        bin: TokenBin,
+        cfg: TrainConfig,
+        lora_cfg: LoraConfig,
+        targets: LoraTargets,
+        lora_seed: u64,
+    ) -> Result<Self, OjasError> {
+        const OP: &str = "Trainer::new_with_lora";
+        let cursor = DataCursor::default();
+        let sampler = Self::check_setup(&spec, &cfg, &bin, cursor)?;
+        let table = param_table(&spec)?;
+        if params.len() != table.len() {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: format!("{} tensors for {} parameters", params.len(), table.len()),
+            });
+        }
+        for (info, host) in table.iter().zip(params) {
+            if host.dtype() != DType::F32 || host.shape() != info.shape.as_slice() {
+                return Err(OjasError::Shape {
+                    op: OP,
+                    detail: format!(
+                        "{}: {:?} {:?}, expected F32 {:?}",
+                        info.name,
+                        host.dtype(),
+                        host.shape(),
+                        info.shape
+                    ),
+                });
+            }
+        }
+        let host_lora = ModelLora::init(&spec, lora_cfg, targets, lora_seed, backend.budget())
+            .map_err(OjasError::from)?;
+        let run = compute_run_id(&spec, &cfg, params)?;
+        Self::preflight_backend(&backend, &spec)?;
+        let mut base_slots = Vec::with_capacity(table.len());
+        for (mut info, host) in table.into_iter().zip(params) {
+            info.trains = false;
+            let value = fresh(&backend, host)?;
+            base_slots.push(Slot::new(info, value, Moments::Frozen, &cfg));
+        }
+        let mut lora_slots = Vec::new();
+        let mut lora_scales = Vec::new();
+        let mut push_pair = |prefix: &str, pair: &LoraPair<Tensor>| -> Result<(), OjasError> {
+            let a_info = ParamInfo {
+                name: format!("{prefix}.lora_A.weight"),
+                shape: pair.a.shape().to_vec(),
+                init: Init::Zeros,
+                group: OptimGroup::AdamVector,
+                trains: true,
+            };
+            let b_info = ParamInfo {
+                name: format!("{prefix}.lora_B.weight"),
+                shape: pair.b.shape().to_vec(),
+                init: Init::Zeros,
+                group: OptimGroup::AdamVector,
+                trains: true,
+            };
+            for (info, host) in [(a_info, &pair.a), (b_info, &pair.b)] {
+                let value = fresh(&backend, host)?;
+                let zeros = || {
+                    fresh(
+                        &backend,
+                        &Tensor::zeros(&info.shape, DType::F32, backend.budget())?,
+                    )
+                };
+                let moments = Moments::AdamW {
+                    m: zeros()?,
+                    v: zeros()?,
+                };
+                lora_slots.push(Slot::new(info, value, moments, &cfg));
+            }
+            let scale_dev = match &pair.scale {
+                Some(s) => Some(fresh(&backend, s)?),
+                None => None,
+            };
+            lora_scales.push(scale_dev);
+            Ok(())
+        };
+        for (layer, block) in host_lora.blocks.iter().enumerate() {
+            let is_hf = spec.arch.is_hf();
+            let (m, ffn) = if is_hf {
+                (
+                    format!("model.layers.{layer}.self_attn"),
+                    format!("model.layers.{layer}.mlp"),
+                )
+            } else {
+                (
+                    format!("blocks.{layer}.mixer"),
+                    format!("blocks.{layer}.ffn"),
+                )
+            };
+            if let Some(p) = &block.q_proj {
+                push_pair(&format!("{m}.q_proj"), p)?;
+            }
+            if let Some(p) = &block.k_proj {
+                push_pair(&format!("{m}.k_proj"), p)?;
+            }
+            if let Some(p) = &block.v_proj {
+                push_pair(&format!("{m}.v_proj"), p)?;
+            }
+            if let Some(p) = &block.o_proj {
+                push_pair(&format!("{m}.o_proj"), p)?;
+            }
+            if let Some(p) = &block.ffn_gate {
+                let name = if is_hf {
+                    format!("{ffn}.gate_proj")
+                } else {
+                    format!("{ffn}.gate")
+                };
+                push_pair(&name, p)?;
+            }
+            if let Some(p) = &block.ffn_up {
+                let name = if is_hf {
+                    format!("{ffn}.up_proj")
+                } else {
+                    format!("{ffn}.up")
+                };
+                push_pair(&name, p)?;
+            }
+            if let Some(p) = &block.ffn_down {
+                let name = if is_hf {
+                    format!("{ffn}.down_proj")
+                } else {
+                    format!("{ffn}.down")
+                };
+                push_pair(&name, p)?;
+            }
+        }
+        drop(host_lora);
+        let optimizer_scratch = optimizer_scratch(&backend, lora_slots.iter().map(|s| &s.info))?;
+        let mut trainer =
+            Self::assemble(backend, spec, cfg, bin, sampler, base_slots, 0, cursor, run)?;
+        trainer.optimizer_scratch = optimizer_scratch;
+        trainer.lora = Some(LoraTrainState {
+            config: lora_cfg,
+            targets,
+            enabled: true,
+            slots: lora_slots,
+            scales: lora_scales,
+        });
+        Ok(trainer)
+    }
+
     /// Every refusal of a trainer setup that needs no parameter: the spec,
     /// the config, `seq_len` against `max_seq`, and `cursor` against the
     /// sampler over `bin`. Returns the sampler config.
@@ -633,16 +799,26 @@ impl<B: Backend> Trainer<B> {
         drop(g);
 
         let x = backend.upload(&Tensor::from_f32(&[1.0, 1.0], &[1, 1, 1, 2], budget)?)?;
-        let w = backend.upload(&Tensor::from_f32(&[1.0, 1.0], &[2], budget)?)?;
-        let _ = backend.rms_qk_norm_forward(&x, &x, &w, &w, spec.eps())?;
+        if spec.qk_norm {
+            let w = backend.upload(&Tensor::from_f32(&[1.0, 1.0], &[2], budget)?)?;
+            let _ = backend.rms_qk_norm_forward(&x, &x, &w, &w, spec.eps())?;
+        }
         let cos = backend.upload(&Tensor::from_f32(&[1.0, 1.0], &[1, 2], budget)?)?;
         let sin = backend.upload(&Tensor::from_f32(&[0.0, 0.0], &[1, 2], budget)?)?;
         let _ = backend.rope_half_split_forward(&x, &cos, &sin)?;
-        let h = backend.upload(&Tensor::from_f32(&[1.0, 1.0], &[1, 1, 2], budget)?)?;
-        let gw = backend.upload(&Tensor::from_f32(&[1.0, 1.0], &[1, 2], budget)?)?;
-        let gb = backend.upload(&Tensor::from_f32(&[0.0], &[1], budget)?)?;
-        let _ = backend.per_head_sigmoid_gate_forward(&h, &gw, &gb, &x)?;
-        if spec.n_layer > 1 {
+        if spec.qkv_bias {
+            let h = backend.upload(&Tensor::from_f32(&[1.0, 1.0], &[1, 1, 2], budget)?)?;
+            let lw = backend.upload(&Tensor::from_f32(&[1.0, 1.0], &[1, 2], budget)?)?;
+            let lb = backend.upload(&Tensor::from_f32(&[0.0], &[1], budget)?)?;
+            let _ = backend.linear_bias_forward(&h, &lw, &lb)?;
+        }
+        if spec.gated_attention {
+            let h = backend.upload(&Tensor::from_f32(&[1.0, 1.0], &[1, 1, 2], budget)?)?;
+            let gw = backend.upload(&Tensor::from_f32(&[1.0, 1.0], &[1, 2], budget)?)?;
+            let gb = backend.upload(&Tensor::from_f32(&[0.0], &[1], budget)?)?;
+            let _ = backend.per_head_sigmoid_gate_forward(&h, &gw, &gb, &x)?;
+        }
+        if spec.value_residual && spec.n_layer > 1 {
             let lambda = backend.upload(&Tensor::from_f32(&[0.5], &[], budget)?)?;
             let _ = backend.value_residual_blend_forward(&x, &x, &lambda)?;
         }
@@ -678,6 +854,7 @@ impl<B: Backend> Trainer<B> {
             cfg,
             tape: Tape::new(backend),
             slots,
+            lora: None,
             rope,
             step,
             prefetcher,
@@ -794,6 +971,61 @@ impl<B: Backend> Trainer<B> {
     /// [`Self::params`].
     pub fn param(&self, name: &str) -> Option<&Tensor> {
         self.slot(name).map(|s| &s.value)
+    }
+
+    /// Every LoRA adapter parameter with its table row, if this trainer was
+    /// built with [`Self::new_with_lora`].
+    pub fn lora_params(&self) -> Option<impl Iterator<Item = (&ParamInfo, &Tensor)>> {
+        self.lora
+            .as_ref()
+            .map(|l| l.slots.iter().map(|s| (&s.info, &s.value)))
+    }
+
+    /// Whether LoRA adapters are configured and enabled on this trainer.
+    pub fn lora_enabled(&self) -> bool {
+        self.lora.as_ref().is_some_and(|l| l.enabled)
+    }
+
+    /// Toggle LoRA adapters on or off (no-op if this trainer has no adapters).
+    pub fn set_lora_enabled(&mut self, enabled: bool) {
+        if let Some(l) = &mut self.lora {
+            l.enabled = enabled;
+        }
+    }
+
+    /// Clone the current LoRA adapters as a [`ModelLora<Tensor>`] (e.g. for
+    /// eager evaluation via [`crate::forward_logits_with_lora`]).
+    pub fn model_lora(&self) -> Option<ModelLora<Tensor>> {
+        let lora = self.lora.as_ref()?;
+        let mut slot_iter = lora.slots.iter();
+        let mut scale_iter = lora.scales.iter();
+        let mut take_pair = |enabled: bool| -> Option<LoraPair<Tensor>> {
+            if !enabled {
+                return None;
+            }
+            let a = slot_iter.next()?.value.clone();
+            let b = slot_iter.next()?.value.clone();
+            let scale = scale_iter.next()?.clone();
+            Some(LoraPair { a, b, scale })
+        };
+        let t = lora.targets;
+        let mut blocks = Vec::with_capacity(self.spec.n_layer);
+        for _ in 0..self.spec.n_layer {
+            blocks.push(BlockLora {
+                q_proj: take_pair(t.q_proj),
+                k_proj: take_pair(t.k_proj),
+                v_proj: take_pair(t.v_proj),
+                o_proj: take_pair(t.o_proj),
+                ffn_gate: take_pair(t.ffn_gate),
+                ffn_up: take_pair(t.ffn_up),
+                ffn_down: take_pair(t.ffn_down),
+            });
+        }
+        Some(ModelLora {
+            config: lora.config,
+            enabled: lora.enabled,
+            blocks,
+        })
     }
 
     /// The optimizer state of the parameter called `name`. Does not settle a
@@ -1061,7 +1293,11 @@ impl<B: Backend> Trainer<B> {
     /// Per trainable slot, the Muon or AdamW config of this step, formed as
     /// `HybridOptimizer::step` forms it.
     fn optimizer_configs(&self, mult: f64) -> Result<Vec<StepConfig>, OjasError> {
-        self.slots
+        let active_slots = match &self.lora {
+            Some(lora) => lora.slots.as_slice(),
+            None => self.slots.as_slice(),
+        };
+        active_slots
             .iter()
             .filter(|s| !matches!(s.moments, Moments::Frozen))
             .map(|s| {
@@ -1117,10 +1353,15 @@ impl<B: Backend> Trainer<B> {
             cfg,
             tape,
             slots,
+            lora,
             rope,
             ..
         } = self;
-        let mut accs: Vec<Option<Tensor>> = slots
+        let active_slots = match lora.as_ref() {
+            Some(l) => l.slots.as_slice(),
+            None => slots.as_slice(),
+        };
+        let mut accs: Vec<Option<Tensor>> = active_slots
             .iter()
             .filter(|s| !matches!(s.moments, Moments::Frozen))
             .map(|_| None)
@@ -1144,37 +1385,122 @@ impl<B: Backend> Trainer<B> {
             // residual add, both of which stay in f32. Off does not enter.
             let (loss_value, taken) = {
                 let _region = Self::enter_autocast(tape.backend(), cfg.autocast)?;
-                let params = bind(tape, spec, &values)?;
-                let loss = forward_loss(
-                    tape,
-                    spec,
-                    &params,
-                    &ids,
-                    &targets,
-                    rope,
-                    cfg.ignore_index,
-                    cfg.chunk,
-                    cfg.activations,
-                )?;
-                let loss_value = tape.value(loss)?.clone();
-                tape.backward_seeded(loss, weight)?;
-                let mut taken = Vec::with_capacity(accs.len());
-                for (slot, var) in slots.iter().zip(params.into_flat()) {
-                    if matches!(slot.moments, Moments::Frozen) {
-                        continue;
+                if let Some(lora_state) = lora.as_ref() {
+                    if !lora_state.enabled {
+                        return Err(OjasError::OutOfRange {
+                            op: OP,
+                            detail:
+                                "cannot run a LoRA training step while LoRA adapters are disabled"
+                                    .to_string(),
+                        });
                     }
-                    let grad = match tape.take_grad(var)? {
-                        ojas_autograd::Grad::Present(grad) => grad,
-                        _ => {
-                            return Err(OjasError::Shape {
-                                op: OP,
-                                detail: format!("{} received no gradient", slot.info.name),
-                            });
+                    let params = bind_frozen(tape, spec, &values)?;
+                    let mut lora_vars = Vec::with_capacity(lora_state.slots.len());
+                    for s in &lora_state.slots {
+                        lora_vars.push(tape.leaf(s.value.clone())?);
+                    }
+                    let mut var_iter = lora_vars.iter().copied();
+                    let mut scale_iter = lora_state.scales.iter();
+                    let mut bind_pair = |enabled: bool| -> Result<
+                        Option<LoraPair<ojas_autograd::Var>>,
+                        OjasError,
+                    > {
+                        if !enabled {
+                            return Ok(None);
                         }
+                        let a = var_iter.next().ok_or_else(|| OjasError::Shape {
+                            op: OP,
+                            detail: "LoRA slot list ended early".to_string(),
+                        })?;
+                        let b = var_iter.next().ok_or_else(|| OjasError::Shape {
+                            op: OP,
+                            detail: "LoRA slot list ended early".to_string(),
+                        })?;
+                        let scale = match scale_iter.next().and_then(|s| s.as_ref()) {
+                            Some(s) => Some(tape.frozen_leaf(s.clone())?),
+                            None => None,
+                        };
+                        Ok(Some(LoraPair { a, b, scale }))
                     };
-                    taken.push(grad);
+                    let t = lora_state.targets;
+                    let mut blocks = Vec::with_capacity(spec.n_layer);
+                    for _ in 0..spec.n_layer {
+                        blocks.push(BlockLora {
+                            q_proj: bind_pair(t.q_proj)?,
+                            k_proj: bind_pair(t.k_proj)?,
+                            v_proj: bind_pair(t.v_proj)?,
+                            o_proj: bind_pair(t.o_proj)?,
+                            ffn_gate: bind_pair(t.ffn_gate)?,
+                            ffn_up: bind_pair(t.ffn_up)?,
+                            ffn_down: bind_pair(t.ffn_down)?,
+                        });
+                    }
+                    let model_lora = ModelLora {
+                        config: lora_state.config,
+                        enabled: true,
+                        blocks,
+                    };
+                    let loss = forward_loss_with_lora(
+                        tape,
+                        spec,
+                        &params,
+                        Some(&model_lora),
+                        &ids,
+                        &targets,
+                        rope,
+                        cfg.ignore_index,
+                        cfg.chunk,
+                        cfg.activations,
+                    )?;
+                    let loss_value = tape.value(loss)?.clone();
+                    tape.backward_seeded(loss, weight)?;
+                    let mut taken = Vec::with_capacity(accs.len());
+                    for (slot, var) in lora_state.slots.iter().zip(lora_vars) {
+                        let grad = match tape.take_grad(var)? {
+                            ojas_autograd::Grad::Present(grad) => grad,
+                            _ => {
+                                return Err(OjasError::Shape {
+                                    op: OP,
+                                    detail: format!("{} received no gradient", slot.info.name),
+                                });
+                            }
+                        };
+                        taken.push(grad);
+                    }
+                    (loss_value, taken)
+                } else {
+                    let params = bind(tape, spec, &values)?;
+                    let loss = forward_loss(
+                        tape,
+                        spec,
+                        &params,
+                        &ids,
+                        &targets,
+                        rope,
+                        cfg.ignore_index,
+                        cfg.chunk,
+                        cfg.activations,
+                    )?;
+                    let loss_value = tape.value(loss)?.clone();
+                    tape.backward_seeded(loss, weight)?;
+                    let mut taken = Vec::with_capacity(accs.len());
+                    for (slot, var) in slots.iter().zip(params.into_flat()) {
+                        if matches!(slot.moments, Moments::Frozen) {
+                            continue;
+                        }
+                        let grad = match tape.take_grad(var)? {
+                            ojas_autograd::Grad::Present(grad) => grad,
+                            _ => {
+                                return Err(OjasError::Shape {
+                                    op: OP,
+                                    detail: format!("{} received no gradient", slot.info.name),
+                                });
+                            }
+                        };
+                        taken.push(grad);
+                    }
+                    (loss_value, taken)
                 }
-                (loss_value, taken)
             };
             if taken.len() != accs.len() {
                 return Err(OjasError::Shape {
@@ -1216,8 +1542,11 @@ impl<B: Backend> Trainer<B> {
     fn apply(&mut self, grads: &[Tensor], configs: &[StepConfig]) -> Result<(), OjasError> {
         let backend = self.tape.backend();
         let step = self.step;
-        let trainable = self
-            .slots
+        let active_slots = match &mut self.lora {
+            Some(lora) => lora.slots.as_mut_slice(),
+            None => self.slots.as_mut_slice(),
+        };
+        let trainable = active_slots
             .iter_mut()
             .filter(|s| !matches!(s.moments, Moments::Frozen));
         for ((slot, grad), config) in trainable.zip(grads).zip(configs) {
