@@ -141,7 +141,7 @@ fn run_epochs(
 ) -> Result<TrainResult, TrainError> {
     train_epochs(
         p,
-        &mut NextToken::new(1).unwrap(),
+        &mut NextToken::new(1).unwrap().with_shard_digest("a".repeat(64)),
         |epoch| {
             let batches: Vec<Result<WindowBatch, TrainError>> = epoch_batches(epoch)
                 .into_iter()
@@ -302,7 +302,7 @@ fn a_resume_from_an_epoch_end_checkpoint_equals_the_uninterrupted_run() {
     let mut first = open();
     let head = train(
         &mut first,
-        &mut NextToken::new(1).unwrap(),
+        &mut NextToken::new(1).unwrap().with_shard_digest("a".repeat(64)),
         epoch_batches(0),
         &cfg,
         &MonotonicClock::new(),

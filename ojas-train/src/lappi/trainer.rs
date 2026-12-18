@@ -1149,6 +1149,13 @@ where
         .collect::<Result<_, _>>()?;
 
     let shard_digest = objective.shard_digest().map(str::to_owned);
+    if (cfg.checkpoint.is_some() || resume.is_some())
+        && shard_digest.as_deref().is_none_or(str::is_empty)
+    {
+        return Err(TrainError::Refused(
+            "checkpointed or resumed runs require a non-empty objective shard_digest".into(),
+        ));
+    }
     let mut optimizer_step = 0u64;
     let mut log = LossLog::new();
     let mut steps: Vec<StepRecord> = Vec::new();

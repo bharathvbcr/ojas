@@ -11,6 +11,8 @@
 
 use std::borrow::Cow;
 
+use ojas_data::TokenBin;
+
 use super::run_control::{ConsumedPrefix, FoldPart};
 use super::trainer::{
     BatchCounts, ConsumedBatch, HostParams, MicroBatchPlan, MicroLoss, Objective, PackedBatchPlan,
@@ -103,6 +105,17 @@ impl NextToken {
     pub fn with_shard_digest(mut self, digest: impl Into<String>) -> Self {
         self.shard_digest = Some(digest.into());
         self
+    }
+
+    /// Construct a next-token objective after streaming-validating `bin` against `vocab` via
+    /// [`TokenBin::validate_and_sha256`] and binding the resulting SHA-256 hex digest into
+    /// checkpoints and constant-time resume verification.
+    pub fn from_token_bin(accum: u32, bin: &TokenBin, vocab: usize) -> Result<Self, TrainError> {
+        let obj = Self::new(accum)?;
+        let digest = bin
+            .validate_and_sha256(vocab)
+            .map_err(|e| TrainError::Refused(format!("token shard validation failed: {e}")))?;
+        Ok(obj.with_shard_digest(digest))
     }
 
     fn plan_parts(
@@ -250,10 +263,11 @@ impl ConsumedBatch for PackedWindowBatch {
 /// Next-token cross entropy over a [`PackedWindowBatch`]. Borrows `tokens`, `targets`, and
 /// `cu_seqlens` directly in [`Objective::plan_packed`] (zero heap allocations) when the
 /// provider supports packed execution, and splits into per-segment [`SequenceWork`] otherwise.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackedNextToken {
     accum: u32,
     rows: usize,
+    shard_digest: Option<String>,
 }
 
 impl PackedNextToken {
@@ -264,7 +278,29 @@ impl PackedNextToken {
                 "an accumulation group holds at least one micro-batch".into(),
             ));
         }
-        Ok(Self { accum, rows: 0 })
+        Ok(Self {
+            accum,
+            rows: 0,
+            shard_digest: None,
+        })
+    }
+
+    /// Bind the backing token shard's content digest (e.g. SHA-256 hex) into
+    /// checkpoints and constant-time resume verification.
+    pub fn with_shard_digest(mut self, digest: impl Into<String>) -> Self {
+        self.shard_digest = Some(digest.into());
+        self
+    }
+
+    /// Construct a packed next-token objective after streaming-validating `bin` against `vocab`
+    /// via [`TokenBin::validate_and_sha256`] and binding the resulting SHA-256 hex digest into
+    /// checkpoints and constant-time resume verification.
+    pub fn from_token_bin(accum: u32, bin: &TokenBin, vocab: usize) -> Result<Self, TrainError> {
+        let obj = Self::new(accum)?;
+        let digest = bin
+            .validate_and_sha256(vocab)
+            .map_err(|e| TrainError::Refused(format!("token shard validation failed: {e}")))?;
+        Ok(obj.with_shard_digest(digest))
     }
 
     fn validate_packed(batch: &PackedWindowBatch) -> Result<usize, TrainError> {
@@ -303,6 +339,10 @@ impl Objective for PackedNextToken {
 
     fn run_kind(&self) -> &'static str {
         "ft"
+    }
+
+    fn shard_digest(&self) -> Option<&str> {
+        self.shard_digest.as_deref()
     }
 
     fn plan(&mut self, batch: &PackedWindowBatch) -> Result<MicroBatchPlan, TrainError> {
@@ -449,5 +489,38 @@ mod tests {
         a.fold_into(&mut pa).unwrap();
         b.fold_into(&mut pb).unwrap();
         assert_ne!(pa.hexdigest(), pb.hexdigest());
+    }
+
+    #[test]
+    fn packed_next_token_with_shard_digest_returns_configured_digest() {
+        let plain = PackedNextToken::new(1).unwrap();
+        assert_eq!(plain.shard_digest(), None);
+
+        let digest = "ab".repeat(32);
+        let bound = PackedNextToken::new(2)
+            .unwrap()
+            .with_shard_digest(digest.clone());
+        assert_eq!(bound.shard_digest(), Some(digest.as_str()));
+    }
+
+    #[test]
+    fn from_token_bin_validates_vocab_and_binds_sha256() {
+        let good = TokenBin::from_u32(vec![0, 1, 2, 15]);
+        let expected = good.validate_and_sha256(16).unwrap();
+
+        let next = NextToken::from_token_bin(1, &good, 16).unwrap();
+        assert_eq!(next.shard_digest(), Some(expected.as_str()));
+
+        let packed = PackedNextToken::from_token_bin(1, &good, 16).unwrap();
+        assert_eq!(packed.shard_digest(), Some(expected.as_str()));
+
+        let bad = TokenBin::from_u32(vec![0, 1, 16, 2]);
+        let err_next = NextToken::from_token_bin(1, &bad, 16).unwrap_err();
+        assert!(matches!(err_next, TrainError::Refused(_)));
+        assert!(err_next.to_string().contains("token 16 at index 2"));
+
+        let err_packed = PackedNextToken::from_token_bin(1, &bad, 16).unwrap_err();
+        assert!(matches!(err_packed, TrainError::Refused(_)));
+        assert!(err_packed.to_string().contains("token 16 at index 2"));
     }
 }
