@@ -467,14 +467,21 @@ fn cached_attention_low_prec(
                 let n = seen.len();
                 let qs = ((b * tq + i) * heads + h) * d;
                 let q_row = &qv[qs..qs + d];
-                let scale64 = f64::from(scale);
                 for (pos_idx, j) in seen.clone().enumerate() {
                     let kb = head_base + (j % capacity) * stride;
-                    let mut dot = 0.0f64;
+                    let mut dot = 0.0f32;
                     for (c, &qc) in q_row.iter().enumerate() {
-                        dot += f64::from(qc) * f64::from(kv.read_checked(op, kb + c)?);
+                        dot += qc * kv.read_checked(op, kb + c)?;
                     }
-                    let sc = (dot * scale64) as f32;
+                    let sc = if dot.is_finite() {
+                        dot * scale
+                    } else {
+                        let mut dot64 = 0.0f64;
+                        for (c, &qc) in q_row.iter().enumerate() {
+                            dot64 += f64::from(qc) * f64::from(kv.read_checked(op, kb + c)?);
+                        }
+                        (dot64 * f64::from(scale)) as f32
+                    };
                     if !sc.is_finite() {
                         return Err(nonfinite(op));
                     }
@@ -671,16 +678,23 @@ pub(crate) fn paged_attention_forward(
                 let kvh = h / group;
                 let qs = (q_idx * dims.heads + h) * d;
                 let q_row = &qv[qs..qs + d];
-                let scale64 = f64::from(scale);
                 for (k_i, j) in (lo..=pos).enumerate() {
                     let phys_block = bt_row[j / dims.block_size] as usize;
                     let block_off = j % dims.block_size;
                     let kb = phys_block * block_stride + block_off * slot_stride + kvh * d;
-                    let mut dot = 0.0f64;
+                    let mut dot = 0.0f32;
                     for (c, &qc) in q_row.iter().enumerate() {
-                        dot += f64::from(qc) * f64::from(kv.read_checked(op, kb + c)?);
+                        dot += qc * kv.read_checked(op, kb + c)?;
                     }
-                    let sc = (dot * scale64) as f32;
+                    let sc = if dot.is_finite() {
+                        dot * scale
+                    } else {
+                        let mut dot64 = 0.0f64;
+                        for (c, &qc) in q_row.iter().enumerate() {
+                            dot64 += f64::from(qc) * f64::from(kv.read_checked(op, kb + c)?);
+                        }
+                        (dot64 * f64::from(scale)) as f32
+                    };
                     if !sc.is_finite() {
                         return Err(nonfinite(op));
                     }

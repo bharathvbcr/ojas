@@ -697,10 +697,9 @@ fn backward_rows(
         if !(row_lse.is_finite() && expected.is_finite()) {
             return Err(nonfinite(op));
         }
-        let scale64 = f64::from(scale);
         let bias = g.bias_row(extras.bias, b, h, i);
         for j in keys.clone() {
-            let mut score = (super::dot_up_f64(q_row, row(k, j, dim)) * scale64) as f32;
+            let mut score = super::scaled_dot(q_row, row(k, j, dim), scale);
             if let Some(bias) = bias {
                 score += bias[j];
             }
@@ -807,11 +806,9 @@ pub(crate) fn bias_backward(
                     if !(row_lse.is_finite() && expected.is_finite()) {
                         return Err(nonfinite(op));
                     }
-                    let scale64 = f64::from(g.scale);
                     let brow = g.bias_row(extras.bias, b, h, i);
                     for j in keys.clone() {
-                        let mut score =
-                            (super::dot_up_f64(q_row, row(kh, j, g.dim)) * scale64) as f32;
+                        let mut score = super::scaled_dot(q_row, row(kh, j, g.dim), g.scale);
                         if let Some(brow) = brow {
                             score += brow[j];
                         }
