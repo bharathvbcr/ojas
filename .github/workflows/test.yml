@@ -185,6 +185,11 @@ jobs:
       - name: bench charts are generated from bench/results
         if: runner.os == 'Linux'
         run: go run scripts/benchreport/main.go plots -check
+      - name: benchmark doc provenance gate
+        if: runner.os == 'Linux'
+        run: |
+          go test scripts/benchreport/main.go scripts/benchreport/main_test.go
+          go run scripts/benchreport/main.go check-docs
       - name: Build libgusset.a (debug, the profile go/*.pc link)
         run: cargo build -p ojas-gusset-engine
       - name: go test

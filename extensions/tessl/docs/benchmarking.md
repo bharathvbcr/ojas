@@ -86,7 +86,8 @@ minutes apart, so GPU clock drift landed entirely in the ratio. Run four times,
 itself** ranging **0.92×–1.46×**, and `bench_gemm_tnnt_tune` timed production
 for all its iterations before any variant in exactly the same way, although
 this page called it interleaved. The panel-walk gates in
-`kernels/matmul_tensorops.metal` quote ratios from that blocked rig.
+`kernels/matmul_tensorops.metal` quote **historical** ratios from that
+pre-2026-10-10 blocked rig and are not current HEAD evidence.
 
 Any single-run conclusion from those rigs is inside their own noise. Both now
 interleave round by round, every arm once per round with the order reversed
@@ -363,11 +364,18 @@ cargo run --release --bin probe_gemm_parity
 > bin target named `bench_gemm_coop_ab`" for anyone who tried it.
 > `BENCH_ROUNDS` has existed since 2026-10-10, for the two tuning binaries.
 
-## Measured — M5 Pro, 2026-08-31
+## Historical single-run snapshot — M5 Pro, 2026-08-31 (not HEAD claims)
 
-`cargo run --release --bin bench_gemm_sweep`, medians over 50 iterations after
-10 warmup, single run rather than paired, so treat these as the machine's shape
-rather than a cross-runtime claim:
+> [!NOTE]
+> **Historical reference only.** The table below records a single unpaired run of
+> `cargo run --release --bin bench_gemm_sweep` (medians over 50 iterations after
+> 10 warmup, no A/A noise-floor control, no spread gate, and no external baseline)
+> from 2026-08-31. It is retained to illustrate the machine's architectural
+> scaling shape — **not** as a current HEAD performance claim (for example, the
+> committed single-run JSON `bench/results/gemm_sweep_m5pro_f32_bf16.json`
+> recorded 6,605.843 GFLOP/s for `square_2048` f32 rather than 6,431 GFLOP/s).
+> For quotable HEAD GEMM peaks and cross-runtime ratios, run a quiet paired sweep
+> on Apple Silicon.
 
 | shape | f32 exact | tf32-relaxed | bf16 | simdgroup f32 |
 | --- | ---: | ---: | ---: | ---: |
