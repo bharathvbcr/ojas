@@ -51,7 +51,12 @@ import (
 
 // ojasABIVersion must match OJAS_ABI_VERSION in ojas-capi/src/lib.rs.
 // Bump both whenever an ojas_* C symbol, opcode number, or TLV tag changes.
+// Verified against ojas_abi_version() during package init and engine startup.
 const ojasABIVersion uint32 = 2
+
+// abiVersionFn queries the linked static library's C-ABI version. Replaced in
+// tests to simulate linking a mismatched libgusset.a archive.
+var abiVersionFn = abiVersion
 
 // Opcodes of ojas-capi (ojas-capi/src/engine.rs). Opcode 15 sets the
 // process memory ceiling (SetMemoryCeiling); 16 reads the host profile
@@ -114,11 +119,14 @@ const (
 
 	inlineLimit = 4096
 
-	// defaultBufferBudget is the production live-NewBuffer cap. One gusset
-	// buffer may be 1 GiB, and NewBuffer runs before the pool semaphore, so
-	// an unlimited budget lets every queued caller hold that much. 64 MiB
-	// is shared across those callers. 0 means unlimited; tests pass 0 or a
-	// tiny cap through SetBufferBudget before the handle opens.
+	// defaultBufferBudget is the production unified per-handle Gusset buffer
+	// cap (covering caller NewBuffer inputs, Rust-backed result buffers from
+	// CallBuffer/WaitBuffer, and Rust worker BufferAlloc allocations, with
+	// admission backpressure when full). One gusset buffer may be 1 GiB, and
+	// NewBuffer runs before the pool semaphore, so an unlimited budget lets
+	// every queued caller hold that much. 64 MiB is shared across callers.
+	// 0 means unlimited; tests pass 0 or a tiny cap through SetBufferBudget
+	// before the handle opens.
 	defaultBufferBudget int64 = 64 << 20
 
 	// memoryGovernorInterval bounds how often an opted-in governor calls
@@ -419,7 +427,10 @@ func abiVersion() uint32 {
 
 func checkABIVersion(got uint32) error {
 	if got != ojasABIVersion {
-		return fmt.Errorf("ojas: ABI version mismatch: Go expects %d, Rust library reports %d", ojasABIVersion, got)
+		return fmt.Errorf(
+			"ojas: C-ABI version mismatch: libgusset.a reports ABI %d, Go client expects %d; rebuild libgusset.a or update github.com/bharathvbcr/ojas/go",
+			got, ojasABIVersion,
+		)
 	}
 	return nil
 }
@@ -472,9 +483,12 @@ func WithDerivedPoolSize() error {
 	return SetPoolSize(n)
 }
 
-// SetBufferBudget sets the live NewBuffer cap used by the next Open.
-// bytes == 0 leaves the budget unlimited. A negative value is refused.
-// The production default, applied when this is not called, is 64 MiB.
+// SetBufferBudget sets the unified per-handle Gusset buffer cap used by the
+// next Open. The cap governs caller NewBuffer allocations, Rust-backed result
+// buffers (with admission backpressure on new submissions when full), and
+// Rust worker BufferAlloc allocations. bytes == 0 leaves the budget unlimited.
+// A negative value is refused. The production default, applied when this is
+// not called, is 64 MiB.
 func SetBufferBudget(bytes int64) error {
 	if bytes < 0 {
 		return errors.New("ojas: buffer budget is negative")
@@ -534,6 +548,9 @@ func refreshMemoryGovernor() {
 }
 
 func engineInit() error {
+	if err := checkABIVersion(abiVersionFn()); err != nil {
+		return err
+	}
 	if C.ojas_engine_init() == 0 {
 		return nil
 	}

@@ -9,7 +9,7 @@
 //! | 5 | retired (formerly test-only PANIC); not registered | |
 //! | 6 NEW | spec fields, `seed`, placement fields | `id: u64, tensors: u32, budget: u64` |
 //! | 7 TRAIN_OPEN | `id: u64`, train fields | empty |
-//! | 8 TRAIN_STEP | `id: u64, mode: u32`, caller tokens for mode 1 | [`crate::train::StepOut`], 40 bytes |
+//! | 8 TRAIN_STEP | `id: u64, mode: u32`, caller tokens for mode 1 | `crate::train::StepOut`, 40 bytes |
 //! | 9 SAVE | `id: u64`, directory | empty |
 //! | 10 RESUME | `{path}`, placement fields, train fields | `id: u64, tensors: u32, budget: u64` |
 //! | 11 TOKENIZER | `id: u64, {vocab_json, merges_txt}` | empty |
@@ -17,7 +17,7 @@
 //! | 13 SAMPLE | `id: u64, {temperature, top_k?, top_p?, seed, max_new_tokens, stop?, prompt}` | `[u32]` |
 //! | 14 INSPECT | relative path | `tensors: u32` |
 //! | 15 SET_MEMORY_CEILING | `bytes: u64` | empty |
-//! | 16 SYSTEM_PROFILE | empty, `budget: u64`, or `budget: u64, flags: u32` | [`crate::profile`] record |
+//! | 16 SYSTEM_PROFILE | empty, `budget: u64`, or `budget: u64, flags: u32` | `crate::profile` record |
 //! | 17 DECODER_OPEN | `id: u64, {capacity?, temperature?, top_k?, top_p?, seed?, stop?}` | `capacity: u32` |
 //! | 18 DECODER_STEP | `id: u64, mode: u32, {prompt?, temperature?, top_k?, top_p?, seed?, stop?}` | `token: u32, is_stop: u8, kv_len: u32` (mode 0) or `kv_len: u32` (mode 1) |
 //! | 19 DECODER_LEN | `id: u64` | `kv_len: u32` |
@@ -38,7 +38,7 @@
 //! `budget` (or the default), or less when the device plan cut it to the
 //! device's room (`crate::model::open`).
 //!
-//! `{...}` is a [`crate::wire::Fields`] option record. Each handler polls the
+//! `{...}` is a `crate::wire::Fields` option record. Each handler polls the
 //! job's cancel flag before it starts, and a model op polls it before every
 //! device op that cannot commit (`crate::gate`).
 
@@ -124,7 +124,8 @@ pub const OP_SET_CUDA_PLUGIN: u32 = 30;
 /// Unregister the active CUDA plugin via the bounded worker pool.
 pub const OP_CLEAR_CUDA_PLUGIN: u32 = 31;
 
-const OPCODES: [u32; 29] = [
+/// Authoritative list of every opcode installed by [`install_engine`].
+pub const OPCODES: [u32; 29] = [
     OP_LOAD,
     OP_GENERATE,
     OP_FREE,
@@ -301,7 +302,7 @@ pub fn stage(bytes: Vec<u8>) -> JobOutput {
 }
 
 #[cfg(test)]
-pub fn bytes_of(out: JobOutput) -> Vec<u8> {
+pub(crate) fn bytes_of(out: JobOutput) -> Vec<u8> {
     match out {
         JobOutput::Bytes(bytes) => bytes,
         JobOutput::Allocated(bytes) => bytes.to_vec(),

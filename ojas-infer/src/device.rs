@@ -674,11 +674,7 @@ impl<B: Backend> DeviceDecoder<B> {
         let total = self.kv.batch_size * self.spec.vocab;
         let mut flat = Vec::new();
         flat.try_reserve_exact(total)
-            .map_err(|_| OjasError::CapacityExceeded {
-                requested: (total * 4) as u64,
-                cap: 0,
-                live: 0,
-            })?;
+            .map_err(|_| OjasError::capacity_exceeded((total * 4) as u64, 0, 0))?;
         let flat = readback::copy_out(self.eval.backend(), OP, &logits, flat)?;
         self.eval.backend().sync()?;
         if flat.len() != total {

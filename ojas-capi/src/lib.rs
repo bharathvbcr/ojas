@@ -13,7 +13,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-mod engine;
+pub mod engine;
 mod external;
 mod gate;
 #[cfg(test)]
@@ -57,10 +57,11 @@ pub use lora::{
     LORA_TARGET_O, LORA_TARGET_Q, LORA_TARGET_UP, LORA_TARGET_V,
 };
 pub use plugin::{
-    active_cuda_plugin_info, clear_cuda_plugin, make_plugin_info, plugin_root,
-    register_plugin_loader, set_cuda_plugin, set_expected_ojas_pin, set_plugin_root,
-    validate_plugin_info, PluginCallError, PluginInfo, PluginLibrary, PluginLoader, PluginMemory,
-    ValidatedPluginInfo, PLUGIN_ABI_VERSION, PLUGIN_CONTRACT_HASH,
+    active_cuda_plugin_info, clear_cuda_plugin, make_plugin_info, plugin_abi_field_layout,
+    plugin_root, register_plugin_loader, set_cuda_plugin, set_expected_ojas_pin, set_plugin_root,
+    validate_plugin_abi_fields, validate_plugin_info, PluginAbiFields, PluginCallError, PluginInfo,
+    PluginLibrary, PluginLoader, PluginMemory, ValidatedPluginInfo, PLUGIN_ABI_FIELD_COUNT,
+    PLUGIN_ABI_FIELD_NAMES, PLUGIN_ABI_VERSION, PLUGIN_CONTRACT_HASH, SYM_PLUGIN_ABI_FIELDS,
 };
 pub use score::{POOL_LAST, POOL_MEAN, POOL_SUM, SCORE_LOGITS, SCORE_LOG_PROBS, SCORE_POOLED};
 pub use session::{
@@ -69,6 +70,32 @@ pub use session::{
     Session, DEFAULT_MEMORY_CEILING_BYTES,
 };
 pub use train::{OBJ_BCE_LOGITS, OBJ_DPO, OBJ_NEXT_TOKEN_CE, STEP_BCE, STEP_DPO};
+
+/// Crate-wide C-ABI version for the `ojas-capi` / `ojas-gusset-engine` surface.
+///
+/// Exported to C and Go callers through `ojas_abi_version()` in
+/// `ojas-gusset-engine`. Embedders compare it against their compiled constant
+/// during initialization and refuse to dispatch opcodes on a mismatch.
+///
+/// Increment this constant whenever a change breaks binary or wire-level
+/// compatibility with existing C or Go callers:
+/// - Adding, removing, renumbering, or retiring an opcode in `engine` or
+///   changing its request/response payload layout.
+/// - Changing any option-record field tag or encoding in `wire`.
+/// - Changing any `ErrorKind` in-band prefix string (`ojas:E_*`).
+/// - Changing the `StepOut` or `SYSTEM_PROFILE` (`profile::PROFILE_VERSION`)
+///   response layout in a backwards-incompatible way.
+/// - Changing the signature or calling convention of any `extern "C"` symbol
+///   exported by `ojas-gusset-engine`.
+///
+/// Version history:
+/// - `1`: Initial versioned C-ABI baseline (opcodes 1, 3..=16; opcode 2
+///   retired as [`OP_STEP_RETIRED`]; `PROFILE_VERSION = 1`).
+/// - `2`: Added typed scoring (`OP_SCORE`, `OP_DECODER_STEP` scoring modes),
+///   session-bound LoRA (`OP_LORA_*`), BCE/DPO training objectives, CUDA
+///   `DeviceProfile`, and control-plane opcodes (`23..=31`), plus `Kind::F32s`
+///   and TLV tags `60..=91`.
+pub const OJAS_ABI_VERSION: u32 = 2;
 
 /// The in-band kinds the Go side maps to sentinel errors (`go/ffi.go`).
 ///
@@ -474,16 +501,6 @@ pub fn device_memory_stats() -> DeviceMemoryStats {
         parked_drops: wgpu.parked_drops,
     }
 }
-
-/// Version of the custom `ojas_*` C-ABI surface, opcode table
-/// (`ojas-capi/src/engine.rs`), and TLV option-record layout
-/// (`ojas-capi/src/wire.rs`).
-///
-/// Go verifies this value against its own `ojasABIVersion` constant during
-/// package initialization (`go/ffi.go`) via `ojas_abi_version()` and panics
-/// on mismatch. Bump this value whenever an `ojas_*` C symbol, opcode number,
-/// or TLV tag changes.
-pub const OJAS_ABI_VERSION: u32 = 2;
 
 #[cfg(test)]
 mod abi_v2_tests;
