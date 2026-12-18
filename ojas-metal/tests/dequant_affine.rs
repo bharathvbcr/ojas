@@ -766,8 +766,12 @@ fn dequant_affine_all_group_sizes_match_cpu_reference_without_host_fallback() {
     for bits in [4u32, 8u32] {
         for &gs in ojas_core::AFFINE_GROUP_SIZES {
             let spec = AffineSpec::new(bits, gs).unwrap();
-            let parts =
-                quantized_parts(spec, 3, gs * 2, 0xA11CE_0000 ^ (bits as u64) ^ (gs as u64));
+            let parts = quantized_parts(
+                spec,
+                3,
+                gs * 2,
+                0x000A_11CE_0000 ^ (bits as u64) ^ (gs as u64),
+            );
             let want = parts.cpu(&c);
             let dev = parts.up(&m);
             m.sync().unwrap();

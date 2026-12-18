@@ -10,7 +10,8 @@
 use crate::ir::{
     binary, check_finite, f32_lit, let_bool, let_f32, let_wide, load, nan_f32, narrow, param,
     param_f32, param_u32, read_f32, select, store, unary, var, wide_lit, widen, write_f32,
-    BinaryOp, BroadcastOp, Expr, KernelKind, KernelSpec, ReduceKind, TargetMask, UnaryOp,
+    BinaryOp, BroadcastOp, Expr, KernelKind, KernelSpec, ReduceKind, ScaledLossKind, TargetMask,
+    UnaryOp,
 };
 
 /// Returns all kernel specifications in canonical deterministic order.
@@ -442,15 +443,8 @@ pub fn shared_specs() -> Vec<KernelSpec> {
             doc: "Mean squared error loss reduction: mean((pred - target)^2).",
             buffers: vec![read_f32("x0"), read_f32("x1"), write_f32("y0")],
             params: vec![],
-            kind: KernelKind::BlockReduceMean {
-                map_stmts: vec![
-                    let_f32("p", load("x0")),
-                    let_f32("t", load("x1")),
-                    check_finite(var("p")),
-                    check_finite(var("t")),
-                    let_f32("d", binary(Sub, var("p"), var("t"))),
-                ],
-                term: binary(Mul, var("d"), var("d")),
+            kind: KernelKind::BlockReduceMaxScaledMean {
+                loss: ScaledLossKind::Mse,
             },
             targets: TargetMask::ALL,
         },
@@ -467,9 +461,19 @@ pub fn shared_specs() -> Vec<KernelSpec> {
                     let_f32("t", load("x1")),
                     check_finite(var("p")),
                     check_finite(var("t")),
+                    let_f32("d", binary(Sub, var("p"), var("t"))),
+                    let_f32("s", param("scale")),
                     store(
                         "y0",
-                        binary(Mul, param("scale"), binary(Sub, var("p"), var("t"))),
+                        select(
+                            unary(IsFinite, var("d")),
+                            binary(Mul, var("s"), var("d")),
+                            binary(
+                                Sub,
+                                binary(Mul, var("s"), var("p")),
+                                binary(Mul, var("s"), var("t")),
+                            ),
+                        ),
                     ),
                 ],
             },
@@ -482,14 +486,8 @@ pub fn shared_specs() -> Vec<KernelSpec> {
             doc: "Mean absolute error loss reduction: mean(|pred - target|).",
             buffers: vec![read_f32("x0"), read_f32("x1"), write_f32("y0")],
             params: vec![],
-            kind: KernelKind::BlockReduceMean {
-                map_stmts: vec![
-                    let_f32("p", load("x0")),
-                    let_f32("t", load("x1")),
-                    check_finite(var("p")),
-                    check_finite(var("t")),
-                ],
-                term: unary(Abs, binary(Sub, var("p"), var("t"))),
+            kind: KernelKind::BlockReduceMaxScaledMean {
+                loss: ScaledLossKind::L1,
             },
             targets: TargetMask::ALL,
         },
@@ -532,24 +530,8 @@ pub fn shared_specs() -> Vec<KernelSpec> {
             doc: "Huber loss reduction with threshold delta > 0.",
             buffers: vec![read_f32("x0"), read_f32("x1"), write_f32("y0")],
             params: vec![param_f32("delta")],
-            kind: KernelKind::BlockReduceMean {
-                map_stmts: vec![
-                    let_f32("p", load("x0")),
-                    let_f32("t", load("x1")),
-                    check_finite(var("p")),
-                    check_finite(var("t")),
-                    let_f32("a", unary(Abs, binary(Sub, var("p"), var("t")))),
-                    let_f32("dd", param("delta")),
-                ],
-                term: select(
-                    binary(Le, var("a"), var("dd")),
-                    binary(Mul, f32_lit(0.5), binary(Mul, var("a"), var("a"))),
-                    binary(
-                        Mul,
-                        var("dd"),
-                        binary(Sub, var("a"), binary(Mul, f32_lit(0.5), var("dd"))),
-                    ),
-                ),
+            kind: KernelKind::BlockReduceMaxScaledMean {
+                loss: ScaledLossKind::Huber,
             },
             targets: TargetMask::ALL,
         },

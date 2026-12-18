@@ -397,6 +397,97 @@ fn conv3d_recurrent_dropout_and_losses_execute_through_bridge() {
 }
 
 #[test]
+fn onednn_kldiv_loss_fails_closed_under_exact_and_allows_fast() {
+    let budget = Budget::new(1 << 20);
+    let reg = registry_with_onednn();
+    let lp0 = -0.75f32;
+    let lp1 = -1.203_972_8f32;
+    let log_p = Tensor::from_f32(&[lp0, lp1], &[2], &budget).unwrap();
+    let target = Tensor::from_f32(&[0.4, 0.6], &[2], &budget).unwrap();
+    let spec = OpSpec::KlDivLoss {
+        reduction: LossReduction::Sum,
+        log_target: false,
+    };
+
+    // Default dispatch uses Numerics::Exact and must fail closed with Unsupported.
+    let err_default = reg
+        .dispatch(
+            BackendId::Cpu,
+            &budget,
+            &spec,
+            &[log_p.clone(), target.clone()],
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err_default,
+        OjasError::Unsupported {
+            op: "op_registry::kl_div_loss",
+            ..
+        }
+    ));
+
+    // Explicit Numerics::Exact must also fail closed with Unsupported.
+    let err_exact = reg
+        .dispatch_with_numerics(
+            BackendId::Cpu,
+            &budget,
+            Numerics::Exact,
+            &spec,
+            &[log_p.clone(), target.clone()],
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err_exact,
+        OjasError::Unsupported {
+            op: "op_registry::kl_div_loss",
+            ..
+        }
+    ));
+
+    // Numerics::Fast succeeds and uses deterministic ojas_core::ln_f64 / exp_f64.
+    let fast_linear = reg
+        .dispatch_with_numerics(
+            BackendId::Cpu,
+            &budget,
+            Numerics::Fast,
+            &spec,
+            &[log_p.clone(), target],
+        )
+        .unwrap();
+    let t0_lin = f64::from(0.4f32);
+    let t1_lin = f64::from(0.6f32);
+    let want_linear = (t0_lin * (ojas_core::ln_f64(t0_lin) - f64::from(lp0))
+        + t1_lin * (ojas_core::ln_f64(t1_lin) - f64::from(lp1))) as f32;
+    assert_eq!(
+        fast_linear.outputs[0].to_f32_vec().unwrap()[0].to_bits(),
+        want_linear.to_bits()
+    );
+
+    let log_target = Tensor::from_f32(&[-0.916_290_7, -0.510_825_6], &[2], &budget).unwrap();
+    let fast_log = reg
+        .dispatch_with_numerics(
+            BackendId::Cpu,
+            &budget,
+            Numerics::Fast,
+            &OpSpec::KlDivLoss {
+                reduction: LossReduction::Mean,
+                log_target: true,
+            },
+            &[log_p, log_target],
+        )
+        .unwrap();
+    let t0 = f64::from(-0.916_290_7f32);
+    let t1 = f64::from(-0.510_825_6f32);
+    let want_log = ((ojas_core::exp_f64(t0) * (t0 - f64::from(lp0))
+        + ojas_core::exp_f64(t1) * (t1 - f64::from(lp1)))
+        / 2.0) as f32;
+    assert_eq!(
+        fast_log.outputs[0].to_f32_vec().unwrap()[0].to_bits(),
+        want_log.to_bits()
+    );
+}
+
+#[test]
 fn onednn_bce_loss_fails_closed_under_exact_and_allows_fast() {
     let budget = Budget::new(1 << 20);
     let reg = registry_with_onednn();
@@ -456,7 +547,7 @@ fn onednn_bce_loss_fails_closed_under_exact_and_allows_fast() {
 }
 
 #[test]
-fn onednn_kldiv_loss_fails_closed_under_exact_and_allows_fast() {
+fn onednn_kldiv_loss_elementwise_exact_guard_and_fast_parity() {
     let budget = Budget::new(1 << 20);
     let reg = registry_with_onednn();
     let log_p_vals = [-0.7f32, -1.25, -0.35, -2.1];

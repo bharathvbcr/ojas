@@ -150,7 +150,7 @@ pub const WGPU_TOPK_MAX_K: usize = 1024;
 /// One fault bit per op, by index. The fault words hold a 224-bit mask
 /// ([`FAULT_OPS`]); `OP_NAMES` may grow to that many, and the build refuses
 /// more.
-const OP_NAMES: [&str; 151] = [
+const OP_NAMES: [&str; 154] = [
     "embedding_forward",
     "embedding_backward",
     "linear_forward",
@@ -302,6 +302,9 @@ const OP_NAMES: [&str; 151] = [
     "nll_loss_forward",
     "nll_loss_backward",
     "paged_kv_copy_blocks",
+    "log_sigmoid_forward",
+    "log_sigmoid_backward",
+    "cached_attention_masked_forward",
 ];
 
 const _: () = assert!(
@@ -473,6 +476,9 @@ const KL_B: Op = Op(147);
 const NLL_F: Op = Op(148);
 const NLL_B: Op = Op(149);
 const PAGED_KVCB: Op = Op(150);
+const LOG_SIGMOID_F: Op = Op(151);
+const LOG_SIGMOID_B: Op = Op(152);
+const CACHED_ATTN_MASKED: Op = Op(153);
 
 const fn k(module: WgslModule, entry: &'static str, slots: &'static [Slot]) -> Kernel {
     Kernel {
@@ -727,6 +733,26 @@ const EXACT_SDPA_FWD: Kernel = k(
     "exact_sdpa_fwd",
     &[R(2), R(3), R(4), W(5), W(6)],
 );
+const EXACT_SDPA_BWD_DELTA: Kernel = k(
+    WgslModule::Exact,
+    "exact_sdpa_bwd_delta",
+    &[R(2), R(3), W(5)],
+);
+const EXACT_SDPA_BWD_DQ: Kernel = k(
+    WgslModule::Exact,
+    "exact_sdpa_bwd_dq",
+    &[R(2), R(3), R(4), R(11), R(12), R(13), W(5)],
+);
+const EXACT_SDPA_BWD_DK: Kernel = k(
+    WgslModule::Exact,
+    "exact_sdpa_bwd_dk",
+    &[R(2), R(3), R(4), R(11), R(12), R(13), W(5)],
+);
+const EXACT_SDPA_BWD_DV: Kernel = k(
+    WgslModule::Exact,
+    "exact_sdpa_bwd_dv",
+    &[R(2), R(3), R(11), R(12), W(5)],
+);
 const EXACT_CE_FWD_ROWS: Kernel = k(WgslModule::Exact, "exact_ce_fwd_rows", &[R(2), R(8), W(5)]);
 const EXACT_CE_FWD_MEAN: Kernel = k(WgslModule::Exact, "exact_ce_fwd_mean", &[R(2), W(5)]);
 const EXACT_CE_BWD: Kernel = k(WgslModule::Exact, "exact_ce_bwd", &[R(2), R(8), W(5)]);
@@ -888,6 +914,18 @@ fn bind(op: Op, job: &mut Job<'_>, a: &In<'_>) -> Result<View, OjasError> {
         ));
     }
     view_at(job, a.buf.raw()?, off as u64, a.elems)
+}
+
+fn bool_words(op: Op, job: &mut Job<'_>, a: &In<'_>) -> Result<View, OjasError> {
+    let off = a.t.byte_offset();
+    if !off.is_multiple_of(4) {
+        return Err(shape(
+            op,
+            format!("bool mask byte_offset {off} is not 4-byte aligned"),
+        ));
+    }
+    let words = a.elems.div_ceil(4);
+    view_at(job, a.buf.raw()?, off as u64, words)
 }
 
 /// The words holding `a`'s bf16 elements, and the half (0 low, 1 high) of the
@@ -3484,6 +3522,8 @@ pub const WGPU_SUPPORTED_OPS: &[&str] = &[
     "l1_loss_backward",
     "huber_loss_forward",
     "huber_loss_backward",
+    "log_sigmoid_forward",
+    "log_sigmoid_backward",
     "bce_loss_forward",
     "bce_loss_backward",
     "bce_loss_with_opts_forward",
@@ -3527,6 +3567,7 @@ pub const WGPU_SUPPORTED_OPS: &[&str] = &[
     "adamw_step_scaled",
     "linear_cross_entropy_mean",
     "cached_attention_forward",
+    "cached_attention_masked_forward",
     "kv_cache_write",
     "paged_kv_cache_write",
     "paged_kv_copy_blocks",
@@ -3568,6 +3609,7 @@ pub const WGPU_EXACT_OPS: &[&str] = &[
     "softmax_forward",
     "softmax_backward",
     "causal_sdpa_forward",
+    "causal_sdpa_backward",
     "cross_entropy_mean_forward",
     "cross_entropy_mean_backward",
     "silu_forward",
@@ -4824,8 +4866,98 @@ impl BackendModule for WgpuBackend {
         grad_output: &Tensor,
         window: Option<usize>,
     ) -> Result<(Tensor, Tensor, Tensor), OjasError> {
-        self.require_exact("causal_sdpa_backward")?;
         let d = causal_sdpa_backward_dims(q, k, v, output, lse, grad_output, window)?;
+        if self.numerics == Numerics::Exact {
+            let op = SDPA_B;
+            let qv = self.placed(op, q)?;
+            let kv = self.placed(op, k)?;
+            let vv = self.placed(op, v)?;
+            let ov = self.placed(op, output)?;
+            let lv = self.placed(op, lse)?;
+            let gyv = self.placed(op, grad_output)?;
+            let (gq, gqb) = self.out(op, qv.shape())?;
+            let (gk, gkb) = self.out(op, kv.shape())?;
+            let (gv, gvb) = self.out(op, vv.shape())?;
+            if d.batch == 0 || d.seq == 0 || d.head_dim == 0 {
+                return Ok((gq, gk, gv));
+            }
+            let total_heads = d
+                .batch
+                .checked_mul(d.heads)
+                .ok_or_else(|| overflow(op, "exact sdpa bwd total heads"))?;
+            let total_kv_heads = d
+                .batch
+                .checked_mul(d.kv_heads)
+                .ok_or_else(|| overflow(op, "exact sdpa bwd total kv heads"))?;
+            let total_q_rows = total_heads
+                .checked_mul(d.seq)
+                .ok_or_else(|| overflow(op, "exact sdpa bwd total q rows"))?;
+            let total_kv_rows = total_kv_heads
+                .checked_mul(d.seq)
+                .ok_or_else(|| overflow(op, "exact sdpa bwd total kv rows"))?;
+            let q_grid = self.lanes(total_q_rows)?;
+            let kv_grid = self.lanes(total_kv_rows)?;
+            let (_delta, deltab) = self.out(op, &[d.batch, d.heads, d.seq])?;
+            let mut job = self.job(op);
+            let qb = bind(op, &mut job, &qv)?;
+            let kb = bind(op, &mut job, &kv)?;
+            let vb = bind(op, &mut job, &vv)?;
+            let ob = bind(op, &mut job, &ov)?;
+            let lb = bind(op, &mut job, &lv)?;
+            let gyb = bind(op, &mut job, &gyv)?;
+            let win = window.unwrap_or(0);
+            let scale = sdpa_scale(u(op, d.head_dim)?)?;
+            job.dispatch(
+                &EXACT_SDPA_BWD_DELTA,
+                &[u(op, total_q_rows)?, u(op, d.head_dim)?],
+                &[&gyb, &ob, &deltab],
+                q_grid,
+            )?;
+            job.dispatch(
+                &EXACT_SDPA_BWD_DQ,
+                &[
+                    u(op, total_heads)?,
+                    u(op, d.seq)?,
+                    u(op, d.head_dim)?,
+                    scale.to_bits(),
+                    u(op, d.kv_heads)?,
+                    u(op, d.heads)?,
+                    u(op, win)?,
+                ],
+                &[&qb, &kb, &vb, &gyb, &lb, &deltab, &gqb],
+                q_grid,
+            )?;
+            job.dispatch(
+                &EXACT_SDPA_BWD_DK,
+                &[
+                    u(op, total_kv_heads)?,
+                    u(op, d.seq)?,
+                    u(op, d.head_dim)?,
+                    scale.to_bits(),
+                    u(op, d.kv_heads)?,
+                    u(op, d.heads)?,
+                    u(op, win)?,
+                ],
+                &[&qb, &kb, &vb, &gyb, &lb, &deltab, &gkb],
+                kv_grid,
+            )?;
+            job.dispatch(
+                &EXACT_SDPA_BWD_DV,
+                &[
+                    u(op, total_kv_heads)?,
+                    u(op, d.seq)?,
+                    u(op, d.head_dim)?,
+                    scale.to_bits(),
+                    u(op, d.kv_heads)?,
+                    u(op, d.heads)?,
+                    u(op, win)?,
+                ],
+                &[&qb, &kb, &gyb, &lb, &gvb],
+                kv_grid,
+            )?;
+            job.commit()?;
+            return Ok((gq, gk, gv));
+        }
         self.sdpa_backward(SDPA_B, d, window, [q, k, v, output, lse, grad_output])
     }
 
@@ -5779,6 +5911,65 @@ impl BackendModule for WgpuBackend {
         Ok(y)
     }
 
+    fn cached_attention_masked_forward(
+        &self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        kv_len: usize,
+        window: Option<usize>,
+        mask: Option<&Tensor>,
+    ) -> Result<Tensor, OjasError> {
+        let op = CACHED_ATTN_MASKED;
+        self.require_exact(op.name())?;
+        let (dims, _) = ojas_core::shapes::cached_attention_masked_dims(
+            q, k_cache, v_cache, kv_len, window, mask,
+        )?;
+        let Some(mask_t) = mask else {
+            return self.cached_attention_forward(q, k_cache, v_cache, kv_len, window);
+        };
+        let _ = self.placed(op, q)?;
+        let _ = self.placed(op, k_cache)?;
+        let _ = self.placed(op, v_cache)?;
+        let _ = self.placed(op, mask_t)?;
+        if kv_len > dims.capacity {
+            return Err(OjasError::Unsupported {
+                op: "cached_attention_masked_forward",
+                detail: "wgpu cached_attention_masked_forward requires kv_len <= capacity"
+                    .to_string(),
+            });
+        }
+        let (k_f32, v_f32) = match k_cache.dtype() {
+            DType::F32 => (k_cache.clone(), v_cache.clone()),
+            DType::Bf16 => (self.to_f32(k_cache)?, self.to_f32(v_cache)?),
+            other => {
+                return Err(OjasError::Unsupported {
+                    op: "cached_attention_masked_forward",
+                    detail: format!(
+                        "wgpu cached_attention_masked_forward does not support {other:?} cache"
+                    ),
+                });
+            }
+        };
+        let k_seq = self.slice(&k_f32, 1, 0, kv_len)?;
+        let v_seq = self.slice(&v_f32, 1, 0, kv_len)?;
+        let q_bhtd = self.permute(q, &[0, 2, 1, 3])?;
+        let k_bhtd = self.permute(&k_seq, &[0, 2, 1, 3])?;
+        let v_bhtd = self.permute(&v_seq, &[0, 2, 1, 3])?;
+        let out_bhtd = self.attention_forward(
+            &q_bhtd,
+            &k_bhtd,
+            &v_bhtd,
+            AttentionOpts {
+                causal: true,
+                window: dims.window,
+                mask: Some(mask_t),
+                ..Default::default()
+            },
+        )?;
+        self.permute(&out_bhtd, &[0, 2, 1, 3])
+    }
+
     fn dequant_affine_bf16(
         &self,
         packed: &Tensor,
@@ -6460,6 +6651,20 @@ impl BackendModule for WgpuBackend {
     ) -> Result<Tensor, OjasError> {
         self.require_exact("huber_loss_backward")?;
         self.huber_loss_backward_impl(pred, target, delta)
+    }
+
+    fn log_sigmoid_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.require_exact("log_sigmoid_forward")?;
+        self.log_sigmoid_forward_impl(input)
+    }
+
+    fn log_sigmoid_backward(
+        &self,
+        input: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.require_exact("log_sigmoid_backward")?;
+        self.log_sigmoid_backward_impl(input, grad_output)
     }
 
     fn bce_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
