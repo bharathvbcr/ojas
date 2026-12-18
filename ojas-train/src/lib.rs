@@ -46,15 +46,16 @@ pub mod prelude {
     pub use crate::dpo::{train_dpo, DpoConfig, DpoObjective, DpoPairInput, DpoStepMetrics};
     pub use crate::lappi::recipe::{EntryHyper, OptimizerRecipe};
     pub use crate::lappi::schedule::{
-        Decay, LrSchedule, PlateauMode, ReduceOnPlateau, ReduceOnPlateauConfig, ScheduleError,
-        ThresholdMode,
+        Decay, DecayJson, LrSchedule, LrScheduleJson, PlateauMode, ReduceOnPlateau,
+        ReduceOnPlateauConfig, ScheduleError, ThresholdMode,
     };
     pub use crate::lappi::step::{
-        AdamWHyper, BankMode, ParamSpec, SequenceJob, StepError, StepProvider, StorageDtype,
+        BankMode, ParamSpec, SequenceJob, StepError, StepProvider, StorageDtype,
     };
     pub use crate::lappi::trainer::{
-        train, CheckpointPolicy, EtaRule, Hooks, Objective, Progress, ResumeState, StepRecord,
-        Termination, TrainConfig, TrainError, TrainResult,
+        train, CheckpointPolicy, EtaRule, Hooks, LappiTrainConfig, Objective, Progress,
+        ResumeState, StepRecord, Termination, TrainError, TrainResult,
     };
     pub use crate::sha256;
+    pub use ojas_core::AdamWConfig;
 }

@@ -10,8 +10,8 @@
 use std::path::PathBuf;
 
 use crate::lappi::step::{
-    AdamWHyper, BankMode, CheckpointContext, PreferencePairJob, RowTargets, SequenceJob, StepError,
-    StepProvider,
+    AdamWConfig, BankMode, CheckpointContext, PreferencePairJob, RowTargets, SequenceJob,
+    StepError, StepProvider,
 };
 
 /// Hyperparameters and loop controls for [`DpoObjective`] and [`train_dpo`].
@@ -359,11 +359,12 @@ impl DpoObjective {
         };
 
         let n_trainable = provider.parameters().iter().filter(|p| p.trainable).count();
-        let hyper = AdamWHyper {
+        let hyper = AdamWConfig {
             lr: self.config.lr,
             beta1: self.config.beta1,
             beta2: self.config.beta2,
             eps: self.config.eps,
+            weight_decay: self.config.weight_decay,
             grad_scale,
         };
         let lr_scale = vec![1.0f64; n_trainable];
@@ -529,7 +530,7 @@ mod tests {
 
         fn adamw_step(
             &mut self,
-            hyper: &AdamWHyper,
+            hyper: &AdamWConfig,
             step: u64,
             lr_scale: &[f64],
             weight_decay: &[f64],

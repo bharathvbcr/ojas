@@ -1,0 +1,22 @@
+# gusset-bench: v1
+# gusset-bench-recorded: 2026-10-10T17:16:00Z
+# gusset-bench-host: Bharaths-MacBook-Pro.local
+# gusset-bench-uname: Darwin 27.0.0 arm64
+# gusset-bench-package: bench/seed/go .
+# gusset-bench-arms: ThreadPressure/10000000it/RawCgo
+# gusset-bench-benchtime: 5x
+# gusset-bench-count: 1
+# gusset-bench-cpu: default
+# gusset-bench-cpu-idle-before: 83.14
+# gusset-bench-cpu-idle-after: 64.49
+# gusset-bench-min-idle: 60
+# gusset-bench-exclusive: yes
+# ffibench.test
+ld: warning: ignoring duplicate libraries: '-ldl', '-lm', '-lpthread'
+goos: darwin
+goarch: arm64
+pkg: ffibench
+cpu: Apple M5 Pro
+BenchmarkThreadPressure/10000000it-7105us/RawCgo/conc512-18         	       5	 246966775 ns/op	         6.000 peakDthreads	       123.0 peakThreads	  101308 B/op	     719 allocs/op
+PASS
+ok  	ffibench	1.634s

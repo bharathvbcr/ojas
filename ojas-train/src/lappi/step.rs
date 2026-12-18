@@ -8,7 +8,7 @@
 
 pub use ojas_core::step::{
     accumulate_rows, check_batch, check_batch_request, check_per_entry, refuse_lr_scale,
-    AdamWHyper, BankMode, CheckpointContext, HiddenGrad, PackedSequenceJob, ParamSpec,
+    AdamWConfig, BankMode, CheckpointContext, HiddenGrad, PackedSequenceJob, ParamSpec,
     PreferencePairJob, PreferencePairMetrics, RowBatch, RowTargets, SequenceJob, StepError,
     StepProvider, StorageDtype,
 };

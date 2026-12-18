@@ -18,7 +18,7 @@ use ojas_model::qwen35::adapters::BaseIdentity;
 use ojas_model::qwen35::{DeviceHooks, LoraInit, OpenConfig, TapeStepProvider};
 use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
 use ojas_train::lappi::step::{
-    AdamWHyper, BankMode, PreferencePairJob, RowTargets, SequenceJob, StepError, StepProvider,
+    AdamWConfig, BankMode, PreferencePairJob, RowTargets, SequenceJob, StepError, StepProvider,
 };
 use qwen35_common::lora::{config, fixture_sites, lora_file, targets};
 use qwen35_common::*;
@@ -125,11 +125,12 @@ fn reference_log_probs_uses_frozen_base_and_is_invariant_across_lora_steps() {
     assert_eq!(m1.ref_rejected_logp.to_bits(), ref_r_before.to_bits());
 
     let n_trainable = provider.parameters().iter().filter(|p| p.trainable).count();
-    let hyper = AdamWHyper {
+    let hyper = AdamWConfig {
         lr: 1e-2,
         beta1: 0.9,
         beta2: 0.999,
         eps: 1e-8,
+        weight_decay: 0.0,
         grad_scale: 1.0,
     };
     provider
