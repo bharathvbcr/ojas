@@ -408,11 +408,7 @@ fn silu_forward_fast(
         Ok(buf) => buf,
         Err(ojas_simd::SimdError::ReserveFailed { .. }) => {
             drop(reservation);
-            return Err(OjasError::CapacityExceeded {
-                requested: bytes,
-                cap: budget.cap_bytes(),
-                live: budget.live_bytes()?,
-            });
+            return Err(OjasError::capacity_exceeded(bytes, budget.cap_bytes(), budget.live_bytes()?));
         }
         Err(err) => {
             drop(reservation);
@@ -1267,11 +1263,7 @@ fn overlapped_fast_gate(
         let mut dst = Vec::new();
         if dst.try_reserve_exact(full).is_err() {
             drop(y_reservation);
-            return Err(OjasError::CapacityExceeded {
-                requested: y_bytes,
-                cap: budget.cap_bytes(),
-                live: budget.live_bytes()?,
-            });
+            return Err(OjasError::capacity_exceeded(y_bytes, budget.cap_bytes(), budget.live_bytes()?));
         }
 
         let shared = Arc::new(attn_tensor.clone());
