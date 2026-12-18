@@ -56,6 +56,8 @@ jobs:
         run: |
           ./scripts/check_skips_test.sh
           ./scripts/check_skips.sh guard
+      - name: Deny policy merger self-test
+        run: ./ci/merge_deny_test.sh
       - name: fmt
         run: ./scripts/fmt_check.sh
       - name: Generated GPU kernels are fresh (ojas-kernelgen --check)
@@ -167,7 +169,10 @@ jobs:
           cache: false
       - name: capabilities.json matches Cargo metadata and Rust source
         run: cargo run -p xtask -- doc-parity --check
-      - name: rustdoc (deny warnings and missing_docs)
+      - name: rustdoc (deny warnings and missing_docs on macOS)
+        # Linux rustdoc runs in the dedicated reusable `rustdoc` job; keep
+        # macOS here so Metal and extensions/tessl docs are also checked.
+        if: runner.os == 'macOS'
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --no-deps

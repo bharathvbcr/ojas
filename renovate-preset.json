@@ -1,6 +1,6 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "description": "Shared Renovate preset for bharathvbcr repositories (ojas, ojas-cuda, gusset, sparsl, tessl)",
+  "description": "Shared Renovate preset for bharathvbcr repositories (ojas with in-tree tessl/gusset, ojas-cuda, sparsl)",
   "extends": [
     "config:recommended",
     "helpers:pinGitHubActionDigests"

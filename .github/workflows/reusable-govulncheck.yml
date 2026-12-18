@@ -27,18 +27,6 @@ on:
         description: Pinned govulncheck version
         type: string
         default: 'v1.9.0'
-      checkout-gusset:
-        description: Check out bharathvbcr/gusset beside the calling repository
-        type: boolean
-        default: false
-      gusset-ref:
-        description: Git ref for gusset sibling checkout
-        type: string
-        default: main
-      gusset-path:
-        description: Checkout path for gusset sibling
-        type: string
-        default: code/devtools/gusset
 
 permissions:
   contents: read
@@ -52,14 +40,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: ${{ inputs.checkout-path }}
-          persist-credentials: false
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: ${{ inputs.checkout-gusset }}
-        with:
-          repository: bharathvbcr/gusset
-          ref: ${{ inputs.gusset-ref }}
-          path: ${{ inputs.gusset-path }}
           persist-credentials: false
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
@@ -85,14 +65,20 @@ jobs:
           set -euo pipefail
           govulncheck -version
           rc=0
+          count=0
           while IFS= read -r dir; do
             dir="${dir#"${dir%%[![:space:]]*}"}"
             dir="${dir%"${dir##*[![:space:]]}"}"
             [[ -z "$dir" || "$dir" == \#* ]] && continue
+            count=$((count + 1))
             echo "::group::govulncheck ($dir)"
             if ! (cd "$dir" && govulncheck ./...); then
               rc=1
             fi
             echo "::endgroup::"
           done <<< "$MODULE_DIRS"
+          if (( count == 0 )); then
+            echo "::error::module-dirs must contain at least one non-comment Go module directory" >&2
+            exit 1
+          fi
           exit "$rc"

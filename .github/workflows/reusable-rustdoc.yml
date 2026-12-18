@@ -51,30 +51,6 @@ on:
         description: Checkout path for ojas sibling
         type: string
         default: code/research/ojas
-      checkout-gusset:
-        description: Check out bharathvbcr/gusset beside the calling repository
-        type: boolean
-        default: false
-      gusset-ref:
-        description: Git ref for gusset sibling checkout
-        type: string
-        default: main
-      gusset-path:
-        description: Checkout path for gusset sibling
-        type: string
-        default: code/devtools/gusset
-      checkout-tessl:
-        description: Check out bharathvbcr/tessl beside the calling repository
-        type: boolean
-        default: false
-      tessl-ref:
-        description: Git ref for tessl sibling checkout
-        type: string
-        default: main
-      tessl-path:
-        description: Checkout path for tessl sibling
-        type: string
-        default: code/research/tessl
       checkout-lappi:
         description: Check out bharathvbcr/Lappi-decision beside the calling repository
         type: boolean
@@ -144,22 +120,6 @@ jobs:
           path: ${{ inputs.ojas-path }}
           persist-credentials: false
 
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: ${{ inputs.checkout-gusset }}
-        with:
-          repository: bharathvbcr/gusset
-          ref: ${{ inputs.gusset-ref }}
-          path: ${{ inputs.gusset-path }}
-          persist-credentials: false
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: ${{ inputs.checkout-tessl }}
-        with:
-          repository: bharathvbcr/tessl
-          ref: ${{ inputs.tessl-ref }}
-          path: ${{ inputs.tessl-path }}
-          persist-credentials: false
-
       - name: Resolve Lappi-decision pin file
         if: ${{ inputs.checkout-lappi && inputs.lappi-pin-file != '' }}
         id: lappi_pin
@@ -209,14 +169,26 @@ jobs:
           FLOCK_PATH: ${{ inputs.flock-path }}
           GATE_WAIT_S: ${{ inputs.gate-wait-s }}
           WORK_TIMEOUT: ${{ inputs.work-timeout }}
+          TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
         run: |
           set -euo pipefail
+          parse_duration_s() {
+            local raw="$1"
+            case "$raw" in
+              *h) echo $(( ${raw%h} * 3600 )) ;;
+              *m) echo $(( ${raw%m} * 60 )) ;;
+              *s) echo $(( ${raw%s} )) ;;
+              *)  echo $(( raw )) ;;
+            esac
+          }
           run_docs() {
             local rc=0
+            local count=0
             while IFS= read -r line; do
               line="${line#"${line%%[![:space:]]*}"}"
               line="${line%"${line##*[![:space:]]}"}"
               [[ -z "$line" || "$line" == \#* ]] && continue
+              count=$((count + 1))
               # Word-splitting is intentional for cargo doc flags.
               # shellcheck disable=SC2086
               echo "::group::cargo doc --no-deps $line"
@@ -225,14 +197,28 @@ jobs:
               fi
               echo "::endgroup::"
             done <<< "$DOC_ARGS_LIST"
+            if (( count == 0 )); then
+              echo "::error::doc-args-list must contain at least one non-comment argument line" >&2
+              return 1
+            fi
             return "$rc"
           }
           if [[ -n "$FLOCK_PATH" ]]; then
+            work_s=$(parse_duration_s "$WORK_TIMEOUT")
+            max_wait_s=$(( TIMEOUT_MINUTES * 60 - work_s - 120 ))
+            if (( max_wait_s < 60 )); then
+              max_wait_s=60
+            fi
+            effective_wait_s="$GATE_WAIT_S"
+            if (( effective_wait_s > max_wait_s )); then
+              echo "::warning::Capping gate-wait-s from ${GATE_WAIT_S}s to ${max_wait_s}s to fit within timeout-minutes (${TIMEOUT_MINUTES}m) minus work-timeout (${WORK_TIMEOUT})"
+              effective_wait_s="$max_wait_s"
+            fi
             export DOC_ARGS_LIST
             export -f run_docs
             rc=0
-            flock -o -w "$GATE_WAIT_S" -E 75 "$FLOCK_PATH" timeout -k 60 "$WORK_TIMEOUT" bash -c 'run_docs' || rc=$?
-            [ "$rc" != 75 ] || echo "::error::$FLOCK_PATH was not free within $GATE_WAIT_S s; rustdoc did not run"
+            flock -o -w "$effective_wait_s" -E 75 "$FLOCK_PATH" timeout -k 60 "$WORK_TIMEOUT" bash -c 'run_docs' || rc=$?
+            [ "$rc" != 75 ] || echo "::error::$FLOCK_PATH was not free within $effective_wait_s s; rustdoc did not run"
             [ "$rc" != 124 ] || echo "::error::rustdoc exceeded its work budget ($WORK_TIMEOUT)"
             exit "$rc"
           else

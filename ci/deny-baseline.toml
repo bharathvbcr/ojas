@@ -1,9 +1,10 @@
 # Canonical cargo-deny baseline policy shared across bharathvbcr Rust repositories
-# (ojas, ojas-cuda, gusset, sparsl, tessl).
+# (ojas with in-tree extensions/tessl and ffi/gusset, plus external ojas-cuda and sparsl).
 #
-# Repositories with repo-specific exceptions (for example, gusset's libfuzzer-sys
-# NCSA exception) supply a small overlay file merged on top of this baseline by
-# ci/merge_deny.py in reusable-cargo-deny.yml.
+# Repositories with repo-specific exceptions supply a small additive overlay file
+# (allowing only [[licenses.exceptions]], [[licenses.clarify]], [[bans.skip]], and
+# [[bans.skip-tree]]) merged on top of this baseline by ci/merge_deny.sh in
+# reusable-cargo-deny.yml.
 
 [graph]
 all-features = true
