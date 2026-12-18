@@ -181,6 +181,7 @@ impl Device {
             radius: 0,
             dead_rows: false,
             bias_grad: bias.is_some(),
+            allow_neg_inf_bias: false,
         };
         tweak(&mut geom);
         let outs = match self.w.run(Cmd::AttnBwd {

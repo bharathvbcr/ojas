@@ -137,10 +137,13 @@ fn the_call_table_covers_every_op() {
     // refuses the whole batch); `grad_scaler_unscale_check` as
     // `check_grads_finite` is (refused before any grad is scaled). None is
     // called by `Trainer::step` (only `ojas-nn`'s optimizers call them), so
-    // none is a commit op that must run after a cancel.
+    // none is a commit op that must run after a cancel. 189 since
+    // `cached_attention_forward_with_bias`: a compute op named nowhere in
+    // this file, so it is polled like `cached_attention_forward` and
+    // `refused` rises by one.
     assert_eq!(
         ops.len(),
-        188,
+        189,
         "op count changed: pin the new op's admission"
     );
 }
@@ -237,11 +240,12 @@ fn a_tripped_gate_refuses_polling_ops_without_repolling_and_keeps_commit_ops_ope
         assert_eq!(was_refused, !uninterruptible, "{name}: {r}");
         refused += usize::from(was_refused);
     }
-    // 188 ops (including `execute_ir` from #230 and the nine ops from #227):
-    // outside commit phase `download` and `lend_host` poll before `adamw_step`
-    // latches commit phase, while `sync` runs after `adamw_step` so it stays
-    // uninterruptible -> 188 - 3 = 185 refused in this sweep order.
-    assert_eq!(refused, 185);
+    // 189 ops (including `execute_ir` from #230, the nine ops from #227, and
+    // `cached_attention_forward_with_bias`): outside commit phase `download`
+    // and `lend_host` poll before `adamw_step` latches commit phase, while
+    // `sync` runs after `adamw_step` so it stays uninterruptible ->
+    // 189 - 3 = 186 refused in this sweep order.
+    assert_eq!(refused, 186);
     assert_eq!(
         polls.load(Ordering::SeqCst),
         1,

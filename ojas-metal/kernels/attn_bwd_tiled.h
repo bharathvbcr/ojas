@@ -69,6 +69,7 @@ using namespace mpp::tensor_ops;
 #define AGB_LENS 4u
 #define AGB_DEAD_ROWS 8u
 #define AGB_BF16_ACCUM 16u
+#define AGB_ALLOW_NEG_INF_BIAS 32u
 
 #ifndef OJAS_BF16_DEFINED
 #define OJAS_BF16_DEFINED
@@ -215,6 +216,7 @@ inline void agb_dq_body(
     const uint len = agb_len(m, lens, b);
     const bool biased = (m.flags & AGB_BIAS) != 0u;
     const bool bf16_acc = (m.flags & AGB_BF16_ACCUM) != 0u;
+    const bool allow_neg_inf = (m.flags & AGB_ALLOW_NEG_INF_BIAS) != 0u;
     uint k_lo, k_hi;
     agb_block_keys(m, len, q0, nq, k_lo, k_hi);
 
@@ -250,20 +252,23 @@ inline void agb_dq_body(
                     const uint lo = lo_reg[e], hi = hi_reg[e];
                     const uint kj = kb + c;
                     if (kj >= lo && kj < hi) {
-                        const ulong q_at = base + (ulong)(q0 + rr) * D;
-                        const ulong k_at = kv_base + (ulong)kj * D;
-                        float dot_s = 0.0f;
-                        float dot_dp = 0.0f;
-                        for (uint d = 0u; d < D; ++d) {
-                            dot_s = ojas_bf16(dot_s + ojas_bf16(ojas_bf16(Q[q_at + d]) * ojas_bf16(K[k_at + d])));
-                            dot_dp = ojas_bf16(dot_dp + ojas_bf16(ojas_bf16(dO[q_at + d]) * ojas_bf16(V[k_at + d])));
+                        const float bv = biased ? bias[agb_bias_row(m, bd, b, h, q0 + rr) + kj] : 0.0f;
+                        if (!(biased && allow_neg_inf && isinf(bv) && bv < 0.0f)) {
+                            const ulong q_at = base + (ulong)(q0 + rr) * D;
+                            const ulong k_at = kv_base + (ulong)kj * D;
+                            float dot_s = 0.0f;
+                            float dot_dp = 0.0f;
+                            for (uint d = 0u; d < D; ++d) {
+                                dot_s = ojas_bf16(dot_s + ojas_bf16(ojas_bf16(Q[q_at + d]) * ojas_bf16(K[k_at + d])));
+                                dot_dp = ojas_bf16(dot_dp + ojas_bf16(ojas_bf16(dO[q_at + d]) * ojas_bf16(V[k_at + d])));
+                            }
+                            float s = ojas_bf16(dot_s * ojas_bf16(scale));
+                            if (biased) {
+                                s = ojas_bf16(s + ojas_bf16(bv));
+                            }
+                            const float p = ojas_bf16(precise::exp(s - lse_row[rr]));
+                            ds = ojas_bf16(ojas_bf16(scale) * ojas_bf16(p * ojas_bf16(dot_dp - ojas_bf16(d_row[rr]))));
                         }
-                        float s = ojas_bf16(dot_s * ojas_bf16(scale));
-                        if (biased) {
-                            s = ojas_bf16(s + ojas_bf16(bias[agb_bias_row(m, bd, b, h, q0 + rr) + kj]));
-                        }
-                        const float p = ojas_bf16(precise::exp(s - lse_row[rr]));
-                        ds = ojas_bf16(ojas_bf16(scale) * ojas_bf16(p * ojas_bf16(dot_dp - ojas_bf16(d_row[rr]))));
                     }
                 }
                 S[i] = ds;
@@ -324,10 +329,13 @@ inline void agb_dq_body(
                 const uint lo = lo_reg[e], hi = hi_reg[e];
                 const uint kj = kb + c;
                 if (kj >= lo && kj < hi) {
-                    float s = S[i] * scale;
-                    if (biased) { s += bias[agb_bias_row(m, bd, b, h, q0 + rr) + kj]; }
-                    const float p = precise::exp(s - lse_row[rr]);
-                    ds = scale * (p * (dP[i] - d_row[rr]));
+                    const float bv = biased ? bias[agb_bias_row(m, bd, b, h, q0 + rr) + kj] : 0.0f;
+                    if (!(biased && allow_neg_inf && isinf(bv) && bv < 0.0f)) {
+                        float s = S[i] * scale;
+                        if (biased) { s += bv; }
+                        const float p = precise::exp(s - lse_row[rr]);
+                        ds = scale * (p * (dP[i] - d_row[rr]));
+                    }
                 }
             }
             S[i] = ds;
@@ -364,6 +372,7 @@ inline void agb_dkv_body(
     const uint len = agb_len(m, lens, b);
     const bool biased = (m.flags & AGB_BIAS) != 0u;
     const bool bf16_acc = (m.flags & AGB_BF16_ACCUM) != 0u;
+    const bool allow_neg_inf = (m.flags & AGB_ALLOW_NEG_INF_BIAS) != 0u;
     uint q_lo, q_hi;
     agb_block_queries(m, len, k0, nk, q_lo, q_hi);
     const uint rr_lane = tid % (uint)ATT_BQ;
@@ -395,20 +404,23 @@ inline void agb_dkv_body(
                     if (c < nk && rr < nq) {
                         const uint kj = k0 + c;
                         if (kj >= lo && kj < hi) {
-                            const ulong q_at = base + (ulong)(qb + rr) * D;
-                            const ulong k_at = kv_base + (ulong)kj * D;
-                            float dot_s = 0.0f;
-                            float dot_dp = 0.0f;
-                            for (uint d = 0u; d < D; ++d) {
-                                dot_s = ojas_bf16(dot_s + ojas_bf16(ojas_bf16(Q[q_at + d]) * ojas_bf16(K[k_at + d])));
-                                dot_dp = ojas_bf16(dot_dp + ojas_bf16(ojas_bf16(dO[q_at + d]) * ojas_bf16(V[k_at + d])));
+                            const float bv = biased ? bias[agb_bias_row(m, bd, b, h, qb + rr) + kj] : 0.0f;
+                            if (!(biased && allow_neg_inf && isinf(bv) && bv < 0.0f)) {
+                                const ulong q_at = base + (ulong)(qb + rr) * D;
+                                const ulong k_at = kv_base + (ulong)kj * D;
+                                float dot_s = 0.0f;
+                                float dot_dp = 0.0f;
+                                for (uint d = 0u; d < D; ++d) {
+                                    dot_s = ojas_bf16(dot_s + ojas_bf16(ojas_bf16(Q[q_at + d]) * ojas_bf16(K[k_at + d])));
+                                    dot_dp = ojas_bf16(dot_dp + ojas_bf16(ojas_bf16(dO[q_at + d]) * ojas_bf16(V[k_at + d])));
+                                }
+                                float s = ojas_bf16(dot_s * ojas_bf16(scale));
+                                if (biased) {
+                                    s = ojas_bf16(s + ojas_bf16(bv));
+                                }
+                                p = ojas_bf16(precise::exp(s - lse_col[rr]));
+                                ds = ojas_bf16(ojas_bf16(scale) * ojas_bf16(p * ojas_bf16(dot_dp - ojas_bf16(d_col[rr]))));
                             }
-                            float s = ojas_bf16(dot_s * ojas_bf16(scale));
-                            if (biased) {
-                                s = ojas_bf16(s + ojas_bf16(bias[agb_bias_row(m, bd, b, h, qb + rr) + kj]));
-                            }
-                            p = ojas_bf16(precise::exp(s - lse_col[rr]));
-                            ds = ojas_bf16(ojas_bf16(scale) * ojas_bf16(p * ojas_bf16(dot_dp - ojas_bf16(d_col[rr]))));
                         }
                     }
                     Pt[i] = p;
@@ -489,10 +501,13 @@ inline void agb_dkv_body(
                 if (c < nk && rr_lane < nq) {
                     const uint kj = k0 + c;
                     if (kj >= lo && kj < hi) {
-                        float s = Pt[i] * scale;
-                        if (biased) { s += bias[bias_row + kj]; }
-                        p = precise::exp(s - lse_r);
-                        ds = scale * (p * (dSt[i] - d_r));
+                        const float bv = biased ? bias[bias_row + kj] : 0.0f;
+                        if (!(biased && allow_neg_inf && isinf(bv) && bv < 0.0f)) {
+                            float s = Pt[i] * scale;
+                            if (biased) { s += bv; }
+                            p = precise::exp(s - lse_r);
+                            ds = scale * (p * (dSt[i] - d_r));
+                        }
                     }
                 }
                 Pt[i] = p;
@@ -534,6 +549,7 @@ inline void agb_dbias_body(
     const uint nk = min((uint)ATT_BK, m.Tk - k0);
     const bool one_row = (bd.q == 1u);
     const bool bf16_acc = (m.flags & AGB_BF16_ACCUM) != 0u;
+    const bool allow_neg_inf = (m.flags & AGB_ALLOW_NEG_INF_BIAS) != 0u;
     const uint q_blocks = (m.Tq + (uint)ATT_BQ - 1u) / (uint)ATT_BQ;
     const uint plane = one_row ? tgpig.y : tgpig.y / q_blocks;
     const uint tile_q0 = one_row ? 0u : (tgpig.y % q_blocks) * (uint)ATT_BQ;
@@ -622,16 +638,19 @@ inline void agb_dbias_body(
                         agb_range(m, len, qb + rr, lo, hi);
                         const uint kj = k0 + c;
                         if (kj >= lo && kj < hi) {
-                            if (bf16_acc) {
-                                float s = ojas_bf16(S[i] * ojas_bf16(scale));
-                                s = ojas_bf16(s + ojas_bf16(bias[agb_bias_row(m, bd, b, h, qb + rr) + kj]));
-                                const float p = ojas_bf16(precise::exp(s - lse_row[rr]));
-                                g = ojas_bf16(p * ojas_bf16(dP[i] - ojas_bf16(d_row[rr])));
-                            } else {
-                                float s = S[i] * scale;
-                                s += bias[agb_bias_row(m, bd, b, h, qb + rr) + kj];
-                                const float p = precise::exp(s - lse_row[rr]);
-                                g = p * (dP[i] - d_row[rr]);
+                            const float bv = bias[agb_bias_row(m, bd, b, h, qb + rr) + kj];
+                            if (!(allow_neg_inf && isinf(bv) && bv < 0.0f)) {
+                                if (bf16_acc) {
+                                    float s = ojas_bf16(S[i] * ojas_bf16(scale));
+                                    s = ojas_bf16(s + ojas_bf16(bv));
+                                    const float p = ojas_bf16(precise::exp(s - lse_row[rr]));
+                                    g = ojas_bf16(p * ojas_bf16(dP[i] - ojas_bf16(d_row[rr])));
+                                } else {
+                                    float s = S[i] * scale;
+                                    s += bv;
+                                    const float p = precise::exp(s - lse_row[rr]);
+                                    g = p * (dP[i] - d_row[rr]);
+                                }
                             }
                         }
                     }

@@ -233,6 +233,7 @@ const CA_THREADS: usize = 1024;
 /// fails if one is missing, not the first op that needs it.
 const KERNELS: &[&str] = &[
     "ojas_check_finite",
+    "ojas_check_bias_neg_inf",
     "ojas_check_finite_bound",
     "ojas_upload_words",
     "ojas_adamw_check",
@@ -1770,6 +1771,21 @@ impl Worker {
             set_u32(b, n, 2);
             set_u32(b, word, 3);
         })
+    }
+
+    /// Flag word `word` if any element of `v` is NaN or `+inf` (`-inf` is allowed).
+    fn check_bias_neg_inf(&self, st: &St, v: &V, word: u32) -> Res<()> {
+        let n = u32_of(v.n)?;
+        self.k1(
+            "ojas_check_bias_neg_inf",
+            v.n.div_ceil(CHECK_PER_THREAD),
+            |b| {
+                bind(b, v, 0);
+                bind_st(b, st, 1);
+                set_u32(b, n, 2);
+                set_u32(b, word, 3);
+            },
+        )
     }
 
     /// [`Self::check`] of a bf16 window, on its bits.
@@ -3977,7 +3993,11 @@ impl Worker {
         self.check_operand(&st, k, &kv, ST_IN)?;
         self.check_operand(&st, v, &vv, ST_IN)?;
         if let (Some(a), Some(b)) = (bias, bv.as_ref()) {
-            self.check_operand(&st, a, b, ST_IN)?;
+            if extra.allow_neg_inf_bias {
+                self.check_bias_neg_inf(&st, b, ST_IN)?;
+            } else {
+                self.check_operand(&st, a, b, ST_IN)?;
+            }
         }
         let bf16_flag = if self.bf16_accum() { 32u32 } else { 0u32 };
         if g.flash {
@@ -4066,7 +4086,8 @@ impl Worker {
                 | (u32::from(g.has_lens) << 2)
                 | (u32::from(banded) << 3)
                 | (u32::from(extra.dead_rows) << 4)
-                | bf16_flag;
+                | bf16_flag
+                | (u32::from(extra.allow_neg_inf_bias) << 6);
             // `W` is the causal window, or the radius of the symmetric band
             // (the two never meet: the validator refuses a radius with a window).
             let window = if banded { extra.radius } else { g.window };

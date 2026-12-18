@@ -1198,9 +1198,11 @@ pub struct PerHeadGateGrad {
 ///
 /// `bias` is added to the scores before the softmax: `F32` (or `Bf16`)
 /// `[Bb, Hb, Tqb, Tk]` with `Bb` in `{1, B}`, `Hb` in `{1, H}` and `Tqb` in
-/// `{1, Tq}`; an extent of 1 broadcasts. A bias is finite, as every operand
-/// is; a mask that hides a key is `key_lens`, `causal`, `window` or
-/// `radius`, not a large negative number.
+/// `{1, Tq}`; an extent of 1 broadcasts. By default (`allow_neg_inf_bias == false`)
+/// every bias element must be finite; setting `allow_neg_inf_bias = true`
+/// permits `-inf` entries to mask keys (emitting `0.0` output and `0.0`
+/// log-sum-exp for all-masked rows, and `0.0` bias gradient for `-inf`
+/// entries) while still rejecting `NaN` and `+inf` with [`OjasError::NonFinite`].
 ///
 /// `AttentionOpts` is not on the C ABI; build it with `..Default::default()`
 /// so a field added later does not break the call.
@@ -1224,6 +1226,12 @@ pub struct AttentionOpts<'a> {
     /// (`cu_seqlens[s] <= i < cu_seqlens[s + 1]`) attends only to keys in
     /// `cu_seqlens[s]..=i`, isolating segments completely.
     pub cu_seqlens: Option<&'a [u32]>,
+    /// Permit `-inf` entries in `bias` to mask keys (`0.0` visible, `-inf`
+    /// hidden, as in PyTorch 4D float attention masks). Defaults to `false`
+    /// so standard callers retain strict finite-bias validation. Even when
+    /// `true`, `NaN` and `+inf` in `bias` (and any non-finite value in non-bias
+    /// operands) still fail closed with [`OjasError::NonFinite`].
+    pub allow_neg_inf_bias: bool,
 }
 
 /// Options for configurable binary cross-entropy losses
@@ -3946,6 +3954,42 @@ pub trait BackendModule: BackendCore {
         Err(unsupported_op(self.id(), "cached_attention_forward"))
     }
 
+    /// [`crate::BackendModule::cached_attention_forward`] with an optional 4D
+    /// additive float bias mask `[Bb, Hb, Tqb, kv_len]` broadcasting to
+    /// `[B, H, Tq, kv_len]` for prefix-cached branched scoring.
+    ///
+    /// When `allow_neg_inf_bias` is `true`, `-inf` entries in `bias` mask out
+    /// the corresponding cache positions (and rows whose visible keys are all
+    /// masked emit `0.0`), while `NaN` and `+inf` still fail closed with
+    /// [`OjasError::NonFinite`]. When `bias` is `None`, matches
+    /// [`crate::BackendModule::cached_attention_forward`]. Validate with
+    /// [`cached_attention_with_bias_dims`](crate::shapes::cached_attention_with_bias_dims).
+    #[allow(clippy::too_many_arguments)]
+    fn cached_attention_forward_with_bias(
+        &self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        kv_len: usize,
+        window: Option<usize>,
+        bias: Option<&Tensor>,
+        allow_neg_inf_bias: bool,
+    ) -> Result<Tensor, OjasError> {
+        let _ = (
+            q,
+            k_cache,
+            v_cache,
+            kv_len,
+            window,
+            bias,
+            allow_neg_inf_bias,
+        );
+        Err(unsupported_op(
+            self.id(),
+            "cached_attention_forward_with_bias",
+        ))
+    }
+
     /// Write `src` (`[B, Tn, Hkv, D]`) into `cache` (`[B, Tcap, Hkv, D]`) at
     /// time positions `at..at + Tn`: position `j` goes to slot `j % Tcap`,
     /// so `Tn <= Tcap` and the cache is a ring.
@@ -4922,6 +4966,7 @@ macro_rules! with_backend_methods {
             op fn nll_loss_backward(&self, log_probs: &$crate::Tensor, targets: &$crate::Tensor, ignore_index: Option<u32>) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn linear_cross_entropy_mean(&self, input: &$crate::Tensor, weight: &$crate::Tensor, targets: &$crate::Tensor, ignore_index: Option<u32>, chunk: $crate::CeChunk, grads: $crate::CeGrads) -> Result<$crate::LinearCe, $crate::OjasError>;
             op fn cached_attention_forward(&self, q: &$crate::Tensor, k_cache: &$crate::Tensor, v_cache: &$crate::Tensor, kv_len: usize, window: Option<usize>) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn cached_attention_forward_with_bias(&self, q: &$crate::Tensor, k_cache: &$crate::Tensor, v_cache: &$crate::Tensor, kv_len: usize, window: Option<usize>, bias: Option<&$crate::Tensor>, allow_neg_inf_bias: bool) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn kv_cache_write(&self, cache: &mut $crate::Tensor, src: &$crate::Tensor, at: usize) -> Result<(), $crate::OjasError>;
             op fn dequant_affine_bf16(&self, packed: &$crate::Tensor, scales: &$crate::Tensor, biases: &$crate::Tensor, spec: $crate::AffineSpec) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn dequant_fp8_bf16(&self, data: &$crate::Tensor, scales: &$crate::Tensor, spec: $crate::Fp8Spec) -> Result<$crate::Tensor, $crate::OjasError>;
@@ -5191,6 +5236,7 @@ macro_rules! emit_in_group {
     (module, cross_entropy_mean_backward, $($then:tt)*) => { $($then)* };
     (module, linear_cross_entropy_mean, $($then:tt)*) => { $($then)* };
     (module, cached_attention_forward, $($then:tt)*) => { $($then)* };
+    (module, cached_attention_forward_with_bias, $($then:tt)*) => { $($then)* };
     (module, kv_cache_write, $($then:tt)*) => { $($then)* };
     (module, dequant_affine_bf16, $($then:tt)*) => { $($then)* };
     (module, dequant_fp8_bf16, $($then:tt)*) => { $($then)* };
@@ -6485,6 +6531,7 @@ pub(crate) mod tests {
             op(backend.nll_loss_backward(&t, &t, None)),
             op(backend.linear_cross_entropy_mean(&t, &t, &t, None, chunk, CeGrads::BOTH)),
             op(backend.cached_attention_forward(&t, &t, &t, 1, None)),
+            op(backend.cached_attention_forward_with_bias(&t, &t, &t, 1, None, None, false)),
             op(backend.kv_cache_write(&mut m, &t, 0)),
             op(backend.dequant_affine_bf16(&t, &t, &t, crate::AffineSpec::q8())),
             op(backend.dequant_fp8_bf16(&t, &t, crate::Fp8Spec::g64())),
@@ -6682,6 +6729,7 @@ pub(crate) mod tests {
             "nll_loss_backward",
             "linear_cross_entropy_mean",
             "cached_attention_forward",
+            "cached_attention_forward_with_bias",
             "kv_cache_write",
             "dequant_affine_bf16",
             "dequant_fp8_bf16",
@@ -6936,6 +6984,7 @@ pub(crate) mod tests {
                     "cross_entropy_mean_backward",
                     "linear_cross_entropy_mean",
                     "cached_attention_forward",
+                    "cached_attention_forward_with_bias",
                     "kv_cache_write",
                     "dequant_affine_bf16",
                     "dequant_fp8_bf16",
@@ -7194,6 +7243,12 @@ pub(crate) mod tests {
                 .cached_attention_forward(&q, &q, &q, 1, None)
                 .map(drop),
             "cached_attention_forward",
+        );
+        refused(
+            backend
+                .cached_attention_forward_with_bias(&q, &q, &q, 1, None, None, false)
+                .map(drop),
+            "cached_attention_forward_with_bias",
         );
         let mut cache = Tensor::from_f32(&[7.0; 8], &[1, 2, 1, 4], &budget).unwrap();
         refused(backend.kv_cache_write(&mut cache, &q, 0), "kv_cache_write");

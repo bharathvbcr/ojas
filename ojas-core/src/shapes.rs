@@ -407,6 +407,8 @@ pub struct AttentionDims {
     pub key_lens: bool,
     /// Cumulative segment offsets `cu_seqlens` were given for packed causal attention.
     pub cu_seqlens: bool,
+    /// Permit `-inf` entries in `bias` to mask keys (`AttentionOpts::allow_neg_inf_bias`).
+    pub allow_neg_inf_bias: bool,
 }
 
 /// Dimensions of the gated delta rule ([`crate::GdnInputs`]): `q`, `k`
@@ -4026,6 +4028,7 @@ fn attention_layout(
         bias,
         key_lens: opts.key_lens.is_some(),
         cu_seqlens: opts.cu_seqlens.is_some(),
+        allow_neg_inf_bias: opts.allow_neg_inf_bias,
     })
 }
 
@@ -4271,6 +4274,65 @@ pub fn cached_attention_dims(
         head_dim,
         window,
     })
+}
+
+/// Check the operands of [`crate::BackendModule::cached_attention_forward_with_bias`]:
+/// all [`cached_attention_dims`] checks, plus an optional rank-4 `F32`/`Bf16`
+/// bias `[Bb, Hb, Tqb, kv_len]` broadcasting to `[B, H, Tq, kv_len]`.
+pub fn cached_attention_with_bias_dims(
+    q: &Tensor,
+    k_cache: &Tensor,
+    v_cache: &Tensor,
+    kv_len: usize,
+    window: Option<usize>,
+    bias: Option<&Tensor>,
+) -> Result<(KvDims, Option<AttentionBias>), OjasError> {
+    const OP: &str = "cached_attention_forward_with_bias";
+    let dims = cached_attention_dims(q, k_cache, v_cache, kv_len, window).map_err(|e| match e {
+        OjasError::Shape { detail, .. } => OjasError::Shape { op: OP, detail },
+        OjasError::Dtype { expected, got, .. } => OjasError::Dtype {
+            op: OP,
+            expected,
+            got,
+        },
+        OjasError::OutOfRange { detail, .. } => OjasError::OutOfRange { op: OP, detail },
+        other => other,
+    })?;
+    let bias_dims = match bias {
+        None => None,
+        Some(bias) => {
+            matmul_operand(OP, bias)?;
+            let &[bb, bh, bq, bk] = bias.shape() else {
+                return Err(refuse(
+                    OP,
+                    format!(
+                        "cached attention bias {:?} must be rank 4 [Bb, Hb, Tqb, kv_len]",
+                        bias.shape()
+                    ),
+                ));
+            };
+            let fits = |extent: usize, full: usize| extent == 1 || extent == full;
+            if !(fits(bb, dims.batch) && fits(bh, dims.heads) && fits(bq, dims.new) && bk == kv_len)
+            {
+                return Err(refuse(
+                    OP,
+                    format!(
+                        "cached attention bias {:?} does not broadcast to [{}, {}, {}, {kv_len}]",
+                        bias.shape(),
+                        dims.batch,
+                        dims.heads,
+                        dims.new
+                    ),
+                ));
+            }
+            Some(AttentionBias {
+                batch: bb,
+                heads: bh,
+                queries: bq,
+            })
+        }
+    };
+    Ok((dims, bias_dims))
 }
 
 /// Check the operands of [`crate::BackendModule::kv_cache_write`]: `F32` `cache

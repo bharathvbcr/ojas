@@ -401,6 +401,9 @@ fn invoke_op<B: Backend + ?Sized>(
         "cached_attention_forward" => b
             .cached_attention_forward(dev_t, dev_t, dev_t, 1, None)
             .map(|_| ()),
+        "cached_attention_forward_with_bias" => b
+            .cached_attention_forward_with_bias(dev_t, dev_t, dev_t, 1, None, None, false)
+            .map(|_| ()),
         "kv_cache_write" => b.kv_cache_write(&mut m, dev_t, 0),
         "paged_kv_cache_write" => b.paged_kv_cache_write(&mut m, dev_t, dev_t),
         "paged_attention_forward" => b
@@ -637,6 +640,7 @@ const METAL_REFUSED_OPS: &[&str] = &[
     "nll_loss_backward",
     "paged_kv_cache_write",
     "paged_attention_forward",
+    "cached_attention_forward_with_bias",
     "cast_f16",
     "to_f16",
     "cast_fp8_e4m3",

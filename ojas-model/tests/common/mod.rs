@@ -504,6 +504,28 @@ impl BackendModule for Resident {
             window,
         )?)
     }
+    fn cached_attention_forward_with_bias(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        kv_len: usize,
+        window: Option<usize>,
+        bias: Option<&Tensor>,
+        allow_neg_inf_bias: bool,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "cached_attention_forward_with_bias";
+        let bh = bias.map(|b| self.h(OP, b)).transpose()?;
+        self.d(self.cpu.cached_attention_forward_with_bias(
+            &self.h(OP, q)?,
+            &self.h(OP, k)?,
+            &self.h(OP, v)?,
+            kv_len,
+            window,
+            bh.as_ref(),
+            allow_neg_inf_bias,
+        )?)
+    }
     fn kv_cache_write(&self, cache: &mut Tensor, src: &Tensor, at: usize) -> Result<(), OjasError> {
         const OP: &str = "kv_cache_write";
         Self::unique(OP, cache)?;

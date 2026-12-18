@@ -421,6 +421,9 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
             )
             .map(|_| ()),
         "cached_attention_forward" => b.cached_attention_forward(&t, &t, &t, 1, None).map(|_| ()),
+        "cached_attention_forward_with_bias" => b
+            .cached_attention_forward_with_bias(&t, &t, &t, 1, None, None, false)
+            .map(|_| ()),
         "kv_cache_write" => b.kv_cache_write(&mut m, &t, 1).map(|_| ()),
         "paged_kv_cache_write" => b.paged_kv_cache_write(&mut m, &t, &t).map(|_| ()),
         "paged_attention_forward" => b

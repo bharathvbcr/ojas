@@ -692,3 +692,107 @@ fn paged_kv_cache_write_duplicate_slots_last_writer_wins_and_refuses_oob() {
         );
     }
 }
+
+#[test]
+fn cached_attention_forward_with_bias_branched_and_all_masked() {
+    let budget = Budget::new(64 * 1024 * 1024);
+    let be = CpuBackend::with_threads(budget.clone(), 2).unwrap();
+    let (b, tcap, h, hkv, d) = (1, 8, 4, 2, 8);
+    let prefix_len = 2;
+    let tq = 4; // 2 tokens in branch A (pos 2,3), 2 in branch B (pos 4,5)
+    let kv_len = prefix_len + tq; // 6
+    let make = |n: usize, seed: u64| -> Vec<f32> {
+        (0..n)
+            .map(|i| (((i as f32 + seed as f32 * 0.17) * 0.41).sin()) * 0.5)
+            .collect()
+    };
+
+    let k_all = Tensor::from_f32(
+        &make(b * kv_len * hkv * d, 8101),
+        &[b, kv_len, hkv, d],
+        &budget,
+    )
+    .unwrap();
+    let v_all = Tensor::from_f32(
+        &make(b * kv_len * hkv * d, 8102),
+        &[b, kv_len, hkv, d],
+        &budget,
+    )
+    .unwrap();
+    let q_bthd = Tensor::from_f32(&make(b * tq * h * d, 8103), &[b, tq, h, d], &budget).unwrap();
+
+    let mut kc = Tensor::zeros(&[b, tcap, hkv, d], DType::F32, &budget).unwrap();
+    let mut vc = Tensor::zeros(&[b, tcap, hkv, d], DType::F32, &budget).unwrap();
+    be.kv_cache_write(&mut kc, &k_all, 0).unwrap();
+    be.kv_cache_write(&mut vc, &v_all, 0).unwrap();
+
+    // Branched mask [1, 1, tq=4, kv_len=6]:
+    // q0 (pos 2): prefix [0,1] + pos 2
+    // q1 (pos 3): prefix [0,1] + pos 2,3
+    // q2 (pos 4): prefix [0,1] + pos 4 (masks out branch A [2,3]!)
+    // q3 (pos 5): all -inf (all-masked row -> 0.0)
+    let mut bias_data = vec![f32::NEG_INFINITY; tq * kv_len];
+    bias_data[..=2].fill(0.0);
+    bias_data[kv_len..=kv_len + 3].fill(0.0);
+    bias_data[2 * kv_len] = 0.0;
+    bias_data[2 * kv_len + 1] = 0.0;
+    bias_data[2 * kv_len + 4] = 0.0;
+    let bias = Tensor::from_f32(&bias_data, &[1, 1, tq, kv_len], &budget).unwrap();
+
+    // Default allow_neg_inf_bias = false refuses -inf.
+    assert!(matches!(
+        be.cached_attention_forward_with_bias(&q_bthd, &kc, &vc, kv_len, None, Some(&bias), false),
+        Err(OjasError::NonFinite { .. })
+    ));
+
+    // Opt-in allow_neg_inf_bias = true succeeds and matches attention_forward.
+    let got = be
+        .cached_attention_forward_with_bias(&q_bthd, &kc, &vc, kv_len, None, Some(&bias), true)
+        .unwrap();
+    let q_bhtd = be.permute(&q_bthd, &[0, 2, 1, 3]).unwrap();
+    let k_bhtd = be.permute(&k_all, &[0, 2, 1, 3]).unwrap();
+    let v_bhtd = be.permute(&v_all, &[0, 2, 1, 3]).unwrap();
+    let ref_bhtd = be
+        .attention_forward(
+            &q_bhtd,
+            &k_bhtd,
+            &v_bhtd,
+            ojas_core::AttentionOpts {
+                causal: true,
+                bias: Some(&bias),
+                allow_neg_inf_bias: true,
+                ..ojas_core::AttentionOpts::default()
+            },
+        )
+        .unwrap();
+    let ref_bthd = be.permute(&ref_bhtd, &[0, 2, 1, 3]).unwrap();
+    let want_f64: Vec<f64> = f(&ref_bthd).into_iter().map(f64::from).collect();
+    assert_close("cached_attention_with_bias", &f(&got), &want_f64);
+
+    // All-masked query q3 must be exact 0.0.
+    let got_sl = f(&got);
+    for head in 0..h {
+        for c in 0..d {
+            assert_eq!(got_sl[((3 * h + head) * d) + c], 0.0);
+        }
+    }
+
+    // NaN and +inf still fail with NonFinite.
+    for bad in [f32::NAN, f32::INFINITY] {
+        let mut bad_data = bias_data.clone();
+        bad_data[5] = bad;
+        let bad_bias = Tensor::from_f32(&bad_data, &[1, 1, tq, kv_len], &budget).unwrap();
+        assert!(matches!(
+            be.cached_attention_forward_with_bias(
+                &q_bthd,
+                &kc,
+                &vc,
+                kv_len,
+                None,
+                Some(&bad_bias),
+                true,
+            ),
+            Err(OjasError::NonFinite { .. })
+        ));
+    }
+}

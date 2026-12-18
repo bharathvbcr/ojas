@@ -177,6 +177,10 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         GridKind::Folded("lane i >= word 0 (elements)"),
     ),
     (
+        "check_bias_neg_inf",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
         "check_finite_bf16",
         GridKind::Folded("lane i >= word 0 (elements)"),
     ),
