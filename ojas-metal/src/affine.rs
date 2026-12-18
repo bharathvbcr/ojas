@@ -19,7 +19,7 @@
 //! rather than dispatched. Converging to one type (tessl re-exporting `ojas_core::AffineBits`) is
 //! a tessl change and is not needed for this guarantee.
 
-use ojas_core::{AffineBits, AFFINE_GROUP_SIZE};
+use ojas_core::AffineBits;
 use tessl::dequant::{AffineBits as TesslBits, DEQUANT_AFFINE_GROUP_SIZES};
 
 /// tessl's width for an ojas width. Exhaustive: a new ojas width does not compile.
@@ -74,7 +74,7 @@ mod tests {
             let t = tessl_bits(bits);
             assert_eq!(ojas_bits(t), bits);
             assert_eq!(t.bits(), bits.bits());
-            for gs in ojas_core::AFFINE_GROUP_SIZES {
+            for &gs in ojas_core::AFFINE_GROUP_SIZES {
                 assert_eq!(checked_tessl_bits(bits, gs as u32).unwrap(), t);
             }
         }
@@ -86,7 +86,7 @@ mod tests {
 
     #[test]
     fn tessl_accepts_the_ojas_group_size() {
-        for gs in ojas_core::AFFINE_GROUP_SIZES {
+        for &gs in ojas_core::AFFINE_GROUP_SIZES {
             assert!(DEQUANT_AFFINE_GROUP_SIZES.contains(&(gs as u32)));
         }
     }
