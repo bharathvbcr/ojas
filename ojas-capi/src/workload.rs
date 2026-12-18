@@ -575,7 +575,7 @@ pub fn open_request(bytes: &[u8], mut check: Check) -> Result<Vec<u8>, String> {
                 Some(cancel) => cancel,
                 None => e,
             });
-        m.finished("workload_open", res)
+        m.finished("workload_open", &armed, res)
     });
     drop(armed);
 
@@ -775,7 +775,7 @@ pub fn run_request(bytes: &[u8], mut check: Check) -> Result<Vec<u8>, String> {
                     Some(cancel) => cancel,
                     None => e,
                 });
-                m.finished("workload_run", inner)
+                m.finished("workload_run", &armed, inner)
             });
             drop(armed);
             res
@@ -1319,7 +1319,7 @@ fn apply_adamw_updates<B: Backend>(
     }
     let grad_norm = sq_sum.sqrt() as f32;
     let clip_scale = if grad_clip > 0.0 && grad_norm > grad_clip {
-        grad_clip / (grad_norm + ojas_core::CLIP_GRAD_NORM_EPS)
+        grad_clip / (grad_norm + ojas_core::backend_contract::CLIP_GRAD_NORM_EPS)
     } else {
         1.0
     };

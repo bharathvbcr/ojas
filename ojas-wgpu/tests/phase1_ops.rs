@@ -623,6 +623,7 @@ fn end_to_end_mlp_training_on_wgpu() {
         beta2: 0.999,
         eps: 1e-8,
         weight_decay: 0.0,
+        grad_scale: 1.0,
     };
 
     let init_state = |b: &dyn Backend, shape: &[usize]| -> (Tensor, Tensor) {
@@ -740,6 +741,7 @@ fn end_to_end_transformer_encoder_training_on_wgpu() {
         beta2: 0.999,
         eps: 1e-8,
         weight_decay: 0.0,
+        grad_scale: 1.0,
     };
     let mut s_h: Vec<(Tensor, Tensor)> = p_h
         .iter()
