@@ -26,7 +26,9 @@
 
 pub mod adamw;
 pub mod dp;
+pub mod dpo;
 pub mod lm;
+pub mod metrics;
 pub mod mock;
 pub mod pyjson;
 pub mod recipe;
@@ -35,6 +37,11 @@ pub mod schedule;
 pub mod step;
 pub mod trainer;
 
+pub use metrics::{
+    confusion_matrix, f1_score, mcc, optimize_threshold, pr_auc, pr_curve, precision, recall,
+    roc_auc, roc_curve, threshold_sweep, youden_j, ConfusionMatrix, CostMatrix, MetricsError,
+    PrPoint, RocPoint, ThresholdObjective, ThresholdOptimization, ThresholdSweepPoint,
+};
 pub use ojas_io::sha256;
 
 /// Curated user-facing training loop, schedule, recipe, and step-provider types for `ojas-train`.
@@ -42,19 +49,29 @@ pub mod prelude {
     pub use crate::dp::{
         DataParallelCoordinator, DpConfig, DpError, DpStepOutput, GradientReducer, HostAllReduce,
     };
+    pub use crate::dpo::{
+        dpo_eval_pair, sigmoid_f64, softplus_f64, DpoConfig, DpoError, DpoPairEval, DpoStepMetrics,
+        DpoTrainer,
+    };
+    pub use crate::metrics::{
+        confusion_matrix, f1_score, mcc, optimize_threshold, pr_auc, pr_curve, precision, recall,
+        roc_auc, roc_curve, threshold_sweep, youden_j, ConfusionMatrix, CostMatrix, MetricsError,
+        PrPoint, RocPoint, ThresholdObjective, ThresholdOptimization, ThresholdSweepPoint,
+    };
     pub use crate::recipe::{optim_group, EntryHyper, OptimGroup, OptimizerRecipe};
     pub use crate::run_control::{Clock, MonotonicClock, WallClockCap};
     pub use crate::schedule::{
-        scaled_lr, Decay, LrSchedule, PlateauMode, ReduceOnPlateau, ReduceOnPlateauConfig,
-        ScheduleError, ThresholdMode,
+        scaled_lr, Decay, DecayJson, LrSchedule, LrScheduleJson, PlateauMode, ReduceOnPlateau,
+        ReduceOnPlateauConfig, ScheduleError, ThresholdMode,
     };
     pub use crate::sha256;
     pub use crate::step::{
-        AdamWHyper, BankMode, ParamSpec, SequenceJob, StepError, StepProvider, StorageDtype,
+        AdapterMode, BankMode, ParamSpec, SequenceJob, StepError, StepProvider, StorageDtype,
     };
     pub use crate::trainer::{
         CheckpointPolicy, EpochSource, EtaRule, Hooks, NonFinitePolicy, Objective, Progress,
         ResumeState, StepRecord, TableRule, Termination, TrainConfig, TrainError, TrainResult,
         TrainState, Trainer,
     };
+    pub use ojas_core::AdamWConfig;
 }

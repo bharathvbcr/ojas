@@ -27,7 +27,7 @@ use ojas_train::recipe::OptimizerRecipe;
 use ojas_train::run_control::{ConsumedPrefix, MonotonicClock, WallClockCap};
 use ojas_train::schedule::LrSchedule;
 use ojas_train::step::{
-    AdamWHyper, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError, StepProvider,
+    AdamWConfig, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError, StepProvider,
 };
 use ojas_train::trainer::{
     CheckpointPolicy, ConsumedBatch, EpochSource, Hooks, NonFinitePolicy, Objective, ResumeState,
@@ -514,12 +514,13 @@ fn adamw_refuses_a_wrong_step_and_moves_nothing() {
     p.accumulate(&Job::ok().view(), BankMode::Overwrite, None)
         .unwrap();
     let before = state(p);
-    let hyper = AdamWHyper {
+    let hyper = AdamWConfig {
         lr: LR,
         beta1: 0.9,
         beta2: 0.999,
         eps: 1e-8,
         grad_scale: 1.0,
+        weight_decay: 0.0,
     };
     let (scale, decay) = (vec![1.0; 2], vec![0.01; 2]);
     assert!(matches!(

@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ojas_core::{
     AdamWConfig, Autocast, AutocastMode, BackendCapabilities, BackendCore, BackendFloat, BackendId,
-    BackendInt, BackendModule, Budget, DType, MuonNs5Config, OjasError, PerHeadGateGrad, Tensor,
-    ValueResidualGrad,
+    BackendInt, BackendModule, BackendOptim, Budget, DType, MuonNs5Config, OjasError,
+    PerHeadGateGrad, Tensor, ValueResidualGrad,
 };
 use ojas_cpu::CpuBackend;
 
@@ -392,9 +392,6 @@ impl BackendFloat for NativeBf16Cpu {
         self.inner
             .slice_backward(grad_output, in_shape, axis, start)
     }
-    fn clip_grad_norm(&self, grads: &mut [Tensor], max_norm: f32) -> Result<f32, OjasError> {
-        self.inner.clip_grad_norm(grads, max_norm)
-    }
 }
 
 impl BackendModule for NativeBf16Cpu {
@@ -560,6 +557,12 @@ impl BackendModule for NativeBf16Cpu {
     ) -> Result<Tensor, OjasError> {
         self.inner
             .cross_entropy_mean_backward(logits, targets, ignore_index)
+    }
+}
+
+impl BackendOptim for NativeBf16Cpu {
+    fn clip_grad_norm(&self, grads: &mut [Tensor], max_norm: f32) -> Result<f32, OjasError> {
+        self.inner.clip_grad_norm(grads, max_norm)
     }
     fn adamw_step(
         &self,

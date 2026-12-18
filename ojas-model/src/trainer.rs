@@ -28,13 +28,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use ojas_autograd::Tape;
+use ojas_core::backend_contract::next_step;
 use ojas_core::step::{
-    check_per_entry, AdamWHyper, BankMode, HiddenGrad, ParamSpec, SequenceJob, StepError,
-    StepProvider, StorageDtype,
+    check_per_entry, BankMode, HiddenGrad, ParamSpec, SequenceJob, StepError, StepProvider,
+    StorageDtype,
 };
 use ojas_core::{
-    next_step, AdamWConfig, AutocastGuard, AutocastMode, Backend, BackendId, CeChunk, DType,
-    DataCursor, MuonNs5Config, Ns5Precision, OjasError, OptimizerKind, Tensor,
+    AdamWConfig, AutocastGuard, AutocastMode, Backend, BackendId, CeChunk, DType, DataCursor,
+    MuonNs5Config, Ns5Precision, OjasError, OptimizerKind, Tensor,
 };
 use ojas_data::{
     Batch, BatchSampler, DataError, PrefetchSampler, SamplerConfig, TokenBin,
@@ -234,7 +235,7 @@ impl GptProviderConfig {
 /// Build a unified [`TrainConfig`] with nanolab's optimizer defaults:
 /// Muon `0.025`, AdamW `6e-4`, clip `1.0`, abort on non-finite.
 pub fn gpt_train_config(accum: usize, data_seed: u64, schedule: LrSchedule) -> TrainConfig {
-    let mut cfg = TrainConfig::gpt(accum as u32, data_seed, schedule);
+    let mut cfg = TrainConfig::gpt(accum.min(u32::MAX as usize) as u32, data_seed, schedule);
     cfg.optimizer = OptimizerRecipe::hybrid(NANOLAB_MATRIX_LR, NANOLAB_ADAM_LR);
     cfg.max_grad_norm = f64::from(NANOLAB_GRAD_CLIP);
     cfg
@@ -1014,7 +1015,11 @@ impl<B: Backend> GptStepProvider<B> {
                         nesterov: true,
                         ns5: self.provider_cfg.muon_ns5,
                     }),
-                    _ => StepConfig::AdamW(AdamWConfig::nanolab(lr, ADAM_HYBRID_WEIGHT_DECAY)),
+                    _ => {
+                        let mut adamw = AdamWConfig::nanolab(lr, ADAM_HYBRID_WEIGHT_DECAY);
+                        adamw.beta2 = cfg.optimizer.beta2;
+                        StepConfig::AdamW(adamw)
+                    }
                 })
             })
             .collect()
@@ -1494,7 +1499,7 @@ impl<B: Backend> StepProvider for GptStepProvider<B> {
 
     fn adamw_step(
         &mut self,
-        hyper: &AdamWHyper,
+        hyper: &AdamWConfig,
         step: u64,
         lr_scale: &[f64],
         weight_decay: &[f64],
@@ -1546,6 +1551,7 @@ impl<B: Backend> StepProvider for GptStepProvider<B> {
                     beta2: hyper.beta2,
                     eps: hyper.eps,
                     weight_decay: wd,
+                    grad_scale: 1.0,
                 }),
                 Moments::Frozen => unreachable!(),
             });
@@ -2106,6 +2112,7 @@ mod tests {
         let schedule = LrSchedule::cosine(1, 10).unwrap();
         let cfg = gpt_train_config(1, 42, schedule);
         let mut trainer = Trainer::new(provider, cfg);
+        let before = trainer.provider_mut().read_parameters().unwrap();
         let mk_batch = |index: u64, mul: u32, add: u32| {
             let seq: Vec<u32> = (0..17u32)
                 .map(|i| (i * mul + add) % spec.vocab as u32)
@@ -2122,8 +2129,13 @@ mod tests {
         let out = trainer
             .train(&mut obj, windows, &MonotonicClock::new(), None, &mut hooks)
             .unwrap();
+        let after = trainer.provider_mut().read_parameters().unwrap();
         assert_eq!(out.optimizer_steps, 2);
         assert_eq!(trainer.step_count(), 2);
         assert!(out.loss_log.points().iter().all(|p| p.loss.is_finite()));
+        assert_ne!(
+            before, after,
+            "unified trainer loop must update trainable parameters"
+        );
     }
 }

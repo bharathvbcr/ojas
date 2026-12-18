@@ -821,7 +821,7 @@ impl ojas_train::step::StepProvider for DigestProvider {
     }
     fn adamw_step(
         &mut self,
-        hyper: &ojas_train::step::AdamWHyper,
+        hyper: &ojas_core::AdamWConfig,
         step: u64,
         lr_scale: &[f64],
         weight_decay: &[f64],

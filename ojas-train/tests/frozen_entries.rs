@@ -13,7 +13,7 @@ use ojas_train::recipe::{self, OptimizerRecipe, BETA1, EPS, WEIGHT_DECAY};
 use ojas_train::run_control::{MonotonicClock, WallClockCap};
 use ojas_train::schedule::LrSchedule;
 use ojas_train::step::{
-    AdamWHyper, BankMode, CheckpointContext, ParamSpec, RowTargets, SequenceJob, StepError,
+    AdamWConfig, BankMode, CheckpointContext, ParamSpec, RowTargets, SequenceJob, StepError,
     StepProvider, StorageDtype,
 };
 use ojas_train::trainer::{
@@ -139,12 +139,13 @@ fn a_frozen_entry_is_listed_but_absent_from_every_trainable_view() {
         b.grad_sq_norm().unwrap().to_bits()
     );
 
-    let hyper = AdamWHyper {
+    let hyper = AdamWConfig {
         lr: LR,
         beta1: BETA1,
         beta2: BETA2,
         eps: EPS,
         grad_scale: 1.0,
+        weight_decay: 0.0,
     };
     let n = a.parameters().len();
     let long = vec![1.0; n + 1];
@@ -225,12 +226,13 @@ fn an_all_trainable_loop_step_is_the_direct_provider_step() {
             "step {}",
             i + 1
         );
-        let hyper = AdamWHyper {
+        let hyper = AdamWConfig {
             lr: rec.lr,
             beta1: BETA1,
             beta2: BETA2,
             eps: EPS,
             grad_scale: coef,
+            weight_decay: 0.0,
         };
         let n = direct.parameters().len();
         direct
@@ -301,7 +303,7 @@ impl StepProvider for Recording {
     }
     fn adamw_step(
         &mut self,
-        hyper: &AdamWHyper,
+        hyper: &AdamWConfig,
         step: u64,
         lr_scale: &[f64],
         weight_decay: &[f64],

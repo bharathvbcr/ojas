@@ -13,8 +13,8 @@ use std::thread;
 
 use common::*;
 use ojas_core::{
-    AdamWConfig, BackendCore, BackendFloat, BackendModule, Budget, CeChunk, CeGrads, MuonNs5Config,
-    OjasError, Tensor,
+    AdamWConfig, BackendCore, BackendFloat, BackendModule, BackendOptim, Budget, CeChunk, CeGrads,
+    MuonNs5Config, OjasError, Tensor,
 };
 use ojas_metal::MetalBackend;
 
@@ -361,7 +361,7 @@ fn host_refusals_stay_immediate_and_leave_nothing_pending() {
         "{r:?}"
     );
     assert_eq!(pending(&small), None, "capacity left a fault pending");
-    let over = ojas_core::METAL_MAX_HEAD_DIM as usize + 16;
+    let over = ojas_core::backend_contract::METAL_MAX_HEAD_DIM as usize + 16;
     let q = up(&m, &rand(&[1, 1, 2, over], 4, 1.0));
     let r = m.causal_sdpa_forward(&q, &q, &q, None).map(|(y, _)| y);
     assert!(

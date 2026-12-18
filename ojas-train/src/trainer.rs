@@ -50,10 +50,10 @@ use super::run_control::{
     cursor_digest, hex, Clock, ConsumedPrefix, LossLog, LossPoint, RunClock, RunControlError,
     WallClockCap,
 };
-use super::schedule::{Decay, LrSchedule, ScheduleError};
+use super::schedule::{Decay, DecayJson, LrSchedule, LrScheduleJson, ScheduleError};
 use super::step::{
-    AdamWHyper, BankMode, CheckpointContext, PackedSequenceJob, ParamSpec, RowTargets, SequenceJob,
-    StepError, StepProvider,
+    AdamWConfig, BankMode, CheckpointContext, PackedSequenceJob, ParamSpec, RowTargets,
+    SequenceJob, StepError, StepProvider,
 };
 
 /// `run_control.MAX_GRAD_ACCUM`.
@@ -472,8 +472,12 @@ pub struct MicroBatchPlan {
 pub struct PackedBatchPlan<'a> {
     /// Borrowed concatenated input token ids.
     pub tokens: &'a [u32],
-    /// Borrowed concatenated target token ids.
-    pub targets: &'a [u32],
+    /// Optional explicit scored token positions in `0..tokens.len()`.
+    /// When `None`, every position `0..targets.len()` is scored.
+    pub positions: Option<Vec<u32>>,
+    /// Concatenated target token ids aligned with `positions` (or `0..tokens.len()` when
+    /// `positions` is `None`).
+    pub targets: Cow<'a, [u32]>,
     /// Cumulative segment boundary offsets (`[0, ..., tokens.len()]`).
     pub cu_seqlens: Cow<'a, [u32]>,
     /// Loss scale applied to every scored row in this packed micro-batch.
@@ -1459,7 +1463,7 @@ where
     let lr_scale: Vec<f64> = provider_rows.iter().map(|e| e.lr_scale).collect();
     let weight_decay: Vec<f64> = provider_rows.iter().map(|e| e.weight_decay).collect();
     let host_rows = host_rows.to_vec();
-    // One AdamWHyper serves every entry, so eps and the betas must be one value across the table.
+    // One AdamWConfig serves every entry, so eps and the betas must be one value across the table.
     let Some(first) = table.first() else {
         return Err(TrainError::Refused(
             "the model has no parameters to train".into(),
@@ -1742,22 +1746,29 @@ where
                 BankMode::Add
             };
             first_in_group = false;
-            let n_targets = packed_plan.targets.len();
-            if packed_positions.len() < n_targets {
-                let start = packed_positions.len();
-                packed_positions.reserve(n_targets - start);
-                for p in start..n_targets {
-                    packed_positions.push(u32::try_from(p).map_err(|_| {
-                        TrainError::Refused(format!("batch {index}: {n_targets} rows overflow u32"))
-                    })?);
+            let positions_slice: &[u32] = if let Some(ref pos) = packed_plan.positions {
+                pos.as_slice()
+            } else {
+                let n_targets = packed_plan.targets.len();
+                if packed_positions.len() < n_targets {
+                    let start = packed_positions.len();
+                    packed_positions.reserve(n_targets - start);
+                    for p in start..n_targets {
+                        packed_positions.push(u32::try_from(p).map_err(|_| {
+                            TrainError::Refused(format!(
+                                "batch {index}: {n_targets} rows overflow u32"
+                            ))
+                        })?);
+                    }
                 }
-            }
+                &packed_positions[..n_targets]
+            };
             let job = PackedSequenceJob {
                 tokens: packed_plan.tokens,
                 cu_seqlens: &packed_plan.cu_seqlens,
                 rows: RowTargets {
-                    positions: &packed_positions[..n_targets],
-                    targets: packed_plan.targets,
+                    positions: positions_slice,
+                    targets: &packed_plan.targets,
                     scale: packed_plan.row_scale,
                 },
                 hidden_at: &[],
@@ -2125,7 +2136,9 @@ where
         first_in_group = true;
 
         let lr = if is_hybrid {
-            cfg.schedule.multiplier(optimizer_step)?
+            cfg.schedule
+                .multiplier(optimizer_step)
+                .map_err(|e| TrainError::Schedule(ScheduleError::Invalid(e.to_string())))?
         } else {
             cfg.schedule.lr_at(optimizer_step)?
         };
@@ -2162,12 +2175,13 @@ where
             }
         };
         consecutive_skips = 0;
-        let hyper = AdamWHyper {
+        let hyper = AdamWConfig {
             lr,
             beta1,
             beta2,
             eps,
             grad_scale: coef,
+            weight_decay: 0.0,
         };
         let t = optimizer_step + 1;
         // One snapshot of the host tensors serves the shape check, the refusal check and the

@@ -7,7 +7,8 @@
 //! optimizer, so `_peak_lr` is 1.0 and `sched(step)` is the multiplier. The
 //! script is `target-lane-framework/wsd_oracle.py` (oracle only, not shipped).
 
-use ojas_train::schedule::{LrSchedule, ScheduleError, WSD_DECAY_FRAC};
+use ojas_core::OjasError;
+use ojas_train::schedule::{LrSchedule, WSD_DECAY_FRAC};
 
 /// `(warmup, total, decay_frac, step, f64 bits of nanolab's sched(step))`.
 const GOLDEN: &[(u64, u64, f64, u64, u64)] = &[
@@ -57,8 +58,11 @@ const GOLDEN: &[(u64, u64, f64, u64, u64)] = &[
     (256, 3051, 0.2, 3051, 0x3fb999999999999a), // 0.1
 ];
 
-fn assert_range<T: std::fmt::Debug>(result: Result<T, ScheduleError>) {
-    assert!(result.is_err(), "expected ScheduleError, got {result:?}");
+fn assert_range<T: std::fmt::Debug>(result: Result<T, OjasError>) {
+    assert!(
+        matches!(result, Err(OjasError::OutOfRange { .. })),
+        "expected OutOfRange, got {result:?}"
+    );
 }
 
 #[test]
@@ -153,12 +157,23 @@ fn wsd_refuses_steps_past_total_and_inexact_steps() {
 fn lr_schedule_dispatches_to_the_wrapped_schedule() {
     let cosine = LrSchedule::cosine(10, 100).unwrap();
     let wsd = LrSchedule::wsd(10, 100, 0.2).unwrap();
+    let ref_cosine = ojas_core::schedule::CosineSchedule::new(10, 100).unwrap();
+    let ref_wsd = ojas_core::schedule::WsdSchedule::new(10, 100, 0.2).unwrap();
     for step in [0u64, 9, 10, 50, 80, 99, 100] {
-        assert!(cosine.multiplier(step).is_ok());
-        assert!(wsd.multiplier(step).is_ok());
+        assert_eq!(
+            cosine.multiplier(step).unwrap().to_bits(),
+            ref_cosine.multiplier(step).unwrap().to_bits()
+        );
+        assert_eq!(
+            wsd.multiplier(step).unwrap().to_bits(),
+            ref_wsd.multiplier(step).unwrap().to_bits()
+        );
     }
     // The cosine schedule clamps past `total`; WSD refuses.
-    assert!(cosine.multiplier(150).is_ok());
+    assert_eq!(
+        cosine.multiplier(150).unwrap().to_bits(),
+        ref_cosine.multiplier(150).unwrap().to_bits()
+    );
     assert_range(wsd.multiplier(150));
     assert_eq!(wsd.warmup_steps(), 10);
     assert_eq!(wsd.total_steps(), 100);

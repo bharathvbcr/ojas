@@ -175,7 +175,8 @@ impl Objective for NextToken {
         self.rows = rows;
         Ok(Some(PackedBatchPlan {
             tokens: &batch.tokens,
-            targets: &batch.targets,
+            positions: None,
+            targets: Cow::Borrowed(&batch.targets),
             cu_seqlens: Cow::Owned(vec![0, rows_u32]),
             row_scale: 1.0 / (rows as f32 * self.accum as f32),
             counts: BatchCounts {
@@ -217,8 +218,15 @@ impl Objective for NextToken {
     }
 }
 
+/// Sentinel target id in [`PackedWindowBatch::targets`] marking a position excluded
+/// from cross-entropy loss (e.g. an EOS boundary between packed documents).
+/// Matches `ojas_data::PACKED_IGNORE_TARGET`.
+pub const PACKED_IGNORE_TARGET: u32 = u32::MAX;
+
 /// One packed multi-sequence micro-batch: `tokens` and `targets` have equal length `T_total`
 /// and `cu_seqlens` (`[0, ..., T_total]`, length `S + 1`) marks segment boundaries.
+/// Positions whose target equals [`PACKED_IGNORE_TARGET`] are fed to the model but excluded
+/// from cross-entropy supervision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackedWindowBatch {
     /// Zero-based micro-batch index within the epoch.
@@ -267,7 +275,7 @@ impl PackedNextToken {
         Ok(Self { accum, rows: 0 })
     }
 
-    fn validate_packed(batch: &PackedWindowBatch) -> Result<usize, TrainError> {
+    fn validate_packed(batch: &PackedWindowBatch) -> Result<(usize, usize), TrainError> {
         let total = batch.tokens.len();
         if total == 0 || batch.targets.len() != total {
             return Err(TrainError::Refused(format!(
@@ -294,7 +302,18 @@ impl PackedNextToken {
                 )));
             }
         }
-        Ok(total)
+        let supervised = batch
+            .targets
+            .iter()
+            .filter(|&&t| t != PACKED_IGNORE_TARGET)
+            .count();
+        if supervised == 0 {
+            return Err(TrainError::Refused(format!(
+                "packed batch {}: all {total} targets are masked (0 supervised tokens)",
+                batch.index
+            )));
+        }
+        Ok((total, supervised))
     }
 }
 
@@ -306,8 +325,8 @@ impl Objective for PackedNextToken {
     }
 
     fn plan(&mut self, batch: &PackedWindowBatch) -> Result<MicroBatchPlan, TrainError> {
-        let total = Self::validate_packed(batch)?;
-        self.rows = total;
+        let (total, supervised) = Self::validate_packed(batch)?;
+        self.rows = supervised;
         let mut sequences = Vec::with_capacity(batch.cu_seqlens.len() - 1);
         for w in batch.cu_seqlens.windows(2) {
             let start = w[0] as usize;
@@ -319,18 +338,32 @@ impl Objective for PackedNextToken {
                     batch.index
                 ))
             })?;
+            let seg_targets = &batch.targets[start..end];
+            let (positions, targets) = if supervised == total {
+                ((0..len_u32).collect(), seg_targets.to_vec())
+            } else {
+                let mut pos = Vec::with_capacity(len);
+                let mut tgt = Vec::with_capacity(len);
+                for (i, &t) in seg_targets.iter().enumerate() {
+                    if t != PACKED_IGNORE_TARGET {
+                        pos.push(i as u32);
+                        tgt.push(t);
+                    }
+                }
+                (pos, tgt)
+            };
             sequences.push(SequenceWork {
                 tokens: batch.tokens[start..end].to_vec(),
-                positions: (0..len_u32).collect(),
-                targets: batch.targets[start..end].to_vec(),
+                positions,
+                targets,
                 hidden_at: Vec::new(),
             });
         }
         Ok(MicroBatchPlan {
             sequences,
-            row_scale: 1.0 / (total as f32 * self.accum as f32),
+            row_scale: 1.0 / (supervised as f32 * self.accum as f32),
             counts: BatchCounts {
-                supervised_tokens: total as u64,
+                supervised_tokens: supervised as u64,
                 total_positions: total as u64,
                 ..BatchCounts::default()
             },
@@ -341,15 +374,35 @@ impl Objective for PackedNextToken {
         &mut self,
         batch: &'b PackedWindowBatch,
     ) -> Result<Option<PackedBatchPlan<'b>>, TrainError> {
-        let total = Self::validate_packed(batch)?;
-        self.rows = total;
+        let (total, supervised) = Self::validate_packed(batch)?;
+        self.rows = supervised;
+        let (positions, targets) = if supervised == total {
+            (None, Cow::Borrowed(batch.targets.as_slice()))
+        } else {
+            let mut pos = Vec::with_capacity(supervised);
+            let mut tgt = Vec::with_capacity(supervised);
+            for (i, &t) in batch.targets.iter().enumerate() {
+                if t != PACKED_IGNORE_TARGET {
+                    let pos_u32 = u32::try_from(i).map_err(|_| {
+                        TrainError::Refused(format!(
+                            "packed batch {}: position {i} overflows u32",
+                            batch.index
+                        ))
+                    })?;
+                    pos.push(pos_u32);
+                    tgt.push(t);
+                }
+            }
+            (Some(pos), Cow::Owned(tgt))
+        };
         Ok(Some(PackedBatchPlan {
             tokens: &batch.tokens,
-            targets: &batch.targets,
+            positions,
+            targets,
             cu_seqlens: Cow::Borrowed(&batch.cu_seqlens),
-            row_scale: 1.0 / (total as f32 * self.accum as f32),
+            row_scale: 1.0 / (supervised as f32 * self.accum as f32),
             counts: BatchCounts {
-                supervised_tokens: total as u64,
+                supervised_tokens: supervised as u64,
                 total_positions: total as u64,
                 ..BatchCounts::default()
             },

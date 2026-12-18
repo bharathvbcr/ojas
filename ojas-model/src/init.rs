@@ -86,11 +86,7 @@ pub fn init_param(
         })?;
     let mut out = Vec::new();
     out.try_reserve_exact(n)
-        .map_err(|_| OjasError::CapacityExceeded {
-            requested: (n as u64).saturating_mul(4),
-            cap: 0,
-            live: 0,
-        })?;
+        .map_err(|_| OjasError::capacity_exceeded((n as u64).saturating_mul(4), 0, 0))?;
     match init {
         Init::Zeros => out.resize(n, 0.0),
         Init::Ones => out.resize(n, 1.0),

@@ -14,7 +14,7 @@ use ojas_train::recipe::OptimizerRecipe;
 use ojas_train::run_control::{MonotonicClock, WallClockCap};
 use ojas_train::schedule::LrSchedule;
 use ojas_train::step::{
-    AdamWHyper, BankMode, HiddenGrad, ParamSpec, SequenceJob, StepError, StepProvider,
+    AdamWConfig, BankMode, HiddenGrad, ParamSpec, SequenceJob, StepError, StepProvider,
 };
 use ojas_train::trainer::{
     BatchCounts, Hooks, HostParams, MicroBatchPlan, MicroLoss, NonFinitePolicy, Objective,
@@ -184,7 +184,7 @@ impl StepProvider for Passes {
     }
     fn adamw_step(
         &mut self,
-        hyper: &AdamWHyper,
+        hyper: &AdamWConfig,
         step: u64,
         lr_scale: &[f64],
         weight_decay: &[f64],

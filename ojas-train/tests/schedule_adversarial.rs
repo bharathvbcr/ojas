@@ -14,7 +14,9 @@ use ojas_train::mock::ToyProvider;
 use ojas_train::pyjson::{dumps, CANONICAL};
 use ojas_train::recipe::OptimizerRecipe;
 use ojas_train::run_control::{ConsumedPrefix, MonotonicClock, WallClockCap};
-use ojas_train::schedule::{Decay, LrSchedule, ScheduleError, MAX_LOSS_POINTS};
+use ojas_train::schedule::{
+    Decay, DecayJson, LrSchedule, LrScheduleJson, ScheduleError, MAX_LOSS_POINTS,
+};
 use ojas_train::trainer::{
     BatchCounts, CheckpointPolicy, ConsumedBatch, Hooks, HostParams, MicroBatchPlan, MicroLoss,
     NonFinitePolicy, Objective, ResumeState, SequenceWork, TrainConfig, TrainError, Trainer,

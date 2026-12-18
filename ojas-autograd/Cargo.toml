@@ -1,6 +1,6 @@
 [package]
 name = "ojas-autograd"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -8,9 +8,9 @@ publish.workspace = true
 description = "Tape autograd. CPU gradcheck; GPU backends upload."
 
 [dependencies]
-ojas-core = { path = "../ojas-core" }
-ojas-cpu = { path = "../ojas-cpu" }
-ojas-train = { path = "../ojas-train" }
+ojas-core = { version = "0.1.0", path = "../ojas-core" }
+ojas-cpu = { version = "0.1.0", path = "../ojas-cpu" }
+ojas-train = { version = "0.1.0", path = "../ojas-train" }
 
 [dev-dependencies]
 ojas-test-support = { path = "../ojas-test-support" }

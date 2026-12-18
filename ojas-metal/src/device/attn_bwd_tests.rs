@@ -7,7 +7,8 @@
 
 use super::*;
 use crate::link::Waits;
-use ojas_core::{sdpa_scale, AttentionOpts, BackendModule, Budget, Numerics, Tensor};
+use ojas_core::backend_contract::sdpa_scale;
+use ojas_core::{AttentionOpts, BackendModule, Budget, Numerics, Tensor};
 use std::sync::Arc;
 
 const B: usize = 2;
@@ -131,8 +132,12 @@ struct Device {
 impl Device {
     fn new() -> Self {
         Device {
-            w: Worker::open(Arc::new(Waits::default()), ojas_core::Budget::new(8 << 30))
-                .expect("Metal device"),
+            w: Worker::open(
+                Arc::new(Waits::default()),
+                ojas_core::Budget::new(8 << 30),
+                Arc::new(crate::link::CancelState::default()),
+            )
+            .expect("Metal device"),
         }
     }
 
@@ -180,6 +185,7 @@ impl Device {
             radius: 0,
             dead_rows: false,
             bias_grad: bias.is_some(),
+            allow_neg_inf_bias: false,
         };
         tweak(&mut geom);
         let outs = match self.w.run(Cmd::AttnBwd {

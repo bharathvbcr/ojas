@@ -18,7 +18,7 @@ use ojas_train::recipe::{LoraHostNames, OptimizerRecipe, HEAD_LR_SCALE, LORA_WEI
 use ojas_train::run_control::{ConsumedPrefix, MonotonicClock, WallClockCap};
 use ojas_train::schedule::LrSchedule;
 use ojas_train::step::{
-    AdamWHyper, BankMode, HiddenGrad, ParamSpec, SequenceJob, StepError, StepProvider,
+    AdamWConfig, BankMode, HiddenGrad, ParamSpec, SequenceJob, StepError, StepProvider,
 };
 use ojas_train::trainer::{
     BatchCounts, ConsumedBatch, Hooks, HostParams, MicroBatchPlan, MicroLoss, NonFinitePolicy,
@@ -86,7 +86,7 @@ impl StepProvider for AdapterStub {
 
     fn adamw_step(
         &mut self,
-        _hyper: &AdamWHyper,
+        _hyper: &AdamWConfig,
         step: u64,
         lr_scale: &[f64],
         weight_decay: &[f64],

@@ -71,15 +71,9 @@ fn unified_training_types_coexist_without_renames() {
     assert!(step_sched.lr_at(10).unwrap() > 0.0);
 
     let adamw_cfg = AdamWConfig::nanolab(1e-3, 0.1);
-    let step_hyper = StepAdamWHyper {
-        lr: 1e-3,
-        beta1: 0.9,
-        beta2: 0.999,
-        eps: 1e-8,
-        grad_scale: 1.0,
-    };
+    let step_cfg = AdamWConfig::new(1e-3, 0.9, 0.999, 1e-8).with_grad_scale(1.0);
     assert_eq!(adamw_cfg.lr, 1e-3);
-    assert!(step_hyper.validate().is_ok());
+    assert!(step_cfg.validate().is_ok());
 }
 
 #[test]
@@ -183,6 +177,7 @@ fn all_per_crate_preludes_compile_and_work() {
         let _: fn(&dyn BackendFloat) = |_| {};
         let _: fn(&dyn BackendInt) = |_| {};
         let _: fn(&dyn BackendModule) = |_| {};
+        let _: fn(&dyn BackendOptim) = |_| {};
         let _: fn(&dyn Backend) = |_| {};
         let _: Option<OjasError> = None;
         let _: Option<Autocast<ojas_cpu::CpuBackend>> = None;
@@ -235,7 +230,7 @@ fn all_per_crate_preludes_compile_and_work() {
         assert_eq!(digest.len(), 32);
         let _: Option<TrainConfig> = None;
         let _: Option<LrSchedule> = None;
-        let _: Option<AdamWHyper> = None;
+        let _: Option<AdamWConfig> = None;
     }
 }
 
@@ -254,9 +249,38 @@ fn facade_submodules_are_accessible() {
     let _ = ojas::train::sha256::sha256(b"facade");
     let _ = ojas::train::schedule::LrSchedule::cosine(1, 10).unwrap();
     let _ = ojas::train::schedule::Decay::Cosine;
+    let _ = ojas::calibrate::TemperatureScaler::new(1.0).unwrap();
     let _: Option<ojas::device::DeviceInfo> = None;
     let _: Option<ojas::infer::GenerateConfig> = None;
     ojas::autograd::gradients_match(&[1.0], &[1.0], 1e-6, 1e-6).unwrap();
+}
+
+#[test]
+fn calibrate_module_works_through_facade() {
+    use ojas::calibrate::{
+        BinningStrategy, CalibrationReport, DualThresholdObjective, DualThresholdPolicy,
+        DualThresholdSolver, TemperatureConfig, TemperatureScaler,
+    };
+    use ojas::core::Budget;
+
+    let budget = Budget::new(1 << 20);
+    let logits = [-3.0, -1.5, -0.5, 0.5, 1.5, 3.0];
+    let labels = [false, false, false, true, true, true];
+    let scaler =
+        TemperatureScaler::fit_binary(&logits, &labels, &TemperatureConfig::default(), &budget)
+            .unwrap();
+    let probs = scaler.calibrate_binary(&logits, &budget).unwrap();
+    let report =
+        CalibrationReport::binary(&probs, &labels, 3, BinningStrategy::FixedWidth, &budget)
+            .unwrap();
+    assert!(report.ece.is_finite());
+
+    let sol =
+        DualThresholdSolver::solve(&probs, &labels, &DualThresholdObjective::default(), &budget)
+            .unwrap();
+    let encoded = sol.policy.to_json();
+    let decoded = DualThresholdPolicy::from_json(&encoded).unwrap();
+    assert_eq!(sol.policy, decoded);
 }
 
 #[test]

@@ -11,7 +11,9 @@
 //! The operand rules, the dtype rules and the refusals are the validator's
 //! ([`attention_backward_dims`]); the device limits are this backend's.
 
-use ojas_core::{attention_backward_dims, attention_scale, AttentionGrad};
+use ojas_core::backend_contract::attention_scale;
+use ojas_core::shapes::attention_backward_dims;
+use ojas_core::AttentionGrad;
 
 use super::*;
 use crate::link::AttnBwdGeom;
@@ -31,6 +33,7 @@ fn bwd_geom(
         radius: dims.radius.map_or(Ok(0), |r| u32_dim(op, r))?,
         dead_rows: dims.key_lens && dims.q_len == dims.kv_len,
         bias_grad,
+        allow_neg_inf_bias: dims.allow_neg_inf_bias,
     })
 }
 

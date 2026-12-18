@@ -1159,6 +1159,11 @@ impl CheckpointView {
         self.shard(name).ok()?.info(name).ok()
     }
 
+    /// Sorted tensor names present across all shards in this checkpoint.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.owner.keys().map(String::as_str)
+    }
+
     /// Executes or returns shard.
     pub fn shard(&self, name: &str) -> Result<&SafeTensors<'static>, IoError> {
         match self.owner.get(name) {

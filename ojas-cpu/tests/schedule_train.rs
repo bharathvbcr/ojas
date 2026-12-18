@@ -1,7 +1,7 @@
 //! Cosine multiplier, accumulation, and the Muon/AdamW split.
 //! These assertions do not compile against a crate that only has bare AdamW and Muon steps.
 
-use ojas_core::{AdamWConfig, BackendModule, Budget, MuonNs5Config, OjasError, Tensor};
+use ojas_core::{AdamWConfig, BackendOptim, Budget, MuonNs5Config, OjasError, Tensor};
 use ojas_cpu::{
     clip_grads, mean_micrograds, CpuBackend, GradAccumulator, HybridOptimizer, HybridParam,
 };
@@ -81,24 +81,10 @@ fn warmup_zero_is_no_warmup_and_step_overflow_is_an_error() {
             "step {step}"
         );
     }
-    assert_range(
-        LrSchedule::cosine(4, 0)
-            .map(|_| ())
-            .map_err(OjasError::from),
-    );
+    assert_range(LrSchedule::cosine(4, 0).map(|_| ()));
     let sched = LrSchedule::cosine(4, 20).unwrap();
-    assert_range(
-        sched
-            .multiplier(u64::MAX)
-            .map(|_| ())
-            .map_err(OjasError::from),
-    );
-    assert_range(
-        sched
-            .multiplier(1 << 53)
-            .map(|_| ())
-            .map_err(OjasError::from),
-    );
+    assert_range(sched.multiplier(u64::MAX).map(|_| ()));
+    assert_range(sched.multiplier(1 << 53).map(|_| ()));
     assert_nonfinite(scaled_lr(f64::NAN, 1.0).map(|_| ()));
 }
 

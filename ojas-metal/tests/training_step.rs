@@ -10,9 +10,7 @@
 mod common;
 
 use common::*;
-use ojas_core::{
-    AdamWConfig, Backend, BackendCore, BackendId, BackendModule, MuonNs5Config, OjasError, Tensor,
-};
+use ojas_core::{AdamWConfig, Backend, BackendCore, BackendId, MuonNs5Config, OjasError, Tensor};
 
 const V: usize = 64;
 const D: usize = 64;
@@ -244,7 +242,7 @@ fn metal_training_steps_track_cpu_loss_and_read_back_only_the_loss() {
 /// its own so no other test's charges reach that peak.
 #[test]
 fn reported_optimizer_scratch_is_the_measured_peak() {
-    use ojas_core::{Budget, OptimizerKind};
+    use ojas_core::{BackendOptim, Budget, OptimizerKind};
     for (rows, cols) in [(1, 1), (3, 5), (64, 17), (17, 64), (96, 96)] {
         let m = ojas_metal::MetalBackend::new(Budget::new(1 << 30)).unwrap();
         let muon = m

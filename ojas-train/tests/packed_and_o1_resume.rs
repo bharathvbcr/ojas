@@ -1,12 +1,13 @@
+use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use ojas_train::lm::{PackedNextToken, PackedWindowBatch, WindowBatch};
+use ojas_train::lm::{PackedNextToken, PackedWindowBatch, WindowBatch, PACKED_IGNORE_TARGET};
 use ojas_train::recipe::OptimizerRecipe;
 use ojas_train::run_control::{Clock, ConsumedPrefix, WallClockCap};
 use ojas_train::schedule::LrSchedule;
 use ojas_train::step::{
-    AdamWHyper, BankMode, HiddenGrad, PackedSequenceJob, ParamSpec, SequenceJob, StepError,
+    AdamWConfig, BankMode, HiddenGrad, PackedSequenceJob, ParamSpec, SequenceJob, StepError,
     StepProvider,
 };
 use ojas_train::trainer::{
@@ -120,7 +121,7 @@ impl StepProvider for CountingProvider {
 
     fn adamw_step(
         &mut self,
-        hyper: &AdamWHyper,
+        hyper: &AdamWConfig,
         step: u64,
         _lr_scale: &[f64],
         _weight_decay: &[f64],
@@ -336,4 +337,111 @@ fn o1_checkpoint_resume_skips_prefix_scan_and_matches_uninterrupted_run() {
     ));
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn packed_next_token_masks_eos_targets_scales_by_supervised_and_refuses_all_masked() {
+    use ojas_train::trainer::Objective;
+
+    // 6 total positions across 2 segments: [0..3] and [3..6], with EOS at positions 2 and 5.
+    let masked_batch = PackedWindowBatch {
+        index: 0,
+        tokens: vec![1, 2, 0, 3, 4, 0],
+        targets: vec![2, 0, PACKED_IGNORE_TARGET, 4, 0, PACKED_IGNORE_TARGET],
+        cu_seqlens: vec![0, 3, 6],
+    };
+
+    // 1. Packed plan filters positions/targets and scales by 4 supervised tokens (not 6).
+    let mut obj_packed = PackedNextToken::new(2).unwrap();
+    let plan_packed = obj_packed.plan_packed(&masked_batch).unwrap().unwrap();
+    assert_eq!(plan_packed.positions.as_deref(), Some(&[0u32, 1, 3, 4][..]));
+    assert_eq!(plan_packed.targets.as_ref(), &[2u32, 0, 4, 0]);
+    assert_eq!(plan_packed.row_scale, 1.0 / (4.0 * 2.0));
+    assert_eq!(plan_packed.counts.supervised_tokens, 4);
+    assert_eq!(plan_packed.counts.total_positions, 6);
+    assert_eq!(obj_packed.close(&[12.0]).unwrap().total, 3.0);
+
+    // 2. Fallback plan filters per-segment positions/targets identically.
+    let mut obj_seq = PackedNextToken::new(2).unwrap();
+    let plan_seq = obj_seq.plan(&masked_batch).unwrap();
+    assert_eq!(plan_seq.sequences.len(), 2);
+    assert_eq!(plan_seq.sequences[0].tokens, vec![1, 2, 0]);
+    assert_eq!(plan_seq.sequences[0].positions, vec![0, 1]);
+    assert_eq!(plan_seq.sequences[0].targets, vec![2, 0]);
+    assert_eq!(plan_seq.sequences[1].tokens, vec![3, 4, 0]);
+    assert_eq!(plan_seq.sequences[1].positions, vec![0, 1]);
+    assert_eq!(plan_seq.sequences[1].targets, vec![4, 0]);
+    assert_eq!(plan_seq.row_scale, 1.0 / (4.0 * 2.0));
+    assert_eq!(plan_seq.counts.supervised_tokens, 4);
+    assert_eq!(plan_seq.counts.total_positions, 6);
+    assert_eq!(obj_seq.close(&[5.0, 7.0]).unwrap().total, 3.0);
+
+    // 3. End-to-end train() with packed vs fallback produces identical loss and counts.
+    let masked_batch_2 = PackedWindowBatch {
+        index: 1,
+        tokens: vec![2, 3, 0, 4, 5, 0],
+        targets: vec![3, 0, PACKED_IGNORE_TARGET, 5, 0, PACKED_IGNORE_TARGET],
+        cu_seqlens: vec![0, 3, 6],
+    };
+    let masked_batches = vec![masked_batch, masked_batch_2];
+    let cfg = make_cfg(2, None);
+    let mut prov_packed = CountingProvider::new(true);
+    let mut train_obj_packed = PackedNextToken::new(1).unwrap();
+    let r_packed = Trainer::new(&mut prov_packed, cfg.clone())
+        .train(
+            &mut train_obj_packed,
+            masked_batches.clone().into_iter().map(Ok),
+            &FixedClock,
+            None,
+            &mut Hooks::default(),
+        )
+        .unwrap();
+    let mut prov_seq = CountingProvider::new(false);
+    let mut train_obj_seq = PackedNextToken::new(1).unwrap();
+    let r_seq = Trainer::new(&mut prov_seq, cfg)
+        .train(
+            &mut train_obj_seq,
+            masked_batches.into_iter().map(Ok),
+            &FixedClock,
+            None,
+            &mut Hooks::default(),
+        )
+        .unwrap();
+    assert_eq!(r_packed.loss_log, r_seq.loss_log);
+    assert_eq!(r_packed.consumed_digest, r_seq.consumed_digest);
+    assert_eq!(r_packed.counts.supervised_tokens, 8);
+    assert_eq!(r_packed.counts.total_positions, 12);
+    assert_eq!(r_seq.counts.supervised_tokens, 8);
+    assert_eq!(r_seq.counts.total_positions, 12);
+
+    // 4. Unmasked batch preserves zero-copy borrowed targets and `positions: None`.
+    let unmasked_batch = PackedWindowBatch {
+        index: 1,
+        tokens: vec![1, 2, 3, 4],
+        targets: vec![2, 3, 4, 5],
+        cu_seqlens: vec![0, 2, 4],
+    };
+    let mut obj_unmasked = PackedNextToken::new(1).unwrap();
+    let plan_unmasked = obj_unmasked.plan_packed(&unmasked_batch).unwrap().unwrap();
+    assert!(plan_unmasked.positions.is_none());
+    assert!(matches!(plan_unmasked.targets, Cow::Borrowed(_)));
+    assert_eq!(plan_unmasked.counts.supervised_tokens, 4);
+    assert_eq!(plan_unmasked.counts.total_positions, 4);
+
+    // 5. All-masked batch (0 supervised tokens) is refused in both plan and plan_packed.
+    let all_masked = PackedWindowBatch {
+        index: 2,
+        tokens: vec![0, 0, 0],
+        targets: vec![PACKED_IGNORE_TARGET; 3],
+        cu_seqlens: vec![0, 1, 2, 3],
+    };
+    let mut obj_err = PackedNextToken::new(1).unwrap();
+    assert!(matches!(
+        obj_err.plan(&all_masked),
+        Err(TrainError::Refused(_))
+    ));
+    assert!(matches!(
+        obj_err.plan_packed(&all_masked),
+        Err(TrainError::Refused(_))
+    ));
 }

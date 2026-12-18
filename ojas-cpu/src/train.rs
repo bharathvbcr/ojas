@@ -18,9 +18,8 @@
 
 use std::sync::Arc;
 
-use ojas_core::{
-    checked_product, clip_scale, next_step, AdamWConfig, MuonNs5Config, Numerics, OjasError,
-};
+use ojas_core::backend_contract::{clip_scale, next_step};
+use ojas_core::{checked_product, AdamWConfig, MuonNs5Config, Numerics, OjasError};
 use ojas_train::recipe::{OptimGroup, ADAM_HYBRID_WEIGHT_DECAY, MUON_MOMENTUM, MUON_WEIGHT_DECAY};
 use ojas_train::schedule::scaled_lr;
 
@@ -374,11 +373,7 @@ fn try_reserve_f32(op: &'static str, data: &mut Vec<f32>, len: usize) -> Result<
             detail: "allocation byte length overflows".to_string(),
         })?;
     if data.try_reserve_exact(len).is_err() {
-        return Err(OjasError::CapacityExceeded {
-            requested: bytes,
-            cap: bytes,
-            live: 0,
-        });
+        return Err(OjasError::capacity_exceeded(bytes, bytes, 0));
     }
     Ok(())
 }

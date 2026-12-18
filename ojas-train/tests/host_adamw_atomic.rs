@@ -13,7 +13,7 @@ use ojas_train::mock::ToyProvider;
 use ojas_train::recipe::{OptimizerRecipe, BETA1, EPS, WEIGHT_DECAY};
 use ojas_train::run_control::{ConsumedPrefix, MonotonicClock, WallClockCap};
 use ojas_train::schedule::LrSchedule;
-use ojas_train::step::{AdamWHyper, ParamSpec, StepError, StepProvider};
+use ojas_train::step::{AdamWConfig, ParamSpec, StepError, StepProvider};
 use ojas_train::trainer::{
     BatchCounts, ConsumedBatch, Hooks, HostParams, MicroBatchPlan, MicroLoss, NonFinitePolicy,
     Objective, SequenceWork, TrainConfig, TrainError, Trainer,
@@ -35,13 +35,14 @@ fn toy() -> ToyProvider {
     ToyProvider::new(VOCAB, HIDDEN, LAYERS, 42).expect("toy provider")
 }
 
-fn hyper() -> AdamWHyper {
-    AdamWHyper {
+fn hyper() -> AdamWConfig {
+    AdamWConfig {
         lr: LR,
         beta1: BETA1,
         beta2: BETA2,
         eps: EPS,
         grad_scale: 1.0,
+        weight_decay: 0.0,
     }
 }
 

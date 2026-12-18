@@ -2,8 +2,8 @@
 //! `Decay::OneCycle`) and metric-driven `ReduceOnPlateau`.
 
 use ojas_train::schedule::{
-    Decay, LrSchedule, PlateauMode, ReduceOnPlateau, ReduceOnPlateauConfig, ScheduleError,
-    ThresholdMode,
+    Decay, DecayJson, LrSchedule, LrScheduleJson, PlateauMode, ReduceOnPlateau,
+    ReduceOnPlateauConfig, ScheduleError, ThresholdMode,
 };
 
 #[test]

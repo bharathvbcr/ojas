@@ -1,0 +1,46 @@
+# tessl inference engine, C ABI and binding contract (crate `tessl` 0.2.0, C ABI 14).
+# This is not an OpenAPI document: the only network surface (`tessl-embed`) is described at the end.
+# Source of truth is the code: src/capi.rs, src/capi_embedgemma2.rs, python/tessl_torch/__init__.py, go/embedgemma2/.
+contract: tessl-engine-abi-bindings
+c_abi:
+  version: 14
+  version_symbol: tessl_abi_version
+  version_constant: TESSL_ABI_VERSION   # src/capi.rs
+  max_tensor_rank: 6                    # TESSL_MAX_DIMS
+  removed_at_14: >-
+    whole-step Qwen3.5 training, the host AdamW object, 13 training symbols and the gradient and
+    AdamW directions of tessl_qwen35_copy (ojas owns Metal training)
+  consumer_rule: a binding built for another version number must refuse to load the library
+
+python_binding:
+  module: python/tessl_torch
+  loads: libtessl.dylib via ctypes (override with TESSL_LIB)
+  expected_abi: 14
+  on_mismatch: raise TesslError naming the library path and both versions
+  live_surface: [cross_entropy, cross_entropy_rows, clip_coef, Qwen35 (load, parameters, load_parameters, read_parameter, write_parameter, describe), EmbeddingGemma 2 entries]
+
+go_binding:
+  module: github.com/bharathvbcr/tessl/go
+  go: "1.27"
+  platform: darwin/arm64 with a Metal device
+  carried_by: gusset v0.0.3 (panic firewall, bounded pool, deadlines)
+  entry_points:
+    - "embedgemma2.Load(snapshotDir string, opts Options) (*Model, error)"
+    - "(*Model).EmbedTexts(ctx, texts []string, task string, truncateDim int) ([][]float32, error)"
+    - image, audio, video, mixed and byte-slice variants in go/embedgemma2/media.go and mixed.go
+  guarantees: rows are L2-normalised; truncateDim prefix is renormalised
+  not_contained: abort, SIGSEGV, GPU driver fault (the Go process ends)
+
+model_loading:
+  qwen35:
+    supported: affine 4-bit group-64 uniform MLX quantisation; the dense checkpoint layouts the config parser accepts
+    refused_by_name: [MoE, attention bias, ungated attention output, non-SiLU activation, mlp_only_layers, non-default RoPE, key head dim other than 128, attention head dim other than 256, missing tie_word_embeddings]
+  decode_session:
+    prefill: "Qwen35Model::prefill(ids, max_new) -> (Decode, first-token logits)"
+    step: "Decode::step(id) -> [vocab] f32 logits; refused after max_new tokens, after a weight write, after a failed step"
+
+http:
+  server: tessl-embed (go/cmd/tessl-embed)
+  bind: 127.0.0.1, default port 11435
+  endpoint: POST /api/embed   # Ollama-compatible request and response shape
+  note: request and response bodies are defined by the Ollama API and by go/cmd/tessl-embed/server.go; they are not restated here

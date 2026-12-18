@@ -2,7 +2,7 @@
 //! against what the torch fixtures record. (ojas-cpu is this crate's
 //! existing dev-dependency.)
 
-use ojas_core::{BackendModule, Budget, MuonNs5Config, Ns5Precision, Numerics, Tensor};
+use ojas_core::{BackendOptim, Budget, MuonNs5Config, Ns5Precision, Numerics, Tensor};
 use ojas_cpu::CpuBackend;
 use ojas_oracle::golden::{lr_schedules, muon_step_bf16, tiny_trace, MuonStepCase, Ns5};
 use ojas_oracle::parity::LR_MULT_REL_TOL;

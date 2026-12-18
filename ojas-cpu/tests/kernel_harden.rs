@@ -2,8 +2,9 @@
 //! A failure is a real mismatch with the scalar reduction order, the causal
 //! mask, or the existing non-finite / empty-tensor policy.
 
+use ojas_core::backend_contract::RMS_NORM_EPS;
 use ojas_core::{
-    exp_exact, AdamWConfig, BackendModule, Budget, DType, Numerics, Tensor, RMS_NORM_EPS,
+    exp_exact, AdamWConfig, BackendModule, BackendOptim, Budget, DType, Numerics, Tensor,
 };
 use ojas_cpu::{CpuBackend, GradAccumulator};
 use ojas_train::schedule::{scaled_lr, LrSchedule};
@@ -780,12 +781,7 @@ fn accumulation_count_and_warmup_edges() {
 
     let exact = LrSchedule::cosine(1 << 53, 1 << 53).unwrap();
     assert!((exact.multiplier((1 << 53) - 1).unwrap() - 1.0).abs() < 1e-12);
-    assert_range(
-        exact
-            .multiplier(1 << 53)
-            .map(|_| ())
-            .map_err(ojas_core::OjasError::from),
-    );
+    assert_range(exact.multiplier(1 << 53).map(|_| ()));
     assert_nonfinite(scaled_lr(1e308, 1e10).map(|_| ()));
     assert_eq!(scaled_lr(0.0, 0.25).unwrap(), 0.0);
 }

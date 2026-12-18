@@ -35,7 +35,7 @@ use ojas_model::qwen35::adapters::{BaseIdentity, QuantStorage, QuantizerRecord};
 use ojas_model::qwen35::{DeviceHooks, LoraInit, OpenConfig, TapeStepProvider};
 use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
 use ojas_train::step::{
-    AdamWHyper, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError, StepProvider,
+    AdamWConfig, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError, StepProvider,
 };
 use qwen35_common::lora::*;
 use qwen35_common::*;
@@ -155,12 +155,13 @@ fn outside(_: &[u32], hidden: &[f32]) -> Result<Vec<f32>, StepError> {
 fn arm_line<B: Backend>(name: &str, mut p: TapeStepProvider<B>, scratch: &Path) -> String {
     let n = p.parameters().iter().filter(|s| s.trainable).count();
     let (lr_scale, wd) = (vec![1.0; n], vec![0.01; n]);
-    let hyper = AdamWHyper {
+    let hyper = AdamWConfig {
         lr: 5e-3,
         beta1: 0.9,
         beta2: 0.999,
         eps: 1e-8,
         grad_scale: 0.5,
+        weight_decay: 0.0,
     };
     let mut line = name.to_string();
     for s in 0..3 {
