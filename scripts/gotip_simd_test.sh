@@ -71,9 +71,9 @@ has "NOT RUN: gotip is not on PATH" && reason_has "gotip is not on PATH"; check 
 run gotip.sh -- uname cargo gotip
 [[ "$rc" -eq 0 ]] && log_has "gotip test -a -tags gusset_pkgconfig -count=1 -timeout 20m ./..."; check "gotip.sh present: runs gotip test with -a (got $rc)" $?
 log_has "cargo build --offline -p ojas-gusset-engine"; check "gotip.sh present: builds the staticlib first" $?
-grep -q 'gen-pkgconfig --os darwin' "$LOG" && grep -q 'PKG_CONFIG_PATH=.*/go/\.pkgconfig$' "$LOG"; check "gotip.sh on Darwin: gen-pkgconfig --os darwin and PKG_CONFIG_PATH is go/.pkgconfig" $?
+grep -q 'gen-pkgconfig --os darwin --profile debug' "$LOG" && grep -q 'PKG_CONFIG_PATH=.*/go/\.pkgconfig/darwin-debug$' "$LOG"; check "gotip.sh on Darwin: gen-pkgconfig --os darwin and PKG_CONFIG_PATH is go/.pkgconfig/darwin-debug" $?
 run gotip.sh STUB_UNAME=Linux -- uname cargo gotip
-grep -q 'gen-pkgconfig --os linux' "$LOG" && grep -q 'PKG_CONFIG_PATH=.*/go/\.pkgconfig$' "$LOG"; check "gotip.sh on Linux: gen-pkgconfig --os linux and PKG_CONFIG_PATH is go/.pkgconfig" $?
+grep -q 'gen-pkgconfig --os linux --profile debug' "$LOG" && grep -q 'PKG_CONFIG_PATH=.*/go/\.pkgconfig/linux-debug$' "$LOG"; check "gotip.sh on Linux: gen-pkgconfig --os linux and PKG_CONFIG_PATH is go/.pkgconfig/linux-debug" $?
 run gotip.sh STUB_UNAME=Plan9 -- uname cargo gotip
 [[ "$rc" -eq 1 ]] && has "Plan9"; check "gotip.sh on an unsupported OS: exits 1 naming it (got $rc)" $?
 run gotip.sh STUB_GOTIP_VERSION_FAIL=1 -- uname cargo gotip

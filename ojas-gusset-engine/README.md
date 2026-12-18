@@ -23,7 +23,7 @@ flowchart TD
     end
 
     subgraph GoBuild["Go CGO Integration"]
-        GoTest["PKG_CONFIG_PATH=$PWD/.pkgconfig go test -a -tags gusset_pkgconfig ./..."]
+        GoTest["make -C go test (sets PKG_CONFIG_PATH=go/.pkgconfig/<os>-<profile>)"]
     end
 
     Crates --> Engine
@@ -39,7 +39,7 @@ flowchart TD
 
 ## Pkg-Config Generation (`go/gen-pkgconfig.sh`)
 
-`go/gen-pkgconfig.sh` (or `make -C go pkgconfig`) generates `go/.pkgconfig/gusset.pc` from the resolved `gusset` Go module version (`v0.0.3`) and `gusset.h` directory (or a `gusset/install.sh` prefix via `--gusset-prefix`), selecting the platform linker flags for macOS or Linux and `debug` or `release` profiles automatically.
+`go/gen-pkgconfig.sh` (or `make -C go pkgconfig`) generates `go/.pkgconfig/<os>-<profile>/gusset.pc` from the in-repo `ffi/gusset` module (`v0.0.3`, `ffi/gusset/internal/ffi/gusset.h`) or a `gusset/install.sh` prefix via `--gusset-prefix`, selecting the platform linker flags for macOS or Linux and `debug` or `release` profiles automatically.
 
 ---
 
@@ -53,7 +53,7 @@ flowchart TD
 > Or explicitly:
 > ```bash
 > cargo build -p ojas-gusset-engine
-> cd go && ./gen-pkgconfig.sh && PKG_CONFIG_PATH="$PWD/.pkgconfig" go test -a -tags gusset_pkgconfig -v -count=1 ./...
+> cd go && ./gen-pkgconfig.sh && PKG_CONFIG_PATH="$PWD/.pkgconfig/$(uname -s | tr '[:upper:]' '[:lower:]')-debug" go test -a -tags gusset_pkgconfig -v -count=1 ./...
 > ```
 
 > [!NOTE]

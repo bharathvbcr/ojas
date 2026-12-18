@@ -472,6 +472,7 @@ fn entries<'a>(s: &'a mut [State], g: &'a [Tensor]) -> Vec<AdamWEntry<'a>> {
                 beta2: 0.999,
                 eps: 1e-8,
                 weight_decay: 0.0,
+                grad_scale: 1.0,
             },
         })
         .collect()

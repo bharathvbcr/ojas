@@ -20,7 +20,6 @@ bench/out/
 coverage.out
 go/coverage.out
 go/.pkgconfig/
-.cargo/config.local.toml
 go.work
 go.work.sum
 bin/

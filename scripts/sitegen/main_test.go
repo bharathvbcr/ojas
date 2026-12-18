@@ -2,10 +2,12 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -208,6 +210,10 @@ const fixtureCaps = `{
     "metal_general_max_head_dim": 256,
     "wgpu_max_head_dim": 256
   },
+  "autocast_mode": {
+    "non_exhaustive": false,
+    "variants": ["Off", "Bf16", "F16", "Fp8"]
+  },
   "backends": {
     "implementations": {
       "cpu": {
@@ -238,6 +244,10 @@ const fixtureCaps = `{
     },
     "refusing_trait_defaults": ["group_norm_backward"],
     "total_methods": 120
+  },
+  "dtype": {
+    "non_exhaustive": true,
+    "variants": ["F32", "Bf16", "F16", "U32", "F64", "I8", "I16", "I32", "I64", "U8", "Bool", "Fp8E4M3", "Fp8E5M2"]
   },
   "extensions": [
     {
@@ -1327,6 +1337,191 @@ func TestMermaidDiagramContrastTokens(t *testing.T) {
 	}
 }
 
+func TestAnnouncementBannerContrast(t *testing.T) {
+	indexHTML := readSiteAsset(t, "site/index.html")
+
+	// Parse the inline Tailwind brand palette from site/index.html.
+	reBrandBlock := regexp.MustCompile(`(?s)\bbrand\s*:\s*\{([^}]*)\}`)
+	brandBlock := reBrandBlock.FindStringSubmatch(indexHTML)
+	if len(brandBlock) < 2 {
+		t.Fatalf("site/index.html missing inline Tailwind brand palette")
+	}
+	brandPalette := map[string]string{}
+	rePaletteEntry := regexp.MustCompile(`([a-zA-Z0-9]+)\s*:\s*'(#[0-9a-fA-F]{6})'`)
+	for _, m := range rePaletteEntry.FindAllStringSubmatch(brandBlock[1], -1) {
+		brandPalette[m[1]] = strings.ToLower(m[2])
+	}
+
+	// Standard Tailwind v3 colors used in #announcement.
+	tailwindColors := map[string]string{
+		"black":     "#000000",
+		"white":     "#ffffff",
+		"slate-50":  "#f8fafc",
+		"slate-100": "#f1f5f9",
+		"slate-200": "#e2e8f0",
+		"slate-300": "#cbd5e1",
+		"slate-400": "#94a3b8",
+		"slate-500": "#64748b",
+		"slate-600": "#475569",
+		"slate-700": "#334155",
+		"slate-800": "#1e293b",
+		"slate-900": "#0f172a",
+		"slate-950": "#020617",
+	}
+
+	resolveColor := func(token string) (rgbColor, float64) {
+		t.Helper()
+		alpha := 1.0
+		name := token
+		if base, pct, ok := strings.Cut(token, "/"); ok {
+			n, err := strconv.ParseFloat(pct, 64)
+			if err != nil {
+				t.Fatalf("invalid opacity modifier in %q: %v", token, err)
+			}
+			alpha = n / 100.0
+			name = base
+		}
+		var hex string
+		if shade, ok := strings.CutPrefix(name, "brand-"); ok {
+			hex = brandPalette[shade]
+		} else {
+			hex = tailwindColors[name]
+		}
+		if hex == "" {
+			t.Fatalf("could not resolve Tailwind color token %q", token)
+		}
+		c, err := parseHexColor(hex)
+		if err != nil {
+			t.Fatalf("parseHexColor(%q) for %q: %v", hex, token, err)
+		}
+		return c, alpha
+	}
+
+	compositeOver := func(fg rgbColor, alpha float64, bg rgbColor) rgbColor {
+		return rgbColor{
+			r: uint8(math.Round(float64(fg.r)*alpha + float64(bg.r)*(1-alpha))),
+			g: uint8(math.Round(float64(fg.g)*alpha + float64(bg.g)*(1-alpha))),
+			b: uint8(math.Round(float64(fg.b)*alpha + float64(bg.b)*(1-alpha))),
+		}
+	}
+
+	findClassWithPrefix := func(classes []string, prefix string) string {
+		for _, cls := range classes {
+			if strings.HasPrefix(cls, prefix) {
+				val := strings.TrimPrefix(cls, prefix)
+				if strings.HasPrefix(val, "brand-") || strings.HasPrefix(val, "slate-") ||
+					val == "black" || val == "white" ||
+					strings.HasPrefix(val, "white/") || strings.HasPrefix(val, "black/") {
+					return val
+				}
+			}
+		}
+		return ""
+	}
+
+	// Extract the #announcement opening tag and its inner block.
+	reAnnounce := regexp.MustCompile(`(?s)<div\s+id="announcement"\s+class="([^"]+)"[^>]*>(.*?)</div>\s*</div>`)
+	annMatch := reAnnounce.FindStringSubmatch(indexHTML)
+	if len(annMatch) < 3 {
+		t.Fatalf("site/index.html missing #announcement banner")
+	}
+	bannerClasses := strings.Fields(annMatch[1])
+	bannerBody := annMatch[2]
+
+	type stopSpec struct {
+		name  string
+		token string
+		color rgbColor
+	}
+	var stops []stopSpec
+	for _, prefix := range []string{"from-", "via-", "to-"} {
+		tok := findClassWithPrefix(bannerClasses, prefix)
+		if tok == "" {
+			t.Fatalf("#announcement missing %s* gradient stop class in %q", prefix, annMatch[1])
+		}
+		c, a := resolveColor(tok)
+		if a != 1.0 {
+			t.Fatalf("#announcement gradient stop %s%s expected opaque color", prefix, tok)
+		}
+		stops = append(stops, stopSpec{name: prefix + tok, token: tok, color: c})
+	}
+
+	// Extract Verified badge, banner copy, and #dismissAnnounce button.
+	reVerified := regexp.MustCompile(`(?s)<span\s+class="([^"]+)"[^>]*>\s*Verified\s*</span>`)
+	verifiedMatch := reVerified.FindStringSubmatch(bannerBody)
+	if len(verifiedMatch) < 2 {
+		t.Fatalf("#announcement missing Verified badge span")
+	}
+	verifiedClasses := strings.Fields(verifiedMatch[1])
+	verifiedTextTok := findClassWithPrefix(verifiedClasses, "text-")
+	verifiedBgTok := findClassWithPrefix(verifiedClasses, "bg-")
+	if verifiedTextTok == "" {
+		t.Fatalf("Verified badge missing text-* class in %q", verifiedMatch[1])
+	}
+
+	reCopy := regexp.MustCompile(`(?s)<span\s+class="([^"]+)"[^>]*>\s*<strong>`)
+	copyMatch := reCopy.FindStringSubmatch(bannerBody)
+	if len(copyMatch) < 2 {
+		t.Fatalf("#announcement missing banner copy span")
+	}
+	copyTextTok := findClassWithPrefix(strings.Fields(copyMatch[1]), "text-")
+	if copyTextTok == "" {
+		t.Fatalf("banner copy missing text-* class in %q", copyMatch[1])
+	}
+
+	reDismiss := regexp.MustCompile(`(?s)<button\b[^>]*id="dismissAnnounce"[^>]*class="([^"]+)"`)
+	dismissMatch := reDismiss.FindStringSubmatch(bannerBody)
+	if len(dismissMatch) < 2 {
+		t.Fatalf("#announcement missing #dismissAnnounce button")
+	}
+	dismissClasses := strings.Fields(dismissMatch[1])
+	dismissTextTok := findClassWithPrefix(dismissClasses, "text-")
+	dismissHoverTextTok := findClassWithPrefix(dismissClasses, "hover:text-")
+	dismissHoverBgTok := findClassWithPrefix(dismissClasses, "hover:bg-")
+	if dismissTextTok == "" {
+		t.Fatalf("#dismissAnnounce missing text-* class in %q", dismissMatch[1])
+	}
+
+	type textElement struct {
+		name    string
+		fgToken string
+		bgToken string
+	}
+	elements := []textElement{
+		{name: "Verified badge", fgToken: verifiedTextTok, bgToken: verifiedBgTok},
+		{name: "banner copy", fgToken: copyTextTok},
+		{name: "#dismissAnnounce", fgToken: dismissTextTok},
+	}
+	if dismissHoverTextTok != "" {
+		elements = append(elements, textElement{
+			name:    "#dismissAnnounce:hover",
+			fgToken: dismissHoverTextTok,
+			bgToken: dismissHoverBgTok,
+		})
+	}
+
+	// WCAG 2.2 SC 1.4.3 Contrast (Minimum) (Level AA): >= 4.5:1 across every banner gradient stop.
+	for _, el := range elements {
+		fg, fgAlpha := resolveColor(el.fgToken)
+		for _, stop := range stops {
+			bg := stop.color
+			if el.bgToken != "" {
+				fill, fillAlpha := resolveColor(el.bgToken)
+				bg = compositeOver(fill, fillAlpha, bg)
+			}
+			effFg := compositeOver(fg, fgAlpha, bg)
+			if ratio := contrastRatio(effFg, bg); ratio < 4.5 {
+				bgDesc := stop.name
+				if el.bgToken != "" {
+					bgDesc = fmt.Sprintf("%s over %s", el.bgToken, stop.name)
+				}
+				t.Errorf("%s (%s on %s): contrast %.2f:1 < 4.5:1",
+					el.name, el.fgToken, bgDesc, ratio)
+			}
+		}
+	}
+}
+
 var (
 	interactiveTagRe = regexp.MustCompile(`(?is)<(button|a)\b[^>]*>`)
 	classAttrRe      = regexp.MustCompile(`(?is)\bclass\s*=\s*(?:"([^"]*)"|'([^']*)')`)
@@ -1592,6 +1787,48 @@ func TestReferenceCSSCopyButtonTargetSize(t *testing.T) {
 	for _, want := range []string{"grid-column: 1 / -1", "grid-row: 2", "min-width: 0", "border-radius: 0 0 .75rem .75rem"} {
 		if !strings.Contains(preRule, want) {
 			t.Errorf(".prose-ojas .code pre missing %q: %s", want, preRule)
+		}
+	}
+}
+
+func TestReferenceCSSProseOverflowWrap(t *testing.T) {
+	cssPath := "site/assets/reference.css"
+	raw, err := os.ReadFile(cssPath)
+	if err != nil {
+		raw, err = os.ReadFile(filepath.Join("..", "..", cssPath))
+	}
+	if err != nil {
+		t.Fatalf("read %s: %v", cssPath, err)
+	}
+	css := string(raw)
+
+	findRule := func(selector string) string {
+		t.Helper()
+		prefix := selector + " {"
+		for _, line := range strings.Split(css, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, prefix) {
+				return trimmed
+			}
+		}
+		t.Fatalf("missing CSS rule for %q in %s", selector, cssPath)
+		return ""
+	}
+
+	proseRule := findRule(".prose-ojas")
+	if !strings.Contains(proseRule, "overflow-wrap: break-word") {
+		t.Errorf(".prose-ojas missing overflow-wrap: break-word: %s", proseRule)
+	}
+
+	inlineCodeRule := findRule(".prose-ojas code")
+	if !strings.Contains(inlineCodeRule, "overflow-wrap: anywhere") {
+		t.Errorf(".prose-ojas code missing overflow-wrap: anywhere: %s", inlineCodeRule)
+	}
+
+	preCodeRule := findRule(".prose-ojas pre code")
+	for _, want := range []string{"overflow-wrap: normal", "white-space: pre"} {
+		if !strings.Contains(preCodeRule, want) {
+			t.Errorf(".prose-ojas pre code missing %q: %s", want, preCodeRule)
 		}
 	}
 }

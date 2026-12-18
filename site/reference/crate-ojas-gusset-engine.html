@@ -147,8 +147,11 @@
 <p class="ref-nav-cat">Crates</p>
 <ul>
 <li><a href="readme.html">Project README</a></li>
+<li><a href="crate-extensions-tessl.html">extensions-tessl</a></li>
+<li><a href="crate-ffi-gusset-crates-gusset.html">ffi-gusset-crates-gusset</a></li>
 <li><a href="crate-ojas.html">ojas</a></li>
 <li><a href="crate-ojas-autograd.html">ojas-autograd</a></li>
+<li><a href="crate-ojas-calibrate.html">ojas-calibrate</a></li>
 <li><a href="crate-ojas-capi.html">ojas-capi</a></li>
 <li><a href="crate-ojas-cluster.html">ojas-cluster</a></li>
 <li><a href="crate-ojas-core.html">ojas-core</a></li>
@@ -196,7 +199,7 @@
     end
 
     subgraph GoBuild[&#34;Go CGO Integration&#34;]
-        GoTest[&#34;PKG_CONFIG_PATH=$PWD/.pkgconfig go test -a -tags gusset_pkgconfig ./...&#34;]
+        GoTest[&#34;make -C go test (sets PKG_CONFIG_PATH=go/.pkgconfig/&lt;os&gt;-&lt;profile&gt;)&#34;]
     end
 
     Crates --&gt; Engine
@@ -208,14 +211,14 @@
     PCLinux --&gt; GoTest</pre><figcaption id="diagram-1-title">ojas-gusset-engine static library build and Go CGO linking pipeline</figcaption></figure>
 <hr>
 <h2 id="pkg-config-generation-gogen-pkgconfigsh">Pkg-Config Generation (<code>go/gen-pkgconfig.sh</code>) <a class="anchor" href="#pkg-config-generation-gogen-pkgconfigsh" aria-label="Link to this section">#</a></h2>
-<p><code>go/gen-pkgconfig.sh</code> (or <code>make -C go pkgconfig</code>) generates <code>go/.pkgconfig/gusset.pc</code> from the resolved <code>gusset</code> Go module version (<code>v0.0.3</code>) and <code>gusset.h</code> directory (or a <code>gusset/install.sh</code> prefix via <code>--gusset-prefix</code>), selecting the platform linker flags for macOS or Linux and <code>debug</code> or <code>release</code> profiles automatically.</p>
+<p><code>go/gen-pkgconfig.sh</code> (or <code>make -C go pkgconfig</code>) generates <code>go/.pkgconfig/&lt;os&gt;-&lt;profile&gt;/gusset.pc</code> from the in-repo <code>ffi/gusset</code> module (<code>v0.0.3</code>, <code>ffi/gusset/internal/ffi/gusset.h</code>) or a <code>gusset/install.sh</code> prefix via <code>--gusset-prefix</code>, selecting the platform linker flags for macOS or Linux and <code>debug</code> or <code>release</code> profiles automatically.</p>
 <hr>
 <h2 id="compilation-invariants--reminders">Compilation Invariants &amp; Reminders <a class="anchor" href="#compilation-invariants--reminders" aria-label="Link to this section">#</a></h2>
 <aside class="alert alert-caution"><p class="alert-title">Caution</p><p><strong>Go Build Cache Invalidation:</strong> Go&#39;s build caching mechanism does not monitor changes to externally built C/Rust archives like <code>libgusset.a</code>. When rebuilding <code>ojas-gusset-engine</code>, <strong>always run <code>go test</code> with the <code>-a</code> flag</strong> (force recompile) to avoid linking against stale object files:</p>
 <div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>make -C go test</code></pre></div>
 <p>Or explicitly:</p>
 <div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>cargo build -p ojas-gusset-engine
-cd go &amp;&amp; ./gen-pkgconfig.sh &amp;&amp; PKG_CONFIG_PATH=&#34;$PWD/.pkgconfig&#34; go test -a -tags gusset_pkgconfig -v -count=1 ./...</code></pre></div>
+cd go &amp;&amp; ./gen-pkgconfig.sh &amp;&amp; PKG_CONFIG_PATH=&#34;$PWD/.pkgconfig/$(uname -s | tr &#39;[:upper:]&#39; &#39;[:lower:]&#39;)-debug&#34; go test -a -tags gusset_pkgconfig -v -count=1 ./...</code></pre></div>
 </aside>
 <aside class="alert alert-note"><p class="alert-title">Note</p><p><code>go/gen-pkgconfig.sh</code> auto-detects macOS vs. Linux and omits Apple frameworks on Linux. Pass <code>--profile release</code> for release builds.</p>
 </aside>

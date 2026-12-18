@@ -1,7 +1,7 @@
 # Build and test targets for the ojas Go binding.
 #
-#   make -C go pkgconfig          generate go/.pkgconfig/gusset.pc (debug, host OS)
-#   make -C go pkgconfig-release  generate go/.pkgconfig/gusset.pc (release, host OS)
+#   make -C go pkgconfig          generate go/.pkgconfig/<os>-debug/gusset.pc
+#   make -C go pkgconfig-release  generate go/.pkgconfig/<os>-release/gusset.pc
 #   make -C go test               build libgusset.a (debug), generate gusset.pc, run go test
 #   make -C go test-release       build libgusset.a (release), generate gusset.pc, run go test
 #   make -C go check-parity       verify Go and Cargo gusset version parity
@@ -10,7 +10,14 @@
 SHELL      := /bin/bash -o pipefail
 GO         ?= go
 PROFILE    ?= debug
-PC_DIR     ?= $(CURDIR)/.pkgconfig
+UNAME_S    := $(shell uname -s)
+ifeq ($(UNAME_S),Darwin)
+  TARGET_OS ?= darwin
+else
+  TARGET_OS ?= linux
+endif
+PC_ROOT    := $(CURDIR)/.pkgconfig
+PC_DIR     ?= $(PC_ROOT)/$(TARGET_OS)-$(PROFILE)
 REPO_ROOT  := $(abspath $(CURDIR)/..)
 
 ifeq ($(PROFILE),release)
@@ -25,10 +32,10 @@ engine:
 	cargo build --manifest-path $(REPO_ROOT)/Cargo.toml -p ojas-gusset-engine $(CARGO_PROFILE_FLAG)
 
 pkgconfig:
-	./gen-pkgconfig.sh --profile $(PROFILE) --out "$(PC_DIR)"
+	./gen-pkgconfig.sh --os $(TARGET_OS) --profile $(PROFILE) --out "$(PC_DIR)"
 
 pkgconfig-release:
-	./gen-pkgconfig.sh --profile release --out "$(PC_DIR)"
+	$(MAKE) PROFILE=release pkgconfig
 
 test: engine pkgconfig
 	PKG_CONFIG_PATH="$(PC_DIR)" $(GO) test -a -tags gusset_pkgconfig -v -count=1 ./...
@@ -40,4 +47,4 @@ check-parity:
 	$(REPO_ROOT)/scripts/check_gusset_parity.sh
 
 clean:
-	rm -rf "$(PC_DIR)"
+	rm -rf "$(PC_ROOT)"

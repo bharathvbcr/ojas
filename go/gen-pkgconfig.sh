@@ -2,7 +2,8 @@
 # Generate gusset.pc for linking ojas's umbrella staticlib (libgusset.a) with cgo.
 #
 # Resolves the gusset version and gusset.h include directory from the Go module
-# (go/go.mod via `go list -m`) or from a `gusset/install.sh` prefix.
+# (go/go.mod via `go list -m`, which points to in-repo ffi/gusset) or from a
+# `gusset/install.sh` prefix.
 #
 # Usage:
 #   ./gen-pkgconfig.sh [--profile debug|release] [--os darwin|linux] [--out DIR] [--gusset-prefix PREFIX]
@@ -10,7 +11,7 @@
 # Defaults:
 #   --profile        debug
 #   --os             auto-detected from `uname -s` (darwin or linux)
-#   --out            <repo>/go/.pkgconfig
+#   --out            <repo>/go/.pkgconfig/<os>-<profile>
 #   --gusset-prefix  unset (resolved via `go list -m github.com/bharathvbcr/gusset`)
 set -euo pipefail
 
@@ -19,7 +20,7 @@ REPO_ROOT="$(cd "$GO_DIR/.." && pwd)"
 
 PROFILE="debug"
 TARGET_OS=""
-OUT_DIR="$GO_DIR/.pkgconfig"
+OUT_DIR=""
 GUSSET_PREFIX="${GUSSET_PREFIX:-}"
 GO_BIN="${GO:-go}"
 
@@ -30,10 +31,26 @@ Usage: gen-pkgconfig.sh [options]
 Options:
   --profile debug|release   Cargo build profile for libgusset.a (default: debug)
   --os darwin|linux         Target OS for linker flags (default: auto-detected)
-  --out DIR                 Output directory for gusset.pc (default: go/.pkgconfig)
+  --out DIR                 Output directory for gusset.pc (default: go/.pkgconfig/<os>-<profile>)
   --gusset-prefix PREFIX    Use gusset headers/version from an install.sh prefix
   -h, --help                Show this help message
 EOF
+}
+
+abs_path() {
+  local p="$1"
+  local base="$2"
+  case "$p" in
+    /*) ;;
+    *) p="$base/$p" ;;
+  esac
+  if [ -d "$p" ]; then
+    (cd "$p" && pwd)
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import os, sys; print(os.path.normpath(sys.argv[1]))' "$p"
+  else
+    printf '%s\n' "$p"
+  fi
 }
 
 while [ "$#" -gt 0 ]; do
@@ -82,7 +99,6 @@ if [ -z "$TARGET_OS" ]; then
   case "$(uname -s)" in
     Darwin) TARGET_OS="darwin" ;;
     Linux)  TARGET_OS="linux" ;;
-    other)  TARGET_OS="$other" ;;
     *)
       echo "ERROR: unsupported host OS '$(uname -s)' (supported: Darwin, Linux)" >&2
       exit 1
@@ -103,10 +119,30 @@ case "$TARGET_OS" in
     ;;
 esac
 
-TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+if [ -z "$OUT_DIR" ]; then
+  OUT_DIR="$GO_DIR/.pkgconfig/$TARGET_OS-$PROFILE"
+fi
+
+# Resolve Cargo's effective target directory to an absolute path so cgo
+# (invoked from go/) always locates libgusset.a even when CARGO_TARGET_DIR or
+# .cargo/config.toml build.target-dir is relative.
+TARGET_DIR=""
+if command -v cargo >/dev/null 2>&1; then
+  TARGET_DIR="$(
+    cd "$REPO_ROOT" && \
+    cargo metadata --no-deps --offline --format-version 1 2>/dev/null | \
+    sed -nE 's/.*"target_directory":"([^"]+)".*/\1/p' | head -n1
+  )" || true
+fi
+if [ -z "$TARGET_DIR" ]; then
+  TARGET_DIR="$(abs_path "${CARGO_TARGET_DIR:-$REPO_ROOT/target}" "$REPO_ROOT")"
+else
+  TARGET_DIR="$(abs_path "$TARGET_DIR" "$REPO_ROOT")"
+fi
 LIBDIR="$TARGET_DIR/$PROFILE"
 
 if [ -n "$GUSSET_PREFIX" ]; then
+  GUSSET_PREFIX="$(abs_path "$GUSSET_PREFIX" "$PWD")"
   INCLUDEDIR="$GUSSET_PREFIX/include"
   if [ ! -f "$INCLUDEDIR/gusset.h" ]; then
     echo "ERROR: gusset.h not found under --gusset-prefix '$GUSSET_PREFIX' ($INCLUDEDIR/gusset.h)" >&2
@@ -167,7 +203,8 @@ fi
 
 mkdir -p "$OUT_DIR"
 OUT_FILE="$OUT_DIR/gusset.pc"
-TMP_FILE="$OUT_FILE.tmp.$$"
+TMP_FILE="$(mktemp "$OUT_DIR/.gusset.pc.XXXXXX")"
+trap 'rm -f "$TMP_FILE"' EXIT
 
 cat >"$TMP_FILE" <<EOF
 prefix=$REPO_ROOT
@@ -182,4 +219,5 @@ Cflags: -I\${includedir}
 EOF
 
 mv "$TMP_FILE" "$OUT_FILE"
+trap - EXIT
 echo "$OUT_FILE"

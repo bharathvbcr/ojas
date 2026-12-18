@@ -23,10 +23,10 @@ mkdir -p "$ROOT/scripts" "$ROOT/bench" "$ROOT/go" "$STUBS" "$BIN" "$tmp/home" "$
 printf '[workspace.package]\nrust-version = "1.97"\n' >"$ROOT/Cargo.toml"
 for s in ci_local.sh gotip.sh simd_bench.sh; do cp "$SRC/$s" "$ROOT/scripts/$s"; done
 # Every other script ci_local calls: log its name and succeed.
-for s in check_siblings.sh check_tracked_targets_test.sh check_tracked_targets_adversarial_test.sh \
-  check_ignore_reasons_test.sh check_siblings_test.sh parity_check_test.sh gotip_simd_test.sh \
+for s in check_tracked_targets_test.sh check_tracked_targets_adversarial_test.sh \
+  check_ignore_reasons_test.sh parity_check_test.sh gotip_simd_test.sh \
   ci_local_test.sh fmt_check.sh check_tracked_targets.sh check_ignore_reasons.sh \
-  check_skips_test.sh check_skips.sh check_site_contrast.sh; do
+  check_skips_test.sh check_skips.sh check_site_contrast.sh check_gusset_parity.sh; do
   printf '#!/usr/bin/env bash\necho "script %s $*" >>"$STUB_LOG"\n[ "${STUB_RC3_SCRIPT:-}" = "%s" ] && exit 3\nexit 0\n' "$s" "$s" >"$ROOT/scripts/$s"
   chmod +x "$ROOT/scripts/$s"
 done
@@ -150,9 +150,9 @@ run "$HEAVY" MAC_HEAVY_LABEL=x -- "${BASE[@]}" gotip
 [[ "$rc" -eq 0 ]] && [[ "$(cnt mac_heavy)" -eq 0 ]]; check "2 MAC_HEAVY_LABEL set: wrapper not invoked, rc 0" $?
 has "already under mac_heavy (x)"; check "2 MAC_HEAVY_LABEL set: says so" $?
 
-# 3. No wrapper anywhere: fail closed before any cargo.
+# 3. No wrapper configured (OJAS_MAC_HEAVY unset): runs directly without failing closed.
 run -- "${BASE[@]}" gotip
-[[ "$rc" -eq 1 ]] && has "OJAS_MAC_HEAVY" && log_lacks "cargo"; check "3 no wrapper: rc 1, names OJAS_MAC_HEAVY, no cargo (got $rc)" $?
+[[ "$rc" -eq 0 ]] && [[ "$(cnt mac_heavy)" -eq 0 ]] && log_has "cargo clippy" && has "OJAS_MAC_HEAVY unset"; check "3 no wrapper: runs unlocked, rc 0 (got $rc)" $?
 run OJAS_MAC_HEAVY="$tmp/nonexistent" -- "${BASE[@]}" gotip
 [[ "$rc" -eq 64 ]] && log_lacks "cargo"; check "3b OJAS_MAC_HEAVY not a file: rc 64 (got $rc)" $?
 
@@ -233,7 +233,8 @@ run "$HEAVY" STUB_GOTIP_VERSION_FAIL=1 -- "${BASE[@]}" gotip
 run STUB_UNAME=Linux -- "${BASE[@]}" gotip
 [[ "$rc" -eq 0 ]] && [[ "$(last)" == "ci:local OK" ]]; check "14 Linux: rc 0, ci:local OK (got $rc)" $?
 has "mac_heavy not used" && [[ "$(cnt mac_heavy)" -eq 0 ]]; check "14 Linux: wrapper not used" $?
-grep -q 'gen-pkgconfig --os linux' "$LOG" && grep -q 'PKG_CONFIG_PATH=.*/go/\.pkgconfig$' "$LOG"; check "14 Linux: gen-pkgconfig --os linux and PKG_CONFIG_PATH ends /go/.pkgconfig" $?
+grep -q 'script check_gusset_parity.sh' "$LOG"; check "14 Linux: check_gusset_parity.sh ran" $?
+grep -q 'gen-pkgconfig --os linux --profile debug' "$LOG" && grep -q 'PKG_CONFIG_PATH=.*/go/\.pkgconfig/linux-debug$' "$LOG"; check "14 Linux: gen-pkgconfig --os linux and PKG_CONFIG_PATH ends /go/.pkgconfig/linux-debug" $?
 log_has "cargo check -p ojas-hip --all-targets"; check "14 Linux: ojas-hip check ran" $?
 log_lacks "accelerate" && has "accelerate: not applicable" && ! has "INCOMPLETE"; check "14 Linux: accelerate not run, printed not applicable, not a skip" $?
 log_line "cargo doc -p ojas-simd --no-deps" && log_line "rustdocflags[doc -p ojas-simd --no-deps]=-D warnings" && log_lacks "doc -p ojas-simd --no-deps --features"
@@ -241,7 +242,7 @@ check "14 Linux: plain ojas-simd doc ran with -D warnings, no accelerate doc" $?
 log_lacks "script run_paired_test.sh"; check "14 Linux: run_paired_test (Darwin-only) not run" $?
 log_has "script check_skips.sh count linux " && log_lacks "count darwin-gpu"; check "14 Linux: counts the linux profile, not darwin-gpu" $?
 run "$HEAVY" -- "${BASE[@]}" gotip
-grep -q 'gen-pkgconfig --os darwin' "$LOG" && grep -q 'PKG_CONFIG_PATH=.*/go/\.pkgconfig$' "$LOG"; check "14b Darwin: gen-pkgconfig --os darwin and PKG_CONFIG_PATH ends /go/.pkgconfig" $?
+grep -q 'gen-pkgconfig --os darwin --profile debug' "$LOG" && grep -q 'PKG_CONFIG_PATH=.*/go/\.pkgconfig/darwin-debug$' "$LOG"; check "14b Darwin: gen-pkgconfig --os darwin and PKG_CONFIG_PATH ends /go/.pkgconfig/darwin-debug" $?
 run STUB_UNAME=FreeBSD -- "${BASE[@]}" gotip
 [[ "$rc" -eq 1 ]] && has "FreeBSD"; check "14c unsupported OS: rc 1 naming it (got $rc)" $?
 

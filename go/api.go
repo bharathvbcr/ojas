@@ -48,11 +48,15 @@
 //
 // Link the umbrella archive before `go test`. The gusset module's default
 // linker path is its own checkout, which does not contain ojas_engine_init,
-// so the test uses pkg-config. -a is required because Go's build cache does
-// not track libgusset.a. On Linux use PKG_CONFIG_PATH="$PWD/linux".
+// so the test uses generated pkg-config metadata. -a is required because Go's
+// build cache does not track libgusset.a.
+//
+//	make -C go test
+//
+// Or explicitly:
 //
 //	cargo build -p ojas-gusset-engine
-//	cd go && PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count=1 -timeout 10m
+//	cd go && ./gen-pkgconfig.sh && PKG_CONFIG_PATH="$PWD/.pkgconfig/$(uname -s | tr '[:upper:]' '[:lower:]')-debug" go test -a -tags gusset_pkgconfig -count=1 -timeout 10m
 package ojas
 
 import (

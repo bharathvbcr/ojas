@@ -31,6 +31,7 @@
 // Compiled with -ffp-contract=off and -fmetal-math-mode=safe; transcendental
 // calls are `precise::`.
 #include <metal_stdlib>
+#include "norm_rescale.h"
 using namespace metal;
 
 #define EB_ST_IN 0u
@@ -158,6 +159,7 @@ kernel void ojas_ln_bwd_rows(
     }
     float2 mean;
     float rstd = 0.0f;
+    float scale = 1.0f;
     float2 mean_g;
     float2 mean_gx;
     if (bf16_acc != 0u) {
@@ -178,20 +180,35 @@ kernel void ojas_ln_bwd_rows(
                 q_bf16 = eb_bf16(q_bf16 + eb_bf16(d * d));
             }
             const float var_bf16 = precise::divide(q_bf16, fd);
-            const float v_bf16 = var_bf16 + eps;
             float rstd_bf16 = 0.0f;
-            bool ok_bf16 = isfinite(v_bf16) && v_bf16 > 0.0f;
-            if (ok_bf16) {
-                rstd_bf16 = precise::divide(1.0f, precise::sqrt(v_bf16));
-                ok_bf16 = isfinite(rstd_bf16);
-                if (!ok_bf16) rstd_bf16 = 0.0f;
+            float scale_bf16 = 1.0f;
+            bool ok_bf16 = false;
+            if (!tessl_norm_needs_rescale(var_bf16)) {
+                rstd_bf16 = tessl_norm_rstd_from_var(var_bf16, eps, ok_bf16);
+            } else {
+                float m = 0.0f;
+                for (uint j = 0u; j < dim; ++j) {
+                    m = tessl_norm_max_prop_nan(m, fabs(x[base + j] - mean_bf16));
+                }
+                float var_u = 0.0f;
+                if (isfinite(m) && m > 0.0f) {
+                    float q_u = 0.0f;
+                    for (uint j = 0u; j < dim; ++j) {
+                        const float u = tessl_norm_bf16(precise::divide(x[base + j] - mean_bf16, m));
+                        q_u = tessl_norm_bf16(q_u + tessl_norm_bf16(u * u));
+                    }
+                    var_u = precise::divide(q_u, fd);
+                }
+                rstd_bf16 = tessl_norm_rstd_rescaled(var_u, eps, m, var_bf16, scale_bf16, ok_bf16);
             }
             if (!ok_bf16) eb_flag(st, EB_ST_OUT);
             float sg_bf16 = 0.0f;
             float sgx_bf16 = 0.0f;
             for (uint j = 0u; j < dim; ++j) {
                 const float dx = eb_bf16(eb_bf16(gy[base + j]) * eb_bf16(w[j]));
-                const float xhat = eb_bf16((x[base + j] - mean_bf16) * rstd_bf16);
+                const float d = x[base + j] - mean_bf16;
+                const float xhat = eb_bf16(
+                    (scale_bf16 == 1.0f) ? (d * rstd_bf16) : (precise::divide(d, scale_bf16) * rstd_bf16));
                 sg_bf16 = eb_bf16(sg_bf16 + dx);
                 sgx_bf16 = eb_bf16(sgx_bf16 + eb_bf16(dx * xhat));
             }
@@ -200,10 +217,12 @@ kernel void ojas_ln_bwd_rows(
                 rstd_bf16,
                 precise::divide(sg_bf16, fd),
                 precise::divide(sgx_bf16, fd));
+            sh[1].x = scale_bf16;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         mean = float2(sh[0].x, 0.0f);
         rstd = sh[0].y;
+        scale = sh[1].x;
         mean_g = float2(sh[0].z, 0.0f);
         mean_gx = float2(sh[0].w, 0.0f);
     } else {
@@ -216,12 +235,32 @@ kernel void ojas_ln_bwd_rows(
             q = eb_add_f(eb_add_f(q, p.x), p.y);
         }
         const float2 var = eb_div_f(eb_tg_sum2(float4(q, 0.0f, 0.0f), sh, t, T).xy, fd);
-        const float v = eb_add_f(var, eps).x;
-        bool ok = isfinite(v) && v > 0.0f;
-        if (ok) {
-            rstd = precise::divide(1.0f, precise::sqrt(v));
-            ok = isfinite(rstd);
-            if (!ok) rstd = 0.0f;
+        bool ok = false;
+        if (!tessl_norm_needs_rescale(var.x) && isfinite(var.y)) {
+            const float v = eb_add_f(var, eps).x;
+            ok = isfinite(v) && v > 0.0f;
+            if (ok) {
+                rstd = precise::divide(1.0f, precise::sqrt(v));
+                ok = isfinite(rstd);
+                if (!ok) rstd = 0.0f;
+            }
+        } else {
+            float local_max = 0.0f;
+            for (uint j = t; j < dim; j += T) {
+                local_max = tessl_norm_max_prop_nan(local_max, fabs((x[base + j] - mean.x) - mean.y));
+            }
+            const float m = tessl_norm_tg_tree_max_f4(sh, t, T, local_max);
+            float2 var_u = float2(0.0f);
+            if (isfinite(m) && m > 0.0f) {
+                float2 q_u = float2(0.0f);
+                for (uint j = t; j < dim; j += T) {
+                    const float u = precise::divide((x[base + j] - mean.x) - mean.y, m);
+                    const float2 p = eb_two_prod(u, u);
+                    q_u = eb_add_f(eb_add_f(q_u, p.x), p.y);
+                }
+                var_u = eb_div_f(eb_tg_sum2(float4(q_u, 0.0f, 0.0f), sh, t, T).xy, fd);
+            }
+            rstd = tessl_norm_rstd_rescaled(var_u.x, eps, m, var.x, scale, ok);
         }
         if (!ok && t == 0u) eb_flag(st, EB_ST_OUT);
 
@@ -231,7 +270,8 @@ kernel void ojas_ln_bwd_rows(
             const float g = gy[base + j];
             const float wj = w[j];
             bad_in = bad_in || !isfinite(g) || !isfinite(wj);
-            const float xhat = ((x[base + j] - mean.x) - mean.y) * rstd;
+            const float d = (x[base + j] - mean.x) - mean.y;
+            const float xhat = (scale == 1.0f) ? (d * rstd) : (precise::divide(d, scale) * rstd);
             const float2 dx = eb_two_prod(g, wj);
             sg = eb_add_f(eb_add_f(sg, dx.x), dx.y);
             const float2 pp = eb_two_prod(dx.x, xhat);
@@ -245,10 +285,12 @@ kernel void ojas_ln_bwd_rows(
     bool bad_out = false;
     for (uint j = t; j < dim; j += T) {
         const float2 dx = eb_two_prod(gy[base + j], w[j]);
-        const float xhat = ((x[base + j] - mean.x) - mean.y) * rstd;
+        const float d = (x[base + j] - mean.x) - mean.y;
+        const float xhat = (scale == 1.0f) ? (d * rstd) : (precise::divide(d, scale) * rstd);
         const float term1 = ((dx.x - mean_g.x) + dx.y) - mean_g.y;
         const float term2 = fma(xhat, mean_gx.x, xhat * mean_gx.y);
-        const float o = rstd * (term1 - term2);
+        const float raw_o = rstd * (term1 - term2);
+        const float o = (scale == 1.0f) ? raw_o : precise::divide(raw_o, scale);
         gx[base + j] = o;
         bad_out = bad_out || !isfinite(o);
     }
@@ -256,6 +298,7 @@ kernel void ojas_ln_bwd_rows(
         stats[(ulong)r * 4u + 0u] = mean.x;
         stats[(ulong)r * 4u + 1u] = mean.y;
         stats[(ulong)r * 4u + 2u] = rstd;
+        stats[(ulong)r * 4u + 3u] = scale;
     }
     if (bad_in) eb_flag(st, EB_ST_IN);
     if (bad_out) eb_flag(st, EB_ST_OUT);
@@ -287,8 +330,10 @@ kernel void ojas_ln_bwd_cols_part(
         const float mh = stats[r * 4u + 0u];
         const float ml = stats[r * 4u + 1u];
         const float rstd = stats[r * 4u + 2u];
+        const float scale = stats[r * 4u + 3u];
         const float g = gy[i];
-        const float xhat = ((x[i] - mh) - ml) * rstd;
+        const float d = (x[i] - mh) - ml;
+        const float xhat = (scale == 1.0f) ? (d * rstd) : (precise::divide(d, scale) * rstd);
         if (bf16_acc != 0u) {
             a.x = eb_bf16(a.x + eb_bf16(eb_bf16(g) * eb_bf16(xhat)));
             b.x = eb_bf16(b.x + eb_bf16(g));
@@ -365,6 +410,7 @@ kernel void ojas_cln_bwd_pos(
 
     float2 mean;
     float rstd = 0.0f;
+    float scale = 1.0f;
     bool bad_out = false;
     float2 mean_g;
     float2 mean_gx;
@@ -383,12 +429,24 @@ kernel void ojas_cln_bwd_pos(
             q_bf16 = eb_bf16(q_bf16 + eb_bf16(d * d));
         }
         const float var_bf16 = precise::divide(q_bf16, fc);
-        const float v_bf16 = var_bf16 + eps;
-        bool ok = isfinite(v_bf16) && v_bf16 > 0.0f;
-        if (ok) {
-            rstd = precise::divide(1.0f, precise::sqrt(v_bf16));
-            ok = isfinite(rstd);
-            if (!ok) rstd = 0.0f;
+        bool ok = false;
+        if (!tessl_norm_needs_rescale(var_bf16)) {
+            rstd = tessl_norm_rstd_from_var(var_bf16, eps, ok);
+        } else {
+            float m = 0.0f;
+            for (uint c = 0u; c < channels; ++c) {
+                m = tessl_norm_max_prop_nan(m, fabs(x[base + c * step] - mean_bf16));
+            }
+            float var_u = 0.0f;
+            if (isfinite(m) && m > 0.0f) {
+                float q_u = 0.0f;
+                for (uint c = 0u; c < channels; ++c) {
+                    const float u = tessl_norm_bf16(precise::divide(x[base + c * step] - mean_bf16, m));
+                    q_u = tessl_norm_bf16(q_u + tessl_norm_bf16(u * u));
+                }
+                var_u = precise::divide(q_u, fc);
+            }
+            rstd = tessl_norm_rstd_rescaled(var_u, eps, m, var_bf16, scale, ok);
         }
         bad_out = !ok;
 
@@ -398,7 +456,9 @@ kernel void ojas_cln_bwd_pos(
             const float g = gy[base + c * step];
             const float wc = w[c];
             bad_in = bad_in || !isfinite(g) || !isfinite(wc);
-            const float xhat = eb_bf16((x[base + c * step] - mean_bf16) * rstd);
+            const float d = x[base + c * step] - mean_bf16;
+            const float xhat = eb_bf16(
+                (scale == 1.0f) ? (d * rstd) : (precise::divide(d, scale) * rstd));
             const float dx = eb_bf16(eb_bf16(g) * eb_bf16(wc));
             sg_bf16 = eb_bf16(sg_bf16 + dx);
             sgx_bf16 = eb_bf16(sgx_bf16 + eb_bf16(dx * xhat));
@@ -421,12 +481,31 @@ kernel void ojas_cln_bwd_pos(
             q = eb_add_f(eb_add_f(q, pr.x), pr.y);
         }
         const float2 var = eb_div_f(q, fc);
-        const float v = eb_add_f(var, eps).x;
-        bool ok = isfinite(v) && v > 0.0f;
-        if (ok) {
-            rstd = precise::divide(1.0f, precise::sqrt(v));
-            ok = isfinite(rstd);
-            if (!ok) rstd = 0.0f;
+        bool ok = false;
+        if (!tessl_norm_needs_rescale(var.x) && isfinite(var.y)) {
+            const float v = eb_add_f(var, eps).x;
+            ok = isfinite(v) && v > 0.0f;
+            if (ok) {
+                rstd = precise::divide(1.0f, precise::sqrt(v));
+                ok = isfinite(rstd);
+                if (!ok) rstd = 0.0f;
+            }
+        } else {
+            float m = 0.0f;
+            for (uint c = 0u; c < channels; ++c) {
+                m = tessl_norm_max_prop_nan(m, fabs((x[base + c * step] - mean.x) - mean.y));
+            }
+            float2 var_u = float2(0.0f);
+            if (isfinite(m) && m > 0.0f) {
+                float2 q_u = float2(0.0f);
+                for (uint c = 0u; c < channels; ++c) {
+                    const float u = precise::divide((x[base + c * step] - mean.x) - mean.y, m);
+                    const float2 pr = eb_two_prod(u, u);
+                    q_u = eb_add_f(eb_add_f(q_u, pr.x), pr.y);
+                }
+                var_u = eb_div_f(q_u, fc);
+            }
+            rstd = tessl_norm_rstd_rescaled(var_u.x, eps, m, var.x, scale, ok);
         }
         bad_out = !ok;
 
@@ -436,7 +515,8 @@ kernel void ojas_cln_bwd_pos(
             const float g = gy[base + c * step];
             const float wc = w[c];
             bad_in = bad_in || !isfinite(g) || !isfinite(wc);
-            const float xhat = ((x[base + c * step] - mean.x) - mean.y) * rstd;
+            const float d = (x[base + c * step] - mean.x) - mean.y;
+            const float xhat = (scale == 1.0f) ? (d * rstd) : (precise::divide(d, scale) * rstd);
             const float2 dx = eb_two_prod(g, wc);
             sg = eb_add_f(eb_add_f(sg, dx.x), dx.y);
             const float2 pp = eb_two_prod(dx.x, xhat);
@@ -449,16 +529,19 @@ kernel void ojas_cln_bwd_pos(
     for (uint c = 0u; c < channels; ++c) {
         const ulong i = base + c * step;
         const float2 dx = eb_two_prod(gy[i], w[c]);
-        const float xhat = ((x[i] - mean.x) - mean.y) * rstd;
+        const float d = (x[i] - mean.x) - mean.y;
+        const float xhat = (scale == 1.0f) ? (d * rstd) : (precise::divide(d, scale) * rstd);
         const float term1 = ((dx.x - mean_g.x) + dx.y) - mean_g.y;
         const float term2 = fma(xhat, mean_gx.x, xhat * mean_gx.y);
-        const float o = rstd * (term1 - term2);
+        const float raw_o = rstd * (term1 - term2);
+        const float o = (scale == 1.0f) ? raw_o : precise::divide(raw_o, scale);
         gx[i] = o;
         bad_out = bad_out || !isfinite(o);
     }
     stats[(ulong)p * 4u + 0u] = mean.x;
     stats[(ulong)p * 4u + 1u] = mean.y;
     stats[(ulong)p * 4u + 2u] = rstd;
+    stats[(ulong)p * 4u + 3u] = scale;
     if (bad_in) eb_flag(st, EB_ST_IN);
     if (bad_out) eb_flag(st, EB_ST_OUT);
 }
@@ -500,8 +583,10 @@ kernel void ojas_cln_bwd_ch_part(
                 const float mh = stats[p * 4u + 0u];
                 const float ml = stats[p * 4u + 1u];
                 const float rstd = stats[p * 4u + 2u];
+                const float scale = stats[p * 4u + 3u];
                 const float g = gy[i];
-                const float xhat = ((x[i] - mh) - ml) * rstd;
+                const float d = (x[i] - mh) - ml;
+                const float xhat = (scale == 1.0f) ? (d * rstd) : (precise::divide(d, scale) * rstd);
                 sa = eb_bf16(sa + eb_bf16(eb_bf16(g) * eb_bf16(xhat)));
                 sb = eb_bf16(sb + eb_bf16(g));
             }
@@ -522,8 +607,10 @@ kernel void ojas_cln_bwd_ch_part(
         const float mh = stats[p * 4u + 0u];
         const float ml = stats[p * 4u + 1u];
         const float rstd = stats[p * 4u + 2u];
+        const float scale = stats[p * 4u + 3u];
         const float g = gy[i];
-        const float xhat = ((x[i] - mh) - ml) * rstd;
+        const float d = (x[i] - mh) - ml;
+        const float xhat = (scale == 1.0f) ? (d * rstd) : (precise::divide(d, scale) * rstd);
         const float2 pr = eb_two_prod(g, xhat);
         a = eb_add_f(eb_add_f(a, pr.x), pr.y);
         b = eb_add_f(b, g);
