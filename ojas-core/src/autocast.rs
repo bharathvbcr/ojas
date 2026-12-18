@@ -921,6 +921,8 @@ pub const SAM_AUTOCAST_POLICY: &[(&str, AutocastClass)] = &[
         "bce_with_logits_with_opts_backward",
         AutocastClass::Reduction,
     ),
+    ("log_sigmoid_forward", AutocastClass::Reduction),
+    ("log_sigmoid_backward", AutocastClass::Reduction),
     ("kl_div_forward", AutocastClass::Reduction),
     ("kl_div_backward", AutocastClass::Reduction),
     ("nll_loss_forward", AutocastClass::Reduction),
@@ -1279,6 +1281,8 @@ pub const AUTOCAST_DTYPE_BOUNDARY_POLICY: &[(&str, AutocastDtypeBoundary)] = &[
         "bce_with_logits_backward",
         AutocastDtypeBoundary::F32Boundary,
     ),
+    ("log_sigmoid_forward", AutocastDtypeBoundary::F32Boundary),
+    ("log_sigmoid_backward", AutocastDtypeBoundary::F32Boundary),
     ("kl_div_forward", AutocastDtypeBoundary::F32Boundary),
     ("kl_div_backward", AutocastDtypeBoundary::F32Boundary),
     ("nll_loss_forward", AutocastDtypeBoundary::F32Boundary),
@@ -1296,6 +1300,10 @@ pub const AUTOCAST_DTYPE_BOUNDARY_POLICY: &[(&str, AutocastDtypeBoundary)] = &[
     ("dequant_fp8_bf16", AutocastDtypeBoundary::ControlOrCast),
     ("paged_kv_cache_write", AutocastDtypeBoundary::F32Boundary),
     ("paged_kv_copy_blocks", AutocastDtypeBoundary::StorageOrView),
+    (
+        "cached_attention_masked_forward",
+        AutocastDtypeBoundary::MatmulClass,
+    ),
     (
         "cached_attention_forward_with_bias",
         AutocastDtypeBoundary::MatmulClass,
@@ -4378,6 +4386,24 @@ impl<B: Backend> BackendModule for Autocast<B> {
         self.emit_keyed("cached_attention_forward.output", out)
     }
 
+    fn cached_attention_masked_forward(
+        &self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        kv_len: usize,
+        window: Option<usize>,
+        mask: Option<&Tensor>,
+    ) -> Result<Tensor, OjasError> {
+        let q = self.prep_keyed("cached_attention_masked_forward.q", q)?;
+        let k_cache = self.prep_keyed("cached_attention_masked_forward.k_cache", k_cache)?;
+        let v_cache = self.prep_keyed("cached_attention_masked_forward.v_cache", v_cache)?;
+        let out = self
+            .inner
+            .cached_attention_masked_forward(&q, &k_cache, &v_cache, kv_len, window, mask)?;
+        self.emit_keyed("cached_attention_masked_forward.output", out)
+    }
+
     fn cached_attention_forward_with_bias(
         &self,
         q: &Tensor,
@@ -4755,6 +4781,25 @@ impl<B: Backend> BackendModule for Autocast<B> {
             g.as_deref(),
             opts_f32,
         )?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn log_sigmoid_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let input = self.ensure_f32(input)?;
+        let out = self.inner.log_sigmoid_forward(&input)?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn log_sigmoid_backward(
+        &self,
+        input: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let input = self.ensure_f32(input)?;
+        let grad_output = self.ensure_f32(grad_output)?;
+        let out = self.inner.log_sigmoid_backward(&input, &grad_output)?;
         Ok(self.keep_f32(out))
     }
 
@@ -6605,6 +6650,25 @@ mod tests {
             dirty(self.budget(), q.shape())
         }
 
+        fn cached_attention_masked_forward(
+            &self,
+            q: &Tensor,
+            k_cache: &Tensor,
+            v_cache: &Tensor,
+            _kv_len: usize,
+            _window: Option<usize>,
+            _mask: Option<&Tensor>,
+        ) -> Result<Tensor, OjasError> {
+            const OP: &str = "cached_attention_masked_forward";
+            note(&self.seen_input, q);
+            note(&self.seen_k, k_cache);
+            note(&self.seen_weight, v_cache);
+            finite(OP, q)?;
+            finite(OP, k_cache)?;
+            finite(OP, v_cache)?;
+            dirty(self.budget(), q.shape())
+        }
+
         fn cached_attention_forward_with_bias(
             &self,
             q: &Tensor,
@@ -7316,6 +7380,28 @@ mod tests {
                 "bce_with_logits_with_opts_backward",
                 &[logits, target],
                 logits.shape(),
+                self.budget(),
+            )
+        }
+
+        fn log_sigmoid_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "log_sigmoid_forward",
+                &[input],
+                input.shape(),
+                self.budget(),
+            )
+        }
+
+        fn log_sigmoid_backward(
+            &self,
+            input: &Tensor,
+            grad_output: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "log_sigmoid_backward",
+                &[input, grad_output],
+                input.shape(),
                 self.budget(),
             )
         }
@@ -9804,6 +9890,8 @@ mod tests {
                 None,
                 crate::BceOpts::default(),
             )?],
+            "log_sigmoid_forward" => vec![ac.log_sigmoid_forward(half_a)?],
+            "log_sigmoid_backward" => vec![ac.log_sigmoid_backward(half_a, half_b)?],
             "kl_div_forward" => vec![ac.kl_div_forward(half_a, half_b)?],
             "kl_div_backward" => vec![ac.kl_div_backward(half_a, half_b)?],
             "nll_loss_forward" => vec![ac.nll_loss_forward(half_a, u32_ids, None)?],

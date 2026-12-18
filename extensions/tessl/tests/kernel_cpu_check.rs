@@ -44,6 +44,7 @@ fn every_numeric_kernel_matches_a_cpu_reference() {
             kcheck::adamw::run(rt, &mut ledger);
             kcheck::qwen::run(rt, &mut ledger);
             kcheck::emeans::run(rt, &mut ledger);
+            kcheck::exact_ops::run(rt, &mut ledger);
             kcheck::timesfm3::run(rt, &mut ledger);
             kcheck::whisper::run(rt, &mut ledger);
             ledger.report_and_assert();

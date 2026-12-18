@@ -3567,9 +3567,11 @@ kernel void ojas_attn_bwd_dq_d##DM(                                           \
     threadgroup float r1[ATT_BQ];                                             \
     const uint flags = AGB_CAUSAL | ((D_raw & 0x80000000u) != 0u ? AGB_BF16_ACCUM : 0u); \
     const uint D = D_raw & 0x7fffffffu;                                       \
-    agb_dq_body<DM>(ATT_INPUTS, lse, dvec, ATT_UNREAD_F, ATT_UNREAD_U, dq,    \
+    agb_dq_body<DM>(ATT_INPUTS, lse, dvec, ATT_UNREAD_F, ATT_UNREAD_U,        \
+                    reinterpret_cast<device const uchar *>(q), dq,            \
                     AgbMask{T, T, W, 0u, flags}, D, 1u, rep,                  \
-                    AgbBias{1u, 1u, 1u}, scale, tgpig, tid, S, dP, r0, r1);   \
+                    AgbBias{1u, 1u, 1u}, AgbMask4d{1u, 1u, 1u}, scale,        \
+                    tgpig, tid, S, dP, r0, r1);                               \
 }                                                                             \
 kernel void ojas_attn_bwd_dkv_d##DM(                                          \
     device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], \
@@ -3588,9 +3590,11 @@ kernel void ojas_attn_bwd_dkv_d##DM(                                          \
     threadgroup float c1[ATT_BQ];                                             \
     const uint flags = AGB_CAUSAL | ((D_raw & 0x80000000u) != 0u ? AGB_BF16_ACCUM : 0u); \
     const uint D = D_raw & 0x7fffffffu;                                       \
-    agb_dkv_body<DM>(ATT_INPUTS, lse, dvec, ATT_UNREAD_F, ATT_UNREAD_U, dk, dv, \
+    agb_dkv_body<DM>(ATT_INPUTS, lse, dvec, ATT_UNREAD_F, ATT_UNREAD_U,       \
+                     reinterpret_cast<device const uchar *>(q), dk, dv,       \
                      AgbMask{T, T, W, 0u, flags}, D, 1u, rep,                 \
-                     AgbBias{1u, 1u, 1u}, scale, tgpig, tid, Pt, dSt, c0, c1); \
+                     AgbBias{1u, 1u, 1u}, AgbMask4d{1u, 1u, 1u}, scale,       \
+                     tgpig, tid, Pt, dSt, c0, c1);                            \
 }
 
 #define OJAS_ATTN_TILED(DM) OJAS_ATTN_FWD(DM, ATT_NSG) OJAS_ATTN_BWD(DM)
@@ -3683,6 +3687,10 @@ kernel void ojas_attn_gen_fwd(
     constant uint &bias_h [[buffer(16)]],
     constant uint &bias_q [[buffer(17)]],
     constant float &scale [[buffer(18)]],
+    device const uchar *mask [[buffer(19)]],
+    constant uint &mask_b [[buffer(20)]],
+    constant uint &mask_h [[buffer(21)]],
+    constant uint &mask_q [[buffer(22)]],
     uint2 tg [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
@@ -3729,6 +3737,12 @@ kernel void ojas_attn_gen_fwd(
         const ulong plane = (ulong)(bias_b == 1u ? 0u : b) * bias_h + (bias_h == 1u ? 0u : h);
         bias_at = (plane * bias_q + (bias_q == 1u ? 0u : i)) * Tk;
     }
+    const bool has_mask = (flags & 128u) != 0u;
+    ulong mask_at = 0;
+    if (has_mask) {
+        const ulong mplane = (ulong)(mask_b == 1u ? 0u : b) * mask_h + (mask_h == 1u ? 0u : h);
+        mask_at = (mplane * mask_q + (mask_q == 1u ? 0u : i)) * Tk;
+    }
 
     float m = -INFINITY;
     float l = 0.0f;
@@ -3736,6 +3750,7 @@ kernel void ojas_attn_gen_fwd(
     const bool allow_neg_inf = (flags & 64u) != 0u;
     const float scale_bf = ojas_bf16(scale);
     for (uint j = lo; j < hi; ++j) {
+        if (has_mask && mask[mask_at + j] == 0u) continue;
         float bv = 0.0f;
         if ((flags & 2u) != 0u) {
             bv = bias[bias_at + j];
