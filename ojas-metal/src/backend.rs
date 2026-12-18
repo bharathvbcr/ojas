@@ -6562,17 +6562,6 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("dequant_affine_bf16")?;
         const OP: &str = "dequant_affine_bf16";
         let dims = ojas_core::shapes::dequant_affine_bf16_dims(packed, scales, biases, spec)?;
-        if spec.group_size() != ojas_core::AFFINE_GROUP_SIZE {
-            let _ = self.arg(OP, packed, DType::U32)?;
-            let _ = self.arg(OP, scales, DType::Bf16)?;
-            let _ = self.arg(OP, biases, DType::Bf16)?;
-            let ph = self.download(packed)?;
-            let sh = self.download(scales)?;
-            let bh = self.download(biases)?;
-            let q = ojas_core::AffineQuantized::from_parts(spec, dims.rows, dims.cols, ph, sh, bh)?;
-            let out_h = ojas_core::dequantize_affine_bf16(&q, &self.budget)?;
-            return self.upload(&out_h);
-        }
         let operands = [
             ("packed", self.arg(OP, packed, DType::U32)?),
             ("scales", self.arg(OP, scales, DType::Bf16)?),
@@ -6599,6 +6588,7 @@ impl BackendModule for MetalBackend {
         }
         let rows = u32_dim(OP, dims.rows)?;
         let cols = u32_dim(OP, dims.cols)?;
+        let group_size = u32_dim(OP, spec.group_size())?;
         let bytes = elems.checked_mul(2).ok_or_else(|| overflow(OP))?;
         let reservation = self.budget.try_reserve(bytes as u64)?;
         let nb = match self.link.call(Cmd::DequantAffine {
@@ -6606,6 +6596,7 @@ impl BackendModule for MetalBackend {
             scales,
             biases,
             bits: spec.bits(),
+            group_size,
             rows,
             cols,
         })? {
@@ -6629,13 +6620,38 @@ impl BackendModule for MetalBackend {
     ) -> Result<Tensor, OjasError> {
         self.refuse_non_exact("dequant_fp8_bf16")?;
         const OP: &str = "dequant_fp8_bf16";
-        let _dims = ojas_core::shapes::dequant_fp8_bf16_dims(data, scales, spec)?;
-        let _ = self.arg(OP, data, DType::Fp8E4M3)?;
-        let _ = self.arg(OP, scales, DType::Bf16)?;
-        let dh = self.download(data)?;
-        let sh = self.download(scales)?;
-        let out_h = ojas_core::dequantize_fp8_bf16_tensors(&dh, &sh, spec, &self.budget)?;
-        self.upload(&out_h)
+        let dims = ojas_core::shapes::dequant_fp8_bf16_dims(data, scales, spec)?;
+        let data = self.arg(OP, data, DType::Fp8E4M3)?;
+        let scales = self.arg(OP, scales, DType::Bf16)?;
+        let elems = product(OP, &[dims.rows, dims.cols])?;
+        if elems > u32::MAX as usize {
+            return Err(OjasError::Unsupported {
+                op: OP,
+                detail: format!("{elems} output elements exceed the kernels' 32-bit indexing"),
+            });
+        }
+        let rows = u32_dim(OP, dims.rows)?;
+        let cols = u32_dim(OP, dims.cols)?;
+        let group_size = u32_dim(OP, spec.group_size())?;
+        let bytes = elems.checked_mul(2).ok_or_else(|| overflow(OP))?;
+        let reservation = self.budget.try_reserve(bytes as u64)?;
+        let nb = match self.link.call(Cmd::DequantFp8 {
+            data,
+            scales,
+            group_size,
+            rows,
+            cols,
+        })? {
+            Reply::Bufs(mut v) if v.len() == 1 => v.remove(0),
+            other => return Err(metal_err(format!("{OP}: device returned {other:?}"))),
+        };
+        let buf: Arc<dyn DeviceBuffer> = Arc::new(MetalBuffer {
+            id: nb.id,
+            len: nb.bytes,
+            link: Arc::clone(&self.link),
+            ids: None,
+        });
+        Tensor::from_device_reserved(buf, &[dims.rows, dims.cols], DType::Bf16, reservation)
     }
 
     fn linear_q_forward(

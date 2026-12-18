@@ -258,6 +258,8 @@ const KERNELS: &[&str] = &[
     "ojas_bf16_to_f32",
     "ojas_check_finite_bf16",
     "ojas_f32_to_bf16",
+    "ojas_dequant_affine_bf16",
+    "ojas_dequant_fp8_bf16",
     "ojas_silu_fwd",
     "ojas_silu_bwd",
     "ojas_sigmoid_fwd",
@@ -2460,9 +2462,17 @@ impl Worker {
                 scales,
                 biases,
                 bits,
+                group_size,
                 rows,
                 cols,
-            } => self.dequant_affine([packed, scales, biases], bits, [rows, cols]),
+            } => self.dequant_affine([packed, scales, biases], bits, group_size, [rows, cols]),
+            Cmd::DequantFp8 {
+                data,
+                scales,
+                group_size,
+                rows,
+                cols,
+            } => self.dequant_fp8(data, scales, group_size, [rows, cols]),
             Cmd::LinearQForward {
                 x,
                 packed,
@@ -6210,28 +6220,26 @@ impl Worker {
             .ok_or_else(|| metal_err("the dequant fault ring is still full after a waited commit"))
     }
 
-    /// `dequant_affine_bf16`: tessl's kernel over whole buffers at offset 0, into a new bf16
-    /// buffer, its kernel's non-finite flag going to a ring word instead of a status slot.
+    /// `dequant_affine_bf16`: tessl's kernel for tessl-supported group sizes (32, 64, 128) or
+    /// `ojas_dequant_affine_bf16` for other supported group sizes (e.g. 256), over whole buffers
+    /// at offset 0, into a new bf16 buffer.
     ///
     /// Order, which matters: the output is allocated (its retries settle only before the current
-    /// command), then a ring word is taken (a full ring settles `Scan::All`, so no entry of this
-    /// command may exist yet or its word would be scanned before its kernel was encoded), then the
-    /// status entry that holds the word, then the one dispatch. A refusal after the word is taken
-    /// returns it: here, or by `command` for an entry already pushed.
+    /// command), then a ring word / status entry is taken, then the one dispatch.
     fn dequant_affine(
         &mut self,
         [packed, scales, biases]: [Arg; 3],
         bits: ojas_core::AffineBits,
+        group_size: u32,
         [rows, cols]: [u32; 2],
     ) -> Res<Reply> {
         const OP: &str = "dequant_affine_bf16";
-        let tessl_bits = crate::affine::checked_tessl_bits(bits).map_err(metal_err)?;
         let (rows_n, cols_n) = (rows as usize, cols as usize);
         // The size arithmetic has one owner: the host's `AffineSpec::geometry`.
         let ojas_core::AffineGeometry {
             groups: groups_per_row,
             words: words_per_row,
-        } = ojas_core::AffineSpec::new(bits.bits(), ojas_core::AFFINE_GROUP_SIZE)?
+        } = ojas_core::AffineSpec::new(bits.bits(), group_size as usize)?
             .geometry(OP, rows_n, cols_n)?;
         let sizes = [
             (packed, 4, rows_n.checked_mul(words_per_row)),
@@ -6271,56 +6279,203 @@ impl Worker {
             .checked_mul(2)
             .ok_or_else(|| metal_err(format!("{OP}: size overflows")))?;
         let out = self.alloc(out_bytes.next_multiple_of(4))?;
-        let word = self.take_fault_word()?;
-        if let Err(e) = self.status_entry(OP, Some(word)) {
-            self.book.borrow_mut().free_words.push(word);
-            return Err(e);
+        if tessl::dequant::DEQUANT_AFFINE_GROUP_SIZES.contains(&group_size) {
+            let tessl_bits = crate::affine::checked_tessl_bits(bits).map_err(metal_err)?;
+            let word = self.take_fault_word()?;
+            if let Err(e) = self.status_entry(OP, Some(word)) {
+                self.book.borrow_mut().free_words.push(word);
+                return Err(e);
+            }
+            let id = self.next_id;
+            self.next_id += 1;
+            self.book
+                .borrow_mut()
+                .pending
+                .last_mut()
+                .expect("status_entry just pushed this dequant's entry")
+                .clean_of = Some(id);
+            #[cfg(test)]
+            {
+                self.injected_dequant_failure(DequantFail::Dispatch)?;
+            }
+            tessl::dequant::dequant_affine_bf16(
+                &self.rt,
+                tessl_bits,
+                tessl::dequant::DequantAffineBank {
+                    packed: &bufs[0],
+                    scales: &bufs[1],
+                    biases: &bufs[2],
+                },
+                &out,
+                &self.fault_words[word],
+                tessl::nn::QuantShape {
+                    rows,
+                    cols,
+                    group_size,
+                },
+            )
+            .map_err(metal_err)?;
+            self.bufs.insert(id, out);
+            self.book.borrow_mut().clean.insert(
+                id,
+                Clean {
+                    windows: vec![(0, out_bytes)],
+                    from: Some(packed.id),
+                },
+            );
+            return Ok(Reply::Bufs(vec![NewBuf {
+                id,
+                bytes: out_bytes,
+            }]));
         }
-        // The kernel flags a non-finite output in the ring word this entry holds, so the output
-        // is known finite once that word is read, and a later use need not scan it again: the
-        // mark is the one `freeze` earns from its scan, withdrawn by the same `scan` when the
-        // word is raised (`clean_of`). The link is made here, on the entry just pushed, so the
-        // dispatch below stays the last step that can fail; the mark itself is inserted only after
-        // it. It is derived (`from`), not frozen: a write to the output withdraws it in
-        // `writable` instead of being refused, and a direct widened copy inherits it
-        // (`widen_bf16`) and loses it with this one. Until the scan reads the word, a use of the
-        // output runs unscanned, and a fault is still reported at the next sync under this op:
-        // the entry precedes every entry a use records, so no later op's name can win.
+
+        let n_words = rows_n
+            .checked_mul(words_per_row)
+            .ok_or_else(|| metal_err(format!("{OP}: size overflows")))?;
+        let n_words_u32 = u32_of(n_words)?;
+        let st = self.status(OP)?;
         let id = self.next_id;
         self.next_id += 1;
         self.book
             .borrow_mut()
             .pending
             .last_mut()
-            .expect("status_entry just pushed this dequant's entry")
+            .expect("status just pushed this dequant's entry")
             .clean_of = Some(id);
-        #[cfg(test)]
-        {
-            self.injected_dequant_failure(DequantFail::Dispatch)?;
-        }
-        tessl::dequant::dequant_affine_bf16(
-            &self.rt,
-            tessl_bits,
-            tessl::dequant::DequantAffineBank {
-                packed: &bufs[0],
-                scales: &bufs[1],
-                biases: &bufs[2],
-            },
-            &out,
-            &self.fault_words[word],
-            tessl::nn::QuantShape {
-                rows,
-                cols,
-                group_size: ojas_core::AFFINE_GROUP_SIZE as u32,
-            },
-        )
-        .map_err(metal_err)?;
+        self.k1("ojas_dequant_affine_bf16", n_words, |b| {
+            set_gpu_buf_offset(b, &bufs[0], 0, 0);
+            set_gpu_buf_offset(b, &bufs[1], 0, 1);
+            set_gpu_buf_offset(b, &bufs[2], 0, 2);
+            set_gpu_buf_offset(b, &out, 0, 3);
+            bind_st(b, &st, 4);
+            set_u32(b, n_words_u32, 5);
+            set_u32(b, bits.bits(), 6);
+            set_u32(b, group_size, 7);
+        })?;
         self.bufs.insert(id, out);
         self.book.borrow_mut().clean.insert(
             id,
             Clean {
                 windows: vec![(0, out_bytes)],
                 from: Some(packed.id),
+            },
+        );
+        Ok(Reply::Bufs(vec![NewBuf {
+            id,
+            bytes: out_bytes,
+        }]))
+    }
+
+    /// `dequant_fp8_bf16`: native Metal OCP FP8 E4M3FN block-scaled dequantization into a new
+    /// bf16 buffer. Non-finite codes, scales, or overflowing products raise `ST_IN`/`ST_OUT` in
+    /// the op's status slot.
+    fn dequant_fp8(
+        &mut self,
+        data: Arg,
+        scales: Arg,
+        group_size: u32,
+        [rows, cols]: [u32; 2],
+    ) -> Res<Reply> {
+        const OP: &str = "dequant_fp8_bf16";
+        let (rows_n, cols_n) = (rows as usize, cols as usize);
+        let ojas_core::Fp8Geometry {
+            groups: groups_per_row,
+        } = ojas_core::Fp8Spec::new(group_size as usize)?.geometry(OP, rows_n, cols_n)?;
+        let elems = rows_n
+            .checked_mul(cols_n)
+            .ok_or_else(|| metal_err(format!("{OP}: size overflows")))?;
+        let groups = rows_n
+            .checked_mul(groups_per_row)
+            .ok_or_else(|| metal_err(format!("{OP}: size overflows")))?;
+        if data.n != elems {
+            return Err(metal_err(format!(
+                "{OP}: data window has {} elements, expected {elems}",
+                data.n
+            )));
+        }
+        if scales.n != groups {
+            return Err(metal_err(format!(
+                "{OP}: scales window has {} elements, expected {groups}",
+                scales.n
+            )));
+        }
+        if !scales.off.is_multiple_of(2) {
+            return Err(metal_err(format!(
+                "{OP}: scales offset {} is not 2-byte aligned",
+                scales.off
+            )));
+        }
+        let data_buf = self
+            .bufs
+            .get(&data.id)
+            .ok_or_else(|| metal_err(format!("unknown device buffer {}", data.id)))?
+            .clone();
+        if data
+            .off
+            .checked_add(elems)
+            .is_none_or(|end| end > data_buf.nbytes())
+        {
+            return Err(metal_err(format!(
+                "{OP}: data buffer {} of {} bytes is shorter than offset {} + {elems} bytes",
+                data.id,
+                data_buf.nbytes(),
+                data.off
+            )));
+        }
+        let scales_buf = self
+            .bufs
+            .get(&scales.id)
+            .ok_or_else(|| metal_err(format!("unknown device buffer {}", scales.id)))?
+            .clone();
+        let scales_bytes = groups
+            .checked_mul(2)
+            .ok_or_else(|| metal_err(format!("{OP}: size overflows")))?;
+        if scales
+            .off
+            .checked_add(scales_bytes)
+            .is_none_or(|end| end > scales_buf.nbytes())
+        {
+            return Err(metal_err(format!(
+                "{OP}: scales buffer {} of {} bytes is shorter than offset {} + {scales_bytes} bytes",
+                scales.id,
+                scales_buf.nbytes(),
+                scales.off
+            )));
+        }
+        let out_bytes = elems
+            .checked_mul(2)
+            .ok_or_else(|| metal_err(format!("{OP}: size overflows")))?;
+        let n_u32 = u32_of(elems)?;
+        let data_base = data.off & !3;
+        let data_first = u32_of(data.off - data_base)?;
+        let scales_base = scales.off & !3;
+        let scales_first = u32_of((scales.off - scales_base) / 2)?;
+        let out = self.alloc(out_bytes.next_multiple_of(4))?;
+        let st = self.status(OP)?;
+        let id = self.next_id;
+        self.next_id += 1;
+        self.book
+            .borrow_mut()
+            .pending
+            .last_mut()
+            .expect("status just pushed this dequant's entry")
+            .clean_of = Some(id);
+        self.k1("ojas_dequant_fp8_bf16", elems, |b| {
+            set_gpu_buf_offset(b, &data_buf, data_base, 0);
+            set_gpu_buf_offset(b, &scales_buf, scales_base, 1);
+            set_gpu_buf_offset(b, &out, 0, 2);
+            bind_st(b, &st, 3);
+            set_u32(b, n_u32, 4);
+            set_u32(b, group_size, 5);
+            set_u32(b, data_first, 6);
+            set_u32(b, scales_first, 7);
+        })?;
+        self.bufs.insert(id, out);
+        self.book.borrow_mut().clean.insert(
+            id,
+            Clean {
+                windows: vec![(0, out_bytes)],
+                from: Some(data.id),
             },
         );
         Ok(Reply::Bufs(vec![NewBuf {

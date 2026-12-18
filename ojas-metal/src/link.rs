@@ -1881,17 +1881,30 @@ pub(crate) enum Cmd {
         eps: f32,
     },
     /// `dequant_affine_bf16`: the packed codes, scales and biases (whole
-    /// buffers, byte offset 0: tessl binds them there) expanded into a new
-    /// `Bf16` buffer of `rows * cols` elements. `bits` is the **ojas**
-    /// width, because this file also builds without tessl; the device
-    /// thread maps it (`affine.rs`). The kernel's non-finite flag goes to
-    /// one word of the fault ring, which the next scan turns into
+    /// buffers, byte offset 0) expanded into a new `Bf16` buffer of
+    /// `rows * cols` elements for any supported `group_size` (32, 64, 128, 256).
+    /// `bits` is the **ojas** width, because this file also builds without
+    /// tessl; the device thread maps it (`affine.rs`). Any non-finite result
+    /// is reported at the next sync point as
     /// `NonFinite { op: "dequant_affine_bf16" }`.
     DequantAffine {
         packed: Arg,
         scales: Arg,
         biases: Arg,
         bits: ojas_core::AffineBits,
+        group_size: u32,
+        rows: u32,
+        cols: u32,
+    },
+    /// `dequant_fp8_bf16`: OCP FP8 E4M3FN codes and per-group `Bf16` scales
+    /// expanded on device into a new `Bf16` buffer of `rows * cols` elements.
+    /// Any NaN code, non-finite scale, or overflowing product raises the op's
+    /// status slot, reported at the next sync point as
+    /// `NonFinite { op: "dequant_fp8_bf16" }`.
+    DequantFp8 {
+        data: Arg,
+        scales: Arg,
+        group_size: u32,
         rows: u32,
         cols: u32,
     },

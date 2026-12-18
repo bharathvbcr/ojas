@@ -758,3 +758,91 @@ fn batch_norm_over_a_dequantised_gamma_skips_its_scan_and_a_faulted_one_is_resca
     );
     assert_fault(&m, "the rescanned gamma", "batch_norm_forward");
 }
+
+#[test]
+fn dequant_affine_all_group_sizes_match_cpu_reference_without_host_fallback() {
+    let m = metal();
+    let c = cpu();
+    for bits in [4u32, 8u32] {
+        for &gs in ojas_core::AFFINE_GROUP_SIZES {
+            let spec = AffineSpec::new(bits, gs).unwrap();
+            let parts =
+                quantized_parts(spec, 3, gs * 2, 0xA11CE_0000 ^ (bits as u64) ^ (gs as u64));
+            let want = parts.cpu(&c);
+            let dev = parts.up(&m);
+            m.sync().unwrap();
+            let before_waits = m.wait_counts();
+            let out = dev.run(&m).unwrap();
+            let after_waits = m.wait_counts();
+            assert_eq!(
+                after_waits.read, before_waits.read,
+                "dequant_affine_bf16 (bits={bits}, gs={gs}) must not download to host"
+            );
+            m.sync().unwrap();
+            let got = bits_of(&out);
+            expect_same(&format!("dequant_affine bits={bits} gs={gs}"), &got, &want);
+        }
+    }
+
+    // Overflowing group_size=256 (ojas_dequant_affine_bf16 path) raises NonFinite at sync.
+    let spec256 = AffineSpec::new(8, 256).unwrap();
+    let words = spec256.words_per_group();
+    let bad = host_parts(spec256, 1, 1, &vec![u32::MAX; words], &[0x7F7F], &[0x7F7F]);
+    let dev = bad.up(&m);
+    let _out = dev.run(&m).expect("deferred fault does not fail dispatch");
+    assert_fault(&m, "dequant_affine gs=256 overflow", OP);
+}
+
+#[test]
+fn dequant_fp8_bf16_matches_cpu_reference_and_reports_faults_on_metal() {
+    let m = metal();
+    let c = cpu();
+    let h = host();
+    for &gs in ojas_core::AFFINE_GROUP_SIZES {
+        let spec = ojas_core::Fp8Spec::new(gs).unwrap();
+        let rows = 3usize;
+        let cols = gs * 2;
+        let mut rng = SplitMix64(0xF98_0000 ^ (gs as u64));
+        let w: Vec<u16> = (0..rows * cols)
+            .map(|_| f32_to_bf16(rng.normal() * 0.25))
+            .collect();
+        let weight = Tensor::from_bf16_bits(&w, &[rows, cols], &h).unwrap();
+        let q = ojas_core::quantize_fp8_e4m3(&weight, spec, &h).unwrap();
+        let (data_h, scales_h) = q.into_parts();
+        let want = c
+            .dequant_fp8_bf16(&data_h, &scales_h, spec)
+            .unwrap()
+            .bf16_slice()
+            .unwrap()
+            .to_vec();
+
+        let data_d = m.upload(&data_h).unwrap();
+        let scales_d = m.upload(&scales_h).unwrap();
+        m.sync().unwrap();
+        let before_waits = m.wait_counts();
+        let out = m.dequant_fp8_bf16(&data_d, &scales_d, spec).unwrap();
+        let after_waits = m.wait_counts();
+        assert_eq!(
+            after_waits.read, before_waits.read,
+            "dequant_fp8_bf16 (gs={gs}) must not download to host"
+        );
+        m.sync().unwrap();
+        let got = bits_of(&out);
+        expect_same(&format!("dequant_fp8 gs={gs}"), &got, &want);
+    }
+
+    // NaN FP8 code (0x7F) must raise NonFinite naming dequant_fp8_bf16 at sync.
+    let spec64 = ojas_core::Fp8Spec::g64();
+    let mut bad_codes = vec![ojas_core::FP8_E4M3_ONE; 64];
+    bad_codes[17] = 0x7F;
+    let bad_data = m
+        .upload(&Tensor::from_fp8_e4m3_bits(&bad_codes, &[1, 64], &h).unwrap())
+        .unwrap();
+    let ok_scales = m
+        .upload(&Tensor::from_bf16_bits(&[0x3F80], &[1, 1], &h).unwrap())
+        .unwrap();
+    let _out = m
+        .dequant_fp8_bf16(&bad_data, &ok_scales, spec64)
+        .expect("deferred fault does not fail dispatch");
+    assert_fault(&m, "dequant_fp8 NaN code", "dequant_fp8_bf16");
+}

@@ -60,6 +60,10 @@ jobs:
         run: |
           ./scripts/check_bce_exact_math_test.sh
           ./scripts/check_bce_exact_math.sh
+      - name: Exact CPU math, Metal dequant no-download, and Autocast reduction widening
+        run: |
+          ./scripts/check_exact_numerics_and_fallbacks_test.sh
+          ./scripts/check_exact_numerics_and_fallbacks.sh
       - name: fmt
         run: ./scripts/fmt_check.sh
       - name: Generated GPU kernels are fresh (ojas-kernelgen --check)
