@@ -72,7 +72,7 @@ pub use rng::CounterRng;
 pub use sampler::{
     Batch, BatchSampler, MultiShardPacker, PackedBatch, PackedPrefetchSampler, PackedSamplerConfig,
     PackedSamplerState, PrefetchSampler, SamplerConfig, SamplerRngState, DEFAULT_PREFETCH_STEPS,
-    MAX_PREFETCH_STEPS, PACKED_STATE_BYTES, PACKED_STATE_VERSION,
+    MAX_PREFETCH_STEPS, PACKED_IGNORE_TARGET, PACKED_STATE_BYTES, PACKED_STATE_VERSION,
     RNG_GENERATOR_FEISTEL4_SPLITMIX64, RNG_STATE_BYTES, RNG_STATE_VERSION,
 };
 pub use tokens::{
