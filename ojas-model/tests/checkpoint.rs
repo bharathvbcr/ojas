@@ -31,7 +31,7 @@ fn exact(cap: u64) -> CpuBackend {
 }
 
 fn config() -> TrainConfig {
-    let schedule = LrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
+    let schedule = LrSchedule::from(CosineSchedule::new(2, 40).unwrap());
     TrainConfig {
         tokenizer_hash: [7; 32],
         git_sha: [9; 20],

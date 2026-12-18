@@ -38,7 +38,7 @@
 //! Elsewhere its thread-count check still runs.
 
 use ojas_core::{
-    AdamWConfig, BackendFloat, BackendModule, Budget, MuonNs5Config, Numerics, Tensor,
+    AdamWConfig, BackendFloat, BackendModule, BackendOptim, Budget, MuonNs5Config, Numerics, Tensor,
 };
 use ojas_cpu::CpuBackend;
 
