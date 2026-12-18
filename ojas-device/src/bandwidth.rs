@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use crate::host::MemoryReport;
 use crate::system::SystemProfile;
-use ojas_core::CPU_THREAD_CEILING;
+use ojas_core::backend_contract::CPU_THREAD_CEILING;
 
 /// Smallest buffer measured. Below this the copy fits in a cache and says
 /// nothing about memory.

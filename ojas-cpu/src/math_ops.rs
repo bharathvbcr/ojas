@@ -6,10 +6,10 @@
 //! buffers to `budget`, and produces bit-identical results across thread
 //! counts under [`ojas_core::Numerics::Exact`].
 
+use ojas_core::shapes::{BroadcastDims, CeDims, ReduceDims, RmsDims};
 use ojas_core::{
     exp_exact, exp_f64, ln_exact, ln_f64, log1p_f64, mix_seed_stream, pow_exact,
-    splitmix64_counter, BroadcastDims, Budget, CeDims, OjasError, ReduceDims, RmsDims, Scratch,
-    Tensor,
+    splitmix64_counter, Budget, OjasError, Scratch, Tensor,
 };
 
 use crate::encoder_ops::Operand;

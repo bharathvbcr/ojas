@@ -8,8 +8,9 @@ use std::sync::mpsc;
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
+use ojas_core::backend_contract::RMS_NORM_EPS;
 use ojas_core::{
-    AdamWConfig, BackendCore, BackendFloat, BackendModule, Budget, OjasError, Tensor, RMS_NORM_EPS,
+    AdamWConfig, BackendCore, BackendFloat, BackendModule, BackendOptim, Budget, OjasError, Tensor,
 };
 use ojas_wgpu::WgpuBackend;
 

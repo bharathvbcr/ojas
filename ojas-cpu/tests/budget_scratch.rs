@@ -4,8 +4,8 @@
 //! used by the linear inner loop has to refuse.
 
 use ojas_core::{
-    AdamWConfig, BackendCore, BackendModule, Budget, MuonNs5Config, Numerics, OjasError,
-    OptimizerKind, Tensor,
+    AdamWConfig, BackendCore, BackendModule, BackendOptim, Budget, MuonNs5Config, Numerics,
+    OjasError, OptimizerKind, Tensor,
 };
 use ojas_cpu::CpuBackend;
 
