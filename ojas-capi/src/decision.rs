@@ -854,7 +854,7 @@ impl<B: Backend + Clone> DecisionModel<B> {
             });
         }
 
-        // --- Commit phase (optimizer ops are in NEVER_POLL; never cancelled mid-commit) ---
+        // --- Commit phase (optimizer ops are in COMMIT_OPS; never cancelled mid-commit) ---
         let trainer = self.trainer.as_mut().expect("trainer checked above");
         let step_before = trainer.step;
         let next_step = step_before
@@ -885,6 +885,7 @@ impl<B: Backend + Clone> DecisionModel<B> {
                                     beta2: cfg.beta2,
                                     eps: cfg.eps,
                                     weight_decay: cfg.weight_decay,
+                                    grad_scale: 1.0,
                                 },
                             )?;
                         }
