@@ -876,11 +876,7 @@ fn decode_runs<T, S: TensorSource + ?Sized>(
     let mut chunk = Vec::new();
     chunk
         .try_reserve_exact(chunk_len)
-        .map_err(|_| OjasError::CapacityExceeded {
-            requested: chunk_len as u64,
-            cap: 0,
-            live: 0,
-        })?;
+        .map_err(|_| OjasError::capacity_exceeded(chunk_len as u64, 0, 0))?;
     chunk.resize(chunk_len, 0u8);
     let per_chunk = chunk_len / width;
     for &(first, len) in runs {

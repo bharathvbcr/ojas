@@ -1,0 +1,29 @@
+workload          main us    direct us        go us vs direct us  paired us go/direct
+texts x1            383.5        384.6        400.8         16.2        9.1    1.042
+texts x4            433.2        425.7        436.9         11.2        8.9    1.026
+texts x16           726.7        716.5        743.4         26.8       11.9    1.037
+texts x64          2099.4       2094.5       2129.8         35.3       22.8    1.017
+texts x256         7885.5       7893.5       7955.9         62.4       60.5    1.008
+images x1           718.5        721.7        737.7         16.0       13.4    1.022
+images x8          2077.7       2069.2       2131.5         62.2       43.0    1.030
+ping (noop)  min 1.3 us, median 1.4 us (13500 calls)
+
+Recorded 2026-10-18 by `make -C go bench ROUNDS=9 ITERS=150 MAX_LOAD=12 WAIT=60m` on an Apple
+M5 Pro, Go 1.27.2, gusset v0.0.3-0.20261010191510-984209b54288, GOMAXPROCS 18, at eg2/integrate
+cccdffd. Minimum of 1350 calls per arm and workload (9 rounds of 150), the arms in alternating
+separate processes with bit-identical outputs. A quiet machine: the 1-minute load average was 3.9
+before and 5.6 after (the run started only once the 1-minute load was below 6 and the 5-minute
+below 10); no machine-wide lock was held.
+
+  paired us    Go wall time minus the engine's own timing of the same call, per call, minimum:
+               the boundary's cost with the GPU time identical on both sides of the difference.
+               The figure to read.
+  vs direct us difference of the minima of two processes: it also carries the difference between
+               two processes' GPU times, so it bounds the cost from above.
+  main us      tessl's C ABI called on the process's main thread. The "direct" column is the same
+               on a thread of its own with gusset's 8 MiB worker stack, which is what the Go engine's
+               model lives on; use that one as the comparison.
+
+So the Go binding costs 9 to 61 us per call over tessl's C ABI (0.8 to 2.4 % of the call), and a
+call with no work is 1.3 us. The 2026-10-17 recording at load 70 to 99 put the same costs at 32 to
+113 us.

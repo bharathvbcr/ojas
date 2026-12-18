@@ -152,6 +152,7 @@ impl<V: Clone> IrPipelineCache<V> {
                 requested: bytes,
                 cap: self.max_bytes,
                 live: self.live_bytes,
+                detail: None,
             });
         }
 

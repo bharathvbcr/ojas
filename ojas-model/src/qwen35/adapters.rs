@@ -52,16 +52,16 @@
 
 use std::cell::RefCell;
 use std::fmt;
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use ojas_core::{Budget, OjasError, Tensor};
 use ojas_io::sha256::{open_sha256_hex, sha256_hex, to_hex, HashedFile, Sha256};
 use ojas_io::{
-    parse_json, recover_replaced_dir, replace_dir_with_if, AffineLoadError, CheckpointView,
-    IoError, JsonObj, JsonValue, SafeTensors, SafeTensorsWriter, StDtype, TensorSpec,
-    INDEX_FILE_NAME,
+    open_regular_file, parse_json, recover_replaced_dir, replace_dir_with_if, AffineLoadError,
+    CheckpointView, IoError, JsonObj, JsonValue, SafeTensors, SafeTensorsWriter, StDtype,
+    TensorSpec, INDEX_FILE_NAME,
 };
 
 use crate::checkpoint::check_target_dir;
@@ -598,18 +598,40 @@ impl BaseIdentity {
             .ok_or_else(|| invalid_field("base path", "has no UTF-8 file name"))?
             .to_string();
         if file_name.ends_with(".index.json") {
-            let (mut idx_file, sha256) =
+            let (idx_file, sha256) =
                 open_sha256_hex(&target).map_err(|e| AdapterError::Unreadable {
                     file: file_name.clone(),
                     detail: e.detail().to_string(),
                 })?;
-            let mut text = String::new();
+            let idx_len = idx_file
+                .metadata()
+                .map_err(|e| AdapterError::Unreadable {
+                    file: file_name.clone(),
+                    detail: e.to_string(),
+                })?
+                .len();
+            if idx_len > MAX_BASE_INDEX_BYTES {
+                return Err(AdapterError::Unreadable {
+                    file: file_name.clone(),
+                    detail: format!(
+                        "the index is {idx_len} bytes, above the {MAX_BASE_INDEX_BYTES}-byte cap"
+                    ),
+                });
+            }
+            let mut text = String::with_capacity(usize::try_from(idx_len).unwrap_or(0));
             idx_file
+                .take(MAX_BASE_INDEX_BYTES + 1)
                 .read_to_string(&mut text)
                 .map_err(|e| AdapterError::Unreadable {
                     file: file_name.clone(),
                     detail: e.to_string(),
                 })?;
+            if text.len() as u64 > MAX_BASE_INDEX_BYTES {
+                return Err(AdapterError::Unreadable {
+                    file: file_name.clone(),
+                    detail: format!("the index is above the {MAX_BASE_INDEX_BYTES}-byte cap"),
+                });
+            }
             let shard_names =
                 CheckpointView::index_shard_names(&text).map_err(|e| AdapterError::Unreadable {
                     file: file_name.clone(),
@@ -1089,9 +1111,15 @@ pub fn verify_base_checkpoint(
         file: found_name.to_string(),
         detail,
     };
-    let mut index_bytes = Vec::new();
-    File::open(&index_path)
-        .map_err(|e| unreadable(e.to_string()))?
+    let (index_file, index_len) =
+        open_regular_file(&index_path).map_err(|e| unreadable(e.detail().to_string()))?;
+    if index_len > MAX_BASE_INDEX_BYTES {
+        return Err(unreadable(format!(
+            "the index is {index_len} bytes, above the {MAX_BASE_INDEX_BYTES}-byte cap"
+        )));
+    }
+    let mut index_bytes = Vec::with_capacity(usize::try_from(index_len).unwrap_or(0));
+    index_file
         .take(MAX_BASE_INDEX_BYTES + 1)
         .read_to_end(&mut index_bytes)
         .map_err(|e| unreadable(e.to_string()))?;
@@ -1984,6 +2012,105 @@ mod tests {
             verify_base_checkpoint(&index_path, &base_id),
             Err(AdapterError::BaseMismatch { .. })
         ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn dummy_sharded_expected() -> BaseIdentity {
+        BaseIdentity {
+            file_name: INDEX_FILE_NAME.to_string(),
+            sha256: "00".repeat(32),
+            shards: vec![ShardDigest {
+                file_name: "model-00001-of-00001.safetensors".to_string(),
+                sha256: "11".repeat(32),
+            }],
+            quantizer: None,
+        }
+    }
+
+    #[test]
+    fn sharded_index_oversized_is_refused() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ojas-adapter-oversized-index-test-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let index_path = dir.join(INDEX_FILE_NAME);
+        let f = std::fs::File::create(&index_path).unwrap();
+        f.set_len(MAX_BASE_INDEX_BYTES + 1).unwrap();
+        drop(f);
+
+        let expected = dummy_sharded_expected();
+        let err = verify_base_checkpoint(&index_path, &expected).unwrap_err();
+        assert!(
+            matches!(&err, AdapterError::Unreadable { detail, .. } if detail.contains("cap")),
+            "expected Unreadable cap refusal from verify_base_checkpoint, got {err:?}"
+        );
+
+        let err = BaseIdentity::from_path(&index_path, None).unwrap_err();
+        assert!(
+            matches!(&err, AdapterError::Unreadable { detail, .. } if detail.contains("cap")),
+            "expected Unreadable cap refusal from BaseIdentity::from_path, got {err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sharded_index_fifo_refuses_without_blocking() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ojas-adapter-fifo-index-test-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let index_fifo = dir.join(INDEX_FILE_NAME);
+        let made = std::process::Command::new("/usr/bin/mkfifo")
+            .arg(&index_fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+
+        let expected = dummy_sharded_expected();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let fifo = index_fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(verify_base_checkpoint(&fifo, &expected));
+        });
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("FIFO index blocked verify_base_checkpoint");
+        let err = got.unwrap_err();
+        assert!(
+            matches!(&err, AdapterError::Unreadable { detail, .. } if detail.contains("not a regular file")),
+            "expected Unreadable non-regular-file refusal from verify_base_checkpoint, got {err:?}"
+        );
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let fifo = index_fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(BaseIdentity::from_path(&fifo, None));
+        });
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("FIFO index blocked BaseIdentity::from_path");
+        let err = got.unwrap_err();
+        assert!(
+            matches!(&err, AdapterError::Unreadable { detail, .. } if detail.contains("not a regular file")),
+            "expected Unreadable non-regular-file refusal from BaseIdentity::from_path, got {err:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

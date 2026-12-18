@@ -7,7 +7,7 @@ Conventions. Paths are relative to the ojas repo root. Line numbers were read at
 
 ## Map of the workspace
 
-The workspace members are listed in `Cargo.toml:3-29` (25 crates). The ones this page covers:
+The workspace members are listed in `Cargo.toml:3-33` (29 crates). The ones this page covers:
 
 | Layer | Crates |
 | :--- | :--- |
@@ -34,7 +34,7 @@ Running things (commands that exist in the repo): the per-crate form is `cargo t
 | `BACKEND_METHODS` (the op-name list a unit test keeps in step with the trait) | `ojas-core/src/backend.rs:3090`, test at `:4436` |
 | `Tensor`, `Tensor::zeros`, `Tensor::from_f32`, `Tensor::reshape` | `ojas-core/src/tensor.rs:116`, `:423`, `:506`, `:1646` |
 | `Budget`, `Budget::new` (byte cap; every allocation is charged) | `ojas-core/src/budget.rs:19`, `:81` |
-| `DType` (F32, Bf16, F16, U32) | `ojas-core/src/dtype.rs:5` |
+| `DType` (<!--xtask:dtype.plain_list-->F32, Bf16, F16, U32, F64, I8, I16, I32, I64, U8, Bool, Fp8E4M3, Fp8E5M2<!--/xtask-->) | `ojas-core/src/dtype.rs` |
 | `CpuBackend`, `CpuBackend::with_threads`, `with_numerics` | `ojas-cpu/src/backend.rs:109`, `:126`, `:135` |
 | `MetalBackend::new` (macOS with the `metal` feature only) | `ojas-metal/src/backend.rs:283`, gate at `ojas-metal/src/lib.rs:45-46` |
 
@@ -70,7 +70,7 @@ Depth: [ojas-core README](../../ojas-core/README.md), [dtype-policy.md](../dtype
 
 `GemmProvider::select(numerics, backend)` (`ojas-core/src/backend.rs:135-190`) maps the pair to an implementation: Exact picks the CPU reference or tessl's fixed-order Metal GEMM; Fast picks Accelerate on macOS CPU, tessl TensorOps on Metal, a portable tile elsewhere. Accelerate, MPS and MLX never serve Exact. `Numerics::default()`, `BackendCore::numerics()` (`ojas-core/src/backend.rs:1037-1048`), `CpuBackend::new` / `with_threads` (`ojas-cpu/src/backend.rs:140-156`), `MetalBackend::new` (`ojas-metal/src/backend.rs`), and `WgpuBackend` all default to `Numerics::Fast`. Opt in to strict bit-reproducible execution with `.with_numerics(Numerics::Exact)` (full op coverage on `CpuBackend`; on `MetalBackend`, strict `Exact` covers `METAL_EXACT_OPS` and fails closed with `OjasError::Unsupported` on all other compute ops). To benchmark Metal's fixed-order GEMMs while allowing other ops to run fast, opt in explicitly with `MetalBackend::with_fixed_order_gemm()` (`MetalNumerics::FixedOrderGemm`, which reports `BackendCore::numerics() == Numerics::Fast`). In the C/Go loader (`LoadOptions.Numerics`), `NumericsDefault` and `NumericsFast` work on CPU, Metal, and wgpu, while `NumericsExact` is CPU-only.
 
-**bf16 autocast.** `Autocast<B>` (`ojas-core/src/autocast.rs`) wraps any `Backend` (including the private, optional `ojas-cuda` sibling's `CudaBackend`; `ojas` itself never depends on `ojas-cuda`). `Autocast<B>` implements `Clone` whenever `B: Clone`, sharing the same per-thread region stack via `Arc`. `AutocastMode` supports `Off` and `Bf16` only (there is no `F16` mode). `autocast_region(AutocastMode::Bf16)` (`ojas-core/src/backend.rs`) returns an `AutocastGuard` (`ojas-core/src/autocast.rs`); while it is alive, matmul-class ops on that thread round untagged f32 operands and activation outputs:
+**Mixed-precision autocast.** `Autocast<B>` (`ojas-core/src/autocast.rs`) wraps any `Backend` (including the private, optional `ojas-cuda` sibling's `CudaBackend`; `ojas` itself never depends on `ojas-cuda`). `Autocast<B>` implements `Clone` whenever `B: Clone`, sharing the same per-thread region stack via `Arc`. `AutocastMode` supports <!--xtask:autocast_mode.code_list-->`Off`, `Bf16`, `F16`, and `Fp8`<!--/xtask-->. `autocast_region(AutocastMode::Bf16)` (`ojas-core/src/backend.rs`) returns an `AutocastGuard` (`ojas-core/src/autocast.rs`); while it is alive, matmul-class ops on that thread round untagged f32 operands and activation outputs:
 - On backends where `BackendCore::native_bf16_compute()` is `true`, ops that accept `Bf16` operands allocate 2-byte `DType::Bf16` copies via `to_bf16` (cutting saved activation memory in half).
 - On backends where `native_bf16_compute()` is `false` (CPU and wgpu), copies stay 4-byte rounded `F32` tensors via `cast_bf16` so those backends avoid double 2-byte plus 4-byte widening scratch.
 

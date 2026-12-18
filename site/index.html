@@ -131,9 +131,9 @@
   <header class="sticky top-0 z-50 glass-nav" id="navbar">
     <div id="announcement" class="w-full bg-gradient-to-r from-brand-950 via-brand-900 to-black border-b border-brand-800/40 text-xs py-2 px-4 font-medium tracking-wide">
       <div class="max-w-7xl mx-auto flex flex-wrap items-center justify-center gap-x-3 gap-y-1">
-        <span class="inline-flex items-center px-2 py-0.5 rounded-full bg-brand-500/20 text-brand-300 border border-brand-500/30 text-[10px] font-mono uppercase">Verified</span>
+        <span class="inline-flex items-center px-2 py-0.5 rounded-full bg-brand-500/20 text-brand-100 border border-brand-500/30 text-[10px] font-mono uppercase">Verified</span>
         <span class="text-slate-300 text-center"><strong>ojas v0.1.0</strong>: <!--count:ws.passed-->4353<!--/count--> Rust tests passed and <!--count:ws.failed-->0<!--/count--> failed in the full workspace run of <!--count:ws.date-->2026-12-05<!--/count-->; Go <!--count:go.passed-->55<!--/count--> passed. See <a href="reference/status.html" class="underline underline-offset-2 hover:text-white">status</a> for what that covers.</span>
-        <button type="button" id="dismissAnnounce" class="ml-1 px-1.5 py-0.5 rounded text-slate-400 hover:text-white hover:bg-white/10" aria-label="Dismiss announcement">&times;</button>
+        <button type="button" id="dismissAnnounce" class="ml-1 px-1.5 py-0.5 rounded text-slate-200 hover:text-white hover:bg-white/10" aria-label="Dismiss announcement">&times;</button>
       </div>
     </div>
     <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 min-h-16 py-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
@@ -1107,11 +1107,9 @@
 
             <ol class="space-y-5 mb-8">
               <li class="glass-card rounded-2xl p-5">
-                <p class="text-white font-semibold text-sm mb-1">1. Get a checkout of <!--cap:siblings.required_names-->ojas, tessl, and gusset<!--/cap--></p>
+                <p class="text-white font-semibold text-sm mb-1">1. Get a checkout of <!--cap:siblings.required_names-->ojas<!--/cap--></p>
                 <p class="text-xs text-slate-400 mb-3">The Rust workspace sets <span class="font-mono">publish = false</span>; there is no crates.io crate named ojas. Cargo reads every path dependency's manifest on every OS (including <span class="font-mono">tessl</span>, even off macOS), and <span class="font-mono">go/go.mod</span> points <span class="font-mono">gusset</span> at <span class="font-mono">../../../devtools/gusset</span>, so keep this sibling layout:</p>
-                <pre class="term rounded-xl bg-black/70 border border-white/10 p-3 text-slate-200"><!--cap:siblings.quickstart_layout-->code/research/ojas      # this repository
-code/research/tessl     # github.com/bharathvbcr/tessl (required on every OS)
-code/devtools/gusset    # github.com/bharathvbcr/gusset (required on every OS)<!--/cap--></pre>
+                <pre class="term rounded-xl bg-black/70 border border-white/10 p-3 text-slate-200"><!--cap:siblings.quickstart_layout-->code/research/ojas      # this repository<!--/cap--></pre>
               </li>
               <li class="glass-card rounded-2xl p-5">
                 <p class="text-white font-semibold text-sm mb-1">2. Run the Rust suite</p>
