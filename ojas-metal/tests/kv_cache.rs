@@ -7,7 +7,9 @@ mod common;
 use std::sync::Arc;
 
 use common::*;
-use ojas_core::{sdpa_scale, BackendCore, BackendFloat, BackendModule, OjasError, Tensor};
+use ojas_core::{
+    sdpa_scale, BackendCore, BackendFloat, BackendModule, Budget, DType, OjasError, Tensor,
+};
 
 fn bits(t: &Tensor) -> Vec<u32> {
     down(t).iter().map(|x| x.to_bits()).collect()
@@ -604,4 +606,234 @@ fn windowed_ring_decode_matches_the_cpu_backend() {
     // ring put it.
     assert_eq!(bits(&km), bits(&kc));
     assert_eq!(bits(&vm), bits(&vc));
+}
+
+#[test]
+fn typed_ring_kv_cache_matches_cpu_exact_for_f32_bf16_and_fp8() {
+    let m = metal();
+    let c = cpu();
+    let budget = Budget::new(1 << 28);
+    let (b, cap, h, hkv, d) = (2usize, 16usize, 4usize, 2usize, 32usize);
+    let prefill = 6usize;
+    let decode = 1usize;
+
+    for dtype in [DType::F32, DType::Bf16, DType::Fp8E4M3] {
+        let mut ck = ok("ck", Tensor::zeros(&[b, cap, hkv, d], dtype, &budget));
+        let mut cv = ok("cv", Tensor::zeros(&[b, cap, hkv, d], dtype, &budget));
+        let mut mk = up(&m, &ck);
+        let mut mv = up(&m, &cv);
+
+        let k_pre = rand(&[b, prefill, hkv, d], 1100, 1.0);
+        let v_pre = rand(&[b, prefill, hkv, d], 1101, 1.0);
+        let q_pre = rand(&[b, prefill, h, d], 1102, 1.0);
+        let (mk_pre, mv_pre, mq_pre) = (up(&m, &k_pre), up(&m, &v_pre), up(&m, &q_pre));
+
+        ok("cpu k pre", c.kv_cache_write(&mut ck, &k_pre, 0));
+        ok("cpu v pre", c.kv_cache_write(&mut cv, &v_pre, 0));
+        let want_pre = ok(
+            "cpu pre",
+            c.cached_attention_forward(&q_pre, &ck, &cv, prefill, None),
+        );
+
+        ok("metal k pre", m.kv_cache_write(&mut mk, &mk_pre, 0));
+        ok("metal v pre", m.kv_cache_write(&mut mv, &mv_pre, 0));
+        let got_pre = ok(
+            "metal pre",
+            m.cached_attention_forward(&mq_pre, &mk, &mv, prefill, None),
+        );
+        ok("sync pre", m.sync());
+        same_tensor(
+            &format!("ring prefill {dtype:?}"),
+            &got_pre,
+            &want_pre,
+            1e-4,
+            1e-4,
+        );
+
+        let k_dec = rand(&[b, decode, hkv, d], 1200, 1.0);
+        let v_dec = rand(&[b, decode, hkv, d], 1201, 1.0);
+        let q_dec = rand(&[b, decode, h, d], 1202, 1.0);
+        let (mk_dec, mv_dec, mq_dec) = (up(&m, &k_dec), up(&m, &v_dec), up(&m, &q_dec));
+
+        ok("cpu k dec", c.kv_cache_write(&mut ck, &k_dec, prefill));
+        ok("cpu v dec", c.kv_cache_write(&mut cv, &v_dec, prefill));
+        let want_dec = ok(
+            "cpu dec",
+            c.cached_attention_forward(&q_dec, &ck, &cv, prefill + decode, Some(4)),
+        );
+
+        ok("metal k dec", m.kv_cache_write(&mut mk, &mk_dec, prefill));
+        ok("metal v dec", m.kv_cache_write(&mut mv, &mv_dec, prefill));
+        let got_dec = ok(
+            "metal dec",
+            m.cached_attention_forward(&mq_dec, &mk, &mv, prefill + decode, Some(4)),
+        );
+        ok("sync dec", m.sync());
+        same_tensor(
+            &format!("ring decode {dtype:?}"),
+            &got_dec,
+            &want_dec,
+            1e-4,
+            1e-4,
+        );
+
+        let mk_h = ok("down mk", m.download(&mk));
+        let mv_h = ok("down mv", m.download(&mv));
+        match dtype {
+            DType::F32 => {
+                assert_eq!(ok("mk f32", mk_h.f32_slice()), ok("ck f32", ck.f32_slice()));
+                assert_eq!(ok("mv f32", mv_h.f32_slice()), ok("cv f32", cv.f32_slice()));
+            }
+            DType::Bf16 => {
+                assert_eq!(
+                    ok("mk bf16", mk_h.bf16_slice()),
+                    ok("ck bf16", ck.bf16_slice())
+                );
+                assert_eq!(
+                    ok("mv bf16", mv_h.bf16_slice()),
+                    ok("cv bf16", cv.bf16_slice())
+                );
+            }
+            DType::Fp8E4M3 => {
+                assert_eq!(ok("mk fp8", mk_h.fp8_slice()), ok("ck fp8", ck.fp8_slice()));
+                assert_eq!(ok("mv fp8", mv_h.fp8_slice()), ok("cv fp8", cv.fp8_slice()));
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn paged_kv_cache_and_attention_match_cpu_exact_for_f32_bf16_and_fp8() {
+    let m = metal();
+    let c = cpu();
+    let budget = Budget::new(1 << 28);
+
+    let (num_blocks, block_size, hkv, h, d) = (10usize, 4usize, 2usize, 4usize, 32usize);
+    // seq 0 (len 6): blocks [5, 1] -> slots 20..24, 4..6
+    // seq 1 (len 5): blocks [2, 6] -> slots 8..12, 24..25
+    let bt_h = ok("bt", Tensor::from_u32(&[5, 1, 2, 6], &[2, 2], &budget));
+    let write_slots = [20u32, 21, 22, 23, 4, 5, 8, 9, 10, 11, 24];
+    let sm_h = ok(
+        "sm",
+        Tensor::from_u32(&write_slots, &[write_slots.len()], &budget),
+    );
+    let k_src = rand(&[write_slots.len(), hkv, d], 2100, 1.0);
+    let v_src = rand(&[write_slots.len(), hkv, d], 2101, 1.0);
+    let q_toks = rand(&[4, h, d], 2102, 1.0);
+    let cl_h = ok("cl", Tensor::from_u32(&[6, 5], &[2], &budget));
+    let qo_h = ok("qo", Tensor::from_u32(&[0, 3, 4], &[3], &budget));
+
+    let (m_bt, m_sm, m_k_src, m_v_src, m_q, m_cl, m_qo) = (
+        up(&m, &bt_h),
+        up(&m, &sm_h),
+        up(&m, &k_src),
+        up(&m, &v_src),
+        up(&m, &q_toks),
+        up(&m, &cl_h),
+        up(&m, &qo_h),
+    );
+
+    for dtype in [DType::F32, DType::Bf16, DType::Fp8E4M3] {
+        let mut ck_pool = ok(
+            "ck_pool",
+            Tensor::zeros(&[num_blocks, block_size, hkv, d], dtype, &budget),
+        );
+        let mut cv_pool = ok(
+            "cv_pool",
+            Tensor::zeros(&[num_blocks, block_size, hkv, d], dtype, &budget),
+        );
+        let mut mk_pool = up(&m, &ck_pool);
+        let mut mv_pool = up(&m, &cv_pool);
+
+        ok(
+            "cpu pk",
+            c.paged_kv_cache_write(&mut ck_pool, &k_src, &sm_h),
+        );
+        ok(
+            "cpu pv",
+            c.paged_kv_cache_write(&mut cv_pool, &v_src, &sm_h),
+        );
+        ok(
+            "metal pk",
+            m.paged_kv_cache_write(&mut mk_pool, &m_k_src, &m_sm),
+        );
+        ok(
+            "metal pv",
+            m.paged_kv_cache_write(&mut mv_pool, &m_v_src, &m_sm),
+        );
+
+        for window in [None, Some(3)] {
+            let want = ok(
+                "cpu paged",
+                c.paged_attention_forward(&q_toks, &ck_pool, &cv_pool, &bt_h, &cl_h, &qo_h, window),
+            );
+            let got = ok(
+                "metal paged",
+                m.paged_attention_forward(&m_q, &mk_pool, &mv_pool, &m_bt, &m_cl, &m_qo, window),
+            );
+            ok("sync paged", m.sync());
+            same_tensor(
+                &format!("paged {dtype:?} win={window:?}"),
+                &got,
+                &want,
+                1e-4,
+                1e-4,
+            );
+        }
+    }
+}
+
+#[test]
+fn paged_kv_and_attention_refuse_nonfinite_and_out_of_range_without_corruption() {
+    let m = metal();
+    let budget = Budget::new(1 << 28);
+    let (num_blocks, block_size, hkv, h, d) = (4usize, 4usize, 2usize, 4usize, 16usize);
+    let mut pool = up(
+        &m,
+        &ok(
+            "pool",
+            Tensor::zeros(&[num_blocks, block_size, hkv, d], DType::Bf16, &budget),
+        ),
+    );
+    let before = ok("down before", m.download(&pool))
+        .bf16_slice()
+        .unwrap()
+        .to_vec();
+
+    // Out-of-range slot_mapping must fail without modifying pool.
+    let bad_sm = up(&m, &ok("bad_sm", Tensor::from_u32(&[0, 16], &[2], &budget)));
+    let good_src = up(&m, &rand(&[2, hkv, d], 3100, 1.0));
+    let err = m.paged_kv_cache_write(&mut pool, &good_src, &bad_sm);
+    assert!(matches!(err, Err(OjasError::OutOfRange { .. })), "{err:?}");
+    assert_eq!(
+        ok("down after bad_sm", m.download(&pool))
+            .bf16_slice()
+            .unwrap(),
+        before.as_slice()
+    );
+
+    // Non-finite src must fail at sync without modifying pool.
+    let good_sm = up(&m, &ok("good_sm", Tensor::from_u32(&[0, 1], &[2], &budget)));
+    let mut bad_vals = vec![0.5f32; 2 * hkv * d];
+    bad_vals[3] = f32::NAN;
+    let bad_src = up(&m, &host(&bad_vals, &[2, hkv, d]));
+    let r = m
+        .paged_kv_cache_write(&mut pool, &bad_src, &good_sm)
+        .and_then(|()| m.sync());
+    assert!(matches!(r, Err(OjasError::NonFinite { .. })), "{r:?}");
+    assert_eq!(
+        ok("down after nan", m.download(&pool))
+            .bf16_slice()
+            .unwrap(),
+        before.as_slice()
+    );
+
+    // Out-of-range block_tables entry must fail deterministically.
+    let q = up(&m, &rand(&[1, h, d], 3101, 1.0));
+    let bad_bt = up(&m, &ok("bad_bt", Tensor::from_u32(&[99], &[1, 1], &budget)));
+    let cl = up(&m, &ok("cl", Tensor::from_u32(&[2], &[1], &budget)));
+    let qo = up(&m, &ok("qo", Tensor::from_u32(&[0, 1], &[2], &budget)));
+    let err = m.paged_attention_forward(&q, &pool, &pool, &bad_bt, &cl, &qo, None);
+    assert!(matches!(err, Err(OjasError::OutOfRange { .. })), "{err:?}");
 }
