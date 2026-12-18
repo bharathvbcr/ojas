@@ -7,8 +7,9 @@
 //! counts under [`ojas_core::Numerics::Exact`].
 
 use ojas_core::{
-    exp_exact, ln_exact, mix_seed_stream, pow_exact, splitmix64_counter, BroadcastDims, Budget,
-    CeDims, OjasError, ReduceDims, RmsDims, Scratch, Tensor,
+    exp_exact, ln_exact, mix_seed_stream, pow_exact, splitmix64_counter, BceWithLogitsDims,
+    BroadcastDims, Budget, CeDims, OjasError, PosWeightMode, ReduceDims, Reduction, RmsDims,
+    Scratch, Tensor,
 };
 
 use crate::encoder_ops::Operand;
@@ -1011,6 +1012,194 @@ pub(crate) fn bce_with_logits_backward(
             e / (1.0 + e)
         };
         ((sig - f64::from(t)) * inv_n) as f32
+    })
+}
+
+#[inline]
+fn pos_weight_at(pw: Option<&[f32]>, mode: PosWeightMode, i: usize) -> f64 {
+    match (pw, mode) {
+        (None, _) | (_, PosWeightMode::None) => 1.0,
+        (Some(s), PosWeightMode::Scalar) => f64::from(s[0]),
+        (Some(s), PosWeightMode::Trailing(c)) => f64::from(s[i % c]),
+        (Some(s), PosWeightMode::Elementwise) => f64::from(s[i]),
+    }
+}
+
+#[inline]
+fn bce_logits_elem_f64(x: f32, t: f32, pw: f64, w: f64) -> f64 {
+    let xd = f64::from(x);
+    let td = f64::from(t);
+    let log_weight = (pw - 1.0) * td + 1.0;
+    let loss = if xd >= 0.0 {
+        (1.0 - td) * xd + log_weight * (-xd).exp().ln_1p()
+    } else {
+        -pw * td * xd + log_weight * xd.exp().ln_1p()
+    };
+    loss * w
+}
+
+#[inline]
+fn bce_logits_grad_f64(x: f32, t: f32, pw: f64, w: f64, g_scale: f64) -> f32 {
+    let xd = f64::from(x);
+    let td = f64::from(t);
+    let (sig_pos, sig_neg) = if xd >= 0.0 {
+        let e = (-xd).exp();
+        let inv = 1.0 / (1.0 + e);
+        (inv, e * inv)
+    } else {
+        let e = xd.exp();
+        let inv = 1.0 / (1.0 + e);
+        (e * inv, inv)
+    };
+    let dloss = (1.0 - td) * sig_pos - pw * td * sig_neg;
+    (dloss * w * g_scale) as f32
+}
+
+fn validate_bce_targets(op: &'static str, target: &[f32]) -> Result<(), OjasError> {
+    for &t in target {
+        if !(0.0..=1.0).contains(&t) {
+            return Err(OjasError::OutOfRange {
+                op,
+                detail: format!("bce_with_logits target {t} must be in [0, 1]"),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bce_with_logits_forward_opts(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    shape: &[usize],
+    logits: &[f32],
+    target: &[f32],
+    pos_weight: Option<&[f32]>,
+    weight: Option<&[f32]>,
+    dims: BceWithLogitsDims,
+) -> Result<Tensor, OjasError> {
+    if dims.validate_target {
+        validate_bce_targets(op, target)?;
+    }
+    match dims.reduction {
+        Reduction::None => {
+            let mut out = Scratch::<f32>::try_alloc(logits.len(), budget)?;
+            scoped::chunks_into_n(
+                exec,
+                [out.as_mut_slice()],
+                logits.len(),
+                [1],
+                CHUNK,
+                |range, [dst]| {
+                    let start = range.start;
+                    for (k, d) in dst.iter_mut().enumerate() {
+                        let i = start + k;
+                        let pw = pos_weight_at(pos_weight, dims.pos_weight_mode, i);
+                        let w = weight.map_or(1.0, |ws| f64::from(ws[i]));
+                        *d = bce_logits_elem_f64(logits[i], target[i], pw, w) as f32;
+                    }
+                    Ok(())
+                },
+            )?;
+            scanned_f32(op, exec, out, shape)
+        }
+        Reduction::Sum | Reduction::Mean => {
+            let mut sum = 0.0f64;
+            for i in 0..logits.len() {
+                let pw = pos_weight_at(pos_weight, dims.pos_weight_mode, i);
+                let w = weight.map_or(1.0, |ws| f64::from(ws[i]));
+                sum += bce_logits_elem_f64(logits[i], target[i], pw, w);
+            }
+            let val = match dims.reduction {
+                Reduction::Sum => sum as f32,
+                Reduction::Mean => (sum / logits.len() as f64) as f32,
+                Reduction::None => unreachable!(),
+            };
+            if !val.is_finite() {
+                return Err(nonfinite(op));
+            }
+            Tensor::from_f32(&[val], &[1], budget)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bce_with_logits_backward_opts(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    shape: &[usize],
+    logits: &[f32],
+    target: &[f32],
+    grad_output: &[f32],
+    pos_weight: Option<&[f32]>,
+    weight: Option<&[f32]>,
+    dims: BceWithLogitsDims,
+) -> Result<Tensor, OjasError> {
+    if dims.validate_target {
+        validate_bce_targets(op, target)?;
+    }
+    let scalar_scale = match dims.reduction {
+        Reduction::None => 0.0,
+        Reduction::Sum => f64::from(grad_output[0]),
+        Reduction::Mean => f64::from(grad_output[0]) / logits.len() as f64,
+    };
+    let mut out = Scratch::<f32>::try_alloc(logits.len(), budget)?;
+    scoped::chunks_into_n(
+        exec,
+        [out.as_mut_slice()],
+        logits.len(),
+        [1],
+        CHUNK,
+        |range, [dst]| {
+            let start = range.start;
+            for (k, d) in dst.iter_mut().enumerate() {
+                let i = start + k;
+                let pw = pos_weight_at(pos_weight, dims.pos_weight_mode, i);
+                let w = weight.map_or(1.0, |ws| f64::from(ws[i]));
+                let g_scale = match dims.reduction {
+                    Reduction::None => f64::from(grad_output[i]),
+                    Reduction::Sum | Reduction::Mean => scalar_scale,
+                };
+                *d = bce_logits_grad_f64(logits[i], target[i], pw, w, g_scale);
+            }
+            Ok(())
+        },
+    )?;
+    scanned_f32(op, exec, out, shape)
+}
+
+pub(crate) fn log_sigmoid_forward(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    shape: &[usize],
+    input: &[f32],
+) -> Result<Tensor, OjasError> {
+    unary_map(op, budget, exec, shape, input, |x| {
+        let xd = f64::from(x);
+        (xd.min(0.0) - (-xd.abs()).exp().ln_1p()) as f32
+    })
+}
+
+pub(crate) fn log_sigmoid_backward(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    shape: &[usize],
+    input: &[f32],
+    grad_output: &[f32],
+) -> Result<Tensor, OjasError> {
+    binary_map(op, budget, exec, shape, input, grad_output, |x, g| {
+        let xd = f64::from(x);
+        let sig_neg = if xd <= 0.0 {
+            1.0 / (1.0 + xd.exp())
+        } else {
+            let e = (-xd).exp();
+            e / (1.0 + e)
+        };
+        (f64::from(g) * sig_neg) as f32
     })
 }
 

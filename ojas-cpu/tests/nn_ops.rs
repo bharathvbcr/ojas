@@ -428,3 +428,246 @@ fn new_ops_domain_and_shape_refusals() {
         })
     ));
 }
+
+#[test]
+fn weighted_bce_and_log_sigmoid_match_f64_reference_and_are_thread_invariant() {
+    use ojas_core::{BceWithLogitsOptions, Reduction};
+
+    let b = Budget::new(4 << 20);
+    let shape = &[3, 4];
+    let logits_data: Vec<f32> = vec![
+        -80.0, -2.5, -0.3, 0.0, 0.4, 1.7, 3.2, 80.0, -5.0, 0.1, -0.9, 12.0,
+    ];
+    let target_data: Vec<f32> = vec![0.0, 1.0, 0.25, 0.5, 1.0, 0.0, 0.75, 1.0, 1.0, 0.0, 0.5, 0.0];
+    let pw_trailing_data: Vec<f32> = vec![2.5, 0.5, 4.0, 1.25];
+    let pw_scalar_data: Vec<f32> = vec![3.0];
+    let weight_data: Vec<f32> = vec![1.0, 0.0, 2.0, 0.5, 1.5, 1.0, 0.0, 3.0, 0.25, 1.0, 2.0, 0.0];
+    let grad_elem_data: Vec<f32> = vec![
+        0.5, -1.2, 0.3, 2.0, -0.7, 1.1, 0.4, -0.9, 1.5, -0.2, 0.8, 0.6,
+    ];
+    let grad_scalar_data: Vec<f32> = vec![1.75];
+
+    let logits = Tensor::from_f32(&logits_data, shape, &b).unwrap();
+    let target = Tensor::from_f32(&target_data, shape, &b).unwrap();
+    let pw_trailing = Tensor::from_f32(&pw_trailing_data, &[4], &b).unwrap();
+    let pw_scalar = Tensor::from_f32(&pw_scalar_data, &[1], &b).unwrap();
+    let weight = Tensor::from_f32(&weight_data, shape, &b).unwrap();
+    let grad_elem = Tensor::from_f32(&grad_elem_data, shape, &b).unwrap();
+    let grad_scalar = Tensor::from_f32(&grad_scalar_data, &[1], &b).unwrap();
+
+    // Independent f64 reference for weighted BCE with logits.
+    let ref_elem = |x: f32, t: f32, pw: f32, w: f32| -> f64 {
+        let xd = f64::from(x);
+        let td = f64::from(t);
+        let pwd = f64::from(pw);
+        let wd = f64::from(w);
+        let log_sig = xd.min(0.0) - (-xd.abs()).exp().ln_1p();
+        let log_one_minus_sig = (-xd).min(0.0) - (-xd.abs()).exp().ln_1p();
+        -(pwd * td * log_sig + (1.0 - td) * log_one_minus_sig) * wd
+    };
+    let ref_grad = |x: f32, t: f32, pw: f32, w: f32, gs: f64| -> f32 {
+        let xd = f64::from(x);
+        let td = f64::from(t);
+        let pwd = f64::from(pw);
+        let wd = f64::from(w);
+        let sig = if xd >= 0.0 {
+            1.0 / (1.0 + (-xd).exp())
+        } else {
+            let e = xd.exp();
+            e / (1.0 + e)
+        };
+        let sig_neg = if xd <= 0.0 {
+            1.0 / (1.0 + xd.exp())
+        } else {
+            let e = (-xd).exp();
+            e / (1.0 + e)
+        };
+        (((1.0 - td) * sig - pwd * td * sig_neg) * wd * gs) as f32
+    };
+
+    let be1 = cpu(1);
+    let be2 = cpu(2);
+    let be4 = cpu(4);
+
+    for reduction in [Reduction::None, Reduction::Sum, Reduction::Mean] {
+        let opts = BceWithLogitsOptions {
+            pos_weight: Some(&pw_trailing),
+            weight: Some(&weight),
+            reduction,
+            validate_target: true,
+        };
+        let out1 = be1
+            .bce_with_logits_forward_opts(&logits, &target, opts)
+            .unwrap();
+        let out2 = be2
+            .bce_with_logits_forward_opts(&logits, &target, opts)
+            .unwrap();
+        let out4 = be4
+            .bce_with_logits_forward_opts(&logits, &target, opts)
+            .unwrap();
+        assert_eq!(bits(&out1), bits(&out2));
+        assert_eq!(bits(&out1), bits(&out4));
+
+        let per_elem: Vec<f64> = (0..logits_data.len())
+            .map(|i| {
+                ref_elem(
+                    logits_data[i],
+                    target_data[i],
+                    pw_trailing_data[i % 4],
+                    weight_data[i],
+                )
+            })
+            .collect();
+        match reduction {
+            Reduction::None => {
+                assert_eq!(out1.shape(), shape);
+                let got = out1.to_f32_vec().unwrap();
+                for (i, (&g, &r)) in got.iter().zip(&per_elem).enumerate() {
+                    assert!(
+                        (g - r as f32).abs() <= 1e-5 * (1.0 + g.abs()),
+                        "None elem {i}: got {g}, ref {}",
+                        r as f32
+                    );
+                }
+            }
+            Reduction::Sum => {
+                assert_eq!(out1.shape(), &[1]);
+                let ref_sum = per_elem.iter().sum::<f64>() as f32;
+                let g = out1.item_f32().unwrap();
+                assert!((g - ref_sum).abs() <= 1e-5 * (1.0 + g.abs()));
+            }
+            Reduction::Mean => {
+                assert_eq!(out1.shape(), &[1]);
+                let ref_mean = (per_elem.iter().sum::<f64>() / per_elem.len() as f64) as f32;
+                let g = out1.item_f32().unwrap();
+                assert!((g - ref_mean).abs() <= 1e-5 * (1.0 + g.abs()));
+            }
+        }
+
+        let go = match reduction {
+            Reduction::None => &grad_elem,
+            Reduction::Sum | Reduction::Mean => &grad_scalar,
+        };
+        let g1 = be1
+            .bce_with_logits_backward_opts(&logits, &target, go, opts)
+            .unwrap();
+        let g2 = be2
+            .bce_with_logits_backward_opts(&logits, &target, go, opts)
+            .unwrap();
+        let g4 = be4
+            .bce_with_logits_backward_opts(&logits, &target, go, opts)
+            .unwrap();
+        assert_eq!(bits(&g1), bits(&g2));
+        assert_eq!(bits(&g1), bits(&g4));
+
+        let got_g = g1.to_f32_vec().unwrap();
+        for i in 0..logits_data.len() {
+            let gs = match reduction {
+                Reduction::None => f64::from(grad_elem_data[i]),
+                Reduction::Sum => f64::from(grad_scalar_data[0]),
+                Reduction::Mean => f64::from(grad_scalar_data[0]) / logits_data.len() as f64,
+            };
+            let rg = ref_grad(
+                logits_data[i],
+                target_data[i],
+                pw_trailing_data[i % 4],
+                weight_data[i],
+                gs,
+            );
+            assert!(
+                (got_g[i] - rg).abs() <= 1e-5 * (1.0 + rg.abs()),
+                "{reduction:?} grad {i}: got {}, ref {rg}",
+                got_g[i]
+            );
+        }
+    }
+
+    // Scalar pos_weight broadcast check
+    let opts_scalar = BceWithLogitsOptions {
+        pos_weight: Some(&pw_scalar),
+        weight: None,
+        reduction: Reduction::Mean,
+        validate_target: true,
+    };
+    let s_out = be1
+        .bce_with_logits_forward_opts(&logits, &target, opts_scalar)
+        .unwrap();
+    let s_ref = (0..logits_data.len())
+        .map(|i| ref_elem(logits_data[i], target_data[i], 3.0, 1.0))
+        .sum::<f64>()
+        / logits_data.len() as f64;
+    assert!((s_out.item_f32().unwrap() - s_ref as f32).abs() <= 1e-5);
+
+    // Target validation range errors
+    let bad_lo = Tensor::from_f32(&[-0.01; 12], shape, &b).unwrap();
+    let bad_hi = Tensor::from_f32(&[1.01; 12], shape, &b).unwrap();
+    let nan_t = Tensor::from_f32(&[f32::NAN; 12], shape, &b).unwrap();
+    let val_opts = BceWithLogitsOptions {
+        validate_target: true,
+        ..BceWithLogitsOptions::default()
+    };
+    assert!(matches!(
+        be1.bce_with_logits_forward_opts(&logits, &bad_lo, val_opts),
+        Err(OjasError::OutOfRange {
+            op: "bce_with_logits_forward_opts",
+            ..
+        })
+    ));
+    assert!(matches!(
+        be1.bce_with_logits_forward_opts(&logits, &bad_hi, val_opts),
+        Err(OjasError::OutOfRange {
+            op: "bce_with_logits_forward_opts",
+            ..
+        })
+    ));
+    assert!(matches!(
+        be1.bce_with_logits_backward_opts(&logits, &bad_hi, &grad_scalar, val_opts),
+        Err(OjasError::OutOfRange {
+            op: "bce_with_logits_backward_opts",
+            ..
+        })
+    ));
+    assert!(matches!(
+        be1.bce_with_logits_forward_opts(&logits, &nan_t, val_opts),
+        Err(OjasError::NonFinite {
+            op: "bce_with_logits_forward_opts"
+        })
+    ));
+
+    // log_sigmoid forward and backward + thread invariance
+    let ls1 = be1.log_sigmoid_forward(&logits).unwrap();
+    let ls2 = be2.log_sigmoid_forward(&logits).unwrap();
+    let ls4 = be4.log_sigmoid_forward(&logits).unwrap();
+    assert_eq!(bits(&ls1), bits(&ls2));
+    assert_eq!(bits(&ls1), bits(&ls4));
+    for (i, (&g, &x)) in ls1
+        .to_f32_vec()
+        .unwrap()
+        .iter()
+        .zip(&logits_data)
+        .enumerate()
+    {
+        let xd = f64::from(x);
+        let r = (xd.min(0.0) - (-xd.abs()).exp().ln_1p()) as f32;
+        assert!(g.is_finite(), "log_sigmoid {i} non-finite");
+        assert!((g - r).abs() <= 1e-6 * (1.0 + r.abs()));
+    }
+    let lsg1 = be1.log_sigmoid_backward(&logits, &grad_elem).unwrap();
+    let lsg2 = be2.log_sigmoid_backward(&logits, &grad_elem).unwrap();
+    let lsg4 = be4.log_sigmoid_backward(&logits, &grad_elem).unwrap();
+    assert_eq!(bits(&lsg1), bits(&lsg2));
+    assert_eq!(bits(&lsg1), bits(&lsg4));
+    for (i, (&g, (&x, &go))) in lsg1
+        .to_f32_vec()
+        .unwrap()
+        .iter()
+        .zip(logits_data.iter().zip(&grad_elem_data))
+        .enumerate()
+    {
+        let xd = f64::from(x);
+        let sig_neg = 1.0 / (1.0 + xd.exp());
+        let r = (f64::from(go) * sig_neg) as f32;
+        assert!(g.is_finite(), "log_sigmoid_bwd {i} non-finite");
+        assert!((g - r).abs() <= 1e-6 * (1.0 + r.abs()));
+    }
+}

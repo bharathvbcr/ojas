@@ -146,7 +146,7 @@ pub const WGPU_TOPK_MAX_K: usize = 1024;
 /// One fault bit per op, by index. The fault words hold a 224-bit mask
 /// ([`FAULT_OPS`]); `OP_NAMES` may grow to that many, and the build refuses
 /// more.
-const OP_NAMES: [&str; 136] = [
+const OP_NAMES: [&str; 144] = [
     "embedding_forward",
     "embedding_backward",
     "linear_forward",
@@ -283,6 +283,14 @@ const OP_NAMES: [&str; 136] = [
     "execute_ir",
     "causal_conv1d_silu_packed_forward",
     "causal_conv1d_silu_packed_backward",
+    "bce_loss_forward",
+    "bce_loss_backward",
+    "bce_with_logits_forward",
+    "bce_with_logits_backward",
+    "bce_with_logits_forward_opts",
+    "bce_with_logits_backward_opts",
+    "log_sigmoid_forward",
+    "log_sigmoid_backward",
 ];
 
 const _: () = assert!(
@@ -439,6 +447,14 @@ const PAGED_ATTN: Op = Op(132);
 const EXECUTE_IR: Op = Op(133);
 const CONV_PACKED_F: Op = Op(134);
 const CONV_PACKED_B: Op = Op(135);
+const BCE_LOSS_F: Op = Op(136);
+const BCE_LOSS_B: Op = Op(137);
+const BCE_LOGITS_F: Op = Op(138);
+const BCE_LOGITS_B: Op = Op(139);
+const BCE_LOGITS_OPTS_F: Op = Op(140);
+const BCE_LOGITS_OPTS_B: Op = Op(141);
+const LOG_SIGMOID_F: Op = Op(142);
+const LOG_SIGMOID_B: Op = Op(143);
 
 const fn k(module: WgslModule, entry: &'static str, slots: &'static [Slot]) -> Kernel {
     Kernel {
@@ -3332,6 +3348,14 @@ pub const WGPU_SUPPORTED_OPS: &[&str] = &[
     "l1_loss_backward",
     "huber_loss_forward",
     "huber_loss_backward",
+    "bce_loss_forward",
+    "bce_loss_backward",
+    "bce_with_logits_forward",
+    "bce_with_logits_backward",
+    "bce_with_logits_forward_opts",
+    "bce_with_logits_backward_opts",
+    "log_sigmoid_forward",
+    "log_sigmoid_backward",
     "sub_forward",
     "sub_backward",
     "div_forward",
@@ -6531,6 +6555,61 @@ impl BackendModule for WgpuBackend {
         delta: f32,
     ) -> Result<Tensor, OjasError> {
         self.huber_loss_backward_impl(pred, target, delta)
+    }
+
+    fn bce_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        self.bce_loss_forward_impl(pred, target)
+    }
+
+    fn bce_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        self.bce_loss_backward_impl(pred, target)
+    }
+
+    fn bce_with_logits_forward(
+        &self,
+        logits: &Tensor,
+        target: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.bce_with_logits_forward_impl(logits, target)
+    }
+
+    fn bce_with_logits_backward(
+        &self,
+        logits: &Tensor,
+        target: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.bce_with_logits_backward_impl(logits, target)
+    }
+
+    fn bce_with_logits_forward_opts(
+        &self,
+        logits: &Tensor,
+        target: &Tensor,
+        opts: ojas_core::BceWithLogitsOptions<'_>,
+    ) -> Result<Tensor, OjasError> {
+        self.bce_with_logits_forward_opts_impl(logits, target, opts)
+    }
+
+    fn bce_with_logits_backward_opts(
+        &self,
+        logits: &Tensor,
+        target: &Tensor,
+        grad_output: &Tensor,
+        opts: ojas_core::BceWithLogitsOptions<'_>,
+    ) -> Result<Tensor, OjasError> {
+        self.bce_with_logits_backward_opts_impl(logits, target, grad_output, opts)
+    }
+
+    fn log_sigmoid_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.log_sigmoid_forward_impl(input)
+    }
+
+    fn log_sigmoid_backward(
+        &self,
+        input: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.log_sigmoid_backward_impl(input, grad_output)
     }
 }
 

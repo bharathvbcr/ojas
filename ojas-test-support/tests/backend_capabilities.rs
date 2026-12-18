@@ -307,6 +307,19 @@ fn invoke_op<B: Backend + ?Sized>(
         "bce_loss_backward" => b.bce_loss_backward(dev_t, dev_t).map(|_| ()),
         "bce_with_logits_forward" => b.bce_with_logits_forward(dev_t, dev_t).map(|_| ()),
         "bce_with_logits_backward" => b.bce_with_logits_backward(dev_t, dev_t).map(|_| ()),
+        "bce_with_logits_forward_opts" => b
+            .bce_with_logits_forward_opts(dev_t, dev_t, ojas_core::BceWithLogitsOptions::default())
+            .map(|_| ()),
+        "bce_with_logits_backward_opts" => b
+            .bce_with_logits_backward_opts(
+                dev_t,
+                dev_t,
+                dev_t,
+                ojas_core::BceWithLogitsOptions::default(),
+            )
+            .map(|_| ()),
+        "log_sigmoid_forward" => b.log_sigmoid_forward(dev_t).map(|_| ()),
+        "log_sigmoid_backward" => b.log_sigmoid_backward(dev_t, dev_t).map(|_| ()),
         "kl_div_forward" => b.kl_div_forward(dev_t, dev_t).map(|_| ()),
         "kl_div_backward" => b.kl_div_backward(dev_t, dev_t).map(|_| ()),
         "nll_loss_forward" => b.nll_loss_forward(dev_t, dev_t, None).map(|_| ()),
@@ -627,10 +640,6 @@ const METAL_REFUSED_OPS: &[&str] = &[
     "log_softmax_backward",
     "matmul_forward",
     "matmul_backward",
-    "bce_loss_forward",
-    "bce_loss_backward",
-    "bce_with_logits_forward",
-    "bce_with_logits_backward",
     "kl_div_forward",
     "kl_div_backward",
     "nll_loss_forward",

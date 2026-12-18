@@ -390,6 +390,14 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
         "bce_loss_backward" => b.bce_loss_backward(&t, &t).map(|_| ()),
         "bce_with_logits_forward" => b.bce_with_logits_forward(&t, &t).map(|_| ()),
         "bce_with_logits_backward" => b.bce_with_logits_backward(&t, &t).map(|_| ()),
+        "bce_with_logits_forward_opts" => b
+            .bce_with_logits_forward_opts(&t, &t, ojas_core::BceWithLogitsOptions::default())
+            .map(|_| ()),
+        "bce_with_logits_backward_opts" => b
+            .bce_with_logits_backward_opts(&t, &t, &t, ojas_core::BceWithLogitsOptions::default())
+            .map(|_| ()),
+        "log_sigmoid_forward" => b.log_sigmoid_forward(&t).map(|_| ()),
+        "log_sigmoid_backward" => b.log_sigmoid_backward(&t, &t).map(|_| ()),
         "kl_div_forward" => b.kl_div_forward(&t, &t).map(|_| ()),
         "kl_div_backward" => b.kl_div_backward(&t, &t).map(|_| ()),
         "nll_loss_forward" => b.nll_loss_forward(&t, &t, None).map(|_| ()),

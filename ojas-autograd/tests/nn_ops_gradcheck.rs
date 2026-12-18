@@ -262,3 +262,133 @@ fn regression_losses_pass_f64_central_diff_gradcheck() {
         gradients_match(&gp, &numeric, 1e-4, 1e-4).unwrap();
     }
 }
+
+#[test]
+fn weighted_bce_and_log_sigmoid_pass_gradcheck_and_match_manual_backward() {
+    use ojas_core::{BackendModule, BceWithLogitsOptions, Reduction};
+
+    let b = Budget::new(4 << 20);
+    let logits_data = [-2.1f32, -0.4, 0.3, 1.5, -0.8, 2.2];
+    let target_data = [0.0f32, 1.0, 0.25, 1.0, 0.75, 0.0];
+    let pw_data = [2.5f32, 0.75, 3.0];
+    let weight_data = [1.0f32, 0.0, 1.5, 2.0, 0.5, 1.25];
+    let upstream_data = [0.6f32, -0.8, 1.1, 0.4, -0.5, 0.9];
+
+    // 1. Tape::bce_with_logits_opts across Mean, Sum, and None reductions.
+    for reduction in [Reduction::Mean, Reduction::Sum, Reduction::None] {
+        let mut t = tape();
+        let xv = t
+            .leaf(Tensor::from_f32(&logits_data, &[2, 3], &b).unwrap())
+            .unwrap();
+        let tv = t
+            .frozen_leaf(Tensor::from_f32(&target_data, &[2, 3], &b).unwrap())
+            .unwrap();
+        let pw = Tensor::from_f32(&pw_data, &[3], &b).unwrap();
+        let w = Tensor::from_f32(&weight_data, &[2, 3], &b).unwrap();
+
+        let loss = t
+            .bce_with_logits_opts(xv, tv, Some(pw.clone()), Some(w.clone()), reduction, true)
+            .unwrap();
+        let final_loss = match reduction {
+            Reduction::None => {
+                let u = t
+                    .frozen_leaf(Tensor::from_f32(&upstream_data, &[2, 3], &b).unwrap())
+                    .unwrap();
+                let weighted = t.mul(loss, u).unwrap();
+                let s0 = t.reduce_sum(weighted, 1).unwrap();
+                t.reduce_sum(s0, 0).unwrap()
+            }
+            Reduction::Mean | Reduction::Sum => loss,
+        };
+        t.backward(final_loss).unwrap();
+        let analytical = t.grad(xv).unwrap().present().unwrap().to_f32_vec().unwrap();
+
+        // Manual backward chaining check.
+        let cpu = CpuBackend::new(Budget::new(4 << 20));
+        let xt = Tensor::from_f32(&logits_data, &[2, 3], &b).unwrap();
+        let tt = Tensor::from_f32(&target_data, &[2, 3], &b).unwrap();
+        let go = match reduction {
+            Reduction::None => Tensor::from_f32(&upstream_data, &[2, 3], &b).unwrap(),
+            Reduction::Mean | Reduction::Sum => Tensor::from_f32(&[1.0], &[1], &b).unwrap(),
+        };
+        let manual = cpu
+            .bce_with_logits_backward_opts(
+                &xt,
+                &tt,
+                &go,
+                BceWithLogitsOptions {
+                    pos_weight: Some(&pw),
+                    weight: Some(&w),
+                    reduction,
+                    validate_target: true,
+                },
+            )
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        assert_eq!(analytical, manual, "tape != manual for {reduction:?}");
+
+        // Finite-difference central_diff check.
+        let x64: Vec<f64> = logits_data.iter().map(|&v| f64::from(v)).collect();
+        let numeric = central_diff(&x64, 1e-6, |pt| {
+            let mut sum = 0.0f64;
+            for i in 0..pt.len() {
+                let x = pt[i];
+                let tgt = f64::from(target_data[i]);
+                let p = f64::from(pw_data[i % 3]);
+                let wt = f64::from(weight_data[i]);
+                let log_sig = x.min(0.0) - (-x.abs()).exp().ln_1p();
+                let log_1m_sig = (-x).min(0.0) - (-x.abs()).exp().ln_1p();
+                let elem = -(p * tgt * log_sig + (1.0 - tgt) * log_1m_sig) * wt;
+                sum += match reduction {
+                    Reduction::None => elem * f64::from(upstream_data[i]),
+                    Reduction::Sum | Reduction::Mean => elem,
+                };
+            }
+            Ok(match reduction {
+                Reduction::Mean => sum / pt.len() as f64,
+                Reduction::Sum | Reduction::None => sum,
+            })
+        })
+        .unwrap();
+        gradients_match(&analytical, &numeric, 1e-4, 1e-4).unwrap();
+    }
+
+    // 2. Tape::log_sigmoid gradcheck + manual backward chaining.
+    {
+        let mut t = tape();
+        let xv = t
+            .leaf(Tensor::from_f32(&logits_data, &[2, 3], &b).unwrap())
+            .unwrap();
+        let u = t
+            .frozen_leaf(Tensor::from_f32(&upstream_data, &[2, 3], &b).unwrap())
+            .unwrap();
+        let y = t.log_sigmoid(xv).unwrap();
+        let weighted = t.mul(y, u).unwrap();
+        let s0 = t.reduce_sum(weighted, 1).unwrap();
+        let loss = t.reduce_sum(s0, 0).unwrap();
+        t.backward(loss).unwrap();
+        let analytical = t.grad(xv).unwrap().present().unwrap().to_f32_vec().unwrap();
+
+        let cpu = CpuBackend::new(Budget::new(4 << 20));
+        let xt = Tensor::from_f32(&logits_data, &[2, 3], &b).unwrap();
+        let ut = Tensor::from_f32(&upstream_data, &[2, 3], &b).unwrap();
+        let manual = cpu
+            .log_sigmoid_backward(&xt, &ut)
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        assert_eq!(analytical, manual, "log_sigmoid tape != manual");
+
+        let x64: Vec<f64> = logits_data.iter().map(|&v| f64::from(v)).collect();
+        let numeric = central_diff(&x64, 1e-6, |pt| {
+            Ok(pt
+                .iter()
+                .zip(&upstream_data)
+                .map(|(&x, &u)| (x.min(0.0) - (-x.abs()).exp().ln_1p()) * f64::from(u))
+                .sum())
+        })
+        .unwrap();
+        gradients_match(&analytical, &numeric, 1e-4, 1e-4).unwrap();
+    }
+}

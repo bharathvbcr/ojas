@@ -901,6 +901,10 @@ pub const SAM_AUTOCAST_POLICY: &[(&str, AutocastClass)] = &[
     ("bce_loss_backward", AutocastClass::Reduction),
     ("bce_with_logits_forward", AutocastClass::Reduction),
     ("bce_with_logits_backward", AutocastClass::Reduction),
+    ("bce_with_logits_forward_opts", AutocastClass::Reduction),
+    ("bce_with_logits_backward_opts", AutocastClass::Reduction),
+    ("log_sigmoid_forward", AutocastClass::Reduction),
+    ("log_sigmoid_backward", AutocastClass::Reduction),
     ("kl_div_forward", AutocastClass::Reduction),
     ("kl_div_backward", AutocastClass::Reduction),
     ("nll_loss_forward", AutocastClass::Reduction),
@@ -4339,13 +4343,17 @@ impl<B: Backend> BackendModule for Autocast<B> {
 
     fn bce_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
         self.pass()?;
-        let out = self.inner.bce_loss_forward(pred, target)?;
+        let pred = self.ensure_f32(pred)?;
+        let target = self.ensure_f32(target)?;
+        let out = self.inner.bce_loss_forward(&pred, &target)?;
         Ok(self.keep_f32(out))
     }
 
     fn bce_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
         self.pass()?;
-        let out = self.inner.bce_loss_backward(pred, target)?;
+        let pred = self.ensure_f32(pred)?;
+        let target = self.ensure_f32(target)?;
+        let out = self.inner.bce_loss_backward(&pred, &target)?;
         Ok(self.keep_f32(out))
     }
 
@@ -4355,7 +4363,9 @@ impl<B: Backend> BackendModule for Autocast<B> {
         target: &Tensor,
     ) -> Result<Tensor, OjasError> {
         self.pass()?;
-        let out = self.inner.bce_with_logits_forward(logits, target)?;
+        let logits = self.ensure_f32(logits)?;
+        let target = self.ensure_f32(target)?;
+        let out = self.inner.bce_with_logits_forward(&logits, &target)?;
         Ok(self.keep_f32(out))
     }
 
@@ -4365,7 +4375,76 @@ impl<B: Backend> BackendModule for Autocast<B> {
         target: &Tensor,
     ) -> Result<Tensor, OjasError> {
         self.pass()?;
-        let out = self.inner.bce_with_logits_backward(logits, target)?;
+        let logits = self.ensure_f32(logits)?;
+        let target = self.ensure_f32(target)?;
+        let out = self.inner.bce_with_logits_backward(&logits, &target)?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn bce_with_logits_forward_opts(
+        &self,
+        logits: &Tensor,
+        target: &Tensor,
+        opts: crate::BceWithLogitsOptions<'_>,
+    ) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let logits = self.ensure_f32(logits)?;
+        let target = self.ensure_f32(target)?;
+        let pos_weight = opts.pos_weight.map(|t| self.ensure_f32(t)).transpose()?;
+        let weight = opts.weight.map(|t| self.ensure_f32(t)).transpose()?;
+        let opts = crate::BceWithLogitsOptions {
+            pos_weight: pos_weight.as_deref(),
+            weight: weight.as_deref(),
+            reduction: opts.reduction,
+            validate_target: opts.validate_target,
+        };
+        let out = self
+            .inner
+            .bce_with_logits_forward_opts(&logits, &target, opts)?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn bce_with_logits_backward_opts(
+        &self,
+        logits: &Tensor,
+        target: &Tensor,
+        grad_output: &Tensor,
+        opts: crate::BceWithLogitsOptions<'_>,
+    ) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let logits = self.ensure_f32(logits)?;
+        let target = self.ensure_f32(target)?;
+        let grad_output = self.ensure_f32(grad_output)?;
+        let pos_weight = opts.pos_weight.map(|t| self.ensure_f32(t)).transpose()?;
+        let weight = opts.weight.map(|t| self.ensure_f32(t)).transpose()?;
+        let opts = crate::BceWithLogitsOptions {
+            pos_weight: pos_weight.as_deref(),
+            weight: weight.as_deref(),
+            reduction: opts.reduction,
+            validate_target: opts.validate_target,
+        };
+        let out = self
+            .inner
+            .bce_with_logits_backward_opts(&logits, &target, &grad_output, opts)?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn log_sigmoid_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let input = self.ensure_f32(input)?;
+        let out = self.inner.log_sigmoid_forward(&input)?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn log_sigmoid_backward(
+        &self,
+        input: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let input = self.ensure_f32(input)?;
+        let grad_output = self.ensure_f32(grad_output)?;
+        let out = self.inner.log_sigmoid_backward(&input, &grad_output)?;
         Ok(self.keep_f32(out))
     }
 

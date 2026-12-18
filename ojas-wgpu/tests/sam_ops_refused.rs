@@ -34,10 +34,6 @@ const REFUSED_ON_WGPU_UNTIL_IMPLEMENTED: &[&str] = &[
     "log_softmax_backward",
     "matmul_forward",
     "matmul_backward",
-    "bce_loss_forward",
-    "bce_loss_backward",
-    "bce_with_logits_forward",
-    "bce_with_logits_backward",
     "kl_div_forward",
     "kl_div_backward",
     "nll_loss_forward",
@@ -697,6 +693,122 @@ fn every_sam_op_matches_cpu_on_wgpu() {
             &c.huber_loss_backward(&ha, &hb_pos, 1.0).unwrap(),
         );
         record("huber_loss_backward");
+
+        // BCE loss, weighted BCE with logits, and log_sigmoid parity against CPU.
+        let hb = ojas_core::Budget::new(1 << 20);
+        let hprob_p = Tensor::from_f32(
+            &[
+                0.15, 0.25, 0.35, 0.45, 0.55, 0.65, 0.75, 0.85, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8,
+                0.9,
+            ],
+            &[2, 8],
+            &hb,
+        )
+        .unwrap();
+        let hprob_t = Tensor::from_f32(
+            &[
+                0.0, 1.0, 0.25, 0.75, 1.0, 0.0, 0.5, 1.0, 1.0, 0.0, 0.5, 0.25, 0.75, 1.0, 0.0, 0.5,
+            ],
+            &[2, 8],
+            &hb,
+        )
+        .unwrap();
+        let hpw = Tensor::from_f32(&[2.5, 0.5, 3.0, 1.25, 0.75, 4.0, 1.0, 2.0], &[8], &hb).unwrap();
+        let hw_mask = Tensor::from_f32(
+            &[
+                1.0, 0.0, 2.0, 0.5, 1.5, 1.0, 0.0, 3.0, 0.25, 1.0, 2.0, 0.0, 1.0, 0.5, 1.5, 1.0,
+            ],
+            &[2, 8],
+            &hb,
+        )
+        .unwrap();
+        let hgo_scalar = Tensor::from_f32(&[1.5], &[1], &hb).unwrap();
+        let hgo_elem = host(91, &[2, 8]);
+        let dprob_p = up(&hprob_p);
+        let dprob_t = up(&hprob_t);
+        let dpw = up(&hpw);
+        let dw_mask = up(&hw_mask);
+        let dgo_scalar = up(&hgo_scalar);
+        let dgo_elem = up(&hgo_elem);
+
+        close(
+            "bce_loss_forward",
+            &g.bce_loss_forward(&dprob_p, &dprob_t).unwrap(),
+            &c.bce_loss_forward(&hprob_p, &hprob_t).unwrap(),
+        );
+        record("bce_loss_forward");
+        close(
+            "bce_loss_backward",
+            &g.bce_loss_backward(&dprob_p, &dprob_t).unwrap(),
+            &c.bce_loss_backward(&hprob_p, &hprob_t).unwrap(),
+        );
+        record("bce_loss_backward");
+        close(
+            "bce_with_logits_forward",
+            &g.bce_with_logits_forward(&da, &dprob_t).unwrap(),
+            &c.bce_with_logits_forward(&ha, &hprob_t).unwrap(),
+        );
+        record("bce_with_logits_forward");
+        close(
+            "bce_with_logits_backward",
+            &g.bce_with_logits_backward(&da, &dprob_t).unwrap(),
+            &c.bce_with_logits_backward(&ha, &hprob_t).unwrap(),
+        );
+        record("bce_with_logits_backward");
+
+        for reduction in [
+            ojas_core::Reduction::None,
+            ojas_core::Reduction::Mean,
+            ojas_core::Reduction::Sum,
+        ] {
+            let dopts = ojas_core::BceWithLogitsOptions {
+                pos_weight: Some(&dpw),
+                weight: Some(&dw_mask),
+                reduction,
+                validate_target: true,
+            };
+            let hopts = ojas_core::BceWithLogitsOptions {
+                pos_weight: Some(&hpw),
+                weight: Some(&hw_mask),
+                reduction,
+                validate_target: true,
+            };
+            close(
+                "bce_with_logits_forward_opts",
+                &g.bce_with_logits_forward_opts(&da, &dprob_t, dopts)
+                    .unwrap(),
+                &c.bce_with_logits_forward_opts(&ha, &hprob_t, hopts)
+                    .unwrap(),
+            );
+            let (dgo, hgo) = match reduction {
+                ojas_core::Reduction::None => (&dgo_elem, &hgo_elem),
+                ojas_core::Reduction::Mean | ojas_core::Reduction::Sum => {
+                    (&dgo_scalar, &hgo_scalar)
+                }
+            };
+            close(
+                "bce_with_logits_backward_opts",
+                &g.bce_with_logits_backward_opts(&da, &dprob_t, dgo, dopts)
+                    .unwrap(),
+                &c.bce_with_logits_backward_opts(&ha, &hprob_t, hgo, hopts)
+                    .unwrap(),
+            );
+        }
+        record("bce_with_logits_forward_opts");
+        record("bce_with_logits_backward_opts");
+
+        close(
+            "log_sigmoid_forward",
+            &g.log_sigmoid_forward(&da).unwrap(),
+            &c.log_sigmoid_forward(&ha).unwrap(),
+        );
+        record("log_sigmoid_forward");
+        close(
+            "log_sigmoid_backward",
+            &g.log_sigmoid_backward(&da, &dgo_elem).unwrap(),
+            &c.log_sigmoid_backward(&ha, &hgo_elem).unwrap(),
+        );
+        record("log_sigmoid_backward");
     }
 
     // The policy entries wgpu does not implement yet refuse under their own
@@ -750,16 +862,6 @@ fn every_sam_op_matches_cpu_on_wgpu() {
         );
         unit("matmul_forward", g.matmul_forward(&x, &p).map(drop));
         unit("matmul_backward", g.matmul_backward(&x, &p, &x).map(drop));
-        unit("bce_loss_forward", g.bce_loss_forward(&x, &p).map(drop));
-        unit("bce_loss_backward", g.bce_loss_backward(&x, &p).map(drop));
-        unit(
-            "bce_with_logits_forward",
-            g.bce_with_logits_forward(&x, &p).map(drop),
-        );
-        unit(
-            "bce_with_logits_backward",
-            g.bce_with_logits_backward(&x, &p).map(drop),
-        );
         unit("kl_div_forward", g.kl_div_forward(&x, &p).map(drop));
         unit("kl_div_backward", g.kl_div_backward(&x, &p).map(drop));
         unit(

@@ -102,43 +102,46 @@ use std::sync::{Arc, Weak};
 
 use ojas_core::{
     accumulate_grad_dims, adamw_step_batch_dims, adamw_step_dims, argmax_rows_dims,
-    attention_forward_dims, attention_forward_saving_dims, attention_scale,
-    broadcast_add_forward_dims, broadcast_mul_forward_dims, cached_attention_dims,
-    causal_conv1d_silu_backward_dims, causal_conv1d_silu_forward_dims,
-    causal_conv1d_silu_packed_backward_dims, causal_conv1d_silu_packed_forward_dims,
-    causal_sdpa_backward_dims, causal_sdpa_forward_dims, causal_sdpa_grad_shape,
-    channel_layer_norm_forward_dims, check_grads_finite_dims, chunked_gdn_backward_dims,
-    chunked_gdn_forward_dims, clip_grad_norm_dims, clip_scale, concat_dims, conv2d_forward_dims,
-    conv_transpose2d_forward_dims, cross_entropy_mean_backward_dims,
-    cross_entropy_mean_forward_dims, div_backward_dims, div_forward_dims, dropout_backward_dims,
-    dropout_forward_dims, embedding_backward_dims, embedding_forward_dims, exp_backward_dims,
-    exp_forward_dims, fill_dims, gated_rms_norm_backward_dims, gated_rms_norm_forward_dims,
-    gdn_log_decay_backward_dims, gdn_log_decay_forward_dims, gelu_erf_forward_dims,
-    group_norm_backward_dims, group_norm_forward_dims, huber_loss_backward_dims,
-    huber_loss_forward_dims, interpolate_bilinear_forward_dims, kv_cache_write_dims,
-    l1_loss_backward_dims, l1_loss_forward_dims, layer_norm_forward_dims, linear_backward_dims,
+    attention_forward_dims, attention_forward_saving_dims, attention_scale, bce_loss_backward_dims,
+    bce_loss_forward_dims, bce_with_logits_backward_dims, bce_with_logits_backward_opts_dims,
+    bce_with_logits_forward_dims, bce_with_logits_forward_opts_dims, broadcast_add_forward_dims,
+    broadcast_mul_forward_dims, cached_attention_dims, causal_conv1d_silu_backward_dims,
+    causal_conv1d_silu_forward_dims, causal_conv1d_silu_packed_backward_dims,
+    causal_conv1d_silu_packed_forward_dims, causal_sdpa_backward_dims, causal_sdpa_forward_dims,
+    causal_sdpa_grad_shape, channel_layer_norm_forward_dims, check_grads_finite_dims,
+    chunked_gdn_backward_dims, chunked_gdn_forward_dims, clip_grad_norm_dims, clip_scale,
+    concat_dims, conv2d_forward_dims, conv_transpose2d_forward_dims,
+    cross_entropy_mean_backward_dims, cross_entropy_mean_forward_dims, div_backward_dims,
+    div_forward_dims, dropout_backward_dims, dropout_forward_dims, embedding_backward_dims,
+    embedding_forward_dims, exp_backward_dims, exp_forward_dims, fill_dims,
+    gated_rms_norm_backward_dims, gated_rms_norm_forward_dims, gdn_log_decay_backward_dims,
+    gdn_log_decay_forward_dims, gelu_erf_forward_dims, group_norm_backward_dims,
+    group_norm_forward_dims, huber_loss_backward_dims, huber_loss_forward_dims,
+    interpolate_bilinear_forward_dims, kv_cache_write_dims, l1_loss_backward_dims,
+    l1_loss_forward_dims, layer_norm_forward_dims, linear_backward_dims,
     linear_backward_weight_dims, linear_bias_forward_dims, linear_ce_dims, linear_forward_dims,
-    log_backward_dims, log_forward_dims, mix_seed_stream, mse_loss_backward_dims,
-    mse_loss_forward_dims, mul_backward_dims, mul_forward_dims, muon_ns5_step_dims,
-    per_head_sigmoid_gate_backward_dims, per_head_sigmoid_gate_forward_dims, permute_dims,
-    pow_backward_dims, pow_forward_dims, refuse_bf16_pointwise, refuse_unsupported_metal_gdn,
-    refuse_unsupported_metal_general_head_dim, refuse_unsupported_metal_head_dim,
-    relu_forward_dims, residual_add_backward_dims, residual_add_forward_dims,
-    rms_norm_backward_dims, rms_norm_forward_dims, rms_qk_norm_backward_dims,
-    rms_qk_norm_forward_dims, rms_qkv_norm_forward_dims, rope_half_split_backward_dims,
-    rope_half_split_forward_dims, rope_interleaved_backward_dims, rope_interleaved_forward_dims,
-    rope_partial_backward_dims, rope_partial_forward_dims, scale_forward_dims,
-    sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims, silu_forward_dims, slice_dims,
-    softmax_forward_dims, sqrt_backward_dims, sqrt_forward_dims, sub_backward_dims,
-    sub_forward_dims, topk_rows_dims, value_residual_blend_backward_dims,
+    log_backward_dims, log_forward_dims, log_sigmoid_backward_dims, log_sigmoid_forward_dims,
+    mix_seed_stream, mse_loss_backward_dims, mse_loss_forward_dims, mul_backward_dims,
+    mul_forward_dims, muon_ns5_step_dims, per_head_sigmoid_gate_backward_dims,
+    per_head_sigmoid_gate_forward_dims, permute_dims, pow_backward_dims, pow_forward_dims,
+    refuse_bf16_pointwise, refuse_unsupported_metal_gdn, refuse_unsupported_metal_general_head_dim,
+    refuse_unsupported_metal_head_dim, relu_forward_dims, residual_add_backward_dims,
+    residual_add_forward_dims, rms_norm_backward_dims, rms_norm_forward_dims,
+    rms_qk_norm_backward_dims, rms_qk_norm_forward_dims, rms_qkv_norm_forward_dims,
+    rope_half_split_backward_dims, rope_half_split_forward_dims, rope_interleaved_backward_dims,
+    rope_interleaved_forward_dims, rope_partial_backward_dims, rope_partial_forward_dims,
+    scale_forward_dims, sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims,
+    silu_forward_dims, slice_dims, softmax_forward_dims, sqrt_backward_dims, sqrt_forward_dims,
+    sub_backward_dims, sub_forward_dims, topk_rows_dims, value_residual_blend_backward_dims,
     value_residual_blend_forward_dims, AdamWConfig, AdamWScalars, AffineGrad, AttentionDims,
     AttentionOpts, BackendCapabilities, BackendCore, BackendFloat, BackendId, BackendInt,
-    BackendModule, BroadcastDims, Budget, BudgetTrimHandler, CeChunk, CeGrads, Conv1dDims,
-    Conv2dDims, Conv2dParams, ConvGrad, ConvTranspose2dDims, ConvTranspose2dParams, DType,
-    DeviceBuffer, GateDims, GatedRmsGrad, GdnDecayGrad, GdnDims, GdnForward, GdnGrad, GdnInputs,
-    InterleavedRopeDims, LinearCe, MuonNs5Config, Ns5Precision, Numerics, OjasError, OptimizerKind,
-    PartialRopeDims, PerHeadGateGrad, Reservation, RmsDims, RopeDims, RopeLayout, SdpaDims, Tensor,
-    ValueResidualGrad, GDN_CHECKPOINT_TOKENS, MAX_PERMUTE_RANK,
+    BackendModule, BceWithLogitsOptions, BroadcastDims, Budget, BudgetTrimHandler, CeChunk,
+    CeGrads, Conv1dDims, Conv2dDims, Conv2dParams, ConvGrad, ConvTranspose2dDims,
+    ConvTranspose2dParams, DType, DeviceBuffer, GateDims, GatedRmsGrad, GdnDecayGrad, GdnDims,
+    GdnForward, GdnGrad, GdnInputs, InterleavedRopeDims, LinearCe, MuonNs5Config, Ns5Precision,
+    Numerics, OjasError, OptimizerKind, PartialRopeDims, PerHeadGateGrad, PosWeightMode, Reduction,
+    Reservation, RmsDims, RopeDims, RopeLayout, SdpaDims, Tensor, ValueResidualGrad,
+    GDN_CHECKPOINT_TOKENS, MAX_PERMUTE_RANK,
 };
 
 use crate::layout::{CONV1D_BWD_ROWS, CONV1D_WIDTHS, GATED_RMS_BWD_MAX_DIM, GATED_RMS_BWD_ROWS};
@@ -503,6 +506,14 @@ pub const METAL_SUPPORTED_OPS: &[&str] = &[
     "l1_loss_backward",
     "huber_loss_forward",
     "huber_loss_backward",
+    "bce_loss_forward",
+    "bce_loss_backward",
+    "bce_with_logits_forward",
+    "bce_with_logits_backward",
+    "bce_with_logits_forward_opts",
+    "bce_with_logits_backward_opts",
+    "log_sigmoid_forward",
+    "log_sigmoid_backward",
     "sub_forward",
     "sub_backward",
     "div_forward",
@@ -5740,6 +5751,233 @@ impl BackendModule for MetalBackend {
         )
     }
 
+    fn bce_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("bce_loss_forward")?;
+        const OP: &str = "bce_loss_forward";
+        bce_loss_forward_dims(pred, target)?;
+        let (p, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
+        let chunks = pred.num_elements()?.div_ceil(4096);
+        self.one(OP, &[1], chunks, Cmd::BceLossFwd { pred: p, target: t })
+    }
+
+    fn bce_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("bce_loss_backward")?;
+        const OP: &str = "bce_loss_backward";
+        bce_loss_backward_dims(pred, target)?;
+        let (p, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
+        let inv_n = (1.0f64 / pred.num_elements()? as f64) as f32;
+        self.one(
+            OP,
+            pred.shape(),
+            0,
+            Cmd::BceLossBwd {
+                pred: p,
+                target: t,
+                inv_n,
+            },
+        )
+    }
+
+    fn bce_with_logits_forward(
+        &self,
+        logits: &Tensor,
+        target: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("bce_with_logits_forward")?;
+        const OP: &str = "bce_with_logits_forward";
+        bce_with_logits_forward_dims(logits, target)?;
+        let (l, t) = (self.f32(OP, logits)?, self.f32(OP, target)?);
+        let chunks = logits.num_elements()?.div_ceil(4096);
+        self.one(
+            OP,
+            &[1],
+            chunks,
+            Cmd::BceLogitsFwd {
+                op: OP,
+                logits: l,
+                target: t,
+                pos_weight: None,
+                weight: None,
+                pw_mode: 0,
+                pw_stride: 1,
+                validate_target: false,
+                reduction: 1,
+            },
+        )
+    }
+
+    fn bce_with_logits_backward(
+        &self,
+        logits: &Tensor,
+        target: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("bce_with_logits_backward")?;
+        const OP: &str = "bce_with_logits_backward";
+        bce_with_logits_backward_dims(logits, target)?;
+        let (l, t) = (self.f32(OP, logits)?, self.f32(OP, target)?);
+        let inv_n = (1.0f64 / logits.num_elements()? as f64) as f32;
+        self.one(
+            OP,
+            logits.shape(),
+            0,
+            Cmd::BceLogitsBwd {
+                op: OP,
+                logits: l,
+                target: t,
+                pos_weight: None,
+                weight: None,
+                grad_output: None,
+                pw_mode: 0,
+                pw_stride: 1,
+                validate_target: false,
+                reduction: 1,
+                inv_n,
+            },
+        )
+    }
+
+    fn bce_with_logits_forward_opts(
+        &self,
+        logits: &Tensor,
+        target: &Tensor,
+        opts: BceWithLogitsOptions<'_>,
+    ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("bce_with_logits_forward_opts")?;
+        const OP: &str = "bce_with_logits_forward_opts";
+        let dims = bce_with_logits_forward_opts_dims(logits, target, opts)?;
+        let (l, t) = (self.f32(OP, logits)?, self.f32(OP, target)?);
+        let pw = match opts.pos_weight {
+            Some(p) => Some(self.f32(OP, p)?),
+            None => None,
+        };
+        let w = match opts.weight {
+            Some(wt) => Some(self.f32(OP, wt)?),
+            None => None,
+        };
+        let (pw_mode, pw_stride) = match dims.pos_weight_mode {
+            PosWeightMode::None => (0u32, 1u32),
+            PosWeightMode::Scalar => (1u32, 1u32),
+            PosWeightMode::Trailing(c) => (
+                2u32,
+                u32::try_from(c)
+                    .map_err(|_| metal_err(format!("{OP}: pos_weight stride exceeds u32")))?,
+            ),
+            PosWeightMode::Elementwise => (3u32, 1u32),
+        };
+        let reduction = match opts.reduction {
+            Reduction::None => 0u32,
+            Reduction::Mean => 1u32,
+            Reduction::Sum => 2u32,
+        };
+        let (out_shape, scratch): (&[usize], usize) = match opts.reduction {
+            Reduction::None => (logits.shape(), 0),
+            Reduction::Mean | Reduction::Sum => (&[1], dims.elems.div_ceil(4096)),
+        };
+        self.one(
+            OP,
+            out_shape,
+            scratch,
+            Cmd::BceLogitsFwd {
+                op: OP,
+                logits: l,
+                target: t,
+                pos_weight: pw,
+                weight: w,
+                pw_mode,
+                pw_stride,
+                validate_target: opts.validate_target,
+                reduction,
+            },
+        )
+    }
+
+    fn bce_with_logits_backward_opts(
+        &self,
+        logits: &Tensor,
+        target: &Tensor,
+        grad_output: &Tensor,
+        opts: BceWithLogitsOptions<'_>,
+    ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("bce_with_logits_backward_opts")?;
+        const OP: &str = "bce_with_logits_backward_opts";
+        let dims = bce_with_logits_backward_opts_dims(logits, target, grad_output, opts)?;
+        let (l, t, go) = (
+            self.f32(OP, logits)?,
+            self.f32(OP, target)?,
+            self.f32(OP, grad_output)?,
+        );
+        let pw = match opts.pos_weight {
+            Some(p) => Some(self.f32(OP, p)?),
+            None => None,
+        };
+        let w = match opts.weight {
+            Some(wt) => Some(self.f32(OP, wt)?),
+            None => None,
+        };
+        let (pw_mode, pw_stride) = match dims.pos_weight_mode {
+            PosWeightMode::None => (0u32, 1u32),
+            PosWeightMode::Scalar => (1u32, 1u32),
+            PosWeightMode::Trailing(c) => (
+                2u32,
+                u32::try_from(c)
+                    .map_err(|_| metal_err(format!("{OP}: pos_weight stride exceeds u32")))?,
+            ),
+            PosWeightMode::Elementwise => (3u32, 1u32),
+        };
+        let reduction = match opts.reduction {
+            Reduction::None => 0u32,
+            Reduction::Mean => 1u32,
+            Reduction::Sum => 2u32,
+        };
+        let inv_n = (1.0f64 / dims.elems as f64) as f32;
+        self.one(
+            OP,
+            logits.shape(),
+            0,
+            Cmd::BceLogitsBwd {
+                op: OP,
+                logits: l,
+                target: t,
+                pos_weight: pw,
+                weight: w,
+                grad_output: Some(go),
+                pw_mode,
+                pw_stride,
+                validate_target: opts.validate_target,
+                reduction,
+                inv_n,
+            },
+        )
+    }
+
+    fn log_sigmoid_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("log_sigmoid_forward")?;
+        const OP: &str = "log_sigmoid_forward";
+        log_sigmoid_forward_dims(input)?;
+        let x = self.f32(OP, input)?;
+        self.one(OP, input.shape(), 0, Cmd::LogSigmoidFwd { input: x })
+    }
+
+    fn log_sigmoid_backward(
+        &self,
+        input: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("log_sigmoid_backward")?;
+        const OP: &str = "log_sigmoid_backward";
+        log_sigmoid_backward_dims(input, grad_output)?;
+        let (x, g) = (self.f32(OP, input)?, self.f32(OP, grad_output)?);
+        self.one(
+            OP,
+            input.shape(),
+            0,
+            Cmd::LogSigmoidBwd {
+                input: x,
+                grad_output: g,
+            },
+        )
+    }
+
     fn gdn_log_decay_forward(
         &self,
         a: &Tensor,
@@ -9930,6 +10168,31 @@ mod portable_tests {
         check(
             "huber_loss_backward",
             b.huber_loss_backward(&t, &t, 1.0).map(drop),
+        );
+        check("bce_loss_forward", b.bce_loss_forward(&t, &t).map(drop));
+        check("bce_loss_backward", b.bce_loss_backward(&t, &t).map(drop));
+        check(
+            "bce_with_logits_forward",
+            b.bce_with_logits_forward(&t, &t).map(drop),
+        );
+        check(
+            "bce_with_logits_backward",
+            b.bce_with_logits_backward(&t, &t).map(drop),
+        );
+        check(
+            "bce_with_logits_forward_opts",
+            b.bce_with_logits_forward_opts(&t, &t, ojas_core::BceWithLogitsOptions::default())
+                .map(drop),
+        );
+        check(
+            "bce_with_logits_backward_opts",
+            b.bce_with_logits_backward_opts(&t, &t, &t, ojas_core::BceWithLogitsOptions::default())
+                .map(drop),
+        );
+        check("log_sigmoid_forward", b.log_sigmoid_forward(&t).map(drop));
+        check(
+            "log_sigmoid_backward",
+            b.log_sigmoid_backward(&t, &t).map(drop),
         );
 
         // Depthwise conv2d_forward (groups > 1) must also fail closed in strict Exact.

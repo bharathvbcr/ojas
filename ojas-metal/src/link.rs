@@ -1322,6 +1322,58 @@ pub(crate) enum Cmd {
         target: Arg,
         extra: Option<f32>,
     },
+    /// `bce_loss_forward` on tessl's `tessl_bce_loss_fwd_partial` +
+    /// `tessl_bce_reduce_finish`.
+    BceLossFwd {
+        pred: Arg,
+        target: Arg,
+    },
+    /// `bce_loss_backward` on tessl's `tessl_bce_loss_bwd`.
+    BceLossBwd {
+        pred: Arg,
+        target: Arg,
+        inv_n: f32,
+    },
+    /// `bce_with_logits_forward` / `bce_with_logits_forward_opts` on tessl's
+    /// `tessl_bce_logits_fwd_elem` or `tessl_bce_logits_fwd_partial` +
+    /// `tessl_bce_reduce_finish`.
+    BceLogitsFwd {
+        op: &'static str,
+        logits: Arg,
+        target: Arg,
+        pos_weight: Option<Arg>,
+        weight: Option<Arg>,
+        pw_mode: u32,
+        pw_stride: u32,
+        validate_target: bool,
+        /// `0` = None, `1` = Mean, `2` = Sum.
+        reduction: u32,
+    },
+    /// `bce_with_logits_backward` / `bce_with_logits_backward_opts` on tessl's
+    /// `tessl_bce_logits_bwd`.
+    BceLogitsBwd {
+        op: &'static str,
+        logits: Arg,
+        target: Arg,
+        pos_weight: Option<Arg>,
+        weight: Option<Arg>,
+        grad_output: Option<Arg>,
+        pw_mode: u32,
+        pw_stride: u32,
+        validate_target: bool,
+        /// `0` = None, `1` = Mean, `2` = Sum.
+        reduction: u32,
+        inv_n: f32,
+    },
+    /// `log_sigmoid_forward` on tessl's `tessl_log_sigmoid_fwd`.
+    LogSigmoidFwd {
+        input: Arg,
+    },
+    /// `log_sigmoid_backward` on tessl's `tessl_log_sigmoid_bwd`.
+    LogSigmoidBwd {
+        input: Arg,
+        grad_output: Arg,
+    },
     /// `concat` of `xs` along an axis: one `ojas_concat_part` per input into
     /// the output, whose rows are `axis_lens.sum() * inner` long. Every
     /// input is `outer` rows of `axis_lens[i] * inner`.

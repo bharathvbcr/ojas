@@ -3319,6 +3319,87 @@ impl BackendModule for CpuBackend {
         )
     }
 
+    fn bce_with_logits_forward_opts(
+        &self,
+        logits: &Tensor,
+        target: &Tensor,
+        opts: ojas_core::BceWithLogitsOptions<'_>,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "bce_with_logits_forward_opts";
+        let dims = ojas_core::bce_with_logits_forward_opts_dims(logits, target, opts)?;
+        let [x, t] = f32_operands(OP, self.exec(), [logits, target])?;
+        let pw = opts
+            .pos_weight
+            .map(|p| f32_operands(OP, self.exec(), [p]).map(|[s]| s))
+            .transpose()?;
+        let w = opts
+            .weight
+            .map(|w| f32_operands(OP, self.exec(), [w]).map(|[s]| s))
+            .transpose()?;
+        crate::math_ops::bce_with_logits_forward_opts(
+            OP,
+            &self.budget,
+            self.exec(),
+            logits.shape(),
+            x,
+            t,
+            pw,
+            w,
+            dims,
+        )
+    }
+
+    fn bce_with_logits_backward_opts(
+        &self,
+        logits: &Tensor,
+        target: &Tensor,
+        grad_output: &Tensor,
+        opts: ojas_core::BceWithLogitsOptions<'_>,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "bce_with_logits_backward_opts";
+        let dims =
+            ojas_core::bce_with_logits_backward_opts_dims(logits, target, grad_output, opts)?;
+        let [x, t, g] = f32_operands(OP, self.exec(), [logits, target, grad_output])?;
+        let pw = opts
+            .pos_weight
+            .map(|p| f32_operands(OP, self.exec(), [p]).map(|[s]| s))
+            .transpose()?;
+        let w = opts
+            .weight
+            .map(|w| f32_operands(OP, self.exec(), [w]).map(|[s]| s))
+            .transpose()?;
+        crate::math_ops::bce_with_logits_backward_opts(
+            OP,
+            &self.budget,
+            self.exec(),
+            logits.shape(),
+            x,
+            t,
+            g,
+            pw,
+            w,
+            dims,
+        )
+    }
+
+    fn log_sigmoid_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "log_sigmoid_forward";
+        ojas_core::log_sigmoid_forward_dims(input)?;
+        let [x] = f32_operands(OP, self.exec(), [input])?;
+        crate::math_ops::log_sigmoid_forward(OP, &self.budget, self.exec(), input.shape(), x)
+    }
+
+    fn log_sigmoid_backward(
+        &self,
+        input: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "log_sigmoid_backward";
+        ojas_core::log_sigmoid_backward_dims(input, grad_output)?;
+        let [x, g] = f32_operands(OP, self.exec(), [input, grad_output])?;
+        crate::math_ops::log_sigmoid_backward(OP, &self.budget, self.exec(), input.shape(), x, g)
+    }
+
     fn kl_div_forward(&self, log_probs: &Tensor, targets: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "kl_div_forward";
         ojas_core::kl_div_forward_dims(log_probs, targets)?;
