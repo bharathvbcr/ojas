@@ -9,11 +9,11 @@ use ojas_train::lappi::recipe::OptimizerRecipe;
 use ojas_train::lappi::run_control::{Clock, ConsumedPrefix, WallClockCap};
 use ojas_train::lappi::schedule::LrSchedule;
 use ojas_train::lappi::step::{
-    AdamWHyper, BankMode, HiddenGrad, PackedSequenceJob, ParamSpec, SequenceJob, StepError,
+    AdamWConfig, BankMode, HiddenGrad, PackedSequenceJob, ParamSpec, SequenceJob, StepError,
     StepProvider,
 };
 use ojas_train::lappi::trainer::{
-    train, CheckpointPolicy, Hooks, ResumeState, TrainConfig, TrainError,
+    train, CheckpointPolicy, Hooks, LappiTrainConfig, ResumeState, TrainError,
 };
 
 struct FixedClock;
@@ -123,7 +123,7 @@ impl StepProvider for CountingProvider {
 
     fn adamw_step(
         &mut self,
-        hyper: &AdamWHyper,
+        hyper: &AdamWConfig,
         step: u64,
         _lr_scale: &[f64],
         _weight_decay: &[f64],
@@ -179,13 +179,13 @@ fn make_packed_batches(count: u64) -> Vec<PackedWindowBatch> {
         .collect()
 }
 
-fn make_cfg(total_steps: u64, ckpt_dir: Option<PathBuf>) -> TrainConfig {
+fn make_cfg(total_steps: u64, ckpt_dir: Option<PathBuf>) -> LappiTrainConfig {
     let recipe = OptimizerRecipe {
         lr: 1e-2,
         beta2: 0.999,
         lower_layers: None,
     };
-    TrainConfig {
+    LappiTrainConfig {
         schedule: LrSchedule::new(1e-2, total_steps, 1, 1e-4).unwrap(),
         cap: WallClockCap::new(60.0).unwrap(),
         grad_accum: 1,

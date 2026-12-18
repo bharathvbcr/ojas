@@ -50,10 +50,10 @@ use super::run_control::{
     cursor_digest, hex, Clock, ConsumedPrefix, LossLog, LossPoint, RunClock, RunControlError,
     WallClockCap,
 };
-use super::schedule::{Decay, LrSchedule, ScheduleError};
+use super::schedule::{Decay, DecayJson, LrSchedule, LrScheduleJson, ScheduleError};
 use super::step::{
-    AdamWHyper, BankMode, CheckpointContext, PackedSequenceJob, ParamSpec, RowTargets, SequenceJob,
-    StepError, StepProvider,
+    AdamWConfig, BankMode, CheckpointContext, PackedSequenceJob, ParamSpec, RowTargets,
+    SequenceJob, StepError, StepProvider,
 };
 
 /// `run_control.MAX_GRAD_ACCUM`.
@@ -625,7 +625,7 @@ pub struct CheckpointPolicy {
 
 /// Everything about a run that is recipe rather than data.
 #[derive(Debug, Clone, PartialEq)]
-pub struct TrainConfig {
+pub struct LappiTrainConfig {
     /// Schedule (`schedule`).
     pub schedule: LrSchedule,
     /// Cap (`cap`).
@@ -947,7 +947,7 @@ pub fn train<P, O, I>(
     provider: &mut P,
     objective: &mut O,
     batches: I,
-    cfg: &TrainConfig,
+    cfg: &LappiTrainConfig,
     clock: &dyn Clock,
     resume: Option<ResumeState>,
     hooks: &mut Hooks<'_>,
@@ -980,7 +980,7 @@ pub fn train_with_table<P, O, I>(
     provider: &mut P,
     objective: &mut O,
     batches: I,
-    cfg: &TrainConfig,
+    cfg: &LappiTrainConfig,
     rule: TableRule<'_>,
     clock: &dyn Clock,
     resume: Option<ResumeState>,
@@ -1013,7 +1013,7 @@ pub fn train_with_after_step<P, O, I>(
     provider: &mut P,
     objective: &mut O,
     batches: I,
-    cfg: &TrainConfig,
+    cfg: &LappiTrainConfig,
     rule: TableRule<'_>,
     clock: &dyn Clock,
     resume: Option<ResumeState>,
@@ -1043,7 +1043,7 @@ fn train_core<P, O, I>(
     provider: &mut P,
     objective: &mut O,
     batches: I,
-    cfg: &TrainConfig,
+    cfg: &LappiTrainConfig,
     rule: TableRule<'_>,
     clock: &dyn Clock,
     resume: Option<ResumeState>,
@@ -1122,7 +1122,7 @@ where
     let lr_scale: Vec<f64> = provider_rows.iter().map(|e| e.lr_scale).collect();
     let weight_decay: Vec<f64> = provider_rows.iter().map(|e| e.weight_decay).collect();
     let host_rows = host_rows.to_vec();
-    // One AdamWHyper serves every entry, so eps and the betas must be one value across the table.
+    // One AdamWConfig serves every entry, so eps and the betas must be one value across the table.
     let Some(first) = table.first() else {
         return Err(TrainError::Refused(
             "the model has no parameters to train".into(),
@@ -1796,12 +1796,13 @@ where
         let coef = recipe::clip_coefficient(sq, cfg.max_grad_norm).map_err(|e| {
             TrainError::NonFinite(format!("at {where_}: {e}; this step was not applied"))
         })?;
-        let hyper = AdamWHyper {
+        let hyper = AdamWConfig {
             lr,
             beta1,
             beta2,
             eps,
             grad_scale: coef,
+            weight_decay: 0.0,
         };
         let t = optimizer_step + 1;
         // One snapshot of the host tensors serves the shape check, the refusal check and the
@@ -2015,7 +2016,7 @@ pub fn train_epochs<P, O, I, F>(
     provider: &mut P,
     objective: &mut O,
     source: F,
-    cfg: &TrainConfig,
+    cfg: &LappiTrainConfig,
     clock: &dyn Clock,
     resume: Option<ResumeState>,
     hooks: &mut Hooks<'_>,
@@ -2045,7 +2046,7 @@ pub fn train_epochs_with_table<P, O, I, F>(
     provider: &mut P,
     objective: &mut O,
     mut source: F,
-    cfg: &TrainConfig,
+    cfg: &LappiTrainConfig,
     rule: TableRule<'_>,
     clock: &dyn Clock,
     resume: Option<ResumeState>,

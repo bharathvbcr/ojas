@@ -208,6 +208,10 @@ const fixtureCaps = `{
     "metal_general_max_head_dim": 256,
     "wgpu_max_head_dim": 256
   },
+  "autocast_mode": {
+    "non_exhaustive": false,
+    "variants": ["Off", "Bf16", "F16", "Fp8"]
+  },
   "backends": {
     "implementations": {
       "cpu": {
@@ -238,6 +242,10 @@ const fixtureCaps = `{
     },
     "refusing_trait_defaults": ["group_norm_backward"],
     "total_methods": 120
+  },
+  "dtype": {
+    "non_exhaustive": true,
+    "variants": ["F32", "Bf16", "F16", "U32", "F64", "I8", "I16", "I32", "I64", "U8", "Bool", "Fp8E4M3", "Fp8E5M2"]
   },
   "extensions": [
     {

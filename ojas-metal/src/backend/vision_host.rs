@@ -23,10 +23,11 @@
 //! - `linear_backward_weight` is the weight product of `linear_backward`:
 //!   the same lane, the same `gemm_tn`, so its bits are that op's `grad_weight`.
 
-use ojas_core::{
+use ojas_core::shapes::{
     reduce_mean_backward_dims, reduce_mean_dims, reduce_sum_backward_dims, reduce_sum_dims,
-    tanh_backward_dims, tanh_forward_dims, OjasError, Tensor,
+    tanh_backward_dims, tanh_forward_dims,
 };
+use ojas_core::{OjasError, Tensor};
 
 use super::{product, u32_dim, MetalBackend, Res};
 use crate::link::Cmd;

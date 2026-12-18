@@ -1,5 +1,5 @@
 //! `ojas_topk_rows`: each row's `k` leaders by value descending (`+0.0` and
-//! `-0.0` one value, as `ojas_core::rank_logits` has it), then column
+//! `-0.0` one value, as `ojas_core::backend_contract::rank_logits` has it), then column
 //! ascending, against a full sort of the row by the same order; the ids stay on the device and feed
 //! `embedding_forward` with no host copy; NaN and `+inf` are deferred faults.
 
