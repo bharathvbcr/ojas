@@ -21,11 +21,12 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use ojas_autograd::{Tape, Var};
 use ojas_core::step::{
-    AdamWConfig, AdapterMode, BankMode, CheckpointContext, PreferencePairJob, RowTargets,
-    SequenceJob, StepError, StepProvider,
+    AdamWConfig, AdapterMode, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError,
+    StepProvider,
 };
-use ojas_core::{exp_f64, log1p_f64};
+use ojas_core::{exp_f64, log1p_f64, Backend, OjasError, Tensor};
 use ojas_data::{CounterRng, DatasetError, PreferencePair, PreferencePairDataset};
 use ojas_io::sha256::{to_hex, Sha256};
 
@@ -90,6 +91,24 @@ pub fn softplus_f64(x: f64) -> f64 {
         x + log1p_f64(exp_f64(-x))
     } else {
         log1p_f64(exp_f64(x))
+    }
+}
+
+/// Deterministic, no-libm `log_sigmoid(x) = ln(sigmoid(x)) = -ln(1 + e^{-x})`
+/// in `f64`, using [`ojas_core::exp_f64`] and [`ojas_core::log1p_f64`].
+///
+/// Numerically stable across the entire finite `f64` range and bit-identical
+/// across platforms (zero `libm` calls). Matches [`ojas_core::BackendFloat::log_sigmoid_forward`]
+/// and [`Tape::log_sigmoid`].
+#[inline]
+pub fn log_sigmoid_f64(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    if x >= 0.0 {
+        -log1p_f64(exp_f64(-x))
+    } else {
+        x - log1p_f64(exp_f64(x))
     }
 }
 
@@ -181,7 +200,7 @@ pub fn dpo_eval_pair(
         return Err(DpoError::NonFinite(format!("margin is {margin}")));
     }
 
-    let loss = softplus_f64(-margin);
+    let loss = -log_sigmoid_f64(margin);
     let weight = beta * sigmoid_f64(-margin) / (accum as f64);
     let chosen_scale = weight;
     let rejected_scale = -weight;
@@ -203,6 +222,76 @@ pub fn dpo_eval_pair(
         chosen_scale,
         rejected_scale,
     })
+}
+
+/// Build the scalar DPO loss `-log_sigmoid(beta * ((pi_c - pi_r) - (ref_c - ref_r)))`
+/// directly on an autograd [`Tape`] using [`Tape::log_sigmoid`].
+///
+/// `policy_chosen_logp` and `policy_rejected_logp` must be scalar (`[]`) variables
+/// on `tape` representing the policy completion log-probability sums.
+/// `ref_chosen_logp` and `ref_rejected_logp` are the frozen reference completion
+/// log-probability sums, and `beta` must be finite and strictly positive.
+pub fn dpo_margin_loss_on_tape<B: Backend>(
+    tape: &mut Tape<B>,
+    policy_chosen_logp: Var,
+    policy_rejected_logp: Var,
+    ref_chosen_logp: f32,
+    ref_rejected_logp: f32,
+    beta: f32,
+) -> Result<Var, OjasError> {
+    if !(beta.is_finite() && beta > 0.0) {
+        return Err(OjasError::OutOfRange {
+            op: "dpo_margin_loss_on_tape",
+            detail: format!("beta must be finite and > 0, got {beta}"),
+        });
+    }
+    let ref_margin = ref_chosen_logp - ref_rejected_logp;
+    if !ref_chosen_logp.is_finite() || !ref_rejected_logp.is_finite() || !ref_margin.is_finite() {
+        return Err(OjasError::NonFinite {
+            op: "dpo_margin_loss_on_tape",
+        });
+    }
+    let budget = tape.backend().budget().clone();
+    let ref_margin_var = tape.frozen_leaf(Tensor::from_f32(&[ref_margin], &[], &budget)?)?;
+    let policy_margin = tape.sub(policy_chosen_logp, policy_rejected_logp)?;
+    let delta = tape.sub(policy_margin, ref_margin_var)?;
+    let scaled_margin = tape.scale(delta, beta)?;
+    let log_sig = tape.log_sigmoid(scaled_margin)?;
+    tape.scale(log_sig, -1.0)
+}
+
+/// Build the scalar DPO loss directly from chosen and rejected logit tensors on
+/// an autograd [`Tape`] using [`Tape::sequence_log_probs`] and [`Tape::log_sigmoid`].
+///
+/// For each branch, computes per-token completion log-probabilities via
+/// [`Tape::sequence_log_probs`] (skipping `ignore_index` prompt positions when
+/// provided), sums them via [`Tape::reduce_sum`], and applies
+/// [`dpo_margin_loss_on_tape`].
+#[allow(clippy::too_many_arguments)]
+pub fn dpo_logits_loss_on_tape<B: Backend>(
+    tape: &mut Tape<B>,
+    chosen_logits: Var,
+    chosen_targets: Tensor,
+    rejected_logits: Var,
+    rejected_targets: Tensor,
+    ignore_index: Option<u32>,
+    ref_chosen_logp: f32,
+    ref_rejected_logp: f32,
+    beta: f32,
+) -> Result<Var, OjasError> {
+    let chosen_tok_lp = tape.sequence_log_probs(chosen_logits, chosen_targets, ignore_index)?;
+    let policy_chosen_logp = tape.reduce_sum(chosen_tok_lp, 0)?;
+    let rejected_tok_lp =
+        tape.sequence_log_probs(rejected_logits, rejected_targets, ignore_index)?;
+    let policy_rejected_logp = tape.reduce_sum(rejected_tok_lp, 0)?;
+    dpo_margin_loss_on_tape(
+        tape,
+        policy_chosen_logp,
+        policy_rejected_logp,
+        ref_chosen_logp,
+        ref_rejected_logp,
+        beta,
+    )
 }
 
 /// Configuration for [`DpoTrainer`].
@@ -729,643 +818,6 @@ impl DpoTrainer {
     }
 }
 
-/// Hyperparameters and loop controls for unified-Tape [`DpoObjective`] and [`train_dpo`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct TapeDpoConfig {
-    /// Inverse temperature `beta > 0.0` scaling the log-odds reward margin.
-    pub beta: f32,
-    /// Optional SFT regularization weight `>= 0.0` added on the chosen completion.
-    pub sft_weight: f32,
-    /// AdamW learning rate (`> 0.0`).
-    pub lr: f64,
-    /// AdamW decoupled weight decay (`>= 0.0`).
-    pub weight_decay: f64,
-    /// AdamW first-moment decay (`0.0 <= beta1 < 1.0`).
-    pub beta1: f64,
-    /// AdamW second-moment decay (`0.0 <= beta2 < 1.0`).
-    pub beta2: f64,
-    /// AdamW denominator epsilon (`> 0.0`).
-    pub eps: f64,
-    /// Optional global L2 gradient-norm clip ceiling (`> 0.0`).
-    pub grad_clip_norm: Option<f64>,
-    /// Number of preference pairs accumulated per optimizer step (`>= 1`).
-    pub grad_accum_steps: usize,
-    /// Total number of optimizer steps to run (`>= 1`).
-    pub max_steps: u64,
-    /// Optional checkpoint save cadence in steps (`>= 1`).
-    pub checkpoint_every: Option<u64>,
-    /// Directory where step checkpoints (`step_<N>`) are written when
-    /// `checkpoint_every` is `Some`.
-    pub checkpoint_dir: Option<PathBuf>,
-    /// Deterministic seed recorded into checkpoint metadata.
-    pub seed: u64,
-}
-
-impl Default for TapeDpoConfig {
-    fn default() -> Self {
-        Self {
-            beta: 0.1,
-            sft_weight: 0.0,
-            lr: 1e-4,
-            weight_decay: 0.0,
-            beta1: 0.9,
-            beta2: 0.999,
-            eps: 1e-8,
-            grad_clip_norm: Some(1.0),
-            grad_accum_steps: 1,
-            max_steps: 1,
-            checkpoint_every: None,
-            checkpoint_dir: None,
-            seed: 0,
-        }
-    }
-}
-
-impl TapeDpoConfig {
-    /// Validate all DPO and AdamW hyperparameters before starting training.
-    pub fn validate(&self) -> Result<(), StepError> {
-        if !(self.beta.is_finite() && self.beta > 0.0) {
-            return Err(StepError::Contract(format!(
-                "TapeDpoConfig::beta {} must be finite and > 0",
-                self.beta
-            )));
-        }
-        if !(self.sft_weight.is_finite() && self.sft_weight >= 0.0) {
-            return Err(StepError::Contract(format!(
-                "TapeDpoConfig::sft_weight {} must be finite and >= 0",
-                self.sft_weight
-            )));
-        }
-        if !(self.lr.is_finite() && self.lr > 0.0) {
-            return Err(StepError::Contract(format!(
-                "TapeDpoConfig::lr {} must be finite and > 0",
-                self.lr
-            )));
-        }
-        if !(self.weight_decay.is_finite() && self.weight_decay >= 0.0) {
-            return Err(StepError::Contract(format!(
-                "TapeDpoConfig::weight_decay {} must be finite and >= 0",
-                self.weight_decay
-            )));
-        }
-        if !(self.beta1.is_finite() && (0.0..1.0).contains(&self.beta1)) {
-            return Err(StepError::Contract(format!(
-                "TapeDpoConfig::beta1 {} must be in [0, 1)",
-                self.beta1
-            )));
-        }
-        if !(self.beta2.is_finite() && (0.0..1.0).contains(&self.beta2)) {
-            return Err(StepError::Contract(format!(
-                "TapeDpoConfig::beta2 {} must be in [0, 1)",
-                self.beta2
-            )));
-        }
-        if !(self.eps.is_finite() && self.eps > 0.0) {
-            return Err(StepError::Contract(format!(
-                "TapeDpoConfig::eps {} must be finite and > 0",
-                self.eps
-            )));
-        }
-        if let Some(clip) = self.grad_clip_norm {
-            if !(clip.is_finite() && clip > 0.0) {
-                return Err(StepError::Contract(format!(
-                    "TapeDpoConfig::grad_clip_norm {clip} must be finite and > 0"
-                )));
-            }
-        }
-        if self.grad_accum_steps == 0 {
-            return Err(StepError::Contract(
-                "TapeDpoConfig::grad_accum_steps must be >= 1".into(),
-            ));
-        }
-        if self.max_steps == 0 {
-            return Err(StepError::Contract(
-                "TapeDpoConfig::max_steps must be >= 1".into(),
-            ));
-        }
-        if let Some(every) = self.checkpoint_every {
-            if every == 0 {
-                return Err(StepError::Contract(
-                    "TapeDpoConfig::checkpoint_every must be >= 1".into(),
-                ));
-            }
-            if self.checkpoint_dir.is_none() {
-                return Err(StepError::Contract(
-                    "TapeDpoConfig::checkpoint_dir must be set when checkpoint_every is Some"
-                        .into(),
-                ));
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Tokenized `(prompt, chosen, rejected)` preference pair for [`DpoObjective`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct DpoPairInput {
-    /// Prompt token IDs (may be empty if completions include their own prefix).
-    pub prompt: Vec<u32>,
-    /// Preferred completion token IDs.
-    pub chosen: Vec<u32>,
-    /// Dispreferred completion token IDs.
-    pub rejected: Vec<u32>,
-    /// Optional precomputed frozen reference log-probability sum for `chosen`.
-    pub ref_chosen_logp: Option<f64>,
-    /// Optional precomputed frozen reference log-probability sum for `rejected`.
-    pub ref_rejected_logp: Option<f64>,
-}
-
-struct PreparedSequence {
-    tokens: Vec<u32>,
-    positions: Vec<u32>,
-    targets: Vec<u32>,
-}
-
-impl DpoPairInput {
-    /// Construct a preference pair without cached reference log-probabilities.
-    pub fn new(prompt: Vec<u32>, chosen: Vec<u32>, rejected: Vec<u32>) -> Self {
-        Self {
-            prompt,
-            chosen,
-            rejected,
-            ref_chosen_logp: None,
-            ref_rejected_logp: None,
-        }
-    }
-
-    /// Construct a [`DpoPairInput`] from a validated [`PreferencePair`].
-    pub fn from_preference_pair(pair: &PreferencePair) -> Self {
-        Self {
-            prompt: pair.prompt().to_vec(),
-            chosen: pair.chosen_completion().to_vec(),
-            rejected: pair.rejected_completion().to_vec(),
-            ref_chosen_logp: pair.ref_logps.map(|(c, _)| c),
-            ref_rejected_logp: pair.ref_logps.map(|(_, r)| r),
-        }
-    }
-
-    /// Attach cached reference log-probabilities to this pair.
-    pub fn with_ref_logps(mut self, ref_chosen_logp: f64, ref_rejected_logp: f64) -> Self {
-        self.ref_chosen_logp = Some(ref_chosen_logp);
-        self.ref_rejected_logp = Some(ref_rejected_logp);
-        self
-    }
-
-    fn prepare_branch(prompt: &[u32], completion: &[u32]) -> Result<PreparedSequence, StepError> {
-        if completion.is_empty() {
-            return Err(StepError::Contract(
-                "DPO preference pair completion must be non-empty".into(),
-            ));
-        }
-        let total = prompt.len().saturating_add(completion.len());
-        if total < 2 {
-            return Err(StepError::Contract(
-                "DPO preference pair prompt + completion must contain at least 2 tokens".into(),
-            ));
-        }
-        let mut full = Vec::with_capacity(total);
-        full.extend_from_slice(prompt);
-        full.extend_from_slice(completion);
-        let seq_len = total - 1;
-        let tokens = full[..seq_len].to_vec();
-        let start = prompt.len().saturating_sub(1);
-        let positions: Vec<u32> = (start..seq_len)
-            .map(|p| {
-                u32::try_from(p).map_err(|_| {
-                    StepError::Contract("DPO sequence position exceeds u32::MAX".into())
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let targets = full[start + 1..].to_vec();
-        Ok(PreparedSequence {
-            tokens,
-            positions,
-            targets,
-        })
-    }
-}
-
-/// Logged metrics for one completed unified-Tape [`DpoObjective::step`].
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct TapeDpoStepMetrics {
-    /// 1-based optimizer step number.
-    pub step: u64,
-    /// Mean unscaled DPO (plus optional SFT) loss across pairs in this step.
-    pub loss: f64,
-    /// Mean policy chosen log-probability sum.
-    pub chosen_logp: f64,
-    /// Mean policy rejected log-probability sum.
-    pub rejected_logp: f64,
-    /// Mean reference chosen log-probability sum.
-    pub ref_chosen_logp: f64,
-    /// Mean reference rejected log-probability sum.
-    pub ref_rejected_logp: f64,
-    /// Mean implicit DPO chosen reward.
-    pub chosen_reward: f64,
-    /// Mean implicit DPO rejected reward.
-    pub rejected_reward: f64,
-    /// Mean implicit DPO reward margin (`chosen_reward - rejected_reward`).
-    pub reward_margin: f64,
-    /// Fraction of pairs in this step where `chosen_reward > rejected_reward`.
-    pub reward_accuracy: f64,
-    /// Global L2 gradient norm before clipping.
-    pub grad_norm: f64,
-    /// Applied gradient scale factor (`<= 1.0` when clipped).
-    pub grad_scale: f64,
-    /// Number of preference pairs accumulated in this step.
-    pub pairs_processed: usize,
-}
-
-/// Unified-Tape DPO training objective driving
-/// [`StepProvider::accumulate_preference_pair`], [`StepProvider::grad_sq_norm`],
-/// and [`StepProvider::adamw_step`].
-#[derive(Debug, Clone)]
-pub struct DpoObjective {
-    config: TapeDpoConfig,
-}
-
-impl DpoObjective {
-    /// Validate `config` and construct a [`DpoObjective`].
-    pub fn new(config: TapeDpoConfig) -> Result<Self, StepError> {
-        config.validate()?;
-        Ok(Self { config })
-    }
-
-    /// Borrow the validated [`TapeDpoConfig`].
-    pub fn config(&self) -> &TapeDpoConfig {
-        &self.config
-    }
-
-    /// Execute one full DPO optimization step over `pairs`:
-    /// accumulate pair gradients via [`StepProvider::accumulate_preference_pair`],
-    /// compute global norm via [`StepProvider::grad_sq_norm`], and apply
-    /// [`StepProvider::adamw_step`].
-    pub fn step<P: StepProvider>(
-        &self,
-        provider: &mut P,
-        pairs: &[DpoPairInput],
-        step: u64,
-    ) -> Result<TapeDpoStepMetrics, StepError> {
-        if !provider.supports_preference_pair() {
-            return Err(StepError::Unsupported(
-                "StepProvider does not support accumulate_preference_pair".into(),
-            ));
-        }
-        if pairs.is_empty() {
-            return Err(StepError::Contract(
-                "DpoObjective::step requires at least one preference pair".into(),
-            ));
-        }
-        let loss_scale = 1.0f32 / (pairs.len() as f32);
-        let mut loss_sum = 0.0f64;
-        let mut chosen_lp_sum = 0.0f64;
-        let mut rejected_lp_sum = 0.0f64;
-        let mut ref_chosen_lp_sum = 0.0f64;
-        let mut ref_rejected_lp_sum = 0.0f64;
-        let mut chosen_rew_sum = 0.0f64;
-        let mut rejected_rew_sum = 0.0f64;
-        let mut margin_sum = 0.0f64;
-        let mut accurate_count = 0usize;
-
-        for (i, pair) in pairs.iter().enumerate() {
-            let chosen = DpoPairInput::prepare_branch(&pair.prompt, &pair.chosen)?;
-            let rejected = DpoPairInput::prepare_branch(&pair.prompt, &pair.rejected)?;
-            let job = PreferencePairJob {
-                chosen: SequenceJob {
-                    tokens: &chosen.tokens,
-                    rows: RowTargets {
-                        positions: &chosen.positions,
-                        targets: &chosen.targets,
-                        scale: 1.0,
-                    },
-                    hidden_at: &[],
-                },
-                rejected: SequenceJob {
-                    tokens: &rejected.tokens,
-                    rows: RowTargets {
-                        positions: &rejected.positions,
-                        targets: &rejected.targets,
-                        scale: 1.0,
-                    },
-                    hidden_at: &[],
-                },
-                beta: self.config.beta,
-                loss_scale,
-                sft_weight: self.config.sft_weight,
-                ref_chosen_logp: pair.ref_chosen_logp,
-                ref_rejected_logp: pair.ref_rejected_logp,
-            };
-            let mode = if i == 0 {
-                BankMode::Overwrite
-            } else {
-                BankMode::Add
-            };
-            let m = provider.accumulate_preference_pair(&job, mode)?;
-            loss_sum += m.loss;
-            chosen_lp_sum += m.chosen_logp;
-            rejected_lp_sum += m.rejected_logp;
-            ref_chosen_lp_sum += m.ref_chosen_logp;
-            ref_rejected_lp_sum += m.ref_rejected_logp;
-            chosen_rew_sum += m.chosen_reward;
-            rejected_rew_sum += m.rejected_reward;
-            margin_sum += m.reward_margin;
-            if m.reward_accurate {
-                accurate_count += 1;
-            }
-        }
-
-        let grad_sq_norm = provider.grad_sq_norm()?;
-        if !grad_sq_norm.is_finite() || grad_sq_norm < 0.0 {
-            return Err(StepError::Backend(format!(
-                "DpoObjective::step received non-finite or negative grad_sq_norm {grad_sq_norm}"
-            )));
-        }
-        let grad_norm = grad_sq_norm.sqrt();
-        let grad_scale = match self.config.grad_clip_norm {
-            Some(max_norm) if grad_norm > max_norm => max_norm / grad_norm,
-            _ => 1.0,
-        };
-
-        let n_trainable = provider.parameters().iter().filter(|p| p.trainable).count();
-        let hyper = AdamWConfig {
-            lr: self.config.lr,
-            beta1: self.config.beta1,
-            beta2: self.config.beta2,
-            eps: self.config.eps,
-            weight_decay: self.config.weight_decay,
-            grad_scale,
-        };
-        let lr_scale = vec![1.0f64; n_trainable];
-        let weight_decay = vec![self.config.weight_decay; n_trainable];
-        provider.adamw_step(&hyper, step, &lr_scale, &weight_decay)?;
-
-        let n = pairs.len() as f64;
-        Ok(TapeDpoStepMetrics {
-            step,
-            loss: loss_sum / n,
-            chosen_logp: chosen_lp_sum / n,
-            rejected_logp: rejected_lp_sum / n,
-            ref_chosen_logp: ref_chosen_lp_sum / n,
-            ref_rejected_logp: ref_rejected_lp_sum / n,
-            chosen_reward: chosen_rew_sum / n,
-            rejected_reward: rejected_rew_sum / n,
-            reward_margin: margin_sum / n,
-            reward_accuracy: accurate_count as f64 / n,
-            grad_norm,
-            grad_scale,
-            pairs_processed: pairs.len(),
-        })
-    }
-}
-
-/// Run a multi-step unified-Tape DPO training loop over an iterator of
-/// [`DpoPairInput`]s, logging [`TapeDpoStepMetrics`] to `on_step` and
-/// optionally saving checkpoints via [`StepProvider::save_state_with`].
-pub fn train_dpo<P, I, F>(
-    provider: &mut P,
-    objective: &DpoObjective,
-    pairs: I,
-    mut on_step: F,
-) -> Result<Vec<TapeDpoStepMetrics>, StepError>
-where
-    P: StepProvider,
-    I: IntoIterator<Item = DpoPairInput>,
-    F: FnMut(&TapeDpoStepMetrics),
-{
-    let cfg = objective.config();
-    cfg.validate()?;
-    let mut iter = pairs.into_iter();
-    let mut history = Vec::with_capacity(cfg.max_steps as usize);
-    let mut consumed = 0u64;
-
-    for step in 1..=cfg.max_steps {
-        let mut batch = Vec::with_capacity(cfg.grad_accum_steps);
-        for _ in 0..cfg.grad_accum_steps {
-            match iter.next() {
-                Some(pair) => batch.push(pair),
-                None => break,
-            }
-        }
-        if batch.is_empty() {
-            break;
-        }
-        consumed += batch.len() as u64;
-        let metrics = objective.step(provider, &batch, step)?;
-        on_step(&metrics);
-        history.push(metrics);
-
-        if let (Some(every), Some(dir)) = (cfg.checkpoint_every, cfg.checkpoint_dir.as_ref()) {
-            if step % every == 0 {
-                let step_dir = dir.join(format!("step_{step}"));
-                let ctx = CheckpointContext {
-                    optimizer_step: step,
-                    seed: cfg.seed,
-                    epoch: 0,
-                    consumed_digest: format!("dpo:{consumed}"),
-                };
-                provider.save_state_with(&step_dir, &ctx)?;
-            }
-        }
-    }
-
-    Ok(history)
-}
-
-#[cfg(test)]
-mod tape_dpo_tests {
-    use super::*;
-    use crate::lappi::step::{ParamSpec, PreferencePairMetrics, StorageDtype};
-
-    struct MockDpoProvider {
-        params: Vec<ParamSpec>,
-        steps: u64,
-        last_scale: f64,
-        saved_steps: Vec<u64>,
-    }
-
-    impl MockDpoProvider {
-        fn new() -> Self {
-            Self {
-                params: vec![
-                    ParamSpec {
-                        name: "base.w".into(),
-                        shape: vec![2, 2],
-                        trainable: false,
-                        storage: StorageDtype::F32,
-                    },
-                    ParamSpec {
-                        name: "lora.a".into(),
-                        shape: vec![2, 1],
-                        trainable: true,
-                        storage: StorageDtype::F32,
-                    },
-                ],
-                steps: 0,
-                last_scale: 0.0,
-                saved_steps: Vec::new(),
-            }
-        }
-    }
-
-    impl StepProvider for MockDpoProvider {
-        fn parameters(&self) -> &[ParamSpec] {
-            &self.params
-        }
-
-        fn hidden_size(&self) -> usize {
-            4
-        }
-
-        fn vocab_size(&self) -> usize {
-            16
-        }
-
-        fn accumulate(
-            &mut self,
-            _job: &SequenceJob<'_>,
-            _mode: BankMode,
-            _external: Option<&mut crate::lappi::step::HiddenGrad<'_>>,
-        ) -> Result<f64, StepError> {
-            Err(StepError::Unsupported("mock".into()))
-        }
-
-        fn supports_preference_pair(&self) -> bool {
-            true
-        }
-
-        fn accumulate_preference_pair(
-            &mut self,
-            job: &PreferencePairJob<'_>,
-            _mode: BankMode,
-        ) -> Result<PreferencePairMetrics, StepError> {
-            job.validate(self.vocab_size())?;
-            Ok(PreferencePairMetrics {
-                loss: 0.5,
-                chosen_logp: -2.0,
-                rejected_logp: -3.5,
-                ref_chosen_logp: -2.2,
-                ref_rejected_logp: -3.0,
-                chosen_reward: 0.02,
-                rejected_reward: -0.05,
-                reward_margin: 0.07,
-                reward_accurate: true,
-            })
-        }
-
-        fn grad_sq_norm(&mut self) -> Result<f64, StepError> {
-            Ok(4.0) // norm = 2.0
-        }
-
-        fn adamw_step(
-            &mut self,
-            hyper: &AdamWConfig,
-            step: u64,
-            lr_scale: &[f64],
-            weight_decay: &[f64],
-        ) -> Result<(), StepError> {
-            assert_eq!(lr_scale.len(), 1);
-            assert_eq!(weight_decay.len(), 1);
-            assert_eq!(step, self.steps + 1);
-            self.steps = step;
-            self.last_scale = hyper.grad_scale;
-            Ok(())
-        }
-
-        fn supports_lr_scale(&self) -> bool {
-            true
-        }
-
-        fn step_count(&self) -> u64 {
-            self.steps
-        }
-
-        fn read_parameters(&mut self) -> Result<Vec<Vec<f32>>, StepError> {
-            Ok(vec![vec![0.0; 2]])
-        }
-
-        fn describe(&self) -> String {
-            "mock-dpo".into()
-        }
-
-        fn save_state(&mut self, _dir: &std::path::Path) -> Result<Vec<PathBuf>, StepError> {
-            Ok(Vec::new())
-        }
-
-        fn load_state(&mut self, _dir: &std::path::Path) -> Result<(), StepError> {
-            Ok(())
-        }
-
-        fn save_state_with(
-            &mut self,
-            _dir: &std::path::Path,
-            ctx: &CheckpointContext,
-        ) -> Result<Vec<PathBuf>, StepError> {
-            self.saved_steps.push(ctx.optimizer_step);
-            Ok(Vec::new())
-        }
-    }
-
-    #[test]
-    fn tape_dpo_config_validates_hyperparameters() {
-        assert!(TapeDpoConfig::default().validate().is_ok());
-        assert!(TapeDpoConfig {
-            beta: 0.0,
-            ..Default::default()
-        }
-        .validate()
-        .is_err());
-        assert!(TapeDpoConfig {
-            sft_weight: -0.1,
-            ..Default::default()
-        }
-        .validate()
-        .is_err());
-        assert!(TapeDpoConfig {
-            grad_clip_norm: Some(0.0),
-            ..Default::default()
-        }
-        .validate()
-        .is_err());
-        assert!(TapeDpoConfig {
-            checkpoint_every: Some(1),
-            checkpoint_dir: None,
-            ..Default::default()
-        }
-        .validate()
-        .is_err());
-    }
-
-    #[test]
-    fn train_dpo_accumulates_clips_logs_and_checkpoints() {
-        let mut provider = MockDpoProvider::new();
-        let cfg = TapeDpoConfig {
-            beta: 0.1,
-            grad_clip_norm: Some(1.0),
-            grad_accum_steps: 2,
-            max_steps: 2,
-            checkpoint_every: Some(2),
-            checkpoint_dir: Some(PathBuf::from("/tmp/mock-dpo-ckpt")),
-            ..Default::default()
-        };
-        let obj = DpoObjective::new(cfg).unwrap();
-        let pairs: Vec<DpoPairInput> = (0..4)
-            .map(|_| DpoPairInput::new(vec![1, 2], vec![3, 4], vec![5, 6]))
-            .collect();
-        let mut logged = Vec::new();
-        let history = train_dpo(&mut provider, &obj, pairs, |m| logged.push(*m)).unwrap();
-
-        assert_eq!(history.len(), 2);
-        assert_eq!(logged, history);
-        assert_eq!(history[0].step, 1);
-        assert_eq!(history[0].pairs_processed, 2);
-        assert_eq!(history[0].reward_accuracy, 1.0);
-        assert!((history[0].grad_norm - 2.0).abs() < 1e-12);
-        assert!((history[0].grad_scale - 0.5).abs() < 1e-12);
-        assert!((provider.last_scale - 0.5).abs() < 1e-12);
-        assert_eq!(provider.saved_steps, vec![2]);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1618,5 +1070,139 @@ mod tests {
         ));
         assert_eq!(p2.step, 0);
         assert_eq!(p2.adapter, w0);
+    }
+
+    #[test]
+    fn log_sigmoid_f64_matches_neg_softplus_and_backend_op() {
+        use ojas_core::{BackendFloat, Numerics};
+        use ojas_cpu::CpuBackend;
+
+        let xs = [-500.0, -50.0, -3.5, -1.0, 0.0, 1.0, 3.5, 50.0, 500.0];
+        for &x in &xs {
+            let ls = log_sigmoid_f64(x);
+            let neg_sp = -softplus_f64(-x);
+            assert!(ls.is_finite(), "log_sigmoid_f64({x}) must be finite");
+            assert_eq!(
+                ls.to_bits(),
+                neg_sp.to_bits(),
+                "log_sigmoid_f64({x}) must match -softplus_f64(-{x}) bit-for-bit"
+            );
+        }
+        assert!(log_sigmoid_f64(f64::NAN).is_nan());
+
+        let be = CpuBackend::new(Budget::new(1 << 20)).with_numerics(Numerics::Exact);
+        let f32_xs: Vec<f32> = [-30.0, -5.0, -0.5, 0.0, 0.5, 5.0, 30.0].to_vec();
+        let t = Tensor::from_f32(&f32_xs, &[f32_xs.len()], be.budget()).unwrap();
+        let out = be.log_sigmoid_forward(&t).unwrap().to_f32_vec().unwrap();
+        for (&x, &y) in f32_xs.iter().zip(&out) {
+            let expected = log_sigmoid_f64(f64::from(x)) as f32;
+            assert!(
+                (y - expected).abs() <= 1e-6,
+                "x={x}: backend={y}, host={expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn dpo_tape_loss_builders_match_host_dpo_eval_pair() {
+        use ojas_core::Numerics;
+        use ojas_cpu::CpuBackend;
+
+        let be = CpuBackend::new(Budget::new(1 << 20)).with_numerics(Numerics::Exact);
+        let budget = be.budget().clone();
+
+        // 1. Margin-level Tape DPO loss & gradients match dpo_eval_pair.
+        let pol_c = -2.75f32;
+        let pol_r = -3.50f32;
+        let ref_c = -3.00f32;
+        let ref_r = -3.25f32;
+        let beta = 0.25f32;
+
+        let mut tape = Tape::new(&be);
+        let vc = tape
+            .leaf(Tensor::from_f32(&[pol_c], &[], &budget).unwrap())
+            .unwrap();
+        let vr = tape
+            .leaf(Tensor::from_f32(&[pol_r], &[], &budget).unwrap())
+            .unwrap();
+        let loss_var = dpo_margin_loss_on_tape(&mut tape, vc, vr, ref_c, ref_r, beta).unwrap();
+        let tape_loss = tape.value(loss_var).unwrap().to_f32_vec().unwrap()[0];
+        tape.backward(loss_var).unwrap();
+        let g_c = tape
+            .take_grad(vc)
+            .unwrap()
+            .present()
+            .unwrap()
+            .to_f32_vec()
+            .unwrap()[0];
+        let g_r = tape
+            .take_grad(vr)
+            .unwrap()
+            .present()
+            .unwrap()
+            .to_f32_vec()
+            .unwrap()[0];
+
+        let eval = dpo_eval_pair(
+            f64::from(pol_c),
+            f64::from(pol_r),
+            f64::from(ref_c),
+            f64::from(ref_r),
+            f64::from(beta),
+            1,
+        )
+        .unwrap();
+        assert!((f64::from(tape_loss) - eval.loss).abs() < 1e-6);
+        // d(loss)/d(pol_c) = -beta * sigmoid(-margin) = -eval.chosen_scale
+        // d(loss)/d(pol_r) = +beta * sigmoid(-margin) = -eval.rejected_scale
+        assert!((f64::from(g_c) + eval.chosen_scale).abs() < 1e-6);
+        assert!((f64::from(g_r) + eval.rejected_scale).abs() < 1e-6);
+
+        // 2. Logit-level Tape DPO loss using PreferencePair prompt masking (ignore_index).
+        let pair = PreferencePair::new(&[0, 1], &[2, 3], &[1, 0]);
+        let (ci, ct) = pair.chosen_inputs_and_targets(u32::MAX);
+        let (ri, rt) = pair.rejected_inputs_and_targets(u32::MAX);
+        let vocab = 4usize;
+        let chosen_logits_data: Vec<f32> = (0..(ci.len() * vocab))
+            .map(|i| ((i as f32) * 0.17).sin())
+            .collect();
+        let rejected_logits_data: Vec<f32> = (0..(ri.len() * vocab))
+            .map(|i| ((i as f32) * 0.23).cos())
+            .collect();
+
+        let mut tape2 = Tape::new(&be);
+        let lc_var = tape2
+            .leaf(Tensor::from_f32(&chosen_logits_data, &[ci.len(), vocab], &budget).unwrap())
+            .unwrap();
+        let lr_var = tape2
+            .leaf(Tensor::from_f32(&rejected_logits_data, &[ri.len(), vocab], &budget).unwrap())
+            .unwrap();
+        let ct_t = Tensor::from_u32(&ct, &[ct.len()], &budget).unwrap();
+        let rt_t = Tensor::from_u32(&rt, &[rt.len()], &budget).unwrap();
+        let loss2 = dpo_logits_loss_on_tape(
+            &mut tape2,
+            lc_var,
+            ct_t,
+            lr_var,
+            rt_t,
+            Some(u32::MAX),
+            ref_c,
+            ref_r,
+            beta,
+        )
+        .unwrap();
+        let loss2_val = tape2.value(loss2).unwrap().to_f32_vec().unwrap()[0];
+        assert!(loss2_val.is_finite() && loss2_val > 0.0);
+        tape2.backward(loss2).unwrap();
+        let glc = tape2
+            .take_grad(lc_var)
+            .unwrap()
+            .present()
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        // Prompt target position 0 was masked with ignore_index -> zero gradient on row 0.
+        assert!(glc[..vocab].iter().all(|&g| g == 0.0));
+        assert!(glc[vocab..].iter().any(|&g| g != 0.0));
     }
 }

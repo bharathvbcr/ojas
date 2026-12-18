@@ -639,8 +639,8 @@
 <tr><td>Resume scan (D9)</td><td><code>Trainer::resume_from</code> refuses a non-finite model weight or optimizer moment with <code>NonFinite</code> before any trainer exists (<code>OjasError::NonFinite</code> carries only a <code>&amp;&#39;static str</code> op, so naming the tensor needs a new error variant, which is an owner item). <code>load_params</code> still does not scan: its tests load such files on purpose (<code>load.rs</code> header).</td><td>torch <code>load_state_dict</code> does not scan.</td><td>Scan on resume, record beside <code>load.rs</code>.</td><td><code>a_non_finite_weight_or_moment_is_refused_on_resume</code></td></tr>
 <tr><td><code>label_smoothing</code> and class <code>weight</code> on CE (crit 10)</td><td>Not implemented.</td><td><code>F.cross_entropy(weight=, label_smoothing=)</code>.</td><td><strong>Split into its own card</strong> (Fable D10): it changes nine <code>cross_entropy_mean_*</code> impls, needs Metal kernels and torch goldens, and collides with the fused path in <code>image_mlp.rs</code> and the W2 macro rows.</td><td>none</td></tr>
 </tbody></table></div>
-<h2 id="10-native-tape-dpo-ops--single-model-lora-preference-alignment">10. Native Tape DPO ops &amp; single-model LoRA preference alignment <a class="anchor" href="#10-native-tape-dpo-ops--single-model-lora-preference-alignment" aria-label="Link to this section">#</a></h2>
-<p>Direct Preference Optimization (DPO) is implemented natively across the full backend, autograd, data, model, and trainer stack without duplicating frozen base weights:</p>
+<h2 id="10-native-tape-dpo-ops--integration-with-dpotrainer">10. Native Tape DPO ops &amp; integration with <code>DpoTrainer</code> <a class="anchor" href="#10-native-tape-dpo-ops--integration-with-dpotrainer" aria-label="Link to this section">#</a></h2>
+<p>Direct Preference Optimization (DPO) combines native backend/Tape math primitives with the single-model LoRA-toggled trainer (<code>DpoTrainer</code> + <code>PreferencePairDataset</code> from #280):</p>
 <ul>
 <li><strong>Backend &amp; Tape ops (<code>ojas-core</code>, <code>ojas-cpu</code>, <code>ojas-metal</code>, <code>ojas-wgpu</code>, <code>ojas-cuda</code>, <code>ojas-autograd</code>)</strong>:
 <ul>
@@ -650,19 +650,11 @@
 </li>
 </ul>
 </li>
-<li><strong>Single-model LoRA unified pair graph (<code>ojas-model</code>)</strong>:
+<li><strong>Integration with existing <code>DpoTrainer</code> &amp; <code>PreferencePairDataset</code> (<code>ojas-data</code>, <code>ojas-train</code>, <code>ojas-model</code>)</strong>:
 <ul>
-<li><code>StepProvider::score_reference_log_probs</code> executes a forward-only pass with <code>lora: None</code> over the already-loaded frozen base weights (<code>Trainable::Lora::base</code>), avoiding any second copy of base weights.
+<li><code>ojas-train::dpo</code> exposes deterministic no-libm <code>log_sigmoid_f64</code> (used by <code>dpo_eval_pair</code> for <code>-log_sigmoid_f64(margin)</code>) alongside composable Tape DPO loss builders (<code>dpo_margin_loss_on_tape</code>, <code>dpo_logits_loss_on_tape</code>) backed by <code>Tape::log_sigmoid</code> and <code>Tape::sequence_log_probs</code>.
 </li>
-<li><code>StepProvider::accumulate_preference_pair</code> runs both <code>chosen</code> and <code>rejected</code> sequences on a single unified <code>Tape</code> sharing one set of LoRA leaf <code>Var</code>s, computing <code>-log_sigmoid(beta * ((lp_c - lp_r) - (ref_c - ref_r)))</code> (plus optional auxiliary SFT NLL regularization) directly on-tape, with full <code>ActivationCheckpoint::Blocks</code> support. <code>SequenceJob::validate</code> continues to strictly enforce <code>rows.scale &gt;= 0.0</code>.
-</li>
-</ul>
-</li>
-<li><strong>Dataset &amp; Trainer (<code>ojas-data</code>, <code>ojas-train</code>)</strong>:
-<ul>
-<li><code>PreferencePairDataset</code> stores validated <code>(prompt, chosen, rejected)</code> token pairs and optional cached reference log-probabilities under explicit <code>Budget</code> accounting.
-</li>
-<li><code>DpoConfig</code>, <code>DpoObjective</code>, and <code>train_dpo</code> drive <code>accumulate_preference_pair</code>, logging DPO loss, reward margins, and reward accuracy while reusing <code>grad_sq_norm</code>, <code>adamw_step</code>, and <code>save_state_with</code> checkpointing.
+<li><code>PreferencePair::{chosen,rejected}_inputs_and_targets(ignore_index)</code> bridge validated <code>PreferencePairDataset</code> rows directly to <code>Tape::sequence_log_probs</code> prompt masking while keeping <code>DpoTrainer</code>&#39;s <code>AdapterMode::Disabled</code> reference scoring, reference log-prob caching, and sequential <code>accumulate_signed</code> memory-bounded training contract intact.
 </li>
 </ul>
 </li>
@@ -692,7 +684,7 @@
 <li><a href="#8-gpu-benchmark-verdict-against-torch-mps-2026-10-01">8. GPU benchmark verdict against torch MPS (2026-10-01)</a></li>
 <li><a href="#7-framework-layer-completed">7. Framework layer (completed)</a></li>
 <li><a href="#9-training-semantics-decisions-ft-9c13f472">9. Training-semantics decisions (ft-9c13f472)</a></li>
-<li><a href="#10-native-tape-dpo-ops--single-model-lora-preference-alignment">10. Native Tape DPO ops &amp; single-model LoRA preference alignment</a></li>
+<li><a href="#10-native-tape-dpo-ops--integration-with-dpotrainer">10. Native Tape DPO ops &amp; integration with DpoTrainer</a></li>
 </ol></nav>
   </div>
   <footer class="border-t border-white/10 bg-black py-8 mt-16 text-muted text-xs">
