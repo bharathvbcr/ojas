@@ -26,11 +26,15 @@
 //! Not checked here, and still each backend's: placement, contiguity
 //! (non-contiguous metadata is legal; see [`Tensor`]), NaN and infinity,
 //! token-id and target ranges, optimizer and clip scalars
-//! ([`crate::check_adamw`], [`crate::clip_scale`]), and device limits such as
-//! [`crate::METAL_MAX_HEAD_DIM`], 32-bit index caps and workgroup limits.
+//! ([`crate::backend_contract::check_adamw`], [`crate::backend_contract::clip_scale`]), and device limits such as
+//! [`crate::backend_contract::METAL_MAX_HEAD_DIM`], 32-bit index caps and workgroup limits.
 
 use crate::autocast::round_f32_to_bf16;
-use crate::{AttentionOpts, CeChunk, DType, GdnInputs, OjasError, Tensor, GDN_CHECKPOINT_TOKENS};
+use crate::backend::GDN_CHECKPOINT_TOKENS;
+use crate::{AttentionOpts, CeChunk, DType, GdnInputs, OjasError, Tensor};
+
+pub use crate::batch_norm::{batch_norm_backward_dims, batch_norm_forward_dims, BatchNormDims};
+pub use crate::source::source_dims;
 
 const EMBEDDING_FORWARD: &str = "embedding_forward";
 const EMBEDDING_BACKWARD: &str = "embedding_backward";
@@ -395,7 +399,7 @@ pub struct AttentionDims {
     /// to query `i` when `|i - j| <= radius`. At least 1; always `None` with
     /// `causal` or a `window`, when `Tq != Tk`, and for a radius of at least
     /// `Tk - 1`. The `f32` score scale is not here (this type is `Eq`):
-    /// backends read it with [`crate::attention_scale`].
+    /// backends read it with [`crate::backend_contract::attention_scale`].
     pub radius: Option<usize>,
     /// Bias (`bias`).
     pub bias: Option<AttentionBias>,
@@ -1807,14 +1811,14 @@ pub fn residual_add_backward_dims(
     same_shape_pointwise(ADD_BACKWARD, &[x, y, grad_output])
 }
 
-/// [`crate::BackendFloat::accumulate_grad`]: `grad` shaped like `acc`, both `F32`
+/// [`crate::BackendOptim::accumulate_grad`]: `grad` shaped like `acc`, both `F32`
 /// (the rules of [`residual_add_forward_dims`], reported as
 /// `accumulate_grad`). Returns the element count.
 pub fn accumulate_grad_dims(acc: &Tensor, grad: &Tensor) -> Result<usize, OjasError> {
     same_shape(ACCUMULATE_GRAD, &[acc, grad])
 }
 
-/// [`crate::BackendFloat::scale_grad`]: an `F32` `grad` of any rank. Returns the
+/// [`crate::BackendOptim::scale_grad`]: an `F32` `grad` of any rank. Returns the
 /// element count.
 pub fn scale_grad_dims(grad: &Tensor) -> Result<usize, OjasError> {
     f32_operand(SCALE_GRAD, grad)
@@ -3525,9 +3529,9 @@ pub fn nll_loss_backward_dims(log_probs: &Tensor, targets: &Tensor) -> Result<Ce
     ce_dims(NLL_LOSS_BACKWARD, log_probs, targets)
 }
 
-/// [`crate::BackendFloat::clip_grad_norm`]: at least one gradient, each `F32` of
+/// [`crate::BackendOptim::clip_grad_norm`]: at least one gradient, each `F32` of
 /// any rank and any shape. Returns the total element count, whose `f32`
-/// bytes fit `usize`. `max_norm` is checked by [`crate::clip_scale`].
+/// bytes fit `usize`. `max_norm` is checked by [`crate::backend_contract::clip_scale`].
 pub fn clip_grad_norm_dims(grads: &[Tensor]) -> Result<usize, OjasError> {
     const OP: &str = CLIP;
     if grads.is_empty() {
@@ -3546,9 +3550,9 @@ pub fn clip_grad_norm_dims(grads: &[Tensor]) -> Result<usize, OjasError> {
     Ok(total)
 }
 
-/// [`crate::BackendModule::adamw_step`]: `param`, `grad`, `moment1` and `moment2`
+/// [`crate::BackendOptim::adamw_step`]: `param`, `grad`, `moment1` and `moment2`
 /// `F32`, each later one shaped like `param`. Returns the element count.
-/// The config and step are checked by [`crate::check_adamw`].
+/// The config and step are checked by [`crate::backend_contract::check_adamw`].
 pub fn adamw_step_dims(
     param: &Tensor,
     grad: &Tensor,
@@ -3558,7 +3562,7 @@ pub fn adamw_step_dims(
     same_shape(ADAMW, &[param, grad, moment1, moment2])
 }
 
-/// [`crate::BackendModule::sgd_step`]: `param`, `grad`, and optional
+/// [`crate::BackendOptim::sgd_step`]: `param`, `grad`, and optional
 /// `momentum_buf` `F32`, each shaped like `param`. Returns the element count.
 pub fn sgd_step_dims(
     param: &Tensor,
@@ -3571,9 +3575,9 @@ pub fn sgd_step_dims(
     }
 }
 
-/// [`crate::BackendModule::adam_step`]: `param`, `grad`, `moment1` and `moment2`
+/// [`crate::BackendOptim::adam_step`]: `param`, `grad`, `moment1` and `moment2`
 /// `F32`, each later one shaped like `param`. Returns the element count.
-/// The config and step are checked by [`crate::check_adam`].
+/// The config and step are checked by [`crate::backend_contract::check_adam`].
 pub fn adam_step_dims(
     param: &Tensor,
     grad: &Tensor,
@@ -3583,7 +3587,7 @@ pub fn adam_step_dims(
     same_shape(ADAM, &[param, grad, moment1, moment2])
 }
 
-/// [`crate::BackendModule::rmsprop_step`]: `param`, `grad`, `square_avg`, and
+/// [`crate::BackendOptim::rmsprop_step`]: `param`, `grad`, `square_avg`, and
 /// optional `momentum_buf` / `grad_avg` `F32`, each shaped like `param`.
 /// Returns the element count.
 pub fn rmsprop_step_dims(
@@ -3601,10 +3605,10 @@ pub fn rmsprop_step_dims(
     }
 }
 
-/// [`crate::BackendModule::adamw_step_batch`]: `grad_scale` finite and `>= 0`,
+/// [`crate::BackendOptim::adamw_step_batch`]: `grad_scale` finite and `>= 0`,
 /// and for every entry `param`, `grad`, `moment1` and `moment2` `F32` with
 /// identical non-empty shape. Returns each entry's element count in order.
-/// Each entry's config and step are checked by [`crate::check_adamw`].
+/// Each entry's config and step are checked by [`crate::backend_contract::check_adamw`].
 pub fn adamw_step_batch_dims(
     entries: &[crate::AdamWBatchEntry<'_>],
     grad_scale: f32,
@@ -3628,7 +3632,7 @@ pub fn adamw_step_batch_dims(
     Ok(lens)
 }
 
-/// [`crate::BackendModule::adam_step_batch`]: `grad_scale` finite and `>= 0`,
+/// [`crate::BackendOptim::adam_step_batch`]: `grad_scale` finite and `>= 0`,
 /// and every entry's tensors `F32` with identical non-empty shape.
 pub fn adam_step_batch_dims(
     entries: &[crate::AdamBatchEntry<'_>],
@@ -3651,7 +3655,7 @@ pub fn adam_step_batch_dims(
     Ok(lens)
 }
 
-/// [`crate::BackendModule::rmsprop_step_batch`]: `grad_scale` finite and `>= 0`,
+/// [`crate::BackendOptim::rmsprop_step_batch`]: `grad_scale` finite and `>= 0`,
 /// and every entry's tensors `F32` with identical non-empty shape.
 pub fn rmsprop_step_batch_dims(
     entries: &[crate::RMSpropBatchEntry<'_>],
@@ -3684,7 +3688,7 @@ pub fn rmsprop_step_batch_dims(
     Ok(lens)
 }
 
-/// [`crate::BackendModule::adagrad_step`]: `param`, `grad`, and `state_sum`
+/// [`crate::BackendOptim::adagrad_step`]: `param`, `grad`, and `state_sum`
 /// `F32` with identical non-empty shape.
 pub fn adagrad_step_dims(
     param: &Tensor,
@@ -3694,7 +3698,7 @@ pub fn adagrad_step_dims(
     same_shape("adagrad_step", &[param, grad, state_sum])
 }
 
-/// [`crate::BackendModule::adagrad_step_batch`]: `grad_scale` finite and `>= 0`,
+/// [`crate::BackendOptim::adagrad_step_batch`]: `grad_scale` finite and `>= 0`,
 /// and every entry's tensors `F32` with identical non-empty shape.
 pub fn adagrad_step_batch_dims(
     entries: &[crate::AdagradBatchEntry<'_>],
@@ -3717,7 +3721,7 @@ pub fn adagrad_step_batch_dims(
     Ok(lens)
 }
 
-/// [`crate::BackendModule::grad_scaler_unscale_check`]: `inv_scale` finite and
+/// [`crate::BackendOptim::grad_scaler_unscale_check`]: `inv_scale` finite and
 /// strictly positive, and every gradient tensor `F32` with non-empty shape.
 pub fn grad_scaler_unscale_check_dims(
     grads: &[Tensor],
@@ -3741,7 +3745,7 @@ pub fn grad_scaler_unscale_check_dims(
     Ok(lens)
 }
 
-/// [`crate::BackendModule::check_grads_finite`]: `max_abs` (when `Some`) finite
+/// [`crate::BackendOptim::check_grads_finite`]: `max_abs` (when `Some`) finite
 /// and `>= 0`, and every gradient tensor `F32` with non-empty shape. Returns
 /// each gradient's element count in order.
 pub fn check_grads_finite_dims(
@@ -3768,7 +3772,7 @@ pub fn check_grads_finite_dims(
     Ok(lens)
 }
 
-/// [`crate::BackendModule::muon_ns5_step`]: `param` a rank-2 `F32` matrix, `grad`
+/// [`crate::BackendOptim::muon_ns5_step`]: `param` a rank-2 `F32` matrix, `grad`
 /// and then `momentum` shaped like it. The config is the backend's.
 pub fn muon_ns5_step_dims(
     param: &Tensor,

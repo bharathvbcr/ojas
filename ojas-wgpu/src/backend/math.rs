@@ -3,17 +3,17 @@
 //! All 20 ops dispatch kernels emitted by `ojas-kernelgen` into
 //! `ojas-kernels/src/wgsl/generated_math.wgsl` (`WgslModule::GeneratedMath`).
 
-use ojas_core::{
+use ojas_core::shapes::{
     bce_loss_backward_dims, bce_loss_forward_dims, bce_with_logits_backward_dims,
     bce_with_logits_backward_opts_dims, bce_with_logits_forward_dims,
     bce_with_logits_forward_opts_dims, div_backward_dims, div_forward_dims, dropout_backward_dims,
     dropout_forward_dims, exp_backward_dims, exp_forward_dims, huber_loss_backward_dims,
     huber_loss_forward_dims, l1_loss_backward_dims, l1_loss_forward_dims, log_backward_dims,
-    log_forward_dims, log_sigmoid_backward_dims, log_sigmoid_forward_dims, mix_seed_stream,
-    mse_loss_backward_dims, mse_loss_forward_dims, pow_backward_dims, pow_forward_dims,
-    sqrt_backward_dims, sqrt_forward_dims, sub_backward_dims, sub_forward_dims,
-    BceWithLogitsOptions, OjasError, PosWeightMode, Reduction, Tensor,
+    log_forward_dims, log_sigmoid_backward_dims, log_sigmoid_forward_dims, mse_loss_backward_dims,
+    mse_loss_forward_dims, pow_backward_dims, pow_forward_dims, sqrt_backward_dims,
+    sqrt_forward_dims, sub_backward_dims, sub_forward_dims, PosWeightMode,
 };
+use ojas_core::{mix_seed_stream, BceWithLogitsOptions, OjasError, Reduction, Tensor};
 use ojas_kernels::WgslModule;
 
 use super::{

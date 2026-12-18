@@ -16,9 +16,10 @@ mod mlx_affine_common;
 use std::path::Path;
 
 use common::{metal, GIB};
+use ojas_core::shapes::dequant_affine_bf16_dims;
 use ojas_core::{
-    dequant_affine_bf16_dims, f32_to_bf16, quantize_affine, AffineSpec, BackendCore, BackendFloat,
-    BackendModule, Budget, DType, OjasError, Tensor,
+    f32_to_bf16, quantize_affine, AffineSpec, BackendCore, BackendFloat, BackendModule, Budget,
+    DType, OjasError, Tensor,
 };
 use ojas_cpu::CpuBackend;
 use ojas_metal::{MetalBackend, WaitCounts};

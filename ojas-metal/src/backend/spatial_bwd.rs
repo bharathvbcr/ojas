@@ -12,10 +12,10 @@
 //! kernel equals its stride. Anything else is [`OjasError::Unsupported`]
 //! naming the backward and the configuration, never a host fallback.
 
-use ojas_core::{
-    conv2d_backward_dims, conv_transpose2d_backward_dims, Conv2dParams, ConvGrad,
-    ConvTranspose2dDims, ConvTranspose2dParams, OjasError, Tensor,
+use ojas_core::spatial::{
+    conv2d_backward_dims, conv_transpose2d_backward_dims, ConvTranspose2dDims,
 };
+use ojas_core::{Conv2dParams, ConvGrad, ConvTranspose2dParams, OjasError, Tensor};
 
 use super::{
     conv2d_fits, conv_geom, conv_transpose2d_fits, copied_elems, metal_err, plus, product,
