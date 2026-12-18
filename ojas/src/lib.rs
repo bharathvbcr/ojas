@@ -75,6 +75,16 @@ pub mod autograd {
     };
 }
 
+/// Curated post-hoc probability calibration, reliability diagnostics, and dual-threshold selective classification APIs.
+pub mod calibrate {
+    pub use ojas_calibrate::{
+        BinningStrategy, CalibrationReport, Calibrator, DecisionOutcome, DualThresholdObjective,
+        DualThresholdPolicy, DualThresholdSolution, DualThresholdSolver, IsotonicCalibrator,
+        PlattConfig, PlattScaler, ReliabilityBin, RiskCoveragePoint, TemperatureConfig,
+        TemperatureScaler, SCHEMA_VERSION,
+    };
+}
+
 /// Curated CPU reference backend, learning-rate schedules, and hybrid optimizer helpers.
 pub mod cpu {
     pub use ojas_cpu::{

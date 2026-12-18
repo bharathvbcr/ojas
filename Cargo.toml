@@ -23,6 +23,7 @@ members = [
     "ojas-qwen35",
     "ojas-model",
     "ojas-train",
+    "ojas-calibrate",
     "ojas-cluster",
     "ojas-test-support",
     "xtask",
