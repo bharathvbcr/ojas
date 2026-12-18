@@ -90,6 +90,11 @@ jobs:
         run: |
           ./scripts/check_skips_test.sh
           ./scripts/check_skips.sh guard
+      - name: Exact BCE kernels avoid std libm and silent clamping
+        working-directory: ${{ env.OJAS }}
+        run: |
+          ./scripts/check_bce_exact_math_test.sh
+          ./scripts/check_bce_exact_math.sh
       - name: Sibling layout guard self-tests
         working-directory: ${{ env.OJAS }}
         # The self-test, not check_siblings.sh itself: the guard runs first in

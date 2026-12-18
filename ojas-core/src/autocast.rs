@@ -4339,13 +4339,17 @@ impl<B: Backend> BackendModule for Autocast<B> {
 
     fn bce_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
         self.pass()?;
-        let out = self.inner.bce_loss_forward(pred, target)?;
+        let pred = self.ensure_f32(pred)?;
+        let target = self.ensure_f32(target)?;
+        let out = self.inner.bce_loss_forward(&pred, &target)?;
         Ok(self.keep_f32(out))
     }
 
     fn bce_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
         self.pass()?;
-        let out = self.inner.bce_loss_backward(pred, target)?;
+        let pred = self.ensure_f32(pred)?;
+        let target = self.ensure_f32(target)?;
+        let out = self.inner.bce_loss_backward(&pred, &target)?;
         Ok(self.keep_f32(out))
     }
 
@@ -4355,7 +4359,9 @@ impl<B: Backend> BackendModule for Autocast<B> {
         target: &Tensor,
     ) -> Result<Tensor, OjasError> {
         self.pass()?;
-        let out = self.inner.bce_with_logits_forward(logits, target)?;
+        let logits = self.ensure_f32(logits)?;
+        let target = self.ensure_f32(target)?;
+        let out = self.inner.bce_with_logits_forward(&logits, &target)?;
         Ok(self.keep_f32(out))
     }
 
@@ -4365,7 +4371,9 @@ impl<B: Backend> BackendModule for Autocast<B> {
         target: &Tensor,
     ) -> Result<Tensor, OjasError> {
         self.pass()?;
-        let out = self.inner.bce_with_logits_backward(logits, target)?;
+        let logits = self.ensure_f32(logits)?;
+        let target = self.ensure_f32(target)?;
+        let out = self.inner.bce_with_logits_backward(&logits, &target)?;
         Ok(self.keep_f32(out))
     }
 
@@ -4860,6 +4868,115 @@ mod tests {
     impl BackendInt for Rec {}
 
     impl BackendModule for Rec {
+        fn bce_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+            const OP: &str = "bce_loss_forward";
+            for t in [pred, target] {
+                if t.dtype() != DType::F32 {
+                    return Err(OjasError::Dtype {
+                        op: OP,
+                        expected: DType::F32,
+                        got: t.dtype(),
+                    });
+                }
+            }
+            let p = pred.f32_slice()?;
+            let y = target.f32_slice()?;
+            let mut sum = 0.0f64;
+            for (&pv, &yv) in p.iter().zip(y.iter()) {
+                let pd = f64::from(pv);
+                let yd = f64::from(yv);
+                sum += -(yd * crate::ln_f64(pd) + (1.0 - yd) * crate::ln_f64(1.0 - pd));
+            }
+            Tensor::from_f32(&[(sum / p.len() as f64) as f32], &[1], &self.budget)
+        }
+
+        fn bce_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+            const OP: &str = "bce_loss_backward";
+            for t in [pred, target] {
+                if t.dtype() != DType::F32 {
+                    return Err(OjasError::Dtype {
+                        op: OP,
+                        expected: DType::F32,
+                        got: t.dtype(),
+                    });
+                }
+            }
+            let p = pred.f32_slice()?;
+            let y = target.f32_slice()?;
+            let inv_n = 1.0f64 / p.len() as f64;
+            let grad: Vec<f32> = p
+                .iter()
+                .zip(y.iter())
+                .map(|(&pv, &yv)| {
+                    let pd = f64::from(pv);
+                    let yd = f64::from(yv);
+                    (((pd - yd) / (pd * (1.0 - pd))) * inv_n) as f32
+                })
+                .collect();
+            Tensor::from_f32(&grad, pred.shape(), &self.budget)
+        }
+
+        fn bce_with_logits_forward(
+            &self,
+            logits: &Tensor,
+            target: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            const OP: &str = "bce_with_logits_forward";
+            for t in [logits, target] {
+                if t.dtype() != DType::F32 {
+                    return Err(OjasError::Dtype {
+                        op: OP,
+                        expected: DType::F32,
+                        got: t.dtype(),
+                    });
+                }
+            }
+            let x = logits.f32_slice()?;
+            let y = target.f32_slice()?;
+            let mut sum = 0.0f64;
+            for (&xv, &yv) in x.iter().zip(y.iter()) {
+                let xd = f64::from(xv);
+                let yd = f64::from(yv);
+                sum += xd.max(0.0) - xd * yd + crate::log1p_f64(crate::exp_f64(-xd.abs()));
+            }
+            Tensor::from_f32(&[(sum / x.len() as f64) as f32], &[1], &self.budget)
+        }
+
+        fn bce_with_logits_backward(
+            &self,
+            logits: &Tensor,
+            target: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            const OP: &str = "bce_with_logits_backward";
+            for t in [logits, target] {
+                if t.dtype() != DType::F32 {
+                    return Err(OjasError::Dtype {
+                        op: OP,
+                        expected: DType::F32,
+                        got: t.dtype(),
+                    });
+                }
+            }
+            let x = logits.f32_slice()?;
+            let y = target.f32_slice()?;
+            let inv_n = 1.0f64 / x.len() as f64;
+            let grad: Vec<f32> = x
+                .iter()
+                .zip(y.iter())
+                .map(|(&xv, &yv)| {
+                    let xd = f64::from(xv);
+                    let sig = if xd >= 0.0 {
+                        1.0 / (1.0 + crate::exp_f64(-xd))
+                    } else {
+                        let e = crate::exp_f64(xd);
+                        e / (1.0 + e)
+                    };
+                    ((sig - f64::from(yv)) * inv_n) as f32
+                })
+                .collect();
+            Tensor::from_f32(&grad, logits.shape(), &self.budget)
+        }
+
         fn embedding_forward(
             &self,
             table: &Tensor,
@@ -7289,6 +7406,60 @@ mod tests {
             assert_eq!(emitted.dtype(), DType::F32);
             assert_eq!(emitted.compute_tag(), COMPUTE_F32);
             assert_eq!(emitted.to_f32_vec().unwrap(), vals);
+        }
+    }
+
+    #[test]
+    fn bce_ops_widen_autocast_bf16_and_f16_inputs_to_f32() {
+        let budget = Budget::new(1 << 20);
+        let pred_f32 = Tensor::from_f32(&[0.25, 0.75, 0.5, 0.125], &[4], &budget).unwrap();
+        let logits_f32 = Tensor::from_f32(&[-1.5, 0.0, 0.5, 2.0], &[4], &budget).unwrap();
+        let target_f32 = Tensor::from_f32(&[0.0, 1.0, 0.5, 0.75], &[4], &budget).unwrap();
+
+        for (mode, tag) in [
+            (AutocastMode::Bf16, COMPUTE_BF16),
+            (AutocastMode::F16, COMPUTE_F16),
+        ] {
+            let rec = match mode {
+                AutocastMode::Bf16 => Rec::new(budget.clone()).with_native_bf16_compute(),
+                AutocastMode::F16 => Rec::new(budget.clone()).with_native_f16_compute(),
+                _ => unreachable!(),
+            };
+            let ac = Autocast::new(rec);
+            let _guard = ac.autocast_region(mode).unwrap();
+
+            let (pred_h, logits_h, target_h) = match mode {
+                AutocastMode::Bf16 => (
+                    ac.to_bf16(&pred_f32).unwrap(),
+                    ac.to_bf16(&logits_f32).unwrap(),
+                    ac.to_bf16(&target_f32).unwrap(),
+                ),
+                AutocastMode::F16 => (
+                    ac.to_f16(&pred_f32).unwrap(),
+                    ac.to_f16(&logits_f32).unwrap(),
+                    ac.to_f16(&target_f32).unwrap(),
+                ),
+                _ => unreachable!(),
+            };
+            pred_h.set_compute_tag(tag);
+            logits_h.set_compute_tag(tag);
+            target_h.set_compute_tag(tag);
+
+            let loss = ac.bce_loss_forward(&pred_h, &target_h).unwrap();
+            assert_eq!(loss.dtype(), DType::F32);
+            assert_eq!(loss.compute_tag(), COMPUTE_F32);
+
+            let grad = ac.bce_loss_backward(&pred_h, &target_h).unwrap();
+            assert_eq!(grad.dtype(), DType::F32);
+            assert_eq!(grad.compute_tag(), COMPUTE_F32);
+
+            let loss_logits = ac.bce_with_logits_forward(&logits_h, &target_h).unwrap();
+            assert_eq!(loss_logits.dtype(), DType::F32);
+            assert_eq!(loss_logits.compute_tag(), COMPUTE_F32);
+
+            let grad_logits = ac.bce_with_logits_backward(&logits_h, &target_h).unwrap();
+            assert_eq!(grad_logits.dtype(), DType::F32);
+            assert_eq!(grad_logits.compute_tag(), COMPUTE_F32);
         }
     }
 }

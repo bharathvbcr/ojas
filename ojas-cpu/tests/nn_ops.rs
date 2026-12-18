@@ -428,3 +428,150 @@ fn new_ops_domain_and_shape_refusals() {
         })
     ));
 }
+
+#[test]
+fn bce_ops_match_golden_u32_bits_and_are_thread_count_invariant() {
+    let b = Budget::new(64 << 20);
+
+    // Deterministic inputs covering interior probabilities, non-singular
+    // boundaries (0.0 with 0.0, 1.0 with 1.0), and extreme logits.
+    let pred_fwd = Tensor::from_f32(&[0.2, 0.8, 0.5, 0.125, 0.0, 1.0], &[6], &b).unwrap();
+    let target_fwd = Tensor::from_f32(&[0.0, 1.0, 0.5, 0.75, 0.0, 1.0], &[6], &b).unwrap();
+
+    let pred_bwd = Tensor::from_f32(&[0.2, 0.8, 0.5, 0.125], &[4], &b).unwrap();
+    let target_bwd = Tensor::from_f32(&[0.0, 1.0, 0.5, 0.75], &[4], &b).unwrap();
+
+    let logits = Tensor::from_f32(&[-80.0, -1.5, 0.0, 1.5, 80.0, 0.25], &[6], &b).unwrap();
+    let target_logits = Tensor::from_f32(&[0.0, 0.25, 0.5, 0.75, 1.0, 1.0], &[6], &b).unwrap();
+
+    // Independent pure-f64 reference using ojas_core exact helpers so every
+    // platform (Linux/macOS, x86_64/aarch64) produces the exact same u32 bits.
+    let expected_bce_fwd = {
+        let ps = [0.2f32, 0.8, 0.5, 0.125, 0.0, 1.0];
+        let ts = [0.0f32, 1.0, 0.5, 0.75, 0.0, 1.0];
+        let mut sum = 0.0f64;
+        for (&p, &t) in ps.iter().zip(&ts) {
+            let pd = f64::from(p);
+            let td = f64::from(t);
+            let t1 = if td == 0.0 {
+                0.0
+            } else {
+                td * ojas_core::ln_f64(pd)
+            };
+            let t2 = if td == 1.0 {
+                0.0
+            } else {
+                (1.0 - td) * ojas_core::ln_f64(1.0 - pd)
+            };
+            sum += -(t1 + t2);
+        }
+        vec![((sum / ps.len() as f64) as f32).to_bits()]
+    };
+    let expected_bce_bwd: Vec<u32> = [0.2f32, 0.8, 0.5, 0.125]
+        .iter()
+        .zip(&[0.0f32, 1.0, 0.5, 0.75])
+        .map(|(&p, &t)| {
+            let pd = f64::from(p);
+            let td = f64::from(t);
+            ((((pd - td) / (pd * (1.0 - pd))) * 0.25) as f32).to_bits()
+        })
+        .collect();
+    let expected_logits_fwd = {
+        let xs = [-80.0f32, -1.5, 0.0, 1.5, 80.0, 0.25];
+        let ts = [0.0f32, 0.25, 0.5, 0.75, 1.0, 1.0];
+        let mut sum = 0.0f64;
+        for (&x, &t) in xs.iter().zip(&ts) {
+            let xd = f64::from(x);
+            let td = f64::from(t);
+            sum += xd.max(0.0) - xd * td + ojas_core::log1p_f64(ojas_core::exp_f64(-xd.abs()));
+        }
+        vec![((sum / xs.len() as f64) as f32).to_bits()]
+    };
+    let expected_logits_bwd: Vec<u32> = [-80.0f32, -1.5, 0.0, 1.5, 80.0, 0.25]
+        .iter()
+        .zip(&[0.0f32, 0.25, 0.5, 0.75, 1.0, 1.0])
+        .map(|(&x, &t)| {
+            let xd = f64::from(x);
+            let sig = if xd >= 0.0 {
+                1.0 / (1.0 + ojas_core::exp_f64(-xd))
+            } else {
+                let e = ojas_core::exp_f64(xd);
+                e / (1.0 + e)
+            };
+            (((sig - f64::from(t)) * (1.0 / 6.0)) as f32).to_bits()
+        })
+        .collect();
+
+    // Pinned IEEE-754 golden u32 vectors (verified cross-platform exact).
+    const GOLDEN_BCE_FWD: [u32; 1] = [0x3ee9_2a27];
+    const GOLDEN_BCE_BWD: [u32; 4] = [0x3ea0_0000, 0xbea0_0000, 0x0000_0000, 0xbfb6_db6e];
+    const GOLDEN_LOGITS_FWD: [u32; 1] = [0x3ece_ab80];
+    const GOLDEN_LOGITS_BWD: [u32; 6] = [
+        0x047f_e64e,
+        0xbc38_85fc,
+        0x0000_0000,
+        0x3c38_85fc,
+        0x0000_0000,
+        0xbd95_719a,
+    ];
+
+    assert_eq!(expected_bce_fwd, GOLDEN_BCE_FWD);
+    assert_eq!(expected_bce_bwd, GOLDEN_BCE_BWD);
+    assert_eq!(expected_logits_fwd, GOLDEN_LOGITS_FWD);
+    assert_eq!(expected_logits_bwd, GOLDEN_LOGITS_BWD);
+
+    for threads in [1usize, 2, 4] {
+        let be = cpu(threads);
+        assert_eq!(
+            bits(&be.bce_loss_forward(&pred_fwd, &target_fwd).unwrap()),
+            GOLDEN_BCE_FWD,
+            "bce_loss_forward mismatch at {threads} threads"
+        );
+        assert_eq!(
+            bits(&be.bce_loss_backward(&pred_bwd, &target_bwd).unwrap()),
+            GOLDEN_BCE_BWD,
+            "bce_loss_backward mismatch at {threads} threads"
+        );
+        assert_eq!(
+            bits(&be.bce_with_logits_forward(&logits, &target_logits).unwrap()),
+            GOLDEN_LOGITS_FWD,
+            "bce_with_logits_forward mismatch at {threads} threads"
+        );
+        assert_eq!(
+            bits(
+                &be.bce_with_logits_backward(&logits, &target_logits)
+                    .unwrap()
+            ),
+            GOLDEN_LOGITS_BWD,
+            "bce_with_logits_backward mismatch at {threads} threads"
+        );
+    }
+
+    // Large tensor (> CHUNK = 16384) to exercise parallel chunking across threads.
+    let n = 40_000usize;
+    let large_p_vals: Vec<f32> = Tensor::rand_seeded(&[n], 303, 1, &b)
+        .unwrap()
+        .to_f32_vec()
+        .unwrap()
+        .into_iter()
+        .map(|v| 0.05 + 0.9 * v)
+        .collect();
+    let large_p = Tensor::from_f32(&large_p_vals, &[n], &b).unwrap();
+    let large_t = Tensor::rand_seeded(&[n], 303, 2, &b).unwrap();
+    let large_x = Tensor::randn_seeded(&[n], 303, 3, &b).unwrap();
+
+    let run_large = |threads: usize| {
+        let be = cpu(threads);
+        (
+            bits(&be.bce_loss_forward(&large_p, &large_t).unwrap()),
+            bits(&be.bce_loss_backward(&large_p, &large_t).unwrap()),
+            bits(&be.bce_with_logits_forward(&large_x, &large_t).unwrap()),
+            bits(&be.bce_with_logits_backward(&large_x, &large_t).unwrap()),
+        )
+    };
+    let r1 = run_large(1);
+    let r2 = run_large(2);
+    let r4 = run_large(4);
+    assert_eq!(r1, r2, "large BCE 1 vs 2 threads differed");
+    assert_eq!(r1, r4, "large BCE 1 vs 4 threads differed");
+}
