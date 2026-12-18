@@ -11,9 +11,11 @@ use ojas_train::lappi::recipe::OptimizerRecipe;
 use ojas_train::lappi::run_control::{cursor_digest, MonotonicClock, WallClockCap};
 use ojas_train::lappi::schedule::LrSchedule;
 use ojas_train::lappi::step::{
-    AdamWHyper, BankMode, HiddenGrad, ParamSpec, SequenceJob, StepError, StepProvider,
+    AdamWConfig, BankMode, HiddenGrad, ParamSpec, SequenceJob, StepError, StepProvider,
 };
-use ojas_train::lappi::trainer::{train, Hooks, Objective, ResumeState, TrainConfig, TrainError};
+use ojas_train::lappi::trainer::{
+    train, Hooks, LappiTrainConfig, Objective, ResumeState, TrainError,
+};
 
 struct CountingBatches {
     cursor: u64,
@@ -49,8 +51,8 @@ impl Iterator for CountingBatches {
     }
 }
 
-fn make_config(total_steps: u64, grad_accum: u32, seed: u64) -> TrainConfig {
-    TrainConfig {
+fn make_config(total_steps: u64, grad_accum: u32, seed: u64) -> LappiTrainConfig {
+    LappiTrainConfig {
         schedule: LrSchedule::new(1e-2, total_steps, 1, 1e-3).expect("schedule"),
         cap: WallClockCap::new(3600.0).expect("cap"),
         grad_accum,
@@ -303,7 +305,7 @@ impl StepProvider for RecordingProvider {
     }
     fn adamw_step(
         &mut self,
-        hyper: &AdamWHyper,
+        hyper: &AdamWConfig,
         step: u64,
         lr_scale: &[f64],
         weight_decay: &[f64],

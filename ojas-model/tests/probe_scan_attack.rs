@@ -50,6 +50,13 @@ fn a_cfg_erased_override_silently_runs_the_trait_default() {
             { self, self.0, none, all_but_sigmoid, module}
         );
     }
+
+    impl<B: Backend> ojas_core::BackendOptim for Erased<B> {
+        ojas_core::with_backend_methods!(
+            forward_backend_methods,
+            { self, self.0, none, all_but_sigmoid, optim}
+        );
+    }
     let cpu = CpuBackend::new(Budget::new(1 << 20));
     let x = Tensor::from_f32(&[0.0, 1.0], &[2], cpu.budget()).unwrap();
     assert!(cpu.sigmoid_forward(&x).is_ok());

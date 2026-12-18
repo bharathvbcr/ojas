@@ -55,8 +55,8 @@ fn over_ceiling(request: usize, added: usize) -> bool {
     if ceiling == NO_HEAP_CEILING {
         return false;
     }
-    // Atomic loads only: this allocates nothing.
-    let live = gusset::get_alloc_stats().live_bytes as u64;
+    // Atomic load only: this allocates nothing and never calls external hooks.
+    let live = gusset::host_live_bytes() as u64;
     live.saturating_add(added as u64) > ceiling
 }
 
@@ -195,6 +195,15 @@ pub unsafe extern "C" fn ojas_set_model_root(ptr: *const u8, len: usize) -> i32 
     }
 }
 
+fn external_memory_stats() -> gusset::ExternalMemoryStats {
+    let stats = ojas_capi::device_memory_stats();
+    gusset::ExternalMemoryStats {
+        device_live_bytes: usize::try_from(stats.device_live_bytes).unwrap_or(usize::MAX),
+        unified_device_bytes: usize::try_from(stats.unified_device_bytes).unwrap_or(usize::MAX),
+        parked_drops: stats.parked_drops,
+    }
+}
+
 /// Registers ojas's opcode handlers on the first successful call.
 ///
 /// Registers only ojas's opcodes via `gusset::register_engine`, leaving
@@ -208,6 +217,7 @@ pub extern "C" fn ojas_engine_init() -> i32 {
         ojas_capi::register_plugin_loader(Arc::new(plugin_dl::DlPluginLoader));
         match ojas_capi::install_engine() {
             Ok(()) => {
+                gusset::set_external_memory_hook(Some(external_memory_stats));
                 ojas_capi::clear_last_error();
                 0
             }
@@ -496,24 +506,6 @@ mod tests {
         ojas_capi::clear_last_error();
     }
 
-    /// Every opcode `ojas_engine_init` installs.
-    const OPCODES: [u32; 14] = [
-        ojas_capi::OP_LOAD,
-        ojas_capi::OP_GENERATE,
-        ojas_capi::OP_FREE,
-        ojas_capi::OP_NEW,
-        ojas_capi::OP_TRAIN_OPEN,
-        ojas_capi::OP_TRAIN_STEP,
-        ojas_capi::OP_SAVE,
-        ojas_capi::OP_RESUME,
-        ojas_capi::OP_TOKENIZER,
-        ojas_capi::OP_TOKENIZE,
-        ojas_capi::OP_SAMPLE,
-        ojas_capi::OP_INSPECT,
-        ojas_capi::OP_SET_MEMORY_CEILING,
-        ojas_capi::OP_SYSTEM_PROFILE,
-    ];
-
     /// `opcode` is registered with gusset, found by asking to register it: a
     /// duplicate is refused and the first handler stays.
     fn is_registered(opcode: u32) -> bool {
@@ -547,7 +539,7 @@ mod tests {
         // A handler registered before the first init, on an opcode ojas does
         // not use, must survive startup.
         const PRE_EXISTING_COMPONENT: u32 = 9_998;
-        assert!(!OPCODES.contains(&PRE_EXISTING_COMPONENT));
+        assert!(!ojas_capi::engine::OPCODES.contains(&PRE_EXISTING_COMPONENT));
         assert!(
             !is_registered(PRE_EXISTING_COMPONENT),
             "the probe registers it before first init"
@@ -563,14 +555,14 @@ mod tests {
             is_registered(PRE_EXISTING_COMPONENT),
             "first init cleared a handler registered before startup"
         );
-        for op in OPCODES {
+        for op in ojas_capi::engine::OPCODES {
             assert!(is_registered(op), "opcode {op} is not installed");
         }
 
         // A handler registered after the install, on an opcode ojas does not
         // use, must outlive another init: a clear would drop it.
         const OTHER_COMPONENT: u32 = 9_999;
-        assert!(!OPCODES.contains(&OTHER_COMPONENT));
+        assert!(!ojas_capi::engine::OPCODES.contains(&OTHER_COMPONENT));
         assert!(!is_registered(OTHER_COMPONENT), "the probe registers it");
         ojas_capi::set_last_error("stale");
         assert_eq!(ojas_engine_init(), 0, "a second call");
@@ -583,7 +575,7 @@ mod tests {
             is_registered(OTHER_COMPONENT),
             "a second init cleared another component's handler"
         );
-        for op in OPCODES {
+        for op in ojas_capi::engine::OPCODES {
             assert!(is_registered(op), "opcode {op} was lost by a second init");
         }
     }
@@ -642,6 +634,10 @@ int32_t ojas_plugin_info(PluginInfo* out) {
     out->ojas_pin_len = 0;
     return 0;
 }
+uint32_t ojas_plugin_abi_fields(uint32_t* offsets, uint32_t* sizes, uint32_t cap) {
+    (void)offsets; (void)sizes; (void)cap;
+    return 20;
+}
 int32_t ojas_plugin_open(uint64_t b, uint64_t* h, uint8_t* e, size_t ec, size_t* el) { return -10; }
 int32_t ojas_plugin_rebudget(uint64_t h, uint64_t b, uint64_t* o, uint8_t* e, size_t ec, size_t* el) { return -10; }
 int32_t ojas_plugin_close(uint64_t h) { return 0; }
@@ -672,6 +668,102 @@ int32_t ojas_plugin_dispatch(uint64_t h, uint32_t op, const uint8_t* rq, size_t 
                 assert!(
                     err.contains("ABI mismatch"),
                     "expected ABI mismatch, got: {err}"
+                );
+                assert!(ojas_capi::active_cuda_plugin_info().is_none());
+
+                // Also verify that a shared library with matching ABI version
+                // (2) and struct sizes/alignments but swapped equal-width
+                // fields in PluginMemory is refused by ojas_plugin_abi_fields.
+                let swapped_c = dir.join("swapped_fields.c");
+                let swapped_so = dir.join("libswapped_fields.so");
+                let host_fields = ojas_capi::plugin_abi_field_layout();
+                let mut offsets = host_fields.offsets;
+                offsets.swap(17, 18); // swap PluginMemory.resident_bytes and pool_cache_bytes
+                let offsets_init = offsets
+                    .iter()
+                    .map(|v| v.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sizes_init = host_fields
+                    .sizes
+                    .iter()
+                    .map(|v| v.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                std::fs::write(
+                    &swapped_c,
+                    format!(
+                        r#"
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+typedef struct {{
+    uint32_t abi_version;
+    uint32_t struct_size;
+    uint32_t struct_align;
+    uint32_t device_code;
+    uint64_t capabilities;
+    uint8_t contract_hash[32];
+    uint8_t plugin_name[64];
+    uint32_t plugin_name_len;
+    uint8_t ojas_pin[64];
+    uint32_t ojas_pin_len;
+}} PluginInfo;
+int32_t ojas_plugin_info(PluginInfo* out) {{
+    if (!out) return -3;
+    memset(out, 0, sizeof(*out));
+    out->abi_version = {abi_ver};
+    out->struct_size = (uint32_t)sizeof(PluginInfo);
+    out->struct_align = (uint32_t)_Alignof(PluginInfo);
+    out->device_code = 5;
+    memcpy(out->contract_hash, "ojas-cuda-plugin-abi-v2:20261218", 32);
+    memcpy(out->plugin_name, "swapped", 7);
+    out->plugin_name_len = 7;
+    memcpy(out->ojas_pin, "deadbeef", 8);
+    out->ojas_pin_len = 8;
+    return 0;
+}}
+uint32_t ojas_plugin_abi_fields(uint32_t* offsets, uint32_t* sizes, uint32_t cap) {{
+    static const uint32_t k_offsets[20] = {{ {offsets_init} }};
+    static const uint32_t k_sizes[20] = {{ {sizes_init} }};
+    uint32_t n = cap < 20 ? cap : 20;
+    for (uint32_t i = 0; i < n; i++) {{
+        if (offsets) offsets[i] = k_offsets[i];
+        if (sizes) sizes[i] = k_sizes[i];
+    }}
+    return 20;
+}}
+int32_t ojas_plugin_open(uint64_t b, uint64_t* h, uint8_t* e, size_t ec, size_t* el) {{ return -10; }}
+int32_t ojas_plugin_rebudget(uint64_t h, uint64_t b, uint64_t* o, uint8_t* e, size_t ec, size_t* el) {{ return -10; }}
+int32_t ojas_plugin_close(uint64_t h) {{ return 0; }}
+int32_t ojas_plugin_memory_probe(uint64_t h, void* m, uint8_t* e, size_t ec, size_t* el) {{ return -10; }}
+int32_t ojas_plugin_tensor_upload(uint64_t h, uint32_t d, const size_t* s, size_t sl, const uint8_t* p, size_t pl, uint64_t* id, uint8_t* e, size_t ec, size_t* el) {{ return -10; }}
+int32_t ojas_plugin_tensor_download(uint64_t h, uint64_t id, size_t o, size_t l, uint8_t* d, size_t dc, size_t* ol, uint8_t* e, size_t ec, size_t* el) {{ return -10; }}
+int32_t ojas_plugin_tensor_free(uint64_t h, uint64_t id) {{ return 0; }}
+int32_t ojas_plugin_dispatch(uint64_t h, uint32_t op, const uint8_t* rq, size_t rql, uint8_t* rs, size_t rsc, size_t* rsl, uint8_t* e, size_t ec, size_t* el) {{ return -10; }}
+"#,
+                        abi_ver = ojas_capi::plugin::PLUGIN_ABI_VERSION,
+                    ),
+                )
+                .unwrap();
+                let st2 = std::process::Command::new("cc")
+                    .args([
+                        "-shared",
+                        "-fPIC",
+                        swapped_c.to_str().unwrap(),
+                        "-o",
+                        swapped_so.to_str().unwrap(),
+                    ])
+                    .status()
+                    .unwrap();
+                assert!(st2.success(), "cc failed on swapped_fields.c");
+                let rel_swapped = "libswapped_fields.so";
+                let rc = unsafe { ojas_set_cuda_plugin(rel_swapped.as_ptr(), rel_swapped.len()) };
+                assert_eq!(rc, -1, "swapped PluginMemory fields must be refused");
+                let err = ojas_capi::last_error();
+                assert!(
+                    err.contains("PluginMemory.resident_bytes"),
+                    "expected PluginMemory.resident_bytes mismatch, got: {err}"
                 );
                 assert!(ojas_capi::active_cuda_plugin_info().is_none());
             }
@@ -711,6 +803,27 @@ int32_t ojas_plugin_dispatch(uint64_t h, uint32_t op, const uint8_t* rq, size_t 
         ojas_clear_cuda_plugin();
         assert!(ojas_capi::active_cuda_plugin_info().is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_memory_hook_surfaces_device_stats_without_affecting_heap_ceiling() {
+        let _serial = serial();
+        assert_eq!(ojas_engine_init(), 0);
+        // `get_alloc_stats()` invokes the registered external memory hook
+        // cleanly without panicking or recursing into the allocator.
+        let stats = gusset::get_alloc_stats();
+        let dev = ojas_capi::device_memory_stats();
+        assert_eq!(
+            stats.device_live_bytes,
+            usize::try_from(dev.device_live_bytes).unwrap_or(usize::MAX)
+        );
+        assert_eq!(
+            stats.unified_device_bytes,
+            usize::try_from(dev.unified_device_bytes).unwrap_or(usize::MAX)
+        );
+        assert_eq!(stats.parked_drops, dev.parked_drops);
+        // `host_live_bytes()` reads only the host heap atomic counter.
+        assert!(gusset::host_live_bytes() <= stats.peak_bytes);
     }
 
     #[test]
