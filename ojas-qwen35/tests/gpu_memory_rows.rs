@@ -1144,12 +1144,11 @@ fn provider_base_identity(path: &std::path::Path) -> BaseIdentity {
             .map(str::to_string)
     });
     let sha256 = blob.unwrap_or_else(|| open_sha256_hex(path).unwrap().1);
-    BaseIdentity {
-        file_name: path.file_name().unwrap().to_string_lossy().into_owned(),
+    BaseIdentity::single(
+        path.file_name().unwrap().to_string_lossy().into_owned(),
         sha256,
-        shards: Vec::new(),
-        quantizer: None,
-    }
+        None,
+    )
 }
 
 /// One provider step's mean cross-entropy and its two phases' device-complete
@@ -1273,18 +1272,16 @@ fn tape_provider(snap: &Snapshot, ids: &[u32], mut r: Row, clip: bool) -> Row {
         (targets, adapters)
     };
     r.num("adapter_sites", targets.len() as u64);
-    let open_cfg = OpenConfig {
+    let open_cfg = OpenConfig::new(
         spec,
-        prefix: cfg.tower_prefix.clone(),
-        base_id: provider_base_identity(&weights),
-        base_path: weights,
-        base_file: None,
-        linears: DType::Bf16,
-        table: DType::Bf16,
-        widest: n,
-        chunk: DEFAULT_CE_CHUNK,
-        activations: checkpoint,
-    };
+        cfg.tower_prefix.clone(),
+        weights,
+        provider_base_identity(&weights),
+        n,
+    )
+    .with_linears(DType::Bf16)
+    .with_table(DType::Bf16)
+    .with_activations(checkpoint);
     let hooks = DeviceHooks {
         freeze: Some(Box::new(|b: &MetalBackend, t: &Tensor| b.freeze_checked(t))),
         rebind: Some(Box::new(|b: &MetalBackend, budget: Budget| {

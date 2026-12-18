@@ -517,6 +517,7 @@ pub struct ShardDigest {
 /// file's name and sha256 together with an ordered manifest of every shard's
 /// file name and sha256 (`shards` non-empty, sorted by `file_name`), plus the
 /// optional quantizer record.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BaseIdentity {
     /// The base file's own name (no directory), recorded beside its hash.
@@ -548,6 +549,34 @@ impl BaseIdentity {
             shards: Vec::new(),
             quantizer,
         }
+    }
+
+    /// Convenience constructor for a sharded base checkpoint (`model.safetensors.index.json`
+    /// plus its ordered shard manifest).
+    pub fn sharded(
+        file_name: impl Into<String>,
+        sha256: impl Into<String>,
+        shards: Vec<ShardDigest>,
+        quantizer: Option<QuantizerRecord>,
+    ) -> Self {
+        Self {
+            file_name: file_name.into(),
+            sha256: sha256.into(),
+            shards,
+            quantizer,
+        }
+    }
+
+    /// Replace the shard manifest (`shards`).
+    pub fn with_shards(mut self, shards: Vec<ShardDigest>) -> Self {
+        self.shards = shards;
+        self
+    }
+
+    /// Set or clear the optional quantizer record (`quantizer`).
+    pub fn with_quantizer(mut self, quantizer: Option<QuantizerRecord>) -> Self {
+        self.quantizer = quantizer;
+        self
     }
 
     /// Compute the [`BaseIdentity`] of a single `.safetensors` file, a
@@ -1818,12 +1847,7 @@ pub fn read_adapter_checkpoint(
             rng_state,
             consumed_digest,
         },
-        base: BaseIdentity {
-            file_name: expected.base.file_name.clone(),
-            sha256: expected.base.sha256.clone(),
-            shards: expected.base.shards.clone(),
-            quantizer: expected.base.quantizer.clone(),
-        },
+        base: expected.base.clone(),
         entries,
     })
 }
@@ -1958,10 +1982,7 @@ mod tests {
         assert_eq!(back.base, base_id);
 
         // Index without shard manifest is still refused as ShardedBase.
-        let no_manifest = BaseIdentity {
-            shards: Vec::new(),
-            ..base_id.clone()
-        };
+        let no_manifest = base_id.clone().with_shards(Vec::new());
         assert!(matches!(
             verify_base_checkpoint(&index_path, &no_manifest),
             Err(AdapterError::ShardedBase { .. })

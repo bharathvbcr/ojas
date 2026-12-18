@@ -69,12 +69,7 @@ fn checkpoint(step: u64) -> AdapterCheckpoint {
             rng_state: vec![1, 2, 3, 4],
             consumed_digest: "00ff".repeat(4),
         },
-        base: BaseIdentity {
-            file_name: "model.safetensors".to_string(),
-            sha256: BASE.to_string(),
-            shards: Vec::new(),
-            quantizer: None,
-        },
+        base: BaseIdentity::single("model.safetensors".to_string(), BASE.to_string(), None),
         entries: vec![
             entry("m.lora_A.weight", &[4, 3], 0),
             entry("m.lora_B.weight", &[2, 4], 1),

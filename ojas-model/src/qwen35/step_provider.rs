@@ -264,6 +264,7 @@ impl<B> Default for DeviceHooks<B> {
 
 /// What both constructors need: the base, the shape of a run and its memory
 /// policy.
+#[non_exhaustive]
 #[derive(Clone, Debug)]
 pub struct OpenConfig {
     /// Spec (`spec`).
@@ -291,6 +292,63 @@ pub struct OpenConfig {
     pub chunk: CeChunk,
     /// Activations (`activations`).
     pub activations: ActivationCheckpoint,
+}
+
+impl OpenConfig {
+    /// Construct an [`OpenConfig`] with the required base and sequence-width
+    /// parameters and safe defaults for optional fields (`base_file: None`,
+    /// `linears: DType::F32`, `table: DType::F32`, `chunk: DEFAULT_CE_CHUNK`,
+    /// `activations: ActivationCheckpoint::Off`).
+    pub fn new(
+        spec: Qwen35Spec,
+        prefix: impl Into<String>,
+        base_path: impl Into<PathBuf>,
+        base_id: BaseIdentity,
+        widest: usize,
+    ) -> Self {
+        Self {
+            spec,
+            prefix: prefix.into(),
+            base_path: base_path.into(),
+            base_file: None,
+            base_id,
+            linears: DType::F32,
+            table: DType::F32,
+            widest,
+            chunk: crate::DEFAULT_CE_CHUNK,
+            activations: ActivationCheckpoint::Off,
+        }
+    }
+
+    /// Attach a pre-opened, pre-hashed base file handle (`base_file`).
+    pub fn with_base_file(mut self, base_file: Arc<HashedFile>) -> Self {
+        self.base_file = Some(base_file);
+        self
+    }
+
+    /// Set the storage dtype of the linear weights (`linears`).
+    pub fn with_linears(mut self, linears: DType) -> Self {
+        self.linears = linears;
+        self
+    }
+
+    /// Set the storage dtype of the tied embedding table (`table`).
+    pub fn with_table(mut self, table: DType) -> Self {
+        self.table = table;
+        self
+    }
+
+    /// Set the cross-entropy chunk policy (`chunk`).
+    pub fn with_chunk(mut self, chunk: CeChunk) -> Self {
+        self.chunk = chunk;
+        self
+    }
+
+    /// Set the activation checkpointing policy (`activations`).
+    pub fn with_activations(mut self, activations: ActivationCheckpoint) -> Self {
+        self.activations = activations;
+        self
+    }
 }
 
 /// The adapters of a LoRA run.

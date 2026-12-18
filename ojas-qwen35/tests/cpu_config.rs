@@ -7,8 +7,7 @@
 //! against the snapshot. Every refusal below mutates that text and first
 //! asserts the mutation happened, so no case passes vacuously.
 
-#![cfg(target_os = "macos")]
-
+use ojas_qwen35::config::MAX_HIDDEN_LAYERS;
 use ojas_qwen35::{LayerKind, Qwen35Error, Qwen35TextConfig};
 
 const REAL: &str = include_str!("fixtures/qwen35_2b_base_config.json");
@@ -435,4 +434,45 @@ fn the_value_head_refusal_does_not_blame_tessl_for_a_missing_grouping() {
     ] {
         assert!(msg.contains(needle), "{msg:?} lacks {needle:?}");
     }
+}
+
+#[test]
+fn unbounded_num_hidden_layers_is_refused_before_allocating() {
+    // Strip layer_types so the parser would fall back to `(0..n_layers).map(...).collect()`.
+    let start = REAL.find("\"layer_types\": [").unwrap();
+    let end = REAL[start..].find("],").unwrap() + start + 2;
+    let without_layer_types = format!("{}{}", &REAL[..start], &REAL[end..]);
+    assert!(!without_layer_types.contains("\"layer_types\""));
+
+    // Huge u32::MAX must be refused without OOM.
+    let huge = without_layer_types.replacen(
+        "\"num_hidden_layers\": 24",
+        &format!("\"num_hidden_layers\": {}", u32::MAX),
+        1,
+    );
+    assert_ne!(huge, without_layer_types);
+    refused(&huge, "exceeds maximum supported");
+
+    // Just over MAX_HIDDEN_LAYERS must also be refused.
+    let over = without_layer_types.replacen(
+        "\"num_hidden_layers\": 24",
+        &format!("\"num_hidden_layers\": {}", MAX_HIDDEN_LAYERS + 1),
+        1,
+    );
+    assert_ne!(over, without_layer_types);
+    refused(&over, "exceeds maximum supported");
+}
+
+#[test]
+fn rms_norm_eps_f32_underflow_and_overflow_are_refused() {
+    // 1e-50 is finite and positive in f64, but underflows to 0.0_f32 in tape_spec().
+    refused(
+        &mutate("\"rms_norm_eps\": 1e-06", "\"rms_norm_eps\": 1e-50"),
+        "rms_norm_eps",
+    );
+    // 1e40 is finite and positive in f64, but overflows to inf_f32 in tape_spec().
+    refused(
+        &mutate("\"rms_norm_eps\": 1e-06", "\"rms_norm_eps\": 1e40"),
+        "rms_norm_eps",
+    );
 }

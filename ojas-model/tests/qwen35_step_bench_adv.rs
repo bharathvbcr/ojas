@@ -8,12 +8,10 @@ mod qwen35_common;
 
 use std::time::Instant;
 
-use ojas_core::DType;
 use ojas_cpu::CpuBackend;
 use ojas_io::sha256::open_sha256_hex;
 use ojas_model::qwen35::adapters::BaseIdentity;
 use ojas_model::qwen35::{DeviceHooks, LoraInit, OpenConfig, TapeStepProvider};
-use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
 use ojas_train::lappi::step::{AdamWHyper, BankMode, RowTargets, SequenceJob, StepProvider};
 use qwen35_common::lora::*;
 use qwen35_common::*;
@@ -21,12 +19,11 @@ use qwen35_common::*;
 const REPS: usize = 40;
 
 fn identity(base: &std::path::Path) -> BaseIdentity {
-    BaseIdentity {
-        file_name: "model.safetensors".to_string(),
-        sha256: open_sha256_hex(base).unwrap().1,
-        shards: Vec::new(),
-        quantizer: None,
-    }
+    BaseIdentity::single(
+        "model.safetensors".to_string(),
+        open_sha256_hex(base).unwrap().1,
+        None,
+    )
 }
 
 fn feed(p: &mut TapeStepProvider<CpuBackend>, salt: usize) {
@@ -56,18 +53,13 @@ fn feed(p: &mut TapeStepProvider<CpuBackend>, salt: usize) {
 #[test]
 fn bench_one_step() {
     let base = dir().join("model.safetensors");
-    let cfg = OpenConfig {
-        spec: spec(),
-        prefix: PREFIX.to_string(),
-        base_path: base.clone(),
-        base_file: None,
-        base_id: identity(&base),
-        linears: DType::F32,
-        table: DType::F32,
-        widest: 16,
-        chunk: DEFAULT_CE_CHUNK,
-        activations: ActivationCheckpoint::Off,
-    };
+    let cfg = OpenConfig::new(
+        spec(),
+        PREFIX.to_string(),
+        base.clone(),
+        identity(&base),
+        16,
+    );
     let init = LoraInit {
         config: config(),
         targets: targets(),

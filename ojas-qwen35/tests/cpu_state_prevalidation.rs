@@ -5,8 +5,6 @@
 //! shard of a later kind, a wrong dtype in a later kind, and a file cut short
 //! after the index was read (which fails the read, not the process).
 
-#![cfg(target_os = "macos")]
-
 use std::path::{Path, PathBuf};
 
 use ojas_io::{write_safetensors, SafeTensors, StDtype, TensorOut};
