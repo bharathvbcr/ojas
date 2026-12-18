@@ -280,6 +280,24 @@ pub enum KernelKind {
     RowSoftmaxForward,
     /// Row-wise softmax backward (`dx = y * (g - dot(g, y))`).
     RowSoftmaxBackward,
+    /// Numerically stable row-wise log-softmax forward (`[rows, cols] -> [rows, cols]`).
+    RowLogSoftmaxForward,
+    /// Row-wise log-softmax backward (`dx = g - exp(y) * sum(g)`).
+    RowLogSoftmaxBackward,
+    /// Two-stage chunked NLL loss forward over `log_probs` `[rows, cols]` and `u32` `targets` `[rows]`.
+    NllLossForward,
+    /// NLL loss backward scattering `scale` to `[r, targets[r]]` and zero elsewhere.
+    NllLossBackward,
+    /// Configurable BCE forward (`pos_weight`, `weight`, `mask`, and `Mean`/`Sum`/`None` reduction).
+    BceOptsForward {
+        /// When `true`, inputs are logits; when `false`, inputs are probabilities in `[0, 1]`.
+        from_logits: bool,
+    },
+    /// Configurable BCE backward (`pos_weight`, `weight`, `mask`, optional `grad_output`).
+    BceOptsBackward {
+        /// When `true`, inputs are logits; when `false`, inputs are probabilities in `[0, 1]`.
+        from_logits: bool,
+    },
 }
 
 /// Complete declarative specification of one kernel.
