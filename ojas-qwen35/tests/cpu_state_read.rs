@@ -6,8 +6,6 @@
 //! ragged tail, so a decode that drops, reorders or canonicalizes any of them
 //! fails.
 
-#![cfg(target_os = "macos")]
-
 use std::path::PathBuf;
 
 use ojas_qwen35::state::{plan_shards, write_kind};

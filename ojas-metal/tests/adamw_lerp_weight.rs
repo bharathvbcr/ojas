@@ -20,7 +20,7 @@
 mod common;
 
 use common::*;
-use ojas_core::{AdamWConfig, BackendCore, BackendModule, Budget, Numerics};
+use ojas_core::{AdamWConfig, BackendCore, BackendOptim, Budget, Numerics};
 use ojas_cpu::CpuBackend;
 
 /// `beta1` values around both branches and both f32 ties: the weight

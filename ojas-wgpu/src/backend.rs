@@ -1395,11 +1395,17 @@ impl WgpuBackend {
     /// cannot say fails the call with its error.
     fn refused(&self, err: OjasError, held: u64) -> OjasError {
         match err {
-            OjasError::CapacityExceeded { requested, cap, .. } => match self.budget.live_bytes() {
+            OjasError::CapacityExceeded {
+                requested,
+                cap,
+                detail,
+                ..
+            } => match self.budget.live_bytes() {
                 Ok(live) => OjasError::CapacityExceeded {
                     requested,
                     cap,
                     live: live.saturating_sub(held),
+                    detail,
                 },
                 Err(broken) => broken,
             },
