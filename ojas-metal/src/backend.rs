@@ -2683,6 +2683,7 @@ fn attn_extra(op: &'static str, dims: &AttentionDims, scale: Option<f32>) -> Res
         scale: attention_scale(u32_dim(op, dims.head_dim)?, scale)?,
         radius: dims.radius.map_or(Ok(0), |r| u32_dim(op, r))?,
         dead_rows: dims.key_lens && dims.q_len == dims.kv_len,
+        allow_neg_inf_bias: dims.allow_neg_inf_bias,
     })
 }
 

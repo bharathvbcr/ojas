@@ -268,10 +268,12 @@ impl CpuBackend {
         let qkv = wide.each_ref().map(Wide::values);
         let bias = opts
             .bias
-            .map(|b| matmul_operands(op, exec, &self.budget, [b]))
+            .map(|b| {
+                crate::validate::bias_operand(op, exec, &self.budget, b, opts.allow_neg_inf_bias)
+            })
             .transpose()?;
         let extras = Extras {
-            bias: bias.as_ref().map(|[b]| b.values()),
+            bias: bias.as_ref().map(Wide::values),
             key_lens: opts.key_lens.map(|t| u32_values(op, t)).transpose()?,
             cu_seqlens: opts.cu_seqlens,
         };
@@ -1848,10 +1850,12 @@ impl BackendModule for CpuBackend {
         let ins = wide.each_ref().map(Wide::values);
         let bias = opts
             .bias
-            .map(|b| matmul_operands(OP, exec, &self.budget, [b]))
+            .map(|b| {
+                crate::validate::bias_operand(OP, exec, &self.budget, b, opts.allow_neg_inf_bias)
+            })
             .transpose()?;
         let extras = Extras {
-            bias: bias.as_ref().map(|[b]| b.values()),
+            bias: bias.as_ref().map(Wide::values),
             key_lens: opts.key_lens.map(|t| u32_values(OP, t)).transpose()?,
             cu_seqlens: opts.cu_seqlens,
         };
@@ -3057,6 +3061,29 @@ impl BackendModule for CpuBackend {
             [q, k_cache, v_cache],
             kv_len,
             window,
+        )
+    }
+
+    fn cached_attention_forward_with_bias(
+        &self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        kv_len: usize,
+        window: Option<usize>,
+        bias: Option<&Tensor>,
+        allow_neg_inf_bias: bool,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "cached_attention_forward_with_bias";
+        crate::kv::cached_attention_forward_with_bias(
+            OP,
+            &self.budget,
+            self.exec(),
+            [q, k_cache, v_cache],
+            kv_len,
+            window,
+            bias,
+            allow_neg_inf_bias,
         )
     }
 

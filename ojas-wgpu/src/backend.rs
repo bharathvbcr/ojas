@@ -584,6 +584,7 @@ const ADD_BWD: Kernel = k(Pointwise, "add_bwd", &[R(2), R(3), R(4), W(6), W(7)])
 const ADD_INPLACE: Kernel = k(Pointwise, "add_inplace", &[R(2), W(6)]);
 const SCALE_K: Kernel = k(Pointwise, "scale", &[R(2), W(6)]);
 const CHECK_FINITE: Kernel = k(Pointwise, "check_finite", &[R(2)]);
+const CHECK_BIAS_NEG_INF: Kernel = k(Pointwise, "check_bias_neg_inf", &[R(2)]);
 const CHECK_FINITE_BF16: Kernel = k(Pointwise, "check_finite_bf16", &[R(8)]);
 const VR_FWD: Kernel = k(Pointwise, "vr_fwd", &[R(2), R(3), R(4), W(6)]);
 const VR_BWD: Kernel = k(Pointwise, "vr_bwd", &[R(2), R(4), W(6), W(7)]);
@@ -2109,6 +2110,26 @@ impl WgpuBackend {
     ) -> Result<(), OjasError> {
         if a.t.dtype() == DType::F32 {
             self.check_finite(op, job, buf, a.elems)?;
+        }
+        Ok(())
+    }
+
+    /// Raise `op`'s fault bit if any of the first `a.elems` values of `buf` is
+    /// `NaN` or `+inf`, permitting `-inf` for additive attention bias masking.
+    fn check_bias_neg_inf_f32(
+        &self,
+        op: Op,
+        job: &mut Job<'_>,
+        a: &In<'_>,
+        buf: &dyn Binding,
+    ) -> Result<(), OjasError> {
+        if a.t.dtype() == DType::F32 {
+            job.dispatch(
+                &CHECK_BIAS_NEG_INF,
+                &[u(op, a.elems)?],
+                &[buf],
+                self.lanes(a.elems)?,
+            )?;
         }
         Ok(())
     }

@@ -2924,7 +2924,13 @@ impl<B: Backend> BackendModule for Autocast<B> {
         let v = self.prep_bf16_keyed("attention_forward.v", v)?;
         let bias = opts
             .bias
-            .map(|b| self.prep_bf16_keyed("attention_forward.bias", b))
+            .map(|b| {
+                if opts.allow_neg_inf_bias {
+                    Ok(Operand::Same(b))
+                } else {
+                    self.prep_bf16_keyed("attention_forward.bias", b)
+                }
+            })
             .transpose()?;
         let opts = AttentionOpts {
             bias: bias.as_deref(),
@@ -2947,7 +2953,13 @@ impl<B: Backend> BackendModule for Autocast<B> {
         let v = self.prep_bf16_keyed("attention_forward_saving.v", v)?;
         let bias = opts
             .bias
-            .map(|b| self.prep_bf16_keyed("attention_forward_saving.bias", b))
+            .map(|b| {
+                if opts.allow_neg_inf_bias {
+                    Ok(Operand::Same(b))
+                } else {
+                    self.prep_bf16_keyed("attention_forward_saving.bias", b)
+                }
+            })
             .transpose()?;
         let opts = AttentionOpts {
             bias: bias.as_deref(),
@@ -2983,7 +2995,13 @@ impl<B: Backend> BackendModule for Autocast<B> {
                 self.prep_rounded_keyed(p, "attention_backward.grad_output", grad_output)?;
             let bias = opts
                 .bias
-                .map(|b| self.prep_rounded_keyed(p, "attention_backward.bias", b))
+                .map(|b| {
+                    if opts.allow_neg_inf_bias {
+                        Ok(Operand::Same(b))
+                    } else {
+                        self.prep_rounded_keyed(p, "attention_backward.bias", b)
+                    }
+                })
                 .transpose()?;
             let opts = AttentionOpts {
                 bias: bias.as_deref(),
@@ -3018,7 +3036,13 @@ impl<B: Backend> BackendModule for Autocast<B> {
         let grad_output = self.prep_bf16_keyed("attention_backward.grad_output", grad_output)?;
         let bias = opts
             .bias
-            .map(|b| self.prep_bf16_keyed("attention_backward.bias", b))
+            .map(|b| {
+                if opts.allow_neg_inf_bias {
+                    Ok(Operand::Same(b))
+                } else {
+                    self.prep_bf16_keyed("attention_backward.bias", b)
+                }
+            })
             .transpose()?;
         let opts = AttentionOpts {
             bias: bias.as_deref(),
@@ -4143,6 +4167,40 @@ impl<B: Backend> BackendModule for Autocast<B> {
         let out = self
             .inner
             .cached_attention_forward(&q, &k_cache, &v_cache, kv_len, window)?;
+        self.emit_keyed("cached_attention_forward.output", out)
+    }
+
+    fn cached_attention_forward_with_bias(
+        &self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        kv_len: usize,
+        window: Option<usize>,
+        bias: Option<&Tensor>,
+        allow_neg_inf_bias: bool,
+    ) -> Result<Tensor, OjasError> {
+        let q = self.prep_keyed("cached_attention_forward.q", q)?;
+        let k_cache = self.prep_keyed("cached_attention_forward.k_cache", k_cache)?;
+        let v_cache = self.prep_keyed("cached_attention_forward.v_cache", v_cache)?;
+        let bias = bias
+            .map(|b| {
+                if allow_neg_inf_bias {
+                    Ok(Operand::Same(b))
+                } else {
+                    self.prep_keyed("attention_forward.bias", b)
+                }
+            })
+            .transpose()?;
+        let out = self.inner.cached_attention_forward_with_bias(
+            &q,
+            &k_cache,
+            &v_cache,
+            kv_len,
+            window,
+            bias.as_deref(),
+            allow_neg_inf_bias,
+        )?;
         self.emit_keyed("cached_attention_forward.output", out)
     }
 
@@ -5443,6 +5501,26 @@ mod tests {
             _window: Option<usize>,
         ) -> Result<Tensor, OjasError> {
             const OP: &str = "cached_attention_forward";
+            note(&self.seen_input, q);
+            note(&self.seen_k, k_cache);
+            note(&self.seen_weight, v_cache);
+            finite(OP, q)?;
+            finite(OP, k_cache)?;
+            finite(OP, v_cache)?;
+            dirty(self.budget(), q.shape())
+        }
+
+        fn cached_attention_forward_with_bias(
+            &self,
+            q: &Tensor,
+            k_cache: &Tensor,
+            v_cache: &Tensor,
+            _kv_len: usize,
+            _window: Option<usize>,
+            _bias: Option<&Tensor>,
+            _allow_neg_inf_bias: bool,
+        ) -> Result<Tensor, OjasError> {
+            const OP: &str = "cached_attention_forward_with_bias";
             note(&self.seen_input, q);
             note(&self.seen_k, k_cache);
             note(&self.seen_weight, v_cache);

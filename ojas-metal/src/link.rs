@@ -595,6 +595,7 @@ pub(crate) struct AttnBwdGeom {
     pub radius: u32,
     pub dead_rows: bool,
     pub bias_grad: bool,
+    pub allow_neg_inf_bias: bool,
 }
 
 /// What `AttentionOpts` adds to one general attention launch
@@ -609,12 +610,13 @@ pub(crate) struct AttnExtra {
     pub scale: f32,
     pub radius: u32,
     pub dead_rows: bool,
+    pub allow_neg_inf_bias: bool,
 }
 
 impl AttnExtra {
     /// Whether only the scalar kernel can run the call.
     pub(crate) fn scalar_only(&self) -> bool {
-        self.radius != 0 || self.dead_rows
+        self.radius != 0 || self.dead_rows || self.allow_neg_inf_bias
     }
 }
 

@@ -9,7 +9,7 @@
     "implementations": {
       "cpu": {
         "crate": "ojas-cpu",
-        "implemented": 180,
+        "implemented": 181,
         "refusing_defaults": [],
         "trait_defaults": [
           "argmax_rows",
@@ -48,6 +48,7 @@
           "broadcast_div_forward",
           "broadcast_sub_backward",
           "broadcast_sub_forward",
+          "cached_attention_forward_with_bias",
           "cast_fp8_e4m3",
           "cast_fp8_e5m2",
           "clamp_backward",
@@ -91,6 +92,7 @@
           "broadcast_div_forward",
           "broadcast_sub_backward",
           "broadcast_sub_forward",
+          "cached_attention_forward_with_bias",
           "cast_f16",
           "cast_fp8_e4m3",
           "cast_fp8_e5m2",
@@ -140,6 +142,7 @@
           "broadcast_div_forward",
           "broadcast_sub_backward",
           "broadcast_sub_forward",
+          "cached_attention_forward_with_bias",
           "cast_fp8_e4m3",
           "cast_fp8_e5m2",
           "clamp_backward",
@@ -180,6 +183,7 @@
           "broadcast_div_forward",
           "broadcast_sub_backward",
           "broadcast_sub_forward",
+          "cached_attention_forward_with_bias",
           "cast_f16",
           "cast_fp8_e4m3",
           "cast_fp8_e5m2",
@@ -243,6 +247,7 @@
       "broadcast_sub_backward",
       "broadcast_sub_forward",
       "cached_attention_forward",
+      "cached_attention_forward_with_bias",
       "cast_fp8_e4m3",
       "cast_fp8_e5m2",
       "causal_conv1d_silu_backward",
@@ -352,7 +357,7 @@
       "to_fp8_e4m3",
       "to_fp8_e5m2"
     ],
-    "total_methods": 198
+    "total_methods": 199
   },
   "extensions": [
     {
