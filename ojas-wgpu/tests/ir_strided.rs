@@ -159,9 +159,9 @@ fn bounded_ir_shader_cache_enforces_budget_and_reuses_across_shapes() {
         let h2 = host(11, shape);
         let d1 = backend.upload(&h1).unwrap();
         let d2 = backend.upload(&h2).unwrap();
-        let graph = ir::ops::sub_forward(&d1, &d2).unwrap();
+        let g_sub = ir::ops::sub_forward(&d1, &d2).unwrap();
         let _ = backend
-            .execute_ir("sub_forward", &graph, &[&d1, &d2])
+            .execute_ir("sub_forward", &g_sub, &[&d1, &d2])
             .unwrap();
     }
     let stats = backend.ir_cache_stats();

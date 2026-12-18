@@ -6,7 +6,8 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use ojas_core::{BackendModule, Budget, Numerics, OjasError, CPU_THREAD_CEILING, RMS_NORM_EPS};
+use ojas_core::backend_contract::{CPU_THREAD_CEILING, RMS_NORM_EPS};
+use ojas_core::{BackendModule, Budget, Numerics, OjasError};
 use ojas_cpu::{CpuBackend, GradAccumulator};
 use ojas_test_support::SplitMix64;
 

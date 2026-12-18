@@ -227,3 +227,142 @@ fn a_zeroed_value_row_reaches_only_the_rows_that_see_it() {
         );
     }
 }
+
+/// When the raw dot product `q · k` exceeds `f32::MAX` but the scaled score
+/// `(q · k) * scale` is finite, every CPU attention path (`causal_sdpa` in both
+/// `Numerics::Exact` and `Numerics::Fast`, general `attention`, `cached_attention`,
+/// and `paged_attention`) recovers a finite result instead of spuriously
+/// overflowing; conversely, when a visible scaled score genuinely overflows to
+/// `-inf` beside a finite score, every path fails closed with `OjasError::NonFinite`.
+#[test]
+fn score_precision_recovers_finite_scaled_scores_and_fails_closed_on_overflow() {
+    use ojas_core::AttentionOpts;
+
+    let d = 16usize; // scale = 1 / sqrt(16) = 0.25
+    let t = 4usize;
+    let u32_tensor = |data: &[u32], shape: &[usize]| {
+        Tensor::from_u32(data, shape, &Budget::new(u64::MAX)).unwrap()
+    };
+
+    // 1. Finite scaled-score recovery:
+    //    q[row, 0..4] = 1e20, k[j, 0..4] = ±1e18 -> raw dot = ±4e38 (overflows f32),
+    //    scaled score = ±1e38 (finite in f32).
+    let mut q_rec = vec![0.0f32; t * d];
+    let mut k_rec = vec![0.0f32; t * d];
+    let mut v_rec = vec![0.0f32; t * d];
+    for row in 0..t {
+        for c in 0..4 {
+            q_rec[row * d + c] = 1e20;
+            k_rec[row * d + c] = if row == 0 { 1e18 } else { -1e18 };
+        }
+        for c in 0..d {
+            v_rec[row * d + c] = (row as f32) + 0.1 * (c as f32);
+        }
+    }
+    let q_t = tensor(&q_rec, &[1, 1, t, d]);
+    let k_t = tensor(&k_rec, &[1, 1, t, d]);
+    let v_t = tensor(&v_rec, &[1, 1, t, d]);
+    let gy_t = tensor(&vec![0.0f32; t * d], &[1, 1, t, d]);
+
+    for numerics in [Numerics::Exact, Numerics::Fast] {
+        let be = backend(1, numerics);
+        let (y, lse) = be.causal_sdpa_forward(&q_t, &k_t, &v_t, None).unwrap();
+        assert!(
+            host(&y).iter().all(|x| x.is_finite()),
+            "{numerics:?} y non-finite"
+        );
+        assert!(
+            host(&lse).iter().all(|x| x.is_finite()),
+            "{numerics:?} lse non-finite"
+        );
+        let (dq, dk, dv) = be
+            .causal_sdpa_backward(&q_t, &k_t, &v_t, &y, &lse, &gy_t, None)
+            .unwrap();
+        assert!(host(&dq).iter().all(|x| x.is_finite()));
+        assert!(host(&dk).iter().all(|x| x.is_finite()));
+        assert!(host(&dv).iter().all(|x| x.is_finite()));
+    }
+
+    // General attention (forward + backward)
+    {
+        let be = backend(1, Numerics::Exact);
+        let opts = AttentionOpts::default();
+        let (y, lse) = be.attention_forward_saving(&q_t, &k_t, &v_t, opts).unwrap();
+        assert!(host(&y).iter().all(|x| x.is_finite()));
+        assert!(host(&lse).iter().all(|x| x.is_finite()));
+        let g = be
+            .attention_backward(&q_t, &k_t, &v_t, &y, &lse, &gy_t, opts, false)
+            .unwrap();
+        assert!(host(&g.q).iter().all(|x| x.is_finite()));
+        assert!(host(&g.k).iter().all(|x| x.is_finite()));
+        assert!(host(&g.v).iter().all(|x| x.is_finite()));
+    }
+
+    // Cached attention
+    {
+        let be = backend(1, Numerics::Exact);
+        let q_bthd = tensor(&q_rec, &[1, t, 1, d]);
+        let k_bthd = tensor(&k_rec, &[1, t, 1, d]);
+        let v_bthd = tensor(&v_rec, &[1, t, 1, d]);
+        let y = be
+            .cached_attention_forward(&q_bthd, &k_bthd, &v_bthd, t, None)
+            .unwrap();
+        assert!(host(&y).iter().all(|x| x.is_finite()));
+    }
+
+    // Paged attention
+    let bt = u32_tensor(&[0], &[1, 1]);
+    let cl = u32_tensor(&[t as u32], &[1]);
+    let qo = u32_tensor(&[0, t as u32], &[2]);
+    {
+        let be = backend(1, Numerics::Exact);
+        let q_thd = tensor(&q_rec, &[t, 1, d]);
+        let k_pool = tensor(&k_rec, &[1, t, 1, d]);
+        let v_pool = tensor(&v_rec, &[1, t, 1, d]);
+        let y = be
+            .paged_attention_forward(&q_thd, &k_pool, &v_pool, &bt, &cl, &qo, None)
+            .unwrap();
+        assert!(host(&y).iter().all(|x| x.is_finite()));
+    }
+
+    // 2. Fail-closed on true scaled-score overflow (-inf beside finite score):
+    //    key 0 scores -1e25 * 1e25 * 0.25 = -inf, key 1 scores 0.0 (finite).
+    let mut q_ovf = vec![0.0f32; t * d];
+    let mut k_ovf = vec![0.0f32; t * d];
+    for row in 0..t {
+        q_ovf[row * d] = 1e25;
+    }
+    k_ovf[0] = -1e25;
+    let q_o = tensor(&q_ovf, &[1, 1, t, d]);
+    let k_o = tensor(&k_ovf, &[1, 1, t, d]);
+
+    for numerics in [Numerics::Exact, Numerics::Fast] {
+        let be = backend(1, numerics);
+        assert_eq!(
+            non_finite(be.causal_sdpa_forward(&q_o, &k_o, &v_t, None)),
+            "causal_sdpa_forward",
+            "{numerics:?}"
+        );
+    }
+    {
+        let be = backend(1, Numerics::Exact);
+        assert_eq!(
+            non_finite(be.attention_forward(&q_o, &k_o, &v_t, AttentionOpts::default())),
+            "attention_forward"
+        );
+        let q_bthd = tensor(&q_ovf, &[1, t, 1, d]);
+        let k_bthd = tensor(&k_ovf, &[1, t, 1, d]);
+        let v_bthd = tensor(&v_rec, &[1, t, 1, d]);
+        assert_eq!(
+            non_finite(be.cached_attention_forward(&q_bthd, &k_bthd, &v_bthd, t, None)),
+            "cached_attention_forward"
+        );
+        let q_thd = tensor(&q_ovf, &[t, 1, d]);
+        let k_pool = tensor(&k_ovf, &[1, t, 1, d]);
+        let v_pool = tensor(&v_rec, &[1, t, 1, d]);
+        assert_eq!(
+            non_finite(be.paged_attention_forward(&q_thd, &k_pool, &v_pool, &bt, &cl, &qo, None)),
+            "paged_attention_forward"
+        );
+    }
+}

@@ -19,7 +19,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{mpsc, Arc};
 use std::thread;
 
-use ojas_core::{sdpa_scale, Budget, OjasError, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS};
+use ojas_core::backend_contract::{sdpa_scale, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS};
+use ojas_core::{Budget, OjasError};
 use tessl::dispatch::{self, set_f32, set_gpu_buf_offset, set_u32, Binder};
 use tessl::embedgemma2::{encoder_attn, EncoderAttnDims};
 use tessl::gdn_train::{
@@ -42,10 +43,11 @@ use crate::link::Conv2dTensorOps;
 use crate::link::DequantFail;
 use crate::link::{
     cached_attn_origin, cached_attn_part, cached_attn_splits, copied_at, device_lost, metal_err,
-    norm_chunks, reduce_groups, rms_w_chunks, Arg, AttnExtra, AttnGeom, BilinearGeom, Cmd,
-    Conv1dGeom, ConvGeom, DeviceInfo, EmbedRows, EncAttnGeom, FoldBox, GdnArgs, GroupNormGeom,
-    Lane, LceGeom, LendArg, LendOutcome, Msg, NewBuf, ReadAs, Reply, Res, RmsSide, RopeMode,
-    RunBox, SdpaGeom, SourceBox, SourceOutcome, UploadRoute, Wait, Waits, SQ_OUT_WORDS,
+    norm_chunks, record_process_memory, reduce_groups, rms_w_chunks, Arg, AttnExtra, AttnGeom,
+    BilinearGeom, CancelState, Cmd, Conv1dGeom, ConvGeom, DeviceInfo, EmbedRows, EncAttnGeom,
+    FoldBox, GdnArgs, GroupNormGeom, Lane, LceGeom, LendArg, LendOutcome, MetalDeviceLease, Msg,
+    NewBuf, ReadAs, Reply, Res, RmsSide, RopeMode, RunBox, SdpaGeom, SourceBox, SourceOutcome,
+    UploadRoute, Wait, Waits, SQ_OUT_WORDS,
 };
 use crate::permute::{self, Plan};
 
@@ -207,13 +209,13 @@ const XA_ROWS: usize = 128;
 const GN_THREADS: usize = 256;
 const ATTN_ROWS: usize = 32;
 /// Largest head dim the tiled attention *forward* is compiled for
-/// (`ojas_attn_fwd_d512`). Equal to `ojas_core::METAL_MAX_HEAD_DIM`
+/// (`ojas_attn_fwd_d512`). Equal to `ojas_core::backend_contract::METAL_MAX_HEAD_DIM`
 /// (a test holds them together).
 const ATTN_MAX_HEAD_DIM: u32 = 512;
 /// Largest head dim of every other attention kernel: the tiled backward
 /// (`ojas_attn_bwd_*`, `ojas_attn_gen_bwd_*`), the scalar general forward
 /// (`AG_PER_LANE` 8 over 32 lanes), the split-K kernels and cached attention.
-/// Equal to `ojas_core::METAL_MAX_GENERAL_HEAD_DIM`.
+/// Equal to `ojas_core::backend_contract::METAL_MAX_GENERAL_HEAD_DIM`.
 const ATTN_MAX_GENERAL_HEAD_DIM: u32 = 256;
 /// Threads of the 512-wide forward: 8 simdgroups, so a thread holds the same
 /// 64 floats of the output accumulator the 256 entry does on 4 (see
@@ -444,8 +446,12 @@ pub(crate) fn gdn_forward_transient_elems(
 }
 
 /// Start the device thread and wait until its runtime is up.
-pub(crate) fn spawn(waits: Arc<Waits>, budget: Budget) -> Res<(mpsc::Sender<Msg>, DeviceInfo)> {
-    spawn_with(move || Worker::open(waits, budget))
+pub(crate) fn spawn(
+    waits: Arc<Waits>,
+    budget: Budget,
+    cancel: Arc<CancelState>,
+) -> Res<(mpsc::Sender<Msg>, DeviceInfo)> {
+    spawn_with(move || Worker::open(waits, budget, cancel))
 }
 
 /// As [`spawn`], with the opener the tests can fail. A failed or panicked
@@ -747,6 +753,9 @@ struct Worker {
     poisoned: bool,
     /// Waited commits, shared with every handle (`MetalBackend::waits`).
     waits: Arc<Waits>,
+    cancel: Arc<CancelState>,
+    has_unified_memory: bool,
+    _device_lease: MetalDeviceLease,
     slab: GpuBuffer,
     /// The dequant ring, `DEQUANT_FAULT_WORDS` one-word buffers.
     fault_words: Vec<GpuBuffer>,
@@ -775,13 +784,18 @@ fn device_ledger_cap(ws: u64) -> u64 {
 }
 
 impl Worker {
-    fn open(waits: Arc<Waits>, budget: Budget) -> Res<Self> {
-        Self::open_reporting(waits, budget, |ws| ws)
+    fn open(waits: Arc<Waits>, budget: Budget, cancel: Arc<CancelState>) -> Res<Self> {
+        Self::open_reporting(waits, budget, cancel, |ws| ws)
     }
 
     /// [`Self::open`], reading the device's `recommended_working_set`
     /// through `report`: a test hook for a device that reports none (`0`).
-    fn open_reporting(waits: Arc<Waits>, budget: Budget, report: impl Fn(u64) -> u64) -> Res<Self> {
+    fn open_reporting(
+        waits: Arc<Waits>,
+        budget: Budget,
+        cancel: Arc<CancelState>,
+        report: impl Fn(u64) -> u64,
+    ) -> Res<Self> {
         #[cfg(test)]
         let lease = crate::gauge::lease();
         let rt = GpuRuntime::new().map_err(metal_err)?;
@@ -856,6 +870,9 @@ impl Worker {
             #[cfg(test)]
             force_at: None,
         };
+        let has_unified_memory = rt.memory_info().has_unified_memory;
+        let device_lease = MetalDeviceLease::acquire();
+        record_process_memory(rt.current_allocated_bytes(), has_unified_memory);
         Ok(Self {
             rt,
             ledger,
@@ -863,6 +880,9 @@ impl Worker {
             next_id: 1,
             poisoned: false,
             waits,
+            cancel,
+            has_unified_memory,
+            _device_lease: device_lease,
             slab,
             fault_words,
             spare,
@@ -1051,9 +1071,11 @@ impl Worker {
 
     fn memory(&self) -> crate::MetalMemory {
         let info = self.rt.memory_info();
+        let allocated = self.rt.current_allocated_bytes();
+        record_process_memory(allocated, info.has_unified_memory);
         crate::MetalMemory {
             recommended_working_set: info.recommended_working_set,
-            allocated: self.rt.current_allocated_bytes(),
+            allocated,
             peak_allocated: self.rt.peak_allocated_bytes(),
             has_unified_memory: info.has_unified_memory,
             pool_cache_cap: info.pool_cache_cap as u64,
@@ -1190,10 +1212,17 @@ impl Worker {
         if alloc > cap {
             return self.settle(Scan::All, Wait::MemCap);
         }
-        if alloc > WS_GROWTH && limit.is_some_and(|l| self.rt.current_allocated_bytes() > l) {
+        let allocated = self.rt.current_allocated_bytes();
+        record_process_memory(allocated, self.has_unified_memory);
+        if alloc > WS_GROWTH && limit.is_some_and(|l| allocated > l) {
             return self.settle(Scan::All, Wait::WorkingSet);
         }
-        if since >= overlap {
+        let effective_overlap = if self.cancel.is_armed() && !self.cancel.in_commit_phase() {
+            overlap.min(self.cancel.chunk_dispatches())
+        } else {
+            overlap
+        };
+        if since >= effective_overlap {
             self.rt.commit(false).map_err(|e| self.rt_err(e))?;
             self.book.borrow_mut().since_overlap = 0;
         }
@@ -1492,11 +1521,11 @@ impl Worker {
         if classify_alloc(&failed) == AllocFailure::Other {
             return Err(metal_err(failed));
         }
-        Err(OjasError::CapacityExceeded {
-            requested: bytes as u64,
-            cap: self.rt.memory_info().recommended_working_set,
-            live: self.rt.current_allocated_bytes(),
-        })
+        Err(OjasError::capacity_exceeded(
+            bytes as u64,
+            self.rt.memory_info().recommended_working_set,
+            self.rt.current_allocated_bytes(),
+        ))
     }
 
     /// gdn backward's scratch, retried like any device allocation.
@@ -3440,17 +3469,11 @@ impl Worker {
             let c = self.tt(&y, &[rows, nout])?;
             let bias_t = self.aligned_vec(&bv, nout)?;
             tessl::gemm::gemm_nt_bf16_bias(&a, &b, &c, &bias_t, false).map_err(metal_err)?;
-        } else if lane == Lane::ExactF32 && self.rt.has_tensorops() {
-            let a = self.mat(&xv, rows, kin)?;
-            let b = self.mat(&wv, nout, kin)?;
-            let c = self.tt(&y, &[rows, nout])?;
-            let bias_t = self.aligned_vec(&bv, nout)?;
-            tessl::gemm::gemm_nt_f32_bias(&a, &b, &c, &bias_t).map_err(metal_err)?;
         } else {
-            // FixedOrder or non-TensorOps f32: run the GEMM, then add bias in
-            // place (`ojas_bias_rows`), which checks each sum so no output scan
-            // and no second buffer are needed. Bit for bit `linear_forward`
-            // followed by `broadcast_add_forward`.
+            // f32: the exact-f32 GEMM, then the bias added in place by a pass
+            // that checks each sum (`ojas_bias_rows`), so no output scan and
+            // no second buffer. Bit for bit `linear_forward` followed by
+            // `broadcast_add_forward`.
             self.gemm_nt(lane, &xv, &wv, &y, rows, kin, nout)?;
             let (r, c) = (u32_of(rows)?, u32_of(nout)?);
             self.k2("ojas_bias_rows", nout, rows, |b| {
@@ -3723,7 +3746,7 @@ impl Worker {
 
     /// Compiled width of the tiled attention *forward* (`ojas_attn_fwd_d*`).
     /// Their threadgroup memory does not grow with the head dim, so they are
-    /// built up to 512; `ojas_core::METAL_MAX_HEAD_DIM` may refuse less
+    /// built up to 512; `ojas_core::backend_contract::METAL_MAX_HEAD_DIM` may refuse less
     /// before a call gets here. The backward has no 512 entry:
     /// [`Self::attn_bwd_width`].
     fn attn_width(d: u32) -> Res<u32> {
@@ -6648,15 +6671,11 @@ impl Worker {
         let (pv, gv, mv, vv) = (self.view(p)?, self.view(g)?, self.view(m)?, self.view(v)?);
         let n = u32_of(pv.n)?;
         let bad = self.fresh(1)?;
-        self.k1("ojas_fill_u32", 1, |b| {
+        let _ = self.k1("ojas_fill_u32", 1, |b| {
             bind(b, &bad, 0);
             set_u32(b, 0u32, 1);
             set_u32(b, 1u32, 2);
-        })
-        .or_else(|_| {
-            // Fallback: zero the single-word flag via the host mapping if needed.
-            Ok(())
-        })?;
+        });
         tessl::exact_ops::adamw_step_f32(
             &self.rt,
             &pv.buf,
@@ -7513,7 +7532,12 @@ mod tests {
     /// can, and nothing is resident when tessl refuses it.
     fn oversize_worker() -> (Worker, Arc<Waits>) {
         let waits = Arc::new(Waits::default());
-        let w = Worker::open(Arc::clone(&waits), Budget::new(1 << 44)).expect("Metal device");
+        let w = Worker::open(
+            Arc::clone(&waits),
+            Budget::new(1 << 44),
+            Arc::new(crate::link::CancelState::default()),
+        )
+        .expect("Metal device");
         (w, waits)
     }
 
@@ -7776,8 +7800,12 @@ mod tests {
     /// `(0, 100, 4)` names a `[4, 100]` weight the buffer cannot hold.
     #[test]
     fn the_fixed_order_gemm_lane_refuses_what_the_fast_lane_refuses() {
-        let mut w =
-            Worker::open(Arc::new(Waits::default()), Budget::new(8 << 30)).expect("Metal device");
+        let mut w = Worker::open(
+            Arc::new(Waits::default()),
+            Budget::new(8 << 30),
+            Arc::new(crate::link::CancelState::default()),
+        )
+        .expect("Metal device");
         let x = upload(&mut w, &pattern(64, 1));
         let wt = upload(&mut w, &pattern(64, 2));
         let gy = upload(&mut w, &pattern(64, 3));
@@ -8091,8 +8119,12 @@ mod tests {
             }
             v
         };
-        let mut dev =
-            Worker::open(Arc::new(Waits::default()), Budget::new(8 << 30)).expect("Metal device");
+        let mut dev = Worker::open(
+            Arc::new(Waits::default()),
+            Budget::new(8 << 30),
+            Arc::new(crate::link::CancelState::default()),
+        )
+        .expect("Metal device");
         let mut out = Vec::new();
         // `(class, has subnormal operands, case)`. Single-term products
         // (n = 1, m = 1) put a subnormal operand alone in an output; the wider
@@ -8333,8 +8365,12 @@ mod tests {
     /// parity tests' tolerance. One past the compiled width is refused.
     #[test]
     fn tiled_backward_matches_cpu_at_head_dims_up_to_256() {
-        let mut w =
-            Worker::open(Arc::new(Waits::default()), Budget::new(8 << 30)).expect("Metal device");
+        let mut w = Worker::open(
+            Arc::new(Waits::default()),
+            Budget::new(8 << 30),
+            Arc::new(crate::link::CancelState::default()),
+        )
+        .expect("Metal device");
         let cpu = ojas_cpu::CpuBackend::new(Budget::new(8 << 30))
             .with_numerics(ojas_core::Numerics::Exact);
         for (bh, t, d) in [
@@ -8429,10 +8465,13 @@ mod tests {
     /// The two limits are `ojas_core`'s, so the three layers cannot drift.
     #[test]
     fn attention_width_buckets_and_limits_agree_with_core() {
-        assert_eq!(ATTN_MAX_HEAD_DIM, ojas_core::METAL_MAX_HEAD_DIM);
+        assert_eq!(
+            ATTN_MAX_HEAD_DIM,
+            ojas_core::backend_contract::METAL_MAX_HEAD_DIM
+        );
         assert_eq!(
             ATTN_MAX_GENERAL_HEAD_DIM,
-            ojas_core::METAL_MAX_GENERAL_HEAD_DIM
+            ojas_core::backend_contract::METAL_MAX_GENERAL_HEAD_DIM
         );
         for (d, want) in [
             (1u32, 16u32),
@@ -8488,7 +8527,12 @@ mod tests {
     #[test]
     fn forward_past_512_is_refused_and_257_to_512_run_the_512_kernel() {
         let waits = Arc::new(Waits::default());
-        let mut w = Worker::open(waits.clone(), Budget::new(8 << 30)).expect("Metal device");
+        let mut w = Worker::open(
+            waits.clone(),
+            Budget::new(8 << 30),
+            Arc::new(crate::link::CancelState::default()),
+        )
+        .expect("Metal device");
         let over = ATTN_MAX_HEAD_DIM + 1;
         let x = upload(&mut w, &pattern(4 * over as usize, 2));
         let geom = |d: u32| SdpaGeom {
@@ -8539,8 +8583,12 @@ mod tests {
     /// the parity tests' tolerance.
     #[test]
     fn forward_matches_cpu_at_head_dims_up_to_256() {
-        let mut w =
-            Worker::open(Arc::new(Waits::default()), Budget::new(8 << 30)).expect("Metal device");
+        let mut w = Worker::open(
+            Arc::new(Waits::default()),
+            Budget::new(8 << 30),
+            Arc::new(crate::link::CancelState::default()),
+        )
+        .expect("Metal device");
         let cpu = ojas_cpu::CpuBackend::new(Budget::new(8 << 30))
             .with_numerics(ojas_core::Numerics::Exact);
         for (bh, t, d) in [
@@ -8670,8 +8718,13 @@ mod adv_ws {
         assert_eq!(device_ledger_cap(0), u64::MAX);
         assert_eq!(device_ledger_cap(48 << 30), 48 << 30);
         assert_eq!(device_ledger_cap(1), 1);
-        let w = Worker::open_reporting(Arc::new(Waits::default()), Budget::new(1 << 30), |_| 0)
-            .expect("Metal device");
+        let w = Worker::open_reporting(
+            Arc::new(Waits::default()),
+            Budget::new(1 << 30),
+            Arc::new(CancelState::default()),
+            |_| 0,
+        )
+        .expect("Metal device");
         assert_eq!(w.book.borrow().ws_limit, None);
         w.alloc(1 << 20)
             .expect("an allocation on a device that reports no working set");

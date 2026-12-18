@@ -1,0 +1,8 @@
+workload                           MP   native min   native med  ImageIO min  ImageIO med native/ImageIO(min)
+hd_420_baseline.jpg              2.07        8.767        8.859        7.785        8.408     1.13x
+hd_420_progressive.jpg           2.07       15.243       15.522       15.751       16.195     0.97x
+hd_422_baseline.jpg              2.07       10.146       10.292        7.759        8.214     1.31x
+hd_444_baseline.jpg              2.07       13.620       13.736        8.749        9.358     1.56x
+hd_gray_baseline.jpg             2.07        5.620        5.765        4.489        4.629     1.25x
+small_224_420_baseline.jpg       0.05        0.205        0.208        0.193        0.200     1.06x
+uhd_420_baseline.jpg             8.29       35.036       35.392       27.017       29.247     1.30x

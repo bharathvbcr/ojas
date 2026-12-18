@@ -3,8 +3,8 @@
 //! op families, plus fail-closed `OjasError::Unsupported` checks.
 
 use ojas_core::{
-    AdamWConfig, BackendCore, BackendFloat, BackendModule, Budget, DType, Numerics, OjasError,
-    SubnormalMode, Tensor,
+    AdamWConfig, BackendCore, BackendFloat, BackendModule, BackendOptim, Budget, DType, Numerics,
+    OjasError, SubnormalMode, Tensor,
 };
 use ojas_cpu::CpuBackend;
 use ojas_test_support::skip::{open_or_skip, Gpu};
@@ -245,6 +245,7 @@ fn wgpu_exact_core_ops_match_cpu_exact_bit_for_bit() {
         beta2: 0.999,
         eps: 1e-8,
         weight_decay: 0.01,
+        grad_scale: 1.0,
     };
     cpu.adamw_step(&mut p_cpu, &g_cpu, &mut m1_cpu, &mut m2_cpu, 1, cfg)
         .unwrap();
