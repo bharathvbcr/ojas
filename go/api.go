@@ -1211,3 +1211,445 @@ func fitUint32(n int) error {
 	}
 	return nil
 }
+
+// Hidden-layer activations for DecisionModelSpec.Activation.
+const (
+	DecisionActivationReLU uint32 = 0
+	DecisionActivationGELU uint32 = 1
+	DecisionActivationTanh uint32 = 2
+)
+
+// Optimizers for DecisionTrainConfig.Optimizer.
+const (
+	DecisionOptimizerAdamW uint32 = 0
+	DecisionOptimizerAdam  uint32 = 1
+	DecisionOptimizerSGD   uint32 = 2
+)
+
+// Post-hoc probability calibration methods for CalibrationConfig.Method.
+const (
+	CalibrationTemperature uint32 = 0
+	CalibrationPlatt       uint32 = 1
+	CalibrationIsotonic    uint32 = 2
+)
+
+// DecisionModelSpec describes an MLP or linear binary decision model whose
+// output is a single logit per sample. Empty HiddenDims builds a linear
+// classifier.
+type DecisionModelSpec struct {
+	InputDim     uint32
+	HiddenDims   []uint32
+	Activation   uint32
+	UseLayerNorm bool
+}
+
+// DecisionTrainConfig configures the binary cross-entropy with logits trainer
+// attached to a decision model session.
+type DecisionTrainConfig struct {
+	Optimizer   uint32
+	LR          float64
+	WeightDecay float64
+	Beta1       float64
+	Beta2       float64
+	Eps         float64
+	Momentum    float64
+	GradClip    float32
+	PosWeight   float32
+	OnNonFinite uint32
+}
+
+// DecisionBatch holds one mini-batch of features, binary labels in [0, 1],
+// and optional non-negative sample weights.
+type DecisionBatch struct {
+	Samples       uint32
+	Features      []float32
+	Labels        []float32
+	SampleWeights []float32
+}
+
+// DecisionStepResult reports metrics from one completed binary decision
+// training step.
+type DecisionStepResult struct {
+	Loss     float32
+	GradNorm float32
+	LR       float64
+	Step     uint64
+	Samples  uint64
+}
+
+// CalibrationConfig controls post-hoc probability calibration fitting.
+type CalibrationConfig struct {
+	Method  uint32
+	MaxIter uint32
+	LR      float64
+	Tol     float64
+	L2Reg   float64
+}
+
+// CalibratorModel holds a fitted post-hoc probability calibrator and its
+// validation metrics.
+type CalibratorModel struct {
+	Method     uint32
+	Params     []float32
+	NLLBefore  float32
+	NLLAfter   float32
+	BrierAfter float32
+	ECEAfter   float32
+	Iterations uint32
+	Converged  bool
+}
+
+// DualThresholdConfig configures cost-sensitive dual-threshold solving
+// [LowThreshold, HighThreshold] with an abstain band in between.
+type DualThresholdConfig struct {
+	FPCost      float32
+	FNCost      float32
+	AbstainCost float32
+	MinCoverage float32
+	MaxAbstain  float32
+	GridSteps   uint32
+}
+
+// DualThresholdResult reports the optimal dual thresholds and evaluation
+// metrics over the calibration/validation probabilities.
+type DualThresholdResult struct {
+	LowThreshold    float32
+	HighThreshold   float32
+	ExpectedCost    float32
+	Coverage        float32
+	AbstainRate     float32
+	Precision       float32
+	Recall          float32
+	AccuracyCovered float32
+	TP              uint64
+	FP              uint64
+	TN              uint64
+	FN              uint64
+	Abstained       uint64
+}
+
+// NewDecisionModel initializes a fresh binary decision model session on the
+// device specified by opts. On CPU, opts.Numerics=NumericsExact enforces
+// deterministic exact execution; on GPU devices NumericsExact fails closed
+// with a *RefusalError (RefusalReasonUnsupportedNumerics).
+func NewDecisionModel(ctx context.Context, spec DecisionModelSpec, seed uint64, opts LoadOptions) (uint64, error) {
+	info, err := NewDecisionModelInfo(ctx, spec, seed, opts)
+	return info.ID, err
+}
+
+// NewDecisionModelInfo is NewDecisionModel returning the full ModelInfo
+// (session ID, tensor count, and planned session budget).
+func NewDecisionModelInfo(ctx context.Context, spec DecisionModelSpec, seed uint64, opts LoadOptions) (ModelInfo, error) {
+	if ctx == nil {
+		return ModelInfo{}, errors.New("ojas: nil context")
+	}
+	var r record
+	r.u32(tagInputDim, spec.InputDim)
+	if len(spec.HiddenDims) > 0 {
+		r.u32s(tagHiddenDims, spec.HiddenDims)
+	}
+	if spec.Activation != 0 {
+		r.u32(tagActivation, spec.Activation)
+	}
+	if spec.UseLayerNorm {
+		r.u32(tagUseLayerNorm, 1)
+	}
+	r.u64(tagSeed, seed)
+	opts.put(&r)
+	return session(ctx, opDecisionNew, r.bytes(nil))
+}
+
+// OpenDecisionTrainer attaches a binary decision trainer (AdamW, Adam, or SGD)
+// to an existing decision session.
+func OpenDecisionTrainer(ctx context.Context, id uint64, cfg DecisionTrainConfig) error {
+	if ctx == nil {
+		return errors.New("ojas: nil context")
+	}
+	var r record
+	if cfg.Optimizer != 0 {
+		r.u32(tagOptimizer, cfg.Optimizer)
+	}
+	r.f64(tagLR, cfg.LR)
+	if cfg.WeightDecay != 0 {
+		r.f64(tagWeightDecay, cfg.WeightDecay)
+	}
+	if cfg.Beta1 != 0 {
+		r.f64(tagBeta1, cfg.Beta1)
+	}
+	if cfg.Beta2 != 0 {
+		r.f64(tagBeta2, cfg.Beta2)
+	}
+	if cfg.Eps != 0 {
+		r.f64(tagEps, cfg.Eps)
+	}
+	if cfg.Momentum != 0 {
+		r.f64(tagMomentum, cfg.Momentum)
+	}
+	if cfg.GradClip != 0 {
+		r.f32(tagGradClip, cfg.GradClip)
+	}
+	if cfg.PosWeight != 0 {
+		r.f32(tagPosWeight, cfg.PosWeight)
+	}
+	if cfg.OnNonFinite != 0 {
+		r.u32(tagOnNonFinite, cfg.OnNonFinite)
+	}
+	prefix := binary.LittleEndian.AppendUint64(nil, id)
+	_, err := callEngine(ctx, opDecisionTrainOpen, r.bytes(prefix))
+	return err
+}
+
+// DecisionTrainStep executes one binary BCE-with-logits forward/backward and
+// optimizer step on the decision session. Payloads larger than 4 KiB transfer
+// automatically through a gusset CallBuffer.
+func DecisionTrainStep(ctx context.Context, id uint64, batch DecisionBatch) (DecisionStepResult, error) {
+	if ctx == nil {
+		return DecisionStepResult{}, errors.New("ojas: nil context")
+	}
+	var r record
+	r.u32(tagSamples, batch.Samples)
+	r.f32s(tagFeatures, batch.Features)
+	r.f32s(tagLabels, batch.Labels)
+	if len(batch.SampleWeights) > 0 {
+		r.f32s(tagSampleWeights, batch.SampleWeights)
+	}
+	prefix := binary.LittleEndian.AppendUint64(nil, id)
+	out, err := callEngine(ctx, opDecisionTrainStep, r.bytes(prefix))
+	if err != nil {
+		return DecisionStepResult{}, err
+	}
+	if len(out) != 32 {
+		return DecisionStepResult{}, fmt.Errorf("ojas: decision step reply of %d bytes, want 32", len(out))
+	}
+	return DecisionStepResult{
+		Loss:     math.Float32frombits(binary.LittleEndian.Uint32(out[0:4])),
+		GradNorm: math.Float32frombits(binary.LittleEndian.Uint32(out[4:8])),
+		LR:       math.Float64frombits(binary.LittleEndian.Uint64(out[8:16])),
+		Step:     binary.LittleEndian.Uint64(out[16:24]),
+		Samples:  binary.LittleEndian.Uint64(out[24:32]),
+	}, nil
+}
+
+// DecisionScore runs forward inference on a batch of features and returns one
+// raw logit per sample.
+func DecisionScore(ctx context.Context, id uint64, samples uint32, features []float32) ([]float32, error) {
+	if ctx == nil {
+		return nil, errors.New("ojas: nil context")
+	}
+	var r record
+	r.u32(tagSamples, samples)
+	r.f32s(tagFeatures, features)
+	prefix := binary.LittleEndian.AppendUint64(nil, id)
+	out, err := callEngine(ctx, opDecisionScore, r.bytes(prefix))
+	if err != nil {
+		return nil, err
+	}
+	return decodeFloat32s(out)
+}
+
+// SaveDecisionCheckpoint persists a decision session (weights, optimizer state,
+// and fitted calibrator, if any) atomically under dir relative to SetModelRoot.
+// Always admitted even under critical memory pressure.
+func SaveDecisionCheckpoint(ctx context.Context, id uint64, dir string) error {
+	if ctx == nil {
+		return errors.New("ojas: nil context")
+	}
+	payload := binary.LittleEndian.AppendUint64(nil, id)
+	payload = append(payload, dir...)
+	_, err := callEngine(ctx, opDecisionSave, payload)
+	return err
+}
+
+// ResumeDecisionModel restores a saved decision checkpoint directory under
+// SetModelRoot onto the device selected by opts.
+func ResumeDecisionModel(ctx context.Context, dir string, opts LoadOptions) (uint64, error) {
+	info, err := ResumeDecisionModelInfo(ctx, dir, opts)
+	return info.ID, err
+}
+
+// ResumeDecisionModelInfo is ResumeDecisionModel returning the full ModelInfo.
+func ResumeDecisionModelInfo(ctx context.Context, dir string, opts LoadOptions) (ModelInfo, error) {
+	if ctx == nil {
+		return ModelInfo{}, errors.New("ojas: nil context")
+	}
+	var r record
+	r.str(tagPath, dir)
+	opts.put(&r)
+	return session(ctx, opDecisionResume, r.bytes(nil))
+}
+
+// FitCalibrator fits a post-hoc probability calibrator (Temperature scaling,
+// Platt scaling, or Isotonic PAV) on validation logits and labels. When
+// sessionID is non-zero, the fitted calibrator is atomically attached to that
+// decision session and persisted by SaveDecisionCheckpoint.
+func FitCalibrator(
+	ctx context.Context,
+	sessionID uint64,
+	logits []float32,
+	labels []float32,
+	sampleWeights []float32,
+	cfg CalibrationConfig,
+) (CalibratorModel, error) {
+	if ctx == nil {
+		return CalibratorModel{}, errors.New("ojas: nil context")
+	}
+	var r record
+	r.u32(tagCalMethod, cfg.Method)
+	r.f32s(tagLogits, logits)
+	r.f32s(tagLabels, labels)
+	if len(sampleWeights) > 0 {
+		r.f32s(tagSampleWeights, sampleWeights)
+	}
+	if sessionID != 0 {
+		r.u64(tagSessionID, sessionID)
+	}
+	if cfg.MaxIter != 0 {
+		r.u32(tagCalMaxIter, cfg.MaxIter)
+	}
+	if cfg.LR != 0 {
+		r.f64(tagCalLR, cfg.LR)
+	}
+	if cfg.Tol != 0 {
+		r.f64(tagCalTol, cfg.Tol)
+	}
+	if cfg.L2Reg != 0 {
+		r.f64(tagCalL2Reg, cfg.L2Reg)
+	}
+	out, err := callEngine(ctx, opCalibrateFit, r.bytes(nil))
+	if err != nil {
+		return CalibratorModel{}, err
+	}
+	return decodeCalibratorModel(out)
+}
+
+// ScoreCalibrated maps raw logits to calibrated probabilities in [0, 1].
+// Pass a non-zero sessionID to use the calibrator attached to that session,
+// or sessionID == 0 with a non-nil calibrator to score statelessly.
+func ScoreCalibrated(
+	ctx context.Context,
+	sessionID uint64,
+	calibrator *CalibratorModel,
+	logits []float32,
+) ([]float32, error) {
+	if ctx == nil {
+		return nil, errors.New("ojas: nil context")
+	}
+	var r record
+	r.f32s(tagLogits, logits)
+	if sessionID != 0 {
+		r.u64(tagSessionID, sessionID)
+	} else {
+		if calibrator == nil {
+			return nil, errors.New("ojas: ScoreCalibrated requires either a non-zero sessionID or a non-nil calibrator")
+		}
+		r.u32(tagCalMethod, calibrator.Method)
+		r.f32s(tagCalParams, calibrator.Params)
+	}
+	out, err := callEngine(ctx, opCalibrateScore, r.bytes(nil))
+	if err != nil {
+		return nil, err
+	}
+	return decodeFloat32s(out)
+}
+
+// SolveDualThresholds finds cost-optimal abstain thresholds
+// [LowThreshold, HighThreshold] over calibrated probabilities in [0, 1]
+// subject to MinCoverage and MaxAbstain constraints.
+func SolveDualThresholds(
+	ctx context.Context,
+	probs []float32,
+	labels []float32,
+	sampleWeights []float32,
+	cfg DualThresholdConfig,
+) (DualThresholdResult, error) {
+	if ctx == nil {
+		return DualThresholdResult{}, errors.New("ojas: nil context")
+	}
+	var r record
+	r.f32s(tagProbs, probs)
+	r.f32s(tagLabels, labels)
+	if len(sampleWeights) > 0 {
+		r.f32s(tagSampleWeights, sampleWeights)
+	}
+	r.f32(tagFPCost, cfg.FPCost)
+	r.f32(tagFNCost, cfg.FNCost)
+	r.f32(tagAbstainCost, cfg.AbstainCost)
+	if cfg.MinCoverage != 0 {
+		r.f32(tagMinCoverage, cfg.MinCoverage)
+	}
+	if cfg.MaxAbstain != 0 {
+		r.f32(tagMaxAbstain, cfg.MaxAbstain)
+	}
+	if cfg.GridSteps != 0 {
+		r.u32(tagGridSteps, cfg.GridSteps)
+	}
+	out, err := callEngine(ctx, opThresholdSolve, r.bytes(nil))
+	if err != nil {
+		return DualThresholdResult{}, err
+	}
+	return decodeDualThresholdResult(out)
+}
+
+func decodeFloat32s(out []byte) ([]float32, error) {
+	if len(out)%4 != 0 {
+		return nil, errors.New("ojas: result is not whole float32 values")
+	}
+	vals := make([]float32, len(out)/4)
+	for i := range vals {
+		vals[i] = math.Float32frombits(binary.LittleEndian.Uint32(out[4*i:]))
+	}
+	return vals, nil
+}
+
+func decodeCalibratorModel(out []byte) (CalibratorModel, error) {
+	if len(out) < 29 {
+		return CalibratorModel{}, fmt.Errorf("ojas: calibrate reply of %d bytes, want at least 29", len(out))
+	}
+	method := binary.LittleEndian.Uint32(out[0:4])
+	iterations := binary.LittleEndian.Uint32(out[4:8])
+	converged := out[8] != 0
+	nllBefore := math.Float32frombits(binary.LittleEndian.Uint32(out[9:13]))
+	nllAfter := math.Float32frombits(binary.LittleEndian.Uint32(out[13:17]))
+	brierAfter := math.Float32frombits(binary.LittleEndian.Uint32(out[17:21]))
+	eceAfter := math.Float32frombits(binary.LittleEndian.Uint32(out[21:25]))
+	nParams := binary.LittleEndian.Uint32(out[25:29])
+	expected := 29 + 4*int(nParams)
+	if len(out) != expected {
+		return CalibratorModel{}, fmt.Errorf("ojas: calibrate reply of %d bytes, want %d for %d params", len(out), expected, nParams)
+	}
+	params, err := decodeFloat32s(out[29:])
+	if err != nil {
+		return CalibratorModel{}, err
+	}
+	return CalibratorModel{
+		Method:     method,
+		Params:     params,
+		NLLBefore:  nllBefore,
+		NLLAfter:   nllAfter,
+		BrierAfter: brierAfter,
+		ECEAfter:   eceAfter,
+		Iterations: iterations,
+		Converged:  converged,
+	}, nil
+}
+
+func decodeDualThresholdResult(out []byte) (DualThresholdResult, error) {
+	if len(out) != 72 {
+		return DualThresholdResult{}, fmt.Errorf("ojas: threshold reply of %d bytes, want 72", len(out))
+	}
+	return DualThresholdResult{
+		LowThreshold:    math.Float32frombits(binary.LittleEndian.Uint32(out[0:4])),
+		HighThreshold:   math.Float32frombits(binary.LittleEndian.Uint32(out[4:8])),
+		ExpectedCost:    math.Float32frombits(binary.LittleEndian.Uint32(out[8:12])),
+		Coverage:        math.Float32frombits(binary.LittleEndian.Uint32(out[12:16])),
+		AbstainRate:     math.Float32frombits(binary.LittleEndian.Uint32(out[16:20])),
+		Precision:       math.Float32frombits(binary.LittleEndian.Uint32(out[20:24])),
+		Recall:          math.Float32frombits(binary.LittleEndian.Uint32(out[24:28])),
+		AccuracyCovered: math.Float32frombits(binary.LittleEndian.Uint32(out[28:32])),
+		TP:              binary.LittleEndian.Uint64(out[32:40]),
+		FP:              binary.LittleEndian.Uint64(out[40:48]),
+		TN:              binary.LittleEndian.Uint64(out[48:56]),
+		FN:              binary.LittleEndian.Uint64(out[56:64]),
+		Abstained:       binary.LittleEndian.Uint64(out[64:72]),
+	}, nil
+}

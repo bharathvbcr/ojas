@@ -26,14 +26,19 @@ use crate::gate::{CancelSlot, Gated};
 mod reach;
 use reach::{call, op_names, Reach};
 
-/// The ops `Gated` never polls (`enter(op, false)`): the trainer's optimizer
-/// ops and finish (`sync`, `lend_host`, `download`).
-const OLD_NEVER_POLLED: [&str; 5] = [
+/// The ops `Gated` never polls (`enter(op, false)`): the trainer and
+/// decision-trainer optimizer commit ops and finish (`sync`, `lend_host`,
+/// `download`).
+const OLD_NEVER_POLLED: [&str; 9] = [
     "download",
     "lend_host",
     "adamw_step",
     "muon_ns5_step",
     "sync",
+    "adam_step",
+    "sgd_step",
+    "adamw_step_batch",
+    "adam_step_batch",
 ];
 
 const CANCEL: &str = "cancelled: Explicit";
@@ -258,7 +263,9 @@ fn a_tripped_gate_refuses_polling_ops_without_repolling_and_keeps_commit_ops_ope
     // 174 since `execute_ir` (179 ops less the five in `NEVER_POLL`), not in
     // `NEVER_POLL`; 183 since #227's nine ops (188 ops less the five in
     // `NEVER_POLL`), each refused here, which checks they are polled.
-    assert_eq!(refused, 183);
+    // 179 since decision-training commit ops (`adam_step`, `sgd_step`,
+    // `adamw_step_batch`, `adam_step_batch`) joined `NEVER_POLL` (188 - 9).
+    assert_eq!(refused, 179);
     assert_eq!(
         polls.load(Ordering::SeqCst),
         1,

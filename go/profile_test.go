@@ -291,3 +291,34 @@ func TestDeviceProfileShowsTheWgpuProbe(t *testing.T) {
 		t.Fatalf("wgpu plan: %+v", w)
 	}
 }
+
+func TestDeviceProfileCUDA(t *testing.T) {
+	// decodeProfile must accept DeviceCUDA as ProbeDevice.
+	cudaKnown := func(i int) (byte, uint64) {
+		switch i {
+		case 20:
+			return 1, uint64(DeviceCUDA)
+		case 25, 26:
+			return 1, 0
+		}
+		return allKnown(i)
+	}
+	p, err := decodeProfile(profileRecord(1, allProfileFields, cudaKnown))
+	if err != nil {
+		t.Fatalf("decodeProfile(DeviceCUDA): %v", err)
+	}
+	if p.ProbeDevice != (Reading{uint64(DeviceCUDA), true}) {
+		t.Fatalf("expected ProbeDevice=DeviceCUDA, got %+v", p.ProbeDevice)
+	}
+
+	// Without a CUDA provider/plugin, DeviceProfile(DeviceCUDA) must fail closed.
+	harness(t)
+	_, err = DeviceProfile(context.Background(), 1<<30, DeviceCUDA)
+	if err == nil {
+		t.Skip("CUDA provider/plugin is active in this environment")
+	}
+	var refusal *RefusalError
+	if !errors.Is(err, ErrDeviceUnavailable) || !errors.As(err, &refusal) || refusal.Device != RefusalDeviceCUDA {
+		t.Fatalf("expected ErrDeviceUnavailable(cuda), got %v", err)
+	}
+}

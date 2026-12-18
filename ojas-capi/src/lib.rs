@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod decision;
 mod engine;
 mod external;
 mod gate;
@@ -32,10 +33,12 @@ mod train;
 mod wire;
 
 pub use engine::{
-    dispatch, install_engine, OP_DECODER_CLOSE, OP_DECODER_LEN, OP_DECODER_OPEN, OP_DECODER_RESET,
+    dispatch, install_engine, OP_CALIBRATE_FIT, OP_CALIBRATE_SCORE, OP_DECISION_NEW,
+    OP_DECISION_RESUME, OP_DECISION_SAVE, OP_DECISION_SCORE, OP_DECISION_TRAIN_OPEN,
+    OP_DECISION_TRAIN_STEP, OP_DECODER_CLOSE, OP_DECODER_LEN, OP_DECODER_OPEN, OP_DECODER_RESET,
     OP_DECODER_STEP, OP_DECODER_TRUNCATE, OP_FREE, OP_GENERATE, OP_INSPECT, OP_LOAD, OP_NEW,
     OP_RESUME, OP_SAMPLE, OP_SAVE, OP_SET_MEMORY_CEILING, OP_STEP_RETIRED, OP_SYSTEM_PROFILE,
-    OP_TOKENIZE, OP_TOKENIZER, OP_TRAIN_OPEN, OP_TRAIN_STEP,
+    OP_THRESHOLD_SOLVE, OP_TOKENIZE, OP_TOKENIZER, OP_TRAIN_OPEN, OP_TRAIN_STEP,
 };
 pub use external::{
     register_external_device_provider, unregister_external_device_provider, ExternalDeviceProvider,
@@ -432,7 +435,7 @@ pub const SESSION_CAP: usize = session::SESSION_CAP;
 /// package initialization (`go/ffi.go`) via `ojas_abi_version()` and panics
 /// on mismatch. Bump this value whenever an `ojas_*` C symbol, opcode number,
 /// or TLV tag changes.
-pub const OJAS_ABI_VERSION: u32 = 1;
+pub const OJAS_ABI_VERSION: u32 = 2;
 
 #[cfg(test)]
 mod adversarial_tests;

@@ -164,16 +164,21 @@ impl<B: Backend> Gated<B> {
     }
 }
 
-/// The ops that never poll: the trainer's optimizer phase (`adamw_step`,
-/// `muon_ns5_step`) and its finish (`sync`, then one `lend_host` or `download`
-/// fallback). See the module docs for why a cancel must never land after
-/// phase 4.
-const NEVER_POLL: [&str; 5] = [
+/// The ops that never poll: the trainer and decision-trainer optimizer commit
+/// phases (`adamw_step`, `muon_ns5_step`, `adam_step`, `sgd_step`,
+/// `adamw_step_batch`, `adam_step_batch`) and finish (`sync`, then one
+/// `lend_host` or `download` fallback). See the module docs for why a cancel
+/// must never land mid-commit.
+const NEVER_POLL: [&str; 9] = [
     "download",
     "lend_host",
     "adamw_step",
     "muon_ns5_step",
     "sync",
+    "adam_step",
+    "sgd_step",
+    "adamw_step_batch",
+    "adam_step_batch",
 ];
 
 impl<B: Backend> Gated<B> {

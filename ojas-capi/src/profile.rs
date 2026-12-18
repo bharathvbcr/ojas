@@ -143,7 +143,10 @@ pub const FLAG_BANDWIDTH: u32 = 1;
 pub const FLAG_DEVICE_METAL: u32 = 2;
 /// Payload flag: open a wgpu device and plan against its probe.
 pub const FLAG_DEVICE_WGPU: u32 = 4;
-const KNOWN_FLAGS: u32 = FLAG_BANDWIDTH | FLAG_DEVICE_METAL | FLAG_DEVICE_WGPU;
+/// Payload flag: open the CUDA device (registered external provider or active
+/// plugin) and plan against its probe. Fails closed when unavailable.
+pub const FLAG_DEVICE_CUDA: u32 = 8;
+const KNOWN_FLAGS: u32 = FLAG_BANDWIDTH | FLAG_DEVICE_METAL | FLAG_DEVICE_WGPU | FLAG_DEVICE_CUDA;
 
 /// The planned budget as sent. `u64::MAX` survives the plan only when no
 /// limit was known and the caller set none: that is no bound, and is sent
@@ -165,7 +168,7 @@ fn probe_device(
     check: Check,
 ) -> Result<Option<(DeviceProbe, u32)>, String> {
     let budget = || ojas_core::Budget::new(caller);
-    match flags & (FLAG_DEVICE_METAL | FLAG_DEVICE_WGPU) {
+    match flags & (FLAG_DEVICE_METAL | FLAG_DEVICE_WGPU | FLAG_DEVICE_CUDA) {
         0 => Ok(None),
         FLAG_DEVICE_METAL => {
             #[cfg(target_os = "macos")]
@@ -185,6 +188,30 @@ fn probe_device(
                 check,
             )?));
             Ok(model::device_probe(&opened)?.map(|p| (p, crate::load::DEVICE_WGPU)))
+        }
+        FLAG_DEVICE_CUDA => {
+            let opened = if let Some(provider) =
+                crate::external::external_provider(crate::load::DEVICE_CUDA)
+            {
+                let backend =
+                    crate::owner::open_external(std::sync::Arc::clone(&provider), budget(), check)?;
+                model::Opened::External { backend, provider }
+            } else if crate::plugin::has_cuda_plugin() {
+                let backend = crate::owner::open_cuda_plugin(budget(), check)?;
+                model::Opened::CudaPlugin(backend)
+            } else {
+                return Err(crate::cuda_refused());
+            };
+            let probe = model::device_probe(&opened)?.unwrap_or(DeviceProbe::External(
+                crate::external::ExternalMemory {
+                    kind: ojas_device::Device::Cuda,
+                    memory_bytes: MemoryReport::Unknown,
+                    resident_bytes: MemoryReport::Unknown,
+                    pool_cache_bytes: MemoryReport::Unknown,
+                    architecture: MemoryArchitecture::Unknown,
+                },
+            ));
+            Ok(Some((probe, crate::load::DEVICE_CUDA)))
         }
         _ => Err("system profile: at most one device flag".to_string()),
     }
@@ -506,11 +533,15 @@ mod tests {
     #[test]
     fn bad_payloads_are_refused() {
         let mut flagged = 1u64.to_le_bytes().to_vec();
-        flagged.extend_from_slice(&8u32.to_le_bytes());
+        flagged.extend_from_slice(&16u32.to_le_bytes());
         assert!(profile_request(&flagged, never())
             .unwrap_err()
             .contains("unknown flags"));
         flagged[8..].copy_from_slice(&(FLAG_DEVICE_METAL | FLAG_DEVICE_WGPU).to_le_bytes());
+        assert!(profile_request(&flagged, never())
+            .unwrap_err()
+            .contains("at most one device flag"));
+        flagged[8..].copy_from_slice(&(FLAG_DEVICE_WGPU | FLAG_DEVICE_CUDA).to_le_bytes());
         assert!(profile_request(&flagged, never())
             .unwrap_err()
             .contains("at most one device flag"));
@@ -525,5 +556,66 @@ mod tests {
             let err = profile_request(&vec![1u8; n], never()).unwrap_err();
             assert!(err.contains("shape"), "{err}");
         }
+    }
+
+    #[test]
+    fn cuda_flag_fails_closed_without_provider_and_probes_with_external_provider() {
+        use crate::external::{
+            register_external_device_provider, unregister_external_device_provider,
+            ExternalDeviceProvider, ExternalMemory,
+        };
+        use ojas_core::{Backend, Budget};
+        use ojas_cpu::CpuBackend;
+        use ojas_device::{Device, DeviceError};
+        use std::sync::Arc;
+
+        // Ensure clean state before probing without a provider.
+        let _ = unregister_external_device_provider(crate::load::DEVICE_CUDA);
+
+        let err = device_profile(1 << 30, FLAG_DEVICE_CUDA).unwrap_err();
+        assert!(
+            err.contains("REFUSAL[") && err.contains("device=cuda"),
+            "expected structured CUDA refusal, got: {err}"
+        );
+
+        struct MockCudaProvider;
+        impl ExternalDeviceProvider for MockCudaProvider {
+            fn open(&self, budget: Budget) -> Result<Arc<dyn Backend + Send + Sync>, DeviceError> {
+                Ok(Arc::new(CpuBackend::new(budget)))
+            }
+
+            fn memory_probe(
+                &self,
+                _backend: &(dyn Backend + Send + Sync),
+            ) -> Option<ExternalMemory> {
+                Some(ExternalMemory {
+                    kind: Device::Cuda,
+                    memory_bytes: MemoryReport::Known(24 << 30),
+                    resident_bytes: MemoryReport::Known(2 << 30),
+                    pool_cache_bytes: MemoryReport::Known(1 << 30),
+                    architecture: MemoryArchitecture::Discrete,
+                })
+            }
+        }
+
+        register_external_device_provider(crate::load::DEVICE_CUDA, Arc::new(MockCudaProvider))
+            .expect("register mock cuda provider");
+        let profiled = device_profile(4 << 30, FLAG_DEVICE_CUDA);
+        let _ = unregister_external_device_provider(crate::load::DEVICE_CUDA);
+
+        let got = profiled.expect("cuda profile with external provider");
+        assert_eq!(
+            got[Field::ProbeDevice as usize],
+            Some(u64::from(crate::load::DEVICE_CUDA))
+        );
+        assert_eq!(got[Field::DeviceMemoryBytes as usize], Some(24 << 30));
+        assert_eq!(
+            got[Field::DeviceRoomBytes as usize],
+            Some((24 << 30) - (2 << 30) - (1 << 30))
+        );
+        assert_eq!(got[Field::DevicePoolCacheBytes as usize], Some(1 << 30));
+        assert_eq!(got[Field::DeviceSharesHost as usize], Some(0));
+        let budget = got[Field::DeviceBudgetBytes as usize].expect("device budget");
+        assert!(budget > 0 && budget <= (4 << 30));
     }
 }

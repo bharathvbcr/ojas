@@ -45,7 +45,7 @@ use std::sync::Mutex;
 
 use crate::gate::Check;
 use crate::generate::{self, GEN_LOGITS};
-use crate::{load, session, tokenize, train};
+use crate::{decision, load, session, tokenize, train};
 
 /// Constant `OP_LOAD`.
 pub const OP_LOAD: u32 = 1;
@@ -95,8 +95,26 @@ pub const OP_DECODER_TRUNCATE: u32 = 20;
 pub const OP_DECODER_RESET: u32 = 21;
 /// Close a session's open decoder and release its KV-cache memory.
 pub const OP_DECODER_CLOSE: u32 = 22;
+/// Create a new binary decision model session on the requested device.
+pub const OP_DECISION_NEW: u32 = 23;
+/// Attach a binary decision trainer (AdamW, Adam, or SGD) to a decision session.
+pub const OP_DECISION_TRAIN_OPEN: u32 = 24;
+/// Run one binary BCE-with-logits training step on feature/label tensors.
+pub const OP_DECISION_TRAIN_STEP: u32 = 25;
+/// Score feature tensors on a decision session and return raw logits.
+pub const OP_DECISION_SCORE: u32 = 26;
+/// Save a decision session (weights, trainer state, calibrator) to a checkpoint directory.
+pub const OP_DECISION_SAVE: u32 = 27;
+/// Resume a decision session from a checkpoint directory on the requested device.
+pub const OP_DECISION_RESUME: u32 = 28;
+/// Fit a post-hoc probability calibrator (Temperature, Platt, or Isotonic) on validation logits.
+pub const OP_CALIBRATE_FIT: u32 = 29;
+/// Score raw logits with a fitted calibrator (session-attached or inline) to probabilities.
+pub const OP_CALIBRATE_SCORE: u32 = 30;
+/// Solve dual abstain thresholds `[low, high]` minimizing expected cost subject to coverage constraints.
+pub const OP_THRESHOLD_SOLVE: u32 = 31;
 
-const OPCODES: [u32; 20] = [
+const OPCODES: [u32; 29] = [
     OP_LOAD,
     OP_GENERATE,
     OP_FREE,
@@ -117,6 +135,15 @@ const OPCODES: [u32; 20] = [
     OP_DECODER_TRUNCATE,
     OP_DECODER_RESET,
     OP_DECODER_CLOSE,
+    OP_DECISION_NEW,
+    OP_DECISION_TRAIN_OPEN,
+    OP_DECISION_TRAIN_STEP,
+    OP_DECISION_SCORE,
+    OP_DECISION_SAVE,
+    OP_DECISION_RESUME,
+    OP_CALIBRATE_FIT,
+    OP_CALIBRATE_SCORE,
+    OP_THRESHOLD_SOLVE,
 ];
 
 /// Executes or returns install engine.
@@ -165,7 +192,7 @@ pub(crate) fn session_result(session: session::Session) -> Vec<u8> {
 /// Calls that allocate model-sized memory. Under critical memory pressure
 /// they are refused before any work; FREE, SAVE and the queries still run,
 /// so a host can always release memory and checkpoint.
-const ALLOCATING_OPS: [u32; 8] = [
+const ALLOCATING_OPS: [u32; 16] = [
     OP_LOAD,
     OP_NEW,
     OP_TRAIN_OPEN,
@@ -174,6 +201,14 @@ const ALLOCATING_OPS: [u32; 8] = [
     OP_SAMPLE,
     OP_GENERATE,
     OP_DECODER_OPEN,
+    OP_DECISION_NEW,
+    OP_DECISION_TRAIN_OPEN,
+    OP_DECISION_TRAIN_STEP,
+    OP_DECISION_SCORE,
+    OP_DECISION_RESUME,
+    OP_CALIBRATE_FIT,
+    OP_CALIBRATE_SCORE,
+    OP_THRESHOLD_SOLVE,
 ];
 
 /// Refuse `opcode` when it allocates and the kernel reports critical
@@ -231,6 +266,18 @@ fn dispatch_bytes(ctx: &JobContext, input: &[u8]) -> Result<Vec<u8>, String> {
         }
         OP_DECODER_RESET => generate::decoder_reset_request(input, check).map(|()| Vec::new()),
         OP_DECODER_CLOSE => generate::decoder_close_request(input, check).map(|()| Vec::new()),
+        OP_DECISION_NEW => decision::new_request(input, check).map(session_result),
+        OP_DECISION_TRAIN_OPEN => decision::train_open_request(input, check).map(|()| Vec::new()),
+        OP_DECISION_TRAIN_STEP => {
+            decision::train_step_request(input, check).map(decision::DecisionStepOut::to_bytes)
+        }
+        OP_DECISION_SCORE => decision::score_request(input, check),
+        OP_DECISION_SAVE => decision::save_request(input, check).map(|()| Vec::new()),
+        OP_DECISION_RESUME => decision::resume_request(input, check).map(session_result),
+        OP_CALIBRATE_FIT => decision::calibrate_fit_request(input, check).map(|out| out.to_bytes()),
+        OP_CALIBRATE_SCORE => decision::calibrate_score_request(input, check),
+        OP_THRESHOLD_SOLVE => decision::threshold_solve_request(input, check)
+            .map(decision::DualThresholdOut::to_bytes),
         other => Err(format!("unknown opcode {other}")),
     }
 }

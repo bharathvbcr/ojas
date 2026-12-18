@@ -51,7 +51,7 @@ import (
 
 // ojasABIVersion must match OJAS_ABI_VERSION in ojas-capi/src/lib.rs.
 // Bump both whenever an ojas_* C symbol, opcode number, or TLV tag changes.
-const ojasABIVersion uint32 = 1
+const ojasABIVersion uint32 = 2
 
 // Opcodes of ojas-capi (ojas-capi/src/engine.rs). Opcode 15 sets the
 // process memory ceiling (SetMemoryCeiling); 16 reads the host profile
@@ -78,6 +78,15 @@ const (
 	opDecoderTrunc           uint32 = 20
 	opDecoderReset           uint32 = 21
 	opDecoderClose           uint32 = 22
+	opDecisionNew            uint32 = 23
+	opDecisionTrainOpen      uint32 = 24
+	opDecisionTrainStep      uint32 = 25
+	opDecisionScore          uint32 = 26
+	opDecisionSave           uint32 = 27
+	opDecisionResume         uint32 = 28
+	opCalibrateFit           uint32 = 29
+	opCalibrateScore         uint32 = 30
+	opThresholdSolve         uint32 = 31
 	genLogits                uint32 = 1
 	stepSampled              uint32 = 0
 	stepTokens               uint32 = 1
@@ -179,6 +188,45 @@ const (
 	tagStop        uint32 = 54
 	tagPrompt      uint32 = 55
 	tagCapacity    uint32 = 56
+
+	// Decision model spec tags (60..=63).
+	tagInputDim     uint32 = 60
+	tagHiddenDims   uint32 = 61
+	tagActivation   uint32 = 62
+	tagUseLayerNorm uint32 = 63
+
+	// Decision training config tags (65..=72).
+	tagOptimizer   uint32 = 65
+	tagLR          uint32 = 66
+	tagWeightDecay uint32 = 67
+	tagBeta1       uint32 = 68
+	tagBeta2       uint32 = 69
+	tagEps         uint32 = 70
+	tagMomentum    uint32 = 71
+	tagPosWeight   uint32 = 72
+
+	// Decision batch & scoring tensor slice tags (75..=79).
+	tagSamples       uint32 = 75
+	tagFeatures      uint32 = 76
+	tagLabels        uint32 = 77
+	tagSampleWeights uint32 = 78
+	tagLogits        uint32 = 79
+
+	// Calibration & dual-threshold solver tags (80..=93).
+	tagCalMethod   uint32 = 80
+	tagCalMaxIter  uint32 = 81
+	tagCalLR       uint32 = 82
+	tagCalTol      uint32 = 83
+	tagCalL2Reg    uint32 = 84
+	tagCalParams   uint32 = 85
+	tagProbs       uint32 = 86
+	tagFPCost      uint32 = 87
+	tagFNCost      uint32 = 88
+	tagAbstainCost uint32 = 89
+	tagMinCoverage uint32 = 90
+	tagMaxAbstain  uint32 = 91
+	tagGridSteps   uint32 = 92
+	tagSessionID   uint32 = 93
 )
 
 // record writes one option record: count u32, then tag u32, len u32, value
@@ -220,6 +268,14 @@ func (r *record) u32s(tag uint32, v []uint32) *record {
 	b := make([]byte, 0, 4*len(v))
 	for _, x := range v {
 		b = binary.LittleEndian.AppendUint32(b, x)
+	}
+	return r.raw(tag, b)
+}
+
+func (r *record) f32s(tag uint32, v []float32) *record {
+	b := make([]byte, 0, 4*len(v))
+	for _, x := range v {
+		b = binary.LittleEndian.AppendUint32(b, math.Float32bits(x))
 	}
 	return r.raw(tag, b)
 }
