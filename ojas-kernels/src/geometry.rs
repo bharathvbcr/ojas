@@ -621,6 +621,22 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         GridKind::Folded("lane idx >= word 0 * word 1 (heads * time)"),
     ),
     (
+        "exact_sdpa_bwd_delta",
+        GridKind::Folded("lane idx >= word 0 (total rows)"),
+    ),
+    (
+        "exact_sdpa_bwd_dq",
+        GridKind::Folded("lane idx >= word 0 * word 1 (heads * time)"),
+    ),
+    (
+        "exact_sdpa_bwd_dk",
+        GridKind::Folded("lane idx >= word 0 * word 1 (kv_heads * time)"),
+    ),
+    (
+        "exact_sdpa_bwd_dv",
+        GridKind::Folded("lane idx >= word 0 * word 1 (kv_heads * time)"),
+    ),
+    (
         "exact_ce_fwd_rows",
         GridKind::Folded("lane row >= word 0 (rows)"),
     ),

@@ -1277,16 +1277,11 @@ fn tape_provider(snap: &Snapshot, ids: &[u32], mut r: Row, clip: bool) -> Row {
         (targets, adapters)
     };
     r.num("adapter_sites", targets.len() as u64);
-    let open_cfg = OpenConfig::new(
-        spec,
-        cfg.tower_prefix.clone(),
-        weights,
-        provider_base_identity(&weights),
-        n,
-    )
-    .with_linears(DType::Bf16)
-    .with_table(DType::Bf16)
-    .with_activations(checkpoint);
+    let identity = provider_base_identity(&weights);
+    let open_cfg = OpenConfig::new(spec, cfg.tower_prefix.clone(), weights, identity, n)
+        .with_linears(DType::Bf16)
+        .with_table(DType::Bf16)
+        .with_activations(checkpoint);
     let hooks = DeviceHooks {
         freeze: Some(Box::new(|b: &MetalBackend, t: &Tensor| b.freeze_checked(t))),
         rebind: Some(Box::new(|b: &MetalBackend, budget: Budget| {

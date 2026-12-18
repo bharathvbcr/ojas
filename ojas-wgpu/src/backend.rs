@@ -750,6 +750,26 @@ const EXACT_SDPA_FWD: Kernel = k(
     "exact_sdpa_fwd",
     &[R(2), R(3), R(4), W(5), W(6)],
 );
+const EXACT_SDPA_BWD_DELTA: Kernel = k(
+    WgslModule::Exact,
+    "exact_sdpa_bwd_delta",
+    &[R(2), R(3), W(5)],
+);
+const EXACT_SDPA_BWD_DQ: Kernel = k(
+    WgslModule::Exact,
+    "exact_sdpa_bwd_dq",
+    &[R(2), R(3), R(4), R(11), R(12), R(13), W(5)],
+);
+const EXACT_SDPA_BWD_DK: Kernel = k(
+    WgslModule::Exact,
+    "exact_sdpa_bwd_dk",
+    &[R(2), R(3), R(4), R(11), R(12), R(13), W(5)],
+);
+const EXACT_SDPA_BWD_DV: Kernel = k(
+    WgslModule::Exact,
+    "exact_sdpa_bwd_dv",
+    &[R(2), R(3), R(11), R(12), W(5)],
+);
 const EXACT_CE_FWD_ROWS: Kernel = k(WgslModule::Exact, "exact_ce_fwd_rows", &[R(2), R(8), W(5)]);
 const EXACT_CE_FWD_MEAN: Kernel = k(WgslModule::Exact, "exact_ce_fwd_mean", &[R(2), W(5)]);
 const EXACT_CE_BWD: Kernel = k(WgslModule::Exact, "exact_ce_bwd", &[R(2), R(8), W(5)]);
@@ -3637,6 +3657,7 @@ pub const WGPU_EXACT_OPS: &[&str] = &[
     "softmax_forward",
     "softmax_backward",
     "causal_sdpa_forward",
+    "causal_sdpa_backward",
     "cross_entropy_mean_forward",
     "cross_entropy_mean_backward",
     "silu_forward",
@@ -5004,8 +5025,98 @@ impl BackendModule for WgpuBackend {
         grad_output: &Tensor,
         window: Option<usize>,
     ) -> Result<(Tensor, Tensor, Tensor), OjasError> {
-        self.require_exact("causal_sdpa_backward")?;
         let d = causal_sdpa_backward_dims(q, k, v, output, lse, grad_output, window)?;
+        if self.numerics == Numerics::Exact {
+            let op = SDPA_B;
+            let qv = self.placed(op, q)?;
+            let kv = self.placed(op, k)?;
+            let vv = self.placed(op, v)?;
+            let ov = self.placed(op, output)?;
+            let lv = self.placed(op, lse)?;
+            let gyv = self.placed(op, grad_output)?;
+            let (gq, gqb) = self.out(op, qv.shape())?;
+            let (gk, gkb) = self.out(op, kv.shape())?;
+            let (gv, gvb) = self.out(op, vv.shape())?;
+            if d.batch == 0 || d.seq == 0 || d.head_dim == 0 {
+                return Ok((gq, gk, gv));
+            }
+            let total_heads = d
+                .batch
+                .checked_mul(d.heads)
+                .ok_or_else(|| overflow(op, "exact sdpa bwd total heads"))?;
+            let total_kv_heads = d
+                .batch
+                .checked_mul(d.kv_heads)
+                .ok_or_else(|| overflow(op, "exact sdpa bwd total kv heads"))?;
+            let total_q_rows = total_heads
+                .checked_mul(d.seq)
+                .ok_or_else(|| overflow(op, "exact sdpa bwd total q rows"))?;
+            let total_kv_rows = total_kv_heads
+                .checked_mul(d.seq)
+                .ok_or_else(|| overflow(op, "exact sdpa bwd total kv rows"))?;
+            let q_grid = self.lanes(total_q_rows)?;
+            let kv_grid = self.lanes(total_kv_rows)?;
+            let (_delta, deltab) = self.out(op, &[d.batch, d.heads, d.seq])?;
+            let mut job = self.job(op);
+            let qb = bind(op, &mut job, &qv)?;
+            let kb = bind(op, &mut job, &kv)?;
+            let vb = bind(op, &mut job, &vv)?;
+            let ob = bind(op, &mut job, &ov)?;
+            let lb = bind(op, &mut job, &lv)?;
+            let gyb = bind(op, &mut job, &gyv)?;
+            let win = window.unwrap_or(0);
+            let scale = sdpa_scale(u(op, d.head_dim)?)?;
+            job.dispatch(
+                &EXACT_SDPA_BWD_DELTA,
+                &[u(op, total_q_rows)?, u(op, d.head_dim)?],
+                &[&gyb, &ob, &deltab],
+                q_grid,
+            )?;
+            job.dispatch(
+                &EXACT_SDPA_BWD_DQ,
+                &[
+                    u(op, total_heads)?,
+                    u(op, d.seq)?,
+                    u(op, d.head_dim)?,
+                    scale.to_bits(),
+                    u(op, d.kv_heads)?,
+                    u(op, d.heads)?,
+                    u(op, win)?,
+                ],
+                &[&qb, &kb, &vb, &gyb, &lb, &deltab, &gqb],
+                q_grid,
+            )?;
+            job.dispatch(
+                &EXACT_SDPA_BWD_DK,
+                &[
+                    u(op, total_kv_heads)?,
+                    u(op, d.seq)?,
+                    u(op, d.head_dim)?,
+                    scale.to_bits(),
+                    u(op, d.kv_heads)?,
+                    u(op, d.heads)?,
+                    u(op, win)?,
+                ],
+                &[&qb, &kb, &vb, &gyb, &lb, &deltab, &gkb],
+                kv_grid,
+            )?;
+            job.dispatch(
+                &EXACT_SDPA_BWD_DV,
+                &[
+                    u(op, total_kv_heads)?,
+                    u(op, d.seq)?,
+                    u(op, d.head_dim)?,
+                    scale.to_bits(),
+                    u(op, d.kv_heads)?,
+                    u(op, d.heads)?,
+                    u(op, win)?,
+                ],
+                &[&qb, &kb, &gyb, &lb, &gvb],
+                kv_grid,
+            )?;
+            job.commit()?;
+            return Ok((gq, gk, gv));
+        }
         self.sdpa_backward(SDPA_B, d, window, [q, k, v, output, lse, grad_output])
     }
 
