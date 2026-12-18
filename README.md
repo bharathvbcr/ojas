@@ -451,6 +451,7 @@ Per-crate counts are from the run of <!--count:crates.date-->2026-12-05<!--/coun
 | [`ojas-infer`](ojas-infer) | Autoregressive inference | `CpuGpt` (nanolab block, GQA), KV cache, greedy and temperature/top-k/top-p sampling | <!--count:crate.ojas-infer-->58 passed<!--/count--> |
 | [`ojas-qwen35`](ojas-qwen35) | Host-neutral half of the Qwen3.5 training route (no step; the step is `TapeStepProvider` in `ojas-model`) | Config reader that refuses unsupported fields, tensor-name pre-flight, parameter groups, state on disk; empty off macOS | <!--count:crate.ojas-qwen35-->61 passed, 11 ignored<!--/count--> |
 | [`ojas-train`](ojas-train) | Training loop, schedules and recipes over ojas | `sha256` (re-exported from `ojas_io::sha256`), `lappi::{step, trainer, schedule, recipe, adamw, mock, run_control, pyjson}` (Lappi's `qd-train` modules, imported with history) | <!--count:crate.ojas-train-->155 passed, 4 ignored<!--/count--> |
+| [`ojas-calibrate`](ojas-calibrate) | Post-hoc probability calibration, reliability diagnostics & dual-threshold selective classification | `TemperatureScaler`, `PlattScaler`, `IsotonicCalibrator` (PAVA), `CalibrationReport`, `DualThresholdSolver`, `DualThresholdPolicy`, `Calibrator` (JSON v1) | see `cargo test -p ojas-calibrate` |
 | [`ojas-cluster`](ojas-cluster) | Scaling-law e-means and Lloyd's k-means clustering | `emeans_fit`, `EmeansEngine`, `EmeansSession`, `lloyd_fit`, `ClusterDevice` (CPU SIMD/Accelerate; Metal through tessl behind the default `metal` feature, macOS only) | <!--count:crate.ojas-cluster-->34 passed<!--/count--> |
 | [`ojas-capi`](ojas-capi) | C-ABI dispatch & session store | `dispatch` opcodes (load, new, train, save, resume, tokenize, sample, system profile, memory ceiling), `DeviceCPUAuto`, preflight validation, typed error kinds (`ErrPressure`), panic firewall | <!--count:crate.ojas-capi-->127 passed, 1 ignored<!--/count--> |
 | [`ojas-gusset-engine`](ojas-gusset-engine) | Go link archive | Umbrella staticlib `libgusset.a` for Go CGO integration | 0 tests (the Go suite covers it) |
@@ -461,7 +462,7 @@ Per-crate counts are from the run of <!--count:crates.date-->2026-12-05<!--/coun
 | [`ojas-test-support`](ojas-test-support) | Shared workspace test helpers | Common fixtures and test utilities | test support crate |
 | [`xtask`](xtask) | Workspace maintenance CLI | `doc-parity` (capabilities/counts/op-coverage/snippet gates) | CLI binary |
 
-All 25 workspace members from `Cargo.toml` are listed above. The dropped scaffold crates `ojas-optim` and `ojas-engine` are gone; composable layers, optimizers, and generic training helpers live in `ojas-nn`, and the nanolab GPT model lives in `ojas-model`.
+All 26 workspace members from `Cargo.toml` are listed above. The dropped scaffold crates `ojas-optim` and `ojas-engine` are gone; composable layers, optimizers, and generic training helpers live in `ojas-nn`, and the nanolab GPT model lives in `ojas-model`.
 
 ---
 
