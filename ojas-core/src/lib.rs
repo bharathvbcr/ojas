@@ -105,9 +105,10 @@ pub use backend::{
 pub use batch_norm::{BatchNormOut, RunningStats};
 pub use budget::{Budget, BudgetTrimHandler, Reservation, Scratch};
 pub use checkpoint::{
-    prefix_bytes, prefix_bytes_for_version, prefix_bytes_v2, read_prefix, read_prefix_versioned,
-    CheckpointPrefix, CheckpointV1, DataCursor, NamedBlob, OptimizerCheckpoint, CHECKPOINT_MAGIC,
-    CHECKPOINT_VERSION, CHECKPOINT_VERSION_V2,
+    prefix_bytes, prefix_bytes_for_version, prefix_bytes_v2, prefix_bytes_v3, read_prefix,
+    read_prefix_versioned, CheckpointPrefix, CheckpointV1, DataCursor, NamedBlob,
+    OptimizerCheckpoint, CHECKPOINT_MAGIC, CHECKPOINT_VERSION, CHECKPOINT_VERSION_V2,
+    CHECKPOINT_VERSION_V3,
 };
 pub use collective::{BackendCollective, ReduceOp};
 pub use dtype::{
