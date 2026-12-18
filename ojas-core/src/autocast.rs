@@ -157,6 +157,7 @@ impl Fp8TensorScale {
                 requested: (history_len * std::mem::size_of::<f32>()) as u64,
                 cap: 0,
                 live: 0,
+                detail: None,
             });
         }
         amax_history.resize(history_len, 0.0);
@@ -1122,6 +1123,7 @@ impl<B: Backend> Autocast<B> {
                     requested: 1,
                     cap: MAX_FP8_TRACKED_TENSORS as u64,
                     live: table.entries.len() as u64,
+                    detail: None,
                 });
             }
             let entry = Fp8TensorScale::new(history_len)?;
