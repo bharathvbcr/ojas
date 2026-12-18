@@ -255,27 +255,28 @@ pub const RMS_NORM_EPS: f32 = 1e-6;
 /// the denominator even when the coefficient is clamped to 1.
 pub const CLIP_GRAD_NORM_EPS: f32 = 1e-6;
 
-/// `MetalBackend`'s tiled causal attention forward and tiled attention backward
-/// refuse a head dimension above this.
+/// `MetalBackend`'s causal attention *forward* refuses a head dimension above
+/// this.
 ///
-/// The tiled forward and backward kernels are instantiated for widths 16, 32,
-/// 64, 128, 256 and 512, and a head dimension pads up to the next width (so
-/// 320 runs on the 512 kernel). Nothing is clamped: a larger head dimension is
-/// [`OjasError::UnsupportedHeadDim`]. The remaining general scalar attention
-/// kernels ojas builds (the scalar general forward, split-K kernels and cached
-/// attention) stop at [`METAL_MAX_GENERAL_HEAD_DIM`]; a non-causal
-/// `attention_forward` that routes to tessl's `encoder_attn` is that kernel's
-/// own limit (it runs 512). `WgpuBackend` is not covered by either: its limit
-/// is `ojas_kernels::ATTENTION_MAX_HEAD_DIM` (256, one WebGPU workgroup of 256
-/// invocations). The separate tiny training step in `ojas-metal/src/gpu.rs`
-/// accepts only 64 and refuses anything else as a shape error.
+/// The tiled forward kernels are instantiated for widths 16, 32, 64, 128, 256
+/// and 512, and a head dimension pads up to the next width (so 320 runs on the
+/// 512 kernel). Nothing is clamped: a larger head dimension is
+/// [`OjasError::UnsupportedHeadDim`]. The other attention kernels ojas builds
+/// (the backward, the general attention kernels, cached attention) stop at
+/// [`METAL_MAX_GENERAL_HEAD_DIM`]; a non-causal `attention_forward` that
+/// routes to tessl's `encoder_attn` is that kernel's own limit (it runs 512). `WgpuBackend` is not covered by either: its
+/// limit is `ojas_kernels::ATTENTION_MAX_HEAD_DIM` (256, one WebGPU workgroup
+/// of 256 invocations). The separate tiny training step in
+/// `ojas-metal/src/gpu.rs` accepts only 64 and refuses anything else as a
+/// shape error.
 pub const METAL_MAX_HEAD_DIM: u32 = 512;
 
-/// The head dimension the scalar general attention forward, split-K kernels
-/// and cached attention ojas builds for Metal stop at (eight values per lane
-/// of a 32-lane simdgroup). The tiled causal forward and tiled attention
-/// backward (`ojas_attn_bwd_*`, `ojas_attn_gen_bwd_*`, with split-register
-/// 512-dim tiling) support up to [`METAL_MAX_HEAD_DIM`] (512).
+/// The head dimension the other attention kernels ojas builds for Metal stop at: the tiled
+/// backward (`ojas_attn_bwd_*`, `ojas_attn_gen_bwd_*`; two accumulators of
+/// the head width a thread cannot hold at 512), the scalar general forward
+/// (eight values per lane of a 32-lane simdgroup), the split-K kernels and
+/// cached attention. A model whose attention runs the whole stack on Metal
+/// preflights against this, not [`METAL_MAX_HEAD_DIM`].
 pub const METAL_MAX_GENERAL_HEAD_DIM: u32 = 256;
 
 const _: () = assert!(METAL_MAX_GENERAL_HEAD_DIM <= METAL_MAX_HEAD_DIM);

@@ -127,19 +127,6 @@ pub(crate) fn swiglu_backward_bf16(
     ))
 }
 
-pub(crate) fn round_f32_to_bf16_tensor(
-    op: &'static str,
-    budget: &Budget,
-    src: &Tensor,
-) -> Result<Tensor, OjasError> {
-    let vals = src.f32_slice()?;
-    let mut out = Scratch::<u16>::try_alloc(vals.len(), budget)?;
-    for (dst, &v) in out.as_mut_slice().iter_mut().zip(vals) {
-        *dst = round_checked(op, v)?;
-    }
-    Tensor::from_half_scratch(out, DType::Bf16, src.shape())
-}
-
 pub(crate) fn gelu_erf_forward_bf16(
     op: &'static str,
     budget: &Budget,
@@ -341,18 +328,13 @@ pub(crate) fn rope_partial_bf16(
         heads,
         dim,
         rotary,
-        batched,
     } = dims;
     let half = rotary / 2;
     let n = product(op, &[rows, dim])?;
     let mut out = Scratch::<u16>::try_alloc(n, budget)?;
     let dst = out.as_mut_slice();
     for row in 0..rows {
-        let t = if batched {
-            row / heads
-        } else {
-            (row / heads) % time
-        };
+        let t = (row / heads) % time;
         let src = &xv[row * dim..(row + 1) * dim];
         let c = &cv[t * rotary..(t + 1) * rotary];
         let s = &sv[t * rotary..(t + 1) * rotary];
@@ -522,8 +504,8 @@ pub(crate) fn slice_backward_bf16(
 #[cfg(test)]
 mod tests {
     use ojas_core::{
-        bf16_to_f32, f32_to_bf16, rope_tables_2d, BackendFloat, BackendModule, Budget, DType,
-        RopeScaling, Tensor,
+        bf16_to_f32, rope_tables_2d, BackendFloat, BackendModule, Budget, DType, RopeScaling,
+        Tensor,
     };
 
     use crate::CpuBackend;
@@ -650,55 +632,6 @@ mod tests {
     }
 
     #[test]
-    fn rms_norm_bf16_forward_and_backward_match_f32_reference() {
-        let budget = Budget::new(1 << 22);
-        let cpu = CpuBackend::new(budget.clone());
-        let x_vals: Vec<f32> = (0..24).map(|i| (i as f32 - 12.0) * 0.3).collect();
-        let w_vals: Vec<f32> = (0..8).map(|i| 0.75 + i as f32 * 0.1).collect();
-        let dy_vals: Vec<f32> = (0..24).map(|i| ((i % 7) as f32 - 3.0) * 0.2).collect();
-
-        let x_bf = bf16_tensor(&x_vals, &[3, 8], &budget);
-        let w_bf = bf16_tensor(&w_vals, &[8], &budget);
-        let dy_bf = bf16_tensor(&dy_vals, &[3, 8], &budget);
-
-        let x_f32 = Tensor::from_f32(&bf16_to_f32_vec(&x_bf), &[3, 8], &budget).unwrap();
-        let w_f32 = Tensor::from_f32(&bf16_to_f32_vec(&w_bf), &[8], &budget).unwrap();
-        let dy_f32 = Tensor::from_f32(&bf16_to_f32_vec(&dy_bf), &[3, 8], &budget).unwrap();
-
-        let y_bf = cpu.rms_norm_forward(&x_bf, &w_bf, 1e-5).unwrap();
-        let y_ref = cpu.rms_norm_forward(&x_f32, &w_f32, 1e-5).unwrap();
-        assert_eq!(y_bf.dtype(), DType::Bf16);
-        let expected_bits: Vec<u16> = y_ref
-            .to_f32_vec()
-            .unwrap()
-            .into_iter()
-            .map(f32_to_bf16)
-            .collect();
-        assert_eq!(y_bf.bf16_slice().unwrap(), expected_bits.as_slice());
-
-        let (dx_bf, dw_bf) = cpu.rms_norm_backward(&x_bf, &w_bf, &dy_bf, 1e-5).unwrap();
-        let (dx_ref, dw_ref) = cpu
-            .rms_norm_backward(&x_f32, &w_f32, &dy_f32, 1e-5)
-            .unwrap();
-        assert_eq!(dx_bf.dtype(), DType::Bf16);
-        assert_eq!(dw_bf.dtype(), DType::Bf16);
-        let dx_bits: Vec<u16> = dx_ref
-            .to_f32_vec()
-            .unwrap()
-            .into_iter()
-            .map(f32_to_bf16)
-            .collect();
-        let dw_bits: Vec<u16> = dw_ref
-            .to_f32_vec()
-            .unwrap()
-            .into_iter()
-            .map(f32_to_bf16)
-            .collect();
-        assert_eq!(dx_bf.bf16_slice().unwrap(), dx_bits.as_slice());
-        assert_eq!(dw_bf.bf16_slice().unwrap(), dw_bits.as_slice());
-    }
-
-    #[test]
     fn rope_2d_batched_f32_and_bf16_roundtrip_and_interleaved_bf16() {
         let budget = Budget::new(1 << 22);
         let cpu = CpuBackend::new(budget.clone());
@@ -714,8 +647,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cos_full.shape(), &[b, t, d]);
-        let (cos_part, sin_part) = rope_tables_2d(
-            &pos_ids,
+        let pos_1d: Vec<u32> = (0..t as u32).collect();
+        let (cos_part, sin_part) = ojas_core::rope_tables_1d(
+            &pos_1d,
             rotary,
             10000.0,
             RopeScaling::Yarn {
@@ -728,7 +662,7 @@ mod tests {
             &budget,
         )
         .unwrap();
-        assert_eq!(cos_part.shape(), &[b, t, rotary]);
+        assert_eq!(cos_part.shape(), &[t, rotary]);
 
         let x_vals: Vec<f32> = (0..b * t * h * d)
             .map(|i| ((i as f32 * 0.37).sin()) * 1.5)

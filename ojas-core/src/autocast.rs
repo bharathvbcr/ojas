@@ -705,6 +705,16 @@ pub const SAM_AUTOCAST_POLICY: &[(&str, AutocastClass)] = &[
         "relu_backward",
         AutocastClass::Pointwise { tag_from: &[0, 1] },
     ),
+    (
+        "swiglu_forward",
+        AutocastClass::Pointwise { tag_from: &[0, 1] },
+    ),
+    (
+        "swiglu_backward",
+        AutocastClass::Pointwise {
+            tag_from: &[0, 1, 2],
+        },
+    ),
     ("scale_forward", AutocastClass::Pointwise { tag_from: &[0] }),
     (
         "broadcast_add_forward",

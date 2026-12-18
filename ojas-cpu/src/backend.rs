@@ -299,13 +299,8 @@ impl CpuBackend {
     ) -> Result<Tensor, OjasError> {
         const OP: &str = "rms_norm_forward";
         let exec = self.exec();
-        let wide = matmul_operands(OP, exec, &self.budget, [input, weight])?;
-        let [x, w] = wide.each_ref().map(Wide::values);
-        let y = rms_forward(OP, &self.budget, exec, x, w, dims, eps, input.shape())?;
-        if input.dtype() == DType::Bf16 {
-            return crate::bf16_ops::round_f32_to_bf16_tensor(OP, &self.budget, &y);
-        }
-        Ok(y)
+        let [x, w] = f32_operands(OP, exec, [input, weight])?;
+        rms_forward(OP, &self.budget, exec, x, w, dims, eps, input.shape())
     }
 
     /// RMSNorm backward after its validator (see [`Self::rms_norm_fwd`]).
@@ -319,22 +314,11 @@ impl CpuBackend {
     ) -> Result<(Tensor, Tensor), OjasError> {
         const OP: &str = "rms_norm_backward";
         let exec = self.exec();
-        let wide = matmul_operands(OP, exec, &self.budget, [input, weight, grad_output])?;
-        let ins = wide.each_ref().map(Wide::values);
+        let ins = f32_operands(OP, exec, [input, weight, grad_output])?;
         let shapes = [input.shape(), weight.shape()];
         let [grad_x, grad_w] = fill_outs(OP, &self.budget, self.exec(), shapes, |grads| {
             rms_backward(OP, &self.budget, exec, ins, dims, eps, grads)
         })?;
-        let grad_x = if input.dtype() == DType::Bf16 {
-            crate::bf16_ops::round_f32_to_bf16_tensor(OP, &self.budget, &grad_x)?
-        } else {
-            grad_x
-        };
-        let grad_w = if weight.dtype() == DType::Bf16 {
-            crate::bf16_ops::round_f32_to_bf16_tensor(OP, &self.budget, &grad_w)?
-        } else {
-            grad_w
-        };
         Ok((grad_x, grad_w))
     }
 

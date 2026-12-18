@@ -481,16 +481,11 @@ pub(crate) fn rope_partial(
         heads,
         dim,
         rotary,
-        batched,
     } = d;
     let half = rotary / 2;
     fill_rows(op, budget, exec, shape, rows, dim, |range, out| {
         for (local, row) in range.enumerate() {
-            let t = if batched {
-                row / heads
-            } else {
-                (row / heads) % time
-            };
+            let t = (row / heads) % time;
             let (c, s) = (
                 &cos[t * rotary..(t + 1) * rotary],
                 &sin[t * rotary..(t + 1) * rotary],

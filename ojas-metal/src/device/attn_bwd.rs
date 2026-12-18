@@ -180,16 +180,11 @@ impl Worker {
             set_u32(b, bias_q, at + 10);
             set_f32(b, geom.scale, at + 11);
         };
-        let bwd_threads = if width == ATTN_WIDE_WIDTH {
-            ATTN_WIDE_THREADS
-        } else {
-            ATTN_THREADS
-        };
         self.ktg(
             &format!("ojas_attn_gen_bwd_dq_d{width}"),
             q_len.div_ceil(TILE_Q),
             planes,
-            bwd_threads,
+            ATTN_THREADS,
             |b| {
                 common(b);
                 bind(b, &dq, 8);
@@ -200,7 +195,7 @@ impl Worker {
             &format!("ojas_attn_gen_bwd_dkv_d{width}"),
             kv_len.div_ceil(TILE_K),
             planes / g.rep as usize,
-            bwd_threads,
+            ATTN_THREADS,
             |b| {
                 common(b);
                 bind(b, &dk, 8);
@@ -222,7 +217,7 @@ impl Worker {
                 &format!("ojas_attn_gen_bwd_dbias_d{width}"),
                 kv_len.div_ceil(TILE_K),
                 y,
-                bwd_threads,
+                ATTN_THREADS,
                 |b| {
                     common(b);
                     bind(b, dbias, 8);

@@ -607,10 +607,10 @@ fn refusals_match_the_validator_and_the_device_limits() {
     assert_eq!(format!("{err:?}"), format!("{cpu_err:?}"));
 
     // A head dim past the limit names it.
-    let wide = Case::new(1, 1, 1, 3, 3, 513);
+    let wide = Case::new(1, 1, 1, 3, 3, 257);
     let w = Operands::host(&wide, 4);
     let dw = w.up(&m);
-    let wy = up(&m, &rand(&[1, 1, 3, 513], 5, 1.0));
+    let wy = up(&m, &rand(&[1, 1, 3, 257], 5, 1.0));
     let wl = up(&m, &rand(&[1, 1, 3], 6, 1.0));
     let err = m
         .attention_backward(
@@ -628,8 +628,8 @@ fn refusals_match_the_validator_and_the_device_limits() {
         matches!(
             err,
             OjasError::UnsupportedHeadDim {
-                head_dim: 513,
-                limit: 512
+                head_dim: 257,
+                limit: 256
             }
         ),
         "{err:?}"

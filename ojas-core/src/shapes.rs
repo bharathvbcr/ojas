@@ -493,8 +493,8 @@ pub struct Conv1dDims {
 }
 
 /// Dimensions of a partial RoPE over `[batch, time, heads, dim]` with
-/// `[time, rotary]` or `[batch, time, rotary]` tables: the leading `rotary` of
-/// each head's `dim` values rotate, the rest pass through.
+/// `[time, rotary]` tables: the leading `rotary` of each head's `dim` values
+/// rotate, the rest pass through.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PartialRopeDims {
     /// `batch * time * heads`.
@@ -507,8 +507,6 @@ pub struct PartialRopeDims {
     pub dim: usize,
     /// Rotary (`rotary`).
     pub rotary: usize,
-    /// `true` when `cos`/`sin` are `[batch, time, rotary]`, `false` when `[time, rotary]`.
-    pub batched: bool,
 }
 
 /// Dimensions of the gated delta rule's log decay: `a` `[..., heads]`, and
@@ -919,7 +917,7 @@ fn rms_layout(
 }
 
 /// [`crate::BackendModule::rms_norm_forward`]: `input` `[..., dim]` (rank 1 or
-/// more) and `weight` `[dim]`, each `F32` or `Bf16`. A non-finite `eps` is
+/// more) and `weight` `[dim]`, both `F32`. A non-finite `eps` is
 /// [`OjasError::NonFinite`], checked after the operands and before the
 /// shapes, where every backend checks it today.
 pub fn rms_norm_forward_dims(
@@ -928,8 +926,7 @@ pub fn rms_norm_forward_dims(
     eps: f32,
 ) -> Result<RmsDims, OjasError> {
     const OP: &str = RMS_NORM_FORWARD;
-    pointwise_operand(OP, input)?;
-    pointwise_operand(OP, weight)?;
+    f32_operands(OP, &[input, weight])?;
     rms_layout(OP, input, weight, eps)
 }
 
@@ -942,9 +939,7 @@ pub fn rms_norm_backward_dims(
     eps: f32,
 ) -> Result<RmsDims, OjasError> {
     const OP: &str = RMS_NORM_BACKWARD;
-    pointwise_operand(OP, input)?;
-    pointwise_operand(OP, weight)?;
-    pointwise_operand(OP, grad_output)?;
+    f32_operands(OP, &[input, weight, grad_output])?;
     same(OP, input.shape(), grad_output.shape())?;
     rms_layout(OP, input, weight, eps)
 }
@@ -1652,32 +1647,18 @@ fn rope_partial_layout(
             ),
         ));
     };
-    let (rotary, batched) = match *c {
-        [c_time, rotary] => {
-            if c_time != time {
-                return Err(refuse(
-                    op,
-                    format!("cos/sin hold {c_time} positions for {time}"),
-                ));
-            }
-            (rotary, false)
-        }
-        [c_batch, c_time, rotary] => {
-            if c_batch != batch || c_time != time {
-                return Err(refuse(
-                    op,
-                    format!("cos/sin hold [{c_batch}, {c_time}] positions for [{batch}, {time}]"),
-                ));
-            }
-            (rotary, true)
-        }
-        _ => {
-            return Err(refuse(
-                op,
-                format!("cos/sin {c:?} are not [time, rotary_dim] or [batch, time, rotary_dim]"),
-            ));
-        }
+    let &[c_time, rotary] = c else {
+        return Err(refuse(
+            op,
+            format!("cos/sin {c:?} are not [time, rotary_dim]"),
+        ));
     };
+    if c_time != time {
+        return Err(refuse(
+            op,
+            format!("cos/sin hold {c_time} positions for {time}"),
+        ));
+    }
     if !rotary.is_multiple_of(2) || rotary > dim {
         return Err(refuse(
             op,
@@ -1690,7 +1671,6 @@ fn rope_partial_layout(
         heads,
         dim,
         rotary,
-        batched,
     })
 }
 
@@ -8036,12 +8016,7 @@ mod tests {
             })
         ));
 
-        // RMSNorm and SwiGLU accept Bf16 inputs/weights.
-        let w = f32t(&[4]);
-        let w_bf = bf(&[4]);
-        assert!(rms_norm_forward_dims(&a, &w, 1e-5).is_ok());
-        assert!(rms_norm_forward_dims(&a, &w_bf, 1e-5).is_ok());
-        assert!(rms_norm_backward_dims(&a, &w_bf, &b, 1e-5).is_ok());
+        // SwiGLU and 2D half-split RoPE accept Bf16 inputs.
         assert!(swiglu_forward_dims(&a, &b).is_ok());
         assert!(swiglu_backward_dims(&a, &b, &a).is_ok());
         let x4 = bf(&[2, 3, 2, 4]);
@@ -8057,13 +8032,17 @@ mod tests {
                 heads: 2,
             }
         );
-        let pcos2d = f32t(&[2, 3, 2]);
-        let psin2d = f32t(&[2, 3, 2]);
-        let pd = rope_partial_forward_dims(&x4, &pcos2d, &psin2d).unwrap();
-        assert!(pd.batched);
-        assert_eq!((pd.time, pd.heads, pd.dim, pd.rotary), (3, 2, 4, 2));
 
-        // LayerNorm, losses, and optimizers stay strictly F32.
+        // Norms, losses, and optimizers stay strictly F32.
+        let w = f32t(&[4]);
+        assert!(matches!(
+            rms_norm_forward_dims(&a, &w, 1e-5),
+            Err(OjasError::Dtype {
+                expected: DType::F32,
+                got: DType::Bf16,
+                ..
+            })
+        ));
         assert!(matches!(
             layer_norm_forward_dims(&a, &w, &w, 1e-5),
             Err(OjasError::Dtype {

@@ -2166,10 +2166,11 @@ impl<B: Backend> Tape<B> {
     /// `k` and `v` `[B, Hkv, T, D]`, and an optional sliding `window`. The
     /// row log-sum-exp is kept on the tape for the backward.
     ///
-    /// On Metal head dims up to 512 (`ojas_core::backend_contract::METAL_MAX_HEAD_DIM`) run both
-    /// forward and backward on TensorOps-capable devices; larger head dims
-    /// fail with `OjasError::UnsupportedHeadDim`. The tape itself does not
-    /// check the device limit.
+    /// On Metal a head dim of 257 to 512 runs the forward (the 512 kernel)
+    /// and records, but the Metal backward stops at 256
+    /// (`ojas_core::backend_contract::METAL_MAX_GENERAL_HEAD_DIM`): `backward` fails with
+    /// `OjasError::UnsupportedHeadDim`, so training at those widths fails at
+    /// the first backward. The tape itself does not check the device limit.
     pub fn causal_sdpa(
         &mut self,
         q: Var,

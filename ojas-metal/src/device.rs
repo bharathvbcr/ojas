@@ -374,8 +374,6 @@ const KERNELS: &[&str] = &[
     "ojas_convt_nchw",
     "ojas_attn_bwd_dq_d256",
     "ojas_attn_bwd_dkv_d256",
-    "ojas_attn_bwd_dq_d512",
-    "ojas_attn_bwd_dkv_d512",
     "ojas_per_head_gate_fwd",
     "ojas_per_head_gate_bwd",
     "ojas_per_head_gate_scale",
@@ -386,19 +384,16 @@ const KERNELS: &[&str] = &[
     "ojas_attn_gen_bwd_dq_d64",
     "ojas_attn_gen_bwd_dq_d128",
     "ojas_attn_gen_bwd_dq_d256",
-    "ojas_attn_gen_bwd_dq_d512",
     "ojas_attn_gen_bwd_dkv_d16",
     "ojas_attn_gen_bwd_dkv_d32",
     "ojas_attn_gen_bwd_dkv_d64",
     "ojas_attn_gen_bwd_dkv_d128",
     "ojas_attn_gen_bwd_dkv_d256",
-    "ojas_attn_gen_bwd_dkv_d512",
     "ojas_attn_gen_bwd_dbias_d16",
     "ojas_attn_gen_bwd_dbias_d32",
     "ojas_attn_gen_bwd_dbias_d64",
     "ojas_attn_gen_bwd_dbias_d128",
     "ojas_attn_gen_bwd_dbias_d256",
-    "ojas_attn_gen_bwd_dbias_d512",
     "ojas_gemm_bf16_accum",
     "ojas_ln_fwd",
     "ojas_gated_rms_fwd",
@@ -3691,8 +3686,16 @@ impl Worker {
 
     /// Compiled width of the tiled attention backward (`ojas_attn_bwd_*_d*`,
     /// `ojas_attn_gen_bwd_*_d*`): the forward's widths through
-    /// [`ATTN_MAX_HEAD_DIM`] (512 via split-register tiled dKV on 8 simdgroups).
+    /// [`ATTN_MAX_GENERAL_HEAD_DIM`], and a refusal naming that limit above it,
+    /// so a head dim the forward runs at 512 is never run on a narrower or
+    /// absent backward kernel.
     fn attn_bwd_width(d: u32) -> Res<u32> {
+        if d > ATTN_MAX_GENERAL_HEAD_DIM {
+            return Err(OjasError::UnsupportedHeadDim {
+                head_dim: d,
+                limit: ATTN_MAX_GENERAL_HEAD_DIM,
+            });
+        }
         Self::attn_width(d)
     }
 
@@ -5093,16 +5096,11 @@ impl Worker {
                 bind(b, &lv, 4);
                 bind(b, &dvec, 5);
             };
-            let bwd_threads = if width == ATTN_WIDE_WIDTH {
-                ATTN_WIDE_THREADS
-            } else {
-                ATTN_THREADS
-            };
             self.ktg(
                 &format!("ojas_attn_bwd_dq_d{width}"),
                 groups,
                 g.bh as usize,
-                bwd_threads,
+                ATTN_THREADS,
                 |b| {
                     inputs(b);
                     bind(b, &dq, 6);
@@ -5117,7 +5115,7 @@ impl Worker {
                 &format!("ojas_attn_bwd_dkv_d{width}"),
                 groups,
                 (g.bh / g.rep) as usize,
-                bwd_threads,
+                ATTN_THREADS,
                 |b| {
                     inputs(b);
                     bind(b, &dk, 6);
