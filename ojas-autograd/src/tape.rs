@@ -332,6 +332,8 @@ enum Rec<B: Backend> {
         radius: Option<usize>,
         /// [`AttentionOpts::cu_seqlens`]: packed segment boundaries.
         cu_seqlens: Option<Vec<u32>>,
+        /// [`AttentionOpts::allow_neg_inf_bias`]: permit `-inf` bias masking.
+        allow_neg_inf_bias: bool,
     },
     Gate {
         x: usize,
@@ -615,9 +617,25 @@ enum Rec<B: Backend> {
         pred: usize,
         target: usize,
     },
+    BceLossWithOpts {
+        pred: usize,
+        target: usize,
+        reduction: ojas_core::LossReduction,
+        pos_weight: Option<Tensor>,
+        weight: Option<Tensor>,
+        mask: Option<Tensor>,
+    },
     BceWithLogits {
         logits: usize,
         target: usize,
+    },
+    BceWithLogitsWithOpts {
+        logits: usize,
+        target: usize,
+        reduction: ojas_core::LossReduction,
+        pos_weight: Option<Tensor>,
+        weight: Option<Tensor>,
+        mask: Option<Tensor>,
     },
     KlDiv {
         log_probs: usize,
@@ -793,6 +811,7 @@ impl<B: Backend> Clone for Rec<B> {
                 scale,
                 radius,
                 cu_seqlens,
+                allow_neg_inf_bias,
             } => Rec::Attn {
                 q: *q,
                 k: *k,
@@ -806,6 +825,7 @@ impl<B: Backend> Clone for Rec<B> {
                 scale: *scale,
                 radius: *radius,
                 cu_seqlens: cu_seqlens.clone(),
+                allow_neg_inf_bias: *allow_neg_inf_bias,
             },
             Rec::Gate {
                 x,
@@ -1123,9 +1143,39 @@ impl<B: Backend> Clone for Rec<B> {
                 pred: *pred,
                 target: *target,
             },
+            Rec::BceLossWithOpts {
+                pred,
+                target,
+                reduction,
+                pos_weight,
+                weight,
+                mask,
+            } => Rec::BceLossWithOpts {
+                pred: *pred,
+                target: *target,
+                reduction: *reduction,
+                pos_weight: pos_weight.clone(),
+                weight: weight.clone(),
+                mask: mask.clone(),
+            },
             Rec::BceWithLogits { logits, target } => Rec::BceWithLogits {
                 logits: *logits,
                 target: *target,
+            },
+            Rec::BceWithLogitsWithOpts {
+                logits,
+                target,
+                reduction,
+                pos_weight,
+                weight,
+                mask,
+            } => Rec::BceWithLogitsWithOpts {
+                logits: *logits,
+                target: *target,
+                reduction: *reduction,
+                pos_weight: pos_weight.clone(),
+                weight: weight.clone(),
+                mask: mask.clone(),
             },
             Rec::KlDiv { log_probs, targets } => Rec::KlDiv {
                 log_probs: *log_probs,
@@ -1215,6 +1265,7 @@ impl<B: Backend> Rec<B> {
                 scale,
                 radius,
                 cu_seqlens,
+                allow_neg_inf_bias,
             } => Rec::Attn {
                 q: m(q),
                 k: m(k),
@@ -1228,6 +1279,7 @@ impl<B: Backend> Rec<B> {
                 scale,
                 radius,
                 cu_seqlens,
+                allow_neg_inf_bias,
             },
             Rec::Gate {
                 x,
@@ -1531,9 +1583,39 @@ impl<B: Backend> Rec<B> {
                 pred: m(pred),
                 target: m(target),
             },
+            Rec::BceLossWithOpts {
+                pred,
+                target,
+                reduction,
+                pos_weight,
+                weight,
+                mask,
+            } => Rec::BceLossWithOpts {
+                pred: m(pred),
+                target: m(target),
+                reduction,
+                pos_weight,
+                weight,
+                mask,
+            },
             Rec::BceWithLogits { logits, target } => Rec::BceWithLogits {
                 logits: m(logits),
                 target: m(target),
+            },
+            Rec::BceWithLogitsWithOpts {
+                logits,
+                target,
+                reduction,
+                pos_weight,
+                weight,
+                mask,
+            } => Rec::BceWithLogitsWithOpts {
+                logits: m(logits),
+                target: m(target),
+                reduction,
+                pos_weight,
+                weight,
+                mask,
             },
             Rec::KlDiv { log_probs, targets } => Rec::KlDiv {
                 log_probs: m(log_probs),
@@ -2217,6 +2299,29 @@ impl<B: Backend> Tape<B> {
         scale: Option<f32>,
         radius: Option<usize>,
     ) -> Result<Var, OjasError> {
+        self.attention_with_opts(
+            q, k, v, bias, key_lens, causal, window, scale, radius, false,
+        )
+    }
+
+    /// [`Tape::attention_with`] with [`AttentionOpts::allow_neg_inf_bias`]:
+    /// when `allow_neg_inf_bias` is `true`, `-inf` entries in `bias` mask out
+    /// the corresponding key positions in softmax and receive `0.0` gradient
+    /// while `NaN` and `+inf` still fail with [`OjasError::NonFinite`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_with_opts(
+        &mut self,
+        q: Var,
+        k: Var,
+        v: Var,
+        bias: Option<Var>,
+        key_lens: Option<Tensor>,
+        causal: bool,
+        window: Option<usize>,
+        scale: Option<f32>,
+        radius: Option<usize>,
+        allow_neg_inf_bias: bool,
+    ) -> Result<Var, OjasError> {
         const OP: &str = "Tape::attention";
         let q = self.index(q, OP)?;
         let k = self.index(k, OP)?;
@@ -2236,6 +2341,7 @@ impl<B: Backend> Tape<B> {
             scale,
             radius,
             cu_seqlens: None,
+            allow_neg_inf_bias,
         })
     }
 
@@ -2269,6 +2375,7 @@ impl<B: Backend> Tape<B> {
             scale,
             radius: None,
             cu_seqlens: Some(cu_seqlens),
+            allow_neg_inf_bias: false,
         })
     }
 
@@ -2786,11 +2893,65 @@ impl<B: Backend> Tape<B> {
         self.record(Rec::BceLoss { pred, target })
     }
 
+    /// Configurable binary cross-entropy loss with optional `pos_weight`,
+    /// per-element `weight`, `mask`, and reduction
+    /// ([`ojas_core::BackendModule::bce_loss_with_opts_forward`]).
+    pub fn bce_loss_with_opts(
+        &mut self,
+        pred: Var,
+        target: Var,
+        reduction: ojas_core::LossReduction,
+        pos_weight: Option<Tensor>,
+        weight: Option<Tensor>,
+        mask: Option<Tensor>,
+    ) -> Result<Var, OjasError> {
+        let pred = self.index(pred, "Tape::bce_loss_with_opts")?;
+        let target = self.index(target, "Tape::bce_loss_with_opts")?;
+        let pos_weight = pos_weight.map(|t| self.place(t)).transpose()?;
+        let weight = weight.map(|t| self.place(t)).transpose()?;
+        let mask = mask.map(|t| self.place(t)).transpose()?;
+        self.record(Rec::BceLossWithOpts {
+            pred,
+            target,
+            reduction,
+            pos_weight,
+            weight,
+            mask,
+        })
+    }
+
     /// Scalar `[1]` fused binary cross-entropy with logits ([`ojas_core::BackendModule::bce_with_logits_forward`]).
     pub fn bce_with_logits(&mut self, logits: Var, target: Var) -> Result<Var, OjasError> {
         let logits = self.index(logits, "Tape::bce_with_logits")?;
         let target = self.index(target, "Tape::bce_with_logits")?;
         self.record(Rec::BceWithLogits { logits, target })
+    }
+
+    /// Configurable fused binary cross-entropy with logits supporting optional
+    /// `pos_weight`, per-element `weight`, `mask`, and reduction
+    /// ([`ojas_core::BackendModule::bce_with_logits_with_opts_forward`]).
+    pub fn bce_with_logits_with_opts(
+        &mut self,
+        logits: Var,
+        target: Var,
+        reduction: ojas_core::LossReduction,
+        pos_weight: Option<Tensor>,
+        weight: Option<Tensor>,
+        mask: Option<Tensor>,
+    ) -> Result<Var, OjasError> {
+        let logits = self.index(logits, "Tape::bce_with_logits_with_opts")?;
+        let target = self.index(target, "Tape::bce_with_logits_with_opts")?;
+        let pos_weight = pos_weight.map(|t| self.place(t)).transpose()?;
+        let weight = weight.map(|t| self.place(t)).transpose()?;
+        let mask = mask.map(|t| self.place(t)).transpose()?;
+        self.record(Rec::BceWithLogitsWithOpts {
+            logits,
+            target,
+            reduction,
+            pos_weight,
+            weight,
+            mask,
+        })
     }
 
     /// Scalar `[1]` Kullback-Leibler divergence loss ([`ojas_core::BackendModule::kl_div_forward`]).
@@ -3297,6 +3458,7 @@ impl<B: Backend> Tape<B> {
                 scale,
                 radius,
                 cu_seqlens,
+                allow_neg_inf_bias,
                 ..
             } => {
                 let opts = AttentionOpts {
@@ -3307,6 +3469,7 @@ impl<B: Backend> Tape<B> {
                     scale,
                     radius,
                     cu_seqlens: cu_seqlens.as_deref(),
+                    allow_neg_inf_bias,
                 };
                 if !self.grad_enabled {
                     let y = be.attention_forward(&v[q], &v[k], &v[vi], opts)?;
@@ -3326,6 +3489,7 @@ impl<B: Backend> Tape<B> {
                         scale,
                         radius,
                         cu_seqlens,
+                        allow_neg_inf_bias,
                     };
                     (y, rec)
                 }
@@ -3561,8 +3725,62 @@ impl<B: Backend> Tape<B> {
             }
             Rec::Matmul { a, b } => (be.matmul_forward(&v[a], &v[b])?, rec),
             Rec::BceLoss { pred, target } => (be.bce_loss_forward(&v[pred], &v[target])?, rec),
+            Rec::BceLossWithOpts {
+                pred,
+                target,
+                reduction,
+                pos_weight,
+                weight,
+                mask,
+            } => {
+                let opts = ojas_core::BceOpts {
+                    reduction,
+                    pos_weight: pos_weight.as_ref(),
+                    weight: weight.as_ref(),
+                    mask: mask.as_ref(),
+                };
+                let y = be.bce_loss_with_opts_forward(&v[pred], &v[target], opts)?;
+                (
+                    y,
+                    Rec::BceLossWithOpts {
+                        pred,
+                        target,
+                        reduction,
+                        pos_weight,
+                        weight,
+                        mask,
+                    },
+                )
+            }
             Rec::BceWithLogits { logits, target } => {
                 (be.bce_with_logits_forward(&v[logits], &v[target])?, rec)
+            }
+            Rec::BceWithLogitsWithOpts {
+                logits,
+                target,
+                reduction,
+                pos_weight,
+                weight,
+                mask,
+            } => {
+                let opts = ojas_core::BceOpts {
+                    reduction,
+                    pos_weight: pos_weight.as_ref(),
+                    weight: weight.as_ref(),
+                    mask: mask.as_ref(),
+                };
+                let y = be.bce_with_logits_with_opts_forward(&v[logits], &v[target], opts)?;
+                (
+                    y,
+                    Rec::BceWithLogitsWithOpts {
+                        logits,
+                        target,
+                        reduction,
+                        pos_weight,
+                        weight,
+                        mask,
+                    },
+                )
             }
             Rec::KlDiv { log_probs, targets } => {
                 (be.kl_div_forward(&v[log_probs], &v[targets])?, rec)
@@ -4310,6 +4528,194 @@ impl<B: Backend> Tape<B> {
                 }
                 Ok(())
             }
+            Rec::LogSoftmax { x, out } => {
+                if !self.is_frozen(x) {
+                    let vo = self.var_at(out);
+                    let shape = self.values[out].shape().to_vec();
+                    let rank = shape.len();
+                    let sum_g = self.reduce_sum(g, rank - 1)?;
+                    let mut sum_shape = shape;
+                    sum_shape[rank - 1] = 1;
+                    let sum_g_unsqueezed = self.reshape(sum_g, &sum_shape)?;
+                    let probs = self.exp(vo)?;
+                    let prod = self.broadcast_mul(probs, sum_g_unsqueezed)?;
+                    let gx = self.sub(g, prod)?;
+                    self.acc_graph(gvars, x, gx)?;
+                }
+                Ok(())
+            }
+            Rec::BceLoss { pred, target } => {
+                if !self.is_frozen(pred) {
+                    let n = self.values[pred].num_elements()? as f32;
+                    let vp = self.var_at(pred);
+                    let vt = self.var_at(target);
+                    let ones = self.backend.fill(
+                        self.values[pred].shape(),
+                        self.values[pred].dtype(),
+                        1.0,
+                    )?;
+                    let ones_v = self.frozen_leaf(ones)?;
+                    let one_minus_p = self.sub(ones_v, vp)?;
+                    let num = self.sub(vp, vt)?;
+                    let den = self.mul(vp, one_minus_p)?;
+                    let raw = self.div(num, den)?;
+                    let scaled = self.scale(raw, 1.0 / n)?;
+                    let gx = self.broadcast_mul(scaled, g)?;
+                    self.acc_graph(gvars, pred, gx)?;
+                }
+                Ok(())
+            }
+            Rec::BceLossWithOpts {
+                pred,
+                target,
+                reduction,
+                pos_weight,
+                weight,
+                mask,
+            } => {
+                if !self.is_frozen(pred) {
+                    let shape = self.values[pred].shape().to_vec();
+                    let dtype = self.values[pred].dtype();
+                    let n = self.values[pred].num_elements()? as f32;
+                    let vp = self.var_at(pred);
+                    let vt = self.var_at(target);
+                    let ones = self.frozen_leaf(self.backend.fill(&shape, dtype, 1.0)?)?;
+                    let one_minus_p = self.sub(ones, vp)?;
+                    let one_minus_t = self.sub(ones, vt)?;
+                    let pos_term_base = self.mul(vt, one_minus_p)?;
+                    let pos_term = if let Some(pw) = pos_weight {
+                        let pw_v = self.frozen_leaf(pw)?;
+                        self.broadcast_mul(pos_term_base, pw_v)?
+                    } else {
+                        pos_term_base
+                    };
+                    let neg_term = self.mul(one_minus_t, vp)?;
+                    let num = self.sub(neg_term, pos_term)?;
+                    let den = self.mul(vp, one_minus_p)?;
+                    let mut d = self.div(num, den)?;
+                    if let Some(w) = weight {
+                        let w_v = self.frozen_leaf(w)?;
+                        d = self.mul(d, w_v)?;
+                    }
+                    if let Some(m) = mask {
+                        let m_v = self.frozen_leaf(m)?;
+                        d = self.mul(d, m_v)?;
+                        if matches!(reduction, ojas_core::LossReduction::Mean) {
+                            let m_flat = self.reshape(m_v, &[self.values[pred].num_elements()?])?;
+                            let valid = self.reduce_sum(m_flat, 0)?;
+                            let one_t = self.backend.fill(&[], dtype, 1.0)?;
+                            let one_v = self.frozen_leaf(one_t)?;
+                            let inv_valid = self.div(one_v, valid)?;
+                            d = self.broadcast_mul(d, inv_valid)?;
+                        }
+                    } else if matches!(reduction, ojas_core::LossReduction::Mean) {
+                        d = self.scale(d, 1.0 / n)?;
+                    }
+                    let gx = match reduction {
+                        ojas_core::LossReduction::None => self.mul(d, g)?,
+                        ojas_core::LossReduction::Mean | ojas_core::LossReduction::Sum => {
+                            self.broadcast_mul(d, g)?
+                        }
+                    };
+                    self.acc_graph(gvars, pred, gx)?;
+                }
+                Ok(())
+            }
+            Rec::BceWithLogits { logits, target } => {
+                if !self.is_frozen(logits) {
+                    let n = self.values[logits].num_elements()? as f32;
+                    let vx = self.var_at(logits);
+                    let vt = self.var_at(target);
+                    let sig = self.sigmoid(vx)?;
+                    let diff = self.sub(sig, vt)?;
+                    let scaled = self.scale(diff, 1.0 / n)?;
+                    let gx = self.broadcast_mul(scaled, g)?;
+                    self.acc_graph(gvars, logits, gx)?;
+                }
+                Ok(())
+            }
+            Rec::BceWithLogitsWithOpts {
+                logits,
+                target,
+                reduction,
+                pos_weight,
+                weight,
+                mask,
+            } => {
+                if !self.is_frozen(logits) {
+                    let shape = self.values[logits].shape().to_vec();
+                    let dtype = self.values[logits].dtype();
+                    let n = self.values[logits].num_elements()? as f32;
+                    let vx = self.var_at(logits);
+                    let vt = self.var_at(target);
+                    let sig = self.sigmoid(vx)?;
+                    let mut d = if let Some(pw) = pos_weight {
+                        let ones = self.frozen_leaf(self.backend.fill(&shape, dtype, 1.0)?)?;
+                        let pw_v = self.frozen_leaf(pw)?;
+                        let pw_t = self.broadcast_mul(vt, pw_v)?;
+                        let pw_minus_1_t = self.sub(pw_t, vt)?;
+                        let log_weight = self.add(ones, pw_minus_1_t)?;
+                        let s_lw = self.mul(sig, log_weight)?;
+                        self.sub(s_lw, pw_t)?
+                    } else {
+                        self.sub(sig, vt)?
+                    };
+                    if let Some(w) = weight {
+                        let w_v = self.frozen_leaf(w)?;
+                        d = self.mul(d, w_v)?;
+                    }
+                    if let Some(m) = mask {
+                        let m_v = self.frozen_leaf(m)?;
+                        d = self.mul(d, m_v)?;
+                        if matches!(reduction, ojas_core::LossReduction::Mean) {
+                            let m_flat =
+                                self.reshape(m_v, &[self.values[logits].num_elements()?])?;
+                            let valid = self.reduce_sum(m_flat, 0)?;
+                            let one_t = self.backend.fill(&[], dtype, 1.0)?;
+                            let one_v = self.frozen_leaf(one_t)?;
+                            let inv_valid = self.div(one_v, valid)?;
+                            d = self.broadcast_mul(d, inv_valid)?;
+                        }
+                    } else if matches!(reduction, ojas_core::LossReduction::Mean) {
+                        d = self.scale(d, 1.0 / n)?;
+                    }
+                    let gx = match reduction {
+                        ojas_core::LossReduction::None => self.mul(d, g)?,
+                        ojas_core::LossReduction::Mean | ojas_core::LossReduction::Sum => {
+                            self.broadcast_mul(d, g)?
+                        }
+                    };
+                    self.acc_graph(gvars, logits, gx)?;
+                }
+                Ok(())
+            }
+            Rec::KlDiv { log_probs, targets } => {
+                if !self.is_frozen(log_probs) {
+                    let n = self.values[log_probs].num_elements()? as f32;
+                    let vq = self.var_at(targets);
+                    let raw = self.scale(vq, -1.0 / n)?;
+                    let gx = self.broadcast_mul(raw, g)?;
+                    self.acc_graph(gvars, log_probs, gx)?;
+                }
+                Ok(())
+            }
+            Rec::NllLoss {
+                log_probs,
+                targets,
+                ignore_index,
+            } => {
+                if !self.is_frozen(log_probs) {
+                    let raw_t = self.backend.nll_loss_backward(
+                        &self.values[log_probs],
+                        &targets,
+                        ignore_index,
+                    )?;
+                    let raw_v = self.frozen_leaf(raw_t)?;
+                    let gx = self.broadcast_mul(raw_v, g)?;
+                    self.acc_graph(gvars, log_probs, gx)?;
+                }
+                Ok(())
+            }
             Rec::Reshape { src, src_shape, .. } => {
                 if !self.is_frozen(src) {
                     let gx = self.reshape(g, &src_shape)?;
@@ -4584,6 +4990,7 @@ impl<B: Backend> Tape<B> {
                 scale,
                 radius,
                 cu_seqlens,
+                allow_neg_inf_bias,
             } => {
                 let lse = lse.ok_or_else(|| self.missing("attention's lse"))?;
                 let opts = AttentionOpts {
@@ -4594,6 +5001,7 @@ impl<B: Backend> Tape<B> {
                     scale,
                     radius,
                     cu_seqlens: cu_seqlens.as_deref(),
+                    allow_neg_inf_bias,
                 };
                 let bias_grad = bias.is_some_and(|b| !self.is_frozen(b));
                 let g = self.backend.attention_backward(
@@ -5013,6 +5421,28 @@ impl<B: Backend> Tape<B> {
                 let scaled = self.scale_loss_grad(raw, grad, seed)?;
                 self.acc(pred, scaled)
             }
+            Rec::BceLossWithOpts {
+                pred,
+                target,
+                reduction,
+                pos_weight,
+                weight,
+                mask,
+            } => {
+                let opts = ojas_core::BceOpts {
+                    reduction,
+                    pos_weight: pos_weight.as_ref(),
+                    weight: weight.as_ref(),
+                    mask: mask.as_ref(),
+                };
+                let gx = self.backend.bce_loss_with_opts_backward(
+                    &self.values[pred],
+                    &self.values[target],
+                    Some(grad),
+                    opts,
+                )?;
+                self.acc(pred, gx)
+            }
             Rec::BceWithLogits { logits, target } => {
                 require_scalar(grad)?;
                 let raw = self
@@ -5020,6 +5450,28 @@ impl<B: Backend> Tape<B> {
                     .bce_with_logits_backward(&self.values[logits], &self.values[target])?;
                 let scaled = self.scale_loss_grad(raw, grad, seed)?;
                 self.acc(logits, scaled)
+            }
+            Rec::BceWithLogitsWithOpts {
+                logits,
+                target,
+                reduction,
+                pos_weight,
+                weight,
+                mask,
+            } => {
+                let opts = ojas_core::BceOpts {
+                    reduction,
+                    pos_weight: pos_weight.as_ref(),
+                    weight: weight.as_ref(),
+                    mask: mask.as_ref(),
+                };
+                let gx = self.backend.bce_with_logits_with_opts_backward(
+                    &self.values[logits],
+                    &self.values[target],
+                    Some(grad),
+                    opts,
+                )?;
+                self.acc(logits, gx)
             }
             Rec::KlDiv { log_probs, targets } => {
                 require_scalar(grad)?;

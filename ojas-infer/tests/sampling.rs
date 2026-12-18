@@ -262,6 +262,7 @@ fn weights(budget: &Budget) -> (GptConfig, GptWeights) {
         rms_eps: 1e-6,
         tie_embeddings: true,
         window: None,
+        ..GptConfig::tiny()
     };
     let mut r = SplitMix64::new(0xABCD);
     let mut fill = |n: usize, scale: f64| -> Vec<f32> {
@@ -282,11 +283,14 @@ fn weights(budget: &Budget) -> (GptConfig, GptWeights) {
                 q_proj: t(fill(qd * d, 0.4), &[qd, d]),
                 k_proj: t(fill(kvd * d, 0.4), &[kvd, d]),
                 v_proj: t(fill(kvd * d, 0.4), &[kvd, d]),
-                q_norm: t(vec![1.0; dh], &[dh]),
-                k_norm: t(vec![1.0; dh], &[dh]),
-                gate_w: t(fill(cfg.n_head * d, 0.4), &[cfg.n_head, d]),
-                gate_b: t(fill(cfg.n_head, 0.5), &[cfg.n_head]),
-                vr_lambda: t(fill(1, 1.0), &[1]),
+                q_bias: None,
+                k_bias: None,
+                v_bias: None,
+                q_norm: Some(t(vec![1.0; dh], &[dh])),
+                k_norm: Some(t(vec![1.0; dh], &[dh])),
+                gate_w: Some(t(fill(cfg.n_head * d, 0.4), &[cfg.n_head, d])),
+                gate_b: Some(t(fill(cfg.n_head, 0.5), &[cfg.n_head])),
+                vr_lambda: Some(t(fill(1, 1.0), &[1])),
                 o_proj: t(fill(d * qd, 0.3), &[d, qd]),
                 norm2: t(vec![1.0; d], &[d]),
                 ffn_gate: t(fill(h * d, 0.4), &[h, d]),

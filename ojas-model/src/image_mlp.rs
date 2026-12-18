@@ -703,12 +703,20 @@ pub struct ClassificationObjective {
     scale: f32,
     /// The image count of the batch last planned and not yet closed.
     planned: Option<usize>,
+    shard_digest: Option<String>,
 }
 
 impl ClassificationObjective {
     /// Creates a new instance.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Bind the backing dataset's content digest (e.g. SHA-256 hex) into
+    /// checkpoints and constant-time resume verification.
+    pub fn with_shard_digest(mut self, digest: impl Into<String>) -> Self {
+        self.shard_digest = Some(digest.into());
+        self
     }
 }
 
@@ -717,6 +725,10 @@ impl Objective for ClassificationObjective {
 
     fn run_kind(&self) -> &'static str {
         "classify"
+    }
+
+    fn shard_digest(&self) -> Option<&str> {
+        self.shard_digest.as_deref()
     }
 
     /// `B` images become `B` sequences at row scale `1 / B`, so the per-image gradients sum to

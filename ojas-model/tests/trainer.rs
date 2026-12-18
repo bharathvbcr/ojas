@@ -1524,3 +1524,24 @@ fn trainer_new_preflight_refuses_unsupported_backend_ops_before_stepping() {
         );
     }
 }
+
+#[test]
+fn trainer_new_validates_token_bin_against_vocab_before_allocating() {
+    let spec = ModelSpec::tiny();
+    let mut tokens: Vec<u32> = (0..20_000)
+        .map(|i| (i as u32) % spec.vocab as u32)
+        .collect();
+    tokens[1234] = spec.vocab as u32;
+    let bin = ojas_data::TokenBin::from_u32(tokens);
+    let probe = Probe::new(exact(1 << 30));
+    let err = match Trainer::new(&probe, spec, &host_params(5), bin, config(1)) {
+        Ok(_) => panic!("Trainer::new succeeded despite out-of-vocab token"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("token 256 at index 1234"),
+        "expected out-of-vocab error with index, got: {err}"
+    );
+    assert_eq!(probe.count("embedding_forward"), 0);
+    assert_eq!(probe.budget().live_bytes().unwrap(), 0);
+}

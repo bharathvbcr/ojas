@@ -703,6 +703,69 @@ fn typed_ring_kv_cache_matches_cpu_exact_for_f32_bf16_and_fp8() {
 }
 
 #[test]
+fn paged_kv_cache_write_duplicate_slots_match_cpu_across_dtypes() {
+    use ojas_core::{Budget, DType};
+
+    let m = metal();
+    let c = cpu();
+    let b = Budget::new(u64::MAX);
+    let num_blocks = 4usize;
+    let block_size = 4usize;
+    let kv_heads = 2usize;
+    let head_dim = 16usize;
+
+    let slot_vals = [2u32, 9, 2, 15, 9, 9, 0, 2];
+    let slot_map = ok(
+        "slots",
+        Tensor::from_u32(&slot_vals, &[slot_vals.len()], &b),
+    );
+    let src = rand(&[slot_vals.len(), kv_heads, head_dim], 777, 2.0);
+
+    for dtype in [DType::F32, DType::Bf16, DType::Fp8E4M3] {
+        let mut cpool = ok(
+            "cpu pool",
+            Tensor::zeros(&[num_blocks, block_size, kv_heads, head_dim], dtype, &b),
+        );
+        let mut mpool = up(&m, &cpool);
+
+        ok(
+            "cpu write",
+            c.paged_kv_cache_write(&mut cpool, &src, &slot_map),
+        );
+        ok(
+            "metal write",
+            m.paged_kv_cache_write(&mut mpool, &up(&m, &src), &up(&m, &slot_map)),
+        );
+        ok("sync", m.sync());
+        let mhost = ok("download", m.download(&mpool));
+
+        match dtype {
+            DType::F32 => assert_eq!(
+                ok("m f32", mhost.f32_slice())
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .collect::<Vec<u32>>(),
+                ok("c f32", cpool.f32_slice())
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .collect::<Vec<u32>>(),
+                "F32 duplicate-slot parity mismatch"
+            ),
+            DType::Bf16 => assert_eq!(
+                ok("m bf16", mhost.bf16_slice()),
+                ok("c bf16", cpool.bf16_slice()),
+                "BF16 duplicate-slot parity mismatch"
+            ),
+            DType::Fp8E4M3 => assert_eq!(
+                ok("m fp8", mhost.fp8_slice()),
+                ok("c fp8", cpool.fp8_slice()),
+                "FP8 duplicate-slot parity mismatch"
+            ),
+            _ => unreachable!(),
+        }
+    }
+}
+#[test]
 fn paged_kv_cache_and_attention_match_cpu_exact_for_f32_bf16_and_fp8() {
     let m = metal();
     let c = cpu();

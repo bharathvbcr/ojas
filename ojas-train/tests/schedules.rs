@@ -293,6 +293,10 @@ impl Objective for NextToken {
         "ft"
     }
 
+    fn shard_digest(&self) -> Option<&str> {
+        Some("0000000000000000000000000000000000000000000000000000000000000000")
+    }
+
     fn plan(&mut self, batch: &Batch) -> Result<MicroBatchPlan, TrainError> {
         let tokens: Vec<u32> = (0..5).map(|k| ((batch.0 * 3 + k * 2) % 8) as u32).collect();
         Ok(MicroBatchPlan {
