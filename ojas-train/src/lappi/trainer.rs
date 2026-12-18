@@ -442,8 +442,12 @@ pub struct MicroBatchPlan {
 pub struct PackedBatchPlan<'a> {
     /// Borrowed concatenated input token ids.
     pub tokens: &'a [u32],
-    /// Borrowed concatenated target token ids.
-    pub targets: &'a [u32],
+    /// Optional explicit scored token positions in `0..tokens.len()`.
+    /// When `None`, every position `0..targets.len()` is scored.
+    pub positions: Option<Vec<u32>>,
+    /// Concatenated target token ids aligned with `positions` (or `0..tokens.len()` when
+    /// `positions` is `None`).
+    pub targets: Cow<'a, [u32]>,
     /// Cumulative segment boundary offsets (`[0, ..., tokens.len()]`).
     pub cu_seqlens: Cow<'a, [u32]>,
     /// Loss scale applied to every scored row in this packed micro-batch.
@@ -1395,22 +1399,29 @@ where
                 BankMode::Add
             };
             first_in_group = false;
-            let n_targets = packed_plan.targets.len();
-            if packed_positions.len() < n_targets {
-                let start = packed_positions.len();
-                packed_positions.reserve(n_targets - start);
-                for p in start..n_targets {
-                    packed_positions.push(u32::try_from(p).map_err(|_| {
-                        TrainError::Refused(format!("batch {index}: {n_targets} rows overflow u32"))
-                    })?);
+            let positions_slice: &[u32] = if let Some(ref pos) = packed_plan.positions {
+                pos.as_slice()
+            } else {
+                let n_targets = packed_plan.targets.len();
+                if packed_positions.len() < n_targets {
+                    let start = packed_positions.len();
+                    packed_positions.reserve(n_targets - start);
+                    for p in start..n_targets {
+                        packed_positions.push(u32::try_from(p).map_err(|_| {
+                            TrainError::Refused(format!(
+                                "batch {index}: {n_targets} rows overflow u32"
+                            ))
+                        })?);
+                    }
                 }
-            }
+                &packed_positions[..n_targets]
+            };
             let job = PackedSequenceJob {
                 tokens: packed_plan.tokens,
                 cu_seqlens: &packed_plan.cu_seqlens,
                 rows: RowTargets {
-                    positions: &packed_positions[..n_targets],
-                    targets: packed_plan.targets,
+                    positions: positions_slice,
+                    targets: &packed_plan.targets,
                     scale: packed_plan.row_scale,
                 },
                 hidden_at: &[],

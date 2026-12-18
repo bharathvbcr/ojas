@@ -8,8 +8,8 @@
 
 use ojas_core::shapes::{BroadcastDims, CeDims, ReduceDims, RmsDims};
 use ojas_core::{
-    exp_exact, ln_exact, log1p_exact, mix_seed_stream, pow_exact, splitmix64_counter, Budget,
-    LossReduction, OjasError, Scratch, Tensor,
+    exp_exact, exp_f64, ln_exact, ln_f64, log1p_f64, mix_seed_stream, pow_exact,
+    splitmix64_counter, Budget, LossReduction, OjasError, Scratch, Tensor,
 };
 
 use crate::encoder_ops::Operand;
@@ -684,9 +684,9 @@ pub(crate) fn log_softmax_forward(
                 let md = f64::from(m);
                 let mut sum_exp = 0.0f64;
                 for &v in x_row {
-                    sum_exp += f64::from(exp_exact(v - m));
+                    sum_exp += exp_f64(f64::from(v) - md);
                 }
-                let lse = md + f64::from(ln_exact(sum_exp as f32));
+                let lse = md + ln_f64(sum_exp);
                 for (d, &v) in d_row.iter_mut().zip(x_row) {
                     *d = (f64::from(v) - lse) as f32;
                 }
@@ -733,7 +733,7 @@ pub(crate) fn log_softmax_backward(
                     sum_g += f64::from(g);
                 }
                 for ((d, &lv), &g) in d_row.iter_mut().zip(y_row).zip(g_row) {
-                    *d = (f64::from(g) - f64::from(exp_exact(lv)) * sum_g) as f32;
+                    *d = (f64::from(g) - exp_f64(f64::from(lv)) * sum_g) as f32;
                 }
             }
             Ok(())
@@ -936,19 +936,6 @@ fn validate_bce_opt_values(op: &'static str, opts: &BceSlices<'_>) -> Result<(),
     Ok(())
 }
 
-#[inline]
-fn ln_one_minus_exact(p: f32) -> f64 {
-    if p <= 0.5 {
-        // 1 - p = 1 / (1 + p / (1 - p)), and q = p / (1 - p) is in [0, 1],
-        // avoiding cancellation for small p while staying inside log1p_exact's [0, 1] domain.
-        let q = (f64::from(p) / (1.0 - f64::from(p))) as f32;
-        -f64::from(log1p_exact(q))
-    } else {
-        // Sterbenz's lemma: 1.0 - p is exact in f32 for p in (0.5, 1.0].
-        f64::from(ln_exact(1.0 - p))
-    }
-}
-
 pub(crate) fn bce_loss_with_opts_forward(
     op: &'static str,
     budget: &Budget,
@@ -992,20 +979,21 @@ pub(crate) fn bce_loss_with_opts_forward(
             .pos_weight
             .map_or(1.0f64, |pw| f64::from(pw[i % pw.len()]));
         let w = opts.weight.map_or(1.0f64, |w| f64::from(w[i]));
+        let pd = f64::from(p);
         let td = f64::from(t);
         let term1 = if td == 0.0 || pw == 0.0 {
             0.0
         } else if p == 0.0 {
             return Err(nonfinite(op));
         } else {
-            pw * td * f64::from(ln_exact(p))
+            pw * (td * ln_f64(pd))
         };
         let term2 = if td == 1.0 {
             0.0
         } else if p == 1.0 {
             return Err(nonfinite(op));
         } else {
-            (1.0 - td) * ln_one_minus_exact(p)
+            (1.0 - td) * ln_f64(1.0 - pd)
         };
         let loss_i = -w * (term1 + term2);
         if !loss_i.is_finite() {
@@ -1199,10 +1187,15 @@ pub(crate) fn bce_with_logits_with_opts_forward(
             .pos_weight
             .map_or(1.0f64, |pw| f64::from(pw[i % pw.len()]));
         let w = opts.weight.map_or(1.0f64, |w| f64::from(w[i]));
-        let max_neg_x = (-xd).max(0.0);
-        let log_term = max_neg_x + f64::from(log1p_exact(exp_exact(-x.abs())));
-        let log_weight = 1.0 + (pw - 1.0) * td;
-        let loss_i = w * ((1.0 - td) * xd + log_weight * log_term);
+        let loss_i = if opts.pos_weight.is_none() {
+            let max_val = xd.max(0.0);
+            w * (max_val - xd * td + log1p_f64(exp_f64(-xd.abs())))
+        } else {
+            let max_neg_x = (-xd).max(0.0);
+            let log_term = max_neg_x + log1p_f64(exp_f64(-xd.abs()));
+            let log_weight = 1.0 + (pw - 1.0) * td;
+            w * ((1.0 - td) * xd + log_weight * log_term)
+        };
         if !loss_i.is_finite() {
             return Err(nonfinite(op));
         }
@@ -1274,7 +1267,7 @@ pub(crate) fn bce_with_logits_with_opts_backward(
                 dst[local_i] = 0.0;
                 continue;
             }
-            let x = logits[i];
+            let xd = f64::from(logits[i]);
             let td = f64::from(target[i]);
             let pw = opts
                 .pos_weight
@@ -1285,13 +1278,17 @@ pub(crate) fn bce_with_logits_with_opts_backward(
                 (Some(go), LossReduction::None) => f64::from(go[i]),
                 (Some(go), LossReduction::Mean | LossReduction::Sum) => f64::from(go[0]),
             };
-            let sig = if x >= 0.0 {
-                1.0 / (1.0 + f64::from(exp_exact(-x)))
+            let sig = if xd >= 0.0 {
+                1.0 / (1.0 + exp_f64(-xd))
             } else {
-                let e = f64::from(exp_exact(x));
+                let e = exp_f64(xd);
                 e / (1.0 + e)
             };
-            let d_i = sig * (1.0 + (pw - 1.0) * td) - pw * td;
+            let d_i = if opts.pos_weight.is_none() {
+                sig - td
+            } else {
+                sig * (1.0 + (pw - 1.0) * td) - pw * td
+            };
             dst[local_i] = (d_i * w * g * scale_factor) as f32;
         }
         Ok(())
@@ -1361,7 +1358,7 @@ pub(crate) fn kl_div_forward(
         }
         if q > 0.0 {
             let qd = f64::from(q);
-            sum += qd * (f64::from(ln_exact(q)) - f64::from(lp));
+            sum += qd * (ln_f64(qd) - f64::from(lp));
         }
     }
     let mean = (sum / log_probs.len() as f64) as f32;

@@ -36,9 +36,12 @@ func WithMaxUncollected(n int) Option
 func WithOpcode(opcode uint32) Option
 func WithPoolSize(n int) Option
 type AllocStats struct {
-	LiveBytes  uint64
-	PeakBytes  uint64
-	AllocCount uint64
+	LiveBytes          uint64
+	PeakBytes          uint64
+	AllocCount         uint64
+	DeviceLiveBytes    uint64
+	UnifiedDeviceBytes uint64
+	ParkedDrops        uint64
 }
 type Buffer struct {
 	// contains filtered or unexported fields

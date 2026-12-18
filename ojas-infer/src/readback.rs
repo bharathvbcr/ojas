@@ -98,11 +98,7 @@ pub(crate) fn readback_logits<B: Backend>(
     traffic.readback(logits)?;
     let mut row = Vec::new();
     row.try_reserve_exact(vocab)
-        .map_err(|_| OjasError::CapacityExceeded {
-            requested: (vocab * 4) as u64,
-            cap: 0,
-            live: 0,
-        })?;
+        .map_err(|_| OjasError::capacity_exceeded((vocab * 4) as u64, 0, 0))?;
     let (CopyOut { row, .. }, _) = ojas_core::lend(
         backend,
         &[logits],

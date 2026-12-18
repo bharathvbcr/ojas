@@ -305,8 +305,20 @@ fn invoke_op<B: Backend + ?Sized>(
         "matmul_backward" => b.matmul_backward(dev_t, dev_t, dev_t).map(|_| ()),
         "bce_loss_forward" => b.bce_loss_forward(dev_t, dev_t).map(|_| ()),
         "bce_loss_backward" => b.bce_loss_backward(dev_t, dev_t).map(|_| ()),
+        "bce_loss_with_opts_forward" => b
+            .bce_loss_with_opts_forward(dev_t, dev_t, ojas_core::BceOpts::default())
+            .map(|_| ()),
+        "bce_loss_with_opts_backward" => b
+            .bce_loss_with_opts_backward(dev_t, dev_t, None, ojas_core::BceOpts::default())
+            .map(|_| ()),
         "bce_with_logits_forward" => b.bce_with_logits_forward(dev_t, dev_t).map(|_| ()),
         "bce_with_logits_backward" => b.bce_with_logits_backward(dev_t, dev_t).map(|_| ()),
+        "bce_with_logits_with_opts_forward" => b
+            .bce_with_logits_with_opts_forward(dev_t, dev_t, ojas_core::BceOpts::default())
+            .map(|_| ()),
+        "bce_with_logits_with_opts_backward" => b
+            .bce_with_logits_with_opts_backward(dev_t, dev_t, None, ojas_core::BceOpts::default())
+            .map(|_| ()),
         "kl_div_forward" => b.kl_div_forward(dev_t, dev_t).map(|_| ()),
         "kl_div_backward" => b.kl_div_backward(dev_t, dev_t).map(|_| ()),
         "nll_loss_forward" => b.nll_loss_forward(dev_t, dev_t, None).map(|_| ()),
@@ -623,18 +635,10 @@ const METAL_REFUSED_OPS: &[&str] = &[
     "reduce_max_backward",
     "reduce_min",
     "reduce_min_backward",
-    "log_softmax_forward",
-    "log_softmax_backward",
     "matmul_forward",
     "matmul_backward",
-    "bce_loss_forward",
-    "bce_loss_backward",
-    "bce_with_logits_forward",
-    "bce_with_logits_backward",
-    "kl_div_forward",
-    "kl_div_backward",
-    "nll_loss_forward",
-    "nll_loss_backward",
+    "paged_kv_cache_write",
+    "paged_attention_forward",
     "cast_f16",
     "to_f16",
     "cast_fp8_e4m3",

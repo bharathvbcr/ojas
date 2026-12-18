@@ -33,6 +33,7 @@
 // Compiled with -ffp-contract=off and -fmetal-math-mode=safe;
 // transcendentals are `precise::`.
 #include <metal_stdlib>
+#include "norm_rescale.h"
 using namespace metal;
 
 #define VISION_ST_IN 0u
@@ -321,13 +322,32 @@ kernel void ojas_bn_stats(
         return;
     }
     const uint n = batch * spatial;
+    const float nf = (float)n;
     float acc = 0.0f;
     for (uint idx = lid; idx < n; idx += tptg) {
         const uint img = idx / spatial;
         const uint s = idx - img * spatial;
         acc += x[((ulong)img * channels + c) * spatial + s];
     }
-    const float mean = precise::divide(vision_tree_sum(partial, lid, acc), (float)n);
+    float mean = precise::divide(tessl_norm_tg_tree_sum(partial, lid, tptg, acc), nf);
+    if (!isfinite(mean)) {
+        float local_mx = 0.0f;
+        for (uint idx = lid; idx < n; idx += tptg) {
+            const uint img = idx / spatial;
+            const uint s = idx - img * spatial;
+            local_mx = tessl_norm_max_prop_nan(local_mx, fabs(x[((ulong)img * channels + c) * spatial + s]));
+        }
+        const float mx = tessl_norm_tg_tree_max(partial, lid, tptg, local_mx);
+        if (isfinite(mx) && mx > 0.0f) {
+            float acc_u = 0.0f;
+            for (uint idx = lid; idx < n; idx += tptg) {
+                const uint img = idx / spatial;
+                const uint s = idx - img * spatial;
+                acc_u += precise::divide(x[((ulong)img * channels + c) * spatial + s], mx);
+            }
+            mean = precise::divide(tessl_norm_tg_tree_sum(partial, lid, tptg, acc_u), nf) * mx;
+        }
+    }
     float squares = 0.0f;
     for (uint idx = lid; idx < n; idx += tptg) {
         const uint img = idx / spatial;
@@ -335,18 +355,58 @@ kernel void ojas_bn_stats(
         const float d = x[((ulong)img * channels + c) * spatial + s] - mean;
         squares += d * d;
     }
-    const float var = precise::divide(vision_tree_sum(partial, lid, squares), (float)n);
+    const float total_sq = tessl_norm_tg_tree_sum(partial, lid, tptg, squares);
+    const float var = precise::divide(total_sq, nf);
+    float var_u = var;
+    float m = 1.0f;
+    bool scaled = false;
+    if (tessl_norm_needs_rescale(total_sq) || !isfinite(var)) {
+        float local_max = 0.0f;
+        for (uint idx = lid; idx < n; idx += tptg) {
+            const uint img = idx / spatial;
+            const uint s = idx - img * spatial;
+            const float d = x[((ulong)img * channels + c) * spatial + s] - mean;
+            local_max = tessl_norm_max_prop_nan(local_max, fabs(d));
+        }
+        m = tessl_norm_tg_tree_max(partial, lid, tptg, local_max);
+        if (isfinite(m) && m > 0.0f) {
+            float sq_u = 0.0f;
+            for (uint idx = lid; idx < n; idx += tptg) {
+                const uint img = idx / spatial;
+                const uint s = idx - img * spatial;
+                const float u = precise::divide(x[((ulong)img * channels + c) * spatial + s] - mean, m);
+                sq_u += u * u;
+            }
+            var_u = precise::divide(tessl_norm_tg_tree_sum(partial, lid, tptg, sq_u), nf);
+            scaled = true;
+        } else if (!isfinite(m)) {
+            var_u = as_type<float>(TESSL_NORM_QNAN_BITS);
+            scaled = true;
+        } else {
+            var_u = 0.0f;
+            m = 1.0f;
+            scaled = false;
+        }
+    }
     if (lid == 0u) {
-        const float iv = precise::divide(1.0f, precise::sqrt(var + eps));
-        const float unbiased = precise::divide(var * (float)n, (float)(n - 1u));
+        float iv = 0.0f;
+        float unbiased = 0.0f;
+        bool bn_ok = false;
+        tessl_norm_bn_finalize(var_u, m, nf, eps, scaled, iv, unbiased, bn_ok);
         const float rmean = (1.0f - momentum) * rm[c] + momentum * mean;
         const float rvar = (1.0f - momentum) * rv[c] + momentum * unbiased;
-        mean_o[c] = mean;
-        invstd_o[c] = iv;
-        rm_o[c] = rmean;
-        rv_o[c] = rvar;
-        if (!isfinite(mean) || !isfinite(iv) || !isfinite(rmean) || !isfinite(rvar))
+        if (!bn_ok || !isfinite(mean) || !isfinite(iv) || !isfinite(rmean) || !isfinite(rvar)) {
+            ((device uint *)mean_o)[c] = TESSL_NORM_QNAN_BITS;
+            ((device uint *)invstd_o)[c] = TESSL_NORM_QNAN_BITS;
+            ((device uint *)rm_o)[c] = TESSL_NORM_QNAN_BITS;
+            ((device uint *)rv_o)[c] = TESSL_NORM_QNAN_BITS;
             vision_flag(st, VISION_ST_OUT);
+        } else {
+            mean_o[c] = mean;
+            invstd_o[c] = iv;
+            rm_o[c] = rmean;
+            rv_o[c] = rvar;
+        }
     }
 }
 

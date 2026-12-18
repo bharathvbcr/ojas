@@ -10,11 +10,12 @@
 //! - Every output element has one writer; reductions use deterministic fixed-chunk or
 //!   ascending `double` (`f64`) accumulation.
 
+use std::collections::HashMap;
 use std::fmt::Write;
 
 use crate::ir::{
-    BinaryOp, BroadcastOp, BufferAccess, Expr, KernelKind, KernelSpec, ReduceKind, ScalarType,
-    Stmt, UnaryOp,
+    infer_expr_type, validate_spec, BinaryOp, BroadcastOp, BufferAccess, Expr, KernelKind,
+    KernelSpec, ReduceKind, ScalarType, Stmt, UnaryOp,
 };
 
 /// `2^(j/256)` for `j in 0..256` as `(hi_bits, lo_bits)`, matching `ojas-core/src/exp2_j256.rs`.
@@ -279,6 +280,7 @@ pub fn emit_cuda(specs: &[KernelSpec]) -> String {
         if !spec.targets.cuda {
             continue;
         }
+        validate_spec(spec).unwrap_or_else(|e| panic!("{e}"));
         match &spec.kind {
             KernelKind::Elementwise { stmts } => {
                 emit_elementwise_cuda(&mut out, spec, stmts);
@@ -905,8 +907,9 @@ fn emit_elementwise_cuda(out: &mut String, spec: &KernelSpec, stmts: &[Stmt]) {
         writeln!(out, "        qd_check_out(_y0_v, fault, code);").unwrap();
         writeln!(out, "        y0[i] = _y0_v;").unwrap();
     } else {
+        let mut env = HashMap::new();
         for stmt in stmts {
-            emit_stmt_cuda(out, stmt, "        ");
+            emit_stmt_cuda(out, spec, stmt, &mut env, "        ");
         }
     }
     writeln!(out, "    }}").unwrap();
@@ -961,10 +964,11 @@ fn emit_block_reduce_cuda(out: &mut String, spec: &KernelSpec, map_stmts: &[Stmt
     )
     .unwrap();
     writeln!(out, "        if (i < n) {{").unwrap();
+    let mut env = HashMap::new();
     for stmt in map_stmts {
-        emit_stmt_cuda(out, stmt, "            ");
+        emit_stmt_cuda(out, spec, stmt, &mut env, "            ");
     }
-    let term_expr = fmt_expr_cuda(term);
+    let term_expr = fmt_expr_cuda(spec, term, &env);
     writeln!(out, "            float t_val = {term_expr};").unwrap();
     writeln!(out, "            qd_check_out(t_val, fault, code);").unwrap();
     writeln!(out, "            acc += (double)t_val;").unwrap();
@@ -1253,20 +1257,28 @@ fn emit_softmax_bwd_cuda(out: &mut String, spec: &KernelSpec) {
     .unwrap();
 }
 
-fn emit_stmt_cuda(out: &mut String, stmt: &Stmt, indent: &str) {
+fn emit_stmt_cuda(
+    out: &mut String,
+    spec: &KernelSpec,
+    stmt: &Stmt,
+    env: &mut HashMap<&'static str, ScalarType>,
+    indent: &str,
+) {
     match stmt {
         Stmt::Let { name, ty, value } => {
             let ty_str = match ty {
                 ScalarType::F32 => "float",
+                ScalarType::WideFloat => "double",
                 ScalarType::U32 => "unsigned int",
                 ScalarType::U64 => "unsigned long long",
                 ScalarType::Bool => "bool",
             };
-            let expr = fmt_expr_cuda(value);
+            let expr = fmt_expr_cuda(spec, value, env);
             writeln!(out, "{indent}const {ty_str} {name} = {expr};").unwrap();
+            env.insert(*name, *ty);
         }
         Stmt::CheckFinite(expr) => {
-            let e = fmt_expr_cuda(expr);
+            let e = fmt_expr_cuda(spec, expr, env);
             writeln!(out, "{indent}qd_check_out({e}, fault, code);").unwrap();
         }
         Stmt::Store {
@@ -1274,7 +1286,7 @@ fn emit_stmt_cuda(out: &mut String, stmt: &Stmt, indent: &str) {
             value,
             check_finite,
         } => {
-            let e = fmt_expr_cuda(value);
+            let e = fmt_expr_cuda(spec, value, env);
             if *check_finite {
                 writeln!(out, "{indent}const float _{buf}_v = {e};").unwrap();
                 writeln!(out, "{indent}qd_check_out(_{buf}_v, fault, code);").unwrap();
@@ -1296,47 +1308,86 @@ fn fmt_f32_cuda(v: f32) -> String {
     }
 }
 
-fn fmt_expr_cuda(expr: &Expr) -> String {
+fn fmt_f64_cuda(v: f64) -> String {
+    if v == 0.0 {
+        if v.is_sign_negative() {
+            "-0.0".to_string()
+        } else {
+            "0.0".to_string()
+        }
+    } else if v.fract() == 0.0 && v.abs() < 1e15 {
+        format!("{v:.1}")
+    } else {
+        format!("{v:?}")
+    }
+}
+
+fn fmt_expr_cuda(
+    spec: &KernelSpec,
+    expr: &Expr,
+    env: &HashMap<&'static str, ScalarType>,
+) -> String {
     match expr {
         Expr::Var(name) => (*name).to_string(),
         Expr::Param(name) => format!("p_{name}"),
         Expr::ConstF32(v) => fmt_f32_cuda(*v),
+        Expr::ConstWide(v) => fmt_f64_cuda(*v),
         Expr::NanF32 => "qd_gen_nan()".to_string(),
         Expr::ConstU32(v) => format!("{v}u"),
         Expr::ConstBool(b) => if *b { "true" } else { "false" }.to_string(),
         Expr::Load { buf } => format!("{buf}[i]"),
+        Expr::WidenF32(inner) => {
+            let x = fmt_expr_cuda(spec, inner, env);
+            format!("((double)({x}))")
+        }
+        Expr::NarrowF32(inner) => {
+            let x = fmt_expr_cuda(spec, inner, env);
+            format!("((float)({x}))")
+        }
         Expr::Unary(op, inner) => {
-            let x = fmt_expr_cuda(inner);
-            match op {
-                UnaryOp::Neg => format!("(-({x}))"),
-                UnaryOp::Abs => format!("fabsf({x})"),
-                UnaryOp::Sqrt => format!("sqrtf({x})"),
-                UnaryOp::Exp => format!("qd_exp({x})"),
-                UnaryOp::Log => format!("qd_log({x})"),
-                UnaryOp::Tanh => format!("qd_gen_tanh({x})"),
-                UnaryOp::Erf => format!("qd_gen_erf({x})"),
-                UnaryOp::Not => format!("(!({x}))"),
+            let ty = infer_expr_type(spec, inner, env).unwrap_or_else(|e| panic!("{e}"));
+            let x = fmt_expr_cuda(spec, inner, env);
+            match (ty, op) {
+                (_, UnaryOp::Neg) => format!("(-({x}))"),
+                (ScalarType::WideFloat, UnaryOp::Abs) => format!("fabs({x})"),
+                (ScalarType::WideFloat, UnaryOp::Sqrt) => format!("sqrt({x})"),
+                (ScalarType::WideFloat, other) => {
+                    panic!("unsupported WideFloat unary op {other:?} in CUDA emitter")
+                }
+                (_, UnaryOp::Abs) => format!("fabsf({x})"),
+                (_, UnaryOp::Sqrt) => format!("sqrtf({x})"),
+                (_, UnaryOp::Exp) => format!("qd_exp({x})"),
+                (_, UnaryOp::Log) => format!("qd_log({x})"),
+                (_, UnaryOp::Tanh) => format!("qd_gen_tanh({x})"),
+                (_, UnaryOp::Erf) => format!("qd_gen_erf({x})"),
+                (_, UnaryOp::Not) => format!("(!({x}))"),
             }
         }
         Expr::Binary(op, lhs, rhs) => {
-            let a = fmt_expr_cuda(lhs);
-            let b = fmt_expr_cuda(rhs);
-            match op {
-                BinaryOp::Add => format!("({a} + {b})"),
-                BinaryOp::Sub => format!("({a} - {b})"),
-                BinaryOp::Mul => format!("({a} * {b})"),
-                BinaryOp::Div => format!("({a} / {b})"),
-                BinaryOp::Min => format!("fminf({a}, {b})"),
-                BinaryOp::Max => format!("fmaxf({a}, {b})"),
-                BinaryOp::Pow => format!("qd_gen_pow({a}, {b})"),
-                BinaryOp::Eq => format!("({a} == {b})"),
-                BinaryOp::Ne => format!("({a} != {b})"),
-                BinaryOp::Lt => format!("({a} < {b})"),
-                BinaryOp::Le => format!("({a} <= {b})"),
-                BinaryOp::Gt => format!("({a} > {b})"),
-                BinaryOp::Ge => format!("({a} >= {b})"),
-                BinaryOp::And => format!("({a} && {b})"),
-                BinaryOp::Or => format!("({a} || {b})"),
+            let ty = infer_expr_type(spec, lhs, env).unwrap_or_else(|e| panic!("{e}"));
+            let a = fmt_expr_cuda(spec, lhs, env);
+            let b = fmt_expr_cuda(spec, rhs, env);
+            match (ty, op) {
+                (_, BinaryOp::Add) => format!("({a} + {b})"),
+                (_, BinaryOp::Sub) => format!("({a} - {b})"),
+                (_, BinaryOp::Mul) => format!("({a} * {b})"),
+                (_, BinaryOp::Div) => format!("({a} / {b})"),
+                (ScalarType::WideFloat, BinaryOp::Min) => format!("fmin({a}, {b})"),
+                (ScalarType::WideFloat, BinaryOp::Max) => format!("fmax({a}, {b})"),
+                (ScalarType::WideFloat, BinaryOp::Pow) => {
+                    panic!("unsupported WideFloat Pow in CUDA emitter")
+                }
+                (_, BinaryOp::Min) => format!("fminf({a}, {b})"),
+                (_, BinaryOp::Max) => format!("fmaxf({a}, {b})"),
+                (_, BinaryOp::Pow) => format!("qd_gen_pow({a}, {b})"),
+                (_, BinaryOp::Eq) => format!("({a} == {b})"),
+                (_, BinaryOp::Ne) => format!("({a} != {b})"),
+                (_, BinaryOp::Lt) => format!("({a} < {b})"),
+                (_, BinaryOp::Le) => format!("({a} <= {b})"),
+                (_, BinaryOp::Gt) => format!("({a} > {b})"),
+                (_, BinaryOp::Ge) => format!("({a} >= {b})"),
+                (_, BinaryOp::And) => format!("({a} && {b})"),
+                (_, BinaryOp::Or) => format!("({a} || {b})"),
             }
         }
         Expr::Select {
@@ -1344,9 +1395,9 @@ fn fmt_expr_cuda(expr: &Expr) -> String {
             then_val,
             else_val,
         } => {
-            let c = fmt_expr_cuda(cond);
-            let t = fmt_expr_cuda(then_val);
-            let f = fmt_expr_cuda(else_val);
+            let c = fmt_expr_cuda(spec, cond, env);
+            let t = fmt_expr_cuda(spec, then_val, env);
+            let f = fmt_expr_cuda(spec, else_val, env);
             format!("(({c}) ? ({t}) : ({f}))")
         }
         Expr::SplitMix64Uniform {
