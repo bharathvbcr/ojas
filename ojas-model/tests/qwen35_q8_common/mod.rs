@@ -87,12 +87,11 @@ pub fn q8_record() -> QuantizerRecord {
 
 /// The base file at `path` as an identity: its own name, its sha256 and `record`.
 pub fn identity_of(path: &Path, record: Option<QuantizerRecord>) -> BaseIdentity {
-    BaseIdentity {
-        file_name: path.file_name().unwrap().to_str().unwrap().to_string(),
-        sha256: file_sha256_hex(path).unwrap(),
-        shards: Vec::new(),
-        quantizer: record,
-    }
+    BaseIdentity::single(
+        path.file_name().unwrap().to_str().unwrap().to_string(),
+        file_sha256_hex(path).unwrap(),
+        record,
+    )
 }
 
 pub fn q8_identity() -> BaseIdentity {
