@@ -6272,7 +6272,8 @@ mod tests {
             OjasError::CapacityExceeded {
                 requested: 4,
                 cap: 8,
-                live: 8
+                live: 8,
+                ..
             }
         ));
         assert_eq!(autocast.inner.linear_calls.load(Ordering::Relaxed), 0);

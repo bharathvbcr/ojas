@@ -35,7 +35,13 @@
 pub mod dp;
 pub mod dpo;
 pub mod lappi;
+pub mod metrics;
 
+pub use metrics::{
+    confusion_matrix, f1_score, mcc, optimize_threshold, pr_auc, pr_curve, precision, recall,
+    roc_auc, roc_curve, threshold_sweep, youden_j, ConfusionMatrix, CostMatrix, MetricsError,
+    PrPoint, RocPoint, ThresholdObjective, ThresholdOptimization, ThresholdSweepPoint,
+};
 pub use ojas_io::sha256;
 
 /// Curated user-facing training loop, schedule, recipe, and step-provider types for `ojas-train`.
@@ -58,6 +64,11 @@ pub mod prelude {
     pub use crate::lappi::trainer::{
         train, CheckpointPolicy, EtaRule, Hooks, LappiTrainConfig, Objective, Progress,
         ResumeState, StepRecord, Termination, TrainError, TrainResult,
+    };
+    pub use crate::metrics::{
+        confusion_matrix, f1_score, mcc, optimize_threshold, pr_auc, pr_curve, precision, recall,
+        roc_auc, roc_curve, threshold_sweep, youden_j, ConfusionMatrix, CostMatrix, MetricsError,
+        PrPoint, RocPoint, ThresholdObjective, ThresholdOptimization, ThresholdSweepPoint,
     };
     pub use crate::sha256;
     pub use ojas_core::AdamWConfig;

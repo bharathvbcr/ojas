@@ -241,11 +241,11 @@ fn zeroed_f32(
         Ok(buf) => buf,
         Err(ojas_simd::SimdError::ReserveFailed { .. }) => {
             drop(reservation);
-            return Err(OjasError::CapacityExceeded {
-                requested: bytes,
-                cap: budget.cap_bytes(),
-                live: budget.live_bytes()?,
-            });
+            return Err(OjasError::capacity_exceeded(
+                bytes,
+                budget.cap_bytes(),
+                budget.live_bytes()?,
+            ));
         }
         Err(err) => {
             drop(reservation);
@@ -680,11 +680,11 @@ where
         Ok(buf) => buf,
         Err(ojas_simd::SimdError::ReserveFailed { .. }) => {
             drop(reservation);
-            return Err(OjasError::CapacityExceeded {
-                requested: bytes,
-                cap: budget.cap_bytes(),
-                live: budget.live_bytes()?,
-            });
+            return Err(OjasError::capacity_exceeded(
+                bytes,
+                budget.cap_bytes(),
+                budget.live_bytes()?,
+            ));
         }
         Err(err) => {
             drop(reservation);
@@ -914,11 +914,11 @@ fn reserved_alloc_err(
     err: ojas_simd::SimdError,
 ) -> Result<OjasError, OjasError> {
     match err {
-        ojas_simd::SimdError::ReserveFailed { .. } => Ok(OjasError::CapacityExceeded {
-            requested: bytes,
-            cap: budget.cap_bytes(),
-            live: budget.live_bytes()?,
-        }),
+        ojas_simd::SimdError::ReserveFailed { .. } => Ok(OjasError::capacity_exceeded(
+            bytes,
+            budget.cap_bytes(),
+            budget.live_bytes()?,
+        )),
         other => Ok(reserved_refused(op, other)),
     }
 }

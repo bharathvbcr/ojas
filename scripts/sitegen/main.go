@@ -1653,22 +1653,31 @@ type siblingCaps struct {
 	Required     bool     `json:"required"`
 }
 
+type enumCaps struct {
+	NonExhaustive bool     `json:"non_exhaustive"`
+	Variants      []string `json:"variants"`
+}
+
 type capabilitiesData struct {
 	Attention     attentionCaps   `json:"attention"`
+	AutocastMode  enumCaps        `json:"autocast_mode"`
 	Backends      backendsCaps    `json:"backends"`
+	DType         enumCaps        `json:"dtype"`
 	Extensions    []extensionCaps `json:"extensions"`
 	SchemaVersion int             `json:"schema_version"`
 	Siblings      []siblingCaps   `json:"siblings"`
 }
 
 var requiredCapKeys = map[string][]string{
-	"":                               {"attention", "backends", "extensions", "schema_version", "siblings"},
+	"":                               {"attention", "autocast_mode", "backends", "dtype", "extensions", "schema_version", "siblings"},
 	"attention":                      {"gqa_training_supported", "metal_causal_max_head_dim", "metal_general_max_head_dim", "wgpu_max_head_dim"},
+	"autocast_mode":                  {"non_exhaustive", "variants"},
 	"backends":                       {"implementations", "refusing_trait_defaults", "total_methods"},
 	"backends.implementations":       {"cpu", "metal", "wgpu"},
 	"backends.implementations.cpu":   {"crate", "implemented", "refusing_defaults", "trait_defaults"},
 	"backends.implementations.metal": {"crate", "implemented", "refusing_defaults", "trait_defaults"},
 	"backends.implementations.wgpu":  {"crate", "implemented", "refusing_defaults", "trait_defaults"},
+	"dtype":                          {"non_exhaustive", "variants"},
 	"extensions[]":                   {"checkout_path", "declared_by", "name", "repo", "wired_in_workspace"},
 	"siblings[]":                     {"checkout_path", "declared_by", "name", "repo", "required"},
 }

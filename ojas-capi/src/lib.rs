@@ -13,7 +13,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-mod engine;
+pub mod engine;
 mod external;
 mod gate;
 #[cfg(test)]
@@ -48,10 +48,11 @@ pub use load::{
     inspect, resolve_dir_under_root, resolve_under_root, CUDA_REFUSED, DEVICE_CUDA, INLINE_PATH_MAX,
 };
 pub use plugin::{
-    active_cuda_plugin_info, clear_cuda_plugin, make_plugin_info, plugin_root,
-    register_plugin_loader, set_cuda_plugin, set_expected_ojas_pin, set_plugin_root,
-    validate_plugin_info, PluginCallError, PluginInfo, PluginLibrary, PluginLoader, PluginMemory,
-    ValidatedPluginInfo, PLUGIN_ABI_VERSION, PLUGIN_CONTRACT_HASH,
+    active_cuda_plugin_info, clear_cuda_plugin, make_plugin_info, plugin_abi_field_layout,
+    plugin_root, register_plugin_loader, set_cuda_plugin, set_expected_ojas_pin, set_plugin_root,
+    validate_plugin_abi_fields, validate_plugin_info, PluginAbiFields, PluginCallError, PluginInfo,
+    PluginLibrary, PluginLoader, PluginMemory, ValidatedPluginInfo, PLUGIN_ABI_FIELD_COUNT,
+    PLUGIN_ABI_FIELD_NAMES, PLUGIN_ABI_VERSION, PLUGIN_CONTRACT_HASH, SYM_PLUGIN_ABI_FIELDS,
 };
 pub use session::{
     clear_last_error, clear_sessions, last_error, memory_ceiling, reset_sessions, session_count,

@@ -99,8 +99,8 @@ fn main() {
     println!("cargo:rustc-env=OJAS_GATE_METALLIB={}", lib.display());
 }
 
-/// Headers of tessl's kernel directory that `ojas_backend.metal` and `gemma_ops.metal` include.
-const SHARED_HEADERS: [&str; 2] = ["qwen35_adamw_math.h", "act.h"];
+/// Headers of tessl's kernel directory included by `ojas-metal`'s `.metal` files.
+const SHARED_HEADERS: [&str; 3] = ["qwen35_adamw_math.h", "act.h", "norm_rescale.h"];
 
 fn xcrun(args: &[&str]) -> String {
     let out = Command::new("xcrun")

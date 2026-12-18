@@ -477,7 +477,15 @@ fn cached_attention_low_prec(
                     for (c, &qc) in q_row.iter().enumerate() {
                         dot += qc * kv.read_checked(op, kb + c)?;
                     }
-                    let sc = dot * scale;
+                    let sc = if dot.is_finite() {
+                        dot * scale
+                    } else {
+                        let mut dot64 = 0.0f64;
+                        for (c, &qc) in q_row.iter().enumerate() {
+                            dot64 += f64::from(qc) * f64::from(kv.read_checked(op, kb + c)?);
+                        }
+                        (dot64 * f64::from(scale)) as f32
+                    };
                     if !sc.is_finite() {
                         return Err(nonfinite(op));
                     }
@@ -682,7 +690,15 @@ pub(crate) fn paged_attention_forward(
                     for (c, &qc) in q_row.iter().enumerate() {
                         dot += qc * kv.read_checked(op, kb + c)?;
                     }
-                    let sc = dot * scale;
+                    let sc = if dot.is_finite() {
+                        dot * scale
+                    } else {
+                        let mut dot64 = 0.0f64;
+                        for (c, &qc) in q_row.iter().enumerate() {
+                            dot64 += f64::from(qc) * f64::from(kv.read_checked(op, kb + c)?);
+                        }
+                        (dot64 * f64::from(scale)) as f32
+                    };
                     if !sc.is_finite() {
                         return Err(nonfinite(op));
                     }

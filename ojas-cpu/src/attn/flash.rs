@@ -132,6 +132,7 @@ pub(super) fn forward(
         op,
         &[
             mul(op, nq, dim)?,
+            mul(op, nq, dim)?,
             2 * nq,
             mul(op, nq, width)?,
             scratch(op, sx, nq, dim, width)?,
@@ -168,7 +169,12 @@ pub(super) fn forward(
         let sx = fast(&inner);
         let kv = d.kv_plane(head) * stride;
         let span = kv + lo * dim..kv + e * dim;
-        let qm = rows_of(q, head * stride, qb, nq, dim);
+        let q_at = head * stride + qb * dim;
+        let q_scaled: Vec<f32> = q[q_at..q_at + nq * dim]
+            .iter()
+            .map(|&v| v * d.scale)
+            .collect();
+        let qm = Mat::row_major(&q_scaled, nq, dim);
         let km = Mat::row_major(&k[span.clone()], e - lo, dim);
         let mut s = gemm(op, sx, &qm, &km.t())?;
         let (inv, row_lse) = softmax_rows(op, &mut s, &d, qb, nq, lo)?;
@@ -234,6 +240,7 @@ pub(super) fn backward(
         op,
         &[
             mul(op, nq, dim)?,
+            mul(op, nq, dim)?,
             nq,
             mul(op, 2 * nq, width)?,
             mul(op, 2 * width, dim)?,
@@ -280,11 +287,17 @@ pub(super) fn backward(
                 let (lo, e) = (d.first_key(qb), qb + nq);
                 let span = kv + lo * dim..kv + e * dim;
                 let qm = rows_of(q, base, qb, nq, dim);
+                let q_at = base + qb * dim;
+                let q_scaled: Vec<f32> = q[q_at..q_at + nq * dim]
+                    .iter()
+                    .map(|&v| v * d.scale)
+                    .collect();
+                let qsm = Mat::row_major(&q_scaled, nq, dim);
                 let gm = rows_of(g, base, qb, nq, dim);
                 let km = Mat::row_major(&k[span.clone()], e - lo, dim);
                 let vm = Mat::row_major(&v[span], e - lo, dim);
                 let rows = head * time + qb..head * time + e;
-                let mut p = gemm(op, sx, &qm, &km.t())?;
+                let mut p = gemm(op, sx, &qsm, &km.t())?;
                 probs_from_lse(op, &mut p, &d, qb, lo, &lse[rows])?;
                 let mut ds = gemm(op, sx, &gm, &vm.t())?;
                 score_grads(op, &p, &mut ds, nq, &d, qb, lo)?;
@@ -338,7 +351,7 @@ fn softmax_rows(
     nq: usize,
     lo: usize,
 ) -> Result<(Vec<f32>, Vec<f32>), OjasError> {
-    let c = d.scale * std::f32::consts::LOG2_E;
+    let c = std::f32::consts::LOG2_E;
     let width = s.len() / nq.max(1);
     let mut inv = Vec::with_capacity(nq);
     let mut lse = Vec::with_capacity(nq);
@@ -378,7 +391,7 @@ fn probs_from_lse(
     lo: usize,
     lse: &[f32],
 ) -> Result<(), OjasError> {
-    let c = d.scale * std::f32::consts::LOG2_E;
+    let c = std::f32::consts::LOG2_E;
     let width = s.len() / lse.len().max(1);
     for (i, (row, &l)) in s.chunks_exact_mut(width).zip(lse).enumerate() {
         let span = live(d, qb, i, lo);

@@ -282,7 +282,7 @@
 </li>
 <li><strong>Distributed.</strong> No collectives; the parity plan marks distributed collectives &#34;Missing; not needed on one device&#34; (docs/pytorch-parity-plan.md:82). <code>ojas-cluster</code> is k-means, not a training collective.
 </li>
-<li><strong>Images.</strong> MNIST idx and CIFAR-10 binary only. PNG and JPEG are not supported (docs/data-formats.md:3-4). A label of 10 or more, a mismatched count or an over-budget payload is a typed <code>ImageError</code> (docs/data-formats.md:18-35). Pixels stay u8 on the host; there is no <code>DType U8</code> (docs/data-formats.md, &#34;Host storage&#34;).
+<li><strong>Images.</strong> MNIST idx and CIFAR-10 binary only. PNG and JPEG are not supported (docs/data-formats.md:3-4). A label of 10 or more, a mismatched count or an over-budget payload is a typed <code>ImageError</code> (docs/data-formats.md:18-35). <code>ojas-data</code> image loaders keep pixel buffers as host <code>Vec&lt;u8&gt;</code> (convert to <code>F32</code> before tensor compute; <code>DType::U8</code> exists in <code>ojas-core/src/dtype.rs</code> for raw storage).
 </li>
 <li><strong>Safetensors.</strong> Every dtype tag parses, but only F32, BF16, F16, I64 and U16 have decoders; others stay readable as raw bytes (<code>ojas-io/src/safetensors.rs:36-41</code>). Duplicate keys are refused, JSON depth is capped at 64 (ojas-io/README.md:71-74).
 </li>
