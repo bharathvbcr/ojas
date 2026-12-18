@@ -749,11 +749,11 @@ pub fn axial_rope_2d_tables(
     let _freqs_hold = budget.try_reserve(freq_bytes as u64)?;
     let mut freqs: Vec<f32> = Vec::new();
     if freqs.try_reserve_exact(quarter).is_err() {
-        return Err(OjasError::CapacityExceeded {
-            requested: freq_bytes as u64,
-            cap: budget.cap_bytes(),
-            live: budget.live_bytes()?,
-        });
+        return Err(OjasError::capacity_exceeded(
+            freq_bytes as u64,
+            budget.cap_bytes(),
+            budget.live_bytes()?,
+        ));
     }
     freqs.extend((0..quarter).map(|j| 1.0 / theta32.powf((4 * j) as f32 / head_dim as f32)));
     let mut cos = Tensor::zeros(&[tokens, half], DType::F32, budget)?;

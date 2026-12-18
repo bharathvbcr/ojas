@@ -3,8 +3,8 @@
 //! scoring.
 
 use ojas_core::{
-    BackendCapabilities, BackendCore, BackendFloat, BackendId, BackendInt, BackendModule, Budget,
-    DType, Numerics, OjasError, Tensor,
+    BackendCapabilities, BackendCore, BackendFloat, BackendId, BackendInt, BackendModule,
+    BackendOptim, Budget, DType, Numerics, OjasError, Tensor,
 };
 use ojas_cpu::CpuBackend;
 use ojas_infer::{
@@ -141,9 +141,6 @@ impl BackendFloat for FaultyBackend {
         dy: &Tensor,
     ) -> Result<(Tensor, Tensor), OjasError> {
         self.inner.residual_add_backward(x, y, dy)
-    }
-    fn clip_grad_norm(&self, grads: &mut [Tensor], max_norm: f32) -> Result<f32, OjasError> {
-        self.inner.clip_grad_norm(grads, max_norm)
     }
 }
 
@@ -307,26 +304,6 @@ impl BackendModule for FaultyBackend {
         self.inner
             .cross_entropy_mean_backward(logits, targets, ignore_index)
     }
-    fn adamw_step(
-        &self,
-        param: &mut Tensor,
-        grad: &Tensor,
-        m: &mut Tensor,
-        v: &mut Tensor,
-        step: u64,
-        cfg: ojas_core::AdamWConfig,
-    ) -> Result<(), OjasError> {
-        self.inner.adamw_step(param, grad, m, v, step, cfg)
-    }
-    fn muon_ns5_step(
-        &self,
-        param: &mut Tensor,
-        grad: &Tensor,
-        momentum: &mut Tensor,
-        cfg: ojas_core::MuonNs5Config,
-    ) -> Result<(), OjasError> {
-        self.inner.muon_ns5_step(param, grad, momentum, cfg)
-    }
     fn paged_kv_cache_write(
         &self,
         cache_pool: &mut Tensor,
@@ -374,6 +351,32 @@ impl BackendModule for FaultyBackend {
             query_offsets,
             window,
         )
+    }
+}
+
+impl BackendOptim for FaultyBackend {
+    fn clip_grad_norm(&self, grads: &mut [Tensor], max_norm: f32) -> Result<f32, OjasError> {
+        self.inner.clip_grad_norm(grads, max_norm)
+    }
+    fn adamw_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        m: &mut Tensor,
+        v: &mut Tensor,
+        step: u64,
+        cfg: ojas_core::AdamWConfig,
+    ) -> Result<(), OjasError> {
+        self.inner.adamw_step(param, grad, m, v, step, cfg)
+    }
+    fn muon_ns5_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        momentum: &mut Tensor,
+        cfg: ojas_core::MuonNs5Config,
+    ) -> Result<(), OjasError> {
+        self.inner.muon_ns5_step(param, grad, momentum, cfg)
     }
 }
 

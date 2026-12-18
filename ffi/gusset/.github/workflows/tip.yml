@@ -1,0 +1,188 @@
+name: Gusset Toolchain Tip
+
+on:
+  schedule:
+    - cron: '0 6 * * 1' # Weekly on Monday
+  workflow_dispatch:
+
+# Read-only for everything that builds or tests. Filing the issue needs
+# issues: write and lives in its own job below: this workflow builds Go from
+# googlesource HEAD and runs the suite, and that job must never hold a token
+# that can write.
+permissions:
+  contents: read
+
+# Every job: a host-load skip (internal/hostprobe.Skip) fails instead of
+# skipping, so a probe that did not run cannot read as a pass. Set here and
+# nowhere else; tests/ci/workflow_supplychain_test.go enforces both.
+env:
+  GUSSET_REQUIRE_PROBES: '1'
+
+jobs:
+  gotip:
+    name: Go Tip Compatibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust Stable
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: stable
+
+      - name: Build Rust static library
+        run: cargo build --locked --release
+
+      # Go tip (1.28) requires a bootstrap >= Go 1.26.0: src/make.bash sets
+      # bootgo=1.26.0, and src/cmd/dist/notgo126.go is //go:build !go1.26.
+      # Run 35594759554 died before any test, bootstrapping from the runner:
+      #   Building Go cmd/dist using /opt/hostedtoolcache/go/1.24.13/x64. (go1.24.13 linux/amd64)
+      #   found packages main (build.go) and building_Go_requires_Go_1_26_0_or_later (notgo126.go) in /home/runner/gotip/src/cmd/dist
+      # make.bash takes the first `go` on PATH when GOROOT_BOOTSTRAP is unset,
+      # and ubuntu-latest still has Go 1.24 in the toolcache. The pin matches
+      # the matrix (1.27.x), which is ahead of that floor.
+      - name: Set up Go bootstrap
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      - name: Set up Go Tip
+        run: |
+          gov="$(go env GOVERSION)"
+          bootstrap="$(go env GOROOT)"
+          echo "bootstrap ${gov} at ${bootstrap}"
+          ver="${gov#go}"
+          major="${ver%%.*}"
+          minor="${ver#*.}"
+          minor="${minor%%.*}"
+          minor="${minor%%[^0-9]*}"
+          if [ "$major" -lt 1 ] || { [ "$major" -eq 1 ] && [ "$minor" -lt 26 ]; }; then
+            echo "bootstrap ${gov} is older than Go 1.26.0; src/cmd/dist/notgo126.go will refuse it" >&2
+            exit 1
+          fi
+          git clone --depth=1 https://go.googlesource.com/go "$HOME/gotip"
+          cd "$HOME/gotip/src" && GOROOT_BOOTSTRAP="$bootstrap" ./make.bash
+          echo "$HOME/gotip/bin" >> "$GITHUB_PATH"
+          # Subsequent steps must run this tree, not the bootstrap and not a
+          # toolchain line in go.mod. GITHUB_ENV applies on the next step.
+          echo "GOROOT=$HOME/gotip" >> "$GITHUB_ENV"
+          echo "GOTOOLCHAIN=local" >> "$GITHUB_ENV"
+
+      - name: Confirm the test steps run on tip
+        run: |
+          go version
+          case "$(go version)" in
+            *devel*) ;;
+            *)
+              echo "expected a devel toolchain built from tip; got: $(go version)" >&2
+              exit 1
+              ;;
+          esac
+          if [ "${GOROOT:-}" != "$HOME/gotip" ]; then
+            echo "GOROOT=${GOROOT:-<unset>} is not the tip tree at $HOME/gotip" >&2
+            exit 1
+          fi
+
+      # Stages the archive ffi.go links from, with its LTO sections removed: the
+      # go command refuses them in a local -L directory (GO-2026-6853). Runs on
+      # tip, so a change to that check is seen here first.
+      - name: Stage the archive cgo links
+        run: go generate ./internal/ffi
+
+      # The full unit and soak surface, not just `go test ./...`. A toolchain
+      # change that breaks the thread-cap invariant would not show up in the
+      # default run, and I4 is the property most likely to move under a scheduler
+      # or cgo change.
+      - name: Run Tests on Go Tip
+        run: go test -v -timeout 30m ./...
+
+      - name: Soak on Go Tip
+        env:
+          GUSSET_REQUIRE_LEAK_PROFILE: '1'
+        run: |
+          go test -v -timeout 20m \
+            -run 'TestPitfall_ThreadCapBoundedSoak|TestSoak_GoroutineLeakProfileIsEmptyAfterDrain' \
+            ./tests/pitfalls/
+
+  # The matrix said failure here opens an issue tagged `toolchain`. It did not:
+  # the job just went red on a schedule nobody watches, which is the same as
+  # not running. A scheduled job whose failure nobody sees is not a gate.
+  #
+  # A job that hits its 90 minute timeout concludes `cancelled`, and `failure()`
+  # is false for that, so a hung gotip opened no issue. The condition is the
+  # one nightly's report job uses (tests/ci/report_job_cancelled_test.go
+  # requires every failure report to match cancelled too).
+  #
+  # Only on main, as nightly's report job is: a manual dispatch on a branch,
+  # whether it fails or is cancelled, is someone already watching it, and must
+  # not file or update the tracking issue (tests/ci requires the main-ref guard
+  # of every issue-filing report job). The guard checks only the ref: a run on
+  # main that somebody cancels by hand still reports, as nightly's does.
+  report:
+    name: Open a toolchain issue on failure
+    needs: [gotip]
+    if: >-
+      always() && github.ref == 'refs/heads/main' &&
+      (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      issues: write
+    steps:
+      - name: Open a toolchain issue on failure
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            // One fixed title: the lookup below matches it exactly, so the run id
+            // lives in the body and not here.
+            const title = 'Go tip breaks Gusset';
+            const body = [
+              'The weekly Go tip job failed or timed out.',
+              '',
+              `Run: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+              `Commit: ${context.sha}`,
+              '',
+              'This is an upstream-compatibility signal, not necessarily a defect in',
+              'this revision: Gusset pins cgo behaviour (`#cgo noescape`/`nocallback`),',
+              'the `/sched/threads/total:threads` metric and the `goroutineleak` profile, and',
+              'any of those can move at tip.',
+            ].join('\n');
+
+            // Reuse the open tracking issue rather than filing one per week. The
+            // issues API lists pull requests too, so skip those, and match the
+            // title exactly: another open issue labelled `toolchain` is not this
+            // one. The listing is bounded to MAX_PAGES pages of 100.
+            const MAX_PAGES = 5;
+            let tracking;
+            let pages = 0;
+            for await (const page of github.paginate.iterator(github.rest.issues.listForRepo, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              labels: 'toolchain',
+              per_page: 100,
+            })) {
+              tracking = page.data.find((i) => !i.pull_request && i.title === title);
+              pages += 1;
+              if (tracking || pages >= MAX_PAGES) break;
+            }
+            if (tracking) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: tracking.number,
+                body,
+              });
+              return;
+            }
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title,
+              body,
+              labels: ['toolchain'],
+            });

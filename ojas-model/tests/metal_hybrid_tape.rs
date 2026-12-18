@@ -13,9 +13,9 @@
 mod common;
 
 use ojas_autograd::{Tape, Var};
+use ojas_core::backend_contract::METAL_GDN_KEY_DIM;
 use ojas_core::{
     mrope_text_tables, Backend, BackendCore, Budget, MropeSection, Numerics, OjasError, Tensor,
-    METAL_GDN_KEY_DIM,
 };
 use ojas_cpu::CpuBackend;
 use ojas_metal::MetalBackend;

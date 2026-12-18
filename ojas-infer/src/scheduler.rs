@@ -619,11 +619,11 @@ impl<B: Backend> ContinuousBatchScheduler<B> {
             if !self.waiting.is_empty() && self.pool.free_blocks() == 0 {
                 let bb = self.pool.block_bytes();
                 let cap = (self.pool.num_blocks() as u64).saturating_mul(bb);
-                return Err(OjasError::CapacityExceeded {
-                    requested: cap.saturating_add(bb),
+                return Err(OjasError::capacity_exceeded(
+                    cap.saturating_add(bb),
                     cap,
-                    live: cap,
-                });
+                    cap,
+                ));
             }
             return Ok(StepReport::default());
         }
@@ -745,11 +745,11 @@ impl<B: Backend> ContinuousBatchScheduler<B> {
         if scheduled.is_empty() {
             let bb = self.pool.block_bytes();
             let live = (self.pool.used_blocks() as u64).saturating_mul(bb);
-            return Err(OjasError::CapacityExceeded {
-                requested: live.saturating_add(bb),
-                cap: (self.pool.num_blocks() as u64).saturating_mul(bb),
+            return Err(OjasError::capacity_exceeded(
+                live.saturating_add(bb),
+                (self.pool.num_blocks() as u64).saturating_mul(bb),
                 live,
-            });
+            ));
         }
 
         enum StepLogits {

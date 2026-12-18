@@ -243,6 +243,7 @@ impl<B: Backend> Qwen35Decoder<B> {
                 requested: total as u64,
                 cap: self.max_seq() as u64,
                 live: snapshot.len() as u64,
+                detail: None,
             });
         }
 
@@ -272,11 +273,11 @@ impl<B: Backend> Qwen35Decoder<B> {
     }
 
     fn refusal(&self, needed: usize) -> OjasError {
-        OjasError::CapacityExceeded {
-            requested: self.cache.len().saturating_add(needed) as u64,
-            cap: self.cache.max_seq() as u64,
-            live: self.cache.len() as u64,
-        }
+        OjasError::capacity_exceeded(
+            self.cache.len().saturating_add(needed) as u64,
+            self.cache.max_seq() as u64,
+            self.cache.len() as u64,
+        )
     }
 
     /// Forward `tokens` at positions `len..len + tokens.len()`, update the
