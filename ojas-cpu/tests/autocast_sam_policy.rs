@@ -255,9 +255,14 @@ fn arguments(op: &str) -> Vec<Tensor> {
             tensor(&[4], 15, 0.5),
             tensor(&[2, 4, 3, 3], 47, 1.0),
         ],
-        "gelu_tanh_backward" | "l2_normalize_backward" => {
+        "gelu_tanh_backward" | "l2_normalize_backward" | "swiglu_forward" => {
             vec![tensor(&[3, 8], 16, 2.0), tensor(&[3, 8], 41, 1.0)]
         }
+        "swiglu_backward" => vec![
+            tensor(&[3, 8], 16, 2.0),
+            tensor(&[3, 8], 41, 1.0),
+            tensor(&[3, 8], 42, 1.0),
+        ],
         "interpolate_bilinear_backward" => vec![
             tensor(&[1, 2, 4, 4], 29, 2.0),
             tensor(&[1, 2, 6, 6], 48, 2.0),
@@ -589,6 +594,10 @@ fn try_call<B: Backend>(op: &str, backend: &B, a: &[Tensor]) -> Result<Vec<Tenso
         "slice" => one(backend.slice(&a[0], 1, 1, 3)),
         "slice_backward" => one(backend.slice_backward(&a[0], &[2, 6], 1, 1)),
         "relu_backward" => one(backend.relu_backward(&a[0], &a[1])),
+        "swiglu_forward" => one(backend.swiglu_forward(&a[0], &a[1])),
+        "swiglu_backward" => backend
+            .swiglu_backward(&a[0], &a[1], &a[2])
+            .map(|(dg, du)| vec![dg, du]),
         "fill" => one(backend.fill(&[2, 3], DType::F32, f32::from_bits(0x3f80_0001))),
         "sub_forward" => one(backend.sub_forward(&a[0], &a[1])),
         "sub_backward" => backend

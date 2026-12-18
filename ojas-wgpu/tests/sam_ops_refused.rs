@@ -418,6 +418,18 @@ fn every_sam_op_matches_cpu_on_wgpu() {
         );
         record("gelu_tanh_backward");
 
+        close(
+            "swiglu_forward",
+            &g.swiglu_forward(&x, &x).unwrap(),
+            &c.swiglu_forward(&hx, &hx).unwrap(),
+        );
+        record("swiglu_forward");
+        let (gdg, gdu) = g.swiglu_backward(&x, &x, &x).unwrap();
+        let (cdg, cdu) = c.swiglu_backward(&hx, &hx, &hx).unwrap();
+        close("swiglu_backward dg", &gdg, &cdg);
+        close("swiglu_backward du", &gdu, &cdu);
+        record("swiglu_backward");
+
         let cth = c.tanh_forward(&hx).unwrap();
         let gth = g.tanh_forward(&x).unwrap();
         close("tanh_forward", &gth, &cth);

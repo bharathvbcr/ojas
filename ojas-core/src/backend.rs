@@ -3290,6 +3290,29 @@ pub trait BackendModule: BackendCore {
         })
     }
 
+    /// Fused SwiGLU activation: `out = silu(gate) * up`.
+    ///
+    /// `gate` and `up` must have identical shape and dtype (`F32` or `Bf16`);
+    /// [`crate::shapes::swiglu_forward_dims`] validates both. The default refuses with
+    /// [`OjasError::Unsupported`].
+    fn swiglu_forward(&self, gate: &Tensor, up: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = (gate, up);
+        Err(unsupported_op(self.id(), "swiglu_forward"))
+    }
+
+    /// `(grad_gate, grad_up)` of [`Self::swiglu_forward`] for `grad_output`
+    /// shaped like `gate` and `up`. [`crate::shapes::swiglu_backward_dims`] validates
+    /// all three. The default refuses with [`OjasError::Unsupported`].
+    fn swiglu_backward(
+        &self,
+        gate: &Tensor,
+        up: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        let _ = (gate, up, grad_output);
+        Err(unsupported_op(self.id(), "swiglu_backward"))
+    }
+
     /// Depthwise causal convolution over time, then SiLU: Qwen3.5's
     /// `conv1d` in front of the gated delta rule, from a zero state.
     ///
@@ -4922,6 +4945,8 @@ macro_rules! with_backend_methods {
             op fn value_residual_blend_backward(&self, value: &$crate::Tensor, value0: &$crate::Tensor, lambda: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<$crate::ValueResidualGrad, $crate::OjasError>;
             op fn chunked_gdn_forward(&self, inputs: $crate::GdnInputs<'_>) -> Result<$crate::GdnForward, $crate::OjasError>;
             op fn chunked_gdn_backward(&self, inputs: $crate::GdnInputs<'_>, checkpoints: &$crate::Tensor, grad_output: &$crate::Tensor, grad_final_state: Option<&$crate::Tensor>) -> Result<$crate::GdnGrad, $crate::OjasError>;
+            op fn swiglu_forward(&self, gate: &$crate::Tensor, up: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn swiglu_backward(&self, gate: &$crate::Tensor, up: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<($crate::Tensor, $crate::Tensor), $crate::OjasError>;
             op fn causal_conv1d_silu_forward(&self, input: &$crate::Tensor, weight: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn causal_conv1d_silu_backward(&self, input: &$crate::Tensor, weight: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<($crate::Tensor, $crate::Tensor), $crate::OjasError>;
             op fn causal_conv1d_silu_packed_forward(&self, input: &$crate::Tensor, weight: &$crate::Tensor, cu_seqlens: &[u32]) -> Result<$crate::Tensor, $crate::OjasError>;
@@ -5300,6 +5325,8 @@ macro_rules! emit_in_group {
     (module, value_residual_blend_backward, $($then:tt)*) => { $($then)* };
     (module, chunked_gdn_forward, $($then:tt)*) => { $($then)* };
     (module, chunked_gdn_backward, $($then:tt)*) => { $($then)* };
+    (module, swiglu_forward, $($then:tt)*) => { $($then)* };
+    (module, swiglu_backward, $($then:tt)*) => { $($then)* };
     (module, causal_conv1d_silu_forward, $($then:tt)*) => { $($then)* };
     (module, causal_conv1d_silu_backward, $($then:tt)*) => { $($then)* };
     (module, causal_conv1d_silu_packed_forward, $($then:tt)*) => { $($then)* };
@@ -6485,6 +6512,8 @@ pub(crate) mod tests {
             op(backend.value_residual_blend_backward(&t, &t, &t, &t)),
             op(backend.chunked_gdn_forward(gdn).map(drop)),
             op(backend.chunked_gdn_backward(gdn, &t, &t, None).map(drop)),
+            op(backend.swiglu_forward(&t, &t)),
+            op(backend.swiglu_backward(&t, &t, &t)),
             op(backend.causal_conv1d_silu_forward(&t, &t)),
             op(backend.causal_conv1d_silu_backward(&t, &t, &t)),
             op(backend.causal_conv1d_silu_packed_forward(&t, &t, &[0, 1])),
@@ -6699,6 +6728,8 @@ pub(crate) mod tests {
             "value_residual_blend_backward",
             "chunked_gdn_forward",
             "chunked_gdn_backward",
+            "swiglu_forward",
+            "swiglu_backward",
             "causal_conv1d_silu_forward",
             "causal_conv1d_silu_backward",
             "causal_conv1d_silu_packed_forward",
@@ -7062,6 +7093,8 @@ pub(crate) mod tests {
                     "value_residual_blend_backward",
                     "chunked_gdn_forward",
                     "chunked_gdn_backward",
+                    "swiglu_forward",
+                    "swiglu_backward",
                     "causal_conv1d_silu_forward",
                     "causal_conv1d_silu_backward",
                     "causal_conv1d_silu_packed_forward",
@@ -7434,6 +7467,11 @@ pub(crate) mod tests {
         refused(
             backend.chunked_gdn_backward(gdn, &q, &q, None).map(drop),
             "chunked_gdn_backward",
+        );
+        refused(backend.swiglu_forward(&x, &x).map(drop), "swiglu_forward");
+        refused(
+            backend.swiglu_backward(&x, &x, &x).map(drop),
+            "swiglu_backward",
         );
         refused(
             backend.causal_conv1d_silu_forward(&x, &x).map(drop),

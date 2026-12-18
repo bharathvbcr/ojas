@@ -149,9 +149,11 @@ fn the_call_table_covers_every_op() {
     // op named nowhere in this file, polled like `cached_attention_forward`,
     // so `refused` rises by one. 197 since `log_sigmoid_{forward,backward}`
     // (#298): compute ops named nowhere in this file, so `refused` rises by two.
+    // 199 since `swiglu_{forward,backward}` (#293): compute ops named nowhere
+    // in this file, so `refused` rises by two.
     assert_eq!(
         ops.len(),
-        197,
+        199,
         "op count changed: pin the new op's admission"
     );
 }
@@ -253,9 +255,9 @@ fn a_tripped_gate_refuses_polling_ops_without_repolling_and_keeps_commit_ops_ope
     // commit phase `download` and `lend_host` poll before `adamw_step`
     // latches commit phase, while `sync` runs after `adamw_step` so it stays
     // uninterruptible; with #287's four BCE-with-options ops and
-    // `cached_attention_masked_forward` and #298's two `log_sigmoid` ops that is
-    // 197 - 3 = 194 refused in this sweep order.
-    assert_eq!(refused, 194);
+    // `cached_attention_masked_forward`, #298's two `log_sigmoid` ops, and
+    // #293's two `swiglu` ops that is 199 - 3 = 196 refused in this sweep order.
+    assert_eq!(refused, 196);
     assert_eq!(
         polls.load(Ordering::SeqCst),
         1,

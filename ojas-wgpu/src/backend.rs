@@ -114,8 +114,9 @@ use ojas_core::shapes::{
     rms_norm_forward_dims, rms_qk_norm_backward_dims, rms_qk_norm_forward_dims,
     rope_half_split_backward_dims, rope_half_split_forward_dims, rope_partial_backward_dims,
     rope_partial_forward_dims, scale_grad_dims, sigmoid_backward_dims, sigmoid_forward_dims,
-    silu_backward_dims, silu_forward_dims, topk_rows_dims, value_residual_blend_backward_dims,
-    value_residual_blend_forward_dims, PartialRopeDims, RmsDims, RopeDims, SdpaDims,
+    silu_backward_dims, silu_forward_dims, swiglu_backward_dims, swiglu_forward_dims,
+    topk_rows_dims, value_residual_blend_backward_dims, value_residual_blend_forward_dims,
+    PartialRopeDims, RmsDims, RopeDims, SdpaDims,
 };
 use ojas_core::shapes::{chunked_gdn_backward_dims, chunked_gdn_forward_dims, GdnDims};
 use ojas_core::{
@@ -150,7 +151,7 @@ pub const WGPU_TOPK_MAX_K: usize = 1024;
 /// One fault bit per op, by index. The fault words hold a 224-bit mask
 /// ([`FAULT_OPS`]); `OP_NAMES` may grow to that many, and the build refuses
 /// more.
-const OP_NAMES: [&str; 154] = [
+const OP_NAMES: [&str; 156] = [
     "embedding_forward",
     "embedding_backward",
     "linear_forward",
@@ -305,6 +306,8 @@ const OP_NAMES: [&str; 154] = [
     "log_sigmoid_forward",
     "log_sigmoid_backward",
     "cached_attention_masked_forward",
+    "swiglu_forward",
+    "swiglu_backward",
 ];
 
 const _: () = assert!(
@@ -479,6 +482,8 @@ const PAGED_KVCB: Op = Op(150);
 const LOG_SIGMOID_F: Op = Op(151);
 const LOG_SIGMOID_B: Op = Op(152);
 const CACHED_ATTN_MASKED: Op = Op(153);
+const SWIGLU_F: Op = Op(154);
+const SWIGLU_B: Op = Op(155);
 
 const fn k(module: WgslModule, entry: &'static str, slots: &'static [Slot]) -> Kernel {
     Kernel {
@@ -534,6 +539,8 @@ const GEMM_TN_BIG_BF16: Kernel = k(GemmBf16, "gemm_tn_big_bf16", &[R(2), R(3), W
 const ROUND_BF16: Kernel = k(Pointwise, "round_bf16", &[R(2), W(6)]);
 const SILU_FWD: Kernel = k(Pointwise, "silu_fwd", &[R(2), W(6)]);
 const SILU_BWD: Kernel = k(Pointwise, "silu_bwd", &[R(2), R(3), W(6)]);
+const SWIGLU_FWD: Kernel = k(Pointwise, "swiglu_fwd", &[R(2), R(3), W(6)]);
+const SWIGLU_BWD: Kernel = k(Pointwise, "swiglu_bwd", &[R(2), R(3), R(4), W(6), W(7)]);
 const SIGMOID_FWD: Kernel = k(Pointwise, "sigmoid_fwd", &[R(2), W(6)]);
 const SIGMOID_BWD: Kernel = k(Pointwise, "sigmoid_bwd", &[R(2), R(3), W(6)]);
 const DECAY_FWD: Kernel = k(Pointwise, "decay_fwd", &[R(2), R(3), R(4), W(6)]);
@@ -2257,7 +2264,8 @@ impl WgpuBackend {
     }
 
     /// One elementwise kernel over `ins`, writing `outs` tensors shaped like
-    /// `ins[0]`. Word 0 is the element count; `extra` follows.
+    /// `ins[0]`. Word 0 is the element count; `extra` follows. Supports both
+    /// Elementwise kernel over `ins` producing `outs` outputs of the same shape.
     fn pointwise(
         &self,
         op: Op,
@@ -3013,7 +3021,7 @@ impl WgpuBackend {
 
     /// Partial RoPE in `direction` 0 (forward) or 1 (backward) for a call whose
     /// shapes the op's validator accepted as `d`: one lane per element of
-    /// `x` `[B, T, H, D]`, the tables `[T, R]`.
+    /// `x` `[B, T, H, D]`, the tables `[T, R]` or `[B, T, R]`.
     fn rope_partial(
         &self,
         op: Op,
@@ -3052,7 +3060,8 @@ impl WgpuBackend {
 
     /// RoPE in `direction` 0 (forward) or 1 (backward) for a call whose
     /// shapes the op's validator accepted as `d`. Kernel layout 0 is a table
-    /// shaped like `x`; layout 1 is `x` `[B, T, H, D]` with `[T, D]` tables.
+    /// shaped like `x`; layout 1 is `x` `[B, T, H, D]` with `[T, D]` tables;
+    /// layout 2 is `x` `[B, T, H, D]` with `[B, T, D]` tables.
     #[allow(clippy::too_many_arguments)]
     fn rope(
         &self,
@@ -3070,6 +3079,7 @@ impl WgpuBackend {
         let (layout, heads, time) = match layout {
             RopeLayout::Same => (0u32, 1usize, 1usize),
             RopeLayout::TimeDim { time, heads } => (1, heads, time),
+            RopeLayout::BatchTimeDim { time, heads, .. } => (2, heads, time),
         };
         let half_lanes = rows
             .checked_mul(dim / 2)
@@ -3453,6 +3463,8 @@ pub const WGPU_SUPPORTED_OPS: &[&str] = &[
     "rope_interleaved_backward",
     "silu_forward",
     "silu_backward",
+    "swiglu_forward",
+    "swiglu_backward",
     "mul_forward",
     "mul_backward",
     "residual_add_forward",
@@ -4740,6 +4752,36 @@ impl BackendModule for WgpuBackend {
         let d = rope_half_split_backward_dims(grad_output, cos, sin)?;
         refuse_bf16_pointwise(ROPE_B.name(), &[grad_output])?;
         self.rope(ROPE_B, d, grad_output, cos, sin, 1)
+    }
+
+    fn swiglu_forward(&self, gate: &Tensor, up: &Tensor) -> Result<Tensor, OjasError> {
+        let op = SWIGLU_F;
+        self.require_exact(op.name())?;
+        swiglu_forward_dims(gate, up)?;
+        refuse_bf16_pointwise(op.name(), &[gate, up])?;
+        let gv = self.placed(op, gate)?;
+        let uv = self.placed(op, up)?;
+        let mut out = self.pointwise(op, &SWIGLU_FWD, &[&gv, &uv], 1, &[])?;
+        out.pop().ok_or_else(|| shape(op, "no output"))
+    }
+
+    fn swiglu_backward(
+        &self,
+        gate: &Tensor,
+        up: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        let op = SWIGLU_B;
+        self.require_exact(op.name())?;
+        swiglu_backward_dims(gate, up, grad_output)?;
+        refuse_bf16_pointwise(op.name(), &[gate, up, grad_output])?;
+        let gv = self.placed(op, gate)?;
+        let uv = self.placed(op, up)?;
+        let gov = self.placed(op, grad_output)?;
+        let mut out = self.pointwise(op, &SWIGLU_BWD, &[&gv, &uv, &gov], 2, &[])?;
+        let gu = out.pop().ok_or_else(|| shape(op, "no output"))?;
+        let gg = out.pop().ok_or_else(|| shape(op, "no output"))?;
+        Ok((gg, gu))
     }
 
     /// One job for both. [`rms_qk_norm_forward_dims`] checks both pairs, then

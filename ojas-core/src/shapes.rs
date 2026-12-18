@@ -63,6 +63,8 @@ const ROPE_PARTIAL_FORWARD: &str = "rope_partial_forward";
 const ROPE_PARTIAL_BACKWARD: &str = "rope_partial_backward";
 const SILU_FORWARD: &str = "silu_forward";
 const SILU_BACKWARD: &str = "silu_backward";
+const SWIGLU_FORWARD: &str = "swiglu_forward";
+const SWIGLU_BACKWARD: &str = "swiglu_backward";
 const SIGMOID_FORWARD: &str = "sigmoid_forward";
 const SIGMOID_BACKWARD: &str = "sigmoid_backward";
 const GDN_DECAY_FORWARD: &str = "gdn_log_decay_forward";
@@ -321,6 +323,15 @@ pub enum RopeLayout {
     Same,
     /// The rotated tensor is `[B, T, H, D]` and the tables are `[T, D]`.
     TimeDim {
+        /// Time (`time`).
+        time: usize,
+        /// Heads (`heads`).
+        heads: usize,
+    },
+    /// The rotated tensor is `[B, T, H, D]` and the tables are `[B, T, D]`.
+    BatchTimeDim {
+        /// Batch (`batch`).
+        batch: usize,
         /// Time (`time`).
         time: usize,
         /// Heads (`heads`).
@@ -1047,6 +1058,11 @@ fn rope_dims(
         (&[_, time, heads, _], &[c_time, c_dim]) if c_time == time && c_dim == dim => {
             RopeLayout::TimeDim { time, heads }
         }
+        (&[batch, time, heads, _], &[c_batch, c_time, c_dim])
+            if c_batch == batch && c_time == time && c_dim == dim =>
+        {
+            RopeLayout::BatchTimeDim { batch, time, heads }
+        }
         _ => {
             return Err(refuse(
                 op,
@@ -1746,6 +1762,22 @@ pub fn silu_forward_dims(input: &Tensor) -> Result<usize, OjasError> {
 /// [`crate::BackendFloat::silu_backward`]: `grad_output` shaped like `input`, both `F32` or both `Bf16`.
 pub fn silu_backward_dims(input: &Tensor, grad_output: &Tensor) -> Result<usize, OjasError> {
     same_shape_pointwise(SILU_BACKWARD, &[input, grad_output])
+}
+
+/// [`crate::BackendModule::swiglu_forward`]: `gate` and `up` of identical shape, both `F32` or both `Bf16`.
+/// Returns the element count.
+pub fn swiglu_forward_dims(gate: &Tensor, up: &Tensor) -> Result<usize, OjasError> {
+    same_shape_pointwise(SWIGLU_FORWARD, &[gate, up])
+}
+
+/// [`crate::BackendModule::swiglu_backward`]: `gate`, `up`, and `grad_output` of identical shape,
+/// all `F32` or all `Bf16`. Returns the element count.
+pub fn swiglu_backward_dims(
+    gate: &Tensor,
+    up: &Tensor,
+    grad_output: &Tensor,
+) -> Result<usize, OjasError> {
+    same_shape_pointwise(SWIGLU_BACKWARD, &[gate, up, grad_output])
 }
 
 /// [`crate::BackendFloat::sigmoid_forward`]: one `F32` tensor of any rank.
@@ -8557,6 +8589,23 @@ mod tests {
                 ..
             })
         ));
+
+        // SwiGLU and 2D half-split RoPE accept Bf16 inputs.
+        assert!(swiglu_forward_dims(&a, &b).is_ok());
+        assert!(swiglu_backward_dims(&a, &b, &a).is_ok());
+        let x4 = bf(&[2, 3, 2, 4]);
+        let cos2d = f32t(&[2, 3, 4]);
+        let sin2d = f32t(&[2, 3, 4]);
+        assert_eq!(
+            rope_half_split_forward_dims(&x4, &cos2d, &sin2d)
+                .unwrap()
+                .layout,
+            RopeLayout::BatchTimeDim {
+                batch: 2,
+                time: 3,
+                heads: 2,
+            }
+        );
 
         // Norms, losses, and optimizers stay strictly F32.
         let w = f32t(&[4]);
