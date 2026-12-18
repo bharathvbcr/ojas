@@ -5868,12 +5868,11 @@ impl BackendModule for MetalBackend {
 
     /// Fused `x @ W^T + bias` for a `[out]` bias: on
     /// `matmul2d_tensorops_nt_bf16_f32_bias` when running on TensorOps under
-    /// Bf16 lane, on `matmul2d_tensorops_nt_f32_exact_bias` when running on
-    /// TensorOps under the exact-f32 lane, on `ojas_gemm_bf16_accum` when
-    /// running with bf16 accumulation, and on the GEMM plus an in-place bias
-    /// pass (`ojas_bias_rows`, bit for bit the composed ops) on non-TensorOps
-    /// devices or under `Numerics::Exact`. Any other bias shape runs
-    /// `linear_forward` then `broadcast_add_forward`.
+    /// Bf16 lane, on `ojas_gemm_bf16_accum` when running with bf16
+    /// accumulation, and on the exact-f32 GEMM plus an in-place bias pass
+    /// (`ojas_bias_rows`, bit for bit the composed ops) under the f32 lane.
+    /// Any other bias shape runs `linear_forward` then
+    /// `broadcast_add_forward`.
     fn linear_bias_forward(
         &self,
         input: &Tensor,
@@ -8704,6 +8703,7 @@ mod tests {
                     requested,
                     cap,
                     live,
+                    ..
                 }) => {
                     assert_eq!(requested, 4 << 16);
                     assert_eq!(cap, ws);
@@ -9784,6 +9784,93 @@ mod portable_tests {
         check(
             "conv2d_forward(depthwise)",
             b.conv2d_forward(&dw_x, &dw_w, None, dw_params).map(drop),
+        );
+    }
+
+    #[test]
+    fn non_f32_kv_cache_and_paged_attention_fail_closed_unsupported() {
+        let b = dummy_backend();
+        let caps = b.capabilities();
+        assert!(
+            !caps.supported_ops.contains(&"paged_kv_cache_write"),
+            "paged_kv_cache_write must not be listed in MetalBackend::capabilities().supported_ops"
+        );
+        assert!(
+            !caps.supported_ops.contains(&"paged_attention_forward"),
+            "paged_attention_forward must not be listed in MetalBackend::capabilities().supported_ops"
+        );
+
+        let budget = b.budget();
+        let q = Tensor::zeros(&[1, 1, 2, 8], DType::F32, budget).unwrap();
+        let src = Tensor::zeros(&[1, 1, 2, 8], DType::F32, budget).unwrap();
+        for cache_dtype in [DType::Bf16, DType::Fp8E4M3] {
+            let mut cache = Tensor::zeros(&[1, 4, 2, 8], cache_dtype, budget).unwrap();
+            let write_res = b.kv_cache_write(&mut cache, &src, 0);
+            assert!(
+                matches!(
+                    write_res,
+                    Err(OjasError::Unsupported {
+                        op: "kv_cache_write",
+                        ..
+                    })
+                ),
+                "kv_cache_write({cache_dtype:?}) must fail closed with Unsupported, got {write_res:?}"
+            );
+
+            let k_cache = Tensor::zeros(&[1, 4, 2, 8], cache_dtype, budget).unwrap();
+            let v_cache = Tensor::zeros(&[1, 4, 2, 8], cache_dtype, budget).unwrap();
+            let attn_res = b.cached_attention_forward(&q, &k_cache, &v_cache, 1, None);
+            assert!(
+                matches!(
+                    attn_res,
+                    Err(OjasError::Unsupported {
+                        op: "cached_attention_forward",
+                        ..
+                    })
+                ),
+                "cached_attention_forward({cache_dtype:?}) must fail closed with Unsupported, got {attn_res:?}"
+            );
+        }
+
+        let mut pool = Tensor::zeros(&[2, 4, 2, 8], DType::F32, budget).unwrap();
+        let paged_src = Tensor::zeros(&[1, 2, 8], DType::F32, budget).unwrap();
+        let slots = Tensor::from_u32(&[0], &[1], budget).unwrap();
+        let paged_write_res = b.paged_kv_cache_write(&mut pool, &paged_src, &slots);
+        assert!(
+            matches!(
+                paged_write_res,
+                Err(OjasError::Unsupported {
+                    op: "paged_kv_cache_write",
+                    ..
+                })
+            ),
+            "paged_kv_cache_write must fail closed with Unsupported, got {paged_write_res:?}"
+        );
+
+        let paged_q = Tensor::zeros(&[1, 2, 8], DType::F32, budget).unwrap();
+        let k_pool = Tensor::zeros(&[2, 4, 2, 8], DType::F32, budget).unwrap();
+        let v_pool = Tensor::zeros(&[2, 4, 2, 8], DType::F32, budget).unwrap();
+        let block_tables = Tensor::from_u32(&[0], &[1, 1], budget).unwrap();
+        let context_lens = Tensor::from_u32(&[1], &[1], budget).unwrap();
+        let query_offsets = Tensor::from_u32(&[0, 1], &[2], budget).unwrap();
+        let paged_attn_res = b.paged_attention_forward(
+            &paged_q,
+            &k_pool,
+            &v_pool,
+            &block_tables,
+            &context_lens,
+            &query_offsets,
+            None,
+        );
+        assert!(
+            matches!(
+                paged_attn_res,
+                Err(OjasError::Unsupported {
+                    op: "paged_attention_forward",
+                    ..
+                })
+            ),
+            "paged_attention_forward must fail closed with Unsupported, got {paged_attn_res:?}"
         );
     }
 }

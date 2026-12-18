@@ -151,6 +151,7 @@
 <li><a href="crate-ffi-gusset-crates-gusset.html">ffi-gusset-crates-gusset</a></li>
 <li><a href="crate-ojas.html">ojas</a></li>
 <li><a href="crate-ojas-autograd.html">ojas-autograd</a></li>
+<li><a href="crate-ojas-calibrate.html">ojas-calibrate</a></li>
 <li><a href="crate-ojas-capi.html">ojas-capi</a></li>
 <li><a href="crate-ojas-cluster.html">ojas-cluster</a></li>
 <li><a href="crate-ojas-core.html">ojas-core</a></li>
@@ -479,8 +480,8 @@
 <tr><td><code>kv_cache_write</code></td><td><code>BackendModule</code></td><td>Implemented</td><td>Implemented</td><td>Implemented</td></tr>
 <tr><td><code>dequant_affine_bf16</code></td><td><code>BackendModule</code></td><td>Implemented</td><td>Partial: an operand window at a non-zero byte offset is <code>Unsupported</code> (<code>ojas-metal/src/backend.rs:4920</code>)</td><td>Implemented</td></tr>
 <tr><td><code>dequant_fp8_bf16</code></td><td><code>BackendModule</code></td><td>Implemented</td><td>Implemented as a host round trip: downloads its operands, computes on the host (the CPU algorithm), uploads the result</td><td>Implemented (WGSL, <code>quant.wgsl</code>)</td></tr>
-<tr><td><code>paged_kv_cache_write</code></td><td><code>BackendModule</code></td><td>Implemented</td><td>Implemented as a host round trip: downloads its operands, computes on the host (the CPU algorithm), uploads the result; <code>cache_pool</code> must be uniquely owned</td><td>Implemented (WGSL, <code>paged_kv.wgsl</code>)</td></tr>
-<tr><td><code>paged_attention_forward</code></td><td><code>BackendModule</code></td><td>Implemented</td><td>Implemented as a host round trip: downloads its operands, computes on the host (the CPU algorithm), uploads the result</td><td>Implemented (WGSL, <code>paged_kv.wgsl</code>)</td></tr>
+<tr><td><code>paged_kv_cache_write</code></td><td><code>BackendModule</code></td><td>Implemented</td><td>Implemented</td><td>Implemented (WGSL, <code>paged_kv.wgsl</code>)</td></tr>
+<tr><td><code>paged_attention_forward</code></td><td><code>BackendModule</code></td><td>Implemented</td><td>Implemented</td><td>Implemented (WGSL, <code>paged_kv.wgsl</code>)</td></tr>
 <tr><td><code>linear_q_forward</code></td><td><code>BackendModule</code></td><td>Implemented</td><td>Partial: an operand window at a non-zero byte offset is <code>Unsupported</code> (<code>ojas-metal/src/backend.rs</code>)</td><td>Default: via <code>dequant_affine_bf16</code> and <code>linear_forward</code></td></tr>
 <tr><td><code>linear_q_backward_input</code></td><td><code>BackendModule</code></td><td>Implemented</td><td>Partial: an operand window at a non-zero byte offset is <code>Unsupported</code> (<code>ojas-metal/src/backend.rs</code>)</td><td>Default: via <code>dequant_affine_bf16</code> and <code>linear_backward_input</code></td></tr>
 <tr><td><code>sub_forward</code></td><td><code>BackendFloat</code></td><td>Implemented</td><td>Implemented</td><td>Implemented</td></tr>

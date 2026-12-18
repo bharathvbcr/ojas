@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Headless Chromium non-text contrast audit for the ojas site (WCAG 2.2 SC 1.4.11).
+"""Headless Chromium contrast audit for the ojas site (WCAG 2.2 SC 1.4.3 & 1.4.11).
 
 Verifies that:
   1. All interactive buttons, card links, pill links, .ref-card links, and .copy
@@ -7,7 +7,10 @@ Verifies that:
      achieve >= 3.0:1 boundary or fill contrast against their effective background.
   2. Updated interactive controls maintain >= 4.5:1 text contrast and a 2px
      :focus-visible outline.
-  3. Plain text links (header nav, footer text bar, .prose-ojas paragraphs,
+  3. The #announcement gradient banner maintains >= 4.5:1 text contrast across
+     all gradient stops (including alpha-composited child fills) on desktop and
+     narrow responsive viewports (320px, 375px, 1440px).
+  4. Plain text links (header nav, footer text bar, .prose-ojas paragraphs,
      inline underlined links) remain borderless.
 """
 
@@ -60,6 +63,33 @@ AUDIT_JS = r"""
     const hi = Math.max(l1, l2);
     const lo = Math.min(l1, l2);
     return (hi + 0.05) / (lo + 0.05);
+  }
+
+  function parseGradientStops(bgImage) {
+    if (!bgImage || !bgImage.includes('gradient(')) return [];
+    const stops = [];
+    const re = /rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,/\s]+([\d.]+))?\s*\)/g;
+    let m;
+    while ((m = re.exec(bgImage)) !== null) {
+      stops.push([
+        parseFloat(m[1]),
+        parseFloat(m[2]),
+        parseFloat(m[3]),
+        m[4] === undefined ? 1 : parseFloat(m[4]),
+      ]);
+    }
+    return stops;
+  }
+
+  function childBgChain(el, stopAt) {
+    const chain = [];
+    let cur = el;
+    while (cur && cur.nodeType === 1 && cur !== stopAt) {
+      const c = parseColor(getComputedStyle(cur).backgroundColor);
+      if (c && c[3] > 0) chain.push(c);
+      cur = cur.parentElement;
+    }
+    return chain;
   }
 
   function effectiveBg(el, includeSelf) {
@@ -142,6 +172,92 @@ AUDIT_JS = r"""
       }
       return { checked, failures };
     },
+    auditAnnouncement() {
+      const failures = [];
+      const banner = document.getElementById('announcement');
+      if (!banner || !isVisible(banner)) {
+        return {
+          checked: 0,
+          stops: 0,
+          failures: [{ kind: 'visibility', el: '#announcement', reason: 'not visible' }],
+        };
+      }
+      const parentBg = effectiveBg(banner, false);
+      const bgImage = getComputedStyle(banner).backgroundImage;
+      const stops = parseGradientStops(bgImage).map((s) => composite(s, parentBg));
+      if (stops.length === 0) {
+        return {
+          checked: 0,
+          stops: 0,
+          failures: [{ kind: 'gradient', el: '#announcement', reason: `no gradient stops in ${bgImage}` }],
+        };
+      }
+
+      const targets = [];
+      const spans = Array.from(banner.querySelectorAll('span'));
+      const badge = spans.find((s) => (s.textContent || '').trim() === 'Verified');
+      if (badge) {
+        targets.push({ label: 'Verified badge', el: badge });
+      } else {
+        failures.push({ kind: 'missing', el: '#announcement Verified badge' });
+      }
+
+      const copy = spans.find((s) => s !== badge && (s.textContent || '').trim().length > 0);
+      if (copy) {
+        targets.push({ label: 'banner copy', el: copy });
+      } else {
+        failures.push({ kind: 'missing', el: '#announcement banner copy' });
+      }
+
+      const link = banner.querySelector('a');
+      if (link) {
+        targets.push({ label: 'banner link', el: link });
+      }
+
+      const dismiss = document.getElementById('dismissAnnounce');
+      if (dismiss) {
+        targets.push({ label: '#dismissAnnounce', el: dismiss });
+      } else {
+        failures.push({ kind: 'missing', el: '#dismissAnnounce' });
+      }
+
+      let checked = 0;
+      for (const { label, el } of targets) {
+        if (!isVisible(el)) {
+          failures.push({ kind: 'visibility', el: `${label} (${describe(el)})`, reason: 'not visible' });
+          continue;
+        }
+        checked++;
+        const fg = parseColor(getComputedStyle(el).color);
+        if (!fg) {
+          failures.push({ kind: 'color', el: `${label} (${describe(el)})`, reason: 'unparseable color' });
+          continue;
+        }
+        const chain = childBgChain(el, banner);
+        let minRatio = Infinity;
+        let worstStop = stops[0];
+        for (const stop of stops) {
+          let bg = stop;
+          for (let i = chain.length - 1; i >= 0; i--) {
+            bg = composite(chain[i], bg);
+          }
+          const ratio = contrast(composite(fg, bg), bg);
+          if (ratio < minRatio) {
+            minRatio = ratio;
+            worstStop = stop;
+          }
+        }
+        if (minRatio < 4.5) {
+          failures.push({
+            kind: 'text',
+            el: `${label} (${describe(el)})`,
+            textRatio: +minRatio.toFixed(2),
+            worstStop: `rgb(${worstStop.slice(0, 3).map((v) => Math.round(v)).join(', ')})`,
+          });
+        }
+      }
+      return { checked, stops: stops.length, failures };
+    },
     auditBorderless(selectors) {
       const failures = [];
       let checked = 0;
@@ -217,6 +333,22 @@ def main() -> int:
             page.goto(f"{base_url}/", wait_until="domcontentloaded")
             page.wait_for_timeout(300)
 
+            # Audit #announcement gradient text contrast across desktop and narrow viewports
+            # before any dismissal interaction so #announcement remains visible.
+            for width, height in ((1440, 900), (375, 812), (320, 800)):
+                page.set_viewport_size({"width": width, "height": height})
+                page.wait_for_timeout(100)
+                res_ann = page.evaluate(f"({AUDIT_JS})().auditAnnouncement()")
+                if res_ann["checked"] < 3:
+                    failures.append(
+                        f"/ ({width}x{height}) #announcement expected >= 3 text elements, checked {res_ann['checked']}"
+                    )
+                for f in res_ann["failures"]:
+                    failures.append(f"/ ({width}x{height}) #announcement {f}")
+
+            page.set_viewport_size({"width": 1440, "height": 900})
+            page.wait_for_timeout(100)
+
             landing_selectors = [
                 'header a[href="#doc-quickstart"]',
                 'header a[aria-label="ojas on GitHub"]',
@@ -268,7 +400,7 @@ def main() -> int:
                 failures.append(f"/ borderless violation: {f}")
 
             # Verify :focus-visible 2px outline via keyboard focus on a sampled control
-            page.locator('header a[href="#doc-quickstart"]').focus()
+            page.locator('header a[href="#doc-quickstart"]').first.focus()
             page.keyboard.press("Tab")
             outline_w = page.evaluate("""() => {
               const el = document.activeElement;

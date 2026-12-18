@@ -6,8 +6,6 @@
 //! (CPU only, reads the HF cache). The order against tessl's live
 //! `parameter_table` is `gpu_name_map_is_tessls_parameter_table`.
 
-#![cfg(target_os = "macos")]
-
 use std::path::{Path, PathBuf};
 
 use ojas_io::StDtype;

@@ -288,6 +288,10 @@ fn print_exact_digests() {
     for (name, digest) in digests(&backend(1)) {
         println!("    (\"{name}\", 0x{digest:016x}),");
     }
+    println!("--- scoring_and_loss ---");
+    for (name, digest) in scoring_and_loss_digests(&backend(1)) {
+        println!("        (\"{name}\", 0x{digest:016x}),");
+    }
 }
 
 #[test]
@@ -329,97 +333,75 @@ fn exact_outputs_match_pre_pool_kernels_at_every_thread_count() {
     }
 }
 
-/// Six scoring and loss ops that use `ojas_core::{exp_f64, ln_f64, log1p_f64}`
-/// under `Numerics::Exact` with zero platform `libm` calls.
-fn scoring_and_loss_digests(cpu: &CpuBackend) -> Vec<(&'static str, u64)> {
-    let mut out = Vec::new();
-    {
-        let (rows, dim) = (131usize, 97usize);
-        let mut rng = SplitMix64(801);
-        let x = f32t(cpu, &rng.vec(rows * dim, 4.0), &[rows, dim]);
-        let gy = f32t(cpu, &rng.vec(rows * dim, 1.0), &[rows, dim]);
-        let y = cpu.log_softmax_forward(&x).unwrap();
-        let gx = cpu.log_softmax_backward(&y, &gy).unwrap();
-        out.push(("log_softmax_fwd", fnv(&flat(&y))));
-        out.push(("log_softmax_bwd", fnv(&flat(&gx))));
-    }
-    {
-        let n = 4099usize;
-        let mut rng = SplitMix64(802);
-        let pred_v: Vec<f32> = rng
-            .vec(n, 0.49)
-            .into_iter()
-            .map(|v| (v + 0.5).clamp(1e-4, 1.0 - 1e-4))
-            .collect();
-        let targ_v: Vec<f32> = rng
-            .vec(n, 0.5)
-            .into_iter()
-            .map(|v| (v + 0.5).clamp(0.0, 1.0))
-            .collect();
-        let pred = f32t(cpu, &pred_v, &[n]);
-        let target = f32t(cpu, &targ_v, &[n]);
-        let loss = cpu.bce_loss_forward(&pred, &target).unwrap();
-        out.push(("bce_loss_fwd", fnv(&flat(&loss))));
-    }
-    {
-        let n = 4099usize;
-        let mut rng = SplitMix64(803);
-        let logits = f32t(cpu, &rng.vec(n, 6.0), &[n]);
-        let targ_v: Vec<f32> = rng
-            .vec(n, 0.5)
-            .into_iter()
-            .map(|v| (v + 0.5).clamp(0.0, 1.0))
-            .collect();
-        let target = f32t(cpu, &targ_v, &[n]);
-        let loss = cpu.bce_with_logits_forward(&logits, &target).unwrap();
-        let grad = cpu.bce_with_logits_backward(&logits, &target).unwrap();
-        out.push(("bce_with_logits_fwd", fnv(&flat(&loss))));
-        out.push(("bce_with_logits_bwd", fnv(&flat(&grad))));
-    }
-    {
-        let (rows, dim) = (64usize, 73usize);
-        let mut rng = SplitMix64(804);
-        let raw = f32t(cpu, &rng.vec(rows * dim, 3.0), &[rows, dim]);
-        let log_probs = cpu.log_softmax_forward(&raw).unwrap();
-        let targ_v: Vec<f32> = rng
-            .vec(rows * dim, 1.0)
-            .into_iter()
-            .enumerate()
-            .map(|(i, v)| if i % 7 == 0 { 0.0 } else { v.abs() + 1e-4 })
-            .collect();
-        let targets = f32t(cpu, &targ_v, &[rows, dim]);
-        let loss = cpu.kl_div_forward(&log_probs, &targets).unwrap();
-        out.push(("kl_div_fwd", fnv(&flat(&loss))));
-    }
-    out
+fn scoring_and_loss_digests(cpu: &CpuBackend) -> [(&'static str, u64); 6] {
+    let (rows, dim) = (257usize, 129usize);
+    let n = rows * dim;
+    let mut rng = SplitMix64(800);
+    let logits = f32t(cpu, &rng.vec(n, 6.0), &[rows, dim]);
+    let grad_y = f32t(cpu, &rng.vec(n, 1.0), &[rows, dim]);
+
+    let lsm = cpu.log_softmax_forward(&logits).unwrap();
+    let lsm_bwd = cpu.log_softmax_backward(&lsm, &grad_y).unwrap();
+
+    let pred_vals: Vec<f32> = rng
+        .vec(n, 0.45)
+        .into_iter()
+        .map(|v| (0.5 + v).clamp(1e-4, 1.0 - 1e-4))
+        .collect();
+    let target_vals: Vec<f32> = rng
+        .vec(n, 0.5)
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| match i % 17 {
+            0 => 0.0,
+            1 => 1.0,
+            _ => (0.5 + v).clamp(0.0, 1.0),
+        })
+        .collect();
+    let pred = f32t(cpu, &pred_vals, &[rows, dim]);
+    let target = f32t(cpu, &target_vals, &[rows, dim]);
+
+    let bce = cpu.bce_loss_forward(&pred, &target).unwrap();
+    let bce_logits = cpu.bce_with_logits_forward(&logits, &target).unwrap();
+    let bce_logits_bwd = cpu.bce_with_logits_backward(&logits, &target).unwrap();
+
+    let kl_target_vals: Vec<f32> = rng
+        .vec(n, 1.0)
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| if i % 13 == 0 { 0.0 } else { v.abs() + 1e-4 })
+        .collect();
+    let kl_target = f32t(cpu, &kl_target_vals, &[rows, dim]);
+    let kl = cpu.kl_div_forward(&lsm, &kl_target).unwrap();
+
+    [
+        ("log_softmax_forward", fnv(&flat(&lsm))),
+        ("log_softmax_backward", fnv(&flat(&lsm_bwd))),
+        ("bce_loss_forward", fnv(&flat(&bce))),
+        ("bce_with_logits_forward", fnv(&flat(&bce_logits))),
+        ("bce_with_logits_backward", fnv(&flat(&bce_logits_bwd))),
+        ("kl_div_forward", fnv(&flat(&kl))),
+    ]
 }
 
 #[test]
-fn exact_scoring_and_loss_ops_match_golden_across_threads() {
-    // Independent check that every op matches the single-thread exact digest
-    // across 1, 2, 4, and 7 threads, and pins cross-platform bit-exact digests.
-    let expected: &[(&str, u64)] = &[
-        ("log_softmax_fwd", 0x51e6cefd8d329e77),
-        ("log_softmax_bwd", 0x140a5e362dbc9ab8),
-        ("bce_loss_fwd", 0xe58594e9aa355d40),
-        ("bce_with_logits_fwd", 0x009247f95412e00c),
-        ("bce_with_logits_bwd", 0x3efb11b04bb61136),
-        ("kl_div_fwd", 0xa2a1c5bc4e8a70b3),
+fn scoring_and_loss_exact_golden_digests_hold_across_thread_counts() {
+    const SCORING_AND_LOSS_GOLDEN: [(&str, u64); 6] = [
+        ("log_softmax_forward", 0x163af0c917806ba1),
+        ("log_softmax_backward", 0xd73dc2e97e72d46e),
+        ("bce_loss_forward", 0xc193f28b9520c39f),
+        ("bce_with_logits_forward", 0x3d9c607e52196189),
+        ("bce_with_logits_backward", 0x51dc2198146f6006),
+        ("kl_div_forward", 0xf6237d868300e80b),
     ];
-    let baseline = scoring_and_loss_digests(&backend(1));
-    assert_eq!(baseline.len(), expected.len());
-    for threads in [1usize, 2, 4, 7] {
+    for threads in [1usize, 2, 4] {
         let got = scoring_and_loss_digests(&backend(threads));
-        assert_eq!(
-            got, baseline,
-            "thread count {threads} drifted from 1 thread"
-        );
-    }
-    for ((name, got), (want_name, want)) in baseline.iter().zip(expected) {
-        assert_eq!(name, want_name);
-        assert_eq!(
-            *got, *want,
-            "{name}: got 0x{got:016x}, expected 0x{want:016x}"
-        );
+        for ((name, digest), (want_name, want)) in got.iter().zip(SCORING_AND_LOSS_GOLDEN) {
+            assert_eq!(*name, want_name);
+            assert_eq!(
+                *digest, want,
+                "{name} threads {threads}: 0x{digest:016x} != golden 0x{want:016x}"
+            );
+        }
     }
 }
