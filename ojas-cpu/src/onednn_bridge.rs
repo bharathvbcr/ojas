@@ -1142,7 +1142,15 @@ impl VendorBridge for OneDnnBridge {
             OpSpec::KlDivLoss {
                 reduction,
                 log_target,
-            } => exec_kldiv(op, inputs, descriptors, reduction, log_target, budget),
+            } => {
+                if ctx.numerics() == Numerics::Exact {
+                    return Err(OjasError::Unsupported {
+                        op,
+                        detail: "OneDnnBridge does not support OpSpec::KlDivLoss under Numerics::Exact; use BackendModule::kl_div_forward or opt into Numerics::Fast".to_string(),
+                    });
+                }
+                exec_kldiv(op, inputs, descriptors, reduction, log_target, budget)
+            }
         }
     }
 }
