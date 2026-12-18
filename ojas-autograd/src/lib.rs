@@ -43,8 +43,8 @@ pub use tiny::{reduce_micrograds, TinyTrain, TokenBatch};
 /// Curated user-facing types and gradcheck helpers for `ojas-autograd`.
 pub mod prelude {
     pub use crate::{
-        central_diff, gradients_match, AutogradFunction, BackwardOptions, BridgedOp, CustomOp,
-        Tape, Var,
+        central_diff, gradients_match, reduce_micrograds, AdamW, AutogradFunction, BackwardOptions,
+        BridgedOp, CustomOp, Grad, GradInput, Tape, TinyTrain, TokenBatch, Var,
     };
 }
 

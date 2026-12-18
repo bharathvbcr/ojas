@@ -351,7 +351,7 @@ mod tests {
                 got[Field::ThreadCeiling as usize],
                 got[Field::FastThreads as usize],
             ) {
-                assert!(f <= c && c <= u64::from(ojas_core::CPU_THREAD_CEILING));
+                assert!(f <= c && c <= u64::from(ojas_core::backend_contract::CPU_THREAD_CEILING));
             }
         }
         for f in [

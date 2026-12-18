@@ -14,7 +14,7 @@
 mod common;
 
 use common::*;
-use ojas_core::{BackendCore, BackendFloat, BackendModule, OjasError, Tensor};
+use ojas_core::{BackendCore, BackendFloat, BackendModule, BackendOptim, OjasError, Tensor};
 use ojas_test_support::refusal::expect_refusal;
 use ojas_wgpu::WgpuBackend;
 

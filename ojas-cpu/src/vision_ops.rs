@@ -21,7 +21,8 @@
 //! ([`fill_rows`]), so a sum that overflows `f32` is
 //! [`OjasError::NonFinite`], not `inf`.
 
-use ojas_core::{tanh_backward_exact, tanh_exact, Budget, OjasError, ReduceDims, Tensor};
+use ojas_core::shapes::ReduceDims;
+use ojas_core::{tanh_backward_exact, tanh_exact, Budget, OjasError, Tensor};
 
 use crate::pool::Exec;
 use crate::validate::{fill_rows, product, shape};
@@ -65,8 +66,8 @@ pub(crate) fn tanh_backward(
 
 /// The sum (or, with `mean`, the mean) of `x` viewed as `[outer, axis_len,
 /// inner]` over its middle axis: one output per `(outer, inner)` pair, each an
-/// ascending `f64` sum. `dims` comes from [`ojas_core::reduce_sum_dims`] or
-/// [`ojas_core::reduce_mean_dims`].
+/// ascending `f64` sum. `dims` comes from [`ojas_core::shapes::reduce_sum_dims`] or
+/// [`ojas_core::shapes::reduce_mean_dims`].
 pub(crate) fn reduce_forward(
     op: &'static str,
     budget: &Budget,
