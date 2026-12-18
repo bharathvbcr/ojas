@@ -635,6 +635,12 @@ impl<B: Backend> Trainer<B> {
         free: impl FnOnce(&Path) -> std::io::Result<u64>,
         poll: SavePoll<'_>,
     ) -> Result<(), SaveError> {
+        if self.lora.is_some() {
+            return Err(SaveError::Failed(OjasError::Unsupported {
+                op: "save_polled",
+                detail: "dense checkpoint save on a LoRA trainer".into(),
+            }));
+        }
         self.ready_settled()?;
         let backend = self.tape.backend();
         let step = self.step.to_string();

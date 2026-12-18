@@ -48,6 +48,8 @@ pub trait Graph {
     fn embedding(&mut self, table: &Self::V, ids: &Tensor) -> Result<Self::V, OjasError>;
     /// Executes or returns linear.
     fn linear(&mut self, x: &Self::V, w: &Self::V) -> Result<Self::V, OjasError>;
+    /// `x @ w^T + b` ([`ojas_core::BackendModule::linear_bias_forward`]).
+    fn linear_bias(&mut self, x: &Self::V, w: &Self::V, b: &Self::V) -> Result<Self::V, OjasError>;
     /// `x @ W^T` over the frozen, resident affine-quantised weight `q` (never held dense): the
     /// dequantisation to a bf16 `[out, in]` transient and the same `linear_forward` a frozen
     /// dense [`Graph::linear`] runs. On a tape it is [`Tape::linear_q`], which dequantises again
@@ -260,6 +262,10 @@ impl<B: Backend> Graph for Tape<B> {
 
     fn linear(&mut self, x: &Var, w: &Var) -> Result<Var, OjasError> {
         Tape::linear(self, *x, *w)
+    }
+
+    fn linear_bias(&mut self, x: &Var, w: &Var, b: &Var) -> Result<Var, OjasError> {
+        Tape::linear_bias(self, *x, *w, *b)
     }
 
     fn linear_q(&mut self, x: &Var, q: &PlacedAffine) -> Result<Var, OjasError> {
@@ -564,6 +570,10 @@ impl<B: Backend> Graph for Eval<B> {
 
     fn linear(&mut self, x: &Tensor, w: &Tensor) -> Result<Tensor, OjasError> {
         self.backend.linear_forward(x, w)
+    }
+
+    fn linear_bias(&mut self, x: &Tensor, w: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.linear_bias_forward(x, w, b)
     }
 
     fn linear_q(&mut self, x: &Tensor, q: &PlacedAffine) -> Result<Tensor, OjasError> {

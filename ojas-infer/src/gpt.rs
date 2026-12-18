@@ -86,6 +86,28 @@ pub(crate) fn check_params(
             },
         });
     }
+    for (i, b) in params.blocks.iter().enumerate() {
+        let checks = [
+            ("q_bias", b.q_bias.is_some(), spec.qkv_bias),
+            ("k_bias", b.k_bias.is_some(), spec.qkv_bias),
+            ("v_bias", b.v_bias.is_some(), spec.qkv_bias),
+            ("q_norm", b.q_norm.is_some(), spec.qk_norm),
+            ("k_norm", b.k_norm.is_some(), spec.qk_norm),
+            ("gate_w", b.gate_w.is_some(), spec.gated_attention),
+            ("gate_b", b.gate_b.is_some(), spec.gated_attention),
+            ("vr_lambda", b.vr_lambda.is_some(), spec.value_residual),
+        ];
+        for (field, present, expected) in checks {
+            if present != expected {
+                return Err(OjasError::Shape {
+                    op,
+                    detail: format!(
+                        "block {i}: {field} presence ({present}) disagrees with spec ({expected})"
+                    ),
+                });
+            }
+        }
+    }
     let table = param_table(spec)?;
     let flat = params.clone().into_flat();
     if flat.len() != table.len() {
@@ -861,6 +883,7 @@ mod tests {
             rms_eps: 1e-6,
             tie_embeddings: true,
             window: None,
+            ..GptConfig::tiny()
         }
     }
 
@@ -878,11 +901,14 @@ mod tests {
                 q_proj: tensor(&eye, &[2, 2], budget),
                 k_proj: tensor(&eye, &[2, 2], budget),
                 v_proj: tensor(&eye, &[2, 2], budget),
-                q_norm: tensor(&[1.0, 1.0], &[2], budget),
-                k_norm: tensor(&[1.0, 1.0], &[2], budget),
-                gate_w: tensor(&[0.0, 0.0], &[1, 2], budget),
-                gate_b: tensor(&[0.0], &[1], budget),
-                vr_lambda: tensor(&[0.0], &[1], budget),
+                q_bias: None,
+                k_bias: None,
+                v_bias: None,
+                q_norm: Some(tensor(&[1.0, 1.0], &[2], budget)),
+                k_norm: Some(tensor(&[1.0, 1.0], &[2], budget)),
+                gate_w: Some(tensor(&[0.0, 0.0], &[1, 2], budget)),
+                gate_b: Some(tensor(&[0.0], &[1], budget)),
+                vr_lambda: Some(tensor(&[0.0], &[1], budget)),
                 o_proj: tensor(&[0.0; 4], &[2, 2], budget),
                 norm2: tensor(&[1.0, 1.0], &[2], budget),
                 ffn_gate: tensor(&[0.0, 0.0], &[1, 2], budget),
@@ -1007,6 +1033,7 @@ mod tests {
             rms_eps: 1e-6,
             tie_embeddings: true,
             window: None,
+            ..GptConfig::tiny()
         };
         let mut state = 0x2545_f491_4f6c_dd1du64;
         let mut fill = |n: usize, scale: f32| -> Vec<f32> {
@@ -1028,11 +1055,14 @@ mod tests {
                 q_proj: tensor(&fill(d * d, 1.6), &[d, d], budget),
                 k_proj: tensor(&fill(d * d, 1.6), &[d, d], budget),
                 v_proj: tensor(&fill(d * d, 1.6), &[d, d], budget),
-                q_norm: tensor(&ones(fill(dh, 0.5)), &[dh], budget),
-                k_norm: tensor(&ones(fill(dh, 0.5)), &[dh], budget),
-                gate_w: tensor(&fill(cfg.n_head * d, 1.0), &[cfg.n_head, d], budget),
-                gate_b: tensor(&fill(cfg.n_head, 1.0), &[cfg.n_head], budget),
-                vr_lambda: tensor(&fill(1, 2.0), &[1], budget),
+                q_bias: None,
+                k_bias: None,
+                v_bias: None,
+                q_norm: Some(tensor(&ones(fill(dh, 0.5)), &[dh], budget)),
+                k_norm: Some(tensor(&ones(fill(dh, 0.5)), &[dh], budget)),
+                gate_w: Some(tensor(&fill(cfg.n_head * d, 1.0), &[cfg.n_head, d], budget)),
+                gate_b: Some(tensor(&fill(cfg.n_head, 1.0), &[cfg.n_head], budget)),
+                vr_lambda: Some(tensor(&fill(1, 2.0), &[1], budget)),
                 o_proj: tensor(&fill(d * d, 1.6), &[d, d], budget),
                 norm2: tensor(&ones(fill(d, 0.5)), &[d], budget),
                 ffn_gate: tensor(&fill(h * d, 1.6), &[h, d], budget),
@@ -1295,14 +1325,14 @@ mod tests {
         let budget = Budget::new(1 << 20);
         let cfg = tiny_cfg();
         let mut w = tiny_weights(&budget, &BIG_FIRST);
-        w.blocks[0].k_norm = tensor(&[1.0, 1.0, 1.0], &[3], &budget);
+        w.blocks[0].k_norm = Some(tensor(&[1.0, 1.0, 1.0], &[3], &budget));
         let err = CpuGpt::new(&cfg, &w).err().expect("wrong shape accepted");
         assert!(
             format!("{err}").contains("blocks.0.mixer.k_norm.weight"),
             "{err}"
         );
         let mut w = tiny_weights(&budget, &BIG_FIRST);
-        w.blocks[0].gate_b = Tensor::from_u32(&[0], &[1], &budget).unwrap();
+        w.blocks[0].gate_b = Some(Tensor::from_u32(&[0], &[1], &budget).unwrap());
         assert!(matches!(
             CpuGpt::new(&cfg, &w),
             Err(OjasError::Dtype { .. })
