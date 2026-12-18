@@ -106,18 +106,18 @@ use ojas_core::{
     mul_forward_dims, muon_ns5_step_dims, paged_attention_dims, paged_kv_cache_write_dims,
     per_head_sigmoid_gate_backward_dims, per_head_sigmoid_gate_forward_dims, permute_dims,
     refuse_bf16_pointwise, refuse_bf16_table, require_ns5, residual_add_backward_dims,
-    residual_add_forward_dims, rms_norm_backward_dims, rms_norm_forward_dims,
-    rms_qk_norm_backward_dims, rms_qk_norm_forward_dims, rope_half_split_backward_dims,
-    rope_half_split_forward_dims, rope_partial_backward_dims, rope_partial_forward_dims,
-    scale_grad_dims, sdpa_scale, sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims,
-    silu_forward_dims, topk_rows_dims, value_residual_blend_backward_dims,
-    value_residual_blend_forward_dims, AdamWConfig, AdamWScalars, AffineGrad, AffineSpec,
-    AttentionGrad, AttentionOpts, BackendCapabilities, BackendCore, BackendFloat, BackendId,
-    BackendInt, BackendModule, BatchNormOut, Budget, CeChunk, CeGrads, Conv2dParams, ConvGrad,
-    ConvTranspose2dParams, DType, Fp8Spec, GatedRmsGrad, GdnDecayGrad, LinearCe, MuonNs5Config,
-    Ns5Precision, Numerics, OjasError, OptimizerKind, PartialRopeDims, PerHeadGateGrad, RmsDims,
-    RopeDims, RopeLayout, SdpaDims, Tensor, ValueResidualGrad, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C,
-    MUON_NS_EPS,
+    residual_add_forward_dims, resolve_paged_kv_slots, rms_norm_backward_dims,
+    rms_norm_forward_dims, rms_qk_norm_backward_dims, rms_qk_norm_forward_dims,
+    rope_half_split_backward_dims, rope_half_split_forward_dims, rope_partial_backward_dims,
+    rope_partial_forward_dims, scale_grad_dims, sdpa_scale, sigmoid_backward_dims,
+    sigmoid_forward_dims, silu_backward_dims, silu_forward_dims, topk_rows_dims,
+    value_residual_blend_backward_dims, value_residual_blend_forward_dims, AdamWConfig,
+    AdamWScalars, AffineGrad, AffineSpec, AttentionGrad, AttentionOpts, BackendCapabilities,
+    BackendCore, BackendFloat, BackendId, BackendInt, BackendModule, BatchNormOut, Budget, CeChunk,
+    CeGrads, Conv2dParams, ConvGrad, ConvTranspose2dParams, DType, Fp8Spec, GatedRmsGrad,
+    GdnDecayGrad, LinearCe, MuonNs5Config, Ns5Precision, Numerics, OjasError, OptimizerKind,
+    PartialRopeDims, PerHeadGateGrad, RmsDims, RopeDims, RopeLayout, SdpaDims, Tensor,
+    ValueResidualGrad, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS,
 };
 use ojas_core::{
     chunked_gdn_backward_dims, chunked_gdn_forward_dims, GdnDims, GdnForward, GdnGrad, GdnInputs,
@@ -6045,16 +6045,7 @@ impl BackendModule for WgpuBackend {
         let smv = self.placed(op, slot_mapping)?;
         let total_slots = product(op, &[dims.num_blocks, dims.block_size])?;
         let slots = self.ids(op, &smv)?;
-        for (t, &slot) in slots.iter().enumerate() {
-            if (slot as usize) >= total_slots {
-                return Err(OjasError::OutOfRange {
-                    op: op.name(),
-                    detail: format!(
-                        "slot_mapping[{t}] = {slot} is outside total pool slots {total_slots}"
-                    ),
-                });
-            }
-        }
+        let masked_slots = resolve_paged_kv_slots(op.name(), slots, total_slots)?;
         let row = product(op, &[dims.kv_heads, dims.head_dim])?;
         let pool_dtype = pool.dtype();
         let (dtype_tag, epw) = match pool_dtype {
@@ -6084,7 +6075,10 @@ impl BackendModule for WgpuBackend {
         let pb = exclusive(op, pool)?;
         let mut job = self.job(op);
         let sb = bind(op, &mut job, &sv)?;
-        let smb = bind(op, &mut job, &smv)?;
+        let smb = match masked_slots {
+            Some(ref masked) => View::whole(&job.upload_u32(masked)?),
+            None => bind(op, &mut job, &smv)?,
+        };
         let status = job.scratch(HOLD_SLOT_BYTES)?;
         job.local_fault(&status);
         self.check_finite(op, &mut job, &sb, sv.elems)?;
