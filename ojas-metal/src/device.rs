@@ -374,6 +374,9 @@ const KERNELS: &[&str] = &[
     "ojas_gen_l1_loss_bwd",
     "ojas_gen_huber_loss_fwd_partial",
     "ojas_gen_huber_loss_bwd",
+    "ojas_gen_diff_max_partial",
+    "ojas_gen_diff_max_finish",
+    "ojas_gen_reduce_max_scaled_finish",
     "ojas_gen_reduce_mean_finish",
     "ojas_gen_reduce_masked_finish",
     "ojas_gen_mask_count_partial",
@@ -1498,7 +1501,7 @@ impl Worker {
 
     /// A contiguous `F32`, `Bf16`, or `Fp8E4M3` window of `a`, bound at the
     /// 4-byte boundary at or below `a.off`.
-    fn byte_view(&self, a: Arg, dtype: ojas_core::DType) -> Res<ByteView> {
+    fn typed_byte_view(&self, a: Arg, dtype: ojas_core::DType) -> Res<ByteView> {
         let elem = dtype.size();
         let buf = self
             .bufs
@@ -1522,6 +1525,30 @@ impl Worker {
             buf,
             base,
             first: (a.off - base) / elem,
+            n: a.n,
+        })
+    }
+
+    /// A byte window of `a` (`a.n` 1-byte elements from byte `a.off`).
+    fn byte_view(&self, a: Arg) -> Res<V> {
+        let buf = self
+            .bufs
+            .get(&a.id)
+            .ok_or_else(|| metal_err(format!("unknown device buffer {}", a.id)))?;
+        let end =
+            a.n.checked_add(a.off)
+                .ok_or_else(|| metal_err("device window overflows"))?;
+        if end > buf.nbytes() {
+            return Err(metal_err(format!(
+                "byte window [{}, {end}) does not fit device buffer {} of {} bytes",
+                a.off,
+                a.id,
+                buf.nbytes()
+            )));
+        }
+        Ok(V {
+            buf: buf.clone(),
+            off: a.off,
             n: a.n,
         })
     }
@@ -2273,9 +2300,10 @@ impl Worker {
                 v,
                 bias,
                 lens,
+                mask,
                 geom,
                 extra,
-            } => self.attn_gen(op, [q, k, v], bias, lens, geom, extra),
+            } => self.attn_gen(op, [q, k, v], bias, lens, mask, geom, extra),
             Cmd::Conv2d {
                 op,
                 x,
@@ -2387,6 +2415,18 @@ impl Worker {
                 target,
                 extra,
             } => self.gen_loss_reduce(op, partial_kernel, pred, target, extra),
+            Cmd::GenMaxScaledLossReduce {
+                op,
+                partial_kernel,
+                loss_kind,
+                pred,
+                target,
+                extra,
+            } => {
+                self.gen_max_scaled_loss_reduce(op, partial_kernel, loss_kind, pred, target, extra)
+            }
+            Cmd::LogSigmoidFwd { input } => self.log_sigmoid_fwd(input),
+            Cmd::LogSigmoidBwd { input, grad_output } => self.log_sigmoid_bwd(input, grad_output),
             Cmd::GenLogSoftmax {
                 op,
                 kernel,
@@ -2450,8 +2490,9 @@ impl Worker {
                 args,
                 bias,
                 lens,
+                mask,
                 geom,
-            } => self.attn_gen_bwd(op, args, bias, lens, geom),
+            } => self.attn_gen_bwd(op, args, bias, lens, mask, geom),
             Cmd::Gate {
                 x,
                 w,
@@ -4001,12 +4042,14 @@ impl Worker {
     /// log-sum-exp. Every operand is scanned for NaN and infinity first, as
     /// the CPU refuses one wherever it sits; a score that overflows sets the
     /// output word.
+    #[allow(clippy::too_many_arguments)]
     fn attn_gen(
         &mut self,
         op: &'static str,
         [q, k, v]: [Arg; 3],
         bias: Option<Arg>,
         lens: Option<Arg>,
+        mask: Option<Arg>,
         g: AttnGeom,
         extra: AttnExtra,
     ) -> Res<Reply> {
@@ -4043,6 +4086,7 @@ impl Worker {
         let (qv, kv, vv) = (self.view(q)?, self.view(k)?, self.view(v)?);
         let bv = bias.map(|a| self.view(a)).transpose()?;
         let lv = lens.map(|a| self.view(a)).transpose()?;
+        let mv = mask.map(|a| self.byte_view(a)).transpose()?;
         let (q_len, kv_len, d) = (g.q_len as usize, g.kv_len as usize, g.d as usize);
         let planes = g.bh as usize;
         let q_n = planes * q_len * d;
@@ -4050,12 +4094,16 @@ impl Worker {
         let bias_n = g
             .bias
             .map(|[b, h, t]| b as usize * h as usize * t as usize * kv_len);
+        let mask_n = g
+            .mask
+            .map(|[b, h, t]| b as usize * h as usize * t as usize * kv_len);
         let batches = planes / g.heads as usize;
         let fits = qv.n == q_n
             && kv.n == kv_n
             && vv.n == kv_n
             && bv.as_ref().map(|b| b.n) == bias_n
             && lv.as_ref().map(|l| l.n) == g.has_lens.then_some(batches)
+            && mv.as_ref().map(|m| m.n) == mask_n
             && planes.is_multiple_of(g.heads as usize);
         if !fits {
             return Err(metal_err(format!(
@@ -4217,14 +4265,20 @@ impl Worker {
                 | (u32::from(banded) << 3)
                 | (u32::from(extra.dead_rows) << 4)
                 | bf16_flag
-                | (u32::from(extra.allow_neg_inf_bias) << 6);
+                | (u32::from(extra.allow_neg_inf_bias) << 6)
+                | (u32::from(g.mask.is_some()) << 7);
             // `W` is the causal window, or the radius of the symmetric band
             // (the two never meet: the validator refuses a radius with a window).
             let window = if banded { extra.radius } else { g.window };
             let [bias_b, bias_h, bias_q] = g.bias.unwrap_or([1, 1, 1]);
+            let [mask_b, mask_h, mask_q] = g.mask.unwrap_or([1, 1, 1]);
             // A buffer the kernel does not read this call is still bound:
             // Metal's validation wants every declared argument set.
-            let (bias_buf, lens_buf) = (bv.as_ref().unwrap_or(&qv), lv.as_ref().unwrap_or(&qv));
+            let (bias_buf, lens_buf, mask_buf) = (
+                bv.as_ref().unwrap_or(&qv),
+                lv.as_ref().unwrap_or(&qv),
+                mv.as_ref().unwrap_or(&qv),
+            );
             self.ktg(
                 "ojas_attn_gen_fwd",
                 q_len.div_ceil(ROWS_PER_TG),
@@ -4250,6 +4304,10 @@ impl Worker {
                     set_u32(b, bias_h, 16);
                     set_u32(b, bias_q, 17);
                     set_f32(b, scale, 18);
+                    bind(b, mask_buf, 19);
+                    set_u32(b, mask_b, 20);
+                    set_u32(b, mask_h, 21);
+                    set_u32(b, mask_q, 22);
                 },
             )?;
         }
@@ -4923,6 +4981,93 @@ impl Worker {
         Ok(self.keep(vec![out]))
     }
 
+    /// Dispatch a generated two-pass max-rescaled deterministic scalar reduction
+    /// from `kernels/generated_math.metal`.
+    fn gen_max_scaled_loss_reduce(
+        &mut self,
+        op: &'static str,
+        partial_kernel: &'static str,
+        loss_kind: u32,
+        pred: Arg,
+        target: Arg,
+        extra: Option<f32>,
+    ) -> Res<Reply> {
+        const GEN_CHUNK: usize = 4096;
+        const GEN_THREADS: usize = 256;
+        let (pv, tv) = (self.view(pred)?, self.view(target)?);
+        if pv.n != tv.n || pv.n == 0 {
+            return Err(metal_err(format!("{op}: invalid tensor length")));
+        }
+        let n = pv.n;
+        let n_u32 = u32::try_from(n).map_err(|_| metal_err(format!("{op}: extent exceeds u32")))?;
+        let chunks = n.div_ceil(GEN_CHUNK);
+        let chunks_u32 =
+            u32::try_from(chunks).map_err(|_| metal_err(format!("{op}: chunks exceed u32")))?;
+        let part = self.fresh(chunks)?;
+        let max_buf = self.fresh(1)?;
+        let out = self.fresh(1)?;
+        let st = self.status(op)?;
+        self.ktg("ojas_gen_diff_max_partial", chunks, 1, GEN_THREADS, |bd| {
+            bind(bd, &pv, 0);
+            bind(bd, &tv, 1);
+            bind(bd, &part, 2);
+            bind_st(bd, &st, 3);
+            set_u32(bd, n_u32, 4);
+        })?;
+        self.ktg("ojas_gen_diff_max_finish", 1, 1, GEN_THREADS, |bd| {
+            bind(bd, &part, 0);
+            bind(bd, &max_buf, 1);
+            set_u32(bd, chunks_u32, 2);
+        })?;
+        self.ktg(partial_kernel, chunks, 1, GEN_THREADS, |bd| {
+            bind(bd, &pv, 0);
+            bind(bd, &tv, 1);
+            bind(bd, &max_buf, 2);
+            bind(bd, &part, 3);
+            bind_st(bd, &st, 4);
+            set_u32(bd, n_u32, 5);
+            if let Some(d) = extra {
+                set_f32(bd, d, 6);
+            }
+        })?;
+        self.ktg(
+            "ojas_gen_reduce_max_scaled_finish",
+            1,
+            1,
+            GEN_THREADS,
+            |bd| {
+                bind(bd, &part, 0);
+                bind(bd, &max_buf, 1);
+                bind(bd, &out, 2);
+                bind_st(bd, &st, 3);
+                set_u32(bd, chunks_u32, 4);
+                set_f32(bd, n as f32, 5);
+                set_u32(bd, loss_kind, 6);
+                set_f32(bd, extra.unwrap_or(0.0), 7);
+            },
+        )?;
+        Ok(self.keep(vec![out]))
+    }
+
+    fn log_sigmoid_fwd(&mut self, input: Arg) -> Res<Reply> {
+        const OP: &str = "log_sigmoid_forward";
+        let xv = self.view(input)?;
+        if xv.n == 0 {
+            return Err(metal_err(format!("{OP}: invalid tensor length")));
+        }
+        let n = xv.n;
+        let n_u32 = u32::try_from(n).map_err(|_| metal_err(format!("{OP}: extent exceeds u32")))?;
+        let out = self.fresh(n)?;
+        let st = self.status(OP)?;
+        self.k1("tessl_log_sigmoid_fwd", n, |bd| {
+            bind(bd, &xv, 0);
+            bind(bd, &out, 1);
+            bind_st(bd, &st, 2);
+            set_u32(bd, n_u32, 3);
+        })?;
+        Ok(self.keep(vec![out]))
+    }
+
     fn gen_log_softmax(
         &mut self,
         op: &'static str,
@@ -4994,6 +5139,26 @@ impl Worker {
             bind_st(bd, &st, 2);
             set_u32(bd, chunks_u32, 3);
             set_f32(bd, valid as f32, 4);
+        })?;
+        Ok(self.keep(vec![out]))
+    }
+
+    fn log_sigmoid_bwd(&mut self, input: Arg, grad_output: Arg) -> Res<Reply> {
+        const OP: &str = "log_sigmoid_backward";
+        let (xv, gv) = (self.view(input)?, self.view(grad_output)?);
+        if xv.n != gv.n || xv.n == 0 {
+            return Err(metal_err(format!("{OP}: invalid tensor length")));
+        }
+        let n = xv.n;
+        let n_u32 = u32::try_from(n).map_err(|_| metal_err(format!("{OP}: extent exceeds u32")))?;
+        let out = self.fresh(n)?;
+        let st = self.status(OP)?;
+        self.k1("tessl_log_sigmoid_bwd", n, |bd| {
+            bind(bd, &xv, 0);
+            bind(bd, &gv, 1);
+            bind(bd, &out, 2);
+            bind_st(bd, &st, 3);
+            set_u32(bd, n_u32, 4);
         })?;
         Ok(self.keep(vec![out]))
     }
@@ -5220,6 +5385,7 @@ impl Worker {
         }
         Ok(self.keep(vec![out]))
     }
+
     /// `concat`: one `ojas_concat_part` per input, each writing its rows
     /// into the output at its offset along the axis. Each input is scanned
     /// by its kernel.
@@ -6524,7 +6690,7 @@ impl Worker {
         let out_bytes = elems
             .checked_mul(2)
             .ok_or_else(|| metal_err(format!("{OP}: size overflows")))?;
-        let dv = self.byte_view(data, ojas_core::DType::Fp8E4M3)?;
+        let dv = self.typed_byte_view(data, ojas_core::DType::Fp8E4M3)?;
         let sv = self.half_view(scales)?;
         if dv.n != elems {
             return Err(metal_err(format!(
@@ -7474,8 +7640,8 @@ impl Worker {
             )?;
         } else {
             let dtype_tag = kv_dtype_tag(OP, cache_dtype)?;
-            let kv = self.byte_view(k, cache_dtype)?;
-            let vv = self.byte_view(v, cache_dtype)?;
+            let kv = self.typed_byte_view(k, cache_dtype)?;
+            let vv = self.typed_byte_view(v, cache_dtype)?;
             let k_first = u32_of(kv.first)?;
             let v_first = u32_of(vv.first)?;
             self.ktg(
@@ -7578,8 +7744,8 @@ impl Worker {
 
         let cache_tag = kv_dtype_tag(OP, cache_dtype)?;
         let src_tag = kv_dtype_tag(OP, src_dtype)?;
-        let cv = self.byte_view(cache, cache_dtype)?;
-        let sv = self.byte_view(src, src_dtype)?;
+        let cv = self.typed_byte_view(cache, cache_dtype)?;
+        let sv = self.typed_byte_view(src, src_dtype)?;
         if sv.n != expected_src || cv.n != expected_cache {
             return Err(metal_err(format!(
                 "{OP}: windows do not match the dimensions"
@@ -7640,8 +7806,8 @@ impl Worker {
         self.writable(OP, pool)?;
         let pool_tag = kv_dtype_tag(OP, pool_dtype)?;
         let src_tag = kv_dtype_tag(OP, src_dtype)?;
-        let pv = self.byte_view(pool, pool_dtype)?;
-        let sv = self.byte_view(src, src_dtype)?;
+        let pv = self.typed_byte_view(pool, pool_dtype)?;
+        let sv = self.typed_byte_view(src, src_dtype)?;
         let smv = self.view(slot_mapping)?;
         let expected_src = num_tokens as usize * row as usize;
         if sv.n != expected_src || smv.n != num_tokens as usize {
@@ -7709,8 +7875,8 @@ impl Worker {
         let scale = sdpa_scale(d)?;
         let dtype_tag = kv_dtype_tag(OP, cache_dtype)?;
         let qv = self.view(q)?;
-        let kv = self.byte_view(k_pool, cache_dtype)?;
-        let vv = self.byte_view(v_pool, cache_dtype)?;
+        let kv = self.typed_byte_view(k_pool, cache_dtype)?;
+        let vv = self.typed_byte_view(v_pool, cache_dtype)?;
         let btv = self.view(block_tables)?;
         let clv = self.view(context_lens)?;
         let qov = self.view(query_offsets)?;

@@ -46,6 +46,17 @@ for (uint k = 0u; k < GEN_THREADS / 32u; ++k) total += sh[k];
 return total;
 }
 
+inline float gen_block_max(float v, threadgroup float *sh, uint tid, uint sg, uint lane) {
+v = simd_max(v);
+if (lane == 0u) sh[sg] = v;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+float peak = 0.0f;
+if (tid == 0u) {
+for (uint k = 0u; k < GEN_THREADS / 32u; ++k) peak = fmax(peak, sh[k]);
+}
+return peak;
+}
+
 // Extended-range float: value = m * 2^e, with |m| in [1, 2) for finite non-zero values.
 struct GenWideFloat {
 float m;
@@ -489,13 +500,14 @@ kernel void ojas_gen_dropout_bwd(
     if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
 }
 
-// mse_loss_forward (stage 1 partial): Mean squared error loss reduction: mean((pred - target)^2).
+// mse_loss_forward (pass 2 stage 1 max-scaled partial): Mean squared error loss reduction: mean((pred - target)^2).
 kernel void ojas_gen_mse_loss_fwd_partial(
     device const float *x0 [[buffer(0)]],
     device const float *x1 [[buffer(1)]],
-    device float *y0 [[buffer(2)]],
-    device atomic_uint *st [[buffer(3)]],
-    constant uint &n [[buffer(4)]],
+    device const float *scale_buf [[buffer(2)]],
+    device float *y0 [[buffer(3)]],
+    device atomic_uint *st [[buffer(4)]],
+    constant uint &n [[buffer(5)]],
     uint tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
@@ -503,24 +515,22 @@ kernel void ojas_gen_mse_loss_fwd_partial(
 {
     threadgroup float sh[GEN_THREADS / 32u];
     const uint start = tg * GEN_CHUNK;
-    bool bad_in = false;
-    bool bad_out = false;
+    const float m = scale_buf[0];
     float acc = 0.0f;
-    for (uint j = 0u; j < GEN_CHUNK / GEN_THREADS; ++j) {
-        const uint i = start + j * GEN_THREADS + tid;
-        if (i < n) {
-            const float p = x0[i];
-            const float t = x1[i];
-            if (!isfinite(p)) bad_in = true;
-            if (!isfinite(t)) bad_in = true;
-            const float d = (p - t);
-            const float t_val = (d * d);
-            if (!isfinite(t_val)) bad_out = true;
-            acc += t_val;
+    if (m > 0.0f) {
+        for (uint j = 0u; j < GEN_CHUNK / GEN_THREADS; ++j) {
+            const uint i = start + j * GEN_THREADS + tid;
+            if (i < n) {
+                const float p = x0[i];
+                const float t = x1[i];
+                if (isfinite(p) && isfinite(t)) {
+                    const float u = precise::divide(0.5f * p - 0.5f * t, m);
+                    const float ua = fmin(fabs(u), 1.0f);
+                    acc += ua * ua;
+                }
+            }
         }
     }
-    if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);
-    if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
     float total = gen_block_sum(acc, sh, tid, sg, lane);
     if (tid == 0u) {
         if (!isfinite(total)) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
@@ -545,20 +555,23 @@ kernel void ojas_gen_mse_loss_bwd(
     const float t = x1[i];
     if (!isfinite(p)) bad_in = true;
     if (!isfinite(t)) bad_in = true;
-    const float _y0_v = (p_scale * (p - t));
+    const float d = (p - t);
+    const float s = p_scale;
+    const float _y0_v = ((isfinite(d)) ? ((s * d)) : (((s * p) - (s * t))));
     if (!isfinite(_y0_v)) bad_out = true;
     y0[i] = _y0_v;
     if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);
     if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
 }
 
-// l1_loss_forward (stage 1 partial): Mean absolute error loss reduction: mean(|pred - target|).
+// l1_loss_forward (pass 2 stage 1 max-scaled partial): Mean absolute error loss reduction: mean(|pred - target|).
 kernel void ojas_gen_l1_loss_fwd_partial(
     device const float *x0 [[buffer(0)]],
     device const float *x1 [[buffer(1)]],
-    device float *y0 [[buffer(2)]],
-    device atomic_uint *st [[buffer(3)]],
-    constant uint &n [[buffer(4)]],
+    device const float *scale_buf [[buffer(2)]],
+    device float *y0 [[buffer(3)]],
+    device atomic_uint *st [[buffer(4)]],
+    constant uint &n [[buffer(5)]],
     uint tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
@@ -566,23 +579,22 @@ kernel void ojas_gen_l1_loss_fwd_partial(
 {
     threadgroup float sh[GEN_THREADS / 32u];
     const uint start = tg * GEN_CHUNK;
-    bool bad_in = false;
-    bool bad_out = false;
+    const float m = scale_buf[0];
     float acc = 0.0f;
-    for (uint j = 0u; j < GEN_CHUNK / GEN_THREADS; ++j) {
-        const uint i = start + j * GEN_THREADS + tid;
-        if (i < n) {
-            const float p = x0[i];
-            const float t = x1[i];
-            if (!isfinite(p)) bad_in = true;
-            if (!isfinite(t)) bad_in = true;
-            const float t_val = fabs((p - t));
-            if (!isfinite(t_val)) bad_out = true;
-            acc += t_val;
+    if (m > 0.0f) {
+        for (uint j = 0u; j < GEN_CHUNK / GEN_THREADS; ++j) {
+            const uint i = start + j * GEN_THREADS + tid;
+            if (i < n) {
+                const float p = x0[i];
+                const float t = x1[i];
+                if (isfinite(p) && isfinite(t)) {
+                    const float u = precise::divide(0.5f * p - 0.5f * t, m);
+                    const float ua = fmin(fabs(u), 1.0f);
+                    acc += ua;
+                }
+            }
         }
     }
-    if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);
-    if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
     float total = gen_block_sum(acc, sh, tid, sg, lane);
     if (tid == 0u) {
         if (!isfinite(total)) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
@@ -617,14 +629,15 @@ kernel void ojas_gen_l1_loss_bwd(
     if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
 }
 
-// huber_loss_forward (stage 1 partial): Huber loss reduction with threshold delta > 0.
+// huber_loss_forward (pass 2 stage 1 max-scaled partial): Huber loss reduction with threshold delta > 0.
 kernel void ojas_gen_huber_loss_fwd_partial(
     device const float *x0 [[buffer(0)]],
     device const float *x1 [[buffer(1)]],
-    device float *y0 [[buffer(2)]],
-    device atomic_uint *st [[buffer(3)]],
-    constant uint &n [[buffer(4)]],
-    constant float &p_delta [[buffer(5)]],
+    device const float *scale_buf [[buffer(2)]],
+    device float *y0 [[buffer(3)]],
+    device atomic_uint *st [[buffer(4)]],
+    constant uint &n [[buffer(5)]],
+    constant float &p_delta [[buffer(6)]],
     uint tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
@@ -632,25 +645,31 @@ kernel void ojas_gen_huber_loss_fwd_partial(
 {
     threadgroup float sh[GEN_THREADS / 32u];
     const uint start = tg * GEN_CHUNK;
-    bool bad_in = false;
-    bool bad_out = false;
+    const float m = scale_buf[0];
     float acc = 0.0f;
-    for (uint j = 0u; j < GEN_CHUNK / GEN_THREADS; ++j) {
-        const uint i = start + j * GEN_THREADS + tid;
-        if (i < n) {
-            const float p = x0[i];
-            const float t = x1[i];
-            if (!isfinite(p)) bad_in = true;
-            if (!isfinite(t)) bad_in = true;
-            const float a = fabs((p - t));
-            const float dd = p_delta;
-            const float t_val = (((a <= dd)) ? ((0.5f * (a * a))) : ((dd * (a - (0.5f * dd)))));
-            if (!isfinite(t_val)) bad_out = true;
-            acc += t_val;
+    if (m > 0.0f) {
+        const float half_delta = 0.5f * p_delta;
+        const bool quad_only = (half_delta >= m);
+        const float d_scaled = quad_only ? 1.0f : precise::divide(half_delta, m);
+        for (uint j = 0u; j < GEN_CHUNK / GEN_THREADS; ++j) {
+            const uint i = start + j * GEN_THREADS + tid;
+            if (i < n) {
+                const float p = x0[i];
+                const float t = x1[i];
+                if (isfinite(p) && isfinite(t)) {
+                    const float u = precise::divide(0.5f * p - 0.5f * t, m);
+                    const float ua = fmin(fabs(u), 1.0f);
+                    if (quad_only) {
+                        acc += 0.5f * (ua * ua);
+                    } else if (ua < d_scaled) {
+                        acc += 0.5f * ua * precise::divide(ua, d_scaled);
+                    } else {
+                        acc += ua - 0.5f * d_scaled;
+                    }
+                }
+            }
         }
     }
-    if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);
-    if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
     float total = gen_block_sum(acc, sh, tid, sg, lane);
     if (tid == 0u) {
         if (!isfinite(total)) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
@@ -1533,6 +1552,109 @@ if (!isfinite(g)) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed
 }
 float res = (total > 0.0f) ? precise::divide(g, total) : NAN;
 if (!isfinite(res)) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
+out[0] = res;
+}
+}
+// Pass 1 stage 1 of two-pass max-rescaled loss reduction: max |0.5 * p - 0.5 * t| per chunk.
+kernel void ojas_gen_diff_max_partial(
+device const float *x0 [[buffer(0)]],
+device const float *x1 [[buffer(1)]],
+device float *y0 [[buffer(2)]],
+device atomic_uint *st [[buffer(3)]],
+constant uint &n [[buffer(4)]],
+uint tg [[threadgroup_position_in_grid]],
+uint tid [[thread_index_in_threadgroup]],
+uint sg [[simdgroup_index_in_threadgroup]],
+uint lane [[thread_index_in_simdgroup]])
+{
+threadgroup float sh[GEN_THREADS / 32u];
+const uint start = tg * GEN_CHUNK;
+bool bad_in = false;
+float m_acc = 0.0f;
+for (uint j = 0u; j < GEN_CHUNK / GEN_THREADS; ++j) {
+const uint i = start + j * GEN_THREADS + tid;
+if (i < n) {
+const float p = x0[i];
+const float t = x1[i];
+if (!isfinite(p) || !isfinite(t)) {
+bad_in = true;
+} else {
+m_acc = fmax(m_acc, fabs(0.5f * p - 0.5f * t));
+}
+}
+}
+if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);
+float peak = gen_block_max(m_acc, sh, tid, sg, lane);
+if (tid == 0u) {
+y0[tg] = peak;
+}
+}
+
+// Pass 1 stage 2 of two-pass max-rescaled loss reduction: reduce chunk maxima to scalar M.
+kernel void ojas_gen_diff_max_finish(
+device const float *part [[buffer(0)]],
+device float *out_max [[buffer(1)]],
+constant uint &count [[buffer(2)]],
+uint tid [[thread_index_in_threadgroup]],
+uint sg [[simdgroup_index_in_threadgroup]],
+uint lane [[thread_index_in_simdgroup]])
+{
+threadgroup float sh[GEN_THREADS / 32u];
+float m_acc = 0.0f;
+for (uint j = tid; j < count; j += GEN_THREADS) {
+m_acc = fmax(m_acc, part[j]);
+}
+float peak = gen_block_max(m_acc, sh, tid, sg, lane);
+if (tid == 0u) {
+out_max[0] = peak;
+}
+}
+
+// Pass 2 stage 2 of two-pass max-rescaled loss reduction: sum scaled partials, divide by n, and rescale.
+// loss_kind: 0 = MSE, 1 = L1, 2 = Huber.
+kernel void ojas_gen_reduce_max_scaled_finish(
+device const float *part [[buffer(0)]],
+device const float *scale_buf [[buffer(1)]],
+device float *out [[buffer(2)]],
+device atomic_uint *st [[buffer(3)]],
+constant uint &count [[buffer(4)]],
+constant float &n_f32 [[buffer(5)]],
+constant uint &loss_kind [[buffer(6)]],
+constant float &delta [[buffer(7)]],
+uint tid [[thread_index_in_threadgroup]],
+uint sg [[simdgroup_index_in_threadgroup]],
+uint lane [[thread_index_in_simdgroup]])
+{
+threadgroup float sh[GEN_THREADS / 32u];
+float acc = 0.0f;
+for (uint j = tid; j < count; j += GEN_THREADS) {
+acc += part[j];
+}
+float total = gen_block_sum(acc, sh, tid, sg, lane);
+if (tid == 0u) {
+const float m = scale_buf[0];
+float res = 0.0f;
+if (m > 0.0f) {
+const float mean = precise::divide(total, n_f32);
+if (loss_kind == 0u) {
+const float s = 2.0f * m;
+res = s * (s * mean);
+} else if (loss_kind == 1u) {
+res = (2.0f * mean) * m;
+} else {
+if (0.5f * delta >= m) {
+const float s = 2.0f * m;
+res = s * (s * mean);
+} else if (delta <= 1.0f) {
+res = ((2.0f * delta) * mean) * m;
+} else {
+res = ((2.0f * mean) * m) * delta;
+}
+}
+}
+if (!isfinite(res)) {
+atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
+}
 out[0] = res;
 }
 }
