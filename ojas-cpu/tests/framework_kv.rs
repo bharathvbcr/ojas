@@ -611,12 +611,8 @@ fn cached_attention_forward_with_bias_branched_and_all_masked() {
     // q2 (pos 4): prefix [0,1] + pos 4 (masks out branch A [2,3]!)
     // q3 (pos 5): all -inf (all-masked row -> 0.0)
     let mut bias_data = vec![f32::NEG_INFINITY; tq * kv_len];
-    for j in 0..=2 {
-        bias_data[j] = 0.0;
-    }
-    for j in 0..=3 {
-        bias_data[kv_len + j] = 0.0;
-    }
+    bias_data[..=2].fill(0.0);
+    bias_data[kv_len..=kv_len + 3].fill(0.0);
     bias_data[2 * kv_len] = 0.0;
     bias_data[2 * kv_len + 1] = 0.0;
     bias_data[2 * kv_len + 4] = 0.0;
