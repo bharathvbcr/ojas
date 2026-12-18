@@ -299,6 +299,7 @@ fn paged_kv_write(
     let tok = i / row_words;
     let w = i % row_words;
     let slot = p_b[tok];
+    if (slot == 0xffffffffu) { return; }
     p_out_u32[slot * row_words + w] = pack_src_word(i * epw, dtype);
 }
 

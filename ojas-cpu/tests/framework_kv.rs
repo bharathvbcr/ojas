@@ -571,3 +571,124 @@ fn windowed_ring_decode_equals_windowed_causal_sdpa() {
         );
     }
 }
+
+#[test]
+fn paged_kv_cache_write_duplicate_slots_last_writer_wins_and_refuses_oob() {
+    let budget = Budget::new(u64::MAX);
+    let be = CpuBackend::new(budget.clone());
+    let num_blocks = 4usize;
+    let block_size = 4usize;
+    let kv_heads = 2usize;
+    let head_dim = 8usize;
+    let row = kv_heads * head_dim;
+
+    // Duplicate slots: slot 3 written at token 0 and 4 (4 wins),
+    // slot 7 written at token 1, 2, 5 (5 wins), slot 11 written once at token 3.
+    let slots = [3u32, 7, 7, 11, 3, 7];
+    let slot_map = Tensor::from_u32(&slots, &[slots.len()], &budget).unwrap();
+    let mut src_data = Vec::with_capacity(slots.len() * row);
+    for tok in 0..slots.len() {
+        for elem in 0..row {
+            src_data.push((tok as f32 + 1.0) * 10.0 + (elem as f32) * 0.25);
+        }
+    }
+    let src = Tensor::from_f32(&src_data, &[slots.len(), kv_heads, head_dim], &budget).unwrap();
+
+    // Expected winning token per slot: 3 -> tok 4, 7 -> tok 5, 11 -> tok 3.
+    let expected_winners = [(3usize, 4usize), (7usize, 5usize), (11usize, 3usize)];
+
+    for dtype in [DType::F32, DType::Bf16, DType::Fp8E4M3] {
+        let mut pool = Tensor::zeros(
+            &[num_blocks, block_size, kv_heads, head_dim],
+            dtype,
+            &budget,
+        )
+        .unwrap();
+        be.paged_kv_cache_write(&mut pool, &src, &slot_map).unwrap();
+
+        let mut expected_pool = Tensor::zeros(
+            &[num_blocks, block_size, kv_heads, head_dim],
+            dtype,
+            &budget,
+        )
+        .unwrap();
+        let win_slots: Vec<u32> = expected_winners.iter().map(|&(s, _)| s as u32).collect();
+        let mut win_src_data = Vec::with_capacity(expected_winners.len() * row);
+        for &(_, tok) in &expected_winners {
+            win_src_data.extend_from_slice(&src_data[tok * row..(tok + 1) * row]);
+        }
+        let win_src = Tensor::from_f32(
+            &win_src_data,
+            &[expected_winners.len(), kv_heads, head_dim],
+            &budget,
+        )
+        .unwrap();
+        let win_slot_map = Tensor::from_u32(&win_slots, &[win_slots.len()], &budget).unwrap();
+        be.paged_kv_cache_write(&mut expected_pool, &win_src, &win_slot_map)
+            .unwrap();
+
+        match dtype {
+            DType::F32 => assert_eq!(
+                bits(pool.f32_slice().unwrap()),
+                bits(expected_pool.f32_slice().unwrap()),
+                "F32 duplicate-slot mismatch"
+            ),
+            DType::Bf16 => assert_eq!(
+                pool.bf16_slice().unwrap(),
+                expected_pool.bf16_slice().unwrap(),
+                "BF16 duplicate-slot mismatch"
+            ),
+            DType::Fp8E4M3 => assert_eq!(
+                pool.fp8_slice().unwrap(),
+                expected_pool.fp8_slice().unwrap(),
+                "FP8 duplicate-slot mismatch"
+            ),
+            _ => unreachable!(),
+        }
+
+        // Out-of-range slot after a duplicate must fail with OutOfRange and leave pool untouched.
+        let before_bytes = match dtype {
+            DType::F32 => pool
+                .f32_slice()
+                .unwrap()
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>(),
+            DType::Bf16 => pool
+                .bf16_slice()
+                .unwrap()
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>(),
+            DType::Fp8E4M3 => pool.fp8_slice().unwrap().to_vec(),
+            _ => unreachable!(),
+        };
+        let oob_slots = Tensor::from_u32(
+            &[1, 1, (num_blocks * block_size) as u32, 2, 3, 4],
+            &[6],
+            &budget,
+        )
+        .unwrap();
+        assert_range(be.paged_kv_cache_write(&mut pool, &src, &oob_slots));
+        let after_bytes = match dtype {
+            DType::F32 => pool
+                .f32_slice()
+                .unwrap()
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>(),
+            DType::Bf16 => pool
+                .bf16_slice()
+                .unwrap()
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>(),
+            DType::Fp8E4M3 => pool.fp8_slice().unwrap().to_vec(),
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            before_bytes, after_bytes,
+            "{dtype:?} pool mutated on OutOfRange"
+        );
+    }
+}

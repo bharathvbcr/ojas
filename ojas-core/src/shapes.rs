@@ -4561,6 +4561,64 @@ pub fn paged_kv_cache_write_dims(
     })
 }
 
+/// Internal skip sentinel written into a masked paged-KV `slot_mapping` to suppress
+/// superseded earlier writes to a duplicated slot.
+pub const PAGED_KV_SKIP_SLOT: u32 = u32::MAX;
+
+/// Validate `slot_mapping` indices for [`crate::BackendModule::paged_kv_cache_write`] and
+/// resolve duplicate slot indices to deterministic last-writer-wins order.
+///
+/// Rejects `total_slots > u32::MAX as usize` so [`PAGED_KV_SKIP_SLOT`] (`u32::MAX`) stays
+/// reserved as an internal skip sentinel, and rejects any slot `>= total_slots` with
+/// [`OjasError::OutOfRange`].
+///
+/// Returns `Ok(None)` when all slots are unique (allowing GPU backends to reuse the
+/// existing device `slot_mapping` buffer without extra allocation), or
+/// `Ok(Some(masked_slots))` where every superseded earlier occurrence of a repeated slot
+/// is replaced with [`PAGED_KV_SKIP_SLOT`].
+pub fn resolve_paged_kv_slots(
+    op: &'static str,
+    slots: &[u32],
+    total_slots: usize,
+) -> Result<Option<Vec<u32>>, OjasError> {
+    if u32::try_from(total_slots).is_err() {
+        return Err(OjasError::OutOfRange {
+            op,
+            detail: format!(
+                "total pool slots {total_slots} exceeds u32::MAX ({}) reserved for skip sentinel",
+                PAGED_KV_SKIP_SLOT
+            ),
+        });
+    }
+    if slots.len() <= 1 {
+        if let Some(&slot) = slots.first() {
+            if (slot as usize) >= total_slots {
+                return Err(OjasError::OutOfRange {
+                    op,
+                    detail: format!("slot_mapping[0] = {slot} >= total pool slots {total_slots}"),
+                });
+            }
+        }
+        return Ok(None);
+    }
+
+    let mut last_seen = std::collections::HashMap::with_capacity(slots.len());
+    let mut masked: Option<Vec<u32>> = None;
+    for (t, &slot) in slots.iter().enumerate() {
+        if (slot as usize) >= total_slots {
+            return Err(OjasError::OutOfRange {
+                op,
+                detail: format!("slot_mapping[{t}] = {slot} >= total pool slots {total_slots}"),
+            });
+        }
+        if let Some(prev) = last_seen.insert(slot, t) {
+            let buf = masked.get_or_insert_with(|| slots.to_vec());
+            buf[prev] = PAGED_KV_SKIP_SLOT;
+        }
+    }
+    Ok(masked)
+}
+
 /// Validated dimensions of [`crate::BackendModule::paged_attention_forward`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PagedAttentionDims {
@@ -8116,5 +8174,79 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn resolve_paged_kv_slots_masks_duplicates_and_checks_bounds() {
+        const OP: &str = "paged_kv_cache_write";
+
+        // Empty, single, and unique batches return Ok(None) with no masking needed.
+        assert_eq!(resolve_paged_kv_slots(OP, &[], 16).unwrap(), None);
+        assert_eq!(resolve_paged_kv_slots(OP, &[7], 16).unwrap(), None);
+        assert_eq!(
+            resolve_paged_kv_slots(OP, &[0, 5, 15, 2], 16).unwrap(),
+            None
+        );
+
+        // Single duplicate pair: earlier occurrence is masked, later occurrence wins.
+        assert_eq!(
+            resolve_paged_kv_slots(OP, &[3, 1, 3, 2], 16).unwrap(),
+            Some(vec![PAGED_KV_SKIP_SLOT, 1, 3, 2])
+        );
+
+        // Repeated 3+ times and all-same batches keep only the final occurrence.
+        assert_eq!(
+            resolve_paged_kv_slots(OP, &[4, 4, 4, 4], 16).unwrap(),
+            Some(vec![
+                PAGED_KV_SKIP_SLOT,
+                PAGED_KV_SKIP_SLOT,
+                PAGED_KV_SKIP_SLOT,
+                4,
+            ])
+        );
+        assert_eq!(
+            resolve_paged_kv_slots(OP, &[2, 5, 2, 7, 5, 2], 16).unwrap(),
+            Some(vec![
+                PAGED_KV_SKIP_SLOT,
+                PAGED_KV_SKIP_SLOT,
+                PAGED_KV_SKIP_SLOT,
+                7,
+                5,
+                2,
+            ])
+        );
+
+        // Out-of-range slots fail even when preceded by duplicates or on single-element input.
+        assert!(matches!(
+            resolve_paged_kv_slots(OP, &[16], 16),
+            Err(OjasError::OutOfRange { op: OP, .. })
+        ));
+        assert!(matches!(
+            resolve_paged_kv_slots(OP, &[1, 1, 16], 16),
+            Err(OjasError::OutOfRange { op: OP, .. })
+        ));
+
+        // total_slots == u32::MAX allows slots < u32::MAX and rejects u32::MAX itself.
+        let max_valid_total = u32::MAX as usize;
+        assert_eq!(
+            resolve_paged_kv_slots(OP, &[0, u32::MAX - 1], max_valid_total).unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_paged_kv_slots(OP, &[u32::MAX - 1, u32::MAX - 1], max_valid_total).unwrap(),
+            Some(vec![PAGED_KV_SKIP_SLOT, u32::MAX - 1])
+        );
+        assert!(matches!(
+            resolve_paged_kv_slots(OP, &[u32::MAX], max_valid_total),
+            Err(OjasError::OutOfRange { op: OP, .. })
+        ));
+
+        // total_slots == u32::MAX + 1 is rejected on 64-bit targets to keep u32::MAX reserved.
+        if let Some(too_many_slots) = max_valid_total.checked_add(1) {
+            assert!(matches!(
+                resolve_paged_kv_slots(OP, &[0], too_many_slots),
+                Err(OjasError::OutOfRange { op: OP, .. })
+            ));
+        }
     }
 }
