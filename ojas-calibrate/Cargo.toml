@@ -1,0 +1,13 @@
+[package]
+name = "ojas-calibrate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Deterministic post-hoc probability calibration, diagnostics, and dual-threshold selective classification."
+
+[dependencies]
+ojas-core = { version = "0.1.0", path = "../ojas-core" }
+ojas-io = { version = "0.1.0", path = "../ojas-io" }

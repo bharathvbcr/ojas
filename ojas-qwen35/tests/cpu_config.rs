@@ -433,3 +433,47 @@ fn the_value_head_refusal_does_not_blame_tessl_for_a_missing_grouping() {
         assert!(msg.contains(needle), "{msg:?} lacks {needle:?}");
     }
 }
+
+#[test]
+fn oversized_num_hidden_layers_without_layer_types_is_refused() {
+    // Strip the `layer_types` array so the parser takes the
+    // `full_attention_interval` branch instead of reading `layer_types`.
+    let start = REAL
+        .find("\"layer_types\": [")
+        .expect("fixture has layer_types");
+    let end_rel = REAL[start..]
+        .find("],")
+        .expect("layer_types closes with ],");
+    let without_layer_types = format!("{}{}", &REAL[..start], &REAL[start + end_rel + 2..]);
+    assert!(!without_layer_types.contains("\"layer_types\""));
+
+    // Sanity check: the stripped config with 24 layers still parses cleanly.
+    let ok = Qwen35TextConfig::from_json(&without_layer_types).unwrap();
+    assert_eq!(ok.layers.len(), 24);
+
+    for bad in [1025_u32, u32::MAX] {
+        let mutated = without_layer_types.replacen(
+            "\"num_hidden_layers\": 24",
+            &format!("\"num_hidden_layers\": {bad}"),
+            1,
+        );
+        assert_ne!(mutated, without_layer_types);
+        refused(
+            &mutated,
+            &format!("text_config.num_hidden_layers {bad} exceeds maximum"),
+        );
+    }
+}
+
+#[test]
+fn rms_norm_eps_f32_underflow_and_overflow_are_refused() {
+    for bad in ["1e-50", "1e-46", "1e300"] {
+        refused(
+            &mutate(
+                "\"rms_norm_eps\": 1e-06",
+                &format!("\"rms_norm_eps\": {bad}"),
+            ),
+            "must be finite and positive as f32",
+        );
+    }
+}

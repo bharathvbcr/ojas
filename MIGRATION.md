@@ -3,6 +3,90 @@
 This guide documents breaking API changes across the `ojas` workspace and how
 to migrate downstream callers.
 
+## FP8 autocast keeps pointwise outputs in `f32` and keys all 13 matmul ops (PR `#260`)
+
+### What changed
+
+In `ojas-core/src/autocast.rs`, `AutocastMode::Fp8` now keeps pointwise op
+outputs in `f32` (`emit_precision` returns `keep_f32` for `Fp8E4M3` rather than
+re-quantizing pointwise activations to FP8) and routes all 13 matmul-class ops
+through keyed delayed per-tensor scaling (`prep_keyed` / `prep_bf16_keyed`).
+
+### How to migrate
+
+If tests or callers previously asserted FP8-quantized outputs from pointwise ops
+inside an `AutocastMode::Fp8` region, update those assertions to expect `F32`
+outputs (while matmul-class operands continue to use delayed per-tensor FP8
+scaling, stepped with `BackendCore::step_fp8_scaling`).
+
+## Built-in optimizers unified with shared lifecycle and fixed-slot checkpoint codec (PR `#243`)
+
+### What changed
+
+In `ojas-nn/src/optim.rs`, all six built-in optimizers (`AdamW`, `Adam`, `Sgd`,
+`RMSprop`, `Adagrad`, `Muon`) now share a unified lifecycle macro and a
+fixed-slot checkpoint state codec for saving and restoring optimizer state.
+
+### How to migrate
+
+Use the standard `ojas_nn::Optimizer` trait methods (`step`, `zero_grad`,
+`state_dict`, `load_state_dict`) rather than relying on per-optimizer internal
+state layout details. Any hand-constructed optimizer state blobs that assumed
+pre-PR `#243` ad-hoc slot ordering should be regenerated through `state_dict`.
+
+## `ojas_core::DType` marked `#[non_exhaustive]` (PR `#237`)
+
+### What changed
+
+`DType` in `ojas-core/src/dtype.rs` is now annotated with `#[non_exhaustive]` so
+future dtype additions are non-breaking for downstream crates.
+
+### How to migrate
+
+Add a wildcard fallback arm (`other => ...` or `_ => ...`) to every `match`
+expression over `ojas_core::DType` outside `ojas-core`, returning
+`OjasError::Unsupported` (or your crate's unsupported-dtype error) for unknown
+variants:
+
+```rust
+match dtype {
+    DType::F32 => { /* ... */ }
+    DType::Bf16 | DType::F16 => { /* ... */ }
+    other => return Err(OjasError::Unsupported {
+        op: "my_op",
+        detail: format!("unsupported dtype {other:?}"),
+    }),
+}
+```
+
+## Backend-fused optimizers, `F16`/`Fp8` autocast, v2 checkpoints, and `ojas-dist` (PR `#227`)
+
+### What changed
+
+1. **Backend-fused optimizers:** `ojas-core` added `sgd_step`, `adam_step`,
+   `adam_step_batch`, `rmsprop_step`, `rmsprop_step_batch`, `adagrad_step`,
+   `adagrad_step_batch`, and `grad_scaler_unscale_check` to `BackendModule`.
+2. **`F16` and `Fp8` autocast:** `AutocastMode` gained `F16` (paired with
+   `GradScaler`) and `Fp8` (delayed per-tensor scaling via
+   `Fp8DelayedScalingConfig` and `BackendCore::step_fp8_scaling`), along with
+   FP8 cast/conversion ops (`cast_fp8_e4m3`, `cast_fp8_e5m2`, `to_fp8_e4m3`,
+   `to_fp8_e5m2`).
+3. **Checkpoint v2:** `ojas-core/src/checkpoint.rs` added
+   `CHECKPOINT_VERSION_V2` (`prefix_bytes_v2`, `read_prefix_versioned`) for
+   checkpoints containing extended or FP8 dtypes (`DType::tag() > 3`). Checkpoints
+   with only v1 dtypes (`F32`, `Bf16`, `F16`, `U32`) remain v1.
+4. **Distributed training (`ojas-dist`):** Added the `ojas-dist` workspace crate
+   providing `DDP` and `FSDP` over `ojas-core`'s collective primitives.
+
+### How to migrate
+
+- Custom `Backend` implementations inherit refusing defaults for the new fused
+  optimizer and FP8 ops unless they override them; update exhaustive matches on
+  `AutocastMode` to handle `AutocastMode::F16` and `AutocastMode::Fp8`.
+- Callers reading checkpoints that may contain extended or FP8 dtypes should use
+  `ojas_core::read_prefix_versioned` (or `ojas_io::read_checkpoint`) instead of
+  the v1-only `ojas_core::read_prefix`.
+
 ## `TapeStepProvider` defaults to `RowBatch::Auto` (PR `#224`)
 
 ### What changed
@@ -48,14 +132,15 @@ use ojas::prelude::{GptLrSchedule, GptTrainConfig, StepLoopLrSchedule, StepLoopT
 use ojas::train::step_loop::schedule::Decay;
 ```
 
-## `DType` enum expanded with 9 new variants (PR `#111`)
+## `DType` enum expanded with 9 new variants (PR `#111`; marked `#[non_exhaustive]` in PR `#237`)
 
 ### What changed
 
-`DType` in `ojas-core/src/dtype.rs` (which is not `#[non_exhaustive]`) gained 9
-new variants beyond the original `F32`, `Bf16`, `F16`, and `U32`: `F64`, `I8`,
-`I16`, `I32`, `I64`, `U8`, `Bool`, `Fp8E4M3`, and `Fp8E5M2`. Existing
-exhaustive `match` expressions over `DType` will fail to compile until updated.
+`DType` in `ojas-core/src/dtype.rs` (subsequently marked `#[non_exhaustive]` in
+PR `#237`) gained 9 new variants beyond the original `F32`, `Bf16`, `F16`, and
+`U32`: `F64`, `I8`, `I16`, `I32`, `I64`, `U8`, `Bool`, `Fp8E4M3`, and
+`Fp8E5M2`. Existing exhaustive `match` expressions over `DType` will fail to
+compile until updated with explicit arms or a wildcard fallback arm.
 
 ### How to migrate
 

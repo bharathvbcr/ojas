@@ -1,6 +1,6 @@
 //! Randomized tape stress: many iterations of a seeded random op sequence,
 //! then `backward_seeded`, `take_grad` into trainer-owned accumulators
-//! (`ojas_core::BackendFloat::accumulate_grad`), and `clear`, the way §3's training step
+//! (`ojas_core::BackendOptim::accumulate_grad`), and `clear`, the way §3's training step
 //! drives the tape.
 //!
 //! Checks, per run:
@@ -18,9 +18,8 @@ mod common;
 
 use common::{fill_like, Resident, Rng};
 use ojas_autograd::{Grad, Tape, Var};
-use ojas_core::{
-    Backend, BackendId, Budget, CeChunk, DType, Numerics, OjasError, Tensor, RMS_NORM_EPS,
-};
+use ojas_core::backend_contract::RMS_NORM_EPS;
+use ojas_core::{Backend, BackendId, Budget, CeChunk, DType, Numerics, OjasError, Tensor};
 use ojas_cpu::CpuBackend;
 
 const D: usize = 4;

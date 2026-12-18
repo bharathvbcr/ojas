@@ -24,19 +24,25 @@ in `go/`.
 | `ojas-capi`, `ojas-gusset-engine` | The in-process C/Go surface; the static library cgo links |
 | `ojas-qwen35` | Host-neutral Qwen3.5 route: config reader, tensor names, optimizer groups, state-directory format (no step; Metal training lives in `tessl` via `ojas-qwen35-metal`) |
 | `ojas-cluster` | Scaling-law e-means and Lloyd's k-means on CPU SIMD/Accelerate (Metal clustering lives in `tessl` via `ojas-cluster-metal`) |
-| `ojas-ml` (`ojas/`) | Umbrella facade crate re-exporting `ojas-core`, `ojas-cpu`, `ojas-autograd`, `ojas-device`, `ojas-io`, `ojas-data`, `ojas-model`, `ojas-train`, `ojas-infer` (and optional `wgpu`) |
+| `ojas-ml` (`ojas/`) | Umbrella facade crate re-exporting `ojas-core`, `ojas-cpu`, `ojas-autograd`, `ojas-calibrate`, `ojas-device`, `ojas-io`, `ojas-data`, `ojas-model`, `ojas-train`, `ojas-infer` (and optional `wgpu`, `hip`) |
+| `extensions/tessl` (`tessl`, `numcheck`) | Dedicated Apple Silicon Metal 4 extension and Mac inference engine (unified memory allocator, MPP TensorOps, Metal compute kernels; target-gated via `cfg(target_os = "macos")` so Linux builds compile stubs without Xcode) |
+| `ffi/gusset` (`gusset`, `gusset-example`) | In-process Rust-to-Go FFI runtime contract (panic firewall, bounded concurrency, deadlines, poisoned handles, ABI verification, allocator accounting) |
 
-Direction & Modular Extensions: ojas is the universal, training-first framework,
-and tessl, sparsl, and ojas-cuda are its canonical modular extensions:
-- `tessl`: dedicated Apple Silicon Metal 4 extension and Mac inference engine; owns `ojas-metal`, `ojas-cluster-metal`, and `ojas-qwen35-metal`.
-- `sparsl`: dedicated Sparse Computing extension (deterministic SpMV, CSR/CSC matrix representations, affine prefix scans, event-driven simulation, and sparse recompute masks).
-- `ojas-cuda`: dedicated NVIDIA CUDA extension (`ojas-cuda` crate).
-See `docs/modular-extensions.md` and `docs/architecture.md` for full rationale and contracts.
+Direction & Modular Extensions: ojas is the universal, training-first framework.
+`tessl` (Apple Silicon Metal 4 extension) and `gusset` (in-process FFI bridge)
+live inside this monorepo under `extensions/tessl` and `ffi/gusset` as members
+of the root Cargo workspace (`Cargo.toml`), while `sparsl` and private
+`ojas-cuda` remain external repositories:
+- `extensions/tessl` (and external `bharathvbcr/tessl`): dedicated Apple Silicon Metal 4 extension and Mac inference engine (unified memory allocator, MPP TensorOps, Metal compute kernels; owns `ojas-metal`, `ojas-cluster-metal`, and `ojas-qwen35-metal`).
+- `ffi/gusset`: in-process Rust/Go FFI runtime contract used by `ojas-capi`, `ojas-gusset-engine`, and `go/`.
+- `sparsl` (external, optional, `github.com/bharathvbcr/sparsl`): dedicated Sparse Computing extension (deterministic SpMV, CSR/CSC matrix representations, affine prefix scans, event-driven simulation, and sparse recompute masks). No ojas manifest depends on it.
+- `ojas-cuda` (external, private): an optional CUDA extension that builds on this workspace from outside (`../ojas-cuda`). ojas never depends on it: no manifest, test, script or doc here may require it, and CUDA code, kernels and reports stay there.
 
-Standalone publishing & optional local sibling co-development:
-- `ojas` has no committed out-of-repository Cargo path dependencies. `ojas-capi` and `ojas-gusset-engine` consume `gusset` by version (`0.0.3`).
-- For local co-development against an unpublished sibling `gusset` checkout, copy `.cargo/config.local.toml.example` to `.cargo/config.local.toml` (gitignored) or pass `--config 'patch.crates-io.gusset.path="..."'`.
-- `./scripts/check_siblings.sh` verifies that all tracked path dependencies resolve cleanly.
+Because all required public crates (`ojas-*`, `tessl`, and `gusset`) live inside
+this single repository with intra-workspace relative paths and one `Cargo.lock`,
+a single `git clone` and linked `git worktree` checkouts build and test natively
+without external sibling checkouts. See `docs/modular-extensions.md` and
+`docs/architecture.md` for full rationale and contracts.
 
 ## Invariants a change must keep
 
@@ -74,8 +80,8 @@ Standalone publishing & optional local sibling co-development:
   `unsafe` blocks. Keep new code safe, and keep `unsafe` inside those
   crates. Release builds keep `overflow-checks = true`, so size
   arithmetic should be checked and refuse, not panic.
-  The one sanctioned exception outside these crates is in the sibling tessl
-  checkout, not in this workspace: tessl's `SharedBuf` (`src/shared_buf.rs`)
+  The one sanctioned exception outside these crates is `tessl`'s `SharedBuf`
+  (`extensions/tessl/src/shared_buf.rs`), which
   carries a single audited `unsafe impl Send + Sync` over a pooled
   `StorageModeShared` Metal buffer (host pointer, length, retained
   `MTLBuffer`), so CPU threads can read and write the bytes a Metal kernel
@@ -108,24 +114,23 @@ Standalone publishing & optional local sibling co-development:
 ## Commands
 
 `.github/workflows/test.yml` is what CI runs; `./scripts/ci_local.sh` is a
-local approximation of it, not a copy. They share the tracked-targets and
-sibling-layout self-tests, fmt (`fmt_check.sh`), the tracked-targets guard,
+local approximation of it, not a copy. They share the tracked-targets
+self-tests, fmt (`fmt_check.sh`), the tracked-targets guard,
 the `#[ignore]`-reason check (`check_ignore_reasons.sh`),
 `cargo clippy --workspace --all-targets`,
 `cargo test --workspace --release --no-fail-fast -- --test-threads=1`,
 `cargo deny check`, the MSRV check, `cargo check -p ojas-hip --all-targets`
 (not on macOS locally), the `sitegen` and `benchreport plots` `-check` runs
-(CI on Linux only, `test.yml:233-240`; `ci_local.sh:317-321` on whichever OS
+(CI on Linux only, `test.yml`; `ci_local.sh` on whichever OS
 it runs on), and `go test` against `libgusset.a`.
 
-`ci_local.sh` runs, and CI does not: `check_siblings.sh` itself
-(`ci_local.sh:237`; CI runs only its self-test, `test.yml:89-99`), the
+`ci_local.sh` runs, and CI does not: the
 `parity_check`, `gotip_simd` and `ci_local` self-tests and, on macOS,
-`bench/run_paired_test.sh` (`:245-249`), `ojas-simd` tests and clippy,
-with Accelerate on macOS (`:288-295`), `simd_bench.sh` on the dated nightly
-(`:298`), the `benchreport` unit test (`:320`), `gotip.sh` (`:329`),
-`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` (`:350`) and
-`cargo clippy -p ojas-metal --no-default-features --all-targets` (`:360`).
+`bench/run_paired_test.sh`, `ojas-simd` tests and clippy,
+with Accelerate on macOS, `simd_bench.sh` on the dated nightly,
+the `benchreport` unit test, `gotip.sh`,
+`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` and
+`cargo clippy -p ojas-metal --no-default-features --all-targets`.
 It runs `go test` once, with a 20 minute timeout, on the local OS (`:325`).
 `gotip`, the nightly and the MSRV toolchain are optional there: a missing one
 makes the run end `ci:local INCOMPLETE` (exit 3), not pass.
@@ -150,8 +155,7 @@ go run scripts/sitegen/main.go -check            # after editing any docs/*.md o
 go run scripts/benchreport/main.go plots -check  # after adding bench/results
 ```
 
-- Don't use `cargo fmt --all`: it also formats the tessl and gusset path
-  dependencies.
+- Use `./scripts/fmt_check.sh` (`--fix` to apply) to format all workspace members consistently.
 - The site under `site/` is generated from the markdown. Edit the markdown,
   then run `go run scripts/sitegen/main.go` to regenerate it; never edit the
   HTML by hand.

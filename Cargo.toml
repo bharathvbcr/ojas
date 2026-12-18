@@ -22,12 +22,27 @@ members = [
     "ojas-qwen35",
     "ojas-model",
     "ojas-train",
+    "ojas-calibrate",
     "ojas-cluster",
     "ojas-test-support",
     "xtask",
+    "extensions/tessl",
+    "extensions/tessl/numcheck",
+    "ffi/gusset/crates/gusset",
+    "ffi/gusset/crates/gusset-example",
+]
+exclude = [
+    "extensions/tessl/go/engine",
+    "extensions/tessl/bench/tok_hf_native",
+    "ffi/gusset/fuzz",
+    "ffi/gusset/bench/seed/rs",
+    "ffi/gusset/bench/r14/engine_a",
+    "ffi/gusset/bench/r14/engine_b",
+    "ffi/gusset/examples/uniffi_bindgen_go/rust",
 ]
 
 [workspace.package]
+version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/bharathvbcr/ojas"

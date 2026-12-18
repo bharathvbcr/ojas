@@ -1,6 +1,6 @@
 [package]
 name = "ojas-capi"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -9,7 +9,7 @@ publish.workspace = true
 description = "In-process training and inference opcodes for the Go API."
 
 [dependencies]
-gusset = "0.0.3"
+gusset = { package = "gusset", version = "0.0.3", path = "../ffi/gusset/crates/gusset" }
 ojas-core = { version = "0.1.0", path = "../ojas-core" }
 ojas-cpu = { version = "0.1.0", path = "../ojas-cpu" }
 ojas-data = { version = "0.1.0", path = "../ojas-data" }

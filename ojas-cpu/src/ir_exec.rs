@@ -204,16 +204,22 @@ pub(crate) fn execute_ir_cpu(
             let v = reg[out_spec.node().0];
             match *out_spec {
                 IrOutput::Elementwise { dtype, .. } => {
-                    if dtype.is_float() && !is_finite_for_dtype(v, dtype) {
+                    if !is_finite_for_dtype(v, dtype) {
                         return Err(OjasError::NonFinite { op });
                     }
                     out_tensors[out_idx].write_host_f64_at_elem(op, flat, v)?;
                 }
                 IrOutput::ReduceAll { op: rop, .. } => {
+                    if !v.is_finite() {
+                        return Err(OjasError::NonFinite { op });
+                    }
                     let acc = reduce_all_acc[out_idx].as_mut().expect("reduce_all acc");
                     *acc = combine_reduce(rop, *acc, v);
                 }
                 IrOutput::ReduceAxis { axis, op: rop, .. } => {
+                    if !v.is_finite() {
+                        return Err(OjasError::NonFinite { op });
+                    }
                     let out_flat = reduce_axis_out_flat(&graph.out_shape, axis, flat);
                     let accs = reduce_axis_acc[out_idx].as_mut().expect("reduce_axis acc");
                     accs[out_flat] = combine_reduce(rop, accs[out_flat], v);
@@ -231,7 +237,7 @@ pub(crate) fn execute_ir_cpu(
                 if rop == IrReduceOp::Mean {
                     val /= total_elems as f64;
                 }
-                if dtype.is_float() && !is_finite_for_dtype(val, dtype) {
+                if !is_finite_for_dtype(val, dtype) {
                     return Err(OjasError::NonFinite { op });
                 }
                 out_tensors[out_idx].write_host_f64_at_elem(op, 0, val)?;
@@ -250,7 +256,7 @@ pub(crate) fn execute_ir_cpu(
                     } else {
                         raw
                     };
-                    if dtype.is_float() && !is_finite_for_dtype(val, dtype) {
+                    if !is_finite_for_dtype(val, dtype) {
                         return Err(OjasError::NonFinite { op });
                     }
                     out_tensors[out_idx].write_host_f64_at_elem(op, j, val)?;
@@ -280,7 +286,7 @@ fn eval_unary(op: IrUnaryOp, x: f64) -> f64 {
         IrUnaryOp::Tanh => f64::from(tanh_exact(x as f32)),
         IrUnaryOp::Erf => f64::from(erf_exact(x as f32)),
         IrUnaryOp::Relu => {
-            if x > 0.0 {
+            if !x.is_finite() || x > 0.0 {
                 x
             } else {
                 0.0
@@ -291,7 +297,9 @@ fn eval_unary(op: IrUnaryOp, x: f64) -> f64 {
         IrUnaryOp::GeluErf => f64::from(gelu_erf_exact(x as f32)),
         IrUnaryOp::GeluTanh => f64::from(gelu_tanh_exact(x as f32)),
         IrUnaryOp::Sign => {
-            if x > 0.0 {
+            if !x.is_finite() {
+                x
+            } else if x > 0.0 {
                 1.0
             } else if x < 0.0 {
                 -1.0
@@ -318,8 +326,24 @@ fn eval_binary(op: IrBinaryOp, a: f64, b: f64) -> f64 {
             }
         }
         IrBinaryOp::Pow => f64::from(pow_exact(a as f32, b as f32)),
-        IrBinaryOp::Max => a.max(b),
-        IrBinaryOp::Min => a.min(b),
+        IrBinaryOp::Max => {
+            if !a.is_finite() {
+                a
+            } else if !b.is_finite() {
+                b
+            } else {
+                a.max(b)
+            }
+        }
+        IrBinaryOp::Min => {
+            if !a.is_finite() {
+                a
+            } else if !b.is_finite() {
+                b
+            } else {
+                a.min(b)
+            }
+        }
         IrBinaryOp::Eq => {
             if a == b {
                 1.0
@@ -362,8 +386,20 @@ fn eval_binary(op: IrBinaryOp, a: f64, b: f64) -> f64 {
 fn combine_reduce(op: IrReduceOp, acc: f64, v: f64) -> f64 {
     match op {
         IrReduceOp::Sum | IrReduceOp::Mean => acc + v,
-        IrReduceOp::Max => acc.max(v),
-        IrReduceOp::Min => acc.min(v),
+        IrReduceOp::Max => {
+            if acc.is_nan() || v.is_nan() {
+                f64::NAN
+            } else {
+                acc.max(v)
+            }
+        }
+        IrReduceOp::Min => {
+            if acc.is_nan() || v.is_nan() {
+                f64::NAN
+            } else {
+                acc.min(v)
+            }
+        }
     }
 }
 
@@ -393,7 +429,7 @@ fn is_finite_for_dtype(v: f64, dtype: DType) -> bool {
         DType::Fp8E5M2 => {
             ojas_core::fp8_e5m2_to_f32(ojas_core::f32_to_fp8_e5m2(v as f32)).is_finite()
         }
-        _ => true,
+        _ => v.is_finite(),
     }
 }
 
@@ -433,4 +469,60 @@ fn cast_f64_to_dtype_val(op: &'static str, v: f64, dtype: DType) -> Result<f64, 
             })
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn combine_reduce_propagates_nan_for_max_and_min() {
+        for op in [IrReduceOp::Max, IrReduceOp::Min] {
+            assert!(combine_reduce(op, f64::NAN, 1.0).is_nan());
+            assert!(combine_reduce(op, 1.0, f64::NAN).is_nan());
+            assert!(combine_reduce(op, f64::NEG_INFINITY, f64::NAN).is_nan());
+            assert!(combine_reduce(op, f64::INFINITY, f64::NAN).is_nan());
+        }
+        assert_eq!(
+            combine_reduce(IrReduceOp::Max, f64::NEG_INFINITY, -3.5),
+            -3.5
+        );
+        assert_eq!(combine_reduce(IrReduceOp::Min, f64::INFINITY, 4.25), 4.25);
+    }
+
+    #[test]
+    fn eval_unary_and_binary_propagate_nonfinite() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(!eval_unary(IrUnaryOp::Relu, bad).is_finite());
+            assert!(!eval_unary(IrUnaryOp::Sign, bad).is_finite());
+            assert!(!eval_binary(IrBinaryOp::Max, bad, 1.0).is_finite());
+            assert!(!eval_binary(IrBinaryOp::Max, 1.0, bad).is_finite());
+            assert!(!eval_binary(IrBinaryOp::Min, bad, 1.0).is_finite());
+            assert!(!eval_binary(IrBinaryOp::Min, 1.0, bad).is_finite());
+        }
+        assert_eq!(eval_unary(IrUnaryOp::Relu, -2.5), 0.0);
+        assert_eq!(eval_unary(IrUnaryOp::Relu, 2.5), 2.5);
+        assert_eq!(eval_unary(IrUnaryOp::Sign, -2.5), -1.0);
+        assert_eq!(eval_unary(IrUnaryOp::Sign, 0.0), 0.0);
+        assert_eq!(eval_unary(IrUnaryOp::Sign, 2.5), 1.0);
+        assert_eq!(eval_binary(IrBinaryOp::Max, -1.0, 2.0), 2.0);
+        assert_eq!(eval_binary(IrBinaryOp::Min, -1.0, 2.0), -1.0);
+    }
+
+    #[test]
+    fn is_finite_for_dtype_rejects_nonfinite_for_integers() {
+        for dtype in [
+            DType::I32,
+            DType::U32,
+            DType::I64,
+            DType::I8,
+            DType::U8,
+            DType::Bool,
+        ] {
+            assert!(!is_finite_for_dtype(f64::NAN, dtype));
+            assert!(!is_finite_for_dtype(f64::INFINITY, dtype));
+            assert!(!is_finite_for_dtype(f64::NEG_INFINITY, dtype));
+            assert!(is_finite_for_dtype(42.0, dtype));
+        }
+    }
 }

@@ -337,12 +337,12 @@ Three limits are not repeated per row, so a row that hits only these is still Im
 | `adam_step` | `BackendModule` | Implemented | Default: refuses | Implemented |
 | `rmsprop_step` | `BackendModule` | Implemented | Default: refuses | Implemented |
 | `linear_cross_entropy_mean` | `BackendModule` | Implemented | Partial: device-produced ids (`Ids::Below`) with an ignore index below their bound are `Unsupported` (`ojas-metal/src/backend.rs:1186-1193`, via `:4764`) | Partial: a U32 tensor not created by `WgpuBackend::upload` is `Unsupported` (`ojas-wgpu/src/backend.rs:744`, via `:3647`) |
-| `cached_attention_forward` | `BackendModule` | Implemented | Implemented | Implemented |
-| `kv_cache_write` | `BackendModule` | Implemented | Implemented | Implemented |
+| `cached_attention_forward` | `BackendModule` | Implemented | Partial: F32 caches on device; non-F32 caches are `Unsupported` | Implemented |
+| `kv_cache_write` | `BackendModule` | Implemented | Partial: F32 caches on device; non-F32 caches are `Unsupported` | Implemented |
 | `dequant_affine_bf16` | `BackendModule` | Implemented | Partial: an operand window at a non-zero byte offset is `Unsupported` (`ojas-metal/src/backend.rs:4920`) | Implemented |
 | `dequant_fp8_bf16` | `BackendModule` | Implemented | Implemented as a host round trip: downloads its operands, computes on the host (the CPU algorithm), uploads the result | Implemented (WGSL, `quant.wgsl`) |
-| `paged_kv_cache_write` | `BackendModule` | Implemented | Implemented as a host round trip: downloads its operands, computes on the host (the CPU algorithm), uploads the result; `cache_pool` must be uniquely owned | Implemented (WGSL, `paged_kv.wgsl`) |
-| `paged_attention_forward` | `BackendModule` | Implemented | Implemented as a host round trip: downloads its operands, computes on the host (the CPU algorithm), uploads the result | Implemented (WGSL, `paged_kv.wgsl`) |
+| `paged_kv_cache_write` | `BackendModule` | Implemented | Default: refuses | Implemented (WGSL, `paged_kv.wgsl`) |
+| `paged_attention_forward` | `BackendModule` | Implemented | Default: refuses | Implemented (WGSL, `paged_kv.wgsl`) |
 | `linear_q_forward` | `BackendModule` | Implemented | Partial: an operand window at a non-zero byte offset is `Unsupported` (`ojas-metal/src/backend.rs`) | Default: via `dequant_affine_bf16` and `linear_forward` |
 | `linear_q_backward_input` | `BackendModule` | Implemented | Partial: an operand window at a non-zero byte offset is `Unsupported` (`ojas-metal/src/backend.rs`) | Default: via `dequant_affine_bf16` and `linear_backward_input` |
 | `sub_forward` | `BackendFloat` | Implemented | Implemented | Implemented |

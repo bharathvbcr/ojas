@@ -147,8 +147,11 @@
 <p class="ref-nav-cat">Crates</p>
 <ul>
 <li><a href="readme.html">Project README</a></li>
+<li><a href="crate-extensions-tessl.html">extensions-tessl</a></li>
+<li><a href="crate-ffi-gusset-crates-gusset.html">ffi-gusset-crates-gusset</a></li>
 <li><a href="crate-ojas.html">ojas</a></li>
 <li><a href="crate-ojas-autograd.html">ojas-autograd</a></li>
+<li><a href="crate-ojas-calibrate.html">ojas-calibrate</a></li>
 <li><a href="crate-ojas-capi.html">ojas-capi</a></li>
 <li><a href="crate-ojas-cluster.html">ojas-cluster</a></li>
 <li><a href="crate-ojas-core.html">ojas-core</a></li>
@@ -279,7 +282,7 @@
 </li>
 <li><strong>Distributed.</strong> No collectives; the parity plan marks distributed collectives &#34;Missing; not needed on one device&#34; (docs/pytorch-parity-plan.md:82). <code>ojas-cluster</code> is k-means, not a training collective.
 </li>
-<li><strong>Images.</strong> MNIST idx and CIFAR-10 binary only. PNG and JPEG are not supported (docs/data-formats.md:3-4). A label of 10 or more, a mismatched count or an over-budget payload is a typed <code>ImageError</code> (docs/data-formats.md:18-35). Pixels stay u8 on the host; there is no <code>DType U8</code> (docs/data-formats.md, &#34;Host storage&#34;).
+<li><strong>Images.</strong> MNIST idx and CIFAR-10 binary only. PNG and JPEG are not supported (docs/data-formats.md:3-4). A label of 10 or more, a mismatched count or an over-budget payload is a typed <code>ImageError</code> (docs/data-formats.md:18-35). <code>ojas-data</code> image loaders keep pixel buffers as host <code>Vec&lt;u8&gt;</code> (convert to <code>F32</code> before tensor compute; <code>DType::U8</code> exists in <code>ojas-core/src/dtype.rs</code> for raw storage).
 </li>
 <li><strong>Safetensors.</strong> Every dtype tag parses, but only F32, BF16, F16, I64 and U16 have decoders; others stay readable as raw bytes (<code>ojas-io/src/safetensors.rs:36-41</code>). Duplicate keys are refused, JSON depth is capped at 64 (ojas-io/README.md:71-74).
 </li>
@@ -331,7 +334,7 @@
 </li>
 <li><strong>The 2026-11-21 land was untested.</strong> BUILD_REPORT-g22 says main d405669 &#34;landed untested on 2026-11-21&#34; (card ft-9f9d0818).
 </li>
-<li><strong>gp/e9-device-skip</strong> (the branch that makes device tests report skips): 3 failing parity asserts fixed, one third copy of a &#34;fixed before measured&#34; bound still red on one wgpu test in the ds3 run (ojas-wgpu/tests/parity.rs, ordinary_rows_are_bit_identical_to_the_commit_before), then &#34;Full gate green (ds4)&#34;. Unmerged; criteria C3, C7, C9, C10 open.
+<li><strong>gp/e9-device-skip</strong> (the branch that makes device tests report skips): 3 failing parity asserts fixed, one third copy of a &#34;fixed before measured&#34; bound still red on one wgpu test in the ds3 run (<code>ojas-wgpu/tests/parity.rs</code>, <code>ordinary_rows_are_bit_identical_to_the_commit_before</code>), then &#34;Full gate green (ds4)&#34;. Unmerged; criteria C3, C7, C9, C10 open.
 </li>
 </ul>
 <h3 id="72-ci-card-that-is-older-than-the-evidence">7.2 CI card that is older than the evidence <a class="anchor" href="#72-ci-card-that-is-older-than-the-evidence" aria-label="Link to this section">#</a></h3>

@@ -1,10 +1,10 @@
 //! `adamw_all_or_nothing`: with every gradient finite it is bit for bit
-//! `ojas_core::BackendModule::adamw_step` called per tensor; with a bad one in tensor `k > 0`
+//! `ojas_core::BackendOptim::adamw_step` called per tensor; with a bad one in tensor `k > 0`
 //! no tensor and no moment moves and the error names `k`. The last test of
 //! the CPU half shows the per-tensor loop is not all or nothing, which is
 //! why the two passes exist.
 
-use ojas_core::{AdamWConfig, BackendModule, Budget, DType, Numerics, Tensor};
+use ojas_core::{AdamWConfig, BackendOptim, Budget, DType, Numerics, Tensor};
 use ojas_cpu::CpuBackend;
 use ojas_model::qwen35::optim::{adamw_all_or_nothing, AdamWEntry, OptimError, GRAD_ABS_LIMIT};
 
@@ -30,6 +30,7 @@ fn config(i: usize) -> AdamWConfig {
         beta2: 0.999,
         eps: 1e-8,
         weight_decay: if i.is_multiple_of(2) { 0.01 } else { 0.0 },
+        grad_scale: 1.0,
     }
 }
 

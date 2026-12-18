@@ -208,7 +208,7 @@ flowchart TD
 ### 1. General-Purpose Tensor Engine (`ojas-core`)
 * **Zero-Copy Views:** Tensor representations track an explicit `byte_offset`. Sub-views created via `.narrow()` adjust byte offsets without memory re-allocation or buffer copying.
 * **Strict Memory Budgets:** Memory consumption is governed by an explicit `Budget`. When an allocation exceeds limits, `try_reserve()` returns `OjasError::CapacityExceeded` immediately rather than swapping or resizing.
-* **Type System:** `DType` tags `F32`, `Bf16`, `F16` and `U32`. Every backend accumulates in `F32` by default (token ids in `U32`), and `MetalBackend` supports opt-in step-by-step `bf16` accumulation across all GPU reductions and dot products via `MetalBackend::with_bf16_accumulation(true)` / `set_bf16_accumulation(true)`. The matmul-class ops (`linear_*`, `causal_sdpa_*`, `attention_*`, and `conv2d_forward`) also take `Bf16` operands on backends whose `bf16_operands()` is true (CPU, Metal and wgpu), widened into `f32` (or `bf16` on Metal when `bf16_accumulation` is enabled); on the CPU and Metal so does the tied table (the embedding gather and backward, and the fused cross-entropy's weight), read in place without an `f32` copy of the table. Every other op refuses non-`F32` dtypes (`docs/dtype-policy.md`). `ojas-io` decodes BF16/F16 safetensors to `f32` and encodes back with round-to-nearest-even.
+* **Type System:** `DType` tags <!--xtask:dtype.code_list-->`F32`, `Bf16`, `F16`, `U32`, `F64`, `I8`, `I16`, `I32`, `I64`, `U8`, `Bool`, `Fp8E4M3`, and `Fp8E5M2`<!--/xtask-->. Every backend accumulates in `F32` by default (token ids in `U32`), and `MetalBackend` supports opt-in step-by-step `bf16` accumulation across all GPU reductions and dot products via `MetalBackend::with_bf16_accumulation(true)` / `set_bf16_accumulation(true)`. The matmul-class ops (`linear_*`, `causal_sdpa_*`, `attention_*`, and `conv2d_forward`) also take `Bf16` operands on backends whose `bf16_operands()` is true (CPU, Metal and wgpu), widened into `f32` (or `bf16` on Metal when `bf16_accumulation` is enabled); on the CPU and Metal so does the tied table (the embedding gather and backward, and the fused cross-entropy's weight), read in place without an `f32` copy of the table. Every other op refuses non-`F32` dtypes (`docs/dtype-policy.md`). `ojas-io` decodes BF16/F16 safetensors to `f32` and encodes back with round-to-nearest-even.
 * **Device Tensors:** `Tensor::from_device` wraps a backend's buffer. `to_host` copies it back and is counted per budget tree by `Budget::device_readbacks`. `device_buffer_mut` requires sole ownership of the storage. The default `Backend::upload` returns `Unsupported` for a host tensor on a non-CPU backend; there is no CPU fallback.
 
 ```mermaid
@@ -450,6 +450,7 @@ Per-crate counts are from the run of <!--count:crates.date-->2026-12-05<!--/coun
 | [`ojas-infer`](ojas-infer) | Autoregressive inference | `CpuGpt` (nanolab block, GQA), KV cache, greedy and temperature/top-k/top-p sampling | <!--count:crate.ojas-infer-->58 passed<!--/count--> |
 | [`ojas-qwen35`](ojas-qwen35) | Host-neutral half of the Qwen3.5 training route (no step; the step is `TapeStepProvider` in `ojas-model`) | Config reader that refuses unsupported fields, tensor-name pre-flight, parameter groups, state on disk; empty off macOS | <!--count:crate.ojas-qwen35-->61 passed, 11 ignored<!--/count--> |
 | [`ojas-train`](ojas-train) | Training loop, schedules and recipes over ojas | `sha256` (re-exported from `ojas_io::sha256`), `lappi::{step, trainer, schedule, recipe, adamw, mock, run_control, pyjson}` (Lappi's `qd-train` modules, imported with history) | <!--count:crate.ojas-train-->155 passed, 4 ignored<!--/count--> |
+| [`ojas-calibrate`](ojas-calibrate) | Post-hoc probability calibration, reliability diagnostics & dual-threshold selective classification | `TemperatureScaler`, `PlattScaler`, `IsotonicCalibrator` (PAVA), `CalibrationReport`, `DualThresholdSolver`, `DualThresholdPolicy`, `Calibrator` (JSON v1) | see `cargo test -p ojas-calibrate` |
 | [`ojas-cluster`](ojas-cluster) | Scaling-law e-means and Lloyd's k-means clustering | `emeans_fit`, `EmeansEngine`, `EmeansSession`, `lloyd_fit`, `ClusterDevice` (CPU SIMD/Accelerate; Metal through tessl behind the default `metal` feature, macOS only) | <!--count:crate.ojas-cluster-->34 passed<!--/count--> |
 | [`ojas-capi`](ojas-capi) | C-ABI dispatch & session store | `dispatch` opcodes (load, new, train, save, resume, tokenize, sample, system profile, memory ceiling), `DeviceCPUAuto`, preflight validation, typed error kinds (`ErrPressure`), panic firewall | <!--count:crate.ojas-capi-->127 passed, 1 ignored<!--/count--> |
 | [`ojas-gusset-engine`](ojas-gusset-engine) | Go link archive | Umbrella staticlib `libgusset.a` for Go CGO integration | 0 tests (the Go suite covers it) |
@@ -459,8 +460,12 @@ Per-crate counts are from the run of <!--count:crates.date-->2026-12-05<!--/coun
 | [`ojas-hip`](ojas-hip) | HIP probe | Copy probe behind feature `hip`; no kernel; not a `Backend` | <!--count:crate.ojas-hip-->13 passed (feature off)<!--/count--> |
 | [`ojas-test-support`](ojas-test-support) | Shared workspace test helpers | Common fixtures and test utilities | test support crate |
 | [`xtask`](xtask) | Workspace maintenance CLI | `doc-parity` (capabilities/counts/op-coverage/snippet gates) | CLI binary |
+| [`extensions/tessl`](extensions/tessl) | Apple Silicon Metal 4 runtime & kernels | `SharedBuf`, MPP TensorOps `matmul2d`, Metal 4 compute kernels, Qwen3.5 / EmbeddingGemma 2 (`cfg(target_os = "macos")`, stub off macOS) | see `cargo test -p tessl` |
+| [`extensions/tessl/numcheck`](extensions/tessl/numcheck) | Numerical verification helper for `tessl` | Floating-point tolerance and reference checks for Metal kernels (`publish = false`) | see `cargo test -p numcheck` |
+| [`ffi/gusset/crates/gusset`](ffi/gusset/crates/gusset) | In-process Rust-to-Go FFI runtime contract | `ffi_guard_code`, bounded worker pool, completion ring, ABI v2 layout checks, counting allocator | see `cargo test -p gusset` |
+| [`ffi/gusset/crates/gusset-example`](ffi/gusset/crates/gusset-example) | Reference example engine for `gusset` | Minimal FFI worker/dispatch example crate (`publish = false`) | see `cargo test -p gusset-example` |
 
-All 24 workspace members from `Cargo.toml` are listed above. The dropped scaffold crates `ojas-optim` and `ojas-engine` are gone; composable layers, optimizers, and generic training helpers live in `ojas-nn`, and the nanolab GPT model lives in `ojas-model`.
+All 29 workspace members from `Cargo.toml` are listed above. The dropped scaffold crates `ojas-optim` and `ojas-engine` are gone; composable layers, optimizers, and generic training helpers live in `ojas-nn`, and the nanolab GPT model lives in `ojas-model`.
 
 ---
 
@@ -468,25 +473,19 @@ All 24 workspace members from `Cargo.toml` are listed above. The dropped scaffol
 
 ### Checkout layout
 
-ojas path-depends on two sibling repositories, and one of them path-depends back on ojas, so the directories must sit at these relative positions and keep these names. `$BASE` is any directory you choose; CI uses the same shape under `$GITHUB_WORKSPACE/code` (`.github/workflows/test.yml:3-14`).
+`ojas`, `extensions/tessl` (Apple Silicon Metal 4 extension), and `ffi/gusset` (in-process Rust/Go FFI runtime) live in this single repository and Cargo workspace. A single `git clone` builds and tests the entire public stack on Linux and macOS, and linked `git worktree` checkouts work natively with one `Cargo.lock`.
 
-| Path | Repository | Needed for |
+| Path | Component | Needed for |
 | :--- | :--- | :--- |
-| `$BASE/research/ojas` | [bharathvbcr/ojas](https://github.com/bharathvbcr/ojas) | this workspace |
-| `$BASE/research/tessl` | [bharathvbcr/tessl](https://github.com/bharathvbcr/tessl) | every build, on every OS. `ojas-metal`, `ojas-qwen35` and `ojas-cluster` declare `path = "../../tessl"`, and cargo reads that manifest to resolve the workspace even where tessl itself does not compile (it builds only on macOS). tessl in turn names `ojas-core` and `ojas-io` as versioned crates.io dependencies (older tessl: paths `../ojas/ojas-core` and `../ojas/ojas-io`); the root `Cargo.toml` `[patch.crates-io]` points both at this workspace, since neither is published. |
-| `$BASE/devtools/gusset` | [bharathvbcr/gusset](https://github.com/bharathvbcr/gusset) | every build, on every OS. `ojas-capi` and `ojas-gusset-engine` depend on `../../../devtools/gusset/crates/gusset`; `go/go.mod` (`replace`) and `go/gusset.pc` point at the same checkout. |
-| `$BASE/research/sparsl` | [bharathvbcr/sparsl](https://github.com/bharathvbcr/sparsl) | optional. No ojas manifest depends on it; clone it only to work on the sparse extension. |
-
-All three required repositories are public. The checkout directory must be named `ojas`, with `tessl` beside it and `gusset` at `../../devtools/gusset` from it, because tessl depends back on `../ojas`:
+| `.` | `ojas-*` crates | Core framework, CPU/SIMD/wgpu/Metal backends, autograd, models, trainer, Go C ABI |
+| `extensions/tessl` | `tessl`, `numcheck` | Apple Silicon Metal 4 runtime and kernels (`cfg(target_os = "macos")`; builds as a stub off macOS without Xcode) |
+| `ffi/gusset` | `gusset`, `gusset-example` | In-process Rust-to-Go FFI runtime contract used by `ojas-capi`, `ojas-gusset-engine`, and `go/` |
+| `sparsl` (external, optional) | [bharathvbcr/sparsl](https://github.com/bharathvbcr/sparsl) | Optional sparse extension; no ojas manifest depends on it |
 
 ```bash
-mkdir -p "$BASE/research" "$BASE/devtools"
-git clone https://github.com/bharathvbcr/ojas.git   "$BASE/research/ojas"
-git clone https://github.com/bharathvbcr/tessl.git  "$BASE/research/tessl"
-git clone https://github.com/bharathvbcr/gusset.git "$BASE/devtools/gusset"
+git clone https://github.com/bharathvbcr/ojas.git
+cd ojas
 ```
-
-`./scripts/check_siblings.sh` checks this layout, resolves every path dependency, reports each sibling's branch and dirty state, and runs `cargo metadata --locked --offline`. Run it from the primary checkout: ojas cannot be built from a git worktree, because the ojas and tessl paths form a cycle (the script prints the details). tessl carries the mirror check at `tessl/scripts/check_siblings.sh`.
 
 ### Toolchains
 
@@ -499,19 +498,12 @@ git clone https://github.com/bharathvbcr/gusset.git "$BASE/devtools/gusset"
 ### Set up by hand
 
 ```bash
-BASE=~/Code   # any directory
-mkdir -p "$BASE/research" "$BASE/devtools"
-git clone https://github.com/bharathvbcr/ojas.git   "$BASE/research/ojas"
-git clone https://github.com/bharathvbcr/tessl.git  "$BASE/research/tessl"
-git clone https://github.com/bharathvbcr/gusset.git "$BASE/devtools/gusset"
-git clone https://github.com/bharathvbcr/sparsl.git "$BASE/research/sparsl"   # optional
-
-cd "$BASE/research/ojas"
-./scripts/check_siblings.sh        # must end with "==> siblings ok"
+git clone https://github.com/bharathvbcr/ojas.git
+cd ojas
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-Then run the tests in [Verification & Test Commands](#verification--test-commands). On a Mac without a Metal 4 GPU, do what the macOS CI job does: `OJAS_ALLOW_NO_GPU=1 cargo test --workspace --release --exclude ojas-metal --no-fail-fast -- --test-threads=1`. That variable turns a GPU backend that fails to open into a printed `SKIP` instead of a failure, so do not set it on a machine whose GPU results you are reporting.
+Then run the tests in [Verification & Test Commands](#verification--test-commands). On a Mac without a Metal 4 GPU, do what the macOS CI job does: `OJAS_ALLOW_NO_GPU=1 cargo test --workspace --release --exclude ojas-metal --exclude tessl --no-fail-fast -- --test-threads=1`. That variable turns a GPU backend that fails to open into a printed `SKIP` instead of a failure, so do not set it on a machine whose GPU results you are reporting.
 
 ### Agent set-up prompt
 
@@ -589,7 +581,7 @@ Do not guess a path, version or command: read it from the files named below.
 
 ## Verification & Test Commands
 
-The per-crate command below is how the counts above were produced (see `docs/data/test-runs.json`). CI gates on `cargo clippy --workspace --all-targets -- -D warnings` and `./scripts/fmt_check.sh` (use it, not `cargo fmt --all`, which also formats the tessl and gusset path dependencies). Every command needs the sibling checkouts from [Quick start](#quick-start) on every OS. The real Metal tests need macOS with a Metal 4 GPU; `ojas-qwen35` is empty off macOS.
+The per-crate command below is how the counts above were produced (see `docs/data/test-runs.json`). CI gates on `cargo clippy --workspace --all-targets -- -D warnings` and `./scripts/fmt_check.sh`. Everything builds from a single checkout of this repository. The real Metal tests need macOS with a Metal 4 GPU; `ojas-qwen35` and `tessl` compile as empty stubs off macOS.
 
 ```bash
 # Run one crate's suite in release mode (how docs/status.md counts are taken)

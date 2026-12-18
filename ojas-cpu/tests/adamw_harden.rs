@@ -10,7 +10,8 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use ojas_core::{check_adamw, AdamWConfig, BackendModule, Budget, Numerics, OjasError, Tensor};
+use ojas_core::backend_contract::check_adamw;
+use ojas_core::{AdamWConfig, BackendOptim, Budget, Numerics, OjasError, Tensor};
 use ojas_cpu::CpuBackend;
 use ojas_test_support::refusal::refuses_and_leaves_live_unchanged;
 
@@ -422,7 +423,7 @@ fn concurrent_adamw_steps_on_one_backend_do_not_deadlock() {
 
 #[test]
 fn adamw_step_scaled_matches_scale_grad_then_adamw_bit_for_bit() {
-    use ojas_core::{BackendFloat, OjasError};
+    use ojas_core::OjasError;
 
     let n = 4099;
     let [p, g, m, v] = inputs(n, 0x5ca1ed);
