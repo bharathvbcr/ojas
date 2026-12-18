@@ -147,11 +147,12 @@ pub mod model {
 /// [`prelude`].
 pub mod nn {
     pub use ojas_nn::{
-        extract_grads, extract_grads_and_clear, AdamW, AnyModule, BatchNorm2d, Conv2d, Dropout,
-        Embedding, Eval, EvalSequential, Executor, Flatten, Gelu, GroupNorm, LayerNorm, Linear,
-        LoadReport, LrSchedule, Module, MultiOptimizer, Muon, Optimizer, ParamGroup, ParamStore,
-        Parameter, Relu, RmsNorm, Sequential, Sgd, SgdConfig, Sigmoid, Silu, StepReport, Tanh,
-        Trainer, TrainerConfig,
+        extract_grads, extract_grads_and_clear, AdamW, AnyModule, BatchNorm2d, Conv2d,
+        DenseArchitecture, DenseCausalLm, DenseCausalLmConfig, Dropout, Embedding, Eval,
+        EvalSequential, Executor, Flatten, Gelu, GroupNorm, GroupedQueryAttention, LayerNorm,
+        Linear, LoadReport, LrSchedule, Module, MultiOptimizer, Muon, Optimizer, ParamGroup,
+        ParamStore, Parameter, Relu, RmsNorm, RotaryEmbedding, Sequential, Sgd, SgdConfig, Sigmoid,
+        Silu, StepReport, SwiGluMlp, Tanh, Trainer, TrainerConfig, TransformerBlock,
     };
 }
 

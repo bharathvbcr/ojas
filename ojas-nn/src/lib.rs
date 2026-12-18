@@ -61,11 +61,13 @@
 #![deny(missing_docs)]
 
 pub mod exec;
+pub mod hf;
 pub mod layers;
 pub mod module;
 pub mod optim;
 pub mod param;
 pub mod train;
+pub mod transformer;
 
 pub use exec::{Eval, Executor};
 pub use layers::{
@@ -81,4 +83,8 @@ pub use param::{LoadReport, ParamStore, Parameter};
 pub use train::{
     LrSchedule, StepReport, Trainer, TrainerConfig, MODEL_FILE, OPTIM_FILE, STATE_FILE,
     STATE_FORMAT,
+};
+pub use transformer::{
+    DenseArchitecture, DenseCausalLm, DenseCausalLmConfig, GroupedQueryAttention, RotaryEmbedding,
+    SwiGluMlp, TransformerBlock,
 };
