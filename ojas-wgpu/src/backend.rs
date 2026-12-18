@@ -104,20 +104,20 @@ use ojas_core::{
     gdn_log_decay_forward_dims, kv_cache_write_dims, linear_backward_dims,
     linear_backward_weight_dims, linear_ce_dims, linear_forward_dims, mul_backward_dims,
     mul_forward_dims, muon_ns5_step_dims, paged_attention_dims, paged_kv_cache_write_dims,
-    per_head_sigmoid_gate_backward_dims, per_head_sigmoid_gate_forward_dims, permute_dims,
-    refuse_bf16_pointwise, refuse_bf16_table, require_ns5, residual_add_backward_dims,
-    residual_add_forward_dims, rms_norm_backward_dims, rms_norm_forward_dims,
-    rms_qk_norm_backward_dims, rms_qk_norm_forward_dims, rope_half_split_backward_dims,
-    rope_half_split_forward_dims, rope_partial_backward_dims, rope_partial_forward_dims,
-    scale_grad_dims, sdpa_scale, sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims,
-    silu_forward_dims, topk_rows_dims, value_residual_blend_backward_dims,
-    value_residual_blend_forward_dims, AdamWConfig, AdamWScalars, AffineGrad, AffineSpec,
-    AttentionGrad, AttentionOpts, BackendCapabilities, BackendCore, BackendFloat, BackendId,
-    BackendInt, BackendModule, BatchNormOut, Budget, CeChunk, CeGrads, Conv2dParams, ConvGrad,
-    ConvTranspose2dParams, DType, Fp8Spec, GatedRmsGrad, GdnDecayGrad, LinearCe, MuonNs5Config,
-    Ns5Precision, Numerics, OjasError, OptimizerKind, PartialRopeDims, PerHeadGateGrad, RmsDims,
-    RopeDims, RopeLayout, SdpaDims, Tensor, ValueResidualGrad, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C,
-    MUON_NS_EPS,
+    paged_kv_copy_blocks_dims, per_head_sigmoid_gate_backward_dims,
+    per_head_sigmoid_gate_forward_dims, permute_dims, refuse_bf16_pointwise, refuse_bf16_table,
+    require_ns5, residual_add_backward_dims, residual_add_forward_dims, rms_norm_backward_dims,
+    rms_norm_forward_dims, rms_qk_norm_backward_dims, rms_qk_norm_forward_dims,
+    rope_half_split_backward_dims, rope_half_split_forward_dims, rope_partial_backward_dims,
+    rope_partial_forward_dims, scale_grad_dims, sdpa_scale, sigmoid_backward_dims,
+    sigmoid_forward_dims, silu_backward_dims, silu_forward_dims, topk_rows_dims,
+    value_residual_blend_backward_dims, value_residual_blend_forward_dims, AdamWConfig,
+    AdamWScalars, AffineGrad, AffineSpec, AttentionGrad, AttentionOpts, BackendCapabilities,
+    BackendCore, BackendFloat, BackendId, BackendInt, BackendModule, BatchNormOut, Budget, CeChunk,
+    CeGrads, Conv2dParams, ConvGrad, ConvTranspose2dParams, DType, Fp8Spec, GatedRmsGrad,
+    GdnDecayGrad, LinearCe, MuonNs5Config, Ns5Precision, Numerics, OjasError, OptimizerKind,
+    PartialRopeDims, PerHeadGateGrad, RmsDims, RopeDims, RopeLayout, SdpaDims, Tensor,
+    ValueResidualGrad, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS,
 };
 use ojas_core::{
     chunked_gdn_backward_dims, chunked_gdn_forward_dims, GdnDims, GdnForward, GdnGrad, GdnInputs,
@@ -146,7 +146,7 @@ pub const WGPU_TOPK_MAX_K: usize = 1024;
 /// One fault bit per op, by index. The fault words hold a 224-bit mask
 /// ([`FAULT_OPS`]); `OP_NAMES` may grow to that many, and the build refuses
 /// more.
-const OP_NAMES: [&str; 136] = [
+const OP_NAMES: [&str; 137] = [
     "embedding_forward",
     "embedding_backward",
     "linear_forward",
@@ -283,6 +283,7 @@ const OP_NAMES: [&str; 136] = [
     "execute_ir",
     "causal_conv1d_silu_packed_forward",
     "causal_conv1d_silu_packed_backward",
+    "paged_kv_copy_blocks",
 ];
 
 const _: () = assert!(
@@ -439,6 +440,7 @@ const PAGED_ATTN: Op = Op(132);
 const EXECUTE_IR: Op = Op(133);
 const CONV_PACKED_F: Op = Op(134);
 const CONV_PACKED_B: Op = Op(135);
+const PAGED_KVCB: Op = Op(136);
 
 const fn k(module: WgslModule, entry: &'static str, slots: &'static [Slot]) -> Kernel {
     Kernel {
@@ -466,6 +468,7 @@ const DEQUANT_FP8_K: Kernel = k(Quant, "dequant_fp8_bf16", &[R(2), R(3), W(5)]);
 const KV_WRITE_TYPED_K: Kernel = k(PagedKv, "kv_write_typed", &[R(2), R(5), W(8)]);
 const CATTN_TYPED_SPLIT_K: Kernel = k(PagedKv, "cattn_typed_split", &[R(2), R(3), R(4), W(9)]);
 const PAGED_KV_WRITE_K: Kernel = k(PagedKv, "paged_kv_write", &[R(2), R(3), R(5), W(8)]);
+const PAGED_KV_COPY_BLOCKS_K: Kernel = k(PagedKv, "paged_kv_copy_blocks", &[R(3), W(8)]);
 const PAGED_ATTN_K: Kernel = k(
     PagedKv,
     "paged_attn",
@@ -3365,6 +3368,7 @@ pub const WGPU_SUPPORTED_OPS: &[&str] = &[
     "cached_attention_forward",
     "kv_cache_write",
     "paged_kv_cache_write",
+    "paged_kv_copy_blocks",
     "paged_attention_forward",
     "dequant_affine_bf16",
     "dequant_fp8_bf16",
@@ -6096,6 +6100,91 @@ impl BackendModule for WgpuBackend {
             epw as u32,
         ];
         job.dispatch(&PAGED_KV_WRITE_K, &words, &[&sb, &smb, &status, &pb], grid)?;
+        job.commit()
+    }
+
+    fn paged_kv_copy_blocks(
+        &self,
+        pool: &mut Tensor,
+        block_mapping: &Tensor,
+    ) -> Result<(), OjasError> {
+        let op = PAGED_KVCB;
+        let dims = paged_kv_copy_blocks_dims(pool, block_mapping)?;
+        self.placed(op, pool)?;
+        let bmv = self.placed(op, block_mapping)?;
+        let mapping = self.ids(op, &bmv)?;
+        let mut dst_seen = std::collections::BTreeSet::new();
+        let mut src_seen = std::collections::BTreeSet::new();
+        for p in 0..dims.num_pairs {
+            let src_blk = mapping[p * 2];
+            let dst_blk = mapping[p * 2 + 1];
+            if (src_blk as usize) >= dims.num_blocks {
+                return Err(OjasError::OutOfRange {
+                    op: op.name(),
+                    detail: format!(
+                        "block_mapping[{p}, 0] = {src_blk} is outside num_blocks {}",
+                        dims.num_blocks
+                    ),
+                });
+            }
+            if (dst_blk as usize) >= dims.num_blocks {
+                return Err(OjasError::OutOfRange {
+                    op: op.name(),
+                    detail: format!(
+                        "block_mapping[{p}, 1] = {dst_blk} is outside num_blocks {}",
+                        dims.num_blocks
+                    ),
+                });
+            }
+            if !dst_seen.insert(dst_blk) {
+                return Err(OjasError::Shape {
+                    op: op.name(),
+                    detail: format!("duplicate destination block {dst_blk} in block_mapping"),
+                });
+            }
+            src_seen.insert(src_blk);
+        }
+        for &dst_blk in &dst_seen {
+            if src_seen.contains(&dst_blk) {
+                return Err(OjasError::Shape {
+                    op: op.name(),
+                    detail: format!(
+                        "destination block {dst_blk} also appears as a source block in block_mapping"
+                    ),
+                });
+            }
+        }
+        let block_elems = product(op, &[dims.block_size, dims.kv_heads, dims.head_dim])?;
+        let pool_dtype = pool.dtype();
+        let epw = match pool_dtype {
+            DType::F32 => 1usize,
+            DType::Bf16 => 2usize,
+            DType::Fp8E4M3 => 4usize,
+            other => {
+                return Err(OjasError::Dtype {
+                    op: op.name(),
+                    expected: DType::F32,
+                    got: other,
+                });
+            }
+        };
+        if !block_elems.is_multiple_of(epw) {
+            return Err(OjasError::Unsupported {
+                op: op.name(),
+                detail: format!(
+                    "wgpu {pool_dtype:?} paged_kv_copy_blocks requires block_size * kv_heads * head_dim ({block_elems}) \
+                     to be a multiple of {epw}"
+                ),
+            });
+        }
+        let block_words = block_elems / epw;
+        let total_words = product(op, &[dims.num_pairs, block_words])?;
+        let grid = self.lanes(total_words)?;
+        let pb = exclusive(op, pool)?;
+        let mut job = self.job(op);
+        let bmb = bind(op, &mut job, &bmv)?;
+        let words = [u(op, total_words)?, u(op, block_words)?];
+        job.dispatch(&PAGED_KV_COPY_BLOCKS_K, &words, &[&bmb, &pb], grid)?;
         job.commit()
     }
 

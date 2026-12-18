@@ -24,7 +24,7 @@ use std::sync::Arc;
 use ojas_core::{
     bf16_to_f32, cached_attention_dims, f32_to_bf16, f32_to_fp8_e4m3, fp8_e4m3_is_finite,
     fp8_e4m3_to_f32, kv_cache_write_dims, paged_attention_dims, paged_kv_cache_write_dims,
-    sdpa_scale, window_start, Budget, DType, KvDims, OjasError, Tensor,
+    paged_kv_copy_blocks_dims, sdpa_scale, window_start, Budget, DType, KvDims, OjasError, Tensor,
 };
 
 use crate::attn::{mix_values, score_rows, softmax_range, TASK_WORK};
@@ -548,6 +548,94 @@ pub(crate) fn paged_kv_cache_write(
                 let d0 = (slot as usize) * step;
                 let s0 = t * step;
                 dst[d0..d0 + step].copy_from_slice(&sv[s0..s0 + step]);
+            }
+            Ok(())
+        }
+        other => Err(OjasError::Dtype {
+            op,
+            expected: DType::F32,
+            got: other,
+        }),
+    }
+}
+
+/// [`ojas_core::BackendModule::paged_kv_copy_blocks`] on the CPU: deterministic and all-or-nothing.
+pub(crate) fn paged_kv_copy_blocks(
+    op: &'static str,
+    cache_pool: &mut Tensor,
+    block_mapping: &Tensor,
+) -> Result<(), OjasError> {
+    let dims = paged_kv_copy_blocks_dims(cache_pool, block_mapping)?;
+    let mapping = block_mapping.u32_slice()?;
+    let mut dst_seen = std::collections::BTreeSet::new();
+    let mut src_seen = std::collections::BTreeSet::new();
+    for p in 0..dims.num_pairs {
+        let src_blk = mapping[p * 2];
+        let dst_blk = mapping[p * 2 + 1];
+        if (src_blk as usize) >= dims.num_blocks {
+            return Err(OjasError::OutOfRange {
+                op,
+                detail: format!(
+                    "block_mapping[{p}, 0] = {src_blk} >= num_blocks {}",
+                    dims.num_blocks
+                ),
+            });
+        }
+        if (dst_blk as usize) >= dims.num_blocks {
+            return Err(OjasError::OutOfRange {
+                op,
+                detail: format!(
+                    "block_mapping[{p}, 1] = {dst_blk} >= num_blocks {}",
+                    dims.num_blocks
+                ),
+            });
+        }
+        if !dst_seen.insert(dst_blk) {
+            return Err(OjasError::Shape {
+                op,
+                detail: format!("duplicate destination block {dst_blk} in block_mapping"),
+            });
+        }
+        src_seen.insert(src_blk);
+    }
+    for &dst_blk in &dst_seen {
+        if src_seen.contains(&dst_blk) {
+            return Err(OjasError::Shape {
+                op,
+                detail: format!(
+                    "destination block {dst_blk} also appears as a source block in block_mapping"
+                ),
+            });
+        }
+    }
+    let block_elems = product(op, &[dims.block_size, dims.kv_heads, dims.head_dim])?;
+    match dims.cache_dtype {
+        DType::F32 => {
+            let len = cache_pool.num_elements()?;
+            cache_pool.ensure_writable_f32(len)?;
+            let data = cache_pool.f32_slice_mut()?;
+            for p in 0..dims.num_pairs {
+                let s0 = (mapping[p * 2] as usize) * block_elems;
+                let d0 = (mapping[p * 2 + 1] as usize) * block_elems;
+                data.copy_within(s0..s0 + block_elems, d0);
+            }
+            Ok(())
+        }
+        DType::Bf16 => {
+            let data = cache_pool.bf16_slice_mut()?;
+            for p in 0..dims.num_pairs {
+                let s0 = (mapping[p * 2] as usize) * block_elems;
+                let d0 = (mapping[p * 2 + 1] as usize) * block_elems;
+                data.copy_within(s0..s0 + block_elems, d0);
+            }
+            Ok(())
+        }
+        DType::Fp8E4M3 => {
+            let data = cache_pool.fp8_slice_mut()?;
+            for p in 0..dims.num_pairs {
+                let s0 = (mapping[p * 2] as usize) * block_elems;
+                let d0 = (mapping[p * 2 + 1] as usize) * block_elems;
+                data.copy_within(s0..s0 + block_elems, d0);
             }
             Ok(())
         }

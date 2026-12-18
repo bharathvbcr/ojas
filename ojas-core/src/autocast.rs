@@ -4190,6 +4190,17 @@ impl<B: Backend> BackendModule for Autocast<B> {
         Ok(())
     }
 
+    fn paged_kv_copy_blocks(
+        &self,
+        cache_pool: &mut Tensor,
+        block_mapping: &Tensor,
+    ) -> Result<(), OjasError> {
+        self.pass()?;
+        self.inner.paged_kv_copy_blocks(cache_pool, block_mapping)?;
+        self.wrote(cache_pool);
+        Ok(())
+    }
+
     fn paged_attention_forward(
         &self,
         q: &Tensor,

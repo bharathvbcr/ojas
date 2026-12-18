@@ -302,6 +302,26 @@ fn paged_kv_write(
     p_out_u32[slot * row_words + w] = pack_src_word(i * epw, dtype);
 }
 
+// paged_kv_copy_blocks: copies whole physical blocks inside a paged KV pool
+// [num_blocks, block_size, kv_heads, head_dim] (F32, BF16, or FP8) in whole u32 words.
+// Bindings: p_b (block_mapping u32 [num_pairs, 2]), p_out_u32 (pool).
+// Words: 0 total_words (num_pairs * block_words), 1 block_words.
+@compute @workgroup_size(256, 1, 1)
+fn paged_kv_copy_blocks(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let i = flat_group(wg, nwg) * 256u + lid.x;
+    if (i >= pw(0u)) { return; }
+    let block_words = pw(1u);
+    let pair = i / block_words;
+    let w = i % block_words;
+    let src_blk = p_b[pair * 2u];
+    let dst_blk = p_b[pair * 2u + 1u];
+    p_out_u32[dst_blk * block_words + w] = p_out_u32[src_blk * block_words + w];
+}
+
 // paged_attn: one workgroup per (query_token, head) on a folded grid.
 // Bindings: p_a (q f32), p_b (k_pool u32), p_c (v_pool u32),
 // p_d (block_tables u32), p_e (context_lens u32), p_f (query_offsets u32),

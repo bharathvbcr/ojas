@@ -134,10 +134,11 @@ fn the_call_table_covers_every_op() {
     // refuses the whole batch); `grad_scaler_unscale_check` as
     // `check_grads_finite` is (refused before any grad is scaled). None is
     // called by `Trainer::step` (only `ojas-nn`'s optimizers call them), so
-    // none is a commit op that must run after a cancel.
+    // none is a commit op that must run after a cancel. 189 since
+    // `paged_kv_copy_blocks` (polled, refused before any write).
     assert_eq!(
         ops.len(),
-        188,
+        189,
         "op count changed: pin the new op's admission"
     );
 }
@@ -257,8 +258,9 @@ fn a_tripped_gate_refuses_polling_ops_without_repolling_and_keeps_commit_ops_ope
     // `paged_attention_forward` (178 ops less the five in `NEVER_POLL`);
     // 174 since `execute_ir` (179 ops less the five in `NEVER_POLL`), not in
     // `NEVER_POLL`; 183 since #227's nine ops (188 ops less the five in
-    // `NEVER_POLL`), each refused here, which checks they are polled.
-    assert_eq!(refused, 183);
+    // `NEVER_POLL`), each refused here, which checks they are polled; 184
+    // since `paged_kv_copy_blocks` (189 ops less the five in `NEVER_POLL`).
+    assert_eq!(refused, 184);
     assert_eq!(
         polls.load(Ordering::SeqCst),
         1,

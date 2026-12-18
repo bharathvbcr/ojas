@@ -9,7 +9,7 @@
     "implementations": {
       "cpu": {
         "crate": "ojas-cpu",
-        "implemented": 180,
+        "implemented": 181,
         "refusing_defaults": [],
         "trait_defaults": [
           "argmax_rows",
@@ -64,6 +64,7 @@
           "neg_forward",
           "nll_loss_backward",
           "nll_loss_forward",
+          "paged_kv_copy_blocks",
           "reduce_max",
           "reduce_max_backward",
           "reduce_min",
@@ -111,6 +112,7 @@
           "neg_forward",
           "nll_loss_backward",
           "nll_loss_forward",
+          "paged_kv_copy_blocks",
           "reduce_max",
           "reduce_max_backward",
           "reduce_min",
@@ -127,7 +129,7 @@
       },
       "wgpu": {
         "crate": "ojas-wgpu",
-        "implemented": 147,
+        "implemented": 148,
         "refusing_defaults": [
           "abs_backward",
           "abs_forward",
@@ -314,6 +316,7 @@
       "nll_loss_forward",
       "paged_attention_forward",
       "paged_kv_cache_write",
+      "paged_kv_copy_blocks",
       "permute",
       "pow_backward",
       "pow_forward",
@@ -352,7 +355,7 @@
       "to_fp8_e4m3",
       "to_fp8_e5m2"
     ],
-    "total_methods": 198
+    "total_methods": 199
   },
   "extensions": [
     {

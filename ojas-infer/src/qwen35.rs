@@ -20,8 +20,8 @@ use std::sync::Arc;
 use ojas_core::{Backend, DType, OjasError, Tensor};
 use ojas_io::CheckpointView;
 use ojas_model::qwen35::{
-    bind, forward_hidden_cached, place_hf, precompute_norms, Qwen35CacheStep, Qwen35HybridCache,
-    Qwen35Norms, Qwen35Params, Qwen35Spec, Qwen35Tables,
+    bind, forward_hidden_cached, place_hf, precompute_norms, Qwen35CacheSnapshot, Qwen35CacheStep,
+    Qwen35HybridCache, Qwen35Norms, Qwen35Params, Qwen35Spec, Qwen35Tables,
 };
 use ojas_model::{Eval, Graph};
 
@@ -29,6 +29,7 @@ use crate::decode::{self, check_token, Forward, Pick};
 use crate::device::HostTraffic;
 use crate::readback;
 use crate::sample::GenerateConfig;
+use crate::scheduler::token_logprob;
 
 const OP: &str = "Qwen35Decoder::forward";
 const TOP_OP: &str = "Qwen35Decoder::forward_top";
@@ -145,6 +146,120 @@ impl<B: Backend> Qwen35Decoder<B> {
         self.pending = None;
     }
 
+    /// Capture an immutable, device-resident prefix snapshot of the hybrid
+    /// cache, charged to `backend.budget()`.
+    pub fn snapshot(&self) -> Result<Qwen35CacheSnapshot, OjasError> {
+        self.cache.snapshot(self.eval.backend())
+    }
+
+    /// Restore the hybrid cache to a previously captured [`Qwen35CacheSnapshot`]
+    /// without mutating the snapshot.
+    pub fn restore(&mut self, snapshot: &Qwen35CacheSnapshot) -> Result<(), OjasError> {
+        self.cache.restore(self.eval.backend(), snapshot)?;
+        self.pending = None;
+        Ok(())
+    }
+
+    /// Reset the cache, prefill `prompt`, and return `(snapshot, last_logits)`
+    /// for multi-candidate scoring without re-prefilling the shared prompt.
+    pub fn prefill_for_scoring(
+        &mut self,
+        prompt: &[u32],
+    ) -> Result<(Qwen35CacheSnapshot, Vec<f32>), OjasError> {
+        self.reset();
+        let last_logits = self.forward(prompt)?;
+        let snapshot = self.snapshot()?;
+        Ok((snapshot, last_logits))
+    }
+
+    /// Forward `tokens` at positions `len..len + tokens.len()`, project logits
+    /// for **every** token position (`[tokens.len(), vocab]`), update the
+    /// hybrid cache once synced, and return one `[vocab]` logit vector per
+    /// input token.
+    pub fn forward_all_logits(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, OjasError> {
+        const ALL_OP: &str = "Qwen35Decoder::forward_all_logits";
+        let (h, step) = self.run_hidden(ALL_OP, tokens)?;
+        let d = self.spec.hidden;
+        let rows = h.reshape(&[tokens.len(), d])?;
+        let logits = self.eval.linear(&rows, &self.params.embed)?;
+        self.eval.backend().sync()?;
+        let host = self.eval.backend().download(&logits)?;
+        self.traffic.readback(&host)?;
+        let flat = host.f32_slice()?;
+        if flat.iter().any(|v| !v.is_finite()) {
+            return Err(OjasError::NonFinite { op: ALL_OP });
+        }
+        let vocab = self.spec.vocab;
+        let mut out = Vec::with_capacity(tokens.len());
+        for i in 0..tokens.len() {
+            out.push(flat[i * vocab..(i + 1) * vocab].to_vec());
+        }
+        self.cache.commit(step);
+        Ok(out)
+    }
+
+    /// Score all tokens of `candidate` starting from an immutable prefix
+    /// `snapshot` and its final-position logits `prefix_last_logits`, without
+    /// mutating `snapshot` or re-prefilling the shared prompt.
+    ///
+    /// Returns per-token log-probabilities `[log P(c_0 | prefix),
+    /// log P(c_1 | prefix, c_0), ...]`.
+    pub fn score_candidate_from_snapshot(
+        &mut self,
+        snapshot: &Qwen35CacheSnapshot,
+        prefix_last_logits: &[f32],
+        candidate: &[u32],
+    ) -> Result<Vec<f32>, OjasError> {
+        const SCORE_OP: &str = "Qwen35Decoder::score_candidate_from_snapshot";
+        if candidate.is_empty() {
+            return Err(OjasError::Shape {
+                op: SCORE_OP,
+                detail: "candidate must be non-empty".into(),
+            });
+        }
+        if prefix_last_logits.len() != self.spec.vocab {
+            return Err(OjasError::Shape {
+                op: SCORE_OP,
+                detail: format!(
+                    "prefix_last_logits len {} != vocab {}",
+                    prefix_last_logits.len(),
+                    self.spec.vocab
+                ),
+            });
+        }
+        for &tok in candidate {
+            check_token(SCORE_OP, tok, self.spec.vocab)?;
+        }
+        let total =
+            snapshot
+                .len()
+                .checked_add(candidate.len())
+                .ok_or_else(|| OjasError::OutOfRange {
+                    op: SCORE_OP,
+                    detail: "snapshot.len() + candidate.len() overflows".into(),
+                })?;
+        if total > self.max_seq() {
+            return Err(OjasError::CapacityExceeded {
+                requested: total as u64,
+                cap: self.max_seq() as u64,
+                live: snapshot.len() as u64,
+            });
+        }
+
+        self.restore(snapshot)?;
+        let all_logits = self.forward_all_logits(candidate)?;
+        let mut logprobs = Vec::with_capacity(candidate.len());
+        for (k, &tok) in candidate.iter().enumerate() {
+            let row = if k == 0 {
+                prefix_last_logits
+            } else {
+                all_logits[k - 1].as_slice()
+            };
+            logprobs.push(token_logprob(row, tok)?);
+        }
+        Ok(logprobs)
+    }
+
     /// Host-to-device and device-to-host transfer counters recorded by forwards
     /// since construction.
     pub fn traffic(&self) -> HostTraffic {
@@ -220,11 +335,15 @@ impl<B: Backend> Qwen35Decoder<B> {
         Ok(leaders)
     }
 
-    fn run(&mut self, tokens: &[u32]) -> Result<(Tensor, Qwen35CacheStep), OjasError> {
+    fn run_hidden(
+        &mut self,
+        op: &'static str,
+        tokens: &[u32],
+    ) -> Result<(Tensor, Qwen35CacheStep), OjasError> {
         let pending = self.pending.take();
         if tokens.is_empty() {
             return Err(OjasError::Shape {
-                op: OP,
+                op,
                 detail: "tokens is empty".into(),
             });
         }
@@ -232,7 +351,7 @@ impl<B: Backend> Qwen35Decoder<B> {
             return Err(self.refusal(tokens.len()));
         }
         for &id in tokens {
-            check_token(OP, id, self.spec.vocab)?;
+            check_token(op, id, self.spec.vocab)?;
         }
         let ids = match pending {
             Some((id, resident)) if tokens == [id] => resident,
@@ -243,7 +362,7 @@ impl<B: Backend> Qwen35Decoder<B> {
                 host_ids
             }
         };
-        let (h, step) = forward_hidden_cached(
+        forward_hidden_cached(
             &mut self.eval,
             &self.spec,
             &self.params,
@@ -251,7 +370,11 @@ impl<B: Backend> Qwen35Decoder<B> {
             &ids,
             &self.tables,
             &mut self.cache,
-        )?;
+        )
+    }
+
+    fn run(&mut self, tokens: &[u32]) -> Result<(Tensor, Qwen35CacheStep), OjasError> {
+        let (h, step) = self.run_hidden(OP, tokens)?;
         let d = self.spec.hidden;
         let row_bytes = d * h.dtype().size();
         let last = h.narrow((tokens.len() - 1) * row_bytes, &[1, d], &[d, 1])?;

@@ -4271,6 +4271,20 @@ pub trait BackendModule: BackendCore {
         Err(unsupported_op(self.id(), "paged_kv_cache_write"))
     }
 
+    /// Copy whole physical blocks inside a paged KV cache pool (`[num_blocks, block_size, Hkv, D]`)
+    /// according to `block_mapping` (`[num_pairs, 2]` `U32`, where each row is
+    /// `[src_block, dst_block]`). `cache_pool` must be uniquely owned, all destination blocks must
+    /// be distinct, and no destination block may appear as a source block.
+    /// Validated by [`crate::paged_kv_copy_blocks_dims`].
+    fn paged_kv_copy_blocks(
+        &self,
+        cache_pool: &mut Tensor,
+        block_mapping: &Tensor,
+    ) -> Result<(), OjasError> {
+        let _ = (cache_pool, block_mapping);
+        Err(unsupported_op(self.id(), "paged_kv_copy_blocks"))
+    }
+
     /// Causal paged attention over ragged query batches `q` (`[total_q, H, D]`, `F32`) reading
     /// physical KV block pools `k_pool`, `v_pool` (`[num_blocks, block_size, Hkv, D]`,
     /// `F32 | Bf16 | Fp8E4m3`) indexed by `block_tables` (`[num_seqs, max_blocks_per_seq]`),
@@ -4729,6 +4743,7 @@ macro_rules! with_backend_methods {
             op fn dequant_affine_bf16(&self, packed: &$crate::Tensor, scales: &$crate::Tensor, biases: &$crate::Tensor, spec: $crate::AffineSpec) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn dequant_fp8_bf16(&self, data: &$crate::Tensor, scales: &$crate::Tensor, spec: $crate::Fp8Spec) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn paged_kv_cache_write(&self, cache_pool: &mut $crate::Tensor, src: &$crate::Tensor, slot_mapping: &$crate::Tensor) -> Result<(), $crate::OjasError>;
+            op fn paged_kv_copy_blocks(&self, cache_pool: &mut $crate::Tensor, block_mapping: &$crate::Tensor) -> Result<(), $crate::OjasError>;
             op fn paged_attention_forward(&self, q: &$crate::Tensor, k_pool: &$crate::Tensor, v_pool: &$crate::Tensor, block_tables: &$crate::Tensor, context_lens: &$crate::Tensor, query_offsets: &$crate::Tensor, window: Option<usize>) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn linear_q_forward(&self, input: &$crate::Tensor, packed: &$crate::Tensor, scales: &$crate::Tensor, biases: &$crate::Tensor, spec: $crate::AffineSpec) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn linear_q_backward_input(&self, input: &$crate::Tensor, packed: &$crate::Tensor, scales: &$crate::Tensor, biases: &$crate::Tensor, spec: $crate::AffineSpec, grad_output: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
@@ -5014,6 +5029,7 @@ macro_rules! emit_in_group {
     (module, dequant_affine_bf16, $($then:tt)*) => { $($then)* };
     (module, dequant_fp8_bf16, $($then:tt)*) => { $($then)* };
     (module, paged_kv_cache_write, $($then:tt)*) => { $($then)* };
+    (module, paged_kv_copy_blocks, $($then:tt)*) => { $($then)* };
     (module, paged_attention_forward, $($then:tt)*) => { $($then)* };
     (module, linear_q_forward, $($then:tt)*) => { $($then)* };
     (module, linear_q_backward_input, $($then:tt)*) => { $($then)* };
@@ -6262,6 +6278,7 @@ pub(crate) mod tests {
             op(backend.dequant_affine_bf16(&t, &t, &t, crate::AffineSpec::q8())),
             op(backend.dequant_fp8_bf16(&t, &t, crate::Fp8Spec::g64())),
             op(backend.paged_kv_cache_write(&mut m, &t, &t)),
+            op(backend.paged_kv_copy_blocks(&mut m, &t)),
             op(backend.paged_attention_forward(&t, &t, &t, &t, &t, &t, None)),
             op(backend.linear_q_forward(&t, &t, &t, &t, crate::AffineSpec::q8())),
             op(backend.linear_q_backward_input(&t, &t, &t, &t, crate::AffineSpec::q8(), &t)),
@@ -6455,6 +6472,7 @@ pub(crate) mod tests {
             "dequant_affine_bf16",
             "dequant_fp8_bf16",
             "paged_kv_cache_write",
+            "paged_kv_copy_blocks",
             "paged_attention_forward",
             "linear_q_forward",
             "linear_q_backward_input",
@@ -6725,6 +6743,7 @@ pub(crate) mod tests {
                     "dequant_affine_bf16",
                     "dequant_fp8_bf16",
                     "paged_kv_cache_write",
+                    "paged_kv_copy_blocks",
                     "paged_attention_forward",
                     "linear_q_forward",
                     "linear_q_backward_input",
@@ -6977,6 +6996,11 @@ pub(crate) mod tests {
         refused(
             backend.paged_kv_cache_write(&mut pool, &src_p, &slots),
             "paged_kv_cache_write",
+        );
+        let bm = Tensor::from_u32(&[0, 0], &[1, 2], &budget).unwrap();
+        refused(
+            backend.paged_kv_copy_blocks(&mut pool, &bm),
+            "paged_kv_copy_blocks",
         );
         let bt = Tensor::from_u32(&[0], &[1, 1], &budget).unwrap();
         let cl = Tensor::from_u32(&[1], &[1], &budget).unwrap();
