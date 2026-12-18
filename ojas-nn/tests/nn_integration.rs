@@ -8,9 +8,9 @@ use std::sync::Arc;
 use ojas_autograd::{Grad, Tape};
 use ojas_core::{
     AdamWBatchEntry, AdamWConfig, AffineGrad, BackendCore, BackendFloat, BackendId, BackendInt,
-    BackendModule, Budget, CheckpointV1, Conv2dParams, ConvTranspose2dParams, DType, DataCursor,
-    DeviceBuffer, MuonNs5Config, Numerics, OjasError, OptimizerCheckpoint, PerHeadGateGrad, Tensor,
-    ValueResidualGrad,
+    BackendModule, BackendOptim, Budget, CheckpointV1, Conv2dParams, ConvTranspose2dParams, DType,
+    DataCursor, DeviceBuffer, MuonNs5Config, Numerics, OjasError, OptimizerCheckpoint,
+    PerHeadGateGrad, Tensor, ValueResidualGrad,
 };
 use ojas_cpu::CpuBackend;
 use ojas_io::{encode_f32_as, write_checkpoint, write_safetensors, StDtype, TensorOut};
@@ -465,9 +465,6 @@ impl BackendFloat for StubBackend {
     ) -> Result<(Tensor, Tensor), OjasError> {
         unreachable!()
     }
-    fn clip_grad_norm(&self, _: &mut [Tensor], _: f32) -> Result<f32, OjasError> {
-        unreachable!()
-    }
 }
 
 impl BackendModule for StubBackend {
@@ -609,6 +606,12 @@ impl BackendModule for StubBackend {
         _: &Tensor,
         _: Option<u32>,
     ) -> Result<Tensor, OjasError> {
+        unreachable!()
+    }
+}
+
+impl BackendOptim for StubBackend {
+    fn clip_grad_norm(&self, _: &mut [Tensor], _: f32) -> Result<f32, OjasError> {
         unreachable!()
     }
     fn adamw_step(
@@ -3057,37 +3060,6 @@ impl BackendFloat for MockGpuBackend {
         )?;
         Ok((self.dev(ga)?, self.dev(gb)?))
     }
-    fn clip_grad_norm(&self, grads: &mut [Tensor], max_norm: f32) -> Result<f32, OjasError> {
-        const OP: &str = "clip_grad_norm";
-        self.counters
-            .clip_grad_norm_calls
-            .fetch_add(1, Ordering::SeqCst);
-        let mut host_grads = Vec::with_capacity(grads.len());
-        for g in grads.iter() {
-            host_grads.push(self.host_of(OP, g)?);
-        }
-        let norm = self.cpu.clip_grad_norm(&mut host_grads, max_norm)?;
-        let scale = ojas_core::clip_scale(max_norm, norm)?;
-        if scale < 1.0 {
-            for (dst, host) in grads.iter_mut().zip(host_grads) {
-                self.write_back(OP, dst, host)?;
-            }
-        }
-        Ok(norm)
-    }
-    fn accumulate_grad(&self, acc: &mut Tensor, grad: &Tensor) -> Result<(), OjasError> {
-        const OP: &str = "accumulate_grad";
-        let mut acc_h = self.host_of(OP, acc)?;
-        let grad_h = self.host_of(OP, grad)?;
-        self.cpu.accumulate_grad(&mut acc_h, &grad_h)?;
-        self.write_back(OP, acc, acc_h)
-    }
-    fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
-        const OP: &str = "scale_grad";
-        let mut grad_h = self.host_of(OP, grad)?;
-        self.cpu.scale_grad(&mut grad_h, scale)?;
-        self.write_back(OP, grad, grad_h)
-    }
 }
 
 impl BackendInt for MockGpuBackend {}
@@ -3340,6 +3312,40 @@ impl BackendModule for MockGpuBackend {
         )?;
         self.dev(g)
     }
+}
+
+impl BackendOptim for MockGpuBackend {
+    fn clip_grad_norm(&self, grads: &mut [Tensor], max_norm: f32) -> Result<f32, OjasError> {
+        const OP: &str = "clip_grad_norm";
+        self.counters
+            .clip_grad_norm_calls
+            .fetch_add(1, Ordering::SeqCst);
+        let mut host_grads = Vec::with_capacity(grads.len());
+        for g in grads.iter() {
+            host_grads.push(self.host_of(OP, g)?);
+        }
+        let norm = self.cpu.clip_grad_norm(&mut host_grads, max_norm)?;
+        let scale = ojas_core::backend_contract::clip_scale(max_norm, norm)?;
+        if scale < 1.0 {
+            for (dst, host) in grads.iter_mut().zip(host_grads) {
+                self.write_back(OP, dst, host)?;
+            }
+        }
+        Ok(norm)
+    }
+    fn accumulate_grad(&self, acc: &mut Tensor, grad: &Tensor) -> Result<(), OjasError> {
+        const OP: &str = "accumulate_grad";
+        let mut acc_h = self.host_of(OP, acc)?;
+        let grad_h = self.host_of(OP, grad)?;
+        self.cpu.accumulate_grad(&mut acc_h, &grad_h)?;
+        self.write_back(OP, acc, acc_h)
+    }
+    fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
+        const OP: &str = "scale_grad";
+        let mut grad_h = self.host_of(OP, grad)?;
+        self.cpu.scale_grad(&mut grad_h, scale)?;
+        self.write_back(OP, grad, grad_h)
+    }
     fn adamw_step(
         &self,
         param: &mut Tensor,
@@ -3370,7 +3376,9 @@ impl BackendModule for MockGpuBackend {
         self.counters
             .adamw_step_batch_calls
             .fetch_add(1, Ordering::SeqCst);
-        ojas_core::adamw_step_batch_via_scale_grad(self, entries, step, grad_scale)
+        ojas_core::backend_contract::adamw_step_batch_via_scale_grad(
+            self, entries, step, grad_scale,
+        )
     }
     fn check_grads_finite(&self, grads: &[&Tensor], max_abs: Option<f32>) -> Result<(), OjasError> {
         self.counters

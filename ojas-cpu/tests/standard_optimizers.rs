@@ -2,7 +2,7 @@
 //! on `CpuBackend` (`Numerics::Exact` and `Numerics::Fast`).
 
 use ojas_core::{
-    AdamConfig, AdamWConfig, BackendModule, Budget, Numerics, OjasError, RmspropConfig, SgdConfig,
+    AdamConfig, AdamWConfig, BackendOptim, Budget, Numerics, OjasError, RmspropConfig, SgdConfig,
     Tensor,
 };
 use ojas_cpu::CpuBackend;
@@ -211,6 +211,7 @@ fn adam_step_coupled_l2_matches_pytorch_and_differs_from_adamw() {
             beta2,
             eps,
             weight_decay: wd,
+            grad_scale: 1.0,
         };
         b.adamw_step(&mut pw, &tensor(&g1, &[4], &b), &mut mw1, &mut mw2, 0, wcfg)
             .unwrap();

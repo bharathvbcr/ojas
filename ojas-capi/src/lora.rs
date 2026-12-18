@@ -756,7 +756,7 @@ pub fn attach_request(bytes: &[u8], mut check: Check) -> Result<u32, String> {
     let lora = on_model!(&state.engine, m => {
         let res = LoraState::init_on(&m.backend, &m.spec, config, targets, seed)
             .map_err(|e| armed.report("lora_attach", &e));
-        m.finished("lora_attach", res)
+        m.finished("lora_attach", &armed, res)
     })?;
     let count = u32::try_from(lora.tensor_count())
         .map_err(|_| "lora_attach: tensor count exceeds u32".to_string())?;
@@ -859,16 +859,22 @@ pub fn save_request(bytes: &[u8], mut check: Check) -> Result<(), String> {
     let enabled_s = if lora.enabled { "true" } else { "false" };
 
     // Download all LoRA tensors to host, polling cancel before each tensor.
+    let check = std::sync::Arc::new(std::sync::Mutex::new(check));
+    let armed = state.slot.arm({
+        let check = std::sync::Arc::clone(&check);
+        Box::new(move || (check.lock().unwrap_or_else(|e| e.into_inner()))())
+    });
+    let poll = move || (check.lock().unwrap_or_else(|e| e.into_inner()))();
     let mut host_entries: Vec<(String, Vec<u64>, Vec<u8>)> = Vec::with_capacity(named.len());
     for (name, tensor) in named {
-        check()?;
+        poll()?;
         let host = on_model!(&state.engine, m => {
             let res = match tensor.device() {
                 Some(_) => m.backend.download(tensor),
                 None => Ok(tensor.clone()),
             }
-            .map_err(|e| crate::ojas_error("lora_save", &e));
-            m.finished("lora_save", res)
+            .map_err(|e| armed.report("lora_save", &e));
+            m.finished("lora_save", &armed, res)
         })?;
         let shape: Vec<u64> = host.shape().iter().map(|&d| d as u64).collect();
         if host.dtype() != DType::F32 {
@@ -883,7 +889,7 @@ pub fn save_request(bytes: &[u8], mut check: Check) -> Result<(), String> {
         }
         host_entries.push((name, shape, raw_bytes));
     }
-    check()?;
+    poll()?;
     let items: Vec<TensorOut<'_>> = host_entries
         .iter()
         .map(|(name, shape, data)| TensorOut {

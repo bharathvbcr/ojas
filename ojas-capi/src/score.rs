@@ -319,21 +319,25 @@ pub fn score_request(bytes: &[u8], mut check: Check) -> Result<Vec<u8>, String> 
     let armed = state.slot.arm(check);
 
     let (rows, cols, values) = on_model!(&state.engine, m => {
-        let res = score_on(
-            m,
-            lora,
-            mode,
-            &prompt,
-            batch,
-            seq,
-            candidates.as_deref(),
-            targets.as_deref(),
-            attn_mask.as_deref(),
-            mask_shape.as_deref(),
-            pool_mode,
-        )
-        .map_err(|e| armed.report("score", &e));
-        m.finished("score", res)
+        let res = m
+            .settle_pending(&armed)
+            .and_then(|()| {
+                score_on(
+                    m,
+                    lora,
+                    mode,
+                    &prompt,
+                    batch,
+                    seq,
+                    candidates.as_deref(),
+                    targets.as_deref(),
+                    attn_mask.as_deref(),
+                    mask_shape.as_deref(),
+                    pool_mode,
+                )
+            })
+            .map_err(|e| armed.report("score", &e));
+        m.finished("score", &armed, res)
     })?;
     encode_score_output(rows, cols, &values)
 }

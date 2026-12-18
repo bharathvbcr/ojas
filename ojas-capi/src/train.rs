@@ -131,11 +131,11 @@ fn parse_train_config(f: &Fields<'_>) -> Result<TrainConfig, String> {
                     "train: decay_frac is a WSD field; the cosine schedule refuses it".into(),
                 );
             }
-            LrSchedule::Cosine(CosineSchedule::new(warmup, total).map_err(show)?)
+            LrSchedule::from(CosineSchedule::new(warmup, total).map_err(show)?)
         }
         SCHEDULE_WSD => {
             let decay = required(f.f64(tag::DECAY_FRAC), tag::DECAY_FRAC)?;
-            LrSchedule::Wsd(WsdSchedule::new(warmup, total, decay).map_err(show)?)
+            LrSchedule::from(WsdSchedule::new(warmup, total, decay).map_err(show)?)
         }
         other => return Err(format!("train: unknown schedule {other}")),
     };
@@ -291,7 +291,7 @@ pub fn open_request(bytes: &[u8], mut check: Check) -> Result<(), String> {
             let armed = state.slot.arm(check);
             on_model!(&mut state.engine, m => {
                 let opened = open_on(m, setup).map_err(|e| armed.report("train_open", &e));
-                m.finished("train_open", opened)
+                m.finished("train_open", &armed, opened)
             })
         }
         OpenSetup::Objective(obj) => {
@@ -497,15 +497,21 @@ pub fn step_request(bytes: &[u8], mut check: Check) -> Result<StepOut, String> {
         StepMode::Sampled => {
             let armed = state.slot.arm(check);
             on_model!(&mut state.engine, m => {
-                let stepped = step_on(m, None).map_err(|e| armed.report("train_step", &e));
-                m.finished("train_step", stepped)
+                let stepped = m
+                    .settle_pending(&armed)
+                    .and_then(|()| step_on(m, None))
+                    .map_err(|e| armed.report("train_step", &e));
+                m.finished("train_step", &armed, stepped)
             })
         }
         StepMode::Tokens(batches) => {
             let armed = state.slot.arm(check);
             on_model!(&mut state.engine, m => {
-                let stepped = step_on(m, Some(&batches)).map_err(|e| armed.report("train_step", &e));
-                m.finished("train_step", stepped)
+                let stepped = m
+                    .settle_pending(&armed)
+                    .and_then(|()| step_on(m, Some(&batches)))
+                    .map_err(|e| armed.report("train_step", &e));
+                m.finished("train_step", &armed, stepped)
             })
         }
         StepMode::Bce(input) => {
@@ -518,9 +524,11 @@ pub fn step_request(bytes: &[u8], mut check: Check) -> Result<StepOut, String> {
             let lora = state.lora.as_mut();
             let armed = state.slot.arm(check);
             on_model!(&mut state.engine, m => {
-                let stepped = step_bce_on(m, obj, lora, &input)
+                let stepped = m
+                    .settle_pending(&armed)
+                    .and_then(|()| step_bce_on(m, obj, lora, &input))
                     .map_err(|e| armed.report("train_step", &e));
-                m.finished("train_step", stepped)
+                m.finished("train_step", &armed, stepped)
             })
         }
         StepMode::Dpo(input) => {
@@ -533,9 +541,11 @@ pub fn step_request(bytes: &[u8], mut check: Check) -> Result<StepOut, String> {
             let lora = state.lora.as_mut();
             let armed = state.slot.arm(check);
             on_model!(&mut state.engine, m => {
-                let stepped = step_dpo_on(m, obj, lora, &input)
+                let stepped = m
+                    .settle_pending(&armed)
+                    .and_then(|()| step_dpo_on(m, obj, lora, &input))
                     .map_err(|e| armed.report("train_step", &e));
-                m.finished("train_step", stepped)
+                m.finished("train_step", &armed, stepped)
             })
         }
     }
@@ -671,6 +681,7 @@ fn apply_objective_adamw<B: Backend + Clone>(
         beta2: 0.999,
         eps: 1e-8,
         weight_decay: 0.0,
+        grad_scale: 1.0,
     };
     if train_lora {
         let l = lora.ok_or_else(|| OjasError::Unsupported {
@@ -1199,8 +1210,10 @@ pub fn save_request(bytes: &[u8], mut check: Check) -> Result<(), String> {
     });
     let mut poll = move || (check.lock().unwrap_or_else(|e| e.into_inner()))();
     on_model!(&mut state.engine, m => {
-        let saved = trainer_mut(m)
+        let saved = m
+            .settle_pending(&armed)
             .map_err(SaveError::from)
+            .and_then(|()| trainer_mut(m).map_err(SaveError::from))
             .and_then(|t| t.save_polled(&dir, &mut poll))
             .map_err(|e| match e {
                 SaveError::Cancelled(msg) => msg,
@@ -1209,7 +1222,7 @@ pub fn save_request(bytes: &[u8], mut check: Check) -> Result<(), String> {
                 }
                 SaveError::Failed(e) => armed.report("save", &e),
             });
-        m.finished("save", saved)
+        m.finished("save", &armed, saved)
     })
 }
 

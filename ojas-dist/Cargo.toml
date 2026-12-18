@@ -8,9 +8,9 @@ publish.workspace = true
 description = "Distributed collectives, DDP, and FSDP training primitives for ojas."
 
 [dependencies]
-ojas-core = { path = "../ojas-core" }
-ojas-io = { path = "../ojas-io" }
-ojas-nn = { path = "../ojas-nn" }
+ojas-core = { version = "0.1.0", path = "../ojas-core" }
+ojas-io = { version = "0.1.0", path = "../ojas-io" }
+ojas-nn = { version = "0.1.0", path = "../ojas-nn" }
 
 [dev-dependencies]
 ojas-autograd = { path = "../ojas-autograd" }
