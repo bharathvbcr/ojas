@@ -9,7 +9,8 @@
 mod common;
 
 use common::*;
-use ojas_core::{relu_forward_dims, Autocast, BackendCore, BackendFloat, Tensor};
+use ojas_core::shapes::relu_forward_dims;
+use ojas_core::{Autocast, BackendCore, BackendFloat, Tensor};
 
 #[test]
 fn detector_ffn_shapes_match_cpu_bitwise() {

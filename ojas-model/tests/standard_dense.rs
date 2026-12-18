@@ -14,7 +14,7 @@ mod common;
 use common::{token_bin, TempDir};
 use ojas_autograd::{Grad, Tape};
 use ojas_core::{Budget, Numerics, OjasError, Tensor};
-use ojas_cpu::{CosineSchedule, CpuBackend, LrSchedule};
+use ojas_cpu::{CpuBackend, LrSchedule};
 use ojas_data::Batch;
 use ojas_model::{
     bind, bind_frozen, forward_logits, forward_logits_with_lora, init_params, param_table, Eval,
@@ -410,7 +410,7 @@ fn lora_trainer_freezes_base_weights_decreases_loss_replays_bit_identical_and_to
 
         let lora_cfg = LoraConfig::new(4, 8.0, 0.0).unwrap();
         let targets = LoraTargets::all_linear();
-        let schedule = LrSchedule::Cosine(CosineSchedule::new(1, 20).unwrap());
+        let schedule = LrSchedule::cosine(1, 20).unwrap();
         let train_cfg = TrainConfig::nanolab(2, 16, 1, 99, schedule);
 
         let batch = {
