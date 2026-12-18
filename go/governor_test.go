@@ -171,6 +171,58 @@ func TestBufferBudgetRefusesAQueuedNewBuffer(t *testing.T) {
 	}
 }
 
+func TestBufferBudgetUnifiedBackpressureAndRustCap(t *testing.T) {
+	if err := Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	const capBytes = 16 << 10
+	if err := SetBufferBudget(capBytes); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = Close(context.Background())
+		if err := SetBufferBudget(defaultBufferBudget); err != nil {
+			t.Error(err)
+		}
+	})
+
+	// Open the handle and verify that holding the full buffer budget applies
+	// admission backpressure to subsequent ojas engine calls, surfacing
+	// gusset.ErrBufferBudget + context.DeadlineExceeded cleanly.
+	h, err := ensureHandle()
+	if err != nil {
+		t.Fatal(err)
+	}
+	held, err := h.NewBuffer(capBytes)
+	if err != nil {
+		t.Fatalf("NewBuffer(capBytes): %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	_, err = SystemProfile(ctx, 0, false)
+	cancel()
+	if !errors.Is(err, gusset.ErrBufferBudget) || !errors.Is(err, context.DeadlineExceeded) {
+		_ = held.Free()
+		t.Fatalf("expected backpressure error matching ErrBufferBudget and DeadlineExceeded, got: %v", err)
+	}
+
+	if err := held.Free(); err != nil {
+		t.Fatalf("held.Free: %v", err)
+	}
+
+	// Once released, engine calls proceed normally.
+	if _, err := SystemProfile(context.Background(), 0, false); err != nil {
+		t.Fatalf("SystemProfile after freeing buffer failed: %v", err)
+	}
+
+	// A Rust-originated buffer budget error retains gusset.ErrBufferBudget
+	// through annotateEngineError.
+	rustBudgetErr := &gusset.Error{Code: 1, Msg: "handle buffer budget exhausted; Free buffers before allocating more"}
+	if got := annotateEngineError(rustBudgetErr); !errors.Is(got, gusset.ErrBufferBudget) {
+		t.Fatalf("annotateEngineError dropped gusset.ErrBufferBudget: %v", got)
+	}
+}
+
 func TestWithDerivedPoolSizeFollowsGOMAXPROCS(t *testing.T) {
 	if err := Close(context.Background()); err != nil {
 		t.Fatal(err)

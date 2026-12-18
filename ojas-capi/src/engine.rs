@@ -96,7 +96,8 @@ pub const OP_DECODER_RESET: u32 = 21;
 /// Close a session's open decoder and release its KV-cache memory.
 pub const OP_DECODER_CLOSE: u32 = 22;
 
-const OPCODES: [u32; 20] = [
+/// Authoritative list of every opcode installed by [`install_engine`].
+pub const OPCODES: [u32; 20] = [
     OP_LOAD,
     OP_GENERATE,
     OP_FREE,
@@ -251,7 +252,7 @@ pub fn stage(bytes: Vec<u8>) -> JobOutput {
 }
 
 #[cfg(test)]
-pub fn bytes_of(out: JobOutput) -> Vec<u8> {
+pub(crate) fn bytes_of(out: JobOutput) -> Vec<u8> {
     match out {
         JobOutput::Bytes(bytes) => bytes,
         JobOutput::Allocated(bytes) => bytes.to_vec(),
