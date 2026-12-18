@@ -41,7 +41,7 @@ use std::mem::{align_of, size_of};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
 
 use ojas_core::{
     AdamWConfig, AffineSpec, BackendCapabilities, BackendCore, BackendFloat, BackendId, BackendInt,
@@ -1051,6 +1051,83 @@ pub(crate) fn rebudget_cuda_plugin(backend: &PluginBackend, budget: Budget) -> P
     }
 }
 
+static LIVE_PLUGIN_BACKENDS: LazyLock<Mutex<Vec<Weak<PluginBackendInner>>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Non-blocking snapshot of active CUDA plugin resident VRAM and unified
+/// device bytes for [`crate::device_memory_stats`].
+pub(crate) fn cuda_plugin_memory_stats() -> (u64, u64) {
+    let live_backends: Vec<Arc<PluginBackendInner>> = match LIVE_PLUGIN_BACKENDS.try_lock() {
+        Ok(mut guard) => {
+            guard.retain(|w| w.strong_count() > 0);
+            guard.iter().filter_map(Weak::upgrade).collect()
+        }
+        Err(_) => return (0, 0),
+    };
+
+    if !live_backends.is_empty() {
+        let mut per_lib: Vec<(*const (), u64, u64)> = Vec::new();
+        for inner in live_backends {
+            let Ok(handle_guard) = inner.handle.try_lock() else {
+                continue;
+            };
+            let handle = *handle_guard;
+            drop(handle_guard);
+            if handle == 0 {
+                continue;
+            }
+            let Ok(mem) = inner.lib.memory_probe(handle) else {
+                continue;
+            };
+            if mem.to_external_memory().is_err() || (mem.known_mask & MEM_KNOWN_RESIDENT) == 0 {
+                continue;
+            }
+            let live = mem.resident_bytes;
+            let unified = if mem.architecture == PLUGIN_ARCH_UNIFIED {
+                live
+            } else {
+                0
+            };
+            let lib_key = Arc::as_ptr(&inner.lib) as *const ();
+            if let Some(entry) = per_lib.iter_mut().find(|(k, _, _)| *k == lib_key) {
+                entry.1 = entry.1.max(live);
+                entry.2 = entry.2.max(unified);
+            } else {
+                per_lib.push((lib_key, live, unified));
+            }
+        }
+        let mut total_live = 0u64;
+        let mut total_unified = 0u64;
+        for (_, live, unified) in per_lib {
+            total_live = total_live.saturating_add(live);
+            total_unified = total_unified.saturating_add(unified);
+        }
+        return (total_live, total_unified);
+    }
+
+    // No live plugin session handle yet: try a non-blocking handle-0 probe on
+    // the active CUDA plugin if one is configured and supports device-level
+    // queries without an open session.
+    let active = match REGISTRY.try_read() {
+        Ok(reg) => reg.active_cuda.clone(),
+        Err(_) => return (0, 0),
+    };
+    if let Some(loaded) = active {
+        if let Ok(mem) = loaded.lib.memory_probe(0) {
+            if mem.to_external_memory().is_ok() && (mem.known_mask & MEM_KNOWN_RESIDENT) != 0 {
+                let live = mem.resident_bytes;
+                let unified = if mem.architecture == PLUGIN_ARCH_UNIFIED {
+                    live
+                } else {
+                    0
+                };
+                return (live, unified);
+            }
+        }
+    }
+    (0, 0)
+}
+
 /// Open a [`PluginBackend`] directly from the active CUDA plugin.
 pub(crate) fn open_cuda_plugin_backend(budget: Budget) -> Result<PluginBackend, DeviceError> {
     let loaded = {
@@ -1062,14 +1139,19 @@ pub(crate) fn open_cuda_plugin_backend(budget: Budget) -> Result<PluginBackend, 
         .lib
         .open(budget.cap_bytes())
         .map_err(PluginCallError::into_device_error)?;
-    Ok(PluginBackend {
-        inner: Arc::new(PluginBackendInner {
-            lib: Arc::clone(&loaded.lib),
-            info: loaded.info.clone(),
-            handle: Mutex::new(handle),
-        }),
-        budget,
-    })
+    let inner = Arc::new(PluginBackendInner {
+        lib: Arc::clone(&loaded.lib),
+        info: loaded.info.clone(),
+        handle: Mutex::new(handle),
+    });
+    {
+        let mut live = LIVE_PLUGIN_BACKENDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        live.retain(|w| w.strong_count() > 0);
+        live.push(Arc::downgrade(&inner));
+    }
+    Ok(PluginBackend { inner, budget })
 }
 
 struct PluginBackendInner {
@@ -2591,6 +2673,105 @@ mod tests {
         assert!(set_cuda_plugin("libbad_fields.so").is_err());
         assert_eq!(loader.loads.load(Ordering::SeqCst), 2);
         assert!(active_cuda_plugin_info().is_none());
+
+        reset_plugin_registry_for_tests();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cuda_plugin_vram_reports_in_device_memory_stats_and_cuda_profile() {
+        let _guard = crate::tests::guard();
+        reset_plugin_registry_for_tests();
+
+        let dir = std::env::temp_dir().join(format!(
+            "ojas-plugin-vram-stats-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("libojas_cuda.so"), b"mock-elf").unwrap();
+
+        struct MemLoader {
+            info: PluginInfo,
+            mem: PluginMemory,
+        }
+        impl PluginLoader for MemLoader {
+            fn load(
+                &self,
+                _fd_path: &Path,
+                _canonical_path: &Path,
+            ) -> Result<Arc<dyn PluginLibrary>, String> {
+                Ok(Arc::new(MockLib {
+                    info: self.info,
+                    fields: plugin_abi_field_layout(),
+                    mem: self.mem,
+                }))
+            }
+        }
+
+        let mem = PluginMemory {
+            struct_size: size_of::<PluginMemory>() as u32,
+            struct_align: align_of::<PluginMemory>() as u32,
+            device_kind: PLUGIN_DEVICE_CUDA,
+            architecture: PLUGIN_ARCH_DISCRETE,
+            known_mask: MEM_KNOWN_TOTAL | MEM_KNOWN_RESIDENT | MEM_KNOWN_POOL_CACHE,
+            reserved: 0,
+            memory_bytes: 8u64 << 30,
+            resident_bytes: 512u64 << 20,
+            pool_cache_bytes: 128u64 << 20,
+            host_live_bytes: 0,
+        };
+        let loader = Arc::new(MemLoader {
+            info: make_plugin_info(DEVICE_CUDA, PLUGIN_CAP_TRAINING, "ojas-cuda", "ddae951"),
+            mem,
+        });
+        register_plugin_loader(loader);
+        set_plugin_root(dir.to_str().unwrap()).unwrap();
+        set_cuda_plugin("libojas_cuda.so").unwrap();
+
+        // Before opening a session, handle-0 probe already reports active plugin resident VRAM.
+        assert_eq!(cuda_plugin_memory_stats(), (512u64 << 20, 0));
+
+        // Open a CUDA plugin backend and verify device_memory_stats includes its VRAM.
+        let budget = ojas_core::Budget::new(1 << 30);
+        let backend = open_cuda_plugin_backend(budget).unwrap();
+        let (plugin_live, plugin_unified) = cuda_plugin_memory_stats();
+        assert_eq!(plugin_live, 512u64 << 20);
+        assert_eq!(plugin_unified, 0);
+        let stats = crate::device_memory_stats();
+        assert!(stats.device_live_bytes >= 512u64 << 20);
+
+        // Also verify OP_SYSTEM_PROFILE with FLAG_DEVICE_CUDA probes the active plugin.
+        let mut req = (1u64 << 30).to_le_bytes().to_vec();
+        req.extend_from_slice(&crate::profile::FLAG_DEVICE_CUDA.to_le_bytes());
+        let resp = crate::profile::profile_request(&req, Box::new(|| Ok(()))).unwrap();
+        let version = u32::from_le_bytes(resp[0..4].try_into().unwrap());
+        assert_eq!(version, crate::profile::PROFILE_VERSION);
+        let count = u32::from_le_bytes(resp[4..8].try_into().unwrap()) as usize;
+        let mut vals = Vec::with_capacity(count);
+        for i in 0..count {
+            let off = 8 + i * 9;
+            let known = resp[off] != 0;
+            let val = u64::from_le_bytes(resp[off + 1..off + 9].try_into().unwrap());
+            vals.push(known.then_some(val));
+        }
+        assert_eq!(
+            vals[crate::profile::Field::DeviceMemoryBytes as usize],
+            Some(8u64 << 30)
+        );
+        assert_eq!(
+            vals[crate::profile::Field::DevicePoolCacheBytes as usize],
+            Some(128u64 << 20)
+        );
+        assert_eq!(
+            vals[crate::profile::Field::DeviceSharesHost as usize],
+            Some(0)
+        );
+
+        // Drop the backend and clear the CUDA plugin; VRAM stats return to 0.
+        drop(backend);
+        clear_cuda_plugin();
+        assert_eq!(cuda_plugin_memory_stats(), (0, 0));
 
         reset_plugin_registry_for_tests();
         let _ = std::fs::remove_dir_all(&dir);

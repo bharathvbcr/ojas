@@ -103,6 +103,8 @@ pub enum Kind {
     Bytes32,
     /// A whole number of little-endian `u32`s.
     U32s,
+    /// A whole number of little-endian `f32`s.
+    F32s,
 }
 
 /// A parsed option record: each accepted tag at most once.
@@ -133,7 +135,7 @@ impl<'a> Fields<'a> {
                 Kind::U32 | Kind::F32 => len == 4,
                 Kind::U64 | Kind::F64 => len == 8,
                 Kind::Bytes32 => len == 32,
-                Kind::U32s => len.is_multiple_of(4),
+                Kind::U32s | Kind::F32s => len.is_multiple_of(4),
                 Kind::Str => {
                     if len > MAX_STR {
                         return Err(format!("shape: {name} exceeds {MAX_STR} bytes"));
@@ -204,6 +206,17 @@ impl<'a> Fields<'a> {
                 .collect()
         })
     }
+
+    pub fn f32s(&self, tag: u32) -> Option<Vec<f32>> {
+        self.raw(tag, Kind::F32s).map(|(_, b)| {
+            b.as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(f32::from_le_bytes)
+                .collect()
+        })
+    }
 }
 
 /// `value`, or the error that the required field `tag` is missing.
@@ -263,6 +276,56 @@ pub mod tag {
     pub const STOP: u32 = 54;
     pub const PROMPT: u32 = 55;
     pub const CAPACITY: u32 = 56;
+
+    // Tags 60..=99 are reserved for the follow-up causal-LM scoring, LoRA,
+    // and DPO phase (aligned with ojas#288).
+
+    // Decision model spec tags (100..=104).
+    pub const INPUT_DIM: u32 = 100;
+    pub const HIDDEN_DIMS: u32 = 101;
+    pub const ACTIVATION: u32 = 102;
+    pub const USE_LAYER_NORM: u32 = 103;
+    pub const USE_BIAS: u32 = 104;
+
+    // Decision training config tags (105..=112).
+    pub const OPTIMIZER: u32 = 105;
+    pub const LR: u32 = 106;
+    pub const WEIGHT_DECAY: u32 = 107;
+    pub const BETA1: u32 = 108;
+    pub const BETA2: u32 = 109;
+    pub const EPS: u32 = 110;
+    pub const MOMENTUM: u32 = 111;
+    pub const POS_WEIGHT: u32 = 112;
+
+    // Decision batch & scoring tensor slice tags (115..=119).
+    pub const SAMPLES: u32 = 115;
+    pub const FEATURES: u32 = 116;
+    pub const LABELS: u32 = 117;
+    pub const SAMPLE_WEIGHTS: u32 = 118;
+    pub const LOGITS: u32 = 119;
+
+    // Calibration & dual-threshold tags (120..=140).
+    pub const CAL_METHOD: u32 = 120;
+    pub const CAL_MAX_ITER: u32 = 121;
+    pub const CAL_TOL: u32 = 122;
+    pub const CAL_L2_REG: u32 = 123;
+    pub const CAL_DAMPING: u32 = 124;
+    pub const CAL_TARGET_SMOOTHING: u32 = 125;
+    pub const CAL_MIN_TEMP: u32 = 126;
+    pub const CAL_MAX_TEMP: u32 = 127;
+    pub const CAL_PARAMS: u32 = 128;
+    pub const CAL_NUM_BINS: u32 = 129;
+    pub const CAL_BIN_STRATEGY: u32 = 130;
+    pub const PROBS: u32 = 131;
+    pub const FP_COST: u32 = 132;
+    pub const FN_COST: u32 = 133;
+    pub const ABSTAIN_COST: u32 = 134;
+    pub const MIN_COVERAGE: u32 = 135;
+    pub const MAX_SELECTIVE_RISK: u32 = 136;
+    pub const MAX_CANDIDATES: u32 = 137;
+    pub const T_LOW: u32 = 138;
+    pub const T_HIGH: u32 = 139;
+    pub const SESSION_ID: u32 = 140;
 }
 
 const TAG_NAMES: &[(u32, &str)] = &[
@@ -308,6 +371,45 @@ const TAG_NAMES: &[(u32, &str)] = &[
     (tag::STOP, "stop"),
     (tag::PROMPT, "prompt"),
     (tag::CAPACITY, "capacity"),
+    (tag::INPUT_DIM, "input_dim"),
+    (tag::HIDDEN_DIMS, "hidden_dims"),
+    (tag::ACTIVATION, "activation"),
+    (tag::USE_LAYER_NORM, "use_layer_norm"),
+    (tag::USE_BIAS, "use_bias"),
+    (tag::OPTIMIZER, "optimizer"),
+    (tag::LR, "lr"),
+    (tag::WEIGHT_DECAY, "weight_decay"),
+    (tag::BETA1, "beta1"),
+    (tag::BETA2, "beta2"),
+    (tag::EPS, "eps"),
+    (tag::MOMENTUM, "momentum"),
+    (tag::POS_WEIGHT, "pos_weight"),
+    (tag::SAMPLES, "samples"),
+    (tag::FEATURES, "features"),
+    (tag::LABELS, "labels"),
+    (tag::SAMPLE_WEIGHTS, "sample_weights"),
+    (tag::LOGITS, "logits"),
+    (tag::CAL_METHOD, "cal_method"),
+    (tag::CAL_MAX_ITER, "cal_max_iter"),
+    (tag::CAL_TOL, "cal_tol"),
+    (tag::CAL_L2_REG, "cal_l2_reg"),
+    (tag::CAL_DAMPING, "cal_damping"),
+    (tag::CAL_TARGET_SMOOTHING, "cal_target_smoothing"),
+    (tag::CAL_MIN_TEMP, "cal_min_temp"),
+    (tag::CAL_MAX_TEMP, "cal_max_temp"),
+    (tag::CAL_PARAMS, "cal_params"),
+    (tag::CAL_NUM_BINS, "cal_num_bins"),
+    (tag::CAL_BIN_STRATEGY, "cal_bin_strategy"),
+    (tag::PROBS, "probs"),
+    (tag::FP_COST, "fp_cost"),
+    (tag::FN_COST, "fn_cost"),
+    (tag::ABSTAIN_COST, "abstain_cost"),
+    (tag::MIN_COVERAGE, "min_coverage"),
+    (tag::MAX_SELECTIVE_RISK, "max_selective_risk"),
+    (tag::MAX_CANDIDATES, "max_candidates"),
+    (tag::T_LOW, "t_low"),
+    (tag::T_HIGH, "t_high"),
+    (tag::SESSION_ID, "session_id"),
 ];
 
 /// The `(tag, name, kind)` of `tag`, for an opcode's allow-list.
@@ -364,8 +466,21 @@ impl Writer {
         self.raw(tag, &bytes)
     }
 
+    pub fn f32s(self, tag: u32, v: &[f32]) -> Self {
+        let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+        self.raw(tag, &bytes)
+    }
+
     pub fn finish(self) -> Vec<u8> {
         let mut out = self.count.to_le_bytes().to_vec();
+        out.extend_from_slice(&self.body);
+        out
+    }
+
+    pub fn finish_after(self, prefix: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(prefix.len() + 4 + self.body.len());
+        out.extend_from_slice(prefix);
+        out.extend_from_slice(&self.count.to_le_bytes());
         out.extend_from_slice(&self.body);
         out
     }

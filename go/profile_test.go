@@ -300,3 +300,52 @@ func TestDeviceProfileShowsTheWgpuProbe(t *testing.T) {
 		t.Fatalf("wgpu plan: %+v", w)
 	}
 }
+
+func TestDeviceProfileCUDA(t *testing.T) {
+	// 1. decodeProfile accepts DeviceCUDA as ProbeDevice.
+	vals := make([]Reading, allProfileFields)
+	vals[0] = Reading{Value: 1 << 30, Known: true}
+	vals[20] = Reading{Value: uint64(DeviceCUDA), Known: true}
+	vals[21] = Reading{Value: 8 << 30, Known: true}
+	vals[22] = Reading{Value: 256 << 20, Known: true}
+	vals[23] = Reading{Value: 64 << 20, Known: true}
+	vals[24] = Reading{Value: 7 << 30, Known: true}
+	vals[25] = Reading{Value: 0, Known: true}
+	vals[26] = Reading{Value: 0, Known: true}
+	vals[27] = Reading{Value: 1 << 30, Known: true}
+	vals[28] = Reading{Value: 0, Known: true}
+	vals[29] = Reading{Value: 0, Known: true}
+	raw := make([]byte, 8+allProfileFields*profileEntry)
+	binary.LittleEndian.PutUint32(raw[0:4], profileVersion)
+	binary.LittleEndian.PutUint32(raw[4:8], allProfileFields)
+	for i, rd := range vals {
+		off := 8 + i*profileEntry
+		if rd.Known {
+			raw[off] = 1
+			binary.LittleEndian.PutUint64(raw[off+1:off+9], rd.Value)
+		}
+	}
+	p, err := decodeProfile(raw)
+	if err != nil {
+		t.Fatalf("decodeProfile(DeviceCUDA): %v", err)
+	}
+	if p.ProbeDevice != (Reading{Value: uint64(DeviceCUDA), Known: true}) {
+		t.Fatalf("ProbeDevice = %+v, want DeviceCUDA", p.ProbeDevice)
+	}
+	if p.DeviceMemoryBytes.Value != 8<<30 || !p.DeviceMemoryBytes.Known {
+		t.Fatalf("DeviceMemoryBytes = %+v", p.DeviceMemoryBytes)
+	}
+
+	// 2. Without an active CUDA plugin, DeviceProfile(..., DeviceCUDA) fails closed
+	//    with *RefusalError matching ErrDeviceUnavailable.
+	harness(t)
+	_ = ClearCUDAPlugin(context.Background())
+	_, err = DeviceProfile(context.Background(), 1<<30, DeviceCUDA)
+	if err == nil {
+		t.Fatal("DeviceProfile(DeviceCUDA) succeeded without a CUDA plugin")
+	}
+	var refusal *RefusalError
+	if !errors.Is(err, ErrDeviceUnavailable) || !errors.As(err, &refusal) || refusal.Device != RefusalDeviceCUDA {
+		t.Fatalf("expected CUDA RefusalError(ErrDeviceUnavailable), got %T: %v", err, err)
+	}
+}

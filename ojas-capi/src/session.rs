@@ -10,6 +10,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, TryLockError};
 
 use ojas_core::Budget;
 
+use crate::decision::DecisionState;
 use crate::model::ModelState;
 
 pub const SESSION_CAP: usize = 64;
@@ -180,6 +181,11 @@ pub enum DeviceKind {
     External(u32),
 }
 
+enum SessionBody {
+    Gpt(Box<ModelState>),
+    Decision(Box<DecisionState>),
+}
+
 #[derive(Clone)]
 /// Struct `Session`.
 pub struct Session {
@@ -196,7 +202,7 @@ pub struct Session {
     /// when the device plan cut it to what the device has room for
     /// (`model::open`).
     pub budget_bytes: u64,
-    state: Arc<Mutex<ModelState>>,
+    state: Arc<Mutex<SessionBody>>,
 }
 
 impl std::fmt::Debug for Session {
@@ -211,12 +217,83 @@ impl std::fmt::Debug for Session {
     }
 }
 
+/// Guard holding a locked GPT [`ModelState`].
+pub struct ModelGuard<'a>(MutexGuard<'a, SessionBody>);
+
+impl std::ops::Deref for ModelGuard<'_> {
+    type Target = ModelState;
+    fn deref(&self) -> &Self::Target {
+        match &*self.0 {
+            SessionBody::Gpt(m) => m,
+            SessionBody::Decision(_) => unreachable!("validated in lock_state"),
+        }
+    }
+}
+
+impl std::ops::DerefMut for ModelGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match &mut *self.0 {
+            SessionBody::Gpt(m) => m,
+            SessionBody::Decision(_) => unreachable!("validated in lock_state"),
+        }
+    }
+}
+
+/// Guard holding a locked [`DecisionState`].
+pub struct DecisionGuard<'a>(MutexGuard<'a, SessionBody>);
+
+impl std::ops::Deref for DecisionGuard<'_> {
+    type Target = DecisionState;
+    fn deref(&self) -> &Self::Target {
+        match &*self.0 {
+            SessionBody::Decision(d) => d,
+            SessionBody::Gpt(_) => unreachable!("validated in lock_decision"),
+        }
+    }
+}
+
+impl std::ops::DerefMut for DecisionGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match &mut *self.0 {
+            SessionBody::Decision(d) => d,
+            SessionBody::Gpt(_) => unreachable!("validated in lock_decision"),
+        }
+    }
+}
+
 impl Session {
     /// The model, for one call. Another call holding it is `ojas:E_BUSY:`;
     /// a model a panicking call left behind is `ojas:E_POISONED:`.
-    pub fn lock_state(&self) -> Result<MutexGuard<'_, ModelState>, String> {
+    pub fn lock_state(&self) -> Result<ModelGuard<'_>, String> {
         match self.state.try_lock() {
-            Ok(guard) => Ok(guard),
+            Ok(guard) => match &*guard {
+                SessionBody::Gpt(_) => Ok(ModelGuard(guard)),
+                SessionBody::Decision(_) => Err(format!(
+                    "model {} is a decision session, not a causal LM session",
+                    self.id
+                )),
+            },
+            Err(TryLockError::WouldBlock) => Err(crate::kinded(
+                crate::ErrorKind::Busy,
+                format!("model {} is busy: another call holds it", self.id),
+            )),
+            Err(TryLockError::Poisoned(_)) => Err(crate::kinded(
+                crate::ErrorKind::Poisoned,
+                format!("model {}: a call panicked while holding it", self.id),
+            )),
+        }
+    }
+
+    /// The binary decision model, for one call.
+    pub fn lock_decision(&self) -> Result<DecisionGuard<'_>, String> {
+        match self.state.try_lock() {
+            Ok(guard) => match &*guard {
+                SessionBody::Decision(_) => Ok(DecisionGuard(guard)),
+                SessionBody::Gpt(_) => Err(format!(
+                    "model {} is a causal LM session, not a decision session",
+                    self.id
+                )),
+            },
             Err(TryLockError::WouldBlock) => Err(crate::kinded(
                 crate::ErrorKind::Busy,
                 format!("model {} is busy: another call holds it", self.id),
@@ -352,6 +429,39 @@ pub fn insert(
     budget_bytes: u64,
     state: ModelState,
 ) -> Result<Session, String> {
+    insert_body(
+        path,
+        tensors,
+        device,
+        budget_bytes,
+        SessionBody::Gpt(Box::new(state)),
+    )
+}
+
+/// Add a built binary decision model session.
+pub fn insert_decision(
+    path: Option<PathBuf>,
+    tensors: u32,
+    device: DeviceKind,
+    budget_bytes: u64,
+    state: DecisionState,
+) -> Result<Session, String> {
+    insert_body(
+        path,
+        tensors,
+        device,
+        budget_bytes,
+        SessionBody::Decision(Box::new(state)),
+    )
+}
+
+fn insert_body(
+    path: Option<PathBuf>,
+    tensors: u32,
+    device: DeviceKind,
+    budget_bytes: u64,
+    body: SessionBody,
+) -> Result<Session, String> {
     let mut table = lock();
     full(&table)?;
     let id = table.next_id;
@@ -362,7 +472,7 @@ pub fn insert(
         tensors,
         device,
         budget_bytes,
-        state: Arc::new(Mutex::new(state)),
+        state: Arc::new(Mutex::new(body)),
     };
     table.sessions.insert(id, session.clone());
     Ok(session)
@@ -431,7 +541,10 @@ impl Session {
     /// The next `op` on this session's backend fails with `make()`, once.
     pub(crate) fn inject(&self, op: &'static str, make: fn() -> ojas_core::OjasError) {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.slot.inject(op, make);
+        match &*state {
+            SessionBody::Gpt(m) => m.slot.inject(op, make),
+            SessionBody::Decision(d) => d.slot.inject(op, make),
+        }
     }
 
     /// Poison this session's model lock with a panic while it is held.

@@ -52,7 +52,7 @@ import (
 // ojasABIVersion must match OJAS_ABI_VERSION in ojas-capi/src/lib.rs.
 // Bump both whenever an ojas_* C symbol, opcode number, or TLV tag changes.
 // Verified against ojas_abi_version() during package init and engine startup.
-const ojasABIVersion uint32 = 1
+const ojasABIVersion uint32 = 2
 
 // abiVersionFn queries the linked static library's C-ABI version. Replaced in
 // tests to simulate linking a mismatched libgusset.a archive.
@@ -63,26 +63,39 @@ var abiVersionFn = abiVersion
 // (SystemProfile). Opcode 2 (the payload-only Step) and opcode 5 (the
 // former test-only panic opcode) are retired and not reused.
 const (
-	opLoad                   uint32 = 1
-	opGenerate               uint32 = 3
-	opFree                   uint32 = 4
-	opNew                    uint32 = 6
-	opTrainOpen              uint32 = 7
-	opTrainStep              uint32 = 8
-	opSave                   uint32 = 9
-	opResume                 uint32 = 10
-	opTokenizer              uint32 = 11
-	opTokenize               uint32 = 12
-	opSample                 uint32 = 13
-	opInspect                uint32 = 14
-	opSetCeiling             uint32 = 15
-	opSystemProfile          uint32 = 16
-	opDecoderOpen            uint32 = 17
-	opDecoderStep            uint32 = 18
-	opDecoderLen             uint32 = 19
-	opDecoderTrunc           uint32 = 20
-	opDecoderReset           uint32 = 21
-	opDecoderClose           uint32 = 22
+	opLoad          uint32 = 1
+	opGenerate      uint32 = 3
+	opFree          uint32 = 4
+	opNew           uint32 = 6
+	opTrainOpen     uint32 = 7
+	opTrainStep     uint32 = 8
+	opSave          uint32 = 9
+	opResume        uint32 = 10
+	opTokenizer     uint32 = 11
+	opTokenize      uint32 = 12
+	opSample        uint32 = 13
+	opInspect       uint32 = 14
+	opSetCeiling    uint32 = 15
+	opSystemProfile uint32 = 16
+	opDecoderOpen   uint32 = 17
+	opDecoderStep   uint32 = 18
+	opDecoderLen    uint32 = 19
+	opDecoderTrunc  uint32 = 20
+	opDecoderReset  uint32 = 21
+	opDecoderClose  uint32 = 22
+	// Opcodes 23..=31 are reserved for the deferred DPO/LoRA/scoring phase
+	// (ojas#288: OP_SCORE, OP_LORA_*, OP_SET_*).
+	opDecisionNew            uint32 = 32
+	opDecisionTrainOpen      uint32 = 33
+	opDecisionTrainStep      uint32 = 34
+	opDecisionScore          uint32 = 35
+	opDecisionSave           uint32 = 36
+	opDecisionResume         uint32 = 37
+	opCalibrateFit           uint32 = 38
+	opCalibrateScore         uint32 = 39
+	opCalibrateReport        uint32 = 40
+	opThresholdSolve         uint32 = 41
+	opThresholdEval          uint32 = 42
 	genLogits                uint32 = 1
 	stepSampled              uint32 = 0
 	stepTokens               uint32 = 1
@@ -187,6 +200,47 @@ const (
 	tagStop        uint32 = 54
 	tagPrompt      uint32 = 55
 	tagCapacity    uint32 = 56
+
+	// Tags 60..=99 are reserved for the deferred DPO/LoRA/scoring phase (ojas#288).
+	tagInputDim           uint32 = 100
+	tagHiddenDims         uint32 = 101
+	tagActivation         uint32 = 102
+	tagUseLayerNorm       uint32 = 103
+	tagUseBias            uint32 = 104
+	tagOptimizer          uint32 = 105
+	tagLR                 uint32 = 106
+	tagWeightDecay        uint32 = 107
+	tagBeta1              uint32 = 108
+	tagBeta2              uint32 = 109
+	tagEps                uint32 = 110
+	tagMomentum           uint32 = 111
+	tagPosWeight          uint32 = 112
+	tagSamples            uint32 = 115
+	tagFeatures           uint32 = 116
+	tagLabels             uint32 = 117
+	tagSampleWeights      uint32 = 118
+	tagLogits             uint32 = 119
+	tagCalMethod          uint32 = 120
+	tagCalMaxIter         uint32 = 121
+	tagCalTol             uint32 = 122
+	tagCalL2Reg           uint32 = 123
+	tagCalDamping         uint32 = 124
+	tagCalTargetSmoothing uint32 = 125
+	tagCalMinTemp         uint32 = 126
+	tagCalMaxTemp         uint32 = 127
+	tagCalParams          uint32 = 128
+	tagCalNumBins         uint32 = 129
+	tagCalBinStrategy     uint32 = 130
+	tagProbs              uint32 = 131
+	tagFPCost             uint32 = 132
+	tagFNCost             uint32 = 133
+	tagAbstainCost        uint32 = 134
+	tagMinCoverage        uint32 = 135
+	tagMaxSelectiveRisk   uint32 = 136
+	tagMaxCandidates      uint32 = 137
+	tagTLow               uint32 = 138
+	tagTHigh              uint32 = 139
+	tagSessionID          uint32 = 140
 )
 
 // record writes one option record: count u32, then tag u32, len u32, value
@@ -232,6 +286,14 @@ func (r *record) u32s(tag uint32, v []uint32) *record {
 	return r.raw(tag, b)
 }
 
+func (r *record) f32s(tag uint32, v []float32) *record {
+	b := make([]byte, 0, 4*len(v))
+	for _, x := range v {
+		b = binary.LittleEndian.AppendUint32(b, math.Float32bits(x))
+	}
+	return r.raw(tag, b)
+}
+
 // bytes appends the record to prefix.
 func (r *record) bytes(prefix []byte) []byte {
 	out := binary.LittleEndian.AppendUint32(prefix, r.count)
@@ -247,6 +309,7 @@ var (
 	// by SetBufferBudget. Zero is unlimited.
 	bufferBudget atomic.Int64
 	closeMu      sync.Mutex
+	controlMu    sync.Mutex
 	calls        callGate
 
 	// closeJoining is set for the whole gusset Close, including after Close's
@@ -501,6 +564,8 @@ func engineInit() error {
 	if err := checkABIVersion(abiVersionFn()); err != nil {
 		return err
 	}
+	controlMu.Lock()
+	defer controlMu.Unlock()
 	if C.ojas_engine_init() == 0 {
 		return nil
 	}
@@ -533,56 +598,84 @@ func lastCError() string {
 	return string(scratch[:full])
 }
 
-func setRoot(dir string) error {
-	b := []byte(dir)
-	var rc C.int
-	if len(b) > 0 {
-		rc = C.ojas_set_model_root((*C.uchar)(unsafe.Pointer(&b[0])), C.size_t(len(b)))
-	} else {
-		rc = C.ojas_set_model_root(nil, 0)
+// callControl gates direct C control-plane setters against Close via callGate,
+// honors ctx cancellation before entering C, and serializes C calls with
+// lastCError() reads under controlMu so concurrent callers never race on the
+// process-global last-error slot.
+func callControl(ctx context.Context, fn func() C.int) error {
+	if ctx == nil {
+		return errors.New("ojas: nil context")
 	}
-	runtime.KeepAlive(b)
-	if rc == 0 {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := calls.enter(); err != nil {
+		return err
+	}
+	defer calls.leave()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	controlMu.Lock()
+	defer controlMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if fn() == 0 {
 		return nil
 	}
 	return annotateEngineError(errors.New(lastCError()))
 }
 
-func setPluginRoot(dir string) error {
+func setRoot(ctx context.Context, dir string) error {
 	b := []byte(dir)
-	var rc C.int
-	if len(b) > 0 {
-		rc = C.ojas_set_plugin_root((*C.uchar)(unsafe.Pointer(&b[0])), C.size_t(len(b)))
-	} else {
-		rc = C.ojas_set_plugin_root(nil, 0)
-	}
-	runtime.KeepAlive(b)
-	if rc == 0 {
-		return nil
-	}
-	return annotateEngineError(errors.New(lastCError()))
+	err := callControl(ctx, func() C.int {
+		var rc C.int
+		if len(b) > 0 {
+			rc = C.ojas_set_model_root((*C.uchar)(unsafe.Pointer(&b[0])), C.size_t(len(b)))
+		} else {
+			rc = C.ojas_set_model_root(nil, 0)
+		}
+		runtime.KeepAlive(b)
+		return rc
+	})
+	return err
 }
 
-func setCUDAPlugin(relPath string) error {
+func setPluginRoot(ctx context.Context, dir string) error {
+	b := []byte(dir)
+	err := callControl(ctx, func() C.int {
+		var rc C.int
+		if len(b) > 0 {
+			rc = C.ojas_set_plugin_root((*C.uchar)(unsafe.Pointer(&b[0])), C.size_t(len(b)))
+		} else {
+			rc = C.ojas_set_plugin_root(nil, 0)
+		}
+		runtime.KeepAlive(b)
+		return rc
+	})
+	return err
+}
+
+func setCUDAPlugin(ctx context.Context, relPath string) error {
 	b := []byte(relPath)
-	var rc C.int
-	if len(b) > 0 {
-		rc = C.ojas_set_cuda_plugin((*C.uchar)(unsafe.Pointer(&b[0])), C.size_t(len(b)))
-	} else {
-		rc = C.ojas_set_cuda_plugin(nil, 0)
-	}
-	runtime.KeepAlive(b)
-	if rc == 0 {
-		return nil
-	}
-	return annotateEngineError(errors.New(lastCError()))
+	err := callControl(ctx, func() C.int {
+		var rc C.int
+		if len(b) > 0 {
+			rc = C.ojas_set_cuda_plugin((*C.uchar)(unsafe.Pointer(&b[0])), C.size_t(len(b)))
+		} else {
+			rc = C.ojas_set_cuda_plugin(nil, 0)
+		}
+		runtime.KeepAlive(b)
+		return rc
+	})
+	return err
 }
 
-func clearCUDAPlugin() error {
-	if C.ojas_clear_cuda_plugin() == 0 {
-		return nil
-	}
-	return annotateEngineError(errors.New(lastCError()))
+func clearCUDAPlugin(ctx context.Context) error {
+	return callControl(ctx, func() C.int {
+		return C.ojas_clear_cuda_plugin()
+	})
 }
 
 func callEngine(ctx context.Context, opcode uint32, payload []byte) ([]byte, error) {

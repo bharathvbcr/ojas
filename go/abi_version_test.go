@@ -2,6 +2,7 @@ package ojas
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -32,12 +33,23 @@ func TestABIVersionMismatchRefusedAtInit(t *testing.T) {
 		t.Fatalf("engineInit() succeeded with mismatched ABI %d (expected %d)", bogusABI, ojasABIVersion)
 	} else {
 		msg := err.Error()
+		wantGot := fmt.Sprintf("%d", bogusABI)
+		wantExp := fmt.Sprintf("expects %d", ojasABIVersion)
 		if !strings.Contains(msg, "C-ABI version mismatch") ||
-			!strings.Contains(msg, "100") ||
-			!strings.Contains(msg, "expects 1") {
+			!strings.Contains(msg, wantGot) ||
+			!strings.Contains(msg, wantExp) {
 			t.Fatalf("unexpected mismatch error: %q", msg)
 		}
 	}
+
+	// Verify ABI v1 is also refused now that the package requires ABI v2.
+	abiVersionFn = func() uint32 { return 1 }
+	if err := engineInit(); err == nil {
+		t.Fatalf("engineInit() succeeded with stale ABI 1 (expected %d)", ojasABIVersion)
+	} else if !strings.Contains(err.Error(), "C-ABI version mismatch") {
+		t.Fatalf("unexpected ABI 1 mismatch error: %v", err)
+	}
+	abiVersionFn = func() uint32 { return bogusABI }
 
 	// Ensure handle creation also refuses before dispatching any opcode.
 	if _, err := ensureHandle(); err == nil {
