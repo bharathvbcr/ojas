@@ -8,6 +8,7 @@ publish.workspace = true
 description = "Training loop, schedules and recipes over ojas. Shell: SHA-256 for artifact digests."
 
 [dependencies]
+ojas-calibrate = { version = "0.1.0", path = "../ojas-calibrate" }
 ojas-core = { version = "0.1.0", path = "../ojas-core" }
 ojas-data = { version = "0.1.0", path = "../ojas-data" }
 ojas-device = { version = "0.1.0", path = "../ojas-device" }
