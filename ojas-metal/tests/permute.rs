@@ -1,5 +1,5 @@
 //! `MetalBackend::permute`: a device-resident, bit-exact axis reorder that
-//! is validated by `ojas_core::permute_dims` and charged to the
+//! is validated by `ojas_core::shapes::permute_dims` and charged to the
 //! budget like every other output.
 
 #![cfg(target_os = "macos")]
@@ -315,7 +315,7 @@ fn the_output_is_charged_to_the_budget() {
 
 /// Edge cases against the CPU, error for error and bit for bit: rank 0, unit
 /// extents, the rank cap and one past it, a zero axis (D17: refused by
-/// `ojas_core::permute_dims` on every backend), a u32 input and malformed
+/// `ojas_core::shapes::permute_dims` on every backend), a u32 input and malformed
 /// `dims`. An operand with a zero axis cannot be uploaded, so it is passed
 /// as the host tensor and as a zero-extent device view; both must give the
 /// CPU's error, with nothing charged.

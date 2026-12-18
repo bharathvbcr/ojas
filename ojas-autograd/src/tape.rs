@@ -1964,7 +1964,7 @@ impl<B: Backend> Tape<B> {
     /// Move `var`'s gradient out of the tape without copying it.
     ///
     /// The tape keeps no handle to the returned tensor, so a trainer can
-    /// pass it to [`ojas_core::BackendFloat::accumulate_grad`] or an in-place op and then
+    /// pass it to [`ojas_core::BackendOptim::accumulate_grad`] or an in-place op and then
     /// [`Tape::clear`] the tape. The tensor is uniquely owned as long as the
     /// backend returned a separate allocation for each gradient output, as
     /// `CpuBackend` does: the one gradient the tape itself shares between
@@ -2041,7 +2041,7 @@ impl<B: Backend> Tape<B> {
     /// segment being recorded, and no record from its own on names it, so the record that
     /// produced it does not read its own output in its backward) the backend is handed that value itself, so it can add into
     /// it in place; otherwise it gets a copy of the handle. `base` must be `F32` and shaped like
-    /// the product ([`ojas_core::linear_accumulate_dims`]).
+    /// the product ([`ojas_core::shapes::linear_accumulate_dims`]).
     pub fn linear_acc(&mut self, base: Var, x: Var, w: Var) -> Result<Var, OjasError> {
         const OP: &str = "Tape::linear_acc";
         let base = self.index(base, OP)?;
@@ -2166,7 +2166,7 @@ impl<B: Backend> Tape<B> {
     /// `k` and `v` `[B, Hkv, T, D]`, and an optional sliding `window`. The
     /// row log-sum-exp is kept on the tape for the backward.
     ///
-    /// On Metal head dims up to 512 (`ojas_core::METAL_MAX_HEAD_DIM`) run both
+    /// On Metal head dims up to 512 (`ojas_core::backend_contract::METAL_MAX_HEAD_DIM`) run both
     /// forward and backward on TensorOps-capable devices; larger head dims
     /// fail with `OjasError::UnsupportedHeadDim`. The tape itself does not
     /// check the device limit.
@@ -3200,7 +3200,7 @@ impl<B: Backend> Tape<B> {
     /// nothing will read that value again, so a backend can add into it in place, and a copy of
     /// the handle otherwise. Either way `base` is consumed once the record is pushed; it is also
     /// consumed when the backend returns an error after taking the value, whose contents are
-    /// then unspecified. A call [`ojas_core::linear_accumulate_dims`] refuses consumes nothing.
+    /// then unspecified. A call [`ojas_core::shapes::linear_accumulate_dims`] refuses consumes nothing.
     ///
     /// The value is taken only when `base` is at or above [`Tape::floor`] (a replay reads
     /// what is below again), is neither a leaf (a caller's tensor) nor a checkpoint output (its
@@ -3213,7 +3213,11 @@ impl<B: Backend> Tape<B> {
     /// site the walk covers the few records between the base product and the add.
     fn record_linear_acc(&mut self, base: usize, x: usize, w: usize) -> Result<Var, OjasError> {
         // Refused before `base` is consumed, so a malformed call leaves the tape as it was.
-        ojas_core::linear_accumulate_dims(&self.values[base], &self.values[x], &self.values[w])?;
+        ojas_core::shapes::linear_accumulate_dims(
+            &self.values[base],
+            &self.values[x],
+            &self.values[w],
+        )?;
         let rec = Rec::LinearAcc { base, x, w };
         let takeable = base >= self.floor
             && base != x
@@ -5324,12 +5328,12 @@ impl<B: Backend> Tape<B> {
     ///
     /// A loss at the root knows its seed on the host (`seed`): 1 returns
     /// `raw` as is, and any other seed (a trainer's `1 / K`) is
-    /// [`ojas_core::BackendFloat::scale_grad`], which the CPU does in place with no copy
+    /// [`ojas_core::BackendOptim::scale_grad`], which the CPU does in place with no copy
     /// (before 2026-10-07 the CPU path copied `raw` out to a `Vec`, scaled
     /// it and built a new tensor, for a fused loss including the
     /// vocab-by-d_model weight gradient). A loss below the root scales by
     /// `grad`: read on the CPU, and on a device broadcast there and
-    /// multiplied ([`ojas_core::broadcast_scalar`]), so nothing is read back.
+    /// multiplied ([`ojas_core::backend_contract::broadcast_scalar`]), so nothing is read back.
     fn scale_loss_grad(
         &self,
         mut raw: Tensor,
@@ -5341,7 +5345,11 @@ impl<B: Backend> Tape<B> {
             None if self.backend.id() == BackendId::Cpu => scalar_seed(grad)?,
             None => {
                 let _guard = self.backend.autocast_region(AutocastMode::Off)?;
-                let full = ojas_core::broadcast_scalar(&self.backend, grad, raw.shape())?;
+                let full = ojas_core::backend_contract::broadcast_scalar(
+                    &self.backend,
+                    grad,
+                    raw.shape(),
+                )?;
                 return self.backend.mul_forward(&raw, &full);
             }
         };
@@ -5424,7 +5432,7 @@ impl<B: Backend> Tape<B> {
     }
 
     /// Add `grad` into node `id`'s gradient. The first gradient is kept as
-    /// it is. A later one is added with [`ojas_core::BackendFloat::accumulate_grad`] into
+    /// it is. A later one is added with [`ojas_core::BackendOptim::accumulate_grad`] into
     /// whichever of the two this tape holds alone, the existing gradient
     /// unless only the incoming one is unshared, so a fan-in allocates
     /// nothing while either is solely owned; with both shared (both came
@@ -5434,7 +5442,7 @@ impl<B: Backend> Tape<B> {
     /// fan-in built a new tensor with `residual_add_forward`.
     ///
     /// A gradient whose shape is not the forward value's is
-    /// [`OjasError::Backend`] and is not stored. [`ojas_core::BackendFloat::accumulate_grad`]
+    /// [`OjasError::Backend`] and is not stored. [`ojas_core::BackendOptim::accumulate_grad`]
     /// only compares two gradients with each other, so two wrong gradients
     /// of one shape would otherwise add and stay. A frozen node still drops
     /// its gradient without consulting the shape: nothing is kept either way.

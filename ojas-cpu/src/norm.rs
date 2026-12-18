@@ -10,7 +10,8 @@
 //! adds; [`GROUP`] rows are summed side by side so that many independent
 //! chains run at once, which leaves every row's order unchanged.
 
-use ojas_core::{Budget, OjasError, RmsDims, RopeDims, RopeLayout, Tensor};
+use ojas_core::shapes::{RmsDims, RopeDims};
+use ojas_core::{Budget, OjasError, RopeLayout, Tensor};
 
 use crate::pool::{scoped, Exec, ROW_MIN_ELEMS};
 use crate::validate::{fill_rows, nonfinite, product, room_for, shape};
@@ -18,7 +19,7 @@ use crate::validate::{fill_rows, nonfinite, product, room_for, shape};
 /// Rows whose sums run side by side.
 const GROUP: usize = 8;
 
-/// `dims` comes from [`ojas_core::rms_norm_forward_dims`], which also
+/// `dims` comes from [`ojas_core::shapes::rms_norm_forward_dims`], which also
 /// refused a non-finite `eps`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rms_forward(
@@ -57,7 +58,7 @@ pub(crate) fn rms_forward(
 
 /// `grad_x` runs in row chunks. `grad_w` is a sum over rows, so it runs in
 /// column chunks that each add their rows in increasing order. `dims` comes
-/// from [`ojas_core::rms_norm_backward_dims`].
+/// from [`ojas_core::shapes::rms_norm_backward_dims`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rms_backward(
     op: &'static str,
@@ -203,7 +204,7 @@ fn rstd_of_sum(op: &'static str, sum_sq: f32, dim: usize, eps: f32) -> Result<f3
     Ok(rstd)
 }
 
-/// `dims` comes from [`ojas_core::rope_half_split_forward_dims`].
+/// `dims` comes from [`ojas_core::shapes::rope_half_split_forward_dims`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rope_forward(
     op: &'static str,
@@ -232,7 +233,7 @@ pub(crate) fn rope_forward(
     )
 }
 
-/// `dims` comes from [`ojas_core::rope_half_split_backward_dims`].
+/// `dims` comes from [`ojas_core::shapes::rope_half_split_backward_dims`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rope_backward(
     op: &'static str,
