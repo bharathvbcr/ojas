@@ -758,7 +758,7 @@ fn strided_row(data: &[f32], t: usize, dim: usize, stride: usize) -> &[f32] {
 }
 
 /// Sum `a[d] * b[d]` for `d` from 0 upward.
-fn dot_up(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) fn dot_up(a: &[f32], b: &[f32]) -> f32 {
     let mut acc = 0.0f32;
     for (x, y) in a.iter().zip(b) {
         acc += *x * *y;
@@ -790,7 +790,7 @@ pub(crate) fn scaled_dot(a: &[f32], b: &[f32], scale: f32) -> f32 {
 }
 
 /// `dst[d] += scale * src[d]` for `d` from 0 upward.
-fn saxpy_up(dst: &mut [f32], src: &[f32], scale: f32) {
+pub(crate) fn saxpy_up(dst: &mut [f32], src: &[f32], scale: f32) {
     for (slot, value) in dst.iter_mut().zip(src) {
         *slot += scale * *value;
     }
