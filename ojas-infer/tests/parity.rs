@@ -129,11 +129,14 @@ fn fixture(cfg: GptConfig, seed: u64, budget: &Budget) -> Fixture {
                 q_proj: t(&b.wq, &[qd, d], budget),
                 k_proj: t(&b.wk, &[kvd, d], budget),
                 v_proj: t(&b.wv, &[kvd, d], budget),
-                q_norm: t(&b.q_norm, &[dh], budget),
-                k_norm: t(&b.k_norm, &[dh], budget),
-                gate_w: t(&b.gate_w, &[cfg.n_head, d], budget),
-                gate_b: t(&b.gate_b, &[cfg.n_head], budget),
-                vr_lambda: t(&[b.vr_lambda], &[1], budget),
+                q_bias: None,
+                k_bias: None,
+                v_bias: None,
+                q_norm: Some(t(&b.q_norm, &[dh], budget)),
+                k_norm: Some(t(&b.k_norm, &[dh], budget)),
+                gate_w: Some(t(&b.gate_w, &[cfg.n_head, d], budget)),
+                gate_b: Some(t(&b.gate_b, &[cfg.n_head], budget)),
+                vr_lambda: Some(t(&[b.vr_lambda], &[1], budget)),
                 o_proj: t(&b.wo, &[d, qd], budget),
                 norm2: t(&b.ln2, &[d], budget),
                 ffn_gate: t(&b.w_gate, &[h, d], budget),
@@ -329,6 +332,7 @@ fn cfg_mha() -> GptConfig {
         rms_eps: 1e-6,
         tie_embeddings: true,
         window: None,
+        ..GptConfig::tiny()
     }
 }
 
@@ -347,6 +351,7 @@ fn cfg_gqa() -> GptConfig {
         rms_eps: 1e-6,
         tie_embeddings: true,
         window: None,
+        ..GptConfig::tiny()
     }
 }
 
