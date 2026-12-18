@@ -45,7 +45,7 @@ use ojas_model::qwen35::adapters::{lora_a_name, lora_b_name, BaseIdentity};
 use ojas_model::qwen35::{hf_tensors, DeviceHooks, LoraInit, OpenConfig, TapeStepProvider};
 use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
 use ojas_train::lappi::step::{
-    AdamWHyper, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError, StepProvider,
+    AdamWConfig, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError, StepProvider,
 };
 use qwen35_common::lora::*;
 use qwen35_common::*;
@@ -190,13 +190,14 @@ fn outside(_: &[u32], hidden: &[f32]) -> Result<Vec<f32>, StepError> {
     Ok(hidden.iter().map(|x| 0.01 * x).collect())
 }
 
-fn hyper(grad_scale: f64) -> AdamWHyper {
-    AdamWHyper {
+fn hyper(grad_scale: f64) -> AdamWConfig {
+    AdamWConfig {
         lr: 5e-3,
         beta1: 0.9,
         beta2: 0.999,
         eps: 1e-8,
         grad_scale,
+        weight_decay: 0.0,
     }
 }
 
@@ -792,6 +793,10 @@ impl BackendInt for DeviceLike {
 
 impl BackendModule for DeviceLike {
     ojas_core::with_backend_methods!(forward_backend_methods, { self, self.0, none, all_but_id, module});
+}
+
+impl ojas_core::BackendOptim for DeviceLike {
+    ojas_core::with_backend_methods!(forward_backend_methods, { self, self.0, none, all_but_id, optim});
 }
 
 fn device_like() -> DeviceLike {
@@ -1656,6 +1661,74 @@ fn a_zero_sequence_then_a_real_one_sums_to_the_real_one() {
     assert!(grads_of(&mut q).iter().flatten().all(|x| *x == 0.0));
 }
 
+/// `None` when there is no Metal device and `OJAS_ALLOW_NO_GPU` is set.
+#[cfg(target_os = "macos")]
+fn metal_provider() -> Option<TapeStepProvider<ojas_metal::MetalBackend>> {
+    use ojas_metal::MetalBackend;
+    let backend = common::metal_or_skip(ojas_core::Budget::new(2 << 30))?;
+    let hooks = DeviceHooks {
+        freeze: Some(Box::new(|m: &MetalBackend, t: &Tensor| m.freeze_checked(t))),
+        rebind: Some(Box::new(|m: &MetalBackend, b: ojas_core::Budget| {
+            m.with_budget(b)
+        })),
+    };
+    let mut p =
+        TapeStepProvider::open_lora(backend, hooks, open_config(16), lora_init(true)).unwrap();
+    p.preflight(&tiny_calibration(), 16, &[16], 1 << 30, 0)
+        .unwrap();
+    Some(p)
+}
+
+/// Gradient reads the budget has counted so far: device readbacks plus
+/// windows lent in place (`ojas_core::lend`), so each read counts once
+/// whichever route it took.
+#[cfg(target_os = "macos")]
+fn readbacks(p: &TapeStepProvider<ojas_metal::MetalBackend>) -> u64 {
+    let budget = p.backend().budget();
+    budget.device_readbacks().0 + budget.host_lends().0
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn on_metal_the_norm_and_the_update_read_each_gradient_once() {
+    let Some(mut p) = metal_provider() else {
+        return;
+    };
+    let n = p.leaf_count() as u64;
+    let (lr_scale, wd) = per_entry(n_trainable_any(&p));
+    p.accumulate(&job(10, 1, 1.0, false).view(), BankMode::Overwrite, None)
+        .unwrap();
+    p.accumulate(&job(9, 2, 1.0, false).view(), BankMode::Add, None)
+        .unwrap();
+
+    let start = readbacks(&p);
+    p.grad_sq_norm().unwrap();
+    let after_norm = readbacks(&p);
+    p.adamw_step(&hyper(0.5), 1, &lr_scale, &wd).unwrap();
+    let after_step = readbacks(&p);
+    assert_eq!(after_norm - start, n, "the norm reads each gradient once");
+    assert_eq!(
+        after_step - after_norm,
+        0,
+        "the update re-read gradients the norm had already read"
+    );
+
+    // Without a norm the update reads each gradient once, not zero times.
+    let Some(mut q) = metal_provider() else {
+        return;
+    };
+    q.accumulate(&job(10, 1, 1.0, false).view(), BankMode::Overwrite, None)
+        .unwrap();
+    let start = readbacks(&q);
+    q.adamw_step(&hyper(0.5), 1, &lr_scale, &wd).unwrap();
+    assert_eq!(readbacks(&q) - start, n);
+}
+
+#[cfg(target_os = "macos")]
+fn n_trainable_any<B: ojas_core::Backend>(p: &TapeStepProvider<B>) -> usize {
+    p.parameters().iter().filter(|s| s.trainable).count()
+}
+
 type Seen = std::rc::Rc<std::cell::RefCell<Vec<ojas_core::Budget>>>;
 
 fn recording_hooks(seen: &Seen, honour: bool) -> DeviceHooks<DeviceLike> {
@@ -2036,11 +2109,12 @@ fn step_boundary_nonfinite_fault_injection_halts_before_committing_step() {
     let n_entries = p.parameters().iter().filter(|s| s.trainable).count();
     let lr_scale = vec![1.0; n_entries];
     let wd = vec![0.0; n_entries];
-    let hyper = AdamWHyper {
+    let hyper = AdamWConfig {
         lr: 1e-3,
         beta1: 0.9,
         beta2: 0.95,
         eps: 1e-8,
+        weight_decay: 0.0,
         grad_scale: 1.0,
     };
 

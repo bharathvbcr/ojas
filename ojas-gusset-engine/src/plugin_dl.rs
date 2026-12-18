@@ -3,6 +3,16 @@
 //! Lives in `ojas-gusset-engine` (the C ABI umbrella crate) so `ojas-capi`
 //! stays `#![forbid(unsafe_code)]`. Opens plugins with `RTLD_NOW | RTLD_LOCAL`
 //! so plugin symbols never collide with `libgusset.a`.
+//!
+//! # Unwinding isolation
+//!
+//! The plugin ABI contract forbids plugins from unwinding across `extern "C"`
+//! entry points (plugins must catch panics internally and return
+//! `PLUGIN_ERR_PANIC`, or abort on foreign unwind). As defense-in-depth,
+//! `DlLibrary` declares the resolved function pointers as `extern "C-unwind"`
+//! (ABI-identical to `extern "C"` for non-unwinding C libraries) and wraps
+//! every dynamic symbol invocation in [`std::panic::catch_unwind`], mapping
+//! any trapped unwind to [`PLUGIN_ERR_PANIC`].
 
 use std::ffi::{c_char, c_int, c_void};
 use std::os::unix::ffi::OsStrExt;
@@ -10,8 +20,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use ojas_capi::plugin::{
-    PluginCallError, PluginInfo, PluginLibrary, PluginLoader, PluginMemory,
-    PLUGIN_ERR_BUFFER_TOO_SMALL, PLUGIN_OK, SYM_PLUGIN_CLOSE, SYM_PLUGIN_DISPATCH, SYM_PLUGIN_INFO,
+    PluginAbiFields, PluginCallError, PluginInfo, PluginLibrary, PluginLoader, PluginMemory,
+    PLUGIN_ABI_FIELD_COUNT, PLUGIN_ERR_BUFFER_TOO_SMALL, PLUGIN_ERR_PANIC, PLUGIN_OK,
+    SYM_PLUGIN_ABI_FIELDS, SYM_PLUGIN_CLOSE, SYM_PLUGIN_DISPATCH, SYM_PLUGIN_INFO,
     SYM_PLUGIN_MEMORY_PROBE, SYM_PLUGIN_OPEN, SYM_PLUGIN_REBUDGET, SYM_PLUGIN_TENSOR_DOWNLOAD,
     SYM_PLUGIN_TENSOR_FREE, SYM_PLUGIN_TENSOR_UPLOAD,
 };
@@ -38,15 +49,17 @@ extern "C" {
     fn dlclose(handle: *mut c_void) -> c_int;
 }
 
-type FnPluginInfo = unsafe extern "C" fn(out: *mut PluginInfo) -> i32;
-type FnPluginOpen = unsafe extern "C" fn(
+type FnPluginInfo = unsafe extern "C-unwind" fn(out: *mut PluginInfo) -> i32;
+type FnPluginAbiFields =
+    unsafe extern "C-unwind" fn(offsets: *mut u32, sizes: *mut u32, cap: u32) -> u32;
+type FnPluginOpen = unsafe extern "C-unwind" fn(
     budget_bytes: u64,
     out_handle: *mut u64,
     err_ptr: *mut u8,
     err_cap: usize,
     err_len: *mut usize,
 ) -> i32;
-type FnPluginRebudget = unsafe extern "C" fn(
+type FnPluginRebudget = unsafe extern "C-unwind" fn(
     handle: u64,
     budget_bytes: u64,
     out_handle: *mut u64,
@@ -54,15 +67,15 @@ type FnPluginRebudget = unsafe extern "C" fn(
     err_cap: usize,
     err_len: *mut usize,
 ) -> i32;
-type FnPluginClose = unsafe extern "C" fn(handle: u64) -> i32;
-type FnPluginMemoryProbe = unsafe extern "C" fn(
+type FnPluginClose = unsafe extern "C-unwind" fn(handle: u64) -> i32;
+type FnPluginMemoryProbe = unsafe extern "C-unwind" fn(
     handle: u64,
     out_mem: *mut PluginMemory,
     err_ptr: *mut u8,
     err_cap: usize,
     err_len: *mut usize,
 ) -> i32;
-type FnPluginTensorUpload = unsafe extern "C" fn(
+type FnPluginTensorUpload = unsafe extern "C-unwind" fn(
     handle: u64,
     dtype: u32,
     shape_ptr: *const usize,
@@ -74,7 +87,7 @@ type FnPluginTensorUpload = unsafe extern "C" fn(
     err_cap: usize,
     err_len: *mut usize,
 ) -> i32;
-type FnPluginTensorDownload = unsafe extern "C" fn(
+type FnPluginTensorDownload = unsafe extern "C-unwind" fn(
     handle: u64,
     tensor_id: u64,
     offset: usize,
@@ -86,8 +99,8 @@ type FnPluginTensorDownload = unsafe extern "C" fn(
     err_cap: usize,
     err_len: *mut usize,
 ) -> i32;
-type FnPluginTensorFree = unsafe extern "C" fn(handle: u64, tensor_id: u64) -> i32;
-type FnPluginDispatch = unsafe extern "C" fn(
+type FnPluginTensorFree = unsafe extern "C-unwind" fn(handle: u64, tensor_id: u64) -> i32;
+type FnPluginDispatch = unsafe extern "C-unwind" fn(
     handle: u64,
     op: u32,
     req_ptr: *const u8,
@@ -103,6 +116,7 @@ type FnPluginDispatch = unsafe extern "C" fn(
 struct DlLibrary {
     dl_handle: *mut c_void,
     fn_info: FnPluginInfo,
+    fn_abi_fields: FnPluginAbiFields,
     fn_open: FnPluginOpen,
     fn_rebudget: FnPluginRebudget,
     fn_close: FnPluginClose,
@@ -174,6 +188,32 @@ fn decode_err(code: i32, buf: &[u8], len: usize) -> PluginCallError {
     PluginCallError { code, message }
 }
 
+fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
+}
+
+fn catch_plugin_call<T>(
+    sym: &str,
+    f: impl FnOnce() -> Result<T, PluginCallError>,
+) -> Result<T, PluginCallError> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(res) => res,
+        Err(payload) => Err(PluginCallError {
+            code: PLUGIN_ERR_PANIC,
+            message: format!(
+                "plugin symbol `{sym}` unwound across FFI: {}",
+                panic_payload_message(payload)
+            ),
+        }),
+    }
+}
+
 /// POSIX `dlopen` [`PluginLoader`].
 pub struct DlPluginLoader;
 
@@ -204,7 +244,7 @@ impl PluginLoader for DlPluginLoader {
 
         let resolved = (|| -> Result<DlLibrary, String> {
             // SAFETY: every symbol is checked non-null and cast to the exact
-            // `extern "C"` function pointer type defined by ABI v1.
+            // `extern "C-unwind"` function pointer type defined by ABI v2.
             unsafe {
                 Ok(DlLibrary {
                     dl_handle: handle,
@@ -212,6 +252,9 @@ impl PluginLoader for DlPluginLoader {
                         handle,
                         SYM_PLUGIN_INFO,
                     )?),
+                    fn_abi_fields: std::mem::transmute::<*mut c_void, FnPluginAbiFields>(
+                        resolve_sym(handle, SYM_PLUGIN_ABI_FIELDS)?,
+                    ),
                     fn_open: std::mem::transmute::<*mut c_void, FnPluginOpen>(resolve_sym(
                         handle,
                         SYM_PLUGIN_OPEN,
@@ -259,86 +302,116 @@ impl PluginLoader for DlPluginLoader {
 
 impl PluginLibrary for DlLibrary {
     fn info(&self) -> Result<PluginInfo, PluginCallError> {
-        let mut info = PluginInfo::default();
-        // SAFETY: `&mut info` is valid for writes of `PluginInfo`.
-        let code = unsafe { (self.fn_info)(&mut info) };
-        if code == PLUGIN_OK {
-            Ok(info)
-        } else {
-            Err(PluginCallError {
-                code,
-                message: format!("ojas_plugin_info returned error code {code}"),
+        catch_plugin_call(SYM_PLUGIN_INFO, || {
+            let mut info = PluginInfo::default();
+            // SAFETY: `&mut info` is valid for writes of `PluginInfo`.
+            let code = unsafe { (self.fn_info)(&mut info) };
+            if code == PLUGIN_OK {
+                Ok(info)
+            } else {
+                Err(PluginCallError {
+                    code,
+                    message: format!("ojas_plugin_info returned error code {code}"),
+                })
+            }
+        })
+    }
+
+    fn abi_fields(&self) -> Result<PluginAbiFields, PluginCallError> {
+        catch_plugin_call(SYM_PLUGIN_ABI_FIELDS, || {
+            let mut offsets = [0u32; PLUGIN_ABI_FIELD_COUNT];
+            let mut sizes = [0u32; PLUGIN_ABI_FIELD_COUNT];
+            // SAFETY: `offsets` and `sizes` each hold `PLUGIN_ABI_FIELD_COUNT` writable `u32`s.
+            let count = unsafe {
+                (self.fn_abi_fields)(
+                    offsets.as_mut_ptr(),
+                    sizes.as_mut_ptr(),
+                    PLUGIN_ABI_FIELD_COUNT as u32,
+                )
+            };
+            Ok(PluginAbiFields {
+                count,
+                offsets,
+                sizes,
             })
-        }
+        })
     }
 
     fn open(&self, budget_bytes: u64) -> Result<u64, PluginCallError> {
-        let mut handle: u64 = 0;
-        let mut err_buf = [0u8; ERR_BUF_BYTES];
-        let mut err_len: usize = 0;
-        // SAFETY: all out pointers are valid for the duration of the call.
-        let code = unsafe {
-            (self.fn_open)(
-                budget_bytes,
-                &mut handle,
-                err_buf.as_mut_ptr(),
-                err_buf.len(),
-                &mut err_len,
-            )
-        };
-        if code == PLUGIN_OK {
-            Ok(handle)
-        } else {
-            Err(decode_err(code, &err_buf, err_len))
-        }
+        catch_plugin_call(SYM_PLUGIN_OPEN, || {
+            let mut handle: u64 = 0;
+            let mut err_buf = [0u8; ERR_BUF_BYTES];
+            let mut err_len: usize = 0;
+            // SAFETY: all out pointers are valid for the duration of the call.
+            let code = unsafe {
+                (self.fn_open)(
+                    budget_bytes,
+                    &mut handle,
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                    &mut err_len,
+                )
+            };
+            if code == PLUGIN_OK {
+                Ok(handle)
+            } else {
+                Err(decode_err(code, &err_buf, err_len))
+            }
+        })
     }
 
     fn rebudget(&self, handle: u64, budget_bytes: u64) -> Result<u64, PluginCallError> {
-        let mut new_handle: u64 = 0;
-        let mut err_buf = [0u8; ERR_BUF_BYTES];
-        let mut err_len: usize = 0;
-        // SAFETY: all out pointers are valid for the duration of the call.
-        let code = unsafe {
-            (self.fn_rebudget)(
-                handle,
-                budget_bytes,
-                &mut new_handle,
-                err_buf.as_mut_ptr(),
-                err_buf.len(),
-                &mut err_len,
-            )
-        };
-        if code == PLUGIN_OK {
-            Ok(new_handle)
-        } else {
-            Err(decode_err(code, &err_buf, err_len))
-        }
+        catch_plugin_call(SYM_PLUGIN_REBUDGET, || {
+            let mut new_handle: u64 = 0;
+            let mut err_buf = [0u8; ERR_BUF_BYTES];
+            let mut err_len: usize = 0;
+            // SAFETY: all out pointers are valid for the duration of the call.
+            let code = unsafe {
+                (self.fn_rebudget)(
+                    handle,
+                    budget_bytes,
+                    &mut new_handle,
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                    &mut err_len,
+                )
+            };
+            if code == PLUGIN_OK {
+                Ok(new_handle)
+            } else {
+                Err(decode_err(code, &err_buf, err_len))
+            }
+        })
     }
 
     fn close(&self, handle: u64) {
-        // SAFETY: `handle` is an opaque plugin handle owned by this backend.
-        let _ = unsafe { (self.fn_close)(handle) };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: `handle` is an opaque plugin handle owned by this backend.
+            let _ = unsafe { (self.fn_close)(handle) };
+        }));
     }
 
     fn memory_probe(&self, handle: u64) -> Result<PluginMemory, PluginCallError> {
-        let mut mem = PluginMemory::default();
-        let mut err_buf = [0u8; ERR_BUF_BYTES];
-        let mut err_len: usize = 0;
-        // SAFETY: all out pointers are valid for the duration of the call.
-        let code = unsafe {
-            (self.fn_memory_probe)(
-                handle,
-                &mut mem,
-                err_buf.as_mut_ptr(),
-                err_buf.len(),
-                &mut err_len,
-            )
-        };
-        if code == PLUGIN_OK {
-            Ok(mem)
-        } else {
-            Err(decode_err(code, &err_buf, err_len))
-        }
+        catch_plugin_call(SYM_PLUGIN_MEMORY_PROBE, || {
+            let mut mem = PluginMemory::default();
+            let mut err_buf = [0u8; ERR_BUF_BYTES];
+            let mut err_len: usize = 0;
+            // SAFETY: all out pointers are valid for the duration of the call.
+            let code = unsafe {
+                (self.fn_memory_probe)(
+                    handle,
+                    &mut mem,
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                    &mut err_len,
+                )
+            };
+            if code == PLUGIN_OK {
+                Ok(mem)
+            } else {
+                Err(decode_err(code, &err_buf, err_len))
+            }
+        })
     }
 
     fn tensor_upload(
@@ -348,29 +421,31 @@ impl PluginLibrary for DlLibrary {
         shape: &[usize],
         bytes: &[u8],
     ) -> Result<u64, PluginCallError> {
-        let mut tensor_id: u64 = 0;
-        let mut err_buf = [0u8; ERR_BUF_BYTES];
-        let mut err_len: usize = 0;
-        // SAFETY: `shape` and `bytes` slices and out pointers are valid for the call.
-        let code = unsafe {
-            (self.fn_tensor_upload)(
-                handle,
-                dtype,
-                shape.as_ptr(),
-                shape.len(),
-                bytes.as_ptr(),
-                bytes.len(),
-                &mut tensor_id,
-                err_buf.as_mut_ptr(),
-                err_buf.len(),
-                &mut err_len,
-            )
-        };
-        if code == PLUGIN_OK {
-            Ok(tensor_id)
-        } else {
-            Err(decode_err(code, &err_buf, err_len))
-        }
+        catch_plugin_call(SYM_PLUGIN_TENSOR_UPLOAD, || {
+            let mut tensor_id: u64 = 0;
+            let mut err_buf = [0u8; ERR_BUF_BYTES];
+            let mut err_len: usize = 0;
+            // SAFETY: `shape` and `bytes` slices and out pointers are valid for the call.
+            let code = unsafe {
+                (self.fn_tensor_upload)(
+                    handle,
+                    dtype,
+                    shape.as_ptr(),
+                    shape.len(),
+                    bytes.as_ptr(),
+                    bytes.len(),
+                    &mut tensor_id,
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                    &mut err_len,
+                )
+            };
+            if code == PLUGIN_OK {
+                Ok(tensor_id)
+            } else {
+                Err(decode_err(code, &err_buf, err_len))
+            }
+        })
     }
 
     fn tensor_download(
@@ -380,91 +455,245 @@ impl PluginLibrary for DlLibrary {
         offset: usize,
         len: usize,
     ) -> Result<Vec<u8>, PluginCallError> {
-        let mut dst = Vec::new();
-        dst.try_reserve_exact(len).map_err(|_| PluginCallError {
-            code: ojas_capi::plugin::PLUGIN_ERR_OJAS_CAPACITY,
-            message: format!("failed to reserve {len} bytes for tensor download"),
-        })?;
-        dst.resize(len, 0u8);
-        let mut out_len: usize = 0;
-        let mut err_buf = [0u8; ERR_BUF_BYTES];
-        let mut err_len: usize = 0;
-        // SAFETY: `dst` has `len` writable bytes and out pointers are valid.
-        let code = unsafe {
-            (self.fn_tensor_download)(
-                handle,
-                tensor_id,
-                offset,
-                len,
-                dst.as_mut_ptr(),
-                dst.len(),
-                &mut out_len,
-                err_buf.as_mut_ptr(),
-                err_buf.len(),
-                &mut err_len,
-            )
-        };
-        if code == PLUGIN_OK {
-            dst.truncate(out_len.min(dst.len()));
-            Ok(dst)
-        } else {
-            Err(decode_err(code, &err_buf, err_len))
-        }
-    }
-
-    fn tensor_free(&self, handle: u64, tensor_id: u64) {
-        // SAFETY: `handle` and `tensor_id` are opaque ids.
-        let _ = unsafe { (self.fn_tensor_free)(handle, tensor_id) };
-    }
-
-    fn dispatch(&self, handle: u64, op: u32, req: &[u8]) -> Result<Vec<u8>, PluginCallError> {
-        let mut resp = vec![0u8; INITIAL_DISPATCH_BUF_BYTES];
-        let mut err_buf = [0u8; ERR_BUF_BYTES];
-        for _attempt in 0..2 {
-            let mut resp_len: usize = 0;
+        catch_plugin_call(SYM_PLUGIN_TENSOR_DOWNLOAD, || {
+            let mut dst = Vec::new();
+            dst.try_reserve_exact(len).map_err(|_| PluginCallError {
+                code: ojas_capi::plugin::PLUGIN_ERR_OJAS_CAPACITY,
+                message: format!("failed to reserve {len} bytes for tensor download"),
+            })?;
+            dst.resize(len, 0u8);
+            let mut out_len: usize = 0;
+            let mut err_buf = [0u8; ERR_BUF_BYTES];
             let mut err_len: usize = 0;
-            // SAFETY: all input and output buffers are valid for the duration of the call.
+            // SAFETY: `dst` has `len` writable bytes and out pointers are valid.
             let code = unsafe {
-                (self.fn_dispatch)(
+                (self.fn_tensor_download)(
                     handle,
-                    op,
-                    req.as_ptr(),
-                    req.len(),
-                    resp.as_mut_ptr(),
-                    resp.len(),
-                    &mut resp_len,
+                    tensor_id,
+                    offset,
+                    len,
+                    dst.as_mut_ptr(),
+                    dst.len(),
+                    &mut out_len,
                     err_buf.as_mut_ptr(),
                     err_buf.len(),
                     &mut err_len,
                 )
             };
             if code == PLUGIN_OK {
-                resp.truncate(resp_len.min(resp.len()));
-                return Ok(resp);
+                dst.truncate(out_len.min(dst.len()));
+                Ok(dst)
+            } else {
+                Err(decode_err(code, &err_buf, err_len))
             }
-            if code == PLUGIN_ERR_BUFFER_TOO_SMALL && resp_len > resp.len() {
-                if resp_len > MAX_PLUGIN_RESPONSE_BYTES {
-                    return Err(PluginCallError {
-                        code: ojas_capi::plugin::PLUGIN_ERR_OJAS_CAPACITY,
-                        message: format!(
-                            "plugin response size {resp_len} exceeds limit {MAX_PLUGIN_RESPONSE_BYTES}"
-                        ),
-                    });
-                }
-                resp.clear();
-                resp.try_reserve_exact(resp_len)
-                    .map_err(|_| PluginCallError {
-                        code: ojas_capi::plugin::PLUGIN_ERR_OJAS_CAPACITY,
-                        message: format!("failed to reserve {resp_len} bytes for plugin response"),
-                    })?;
-                resp.resize(resp_len, 0u8);
-                continue;
-            }
-            return Err(decode_err(code, &err_buf, err_len));
-        }
-        Err(PluginCallError {
-            code: ojas_capi::plugin::PLUGIN_ERR_GENERIC,
-            message: "plugin response buffer remained too small after resize".to_string(),
         })
+    }
+
+    fn tensor_free(&self, handle: u64, tensor_id: u64) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: `handle` and `tensor_id` are opaque ids.
+            let _ = unsafe { (self.fn_tensor_free)(handle, tensor_id) };
+        }));
+    }
+
+    fn dispatch(&self, handle: u64, op: u32, req: &[u8]) -> Result<Vec<u8>, PluginCallError> {
+        catch_plugin_call(SYM_PLUGIN_DISPATCH, || {
+            let mut resp = vec![0u8; INITIAL_DISPATCH_BUF_BYTES];
+            let mut err_buf = [0u8; ERR_BUF_BYTES];
+            for _attempt in 0..2 {
+                let mut resp_len: usize = 0;
+                let mut err_len: usize = 0;
+                // SAFETY: all input and output buffers are valid for the duration of the call.
+                let code = unsafe {
+                    (self.fn_dispatch)(
+                        handle,
+                        op,
+                        req.as_ptr(),
+                        req.len(),
+                        resp.as_mut_ptr(),
+                        resp.len(),
+                        &mut resp_len,
+                        err_buf.as_mut_ptr(),
+                        err_buf.len(),
+                        &mut err_len,
+                    )
+                };
+                if code == PLUGIN_OK {
+                    resp.truncate(resp_len.min(resp.len()));
+                    return Ok(resp);
+                }
+                if code == PLUGIN_ERR_BUFFER_TOO_SMALL && resp_len > resp.len() {
+                    if resp_len > MAX_PLUGIN_RESPONSE_BYTES {
+                        return Err(PluginCallError {
+                            code: ojas_capi::plugin::PLUGIN_ERR_OJAS_CAPACITY,
+                            message: format!(
+                                "plugin response size {resp_len} exceeds limit {MAX_PLUGIN_RESPONSE_BYTES}"
+                            ),
+                        });
+                    }
+                    resp.clear();
+                    resp.try_reserve_exact(resp_len)
+                        .map_err(|_| PluginCallError {
+                            code: ojas_capi::plugin::PLUGIN_ERR_OJAS_CAPACITY,
+                            message: format!(
+                                "failed to reserve {resp_len} bytes for plugin response"
+                            ),
+                        })?;
+                    resp.resize(resp_len, 0u8);
+                    continue;
+                }
+                return Err(decode_err(code, &err_buf, err_len));
+            }
+            Err(PluginCallError {
+                code: ojas_capi::plugin::PLUGIN_ERR_GENERIC,
+                message: "plugin response buffer remained too small after resize".to_string(),
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "C-unwind" fn panic_info(_out: *mut PluginInfo) -> i32 {
+        panic!("panic in ojas_plugin_info");
+    }
+    unsafe extern "C-unwind" fn panic_abi_fields(
+        _offsets: *mut u32,
+        _sizes: *mut u32,
+        _cap: u32,
+    ) -> u32 {
+        panic!("panic in ojas_plugin_abi_fields");
+    }
+    unsafe extern "C-unwind" fn panic_open(
+        _budget_bytes: u64,
+        _out_handle: *mut u64,
+        _err_ptr: *mut u8,
+        _err_cap: usize,
+        _err_len: *mut usize,
+    ) -> i32 {
+        panic!("panic in ojas_plugin_open");
+    }
+    unsafe extern "C-unwind" fn panic_rebudget(
+        _handle: u64,
+        _budget_bytes: u64,
+        _out_handle: *mut u64,
+        _err_ptr: *mut u8,
+        _err_cap: usize,
+        _err_len: *mut usize,
+    ) -> i32 {
+        panic!("panic in ojas_plugin_rebudget");
+    }
+    unsafe extern "C-unwind" fn panic_close(_handle: u64) -> i32 {
+        panic!("panic in ojas_plugin_close");
+    }
+    unsafe extern "C-unwind" fn panic_memory_probe(
+        _handle: u64,
+        _out_mem: *mut PluginMemory,
+        _err_ptr: *mut u8,
+        _err_cap: usize,
+        _err_len: *mut usize,
+    ) -> i32 {
+        panic!("panic in ojas_plugin_memory_probe");
+    }
+    unsafe extern "C-unwind" fn panic_tensor_upload(
+        _handle: u64,
+        _dtype: u32,
+        _shape_ptr: *const usize,
+        _shape_len: usize,
+        _data_ptr: *const u8,
+        _data_len: usize,
+        _out_tensor_id: *mut u64,
+        _err_ptr: *mut u8,
+        _err_cap: usize,
+        _err_len: *mut usize,
+    ) -> i32 {
+        panic!("panic in ojas_plugin_tensor_upload");
+    }
+    unsafe extern "C-unwind" fn panic_tensor_download(
+        _handle: u64,
+        _tensor_id: u64,
+        _offset: usize,
+        _len: usize,
+        _dst_ptr: *mut u8,
+        _dst_cap: usize,
+        _out_len: *mut usize,
+        _err_ptr: *mut u8,
+        _err_cap: usize,
+        _err_len: *mut usize,
+    ) -> i32 {
+        panic!("panic in ojas_plugin_tensor_download");
+    }
+    unsafe extern "C-unwind" fn panic_tensor_free(_handle: u64, _tensor_id: u64) -> i32 {
+        panic!("panic in ojas_plugin_tensor_free");
+    }
+    unsafe extern "C-unwind" fn panic_dispatch(
+        _handle: u64,
+        _op: u32,
+        _req_ptr: *const u8,
+        _req_len: usize,
+        _resp_ptr: *mut u8,
+        _resp_cap: usize,
+        _resp_len: *mut usize,
+        _err_ptr: *mut u8,
+        _err_cap: usize,
+        _err_len: *mut usize,
+    ) -> i32 {
+        panic!("panic in ojas_plugin_dispatch");
+    }
+
+    #[test]
+    fn all_dl_library_symbols_trap_panics_and_map_to_plugin_err_panic() {
+        let lib = DlLibrary {
+            dl_handle: std::ptr::null_mut(),
+            fn_info: panic_info,
+            fn_abi_fields: panic_abi_fields,
+            fn_open: panic_open,
+            fn_rebudget: panic_rebudget,
+            fn_close: panic_close,
+            fn_memory_probe: panic_memory_probe,
+            fn_tensor_upload: panic_tensor_upload,
+            fn_tensor_download: panic_tensor_download,
+            fn_tensor_free: panic_tensor_free,
+            fn_dispatch: panic_dispatch,
+        };
+
+        let err = lib.info().unwrap_err();
+        assert_eq!(err.code, PLUGIN_ERR_PANIC);
+        assert!(err.message.contains("ojas_plugin_info"));
+
+        let err = lib.abi_fields().unwrap_err();
+        assert_eq!(err.code, PLUGIN_ERR_PANIC);
+        assert!(err.message.contains("ojas_plugin_abi_fields"));
+
+        let err = lib.open(1024).unwrap_err();
+        assert_eq!(err.code, PLUGIN_ERR_PANIC);
+        assert!(err.message.contains("ojas_plugin_open"));
+
+        let err = lib.rebudget(1, 2048).unwrap_err();
+        assert_eq!(err.code, PLUGIN_ERR_PANIC);
+        assert!(err.message.contains("ojas_plugin_rebudget"));
+
+        // Void cleanup entry points must swallow panics without unwinding.
+        lib.close(1);
+
+        let err = lib.memory_probe(1).unwrap_err();
+        assert_eq!(err.code, PLUGIN_ERR_PANIC);
+        assert!(err.message.contains("ojas_plugin_memory_probe"));
+
+        let err = lib.tensor_upload(1, 0, &[2], &[0u8; 8]).unwrap_err();
+        assert_eq!(err.code, PLUGIN_ERR_PANIC);
+        assert!(err.message.contains("ojas_plugin_tensor_upload"));
+
+        let err = lib.tensor_download(1, 1, 0, 8).unwrap_err();
+        assert_eq!(err.code, PLUGIN_ERR_PANIC);
+        assert!(err.message.contains("ojas_plugin_tensor_download"));
+
+        lib.tensor_free(1, 1);
+
+        let err = lib.dispatch(1, 1, &[]).unwrap_err();
+        assert_eq!(err.code, PLUGIN_ERR_PANIC);
+        assert!(err.message.contains("ojas_plugin_dispatch"));
     }
 }

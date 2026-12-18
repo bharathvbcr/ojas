@@ -5431,6 +5431,7 @@ func sweepFit(args []string, w *strings.Builder) (int, error) {
 
 var defaultProvenanceDocs = []string{
 	"README.md",
+	"ojas-metal/README.md",
 	"docs/status.md",
 	"site/index.html",
 }

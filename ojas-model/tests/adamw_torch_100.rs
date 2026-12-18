@@ -1,4 +1,4 @@
-//! `ojas_core::BackendModule::adamw_step` against `torch.optim.AdamW` over 100 steps, on the
+//! `ojas_core::BackendOptim::adamw_step` against `torch.optim.AdamW` over 100 steps, on the
 //! LoRA recipe's hyperparameters (Lappi campaign/lora-2b-preregistered.json:
 //! betas (0.9, 0.999), eps 1e-8, decoupled weight decay 0.01, lr 2e-4 for the
 //! adapters and 1e-4 for D17 and the span head).
@@ -243,6 +243,7 @@ fn honest(t: usize, step: u64) -> (u64, AdamWConfig) {
         beta2: BETA2,
         eps: EPS,
         weight_decay: spec.weight_decay,
+        grad_scale: 1.0,
     };
     (step - 1, config)
 }
@@ -475,4 +476,46 @@ fn a_wrong_weight_decay_or_step_count_is_outside_the_bound() {
 #[should_panic(expected = "adamw_100 fixture")]
 fn a_missing_fixture_fails_loudly() {
     let _ = open_fixture(&fixture_dir().join("no-such-dir"));
+}
+
+#[cfg(target_os = "macos")]
+mod metal {
+    use super::*;
+    use ojas_core::BackendCore;
+    use ojas_metal::MetalBackend;
+
+    fn backend() -> Option<MetalBackend> {
+        ojas_test_support::skip::open_or_skip(
+            ojas_test_support::skip::Gpu::Metal,
+            "MetalBackend::new",
+            MetalBackend::new(Budget::new(8 << 30)),
+        )
+    }
+
+    #[test]
+    fn metal_matches_torch_adamw_over_100_steps() {
+        let Some(m) = backend() else { return };
+        let file = open_fixture(&fixture_dir());
+        let bound = bound(&file);
+        let host_budget = Budget::new(1 << 30);
+        let put = |data: &[f32], shape: &[usize]| {
+            let host = Tensor::from_f32(data, shape, &host_budget).expect("host tensor");
+            m.upload(&host).expect("upload")
+        };
+        let get = |t: &Tensor| {
+            t.to_host(&host_budget)
+                .expect("download")
+                .to_f32_vec()
+                .expect("decode")
+        };
+        let got = run(
+            &m,
+            &Placement {
+                put: &put,
+                get: &get,
+            },
+            &honest,
+        );
+        compare("metal", &got, &file, bound);
+    }
 }

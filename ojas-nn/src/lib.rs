@@ -60,13 +60,20 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod decision;
 pub mod exec;
+pub mod hf;
 pub mod layers;
 pub mod module;
 pub mod optim;
 pub mod param;
 pub mod train;
+pub mod transformer;
 
+pub use decision::{
+    binary_focal_loss_with_logits, binary_margin_loss, BinaryDecisionHead, FocalLossConfig,
+    MarginLossConfig,
+};
 pub use exec::{Eval, Executor};
 pub use layers::{
     BatchNorm2d, Conv2d, Dropout, Embedding, EvalSequential, Flatten, Gelu, GroupNorm, LayerNorm,
@@ -81,4 +88,8 @@ pub use param::{LoadReport, ParamStore, Parameter};
 pub use train::{
     LrSchedule, StepReport, Trainer, TrainerConfig, MODEL_FILE, OPTIM_FILE, STATE_FILE,
     STATE_FORMAT,
+};
+pub use transformer::{
+    DenseArchitecture, DenseCausalLm, DenseCausalLmConfig, GroupedQueryAttention, RotaryEmbedding,
+    SwiGluMlp, TransformerBlock,
 };

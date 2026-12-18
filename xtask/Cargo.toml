@@ -1,6 +1,6 @@
 [package]
 name = "xtask"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -8,7 +8,7 @@ publish = false
 description = "Workspace automation tasks, including the doc-parity capabilities generator."
 
 [dependencies]
-ojas-io = { version = "0.1.0", path = "../ojas-io" }
+ojas-io = { path = "../ojas-io" }
 proc-macro2 = "1"
 quote = "1"
 syn = { version = "2", features = ["full"] }

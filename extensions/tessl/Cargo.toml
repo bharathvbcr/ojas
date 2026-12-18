@@ -1,0 +1,209 @@
+[package]
+name = "tessl"
+version = "0.2.0"
+edition = "2021"
+# The floor is 1.100 (owner override, 2026-11-12: both this repository and ojas
+# were raised together; gusset's floor moved to 1.100 as well). It must not sit
+# below ojas's: `ojas-core` and `ojas-io` below are mandatory path dependencies,
+# both inherit `rust-version.workspace = true` from ojas/Cargo.toml, and Cargo
+# refuses to compile a dependency whose rust-version exceeds the toolchain.
+#
+# History: this said 1.82 until 2026-11-01, which was unreachable from the moment
+# the ojas dependency landed (ojas-core alone, compiled standalone at 1.82, gives
+# 535 errors, among them trait upcasting coercion, stable 1.86, and
+# `is_multiple_of`, stable 1.87), and 1.97 from then until 2026-11-12.
+# Verified at this floor on 2026-11-12: `cargo +1.100.0 check --locked --all-targets` and
+# `cargo +1.100.0 check --locked --features quant-prep` (results in CHANGELOG.md).
+rust-version = "1.100"
+description = "Low-overhead Metal 4 GEMM and GPU tensor runtime for Apple silicon, serving as the dedicated Metal 4 and Mac inference extension of ojas"
+repository = "https://github.com/bharathvbcr/ojas"
+documentation = "https://docs.rs/tessl"
+homepage = "https://tessl.vbcr.dev"
+readme = "README.md"
+keywords = ["metal", "gemm", "gpu", "apple-silicon", "bf16", "ojas"]
+categories = ["science", "hardware-support", "api-bindings"]
+license = "MIT OR Apache-2.0"
+# Exposes `DEP_TESSL_KERNELS` to dependents' build scripts (see build.rs), so a
+# crate that compiles its own metallib can pull tessl's canonical GEMM kernel
+# sources instead of keeping a copy that silently drifts.
+links = "tessl"
+
+# The repo keeps the full logo exploration — four concepts x three palettes x
+# six raster sizes — because that is design history worth having in git. None of
+# it is worth shipping to a consumer: unexcluded it was 99 of 175 packaged files
+# and took the .crate from 235 KiB to 4.3 MiB compressed, all of it discarded
+# variants. Only the two marks the README actually references stay in the
+# package.
+exclude = [
+    "assets/concepts/**",
+    "assets/build_logo.py",
+    "assets/png/*@2048.png",
+    # The Go binding (go/) is its own module and its own Rust crate (go/engine); a
+    # consumer of this crate gets neither from crates.io.
+    "go/**",
+    # numcheck is its own unpublished crate. Tests path-depend on it; it is not
+    # part of the tessl package.
+    "numcheck/**",
+    # Repo-local Cargo config (the dependency cooldown); not part of the package.
+    ".cargo/**",
+]
+
+# tessl is Apple-silicon only: `objc2-metal` is an unconditional dependency and
+# `build.rs` drives the Metal toolchain. Documenting it on docs.rs's default
+# x86_64-linux target is not possible, so point it at the target the crate
+# actually supports. `build.rs` detects `DOCS_RS` and skips the AOT shader
+# compile, which needs Xcode.
+[package.metadata.docs.rs]
+default-target = "aarch64-apple-darwin"
+targets = ["aarch64-apple-darwin"]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = []
+# Host-side MTLTensor helpers (`mtl_tensor`, WWDC26-330): size, allocate, wrap
+# a buffer as, and bind an Int8 MTLTensor. Off by default because nothing in
+# this workspace calls them and no quantized GEMM is built on them
+# (`QUANT_PREFILL_GEMM_WIRED` is false). Quantized TensorOps does not need this
+# module: `nn::gemm_i8_dequant` ships without it. The module's tests run in the
+# CI `gpu` job with this feature on.
+quant-prep = []
+
+[lib]
+# `cdylib` builds libtessl.dylib, the C ABI in src/capi.rs that
+# python/tessl_torch loads with ctypes; `rlib` is the Rust library as before.
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+ojas-core = { version = "0.1.0", path = "../../ojas-core" }
+ojas-io = { version = "0.1.0", path = "../../ojas-io" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSString", "NSURL", "NSError", "NSData", "NSValue", "NSRange"] }
+objc2-metal = { version = "0.3", features = [
+    "MTLDevice",
+    "MTLLibrary",
+    "MTLBuffer",
+    "MTLResource",
+    "MTLAllocation",
+    # Classic MTLCommandQueue/Buffer/Encoder/ComputeCommandEncoder pruned —
+    # encode is Metal 4 only (MTL4*).
+    "MTLComputePipeline",
+    "MTLTypes",
+    "MTLGPUAddress",
+    "MTLEvent",
+    "MTLResidencySet",
+    "MTL4CommandQueue",
+    "MTL4CommandBuffer",
+    # MTL4CommandBuffer has no status. GPU faults are reported on
+    # MTL4CommitFeedback::error, registered through MTL4CommitOptions.
+    "MTL4CommitFeedback",
+    "block2",
+    "MTL4CommandAllocator",
+    "MTL4CommandEncoder",
+    "MTL4ComputeCommandEncoder",
+    "MTL4ArgumentTable",
+    "MTL4Counters",
+    # Compute ICB (D16): ConcurrentDispatch + classic setKernelBuffer bridge.
+    # Opt-in smoke only — not the default decode encode path.
+    "MTLIndirectCommandBuffer",
+    "MTLIndirectCommandEncoder",
+    "MTL4Compiler",
+    "MTL4ComputePipeline",
+    "MTL4PipelineState",
+    "MTL4FunctionDescriptor",
+    "MTL4LibraryFunctionDescriptor",
+    # WWDC26-330 prep: native MTLTensor (incl. quantized Int8 today; Int4 when bindings land).
+    "MTLTensor",
+    # `MTLDevice::newLibraryWithData_error` takes `dispatch2::DispatchData`.
+    # Verified in objc2-metal 0.3.2 (`newLibraryWithData:error:`, cfg feature
+    # `dispatch2`). `dispatch2` is already in Cargo.lock through this crate.
+    "dispatch2",
+] }
+# Named so the metallib loader can build a `DispatchData`. Not a new package:
+# objc2-metal 0.3.2 already depends on dispatch2 0.3.1.
+dispatch2 = "0.3"
+# Already the block crate objc2-metal uses for MTL4CommitFeedbackHandler.
+block2 = "0.6"
+libc = "0.2"
+
+[dev-dependencies]
+# Card ft-29323ca4. One std-only home. reduction_bound delegates to it.
+numcheck = { path = "numcheck" }
+
+[[bin]]
+name = "bench_gemm_sweep"
+path = "src/bin/bench_gemm_sweep.rs"
+
+[[bin]]
+name = "bench_gemm_i8"
+path = "src/bin/bench_gemm_i8.rs"
+
+[[bin]]
+name = "bench_gemm_tnnt_tune"
+path = "src/bin/bench_gemm_tnnt_tune.rs"
+
+[[bin]]
+name = "bench_gemm_tile_tune"
+path = "src/bin/bench_gemm_tile_tune.rs"
+
+[[bin]]
+name = "probe_gemm_parity"
+path = "src/bin/probe_gemm_parity.rs"
+
+[[bin]]
+name = "bench_timesfm3"
+path = "src/bin/bench_timesfm3.rs"
+
+[[bin]]
+name = "timesfm3_forecast"
+path = "src/bin/timesfm3_forecast.rs"
+
+[[bin]]
+name = "bench_nn_kernels"
+path = "src/bin/bench_nn_kernels.rs"
+
+[[bin]]
+name = "bench_qwen35_layers"
+path = "src/bin/bench_qwen35_layers.rs"
+
+[[bin]]
+name = "bench_gemm_coop_tile"
+path = "src/bin/bench_gemm_coop_tile.rs"
+
+[[bin]]
+name = "probe_gdn_scan"
+path = "src/bin/probe_gdn_scan.rs"
+
+[[bin]]
+name = "bench_embedgemma2"
+path = "src/bin/bench_embedgemma2.rs"
+
+[[bin]]
+name = "bench_embedgemma2_tok"
+path = "src/bin/bench_embedgemma2_tok.rs"
+
+[[bin]]
+name = "bench_media_decode"
+path = "src/bin/bench_media_decode.rs"
+
+[[bin]]
+name = "bench_media_resample"
+path = "src/bin/bench_media_resample.rs"
+
+[[bin]]
+name = "bench_jpeg_decode"
+path = "src/bin/bench_jpeg_decode.rs"
+
+[[bin]]
+name = "bench_encoder_attn"
+path = "src/bin/bench_encoder_attn.rs"
+
+[[bin]]
+name = "tessl_whisper"
+path = "src/bin/tessl_whisper.rs"
+
+[[bin]]
+name = "bench_whisper"
+path = "src/bin/bench_whisper.rs"

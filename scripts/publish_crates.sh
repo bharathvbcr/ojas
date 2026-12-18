@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
-# Ordered packaging and crates.io publishing helper for the 22 publishable
-# crates in the ojas workspace.
+# Ordered packaging and crates.io publishing helper for the 25 publishable
+# crates in the ojas monorepo workspace (`gusset`, `tessl`, and 23 `ojas*`
+# crates).
 #
-# Internal helper crates (`ojas-test-support`, `xtask`) declare `publish = false`
-# and are excluded from packaging and publishing.
+# Internal helper crates (`ojas-oracle`, `ojas-test-support`, `xtask`,
+# `numcheck`, `gusset-example`) declare `publish = false` and are excluded
+# from packaging and publishing.
 #
 # Modes:
 #   --package-only   Verify every publishable crate's manifest and packaged
 #                    tarball via `cargo package --workspace --no-verify` plus
 #                    full offline `cargo package` on the zero-internal-dep leaf
-#                    crates (`ojas-core`, `ojas-simd`, `ojas-kernelgen`).
+#                    crates (`gusset`, `ojas-core`, `ojas-simd`, `ojas-kernelgen`).
 #   --dry-run        Run `cargo publish --workspace --dry-run --no-verify`
-#                    across all 22 publishable crates in dependency order.
+#                    across all 25 publishable crates in dependency order.
 #   --publish        Publish each crate in topological order, skipping versions
 #                    already live on crates.io and waiting for index propagation.
 #
@@ -55,52 +57,65 @@ if [ -z "$MODE" ]; then
   exit 2
 fi
 
-# Topological publish order for all 22 publishable crates in the workspace.
+# Topological publish order for all 25 publishable crates in the monorepo.
 CRATES=(
+  gusset
   ojas-core
   ojas-kernelgen
   ojas-simd
-  ojas-cluster
-  ojas-cpu
   ojas-device
   ojas-io
   ojas-kernels
-  ojas-autograd
   ojas-data
-  ojas-hip
-  ojas-oracle
-  ojas-train
-  ojas-wgpu
-  ojas-model
+  ojas-cpu
+  ojas-autograd
   ojas-nn
   ojas-dist
+  ojas-calibrate
+  ojas-wgpu
+  ojas-hip
+  ojas-train
   ojas-infer
+  ojas-model
+  tessl
+  ojas-metal
+  ojas-cluster
   ojas-qwen35
   ojas
   ojas-capi
   ojas-gusset-engine
 )
 
-# Leaf crates with zero internal ojas-* dependencies (can run full verified
-# `cargo package` even before any ojas crate is published to crates.io).
+# Unpublished internal workspace members (`publish = false`).
+EXCLUDED_CRATES=(
+  --exclude ojas-oracle
+  --exclude ojas-test-support
+  --exclude xtask
+  --exclude numcheck
+  --exclude gusset-example
+)
+
+# Leaf crates with zero internal workspace dependencies (can run full verified
+# `cargo package` even before any workspace crate is published to crates.io).
 LEAF_CRATES=(
+  gusset
   ojas-core
   ojas-simd
   ojas-kernelgen
 )
 
-VERSION="$(awk '/^\[package\]/{f=1;next} /^\[/{f=0} f && /^version =/{gsub(/"/, "", $3); print $3; exit}' ojas/Cargo.toml)"
-if [ -z "$VERSION" ]; then
-  echo "ERROR: could not read package.version from ojas/Cargo.toml" >&2
-  exit 1
-fi
+crate_version() {
+  local crate="$1"
+  cargo metadata --no-deps --format-version 1 \
+    | python3 -c 'import json, sys; name = sys.argv[1]; pkgs = json.load(sys.stdin)["packages"]; print(next(p["version"] for p in pkgs if p["name"] == name))' "$crate"
+}
 
-echo "==> ojas crates.io release helper (mode=${MODE}, version=${VERSION}, crates=${#CRATES[@]})"
+echo "==> ojas crates.io release helper (mode=${MODE}, crates=${#CRATES[@]})"
 
 case "$MODE" in
   --package-only)
     cargo package --workspace \
-      --exclude ojas-test-support --exclude xtask \
+      "${EXCLUDED_CRATES[@]}" \
       --no-verify $ALLOW_DIRTY "${EXTRA_ARGS[@]}"
     for crate in "${LEAF_CRATES[@]}"; do
       echo "--> [$crate] cargo package (full offline verify)"
@@ -111,23 +126,24 @@ case "$MODE" in
 
   --dry-run)
     cargo publish --workspace \
-      --exclude ojas-test-support --exclude xtask \
+      "${EXCLUDED_CRATES[@]}" \
       --dry-run --no-verify $ALLOW_DIRTY "${EXTRA_ARGS[@]}"
     echo "==> dry-run completed for all ${#CRATES[@]} crates"
     ;;
 
   --publish)
     for crate in "${CRATES[@]}"; do
-      echo "--> [$crate] checking crates.io for ${crate}==${VERSION}"
-      if cargo info "${crate}@${VERSION}" >/dev/null 2>&1; then
-        echo "    already published at ${VERSION}; skipping"
+      ver="$(crate_version "$crate")"
+      echo "--> [$crate] checking crates.io for ${crate}==${ver}"
+      if cargo info "${crate}@${ver}" >/dev/null 2>&1; then
+        echo "    already published at ${ver}; skipping"
         continue
       fi
-      echo "--> [$crate] publishing ${crate} ${VERSION}"
+      echo "--> [$crate] publishing ${crate} ${ver}"
       cargo publish -p "$crate" "${EXTRA_ARGS[@]}"
       echo "    waiting 25s for crates.io index propagation..."
       sleep 25
     done
-    echo "==> published all ${#CRATES[@]} crates at version ${VERSION}"
+    echo "==> published all ${#CRATES[@]} crates"
     ;;
 esac

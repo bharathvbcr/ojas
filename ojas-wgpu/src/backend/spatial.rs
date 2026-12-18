@@ -1,15 +1,16 @@
 //! Spatial (2D vision + interleaved RoPE) ops on `WgpuBackend`.
 //! Every backward pass is gather-only (zero float atomics).
 
-use ojas_core::{
+use ojas_core::backend_contract::refuse_bf16_pointwise;
+use ojas_core::spatial::{
     avg_pool2d_backward_dims, avg_pool2d_forward_dims, conv2d_backward_dims, conv2d_forward_dims,
     conv_transpose2d_backward_dims, conv_transpose2d_forward_dims,
     interpolate_bilinear_backward_dims, interpolate_bilinear_forward_dims,
-    max_pool2d_backward_dims, max_pool2d_forward_dims, refuse_bf16_pointwise,
-    rope_interleaved_backward_dims, rope_interleaved_forward_dims, BilinearDims, Conv2dDims,
-    Conv2dParams, ConvGrad, ConvTranspose2dDims, ConvTranspose2dParams, InterleavedRopeDims,
-    MaxPool2dDims, OjasError, Tensor,
+    max_pool2d_backward_dims, max_pool2d_forward_dims, rope_interleaved_backward_dims,
+    rope_interleaved_forward_dims, BilinearDims, Conv2dDims, ConvTranspose2dDims,
+    InterleavedRopeDims, MaxPool2dDims,
 };
+use ojas_core::{Conv2dParams, ConvGrad, ConvTranspose2dParams, OjasError, Tensor};
 use ojas_kernels::WgslModule;
 
 use super::{
@@ -210,6 +211,66 @@ impl WgpuBackend {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn conv_geometry_words(
+        op: Op,
+        batch: usize,
+        channels: usize,
+        in_hw: [usize; 2],
+        out_hw: [usize; 2],
+        kernel: [usize; 2],
+        stride: [usize; 2],
+        padding: [usize; 2],
+    ) -> Result<[u32; 12], OjasError> {
+        Ok([
+            u(op, batch)?,
+            u(op, channels)?,
+            u(op, in_hw[0])?,
+            u(op, in_hw[1])?,
+            u(op, out_hw[0])?,
+            u(op, out_hw[1])?,
+            u(op, kernel[0])?,
+            u(op, kernel[1])?,
+            u(op, stride[0])?,
+            u(op, stride[1])?,
+            u(op, padding[0])?,
+            u(op, padding[1])?,
+        ])
+    }
+
+    fn conv_words_with_bias(words: [u32; 12], has_bias: bool) -> [u32; 13] {
+        let mut out = [0u32; 13];
+        out[..12].copy_from_slice(&words);
+        out[12] = u32::from(has_bias);
+        out
+    }
+
+    fn conv2d_words(op: Op, d: &Conv2dDims) -> Result<[u32; 12], OjasError> {
+        Self::conv_geometry_words(
+            op,
+            d.batch,
+            d.in_channels,
+            [d.height, d.width],
+            [d.out_height, d.out_width],
+            d.kernel,
+            d.params.stride,
+            d.params.padding,
+        )
+    }
+
+    fn conv_transpose2d_words(op: Op, d: &ConvTranspose2dDims) -> Result<[u32; 12], OjasError> {
+        Self::conv_geometry_words(
+            op,
+            d.batch,
+            d.out_channels,
+            [d.out_height, d.out_width],
+            [d.height, d.width],
+            d.kernel,
+            d.params.stride,
+            d.params.padding,
+        )
+    }
+
     pub(super) fn conv2d_forward_impl(
         &self,
         input: &Tensor,
@@ -251,26 +312,8 @@ impl WgpuBackend {
                 Some(b) => b,
                 None => &wb,
             };
-            job.dispatch(
-                &DWCONV_FWD,
-                &[
-                    u(op, d.batch)?,
-                    u(op, d.in_channels)?,
-                    u(op, d.height)?,
-                    u(op, d.width)?,
-                    u(op, d.out_height)?,
-                    u(op, d.out_width)?,
-                    u(op, d.kernel[0])?,
-                    u(op, d.kernel[1])?,
-                    u(op, d.params.stride[0])?,
-                    u(op, d.params.stride[1])?,
-                    u(op, d.params.padding[0])?,
-                    u(op, d.params.padding[1])?,
-                    u32::from(bv.is_some()),
-                ],
-                &[&xb, &wb, b_ref, &yb],
-                grid,
-            )?;
+            let words = Self::conv_words_with_bias(Self::conv2d_words(op, &d)?, bv.is_some());
+            job.dispatch(&DWCONV_FWD, &words, &[&xb, &wb, b_ref, &yb], grid)?;
             job.commit()?;
             return Ok(y);
         }
@@ -294,25 +337,8 @@ impl WgpuBackend {
             self.check_finite_f32(op, &mut job, &xv, &xb)?;
         }
         let col = job.scratch((col_elems as u64) * 4)?;
-        job.dispatch(
-            &IM2COL,
-            &[
-                u(op, d.batch)?,
-                u(op, d.in_channels)?,
-                u(op, d.height)?,
-                u(op, d.width)?,
-                u(op, d.out_height)?,
-                u(op, d.out_width)?,
-                u(op, d.kernel[0])?,
-                u(op, d.kernel[1])?,
-                u(op, d.params.stride[0])?,
-                u(op, d.params.stride[1])?,
-                u(op, d.params.padding[0])?,
-                u(op, d.params.padding[1])?,
-            ],
-            &[&xb, &col],
-            self.lanes(col_elems)?,
-        )?;
+        let words = Self::conv2d_words(op, &d)?;
+        job.dispatch(&IM2COL, &words, &[&xb, &col], self.lanes(col_elems)?)?;
         let y_npc = job.scratch((out_elems as u64) * 4)?;
         self.gemm(
             op,
@@ -367,71 +393,17 @@ impl WgpuBackend {
             d.params.padding,
         );
 
-        if depthwise {
-            let (gx, gxb) = self.out(op, xv.shape())?;
-            let (gw, gwb) = self.out(op, wv.shape())?;
-            let gbias = if bv.is_some() {
-                Some(self.out(op, &[d.out_channels])?)
-            } else {
-                None
-            };
-            let mut job = self.job(op);
-            let xb = bind(op, &mut job, &xv)?;
-            let wb = bind(op, &mut job, &wv)?;
-            let dy = bind(op, &mut job, &gv)?;
-            if input_partial {
-                self.check_finite_f32(op, &mut job, &xv, &xb)?;
-            }
-            if let Some(b) = &bv {
-                let bb = bind(op, &mut job, b)?;
-                self.check_finite(op, &mut job, &bb, d.out_channels)?;
-            }
-            let words = [
-                u(op, d.batch)?,
-                u(op, d.in_channels)?,
-                u(op, d.height)?,
-                u(op, d.width)?,
-                u(op, d.out_height)?,
-                u(op, d.out_width)?,
-                u(op, d.kernel[0])?,
-                u(op, d.kernel[1])?,
-                u(op, d.params.stride[0])?,
-                u(op, d.params.stride[1])?,
-                u(op, d.params.padding[0])?,
-                u(op, d.params.padding[1])?,
-            ];
-            job.dispatch(
-                &DWCONV_BWD_DX,
-                &words,
-                &[&dy, &wb, &gxb],
-                self.lanes(xv.elems)?,
-            )?;
-            job.dispatch(
-                &DWCONV_BWD_DW,
-                &words,
-                &[&xb, &dy, &gwb],
-                self.groups(wv.elems)?,
-            )?;
-            let bias_out = if let Some((gb_t, gb_b)) = gbias {
-                self.chan_sum_into(op, &mut job, &dy, &gb_b, d.batch, d.out_channels, p)?;
-                Some(gb_t)
-            } else {
-                None
-            };
-            job.commit()?;
-            return Ok(ConvGrad {
-                input: gx,
-                weight: gw,
-                bias: bias_out,
-            });
-        }
+        let standard_dims = if depthwise {
+            None
+        } else {
+            let m = product(op, &[d.batch, p])?;
+            let k_dim = product(op, &[d.in_channels, d.kernel[0], d.kernel[1]])?;
+            let col_elems = product(op, &[m, k_dim])?;
+            self.fits(op, col_elems)?;
+            self.fits(op, gv.elems)?;
+            Some((m, k_dim, col_elems))
+        };
 
-        // Standard conv2d backward (groups == 1): gather-only col2im + GEMMs.
-        let m = product(op, &[d.batch, p])?;
-        let k_dim = product(op, &[d.in_channels, d.kernel[0], d.kernel[1]])?;
-        let col_elems = product(op, &[m, k_dim])?;
-        self.fits(op, col_elems)?;
-        self.fits(op, gv.elems)?;
         let (gx, gxb) = self.out(op, xv.shape())?;
         let (gw, gwb) = self.out(op, wv.shape())?;
         let gbias = if bv.is_some() {
@@ -450,72 +422,64 @@ impl WgpuBackend {
             let bb = bind(op, &mut job, b)?;
             self.check_finite(op, &mut job, &bb, d.out_channels)?;
         }
-        let dy_npc = job.scratch((gv.elems as u64) * 4)?;
-        job.dispatch(
-            &NPC_FROM_NCHW,
-            &[u(op, d.batch)?, u(op, d.out_channels)?, u(op, p)?],
-            &[&dy, &dy_npc],
-            self.lanes(gv.elems)?,
-        )?;
-        let col = job.scratch((col_elems as u64) * 4)?;
-        let conv_words = [
-            u(op, d.batch)?,
-            u(op, d.in_channels)?,
-            u(op, d.height)?,
-            u(op, d.width)?,
-            u(op, d.out_height)?,
-            u(op, d.out_width)?,
-            u(op, d.kernel[0])?,
-            u(op, d.kernel[1])?,
-            u(op, d.params.stride[0])?,
-            u(op, d.params.stride[1])?,
-            u(op, d.params.padding[0])?,
-            u(op, d.params.padding[1])?,
-        ];
-        job.dispatch(&IM2COL, &conv_words, &[&xb, &col], self.lanes(col_elems)?)?;
-        // dW [Cout, K] = dy_npc [M, Cout]^T @ col [M, K]
-        self.gemm(
-            op,
-            &mut job,
-            Mm::Tn,
-            &dy_npc,
-            &col,
-            &gwb,
-            (d.out_channels, k_dim, m),
-            [1, d.out_channels, k_dim, 1],
-        )?;
-        // dcol [M, K] = dy_npc [M, Cout] @ W [Cout, K] (reuse `col` scratch)
-        self.gemm(
-            op,
-            &mut job,
-            Mm::Nn,
-            &dy_npc,
-            &wb,
-            &col,
-            (m, k_dim, d.out_channels),
-            [d.out_channels, 1, k_dim, 1],
-        )?;
-        let col2im_words = [
-            conv_words[0],
-            conv_words[1],
-            conv_words[2],
-            conv_words[3],
-            conv_words[4],
-            conv_words[5],
-            conv_words[6],
-            conv_words[7],
-            conv_words[8],
-            conv_words[9],
-            conv_words[10],
-            conv_words[11],
-            0,
-        ];
-        job.dispatch(
-            &COL2IM,
-            &col2im_words,
-            &[&col, &wb, &gxb],
-            self.lanes(xv.elems)?,
-        )?;
+
+        if let Some((m, k_dim, col_elems)) = standard_dims {
+            // Standard conv2d backward (groups == 1): gather-only col2im + GEMMs.
+            let dy_npc = job.scratch((gv.elems as u64) * 4)?;
+            job.dispatch(
+                &NPC_FROM_NCHW,
+                &[u(op, d.batch)?, u(op, d.out_channels)?, u(op, p)?],
+                &[&dy, &dy_npc],
+                self.lanes(gv.elems)?,
+            )?;
+            let col = job.scratch((col_elems as u64) * 4)?;
+            let conv_words = Self::conv2d_words(op, &d)?;
+            job.dispatch(&IM2COL, &conv_words, &[&xb, &col], self.lanes(col_elems)?)?;
+            // dW [Cout, K] = dy_npc [M, Cout]^T @ col [M, K]
+            self.gemm(
+                op,
+                &mut job,
+                Mm::Tn,
+                &dy_npc,
+                &col,
+                &gwb,
+                (d.out_channels, k_dim, m),
+                [1, d.out_channels, k_dim, 1],
+            )?;
+            // dcol [M, K] = dy_npc [M, Cout] @ W [Cout, K] (reuse `col` scratch)
+            self.gemm(
+                op,
+                &mut job,
+                Mm::Nn,
+                &dy_npc,
+                &wb,
+                &col,
+                (m, k_dim, d.out_channels),
+                [d.out_channels, 1, k_dim, 1],
+            )?;
+            let col2im_words = Self::conv_words_with_bias(conv_words, false);
+            job.dispatch(
+                &COL2IM,
+                &col2im_words,
+                &[&col, &wb, &gxb],
+                self.lanes(xv.elems)?,
+            )?;
+        } else {
+            let words = Self::conv2d_words(op, &d)?;
+            job.dispatch(
+                &DWCONV_BWD_DX,
+                &words,
+                &[&dy, &wb, &gxb],
+                self.lanes(xv.elems)?,
+            )?;
+            job.dispatch(
+                &DWCONV_BWD_DW,
+                &words,
+                &[&xb, &dy, &gwb],
+                self.groups(wv.elems)?,
+            )?;
+        }
+
         let bias_out = if let Some((gb_t, gb_b)) = gbias {
             self.chan_sum_into(op, &mut job, &dy, &gb_b, d.batch, d.out_channels, p)?;
             Some(gb_t)
@@ -582,26 +546,8 @@ impl WgpuBackend {
             None => &wb,
         };
         // Gather-only col2im into [N, Cout, Oh, Ow] with optional bias!
-        job.dispatch(
-            &COL2IM,
-            &[
-                u(op, d.batch)?,
-                u(op, d.out_channels)?,
-                u(op, d.out_height)?,
-                u(op, d.out_width)?,
-                u(op, d.height)?,
-                u(op, d.width)?,
-                u(op, d.kernel[0])?,
-                u(op, d.kernel[1])?,
-                u(op, d.params.stride[0])?,
-                u(op, d.params.stride[1])?,
-                u(op, d.params.padding[0])?,
-                u(op, d.params.padding[1])?,
-                u32::from(bv.is_some()),
-            ],
-            &[&col, b_ref, &yb],
-            self.lanes(out_elems)?,
-        )?;
+        let words = Self::conv_words_with_bias(Self::conv_transpose2d_words(op, &d)?, bv.is_some());
+        job.dispatch(&COL2IM, &words, &[&col, b_ref, &yb], self.lanes(out_elems)?)?;
         job.commit()?;
         Ok(y)
     }
@@ -652,25 +598,8 @@ impl WgpuBackend {
         }
         // dy_col [N*H*W, Cout*Kh*Kw] = im2col(dy [N, Cout, Oh, Ow])
         let dy_col = job.scratch((col_elems as u64) * 4)?;
-        job.dispatch(
-            &IM2COL,
-            &[
-                u(op, d.batch)?,
-                u(op, d.out_channels)?,
-                u(op, d.out_height)?,
-                u(op, d.out_width)?,
-                u(op, d.height)?,
-                u(op, d.width)?,
-                u(op, d.kernel[0])?,
-                u(op, d.kernel[1])?,
-                u(op, d.params.stride[0])?,
-                u(op, d.params.stride[1])?,
-                u(op, d.params.padding[0])?,
-                u(op, d.params.padding[1])?,
-            ],
-            &[&dy, &dy_col],
-            self.lanes(col_elems)?,
-        )?;
+        let words = Self::conv_transpose2d_words(op, &d)?;
+        job.dispatch(&IM2COL, &words, &[&dy, &dy_col], self.lanes(col_elems)?)?;
         // dx_npc [N*H*W, Cin] = dy_col [M, K] @ W [Cin, K]^T
         let dx_npc = job.scratch((xv.elems as u64) * 4)?;
         self.gemm(

@@ -16,6 +16,10 @@ use ojas_core::{
     MuonNs5Config, Numerics, OjasError, RmspropConfig, SgdConfig, Tensor, BACKEND_OP_METHODS,
 };
 use ojas_cpu::CpuBackend;
+use ojas_metal::{
+    Conv2dTensorOps, MetalBackend, MetalNumerics, METAL_EXACT_OPS,
+    METAL_STRICT_EXACT_SUPPORTED_OPS, METAL_SUPPORTED_OPS,
+};
 use ojas_test_support::skip::{open_or_skip, Gpu};
 use ojas_wgpu::WgpuBackend;
 
@@ -593,6 +597,125 @@ fn cpu_capabilities_conform_in_fast_and_exact() {
     );
 }
 
+/// Every trait `op` method [`MetalBackend`] leaves at a refusing trait
+/// default, in trait order.
+const METAL_REFUSED_OPS: &[&str] = &[
+    "execute_ir",
+    "adam_step_batch",
+    "rmsprop_step_batch",
+    "adagrad_step",
+    "adagrad_step_batch",
+    "grad_scaler_unscale_check",
+    "sgd_step",
+    "adam_step",
+    "rmsprop_step",
+    "broadcast_sub_forward",
+    "broadcast_sub_backward",
+    "broadcast_div_forward",
+    "broadcast_div_backward",
+    "abs_forward",
+    "abs_backward",
+    "neg_forward",
+    "neg_backward",
+    "clamp_forward",
+    "clamp_backward",
+    "reduce_max",
+    "reduce_max_backward",
+    "reduce_min",
+    "reduce_min_backward",
+    "log_softmax_forward",
+    "log_softmax_backward",
+    "matmul_forward",
+    "matmul_backward",
+    "bce_loss_forward",
+    "bce_loss_backward",
+    "bce_with_logits_forward",
+    "bce_with_logits_backward",
+    "kl_div_forward",
+    "kl_div_backward",
+    "nll_loss_forward",
+    "nll_loss_backward",
+    "paged_kv_cache_write",
+    "paged_attention_forward",
+    "cast_f16",
+    "to_f16",
+    "cast_fp8_e4m3",
+    "cast_fp8_e5m2",
+    "to_fp8_e4m3",
+    "to_fp8_e5m2",
+];
+
+#[test]
+fn metal_capabilities_reflect_partial_exact_contract() {
+    let fast = MetalBackend::capabilities_for(Numerics::Fast, Conv2dTensorOps::Off);
+    assert_capabilities_valid("MetalBackend(Fast)", Numerics::Fast, fast);
+    assert!(fast.exact_ops.is_empty());
+    // Metal refuses exactly the trait defaults that refuse: `group_norm_backward`
+    // and the elementwise math and regression loss ops it has no kernel for.
+    let refused: Vec<&str> = BACKEND_OP_METHODS
+        .iter()
+        .copied()
+        .filter(|op| !fast.supports(op))
+        .collect();
+    assert_eq!(refused, METAL_REFUSED_OPS);
+    assert_eq!(
+        fast.supported_ops.len(),
+        BACKEND_OP_METHODS.len() - METAL_REFUSED_OPS.len()
+    );
+    assert_eq!(fast.supported_ops, METAL_SUPPORTED_OPS);
+
+    let exact_im2col = MetalBackend::capabilities_for(Numerics::Exact, Conv2dTensorOps::Off);
+    assert_capabilities_valid(
+        "MetalBackend(Exact, Conv2dTensorOps::Off)",
+        Numerics::Exact,
+        exact_im2col,
+    );
+    assert_eq!(exact_im2col.supported_ops, METAL_STRICT_EXACT_SUPPORTED_OPS);
+    assert_eq!(exact_im2col.exact_ops, METAL_EXACT_OPS);
+    assert!(exact_im2col.supports_exact("linear_forward"));
+    assert!(exact_im2col.supports_exact("linear_backward"));
+    assert!(exact_im2col.supports_exact("linear_backward_input"));
+    assert!(exact_im2col.supports_exact("linear_backward_weight"));
+    assert!(exact_im2col.supports_exact("linear_bias_forward"));
+    assert!(exact_im2col.supports_exact("conv2d_forward"));
+    assert!(!exact_im2col.supports("rms_norm_forward"));
+    assert!(!exact_im2col.supports_exact("rms_norm_forward"));
+    assert!(!exact_im2col.supports_exact("causal_sdpa_forward"));
+    assert!(!exact_im2col.supports_exact("adamw_step"));
+
+    let exact_tops = MetalBackend::capabilities_for(Numerics::Exact, Conv2dTensorOps::F32);
+    assert_capabilities_valid(
+        "MetalBackend(Exact, Conv2dTensorOps::F32)",
+        Numerics::Exact,
+        exact_tops,
+    );
+    assert_eq!(exact_tops.supported_ops, METAL_STRICT_EXACT_SUPPORTED_OPS);
+    assert!(exact_tops.supports_exact("linear_forward"));
+    assert!(!exact_tops.supports_exact("conv2d_forward"));
+
+    // Explicit partial fixed-order GEMM mode reports Numerics::Fast and empty exact_ops.
+    let partial =
+        MetalBackend::capabilities_for_mode(MetalNumerics::FixedOrderGemm, Conv2dTensorOps::Off);
+    assert_capabilities_valid("MetalBackend(FixedOrderGemm)", Numerics::Fast, partial);
+    assert_eq!(partial.supported_ops, METAL_SUPPORTED_OPS);
+    assert!(partial.exact_ops.is_empty());
+
+    // Preflight helper check: in strict Exact mode, non-exact compute ops are unsupported.
+    let required = ["linear_forward", "rms_norm_forward", "group_norm_backward"];
+    assert_eq!(
+        exact_im2col.unsupported_ops(&required),
+        vec!["rms_norm_forward", "group_norm_backward"]
+    );
+    assert_eq!(
+        exact_im2col.unsupported_ops(&["linear_forward", "hypothetical_op"]),
+        vec!["hypothetical_op"]
+    );
+    assert_eq!(
+        exact_im2col.non_exact_ops(&required),
+        vec!["rms_norm_forward", "group_norm_backward"]
+    );
+}
+
 #[test]
 fn wgpu_capabilities_conform() {
     assert_capabilities_valid(
@@ -629,6 +752,21 @@ fn coverage_summary_matrix() {
             "CpuBackend (Fast)",
             Numerics::Fast,
             CpuBackend::capabilities_for(Numerics::Fast),
+        ),
+        (
+            "MetalBackend (Exact, Conv2dTensorOps::Off)",
+            Numerics::Exact,
+            MetalBackend::capabilities_for(Numerics::Exact, Conv2dTensorOps::Off),
+        ),
+        (
+            "MetalBackend (Exact, Conv2dTensorOps::F32)",
+            Numerics::Exact,
+            MetalBackend::capabilities_for(Numerics::Exact, Conv2dTensorOps::F32),
+        ),
+        (
+            "MetalBackend (Fast)",
+            Numerics::Fast,
+            MetalBackend::capabilities_for(Numerics::Fast, Conv2dTensorOps::Off),
         ),
         (
             "WgpuBackend (Fast)",

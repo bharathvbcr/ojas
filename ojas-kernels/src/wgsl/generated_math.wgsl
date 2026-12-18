@@ -93,6 +93,104 @@ let top24 = z.y >> 8u;
 return f32(top24) / 16777216.0;
 }
 
+// Extended-range float: value = m * 2^e, with |m| in [1, 2) for finite non-zero values.
+struct GenWideFloat {
+m: f32,
+e: i32,
+}
+
+fn gen_wide_normalize(m: f32, e: i32) -> GenWideFloat {
+let u = bitcast<u32>(m);
+let exp_bits = u & 0x7f800000u;
+if (exp_bits == 0x7f800000u || (u & 0x7fffffffu) == 0u) {
+return GenWideFloat(m, 0);
+}
+if (exp_bits == 0u) {
+let u2 = bitcast<u32>(m * 16777216.0);
+let de = i32((u2 >> 23u) & 0xffu) - 127 - 24;
+let mn = bitcast<f32>((u2 & 0x807fffffu) | 0x3f800000u);
+return GenWideFloat(mn, e + de);
+}
+let de = i32((u >> 23u) & 0xffu) - 127;
+let mn = bitcast<f32>((u & 0x807fffffu) | 0x3f800000u);
+return GenWideFloat(mn, e + de);
+}
+
+fn gen_wide_from_f32(x: f32) -> GenWideFloat {
+return gen_wide_normalize(x, 0);
+}
+
+fn gen_wide_neg(a: GenWideFloat) -> GenWideFloat {
+return GenWideFloat(-a.m, a.e);
+}
+
+fn gen_wide_abs(a: GenWideFloat) -> GenWideFloat {
+return GenWideFloat(abs(a.m), a.e);
+}
+
+fn gen_wide_add(a_in: GenWideFloat, b_in: GenWideFloat) -> GenWideFloat {
+var a = a_in;
+var b = b_in;
+let ua = bitcast<u32>(a.m);
+let ub = bitcast<u32>(b.m);
+if ((ua & 0x7f800000u) == 0x7f800000u || (ub & 0x7f800000u) == 0x7f800000u) {
+return GenWideFloat(a.m + b.m, 0);
+}
+if ((ua & 0x7fffffffu) == 0u) {
+if ((ub & 0x7fffffffu) == 0u) { return GenWideFloat(a.m + b.m, 0); }
+return b;
+}
+if ((ub & 0x7fffffffu) == 0u) { return a; }
+if (a.e < b.e) {
+let tmp = a;
+a = b;
+b = tmp;
+}
+let diff = a.e - b.e;
+if (diff > 26) { return a; }
+let scale = bitcast<f32>(u32(127 - diff) << 23u);
+return gen_wide_normalize(a.m + b.m * scale, a.e);
+}
+
+fn gen_wide_sub(a: GenWideFloat, b: GenWideFloat) -> GenWideFloat {
+return gen_wide_add(a, gen_wide_neg(b));
+}
+
+fn gen_wide_mul(a: GenWideFloat, b: GenWideFloat) -> GenWideFloat {
+return gen_wide_normalize(a.m * b.m, a.e + b.e);
+}
+
+fn gen_wide_div(a: GenWideFloat, b: GenWideFloat) -> GenWideFloat {
+return gen_wide_normalize(a.m / b.m, a.e - b.e);
+}
+
+fn gen_wide_select(f: GenWideFloat, t: GenWideFloat, c: bool) -> GenWideFloat {
+if (c) { return t; }
+return f;
+}
+
+fn gen_wide_to_f32(a: GenWideFloat) -> f32 {
+let u = bitcast<u32>(a.m);
+let exp_bits = u & 0x7f800000u;
+if (exp_bits == 0x7f800000u || (u & 0x7fffffffu) == 0u) {
+return a.m;
+}
+let sign_bit = u & 0x80000000u;
+if (a.e > 127) {
+return bitcast<f32>(sign_bit | 0x7f800000u);
+}
+if (a.e >= -126) {
+let biased = u32(a.e + 127) << 23u;
+return bitcast<f32>((u & 0x807fffffu) | biased);
+}
+if (a.e >= -150) {
+let shift = a.e + 126;
+let scaled = bitcast<f32>((u & 0x807fffffu) | (u32(127 + shift) << 23u));
+return scaled * bitcast<f32>(0x00800000u);
+}
+return bitcast<f32>(sign_bit);
+}
+
 // sub_forward: Elementwise subtraction y = a - b.
 @compute @workgroup_size(256, 1, 1)
 fn gen_sub_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
@@ -151,8 +249,11 @@ fn gen_div_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw
     report(b);
     report(g);
     let zero_b = (b == 0.0);
-    let ga = select((g / b), gen_nan(), zero_b);
-    let gb = select((((-(g)) * a) / (b * b)), gen_nan(), zero_b);
+    let aw = gen_wide_from_f32(a);
+    let bw = gen_wide_from_f32(b);
+    let gw = gen_wide_from_f32(g);
+    let ga = select(gen_wide_to_f32(gen_wide_div(gw, bw)), gen_nan(), zero_b);
+    let gb = select(gen_wide_to_f32(gen_wide_div(gen_wide_mul(gen_wide_neg(gw), aw), gen_wide_mul(bw, bw))), gen_nan(), zero_b);
     let _y0_v = ga;
     report(_y0_v);
     y0[i] = _y0_v;
@@ -183,7 +284,10 @@ fn gen_pow_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw
     let e = pf(1u);
     report(x);
     report(g);
-    let dx = select(select(select(((g * e) * gen_pow(x, (e - 1.0))), ((2.0 * x) * g), (e == 2.0)), g, (e == 1.0)), 0.0, (e == 0.0));
+    let xw = gen_wide_from_f32(x);
+    let gw = gen_wide_from_f32(g);
+    let ew = gen_wide_from_f32(e);
+    let dx = select(select(select(gen_wide_to_f32(gen_wide_mul(gen_wide_mul(gw, ew), gen_wide_from_f32(gen_pow(x, (e - 1.0))))), gen_wide_to_f32(gen_wide_mul(gen_wide_mul(gen_wide_from_f32(2.0), xw), gw)), (e == 2.0)), g, (e == 1.0)), 0.0, (e == 0.0));
     let _y0_v = dx;
     report(_y0_v);
     y0[i] = _y0_v;
@@ -211,7 +315,7 @@ fn gen_sqrt_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) n
     let g = x1[i];
     report(y);
     report(g);
-    let dx = select((g / (2.0 * y)), gen_nan(), (y <= 0.0));
+    let dx = select(gen_wide_to_f32(gen_wide_div(gen_wide_from_f32(g), gen_wide_mul(gen_wide_from_f32(2.0), gen_wide_from_f32(y)))), gen_nan(), (y <= 0.0));
     let _y0_v = dx;
     report(_y0_v);
     y0[i] = _y0_v;

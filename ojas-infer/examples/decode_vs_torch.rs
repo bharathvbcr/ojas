@@ -62,6 +62,18 @@ fn main() {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn metal() -> Result<(), String> {
-    Err("the metal lane now lives in the external ojas-metal crate (tessl)".into())
+    let be = ojas_metal::MetalBackend::new(Budget::new(BUDGET))
+        .unwrap_or_else(|e| fail("MetalBackend::new", e));
+    let device = format!(
+        "{{\"backend\":\"MetalBackend\",\"adapter\":{}}}",
+        rows::json_string(be.device_name())
+    );
+    rows::main_rows(&be, "ojas-metal", &device, decode::run_device)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn metal() -> Result<(), String> {
+    Err("the metal lane runs on macOS only".into())
 }

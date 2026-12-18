@@ -101,7 +101,7 @@ fn token_bin(len: usize, vocab: u32) -> TokenBin {
 
 fn row<B: Backend>(backend: B, a: &Args) -> R<String> {
     let spec = ModelSpec::nanolab_124m();
-    let schedule = LrSchedule::Cosine(CosineSchedule::new(1, 1000)?);
+    let schedule = LrSchedule::from(CosineSchedule::new(1, 1000)?);
     let mut cfg = TrainConfig::nanolab(a.batch, a.seq, 1, 1337, schedule);
     cfg.autocast = a.mode;
     cfg.activations = a.activations;
@@ -164,6 +164,8 @@ fn run(a: &Args) -> R<String> {
             ojas_wgpu::WgpuBackend::open(budget).map_err(|e| fail(format!("wgpu: {e}")))?,
             a,
         ),
+        #[cfg(target_os = "macos")]
+        "metal" => row(ojas_metal::MetalBackend::new(budget)?, a),
         other => Err(fail(format!("backend {other} is not built here"))),
     }
 }

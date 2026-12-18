@@ -12,7 +12,13 @@ use syn::{Expr, ImplItem, Item, Lit, Stmt, TraitItem, Type};
 
 use crate::json;
 
-const BACKEND_TRAITS: &[&str] = &["BackendCore", "BackendFloat", "BackendInt", "BackendModule"];
+const BACKEND_TRAITS: &[&str] = &[
+    "BackendCore",
+    "BackendFloat",
+    "BackendInt",
+    "BackendModule",
+    "BackendOptim",
+];
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct SiblingDep {
@@ -50,6 +56,12 @@ pub struct AttentionCaps {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub struct EnumInfo {
+    pub non_exhaustive: bool,
+    pub variants: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub struct Capabilities {
     pub schema_version: u32,
     pub siblings: Vec<SiblingDep>,
@@ -58,6 +70,8 @@ pub struct Capabilities {
     pub refusing_trait_defaults: Vec<String>,
     pub backends: Vec<BackendCoverage>,
     pub attention: AttentionCaps,
+    pub dtype: EnumInfo,
+    pub autocast_mode: EnumInfo,
 }
 
 impl Capabilities {
@@ -123,12 +137,22 @@ impl Capabilities {
                 self.attention.gqa_training_supported,
             );
 
+        let dtype_obj = JsonObj::new()
+            .with("non_exhaustive", self.dtype.non_exhaustive)
+            .with("variants", self.dtype.variants.clone());
+
+        let autocast_mode_obj = JsonObj::new()
+            .with("non_exhaustive", self.autocast_mode.non_exhaustive)
+            .with("variants", self.autocast_mode.variants.clone());
+
         JsonObj::new()
             .with("schema_version", self.schema_version)
             .with("siblings", siblings_arr)
             .with("extensions", extensions_arr)
             .with("backends", backends_obj)
             .with("attention", attn)
+            .with("dtype", dtype_obj)
+            .with("autocast_mode", autocast_mode_obj)
             .into()
     }
 
@@ -184,12 +208,6 @@ pub fn collect(repo_root: &Path) -> Result<Capabilities, String> {
     let mut backends = Vec::new();
     for (name, crate_name, rel_path, ty_name) in backend_specs {
         let path = canonical_root.join(rel_path);
-        if !path.is_file() {
-            if let Some(existing) = load_existing_backend_coverage(&canonical_root, name) {
-                backends.push(existing);
-            }
-            continue;
-        }
         let src = fs::read_to_string(&path)
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
         let ast = syn::parse_file(&src)
@@ -241,6 +259,20 @@ pub fn collect(repo_root: &Path) -> Result<Capabilities, String> {
         .map_err(|e| format!("failed to parse {}: {e}", spec_path.display()))?;
     let gqa_training_supported = parse_gqa_training_support(&spec_ast)?;
 
+    let dtype_path = canonical_root.join("ojas-core/src/dtype.rs");
+    let dtype_src = fs::read_to_string(&dtype_path)
+        .map_err(|e| format!("failed to read {}: {e}", dtype_path.display()))?;
+    let dtype_ast = syn::parse_file(&dtype_src)
+        .map_err(|e| format!("failed to parse {}: {e}", dtype_path.display()))?;
+    let dtype = parse_pub_enum(&dtype_ast, "DType")?;
+
+    let autocast_path = canonical_root.join("ojas-core/src/autocast.rs");
+    let autocast_src = fs::read_to_string(&autocast_path)
+        .map_err(|e| format!("failed to read {}: {e}", autocast_path.display()))?;
+    let autocast_ast = syn::parse_file(&autocast_src)
+        .map_err(|e| format!("failed to parse {}: {e}", autocast_path.display()))?;
+    let autocast_mode = parse_pub_enum(&autocast_ast, "AutocastMode")?;
+
     Ok(Capabilities {
         schema_version: 1,
         siblings,
@@ -254,36 +286,8 @@ pub fn collect(repo_root: &Path) -> Result<Capabilities, String> {
             wgpu_max_head_dim,
             gqa_training_supported,
         },
-    })
-}
-
-fn load_existing_backend_coverage(repo_root: &Path, name: &str) -> Option<BackendCoverage> {
-    let existing_path = repo_root.join("docs/data/capabilities.json");
-    let text = fs::read_to_string(existing_path).ok()?;
-    let root = ojas_io::parse_json(&text).ok()?;
-    let entry = root.get("backends")?.get("implementations")?.get(name)?;
-    let crate_name = entry.get("crate")?.as_str().ok()?.to_string();
-    let implemented = usize::try_from(entry.get("implemented")?.as_u64().ok()?).ok()?;
-    let trait_defaults = entry
-        .get("trait_defaults")?
-        .as_array()
-        .ok()?
-        .iter()
-        .map(|v| v.as_str().ok().map(String::from))
-        .collect::<Option<Vec<_>>>()?;
-    let refusing_defaults = entry
-        .get("refusing_defaults")?
-        .as_array()
-        .ok()?
-        .iter()
-        .map(|v| v.as_str().ok().map(String::from))
-        .collect::<Option<Vec<_>>>()?;
-    Some(BackendCoverage {
-        name: name.to_string(),
-        crate_name,
-        implemented,
-        trait_defaults,
-        refusing_defaults,
+        dtype,
+        autocast_mode,
     })
 }
 
@@ -639,6 +643,29 @@ fn block_calls_self_validate(block: &syn::Block) -> bool {
     })
 }
 
+pub fn parse_pub_enum(ast: &syn::File, enum_name: &str) -> Result<EnumInfo, String> {
+    for item in &ast.items {
+        if let Item::Enum(en) = item {
+            if en.ident == enum_name && matches!(en.vis, syn::Visibility::Public(_)) {
+                let non_exhaustive = en
+                    .attrs
+                    .iter()
+                    .any(|attr| attr.path().is_ident("non_exhaustive"));
+                let variants: Vec<String> =
+                    en.variants.iter().map(|v| v.ident.to_string()).collect();
+                if variants.is_empty() {
+                    return Err(format!("`pub enum {enum_name}` has no variants"));
+                }
+                return Ok(EnumInfo {
+                    non_exhaustive,
+                    variants,
+                });
+            }
+        }
+    }
+    Err(format!("could not find `pub enum {enum_name}`"))
+}
+
 fn quote_stmt_compact(stmt: &Stmt) -> String {
     use quote::ToTokens;
     let ts = stmt.to_token_stream();
@@ -707,6 +734,7 @@ mod tests {
             }
             pub trait BackendInt {}
             pub trait BackendModule {}
+            pub trait BackendOptim {}
 
             macro_rules! with_backend_methods {
                 ($cb:ident, $ctx:tt) => {
@@ -784,6 +812,34 @@ mod tests {
     }
 
     #[test]
+    fn parses_pub_enum_variants_and_non_exhaustive_attr() {
+        let src = r#"
+            #[derive(Clone, Copy, Debug)]
+            #[non_exhaustive]
+            pub enum DType {
+                F32,
+                Bf16,
+                U8,
+            }
+
+            pub enum AutocastMode {
+                Off,
+                Bf16,
+                F16,
+                Fp8,
+            }
+        "#;
+        let ast = syn::parse_file(src).unwrap();
+        let dtype = parse_pub_enum(&ast, "DType").unwrap();
+        assert!(dtype.non_exhaustive);
+        assert_eq!(dtype.variants, vec!["F32", "Bf16", "U8"]);
+
+        let mode = parse_pub_enum(&ast, "AutocastMode").unwrap();
+        assert!(!mode.non_exhaustive);
+        assert_eq!(mode.variants, vec!["Off", "Bf16", "F16", "Fp8"]);
+    }
+
+    #[test]
     fn json_output_is_deterministic_with_sorted_keys() {
         let caps = Capabilities {
             schema_version: 1,
@@ -798,17 +854,29 @@ mod tests {
                 wgpu_max_head_dim: 256,
                 gqa_training_supported: true,
             },
+            dtype: EnumInfo {
+                non_exhaustive: true,
+                variants: vec!["F32".to_string(), "Bf16".to_string()],
+            },
+            autocast_mode: EnumInfo {
+                non_exhaustive: false,
+                variants: vec!["Off".to_string(), "Bf16".to_string(), "Fp8".to_string()],
+            },
         };
         let a = caps.to_pretty_json();
         let b = caps.to_pretty_json();
         assert_eq!(a, b);
         let attention_pos = a.find("\"attention\"").unwrap();
+        let autocast_pos = a.find("\"autocast_mode\"").unwrap();
         let backends_pos = a.find("\"backends\"").unwrap();
+        let dtype_pos = a.find("\"dtype\"").unwrap();
         let extensions_pos = a.find("\"extensions\"").unwrap();
         let schema_pos = a.find("\"schema_version\"").unwrap();
         let siblings_pos = a.find("\"siblings\"").unwrap();
-        assert!(attention_pos < backends_pos);
-        assert!(backends_pos < extensions_pos);
+        assert!(attention_pos < autocast_pos);
+        assert!(autocast_pos < backends_pos);
+        assert!(backends_pos < dtype_pos);
+        assert!(dtype_pos < extensions_pos);
         assert!(extensions_pos < schema_pos);
         assert!(schema_pos < siblings_pos);
     }

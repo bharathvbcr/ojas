@@ -21,7 +21,8 @@
 
 use std::sync::OnceLock;
 
-use ojas_core::{
+use ojas_core::backend_contract::METAL_MAX_HEAD_DIM;
+use ojas_core::shapes::{
     accumulate_grad_dims, adamw_step_dims, attention_backward_dims, attention_forward_dims,
     attention_forward_saving_dims, cached_attention_dims, causal_conv1d_silu_backward_dims,
     causal_conv1d_silu_forward_dims, causal_sdpa_backward_dims, causal_sdpa_forward_dims,
@@ -36,11 +37,15 @@ use ojas_core::{
     rms_qk_norm_backward_dims, rms_qk_norm_forward_dims, rope_half_split_backward_dims,
     rope_half_split_forward_dims, rope_partial_backward_dims, rope_partial_forward_dims,
     sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims, silu_forward_dims,
-    value_residual_blend_backward_dims, value_residual_blend_forward_dims, AdamWConfig, AffineSpec,
-    AttentionOpts, Backend, BackendCore, BackendFloat, Budget, CeChunk, CeGrads, DType, GdnInputs,
-    MuonNs5Config, OjasError, Tensor, BACKEND_OP_METHODS, METAL_MAX_HEAD_DIM,
+    value_residual_blend_backward_dims, value_residual_blend_forward_dims,
+};
+use ojas_core::{
+    AdamWConfig, AffineSpec, AttentionOpts, Backend, BackendCore, BackendOptim, Budget, CeChunk,
+    CeGrads, DType, GdnInputs, MuonNs5Config, OjasError, Tensor, BACKEND_OP_METHODS,
 };
 use ojas_cpu::CpuBackend;
+#[cfg(target_os = "macos")]
+use ojas_metal::MetalBackend;
 use ojas_test_support::skip::{open_or_skip, Gpu};
 use ojas_wgpu::WgpuBackend;
 
@@ -1661,7 +1666,7 @@ fn assert_non_contiguous_view_reports_validator_error<B: Backend + ?Sized>(g: &B
     g.sync().unwrap();
 }
 
-/// D17: `ojas_core::permute_dims` refuses a zero axis, so an empty device
+/// D17: `ojas_core::shapes::permute_dims` refuses a zero axis, so an empty device
 /// view gets the validator's error before placement or dispatch.
 fn assert_permute_refuses_empty_device_view<B: Backend + ?Sized>(g: &B) {
     let x = g.upload(&f(&[2, 3])).unwrap();
@@ -1783,6 +1788,31 @@ fn wgpu_shape_first() {
     );
 
     let dev = WgpuBackend::with_context(pool.context().clone(), Budget::new(1 << 24));
+    assert_non_contiguous_view_reports_validator_error(&dev);
+    assert_permute_refuses_empty_device_view(&dev);
+    assert_clip_checks_max_norm_after_norm(&dev);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_shape_first() {
+    let Some(pool) = open_or_skip(
+        Gpu::Metal,
+        "metal_shape_first",
+        MetalBackend::new(Budget::new(1 << 28)),
+    ) else {
+        return;
+    };
+    let (runs, failures) = sweep_gpu(&pool, |cap| pool.with_budget(Budget::new(cap)));
+    assert!(
+        failures.is_empty(),
+        "Metal: {} of {runs} malformed calls disagree with their validator \
+         (case | mode | got | validator | live | sync):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+
+    let dev = pool.with_budget(Budget::new(1 << 24));
     assert_non_contiguous_view_reports_validator_error(&dev);
     assert_permute_refuses_empty_device_view(&dev);
     assert_clip_checks_max_norm_after_norm(&dev);

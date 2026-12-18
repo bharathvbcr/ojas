@@ -1022,9 +1022,10 @@ const wantSumCancel = 1.0
 func writeCheckDocsRepo(t *testing.T, extra map[string]string) string {
 	t.Helper()
 	files := map[string]string{
-		"README.md":       "# ojas\nClean doc.\n",
-		"docs/status.md":  "# status\nClean doc.\n",
-		"site/index.html": "<html><body>Clean page</body></html>\n",
+		"README.md":            "# ojas\nClean doc.\n",
+		"ojas-metal/README.md": "# ojas-metal\nClean doc.\n",
+		"docs/status.md":       "# status\nClean doc.\n",
+		"site/index.html":      "<html><body>Clean page</body></html>\n",
 	}
 	for k, v := range extra {
 		files[k] = v
@@ -1114,7 +1115,7 @@ func TestCheckDocsRejectsTmpScripts(t *testing.T) {
 
 	// /tmp/ script inside a referenced bench/results summary.
 	dir2 := writeCheckDocsRepo(t, map[string]string{
-		"README.md":                               "See `bench/results/2026-11-02-tmp/summary.md`.\n",
+		"ojas-metal/README.md":                    "See `bench/results/2026-11-02-tmp/summary.md`.\n",
 		"bench/results/2026-11-02-tmp/summary.md": "Command: python3 /tmp/run_bench.py\n",
 	})
 	out.Reset()

@@ -1,18 +1,15 @@
 [package]
 name = "ojas-oracle"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-repository.workspace = true
-homepage.workspace = true
-readme = "README.md"
-exclude = ["python/**"]
+publish = false
 description = "Oracle fixtures (fp64 rows, torch golden fixtures for the nanolab GPT) and the parity gates."
 
 [dependencies]
-ojas-core = { version = "0.1.0", path = "../ojas-core" }
-ojas-io = { version = "0.1.0", path = "../ojas-io" }
+ojas-core = { path = "../ojas-core" }
+ojas-io = { path = "../ojas-io" }
 
 [dev-dependencies]
 ojas-cpu = { path = "../ojas-cpu" }

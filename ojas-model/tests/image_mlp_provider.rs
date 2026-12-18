@@ -27,11 +27,11 @@ use ojas_train::lappi::recipe::OptimizerRecipe;
 use ojas_train::lappi::run_control::{ConsumedPrefix, MonotonicClock, WallClockCap};
 use ojas_train::lappi::schedule::LrSchedule;
 use ojas_train::lappi::step::{
-    AdamWHyper, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError, StepProvider,
+    AdamWConfig, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError, StepProvider,
 };
 use ojas_train::lappi::trainer::{
-    train, train_epochs, CheckpointPolicy, ConsumedBatch, EpochSource, Hooks, Objective,
-    ResumeState, TrainConfig, TrainError, TrainResult,
+    train, train_epochs, CheckpointPolicy, ConsumedBatch, EpochSource, Hooks, LappiTrainConfig,
+    Objective, ResumeState, TrainError, TrainResult,
 };
 
 const N: usize = 96;
@@ -41,6 +41,10 @@ const HIDDEN: usize = 32;
 const CLASSES: usize = 10;
 const SEED: u64 = 7;
 const LR: f64 = 2e-3;
+/// Metal's `Numerics::Fast` against the CPU reference on a loss that has passed through
+/// backward and an optimizer update: the figure `mnist_step.rs` and `training_step.rs` use.
+#[cfg(target_os = "macos")]
+const LOSS_RTOL: f64 = 1e-4;
 
 static DIRS: AtomicU64 = AtomicU64::new(0);
 
@@ -127,8 +131,8 @@ fn cpu() -> CpuBackend {
     CpuBackend::new(Budget::new(8 << 30)).with_numerics(Numerics::Exact)
 }
 
-fn config(total_steps: u64, checkpoint: Option<CheckpointPolicy>) -> TrainConfig {
-    TrainConfig {
+fn config(total_steps: u64, checkpoint: Option<CheckpointPolicy>) -> LappiTrainConfig {
+    LappiTrainConfig {
         schedule: LrSchedule::new(LR, total_steps, 1, LR / 10.0).unwrap(),
         cap: WallClockCap::new(3600.0).unwrap(),
         grad_accum: 1,
@@ -513,12 +517,13 @@ fn adamw_refuses_a_wrong_step_and_moves_nothing() {
     p.accumulate(&Job::ok().view(), BankMode::Overwrite, None)
         .unwrap();
     let before = state(p);
-    let hyper = AdamWHyper {
+    let hyper = AdamWConfig {
         lr: LR,
         beta1: 0.9,
         beta2: 0.999,
         eps: 1e-8,
         grad_scale: 1.0,
+        weight_decay: 0.0,
     };
     let (scale, decay) = (vec![1.0; 2], vec![0.01; 2]);
     assert!(matches!(
@@ -836,4 +841,42 @@ fn epoch_batches_refuses_augmentation_and_covers_the_epoch_once() {
         .map(|b| b.unwrap().items.len())
         .collect();
     assert_eq!(sizes, [10, 10, 10, 10, 10, 10, 10, 10, 10, 6]);
+}
+
+/// The same run on Metal: resume bit-identity on the device, the per-step loss against the CPU
+/// within the Fast tolerance, and a falling loss.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "needs a Metal device; run alone with --ignored --test-threads=1"]
+fn gpu_resume_is_bit_identical_and_matches_the_cpu_within_the_fast_tolerance() {
+    use ojas_metal::MetalBackend;
+
+    let metal = || match MetalBackend::new(Budget::new(8 << 30)) {
+        Ok(m) => m,
+        Err(e) => panic!("Metal device unavailable: {e:?}"),
+    };
+    let on_cpu = resume_is_bit_identical(cpu);
+    let on_gpu = resume_is_bit_identical(metal);
+    eprintln!("cpu   per-step losses: {on_cpu:?}");
+    eprintln!("metal per-step losses: {on_gpu:?}");
+    for (step, (g, c)) in on_gpu.iter().zip(&on_cpu).enumerate() {
+        let rel = (g - c).abs() / c.abs();
+        eprintln!("step {}: metal {g} cpu {c} rel {rel:.3e}", step + 1);
+        assert!(
+            rel <= LOSS_RTOL,
+            "step {}: rel {rel:.3e} > {LOSS_RTOL}",
+            step + 1
+        );
+    }
+
+    let set = image_set();
+    let mut p = ImageMlpProvider::open(metal(), spec()).unwrap();
+    let l = losses(&run(&mut p, &set, 12, 12, None, None));
+    eprintln!("metal losses over 12 steps: {l:?}");
+    let head: f64 = l[..3].iter().sum::<f64>() / 3.0;
+    let tail: f64 = l[9..].iter().sum::<f64>() / 3.0;
+    assert!(
+        tail < head * 0.9,
+        "loss did not fall on Metal: {head} -> {tail}"
+    );
 }

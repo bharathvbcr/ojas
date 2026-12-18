@@ -140,8 +140,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         run("wgpu", &gpu, iters)?;
         ran += 1;
     }
-    if only == "metal" {
-        return Err("the metal backend now lives in the external ojas-metal crate (tessl)".into());
+    #[cfg(target_os = "macos")]
+    if only.is_empty() || only == "metal" {
+        let gpu = ojas_metal::MetalBackend::new(Budget::new(8 << 30))?;
+        run("metal", &gpu, iters)?;
+        ran += 1;
     }
     if ran == 0 {
         return Err(

@@ -1,6 +1,6 @@
 [package]
 name = "ojas-test-support"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -12,4 +12,5 @@ description = "Dev-only helpers shared by ojas test binaries: counting allocator
 [dev-dependencies]
 ojas-core = { path = "../ojas-core" }
 ojas-cpu = { path = "../ojas-cpu" }
+ojas-metal = { path = "../ojas-metal" }
 ojas-wgpu = { path = "../ojas-wgpu" }

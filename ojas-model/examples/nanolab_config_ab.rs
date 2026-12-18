@@ -45,7 +45,7 @@
 //! Every mode reads `sysctl -n vm.loadavg` before and after the timed loop.
 
 // Off macOS only the refusal in `run` is reachable.
-#![allow(dead_code, unused_imports)]
+#![cfg_attr(not(target_os = "macos"), allow(dead_code, unused_imports))]
 
 use std::time::Instant;
 
@@ -197,7 +197,7 @@ fn secs(v: &[f64]) -> String {
 
 fn step_row<B: Backend>(backend: B, a: &StepArgs) -> R<String> {
     let spec = ModelSpec::nanolab_124m();
-    let schedule = LrSchedule::Cosine(CosineSchedule::new(1, 1000)?);
+    let schedule = LrSchedule::from(CosineSchedule::new(1, 1000)?);
     let mut cfg = TrainConfig::nanolab(a.batch, a.seq, 1, 1337, schedule);
     cfg.autocast = AutocastMode::Off;
     cfg.muon_ns5 = a.ns5;
@@ -286,7 +286,7 @@ fn clip_row<B: Backend + Clone>(backend: B, a: &ClipArgs) -> R<String> {
     .into_iter()
     .zip(bins)
     {
-        let schedule = LrSchedule::Cosine(CosineSchedule::new(1, 1000)?);
+        let schedule = LrSchedule::from(CosineSchedule::new(1, 1000)?);
         let mut cfg = TrainConfig::nanolab(a.batch, a.seq, 1, 1337, schedule);
         cfg.autocast = AutocastMode::Off;
         cfg.grad_clip = grad_clip;
@@ -478,10 +478,40 @@ fn phase_row<B: Backend>(b: B, a: &PhaseArgs) -> R<String> {
     ))
 }
 
+#[cfg(target_os = "macos")]
+fn run(mode: &Mode) -> R<String> {
+    let budget = Budget::new(48 << 30);
+    match mode {
+        Mode::Step(a) => {
+            if a.batch == 0 || a.steps == 0 || a.ce_cols == 0 {
+                return Err(fail("batch, steps and ce_cols must be at least 1"));
+            }
+            step_row(ojas_metal::MetalBackend::new(budget)?, a)
+        }
+        Mode::Phase(a) => {
+            if a.batch == 0 || a.reps == 0 {
+                return Err(fail("batch and reps must be at least 1"));
+            }
+            phase_row(ojas_metal::MetalBackend::new(budget)?, a)
+        }
+        Mode::Clip(a) => {
+            if a.batch == 0 || a.rounds == 0 {
+                return Err(fail("batch and rounds must be at least 1"));
+            }
+            if !(a.forced_clip.is_finite() && a.forced_clip > 0.0) {
+                return Err(fail(format!(
+                    "forced_clip {} is not finite and positive",
+                    a.forced_clip
+                )));
+            }
+            clip_row(ojas_metal::MetalBackend::new(budget)?, a)
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
 fn run(_mode: &Mode) -> R<String> {
-    Err(fail(
-        "the config A/B requires Metal, which now lives in the external ojas-metal crate (tessl)",
-    ))
+    Err(fail("the config A/B runs on Metal, which is macOS-only"))
 }
 
 fn main() {

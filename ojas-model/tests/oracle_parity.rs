@@ -130,14 +130,22 @@ fn train_config(setup: &TrainSetup) -> Result<TrainConfig, OjasError> {
     }
     same("muon_momentum", setup.muon_momentum, MUON_MOMENTUM)?;
     same("weight_decay", setup.weight_decay, MUON_WEIGHT_DECAY)?;
-    same("beta1", setup.beta1, ojas_core::ADAMW_BETA1)?;
-    same("beta2", setup.beta2, ojas_core::ADAMW_BETA2)?;
-    same("eps", setup.eps, ojas_core::ADAMW_EPS)?;
+    same(
+        "beta1",
+        setup.beta1,
+        ojas_core::backend_contract::ADAMW_BETA1,
+    )?;
+    same(
+        "beta2",
+        setup.beta2,
+        ojas_core::backend_contract::ADAMW_BETA2,
+    )?;
+    same("eps", setup.eps, ojas_core::backend_contract::ADAMW_EPS)?;
     same("lr_floor_frac", setup.lr_floor_frac, COSINE_FLOOR_FRAC)?;
     let (warmup, total) = (setup.warmup_steps as u64, setup.total_steps as u64);
     let schedule = match setup.schedule.as_str() {
-        "cosine" => LrSchedule::Cosine(CosineSchedule::new(warmup, total)?),
-        "wsd" => LrSchedule::Wsd(WsdSchedule::new(warmup, total, setup.wsd_decay_frac)?),
+        "cosine" => LrSchedule::from(CosineSchedule::new(warmup, total)?),
+        "wsd" => LrSchedule::from(WsdSchedule::new(warmup, total, setup.wsd_decay_frac)?),
         other => return Err(refuse(format!("schedule {other}"))),
     };
     let mut cfg = TrainConfig::nanolab(
@@ -635,6 +643,11 @@ fn the_variant_goldens_fail_a_model_without_the_window_or_with_the_wrong_kv_head
 // The device trainers against torch
 // ---------------------------------------------------------------------------
 
+#[cfg(target_os = "macos")]
+fn open_metal() -> Result<ojas_metal::MetalBackend, OjasError> {
+    ojas_metal::MetalBackend::new(Budget::new(1 << 30))
+}
+
 fn open_wgpu() -> Result<ojas_wgpu::WgpuBackend, OjasError> {
     ojas_wgpu::WgpuBackend::open(Budget::new(1 << 30))
         .map_err(|e| refuse(format!("WgpuBackend::open: {e}")))
@@ -682,6 +695,22 @@ fn device_suite<B: Backend>(name: &str, m: &mut Device<B>, gates: &Gates, grad_n
             c.worst, c.tolerance
         );
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_trainer_matches_torch_on_the_tiny_fixtures() {
+    on_device(Gpu::Metal, "MetalBackend::new", open_metal, |m| {
+        device_suite("metal", m, &GPU_GATES, GPU_GRAD_NORM_REL);
+    });
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_matches_torch_on_gqa_and_sliding_window_forward_and_backward() {
+    on_device(Gpu::Metal, "MetalBackend::new", open_metal, |m| {
+        variant_suite("metal", m, &GPU_GATES);
+    });
 }
 
 #[test]

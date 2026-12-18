@@ -1,7 +1,8 @@
 //! Device opens on a short-lived thread, so a cancelled load does not wait
-//! for the device. The wgpu thread calls [`ojas_wgpu::WgpuBackend::open`].
-//! Apple Silicon Metal 4 (`ojas-metal` from `tessl`) can be registered as an
-//! external device provider when built into a host binary.
+//! for the device. The Metal thread calls [`ojas_metal::MetalBackend::new`],
+//! whose own device thread is the only owner of tessl's `GpuRuntime` (which is
+//! not `Send`); this crate never opens a second one. The wgpu thread calls
+//! [`ojas_wgpu::WgpuBackend::open`].
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -9,8 +10,42 @@ use std::time::Duration;
 
 use ojas_core::Budget;
 
-/// Without a linked Metal extension (`ojas-metal` from `tessl`), Metal
-/// fails closed.
+/// Open a [`ojas_metal::MetalBackend`] charging `budget`.
+///
+/// `check` is polled while the device opens, so a cancelled job returns
+/// without waiting for it. A backend that finishes opening after that is
+/// dropped by the abandoned thread, because its reply receiver is gone, and
+/// its device thread exits with it.
+#[cfg(target_os = "macos")]
+pub fn open_metal(
+    budget: Budget,
+    check: impl FnMut() -> Result<(), String>,
+) -> Result<ojas_metal::MetalBackend, String> {
+    open_on_thread(
+        "metal",
+        move || {
+            ojas_metal::MetalBackend::new(budget).map_err(|err| {
+                if crate::kind_of(&err).is_some()
+                    || crate::refusal_of_ojas(&err, Some(crate::RefusalDevice::Metal)).is_some()
+                {
+                    crate::ojas_error_on("metal", &err, Some(crate::RefusalDevice::Metal))
+                } else {
+                    crate::refusal(
+                        crate::Refusal::device_unavailable(
+                            crate::RefusalDevice::Metal,
+                            crate::RefusalReason::NoDevice,
+                        ),
+                        format!("metal: {err}"),
+                    )
+                }
+            })
+        },
+        check,
+    )
+}
+
+/// Without macOS there is no Metal backend to open.
+#[cfg(not(target_os = "macos"))]
 pub fn open_metal(mut check: impl FnMut() -> Result<(), String>) -> Result<(), String> {
     check()?;
     Err(crate::metal_requires_macos())

@@ -1,9 +1,10 @@
 [package]
 name = "ojas-gusset-engine"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+publish.workspace = true
 repository.workspace = true
 homepage.workspace = true
 readme = "README.md"
@@ -14,9 +15,10 @@ description = "Umbrella staticlib. cgo links this archive as libgusset."
 # so this crate is not cargo's `gusset` package.
 name = "gusset"
 crate-type = ["staticlib"]
+doc = false
 
 [dependencies]
-gusset = "0.0.3"
+gusset = { package = "gusset", version = "0.0.3", path = "../ffi/gusset/crates/gusset" }
 ojas-capi = { version = "0.1.0", path = "../ojas-capi" }
 
 [dev-dependencies]

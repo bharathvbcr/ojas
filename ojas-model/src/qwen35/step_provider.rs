@@ -142,7 +142,7 @@ use ojas_core::{AdamWConfig, Backend, BackendId, Budget, CeChunk, DType, OjasErr
 use ojas_data::CounterRng;
 use ojas_io::sha256::HashedFile;
 use ojas_train::lappi::step::{
-    accumulate_rows, check_batch, check_batch_request, check_per_entry, AdamWHyper, BankMode,
+    accumulate_rows, check_batch, check_batch_request, check_per_entry, AdapterMode, BankMode,
     CheckpointContext, HiddenGrad, PackedSequenceJob, ParamSpec, RowBatch, RowTargets, SequenceJob,
     StepError, StepProvider, StorageDtype,
 };
@@ -739,6 +739,122 @@ fn refuse_unseedable<K: Backend>(backend: &K, seed: f32, budget: &Budget) -> Res
     probe.backward_seeded(leaf, seed)
 }
 
+/// Like [`refuse_unseedable`], but accepts any non-zero normal signed `f32` seed
+/// (routing positive seeds to `backward_seeded` and negative seeds to
+/// `backward_seeded_signed`).
+fn refuse_unseedable_signed<K: Backend>(
+    backend: &K,
+    seed: f32,
+    budget: &Budget,
+) -> Result<(), OjasError> {
+    if seed > 0.0 {
+        return refuse_unseedable(backend, seed, budget);
+    }
+    let mut probe = Tape::new(backend);
+    let leaf = probe.leaf(Tensor::from_f32(&[0.0], &[1], budget)?)?;
+    probe.backward_seeded_signed(leaf, seed)
+}
+
+/// Forward-only scoring pass for one sequence without running backward or
+/// touching the gradient bank.
+///
+/// When `adapters` is [`AdapterMode::Disabled`] on `Trainable::Lora`, only the
+/// resident frozen base weights are bound (`lora: None`) into
+/// [`forward_hidden_lora_base`], adding zero duplicate base weight storage and
+/// skipping LoRA branches completely.
+fn run_score_forward<K: Backend>(
+    backend: &K,
+    seq: &Seq<'_>,
+    job: &SequenceJob<'_>,
+    adapters: AdapterMode,
+) -> Result<f64, Fail> {
+    let spec = seq.spec;
+    let d = spec.hidden;
+    let budget = backend.budget().clone();
+    let t = job.tokens.len();
+    let ids = Tensor::from_u32(job.tokens, &[1, t], &budget)?;
+    let mut tape = Tape::new(backend);
+
+    let (params, lora_fwd) = match seq.trainable {
+        Trainable::Lora {
+            base,
+            config,
+            targets,
+        } => {
+            let params = bind_frozen_base(&mut tape, base)?;
+            let lora_fwd = match adapters {
+                AdapterMode::Disabled => None,
+                AdapterMode::Enabled => {
+                    let mut sites = Qwen35Lora::<LoraSite<Var>>::empty(spec);
+                    let mut at = 0usize;
+                    for target in targets {
+                        let a = tape.frozen_leaf(leaf_at(seq.leaves, at)?.clone())?;
+                        at += 1;
+                        let mut b = Vec::with_capacity(target.out_parts.len());
+                        for _ in &target.out_parts {
+                            let part = tape.frozen_leaf(leaf_at(seq.leaves, at)?.clone())?;
+                            at += 1;
+                            b.push(part);
+                        }
+                        let slot = sites.slot_mut(target.layer, target.kind).ok_or_else(|| {
+                            contract(format!("{}: no such LoRA slot", target.name))
+                        })?;
+                        *slot = Some(LoraSite { a, b });
+                    }
+                    let mut rng = CounterRng::new(0);
+                    let fwd = LoraForward::new(&mut tape, sites, config, 1, t, &mut rng, &budget)?;
+                    Some(fwd)
+                }
+            };
+            (params, lora_fwd)
+        }
+        Trainable::Full { template } => {
+            if adapters == AdapterMode::Disabled {
+                return Err(Fail::Step(StepError::Unsupported(
+                    "adapter-disabled forward scoring requires Trainable::Lora; Trainable::Full \
+                     has no separate adapters to toggle"
+                        .into(),
+                )));
+            }
+            let mut leaves = seq.leaves.iter();
+            let bound = template.try_map(&mut |_| {
+                let value = leaves.next().ok_or_else(|| OjasError::OutOfRange {
+                    op: "TapeStepProvider",
+                    detail: "fewer leaves than parameters".into(),
+                })?;
+                tape.frozen_leaf(value.clone())
+            })?;
+            (bound.frozen_view(), None)
+        }
+    };
+
+    let h = forward_hidden_lora_base(
+        &mut tape,
+        spec,
+        &params,
+        lora_fwd.as_ref(),
+        &ids,
+        seq.tables,
+        seq.activations,
+    )?;
+
+    let value = if job.rows.positions.is_empty() {
+        0.0
+    } else {
+        let table = tape.reshape(h, &[t, d])?;
+        let n = job.rows.positions.len();
+        let x = gather(&mut tape, table, job.rows.positions, &budget)?;
+        let targets = Tensor::from_u32(job.rows.targets, &[n], &budget)?;
+        let loss = tape.linear_cross_entropy_value(x, params.embed, &targets, None, seq.chunk)?;
+        let firsts = scalars(backend, &[&loss])?;
+        f64::from(firsts[0]) * n as f64
+    };
+
+    backend.sync()?;
+    drop(tape);
+    Ok(value)
+}
+
 /// Execution mode for [`run_pass`]: either an unpacked batch of equal-width
 /// sequences or one packed multi-sequence job.
 enum PassMode<'a, 'b> {
@@ -878,7 +994,20 @@ fn run_pass<K: Backend>(
         let flat: Vec<u32> = rows.positions.iter().map(|&p| base + p).collect();
         let x = gather(&mut tape, table, &flat, &budget)?;
         let targets = Tensor::from_u32(rows.targets, &[n], &budget)?;
-        if scale > 0.0 {
+        if scale != 0.0 {
+            if !scale.is_finite() {
+                return Err(OjasError::NonFinite {
+                    op: "TapeStepProvider::run_pass",
+                }
+                .into());
+            }
+            if scale < 0.0 && !scale.is_normal() {
+                return Err(OjasError::OutOfRange {
+                    op: "TapeStepProvider::run_pass",
+                    detail: format!("row scale {scale:e} must be a non-zero normal f32"),
+                }
+                .into());
+            }
             let loss = tape.linear_cross_entropy(x, params.embed, targets, None, seq.chunk)?;
             losses.push(tape.value(loss)?.clone());
             ces.push((loss, scale * n as f32));
@@ -943,7 +1072,11 @@ fn run_pass<K: Backend>(
     let backward = match (ces.as_slice(), ext) {
         ([], None) => false,
         (&[(c, seed)], None) => {
-            tape.backward_seeded(c, seed)?;
+            if seed > 0.0 {
+                tape.backward_seeded(c, seed)?;
+            } else {
+                tape.backward_seeded_signed(c, seed)?;
+            }
             true
         }
         ([], Some(e)) => {
@@ -953,7 +1086,7 @@ fn run_pass<K: Backend>(
         (terms, e) => {
             let mut root: Option<Var> = e;
             for &(c, seed) in terms {
-                refuse_unseedable(backend, seed, &budget)?;
+                refuse_unseedable_signed(backend, seed, &budget)?;
                 let k = tape.frozen_leaf(Tensor::from_f32(&[seed], &[1, 1], &budget)?)?;
                 let c = tape.reshape(c, &[1, 1])?;
                 let scaled = tape.mul(k, c)?;
@@ -1701,9 +1834,14 @@ impl<B: Backend> TapeStepProvider<B> {
         job: &SequenceJob<'_>,
         mode: BankMode,
         external: Option<&mut HiddenGrad<'_>>,
+        allow_negative_scale: bool,
     ) -> Result<f64, StepError> {
         self.require_ready()?;
-        job.validate(self.spec.vocab)?;
+        if allow_negative_scale {
+            job.validate_signed(self.spec.vocab)?;
+        } else {
+            job.validate(self.spec.vocab)?;
+        }
         check_config_limits(&self.spec, job)?;
         if job.tokens.len() > self.widest {
             return Err(contract(format!(
@@ -1724,9 +1862,10 @@ impl<B: Backend> TapeStepProvider<B> {
             if job.rows.scale <= 0.0 || job.rows.positions.is_empty() {
                 return Err(core_err(OjasError::Unsupported {
                     op: "TapeStepProvider::graph_capture",
-                    detail: "zero-scale or empty-row micro-batches are not supported under \
+                    detail:
+                        "non-positive-scale or empty-row micro-batches are not supported under \
                              StepExecutionPolicy::GraphCapture; select StepExecutionPolicy::Eager"
-                        .to_string(),
+                            .to_string(),
                 }));
             }
             let shape = GraphStepShape {
@@ -2175,7 +2314,7 @@ fn adamw_batch<'a>(
     grads: &'a [Tensor],
     names: &'a [String],
     leaf_entry: &'a [usize],
-    hyper: &AdamWHyper,
+    hyper: &AdamWConfig,
     lr_scale: &[f64],
     weight_decay: &[f64],
 ) -> Vec<AdamWEntry<'a>> {
@@ -2197,6 +2336,7 @@ fn adamw_batch<'a>(
                 beta2: hyper.beta2,
                 eps: hyper.eps,
                 weight_decay: weight_decay[entry],
+                grad_scale: 1.0,
             },
         })
         .collect()
@@ -2303,11 +2443,62 @@ impl<B: Backend> StepProvider for TapeStepProvider<B> {
         mode: BankMode,
         external: Option<&mut HiddenGrad<'_>>,
     ) -> Result<f64, StepError> {
-        let result = self.accumulate_into_bank(job, mode, external);
+        let result = self.accumulate_into_bank(job, mode, external, false);
         if result.is_err() && mode == BankMode::Overwrite {
             // A refused first sequence of a step must not leave the previous
             // sum for the following `Add`s to extend (the bank's own rule for
             // a refused `Overwrite`, held here for every refusal).
+            self.bank.clear();
+        }
+        result
+    }
+
+    fn score_forward(
+        &mut self,
+        job: &SequenceJob<'_>,
+        adapters: AdapterMode,
+    ) -> Result<f64, StepError> {
+        if adapters == AdapterMode::Disabled && matches!(self.trainable, Trainable::Full { .. }) {
+            return Err(StepError::Unsupported(
+                "adapter-disabled forward scoring requires Trainable::Lora; Trainable::Full has \
+                 no separate adapters to toggle"
+                    .into(),
+            ));
+        }
+        if let StepExecutionPolicy::GraphCapture(_) = self.execution_policy {
+            return Err(StepError::Unsupported(
+                "forward-only scoring is not supported under StepExecutionPolicy::GraphCapture; \
+                 select StepExecutionPolicy::Eager"
+                    .into(),
+            ));
+        }
+        self.require_ready()?;
+        job.validate(self.spec.vocab)?;
+        if !job.hidden_at.is_empty() {
+            return Err(contract(
+                "score_forward does not accept hidden_at positions; use accumulate for outside \
+                 losses",
+            ));
+        }
+        check_config_limits(&self.spec, job)?;
+        if job.tokens.len() > self.widest {
+            return Err(contract(format!(
+                "a sequence of {} tokens is wider than the {} the tables were built for",
+                job.tokens.len(),
+                self.widest
+            )));
+        }
+        run_score_forward(&self.backend, &self.seq(), job, adapters).map_err(Fail::into_step)
+    }
+
+    fn accumulate_signed(
+        &mut self,
+        job: &SequenceJob<'_>,
+        mode: BankMode,
+        external: Option<&mut HiddenGrad<'_>>,
+    ) -> Result<f64, StepError> {
+        let result = self.accumulate_into_bank(job, mode, external, true);
+        if result.is_err() && mode == BankMode::Overwrite {
             self.bank.clear();
         }
         result
@@ -2406,7 +2597,7 @@ impl<B: Backend> StepProvider for TapeStepProvider<B> {
     /// values.
     fn adamw_step(
         &mut self,
-        hyper: &AdamWHyper,
+        hyper: &AdamWConfig,
         step: u64,
         lr_scale: &[f64],
         weight_decay: &[f64],

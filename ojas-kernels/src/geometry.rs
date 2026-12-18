@@ -673,18 +673,6 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         "gen_attn_bwd_dbias",
         GridKind::Folded("workgroup idx >= Bb * Hb * Tqb * Tk"),
     ),
-    (
-        "gen_attn_bwd_dq_packed",
-        GridKind::Folded("workgroup row >= word 12 (B * H * Tq)"),
-    ),
-    (
-        "gen_attn_bwd_dv_packed",
-        GridKind::Folded("workgroup krow >= B * Hkv * Tk"),
-    ),
-    (
-        "gen_attn_bwd_dk_packed",
-        GridKind::Folded("workgroup krow >= B * Hkv * Tk"),
-    ),
     // spatial.wgsl.
     ("im2col", GridKind::Folded("lane idx >= total")),
     ("col2im", GridKind::Folded("lane idx >= total")),
@@ -1072,7 +1060,7 @@ pub fn gemm_grid(m: usize, n: usize, max_per_dim: u32) -> Result<(u32, u32), Oja
 /// smallest tiles in 16 KiB of shared memory either.
 ///
 /// This limit is WGSL's only. Metal's causal forward is built at 512
-/// (`ojas_core::METAL_MAX_HEAD_DIM`), so the two differ on purpose; raising
+/// (`ojas_core::backend_contract::METAL_MAX_HEAD_DIM`), so the two differ on purpose; raising
 /// this to match would break `@workgroup_size` on a default WebGPU adapter.
 /// Unifying the constants is ft-6964cdbd.
 pub const ATTENTION_MAX_HEAD_DIM: u32 = 256;
@@ -1183,10 +1171,8 @@ pub fn attention_tiles(head_dim: u32, max_shared_bytes: u32) -> Result<Attention
         });
     }
     let dp = attention_padded_dim(head_dim);
-    let refuse = |requested: u32| OjasError::CapacityExceeded {
-        requested: u64::from(requested),
-        cap: u64::from(max_shared_bytes),
-        live: 0,
+    let refuse = |requested: u32| {
+        OjasError::capacity_exceeded(u64::from(requested), u64::from(max_shared_bytes), 0)
     };
     const FWD: [(u32, u32); 12] = [
         (32, 32),

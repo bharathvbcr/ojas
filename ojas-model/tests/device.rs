@@ -28,7 +28,7 @@ fn serial() -> MutexGuard<'static, ()> {
 }
 
 fn config() -> TrainConfig {
-    let schedule = LrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
+    let schedule = LrSchedule::from(CosineSchedule::new(2, 40).unwrap());
     TrainConfig::nanolab(2, 32, 2, 1337, schedule)
 }
 
@@ -75,6 +75,19 @@ fn wgpu_tiny_five_steps_match_cpu() {
         ojas_wgpu::WgpuBackend::open(Budget::new(1 << 30)),
     ) {
         check("wgpu", false, &run(gpu));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_tiny_five_steps_match_cpu() {
+    let _guard = serial();
+    if let Some(gpu) = open_or_skip(
+        Gpu::Metal,
+        "MetalBackend::new",
+        ojas_metal::MetalBackend::new(Budget::new(1 << 30)),
+    ) {
+        check("metal", true, &run(gpu));
     }
 }
 
@@ -153,5 +166,16 @@ fn wgpu_g9_resume_matches_the_straight_run() {
     if let Some(first) = open_or_skip(Gpu::Wgpu, "WgpuBackend::open", open()) {
         drop(first);
         g9("wgpu", || open().unwrap());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_g9_resume_matches_the_straight_run() {
+    let _guard = serial();
+    let open = || ojas_metal::MetalBackend::new(Budget::new(1 << 30));
+    if let Some(first) = open_or_skip(Gpu::Metal, "MetalBackend::new", open()) {
+        drop(first);
+        g9("metal", || open().unwrap());
     }
 }

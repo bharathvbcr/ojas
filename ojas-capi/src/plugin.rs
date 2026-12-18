@@ -16,9 +16,17 @@
 //! - Only `#[repr(C)]` structs, fixed-width integers, and explicit `(ptr, len)`
 //!   byte buffers cross the `dlopen` boundary — never Rust-layout types.
 //! - The handshake verifies [`PLUGIN_ABI_VERSION`], `size_of` / `align_of` of
-//!   [`PluginInfo`] and [`PluginMemory`], `device_code == DEVICE_CUDA`,
+//!   [`PluginInfo`] and [`PluginMemory`], named field offsets and sizes for
+//!   every field of both [`PluginInfo`] and [`PluginMemory`] via
+//!   [`SYM_PLUGIN_ABI_FIELDS`], `device_code == DEVICE_CUDA`,
 //!   [`PLUGIN_CONTRACT_HASH`], and valid UTF-8 plugin metadata (`plugin_name`
 //!   and `ojas_pin`).
+//! - **Non-unwinding C ABI contract**: every exported plugin entry point MUST
+//!   catch panics internally and return [`PLUGIN_ERR_PANIC`] (or abort on
+//!   foreign unwind) and MUST NEVER unwind across `extern "C"`. As
+//!   defense-in-depth, the host loader in `ojas-gusset-engine` wraps all
+//!   dynamic symbol invocations with `std::panic::catch_unwind`, mapping any
+//!   trapped panic to [`PLUGIN_ERR_PANIC`].
 //! - Validated plugin handles are cached by file identity `(dev, ino)` so
 //!   repeated loads reuse the handle without re-running `dlopen`.
 //! - Memory accounting charges `ojas-capi`'s [`Budget`] once per live device
@@ -37,8 +45,8 @@ use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 use ojas_core::{
     AdamWConfig, AffineSpec, BackendCapabilities, BackendCore, BackendFloat, BackendId, BackendInt,
-    BackendModule, Budget, CeChunk, CeGrads, DType, DeviceBuffer, LinearCe, MuonNs5Config,
-    Ns5Precision, Numerics, OjasError, PerHeadGateGrad, Tensor, ValueResidualGrad,
+    BackendModule, BackendOptim, Budget, CeChunk, CeGrads, DType, DeviceBuffer, LinearCe,
+    MuonNs5Config, Ns5Precision, Numerics, OjasError, PerHeadGateGrad, Tensor, ValueResidualGrad,
 };
 use ojas_device::{Device, DeviceError, MemoryArchitecture, MemoryReport};
 
@@ -50,14 +58,15 @@ use crate::load::{confirm_open_identity, resolve_under_root, DEVICE_CUDA};
 // ---------------------------------------------------------------------------
 
 /// Current version of the Gusset-governed dynamic plugin C ABI.
-pub const PLUGIN_ABI_VERSION: u32 = 1;
+pub const PLUGIN_ABI_VERSION: u32 = 2;
 
 /// Fixed 32-byte contract digest covering ABI version, `#[repr(C)]` struct
-/// layouts, error codes, and the backend op dispatch wire format.
+/// layouts, named field offsets, error codes, and the backend op dispatch wire
+/// format.
 ///
 /// Both `ojas-capi` and `ojas-cuda` compile in this exact digest; any mismatch
 /// is refused at handshake before any session is created.
-pub const PLUGIN_CONTRACT_HASH: [u8; 32] = *b"ojas-cuda-plugin-abi-v1:20261212";
+pub const PLUGIN_CONTRACT_HASH: [u8; 32] = *b"ojas-cuda-plugin-abi-v2:20261218";
 
 /// Capability bit: plugin supports bf16 operands (`BackendCore::bf16_operands`).
 pub const PLUGIN_CAP_BF16_OPERANDS: u64 = 1 << 0;
@@ -69,6 +78,9 @@ pub const PLUGIN_CAP_CACHED_INFERENCE: u64 = 1 << 2;
 
 /// Exported C ABI symbol name for querying plugin metadata.
 pub const SYM_PLUGIN_INFO: &str = "ojas_plugin_info";
+/// Exported C ABI symbol name for querying named field offsets and sizes of
+/// [`PluginInfo`] and [`PluginMemory`].
+pub const SYM_PLUGIN_ABI_FIELDS: &str = "ojas_plugin_abi_fields";
 /// Exported C ABI symbol name for opening a plugin backend session.
 pub const SYM_PLUGIN_OPEN: &str = "ojas_plugin_open";
 /// Exported C ABI symbol name for updating a session's memory budget.
@@ -274,6 +286,132 @@ impl PluginMemory {
             architecture,
         })
     }
+}
+
+/// Number of `#[repr(C)]` struct fields checked by [`SYM_PLUGIN_ABI_FIELDS`]:
+/// 10 fields of [`PluginInfo`] followed by 10 fields of [`PluginMemory`].
+pub const PLUGIN_ABI_FIELD_COUNT: usize = 20;
+
+/// Ordered field names reported by [`SYM_PLUGIN_ABI_FIELDS`].
+///
+/// The first 10 entries describe [`PluginInfo`]; the last 10 describe
+/// [`PluginMemory`]. Both host and plugin must agree on every byte offset and
+/// byte size in this exact order before a plugin handle is cached or
+/// activated.
+pub const PLUGIN_ABI_FIELD_NAMES: [&str; PLUGIN_ABI_FIELD_COUNT] = [
+    "PluginInfo.abi_version",
+    "PluginInfo.struct_size",
+    "PluginInfo.struct_align",
+    "PluginInfo.device_code",
+    "PluginInfo.capabilities",
+    "PluginInfo.contract_hash",
+    "PluginInfo.plugin_name",
+    "PluginInfo.plugin_name_len",
+    "PluginInfo.ojas_pin",
+    "PluginInfo.ojas_pin_len",
+    "PluginMemory.struct_size",
+    "PluginMemory.struct_align",
+    "PluginMemory.device_kind",
+    "PluginMemory.architecture",
+    "PluginMemory.known_mask",
+    "PluginMemory.reserved",
+    "PluginMemory.memory_bytes",
+    "PluginMemory.resident_bytes",
+    "PluginMemory.pool_cache_bytes",
+    "PluginMemory.host_live_bytes",
+];
+
+/// Field offsets and byte sizes reported by a plugin's `ojas_plugin_abi_fields`
+/// symbol for [`PluginInfo`] and [`PluginMemory`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginAbiFields {
+    /// Total number of fields reported by the plugin.
+    pub count: u32,
+    /// Byte offset of each field in [`PLUGIN_ABI_FIELD_NAMES`] order.
+    pub offsets: [u32; PLUGIN_ABI_FIELD_COUNT],
+    /// Byte size of each field in [`PLUGIN_ABI_FIELD_NAMES`] order.
+    pub sizes: [u32; PLUGIN_ABI_FIELD_COUNT],
+}
+
+/// Computes this host build's authoritative [`PluginAbiFields`] layout for
+/// [`PluginInfo`] and [`PluginMemory`].
+pub fn plugin_abi_field_layout() -> PluginAbiFields {
+    macro_rules! field_entry {
+        ($ty:ty, $field:ident, $fty:ty) => {{
+            // Compile-time type pin so a silent type change fails to build.
+            let _: fn(&$ty) -> &$fty = |s: &$ty| &s.$field;
+            (
+                std::mem::offset_of!($ty, $field) as u32,
+                size_of::<$fty>() as u32,
+            )
+        }};
+    }
+
+    let entries: [(u32, u32); PLUGIN_ABI_FIELD_COUNT] = [
+        field_entry!(PluginInfo, abi_version, u32),
+        field_entry!(PluginInfo, struct_size, u32),
+        field_entry!(PluginInfo, struct_align, u32),
+        field_entry!(PluginInfo, device_code, u32),
+        field_entry!(PluginInfo, capabilities, u64),
+        field_entry!(PluginInfo, contract_hash, [u8; 32]),
+        field_entry!(PluginInfo, plugin_name, [u8; 64]),
+        field_entry!(PluginInfo, plugin_name_len, u32),
+        field_entry!(PluginInfo, ojas_pin, [u8; 64]),
+        field_entry!(PluginInfo, ojas_pin_len, u32),
+        field_entry!(PluginMemory, struct_size, u32),
+        field_entry!(PluginMemory, struct_align, u32),
+        field_entry!(PluginMemory, device_kind, u32),
+        field_entry!(PluginMemory, architecture, u32),
+        field_entry!(PluginMemory, known_mask, u32),
+        field_entry!(PluginMemory, reserved, u32),
+        field_entry!(PluginMemory, memory_bytes, u64),
+        field_entry!(PluginMemory, resident_bytes, u64),
+        field_entry!(PluginMemory, pool_cache_bytes, u64),
+        field_entry!(PluginMemory, host_live_bytes, u64),
+    ];
+
+    let mut offsets = [0u32; PLUGIN_ABI_FIELD_COUNT];
+    let mut sizes = [0u32; PLUGIN_ABI_FIELD_COUNT];
+    let mut i = 0;
+    while i < PLUGIN_ABI_FIELD_COUNT {
+        offsets[i] = entries[i].0;
+        sizes[i] = entries[i].1;
+        i += 1;
+    }
+
+    PluginAbiFields {
+        count: PLUGIN_ABI_FIELD_COUNT as u32,
+        offsets,
+        sizes,
+    }
+}
+
+/// Validates a plugin's reported [`PluginAbiFields`] against this build's
+/// [`plugin_abi_field_layout`], catching swapped equal-width fields, padding
+/// drift, and `PluginMemory` layout mismatches before any handle is cached or
+/// activated.
+pub fn validate_plugin_abi_fields(fields: &PluginAbiFields) -> Result<(), String> {
+    if fields.count as usize != PLUGIN_ABI_FIELD_COUNT {
+        return Err(format!(
+            "cuda plugin ABI field count mismatch: plugin reports {}, expected {PLUGIN_ABI_FIELD_COUNT}",
+            fields.count
+        ));
+    }
+    let expected = plugin_abi_field_layout();
+    for i in 0..PLUGIN_ABI_FIELD_COUNT {
+        if fields.offsets[i] != expected.offsets[i] || fields.sizes[i] != expected.sizes[i] {
+            return Err(format!(
+                "cuda plugin ABI field mismatch for {}: plugin reports (offset {}, size {}), \
+                 expected (offset {}, size {})",
+                PLUGIN_ABI_FIELD_NAMES[i],
+                fields.offsets[i],
+                fields.sizes[i],
+                expected.offsets[i],
+                expected.sizes[i]
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Validated metadata extracted from [`PluginInfo`].
@@ -528,11 +666,7 @@ impl PluginCallError {
     /// Converts this plugin call error into an [`OjasError`] tagged with `op`.
     pub fn into_ojas_error(self, op: &'static str) -> OjasError {
         match self.code {
-            PLUGIN_ERR_OJAS_CAPACITY => OjasError::CapacityExceeded {
-                requested: 0,
-                cap: 0,
-                live: 0,
-            },
+            PLUGIN_ERR_OJAS_CAPACITY => OjasError::capacity_exceeded(0, 0, 0),
             PLUGIN_ERR_OJAS_NONFINITE => OjasError::NonFinite { op },
             PLUGIN_ERR_OJAS_UNSUPPORTED => OjasError::Unsupported {
                 op,
@@ -585,11 +719,14 @@ impl PluginCallError {
 /// A loaded dynamic plugin library.
 ///
 /// The concrete implementation in `ojas-gusset-engine` wraps a POSIX `dlopen`
-/// handle and invokes the 9 `extern "C"` symbols. Unit tests in `ojas-capi`
+/// handle and invokes the 10 `extern "C"` symbols. Unit tests in `ojas-capi`
 /// can provide an in-process implementation without `unsafe`.
 pub trait PluginLibrary: Send + Sync {
     /// Queries static ABI and metadata information from the plugin.
     fn info(&self) -> Result<PluginInfo, PluginCallError>;
+    /// Queries named field offsets and byte sizes of [`PluginInfo`] and
+    /// [`PluginMemory`] from the plugin (`ojas_plugin_abi_fields`).
+    fn abi_fields(&self) -> Result<PluginAbiFields, PluginCallError>;
     /// Opens a new backend session with `budget_bytes` and returns its handle.
     fn open(&self, budget_bytes: u64) -> Result<u64, PluginCallError>;
     /// Updates the memory budget of session `handle` and returns the effective budget.
@@ -673,6 +810,12 @@ pub fn register_plugin_loader(loader: Arc<dyn PluginLoader>) {
 /// Configure the trusted root directory from which dynamic plugins may be
 /// loaded. Relative plugin paths are resolved under this directory only.
 pub fn set_plugin_root(path: &str) -> Result<(), String> {
+    if path.len() > crate::INLINE_PATH_MAX {
+        return Err(format!(
+            "plugin root exceeds {} bytes",
+            crate::INLINE_PATH_MAX
+        ));
+    }
     if path.is_empty() || path.contains('\0') {
         return Err("plugin root is empty or contains NUL".to_string());
     }
@@ -711,6 +854,12 @@ pub fn set_expected_ojas_pin(pin: Option<&str>) {
 fn verify_plugin_file(root: &Path, raw: &str) -> Result<VerifiedPluginFile, String> {
     use std::path::Component;
 
+    if raw.len() > crate::INLINE_PATH_MAX {
+        return Err(format!(
+            "cuda plugin: path exceeds {} bytes",
+            crate::INLINE_PATH_MAX
+        ));
+    }
     if raw.is_empty() || raw.contains('\0') {
         return Err("cuda plugin: empty or invalid path".to_string());
     }
@@ -815,6 +964,19 @@ pub fn set_cuda_plugin(rel_path: &str) -> Result<ValidatedPluginInfo, String> {
         let raw_info = lib
             .info()
             .map_err(|e| format!("cuda plugin handshake failed ({}): {}", e.code, e.message))?;
+        if raw_info.abi_version != PLUGIN_ABI_VERSION {
+            return Err(format!(
+                "cuda plugin ABI mismatch: plugin reports ABI version {}, expected {PLUGIN_ABI_VERSION}",
+                raw_info.abi_version
+            ));
+        }
+        let abi_fields = lib.abi_fields().map_err(|e| {
+            format!(
+                "cuda plugin ABI fields handshake failed ({}): {}",
+                e.code, e.message
+            )
+        })?;
+        validate_plugin_abi_fields(&abi_fields)?;
         let info = validate_plugin_info(&raw_info, DEVICE_CUDA, expected_pin.as_deref())?;
         let loaded = Arc::new(LoadedPlugin { lib, info });
         let mut reg = REGISTRY.write().unwrap_or_else(|e| e.into_inner());
@@ -1580,30 +1742,6 @@ impl BackendFloat for PluginBackend {
         self.call_one_tensor(PLUGIN_OP_SCALE_FWD, "scale_forward", &w.buf)
     }
 
-    fn clip_grad_norm(&self, grads: &mut [Tensor], max_norm: f32) -> Result<f32, OjasError> {
-        let mut w = WireWriter::new();
-        w.u32(grads.len() as u32);
-        for g in grads.iter() {
-            w.tensor(self, g, "clip_grad_norm")?;
-        }
-        w.f32(max_norm);
-        let resp = self.call_op(PLUGIN_OP_CLIP_GRAD_NORM, "clip_grad_norm", &w.buf)?;
-        let mut r = WireReader::new(&resp);
-        let norm = r.f32("clip_grad_norm")?;
-        for g in grads.iter_mut() {
-            *g = r.tensor(self, "clip_grad_norm")?;
-        }
-        Ok(norm)
-    }
-
-    fn accumulate_grad(&self, acc: &mut Tensor, grad: &Tensor) -> Result<(), OjasError> {
-        let mut w = WireWriter::new();
-        w.tensor(self, acc, "accumulate_grad")?;
-        w.tensor(self, grad, "accumulate_grad")?;
-        *acc = self.call_one_tensor(PLUGIN_OP_ACCUMULATE_GRAD, "accumulate_grad", &w.buf)?;
-        Ok(())
-    }
-
     fn linear_accumulate(
         &self,
         acc: &mut Tensor,
@@ -1615,14 +1753,6 @@ impl BackendFloat for PluginBackend {
         w.tensor(self, input, "linear_accumulate")?;
         w.tensor(self, weight, "linear_accumulate")?;
         *acc = self.call_one_tensor(PLUGIN_OP_LINEAR_ACCUMULATE, "linear_accumulate", &w.buf)?;
-        Ok(())
-    }
-
-    fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
-        let mut w = WireWriter::new();
-        w.tensor(self, grad, "scale_grad")?;
-        w.f32(scale);
-        *grad = self.call_one_tensor(PLUGIN_OP_SCALE_GRAD, "scale_grad", &w.buf)?;
         Ok(())
     }
 }
@@ -1968,60 +2098,6 @@ impl BackendModule for PluginBackend {
         )
     }
 
-    fn adamw_step(
-        &self,
-        param: &mut Tensor,
-        grad: &Tensor,
-        moment1: &mut Tensor,
-        moment2: &mut Tensor,
-        step: u64,
-        config: AdamWConfig,
-    ) -> Result<(), OjasError> {
-        let mut w = WireWriter::new();
-        w.tensor(self, param, "adamw_step")?;
-        w.tensor(self, grad, "adamw_step")?;
-        w.tensor(self, moment1, "adamw_step")?;
-        w.tensor(self, moment2, "adamw_step")?;
-        w.u64(step);
-        w.f64(config.lr);
-        w.f64(config.beta1);
-        w.f64(config.beta2);
-        w.f64(config.eps);
-        w.f64(config.weight_decay);
-        let resp = self.call_op(PLUGIN_OP_ADAMW_STEP, "adamw_step", &w.buf)?;
-        let mut r = WireReader::new(&resp);
-        *param = r.tensor(self, "adamw_step")?;
-        *moment1 = r.tensor(self, "adamw_step")?;
-        *moment2 = r.tensor(self, "adamw_step")?;
-        Ok(())
-    }
-
-    fn muon_ns5_step(
-        &self,
-        param: &mut Tensor,
-        grad: &Tensor,
-        momentum: &mut Tensor,
-        config: MuonNs5Config,
-    ) -> Result<(), OjasError> {
-        let mut w = WireWriter::new();
-        w.tensor(self, param, "muon_ns5_step")?;
-        w.tensor(self, grad, "muon_ns5_step")?;
-        w.tensor(self, momentum, "muon_ns5_step")?;
-        w.f64(config.lr);
-        w.f64(config.momentum);
-        w.f64(config.weight_decay);
-        w.bool(config.nesterov);
-        w.u8(match config.ns5 {
-            Ns5Precision::F32 => 0,
-            Ns5Precision::Bf16 => 1,
-        });
-        let resp = self.call_op(PLUGIN_OP_MUON_NS5_STEP, "muon_ns5_step", &w.buf)?;
-        let mut r = WireReader::new(&resp);
-        *param = r.tensor(self, "muon_ns5_step")?;
-        *momentum = r.tensor(self, "muon_ns5_step")?;
-        Ok(())
-    }
-
     fn linear_cross_entropy_mean(
         &self,
         input: &Tensor,
@@ -2103,6 +2179,94 @@ impl BackendModule for PluginBackend {
     }
 }
 
+impl BackendOptim for PluginBackend {
+    fn clip_grad_norm(&self, grads: &mut [Tensor], max_norm: f32) -> Result<f32, OjasError> {
+        let mut w = WireWriter::new();
+        w.u32(grads.len() as u32);
+        for g in grads.iter() {
+            w.tensor(self, g, "clip_grad_norm")?;
+        }
+        w.f32(max_norm);
+        let resp = self.call_op(PLUGIN_OP_CLIP_GRAD_NORM, "clip_grad_norm", &w.buf)?;
+        let mut r = WireReader::new(&resp);
+        let norm = r.f32("clip_grad_norm")?;
+        for g in grads.iter_mut() {
+            *g = r.tensor(self, "clip_grad_norm")?;
+        }
+        Ok(norm)
+    }
+
+    fn accumulate_grad(&self, acc: &mut Tensor, grad: &Tensor) -> Result<(), OjasError> {
+        let mut w = WireWriter::new();
+        w.tensor(self, acc, "accumulate_grad")?;
+        w.tensor(self, grad, "accumulate_grad")?;
+        *acc = self.call_one_tensor(PLUGIN_OP_ACCUMULATE_GRAD, "accumulate_grad", &w.buf)?;
+        Ok(())
+    }
+
+    fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
+        let mut w = WireWriter::new();
+        w.tensor(self, grad, "scale_grad")?;
+        w.f32(scale);
+        *grad = self.call_one_tensor(PLUGIN_OP_SCALE_GRAD, "scale_grad", &w.buf)?;
+        Ok(())
+    }
+
+    fn adamw_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        moment1: &mut Tensor,
+        moment2: &mut Tensor,
+        step: u64,
+        config: AdamWConfig,
+    ) -> Result<(), OjasError> {
+        let mut w = WireWriter::new();
+        w.tensor(self, param, "adamw_step")?;
+        w.tensor(self, grad, "adamw_step")?;
+        w.tensor(self, moment1, "adamw_step")?;
+        w.tensor(self, moment2, "adamw_step")?;
+        w.u64(step);
+        w.f64(config.lr);
+        w.f64(config.beta1);
+        w.f64(config.beta2);
+        w.f64(config.eps);
+        w.f64(config.weight_decay);
+        let resp = self.call_op(PLUGIN_OP_ADAMW_STEP, "adamw_step", &w.buf)?;
+        let mut r = WireReader::new(&resp);
+        *param = r.tensor(self, "adamw_step")?;
+        *moment1 = r.tensor(self, "adamw_step")?;
+        *moment2 = r.tensor(self, "adamw_step")?;
+        Ok(())
+    }
+
+    fn muon_ns5_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        momentum: &mut Tensor,
+        config: MuonNs5Config,
+    ) -> Result<(), OjasError> {
+        let mut w = WireWriter::new();
+        w.tensor(self, param, "muon_ns5_step")?;
+        w.tensor(self, grad, "muon_ns5_step")?;
+        w.tensor(self, momentum, "muon_ns5_step")?;
+        w.f64(config.lr);
+        w.f64(config.momentum);
+        w.f64(config.weight_decay);
+        w.bool(config.nesterov);
+        w.u8(match config.ns5 {
+            Ns5Precision::F32 => 0,
+            Ns5Precision::Bf16 => 1,
+        });
+        let resp = self.call_op(PLUGIN_OP_MUON_NS5_STEP, "muon_ns5_step", &w.buf)?;
+        let mut r = WireReader::new(&resp);
+        *param = r.tensor(self, "muon_ns5_step")?;
+        *momentum = r.tensor(self, "muon_ns5_step")?;
+        Ok(())
+    }
+}
+
 /// Build a valid [`PluginInfo`] for tests or plugins.
 pub fn make_plugin_info(
     device_code: u32,
@@ -2140,12 +2304,16 @@ mod tests {
 
     struct MockLib {
         info: PluginInfo,
+        fields: PluginAbiFields,
         mem: PluginMemory,
     }
 
     impl PluginLibrary for MockLib {
         fn info(&self) -> Result<PluginInfo, PluginCallError> {
             Ok(self.info)
+        }
+        fn abi_fields(&self) -> Result<PluginAbiFields, PluginCallError> {
+            Ok(self.fields.clone())
         }
         fn open(&self, _budget_bytes: u64) -> Result<u64, PluginCallError> {
             Ok(1)
@@ -2189,6 +2357,17 @@ mod tests {
     struct CountingLoader {
         loads: AtomicUsize,
         info: PluginInfo,
+        fields: PluginAbiFields,
+    }
+
+    impl CountingLoader {
+        fn new(info: PluginInfo) -> Self {
+            Self {
+                loads: AtomicUsize::new(0),
+                info,
+                fields: plugin_abi_field_layout(),
+            }
+        }
     }
 
     impl PluginLoader for CountingLoader {
@@ -2200,6 +2379,7 @@ mod tests {
             self.loads.fetch_add(1, Ordering::SeqCst);
             Ok(Arc::new(MockLib {
                 info: self.info,
+                fields: self.fields.clone(),
                 mem: PluginMemory {
                     struct_size: size_of::<PluginMemory>() as u32,
                     struct_align: align_of::<PluginMemory>() as u32,
@@ -2268,10 +2448,12 @@ mod tests {
         let link = dir.join("link.so");
         std::os::unix::fs::symlink(&plugin_file, &link).unwrap();
 
-        let loader = Arc::new(CountingLoader {
-            loads: AtomicUsize::new(0),
-            info: make_plugin_info(DEVICE_CUDA, PLUGIN_CAP_TRAINING, "ojas-cuda", "ddae951"),
-        });
+        let loader = Arc::new(CountingLoader::new(make_plugin_info(
+            DEVICE_CUDA,
+            PLUGIN_CAP_TRAINING,
+            "ojas-cuda",
+            "ddae951",
+        )));
         register_plugin_loader(loader.clone());
         set_plugin_root(dir.to_str().unwrap()).unwrap();
 
@@ -2299,6 +2481,120 @@ mod tests {
 
         clear_cuda_plugin();
         assert!(!has_cuda_plugin());
+        reset_plugin_registry_for_tests();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plugin_paths_reject_lengths_exceeding_inline_path_max() {
+        let _guard = crate::tests::guard();
+        reset_plugin_registry_for_tests();
+
+        let oversized_root = "/".to_string() + &"a".repeat(crate::INLINE_PATH_MAX);
+        assert!(oversized_root.len() > crate::INLINE_PATH_MAX);
+        let err = set_plugin_root(&oversized_root).unwrap_err();
+        assert!(
+            err.contains(&crate::INLINE_PATH_MAX.to_string()),
+            "unexpected set_plugin_root error: {err}"
+        );
+
+        let dir = std::env::temp_dir();
+        let oversized_rel = "a".repeat(crate::INLINE_PATH_MAX + 1);
+        let err = verify_plugin_file(&dir, &oversized_rel)
+            .err()
+            .expect("oversized relative path must be rejected");
+        assert!(
+            err.contains(&crate::INLINE_PATH_MAX.to_string()),
+            "unexpected verify_plugin_file error: {err}"
+        );
+
+        reset_plugin_registry_for_tests();
+    }
+
+    #[test]
+    fn abi_fields_handshake_detects_every_equal_width_field_swap_and_size_mismatch() {
+        let base = plugin_abi_field_layout();
+        assert_eq!(base.count as usize, PLUGIN_ABI_FIELD_COUNT);
+        validate_plugin_abi_fields(&base).expect("host layout must validate against itself");
+
+        // Swapping any two equal-width fields within PluginInfo (0..10) or
+        // within PluginMemory (10..20) must be rejected with the field name.
+        for range in [0..10usize, 10..PLUGIN_ABI_FIELD_COUNT] {
+            for i in range.clone() {
+                for j in (i + 1)..range.end {
+                    if base.sizes[i] == base.sizes[j] {
+                        let mut swapped = base.clone();
+                        swapped.offsets.swap(i, j);
+                        let err = validate_plugin_abi_fields(&swapped).expect_err(&format!(
+                            "swap of {} and {} must be rejected",
+                            PLUGIN_ABI_FIELD_NAMES[i], PLUGIN_ABI_FIELD_NAMES[j]
+                        ));
+                        assert!(
+                            err.contains(PLUGIN_ABI_FIELD_NAMES[i]),
+                            "error should name {}: {err}",
+                            PLUGIN_ABI_FIELD_NAMES[i]
+                        );
+                    }
+                }
+            }
+        }
+
+        // Field count mismatch must be rejected.
+        let mut bad_count = base.clone();
+        bad_count.count -= 1;
+        assert!(validate_plugin_abi_fields(&bad_count)
+            .unwrap_err()
+            .contains("field count mismatch"));
+
+        // Field size mismatch must be rejected and name the field.
+        let mut bad_size = base;
+        bad_size.sizes[16] = 4; // PluginMemory.memory_bytes (u64 -> u32)
+        let err = validate_plugin_abi_fields(&bad_size).unwrap_err();
+        assert!(
+            err.contains("PluginMemory.memory_bytes"),
+            "unexpected size mismatch error: {err}"
+        );
+    }
+
+    #[test]
+    fn set_cuda_plugin_rejects_abi_field_mismatch_without_caching_or_activating() {
+        let _guard = crate::tests::guard();
+        reset_plugin_registry_for_tests();
+
+        let dir = std::env::temp_dir().join(format!(
+            "ojas-plugin-field-mismatch-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let plugin_file = dir.join("libbad_fields.so");
+        std::fs::write(&plugin_file, b"mock-elf").unwrap();
+
+        let mut swapped = plugin_abi_field_layout();
+        // Swap PluginMemory.resident_bytes (17) and PluginMemory.pool_cache_bytes (18).
+        swapped.offsets.swap(17, 18);
+
+        let loader = Arc::new(CountingLoader {
+            loads: AtomicUsize::new(0),
+            info: make_plugin_info(DEVICE_CUDA, PLUGIN_CAP_TRAINING, "ojas-cuda", "ddae951"),
+            fields: swapped,
+        });
+        register_plugin_loader(loader.clone());
+        set_plugin_root(dir.to_str().unwrap()).unwrap();
+
+        let err = set_cuda_plugin("libbad_fields.so").unwrap_err();
+        assert!(
+            err.contains("PluginMemory.resident_bytes"),
+            "expected PluginMemory.resident_bytes mismatch, got: {err}"
+        );
+        assert!(active_cuda_plugin_info().is_none());
+        assert_eq!(loader.loads.load(Ordering::SeqCst), 1);
+
+        // Failed handshake must not cache the handle: a second attempt invokes load again.
+        assert!(set_cuda_plugin("libbad_fields.so").is_err());
+        assert_eq!(loader.loads.load(Ordering::SeqCst), 2);
+        assert!(active_cuda_plugin_info().is_none());
+
         reset_plugin_registry_for_tests();
         let _ = std::fs::remove_dir_all(&dir);
     }

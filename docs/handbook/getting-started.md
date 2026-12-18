@@ -23,37 +23,20 @@ The starter Rust and Go examples on this page are compiled and executed in CI (`
 - The Metal backend is macOS-only. Off macOS, or with the `metal` feature off, `ojas-metal` builds a stub whose `MetalBackend::new` returns `OjasError::Unsupported` (`ojas-metal/Cargo.toml:11-14`). `ojas-qwen35` is empty off macOS (`ojas-qwen35/Cargo.toml:18`).
 - The versions above are read from manifests and CI, not from an installed compiler.
 
-## 2. Installing and checking out
+## 2. Checkout layout
 
-### Using `ojas` as a crates.io dependency
-
-In any Rust project (Rust 1.100+):
-
-```bash
-cargo add ojas
-# Optional portable GPU compute backend:
-cargo add ojas --features wgpu
-```
-
-Apple Silicon Metal (`ojas-metal`, `ojas-cluster-metal`, `ojas-qwen35-metal`) and NVIDIA CUDA (`ojas-cuda`) are published from their own repositories (`bharathvbcr/tessl` and `bharathvbcr/ojas-cuda`) and depend on versioned `ojas-*` crates.
-
-### Standalone contributor checkout & git worktrees
-
-`ojas` has **zero out-of-tree path dependencies** — every workspace member depends only on in-tree crates or versioned crates.io dependencies (`gusset = "0.0.3"`). You can clone `ojas` to any directory or use linked `git worktree` checkouts directly:
+`ojas`, `extensions/tessl`, and `ffi/gusset` live in one unified repository and Cargo workspace (`Cargo.toml`). No external sibling checkouts are required to build or test the public stack:
 
 ```bash
 git clone https://github.com/bharathvbcr/ojas.git
 cd ojas
-./scripts/check_siblings.sh        # verifies in-tree paths only & workspace resolution
+cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-For coordinated multi-repo development against an unpublished local `gusset` checkout (before `gusset 0.0.3` is live on crates.io), copy `.cargo/config.local.toml.example` to `.cargo/config.local.toml` (gitignored) and pass `--config .cargo/config.local.toml` (or place the `[patch.crates-io]` block in `.cargo/config.toml` locally).
-
-What `./scripts/check_siblings.sh` checks, in order:
-
-1. Reports the checkout kind (`primary checkout` or `linked git worktree` — both are supported).
-2. Resolves every `path = "..."` dependency in every tracked `Cargo.toml` that leaves its member directory and fails if any path is missing or leaves this repository.
-3. Checks that `cargo metadata --locked --offline` resolves the workspace.
+- **`extensions/tessl`:** Apple Silicon Metal 4 extension, registered in the root workspace and target-gated via `cfg(target_os = "macos")` so Linux builds compile stubs cleanly without Xcode.
+- **`ffi/gusset`:** In-process Rust/Go FFI runtime contract, registered in the root workspace (`ffi/gusset/crates/gusset`) and referenced by `go/go.mod` (`replace => ../ffi/gusset`) and `go/gusset.pc` / `go/linux/gusset.pc`.
+- **`sparsl` (optional, external):** `github.com/bharathvbcr/sparsl`. No ojas manifest depends on it.
+- **Git worktrees:** Because every Cargo and Go path dependency stays inside the repository root, `git worktree add` works natively for all workspace members including `tessl`, `ojas-metal`, and `ojas-qwen35`.
 
 ## 3. First build and first test
 
@@ -62,7 +45,6 @@ What `./scripts/check_siblings.sh` checks, in order:
 ### Set-up gate
 
 ```bash
-./scripts/check_siblings.sh
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
@@ -96,7 +78,7 @@ The full suites take tens of minutes; the README says CI gives them 60 to 90 min
 
 `./scripts/ci_local.sh` is "a local approximation of [CI], not a copy" (`AGENTS.md:115-116`). Before you start it:
 
-- On macOS it takes the `mac_heavy` lock and **fails closed (exit 1)** when no wrapper exists. It looks at `OJAS_MAC_HEAVY`, then `../Lappi-decision/tools/mac_heavy.sh`, then `$HOME/Code/research/Lappi-decision/tools/mac_heavy.sh` (`scripts/ci_local.sh:32-35`, `:113-128`). `OJAS_MAC_HEAVY` must be an absolute path to an executable file, or the script exits 64 (`:117-123`). `Lappi-decision` is not in the sibling set of section 2, so a plain clone on a Mac will stop here (inferred; not run).
+- On macOS, if `OJAS_MAC_HEAVY` is set to an absolute path to an executable wrapper, `ci_local.sh` runs under that machine lock. When `OJAS_MAC_HEAVY` is unset, it runs the gates directly without requiring an external `Lappi-decision` checkout. Set `OJAS_HEAVY_LOCK=off` to explicitly bypass a configured `OJAS_MAC_HEAVY` wrapper.
 - `MAC_HEAVY_MAX_LOAD` defaults to 12 and the lock's wait is 4 h, after which it exits 76 (`:36-37`).
 - Exit 0 means every gate ran and passed. **Exit 3 means a gate could not run** (gotip, the dated nightly or the MSRV toolchain is absent) and is not a pass. 64 is bad usage; otherwise a failed gate's own code (`:6-19`). The waiver variable is `OJAS_CI_LOCAL_ALLOW_NOT_RUN`, with exact names `gotip`, `nightly`, `msrv` (`:26-28`, `:55`).
 - On a Mac with a Metal 4 GPU it also runs the real `ojas-metal` tests, which no CI job runs (`AGENTS.md:144-146`).
@@ -181,7 +163,7 @@ Through `ojas::prelude::*`, semantic aliases (`GptLrSchedule`, `GptTrainConfig`)
 ```rust
 use ojas::prelude::*;
 
-let schedule = GptLrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
+let schedule = LrSchedule::cosine(2, 40).unwrap();
 let cfg = GptTrainConfig::nanolab(2, 32, 2, 1337, schedule);   // batch, seq, accum, data seed, schedule
 let params = init_params(&ModelSpec::tiny(), 7, &Budget::new(1 << 30)).unwrap();
 let backend = CpuBackend::new(Budget::new(1 << 30)).with_numerics(Numerics::Exact);

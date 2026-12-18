@@ -1,15 +1,23 @@
-name: release
+name: Release
 
-# Publishes the 22 publishable ojas workspace crates to crates.io in
-# topological dependency order (`ojas-core` through `ojas`, `ojas-capi`, and
-# `ojas-gusset-engine`). Internal helper crates (`ojas-test-support`, `xtask`)
-# remain `publish = false`.
+# Tag-triggered GitHub Release workflow for the ojas workspace.
 #
-# Prerequisites:
-#   - `gusset` at the version declared in `ojas-capi/Cargo.toml` and
-#     `ojas-gusset-engine/Cargo.toml` must already be live on crates.io.
-#   - `CARGO_REGISTRY_TOKEN` secret configured in the repository/environment.
-
+# Gates (all fail closed):
+#   * Releasing (a `v*` tag push, or workflow_dispatch with dry_run=false)
+#     requires `test.yml` to have concluded `success` for exactly $GITHUB_SHA
+#     (scripts/require_green_ci.sh). A missing, running, failed, or unqueryable
+#     run blocks the release.
+#   * Releasing requires a `v*` tag whose version equals `[workspace.package]
+#     version` in Cargo.toml. A workflow_dispatch from a branch is only ever a
+#     dry run.
+#   * `scripts/check_release_ready.sh` verifies clean tree, lockstep workspace
+#     version inheritance across all members, Cargo.lock parity, SECURITY.md,
+#     and CHANGELOG.md formatting (including absence of draft/merge-block
+#     markers).
+#   * crates.io uploads are intentionally NOT enabled here until crate-naming
+#     and path-dependency blockers are resolved separately.
+#   * The GitHub Release is created with `--target "$GITHUB_SHA"` from the
+#     matching CHANGELOG.md section.
 on:
   push:
     tags:
@@ -17,65 +25,72 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: 'Validate packaging and run cargo publish --dry-run without uploading'
-        required: false
-        default: true
+        description: 'Validate release readiness only (do not create GitHub Release)'
         type: boolean
+        default: true
 
 permissions:
-  contents: read
-
-env:
-  CARGO_TERM_COLOR: always
+  contents: write
+  actions: read   # require_green_ci.sh lists workflow runs
 
 jobs:
-  verify-packages:
-    name: verify crates.io packages (dry-run)
+  release:
+    name: verify + release
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Rust toolchain
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-      - name: Verify tag matches workspace crate version
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          TAG_NAME: ${{ github.ref_name }}
-        run: |
-          VERSION="$(awk '/^\[package\]/{f=1;next} /^\[/{f=0} f && /^version =/{gsub(/"/, "", $3); print $3; exit}' ojas/Cargo.toml)"
-          if [ "v${VERSION}" != "${TAG_NAME}" ]; then
-            echo "ERROR: tag ${TAG_NAME} does not match ojas/Cargo.toml version v${VERSION}" >&2
-            exit 1
-          fi
-      - name: Package and dry-run publish all 21 crates
-        run: |
-          ./scripts/publish_crates.sh --package-only
-          ./scripts/publish_crates.sh --dry-run
 
-  publish-crates:
-    name: publish ojas crates to crates.io
-    needs: verify-packages
-    if: github.event_name == 'push' || inputs.dry_run == false
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Rust toolchain
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-      - name: Publish all 21 crates in topological order
+      - name: Require green CI for this exact commit
+        if: ${{ github.event_name == 'push' || inputs.dry_run == false }}
+        timeout-minutes: 5
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
-            echo "ERROR: CARGO_REGISTRY_TOKEN secret is not configured" >&2
+          chmod +x scripts/require_green_ci.sh
+          ./scripts/require_green_ci.sh "$GITHUB_SHA" test.yml
+
+      - name: Tag matches Cargo.toml workspace version
+        run: |
+          set -euo pipefail
+          VERSION="$(python3 -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["version"])')"
+          if [[ -z "$VERSION" ]]; then
+            echo "error: could not parse [workspace.package] version from Cargo.toml" >&2
             exit 1
           fi
-          ./scripts/publish_crates.sh --publish
+          if [[ "${{ github.event_name }}" == "push" || "${{ inputs.dry_run }}" == "false" ]]; then
+            if [[ "$GITHUB_REF_TYPE" != "tag" || "$GITHUB_REF_NAME" != v* ]]; then
+              echo "error: releasing requires a v* tag ref, got $GITHUB_REF_TYPE '$GITHUB_REF_NAME'" >&2
+              exit 1
+            fi
+            TAG="${GITHUB_REF_NAME#v}"
+            if [[ "$TAG" != "$VERSION" ]]; then
+              echo "error: tag v$TAG does not match Cargo.toml workspace version $VERSION" >&2
+              exit 1
+            fi
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Release readiness gate
+        run: |
+          chmod +x scripts/check_release_ready.sh scripts/check_release_ready_test.sh
+          ./scripts/check_release_ready_test.sh
+          ./scripts/check_release_ready.sh
+
+      - name: Create GitHub Release from CHANGELOG
+        if: ${{ github.event_name == 'push' || inputs.dry_run == false }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="v${VERSION}"
+          BODY_FILE="$(mktemp)"
+          trap 'rm -f "$BODY_FILE"' EXIT
+          ./scripts/check_release_ready.sh --extract-changelog "$VERSION" >"$BODY_FILE"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "GitHub Release $TAG already exists; leaving it"
+          else
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "ojas ${VERSION}" --notes-file "$BODY_FILE"
+          fi
