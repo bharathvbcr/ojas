@@ -41,6 +41,79 @@ pub fn emit_wgsl(specs: &[KernelSpec]) -> String {
              return bitcast<f32>(0x7f800000u);\n\
          }\n\
          \n\
+         struct GenF32Split {\n\
+             m: f32,\n\
+             e: i32,\n\
+         }\n\
+         \n\
+         // Exact IEEE-754 mantissa-exponent split for finite non-zero f32: x = m * 2^e, |m| in [1, 2).\n\
+         fn gen_split_f32(x: f32) -> GenF32Split {\n\
+             var v = x;\n\
+             var e_adj: i32 = 0;\n\
+             if ((bitcast<u32>(v) & 0x7f800000u) == 0u) {\n\
+                 v = v * 16777216.0;\n\
+                 e_adj = -24;\n\
+             }\n\
+             let u = bitcast<u32>(v);\n\
+             let e = i32((u >> 23u) & 0xffu) - 127 + e_adj;\n\
+             let m = bitcast<f32>((u & 0x807fffffu) | 0x3f800000u);\n\
+             return GenF32Split(m, e);\n\
+         }\n\
+         \n\
+         // Exact IEEE-754 reconstruction m * 2^e for finite non-zero m with overflow/subnormal handling.\n\
+         fn gen_ldexp_f32(m: f32, e: i32) -> f32 {\n\
+             let sm = gen_split_f32(m);\n\
+             let u = bitcast<u32>(sm.m);\n\
+             let sign = u & 0x80000000u;\n\
+             let e_tot = e + sm.e;\n\
+             if (e_tot > 127) {\n\
+                 return bitcast<f32>(sign | 0x7f800000u);\n\
+             }\n\
+             if (e_tot >= -126) {\n\
+                 return bitcast<f32>((u & 0x807fffffu) | (u32(e_tot + 127) << 23u));\n\
+             }\n\
+             if (e_tot >= -150) {\n\
+                 let shifted = bitcast<f32>((u & 0x807fffffu) | (u32(e_tot + 151) << 23u));\n\
+                 return shifted * bitcast<f32>(0x33800000u);\n\
+             }\n\
+             return bitcast<f32>(sign);\n\
+         }\n\
+         \n\
+         // Extended-range (-g * a) / (b * b) avoiding intermediate f32 overflow and underflow.\n\
+         fn gen_div_bwd_gb(a: f32, b: f32, g: f32) -> f32 {\n\
+             if (nonfinite(a) || nonfinite(b) || nonfinite(g) || b == 0.0) { return gen_nan(); }\n\
+             if (g == 0.0 || a == 0.0) {\n\
+                 let sign = (bitcast<u32>(g) ^ bitcast<u32>(a) ^ 0x80000000u) & 0x80000000u;\n\
+                 return bitcast<f32>(sign);\n\
+             }\n\
+             let sa = gen_split_f32(a);\n\
+             let sb = gen_split_f32(b);\n\
+             let sg = gen_split_f32(g);\n\
+             let num = (-sg.m) * sa.m;\n\
+             let den = sb.m * sb.m;\n\
+             return gen_ldexp_f32(num / den, sg.e + sa.e - 2 * sb.e);\n\
+         }\n\
+         \n\
+         // Extended-range a * b * c avoiding intermediate f32 overflow and underflow.\n\
+         fn gen_mul3_ext(a: f32, b: f32, c: f32) -> f32 {\n\
+             if (nonfinite(a) || nonfinite(b) || nonfinite(c)) { return (a * b) * c; }\n\
+             if (a == 0.0 || b == 0.0 || c == 0.0) {\n\
+                 let sign = (bitcast<u32>(a) ^ bitcast<u32>(b) ^ bitcast<u32>(c)) & 0x80000000u;\n\
+                 return bitcast<f32>(sign);\n\
+             }\n\
+             let sa = gen_split_f32(a);\n\
+             let sb = gen_split_f32(b);\n\
+             let sc = gen_split_f32(c);\n\
+             return gen_ldexp_f32((sa.m * sb.m) * sc.m, sa.e + sb.e + sc.e);\n\
+         }\n\
+         \n\
+         // Overflow-safe g / (2 * y) for sqrt_backward (y <= 0 faults).\n\
+         fn gen_sqrt_bwd_scalar(y: f32, g: f32) -> f32 {\n\
+             if (nonfinite(y) || nonfinite(g) || y <= 0.0) { return gen_nan(); }\n\
+             if (y >= 1.0) { return (g / y) * 0.5; }\n\
+             return g / (2.0 * y);\n\
+         }\n\
+         \n\
          // Safe pow(x, e) matching ojas_core::pow_exact domain rules (WGSL pow is UB for x < 0).\n\
          fn gen_pow(x: f32, e: f32) -> f32 {\n\
              if (nonfinite(x) || nonfinite(e)) { return gen_nan(); }\n\
@@ -325,6 +398,23 @@ fn fmt_expr_wgsl(spec: &KernelSpec, expr: &Expr) -> String {
             let lo = param_word_wgsl(spec, base_lo_param);
             let hi = param_word_wgsl(spec, base_hi_param);
             format!("gen_splitmix64_uniform({lo}, {hi}, i)")
+        }
+        Expr::DivBwdGb { a, b, g } => {
+            let a = fmt_expr_wgsl(spec, a);
+            let b = fmt_expr_wgsl(spec, b);
+            let g = fmt_expr_wgsl(spec, g);
+            format!("gen_div_bwd_gb({a}, {b}, {g})")
+        }
+        Expr::Mul3Ext { a, b, c } => {
+            let a = fmt_expr_wgsl(spec, a);
+            let b = fmt_expr_wgsl(spec, b);
+            let c = fmt_expr_wgsl(spec, c);
+            format!("gen_mul3_ext({a}, {b}, {c})")
+        }
+        Expr::SqrtBwd { y, g } => {
+            let y = fmt_expr_wgsl(spec, y);
+            let g = fmt_expr_wgsl(spec, g);
+            format!("gen_sqrt_bwd_scalar({y}, {g})")
         }
     }
 }

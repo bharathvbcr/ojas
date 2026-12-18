@@ -380,6 +380,83 @@ z ^= z >> 31;
 (z >> 40) as f32 / 16_777_216.0
 }
 
+#[inline(always)]
+fn host_split_f32(x: f32) -> (f32, i32) {
+let mut v = x;
+let mut e_adj = 0i32;
+if (v.to_bits() & 0x7f80_0000u32) == 0u32 {
+v *= 16_777_216.0f32;
+e_adj = -24;
+}
+let u = v.to_bits();
+let e = ((u >> 23) & 0xff) as i32 - 127 + e_adj;
+let m = f32::from_bits((u & 0x807f_ffffu32) | 0x3f80_0000u32);
+(m, e)
+}
+
+#[inline(always)]
+fn host_ldexp_f32(m: f32, e: i32) -> f32 {
+let (sm, se) = host_split_f32(m);
+let u = sm.to_bits();
+let sign = u & 0x8000_0000u32;
+let e_tot = e + se;
+if e_tot > 127 {
+return f32::from_bits(sign | 0x7f80_0000u32);
+}
+if e_tot >= -126 {
+return f32::from_bits((u & 0x807f_ffffu32) | (((e_tot + 127) as u32) << 23));
+}
+if e_tot >= -150 {
+let shifted = f32::from_bits((u & 0x807f_ffffu32) | (((e_tot + 151) as u32) << 23));
+return shifted * f32::from_bits(0x3380_0000u32);
+}
+f32::from_bits(sign)
+}
+
+/// Extended-range `(-g * a) / (b * b)` avoiding intermediate `f32` overflow and underflow.
+pub fn host_div_bwd_gb(a: f32, b: f32, g: f32) -> f32 {
+if !a.is_finite() || !b.is_finite() || !g.is_finite() || b == 0.0 {
+return f32::NAN;
+}
+if g == 0.0 || a == 0.0 {
+let sign = (g.to_bits() ^ a.to_bits() ^ 0x8000_0000u32) & 0x8000_0000u32;
+return f32::from_bits(sign);
+}
+let (ma, ea) = host_split_f32(a);
+let (mb, eb) = host_split_f32(b);
+let (mg, eg) = host_split_f32(g);
+let num = (-mg) * ma;
+let den = mb * mb;
+host_ldexp_f32(num / den, eg + ea - 2 * eb)
+}
+
+/// Extended-range `a * b * c` avoiding intermediate `f32` overflow and underflow.
+pub fn host_mul3_ext(a: f32, b: f32, c: f32) -> f32 {
+if !a.is_finite() || !b.is_finite() || !c.is_finite() {
+return (a * b) * c;
+}
+if a == 0.0 || b == 0.0 || c == 0.0 {
+let sign = (a.to_bits() ^ b.to_bits() ^ c.to_bits()) & 0x8000_0000u32;
+return f32::from_bits(sign);
+}
+let (ma, ea) = host_split_f32(a);
+let (mb, eb) = host_split_f32(b);
+let (mc, ec) = host_split_f32(c);
+host_ldexp_f32((ma * mb) * mc, ea + eb + ec)
+}
+
+/// Overflow-safe `g / (2 * y)` for `sqrt_backward` (`y <= 0` returns `NaN`).
+pub fn host_sqrt_bwd_scalar(y: f32, g: f32) -> f32 {
+if !y.is_finite() || !g.is_finite() || y <= 0.0 {
+return f32::NAN;
+}
+if y >= 1.0 {
+(g / y) * 0.5f32
+} else {
+g / (2.0f32 * y)
+}
+}
+
 /// Deterministic `f64` `tanh(x)` matching `ojas_core::tanh_exact` to 0 ULP.
 pub fn host_tanh(x: f32) -> f32 {
 if x.is_nan() {
@@ -538,7 +615,7 @@ pub fn host_div_bwd(
         if !(g).is_finite() { fault = true; }
         let zero_b: bool = (b == 0.0f32);
         let ga: f32 = (if zero_b { f32::NAN } else { (g / b) });
-        let gb: f32 = (if zero_b { f32::NAN } else { (((-(g)) * a) / (b * b)) });
+        let gb: f32 = (if zero_b { f32::NAN } else { host_div_bwd_gb(a, b, g) });
         let _y0_v: f32 = ga;
         if !_y0_v.is_finite() { fault = true; }
         y0[i] = _y0_v;
@@ -584,7 +661,7 @@ pub fn host_pow_bwd(
         let e: f32 = p_exponent;
         if !(x).is_finite() { fault = true; }
         if !(g).is_finite() { fault = true; }
-        let dx: f32 = (if (e == 0.0f32) { 0.0f32 } else { (if (e == 1.0f32) { g } else { (if (e == 2.0f32) { ((2.0f32 * x) * g) } else { ((g * e) * host_pow(x, (e - 1.0f32))) }) }) });
+        let dx: f32 = (if (e == 0.0f32) { 0.0f32 } else { (if (e == 1.0f32) { g } else { (if (e == 2.0f32) { host_mul3_ext(2.0f32, x, g) } else { host_mul3_ext(g, e, host_pow(x, (e - 1.0f32))) }) }) });
         let _y0_v: f32 = dx;
         if !_y0_v.is_finite() { fault = true; }
         y0[i] = _y0_v;
@@ -625,7 +702,7 @@ pub fn host_sqrt_bwd(
         let g: f32 = x1[i];
         if !(y).is_finite() { fault = true; }
         if !(g).is_finite() { fault = true; }
-        let dx: f32 = (if (y <= 0.0f32) { f32::NAN } else { (g / (2.0f32 * y)) });
+        let dx: f32 = host_sqrt_bwd_scalar(y, g);
         let _y0_v: f32 = dx;
         if !_y0_v.is_finite() { fault = true; }
         y0[i] = _y0_v;

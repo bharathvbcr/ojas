@@ -621,4 +621,279 @@ mod tests {
             );
         }
     }
+
+    fn ulp_distance(a: f32, b: f32) -> u32 {
+        if a == 0.0 && b == 0.0 {
+            return 0;
+        }
+        let to_ordered = |x: f32| -> i64 {
+            let bits = x.to_bits() as i32;
+            if bits < 0 {
+                0x8000_0000_u32 as i64 - (bits as u32 as i64)
+            } else {
+                bits as i64
+            }
+        };
+        (to_ordered(a) - to_ordered(b)).unsigned_abs() as u32
+    }
+
+    #[test]
+    fn extended_range_backward_witnesses_match_cpu_within_two_ulp() {
+        let budget = Budget::new(4 * 1024 * 1024);
+        let cpu = CpuBackend::new(budget.clone());
+
+        let min_sub = f32::from_bits(1);
+        let max_sub = f32::from_bits(0x007f_ffff);
+
+        // Witnesses 1-3: div_backward across |b| > sqrt(f32::MAX), |b| < sqrt(f32::MIN_POSITIVE),
+        // numerator -g*a overflow, and subnormal thresholds.
+        let div_cases: &[(f32, f32, f32)] = &[
+            (1e20, 1e20, 1e20),
+            (1e30, 1e30, 1e30),
+            (f32::MAX, f32::MAX, f32::MAX),
+            (-2e25, 3e25, 4.5e25),
+            (1e-25, 1e-25, 1e-25),
+            (1e-30, 1e-30, 1e-30),
+            (f32::MIN_POSITIVE, f32::MIN_POSITIVE, f32::MIN_POSITIVE),
+            (min_sub, min_sub, min_sub),
+            (max_sub, max_sub, max_sub),
+            (1e25, 1e18, 1e25),
+            (1e30, 1e25, 1e30),
+            (1e-25, 1e-18, 1e-25),
+            (0.0, 1e30, 1e30),
+            (1e30, 1e30, 0.0),
+        ];
+        let a_v: Vec<f32> = div_cases.iter().map(|c| c.0).collect();
+        let b_v: Vec<f32> = div_cases.iter().map(|c| c.1).collect();
+        let g_v: Vec<f32> = div_cases.iter().map(|c| c.2).collect();
+        let ta = Tensor::from_f32(&a_v, &[div_cases.len()], &budget).unwrap();
+        let tb = Tensor::from_f32(&b_v, &[div_cases.len()], &budget).unwrap();
+        let tg = Tensor::from_f32(&g_v, &[div_cases.len()], &budget).unwrap();
+        let (cga, cgb) = cpu.div_backward(&ta, &tb, &tg).unwrap();
+        let cga = cga.to_f32_vec().unwrap();
+        let cgb = cgb.to_f32_vec().unwrap();
+        let (mut hga, mut hgb) = (vec![0.0; div_cases.len()], vec![0.0; div_cases.len()]);
+        let fault = generated_host::host_div_bwd(&a_v, &b_v, &g_v, &mut hga, &mut hgb);
+        assert!(
+            !fault,
+            "host_div_bwd faulted unexpectedly on finite witnesses"
+        );
+        for i in 0..div_cases.len() {
+            assert!(
+                ulp_distance(hga[i], cga[i]) <= 2,
+                "div_bwd ga[{i}] {:?}: got {:e}, want {:e} (ulp={})",
+                div_cases[i],
+                hga[i],
+                cga[i],
+                ulp_distance(hga[i], cga[i])
+            );
+            assert!(
+                ulp_distance(hgb[i], cgb[i]) <= 2,
+                "div_bwd gb[{i}] {:?}: got {:e}, want {:e} (ulp={})",
+                div_cases[i],
+                hgb[i],
+                cgb[i],
+                ulp_distance(hgb[i], cgb[i])
+            );
+        }
+
+        // Witness 4: sqrt_backward across y > f32::MAX / 2, y near 1.0, and subnormals.
+        let sqrt_cases: &[(f32, f32)] = &[
+            (2.5e38, 1e38),
+            (f32::MAX, f32::MAX),
+            (f32::MAX, -f32::MAX),
+            (f32::MAX * 0.5, 1e38),
+            (0.75, f32::MAX),
+            (0.5, f32::MAX),
+            (0.5, min_sub),
+            (min_sub, min_sub),
+            (max_sub, max_sub),
+            (1.0, 0.0),
+        ];
+        let y_v: Vec<f32> = sqrt_cases.iter().map(|c| c.0).collect();
+        let sg_v: Vec<f32> = sqrt_cases.iter().map(|c| c.1).collect();
+        let ty = Tensor::from_f32(&y_v, &[sqrt_cases.len()], &budget).unwrap();
+        let tsg = Tensor::from_f32(&sg_v, &[sqrt_cases.len()], &budget).unwrap();
+        let c_sqrt = cpu.sqrt_backward(&ty, &tsg).unwrap().to_f32_vec().unwrap();
+        let mut h_sqrt = vec![0.0; sqrt_cases.len()];
+        let fault = generated_host::host_sqrt_bwd(&y_v, &sg_v, &mut h_sqrt);
+        assert!(
+            !fault,
+            "host_sqrt_bwd faulted unexpectedly on finite witnesses"
+        );
+        for i in 0..sqrt_cases.len() {
+            assert!(
+                ulp_distance(h_sqrt[i], c_sqrt[i]) <= 2,
+                "sqrt_bwd[{i}] {:?}: got {:e}, want {:e} (ulp={})",
+                sqrt_cases[i],
+                h_sqrt[i],
+                c_sqrt[i],
+                ulp_distance(h_sqrt[i], c_sqrt[i])
+            );
+        }
+
+        // Witnesses 5-6: pow_backward for e == 2.0 (2*x overflow) and general e (g*e overflow/underflow).
+        let pow_cases: &[(f32, f32, f32)] = &[
+            (2.5e38, 0.25, 2.0),
+            (f32::MAX, 0.25, 2.0),
+            (0.25, f32::MAX, 2.0),
+            (1e-30, 1e-15, 2.0),
+            (min_sub, 0.5, 2.0),
+            (0.5, 1e38, 5.0),
+            (1e-10, 1e38, 4.0),
+            (1e-5, 1e38, 3.0),
+            (1e-8, 1e-38, -2.0),
+            (0.25, 2e38, 3.0),
+        ];
+        for &(x, g, e) in pow_cases {
+            let tx = Tensor::from_f32(&[x], &[1], &budget).unwrap();
+            let tg = Tensor::from_f32(&[g], &[1], &budget).unwrap();
+            let want = cpu.pow_backward(&tx, &tg, e).unwrap().to_f32_vec().unwrap()[0];
+            let mut got = [0.0f32; 1];
+            let fault = generated_host::host_pow_bwd(&[x], &[g], &mut got, e);
+            assert!(
+                !fault,
+                "host_pow_bwd({x:e}, {g:e}, e={e}) faulted unexpectedly"
+            );
+            assert!(
+                ulp_distance(got[0], want) <= 2,
+                "pow_bwd({x:e}, {g:e}, e={e}): got {:e}, want {:e} (ulp={})",
+                got[0],
+                want,
+                ulp_distance(got[0], want)
+            );
+        }
+    }
+
+    #[test]
+    fn extended_range_backward_true_overflow_and_domain_faults() {
+        let mut out0 = [0.0f32; 1];
+        let mut out1 = [0.0f32; 1];
+
+        // div_backward: b == 0 and true overflow must fault.
+        assert!(generated_host::host_div_bwd(
+            &[1.0],
+            &[0.0],
+            &[1.0],
+            &mut out0,
+            &mut out1
+        ));
+        assert!(generated_host::host_div_bwd(
+            &[1e20],
+            &[1e-20],
+            &[1.0],
+            &mut out0,
+            &mut out1
+        ));
+
+        // sqrt_backward: y <= 0 and true overflow must fault.
+        assert!(generated_host::host_sqrt_bwd(&[0.0], &[1.0], &mut out0));
+        assert!(generated_host::host_sqrt_bwd(&[-1.0], &[1.0], &mut out0));
+        assert!(generated_host::host_sqrt_bwd(
+            &[0.25],
+            &[f32::MAX],
+            &mut out0
+        ));
+        assert!(generated_host::host_sqrt_bwd(
+            &[f32::from_bits(1)],
+            &[1.0],
+            &mut out0
+        ));
+
+        // pow_backward: true overflow and domain violation must fault.
+        assert!(generated_host::host_pow_bwd(
+            &[f32::MAX],
+            &[1.0],
+            &mut out0,
+            2.0
+        ));
+        assert!(generated_host::host_pow_bwd(
+            &[2.0],
+            &[f32::MAX],
+            &mut out0,
+            3.0
+        ));
+        assert!(generated_host::host_pow_bwd(
+            &[-1.0],
+            &[1.0],
+            &mut out0,
+            1.5
+        ));
+    }
+
+    #[test]
+    fn extended_range_backward_randomized_sweep_within_two_ulp() {
+        let mut state = 0xfeed_face_cafe_beefu64;
+        let mut next_u32 = || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            ((z ^ (z >> 31)) >> 32) as u32
+        };
+        let mut next_finite = || loop {
+            let v = f32::from_bits(next_u32());
+            if v.is_finite() {
+                return v;
+            }
+        };
+
+        for _ in 0..2048 {
+            let a = next_finite();
+            let b = next_finite();
+            let g = next_finite();
+
+            // div_bwd_gb vs f64 reference
+            if b != 0.0 {
+                let want = (-f64::from(g) * f64::from(a) / (f64::from(b) * f64::from(b))) as f32;
+                let got = generated_host::host_div_bwd_gb(a, b, g);
+                if want.is_finite() && got.is_finite() {
+                    assert!(
+                        ulp_distance(got, want) <= 2,
+                        "div_bwd_gb({a:e}, {b:e}, {g:e}): got {got:e}, want {want:e} (ulp={})",
+                        ulp_distance(got, want)
+                    );
+                } else if want.is_finite() {
+                    // Only allowed at the exact f32::MAX rounding boundary (within 2 ULP of MAX).
+                    assert!(
+                        want.abs() >= f32::MAX * (1.0 - 1e-6),
+                        "div_bwd_gb({a:e}, {b:e}, {g:e}) spurious overflow: want={want:e}"
+                    );
+                }
+            }
+
+            // mul3_ext vs f64 reference
+            let want_m = (f64::from(a) * f64::from(b) * f64::from(g)) as f32;
+            let got_m = generated_host::host_mul3_ext(a, b, g);
+            if want_m.is_finite() && got_m.is_finite() {
+                assert!(
+                    ulp_distance(got_m, want_m) <= 2,
+                    "mul3_ext({a:e}, {b:e}, {g:e}): got {got_m:e}, want {want_m:e} (ulp={})",
+                    ulp_distance(got_m, want_m)
+                );
+            } else if want_m.is_finite() {
+                assert!(
+                    want_m.abs() >= f32::MAX * (1.0 - 1e-6),
+                    "mul3_ext({a:e}, {b:e}, {g:e}) spurious overflow: want={want_m:e}"
+                );
+            }
+
+            // sqrt_bwd_scalar vs f64 reference
+            let y = b.abs();
+            if y > 0.0 {
+                let want_s = (f64::from(g) / (2.0 * f64::from(y))) as f32;
+                let got_s = generated_host::host_sqrt_bwd_scalar(y, g);
+                if want_s.is_finite() {
+                    assert!(got_s.is_finite());
+                    assert!(
+                        ulp_distance(got_s, want_s) <= 2,
+                        "sqrt_bwd_scalar({y:e}, {g:e}): got {got_s:e}, want {want_s:e} (ulp={})",
+                        ulp_distance(got_s, want_s)
+                    );
+                } else {
+                    assert!(!got_s.is_finite());
+                }
+            }
+        }
+    }
 }

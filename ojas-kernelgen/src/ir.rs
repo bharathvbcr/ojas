@@ -147,6 +147,34 @@ pub enum Expr {
         /// Name of the `u32` scalar parameter carrying the high 32 bits of the 64-bit RNG base.
         base_hi_param: &'static str,
     },
+    /// Extended-range division backward `gb = (-g * a) / (b * b)` using IEEE-754
+    /// mantissa-exponent separation in 32-bit float and 32-bit integer arithmetic.
+    DivBwdGb {
+        /// Numerator operand `a`.
+        a: Box<Expr>,
+        /// Denominator operand `b`.
+        b: Box<Expr>,
+        /// Upstream gradient `g`.
+        g: Box<Expr>,
+    },
+    /// Extended-range three-factor `f32` product `a * b * c` using IEEE-754
+    /// mantissa-exponent separation in 32-bit float and 32-bit integer arithmetic.
+    Mul3Ext {
+        /// First multiplicand `a`.
+        a: Box<Expr>,
+        /// Second multiplicand `b`.
+        b: Box<Expr>,
+        /// Third multiplicand `c`.
+        c: Box<Expr>,
+    },
+    /// Overflow-safe square-root backward `g / (2 * y)` from saved output `y`
+    /// (`y <= 0` returns quiet `NaN`).
+    SqrtBwd {
+        /// Saved forward output `y = sqrt(x)`.
+        y: Box<Expr>,
+        /// Upstream gradient `g`.
+        g: Box<Expr>,
+    },
 }
 
 /// Statements inside an elementwise kernel body.
@@ -328,6 +356,32 @@ pub fn select(cond: Expr, then_val: Expr, else_val: Expr) -> Expr {
         cond: Box::new(cond),
         then_val: Box::new(then_val),
         else_val: Box::new(else_val),
+    }
+}
+
+/// Construct an extended-range `div_backward` denominator gradient [`Expr::DivBwdGb`].
+pub fn div_bwd_gb(a: Expr, b: Expr, g: Expr) -> Expr {
+    Expr::DivBwdGb {
+        a: Box::new(a),
+        b: Box::new(b),
+        g: Box::new(g),
+    }
+}
+
+/// Construct an extended-range three-factor product [`Expr::Mul3Ext`].
+pub fn mul3_ext(a: Expr, b: Expr, c: Expr) -> Expr {
+    Expr::Mul3Ext {
+        a: Box::new(a),
+        b: Box::new(b),
+        c: Box::new(c),
+    }
+}
+
+/// Construct an overflow-safe `sqrt_backward` expression [`Expr::SqrtBwd`].
+pub fn sqrt_bwd(y: Expr, g: Expr) -> Expr {
+    Expr::SqrtBwd {
+        y: Box::new(y),
+        g: Box::new(g),
     }
 }
 

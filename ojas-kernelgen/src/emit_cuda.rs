@@ -67,6 +67,90 @@ pub fn emit_cuda(specs: &[KernelSpec]) -> String {
              return (__float_as_uint(x) & 0x7f800000u) != 0x7f800000u;\n\
          }\n\
          \n\
+         struct QdGenF32Split {\n\
+             float m;\n\
+             int e;\n\
+         };\n\
+         \n\
+         // Exact IEEE-754 mantissa-exponent split for finite non-zero float: x = m * 2^e, |m| in [1, 2).\n\
+         __device__ __forceinline__ QdGenF32Split qd_gen_split_f32(float x) {\n\
+             float v = x;\n\
+             int e_adj = 0;\n\
+             if ((__float_as_uint(v) & 0x7f800000u) == 0u) {\n\
+                 v = v * 16777216.0f;\n\
+                 e_adj = -24;\n\
+             }\n\
+             const unsigned int u = __float_as_uint(v);\n\
+             const int e = (int)((u >> 23u) & 0xffu) - 127 + e_adj;\n\
+             const float m = __uint_as_float((u & 0x807fffffu) | 0x3f800000u);\n\
+             QdGenF32Split res;\n\
+             res.m = m;\n\
+             res.e = e;\n\
+             return res;\n\
+         }\n\
+         \n\
+         // Exact IEEE-754 reconstruction m * 2^e for finite non-zero m with overflow/subnormal handling.\n\
+         __device__ __forceinline__ float qd_gen_ldexp_f32(float m, int e) {\n\
+             const QdGenF32Split sm = qd_gen_split_f32(m);\n\
+             const unsigned int u = __float_as_uint(sm.m);\n\
+             const unsigned int sign = u & 0x80000000u;\n\
+             const int e_tot = e + sm.e;\n\
+             if (e_tot > 127) {\n\
+                 return __uint_as_float(sign | 0x7f800000u);\n\
+             }\n\
+             if (e_tot >= -126) {\n\
+                 return __uint_as_float((u & 0x807fffffu) | ((unsigned int)(e_tot + 127) << 23u));\n\
+             }\n\
+             if (e_tot >= -150) {\n\
+                 const float shifted = __uint_as_float((u & 0x807fffffu) | ((unsigned int)(e_tot + 151) << 23u));\n\
+                 return shifted * __uint_as_float(0x33800000u);\n\
+             }\n\
+             return __uint_as_float(sign);\n\
+         }\n\
+         \n\
+         // Extended-range (-g * a) / (b * b) avoiding intermediate f32 overflow and underflow.\n\
+         __device__ __forceinline__ float qd_gen_div_bwd_gb(float a, float b, float g) {\n\
+             if (!qd_gen_isfinite(a) || !qd_gen_isfinite(b) || !qd_gen_isfinite(g) || b == 0.0f) {\n\
+                 return qd_gen_nan();\n\
+             }\n\
+             if (g == 0.0f || a == 0.0f) {\n\
+                 const unsigned int sign = (__float_as_uint(g) ^ __float_as_uint(a) ^ 0x80000000u) & 0x80000000u;\n\
+                 return __uint_as_float(sign);\n\
+             }\n\
+             const QdGenF32Split sa = qd_gen_split_f32(a);\n\
+             const QdGenF32Split sb = qd_gen_split_f32(b);\n\
+             const QdGenF32Split sg = qd_gen_split_f32(g);\n\
+             const float num = (-sg.m) * sa.m;\n\
+             const float den = sb.m * sb.m;\n\
+             return qd_gen_ldexp_f32(num / den, sg.e + sa.e - 2 * sb.e);\n\
+         }\n\
+         \n\
+         // Extended-range a * b * c avoiding intermediate f32 overflow and underflow.\n\
+         __device__ __forceinline__ float qd_gen_mul3_ext(float a, float b, float c) {\n\
+             if (!qd_gen_isfinite(a) || !qd_gen_isfinite(b) || !qd_gen_isfinite(c)) {\n\
+                 return (a * b) * c;\n\
+             }\n\
+             if (a == 0.0f || b == 0.0f || c == 0.0f) {\n\
+                 const unsigned int sign = (__float_as_uint(a) ^ __float_as_uint(b) ^ __float_as_uint(c)) & 0x80000000u;\n\
+                 return __uint_as_float(sign);\n\
+             }\n\
+             const QdGenF32Split sa = qd_gen_split_f32(a);\n\
+             const QdGenF32Split sb = qd_gen_split_f32(b);\n\
+             const QdGenF32Split sc = qd_gen_split_f32(c);\n\
+             return qd_gen_ldexp_f32((sa.m * sb.m) * sc.m, sa.e + sb.e + sc.e);\n\
+         }\n\
+         \n\
+         // Overflow-safe g / (2 * y) for sqrt_backward (y <= 0 faults).\n\
+         __device__ __forceinline__ float qd_gen_sqrt_bwd_scalar(float y, float g) {\n\
+             if (!qd_gen_isfinite(y) || !qd_gen_isfinite(g) || y <= 0.0f) {\n\
+                 return qd_gen_nan();\n\
+             }\n\
+             if (y >= 1.0f) {\n\
+                 return (g / y) * 0.5f;\n\
+             }\n\
+             return g / (2.0f * y);\n\
+         }\n\
+         \n\
          __device__ __forceinline__ double qd_gen_bits_to_f64(unsigned long long bits) {\n\
              return __longlong_as_double((long long)bits);\n\
          }\n\
@@ -853,5 +937,22 @@ fn fmt_expr_cuda(expr: &Expr) -> String {
             base_lo_param,
             base_hi_param,
         } => format!("qd_gen_splitmix64_uniform(p_{base_lo_param}, p_{base_hi_param}, i)"),
+        Expr::DivBwdGb { a, b, g } => {
+            let a = fmt_expr_cuda(a);
+            let b = fmt_expr_cuda(b);
+            let g = fmt_expr_cuda(g);
+            format!("qd_gen_div_bwd_gb({a}, {b}, {g})")
+        }
+        Expr::Mul3Ext { a, b, c } => {
+            let a = fmt_expr_cuda(a);
+            let b = fmt_expr_cuda(b);
+            let c = fmt_expr_cuda(c);
+            format!("qd_gen_mul3_ext({a}, {b}, {c})")
+        }
+        Expr::SqrtBwd { y, g } => {
+            let y = fmt_expr_cuda(y);
+            let g = fmt_expr_cuda(g);
+            format!("qd_gen_sqrt_bwd_scalar({y}, {g})")
+        }
     }
 }

@@ -8,6 +8,79 @@ using namespace metal;
 #define GEN_CHUNK 4096u
 #define GEN_THREADS 256u
 
+struct GenF32Split {
+float m;
+int e;
+};
+
+// Exact IEEE-754 mantissa-exponent split for finite non-zero float: x = m * 2^e, |m| in [1, 2).
+inline GenF32Split gen_split_f32(float x) {
+float v = x;
+int e_adj = 0;
+if ((as_type<uint>(v) & 0x7f800000u) == 0u) {
+v = v * 16777216.0f;
+e_adj = -24;
+}
+const uint u = as_type<uint>(v);
+const int e = int((u >> 23u) & 0xffu) - 127 + e_adj;
+const float m = as_type<float>((u & 0x807fffffu) | 0x3f800000u);
+return GenF32Split{m, e};
+}
+
+// Exact IEEE-754 reconstruction m * 2^e for finite non-zero m with overflow/subnormal handling.
+inline float gen_ldexp_f32(float m, int e) {
+const GenF32Split sm = gen_split_f32(m);
+const uint u = as_type<uint>(sm.m);
+const uint sign = u & 0x80000000u;
+const int e_tot = e + sm.e;
+if (e_tot > 127) {
+return as_type<float>(sign | 0x7f800000u);
+}
+if (e_tot >= -126) {
+return as_type<float>((u & 0x807fffffu) | (uint(e_tot + 127) << 23u));
+}
+if (e_tot >= -150) {
+const float shifted = as_type<float>((u & 0x807fffffu) | (uint(e_tot + 151) << 23u));
+return shifted * as_type<float>(0x33800000u);
+}
+return as_type<float>(sign);
+}
+
+// Extended-range (-g * a) / (b * b) avoiding intermediate f32 overflow and underflow.
+inline float gen_div_bwd_gb(float a, float b, float g) {
+if (!isfinite(a) || !isfinite(b) || !isfinite(g) || b == 0.0f) return NAN;
+if (g == 0.0f || a == 0.0f) {
+const uint sign = (as_type<uint>(g) ^ as_type<uint>(a) ^ 0x80000000u) & 0x80000000u;
+return as_type<float>(sign);
+}
+const GenF32Split sa = gen_split_f32(a);
+const GenF32Split sb = gen_split_f32(b);
+const GenF32Split sg = gen_split_f32(g);
+const float num = (-sg.m) * sa.m;
+const float den = sb.m * sb.m;
+return gen_ldexp_f32(precise::divide(num, den), sg.e + sa.e - 2 * sb.e);
+}
+
+// Extended-range a * b * c avoiding intermediate f32 overflow and underflow.
+inline float gen_mul3_ext(float a, float b, float c) {
+if (!isfinite(a) || !isfinite(b) || !isfinite(c)) return (a * b) * c;
+if (a == 0.0f || b == 0.0f || c == 0.0f) {
+const uint sign = (as_type<uint>(a) ^ as_type<uint>(b) ^ as_type<uint>(c)) & 0x80000000u;
+return as_type<float>(sign);
+}
+const GenF32Split sa = gen_split_f32(a);
+const GenF32Split sb = gen_split_f32(b);
+const GenF32Split sc = gen_split_f32(c);
+return gen_ldexp_f32((sa.m * sb.m) * sc.m, sa.e + sb.e + sc.e);
+}
+
+// Overflow-safe g / (2 * y) for sqrt_backward (y <= 0 faults).
+inline float gen_sqrt_bwd_scalar(float y, float g) {
+if (!isfinite(y) || !isfinite(g) || y <= 0.0f) return NAN;
+if (y >= 1.0f) return precise::divide(g, y) * 0.5f;
+return precise::divide(g, 2.0f * y);
+}
+
 inline float gen_pow(float x, float e) {
 if (!isfinite(x) || !isfinite(e)) return NAN;
 if (e == 0.0f) return 1.0f;
@@ -143,7 +216,7 @@ kernel void ojas_gen_div_bwd(
     if (!isfinite(g)) bad_in = true;
     const bool zero_b = (b == 0.0f);
     const float ga = ((zero_b) ? (NAN) : (precise::divide(g, b)));
-    const float gb = ((zero_b) ? (NAN) : (precise::divide(((-(g)) * a), (b * b))));
+    const float gb = ((zero_b) ? (NAN) : (gen_div_bwd_gb(a, b, g)));
     const float _y0_v = ga;
     if (!isfinite(_y0_v)) bad_out = true;
     y0[i] = _y0_v;
@@ -193,7 +266,7 @@ kernel void ojas_gen_pow_bwd(
     const float e = p_exponent;
     if (!isfinite(x)) bad_in = true;
     if (!isfinite(g)) bad_in = true;
-    const float dx = (((e == 0.0f)) ? (0.0f) : ((((e == 1.0f)) ? (g) : ((((e == 2.0f)) ? (((2.0f * x) * g)) : (((g * e) * gen_pow(x, (e - 1.0f)))))))));
+    const float dx = (((e == 0.0f)) ? (0.0f) : ((((e == 1.0f)) ? (g) : ((((e == 2.0f)) ? (gen_mul3_ext(2.0f, x, g)) : (gen_mul3_ext(g, e, gen_pow(x, (e - 1.0f)))))))));
     const float _y0_v = dx;
     if (!isfinite(_y0_v)) bad_out = true;
     y0[i] = _y0_v;
@@ -238,7 +311,7 @@ kernel void ojas_gen_sqrt_bwd(
     const float g = x1[i];
     if (!isfinite(y)) bad_in = true;
     if (!isfinite(g)) bad_in = true;
-    const float dx = (((y <= 0.0f)) ? (NAN) : (precise::divide(g, (2.0f * y))));
+    const float dx = gen_sqrt_bwd_scalar(y, g);
     const float _y0_v = dx;
     if (!isfinite(_y0_v)) bad_out = true;
     y0[i] = _y0_v;

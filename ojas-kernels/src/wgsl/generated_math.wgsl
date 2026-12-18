@@ -23,6 +23,79 @@ fn gen_inf() -> f32 {
 return bitcast<f32>(0x7f800000u);
 }
 
+struct GenF32Split {
+m: f32,
+e: i32,
+}
+
+// Exact IEEE-754 mantissa-exponent split for finite non-zero f32: x = m * 2^e, |m| in [1, 2).
+fn gen_split_f32(x: f32) -> GenF32Split {
+var v = x;
+var e_adj: i32 = 0;
+if ((bitcast<u32>(v) & 0x7f800000u) == 0u) {
+v = v * 16777216.0;
+e_adj = -24;
+}
+let u = bitcast<u32>(v);
+let e = i32((u >> 23u) & 0xffu) - 127 + e_adj;
+let m = bitcast<f32>((u & 0x807fffffu) | 0x3f800000u);
+return GenF32Split(m, e);
+}
+
+// Exact IEEE-754 reconstruction m * 2^e for finite non-zero m with overflow/subnormal handling.
+fn gen_ldexp_f32(m: f32, e: i32) -> f32 {
+let sm = gen_split_f32(m);
+let u = bitcast<u32>(sm.m);
+let sign = u & 0x80000000u;
+let e_tot = e + sm.e;
+if (e_tot > 127) {
+return bitcast<f32>(sign | 0x7f800000u);
+}
+if (e_tot >= -126) {
+return bitcast<f32>((u & 0x807fffffu) | (u32(e_tot + 127) << 23u));
+}
+if (e_tot >= -150) {
+let shifted = bitcast<f32>((u & 0x807fffffu) | (u32(e_tot + 151) << 23u));
+return shifted * bitcast<f32>(0x33800000u);
+}
+return bitcast<f32>(sign);
+}
+
+// Extended-range (-g * a) / (b * b) avoiding intermediate f32 overflow and underflow.
+fn gen_div_bwd_gb(a: f32, b: f32, g: f32) -> f32 {
+if (nonfinite(a) || nonfinite(b) || nonfinite(g) || b == 0.0) { return gen_nan(); }
+if (g == 0.0 || a == 0.0) {
+let sign = (bitcast<u32>(g) ^ bitcast<u32>(a) ^ 0x80000000u) & 0x80000000u;
+return bitcast<f32>(sign);
+}
+let sa = gen_split_f32(a);
+let sb = gen_split_f32(b);
+let sg = gen_split_f32(g);
+let num = (-sg.m) * sa.m;
+let den = sb.m * sb.m;
+return gen_ldexp_f32(num / den, sg.e + sa.e - 2 * sb.e);
+}
+
+// Extended-range a * b * c avoiding intermediate f32 overflow and underflow.
+fn gen_mul3_ext(a: f32, b: f32, c: f32) -> f32 {
+if (nonfinite(a) || nonfinite(b) || nonfinite(c)) { return (a * b) * c; }
+if (a == 0.0 || b == 0.0 || c == 0.0) {
+let sign = (bitcast<u32>(a) ^ bitcast<u32>(b) ^ bitcast<u32>(c)) & 0x80000000u;
+return bitcast<f32>(sign);
+}
+let sa = gen_split_f32(a);
+let sb = gen_split_f32(b);
+let sc = gen_split_f32(c);
+return gen_ldexp_f32((sa.m * sb.m) * sc.m, sa.e + sb.e + sc.e);
+}
+
+// Overflow-safe g / (2 * y) for sqrt_backward (y <= 0 faults).
+fn gen_sqrt_bwd_scalar(y: f32, g: f32) -> f32 {
+if (nonfinite(y) || nonfinite(g) || y <= 0.0) { return gen_nan(); }
+if (y >= 1.0) { return (g / y) * 0.5; }
+return g / (2.0 * y);
+}
+
 // Safe pow(x, e) matching ojas_core::pow_exact domain rules (WGSL pow is UB for x < 0).
 fn gen_pow(x: f32, e: f32) -> f32 {
 if (nonfinite(x) || nonfinite(e)) { return gen_nan(); }
@@ -152,7 +225,7 @@ fn gen_div_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw
     report(g);
     let zero_b = (b == 0.0);
     let ga = select((g / b), gen_nan(), zero_b);
-    let gb = select((((-(g)) * a) / (b * b)), gen_nan(), zero_b);
+    let gb = select(gen_div_bwd_gb(a, b, g), gen_nan(), zero_b);
     let _y0_v = ga;
     report(_y0_v);
     y0[i] = _y0_v;
@@ -183,7 +256,7 @@ fn gen_pow_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw
     let e = pf(1u);
     report(x);
     report(g);
-    let dx = select(select(select(((g * e) * gen_pow(x, (e - 1.0))), ((2.0 * x) * g), (e == 2.0)), g, (e == 1.0)), 0.0, (e == 0.0));
+    let dx = select(select(select(gen_mul3_ext(g, e, gen_pow(x, (e - 1.0))), gen_mul3_ext(2.0, x, g), (e == 2.0)), g, (e == 1.0)), 0.0, (e == 0.0));
     let _y0_v = dx;
     report(_y0_v);
     y0[i] = _y0_v;
@@ -211,7 +284,7 @@ fn gen_sqrt_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) n
     let g = x1[i];
     report(y);
     report(g);
-    let dx = select((g / (2.0 * y)), gen_nan(), (y <= 0.0));
+    let dx = gen_sqrt_bwd_scalar(y, g);
     let _y0_v = dx;
     report(_y0_v);
     y0[i] = _y0_v;

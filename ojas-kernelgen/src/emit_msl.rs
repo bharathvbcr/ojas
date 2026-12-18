@@ -26,6 +26,79 @@ pub fn emit_msl(specs: &[KernelSpec]) -> String {
          #define GEN_CHUNK 4096u\n\
          #define GEN_THREADS 256u\n\
          \n\
+         struct GenF32Split {\n\
+             float m;\n\
+             int e;\n\
+         };\n\
+         \n\
+         // Exact IEEE-754 mantissa-exponent split for finite non-zero float: x = m * 2^e, |m| in [1, 2).\n\
+         inline GenF32Split gen_split_f32(float x) {\n\
+             float v = x;\n\
+             int e_adj = 0;\n\
+             if ((as_type<uint>(v) & 0x7f800000u) == 0u) {\n\
+                 v = v * 16777216.0f;\n\
+                 e_adj = -24;\n\
+             }\n\
+             const uint u = as_type<uint>(v);\n\
+             const int e = int((u >> 23u) & 0xffu) - 127 + e_adj;\n\
+             const float m = as_type<float>((u & 0x807fffffu) | 0x3f800000u);\n\
+             return GenF32Split{m, e};\n\
+         }\n\
+         \n\
+         // Exact IEEE-754 reconstruction m * 2^e for finite non-zero m with overflow/subnormal handling.\n\
+         inline float gen_ldexp_f32(float m, int e) {\n\
+             const GenF32Split sm = gen_split_f32(m);\n\
+             const uint u = as_type<uint>(sm.m);\n\
+             const uint sign = u & 0x80000000u;\n\
+             const int e_tot = e + sm.e;\n\
+             if (e_tot > 127) {\n\
+                 return as_type<float>(sign | 0x7f800000u);\n\
+             }\n\
+             if (e_tot >= -126) {\n\
+                 return as_type<float>((u & 0x807fffffu) | (uint(e_tot + 127) << 23u));\n\
+             }\n\
+             if (e_tot >= -150) {\n\
+                 const float shifted = as_type<float>((u & 0x807fffffu) | (uint(e_tot + 151) << 23u));\n\
+                 return shifted * as_type<float>(0x33800000u);\n\
+             }\n\
+             return as_type<float>(sign);\n\
+         }\n\
+         \n\
+         // Extended-range (-g * a) / (b * b) avoiding intermediate f32 overflow and underflow.\n\
+         inline float gen_div_bwd_gb(float a, float b, float g) {\n\
+             if (!isfinite(a) || !isfinite(b) || !isfinite(g) || b == 0.0f) return NAN;\n\
+             if (g == 0.0f || a == 0.0f) {\n\
+                 const uint sign = (as_type<uint>(g) ^ as_type<uint>(a) ^ 0x80000000u) & 0x80000000u;\n\
+                 return as_type<float>(sign);\n\
+             }\n\
+             const GenF32Split sa = gen_split_f32(a);\n\
+             const GenF32Split sb = gen_split_f32(b);\n\
+             const GenF32Split sg = gen_split_f32(g);\n\
+             const float num = (-sg.m) * sa.m;\n\
+             const float den = sb.m * sb.m;\n\
+             return gen_ldexp_f32(precise::divide(num, den), sg.e + sa.e - 2 * sb.e);\n\
+         }\n\
+         \n\
+         // Extended-range a * b * c avoiding intermediate f32 overflow and underflow.\n\
+         inline float gen_mul3_ext(float a, float b, float c) {\n\
+             if (!isfinite(a) || !isfinite(b) || !isfinite(c)) return (a * b) * c;\n\
+             if (a == 0.0f || b == 0.0f || c == 0.0f) {\n\
+                 const uint sign = (as_type<uint>(a) ^ as_type<uint>(b) ^ as_type<uint>(c)) & 0x80000000u;\n\
+                 return as_type<float>(sign);\n\
+             }\n\
+             const GenF32Split sa = gen_split_f32(a);\n\
+             const GenF32Split sb = gen_split_f32(b);\n\
+             const GenF32Split sc = gen_split_f32(c);\n\
+             return gen_ldexp_f32((sa.m * sb.m) * sc.m, sa.e + sb.e + sc.e);\n\
+         }\n\
+         \n\
+         // Overflow-safe g / (2 * y) for sqrt_backward (y <= 0 faults).\n\
+         inline float gen_sqrt_bwd_scalar(float y, float g) {\n\
+             if (!isfinite(y) || !isfinite(g) || y <= 0.0f) return NAN;\n\
+             if (y >= 1.0f) return precise::divide(g, y) * 0.5f;\n\
+             return precise::divide(g, 2.0f * y);\n\
+         }\n\
+         \n\
          inline float gen_pow(float x, float e) {\n\
              if (!isfinite(x) || !isfinite(e)) return NAN;\n\
              if (e == 0.0f) return 1.0f;\n\
@@ -339,5 +412,22 @@ fn fmt_expr_msl(expr: &Expr) -> String {
             base_lo_param,
             base_hi_param,
         } => format!("gen_splitmix64_uniform(p_{base_lo_param}, p_{base_hi_param}, i)"),
+        Expr::DivBwdGb { a, b, g } => {
+            let a = fmt_expr_msl(a);
+            let b = fmt_expr_msl(b);
+            let g = fmt_expr_msl(g);
+            format!("gen_div_bwd_gb({a}, {b}, {g})")
+        }
+        Expr::Mul3Ext { a, b, c } => {
+            let a = fmt_expr_msl(a);
+            let b = fmt_expr_msl(b);
+            let c = fmt_expr_msl(c);
+            format!("gen_mul3_ext({a}, {b}, {c})")
+        }
+        Expr::SqrtBwd { y, g } => {
+            let y = fmt_expr_msl(y);
+            let g = fmt_expr_msl(g);
+            format!("gen_sqrt_bwd_scalar({y}, {g})")
+        }
     }
 }

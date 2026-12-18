@@ -8,9 +8,9 @@
 //!   `reduce_sum`, `reduce_mean`, `softmax` (forward and backward).
 
 use crate::ir::{
-    binary, check_finite, f32_lit, let_bool, let_f32, load, nan_f32, param, param_f32, param_u32,
-    read_f32, select, store, unary, var, write_f32, BinaryOp, BroadcastOp, Expr, KernelKind,
-    KernelSpec, ReduceKind, TargetMask, UnaryOp,
+    binary, check_finite, div_bwd_gb, f32_lit, let_bool, let_f32, load, mul3_ext, nan_f32, param,
+    param_f32, param_u32, read_f32, select, sqrt_bwd, store, unary, var, write_f32, BinaryOp,
+    BroadcastOp, Expr, KernelKind, KernelSpec, ReduceKind, TargetMask, UnaryOp,
 };
 
 /// Returns all kernel specifications in canonical deterministic order.
@@ -126,11 +126,7 @@ pub fn shared_specs() -> Vec<KernelSpec> {
                         select(
                             var("zero_b"),
                             nan_f32(),
-                            binary(
-                                Div,
-                                binary(Mul, unary(Neg, var("g")), var("a")),
-                                binary(Mul, var("b"), var("b")),
-                            ),
+                            div_bwd_gb(var("a"), var("b"), var("g")),
                         ),
                     ),
                     store("y0", var("ga")),
@@ -179,10 +175,10 @@ pub fn shared_specs() -> Vec<KernelSpec> {
                                 var("g"),
                                 select(
                                     binary(Eq, var("e"), f32_lit(2.0)),
-                                    binary(Mul, binary(Mul, f32_lit(2.0), var("x")), var("g")),
-                                    binary(
-                                        Mul,
-                                        binary(Mul, var("g"), var("e")),
+                                    mul3_ext(f32_lit(2.0), var("x"), var("g")),
+                                    mul3_ext(
+                                        var("g"),
+                                        var("e"),
                                         binary(Pow, var("x"), binary(Sub, var("e"), f32_lit(1.0))),
                                     ),
                                 ),
@@ -231,14 +227,7 @@ pub fn shared_specs() -> Vec<KernelSpec> {
                     let_f32("g", load("x1")),
                     check_finite(var("y")),
                     check_finite(var("g")),
-                    let_f32(
-                        "dx",
-                        select(
-                            binary(Le, var("y"), f32_lit(0.0)),
-                            nan_f32(),
-                            binary(Div, var("g"), binary(Mul, f32_lit(2.0), var("y"))),
-                        ),
-                    ),
+                    let_f32("dx", sqrt_bwd(var("y"), var("g"))),
                     store("y0", var("dx")),
                 ],
             },

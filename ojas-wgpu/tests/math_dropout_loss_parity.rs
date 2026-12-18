@@ -195,3 +195,142 @@ fn domain_errors_surface_non_finite_on_wgpu() {
         g.pow_forward(&neg, 0.5).unwrap()
     });
 }
+
+fn ulp_distance(a: f32, b: f32) -> u32 {
+    if a == 0.0 && b == 0.0 {
+        return 0;
+    }
+    let to_ordered = |x: f32| -> i64 {
+        let bits = x.to_bits() as i32;
+        if bits < 0 {
+            0x8000_0000_u32 as i64 - (bits as u32 as i64)
+        } else {
+            bits as i64
+        }
+    };
+    (to_ordered(a) - to_ordered(b)).unsigned_abs() as u32
+}
+
+#[test]
+fn extended_range_backward_ops_match_cpu_within_two_ulp() {
+    let g = fresh_wgpu();
+    let c = CpuBackend::new(Budget::new(1 << 24));
+    let b = Budget::new(1 << 24);
+
+    // div_backward: |b| > sqrt(f32::MAX), |b| < sqrt(f32::MIN_POSITIVE), numerator overflow.
+    let a_v = [
+        1e20f32,
+        1e30,
+        f32::MAX,
+        1e-25,
+        1e-30,
+        f32::MIN_POSITIVE,
+        1e25,
+    ];
+    let b_v = [
+        1e20f32,
+        1e30,
+        f32::MAX,
+        1e-25,
+        1e-30,
+        f32::MIN_POSITIVE,
+        1e18,
+    ];
+    let g_v = [
+        1e20f32,
+        1e30,
+        f32::MAX,
+        1e-25,
+        1e-30,
+        f32::MIN_POSITIVE,
+        1e25,
+    ];
+    let ha = Tensor::from_f32(&a_v, &[a_v.len()], &b).unwrap();
+    let hb = Tensor::from_f32(&b_v, &[b_v.len()], &b).unwrap();
+    let hg = Tensor::from_f32(&g_v, &[g_v.len()], &b).unwrap();
+    let (cga, cgb) = c.div_backward(&ha, &hb, &hg).unwrap();
+    let (gga, ggb) = g
+        .div_backward(
+            &g.upload(&ha).unwrap(),
+            &g.upload(&hb).unwrap(),
+            &g.upload(&hg).unwrap(),
+        )
+        .unwrap();
+    for (i, (&got, &want)) in g
+        .download(&gga)
+        .unwrap()
+        .to_f32_vec()
+        .unwrap()
+        .iter()
+        .zip(cga.to_f32_vec().unwrap().iter())
+        .enumerate()
+    {
+        assert!(
+            ulp_distance(got, want) <= 2,
+            "wgpu div_bwd ga[{i}]: got {got:e}, want {want:e}"
+        );
+    }
+    for (i, (&got, &want)) in g
+        .download(&ggb)
+        .unwrap()
+        .to_f32_vec()
+        .unwrap()
+        .iter()
+        .zip(cgb.to_f32_vec().unwrap().iter())
+        .enumerate()
+    {
+        assert!(
+            ulp_distance(got, want) <= 2,
+            "wgpu div_bwd gb[{i}]: got {got:e}, want {want:e}"
+        );
+    }
+
+    // sqrt_backward: y > f32::MAX / 2 and y < 1.0 with large g.
+    let y_v = [2.5e38f32, f32::MAX, 0.75, 0.5];
+    let sg_v = [1e38f32, f32::MAX, f32::MAX, f32::MAX];
+    let hy = Tensor::from_f32(&y_v, &[y_v.len()], &b).unwrap();
+    let hsg = Tensor::from_f32(&sg_v, &[sg_v.len()], &b).unwrap();
+    let c_sqrt = c.sqrt_backward(&hy, &hsg).unwrap().to_f32_vec().unwrap();
+    let g_sqrt = g
+        .download(
+            &g.sqrt_backward(&g.upload(&hy).unwrap(), &g.upload(&hsg).unwrap())
+                .unwrap(),
+        )
+        .unwrap()
+        .to_f32_vec()
+        .unwrap();
+    for (i, (&got, &want)) in g_sqrt.iter().zip(&c_sqrt).enumerate() {
+        assert!(
+            ulp_distance(got, want) <= 2,
+            "wgpu sqrt_bwd[{i}]: got {got:e}, want {want:e}"
+        );
+    }
+
+    // pow_backward: e == 2.0 (2*x overflow) and general e (g*e overflow).
+    for &(x, grad, exp) in &[
+        (2.5e38f32, 0.25f32, 2.0f32),
+        (f32::MAX, 0.25, 2.0),
+        (0.5, 1e38, 5.0),
+        (1e-10, 1e38, 4.0),
+    ] {
+        let hx = Tensor::from_f32(&[x], &[1], &b).unwrap();
+        let hgr = Tensor::from_f32(&[grad], &[1], &b).unwrap();
+        let want = c
+            .pow_backward(&hx, &hgr, exp)
+            .unwrap()
+            .to_f32_vec()
+            .unwrap()[0];
+        let got = g
+            .download(
+                &g.pow_backward(&g.upload(&hx).unwrap(), &g.upload(&hgr).unwrap(), exp)
+                    .unwrap(),
+            )
+            .unwrap()
+            .to_f32_vec()
+            .unwrap()[0];
+        assert!(
+            ulp_distance(got, want) <= 2,
+            "wgpu pow_bwd({x:e}, {grad:e}, {exp}): got {got:e}, want {want:e}"
+        );
+    }
+}

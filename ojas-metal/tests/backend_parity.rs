@@ -693,3 +693,141 @@ fn pointwise_ops_match_cpu() {
         same_tensor("add dy", &gb, &wb, 0.0, 0.0);
     }
 }
+
+#[test]
+fn extended_range_backward_ops_match_cpu_within_two_ulp() {
+    let ulp_distance = |a: f32, b: f32| -> u32 {
+        if a == 0.0 && b == 0.0 {
+            return 0;
+        }
+        let to_ordered = |x: f32| -> i64 {
+            let bits = x.to_bits() as i32;
+            if bits < 0 {
+                0x8000_0000_u32 as i64 - (bits as u32 as i64)
+            } else {
+                bits as i64
+            }
+        };
+        (to_ordered(a) - to_ordered(b)).unsigned_abs() as u32
+    };
+
+    let (m, c) = (metal(), cpu());
+    let min_sub = f32::from_bits(1);
+
+    // div_backward witnesses
+    let a_v = [
+        1e20f32,
+        1e30,
+        f32::MAX,
+        1e-25,
+        1e-30,
+        f32::MIN_POSITIVE,
+        min_sub,
+        1e25,
+    ];
+    let b_v = [
+        1e20f32,
+        1e30,
+        f32::MAX,
+        1e-25,
+        1e-30,
+        f32::MIN_POSITIVE,
+        min_sub,
+        1e18,
+    ];
+    let g_v = [
+        1e20f32,
+        1e30,
+        f32::MAX,
+        1e-25,
+        1e-30,
+        f32::MIN_POSITIVE,
+        min_sub,
+        1e25,
+    ];
+    let ha = host(&a_v, &[a_v.len()]);
+    let hb = host(&b_v, &[b_v.len()]);
+    let hg = host(&g_v, &[g_v.len()]);
+    let (cga, cgb) = ok("cpu div_bwd", c.div_backward(&ha, &hb, &hg));
+    let (mga, mgb) = ok(
+        "metal div_bwd",
+        m.div_backward(&up(&m, &ha), &up(&m, &hb), &up(&m, &hg)),
+    );
+    for (i, (&got, &want)) in m
+        .download(&mga)
+        .unwrap()
+        .to_f32_vec()
+        .unwrap()
+        .iter()
+        .zip(cga.to_f32_vec().unwrap().iter())
+        .enumerate()
+    {
+        assert!(
+            ulp_distance(got, want) <= 2,
+            "metal div_bwd ga[{i}]: got {got:e}, want {want:e}"
+        );
+    }
+    for (i, (&got, &want)) in m
+        .download(&mgb)
+        .unwrap()
+        .to_f32_vec()
+        .unwrap()
+        .iter()
+        .zip(cgb.to_f32_vec().unwrap().iter())
+        .enumerate()
+    {
+        assert!(
+            ulp_distance(got, want) <= 2,
+            "metal div_bwd gb[{i}]: got {got:e}, want {want:e}"
+        );
+    }
+
+    // sqrt_backward witnesses
+    let y_v = [2.5e38f32, f32::MAX, 0.75, 0.5, min_sub];
+    let sg_v = [1e38f32, f32::MAX, f32::MAX, min_sub, min_sub];
+    let hy = host(&y_v, &[y_v.len()]);
+    let hsg = host(&sg_v, &[sg_v.len()]);
+    let c_sqrt = ok("cpu sqrt_bwd", c.sqrt_backward(&hy, &hsg))
+        .to_f32_vec()
+        .unwrap();
+    let m_sqrt = m
+        .download(&ok(
+            "metal sqrt_bwd",
+            m.sqrt_backward(&up(&m, &hy), &up(&m, &hsg)),
+        ))
+        .unwrap()
+        .to_f32_vec()
+        .unwrap();
+    for (i, (&got, &want)) in m_sqrt.iter().zip(&c_sqrt).enumerate() {
+        assert!(
+            ulp_distance(got, want) <= 2,
+            "metal sqrt_bwd[{i}]: got {got:e}, want {want:e}"
+        );
+    }
+
+    // pow_backward witnesses
+    for &(x, grad, exp) in &[
+        (2.5e38f32, 0.25f32, 2.0f32),
+        (f32::MAX, 0.25, 2.0),
+        (0.5, 1e38, 5.0),
+        (1e-10, 1e38, 4.0),
+    ] {
+        let hx = host(&[x], &[1]);
+        let hgr = host(&[grad], &[1]);
+        let want = ok("cpu pow_bwd", c.pow_backward(&hx, &hgr, exp))
+            .to_f32_vec()
+            .unwrap()[0];
+        let got = m
+            .download(&ok(
+                "metal pow_bwd",
+                m.pow_backward(&up(&m, &hx), &up(&m, &hgr), exp),
+            ))
+            .unwrap()
+            .to_f32_vec()
+            .unwrap()[0];
+        assert!(
+            ulp_distance(got, want) <= 2,
+            "metal pow_bwd({x:e}, {grad:e}, {exp}): got {got:e}, want {want:e}"
+        );
+    }
+}
