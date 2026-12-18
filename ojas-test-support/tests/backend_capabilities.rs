@@ -657,6 +657,7 @@ const METAL_REFUSED_OPS: &[&str] = &[
     "matmul_forward",
     "matmul_backward",
     "cached_attention_forward_with_bias",
+    "dequant_fp8_bf16",
     "cast_f16",
     "to_f16",
     "cast_fp8_e4m3",
@@ -700,13 +701,19 @@ fn metal_capabilities_reflect_partial_exact_contract() {
     assert!(exact_im2col.supports_exact("linear_backward_weight"));
     assert!(exact_im2col.supports_exact("linear_bias_forward"));
     assert!(exact_im2col.supports_exact("conv2d_forward"));
-    // #228's Metal Exact RMSNorm/softmax/SDPA/CE/AdamW dispatch needs
-    // `tessl::exact_ops`, which tessl does not have yet, so Metal still
-    // refuses those ops under Exact.
-    assert!(!exact_im2col.supports("rms_norm_forward"));
-    assert!(!exact_im2col.supports_exact("rms_norm_forward"));
-    assert!(!exact_im2col.supports_exact("causal_sdpa_forward"));
-    assert!(!exact_im2col.supports_exact("adamw_step"));
+    // Metal Exact covers all CORE_EXACT_OPS via tessl::exact_ops + fixed-order GEMM.
+    assert!(
+        exact_im2col
+            .non_exact_ops(ojas_core::CORE_EXACT_OPS)
+            .is_empty(),
+        "Metal Exact missing CORE_EXACT_OPS: {:?}",
+        exact_im2col.non_exact_ops(ojas_core::CORE_EXACT_OPS)
+    );
+    assert!(exact_im2col.supports("rms_norm_forward"));
+    assert!(exact_im2col.supports_exact("rms_norm_forward"));
+    assert!(exact_im2col.supports_exact("causal_sdpa_forward"));
+    assert!(exact_im2col.supports_exact("causal_sdpa_backward"));
+    assert!(exact_im2col.supports_exact("adamw_step"));
     assert!(!exact_im2col.supports("chunked_gdn_forward"));
     assert!(!exact_im2col.supports_exact("chunked_gdn_forward"));
     assert!(!exact_im2col.supports_exact("muon_ns5_step"));
@@ -732,7 +739,7 @@ fn metal_capabilities_reflect_partial_exact_contract() {
     let required = ["linear_forward", "rms_norm_forward", "group_norm_backward"];
     assert_eq!(
         exact_im2col.unsupported_ops(&required),
-        vec!["rms_norm_forward", "group_norm_backward"]
+        vec!["group_norm_backward"]
     );
     assert_eq!(
         exact_im2col.unsupported_ops(&["linear_forward", "hypothetical_op"]),
@@ -740,7 +747,7 @@ fn metal_capabilities_reflect_partial_exact_contract() {
     );
     assert_eq!(
         exact_im2col.non_exact_ops(&required),
-        vec!["rms_norm_forward", "group_norm_backward"]
+        vec!["group_norm_backward"]
     );
 }
 
