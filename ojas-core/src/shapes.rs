@@ -4452,6 +4452,45 @@ pub fn paged_kv_cache_write_dims(
     })
 }
 
+/// Validate `slot_mapping` indices for [`crate::BackendModule::paged_kv_cache_write`]:
+/// every slot must be strictly below `total_slots` and appear at most once.
+/// Returns [`OjasError::OutOfRange`] on any out-of-bounds or duplicate slot.
+pub fn validate_paged_kv_slots(
+    op: &'static str,
+    slots: &[u32],
+    total_slots: usize,
+) -> Result<(), OjasError> {
+    if slots.len() <= 1 {
+        if let Some(&slot) = slots.first() {
+            if (slot as usize) >= total_slots {
+                return Err(OjasError::OutOfRange {
+                    op,
+                    detail: format!("slot_mapping[0] = {slot} >= total pool slots {total_slots}"),
+                });
+            }
+        }
+        return Ok(());
+    }
+    let mut seen = std::collections::HashMap::with_capacity(slots.len());
+    for (idx, &slot) in slots.iter().enumerate() {
+        if (slot as usize) >= total_slots {
+            return Err(OjasError::OutOfRange {
+                op,
+                detail: format!("slot_mapping[{idx}] = {slot} >= total pool slots {total_slots}"),
+            });
+        }
+        if let Some(prev) = seen.insert(slot, idx) {
+            return Err(OjasError::OutOfRange {
+                op,
+                detail: format!(
+                    "duplicate slot_mapping entry {slot} at token indices {prev} and {idx}"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Validated dimensions of [`crate::BackendModule::paged_attention_forward`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PagedAttentionDims {
@@ -8007,5 +8046,55 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn validate_paged_kv_slots_checks_bounds_and_uniqueness() {
+        const OP: &str = "paged_kv_cache_write";
+
+        // Empty, single, non-contiguous unique, and full-pool unique slices succeed.
+        assert!(validate_paged_kv_slots(OP, &[], 0).is_ok());
+        assert!(validate_paged_kv_slots(OP, &[0], 1).is_ok());
+        assert!(validate_paged_kv_slots(OP, &[7, 0, 5, 2], 8).is_ok());
+        assert!(validate_paged_kv_slots(OP, &[3, 1, 0, 2], 4).is_ok());
+
+        // Out-of-range slots fail on both the single-token and multi-token paths.
+        match validate_paged_kv_slots(OP, &[4], 4) {
+            Err(OjasError::OutOfRange { op, detail }) => {
+                assert_eq!(op, OP);
+                assert!(detail.contains('4'), "unexpected detail: {detail}");
+            }
+            other => panic!("expected OutOfRange, got {other:?}"),
+        }
+        match validate_paged_kv_slots(OP, &[0, 9, 1], 8) {
+            Err(OjasError::OutOfRange { op, detail }) => {
+                assert_eq!(op, OP);
+                assert!(detail.contains('9'), "unexpected detail: {detail}");
+            }
+            other => panic!("expected OutOfRange, got {other:?}"),
+        }
+
+        // Duplicate slots fail with OutOfRange naming the op, slot, and both token indices.
+        for &(slots, dup_slot, first_idx, second_idx) in &[
+            (&[2u32, 2][..], 2u32, 0usize, 1usize),
+            (&[3, 1, 5, 1][..], 1, 1, 3),
+            (&[0, 4, 4, 4][..], 4, 1, 2),
+        ] {
+            match validate_paged_kv_slots(OP, slots, 8) {
+                Err(OjasError::OutOfRange { op, detail }) => {
+                    assert_eq!(op, OP);
+                    assert!(
+                        detail.contains(&dup_slot.to_string()),
+                        "missing duplicate slot {dup_slot} in {detail}"
+                    );
+                    assert!(
+                        detail.contains(&first_idx.to_string())
+                            && detail.contains(&second_idx.to_string()),
+                        "missing token indices {first_idx}/{second_idx} in {detail}"
+                    );
+                }
+                other => panic!("expected OutOfRange for {slots:?}, got {other:?}"),
+            }
+        }
     }
 }

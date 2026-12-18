@@ -178,12 +178,12 @@ pub use shapes::{
     silu_forward_dims, slice_backward_dims, slice_dims, softmax_backward_dims,
     softmax_forward_dims, sqrt_backward_dims, sqrt_forward_dims, sub_backward_dims,
     sub_forward_dims, tanh_backward_dims, tanh_forward_dims, topk_rows_dims, validate_cu_seqlens,
-    value_residual_blend_backward_dims, value_residual_blend_forward_dims, AffineDims,
-    AttentionBias, AttentionDims, BroadcastDims, BroadcastMetadata, CeDims, ChannelNormDims,
-    ConcatDims, Conv1dDims, EmbeddingDims, Fp8Dims, GateDims, GdnDecayDims, GdnDims, GroupNormDims,
-    KvDims, LinearCeDims, LinearDims, LinearQDims, MatmulDims, MuonDims, PagedAttentionDims,
-    PagedKvWriteDims, PartialRopeDims, ReduceDims, RmsDims, RopeDims, RopeLayout, SdpaDims,
-    SeqMeanDims, SliceDims, MAX_BROADCAST_RANK, MAX_PERMUTE_RANK,
+    validate_paged_kv_slots, value_residual_blend_backward_dims, value_residual_blend_forward_dims,
+    AffineDims, AttentionBias, AttentionDims, BroadcastDims, BroadcastMetadata, CeDims,
+    ChannelNormDims, ConcatDims, Conv1dDims, EmbeddingDims, Fp8Dims, GateDims, GdnDecayDims,
+    GdnDims, GroupNormDims, KvDims, LinearCeDims, LinearDims, LinearQDims, MatmulDims, MuonDims,
+    PagedAttentionDims, PagedKvWriteDims, PartialRopeDims, ReduceDims, RmsDims, RopeDims,
+    RopeLayout, SdpaDims, SeqMeanDims, SliceDims, MAX_BROADCAST_RANK, MAX_PERMUTE_RANK,
 };
 pub use source::{
     fill_f32, fill_half, source_dims, upload_by_staging, upload_from, upload_from_in_place,

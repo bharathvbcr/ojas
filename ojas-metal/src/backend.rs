@@ -7042,14 +7042,7 @@ fn metal_host_paged_kv_write(
     }
     let slots = slot_mapping.u32_slice()?;
     let total_slots = dims.num_blocks * dims.block_size;
-    for (t, &slot) in slots.iter().enumerate() {
-        if (slot as usize) >= total_slots {
-            return Err(OjasError::OutOfRange {
-                op,
-                detail: format!("slot_mapping[{t}] = {slot} >= {total_slots}"),
-            });
-        }
-    }
+    ojas_core::validate_paged_kv_slots(op, slots, total_slots)?;
     let row = dims.kv_heads * dims.head_dim;
     match pool.dtype() {
         DType::F32 => {
@@ -10066,5 +10059,83 @@ mod policy_tests {
         assert_eq!(exact_f16.metal_numerics(), MetalNumerics::StrictExact);
         assert!(!exact_f16.bf16_accumulation());
         assert_eq!(exact_f16.conv2d_tensorops(), Conv2dTensorOps::Off);
+    }
+
+    #[test]
+    fn metal_host_paged_kv_write_rejects_duplicate_slots_without_mutating_pool() {
+        const OP: &str = "paged_kv_cache_write";
+        let budget = Budget::new(u64::MAX);
+        let (num_blocks, block_size, kv_heads, head_dim) = (2usize, 4usize, 2usize, 4usize);
+        let pool_shape = [num_blocks, block_size, kv_heads, head_dim];
+        let pool_elems = num_blocks * block_size * kv_heads * head_dim;
+        let sentinel: Vec<f32> = (0..pool_elems).map(|i| (i as f32 + 1.0) * 0.125).collect();
+        let src_data: Vec<f32> = (0..3 * kv_heads * head_dim)
+            .map(|i| -(i as f32 + 1.0) * 0.25)
+            .collect();
+        let src = Tensor::from_f32(&src_data, &[3, kv_heads, head_dim], &budget).unwrap();
+        let dup_slots = Tensor::from_u32(&[1, 3, 1], &[3], &budget).unwrap();
+
+        let snapshot = |pool: &Tensor| -> Vec<u32> {
+            match pool.dtype() {
+                DType::F32 => pool
+                    .f32_slice()
+                    .unwrap()
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .collect(),
+                DType::Bf16 => pool
+                    .bf16_slice()
+                    .unwrap()
+                    .iter()
+                    .map(|&x| x as u32)
+                    .collect(),
+                DType::Fp8E4M3 => pool
+                    .fp8_slice()
+                    .unwrap()
+                    .iter()
+                    .map(|&x| x as u32)
+                    .collect(),
+                other => panic!("unexpected pool dtype {other:?}"),
+            }
+        };
+
+        for dtype in [DType::F32, DType::Bf16, DType::Fp8E4M3] {
+            let mut pool = match dtype {
+                DType::F32 => Tensor::from_f32(&sentinel, &pool_shape, &budget).unwrap(),
+                DType::Bf16 => {
+                    let bits: Vec<u16> = sentinel
+                        .iter()
+                        .map(|&v| ojas_core::f32_to_bf16(v))
+                        .collect();
+                    Tensor::from_bf16_bits(&bits, &pool_shape, &budget).unwrap()
+                }
+                DType::Fp8E4M3 => {
+                    let bytes: Vec<u8> = sentinel
+                        .iter()
+                        .map(|&v| ojas_core::f32_to_fp8_e4m3(v))
+                        .collect();
+                    Tensor::from_fp8_e4m3_bits(&bytes, &pool_shape, &budget).unwrap()
+                }
+                _ => unreachable!(),
+            };
+            let before = snapshot(&pool);
+
+            match metal_host_paged_kv_write(OP, &mut pool, &src, &dup_slots) {
+                Err(OjasError::OutOfRange { op, detail }) => {
+                    assert_eq!(op, OP);
+                    assert!(
+                        detail.contains('1') && detail.contains('0') && detail.contains('2'),
+                        "unexpected detail for {dtype:?}: {detail}"
+                    );
+                }
+                other => panic!("expected OutOfRange for {dtype:?}, got {other:?}"),
+            }
+
+            assert_eq!(
+                snapshot(&pool),
+                before,
+                "pool mutated on duplicate slot for {dtype:?}"
+            );
+        }
     }
 }

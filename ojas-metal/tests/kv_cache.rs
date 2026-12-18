@@ -7,7 +7,7 @@ mod common;
 use std::sync::Arc;
 
 use common::*;
-use ojas_core::{sdpa_scale, BackendCore, BackendFloat, BackendModule, OjasError, Tensor};
+use ojas_core::{sdpa_scale, BackendCore, BackendFloat, BackendModule, DType, OjasError, Tensor};
 
 fn bits(t: &Tensor) -> Vec<u32> {
     down(t).iter().map(|x| x.to_bits()).collect()
@@ -604,4 +604,86 @@ fn windowed_ring_decode_matches_the_cpu_backend() {
     // ring put it.
     assert_eq!(bits(&km), bits(&kc));
     assert_eq!(bits(&vm), bits(&vc));
+}
+
+#[test]
+fn paged_kv_cache_write_rejects_duplicate_slots_without_mutating_pool() {
+    let m = metal();
+    let b = host_budget();
+    let (num_blocks, block_size, kv_heads, head_dim) = (2usize, 4usize, 2usize, 4usize);
+    let pool_shape = [num_blocks, block_size, kv_heads, head_dim];
+    let pool_elems = num_blocks * block_size * kv_heads * head_dim;
+    let sentinel: Vec<f32> = (0..pool_elems).map(|i| (i as f32 + 1.0) * 0.125).collect();
+    let src_data: Vec<f32> = (0..3 * kv_heads * head_dim)
+        .map(|i| -(i as f32 + 1.0) * 0.25)
+        .collect();
+    let src = up(
+        &m,
+        &Tensor::from_f32(&src_data, &[3, kv_heads, head_dim], b).unwrap(),
+    );
+    let dup_slots = up(&m, &Tensor::from_u32(&[1, 3, 1], &[3], b).unwrap());
+
+    let snapshot = |pool: &Tensor| -> Vec<u32> {
+        let host = m.download(pool).unwrap();
+        match host.dtype() {
+            DType::F32 => host
+                .f32_slice()
+                .unwrap()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect(),
+            DType::Bf16 => host
+                .bf16_slice()
+                .unwrap()
+                .iter()
+                .map(|&x| x as u32)
+                .collect(),
+            DType::Fp8E4M3 => host
+                .fp8_slice()
+                .unwrap()
+                .iter()
+                .map(|&x| x as u32)
+                .collect(),
+            other => panic!("unexpected pool dtype {other:?}"),
+        }
+    };
+
+    for dtype in [DType::F32, DType::Bf16, DType::Fp8E4M3] {
+        let host_pool = match dtype {
+            DType::F32 => Tensor::from_f32(&sentinel, &pool_shape, b).unwrap(),
+            DType::Bf16 => {
+                let raw: Vec<u16> = sentinel
+                    .iter()
+                    .map(|&v| ojas_core::f32_to_bf16(v))
+                    .collect();
+                Tensor::from_bf16_bits(&raw, &pool_shape, b).unwrap()
+            }
+            DType::Fp8E4M3 => {
+                let raw: Vec<u8> = sentinel
+                    .iter()
+                    .map(|&v| ojas_core::f32_to_fp8_e4m3(v))
+                    .collect();
+                Tensor::from_fp8_e4m3_bits(&raw, &pool_shape, b).unwrap()
+            }
+            _ => unreachable!(),
+        };
+        let mut pool = up(&m, &host_pool);
+        let before = snapshot(&pool);
+
+        match m.paged_kv_cache_write(&mut pool, &src, &dup_slots) {
+            Err(OjasError::OutOfRange { op, detail }) => {
+                assert_eq!(op, "paged_kv_cache_write");
+                assert!(
+                    detail.contains('1') && detail.contains('0') && detail.contains('2'),
+                    "unexpected duplicate detail for {dtype:?}: {detail}"
+                );
+            }
+            other => panic!("expected OutOfRange for {dtype:?}, got {other:?}"),
+        }
+        assert_eq!(
+            snapshot(&pool),
+            before,
+            "duplicate slot mutated Metal pool for {dtype:?}"
+        );
+    }
 }

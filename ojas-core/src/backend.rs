@@ -4259,8 +4259,11 @@ pub trait BackendModule: BackendCore {
 
     /// Write `src` (`[N, Hkv, D]`) into a paged KV cache pool (`[num_blocks, block_size, Hkv, D]`)
     /// at the flat physical slots given by `slot_mapping` (`[N]` `U32`, where slot `s` maps to
-    /// block `s / block_size`, offset `s % block_size`). `cache_pool` must be uniquely owned.
-    /// Validated by [`crate::paged_kv_cache_write_dims`].
+    /// block `s / block_size`, offset `s % block_size`). Every index in `slot_mapping` must be
+    /// unique and within `0..num_blocks * block_size`; out-of-range or duplicate slots fail with
+    /// [`OjasError::OutOfRange`] without mutating `cache_pool`. `cache_pool` must be uniquely
+    /// owned. Validated by [`crate::paged_kv_cache_write_dims`] and
+    /// [`crate::validate_paged_kv_slots`].
     fn paged_kv_cache_write(
         &self,
         cache_pool: &mut Tensor,

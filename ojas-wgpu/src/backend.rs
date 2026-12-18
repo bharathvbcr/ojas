@@ -110,7 +110,7 @@ use ojas_core::{
     rms_qk_norm_backward_dims, rms_qk_norm_forward_dims, rope_half_split_backward_dims,
     rope_half_split_forward_dims, rope_partial_backward_dims, rope_partial_forward_dims,
     scale_grad_dims, sdpa_scale, sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims,
-    silu_forward_dims, topk_rows_dims, value_residual_blend_backward_dims,
+    silu_forward_dims, topk_rows_dims, validate_paged_kv_slots, value_residual_blend_backward_dims,
     value_residual_blend_forward_dims, AdamWConfig, AdamWScalars, AffineGrad, AffineSpec,
     AttentionGrad, AttentionOpts, BackendCapabilities, BackendCore, BackendFloat, BackendId,
     BackendInt, BackendModule, BatchNormOut, Budget, CeChunk, CeGrads, Conv2dParams, ConvGrad,
@@ -6045,16 +6045,7 @@ impl BackendModule for WgpuBackend {
         let smv = self.placed(op, slot_mapping)?;
         let total_slots = product(op, &[dims.num_blocks, dims.block_size])?;
         let slots = self.ids(op, &smv)?;
-        for (t, &slot) in slots.iter().enumerate() {
-            if (slot as usize) >= total_slots {
-                return Err(OjasError::OutOfRange {
-                    op: op.name(),
-                    detail: format!(
-                        "slot_mapping[{t}] = {slot} is outside total pool slots {total_slots}"
-                    ),
-                });
-            }
-        }
+        validate_paged_kv_slots(op.name(), slots, total_slots)?;
         let row = product(op, &[dims.kv_heads, dims.head_dim])?;
         let pool_dtype = pool.dtype();
         let (dtype_tag, epw) = match pool_dtype {
