@@ -35,7 +35,7 @@ use ojas_model::qwen35::adapters::{BaseIdentity, QuantStorage, QuantizerRecord};
 use ojas_model::qwen35::{DeviceHooks, LoraInit, OpenConfig, TapeStepProvider};
 use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
 use ojas_train::lappi::step::{
-    AdamWHyper, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError, StepProvider,
+    AdamWConfig, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError, StepProvider,
 };
 use qwen35_common::lora::*;
 use qwen35_common::*;
@@ -57,12 +57,11 @@ fn fq8() -> PathBuf {
 }
 
 fn identity(path: &Path, quantizer: Option<QuantizerRecord>) -> BaseIdentity {
-    BaseIdentity {
-        file_name: path.file_name().unwrap().to_str().unwrap().to_string(),
-        sha256: open_sha256_hex(path).unwrap().1,
+    BaseIdentity::single(
+        path.file_name().unwrap().to_str().unwrap().to_string(),
+        open_sha256_hex(path).unwrap().1,
         quantizer,
-        shards: Vec::new(),
-    }
+    )
 }
 
 fn twin_record() -> QuantizerRecord {
@@ -81,18 +80,16 @@ fn open_config(
     storage: DType,
     a: ActivationCheckpoint,
 ) -> OpenConfig {
-    OpenConfig {
-        spec: spec(),
-        prefix: PREFIX.to_string(),
-        base_path: path.to_path_buf(),
-        base_file: None,
-        base_id: identity(path, q),
-        linears: storage,
-        table: storage,
-        widest: 16,
-        chunk: DEFAULT_CE_CHUNK,
-        activations: a,
-    }
+    OpenConfig::new(
+        spec(),
+        PREFIX.to_string(),
+        path.to_path_buf(),
+        identity(path, q),
+        16,
+    )
+    .with_linears(storage)
+    .with_table(storage)
+    .with_activations(a)
 }
 
 fn init() -> LoraInit {
@@ -155,12 +152,13 @@ fn outside(_: &[u32], hidden: &[f32]) -> Result<Vec<f32>, StepError> {
 fn arm_line<B: Backend>(name: &str, mut p: TapeStepProvider<B>, scratch: &Path) -> String {
     let n = p.parameters().iter().filter(|s| s.trainable).count();
     let (lr_scale, wd) = (vec![1.0; n], vec![0.01; n]);
-    let hyper = AdamWHyper {
+    let hyper = AdamWConfig {
         lr: 5e-3,
         beta1: 0.9,
         beta2: 0.999,
         eps: 1e-8,
         grad_scale: 0.5,
+        weight_decay: 0.0,
     };
     let mut line = name.to_string();
     for s in 0..3 {

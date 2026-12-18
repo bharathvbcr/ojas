@@ -5,11 +5,22 @@
 //! Complex tiled kernels (GEMM, FlashAttention, Conv2d, multi-pass spatial norms) stay
 //! hand-authored outside this IR.
 
+use std::collections::HashMap;
+
 /// Scalar value types supported by the shared IR.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ScalarType {
     /// 32-bit IEEE-754 floating-point scalar.
     F32,
+    /// Wide-range intermediate floating-point scalar (local intermediates only).
+    ///
+    /// Lowered to native `double` / `f64` on CUDA and Rust host mirrors, and to an
+    /// extended-range `(mantissa: f32, exponent: i32)` representation on f32-only GPU
+    /// targets (MSL and WGSL) to avoid intermediate overflow and underflow.
+    ///
+    /// Buffer bindings and kernel parameters must remain in `F32` (or integer types);
+    /// [`validate_spec`] rejects `WideFloat` in buffers or parameters.
+    WideFloat,
     /// 32-bit unsigned integer scalar.
     U32,
     /// 64-bit unsigned integer scalar.
@@ -112,6 +123,8 @@ pub enum Expr {
     Param(&'static str),
     /// Constant f32 literal (finite).
     ConstF32(f32),
+    /// Constant wide-range floating-point literal (finite).
+    ConstWide(f64),
     /// Constant IEEE-754 quiet NaN (used to signal domain violations like `div` by 0 or `sqrt(x < 0)`).
     NanF32,
     /// Constant u32 literal.
@@ -123,6 +136,10 @@ pub enum Expr {
         /// Name of the read buffer declared in [`KernelSpec::buffers`].
         buf: &'static str,
     },
+    /// Widen an `F32` expression to `WideFloat`.
+    WidenF32(Box<Expr>),
+    /// Narrow a `WideFloat` expression back to `F32`.
+    NarrowF32(Box<Expr>),
     /// Unary operation.
     Unary(UnaryOp, Box<Expr>),
     /// Binary operation.
@@ -263,6 +280,24 @@ pub enum KernelKind {
     RowSoftmaxForward,
     /// Row-wise softmax backward (`dx = y * (g - dot(g, y))`).
     RowSoftmaxBackward,
+    /// Numerically stable row-wise log-softmax forward (`[rows, cols] -> [rows, cols]`).
+    RowLogSoftmaxForward,
+    /// Row-wise log-softmax backward (`dx = g - exp(y) * sum(g)`).
+    RowLogSoftmaxBackward,
+    /// Two-stage chunked NLL loss forward over `log_probs` `[rows, cols]` and `u32` `targets` `[rows]`.
+    NllLossForward,
+    /// NLL loss backward scattering `scale` to `[r, targets[r]]` and zero elsewhere.
+    NllLossBackward,
+    /// Configurable BCE forward (`pos_weight`, `weight`, `mask`, and `Mean`/`Sum`/`None` reduction).
+    BceOptsForward {
+        /// When `true`, inputs are logits; when `false`, inputs are probabilities in `[0, 1]`.
+        from_logits: bool,
+    },
+    /// Configurable BCE backward (`pos_weight`, `weight`, `mask`, optional `grad_output`).
+    BceOptsBackward {
+        /// When `true`, inputs are logits; when `false`, inputs are probabilities in `[0, 1]`.
+        from_logits: bool,
+    },
 }
 
 /// Complete declarative specification of one kernel.
@@ -302,6 +337,21 @@ pub fn f32_lit(v: f32) -> Expr {
     Expr::ConstF32(v)
 }
 
+/// Construct a finite wide-range floating-point literal [`Expr::ConstWide`].
+pub fn wide_lit(v: f64) -> Expr {
+    Expr::ConstWide(v)
+}
+
+/// Construct an explicit widen conversion from `F32` to `WideFloat` ([`Expr::WidenF32`]).
+pub fn widen(e: Expr) -> Expr {
+    Expr::WidenF32(Box::new(e))
+}
+
+/// Construct an explicit narrow conversion from `WideFloat` to `F32` ([`Expr::NarrowF32`]).
+pub fn narrow(e: Expr) -> Expr {
+    Expr::NarrowF32(Box::new(e))
+}
+
 /// Construct a quiet `f32` NaN literal [`Expr::NanF32`].
 pub fn nan_f32() -> Expr {
     Expr::NanF32
@@ -336,6 +386,15 @@ pub fn let_f32(name: &'static str, value: Expr) -> Stmt {
     Stmt::Let {
         name,
         ty: ScalarType::F32,
+        value,
+    }
+}
+
+/// Construct a `WideFloat` local binding statement [`Stmt::Let`].
+pub fn let_wide(name: &'static str, value: Expr) -> Stmt {
+    Stmt::Let {
+        name,
+        ty: ScalarType::WideFloat,
         value,
     }
 }
@@ -394,5 +453,228 @@ pub fn param_u32(name: &'static str) -> ParamDecl {
     ParamDecl {
         name,
         ty: ScalarType::U32,
+    }
+}
+
+/// Validate a [`KernelSpec`] for IR type invariants.
+///
+/// Enforces that `ScalarType::WideFloat` is restricted to local intermediates and never
+/// appears in buffer bindings or kernel parameters, and verifies statement/expression types.
+pub fn validate_spec(spec: &KernelSpec) -> Result<(), String> {
+    for buf in &spec.buffers {
+        if buf.ty == ScalarType::WideFloat {
+            return Err(format!(
+                "kernel `{}` buffer `{}` cannot use WideFloat; buffers must stay in F32",
+                spec.op_name, buf.name
+            ));
+        }
+    }
+    for p in &spec.params {
+        if p.ty == ScalarType::WideFloat {
+            return Err(format!(
+                "kernel `{}` param `{}` cannot use WideFloat; kernel params must stay in F32/U32",
+                spec.op_name, p.name
+            ));
+        }
+    }
+    match &spec.kind {
+        KernelKind::Elementwise { stmts } => {
+            let mut env = HashMap::new();
+            for stmt in stmts {
+                validate_stmt(spec, stmt, &mut env)?;
+            }
+        }
+        KernelKind::BlockReduceMean { map_stmts, term } => {
+            let mut env = HashMap::new();
+            for stmt in map_stmts {
+                validate_stmt(spec, stmt, &mut env)?;
+            }
+            let term_ty = infer_expr_type(spec, term, &env)?;
+            if term_ty != ScalarType::F32 {
+                return Err(format!(
+                    "kernel `{}` BlockReduceMean term must have type F32, got {term_ty:?}",
+                    spec.op_name
+                ));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_stmt(
+    spec: &KernelSpec,
+    stmt: &Stmt,
+    env: &mut HashMap<&'static str, ScalarType>,
+) -> Result<(), String> {
+    match stmt {
+        Stmt::Let { name, ty, value } => {
+            let inferred = infer_expr_type(spec, value, env)?;
+            if inferred != *ty {
+                return Err(format!(
+                    "kernel `{}` let `{name}` declared as {ty:?} but initialized with {inferred:?}",
+                    spec.op_name
+                ));
+            }
+            env.insert(*name, *ty);
+        }
+        Stmt::CheckFinite(expr) => {
+            let ty = infer_expr_type(spec, expr, env)?;
+            if ty != ScalarType::F32 {
+                return Err(format!(
+                    "kernel `{}` CheckFinite requires F32 expression, got {ty:?}",
+                    spec.op_name
+                ));
+            }
+        }
+        Stmt::Store { buf, value, .. } => {
+            let decl = spec
+                .buffers
+                .iter()
+                .find(|b| b.name == *buf && b.access == BufferAccess::Write)
+                .ok_or_else(|| {
+                    format!(
+                        "kernel `{}` stores to unknown write buffer `{buf}`",
+                        spec.op_name
+                    )
+                })?;
+            let ty = infer_expr_type(spec, value, env)?;
+            if ty != decl.ty {
+                return Err(format!(
+                    "kernel `{}` store to `{buf}` expects {:?}, got {ty:?}",
+                    spec.op_name, decl.ty
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Infer the [`ScalarType`] of an [`Expr`] given the enclosing [`KernelSpec`] and local variable map.
+pub fn infer_expr_type(
+    spec: &KernelSpec,
+    expr: &Expr,
+    env: &HashMap<&'static str, ScalarType>,
+) -> Result<ScalarType, String> {
+    match expr {
+        Expr::Var(name) => env.get(name).copied().ok_or_else(|| {
+            format!(
+                "kernel `{}` references unbound local `{name}`",
+                spec.op_name
+            )
+        }),
+        Expr::Param(name) => spec
+            .params
+            .iter()
+            .find(|p| p.name == *name)
+            .map(|p| p.ty)
+            .ok_or_else(|| {
+                format!(
+                    "kernel `{}` references unknown param `{name}`",
+                    spec.op_name
+                )
+            }),
+        Expr::ConstF32(_) | Expr::NanF32 => Ok(ScalarType::F32),
+        Expr::ConstWide(v) => {
+            if !v.is_finite() {
+                return Err(format!(
+                    "kernel `{}` ConstWide must be finite, got {v}",
+                    spec.op_name
+                ));
+            }
+            Ok(ScalarType::WideFloat)
+        }
+        Expr::ConstU32(_) => Ok(ScalarType::U32),
+        Expr::ConstBool(_) => Ok(ScalarType::Bool),
+        Expr::Load { buf } => spec
+            .buffers
+            .iter()
+            .find(|b| b.name == *buf && b.access == BufferAccess::Read)
+            .map(|b| b.ty)
+            .ok_or_else(|| {
+                format!(
+                    "kernel `{}` loads from unknown read buffer `{buf}`",
+                    spec.op_name
+                )
+            }),
+        Expr::WidenF32(inner) => {
+            let ty = infer_expr_type(spec, inner, env)?;
+            if ty != ScalarType::F32 {
+                return Err(format!(
+                    "kernel `{}` WidenF32 requires F32 input, got {ty:?}",
+                    spec.op_name
+                ));
+            }
+            Ok(ScalarType::WideFloat)
+        }
+        Expr::NarrowF32(inner) => {
+            let ty = infer_expr_type(spec, inner, env)?;
+            if ty != ScalarType::WideFloat {
+                return Err(format!(
+                    "kernel `{}` NarrowF32 requires WideFloat input, got {ty:?}",
+                    spec.op_name
+                ));
+            }
+            Ok(ScalarType::F32)
+        }
+        Expr::Unary(op, inner) => {
+            let ty = infer_expr_type(spec, inner, env)?;
+            match op {
+                UnaryOp::Not => {
+                    if ty != ScalarType::Bool {
+                        return Err(format!(
+                            "kernel `{}` UnaryOp::Not requires Bool, got {ty:?}",
+                            spec.op_name
+                        ));
+                    }
+                    Ok(ScalarType::Bool)
+                }
+                _ => Ok(ty),
+            }
+        }
+        Expr::Binary(op, lhs, rhs) => {
+            let lt = infer_expr_type(spec, lhs, env)?;
+            let rt = infer_expr_type(spec, rhs, env)?;
+            if lt != rt {
+                return Err(format!(
+                    "kernel `{}` BinaryOp::{op:?} operand type mismatch: {lt:?} vs {rt:?}",
+                    spec.op_name
+                ));
+            }
+            match op {
+                BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge
+                | BinaryOp::And
+                | BinaryOp::Or => Ok(ScalarType::Bool),
+                _ => Ok(lt),
+            }
+        }
+        Expr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            let ct = infer_expr_type(spec, cond, env)?;
+            if ct != ScalarType::Bool {
+                return Err(format!(
+                    "kernel `{}` Select condition must be Bool, got {ct:?}",
+                    spec.op_name
+                ));
+            }
+            let tt = infer_expr_type(spec, then_val, env)?;
+            let et = infer_expr_type(spec, else_val, env)?;
+            if tt != et {
+                return Err(format!(
+                    "kernel `{}` Select branch type mismatch: {tt:?} vs {et:?}",
+                    spec.op_name
+                ));
+            }
+            Ok(tt)
+        }
+        Expr::SplitMix64Uniform { .. } => Ok(ScalarType::F32),
     }
 }

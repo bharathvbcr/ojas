@@ -29,21 +29,21 @@ allow = [
 confidence-threshold = 0.8
 
 [licenses.private]
-# Internal unpublished workspace crates (such as ojas-test-support) are checked
-# by review; publishable workspace crates carry `MIT OR Apache-2.0`.
+# Internal workspace crates with publish = false (test support, fixtures, examples)
+# have their licenses checked by review.
 ignore = true
 
 [bans]
 # hashbrown, libloading and syn come in two versions each today; duplicates
 # are reported, not refused.
 multiple-versions = "warn"
-# A crates.io dependency must name a version. Path dependencies between
-# workspace crates are allowed alongside their declared versions.
+# A crates.io dependency must name a version. Intra-workspace path dependencies
+# are allowed.
 wildcards = "deny"
 allow-wildcard-paths = true
 
 [sources]
-# crates.io only. No arbitrary git dependencies.
+# crates.io only. All ojas, tessl, and gusset crates live in this workspace.
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]

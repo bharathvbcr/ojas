@@ -304,7 +304,7 @@ pub(crate) fn lower_to_wgsl(op: &'static str, graph: &IrGraph) -> Result<Lowered
                     IrUnaryOp::Log => format!("safe_log({xv})"),
                     IrUnaryOp::Tanh => format!("ir_tanh({xv})"),
                     IrUnaryOp::Erf => format!("ir_erf({xv})"),
-                    IrUnaryOp::Relu => format!("max({xv}, 0.0f)"),
+                    IrUnaryOp::Relu => format!("ir_relu({xv})"),
                     IrUnaryOp::Silu => format!("({xv} * sigmoid({xv}))"),
                     IrUnaryOp::Sigmoid => format!("sigmoid({xv})"),
                     IrUnaryOp::GeluErf => {
@@ -326,8 +326,8 @@ pub(crate) fn lower_to_wgsl(op: &'static str, graph: &IrGraph) -> Result<Lowered
                     IrBinaryOp::Mul => format!("({av} * {bv})"),
                     IrBinaryOp::Div => format!("safe_div({av}, {bv})"),
                     IrBinaryOp::Pow => format!("safe_pow({av}, {bv})"),
-                    IrBinaryOp::Max => format!("max({av}, {bv})"),
-                    IrBinaryOp::Min => format!("min({av}, {bv})"),
+                    IrBinaryOp::Max => format!("ir_max({av}, {bv})"),
+                    IrBinaryOp::Min => format!("ir_min({av}, {bv})"),
                     IrBinaryOp::Eq => format!("select(0.0f, 1.0f, {av} == {bv})"),
                     IrBinaryOp::Lt => format!("select(0.0f, 1.0f, {av} < {bv})"),
                     IrBinaryOp::Le => format!("select(0.0f, 1.0f, {av} <= {bv})"),
@@ -350,8 +350,8 @@ pub(crate) fn lower_to_wgsl(op: &'static str, graph: &IrGraph) -> Result<Lowered
                     DType::F16 => {
                         format!("unpack2x16float(pack2x16float(vec2<f32>({xv}, 0.0f))).x")
                     }
-                    DType::I32 => format!("f32(i32({xv}))"),
-                    DType::U32 => format!("f32(u32(max({xv}, 0.0f)))"),
+                    DType::I32 => format!("ir_cast_i32({xv})"),
+                    DType::U32 => format!("ir_cast_u32({xv})"),
                     DType::F32 => xv,
                     _ => unreachable!("validated by WGPU_IR_CAPS"),
                 };
@@ -644,9 +644,11 @@ fn emit_store_scalar(s: &mut String, out_idx: usize, dtype: DType, idx_expr: &st
             let _ = writeln!(s, "    out_{out_idx}[{idx_expr}] = {val_expr};");
         }
         DType::I32 => {
+            let _ = writeln!(s, "    report({val_expr});");
             let _ = writeln!(s, "    out_{out_idx}[{idx_expr}] = i32({val_expr});");
         }
         DType::U32 => {
+            let _ = writeln!(s, "    report({val_expr});");
             let _ = writeln!(
                 s,
                 "    out_{out_idx}[{idx_expr}] = u32(max({val_expr}, 0.0f));"
@@ -669,9 +671,11 @@ fn emit_store_scalar_single(
             let _ = writeln!(s, "    out_{out_idx}[{idx_expr}] = {val_expr};");
         }
         DType::I32 => {
+            let _ = writeln!(s, "    report({val_expr});");
             let _ = writeln!(s, "    out_{out_idx}[{idx_expr}] = i32({val_expr});");
         }
         DType::U32 => {
+            let _ = writeln!(s, "    report({val_expr});");
             let _ = writeln!(
                 s,
                 "    out_{out_idx}[{idx_expr}] = u32(max({val_expr}, 0.0f));"
@@ -717,10 +721,33 @@ fn ir_gelu_tanh(x: f32) -> f32 {
     let k = 0.7978845608028654f;
     return 0.5f * x * (1.0f + ir_tanh(k * (x + 0.044715f * x * x * x)));
 }
+fn ir_relu(x: f32) -> f32 {
+    if (nonfinite(x)) { return x; }
+    return select(0.0f, x, x > 0.0f);
+}
+fn ir_max(a: f32, b: f32) -> f32 {
+    if (nonfinite(a)) { return a; }
+    if (nonfinite(b)) { return b; }
+    return max(a, b);
+}
+fn ir_min(a: f32, b: f32) -> f32 {
+    if (nonfinite(a)) { return a; }
+    if (nonfinite(b)) { return b; }
+    return min(a, b);
+}
 fn ir_sign(x: f32) -> f32 {
+    if (nonfinite(x)) { return x; }
     if (x > 0.0f) { return 1.0f; }
     if (x < 0.0f) { return -1.0f; }
     return 0.0f;
+}
+fn ir_cast_i32(x: f32) -> f32 {
+    if (nonfinite(x)) { return x; }
+    return f32(i32(x));
+}
+fn ir_cast_u32(x: f32) -> f32 {
+    if (nonfinite(x)) { return x; }
+    return f32(u32(max(x, 0.0f)));
 }
 fn qnan() -> f32 { return bitcast<f32>(0x7fc00000u); }
 fn safe_div(a: f32, b: f32) -> f32 {
@@ -739,6 +766,7 @@ fn safe_exp(x: f32) -> f32 {
     return exp(x);
 }
 fn safe_pow(x: f32, e: f32) -> f32 {
+    if (nonfinite(x) || nonfinite(e)) { return qnan(); }
     if (e == 0.0f) { return 1.0f; }
     if (e == 1.0f) { return x; }
     if (e == 2.0f) { return x * x; }
@@ -762,6 +790,7 @@ fn ir_huber_elem(diff: f32, delta: f32) -> f32 {
     return delta * (a - 0.5f * delta);
 }
 fn ir_huber_grad(diff: f32, delta: f32, inv_n: f32) -> f32 {
+    if (nonfinite(diff)) { return diff; }
     let a = abs(diff);
     if (a <= delta) { return diff * inv_n; }
     return select(-delta, delta, diff > 0.0f) * inv_n;
@@ -835,3 +864,114 @@ fn encode_coords(coords: array<u32, 8>) -> u32 {
 }
 
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ojas_core::{Budget, IrBuilder, Tensor};
+
+    #[test]
+    fn lowered_wgsl_uses_nan_propagating_helpers_and_reports_integer_stores() {
+        let budget = Budget::new(1 << 20);
+        let a = Tensor::from_f32(&[1.0, 2.0], &[2], &budget).unwrap();
+        let b = Tensor::from_f32(&[3.0, 4.0], &[2], &budget).unwrap();
+
+        // Elementwise graph exercising Relu, Sign, Max, Min and I32/U32 outputs.
+        let mut bld = IrBuilder::from_tensors("wgsl_nan_helpers", &[&a, &b]).unwrap();
+        let x = bld.input(0);
+        let y = bld.input(1);
+        let r = bld.unary(IrUnaryOp::Relu, x);
+        let sg = bld.unary(IrUnaryOp::Sign, y);
+        let mx = bld.binary(IrBinaryOp::Max, r, sg);
+        let mn = bld.binary(IrBinaryOp::Min, mx, y);
+        bld.output_elementwise(mn, DType::I32);
+        bld.output_elementwise(mx, DType::U32);
+        let graph = bld.build("wgsl_nan_helpers").unwrap();
+
+        let lowered = lower_to_wgsl("wgsl_nan_helpers", &graph).unwrap();
+        let dag_start = lowered.wgsl.find("fn eval_dag(").unwrap();
+        let dag_end = lowered.wgsl[dag_start..].find("}\n\n").unwrap() + dag_start;
+        let eval_dag_src = &lowered.wgsl[dag_start..dag_end];
+
+        assert!(
+            eval_dag_src.contains("ir_relu("),
+            "missing ir_relu:\n{eval_dag_src}"
+        );
+        assert!(
+            eval_dag_src.contains("ir_sign("),
+            "missing ir_sign:\n{eval_dag_src}"
+        );
+        assert!(
+            eval_dag_src.contains("ir_max("),
+            "missing ir_max:\n{eval_dag_src}"
+        );
+        assert!(
+            eval_dag_src.contains("ir_min("),
+            "missing ir_min:\n{eval_dag_src}"
+        );
+        assert!(
+            !eval_dag_src.contains(" max("),
+            "raw max in eval_dag:\n{eval_dag_src}"
+        );
+        assert!(
+            !eval_dag_src.contains(" min("),
+            "raw min in eval_dag:\n{eval_dag_src}"
+        );
+
+        let main_start = lowered.wgsl.find("fn ir_main(").unwrap();
+        let main_src = &lowered.wgsl[main_start..];
+        assert!(
+            main_src.contains("report(res.o0);\n    out_0[flat] = i32(res.o0);"),
+            "missing report before I32 store:\n{main_src}"
+        );
+        assert!(
+            main_src.contains("report(res.o1);\n    out_1[flat] = u32(max(res.o1, 0.0f));"),
+            "missing report before U32 store:\n{main_src}"
+        );
+    }
+
+    #[test]
+    fn lowered_wgsl_guards_pow_huber_grad_and_integer_casts() {
+        let budget = Budget::new(1 << 20);
+        let a = Tensor::from_f32(&[1.0, 2.0], &[2], &budget).unwrap();
+
+        let mut bld = IrBuilder::from_tensors("wgsl_nf_guards", &[&a]).unwrap();
+        let x = bld.input(0);
+        let p = bld.unary(IrUnaryOp::PowConst(0.0), x);
+        let hg = bld.push(IrNode::HuberGrad {
+            diff: p,
+            delta: 1.0,
+            inv_n: 0.5,
+        });
+        let ci = bld.cast(hg, DType::I32);
+        let cu = bld.cast(ci, DType::U32);
+        bld.output_elementwise(cu, DType::F32);
+        let graph = bld.build("wgsl_nf_guards").unwrap();
+
+        let lowered = lower_to_wgsl("wgsl_nf_guards", &graph).unwrap();
+        let dag_start = lowered.wgsl.find("fn eval_dag(").unwrap();
+        let dag_end = lowered.wgsl[dag_start..].find("}\n\n").unwrap() + dag_start;
+        let eval_dag_src = &lowered.wgsl[dag_start..dag_end];
+
+        assert!(
+            eval_dag_src.contains("ir_cast_i32("),
+            "missing ir_cast_i32 in eval_dag:\n{eval_dag_src}"
+        );
+        assert!(
+            eval_dag_src.contains("ir_cast_u32("),
+            "missing ir_cast_u32 in eval_dag:\n{eval_dag_src}"
+        );
+        assert!(
+            lowered
+                .wgsl
+                .contains("fn safe_pow(x: f32, e: f32) -> f32 {\n    if (nonfinite(x) || nonfinite(e)) { return qnan(); }"),
+            "missing nonfinite guard in safe_pow"
+        );
+        assert!(
+            lowered
+                .wgsl
+                .contains("fn ir_huber_grad(diff: f32, delta: f32, inv_n: f32) -> f32 {\n    if (nonfinite(diff)) { return diff; }"),
+            "missing nonfinite guard in ir_huber_grad"
+        );
+    }
+}

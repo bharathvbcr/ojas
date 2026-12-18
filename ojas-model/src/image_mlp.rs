@@ -50,8 +50,8 @@ use ojas_data::{Augment, ImageBatchSampler, ImageSamplerConfig, ImageSet, Normal
 use ojas_io::{encode_f32_as, write_safetensors, IoError, SafeTensors, StDtype, TensorOut};
 use ojas_train::lappi::run_control::ConsumedPrefix;
 use ojas_train::lappi::step::{
-    check_per_entry, AdamWHyper, BankMode, CheckpointContext, HiddenGrad, ParamSpec, SequenceJob,
-    StepError, StepProvider,
+    check_per_entry, BankMode, CheckpointContext, HiddenGrad, ParamSpec, SequenceJob, StepError,
+    StepProvider,
 };
 use ojas_train::lappi::trainer::{
     BatchCounts, ConsumedBatch, HostParams, MicroBatchPlan, MicroLoss, Objective, SequenceWork,
@@ -463,7 +463,7 @@ impl<B: Backend> StepProvider for ImageMlpProvider<B> {
     /// exposes no bank handle, so no reader can hold one across the step.
     fn adamw_step(
         &mut self,
-        hyper: &AdamWHyper,
+        hyper: &AdamWConfig,
         step: u64,
         lr_scale: &[f64],
         weight_decay: &[f64],
@@ -504,6 +504,7 @@ impl<B: Backend> StepProvider for ImageMlpProvider<B> {
                     beta2: hyper.beta2,
                     eps: hyper.eps,
                     weight_decay: weight_decay[i],
+                    grad_scale: 1.0,
                 },
             })
             .collect();
@@ -702,12 +703,20 @@ pub struct ClassificationObjective {
     scale: f32,
     /// The image count of the batch last planned and not yet closed.
     planned: Option<usize>,
+    shard_digest: Option<String>,
 }
 
 impl ClassificationObjective {
     /// Creates a new instance.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Bind the backing dataset's content digest (e.g. SHA-256 hex) into
+    /// checkpoints and constant-time resume verification.
+    pub fn with_shard_digest(mut self, digest: impl Into<String>) -> Self {
+        self.shard_digest = Some(digest.into());
+        self
     }
 }
 
@@ -716,6 +725,10 @@ impl Objective for ClassificationObjective {
 
     fn run_kind(&self) -> &'static str {
         "classify"
+    }
+
+    fn shard_digest(&self) -> Option<&str> {
+        self.shard_digest.as_deref()
     }
 
     /// `B` images become `B` sequences at row scale `1 / B`, so the per-image gradients sum to

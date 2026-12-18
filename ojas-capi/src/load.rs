@@ -367,8 +367,11 @@ pub(crate) fn preflight(op: &str, placement: &Placement, spec: &ModelSpec) -> Re
     if placement.device == DeviceKind::Metal {
         // `validate` proved head_dim fits u32.
         let head_dim = u32::try_from(spec.head_dim).unwrap_or(u32::MAX);
-        ojas_core::refuse_unsupported_metal_general_head_dim(BackendId::Metal, head_dim)
-            .map_err(|e| crate::ojas_error_on(op, &e, Some(crate::RefusalDevice::Metal)))?;
+        ojas_core::backend_contract::refuse_unsupported_metal_general_head_dim(
+            BackendId::Metal,
+            head_dim,
+        )
+        .map_err(|e| crate::ojas_error_on(op, &e, Some(crate::RefusalDevice::Metal)))?;
     }
     let bytes = ojas_model::param_bytes(spec).map_err(|e| crate::ojas_error(op, &e))?;
     if bytes > placement.budget_bytes {
@@ -517,6 +520,7 @@ fn spec_from(f: &Fields<'_>) -> Result<ModelSpec, String> {
         rms_eps: required(f.f64(tag::RMS_EPS), tag::RMS_EPS)?,
         tie_embeddings: true,
         window: None,
+        ..ModelSpec::tiny()
     };
     spec.validate().map_err(|e| crate::ojas_error("new", &e))?;
     Ok(spec)

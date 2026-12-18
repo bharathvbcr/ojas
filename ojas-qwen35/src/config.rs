@@ -106,13 +106,6 @@ pub struct Qwen35TextConfig {
     pub reserved_token_ids: Vec<(String, u32)>,
 }
 
-/// GDN training key head dimension supported by the Tape / Metal GDN kernels.
-const GDN_TRAIN_DK: u32 = 128;
-/// GDN training value tile width supported by the Tape / Metal GDN kernels.
-const GDN_TRAIN_BV: u32 = 16;
-/// Attention training head dimension supported by the Tape / Metal attention kernels.
-const ATTN_TRAIN_HEAD_DIM: u32 = 256;
-
 /// `text_config` keys this module reads (each is checked below).
 const TEXT_READ: &[&str] = &[
     "attention_bias",
@@ -210,6 +203,19 @@ const ROPE_KEYS: &[&str] = &[
 /// tessl's `conv1d_silu` refuses widths outside this range
 /// (`tessl/src/qwen35.rs`, the `kernel_width must be 2..=8` check).
 const CONV_KERNEL_RANGE: std::ops::RangeInclusive<u32> = 2..=8;
+
+/// Upper bound on `num_hidden_layers` to prevent unbounded `layers` allocation
+/// when `layer_types` is omitted in an untrusted config.
+pub const MAX_HIDDEN_LAYERS: u32 = 1024;
+
+/// GDN per-head key width the training kernels are compiled for.
+const GDN_TRAIN_DK: u32 = 128;
+
+/// GDN training tile width that `linear_value_head_dim` must divide.
+const GDN_TRAIN_BV: u32 = 16;
+
+/// Full-attention head width the training kernels are compiled for.
+const ATTN_TRAIN_HEAD_DIM: u32 = 256;
 
 fn cfg_err(detail: impl Into<String>) -> Qwen35Error {
     Qwen35Error::Config(detail.into())
@@ -494,6 +500,11 @@ impl Qwen35TextConfig {
         let intermediate = dim(tc, "intermediate_size")?;
         let vocab = dim(tc, "vocab_size")?;
         let n_layers = dim(tc, "num_hidden_layers")?;
+        if n_layers > MAX_HIDDEN_LAYERS {
+            return Err(cfg_err(format!(
+                "text_config.num_hidden_layers {n_layers} exceeds maximum supported {MAX_HIDDEN_LAYERS}"
+            )));
+        }
         let interval = match member(tc, "full_attention_interval")? {
             Some(_) => Some(dim(tc, "full_attention_interval")?),
             None => None,
@@ -724,11 +735,16 @@ impl Qwen35TextConfig {
                 "text_config.rms_norm_eps {eps} must be finite and positive"
             )));
         }
+        let eps_f32 = eps as f32;
+        if !(eps_f32.is_finite() && eps_f32 > 0.0_f32) {
+            return Err(cfg_err(format!(
+                "text_config.rms_norm_eps {eps} must be finite and positive as f32 (got {eps_f32})"
+            )));
+        }
         let max_position_embeddings = match member(tc, "max_position_embeddings")? {
             None => None,
             Some(v) => Some(uint_of(v, "text_config.max_position_embeddings")?),
         };
-
         let cfg = Self {
             hidden,
             intermediate,

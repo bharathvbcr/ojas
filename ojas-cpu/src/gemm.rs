@@ -1685,10 +1685,10 @@ mod tests {
         assert!(whole_call(Numerics::Fast, usize::MAX, usize::MAX, 2));
     }
 
-    /// What `ojas_core::linear_forward_dims` returns for `[rows, kin]` by
+    /// What `ojas_core::shapes::linear_forward_dims` returns for `[rows, kin]` by
     /// `[nout, kin]`.
-    fn linear_dims(rows: usize, kin: usize, nout: usize) -> ojas_core::LinearDims {
-        ojas_core::LinearDims {
+    fn linear_dims(rows: usize, kin: usize, nout: usize) -> ojas_core::shapes::LinearDims {
+        ojas_core::shapes::LinearDims {
             rows,
             in_features: kin,
             out_features: nout,

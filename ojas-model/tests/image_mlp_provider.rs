@@ -27,11 +27,11 @@ use ojas_train::lappi::recipe::OptimizerRecipe;
 use ojas_train::lappi::run_control::{ConsumedPrefix, MonotonicClock, WallClockCap};
 use ojas_train::lappi::schedule::LrSchedule;
 use ojas_train::lappi::step::{
-    AdamWHyper, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError, StepProvider,
+    AdamWConfig, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError, StepProvider,
 };
 use ojas_train::lappi::trainer::{
-    train, train_epochs, CheckpointPolicy, ConsumedBatch, EpochSource, Hooks, Objective,
-    ResumeState, TrainConfig, TrainError, TrainResult,
+    train, train_epochs, CheckpointPolicy, ConsumedBatch, EpochSource, Hooks, LappiTrainConfig,
+    Objective, ResumeState, TrainError, TrainResult,
 };
 
 const N: usize = 96;
@@ -127,8 +127,8 @@ fn cpu() -> CpuBackend {
     CpuBackend::new(Budget::new(8 << 30)).with_numerics(Numerics::Exact)
 }
 
-fn config(total_steps: u64, checkpoint: Option<CheckpointPolicy>) -> TrainConfig {
-    TrainConfig {
+fn config(total_steps: u64, checkpoint: Option<CheckpointPolicy>) -> LappiTrainConfig {
+    LappiTrainConfig {
         schedule: LrSchedule::new(LR, total_steps, 1, LR / 10.0).unwrap(),
         cap: WallClockCap::new(3600.0).unwrap(),
         grad_accum: 1,
@@ -157,7 +157,7 @@ fn run<B: Backend>(
 ) -> TrainResult {
     train(
         provider,
-        &mut ClassificationObjective::new(),
+        &mut ClassificationObjective::new().with_shard_digest("a".repeat(64)),
         EpochBatches::new(set, sampler_config(), 0)
             .unwrap()
             .take(batches),
@@ -269,7 +269,7 @@ fn two_epochs_checkpointing_every_step_cross_the_boundary() {
     let mut p = ImageMlpProvider::open(cpu(), spec()).unwrap();
     let r = train_epochs(
         &mut p,
-        &mut ClassificationObjective::new(),
+        &mut ClassificationObjective::new().with_shard_digest("a".repeat(64)),
         |epoch| {
             Ok(EpochSource {
                 batches: EpochBatches::new(&set, sampler_config(), epoch)?,
@@ -513,12 +513,13 @@ fn adamw_refuses_a_wrong_step_and_moves_nothing() {
     p.accumulate(&Job::ok().view(), BankMode::Overwrite, None)
         .unwrap();
     let before = state(p);
-    let hyper = AdamWHyper {
+    let hyper = AdamWConfig {
         lr: LR,
         beta1: 0.9,
         beta2: 0.999,
         eps: 1e-8,
         grad_scale: 1.0,
+        weight_decay: 0.0,
     };
     let (scale, decay) = (vec![1.0; 2], vec![0.01; 2]);
     assert!(matches!(

@@ -48,6 +48,7 @@ pub(crate) fn nano_spec() -> ModelSpec {
         rms_eps: 1e-6,
         tie_embeddings: true,
         window: None,
+        ..ModelSpec::tiny()
     }
 }
 
@@ -1634,7 +1635,7 @@ fn preflight_refuses_before_the_device_opens() {
         numerics: None,
     };
     load::preflight("load", &metal(1 << 30), &spec).unwrap();
-    let limit = ojas_core::METAL_MAX_GENERAL_HEAD_DIM as usize;
+    let limit = ojas_core::backend_contract::METAL_MAX_GENERAL_HEAD_DIM as usize;
     let wide = ojas_model::ModelSpec {
         head_dim: limit,
         ..spec
@@ -1778,14 +1779,39 @@ fn every_error_kind_has_a_distinct_prefix_that_go_decodes() {
 #[test]
 fn error_kinds_follow_the_ojas_error_variant() {
     use crate::{kind_of, ojas_error, ErrorKind};
-    use ojas_core::{BackendId, OjasError};
+    use ojas_core::{BackendId, CapacityCause, CapacityDetail, OjasError};
     let cases = [
         (
-            OjasError::CapacityExceeded {
-                requested: 2,
-                cap: 1,
-                live: 0,
-            },
+            OjasError::capacity_exceeded(2, 1, 0),
+            Some(ErrorKind::Capacity),
+        ),
+        (
+            OjasError::capacity_exceeded_with(
+                Some(64 << 20),
+                Some(32 << 20),
+                Some(128 << 20),
+                CapacityDetail::new(CapacityCause::ArenaFragmentation)
+                    .with_op("alloc act")
+                    .with_device(0, "GPU", Some(80 << 30)),
+            ),
+            Some(ErrorKind::Capacity),
+        ),
+        (
+            OjasError::capacity_exceeded_with(
+                Some(128 << 20),
+                Some(64 << 20),
+                Some(16 << 20),
+                CapacityDetail::new(CapacityCause::KernelCache).with_op("NvrtcCache k1"),
+            ),
+            Some(ErrorKind::Capacity),
+        ),
+        (
+            OjasError::capacity_exceeded_with(
+                Some(1024),
+                None,
+                None,
+                CapacityDetail::new(CapacityCause::DriverOom).with_op("cuStreamCreate"),
+            ),
             Some(ErrorKind::Capacity),
         ),
         (OjasError::NonFinite { op: "x" }, Some(ErrorKind::NonFinite)),

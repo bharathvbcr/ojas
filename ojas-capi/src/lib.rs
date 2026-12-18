@@ -13,7 +13,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-mod engine;
+pub mod engine;
 mod external;
 mod gate;
 #[cfg(test)]
@@ -48,16 +48,39 @@ pub use load::{
     inspect, resolve_dir_under_root, resolve_under_root, CUDA_REFUSED, DEVICE_CUDA, INLINE_PATH_MAX,
 };
 pub use plugin::{
-    active_cuda_plugin_info, clear_cuda_plugin, make_plugin_info, plugin_root,
-    register_plugin_loader, set_cuda_plugin, set_expected_ojas_pin, set_plugin_root,
-    validate_plugin_info, PluginCallError, PluginInfo, PluginLibrary, PluginLoader, PluginMemory,
-    ValidatedPluginInfo, PLUGIN_ABI_VERSION, PLUGIN_CONTRACT_HASH,
+    active_cuda_plugin_info, clear_cuda_plugin, make_plugin_info, plugin_abi_field_layout,
+    plugin_root, register_plugin_loader, set_cuda_plugin, set_expected_ojas_pin, set_plugin_root,
+    validate_plugin_abi_fields, validate_plugin_info, PluginAbiFields, PluginCallError, PluginInfo,
+    PluginLibrary, PluginLoader, PluginMemory, ValidatedPluginInfo, PLUGIN_ABI_FIELD_COUNT,
+    PLUGIN_ABI_FIELD_NAMES, PLUGIN_ABI_VERSION, PLUGIN_CONTRACT_HASH, SYM_PLUGIN_ABI_FIELDS,
 };
 pub use session::{
     clear_last_error, clear_sessions, last_error, memory_ceiling, reset_sessions, session_count,
     set_last_error, set_memory_ceiling, set_model_root, take_last_error, try_free, DeviceKind,
     Session, DEFAULT_MEMORY_CEILING_BYTES,
 };
+
+/// Crate-wide C-ABI version for the `ojas-capi` / `ojas-gusset-engine` surface.
+///
+/// Exported to C and Go callers through `ojas_abi_version()` in
+/// `ojas-gusset-engine`. Embedders compare it against their compiled constant
+/// during initialization and refuse to dispatch opcodes on a mismatch.
+///
+/// Increment this constant whenever a change breaks binary or wire-level
+/// compatibility with existing C or Go callers:
+/// - Adding, removing, renumbering, or retiring an opcode in `engine` or
+///   changing its request/response payload layout.
+/// - Changing any option-record field tag or encoding in `wire`.
+/// - Changing any `ErrorKind` in-band prefix string (`ojas:E_*`).
+/// - Changing the `StepOut` or `SYSTEM_PROFILE` (`profile::PROFILE_VERSION`)
+///   response layout in a backwards-incompatible way.
+/// - Changing the signature or calling convention of any `extern "C"` symbol
+///   exported by `ojas-gusset-engine`.
+///
+/// Version history:
+/// - `1`: Initial versioned C-ABI baseline (opcodes 1, 3..=16; opcode 2
+///   retired as [`OP_STEP_RETIRED`]; `PROFILE_VERSION = 1`).
+pub const OJAS_ABI_VERSION: u32 = 1;
 
 /// The in-band kinds the Go side maps to sentinel errors (`go/ffi.go`).
 ///
@@ -424,15 +447,45 @@ pub(crate) fn device_error_on(
 /// Constant `SESSION_CAP`.
 pub const SESSION_CAP: usize = session::SESSION_CAP;
 
-/// Version of the custom `ojas_*` C-ABI surface, opcode table
-/// (`ojas-capi/src/engine.rs`), and TLV option-record layout
-/// (`ojas-capi/src/wire.rs`).
-///
-/// Go verifies this value against its own `ojasABIVersion` constant during
-/// package initialization (`go/ffi.go`) via `ojas_abi_version()` and panics
-/// on mismatch. Bump this value whenever an `ojas_*` C symbol, opcode number,
-/// or TLV tag changes.
-pub const OJAS_ABI_VERSION: u32 = 1;
+/// Process-wide GPU device memory telemetry aggregated across active GPU
+/// backends (Metal on macOS and wgpu) for external memory reporting in
+/// `ojas-gusset-engine`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeviceMemoryStats {
+    /// Total live device memory in bytes (including pool caches, excluding host
+    /// staging allocations).
+    pub device_live_bytes: u64,
+    /// Unified-memory portion of `device_live_bytes` sharing system RAM with
+    /// the host process (`0` for discrete VRAM).
+    pub unified_device_bytes: u64,
+    /// Currently parked wgpu teardown drops awaiting device idle.
+    pub parked_drops: usize,
+}
+
+/// Returns the process-wide GPU device memory telemetry without blocking or
+/// double-counting host staging or overlapping Metal allocations.
+pub fn device_memory_stats() -> DeviceMemoryStats {
+    let wgpu = ojas_wgpu::process_memory_stats();
+    #[cfg(target_os = "macos")]
+    {
+        let metal = ojas_metal::process_memory_stats();
+        // On macOS, `MTLDevice.currentAllocatedSize` is process-wide across all
+        // Metal allocations (including wgpu's Metal HAL if active), so prefer
+        // Metal's process-wide reading when active to avoid double-counting.
+        if metal.device_live_bytes > 0 {
+            return DeviceMemoryStats {
+                device_live_bytes: metal.device_live_bytes,
+                unified_device_bytes: metal.unified_device_bytes,
+                parked_drops: wgpu.parked_drops,
+            };
+        }
+    }
+    DeviceMemoryStats {
+        device_live_bytes: wgpu.device_live_bytes,
+        unified_device_bytes: wgpu.unified_device_bytes,
+        parked_drops: wgpu.parked_drops,
+    }
+}
 
 #[cfg(test)]
 mod adversarial_tests;

@@ -202,3 +202,146 @@ fn paged_kv_write_and_attention_match_cpu() {
         }
     }
 }
+
+fn assert_pool_bits_eq(label: &str, dtype: DType, got: &Tensor, want: &Tensor) {
+    match dtype {
+        DType::F32 => {
+            let gb: Vec<u32> = got
+                .f32_slice()
+                .unwrap()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect();
+            let wb: Vec<u32> = want
+                .f32_slice()
+                .unwrap()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect();
+            assert_eq!(gb, wb, "{label} F32 bit mismatch");
+        }
+        DType::Bf16 => {
+            assert_eq!(
+                got.bf16_slice().unwrap(),
+                want.bf16_slice().unwrap(),
+                "{label} BF16 bit mismatch"
+            );
+        }
+        DType::Fp8E4M3 => {
+            assert_eq!(
+                got.fp8_slice().unwrap(),
+                want.fp8_slice().unwrap(),
+                "{label} FP8 bit mismatch"
+            );
+        }
+        other => panic!("unexpected pool dtype {other:?}"),
+    }
+}
+
+#[test]
+fn paged_kv_write_duplicate_slots_match_cpu_and_refuse_oob() {
+    let g = gpu();
+    let c = cpu();
+    let b = host_budget();
+
+    let num_blocks = 8usize;
+    let block_size = 4usize;
+    let total_slots = num_blocks * block_size;
+    let kv_heads = 2usize;
+    let head_dim = 16usize;
+
+    let cases: &[(&str, &[u32])] = &[
+        ("single_dup", &[3, 1, 3, 2]),
+        ("triple_and_interleaved", &[2, 9, 2, 15, 9, 9, 0, 2, 31, 0]),
+        ("all_same_slot", &[5, 5, 5, 5, 5, 5, 5, 5]),
+    ];
+
+    for (case_idx, &(name, write_slots)) in cases.iter().enumerate() {
+        let slot_map = host_u32(write_slots, &[write_slots.len()]);
+        let src = host(
+            100 + case_idx as u64,
+            &[write_slots.len(), kv_heads, head_dim],
+        );
+        let d_src = up(&src);
+        let d_slots = up(&slot_map);
+
+        for dtype in [DType::F32, DType::Bf16, DType::Fp8E4M3] {
+            let mut cpool =
+                Tensor::zeros(&[num_blocks, block_size, kv_heads, head_dim], dtype, b).unwrap();
+            let mut gpool = up(&cpool);
+
+            c.paged_kv_cache_write(&mut cpool, &src, &slot_map).unwrap();
+            g.paged_kv_cache_write(&mut gpool, &d_src, &d_slots)
+                .unwrap();
+            let ghost = g.download(&gpool).unwrap();
+
+            assert_pool_bits_eq(&format!("{name} {dtype:?}"), dtype, &ghost, &cpool);
+
+            // Out-of-range slot after a duplicate must fail with OutOfRange and leave pool intact.
+            let mut bad_slots = write_slots.to_vec();
+            *bad_slots.last_mut().unwrap() = total_slots as u32;
+            let bad_slot_map = host_u32(&bad_slots, &[bad_slots.len()]);
+            let err = g.paged_kv_cache_write(&mut gpool, &d_src, &up(&bad_slot_map));
+            assert!(
+                matches!(
+                    err,
+                    Err(ojas_core::OjasError::OutOfRange {
+                        op: "paged_kv_cache_write",
+                        ..
+                    })
+                ),
+                "{name} {dtype:?}: expected OutOfRange, got {err:?}"
+            );
+            let ghost_after = g.download(&gpool).unwrap();
+            assert_pool_bits_eq(
+                &format!("{name} {dtype:?} after OOB"),
+                dtype,
+                &ghost_after,
+                &cpool,
+            );
+        }
+    }
+}
+
+#[test]
+fn paged_kv_write_duplicate_slots_stress_deterministic() {
+    let g = gpu();
+    let c = cpu();
+    let b = host_budget();
+
+    let num_blocks = 4usize;
+    let block_size = 4usize;
+    let kv_heads = 4usize;
+    let head_dim = 32usize;
+
+    // 64 tokens all colliding heavily into just 4 slots (0, 3, 7, 15).
+    let hot_slots = [0u32, 3, 7, 15];
+    let write_slots: Vec<u32> = (0..64).map(|i| hot_slots[i % hot_slots.len()]).collect();
+    let slot_map = host_u32(&write_slots, &[write_slots.len()]);
+    let src = host(2026, &[write_slots.len(), kv_heads, head_dim]);
+    let d_src = up(&src);
+    let d_slots = up(&slot_map);
+
+    for dtype in [DType::F32, DType::Bf16, DType::Fp8E4M3] {
+        let mut cpool =
+            Tensor::zeros(&[num_blocks, block_size, kv_heads, head_dim], dtype, b).unwrap();
+        c.paged_kv_cache_write(&mut cpool, &src, &slot_map).unwrap();
+
+        for iter in 0..16 {
+            let mut gpool =
+                up(
+                    &Tensor::zeros(&[num_blocks, block_size, kv_heads, head_dim], dtype, b)
+                        .unwrap(),
+                );
+            g.paged_kv_cache_write(&mut gpool, &d_src, &d_slots)
+                .unwrap();
+            let ghost = g.download(&gpool).unwrap();
+            assert_pool_bits_eq(
+                &format!("stress {dtype:?} iter={iter}"),
+                dtype,
+                &ghost,
+                &cpool,
+            );
+        }
+    }
+}

@@ -43,6 +43,7 @@ fn spec(n_kv_head: usize) -> GptConfig {
         rms_eps: 1e-6,
         tie_embeddings: true,
         window: None,
+        ..GptConfig::tiny()
     }
 }
 

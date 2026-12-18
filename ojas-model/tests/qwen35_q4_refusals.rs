@@ -213,10 +213,7 @@ fn q8_and_twin_checkpoints_do_not_resume_on_the_q4_base() {
     }
     // A dense (no-record) checkpoint is refused on the q4 base as not resident, too.
     let dense_dir = tmp.0.join("dense");
-    let dense = checkpoint(BaseIdentity {
-        quantizer: None,
-        ..fq4_identity()
-    });
+    let dense = checkpoint(fq4_identity().with_quantizer(None));
     write_adapter_checkpoint(&dense_dir, &dense).unwrap();
     match read_adapter_checkpoint(&dense_dir, &expecting(&dense, q4_identity())) {
         Err(AdapterError::FakeQuantOnResidentBase { found }) => assert_eq!(found, None),

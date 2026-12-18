@@ -17,14 +17,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
-use ojas_core::{DType, Tensor};
+use ojas_core::Tensor;
 use ojas_cpu::CpuBackend;
 use ojas_io::sha256::open_sha256_hex;
 use ojas_model::qwen35::adapters::BaseIdentity;
 use ojas_model::qwen35::{DeviceHooks, LoraInit, OpenConfig, TapeStepProvider};
-use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
 use ojas_train::lappi::step::{
-    AdamWHyper, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError, StepProvider,
+    AdamWConfig, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError, StepProvider,
 };
 use qwen35_common::lora::*;
 use qwen35_common::*;
@@ -84,27 +83,17 @@ fn base_identity() -> BaseIdentity {
     let sha = SHA
         .get_or_init(|| open_sha256_hex(&dir().join(BASE_FILE)).unwrap().1)
         .clone();
-    BaseIdentity {
-        file_name: BASE_FILE.to_string(),
-        sha256: sha,
-        shards: Vec::new(),
-        quantizer: None,
-    }
+    BaseIdentity::single(BASE_FILE.to_string(), sha, None)
 }
 
 fn open_config(widest: usize) -> OpenConfig {
-    OpenConfig {
-        spec: spec(),
-        prefix: PREFIX.to_string(),
-        base_path: dir().join(BASE_FILE),
-        base_file: None,
-        base_id: base_identity(),
-        linears: DType::F32,
-        table: DType::F32,
+    OpenConfig::new(
+        spec(),
+        PREFIX.to_string(),
+        dir().join(BASE_FILE),
+        base_identity(),
         widest,
-        chunk: DEFAULT_CE_CHUNK,
-        activations: ActivationCheckpoint::Off,
-    }
+    )
 }
 
 fn lora_init(nonzero_b: bool) -> LoraInit {
@@ -171,13 +160,14 @@ fn job(t: usize, salt: usize, scale: f32) -> Job {
     }
 }
 
-fn hyper(grad_scale: f64) -> AdamWHyper {
-    AdamWHyper {
+fn hyper(grad_scale: f64) -> AdamWConfig {
+    AdamWConfig {
         lr: 5e-3,
         beta1: 0.9,
         beta2: 0.999,
         eps: 1e-8,
         grad_scale,
+        weight_decay: 0.0,
     }
 }
 
@@ -389,7 +379,7 @@ fn check_all_and_apply_all_agree_over_seeded_random_batches() {
         // The oracle, independent of optim.rs: the scale is a finite f32 and
         // every scaled gradient squares to a finite f32.
         let s32 = scale as f32;
-        // `AdamWHyper::validate` refuses a non-positive or non-finite scale up front.
+        // `AdamWConfig::validate` refuses a non-positive or non-finite scale up front.
         let mut want_ok = scale.is_finite() && scale > 0.0 && s32.is_finite();
         if want_ok {
             'leaves: for i in 0..n {

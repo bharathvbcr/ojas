@@ -28,7 +28,7 @@ fn exact(cap: u64) -> CpuBackend {
 }
 
 fn config(accum: usize) -> TrainConfig {
-    let schedule = LrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
+    let schedule = LrSchedule::from(CosineSchedule::new(2, 40).unwrap());
     TrainConfig::nanolab(BATCH, SEQ, accum, 1337, schedule)
 }
 
@@ -290,7 +290,7 @@ fn skip_batch_advances_the_cursor_and_abort_keeps_it() {
 #[test]
 fn a_schedule_refusal_comes_before_any_work() {
     let cfg = TrainConfig {
-        schedule: LrSchedule::Wsd(WsdSchedule::new(1, 3, 0.2).unwrap()),
+        schedule: LrSchedule::from(WsdSchedule::new(1, 3, 0.2).unwrap()),
         ..config(1)
     };
     let (_tmp, mut t) = trainer(Probe::new(exact(1 << 30)), cfg);
@@ -1054,7 +1054,7 @@ fn a_huge_grad_clip_clips_nothing_and_inf_is_refused_naming_torch() {
 /// nanolab's `_warmup_mult` does.
 #[test]
 fn warmup_zero_trains_at_the_peak_from_step_zero() {
-    let schedule = LrSchedule::Cosine(CosineSchedule::new(0, 40).unwrap());
+    let schedule = LrSchedule::from(CosineSchedule::new(0, 40).unwrap());
     let cfg = TrainConfig::nanolab(BATCH, SEQ, 1, 1337, schedule);
     let (_tmp, mut t) = trainer(exact(1 << 30), cfg);
     let first = t.step().unwrap();
@@ -1523,4 +1523,25 @@ fn trainer_new_preflight_refuses_unsupported_backend_ops_before_stepping() {
             "{op}: weights leaked after preflight refusal"
         );
     }
+}
+
+#[test]
+fn trainer_new_validates_token_bin_against_vocab_before_allocating() {
+    let spec = ModelSpec::tiny();
+    let mut tokens: Vec<u32> = (0..20_000)
+        .map(|i| (i as u32) % spec.vocab as u32)
+        .collect();
+    tokens[1234] = spec.vocab as u32;
+    let bin = ojas_data::TokenBin::from_u32(tokens);
+    let probe = Probe::new(exact(1 << 30));
+    let err = match Trainer::new(&probe, spec, &host_params(5), bin, config(1)) {
+        Ok(_) => panic!("Trainer::new succeeded despite out-of-vocab token"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("token 256 at index 1234"),
+        "expected out-of-vocab error with index, got: {err}"
+    );
+    assert_eq!(probe.count("embedding_forward"), 0);
+    assert_eq!(probe.budget().live_bytes().unwrap(), 0);
 }
