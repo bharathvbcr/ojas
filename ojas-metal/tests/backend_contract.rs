@@ -11,7 +11,8 @@ use std::thread;
 
 use common::*;
 use ojas_core::{
-    AdamWConfig, BackendCore, BackendFloat, BackendId, BackendModule, Budget, OjasError, Tensor,
+    AdamWConfig, BackendCore, BackendFloat, BackendId, BackendModule, BackendOptim, Budget,
+    OjasError, Tensor,
 };
 use ojas_metal::MetalBackend;
 
@@ -502,7 +503,8 @@ fn over_budget_outputs_are_capacity_exceeded_before_device_allocation() {
             Err(OjasError::CapacityExceeded {
                 requested: 16384,
                 cap: 20480,
-                live: 16384
+                live: 16384,
+                ..
             })
         ),
         "{r:?}"

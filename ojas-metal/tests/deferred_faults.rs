@@ -13,8 +13,8 @@ use std::thread;
 
 use common::*;
 use ojas_core::{
-    AdamWConfig, BackendCore, BackendFloat, BackendModule, Budget, CeChunk, CeGrads, MuonNs5Config,
-    OjasError, Tensor,
+    AdamWConfig, BackendCore, BackendFloat, BackendModule, BackendOptim, Budget, CeChunk, CeGrads,
+    MuonNs5Config, OjasError, Tensor,
 };
 use ojas_metal::MetalBackend;
 
