@@ -345,6 +345,61 @@ impl TokenBin {
         Ok(ojas_io::sha256::to_hex(&hasher.finalize()))
     }
 
+    /// Feed this shard's width, token count, and payload token bytes into `hasher`
+    /// using positioned reads and a bounded 64 KiB buffer.
+    pub(crate) fn update_content_digest(
+        &self,
+        hasher: &mut ojas_io::sha256::Sha256,
+    ) -> Result<(), DataError> {
+        const CHUNK_BYTES: usize = 64 * 1024;
+        let bpt = self.width.bytes_per_token();
+        hasher.update(&[bpt as u8]);
+        hasher.update(&self.len_tokens.to_le_bytes());
+
+        let total_payload_bytes = self
+            .len_tokens
+            .checked_mul(bpt as u64)
+            .ok_or_else(|| DataError::new("payload byte length overflows"))?;
+        if total_payload_bytes == 0 {
+            return Ok(());
+        }
+
+        match &self.backing {
+            TokenBacking::File(file) => {
+                let mut buf = vec![0u8; CHUNK_BYTES];
+                let mut pos = self.data_offset;
+                let mut remaining = total_payload_bytes;
+                while remaining > 0 {
+                    let take = (remaining as usize).min(CHUNK_BYTES);
+                    read_exact_at(file, &mut buf[..take], pos)
+                        .map_err(|e| DataError::new(format!("token read at {pos}: {e}")))?;
+                    hasher.update(&buf[..take]);
+                    pos = pos
+                        .checked_add(take as u64)
+                        .ok_or_else(|| DataError::new("token byte offset overflows"))?;
+                    remaining -= take as u64;
+                }
+            }
+            TokenBacking::Memory(mem) => {
+                let start = usize::try_from(self.data_offset)
+                    .map_err(|_| DataError::new("token byte offset overflows"))?;
+                let len = usize::try_from(total_payload_bytes)
+                    .map_err(|_| DataError::new("payload byte length overflows"))?;
+                let end = start
+                    .checked_add(len)
+                    .ok_or_else(|| DataError::new("token byte range overflows"))?;
+                let slice = mem.get(start..end).ok_or_else(|| {
+                    DataError::new(format!(
+                        "token range [{start}, {end}) past length {}",
+                        mem.len()
+                    ))
+                })?;
+                hasher.update(slice);
+            }
+        }
+        Ok(())
+    }
+
     /// Tokens starting at `index`, into `dst`.
     ///
     /// If this bin contains `u16` tokens, they are written directly to `dst`.

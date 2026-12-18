@@ -42,11 +42,13 @@ use std::path::Path;
 use std::sync::MutexGuard;
 
 use ojas_autograd::{Grad, Tape};
+use ojas_core::backend_contract::{check_adagrad, check_adam, check_adamw, check_rmsprop};
+use ojas_core::shapes::{
+    adagrad_step_dims, adam_step_dims, adamw_step_dims, muon_ns5_step_dims, rmsprop_step_dims,
+};
 use ojas_core::{
-    adagrad_step_dims, adam_step_dims, adamw_step_dims, check_adagrad, check_adam, check_adamw,
-    check_rmsprop, muon_ns5_step_dims, rmsprop_step_dims, AdagradConfig, AdamConfig,
-    AdamWBatchEntry, AdamWConfig, Backend, BackendId, Budget, DType, MuonNs5Config, OjasError,
-    RMSpropConfig, Tensor,
+    AdagradConfig, AdamConfig, AdamWBatchEntry, AdamWConfig, Backend, BackendId, Budget, DType,
+    MuonNs5Config, OjasError, RMSpropConfig, Tensor,
 };
 use ojas_io::{open_nofollow, write_safetensors, SafeTensors, StDtype, TensorOut, TensorSource};
 
@@ -63,7 +65,7 @@ pub const GRAD_ABS_LIMIT: f32 = 1.844_674_3e19;
 /// `tape` (e.g. stale handles left over from a cleared tape) is skipped rather
 /// than failing. If a parameter was bound multiple times during the active
 /// forward pass (e.g. tied weights), its gradients are summed via
-/// [`ojas_core::BackendFloat::accumulate_grad`].
+/// [`ojas_core::BackendOptim::accumulate_grad`].
 pub fn extract_grads<B: Backend>(
     tape: &mut Tape<B>,
     params: &[Parameter],
@@ -93,7 +95,7 @@ pub fn extract_grads<B: Backend>(
 /// call [`Tape::clear`] so all tape clones of parameters are released.
 ///
 /// If a parameter was bound multiple times during the forward pass (e.g. tied
-/// weights), its gradients are summed via [`ojas_core::BackendFloat::accumulate_grad`].
+/// weights), its gradients are summed via [`ojas_core::BackendOptim::accumulate_grad`].
 pub fn extract_grads_and_clear<B: Backend>(
     tape: &mut Tape<B>,
     params: &[Parameter],
@@ -623,7 +625,7 @@ fn load_fixed_slot_state<B: Backend, const N: usize>(
     Ok((loaded, step))
 }
 
-/// Stateful device-resident AdamW optimizer wrapping [`ojas_core::BackendModule::adamw_step`].
+/// Stateful device-resident AdamW optimizer wrapping [`ojas_core::BackendOptim::adamw_step`].
 pub struct AdamW<B: Backend> {
     params: Vec<Parameter>,
     param_groups: Vec<usize>,
@@ -1098,7 +1100,7 @@ impl<B: Backend> Optimizer<B> for Sgd<B> {
 }
 
 /// Stateful device-resident Muon optimizer wrapping
-/// [`ojas_core::BackendModule::muon_ns5_step`] for 2D matrix parameters.
+/// [`ojas_core::BackendOptim::muon_ns5_step`] for 2D matrix parameters.
 pub struct Muon<B: Backend> {
     params: Vec<Parameter>,
     param_groups: Vec<usize>,
@@ -1252,7 +1254,7 @@ impl<B: Backend> Optimizer<B> for Muon<B> {
 }
 
 /// Stateful device-resident coupled-L2 Adam optimizer wrapping
-/// [`ojas_core::BackendModule::adam_step`].
+/// [`ojas_core::BackendOptim::adam_step`].
 pub struct Adam<B: Backend> {
     params: Vec<Parameter>,
     moment1: Vec<Tensor>,
@@ -1380,7 +1382,7 @@ impl<B: Backend> Optimizer<B> for Adam<B> {
 }
 
 /// Stateful device-resident RMSprop optimizer wrapping
-/// [`ojas_core::BackendModule::rmsprop_step`].
+/// [`ojas_core::BackendOptim::rmsprop_step`].
 pub struct RMSprop<B: Backend> {
     params: Vec<Parameter>,
     square_avg: Vec<Tensor>,
@@ -1578,7 +1580,7 @@ impl<B: Backend> Optimizer<B> for RMSprop<B> {
 }
 
 /// Stateful device-resident Adagrad optimizer wrapping
-/// [`ojas_core::BackendModule::adagrad_step`].
+/// [`ojas_core::BackendOptim::adagrad_step`].
 pub struct Adagrad<B: Backend> {
     params: Vec<Parameter>,
     state_sum: Vec<Tensor>,
@@ -1767,7 +1769,7 @@ impl GradScalerConfig {
 /// Dynamic loss scaler for F16/FP8 mixed-precision training.
 ///
 /// Unscaling and inf/NaN detection dispatch directly to
-/// [`ojas_core::BackendModule::grad_scaler_unscale_check`] with zero host
+/// [`ojas_core::BackendOptim::grad_scaler_unscale_check`] with zero host
 /// tensor readbacks.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GradScaler {

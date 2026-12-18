@@ -30,9 +30,11 @@ fn flush_subnormal(x: f32) -> f32 {
 }
 
 // Exact fma(scale, code, bias) for bf16 scale/bias and u8 code.
-// Shifting exponents by -16/+16 via u32 bitcasts when |scale| >= 2^112 prevents
-// intermediate overflow under unfused WGSL fma() lowering while preserving exact
-// single rounding.
+// scale (<= 8 mantissa bits) * code (<= 8 mantissa bits) fits exactly in f32's
+// 24-bit mantissa, so unfused WGSL fma() can only diverge when scale * code
+// overflows f32. Shifting exponents by -16/+16 via u32 bitcasts when
+// |scale| >= 2^112 prevents both intermediate overflow and fast-math
+// reassociation while preserving exact single rounding.
 fn exact_fma_bf16(scale: f32, code: f32, bias: f32) -> f32 {
     let s_u = bitcast<u32>(scale);
     let s_exp = s_u & 0x7f800000u;
@@ -120,9 +122,12 @@ fn dequant_affine_bf16_flex(
 
     let v0 = flush_subnormal(exact_fma_bf16(s, q0, b));
     let v1 = flush_subnormal(exact_fma_bf16(s, q1, b));
-    report(v0);
-    report(v1);
-    q_out[j] = bf16_bits(bitcast<u32>(v0)) | (bf16_bits(bitcast<u32>(v1)) << 16u);
+    let o0 = bf16_bits(bitcast<u32>(v0));
+    let o1 = bf16_bits(bitcast<u32>(v1));
+    if (nonfinite(v0) || nonfinite(v1) || (o0 & 0x7f80u) == 0x7f80u || (o1 & 0x7f80u) == 0x7f80u) {
+        raise();
+    }
+    q_out[j] = o0 | (o1 << 16u);
 }
 
 // dequant_fp8_bf16: one lane per output u32 word (up to 2 bf16 elements).

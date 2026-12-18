@@ -21,7 +21,9 @@
 
 use std::ops::Range;
 
-use ojas_core::{exp_exact, log_sum_exp_exact, sdpa_scale, Budget, Numerics, OjasError, SdpaDims};
+use ojas_core::backend_contract::sdpa_scale;
+use ojas_core::shapes::SdpaDims;
+use ojas_core::{exp_exact, log_sum_exp_exact, Budget, Numerics, OjasError};
 
 use crate::exp::exp_sub_store;
 use crate::pool::{guarded, scoped, Exec};
@@ -317,7 +319,15 @@ pub(crate) fn score_range(
             acc[7] += qv * tile[7];
         }
         for lane in 0..8 {
-            let score = acc[lane] * scale;
+            let score = if acc[lane].is_finite() {
+                acc[lane] * scale
+            } else {
+                let mut dot64 = 0.0f64;
+                for (k_lane, &qv) in packed.chunks_exact(time).zip(q_row) {
+                    dot64 += f64::from(qv) * f64::from(k_lane[j + lane]);
+                }
+                (dot64 * f64::from(scale)) as f32
+            };
             if !score.is_finite() {
                 return Err(nonfinite(op));
             }
@@ -330,7 +340,15 @@ pub(crate) fn score_range(
         for (lane, &qv) in packed.chunks_exact(time).zip(q_row) {
             dot += qv * lane[j];
         }
-        let score = dot * scale;
+        let score = if dot.is_finite() {
+            dot * scale
+        } else {
+            let mut dot64 = 0.0f64;
+            for (lane, &qv) in packed.chunks_exact(time).zip(q_row) {
+                dot64 += f64::from(qv) * f64::from(lane[j]);
+            }
+            (dot64 * f64::from(scale)) as f32
+        };
         if !score.is_finite() {
             return Err(nonfinite(op));
         }
@@ -358,8 +376,7 @@ pub(crate) fn score_rows(
         start: mut j,
         end: keys,
     } = keys;
-    let mut emit = |j: usize, dot: f32| {
-        let score = dot * scale;
+    let mut emit = |j: usize, score: f32| {
         if !score.is_finite() {
             return Err(nonfinite(op));
         }
@@ -375,12 +392,17 @@ pub(crate) fn score_rows(
             }
         }
         for (lane, dot) in acc.into_iter().enumerate() {
-            emit(j + lane, dot)?;
+            let score = if dot.is_finite() {
+                dot * scale
+            } else {
+                (dot_up_f64(q_row, rows[lane]) * f64::from(scale)) as f32
+            };
+            emit(j + lane, score)?;
         }
         j += 8;
     }
     while j < keys {
-        emit(j, dot_up(q_row, strided_row(k, j, dim, stride)))?;
+        emit(j, scaled_dot(q_row, strided_row(k, j, dim, stride), scale))?;
         j += 1;
     }
     Ok(())
@@ -697,7 +719,7 @@ fn backward_rows(
             return Err(nonfinite(op));
         }
         for j in keys.clone() {
-            let score = dot_up(q_row, row(k, j, dim)) * scale;
+            let score = scaled_dot(q_row, row(k, j, dim), scale);
             if !score.is_finite() {
                 return Err(nonfinite(op));
             }
@@ -742,6 +764,29 @@ fn dot_up(a: &[f32], b: &[f32]) -> f32 {
         acc += *x * *y;
     }
     acc
+}
+
+/// Sum `f64::from(a[d]) * f64::from(b[d])` for `d` from 0 upward so raw
+/// attention dot products do not overflow `f32` before scaling.
+fn dot_up_f64(a: &[f32], b: &[f32]) -> f64 {
+    let mut acc = 0.0f64;
+    for (x, y) in a.iter().zip(b) {
+        acc += f64::from(*x) * f64::from(*y);
+    }
+    acc
+}
+
+/// Compute `(a · b) * scale`, preserving bit-identical `f32` accumulation when
+/// the raw dot product stays finite and falling back to `f64` accumulation only
+/// when the raw `f32` dot product overflows (so finite scaled scores recover
+/// without disturbing `Numerics::Exact` bits on normal inputs).
+pub(crate) fn scaled_dot(a: &[f32], b: &[f32], scale: f32) -> f32 {
+    let dot = dot_up(a, b);
+    if dot.is_finite() {
+        dot * scale
+    } else {
+        (dot_up_f64(a, b) * f64::from(scale)) as f32
+    }
 }
 
 /// `dst[d] += scale * src[d]` for `d` from 0 upward.
@@ -862,7 +907,7 @@ fn scratch_overflow(op: &'static str) -> OjasError {
 }
 
 impl Dims {
-    /// The kernel's dimensions from [`ojas_core::causal_sdpa_forward_dims`]
+    /// The kernel's dimensions from [`ojas_core::shapes::causal_sdpa_forward_dims`]
     /// or its backward. A head dimension past `u32` is this backend's limit
     /// (shape-contract D15), checked here, after the validator and before
     /// anything is copied or charged. A `window` of 0 is refused; one of at
