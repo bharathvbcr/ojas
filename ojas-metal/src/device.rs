@@ -5075,6 +5075,7 @@ impl Worker {
         Ok(self.keep(vec![out]))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn gen_nll_fwd(
         &mut self,
         op: &'static str,
@@ -5141,6 +5142,7 @@ impl Worker {
         Ok(self.keep(vec![out]))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn gen_nll_bwd(
         &mut self,
         op: &'static str,

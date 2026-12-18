@@ -9653,6 +9653,7 @@ mod tests {
             mask: None,
             key_lens: false,
             cu_seqlens: false,
+            allow_neg_inf_bias: false,
         }
     }
 

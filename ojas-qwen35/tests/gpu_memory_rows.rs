@@ -1274,11 +1274,12 @@ fn tape_provider(snap: &Snapshot, ids: &[u32], mut r: Row, clip: bool) -> Row {
         (targets, adapters)
     };
     r.num("adapter_sites", targets.len() as u64);
+    let identity = provider_base_identity(&weights);
     let open_cfg = OpenConfig::new(
         spec,
         cfg.tower_prefix.clone(),
         weights,
-        provider_base_identity(&weights),
+        identity,
         n,
     )
     .with_linears(DType::Bf16)
