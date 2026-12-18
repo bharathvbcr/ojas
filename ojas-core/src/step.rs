@@ -182,12 +182,34 @@ pub struct SequenceJob<'a> {
     pub hidden_at: &'a [u32],
 }
 
+/// Whether trainable adapters (such as LoRA branches) are active during a
+/// forward-only scoring pass ([`StepProvider::score_forward`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdapterMode {
+    /// Run with trainable adapters active (policy scoring).
+    Enabled,
+    /// Bypass trainable adapters and score with the resident frozen base weights
+    /// alone (reference scoring).
+    Disabled,
+}
+
 impl SequenceJob<'_> {
     /// The checks every provider needs before it runs anything: lengths agree, positions are in
     /// range, the row positions and the outside loss's positions are each distinct, the scale is
     /// finite and non-negative. Scale 0 with rows is legal and value-only, for DISTINCT row
     /// positions; a repeated row position is refused at any scale, 0 included.
     pub fn validate(&self, vocab: usize) -> Result<(), StepError> {
+        self.validate_inner(vocab, false)
+    }
+
+    /// Like [`SequenceJob::validate`], but permits finite negative row scales so signed-scale
+    /// objectives (such as DPO rejected-completion passes) can pass explicit negative weights.
+    /// Non-finite scales (NaN, infinity) and all other structural violations are still refused.
+    pub fn validate_signed(&self, vocab: usize) -> Result<(), StepError> {
+        self.validate_inner(vocab, true)
+    }
+
+    fn validate_inner(&self, vocab: usize, allow_negative_scale: bool) -> Result<(), StepError> {
         let t = self.tokens.len();
         if t == 0 {
             return Err(StepError::Contract(
@@ -207,7 +229,14 @@ impl SequenceJob<'_> {
                 rows.targets.len()
             )));
         }
-        if !(rows.scale.is_finite() && rows.scale >= 0.0) {
+        if allow_negative_scale {
+            if !rows.scale.is_finite() {
+                return Err(StepError::Contract(format!(
+                    "row scale {} must be finite",
+                    rows.scale
+                )));
+            }
+        } else if !(rows.scale.is_finite() && rows.scale >= 0.0) {
             return Err(StepError::Contract(format!(
                 "row scale {} must be finite and >= 0",
                 rows.scale
@@ -522,6 +551,41 @@ pub trait StepProvider {
         external: Option<&mut HiddenGrad<'_>>,
     ) -> Result<f64, StepError>;
 
+    /// Forward-only scoring of one sequence without running backward or touching the gradient
+    /// bank. Returns the unscaled sum of the row cross-entropies (`0.0` for no rows).
+    ///
+    /// When `adapters` is [`AdapterMode::Disabled`], a LoRA provider bypasses its trainable
+    /// adapters and scores with the resident frozen base weights alone (zero duplicate base
+    /// storage). Providers that do not support adapter-toggleable forward scoring fail closed
+    /// with [`StepError::Unsupported`].
+    fn score_forward(
+        &mut self,
+        _job: &SequenceJob<'_>,
+        _adapters: AdapterMode,
+    ) -> Result<f64, StepError> {
+        Err(StepError::Unsupported(
+            "this provider does not support adapter-toggleable forward-only scoring".into(),
+        ))
+    }
+
+    /// Like [`StepProvider::accumulate`], but accepts explicit signed row scales (positive or
+    /// negative finite normal `f32`, or `0.0` for value-only) so alignment objectives such as
+    /// DPO can accumulate positive chosen and negative rejected gradients without changing
+    /// default non-negative SFT validation.
+    ///
+    /// Providers that do not support signed row scales fail closed with
+    /// [`StepError::Unsupported`].
+    fn accumulate_signed(
+        &mut self,
+        _job: &SequenceJob<'_>,
+        _mode: BankMode,
+        _external: Option<&mut HiddenGrad<'_>>,
+    ) -> Result<f64, StepError> {
+        Err(StepError::Unsupported(
+            "this provider does not support signed row scales".into(),
+        ))
+    }
+
     /// Whether [`Self::accumulate_packed`] is supported on this provider.
     fn supports_packed(&self) -> bool {
         false
@@ -761,6 +825,40 @@ mod tests {
         let mut nan = job(&toks, &[1], &[3], &[]);
         nan.rows.scale = f32::NAN;
         assert!(nan.validate(8).is_err());
+        assert!(nan.validate_signed(8).is_err());
+
+        let mut neg = job(&toks, &[1], &[3], &[]);
+        neg.rows.scale = -0.25;
+        assert!(
+            neg.validate(8).is_err(),
+            "default SFT validate must refuse negative scale"
+        );
+        assert!(
+            neg.validate_signed(8).is_ok(),
+            "validate_signed accepts finite negative scale"
+        );
+        let mut neg_inf = job(&toks, &[1], &[3], &[]);
+        neg_inf.rows.scale = f32::NEG_INFINITY;
+        assert!(neg_inf.validate_signed(8).is_err());
+    }
+
+    #[test]
+    fn score_forward_and_accumulate_signed_default_to_unsupported() {
+        let toks = [1u32, 2, 3];
+        let j = job(&toks, &[1], &[2], &[]);
+        let mut p = Calls::default();
+        assert!(matches!(
+            p.score_forward(&j, AdapterMode::Enabled),
+            Err(StepError::Unsupported(_))
+        ));
+        assert!(matches!(
+            p.score_forward(&j, AdapterMode::Disabled),
+            Err(StepError::Unsupported(_))
+        ));
+        assert!(matches!(
+            p.accumulate_signed(&j, BankMode::Overwrite, None),
+            Err(StepError::Unsupported(_))
+        ));
     }
 
     #[test]

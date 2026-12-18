@@ -3945,6 +3945,46 @@ impl<B: Backend> Tape<B> {
         self.run_backward(root, grad, Some(seed))
     }
 
+    /// Like [`Tape::backward_seeded`], but accepts any non-zero normal `f32`
+    /// seed (positive or negative). Used by signed-scale objectives such as DPO
+    /// where rejected completions carry a negative upstream scalar weight.
+    ///
+    /// `var` must be a scalar (`num_elements() == 1`). A NaN or infinite seed
+    /// is [`OjasError::NonFinite`]; zero or a subnormal seed is
+    /// [`OjasError::OutOfRange`].
+    pub fn backward_seeded_signed(&mut self, var: Var, seed: f32) -> Result<(), OjasError> {
+        if self.backward_ran {
+            return Err(OjasError::Unsupported {
+                op: "Tape::backward_seeded_signed",
+                detail: "backward already ran; call Tape::clear_grads or Tape::clear first"
+                    .to_string(),
+            });
+        }
+        check_signed_seed(seed)?;
+        let root = self.index(var, "Tape::backward_seeded_signed")?;
+        if self.values[root].num_elements()? != 1 {
+            return Err(OjasError::Shape {
+                op: "Tape::backward_seeded_signed",
+                detail: format!(
+                    "backward root shape {:?} is not a scalar; use Tape::backward_with_grad",
+                    self.values[root].shape()
+                ),
+            });
+        }
+        self.grads.iter_mut().for_each(|slot| *slot = None);
+        self.taken.iter_mut().for_each(|t| *t = false);
+        if !self.ops[..=root]
+            .iter()
+            .any(|r| matches!(r, Rec::Leaf | Rec::Checkpoint { .. }))
+        {
+            self.backward_ran = true;
+            return Ok(());
+        }
+        let shape = self.values[root].shape().to_vec();
+        let grad = self.fill(&shape, seed)?;
+        self.run_backward(root, grad, Some(seed))
+    }
+
     /// Walk backward from `var` seeded with an explicit upstream gradient
     /// `grad` whose shape matches `var`'s value (vector-Jacobian product).
     ///
@@ -5494,6 +5534,21 @@ fn check_seed(seed: f32) -> Result<(), OjasError> {
         return Err(OjasError::OutOfRange {
             op: OP,
             detail: format!("seed {seed:e} must be a positive normal f32"),
+        });
+    }
+    Ok(())
+}
+
+/// The policy in [`Tape::backward_seeded_signed`]: any non-zero normal `f32`.
+fn check_signed_seed(seed: f32) -> Result<(), OjasError> {
+    const OP: &str = "Tape::backward_seeded_signed";
+    if !seed.is_finite() {
+        return Err(OjasError::NonFinite { op: OP });
+    }
+    if !seed.is_normal() {
+        return Err(OjasError::OutOfRange {
+            op: OP,
+            detail: format!("seed {seed:e} must be a non-zero normal f32"),
         });
     }
     Ok(())
