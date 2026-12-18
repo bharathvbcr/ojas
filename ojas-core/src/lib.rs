@@ -61,7 +61,9 @@ pub use autocast::{
     MAX_FP8_HISTORY_LEN, MAX_FP8_TRACKED_TENSORS,
 };
 #[doc(hidden)]
-pub use autocast::{AutocastClass, SAM_AUTOCAST_POLICY};
+pub use autocast::{
+    AutocastClass, AutocastDtypeBoundary, AUTOCAST_DTYPE_BOUNDARY_POLICY, SAM_AUTOCAST_POLICY,
+};
 pub use backend::{
     adamw_step_batch_via_scale_grad, attention_scale, broadcast_scalar, check_adagrad, check_adam,
     check_adamw, check_rmsprop, check_sgd, clip_scale, next_step, pow_u64, rank_logits,
