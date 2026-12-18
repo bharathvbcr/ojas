@@ -10,7 +10,7 @@
 
 use ojas_core::shapes::{add_broadcast_metadata, mul_broadcast_metadata};
 use ojas_core::{
-    bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16, f32_to_fp8_e4m3, f32_to_fp8_e5m2,
+    bf16_to_f32, exp_f64, f16_to_f32, f32_to_bf16, f32_to_f16, f32_to_fp8_e4m3, f32_to_fp8_e5m2,
     fp8_e4m3_to_f32, fp8_e5m2_to_f32, ln_f64, mix_seed_stream, splitmix64_counter, BackendId,
     BridgeContext, Budget, Conv3dParams, DType, LossReduction, Numerics, OjasError, OpKind, OpSpec,
     RnnNonlinearity, StridedDescriptor, Tensor, VendorBridge,
@@ -1027,9 +1027,9 @@ fn exec_kldiv(
         .zip(t.iter())
         .map(|(&log_p, &tv)| {
             if log_target {
-                tv.exp() * (tv - log_p)
+                exp_f64(tv) * (tv - log_p)
             } else if tv > 0.0 {
-                tv * (tv.ln() - log_p)
+                tv * (ln_f64(tv) - log_p)
             } else {
                 0.0
             }
@@ -1142,7 +1142,15 @@ impl VendorBridge for OneDnnBridge {
             OpSpec::KlDivLoss {
                 reduction,
                 log_target,
-            } => exec_kldiv(op, inputs, descriptors, reduction, log_target, budget),
+            } => {
+                if ctx.numerics() == Numerics::Exact {
+                    return Err(OjasError::Unsupported {
+                        op,
+                        detail: "OneDnnBridge does not support OpSpec::KlDivLoss under Numerics::Exact; use BackendModule::kl_div_forward or opt into Numerics::Fast".to_string(),
+                    });
+                }
+                exec_kldiv(op, inputs, descriptors, reduction, log_target, budget)
+            }
         }
     }
 }
