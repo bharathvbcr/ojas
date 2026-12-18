@@ -148,11 +148,11 @@ impl<V: Clone> IrPipelineCache<V> {
         }
 
         if bytes > self.max_bytes {
-            return Err(OjasError::CapacityExceeded {
-                requested: bytes,
-                cap: self.max_bytes,
-                live: self.live_bytes,
-            });
+            return Err(OjasError::capacity_exceeded(
+                bytes,
+                self.max_bytes,
+                self.live_bytes,
+            ));
         }
 
         // Evict LRU entries until entry count and byte limits fit.
