@@ -18,12 +18,10 @@ mod qwen35_common;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use ojas_core::DType;
 use ojas_io::sha256::open_sha256_hex;
 use ojas_model::qwen35::adapters::BaseIdentity;
 use ojas_model::qwen35::lm_objective::{NextToken, WindowBatch};
 use ojas_model::qwen35::{DeviceHooks, LoraInit, OpenConfig, TapeStepProvider};
-use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
 use ojas_train::lappi::recipe::OptimizerRecipe;
 use ojas_train::lappi::run_control::{MonotonicClock, WallClockCap};
 use ojas_train::lappi::schedule::LrSchedule;
@@ -68,23 +66,13 @@ fn open() -> P {
     TapeStepProvider::open_lora(
         cpu(),
         DeviceHooks::default(),
-        OpenConfig {
-            spec: spec(),
-            prefix: PREFIX.to_string(),
-            base_path: dir().join(BASE_FILE),
-            base_file: None,
-            base_id: BaseIdentity {
-                file_name: BASE_FILE.to_string(),
-                sha256: sha,
-                quantizer: None,
-                shards: Vec::new(),
-            },
-            linears: DType::F32,
-            table: DType::F32,
-            widest: T,
-            chunk: DEFAULT_CE_CHUNK,
-            activations: ActivationCheckpoint::Off,
-        },
+        OpenConfig::new(
+            spec(),
+            PREFIX.to_string(),
+            dir().join(BASE_FILE),
+            BaseIdentity::single(BASE_FILE.to_string(), sha, None),
+            T,
+        ),
         LoraInit {
             config: config(),
             targets: targets(),

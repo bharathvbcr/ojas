@@ -206,29 +206,26 @@ const ROPE_KEYS: &[&str] = &[
 /// (`tessl/src/qwen35.rs`, the `kernel_width must be 2..=8` check).
 const CONV_KERNEL_RANGE: std::ops::RangeInclusive<u32> = 2..=8;
 
-/// Upper bound on `num_hidden_layers` so a malformed config cannot force an
-/// unbounded `layers` allocation when `layer_types` is omitted.
-const MAX_HIDDEN_LAYERS: u32 = 1024;
+/// Upper bound on `num_hidden_layers` to prevent unbounded `layers` allocation
+/// when `layer_types` is omitted in an untrusted config.
+pub const MAX_HIDDEN_LAYERS: u32 = 1024;
 
-#[cfg(target_os = "macos")]
-const GDN_TRAIN_DK: u32 = tessl::gdn_train::GDN_TRAIN_DK;
-#[cfg(not(target_os = "macos"))]
+/// GDN per-head key width the training kernels are compiled for.
 const GDN_TRAIN_DK: u32 = 128;
 
-#[cfg(target_os = "macos")]
-const GDN_KEY_DIM: u32 = tessl::qwen35::GDN_KEY_DIM;
-#[cfg(not(target_os = "macos"))]
-const GDN_KEY_DIM: u32 = 128;
-
-#[cfg(target_os = "macos")]
-const GDN_TRAIN_BV: u32 = tessl::gdn_train::GDN_TRAIN_BV;
-#[cfg(not(target_os = "macos"))]
+/// GDN training tile width that `linear_value_head_dim` must divide.
 const GDN_TRAIN_BV: u32 = 16;
 
-#[cfg(target_os = "macos")]
-const ATTN_TRAIN_HEAD_DIM: u32 = tessl::attn_train::ATTN_TRAIN_HEAD_DIM;
-#[cfg(not(target_os = "macos"))]
+/// Full-attention head width the training kernels are compiled for.
 const ATTN_TRAIN_HEAD_DIM: u32 = 256;
+
+#[cfg(target_os = "macos")]
+const _: () = {
+    assert!(GDN_TRAIN_DK == tessl::gdn_train::GDN_TRAIN_DK);
+    assert!(GDN_TRAIN_DK == tessl::qwen35::GDN_KEY_DIM);
+    assert!(GDN_TRAIN_BV == tessl::gdn_train::GDN_TRAIN_BV);
+    assert!(ATTN_TRAIN_HEAD_DIM == tessl::attn_train::ATTN_TRAIN_HEAD_DIM);
+};
 
 fn cfg_err(detail: impl Into<String>) -> Qwen35Error {
     Qwen35Error::Config(detail.into())
@@ -515,7 +512,7 @@ impl Qwen35TextConfig {
         let n_layers = dim(tc, "num_hidden_layers")?;
         if n_layers > MAX_HIDDEN_LAYERS {
             return Err(cfg_err(format!(
-                "text_config.num_hidden_layers {n_layers} exceeds maximum {MAX_HIDDEN_LAYERS}"
+                "text_config.num_hidden_layers {n_layers} exceeds maximum supported {MAX_HIDDEN_LAYERS}"
             )));
         }
         let interval = match member(tc, "full_attention_interval")? {
@@ -577,7 +574,7 @@ impl Qwen35TextConfig {
 
         // GDN.
         let gdn_key_dim = dim(tc, "linear_key_head_dim")?;
-        if gdn_key_dim != GDN_TRAIN_DK || gdn_key_dim != GDN_KEY_DIM {
+        if gdn_key_dim != GDN_TRAIN_DK {
             return Err(cfg_err(format!(
                 "text_config.linear_key_head_dim {gdn_key_dim} is not supported: the GDN kernels are compiled for {GDN_TRAIN_DK}"
             )));
@@ -743,9 +740,10 @@ impl Qwen35TextConfig {
                 .ok_or_else(|| cfg_err("text_config.rms_norm_eps is missing"))?,
             "text_config.rms_norm_eps",
         )?;
-        if !(eps.is_finite() && eps > 0.0) {
+        let eps_f32 = eps as f32;
+        if !(eps.is_finite() && eps > 0.0 && eps_f32.is_finite() && eps_f32 > 0.0) {
             return Err(cfg_err(format!(
-                "text_config.rms_norm_eps {eps} must be finite and positive"
+                "text_config.rms_norm_eps {eps} must be finite and positive (and representable as a finite positive f32)"
             )));
         }
         let eps_f32 = eps as f32;
