@@ -13,9 +13,8 @@
 mod common;
 
 use common::*;
-use ojas_core::{
-    AttentionOpts, BackendCore, BackendModule, OjasError, Tensor, METAL_MAX_GENERAL_HEAD_DIM,
-};
+use ojas_core::backend_contract::METAL_MAX_GENERAL_HEAD_DIM;
+use ojas_core::{AttentionOpts, BackendCore, BackendModule, OjasError, Tensor};
 use ojas_metal::MetalBackend;
 
 #[derive(Clone, Debug)]

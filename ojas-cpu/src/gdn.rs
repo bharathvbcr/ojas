@@ -42,10 +42,9 @@
 
 use std::sync::Arc;
 
-use ojas_core::{
-    exp_exact, sdpa_scale, Budget, GdnDims, Numerics, OjasError, GDN_CHECKPOINT_TOKENS,
-    GDN_L2NORM_EPS,
-};
+use ojas_core::backend_contract::{sdpa_scale, GDN_CHECKPOINT_TOKENS, GDN_L2NORM_EPS};
+use ojas_core::shapes::GdnDims;
+use ojas_core::{exp_exact, Budget, Numerics, OjasError};
 
 use crate::attn::fill_parts;
 use crate::gemm::{self, Mat};

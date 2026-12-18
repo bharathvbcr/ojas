@@ -57,7 +57,10 @@ pub use bpe::{
     TIKTOKEN_GPT2_BYTE_IDENTITY,
 };
 pub use dataloader::{stack_tensors, Collate, DataLoader, DataLoaderConfig, DefaultCollate};
-pub use dataset::{load_npy_tensor, Dataset, DatasetError, ImageDataset, TensorDataset};
+pub use dataset::{
+    load_npy_tensor, Dataset, DatasetError, ImageDataset, PreferencePair, PreferencePairDataset,
+    TensorDataset,
+};
 pub use error::DataError;
 pub use image::{
     augment_draw, Augment, AugmentDraw, ImageBatchSampler, ImageError, ImageSamplerConfig,
@@ -69,7 +72,7 @@ pub use rng::CounterRng;
 pub use sampler::{
     Batch, BatchSampler, MultiShardPacker, PackedBatch, PackedPrefetchSampler, PackedSamplerConfig,
     PackedSamplerState, PrefetchSampler, SamplerConfig, SamplerRngState, DEFAULT_PREFETCH_STEPS,
-    MAX_PREFETCH_STEPS, PACKED_STATE_BYTES, PACKED_STATE_VERSION,
+    MAX_PREFETCH_STEPS, PACKED_IGNORE_TARGET, PACKED_STATE_BYTES, PACKED_STATE_VERSION,
     RNG_GENERATOR_FEISTEL4_SPLITMIX64, RNG_STATE_BYTES, RNG_STATE_VERSION,
 };
 pub use tokens::{
@@ -87,6 +90,7 @@ pub mod prelude {
         load_npy_tensor, stack_tensors, Batch, BatchSampler, BinLayout, Bpe, BpeBuilder, Collate,
         CounterRng, DataError, DataLoader, DataLoaderConfig, Dataset, DatasetError, DefaultCollate,
         ImageBatchSampler, ImageDataset, ImageError, ImageSamplerConfig, ImageSet, Normalization,
-        SamplerConfig, SamplerRngState, TensorDataset, TokenBin, TokenWidth,
+        PreferencePair, PreferencePairDataset, SamplerConfig, SamplerRngState, TensorDataset,
+        TokenBin, TokenWidth,
     };
 }

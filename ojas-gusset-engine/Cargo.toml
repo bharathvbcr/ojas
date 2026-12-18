@@ -1,6 +1,6 @@
 [package]
 name = "ojas-gusset-engine"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -12,10 +12,11 @@ description = "Umbrella staticlib. cgo links this archive as libgusset."
 # so this crate is not cargo's `gusset` package.
 name = "gusset"
 crate-type = ["staticlib"]
+doc = false
 
 [dependencies]
-gusset = { package = "gusset", path = "../../../devtools/gusset/crates/gusset" }
-ojas-capi = { path = "../ojas-capi" }
+gusset = { package = "gusset", version = "0.0.3", path = "../ffi/gusset/crates/gusset" }
+ojas-capi = { version = "0.1.0", path = "../ojas-capi" }
 
 [dev-dependencies]
 # The heap-ceiling test drives `Tensor::to_ne_bytes` under this allocator.
