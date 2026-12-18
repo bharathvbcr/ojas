@@ -276,6 +276,7 @@ impl Built {
             scale: c.scale,
             radius: c.radius,
             allow_neg_inf_bias: false,
+            mask: None,
         }
     }
 }

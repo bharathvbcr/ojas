@@ -334,6 +334,8 @@ enum Rec<B: Backend> {
         cu_seqlens: Option<Vec<u32>>,
         /// [`AttentionOpts::allow_neg_inf_bias`]: permit `-inf` bias masking.
         allow_neg_inf_bias: bool,
+        /// [`AttentionOpts::mask`]: optional 4D `DType::Bool` visibility mask.
+        mask: Option<Tensor>,
     },
     Gate {
         x: usize,
@@ -812,6 +814,7 @@ impl<B: Backend> Clone for Rec<B> {
                 radius,
                 cu_seqlens,
                 allow_neg_inf_bias,
+                mask,
             } => Rec::Attn {
                 q: *q,
                 k: *k,
@@ -826,6 +829,7 @@ impl<B: Backend> Clone for Rec<B> {
                 radius: *radius,
                 cu_seqlens: cu_seqlens.clone(),
                 allow_neg_inf_bias: *allow_neg_inf_bias,
+                mask: mask.clone(),
             },
             Rec::Gate {
                 x,
@@ -1266,6 +1270,7 @@ impl<B: Backend> Rec<B> {
                 radius,
                 cu_seqlens,
                 allow_neg_inf_bias,
+                mask,
             } => Rec::Attn {
                 q: m(q),
                 k: m(k),
@@ -1280,6 +1285,7 @@ impl<B: Backend> Rec<B> {
                 radius,
                 cu_seqlens,
                 allow_neg_inf_bias,
+                mask,
             },
             Rec::Gate {
                 x,
@@ -2322,12 +2328,47 @@ impl<B: Backend> Tape<B> {
         radius: Option<usize>,
         allow_neg_inf_bias: bool,
     ) -> Result<Var, OjasError> {
+        self.attention_masked(
+            q,
+            k,
+            v,
+            bias,
+            key_lens,
+            None,
+            causal,
+            window,
+            scale,
+            radius,
+            allow_neg_inf_bias,
+        )
+    }
+
+    /// [`Tape::attention_with_opts`] with an optional 4D `DType::Bool`
+    /// visibility `mask` (`[Bm, Hm, Tqm, Tk]`, `true` = visible, `false` =
+    /// masked). The mask is non-differentiable and placed on the tape's
+    /// backend automatically.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_masked(
+        &mut self,
+        q: Var,
+        k: Var,
+        v: Var,
+        bias: Option<Var>,
+        key_lens: Option<Tensor>,
+        mask: Option<Tensor>,
+        causal: bool,
+        window: Option<usize>,
+        scale: Option<f32>,
+        radius: Option<usize>,
+        allow_neg_inf_bias: bool,
+    ) -> Result<Var, OjasError> {
         const OP: &str = "Tape::attention";
         let q = self.index(q, OP)?;
         let k = self.index(k, OP)?;
         let v = self.index(v, OP)?;
         let bias = bias.map(|b| self.index(b, OP)).transpose()?;
         let key_lens = key_lens.map(|t| self.place(t)).transpose()?;
+        let mask = mask.map(|t| self.place(t)).transpose()?;
         self.record(Rec::Attn {
             q,
             k,
@@ -2342,6 +2383,7 @@ impl<B: Backend> Tape<B> {
             radius,
             cu_seqlens: None,
             allow_neg_inf_bias,
+            mask,
         })
     }
 
@@ -2376,6 +2418,7 @@ impl<B: Backend> Tape<B> {
             radius: None,
             cu_seqlens: Some(cu_seqlens),
             allow_neg_inf_bias: false,
+            mask: None,
         })
     }
 
@@ -3459,6 +3502,7 @@ impl<B: Backend> Tape<B> {
                 radius,
                 cu_seqlens,
                 allow_neg_inf_bias,
+                mask,
                 ..
             } => {
                 let opts = AttentionOpts {
@@ -3470,6 +3514,7 @@ impl<B: Backend> Tape<B> {
                     radius,
                     cu_seqlens: cu_seqlens.as_deref(),
                     allow_neg_inf_bias,
+                    mask: mask.as_ref(),
                 };
                 if !self.grad_enabled {
                     let y = be.attention_forward(&v[q], &v[k], &v[vi], opts)?;
@@ -3490,6 +3535,7 @@ impl<B: Backend> Tape<B> {
                         radius,
                         cu_seqlens,
                         allow_neg_inf_bias,
+                        mask,
                     };
                     (y, rec)
                 }
@@ -4991,6 +5037,7 @@ impl<B: Backend> Tape<B> {
                 radius,
                 cu_seqlens,
                 allow_neg_inf_bias,
+                mask,
             } => {
                 let lse = lse.ok_or_else(|| self.missing("attention's lse"))?;
                 let opts = AttentionOpts {
@@ -5002,6 +5049,7 @@ impl<B: Backend> Tape<B> {
                     radius,
                     cu_seqlens: cu_seqlens.as_deref(),
                     allow_neg_inf_bias,
+                    mask: mask.as_ref(),
                 };
                 let bias_grad = bias.is_some_and(|b| !self.is_frozen(b));
                 let g = self.backend.attention_backward(

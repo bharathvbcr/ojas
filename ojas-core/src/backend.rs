@@ -1262,6 +1262,13 @@ pub struct AttentionOpts<'a> {
     /// `true`, `NaN` and `+inf` in `bias` (and any non-finite value in non-bias
     /// operands) still fail closed with [`OjasError::NonFinite`].
     pub allow_neg_inf_bias: bool,
+    /// Optional 4D `DType::Bool` visibility mask `[Bm, Hm, Tqm, Tk]` with
+    /// `Bm` in `{1, B}`, `Hm` in `{1, H}`, and `Tqm` in `{1, Tq}` (`true` =
+    /// visible, `false` = masked). Intersects with `causal`, `window`,
+    /// `radius`, and `key_lens`, and composes with optional finite `bias`.
+    /// Cannot be combined with `cu_seqlens`. Rows with no visible keys emit
+    /// `0.0` output, `0.0` log-sum-exp, and `0.0` gradients.
+    pub mask: Option<&'a Tensor>,
 }
 
 /// Options for configurable binary cross-entropy losses
@@ -4020,6 +4027,30 @@ pub trait BackendModule: BackendCore {
         ))
     }
 
+    /// [`crate::BackendModule::cached_attention_forward`] with an optional 4D
+    /// `DType::Bool` visibility mask `[Bm, Hm, Tqm, kv_len]` broadcasting to
+    /// `[B, H, Tq, kv_len]` (`true` = visible, `false` = masked) for
+    /// prefix-cached branched scoring.
+    ///
+    /// Mask visibility intersects with the causal/window visibility of
+    /// [`KvDims::visible`](crate::shapes::KvDims::visible). Rows whose visible
+    /// keys are all masked emit `0.0` without triggering
+    /// [`OjasError::NonFinite`]. When `mask` is `None`, matches
+    /// [`crate::BackendModule::cached_attention_forward`]. Validate with
+    /// [`cached_attention_masked_dims`](crate::shapes::cached_attention_masked_dims).
+    fn cached_attention_masked_forward(
+        &self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        kv_len: usize,
+        window: Option<usize>,
+        mask: Option<&Tensor>,
+    ) -> Result<Tensor, OjasError> {
+        let _ = (q, k_cache, v_cache, kv_len, window, mask);
+        Err(unsupported_op(self.id(), "cached_attention_masked_forward"))
+    }
+
     /// Write `src` (`[B, Tn, Hkv, D]`) into `cache` (`[B, Tcap, Hkv, D]`) at
     /// time positions `at..at + Tn`: position `j` goes to slot `j % Tcap`,
     /// so `Tn <= Tcap` and the cache is a ring.
@@ -5011,6 +5042,7 @@ macro_rules! with_backend_methods {
             op fn linear_cross_entropy_mean(&self, input: &$crate::Tensor, weight: &$crate::Tensor, targets: &$crate::Tensor, ignore_index: Option<u32>, chunk: $crate::CeChunk, grads: $crate::CeGrads) -> Result<$crate::LinearCe, $crate::OjasError>;
             op fn cached_attention_forward(&self, q: &$crate::Tensor, k_cache: &$crate::Tensor, v_cache: &$crate::Tensor, kv_len: usize, window: Option<usize>) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn cached_attention_forward_with_bias(&self, q: &$crate::Tensor, k_cache: &$crate::Tensor, v_cache: &$crate::Tensor, kv_len: usize, window: Option<usize>, bias: Option<&$crate::Tensor>, allow_neg_inf_bias: bool) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn cached_attention_masked_forward(&self, q: &$crate::Tensor, k_cache: &$crate::Tensor, v_cache: &$crate::Tensor, kv_len: usize, window: Option<usize>, mask: Option<&$crate::Tensor>) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn kv_cache_write(&self, cache: &mut $crate::Tensor, src: &$crate::Tensor, at: usize) -> Result<(), $crate::OjasError>;
             op fn dequant_affine_bf16(&self, packed: &$crate::Tensor, scales: &$crate::Tensor, biases: &$crate::Tensor, spec: $crate::AffineSpec) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn dequant_fp8_bf16(&self, data: &$crate::Tensor, scales: &$crate::Tensor, spec: $crate::Fp8Spec) -> Result<$crate::Tensor, $crate::OjasError>;
@@ -5282,6 +5314,7 @@ macro_rules! emit_in_group {
     (module, linear_cross_entropy_mean, $($then:tt)*) => { $($then)* };
     (module, cached_attention_forward, $($then:tt)*) => { $($then)* };
     (module, cached_attention_forward_with_bias, $($then:tt)*) => { $($then)* };
+    (module, cached_attention_masked_forward, $($then:tt)*) => { $($then)* };
     (module, kv_cache_write, $($then:tt)*) => { $($then)* };
     (module, dequant_affine_bf16, $($then:tt)*) => { $($then)* };
     (module, dequant_fp8_bf16, $($then:tt)*) => { $($then)* };
@@ -6579,6 +6612,7 @@ pub(crate) mod tests {
             op(backend.linear_cross_entropy_mean(&t, &t, &t, None, chunk, CeGrads::BOTH)),
             op(backend.cached_attention_forward(&t, &t, &t, 1, None)),
             op(backend.cached_attention_forward_with_bias(&t, &t, &t, 1, None, None, false)),
+            op(backend.cached_attention_masked_forward(&t, &t, &t, 1, None, None)),
             op(backend.kv_cache_write(&mut m, &t, 0)),
             op(backend.dequant_affine_bf16(&t, &t, &t, crate::AffineSpec::q8())),
             op(backend.dequant_fp8_bf16(&t, &t, crate::Fp8Spec::g64())),
@@ -6778,6 +6812,7 @@ pub(crate) mod tests {
             "linear_cross_entropy_mean",
             "cached_attention_forward",
             "cached_attention_forward_with_bias",
+            "cached_attention_masked_forward",
             "kv_cache_write",
             "dequant_affine_bf16",
             "dequant_fp8_bf16",
@@ -7035,6 +7070,7 @@ pub(crate) mod tests {
                     "linear_cross_entropy_mean",
                     "cached_attention_forward",
                     "cached_attention_forward_with_bias",
+                    "cached_attention_masked_forward",
                     "kv_cache_write",
                     "dequant_affine_bf16",
                     "dequant_fp8_bf16",
@@ -7300,6 +7336,12 @@ pub(crate) mod tests {
                 .cached_attention_forward_with_bias(&q, &q, &q, 1, None, None, false)
                 .map(drop),
             "cached_attention_forward_with_bias",
+        );
+        refused(
+            backend
+                .cached_attention_masked_forward(&q, &q, &q, 1, None, None)
+                .map(drop),
+            "cached_attention_masked_forward",
         );
         let mut cache = Tensor::from_f32(&[7.0; 8], &[1, 2, 1, 4], &budget).unwrap();
         refused(backend.kv_cache_write(&mut cache, &q, 0), "kv_cache_write");

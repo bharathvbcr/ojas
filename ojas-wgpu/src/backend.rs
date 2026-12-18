@@ -150,7 +150,7 @@ pub const WGPU_TOPK_MAX_K: usize = 1024;
 /// One fault bit per op, by index. The fault words hold a 224-bit mask
 /// ([`FAULT_OPS`]); `OP_NAMES` may grow to that many, and the build refuses
 /// more.
-const OP_NAMES: [&str; 151] = [
+const OP_NAMES: [&str; 152] = [
     "embedding_forward",
     "embedding_backward",
     "linear_forward",
@@ -302,6 +302,7 @@ const OP_NAMES: [&str; 151] = [
     "nll_loss_forward",
     "nll_loss_backward",
     "paged_kv_copy_blocks",
+    "cached_attention_masked_forward",
 ];
 
 const _: () = assert!(
@@ -3527,6 +3528,7 @@ pub const WGPU_SUPPORTED_OPS: &[&str] = &[
     "adamw_step_scaled",
     "linear_cross_entropy_mean",
     "cached_attention_forward",
+    "cached_attention_masked_forward",
     "kv_cache_write",
     "paged_kv_cache_write",
     "paged_kv_copy_blocks",
@@ -5777,6 +5779,61 @@ impl BackendModule for WgpuBackend {
         }
         job.commit()?;
         Ok(y)
+    }
+
+    fn cached_attention_masked_forward(
+        &self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        kv_len: usize,
+        window: Option<usize>,
+        mask: Option<&Tensor>,
+    ) -> Result<Tensor, OjasError> {
+        self.require_exact("cached_attention_masked_forward")?;
+        const OP_NAME: &str = "cached_attention_masked_forward";
+        let (dims, mask_dims) = ojas_core::shapes::cached_attention_masked_dims(
+            q, k_cache, v_cache, kv_len, window, mask,
+        )?;
+        if mask_dims.is_none() {
+            return self.cached_attention_forward(q, k_cache, v_cache, kv_len, window);
+        }
+        if k_cache.dtype() != DType::F32 {
+            return Err(OjasError::Unsupported {
+                op: OP_NAME,
+                detail: format!(
+                    "wgpu cached_attention_masked_forward only supports F32 caches, got {:?}",
+                    k_cache.dtype()
+                ),
+            });
+        }
+        if kv_len > dims.capacity {
+            return Err(OjasError::Unsupported {
+                op: OP_NAME,
+                detail: format!(
+                    "wgpu cached_attention_masked_forward does not support ring-wrapped caches \
+                     (kv_len {kv_len} > capacity {})",
+                    dims.capacity
+                ),
+            });
+        }
+        let q_bhtd = self.permute(q, &[0, 2, 1, 3])?;
+        let k_slice = self.slice(k_cache, 1, 0, kv_len)?;
+        let v_slice = self.slice(v_cache, 1, 0, kv_len)?;
+        let k_bhtd = self.permute(&k_slice, &[0, 2, 1, 3])?;
+        let v_bhtd = self.permute(&v_slice, &[0, 2, 1, 3])?;
+        let out_bhtd = self.attention_forward(
+            &q_bhtd,
+            &k_bhtd,
+            &v_bhtd,
+            ojas_core::AttentionOpts {
+                causal: true,
+                window: dims.window,
+                mask,
+                ..Default::default()
+            },
+        )?;
+        self.permute(&out_bhtd, &[0, 2, 1, 3])
     }
 
     fn dequant_affine_bf16(

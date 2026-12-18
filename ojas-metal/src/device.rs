@@ -559,8 +559,23 @@ struct Half {
     n: usize,
 }
 
+/// A contiguous 1-byte (`DType::Bool`) window: `n` 1-byte elements from byte
+/// `first` (`0..4`) of a binding at byte `base`, the 4-byte boundary at or
+/// below the window's start.
+#[derive(Clone)]
+struct Bytes {
+    buf: GpuBuffer,
+    base: usize,
+    first: usize,
+    n: usize,
+}
+
 fn bind(b: &mut Binder<'_>, v: &V, index: usize) {
     set_gpu_buf_offset(b, &v.buf, v.off, index);
+}
+
+fn bind_bytes(b: &mut Binder<'_>, v: &Bytes, index: usize) {
+    set_gpu_buf_offset(b, &v.buf, v.base, index);
 }
 
 /// The attention kernels' matrix-unit tensors index one `[T, D]` plane with
@@ -1470,6 +1485,33 @@ impl Worker {
         })
     }
 
+    /// A 1-byte (`DType::Bool`) window of `a` (`a.n` bytes from byte `a.off`).
+    fn byte_view(&self, a: Arg) -> Res<Bytes> {
+        let buf = self
+            .bufs
+            .get(&a.id)
+            .cloned()
+            .ok_or_else(|| metal_err(format!("unknown device buffer {}", a.id)))?;
+        let end =
+            a.n.checked_add(a.off)
+                .ok_or_else(|| metal_err("device window overflows"))?;
+        if end > buf.nbytes() {
+            return Err(metal_err(format!(
+                "byte window [{}, {end}) does not fit device buffer {} of {} bytes",
+                a.off,
+                a.id,
+                buf.nbytes()
+            )));
+        }
+        let base = a.off & !3;
+        Ok(Bytes {
+            buf,
+            base,
+            first: a.off - base,
+            n: a.n,
+        })
+    }
+
     /// A device allocation. See [`Self::retrying`].
     fn alloc(&self, bytes: usize) -> Res<GpuBuffer> {
         let buf = self.retrying(bytes, || self.try_alloc(bytes))?;
@@ -2201,9 +2243,10 @@ impl Worker {
                 v,
                 bias,
                 lens,
+                mask,
                 geom,
                 extra,
-            } => self.attn_gen(op, [q, k, v], bias, lens, geom, extra),
+            } => self.attn_gen(op, [q, k, v], bias, lens, mask, geom, extra),
             Cmd::Conv2d {
                 op,
                 x,
@@ -2378,8 +2421,9 @@ impl Worker {
                 args,
                 bias,
                 lens,
+                mask,
                 geom,
-            } => self.attn_gen_bwd(op, args, bias, lens, geom),
+            } => self.attn_gen_bwd(op, args, bias, lens, mask, geom),
             Cmd::Gate {
                 x,
                 w,
@@ -3865,12 +3909,14 @@ impl Worker {
     /// log-sum-exp. Every operand is scanned for NaN and infinity first, as
     /// the CPU refuses one wherever it sits; a score that overflows sets the
     /// output word.
+    #[allow(clippy::too_many_arguments)]
     fn attn_gen(
         &mut self,
         op: &'static str,
         [q, k, v]: [Arg; 3],
         bias: Option<Arg>,
         lens: Option<Arg>,
+        mask: Option<Arg>,
         g: AttnGeom,
         extra: AttnExtra,
     ) -> Res<Reply> {
@@ -3907,6 +3953,7 @@ impl Worker {
         let (qv, kv, vv) = (self.view(q)?, self.view(k)?, self.view(v)?);
         let bv = bias.map(|a| self.view(a)).transpose()?;
         let lv = lens.map(|a| self.view(a)).transpose()?;
+        let mv = mask.map(|a| self.byte_view(a)).transpose()?;
         let (q_len, kv_len, d) = (g.q_len as usize, g.kv_len as usize, g.d as usize);
         let planes = g.bh as usize;
         let q_n = planes * q_len * d;
@@ -3914,12 +3961,16 @@ impl Worker {
         let bias_n = g
             .bias
             .map(|[b, h, t]| b as usize * h as usize * t as usize * kv_len);
+        let mask_n = g
+            .mask
+            .map(|[b, h, t]| b as usize * h as usize * t as usize * kv_len);
         let batches = planes / g.heads as usize;
         let fits = qv.n == q_n
             && kv.n == kv_n
             && vv.n == kv_n
             && bv.as_ref().map(|b| b.n) == bias_n
             && lv.as_ref().map(|l| l.n) == g.has_lens.then_some(batches)
+            && mv.as_ref().map(|m| m.n) == mask_n
             && planes.is_multiple_of(g.heads as usize);
         if !fits {
             return Err(metal_err(format!(
@@ -4081,11 +4132,14 @@ impl Worker {
                 | (u32::from(banded) << 3)
                 | (u32::from(extra.dead_rows) << 4)
                 | bf16_flag
-                | (u32::from(extra.allow_neg_inf_bias) << 6);
+                | (u32::from(extra.allow_neg_inf_bias) << 6)
+                | (u32::from(g.mask.is_some()) << 7);
             // `W` is the causal window, or the radius of the symmetric band
             // (the two never meet: the validator refuses a radius with a window).
             let window = if banded { extra.radius } else { g.window };
             let [bias_b, bias_h, bias_q] = g.bias.unwrap_or([1, 1, 1]);
+            let [mask_b, mask_h, mask_q] = g.mask.unwrap_or([1, 1, 1]);
+            let mask_first = mv.as_ref().map_or(0u32, |m| m.first as u32);
             // A buffer the kernel does not read this call is still bound:
             // Metal's validation wants every declared argument set.
             let (bias_buf, lens_buf) = (bv.as_ref().unwrap_or(&qv), lv.as_ref().unwrap_or(&qv));
@@ -4114,6 +4168,15 @@ impl Worker {
                     set_u32(b, bias_h, 16);
                     set_u32(b, bias_q, 17);
                     set_f32(b, scale, 18);
+                    if let Some(m) = mv.as_ref() {
+                        bind_bytes(b, m, 19);
+                    } else {
+                        bind(b, &qv, 19);
+                    }
+                    set_u32(b, mask_b, 20);
+                    set_u32(b, mask_h, 21);
+                    set_u32(b, mask_q, 22);
+                    set_u32(b, mask_first, 23);
                 },
             )?;
         }

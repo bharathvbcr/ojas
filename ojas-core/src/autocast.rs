@@ -1286,6 +1286,10 @@ pub const AUTOCAST_DTYPE_BOUNDARY_POLICY: &[(&str, AutocastDtypeBoundary)] = &[
         AutocastDtypeBoundary::MatmulClass,
     ),
     (
+        "cached_attention_masked_forward",
+        AutocastDtypeBoundary::MatmulClass,
+    ),
+    (
         "paged_attention_forward",
         AutocastDtypeBoundary::MatmulClass,
     ),
@@ -4375,6 +4379,24 @@ impl<B: Backend> BackendModule for Autocast<B> {
         self.emit_keyed("cached_attention_forward.output", out)
     }
 
+    fn cached_attention_masked_forward(
+        &self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        kv_len: usize,
+        window: Option<usize>,
+        mask: Option<&Tensor>,
+    ) -> Result<Tensor, OjasError> {
+        let q = self.prep_keyed("cached_attention_forward.q", q)?;
+        let k_cache = self.prep_keyed("cached_attention_forward.k_cache", k_cache)?;
+        let v_cache = self.prep_keyed("cached_attention_forward.v_cache", v_cache)?;
+        let out = self
+            .inner
+            .cached_attention_masked_forward(&q, &k_cache, &v_cache, kv_len, window, mask)?;
+        self.emit_keyed("cached_attention_forward.output", out)
+    }
+
     fn kv_cache_write(&self, cache: &mut Tensor, src: &Tensor, at: usize) -> Result<(), OjasError> {
         self.pass()?;
         let src = self.ensure_f32(src)?;
@@ -6579,6 +6601,25 @@ mod tests {
             _allow_neg_inf_bias: bool,
         ) -> Result<Tensor, OjasError> {
             const OP: &str = "cached_attention_forward_with_bias";
+            note(&self.seen_input, q);
+            note(&self.seen_k, k_cache);
+            note(&self.seen_weight, v_cache);
+            finite(OP, q)?;
+            finite(OP, k_cache)?;
+            finite(OP, v_cache)?;
+            dirty(self.budget(), q.shape())
+        }
+
+        fn cached_attention_masked_forward(
+            &self,
+            q: &Tensor,
+            k_cache: &Tensor,
+            v_cache: &Tensor,
+            _kv_len: usize,
+            _window: Option<usize>,
+            _mask: Option<&Tensor>,
+        ) -> Result<Tensor, OjasError> {
+            const OP: &str = "cached_attention_masked_forward";
             note(&self.seen_input, q);
             note(&self.seen_k, k_cache);
             note(&self.seen_weight, v_cache);

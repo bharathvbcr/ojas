@@ -47,6 +47,7 @@ const OUTSIDE_THE_SAM_SET: &[&str] = &[
     "budget",
     "cached_attention_forward",
     "cached_attention_forward_with_bias",
+    "cached_attention_masked_forward",
     "capabilities",
     "cast_bf16",
     "cast_f16",

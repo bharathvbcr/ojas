@@ -159,8 +159,8 @@ pub use schedule::{
 };
 pub use shapes::{
     broadcast_shapes, causal_sdpa_grad_shape, inverse_permutation, permute_output_shape,
-    resolve_paged_kv_slots, AttentionBias, RopeLayout, MAX_BROADCAST_RANK, MAX_PERMUTE_RANK,
-    PAGED_KV_SKIP_SLOT,
+    resolve_paged_kv_slots, AttentionBias, AttentionMask, RopeLayout, MAX_BROADCAST_RANK,
+    MAX_PERMUTE_RANK, PAGED_KV_SKIP_SLOT,
 };
 pub use source::{
     fill_f32, fill_half, upload_by_staging, upload_from, upload_from_in_place, HostSink,

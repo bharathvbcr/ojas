@@ -86,6 +86,18 @@ pub trait Graph {
         kv_len: usize,
         window: Option<usize>,
     ) -> Result<Self::V, OjasError>;
+    /// [`ojas_core::BackendModule::cached_attention_masked_forward`]:
+    /// [`Graph::cached_attn`] with an optional 4D `DType::Bool` visibility
+    /// mask (`[Bm, Hm, Tqm, kv_len]`, `true` = visible, `false` = masked).
+    fn cached_attn_masked(
+        &mut self,
+        q: &Self::V,
+        k_cache: &Self::V,
+        v_cache: &Self::V,
+        kv_len: usize,
+        window: Option<usize>,
+        mask: Option<&Tensor>,
+    ) -> Result<Self::V, OjasError>;
     /// Per-head sigmoid gate of `x` applied to `attn`.
     fn gate(
         &mut self,
@@ -181,6 +193,23 @@ pub trait Graph {
         v: &Self::V,
         bias: Option<&Self::V>,
         key_lens: Option<&Tensor>,
+        causal: bool,
+        window: Option<usize>,
+        scale: Option<f32>,
+        radius: Option<usize>,
+        allow_neg_inf_bias: bool,
+    ) -> Result<Self::V, OjasError>;
+    /// [`Graph::attention`] with an optional 4D `DType::Bool` visibility
+    /// `mask` (`[Bm, Hm, Tqm, Tk]`, `true` = visible, `false` = masked).
+    #[allow(clippy::too_many_arguments)]
+    fn attention_masked(
+        &mut self,
+        q: &Self::V,
+        k: &Self::V,
+        v: &Self::V,
+        bias: Option<&Self::V>,
+        key_lens: Option<&Tensor>,
+        mask: Option<&Tensor>,
         causal: bool,
         window: Option<usize>,
         scale: Option<f32>,
@@ -324,6 +353,24 @@ impl<B: Backend> Graph for Tape<B> {
         })
     }
 
+    /// Refused: masked cached attention is an inference op with no backward,
+    /// and the tape records training graphs only. Run on [`Eval`].
+    fn cached_attn_masked(
+        &mut self,
+        _q: &Var,
+        _k_cache: &Var,
+        _v_cache: &Var,
+        _kv_len: usize,
+        _window: Option<usize>,
+        _mask: Option<&Tensor>,
+    ) -> Result<Var, OjasError> {
+        Err(OjasError::Unsupported {
+            op: "Graph::cached_attn_masked",
+            detail: "cached attention has no backward; record decode on Eval, not a Tape"
+                .to_string(),
+        })
+    }
+
     fn gate(&mut self, x: &Var, w: &Var, b: &Var, attn: &Var) -> Result<Var, OjasError> {
         Tape::per_head_gate(self, *x, *w, *b, *attn)
     }
@@ -427,6 +474,36 @@ impl<B: Backend> Graph for Tape<B> {
             *v,
             bias.copied(),
             key_lens.cloned(),
+            causal,
+            window,
+            scale,
+            radius,
+            allow_neg_inf_bias,
+        )
+    }
+
+    fn attention_masked(
+        &mut self,
+        q: &Var,
+        k: &Var,
+        v: &Var,
+        bias: Option<&Var>,
+        key_lens: Option<&Tensor>,
+        mask: Option<&Tensor>,
+        causal: bool,
+        window: Option<usize>,
+        scale: Option<f32>,
+        radius: Option<usize>,
+        allow_neg_inf_bias: bool,
+    ) -> Result<Var, OjasError> {
+        Tape::attention_masked(
+            self,
+            *q,
+            *k,
+            *v,
+            bias.copied(),
+            key_lens.cloned(),
+            mask.cloned(),
             causal,
             window,
             scale,
@@ -668,6 +745,22 @@ impl<B: Backend> Graph for Eval<B> {
             .cached_attention_forward(q, &k, &v, kv_len, window)
     }
 
+    fn cached_attn_masked(
+        &mut self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        kv_len: usize,
+        window: Option<usize>,
+        mask: Option<&Tensor>,
+    ) -> Result<Tensor, OjasError> {
+        let k = self.place(k_cache)?;
+        let v = self.place(v_cache)?;
+        let mask = mask.map(|t| self.place(t)).transpose()?;
+        self.backend
+            .cached_attention_masked_forward(q, &k, &v, kv_len, window, mask.as_ref())
+    }
+
     fn gate(
         &mut self,
         x: &Tensor,
@@ -803,7 +896,37 @@ impl<B: Backend> Graph for Eval<B> {
         radius: Option<usize>,
         allow_neg_inf_bias: bool,
     ) -> Result<Tensor, OjasError> {
+        self.attention_masked(
+            q,
+            k,
+            v,
+            bias,
+            key_lens,
+            None,
+            causal,
+            window,
+            scale,
+            radius,
+            allow_neg_inf_bias,
+        )
+    }
+
+    fn attention_masked(
+        &mut self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        bias: Option<&Tensor>,
+        key_lens: Option<&Tensor>,
+        mask: Option<&Tensor>,
+        causal: bool,
+        window: Option<usize>,
+        scale: Option<f32>,
+        radius: Option<usize>,
+        allow_neg_inf_bias: bool,
+    ) -> Result<Tensor, OjasError> {
         let key_lens = key_lens.map(|t| self.place(t)).transpose()?;
+        let mask = mask.map(|t| self.place(t)).transpose()?;
         self.backend.attention_forward(
             q,
             k,
@@ -817,6 +940,7 @@ impl<B: Backend> Graph for Eval<B> {
                 radius,
                 cu_seqlens: None,
                 allow_neg_inf_bias,
+                mask: mask.as_ref(),
             },
         )
     }

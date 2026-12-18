@@ -1102,6 +1102,7 @@ impl<B: Backend> Executor for Eval<B> {
                 radius: None,
                 cu_seqlens: None,
                 allow_neg_inf_bias: false,
+                mask: None,
             },
         )
     }

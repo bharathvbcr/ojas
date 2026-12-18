@@ -283,6 +283,10 @@ impl CpuBackend {
             bias: bias.as_ref().map(Wide::values),
             key_lens: opts.key_lens.map(|t| u32_values(op, t)).transpose()?,
             cu_seqlens: opts.cu_seqlens,
+            mask: opts
+                .mask
+                .map(|t| crate::validate::bool_values(op, t))
+                .transpose()?,
         };
         let lse_shape = &q.shape()[..q.shape().len().saturating_sub(1)];
         let [out, lse] = fill_outs(op, &self.budget, exec, [q.shape(), lse_shape], |outs| {
@@ -1806,6 +1810,10 @@ impl BackendModule for CpuBackend {
             bias: bias.as_ref().map(Wide::values),
             key_lens: opts.key_lens.map(|t| u32_values(OP, t)).transpose()?,
             cu_seqlens: opts.cu_seqlens,
+            mask: opts
+                .mask
+                .map(|t| crate::validate::bool_values(OP, t))
+                .transpose()?,
         };
         let shapes = [q.shape(), k.shape(), v.shape()];
         let [grad_q, grad_k, grad_v] = fill_outs(OP, &self.budget, exec, shapes, |grads| {
@@ -2764,6 +2772,27 @@ impl BackendModule for CpuBackend {
             window,
             bias,
             allow_neg_inf_bias,
+        )
+    }
+
+    fn cached_attention_masked_forward(
+        &self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        kv_len: usize,
+        window: Option<usize>,
+        mask: Option<&Tensor>,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "cached_attention_masked_forward";
+        crate::kv::cached_attention_masked_forward(
+            OP,
+            &self.budget,
+            self.exec(),
+            [q, k_cache, v_cache],
+            kv_len,
+            window,
+            mask,
         )
     }
 

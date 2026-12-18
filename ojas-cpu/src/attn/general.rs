@@ -29,7 +29,7 @@ use std::ops::Range;
 
 use ojas_core::backend_contract::attention_scale;
 use ojas_core::shapes::AttentionDims;
-use ojas_core::{exp_exact, log_sum_exp_exact, AttentionBias, Budget, OjasError};
+use ojas_core::{exp_exact, log_sum_exp_exact, AttentionBias, AttentionMask, Budget, OjasError};
 
 use super::{
     add_into_exact, bwd_chunk_cuts, dot_up, fill_parts, mix_values, pack_keys, row, saxpy_up,
@@ -46,12 +46,13 @@ type Out<'a> = [&'a mut [f32]; 2];
 type Grads<'a> = [&'a mut [f32]; 3];
 
 /// The operands of one pass, besides Q, K and V: the bias values, the
-/// key lengths, and packed segment boundaries, each when the options carry one.
+/// key lengths, packed segment boundaries, and optional 4D boolean mask.
 #[derive(Clone, Copy)]
 pub(crate) struct Extras<'a> {
     pub(crate) bias: Option<&'a [f32]>,
     pub(crate) key_lens: Option<&'a [u32]>,
     pub(crate) cu_seqlens: Option<&'a [u32]>,
+    pub(crate) mask: Option<&'a [u8]>,
 }
 
 /// Segment `[start, end)` containing token `pos` in a validated `cu_seqlens`.
@@ -75,6 +76,7 @@ pub(crate) struct Geom {
     radius: Option<usize>,
     bias: Option<AttentionBias>,
     allow_neg_inf_bias: bool,
+    mask: Option<AttentionMask>,
 }
 
 impl Geom {
@@ -104,6 +106,7 @@ impl Geom {
             radius: dims.radius,
             bias: dims.bias,
             allow_neg_inf_bias: dims.allow_neg_inf_bias,
+            mask: dims.mask,
         })
     }
 
@@ -135,6 +138,12 @@ impl Geom {
     fn checked_bias_len(&self, op: &'static str) -> Result<Option<usize>, OjasError> {
         self.bias
             .map(|b| product(op, &[b.batch, b.heads, b.queries, self.kv_len]))
+            .transpose()
+    }
+
+    fn checked_mask_len(&self, op: &'static str) -> Result<Option<usize>, OjasError> {
+        self.mask
+            .map(|m| product(op, &[m.batch, m.heads, m.queries, self.kv_len]))
             .transpose()
     }
 
@@ -219,6 +228,21 @@ impl Geom {
         i: usize,
     ) -> Option<&'a [f32]> {
         let (data, shape) = (bias?, self.bias?);
+        let pick = |extent: usize, at: usize| if extent == 1 { 0 } else { at };
+        let plane = pick(shape.batch, b) * shape.heads + pick(shape.heads, h);
+        let at = (plane * shape.queries + pick(shape.queries, i)) * self.kv_len;
+        Some(&data[at..at + self.kv_len])
+    }
+
+    /// The `Tk` boolean mask bytes for query `i` of head `h` of batch `b`.
+    fn mask_row<'a>(
+        &self,
+        mask: Option<&'a [u8]>,
+        b: usize,
+        h: usize,
+        i: usize,
+    ) -> Option<&'a [u8]> {
+        let (data, shape) = (mask?, self.mask?);
         let pick = |extent: usize, at: usize| if extent == 1 { 0 } else { at };
         let plane = pick(shape.batch, b) * shape.heads + pick(shape.heads, h);
         let at = (plane * shape.queries + pick(shape.queries, i)) * self.kv_len;
@@ -365,6 +389,10 @@ fn check_extras(
     let bias_len = g.checked_bias_len(op)?;
     if extras.bias.map(<[f32]>::len) != bias_len {
         return Err(shape(op, "attention bias data does not match its shape"));
+    }
+    let mask_len = g.checked_mask_len(op)?;
+    if extras.mask.map(<[u8]>::len) != mask_len {
+        return Err(shape(op, "attention mask data does not match its shape"));
     }
     if batch_lens && extras.key_lens.is_some_and(|l| l.len() != g.batch) {
         return Err(shape(
@@ -515,9 +543,17 @@ fn forward_rows(
             keys.clone(),
             g.allow_neg_inf_bias,
         )?;
-        if g.allow_neg_inf_bias && extras.bias.is_some() {
+        let mrow = g.mask_row(extras.mask, b, h, i);
+        if let Some(mrow) = mrow {
+            for j in keys.clone() {
+                if mrow[j] == 0 {
+                    scores[j] = f32::NEG_INFINITY;
+                }
+            }
+        }
+        if (g.allow_neg_inf_bias && extras.bias.is_some()) || mrow.is_some() {
             let Some(row_lse) = softmax_range_masked(op, &scores, &mut probs, keys.clone())? else {
-                // Every visible key was masked by `-inf`: leave `out` zeroed and `lse = 0.0`.
+                // Every visible key was masked: leave `out` zeroed and `lse = 0.0`.
                 continue;
             };
             lse[local] = row_lse;
@@ -779,7 +815,13 @@ fn backward_rows(
             return Err(nonfinite(op));
         }
         let bias = g.bias_row(extras.bias, b, h, i);
+        let mrow = g.mask_row(extras.mask, b, h, i);
         for j in keys.clone() {
+            if mrow.is_some_and(|m| m[j] == 0) {
+                probs[j] = 0.0;
+                dprobs[j] = 0.0;
+                continue;
+            }
             if let Some(bias) = bias {
                 if g.allow_neg_inf_bias && bias[j] == f32::NEG_INFINITY {
                     probs[j] = 0.0;
@@ -803,6 +845,9 @@ fn backward_rows(
         }
         let local_i = i - rows.start;
         for j in keys {
+            if mrow.is_some_and(|m| m[j] == 0) {
+                continue;
+            }
             if let Some(bias) = bias {
                 if g.allow_neg_inf_bias && bias[j] == f32::NEG_INFINITY {
                     continue;
@@ -900,7 +945,13 @@ pub(crate) fn bias_backward(
                         return Err(nonfinite(op));
                     }
                     let brow = g.bias_row(extras.bias, b, h, i);
+                    let mrow = g.mask_row(extras.mask, b, h, i);
                     for j in keys.clone() {
+                        if mrow.is_some_and(|m| m[j] == 0) {
+                            probs[j] = 0.0;
+                            dprobs[j] = 0.0;
+                            continue;
+                        }
                         if let Some(brow) = brow {
                             if g.allow_neg_inf_bias && brow[j] == f32::NEG_INFINITY {
                                 probs[j] = 0.0;
@@ -921,6 +972,9 @@ pub(crate) fn bias_backward(
                     }
                     let target = if bias.queries == 1 { 0 } else { i };
                     for j in keys {
+                        if mrow.is_some_and(|m| m[j] == 0) {
+                            continue;
+                        }
                         if let Some(brow) = brow {
                             if g.allow_neg_inf_bias && brow[j] == f32::NEG_INFINITY {
                                 continue;
