@@ -2801,6 +2801,14 @@ impl BackendModule for CpuBackend {
         crate::kv::paged_kv_cache_write("paged_kv_cache_write", cache_pool, src, slot_mapping)
     }
 
+    fn paged_kv_copy_blocks(
+        &self,
+        cache_pool: &mut Tensor,
+        block_mapping: &Tensor,
+    ) -> Result<(), OjasError> {
+        crate::kv::paged_kv_copy_blocks("paged_kv_copy_blocks", cache_pool, block_mapping)
+    }
+
     fn paged_attention_forward(
         &self,
         q: &Tensor,

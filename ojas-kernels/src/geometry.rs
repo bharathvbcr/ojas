@@ -826,6 +826,10 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         GridKind::Folded("lane i >= word 0 (output u32 words)"),
     ),
     (
+        "paged_kv_copy_blocks",
+        GridKind::Folded("lane i >= word 0 (output u32 words)"),
+    ),
+    (
         "paged_attn",
         GridKind::Folded("workgroup row_id >= word 0 (n_tokens * heads)"),
     ),

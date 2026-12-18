@@ -343,6 +343,7 @@ Three limits are not repeated per row, so a row that hits only these is still Im
 | `dequant_affine_bf16` | `BackendModule` | Implemented | Partial: an operand window at a non-zero byte offset is `Unsupported` (`ojas-metal/src/backend.rs:4920`) | Implemented |
 | `dequant_fp8_bf16` | `BackendModule` | Implemented | Implemented as a host round trip: downloads its operands, computes on the host (the CPU algorithm), uploads the result | Implemented (WGSL, `quant.wgsl`) |
 | `paged_kv_cache_write` | `BackendModule` | Implemented | Default: refuses | Implemented (WGSL, `paged_kv.wgsl`) |
+| `paged_kv_copy_blocks` | `BackendModule` | Implemented | Default: refuses | Implemented (WGSL, `paged_kv.wgsl`) |
 | `paged_attention_forward` | `BackendModule` | Implemented | Default: refuses | Implemented (WGSL, `paged_kv.wgsl`) |
 | `linear_q_forward` | `BackendModule` | Implemented | Partial: an operand window at a non-zero byte offset is `Unsupported` (`ojas-metal/src/backend.rs`) | Default: via `dequant_affine_bf16` and `linear_forward` |
 | `linear_q_backward_input` | `BackendModule` | Implemented | Partial: an operand window at a non-zero byte offset is `Unsupported` (`ojas-metal/src/backend.rs`) | Default: via `dequant_affine_bf16` and `linear_backward_input` |

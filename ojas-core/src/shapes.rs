@@ -4681,6 +4681,74 @@ pub fn resolve_paged_kv_slots(
     Ok(masked)
 }
 
+/// Validated dimensions of [`crate::BackendModule::paged_kv_copy_blocks`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PagedKvCopyBlocksDims {
+    /// Total physical blocks in the KV cache pool.
+    pub num_blocks: usize,
+    /// Number of token slots per physical block.
+    pub block_size: usize,
+    /// Number of KV heads.
+    pub kv_heads: usize,
+    /// Per-head dimension.
+    pub head_dim: usize,
+    /// Number of `(src_block, dst_block)` pairs to copy.
+    pub num_pairs: usize,
+    /// Element dtype stored in the KV cache pool.
+    pub cache_dtype: DType,
+}
+
+/// Check the operands of [`crate::BackendModule::paged_kv_copy_blocks`]:
+/// `cache_pool` `[num_blocks, block_size, Hkv, D]` (`F32 | Bf16 | Fp8E4m3`),
+/// `block_mapping` `[num_pairs, 2]` (`U32`, each row `[src_block, dst_block]`).
+pub fn paged_kv_copy_blocks_dims(
+    cache_pool: &Tensor,
+    block_mapping: &Tensor,
+) -> Result<PagedKvCopyBlocksDims, OjasError> {
+    const OP: &str = "paged_kv_copy_blocks";
+    let cache_dtype = kv_cache_operand(OP, cache_pool)?;
+    let [num_blocks, block_size, kv_heads, head_dim] = rank4(OP, "cache_pool", cache_pool)?;
+    operand(OP, block_mapping, DType::U32)?;
+    let (num_pairs, pair_cols) = rank2(OP, "block_mapping", block_mapping)?;
+    if pair_cols != 2 {
+        return Err(refuse(
+            OP,
+            format!(
+                "block_mapping shape {:?} must have 2 columns [src_block, dst_block]",
+                block_mapping.shape()
+            ),
+        ));
+    }
+    if [num_blocks, block_size, kv_heads, head_dim, num_pairs].contains(&0) {
+        return Err(refuse(
+            OP,
+            format!(
+                "zero dimension in cache_pool {:?} or block_mapping {:?}",
+                cache_pool.shape(),
+                block_mapping.shape()
+            ),
+        ));
+    }
+    let block_elems = block_size
+        .checked_mul(kv_heads)
+        .and_then(|v| v.checked_mul(head_dim))
+        .ok_or_else(|| too_large(OP, "block_size * kv_heads * head_dim overflows"))?;
+    num_blocks
+        .checked_mul(block_elems)
+        .ok_or_else(|| too_large(OP, "pool element count overflows"))?;
+    num_pairs
+        .checked_mul(block_elems)
+        .ok_or_else(|| too_large(OP, "num_pairs * block_elems overflows"))?;
+    Ok(PagedKvCopyBlocksDims {
+        num_blocks,
+        block_size,
+        kv_heads,
+        head_dim,
+        num_pairs,
+        cache_dtype,
+    })
+}
+
 /// Validated dimensions of [`crate::BackendModule::paged_attention_forward`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PagedAttentionDims {

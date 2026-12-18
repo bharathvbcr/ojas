@@ -140,7 +140,8 @@ fn the_call_table_covers_every_op() {
     // none is a commit op that must run after a cancel. 189 since
     // `cached_attention_forward_with_bias`: a compute op named nowhere in
     // this file, so it is polled like `cached_attention_forward` and
-    // `refused` rises by one.
+    // `refused` rises by one. `paged_kv_copy_blocks` (polled, refused
+    // before any write) likewise.
     assert_eq!(
         ops.len(),
         189,
@@ -241,10 +242,10 @@ fn a_tripped_gate_refuses_polling_ops_without_repolling_and_keeps_commit_ops_ope
         refused += usize::from(was_refused);
     }
     // 189 ops (including `execute_ir` from #230, the nine ops from #227, and
-    // `cached_attention_forward_with_bias`): outside commit phase `download`
-    // and `lend_host` poll before `adamw_step` latches commit phase, while
-    // `sync` runs after `adamw_step` so it stays uninterruptible ->
-    // 189 - 3 = 186 refused in this sweep order.
+    // `cached_attention_forward_with_bias`, `paged_kv_copy_blocks`): outside
+    // commit phase `download` and `lend_host` poll before `adamw_step`
+    // latches commit phase, while `sync` runs after `adamw_step` so it stays
+    // uninterruptible -> 189 - 3 = 186 refused in this sweep order.
     assert_eq!(refused, 186);
     assert_eq!(
         polls.load(Ordering::SeqCst),

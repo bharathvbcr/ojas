@@ -96,6 +96,7 @@ const OUTSIDE_THE_SAM_SET: &[&str] = &[
     "optimizer_scratch_bytes",
     "paged_attention_forward",
     "paged_kv_cache_write",
+    "paged_kv_copy_blocks",
     "per_head_sigmoid_gate_backward",
     "per_head_sigmoid_gate_backward_saved",
     "per_head_sigmoid_gate_forward",

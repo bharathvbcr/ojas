@@ -406,6 +406,7 @@ fn invoke_op<B: Backend + ?Sized>(
             .map(|_| ()),
         "kv_cache_write" => b.kv_cache_write(&mut m, dev_t, 0),
         "paged_kv_cache_write" => b.paged_kv_cache_write(&mut m, dev_t, dev_t),
+        "paged_kv_copy_blocks" => b.paged_kv_copy_blocks(&mut m, dev_t),
         "paged_attention_forward" => b
             .paged_attention_forward(dev_t, dev_t, dev_t, dev_t, dev_t, dev_t, None)
             .map(|_| ()),
@@ -641,6 +642,7 @@ const METAL_REFUSED_OPS: &[&str] = &[
     "paged_kv_cache_write",
     "paged_attention_forward",
     "cached_attention_forward_with_bias",
+    "paged_kv_copy_blocks",
     "cast_f16",
     "to_f16",
     "cast_fp8_e4m3",
