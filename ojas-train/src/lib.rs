@@ -33,6 +33,7 @@
 #![deny(missing_docs)]
 
 pub mod dp;
+pub mod dpo;
 pub mod lappi;
 
 pub use ojas_io::sha256;
@@ -42,13 +43,18 @@ pub mod prelude {
     pub use crate::dp::{
         DataParallelCoordinator, DpConfig, DpError, DpStepOutput, GradientReducer, HostAllReduce,
     };
+    pub use crate::dpo::{
+        dpo_eval_pair, sigmoid_f64, softplus_f64, DpoConfig, DpoError, DpoPairEval, DpoStepMetrics,
+        DpoTrainer,
+    };
     pub use crate::lappi::recipe::{EntryHyper, OptimizerRecipe};
     pub use crate::lappi::schedule::{
         Decay, LrSchedule, PlateauMode, ReduceOnPlateau, ReduceOnPlateauConfig, ScheduleError,
         ThresholdMode,
     };
     pub use crate::lappi::step::{
-        AdamWHyper, BankMode, ParamSpec, SequenceJob, StepError, StepProvider, StorageDtype,
+        AdamWHyper, AdapterMode, BankMode, ParamSpec, SequenceJob, StepError, StepProvider,
+        StorageDtype,
     };
     pub use crate::lappi::trainer::{
         train, CheckpointPolicy, EtaRule, Hooks, Objective, Progress, ResumeState, StepRecord,

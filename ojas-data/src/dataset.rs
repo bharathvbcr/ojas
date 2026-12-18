@@ -6,10 +6,11 @@
 
 use crate::error::DataError;
 use crate::image::{ImageError, ImageSet, Normalization, MAX_CHANNELS};
-use ojas_core::{Budget, OjasError, Scratch, Tensor};
+use ojas_core::{Budget, OjasError, Reservation, Scratch, Tensor};
 use std::borrow::Borrow;
 use std::fmt;
 use std::marker::PhantomData;
+use std::mem::size_of;
 use std::path::Path;
 
 /// Typed, recoverable error returned by [`Dataset`], [`TensorDataset`],
@@ -563,5 +564,439 @@ impl<S: Borrow<ImageSet>> Dataset for ImageDataset<S> {
         let image = Tensor::from_scratch(scratch, &[c, h, w])?;
         let label = Tensor::from_u32(&[u32::from(set.label(index))], &[], &self.budget)?;
         Ok((image, label))
+    }
+}
+
+/// One validated preference pair `(prompt, chosen, rejected)` for Direct
+/// Preference Optimization (DPO), with optional cached reference
+/// log-probabilities `(ref_chosen_logp, ref_rejected_logp)`.
+///
+/// `chosen` and `rejected` each store the full causal sequence
+/// `[prompt..., completion...]` sharing the exact first `prompt_len` tokens.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreferencePair {
+    /// Number of leading prompt tokens shared by `chosen` and `rejected`.
+    pub prompt_len: usize,
+    /// Full chosen token sequence (`[prompt..., chosen_completion...]`).
+    pub chosen: Vec<u32>,
+    /// Full rejected token sequence (`[prompt..., rejected_completion...]`).
+    pub rejected: Vec<u32>,
+    /// Optional cached frozen-reference log-probabilities
+    /// `(log pi_ref(chosen | prompt), log pi_ref(rejected | prompt))`.
+    pub ref_logps: Option<(f64, f64)>,
+}
+
+impl PreferencePair {
+    /// Build a preference pair from a shared `prompt` and separate `chosen` and
+    /// `rejected` completion slices.
+    pub fn new(prompt: &[u32], chosen_completion: &[u32], rejected_completion: &[u32]) -> Self {
+        let mut chosen = Vec::with_capacity(prompt.len().saturating_add(chosen_completion.len()));
+        chosen.extend_from_slice(prompt);
+        chosen.extend_from_slice(chosen_completion);
+
+        let mut rejected =
+            Vec::with_capacity(prompt.len().saturating_add(rejected_completion.len()));
+        rejected.extend_from_slice(prompt);
+        rejected.extend_from_slice(rejected_completion);
+
+        Self {
+            prompt_len: prompt.len(),
+            chosen,
+            rejected,
+            ref_logps: None,
+        }
+    }
+
+    /// Build a preference pair from pre-concatenated `[prompt..., completion...]`
+    /// sequences and their shared `prompt_len`.
+    pub fn from_sequences(prompt_len: usize, chosen: Vec<u32>, rejected: Vec<u32>) -> Self {
+        Self {
+            prompt_len,
+            chosen,
+            rejected,
+            ref_logps: None,
+        }
+    }
+
+    /// Attach cached reference log-probabilities `(chosen_logp, rejected_logp)`.
+    pub fn with_ref_logps(mut self, chosen_logp: f64, rejected_logp: f64) -> Self {
+        self.ref_logps = Some((chosen_logp, rejected_logp));
+        self
+    }
+
+    /// Shared prompt token slice (`&self.chosen[..self.prompt_len]`).
+    pub fn prompt(&self) -> &[u32] {
+        let end = self.prompt_len.min(self.chosen.len());
+        &self.chosen[..end]
+    }
+
+    /// Chosen completion tokens following the shared prompt.
+    pub fn chosen_completion(&self) -> &[u32] {
+        let start = self.prompt_len.min(self.chosen.len());
+        &self.chosen[start..]
+    }
+
+    /// Rejected completion tokens following the shared prompt.
+    pub fn rejected_completion(&self) -> &[u32] {
+        let start = self.prompt_len.min(self.rejected.len());
+        &self.rejected[start..]
+    }
+}
+
+/// A [`Budget`]-charged in-memory dataset of validated [`PreferencePair`]s for
+/// Direct Preference Optimization (DPO), supporting deterministic indexed
+/// access and optional cached reference log-probabilities.
+pub struct PreferencePairDataset {
+    pairs: Vec<PreferencePair>,
+    vocab_size: usize,
+    budget: Budget,
+    bytes: u64,
+    _reservation: Reservation,
+}
+
+impl fmt::Debug for PreferencePairDataset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreferencePairDataset")
+            .field("len", &self.pairs.len())
+            .field("vocab_size", &self.vocab_size)
+            .field("bytes", &self.bytes)
+            .finish()
+    }
+}
+
+impl PreferencePairDataset {
+    /// Validate `pairs` against `vocab_size`, charge their exact byte footprint
+    /// to `budget`, and construct a [`PreferencePairDataset`].
+    ///
+    /// Refuses:
+    /// - `vocab_size == 0` (`DatasetError::InvalidConfig`)
+    /// - empty `pairs` (`DatasetError::Empty`)
+    /// - `prompt_len == 0` (`DatasetError::InvalidConfig`)
+    /// - `prompt_len` exceeding either sequence or mismatched prompt prefixes
+    ///   (`DatasetError::ShapeMismatch`)
+    /// - empty chosen or rejected completion (`DatasetError::Empty`)
+    /// - any token `>= vocab_size` or sequence length exceeding `u32::MAX`
+    ///   (`DatasetError::InvalidConfig`)
+    /// - non-finite cached reference log-probabilities (`DatasetError::InvalidConfig`)
+    /// - allocations exceeding `budget` (`DatasetError::OverBudget`)
+    pub fn new(
+        pairs: Vec<PreferencePair>,
+        vocab_size: usize,
+        budget: Budget,
+    ) -> Result<Self, DatasetError> {
+        if vocab_size == 0 {
+            return Err(DatasetError::InvalidConfig {
+                detail: "vocab_size must be at least 1".to_string(),
+            });
+        }
+        if pairs.is_empty() {
+            return Err(DatasetError::Empty {
+                detail: "PreferencePairDataset requires at least one pair".to_string(),
+            });
+        }
+
+        let mut total_bytes: u64 = 0;
+        let pair_overhead = size_of::<PreferencePair>() as u64;
+        let tok_bytes = size_of::<u32>() as u64;
+
+        for (idx, pair) in pairs.iter().enumerate() {
+            if pair.prompt_len == 0 {
+                return Err(DatasetError::InvalidConfig {
+                    detail: format!("pair {idx}: prompt_len must be at least 1"),
+                });
+            }
+            if pair.prompt_len > pair.chosen.len() || pair.prompt_len > pair.rejected.len() {
+                return Err(DatasetError::ShapeMismatch {
+                    detail: format!(
+                        "pair {idx}: prompt_len {} exceeds chosen ({}) or rejected ({}) length",
+                        pair.prompt_len,
+                        pair.chosen.len(),
+                        pair.rejected.len()
+                    ),
+                });
+            }
+            if pair.chosen.len() == pair.prompt_len {
+                return Err(DatasetError::Empty {
+                    detail: format!("pair {idx}: chosen completion is empty"),
+                });
+            }
+            if pair.rejected.len() == pair.prompt_len {
+                return Err(DatasetError::Empty {
+                    detail: format!("pair {idx}: rejected completion is empty"),
+                });
+            }
+            if pair.chosen[..pair.prompt_len] != pair.rejected[..pair.prompt_len] {
+                return Err(DatasetError::ShapeMismatch {
+                    detail: format!(
+                        "pair {idx}: chosen and rejected prompt prefixes of length {} do not match",
+                        pair.prompt_len
+                    ),
+                });
+            }
+            if u32::try_from(pair.chosen.len()).is_err()
+                || u32::try_from(pair.rejected.len()).is_err()
+            {
+                return Err(DatasetError::InvalidConfig {
+                    detail: format!("pair {idx}: sequence length exceeds u32::MAX"),
+                });
+            }
+            if let Some(&bad) = pair.chosen.iter().find(|&&id| id as usize >= vocab_size) {
+                return Err(DatasetError::InvalidConfig {
+                    detail: format!("pair {idx}: chosen token {bad} >= vocab_size {vocab_size}"),
+                });
+            }
+            if let Some(&bad) = pair.rejected.iter().find(|&&id| id as usize >= vocab_size) {
+                return Err(DatasetError::InvalidConfig {
+                    detail: format!("pair {idx}: rejected token {bad} >= vocab_size {vocab_size}"),
+                });
+            }
+            if let Some((rc, rr)) = pair.ref_logps {
+                if !rc.is_finite() || !rr.is_finite() {
+                    return Err(DatasetError::InvalidConfig {
+                        detail: format!(
+                            "pair {idx}: cached reference log-probabilities ({rc}, {rr}) must be finite"
+                        ),
+                    });
+                }
+            }
+
+            let tokens_total = (pair.chosen.len() as u64)
+                .checked_add(pair.rejected.len() as u64)
+                .and_then(|n| n.checked_mul(tok_bytes))
+                .and_then(|b| b.checked_add(pair_overhead))
+                .ok_or_else(|| DatasetError::InvalidConfig {
+                    detail: format!("pair {idx}: byte size overflow"),
+                })?;
+            total_bytes = total_bytes.checked_add(tokens_total).ok_or_else(|| {
+                DatasetError::InvalidConfig {
+                    detail: "PreferencePairDataset total byte size overflow".to_string(),
+                }
+            })?;
+        }
+
+        let reservation = budget.try_reserve(total_bytes)?;
+        Ok(Self {
+            pairs,
+            vocab_size,
+            budget,
+            bytes: total_bytes,
+            _reservation: reservation,
+        })
+    }
+
+    /// Number of preference pairs in this dataset.
+    pub fn len(&self) -> usize {
+        self.pairs.len()
+    }
+
+    /// Returns `true` if this dataset contains no pairs (always `false` for a
+    /// constructed dataset, since empty datasets are refused by [`Self::new`]).
+    pub fn is_empty(&self) -> bool {
+        self.pairs.is_empty()
+    }
+
+    /// Vocabulary size bound validated for every token in this dataset.
+    pub fn vocab_size(&self) -> usize {
+        self.vocab_size
+    }
+
+    /// Bytes reserved against the caller's [`Budget`] for this dataset.
+    pub fn bytes_reserved(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Borrow the [`Budget`] this dataset is charged against.
+    pub fn budget(&self) -> &Budget {
+        &self.budget
+    }
+
+    /// Borrow the pair at `index` without cloning.
+    pub fn pair(&self, index: usize) -> Result<&PreferencePair, DatasetError> {
+        self.pairs.get(index).ok_or(DatasetError::IndexOutOfBounds {
+            index,
+            len: self.pairs.len(),
+        })
+    }
+
+    /// Cache finite frozen-reference log-probabilities `(chosen_logp, rejected_logp)`
+    /// on the pair at `index`.
+    pub fn set_ref_logps(
+        &mut self,
+        index: usize,
+        chosen_logp: f64,
+        rejected_logp: f64,
+    ) -> Result<(), DatasetError> {
+        if !chosen_logp.is_finite() || !rejected_logp.is_finite() {
+            return Err(DatasetError::InvalidConfig {
+                detail: format!(
+                    "pair {index}: cached reference log-probabilities ({chosen_logp}, {rejected_logp}) must be finite"
+                ),
+            });
+        }
+        let len = self.pairs.len();
+        let pair = self
+            .pairs
+            .get_mut(index)
+            .ok_or(DatasetError::IndexOutOfBounds { index, len })?;
+        pair.ref_logps = Some((chosen_logp, rejected_logp));
+        Ok(())
+    }
+
+    /// Returns `true` if every pair in the dataset has cached reference
+    /// log-probabilities.
+    pub fn has_all_ref_logps(&self) -> bool {
+        self.pairs.iter().all(|p| p.ref_logps.is_some())
+    }
+}
+
+impl Dataset for PreferencePairDataset {
+    type Item = PreferencePair;
+
+    fn len(&self) -> usize {
+        self.pairs.len()
+    }
+
+    fn get(&self, index: usize) -> Result<Self::Item, DatasetError> {
+        self.pair(index).cloned()
+    }
+}
+
+#[cfg(test)]
+mod preference_pair_tests {
+    use super::*;
+
+    #[test]
+    fn valid_dataset_charges_budget_and_caches_ref_logps() {
+        let budget = Budget::new(1024 * 1024);
+        let p0 = PreferencePair::new(&[1, 2], &[3, 4], &[5]);
+        let p1 = PreferencePair::new(&[6], &[7], &[8, 9]).with_ref_logps(-1.5, -2.25);
+
+        let mut ds = PreferencePairDataset::new(vec![p0.clone(), p1.clone()], 16, budget.clone())
+            .expect("valid preference dataset");
+        assert_eq!(ds.len(), 2);
+        assert_eq!(ds.vocab_size(), 16);
+        assert_eq!(budget.live_bytes().unwrap(), ds.bytes_reserved());
+        assert!(ds.bytes_reserved() > 0);
+        assert!(!ds.has_all_ref_logps());
+
+        assert_eq!(ds.get(0).unwrap(), p0);
+        assert_eq!(ds.pair(1).unwrap().prompt(), &[6]);
+        assert_eq!(ds.pair(1).unwrap().chosen_completion(), &[7]);
+        assert_eq!(ds.pair(1).unwrap().rejected_completion(), &[8, 9]);
+        assert!(matches!(
+            ds.get(2),
+            Err(DatasetError::IndexOutOfBounds { index: 2, len: 2 })
+        ));
+
+        ds.set_ref_logps(0, -0.75, -1.25).unwrap();
+        assert!(ds.has_all_ref_logps());
+        assert_eq!(ds.pair(0).unwrap().ref_logps, Some((-0.75, -1.25)));
+        assert!(matches!(
+            ds.set_ref_logps(0, f64::NAN, -1.0),
+            Err(DatasetError::InvalidConfig { .. })
+        ));
+
+        drop(ds);
+        assert_eq!(budget.live_bytes().unwrap(), 0);
+    }
+
+    #[test]
+    fn rejects_empty_completions_prompt_mismatch_oob_tokens_and_over_budget() {
+        let budget = Budget::new(1024 * 1024);
+
+        // Empty dataset
+        assert!(matches!(
+            PreferencePairDataset::new(vec![], 16, budget.clone()),
+            Err(DatasetError::Empty { .. })
+        ));
+
+        // Empty chosen completion
+        assert!(matches!(
+            PreferencePairDataset::new(
+                vec![PreferencePair::new(&[1, 2], &[], &[3])],
+                16,
+                budget.clone()
+            ),
+            Err(DatasetError::Empty { .. })
+        ));
+
+        // Empty rejected completion
+        assert!(matches!(
+            PreferencePairDataset::new(
+                vec![PreferencePair::new(&[1, 2], &[3], &[])],
+                16,
+                budget.clone()
+            ),
+            Err(DatasetError::Empty { .. })
+        ));
+
+        // Empty prompt (prompt_len == 0)
+        assert!(matches!(
+            PreferencePairDataset::new(
+                vec![PreferencePair::new(&[], &[1], &[2])],
+                16,
+                budget.clone()
+            ),
+            Err(DatasetError::InvalidConfig { .. })
+        ));
+
+        // Prompt-length mismatch (prompt_len > sequence length)
+        assert!(matches!(
+            PreferencePairDataset::new(
+                vec![PreferencePair::from_sequences(
+                    4,
+                    vec![1, 2, 3],
+                    vec![1, 2, 3, 4, 5]
+                )],
+                16,
+                budget.clone()
+            ),
+            Err(DatasetError::ShapeMismatch { .. })
+        ));
+
+        // Prompt prefix mismatch
+        assert!(matches!(
+            PreferencePairDataset::new(
+                vec![PreferencePair::from_sequences(
+                    2,
+                    vec![1, 2, 3],
+                    vec![1, 9, 4]
+                )],
+                16,
+                budget.clone()
+            ),
+            Err(DatasetError::ShapeMismatch { .. })
+        ));
+
+        // Out-of-range token
+        assert!(matches!(
+            PreferencePairDataset::new(
+                vec![PreferencePair::new(&[1, 2], &[16], &[3])],
+                16,
+                budget.clone()
+            ),
+            Err(DatasetError::InvalidConfig { .. })
+        ));
+
+        // Non-finite cached ref logp
+        assert!(matches!(
+            PreferencePairDataset::new(
+                vec![PreferencePair::new(&[1], &[2], &[3]).with_ref_logps(f64::INFINITY, -1.0)],
+                16,
+                budget.clone()
+            ),
+            Err(DatasetError::InvalidConfig { .. })
+        ));
+
+        // Over-budget allocation
+        let tiny = Budget::new(8);
+        assert!(matches!(
+            PreferencePairDataset::new(
+                vec![PreferencePair::new(&[1, 2], &[3, 4], &[5, 6])],
+                16,
+                tiny
+            ),
+            Err(DatasetError::OverBudget { .. })
+        ));
     }
 }

@@ -57,7 +57,10 @@ pub use bpe::{
     TIKTOKEN_GPT2_BYTE_IDENTITY,
 };
 pub use dataloader::{stack_tensors, Collate, DataLoader, DataLoaderConfig, DefaultCollate};
-pub use dataset::{load_npy_tensor, Dataset, DatasetError, ImageDataset, TensorDataset};
+pub use dataset::{
+    load_npy_tensor, Dataset, DatasetError, ImageDataset, PreferencePair, PreferencePairDataset,
+    TensorDataset,
+};
 pub use error::DataError;
 pub use image::{
     augment_draw, Augment, AugmentDraw, ImageBatchSampler, ImageError, ImageSamplerConfig,
@@ -87,6 +90,7 @@ pub mod prelude {
         load_npy_tensor, stack_tensors, Batch, BatchSampler, BinLayout, Bpe, BpeBuilder, Collate,
         CounterRng, DataError, DataLoader, DataLoaderConfig, Dataset, DatasetError, DefaultCollate,
         ImageBatchSampler, ImageDataset, ImageError, ImageSamplerConfig, ImageSet, Normalization,
-        SamplerConfig, SamplerRngState, TensorDataset, TokenBin, TokenWidth,
+        PreferencePair, PreferencePairDataset, SamplerConfig, SamplerRngState, TensorDataset,
+        TokenBin, TokenWidth,
     };
 }
