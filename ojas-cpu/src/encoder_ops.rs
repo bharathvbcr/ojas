@@ -41,10 +41,8 @@
 //! is scanned for NaN and infinity as it is stored, so an overflowing
 //! gradient is [`OjasError::NonFinite`], not `inf`.
 
-use ojas_core::{
-    gelu_erf_backward_exact, gelu_erf_exact, BroadcastDims, Budget, ChannelNormDims, GroupNormDims,
-    OjasError, RmsDims, Tensor,
-};
+use ojas_core::shapes::{BroadcastDims, ChannelNormDims, GroupNormDims, RmsDims};
+use ojas_core::{gelu_erf_backward_exact, gelu_erf_exact, Budget, OjasError, Tensor};
 
 use crate::attn::softmax_row;
 use crate::pool::{scoped, Exec, ROW_MIN_ELEMS};
@@ -124,7 +122,7 @@ fn normalized(v: f32, mean: f64, rstd: f64, weight: f32, bias: f32) -> f32 {
     (((f64::from(v) - mean) * rstd) as f32) * weight + bias
 }
 
-/// `dims` comes from [`ojas_core::layer_norm_forward_dims`], which also
+/// `dims` comes from [`ojas_core::shapes::layer_norm_forward_dims`], which also
 /// refused a non-finite `eps`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn layer_norm_forward(
@@ -159,7 +157,7 @@ pub(crate) fn layer_norm_forward(
 /// deviations are built by walking the channels in order, each walk
 /// contiguous over `spatial`, so a position's sums ascend over its channels
 /// exactly as [`layer_norm_forward`]'s row sums do.
-/// `dims` comes from [`ojas_core::channel_layer_norm_forward_dims`].
+/// `dims` comes from [`ojas_core::shapes::channel_layer_norm_forward_dims`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn channel_layer_norm_forward(
     op: &'static str,
@@ -220,7 +218,7 @@ pub(crate) fn channel_layer_norm_forward(
 /// [`layer_norm_forward`]'s row sums do, and a row needs no scratch beyond
 /// the output [`fill_rows`] charges. Channel `g * (channels / groups) + j`
 /// supplies `weight` and `bias` for the `j`th run of `spatial` values.
-/// `dims` comes from [`ojas_core::group_norm_forward_dims`].
+/// `dims` comes from [`ojas_core::shapes::group_norm_forward_dims`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn group_norm_forward(
     op: &'static str,
@@ -341,7 +339,7 @@ pub(crate) fn add_row_bias(op: &'static str, y: &mut [f32], bias: &[f32]) -> Res
 /// `f(a, b)` over the broadcast of `a` and `b`: each output row (the last
 /// output axis) reads `a` and `b` at strides 0 or 1, and starts at the
 /// offsets its leading indices give. `dims` comes from
-/// [`ojas_core::broadcast_add_forward_dims`].
+/// [`ojas_core::shapes::broadcast_add_forward_dims`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn broadcast_zip(
     op: &'static str,
@@ -433,7 +431,7 @@ pub(crate) fn scale_forward(
 }
 
 /// Softmax over the last axis. `dims` comes from
-/// [`ojas_core::softmax_forward_dims`].
+/// [`ojas_core::shapes::softmax_forward_dims`].
 pub(crate) fn softmax_forward(
     op: &'static str,
     budget: &Budget,
@@ -462,7 +460,7 @@ pub(crate) fn softmax_forward(
 /// chunks. `grad_w` (`sum g * xhat`) and `grad_b` (`sum g`) are sums over the
 /// rows, so they run in column chunks that each add their rows in increasing
 /// order, from the `(mean, rstd)` the row pass kept. `dims` comes from
-/// [`ojas_core::layer_norm_backward_dims`].
+/// [`ojas_core::shapes::layer_norm_backward_dims`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn layer_norm_backward(
     op: &'static str,
@@ -565,7 +563,7 @@ pub(crate) fn layer_norm_backward(
 /// the channels in order, each walk contiguous over `spatial`, so a sum
 /// ascends exactly as [`layer_norm_backward`]'s row sums do. `grad_w[c]` and
 /// `grad_b[c]` sum over the batch and then the positions, both ascending.
-/// `dims` comes from [`ojas_core::channel_layer_norm_backward_dims`].
+/// `dims` comes from [`ojas_core::shapes::channel_layer_norm_backward_dims`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn channel_layer_norm_backward(
     op: &'static str,
@@ -696,7 +694,7 @@ pub(crate) fn channel_layer_norm_backward(
 /// `grad_b[c]` (`sum g`) then gather channel `c`'s values over the batch
 /// and, within an image, the positions, both ascending, as one `f64` sum
 /// rounded once. No sum is split across threads and nothing is scattered.
-/// `dims` comes from [`ojas_core::group_norm_backward_dims`].
+/// `dims` comes from [`ojas_core::shapes::group_norm_backward_dims`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn group_norm_backward(
     op: &'static str,
@@ -838,7 +836,7 @@ pub(crate) fn gelu_erf_backward(
 }
 
 /// Softmax's input gradient `y * (g - sum(g * y))` per row, the dot an
-/// ascending `f64` sum. `dims` comes from [`ojas_core::softmax_backward_dims`].
+/// ascending `f64` sum. `dims` comes from [`ojas_core::shapes::softmax_backward_dims`].
 pub(crate) fn softmax_backward(
     op: &'static str,
     budget: &Budget,
@@ -897,7 +895,7 @@ struct Axis {
 /// (`other` is the other operand, and its product with an `f32` is exact in
 /// `f64`). It is a gather over the operand's own elements, so no two threads
 /// write one value and no sum is split. `dims` comes from
-/// [`ojas_core::broadcast_add_backward_dims`] or its multiply twin.
+/// [`ojas_core::shapes::broadcast_add_backward_dims`] or its multiply twin.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn broadcast_grad(
     op: &'static str,

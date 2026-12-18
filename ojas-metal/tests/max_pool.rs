@@ -19,10 +19,8 @@
 mod common;
 
 use common::*;
-use ojas_core::{
-    max_pool2d_backward_dims, max_pool2d_forward_dims, BackendCore, BackendModule, DType,
-    OjasError, Tensor,
-};
+use ojas_core::spatial::{max_pool2d_backward_dims, max_pool2d_forward_dims};
+use ojas_core::{BackendCore, BackendModule, DType, OjasError, Tensor};
 use ojas_metal::MetalBackend;
 
 const FWD: &str = "ojas_max_pool2d_fwd";

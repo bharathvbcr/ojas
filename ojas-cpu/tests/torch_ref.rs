@@ -9,7 +9,8 @@
 //! (warmup 4, total 20). Matrices use weight decay 0.1. The norm weight uses
 //! weight decay 0, so that parameter is not scaled before the moment update.
 
-use ojas_core::{AdamWConfig, BackendModule, Budget, DType, Tensor, RMS_NORM_EPS};
+use ojas_core::backend_contract::RMS_NORM_EPS;
+use ojas_core::{AdamWConfig, BackendModule, BackendOptim, Budget, DType, Tensor};
 use ojas_cpu::{scaled_lr, CosineSchedule, CpuBackend};
 use ojas_test_support::SplitMix64;
 

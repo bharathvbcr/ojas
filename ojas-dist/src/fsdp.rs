@@ -58,7 +58,7 @@ impl<B: Backend, C: BackendCollective> FullyShardedDataParallel<B, C> {
         budget: Budget,
     ) -> Result<Self, OjasError> {
         const OP: &str = "FullyShardedDataParallel::new";
-        ojas_core::check_adamw(config, 0)?;
+        ojas_core::backend_contract::check_adamw(config, 0)?;
         let ws = collective.world_size();
         let rank = collective.rank();
         if ws == 0 || rank >= ws {
@@ -200,7 +200,7 @@ impl<B: Backend, C: BackendCollective> FullyShardedDataParallel<B, C> {
                 ),
             });
         }
-        ojas_core::check_adamw(self.config, self.step)?;
+        ojas_core::backend_contract::check_adamw(self.config, self.step)?;
 
         let mut grad_shards = Vec::with_capacity(self.shards.len());
         for (sp, g) in self.shards.iter().zip(full_grads) {
