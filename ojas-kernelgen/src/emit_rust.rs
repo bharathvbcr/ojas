@@ -8,8 +8,8 @@ use std::fmt::Write;
 
 use crate::emit_cuda::EXP2_J256_BITS;
 use crate::ir::{
-    BinaryOp, BroadcastOp, BufferAccess, Expr, KernelKind, KernelSpec, ReduceKind, ScalarType,
-    Stmt, UnaryOp,
+    validate_spec, BinaryOp, BroadcastOp, BufferAccess, Expr, KernelKind, KernelSpec, ReduceKind,
+    ScalarType, Stmt, UnaryOp,
 };
 
 fn emit_exp2_j256_table_rust(out: &mut String) {
@@ -150,83 +150,6 @@ pub fn emit_rust(specs: &[KernelSpec]) -> String {
              (z >> 40) as f32 / 16_777_216.0\n\
          }\n\
          \n\
-         #[inline(always)]\n\
-         fn host_split_f32(x: f32) -> (f32, i32) {\n\
-             let mut v = x;\n\
-             let mut e_adj = 0i32;\n\
-             if (v.to_bits() & 0x7f80_0000u32) == 0u32 {\n\
-                 v *= 16_777_216.0f32;\n\
-                 e_adj = -24;\n\
-             }\n\
-             let u = v.to_bits();\n\
-             let e = ((u >> 23) & 0xff) as i32 - 127 + e_adj;\n\
-             let m = f32::from_bits((u & 0x807f_ffffu32) | 0x3f80_0000u32);\n\
-             (m, e)\n\
-         }\n\
-         \n\
-         #[inline(always)]\n\
-         fn host_ldexp_f32(m: f32, e: i32) -> f32 {\n\
-             let (sm, se) = host_split_f32(m);\n\
-             let u = sm.to_bits();\n\
-             let sign = u & 0x8000_0000u32;\n\
-             let e_tot = e + se;\n\
-             if e_tot > 127 {\n\
-                 return f32::from_bits(sign | 0x7f80_0000u32);\n\
-             }\n\
-             if e_tot >= -126 {\n\
-                 return f32::from_bits((u & 0x807f_ffffu32) | (((e_tot + 127) as u32) << 23));\n\
-             }\n\
-             if e_tot >= -150 {\n\
-                 let shifted = f32::from_bits((u & 0x807f_ffffu32) | (((e_tot + 151) as u32) << 23));\n\
-                 return shifted * f32::from_bits(0x3380_0000u32);\n\
-             }\n\
-             f32::from_bits(sign)\n\
-         }\n\
-         \n\
-         /// Extended-range `(-g * a) / (b * b)` avoiding intermediate `f32` overflow and underflow.\n\
-         pub fn host_div_bwd_gb(a: f32, b: f32, g: f32) -> f32 {\n\
-             if !a.is_finite() || !b.is_finite() || !g.is_finite() || b == 0.0 {\n\
-                 return f32::NAN;\n\
-             }\n\
-             if g == 0.0 || a == 0.0 {\n\
-                 let sign = (g.to_bits() ^ a.to_bits() ^ 0x8000_0000u32) & 0x8000_0000u32;\n\
-                 return f32::from_bits(sign);\n\
-             }\n\
-             let (ma, ea) = host_split_f32(a);\n\
-             let (mb, eb) = host_split_f32(b);\n\
-             let (mg, eg) = host_split_f32(g);\n\
-             let num = (-mg) * ma;\n\
-             let den = mb * mb;\n\
-             host_ldexp_f32(num / den, eg + ea - 2 * eb)\n\
-         }\n\
-         \n\
-         /// Extended-range `a * b * c` avoiding intermediate `f32` overflow and underflow.\n\
-         pub fn host_mul3_ext(a: f32, b: f32, c: f32) -> f32 {\n\
-             if !a.is_finite() || !b.is_finite() || !c.is_finite() {\n\
-                 return (a * b) * c;\n\
-             }\n\
-             if a == 0.0 || b == 0.0 || c == 0.0 {\n\
-                 let sign = (a.to_bits() ^ b.to_bits() ^ c.to_bits()) & 0x8000_0000u32;\n\
-                 return f32::from_bits(sign);\n\
-             }\n\
-             let (ma, ea) = host_split_f32(a);\n\
-             let (mb, eb) = host_split_f32(b);\n\
-             let (mc, ec) = host_split_f32(c);\n\
-             host_ldexp_f32((ma * mb) * mc, ea + eb + ec)\n\
-         }\n\
-         \n\
-         /// Overflow-safe `g / (2 * y)` for `sqrt_backward` (`y <= 0` returns `NaN`).\n\
-         pub fn host_sqrt_bwd_scalar(y: f32, g: f32) -> f32 {\n\
-             if !y.is_finite() || !g.is_finite() || y <= 0.0 {\n\
-                 return f32::NAN;\n\
-             }\n\
-             if y >= 1.0 {\n\
-                 (g / y) * 0.5f32\n\
-             } else {\n\
-                 g / (2.0f32 * y)\n\
-             }\n\
-         }\n\
-         \n\
          /// Deterministic `f64` `tanh(x)` matching `ojas_core::tanh_exact` to 0 ULP.\n\
          pub fn host_tanh(x: f32) -> f32 {\n\
              if x.is_nan() {\n\
@@ -302,6 +225,7 @@ pub fn emit_rust(specs: &[KernelSpec]) -> String {
         if !spec.targets.rust {
             continue;
         }
+        validate_spec(spec).unwrap_or_else(|e| panic!("{e}"));
         match &spec.kind {
             KernelKind::Elementwise { stmts } => {
                 emit_elementwise_rust(&mut out, spec, stmts);
@@ -354,6 +278,7 @@ fn emit_elementwise_rust(out: &mut String, spec: &KernelSpec, stmts: &[Stmt]) {
             ScalarType::U32 => "u32",
             ScalarType::U64 => "u64",
             ScalarType::Bool => "bool",
+            ScalarType::WideFloat => panic!("WideFloat is not allowed in kernel params"),
         };
         writeln!(out, "    p_{}: {ty},", p.name).unwrap();
     }
@@ -399,6 +324,7 @@ fn emit_block_reduce_rust(out: &mut String, spec: &KernelSpec, map_stmts: &[Stmt
             ScalarType::U32 => "u32",
             ScalarType::U64 => "u64",
             ScalarType::Bool => "bool",
+            ScalarType::WideFloat => panic!("WideFloat is not allowed in kernel params"),
         };
         writeln!(out, "    p_{}: {ty},", p.name).unwrap();
     }
@@ -649,6 +575,7 @@ fn emit_stmt_rust(out: &mut String, stmt: &Stmt, indent: &str) {
         Stmt::Let { name, ty, value } => {
             let ty_str = match ty {
                 ScalarType::F32 => "f32",
+                ScalarType::WideFloat => "f64",
                 ScalarType::U32 => "u32",
                 ScalarType::U64 => "u64",
                 ScalarType::Bool => "bool",
@@ -687,15 +614,32 @@ fn fmt_f32_rust(v: f32) -> String {
     }
 }
 
+fn fmt_f64_rust(v: f64) -> String {
+    if v == 0.0 {
+        if v.is_sign_negative() {
+            "-0.0f64".to_string()
+        } else {
+            "0.0f64".to_string()
+        }
+    } else if v.fract() == 0.0 && v.abs() < 1e15 {
+        format!("{v:.1}f64")
+    } else {
+        format!("{v:?}f64")
+    }
+}
+
 fn fmt_expr_rust(expr: &Expr) -> String {
     match expr {
         Expr::Var(name) => (*name).to_string(),
         Expr::Param(name) => format!("p_{name}"),
         Expr::ConstF32(v) => fmt_f32_rust(*v),
+        Expr::ConstWide(v) => fmt_f64_rust(*v),
         Expr::NanF32 => "f32::NAN".to_string(),
         Expr::ConstU32(v) => format!("{v}u32"),
         Expr::ConstBool(b) => if *b { "true" } else { "false" }.to_string(),
         Expr::Load { buf } => format!("{buf}[i]"),
+        Expr::WidenF32(inner) => format!("f64::from({})", fmt_expr_rust(inner)),
+        Expr::NarrowF32(inner) => format!("(({}) as f32)", fmt_expr_rust(inner)),
         Expr::Unary(op, inner) => {
             let x = fmt_expr_rust(inner);
             match op {
@@ -744,22 +688,5 @@ fn fmt_expr_rust(expr: &Expr) -> String {
             base_lo_param,
             base_hi_param,
         } => format!("host_splitmix64_uniform(p_{base_lo_param}, p_{base_hi_param}, i)"),
-        Expr::DivBwdGb { a, b, g } => {
-            let a = fmt_expr_rust(a);
-            let b = fmt_expr_rust(b);
-            let g = fmt_expr_rust(g);
-            format!("host_div_bwd_gb({a}, {b}, {g})")
-        }
-        Expr::Mul3Ext { a, b, c } => {
-            let a = fmt_expr_rust(a);
-            let b = fmt_expr_rust(b);
-            let c = fmt_expr_rust(c);
-            format!("host_mul3_ext({a}, {b}, {c})")
-        }
-        Expr::SqrtBwd { y, g } => {
-            let y = fmt_expr_rust(y);
-            let g = fmt_expr_rust(g);
-            format!("host_sqrt_bwd_scalar({y}, {g})")
-        }
     }
 }

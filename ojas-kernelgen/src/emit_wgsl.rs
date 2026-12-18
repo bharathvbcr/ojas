@@ -8,9 +8,13 @@
 //!   before any buffer access.
 //! - Bit-exact 64-bit SplitMix64 counter RNG emulated with `vec2<u32>` (`lo`, `hi`).
 
+use std::collections::HashMap;
 use std::fmt::Write;
 
-use crate::ir::{BinaryOp, Expr, KernelKind, KernelSpec, ScalarType, Stmt, UnaryOp};
+use crate::ir::{
+    infer_expr_type, validate_spec, BinaryOp, Expr, KernelKind, KernelSpec, ScalarType, Stmt,
+    UnaryOp,
+};
 
 /// Emit the complete `generated_math.wgsl` shader source from the shared specs.
 pub fn emit_wgsl(specs: &[KernelSpec]) -> String {
@@ -39,79 +43,6 @@ pub fn emit_wgsl(specs: &[KernelSpec]) -> String {
          \n\
          fn gen_inf() -> f32 {\n\
              return bitcast<f32>(0x7f800000u);\n\
-         }\n\
-         \n\
-         struct GenF32Split {\n\
-             m: f32,\n\
-             e: i32,\n\
-         }\n\
-         \n\
-         // Exact IEEE-754 mantissa-exponent split for finite non-zero f32: x = m * 2^e, |m| in [1, 2).\n\
-         fn gen_split_f32(x: f32) -> GenF32Split {\n\
-             var v = x;\n\
-             var e_adj: i32 = 0;\n\
-             if ((bitcast<u32>(v) & 0x7f800000u) == 0u) {\n\
-                 v = v * 16777216.0;\n\
-                 e_adj = -24;\n\
-             }\n\
-             let u = bitcast<u32>(v);\n\
-             let e = i32((u >> 23u) & 0xffu) - 127 + e_adj;\n\
-             let m = bitcast<f32>((u & 0x807fffffu) | 0x3f800000u);\n\
-             return GenF32Split(m, e);\n\
-         }\n\
-         \n\
-         // Exact IEEE-754 reconstruction m * 2^e for finite non-zero m with overflow/subnormal handling.\n\
-         fn gen_ldexp_f32(m: f32, e: i32) -> f32 {\n\
-             let sm = gen_split_f32(m);\n\
-             let u = bitcast<u32>(sm.m);\n\
-             let sign = u & 0x80000000u;\n\
-             let e_tot = e + sm.e;\n\
-             if (e_tot > 127) {\n\
-                 return bitcast<f32>(sign | 0x7f800000u);\n\
-             }\n\
-             if (e_tot >= -126) {\n\
-                 return bitcast<f32>((u & 0x807fffffu) | (u32(e_tot + 127) << 23u));\n\
-             }\n\
-             if (e_tot >= -150) {\n\
-                 let shifted = bitcast<f32>((u & 0x807fffffu) | (u32(e_tot + 151) << 23u));\n\
-                 return shifted * bitcast<f32>(0x33800000u);\n\
-             }\n\
-             return bitcast<f32>(sign);\n\
-         }\n\
-         \n\
-         // Extended-range (-g * a) / (b * b) avoiding intermediate f32 overflow and underflow.\n\
-         fn gen_div_bwd_gb(a: f32, b: f32, g: f32) -> f32 {\n\
-             if (nonfinite(a) || nonfinite(b) || nonfinite(g) || b == 0.0) { return gen_nan(); }\n\
-             if (g == 0.0 || a == 0.0) {\n\
-                 let sign = (bitcast<u32>(g) ^ bitcast<u32>(a) ^ 0x80000000u) & 0x80000000u;\n\
-                 return bitcast<f32>(sign);\n\
-             }\n\
-             let sa = gen_split_f32(a);\n\
-             let sb = gen_split_f32(b);\n\
-             let sg = gen_split_f32(g);\n\
-             let num = (-sg.m) * sa.m;\n\
-             let den = sb.m * sb.m;\n\
-             return gen_ldexp_f32(num / den, sg.e + sa.e - 2 * sb.e);\n\
-         }\n\
-         \n\
-         // Extended-range a * b * c avoiding intermediate f32 overflow and underflow.\n\
-         fn gen_mul3_ext(a: f32, b: f32, c: f32) -> f32 {\n\
-             if (nonfinite(a) || nonfinite(b) || nonfinite(c)) { return (a * b) * c; }\n\
-             if (a == 0.0 || b == 0.0 || c == 0.0) {\n\
-                 let sign = (bitcast<u32>(a) ^ bitcast<u32>(b) ^ bitcast<u32>(c)) & 0x80000000u;\n\
-                 return bitcast<f32>(sign);\n\
-             }\n\
-             let sa = gen_split_f32(a);\n\
-             let sb = gen_split_f32(b);\n\
-             let sc = gen_split_f32(c);\n\
-             return gen_ldexp_f32((sa.m * sb.m) * sc.m, sa.e + sb.e + sc.e);\n\
-         }\n\
-         \n\
-         // Overflow-safe g / (2 * y) for sqrt_backward (y <= 0 faults).\n\
-         fn gen_sqrt_bwd_scalar(y: f32, g: f32) -> f32 {\n\
-             if (nonfinite(y) || nonfinite(g) || y <= 0.0) { return gen_nan(); }\n\
-             if (y >= 1.0) { return (g / y) * 0.5; }\n\
-             return g / (2.0 * y);\n\
          }\n\
          \n\
          // Safe pow(x, e) matching ojas_core::pow_exact domain rules (WGSL pow is UB for x < 0).\n\
@@ -184,6 +115,104 @@ pub fn emit_wgsl(specs: &[KernelSpec]) -> String {
              let top24 = z.y >> 8u;\n\
              return f32(top24) / 16777216.0;\n\
          }\n\
+         \n\
+         // Extended-range float: value = m * 2^e, with |m| in [1, 2) for finite non-zero values.\n\
+         struct GenWideFloat {\n\
+             m: f32,\n\
+             e: i32,\n\
+         }\n\
+         \n\
+         fn gen_wide_normalize(m: f32, e: i32) -> GenWideFloat {\n\
+             let u = bitcast<u32>(m);\n\
+             let exp_bits = u & 0x7f800000u;\n\
+             if (exp_bits == 0x7f800000u || (u & 0x7fffffffu) == 0u) {\n\
+                 return GenWideFloat(m, 0);\n\
+             }\n\
+             if (exp_bits == 0u) {\n\
+                 let u2 = bitcast<u32>(m * 16777216.0);\n\
+                 let de = i32((u2 >> 23u) & 0xffu) - 127 - 24;\n\
+                 let mn = bitcast<f32>((u2 & 0x807fffffu) | 0x3f800000u);\n\
+                 return GenWideFloat(mn, e + de);\n\
+             }\n\
+             let de = i32((u >> 23u) & 0xffu) - 127;\n\
+             let mn = bitcast<f32>((u & 0x807fffffu) | 0x3f800000u);\n\
+             return GenWideFloat(mn, e + de);\n\
+         }\n\
+         \n\
+         fn gen_wide_from_f32(x: f32) -> GenWideFloat {\n\
+             return gen_wide_normalize(x, 0);\n\
+         }\n\
+         \n\
+         fn gen_wide_neg(a: GenWideFloat) -> GenWideFloat {\n\
+             return GenWideFloat(-a.m, a.e);\n\
+         }\n\
+         \n\
+         fn gen_wide_abs(a: GenWideFloat) -> GenWideFloat {\n\
+             return GenWideFloat(abs(a.m), a.e);\n\
+         }\n\
+         \n\
+         fn gen_wide_add(a_in: GenWideFloat, b_in: GenWideFloat) -> GenWideFloat {\n\
+             var a = a_in;\n\
+             var b = b_in;\n\
+             let ua = bitcast<u32>(a.m);\n\
+             let ub = bitcast<u32>(b.m);\n\
+             if ((ua & 0x7f800000u) == 0x7f800000u || (ub & 0x7f800000u) == 0x7f800000u) {\n\
+                 return GenWideFloat(a.m + b.m, 0);\n\
+             }\n\
+             if ((ua & 0x7fffffffu) == 0u) {\n\
+                 if ((ub & 0x7fffffffu) == 0u) { return GenWideFloat(a.m + b.m, 0); }\n\
+                 return b;\n\
+             }\n\
+             if ((ub & 0x7fffffffu) == 0u) { return a; }\n\
+             if (a.e < b.e) {\n\
+                 let tmp = a;\n\
+                 a = b;\n\
+                 b = tmp;\n\
+             }\n\
+             let diff = a.e - b.e;\n\
+             if (diff > 26) { return a; }\n\
+             let scale = bitcast<f32>(u32(127 - diff) << 23u);\n\
+             return gen_wide_normalize(a.m + b.m * scale, a.e);\n\
+         }\n\
+         \n\
+         fn gen_wide_sub(a: GenWideFloat, b: GenWideFloat) -> GenWideFloat {\n\
+             return gen_wide_add(a, gen_wide_neg(b));\n\
+         }\n\
+         \n\
+         fn gen_wide_mul(a: GenWideFloat, b: GenWideFloat) -> GenWideFloat {\n\
+             return gen_wide_normalize(a.m * b.m, a.e + b.e);\n\
+         }\n\
+         \n\
+         fn gen_wide_div(a: GenWideFloat, b: GenWideFloat) -> GenWideFloat {\n\
+             return gen_wide_normalize(a.m / b.m, a.e - b.e);\n\
+         }\n\
+         \n\
+         fn gen_wide_select(f: GenWideFloat, t: GenWideFloat, c: bool) -> GenWideFloat {\n\
+             if (c) { return t; }\n\
+             return f;\n\
+         }\n\
+         \n\
+         fn gen_wide_to_f32(a: GenWideFloat) -> f32 {\n\
+             let u = bitcast<u32>(a.m);\n\
+             let exp_bits = u & 0x7f800000u;\n\
+             if (exp_bits == 0x7f800000u || (u & 0x7fffffffu) == 0u) {\n\
+                 return a.m;\n\
+             }\n\
+             let sign_bit = u & 0x80000000u;\n\
+             if (a.e > 127) {\n\
+                 return bitcast<f32>(sign_bit | 0x7f800000u);\n\
+             }\n\
+             if (a.e >= -126) {\n\
+                 let biased = u32(a.e + 127) << 23u;\n\
+                 return bitcast<f32>((u & 0x807fffffu) | biased);\n\
+             }\n\
+             if (a.e >= -150) {\n\
+                 let shift = a.e + 126;\n\
+                 let scaled = bitcast<f32>((u & 0x807fffffu) | (u32(127 + shift) << 23u));\n\
+                 return scaled * bitcast<f32>(0x00800000u);\n\
+             }\n\
+             return bitcast<f32>(sign_bit);\n\
+         }\n\
          \n",
     );
 
@@ -192,6 +221,7 @@ pub fn emit_wgsl(specs: &[KernelSpec]) -> String {
         if !spec.targets.wgsl {
             continue;
         }
+        validate_spec(spec).unwrap_or_else(|e| panic!("{e}"));
         match &spec.kind {
             KernelKind::Elementwise { stmts } => {
                 emit_elementwise_wgsl(&mut out, spec, stmts);
@@ -239,8 +269,9 @@ fn emit_elementwise_wgsl(out: &mut String, spec: &KernelSpec, stmts: &[Stmt]) {
     .unwrap();
     writeln!(out, "    let i = gen_lane_index(wg, nwg, lid);").unwrap();
     writeln!(out, "    if (i >= pw(0u)) {{ return; }}").unwrap();
+    let mut env = HashMap::new();
     for stmt in stmts {
-        emit_stmt_wgsl(out, spec, stmt, "    ");
+        emit_stmt_wgsl(out, spec, stmt, &mut env, "    ");
     }
     writeln!(out, "}}\n").unwrap();
 }
@@ -270,10 +301,11 @@ fn emit_block_reduce_wgsl(out: &mut String, spec: &KernelSpec, map_stmts: &[Stmt
     .unwrap();
     writeln!(out, "        let i = start + j * 256u + lid.x;").unwrap();
     writeln!(out, "        if (i < n) {{").unwrap();
+    let mut env = HashMap::new();
     for stmt in map_stmts {
-        emit_stmt_wgsl(out, spec, stmt, "            ");
+        emit_stmt_wgsl(out, spec, stmt, &mut env, "            ");
     }
-    let term_expr = fmt_expr_wgsl(spec, term);
+    let term_expr = fmt_expr_wgsl(spec, term, &env);
     writeln!(out, "            let t_val = {term_expr};").unwrap();
     writeln!(out, "            report(t_val);").unwrap();
     writeln!(out, "            acc = acc + t_val;").unwrap();
@@ -287,14 +319,21 @@ fn emit_block_reduce_wgsl(out: &mut String, spec: &KernelSpec, map_stmts: &[Stmt
     writeln!(out, "}}\n").unwrap();
 }
 
-fn emit_stmt_wgsl(out: &mut String, spec: &KernelSpec, stmt: &Stmt, indent: &str) {
+fn emit_stmt_wgsl(
+    out: &mut String,
+    spec: &KernelSpec,
+    stmt: &Stmt,
+    env: &mut HashMap<&'static str, ScalarType>,
+    indent: &str,
+) {
     match stmt {
-        Stmt::Let { name, value, .. } => {
-            let expr = fmt_expr_wgsl(spec, value);
+        Stmt::Let { name, ty, value } => {
+            let expr = fmt_expr_wgsl(spec, value, env);
             writeln!(out, "{indent}let {name} = {expr};").unwrap();
+            env.insert(*name, *ty);
         }
         Stmt::CheckFinite(expr) => {
-            let e = fmt_expr_wgsl(spec, expr);
+            let e = fmt_expr_wgsl(spec, expr, env);
             writeln!(out, "{indent}report({e});").unwrap();
         }
         Stmt::Store {
@@ -302,7 +341,7 @@ fn emit_stmt_wgsl(out: &mut String, spec: &KernelSpec, stmt: &Stmt, indent: &str
             value,
             check_finite,
         } => {
-            let e = fmt_expr_wgsl(spec, value);
+            let e = fmt_expr_wgsl(spec, value, env);
             if *check_finite {
                 writeln!(out, "{indent}let _{buf}_v = {e};").unwrap();
                 writeln!(out, "{indent}report(_{buf}_v);").unwrap();
@@ -330,7 +369,11 @@ fn param_word_wgsl(spec: &KernelSpec, name: &str) -> String {
 
 fn fmt_f32_wgsl(v: f32) -> String {
     if v == 0.0 {
-        "0.0".to_string()
+        if v.is_sign_negative() {
+            "-0.0".to_string()
+        } else {
+            "0.0".to_string()
+        }
     } else if v.fract() == 0.0 && v.abs() < 1e7 {
         format!("{v:.1}")
     } else {
@@ -338,47 +381,88 @@ fn fmt_f32_wgsl(v: f32) -> String {
     }
 }
 
-fn fmt_expr_wgsl(spec: &KernelSpec, expr: &Expr) -> String {
+fn fmt_wide_lit_wgsl(v: f64) -> String {
+    if v == 0.0 {
+        return format!("gen_wide_from_f32({})", fmt_f32_wgsl(v as f32));
+    }
+    let vf = v as f32;
+    if vf.is_finite() && f64::from(vf) == v {
+        return format!("gen_wide_from_f32({})", fmt_f32_wgsl(vf));
+    }
+    let bits = v.to_bits();
+    let e = ((bits >> 52) & 0x7ff) as i32 - 1023;
+    let m_f64 = f64::from_bits((bits & 0x800f_ffff_ffff_ffff) | (1023u64 << 52));
+    format!("GenWideFloat({}, {e})", fmt_f32_wgsl(m_f64 as f32))
+}
+
+fn fmt_expr_wgsl(
+    spec: &KernelSpec,
+    expr: &Expr,
+    env: &HashMap<&'static str, ScalarType>,
+) -> String {
     match expr {
         Expr::Var(name) => (*name).to_string(),
         Expr::Param(name) => param_word_wgsl(spec, name),
         Expr::ConstF32(v) => fmt_f32_wgsl(*v),
+        Expr::ConstWide(v) => fmt_wide_lit_wgsl(*v),
         Expr::NanF32 => "gen_nan()".to_string(),
         Expr::ConstU32(v) => format!("{v}u"),
         Expr::ConstBool(b) => if *b { "true" } else { "false" }.to_string(),
         Expr::Load { buf } => format!("{buf}[i]"),
+        Expr::WidenF32(inner) => {
+            let x = fmt_expr_wgsl(spec, inner, env);
+            format!("gen_wide_from_f32({x})")
+        }
+        Expr::NarrowF32(inner) => {
+            let x = fmt_expr_wgsl(spec, inner, env);
+            format!("gen_wide_to_f32({x})")
+        }
         Expr::Unary(op, inner) => {
-            let x = fmt_expr_wgsl(spec, inner);
-            match op {
-                UnaryOp::Neg => format!("(-({x}))"),
-                UnaryOp::Abs => format!("abs({x})"),
-                UnaryOp::Sqrt => format!("sqrt({x})"),
-                UnaryOp::Exp => format!("exp({x})"),
-                UnaryOp::Log => format!("log({x})"),
-                UnaryOp::Tanh => format!("tanh({x})"),
-                UnaryOp::Erf => panic!("erf not emitted in WGSL target"),
-                UnaryOp::Not => format!("(!({x}))"),
+            let ty = infer_expr_type(spec, inner, env).unwrap_or_else(|e| panic!("{e}"));
+            let x = fmt_expr_wgsl(spec, inner, env);
+            match (ty, op) {
+                (ScalarType::WideFloat, UnaryOp::Neg) => format!("gen_wide_neg({x})"),
+                (ScalarType::WideFloat, UnaryOp::Abs) => format!("gen_wide_abs({x})"),
+                (ScalarType::WideFloat, other) => {
+                    panic!("unsupported WideFloat unary op {other:?} in WGSL emitter")
+                }
+                (_, UnaryOp::Neg) => format!("(-({x}))"),
+                (_, UnaryOp::Abs) => format!("abs({x})"),
+                (_, UnaryOp::Sqrt) => format!("sqrt({x})"),
+                (_, UnaryOp::Exp) => format!("exp({x})"),
+                (_, UnaryOp::Log) => format!("log({x})"),
+                (_, UnaryOp::Tanh) => format!("tanh({x})"),
+                (_, UnaryOp::Erf) => panic!("erf not emitted in WGSL target"),
+                (_, UnaryOp::Not) => format!("(!({x}))"),
             }
         }
         Expr::Binary(op, lhs, rhs) => {
-            let a = fmt_expr_wgsl(spec, lhs);
-            let b = fmt_expr_wgsl(spec, rhs);
-            match op {
-                BinaryOp::Add => format!("({a} + {b})"),
-                BinaryOp::Sub => format!("({a} - {b})"),
-                BinaryOp::Mul => format!("({a} * {b})"),
-                BinaryOp::Div => format!("({a} / {b})"),
-                BinaryOp::Min => format!("min({a}, {b})"),
-                BinaryOp::Max => format!("max({a}, {b})"),
-                BinaryOp::Pow => format!("gen_pow({a}, {b})"),
-                BinaryOp::Eq => format!("({a} == {b})"),
-                BinaryOp::Ne => format!("({a} != {b})"),
-                BinaryOp::Lt => format!("({a} < {b})"),
-                BinaryOp::Le => format!("({a} <= {b})"),
-                BinaryOp::Gt => format!("({a} > {b})"),
-                BinaryOp::Ge => format!("({a} >= {b})"),
-                BinaryOp::And => format!("({a} && {b})"),
-                BinaryOp::Or => format!("({a} || {b})"),
+            let ty = infer_expr_type(spec, lhs, env).unwrap_or_else(|e| panic!("{e}"));
+            let a = fmt_expr_wgsl(spec, lhs, env);
+            let b = fmt_expr_wgsl(spec, rhs, env);
+            match (ty, op) {
+                (ScalarType::WideFloat, BinaryOp::Add) => format!("gen_wide_add({a}, {b})"),
+                (ScalarType::WideFloat, BinaryOp::Sub) => format!("gen_wide_sub({a}, {b})"),
+                (ScalarType::WideFloat, BinaryOp::Mul) => format!("gen_wide_mul({a}, {b})"),
+                (ScalarType::WideFloat, BinaryOp::Div) => format!("gen_wide_div({a}, {b})"),
+                (ScalarType::WideFloat, other) => {
+                    panic!("unsupported WideFloat binary op {other:?} in WGSL emitter")
+                }
+                (_, BinaryOp::Add) => format!("({a} + {b})"),
+                (_, BinaryOp::Sub) => format!("({a} - {b})"),
+                (_, BinaryOp::Mul) => format!("({a} * {b})"),
+                (_, BinaryOp::Div) => format!("({a} / {b})"),
+                (_, BinaryOp::Min) => format!("min({a}, {b})"),
+                (_, BinaryOp::Max) => format!("max({a}, {b})"),
+                (_, BinaryOp::Pow) => format!("gen_pow({a}, {b})"),
+                (_, BinaryOp::Eq) => format!("({a} == {b})"),
+                (_, BinaryOp::Ne) => format!("({a} != {b})"),
+                (_, BinaryOp::Lt) => format!("({a} < {b})"),
+                (_, BinaryOp::Le) => format!("({a} <= {b})"),
+                (_, BinaryOp::Gt) => format!("({a} > {b})"),
+                (_, BinaryOp::Ge) => format!("({a} >= {b})"),
+                (_, BinaryOp::And) => format!("({a} && {b})"),
+                (_, BinaryOp::Or) => format!("({a} || {b})"),
             }
         }
         Expr::Select {
@@ -386,11 +470,16 @@ fn fmt_expr_wgsl(spec: &KernelSpec, expr: &Expr) -> String {
             then_val,
             else_val,
         } => {
-            let c = fmt_expr_wgsl(spec, cond);
-            let t = fmt_expr_wgsl(spec, then_val);
-            let f = fmt_expr_wgsl(spec, else_val);
-            // Note: WGSL select(false_val, true_val, cond).
-            format!("select({f}, {t}, {c})")
+            let ty = infer_expr_type(spec, then_val, env).unwrap_or_else(|e| panic!("{e}"));
+            let c = fmt_expr_wgsl(spec, cond, env);
+            let t = fmt_expr_wgsl(spec, then_val, env);
+            let f = fmt_expr_wgsl(spec, else_val, env);
+            // Note: WGSL select(false_val, true_val, cond) only supports scalars/vectors.
+            if ty == ScalarType::WideFloat {
+                format!("gen_wide_select({f}, {t}, {c})")
+            } else {
+                format!("select({f}, {t}, {c})")
+            }
         }
         Expr::SplitMix64Uniform {
             base_lo_param,
@@ -399,23 +488,6 @@ fn fmt_expr_wgsl(spec: &KernelSpec, expr: &Expr) -> String {
             let lo = param_word_wgsl(spec, base_lo_param);
             let hi = param_word_wgsl(spec, base_hi_param);
             format!("gen_splitmix64_uniform({lo}, {hi}, i)")
-        }
-        Expr::DivBwdGb { a, b, g } => {
-            let a = fmt_expr_wgsl(spec, a);
-            let b = fmt_expr_wgsl(spec, b);
-            let g = fmt_expr_wgsl(spec, g);
-            format!("gen_div_bwd_gb({a}, {b}, {g})")
-        }
-        Expr::Mul3Ext { a, b, c } => {
-            let a = fmt_expr_wgsl(spec, a);
-            let b = fmt_expr_wgsl(spec, b);
-            let c = fmt_expr_wgsl(spec, c);
-            format!("gen_mul3_ext({a}, {b}, {c})")
-        }
-        Expr::SqrtBwd { y, g } => {
-            let y = fmt_expr_wgsl(spec, y);
-            let g = fmt_expr_wgsl(spec, g);
-            format!("gen_sqrt_bwd_scalar({y}, {g})")
         }
     }
 }

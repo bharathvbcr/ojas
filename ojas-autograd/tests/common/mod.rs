@@ -24,10 +24,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use ojas_autograd::{Tape, Var};
+use ojas_core::shapes::linear_ce_dims;
 use ojas_core::{
-    linear_ce_dims, AdamWConfig, Backend, BackendCore, BackendFloat, BackendId, BackendInt,
-    BackendModule, Budget, CeChunk, CeGrads, DType, DeviceBuffer, LinearCe, MuonNs5Config,
-    Numerics, OjasError, PerHeadGateGrad, Tensor, ValueResidualGrad,
+    AdamWConfig, Backend, BackendCore, BackendFloat, BackendId, BackendInt, BackendModule,
+    BackendOptim, Budget, CeChunk, CeGrads, DType, DeviceBuffer, LinearCe, MuonNs5Config, Numerics,
+    OjasError, PerHeadGateGrad, Tensor, ValueResidualGrad,
 };
 use ojas_cpu::CpuBackend;
 
@@ -282,9 +283,6 @@ impl BackendFloat for Resident {
         )?;
         Ok((self.dev(gx)?, self.dev(gy)?))
     }
-    fn clip_grad_norm(&self, _: &mut [Tensor], _: f32) -> Result<f32, OjasError> {
-        Err(unsupported("clip_grad_norm"))
-    }
 }
 
 impl BackendInt for Resident {}
@@ -478,26 +476,6 @@ impl BackendModule for Resident {
         )?;
         self.dev(g)
     }
-    fn adamw_step(
-        &self,
-        _: &mut Tensor,
-        _: &Tensor,
-        _: &mut Tensor,
-        _: &mut Tensor,
-        _: u64,
-        _: AdamWConfig,
-    ) -> Result<(), OjasError> {
-        Err(unsupported("adamw_step"))
-    }
-    fn muon_ns5_step(
-        &self,
-        _: &mut Tensor,
-        _: &Tensor,
-        _: &mut Tensor,
-        _: MuonNs5Config,
-    ) -> Result<(), OjasError> {
-        Err(unsupported("muon_ns5_step"))
-    }
     fn linear_cross_entropy_mean(
         &self,
         input: &Tensor,
@@ -554,6 +532,32 @@ impl BackendModule for Resident {
             grad_input,
             grad_weight,
         })
+    }
+}
+
+impl BackendOptim for Resident {
+    fn clip_grad_norm(&self, _: &mut [Tensor], _: f32) -> Result<f32, OjasError> {
+        Err(unsupported("clip_grad_norm"))
+    }
+    fn adamw_step(
+        &self,
+        _: &mut Tensor,
+        _: &Tensor,
+        _: &mut Tensor,
+        _: &mut Tensor,
+        _: u64,
+        _: AdamWConfig,
+    ) -> Result<(), OjasError> {
+        Err(unsupported("adamw_step"))
+    }
+    fn muon_ns5_step(
+        &self,
+        _: &mut Tensor,
+        _: &Tensor,
+        _: &mut Tensor,
+        _: MuonNs5Config,
+    ) -> Result<(), OjasError> {
+        Err(unsupported("muon_ns5_step"))
     }
 }
 

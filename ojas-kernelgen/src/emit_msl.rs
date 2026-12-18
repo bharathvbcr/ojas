@@ -8,9 +8,13 @@
 //! - Uses native 64-bit `ulong` for bit-exact SplitMix64 counter RNG.
 //! - Uses 256-thread deterministic `simd_sum` + `threadgroup float sh[8]` reductions.
 
+use std::collections::HashMap;
 use std::fmt::Write;
 
-use crate::ir::{BinaryOp, BufferAccess, Expr, KernelKind, KernelSpec, ScalarType, Stmt, UnaryOp};
+use crate::ir::{
+    infer_expr_type, validate_spec, BinaryOp, BufferAccess, Expr, KernelKind, KernelSpec,
+    ScalarType, Stmt, UnaryOp,
+};
 
 /// Emit the complete `generated_math.metal` shader source from the shared specs.
 pub fn emit_msl(specs: &[KernelSpec]) -> String {
@@ -25,79 +29,6 @@ pub fn emit_msl(specs: &[KernelSpec]) -> String {
          #define GEN_ST_OUT 1u\n\
          #define GEN_CHUNK 4096u\n\
          #define GEN_THREADS 256u\n\
-         \n\
-         struct GenF32Split {\n\
-             float m;\n\
-             int e;\n\
-         };\n\
-         \n\
-         // Exact IEEE-754 mantissa-exponent split for finite non-zero float: x = m * 2^e, |m| in [1, 2).\n\
-         inline GenF32Split gen_split_f32(float x) {\n\
-             float v = x;\n\
-             int e_adj = 0;\n\
-             if ((as_type<uint>(v) & 0x7f800000u) == 0u) {\n\
-                 v = v * 16777216.0f;\n\
-                 e_adj = -24;\n\
-             }\n\
-             const uint u = as_type<uint>(v);\n\
-             const int e = int((u >> 23u) & 0xffu) - 127 + e_adj;\n\
-             const float m = as_type<float>((u & 0x807fffffu) | 0x3f800000u);\n\
-             return GenF32Split{m, e};\n\
-         }\n\
-         \n\
-         // Exact IEEE-754 reconstruction m * 2^e for finite non-zero m with overflow/subnormal handling.\n\
-         inline float gen_ldexp_f32(float m, int e) {\n\
-             const GenF32Split sm = gen_split_f32(m);\n\
-             const uint u = as_type<uint>(sm.m);\n\
-             const uint sign = u & 0x80000000u;\n\
-             const int e_tot = e + sm.e;\n\
-             if (e_tot > 127) {\n\
-                 return as_type<float>(sign | 0x7f800000u);\n\
-             }\n\
-             if (e_tot >= -126) {\n\
-                 return as_type<float>((u & 0x807fffffu) | (uint(e_tot + 127) << 23u));\n\
-             }\n\
-             if (e_tot >= -150) {\n\
-                 const float shifted = as_type<float>((u & 0x807fffffu) | (uint(e_tot + 151) << 23u));\n\
-                 return shifted * as_type<float>(0x33800000u);\n\
-             }\n\
-             return as_type<float>(sign);\n\
-         }\n\
-         \n\
-         // Extended-range (-g * a) / (b * b) avoiding intermediate f32 overflow and underflow.\n\
-         inline float gen_div_bwd_gb(float a, float b, float g) {\n\
-             if (!isfinite(a) || !isfinite(b) || !isfinite(g) || b == 0.0f) return NAN;\n\
-             if (g == 0.0f || a == 0.0f) {\n\
-                 const uint sign = (as_type<uint>(g) ^ as_type<uint>(a) ^ 0x80000000u) & 0x80000000u;\n\
-                 return as_type<float>(sign);\n\
-             }\n\
-             const GenF32Split sa = gen_split_f32(a);\n\
-             const GenF32Split sb = gen_split_f32(b);\n\
-             const GenF32Split sg = gen_split_f32(g);\n\
-             const float num = (-sg.m) * sa.m;\n\
-             const float den = sb.m * sb.m;\n\
-             return gen_ldexp_f32(precise::divide(num, den), sg.e + sa.e - 2 * sb.e);\n\
-         }\n\
-         \n\
-         // Extended-range a * b * c avoiding intermediate f32 overflow and underflow.\n\
-         inline float gen_mul3_ext(float a, float b, float c) {\n\
-             if (!isfinite(a) || !isfinite(b) || !isfinite(c)) return (a * b) * c;\n\
-             if (a == 0.0f || b == 0.0f || c == 0.0f) {\n\
-                 const uint sign = (as_type<uint>(a) ^ as_type<uint>(b) ^ as_type<uint>(c)) & 0x80000000u;\n\
-                 return as_type<float>(sign);\n\
-             }\n\
-             const GenF32Split sa = gen_split_f32(a);\n\
-             const GenF32Split sb = gen_split_f32(b);\n\
-             const GenF32Split sc = gen_split_f32(c);\n\
-             return gen_ldexp_f32((sa.m * sb.m) * sc.m, sa.e + sb.e + sc.e);\n\
-         }\n\
-         \n\
-         // Overflow-safe g / (2 * y) for sqrt_backward (y <= 0 faults).\n\
-         inline float gen_sqrt_bwd_scalar(float y, float g) {\n\
-             if (!isfinite(y) || !isfinite(g) || y <= 0.0f) return NAN;\n\
-             if (y >= 1.0f) return precise::divide(g, y) * 0.5f;\n\
-             return precise::divide(g, 2.0f * y);\n\
-         }\n\
          \n\
          inline float gen_pow(float x, float e) {\n\
              if (!isfinite(x) || !isfinite(e)) return NAN;\n\
@@ -137,6 +68,97 @@ pub fn emit_msl(specs: &[KernelSpec]) -> String {
              }\n\
              return total;\n\
          }\n\
+         \n\
+         // Extended-range float: value = m * 2^e, with |m| in [1, 2) for finite non-zero values.\n\
+         struct GenWideFloat {\n\
+             float m;\n\
+             int e;\n\
+         };\n\
+         \n\
+         inline GenWideFloat gen_wide_normalize(float m, int e) {\n\
+             const uint u = as_type<uint>(m);\n\
+             const uint exp_bits = u & 0x7f800000u;\n\
+             if (exp_bits == 0x7f800000u || (u & 0x7fffffffu) == 0u) {\n\
+                 return GenWideFloat{m, 0};\n\
+             }\n\
+             if (exp_bits == 0u) {\n\
+                 const uint u2 = as_type<uint>(m * 16777216.0f);\n\
+                 const int de = (int)((u2 >> 23u) & 0xffu) - 127 - 24;\n\
+                 const float mn = as_type<float>((u2 & 0x807fffffu) | 0x3f800000u);\n\
+                 return GenWideFloat{mn, e + de};\n\
+             }\n\
+             const int de = (int)((u >> 23u) & 0xffu) - 127;\n\
+             const float mn = as_type<float>((u & 0x807fffffu) | 0x3f800000u);\n\
+             return GenWideFloat{mn, e + de};\n\
+         }\n\
+         \n\
+         inline GenWideFloat gen_wide_from_f32(float x) {\n\
+             return gen_wide_normalize(x, 0);\n\
+         }\n\
+         \n\
+         inline GenWideFloat gen_wide_neg(GenWideFloat a) {\n\
+             return GenWideFloat{-a.m, a.e};\n\
+         }\n\
+         \n\
+         inline GenWideFloat gen_wide_abs(GenWideFloat a) {\n\
+             return GenWideFloat{fabs(a.m), a.e};\n\
+         }\n\
+         \n\
+         inline GenWideFloat gen_wide_add(GenWideFloat a, GenWideFloat b) {\n\
+             const uint ua = as_type<uint>(a.m);\n\
+             const uint ub = as_type<uint>(b.m);\n\
+             if ((ua & 0x7f800000u) == 0x7f800000u || (ub & 0x7f800000u) == 0x7f800000u) {\n\
+                 return GenWideFloat{a.m + b.m, 0};\n\
+             }\n\
+             if ((ua & 0x7fffffffu) == 0u) {\n\
+                 if ((ub & 0x7fffffffu) == 0u) return GenWideFloat{a.m + b.m, 0};\n\
+                 return b;\n\
+             }\n\
+             if ((ub & 0x7fffffffu) == 0u) return a;\n\
+             if (a.e < b.e) {\n\
+                 GenWideFloat tmp = a;\n\
+                 a = b;\n\
+                 b = tmp;\n\
+             }\n\
+             const int diff = a.e - b.e;\n\
+             if (diff > 26) return a;\n\
+             const float scale = as_type<float>((uint)(127 - diff) << 23u);\n\
+             return gen_wide_normalize(a.m + b.m * scale, a.e);\n\
+         }\n\
+         \n\
+         inline GenWideFloat gen_wide_sub(GenWideFloat a, GenWideFloat b) {\n\
+             return gen_wide_add(a, gen_wide_neg(b));\n\
+         }\n\
+         \n\
+         inline GenWideFloat gen_wide_mul(GenWideFloat a, GenWideFloat b) {\n\
+             return gen_wide_normalize(a.m * b.m, a.e + b.e);\n\
+         }\n\
+         \n\
+         inline GenWideFloat gen_wide_div(GenWideFloat a, GenWideFloat b) {\n\
+             return gen_wide_normalize(precise::divide(a.m, b.m), a.e - b.e);\n\
+         }\n\
+         \n\
+         inline float gen_wide_to_f32(GenWideFloat a) {\n\
+             const uint u = as_type<uint>(a.m);\n\
+             const uint exp_bits = u & 0x7f800000u;\n\
+             if (exp_bits == 0x7f800000u || (u & 0x7fffffffu) == 0u) {\n\
+                 return a.m;\n\
+             }\n\
+             const uint sign_bit = u & 0x80000000u;\n\
+             if (a.e > 127) {\n\
+                 return as_type<float>(sign_bit | 0x7f800000u);\n\
+             }\n\
+             if (a.e >= -126) {\n\
+                 const uint biased = (uint)(a.e + 127) << 23u;\n\
+                 return as_type<float>((u & 0x807fffffu) | biased);\n\
+             }\n\
+             if (a.e >= -150) {\n\
+                 const int shift = a.e + 126;\n\
+                 const float scaled = as_type<float>((u & 0x807fffffu) | ((uint)(127 + shift) << 23u));\n\
+                 return scaled * as_type<float>(0x00800000u);\n\
+             }\n\
+             return as_type<float>(sign_bit);\n\
+         }\n\
          \n",
     );
 
@@ -145,6 +167,7 @@ pub fn emit_msl(specs: &[KernelSpec]) -> String {
         if !spec.targets.msl {
             continue;
         }
+        validate_spec(spec).unwrap_or_else(|e| panic!("{e}"));
         match &spec.kind {
             KernelKind::Elementwise { stmts } => {
                 emit_elementwise_msl(&mut out, spec, stmts);
@@ -220,8 +243,9 @@ fn emit_elementwise_msl(out: &mut String, spec: &KernelSpec, stmts: &[Stmt]) {
     writeln!(out, "    if (i >= n) return;").unwrap();
     writeln!(out, "    bool bad_in = false;").unwrap();
     writeln!(out, "    bool bad_out = false;").unwrap();
+    let mut env = HashMap::new();
     for stmt in stmts {
-        emit_stmt_msl(out, stmt, "    ");
+        emit_stmt_msl(out, spec, stmt, &mut env, "    ");
     }
     writeln!(
         out,
@@ -278,10 +302,11 @@ fn emit_block_reduce_msl(out: &mut String, spec: &KernelSpec, map_stmts: &[Stmt]
     .unwrap();
     writeln!(out, "        const uint i = start + j * GEN_THREADS + tid;").unwrap();
     writeln!(out, "        if (i < n) {{").unwrap();
+    let mut env = HashMap::new();
     for stmt in map_stmts {
-        emit_stmt_msl(out, stmt, "            ");
+        emit_stmt_msl(out, spec, stmt, &mut env, "            ");
     }
-    let term_expr = fmt_expr_msl(term);
+    let term_expr = fmt_expr_msl(spec, term, &env);
     writeln!(out, "            const float t_val = {term_expr};").unwrap();
     writeln!(out, "            if (!isfinite(t_val)) bad_out = true;").unwrap();
     writeln!(out, "            acc += t_val;").unwrap();
@@ -313,20 +338,28 @@ fn emit_block_reduce_msl(out: &mut String, spec: &KernelSpec, map_stmts: &[Stmt]
     writeln!(out, "}}\n").unwrap();
 }
 
-fn emit_stmt_msl(out: &mut String, stmt: &Stmt, indent: &str) {
+fn emit_stmt_msl(
+    out: &mut String,
+    spec: &KernelSpec,
+    stmt: &Stmt,
+    env: &mut HashMap<&'static str, ScalarType>,
+    indent: &str,
+) {
     match stmt {
         Stmt::Let { name, ty, value } => {
             let ty_str = match ty {
                 ScalarType::F32 => "float",
+                ScalarType::WideFloat => "GenWideFloat",
                 ScalarType::U32 => "uint",
                 ScalarType::U64 => "ulong",
                 ScalarType::Bool => "bool",
             };
-            let expr = fmt_expr_msl(value);
+            let expr = fmt_expr_msl(spec, value, env);
             writeln!(out, "{indent}const {ty_str} {name} = {expr};").unwrap();
+            env.insert(*name, *ty);
         }
         Stmt::CheckFinite(expr) => {
-            let e = fmt_expr_msl(expr);
+            let e = fmt_expr_msl(spec, expr, env);
             writeln!(out, "{indent}if (!isfinite({e})) bad_in = true;").unwrap();
         }
         Stmt::Store {
@@ -334,7 +367,7 @@ fn emit_stmt_msl(out: &mut String, stmt: &Stmt, indent: &str) {
             value,
             check_finite,
         } => {
-            let e = fmt_expr_msl(value);
+            let e = fmt_expr_msl(spec, value, env);
             if *check_finite {
                 writeln!(out, "{indent}const float _{buf}_v = {e};").unwrap();
                 writeln!(out, "{indent}if (!isfinite(_{buf}_v)) bad_out = true;").unwrap();
@@ -348,7 +381,11 @@ fn emit_stmt_msl(out: &mut String, stmt: &Stmt, indent: &str) {
 
 fn fmt_f32_msl(v: f32) -> String {
     if v == 0.0 {
-        "0.0f".to_string()
+        if v.is_sign_negative() {
+            "-0.0f".to_string()
+        } else {
+            "0.0f".to_string()
+        }
     } else if v.fract() == 0.0 && v.abs() < 1e7 {
         format!("{v:.1}f")
     } else {
@@ -356,47 +393,84 @@ fn fmt_f32_msl(v: f32) -> String {
     }
 }
 
-fn fmt_expr_msl(expr: &Expr) -> String {
+fn fmt_wide_lit_msl(v: f64) -> String {
+    if v == 0.0 {
+        return format!("gen_wide_from_f32({})", fmt_f32_msl(v as f32));
+    }
+    let vf = v as f32;
+    if vf.is_finite() && f64::from(vf) == v {
+        return format!("gen_wide_from_f32({})", fmt_f32_msl(vf));
+    }
+    let bits = v.to_bits();
+    let e = ((bits >> 52) & 0x7ff) as i32 - 1023;
+    let m_f64 = f64::from_bits((bits & 0x800f_ffff_ffff_ffff) | (1023u64 << 52));
+    format!("GenWideFloat{{{}, {e}}}", fmt_f32_msl(m_f64 as f32))
+}
+
+fn fmt_expr_msl(spec: &KernelSpec, expr: &Expr, env: &HashMap<&'static str, ScalarType>) -> String {
     match expr {
         Expr::Var(name) => (*name).to_string(),
         Expr::Param(name) => format!("p_{name}"),
         Expr::ConstF32(v) => fmt_f32_msl(*v),
+        Expr::ConstWide(v) => fmt_wide_lit_msl(*v),
         Expr::NanF32 => "NAN".to_string(),
         Expr::ConstU32(v) => format!("{v}u"),
         Expr::ConstBool(b) => if *b { "true" } else { "false" }.to_string(),
         Expr::Load { buf } => format!("{buf}[i]"),
+        Expr::WidenF32(inner) => {
+            let x = fmt_expr_msl(spec, inner, env);
+            format!("gen_wide_from_f32({x})")
+        }
+        Expr::NarrowF32(inner) => {
+            let x = fmt_expr_msl(spec, inner, env);
+            format!("gen_wide_to_f32({x})")
+        }
         Expr::Unary(op, inner) => {
-            let x = fmt_expr_msl(inner);
-            match op {
-                UnaryOp::Neg => format!("(-({x}))"),
-                UnaryOp::Abs => format!("fabs({x})"),
-                UnaryOp::Sqrt => format!("precise::sqrt({x})"),
-                UnaryOp::Exp => format!("precise::exp({x})"),
-                UnaryOp::Log => format!("precise::log({x})"),
-                UnaryOp::Tanh => format!("precise::tanh({x})"),
-                UnaryOp::Erf => panic!("erf not emitted in MSL target"),
-                UnaryOp::Not => format!("(!({x}))"),
+            let ty = infer_expr_type(spec, inner, env).unwrap_or_else(|e| panic!("{e}"));
+            let x = fmt_expr_msl(spec, inner, env);
+            match (ty, op) {
+                (ScalarType::WideFloat, UnaryOp::Neg) => format!("gen_wide_neg({x})"),
+                (ScalarType::WideFloat, UnaryOp::Abs) => format!("gen_wide_abs({x})"),
+                (ScalarType::WideFloat, other) => {
+                    panic!("unsupported WideFloat unary op {other:?} in MSL emitter")
+                }
+                (_, UnaryOp::Neg) => format!("(-({x}))"),
+                (_, UnaryOp::Abs) => format!("fabs({x})"),
+                (_, UnaryOp::Sqrt) => format!("precise::sqrt({x})"),
+                (_, UnaryOp::Exp) => format!("precise::exp({x})"),
+                (_, UnaryOp::Log) => format!("precise::log({x})"),
+                (_, UnaryOp::Tanh) => format!("precise::tanh({x})"),
+                (_, UnaryOp::Erf) => panic!("erf not emitted in MSL target"),
+                (_, UnaryOp::Not) => format!("(!({x}))"),
             }
         }
         Expr::Binary(op, lhs, rhs) => {
-            let a = fmt_expr_msl(lhs);
-            let b = fmt_expr_msl(rhs);
-            match op {
-                BinaryOp::Add => format!("({a} + {b})"),
-                BinaryOp::Sub => format!("({a} - {b})"),
-                BinaryOp::Mul => format!("({a} * {b})"),
-                BinaryOp::Div => format!("precise::divide({a}, {b})"),
-                BinaryOp::Min => format!("fmin({a}, {b})"),
-                BinaryOp::Max => format!("fmax({a}, {b})"),
-                BinaryOp::Pow => format!("gen_pow({a}, {b})"),
-                BinaryOp::Eq => format!("({a} == {b})"),
-                BinaryOp::Ne => format!("({a} != {b})"),
-                BinaryOp::Lt => format!("({a} < {b})"),
-                BinaryOp::Le => format!("({a} <= {b})"),
-                BinaryOp::Gt => format!("({a} > {b})"),
-                BinaryOp::Ge => format!("({a} >= {b})"),
-                BinaryOp::And => format!("({a} && {b})"),
-                BinaryOp::Or => format!("({a} || {b})"),
+            let ty = infer_expr_type(spec, lhs, env).unwrap_or_else(|e| panic!("{e}"));
+            let a = fmt_expr_msl(spec, lhs, env);
+            let b = fmt_expr_msl(spec, rhs, env);
+            match (ty, op) {
+                (ScalarType::WideFloat, BinaryOp::Add) => format!("gen_wide_add({a}, {b})"),
+                (ScalarType::WideFloat, BinaryOp::Sub) => format!("gen_wide_sub({a}, {b})"),
+                (ScalarType::WideFloat, BinaryOp::Mul) => format!("gen_wide_mul({a}, {b})"),
+                (ScalarType::WideFloat, BinaryOp::Div) => format!("gen_wide_div({a}, {b})"),
+                (ScalarType::WideFloat, other) => {
+                    panic!("unsupported WideFloat binary op {other:?} in MSL emitter")
+                }
+                (_, BinaryOp::Add) => format!("({a} + {b})"),
+                (_, BinaryOp::Sub) => format!("({a} - {b})"),
+                (_, BinaryOp::Mul) => format!("({a} * {b})"),
+                (_, BinaryOp::Div) => format!("precise::divide({a}, {b})"),
+                (_, BinaryOp::Min) => format!("fmin({a}, {b})"),
+                (_, BinaryOp::Max) => format!("fmax({a}, {b})"),
+                (_, BinaryOp::Pow) => format!("gen_pow({a}, {b})"),
+                (_, BinaryOp::Eq) => format!("({a} == {b})"),
+                (_, BinaryOp::Ne) => format!("({a} != {b})"),
+                (_, BinaryOp::Lt) => format!("({a} < {b})"),
+                (_, BinaryOp::Le) => format!("({a} <= {b})"),
+                (_, BinaryOp::Gt) => format!("({a} > {b})"),
+                (_, BinaryOp::Ge) => format!("({a} >= {b})"),
+                (_, BinaryOp::And) => format!("({a} && {b})"),
+                (_, BinaryOp::Or) => format!("({a} || {b})"),
             }
         }
         Expr::Select {
@@ -404,31 +478,14 @@ fn fmt_expr_msl(expr: &Expr) -> String {
             then_val,
             else_val,
         } => {
-            let c = fmt_expr_msl(cond);
-            let t = fmt_expr_msl(then_val);
-            let f = fmt_expr_msl(else_val);
+            let c = fmt_expr_msl(spec, cond, env);
+            let t = fmt_expr_msl(spec, then_val, env);
+            let f = fmt_expr_msl(spec, else_val, env);
             format!("(({c}) ? ({t}) : ({f}))")
         }
         Expr::SplitMix64Uniform {
             base_lo_param,
             base_hi_param,
         } => format!("gen_splitmix64_uniform(p_{base_lo_param}, p_{base_hi_param}, i)"),
-        Expr::DivBwdGb { a, b, g } => {
-            let a = fmt_expr_msl(a);
-            let b = fmt_expr_msl(b);
-            let g = fmt_expr_msl(g);
-            format!("gen_div_bwd_gb({a}, {b}, {g})")
-        }
-        Expr::Mul3Ext { a, b, c } => {
-            let a = fmt_expr_msl(a);
-            let b = fmt_expr_msl(b);
-            let c = fmt_expr_msl(c);
-            format!("gen_mul3_ext({a}, {b}, {c})")
-        }
-        Expr::SqrtBwd { y, g } => {
-            let y = fmt_expr_msl(y);
-            let g = fmt_expr_msl(g);
-            format!("gen_sqrt_bwd_scalar({y}, {g})")
-        }
     }
 }

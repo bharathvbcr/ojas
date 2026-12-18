@@ -1,0 +1,2379 @@
+{
+ "schema": 1,
+ "generator": "tools/timesfm3_ref/make_reference.py",
+ "generator_commit": "a5bb24ef7e9a0f398d5bd07e7b64389d52dcf48f",
+ "versions": {
+  "torch": "2.14.0",
+  "transformers": "5.17.0",
+  "numpy": "2.4.6",
+  "python": "3.14.10"
+ },
+ "versions_role": "produced",
+ "inputs_source": "drawn: numpy default_rng(20261118) draws the series and torch.Generator().manual_seed(20261118) the weights; both are committed (model.safetensors and the in_*.npy files), so the draws are the inputs.",
+ "files": {
+  "a_univariate.case.json": {
+   "role": "config",
+   "published": true,
+   "note": "the case's horizon, shapes, options, NaN counts and versions",
+   "sha256": "909e7f79aa7b11565bcf92f9660a545b21fed54c0c9eb92ce4ac2712283c2f04"
+  },
+  "a_univariate.effective_patch_mask.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "53f235a733e9dcd681502bac62b4137622699bc69c1ebc507b07d4903b8b7549"
+  },
+  "a_univariate.f64.fwd_values.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "3c0e53d84926b5d23b5d47791ccc777410e1dd6ead09282b3bfc1dd434c504eb"
+  },
+  "a_univariate.f64.out.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "9b7450007a6ebbf556ddf016ef6939fc6c76e4546eda5f761150eaf61f474232"
+  },
+  "a_univariate.f64.raw_logits.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "d3dafc94f04dd8cbe9f10d1e141edb2bf4f0d0aa89a6a5bf740cfe91088016bc"
+  },
+  "a_univariate.f64.resblock_input.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "bd4ea986516ecb81ea2702a3b78cc4bfbfcb131f960e06d89715e87280cc07fb"
+  },
+  "a_univariate.f64.revin_mean.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "22593d1447df481c3625c0f05e0dc24df0be0cb6c2cd28b1cd9b5d4723cd5712"
+  },
+  "a_univariate.f64.revin_std.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "d312d8157eeede6df4fdf2f85842c0dc5159801010862119720f9f8af0cd4cba"
+  },
+  "a_univariate.fwd_cpm.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "8e3c228db7f4a3aba96fbbcac1805e2c51c8a2892b1b2ee1d71a67df73f1aa15"
+  },
+  "a_univariate.fwd_masks.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "6fc91dee29ace70e873976278417b3fdc82ed04cfd1edb38ca57280dd8c9dbf6"
+  },
+  "a_univariate.fwd_patch_is_target.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "8781ea79c3d095e4064965756509ffa7617476732d364b382240fb0e3b32d32d"
+  },
+  "a_univariate.fwd_values.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "3efdcdc502e16cb31b70ea3a7e4c42a01b57782eda4ab0946a3228aeca080af4"
+  },
+  "a_univariate.in_target.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "45bff6de22b1f45cf23158fd52d710988fd5309ba6f1faf9d37ce218e29ee744"
+  },
+  "a_univariate.in_target_mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "43980298f7ac5cfcc34a8a76f565909bf34f49a1a96c272c25543456e5dcb52f"
+  },
+  "a_univariate.layer_0.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "28fd6213d9abc0a4a757e7d79f5cea536c62b86589cf4646b9ba182910185fa0"
+  },
+  "a_univariate.layer_1.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "f99f52ac9f08cc024cc85d5e761eb911b6c256f579324ee3557f9747d9b18ab6"
+  },
+  "a_univariate.logits.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "c1f4907c8927201820c98a4dd8b3bab816d20b90ab03f2b8e6baf9d9a06c83cb"
+  },
+  "a_univariate.out.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "cc2bff57f486c74734f173e355facc73009387d3740f465085ab61717ec960fa"
+  },
+  "a_univariate.raw_logits.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "f3f59da3c7484d8e65ec9f3f4dcf647cfc32f2228dcb3ecd97a421a972bf523b"
+  },
+  "a_univariate.resblock_input.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "4f7a35fcf54cb4d29fdd91c491975bedaccfdfbf95914f3bb5f80ac1c652c560"
+  },
+  "a_univariate.revin_mean.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "f983b2701acc9e09e7f6243f5c02488e8af1c4e264357f89af8221998d3faca3"
+  },
+  "a_univariate.revin_std.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "9168ff6165ca56e975d459105f4b5d4fe90ff0b925a51a85dd4fec2ed41b81dd"
+  },
+  "a_univariate.transformer_input.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "1b17170887998c1381ac3ddd9f5d00d1bccf3c120a8191cd971033101e929908"
+  },
+  "b_covariates.case.json": {
+   "role": "config",
+   "published": true,
+   "note": "the case's horizon, shapes, options, NaN counts and versions",
+   "sha256": "725dbac389fa69c725b09f67386fb2b8dfa3891a6562fb3f012147f0d55ad29e"
+  },
+  "b_covariates.effective_patch_mask.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "3954cbef6991e4f85a43514bea24f780efd5e9d79f0406d05af35b6c1ce11843"
+  },
+  "b_covariates.f64.fwd_values.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "fcbb9e4a353948fe20f2f3f2870499cd87eaf0eb734d3117e8a72ea91e0b980d"
+  },
+  "b_covariates.f64.out.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "5ac37bf962021ddf61027bcaf0b6c01ba8f355fabfb3ccb414549b848a48e881"
+  },
+  "b_covariates.f64.raw_logits.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "2c27b7c931210b8c3ab381b833bb6d41b6f86a16f23164fd4a7abd2073fb7f7a"
+  },
+  "b_covariates.f64.resblock_input.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "cb39ba5666d39f48c847bf73d91c9bf6aa39535636930b89925da88618d620e4"
+  },
+  "b_covariates.f64.revin_mean.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "890fcc7ab731fdd203e5e10033be0d5e0f3b3f208498e3ef602647c2d6c0c528"
+  },
+  "b_covariates.f64.revin_std.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "b01d598c8dea4232026c8f064fc7d1f2db8ef18431f75900c400e34bb68b7ca8"
+  },
+  "b_covariates.fwd_cpm.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "5e901b231cf2450a29c3783d09f21caf7faa4d37a85501ed91087074edd4e8ed"
+  },
+  "b_covariates.fwd_masks.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "1bd6d2f8984dbcb75207446b255eba7fe46fd8240ff7f4d803c5b8fde6195fd7"
+  },
+  "b_covariates.fwd_patch_is_target.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "cc49e6d1398de95b438fddc766fcdb8b4fa4d731585419c9d430e8278015f0ba"
+  },
+  "b_covariates.fwd_values.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "9c77850b7d1d65d1fa9b45e491ebec0d25a9ce059536a0a355f3593a887767bf"
+  },
+  "b_covariates.in_pf.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "e5b9d2f228249773913e8ea57db497163cd83e47ba1be34363a37c69d5c45f7e"
+  },
+  "b_covariates.in_pf_mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "1031a23c9f128fa52ed18e10a8ae8bc619d7227477124af7aeb09925fe0ae316"
+  },
+  "b_covariates.in_po.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "6df87c0a04a8dd45048bc832ba742b8b7335c578a662c7ebbbe9799f49e35db1"
+  },
+  "b_covariates.in_po_mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "de739a39eab49d2ca66496a99447de9b439d890bbb2a8aa8374230ad6c7f610a"
+  },
+  "b_covariates.in_target.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "5baf4006ee29816cc6922f337083b0004091b071934db776e089ed05087f096d"
+  },
+  "b_covariates.in_target_mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "4b87dba962601c0250ffb8431c438ae7cc8eb035b75ab7902c1006a6f1be7568"
+  },
+  "b_covariates.layer_0.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "d45d9a8b8123595e3264fbce36d911d045311cbb3308f92a07741416c40469b3"
+  },
+  "b_covariates.layer_1.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "4bb7aa8f1b35bbbde333d12a784e2657802f8d1f7778141985b5c9ff24848980"
+  },
+  "b_covariates.logits.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "62c482d9c846f2e0b4e06d0bf6cdfdf51fc2158d275d9629847936d5909e911b"
+  },
+  "b_covariates.out.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "f874a8065e11b050132e7d9b21b07f6f8eaa9959b78922324d9ccfc1072c042e"
+  },
+  "b_covariates.raw_logits.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "aa8ebd1c457614c69d1cff55509717f3cbbd63e0b4b2d85b8b00e0d0f3534ef2"
+  },
+  "b_covariates.resblock_input.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "28f2366d691bdee380515e8be68ce0abbc8438f1187e50d116d82f7070e7206a"
+  },
+  "b_covariates.revin_mean.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "81e42bbb42c2913114d93cfa4f13d6fbf417c4e2621b29e7c1bb060f9067b49f"
+  },
+  "b_covariates.revin_std.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "8fa748f02afe8572a5c020bd121452236b3697e1e9a648c3e949ad3d76a33b18"
+  },
+  "b_covariates.transformer_input.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "84fc77c6320c8ad303501e77cde41d51b052675fccbcf99227c1b3753db02167"
+  },
+  "c_constant.case.json": {
+   "role": "config",
+   "published": true,
+   "note": "the case's horizon, shapes, options, NaN counts and versions",
+   "sha256": "67dd6be754e31241173c319a026145c8716326d497cbf12bf99cffa9a3a3f6f2"
+  },
+  "c_constant.effective_patch_mask.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "bfe280c931b8de39ba630b8f6dbecf2b2215e3d5e3bc5fe0f077a5f0845c42c8"
+  },
+  "c_constant.f64.fwd_values.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "b9e7cea5119f05ae6e7ed474636270f350ffbafaa9b8f774fe9ddc2742745d43"
+  },
+  "c_constant.f64.out.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "8bb2eb8fb5781f97079c010522a0c126aee93d9c51e5f387bcf3b244f867a9cd"
+  },
+  "c_constant.f64.raw_logits.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "6922ef067b16e37ac85147a2416cafa03bdc5143e1bcfaf65477ceb72c1c3f7c"
+  },
+  "c_constant.f64.resblock_input.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "ef5c8e0a9efaef2a7baa7e47e82418ba8835dde3ef6c0d3b67d46c8baa4398e8"
+  },
+  "c_constant.f64.revin_mean.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "1b134aa48de559637a251f51e7a68f0034c61b5e4eab340e35d56822469e10dc"
+  },
+  "c_constant.f64.revin_std.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "0367a2e374a182b610c694d6c7efaf82898fc8d4db8c4c468d8d5b38d0eff14e"
+  },
+  "c_constant.fwd_cpm.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "c82e0907f75794bf5b459e9ef31b5ce0582952754b9861c4f1984fbcada106de"
+  },
+  "c_constant.fwd_masks.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "c356b9e95ccb5cb6bd6e2aa385a5d5d7cd31a53c0b8369cd6fe06c4100358883"
+  },
+  "c_constant.fwd_patch_is_target.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "1193e66dd7281b89c865d07a93d1ebbd0b19774e72fc147eed6a1c2ea128f66b"
+  },
+  "c_constant.fwd_values.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "afe5f351e67a7c0014035c5a621806aeacec9878a3b06d38efe06aea1f7e1045"
+  },
+  "c_constant.in_target.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "b7503b5a9b7904eb89a514ffde8d43afe4ee5b760f5575767ac34624504e7c17"
+  },
+  "c_constant.in_target_mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "10ecc98134b99f2f2208520c9115f48f95274d279f1d292f43aef721ba0a78c0"
+  },
+  "c_constant.layer_0.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "bcf03abbe7b47d2f7e20af1747cc8fc0ee4e0fa30b949dff29510ebff02c673f"
+  },
+  "c_constant.layer_1.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "ef672598eaefc14961e7d8ac38f52bea1e350d474c766a7f5dce3f7615f7c2aa"
+  },
+  "c_constant.logits.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "a556fefb461edb9b523367cf66c43d4b4c09e9e161595bb27ee8fb2a16718915"
+  },
+  "c_constant.out.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "ed271a8f6b3d80bb4c231af94985345871550637b30fe0ca8cf9b3bdff5a8a8e"
+  },
+  "c_constant.raw_logits.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "584d9682eefab2dc0ad53f840b1501afd4e0183edaa90d7651b2867d288f8273"
+  },
+  "c_constant.resblock_input.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "783f2eb7b19579a64793d564c2a5b1dd2d900f63185377f3bab5c47237a75195"
+  },
+  "c_constant.revin_mean.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "693ba6c8f61a94c71c69f4b93bdcaf7855cd9976a69cb63cd79bf2f3d66acfa3"
+  },
+  "c_constant.revin_std.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "bfe280c931b8de39ba630b8f6dbecf2b2215e3d5e3bc5fe0f077a5f0845c42c8"
+  },
+  "c_constant.transformer_input.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "9e3a3e4334b0fc597ce72b8aaf1ffd2e6f591afc5b8b00d20fae6e5398a534fd"
+  },
+  "config.json": {
+   "role": "config",
+   "published": true,
+   "note": "TimesFM3Torch.to_dict() of the tiny model",
+   "sha256": "bfb1e7e0606056b9c742b29e3d3471d9cb5070761968ba66d4424e2ef3cd1f42"
+  },
+  "fa_ragged.call_0.mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "e71e5b316ad77906188561cdbd69bd9d1facfe3d9165b135f5540bb23eeace42"
+  },
+  "fa_ragged.call_0.out.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "a27d0db871f8ae081c90a49fcf1f3c8a73eec2ff8fea13062343f6f6043ade60"
+  },
+  "fa_ragged.call_0.target.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "84bd378ef0bdbf4d4a7154a71b6dd65c7abfb8b780c814aa6fdd781d8ed379a7"
+  },
+  "fa_ragged.call_1.mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "03df2b4397c8b2773f988f413862557beb5b17f958bf01eccdcd38eda3e333d2"
+  },
+  "fa_ragged.call_1.out.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "8ab101c86b130f5af0c49861e4fb0b4836f1b235acc62737fefcaa7a0530d7c5"
+  },
+  "fa_ragged.call_1.target.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "7067159c03dbcfda28acf6b87530712ff0c42bd87698ecc6401d0c5a7076a03f"
+  },
+  "fa_ragged.forecast.json": {
+   "role": "config",
+   "published": true,
+   "note": "the case's horizon, shapes, options, NaN counts and versions",
+   "sha256": "5aa6f1d924c4ac4fe82f58c5e6e748f208da9b856548d88f4d1e1469c9b013b3"
+  },
+  "fa_ragged.in_0.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "7960c0d2f0b83eb88d8b25e18386c3e736c5e46c88ba9d51dd6a77183ab1f494"
+  },
+  "fa_ragged.in_1.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "853494720ddb2492bbb0731b5a41f2045c39f2773436d6f8a49217823930377f"
+  },
+  "fa_ragged.in_2.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "a5eb8e28bb51d04ab74c05f41b2e34108a880a68f6e7780f1e2d1f5ada12c78a"
+  },
+  "fa_ragged.in_3.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "13db49430268ccbe36f6b3d4ae77dcf0175a15f164a9b5dcff1d6b0ef94709bb"
+  },
+  "fa_ragged.in_4.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "746005fc3e1aebfe66ce6e4851fcfe7537e69281bf8d9b64a0f869113bd95145"
+  },
+  "fa_ragged.in_5.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "f2ad2e3d3269757575a523c79a34458d82b335c1dcd6958fc50c963f49ad99e4"
+  },
+  "fa_ragged.out_0.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "8b29688bc88d7c7a0d0239e1df3cd76ecec847bd2ad143c0b0d6395d280c0833"
+  },
+  "fa_ragged.out_1.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "a9e2ba86ed10398118495e3c448bbdd38372ded3fb02129a35116aaa39630a2e"
+  },
+  "fa_ragged.out_2.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "55025e3fbd53245a14b38b6665aa447199a6d88719c21657ac4541b38d9e3bf5"
+  },
+  "fa_ragged.out_3.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "342f28366142f6ef052496442fc5fbdac5bc9b4a1874b77bd03a421a1e2ea7c1"
+  },
+  "fa_ragged.out_4.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "0032f7daa416db6dc98dd8a39849de25057e0cb886e8841016899eebe5927ec4"
+  },
+  "fa_ragged.out_5.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "de5babe3d88655d065c03b1439a2abec4af1dc94ec11b55033d39967e3bfa177"
+  },
+  "fa_ragged.point_0.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "bc54c5f053572f2637ff97864164993ca8eba1d54343d0e650c991bf87bd1c93"
+  },
+  "fa_ragged.point_1.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "cbb4fb6babde2025234274dae97cdc3049ee4ad6feff02e73c94313ad5e47668"
+  },
+  "fa_ragged.point_2.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "7732788022fe35fb9204cfd14064d64f2b0d1fc3b7e6d5b0078f9f7f9310495e"
+  },
+  "fa_ragged.point_3.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "82c50a474938bcd4ed4ceb411726f49388b031df494d4878c383a1da348dc135"
+  },
+  "fa_ragged.point_4.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "1e26ef9e79b7e026f62567e3ec2ce81128a05ea5c691ce33b3d298d30d9bb54a"
+  },
+  "fa_ragged.point_5.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "0b5e92886ec42a0f4e60c0c45347b4002f8393dd832c765227525493db8529f1"
+  },
+  "fb_options.call_0.mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "838073b786f513d5b1107491fc6208cc2169fec653912ec7626c2a350a3a5fa5"
+  },
+  "fb_options.call_0.out.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "4f195e8abff60991e2107fdc73e5dd624f08517b1ba655f9f85996e9ced34361"
+  },
+  "fb_options.call_0.target.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "7bf5b95e67f82ff5e5b62c687fd91ec792175e39f20d9b78948a83135776651b"
+  },
+  "fb_options.call_1.mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "bcb872bfe5718639ad96786adefbb0e46576938d5f2ed2e7317c2fadc10cd2a9"
+  },
+  "fb_options.call_1.out.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "41f7ed636ab5dd777bedcd7a7c37d4a16cf5e44de81806bc3e6d7a1aec8960a1"
+  },
+  "fb_options.call_1.target.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "283151c782d3e8de881bef31987eebfee90558cee42bbedffea17d9595703922"
+  },
+  "fb_options.call_2.mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "1a7ddcf8dff0f70d0b2ac815c9f44b440e093f361dce2b89ae436d4c922c8718"
+  },
+  "fb_options.call_2.out.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "d01de66534f887cd4a5b0940e39c8119daaeac6fc0945d88ac7e71e7d528deef"
+  },
+  "fb_options.call_2.target.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "ca819d9dd32c3c13f7588e4cc67f372ebae8bb1c22281a8f155f790f6761da40"
+  },
+  "fb_options.call_3.mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "e535097902010bc097f6312d0e868ec2b620a750c047728358ca98089bc7e9e5"
+  },
+  "fb_options.call_3.out.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "a07b868590d5cd66a0face0793c35e6236d9871209cd946ef865e9eff80c1ab9"
+  },
+  "fb_options.call_3.target.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "c66ea718c616e7355789da1804364afe72502ad4f17b54bc8ac07da9f812870b"
+  },
+  "fb_options.forecast.json": {
+   "role": "config",
+   "published": true,
+   "note": "the case's horizon, shapes, options, NaN counts and versions",
+   "sha256": "88f81ff66a6d92394d582a136c14d12727eb38e39b4118c9d9fa790718467513"
+  },
+  "fb_options.in_0.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "64d42cd6f0e746d296aea7ea69ca90651f9e51ee142591b5ebc05e349f2655f0"
+  },
+  "fb_options.in_1.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "b2196576cfc5878d9e08317b3d3616b2a14e6b5df27da157e8aab268577036f5"
+  },
+  "fb_options.in_2.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "048d301356d6ba96a3dbbd64c8ccba8563afae770e3fb2a916b08532ec6ff51b"
+  },
+  "fb_options.in_3.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "6f7e9c5bb2c33716d391fe3dafd442bdb2be48ce488e769c89b39bcf1fdae980"
+  },
+  "fb_options.in_4.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "ea54aec365f3113d3c7f2c87cf15074d6f243dce9b3bb26311524d630bc62cc8"
+  },
+  "fb_options.out_0.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "4efab839726946314332e068b3292cb1471a7660f2054a4d19c7b2e4c7a72524"
+  },
+  "fb_options.out_1.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "3042f3188dcf9a43008cf92f9add069be46e6c0fa02fd31ff4b36fc6baf97209"
+  },
+  "fb_options.out_2.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "4941e75393cc5fe6dfb48b51a525651cf91382810d8d035081101f61887065c6"
+  },
+  "fb_options.out_3.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "79ee5771da2de57916a91527b534a503231996953efc571fb79b8da6a0427301"
+  },
+  "fb_options.out_4.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "154eeb8aa944e0c43d46f24745886211136e537c58fee9707b437a0824340ed5"
+  },
+  "fb_options.point_0.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "04444aceb79bc71fe4549d98559434b7dc32b03eba5cda49be7dbe766e4d9aea"
+  },
+  "fb_options.point_1.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "dd0bba8ebf636aa4793b893bb01ea3361d913a3e769a5e24377a8f1b16e850f9"
+  },
+  "fb_options.point_2.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "a09a4f453f6fb98e8d2c4bf196ba9a6b925da5d29340ab5d4f1f9f0c77e162d8"
+  },
+  "fb_options.point_3.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "3dc74210db56dec18421a3574b5aa23fdc9f85f43825a16f3b45ba5b27c84862"
+  },
+  "fb_options.point_4.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "32cf6b0c2d6a9e5e4e6e3eefc8fb185a237c5424ad82e2c49228f72db7392f7d"
+  },
+  "fc_multivariate_cov.call_0.mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "178e521167846d62d44ae6fbf46d960d2b3a9c2be1bde089358020b787b2978a"
+  },
+  "fc_multivariate_cov.call_0.out.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "acbca13b1dcd74cb35609ed2b04cce41c5d1f3cfae3d77493431339107b5660a"
+  },
+  "fc_multivariate_cov.call_0.pf.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "90b21154150dabeed355c14bb1a58246cba261e5a14e44a5dfa35f70c9a58193"
+  },
+  "fc_multivariate_cov.call_0.pf_mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "35004158583c7a5a6c3d1cecdc6b32d5922249414fd90c4e423a163ea19545e8"
+  },
+  "fc_multivariate_cov.call_0.po.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "1929bb67e1e06439e8d39aa1507ce51e74bbf376a26835e8b58a6cf8639a16c9"
+  },
+  "fc_multivariate_cov.call_0.po_mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "28345d5a472dfbefa9af139490e030675ab55bd9067765444a62e09352ee0356"
+  },
+  "fc_multivariate_cov.call_0.target.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "2c55578510e019e0b250dc21ee0ab04c78660609891c436a0a83a4d2b31ba932"
+  },
+  "fc_multivariate_cov.call_1.mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "f18c447c56f136769f2a6d0e98d15b1092d249a0b842c8e3237e51d1c16c87e8"
+  },
+  "fc_multivariate_cov.call_1.out.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "b2e9dba6f6472ecb30d7e9493ccccc1f0255ef4f1661a876489ab3024da303fb"
+  },
+  "fc_multivariate_cov.call_1.pf.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "ca992b15fe4033a5d2275768cc85188d041eb6a56698b95067e184e9c41c686f"
+  },
+  "fc_multivariate_cov.call_1.pf_mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "ab4a25d58c10598e398b579d5d82fa0ec98b16db863ef38cd9f3c9484d9679b2"
+  },
+  "fc_multivariate_cov.call_1.target.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "bc9e5fbc74ad8f2b812d299dd791fd8dd4415d445feac058c0688a2538c82d64"
+  },
+  "fc_multivariate_cov.forecast.json": {
+   "role": "config",
+   "published": true,
+   "note": "the case's horizon, shapes, options, NaN counts and versions",
+   "sha256": "1b0afad3ef535dcb615432222b81eba1599e6b0fa4d635534be0aef71b9445b8"
+  },
+  "fc_multivariate_cov.in_0.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "e0cc5bcbd569378a8a49beecedc6dad2dfc1a8a50d4f08e6d1ef46ce022e4cd0"
+  },
+  "fc_multivariate_cov.in_1.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "a97d722b2740e8acb6be0d75f0ebdab64d3ad8959e5e1454db07f59590639e22"
+  },
+  "fc_multivariate_cov.in_2.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "c4cd1e778a449248184238810a69f2fd665b245bcbe652de2848ea9eb8fa0789"
+  },
+  "fc_multivariate_cov.in_3.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "84afe48389f7b8877214470c2be8c9337d7949ac1358c2a3b81bf5740d0d48a0"
+  },
+  "fc_multivariate_cov.in_4.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "3c3d770f3bfbc0957ef99fb4001f1406d459940fa083384936a0a8c6c3bba798"
+  },
+  "fc_multivariate_cov.in_pf_1.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "fd120e8568407f11fee7a67b1f8d30209fb596e8deaacf48a49f1be827e0b6ad"
+  },
+  "fc_multivariate_cov.in_pf_2.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "4c62ce6674077cd52d600f3fed3529723d93be7ddc8384fa0b4324940a505a46"
+  },
+  "fc_multivariate_cov.in_pf_4.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "ae16b0429a8a6743bd925c3dae921c3b0ec5c23661ef6347457907ce788e1edd"
+  },
+  "fc_multivariate_cov.in_po_0.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "706007ddd4b962de181d82008e77315075fc028c23cc4f7eb83b01a2b287d2bf"
+  },
+  "fc_multivariate_cov.in_po_2.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "86e36872e4777cb0b215c7de1b728319e9b045062f278a1847e621e36ebce320"
+  },
+  "fc_multivariate_cov.out_0.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "257f4e4626af5b3be9f1b6835e1984166731772cdaaacd5882e522255fa6f80f"
+  },
+  "fc_multivariate_cov.out_1.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "0a456f7bc865fed9ebac55423760f5eabe94de01201e3eb559ddbe620442f960"
+  },
+  "fc_multivariate_cov.out_2.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "f06b62dc0866e9f472ca211311a8682ca5c7a89e86281405d343498c4e18a559"
+  },
+  "fc_multivariate_cov.out_3.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "74b0dd6bfc2aff66f709dcfe8935efa69dd81fa6edbcee6c5ccb152e85718582"
+  },
+  "fc_multivariate_cov.out_4.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "c22770f6998b58d8cce18d3d1da6bb274de7f96330739541b92541794cd5dcd1"
+  },
+  "fc_multivariate_cov.point_0.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "91cf96f98f6ca9f3bf2c1e804c68addea4ba585a112afbb357a240f7910ff665"
+  },
+  "fc_multivariate_cov.point_1.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "cdf9a7f4475d9126d51877407f435f103df78b6315e6a42fa8d3b9ce99829e83"
+  },
+  "fc_multivariate_cov.point_2.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "2ec0bf9fa7ac043adaa76694bac3ec163dc046e744cfbbb6b6385331e0e1716e"
+  },
+  "fc_multivariate_cov.point_3.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "7a61292a81103079f0f2defdc5efd70b013d43af6660342d3d79a6f9455977d2"
+  },
+  "fc_multivariate_cov.point_4.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "03b1cdcfd705d6e67022d159f27c17a08d5c72cc02f7cc71eee79d88b1d8014a"
+  },
+  "fd_edge.call_0.mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "1345b51f5fe73376f31715c9ecfc91a7173d4b9040eb8f02f89675ed55345500"
+  },
+  "fd_edge.call_0.out.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "737ae54c969a6975e2158e01971570a5f172f0ec0956cf080ab9e54f8a0b09f2"
+  },
+  "fd_edge.call_0.pf.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "23a547339b85191eb53fd11e094998da7f71ca587f36daeeb17f0b849141c37b"
+  },
+  "fd_edge.call_0.pf_mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "07f9041187db5fbdb518a6f2a59d76ad7af00b589fcc26bd9e9baf751adde633"
+  },
+  "fd_edge.call_0.target.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "d307ed1d1c5066d2186f12dd67dac0c2ca78b3659a47e6e2e70d6e03a5985381"
+  },
+  "fd_edge.forecast.json": {
+   "role": "config",
+   "published": true,
+   "note": "the case's horizon, shapes, options, NaN counts and versions",
+   "sha256": "8e1a22428ecd34c100d3ff90719c828059f45465531945e827b9eccb933c46d3"
+  },
+  "fd_edge.in_0.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "ca89304ebb554b72623a4c6bb882f91b9dd698e4f5f1709341c73dd5727ef39a"
+  },
+  "fd_edge.in_1.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "26b6cd57c09e8777b54b5581b89ca6df158e3a1864b879890a787549e5172290"
+  },
+  "fd_edge.in_2.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "1f1c6b117ea96b90412833fe9f32a36d6aa24e699eef7572d939dda4351f8123"
+  },
+  "fd_edge.in_pf_0.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "c3e3d46994c2f3d0a37b69de3cb0e895848e02570c70d5826a65970fb6c67a5f"
+  },
+  "fd_edge.in_pf_1.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "a0816d82eae5072312993caea62bd7df89e47c0148a00b241703f9e03924a2a0"
+  },
+  "fd_edge.in_pf_2.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "f8913409789f1a9988a601ab4eb91b8d6caf659db417220a0c0f4e70fe334183"
+  },
+  "fd_edge.out_0.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "8bc639de2c6bc131e8808c82f6c571e8da95f5aa104392e2f81514edcf4ab391"
+  },
+  "fd_edge.out_1.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "71588a2c4c7c2d6d7d8b8ddbfd40b7f3d1bfd99fc9672e470a78b5ec39541fd5"
+  },
+  "fd_edge.out_2.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "bea055548cdf7a37d2b2fa35f0b6db6645380d15e3b5b0b49f531132ce86ca7f"
+  },
+  "fd_edge.point_0.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "87f20f2d6df53e7dab87a74775e3d918b84a98d2fcd49ea93e096fcf9acaa0ce"
+  },
+  "fd_edge.point_1.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "e6cf485b590cd194de38b4b08c9162122acedf8dfba890694835d535df4fa40f"
+  },
+  "fd_edge.point_2.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "aa501eceaacf996ca4f58b9836f6f517b34d2905eec66ceaacdacc70bcf5d9c3"
+  },
+  "fe_long.call_0.mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "87e6e73718948bed90bb37d84146553bd79975d4d75d47ffb09aaaa9fb9a5a4a"
+  },
+  "fe_long.call_0.out.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "727dd8ffd0fb9a5cd0009dac98ede80ae1b915fa40c19dd50566aa168ae3c1bd"
+  },
+  "fe_long.call_0.pf.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "29580b89d97e6d22a708ccc9103cd4b921f6f9f540d97d3e9ca428ac2046f975"
+  },
+  "fe_long.call_0.pf_mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "1e2fcda7cf4fd72dcd6d073ba675e73ee78a353464272ec453d0dd17afdebb4a"
+  },
+  "fe_long.call_0.target.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "7ce4713bf3e72a63365f0963808100a9a015fd7d766699e435040de20aef2414"
+  },
+  "fe_long.forecast.json": {
+   "role": "config",
+   "published": true,
+   "note": "the case's horizon, shapes, options, NaN counts and versions",
+   "sha256": "5ddd6d00996de0275a0de5ac7e62efe8dae69580bdd2b028683c5f2060c4ac20"
+  },
+  "fe_long.in_0.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "06f58b9493609cc0e0b9edccd6f23434ea704086e1e6110e68e3ab8e4ad2b5ee"
+  },
+  "fe_long.in_1.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "778484efe7c4dc5a9fa7fd30e7c46e3cf64c1f5d27ef73f30aa4a3cf786a7529"
+  },
+  "fe_long.in_pf_0.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "c94eec5404b5561a39dbbbdf48c529832c36e2c953eedf755256a697e7410c54"
+  },
+  "fe_long.out_0.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "0903b79053d41cd3596973f659fd178fbc9ed7ec0b4dd9759f3b3303fd7c68c3"
+  },
+  "fe_long.out_1.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "29affae10650b1b8ec3170e01259340e8c4ad3e75059ba244b7187a3a84ce9d5"
+  },
+  "fe_long.point_0.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "2c8130a9fd080685f91835f332ed04596833a901594fa55d44030289a5d23649"
+  },
+  "fe_long.point_1.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "65695e385c4d8de1f97160e526b4ddbb1a732c69de19ba942f644dfe22731b48"
+  },
+  "fg_options_cov.call_0.mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "023ebfbb7aa46bb0305cd877809bae834cab9a0aefa5f03c0b796e354fc79f7e"
+  },
+  "fg_options_cov.call_0.out.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "030de12f242b4fc63fe506eb8f4bca78f968fcc88bc4065eefc416141559810f"
+  },
+  "fg_options_cov.call_0.pf.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "a7dc7e083b79b57061e5d78aa54ba103addb3cc77a230126df43fd8c26a5630c"
+  },
+  "fg_options_cov.call_0.pf_mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "dca3db15193baa6fca9e75b8daf521708a9119c132a51a76b6828cbbcb91ba5f"
+  },
+  "fg_options_cov.call_0.po.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "52ba3ddb73534506a306d71ccb7cbd33e5d9a9ab00217194241a39631d6d1283"
+  },
+  "fg_options_cov.call_0.po_mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "404d0d6f0fa9f415f8ca0bdf02c267d059efa9b665ef8b70ffba5f99cc960a1f"
+  },
+  "fg_options_cov.call_0.target.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "a0883760b7f6edc1f0743a45b228810109bf19bec0576c13b59a396ebbc55a64"
+  },
+  "fg_options_cov.call_1.mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "82d8d05812ce3c2675bab01c7c5ccb9818ff08d24ebba4629e18a5120358a811"
+  },
+  "fg_options_cov.call_1.out.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "8df05849d8344edf11e1d3ff2598814891874d1c3e32ca356e913389075bdea3"
+  },
+  "fg_options_cov.call_1.pf.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "8773a8efd7d153871698f69a7253a299613ec07f3be9bab9f6cb1e2bac2a4fd2"
+  },
+  "fg_options_cov.call_1.pf_mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "5c6dd9de2f2e62e9ec1475d6babd396c9bd1ba71848307aa78f0e1456ffd6c18"
+  },
+  "fg_options_cov.call_1.target.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "153a324ee420d76b3b8bd9fc9c906ab30d570fbabe7b3bef5b55acc1ba9027fd"
+  },
+  "fg_options_cov.call_2.mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "e531ae0514d4dbb800fd42917cbd40e180832e14db9204763c438fdb1a5f69df"
+  },
+  "fg_options_cov.call_2.out.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "381b21612fd725a1b1a2e01c541a0af558ae25ccad827a129d69eab4601854b2"
+  },
+  "fg_options_cov.call_2.pf.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "3817cead4b421a656aaa15c6f1975c39ed84470d5f562595f73390b6dcb5d3a8"
+  },
+  "fg_options_cov.call_2.pf_mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "ba10b4d1f88c93755f232a69f8299a1bbf4b6027e14ed445ee37ed46ce8bb37f"
+  },
+  "fg_options_cov.call_2.po.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "746cb4d02b51e8e31e8212c90cf343fe1b68b974a8b8776a92b2676da3a1a0dc"
+  },
+  "fg_options_cov.call_2.po_mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "c82237f9bd1e0dc836c76c249e6413f1f67f98764b8c9093390661f68bd33e84"
+  },
+  "fg_options_cov.call_2.target.npy": {
+   "role": "input",
+   "published": true,
+   "note": "a decode() call TimesFM3Forecaster.predict_batch() made",
+   "sha256": "a7dfb5b856c02ad0e6e8af0b989709cd7397d066c8f19327ba277c81ddfa4570"
+  },
+  "fg_options_cov.forecast.json": {
+   "role": "config",
+   "published": true,
+   "note": "the case's horizon, shapes, options, NaN counts and versions",
+   "sha256": "839e75a0c5f1addc5c66a7329dcc935bc220ad675a2864b86eb043dee3703871"
+  },
+  "fg_options_cov.in_0.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "fb5d253054bef7a5663a7149db95ce87d8b98e7a17311651e7c67e93beb6733d"
+  },
+  "fg_options_cov.in_1.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "6ab855af4acba531b34c84b838cc06fbf02b6ef2a197e516df462cba7080fa83"
+  },
+  "fg_options_cov.in_2.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "61939c65821ef43d65e0996fb8069a4453a5d3d435ec3a0430e83a868a43b72f"
+  },
+  "fg_options_cov.in_3.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "57cf6293011bb2bf02c07edd3c203e1453e51e272f78fea72a25d8ec4c780e51"
+  },
+  "fg_options_cov.in_pf_1.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "e24636456d394189fa58e53f2e414c9a1a1f8a5c8b3ba81c6d8a0901b0ee5c5c"
+  },
+  "fg_options_cov.in_pf_3.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "11de1f9fc3f95b20c31ca80ec937c5615a27e425a5f48b8e53bf55c5b1e14bc1"
+  },
+  "fg_options_cov.in_po_0.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "eb1584db9ce21f4d367084e7e070233bfc29f22b1b0c992b8cb766b84a770ba3"
+  },
+  "fg_options_cov.in_po_3.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "38b4e48a7590507db61f1da144956b5cda228b74a002dce0441876e9e03496a1"
+  },
+  "fg_options_cov.out_0.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "be8538dfbf62f04fcb35f0bdc19bceb5fa6581014e1a92b66c0aa6ff9843d15b"
+  },
+  "fg_options_cov.out_1.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "c61319021fba7861f6d061b2d81a85b175411c4a8a62404ee929f935c3226d2a"
+  },
+  "fg_options_cov.out_2.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "b146e69218683da19e98cc3c6ddb43b9bc41c1236ecf7b8af9e29f867628321d"
+  },
+  "fg_options_cov.out_3.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "6adc2f4a845c39e82c06cfff9f01c35c7c49147da8efd4d57f5b8ade5ede375e"
+  },
+  "fg_options_cov.point_0.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "23946dd4165a97904ce6133bf47a952b6bdc72c06b635397d3a05143ddb5b827"
+  },
+  "fg_options_cov.point_1.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "fdbe9b97da9e7363b908c23934e7440fa578ad4989e7d1d48a6ee0ea87e08b65"
+  },
+  "fg_options_cov.point_2.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "ea296dda7aaaba2708269c936c3790fe96b5f918119c6980f012c9c550e2dc5a"
+  },
+  "fg_options_cov.point_3.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "TimesFM3Forecaster.predict_batch() output (float32 CPU) at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "92103e7fde49854ebafdc652578d1377e22fe61a7c86505aa6957cb7968bcfe1"
+  },
+  "model.safetensors": {
+   "role": "model",
+   "published": true,
+   "note": "the seeded tiny TimesFM 3 (2 layers, d 160, 2 heads of 80)",
+   "sha256": "2c9b5ceb04885e7898785db2c9efba530000faca4df5777ee974053f945a306b"
+  },
+  "off_all.case.json": {
+   "role": "config",
+   "published": true,
+   "note": "the case's horizon, shapes, options, NaN counts and versions",
+   "sha256": "9a1b92aa382509fed770561eebdc86e7558575ef7d39986934952450f090765a"
+  },
+  "off_all.config.json": {
+   "role": "config",
+   "published": true,
+   "note": "TimesFM3Torch.to_dict() of the tiny model with ['use_iterative_cpm_revin', 'use_linear_detrending', 'use_memory_efficient_attention', 'use_stitching', 'use_variate_attention'] off, the rest on",
+   "sha256": "b8447cf093797780372f38b966267f2685ff98b9be0e8936589ec492e29020ed"
+  },
+  "off_all.effective_patch_mask.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "aecc23308a052138fe60caae456dc81f1fd6ceb3af2ccadb4fc092dd99c828fa"
+  },
+  "off_all.f64.fwd_values.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "53922305e32f9f06d815146c40854dc223000a17e03240b99410bd813373d6d7"
+  },
+  "off_all.f64.out.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "d163872e0c04b5d1e6e538a0a11f05d7f5d37754cd72d7723651c5380a67518d"
+  },
+  "off_all.f64.raw_logits.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "f6fd5b05e333c3b5241d25947e32c34c24129f3c2b9d7b67f72b23e4924c95d8"
+  },
+  "off_all.f64.resblock_input.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "4dd2d6901accad47283d9d7dfa066a905068409379811aa03d14bd2a2e774cc5"
+  },
+  "off_all.f64.revin_mean.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "b75cc4206fc5ca40df1df671bc06f75d66685f9802c10949c567132ede7c3131"
+  },
+  "off_all.f64.revin_std.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "acebdc49464dacc87b07f4fa2e2cefffd12d4123c3be6eb8140ef91fad432733"
+  },
+  "off_all.fwd_cpm.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "150879c72bd52201cb9387ea90a3262155756b0b400b0a5558abe7c6a33b4d4a"
+  },
+  "off_all.fwd_masks.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "af64f7b596bab47c46a340d7e41acbe563a4a6e8a58c6553bff00095a5839089"
+  },
+  "off_all.fwd_patch_is_target.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "007fda479c08a407fa77b99f00419b17b3403bfd0fe118c03d15b94b1cc16731"
+  },
+  "off_all.fwd_values.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "88f9db57b0df8af4ea9b0e695cd4ce2950800c6afd9d13f707c8a2a78258d277"
+  },
+  "off_all.in_pf.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "e5b9d2f228249773913e8ea57db497163cd83e47ba1be34363a37c69d5c45f7e"
+  },
+  "off_all.in_pf_mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "1031a23c9f128fa52ed18e10a8ae8bc619d7227477124af7aeb09925fe0ae316"
+  },
+  "off_all.in_po.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "6df87c0a04a8dd45048bc832ba742b8b7335c578a662c7ebbbe9799f49e35db1"
+  },
+  "off_all.in_po_mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "de739a39eab49d2ca66496a99447de9b439d890bbb2a8aa8374230ad6c7f610a"
+  },
+  "off_all.in_target.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "5baf4006ee29816cc6922f337083b0004091b071934db776e089ed05087f096d"
+  },
+  "off_all.in_target_mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "4b87dba962601c0250ffb8431c438ae7cc8eb035b75ab7902c1006a6f1be7568"
+  },
+  "off_all.layer_0.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "80377031ff82dbda304b4d39f081f80a4852a537c4fedd467ed2d35691d3202a"
+  },
+  "off_all.layer_1.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "d43ade8afb5e1b1afebc9a3b0e5ff2360f7876303b9eab958f15f6996648372d"
+  },
+  "off_all.logits.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "a5cb8eb70e952194fc261e74f5aeccfbb0ce291d610c863faab50a64cf4702b7"
+  },
+  "off_all.model.safetensors": {
+   "role": "model",
+   "published": true,
+   "note": "the tiny model's weights without the variate-attention tensors (a model with that switch off has none)",
+   "sha256": "4ab83926d28b12204666f7a9699073e46555a878266b42897b2317dbf556c87e"
+  },
+  "off_all.out.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "df3e23de4b7712bc3d384b2537c43b2320472a501c79db37334d99b444184e96"
+  },
+  "off_all.raw_logits.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "f2c22ea7924c14a4041b6b9fe8cf05681f3448cb7f7b70d9d19b06da2b5e221c"
+  },
+  "off_all.resblock_input.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "89d8f7570e322f7fa5e16ddb9a26c2b7358f62b7b0418c831eb5e6b3e79e3401"
+  },
+  "off_all.revin_mean.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "697967073b174333bbeab138681435b9a1b3a0f986601ba0b302668b20827a53"
+  },
+  "off_all.revin_std.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "25f0a168dcd45296bfe056a481159a9a7ad909c07749011c7afcbf8c0b3ff7b2"
+  },
+  "off_all.transformer_input.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "28c3346e6cdb4a7e47370f6b5f1ecb35a2ae74c3902e8945135d510445c1a72f"
+  },
+  "off_cpm_refine.case.json": {
+   "role": "config",
+   "published": true,
+   "note": "the case's horizon, shapes, options, NaN counts and versions",
+   "sha256": "7df42ee719f031fded43f89b06cf70dfc304980f6a0cd4506f9cc85de76adcb4"
+  },
+  "off_cpm_refine.config.json": {
+   "role": "config",
+   "published": true,
+   "note": "TimesFM3Torch.to_dict() of the tiny model with ['use_iterative_cpm_revin'] off, the rest on",
+   "sha256": "7143e55f60a4a4e8caf420d533e65c506acaa70e7ba9768f15282631431fc128"
+  },
+  "off_cpm_refine.effective_patch_mask.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "3954cbef6991e4f85a43514bea24f780efd5e9d79f0406d05af35b6c1ce11843"
+  },
+  "off_cpm_refine.f64.fwd_values.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "fcbb9e4a353948fe20f2f3f2870499cd87eaf0eb734d3117e8a72ea91e0b980d"
+  },
+  "off_cpm_refine.f64.out.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "79304ab83ecf970d61dfe98bf8c2bf12cd5b81d9b70817b516af124d1e00aa30"
+  },
+  "off_cpm_refine.f64.raw_logits.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "2c27b7c931210b8c3ab381b833bb6d41b6f86a16f23164fd4a7abd2073fb7f7a"
+  },
+  "off_cpm_refine.f64.resblock_input.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "cb39ba5666d39f48c847bf73d91c9bf6aa39535636930b89925da88618d620e4"
+  },
+  "off_cpm_refine.f64.revin_mean.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "890fcc7ab731fdd203e5e10033be0d5e0f3b3f208498e3ef602647c2d6c0c528"
+  },
+  "off_cpm_refine.f64.revin_std.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "b01d598c8dea4232026c8f064fc7d1f2db8ef18431f75900c400e34bb68b7ca8"
+  },
+  "off_cpm_refine.fwd_cpm.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "5e901b231cf2450a29c3783d09f21caf7faa4d37a85501ed91087074edd4e8ed"
+  },
+  "off_cpm_refine.fwd_masks.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "1bd6d2f8984dbcb75207446b255eba7fe46fd8240ff7f4d803c5b8fde6195fd7"
+  },
+  "off_cpm_refine.fwd_patch_is_target.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "cc49e6d1398de95b438fddc766fcdb8b4fa4d731585419c9d430e8278015f0ba"
+  },
+  "off_cpm_refine.fwd_values.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "9c77850b7d1d65d1fa9b45e491ebec0d25a9ce059536a0a355f3593a887767bf"
+  },
+  "off_cpm_refine.in_pf.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "e5b9d2f228249773913e8ea57db497163cd83e47ba1be34363a37c69d5c45f7e"
+  },
+  "off_cpm_refine.in_pf_mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "1031a23c9f128fa52ed18e10a8ae8bc619d7227477124af7aeb09925fe0ae316"
+  },
+  "off_cpm_refine.in_po.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "6df87c0a04a8dd45048bc832ba742b8b7335c578a662c7ebbbe9799f49e35db1"
+  },
+  "off_cpm_refine.in_po_mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "de739a39eab49d2ca66496a99447de9b439d890bbb2a8aa8374230ad6c7f610a"
+  },
+  "off_cpm_refine.in_target.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "5baf4006ee29816cc6922f337083b0004091b071934db776e089ed05087f096d"
+  },
+  "off_cpm_refine.in_target_mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "4b87dba962601c0250ffb8431c438ae7cc8eb035b75ab7902c1006a6f1be7568"
+  },
+  "off_cpm_refine.layer_0.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "d45d9a8b8123595e3264fbce36d911d045311cbb3308f92a07741416c40469b3"
+  },
+  "off_cpm_refine.layer_1.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "4bb7aa8f1b35bbbde333d12a784e2657802f8d1f7778141985b5c9ff24848980"
+  },
+  "off_cpm_refine.logits.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "1ee3822f68ee85ea276254772ee8856e50a7d8f1d19c001a6355567b024ed7c9"
+  },
+  "off_cpm_refine.out.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "96880cf38f37fc93f3ca9897ff65e4e0715c3941851e7a4d0e797f339d4213bd"
+  },
+  "off_cpm_refine.raw_logits.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "aa8ebd1c457614c69d1cff55509717f3cbbd63e0b4b2d85b8b00e0d0f3534ef2"
+  },
+  "off_cpm_refine.resblock_input.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "28f2366d691bdee380515e8be68ce0abbc8438f1187e50d116d82f7070e7206a"
+  },
+  "off_cpm_refine.revin_mean.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "81e42bbb42c2913114d93cfa4f13d6fbf417c4e2621b29e7c1bb060f9067b49f"
+  },
+  "off_cpm_refine.revin_std.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "8fa748f02afe8572a5c020bd121452236b3697e1e9a648c3e949ad3d76a33b18"
+  },
+  "off_cpm_refine.transformer_input.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "84fc77c6320c8ad303501e77cde41d51b052675fccbcf99227c1b3753db02167"
+  },
+  "off_detrending.case.json": {
+   "role": "config",
+   "published": true,
+   "note": "the case's horizon, shapes, options, NaN counts and versions",
+   "sha256": "dc1a9d57914e47f3d2624621fb4369b57df3f54af68b5161a113c79943be9d10"
+  },
+  "off_detrending.config.json": {
+   "role": "config",
+   "published": true,
+   "note": "TimesFM3Torch.to_dict() of the tiny model with ['use_linear_detrending'] off, the rest on",
+   "sha256": "61c3671c52c6cc755a04c8656cec41d90851738a0b5bafbccf19d3eeb99376ab"
+  },
+  "off_detrending.effective_patch_mask.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "3954cbef6991e4f85a43514bea24f780efd5e9d79f0406d05af35b6c1ce11843"
+  },
+  "off_detrending.f64.fwd_values.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "54a92bee17279a40be9491ada4a2df69a314cc29c9b70f5f751ad15a37603e18"
+  },
+  "off_detrending.f64.out.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "6d13b0d9f49fc5751ff720265e991e261f9687dd07a2e51b7cd2761224a56dcc"
+  },
+  "off_detrending.f64.raw_logits.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "b1d2455fefa3821b82f6d04a63bfafa4166639bde40efa28498eae4bcd834c6e"
+  },
+  "off_detrending.f64.resblock_input.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "5428015504d10bb9aed9b02449368a94ecfdd2363bc4a91b0f531d4e8b34ef50"
+  },
+  "off_detrending.f64.revin_mean.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "adf606d1f01ae6c9320d3d23e7cef5e8ede600866d40f7cd57c658f5f86a68de"
+  },
+  "off_detrending.f64.revin_std.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "06df79216c205562f36517d8443b89a10f2cd5ab8ca08b16cffb9d6dbb0fb155"
+  },
+  "off_detrending.fwd_cpm.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "5e901b231cf2450a29c3783d09f21caf7faa4d37a85501ed91087074edd4e8ed"
+  },
+  "off_detrending.fwd_masks.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "1bd6d2f8984dbcb75207446b255eba7fe46fd8240ff7f4d803c5b8fde6195fd7"
+  },
+  "off_detrending.fwd_patch_is_target.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "cc49e6d1398de95b438fddc766fcdb8b4fa4d731585419c9d430e8278015f0ba"
+  },
+  "off_detrending.fwd_values.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "37fced1c9f275dce40c00ac335c5ed8ee665786e05f602d7c4f82f4c60af7fd4"
+  },
+  "off_detrending.in_pf.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "e5b9d2f228249773913e8ea57db497163cd83e47ba1be34363a37c69d5c45f7e"
+  },
+  "off_detrending.in_pf_mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "1031a23c9f128fa52ed18e10a8ae8bc619d7227477124af7aeb09925fe0ae316"
+  },
+  "off_detrending.in_po.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "6df87c0a04a8dd45048bc832ba742b8b7335c578a662c7ebbbe9799f49e35db1"
+  },
+  "off_detrending.in_po_mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "de739a39eab49d2ca66496a99447de9b439d890bbb2a8aa8374230ad6c7f610a"
+  },
+  "off_detrending.in_target.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "5baf4006ee29816cc6922f337083b0004091b071934db776e089ed05087f096d"
+  },
+  "off_detrending.in_target_mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "4b87dba962601c0250ffb8431c438ae7cc8eb035b75ab7902c1006a6f1be7568"
+  },
+  "off_detrending.layer_0.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "bc3a1d942d5683cd4a7505bfc52686ea9bf41ee0b1673e5f76776e6e5b706d42"
+  },
+  "off_detrending.layer_1.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "33a6f65f4143a0d2b8202f7579376f0d1961a355ba38d955dad70846f3b94780"
+  },
+  "off_detrending.logits.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "c7927caf935376c994aaeee608c020ed43de860378f4d0ebc08e85832b453f46"
+  },
+  "off_detrending.out.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "5c14479e841bc0a764fa0cfe7162e561a9ceb4b0783112a5e6cde992c40490e2"
+  },
+  "off_detrending.raw_logits.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "8c2363f0123ef97241dc8249f580440e659cb985ec6ff9852bb89b31d5c5e980"
+  },
+  "off_detrending.resblock_input.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "7252cdf97a38427d57ca5a916d9ab69e24e1295719ab67535b2d529aeaa031a2"
+  },
+  "off_detrending.revin_mean.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "88354e62f2463dad0c04e14154398422d19af53214e238facf6112af77102cbb"
+  },
+  "off_detrending.revin_std.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "adc8be1938c5f51ca75daec6318ef333dc68d9cb30546ff011776a0a49f30f13"
+  },
+  "off_detrending.transformer_input.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "b373cde3127b22556858ebff01fdd0d4e356ff13d597fb807d523bf5cb8e25b8"
+  },
+  "off_mea_scale.case.json": {
+   "role": "config",
+   "published": true,
+   "note": "the case's horizon, shapes, options, NaN counts and versions",
+   "sha256": "9743fb45ae271e8c4dcae3a927fd3951a9323b96c1b6ea080ccc8877ddbb3c4a"
+  },
+  "off_mea_scale.config.json": {
+   "role": "config",
+   "published": true,
+   "note": "TimesFM3Torch.to_dict() of the tiny model with ['use_memory_efficient_attention'] off, the rest on",
+   "sha256": "a347d720d44f20d5bf05e5b695a9a8208c3c280ea9179e0c72627afe96b557be"
+  },
+  "off_mea_scale.effective_patch_mask.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "3954cbef6991e4f85a43514bea24f780efd5e9d79f0406d05af35b6c1ce11843"
+  },
+  "off_mea_scale.f64.fwd_values.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "fcbb9e4a353948fe20f2f3f2870499cd87eaf0eb734d3117e8a72ea91e0b980d"
+  },
+  "off_mea_scale.f64.out.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "0a46f13427c993d88b3f60689357e03898c5f7d0b98bf0a4ee94edbf44b51cf1"
+  },
+  "off_mea_scale.f64.raw_logits.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "049b2c032ea7cafcb428848577bbb32a733713213351ab3586edc3fa927ce9b4"
+  },
+  "off_mea_scale.f64.resblock_input.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "cb39ba5666d39f48c847bf73d91c9bf6aa39535636930b89925da88618d620e4"
+  },
+  "off_mea_scale.f64.revin_mean.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "890fcc7ab731fdd203e5e10033be0d5e0f3b3f208498e3ef602647c2d6c0c528"
+  },
+  "off_mea_scale.f64.revin_std.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "b01d598c8dea4232026c8f064fc7d1f2db8ef18431f75900c400e34bb68b7ca8"
+  },
+  "off_mea_scale.fwd_cpm.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "5e901b231cf2450a29c3783d09f21caf7faa4d37a85501ed91087074edd4e8ed"
+  },
+  "off_mea_scale.fwd_masks.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "1bd6d2f8984dbcb75207446b255eba7fe46fd8240ff7f4d803c5b8fde6195fd7"
+  },
+  "off_mea_scale.fwd_patch_is_target.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "cc49e6d1398de95b438fddc766fcdb8b4fa4d731585419c9d430e8278015f0ba"
+  },
+  "off_mea_scale.fwd_values.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "9c77850b7d1d65d1fa9b45e491ebec0d25a9ce059536a0a355f3593a887767bf"
+  },
+  "off_mea_scale.in_pf.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "e5b9d2f228249773913e8ea57db497163cd83e47ba1be34363a37c69d5c45f7e"
+  },
+  "off_mea_scale.in_pf_mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "1031a23c9f128fa52ed18e10a8ae8bc619d7227477124af7aeb09925fe0ae316"
+  },
+  "off_mea_scale.in_po.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "6df87c0a04a8dd45048bc832ba742b8b7335c578a662c7ebbbe9799f49e35db1"
+  },
+  "off_mea_scale.in_po_mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "de739a39eab49d2ca66496a99447de9b439d890bbb2a8aa8374230ad6c7f610a"
+  },
+  "off_mea_scale.in_target.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "5baf4006ee29816cc6922f337083b0004091b071934db776e089ed05087f096d"
+  },
+  "off_mea_scale.in_target_mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "4b87dba962601c0250ffb8431c438ae7cc8eb035b75ab7902c1006a6f1be7568"
+  },
+  "off_mea_scale.layer_0.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "57349f34c037c613352e31cc87888db463b2d9519c0adeb60d0bc5009fb57eac"
+  },
+  "off_mea_scale.layer_1.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "c15ffa24ecca577aba1ddecd524a59627809df89763e20aea7e1cd138d2e09c8"
+  },
+  "off_mea_scale.logits.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "6fc257f9e9b96044530e18f2e7c7708a86c3eac936b396fbdd71e71316d0781e"
+  },
+  "off_mea_scale.out.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "91b7d3b2abbd18b02f80509ebf077959c95362b351b14a1763d5c014cd183446"
+  },
+  "off_mea_scale.raw_logits.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "68be6cd00faebaab8f483ee8636e115ee55732e118d0ea5ce531abb4deef69d5"
+  },
+  "off_mea_scale.resblock_input.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "28f2366d691bdee380515e8be68ce0abbc8438f1187e50d116d82f7070e7206a"
+  },
+  "off_mea_scale.revin_mean.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "81e42bbb42c2913114d93cfa4f13d6fbf417c4e2621b29e7c1bb060f9067b49f"
+  },
+  "off_mea_scale.revin_std.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "8fa748f02afe8572a5c020bd121452236b3697e1e9a648c3e949ad3d76a33b18"
+  },
+  "off_mea_scale.transformer_input.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "84fc77c6320c8ad303501e77cde41d51b052675fccbcf99227c1b3753db02167"
+  },
+  "off_stitching.case.json": {
+   "role": "config",
+   "published": true,
+   "note": "the case's horizon, shapes, options, NaN counts and versions",
+   "sha256": "811b1d53f7ce5185cefa14c1c6f02c28c211829b1d21b0a33d3432c291b6f2ec"
+  },
+  "off_stitching.config.json": {
+   "role": "config",
+   "published": true,
+   "note": "TimesFM3Torch.to_dict() of the tiny model with ['use_stitching'] off, the rest on",
+   "sha256": "57cc7823bb67bde7cf14f49dcff96449e5d02a9b9acbcb29f48e2d6671d55e50"
+  },
+  "off_stitching.effective_patch_mask.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "53f235a733e9dcd681502bac62b4137622699bc69c1ebc507b07d4903b8b7549"
+  },
+  "off_stitching.f64.fwd_values.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "3c0e53d84926b5d23b5d47791ccc777410e1dd6ead09282b3bfc1dd434c504eb"
+  },
+  "off_stitching.f64.out.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "fc196caabbaeca7cb24cc76c322546281b708232786143ebfc68938e8b6a0071"
+  },
+  "off_stitching.f64.raw_logits.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "d3dafc94f04dd8cbe9f10d1e141edb2bf4f0d0aa89a6a5bf740cfe91088016bc"
+  },
+  "off_stitching.f64.resblock_input.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "bd4ea986516ecb81ea2702a3b78cc4bfbfcb131f960e06d89715e87280cc07fb"
+  },
+  "off_stitching.f64.revin_mean.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "22593d1447df481c3625c0f05e0dc24df0be0cb6c2cd28b1cd9b5d4723cd5712"
+  },
+  "off_stitching.f64.revin_std.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "d312d8157eeede6df4fdf2f85842c0dc5159801010862119720f9f8af0cd4cba"
+  },
+  "off_stitching.fwd_cpm.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "8e3c228db7f4a3aba96fbbcac1805e2c51c8a2892b1b2ee1d71a67df73f1aa15"
+  },
+  "off_stitching.fwd_masks.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "6fc91dee29ace70e873976278417b3fdc82ed04cfd1edb38ca57280dd8c9dbf6"
+  },
+  "off_stitching.fwd_patch_is_target.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "8781ea79c3d095e4064965756509ffa7617476732d364b382240fb0e3b32d32d"
+  },
+  "off_stitching.fwd_values.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "3efdcdc502e16cb31b70ea3a7e4c42a01b57782eda4ab0946a3228aeca080af4"
+  },
+  "off_stitching.in_target.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "45bff6de22b1f45cf23158fd52d710988fd5309ba6f1faf9d37ce218e29ee744"
+  },
+  "off_stitching.in_target_mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "43980298f7ac5cfcc34a8a76f565909bf34f49a1a96c272c25543456e5dcb52f"
+  },
+  "off_stitching.layer_0.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "28fd6213d9abc0a4a757e7d79f5cea536c62b86589cf4646b9ba182910185fa0"
+  },
+  "off_stitching.layer_1.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "f99f52ac9f08cc024cc85d5e761eb911b6c256f579324ee3557f9747d9b18ab6"
+  },
+  "off_stitching.logits.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "c1f4907c8927201820c98a4dd8b3bab816d20b90ab03f2b8e6baf9d9a06c83cb"
+  },
+  "off_stitching.out.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "78fcc4cda1efed6f871b119d2ce9c6a3c6cbd0ab4b5bae7ef5f0835b16f0a9ec"
+  },
+  "off_stitching.raw_logits.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "f3f59da3c7484d8e65ec9f3f4dcf647cfc32f2228dcb3ecd97a421a972bf523b"
+  },
+  "off_stitching.resblock_input.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "4f7a35fcf54cb4d29fdd91c491975bedaccfdfbf95914f3bb5f80ac1c652c560"
+  },
+  "off_stitching.revin_mean.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "f983b2701acc9e09e7f6243f5c02488e8af1c4e264357f89af8221998d3faca3"
+  },
+  "off_stitching.revin_std.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "9168ff6165ca56e975d459105f4b5d4fe90ff0b925a51a85dd4fec2ed41b81dd"
+  },
+  "off_stitching.transformer_input.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "1b17170887998c1381ac3ddd9f5d00d1bccf3c120a8191cd971033101e929908"
+  },
+  "off_variate_attention.case.json": {
+   "role": "config",
+   "published": true,
+   "note": "the case's horizon, shapes, options, NaN counts and versions",
+   "sha256": "349b3a246110121303c4050966e6834bedd1c4d6bd71200858dc259d3b0b6309"
+  },
+  "off_variate_attention.config.json": {
+   "role": "config",
+   "published": true,
+   "note": "TimesFM3Torch.to_dict() of the tiny model with ['use_variate_attention'] off, the rest on",
+   "sha256": "806fe947e1d7ae3eb682714cf31b01bd9b80d23b060bf1f3a85b8e84b47d8687"
+  },
+  "off_variate_attention.effective_patch_mask.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "3954cbef6991e4f85a43514bea24f780efd5e9d79f0406d05af35b6c1ce11843"
+  },
+  "off_variate_attention.f64.fwd_values.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "fcbb9e4a353948fe20f2f3f2870499cd87eaf0eb734d3117e8a72ea91e0b980d"
+  },
+  "off_variate_attention.f64.out.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "608943fc74dfaf21be238c407dd4103a81d6ddb88c7ac9599e736ded6da59b96"
+  },
+  "off_variate_attention.f64.raw_logits.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "c376d615fd2956ef6543c0943851687612d65608709515a5de885b3b969a45db"
+  },
+  "off_variate_attention.f64.resblock_input.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "cb39ba5666d39f48c847bf73d91c9bf6aa39535636930b89925da88618d620e4"
+  },
+  "off_variate_attention.f64.revin_mean.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "890fcc7ab731fdd203e5e10033be0d5e0f3b3f208498e3ef602647c2d6c0c528"
+  },
+  "off_variate_attention.f64.revin_std.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float64 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6 (the model and inputs cast to f64)",
+   "sha256": "b01d598c8dea4232026c8f064fc7d1f2db8ef18431f75900c400e34bb68b7ca8"
+  },
+  "off_variate_attention.fwd_cpm.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "5e901b231cf2450a29c3783d09f21caf7faa4d37a85501ed91087074edd4e8ed"
+  },
+  "off_variate_attention.fwd_masks.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "1bd6d2f8984dbcb75207446b255eba7fe46fd8240ff7f4d803c5b8fde6195fd7"
+  },
+  "off_variate_attention.fwd_patch_is_target.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "cc49e6d1398de95b438fddc766fcdb8b4fa4d731585419c9d430e8278015f0ba"
+  },
+  "off_variate_attention.fwd_values.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "9c77850b7d1d65d1fa9b45e491ebec0d25a9ce059536a0a355f3593a887767bf"
+  },
+  "off_variate_attention.in_pf.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "e5b9d2f228249773913e8ea57db497163cd83e47ba1be34363a37c69d5c45f7e"
+  },
+  "off_variate_attention.in_pf_mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "1031a23c9f128fa52ed18e10a8ae8bc619d7227477124af7aeb09925fe0ae316"
+  },
+  "off_variate_attention.in_po.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "6df87c0a04a8dd45048bc832ba742b8b7335c578a662c7ebbbe9799f49e35db1"
+  },
+  "off_variate_attention.in_po_mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "de739a39eab49d2ca66496a99447de9b439d890bbb2a8aa8374230ad6c7f610a"
+  },
+  "off_variate_attention.in_target.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "5baf4006ee29816cc6922f337083b0004091b071934db776e089ed05087f096d"
+  },
+  "off_variate_attention.in_target_mask.npy": {
+   "role": "input",
+   "published": true,
+   "note": "decode() or predict_batch() input, or the forward() input decode() built",
+   "sha256": "4b87dba962601c0250ffb8431c438ae7cc8eb035b75ab7902c1006a6f1be7568"
+  },
+  "off_variate_attention.layer_0.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "db213e416b95470469a63796ce43226ad4ccc11e67ae83d0322528589d2e06e3"
+  },
+  "off_variate_attention.layer_1.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "c93d1bb70a68deb50cf5072d434798d6d5c493a8c4829e2fdfc40234b9bbadf8"
+  },
+  "off_variate_attention.logits.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "dd1bf74526d0abdb814aebdb3da432238847dc21eb063c699d26fc9f0f758c3d"
+  },
+  "off_variate_attention.model.safetensors": {
+   "role": "model",
+   "published": true,
+   "note": "the tiny model's weights without the variate-attention tensors (a model with that switch off has none)",
+   "sha256": "4ab83926d28b12204666f7a9699073e46555a878266b42897b2317dbf556c87e"
+  },
+  "off_variate_attention.out.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "2491049cab63457745472b74b65e0323332569987b00d44263a7505404e267e4"
+  },
+  "off_variate_attention.raw_logits.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "46e646a5c8b73b64fdfeaa8c22fc027acb8edb897826e41f0c1f0be72be734a3"
+  },
+  "off_variate_attention.resblock_input.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "28f2366d691bdee380515e8be68ce0abbc8438f1187e50d116d82f7070e7206a"
+  },
+  "off_variate_attention.revin_mean.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "81e42bbb42c2913114d93cfa4f13d6fbf417c4e2621b29e7c1bb060f9067b49f"
+  },
+  "off_variate_attention.revin_std.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "8fa748f02afe8572a5c020bd121452236b3697e1e9a648c3e949ad3d76a33b18"
+  },
+  "off_variate_attention.transformer_input.npy": {
+   "role": "golden",
+   "published": true,
+   "note": "float32 CPU forward of upstream timesfm3.torch at 918df02c9d366b2145bc5876135fa2131d3ed2a6",
+   "sha256": "84fc77c6320c8ad303501e77cde41d51b052675fccbcf99227c1b3753db02167"
+  }
+ }
+}
