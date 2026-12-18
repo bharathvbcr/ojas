@@ -195,6 +195,19 @@ class ExternalLaneWriter(unittest.TestCase):
         names = [lane for lane, _, _ in gemm_sweep_mlx.EXTERNAL_LANES]
         self.assertEqual(names, ["mlx-f32", "mlx-bf16", "torch-mps-f32", "torch-mps-bf16"])
 
+    def test_metadata_fields_are_non_empty_and_written_to_external_manifest(self):
+        meta = gemm_sweep_mlx.collect_metadata()
+        for key in ("git_sha", "torch_version", "mlx_version", "macos_version", "device_name"):
+            self.assertIn(key, meta)
+            self.assertIsInstance(meta[key], str)
+            self.assertTrue(meta[key].strip(), f"{key} was empty")
+        write(self.root, [("mlx-f32", exact, "f32")])
+        with open(os.path.join(self.root, "external_lanes.json")) as f:
+            doc = json.load(f)
+        self.assertIn("metadata", doc)
+        for key in ("git_sha", "torch_version", "mlx_version", "macos_version", "device_name"):
+            self.assertTrue(doc["metadata"][key].strip(), f"manifest metadata {key} was empty")
+
 
 class Qwen35GdnPatchLane(unittest.TestCase):
     """`qwen35_gdn_patch_torch.py` without MPS: its arguments, the METRIC lines
@@ -780,6 +793,12 @@ class Embedgemma2TorchMemory(unittest.TestCase):
     def test_the_script_imports_without_sentence_transformers_or_mps(self):
         self.assertTrue(callable(eg2_lane.main))
         self.assertNotIn("sentence_transformers", sys.modules.get("embedgemma2_torch").__dict__)
+
+
+from test_whisper_lanes import (  # noqa: E402, F401
+    WhisperSpreadAndLaneCliTests,
+    WhisperWerAndParityTests,
+)
 
 
 if __name__ == "__main__":

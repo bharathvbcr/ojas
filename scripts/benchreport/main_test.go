@@ -1022,10 +1022,11 @@ const wantSumCancel = 1.0
 func writeCheckDocsRepo(t *testing.T, extra map[string]string) string {
 	t.Helper()
 	files := map[string]string{
-		"README.md":            "# ojas\nClean doc.\n",
-		"ojas-metal/README.md": "# ojas-metal\nClean doc.\n",
-		"docs/status.md":       "# status\nClean doc.\n",
-		"site/index.html":      "<html><body>Clean page</body></html>\n",
+		"README.md":                  "# ojas\nClean doc.\n",
+		"ojas-metal/README.md":       "# ojas-metal\nClean doc.\n",
+		"extensions/tessl/README.md": "# tessl\nClean doc.\n",
+		"docs/status.md":             "# status\nClean doc.\n",
+		"site/index.html":            "<html><body>Clean page</body></html>\n",
 	}
 	for k, v := range extra {
 		files[k] = v
@@ -1135,5 +1136,41 @@ func TestCheckDocsRejectsMissingArtifact(t *testing.T) {
 	var out, errb bytes.Buffer
 	if code := runCheckDocs(dir, &out, &errb); code == 0 {
 		t.Fatalf("exit 0 on missing bench/results directory; want non-zero")
+	}
+}
+
+func TestCheckDocsTesslReadmeLocalFlatResult(t *testing.T) {
+	// Clean subproject-local flat file passes.
+	dir := writeCheckDocsRepo(t, map[string]string{
+		"extensions/tessl/README.md":                                        "Raw file: `bench/results/qwen35_prefill_score_h2h_m5pro.txt`.\n",
+		"extensions/tessl/bench/results/qwen35_prefill_score_h2h_m5pro.txt": "git: abcdef (dirty files: 0)\nscore ok\n",
+	})
+	var out, errb bytes.Buffer
+	if code := runCheckDocs(dir, &out, &errb); code != 0 {
+		t.Fatalf("exit %d on clean tessl local flat result, stderr %q; want 0", code, errb.String())
+	}
+
+	// Missing subproject-local flat file fails.
+	dirMissing := writeCheckDocsRepo(t, map[string]string{
+		"extensions/tessl/README.md": "Raw file: `bench/results/missing_m5pro.txt`.\n",
+	})
+	out.Reset()
+	errb.Reset()
+	if code := runCheckDocs(dirMissing, &out, &errb); code == 0 {
+		t.Fatalf("exit 0 on missing tessl local flat result; want non-zero")
+	}
+
+	// Dirty tree in subproject-local flat file fails.
+	dirDirty := writeCheckDocsRepo(t, map[string]string{
+		"extensions/tessl/README.md":                     "Raw file: `bench/results/dirty_m5pro.txt`.\n",
+		"extensions/tessl/bench/results/dirty_m5pro.txt": "git: abcdef (dirty files: 3)\n",
+	})
+	out.Reset()
+	errb.Reset()
+	if code := runCheckDocs(dirDirty, &out, &errb); code == 0 {
+		t.Fatalf("exit 0 on dirty tessl local flat result; want non-zero")
+	}
+	if !strings.Contains(errb.String(), "dirty git tree (dirty files: 3)") {
+		t.Errorf("stderr %q does not mention dirty git tree", errb.String())
 	}
 }
