@@ -637,6 +637,9 @@ enum Rec<B: Backend> {
         weight: Option<Tensor>,
         mask: Option<Tensor>,
     },
+    LogSigmoid {
+        x: usize,
+    },
     KlDiv {
         log_probs: usize,
         targets: usize,
@@ -1177,6 +1180,7 @@ impl<B: Backend> Clone for Rec<B> {
                 weight: weight.clone(),
                 mask: mask.clone(),
             },
+            Rec::LogSigmoid { x } => Rec::LogSigmoid { x: *x },
             Rec::KlDiv { log_probs, targets } => Rec::KlDiv {
                 log_probs: *log_probs,
                 targets: *targets,
@@ -1617,6 +1621,7 @@ impl<B: Backend> Rec<B> {
                 weight,
                 mask,
             },
+            Rec::LogSigmoid { x } => Rec::LogSigmoid { x: m(x) },
             Rec::KlDiv { log_probs, targets } => Rec::KlDiv {
                 log_probs: m(log_probs),
                 targets: m(targets),
@@ -2954,6 +2959,13 @@ impl<B: Backend> Tape<B> {
         })
     }
 
+    /// Elementwise numerically stable `log(sigmoid(x))`
+    /// ([`ojas_core::BackendModule::log_sigmoid_forward`]).
+    pub fn log_sigmoid(&mut self, x: Var) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::log_sigmoid")?;
+        self.record(Rec::LogSigmoid { x })
+    }
+
     /// Scalar `[1]` Kullback-Leibler divergence loss ([`ojas_core::BackendModule::kl_div_forward`]).
     pub fn kl_div(&mut self, log_probs: Var, targets: Var) -> Result<Var, OjasError> {
         let log_probs = self.index(log_probs, "Tape::kl_div")?;
@@ -3782,6 +3794,7 @@ impl<B: Backend> Tape<B> {
                     },
                 )
             }
+            Rec::LogSigmoid { x } => (be.log_sigmoid_forward(&v[x])?, rec),
             Rec::KlDiv { log_probs, targets } => {
                 (be.kl_div_forward(&v[log_probs], &v[targets])?, rec)
             }
@@ -5472,6 +5485,11 @@ impl<B: Backend> Tape<B> {
                     opts,
                 )?;
                 self.acc(logits, gx)
+            }
+            Rec::LogSigmoid { x } => {
+                let xv = self.values[x].clone();
+                let gx = self.backend.log_sigmoid_backward(&xv, grad)?;
+                self.acc(x, gx)
             }
             Rec::KlDiv { log_probs, targets } => {
                 require_scalar(grad)?;

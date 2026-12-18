@@ -2328,6 +2328,8 @@ impl Worker {
             } => {
                 self.gen_max_scaled_loss_reduce(op, partial_kernel, loss_kind, pred, target, extra)
             }
+            Cmd::LogSigmoidFwd { input } => self.log_sigmoid_fwd(input),
+            Cmd::LogSigmoidBwd { input, grad_output } => self.log_sigmoid_bwd(input, grad_output),
             Cmd::GenLogSoftmax {
                 op,
                 kernel,
@@ -4868,6 +4870,25 @@ impl Worker {
         Ok(self.keep(vec![out]))
     }
 
+    fn log_sigmoid_fwd(&mut self, input: Arg) -> Res<Reply> {
+        const OP: &str = "log_sigmoid_forward";
+        let xv = self.view(input)?;
+        if xv.n == 0 {
+            return Err(metal_err(format!("{OP}: invalid tensor length")));
+        }
+        let n = xv.n;
+        let n_u32 = u32::try_from(n).map_err(|_| metal_err(format!("{OP}: extent exceeds u32")))?;
+        let out = self.fresh(n)?;
+        let st = self.status(OP)?;
+        self.k1("tessl_log_sigmoid_fwd", n, |bd| {
+            bind(bd, &xv, 0);
+            bind(bd, &out, 1);
+            bind_st(bd, &st, 2);
+            set_u32(bd, n_u32, 3);
+        })?;
+        Ok(self.keep(vec![out]))
+    }
+
     fn gen_log_softmax(
         &mut self,
         op: &'static str,
@@ -4939,6 +4960,26 @@ impl Worker {
             bind_st(bd, &st, 2);
             set_u32(bd, chunks_u32, 3);
             set_f32(bd, valid as f32, 4);
+        })?;
+        Ok(self.keep(vec![out]))
+    }
+
+    fn log_sigmoid_bwd(&mut self, input: Arg, grad_output: Arg) -> Res<Reply> {
+        const OP: &str = "log_sigmoid_backward";
+        let (xv, gv) = (self.view(input)?, self.view(grad_output)?);
+        if xv.n != gv.n || xv.n == 0 {
+            return Err(metal_err(format!("{OP}: invalid tensor length")));
+        }
+        let n = xv.n;
+        let n_u32 = u32::try_from(n).map_err(|_| metal_err(format!("{OP}: extent exceeds u32")))?;
+        let out = self.fresh(n)?;
+        let st = self.status(OP)?;
+        self.k1("tessl_log_sigmoid_bwd", n, |bd| {
+            bind(bd, &xv, 0);
+            bind(bd, &gv, 1);
+            bind(bd, &out, 2);
+            bind_st(bd, &st, 3);
+            set_u32(bd, n_u32, 4);
         })?;
         Ok(self.keep(vec![out]))
     }
@@ -5165,6 +5206,7 @@ impl Worker {
         }
         Ok(self.keep(vec![out]))
     }
+
     /// `concat`: one `ojas_concat_part` per input, each writing its rows
     /// into the output at its offset along the axis. Each input is scanned
     /// by its kernel.

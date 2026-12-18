@@ -262,3 +262,47 @@ fn regression_losses_pass_f64_central_diff_gradcheck() {
         gradients_match(&gp, &numeric, 1e-4, 1e-4).unwrap();
     }
 }
+
+#[test]
+fn log_sigmoid_passes_gradcheck_and_matches_manual_backward() {
+    use ojas_core::BackendModule;
+
+    let b = Budget::new(4 << 20);
+    let logits_data = [-2.1f32, -0.4, 0.3, 1.5, -0.8, 2.2];
+    let upstream_data = [0.6f32, -0.8, 1.1, 0.4, -0.5, 0.9];
+
+    let mut t = tape();
+    let xv = t
+        .leaf(Tensor::from_f32(&logits_data, &[2, 3], &b).unwrap())
+        .unwrap();
+    let u = t
+        .frozen_leaf(Tensor::from_f32(&upstream_data, &[2, 3], &b).unwrap())
+        .unwrap();
+    let y = t.log_sigmoid(xv).unwrap();
+    let weighted = t.mul(y, u).unwrap();
+    let s0 = t.reduce_sum(weighted, 1).unwrap();
+    let loss = t.reduce_sum(s0, 0).unwrap();
+    t.backward(loss).unwrap();
+    let analytical = t.grad(xv).unwrap().present().unwrap().to_f32_vec().unwrap();
+
+    let cpu = CpuBackend::new(Budget::new(4 << 20));
+    let xt = Tensor::from_f32(&logits_data, &[2, 3], &b).unwrap();
+    let ut = Tensor::from_f32(&upstream_data, &[2, 3], &b).unwrap();
+    let manual = cpu
+        .log_sigmoid_backward(&xt, &ut)
+        .unwrap()
+        .to_f32_vec()
+        .unwrap();
+    assert_eq!(analytical, manual, "log_sigmoid tape != manual");
+
+    let x64: Vec<f64> = logits_data.iter().map(|&v| f64::from(v)).collect();
+    let numeric = central_diff(&x64, 1e-6, |pt| {
+        Ok(pt
+            .iter()
+            .zip(&upstream_data)
+            .map(|(&x, &u)| (x.min(0.0) - (-x.abs()).exp().ln_1p()) * f64::from(u))
+            .sum())
+    })
+    .unwrap();
+    gradients_match(&analytical, &numeric, 1e-4, 1e-4).unwrap();
+}

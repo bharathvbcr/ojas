@@ -320,6 +320,8 @@ fn invoke_op<B: Backend + ?Sized>(
         "bce_with_logits_with_opts_backward" => b
             .bce_with_logits_with_opts_backward(dev_t, dev_t, None, ojas_core::BceOpts::default())
             .map(|_| ()),
+        "log_sigmoid_forward" => b.log_sigmoid_forward(dev_t).map(|_| ()),
+        "log_sigmoid_backward" => b.log_sigmoid_backward(dev_t, dev_t).map(|_| ()),
         "kl_div_forward" => b.kl_div_forward(dev_t, dev_t).map(|_| ()),
         "kl_div_backward" => b.kl_div_backward(dev_t, dev_t).map(|_| ()),
         "nll_loss_forward" => b.nll_loss_forward(dev_t, dev_t, None).map(|_| ()),

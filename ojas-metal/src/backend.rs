@@ -121,18 +121,18 @@ use ojas_core::shapes::{
     huber_loss_forward_dims, kv_cache_write_dims, l1_loss_backward_dims, l1_loss_forward_dims,
     layer_norm_forward_dims, linear_backward_dims, linear_backward_weight_dims,
     linear_bias_forward_dims, linear_ce_dims, linear_forward_dims, log_backward_dims,
-    log_forward_dims, mse_loss_backward_dims, mse_loss_forward_dims, mul_backward_dims,
-    mul_forward_dims, muon_ns5_step_dims, per_head_sigmoid_gate_backward_dims,
-    per_head_sigmoid_gate_forward_dims, permute_dims, pow_backward_dims, pow_forward_dims,
-    relu_forward_dims, residual_add_backward_dims, residual_add_forward_dims,
-    rms_norm_backward_dims, rms_norm_forward_dims, rms_qk_norm_backward_dims,
-    rms_qk_norm_forward_dims, rms_qkv_norm_forward_dims, rope_half_split_backward_dims,
-    rope_half_split_forward_dims, rope_partial_backward_dims, rope_partial_forward_dims,
-    scale_forward_dims, sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims,
-    silu_forward_dims, slice_dims, softmax_forward_dims, sqrt_backward_dims, sqrt_forward_dims,
-    sub_backward_dims, sub_forward_dims, topk_rows_dims, value_residual_blend_backward_dims,
-    value_residual_blend_forward_dims, AttentionDims, BroadcastDims, Conv1dDims, GateDims, GdnDims,
-    PartialRopeDims, RmsDims, RopeDims, SdpaDims,
+    log_forward_dims, log_sigmoid_backward_dims, log_sigmoid_forward_dims, mse_loss_backward_dims,
+    mse_loss_forward_dims, mul_backward_dims, mul_forward_dims, muon_ns5_step_dims,
+    per_head_sigmoid_gate_backward_dims, per_head_sigmoid_gate_forward_dims, permute_dims,
+    pow_backward_dims, pow_forward_dims, relu_forward_dims, residual_add_backward_dims,
+    residual_add_forward_dims, rms_norm_backward_dims, rms_norm_forward_dims,
+    rms_qk_norm_backward_dims, rms_qk_norm_forward_dims, rms_qkv_norm_forward_dims,
+    rope_half_split_backward_dims, rope_half_split_forward_dims, rope_partial_backward_dims,
+    rope_partial_forward_dims, scale_forward_dims, sigmoid_backward_dims, sigmoid_forward_dims,
+    silu_backward_dims, silu_forward_dims, slice_dims, softmax_forward_dims, sqrt_backward_dims,
+    sqrt_forward_dims, sub_backward_dims, sub_forward_dims, topk_rows_dims,
+    value_residual_blend_backward_dims, value_residual_blend_forward_dims, AttentionDims,
+    BroadcastDims, Conv1dDims, GateDims, GdnDims, PartialRopeDims, RmsDims, RopeDims, SdpaDims,
 };
 use ojas_core::spatial::{
     conv2d_forward_dims, conv_transpose2d_forward_dims, interpolate_bilinear_forward_dims,
@@ -512,6 +512,8 @@ pub const METAL_SUPPORTED_OPS: &[&str] = &[
     "l1_loss_backward",
     "huber_loss_forward",
     "huber_loss_backward",
+    "log_sigmoid_forward",
+    "log_sigmoid_backward",
     "bce_loss_forward",
     "bce_loss_backward",
     "bce_loss_with_opts_forward",
@@ -5745,6 +5747,34 @@ impl BackendModule for MetalBackend {
         )
     }
 
+    fn log_sigmoid_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("log_sigmoid_forward")?;
+        const OP: &str = "log_sigmoid_forward";
+        log_sigmoid_forward_dims(input)?;
+        let x = self.f32(OP, input)?;
+        self.one(OP, input.shape(), 0, Cmd::LogSigmoidFwd { input: x })
+    }
+
+    fn log_sigmoid_backward(
+        &self,
+        input: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("log_sigmoid_backward")?;
+        const OP: &str = "log_sigmoid_backward";
+        log_sigmoid_backward_dims(input, grad_output)?;
+        let (x, g) = (self.f32(OP, input)?, self.f32(OP, grad_output)?);
+        self.one(
+            OP,
+            input.shape(),
+            0,
+            Cmd::LogSigmoidBwd {
+                input: x,
+                grad_output: g,
+            },
+        )
+    }
+
     fn bce_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
         self.refuse_non_exact("bce_loss_forward")?;
         const OP: &str = "bce_loss_forward";
@@ -10029,6 +10059,11 @@ mod portable_tests {
         check(
             "huber_loss_backward",
             b.huber_loss_backward(&t, &t, 1.0).map(drop),
+        );
+        check("log_sigmoid_forward", b.log_sigmoid_forward(&t).map(drop));
+        check(
+            "log_sigmoid_backward",
+            b.log_sigmoid_backward(&t, &t).map(drop),
         );
         check("log_softmax_forward", b.log_softmax_forward(&t).map(drop));
         check(

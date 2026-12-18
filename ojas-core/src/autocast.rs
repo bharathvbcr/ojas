@@ -911,6 +911,8 @@ pub const SAM_AUTOCAST_POLICY: &[(&str, AutocastClass)] = &[
         "bce_with_logits_with_opts_backward",
         AutocastClass::Reduction,
     ),
+    ("log_sigmoid_forward", AutocastClass::Reduction),
+    ("log_sigmoid_backward", AutocastClass::Reduction),
     ("kl_div_forward", AutocastClass::Reduction),
     ("kl_div_backward", AutocastClass::Reduction),
     ("nll_loss_forward", AutocastClass::Reduction),
@@ -1264,6 +1266,8 @@ pub const AUTOCAST_DTYPE_BOUNDARY_POLICY: &[(&str, AutocastDtypeBoundary)] = &[
         "bce_with_logits_backward",
         AutocastDtypeBoundary::F32Boundary,
     ),
+    ("log_sigmoid_forward", AutocastDtypeBoundary::F32Boundary),
+    ("log_sigmoid_backward", AutocastDtypeBoundary::F32Boundary),
     ("kl_div_forward", AutocastDtypeBoundary::F32Boundary),
     ("kl_div_backward", AutocastDtypeBoundary::F32Boundary),
     ("nll_loss_forward", AutocastDtypeBoundary::F32Boundary),
@@ -4721,6 +4725,25 @@ impl<B: Backend> BackendModule for Autocast<B> {
         Ok(self.keep_f32(out))
     }
 
+    fn log_sigmoid_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let input = self.ensure_f32(input)?;
+        let out = self.inner.log_sigmoid_forward(&input)?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn log_sigmoid_backward(
+        &self,
+        input: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let input = self.ensure_f32(input)?;
+        let grad_output = self.ensure_f32(grad_output)?;
+        let out = self.inner.log_sigmoid_backward(&input, &grad_output)?;
+        Ok(self.keep_f32(out))
+    }
+
     fn kl_div_forward(&self, log_probs: &Tensor, targets: &Tensor) -> Result<Tensor, OjasError> {
         self.pass()?;
         let log_probs = self.ensure_f32(log_probs)?;
@@ -7283,6 +7306,28 @@ mod tests {
             )
         }
 
+        fn log_sigmoid_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "log_sigmoid_forward",
+                &[input],
+                input.shape(),
+                self.budget(),
+            )
+        }
+
+        fn log_sigmoid_backward(
+            &self,
+            input: &Tensor,
+            grad_output: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "log_sigmoid_backward",
+                &[input, grad_output],
+                input.shape(),
+                self.budget(),
+            )
+        }
+
         fn kl_div_forward(
             &self,
             log_probs: &Tensor,
@@ -9767,6 +9812,8 @@ mod tests {
                 None,
                 crate::BceOpts::default(),
             )?],
+            "log_sigmoid_forward" => vec![ac.log_sigmoid_forward(half_a)?],
+            "log_sigmoid_backward" => vec![ac.log_sigmoid_backward(half_a, half_b)?],
             "kl_div_forward" => vec![ac.kl_div_forward(half_a, half_b)?],
             "kl_div_backward" => vec![ac.kl_div_backward(half_a, half_b)?],
             "nll_loss_forward" => vec![ac.nll_loss_forward(half_a, u32_ids, None)?],
