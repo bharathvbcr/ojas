@@ -402,6 +402,14 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         GridKind::Folded("workgroup row >= word 0 (rows)"),
     ),
     (
+        "log_sigmoid_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "log_sigmoid_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
         "lce_stats",
         GridKind::Folded("workgroup row >= word 0 (tile rows)"),
     ),
@@ -1053,20 +1061,24 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         GridKind::Folded("lane i >= word 0 (elements)"),
     ),
     (
-        "gen_log_sigmoid_fwd",
-        GridKind::Folded("lane i >= word 0 (elements)"),
-    ),
-    (
-        "gen_log_sigmoid_bwd",
-        GridKind::Folded("lane i >= word 0 (elements)"),
-    ),
-    (
         "gen_softplus_fwd",
         GridKind::Folded("lane i >= word 0 (elements)"),
     ),
     (
         "gen_softplus_bwd",
         GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_diff_max_partial",
+        GridKind::Folded("workgroup group >= chunks_of(word 0, GEN_CHUNK)"),
+    ),
+    (
+        "gen_diff_max_finish",
+        GridKind::Single("one workgroup, (1, 1, 1)"),
+    ),
+    (
+        "gen_reduce_max_scaled_finish",
+        GridKind::Single("one workgroup, (1, 1, 1)"),
     ),
     (
         "gen_reduce_mean_finish",

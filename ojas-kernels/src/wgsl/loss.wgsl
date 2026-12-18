@@ -388,3 +388,46 @@ fn lce_grad(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: 
     report(grad);
     y0[i] = grad;
 }
+
+// ============================================================================
+// Elementwise log_sigmoid
+// ============================================================================
+
+// Elementwise log_sigmoid forward: x0 = input, y0 = out.
+// Words: 0 n.
+@compute @workgroup_size(256, 1, 1)
+fn log_sigmoid_fwd(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let i = flat_group(wg, nwg) * 256u + lid.x;
+    if (i >= pw(0u)) { return; }
+    let x = x0[i];
+    report(x);
+    let out = min(x, 0.0) - log1p_small(exp(-abs(x)));
+    report(out);
+    y0[i] = out;
+}
+
+// Elementwise log_sigmoid backward: x0 = input, x1 = grad_output, y0 = grad_input.
+// Words: 0 n.
+@compute @workgroup_size(256, 1, 1)
+fn log_sigmoid_bwd(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let i = flat_group(wg, nwg) * 256u + lid.x;
+    if (i >= pw(0u)) { return; }
+    let x = x0[i];
+    let g = x1[i];
+    report(x);
+    report(g);
+    let e = exp(-abs(x));
+    let inv = 1.0 / (1.0 + e);
+    let sig_neg = select(inv, e * inv, x >= 0.0);
+    let out = g * sig_neg;
+    report(out);
+    y0[i] = out;
+}

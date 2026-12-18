@@ -3,7 +3,7 @@
 //! `Tape::log_sigmoid`, `Tape::softplus`, and `Tape::sequence_log_probs`.
 
 use ojas_autograd::{central_diff, gradients_match, Tape, Var};
-use ojas_core::{Backend, BackendFloat, Budget, DType, Numerics, OjasError, Tensor};
+use ojas_core::{Backend, BackendFloat, BackendModule, Budget, DType, Numerics, OjasError, Tensor};
 use ojas_cpu::CpuBackend;
 
 fn cpu_exact(threads: usize) -> CpuBackend {

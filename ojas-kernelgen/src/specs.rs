@@ -10,7 +10,8 @@
 use crate::ir::{
     binary, check_finite, f32_lit, let_bool, let_f32, let_wide, load, nan_f32, narrow, param,
     param_f32, param_u32, read_f32, select, store, unary, var, wide_lit, widen, write_f32,
-    BinaryOp, BroadcastOp, Expr, KernelKind, KernelSpec, ReduceKind, TargetMask, UnaryOp,
+    BinaryOp, BroadcastOp, Expr, KernelKind, KernelSpec, ReduceKind, ScaledLossKind, TargetMask,
+    UnaryOp,
 };
 
 /// Returns all kernel specifications in canonical deterministic order.
@@ -442,15 +443,8 @@ pub fn shared_specs() -> Vec<KernelSpec> {
             doc: "Mean squared error loss reduction: mean((pred - target)^2).",
             buffers: vec![read_f32("x0"), read_f32("x1"), write_f32("y0")],
             params: vec![],
-            kind: KernelKind::BlockReduceMean {
-                map_stmts: vec![
-                    let_f32("p", load("x0")),
-                    let_f32("t", load("x1")),
-                    check_finite(var("p")),
-                    check_finite(var("t")),
-                    let_f32("d", binary(Sub, var("p"), var("t"))),
-                ],
-                term: binary(Mul, var("d"), var("d")),
+            kind: KernelKind::BlockReduceMaxScaledMean {
+                loss: ScaledLossKind::Mse,
             },
             targets: TargetMask::ALL,
         },
@@ -467,9 +461,19 @@ pub fn shared_specs() -> Vec<KernelSpec> {
                     let_f32("t", load("x1")),
                     check_finite(var("p")),
                     check_finite(var("t")),
+                    let_f32("d", binary(Sub, var("p"), var("t"))),
+                    let_f32("s", param("scale")),
                     store(
                         "y0",
-                        binary(Mul, param("scale"), binary(Sub, var("p"), var("t"))),
+                        select(
+                            unary(IsFinite, var("d")),
+                            binary(Mul, var("s"), var("d")),
+                            binary(
+                                Sub,
+                                binary(Mul, var("s"), var("p")),
+                                binary(Mul, var("s"), var("t")),
+                            ),
+                        ),
                     ),
                 ],
             },
@@ -482,14 +486,8 @@ pub fn shared_specs() -> Vec<KernelSpec> {
             doc: "Mean absolute error loss reduction: mean(|pred - target|).",
             buffers: vec![read_f32("x0"), read_f32("x1"), write_f32("y0")],
             params: vec![],
-            kind: KernelKind::BlockReduceMean {
-                map_stmts: vec![
-                    let_f32("p", load("x0")),
-                    let_f32("t", load("x1")),
-                    check_finite(var("p")),
-                    check_finite(var("t")),
-                ],
-                term: unary(Abs, binary(Sub, var("p"), var("t"))),
+            kind: KernelKind::BlockReduceMaxScaledMean {
+                loss: ScaledLossKind::L1,
             },
             targets: TargetMask::ALL,
         },
@@ -532,24 +530,8 @@ pub fn shared_specs() -> Vec<KernelSpec> {
             doc: "Huber loss reduction with threshold delta > 0.",
             buffers: vec![read_f32("x0"), read_f32("x1"), write_f32("y0")],
             params: vec![param_f32("delta")],
-            kind: KernelKind::BlockReduceMean {
-                map_stmts: vec![
-                    let_f32("p", load("x0")),
-                    let_f32("t", load("x1")),
-                    check_finite(var("p")),
-                    check_finite(var("t")),
-                    let_f32("a", unary(Abs, binary(Sub, var("p"), var("t")))),
-                    let_f32("dd", param("delta")),
-                ],
-                term: select(
-                    binary(Le, var("a"), var("dd")),
-                    binary(Mul, f32_lit(0.5), binary(Mul, var("a"), var("a"))),
-                    binary(
-                        Mul,
-                        var("dd"),
-                        binary(Sub, var("a"), binary(Mul, f32_lit(0.5), var("dd"))),
-                    ),
-                ),
+            kind: KernelKind::BlockReduceMaxScaledMean {
+                loss: ScaledLossKind::Huber,
             },
             targets: TargetMask::ALL,
         },
@@ -937,69 +919,7 @@ pub fn shared_specs() -> Vec<KernelSpec> {
             kind: KernelKind::NllLossBackward,
             targets: TargetMask::ALL,
         },
-        // 35. log_sigmoid_forward: y0 = log(sigmoid(x)) via stable Sterbenz log1p(exp(-|x|))
-        KernelSpec {
-            op_name: "log_sigmoid_forward",
-            kernel_name: "log_sigmoid_fwd",
-            doc: "Numerically stable elementwise log(sigmoid(x)).",
-            buffers: vec![read_f32("x0"), write_f32("y0")],
-            params: vec![],
-            kind: KernelKind::Elementwise {
-                stmts: vec![
-                    let_f32("x", load("x0")),
-                    check_finite(var("x")),
-                    let_f32("u", unary(Exp, unary(Neg, unary(Abs, var("x"))))),
-                    let_f32("s", binary(Add, f32_lit(1.0), var("u"))),
-                    let_f32("d", binary(Sub, var("s"), f32_lit(1.0))),
-                    let_f32(
-                        "lp",
-                        select(
-                            binary(Eq, var("d"), f32_lit(0.0)),
-                            var("u"),
-                            binary(Mul, var("u"), binary(Div, unary(Log, var("s")), var("d"))),
-                        ),
-                    ),
-                    store(
-                        "y0",
-                        select(
-                            binary(Ge, var("x"), f32_lit(0.0)),
-                            unary(Neg, var("lp")),
-                            binary(Sub, var("x"), var("lp")),
-                        ),
-                    ),
-                ],
-            },
-            targets: TargetMask::ALL,
-        },
-        // 36. log_sigmoid_backward: y0 = g * sigmoid(-x)
-        KernelSpec {
-            op_name: "log_sigmoid_backward",
-            kernel_name: "log_sigmoid_bwd",
-            doc: "Log-sigmoid backward: dx = g * sigmoid(-x).",
-            buffers: vec![read_f32("x0"), read_f32("x1"), write_f32("y0")],
-            params: vec![],
-            kind: KernelKind::Elementwise {
-                stmts: vec![
-                    let_f32("x", load("x0")),
-                    let_f32("g", load("x1")),
-                    check_finite(var("x")),
-                    check_finite(var("g")),
-                    let_f32("u", unary(Exp, unary(Neg, unary(Abs, var("x"))))),
-                    let_f32("denom", binary(Add, f32_lit(1.0), var("u"))),
-                    let_f32(
-                        "s_neg",
-                        select(
-                            binary(Ge, var("x"), f32_lit(0.0)),
-                            binary(Div, var("u"), var("denom")),
-                            binary(Div, f32_lit(1.0), var("denom")),
-                        ),
-                    ),
-                    store("y0", binary(Mul, var("g"), var("s_neg"))),
-                ],
-            },
-            targets: TargetMask::ALL,
-        },
-        // 37. softplus_forward: y0 = log(1 + exp(x)) via stable Sterbenz log1p(exp(-|x|))
+        // 35. softplus_forward: y0 = log(1 + exp(x)) via stable Sterbenz log1p(exp(-|x|))
         KernelSpec {
             op_name: "softplus_forward",
             kernel_name: "softplus_fwd",

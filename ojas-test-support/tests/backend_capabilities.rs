@@ -302,8 +302,6 @@ fn invoke_op<B: Backend + ?Sized>(
         "reduce_min_backward" => b.reduce_min_backward(dev_t, dev_t, 0).map(|_| ()),
         "log_softmax_forward" => b.log_softmax_forward(dev_t).map(|_| ()),
         "log_softmax_backward" => b.log_softmax_backward(dev_t, dev_t).map(|_| ()),
-        "log_sigmoid_forward" => b.log_sigmoid_forward(dev_t).map(|_| ()),
-        "log_sigmoid_backward" => b.log_sigmoid_backward(dev_t, dev_t).map(|_| ()),
         "softplus_forward" => b.softplus_forward(dev_t).map(|_| ()),
         "softplus_backward" => b.softplus_backward(dev_t, dev_t).map(|_| ()),
         "sequence_log_probs_forward" => {
@@ -330,6 +328,8 @@ fn invoke_op<B: Backend + ?Sized>(
         "bce_with_logits_with_opts_backward" => b
             .bce_with_logits_with_opts_backward(dev_t, dev_t, None, ojas_core::BceOpts::default())
             .map(|_| ()),
+        "log_sigmoid_forward" => b.log_sigmoid_forward(dev_t).map(|_| ()),
+        "log_sigmoid_backward" => b.log_sigmoid_backward(dev_t, dev_t).map(|_| ()),
         "kl_div_forward" => b.kl_div_forward(dev_t, dev_t).map(|_| ()),
         "kl_div_backward" => b.kl_div_backward(dev_t, dev_t).map(|_| ()),
         "nll_loss_forward" => b.nll_loss_forward(dev_t, dev_t, None).map(|_| ()),
@@ -423,6 +423,9 @@ fn invoke_op<B: Backend + ?Sized>(
             .map(|_| ()),
         "cached_attention_forward" => b
             .cached_attention_forward(dev_t, dev_t, dev_t, 1, None)
+            .map(|_| ()),
+        "cached_attention_masked_forward" => b
+            .cached_attention_masked_forward(dev_t, dev_t, dev_t, 1, None, None)
             .map(|_| ()),
         "cached_attention_forward_with_bias" => b
             .cached_attention_forward_with_bias(dev_t, dev_t, dev_t, 1, None, None, false)

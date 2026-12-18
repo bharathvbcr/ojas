@@ -10,7 +10,7 @@
 mod qwen35_common;
 
 use ojas_autograd::Tape;
-use ojas_core::{DType, Tensor};
+use ojas_core::Tensor;
 use ojas_io::sha256::open_sha256_hex;
 use ojas_model::qwen35::adapters::BaseIdentity;
 use ojas_model::qwen35::{
@@ -274,24 +274,14 @@ fn open_provider(
 ) -> TapeStepProvider<ojas_cpu::CpuBackend> {
     let base_file = "model.safetensors";
     let sha = open_sha256_hex(&dir().join(base_file)).unwrap().1;
-    let base_id = BaseIdentity {
-        file_name: base_file.to_string(),
-        sha256: sha,
-        shards: Vec::new(),
-        quantizer: None,
-    };
-    let open_cfg = OpenConfig {
-        spec: s,
-        prefix: PREFIX.to_string(),
-        base_path: dir().join(base_file),
-        base_file: None,
+    let base_id = BaseIdentity::single(base_file.to_string(), sha, None);
+    let open_cfg = OpenConfig::new(
+        s,
+        PREFIX.to_string(),
+        dir().join(base_file),
         base_id,
-        linears: DType::F32,
-        table: DType::F32,
         widest,
-        chunk: DEFAULT_CE_CHUNK,
-        activations: ActivationCheckpoint::Off,
-    };
+    );
     let init = LoraInit {
         config: config(),
         targets: targets(),
