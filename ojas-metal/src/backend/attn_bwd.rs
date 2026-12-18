@@ -33,6 +33,7 @@ fn bwd_geom(
         radius: dims.radius.map_or(Ok(0), |r| u32_dim(op, r))?,
         dead_rows: dims.key_lens && dims.q_len == dims.kv_len,
         bias_grad,
+        allow_neg_inf_bias: dims.allow_neg_inf_bias,
     })
 }
 

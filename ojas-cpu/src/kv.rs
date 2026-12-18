@@ -23,8 +23,9 @@ use std::sync::Arc;
 
 use ojas_core::backend_contract::{sdpa_scale, window_start};
 use ojas_core::shapes::{
-    cached_attention_dims, cached_attention_masked_dims, kv_cache_write_dims, paged_attention_dims,
-    paged_kv_cache_write_dims, KvDims,
+    cached_attention_dims, cached_attention_masked_dims, cached_attention_with_bias_dims,
+    kv_cache_write_dims, paged_attention_dims, paged_kv_cache_write_dims,
+    paged_kv_copy_blocks_dims, KvDims,
 };
 use ojas_core::{
     bf16_to_f32, exp_exact, f32_to_bf16, f32_to_fp8_e4m3, fp8_e4m3_is_finite, fp8_e4m3_to_f32,
@@ -438,6 +439,145 @@ fn cached_attention_masked_low_prec(
     Ok(out)
 }
 
+/// [`ojas_core::BackendModule::cached_attention_forward_with_bias`] on the CPU:
+/// prefix-cached attention with an optional 4D additive float bias mask
+/// `[Bb, Hb, Tqb, kv_len]` broadcasting to `[B, H, Tq, kv_len]`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cached_attention_forward_with_bias(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    [q, k_cache, v_cache]: [&Tensor; 3],
+    kv_len: usize,
+    window: Option<usize>,
+    bias: Option<&Tensor>,
+    allow_neg_inf_bias: bool,
+) -> Result<Tensor, OjasError> {
+    let (dims, bias_dims) =
+        cached_attention_with_bias_dims(q, k_cache, v_cache, kv_len, window, bias)?;
+    let (Some(bias_tensor), Some(bias_shape)) = (bias, bias_dims) else {
+        return cached_attention_forward(op, budget, exec, [q, k_cache, v_cache], kv_len, window);
+    };
+    check_f32(op, q)?;
+    let bias_wide =
+        crate::validate::bias_operand(op, exec, budget, bias_tensor, allow_neg_inf_bias)?;
+    let bias_vals = bias_wide.values();
+    let KvDims {
+        batch,
+        new: tq,
+        capacity,
+        heads,
+        kv_heads,
+        head_dim: d,
+        ..
+    } = dims;
+    let scale = sdpa_scale(u32::try_from(d).map_err(|_| OjasError::OutOfRange {
+        op,
+        detail: format!("head dim {d} does not fit in u32"),
+    })?)?;
+    let qv = q.f32_slice()?;
+    let kv = KvReadView::from_tensor(op, k_cache)?;
+    let vv = KvReadView::from_tensor(op, v_cache)?;
+    let group = heads / kv_heads;
+    let stride = kv_heads * d;
+    let widest = dims.visible(kv_len, tq - 1).len();
+    let mut out = Tensor::zeros(q.shape(), DType::F32, budget)?;
+    let dst = out.f32_slice_mut()?;
+    let mut scores = vec![0.0f32; widest];
+    let mut probs = vec![0.0f32; widest];
+    let pick = |extent: usize, at: usize| if extent == 1 { 0 } else { at };
+
+    for b in 0..batch {
+        for h in 0..heads {
+            let kvh = h / group;
+            let head_base = (b * capacity * kv_heads + kvh) * d;
+            let bias_plane =
+                pick(bias_shape.batch, b) * bias_shape.heads + pick(bias_shape.heads, h);
+            for i in 0..tq {
+                let seen = dims.visible(kv_len, i);
+                let n = seen.len();
+                let qs = ((b * tq + i) * heads + h) * d;
+                let q_row = &qv[qs..qs + d];
+                let brow_off =
+                    (bias_plane * bias_shape.queries + pick(bias_shape.queries, i)) * kv_len;
+                let brow = &bias_vals[brow_off..brow_off + kv_len];
+                let mut max_s = f32::NEG_INFINITY;
+                let mut any = false;
+                for (pos_idx, j) in seen.clone().enumerate() {
+                    let slot = j % capacity;
+                    let k_off = head_base + slot * stride;
+                    let mut dot = 0.0f32;
+                    for (c, &q_val) in q_row.iter().enumerate() {
+                        let k_val = kv.read_checked(op, k_off + c)?;
+                        dot += q_val * k_val;
+                    }
+                    let bv = brow[j];
+                    if allow_neg_inf_bias && bv == f32::NEG_INFINITY {
+                        scores[pos_idx] = f32::NEG_INFINITY;
+                        continue;
+                    }
+                    let s = dot * scale + bv;
+                    if !s.is_finite() {
+                        return Err(nonfinite(op));
+                    }
+                    scores[pos_idx] = s;
+                    if !any || s > max_s {
+                        max_s = s;
+                        any = true;
+                    }
+                }
+                if !any {
+                    // Check v slots for finiteness on visible positions even if all masked.
+                    for j in seen.clone() {
+                        let slot = j % capacity;
+                        let v_off = head_base + slot * stride;
+                        for c in 0..d {
+                            let _ = vv.read_checked(op, v_off + c)?;
+                        }
+                    }
+                    continue;
+                }
+                let mut sum = 0.0f32;
+                for pos_idx in 0..n {
+                    let s = scores[pos_idx];
+                    if s == f32::NEG_INFINITY {
+                        probs[pos_idx] = 0.0;
+                    } else {
+                        let w = exp_exact(s - max_s);
+                        probs[pos_idx] = w;
+                        sum += w;
+                    }
+                }
+                if !(sum.is_finite() && sum > 0.0) {
+                    return Err(nonfinite(op));
+                }
+                for pos_idx in 0..n {
+                    if scores[pos_idx] != f32::NEG_INFINITY {
+                        probs[pos_idx] /= sum;
+                    }
+                }
+                let out_row = &mut dst[qs..qs + d];
+                for (pos_idx, j) in seen.enumerate() {
+                    let slot = j % capacity;
+                    let v_off = head_base + slot * stride;
+                    if scores[pos_idx] == f32::NEG_INFINITY {
+                        for c in 0..d {
+                            let _ = vv.read_checked(op, v_off + c)?;
+                        }
+                        continue;
+                    }
+                    let p = probs[pos_idx];
+                    for (c, out_slot) in out_row.iter_mut().enumerate() {
+                        let v_val = vv.read_checked(op, v_off + c)?;
+                        *out_slot += p * v_val;
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// The heads of [`cached_attention_forward`], each copied into its rows of
 /// `out` (`[B, Tq, H, D]`), on the pool from `TASK_WORK / 8` units: a decode
 /// step's heads past about 170 positions at nanolab's 12 x 64. The tasks
@@ -828,6 +968,94 @@ pub(crate) fn paged_kv_cache_write(
                 let d0 = (slot as usize) * step;
                 let s0 = t * step;
                 dst[d0..d0 + step].copy_from_slice(&sv[s0..s0 + step]);
+            }
+            Ok(())
+        }
+        other => Err(OjasError::Dtype {
+            op,
+            expected: DType::F32,
+            got: other,
+        }),
+    }
+}
+
+/// [`ojas_core::BackendModule::paged_kv_copy_blocks`] on the CPU: deterministic and all-or-nothing.
+pub(crate) fn paged_kv_copy_blocks(
+    op: &'static str,
+    cache_pool: &mut Tensor,
+    block_mapping: &Tensor,
+) -> Result<(), OjasError> {
+    let dims = paged_kv_copy_blocks_dims(cache_pool, block_mapping)?;
+    let mapping = block_mapping.u32_slice()?;
+    let mut dst_seen = std::collections::BTreeSet::new();
+    let mut src_seen = std::collections::BTreeSet::new();
+    for p in 0..dims.num_pairs {
+        let src_blk = mapping[p * 2];
+        let dst_blk = mapping[p * 2 + 1];
+        if (src_blk as usize) >= dims.num_blocks {
+            return Err(OjasError::OutOfRange {
+                op,
+                detail: format!(
+                    "block_mapping[{p}, 0] = {src_blk} >= num_blocks {}",
+                    dims.num_blocks
+                ),
+            });
+        }
+        if (dst_blk as usize) >= dims.num_blocks {
+            return Err(OjasError::OutOfRange {
+                op,
+                detail: format!(
+                    "block_mapping[{p}, 1] = {dst_blk} >= num_blocks {}",
+                    dims.num_blocks
+                ),
+            });
+        }
+        if !dst_seen.insert(dst_blk) {
+            return Err(OjasError::Shape {
+                op,
+                detail: format!("duplicate destination block {dst_blk} in block_mapping"),
+            });
+        }
+        src_seen.insert(src_blk);
+    }
+    for &dst_blk in &dst_seen {
+        if src_seen.contains(&dst_blk) {
+            return Err(OjasError::Shape {
+                op,
+                detail: format!(
+                    "destination block {dst_blk} also appears as a source block in block_mapping"
+                ),
+            });
+        }
+    }
+    let block_elems = product(op, &[dims.block_size, dims.kv_heads, dims.head_dim])?;
+    match dims.cache_dtype {
+        DType::F32 => {
+            let len = cache_pool.num_elements()?;
+            cache_pool.ensure_writable_f32(len)?;
+            let data = cache_pool.f32_slice_mut()?;
+            for p in 0..dims.num_pairs {
+                let s0 = (mapping[p * 2] as usize) * block_elems;
+                let d0 = (mapping[p * 2 + 1] as usize) * block_elems;
+                data.copy_within(s0..s0 + block_elems, d0);
+            }
+            Ok(())
+        }
+        DType::Bf16 => {
+            let data = cache_pool.bf16_slice_mut()?;
+            for p in 0..dims.num_pairs {
+                let s0 = (mapping[p * 2] as usize) * block_elems;
+                let d0 = (mapping[p * 2 + 1] as usize) * block_elems;
+                data.copy_within(s0..s0 + block_elems, d0);
+            }
+            Ok(())
+        }
+        DType::Fp8E4M3 => {
+            let data = cache_pool.fp8_slice_mut()?;
+            for p in 0..dims.num_pairs {
+                let s0 = (mapping[p * 2] as usize) * block_elems;
+                let d0 = (mapping[p * 2 + 1] as usize) * block_elems;
+                data.copy_within(s0..s0 + block_elems, d0);
             }
             Ok(())
         }

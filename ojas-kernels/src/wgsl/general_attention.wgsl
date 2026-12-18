@@ -7,8 +7,8 @@
 //   0 batch (B), 1 heads (H), 2 kv_heads (Hkv), 3 q_len (Tq), 4 kv_len (Tk),
 //   5 dim (D), 6 scale bits, 7 flags (bit0 causal, bit1 has_bias,
 //   bit2 has_key_lens, bit3 has_window, bit4 has_radius, bit5 write_lse,
-//   bit6 has_cu_seqlens, bit7 has_mask, bit8 mask_b_is_1, bit9 mask_h_is_1,
-//   bit10 mask_q_is_1),
+//   bit6 has_cu_seqlens, bit7 allow_neg_inf_bias, bit8 has_mask,
+//   bit9 mask_b_is_1, bit10 mask_h_is_1, bit11 mask_q_is_1),
 //   8 window_or_radius, 9 bias_b (Bb), 10 bias_h (Hb), 11 bias_q (Tqb),
 //   12 bht (B * H * Tq), 13 num_segs (when has_cu_seqlens) or mask_word_offset (when has_mask).
 
@@ -103,6 +103,10 @@ fn packed_key_range(i: u32, seg_start: u32) -> vec2<u32> {
     return vec2<u32>(lo, hi);
 }
 
+fn is_neg_inf(x: f32) -> bool {
+    return bitcast<u32>(x) == 0xff800000u;
+}
+
 fn bias_at(b: u32, h: u32, i: u32, j: u32) -> f32 {
     if ((pw(7u) & 2u) == 0u) {
         return 0.0;
@@ -122,16 +126,16 @@ fn mask_idx(b: u32, h: u32, i: u32, j: u32) -> u32 {
     let heads = pw(1u);
     let tq = pw(3u);
     let tk = pw(4u);
-    let mh = select(heads, 1u, (flags & 512u) != 0u);
-    let mq = select(tq, 1u, (flags & 1024u) != 0u);
-    let bi = select(b, 0u, (flags & 256u) != 0u);
-    let hi = select(h, 0u, (flags & 512u) != 0u);
-    let qi = select(i, 0u, (flags & 1024u) != 0u);
+    let mh = select(heads, 1u, (flags & 1024u) != 0u);
+    let mq = select(tq, 1u, (flags & 2048u) != 0u);
+    let bi = select(b, 0u, (flags & 512u) != 0u);
+    let hi = select(h, 0u, (flags & 1024u) != 0u);
+    let qi = select(i, 0u, (flags & 2048u) != 0u);
     return ((bi * mh + hi) * mq + qi) * tk + j;
 }
 
 fn mask_allows_u0(b: u32, h: u32, i: u32, j: u32) -> bool {
-    if ((pw(7u) & 128u) == 0u) {
+    if ((pw(7u) & 256u) == 0u) {
         return true;
     }
     let idx = mask_idx(b, h, i, j);
@@ -140,7 +144,7 @@ fn mask_allows_u0(b: u32, h: u32, i: u32, j: u32) -> bool {
 }
 
 fn mask_allows_x5(b: u32, h: u32, i: u32, j: u32) -> bool {
-    if ((pw(7u) & 128u) == 0u) {
+    if ((pw(7u) & 256u) == 0u) {
         return true;
     }
     let idx = mask_idx(b, h, i, j);
@@ -208,15 +212,19 @@ fn gen_attn_fwd(
     }
     let kv_plane = (b * kv_heads + hkv) * tk * dim;
 
+    let allow_neg_inf = (flags & 128u) != 0u;
     var m = -3.40282347e38;
     var l = 0.0;
     var acc = 0.0;
-    var any_visible = false;
+    var has_any = false;
     for (var j = lo; j < hi; j = j + 1u) {
         if (!mask_allows_u0(b, h, i, j)) {
             continue;
         }
-        any_visible = true;
+        let bval = bias_at(b, h, i, j);
+        if (allow_neg_inf && is_neg_inf(bval)) {
+            continue;
+        }
         let kv_off = kv_plane + j * dim;
         var kv = 0.0;
         var vv = 0.0;
@@ -225,18 +233,25 @@ fn gen_attn_fwd(
             vv = x2[kv_off + d];
         }
         let dot = tree_sum(d, qv * kv);
-        let s = dot * scale + bias_at(b, h, i, j);
+        let s = dot * scale + bval;
         if (d == 0u && nonfinite(s)) {
             raise();
         }
-        let new_m = max(m, s);
-        let alpha = exp(m - new_m);
-        let p = exp(s - new_m);
-        l = l * alpha + p;
-        acc = acc * alpha + p * vv;
-        m = new_m;
+        if (!has_any) {
+            m = s;
+            l = 1.0;
+            acc = vv;
+            has_any = true;
+        } else {
+            let new_m = max(m, s);
+            let alpha = exp(m - new_m);
+            let p = exp(s - new_m);
+            l = l * alpha + p;
+            acc = acc * alpha + p * vv;
+            m = new_m;
+        }
     }
-    if (!any_visible) {
+    if (!has_any) {
         if (live_d) {
             y0[q_base + d] = 0.0;
         }
@@ -376,9 +391,16 @@ fn gen_attn_bwd_dq(
     let delta = x5[bht + row];
     let kv_plane = (b * kv_heads + hkv) * tk * dim;
 
+    let allow_neg_inf = (flags & 128u) != 0u;
     var dq = 0.0;
     for (var j = lo; j < hi; j = j + 1u) {
-        if (!mask_allows_x5(b, h, i, j)) { continue; }
+        if (!mask_allows_x5(b, h, i, j)) {
+            continue;
+        }
+        let bval = bias_at(b, h, i, j);
+        if (allow_neg_inf && is_neg_inf(bval)) {
+            continue;
+        }
         let kv_off = kv_plane + j * dim;
         var kv = 0.0;
         var vv = 0.0;
@@ -388,7 +410,7 @@ fn gen_attn_bwd_dq(
         }
         let dot_s = tree_sum(d, qv * kv);
         let dot_dp = tree_sum(d, dov * vv);
-        let s = dot_s * scale + bias_at(b, h, i, j);
+        let s = dot_s * scale + bval;
         if (d == 0u && nonfinite(s)) {
             raise();
         }
@@ -459,6 +481,7 @@ fn gen_attn_bwd_dv(
     if (live_d) {
         kv = x1[k_base + d];
     }
+    let allow_neg_inf = (flags & 128u) != 0u;
     var dv = 0.0;
     for (var r = 0u; r < rep; r = r + 1u) {
         let h = hkv * rep + r;
@@ -469,6 +492,10 @@ fn gen_attn_bwd_dv(
                 if (j < rng.x || j >= rng.y) { continue; }
                 if (!mask_allows_x5(b, h, i, j)) { continue; }
             }
+            let bval = bias_at(b, h, i, j);
+            if (allow_neg_inf && is_neg_inf(bval)) {
+                continue;
+            }
             let qrow = q_plane_row + i;
             let q_off = qrow * dim;
             var qv = 0.0;
@@ -478,7 +505,7 @@ fn gen_attn_bwd_dv(
                 dov = x3[q_off + d];
             }
             let dot_s = tree_sum(d, qv * kv);
-            let s = dot_s * scale + bias_at(b, h, i, j);
+            let s = dot_s * scale + bval;
             if (d == 0u && nonfinite(s)) {
                 raise();
             }
@@ -551,6 +578,7 @@ fn gen_attn_bwd_dk(
         kv = x1[k_base + d];
         vv = x2[k_base + d];
     }
+    let allow_neg_inf = (flags & 128u) != 0u;
     var dk = 0.0;
     for (var r = 0u; r < rep; r = r + 1u) {
         let h = hkv * rep + r;
@@ -560,6 +588,10 @@ fn gen_attn_bwd_dk(
                 let rng = key_range(len, i);
                 if (j < rng.x || j >= rng.y) { continue; }
                 if (!mask_allows_x5(b, h, i, j)) { continue; }
+            }
+            let bval = bias_at(b, h, i, j);
+            if (allow_neg_inf && is_neg_inf(bval)) {
+                continue;
             }
             let qrow = q_plane_row + i;
             let q_off = qrow * dim;
@@ -571,7 +603,7 @@ fn gen_attn_bwd_dk(
             }
             let dot_s = tree_sum(d, qv * kv);
             let dot_dp = tree_sum(d, dov * vv);
-            let s = dot_s * scale + bias_at(b, h, i, j);
+            let s = dot_s * scale + bval;
             if (d == 0u && nonfinite(s)) {
                 raise();
             }
@@ -625,9 +657,16 @@ fn gen_attn_bwd_dbias(
     let q_lo = select(qi, 0u, bq == 1u);
     let q_hi = select(qi + 1u, tq, bq == 1u);
 
+    let allow_neg_inf = (pw(7u) & 128u) != 0u;
     let d = lid.x;
     let live_d = d < dim;
     let bval = x4[idx];
+    if (allow_neg_inf && is_neg_inf(bval)) {
+        if (d == 0u) {
+            y0[idx] = 0.0;
+        }
+        return;
+    }
     var acc = 0.0;
     for (var b = b_lo; b < b_hi; b = b + 1u) {
         let len = u32(x5[2u * bht + b]);

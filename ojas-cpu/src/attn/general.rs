@@ -77,6 +77,7 @@ pub(crate) struct Geom {
     radius: Option<usize>,
     bias: Option<AttentionBias>,
     mask: Option<AttentionMask>,
+    allow_neg_inf_bias: bool,
 }
 
 impl Geom {
@@ -106,6 +107,7 @@ impl Geom {
             radius: dims.radius,
             bias: dims.bias,
             mask: dims.mask,
+            allow_neg_inf_bias: dims.allow_neg_inf_bias,
         })
     }
 
@@ -258,24 +260,81 @@ impl Geom {
     }
 }
 
-/// `scores[j] += bias[j]` for `j` in `keys`; a non-finite sum is refused.
+/// `scores[j] += bias[j]` for `j` in `keys`; a non-finite sum is refused
+/// unless `allow_neg_inf` is `true` and `bias[j] == -inf` (in which case
+/// `scores[j]` is set to `-inf` so softmax skips key `j`).
 fn add_bias(
     op: &'static str,
     scores: &mut [f32],
     bias: Option<&[f32]>,
     keys: Range<usize>,
+    allow_neg_inf: bool,
 ) -> Result<(), OjasError> {
     let Some(bias) = bias else {
         return Ok(());
     };
     for j in keys {
-        let s = scores[j] + bias[j];
+        let b = bias[j];
+        if allow_neg_inf && b == f32::NEG_INFINITY {
+            scores[j] = f32::NEG_INFINITY;
+            continue;
+        }
+        let s = scores[j] + b;
         if !s.is_finite() {
             return Err(nonfinite(op));
         }
         scores[j] = s;
     }
     Ok(())
+}
+
+/// Exact softmax over `keys` skipping entries with `scores[j] == -inf`.
+/// Returns `Ok(None)` when every key in `keys` is masked (`-inf`), so the
+/// caller leaves `out` zeroed and stores `lse = 0.0`.
+fn softmax_range_masked(
+    op: &'static str,
+    scores: &[f32],
+    probs: &mut [f32],
+    keys: Range<usize>,
+) -> Result<Option<f32>, OjasError> {
+    let mut max = f32::NEG_INFINITY;
+    let mut any = false;
+    for j in keys.clone() {
+        let s = scores[j];
+        if s == f32::NEG_INFINITY {
+            continue;
+        }
+        if !s.is_finite() {
+            return Err(nonfinite(op));
+        }
+        if !any || s > max {
+            max = s;
+            any = true;
+        }
+    }
+    if !any {
+        return Ok(None);
+    }
+    let mut sum = 0.0f32;
+    for j in keys.clone() {
+        let s = scores[j];
+        if s == f32::NEG_INFINITY {
+            probs[j] = 0.0;
+        } else {
+            let w = exp_exact(s - max);
+            probs[j] = w;
+            sum += w;
+        }
+    }
+    if !(sum.is_finite() && sum > 0.0) {
+        return Err(nonfinite(op));
+    }
+    for j in keys {
+        if scores[j] != f32::NEG_INFINITY {
+            probs[j] /= sum;
+        }
+    }
+    Ok(Some(log_sum_exp_exact(max, sum)))
 }
 
 fn scratch_overflow(op: &'static str) -> OjasError {
@@ -478,6 +537,12 @@ fn forward_rows(
                 if mrow[j] == 0 {
                     continue;
                 }
+                if let Some(bias) = brow {
+                    if g.allow_neg_inf_bias && bias[j] == f32::NEG_INFINITY {
+                        scores[j] = f32::NEG_INFINITY;
+                        continue;
+                    }
+                }
                 any_visible = true;
                 let mut s = super::scaled_dot(q_row, row(k, j, dim), g.scale);
                 if let Some(bias) = brow {
@@ -495,7 +560,9 @@ fn forward_rows(
             }
             let mut sum = 0.0f32;
             for j in keys.clone() {
-                if mrow[j] == 0 {
+                if mrow[j] == 0
+                    || (g.allow_neg_inf_bias && brow.is_some_and(|b| b[j] == f32::NEG_INFINITY))
+                {
                     continue;
                 }
                 let e = exp_exact(scores[j] - max_s);
@@ -508,7 +575,9 @@ fn forward_rows(
             lse[local] = log_sum_exp_exact(max_s, sum);
             let out_row = &mut out[local * dim..(local + 1) * dim];
             for j in keys {
-                if mrow[j] == 0 {
+                if mrow[j] == 0
+                    || (g.allow_neg_inf_bias && brow.is_some_and(|b| b[j] == f32::NEG_INFINITY))
+                {
                     continue;
                 }
                 let p = probs[j] / sum;
@@ -530,16 +599,36 @@ fn forward_rows(
             &mut scores,
             g.bias_row(extras.bias, b, h, i),
             keys.clone(),
+            g.allow_neg_inf_bias,
         )?;
-        lse[local] = softmax_range(op, &scores, &mut probs, keys.clone())?;
-        mix_values(
-            &mut out[local * dim..(local + 1) * dim],
-            v,
-            &probs,
-            keys,
-            dim,
-            dim,
-        );
+        if g.allow_neg_inf_bias && extras.bias.is_some() {
+            let Some(row_lse) = softmax_range_masked(op, &scores, &mut probs, keys.clone())? else {
+                // Every visible key was masked by `-inf`: leave `out` zeroed and `lse = 0.0`.
+                continue;
+            };
+            lse[local] = row_lse;
+            let out_row = &mut out[local * dim..(local + 1) * dim];
+            for j in keys {
+                if scores[j] == f32::NEG_INFINITY {
+                    continue;
+                }
+                let p = probs[j];
+                let vr = row(v, j, dim);
+                for d in 0..dim {
+                    out_row[d] += p * vr[d];
+                }
+            }
+        } else {
+            lse[local] = softmax_range(op, &scores, &mut probs, keys.clone())?;
+            mix_values(
+                &mut out[local * dim..(local + 1) * dim],
+                v,
+                &probs,
+                keys,
+                dim,
+                dim,
+            );
+        }
     }
     Ok(())
 }
@@ -779,7 +868,16 @@ fn backward_rows(
         let mrow = g.mask_row(extras.mask, b, h, i);
         for j in keys.clone() {
             if mrow.is_some_and(|m| m[j] == 0) {
+                probs[j] = 0.0;
+                dprobs[j] = 0.0;
                 continue;
+            }
+            if let Some(bias) = bias {
+                if g.allow_neg_inf_bias && bias[j] == f32::NEG_INFINITY {
+                    probs[j] = 0.0;
+                    dprobs[j] = 0.0;
+                    continue;
+                }
             }
             let mut score = super::scaled_dot(q_row, row(k, j, dim), scale);
             if let Some(bias) = bias {
@@ -799,6 +897,11 @@ fn backward_rows(
         for j in keys {
             if mrow.is_some_and(|m| m[j] == 0) {
                 continue;
+            }
+            if let Some(bias) = bias {
+                if g.allow_neg_inf_bias && bias[j] == f32::NEG_INFINITY {
+                    continue;
+                }
             }
             let p = probs[j];
             let coef = scale * (p * (dprobs[j] - expected));
@@ -895,7 +998,16 @@ pub(crate) fn bias_backward(
                     let mrow = g.mask_row(extras.mask, b, h, i);
                     for j in keys.clone() {
                         if mrow.is_some_and(|m| m[j] == 0) {
+                            probs[j] = 0.0;
+                            dprobs[j] = 0.0;
                             continue;
+                        }
+                        if let Some(brow) = brow {
+                            if g.allow_neg_inf_bias && brow[j] == f32::NEG_INFINITY {
+                                probs[j] = 0.0;
+                                dprobs[j] = 0.0;
+                                continue;
+                            }
                         }
                         let mut score = super::scaled_dot(q_row, row(kh, j, g.dim), g.scale);
                         if let Some(brow) = brow {
@@ -912,6 +1024,11 @@ pub(crate) fn bias_backward(
                     for j in keys {
                         if mrow.is_some_and(|m| m[j] == 0) {
                             continue;
+                        }
+                        if let Some(brow) = brow {
+                            if g.allow_neg_inf_bias && brow[j] == f32::NEG_INFINITY {
+                                continue;
+                            }
                         }
                         part[target * g.kv_len + j] += probs[j] * (dprobs[j] - expected);
                     }

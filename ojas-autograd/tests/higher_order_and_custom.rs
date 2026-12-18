@@ -346,12 +346,250 @@ fn run_gradient_penalty_linear_silu<B: Backend>(backend: B, label: &str) {
     );
 }
 
+fn run_scoring_losses_second_order<B: Backend>(make_backend: impl Fn() -> B, label: &str) {
+    let budget = make_backend().budget().clone();
+    // 1. bce_with_logits + gradient penalty: d/dx sum((dL/dx)^2)
+    {
+        let x_vals = [-1.2f32, -0.3, 0.4, 1.1, -0.7, 0.8];
+        let t_vals = [0.0f32, 1.0, 0.5, 1.0, 0.2, 0.8];
+        let x_f64: Vec<f64> = x_vals.iter().map(|&v| f64::from(v)).collect();
+        let t_f64: Vec<f64> = t_vals.iter().map(|&v| f64::from(v)).collect();
+        let loss_f64 = |xs: &[f64]| -> f64 {
+            xs.iter()
+                .zip(&t_f64)
+                .map(|(&x, &t)| (-x).max(0.0) + (-x.abs()).exp().ln_1p() + (1.0 - t) * x)
+                .sum::<f64>()
+                / xs.len() as f64
+        };
+        let gp_f64 =
+            |xs: &[f64]| -> f64 { central_diff_grad(xs, loss_f64).iter().map(|g| g * g).sum() };
+        let mut tape = Tape::new(make_backend());
+        let x = tape
+            .leaf(Tensor::from_f32(&x_vals, &[2, 3], &budget).unwrap())
+            .unwrap();
+        let t = tape
+            .frozen_leaf(Tensor::from_f32(&t_vals, &[2, 3], &budget).unwrap())
+            .unwrap();
+        let loss = tape.bce_with_logits(x, t).unwrap();
+        let seed = Tensor::from_f32(&[1.0], &[1], &budget).unwrap();
+        tape.backward_with_grad_opts(loss, seed, BackwardOptions { create_graph: true })
+            .unwrap();
+        let gx = match tape.grad_var(x).unwrap() {
+            Grad::Present(v) => v,
+            other => panic!("{label} bwl: got {other:?}"),
+        };
+        let sq = tape.pow(gx, 2.0).unwrap();
+        let flat = tape.reshape(sq, &[6]).unwrap();
+        let pen = tape.reduce_sum(flat, 0).unwrap();
+        tape.clear_grads();
+        tape.backward_with_grad(pen, Tensor::from_f32(&[1.0], &[], &budget).unwrap())
+            .unwrap();
+        let got = match tape.grad(x).unwrap() {
+            Grad::Present(t) => download_f32(tape.backend(), t),
+            other => panic!("{label} bwl pen: got {other:?}"),
+        };
+        assert_close(
+            &got,
+            &central_diff_grad(&x_f64, gp_f64),
+            2e-3,
+            2e-3,
+            &format!("{label} bce_with_logits 2nd"),
+        );
+    }
+
+    // 2. bce_loss + gradient penalty
+    {
+        let p_vals = [0.2f32, 0.35, 0.5, 0.65, 0.8, 0.45];
+        let t_vals = [0.0f32, 1.0, 0.5, 1.0, 0.0, 0.25];
+        let p_f64: Vec<f64> = p_vals.iter().map(|&v| f64::from(v)).collect();
+        let t_f64: Vec<f64> = t_vals.iter().map(|&v| f64::from(v)).collect();
+        let loss_f64 = |ps: &[f64]| -> f64 {
+            ps.iter()
+                .zip(&t_f64)
+                .map(|(&p, &t)| -(t * p.ln() + (1.0 - t) * (1.0 - p).ln()))
+                .sum::<f64>()
+                / ps.len() as f64
+        };
+        let gp_f64 =
+            |ps: &[f64]| -> f64 { central_diff_grad(ps, loss_f64).iter().map(|g| g * g).sum() };
+        let mut tape = Tape::new(make_backend());
+        let p = tape
+            .leaf(Tensor::from_f32(&p_vals, &[2, 3], &budget).unwrap())
+            .unwrap();
+        let t = tape
+            .frozen_leaf(Tensor::from_f32(&t_vals, &[2, 3], &budget).unwrap())
+            .unwrap();
+        let loss = tape.bce_loss(p, t).unwrap();
+        let seed = Tensor::from_f32(&[1.0], &[1], &budget).unwrap();
+        tape.backward_with_grad_opts(loss, seed, BackwardOptions { create_graph: true })
+            .unwrap();
+        let gx = match tape.grad_var(p).unwrap() {
+            Grad::Present(v) => v,
+            other => panic!("{label} bce: got {other:?}"),
+        };
+        let sq = tape.pow(gx, 2.0).unwrap();
+        let flat = tape.reshape(sq, &[6]).unwrap();
+        let pen = tape.reduce_sum(flat, 0).unwrap();
+        tape.clear_grads();
+        tape.backward_with_grad(pen, Tensor::from_f32(&[1.0], &[], &budget).unwrap())
+            .unwrap();
+        let got = match tape.grad(p).unwrap() {
+            Grad::Present(t) => download_f32(tape.backend(), t),
+            other => panic!("{label} bce pen: got {other:?}"),
+        };
+        assert_close(
+            &got,
+            &central_diff_grad(&p_f64, gp_f64),
+            3e-3,
+            3e-3,
+            &format!("{label} bce_loss 2nd"),
+        );
+    }
+
+    // 3. bce_with_logits_with_opts (pos_weight + weight + mask + Mean)
+    {
+        let x_vals = [-0.9f32, 0.2, 0.7, -0.4, 1.0, -0.2];
+        let t_vals = [1.0f32, 0.0, 1.0, 0.5, 0.0, 1.0];
+        let pw_vals = [2.0f32, 0.5, 1.5];
+        let w_vals = [1.0f32, 2.0, 0.5, 1.5, 0.75, 1.25];
+        let m_vals = [1.0f32, 0.0, 1.0, 1.0, 0.0, 1.0];
+        let x_f64: Vec<f64> = x_vals.iter().map(|&v| f64::from(v)).collect();
+        let loss_f64 = |xs: &[f64]| -> f64 {
+            let mut sum = 0.0;
+            let mut valid = 0.0;
+            for i in 0..xs.len() {
+                if m_vals[i] == 0.0 {
+                    continue;
+                }
+                let x = xs[i];
+                let t = f64::from(t_vals[i]);
+                let pw = f64::from(pw_vals[i % 3]);
+                let w = f64::from(w_vals[i]);
+                let lt = (-x).max(0.0) + (-x.abs()).exp().ln_1p();
+                sum += w * ((1.0 - t) * x + (1.0 + (pw - 1.0) * t) * lt);
+                valid += 1.0;
+            }
+            sum / valid
+        };
+        let gp_f64 =
+            |xs: &[f64]| -> f64 { central_diff_grad(xs, loss_f64).iter().map(|g| g * g).sum() };
+        let mut tape = Tape::new(make_backend());
+        let x = tape
+            .leaf(Tensor::from_f32(&x_vals, &[2, 3], &budget).unwrap())
+            .unwrap();
+        let t = tape
+            .frozen_leaf(Tensor::from_f32(&t_vals, &[2, 3], &budget).unwrap())
+            .unwrap();
+        let loss = tape
+            .bce_with_logits_with_opts(
+                x,
+                t,
+                ojas_core::LossReduction::Mean,
+                Some(Tensor::from_f32(&pw_vals, &[3], &budget).unwrap()),
+                Some(Tensor::from_f32(&w_vals, &[2, 3], &budget).unwrap()),
+                Some(Tensor::from_f32(&m_vals, &[2, 3], &budget).unwrap()),
+            )
+            .unwrap();
+        let seed = Tensor::from_f32(&[1.0], &[1], &budget).unwrap();
+        tape.backward_with_grad_opts(loss, seed, BackwardOptions { create_graph: true })
+            .unwrap();
+        let gx = match tape.grad_var(x).unwrap() {
+            Grad::Present(v) => v,
+            other => panic!("{label} bwl_opts: got {other:?}"),
+        };
+        let sq = tape.pow(gx, 2.0).unwrap();
+        let flat = tape.reshape(sq, &[6]).unwrap();
+        let pen = tape.reduce_sum(flat, 0).unwrap();
+        tape.clear_grads();
+        tape.backward_with_grad(pen, Tensor::from_f32(&[1.0], &[], &budget).unwrap())
+            .unwrap();
+        let got = match tape.grad(x).unwrap() {
+            Grad::Present(t) => download_f32(tape.backend(), t),
+            other => panic!("{label} bwl_opts pen: got {other:?}"),
+        };
+        assert_close(
+            &got,
+            &central_diff_grad(&x_f64, gp_f64),
+            2e-3,
+            2e-3,
+            &format!("{label} bwl_opts 2nd"),
+        );
+    }
+
+    // 4. log_softmax + nll_loss + kl_div second-order
+    {
+        let x_vals = [-0.8f32, 0.5, 1.2, 0.3, -1.1, 0.7];
+        let q_vals = [0.2f32, 0.5, 0.3, 0.1, 0.3, 0.6];
+        let x_f64: Vec<f64> = x_vals.iter().map(|&v| f64::from(v)).collect();
+        let q_f64: Vec<f64> = q_vals.iter().map(|&v| f64::from(v)).collect();
+        let loss_f64 = |xs: &[f64]| -> f64 {
+            let mut lsm = [0.0; 6];
+            for r in 0..2 {
+                let row = &xs[r * 3..(r + 1) * 3];
+                let m = row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let lse = m + row.iter().map(|&v| (v - m).exp()).sum::<f64>().ln();
+                for c in 0..3 {
+                    lsm[r * 3 + c] = row[c] - lse;
+                }
+            }
+            let nll = (-lsm[1] - lsm[3 + 2]) / 2.0;
+            let kl: f64 = lsm
+                .iter()
+                .zip(&q_f64)
+                .map(|(&lp, &q)| q * (q.ln() - lp))
+                .sum::<f64>()
+                / 6.0;
+            nll + kl
+        };
+        let gp_f64 =
+            |xs: &[f64]| -> f64 { central_diff_grad(xs, loss_f64).iter().map(|g| g * g).sum() };
+        let mut tape = Tape::new(make_backend());
+        let x = tape
+            .leaf(Tensor::from_f32(&x_vals, &[2, 3], &budget).unwrap())
+            .unwrap();
+        let q = tape
+            .frozen_leaf(Tensor::from_f32(&q_vals, &[2, 3], &budget).unwrap())
+            .unwrap();
+        let lsm = tape.log_softmax(x).unwrap();
+        let nll = tape
+            .nll_loss(lsm, Tensor::from_u32(&[1, 2], &[2], &budget).unwrap(), None)
+            .unwrap();
+        let kl = tape.kl_div(lsm, q).unwrap();
+        let loss = tape.add(nll, kl).unwrap();
+        let seed = Tensor::from_f32(&[1.0], &[1], &budget).unwrap();
+        tape.backward_with_grad_opts(loss, seed, BackwardOptions { create_graph: true })
+            .unwrap();
+        let gx = match tape.grad_var(x).unwrap() {
+            Grad::Present(v) => v,
+            other => panic!("{label} lsm+nll+kl: got {other:?}"),
+        };
+        let sq = tape.pow(gx, 2.0).unwrap();
+        let flat = tape.reshape(sq, &[6]).unwrap();
+        let pen = tape.reduce_sum(flat, 0).unwrap();
+        tape.clear_grads();
+        tape.backward_with_grad(pen, Tensor::from_f32(&[1.0], &[], &budget).unwrap())
+            .unwrap();
+        let got = match tape.grad(x).unwrap() {
+            Grad::Present(t) => download_f32(tape.backend(), t),
+            other => panic!("{label} lsm+nll+kl pen: got {other:?}"),
+        };
+        assert_close(
+            &got,
+            &central_diff_grad(&x_f64, gp_f64),
+            2e-3,
+            2e-3,
+            &format!("{label} lsm+nll+kl 2nd"),
+        );
+    }
+}
+
 #[test]
 fn cpu_custom_function_and_higher_order_match_f64_oracle() {
     let budget = Budget::new(1 << 28);
     run_custom_fn_first_and_second_order(CpuBackend::new(budget.clone()), "cpu");
     run_hvp_composite_math(CpuBackend::new(budget.clone()), "cpu");
-    run_gradient_penalty_linear_silu(CpuBackend::new(budget), "cpu");
+    run_gradient_penalty_linear_silu(CpuBackend::new(budget.clone()), "cpu");
+    run_scoring_losses_second_order(|| CpuBackend::new(budget.clone()), "cpu");
 }
 
 #[test]

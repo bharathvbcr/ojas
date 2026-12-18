@@ -63,6 +63,27 @@ kernel void ojas_check_finite(
     }
 }
 
+/// Sets `st[word]` when any of `x[0..n)` is NaN or `+inf` (`-inf` is allowed).
+kernel void ojas_check_bias_neg_inf(
+    device const float *x [[buffer(0)]],
+    device atomic_uint *st [[buffer(1)]],
+    constant uint &n [[buffer(2)]],
+    constant uint &word [[buffer(3)]],
+    uint i [[thread_position_in_grid]],
+    uint stride [[threads_per_grid]])
+{
+    if (i >= n || word >= ST_WORDS) return;
+    bool bad = false;
+    for (uint j = i;; j += stride) {
+        const float v = x[j];
+        bad = bad || isnan(v) || (isinf(v) && v > 0.0f);
+        if (n - j <= stride) break;
+    }
+    if (bad) {
+        atomic_store_explicit(&st[word], 1u, memory_order_relaxed);
+    }
+}
+
 /// Sets `st[word]` when any of `x[0..n)` is non-finite or (when `has_limit != 0`)
 /// has `fabs(x[j]) > limit`.
 kernel void ojas_check_finite_bound(
@@ -3672,7 +3693,7 @@ kernel void ojas_attn_gen_fwd(
         const ulong plane = (ulong)(bias_b == 1u ? 0u : b) * bias_h + (bias_h == 1u ? 0u : h);
         bias_at = (plane * bias_q + (bias_q == 1u ? 0u : i)) * Tk;
     }
-    const bool has_mask = (flags & 64u) != 0u;
+    const bool has_mask = (flags & 128u) != 0u;
     ulong mask_at = 0;
     if (has_mask) {
         const ulong mplane = (ulong)(mask_b == 1u ? 0u : b) * mask_h + (mask_h == 1u ? 0u : h);
@@ -3682,9 +3703,17 @@ kernel void ojas_attn_gen_fwd(
     float m = -INFINITY;
     float l = 0.0f;
     bool bad = false;
+    const bool allow_neg_inf = (flags & 64u) != 0u;
     const float scale_bf = ojas_bf16(scale);
     for (uint j = lo; j < hi; ++j) {
         if (has_mask && mask[mask_at + j] == 0u) continue;
+        float bv = 0.0f;
+        if ((flags & 2u) != 0u) {
+            bv = bias[bias_at + j];
+            if (allow_neg_inf && isinf(bv) && bv < 0.0f) {
+                continue;
+            }
+        }
         const ulong kv_at = kv_base + (ulong)j * D;
         float s;
         if (bf16_acc) {
@@ -3693,7 +3722,7 @@ kernel void ojas_attn_gen_fwd(
                 dot = ojas_bf16(dot + ojas_bf16(ojas_bf16(q[q_at + c]) * ojas_bf16(k[kv_at + c])));
             }
             s = ojas_bf16(dot * scale_bf);
-            if ((flags & 2u) != 0u) s = ojas_bf16(s + ojas_bf16(bias[bias_at + j]));
+            if ((flags & 2u) != 0u) s = ojas_bf16(s + ojas_bf16(bv));
         } else {
             float part = 0.0f;
             for (uint t = 0u; t < AG_PER_LANE; ++t) {
@@ -3701,7 +3730,7 @@ kernel void ojas_attn_gen_fwd(
                 if (c < D) part += qv[t] * k[kv_at + c];
             }
             s = simd_sum(part) * scale;
-            if ((flags & 2u) != 0u) s += bias[bias_at + j];
+            if ((flags & 2u) != 0u) s += bv;
         }
         // `s` is the same on every lane, so this branch is uniform.
         if (!isfinite(s)) {

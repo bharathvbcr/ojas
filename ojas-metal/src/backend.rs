@@ -499,6 +499,8 @@ pub const METAL_SUPPORTED_OPS: &[&str] = &[
     "scale_forward",
     "softmax_forward",
     "softmax_backward",
+    "log_softmax_forward",
+    "log_softmax_backward",
     "seq_mean_forward",
     "seq_mean_backward",
     "l2_normalize_forward",
@@ -511,6 +513,18 @@ pub const METAL_SUPPORTED_OPS: &[&str] = &[
     "l1_loss_backward",
     "huber_loss_forward",
     "huber_loss_backward",
+    "bce_loss_forward",
+    "bce_loss_backward",
+    "bce_loss_with_opts_forward",
+    "bce_loss_with_opts_backward",
+    "bce_with_logits_forward",
+    "bce_with_logits_backward",
+    "bce_with_logits_with_opts_forward",
+    "bce_with_logits_with_opts_backward",
+    "kl_div_forward",
+    "kl_div_backward",
+    "nll_loss_forward",
+    "nll_loss_backward",
     "sub_forward",
     "sub_backward",
     "div_forward",
@@ -614,11 +628,13 @@ impl MetalBackend {
                 BackendCapabilities {
                     supported_ops: METAL_STRICT_EXACT_SUPPORTED_OPS,
                     exact_ops,
+                    subnormals: ojas_core::SubnormalMode::FlushToZero,
                 }
             }
             Numerics::Fast => BackendCapabilities {
                 supported_ops: METAL_SUPPORTED_OPS,
                 exact_ops: &[],
+                subnormals: ojas_core::SubnormalMode::FlushToZero,
             },
         }
     }
@@ -2729,6 +2745,7 @@ fn attn_extra(op: &'static str, dims: &AttentionDims, scale: Option<f32>) -> Res
         radius: dims.radius.map_or(Ok(0), |r| u32_dim(op, r))?,
         dead_rows: dims.key_lens && dims.q_len == dims.kv_len,
         has_mask: dims.mask.is_some(),
+        allow_neg_inf_bias: dims.allow_neg_inf_bias,
     })
 }
 
@@ -3776,6 +3793,52 @@ impl BackendFloat for MetalBackend {
     fn softmax_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
         self.refuse_non_exact("softmax_backward")?;
         self.enc_softmax_backward(output, grad_output)
+    }
+
+    fn log_softmax_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("log_softmax_forward")?;
+        const OP: &str = "log_softmax_forward";
+        let dims = ojas_core::shapes::log_softmax_forward_dims(input)?;
+        let x = self.f32(OP, input)?;
+        let (rows, cols) = (u32_dim(OP, dims.rows)?, u32_dim(OP, dims.dim)?);
+        self.one(
+            OP,
+            input.shape(),
+            0,
+            Cmd::GenLogSoftmax {
+                op: OP,
+                kernel: "ojas_gen_log_softmax_fwd",
+                x,
+                g: None,
+                rows,
+                cols,
+            },
+        )
+    }
+
+    fn log_softmax_backward(
+        &self,
+        output: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("log_softmax_backward")?;
+        const OP: &str = "log_softmax_backward";
+        let dims = ojas_core::shapes::log_softmax_backward_dims(output, grad_output)?;
+        let (y, g) = (self.f32(OP, output)?, self.f32(OP, grad_output)?);
+        let (rows, cols) = (u32_dim(OP, dims.rows)?, u32_dim(OP, dims.dim)?);
+        self.one(
+            OP,
+            output.shape(),
+            0,
+            Cmd::GenLogSoftmax {
+                op: OP,
+                kernel: "ojas_gen_log_softmax_bwd",
+                x: y,
+                g: Some(g),
+                rows,
+                cols,
+            },
+        )
     }
 
     /// The masked mean over time on tessl's `segment_mean_rows`, the row
@@ -5689,6 +5752,361 @@ impl BackendModule for MetalBackend {
                 inputs: vec![p, t],
                 n_outputs: 1,
                 scalars: vec![delta.to_bits(), inv_n.to_bits()],
+            },
+        )
+    }
+
+    fn bce_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("bce_loss_forward")?;
+        const OP: &str = "bce_loss_forward";
+        ojas_core::shapes::bce_loss_forward_dims(pred, target)?;
+        let (p, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
+        let chunks = pred.num_elements()?.div_ceil(4096);
+        self.one(
+            OP,
+            &[1],
+            chunks,
+            Cmd::GenLossReduce {
+                op: OP,
+                partial_kernel: "ojas_gen_bce_loss_fwd_partial",
+                pred: p,
+                target: t,
+                extra: None,
+            },
+        )
+    }
+
+    fn bce_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("bce_loss_backward")?;
+        const OP: &str = "bce_loss_backward";
+        ojas_core::shapes::bce_loss_backward_dims(pred, target)?;
+        let (p, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
+        let inv_n = (1.0f64 / pred.num_elements()? as f64) as f32;
+        self.one(
+            OP,
+            pred.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_bce_loss_bwd",
+                inputs: vec![p, t],
+                n_outputs: 1,
+                scalars: vec![inv_n.to_bits()],
+            },
+        )
+    }
+
+    fn bce_loss_with_opts_forward(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        opts: ojas_core::BceOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("bce_loss_with_opts_forward")?;
+        const OP: &str = "bce_loss_with_opts_forward";
+        ojas_core::shapes::bce_loss_with_opts_forward_dims(pred, target, opts)?;
+        let (x, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
+        let pw = opts.pos_weight.map(|v| self.f32(OP, v)).transpose()?;
+        let w = opts.weight.map(|v| self.f32(OP, v)).transpose()?;
+        let m = opts.mask.map(|v| self.f32(OP, v)).transpose()?;
+        let (mode, out_shape, scratch): (u32, &[usize], usize) = match opts.reduction {
+            ojas_core::LossReduction::Mean => (0, &[1], pred.num_elements()?.div_ceil(4096) * 2),
+            ojas_core::LossReduction::Sum => (1, &[1], pred.num_elements()?.div_ceil(4096) * 2),
+            ojas_core::LossReduction::None => (2, pred.shape(), 0),
+        };
+        self.one(
+            OP,
+            out_shape,
+            scratch,
+            Cmd::GenBceOptsFwd {
+                op: OP,
+                from_logits: false,
+                x,
+                target: t,
+                pos_weight: pw,
+                weight: w,
+                mask: m,
+                mode,
+            },
+        )
+    }
+
+    fn bce_loss_with_opts_backward(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        grad_output: Option<&Tensor>,
+        opts: ojas_core::BceOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("bce_loss_with_opts_backward")?;
+        const OP: &str = "bce_loss_with_opts_backward";
+        ojas_core::shapes::bce_loss_with_opts_backward_dims(pred, target, grad_output, opts)?;
+        let (x, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
+        let pw = opts.pos_weight.map(|v| self.f32(OP, v)).transpose()?;
+        let w = opts.weight.map(|v| self.f32(OP, v)).transpose()?;
+        let m = opts.mask.map(|v| self.f32(OP, v)).transpose()?;
+        let g = grad_output.map(|v| self.f32(OP, v)).transpose()?;
+        let mode = match opts.reduction {
+            ojas_core::LossReduction::Mean => 0u32,
+            ojas_core::LossReduction::Sum => 1u32,
+            ojas_core::LossReduction::None => 2u32,
+        };
+        let scratch = if mode == 0 && m.is_some() {
+            pred.num_elements()?.div_ceil(4096) + 1
+        } else {
+            0
+        };
+        self.one(
+            OP,
+            pred.shape(),
+            scratch,
+            Cmd::GenBceOptsBwd {
+                op: OP,
+                from_logits: false,
+                x,
+                target: t,
+                pos_weight: pw,
+                weight: w,
+                mask: m,
+                grad_output: g,
+                mode,
+            },
+        )
+    }
+
+    fn bce_with_logits_forward(
+        &self,
+        logits: &Tensor,
+        target: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("bce_with_logits_forward")?;
+        const OP: &str = "bce_with_logits_forward";
+        ojas_core::shapes::bce_with_logits_forward_dims(logits, target)?;
+        let (l, t) = (self.f32(OP, logits)?, self.f32(OP, target)?);
+        let chunks = logits.num_elements()?.div_ceil(4096);
+        self.one(
+            OP,
+            &[1],
+            chunks,
+            Cmd::GenLossReduce {
+                op: OP,
+                partial_kernel: "ojas_gen_bce_with_logits_fwd_partial",
+                pred: l,
+                target: t,
+                extra: None,
+            },
+        )
+    }
+
+    fn bce_with_logits_backward(
+        &self,
+        logits: &Tensor,
+        target: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("bce_with_logits_backward")?;
+        const OP: &str = "bce_with_logits_backward";
+        ojas_core::shapes::bce_with_logits_backward_dims(logits, target)?;
+        let (l, t) = (self.f32(OP, logits)?, self.f32(OP, target)?);
+        let inv_n = (1.0f64 / logits.num_elements()? as f64) as f32;
+        self.one(
+            OP,
+            logits.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_bce_with_logits_bwd",
+                inputs: vec![l, t],
+                n_outputs: 1,
+                scalars: vec![inv_n.to_bits()],
+            },
+        )
+    }
+
+    fn bce_with_logits_with_opts_forward(
+        &self,
+        logits: &Tensor,
+        target: &Tensor,
+        opts: ojas_core::BceOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("bce_with_logits_with_opts_forward")?;
+        const OP: &str = "bce_with_logits_with_opts_forward";
+        ojas_core::shapes::bce_with_logits_with_opts_forward_dims(logits, target, opts)?;
+        let (x, t) = (self.f32(OP, logits)?, self.f32(OP, target)?);
+        let pw = opts.pos_weight.map(|v| self.f32(OP, v)).transpose()?;
+        let w = opts.weight.map(|v| self.f32(OP, v)).transpose()?;
+        let m = opts.mask.map(|v| self.f32(OP, v)).transpose()?;
+        let (mode, out_shape, scratch): (u32, &[usize], usize) = match opts.reduction {
+            ojas_core::LossReduction::Mean => (0, &[1], logits.num_elements()?.div_ceil(4096) * 2),
+            ojas_core::LossReduction::Sum => (1, &[1], logits.num_elements()?.div_ceil(4096) * 2),
+            ojas_core::LossReduction::None => (2, logits.shape(), 0),
+        };
+        self.one(
+            OP,
+            out_shape,
+            scratch,
+            Cmd::GenBceOptsFwd {
+                op: OP,
+                from_logits: true,
+                x,
+                target: t,
+                pos_weight: pw,
+                weight: w,
+                mask: m,
+                mode,
+            },
+        )
+    }
+
+    fn bce_with_logits_with_opts_backward(
+        &self,
+        logits: &Tensor,
+        target: &Tensor,
+        grad_output: Option<&Tensor>,
+        opts: ojas_core::BceOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("bce_with_logits_with_opts_backward")?;
+        const OP: &str = "bce_with_logits_with_opts_backward";
+        ojas_core::shapes::bce_with_logits_with_opts_backward_dims(
+            logits,
+            target,
+            grad_output,
+            opts,
+        )?;
+        let (x, t) = (self.f32(OP, logits)?, self.f32(OP, target)?);
+        let pw = opts.pos_weight.map(|v| self.f32(OP, v)).transpose()?;
+        let w = opts.weight.map(|v| self.f32(OP, v)).transpose()?;
+        let m = opts.mask.map(|v| self.f32(OP, v)).transpose()?;
+        let g = grad_output.map(|v| self.f32(OP, v)).transpose()?;
+        let mode = match opts.reduction {
+            ojas_core::LossReduction::Mean => 0u32,
+            ojas_core::LossReduction::Sum => 1u32,
+            ojas_core::LossReduction::None => 2u32,
+        };
+        let scratch = if mode == 0 && m.is_some() {
+            logits.num_elements()?.div_ceil(4096) + 1
+        } else {
+            0
+        };
+        self.one(
+            OP,
+            logits.shape(),
+            scratch,
+            Cmd::GenBceOptsBwd {
+                op: OP,
+                from_logits: true,
+                x,
+                target: t,
+                pos_weight: pw,
+                weight: w,
+                mask: m,
+                grad_output: g,
+                mode,
+            },
+        )
+    }
+
+    fn kl_div_forward(&self, log_probs: &Tensor, targets: &Tensor) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("kl_div_forward")?;
+        const OP: &str = "kl_div_forward";
+        ojas_core::shapes::kl_div_forward_dims(log_probs, targets)?;
+        let (lp, t) = (self.f32(OP, log_probs)?, self.f32(OP, targets)?);
+        let chunks = log_probs.num_elements()?.div_ceil(4096);
+        self.one(
+            OP,
+            &[1],
+            chunks,
+            Cmd::GenLossReduce {
+                op: OP,
+                partial_kernel: "ojas_gen_kl_div_fwd_partial",
+                pred: lp,
+                target: t,
+                extra: None,
+            },
+        )
+    }
+
+    fn kl_div_backward(&self, log_probs: &Tensor, targets: &Tensor) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("kl_div_backward")?;
+        const OP: &str = "kl_div_backward";
+        ojas_core::shapes::kl_div_backward_dims(log_probs, targets)?;
+        let (lp, t) = (self.f32(OP, log_probs)?, self.f32(OP, targets)?);
+        let inv_n = (1.0f64 / log_probs.num_elements()? as f64) as f32;
+        self.one(
+            OP,
+            log_probs.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_kl_div_bwd",
+                inputs: vec![lp, t],
+                n_outputs: 1,
+                scalars: vec![inv_n.to_bits()],
+            },
+        )
+    }
+
+    fn nll_loss_forward(
+        &self,
+        log_probs: &Tensor,
+        targets: &Tensor,
+        ignore_index: Option<u32>,
+    ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("nll_loss_forward")?;
+        const OP: &str = "nll_loss_forward";
+        let dims = ojas_core::shapes::nll_loss_forward_dims(log_probs, targets)?;
+        let lp = self.f32(OP, log_probs)?;
+        self.arg(OP, targets, DType::U32)?;
+        let (rows, vocab) = (u32_dim(OP, dims.rows)?, u32_dim(OP, dims.vocab)?);
+        let (ta, valid) = self.ids(OP, targets, vocab, ignore_index)?;
+        if valid == 0 {
+            return Err(OjasError::NonFinite { op: OP });
+        }
+        let chunks = (rows as usize).div_ceil(4096);
+        self.one(
+            OP,
+            &[1],
+            chunks,
+            Cmd::GenNllFwd {
+                op: OP,
+                log_probs: lp,
+                targets: ta,
+                rows,
+                cols: vocab,
+                ignore: ignore_index,
+                valid,
+            },
+        )
+    }
+
+    fn nll_loss_backward(
+        &self,
+        log_probs: &Tensor,
+        targets: &Tensor,
+        ignore_index: Option<u32>,
+    ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("nll_loss_backward")?;
+        const OP: &str = "nll_loss_backward";
+        let dims = ojas_core::shapes::nll_loss_backward_dims(log_probs, targets)?;
+        let lp = self.f32(OP, log_probs)?;
+        self.arg(OP, targets, DType::U32)?;
+        let (rows, vocab) = (u32_dim(OP, dims.rows)?, u32_dim(OP, dims.vocab)?);
+        let (ta, valid) = self.ids(OP, targets, vocab, ignore_index)?;
+        if valid == 0 {
+            return Err(OjasError::NonFinite { op: OP });
+        }
+        let scale = (-1.0f64 / f64::from(valid)) as f32;
+        self.one(
+            OP,
+            log_probs.shape(),
+            0,
+            Cmd::GenNllBwd {
+                op: OP,
+                log_probs: lp,
+                targets: ta,
+                rows,
+                cols: vocab,
+                ignore: ignore_index,
+                scale,
             },
         )
     }
@@ -9705,6 +10123,51 @@ mod portable_tests {
         check(
             "huber_loss_backward",
             b.huber_loss_backward(&t, &t, 1.0).map(drop),
+        );
+        check("log_softmax_forward", b.log_softmax_forward(&t).map(drop));
+        check(
+            "log_softmax_backward",
+            b.log_softmax_backward(&t, &t).map(drop),
+        );
+        check("bce_loss_forward", b.bce_loss_forward(&t, &t).map(drop));
+        check("bce_loss_backward", b.bce_loss_backward(&t, &t).map(drop));
+        check(
+            "bce_loss_with_opts_forward",
+            b.bce_loss_with_opts_forward(&t, &t, ojas_core::BceOpts::default())
+                .map(drop),
+        );
+        check(
+            "bce_loss_with_opts_backward",
+            b.bce_loss_with_opts_backward(&t, &t, None, ojas_core::BceOpts::default())
+                .map(drop),
+        );
+        check(
+            "bce_with_logits_forward",
+            b.bce_with_logits_forward(&t, &t).map(drop),
+        );
+        check(
+            "bce_with_logits_backward",
+            b.bce_with_logits_backward(&t, &t).map(drop),
+        );
+        check(
+            "bce_with_logits_with_opts_forward",
+            b.bce_with_logits_with_opts_forward(&t, &t, ojas_core::BceOpts::default())
+                .map(drop),
+        );
+        check(
+            "bce_with_logits_with_opts_backward",
+            b.bce_with_logits_with_opts_backward(&t, &t, None, ojas_core::BceOpts::default())
+                .map(drop),
+        );
+        check("kl_div_forward", b.kl_div_forward(&t, &t).map(drop));
+        check("kl_div_backward", b.kl_div_backward(&t, &t).map(drop));
+        check(
+            "nll_loss_forward",
+            b.nll_loss_forward(&t, &t, None).map(drop),
+        );
+        check(
+            "nll_loss_backward",
+            b.nll_loss_backward(&t, &t, None).map(drop),
         );
 
         // Depthwise conv2d_forward (groups > 1) must also fail closed in strict Exact.

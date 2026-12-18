@@ -109,6 +109,18 @@ fn check_finite(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) n
     report(x0[i]);
 }
 
+// Reads x0 and raises the fault bit on NaN or +inf, permitting -inf for
+// additive attention bias masking. Writes nothing.
+@compute @workgroup_size(256, 1, 1)
+fn check_bias_neg_inf(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let v = x0[i];
+    if (nonfinite(v) && bitcast<u32>(v) != 0xff800000u) {
+        raise();
+    }
+}
+
 // Reads packed bf16 words in u0 (word 0 = element count, word 1 = first
 // element's half within u0[0], 0 or 1) and raises the fault bit on a
 // non-finite value. Writes nothing.

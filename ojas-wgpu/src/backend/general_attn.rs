@@ -81,16 +81,19 @@ fn attn_words(
     if d.cu_seqlens {
         flags |= 64;
     }
-    if let Some(m) = d.mask {
+    if d.allow_neg_inf_bias {
         flags |= 128;
+    }
+    if let Some(m) = d.mask {
+        flags |= 256;
         if m.batch == 1 {
-            flags |= 256;
-        }
-        if m.heads == 1 {
             flags |= 512;
         }
-        if m.queries == 1 {
+        if m.heads == 1 {
             flags |= 1024;
+        }
+        if m.queries == 1 {
+            flags |= 2048;
         }
     }
     let (bb, bh, bq) = match d.bias {
@@ -117,7 +120,12 @@ fn attn_words(
 }
 
 fn attn_is_masked(d: &AttentionDims, has_key_lens: bool) -> bool {
-    d.causal || d.window.is_some() || d.radius.is_some() || has_key_lens || d.mask.is_some()
+    d.causal
+        || d.window.is_some()
+        || d.radius.is_some()
+        || has_key_lens
+        || d.mask.is_some()
+        || d.allow_neg_inf_bias
 }
 
 impl WgpuBackend {
@@ -193,7 +201,11 @@ impl WgpuBackend {
             self.check_finite_f32(op, &mut job, &kv, &kb)?;
             self.check_finite_f32(op, &mut job, &vv, &vb)?;
             if let (Some(bv), Some(bb)) = (&bias_v, &bb) {
-                self.check_finite_f32(op, &mut job, bv, bb)?;
+                if d.allow_neg_inf_bias {
+                    self.check_bias_neg_inf_f32(op, &mut job, bv, bb)?;
+                } else {
+                    self.check_finite_f32(op, &mut job, bv, bb)?;
+                }
             }
         }
         let b_ref: &dyn crate::context::Binding = match &bb {
@@ -340,7 +352,11 @@ impl WgpuBackend {
             self.check_finite_f32(op, &mut job, &lsev, &lseb)?;
             self.check_finite_f32(op, &mut job, &dov, &dob)?;
             if let (Some(bv), Some(bb)) = (&bias_v, &bb) {
-                self.check_finite_f32(op, &mut job, bv, bb)?;
+                if d.allow_neg_inf_bias {
+                    self.check_bias_neg_inf_f32(op, &mut job, bv, bb)?;
+                } else {
+                    self.check_finite_f32(op, &mut job, bv, bb)?;
+                }
             }
         }
         let b_ref: &dyn crate::context::Binding = match &bb {

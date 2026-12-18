@@ -142,6 +142,7 @@ impl CpuBackend {
                 Numerics::Exact => BACKEND_OP_METHODS,
                 Numerics::Fast => &[],
             },
+            subnormals: ojas_core::SubnormalMode::Preserve,
         }
     }
 
@@ -274,10 +275,12 @@ impl CpuBackend {
         let qkv = wide.each_ref().map(Wide::values);
         let bias = opts
             .bias
-            .map(|b| matmul_operands(op, exec, &self.budget, [b]))
+            .map(|b| {
+                crate::validate::bias_operand(op, exec, &self.budget, b, opts.allow_neg_inf_bias)
+            })
             .transpose()?;
         let extras = Extras {
-            bias: bias.as_ref().map(|[b]| b.values()),
+            bias: bias.as_ref().map(Wide::values),
             mask: opts.mask.map(|t| bool_values(op, t)).transpose()?,
             key_lens: opts.key_lens.map(|t| u32_values(op, t)).transpose()?,
             cu_seqlens: opts.cu_seqlens,
@@ -1796,10 +1799,12 @@ impl BackendModule for CpuBackend {
         let ins = wide.each_ref().map(Wide::values);
         let bias = opts
             .bias
-            .map(|b| matmul_operands(OP, exec, &self.budget, [b]))
+            .map(|b| {
+                crate::validate::bias_operand(OP, exec, &self.budget, b, opts.allow_neg_inf_bias)
+            })
             .transpose()?;
         let extras = Extras {
-            bias: bias.as_ref().map(|[b]| b.values()),
+            bias: bias.as_ref().map(Wide::values),
             mask: opts.mask.map(|t| bool_values(OP, t)).transpose()?,
             key_lens: opts.key_lens.map(|t| u32_values(OP, t)).transpose()?,
             cu_seqlens: opts.cu_seqlens,
@@ -2762,6 +2767,29 @@ impl BackendModule for CpuBackend {
         )
     }
 
+    fn cached_attention_forward_with_bias(
+        &self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        kv_len: usize,
+        window: Option<usize>,
+        bias: Option<&Tensor>,
+        allow_neg_inf_bias: bool,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "cached_attention_forward_with_bias";
+        crate::kv::cached_attention_forward_with_bias(
+            OP,
+            &self.budget,
+            self.exec(),
+            [q, k_cache, v_cache],
+            kv_len,
+            window,
+            bias,
+            allow_neg_inf_bias,
+        )
+    }
+
     fn kv_cache_write(&self, cache: &mut Tensor, src: &Tensor, at: usize) -> Result<(), OjasError> {
         crate::kv::kv_cache_write("kv_cache_write", cache, src, at)
     }
@@ -2795,6 +2823,14 @@ impl BackendModule for CpuBackend {
         slot_mapping: &Tensor,
     ) -> Result<(), OjasError> {
         crate::kv::paged_kv_cache_write("paged_kv_cache_write", cache_pool, src, slot_mapping)
+    }
+
+    fn paged_kv_copy_blocks(
+        &self,
+        cache_pool: &mut Tensor,
+        block_mapping: &Tensor,
+    ) -> Result<(), OjasError> {
+        crate::kv::paged_kv_copy_blocks("paged_kv_copy_blocks", cache_pool, block_mapping)
     }
 
     fn paged_attention_forward(
@@ -2992,6 +3028,86 @@ impl BackendModule for CpuBackend {
         crate::math_ops::bce_loss_backward(OP, &self.budget, self.exec(), pred.shape(), p, t)
     }
 
+    fn bce_loss_with_opts_forward(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        opts: ojas_core::BceOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "bce_loss_with_opts_forward";
+        ojas_core::shapes::bce_loss_with_opts_forward_dims(pred, target, opts)?;
+        let exec = self.exec();
+        let [p, t] = f32_operands(OP, exec, [pred, target])?;
+        let pw = opts
+            .pos_weight
+            .map(|x| f32_operands(OP, exec, [x]).map(|[s]| s))
+            .transpose()?;
+        let w = opts
+            .weight
+            .map(|x| f32_operands(OP, exec, [x]).map(|[s]| s))
+            .transpose()?;
+        let m = opts
+            .mask
+            .map(|x| f32_operands(OP, exec, [x]).map(|[s]| s))
+            .transpose()?;
+        crate::math_ops::bce_loss_with_opts_forward(
+            OP,
+            &self.budget,
+            pred.shape(),
+            p,
+            t,
+            crate::math_ops::BceSlices {
+                reduction: opts.reduction,
+                pos_weight: pw,
+                weight: w,
+                mask: m,
+            },
+        )
+    }
+
+    fn bce_loss_with_opts_backward(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        grad_output: Option<&Tensor>,
+        opts: ojas_core::BceOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "bce_loss_with_opts_backward";
+        ojas_core::shapes::bce_loss_with_opts_backward_dims(pred, target, grad_output, opts)?;
+        let exec = self.exec();
+        let [p, t] = f32_operands(OP, exec, [pred, target])?;
+        let go = grad_output
+            .map(|x| f32_operands(OP, exec, [x]).map(|[s]| s))
+            .transpose()?;
+        let pw = opts
+            .pos_weight
+            .map(|x| f32_operands(OP, exec, [x]).map(|[s]| s))
+            .transpose()?;
+        let w = opts
+            .weight
+            .map(|x| f32_operands(OP, exec, [x]).map(|[s]| s))
+            .transpose()?;
+        let m = opts
+            .mask
+            .map(|x| f32_operands(OP, exec, [x]).map(|[s]| s))
+            .transpose()?;
+        crate::math_ops::bce_loss_with_opts_backward(
+            OP,
+            &self.budget,
+            exec,
+            pred.shape(),
+            p,
+            t,
+            go,
+            crate::math_ops::BceSlices {
+                reduction: opts.reduction,
+                pos_weight: pw,
+                weight: w,
+                mask: m,
+            },
+        )
+    }
+
     fn bce_with_logits_forward(
         &self,
         logits: &Tensor,
@@ -3018,6 +3134,91 @@ impl BackendModule for CpuBackend {
             logits.shape(),
             x,
             t,
+        )
+    }
+
+    fn bce_with_logits_with_opts_forward(
+        &self,
+        logits: &Tensor,
+        target: &Tensor,
+        opts: ojas_core::BceOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "bce_with_logits_with_opts_forward";
+        ojas_core::shapes::bce_with_logits_with_opts_forward_dims(logits, target, opts)?;
+        let exec = self.exec();
+        let [x, t] = f32_operands(OP, exec, [logits, target])?;
+        let pw = opts
+            .pos_weight
+            .map(|v| f32_operands(OP, exec, [v]).map(|[s]| s))
+            .transpose()?;
+        let w = opts
+            .weight
+            .map(|v| f32_operands(OP, exec, [v]).map(|[s]| s))
+            .transpose()?;
+        let m = opts
+            .mask
+            .map(|v| f32_operands(OP, exec, [v]).map(|[s]| s))
+            .transpose()?;
+        crate::math_ops::bce_with_logits_with_opts_forward(
+            OP,
+            &self.budget,
+            logits.shape(),
+            x,
+            t,
+            crate::math_ops::BceSlices {
+                reduction: opts.reduction,
+                pos_weight: pw,
+                weight: w,
+                mask: m,
+            },
+        )
+    }
+
+    fn bce_with_logits_with_opts_backward(
+        &self,
+        logits: &Tensor,
+        target: &Tensor,
+        grad_output: Option<&Tensor>,
+        opts: ojas_core::BceOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "bce_with_logits_with_opts_backward";
+        ojas_core::shapes::bce_with_logits_with_opts_backward_dims(
+            logits,
+            target,
+            grad_output,
+            opts,
+        )?;
+        let exec = self.exec();
+        let [x, t] = f32_operands(OP, exec, [logits, target])?;
+        let go = grad_output
+            .map(|v| f32_operands(OP, exec, [v]).map(|[s]| s))
+            .transpose()?;
+        let pw = opts
+            .pos_weight
+            .map(|v| f32_operands(OP, exec, [v]).map(|[s]| s))
+            .transpose()?;
+        let w = opts
+            .weight
+            .map(|v| f32_operands(OP, exec, [v]).map(|[s]| s))
+            .transpose()?;
+        let m = opts
+            .mask
+            .map(|v| f32_operands(OP, exec, [v]).map(|[s]| s))
+            .transpose()?;
+        crate::math_ops::bce_with_logits_with_opts_backward(
+            OP,
+            &self.budget,
+            exec,
+            logits.shape(),
+            x,
+            t,
+            go,
+            crate::math_ops::BceSlices {
+                reduction: opts.reduction,
+                pos_weight: pw,
+                weight: w,
+                mask: m,
+            },
         )
     }
 
