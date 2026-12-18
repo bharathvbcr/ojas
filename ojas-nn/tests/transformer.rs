@@ -221,6 +221,24 @@ fn reference_dense_causal_lm_f64(
             kv_dim,
         );
 
+        let (q, k) = if cfg.qk_norm {
+            let q = rms_norm(
+                &q,
+                &get(&format!("{p}.self_attn.q_norm.weight")),
+                rows * n_head,
+                head_dim,
+            );
+            let k = rms_norm(
+                &k,
+                &get(&format!("{p}.self_attn.k_norm.weight")),
+                rows * n_kv,
+                head_dim,
+            );
+            (q, k)
+        } else {
+            (q, k)
+        };
+
         let q = apply_rope(&q, n_head);
         let k = apply_rope(&k, n_kv);
 
@@ -1265,4 +1283,206 @@ fn tight_budget_returns_capacity_exceeded_cleanly() {
     drop(model);
     drop(store);
     assert_eq!(init_budget.live_bytes().unwrap(), 0);
+}
+
+#[test]
+fn qwen3_hf_json_parsing_and_defaults() {
+    let qwen3_8b_json = r#"{
+        "architectures": ["Qwen3ForCausalLM"],
+        "attention_bias": false,
+        "attention_dropout": 0.0,
+        "head_dim": 128,
+        "hidden_act": "silu",
+        "hidden_size": 4096,
+        "intermediate_size": 12288,
+        "max_position_embeddings": 40960,
+        "model_type": "qwen3",
+        "num_attention_heads": 32,
+        "num_hidden_layers": 36,
+        "num_key_value_heads": 8,
+        "rms_norm_eps": 1e-06,
+        "rope_scaling": null,
+        "rope_theta": 1000000,
+        "sliding_window": null,
+        "tie_word_embeddings": false,
+        "use_sliding_window": false,
+        "vocab_size": 151936
+    }"#;
+    let cfg = DenseCausalLmConfig::from_hf_json(qwen3_8b_json).unwrap();
+    assert_eq!(cfg.architecture, DenseArchitecture::Qwen3);
+    assert_eq!(cfg.architecture.model_type(), "qwen3");
+    assert_eq!(cfg.vocab_size, 151_936);
+    assert_eq!(cfg.hidden_size, 4096);
+    assert_eq!(cfg.intermediate_size, 12_288);
+    assert_eq!(cfg.num_hidden_layers, 36);
+    assert_eq!(cfg.num_attention_heads, 32);
+    assert_eq!(cfg.num_key_value_heads, 8);
+    assert_eq!(cfg.head_dim, 128);
+    assert_eq!(cfg.max_position_embeddings, 40_960);
+    assert_eq!(cfg.rms_norm_eps, 1e-6);
+    assert_eq!(cfg.rope_theta, 1_000_000.0);
+    assert_eq!(cfg.sliding_window, None);
+    assert!(!cfg.attention_bias);
+    assert!(!cfg.attention_output_bias);
+    assert!(!cfg.mlp_bias);
+    assert!(cfg.qk_norm);
+    assert!(!cfg.tie_word_embeddings);
+
+    // Fail-closed on unknown model_type and quantization_config.
+    let bad_model = qwen3_8b_json.replace(r#""qwen3""#, r#""qwen4_unknown""#);
+    assert!(matches!(
+        DenseCausalLmConfig::from_hf_json(&bad_model),
+        Err(OjasError::Unsupported { .. })
+    ));
+    let quantized = qwen3_8b_json.replace(
+        r#""vocab_size": 151936"#,
+        r#""vocab_size": 151936, "quantization_config": {"quant_method": "awq"}"#,
+    );
+    assert!(matches!(
+        DenseCausalLmConfig::from_hf_json(&quantized),
+        Err(OjasError::Unsupported { .. })
+    ));
+}
+
+#[test]
+fn qwen3_qk_norm_before_rope_matches_f64_reference_and_autograd() {
+    let (budget, backend) = exact_cpu(64 * 1024 * 1024);
+    let cfg = DenseCausalLmConfig::qwen3(24, 16, 32, 2, 4, 2, 4, 16, false).unwrap();
+    let mut store = ParamStore::new();
+    let model = DenseCausalLm::new(cfg.clone(), 42, &budget, &mut store).unwrap();
+
+    // Non-trivial q_norm / k_norm weights so QK-Norm visibly changes logits.
+    for i in 0..cfg.num_hidden_layers {
+        let qn = store
+            .get(&format!("model.layers.{i}.self_attn.q_norm.weight"))
+            .expect("q_norm registered");
+        let kn = store
+            .get(&format!("model.layers.{i}.self_attn.k_norm.weight"))
+            .expect("k_norm registered");
+        assert_eq!(qn.shape(), vec![cfg.head_dim]);
+        assert_eq!(kn.shape(), vec![cfg.head_dim]);
+        qn.set_tensor(Tensor::from_f32(&[1.25, 0.75, 1.5, 0.5], &[cfg.head_dim], &budget).unwrap());
+        kn.set_tensor(Tensor::from_f32(&[0.6, 1.4, 0.9, 1.1], &[cfg.head_dim], &budget).unwrap());
+    }
+    assert!(model.lm_head.is_some());
+    assert!(store.get("lm_head.weight").is_some());
+
+    let ids_data = vec![1u32, 5, 12, 3, 7, 2, 19, 4];
+    let ids = Tensor::from_u32(&ids_data, &[2, 4], &budget).unwrap();
+    let mut eval = Eval::new(backend.clone());
+    let logits = model.forward_logits(&mut eval, &ids).unwrap();
+    let got = logits.to_f32_vec().unwrap();
+    let want = reference_dense_causal_lm_f64(&cfg, &store, &ids_data, 2, 4);
+    assert_close_f64("qwen3_eval_logits", &got, &want, 1e-4, 1e-4);
+
+    // Confirm QK-Norm is actually applied: disabling qk_norm in the reference
+    // produces materially different logits.
+    let mut no_qk_cfg = cfg.clone();
+    no_qk_cfg.qk_norm = false;
+    let no_qk = reference_dense_causal_lm_f64(&no_qk_cfg, &store, &ids_data, 2, 4);
+    let max_diff = want
+        .iter()
+        .zip(no_qk.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f64, f64::max);
+    assert!(
+        max_diff > 1e-2,
+        "expected QK-Norm to change logits materially, max_diff={max_diff}"
+    );
+
+    // Autograd forward/backward parity with Eval and non-zero grads on q_norm/k_norm.
+    let targets = Tensor::from_u32(&[5u32, 12, 3, 0, 2, 19, 4, 1], &[2, 4], &budget).unwrap();
+    let mut tape = Tape::new(backend);
+    let loss_v = model.forward_loss(&mut tape, &ids, &targets, None).unwrap();
+    tape.backward(loss_v).unwrap();
+    let grads = extract_grads_and_clear(&mut tape, store.all()).unwrap();
+    assert_eq!(grads.len(), store.all().len());
+    let qn_idx = store
+        .all()
+        .iter()
+        .position(|p| p.name() == "model.layers.0.self_attn.q_norm.weight")
+        .unwrap();
+    let kn_idx = store
+        .all()
+        .iter()
+        .position(|p| p.name() == "model.layers.0.self_attn.k_norm.weight")
+        .unwrap();
+    assert!(grads[qn_idx].is_some(), "q_norm must receive gradient");
+    assert!(grads[kn_idx].is_some(), "k_norm must receive gradient");
+}
+
+#[test]
+fn qwen3_sharded_untied_hf_checkpoint_load() {
+    let (budget, backend) = exact_cpu(64 * 1024 * 1024);
+    let dir = TempDir::new("qwen3_sharded");
+
+    let cfg_json = r#"{
+        "model_type": "qwen3",
+        "vocab_size": 20,
+        "hidden_size": 16,
+        "intermediate_size": 24,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 4,
+        "max_position_embeddings": 16,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 1000000.0,
+        "hidden_act": "silu",
+        "attention_bias": false,
+        "tie_word_embeddings": false
+    }"#;
+    fs::write(dir.path().join("config.json"), cfg_json).unwrap();
+
+    let cfg = DenseCausalLmConfig::from_hf_json(cfg_json).unwrap();
+    let mut src_store = ParamStore::new();
+    let _src_model = DenseCausalLm::new(cfg.clone(), 99, &budget, &mut src_store).unwrap();
+
+    // Split parameters across two safetensors shards.
+    let params = src_store.all();
+    let mid = params.len() / 2;
+    let mut weight_map = BTreeMap::new();
+    for (shard_idx, slice) in [(1, &params[..mid]), (2, &params[mid..])] {
+        let filename = format!("model-0000{shard_idx}-of-00002.safetensors");
+        let mut owned: Vec<(String, Vec<u64>, Vec<u8>)> = Vec::new();
+        for p in slice {
+            let name = p.name();
+            let shape: Vec<u64> = p.shape().iter().map(|&d| d as u64).collect();
+            let vals = p.tensor().to_f32_vec().unwrap();
+            let bytes = encode_f32_as(StDtype::F32, &vals).unwrap();
+            weight_map.insert(name.clone(), filename.clone());
+            owned.push((name, shape, bytes));
+        }
+        let entries: Vec<TensorOut<'_>> = owned
+            .iter()
+            .map(|(n, s, d)| TensorOut {
+                name: n,
+                dtype: StDtype::F32,
+                shape: s,
+                data: d,
+            })
+            .collect();
+        write_safetensors(&dir.path().join(&filename), &entries, &[]).unwrap();
+    }
+    let map_entries: Vec<String> = weight_map
+        .iter()
+        .map(|(k, v)| format!("    \"{k}\": \"{v}\""))
+        .collect();
+    let index_json = format!(
+        "{{\n  \"weight_map\": {{\n{}\n  }}\n}}\n",
+        map_entries.join(",\n")
+    );
+    fs::write(dir.path().join("model.safetensors.index.json"), index_json).unwrap();
+
+    let (loaded, loaded_store) = DenseCausalLm::from_hf_dir(dir.path(), &backend, &budget).unwrap();
+    assert_eq!(loaded.config(), &cfg);
+    assert!(loaded.lm_head.is_some());
+
+    let ids_data = vec![0u32, 3, 7, 11];
+    let ids = Tensor::from_u32(&ids_data, &[1, 4], &budget).unwrap();
+    let mut eval = Eval::new(backend);
+    let logits = loaded.forward_logits(&mut eval, &ids).unwrap();
+    let got = logits.to_f32_vec().unwrap();
+    let want = reference_dense_causal_lm_f64(&cfg, &loaded_store, &ids_data, 1, 4);
+    assert_close_f64("qwen3_sharded_logits", &got, &want, 1e-4, 1e-4);
 }
