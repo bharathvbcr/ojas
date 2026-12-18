@@ -11,8 +11,8 @@ use ojas_cpu::CpuBackend;
 use ojas_io::{encode_f32_as, write_safetensors, StDtype, TensorOut};
 use ojas_nn::{
     extract_grads_and_clear, AdamW, DenseArchitecture, DenseCausalLm, DenseCausalLmConfig, Eval,
-    GroupedQueryAttention, Linear, LrSchedule, Module, ParamStore, RotaryEmbedding, SwiGluMlp,
-    Trainer, TrainerConfig, TransformerBlock,
+    Executor, GroupedQueryAttention, Linear, LrSchedule, Module, ParamStore, RotaryEmbedding,
+    SwiGluMlp, Trainer, TrainerConfig, TransformerBlock,
 };
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1265,4 +1265,238 @@ fn tight_budget_returns_capacity_exceeded_cleanly() {
     drop(model);
     drop(store);
     assert_eq!(init_budget.live_bytes().unwrap(), 0);
+}
+
+#[test]
+fn qwen3_8b_hf_config_parsing_and_validation() {
+    let qwen3_8b_json = r#"{
+        "model_type": "qwen3",
+        "vocab_size": 151936,
+        "hidden_size": 4096,
+        "intermediate_size": 12288,
+        "num_hidden_layers": 36,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "max_position_embeddings": 40960,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 1000000.0,
+        "hidden_act": "silu",
+        "attention_bias": false,
+        "attention_dropout": 0.0,
+        "tie_word_embeddings": false
+    }"#;
+    let cfg = DenseCausalLmConfig::from_hf_json(qwen3_8b_json).unwrap();
+    assert_eq!(cfg.architecture, DenseArchitecture::Qwen3);
+    assert_eq!(cfg.architecture.model_type(), "qwen3");
+    assert_eq!(cfg.vocab_size, 151_936);
+    assert_eq!(cfg.hidden_size, 4096);
+    assert_eq!(cfg.intermediate_size, 12_288);
+    assert_eq!(cfg.num_hidden_layers, 36);
+    assert_eq!(cfg.num_attention_heads, 32);
+    assert_eq!(cfg.num_key_value_heads, 8);
+    assert_eq!(cfg.head_dim, 128);
+    assert_eq!(cfg.max_position_embeddings, 40_960);
+    assert!(!cfg.tie_word_embeddings);
+    assert!(!cfg.attention_bias);
+    assert!(!cfg.attention_output_bias);
+    assert!(cfg.qk_norm);
+
+    // Quantized Qwen3 config must still be rejected fail-closed.
+    let quant_qwen3 = qwen3_8b_json.replace(
+        r#""tie_word_embeddings": false"#,
+        r#""tie_word_embeddings": false, "quantization_config": {"quant_method": "awq"}"#,
+    );
+    assert!(matches!(
+        DenseCausalLmConfig::from_hf_json(&quant_qwen3),
+        Err(OjasError::Unsupported { .. })
+    ));
+}
+
+#[test]
+fn gqa_qk_norm_applied_before_rope_differs_from_no_qk_norm() {
+    let budget = Budget::new(64 * 1024 * 1024);
+    let backend = CpuBackend::new(budget.clone());
+    let mut eval = Eval::new(backend);
+
+    let (hidden, num_heads, num_kv_heads, head_dim) = (16, 4, 2, 4);
+    let rope = RotaryEmbedding::new(head_dim, 32, 10_000.0, &budget).unwrap();
+
+    let mut store_plain = ParamStore::new();
+    let gqa_plain = GroupedQueryAttention::new(
+        "self_attn",
+        hidden,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        false,
+        false,
+        None,
+        rope.clone(),
+        42,
+        &budget,
+        &mut store_plain,
+    )
+    .unwrap();
+    assert!(gqa_plain.q_norm.is_none());
+    assert!(gqa_plain.k_norm.is_none());
+
+    let mut store_qk = ParamStore::new();
+    let gqa_qk = GroupedQueryAttention::new_with_qk_norm(
+        "self_attn",
+        hidden,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        false,
+        false,
+        Some(1e-6),
+        None,
+        rope.clone(),
+        42,
+        &budget,
+        &mut store_qk,
+    )
+    .unwrap();
+    assert!(gqa_qk.q_norm.is_some());
+    assert!(gqa_qk.k_norm.is_some());
+
+    // Set non-uniform per-head QK-Norm weights so ordering relative to RoPE is observable.
+    let q_norm_w = Tensor::from_f32(&[0.5, 1.5, 2.0, 0.25], &[head_dim], &budget).unwrap();
+    let k_norm_w = Tensor::from_f32(&[1.25, 0.75, 0.5, 1.75], &[head_dim], &budget).unwrap();
+    gqa_qk
+        .q_norm
+        .as_ref()
+        .unwrap()
+        .weight
+        .set_tensor(q_norm_w.clone());
+    gqa_qk
+        .k_norm
+        .as_ref()
+        .unwrap()
+        .weight
+        .set_tensor(k_norm_w.clone());
+
+    let x_data: Vec<f32> = (0..(2 * 3 * hidden))
+        .map(|i| ((i as f32) * 0.37 - 1.2) * 2.5)
+        .collect();
+    let x = Tensor::from_f32(&x_data, &[2, 3, hidden], &budget).unwrap();
+
+    let out_plain = gqa_plain
+        .forward_with_offset(&mut eval, x.clone(), 3)
+        .unwrap();
+    let out_qk = gqa_qk.forward_with_offset(&mut eval, x.clone(), 3).unwrap();
+
+    let plain_vals = out_plain.f32_slice().unwrap();
+    let qk_vals = out_qk.f32_slice().unwrap();
+    let max_diff = plain_vals
+        .iter()
+        .zip(qk_vals.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_diff > 1e-2,
+        "expected QK-Norm to materially change attention output, max_diff={max_diff}"
+    );
+
+    // Independently verify pre-RoPE QK-Norm matches manual step-by-step execution.
+    let q_proj = gqa_qk.q_proj.forward(&mut eval, x.clone()).unwrap();
+    let k_proj = gqa_qk.k_proj.forward(&mut eval, x.clone()).unwrap();
+    let v_proj = gqa_qk.v_proj.forward(&mut eval, x).unwrap();
+    let q_r = eval.reshape(&q_proj, &[2, 3, num_heads, head_dim]).unwrap();
+    let k_r = eval
+        .reshape(&k_proj, &[2, 3, num_kv_heads, head_dim])
+        .unwrap();
+    let v_r = eval
+        .reshape(&v_proj, &[2, 3, num_kv_heads, head_dim])
+        .unwrap();
+    let q_n = eval.rms_norm(&q_r, &q_norm_w, 1e-6).unwrap();
+    let k_n = eval.rms_norm(&k_r, &k_norm_w, 1e-6).unwrap();
+    let (q_rot, k_rot) = rope.apply_qk(&mut eval, &q_n, &k_n, 3).unwrap();
+    let q_t = eval.permute(&q_rot, &[0, 2, 1, 3]).unwrap();
+    let k_t = eval.permute(&k_rot, &[0, 2, 1, 3]).unwrap();
+    let v_t = eval.permute(&v_r, &[0, 2, 1, 3]).unwrap();
+    let attn = eval.causal_sdpa(&q_t, &k_t, &v_t, None).unwrap();
+    let attn = eval.permute(&attn, &[0, 2, 1, 3]).unwrap();
+    let attn = eval.reshape(&attn, &[2, 3, num_heads * head_dim]).unwrap();
+    let expected = gqa_qk.o_proj.forward(&mut eval, attn).unwrap();
+
+    assert_eq!(qk_vals, expected.f32_slice().unwrap());
+}
+
+#[test]
+fn qwen3_dense_causal_lm_sharded_untied_hf_load() {
+    let budget = Budget::new(64 * 1024 * 1024);
+    let backend = CpuBackend::new(budget.clone());
+    let mut eval = Eval::new(backend.clone());
+
+    let cfg = DenseCausalLmConfig::qwen3(23, 16, 24, 2, 4, 2, 4, 32, false).unwrap();
+    let mut src_store = ParamStore::new();
+    let src_model = DenseCausalLm::new(cfg, 11, &budget, &mut src_store).unwrap();
+    assert!(src_model.lm_head.is_some());
+    assert!(src_store
+        .all()
+        .iter()
+        .any(|p| p.name() == "model.layers.0.self_attn.q_norm.weight"));
+    assert!(src_store
+        .all()
+        .iter()
+        .any(|p| p.name() == "model.layers.0.self_attn.k_norm.weight"));
+
+    let dir = TempDir::new("qwen3_sharded");
+
+    let cfg_json = r#"{
+        "model_type": "qwen3",
+        "vocab_size": 23,
+        "hidden_size": 16,
+        "intermediate_size": 24,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 4,
+        "max_position_embeddings": 32,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 1000000.0,
+        "tie_word_embeddings": false
+    }"#;
+    fs::write(dir.path().join("config.json"), cfg_json).unwrap();
+
+    let params = src_store.all();
+    let mid = params.len() / 2;
+    let shard1 = "model-00001-of-00002.safetensors";
+    let shard2 = "model-00002-of-00002.safetensors";
+
+    let mut weight_map_entries = Vec::new();
+    for (shard_name, slice) in [(shard1, &params[..mid]), (shard2, &params[mid..])] {
+        let mut owned: Vec<(String, Vec<u64>, Vec<u8>)> = Vec::new();
+        for p in slice {
+            let t = p.tensor();
+            let shape: Vec<u64> = t.shape().iter().map(|&d| d as u64).collect();
+            let bytes = encode_f32_as(StDtype::F32, t.f32_slice().unwrap()).unwrap();
+            weight_map_entries.push(format!(r#""{}": "{}""#, p.name(), shard_name));
+            owned.push((p.name(), shape, bytes));
+        }
+        let entries: Vec<TensorOut<'_>> = owned
+            .iter()
+            .map(|(n, s, d)| TensorOut {
+                name: n,
+                dtype: StDtype::F32,
+                shape: s,
+                data: d,
+            })
+            .collect();
+        write_safetensors(&dir.path().join(shard_name), &entries, &[]).unwrap();
+    }
+    let index_json = format!(
+        r#"{{"metadata": {{"total_size": 0}}, "weight_map": {{{}}}}}"#,
+        weight_map_entries.join(", ")
+    );
+    fs::write(dir.path().join("model.safetensors.index.json"), index_json).unwrap();
+
+    let (loaded, _loaded_store) =
+        DenseCausalLm::from_hf_dir(dir.path(), &backend, &budget).unwrap();
+    let ids = Tensor::from_u32(&[1, 5, 9, 2], &[1, 4], &budget).unwrap();
+    let expected = src_model.forward_logits(&mut eval, &ids).unwrap();
+    let actual = loaded.forward_logits(&mut eval, &ids).unwrap();
+    assert_eq!(expected.f32_slice().unwrap(), actual.f32_slice().unwrap());
 }
