@@ -74,27 +74,21 @@ fn base_identity() -> BaseIdentity {
     let sha = SHA
         .get_or_init(|| open_sha256_hex(&dir().join(BASE_FILE)).unwrap().1)
         .clone();
-    BaseIdentity {
-        file_name: BASE_FILE.to_string(),
-        sha256: sha,
-        shards: Vec::new(),
-        quantizer: None,
-    }
+    BaseIdentity::single(BASE_FILE, sha, None)
 }
 
 fn open_config(widest: usize) -> OpenConfig {
-    OpenConfig {
-        spec: spec(),
-        prefix: PREFIX.to_string(),
-        base_path: dir().join(BASE_FILE),
-        base_file: None,
-        base_id: base_identity(),
-        linears: DType::F32,
-        table: DType::F32,
+    OpenConfig::new(
+        spec(),
+        PREFIX,
+        dir().join(BASE_FILE),
+        base_identity(),
         widest,
-        chunk: DEFAULT_CE_CHUNK,
-        activations: ActivationCheckpoint::Off,
-    }
+    )
+    .with_linears(DType::F32)
+    .with_table(DType::F32)
+    .with_chunk(DEFAULT_CE_CHUNK)
+    .with_activations(ActivationCheckpoint::Off)
 }
 
 fn open_lora(widest: usize, nonzero_b: bool) -> P {
