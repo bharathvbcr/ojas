@@ -142,9 +142,9 @@ use ojas_core::{AdamWConfig, Backend, BackendId, Budget, CeChunk, DType, OjasErr
 use ojas_data::CounterRng;
 use ojas_io::sha256::HashedFile;
 use ojas_train::lappi::step::{
-    accumulate_rows, check_batch, check_batch_request, check_per_entry, AdamWHyper, AdapterMode,
-    BankMode, CheckpointContext, HiddenGrad, PackedSequenceJob, ParamSpec, RowBatch, RowTargets,
-    SequenceJob, StepError, StepProvider, StorageDtype,
+    accumulate_rows, check_batch, check_batch_request, check_per_entry, AdapterMode, BankMode,
+    CheckpointContext, HiddenGrad, PackedSequenceJob, ParamSpec, RowBatch, RowTargets, SequenceJob,
+    StepError, StepProvider, StorageDtype,
 };
 
 use crate::block::ActivationCheckpoint;
@@ -2314,7 +2314,7 @@ fn adamw_batch<'a>(
     grads: &'a [Tensor],
     names: &'a [String],
     leaf_entry: &'a [usize],
-    hyper: &AdamWHyper,
+    hyper: &AdamWConfig,
     lr_scale: &[f64],
     weight_decay: &[f64],
 ) -> Vec<AdamWEntry<'a>> {
@@ -2336,6 +2336,7 @@ fn adamw_batch<'a>(
                 beta2: hyper.beta2,
                 eps: hyper.eps,
                 weight_decay: weight_decay[entry],
+                grad_scale: 1.0,
             },
         })
         .collect()
@@ -2596,7 +2597,7 @@ impl<B: Backend> StepProvider for TapeStepProvider<B> {
     /// values.
     fn adamw_step(
         &mut self,
-        hyper: &AdamWHyper,
+        hyper: &AdamWConfig,
         step: u64,
         lr_scale: &[f64],
         weight_decay: &[f64],

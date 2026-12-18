@@ -18,7 +18,7 @@ use ojas_model::{
 };
 
 fn config() -> TrainConfig {
-    let schedule = LrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
+    let schedule = LrSchedule::from(CosineSchedule::new(2, 40).unwrap());
     TrainConfig::nanolab(2, 32, 2, 1337, schedule)
 }
 

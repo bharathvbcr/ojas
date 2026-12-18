@@ -22,7 +22,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use ojas_core::step::{
-    AdamWHyper, AdapterMode, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError,
+    AdamWConfig, AdapterMode, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError,
     StepProvider,
 };
 use ojas_core::{exp_f64, log1p_f64};
@@ -657,12 +657,13 @@ impl DpoTrainer {
             Some(max_norm) if grad_norm > max_norm => max_norm / grad_norm,
             _ => 1.0,
         };
-        let hyper = AdamWHyper {
+        let hyper = AdamWConfig {
             lr: self.config.lr,
             beta1: self.config.beta1,
             beta2: self.config.beta2,
             eps: self.config.eps,
             grad_scale,
+            weight_decay: 0.0,
         };
 
         let n_trainable = provider.parameters().iter().filter(|p| p.trainable).count();
@@ -891,7 +892,7 @@ mod tests {
         }
         fn adamw_step(
             &mut self,
-            hyper: &AdamWHyper,
+            hyper: &AdamWConfig,
             step: u64,
             _lr_scale: &[f64],
             _weight_decay: &[f64],
