@@ -175,6 +175,7 @@ pub fn collect(repo_root: &Path) -> Result<Capabilities, String> {
         .map_err(|e| format!("failed to parse {}: {e}", core_backend_path.display()))?;
 
     let macro_methods = parse_with_backend_methods(&core_ast)?;
+    let macro_op_methods = parse_with_backend_op_methods(&core_ast)?;
     let (trait_methods, refusing_trait_defaults) = parse_backend_traits(&core_ast)?;
 
     let macro_set: BTreeSet<&str> = macro_methods.iter().map(String::as_str).collect();
@@ -186,6 +187,13 @@ pub fn collect(repo_root: &Path) -> Result<Capabilities, String> {
             "with_backend_methods! disagrees with Backend* traits: missing_in_macro={missing_in_macro:?}, extra_in_macro={extra_in_macro:?}"
         ));
     }
+
+    let autocast_path = canonical_root.join("ojas-core/src/autocast.rs");
+    let autocast_src = fs::read_to_string(&autocast_path)
+        .map_err(|e| format!("failed to read {}: {e}", autocast_path.display()))?;
+    let autocast_ast = syn::parse_file(&autocast_src)
+        .map_err(|e| format!("failed to parse {}: {e}", autocast_path.display()))?;
+    verify_autocast_dtype_boundary_policy(&macro_op_methods, &autocast_ast)?;
 
     let refusing_set: BTreeSet<&str> = refusing_trait_defaults.iter().map(String::as_str).collect();
 
@@ -408,6 +416,17 @@ fn normalize_path(path: &Path) -> PathBuf {
 }
 
 pub fn parse_with_backend_methods(ast: &syn::File) -> Result<Vec<String>, String> {
+    parse_with_backend_methods_filtered(ast, false)
+}
+
+pub fn parse_with_backend_op_methods(ast: &syn::File) -> Result<Vec<String>, String> {
+    parse_with_backend_methods_filtered(ast, true)
+}
+
+fn parse_with_backend_methods_filtered(
+    ast: &syn::File,
+    ops_only: bool,
+) -> Result<Vec<String>, String> {
     for item in &ast.items {
         if let Item::Macro(mac) = item {
             if mac
@@ -416,7 +435,7 @@ pub fn parse_with_backend_methods(ast: &syn::File) -> Result<Vec<String>, String
                 .is_some_and(|id| id == "with_backend_methods")
             {
                 let mut methods = Vec::new();
-                extract_macro_fn_names(mac.mac.tokens.clone(), &mut methods);
+                extract_macro_fn_names(mac.mac.tokens.clone(), ops_only, &mut methods);
                 if methods.is_empty() {
                     return Err("with_backend_methods! contained no fn entries".to_string());
                 }
@@ -430,13 +449,13 @@ pub fn parse_with_backend_methods(ast: &syn::File) -> Result<Vec<String>, String
     )
 }
 
-fn extract_macro_fn_names(tokens: proc_macro2::TokenStream, out: &mut Vec<String>) {
+fn extract_macro_fn_names(tokens: proc_macro2::TokenStream, ops_only: bool, out: &mut Vec<String>) {
     use proc_macro2::TokenTree;
     let stream: Vec<TokenTree> = tokens.into_iter().collect();
     let mut i = 0;
     while i < stream.len() {
         match &stream[i] {
-            TokenTree::Ident(ident) if ident == "op" || ident == "pure" => {
+            TokenTree::Ident(ident) if ident == "op" || (!ops_only && ident == "pure") => {
                 if let (Some(TokenTree::Ident(fn_kw)), Some(TokenTree::Ident(name))) =
                     (stream.get(i + 1), stream.get(i + 2))
                 {
@@ -448,12 +467,168 @@ fn extract_macro_fn_names(tokens: proc_macro2::TokenStream, out: &mut Vec<String
                 }
             }
             TokenTree::Group(group) => {
-                extract_macro_fn_names(group.stream(), out);
+                extract_macro_fn_names(group.stream(), ops_only, out);
             }
             _ => {}
         }
         i += 1;
     }
+}
+
+pub fn verify_autocast_dtype_boundary_policy(
+    op_methods: &[String],
+    autocast_ast: &syn::File,
+) -> Result<(), String> {
+    let mut policy: BTreeMap<String, String> = BTreeMap::new();
+    let mut found_const = false;
+
+    for item in &autocast_ast.items {
+        if let Item::Const(c) = item {
+            if c.ident == "AUTOCAST_DTYPE_BOUNDARY_POLICY" {
+                found_const = true;
+                let array = match c.expr.as_ref() {
+                    Expr::Reference(r) => match r.expr.as_ref() {
+                        Expr::Array(a) => a,
+                        _ => {
+                            return Err(
+                                "AUTOCAST_DTYPE_BOUNDARY_POLICY must be a slice literal `&[...]`"
+                                    .to_string(),
+                            );
+                        }
+                    },
+                    _ => {
+                        return Err(
+                            "AUTOCAST_DTYPE_BOUNDARY_POLICY must be a slice literal `&[...]`"
+                                .to_string(),
+                        );
+                    }
+                };
+                for elem in &array.elems {
+                    let Expr::Tuple(tup) = elem else {
+                        return Err(
+                            "AUTOCAST_DTYPE_BOUNDARY_POLICY entries must be `(op, policy)` tuples"
+                                .to_string(),
+                        );
+                    };
+                    if tup.elems.len() != 2 {
+                        return Err(
+                            "AUTOCAST_DTYPE_BOUNDARY_POLICY entries must have 2 tuple elements"
+                                .to_string(),
+                        );
+                    }
+                    let op_name = match &tup.elems[0] {
+                        Expr::Lit(syn::ExprLit {
+                            lit: syn::Lit::Str(s),
+                            ..
+                        }) => s.value(),
+                        _ => {
+                            return Err(
+                                "AUTOCAST_DTYPE_BOUNDARY_POLICY first tuple element must be a string literal"
+                                    .to_string(),
+                            );
+                        }
+                    };
+                    let variant = match &tup.elems[1] {
+                        Expr::Path(p) => p
+                            .path
+                            .segments
+                            .last()
+                            .map(|seg| seg.ident.to_string())
+                            .ok_or_else(|| {
+                                format!(
+                                    "AUTOCAST_DTYPE_BOUNDARY_POLICY entry `{op_name}` has empty policy path"
+                                )
+                            })?,
+                        _ => {
+                            return Err(format!(
+                                "AUTOCAST_DTYPE_BOUNDARY_POLICY entry `{op_name}` second element must be a path"
+                            ));
+                        }
+                    };
+                    if policy.insert(op_name.clone(), variant).is_some() {
+                        return Err(format!(
+                            "duplicate entry `{op_name}` in AUTOCAST_DTYPE_BOUNDARY_POLICY"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if !found_const {
+        return Err(
+            "could not find `AUTOCAST_DTYPE_BOUNDARY_POLICY` in ojas-core/src/autocast.rs"
+                .to_string(),
+        );
+    }
+
+    let op_set: BTreeSet<&str> = op_methods.iter().map(String::as_str).collect();
+    let policy_set: BTreeSet<&str> = policy.keys().map(String::as_str).collect();
+    if op_set != policy_set {
+        let missing: Vec<&str> = op_set.difference(&policy_set).copied().collect();
+        let extra: Vec<&str> = policy_set.difference(&op_set).copied().collect();
+        return Err(format!(
+            "AUTOCAST_DTYPE_BOUNDARY_POLICY disagrees with BACKEND_OP_METHODS: missing={missing:?}, extra={extra:?}"
+        ));
+    }
+
+    let mut autocast_method_bodies: BTreeMap<String, String> = BTreeMap::new();
+    for item in &autocast_ast.items {
+        if let Item::Impl(imp) = item {
+            let Some((_, ref trait_path, _)) = imp.trait_ else {
+                continue;
+            };
+            let trait_name = trait_path
+                .segments
+                .last()
+                .map(|s| s.ident.to_string())
+                .unwrap_or_default();
+            if !BACKEND_TRAITS.contains(&trait_name.as_str()) {
+                continue;
+            }
+            let self_ty_name = match imp.self_ty.as_ref() {
+                syn::Type::Path(tp) => tp
+                    .path
+                    .segments
+                    .last()
+                    .map(|s| s.ident.to_string())
+                    .unwrap_or_default(),
+                _ => continue,
+            };
+            if self_ty_name != "Autocast" {
+                continue;
+            }
+            for impl_item in &imp.items {
+                if let syn::ImplItem::Fn(func) = impl_item {
+                    let name = func.sig.ident.to_string();
+                    let body_tokens = quote::ToTokens::to_token_stream(&func.block).to_string();
+                    autocast_method_bodies.insert(name, body_tokens);
+                }
+            }
+        }
+    }
+
+    let mut missing_widening = Vec::new();
+    for (op, variant) in &policy {
+        if variant == "F32Boundary" {
+            let Some(body) = autocast_method_bodies.get(op) else {
+                return Err(format!(
+                    "Autocast is missing Backend impl method for F32Boundary op `{op}`"
+                ));
+            };
+            if !body.contains("ensure_f32") {
+                missing_widening.push(op.as_str());
+            }
+        }
+    }
+
+    if !missing_widening.is_empty() {
+        return Err(format!(
+            "Autocast F32Boundary methods missing `ensure_f32`: {missing_widening:?}"
+        ));
+    }
+
+    Ok(())
 }
 
 pub fn parse_backend_traits(ast: &syn::File) -> Result<(Vec<String>, Vec<String>), String> {
@@ -879,5 +1054,48 @@ mod tests {
         assert!(dtype_pos < extensions_pos);
         assert!(extensions_pos < schema_pos);
         assert!(schema_pos < siblings_pos);
+    }
+
+    #[test]
+    fn verifies_autocast_f32_boundary_policy_and_detects_missing_ensure_f32() {
+        let ops = vec!["abs_forward".to_string(), "linear_forward".to_string()];
+
+        let ok_src = r#"
+            pub const AUTOCAST_DTYPE_BOUNDARY_POLICY: &[(&str, AutocastDtypeBoundary)] = &[
+                ("abs_forward", AutocastDtypeBoundary::F32Boundary),
+                ("linear_forward", AutocastDtypeBoundary::MatmulClass),
+            ];
+            impl<B: Backend> BackendFloat for Autocast<B> {
+                fn abs_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+                    let input = self.ensure_f32(input)?;
+                    self.inner.abs_forward(&input)
+                }
+            }
+            impl<B: Backend> BackendModule for Autocast<B> {
+                fn linear_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+                    self.inner.linear_forward(a, b)
+                }
+            }
+        "#;
+        let ok_ast = syn::parse_file(ok_src).unwrap();
+        verify_autocast_dtype_boundary_policy(&ops, &ok_ast).unwrap();
+
+        let missing_widening_src = r#"
+            pub const AUTOCAST_DTYPE_BOUNDARY_POLICY: &[(&str, AutocastDtypeBoundary)] = &[
+                ("abs_forward", AutocastDtypeBoundary::F32Boundary),
+                ("linear_forward", AutocastDtypeBoundary::MatmulClass),
+            ];
+            impl<B: Backend> BackendFloat for Autocast<B> {
+                fn abs_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+                    self.inner.abs_forward(input)
+                }
+            }
+        "#;
+        let bad_ast = syn::parse_file(missing_widening_src).unwrap();
+        let err = verify_autocast_dtype_boundary_policy(&ops, &bad_ast).unwrap_err();
+        assert!(
+            err.contains("abs_forward"),
+            "expected error naming `abs_forward`, got: {err}"
+        );
     }
 }
