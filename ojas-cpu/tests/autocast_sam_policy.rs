@@ -47,6 +47,7 @@ const OUTSIDE_THE_SAM_SET: &[&str] = &[
     "budget",
     "cached_attention_forward",
     "cached_attention_forward_with_bias",
+    "cached_attention_masked_forward",
     "capabilities",
     "cast_bf16",
     "cast_f16",
@@ -440,6 +441,8 @@ fn arguments(op: &str) -> Vec<Tensor> {
                 prob(&[3, 8], 180),
             ]
         }
+        "log_sigmoid_forward" => vec![tensor(&[3, 8], 85, 2.0)],
+        "log_sigmoid_backward" => vec![tensor(&[3, 8], 85, 2.0), tensor(&[3, 8], 86, 1.0)],
         "kl_div_forward" | "kl_div_backward" => {
             vec![tensor(&[3, 8], 79, 2.0), prob(&[3, 8], 80)]
         }
@@ -686,6 +689,8 @@ fn try_call<B: Backend>(op: &str, backend: &B, a: &[Tensor]) -> Result<Vec<Tenso
                 mask: Some(&a[4]),
             },
         )),
+        "log_sigmoid_forward" => one(backend.log_sigmoid_forward(&a[0])),
+        "log_sigmoid_backward" => one(backend.log_sigmoid_backward(&a[0], &a[1])),
         "kl_div_forward" => one(backend.kl_div_forward(&a[0], &a[1])),
         "kl_div_backward" => one(backend.kl_div_backward(&a[0], &a[1])),
         "nll_loss_forward" => one(backend.nll_loss_forward(&a[0], &nll_targets, None)),

@@ -23,18 +23,19 @@ use std::sync::Arc;
 
 use ojas_core::backend_contract::{sdpa_scale, window_start};
 use ojas_core::shapes::{
-    cached_attention_dims, cached_attention_with_bias_dims, kv_cache_write_dims,
-    paged_attention_dims, paged_kv_cache_write_dims, paged_kv_copy_blocks_dims, KvDims,
+    cached_attention_dims, cached_attention_masked_dims, cached_attention_with_bias_dims,
+    kv_cache_write_dims, paged_attention_dims, paged_kv_cache_write_dims,
+    paged_kv_copy_blocks_dims, KvDims,
 };
 use ojas_core::{
     bf16_to_f32, exp_exact, f32_to_bf16, f32_to_fp8_e4m3, fp8_e4m3_is_finite, fp8_e4m3_to_f32,
-    Budget, DType, OjasError, Tensor,
+    AttentionMask, Budget, DType, OjasError, Tensor,
 };
 
-use crate::attn::{mix_values, score_rows, softmax_range, TASK_WORK};
+use crate::attn::{mix_values, saxpy_up, scaled_dot, score_rows, softmax_range, TASK_WORK};
 use crate::pool::Exec;
 use crate::validate::{
-    all_finite, check_f32, fill_out, nonfinite, product, room_for, shape, Shared,
+    all_finite, bool_values, check_f32, fill_out, nonfinite, product, room_for, shape, Shared,
 };
 
 /// The cache slots holding `positions`, as at most two runs of slots
@@ -168,6 +169,274 @@ pub(crate) fn cached_attention_forward(
         let _scratch = room_for(op, budget, work)?;
         attend(op, exec, operands, dims, kv_len, scale, out)
     })
+}
+
+/// [`ojas_core::BackendModule::cached_attention_masked_forward`] on the CPU.
+pub(crate) fn cached_attention_masked_forward(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    [q, k_cache, v_cache]: [&Tensor; 3],
+    kv_len: usize,
+    window: Option<usize>,
+    mask: Option<&Tensor>,
+) -> Result<Tensor, OjasError> {
+    let (dims, mask_dims) =
+        cached_attention_masked_dims(q, k_cache, v_cache, kv_len, window, mask)?;
+    let Some(mask_t) = mask else {
+        return cached_attention_forward(op, budget, exec, [q, k_cache, v_cache], kv_len, window);
+    };
+    let mask_shape = mask_dims.expect("mask_dims when mask is Some");
+    let mask_bytes = bool_values(op, mask_t)?;
+    check_f32(op, q)?;
+    if k_cache.dtype() != DType::F32 {
+        return cached_attention_masked_low_prec(
+            op,
+            budget,
+            [q, k_cache, v_cache],
+            dims,
+            kv_len,
+            mask_bytes,
+            mask_shape,
+        );
+    }
+    let operands = [
+        Shared::new(op, q)?,
+        Shared::new(op, k_cache)?,
+        Shared::new(op, v_cache)?,
+    ];
+    check_read_slots(op, exec, [&operands[1], &operands[2]], &dims, kv_len)?;
+    let KvDims {
+        batch,
+        new: tq,
+        capacity,
+        heads,
+        kv_heads,
+        head_dim: d,
+        ..
+    } = dims;
+    let scale = sdpa_scale(u32::try_from(d).map_err(|_| OjasError::OutOfRange {
+        op,
+        detail: format!("head dim {d} does not fit in u32"),
+    })?)?;
+    let out_len = product(op, &[batch, tq, heads, d])?;
+    let tasks = batch * heads;
+    let inflight = if exec.pool.threads() <= 1 {
+        1
+    } else {
+        tasks.min(exec.pool.threads())
+    };
+    let widest = dims.visible(kv_len, tq - 1).len();
+    let work = out_len
+        .checked_add(product(op, &[inflight, 2, widest])?)
+        .ok_or_else(|| OjasError::OutOfRange {
+            op,
+            detail: "cached attention scratch length overflows".to_string(),
+        })?;
+    let mask_arc: Arc<[u8]> = Arc::from(mask_bytes);
+    fill_out(op, budget, exec, q.shape(), |out| {
+        if out.len() != out_len {
+            return Err(shape(
+                op,
+                format!("cached attention output {} != {out_len}", out.len()),
+            ));
+        }
+        let _scratch = room_for(op, budget, work)?;
+        let group = heads / kv_heads;
+        let stride = kv_heads * d;
+        let work_units = tasks
+            .saturating_mul(tq)
+            .saturating_mul(widest)
+            .saturating_mul(d);
+        let cancel = exec.pool.cancel_hook();
+        let [qv, kv, vv] = operands;
+        let parts = exec.map(tasks, work_units, TASK_WORK / 8, {
+            let cancel = Arc::clone(&cancel);
+            let mask_arc = Arc::clone(&mask_arc);
+            move |task| {
+                cancel()?;
+                let (q_vals, kb, vb) = (qv.values()?, kv.values()?, vv.values()?);
+                let (b, h) = (task / heads, task % heads);
+                let base = (b * capacity * kv_heads + h / group) * d;
+                let span = (capacity - 1) * stride + d;
+                let (kh, vh) = (&kb[base..base + span], &vb[base..base + span]);
+                let mut scores = vec![0.0f32; widest];
+                let mut probs = vec![0.0f32; widest];
+                let mut out_head = vec![0.0f32; tq * d];
+                let mb = if mask_shape.batch == 1 { 0 } else { b };
+                let mh = if mask_shape.heads == 1 { 0 } else { h };
+                let mplane = mb * mask_shape.heads + mh;
+                for i in 0..tq {
+                    cancel()?;
+                    let seen = dims.visible(kv_len, i);
+                    let qs = ((b * tq + i) * heads + h) * d;
+                    let q_row = &q_vals[qs..qs + d];
+                    let mq = if mask_shape.queries == 1 { 0 } else { i };
+                    let mrow_off = (mplane * mask_shape.queries + mq) * kv_len;
+                    let mrow = &mask_arc[mrow_off..mrow_off + kv_len];
+                    let mut max_s = f32::NEG_INFINITY;
+                    let mut any_visible = false;
+                    for (pos_idx, j) in seen.clone().enumerate() {
+                        if mrow[j] == 0 {
+                            continue;
+                        }
+                        any_visible = true;
+                        let slot = j % capacity;
+                        let k_row = &kh[slot * stride..slot * stride + d];
+                        let sc = scaled_dot(q_row, k_row, scale);
+                        if !sc.is_finite() {
+                            return Err(nonfinite(op));
+                        }
+                        scores[pos_idx] = sc;
+                        max_s = max_s.max(sc);
+                    }
+                    if !any_visible {
+                        continue;
+                    }
+                    let mut sum = 0.0f32;
+                    for (pos_idx, j) in seen.clone().enumerate() {
+                        if mrow[j] == 0 {
+                            continue;
+                        }
+                        let e = exp_exact(scores[pos_idx] - max_s);
+                        probs[pos_idx] = e;
+                        sum += e;
+                    }
+                    if !(sum.is_finite() && sum > 0.0) {
+                        return Err(nonfinite(op));
+                    }
+                    let out_row = &mut out_head[i * d..(i + 1) * d];
+                    for (pos_idx, j) in seen.enumerate() {
+                        if mrow[j] == 0 {
+                            continue;
+                        }
+                        let slot = j % capacity;
+                        let v_row = &vh[slot * stride..slot * stride + d];
+                        saxpy_up(out_row, v_row, probs[pos_idx] / sum);
+                    }
+                }
+                Ok::<_, OjasError>(out_head)
+            }
+        })?;
+        for (task, part) in parts.into_iter().enumerate() {
+            let part = part?;
+            let (b, h) = (task / heads, task % heads);
+            for i in 0..tq {
+                let dst = ((b * tq + i) * heads + h) * d;
+                out[dst..dst + d].copy_from_slice(&part[i * d..(i + 1) * d]);
+            }
+        }
+        Ok(())
+    })
+}
+
+fn cached_attention_masked_low_prec(
+    op: &'static str,
+    budget: &Budget,
+    [q, k_cache, v_cache]: [&Tensor; 3],
+    dims: KvDims,
+    kv_len: usize,
+    mask_bytes: &[u8],
+    mask_shape: AttentionMask,
+) -> Result<Tensor, OjasError> {
+    let KvDims {
+        batch,
+        new: tq,
+        capacity,
+        heads,
+        kv_heads,
+        head_dim: d,
+        ..
+    } = dims;
+    let scale = sdpa_scale(u32::try_from(d).map_err(|_| OjasError::OutOfRange {
+        op,
+        detail: format!("head dim {d} does not fit in u32"),
+    })?)?;
+    let qv = q.f32_slice()?;
+    let kv = KvReadView::from_tensor(op, k_cache)?;
+    let vv = KvReadView::from_tensor(op, v_cache)?;
+    let group = heads / kv_heads;
+    let stride = kv_heads * d;
+    let widest = dims.visible(kv_len, tq - 1).len();
+    let mut out = Tensor::zeros(q.shape(), DType::F32, budget)?;
+    let dst = out.f32_slice_mut()?;
+    let mut scores = vec![0.0f32; widest];
+    let mut probs = vec![0.0f32; widest];
+
+    for b in 0..batch {
+        let mb = if mask_shape.batch == 1 { 0 } else { b };
+        for h in 0..heads {
+            let kvh = h / group;
+            let head_base = (b * capacity * kv_heads + kvh) * d;
+            let mh = if mask_shape.heads == 1 { 0 } else { h };
+            let mplane = mb * mask_shape.heads + mh;
+            for i in 0..tq {
+                let seen = dims.visible(kv_len, i);
+                let qs = ((b * tq + i) * heads + h) * d;
+                let q_row = &qv[qs..qs + d];
+                let mq = if mask_shape.queries == 1 { 0 } else { i };
+                let mrow = &mask_bytes[(mplane * mask_shape.queries + mq) * kv_len..][..kv_len];
+                let mut max_s = f32::NEG_INFINITY;
+                let mut any_visible = false;
+                for (pos_idx, j) in seen.clone().enumerate() {
+                    if mrow[j] == 0 {
+                        continue;
+                    }
+                    any_visible = true;
+                    let kb = head_base + (j % capacity) * stride;
+                    let mut dot = 0.0f32;
+                    for (c, &qc) in q_row.iter().enumerate() {
+                        dot += qc * kv.read_checked(op, kb + c)?;
+                    }
+                    let sc = if dot.is_finite() {
+                        dot * scale
+                    } else {
+                        let mut dot64 = 0.0f64;
+                        for (c, &qc) in q_row.iter().enumerate() {
+                            dot64 += f64::from(qc) * f64::from(kv.read_checked(op, kb + c)?);
+                        }
+                        (dot64 * f64::from(scale)) as f32
+                    };
+                    if !sc.is_finite() {
+                        return Err(nonfinite(op));
+                    }
+                    scores[pos_idx] = sc;
+                    max_s = max_s.max(sc);
+                }
+                if !any_visible {
+                    continue;
+                }
+                let mut sum = 0.0f32;
+                for (pos_idx, j) in seen.clone().enumerate() {
+                    if mrow[j] == 0 {
+                        continue;
+                    }
+                    let e = exp_exact(scores[pos_idx] - max_s);
+                    probs[pos_idx] = e;
+                    sum += e;
+                }
+                if !(sum.is_finite() && sum > 0.0) {
+                    return Err(nonfinite(op));
+                }
+                let out_row = &mut dst[qs..qs + d];
+                out_row.fill(0.0);
+                for (pos_idx, j) in seen.enumerate() {
+                    if mrow[j] == 0 {
+                        continue;
+                    }
+                    let vb = head_base + (j % capacity) * stride;
+                    let p = probs[pos_idx] / sum;
+                    for (c, out_c) in out_row.iter_mut().enumerate() {
+                        *out_c += p * vv.read_checked(op, vb + c)?;
+                    }
+                }
+                if !all_finite(out_row) {
+                    return Err(nonfinite(op));
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// [`ojas_core::BackendModule::cached_attention_forward_with_bias`] on the CPU:

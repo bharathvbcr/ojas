@@ -150,7 +150,7 @@ pub const WGPU_TOPK_MAX_K: usize = 1024;
 /// One fault bit per op, by index. The fault words hold a 224-bit mask
 /// ([`FAULT_OPS`]); `OP_NAMES` may grow to that many, and the build refuses
 /// more.
-const OP_NAMES: [&str; 152] = [
+const OP_NAMES: [&str; 155] = [
     "embedding_forward",
     "embedding_backward",
     "linear_forward",
@@ -302,6 +302,9 @@ const OP_NAMES: [&str; 152] = [
     "nll_loss_forward",
     "nll_loss_backward",
     "paged_kv_copy_blocks",
+    "log_sigmoid_forward",
+    "log_sigmoid_backward",
+    "cached_attention_masked_forward",
     "linear_quant_forward",
 ];
 
@@ -474,7 +477,10 @@ const KL_B: Op = Op(147);
 const NLL_F: Op = Op(148);
 const NLL_B: Op = Op(149);
 const PAGED_KVCB: Op = Op(150);
-const LINEAR_QUANT_F: Op = Op(151);
+const LOG_SIGMOID_F: Op = Op(151);
+const LOG_SIGMOID_B: Op = Op(152);
+const CACHED_ATTN_MASKED: Op = Op(153);
+const LINEAR_QUANT_F: Op = Op(154);
 
 const fn k(module: WgslModule, entry: &'static str, slots: &'static [Slot]) -> Kernel {
     Kernel {
@@ -918,6 +924,18 @@ fn bind_any(op: Op, job: &mut Job<'_>, a: &In<'_>) -> Result<View, OjasError> {
     } else {
         bind(op, job, a)
     }
+}
+
+fn bool_words(op: Op, job: &mut Job<'_>, a: &In<'_>) -> Result<View, OjasError> {
+    let off = a.t.byte_offset();
+    if !off.is_multiple_of(4) {
+        return Err(shape(
+            op,
+            format!("bool mask byte_offset {off} is not 4-byte aligned"),
+        ));
+    }
+    let words = a.elems.div_ceil(4);
+    view_at(job, a.buf.raw()?, off as u64, words)
 }
 
 /// The words holding `a`'s bf16 elements, and the half (0 low, 1 high) of the
@@ -3584,6 +3602,8 @@ pub const WGPU_SUPPORTED_OPS: &[&str] = &[
     "l1_loss_backward",
     "huber_loss_forward",
     "huber_loss_backward",
+    "log_sigmoid_forward",
+    "log_sigmoid_backward",
     "bce_loss_forward",
     "bce_loss_backward",
     "bce_loss_with_opts_forward",
@@ -3627,6 +3647,7 @@ pub const WGPU_SUPPORTED_OPS: &[&str] = &[
     "adamw_step_scaled",
     "linear_cross_entropy_mean",
     "cached_attention_forward",
+    "cached_attention_masked_forward",
     "kv_cache_write",
     "paged_kv_write",
     "paged_kv_attention_forward",
@@ -6081,6 +6102,65 @@ impl BackendModule for WgpuBackend {
         Ok(y)
     }
 
+    fn cached_attention_masked_forward(
+        &self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        kv_len: usize,
+        window: Option<usize>,
+        mask: Option<&Tensor>,
+    ) -> Result<Tensor, OjasError> {
+        let op = CACHED_ATTN_MASKED;
+        self.require_exact(op.name())?;
+        let (dims, _) = ojas_core::shapes::cached_attention_masked_dims(
+            q, k_cache, v_cache, kv_len, window, mask,
+        )?;
+        let Some(mask_t) = mask else {
+            return self.cached_attention_forward(q, k_cache, v_cache, kv_len, window);
+        };
+        let _ = self.placed(op, q)?;
+        let _ = self.placed(op, k_cache)?;
+        let _ = self.placed(op, v_cache)?;
+        let _ = self.placed(op, mask_t)?;
+        if kv_len > dims.capacity {
+            return Err(OjasError::Unsupported {
+                op: "cached_attention_masked_forward",
+                detail: "wgpu cached_attention_masked_forward requires kv_len <= capacity"
+                    .to_string(),
+            });
+        }
+        let (k_f32, v_f32) = match k_cache.dtype() {
+            DType::F32 => (k_cache.clone(), v_cache.clone()),
+            DType::Bf16 => (self.to_f32(k_cache)?, self.to_f32(v_cache)?),
+            other => {
+                return Err(OjasError::Unsupported {
+                    op: "cached_attention_masked_forward",
+                    detail: format!(
+                        "wgpu cached_attention_masked_forward does not support {other:?} cache"
+                    ),
+                });
+            }
+        };
+        let k_seq = self.slice(&k_f32, 1, 0, kv_len)?;
+        let v_seq = self.slice(&v_f32, 1, 0, kv_len)?;
+        let q_bhtd = self.permute(q, &[0, 2, 1, 3])?;
+        let k_bhtd = self.permute(&k_seq, &[0, 2, 1, 3])?;
+        let v_bhtd = self.permute(&v_seq, &[0, 2, 1, 3])?;
+        let out_bhtd = self.attention_forward(
+            &q_bhtd,
+            &k_bhtd,
+            &v_bhtd,
+            AttentionOpts {
+                causal: true,
+                window: dims.window,
+                mask: Some(mask_t),
+                ..Default::default()
+            },
+        )?;
+        self.permute(&out_bhtd, &[0, 2, 1, 3])
+    }
+
     fn dequant_affine_bf16(
         &self,
         packed: &Tensor,
@@ -6762,6 +6842,20 @@ impl BackendModule for WgpuBackend {
     ) -> Result<Tensor, OjasError> {
         self.require_exact("huber_loss_backward")?;
         self.huber_loss_backward_impl(pred, target, delta)
+    }
+
+    fn log_sigmoid_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.require_exact("log_sigmoid_forward")?;
+        self.log_sigmoid_forward_impl(input)
+    }
+
+    fn log_sigmoid_backward(
+        &self,
+        input: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.require_exact("log_sigmoid_backward")?;
+        self.log_sigmoid_backward_impl(input, grad_output)
     }
 
     fn bce_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {

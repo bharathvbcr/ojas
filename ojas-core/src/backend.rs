@@ -1234,6 +1234,14 @@ pub struct PerHeadGateGrad {
 /// log-sum-exp for all-masked rows, and `0.0` bias gradient for `-inf`
 /// entries) while still rejecting `NaN` and `+inf` with [`OjasError::NonFinite`].
 ///
+/// `mask` is an explicit boolean visibility predicate: `DType::Bool`
+/// `[Bm, Hm, Tqm, Tk]` with `Bm` in `{1, B}`, `Hm` in `{1, H}`, and `Tqm` in
+/// `{1, Tq}`; an extent of 1 broadcasts. Non-zero bytes allow attention and `0`
+/// bytes hide keys. When combined with `causal`, `window`, `radius`, or
+/// `key_lens`, the visible key sets are intersected. Cannot be combined with
+/// `cu_seqlens`. A query row with no visible keys outputs `0.0`, stores `0.0`
+/// in `lse`, and produces zero gradients.
+///
 /// `AttentionOpts` is not on the C ABI; build it with `..Default::default()`
 /// so a field added later does not break the call.
 #[derive(Clone, Copy, Debug, Default)]
@@ -1244,6 +1252,9 @@ pub struct AttentionOpts<'a> {
     pub window: Option<usize>,
     /// Bias (`bias`).
     pub bias: Option<&'a Tensor>,
+    /// Explicit 4D boolean visibility mask (`DType::Bool`, `[Bm, Hm, Tqm, Tk]`).
+    /// Non-zero bytes allow attention and `0` bytes hide keys.
+    pub mask: Option<&'a Tensor>,
     /// Key lens (`key_lens`).
     pub key_lens: Option<&'a Tensor>,
     /// The score scale; `None` is `1 / sqrt(D)`. See [`attention_scale`].
@@ -1252,7 +1263,7 @@ pub struct AttentionOpts<'a> {
     pub radius: Option<usize>,
     /// Cumulative segment lengths `[0, T_0, T_0 + T_1, ..., T]` for packed
     /// multi-sequence causal attention (`B == 1`, `Tq == Tk == T`, `causal == true`,
-    /// no `key_lens`, `radius`, or `bias`). When `Some`, query `i` in segment `s`
+    /// no `key_lens`, `radius`, `bias`, or `mask`). When `Some`, query `i` in segment `s`
     /// (`cu_seqlens[s] <= i < cu_seqlens[s + 1]`) attends only to keys in
     /// `cu_seqlens[s]..=i`, isolating segments completely.
     pub cu_seqlens: Option<&'a [u32]>,
@@ -3984,6 +3995,29 @@ pub trait BackendModule: BackendCore {
         Err(unsupported_op(self.id(), "cached_attention_forward"))
     }
 
+    /// Masked causal attention against a KV cache for prefix-cached branched
+    /// scoring and tree evaluation.
+    ///
+    /// Matches [`Self::cached_attention_forward`] with an optional 4D
+    /// `DType::Bool` `mask` of shape `[Bm, Hm, Tqm, kv_len]` (`Bm in {1, B}`,
+    /// `Hm in {1, H}`, `Tqm in {1, Tq}`). Non-zero bytes allow attention and
+    /// `0` bytes hide keys, intersected with the causal/window visibility set
+    /// [`KvDims::visible`](crate::shapes::KvDims::visible). A query row whose visible
+    /// key set is empty outputs `0.0`. Validate with
+    /// [`cached_attention_masked_dims`](crate::shapes::cached_attention_masked_dims).
+    fn cached_attention_masked_forward(
+        &self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        kv_len: usize,
+        window: Option<usize>,
+        mask: Option<&Tensor>,
+    ) -> Result<Tensor, OjasError> {
+        let _ = (q, k_cache, v_cache, kv_len, window, mask);
+        Err(unsupported_op(self.id(), "cached_attention_masked_forward"))
+    }
+
     /// [`crate::BackendModule::cached_attention_forward`] with an optional 4D
     /// additive float bias mask `[Bb, Hb, Tqb, kv_len]` broadcasting to
     /// `[B, H, Tq, kv_len]` for prefix-cached branched scoring.
@@ -4454,6 +4488,24 @@ pub trait BackendModule: BackendCore {
             self.id(),
             "bce_with_logits_with_opts_backward",
         ))
+    }
+
+    /// Elementwise numerically stable `log(sigmoid(x)) = min(x, 0) - ln(1 + exp(-|x|))`.
+    /// [`crate::shapes::log_sigmoid_forward_dims`] validates.
+    fn log_sigmoid_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = input;
+        Err(unsupported_op(self.id(), "log_sigmoid_forward"))
+    }
+
+    /// Gradient of [`Self::log_sigmoid_forward`] w.r.t. `input`: `grad_output * sigmoid(-x)`.
+    /// [`crate::shapes::log_sigmoid_backward_dims`] validates.
+    fn log_sigmoid_backward(
+        &self,
+        input: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        let _ = (input, grad_output);
+        Err(unsupported_op(self.id(), "log_sigmoid_backward"))
     }
 
     /// Scalar `[1]` mean Kullback-Leibler divergence `mean(targets * (ln(targets) - log_probs))`.
@@ -5074,12 +5126,15 @@ macro_rules! with_backend_methods {
             op fn bce_with_logits_backward(&self, logits: &$crate::Tensor, target: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn bce_with_logits_with_opts_forward(&self, logits: &$crate::Tensor, target: &$crate::Tensor, opts: $crate::BceOpts<'_>) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn bce_with_logits_with_opts_backward(&self, logits: &$crate::Tensor, target: &$crate::Tensor, grad_output: Option<&$crate::Tensor>, opts: $crate::BceOpts<'_>) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn log_sigmoid_forward(&self, input: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn log_sigmoid_backward(&self, input: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn kl_div_forward(&self, log_probs: &$crate::Tensor, targets: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn kl_div_backward(&self, log_probs: &$crate::Tensor, targets: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn nll_loss_forward(&self, log_probs: &$crate::Tensor, targets: &$crate::Tensor, ignore_index: Option<u32>) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn nll_loss_backward(&self, log_probs: &$crate::Tensor, targets: &$crate::Tensor, ignore_index: Option<u32>) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn linear_cross_entropy_mean(&self, input: &$crate::Tensor, weight: &$crate::Tensor, targets: &$crate::Tensor, ignore_index: Option<u32>, chunk: $crate::CeChunk, grads: $crate::CeGrads) -> Result<$crate::LinearCe, $crate::OjasError>;
             op fn cached_attention_forward(&self, q: &$crate::Tensor, k_cache: &$crate::Tensor, v_cache: &$crate::Tensor, kv_len: usize, window: Option<usize>) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn cached_attention_masked_forward(&self, q: &$crate::Tensor, k_cache: &$crate::Tensor, v_cache: &$crate::Tensor, kv_len: usize, window: Option<usize>, mask: Option<&$crate::Tensor>) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn cached_attention_forward_with_bias(&self, q: &$crate::Tensor, k_cache: &$crate::Tensor, v_cache: &$crate::Tensor, kv_len: usize, window: Option<usize>, bias: Option<&$crate::Tensor>, allow_neg_inf_bias: bool) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn kv_cache_write(&self, cache: &mut $crate::Tensor, src: &$crate::Tensor, at: usize) -> Result<(), $crate::OjasError>;
             op fn paged_kv_write(&self, cache_pool: &mut $crate::Tensor, src: &$crate::Tensor, slot_mapping: &$crate::Tensor, block_size: usize, page_dtype: $crate::KvPageDType) -> Result<(), $crate::OjasError>;
@@ -5354,6 +5409,7 @@ macro_rules! emit_in_group {
     (module, cross_entropy_mean_backward, $($then:tt)*) => { $($then)* };
     (module, linear_cross_entropy_mean, $($then:tt)*) => { $($then)* };
     (module, cached_attention_forward, $($then:tt)*) => { $($then)* };
+    (module, cached_attention_masked_forward, $($then:tt)*) => { $($then)* };
     (module, cached_attention_forward_with_bias, $($then:tt)*) => { $($then)* };
     (module, kv_cache_write, $($then:tt)*) => { $($then)* };
     (module, paged_kv_write, $($then:tt)*) => { $($then)* };
@@ -5382,6 +5438,8 @@ macro_rules! emit_in_group {
     (module, bce_with_logits_backward, $($then:tt)*) => { $($then)* };
     (module, bce_with_logits_with_opts_forward, $($then:tt)*) => { $($then)* };
     (module, bce_with_logits_with_opts_backward, $($then:tt)*) => { $($then)* };
+    (module, log_sigmoid_forward, $($then:tt)*) => { $($then)* };
+    (module, log_sigmoid_backward, $($then:tt)*) => { $($then)* };
     (module, kl_div_forward, $($then:tt)*) => { $($then)* };
     (module, kl_div_backward, $($then:tt)*) => { $($then)* };
     (module, nll_loss_forward, $($then:tt)*) => { $($then)* };
@@ -6648,12 +6706,15 @@ pub(crate) mod tests {
             op(backend.bce_with_logits_backward(&t, &t)),
             op(backend.bce_with_logits_with_opts_forward(&t, &t, BceOpts::default())),
             op(backend.bce_with_logits_with_opts_backward(&t, &t, None, BceOpts::default())),
+            op(backend.log_sigmoid_forward(&t)),
+            op(backend.log_sigmoid_backward(&t, &t)),
             op(backend.kl_div_forward(&t, &t)),
             op(backend.kl_div_backward(&t, &t)),
             op(backend.nll_loss_forward(&t, &t, None)),
             op(backend.nll_loss_backward(&t, &t, None)),
             op(backend.linear_cross_entropy_mean(&t, &t, &t, None, chunk, CeGrads::BOTH)),
             op(backend.cached_attention_forward(&t, &t, &t, 1, None)),
+            op(backend.cached_attention_masked_forward(&t, &t, &t, 1, None, None)),
             op(backend.cached_attention_forward_with_bias(&t, &t, &t, 1, None, None, false)),
             op(backend.kv_cache_write(&mut m, &t, 0)),
             op(backend.paged_kv_write(&mut m, &t, &t, 4, crate::KvPageDType::F32)),
@@ -6867,12 +6928,15 @@ pub(crate) mod tests {
             "bce_with_logits_backward",
             "bce_with_logits_with_opts_forward",
             "bce_with_logits_with_opts_backward",
+            "log_sigmoid_forward",
+            "log_sigmoid_backward",
             "kl_div_forward",
             "kl_div_backward",
             "nll_loss_forward",
             "nll_loss_backward",
             "linear_cross_entropy_mean",
             "cached_attention_forward",
+            "cached_attention_masked_forward",
             "cached_attention_forward_with_bias",
             "kv_cache_write",
             "paged_kv_write",
@@ -7133,6 +7197,7 @@ pub(crate) mod tests {
                     "cross_entropy_mean_backward",
                     "linear_cross_entropy_mean",
                     "cached_attention_forward",
+                    "cached_attention_masked_forward",
                     "cached_attention_forward_with_bias",
                     "kv_cache_write",
                     "paged_kv_write",
@@ -7161,6 +7226,8 @@ pub(crate) mod tests {
                     "bce_with_logits_backward",
                     "bce_with_logits_with_opts_forward",
                     "bce_with_logits_with_opts_backward",
+                    "log_sigmoid_forward",
+                    "log_sigmoid_backward",
                     "kl_div_forward",
                     "kl_div_backward",
                     "nll_loss_forward",
@@ -7396,6 +7463,12 @@ pub(crate) mod tests {
                 .cached_attention_forward(&q, &q, &q, 1, None)
                 .map(drop),
             "cached_attention_forward",
+        );
+        refused(
+            backend
+                .cached_attention_masked_forward(&q, &q, &q, 1, None, None)
+                .map(drop),
+            "cached_attention_masked_forward",
         );
         refused(
             backend
@@ -7830,6 +7903,14 @@ pub(crate) mod tests {
                 .bce_with_logits_with_opts_backward(&x, &x, None, BceOpts::default())
                 .map(drop),
             "bce_with_logits_with_opts_backward",
+        );
+        refused(
+            backend.log_sigmoid_forward(&x).map(drop),
+            "log_sigmoid_forward",
+        );
+        refused(
+            backend.log_sigmoid_backward(&x, &x).map(drop),
+            "log_sigmoid_backward",
         );
         refused(backend.kl_div_forward(&x, &x).map(drop), "kl_div_forward");
         refused(backend.kl_div_backward(&x, &x).map(drop), "kl_div_backward");
