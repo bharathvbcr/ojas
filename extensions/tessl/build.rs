@@ -304,6 +304,8 @@ fn disable_fp_contract(src: &Path) -> bool {
         "emeans.metal",
         // Exact non-contracted f32/bf16/fp8 KV-cache write and attention kernels.
         "kv_cache.metal",
+        // Fixed-order safe-math Numerics::Exact non-GEMM kernels (never in FAST_MATH_ALLOWLIST).
+        "exact_ops.metal",
     ];
     src.file_name()
         .and_then(|name| name.to_str())
