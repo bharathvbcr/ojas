@@ -193,6 +193,74 @@ pub enum AdapterMode {
     Disabled,
 }
 
+/// One DPO preference pair submitted for on-device loss and gradient accumulation
+/// ([`StepProvider::accumulate_preference_pair`]).
+#[derive(Debug, Clone, Copy)]
+pub struct PreferencePairJob<'a> {
+    /// Chosen completion sequence and supervised response token positions.
+    pub chosen: SequenceJob<'a>,
+    /// Rejected completion sequence and supervised response token positions.
+    pub rejected: SequenceJob<'a>,
+    /// Positive finite DPO inverse-temperature `beta > 0`.
+    pub beta: f64,
+    /// Number of preference pairs accumulated per optimizer step (`>= 1`).
+    pub accum: usize,
+    /// Optional cached frozen-reference completion log-probabilities `(chosen, rejected)`.
+    pub cached_ref_logps: Option<(f64, f64)>,
+}
+
+impl PreferencePairJob<'_> {
+    /// Validate chosen/rejected jobs, `beta`, `accum`, and optional cached reference log-probs.
+    pub fn validate(&self, vocab: usize) -> Result<(), StepError> {
+        self.chosen.validate(vocab)?;
+        self.rejected.validate(vocab)?;
+        if !self.chosen.hidden_at.is_empty() || !self.rejected.hidden_at.is_empty() {
+            return Err(StepError::Contract(
+                "preference pair jobs do not accept hidden_at positions".into(),
+            ));
+        }
+        if !(self.beta.is_finite() && self.beta > 0.0) {
+            return Err(StepError::Contract(format!(
+                "preference pair beta must be finite and > 0, got {}",
+                self.beta
+            )));
+        }
+        if self.accum == 0 {
+            return Err(StepError::Contract(
+                "preference pair accum must be at least 1".into(),
+            ));
+        }
+        if let Some((rc, rr)) = self.cached_ref_logps {
+            if !rc.is_finite() || !rr.is_finite() {
+                return Err(StepError::Contract(format!(
+                    "cached reference log-probabilities ({rc}, {rr}) must be finite"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Host summary returned by [`StepProvider::finish_preference_step`] for each
+/// preference pair accumulated since the last step boundary.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PreferencePairReport {
+    /// DPO pair loss `softplus(-margin)`.
+    pub loss: f64,
+    /// DPO log-ratio margin `reward_chosen - reward_rejected`.
+    pub margin: f64,
+    /// Implicit chosen reward `beta * (policy_chosen_logp - ref_chosen_logp)`.
+    pub reward_chosen: f64,
+    /// Implicit rejected reward `beta * (policy_rejected_logp - ref_rejected_logp)`.
+    pub reward_rejected: f64,
+    /// Frozen-reference chosen completion log-probability.
+    pub ref_chosen_logp: f64,
+    /// Frozen-reference rejected completion log-probability.
+    pub ref_rejected_logp: f64,
+    /// Number of adapter-disabled reference forward passes executed for this pair (`0` or `2`).
+    pub ref_forward_passes: u64,
+}
+
 impl SequenceJob<'_> {
     /// The checks every provider needs before it runs anything: lengths agree, positions are in
     /// range, the row positions and the outside loss's positions are each distinct, the scale is
@@ -583,6 +651,39 @@ pub trait StepProvider {
     ) -> Result<f64, StepError> {
         Err(StepError::Unsupported(
             "this provider does not support signed row scales".into(),
+        ))
+    }
+
+    /// Whether [`Self::accumulate_preference_pair`] and [`Self::finish_preference_step`]
+    /// are supported on this provider.
+    fn supports_device_dpo(&self) -> bool {
+        false
+    }
+
+    /// Queue one DPO preference pair on device — reference log-probs (or cached
+    /// reuse), policy log-probs, native `softplus` / `sigmoid` DPO loss & weight,
+    /// and sequential single-sequence chosen and rejected backward passes into
+    /// the gradient bank — without synchronizing or reading back to the host.
+    ///
+    /// Call [`Self::finish_preference_step`] once after all pairs in the
+    /// accumulation window have been queued to synchronize and retrieve per-pair
+    /// [`PreferencePairReport`] metrics.
+    fn accumulate_preference_pair(
+        &mut self,
+        _pair: &PreferencePairJob<'_>,
+        _mode: BankMode,
+    ) -> Result<(), StepError> {
+        Err(StepError::Unsupported(
+            "this provider does not support on-device preference-pair accumulation".into(),
+        ))
+    }
+
+    /// Synchronize once at the end of a preference-pair accumulation window and
+    /// drain the per-pair [`PreferencePairReport`] values queued by
+    /// [`Self::accumulate_preference_pair`].
+    fn finish_preference_step(&mut self) -> Result<Vec<PreferencePairReport>, StepError> {
+        Err(StepError::Unsupported(
+            "this provider does not support on-device preference-pair accumulation".into(),
         ))
     }
 

@@ -650,9 +650,13 @@
 </li>
 </ul>
 </li>
-<li><strong>Integration with existing <code>DpoTrainer</code> &amp; <code>PreferencePairDataset</code> (<code>ojas-data</code>, <code>ojas-train</code>, <code>ojas-model</code>)</strong>:
+<li><strong>Integration with existing <code>DpoTrainer</code> &amp; <code>PreferencePairDataset</code> (<code>ojas-core</code>, <code>ojas-data</code>, <code>ojas-nn</code>, <code>ojas-train</code>, <code>ojas-model</code>)</strong>:
 <ul>
 <li><code>ojas-train::dpo</code> exposes deterministic no-libm <code>log_sigmoid_f64</code> (used by <code>dpo_eval_pair</code> for <code>-log_sigmoid_f64(margin)</code>) alongside composable Tape DPO loss builders (<code>dpo_margin_loss_on_tape</code>, <code>dpo_logits_loss_on_tape</code>) backed by <code>Tape::log_sigmoid</code> and <code>Tape::sequence_log_probs</code>.
+</li>
+<li><code>StepProvider</code> (<code>ojas-core/src/step.rs</code>) provides an optional on-device preference-pair accumulation hook (<code>supports_device_dpo</code>, <code>accumulate_preference_pair</code>, <code>finish_preference_step</code>) wired into <code>DpoTrainer::step</code> to eliminate per-pair <code>backend.sync()</code> host readbacks while preserving single-sequence peak activation memory and <code>PreferencePairDataset</code> cached <code>ref_logps</code> reuse (defaulting to the <code>score_forward</code> + <code>accumulate_signed</code> fallback for providers that do not opt in).
+</li>
+<li><code>DenseCausalLm</code> (<code>ojas-nn</code>) supports in-place LoRA attachment (<code>attach_lora</code> over <code>q/k/v/o/gate/up/down_proj</code>, freezing base weights without cloning) and <code>AdapterMode::{Enabled, Disabled}</code> toggling, backed by <code>DenseLmStepProvider</code> (<code>ojas-nn/src/dense_step_provider.rs</code>) implementing <code>StepProvider</code> and the zero-per-pair-sync on-device preference-pair hook for Llama, Qwen2, and Mistral (refusing <code>AdapterMode::Disabled</code> with <code>StepError::Unsupported</code> in full-parameter mode). <code>qwen35::TapeStepProvider</code> (<code>ojas-model</code>) implements the same on-device hook.
 </li>
 <li><code>PreferencePair::{chosen,rejected}_inputs_and_targets(ignore_index)</code> bridge validated <code>PreferencePairDataset</code> rows directly to <code>Tape::sequence_log_probs</code> prompt masking while keeping <code>DpoTrainer</code>&#39;s <code>AdapterMode::Disabled</code> reference scoring, reference log-prob caching, and sequential <code>accumulate_signed</code> memory-bounded training contract intact.
 </li>
