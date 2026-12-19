@@ -1,19 +1,23 @@
 #!/usr/bin/env bash
-# Ordered packaging and crates.io publishing helper for the 25 publishable
-# crates in the ojas monorepo workspace (`gusset`, `tessl`, and 23 `ojas*`
-# crates).
+# Ordered packaging and crates.io publishing helper for the 24 publishable
+# crates in the ojas workspace (`gusset` and 23 `ojas*` crates).
+#
+# `tessl` is packaged and published exclusively from the standalone
+# `bharathvbcr/tessl` repository.
 #
 # Internal helper crates (`ojas-oracle`, `ojas-test-support`, `xtask`,
-# `numcheck`, `gusset-example`) declare `publish = false` and are excluded
+# `gusset-example`) declare `publish = false` and are excluded
 # from packaging and publishing.
 #
 # Modes:
 #   --package-only   Verify every publishable crate's manifest and packaged
 #                    tarball via `cargo package --workspace --no-verify` plus
 #                    full offline `cargo package` on the zero-internal-dep leaf
-#                    crates (`gusset`, `ojas-core`, `ojas-simd`, `ojas-kernelgen`).
+#                    crates (`gusset`, `ojas-core`, `ojas-simd`, `ojas-kernelgen`),
+#                    and enforce crates.io's 10 MiB archive size limit on every
+#                    packaged `.crate`.
 #   --dry-run        Run `cargo publish --workspace --dry-run --no-verify`
-#                    across all 25 publishable crates in dependency order.
+#                    across all 24 publishable crates in dependency order.
 #   --publish        Publish each crate in topological order, skipping versions
 #                    already live on crates.io and waiting for index propagation.
 #
@@ -32,7 +36,7 @@ EXTRA_ARGS=()
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --package-only|--dry-run|--publish)
+    --package-only|--dry-run|--publish|--check-collisions)
       MODE="$1"
       shift
       ;;
@@ -46,18 +50,18 @@ while [ $# -gt 0 ]; do
       break
       ;;
     *)
-      echo "usage: $0 [--package-only | --dry-run | --publish] [--allow-dirty] [-- <cargo args>]" >&2
+      echo "usage: $0 [--package-only | --dry-run | --publish | --check-collisions] [--allow-dirty] [-- <cargo args>]" >&2
       exit 2
       ;;
   esac
 done
 
 if [ -z "$MODE" ]; then
-  echo "ERROR: specify one of --package-only, --dry-run, or --publish" >&2
+  echo "ERROR: specify one of --package-only, --dry-run, --publish, or --check-collisions" >&2
   exit 2
 fi
 
-# Topological publish order for all 25 publishable crates in the monorepo.
+# Topological publish order for all 24 publishable crates in the ojas workspace.
 CRATES=(
   gusset
   ojas-core
@@ -77,7 +81,6 @@ CRATES=(
   ojas-train
   ojas-infer
   ojas-model
-  tessl
   ojas-metal
   ojas-cluster
   ojas-qwen35
@@ -91,7 +94,6 @@ EXCLUDED_CRATES=(
   --exclude ojas-oracle
   --exclude ojas-test-support
   --exclude xtask
-  --exclude numcheck
   --exclude gusset-example
 )
 
@@ -104,10 +106,30 @@ LEAF_CRATES=(
   ojas-kernelgen
 )
 
+MAX_CRATE_BYTES=$((10 * 1024 * 1024))
+
 crate_version() {
   local crate="$1"
   cargo metadata --no-deps --format-version 1 \
     | python3 -c 'import json, sys; name = sys.argv[1]; pkgs = json.load(sys.stdin)["packages"]; print(next(p["version"] for p in pkgs if p["name"] == name))' "$crate"
+}
+
+check_crate_sizes() {
+  local crate ver path size
+  for crate in "${CRATES[@]}"; do
+    ver="$(crate_version "$crate")"
+    path="target/package/${crate}-${ver}.crate"
+    if [ ! -f "$path" ]; then
+      echo "ERROR: expected packaged crate archive missing: $path" >&2
+      exit 1
+    fi
+    size="$(wc -c < "$path" | tr -d ' ')"
+    echo "--> [$crate] ${path}: ${size} bytes (limit ${MAX_CRATE_BYTES} bytes)"
+    if [ "$size" -gt "$MAX_CRATE_BYTES" ]; then
+      echo "ERROR: ${path} is ${size} bytes, exceeding crates.io 10 MiB (${MAX_CRATE_BYTES} bytes) limit" >&2
+      exit 1
+    fi
+  done
 }
 
 echo "==> ojas crates.io release helper (mode=${MODE}, crates=${#CRATES[@]})"
@@ -121,7 +143,30 @@ case "$MODE" in
       echo "--> [$crate] cargo package (full offline verify)"
       cargo package --offline -p "$crate" $ALLOW_DIRTY "${EXTRA_ARGS[@]}"
     done
-    echo "==> all ${#CRATES[@]} publishable crates packaged cleanly"
+    check_crate_sizes
+    echo "==> all ${#CRATES[@]} publishable crates packaged cleanly under 10 MiB"
+    ;;
+
+  --check-collisions)
+    for crate in "${CRATES[@]}"; do
+      ver="$(crate_version "$crate")"
+      url="https://crates.io/api/v1/crates/${crate}/${ver}"
+      code="$(curl -sS -o /dev/null -w '%{http_code}' -A 'ojas-release/1.0' "$url")"
+      case "$code" in
+        404)
+          echo "--> [$crate] ok: ${crate}@${ver} not yet on crates.io"
+          ;;
+        200)
+          echo "ERROR: ${crate}@${ver} already exists on crates.io (version collision)" >&2
+          exit 1
+          ;;
+        *)
+          echo "ERROR: unexpected HTTP ${code} querying ${url}" >&2
+          exit 1
+          ;;
+      esac
+    done
+    echo "==> all ${#CRATES[@]} crates passed crates.io version-collision check"
     ;;
 
   --dry-run)

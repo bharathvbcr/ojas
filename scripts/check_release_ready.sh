@@ -194,5 +194,26 @@ if not sec_match or not sec_match.group(1).strip():
 if not re.search(rf"^\[{re.escape(version)}\]:\s+\S+", changelog_text, re.M):
     sys.exit(f"error: CHANGELOG.md missing footer link '[{version}]: ...'")
 
+# 8. MIGRATION.md -> CHANGELOG.md PR-entry parity (when MIGRATION.md is present).
+migration_path = root / "MIGRATION.md"
+if migration_path.is_file():
+    migration_text = migration_path.read_text(encoding="utf-8")
+    migration_prs = []
+    for line in migration_text.splitlines():
+        if line.startswith("## "):
+            for pr in re.findall(r"PR\s+`?#([0-9]+)`?", line):
+                if pr not in migration_prs:
+                    migration_prs.append(pr)
+    missing_prs = [
+        f"#{pr}"
+        for pr in migration_prs
+        if not re.search(rf"PR\s+`?#{re.escape(pr)}`?(?!\d)", changelog_text)
+    ]
+    if missing_prs:
+        sys.exit(
+            "error: CHANGELOG.md is missing breaking-change PR entries documented in MIGRATION.md: "
+            + ", ".join(missing_prs)
+        )
+
 print(f"release-ready: ojas {version} ({len(member_names)} workspace crates)")
 PY

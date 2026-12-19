@@ -147,7 +147,6 @@
 <p class="ref-nav-cat">Crates</p>
 <ul>
 <li><a href="readme.html">Project README</a></li>
-<li><a href="crate-extensions-tessl.html">extensions-tessl</a></li>
 <li><a href="crate-ffi-gusset-crates-gusset.html">ffi-gusset-crates-gusset</a></li>
 <li><a href="crate-ojas.html">ojas</a></li>
 <li><a href="crate-ojas-autograd.html">ojas-autograd</a></li>
@@ -458,6 +457,10 @@
 <li><strong>Structural Dead Code Elimination:</strong> 3,735 lines of redundant, unverified <code>gpu.rs</code> code were retired from <code>ojas-metal</code>. All device memory allocations, command buffers, and kernel pipelines are managed via <code>tessl</code> under the authoritative root <code>Budget</code>.
 </li>
 </ul>
+<h3 id="local-macos-development-with-a-local-tessl-checkout">Local macOS Development with a Local <code>tessl</code> Checkout <a class="anchor" href="#local-macos-development-with-a-local-tessl-checkout" aria-label="Link to this section">#</a></h3>
+<p><code>ojas-metal</code> declares a pure versioned <code>tessl</code> dependency from crates.io so downstream consumers can install <code>ojas-ml</code> with <code>features = [&#34;metal&#34;]</code> without path overrides. When developing Metal kernels locally on macOS against an unpublished <code>tessl</code> checkout, add a local <code>[patch.crates-io]</code> override (for example in <code>.cargo/config.toml</code> or via <code>cargo --config</code>):</p>
+<div class="code"><span class="code-lang">toml</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>[patch.crates-io]
+tessl = { path = &#34;../tessl&#34; }</code></pre></div>
 <hr>
 <h2 id="key-invariants--refusal-policies">Key Invariants &amp; Refusal Policies <a class="anchor" href="#key-invariants--refusal-policies" aria-label="Link to this section">#</a></h2>
 <aside class="alert alert-important"><p class="alert-title">Important</p><ol>
@@ -491,6 +494,7 @@
 <li class="sub"><a href="#2-backend-extension-shaders-kernelsojas-backendmetal">2. Backend Extension Shaders (kernels/ojas_backend.metal)</a></li>
 <li class="sub"><a href="#3-opt-in-step-by-step-bf16-accumulation-with-bf16-accumulation">3. Opt-In Step-by-Step bf16 Accumulation (with_bf16_accumulation)</a></li>
 <li><a href="#unified-hal--tessl-runtime-integration">Unified HAL &amp; Tessl Runtime Integration</a></li>
+<li class="sub"><a href="#local-macos-development-with-a-local-tessl-checkout">Local macOS Development with a Local tessl Checkout</a></li>
 <li><a href="#key-invariants--refusal-policies">Key Invariants &amp; Refusal Policies</a></li>
 </ol></nav>
   </div>
