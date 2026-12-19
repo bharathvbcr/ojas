@@ -903,7 +903,8 @@ fn run_score_forward<K: Backend>(
         let n = job.rows.positions.len();
         let x = gather(&mut tape, table, job.rows.positions, &budget)?;
         let targets = Tensor::from_u32(job.rows.targets, &[n], &budget)?;
-        let loss = tape.linear_cross_entropy_value(x, params.embed, &targets, None, seq.chunk)?;
+        let lm_head = params.lm_head.unwrap_or(params.embed);
+        let loss = tape.linear_cross_entropy_value(x, lm_head, &targets, None, seq.chunk)?;
         let firsts = scalars(backend, &[&loss])?;
         f64::from(firsts[0]) * n as f64
     };
@@ -1236,12 +1237,13 @@ fn run_pass<K: Backend>(
                 }
                 .into());
             }
-            let loss = tape.linear_cross_entropy(x, params.embed, targets, None, seq.chunk)?;
+            let lm_head = params.lm_head.unwrap_or(params.embed);
+            let loss = tape.linear_cross_entropy(x, lm_head, targets, None, seq.chunk)?;
             losses.push(tape.value(loss)?.clone());
             ces.push((loss, scale * n as f32));
         } else {
-            let loss =
-                tape.linear_cross_entropy_value(x, params.embed, &targets, None, seq.chunk)?;
+            let lm_head = params.lm_head.unwrap_or(params.embed);
+            let loss = tape.linear_cross_entropy_value(x, lm_head, &targets, None, seq.chunk)?;
             losses.push(loss);
         }
         scored.push((r, n));

@@ -543,6 +543,63 @@ pub(crate) fn silu_backward(
     })
 }
 
+/// Fused SwiGLU forward: `out = (gate * sigmoid(gate)) * up`.
+pub(crate) fn swiglu_forward(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    gate: &[f32],
+    up: &[f32],
+    shape: &[usize],
+) -> Result<Tensor, OjasError> {
+    same_len(op, &[gate.len(), up.len()], "swiglu gate and up")?;
+    fill_rows(op, budget, exec, shape, gate.len(), 1, |range, dst| {
+        for (out, (&g, &u)) in dst
+            .iter_mut()
+            .zip(gate[range.clone()].iter().zip(&up[range]))
+        {
+            *out = (g * sigmoid(g)) * u;
+        }
+        Ok(())
+    })
+}
+
+/// Fused SwiGLU backward:
+/// `d_gate = (grad_y * up) * (s * (1.0 + gate * (1.0 - s)))`,
+/// `d_up = grad_y * (gate * s)`.
+pub(crate) fn swiglu_backward(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    gate: &[f32],
+    up: &[f32],
+    grad_y: &[f32],
+    shape: &[usize],
+) -> Result<(Tensor, Tensor), OjasError> {
+    same_len(
+        op,
+        &[gate.len(), up.len(), grad_y.len()],
+        "swiglu gate, up and grad",
+    )?;
+    let [d_gate, d_up] =
+        crate::validate::fill_outs(op, budget, exec, [shape, shape], |[dg, du]| {
+            for (((og, ou), &g), (&u, &dy)) in dg
+                .iter_mut()
+                .zip(du.iter_mut())
+                .zip(gate)
+                .zip(up.iter().zip(grad_y))
+            {
+                let s = sigmoid(g);
+                let silu_g = g * s;
+                let silu_grad = s * (1.0 + g * (1.0 - s));
+                *og = (dy * u) * silu_grad;
+                *ou = dy * silu_g;
+            }
+            Ok(())
+        })?;
+    Ok((d_gate, d_up))
+}
+
 /// `a * b` as a tensor of `shape`, one rounding per value under either
 /// contract.
 ///

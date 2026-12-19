@@ -705,6 +705,16 @@ pub const SAM_AUTOCAST_POLICY: &[(&str, AutocastClass)] = &[
         "relu_backward",
         AutocastClass::Pointwise { tag_from: &[0, 1] },
     ),
+    (
+        "swiglu_forward",
+        AutocastClass::Pointwise { tag_from: &[0, 1] },
+    ),
+    (
+        "swiglu_backward",
+        AutocastClass::Pointwise {
+            tag_from: &[0, 1, 2],
+        },
+    ),
     ("scale_forward", AutocastClass::Pointwise { tag_from: &[0] }),
     (
         "broadcast_add_forward",
@@ -1095,6 +1105,11 @@ pub const AUTOCAST_DTYPE_BOUNDARY_POLICY: &[(&str, AutocastDtypeBoundary)] = &[
     ("silu_backward", AutocastDtypeBoundary::NativeHalfPointwise),
     ("mul_forward", AutocastDtypeBoundary::NativeHalfPointwise),
     ("mul_backward", AutocastDtypeBoundary::NativeHalfPointwise),
+    ("swiglu_forward", AutocastDtypeBoundary::NativeHalfPointwise),
+    (
+        "swiglu_backward",
+        AutocastDtypeBoundary::NativeHalfPointwise,
+    ),
     (
         "residual_add_forward",
         AutocastDtypeBoundary::NativeHalfPointwise,
@@ -3721,6 +3736,28 @@ impl<B: Backend> BackendModule for Autocast<B> {
             beta: self.keep_f32(grad.beta),
             initial_state: grad.initial_state.map(|t| self.keep_f32(t)),
         })
+    }
+
+    /// Fused SwiGLU follows pointwise rounding rules, matching `silu` and `mul`.
+    fn swiglu_forward(&self, gate: &Tensor, up: &Tensor) -> Result<Tensor, OjasError> {
+        let on = self.region()?;
+        let (gate, up) = self.align_pointwise_2(gate, up)?;
+        let tagged = Self::common_half_tag(&[&gate, &up]);
+        let out = self.inner.swiglu_forward(&gate, &up)?;
+        self.promote(on, tagged, out)
+    }
+
+    fn swiglu_backward(
+        &self,
+        gate: &Tensor,
+        up: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        let on = self.region()?;
+        let (gate, up, grad_output) = self.align_pointwise_3(gate, up, grad_output)?;
+        let tagged = Self::common_half_tag(&[&gate, &up, &grad_output]);
+        let (dg, du) = self.inner.swiglu_backward(&gate, &up, &grad_output)?;
+        Ok((self.promote(on, tagged, dg)?, self.promote(on, tagged, du)?))
     }
 
     /// The Qwen3.5 hybrid-layer ops below are not matmul-class: always f32,

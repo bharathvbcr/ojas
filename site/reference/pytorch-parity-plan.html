@@ -644,9 +644,9 @@
 <ul>
 <li><strong>Backend &amp; Tape ops (<code>ojas-core</code>, <code>ojas-cpu</code>, <code>ojas-metal</code>, <code>ojas-wgpu</code>, <code>ojas-cuda</code>, <code>ojas-autograd</code>)</strong>:
 <ul>
-<li><code>log_sigmoid_forward</code> / <code>log_sigmoid_backward</code>, <code>softplus_forward</code> / <code>softplus_backward</code>, and <code>sequence_log_probs_forward</code> / <code>sequence_log_probs_backward</code> (with <code>ignore_index</code> masking and <code>ln(1+S)</code> collapsed-row stability) are first-class <code>BackendFloat</code> methods with fail-closed <code>OjasError::Unsupported</code> defaults, <code>AutocastClass::Reduction</code> f32 policy, pure <code>*_dims</code> validators, and deterministic no-libm <code>Numerics::Exact</code> CPU implementations.
+<li><code>softplus_forward</code> / <code>softplus_backward</code> and <code>sequence_log_probs_forward</code> / <code>sequence_log_probs_backward</code> (with <code>ignore_index</code> masking and <code>ln(1+S)</code> collapsed-row stability) are first-class <code>BackendFloat</code> methods (complementing <code>BackendModule::log_sigmoid_forward</code> / <code>log_sigmoid_backward</code> from #298) with fail-closed <code>OjasError::Unsupported</code> defaults, <code>AutocastClass::Reduction</code> f32 policy, pure <code>*_dims</code> validators, and deterministic no-libm <code>Numerics::Exact</code> CPU implementations.
 </li>
-<li>Exposed on <code>Tape</code> as <code>Tape::log_sigmoid</code>, <code>Tape::softplus</code>, and <code>Tape::sequence_log_probs</code> with backward rules and <code>Tape::checkpoint</code> replay support.
+<li>Exposed on <code>Tape</code> as <code>Tape::softplus</code> and <code>Tape::sequence_log_probs</code> alongside <code>Tape::log_sigmoid</code> (#298), with backward rules and <code>Tape::checkpoint</code> replay support.
 </li>
 </ul>
 </li>
@@ -658,7 +658,7 @@
 </li>
 <li><code>DenseCausalLm</code> (<code>ojas-nn</code>) supports in-place LoRA attachment (<code>attach_lora</code> over <code>q/k/v/o/gate/up/down_proj</code>, freezing base weights without cloning) and <code>AdapterMode::{Enabled, Disabled}</code> toggling, backed by <code>DenseLmStepProvider</code> (<code>ojas-nn/src/dense_step_provider.rs</code>) implementing <code>StepProvider</code> and the zero-per-pair-sync on-device preference-pair hook for Llama, Qwen2, and Mistral (refusing <code>AdapterMode::Disabled</code> with <code>StepError::Unsupported</code> in full-parameter mode). <code>qwen35::TapeStepProvider</code> (<code>ojas-model</code>) implements the same on-device hook.
 </li>
-<li><code>PreferencePair::{chosen,rejected}_inputs_and_targets(ignore_index)</code> bridge validated <code>PreferencePairDataset</code> rows directly to <code>Tape::sequence_log_probs</code> prompt masking.
+<li><code>PreferencePair::{chosen,rejected}_inputs_and_targets(ignore_index)</code> bridge validated <code>PreferencePairDataset</code> rows directly to <code>Tape::sequence_log_probs</code> prompt masking while keeping <code>DpoTrainer</code>&#39;s <code>AdapterMode::Disabled</code> reference scoring, reference log-prob caching, and sequential <code>accumulate_signed</code> memory-bounded training contract intact.
 </li>
 </ul>
 </li>

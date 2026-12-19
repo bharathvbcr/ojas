@@ -768,7 +768,6 @@ fn activation_checkpoint_blocks_matches_off_under_dpo_trainer() {
     }
     assert_eq!(w_off, w_blk);
 }
-
 #[test]
 fn qwen35_device_dpo_zero_per_pair_sync_and_download() {
     use ojas_core::{
