@@ -22,8 +22,8 @@
 //! - `state`: the masters and AdamW-moment directory format on disk through
 //!   ojas-io (shard planner, streaming writer, checked reader).
 //!
-//! The crate compiles on all hosts; only the macOS `tessl` config cross-check
-//! is gated to `target_os = "macos"`.
+//! All modules compile on every platform; on macOS, `config` additionally
+//! cross-checks its parsed fields against tessl's reader.
 
 #![deny(missing_docs)]
 

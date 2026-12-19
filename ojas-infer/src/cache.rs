@@ -318,7 +318,7 @@ fn blocks<B: Backend>(
             g.cached_attn(q, keys, values, at + tn, window)
         };
         let out = block_with(eval, spec, p, &x, v0.as_ref(), rope, batch, attend)?;
-        if v0.is_none() {
+        if spec.value_residual && v0.is_none() {
             v0 = Some(out.raw_v);
         }
         x = out.x;

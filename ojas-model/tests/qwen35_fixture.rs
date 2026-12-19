@@ -120,7 +120,13 @@ fn linears(p: &Qwen35Params<Tensor>) -> Vec<&Tensor> {
             MixerParams::GatedDeltaNet(m) => {
                 out.extend([&m.wq, &m.wk, &m.wv, &m.wz, &m.wa, &m.wb, &m.out])
             }
-            MixerParams::Attention(m) => out.extend([&m.wq, &m.wgate, &m.wk, &m.wv, &m.wo]),
+            MixerParams::Attention(m) => {
+                out.push(&m.wq);
+                if let Some(wgate) = &m.wgate {
+                    out.push(wgate);
+                }
+                out.extend([&m.wk, &m.wv, &m.wo]);
+            }
         }
         out.extend([&l.gate, &l.up, &l.down]);
     }

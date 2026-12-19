@@ -54,9 +54,9 @@ pub use forward::{
     forward_hidden_lora, forward_hidden_lora_base, forward_hidden_packed,
     forward_hidden_packed_lora, forward_hidden_packed_lora_base, forward_loss, forward_loss_lora,
     forward_loss_lora_base, forward_loss_packed, forward_loss_packed_lora,
-    forward_loss_packed_lora_base, gather_rows, precompute_norms, LoraForward, PackedSegments,
-    Qwen35CacheSnapshot, Qwen35CacheStep, Qwen35HybridCache, Qwen35LayerCache, Qwen35LayerNorms,
-    Qwen35Norms, Qwen35Tables, RightPadded,
+    forward_loss_packed_lora_base, gather_rows, precompute_norms, precompute_norms_for_spec,
+    LoraForward, PackedSegments, Qwen35CacheSnapshot, Qwen35CacheStep, Qwen35HybridCache,
+    Qwen35LayerCache, Qwen35LayerNorms, Qwen35Norms, Qwen35Tables, RightPadded,
 };
 pub use params::{
     deinterleave_affine, fuse_grads, hf_tensors, load_hf, load_hf_affine_pinned, load_hf_pinned,
@@ -64,7 +64,11 @@ pub use params::{
     AttnParams, FrozenWeight, GdnParams, HfKind, HfTensor, HfValues, LayerLora, LayerParams,
     LoraKind, LoraTarget, MixerLora, MixerParams, Qwen35Lora, Qwen35Params, LORA_KINDS,
 };
-pub use spec::{Qwen35Mixer, Qwen35Spec};
+pub use spec::{
+    parse_hf_qwen_config, ParsedQwenConfig, Qwen35Mixer, Qwen35Spec, QwenDecoderSpec, QwenMixer,
+    QwenMrope, QWEN_MAX_HIDDEN_LAYERS, QWEN_RESERVED_TOKEN_KEYS, QWEN_ROOT_INERT, QWEN_ROOT_READ,
+    QWEN_ROPE_KEYS, QWEN_TEXT_INERT, QWEN_TEXT_READ,
+};
 pub use step_provider::{
     BaseReport, BaseStorageKind, DeviceHooks, DeviceOptimHook, GraphCaptureConfig, GraphStepHook,
     GraphStepShape, LoraInit, OpenConfig, RowFit, StepBoundaryCheckHook, StepExecutionPolicy,
