@@ -180,6 +180,7 @@ pub(crate) fn kind_of(err: &ojas_core::OjasError) -> Option<ErrorKind> {
         | OjasError::OutOfRange { .. }
         | OjasError::UnsupportedHeadDim { .. }
         | OjasError::Backend { .. }
+        | OjasError::Io { .. }
         | OjasError::Unsupported { .. }
         | OjasError::Placement { .. } => None,
         // `OjasError` is `#[non_exhaustive]`: a variant this build does not
