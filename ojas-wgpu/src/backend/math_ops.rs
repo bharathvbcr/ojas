@@ -1,7 +1,7 @@
 //! Strided/broadcasted F32/F16 elementwise dispatch helpers on `WgpuBackend`.
 
 use ojas_core::shapes::{StridedBroadcastDims, StridedUnaryDims};
-use ojas_core::{BackendId, DType, OjasError, Tensor};
+use ojas_core::{BackendId, DType, Numerics, OjasError, Tensor};
 use ojas_kernels::WgslModule;
 
 use super::{k, shape, u, In, Kernel, Op, View, WgpuBackend, WgpuBuffer};
@@ -13,6 +13,16 @@ const STRIDED_BINARY: Kernel = k(
     &[R(2), R(3), R(4), W(8)],
 );
 const STRIDED_UNARY: Kernel = k(WgslModule::MathOps, "strided_unary", &[R(2), R(4), W(8)]);
+const EXACT_STRIDED_BINARY: Kernel = k(
+    WgslModule::Exact,
+    "exact_strided_binary",
+    &[R(8), R(14), R(15), W(5)],
+);
+const EXACT_STRIDED_UNARY: Kernel = k(
+    WgslModule::Exact,
+    "exact_strided_unary",
+    &[R(8), R(14), W(5)],
+);
 
 pub(super) const UNARY_RELU: u32 = 0;
 pub(super) const UNARY_SILU: u32 = 1;
@@ -60,6 +70,21 @@ impl WgpuBackend {
         b: &Tensor,
         mode: u32,
     ) -> Result<Tensor, OjasError> {
+        let kernel = if self.numerics == Numerics::Exact {
+            if !matches!(mode, BIN_ADD | BIN_MUL) {
+                self.require_exact(op.name())?;
+                return Err(OjasError::Unsupported {
+                    op: op.name(),
+                    detail: format!(
+                        "{} does not have a Numerics::Exact strided kernel on WgpuBackend",
+                        op.name()
+                    ),
+                });
+            }
+            &EXACT_STRIDED_BINARY
+        } else {
+            &STRIDED_BINARY
+        };
         let av = self.placed_strided_in(op, a)?;
         let bv = self.placed_strided_in(op, b)?;
         let n = dims.out_elems;
@@ -97,7 +122,7 @@ impl WgpuBackend {
         let bb = View::whole(bv.buf.raw()?);
         let mb = job.upload_u32(&meta)?;
         job.dispatch(
-            &STRIDED_BINARY,
+            kernel,
             &[
                 u(op, n)?,
                 u(op, rank)?,
@@ -122,6 +147,21 @@ impl WgpuBackend {
         mode: u32,
         scalar_bits: u32,
     ) -> Result<Tensor, OjasError> {
+        let kernel = if self.numerics == Numerics::Exact {
+            if !matches!(mode, UNARY_RELU | UNARY_SILU | UNARY_SIGMOID | UNARY_SCALE) {
+                self.require_exact(op.name())?;
+                return Err(OjasError::Unsupported {
+                    op: op.name(),
+                    detail: format!(
+                        "{} does not have a Numerics::Exact strided kernel on WgpuBackend",
+                        op.name()
+                    ),
+                });
+            }
+            &EXACT_STRIDED_UNARY
+        } else {
+            &STRIDED_UNARY
+        };
         let av = self.placed_strided_in(op, input)?;
         let n = dims.elems;
         let rank = dims.shape.len();
@@ -150,7 +190,7 @@ impl WgpuBackend {
         let ab = View::whole(av.buf.raw()?);
         let mb = job.upload_u32(&meta)?;
         job.dispatch(
-            &STRIDED_UNARY,
+            kernel,
             &[
                 u(op, n)?,
                 u(op, rank)?,

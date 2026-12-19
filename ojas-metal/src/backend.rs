@@ -1845,6 +1845,14 @@ impl MetalBackend {
         })
     }
 
+    /// Dispatches a strided/broadcasted binary forward op.
+    ///
+    /// Under [`Numerics::Exact`], `residual_add_forward` (`mode == 0`) and
+    /// `mul_forward` (`mode == 1`) route to `exact_strided_binary` with
+    /// safe-math f32 arithmetic and non-finite fault reporting; unsupported
+    /// modes fail closed via [`Self::refuse_non_exact`]. As with other Metal
+    /// `Numerics::Exact` kernels, Apple GPU flushes f32 subnormals to zero, so
+    /// bit-identity with CPU `Exact` holds on normal values.
     fn strided_binary_op(
         &self,
         op: &'static str,
@@ -1853,6 +1861,10 @@ impl MetalBackend {
         b: &Tensor,
         mode: u32,
     ) -> Res<Tensor> {
+        let exact = self.policy.numerics() == Numerics::Exact;
+        if exact && !matches!(mode, 0 | 1) {
+            self.refuse_non_exact(op)?;
+        }
         let aa = self.arg_strided(op, a)?;
         let ba = self.arg_strided(op, b)?;
         let rank = u32_dim(op, dims.out_shape.len())?;
@@ -1871,10 +1883,17 @@ impl MetalBackend {
         if geom.is_empty() {
             geom.push(0);
         }
-        self.one(
-            op,
-            &dims.out_shape,
-            0,
+        let cmd = if exact {
+            Cmd::ExactStridedBinary {
+                a: aa,
+                b: ba,
+                geom,
+                out_elems: dims.out_elems,
+                rank,
+                mode,
+                flags,
+            }
+        } else {
             Cmd::StridedBinary {
                 a: aa,
                 b: ba,
@@ -1883,10 +1902,20 @@ impl MetalBackend {
                 rank,
                 mode,
                 flags,
-            },
-        )
+            }
+        };
+        self.one(op, &dims.out_shape, 0, cmd)
     }
 
+    /// Dispatches a strided unary forward op.
+    ///
+    /// Under [`Numerics::Exact`], `relu_forward` (`mode == 0`), `silu_forward`
+    /// (`mode == 1`), `sigmoid_forward` (`mode == 2`), and `scale_forward`
+    /// (`mode == 6`) route to `exact_strided_unary` using `exact_sigmoid` for
+    /// sigmoid/SiLU and non-finite fault reporting; unsupported modes fail
+    /// closed via [`Self::refuse_non_exact`]. As with other Metal
+    /// `Numerics::Exact` kernels, Apple GPU flushes f32 subnormals to zero, so
+    /// bit-identity with CPU `Exact` holds on normal values.
     fn strided_unary_op(
         &self,
         op: &'static str,
@@ -1895,6 +1924,10 @@ impl MetalBackend {
         mode: u32,
         scalar: f32,
     ) -> Res<Tensor> {
+        let exact = self.policy.numerics() == Numerics::Exact;
+        if exact && !matches!(mode, 0 | 1 | 2 | 6) {
+            self.refuse_non_exact(op)?;
+        }
         let xa = self.arg_strided(op, input)?;
         let rank = u32_dim(op, dims.shape.len())?;
         u32_dim(op, dims.elems)?;
@@ -1909,10 +1942,17 @@ impl MetalBackend {
         if geom.is_empty() {
             geom.push(0);
         }
-        self.one(
-            op,
-            &dims.shape,
-            0,
+        let cmd = if exact {
+            Cmd::ExactStridedUnary {
+                x: xa,
+                geom,
+                out_elems: dims.elems,
+                rank,
+                mode,
+                is_f16,
+                scalar,
+            }
+        } else {
             Cmd::StridedUnary {
                 x: xa,
                 geom,
@@ -1921,8 +1961,9 @@ impl MetalBackend {
                 mode,
                 is_f16,
                 scalar,
-            },
-        )
+            }
+        };
+        self.one(op, &dims.shape, 0, cmd)
     }
 
     /// The host copy of `t`'s ids window `a` (an upload's values), or
