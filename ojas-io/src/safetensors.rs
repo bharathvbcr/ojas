@@ -304,7 +304,11 @@ pub struct TensorSpec<'a> {
 /// * a metadata-only change (`touch`) changes the mtime and so refuses the
 ///   next read: it fails closed rather than guessing the contents are
 ///   unchanged;
-/// * a rewrite that restores the mtime (`utimes`) is not detected;
+/// * a rewrite that restores the mtime (`utimes`) is not detected, and nor
+///   is a same-length rewrite inside one filesystem timestamp tick: Linux
+///   stamps mtime from a coarse clock, and on ext4 (kernel 6.8, aarch64) 185
+///   of 200 back-to-back same-length rewrites kept the mtime to the
+///   nanosecond;
 /// * the stamp is checked before and after each positioned read, which
 ///   narrows a rewrite racing a read to one entirely inside one nanosecond
 ///   tick.
@@ -3181,6 +3185,16 @@ mod tests {
         let data_at = 8 + header.len();
         poisoned[data_at..data_at + 4].fill(0xA5);
         std::fs::write(&path.0, &poisoned).unwrap();
+        // A same-length rewrite inside one timestamp tick keeps the mtime on
+        // Linux (FileStamp's doc), which is not what this asserts: stamp the
+        // rewrite a second later, as a rewrite in a later tick would be.
+        let written = std::fs::metadata(&path.0).unwrap().modified().unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path.0)
+            .unwrap()
+            .set_modified(written + std::time::Duration::from_secs(1))
+            .unwrap();
         let mut again = [0u8; 4];
         let err = opened.read_into("b", 0, &mut again).unwrap_err();
         assert!(
