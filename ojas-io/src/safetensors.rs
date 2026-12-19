@@ -1348,6 +1348,7 @@ fn parse_index(text: &str) -> Result<BTreeMap<String, Vec<String>>, IoError> {
                 )))
             }
         };
+        validate_shard_name(&file, &name)?;
         by_file.entry(file).or_default().push(name);
     }
     for names in by_file.values_mut() {
@@ -1395,13 +1396,18 @@ fn check_payload_budget(what: &str, declared: u64, limit: Option<u64>) -> Result
     Ok(())
 }
 
-fn shard_path(dir: &Path, file: &str, tensor: &str) -> Result<std::path::PathBuf, IoError> {
+fn validate_shard_name(file: &str, tensor: &str) -> Result<(), IoError> {
     let bare = !file.is_empty() && !file.contains(['/', '\\', '\0']) && file != "." && file != "..";
     if !bare {
         return Err(IoError::new(format!(
             "shard {file:?} (for {tensor:?}) is not a bare file name in the checkpoint directory"
         )));
     }
+    Ok(())
+}
+
+fn shard_path(dir: &Path, file: &str, tensor: &str) -> Result<std::path::PathBuf, IoError> {
+    validate_shard_name(file, tensor)?;
     Ok(dir.join(file))
 }
 
@@ -2684,6 +2690,81 @@ mod tests {
                 err.detail()
             );
         }
+    }
+
+    #[test]
+    fn parse_index_refuses_non_bare_shard_names() {
+        let dir = tmp_dir("index_traversal");
+        let ckpt_dir = dir.0.join("ckpt");
+        std::fs::create_dir_all(&ckpt_dir).unwrap();
+        let outside = dir.0.join("outside_canary.safetensors");
+        let data = encode_f32_as(Dtype::F32, &[1.0, 2.0]).unwrap();
+        write_safetensors(
+            &outside,
+            &[TensorOut {
+                name: "w",
+                dtype: Dtype::F32,
+                shape: &[2],
+                data: &data,
+            }],
+            &[],
+        )
+        .unwrap();
+
+        let abs_canary = outside.to_str().unwrap();
+        let bad_names = [
+            "../outside_canary.safetensors",
+            "sub/file.safetensors",
+            "..\\outside_canary.safetensors",
+            "sub\\file.safetensors",
+            "shard\\u0000.safetensors",
+            ".",
+            "..",
+            "",
+            abs_canary,
+            "/tmp/abs_canary.safetensors",
+        ];
+
+        for bad in bad_names {
+            let escaped = bad.replace('\\', "\\\\");
+            let json = if bad == "shard\\u0000.safetensors" {
+                format!(r#"{{"weight_map":{{"w":"{bad}"}}}}"#)
+            } else {
+                format!(r#"{{"weight_map":{{"w":"{escaped}"}}}}"#)
+            };
+
+            let err = CheckpointView::index_shard_names(&json).unwrap_err();
+            assert!(
+                err.detail().contains("not a bare file name"),
+                "index_shard_names({bad:?}) returned unexpected error: {err}"
+            );
+
+            let err = CheckpointView::from_verified_index("test.index.json", &json, Vec::new())
+                .unwrap_err();
+            assert!(
+                err.detail().contains("not a bare file name"),
+                "from_verified_index({bad:?}) returned unexpected error: {err}"
+            );
+
+            let index_path = ckpt_dir.join(INDEX_FILE_NAME);
+            std::fs::write(&index_path, &json).unwrap();
+            let err = CheckpointView::open(&index_path).unwrap_err();
+            assert!(
+                err.detail().contains("not a bare file name")
+                    && err.detail().contains(INDEX_FILE_NAME),
+                "open({bad:?}) returned unexpected error: {err}"
+            );
+        }
+
+        // Valid bare shard names still parse cleanly.
+        let ok_json = r#"{"weight_map":{"a":"model-00001-of-00002.safetensors","b":"model-00002-of-00002.safetensors"}}"#;
+        assert_eq!(
+            CheckpointView::index_shard_names(ok_json).unwrap(),
+            vec![
+                "model-00001-of-00002.safetensors".to_string(),
+                "model-00002-of-00002.safetensors".to_string(),
+            ]
+        );
     }
 
     #[cfg(unix)]
