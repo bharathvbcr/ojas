@@ -1590,6 +1590,30 @@ pub(crate) enum Cmd {
     ToF32 {
         x: Arg,
     },
+    /// An `F16` window (`n` 2-byte elements) widened exactly into a new `F32` buffer.
+    ToF32F16 {
+        x: Arg,
+    },
+    /// Zero-copy strided + broadcasted F32/F16 binary forward (`mode`: 0=add, 1=mul, 2=sub, 3=div).
+    StridedBinary {
+        a: Arg,
+        b: Arg,
+        geom: Vec<u32>,
+        out_elems: usize,
+        rank: u32,
+        mode: u32,
+        flags: u32,
+    },
+    /// Zero-copy strided F32/F16 unary forward.
+    StridedUnary {
+        x: Arg,
+        geom: Vec<u32>,
+        out_elems: usize,
+        rank: u32,
+        mode: u32,
+        is_f16: u32,
+        scalar: f32,
+    },
     /// An `F32` (or, with `half`, `Bf16`) window checked once for NaN and
     /// infinity, then marked frozen: later ops skip their scan of it and
     /// refuse to write its buffer. Answers `Done`.
