@@ -478,6 +478,7 @@ impl<B: Backend, O: Optimizer<B>> Trainer<B, O> {
             step,
             rng_state: Vec::new(),
             data_cursor: DataCursor::default(),
+            shard_digest: None,
         };
 
         let failed: RefCell<Option<OjasError>> = RefCell::new(None);

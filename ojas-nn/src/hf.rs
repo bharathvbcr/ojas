@@ -1,7 +1,7 @@
 //! Hugging Face `config.json` parser and fail-closed SafeTensors loader for
 //! [`DenseCausalLm`].
 //!
-//! Supports standard `llama`, `qwen2`, and `mistral` configurations and loads
+//! Supports standard `llama`, `qwen2`, `qwen3`, and `mistral` configurations and loads
 //! single-file (`model.safetensors`) or sharded (`model.safetensors.index.json`)
 //! checkpoints via [`ojas_io::CheckpointView`]. All architecture fields, tensor
 //! names, shapes, dtypes, and finiteness are validated fail-closed before any
@@ -26,7 +26,7 @@ impl DenseCausalLmConfig {
     /// Parse and validate a Hugging Face `config.json` document into a
     /// [`DenseCausalLmConfig`].
     ///
-    /// Accepts `model_type` values `"llama"`, `"qwen2"`, and `"mistral"`; any
+    /// Accepts `model_type` values `"llama"`, `"qwen2"`, `"qwen3"`, and `"mistral"`; any
     /// other `model_type` is rejected with [`OjasError::Unsupported`]. Also
     /// refuses unsupported activations (`hidden_act != "silu"`), non-zero
     /// `attention_dropout`, unsupported `rope_scaling`, and `quantization_config`.
@@ -54,12 +54,13 @@ impl DenseCausalLmConfig {
         let architecture = match model_type {
             "llama" => DenseArchitecture::Llama,
             "qwen2" => DenseArchitecture::Qwen2,
+            "qwen3" => DenseArchitecture::Qwen3,
             "mistral" => DenseArchitecture::Mistral,
             other => {
                 return Err(OjasError::Unsupported {
                     op: OP,
                     detail: format!(
-                        "unsupported Hugging Face model_type '{other}' (expected 'llama', 'qwen2', or 'mistral')"
+                        "unsupported Hugging Face model_type '{other}' (expected 'llama', 'qwen2', 'qwen3', or 'mistral')"
                     ),
                 });
             }
@@ -140,7 +141,9 @@ impl DenseCausalLmConfig {
 
         let default_eps = match architecture {
             DenseArchitecture::Mistral => 1e-5_f64,
-            DenseArchitecture::Llama | DenseArchitecture::Qwen2 => 1e-6_f64,
+            DenseArchitecture::Llama | DenseArchitecture::Qwen2 | DenseArchitecture::Qwen3 => {
+                1e-6_f64
+            }
         };
         let rms_norm_eps_f64 = match opt_non_null(&root, "rms_norm_eps") {
             Some(v) => v.as_f64().map_err(|e| OjasError::Shape {
@@ -191,6 +194,7 @@ impl DenseCausalLmConfig {
         };
 
         // In Hugging Face, Qwen2 always has QKV bias and no O-proj bias.
+        // Qwen3 dense defaults to no QKV or O-proj bias (with per-head QK-Norm).
         // Llama and Mistral default to no attention bias; when `attention_bias: true`
         // is set on Llama/Mistral, it applies to Q, K, V, and O.
         let (attention_bias, attention_output_bias) = match architecture {
@@ -201,6 +205,16 @@ impl DenseCausalLmConfig {
                         detail: format!("attention_bias: {e}"),
                     })?,
                     None => true,
+                };
+                (qkv_bias, false)
+            }
+            DenseArchitecture::Qwen3 => {
+                let qkv_bias = match opt_non_null(&root, "attention_bias") {
+                    Some(v) => v.as_bool().map_err(|e| OjasError::Shape {
+                        op: OP,
+                        detail: format!("attention_bias: {e}"),
+                    })?,
+                    None => false,
                 };
                 (qkv_bias, false)
             }
@@ -215,6 +229,7 @@ impl DenseCausalLmConfig {
                 (attn_bias, attn_bias)
             }
         };
+        let qk_norm = architecture == DenseArchitecture::Qwen3;
 
         let cfg = Self {
             architecture,
@@ -233,6 +248,7 @@ impl DenseCausalLmConfig {
             attention_output_bias,
             mlp_bias,
             tie_word_embeddings,
+            qk_norm,
         };
         cfg.validate()?;
         Ok(cfg)

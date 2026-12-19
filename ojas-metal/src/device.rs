@@ -260,6 +260,8 @@ const KERNELS: &[&str] = &[
     "ojas_f32_to_bf16",
     "ojas_silu_fwd",
     "ojas_silu_bwd",
+    "ojas_swiglu_fwd",
+    "ojas_swiglu_bwd",
     "ojas_sigmoid_fwd",
     "ojas_relu_fwd",
     "ojas_tanh_fwd",
@@ -294,6 +296,7 @@ const KERNELS: &[&str] = &[
     "ojas_scale_multi",
     "ojas_ce_fused",
     "ojas_ce_mean",
+    "ojas_seq_log_probs_fused",
     "ojas_rms_fwd",
     "ojas_rms_bwd_rows",
     "ojas_rms_bwd_w_part",
@@ -367,6 +370,8 @@ const KERNELS: &[&str] = &[
     "ojas_gen_l1_loss_bwd",
     "ojas_gen_huber_loss_fwd_partial",
     "ojas_gen_huber_loss_bwd",
+    "ojas_gen_softplus_fwd",
+    "ojas_gen_softplus_bwd",
     "ojas_gen_diff_max_partial",
     "ojas_gen_diff_max_finish",
     "ojas_gen_reduce_max_scaled_finish",
@@ -2611,6 +2616,8 @@ impl Worker {
             ),
             Cmd::Silu { x } => self.silu(x, None),
             Cmd::SiluBwd { x, gy } => self.silu(x, Some(gy)),
+            Cmd::Swiglu { gate, up } => self.swiglu(gate, up, None),
+            Cmd::SwigluBwd { gate, up, gy } => self.swiglu(gate, up, Some(gy)),
             Cmd::Sigmoid { x } => self.sigmoid(x, None),
             Cmd::Relu { x } => self.relu(x),
             Cmd::SigmoidBwd { x, gy } => self.sigmoid(x, Some(gy)),
@@ -2640,6 +2647,14 @@ impl Worker {
                 valid,
                 grad,
             } => self.ce(logits, targets, rows, vocab, ignore, valid, grad),
+            Cmd::SeqLogProbs {
+                logits,
+                targets,
+                grad_output,
+                rows,
+                vocab,
+                ignore,
+            } => self.seq_log_probs(logits, targets, grad_output, rows, vocab, ignore),
             Cmd::ClipNorm { grads } => self.clip_norm(&grads),
             Cmd::Scale { op, grads, scale } => self.scale(op, &grads, scale),
             Cmd::Accumulate { acc, g, in_place } => self.accumulate(acc, g, in_place),
@@ -3979,6 +3994,7 @@ impl Worker {
             RopeMode::Same => (0u32, 1u32, 1u32),
             RopeMode::TimeDim { time, heads } => (1, time, heads),
             RopeMode::Interleaved { time, heads } => (2, time, heads),
+            RopeMode::BatchTimeDim { time, heads } => (3, time, heads),
         };
         let st = self.status(op)?;
         let covers_all = rows > 0
@@ -3986,7 +4002,7 @@ impl Worker {
             && heads > 0
             && time > 0
             && (mode_u == 0 || (rows / heads) >= time)
-            && (mode_u == 1 || rotary == dim);
+            && (mode_u == 1 || mode_u == 3 || rotary == dim);
         if !covers_all {
             for v in [&xv, &cv, &sv] {
                 self.check(&st, v, ST_IN)?;
@@ -6991,6 +7007,46 @@ impl Worker {
         Ok(self.keep(vec![y]))
     }
 
+    fn swiglu(&mut self, gate: Arg, up: Arg, gy: Option<Arg>) -> Res<Reply> {
+        let op = if gy.is_some() {
+            "swiglu_backward"
+        } else {
+            "swiglu_forward"
+        };
+        let gv = self.view(gate)?;
+        let uv = self.view(up)?;
+        let gov = gy.map(|g| self.view(g)).transpose()?;
+        let n = u32_of(gv.n)?;
+        let st = self.status(op)?;
+        match &gov {
+            None => {
+                let y = self.fresh(gv.n)?;
+                self.k1("ojas_swiglu_fwd", gv.n, |b| {
+                    bind(b, &gv, 0);
+                    bind(b, &uv, 1);
+                    bind(b, &y, 2);
+                    set_u32(b, n, 3);
+                    bind_st(b, &st, 4);
+                })?;
+                Ok(self.keep(vec![y]))
+            }
+            Some(go) => {
+                let gg = self.fresh(gv.n)?;
+                let gu = self.fresh(gv.n)?;
+                self.k1("ojas_swiglu_bwd", gv.n, |b| {
+                    bind(b, &gv, 0);
+                    bind(b, &uv, 1);
+                    bind(b, go, 2);
+                    bind(b, &gg, 3);
+                    bind(b, &gu, 4);
+                    set_u32(b, n, 5);
+                    bind_st(b, &st, 6);
+                })?;
+                Ok(self.keep(vec![gg, gu]))
+            }
+        }
+    }
+
     fn sigmoid(&mut self, x: Arg, gy: Option<Arg>) -> Res<Reply> {
         let op = if gy.is_some() {
             "sigmoid_backward"
@@ -7606,6 +7662,54 @@ impl Worker {
         })?;
         self.check(&st, &loss, ST_OUT)?;
         Ok(self.keep(vec![loss]))
+    }
+
+    fn seq_log_probs(
+        &mut self,
+        logits: Arg,
+        targets: Arg,
+        grad_output: Option<Arg>,
+        rows: u32,
+        vocab: u32,
+        ignore: Option<u32>,
+    ) -> Res<Reply> {
+        let is_grad = grad_output.is_some();
+        let op = if is_grad {
+            "sequence_log_probs_backward"
+        } else {
+            "sequence_log_probs_forward"
+        };
+        let lv = self.view(logits)?;
+        let tv = self.view(targets)?;
+        let gv = match grad_output {
+            Some(g) => Some(self.view(g)?),
+            None => None,
+        };
+        let out_rows = self.fresh(rows as usize)?;
+        let grad_logits = if is_grad {
+            Some(self.fresh(lv.n)?)
+        } else {
+            None
+        };
+        let st = self.status(op)?;
+        self.ktg("ojas_seq_log_probs_fused", rows as usize, 1, 256, |b| {
+            bind(b, &lv, 0);
+            bind(b, &tv, 1);
+            bind_st(b, &st, 2);
+            bind(b, &out_rows, 3);
+            bind(b, gv.as_ref().unwrap_or(&out_rows), 4);
+            bind(b, grad_logits.as_ref().unwrap_or(&out_rows), 5);
+            set_u32(b, rows, 6);
+            set_u32(b, vocab, 7);
+            set_u32(b, u32::from(ignore.is_some()), 8);
+            set_u32(b, ignore.unwrap_or(0), 9);
+            set_u32(b, u32::from(is_grad), 10);
+        })?;
+        if let Some(g) = grad_logits {
+            Ok(self.keep(vec![g]))
+        } else {
+            Ok(self.keep(vec![out_rows]))
+        }
     }
 
     /// The global L2 norm of `grads`: tessl's [`SqNormPlan`] over every
