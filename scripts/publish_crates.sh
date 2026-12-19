@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
-# Ordered packaging and crates.io publishing helper for the 25 publishable
-# crates in the ojas monorepo workspace (`gusset`, `tessl`, and 23 `ojas*`
-# crates).
+# Ordered packaging and crates.io publishing helper for the 23 publishable
+# crates in the ojas workspace (`gusset` and 22 `ojas*` crates).
 #
 # Internal helper crates (`ojas-oracle`, `ojas-test-support`, `xtask`,
-# `numcheck`, `gusset-example`) declare `publish = false` and are excluded
+# `gusset-example`) declare `publish = false` and are excluded
 # from packaging and publishing.
 #
 # Modes:
@@ -57,7 +56,7 @@ if [ -z "$MODE" ]; then
   exit 2
 fi
 
-# Topological publish order for all 25 publishable crates in the monorepo.
+# Topological publish order for all 23 publishable crates in the workspace.
 CRATES=(
   gusset
   ojas-core
@@ -77,8 +76,6 @@ CRATES=(
   ojas-train
   ojas-infer
   ojas-model
-  tessl
-  ojas-metal
   ojas-cluster
   ojas-qwen35
   ojas-ml
@@ -91,7 +88,6 @@ EXCLUDED_CRATES=(
   --exclude ojas-oracle
   --exclude ojas-test-support
   --exclude xtask
-  --exclude numcheck
   --exclude gusset-example
 )
 

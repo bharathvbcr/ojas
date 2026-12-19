@@ -724,22 +724,8 @@ fn main() {
             &cli,
             power_source,
         ),
-        #[cfg(target_os = "macos")]
-        "metal" => match ojas_metal::MetalBackend::new(budget) {
-            Ok(be) => {
-                let dev = probe_stdout("sysctl", &["-n", "machdep.cpu.brand_string"])
-                    .unwrap_or_else(|| "Apple Silicon Metal".to_string());
-                run_benchmark("metal", dev, be, &cli, power_source)
-            }
-            Err(e) => Err(format!("open metal backend: {e}")),
-        },
         other => Err(format!(
-            "backend {other:?} is unavailable on this OS (supported: cpu{})",
-            if cfg!(target_os = "macos") {
-                ", metal"
-            } else {
-                ""
-            }
+            "backend {other:?} is unavailable in this crate (supported: cpu; Metal lives in ojas-metal in tessl)"
         )),
     };
     match outcome {

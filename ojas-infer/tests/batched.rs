@@ -167,14 +167,6 @@ fn batched_kv_parity_on_wgpu_backend() {
     });
 }
 
-#[cfg(target_os = "macos")]
-#[test]
-fn batched_kv_parity_on_metal_backend() {
-    check_batched_parity("metal", || {
-        ojas_metal::MetalBackend::new(Budget::new(1 << 27)).unwrap()
-    });
-}
-
 #[test]
 fn batched_generate_per_sequence_finish_masks_and_penalties() {
     let host = Budget::new(1 << 26);

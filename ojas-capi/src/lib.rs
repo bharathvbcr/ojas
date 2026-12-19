@@ -328,8 +328,7 @@ pub(crate) fn refusal(desc: Refusal, msg: impl std::fmt::Display) -> String {
     format!("{}{msg}", desc.header())
 }
 
-/// Structured refusal for opening Metal off macOS.
-#[cfg(not(target_os = "macos"))]
+/// Structured refusal for opening built-in Metal (provided externally via `tessl`/`ojas-metal`).
 pub(crate) fn metal_requires_macos() -> String {
     refusal(
         Refusal::device_unavailable(RefusalDevice::Metal, RefusalReason::NotCompiled),
@@ -482,20 +481,6 @@ pub struct DeviceMemoryStats {
 pub fn device_memory_stats() -> DeviceMemoryStats {
     let wgpu = ojas_wgpu::process_memory_stats();
     let (cuda_live, cuda_unified) = plugin::cuda_plugin_memory_stats();
-    #[cfg(target_os = "macos")]
-    {
-        let metal = ojas_metal::process_memory_stats();
-        // On macOS, `MTLDevice.currentAllocatedSize` is process-wide across all
-        // Metal allocations (including wgpu's Metal HAL if active), so prefer
-        // Metal's process-wide reading when active to avoid double-counting.
-        if metal.device_live_bytes > 0 {
-            return DeviceMemoryStats {
-                device_live_bytes: metal.device_live_bytes.saturating_add(cuda_live),
-                unified_device_bytes: metal.unified_device_bytes.saturating_add(cuda_unified),
-                parked_drops: wgpu.parked_drops,
-            };
-        }
-    }
     DeviceMemoryStats {
         device_live_bytes: wgpu.device_live_bytes.saturating_add(cuda_live),
         unified_device_bytes: wgpu.unified_device_bytes.saturating_add(cuda_unified),
