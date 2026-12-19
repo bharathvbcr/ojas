@@ -3,8 +3,9 @@
 //! `engine`).
 //!
 //! Each session holds a nanolab model on its device: a CPU session on
-//! [`ojas_cpu::CpuBackend`], a Metal session on its own
-//! `ojas_metal::MetalBackend`, a wgpu session on its own
+//! [`ojas_cpu::CpuBackend`], a Metal session on the backend of the external
+//! Metal provider (tessl's `ojas_metal::MetalBackend`, registered for
+//! [`load::DEVICE_METAL`]), a wgpu session on its own
 //! [`ojas_wgpu::WgpuBackend`] (with no adapter the load fails and no session
 //! is created). The parameters stay on that device; a step reads back its
 //! loss, a sample one logit row per forward. GENERATE with caller logits
@@ -329,11 +330,14 @@ pub(crate) fn refusal(desc: Refusal, msg: impl std::fmt::Display) -> String {
     format!("{}{msg}", desc.header())
 }
 
-/// Structured refusal for opening built-in Metal (provided externally via `tessl`/`ojas-metal`).
-pub(crate) fn metal_requires_macos() -> String {
+/// Structured refusal for Metal when no external Metal provider is registered.
+/// ojas-capi links no Metal backend: `ojas-metal` lives in the tessl
+/// repository, and a host registers it for [`load::DEVICE_METAL`] with
+/// [`external::register_external_device_provider`].
+pub(crate) fn metal_refused() -> String {
     refusal(
         Refusal::device_unavailable(RefusalDevice::Metal, RefusalReason::NotCompiled),
-        "metal: Metal requires macOS",
+        load::METAL_REFUSED,
     )
 }
 

@@ -417,7 +417,13 @@ fn open_on(
             }))
         }
         DeviceKind::Metal => {
-            crate::owner::open_metal(check).and_then(|()| Err(crate::metal_requires_macos()))
+            check()?;
+            let Some(provider) = crate::external::external_provider(crate::load::DEVICE_METAL)
+            else {
+                return Err(crate::metal_refused());
+            };
+            let backend = crate::owner::open_external(Arc::clone(&provider), budget, check)?;
+            Ok(Opened::External { backend, provider })
         }
         DeviceKind::Wgpu => {
             crate::owner::open_wgpu(budget, check).map(|w| Opened::Wgpu(Arc::new(w)))
