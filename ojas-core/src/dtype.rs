@@ -169,7 +169,7 @@ impl DType {
                 op: "DType::from_tag_for_version",
                 detail: format!("dtype tag {tag} requires checkpoint v2"),
             }),
-            2 => Self::from_tag_v2(tag),
+            2 | 3 => Self::from_tag_v2(tag),
             _ => Err(crate::OjasError::OutOfRange {
                 op: "DType::from_tag_for_version",
                 detail: format!("unsupported checkpoint version {version}"),

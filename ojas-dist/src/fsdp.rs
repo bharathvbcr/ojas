@@ -287,6 +287,7 @@ impl<B: Backend, C: BackendCollective> FullyShardedDataParallel<B, C> {
                 shard: 0,
                 token_index: 0,
             },
+            shard_digest: None,
         }))
     }
 }

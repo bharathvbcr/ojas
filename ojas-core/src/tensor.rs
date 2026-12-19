@@ -231,10 +231,7 @@ impl fmt::Display for Tensor {
                         HostSlice::F16(s) => {
                             fmt_bounded_slice(f, s, |f, bits| write!(f, "0x{bits:04x}"))?
                         }
-                        HostSlice::Fp8E4M3(s) => {
-                            fmt_bounded_slice(f, s, |f, bits| write!(f, "0x{bits:02x}"))?
-                        }
-                        HostSlice::Fp8E5M2(s) => {
+                        HostSlice::Fp8E4M3(s) | HostSlice::Fp8E5M2(s) => {
                             fmt_bounded_slice(f, s, |f, bits| write!(f, "0x{bits:02x}"))?
                         }
                     }
@@ -993,7 +990,6 @@ impl Tensor {
     ) -> Result<Self, OjasError> {
         Self::from_f16(bits, shape, budget)
     }
-
     /// Copy `data` into a new contiguous `F64` allocation.
     pub fn from_f64(data: &[f64], shape: &[usize], budget: &Budget) -> Result<Self, OjasError> {
         const OP: &str = "Tensor::from_f64";
@@ -1624,6 +1620,92 @@ impl Tensor {
         self.f32_window("Tensor::f32_slice")
     }
 
+    /// The contiguous `Fp8E4M3` window as raw bits, borrowed.
+    pub fn fp8_e4m3_slice(&self) -> Result<&[u8], OjasError> {
+        const OP: &str = "Tensor::fp8_e4m3_slice";
+        self.expect_dtype(OP, DType::Fp8E4M3)?;
+        let w = self.host_window(OP)?;
+        match self.host_data(OP)? {
+            HostData::U8(v) => Ok(&v[w.start..w.start + w.len]),
+            _ => Err(storage_mismatch(OP, self.dtype)),
+        }
+    }
+
+    /// The contiguous `Fp8E5M2` window as raw bits, borrowed.
+    pub fn fp8_e5m2_slice(&self) -> Result<&[u8], OjasError> {
+        const OP: &str = "Tensor::fp8_e5m2_slice";
+        self.expect_dtype(OP, DType::Fp8E5M2)?;
+        let w = self.host_window(OP)?;
+        match self.host_data(OP)? {
+            HostData::U8(v) => Ok(&v[w.start..w.start + w.len]),
+            _ => Err(storage_mismatch(OP, self.dtype)),
+        }
+    }
+
+    /// The underlying host `F32` storage and starting element offset for a
+    /// possibly non-contiguous strided view. Validates placement, dtype, and
+    /// that the maximum accessed element stays within storage bounds.
+    pub fn strided_f32_storage(&self, op: &'static str) -> Result<(&[f32], usize), OjasError> {
+        self.expect_dtype(op, DType::F32)?;
+        let offset = self.strided_host_offset(op)?;
+        match self.host_data(op)? {
+            HostData::F32(v) => Ok((v.as_slice(), offset)),
+            _ => Err(storage_mismatch(op, self.dtype)),
+        }
+    }
+
+    /// The underlying host `F16` storage and starting element offset for a
+    /// possibly non-contiguous strided view. Validates placement, dtype, and
+    /// that the maximum accessed element stays within storage bounds.
+    pub fn strided_f16_storage(&self, op: &'static str) -> Result<(&[u16], usize), OjasError> {
+        self.expect_dtype(op, DType::F16)?;
+        let offset = self.strided_host_offset(op)?;
+        match self.host_data(op)? {
+            HostData::Half(v) => Ok((v.as_slice(), offset)),
+            _ => Err(storage_mismatch(op, self.dtype)),
+        }
+    }
+
+    /// Validate host placement and strided view bounds, returning the starting
+    /// element offset into the backing storage.
+    fn strided_host_offset(&self, op: &'static str) -> Result<usize, OjasError> {
+        if let Some(backend) = self.device() {
+            return Err(OjasError::Placement {
+                op,
+                expected: None,
+                found: Some(backend),
+            });
+        }
+        let size = self.dtype.size();
+        let storage_elems = self.storage.len() / size;
+        let start = self.byte_offset / size;
+        if self.shape.contains(&0) {
+            return Ok(start);
+        }
+        let mut max_elem = start;
+        for (&dim, &stride) in self.shape.iter().zip(self.strides.iter()) {
+            let span = (dim - 1)
+                .checked_mul(stride)
+                .ok_or_else(|| OjasError::OutOfRange {
+                    op,
+                    detail: "strided view index overflows".to_string(),
+                })?;
+            max_elem = max_elem
+                .checked_add(span)
+                .ok_or_else(|| OjasError::OutOfRange {
+                    op,
+                    detail: "strided view offset overflows".to_string(),
+                })?;
+        }
+        if max_elem >= storage_elems {
+            return Err(OjasError::OutOfRange {
+                op,
+                detail: format!("strided element {max_elem} exceeds storage {storage_elems}"),
+            });
+        }
+        Ok(start)
+    }
+
     /// The contiguous `Bf16` window as raw bits, borrowed. Refusals as for
     /// [`Tensor::f32_slice`]. An `F16` tensor is a dtype refusal: its bits
     /// share the storage type but are not bf16.
@@ -1646,6 +1728,18 @@ impl Tensor {
         let dtype = self.dtype;
         match self.host_data_mut(OP)? {
             HostData::Half(v) => Ok(&mut v[w.start..w.start + w.len]),
+            _ => Err(storage_mismatch(OP, dtype)),
+        }
+    }
+
+    /// Mutable `U32` host slice over this tensor's contiguous window.
+    pub fn u32_slice_mut(&mut self) -> Result<&mut [u32], OjasError> {
+        const OP: &str = "Tensor::u32_slice_mut";
+        self.expect_dtype(OP, DType::U32)?;
+        let w = self.host_window(OP)?;
+        let dtype = self.dtype;
+        match self.host_data_mut(OP)? {
+            HostData::U32(v) => Ok(&mut v[w.start..w.start + w.len]),
             _ => Err(storage_mismatch(OP, dtype)),
         }
     }

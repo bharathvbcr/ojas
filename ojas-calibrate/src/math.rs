@@ -203,3 +203,39 @@ pub(crate) fn build_f32_output(
     let scratch = Scratch::<f32>::try_extend(len, budget, write)?;
     Ok(scratch.as_slice().to_vec())
 }
+
+/// Validate that an F-beta weight `beta` is finite and strictly positive (`> 0.0`).
+#[inline]
+pub(crate) fn validate_beta(op: &'static str, beta: f64) -> Result<f64, OjasError> {
+    require_finite_f64(op, beta)?;
+    if beta <= 0.0 {
+        return Err(OjasError::OutOfRange {
+            op,
+            detail: format!("beta must be > 0.0, got {beta}"),
+        });
+    }
+    Ok(beta)
+}
+
+/// Compute F-beta score from validated counts and finite `beta > 0.0`, returning
+/// `0.0` when the denominator is zero or `tp == 0.0`.
+#[inline]
+pub(crate) fn compute_f_beta(tp: f64, fp: f64, fn_count: f64, beta: f64) -> f64 {
+    if tp == 0.0 {
+        return 0.0;
+    }
+    let b2 = beta * beta;
+    let numer = (1.0 + b2) * tp;
+    let denom = numer + b2 * fn_count + fp;
+    if numer.is_finite() && denom.is_finite() && denom > 0.0 {
+        numer / denom
+    } else {
+        // Limit as beta -> +inf is recall = tp / (tp + fn_count).
+        let pos = tp + fn_count;
+        if pos == 0.0 {
+            0.0
+        } else {
+            tp / pos
+        }
+    }
+}

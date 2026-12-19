@@ -11,10 +11,16 @@
 //!   computing Expected Calibration Error (ECE), Maximum Calibration Error
 //!   (MCE), Brier score, negative log-likelihood, and fixed-width or equal-mass
 //!   reliability bins.
+//! - Binary discrimination metrics: [`ConfusionMatrix`], [`CostMatrix`],
+//!   [`roc_curve`], [`roc_auc`], [`pr_curve`], [`pr_auc`], [`youden_j`],
+//!   [`f_beta`], [`mcc`], [`threshold_sweep`], and [`optimize_threshold`].
+//! - Class-prior shift diagnostics: [`adjust_prior_prob`], [`adjust_prior_probs`],
+//!   and [`PriorShiftReport`] for Bayes prior-odds reweighting and shifted
+//!   selective risk/precision/abstention evaluation.
 //! - Selective classification: [`DualThresholdPolicy`], [`DecisionOutcome`],
-//!   [`DualThresholdSolver`], and [`RiskCoveragePoint`] for finding optimal
-//!   `(t_low, t_high)` abstain bands and the deterministic risk-coverage Pareto
-//!   frontier.
+//!   [`DualThresholdMode`], [`DualThresholdObjective`], [`DualThresholdSolver`],
+//!   and [`RiskCoveragePoint`] for finding optimal `(t_low, t_high)` abstain
+//!   bands and the deterministic risk-coverage Pareto frontier.
 //! - Strict versioned JSON serialization via [`ojas_io::json`] for every
 //!   calibrator and [`DualThresholdPolicy`].
 //!
@@ -65,30 +71,42 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod discrimination;
 mod isotonic;
 mod json;
 mod math;
 mod metrics;
 mod platt;
+mod prior_shift;
 mod temperature;
 mod threshold;
 
+pub use discrimination::{
+    confusion_matrix, f1_score, f_beta, mcc, optimize_threshold, pr_auc, pr_curve, precision,
+    recall, roc_auc, roc_curve, threshold_sweep, youden_j, ConfusionMatrix, CostMatrix, PrPoint,
+    RocPoint, ThresholdObjective, ThresholdOptimization, ThresholdSweepPoint,
+};
 pub use isotonic::IsotonicCalibrator;
 pub use json::{Calibrator, SCHEMA_VERSION};
 pub use metrics::{BinningStrategy, CalibrationReport, ReliabilityBin};
 pub use platt::{PlattConfig, PlattScaler};
+pub use prior_shift::{adjust_prior_prob, adjust_prior_probs, PriorShiftReport};
 pub use temperature::{TemperatureConfig, TemperatureScaler};
 pub use threshold::{
-    DecisionOutcome, DualThresholdObjective, DualThresholdPolicy, DualThresholdSolution,
-    DualThresholdSolver, RiskCoveragePoint,
+    DecisionOutcome, DualThresholdMode, DualThresholdObjective, DualThresholdPolicy,
+    DualThresholdSolution, DualThresholdSolver, RiskCoveragePoint,
 };
 
-/// Curated calibration and selective classification prelude.
+/// Curated calibration, binary discrimination, prior-shift, and selective classification prelude.
 pub mod prelude {
     pub use crate::{
-        BinningStrategy, CalibrationReport, Calibrator, DecisionOutcome, DualThresholdObjective,
+        adjust_prior_prob, adjust_prior_probs, confusion_matrix, f1_score, f_beta, mcc,
+        optimize_threshold, pr_auc, pr_curve, precision, recall, roc_auc, roc_curve,
+        threshold_sweep, youden_j, BinningStrategy, CalibrationReport, Calibrator, ConfusionMatrix,
+        CostMatrix, DecisionOutcome, DualThresholdMode, DualThresholdObjective,
         DualThresholdPolicy, DualThresholdSolution, DualThresholdSolver, IsotonicCalibrator,
-        PlattConfig, PlattScaler, ReliabilityBin, RiskCoveragePoint, TemperatureConfig,
-        TemperatureScaler, SCHEMA_VERSION,
+        PlattConfig, PlattScaler, PrPoint, PriorShiftReport, ReliabilityBin, RiskCoveragePoint,
+        RocPoint, TemperatureConfig, TemperatureScaler, ThresholdObjective, ThresholdOptimization,
+        ThresholdSweepPoint, SCHEMA_VERSION,
     };
 }

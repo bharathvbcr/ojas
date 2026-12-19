@@ -190,6 +190,64 @@ impl<T> Grad<T> {
     }
 }
 
+/// Result of a [`CustomFunction::forward`] call: the primary output tensor and
+/// any tensors saved for the backward pass.
+///
+/// Saved tensors are dropped when a [`Tape::checkpoint`] segment finishes
+/// recording and recomputed on replay by re-running [`CustomFunction::forward`].
+#[derive(Clone, Debug)]
+pub struct CustomForwardOutput {
+    /// Primary output tensor recorded on the tape.
+    pub output: Tensor,
+    /// Tensors saved for [`CustomFunction::backward`].
+    pub saved: Vec<Tensor>,
+}
+
+/// User-defined differentiable operation recorded on a [`Tape`] via
+/// [`Tape::custom_op`].
+///
+/// Implementations must be `Send + Sync` so tape records can be cloned and
+/// replayed across [`Tape::checkpoint`] segments. All tensor allocations inside
+/// [`Self::forward`] and [`Self::backward`] should go through `backend` (and
+/// its [`ojas_core::Budget`]) so memory accounting remains exact.
+///
+/// Higher-order differentiation (recording a backward pass onto another tape)
+/// is out of scope.
+pub trait CustomFunction: Send + Sync {
+    /// Stable operation name used in diagnostics and error messages.
+    fn name(&self) -> &'static str;
+
+    /// Compute the forward output and any tensors to save for [`Self::backward`].
+    fn forward(
+        &self,
+        backend: &dyn Backend,
+        inputs: &[Tensor],
+    ) -> Result<CustomForwardOutput, OjasError>;
+
+    /// Compute vector-Jacobian products for each forward input given the saved
+    /// tensors and upstream `grad_output`.
+    ///
+    /// The returned `Vec` must have the same length as the forward `inputs`
+    /// slice. `None` indicates that no gradient flows to that input; `Some(g)`
+    /// is accumulated into the corresponding input variable (or dropped if that
+    /// input is frozen on the tape).
+    fn backward(
+        &self,
+        backend: &dyn Backend,
+        saved: &[Tensor],
+        grad_output: &Tensor,
+    ) -> Result<Vec<Option<Tensor>>, OjasError>;
+
+    /// Optional expected number of tensors returned in
+    /// [`CustomForwardOutput::saved`].
+    ///
+    /// When `Some(n)`, [`Tape`] validates `saved.len() == n` after every
+    /// forward and checkpoint replay. Defaults to `None` (unchecked count).
+    fn saved_tensor_count(&self) -> Option<usize> {
+        None
+    }
+}
+
 /// A fused cross-entropy's seed-1 `(input, weight)` gradients, each `None`
 /// when it was not asked for.
 type CeGradPair = (Option<Tensor>, Option<Tensor>);
@@ -769,6 +827,16 @@ enum Rec<B: Backend> {
         op: Arc<dyn CustomOp>,
         saved: Option<Vec<Tensor>>,
     },
+    /// User-defined differentiable operation ([`Tape::custom_op`]).
+    ///
+    /// `saved` holds the tensors returned by [`CustomFunction::forward`] and is
+    /// cleared by [`Rec::stripped`] so [`Tape::checkpoint`] recomputes them on
+    /// replay.
+    CustomOp {
+        func: Arc<dyn CustomFunction>,
+        inputs: Vec<usize>,
+        saved: Option<Vec<Tensor>>,
+    },
 }
 
 impl<B: Backend> Clone for Rec<B> {
@@ -1224,6 +1292,15 @@ impl<B: Backend> Clone for Rec<B> {
                 targets: targets.clone(),
                 ignore_index: *ignore_index,
             },
+            Rec::CustomOp {
+                func,
+                inputs,
+                saved,
+            } => Rec::CustomOp {
+                func: Arc::clone(func),
+                inputs: inputs.clone(),
+                saved: saved.clone(),
+            },
         }
     }
 }
@@ -1602,6 +1679,15 @@ impl<B: Backend> Rec<B> {
                 target: m(target),
                 delta,
             },
+            Rec::CustomOp {
+                func,
+                inputs,
+                saved,
+            } => Rec::CustomOp {
+                func,
+                inputs: inputs.into_iter().map(m).collect(),
+                saved,
+            },
             Rec::ReduceSumSpread { x, axis, in_shape } => Rec::ReduceSumSpread {
                 x: m(x),
                 axis,
@@ -1697,6 +1783,7 @@ impl<B: Backend> Rec<B> {
                 *saved = None;
                 *updated = None;
             }
+            Rec::CustomOp { saved, .. } => *saved = None,
             _ => {}
         }
         self
@@ -3359,6 +3446,30 @@ impl<B: Backend> Tape<B> {
         Ok(loss)
     }
 
+    /// Record a user-defined differentiable operation on the tape.
+    ///
+    /// All input variables must belong to this tape and must not have been
+    /// consumed by [`Tape::linear_acc`]. Forward runs immediately via
+    /// [`CustomFunction::forward`]; its saved tensors are retained until
+    /// backward, or stripped and recomputed if recorded inside
+    /// [`Tape::checkpoint`].
+    pub fn custom_op(
+        &mut self,
+        func: Arc<dyn CustomFunction>,
+        inputs: &[Var],
+    ) -> Result<Var, OjasError> {
+        let op = func.name();
+        let mut indices = Vec::with_capacity(inputs.len());
+        for &v in inputs {
+            indices.push(self.index(v, op)?);
+        }
+        self.record(Rec::CustomOp {
+            func,
+            inputs: indices,
+            saved: None,
+        })
+    }
+
     /// Record `body`'s ops as one checkpointed segment: the tape keeps the
     /// outputs `body` returns and the records of every op it made, but none
     /// of their other values. When the backward walk reaches the segment it
@@ -4043,6 +4154,32 @@ impl<B: Backend> Tape<B> {
             Rec::Reshape { src, ref shape, .. } => (v[src].reshape(shape)?, rec),
             Rec::Permute { src, ref inverse } => {
                 (be.permute(&v[src], &inverse_permutation(inverse))?, rec)
+            }
+            Rec::CustomOp {
+                func,
+                inputs,
+                saved: _,
+            } => {
+                let in_tensors: Vec<Tensor> = inputs.iter().map(|&i| v[i].clone()).collect();
+                let out = func.forward(be, &in_tensors)?;
+                if let Some(expected) = func.saved_tensor_count() {
+                    if out.saved.len() != expected {
+                        return Err(OjasError::Backend {
+                            id: be.id(),
+                            detail: format!(
+                                "CustomFunction `{}` returned {} saved tensors, expected {expected}",
+                                func.name(),
+                                out.saved.len()
+                            ),
+                        });
+                    }
+                }
+                let rec = Rec::CustomOp {
+                    func,
+                    inputs,
+                    saved: Some(out.saved),
+                };
+                (out.output, rec)
             }
             Rec::ReduceSumSpread {
                 x,
@@ -5955,6 +6092,31 @@ impl<B: Backend> Tape<B> {
                 if let Some(gw) = gw {
                     let gw = self.scale_loss_grad(gw, grad, seed)?;
                     self.acc(w, gw)?;
+                }
+                Ok(())
+            }
+            Rec::CustomOp {
+                func,
+                inputs,
+                saved,
+            } => {
+                let saved = saved.ok_or_else(|| self.missing(func.name()))?;
+                let input_grads = func.backward(&self.backend, &saved, grad)?;
+                if input_grads.len() != inputs.len() {
+                    return Err(OjasError::Backend {
+                        id: self.backend.id(),
+                        detail: format!(
+                            "CustomFunction `{}` backward returned {} gradients for {} inputs",
+                            func.name(),
+                            input_grads.len(),
+                            inputs.len()
+                        ),
+                    });
+                }
+                for (idx, maybe_grad) in inputs.into_iter().zip(input_grads) {
+                    if let Some(g) = maybe_grad {
+                        self.acc(idx, g)?;
+                    }
                 }
                 Ok(())
             }

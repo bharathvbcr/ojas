@@ -75,13 +75,17 @@ pub mod autograd {
     };
 }
 
-/// Curated post-hoc probability calibration, reliability diagnostics, and dual-threshold selective classification APIs.
+/// Curated post-hoc probability calibration, reliability diagnostics, binary discrimination metrics, prior-shift diagnostics, and dual-threshold selective classification APIs.
 pub mod calibrate {
     pub use ojas_calibrate::{
-        BinningStrategy, CalibrationReport, Calibrator, DecisionOutcome, DualThresholdObjective,
+        adjust_prior_prob, adjust_prior_probs, confusion_matrix, f1_score, f_beta, mcc,
+        optimize_threshold, pr_auc, pr_curve, precision, recall, roc_auc, roc_curve,
+        threshold_sweep, youden_j, BinningStrategy, CalibrationReport, Calibrator, ConfusionMatrix,
+        CostMatrix, DecisionOutcome, DualThresholdMode, DualThresholdObjective,
         DualThresholdPolicy, DualThresholdSolution, DualThresholdSolver, IsotonicCalibrator,
-        PlattConfig, PlattScaler, ReliabilityBin, RiskCoveragePoint, TemperatureConfig,
-        TemperatureScaler, SCHEMA_VERSION,
+        PlattConfig, PlattScaler, PrPoint, PriorShiftReport, ReliabilityBin, RiskCoveragePoint,
+        RocPoint, TemperatureConfig, TemperatureScaler, ThresholdObjective, ThresholdOptimization,
+        ThresholdSweepPoint, SCHEMA_VERSION,
     };
 }
 
@@ -170,12 +174,12 @@ pub mod schedule {
     pub use ojas_train::lappi::schedule::{Decay, ScheduleError};
 }
 
-/// Curated step-loop training, schedules, recipes, and SHA-256 helpers.
+/// Curated step-loop training, schedules, recipes, metrics, and SHA-256 helpers.
 pub mod train {
     #[deprecated(note = "use `ojas::train::step_loop` instead")]
     pub use ojas_train::lappi;
     pub use ojas_train::lappi as step_loop;
-    pub use ojas_train::{prelude, sha256};
+    pub use ojas_train::{metrics, prelude, sha256};
 }
 
 /// Optional portable GPU backend (`wgpu` feature).

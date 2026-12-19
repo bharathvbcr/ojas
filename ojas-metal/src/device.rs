@@ -265,6 +265,20 @@ const KERNELS: &[&str] = &[
     "ojas_softmax_rows",
     "ojas_round_bf16",
     "ojas_bf16_to_f32",
+    "ojas_f16_to_f32",
+    "ojas_strided_binary",
+    "ojas_strided_unary",
+    "ojas_sub_bwd",
+    "ojas_div_bwd",
+    "ojas_pow_bwd",
+    "ojas_sqrt_bwd",
+    "ojas_exp_bwd",
+    "ojas_log_bwd",
+    "ojas_dropout_fwd",
+    "ojas_dropout_bwd",
+    "ojas_loss_partial",
+    "ojas_loss_finish",
+    "ojas_loss_bwd",
     "ojas_check_finite_bf16",
     "kv_check_finite_fp8",
     "ojas_f32_to_bf16",
@@ -1469,6 +1483,17 @@ impl Worker {
         })
     }
 
+    /// The whole device buffer `id` names, for the strided kernels that index
+    /// it through their own geometry (bounds were checked by the
+    /// `ojas_core::shapes::strided_*_dims` validators against the tensor's
+    /// storage before dispatch).
+    fn buf_of(&self, id: u64) -> Res<GpuBuffer> {
+        self.bufs
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| metal_err(format!("unknown device buffer {id}")))
+    }
+
     /// A bf16 window of `a` (`a.n` 2-byte elements from byte `a.off`).
     fn half_view(&self, a: Arg) -> Res<Half> {
         let buf = self
@@ -2574,6 +2599,25 @@ impl Worker {
             } => self.gated_rms_bwd([x, z, w, gy], [rows, dim], eps, part),
             Cmd::RoundBf16 { x } => self.round_bf16(x),
             Cmd::ToF32 { x } => self.widen_bf16(x),
+            Cmd::ToF32F16 { x } => self.widen_f16(x),
+            Cmd::StridedBinary {
+                a,
+                b,
+                geom,
+                out_elems,
+                rank,
+                mode,
+                flags,
+            } => self.strided_binary(a, b, &geom, out_elems, rank, mode, flags),
+            Cmd::StridedUnary {
+                x,
+                geom,
+                out_elems,
+                rank,
+                mode,
+                is_f16,
+                scalar,
+            } => self.strided_unary(x, &geom, out_elems, rank, mode, is_f16, scalar),
             Cmd::Freeze { x, half } => self.freeze(x, half),
             Cmd::ToBf16 { x } => self.narrow_bf16(x),
             Cmd::DequantAffine {
@@ -2581,9 +2625,10 @@ impl Worker {
                 scales,
                 biases,
                 bits,
+                group_size,
                 rows,
                 cols,
-            } => self.dequant_affine([packed, scales, biases], bits, [rows, cols]),
+            } => self.dequant_affine([packed, scales, biases], bits, group_size, [rows, cols]),
             Cmd::LinearQForward {
                 x,
                 packed,
@@ -6605,6 +6650,105 @@ impl Worker {
         Ok(reply)
     }
 
+    fn widen_f16(&mut self, x: Arg) -> Res<Reply> {
+        let h = self.half_view(x)?;
+        let y = self.fresh(h.n)?;
+        let (n, first) = (u32_of(y.n)?, u32_of(h.first)?);
+        self.k1("ojas_f16_to_f32", y.n, |b| {
+            set_gpu_buf_offset(b, &h.buf, h.base, 0);
+            bind(b, &y, 1);
+            set_u32(b, n, 2);
+            set_u32(b, first, 3);
+        })?;
+        Ok(self.keep(vec![y]))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn strided_binary(
+        &mut self,
+        a: Arg,
+        b: Arg,
+        geom: &[u32],
+        out_elems: usize,
+        rank: u32,
+        mode: u32,
+        flags: u32,
+    ) -> Res<Reply> {
+        let op = match mode {
+            0 => "residual_add_forward",
+            1 => "mul_forward",
+            2 => "sub_forward",
+            _ => "div_forward",
+        };
+        let abuf = self.buf_of(a.id)?;
+        let bbuf = self.buf_of(b.id)?;
+        let out = self.fresh(out_elems)?;
+        let st = self.status(op)?;
+        let n = u32_of(out_elems)?;
+        let geom_bytes: Vec<u8> = geom.iter().flat_map(|w| w.to_ne_bytes()).collect();
+        let a_off = a.off as u64;
+        let b_off = b.off as u64;
+        self.k1("ojas_strided_binary", out_elems, |k| {
+            set_gpu_buf_offset(k, &abuf, 0, 0);
+            set_gpu_buf_offset(k, &bbuf, 0, 1);
+            k.bind_bytes(&geom_bytes, 2);
+            bind(k, &out, 3);
+            set_u32(k, n, 4);
+            set_u32(k, rank, 5);
+            set_u32(k, mode, 6);
+            set_u32(k, flags, 7);
+            k.bind_bytes(&a_off.to_ne_bytes(), 8);
+            k.bind_bytes(&b_off.to_ne_bytes(), 9);
+            bind_st(k, &st, 10);
+        })?;
+        Ok(self.keep(vec![out]))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn strided_unary(
+        &mut self,
+        x: Arg,
+        geom: &[u32],
+        out_elems: usize,
+        rank: u32,
+        mode: u32,
+        is_f16: u32,
+        scalar: f32,
+    ) -> Res<Reply> {
+        let op = match mode {
+            0 => "relu_forward",
+            1 => "silu_forward",
+            2 => "sigmoid_forward",
+            3 => "gelu_erf_forward",
+            4 => "gelu_tanh_forward",
+            5 => "tanh_forward",
+            6 => "scale_forward",
+            7 => "pow_forward",
+            8 => "sqrt_forward",
+            9 => "exp_forward",
+            _ => "log_forward",
+        };
+        let xbuf = self.buf_of(x.id)?;
+        let out = self.fresh(out_elems)?;
+        let st = self.status(op)?;
+        let n = u32_of(out_elems)?;
+        let geom_bytes: Vec<u8> = geom.iter().flat_map(|w| w.to_ne_bytes()).collect();
+        let x_off = x.off as u64;
+        self.k1("ojas_strided_unary", out_elems, |k| {
+            set_gpu_buf_offset(k, &xbuf, 0, 0);
+            k.bind_bytes(&geom_bytes, 1);
+            bind(k, &out, 2);
+            set_u32(k, n, 3);
+            set_u32(k, rank, 4);
+            set_u32(k, mode, 5);
+            set_u32(k, is_f16, 6);
+            k.bind_bytes(&x_off.to_ne_bytes(), 7);
+            set_f32(k, scalar, 8);
+            bind_st(k, &st, 9);
+        })?;
+        Ok(self.keep(vec![out]))
+    }
+
     /// `x` (f32) rounded to bf16 into a new buffer of `n` 2-byte elements,
     /// its size rounded up to whole words. No status slot and no finite
     /// scan, as [`Self::round_bf16`].
@@ -6674,16 +6818,17 @@ impl Worker {
         &mut self,
         [packed, scales, biases]: [Arg; 3],
         bits: ojas_core::AffineBits,
+        group_size: u32,
         [rows, cols]: [u32; 2],
     ) -> Res<Reply> {
         const OP: &str = "dequant_affine_bf16";
-        let tessl_bits = crate::affine::checked_tessl_bits(bits).map_err(metal_err)?;
+        let tessl_bits = crate::affine::checked_tessl_bits(bits, group_size).map_err(metal_err)?;
         let (rows_n, cols_n) = (rows as usize, cols as usize);
         // The size arithmetic has one owner: the host's `AffineSpec::geometry`.
         let ojas_core::AffineGeometry {
             groups: groups_per_row,
             words: words_per_row,
-        } = ojas_core::AffineSpec::new(bits.bits(), ojas_core::AFFINE_GROUP_SIZE)?
+        } = ojas_core::AffineSpec::new(bits.bits(), group_size as usize)?
             .geometry(OP, rows_n, cols_n)?;
         let sizes = [
             (packed, 4, rows_n.checked_mul(words_per_row)),
@@ -6763,7 +6908,7 @@ impl Worker {
             tessl::nn::QuantShape {
                 rows,
                 cols,
-                group_size: ojas_core::AFFINE_GROUP_SIZE as u32,
+                group_size,
             },
         )
         .map_err(metal_err)?;
