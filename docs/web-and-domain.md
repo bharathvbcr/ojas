@@ -16,9 +16,9 @@ The application source lives at [`site/index.html`](../site/index.html) and is t
 ```mermaid
 flowchart TD
     User["Developer / Researcher"] --> DNS["DNS Query: ojas.vbcr.dev"]
-    DNS --> CNAME["CNAME: bharathvbcr.github.io / Cloudflare Edge"]
-    CNAME --> Edge["GitHub Pages Edge CDN"]
-    Edge --> Site["site/index.html (Interactive Portal)"]
+    DNS --> Edge["Firebase Hosting Edge (199.36.158.100)"]
+    Edge --> HostingSite["Dedicated ojas Firebase Hosting Site (target: ojas)"]
+    HostingSite --> Site["site/index.html & site/reference/ (Static Files, no SPA rewrite)"]
     
     subgraph Portal["ojas Interactive Application Subsystems"]
         Determinism["Determinism lab: split-k vs Numerics::Exact float32 sum"]
@@ -81,24 +81,67 @@ sh docs/brand/render.sh
 > The script's last step runs `scripts/sitegen`, which regenerates `site/reference/` and the test counts. `docs/` holds no copy of `site/`. Re-run `sitegen` after any edit to `site/index.html`, since its test counts are marked spans filled from `docs/data/test-runs.json`.
 ---
 
-## 3. Domain Wiring (`vbcr.dev`)
+## 3. Domain Wiring & Firebase Hosting Architecture (`vbcr.dev`)
 
-### CNAME & DNS Setup
-1. **Repository CNAME Files:**
-   * [`site/CNAME`](../site/CNAME) contains `ojas.vbcr.dev`.
-2. **DNS Zone Configuration:**
-   ```zone
-   ojas.vbcr.dev.    300    IN    CNAME    bharathvbcr.github.io.
-   ```
-3. **Automated CI/CD Deployment:**
-   The workflow at [`.github/workflows/deploy-pages.yml`](../.github/workflows/deploy-pages.yml) builds and publishes the `site/` directory directly to GitHub Pages on every push to `main`.
-4. **Integrated Portfolio Router (`Portfolio` / `vbcr.dev`):**
-   * Configured `ojas` in `<BASE>/web/Portfolio/src/lib/routes.js` (`APP_ROUTES.ojas`, subdomain `ojas.vbcr.dev`, path `/ojas`).
-   * Configured `ojas` landing page specification in `<BASE>/web/Portfolio/src/data/projectSites.js` (`PROJECT_SITES.ojas`).
-   * Added project catalog entry `p41` to `<BASE>/web/Portfolio/src/data/projectData.js`.
-   * Verified with 45/45 test suites (331 tests) passing in `Portfolio`.
-5. **Metadata & OpenGraph:**
-   All canonical references, twitter cards, and search engine definitions in `site/index.html` resolve to `https://ojas.vbcr.dev/` with alternate link rel pointing to `https://bharath.vbcr.dev/ojas`.
+`ojas.vbcr.dev` already resolves to Firebase Hosting (`199.36.158.100`). Rather than migrating DNS to GitHub Pages, `ojas` deploys `./site` directly to a **dedicated Firebase Hosting site** inside the existing `bharath-vbcr` Firebase project, keeping all `vbcr.dev` properties on one provider without affecting `bharath.vbcr.dev` (`bharath-vbcr.web.app`).
+
+### Static Hosting Configuration
+1. **Firebase Hosting config ([`firebase.json`](../firebase.json)):**
+   * Serves `"public": "site"` on Hosting target `"ojas"` with `"cleanUrls": false`.
+   * **No catch-all SPA rewrite** (`rewrites` is omitted), so missing paths and assets return real HTTP 404 responses instead of serving `index.html`.
+   * Applies strict security headers (`Strict-Transport-Security`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy`) on `**` and static caching headers on `/assets/**`.
+   * Ignores legacy `site/CNAME` (the deploy workflow no longer depends on `site/CNAME`).
+2. **Project & target mapping ([`.firebaserc`](../.firebaserc)):**
+   * Maps the default project `bharath-vbcr` and hosting target `ojas` to site ID `ojas-vbcr-dev` (overridable in CI via `FIREBASE_PROJECT_ID` and `FIREBASE_HOSTING_SITE`).
+3. **Canonical origin & crawlers:**
+   * [`site/robots.txt`](../site/robots.txt) and `siteURL` in [`scripts/sitegen/main.go`](../scripts/sitegen/main.go) point to `https://ojas.vbcr.dev`.
+4. **Automated CI/CD Deployment ([`.github/workflows/deploy-pages.yml`](../.github/workflows/deploy-pages.yml)):**
+   * On pull requests and pushes to `main`, the `check` job runs `sitegen` (`go vet`, `go test`, `-check`), `benchreport` (`go vet`, `go test`, `plots -check`), Firebase JSON validation, and `./scripts/check_live_docs_test.sh` without requiring live Firebase credentials.
+   * On pushes to `main` (and `workflow_dispatch`), the `deploy` job authenticates to Google Cloud via Workload Identity Federation (`id-token: write`), deploys `./site` to `hosting:ojas`, and runs [`scripts/check_live_docs.sh`](../scripts/check_live_docs.sh) against `https://ojas.vbcr.dev` to verify HTTP 200 on `/`, `/reference/index.html`, `/reference/handbook-getting-started.html`, `/assets/ojas.js`, canonical URL `https://ojas.vbcr.dev/`, and HTTP 404 on missing assets.
+   * Same-repo pull requests can optionally deploy ephemeral 7-day preview channels when `FIREBASE_PREVIEW_ENABLED` is set to `true`.
+5. **Integrated Portfolio Router (`Portfolio` / `vbcr.dev`):**
+   * `https://bharath.vbcr.dev/ojas` continues to work on the portfolio site (`bharath-vbcr.web.app`) independently of the dedicated `ojas.vbcr.dev` Hosting site.
+   * All canonical references, OpenGraph tags, and Twitter cards in `site/index.html` resolve to `https://ojas.vbcr.dev/`.
+
+### Owner Runbook: Firebase Hosting & WIF Setup (Manual Steps)
+
+Automated PRs only modify repository files and never touch live Firebase sites, IAM bindings, or DNS records. Complete the following one-time setup before merging and triggering the first deploy:
+
+1. **Create a second Hosting site in the existing Firebase project (`bharath-vbcr`):**
+   * Open **Firebase Console -> Hosting -> Add another site** (or run `firebase hosting:sites:create ojas-vbcr-dev --project bharath-vbcr`).
+   * Multiple Hosting sites are supported on the existing Firebase project without upgrading billing tiers or adding paid services.
+   * If you pick a site ID other than `ojas-vbcr-dev`, update `.firebaserc` or set the `FIREBASE_HOSTING_SITE` repository variable.
+2. **Move `ojas.vbcr.dev` from `bharath-vbcr.web.app` to the new `ojas` site:**
+   * In **Firebase Console -> Hosting**, select the portfolio site (`bharath-vbcr.web.app`), locate custom domain `ojas.vbcr.dev`, and remove it from the portfolio site (leave `bharath.vbcr.dev` untouched).
+   * Select the new `ojas` Hosting site (`ojas-vbcr-dev`), click **Add custom domain**, and bind `ojas.vbcr.dev`.
+   * Because DNS already points to Firebase Hosting (`199.36.158.100`), no DNS provider migration is required; confirm TLS certificate status becomes **Connected**.
+3. **Configure Google Cloud Workload Identity Federation (WIF) & least-privilege IAM:**
+   * Create (or reuse) a Workload Identity Pool and GitHub OIDC Provider (`https://token.actions.githubusercontent.com`) in project `bharath-vbcr` with an attribute condition restricting tokens to this repository and branch/environment:
+     ```text
+     assertion.repository == 'bharathvbcr/ojas' && (assertion.ref == 'refs/heads/main' || assertion.environment == 'firebase-hosting')
+     ```
+     *(If enabling optional same-repo PR previews via `FIREBASE_PREVIEW_ENABLED=true`, also allow `assertion.environment == 'firebase-preview'`.)*
+   * Create a dedicated deploy service account, e.g. `ojas-docs-deployer@bharath-vbcr.iam.gserviceaccount.com`.
+   * Bind `roles/iam.workloadIdentityUser` on that service account to the `bharathvbcr/ojas` WIF principal.
+   * Grant least-privilege Firebase Hosting deployment permissions to `ojas-docs-deployer@bharath-vbcr.iam.gserviceaccount.com` scoped with an IAM condition to **only** the `ojas` Hosting site resource (`projects/bharath-vbcr/sites/ojas-vbcr-dev`), using a custom role with only `firebasehosting.sites.get`, `firebasehosting.sites.update`, `firebasehosting.versions.*`, `firebasehosting.releases.*`, and `firebasehosting.channels.*` (or `roles/firebasehosting.admin` conditioned on that site). Do **not** grant access to `bharath-vbcr.web.app`.
+4. **Configure GitHub Repository Variables & Environment Protection:**
+   * In **GitHub -> Settings -> Secrets and variables -> Actions -> Variables**, set:
+     * `FIREBASE_PROJECT_ID` = `bharath-vbcr`
+     * `FIREBASE_HOSTING_SITE` = `ojas-vbcr-dev` *(optional if matching `.firebaserc`)*
+     * `GCP_WORKLOAD_IDENTITY_PROVIDER` = `projects/<PROJECT_NUMBER>/locations/global/workloadIdentityPools/<POOL>/providers/<PROVIDER>`
+     * `GCP_SERVICE_ACCOUNT` = `ojas-docs-deployer@bharath-vbcr.iam.gserviceaccount.com`
+     * `FIREBASE_PREVIEW_ENABLED` = `true` *(optional; omit to disable PR preview channels)*
+   * In **GitHub -> Settings -> Environments**, create the `firebase-hosting` environment (restricted to `main` branch deployments, with optional required reviewers).
+5. **Verify live deployment:**
+   * After merging to `main` (or running `workflow_dispatch`), confirm `.github/workflows/deploy-pages.yml` succeeds and run:
+     ```bash
+     ./scripts/check_live_docs.sh https://ojas.vbcr.dev
+     ```
+
+### Security Impact & IAM Scope
+* **No long-lived credentials:** GitHub Actions authenticates to Google Cloud using short-lived OIDC tokens (`id-token: write`) via Workload Identity Federation. No service account JSON keys are created or stored in GitHub Secrets.
+* **Branch & fork isolation:** The production `deploy` job only runs on `push` to `main` or `workflow_dispatch` inside the `firebase-hosting` environment. The optional `preview` job is gated to same-repo pull requests (`github.event.pull_request.head.repo.full_name == github.repository`) and opt-in `FIREBASE_PREVIEW_ENABLED == 'true'`, enforced by [`scripts/check_workflow_gates.sh`](../scripts/check_workflow_gates.sh). Untrusted fork pull requests never receive OIDC tokens.
+* **Blast-radius containment:** Least-privilege IAM scoped to the dedicated `ojas` Hosting site ensures `bharathvbcr/ojas` CI can only publish static files to `ojas.vbcr.dev` and cannot modify `bharath.vbcr.dev` (`bharath-vbcr.web.app`), Cloud Functions, Firestore, or billing settings.
 
 ---
 
@@ -129,7 +172,7 @@ go run scripts/sitegen/main.go          # regenerate
 go run scripts/sitegen/main.go -check   # fail if anything is stale
 ```
 
-`-check` runs in `scripts/ci_local.sh`, in the `test` workflow and before every Pages deploy (`deploy-pages.yml`), and generation fails if a markdown link points at nothing, is a `file://` or absolute path, or an image is not a tracked file. Crate pages exist only for workspace members. A new `docs/*.md` must be given a category in `docCategory`, or the generator stops. Mermaid diagrams are drawn in the browser by Mermaid 11.15.0 from cdnjs, loaded by `site/assets/reference.js` only on pages that have a diagram and pinned with its SRI hash. If the script cannot load, the diagram source stays visible. To upgrade, take the new version and its `sri` value from `https://api.cdnjs.com/libraries/mermaid/<version>?fields=sri` and edit both in `reference.js`.
+`-check` runs in `scripts/ci_local.sh`, in the `test` workflow and before every Firebase Hosting deploy (`deploy-pages.yml`), and generation fails if a markdown link points at nothing, is a `file://` or absolute path, or an image is not a tracked file. Crate pages exist only for workspace members. A new `docs/*.md` must be given a category in `docCategory`, or the generator stops. Mermaid diagrams are drawn in the browser by Mermaid 11.15.0 from cdnjs, loaded by `site/assets/reference.js` only on pages that have a diagram and pinned with its SRI hash. If the script cannot load, the diagram source stays visible. To upgrade, take the new version and its `sri` value from `https://api.cdnjs.com/libraries/mermaid/<version>?fields=sri` and edit both in `reference.js`.
 
 ### 4.4 Benchmarks
 Both recorded runs from the final optimized table, selectable, with no single speedup stated:

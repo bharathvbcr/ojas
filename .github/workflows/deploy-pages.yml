@@ -1,14 +1,20 @@
 name: Deploy ojas Documentation to vbcr.dev
 
-# GitHub Pages prerequisites (configured in repository settings, not in git):
-#   1. Settings -> Pages -> Build and deployment -> Source: "GitHub Actions"
-#      (sets build_type=workflow so actions/configure-pages and deploy-pages succeed).
-#   2. Settings -> Pages -> Custom domain: "ojas.vbcr.dev"
-#      (must match site/CNAME, site/robots.txt, and siteURL in scripts/sitegen/main.go;
-#       with GitHub Actions as the Pages source, site/CNAME is published in the artifact
-#       but does not automatically configure the repository custom domain).
-#   3. Settings -> Pages -> Enforce HTTPS: enable once DNS verifies
-#      (ojas.vbcr.dev CNAME bharathvbcr.github.io).
+# Firebase Hosting & Workload Identity Federation prerequisites
+# (configured by the owner outside git; see docs/web-and-domain.md):
+#   1. Create a dedicated Hosting site (e.g. `ojas-vbcr-dev`) in the existing
+#      Firebase project (`bharath-vbcr`) and map it in `.firebaserc` / vars.
+#   2. Move the `ojas.vbcr.dev` custom domain in Firebase Console from the
+#      portfolio site (`bharath-vbcr.web.app`) to the dedicated `ojas` site.
+#   3. Configure Google Cloud Workload Identity Federation (WIF) for
+#      `bharathvbcr/ojas` with a least-privilege deployer service account
+#      scoped to the `ojas` Hosting site only (no long-lived JSON keys).
+#   4. Set repository Actions variables:
+#        - FIREBASE_PROJECT_ID (e.g. `bharath-vbcr`)
+#        - FIREBASE_HOSTING_SITE (optional override; defaults to `.firebaserc` target)
+#        - GCP_WORKLOAD_IDENTITY_PROVIDER
+#        - GCP_SERVICE_ACCOUNT
+#        - FIREBASE_PREVIEW_ENABLED (optional: set to `true` for same-repo PR previews)
 
 on:
   push:
@@ -21,8 +27,27 @@ on:
       - '*/README.md'
       - 'scripts/sitegen/**'
       - 'scripts/benchreport/**'
+      - 'scripts/check_live_docs.sh'
+      - 'scripts/check_live_docs_test.sh'
       - 'bench/results/**'
       - 'Cargo.toml'
+      - 'firebase.json'
+      - '.firebaserc'
+      - '.github/workflows/deploy-pages.yml'
+  pull_request:
+    paths:
+      - 'site/**'
+      - 'docs/**'
+      - 'README.md'
+      - '*/README.md'
+      - 'scripts/sitegen/**'
+      - 'scripts/benchreport/**'
+      - 'scripts/check_live_docs.sh'
+      - 'scripts/check_live_docs_test.sh'
+      - 'bench/results/**'
+      - 'Cargo.toml'
+      - 'firebase.json'
+      - '.firebaserc'
       - '.github/workflows/deploy-pages.yml'
   workflow_dispatch:
 
@@ -30,8 +55,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: 'pages'
-  cancel-in-progress: false
+  group: firebase-hosting-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   GO_VERSION: "1.27.x"
@@ -63,16 +88,23 @@ jobs:
           go test -count=1 scripts/benchreport/main.go scripts/benchreport/main_test.go
       - name: bench charts are generated from bench/results
         run: go run scripts/benchreport/main.go plots -check
+      - name: validate Firebase Hosting configuration
+        run: |
+          python3 -m json.tool firebase.json > /dev/null
+          python3 -m json.tool .firebaserc > /dev/null
+      - name: check_live_docs self-test
+        run: ./scripts/check_live_docs_test.sh
 
   deploy:
+    name: Deploy to Firebase Hosting (ojas.vbcr.dev)
     needs: check
+    if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
     permissions:
       contents: read
-      pages: write
       id-token: write
     environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      name: firebase-hosting
+      url: https://ojas.vbcr.dev/
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -81,64 +113,115 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Verify GitHub Pages configuration
+      - name: Preflight check Firebase Hosting and WIF configuration
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          FIREBASE_PROJECT_ID: ${{ vars.FIREBASE_PROJECT_ID }}
+          GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          GCP_SERVICE_ACCOUNT: ${{ vars.GCP_SERVICE_ACCOUNT }}
         run: |
           set -euo pipefail
-          api_url="${GITHUB_API_URL:-https://api.github.com}"
-          expected_cname="ojas.vbcr.dev"
-          if [[ -f site/CNAME ]]; then
-            cname_from_file="$(tr -d '[:space:]' < site/CNAME)"
-            if [[ -n "$cname_from_file" ]]; then
-              expected_cname="$cname_from_file"
-            fi
-          fi
-
-          response_file="$(mktemp)"
-          trap 'rm -f "$response_file"' EXIT
-
-          http_code="$(curl -sS -o "$response_file" -w '%{http_code}' \
-            -H "Authorization: Bearer ${GH_TOKEN}" \
-            -H "Accept: application/vnd.github+json" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            "${api_url}/repos/${GITHUB_REPOSITORY}/pages")"
-
-          if [[ "$http_code" == "404" ]]; then
-            echo "::error::GitHub Pages is not enabled for ${GITHUB_REPOSITORY} (GET /repos/${GITHUB_REPOSITORY}/pages returned HTTP 404). Enable it in Settings -> Pages -> Build and deployment -> Source: GitHub Actions, set Custom domain to ${expected_cname}, and enable Enforce HTTPS once DNS verifies."
+          missing=()
+          [[ -n "${FIREBASE_PROJECT_ID}" ]] || missing+=("FIREBASE_PROJECT_ID")
+          [[ -n "${GCP_WORKLOAD_IDENTITY_PROVIDER}" ]] || missing+=("GCP_WORKLOAD_IDENTITY_PROVIDER")
+          [[ -n "${GCP_SERVICE_ACCOUNT}" ]] || missing+=("GCP_SERVICE_ACCOUNT")
+          if [[ "${#missing[@]}" -gt 0 ]]; then
+            echo "::error::Missing required Firebase Hosting / WIF repository variable(s): ${missing[*]}. Follow the owner setup runbook in docs/web-and-domain.md (Section 3: Firebase Hosting & WIF Runbook) to create the dedicated ojas Hosting site, bind ojas.vbcr.dev, and configure GitHub Actions OIDC."
             exit 1
           fi
 
-          if [[ "$http_code" != "200" ]]; then
-            api_msg="$(jq -r '.message // empty' "$response_file" 2>/dev/null || true)"
-            echo "::error::Failed to query GitHub Pages configuration for ${GITHUB_REPOSITORY} (HTTP ${http_code}${api_msg:+: ${api_msg}})."
-            exit 1
-          fi
-
-          build_type="$(jq -r '.build_type // empty' "$response_file")"
-          if [[ "$build_type" != "workflow" ]]; then
-            echo "::error::GitHub Pages for ${GITHUB_REPOSITORY} has build_type='${build_type:-unknown}', expected 'workflow'. Switch Settings -> Pages -> Build and deployment -> Source to 'GitHub Actions'."
-            exit 1
-          fi
-
-          cname="$(jq -r '.cname // empty' "$response_file")"
-          if [[ "$cname" != "$expected_cname" ]]; then
-            echo "::warning::GitHub Pages custom domain is '${cname:-unset}', expected '${expected_cname}' (from site/CNAME). Set Settings -> Pages -> Custom domain to '${expected_cname}' and enable Enforce HTTPS once DNS verifies."
-          else
-            echo "GitHub Pages verified: build_type=${build_type}, cname=${cname}"
-          fi
-
-      # actions/configure-pages reads the repository's Pages settings configured
-      # in Settings -> Pages; custom domains are not set via an action input.
-      - name: Setup Pages
-        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6
-
-      - name: Upload Artifact
-        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5
+      - name: Authenticate to Google Cloud via WIF
+        uses: google-github-actions/auth@v2
         with:
-          path: './site'
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
 
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Deploy site/ to Firebase Hosting
+        shell: bash
+        env:
+          FIREBASE_PROJECT_ID: ${{ vars.FIREBASE_PROJECT_ID }}
+          FIREBASE_HOSTING_SITE: ${{ vars.FIREBASE_HOSTING_SITE }}
+          DEPLOY_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${FIREBASE_HOSTING_SITE}" ]]; then
+            npx --yes firebase-tools@13 target:apply hosting ojas "${FIREBASE_HOSTING_SITE}" \
+              --project "${FIREBASE_PROJECT_ID}"
+          fi
+          npx --yes firebase-tools@13 deploy \
+            --only hosting:ojas \
+            --project "${FIREBASE_PROJECT_ID}" \
+            --non-interactive \
+            --message "GitHub Actions deploy ${DEPLOY_SHA}"
+
+      - name: Verify live docs deployment
+        shell: bash
+        run: ./scripts/check_live_docs.sh https://ojas.vbcr.dev
+
+  preview:
+    name: Firebase Hosting PR Preview (optional)
+    needs: check
+    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.FIREBASE_PREVIEW_ENABLED == 'true' }}
+    permissions:
+      contents: read
+      id-token: write
+    environment:
+      name: firebase-preview
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Preflight check Firebase Hosting and WIF configuration
+        shell: bash
+        env:
+          FIREBASE_PROJECT_ID: ${{ vars.FIREBASE_PROJECT_ID }}
+          GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          GCP_SERVICE_ACCOUNT: ${{ vars.GCP_SERVICE_ACCOUNT }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [[ -n "${FIREBASE_PROJECT_ID}" ]] || missing+=("FIREBASE_PROJECT_ID")
+          [[ -n "${GCP_WORKLOAD_IDENTITY_PROVIDER}" ]] || missing+=("GCP_WORKLOAD_IDENTITY_PROVIDER")
+          [[ -n "${GCP_SERVICE_ACCOUNT}" ]] || missing+=("GCP_SERVICE_ACCOUNT")
+          if [[ "${#missing[@]}" -gt 0 ]]; then
+            echo "::error::Missing required Firebase Hosting / WIF repository variable(s): ${missing[*]}. Follow the owner setup runbook in docs/web-and-domain.md (Section 3: Firebase Hosting & WIF Runbook)."
+            exit 1
+          fi
+
+      - name: Authenticate to Google Cloud via WIF
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Deploy ephemeral PR preview channel
+        shell: bash
+        env:
+          FIREBASE_PROJECT_ID: ${{ vars.FIREBASE_PROJECT_ID }}
+          FIREBASE_HOSTING_SITE: ${{ vars.FIREBASE_HOSTING_SITE }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${FIREBASE_HOSTING_SITE}" ]]; then
+            npx --yes firebase-tools@13 target:apply hosting ojas "${FIREBASE_HOSTING_SITE}" \
+              --project "${FIREBASE_PROJECT_ID}"
+          fi
+          npx --yes firebase-tools@13 hosting:channel:deploy "pr-${PR_NUMBER}" \
+            --only ojas \
+            --project "${FIREBASE_PROJECT_ID}" \
+            --expires 7d \
+            --non-interactive
