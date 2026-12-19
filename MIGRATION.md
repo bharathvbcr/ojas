@@ -3,6 +3,115 @@
 This guide documents breaking API changes across the `ojas` workspace and how
 to migrate downstream callers.
 
+## Checkpoint v3 and mandatory `shard_digest` (PR `#307`)
+
+### What changed
+
+1. **Checkpoint v3 (`ojas-core/src/checkpoint.rs`, `ojas-io/src/checkpoint.rs`):**
+   Added `CHECKPOINT_VERSION_V3` (`3`), `prefix_bytes_v3()`, and
+   `CheckpointV1::shard_digest: Option<String>` (encoded as a length-prefixed
+   UTF-8 string in v3 checkpoints and decoded as `None` for legacy v1/v2 files).
+   `read_prefix_versioned` now accepts versions `{1, 2, 3}`.
+2. **Mandatory `Objective::shard_digest` (`ojas-train/src/lappi/trainer.rs`):**
+   `Objective::shard_digest(&self) -> Option<&str>` no longer has a default
+   `None` implementation; every `Objective` implementor must explicitly return
+   its backing shard digest (or `None` when not backed by a token shard).
+3. **Resume verification (`ojas-model/src/checkpoint.rs`):** `Trainer::save`
+   writes v3 checkpoints carrying the `TokenBin` SHA-256 digest, and
+   `Trainer::resume_from` verifies `shard_digest` in constant time and refuses
+   checkpoints without a non-empty `shard_digest`.
+
+### How to migrate
+
+- Add `shard_digest` when constructing `CheckpointV1` literals and implement
+  `fn shard_digest(&self) -> Option<&str>` on custom `Objective` types.
+- Use `ojas_core::read_prefix_versioned` (or `ojas_io::read_checkpoint`) to
+  read v1, v2, and v3 checkpoints:
+
+```rust
+use ojas_core::{
+    prefix_bytes_v3, read_prefix_versioned, CheckpointV1, DataCursor, OptimizerCheckpoint,
+    CHECKPOINT_VERSION_V3,
+};
+
+let prefix = prefix_bytes_v3();
+assert_eq!(read_prefix_versioned(&prefix)?.version, CHECKPOINT_VERSION_V3);
+
+let ckpt = CheckpointV1 {
+    config: Vec::new(),
+    tokenizer_hash: [0u8; 32],
+    git_sha: [0u8; 20],
+    weights: Vec::new(),
+    optimizer: OptimizerCheckpoint::default(),
+    step: 0,
+    rng_state: Vec::new(),
+    data_cursor: DataCursor::default(),
+    shard_digest: Some("0123456789abcdef".to_string()),
+};
+```
+
+## `#[non_exhaustive]` on `BaseIdentity` and `OpenConfig` (PR `#300`)
+
+### What changed
+
+`BaseIdentity` (`ojas-model/src/qwen35/adapters.rs`) and `OpenConfig`
+(`ojas-model/src/qwen35/step_provider.rs`) are now marked `#[non_exhaustive]`
+so future fields can be added without breaking downstream callers. Direct
+struct-literal construction outside `ojas-model` no longer compiles.
+
+### How to migrate
+
+Replace struct literals with `BaseIdentity::single` / `BaseIdentity::sharded`
+(and `.with_shards(...)` / `.with_quantizer(...)`) and `OpenConfig::new` (and
+`.with_base_file(...)`, `.with_linears(...)`, `.with_table(...)`,
+`.with_chunk(...)`, `.with_activations(...)`):
+
+```rust
+use ojas_core::DType;
+use ojas_model::qwen35::adapters::BaseIdentity;
+use ojas_model::qwen35::{OpenConfig, Qwen35Spec};
+
+let base_id = BaseIdentity::single("model.safetensors", sha256_hex, None);
+let open_cfg = OpenConfig::new(spec, "model.", base_path, base_id, 16)
+    .with_linears(DType::Bf16)
+    .with_table(DType::Bf16);
+```
+
+## `StepProvider` generalization with `BatchStepProvider` and `TapeModelAdapter` (PR `#81`)
+
+### What changed
+
+1. **`BatchStepProvider<B: ?Sized>` and `SequenceProviderAdapter<P>`
+   (`ojas-core/src/step.rs`, re-exported from `ojas_train::lappi::step`):**
+   Generalized the step-provider contract to accept arbitrary batch payloads `B`
+   without imposing language-model concepts (`SequenceJob`, `vocab_size`,
+   `hidden_size`, `HiddenGrad`) on vision, regression, or custom models.
+2. **Generalized training loop and Tape adapter (`ojas-train`):** Added
+   `ojas_train::{ParamRegistry, ModelStep, TapeModelAdapter}`,
+   `ojas_train::optim::DeviceAdamW`, and generalized `ojas_train::train`
+   (`train_batches`) / `ojas_train::train_epochs` (`train_batches_epochs`) /
+   `ojas_train::parameters_digest` alongside `ojas_train::lappi::trainer::train`.
+
+### How to migrate
+
+- Existing `StepProvider` implementations continue to work with
+  `ojas_train::lappi::trainer::train`, and can interoperate with generic
+  `BatchStepProvider` loops by wrapping them in `SequenceProviderAdapter`:
+
+```rust
+use ojas_core::step::{BatchStepProvider, SequenceProviderAdapter, StepProvider};
+
+fn wrap_sequence_provider<P: StepProvider>(provider: P) -> SequenceProviderAdapter<P> {
+    let adapter = SequenceProviderAdapter(provider);
+    let _params = adapter.parameters();
+    adapter
+}
+```
+
+- New non-LM models can implement `ojas_train::ModelStep` with
+  `TapeModelAdapter` (or implement `BatchStepProvider<B>` directly) and run
+  through `ojas_train::train` / `ojas_train::train_epochs`.
+
 ## FP8 autocast keeps pointwise outputs in `f32` and keys all 13 matmul ops (PR `#260`)
 
 ### What changed
@@ -154,7 +263,7 @@ match dtype {
     DType::Bf16 | DType::F16 => { /* ... */ }
     other => return Err(OjasError::Unsupported {
         op: "my_op",
-        reason: format!("unsupported dtype {other:?}"),
+        detail: format!("unsupported dtype {other:?}"),
     }),
 }
 ```

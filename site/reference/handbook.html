@@ -181,7 +181,7 @@
       <article class="prose-ojas">
 <h1 id="ojas-guide">ojas guide <a class="anchor" href="#ojas-guide" aria-label="Link to this section">#</a></h1>
 <p>_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._</p>
-<p>ojas is a training-first Rust framework with an in-process Go API: tensors, a reverse-mode autograd tape, optimizers, training loops, data, checkpoints and IO, behind one <code>Backend</code> trait with a CPU reference backend and wgpu and Metal backends plugged in (HIP is a copy probe, not a <code>Backend</code>) (<code>AGENTS.md:6-43</code>, <code>ojas-core/src/backend.rs:2935</code>). tessl is its Apple Silicon Metal 4 extension and Mac inference engine, and sparsl is its sparse and scan compute extension; each lives in its own checkout (<code>AGENTS.md:36-43</code>). A private CUDA extension exists outside this repository and is not part of it; ojas never depends on it. gusset is the in-process Go/Rust bridge the Go API runs on (<code>ojas-capi/Cargo.toml:11</code>). This directory is the guide set; the per-topic reference docs it points at live one level up in <code>docs/</code>.</p>
+<p>ojas is a training-first Rust framework with an in-process Go API: tensors, a reverse-mode autograd tape, optimizers, training loops, data, checkpoints and IO, behind one <code>Backend</code> trait with a CPU reference backend and wgpu and Metal backends plugged in (HIP is a copy probe, not a <code>Backend</code>) (<code>AGENTS.md:6-45</code>, <code>ojas-core/src/backend.rs:2935</code>). <code>tessl</code> (<code>extensions/tessl</code>, Apple Silicon Metal 4 extension and Mac inference engine) and <code>gusset</code> (<code>ffi/gusset</code>, in-process Go/Rust FFI bridge) live inside this monorepo as workspace members, while <code>sparsl</code> (sparse and scan compute extension) is an optional external repository (<code>AGENTS.md:31-45</code>). A private CUDA extension exists outside this repository and is not part of it; ojas never depends on it. This directory is the guide set; the per-topic reference docs it points at live one level up in <code>docs/</code>.</p>
 <h2 id="the-guide-set">The guide set <a class="anchor" href="#the-guide-set" aria-label="Link to this section">#</a></h2>
 <div class="table-wrap"><table>
 <thead><tr><th>Page</th><th>Covers</th></tr></thead>
@@ -199,7 +199,7 @@
 <ol>
 <li><a href="handbook-why-ojas.html">why-ojas.md</a>: what the guarantees are (no silent fallback, Exact numerics, refusing budgets) so you know what to rely on.
 </li>
-<li><a href="handbook-getting-started.html">getting-started.md</a>: ojas does not build alone; tessl and gusset must sit beside it on every OS (<code>README.md:33</code>, <code>AGENTS.md:36-43</code>).
+<li><a href="handbook-getting-started.html">getting-started.md</a>: single-clone monorepo layout (<code>extensions/tessl</code> and <code>ffi/gusset</code> are workspace members; <code>git worktree</code> works natively), toolchains, first build, and first run (<code>README.md:477</code>, <code>AGENTS.md:41-45</code>).
 </li>
 <li><a href="handbook-using-ojas.html">using-ojas.md</a>, then the Go client page <a href="https://github.com/bharathvbcr/ojas/blob/main/go/README.md" rel="noopener">go/README.md</a> (the in-process API: <code>LoadModel</code>, <code>OpenTrainer</code>, <code>TrainStep</code>, <code>SaveCheckpoint</code>, <code>go/api.go:249,415,449,535</code>).
 </li>
@@ -320,12 +320,12 @@
 <tr><td><a href="https://github.com/bharathvbcr/ojas/blob/main/go/README.md" rel="noopener">go</a></td><td>The Go client package <code>github.com/bharathvbcr/ojas/go</code></td></tr>
 <tr><td><a href="https://github.com/bharathvbcr/ojas/blob/main/bench/README.md" rel="noopener">bench</a></td><td>Paired A/B benchmark of Metal and wgpu against PyTorch MPS</td></tr>
 </tbody></table></div>
-<h2 id="sibling-projects">Sibling projects <a class="anchor" href="#sibling-projects" aria-label="Link to this section">#</a></h2>
-<p>These link to the public repositories; locally, <code>ojas</code>, <code>tessl</code> and <code>sparsl</code> are checked out side by side under one directory (<code>AGENTS.md:36-43</code>):</p>
+<h2 id="extension--companion-docs">Extension &amp; companion docs <a class="anchor" href="#extension--companion-docs" aria-label="Link to this section">#</a></h2>
+<p><code>extensions/tessl</code> and <code>ffi/gusset</code> live inside this monorepo; <code>sparsl</code> is an optional external repository (<code>AGENTS.md:31-45</code>):</p>
 <ul>
-<li>tessl docs index: <a href="https://github.com/bharathvbcr/tessl/blob/main/docs/README.md" rel="noopener">tessl/docs/README.md</a>
+<li><code>tessl</code> docs index: <a href="https://github.com/bharathvbcr/ojas/blob/main/extensions/tessl/docs/README.md" rel="noopener">extensions/tessl/docs/README.md</a> (upstream mirror: <a href="https://github.com/bharathvbcr/tessl/blob/main/docs/README.md" rel="noopener">tessl/docs/README.md</a>)
 </li>
-<li>sparsl README: <a href="https://github.com/bharathvbcr/sparsl/blob/main/README.md" rel="noopener">sparsl/README.md</a>
+<li><code>sparsl</code> README: <a href="https://github.com/bharathvbcr/sparsl/blob/main/README.md" rel="noopener">sparsl/README.md</a>
 </li>
 </ul>
 <h2 id="doc-drift-noticed">Doc drift noticed <a class="anchor" href="#doc-drift-noticed" aria-label="Link to this section">#</a></h2>
@@ -355,7 +355,7 @@
 <li class="sub"><a href="#in-docs-but-not-published-by-sitegen">In docs/ but not published by sitegen</a></li>
 <li class="sub"><a href="#reports">Reports</a></li>
 <li class="sub"><a href="#crates-and-other-readmes">Crates and other READMEs</a></li>
-<li><a href="#sibling-projects">Sibling projects</a></li>
+<li><a href="#extension--companion-docs">Extension &amp; companion docs</a></li>
 <li><a href="#doc-drift-noticed">Doc drift noticed</a></li>
 </ol></nav>
   </div>

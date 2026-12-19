@@ -2,7 +2,7 @@
 
 _Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._
 
-ojas is a training-first Rust framework with an in-process Go API: tensors, a reverse-mode autograd tape, optimizers, training loops, data, checkpoints and IO, behind one `Backend` trait with a CPU reference backend and wgpu and Metal backends plugged in (HIP is a copy probe, not a `Backend`) (`AGENTS.md:6-43`, `ojas-core/src/backend.rs:2935`). tessl is its Apple Silicon Metal 4 extension and Mac inference engine, and sparsl is its sparse and scan compute extension; each lives in its own checkout (`AGENTS.md:36-43`). A private CUDA extension exists outside this repository and is not part of it; ojas never depends on it. gusset is the in-process Go/Rust bridge the Go API runs on (`ojas-capi/Cargo.toml:11`). This directory is the guide set; the per-topic reference docs it points at live one level up in `docs/`.
+ojas is a training-first Rust framework with an in-process Go API: tensors, a reverse-mode autograd tape, optimizers, training loops, data, checkpoints and IO, behind one `Backend` trait with a CPU reference backend and wgpu and Metal backends plugged in (HIP is a copy probe, not a `Backend`) (`AGENTS.md:6-45`, `ojas-core/src/backend.rs:2935`). `tessl` (`extensions/tessl`, Apple Silicon Metal 4 extension and Mac inference engine) and `gusset` (`ffi/gusset`, in-process Go/Rust FFI bridge) live inside this monorepo as workspace members, while `sparsl` (sparse and scan compute extension) is an optional external repository (`AGENTS.md:31-45`). A private CUDA extension exists outside this repository and is not part of it; ojas never depends on it. This directory is the guide set; the per-topic reference docs it points at live one level up in `docs/`.
 
 ## The guide set
 
@@ -22,7 +22,7 @@ ojas is a training-first Rust framework with an in-process Go API: tensors, a re
 ### (a) Application developers using ojas from Rust or Go
 
 1. [why-ojas.md](why-ojas.md): what the guarantees are (no silent fallback, Exact numerics, refusing budgets) so you know what to rely on.
-2. [getting-started.md](getting-started.md): ojas does not build alone; tessl and gusset must sit beside it on every OS (`README.md:33`, `AGENTS.md:36-43`).
+2. [getting-started.md](getting-started.md): single-clone monorepo layout (`extensions/tessl` and `ffi/gusset` are workspace members; `git worktree` works natively), toolchains, first build, and first run (`README.md:477`, `AGENTS.md:41-45`).
 3. [using-ojas.md](using-ojas.md), then the Go client page [go/README.md](../../go/README.md) (the in-process API: `LoadModel`, `OpenTrainer`, `TrainStep`, `SaveCheckpoint`, `go/api.go:249,415,449,535`).
 4. [specifications.md](specifications.md) for the error variants you must handle, and [limitations-and-known-issues.md](limitations-and-known-issues.md) before you depend on a backend.
 5. Reference: [backends.md](../backends.md) (which device selector does what), [checkpoint-v1.md](../checkpoint-v1.md), [data-formats.md](../data-formats.md), [dtype-policy.md](../dtype-policy.md).
@@ -135,12 +135,12 @@ Sitegen's "crates" category is one README per workspace member plus the project 
 | [go](../../go/README.md) | The Go client package `github.com/bharathvbcr/ojas/go` |
 | [bench](../../bench/README.md) | Paired A/B benchmark of Metal and wgpu against PyTorch MPS |
 
-## Sibling projects
+## Extension & companion docs
 
-These link to the public repositories; locally, `ojas`, `tessl` and `sparsl` are checked out side by side under one directory (`AGENTS.md:36-43`):
+`extensions/tessl` and `ffi/gusset` live inside this monorepo; `sparsl` is an optional external repository (`AGENTS.md:31-45`):
 
-- tessl docs index: [tessl/docs/README.md](https://github.com/bharathvbcr/tessl/blob/main/docs/README.md)
-- sparsl README: [sparsl/README.md](https://github.com/bharathvbcr/sparsl/blob/main/README.md)
+- `tessl` docs index: [extensions/tessl/docs/README.md](../../extensions/tessl/docs/README.md) (upstream mirror: [tessl/docs/README.md](https://github.com/bharathvbcr/tessl/blob/main/docs/README.md))
+- `sparsl` README: [sparsl/README.md](https://github.com/bharathvbcr/sparsl/blob/main/README.md)
 
 ## Doc drift noticed
 
