@@ -1807,6 +1807,7 @@ impl MetalBackend {
         b: &Tensor,
         mode: u32,
     ) -> Res<Tensor> {
+        self.refuse_non_exact(op)?;
         let aa = self.arg_strided(op, a)?;
         let ba = self.arg_strided(op, b)?;
         let rank = u32_dim(op, dims.out_shape.len())?;
@@ -1849,6 +1850,7 @@ impl MetalBackend {
         mode: u32,
         scalar: f32,
     ) -> Res<Tensor> {
+        self.refuse_non_exact(op)?;
         let xa = self.arg_strided(op, input)?;
         let rank = u32_dim(op, dims.shape.len())?;
         u32_dim(op, dims.elems)?;
@@ -3847,6 +3849,7 @@ impl BackendFloat for MetalBackend {
                     input.shape(),
                     0,
                     Cmd::ExactUnary {
+                        op: OP,
                         kernel: "exact_relu_fwd_f32",
                         x,
                     },
@@ -3872,6 +3875,7 @@ impl BackendFloat for MetalBackend {
                 input.shape(),
                 0,
                 Cmd::ExactBinary {
+                    op: OP,
                     kernel: "exact_relu_bwd_f32",
                     a: x,
                     b: gy,
@@ -3951,6 +3955,7 @@ impl BackendFloat for MetalBackend {
                     input.shape(),
                     0,
                     Cmd::ExactUnary {
+                        op: OP,
                         kernel: "exact_sigmoid_fwd_f32",
                         x,
                     },
@@ -3974,6 +3979,7 @@ impl BackendFloat for MetalBackend {
                 input.shape(),
                 0,
                 Cmd::ExactBinary {
+                    op: OP,
                     kernel: "exact_sigmoid_bwd_f32",
                     a: x,
                     b: gy,
@@ -3995,6 +4001,7 @@ impl BackendFloat for MetalBackend {
                     input.shape(),
                     0,
                     Cmd::ExactUnary {
+                        op: OP,
                         kernel: "exact_silu_fwd_f32",
                         x,
                     },
@@ -4019,6 +4026,7 @@ impl BackendFloat for MetalBackend {
                 input.shape(),
                 0,
                 Cmd::ExactBinary {
+                    op: OP,
                     kernel: "exact_silu_bwd_f32",
                     a: x,
                     b: gy,
@@ -4043,6 +4051,7 @@ impl BackendFloat for MetalBackend {
                     a.shape(),
                     0,
                     Cmd::ExactBinary {
+                        op: OP,
                         kernel: "exact_mul_fwd_f32",
                         a: aa,
                         b: ba,
@@ -4093,6 +4102,7 @@ impl BackendFloat for MetalBackend {
                     x.shape(),
                     0,
                     Cmd::ExactBinary {
+                        op: OP,
                         kernel: "exact_residual_add_fwd_f32",
                         a: xa,
                         b: ya,

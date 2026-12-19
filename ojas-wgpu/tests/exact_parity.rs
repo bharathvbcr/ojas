@@ -306,3 +306,208 @@ fn wgpu_exact_core_ops_match_cpu_exact_bit_for_bit() {
         })
     ));
 }
+
+#[test]
+fn wgpu_exact_sigmoid_rejects_nonfinite_inputs() {
+    let budget = Budget::new(16 * 1024 * 1024);
+    let Some(gpu) = open_or_skip(
+        Gpu::Wgpu,
+        "wgpu_exact_sigmoid_rejects_nonfinite_inputs",
+        WgpuBackend::open(budget.clone()),
+    ) else {
+        return;
+    };
+    let gpu = gpu.with_numerics(Numerics::Exact);
+    let gy_h = Tensor::from_f32(&[1.0, 1.0, 1.0, 1.0], &[4], &budget).unwrap();
+    let gy_d = gpu.upload(&gy_h).unwrap();
+
+    for (label, bad) in [
+        ("pos_inf", f32::INFINITY),
+        ("neg_inf", f32::NEG_INFINITY),
+        ("nan", f32::NAN),
+    ] {
+        let x_h = Tensor::from_f32(&[0.0, bad, 1.0, -1.0], &[4], &budget).unwrap();
+        let x_d = gpu.upload(&x_h).unwrap();
+
+        let fwd = gpu.sigmoid_forward(&x_d).and_then(|y| gpu.download(&y));
+        assert!(
+            matches!(
+                fwd,
+                Err(OjasError::NonFinite {
+                    op: "sigmoid_forward",
+                    ..
+                })
+            ),
+            "sigmoid_forward({label}) must report NonFinite, got {fwd:?}"
+        );
+
+        let bwd = gpu
+            .sigmoid_backward(&x_d, &gy_d)
+            .and_then(|y| gpu.download(&y));
+        assert!(
+            matches!(
+                bwd,
+                Err(OjasError::NonFinite {
+                    op: "sigmoid_backward",
+                    ..
+                })
+            ),
+            "sigmoid_backward({label}) must report NonFinite, got {bwd:?}"
+        );
+    }
+
+    // Also verify non-finite grad_output in sigmoid_backward is reported even when x saturates.
+    let x_fin = gpu
+        .upload(&Tensor::from_f32(&[100.0, -100.0, 0.0, 1.0], &[4], &budget).unwrap())
+        .unwrap();
+    let gy_inf = gpu
+        .upload(&Tensor::from_f32(&[f32::INFINITY, 1.0, 1.0, 1.0], &[4], &budget).unwrap())
+        .unwrap();
+    let bwd_gy = gpu
+        .sigmoid_backward(&x_fin, &gy_inf)
+        .and_then(|y| gpu.download(&y));
+    assert!(
+        matches!(
+            bwd_gy,
+            Err(OjasError::NonFinite {
+                op: "sigmoid_backward",
+                ..
+            })
+        ),
+        "sigmoid_backward(finite x, +Inf gy) must report NonFinite, got {bwd_gy:?}"
+    );
+}
+
+#[test]
+fn wgpu_exact_fails_closed_on_strided_f16_and_broadcast_backward() {
+    let budget = Budget::new(16 * 1024 * 1024);
+    let Some(gpu) = open_or_skip(
+        Gpu::Wgpu,
+        "wgpu_exact_fails_closed_on_strided_f16_and_broadcast_backward",
+        WgpuBackend::open(budget.clone()),
+    ) else {
+        return;
+    };
+    let gpu = gpu.with_numerics(Numerics::Exact);
+
+    // Non-contiguous F32 view via transposed strides.
+    let base_h = Tensor::from_f32(&data(6, 70), &[2, 3], &budget).unwrap();
+    let base_d = gpu.upload(&base_h).unwrap();
+    let strided_d = base_d.view(&[3, 2], &[1, 3], 0).unwrap();
+    assert!(!strided_d.is_contiguous().unwrap());
+
+    // F16 contiguous tensor.
+    let f16_h = CpuBackend::new(budget.clone())
+        .fill(&[2, 3], DType::F16, 1.5)
+        .unwrap();
+    let f16_d = gpu.upload(&f16_h).unwrap();
+
+    // All six exact pointwise ops must fail closed with OjasError::Unsupported on strided F32 and F16.
+    for (tag, x) in [("strided_f32", &strided_d), ("f16", &f16_d)] {
+        assert!(
+            matches!(
+                gpu.relu_forward(x),
+                Err(OjasError::Unsupported {
+                    op: "relu_forward",
+                    ..
+                })
+            ),
+            "relu_forward({tag}) must return Unsupported"
+        );
+        assert!(
+            matches!(
+                gpu.sigmoid_forward(x),
+                Err(OjasError::Unsupported {
+                    op: "sigmoid_forward",
+                    ..
+                })
+            ),
+            "sigmoid_forward({tag}) must return Unsupported"
+        );
+        assert!(
+            matches!(
+                gpu.silu_forward(x),
+                Err(OjasError::Unsupported {
+                    op: "silu_forward",
+                    ..
+                })
+            ),
+            "silu_forward({tag}) must return Unsupported"
+        );
+        assert!(
+            matches!(
+                gpu.scale_forward(x, 2.0),
+                Err(OjasError::Unsupported {
+                    op: "scale_forward",
+                    ..
+                })
+            ),
+            "scale_forward({tag}) must return Unsupported"
+        );
+        assert!(
+            matches!(
+                gpu.mul_forward(x, x),
+                Err(OjasError::Unsupported {
+                    op: "mul_forward",
+                    ..
+                })
+            ),
+            "mul_forward({tag}) must return Unsupported"
+        );
+        assert!(
+            matches!(
+                gpu.residual_add_forward(x, x),
+                Err(OjasError::Unsupported {
+                    op: "residual_add_forward",
+                    ..
+                })
+            ),
+            "residual_add_forward({tag}) must return Unsupported"
+        );
+    }
+
+    // Broadcasted mul_backward and residual_add_backward must fail closed with OjasError::Unsupported.
+    let a_d = gpu
+        .upload(&Tensor::from_f32(&data(6, 72), &[2, 3], &budget).unwrap())
+        .unwrap();
+    let b_bcast_d = gpu
+        .upload(&Tensor::from_f32(&data(3, 73), &[1, 3], &budget).unwrap())
+        .unwrap();
+    let gy_d = gpu
+        .upload(&Tensor::from_f32(&data(6, 74), &[2, 3], &budget).unwrap())
+        .unwrap();
+
+    assert!(
+        matches!(
+            gpu.mul_backward(&a_d, &b_bcast_d, &gy_d),
+            Err(OjasError::Unsupported { .. })
+        ),
+        "broadcasted mul_backward must return Unsupported under Exact"
+    );
+    assert!(
+        matches!(
+            gpu.residual_add_backward(&a_d, &b_bcast_d, &gy_d),
+            Err(OjasError::Unsupported { .. })
+        ),
+        "broadcasted residual_add_backward must return Unsupported under Exact"
+    );
+
+    // Non-contiguous mul_backward and residual_add_backward must also fail closed.
+    let gy_t_d = gpu
+        .upload(&Tensor::from_f32(&data(6, 75), &[3, 2], &budget).unwrap())
+        .unwrap();
+    assert!(
+        matches!(
+            gpu.mul_backward(&strided_d, &strided_d, &gy_t_d),
+            Err(OjasError::Unsupported { .. })
+        ),
+        "strided mul_backward must return Unsupported under Exact"
+    );
+    assert!(
+        matches!(
+            gpu.residual_add_backward(&strided_d, &strided_d, &gy_t_d),
+            Err(OjasError::Unsupported { .. })
+        ),
+        "strided residual_add_backward must return Unsupported under Exact"
+    );
+}

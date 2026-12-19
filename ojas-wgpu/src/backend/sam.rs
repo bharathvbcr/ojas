@@ -464,6 +464,15 @@ impl WgpuBackend {
         grad_output: &Tensor,
     ) -> Result<(Tensor, Tensor), OjasError> {
         let op = BCAST_ADD_B;
+        if self.numerics == ojas_core::Numerics::Exact {
+            return Err(OjasError::Unsupported {
+                op: op.name(),
+                detail: format!(
+                    "{} does not have a Numerics::Exact kernel on WgpuBackend",
+                    op.name()
+                ),
+            });
+        }
         let d = broadcast_add_backward_dims(a, b, grad_output)?;
         let av = self.placed(op, a)?;
         let bv = self.placed(op, b)?;
@@ -522,6 +531,15 @@ impl WgpuBackend {
         grad_output: &Tensor,
     ) -> Result<(Tensor, Tensor), OjasError> {
         let op = BCAST_MUL_B;
+        if self.numerics == ojas_core::Numerics::Exact {
+            return Err(OjasError::Unsupported {
+                op: op.name(),
+                detail: format!(
+                    "{} does not have a Numerics::Exact kernel on WgpuBackend",
+                    op.name()
+                ),
+            });
+        }
         let d = broadcast_mul_backward_dims(a, b, grad_output)?;
         let av = self.placed(op, a)?;
         let bv = self.placed(op, b)?;

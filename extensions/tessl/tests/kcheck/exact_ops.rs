@@ -77,13 +77,15 @@ pub fn run(rt: &Arc<GpuRuntime>, ledger: &mut Ledger) {
         let bgx = buf(rt, &vec![0.0f32; rows * dim]);
         let brstd = buf(rt, &vec![0.0f32; rows]);
         let bgw = buf(rt, &vec![0.0f32; dim]);
+        let bst = buf_u32(rt, &[0u32; 8]);
 
         ledger.credit(rt, "exact_rms_norm_fwd_f32", &["exact_rms_norm_fwd_f32"], || {
             ok(
                 "exact_rms_norm_fwd_f32",
-                exact_ops::rms_norm_fwd_f32(rt, &bx, 0, &bw, 0, &by, 0, rows as u32, dim as u32, eps),
+                exact_ops::rms_norm_fwd_f32(rt, &bx, 0, &bw, 0, &by, 0, rows as u32, dim as u32, eps, &bst, 0),
             );
         });
+        assert_eq!(bst.contents_u32()[0], 0, "exact_rms_norm_fwd_f32 finite status");
         let mut want_y = vec![0.0f64; rows * dim];
         let mut want_rstd = vec![0.0f64; rows];
         for r in 0..rows {
@@ -122,9 +124,12 @@ pub fn run(rt: &Arc<GpuRuntime>, ledger: &mut Ledger) {
                     rows as u32,
                     dim as u32,
                     eps,
+                    &bst,
+                    4,
                 ),
             );
         });
+        assert_eq!(bst.contents_u32()[1], 0, "exact_rms_norm_bwd_dx_f32 finite status");
         let mut want_gx = vec![0.0f64; rows * dim];
         for r in 0..rows {
             let rstd = want_rstd[r];
@@ -157,9 +162,10 @@ pub fn run(rt: &Arc<GpuRuntime>, ledger: &mut Ledger) {
         ledger.credit(rt, "exact_rms_norm_bwd_dw_f32", &["exact_rms_norm_bwd_dw_f32"], || {
             ok(
                 "exact_rms_norm_bwd_dw_f32",
-                exact_ops::rms_norm_bwd_dw_f32(rt, &bx, 0, &brstd, &bgy, 0, &bgw, 0, rows as u32, dim as u32),
+                exact_ops::rms_norm_bwd_dw_f32(rt, &bx, 0, &brstd, &bgy, 0, &bgw, 0, rows as u32, dim as u32, &bst, 8),
             );
         });
+        assert_eq!(bst.contents_u32()[2], 0, "exact_rms_norm_bwd_dw_f32 finite status");
         let mut want_gw = vec![0.0f64; dim];
         for c in 0..dim {
             let mut acc = 0.0f64;
@@ -181,13 +187,15 @@ pub fn run(rt: &Arc<GpuRuntime>, ledger: &mut Ledger) {
         let by = buf(rt, &vec![0.0f32; rows * dim]);
         let bgy = buf(rt, &gy);
         let bgx = buf(rt, &vec![0.0f32; rows * dim]);
+        let bst = buf_u32(rt, &[0u32; 4]);
 
         ledger.credit(rt, "exact_softmax_fwd_f32", &["exact_softmax_fwd_f32"], || {
             ok(
                 "exact_softmax_fwd_f32",
-                exact_ops::softmax_fwd_f32(rt, &bx, 0, &by, 0, rows as u32, dim as u32),
+                exact_ops::softmax_fwd_f32(rt, &bx, 0, &by, 0, rows as u32, dim as u32, &bst, 0),
             );
         });
+        assert_eq!(bst.contents_u32()[0], 0, "exact_softmax_fwd_f32 finite status");
         let mut want_y = vec![0.0f64; rows * dim];
         for r in 0..rows {
             let mx = x[r * dim..(r + 1) * dim]
@@ -205,9 +213,10 @@ pub fn run(rt: &Arc<GpuRuntime>, ledger: &mut Ledger) {
         ledger.credit(rt, "exact_softmax_bwd_f32", &["exact_softmax_bwd_f32"], || {
             ok(
                 "exact_softmax_bwd_f32",
-                exact_ops::softmax_bwd_f32(rt, &by, 0, &bgy, 0, &bgx, 0, rows as u32, dim as u32),
+                exact_ops::softmax_bwd_f32(rt, &by, 0, &bgy, 0, &bgx, 0, rows as u32, dim as u32, &bst, 4),
             );
         });
+        assert_eq!(bst.contents_u32()[1], 0, "exact_softmax_bwd_f32 finite status");
         // Softmax backward uses pure IEEE-754 f64 arithmetic: bit-identical to Rust f64.
         let mut want_gx = vec![0.0f32; rows * dim];
         for r in 0..rows {
@@ -247,13 +256,15 @@ pub fn run(rt: &Arc<GpuRuntime>, ledger: &mut Ledger) {
         let bv = buf(rt, &v);
         let bout = buf(rt, &vec![0.0f32; q_len]);
         let blse = buf(rt, &vec![0.0f32; lse_len]);
+        let bst = buf_u32(rt, &[0u32; 4]);
 
         ledger.credit(rt, "exact_causal_sdpa_fwd_f32", &["exact_causal_sdpa_fwd_f32"], || {
             ok(
                 "exact_causal_sdpa_fwd_f32",
-                exact_ops::causal_sdpa_fwd_f32(rt, &bq, 0, &bk, 0, &bv, 0, &bout, 0, &blse, 0, params),
+                exact_ops::causal_sdpa_fwd_f32(rt, &bq, 0, &bk, 0, &bv, 0, &bout, 0, &blse, 0, params, &bst, 0),
             );
         });
+        assert_eq!(bst.contents_u32()[0], 0, "exact_causal_sdpa_fwd_f32 finite status");
         let mut want_out = vec![0.0f64; q_len];
         let mut want_lse = vec![0.0f64; lse_len];
         let t_len = params.time as usize;
@@ -315,13 +326,15 @@ pub fn run(rt: &Arc<GpuRuntime>, ledger: &mut Ledger) {
         let brow_loss = buf(rt, &vec![0.0f32; rows]);
         let bmean = buf(rt, &[0.0f32; 1]);
         let bgrad = buf(rt, &vec![0.0f32; rows * vocab]);
+        let bst = buf_u32(rt, &[0u32; 4]);
 
         ledger.credit(rt, "exact_ce_fwd_rows_f32", &["exact_ce_fwd_rows_f32"], || {
             ok(
                 "exact_ce_fwd_rows_f32",
-                exact_ops::ce_fwd_rows_f32(rt, &blogits, 0, &btargets, 0, &brow_loss, params),
+                exact_ops::ce_fwd_rows_f32(rt, &blogits, 0, &btargets, 0, &brow_loss, params, &bst, 0),
             );
         });
+        assert_eq!(bst.contents_u32()[0], 0, "exact_ce_fwd_rows_f32 finite status");
         let mut want_rows = vec![0.0f64; rows];
         let mut want_grad = vec![0.0f64; rows * vocab];
         for r in 0..rows {
@@ -350,18 +363,20 @@ pub fn run(rt: &Arc<GpuRuntime>, ledger: &mut Ledger) {
         ledger.credit(rt, "exact_ce_fwd_mean_f32", &["exact_ce_fwd_mean_f32"], || {
             ok(
                 "exact_ce_fwd_mean_f32",
-                exact_ops::ce_fwd_mean_f32(rt, &brow_loss, &bmean, 0, rows as u32, params.denom),
+                exact_ops::ce_fwd_mean_f32(rt, &brow_loss, &bmean, 0, rows as u32, params.denom, &bst, 4),
             );
         });
+        assert_eq!(bst.contents_u32()[1], 0, "exact_ce_fwd_mean_f32 finite status");
         let want_mean = [want_rows.iter().sum::<f64>() / f64::from(params.denom)];
         close_peak("exact_ce_fwd_mean_f32", &bmean.contents_f32()[..1], &want_mean, 1e-5);
 
         ledger.credit(rt, "exact_ce_bwd_f32", &["exact_ce_bwd_f32"], || {
             ok(
                 "exact_ce_bwd_f32",
-                exact_ops::ce_bwd_f32(rt, &blogits, 0, &btargets, 0, &bgrad, 0, params),
+                exact_ops::ce_bwd_f32(rt, &blogits, 0, &btargets, 0, &bgrad, 0, params, &bst, 8),
             );
         });
+        assert_eq!(bst.contents_u32()[2], 0, "exact_ce_bwd_f32 finite status");
         close_peak(
             "exact_ce_bwd_f32",
             &bgrad.contents_f32()[..rows * vocab],
@@ -378,11 +393,12 @@ pub fn run(rt: &Arc<GpuRuntime>, ledger: &mut Ledger) {
         let ba = buf(rt, &a);
         let bb = buf(rt, &b);
         let by = buf(rt, &vec![0.0f32; n]);
+        let bst = buf_u32(rt, &[0u32; 16]);
 
         ledger.credit(rt, "exact_silu_fwd_f32", &["exact_silu_fwd_f32"], || {
             ok(
                 "exact_silu_fwd_f32",
-                exact_ops::unary_f32(rt, "exact_silu_fwd_f32", &ba, 0, &by, 0, n as u32),
+                exact_ops::unary_f32(rt, "exact_silu_fwd_f32", &ba, 0, &by, 0, n as u32, &bst, 0),
             );
         });
         let want_silu: Vec<f64> = a.iter().map(|&v| f64::from(v) * sigmoid_f64(f64::from(v))).collect();
@@ -391,7 +407,7 @@ pub fn run(rt: &Arc<GpuRuntime>, ledger: &mut Ledger) {
         ledger.credit(rt, "exact_silu_bwd_f32", &["exact_silu_bwd_f32"], || {
             ok(
                 "exact_silu_bwd_f32",
-                exact_ops::binary_f32(rt, "exact_silu_bwd_f32", &ba, 0, &bb, 0, &by, 0, n as u32),
+                exact_ops::binary_f32(rt, "exact_silu_bwd_f32", &ba, 0, &bb, 0, &by, 0, n as u32, &bst, 4),
             );
         });
         let want_silu_bwd: Vec<f64> = a
@@ -407,7 +423,7 @@ pub fn run(rt: &Arc<GpuRuntime>, ledger: &mut Ledger) {
         ledger.credit(rt, "exact_sigmoid_fwd_f32", &["exact_sigmoid_fwd_f32"], || {
             ok(
                 "exact_sigmoid_fwd_f32",
-                exact_ops::unary_f32(rt, "exact_sigmoid_fwd_f32", &ba, 0, &by, 0, n as u32),
+                exact_ops::unary_f32(rt, "exact_sigmoid_fwd_f32", &ba, 0, &by, 0, n as u32, &bst, 8),
             );
         });
         let want_sig: Vec<f64> = a.iter().map(|&v| sigmoid_f64(f64::from(v))).collect();
@@ -416,7 +432,7 @@ pub fn run(rt: &Arc<GpuRuntime>, ledger: &mut Ledger) {
         ledger.credit(rt, "exact_sigmoid_bwd_f32", &["exact_sigmoid_bwd_f32"], || {
             ok(
                 "exact_sigmoid_bwd_f32",
-                exact_ops::binary_f32(rt, "exact_sigmoid_bwd_f32", &ba, 0, &bb, 0, &by, 0, n as u32),
+                exact_ops::binary_f32(rt, "exact_sigmoid_bwd_f32", &ba, 0, &bb, 0, &by, 0, n as u32, &bst, 12),
             );
         });
         let want_sig_bwd: Vec<f64> = a
@@ -429,7 +445,7 @@ pub fn run(rt: &Arc<GpuRuntime>, ledger: &mut Ledger) {
         ledger.credit(rt, "exact_mul_fwd_f32", &["exact_mul_fwd_f32"], || {
             ok(
                 "exact_mul_fwd_f32",
-                exact_ops::binary_f32(rt, "exact_mul_fwd_f32", &ba, 0, &bb, 0, &by, 0, n as u32),
+                exact_ops::binary_f32(rt, "exact_mul_fwd_f32", &ba, 0, &bb, 0, &by, 0, n as u32, &bst, 16),
             );
         });
         let want_mul: Vec<f32> = a.iter().zip(&b).map(|(&x, &y)| x * y).collect();
@@ -442,7 +458,19 @@ pub fn run(rt: &Arc<GpuRuntime>, ledger: &mut Ledger) {
             || {
                 ok(
                     "exact_residual_add_fwd_f32",
-                    exact_ops::binary_f32(rt, "exact_residual_add_fwd_f32", &ba, 0, &bb, 0, &by, 0, n as u32),
+                    exact_ops::binary_f32(
+                        rt,
+                        "exact_residual_add_fwd_f32",
+                        &ba,
+                        0,
+                        &bb,
+                        0,
+                        &by,
+                        0,
+                        n as u32,
+                        &bst,
+                        20,
+                    ),
                 );
             },
         );
@@ -452,7 +480,7 @@ pub fn run(rt: &Arc<GpuRuntime>, ledger: &mut Ledger) {
         ledger.credit(rt, "exact_relu_fwd_f32", &["exact_relu_fwd_f32"], || {
             ok(
                 "exact_relu_fwd_f32",
-                exact_ops::unary_f32(rt, "exact_relu_fwd_f32", &ba, 0, &by, 0, n as u32),
+                exact_ops::unary_f32(rt, "exact_relu_fwd_f32", &ba, 0, &by, 0, n as u32, &bst, 24),
             );
         });
         let want_relu: Vec<f32> = a.iter().map(|&v| if v > 0.0 { v } else { 0.0 }).collect();
@@ -461,7 +489,7 @@ pub fn run(rt: &Arc<GpuRuntime>, ledger: &mut Ledger) {
         ledger.credit(rt, "exact_relu_bwd_f32", &["exact_relu_bwd_f32"], || {
             ok(
                 "exact_relu_bwd_f32",
-                exact_ops::binary_f32(rt, "exact_relu_bwd_f32", &ba, 0, &bb, 0, &by, 0, n as u32),
+                exact_ops::binary_f32(rt, "exact_relu_bwd_f32", &ba, 0, &bb, 0, &by, 0, n as u32, &bst, 28),
             );
         });
         let want_relu_bwd: Vec<f32> = a.iter().zip(&b).map(|(&x, &g)| if x > 0.0 { g } else { 0.0 }).collect();
@@ -471,11 +499,15 @@ pub fn run(rt: &Arc<GpuRuntime>, ledger: &mut Ledger) {
         ledger.credit(rt, "exact_scale_fwd_f32", &["exact_scale_fwd_f32"], || {
             ok(
                 "exact_scale_fwd_f32",
-                exact_ops::scale_fwd_f32(rt, &ba, 0, &by, 0, n as u32, scale),
+                exact_ops::scale_fwd_f32(rt, &ba, 0, &by, 0, n as u32, scale, &bst, 32),
             );
         });
         let want_scale: Vec<f32> = a.iter().map(|&v| v * scale).collect();
         bits_eq("exact_scale_fwd_f32", &by.contents_f32()[..n], &want_scale);
+        assert!(
+            bst.contents_u32()[..9].iter().all(|&w| w == 0),
+            "finite elementwise ops must not raise status flags"
+        );
     }
 
     // --- AdamW check + apply (normal step including carry-stressing 0x3fffffff, plus non-finite rollback) ---
@@ -521,6 +553,7 @@ pub fn run(rt: &Arc<GpuRuntime>, ledger: &mut Ledger) {
                         &bm2,
                         0,
                         &bflag,
+                        0,
                         p0.len() as u32,
                         flags,
                         scalars,
@@ -566,6 +599,7 @@ pub fn run(rt: &Arc<GpuRuntime>, ledger: &mut Ledger) {
                 &bm2,
                 0,
                 &bflag2,
+                0,
                 p0.len() as u32,
                 flags,
                 scalars,

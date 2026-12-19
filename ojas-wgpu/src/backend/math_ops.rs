@@ -60,6 +60,16 @@ impl WgpuBackend {
         b: &Tensor,
         mode: u32,
     ) -> Result<Tensor, OjasError> {
+        if self.numerics == ojas_core::Numerics::Exact {
+            return Err(OjasError::Unsupported {
+                op: op.name(),
+                detail: format!(
+                    "{} has no Numerics::Exact strided/F16 kernel on WgpuBackend; \
+                     convert inputs to contiguous F32 or use Numerics::Fast",
+                    op.name()
+                ),
+            });
+        }
         let av = self.placed_strided_in(op, a)?;
         let bv = self.placed_strided_in(op, b)?;
         let n = dims.out_elems;
@@ -122,6 +132,16 @@ impl WgpuBackend {
         mode: u32,
         scalar_bits: u32,
     ) -> Result<Tensor, OjasError> {
+        if self.numerics == ojas_core::Numerics::Exact {
+            return Err(OjasError::Unsupported {
+                op: op.name(),
+                detail: format!(
+                    "{} has no Numerics::Exact strided/F16 kernel on WgpuBackend; \
+                     convert inputs to contiguous F32 or use Numerics::Fast",
+                    op.name()
+                ),
+            });
+        }
         let av = self.placed_strided_in(op, input)?;
         let n = dims.elems;
         let rank = dims.shape.len();
