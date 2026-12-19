@@ -220,6 +220,10 @@ impl Objective for HostObjective {
         "ft"
     }
 
+    fn shard_digest(&self) -> Option<&str> {
+        None
+    }
+
     fn plan(&mut self, batch: &Batch) -> Result<MicroBatchPlan, TrainError> {
         self.batch = batch.0;
         let tokens: Vec<u32> = (0..5)

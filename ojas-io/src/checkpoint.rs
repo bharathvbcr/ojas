@@ -10,7 +10,7 @@ use crate::posread::ReadAt;
 use crate::replace::replace_with;
 use ojas_core::{
     prefix_bytes_for_version, read_prefix_versioned, CheckpointV1, DType, DataCursor, NamedBlob,
-    OptimizerCheckpoint, CHECKPOINT_VERSION, CHECKPOINT_VERSION_V2,
+    OptimizerCheckpoint, CHECKPOINT_VERSION, CHECKPOINT_VERSION_V2, CHECKPOINT_VERSION_V3,
 };
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, Write};
@@ -123,6 +123,11 @@ pub fn decode_checkpoint(bytes: &[u8]) -> Result<CheckpointV1, IoError> {
 }
 
 fn prepare(ckpt: &CheckpointV1) -> Result<u64, IoError> {
+    if let Some(digest) = &ckpt.shard_digest {
+        if digest.is_empty() {
+            return Err(IoError::new("checkpoint shard_digest must not be empty"));
+        }
+    }
     validate_list("weights", &ckpt.weights)?;
     validate_list("muon_momentum", &ckpt.optimizer.muon_momentum)?;
     validate_list("adamw_first_moment", &ckpt.optimizer.adamw_first_moment)?;
@@ -141,6 +146,9 @@ fn encoded_len(ckpt: &CheckpointV1) -> Result<u64, IoError> {
     n = add(n, lp_len(&ckpt.config)?)?;
     n = add(n, 32 + 20 + 8 + 8 + 8)?;
     n = add(n, lp_len(&ckpt.rng_state)?)?;
+    if let Some(digest) = &ckpt.shard_digest {
+        n = add(n, lp_len(digest.as_bytes())?)?;
+    }
     n = add(n, section_len(&ckpt.weights)?)?;
     n = add(n, section_len(&ckpt.optimizer.muon_momentum)?)?;
     n = add(n, section_len(&ckpt.optimizer.adamw_first_moment)?)?;
@@ -185,8 +193,12 @@ fn record_len(b: &NamedBlob) -> Result<u64, IoError> {
     add(n, payload)
 }
 
-/// Select checkpoint v2 when any blob uses an FP8 dtype, otherwise v1.
+/// Select checkpoint v3 when `shard_digest` is present, v2 when any blob uses
+/// an FP8/extended dtype, otherwise v1.
 fn checkpoint_version_for(ckpt: &CheckpointV1) -> u32 {
+    if ckpt.shard_digest.is_some() {
+        return CHECKPOINT_VERSION_V3;
+    }
     let any_v2 = ckpt
         .weights
         .iter()
@@ -210,6 +222,9 @@ fn write_to(out: &mut impl Write, ckpt: &CheckpointV1) -> Result<(), IoError> {
     put(out, &ckpt.data_cursor.shard.to_le_bytes())?;
     put(out, &ckpt.data_cursor.token_index.to_le_bytes())?;
     write_lp(out, &ckpt.rng_state)?;
+    if let Some(digest) = &ckpt.shard_digest {
+        write_lp(out, digest.as_bytes())?;
+    }
     write_blob_section(out, &ckpt.weights)?;
     write_blob_section(out, &ckpt.optimizer.muon_momentum)?;
     write_blob_section(out, &ckpt.optimizer.adamw_first_moment)?;
@@ -241,6 +256,17 @@ fn decode_reader(reader: &mut impl Read, len: u64) -> Result<CheckpointV1, IoErr
         token_index: c.u64()?,
     };
     let rng_state = c.take_lp()?;
+    let shard_digest = if c.version >= CHECKPOINT_VERSION_V3 {
+        let raw = c.take_lp()?;
+        let digest = String::from_utf8(raw)
+            .map_err(|_| IoError::new("checkpoint shard_digest is not valid UTF-8"))?;
+        if digest.is_empty() {
+            return Err(IoError::new("checkpoint shard_digest must not be empty"));
+        }
+        Some(digest)
+    } else {
+        None
+    };
     let weights = c.blob_section("weights")?;
     let muon_momentum = c.blob_section("muon_momentum")?;
     let adamw_first_moment = c.blob_section("adamw_first_moment")?;
@@ -261,6 +287,7 @@ fn decode_reader(reader: &mut impl Read, len: u64) -> Result<CheckpointV1, IoErr
         step,
         rng_state,
         data_cursor,
+        shard_digest,
     };
     // One encoding per checkpoint: the writer picks v2 only when a blob
     // needs it, so a v2 header over v1-only blobs is refused rather than
@@ -534,6 +561,7 @@ mod tests {
                 shard: 2,
                 token_index: 99,
             },
+            shard_digest: None,
         }
     }
 
@@ -689,6 +717,11 @@ mod tests {
             data_cursor: DataCursor {
                 shard: rng.next(),
                 token_index: rng.next(),
+            },
+            shard_digest: if rng.below(2) == 0 {
+                None
+            } else {
+                Some(format!("{:016x}", rng.next()))
             },
         }
     }
