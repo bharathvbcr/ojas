@@ -269,6 +269,15 @@ pub enum OjasError {
         /// Detail (`detail`).
         detail: String,
     },
+    /// Filesystem or checkpoint I/O failure (for example, a missing or
+    /// unreadable safetensors file). Distinct from [`OjasError::Backend`],
+    /// which reports compute-backend execution errors.
+    Io {
+        /// Op (`op`).
+        op: &'static str,
+        /// Detail (`detail`).
+        detail: String,
+    },
     /// The named backend cannot run this op. There is no CPU fallback.
     Unsupported {
         /// Op (`op`).
@@ -456,6 +465,7 @@ impl fmt::Display for OjasError {
                 "backend {backend:?}: device wait timed out after {waited_ms} ms (retryable): {detail}"
             ),
             OjasError::Backend { id, detail } => write!(f, "backend {id:?}: {detail}"),
+            OjasError::Io { op, detail } => write!(f, "{op}: io: {detail}"),
             OjasError::Unsupported { op, detail } => write!(f, "{op}: unsupported: {detail}"),
             OjasError::Placement {
                 op,
@@ -515,6 +525,21 @@ mod tests {
             "OjasError grew to {} bytes",
             std::mem::size_of::<OjasError>()
         );
+    }
+
+    #[test]
+    fn io_error_displays_op_and_detail() {
+        let err = OjasError::Io {
+            op: "DenseCausalLm::load_hf_weights",
+            detail: "/tmp/missing.safetensors: No such file or directory".to_string(),
+        };
+        let rendered = err.to_string();
+        assert!(
+            rendered.contains("DenseCausalLm::load_hf_weights"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("io:"), "{rendered}");
+        assert!(rendered.contains("/tmp/missing.safetensors"), "{rendered}");
     }
 
     #[test]
