@@ -1022,10 +1022,11 @@ const wantSumCancel = 1.0
 func writeCheckDocsRepo(t *testing.T, extra map[string]string) string {
 	t.Helper()
 	files := map[string]string{
-		"README.md":            "# ojas\nClean doc.\n",
-		"ojas-metal/README.md": "# ojas-metal\nClean doc.\n",
-		"docs/status.md":       "# status\nClean doc.\n",
-		"site/index.html":      "<html><body>Clean page</body></html>\n",
+		"README.md":                  "# ojas\nClean doc.\n",
+		"ojas-metal/README.md":       "# ojas-metal\nClean doc.\n",
+		"docs/status.md":             "# status\nClean doc.\n",
+		"site/index.html":            "<html><body>Clean page</body></html>\n",
+		"extensions/tessl/README.md": "# tessl\nClean doc.\n",
 	}
 	for k, v := range extra {
 		files[k] = v
@@ -1135,5 +1136,104 @@ func TestCheckDocsRejectsMissingArtifact(t *testing.T) {
 	var out, errb bytes.Buffer
 	if code := runCheckDocs(dir, &out, &errb); code == 0 {
 		t.Fatalf("exit 0 on missing bench/results directory; want non-zero")
+	}
+}
+
+func TestCheckDocsResolvesDocRelativeBenchResults(t *testing.T) {
+	dir := writeCheckDocsRepo(t, map[string]string{
+		"extensions/tessl/README.md":                                        "Raw file: `bench/results/qwen35_prefill_score_h2h_m5pro.txt`.\n",
+		"extensions/tessl/bench/results/PROVENANCE.md":                      "# Imported\n- `gemm_speed_ladder_m5pro.json`\n",
+		"extensions/tessl/bench/results/qwen35_prefill_score_h2h_m5pro.txt": "# Clean paired run\n# Earlier attempts were refused and are not results.\n",
+	})
+	var out, errb bytes.Buffer
+	if code := runCheckDocs(dir, &out, &errb); code != 0 {
+		t.Fatalf("exit %d, stdout %q, stderr %q; want 0", code, out.String(), errb.String())
+	}
+	if !strings.Contains(out.String(), "5 docs checked") {
+		t.Errorf("stdout %q does not confirm 5 docs checked", out.String())
+	}
+}
+
+func TestCheckDocsRejectsProvenanceImports(t *testing.T) {
+	dir := writeCheckDocsRepo(t, map[string]string{
+		"extensions/tessl/README.md":                                  "See `bench/results/gemm_speed_ladder_m5pro.json`.\n",
+		"extensions/tessl/bench/results/PROVENANCE.md":                "# Imported\n- `gemm_speed_ladder_m5pro.json`\n",
+		"extensions/tessl/bench/results/gemm_speed_ladder_m5pro.json": "{}\n",
+	})
+	var out, errb bytes.Buffer
+	if code := runCheckDocs(dir, &out, &errb); code == 0 {
+		t.Fatalf("exit 0 on PROVENANCE.md imported artifact; want non-zero")
+	}
+	if !strings.Contains(errb.String(), "PROVENANCE.md") {
+		t.Errorf("stderr %q does not mention PROVENANCE.md", errb.String())
+	}
+}
+
+func TestCheckDocsRejectsExceeds10Percent(t *testing.T) {
+	dir := writeCheckDocsRepo(t, map[string]string{
+		"extensions/tessl/README.md":                               "See `bench/results/gemm_panel_walk_m5pro.txt`.\n",
+		"extensions/tessl/bench/results/gemm_panel_walk_m5pro.txt": "walk_nn_lmhead_50304 (self-spread 27.0%)\n  EXCEEDS 10%: ratios below are not comparable\n",
+	})
+	var out, errb bytes.Buffer
+	if code := runCheckDocs(dir, &out, &errb); code == 0 {
+		t.Fatalf("exit 0 on EXCEEDS 10%% artifact; want non-zero")
+	}
+	if !strings.Contains(errb.String(), "EXCEEDS 10%") {
+		t.Errorf("stderr %q does not mention EXCEEDS 10%%", errb.String())
+	}
+}
+
+func TestCheckDocsRejectsRefusedPairedVerdicts(t *testing.T) {
+	cases := map[string]string{
+		"text no verdict":         "bf16 GEMM vs PyTorch 2.15 MPS: NO VERDICT AT THE 1.25x BOUND\n",
+		"refused by bench_paired": "Every paired series set was refused by bench_paired.\n",
+		"json refused verdict":    `{"verdict": "refused", "rounds": 6}` + "\n",
+	}
+	for name, body := range cases {
+		dir := writeCheckDocsRepo(t, map[string]string{
+			"extensions/tessl/README.md":                      "See `bench/results/verdict_case.txt`.\n",
+			"extensions/tessl/bench/results/verdict_case.txt": body,
+		})
+		var out, errb bytes.Buffer
+		if code := runCheckDocs(dir, &out, &errb); code == 0 {
+			t.Errorf("%s: exit 0 on refused paired verdict; want non-zero", name)
+		} else if !strings.Contains(errb.String(), "refused paired verdict") {
+			t.Errorf("%s: stderr %q does not mention refused paired verdict", name, errb.String())
+		}
+	}
+}
+func TestCheckDocsTesslReadmeLocalFlatResult(t *testing.T) {
+	// Clean subproject-local flat file passes.
+	dir := writeCheckDocsRepo(t, map[string]string{
+		"extensions/tessl/README.md":                                        "Raw file: `bench/results/qwen35_prefill_score_h2h_m5pro.txt`.\n",
+		"extensions/tessl/bench/results/qwen35_prefill_score_h2h_m5pro.txt": "git: abcdef (dirty files: 0)\nscore ok\n",
+	})
+	var out, errb bytes.Buffer
+	if code := runCheckDocs(dir, &out, &errb); code != 0 {
+		t.Fatalf("exit %d on clean tessl local flat result, stderr %q; want 0", code, errb.String())
+	}
+
+	// Missing subproject-local flat file fails.
+	dirMissing := writeCheckDocsRepo(t, map[string]string{
+		"extensions/tessl/README.md": "Raw file: `bench/results/missing_m5pro.txt`.\n",
+	})
+	out.Reset()
+	errb.Reset()
+	if code := runCheckDocs(dirMissing, &out, &errb); code == 0 {
+		t.Fatalf("exit 0 on missing tessl local flat result; want non-zero")
+	}
+
+	// Dirty tree in subproject-local flat file fails.
+	dirDirty := writeCheckDocsRepo(t, map[string]string{
+		"extensions/tessl/README.md":                     "Raw file: `bench/results/dirty_m5pro.txt`.\n",
+		"extensions/tessl/bench/results/dirty_m5pro.txt": "git: abcdef (dirty files: 3)\n",
+	})
+	out.Reset()
+	errb.Reset()
+	if code := runCheckDocs(dirDirty, &out, &errb); code == 0 {
+		t.Fatalf("exit 0 on dirty tessl local flat result; want non-zero")
+	}
+	if !strings.Contains(errb.String(), "dirty git tree (dirty files: 3)") {
+		t.Errorf("stderr %q does not mention dirty git tree", errb.String())
 	}
 }

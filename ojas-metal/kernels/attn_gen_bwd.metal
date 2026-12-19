@@ -33,6 +33,9 @@ kernel void ojas_attn_gen_bwd_dq_d##DM(                                       \
     constant uint &W [[buffer(15)]], constant uint &R [[buffer(16)]],         \
     constant uint &bias_b [[buffer(17)]], constant uint &bias_h [[buffer(18)]], \
     constant uint &bias_q [[buffer(19)]], constant float &scale [[buffer(20)]], \
+    device const uchar *mask [[buffer(21)]],                                  \
+    constant uint &mask_b [[buffer(22)]], constant uint &mask_h [[buffer(23)]], \
+    constant uint &mask_q [[buffer(24)]],                                     \
     uint2 tgpig [[threadgroup_position_in_grid]],                             \
     uint tid [[thread_index_in_threadgroup]])                                 \
 {                                                                             \
@@ -42,14 +45,16 @@ kernel void ojas_attn_gen_bwd_dq_d##DM(                                       \
     threadgroup float r0[ATT_BQ];                                             \
     threadgroup float r1[ATT_BQ];                                             \
     if (ATTN_BWD_FC_INPUT_DTYPE == 1u) {                                      \
-        agb_dq_body<DM, bfloat>(AGB_INPUTS(bfloat), lse, dvec, bias, lens, dq, \
-                                AgbMask{Tq, Tk, W, R, flags}, D, H, rep,      \
-                                AgbBias{bias_b, bias_h, bias_q}, scale,       \
+        agb_dq_body<DM, bfloat>(AGB_INPUTS(bfloat), lse, dvec, bias, lens,    \
+                                mask, dq, AgbMask{Tq, Tk, W, R, flags}, D, H, \
+                                rep, AgbBias{bias_b, bias_h, bias_q},         \
+                                AgbMask4d{mask_b, mask_h, mask_q}, scale,     \
                                 tgpig, tid, S, dP, dS_bf, r0, r1);            \
     } else {                                                                  \
-        agb_dq_body<DM, float>(AGB_INPUTS(float), lse, dvec, bias, lens, dq,  \
-                               AgbMask{Tq, Tk, W, R, flags}, D, H, rep,       \
-                               AgbBias{bias_b, bias_h, bias_q}, scale,        \
+        agb_dq_body<DM, float>(AGB_INPUTS(float), lse, dvec, bias, lens,      \
+                               mask, dq, AgbMask{Tq, Tk, W, R, flags}, D, H,  \
+                               rep, AgbBias{bias_b, bias_h, bias_q},          \
+                               AgbMask4d{mask_b, mask_h, mask_q}, scale,      \
                                tgpig, tid, S, dP, S, r0, r1);                 \
     }                                                                         \
 }                                                                             \
@@ -65,6 +70,9 @@ kernel void ojas_attn_gen_bwd_dkv_d##DM(                                      \
     constant uint &W [[buffer(16)]], constant uint &R [[buffer(17)]],         \
     constant uint &bias_b [[buffer(18)]], constant uint &bias_h [[buffer(19)]], \
     constant uint &bias_q [[buffer(20)]], constant float &scale [[buffer(21)]], \
+    device const uchar *mask [[buffer(22)]],                                  \
+    constant uint &mask_b [[buffer(23)]], constant uint &mask_h [[buffer(24)]], \
+    constant uint &mask_q [[buffer(25)]],                                     \
     uint2 tgpig [[threadgroup_position_in_grid]],                             \
     uint tid [[thread_index_in_threadgroup]])                                 \
 {                                                                             \
@@ -76,13 +84,15 @@ kernel void ojas_attn_gen_bwd_dkv_d##DM(                                      \
     threadgroup float c1[ATT_BQ];                                             \
     if (ATTN_BWD_FC_INPUT_DTYPE == 1u) {                                      \
         agb_dkv_body<DM, bfloat>(AGB_INPUTS(bfloat), lse, dvec, bias, lens,   \
-                                 dk, dv, AgbMask{Tq, Tk, W, R, flags}, D, H,  \
-                                 rep, AgbBias{bias_b, bias_h, bias_q}, scale, \
+                                 mask, dk, dv, AgbMask{Tq, Tk, W, R, flags},  \
+                                 D, H, rep, AgbBias{bias_b, bias_h, bias_q},  \
+                                 AgbMask4d{mask_b, mask_h, mask_q}, scale,    \
                                  tgpig, tid, Pt, dSt, Pt_bf, dSt_bf, c0, c1); \
     } else {                                                                  \
         agb_dkv_body<DM, float>(AGB_INPUTS(float), lse, dvec, bias, lens,     \
-                                dk, dv, AgbMask{Tq, Tk, W, R, flags}, D, H,   \
-                                rep, AgbBias{bias_b, bias_h, bias_q}, scale,  \
+                                mask, dk, dv, AgbMask{Tq, Tk, W, R, flags},   \
+                                D, H, rep, AgbBias{bias_b, bias_h, bias_q},   \
+                                AgbMask4d{mask_b, mask_h, mask_q}, scale,     \
                                 tgpig, tid, Pt, dSt, Pt, dSt, c0, c1);        \
     }                                                                         \
 }                                                                             \
@@ -99,6 +109,9 @@ kernel void ojas_attn_gen_bwd_dbias_d##DM(                                    \
     constant uint &bias_b [[buffer(17)]], constant uint &bias_h [[buffer(18)]], \
     constant uint &bias_q [[buffer(19)]], constant float &scale [[buffer(20)]], \
     constant uint &B [[buffer(21)]],                                          \
+    device const uchar *mask [[buffer(22)]],                                  \
+    constant uint &mask_b [[buffer(23)]], constant uint &mask_h [[buffer(24)]], \
+    constant uint &mask_q [[buffer(25)]],                                     \
     uint2 tgpig [[threadgroup_position_in_grid]],                             \
     uint tid [[thread_index_in_threadgroup]])                                 \
 {                                                                             \
@@ -108,14 +121,18 @@ kernel void ojas_attn_gen_bwd_dbias_d##DM(                                    \
     threadgroup float r1[ATT_BQ];                                             \
     if (ATTN_BWD_FC_INPUT_DTYPE == 1u) {                                      \
         agb_dbias_body<DM, bfloat>(AGB_INPUTS(bfloat), lse, dvec, bias, lens, \
-                                   dbias, AgbMask{Tq, Tk, W, R, flags}, D, B, \
-                                   H, rep, AgbBias{bias_b, bias_h, bias_q},   \
-                                   scale, tgpig, tid, S, dP, r0, r1);         \
+                                   mask, dbias, AgbMask{Tq, Tk, W, R, flags}, \
+                                   D, B, H, rep,                              \
+                                   AgbBias{bias_b, bias_h, bias_q},           \
+                                   AgbMask4d{mask_b, mask_h, mask_q}, scale,  \
+                                   tgpig, tid, S, dP, r0, r1);                \
     } else {                                                                  \
         agb_dbias_body<DM, float>(AGB_INPUTS(float), lse, dvec, bias, lens,   \
-                                  dbias, AgbMask{Tq, Tk, W, R, flags}, D, B,  \
-                                  H, rep, AgbBias{bias_b, bias_h, bias_q},    \
-                                  scale, tgpig, tid, S, dP, r0, r1);          \
+                                  mask, dbias, AgbMask{Tq, Tk, W, R, flags},  \
+                                  D, B, H, rep,                               \
+                                  AgbBias{bias_b, bias_h, bias_q},            \
+                                  AgbMask4d{mask_b, mask_h, mask_q}, scale,   \
+                                  tgpig, tid, S, dP, r0, r1);                 \
     }                                                                         \
 }
 

@@ -418,6 +418,18 @@ fn every_sam_op_matches_cpu_on_wgpu() {
         );
         record("gelu_tanh_backward");
 
+        close(
+            "swiglu_forward",
+            &g.swiglu_forward(&x, &x).unwrap(),
+            &c.swiglu_forward(&hx, &hx).unwrap(),
+        );
+        record("swiglu_forward");
+        let (gdg, gdu) = g.swiglu_backward(&x, &x, &x).unwrap();
+        let (cdg, cdu) = c.swiglu_backward(&hx, &hx, &hx).unwrap();
+        close("swiglu_backward dg", &gdg, &cdg);
+        close("swiglu_backward du", &gdu, &cdu);
+        record("swiglu_backward");
+
         let cth = c.tanh_forward(&hx).unwrap();
         let gth = g.tanh_forward(&x).unwrap();
         close("tanh_forward", &gth, &cth);
@@ -688,6 +700,22 @@ fn every_sam_op_matches_cpu_on_wgpu() {
         );
         record("huber_loss_backward");
 
+        // log_sigmoid parity against CPU.
+        let hgo_elem = host(91, &[2, 8]);
+        let dgo_elem = up(&hgo_elem);
+        close(
+            "log_sigmoid_forward",
+            &g.log_sigmoid_forward(&da).unwrap(),
+            &c.log_sigmoid_forward(&ha).unwrap(),
+        );
+        record("log_sigmoid_forward");
+        close(
+            "log_sigmoid_backward",
+            &g.log_sigmoid_backward(&da, &dgo_elem).unwrap(),
+            &c.log_sigmoid_backward(&ha, &hgo_elem).unwrap(),
+        );
+        record("log_sigmoid_backward");
+
         // log_softmax
         let clsm = c.log_softmax_forward(&hx).unwrap();
         let glsm = g.log_softmax_forward(&x).unwrap();
@@ -848,6 +876,42 @@ fn every_sam_op_matches_cpu_on_wgpu() {
             &c.nll_loss_backward(&clsm, &htargets, None).unwrap(),
         );
         record("nll_loss_backward");
+
+        close(
+            "softplus_forward",
+            &g.softplus_forward(&da).unwrap(),
+            &c.softplus_forward(&ha).unwrap(),
+        );
+        record("softplus_forward");
+        close(
+            "softplus_backward",
+            &g.softplus_backward(&da, &dg).unwrap(),
+            &c.softplus_backward(&ha, &hg).unwrap(),
+        );
+        record("softplus_backward");
+
+        let hlogits = host(37, &[2, 3, 8]);
+        let hseq_targets = Tensor::from_u32(&[1, 5, 0, 3, 7, 2], &[2, 3], c.budget()).unwrap();
+        let hglp = host(38, &[2, 3]);
+        let dlogits = up(&hlogits);
+        let dseq_targets = up(&hseq_targets);
+        let dglp = up(&hglp);
+        close(
+            "sequence_log_probs_forward",
+            &g.sequence_log_probs_forward(&dlogits, &dseq_targets, Some(0))
+                .unwrap(),
+            &c.sequence_log_probs_forward(&hlogits, &hseq_targets, Some(0))
+                .unwrap(),
+        );
+        record("sequence_log_probs_forward");
+        close(
+            "sequence_log_probs_backward",
+            &g.sequence_log_probs_backward(&dlogits, &dseq_targets, &dglp, Some(0))
+                .unwrap(),
+            &c.sequence_log_probs_backward(&hlogits, &hseq_targets, &hglp, Some(0))
+                .unwrap(),
+        );
+        record("sequence_log_probs_backward");
     }
 
     // The policy entries wgpu does not implement yet refuse under their own

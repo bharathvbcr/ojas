@@ -535,38 +535,48 @@ fn softmax_rows(
             continue;
         }
         let span = keys.start - lo..keys.end - lo;
-        let max = if let Some(brow) = g.bias_row(extras.bias, batch, head, qb + i) {
-            if g.allow_neg_inf_bias {
-                let mut any = false;
-                let mut max = f32::NEG_INFINITY;
-                for (slot, &bv) in row[span.clone()].iter_mut().zip(&brow[keys]) {
-                    if bv == f32::NEG_INFINITY {
+        let brow = g.bias_row(extras.bias, batch, head, qb + i);
+        let mrow = g.mask_row(extras.mask, batch, head, qb + i);
+        let max = if mrow.is_some() || (brow.is_some() && g.allow_neg_inf_bias) {
+            let mut any = false;
+            let mut max = f32::NEG_INFINITY;
+            for (idx, slot) in row[span.clone()].iter_mut().enumerate() {
+                let j = keys.start + idx;
+                if mrow.is_some_and(|m| m[j] == 0) {
+                    *slot = f32::NEG_INFINITY;
+                    continue;
+                }
+                let v = if let Some(brow) = brow {
+                    let bv = brow[j];
+                    if g.allow_neg_inf_bias && bv == f32::NEG_INFINITY {
                         *slot = f32::NEG_INFINITY;
                         continue;
                     }
-                    let v = *slot + bv;
-                    if !v.is_finite() {
-                        return Err(nonfinite(op));
-                    }
-                    *slot = v;
-                    if !any || v > max {
-                        max = v;
-                        any = true;
-                    }
+                    *slot + bv
+                } else {
+                    *slot
+                };
+                if !v.is_finite() {
+                    return Err(nonfinite(op));
                 }
-                if !any {
-                    row.fill(0.0);
-                    inv.push(0.0);
-                    lse.push(0.0);
-                    continue;
+                *slot = v;
+                if !any || v > max {
+                    max = v;
+                    any = true;
                 }
-                max
-            } else {
-                for (slot, &bv) in row[span.clone()].iter_mut().zip(&brow[keys]) {
-                    *slot += bv;
-                }
-                max_finite(&row[span.clone()]).ok_or_else(|| nonfinite(op))?
             }
+            if !any {
+                row.fill(0.0);
+                inv.push(0.0);
+                lse.push(0.0);
+                continue;
+            }
+            max
+        } else if let Some(brow) = brow {
+            for (slot, &bv) in row[span.clone()].iter_mut().zip(&brow[keys]) {
+                *slot += bv;
+            }
+            max_finite(&row[span.clone()]).ok_or_else(|| nonfinite(op))?
         } else {
             max_finite(&row[span.clone()]).ok_or_else(|| nonfinite(op))?
         };
@@ -609,36 +619,46 @@ fn probs_from_lse(
             return Err(nonfinite(op));
         }
         let span = keys.start - lo..keys.end - lo;
-        let max = if let Some(brow) = g.bias_row(extras.bias, batch, head, qb + i) {
-            if g.allow_neg_inf_bias {
-                let mut any = false;
-                let mut max = f32::NEG_INFINITY;
-                for (slot, &bv) in row[span.clone()].iter_mut().zip(&brow[keys]) {
-                    if bv == f32::NEG_INFINITY {
+        let brow = g.bias_row(extras.bias, batch, head, qb + i);
+        let mrow = g.mask_row(extras.mask, batch, head, qb + i);
+        let max = if mrow.is_some() || (brow.is_some() && g.allow_neg_inf_bias) {
+            let mut any = false;
+            let mut max = f32::NEG_INFINITY;
+            for (idx, slot) in row[span.clone()].iter_mut().enumerate() {
+                let j = keys.start + idx;
+                if mrow.is_some_and(|m| m[j] == 0) {
+                    *slot = f32::NEG_INFINITY;
+                    continue;
+                }
+                let v = if let Some(brow) = brow {
+                    let bv = brow[j];
+                    if g.allow_neg_inf_bias && bv == f32::NEG_INFINITY {
                         *slot = f32::NEG_INFINITY;
                         continue;
                     }
-                    let v = *slot + bv;
-                    if !v.is_finite() {
-                        return Err(nonfinite(op));
-                    }
-                    *slot = v;
-                    if !any || v > max {
-                        max = v;
-                        any = true;
-                    }
+                    *slot + bv
+                } else {
+                    *slot
+                };
+                if !v.is_finite() {
+                    return Err(nonfinite(op));
                 }
-                if !any {
-                    row.fill(0.0);
-                    continue;
+                *slot = v;
+                if !any || v > max {
+                    max = v;
+                    any = true;
                 }
-                max
-            } else {
-                for (slot, &bv) in row[span.clone()].iter_mut().zip(&brow[keys]) {
-                    *slot += bv;
-                }
-                max_finite(&row[span.clone()]).ok_or_else(|| nonfinite(op))?
             }
+            if !any {
+                row.fill(0.0);
+                continue;
+            }
+            max
+        } else if let Some(brow) = brow {
+            for (slot, &bv) in row[span.clone()].iter_mut().zip(&brow[keys]) {
+                *slot += bv;
+            }
+            max_finite(&row[span.clone()]).ok_or_else(|| nonfinite(op))?
         } else {
             max_finite(&row[span.clone()]).ok_or_else(|| nonfinite(op))?
         };

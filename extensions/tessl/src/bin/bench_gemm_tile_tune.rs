@@ -13,12 +13,18 @@
 // A tuning sweep takes the full GEMM shape plus the tile parameters it is
 // sweeping. Bundling them would add a struct that every call site unpacks.
 #![allow(clippy::too_many_arguments)]
-
-#[cfg(not(target_os = "macos"))]
-fn main() {}
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
 #[cfg(target_os = "macos")]
 mod common;
+#[cfg(not(target_os = "macos"))]
+const SELF_SPREAD_LIMIT: f64 = 0.10;
+#[cfg(target_os = "macos")]
+use common::SELF_SPREAD_LIMIT;
+
+#[cfg(target_os = "macos")]
+use std::path::Path;
+use std::process::Command;
 
 #[cfg(target_os = "macos")]
 use objc2_metal::MTLComputePipelineState;
@@ -28,6 +34,156 @@ use tessl::gemm::{cast_f32_to_bf16, gemm, GemmBackend};
 use tessl::runtime::{mtl_size, GpuRuntime};
 #[cfg(target_os = "macos")]
 use tessl::tensor::Tensor;
+
+/// Runtime and host provenance stamped on every run and JSON artifact.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TuneProvenance {
+    git_sha: String,
+    macos_version: String,
+    device_name: String,
+}
+
+fn json_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn probe_stdout(program: &str, args: &[&str]) -> Option<String> {
+    let out = Command::new(program).args(args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+fn collect_provenance(device_name: String) -> TuneProvenance {
+    let git_sha = probe_stdout("git", &["rev-parse", "HEAD"]).unwrap_or_else(|| "unknown".to_string());
+    let macos_version =
+        probe_stdout("sw_vers", &["-productVersion"]).unwrap_or_else(|| std::env::consts::OS.to_string());
+    let trimmed = device_name.trim();
+    let device_name = if trimmed.is_empty() {
+        "unknown".to_string()
+    } else {
+        trimmed.to_string()
+    };
+    TuneProvenance {
+        git_sha,
+        macos_version,
+        device_name,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CliOptions {
+    panel_swizzle: bool,
+    json_out: Option<String>,
+}
+
+impl CliOptions {
+    fn parse(args: &[String]) -> Result<Self, String> {
+        let mut panel_swizzle = false;
+        let mut json_out = None;
+        let mut i = 1;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--panel-swizzle" => {
+                    panel_swizzle = true;
+                    i += 1;
+                }
+                "--json-out" => {
+                    let path = args.get(i + 1).ok_or("--json-out requires a PATH")?;
+                    json_out = Some(path.clone());
+                    i += 2;
+                }
+                other => {
+                    return Err(format!(
+                        "bench_gemm_tile_tune: unknown argument {other:?}; expected --panel-swizzle or --json-out PATH"
+                    ));
+                }
+            }
+        }
+        Ok(CliOptions {
+            panel_swizzle,
+            json_out,
+        })
+    }
+}
+
+/// Panel-swizzle shapes (`N * K >= 2^23` or `4096^3`) targeted by `--panel-swizzle`.
+const PANEL_SWIZZLE_SHAPES: &[(usize, usize, usize, &str)] = &[
+    (4096, 4096, 4096, "square_4096"),
+    (4096, 50304, 768, "lm_head_4096x50304x768"),
+];
+
+#[derive(Clone, Debug)]
+struct SweepJsonRow {
+    shape: String,
+    lane: String,
+    m: usize,
+    n: usize,
+    k: usize,
+    prod_ms: f64,
+    prod_gflops: f64,
+    baseline_self_spread: f64,
+    variants: Vec<(String, f64, f64, f64, f64, f64, f64)>,
+}
+
+fn format_tune_json(
+    prov: &TuneProvenance,
+    panel_swizzle: bool,
+    rounds: usize,
+    iters: usize,
+    warmup: usize,
+    rows: &[SweepJsonRow],
+) -> String {
+    let mut row_strs = Vec::with_capacity(rows.len());
+    for r in rows {
+        let vars: Vec<String> = r
+            .variants
+            .iter()
+            .map(|(name, med, gflops, ratio, lo, hi, err)| {
+                format!(
+                    r#"{{"variant":{},"median_ms":{med:.6},"gflops":{gflops:.3},"ratio_vs_prod":{ratio:.6},"ratio_lo":{lo:.6},"ratio_hi":{hi:.6},"max_rel_err":{err:.6e}}}"#,
+                    json_quote(name)
+                )
+            })
+            .collect();
+        row_strs.push(format!(
+            r#"{{"shape":{},"lane":{},"m":{},"n":{},"k":{},"production_ms":{:.6},"production_gflops":{:.3},"baseline_self_spread":{:.6},"variants":[{}]}}"#,
+            json_quote(&r.shape),
+            json_quote(&r.lane),
+            r.m,
+            r.n,
+            r.k,
+            r.prod_ms,
+            r.prod_gflops,
+            r.baseline_self_spread,
+            vars.join(", "),
+        ));
+    }
+    format!(
+        "{{\n  \"git_sha\": {},\n  \"macos_version\": {},\n  \"device_name\": {},\n  \"panel_swizzle\": {panel_swizzle},\n  \"rounds\": {rounds},\n  \"iters\": {iters},\n  \"warmup\": {warmup},\n  \"max_baseline_spread\": {:.2},\n  \"rows\": [{}]\n}}\n",
+        json_quote(&prov.git_sha),
+        json_quote(&prov.macos_version),
+        json_quote(&prov.device_name),
+        SELF_SPREAD_LIMIT,
+        row_strs.join(", "),
+    )
+}
 
 #[cfg(target_os = "macos")]
 struct Variant {
@@ -215,9 +371,15 @@ fn run_variant(
     })
 }
 
+#[cfg(not(target_os = "macos"))]
+fn main() {}
+
 #[cfg(target_os = "macos")]
 fn main() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().collect();
+    let cli = CliOptions::parse(&args)?;
     let rt = GpuRuntime::new()?;
+    let prov = collect_provenance(rt.device_name());
     let warmup = common::env_usize("BENCH_WARMUP", 10, 0)?;
     let iters = common::env_usize("BENCH_ITERS", 5, 1)?;
     let rounds = common::env_usize("BENCH_ROUNDS", 6, 1)?;
@@ -227,6 +389,10 @@ fn main() -> Result<(), String> {
         VARIANTS.iter().chain(F32_VARIANTS).map(|v| v.kernel),
     );
 
+    println!(
+        "provenance: git_sha={} macos_version={} device_name={}",
+        prov.git_sha, prov.macos_version, prov.device_name
+    );
     println!(
         "{:<32}{:>12}{:>14}{:>16}",
         "kernel", "maxTPTG", "tgMem(B)", "requested TPTG"
@@ -253,8 +419,14 @@ fn main() -> Result<(), String> {
         .map(|s| s.split(',').map(str::to_string).collect());
     // `BENCH_LANES=bf16` or `=f32` runs one lane; both by default.
     let lanes = std::env::var("BENCH_LANES").unwrap_or_else(|_| "bf16,f32".into());
+    let active_shapes = if cli.panel_swizzle {
+        PANEL_SWIZZLE_SHAPES
+    } else {
+        SHAPES
+    };
     let mut unstable = Vec::new();
-    for &(m, n, k, label) in SHAPES {
+    let mut json_rows = Vec::new();
+    for &(m, n, k, label) in active_shapes {
         if let Some(only) = &only {
             if !only.iter().any(|p| label.contains(p.as_str())) {
                 continue;
@@ -267,7 +439,7 @@ fn main() -> Result<(), String> {
         if lanes.split(',').any(|l| l == "bf16") {
             let a_bf = cast_f32_to_bf16(&a)?;
             let b_bf = cast_f32_to_bf16(&b)?;
-            if !sweep(
+            let (stable, row) = sweep(
                 &rt,
                 "bf16",
                 VARIANTS,
@@ -278,12 +450,14 @@ fn main() -> Result<(), String> {
                 warmup,
                 iters,
                 rounds,
-            )? {
+            )?;
+            if !stable {
                 unstable.push(format!("{label} [bf16]"));
             }
+            json_rows.push(row);
         }
-        if lanes.split(',').any(|l| l == "f32")
-            && !sweep(
+        if lanes.split(',').any(|l| l == "f32") {
+            let (stable, row) = sweep(
                 &rt,
                 "exact f32",
                 F32_VARIANTS,
@@ -294,19 +468,25 @@ fn main() -> Result<(), String> {
                 warmup,
                 iters,
                 rounds,
-            )?
-        {
-            unstable.push(format!("{label} [exact f32]"));
+            )?;
+            if !stable {
+                unstable.push(format!("{label} [exact f32]"));
+            }
+            json_rows.push(row);
         }
     }
     common::exit_if_unstable("bench_gemm_tile_tune", &unstable);
+    if let Some(ref path) = cli.json_out {
+        let json = format_tune_json(&prov, cli.panel_swizzle, rounds, iters, warmup, &json_rows);
+        common::atomic_write(Path::new(path), json.as_bytes())?;
+    }
     Ok(())
 }
 
 /// Production `gemm` on `a`, `b` (bf16 or f32 operands pick the kernel) and
 /// every variant, each checked against production's output first, timed as
-/// the arms of one interleaved A/B. `false` when production's own spread
-/// across rounds broke the 10% limit.
+/// the arms of one interleaved A/B. Returns `(stable, row)` where `stable` is
+/// `false` when production's own spread across rounds broke the 10% limit.
 #[cfg(target_os = "macos")]
 fn sweep(
     rt: &std::sync::Arc<GpuRuntime>,
@@ -319,7 +499,7 @@ fn sweep(
     warmup: usize,
     iters: usize,
     rounds: usize,
-) -> Result<bool, String> {
+) -> Result<(bool, SweepJsonRow), String> {
     let c_ref = rt.alloc_tensor_f32(&[m, n])?;
     gemm(a, b, &c_ref, GemmBackend::TensorOps)?;
     rt.synchronize()?;
@@ -370,10 +550,10 @@ fn sweep(
 
     let prod_rounds = &paired.rounds[0];
     let prod = common::median(prod_rounds.clone())?;
+    let prod_gflops = flop / (prod * 1e6);
     let spread = common::self_spread(prod_rounds);
     println!(
-        "\n{label} [{lane}]  M={m} N={n} K={k}   production {prod:.3} ms  {:.0} GFLOP/s  (self-spread {:.1}%)",
-        flop / (prod * 1e6),
+        "\n{label} [{lane}]  M={m} N={n} K={k}   production {prod:.3} ms  {prod_gflops:.0} GFLOP/s  (self-spread {:.1}%)",
         spread * 100.0
     );
     if spread > common::SELF_SPREAD_LIMIT {
@@ -383,17 +563,16 @@ fn sweep(
         "  {:<32}{:>10}{:>12}{:>9}{:>15}{:>12}",
         "variant", "ms", "GFLOP/s", "vs prod", "range", "max_rel_err"
     );
+    let mut variant_rows = Vec::with_capacity(runnable.len());
     for ((v, _, err), rounds_ms) in runnable.iter().zip(&paired.rounds[1..]) {
         let med = common::median(rounds_ms.clone())?;
+        let gflops = flop / (med * 1e6);
         let (ratio, lo, hi) = common::ratio_stats(prod_rounds, rounds_ms)?;
         println!(
             "  {:<32}{:>10.3}{:>12.0}{:>8.2}×   [{lo:.2}–{hi:.2}]{:>12.2e}",
-            v.kernel,
-            med,
-            flop / (med * 1e6),
-            ratio,
-            err
+            v.kernel, med, gflops, ratio, err
         );
+        variant_rows.push((v.kernel.to_string(), med, gflops, ratio, lo, hi, *err));
     }
     for v in skipped {
         println!(
@@ -401,5 +580,68 @@ fn sweep(
             v.kernel, "skip(div): the shape is not a multiple of the tile"
         );
     }
-    Ok(spread <= common::SELF_SPREAD_LIMIT)
+    let row = SweepJsonRow {
+        shape: label.to_string(),
+        lane: lane.to_string(),
+        m,
+        n,
+        k,
+        prod_ms: prod,
+        prod_gflops,
+        baseline_self_spread: spread,
+        variants: variant_rows,
+    };
+    Ok((spread <= common::SELF_SPREAD_LIMIT, row))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_options_parse_panel_swizzle_and_json_out() {
+        let bin = "bench_gemm_tile_tune".to_string();
+        let default_opts = CliOptions::parse(std::slice::from_ref(&bin)).unwrap();
+        assert!(!default_opts.panel_swizzle);
+        assert!(default_opts.json_out.is_none());
+
+        let opts = CliOptions::parse(&[
+            bin.clone(),
+            "--panel-swizzle".into(),
+            "--json-out".into(),
+            "/tmp/out.json".into(),
+        ])
+        .unwrap();
+        assert!(opts.panel_swizzle);
+        assert_eq!(opts.json_out.as_deref(), Some("/tmp/out.json"));
+
+        assert!(CliOptions::parse(&[bin.clone(), "--json-out".into()]).is_err());
+        assert!(CliOptions::parse(&[bin, "--unknown".into()]).is_err());
+    }
+
+    #[test]
+    fn provenance_and_json_stamp_required_fields() {
+        let prov = collect_provenance("Apple M5 Pro".to_string());
+        assert!(!prov.git_sha.is_empty());
+        assert!(!prov.macos_version.is_empty());
+        assert_eq!(prov.device_name, "Apple M5 Pro");
+
+        let row = SweepJsonRow {
+            shape: "square_4096".to_string(),
+            lane: "bf16".to_string(),
+            m: 4096,
+            n: 4096,
+            k: 4096,
+            prod_ms: 5.1,
+            prod_gflops: 26948.8,
+            baseline_self_spread: 0.02,
+            variants: vec![("mm_bf16_128x64".to_string(), 5.05, 27215.6, 1.01, 1.00, 1.02, 1e-4)],
+        };
+        let json = format_tune_json(&prov, true, 6, 5, 10, &[row]);
+        assert!(json.contains("\"git_sha\""));
+        assert!(json.contains("\"macos_version\""));
+        assert!(json.contains("\"device_name\": \"Apple M5 Pro\""));
+        assert!(json.contains("\"panel_swizzle\": true"));
+        assert!(json.contains("\"max_baseline_spread\": 0.10"));
+    }
 }
