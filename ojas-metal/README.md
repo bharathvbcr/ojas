@@ -177,6 +177,15 @@ flowchart TD
 * **`BudgetTrimHandler` Cache Eviction & Pool Ledger Refusal:** `ojas-metal` connects `ojas_core::Budget` to `tessl`'s buffer pool (`OjasBudgetLedger` in `Worker::open`). Under allocation pressure, the budget triggers freelist cache trimming across the unified pool, and pool capacity refusals map directly to `OjasError::CapacityExceeded`.
 * **Structural Dead Code Elimination:** 3,735 lines of redundant, unverified `gpu.rs` code were retired from `ojas-metal`. All device memory allocations, command buffers, and kernel pipelines are managed via `tessl` under the authoritative root `Budget`.
 
+### Local macOS Development with a Local `tessl` Checkout
+
+`ojas-metal` declares a pure versioned `tessl` dependency from crates.io so downstream consumers can install `ojas-ml` with `features = ["metal"]` without path overrides. When developing Metal kernels locally on macOS against an unpublished `tessl` checkout, add a local `[patch.crates-io]` override (for example in `.cargo/config.toml` or via `cargo --config`):
+
+```toml
+[patch.crates-io]
+tessl = { path = "../tessl" }
+```
+
 ---
 
 ## Key Invariants & Refusal Policies

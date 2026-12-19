@@ -461,12 +461,10 @@ Per-crate counts are from the run of <!--count:crates.date-->2026-12-05<!--/coun
 | [`ojas-hip`](ojas-hip) | HIP probe | Copy probe behind feature `hip`; no kernel; not a `Backend` | <!--count:crate.ojas-hip-->13 passed (feature off)<!--/count--> |
 | [`ojas-test-support`](ojas-test-support) | Shared workspace test helpers | Common fixtures and test utilities | test support crate |
 | [`xtask`](xtask) | Workspace maintenance CLI | `doc-parity` (capabilities/counts/op-coverage/snippet gates) | CLI binary |
-| [`extensions/tessl`](extensions/tessl) | Apple Silicon Metal 4 runtime & kernels | `SharedBuf`, MPP TensorOps `matmul2d`, Metal 4 compute kernels, Qwen3.5 / EmbeddingGemma 2 (`cfg(target_os = "macos")`, stub off macOS) | see `cargo test -p tessl` |
-| [`extensions/tessl/numcheck`](extensions/tessl/numcheck) | Numerical verification helper for `tessl` | Floating-point tolerance and reference checks for Metal kernels (`publish = false`) | see `cargo test -p numcheck` |
 | [`ffi/gusset/crates/gusset`](ffi/gusset/crates/gusset) | In-process Rust-to-Go FFI runtime contract | `ffi_guard_code`, bounded worker pool, completion ring, ABI v2 layout checks, counting allocator | see `cargo test -p gusset` |
 | [`ffi/gusset/crates/gusset-example`](ffi/gusset/crates/gusset-example) | Reference example engine for `gusset` | Minimal FFI worker/dispatch example crate (`publish = false`) | see `cargo test -p gusset-example` |
 
-All 30 workspace members from `Cargo.toml` are listed above. The dropped scaffold crates `ojas-optim` and `ojas-engine` are gone; composable layers, optimizers, and generic training helpers live in `ojas-nn`, and the nanolab GPT model lives in `ojas-model`.
+All 28 workspace members from `Cargo.toml` are listed above. `tessl` is packaged and published exclusively from the standalone [`bharathvbcr/tessl`](https://github.com/bharathvbcr/tessl) repository. The dropped scaffold crates `ojas-optim` and `ojas-engine` are gone; composable layers, optimizers, and generic training helpers live in `ojas-nn`, and the nanolab GPT model lives in `ojas-model`.
 
 ---
 

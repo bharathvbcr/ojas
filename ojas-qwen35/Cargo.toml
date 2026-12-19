@@ -16,14 +16,14 @@ ojas-io = { version = "0.1.0", path = "../ojas-io" }
 # The hybrid tower over ojas's Tape (`Qwen35TextConfig::tape_spec`).
 ojas-model = { version = "0.1.0", path = "../ojas-model" }
 
-# Path dependencies only. tessl resolves to the in-repo workspace crate
-# (`extensions/tessl`), the same package ojas-metal and ojas-cluster depend on;
-# tessl declares `links = "tessl"`, so every crate in one build points at this
-# one path. tessl builds only on macOS (Apple silicon, Metal 4), so `config.rs`
-# cross-checks against tessl's parser on macOS and runs host-neutral validation
-# on all platforms.
+# Versioned crates.io dependency matching ojas-metal and ojas-cluster;
+# tessl declares `links = "tessl"`, so every crate in one build resolves to
+# the same package (or the same `[patch.crates-io]` override during local macOS
+# development). tessl builds only on macOS (Apple silicon, Metal 4), so
+# `config.rs` cross-checks against tessl's parser on macOS and runs
+# host-neutral validation on all platforms.
 [target.'cfg(target_os = "macos")'.dependencies]
-tessl = { version = "0.2.0", path = "../extensions/tessl" }
+tessl = "0.2.0"
 
 [dev-dependencies]
 ojas-test-support = { path = "../ojas-test-support" }

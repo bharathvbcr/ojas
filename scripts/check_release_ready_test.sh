@@ -108,4 +108,21 @@ rm -f "$R5/SECURITY.md"
 git -C "$R5" commit -q -am rm-security
 expect_fail "missing SECURITY.md" "$SCRIPT" --root "$R5"
 
-echo "check_release_ready_test: all 7 cases passed"
+# 8. MIGRATION.md PR entry missing from CHANGELOG.md fails closed.
+R6="$TMP/r6"
+make_repo "$R6"
+cat >"$R6/MIGRATION.md" <<'EOF'
+# Migration Guide
+
+## Breaking change example (PR `#307`)
+EOF
+git -C "$R6" add MIGRATION.md
+git -C "$R6" commit -q -am add-migration
+expect_fail "missing MIGRATION.md PR in CHANGELOG.md" "$SCRIPT" --root "$R6"
+
+# 9. MIGRATION.md PR entry present in CHANGELOG.md passes.
+sed -i 's/- Initial release\./- Initial release (PR `#307`)./' "$R6/CHANGELOG.md"
+git -C "$R6" commit -q -am sync-changelog
+"$SCRIPT" --root "$R6" --tag v0.1.0 >/dev/null
+
+echo "check_release_ready_test: all 9 cases passed"
