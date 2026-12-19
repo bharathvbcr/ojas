@@ -45,6 +45,7 @@ pub struct LowerLayers {
 
 /// The optimizer half of a training recipe.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct OptimizerRecipe {
     /// Lr (`lr`).
     pub lr: f64,
@@ -78,6 +79,27 @@ impl OptimizerRecipe {
             lower_layers: None,
             matrix_lr: Some(matrix_lr),
         }
+    }
+
+    /// Override AdamW's second-moment decay (`beta2`).
+    #[must_use]
+    pub fn with_beta2(mut self, beta2: f64) -> Self {
+        self.beta2 = beta2;
+        self
+    }
+
+    /// Set or clear the layer-wise learning-rate split for lower decoder layers.
+    #[must_use]
+    pub fn with_lower_layers(mut self, lower_layers: Option<LowerLayers>) -> Self {
+        self.lower_layers = lower_layers;
+        self
+    }
+
+    /// Set or clear the Muon matrix peak learning rate for hybrid Muon+AdamW training.
+    #[must_use]
+    pub fn with_matrix_lr(mut self, matrix_lr: Option<f64>) -> Self {
+        self.matrix_lr = matrix_lr;
+        self
     }
 
     /// Executes or returns validate.
@@ -720,5 +742,37 @@ mod tests {
         assert_eq!(c, 1.0 / (4.0 + 1e-6));
         assert!(clip_coefficient(f64::NAN, 1.0).is_err());
         assert!(clip_coefficient(f64::INFINITY, 1.0).is_err());
+    }
+
+    #[test]
+    fn optimizer_recipe_builders_set_fields() {
+        let base = OptimizerRecipe::adamw(1e-4);
+        assert_eq!(base.lr, 1e-4);
+        assert_eq!(base.beta2, DEFAULT_BETA2);
+        assert_eq!(base.lower_layers, None);
+        assert_eq!(base.matrix_lr, None);
+
+        let split = LowerLayers {
+            n: 8,
+            lr_scale: 0.1,
+        };
+        let built = OptimizerRecipe::adamw(2e-4)
+            .with_beta2(0.95)
+            .with_lower_layers(Some(split))
+            .with_matrix_lr(Some(0.02));
+        assert_eq!(built.lr, 2e-4);
+        assert_eq!(built.beta2, 0.95);
+        assert_eq!(built.lower_layers, Some(split));
+        assert_eq!(built.matrix_lr, Some(0.02));
+        assert!(built.validate().is_ok());
+
+        let hybrid = OptimizerRecipe::hybrid(0.025, 6e-4)
+            .with_beta2(0.98)
+            .with_lower_layers(None)
+            .with_matrix_lr(None);
+        assert_eq!(hybrid.lr, 6e-4);
+        assert_eq!(hybrid.beta2, 0.98);
+        assert_eq!(hybrid.lower_layers, None);
+        assert_eq!(hybrid.matrix_lr, None);
     }
 }

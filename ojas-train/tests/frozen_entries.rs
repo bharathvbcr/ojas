@@ -17,8 +17,8 @@ use ojas_train::step::{
     StepProvider, StorageDtype,
 };
 use ojas_train::trainer::{
-    parameters_digest, CheckpointPolicy, EpochSource, Hooks, NonFinitePolicy, ResumeState,
-    TrainConfig, TrainError, TrainResult, Trainer,
+    parameters_digest, CheckpointPolicy, EpochSource, Hooks, ResumeState, TrainConfig, TrainError,
+    TrainResult, Trainer,
 };
 
 const VOCAB: usize = 8;
@@ -50,26 +50,13 @@ fn with_frozen() -> ToyProvider {
 }
 
 fn config(steps: u64, checkpoint: Option<CheckpointPolicy>) -> TrainConfig {
-    TrainConfig {
-        schedule: LrSchedule::new(LR, steps, 1, LR / 10.0).expect("schedule"),
-        cap: WallClockCap::new(3600.0).expect("cap"),
-        grad_accum: 1,
-        optimizer: OptimizerRecipe {
-            lr: LR,
-            beta2: BETA2,
-            lower_layers: None,
-            matrix_lr: None,
-        },
-        max_grad_norm: 1.0,
-        epoch: 0,
-        epochs: 1,
-        seed: SEED,
-        checkpoint,
-        eta: None,
-        on_nonfinite: NonFinitePolicy::Abort,
-        tokenizer_hash: [0u8; 32],
-        git_sha: [0u8; 20],
-    }
+    TrainConfig::new(
+        LrSchedule::new(LR, steps, 1, LR / 10.0).expect("schedule"),
+        OptimizerRecipe::adamw(LR).with_beta2(BETA2),
+        WallClockCap::new(3600.0).expect("cap"),
+    )
+    .with_seed(SEED)
+    .with_checkpoint(checkpoint)
 }
 
 fn run<P: StepProvider>(
