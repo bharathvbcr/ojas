@@ -45,7 +45,9 @@ pub use external::{
     ExternalMemory,
 };
 pub use generate::{
-    argmax, generate_argmax, DECODER_STEP_PREFILL, DECODER_STEP_SAMPLE, GEN_LOGITS,
+    argmax, check_batch_abi_version, generate_argmax, PooledBatchSession,
+    BATCH_SESSION_ABI_VERSION, DECODER_STEP_PREFILL, DECODER_STEP_SAMPLE, DEFAULT_KV_BLOCK_SIZE,
+    DEFAULT_MAX_CONCURRENT_REQUESTS, GEN_LOGITS,
 };
 pub use load::{
     inspect, resolve_dir_under_root, resolve_under_root, CUDA_REFUSED, DEVICE_CUDA, INLINE_PATH_MAX,

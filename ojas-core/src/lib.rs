@@ -43,6 +43,7 @@ mod ir_cache;
 mod lend;
 mod limits;
 mod op_registry;
+mod paged_kv;
 mod quant;
 mod rng;
 mod rope;
@@ -105,9 +106,10 @@ pub use backend::{
 pub use batch_norm::{BatchNormOut, RunningStats};
 pub use budget::{Budget, BudgetTrimHandler, Reservation, Scratch};
 pub use checkpoint::{
-    prefix_bytes, prefix_bytes_for_version, prefix_bytes_v2, read_prefix, read_prefix_versioned,
-    CheckpointPrefix, CheckpointV1, DataCursor, NamedBlob, OptimizerCheckpoint, CHECKPOINT_MAGIC,
-    CHECKPOINT_VERSION, CHECKPOINT_VERSION_V2,
+    prefix_bytes, prefix_bytes_for_version, prefix_bytes_v2, prefix_bytes_v3, read_prefix,
+    read_prefix_versioned, CheckpointPrefix, CheckpointV1, DataCursor, NamedBlob,
+    OptimizerCheckpoint, CHECKPOINT_MAGIC, CHECKPOINT_VERSION, CHECKPOINT_VERSION_V2,
+    CHECKPOINT_VERSION_V3,
 };
 pub use collective::{BackendCollective, ReduceOp};
 pub use dtype::{
@@ -145,11 +147,17 @@ pub use op_registry::{
     validate_tensor_finite, BridgeContext, BridgeOutput, Conv3dParams, LossReduction, OpKind,
     OpRegistry, OpSpec, RnnNonlinearity, VendorBridge,
 };
+pub use paged_kv::{
+    pack_q8_head, q8_words_per_head, unpack_q8_head, BlockTable, KvBlockPool, KvPageDType,
+};
 pub use quant::{
     dequantize_affine_bf16, dequantize_affine_bf16_tensors, dequantize_fp8_bf16,
-    dequantize_fp8_bf16_tensors, quantize_affine, quantize_fp8_e4m3, AffineBits, AffineGeometry,
+    dequantize_fp8_bf16_tensors, dequantize_q4_k_block, dequantize_q6_k_block,
+    dequantize_scheme_row_f32, f16_bits_to_f32, f32_to_f16_bits, q4_k_scale_min, quantize_affine,
+    quantize_fp8_e4m3, quantize_q4_k_block, quantize_q6_k_block, AffineBits, AffineGeometry,
     AffineQuantized, AffineSpec, Fp8Geometry, Fp8Quantized, Fp8Spec, PlacedAffine, PlacedFp8,
-    AFFINE_GROUP_SIZE, AFFINE_GROUP_SIZES, AFFINE_ORACLE_MLX_VERSION, AFFINE_QUANTISER_ID,
+    PlacedQuantizedWeight, QuantScheme, QuantizedWeight, AFFINE_GROUP_SIZE, AFFINE_GROUP_SIZES,
+    AFFINE_ORACLE_MLX_VERSION, AFFINE_QUANTISER_ID, Q4_K_BLOCK_BYTES, Q6_K_BLOCK_BYTES, QK_K,
 };
 pub use rng::SplitMix64;
 pub use rope::{
