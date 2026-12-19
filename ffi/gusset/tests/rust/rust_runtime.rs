@@ -414,16 +414,25 @@ fn submit_validates_inline_input_before_building_a_slice() {
 }
 
 /// Bounded concurrency only rules out a full completion pipe if the pipe holds
-/// `pool_size` tickets. Linux hands out one-page pipes (512 tickets) under
-/// `pipe-user-pages-soft` pressure; open now grows the pipe to fit.
+/// `pool_size` tickets. Linux hands out one-page pipes (512 tickets on 4 KiB
+/// pages) under `pipe-user-pages-soft` pressure; open now grows the pipe to fit.
+/// On 64 KiB pages (aarch64 kernels such as `-64k`) one page already holds 8192
+/// tickets, more than `MAX_POOL_SIZE`, so no pipe is too small: the test then
+/// opens the largest pool on a one-page pipe and checks it fits without growth.
 #[cfg(target_os = "linux")]
 #[test]
 fn open_grows_a_one_page_completion_pipe_to_fit_the_pool() {
     let (r, w) = make_pipe();
     let page = unsafe { libc::fcntl(w, libc::F_SETPIPE_SZ, 4096) };
     assert!(page >= 4096, "could not shrink the test pipe");
-    let pool = (page as usize / 8) + 8;
-    assert!(pool <= MAX_POOL_SIZE);
+    let pool = ((page as usize / 8) + 8).min(MAX_POOL_SIZE);
+    if pool * 8 <= page as usize {
+        eprintln!(
+            "one {page}-byte pipe page already holds {} tickets, over MAX_POOL_SIZE \
+             {MAX_POOL_SIZE}: the growth path is unreachable here, only the fit is checked",
+            page / 8
+        );
+    }
     let h = match Handle::open(pool as u32, w) {
         Ok(h) => h,
         Err(e) => panic!("open: {e}"),

@@ -429,6 +429,19 @@ fn invoke_op<B: Backend + ?Sized>(
             .cached_attention_forward_with_bias(dev_t, dev_t, dev_t, 1, None, None, false)
             .map(|_| ()),
         "kv_cache_write" => b.kv_cache_write(&mut m, dev_t, 0),
+        "paged_kv_write" => b.paged_kv_write(&mut m, dev_t, dev_t, 1, ojas_core::KvPageDType::F32),
+        "paged_kv_attention_forward" => b
+            .paged_kv_attention_forward(
+                dev_t,
+                dev_t,
+                dev_t,
+                dev_t,
+                dev_t,
+                1,
+                ojas_core::KvPageDType::F32,
+                None,
+            )
+            .map(|_| ()),
         "paged_kv_cache_write" => b.paged_kv_cache_write(&mut m, dev_t, dev_t),
         "paged_kv_copy_blocks" => b.paged_kv_copy_blocks(&mut m, dev_t),
         "paged_attention_forward" => b
@@ -456,6 +469,20 @@ fn invoke_op<B: Backend + ?Sized>(
                 let dy = dy.expect("quant_operands(.., true) makes a gradient");
                 b.linear_q_backward_input(&x, &packed, &scales, &biases, AffineSpec::q8(), &dy)
                     .map(|_| ())
+            })
+        }
+        "linear_quant_forward" => {
+            quant_operands(b, false).and_then(|(x, packed, scales, biases, _)| {
+                b.linear_quant_forward(
+                    &x,
+                    &packed,
+                    Some(&scales),
+                    Some(&biases),
+                    ojas_core::QuantScheme::Affine(AffineSpec::q8()),
+                    1,
+                    64,
+                )
+                .map(|_| ())
             })
         }
         "argmax_rows" => b.argmax_rows(dev_t).map(|_| ()),

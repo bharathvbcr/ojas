@@ -1653,9 +1653,17 @@ fn assert_non_contiguous_view_reports_validator_error<B: Backend + ?Sized>(g: &B
     let want = format!("{:?}", mul_forward_dims(&transposed, &y).unwrap_err());
     let got = format!("{:?}", g.mul_forward(&transposed, &y).unwrap_err());
     assert_eq!(got, want);
-    // Well formed, it is refused for the layout, as before.
-    let z = g.upload(&f(&[3, 2])).unwrap();
-    match g.mul_forward(&transposed, &z) {
+    // For a contiguous-only op (linear_forward), a malformed call still reports
+    // the validator error first, and a well-formed call is refused for layout.
+    let w_bad = g.upload(&f(&[4, 5])).unwrap();
+    let want = format!(
+        "{:?}",
+        linear_forward_dims(&transposed, &w_bad).unwrap_err()
+    );
+    let got = format!("{:?}", g.linear_forward(&transposed, &w_bad).unwrap_err());
+    assert_eq!(got, want);
+    let w_ok = g.upload(&f(&[4, 2])).unwrap();
+    match g.linear_forward(&transposed, &w_ok) {
         Err(OjasError::Shape { detail, .. }) => {
             assert_eq!(detail, "non-contiguous view is not supported")
         }

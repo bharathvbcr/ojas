@@ -6,7 +6,9 @@
 //! buffers to `budget`, and produces bit-identical results across thread
 //! counts under [`ojas_core::Numerics::Exact`].
 
-use ojas_core::shapes::{BroadcastDims, CeDims, ReduceDims, RmsDims};
+use ojas_core::shapes::{
+    BroadcastDims, CeDims, ReduceDims, RmsDims, StridedBroadcastDims, StridedUnaryDims,
+};
 use ojas_core::{
     exp_exact, exp_f64, ln_exact, ln_f64, log1p_f64, mix_seed_stream, pow_exact,
     splitmix64_counter, Budget, LossReduction, OjasError, Scratch, Tensor,
@@ -15,9 +17,86 @@ use ojas_core::{
 use crate::encoder_ops::Operand;
 use crate::pool::scoped;
 use crate::pool::Exec;
-use crate::validate::{nonfinite, product, scanned_f32, shape};
+use crate::validate::{nonfinite, product, scanned_f32, shape, StridedStorage};
 
 const CHUNK: usize = 1 << 14;
+
+/// Zero-copy strided unary map over an `F32` or `F16` tensor (possibly
+/// non-contiguous). Checks input and output finiteness and preserves
+/// `Numerics::Exact` determinism across thread counts.
+pub(crate) fn strided_unary_map(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    dims: &StridedUnaryDims,
+    input: &Tensor,
+    f: impl Fn(f32) -> f32 + Sync,
+) -> Result<Tensor, OjasError> {
+    let storage = StridedStorage::open(op, input)?;
+    let n = dims.elems;
+    let rank = dims.shape.len();
+    let mut out = Scratch::<f32>::try_alloc(n, budget)?;
+    scoped::chunks_into_n(exec, [out.as_mut_slice()], n, [1], CHUNK, |range, [dst]| {
+        for (j, slot) in dst.iter_mut().enumerate() {
+            let mut rem = range.start + j;
+            let mut rel = 0usize;
+            for axis in (0..rank).rev() {
+                let dim = dims.shape[axis];
+                let coord = rem % dim;
+                rem /= dim;
+                rel += coord * dims.strides[axis];
+            }
+            let x = storage.get(rel);
+            if !x.is_finite() {
+                return Err(nonfinite(op));
+            }
+            *slot = f(x);
+        }
+        Ok(())
+    })?;
+    scanned_f32(op, exec, out, &dims.shape)
+}
+
+/// Zero-copy strided/broadcasted binary map over two `F32` or `F16` tensors.
+/// Checks input and output finiteness and preserves `Numerics::Exact`
+/// determinism across thread counts.
+pub(crate) fn strided_binary_map(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    dims: &StridedBroadcastDims,
+    a: &Tensor,
+    b: &Tensor,
+    f: impl Fn(f32, f32) -> f32 + Sync,
+) -> Result<Tensor, OjasError> {
+    let sa = StridedStorage::open(op, a)?;
+    let sb = StridedStorage::open(op, b)?;
+    let n = dims.out_elems;
+    let rank = dims.out_shape.len();
+    let mut out = Scratch::<f32>::try_alloc(n, budget)?;
+    scoped::chunks_into_n(exec, [out.as_mut_slice()], n, [1], CHUNK, |range, [dst]| {
+        for (j, slot) in dst.iter_mut().enumerate() {
+            let mut rem = range.start + j;
+            let mut a_rel = 0usize;
+            let mut b_rel = 0usize;
+            for axis in (0..rank).rev() {
+                let dim = dims.out_shape[axis];
+                let coord = rem % dim;
+                rem /= dim;
+                a_rel += coord * dims.a_strides[axis];
+                b_rel += coord * dims.b_strides[axis];
+            }
+            let x = sa.get(a_rel);
+            let y = sb.get(b_rel);
+            if !x.is_finite() || !y.is_finite() {
+                return Err(nonfinite(op));
+            }
+            *slot = f(x, y);
+        }
+        Ok(())
+    })?;
+    scanned_f32(op, exec, out, &dims.out_shape)
+}
 
 /// Run a per-element unary function across chunks, checking output finiteness.
 fn unary_map(
@@ -475,6 +554,106 @@ pub(crate) fn huber_loss_backward(
         };
         (g * inv_n) as f32
     })
+}
+
+/// Zero-copy strided + broadcasted binary backward pass.
+///
+/// Accumulates gradients into contiguous `F32` outputs matching `a.shape()` and
+/// `b.shape()` in ascending output-element order so `Numerics::Exact` remains
+/// bit-for-bit deterministic across thread counts.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn strided_binary_backward<F>(
+    op: &'static str,
+    budget: &Budget,
+    dims: &ojas_core::shapes::StridedBroadcastDims,
+    a: &Tensor,
+    b: &Tensor,
+    grad_output: &Tensor,
+    f: F,
+) -> Result<(Tensor, Tensor), OjasError>
+where
+    F: Fn(f32, f32, f32) -> (f32, f32),
+{
+    let sa = crate::validate::StridedStorage::open(op, a)?;
+    let sb = crate::validate::StridedStorage::open(op, b)?;
+    let sg = crate::validate::StridedStorage::open(op, grad_output)?;
+
+    // Validate finiteness of all accessed elements up front.
+    let rank = dims.out_shape.len();
+    let mut out_strides = vec![1usize; rank];
+    for axis in (0..rank).rev() {
+        if axis + 1 < rank {
+            out_strides[axis] = out_strides[axis + 1] * dims.out_shape[axis + 1];
+        }
+    }
+    let g_strides = grad_output.strides();
+
+    let a_elems: usize = a.shape().iter().product();
+    let b_elems: usize = b.shape().iter().product();
+    let a_rank = a.shape().len();
+    let b_rank = b.shape().len();
+    let mut a_contig = vec![1usize; a_rank];
+    for axis in (0..a_rank).rev() {
+        if axis + 1 < a_rank {
+            a_contig[axis] = a_contig[axis + 1] * a.shape()[axis + 1];
+        }
+    }
+    let mut b_contig = vec![1usize; b_rank];
+    for axis in (0..b_rank).rev() {
+        if axis + 1 < b_rank {
+            b_contig[axis] = b_contig[axis + 1] * b.shape()[axis + 1];
+        }
+    }
+
+    let mut ga_scratch = ojas_core::Scratch::<f32>::try_alloc(a_elems, budget)?;
+    let mut gb_scratch = ojas_core::Scratch::<f32>::try_alloc(b_elems, budget)?;
+    let ga_buf = ga_scratch.as_mut_slice();
+    let gb_buf = gb_scratch.as_mut_slice();
+
+    for flat in 0..dims.out_elems {
+        let mut rem = flat;
+        let mut ia = 0usize;
+        let mut ib = 0usize;
+        let mut ig = 0usize;
+        let mut oa = 0usize;
+        let mut ob = 0usize;
+        for axis in 0..rank {
+            let coord = rem / out_strides[axis];
+            rem %= out_strides[axis];
+            ia += coord * dims.a_strides[axis];
+            ib += coord * dims.b_strides[axis];
+            ig += coord * g_strides[axis];
+            if axis >= rank - a_rank {
+                let ak = axis - (rank - a_rank);
+                if a.shape()[ak] != 1 {
+                    oa += coord * a_contig[ak];
+                }
+            }
+            if axis >= rank - b_rank {
+                let bk = axis - (rank - b_rank);
+                if b.shape()[bk] != 1 {
+                    ob += coord * b_contig[bk];
+                }
+            }
+        }
+        let av = sa.get(ia);
+        let bv = sb.get(ib);
+        let gv = sg.get(ig);
+        if !av.is_finite() || !bv.is_finite() || !gv.is_finite() {
+            return Err(nonfinite(op));
+        }
+        let (da, db) = f(av, bv, gv);
+        ga_buf[oa] += da;
+        gb_buf[ob] += db;
+    }
+
+    if ga_buf.iter().any(|v| !v.is_finite()) || gb_buf.iter().any(|v| !v.is_finite()) {
+        return Err(nonfinite(op));
+    }
+
+    let ga = Tensor::from_scratch(ga_scratch, a.shape())?;
+    let gb = Tensor::from_scratch(gb_scratch, b.shape())?;
+    Ok((ga, gb))
 }
 
 pub(crate) fn abs_forward(
