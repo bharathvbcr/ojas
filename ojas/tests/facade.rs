@@ -377,3 +377,12 @@ fn facade_prelude_dataloader_workflow() {
     assert_eq!(bx.shape(), &[2, 2]);
     assert_eq!(by.shape(), &[2]);
 }
+
+/// The crates.io name `ojas` is held by an unrelated crate, so this package publishes as
+/// `ojas-ml`; its library keeps the name `ojas` (the `[lib] name` in `ojas/Cargo.toml`),
+/// which is why this test file reaches it as `ojas::`.
+#[test]
+fn the_umbrella_publishes_as_ojas_ml_with_library_name_ojas() {
+    assert_eq!(env!("CARGO_PKG_NAME"), "ojas-ml");
+    let _ = std::any::type_name::<ojas::GptTrainConfig>();
+}
