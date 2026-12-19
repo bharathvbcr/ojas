@@ -60,6 +60,10 @@ jobs:
         run: |
           ./scripts/check_bce_exact_math_test.sh
           ./scripts/check_bce_exact_math.sh
+      - name: Workflow GPU and OIDC gates
+        run: |
+          ./scripts/check_workflow_gates_test.sh
+          ./scripts/check_workflow_gates.sh
       - name: Deny policy merger self-test
         run: ./ci/merge_deny_test.sh
       - name: fmt
@@ -190,6 +194,11 @@ jobs:
       - name: bench charts are generated from bench/results
         if: runner.os == 'Linux'
         run: go run scripts/benchreport/main.go plots -check
+      - name: benchmark doc provenance gate
+        if: runner.os == 'Linux'
+        run: |
+          go test scripts/benchreport/main.go scripts/benchreport/main_test.go
+          go run scripts/benchreport/main.go check-docs
       - name: Build libgusset.a (debug, the profile go/*.pc link)
         run: cargo build -p ojas-gusset-engine
       - name: go test
@@ -269,7 +278,8 @@ jobs:
   # ---------------------------------------------------------------------------
   provision-metal-gpu:
     name: provision ephemeral Apple Silicon Metal 4 runner
-    if: ${{ vars.EPHEMERAL_METAL_RUNNER_ENABLED == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'run-gpu'))) }}
+    if: ${{ vars.EPHEMERAL_METAL_RUNNER_ENABLED == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'run-gpu'))) }}
+    environment: gpu-runners
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -325,7 +335,7 @@ jobs:
   macos-metal-gpu:
     name: macos Metal 4 GPU suite (ephemeral Apple Silicon)
     needs: provision-metal-gpu
-    if: ${{ vars.EPHEMERAL_METAL_RUNNER_ENABLED == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'run-gpu'))) }}
+    if: ${{ vars.EPHEMERAL_METAL_RUNNER_ENABLED == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'run-gpu'))) }}
     runs-on: ${{ needs.provision-metal-gpu.outputs.runner_label }}
     timeout-minutes: 90
     permissions:
@@ -376,7 +386,7 @@ jobs:
   teardown-metal-gpu:
     name: teardown ephemeral Apple Silicon Metal 4 runner
     needs: [provision-metal-gpu, macos-metal-gpu]
-    if: ${{ always() && needs.provision-metal-gpu.outputs.instance_id != '' }}
+    if: ${{ always() && needs.provision-metal-gpu.outputs.instance_id != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -412,7 +422,8 @@ jobs:
   # ---------------------------------------------------------------------------
   provision-rocm-gpu:
     name: provision ephemeral AMD ROCm GPU runner
-    if: ${{ vars.EPHEMERAL_ROCM_RUNNER_ENABLED == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'run-gpu'))) }}
+    if: ${{ vars.EPHEMERAL_ROCM_RUNNER_ENABLED == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'run-gpu'))) }}
+    environment: gpu-runners
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -468,7 +479,7 @@ jobs:
   rocm-hip-gpu:
     name: AMD ROCm HIP device suite (ephemeral ROCm GPU)
     needs: provision-rocm-gpu
-    if: ${{ vars.EPHEMERAL_ROCM_RUNNER_ENABLED == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'run-gpu'))) }}
+    if: ${{ vars.EPHEMERAL_ROCM_RUNNER_ENABLED == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'run-gpu'))) }}
     runs-on: ${{ needs.provision-rocm-gpu.outputs.runner_label }}
     timeout-minutes: 45
     permissions:
@@ -519,7 +530,7 @@ jobs:
   teardown-rocm-gpu:
     name: teardown ephemeral AMD ROCm GPU runner
     needs: [provision-rocm-gpu, rocm-hip-gpu]
-    if: ${{ always() && needs.provision-rocm-gpu.outputs.instance_id != '' }}
+    if: ${{ always() && needs.provision-rocm-gpu.outputs.instance_id != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

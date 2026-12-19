@@ -270,6 +270,8 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
         "rope_interleaved_backward" => b.rope_interleaved_backward(&t, &t, &t).map(|_| ()),
         "silu_forward" => b.silu_forward(&t).map(|_| ()),
         "silu_backward" => b.silu_backward(&t, &t).map(|_| ()),
+        "swiglu_forward" => b.swiglu_forward(&t, &t).map(|_| ()),
+        "swiglu_backward" => b.swiglu_backward(&t, &t, &t).map(|_| ()),
         "mul_forward" => b.mul_forward(&t, &t).map(|_| ()),
         "mul_backward" => b.mul_backward(&t, &t, &t).map(|_| ()),
         "residual_add_forward" => b.residual_add_forward(&t, &t).map(|_| ()),
@@ -388,6 +390,12 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
         "reduce_min_backward" => b.reduce_min_backward(&t, &t, 0).map(|_| ()),
         "log_softmax_forward" => b.log_softmax_forward(&t).map(|_| ()),
         "log_softmax_backward" => b.log_softmax_backward(&t, &t).map(|_| ()),
+        "softplus_forward" => b.softplus_forward(&t).map(|_| ()),
+        "softplus_backward" => b.softplus_backward(&t, &t).map(|_| ()),
+        "sequence_log_probs_forward" => b.sequence_log_probs_forward(&t, &t, None).map(|_| ()),
+        "sequence_log_probs_backward" => {
+            b.sequence_log_probs_backward(&t, &t, &t, None).map(|_| ())
+        }
         "matmul_forward" => b.matmul_forward(&t, &t).map(|_| ()),
         "matmul_backward" => b.matmul_backward(&t, &t, &t).map(|_| ()),
         "bce_loss_forward" => b.bce_loss_forward(&t, &t).map(|_| ()),
@@ -406,6 +414,8 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
         "bce_with_logits_with_opts_backward" => b
             .bce_with_logits_with_opts_backward(&t, &t, None, ojas_core::BceOpts::default())
             .map(|_| ()),
+        "log_sigmoid_forward" => b.log_sigmoid_forward(&t).map(|_| ()),
+        "log_sigmoid_backward" => b.log_sigmoid_backward(&t, &t).map(|_| ()),
         "kl_div_forward" => b.kl_div_forward(&t, &t).map(|_| ()),
         "kl_div_backward" => b.kl_div_backward(&t, &t).map(|_| ()),
         "nll_loss_forward" => b.nll_loss_forward(&t, &t, None).map(|_| ()),
@@ -421,6 +431,9 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
             )
             .map(|_| ()),
         "cached_attention_forward" => b.cached_attention_forward(&t, &t, &t, 1, None).map(|_| ()),
+        "cached_attention_masked_forward" => b
+            .cached_attention_masked_forward(&t, &t, &t, 1, None, None)
+            .map(|_| ()),
         "cached_attention_forward_with_bias" => b
             .cached_attention_forward_with_bias(&t, &t, &t, 1, None, None, false)
             .map(|_| ()),

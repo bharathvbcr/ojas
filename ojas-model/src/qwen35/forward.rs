@@ -250,6 +250,36 @@ pub struct Qwen35Norms<V> {
     pub final_norm: V,
 }
 
+/// Form every RMSNorm weight once on `g`: `1 + w` when
+/// `zero_centered_rmsnorm` is `true` (Qwen 3.5), or plain `w` otherwise
+/// (Qwen 3 dense).
+pub fn precompute_norms_for_spec<G: Graph>(
+    g: &mut G,
+    spec: &Qwen35Spec,
+    params: &Qwen35Params<G::V, FrozenWeight<G::V>>,
+    tables: &Qwen35Tables,
+) -> Result<Qwen35Norms<G::V>, OjasError> {
+    if !spec.zero_centered_rmsnorm {
+        let mut layers = Vec::with_capacity(params.layers.len());
+        for l in &params.layers {
+            let qk = match &l.mixer {
+                MixerParams::Attention(m) => Some((m.q_norm.clone(), m.k_norm.clone())),
+                MixerParams::GatedDeltaNet(_) => None,
+            };
+            layers.push(Qwen35LayerNorms {
+                input: l.input_norm.clone(),
+                post: l.post_norm.clone(),
+                qk,
+            });
+        }
+        return Ok(Qwen35Norms {
+            layers,
+            final_norm: params.norm.clone(),
+        });
+    }
+    precompute_norms(g, params, tables)
+}
+
 /// Form every `1 + w` RMSNorm weight once on `g`.
 pub fn precompute_norms<G: Graph>(
     g: &mut G,
@@ -1079,7 +1109,17 @@ pub fn forward_loss_lora_base<G: Graph>(
     let rows = batch * seq;
     let h = g.reshape(&h, &[rows, spec.hidden])?;
     let targets = targets.reshape(&[rows])?;
-    g.lin_ce(&h, &params.embed, &targets, ignore, chunk)
+    let head = match (&params.lm_head, spec.tie_word_embeddings) {
+        (Some(w), false) => w,
+        (None, true) => &params.embed,
+        _ => {
+            return Err(shape(
+                OP,
+                "lm_head presence disagrees with spec.tie_word_embeddings".into(),
+            ))
+        }
+    };
+    g.lin_ce(&h, head, &targets, ignore, chunk)
 }
 
 /// The tower to the final norm: transformers' `Qwen3_5TextModel` output,
@@ -1396,7 +1436,17 @@ pub fn forward_loss_packed_lora_base<G: Graph>(
     let rows = batch * seq;
     let h = g.reshape(&h, &[rows, spec.hidden])?;
     let targets = targets.reshape(&[rows])?;
-    g.lin_ce(&h, &params.embed, &targets, ignore, chunk)
+    let head = match (&params.lm_head, spec.tie_word_embeddings) {
+        (Some(w), false) => w,
+        (None, true) => &params.embed,
+        _ => {
+            return Err(shape(
+                OP,
+                "lm_head presence disagrees with spec.tie_word_embeddings".into(),
+            ))
+        }
+    };
+    g.lin_ce(&h, head, &targets, ignore, chunk)
 }
 
 /// The one implementation behind [`forward_hidden_lora`] and
@@ -1492,7 +1542,7 @@ fn tower<G: Graph>(
     };
     // Every `1 + w` before any layer: a checkpointed segment refuses a leaf
     // recorded inside it, and the ones are leaves on a tape.
-    let norms = precompute_norms(g, params, tables)?;
+    let norms = precompute_norms_for_spec(g, spec, params, tables)?;
 
     let mut x = g.embedding(&params.embed, ids)?;
     let dims = Dims {
@@ -2156,10 +2206,21 @@ fn attention_with<G: Graph>(
     let v = head(&m.wv, vs, v_down.as_ref(), 0, spec.kv_heads, None)?;
     let a = attend(g, &q, &k, &v)?;
     let a = g.reshape(&a, &[b, t, spec.q_heads * hd])?;
-    let gate = base_linear(g, h, &m.wgate)?;
-    let gate = add_lora(g, lc, qs, q_down.as_ref(), 1, gate)?;
-    let gate = g.sigmoid(&gate)?;
-    let a = g.mul(&a, &gate)?;
+    let a = match (&m.wgate, spec.attn_output_gate) {
+        (Some(wgate), true) => {
+            let gate = base_linear(g, h, wgate)?;
+            let gate = add_lora(g, lc, qs, q_down.as_ref(), 1, gate)?;
+            let gate = g.sigmoid(&gate)?;
+            g.mul(&a, &gate)?
+        }
+        (None, false) => a,
+        _ => {
+            return Err(shape(
+                "qwen35::attention",
+                "attention wgate presence disagrees with spec.attn_output_gate".into(),
+            ))
+        }
+    };
     let y = base_linear(g, &a, &m.wo)?;
     let o_down = site_down(g, os, om, &a)?;
     add_lora(g, lc, os, o_down.as_ref(), 0, y)
@@ -2189,6 +2250,9 @@ mod tests {
             eps: 1e-6,
             max_positions: Some(64),
             reserved_token_ids: Vec::new(),
+            attn_output_gate: true,
+            tie_word_embeddings: true,
+            zero_centered_rmsnorm: true,
         };
         let backend = CpuBackend::new(Budget::new(1 << 24));
         let host = Qwen35Tables::new(&spec, 13, backend.budget()).unwrap();
@@ -2210,6 +2274,506 @@ mod tests {
                     .iter()
                     .map(|v| v.to_bits())
                     .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    /// Independent f64 reference implementation of `Qwen3ForCausalLM` math:
+    /// plain `w` RMSNorm (NOT `1 + w`), QK-norm, full RoPE, GQA without output
+    /// gate, SwiGLU MLP, and untied `lm_head` projection + mean cross-entropy.
+    #[allow(clippy::too_many_arguments)]
+    fn ref_qwen3_dense_loss(
+        spec: &Qwen35Spec,
+        embed: &[f64],
+        lm_head: &[f64],
+        norm_w: &[f64],
+        layer_in_norm: &[f64],
+        layer_post_norm: &[f64],
+        wq: &[f64],
+        wk: &[f64],
+        wv: &[f64],
+        wo: &[f64],
+        q_norm: &[f64],
+        k_norm: &[f64],
+        w_gate: &[f64],
+        w_up: &[f64],
+        w_down: &[f64],
+        ids: &[u32],
+        targets: &[u32],
+    ) -> (Vec<f64>, f64) {
+        let t = ids.len();
+        let d = spec.hidden;
+        let inter = spec.intermediate;
+        let qh = spec.q_heads;
+        let kvh = spec.kv_heads;
+        let hd = spec.head_dim;
+        let eps = f64::from(spec.eps);
+
+        let rmsnorm = |x: &[f64], w: &[f64], dim: usize| -> Vec<f64> {
+            let rows = x.len() / dim;
+            let mut out = vec![0.0; x.len()];
+            for r in 0..rows {
+                let row = &x[r * dim..(r + 1) * dim];
+                let mean_sq = row.iter().map(|v| v * v).sum::<f64>() / dim as f64;
+                let inv = 1.0 / (mean_sq + eps).sqrt();
+                for c in 0..dim {
+                    out[r * dim + c] = row[c] * inv * w[c];
+                }
+            }
+            out
+        };
+        let matmul_nt = |x: &[f64], w: &[f64], m: usize, n: usize, k: usize| -> Vec<f64> {
+            let mut out = vec![0.0; m * n];
+            for i in 0..m {
+                for j in 0..n {
+                    let mut acc = 0.0;
+                    for p in 0..k {
+                        acc += x[i * k + p] * w[j * k + p];
+                    }
+                    out[i * n + j] = acc;
+                }
+            }
+            out
+        };
+
+        // 1. Token embedding
+        let mut h = vec![0.0; t * d];
+        for (pos, &tok) in ids.iter().enumerate() {
+            let src = tok as usize * d;
+            h[pos * d..(pos + 1) * d].copy_from_slice(&embed[src..src + d]);
+        }
+
+        // 2. Single dense attention + SwiGLU layer
+        let xn = rmsnorm(&h, layer_in_norm, d);
+        let q_flat = matmul_nt(&xn, wq, t, qh * hd, d);
+        let k_flat = matmul_nt(&xn, wk, t, kvh * hd, d);
+        let v_flat = matmul_nt(&xn, wv, t, kvh * hd, d);
+
+        let mut q = rmsnorm(&q_flat, q_norm, hd);
+        let mut k = rmsnorm(&k_flat, k_norm, hd);
+
+        // Full RoPE (half-rotated pairs)
+        let half = hd / 2;
+        for pos in 0..t {
+            for head in 0..qh {
+                let base = (pos * qh + head) * hd;
+                for i in 0..half {
+                    let freq = spec.rope_theta.powf(-(2.0 * i as f64) / hd as f64);
+                    let ang = pos as f64 * freq;
+                    let (s, c) = ang.sin_cos();
+                    let x0 = q[base + i];
+                    let x1 = q[base + half + i];
+                    q[base + i] = x0 * c - x1 * s;
+                    q[base + half + i] = x1 * c + x0 * s;
+                }
+            }
+            for head in 0..kvh {
+                let base = (pos * kvh + head) * hd;
+                for i in 0..half {
+                    let freq = spec.rope_theta.powf(-(2.0 * i as f64) / hd as f64);
+                    let ang = pos as f64 * freq;
+                    let (s, c) = ang.sin_cos();
+                    let x0 = k[base + i];
+                    let x1 = k[base + half + i];
+                    k[base + i] = x0 * c - x1 * s;
+                    k[base + half + i] = x1 * c + x0 * s;
+                }
+            }
+        }
+
+        // Causal GQA attention (NO output gate)
+        let group = qh / kvh;
+        let scale = 1.0 / (hd as f64).sqrt();
+        let mut attn_out = vec![0.0; t * qh * hd];
+        for head in 0..qh {
+            let kv_head = head / group;
+            for i in 0..t {
+                let mut scores = vec![0.0; i + 1];
+                let mut max_s = f64::NEG_INFINITY;
+                for j in 0..=i {
+                    let mut dot = 0.0;
+                    for p in 0..hd {
+                        dot += q[(i * qh + head) * hd + p] * k[(j * kvh + kv_head) * hd + p];
+                    }
+                    let s = dot * scale;
+                    scores[j] = s;
+                    if s > max_s {
+                        max_s = s;
+                    }
+                }
+                let mut denom = 0.0;
+                for s in &mut scores {
+                    *s = (*s - max_s).exp();
+                    denom += *s;
+                }
+                for j in 0..=i {
+                    let prob = scores[j] / denom;
+                    for p in 0..hd {
+                        attn_out[(i * qh + head) * hd + p] +=
+                            prob * v_flat[(j * kvh + kv_head) * hd + p];
+                    }
+                }
+            }
+        }
+
+        let proj = matmul_nt(&attn_out, wo, t, d, qh * hd);
+        for i in 0..t * d {
+            h[i] += proj[i];
+        }
+
+        // SwiGLU MLP
+        let pn = rmsnorm(&h, layer_post_norm, d);
+        let g = matmul_nt(&pn, w_gate, t, inter, d);
+        let u = matmul_nt(&pn, w_up, t, inter, d);
+        let mut act = vec![0.0; t * inter];
+        for i in 0..t * inter {
+            let sig = 1.0 / (1.0 + (-g[i]).exp());
+            act[i] = g[i] * sig * u[i];
+        }
+        let down = matmul_nt(&act, w_down, t, d, inter);
+        for i in 0..t * d {
+            h[i] += down[i];
+        }
+
+        // 3. Final RMSNorm (plain w) + untied lm_head logits + mean CE
+        let hf = rmsnorm(&h, norm_w, d);
+        let logits = matmul_nt(&hf, lm_head, t, spec.vocab, d);
+        let mut loss = 0.0;
+        for pos in 0..t {
+            let row = &logits[pos * spec.vocab..(pos + 1) * spec.vocab];
+            let m = row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let lse = m + row.iter().map(|v| (v - m).exp()).sum::<f64>().ln();
+            loss += lse - row[targets[pos] as usize];
+        }
+        (logits, loss / t as f64)
+    }
+
+    #[test]
+    fn qwen3_dense_forward_and_backward_match_independent_f64_reference() {
+        use crate::qwen35::params::{AttnParams, LayerParams, MixerParams, Qwen35Params};
+        use ojas_autograd::Tape;
+        use ojas_core::Numerics;
+
+        let spec = Qwen35Spec {
+            vocab: 11,
+            hidden: 8,
+            intermediate: 12,
+            layers: vec![crate::qwen35::spec::Qwen35Mixer::Attention],
+            q_heads: 4,
+            kv_heads: 2,
+            head_dim: 4,
+            rotary_dim: 4,
+            rope_theta: 1_000_000.0,
+            gdn_heads: 0,
+            gdn_key_dim: 0,
+            gdn_value_dim: 0,
+            conv_width: 0,
+            eps: 1e-6,
+            max_positions: Some(32),
+            reserved_token_ids: Vec::new(),
+            attn_output_gate: false,
+            tie_word_embeddings: false,
+            zero_centered_rmsnorm: false,
+        };
+        assert!(spec.is_pure_dense());
+        spec.validate().unwrap();
+
+        let budget = Budget::new(1 << 24);
+        let mut seed = 0x517cc1b727220a95u64;
+        let mut mk = |shape: &[usize], scale: f32, bias: f32| -> (Tensor, Vec<f64>) {
+            let n: usize = shape.iter().product();
+            let mut f32s = Vec::with_capacity(n);
+            let mut f64s = Vec::with_capacity(n);
+            for _ in 0..n {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let u = ((seed >> 33) as f64) / ((1u64 << 31) as f64) * 2.0 - 1.0;
+                let v = (u as f32) * scale + bias;
+                f32s.push(v);
+                f64s.push(f64::from(v));
+            }
+            (Tensor::from_f32(&f32s, shape, &budget).unwrap(), f64s)
+        };
+
+        let (embed_t, embed_f) = mk(&[spec.vocab, spec.hidden], 0.2, 0.0);
+        let (lm_head_t, lm_head_f) = mk(&[spec.vocab, spec.hidden], 0.2, 0.0);
+        let (norm_t, norm_f) = mk(&[spec.hidden], 0.15, 0.9);
+        let (in_norm_t, in_norm_f) = mk(&[spec.hidden], 0.15, 0.95);
+        let (post_norm_t, post_norm_f) = mk(&[spec.hidden], 0.15, 1.05);
+        let (wq_t, wq_f) = mk(&[spec.q_heads * spec.head_dim, spec.hidden], 0.2, 0.0);
+        let (wk_t, wk_f) = mk(&[spec.kv_heads * spec.head_dim, spec.hidden], 0.2, 0.0);
+        let (wv_t, wv_f) = mk(&[spec.kv_heads * spec.head_dim, spec.hidden], 0.2, 0.0);
+        let (wo_t, wo_f) = mk(&[spec.hidden, spec.q_heads * spec.head_dim], 0.2, 0.0);
+        let (q_norm_t, q_norm_f) = mk(&[spec.head_dim], 0.15, 0.85);
+        let (k_norm_t, k_norm_f) = mk(&[spec.head_dim], 0.15, 1.1);
+        let (gate_t, gate_f) = mk(&[spec.intermediate, spec.hidden], 0.2, 0.0);
+        let (up_t, up_f) = mk(&[spec.intermediate, spec.hidden], 0.2, 0.0);
+        let (down_t, down_f) = mk(&[spec.hidden, spec.intermediate], 0.2, 0.0);
+
+        let params = Qwen35Params {
+            embed: embed_t,
+            lm_head: Some(lm_head_t),
+            layers: vec![LayerParams {
+                input_norm: in_norm_t,
+                mixer: MixerParams::Attention(AttnParams {
+                    wq: wq_t,
+                    wgate: None,
+                    wk: wk_t,
+                    wv: wv_t,
+                    q_norm: q_norm_t,
+                    k_norm: k_norm_t,
+                    wo: wo_t,
+                }),
+                post_norm: post_norm_t,
+                gate: gate_t,
+                up: up_t,
+                down: down_t,
+            }],
+            norm: norm_t,
+        };
+
+        let ids_vec = [2u32, 7, 1, 9];
+        let tgt_vec = [5u32, 3, 8, 4];
+        let (ref_logits, ref_loss) = ref_qwen3_dense_loss(
+            &spec,
+            &embed_f,
+            &lm_head_f,
+            &norm_f,
+            &in_norm_f,
+            &post_norm_f,
+            &wq_f,
+            &wk_f,
+            &wv_f,
+            &wo_f,
+            &q_norm_f,
+            &k_norm_f,
+            &gate_f,
+            &up_f,
+            &down_f,
+            &ids_vec,
+            &tgt_vec,
+        );
+
+        let cpu = CpuBackend::new(Budget::new(1 << 25)).with_numerics(Numerics::Exact);
+        let tables = Qwen35Tables::new(&spec, ids_vec.len(), &budget).unwrap();
+        let ids = Tensor::from_u32(&ids_vec, &[1, ids_vec.len()], &budget).unwrap();
+        let targets = Tensor::from_u32(&tgt_vec, &[1, tgt_vec.len()], &budget).unwrap();
+
+        // 1. Forward hidden + untied lm_head logits via Eval
+        let mut eval = Eval::new(cpu.clone());
+        let h = forward_hidden(
+            &mut eval,
+            &spec,
+            &params,
+            &ids,
+            &tables,
+            ActivationCheckpoint::Off,
+        )
+        .unwrap();
+        let head = params.lm_head.as_ref().unwrap();
+        let logits_t = eval.linear(&h, head).unwrap();
+        let got_logits = logits_t.f32_slice().unwrap();
+        let max_logit_err = got_logits
+            .iter()
+            .zip(&ref_logits)
+            .map(|(&a, &b)| (f64::from(a) - b).abs())
+            .fold(0.0f64, f64::max);
+        assert!(
+            max_logit_err < 1e-5,
+            "Qwen3 dense logit mismatch vs independent f64 reference: {max_logit_err}"
+        );
+
+        // 2. Tape forward_loss + backward vs central-difference gradients
+        let mut tape = Tape::new(&cpu);
+        let bound = params.try_map(&mut |t| tape.leaf(t.clone())).unwrap();
+        let loss_var = forward_loss(
+            &mut tape,
+            &spec,
+            &bound,
+            &ids,
+            &targets,
+            &tables,
+            None,
+            CeChunk { rows: 64, cols: 64 },
+            ActivationCheckpoint::Off,
+        )
+        .unwrap();
+        let got_loss = f64::from(tape.value(loss_var).unwrap().f32_slice().unwrap()[0]);
+        assert!(
+            (got_loss - ref_loss).abs() < 1e-5,
+            "Qwen3 dense loss mismatch: got {got_loss}, ref {ref_loss}"
+        );
+        tape.backward(loss_var).unwrap();
+
+        let dense_grad = |v| match tape.grad(v).unwrap() {
+            ojas_autograd::Grad::Present(t) => t.f32_slice().unwrap().to_vec(),
+            _ => panic!("expected present gradient"),
+        };
+        let grad_lm_head = dense_grad(bound.lm_head.unwrap());
+        let grad_norm = dense_grad(bound.norm);
+        let grad_q_norm = match &bound.layers[0].mixer {
+            MixerParams::Attention(a) => dense_grad(a.q_norm),
+            _ => unreachable!(),
+        };
+
+        let h_eps = 1e-5;
+        // Check untied lm_head gradient entries against central difference in f64
+        for idx in [0usize, 13, 47, lm_head_f.len() - 1] {
+            let mut plus = lm_head_f.clone();
+            let mut minus = lm_head_f.clone();
+            plus[idx] += h_eps;
+            minus[idx] -= h_eps;
+            let (_, lp) = ref_qwen3_dense_loss(
+                &spec,
+                &embed_f,
+                &plus,
+                &norm_f,
+                &in_norm_f,
+                &post_norm_f,
+                &wq_f,
+                &wk_f,
+                &wv_f,
+                &wo_f,
+                &q_norm_f,
+                &k_norm_f,
+                &gate_f,
+                &up_f,
+                &down_f,
+                &ids_vec,
+                &tgt_vec,
+            );
+            let (_, lm) = ref_qwen3_dense_loss(
+                &spec,
+                &embed_f,
+                &minus,
+                &norm_f,
+                &in_norm_f,
+                &post_norm_f,
+                &wq_f,
+                &wk_f,
+                &wv_f,
+                &wo_f,
+                &q_norm_f,
+                &k_norm_f,
+                &gate_f,
+                &up_f,
+                &down_f,
+                &ids_vec,
+                &tgt_vec,
+            );
+            let num_g = (lp - lm) / (2.0 * h_eps);
+            let err = (f64::from(grad_lm_head[idx]) - num_g).abs();
+            assert!(
+                err < 1e-4,
+                "lm_head grad[{idx}] err={err} got={} ref={num_g}",
+                grad_lm_head[idx]
+            );
+        }
+
+        // Check plain-w final RMSNorm gradient entries
+        for idx in 0..spec.hidden {
+            let mut plus = norm_f.clone();
+            let mut minus = norm_f.clone();
+            plus[idx] += h_eps;
+            minus[idx] -= h_eps;
+            let (_, lp) = ref_qwen3_dense_loss(
+                &spec,
+                &embed_f,
+                &lm_head_f,
+                &plus,
+                &in_norm_f,
+                &post_norm_f,
+                &wq_f,
+                &wk_f,
+                &wv_f,
+                &wo_f,
+                &q_norm_f,
+                &k_norm_f,
+                &gate_f,
+                &up_f,
+                &down_f,
+                &ids_vec,
+                &tgt_vec,
+            );
+            let (_, lm) = ref_qwen3_dense_loss(
+                &spec,
+                &embed_f,
+                &lm_head_f,
+                &minus,
+                &in_norm_f,
+                &post_norm_f,
+                &wq_f,
+                &wk_f,
+                &wv_f,
+                &wo_f,
+                &q_norm_f,
+                &k_norm_f,
+                &gate_f,
+                &up_f,
+                &down_f,
+                &ids_vec,
+                &tgt_vec,
+            );
+            let num_g = (lp - lm) / (2.0 * h_eps);
+            let err = (f64::from(grad_norm[idx]) - num_g).abs();
+            assert!(
+                err < 1e-4,
+                "norm grad[{idx}] err={err} got={} ref={num_g}",
+                grad_norm[idx]
+            );
+        }
+
+        // Check plain-w QK-norm gradient entries
+        for idx in 0..spec.head_dim {
+            let mut plus = q_norm_f.clone();
+            let mut minus = q_norm_f.clone();
+            plus[idx] += h_eps;
+            minus[idx] -= h_eps;
+            let (_, lp) = ref_qwen3_dense_loss(
+                &spec,
+                &embed_f,
+                &lm_head_f,
+                &norm_f,
+                &in_norm_f,
+                &post_norm_f,
+                &wq_f,
+                &wk_f,
+                &wv_f,
+                &wo_f,
+                &plus,
+                &k_norm_f,
+                &gate_f,
+                &up_f,
+                &down_f,
+                &ids_vec,
+                &tgt_vec,
+            );
+            let (_, lm) = ref_qwen3_dense_loss(
+                &spec,
+                &embed_f,
+                &lm_head_f,
+                &norm_f,
+                &in_norm_f,
+                &post_norm_f,
+                &wq_f,
+                &wk_f,
+                &wv_f,
+                &wo_f,
+                &minus,
+                &k_norm_f,
+                &gate_f,
+                &up_f,
+                &down_f,
+                &ids_vec,
+                &tgt_vec,
+            );
+            let num_g = (lp - lm) / (2.0 * h_eps);
+            let err = (f64::from(grad_q_norm[idx]) - num_g).abs();
+            assert!(
+                err < 1e-4,
+                "q_norm grad[{idx}] err={err} got={} ref={num_g}",
+                grad_q_norm[idx]
             );
         }
     }

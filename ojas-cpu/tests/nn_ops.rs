@@ -608,6 +608,62 @@ fn configurable_bce_and_exact_losses_are_bit_identical_across_thread_counts() {
 }
 
 #[test]
+fn log_sigmoid_matches_f64_reference_and_is_thread_invariant() {
+    let b = Budget::new(4 << 20);
+    let shape = &[3, 4];
+    let logits_data: Vec<f32> = vec![
+        -80.0, -2.5, -0.3, 0.0, 0.4, 1.7, 3.2, 80.0, -5.0, 0.1, -0.9, 12.0,
+    ];
+    let grad_elem_data: Vec<f32> = vec![
+        0.5, -1.2, 0.3, 2.0, -0.7, 1.1, 0.4, -0.9, 1.5, -0.2, 0.8, 0.6,
+    ];
+
+    let logits = Tensor::from_f32(&logits_data, shape, &b).unwrap();
+    let grad_elem = Tensor::from_f32(&grad_elem_data, shape, &b).unwrap();
+
+    let be1 = cpu(1);
+    let be2 = cpu(2);
+    let be4 = cpu(4);
+
+    // log_sigmoid forward and backward + thread invariance
+    let ls1 = be1.log_sigmoid_forward(&logits).unwrap();
+    let ls2 = be2.log_sigmoid_forward(&logits).unwrap();
+    let ls4 = be4.log_sigmoid_forward(&logits).unwrap();
+    assert_eq!(bits(&ls1), bits(&ls2));
+    assert_eq!(bits(&ls1), bits(&ls4));
+    for (i, (&g, &x)) in ls1
+        .to_f32_vec()
+        .unwrap()
+        .iter()
+        .zip(&logits_data)
+        .enumerate()
+    {
+        let xd = f64::from(x);
+        let r = (xd.min(0.0) - (-xd.abs()).exp().ln_1p()) as f32;
+        assert!(g.is_finite(), "log_sigmoid {i} non-finite");
+        assert!((g - r).abs() <= 1e-6 * (1.0 + r.abs()));
+    }
+    let lsg1 = be1.log_sigmoid_backward(&logits, &grad_elem).unwrap();
+    let lsg2 = be2.log_sigmoid_backward(&logits, &grad_elem).unwrap();
+    let lsg4 = be4.log_sigmoid_backward(&logits, &grad_elem).unwrap();
+    assert_eq!(bits(&lsg1), bits(&lsg2));
+    assert_eq!(bits(&lsg1), bits(&lsg4));
+    for (i, (&g, (&x, &go))) in lsg1
+        .to_f32_vec()
+        .unwrap()
+        .iter()
+        .zip(logits_data.iter().zip(&grad_elem_data))
+        .enumerate()
+    {
+        let xd = f64::from(x);
+        let sig_neg = 1.0 / (1.0 + xd.exp());
+        let r = (f64::from(go) * sig_neg) as f32;
+        assert!(g.is_finite(), "log_sigmoid_bwd {i} non-finite");
+        assert!((g - r).abs() <= 1e-6 * (1.0 + r.abs()));
+    }
+}
+
+#[test]
 fn bce_exact_golden_vectors_match_bit_for_bit() {
     use ojas_core::{exp_f64, ln_f64, log1p_f64};
 

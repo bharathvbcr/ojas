@@ -235,6 +235,24 @@ impl BackendModule for Resident {
         const OP: &str = "linear_forward";
         self.d(self.cpu.linear_forward(&self.h(OP, x)?, &self.h(OP, w)?)?)
     }
+    fn swiglu_forward(&self, gate: &Tensor, up: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "swiglu_forward";
+        self.d(self
+            .cpu
+            .swiglu_forward(&self.h(OP, gate)?, &self.h(OP, up)?)?)
+    }
+    fn swiglu_backward(
+        &self,
+        gate: &Tensor,
+        up: &Tensor,
+        g: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        const OP: &str = "swiglu_backward";
+        let (gg, gu) =
+            self.cpu
+                .swiglu_backward(&self.h(OP, gate)?, &self.h(OP, up)?, &self.h(OP, g)?)?;
+        Ok((self.d(gg)?, self.d(gu)?))
+    }
     fn linear_backward(
         &self,
         x: &Tensor,
@@ -502,6 +520,26 @@ impl BackendModule for Resident {
             &self.h(OP, v)?,
             kv_len,
             window,
+        )?)
+    }
+    fn cached_attention_masked_forward(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        kv_len: usize,
+        window: Option<usize>,
+        mask: Option<&Tensor>,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "cached_attention_masked_forward";
+        let mh = mask.map(|m| self.h(OP, m)).transpose()?;
+        self.d(self.cpu.cached_attention_masked_forward(
+            &self.h(OP, q)?,
+            &self.h(OP, k)?,
+            &self.h(OP, v)?,
+            kv_len,
+            window,
+            mh.as_ref(),
         )?)
     }
     fn cached_attention_forward_with_bias(

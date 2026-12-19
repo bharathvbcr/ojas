@@ -8,7 +8,7 @@ use ojas_core::shapes::{
 use ojas_core::{AttentionGrad, AttentionOpts, OjasError, Tensor};
 use ojas_kernels::{WgslModule, ATTENTION_MAX_HEAD_DIM};
 
-use super::{bind, k, product, u, Kernel, Op, WgpuBackend, ATTN_B, ATTN_F, ATTN_FS};
+use super::{bind, bool_words, k, product, u, Kernel, Op, WgpuBackend, ATTN_B, ATTN_F, ATTN_FS};
 use crate::context::{Slot::R, Slot::W};
 
 const GEN_ATTN_FWD: Kernel = k(
@@ -48,7 +48,7 @@ fn attn_words(
     scale: f32,
     has_key_lens: bool,
     write_lse: bool,
-    num_segs: usize,
+    word13: usize,
 ) -> Result<[u32; 14], OjasError> {
     if d.head_dim > ATTENTION_MAX_HEAD_DIM as usize {
         return Err(OjasError::UnsupportedHeadDim {
@@ -84,6 +84,18 @@ fn attn_words(
     if d.allow_neg_inf_bias {
         flags |= 128;
     }
+    if let Some(m) = d.mask {
+        flags |= 256;
+        if m.batch == 1 {
+            flags |= 512;
+        }
+        if m.heads == 1 {
+            flags |= 1024;
+        }
+        if m.queries == 1 {
+            flags |= 2048;
+        }
+    }
     let (bb, bh, bq) = match d.bias {
         Some(b) => (u(op, b.batch)?, u(op, b.heads)?, u(op, b.queries)?),
         None => (1, 1, 1),
@@ -103,12 +115,17 @@ fn attn_words(
         bh,
         bq,
         u(op, bht)?,
-        u(op, num_segs)?,
+        u(op, word13)?,
     ])
 }
 
 fn attn_is_masked(d: &AttentionDims, has_key_lens: bool) -> bool {
-    d.causal || d.window.is_some() || d.radius.is_some() || has_key_lens || d.allow_neg_inf_bias
+    d.causal
+        || d.window.is_some()
+        || d.radius.is_some()
+        || has_key_lens
+        || d.mask.is_some()
+        || d.allow_neg_inf_bias
 }
 
 impl WgpuBackend {
@@ -127,11 +144,18 @@ impl WgpuBackend {
         let kv = self.placed(op, k)?;
         let vv = self.placed(op, v)?;
         let bias_v = opts.bias.map(|b| self.placed(op, b)).transpose()?;
+        let mask_v = opts.mask.map(|m| self.placed(op, m)).transpose()?;
         let kl_v = opts.key_lens.map(|l| self.placed(op, l)).transpose()?;
-        let num_segs = opts.cu_seqlens.map_or(0, |cu| cu.len() - 1);
+        let word13 = if d.cu_seqlens {
+            opts.cu_seqlens.map_or(0, |cu| cu.len() - 1)
+        } else if mask_v.is_some() && kl_v.is_some() {
+            d.batch
+        } else {
+            0
+        };
         let dim_u32 = u(op, d.head_dim)?;
         let scale = attention_scale(dim_u32, opts.scale)?;
-        let words = attn_words(op, &d, scale, kl_v.is_some(), save_lse, num_segs)?;
+        let words = attn_words(op, &d, scale, kl_v.is_some(), save_lse, word13)?;
         let bht = product(op, &[d.batch, d.heads, d.q_len])?;
         let grid = self.groups(bht)?;
         let (out, out_b) = self.out(op, qv.shape())?;
@@ -149,6 +173,10 @@ impl WgpuBackend {
             Some(bv) => Some(bind(op, &mut job, bv)?),
             None => None,
         };
+        let mb = match &mask_v {
+            Some(mv) => Some(bool_words(op, &mut job, mv)?),
+            None => None,
+        };
         let klb = match &kl_v {
             Some(lv) => Some(bind(op, &mut job, lv)?),
             None => None,
@@ -156,6 +184,17 @@ impl WgpuBackend {
         let cub = match opts.cu_seqlens {
             Some(cu) => Some(job.upload_u32(cu)?),
             None => None,
+        };
+        let packed_u0 = match (&klb, &mb) {
+            (Some(l), Some(m)) => {
+                let kl_bytes = (d.batch as u64) * 4;
+                let m_bytes = (mask_v.as_ref().expect("mask").elems.div_ceil(4) as u64) * 4;
+                let buf = job.scratch(kl_bytes + m_bytes)?;
+                job.copy_to(l, 0, &buf, 0, kl_bytes);
+                job.copy_to(m, 0, &buf, kl_bytes, m_bytes);
+                Some(buf)
+            }
+            _ => None,
         };
         if attn_is_masked(&d, kl_v.is_some()) {
             self.check_finite_f32(op, &mut job, &qv, &qb)?;
@@ -173,10 +212,12 @@ impl WgpuBackend {
             Some(b) => b,
             None => &dummy_r,
         };
-        let u0_ref: &dyn crate::context::Binding = match (&cub, &klb) {
-            (Some(c), _) => c,
-            (None, Some(l)) => l,
-            (None, None) => &dummy_r,
+        let u0_ref: &dyn crate::context::Binding = match (&cub, &packed_u0, &klb, &mb) {
+            (Some(c), _, _, _) => c,
+            (None, Some(p), _, _) => p,
+            (None, None, Some(l), _) => l,
+            (None, None, None, Some(m)) => m,
+            (None, None, None, None) => &dummy_r,
         };
         let dummy_lse = if saved.is_none() {
             Some(job.scratch(4)?)
@@ -243,18 +284,28 @@ impl WgpuBackend {
         let lsev = self.placed(op, lse)?;
         let dov = self.placed(op, grad_output)?;
         let bias_v = opts.bias.map(|b| self.placed(op, b)).transpose()?;
+        let mask_v = opts.mask.map(|m| self.placed(op, m)).transpose()?;
         let kl_v = opts.key_lens.map(|l| self.placed(op, l)).transpose()?;
-        let num_segs = opts.cu_seqlens.map_or(0, |cu| cu.len() - 1);
-        let dim_u32 = u(op, d.head_dim)?;
-        let scale = attention_scale(dim_u32, opts.scale)?;
-        let words = attn_words(op, &d, scale, kl_v.is_some(), false, num_segs)?;
-
         let bht = product(op, &[d.batch, d.heads, d.q_len])?;
         let bhkvt = product(op, &[d.batch, d.kv_heads, d.kv_len])?;
-        let stats_elems = bht
+        let base_stats_elems = bht
             .checked_mul(2)
             .and_then(|x| x.checked_add(d.batch))
             .ok_or_else(|| super::overflow(op, "attention stats overflow"))?;
+        let mask_words = mask_v.as_ref().map_or(0, |mv| mv.elems.div_ceil(4));
+        let stats_elems = base_stats_elems
+            .checked_add(mask_words)
+            .ok_or_else(|| super::overflow(op, "attention stats overflow"))?;
+        let word13 = if d.cu_seqlens {
+            opts.cu_seqlens.map_or(0, |cu| cu.len() - 1)
+        } else if mask_v.is_some() {
+            base_stats_elems
+        } else {
+            0
+        };
+        let dim_u32 = u(op, d.head_dim)?;
+        let scale = attention_scale(dim_u32, opts.scale)?;
+        let words = attn_words(op, &d, scale, kl_v.is_some(), false, word13)?;
         self.fits(op, stats_elems)?;
 
         let q_grid = self.groups(bht)?;
@@ -279,6 +330,10 @@ impl WgpuBackend {
         let dummy_r = job.scratch(4)?;
         let bb = match &bias_v {
             Some(bv) => Some(bind(op, &mut job, bv)?),
+            None => None,
+        };
+        let mb = match &mask_v {
+            Some(mv) => Some(bool_words(op, &mut job, mv)?),
             None => None,
         };
         let klb = match &kl_v {
@@ -326,6 +381,15 @@ impl WgpuBackend {
         };
 
         let stats = job.scratch((stats_elems as u64) * 4)?;
+        if let Some(m) = &mb {
+            job.copy_to(
+                m,
+                0,
+                &stats,
+                (base_stats_elems as u64) * 4,
+                (mask_words as u64) * 4,
+            );
+        }
         job.dispatch(
             &GEN_ATTN_BWD_DELTA,
             &words,

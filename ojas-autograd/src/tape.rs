@@ -322,6 +322,8 @@ enum Rec<B: Backend> {
         v: usize,
         bias: Option<usize>,
         key_lens: Option<Tensor>,
+        /// [`AttentionOpts::mask`]: optional rank-4 `DType::Bool` visibility mask.
+        mask: Option<Tensor>,
         out: usize,
         lse: Option<Tensor>,
         causal: bool,
@@ -363,6 +365,10 @@ enum Rec<B: Backend> {
     },
     Silu {
         x: usize,
+    },
+    Swiglu {
+        gate: usize,
+        up: usize,
     },
     Sigmoid {
         x: usize,
@@ -558,6 +564,14 @@ enum Rec<B: Backend> {
     Log {
         x: usize,
     },
+    Softplus {
+        x: usize,
+    },
+    SequenceLogProbs {
+        logits: usize,
+        targets: Tensor,
+        ignore: Option<u32>,
+    },
     Dropout {
         x: usize,
         p: f32,
@@ -636,6 +650,9 @@ enum Rec<B: Backend> {
         pos_weight: Option<Tensor>,
         weight: Option<Tensor>,
         mask: Option<Tensor>,
+    },
+    LogSigmoid {
+        x: usize,
     },
     KlDiv {
         log_probs: usize,
@@ -804,6 +821,7 @@ impl<B: Backend> Clone for Rec<B> {
                 v,
                 bias,
                 key_lens,
+                mask,
                 out,
                 lse,
                 causal,
@@ -818,6 +836,7 @@ impl<B: Backend> Clone for Rec<B> {
                 v: *v,
                 bias: *bias,
                 key_lens: key_lens.clone(),
+                mask: mask.clone(),
                 out: *out,
                 lse: lse.clone(),
                 causal: *causal,
@@ -863,6 +882,10 @@ impl<B: Backend> Clone for Rec<B> {
                 cu_seqlens: cu_seqlens.clone(),
             },
             Rec::Silu { x } => Rec::Silu { x: *x },
+            Rec::Swiglu { gate, up } => Rec::Swiglu {
+                gate: *gate,
+                up: *up,
+            },
             Rec::Sigmoid { x } => Rec::Sigmoid { x: *x },
             Rec::GdnDecay { a, a_log, dt_bias } => Rec::GdnDecay {
                 a: *a,
@@ -1007,6 +1030,16 @@ impl<B: Backend> Clone for Rec<B> {
             Rec::Sqrt { x, out } => Rec::Sqrt { x: *x, out: *out },
             Rec::Exp { x, out } => Rec::Exp { x: *x, out: *out },
             Rec::Log { x } => Rec::Log { x: *x },
+            Rec::Softplus { x } => Rec::Softplus { x: *x },
+            Rec::SequenceLogProbs {
+                logits,
+                targets,
+                ignore,
+            } => Rec::SequenceLogProbs {
+                logits: *logits,
+                targets: targets.clone(),
+                ignore: *ignore,
+            },
             Rec::Dropout {
                 x,
                 p,
@@ -1177,6 +1210,7 @@ impl<B: Backend> Clone for Rec<B> {
                 weight: weight.clone(),
                 mask: mask.clone(),
             },
+            Rec::LogSigmoid { x } => Rec::LogSigmoid { x: *x },
             Rec::KlDiv { log_probs, targets } => Rec::KlDiv {
                 log_probs: *log_probs,
                 targets: *targets,
@@ -1258,6 +1292,7 @@ impl<B: Backend> Rec<B> {
                 v,
                 bias,
                 key_lens,
+                mask,
                 out,
                 lse,
                 causal,
@@ -1272,6 +1307,7 @@ impl<B: Backend> Rec<B> {
                 v: m(v),
                 bias: bias.map(m),
                 key_lens,
+                mask,
                 out: m(out),
                 lse,
                 causal,
@@ -1317,6 +1353,10 @@ impl<B: Backend> Rec<B> {
                 cu_seqlens,
             },
             Rec::Silu { x } => Rec::Silu { x: m(x) },
+            Rec::Swiglu { gate, up } => Rec::Swiglu {
+                gate: m(gate),
+                up: m(up),
+            },
             Rec::Sigmoid { x } => Rec::Sigmoid { x: m(x) },
             Rec::GdnDecay { a, a_log, dt_bias } => Rec::GdnDecay {
                 a: m(a),
@@ -1522,6 +1562,16 @@ impl<B: Backend> Rec<B> {
                 out: m(out),
             },
             Rec::Log { x } => Rec::Log { x: m(x) },
+            Rec::Softplus { x } => Rec::Softplus { x: m(x) },
+            Rec::SequenceLogProbs {
+                logits,
+                targets,
+                ignore,
+            } => Rec::SequenceLogProbs {
+                logits: m(logits),
+                targets,
+                ignore,
+            },
             Rec::Dropout {
                 x,
                 p,
@@ -1617,6 +1667,7 @@ impl<B: Backend> Rec<B> {
                 weight,
                 mask,
             },
+            Rec::LogSigmoid { x } => Rec::LogSigmoid { x: m(x) },
             Rec::KlDiv { log_probs, targets } => Rec::KlDiv {
                 log_probs: m(log_probs),
                 targets: m(targets),
@@ -2304,6 +2355,29 @@ impl<B: Backend> Tape<B> {
         )
     }
 
+    /// [`Tape::attention_with`] with an optional rank-4 `DType::Bool`
+    /// visibility `mask` (`[Bm, Hm, Tqm, Tk]`, non-zero allows, `0` hides).
+    /// The mask is treated as a non-differentiable constant and preserved
+    /// across checkpoint recomputation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_masked(
+        &mut self,
+        q: Var,
+        k: Var,
+        v: Var,
+        bias: Option<Var>,
+        key_lens: Option<Tensor>,
+        mask: Option<Tensor>,
+        causal: bool,
+        window: Option<usize>,
+        scale: Option<f32>,
+        radius: Option<usize>,
+    ) -> Result<Var, OjasError> {
+        self.attention_inner(
+            q, k, v, bias, key_lens, mask, causal, window, scale, radius, false,
+        )
+    }
+
     /// [`Tape::attention_with`] with [`AttentionOpts::allow_neg_inf_bias`]:
     /// when `allow_neg_inf_bias` is `true`, `-inf` entries in `bias` mask out
     /// the corresponding key positions in softmax and receive `0.0` gradient
@@ -2322,18 +2396,50 @@ impl<B: Backend> Tape<B> {
         radius: Option<usize>,
         allow_neg_inf_bias: bool,
     ) -> Result<Var, OjasError> {
+        self.attention_inner(
+            q,
+            k,
+            v,
+            bias,
+            key_lens,
+            None,
+            causal,
+            window,
+            scale,
+            radius,
+            allow_neg_inf_bias,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attention_inner(
+        &mut self,
+        q: Var,
+        k: Var,
+        v: Var,
+        bias: Option<Var>,
+        key_lens: Option<Tensor>,
+        mask: Option<Tensor>,
+        causal: bool,
+        window: Option<usize>,
+        scale: Option<f32>,
+        radius: Option<usize>,
+        allow_neg_inf_bias: bool,
+    ) -> Result<Var, OjasError> {
         const OP: &str = "Tape::attention";
         let q = self.index(q, OP)?;
         let k = self.index(k, OP)?;
         let v = self.index(v, OP)?;
         let bias = bias.map(|b| self.index(b, OP)).transpose()?;
         let key_lens = key_lens.map(|t| self.place(t)).transpose()?;
+        let mask = mask.map(|t| self.place(t)).transpose()?;
         self.record(Rec::Attn {
             q,
             k,
             v,
             bias,
             key_lens,
+            mask,
             out: self.values.len(),
             lse: None,
             causal,
@@ -2368,6 +2474,7 @@ impl<B: Backend> Tape<B> {
             v,
             bias: None,
             key_lens: None,
+            mask: None,
             out: self.values.len(),
             lse: None,
             causal,
@@ -2536,6 +2643,14 @@ impl<B: Backend> Tape<B> {
     pub fn silu(&mut self, x: Var) -> Result<Var, OjasError> {
         let x = self.index(x, "Tape::silu")?;
         self.record(Rec::Silu { x })
+    }
+
+    /// Fused SwiGLU activation (`silu(gate) * up`) via
+    /// [`ojas_core::BackendModule::swiglu_forward`].
+    pub fn swiglu(&mut self, gate: Var, up: Var) -> Result<Var, OjasError> {
+        const OP: &str = "Tape::swiglu";
+        let (gate, up) = (self.index(gate, OP)?, self.index(up, OP)?);
+        self.record(Rec::Swiglu { gate, up })
     }
 
     /// 2D convolution ([`ojas_core::BackendModule::conv2d_forward`]): `x` `[N, C, H, W]`, `w`
@@ -2792,6 +2907,30 @@ impl<B: Backend> Tape<B> {
         self.record(Rec::Log { x })
     }
 
+    /// Elementwise numerically stable `ln(1 + exp(x))`
+    /// ([`ojas_core::BackendFloat::softplus_forward`]).
+    pub fn softplus(&mut self, x: Var) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::softplus")?;
+        self.record(Rec::Softplus { x })
+    }
+
+    /// Sum of per-token log-probabilities of `targets` under `logits`, skipping
+    /// `ignore` positions ([`ojas_core::BackendFloat::sequence_log_probs_forward`]).
+    pub fn sequence_log_probs(
+        &mut self,
+        logits: Var,
+        targets: Tensor,
+        ignore: Option<u32>,
+    ) -> Result<Var, OjasError> {
+        let logits = self.index(logits, "Tape::sequence_log_probs")?;
+        let targets = self.place(targets)?;
+        self.record(Rec::SequenceLogProbs {
+            logits,
+            targets,
+            ignore,
+        })
+    }
+
     /// Deterministic seeded inverted dropout ([`ojas_core::BackendFloat::dropout_forward`]).
     pub fn dropout(&mut self, x: Var, p: f32, seed: u64, stream: u64) -> Result<Var, OjasError> {
         let x = self.index(x, "Tape::dropout")?;
@@ -2952,6 +3091,13 @@ impl<B: Backend> Tape<B> {
             weight,
             mask,
         })
+    }
+
+    /// Elementwise numerically stable `log(sigmoid(x))`
+    /// ([`ojas_core::BackendModule::log_sigmoid_forward`]).
+    pub fn log_sigmoid(&mut self, x: Var) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::log_sigmoid")?;
+        self.record(Rec::LogSigmoid { x })
     }
 
     /// Scalar `[1]` Kullback-Leibler divergence loss ([`ojas_core::BackendModule::kl_div_forward`]).
@@ -3453,6 +3599,7 @@ impl<B: Backend> Tape<B> {
                 v: vi,
                 bias,
                 key_lens,
+                mask,
                 causal,
                 window,
                 scale,
@@ -3466,6 +3613,7 @@ impl<B: Backend> Tape<B> {
                     window,
                     bias: bias.map(|b| &v[b]),
                     key_lens: key_lens.as_ref(),
+                    mask: mask.as_ref(),
                     scale,
                     radius,
                     cu_seqlens: cu_seqlens.as_deref(),
@@ -3482,6 +3630,7 @@ impl<B: Backend> Tape<B> {
                         v: vi,
                         bias,
                         key_lens,
+                        mask,
                         out: v.len(),
                         lse: Some(lse),
                         causal,
@@ -3545,6 +3694,7 @@ impl<B: Backend> Tape<B> {
                 (out.output, rec)
             }
             Rec::Silu { x } => (be.silu_forward(&v[x])?, rec),
+            Rec::Swiglu { gate, up } => (be.swiglu_forward(&v[gate], &v[up])?, rec),
             Rec::Sigmoid { x } => (be.sigmoid_forward(&v[x])?, rec),
             Rec::GdnDecay { a, a_log, dt_bias } => (
                 be.gdn_log_decay_forward(&v[a], &v[a_log], &v[dt_bias])?,
@@ -3690,6 +3840,20 @@ impl<B: Backend> Tape<B> {
                 (y, Rec::Exp { x, out: v.len() })
             }
             Rec::Log { x } => (be.log_forward(&v[x])?, rec),
+            Rec::Softplus { x } => (be.softplus_forward(&v[x])?, rec),
+            Rec::SequenceLogProbs {
+                logits,
+                targets,
+                ignore,
+            } => {
+                let y = be.sequence_log_probs_forward(&v[logits], &targets, ignore)?;
+                let rec = Rec::SequenceLogProbs {
+                    logits,
+                    targets,
+                    ignore,
+                };
+                (y, rec)
+            }
             Rec::Dropout {
                 x, p, seed, stream, ..
             } => {
@@ -3782,6 +3946,7 @@ impl<B: Backend> Tape<B> {
                     },
                 )
             }
+            Rec::LogSigmoid { x } => (be.log_sigmoid_forward(&v[x])?, rec),
             Rec::KlDiv { log_probs, targets } => {
                 (be.kl_div_forward(&v[log_probs], &v[targets])?, rec)
             }
@@ -4395,6 +4560,25 @@ impl<B: Backend> Tape<B> {
                 }
                 Ok(())
             }
+            Rec::LogSigmoid { x } => {
+                if !self.is_frozen(x) {
+                    let vx = self.var_at(x);
+                    let neg_x = self.scale(vx, -1.0)?;
+                    let sig = self.sigmoid(neg_x)?;
+                    let gx = self.mul(g, sig)?;
+                    self.acc_graph(gvars, x, gx)?;
+                }
+                Ok(())
+            }
+            Rec::Softplus { x } => {
+                if !self.is_frozen(x) {
+                    let vx = self.var_at(x);
+                    let sig = self.sigmoid(vx)?;
+                    let gx = self.mul(g, sig)?;
+                    self.acc_graph(gvars, x, gx)?;
+                }
+                Ok(())
+            }
             Rec::Tanh { x, out } => {
                 if !self.is_frozen(x) {
                     let vo = self.var_at(out);
@@ -4440,6 +4624,32 @@ impl<B: Backend> Tape<B> {
                     let deriv = self.mul(s, one_plus)?;
                     let gx = self.mul(g, deriv)?;
                     self.acc_graph(gvars, x, gx)?;
+                }
+                Ok(())
+            }
+            Rec::Swiglu { gate, up } => {
+                let vg = self.var_at(gate);
+                let vu = self.var_at(up);
+                let s = self.sigmoid(vg)?;
+                if !self.is_frozen(gate) {
+                    let ones = self.backend.fill(
+                        self.values[gate].shape(),
+                        self.values[gate].dtype(),
+                        1.0,
+                    )?;
+                    let ones_v = self.frozen_leaf(ones)?;
+                    let one_minus_s = self.sub(ones_v, s)?;
+                    let g_one_minus_s = self.mul(vg, one_minus_s)?;
+                    let one_plus = self.add(ones_v, g_one_minus_s)?;
+                    let deriv = self.mul(s, one_plus)?;
+                    let gu = self.mul(g, vu)?;
+                    let dgate = self.mul(gu, deriv)?;
+                    self.acc_graph(gvars, gate, dgate)?;
+                }
+                if !self.is_frozen(up) {
+                    let silu_g = self.mul(vg, s)?;
+                    let dup = self.mul(g, silu_g)?;
+                    self.acc_graph(gvars, up, dup)?;
                 }
                 Ok(())
             }
@@ -4983,6 +5193,7 @@ impl<B: Backend> Tape<B> {
                 v,
                 bias,
                 key_lens,
+                mask,
                 out,
                 lse,
                 causal,
@@ -4998,6 +5209,7 @@ impl<B: Backend> Tape<B> {
                     window,
                     bias: bias.map(|b| &self.values[b]),
                     key_lens: key_lens.as_ref(),
+                    mask: mask.as_ref(),
                     scale,
                     radius,
                     cu_seqlens: cu_seqlens.as_deref(),
@@ -5095,6 +5307,13 @@ impl<B: Backend> Tape<B> {
                 let xv = self.values[x].clone();
                 let gx = self.backend.silu_backward(&xv, grad)?;
                 self.acc(x, gx)
+            }
+            Rec::Swiglu { gate, up } => {
+                let gv = self.values[gate].clone();
+                let uv = self.values[up].clone();
+                let (dg, du) = self.backend.swiglu_backward(&gv, &uv, grad)?;
+                self.acc(gate, dg)?;
+                self.acc(up, du)
             }
             Rec::Sigmoid { x } => {
                 let xv = self.values[x].clone();
@@ -5306,6 +5525,22 @@ impl<B: Backend> Tape<B> {
                 let gx = self.backend.log_backward(&xv, grad)?;
                 self.acc(x, gx)
             }
+            Rec::Softplus { x } => {
+                let xv = self.values[x].clone();
+                let gx = self.backend.softplus_backward(&xv, grad)?;
+                self.acc(x, gx)
+            }
+            Rec::SequenceLogProbs {
+                logits,
+                targets,
+                ignore,
+            } => {
+                let xv = self.values[logits].clone();
+                let gx = self
+                    .backend
+                    .sequence_log_probs_backward(&xv, &targets, grad, ignore)?;
+                self.acc(logits, gx)
+            }
             Rec::Dropout {
                 x,
                 p,
@@ -5472,6 +5707,11 @@ impl<B: Backend> Tape<B> {
                     opts,
                 )?;
                 self.acc(logits, gx)
+            }
+            Rec::LogSigmoid { x } => {
+                let xv = self.values[x].clone();
+                let gx = self.backend.log_sigmoid_backward(&xv, grad)?;
+                self.acc(x, gx)
             }
             Rec::KlDiv { log_probs, targets } => {
                 require_scalar(grad)?;
@@ -5991,4 +6231,61 @@ fn scalar_seed(grad: &Tensor) -> Result<f32, OjasError> {
         });
     }
     Ok(data[0])
+}
+
+#[cfg(test)]
+mod swiglu_tape_tests {
+    use ojas_core::{BackendModule, Budget, Tensor};
+    use ojas_cpu::CpuBackend;
+
+    use super::Tape;
+
+    #[test]
+    fn tape_swiglu_matches_backend_forward_and_backward() {
+        let budget = Budget::new(1 << 22);
+        let cpu = CpuBackend::new(budget.clone());
+        let gate_t =
+            Tensor::from_f32(&[-1.5, -0.5, 0.25, 1.0, 2.0, -0.1], &[2, 3], &budget).unwrap();
+        let up_t = Tensor::from_f32(&[0.5, -1.2, 0.8, 1.5, -0.3, 0.9], &[2, 3], &budget).unwrap();
+        let seed_t =
+            Tensor::from_f32(&[1.0, -0.5, 0.25, 0.75, -1.0, 0.4], &[2, 3], &budget).unwrap();
+
+        let mut tape = Tape::new(&cpu);
+        let g = tape.leaf(gate_t.clone()).unwrap();
+        let u = tape.leaf(up_t.clone()).unwrap();
+        let s = tape.leaf(seed_t.clone()).unwrap();
+        let y = tape.swiglu(g, u).unwrap();
+        let y_val = tape.value(y).unwrap().to_f32_vec().unwrap();
+
+        let expected_y = cpu
+            .swiglu_forward(&gate_t, &up_t)
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        assert_eq!(y_val, expected_y);
+
+        let weighted = tape.mul(y, s).unwrap();
+        let flat = tape.reshape(weighted, &[6]).unwrap();
+        let loss = tape.reduce_sum(flat, 0).unwrap();
+        tape.backward(loss).unwrap();
+        let (expected_dg, expected_du) = cpu.swiglu_backward(&gate_t, &up_t, &seed_t).unwrap();
+        assert_eq!(
+            tape.grad(g)
+                .unwrap()
+                .present()
+                .unwrap()
+                .to_f32_vec()
+                .unwrap(),
+            expected_dg.to_f32_vec().unwrap()
+        );
+        assert_eq!(
+            tape.grad(u)
+                .unwrap()
+                .present()
+                .unwrap()
+                .to_f32_vec()
+                .unwrap(),
+            expected_du.to_f32_vec().unwrap()
+        );
+    }
 }
