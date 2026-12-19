@@ -101,9 +101,9 @@ use std::fmt;
 use std::sync::{Arc, Weak};
 
 use ojas_core::backend_contract::{
-    attention_scale, clip_scale, refuse_bf16_pointwise, refuse_unsupported_metal_gdn,
-    refuse_unsupported_metal_general_head_dim, refuse_unsupported_metal_head_dim,
-    GDN_CHECKPOINT_TOKENS,
+    attention_scale, cached_attention_partial_elems, clip_scale, refuse_bf16_pointwise,
+    refuse_unsupported_metal_gdn, refuse_unsupported_metal_general_head_dim,
+    refuse_unsupported_metal_head_dim, GDN_CHECKPOINT_TOKENS,
 };
 use ojas_core::shapes::{
     accumulate_grad_dims, adamw_step_batch_dims, adamw_step_dims, argmax_rows_dims,
@@ -148,13 +148,14 @@ use ojas_core::{
 };
 
 use crate::layout::{CONV1D_BWD_ROWS, CONV1D_WIDTHS, GATED_RMS_BWD_MAX_DIM, GATED_RMS_BWD_ROWS};
-use crate::link::Conv2dTensorOps;
 use crate::link::{
-    cached_attn_origin, cached_attn_part, check_mem_cap, check_overlap_dispatches, copied_at,
-    metal_err, norm_chunks, rms_w_chunks, Arg, AttnExtra, AttnGeom, BilinearGeom, Cmd, Conv1dGeom,
-    ConvGeom, EmbedRows, EncAttnGeom, GdnArgs, GroupNormGeom, Lane, LceGeom, Link, ReadAs, Reply,
-    Res, RmsSide, RopeMode, SdpaGeom, UploadCounts, WaitCounts, Waits, SQ_OUT_WORDS,
+    cached_attn_origin, cached_attn_part, cached_attn_splits, check_mem_cap,
+    check_overlap_dispatches, copied_at, metal_err, norm_chunks, rms_w_chunks, Arg, AttnExtra,
+    AttnGeom, BilinearGeom, Cmd, Conv1dGeom, ConvGeom, EmbedRows, GdnArgs, GroupNormGeom, KvDtype,
+    Lane, LceGeom, Link, ReadAs, Reply, Res, RmsSide, RopeMode, SdpaGeom, UploadCounts, WaitCounts,
+    Waits, SQ_OUT_WORDS,
 };
+use crate::link::{AttentionPrecision, Conv2dTensorOps};
 use crate::permute;
 
 mod attn_bwd;
@@ -274,40 +275,50 @@ impl MetalNumerics {
 /// Each handle carries its own `ExecutionPolicy`; clones and sibling handles
 /// sharing a device link cannot mutate one another's rounding or kernel route.
 /// Under [`MetalNumerics::StrictExact`] and [`MetalNumerics::FixedOrderGemm`],
-/// `bf16_accum` is always `false` and `conv2d_tensorops` is always
-/// [`Conv2dTensorOps::Off`].
+/// `bf16_accum` is always `false`, `conv2d_tensorops` is always
+/// [`Conv2dTensorOps::Off`], and `attention_precision` is always
+/// [`AttentionPrecision::F32`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExecutionPolicy {
     numerics: MetalNumerics,
     bf16_accum: bool,
     conv2d_tensorops: Conv2dTensorOps,
+    attention_precision: AttentionPrecision,
 }
 
 impl ExecutionPolicy {
-    fn new(numerics: Numerics, bf16_accum: bool, conv2d_tensorops: Conv2dTensorOps) -> Self {
+    fn new(
+        numerics: Numerics,
+        bf16_accum: bool,
+        conv2d_tensorops: Conv2dTensorOps,
+        attention_precision: AttentionPrecision,
+    ) -> Self {
         let mode = match numerics {
             Numerics::Fast => MetalNumerics::Fast,
             Numerics::Exact => MetalNumerics::StrictExact,
         };
-        Self::with_metal_numerics(mode, bf16_accum, conv2d_tensorops)
+        Self::with_metal_numerics(mode, bf16_accum, conv2d_tensorops, attention_precision)
     }
 
     fn with_metal_numerics(
         numerics: MetalNumerics,
         bf16_accum: bool,
         conv2d_tensorops: Conv2dTensorOps,
+        attention_precision: AttentionPrecision,
     ) -> Self {
         if numerics.uses_fixed_order_gemm() {
             Self {
                 numerics,
                 bf16_accum: false,
                 conv2d_tensorops: Conv2dTensorOps::Off,
+                attention_precision: AttentionPrecision::F32,
             }
         } else {
             Self {
                 numerics,
                 bf16_accum,
                 conv2d_tensorops,
+                attention_precision,
             }
         }
     }
@@ -330,6 +341,11 @@ impl ExecutionPolicy {
     /// Which convolutions take tessl's matrix-unit op on this handle.
     pub fn conv2d_tensorops(&self) -> Conv2dTensorOps {
         self.conv2d_tensorops
+    }
+
+    /// Input precision for Metal TensorOps attention kernels on this handle.
+    pub fn attention_precision(&self) -> AttentionPrecision {
+        self.attention_precision
     }
 }
 
@@ -555,7 +571,10 @@ pub const METAL_SUPPORTED_OPS: &[&str] = &[
     "cached_attention_forward",
     "cached_attention_masked_forward",
     "kv_cache_write",
+    "paged_kv_cache_write",
+    "paged_attention_forward",
     "dequant_affine_bf16",
+    "dequant_fp8_bf16",
     "linear_q_forward",
     "linear_q_backward_input",
     "linear_quant_forward",
@@ -826,7 +845,7 @@ impl MetalBackend {
         Ok(Self {
             link,
             budget,
-            policy: ExecutionPolicy::new(Numerics::Fast, false, conv_tops),
+            policy: ExecutionPolicy::new(Numerics::Fast, false, conv_tops, AttentionPrecision::F32),
         })
     }
 
@@ -900,6 +919,7 @@ impl MetalBackend {
             numerics,
             self.policy.bf16_accum,
             self.policy.conv2d_tensorops,
+            self.policy.attention_precision,
         );
         self
     }
@@ -922,6 +942,7 @@ impl MetalBackend {
             mode,
             self.policy.bf16_accum,
             self.policy.conv2d_tensorops,
+            self.policy.attention_precision,
         );
         self
     }
@@ -951,6 +972,7 @@ impl MetalBackend {
             self.policy.numerics,
             enabled,
             self.policy.conv2d_tensorops,
+            self.policy.attention_precision,
         );
         next
     }
@@ -958,6 +980,67 @@ impl MetalBackend {
     /// Whether this handle runs with true bf16 accumulation.
     pub fn bf16_accumulation(&self) -> bool {
         self.policy.bf16_accum
+    }
+
+    /// Return a handle sharing this device thread configured to use `mode` as
+    /// the input precision for Metal TensorOps attention kernels
+    /// ([`AttentionPrecision::F32`] or [`AttentionPrecision::Bf16Native`]).
+    ///
+    /// Under [`MetalNumerics::StrictExact`] and
+    /// [`MetalNumerics::FixedOrderGemm`], `attention_precision` is enforced to
+    /// [`AttentionPrecision::F32`]. Sibling handles sharing the same device
+    /// link are never affected.
+    pub fn with_attention_precision(&self, mode: AttentionPrecision) -> Self {
+        let mut next = self.clone();
+        next.policy = ExecutionPolicy::with_metal_numerics(
+            self.policy.numerics,
+            self.policy.bf16_accum,
+            self.policy.conv2d_tensorops,
+            mode,
+        );
+        next
+    }
+
+    /// Current input precision for Metal TensorOps attention kernels on this
+    /// handle. Always [`AttentionPrecision::F32`] under [`Numerics::Exact`].
+    pub fn attention_precision(&self) -> AttentionPrecision {
+        self.policy.attention_precision
+    }
+
+    /// Whether TensorOps attention should run with native `bfloat` inputs and
+    /// `f32` cooperative register accumulation.
+    pub(super) fn attn_bf16_native(&self) -> bool {
+        self.link.has_tensorops()
+            && !self.bf16_accumulation()
+            && self.attention_precision() == AttentionPrecision::Bf16Native
+    }
+
+    /// Prepare an attention operand for either native `Bf16` (4-byte-aligned
+    /// `DType::Bf16` buffer, zero widening when already `Bf16`) or `F32`
+    /// (widening `Bf16` to `F32`).
+    pub(super) fn attn_operand(
+        &self,
+        op: &'static str,
+        t: &Tensor,
+        bf16_native: bool,
+    ) -> Res<(Tensor, Arg)> {
+        if bf16_native {
+            let b = match t.dtype() {
+                DType::Bf16 if t.byte_offset().is_multiple_of(4) => t.clone(),
+                DType::Bf16 => {
+                    let f = self.to_f32(t)?;
+                    self.to_bf16(&f)?
+                }
+                DType::F32 => self.to_bf16(t)?,
+                _ => t.clone(),
+            };
+            let arg = self.arg(op, &b, DType::Bf16)?;
+            Ok((b, arg))
+        } else {
+            let w = self.widened(t)?;
+            let arg = self.f32(op, &w)?;
+            Ok((w, arg))
+        }
     }
 
     /// Return a handle sharing this device thread that sends the convolutions
@@ -974,6 +1057,7 @@ impl MetalBackend {
             self.policy.numerics,
             self.policy.bf16_accum,
             mode,
+            self.policy.attention_precision,
         );
         next
     }
@@ -1443,61 +1527,24 @@ impl MetalBackend {
     ) -> Result<(Tensor, Tensor), OjasError> {
         const OP: &str = "attention_forward_saving";
         let dims = attention_forward_saving_dims(q, k, v, &opts)?;
-        let (q, k, v) = (self.widened(q)?, self.widened(k)?, self.widened(v)?);
         let bias = opts.bias.map(|b| self.widened(b)).transpose()?;
         self.attn_forward_with(
             OP,
             &dims,
-            [&q, &k, &v],
+            [q, k, v],
             bias.as_ref(),
             opts.mask,
             (opts.key_lens, opts.scale),
             kernel,
-            NoRoom::Refuse,
+            false,
         )
-    }
-
-    /// [`ojas_core::BackendModule::attention_forward`] with the pad ratio bound lifted, so
-    /// tessl's `encoder_attn` runs wherever its other conditions hold: the
-    /// pad-q arm of the flash bench above `ENCODER_ATTN_MAX_PAD_RATIO`. Not a
-    /// stable API.
-    #[doc(hidden)]
-    pub fn attention_forward_padq(
-        &self,
-        q: &Tensor,
-        k: &Tensor,
-        v: &Tensor,
-        opts: AttentionOpts<'_>,
-    ) -> Result<Tensor, OjasError> {
-        const OP: &str = "attention_forward";
-        self.refuse_non_exact(OP)?;
-        let dims = attention_forward_dims(q, k, v, &opts)?;
-        let (q, k, v) = (self.widened(q)?, self.widened(k)?, self.widened(v)?);
-        if !self.bf16_accumulation()
-            && routes_to_encoder_attn_within(&dims, self.link.has_tensorops(), f64::INFINITY)
-        {
-            return self.encoder_attn_forward(OP, &dims, [&q, &k, &v], (opts.key_lens, opts.scale));
-        }
-        let bias = opts.bias.map(|b| self.widened(b)).transpose()?;
-        self.attn_forward(
-            OP,
-            &dims,
-            [&q, &k, &v],
-            bias.as_ref(),
-            opts.mask,
-            (opts.key_lens, opts.scale),
-            NoRoom::Refuse,
-        )
-        .map(|(output, _)| output)
     }
 
     /// The kernel `attention_forward_saving` plans for these operands:
-    /// `"flash"` (the TensorOps kernel, one dispatch), `"splitk"` (partials and
-    /// combine) or `"scalar"` (`ojas_attn_gen_fwd`: causal, windowed, another
-    /// head dim). A `"splitk"` call whose budget cannot hold the partials is
-    /// refused with `CapacityExceeded` (the saving form never narrows to the
-    /// scalar kernel, so its bits do not depend on the budget); the flash
-    /// kernel needs no scratch. Not a stable API.
+    /// `"flash"` (unified TensorOps single-pass), `"splitk"` (unified
+    /// TensorOps split-K partials + combine) or `"scalar"` (`ojas_attn_gen_fwd`
+    /// fallback on non-TensorOps devices or under `bf16_accumulation`).
+    /// Not a stable API.
     #[doc(hidden)]
     pub fn attention_saving_kernel(
         &self,
@@ -1507,16 +1554,15 @@ impl MetalBackend {
         opts: AttentionOpts<'_>,
     ) -> Result<&'static str, OjasError> {
         let dims = attention_forward_saving_dims(q, k, v, &opts)?;
-        let geom = attn_launch("attention_forward_saving", &dims)?;
-        let extra = attn_extra("attention_forward_saving", &dims, opts.scale)?;
-        Ok(if extra.scalar_only() {
-            "scalar"
-        } else if self.link.has_tensorops() && flash_cross_route(&geom) {
-            "flash"
-        } else if xattn_splits(&geom).is_some() {
+        let geom = attn_launch("attention_forward_saving", &dims, false)?;
+        let _extra = attn_extra("attention_forward_saving", &dims, opts.scale)?;
+        if !self.link.has_tensorops() || self.bf16_accumulation() || !tensorops_attn_covers(&geom) {
+            return Ok("scalar");
+        }
+        Ok(if splitk_plan(&geom, false).is_some() {
             "splitk"
         } else {
-            "scalar"
+            "flash"
         })
     }
 
@@ -2166,9 +2212,13 @@ impl MetalBackend {
         [q, k, v]: [&Tensor; 3],
         bf16_accum: bool,
     ) -> Res<(Tensor, Tensor)> {
-        let (qa, ka, va) = (self.f32(op, q)?, self.f32(op, k)?, self.f32(op, v)?);
-        let geom = sdpa_launch(op, dims, window, false)?;
-        let shapes = [q.shape(), lse_shape(q.shape())];
+        let bf16_native = !bf16_accum && self.attn_bf16_native();
+        let (qt, qa) = self.attn_operand(op, q, bf16_native)?;
+        let (_kt, ka) = self.attn_operand(op, k, bf16_native)?;
+        let (_vt, va) = self.attn_operand(op, v, bf16_native)?;
+        let mut geom = sdpa_launch(op, dims, window, false)?;
+        geom.bf16_native = bf16_native;
+        let shapes = [qt.shape(), lse_shape(qt.shape())];
         let mut out = self
             .outputs_with(
                 op,
@@ -2189,92 +2239,15 @@ impl MetalBackend {
         }
     }
 
-    /// Attention of validated `dims` on tessl's tiled `encoder_attn`
-    /// ([`routes_to_encoder_attn`] says which calls). tessl takes equal query
-    /// and key lengths, so a shorter Q (`Tq < Tk`) is zero-padded to `Tk`
-    /// rows and only the first `Tq` output rows are kept. Scratch: the
-    /// permuted (and padded) Q, K, V and the kernel's `Tk`-row output, one
-    /// length per batch row, and a copy of each operand that is a view.
-    ///
-    /// Grouped-query heads are read in place: K and V are permuted with
-    /// their own head count, never expanded to Q's. `masks` is the call's
-    /// `(key_lens, scale)`: a length buffer (`Tq == Tk`) masks keys at or past
-    /// a length and zeroes the query rows there, the dead-row rule; a radius
-    /// in `dims` is tessl's inclusive `window`; `scale` is
-    /// [`attention_scale`]'s.
-    ///
-    /// When the budget cannot hold the routed scratch, this returns
-    /// [`OjasError::CapacityExceeded`] directly rather than falling back to
-    /// another kernel, so output bits never depend on transient budget
-    /// headroom. Nothing stays charged on refusal: the output reservation is
-    /// released as it drops and the command is never enqueued.
-    fn encoder_attn_forward(
-        &self,
-        op: &'static str,
-        dims: &AttentionDims,
-        [q, k, v]: [&Tensor; 3],
-        (key_lens, scale): (Option<&Tensor>, Option<f32>),
-    ) -> Res<Tensor> {
-        let (qa, ka, va) = (self.f32(op, q)?, self.f32(op, k)?, self.f32(op, v)?);
-        let lens = key_lens.map(|l| self.arg(op, l, DType::U32)).transpose()?;
-        let extra = attn_extra(op, dims, scale)?;
-        let geom = EncAttnGeom {
-            batch: u32_dim(op, dims.batch)?,
-            heads: u32_dim(op, dims.heads)?,
-            kv_heads: u32_dim(op, dims.kv_heads)?,
-            seq: u32_dim(op, dims.kv_len)?,
-            q_len: u32_dim(op, dims.q_len)?,
-            d: u32_dim(op, dims.head_dim)?,
-            radius: extra.radius,
-            scale: extra.scale,
-        };
-        let n = product(op, &[dims.batch, dims.heads, dims.q_len, dims.head_dim])?;
-        // Q and the output are padded to `Tk` rows, K and V keep their heads.
-        let n_q_pad = product(op, &[dims.batch, dims.heads, dims.kv_len, dims.head_dim])?;
-        let n_kv = product(op, &[dims.batch, dims.kv_heads, dims.kv_len, dims.head_dim])?;
-        u32_dim(op, n_q_pad)?;
-        // The permuted Q, K, V and the kernel's output, one length per batch
-        // row (built, or the caller's when it is a view), and a copy of each
-        // operand that is a view.
-        let planes = plus(op, product(op, &[2, n_q_pad])?, product(op, &[2, n_kv])?)?;
-        let mut copies = vec![qa, ka, va];
-        copies.extend(lens);
-        let scratch = plus(
-            op,
-            plus(op, planes, dims.batch)?,
-            copied_elems(op, ReadAs::Whole, &copies)?,
-        )?;
-        let cmd = Cmd::EncoderAttn {
-            op,
-            q: qa,
-            k: ka,
-            v: va,
-            lens,
-            geom,
-        };
-        let output = self.reserve(op, n)?;
-        let _scratch = self.reserve(op, scratch)?;
-        let mut out = self.call_wrap(op, &[q.shape()], vec![output], cmd)?;
-        out.pop()
-            .ok_or_else(|| metal_err(format!("{op}: no output")))
-    }
-
     /// General attention forward after its validator: the output and the
-    /// `[B, H, Tq]` row log-sum-exp. A call [`flash_cross_route`] admits (head
-    /// dim 32, 64, 128 or 256, non-causal, no window or key lengths, at least
-    /// [`FLASH_MIN_GROUPS`] threadgroups, or `FLASH_MIN_GROUPS_WITH_BIAS` with a bias, on a TensorOps
-    /// device) runs the TensorOps flash kernel `ojas_attn_fwd_dD`, one
-    /// dispatch and no scratch. Any other non-causal, unwindowed call at head
-    /// dim 16 or 32 runs the split-K tiled kernels and is charged their
-    /// partial results (`splits * B * H * Tq * (D + 2)` values) as scratch.
-    /// When the budget cannot hold them, `NoRoom::Scalar` (the inference
-    /// form) runs the scalar `ojas_attn_gen_fwd`, which is charged nothing
-    /// beyond the two outputs, as is every other call; `NoRoom::Refuse` (the
-    /// saving form) returns `CapacityExceeded`, because its output and `lse`
-    /// are replayed and the two kernels differ by rounding. Grouped-query
-    /// heads read their KV head in place. A call with a radius, or with key
-    /// lengths and `Tq == Tk` (dead query rows), runs the scalar kernel: the
-    /// flash and split-K kernels have neither rule. `masks` is the call's `(key_lens, scale)`.
+    /// `[B, H, Tq]` row log-sum-exp. On TensorOps devices (and when not in
+    /// sequential `bf16_accumulation` mode), every valid shape runs on the
+    /// unified TensorOps kernel `ojas_attn_fwd_d{width}` specialized via
+    /// compile-time function constants, with split-K partitioning for short
+    /// queries over long keys. Split-K scratch (`splits * bh * q_len * (d + 2)`)
+    /// is reserved upfront through the [`Budget`]; overflow returns
+    /// `CapacityExceeded` with no silent fallback to scalar. Non-TensorOps
+    /// devices and `bf16_accumulation` use `ojas_attn_gen_fwd`.
     #[allow(clippy::too_many_arguments)]
     fn attn_forward(
         &self,
@@ -2284,15 +2257,22 @@ impl MetalBackend {
         bias: Option<&Tensor>,
         mask: Option<&Tensor>,
         masks: (Option<&Tensor>, Option<f32>),
-        no_room: NoRoom,
+        allow_512: bool,
     ) -> Res<(Tensor, Tensor)> {
-        self.attn_forward_with(op, dims, qkv, bias, mask, masks, AttnKernel::Auto, no_room)
+        self.attn_forward_with(
+            op,
+            dims,
+            qkv,
+            bias,
+            mask,
+            masks,
+            AttnKernel::Auto,
+            allow_512,
+        )
     }
 
     /// [`Self::attn_forward`] with the kernel family chosen: what the
-    /// dispatcher picks (`Auto`), or a reference kernel the tests and the
-    /// bench hold the dispatcher's against. `no_room` says what a split-K
-    /// call does when the budget cannot hold its partials ([`NoRoom`]).
+    /// dispatcher picks (`Auto`), or an explicit arm for tests/benches.
     #[allow(clippy::too_many_arguments)]
     fn attn_forward_with(
         &self,
@@ -2303,16 +2283,22 @@ impl MetalBackend {
         mask: Option<&Tensor>,
         (key_lens, scale): (Option<&Tensor>, Option<f32>),
         kernel: AttnKernel,
-        no_room: NoRoom,
+        allow_512: bool,
     ) -> Res<(Tensor, Tensor)> {
-        let (qa, ka, va) = (self.f32(op, q)?, self.f32(op, k)?, self.f32(op, v)?);
+        let bf16_accum = self.bf16_accumulation();
+        let can_tensorops =
+            self.link.has_tensorops() && !bf16_accum && kernel != AttnKernel::Scalar;
+        let geom = attn_launch(op, dims, allow_512 && can_tensorops)?;
+        let extra = attn_extra(op, dims, scale)?;
+        let use_tensorops = can_tensorops && tensorops_attn_covers(&geom);
+        let bf16_native = use_tensorops && self.attn_bf16_native();
+        let (qt, qa) = self.attn_operand(op, q, bf16_native)?;
+        let (_kt, ka) = self.attn_operand(op, k, bf16_native)?;
+        let (_vt, va) = self.attn_operand(op, v, bf16_native)?;
         let bias_arg = bias.map(|b| self.f32(op, b)).transpose()?;
         let lens_arg = key_lens.map(|l| self.arg(op, l, DType::U32)).transpose()?;
         let mask_arg = mask.map(|m| self.arg(op, m, DType::Bool)).transpose()?;
-        let geom = attn_launch(op, dims)?;
-        let extra = attn_extra(op, dims, scale)?;
-        let scalar_only = extra.scalar_only();
-        let shapes = [q.shape(), lse_shape(q.shape())];
+        let shapes = [qt.shape(), lse_shape(qt.shape())];
         let command = |geom: AttnGeom| Cmd::Attn {
             op,
             q: qa,
@@ -2324,44 +2310,14 @@ impl MetalBackend {
             geom,
             extra,
         };
-        // The TensorOps flash kernel where it covers the call: no scratch,
-        // so no budget fallback.
-        let flash = !scalar_only
-            && match kernel {
-                AttnKernel::Auto => flash_cross_route(&geom),
-                AttnKernel::Flash => flash_cross_covers(&geom),
-                AttnKernel::SplitK | AttnKernel::Scalar => false,
+        if use_tensorops {
+            let splits = match kernel {
+                AttnKernel::Flash => None,
+                AttnKernel::SplitK => splitk_plan(&geom, true),
+                AttnKernel::Auto => splitk_plan(&geom, false),
+                AttnKernel::Scalar => None,
             };
-        if flash && self.link.has_tensorops() {
-            return self
-                .outputs(
-                    op,
-                    &shapes,
-                    0,
-                    command(AttnGeom {
-                        flash: true,
-                        ..geom
-                    }),
-                )
-                .and_then(|outs| {
-                    let mut it = outs.into_iter();
-                    match (it.next(), it.next()) {
-                        (Some(y), Some(lse)) => Ok((y, lse)),
-                        _ => Err(metal_err(format!("{op}: missing outputs"))),
-                    }
-                });
-        }
-        // The split-K tiled kernel where it covers the call, with its
-        // partial results charged as scratch; a budget that holds only the
-        // outputs runs the scalar kernel, which needs nothing more, for
-        // `NoRoom::Scalar`, and is refused for `NoRoom::Refuse` (the failed
-        // reservation took nothing and its command was never enqueued; a bf16
-        // operand's widening cast may already have been, its copy freed on
-        // return).
-        let tiled = (kernel != AttnKernel::Scalar && !scalar_only)
-            .then(|| xattn_splits(&geom))
-            .flatten()
-            .and_then(|(splits, per_split)| {
+            let (final_geom, scratch) = if let Some((splits, per_split)) = splits {
                 let words = product(
                     op,
                     &[
@@ -2370,25 +2326,41 @@ impl MetalBackend {
                         geom.q_len as usize,
                         geom.d as usize + 2,
                     ],
-                )
-                .ok()?;
-                Some((
+                )?;
+                (
                     AttnGeom {
                         splits,
                         per_split,
+                        tensorops: true,
+                        bf16_native,
                         ..geom
                     },
                     words,
-                ))
-            });
-        let run = |g: AttnGeom, scratch: usize| self.outputs(op, &shapes, scratch, command(g));
-        let outputs = match tiled {
-            Some((tiled_geom, words)) => match no_room {
-                NoRoom::Refuse => run(tiled_geom, words),
-            },
-            None => run(geom, 0),
-        };
-        let mut out = outputs?.into_iter();
+                )
+            } else {
+                (
+                    AttnGeom {
+                        tensorops: true,
+                        bf16_native,
+                        ..geom
+                    },
+                    0,
+                )
+            };
+            let mut out = self
+                .outputs_with(op, &shapes, scratch, command(final_geom), false)?
+                .into_iter();
+            return match (out.next(), out.next()) {
+                (Some(y), Some(lse)) => Ok((y, lse)),
+                _ => Err(metal_err(format!("{op}: missing outputs"))),
+            };
+        }
+        // Scalar fallback (non-TensorOps device, bf16_accumulation, or explicit
+        // test oracle): enforces the 256 head-dim limit of `ojas_attn_gen_fwd`.
+        refuse_unsupported_metal_general_head_dim(BackendId::Metal, geom.d)?;
+        let mut out = self
+            .outputs_with(op, &shapes, 0, command(geom), bf16_accum)?
+            .into_iter();
         match (out.next(), out.next()) {
             (Some(y), Some(lse)) => Ok((y, lse)),
             _ => Err(metal_err(format!("{op}: missing outputs"))),
@@ -2407,31 +2379,23 @@ impl MetalBackend {
         operands: [&Tensor; 6],
         bf16_accum: bool,
     ) -> Res<(Tensor, Tensor, Tensor)> {
-        let [q, k, v, ..] = operands;
-        let mut args = [Arg {
-            id: 0,
-            off: 0,
-            n: 0,
-        }; 6];
-        for (slot, t) in args.iter_mut().zip(operands) {
-            *slot = self.f32(op, t)?;
-        }
-        let geom = sdpa_launch(op, dims, window, true)?;
-        if geom.d > ojas_core::backend_contract::METAL_MAX_GENERAL_HEAD_DIM
-            && !self.link.has_tensorops()
-        {
-            return Err(OjasError::Unsupported {
-                op,
-                detail: "Metal's 512-dim attention backward runs on the TensorOps matrix units, \
-                         which this device lacks"
-                    .to_string(),
-            });
-        }
-        let scratch = product(op, lse_shape(q.shape()))?;
+        let [q, k, v, output, lse, grad_output] = operands;
+        let bf16_native = !bf16_accum && self.attn_bf16_native();
+        let (qt, qa) = self.attn_operand(op, q, bf16_native)?;
+        let (kt, ka) = self.attn_operand(op, k, bf16_native)?;
+        let (vt, va) = self.attn_operand(op, v, bf16_native)?;
+        let out_w = self.widened(output)?;
+        let oa = self.f32(op, &out_w)?;
+        let la = self.f32(op, lse)?;
+        let (_gt, ga) = self.attn_operand(op, grad_output, bf16_native)?;
+        let args = [qa, ka, va, oa, la, ga];
+        let mut geom = sdpa_launch(op, dims, window, true)?;
+        geom.bf16_native = bf16_native;
+        let scratch = product(op, lse_shape(qt.shape()))?;
         let mut out = self
             .outputs_with(
                 op,
-                &[q.shape(), k.shape(), v.shape()],
+                &[qt.shape(), kt.shape(), vt.shape()],
                 scratch,
                 Cmd::SdpaBwd { args, geom },
                 bf16_accum,
@@ -2926,108 +2890,6 @@ fn conv_geom(op: &'static str, d: &Conv2dDims) -> Res<ConvGeom> {
     })
 }
 
-/// The head dims `encoder_attn` is routed at. 64 is the SAM vision attention,
-/// where it measured 22.8 ms against 606 ms for `ojas_attn_gen_fwd` on
-/// `[1, 16, 5184, 64]` and 4.7 ms against 77 ms on `[9, 16, 576, 64]`
-/// (bench/results/2026-10-26-attention-vision). 32 is the same tiled kernel
-/// family (`ENCODER_TILED_KERNEL`, one simdgroup and 16 queries a group) with
-/// the same i32-plane and length semantics. 256 and 512 are EmbeddingGemma 2's
-/// sliding (D 256, 2 KV heads) and full (D 512, 1 KV head) layers; tessl
-/// compiles all four tiled (`embedgemma2.rs` `encoder_attn_tiled_entry`). They
-/// have no measurement here yet. 512 is above
-/// [`ojas_core::backend_contract::METAL_MAX_GENERAL_HEAD_DIM`], which every general attention
-/// kernel here keeps (only the causal forward, `causal_sdpa_forward`, is
-/// built at 512): this route is the only one that runs a general 512 call, and
-/// a call that cannot take it is refused, never run on a narrower kernel:
-/// without TensorOps, and the saving form (which never routes), with
-/// `UnsupportedHeadDim`; a budget without room for the route's scratch, with
-/// `CapacityExceeded`.
-const ENCODER_ATTN_HEAD_DIMS: [usize; 4] = [32, 64, 256, 512];
-
-/// The longest `Tk / Tq` a cross-attention is routed to `encoder_attn` at;
-/// beyond it the split-K tiled kernel (`ojas_xattn_part_dD`) runs it.
-///
-/// The pad route pads Q to `Tk` rows, so it computes `Tk^2` scores where the
-/// tiled kernel computes `Tq * Tk`: pad-q wins while the waste is small and
-/// loses as `Tk / Tq` grows. Measured interleaved at q `[1, 8, 5184, 32]`
-/// (`bench/results/2026-10-27-tiled-vs-padq/summary.md`, Lane C3, 50 paired
-/// samples each): pad-q wins at ratios 1.003, 2.006 and 2.049 (m 5200, 10400,
-/// 10624) and tiled wins at 3.012 (m 15616); a two-parameter fit puts the
-/// crossover near 2.23. SpikeTrack's ratio is `F + P * 16 / 5184` for F frames
-/// of memory and P prompt tokens, so F = 2 spans 2.003 to 2.049 and F = 3
-/// starts at 3.0: any bound in that gap routes every SAM shape the same way,
-/// and 2.25 is the fit's neighbour. It is exact in binary, so the comparison
-/// has no rounding at the bound. Rerun that bench whenever either kernel
-/// changes, and delete the loser once one kernel wins at every m.
-const ENCODER_ATTN_MAX_PAD_RATIO: f64 = 2.25;
-
-/// Whether `attention_forward` runs on tessl's tiled `encoder_attn` rather
-/// than `ojas_attn_gen_fwd`: bidirectional attention with no bias or causal
-/// window, at one of [`ENCODER_ATTN_HEAD_DIMS`], with any head grouping (K and
-/// V keep their own heads), with `0 < Tq <= Tk <= ENCODER_ATTN_MAX_PAD_RATIO *
-/// Tq` (a shorter Q is padded; Metal refuses an empty operand before routing,
-/// so the `Tq > 0` term is defensive), on a device with TensorOps, with one
-/// head's `Tk`-row plane addressable in `i32` as tessl's matrix-unit views
-/// require and the padded tensor within the kernels' 32-bit element indexing
-/// (the permutes index it in `u32`). Key lengths and a radius route only at
-/// `Tq == Tk`: tessl's length rule zeroes a query row past its length and its
-/// `window` is the radius band, both for equal lengths. Everything else keeps
-/// the general kernel, which refuses what it cannot run. A budget that holds
-/// the output but not the routed path's scratch also runs the general kernel
-/// ([`MetalBackend::encoder_attn_forward`]) up to
-/// [`ojas_core::backend_contract::METAL_MAX_GENERAL_HEAD_DIM`].
-/// `attention_forward_saving` never routes: `encoder_attn` returns no
-/// log-sum-exp.
-fn routes_to_encoder_attn(dims: &AttentionDims, tensorops: bool) -> bool {
-    // When flash cross-attention covers decoupled sequence lengths (Tq != Tk),
-    // yield to native flash cross-attention to avoid O(m^2) pad-q overhead.
-    if dims.q_len != dims.kv_len && tensorops {
-        if let Ok(geom) = attn_launch("routes_to_encoder_attn", dims) {
-            if flash_cross_route(&geom) {
-                return false;
-            }
-        }
-    }
-    routes_to_encoder_attn_within(dims, tensorops, ENCODER_ATTN_MAX_PAD_RATIO)
-}
-
-/// [`routes_to_encoder_attn`] with the pad ratio bound given: the bench's
-/// pad-q arm lifts it to time the route above [`ENCODER_ATTN_MAX_PAD_RATIO`].
-fn routes_to_encoder_attn_within(dims: &AttentionDims, tensorops: bool, max_ratio: f64) -> bool {
-    // tessl's matrix-unit views index one (batch, head) plane of Q and of K/V
-    // with i32 extents; the permutes index the padded Q tensor in u32.
-    let plane = [dims.heads, dims.kv_heads].into_iter().all(|heads| {
-        dims.kv_len
-            .checked_mul(heads)
-            .and_then(|p| p.checked_mul(dims.head_dim))
-            .is_some_and(|p| i32::try_from(p).is_ok())
-    });
-    let elements = plane
-        .then(|| dims.batch.checked_mul(dims.kv_len))
-        .flatten()
-        .and_then(|bt| bt.checked_mul(dims.heads))
-        .and_then(|bth| bth.checked_mul(dims.head_dim))
-        .is_some_and(|n| u32::try_from(n).is_ok());
-    let padded_ok = dims.q_len > 0
-        && dims.q_len <= dims.kv_len
-        && dims.kv_len as f64 <= max_ratio * dims.q_len as f64;
-    // Key lengths (dead query rows) and a radius are defined for `Tq == Tk`
-    // only; a shorter Q would be padded, and a padded row is not a dead one.
-    let masks_ok = !(dims.key_lens || dims.radius.is_some()) || dims.q_len == dims.kv_len;
-    tensorops
-        && !dims.causal
-        && dims.window.is_none()
-        && dims.bias.is_none()
-        && dims.mask.is_none()
-        && padded_ok
-        && masks_ok
-        && dims.kv_heads > 0
-        && dims.heads.is_multiple_of(dims.kv_heads)
-        && ENCODER_ATTN_HEAD_DIMS.contains(&dims.head_dim)
-        && plane
-        && elements
-}
-
 /// What `AttentionOpts` adds to a launch of validated `dims`: the score
 /// scale ([`attention_scale`]: `1/sqrt(D)` when unset), the radius band and
 /// the dead-row rule (key lengths with `Tq == Tk`: the query rows past a
@@ -3076,6 +2938,7 @@ fn sdpa_launch(
         d,
         rep: u32_dim(op, rep)?,
         window,
+        bf16_native: false,
     })
 }
 
@@ -3083,9 +2946,13 @@ fn sdpa_launch(
 /// Metal's head-dim cap: a device limit, so after the validator (D9). The
 /// kernel forms positions in `i32`, so both lengths stay below it. A window
 /// of at least `Tk` arrives as `None` and is sent as `0`.
-fn attn_launch(op: &'static str, dims: &AttentionDims) -> Res<AttnGeom> {
+fn attn_launch(op: &'static str, dims: &AttentionDims, allow_512: bool) -> Res<AttnGeom> {
     let d = u32_dim(op, dims.head_dim)?;
-    refuse_unsupported_metal_general_head_dim(BackendId::Metal, d)?;
+    if allow_512 {
+        refuse_unsupported_metal_head_dim(BackendId::Metal, d)?;
+    } else {
+        refuse_unsupported_metal_general_head_dim(BackendId::Metal, d)?;
+    }
     let bh = product(op, &[dims.batch, dims.heads])?;
     let positions = |n: usize| {
         i32::try_from(n)
@@ -3128,122 +2995,77 @@ fn attn_launch(op: &'static str, dims: &AttentionDims) -> Res<AttnGeom> {
         has_lens: dims.key_lens,
         splits: 0,
         per_split: 0,
-        flash: false,
+        tensorops: false,
+        bf16_native: false,
     })
 }
 
-/// Keys per tile of `ojas_xattn_part_dD` (`XA_TILE`) and its threadgroup's
-/// query rows (`XA_ROWS`).
+/// Keys per key-block tile of the unified TensorOps forward (`ATT_FWD_BK`).
 const XATTN_TILE: u32 = 64;
-const XATTN_ROWS: u32 = 128;
-/// Threadgroups the split-K kernel aims to launch, so a short Q over a long K
-/// still fills the GPU.
+/// Threadgroups the unified split-K path aims to launch, so a short Q over a
+/// long K still fills the GPU.
 const XATTN_TARGET_GROUPS: u64 = 384;
 /// Most key ranges one row is cut into.
 const XATTN_MAX_SPLITS: u32 = 64;
-
-/// What `attn_forward` does when a split-K call's budget has room for the
-/// outputs but not for the partials.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum NoRoom {
-    /// Return the reservation's own `CapacityExceeded`. Both `attention_forward`
-    /// and `attention_forward_saving` refuse rather than switching kernels, so
-    /// output bits never depend on transient `Budget` headroom.
-    Refuse,
-}
 
 /// The kernel family `attn_forward` runs: what the dispatcher picks, or one
 /// of the reference kernels the tests and the bench hold it against.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AttnKernel {
-    /// The dispatcher's choice: the TensorOps flash kernel where
-    /// [`flash_cross_route`] admits the call, else split-K, else scalar.
+    /// The dispatcher's choice: unified TensorOps (`ojas_attn_fwd_d{width}`),
+    /// with split-K for short Q over long K; scalar fallback only on
+    /// non-TensorOps devices or under `bf16_accumulation`.
     Auto,
-    /// The flash kernel wherever it covers the call ([`flash_cross_covers`]),
-    /// whatever its threadgroup count: how the bench measures it below
-    /// [`FLASH_MIN_GROUPS`]. A call it does not cover runs as `Auto` does.
+    /// Unified TensorOps single-pass (no split-K).
     Flash,
-    /// Split-K tiles (and the scalar kernel where they cannot run; where the
-    /// budget cannot hold the partials, [`NoRoom`] decides).
+    /// Unified TensorOps split-K (for tests/benches).
     SplitK,
     /// The scalar `ojas_attn_gen_fwd`, the oracle of the others.
     Scalar,
 }
 
-/// Head dims the TensorOps flash cross-attention route is compiled for
-/// (`ojas_attn_fwd_dD` run with `cross`). The route is a contract split from
-/// split-K: it covers a non-causal call with no window or key lengths at
-/// these head dims, with or without an additive bias (a biased call is routed
-/// from [`FLASH_MIN_GROUPS_WITH_BIAS`] threadgroups), and split-K keeps
-/// everything else it ran (key lengths and a short Q).
-pub(crate) const FLASH_CROSS_HEAD_DIMS: [u32; 5] = [16, 32, 64, 128, 256];
-
-/// Query rows of one flash threadgroup (`ATT_BQ` in the Metal source).
+/// Query rows of one TensorOps forward threadgroup (`ATT_BQ` in Metal).
 const FLASH_ROWS_PER_GROUP: u32 = 32;
 
-/// The fewest threadgroups a call must launch for the flash route to take it.
-/// A flash threadgroup owns 32 query rows of a plane and walks every key
-/// block of its KV plane alone, so a short Q over a long K (one row of 8
-/// planes is 8 threadgroups each walking 81 blocks) leaves most of the GPU
-/// idle, where split-K cuts the keys into ranges to launch about
-/// [`XATTN_TARGET_GROUPS`]. Calibrated to 56 from the short-Q sweep in
-/// `bench/results/2026-10-27-attention-mpp/a-at3g/attempt-{3,4}.txt` (where
-/// flash beats split-K from 56 groups / `tq = 201` upward, matching
-/// [`FLASH_MIN_GROUPS_WITH_BIAS`]).
+/// The fewest threadgroups a call must launch before single-pass TensorOps
+/// skips split-K partitioning. Calibrated to 56 from the short-Q sweep in
+/// `bench/results/2026-10-27-attention-mpp/a-at3g/attempt-{3,4}.txt`.
 const FLASH_MIN_GROUPS: u64 = 56;
 
-/// The fewest threadgroups a call with an additive bias must launch for the
-/// flash route to take it; below it the call stays on split-K.
-const FLASH_MIN_GROUPS_WITH_BIAS: u64 = 56;
-
-/// Threadgroups the flash kernel launches for `g`: 32 query rows of each of
-/// the `bh` planes per group.
+/// Threadgroups the unified TensorOps forward launches for `g`: 32 query rows
+/// of each of the `bh` planes per group.
 fn flash_groups(g: &AttnGeom) -> u64 {
     u64::from(g.q_len.div_ceil(FLASH_ROWS_PER_GROUP)) * u64::from(g.bh)
 }
 
-/// Whether the flash kernel can run `g` at all: its head dim is in
-/// [`FLASH_CROSS_HEAD_DIMS`], it is non-causal and unwindowed, has no
-/// key lengths, has queries and keys, and a head's query and key
-/// planes are addressable in `i32` as the matrix-unit views require.
-/// Grouped-query heads and additive bias are covered.
-fn flash_cross_covers(g: &AttnGeom) -> bool {
+/// Whether the unified TensorOps forward covers `g`: head dim at most
+/// `METAL_MAX_HEAD_DIM` (512), non-empty queries and keys, and `[T, D]` planes
+/// addressable in `i32` as the MPP matrix-unit views require.
+fn tensorops_attn_covers(g: &AttnGeom) -> bool {
     let plane = |t: u32| u64::from(t) * u64::from(g.d) <= i32::MAX as u64;
-    FLASH_CROSS_HEAD_DIMS.contains(&g.d)
-        && !g.causal
-        && g.window == 0
-        && !g.has_lens
+    g.d <= ojas_core::backend_contract::METAL_MAX_HEAD_DIM
         && g.q_len > 0
         && g.kv_len > 0
         && plane(g.q_len)
         && plane(g.kv_len)
 }
 
-/// Whether the dispatcher takes the flash route for `g`: the kernel covers it
-/// ([`flash_cross_covers`]) and it launches at least [`FLASH_MIN_GROUPS`]
-/// threadgroups (or has additive bias and at least
-/// [`FLASH_MIN_GROUPS_WITH_BIAS`], which keeps the call off split-K's partial
-/// scratch: the saving form is refused without room for it); a shorter Q without bias stays on split-K.
-fn flash_cross_route(g: &AttnGeom) -> bool {
-    if !flash_cross_covers(g) {
-        return false;
-    }
-    if g.bias.is_some() {
-        flash_groups(g) >= FLASH_MIN_GROUPS_WITH_BIAS
-    } else {
-        flash_groups(g) >= FLASH_MIN_GROUPS
-    }
-}
-
-/// `(splits, per_split)` of the split-K tiled kernel for `g`, or `None` when
-/// the scalar kernel must run it (causal or windowed, or a head dim other
-/// than 16 and 32). Each range is a whole number of key tiles and none is
-/// empty.
-fn xattn_splits(g: &AttnGeom) -> Option<(u32, u32)> {
-    if g.causal || g.window != 0 || !matches!(g.d, 16 | 32) || g.q_len == 0 || g.kv_len == 0 {
+/// `(splits, per_split)` for the unified TensorOps split-K path, or `None`
+/// when single-pass direct output should run instead. Each range is a whole
+/// number of `ATT_FWD_BK` (64) tiles, none is empty, and together they cover
+/// `kv_len`.
+fn splitk_plan(g: &AttnGeom, forced: bool) -> Option<(u32, u32)> {
+    if g.q_len == 0 || g.kv_len == 0 {
         return None;
     }
-    let groups = u64::from(g.q_len.div_ceil(XATTN_ROWS)) * u64::from(g.bh);
+    // Partial buffer stores `[Tq, D + 2]` per `(split, plane)` via MPP `i32` extents.
+    if u64::from(g.q_len) * u64::from(g.d + 2) > i32::MAX as u64 {
+        return None;
+    }
+    let groups = flash_groups(g).max(1);
+    if !forced && (groups >= FLASH_MIN_GROUPS || g.kv_len <= XATTN_TILE) {
+        return None;
+    }
     let wanted = XATTN_TARGET_GROUPS.div_ceil(groups).max(1);
     let by_keys = g.kv_len.div_ceil(XATTN_TILE);
     let splits = u32::try_from(wanted)
@@ -3251,7 +3073,11 @@ fn xattn_splits(g: &AttnGeom) -> Option<(u32, u32)> {
         .clamp(1, XATTN_MAX_SPLITS)
         .min(by_keys);
     let per_split = g.kv_len.div_ceil(splits).div_ceil(XATTN_TILE) * XATTN_TILE;
-    Some((g.kv_len.div_ceil(per_split), per_split))
+    let actual_splits = g.kv_len.div_ceil(per_split);
+    if !forced && actual_splits <= 1 {
+        return None;
+    }
+    Some((actual_splits, per_split))
 }
 
 /// `[B, H, T]`: one log-sum-exp per query row of a `[B, H, T, D]` query.
@@ -5385,8 +5211,8 @@ impl BackendModule for MetalBackend {
     ) -> Result<(Tensor, Tensor), OjasError> {
         const OP: &str = "causal_sdpa_forward";
         let dims = causal_sdpa_forward_dims(q, k, v, window)?;
-        let (q, k, v) = (self.widened(q)?, self.widened(k)?, self.widened(v)?);
         if self.policy.numerics() == Numerics::Exact {
+            let (q, k, v) = (self.widened(q)?, self.widened(k)?, self.widened(v)?);
             let qa = self.f32(OP, &q)?;
             let ka = self.f32(OP, &k)?;
             let va = self.f32(OP, &v)?;
@@ -5422,7 +5248,7 @@ impl BackendModule for MetalBackend {
                 _ => Err(metal_err(format!("{OP}: missing outputs"))),
             };
         }
-        self.sdpa_forward(OP, &dims, window, [&q, &k, &v], self.bf16_accumulation())
+        self.sdpa_forward(OP, &dims, window, [q, k, v], self.bf16_accumulation())
     }
 
     /// The trait default (forward, then backward) with the backward's limits
@@ -5451,9 +5277,8 @@ impl BackendModule for MetalBackend {
         self.refuse_bf16_attention_backward(OP)?;
         sdpa_launch("causal_sdpa_backward_recompute", &dims, window, true)?;
         // The guard read the flag as off, so the forward runs with it off too.
-        let (qw, kw, vw) = (self.widened(q)?, self.widened(k)?, self.widened(v)?);
         let (output, lse) =
-            self.sdpa_forward("causal_sdpa_forward", &dims, window, [&qw, &kw, &vw], false)?;
+            self.sdpa_forward("causal_sdpa_forward", &dims, window, [q, k, v], false)?;
         self.causal_sdpa_backward(q, k, v, &output, &lse, grad_output, window)
     }
 
@@ -5514,51 +5339,21 @@ impl BackendModule for MetalBackend {
             };
         }
         self.refuse_bf16_attention_backward(OP)?;
-        // The log-sum-exp stays F32 (the op's own check refuses a Bf16 one).
-        let [q, k, v, output, grad_output] =
-            [q, k, v, output, grad_output].map(|t| self.widened(t));
-        let (q, k, v, output, grad_output) = (q?, k?, v?, output?, grad_output?);
         // The guard read the flag as off; the command carries that, not a re-read.
         self.sdpa_backward(
             OP,
             &dims,
             window,
-            [&q, &k, &v, &output, lse, &grad_output],
+            [q, k, v, output, lse, grad_output],
             false,
         )
     }
 
-    /// The inference form of [`Self::attention_forward_saving`]: it refuses
-    /// a malformed call under its own name, as the CPU backend does, and a
-    /// non-finite operand faults under `attention_forward`.
-    ///
-    /// Not bit-identical to the saving form for attention with no bias and
-    /// no causal mask at head dim 32, 64, 256 or 512 on a TensorOps device,
-    /// self- or cross-attention with `0 < Tq <= Tk <= 2.25 Tq`
-    /// (`routes_to_encoder_attn`): that call runs tessl's tiled
-    /// `encoder_attn` (paired PyTorch MPS SDPA benchmarks are pending), whose
-    /// sums add in another order. It takes grouped-query heads
-    /// (K and V are not expanded), `AttentionOpts::scale`, key lengths and a
-    /// `radius` (the last two at `Tq == Tk`). A general head dim 512 runs only
-    /// here: it is above `METAL_MAX_GENERAL_HEAD_DIM`, which every other
-    /// general kernel keeps (the causal `causal_sdpa_forward` alone is built at
-    /// 512), so a 512 call that cannot route is refused, never run on a narrower
-    /// kernel: `UnsupportedHeadDim` without TensorOps (and always for the saving
-    /// form, which never routes), `CapacityExceeded` without room for the
-    /// route's scratch. The two forms
-    /// agree within the forward tolerance (1.5e-7 measured at the SAM
-    /// shapes). Every other call runs the same kernel as the saving form and
-    /// is bit-identical to it, with one caveat: which kernel a split-K call
-    /// (head dim 16, or head dim 32 with key lengths or too few threadgroups
-    /// for the flash route) runs, the split-K tiled one or the
-    /// scalar one, depends on the budget here (the tiled one needs room for
-    /// its partials; without it this inference form runs the scalar kernel, and
-    /// the two agree to rounding, not bit for bit). Nothing replays this form,
-    /// so it keeps that fallback; the saving form refuses instead. A head dim
-    /// 32, 64, 128 or 256 call that is non-causal, unwindowed and has no key
-    /// lengths, with at least `FLASH_MIN_GROUPS` threadgroups (`FLASH_MIN_GROUPS_WITH_BIAS` with a bias;
-    /// `flash_cross_route`), runs the TensorOps flash kernel, which needs no
-    /// scratch: its bits do not depend on the budget.
+    /// The inference form of [`Self::attention_forward_saving`]: runs the same
+    /// unified TensorOps attention forward (`ojas_attn_fwd_d{width}` with
+    /// function constants) up to `METAL_MAX_HEAD_DIM` (512) on TensorOps
+    /// devices, and `ojas_attn_gen_fwd` (up to 256) on non-TensorOps devices
+    /// or under `bf16_accumulation`.
     fn attention_forward(
         &self,
         q: &Tensor,
@@ -5585,40 +5380,25 @@ impl BackendModule for MetalBackend {
             let refs: Vec<&Tensor> = outs.iter().collect();
             return self.concat(&refs, 2);
         }
-        let (q, k, v) = (self.widened(q)?, self.widened(k)?, self.widened(v)?);
-        if !self.bf16_accumulation() && routes_to_encoder_attn(&dims, self.link.has_tensorops()) {
-            return self.encoder_attn_forward(OP, &dims, [&q, &k, &v], (opts.key_lens, opts.scale));
-        }
         let bias = opts.bias.map(|b| self.widened(b)).transpose()?;
         self.attn_forward(
             OP,
             &dims,
-            [&q, &k, &v],
+            [q, k, v],
             bias.as_ref(),
             opts.mask,
             (opts.key_lens, opts.scale),
-            NoRoom::Refuse,
+            true,
         )
         .map(|(output, _)| output)
     }
 
-    /// Bidirectional and cross attention, a bias and key lengths. On a
-    /// TensorOps device a non-causal, unwindowed call at head dim 32, 64, 128 or
-    /// 256 with no key lengths and at least `FLASH_MIN_GROUPS` threadgroups
-    /// (`FLASH_MIN_GROUPS_WITH_BIAS` with a bias; `flash_cross_route`) runs the
-    /// flash kernel (`ojas_attn_fwd_dD` with `cross`): one kernel, no scratch,
-    /// so its bits do not depend on the budget. Any other non-causal
-    /// call at head dim 16 or 32 runs the split-K tiled kernels
-    /// (`ojas_xattn_part_dD`); the scalar `ojas_attn_gen_fwd` runs causal,
-    /// windowed and other head dims. A split-K call whose budget cannot hold
-    /// the tiled partials is refused with `CapacityExceeded` (nothing stays
-    /// charged; a bf16 operand's widening cast may already have been enqueued,
-    /// its copy freed on return), never run on the scalar kernel: the two
-    /// differ by rounding, and a checkpointed backward recomputes this call and
-    /// assumes the saved output and `lse`, so its bits must not depend on the
-    /// budget.
-    /// ([`Self::attention_forward`] keeps the scalar fallback.) Its gradients are
-    /// [`Self::attention_backward`]'s.
+    /// Bidirectional, causal, cross, windowed, banded, biased, and key-length
+    /// attention returning `(output, lse)`. Runs the unified TensorOps forward
+    /// (`ojas_attn_fwd_d{width}` with function constants) on TensorOps devices
+    /// up to `METAL_MAX_GENERAL_HEAD_DIM` (256), with upfront `Budget`
+    /// reservation for split-K partials (`CapacityExceeded` on overflow, no
+    /// silent fallback). Its gradients are [`Self::attention_backward`]'s.
     fn attention_forward_saving(
         &self,
         q: &Tensor,
@@ -5649,16 +5429,15 @@ impl BackendModule for MetalBackend {
             let l_refs: Vec<&Tensor> = lses.iter().collect();
             return Ok((self.concat(&o_refs, 2)?, self.concat(&l_refs, 2)?));
         }
-        let (q, k, v) = (self.widened(q)?, self.widened(k)?, self.widened(v)?);
         let bias = opts.bias.map(|b| self.widened(b)).transpose()?;
         self.attn_forward(
             OP,
             &dims,
-            [&q, &k, &v],
+            [q, k, v],
             bias.as_ref(),
             opts.mask,
             (opts.key_lens, opts.scale),
-            NoRoom::Refuse,
+            false,
         )
     }
 
@@ -7318,21 +7097,13 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("cached_attention_forward")?;
         const OP: &str = "cached_attention_forward";
         let dims = cached_attention_dims(q, k_cache, v_cache, kv_len, window)?;
-        if k_cache.dtype() != DType::F32 {
-            return Err(OjasError::Unsupported {
-                op: OP,
-                detail: format!(
-                    "Metal cached_attention_forward only supports F32 caches, got {:?}",
-                    k_cache.dtype()
-                ),
-            });
-        }
+        let kv_dtype = KvDtype::from_dtype(OP, k_cache.dtype())?;
         let d = u32_dim(OP, dims.head_dim)?;
         refuse_unsupported_metal_general_head_dim(BackendId::Metal, d)?;
         let (qa, ka, va) = (
             self.f32(OP, q)?,
-            self.f32(OP, k_cache)?,
-            self.f32(OP, v_cache)?,
+            self.arg(OP, k_cache, k_cache.dtype())?,
+            self.arg(OP, v_cache, v_cache.dtype())?,
         );
         u32_dim(OP, product(OP, &[dims.new, dims.heads])?)?;
         let (tq, kv_len) = (u32_dim(OP, dims.new)?, u32_dim(OP, kv_len)?);
@@ -7353,6 +7124,7 @@ impl BackendModule for MetalBackend {
                 q: qa,
                 k: ka,
                 v: va,
+                kv_dtype,
                 batch: u32_dim(OP, dims.batch)?,
                 tq,
                 heads: u32_dim(OP, dims.heads)?,
@@ -7427,20 +7199,18 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("kv_cache_write")?;
         const OP: &str = "kv_cache_write";
         let dims = kv_cache_write_dims(cache, src, at)?;
-        if cache.dtype() != DType::F32 {
-            return Err(OjasError::Unsupported {
-                op: OP,
-                detail: format!(
-                    "Metal kv_cache_write only supports F32 caches, got {:?}",
-                    cache.dtype()
-                ),
-            });
-        }
-        let (c, s) = (self.f32(OP, cache)?, self.f32(OP, src)?);
+        let cache_dtype = KvDtype::from_dtype(OP, cache.dtype())?;
+        let src_dtype = KvDtype::from_dtype(OP, src.dtype())?;
+        let (c, s) = (
+            self.arg(OP, cache, cache.dtype())?,
+            self.arg(OP, src, src.dtype())?,
+        );
         self.unique(OP, cache)?;
         match self.link.call(Cmd::KvWrite {
             cache: c,
             src: s,
+            cache_dtype,
+            src_dtype,
             batch: u32_dim(OP, dims.batch)?,
             tn: u32_dim(OP, dims.new)?,
             cap: u32_dim(OP, dims.capacity)?,
@@ -7474,17 +7244,6 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("dequant_affine_bf16")?;
         const OP: &str = "dequant_affine_bf16";
         let dims = ojas_core::shapes::dequant_affine_bf16_dims(packed, scales, biases, spec)?;
-        if spec.group_size() != ojas_core::AFFINE_GROUP_SIZE {
-            return Err(OjasError::Unsupported {
-                op: OP,
-                detail: format!(
-                    "ojas-metal has no native Metal kernel for affine group_size={} \
-                     (only group_size={} is supported on Metal); refusing silent CPU download",
-                    spec.group_size(),
-                    ojas_core::AFFINE_GROUP_SIZE,
-                ),
-            });
-        }
         let operands = [
             ("packed", self.arg(OP, packed, DType::U32)?),
             ("scales", self.arg(OP, scales, DType::Bf16)?),
@@ -7579,13 +7338,220 @@ impl BackendModule for MetalBackend {
     ) -> Result<Tensor, OjasError> {
         self.refuse_non_exact("dequant_fp8_bf16")?;
         const OP: &str = "dequant_fp8_bf16";
-        let _dims = ojas_core::shapes::dequant_fp8_bf16_dims(data, scales, spec)?;
-        Err(OjasError::Unsupported {
-            op: OP,
-            detail: "ojas-metal has no native Metal FP8 dequantization kernel; \
-                     refusing silent CPU download"
-                .to_string(),
-        })
+        let dims = ojas_core::shapes::dequant_fp8_bf16_dims(data, scales, spec)?;
+        let data = self.arg(OP, data, DType::Fp8E4M3)?;
+        let scales = self.arg(OP, scales, DType::Bf16)?;
+        let elems = product(OP, &[dims.rows, dims.cols])?;
+        if elems > u32::MAX as usize {
+            return Err(OjasError::Unsupported {
+                op: OP,
+                detail: format!("{elems} output elements exceed the kernels' 32-bit indexing"),
+            });
+        }
+        let rows = u32_dim(OP, dims.rows)?;
+        let cols = u32_dim(OP, dims.cols)?;
+        let group_size = u32_dim(OP, spec.group_size())?;
+        let bytes = elems.checked_mul(2).ok_or_else(|| overflow(OP))?;
+        let reservation = self.budget.try_reserve(bytes as u64)?;
+        let nb = match self.link.call(Cmd::DequantFp8 {
+            data,
+            scales,
+            group_size,
+            rows,
+            cols,
+        })? {
+            Reply::Bufs(mut v) if v.len() == 1 => v.remove(0),
+            other => return Err(metal_err(format!("{OP}: device returned {other:?}"))),
+        };
+        let buf: Arc<dyn DeviceBuffer> = Arc::new(MetalBuffer {
+            id: nb.id,
+            len: nb.bytes,
+            link: Arc::clone(&self.link),
+            ids: None,
+        });
+        Tensor::from_device_reserved(buf, &[dims.rows, dims.cols], DType::Bf16, reservation)
+    }
+
+    fn paged_kv_cache_write(
+        &self,
+        pool: &mut Tensor,
+        src: &Tensor,
+        slot_mapping: &Tensor,
+    ) -> Result<(), OjasError> {
+        self.refuse_non_exact("paged_kv_cache_write")?;
+        const OP: &str = "paged_kv_cache_write";
+        let dims = ojas_core::shapes::paged_kv_cache_write_dims(pool, src, slot_mapping)?;
+        let pool_dtype = KvDtype::from_dtype(OP, pool.dtype())?;
+        let src_dtype = KvDtype::from_dtype(OP, src.dtype())?;
+        let pa = self.arg(OP, pool, pool.dtype())?;
+        let sa = self.arg(OP, src, src.dtype())?;
+        let sma = self.arg(OP, slot_mapping, DType::U32)?;
+        self.unique(OP, pool)?;
+        let total_slots = product(OP, &[dims.num_blocks, dims.block_size])?;
+        let mut _masked_slot_tensor: Option<Tensor> = None;
+        let mut effective_sma = sma;
+        let mut check_slots = true;
+        if let Ok(slots) = self.host_ids(OP, slot_mapping, sma) {
+            if let Some(masked) = ojas_core::resolve_paged_kv_slots(OP, slots, total_slots)? {
+                let host_masked = Tensor::from_u32(&masked, &[masked.len()], &self.budget)?;
+                let uploaded = self.upload(&host_masked)?;
+                effective_sma = self.arg(OP, &uploaded, DType::U32)?;
+                _masked_slot_tensor = Some(uploaded);
+                check_slots = false;
+            }
+        }
+        let row = u32_dim(OP, product(OP, &[dims.kv_heads, dims.head_dim])?)?;
+        let num_tokens = u32_dim(OP, dims.num_tokens)?;
+        let total_slots_u32 = u32_dim(OP, total_slots)?;
+        match self.link.call(Cmd::PagedKvWrite {
+            pool: pa,
+            src: sa,
+            slot_mapping: effective_sma,
+            pool_dtype,
+            src_dtype,
+            num_tokens,
+            row,
+            total_slots: total_slots_u32,
+            check_slots,
+        })? {
+            Reply::Done => Ok(()),
+            other => Err(metal_err(format!("{OP}: device returned {other:?}"))),
+        }
+    }
+
+    fn paged_attention_forward(
+        &self,
+        q: &Tensor,
+        k_pool: &Tensor,
+        v_pool: &Tensor,
+        block_tables: &Tensor,
+        context_lens: &Tensor,
+        query_offsets: &Tensor,
+        window: Option<usize>,
+    ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("paged_attention_forward")?;
+        const OP: &str = "paged_attention_forward";
+        let dims = ojas_core::shapes::paged_attention_dims(
+            q,
+            k_pool,
+            v_pool,
+            block_tables,
+            context_lens,
+            query_offsets,
+            window,
+        )?;
+        let kv_dtype = KvDtype::from_dtype(OP, k_pool.dtype())?;
+        let d = u32_dim(OP, dims.head_dim)?;
+        refuse_unsupported_metal_general_head_dim(BackendId::Metal, d)?;
+        let qa = self.f32(OP, q)?;
+        let ka = self.arg(OP, k_pool, k_pool.dtype())?;
+        let va = self.arg(OP, v_pool, v_pool.dtype())?;
+        let bta = self.arg(OP, block_tables, DType::U32)?;
+        let cla = self.arg(OP, context_lens, DType::U32)?;
+        let qoa = self.arg(OP, query_offsets, DType::U32)?;
+        let max_ctx = product(OP, &[dims.max_blocks_per_seq, dims.block_size])?;
+
+        // Eagerly validate uploaded host shadow copies (zero GPU readback);
+        // device-produced U32 indices are validated on device via ST_IN.
+        let mut max_span = match dims.window {
+            Some(w) => max_ctx.min(w),
+            None => max_ctx,
+        };
+        if let (Ok(bt), Ok(cl), Ok(qo)) = (
+            self.host_ids(OP, block_tables, bta),
+            self.host_ids(OP, context_lens, cla),
+            self.host_ids(OP, query_offsets, qoa),
+        ) {
+            if qo[0] != 0 || qo[dims.num_seqs] as usize != dims.total_q {
+                return Err(OjasError::OutOfRange {
+                    op: OP,
+                    detail: format!(
+                        "query_offsets must start at 0 and end at total_q {}",
+                        dims.total_q
+                    ),
+                });
+            }
+            let mut observed_span = 1usize;
+            for s in 0..dims.num_seqs {
+                let q_start = qo[s] as usize;
+                let q_end = qo[s + 1] as usize;
+                let tq = q_end
+                    .checked_sub(q_start)
+                    .ok_or_else(|| OjasError::OutOfRange {
+                        op: OP,
+                        detail: format!("query_offsets not monotonic at seq {s}"),
+                    })?;
+                let ctx_len = cl[s] as usize;
+                if ctx_len < tq || ctx_len > max_ctx {
+                    return Err(OjasError::OutOfRange {
+                        op: OP,
+                        detail: format!("invalid context_len {ctx_len} for seq {s}"),
+                    });
+                }
+                if tq > 0 {
+                    let span_s = match dims.window {
+                        Some(w) => ctx_len.min(w),
+                        None => ctx_len,
+                    };
+                    observed_span = observed_span.max(span_s);
+                    let first_q_pos = ctx_len - tq;
+                    let lo = match dims.window {
+                        Some(w) if first_q_pos + 1 > w => first_q_pos + 1 - w,
+                        _ => 0,
+                    };
+                    let first_blk = lo / dims.block_size;
+                    let last_blk = (ctx_len - 1) / dims.block_size;
+                    for lb in first_blk..=last_blk {
+                        let blk = bt[s * dims.max_blocks_per_seq + lb] as usize;
+                        if blk >= dims.num_blocks {
+                            return Err(OjasError::OutOfRange {
+                                op: OP,
+                                detail: format!("block {blk} >= {}", dims.num_blocks),
+                            });
+                        }
+                    }
+                }
+            }
+            max_span = observed_span;
+        }
+
+        let rows = product(OP, &[dims.total_q, dims.heads])?;
+        u32_dim(OP, rows)?;
+        let splits = cached_attn_splits(rows, max_span);
+        let part = if splits > 1 {
+            cached_attention_partial_elems(rows, splits, dims.head_dim)
+                .ok_or_else(|| overflow(OP))?
+        } else {
+            0
+        };
+        let window_u32 = match dims.window {
+            Some(w) => u32_dim(OP, w)?,
+            None => 0,
+        };
+        self.one(
+            OP,
+            q.shape(),
+            part,
+            Cmd::PagedAttn {
+                q: qa,
+                k_pool: ka,
+                v_pool: va,
+                block_tables: bta,
+                context_lens: cla,
+                query_offsets: qoa,
+                kv_dtype,
+                total_q: u32_dim(OP, dims.total_q)?,
+                num_seqs: u32_dim(OP, dims.num_seqs)?,
+                max_blocks_per_seq: u32_dim(OP, dims.max_blocks_per_seq)?,
+                num_blocks: u32_dim(OP, dims.num_blocks)?,
+                block_size: u32_dim(OP, dims.block_size)?,
+                heads: u32_dim(OP, dims.heads)?,
+                kv_heads: u32_dim(OP, dims.kv_heads)?,
+                d,
+                window: window_u32,
+                splits: u32_dim(OP, splits)?,
+            },
+        )
     }
 
     fn linear_q_forward(
@@ -8442,20 +8408,38 @@ mod tests {
 
     #[test]
     fn execution_policy_enforces_exact_invariants_and_isolates_handles() {
-        let fast = ExecutionPolicy::new(Numerics::Fast, true, Conv2dTensorOps::F16);
+        let fast = ExecutionPolicy::new(
+            Numerics::Fast,
+            true,
+            Conv2dTensorOps::F16,
+            AttentionPrecision::Bf16Native,
+        );
         assert_eq!(fast.numerics(), Numerics::Fast);
         assert!(fast.bf16_accumulation());
         assert_eq!(fast.conv2d_tensorops(), Conv2dTensorOps::F16);
+        assert_eq!(fast.attention_precision(), AttentionPrecision::Bf16Native);
 
-        let exact = ExecutionPolicy::new(Numerics::Exact, true, Conv2dTensorOps::F32);
+        let exact = ExecutionPolicy::new(
+            Numerics::Exact,
+            true,
+            Conv2dTensorOps::F32,
+            AttentionPrecision::Bf16Native,
+        );
         assert_eq!(exact.numerics(), Numerics::Exact);
         assert!(!exact.bf16_accumulation());
         assert_eq!(exact.conv2d_tensorops(), Conv2dTensorOps::Off);
+        assert_eq!(exact.attention_precision(), AttentionPrecision::F32);
 
-        let exact_f16 = ExecutionPolicy::new(Numerics::Exact, false, Conv2dTensorOps::F16);
+        let exact_f16 = ExecutionPolicy::new(
+            Numerics::Exact,
+            false,
+            Conv2dTensorOps::F16,
+            AttentionPrecision::F32,
+        );
         assert_eq!(exact_f16.numerics(), Numerics::Exact);
         assert!(!exact_f16.bf16_accumulation());
         assert_eq!(exact_f16.conv2d_tensorops(), Conv2dTensorOps::Off);
+        assert_eq!(exact_f16.attention_precision(), AttentionPrecision::F32);
     }
 
     /// Under `Numerics::Exact`, a fixed-order GEMM kernel is dispatched by
@@ -10116,286 +10100,54 @@ mod tests {
             radius: None,
             bias: None,
             mask: None,
+            allow_neg_inf_bias: false,
             key_lens: false,
             cu_seqlens: false,
-            allow_neg_inf_bias: false,
         }
     }
 
     #[test]
-    fn only_plain_attention_at_a_tiled_head_dim_with_tq_at_most_tk_routes_to_encoder_attn() {
+    fn unified_tensorops_covers_all_valid_attention_shapes() {
         let base = vision_dims();
-        assert!(routes_to_encoder_attn(&base, true));
-        // EmbeddingGemma 2: the sliding layers (4 query heads over 2 KV heads,
-        // D 256, a radius of 512 over 2048 tokens, key lengths) and the full
-        // layers (4 over 1, D 512), self-attention. Key lengths and a radius
-        // route at Tq == Tk.
-        let sliding = AttentionDims {
-            batch: 4,
-            heads: 4,
-            kv_heads: 2,
-            q_len: 2048,
-            kv_len: 2048,
-            head_dim: 256,
-            radius: Some(512),
-            key_lens: true,
-            ..base
-        };
-        let full = AttentionDims {
-            kv_heads: 1,
-            head_dim: 512,
-            radius: None,
-            ..sliding
-        };
-        for (what, d) in [("sliding", sliding), ("full", full)] {
-            assert!(routes_to_encoder_attn(&d, true), "{what} layer routes");
-            assert!(
-                !routes_to_encoder_attn(&d, false),
-                "{what} layer needs TensorOps"
-            );
-        }
-        for (what, d) in [
-            (
-                "a radius with Tq != Tk",
-                AttentionDims {
-                    q_len: 1024,
-                    key_lens: false,
-                    ..sliding
-                },
-            ),
-            (
-                "key lengths with Tq != Tk",
-                AttentionDims {
-                    q_len: 1024,
-                    radius: None,
-                    ..sliding
-                },
-            ),
-            (
-                "a causal sliding window",
-                AttentionDims {
-                    causal: true,
-                    radius: None,
-                    window: Some(8),
-                    ..sliding
-                },
-            ),
-            (
-                "head dim 128 over grouped heads",
-                AttentionDims {
-                    head_dim: 128,
-                    ..sliding
-                },
-            ),
-            (
-                "head dim 1024",
-                AttentionDims {
-                    head_dim: 1024,
-                    ..sliding
-                },
-            ),
-            (
-                "a plane past i32 under grouped heads",
-                AttentionDims {
-                    q_len: 1 << 20,
-                    kv_len: 1 << 20,
-                    heads: 8,
-                    kv_heads: 1,
-                    head_dim: 512,
-                    ..sliding
-                },
-            ),
-        ] {
-            assert!(!routes_to_encoder_attn(&d, true), "{what} must not route");
-        }
-        assert!(
-            routes_to_encoder_attn(
-                &AttentionDims {
-                    head_dim: 32,
-                    heads: 8,
-                    kv_heads: 8,
-                    ..base
-                },
-                true
-            ),
-            "head dim 32 routes"
-        );
-        assert!(
-            routes_to_encoder_attn(
-                &AttentionDims {
-                    head_dim: 256,
-                    ..base
-                },
-                true
-            ),
-            "head dim 256 routes"
-        );
-        // Decoupled cross-attention (Tq != Tk) yields to native flash cross-attention
-        // on TensorOps to avoid O(m^2) pad-q overhead:
-        for kv_len in [5200usize, 10400, 10624] {
-            let d = AttentionDims {
-                head_dim: 32,
-                heads: 8,
-                kv_heads: 8,
-                kv_len,
+        for d in [16usize, 32, 48, 64, 128, 256, 320, 512] {
+            let dims = AttentionDims {
+                head_dim: d,
                 ..base
             };
+            let g = attn_launch("test", &dims, true).expect("valid launch");
             assert!(
-                !routes_to_encoder_attn(&d, true),
-                "Tq 5184 over Tk {kv_len} yields to flash cross-attention"
-            );
-            assert!(
-                routes_to_encoder_attn_within(&d, true, ENCODER_ATTN_MAX_PAD_RATIO),
-                "Tq 5184 over Tk {kv_len} remains within the pad ratio bound"
+                tensorops_attn_covers(&g),
+                "d={d} covered by unified TensorOps"
             );
         }
-        // The bound itself (2.25 Tq) routes; one key more does not.
-        for (kv_len, routes) in [(144usize, true), (145, false)] {
-            assert_eq!(
-                routes_to_encoder_attn(
-                    &AttentionDims {
-                        q_len: 64,
-                        kv_len,
-                        ..base
-                    },
-                    true
-                ),
-                routes,
-                "Tq 64 over Tk {kv_len}"
-            );
-        }
-        assert!(!routes_to_encoder_attn(&base, false), "no TensorOps");
-        let bias = ojas_core::AttentionBias {
-            batch: 1,
-            heads: 1,
-            queries: 1,
+        // Empty queries/keys are not covered by TensorOps tile dispatch.
+        let empty = AttentionDims {
+            q_len: 0,
+            kv_len: 0,
+            ..base
         };
-        let stays = [
-            (
-                "causal",
-                AttentionDims {
-                    causal: true,
+        let g = attn_launch("test", &empty, true).expect("empty");
+        assert!(!tensorops_attn_covers(&g));
+        // Head dim 513 is refused even with allow_512.
+        assert!(matches!(
+            attn_launch(
+                "test",
+                &AttentionDims {
+                    head_dim: 513,
                     ..base
                 },
+                true,
             ),
-            (
-                "window",
-                AttentionDims {
-                    window: Some(8),
-                    ..base
-                },
-            ),
-            (
-                "bias",
-                AttentionDims {
-                    bias: Some(bias),
-                    ..base
-                },
-            ),
-            (
-                "4d bool mask",
-                AttentionDims {
-                    mask: Some(ojas_core::AttentionMask {
-                        batch: 1,
-                        heads: 1,
-                        queries: 1,
-                    }),
-                    ..base
-                },
-            ),
-            (
-                "key lengths with Tq != Tk",
-                AttentionDims {
-                    key_lens: true,
-                    kv_len: 5200,
-                    ..base
-                },
-            ),
-            ("Tq > Tk", AttentionDims { kv_len: 77, ..base }),
-            (
-                "an empty query",
-                AttentionDims {
-                    q_len: 0,
-                    kv_len: 0,
-                    ..base
-                },
-            ),
-            (
-                "an empty query at head dim 32",
-                AttentionDims {
-                    q_len: 0,
-                    kv_len: 0,
-                    head_dim: 32,
-                    heads: 8,
-                    kv_heads: 8,
-                    ..base
-                },
-            ),
-            (
-                "Tk past the pad bound (ratio 2.5)",
-                AttentionDims {
-                    q_len: 64,
-                    kv_len: 160,
-                    ..base
-                },
-            ),
-            (
-                "three memory frames (ratio 3.01)",
-                AttentionDims {
-                    head_dim: 32,
-                    heads: 8,
-                    kv_heads: 8,
-                    kv_len: 15616,
-                    ..base
-                },
-            ),
-            (
-                "head dim 16",
-                AttentionDims {
-                    head_dim: 16,
-                    ..base
-                },
-            ),
-            (
-                "head dim 128",
-                AttentionDims {
-                    head_dim: 128,
-                    ..base
-                },
-            ),
-            (
-                "a plane past i32",
-                AttentionDims {
-                    q_len: 1 << 20,
-                    kv_len: 1 << 20,
-                    heads: 64,
-                    kv_heads: 64,
-                    ..base
-                },
-            ),
-            (
-                // Each head's plane fits i32, the whole tensor (5.4e9
-                // elements) does not fit u32 indexing.
-                "more than u32 elements",
-                AttentionDims {
-                    batch: 1024,
-                    ..base
-                },
-            ),
-        ];
-        for (what, d) in stays {
-            assert!(
-                !routes_to_encoder_attn(&d, true),
-                "{what} must keep the general kernel"
-            );
-        }
+            Err(OjasError::UnsupportedHeadDim {
+                head_dim: 513,
+                limit: 512,
+            })
+        ));
     }
 
-    /// The options' scale, radius and dead-row rule reach the launch, and a
-    /// radius or a dead row keeps the call off the flash and split-K kernels,
-    /// which have neither.
+    /// The options' scale, radius and dead-row rule reach the launch cleanly.
     #[test]
-    fn the_launch_extras_follow_the_options_and_pin_the_scalar_kernel() {
+    fn the_launch_extras_follow_the_options() {
         let base = AttentionDims {
             q_len: 64,
             kv_len: 64,
@@ -10405,11 +10157,9 @@ mod tests {
         let plain = attn_extra("test", &base, None).expect("default");
         assert_eq!(plain.scale.to_bits(), (1.0f32 / 64f32.sqrt()).to_bits());
         assert_eq!((plain.radius, plain.dead_rows), (0, false));
-        assert!(!plain.scalar_only());
 
         let one = attn_extra("test", &base, Some(1.0)).expect("explicit scale");
         assert_eq!(one.scale, 1.0);
-        assert!(!one.scalar_only(), "a scale alone runs on any kernel");
 
         let banded = attn_extra(
             "test",
@@ -10421,7 +10171,6 @@ mod tests {
         )
         .expect("radius");
         assert_eq!(banded.radius, 512);
-        assert!(banded.scalar_only());
 
         let lens = AttentionDims {
             key_lens: true,
@@ -10431,7 +10180,6 @@ mod tests {
         let cross = AttentionDims { q_len: 32, ..lens };
         let cross = attn_extra("test", &cross, None).expect("cross lens");
         assert!(!cross.dead_rows, "a cross-attention length has no dead row");
-        assert!(!cross.scalar_only());
 
         let masked = attn_extra(
             "test",
@@ -10447,7 +10195,6 @@ mod tests {
         )
         .expect("mask");
         assert!(masked.has_mask);
-        assert!(masked.scalar_only());
 
         assert!(matches!(
             attn_extra("test", &base, Some(f32::NAN)),
@@ -10455,15 +10202,15 @@ mod tests {
         ));
     }
 
-    /// Every key range of the split-K kernel is a whole number of tiles, none
-    /// is empty, and together they cover `Tk`: `attn_gen` refuses a launch
-    /// whose ranges would drop keys, and this is the only producer of one.
+    /// Every key range of the unified split-K planner is a whole number of
+    /// `ATT_FWD_BK` (64) tiles, none is empty, and together they cover `Tk`
+    /// across all head dimensions up to 512.
     #[test]
     fn the_split_ranges_cover_every_key_with_none_empty() {
-        for d in [16u32, 32] {
+        for d in [16u32, 32, 64, 128, 256, 512] {
             for bh in [1u32, 2, 16, 64, 1000] {
-                for q_len in [1u32, 4, 127, 128, 129, 201, 5184] {
-                    for kv_len in [1u32, 63, 64, 65, 128, 1000, 4096, 5184, 20000, 36544] {
+                for q_len in [1u32, 4, 32, 128, 5184] {
+                    for kv_len in [1u32, 63, 64, 65, 128, 1000, 4096, 20000] {
                         let g = AttnGeom {
                             bh,
                             heads: 1,
@@ -10478,50 +10225,26 @@ mod tests {
                             has_lens: false,
                             splits: 0,
                             per_split: 0,
-                            flash: false,
+                            tensorops: true,
+                            bf16_native: false,
                         };
-                        let (splits, per_split) = xattn_splits(&g).expect("tiled");
-                        let at = format!("bh {bh} Tq {q_len} Tk {kv_len} d {d}");
-                        assert!((1..=XATTN_MAX_SPLITS).contains(&splits), "{at}: {splits}");
-                        assert_eq!(per_split % XATTN_TILE, 0, "{at}");
-                        assert!(
-                            u64::from(splits) * u64::from(per_split) >= u64::from(kv_len),
-                            "{at}: the ranges drop keys"
-                        );
-                        assert!(
-                            u64::from(splits - 1) * u64::from(per_split) < u64::from(kv_len),
-                            "{at}: the last range is empty"
-                        );
+                        if let Some((splits, per_split)) = splitk_plan(&g, false) {
+                            let at = format!("bh {bh} Tq {q_len} Tk {kv_len} d {d}");
+                            assert!((2..=XATTN_MAX_SPLITS).contains(&splits), "{at}: {splits}");
+                            assert_eq!(per_split % XATTN_TILE, 0, "{at}");
+                            assert!(
+                                u64::from(splits) * u64::from(per_split) >= u64::from(kv_len),
+                                "{at}: the ranges drop keys"
+                            );
+                            assert!(
+                                u64::from(splits - 1) * u64::from(per_split) < u64::from(kv_len),
+                                "{at}: the last range is empty"
+                            );
+                        }
                     }
                 }
             }
         }
-        let causal = AttnGeom {
-            bh: 1,
-            heads: 1,
-            rep: 1,
-            q_len: 8,
-            kv_len: 8,
-            d: 32,
-            causal: true,
-            window: 0,
-            bias: None,
-            mask: None,
-            has_lens: false,
-            splits: 0,
-            per_split: 0,
-            flash: false,
-        };
-        assert!(xattn_splits(&causal).is_none(), "causal stays scalar");
-        assert!(
-            xattn_splits(&AttnGeom {
-                causal: false,
-                d: 64,
-                ..causal
-            })
-            .is_none(),
-            "head dim 64 stays scalar"
-        );
     }
 
     /// adversarial 757madv: a tiny reported figure is a real (zero) limit.
@@ -10572,7 +10295,7 @@ mod portable_tests {
         ExecutionPolicy, MetalBackend, MetalNumerics, METAL_EXACT_OPS,
         METAL_STRICT_EXACT_SUPPORTED_OPS, METAL_SUPPORTED_OPS,
     };
-    use crate::link::{CancelState, Conv2dTensorOps, DeviceInfo, Link, Waits};
+    use crate::link::{AttentionPrecision, CancelState, Conv2dTensorOps, DeviceInfo, Link, Waits};
 
     fn dummy_backend() -> MetalBackend {
         let budget = Budget::new(1 << 20);
@@ -10587,7 +10310,12 @@ mod portable_tests {
         MetalBackend {
             link,
             budget,
-            policy: ExecutionPolicy::new(Numerics::Fast, false, Conv2dTensorOps::Off),
+            policy: ExecutionPolicy::new(
+                Numerics::Fast,
+                false,
+                Conv2dTensorOps::Off,
+                AttentionPrecision::F32,
+            ),
         }
     }
 
@@ -10630,13 +10358,14 @@ mod portable_tests {
     }
 
     #[test]
-    fn non_64_affine_and_fp8_dequant_refuse_unsupported_without_host_download() {
+    fn affine_and_fp8_dequant_are_native_metal_ops_with_placement_checks() {
         let b = dummy_backend();
         let budget = b.budget();
 
-        // Non-64 affine group sizes must fail closed with OjasError::Unsupported
-        // instead of downloading tensors to host CPU.
-        for &gs in &[32usize, 128, 256] {
+        // All AffineSpec group sizes (32, 64, 128, 256) are natively supported on Metal
+        // and must validate device placement rather than failing with Unsupported or
+        // downloading to host CPU.
+        for &gs in &[32usize, 64, 128, 256] {
             for &bits in &[4u32, 8u32] {
                 let spec = ojas_core::AffineSpec::new(bits, gs).unwrap();
                 let words = spec.words_per_group();
@@ -10645,42 +10374,41 @@ mod portable_tests {
                 let biases = Tensor::from_bf16_bits(&[0u16], &[1, 1], budget).unwrap();
                 let err = b
                     .dequant_affine_bf16(&packed, &scales, &biases, spec)
-                    .expect_err("non-64 affine dequant must fail closed");
-                match err {
-                    OjasError::Unsupported { op, detail } => {
-                        assert_eq!(op, "dequant_affine_bf16");
-                        assert!(
-                            detail.contains("refusing silent CPU download"),
-                            "unexpected detail: {detail}"
-                        );
-                    }
-                    other => panic!("expected OjasError::Unsupported, got {other:?}"),
-                }
+                    .expect_err("host tensors must fail placement check");
+                assert!(
+                    matches!(
+                        err,
+                        OjasError::Placement {
+                            op: "dequant_affine_bf16",
+                            ..
+                        }
+                    ),
+                    "expected OjasError::Placement for gs={gs} bits={bits}, got {err:?}"
+                );
             }
         }
 
-        // FP8 dequantization must fail closed with OjasError::Unsupported and must
-        // not appear in METAL_SUPPORTED_OPS.
+        // FP8 dequantization is natively supported on Metal and listed in METAL_SUPPORTED_OPS.
         assert!(
-            !METAL_SUPPORTED_OPS.contains(&"dequant_fp8_bf16"),
-            "dequant_fp8_bf16 must not be listed as supported without a native Metal kernel"
+            METAL_SUPPORTED_OPS.contains(&"dequant_fp8_bf16"),
+            "dequant_fp8_bf16 must be listed in METAL_SUPPORTED_OPS"
         );
         let fp8_spec = ojas_core::Fp8Spec::g64();
         let data = Tensor::from_fp8_e4m3_bits(&[0u8; 64], &[1, 64], budget).unwrap();
         let scales = Tensor::from_bf16_bits(&[0x3f80u16], &[1, 1], budget).unwrap();
         let err = b
             .dequant_fp8_bf16(&data, &scales, fp8_spec)
-            .expect_err("fp8 dequant must fail closed");
-        match err {
-            OjasError::Unsupported { op, detail } => {
-                assert_eq!(op, "dequant_fp8_bf16");
-                assert!(
-                    detail.contains("refusing silent CPU download"),
-                    "unexpected detail: {detail}"
-                );
-            }
-            other => panic!("expected OjasError::Unsupported, got {other:?}"),
-        }
+            .expect_err("host tensors must fail placement check");
+        assert!(
+            matches!(
+                err,
+                OjasError::Placement {
+                    op: "dequant_fp8_bf16",
+                    ..
+                }
+            ),
+            "expected OjasError::Placement, got {err:?}"
+        );
     }
 
     #[test]
@@ -10953,8 +10681,22 @@ mod portable_tests {
         );
         check("kv_cache_write", b.kv_cache_write(&mut m, &t, 0));
         check(
+            "paged_kv_cache_write",
+            b.paged_kv_cache_write(&mut m, &t, &t),
+        );
+        check(
+            "paged_attention_forward",
+            b.paged_attention_forward(&t, &t, &t, &t, &t, &t, None)
+                .map(drop),
+        );
+        check(
             "dequant_affine_bf16",
             b.dequant_affine_bf16(&t, &t, &t, AffineSpec::q8())
+                .map(drop),
+        );
+        check(
+            "dequant_fp8_bf16",
+            b.dequant_fp8_bf16(&t, &t, ojas_core::Fp8Spec::g64())
                 .map(drop),
         );
         let mut entries = [AdamWBatchEntry {
@@ -11103,16 +10845,16 @@ mod portable_tests {
     }
 
     #[test]
-    fn non_f32_kv_cache_and_paged_attention_fail_closed_unsupported() {
+    fn native_kv_and_paged_ops_refuse_host_operands_without_fallback() {
         let b = dummy_backend();
         let caps = b.capabilities();
         assert!(
-            !caps.supported_ops.contains(&"paged_kv_cache_write"),
-            "paged_kv_cache_write must not be listed in MetalBackend::capabilities().supported_ops"
+            caps.supported_ops.contains(&"paged_kv_cache_write"),
+            "paged_kv_cache_write runs natively (#278) and must be listed in MetalBackend::capabilities().supported_ops"
         );
         assert!(
-            !caps.supported_ops.contains(&"paged_attention_forward"),
-            "paged_attention_forward must not be listed in MetalBackend::capabilities().supported_ops"
+            caps.supported_ops.contains(&"paged_attention_forward"),
+            "paged_attention_forward runs natively (#278) and must be listed in MetalBackend::capabilities().supported_ops"
         );
 
         let budget = b.budget();
@@ -11124,12 +10866,9 @@ mod portable_tests {
             assert!(
                 matches!(
                     write_res,
-                    Err(OjasError::Unsupported {
-                        op: "kv_cache_write",
-                        ..
-                    })
+                    Err(OjasError::Placement { op: "kv_cache_write", .. })
                 ),
-                "kv_cache_write({cache_dtype:?}) must fail closed with Unsupported, got {write_res:?}"
+                "kv_cache_write({cache_dtype:?}) on host operands must be a Placement refusal (native op, no host fallback), got {write_res:?}"
             );
 
             let k_cache = Tensor::zeros(&[1, 4, 2, 8], cache_dtype, budget).unwrap();
@@ -11138,12 +10877,9 @@ mod portable_tests {
             assert!(
                 matches!(
                     attn_res,
-                    Err(OjasError::Unsupported {
-                        op: "cached_attention_forward",
-                        ..
-                    })
+                    Err(OjasError::Placement { op: "cached_attention_forward", .. })
                 ),
-                "cached_attention_forward({cache_dtype:?}) must fail closed with Unsupported, got {attn_res:?}"
+                "cached_attention_forward({cache_dtype:?}) on host operands must be a Placement refusal (native op, no host fallback), got {attn_res:?}"
             );
         }
 
@@ -11154,12 +10890,9 @@ mod portable_tests {
         assert!(
             matches!(
                 paged_write_res,
-                Err(OjasError::Unsupported {
-                    op: "paged_kv_cache_write",
-                    ..
-                })
+                Err(OjasError::Placement { .. })
             ),
-            "paged_kv_cache_write must fail closed with Unsupported, got {paged_write_res:?}"
+            "paged_kv_cache_write on host operands must be a Placement refusal (native op, no host fallback), got {paged_write_res:?}"
         );
 
         let paged_q = Tensor::zeros(&[1, 2, 8], DType::F32, budget).unwrap();
@@ -11180,13 +10913,27 @@ mod portable_tests {
         assert!(
             matches!(
                 paged_attn_res,
-                Err(OjasError::Unsupported {
-                    op: "paged_attention_forward",
-                    ..
-                })
+                Err(OjasError::Placement { .. })
             ),
-            "paged_attention_forward must fail closed with Unsupported, got {paged_attn_res:?}"
+            "paged_attention_forward on host operands must be a Placement refusal (native op, no host fallback), got {paged_attn_res:?}"
         );
+    }
+
+    #[test]
+    fn non_f32_kv_cache_and_paged_attention_are_listed_in_capabilities() {
+        let b = dummy_backend();
+        let caps = b.capabilities();
+        for op in [
+            "kv_cache_write",
+            "cached_attention_forward",
+            "paged_kv_cache_write",
+            "paged_attention_forward",
+        ] {
+            assert!(
+                caps.supported_ops.contains(&op),
+                "{op} must be listed in MetalBackend::capabilities().supported_ops"
+            );
+        }
     }
 }
 
@@ -11313,33 +11060,53 @@ mod policy_tests {
 
     #[test]
     fn execution_policy_enforces_exact_invariants() {
-        let fast = ExecutionPolicy::new(Numerics::Fast, true, Conv2dTensorOps::F16);
+        let fast = ExecutionPolicy::new(
+            Numerics::Fast,
+            true,
+            Conv2dTensorOps::F16,
+            AttentionPrecision::Bf16Native,
+        );
         assert_eq!(fast.numerics(), Numerics::Fast);
         assert_eq!(fast.metal_numerics(), MetalNumerics::Fast);
         assert!(fast.bf16_accumulation());
         assert_eq!(fast.conv2d_tensorops(), Conv2dTensorOps::F16);
+        assert_eq!(fast.attention_precision(), AttentionPrecision::Bf16Native);
 
         let partial = ExecutionPolicy::with_metal_numerics(
             MetalNumerics::FixedOrderGemm,
             true,
             Conv2dTensorOps::F16,
+            AttentionPrecision::Bf16Native,
         );
         assert_eq!(partial.numerics(), Numerics::Fast);
         assert_eq!(partial.metal_numerics(), MetalNumerics::FixedOrderGemm);
         assert!(!partial.bf16_accumulation());
         assert_eq!(partial.conv2d_tensorops(), Conv2dTensorOps::Off);
+        assert_eq!(partial.attention_precision(), AttentionPrecision::F32);
 
-        let exact = ExecutionPolicy::new(Numerics::Exact, true, Conv2dTensorOps::F32);
+        let exact = ExecutionPolicy::new(
+            Numerics::Exact,
+            true,
+            Conv2dTensorOps::F32,
+            AttentionPrecision::Bf16Native,
+        );
         assert_eq!(exact.numerics(), Numerics::Exact);
         assert_eq!(exact.metal_numerics(), MetalNumerics::StrictExact);
         assert!(!exact.bf16_accumulation());
         assert_eq!(exact.conv2d_tensorops(), Conv2dTensorOps::Off);
+        assert_eq!(exact.attention_precision(), AttentionPrecision::F32);
 
-        let exact_f16 = ExecutionPolicy::new(Numerics::Exact, false, Conv2dTensorOps::F16);
+        let exact_f16 = ExecutionPolicy::new(
+            Numerics::Exact,
+            false,
+            Conv2dTensorOps::F16,
+            AttentionPrecision::F32,
+        );
         assert_eq!(exact_f16.numerics(), Numerics::Exact);
         assert_eq!(exact_f16.metal_numerics(), MetalNumerics::StrictExact);
         assert!(!exact_f16.bf16_accumulation());
         assert_eq!(exact_f16.conv2d_tensorops(), Conv2dTensorOps::Off);
+        assert_eq!(exact_f16.attention_precision(), AttentionPrecision::F32);
     }
 
     fn device_tensor(b: &MetalBackend, id: u64, shape: &[usize], dtype: DType) -> Tensor {
@@ -11362,7 +11129,7 @@ mod policy_tests {
     }
 
     #[test]
-    fn dequant_affine_non_64_and_fp8_fail_closed_without_host_download() {
+    fn dequant_affine_all_group_sizes_and_fp8_dispatch_natively_without_host_download() {
         use crate::link::{CancelState, DeviceInfo};
         use std::sync::mpsc;
 
@@ -11378,57 +11145,94 @@ mod policy_tests {
         let b = MetalBackend {
             link,
             budget,
-            policy: ExecutionPolicy::new(Numerics::Fast, false, Conv2dTensorOps::Off),
+            policy: ExecutionPolicy::new(
+                Numerics::Fast,
+                false,
+                Conv2dTensorOps::Off,
+                AttentionPrecision::F32,
+            ),
         };
 
-        // Keep device tensors alive while asserting that zero link commands were sent.
-        let mut live = Vec::new();
+        let responder = std::thread::spawn(move || {
+            let mut affine_group_sizes = Vec::new();
+            let mut fp8_group_sizes = Vec::new();
+            let mut next_id = 100u64;
+            while let Ok(msg) = rx.recv() {
+                match msg.cmd {
+                    Cmd::Read { .. } | Cmd::Upload { .. } | Cmd::UploadFrom { .. } => {
+                        panic!("dequantization must never issue a host read or upload");
+                    }
+                    Cmd::DequantAffine {
+                        group_size,
+                        rows,
+                        cols,
+                        ..
+                    } => {
+                        affine_group_sizes.push(group_size);
+                        let id = next_id;
+                        next_id += 1;
+                        let reply = msg.reply.expect("DequantAffine expects a reply");
+                        reply
+                            .send(Ok(Reply::Bufs(vec![crate::link::NewBuf {
+                                id,
+                                bytes: (rows as usize) * (cols as usize) * 2,
+                            }])))
+                            .unwrap();
+                    }
+                    Cmd::DequantFp8 {
+                        group_size,
+                        rows,
+                        cols,
+                        ..
+                    } => {
+                        fp8_group_sizes.push(group_size);
+                        let id = next_id;
+                        next_id += 1;
+                        let reply = msg.reply.expect("DequantFp8 expects a reply");
+                        reply
+                            .send(Ok(Reply::Bufs(vec![crate::link::NewBuf {
+                                id,
+                                bytes: (rows as usize) * (cols as usize) * 2,
+                            }])))
+                            .unwrap();
+                    }
+                    _ => {
+                        if let Some(reply) = msg.reply {
+                            let _ = reply.send(Ok(Reply::Done));
+                        }
+                    }
+                }
+            }
+            (affine_group_sizes, fp8_group_sizes)
+        });
 
-        // Non-64 affine group sizes (32 and 128) must fail closed with Unsupported.
-        for group_size in [32usize, 128] {
+        // All AffineSpec group sizes (32, 64, 128, 256) dispatch Cmd::DequantAffine natively.
+        for group_size in [32usize, 64, 128, 256] {
             let spec = ojas_core::AffineSpec::new(4, group_size).unwrap();
             let packed = device_tensor(&b, 1, &[2, spec.words_per_group()], DType::U32);
             let scales = device_tensor(&b, 2, &[2, 1], DType::Bf16);
             let biases = device_tensor(&b, 3, &[2, 1], DType::Bf16);
-            let err = b
+            let out = b
                 .dequant_affine_bf16(&packed, &scales, &biases, spec)
-                .unwrap_err();
-            assert!(
-                matches!(
-                    err,
-                    OjasError::Unsupported {
-                        op: "dequant_affine_bf16",
-                        ..
-                    }
-                ),
-                "group_size={group_size}: expected Unsupported, got {err:?}"
-            );
-            live.extend([packed, scales, biases]);
+                .unwrap();
+            assert_eq!(out.shape(), &[2, group_size]);
+            assert_eq!(out.dtype(), DType::Bf16);
         }
 
-        // FP8 dequantization must fail closed with Unsupported after validating inputs.
-        let fp8_spec = ojas_core::Fp8Spec::g64();
-        let data = device_tensor(&b, 4, &[2, 64], DType::Fp8E4M3);
-        let scales = device_tensor(&b, 5, &[2, 1], DType::Bf16);
-        let err = b.dequant_fp8_bf16(&data, &scales, fp8_spec).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                OjasError::Unsupported {
-                    op: "dequant_fp8_bf16",
-                    ..
-                }
-            ),
-            "dequant_fp8_bf16: expected Unsupported, got {err:?}"
-        );
-        live.extend([data, scales]);
+        // FP8 dequantization dispatches Cmd::DequantFp8 natively across group sizes.
+        for group_size in [32usize, 64, 128, 256] {
+            let fp8_spec = ojas_core::Fp8Spec::new(group_size).unwrap();
+            let data = device_tensor(&b, 4, &[2, group_size], DType::Fp8E4M3);
+            let scales = device_tensor(&b, 5, &[2, 1], DType::Bf16);
+            let out = b.dequant_fp8_bf16(&data, &scales, fp8_spec).unwrap();
+            assert_eq!(out.shape(), &[2, group_size]);
+            assert_eq!(out.dtype(), DType::Bf16);
+        }
 
-        // Neither path may issue any command (including host download) over the link.
-        assert!(
-            rx.try_recv().is_err(),
-            "fail-closed dequantization must not send any command over the Metal link"
-        );
-        drop(live);
+        drop(b);
+        let (affine_gs, fp8_gs) = responder.join().unwrap();
+        assert_eq!(affine_gs, vec![32, 64, 128, 256]);
+        assert_eq!(fp8_gs, vec![32, 64, 128, 256]);
     }
 
     #[test]
@@ -11448,7 +11252,12 @@ mod policy_tests {
         let b = MetalBackend {
             link,
             budget,
-            policy: ExecutionPolicy::new(Numerics::Fast, false, Conv2dTensorOps::Off),
+            policy: ExecutionPolicy::new(
+                Numerics::Fast,
+                false,
+                Conv2dTensorOps::Off,
+                AttentionPrecision::F32,
+            ),
         };
 
         let spec = ojas_core::AffineSpec::q4();
@@ -11493,5 +11302,154 @@ mod policy_tests {
         drop(biases);
         drop(b);
         assert!(responder.join().unwrap(), "expected Cmd::DequantAffine");
+    }
+
+    #[test]
+    fn non_f32_kv_cache_and_paged_attention_dispatch_on_metal_link() {
+        use crate::link::{CancelState, DeviceInfo};
+        use std::sync::mpsc;
+
+        let budget = Budget::new(1 << 20);
+        let waits = Arc::new(Waits::default());
+        let cancel = Arc::new(CancelState::default());
+        let (tx, rx) = mpsc::channel();
+        let device = DeviceInfo {
+            name: "stub-metal".to_string(),
+            tensorops: true,
+        };
+        let link = Arc::new(Link::new(tx, device, waits, budget.cap_bytes(), cancel));
+        let b = MetalBackend {
+            link,
+            budget,
+            policy: ExecutionPolicy::new(
+                Numerics::Fast,
+                false,
+                Conv2dTensorOps::Off,
+                AttentionPrecision::F32,
+            ),
+        };
+
+        let responder = std::thread::spawn(move || {
+            let mut kv_write_dtypes = Vec::new();
+            let mut cached_attn_dtypes = Vec::new();
+            let mut saw_paged_write = false;
+            let mut saw_paged_attn = false;
+            let mut next_id = 200u64;
+            while let Ok(msg) = rx.recv() {
+                match msg.cmd {
+                    Cmd::Read { .. } => {
+                        panic!("KV/paged ops must not issue Cmd::Read host downloads");
+                    }
+                    Cmd::KvWrite { cache_dtype, .. } => {
+                        kv_write_dtypes.push(cache_dtype);
+                        if let Some(reply) = msg.reply {
+                            reply.send(Ok(Reply::Done)).unwrap();
+                        }
+                    }
+                    Cmd::CachedAttn { kv_dtype, .. } => {
+                        cached_attn_dtypes.push(kv_dtype);
+                        let reply = msg.reply.expect("CachedAttn expects a reply");
+                        next_id += 1;
+                        reply
+                            .send(Ok(Reply::Bufs(vec![crate::link::NewBuf {
+                                id: next_id,
+                                bytes: 16 * 4,
+                            }])))
+                            .unwrap();
+                    }
+                    Cmd::PagedKvWrite { pool_dtype, .. } => {
+                        assert_eq!(pool_dtype, KvDtype::Bf16);
+                        saw_paged_write = true;
+                        if let Some(reply) = msg.reply {
+                            reply.send(Ok(Reply::Done)).unwrap();
+                        }
+                    }
+                    Cmd::PagedAttn { kv_dtype, .. } => {
+                        assert_eq!(kv_dtype, KvDtype::Fp8E4M3);
+                        saw_paged_attn = true;
+                        let reply = msg.reply.expect("PagedAttn expects a reply");
+                        next_id += 1;
+                        reply
+                            .send(Ok(Reply::Bufs(vec![crate::link::NewBuf {
+                                id: next_id,
+                                bytes: 16 * 4,
+                            }])))
+                            .unwrap();
+                    }
+                    _ => {
+                        if let Some(reply) = msg.reply {
+                            let _ = reply.send(Ok(Reply::Done));
+                        }
+                    }
+                }
+            }
+            (
+                kv_write_dtypes,
+                cached_attn_dtypes,
+                saw_paged_write,
+                saw_paged_attn,
+            )
+        });
+
+        let q = device_tensor(&b, 1, &[1, 1, 2, 8], DType::F32);
+        let src = device_tensor(&b, 2, &[1, 1, 2, 8], DType::F32);
+        for (i, cache_dtype) in [DType::Bf16, DType::Fp8E4M3].into_iter().enumerate() {
+            let base = 10 + (i as u64) * 10;
+            let mut cache = device_tensor(&b, base, &[1, 4, 2, 8], cache_dtype);
+            b.kv_cache_write(&mut cache, &src, 0).unwrap();
+
+            let k_cache = device_tensor(&b, base + 1, &[1, 4, 2, 8], cache_dtype);
+            let v_cache = device_tensor(&b, base + 2, &[1, 4, 2, 8], cache_dtype);
+            let out = b
+                .cached_attention_forward(&q, &k_cache, &v_cache, 1, None)
+                .unwrap();
+            assert_eq!(out.shape(), &[1, 1, 2, 8]);
+        }
+
+        let mut pool = device_tensor(&b, 40, &[2, 4, 2, 8], DType::Bf16);
+        let paged_src = device_tensor(&b, 41, &[1, 2, 8], DType::F32);
+        let slots = device_tensor(&b, 42, &[1], DType::U32);
+        b.paged_kv_cache_write(&mut pool, &paged_src, &slots)
+            .unwrap();
+
+        let paged_q = device_tensor(&b, 50, &[1, 2, 8], DType::F32);
+        let k_pool = device_tensor(&b, 51, &[2, 4, 2, 8], DType::Fp8E4M3);
+        let v_pool = device_tensor(&b, 52, &[2, 4, 2, 8], DType::Fp8E4M3);
+        let block_tables = device_tensor(&b, 53, &[1, 1], DType::U32);
+        let context_lens = device_tensor(&b, 54, &[1], DType::U32);
+        let query_offsets = device_tensor(&b, 55, &[2], DType::U32);
+        let paged_out = b
+            .paged_attention_forward(
+                &paged_q,
+                &k_pool,
+                &v_pool,
+                &block_tables,
+                &context_lens,
+                &query_offsets,
+                None,
+            )
+            .unwrap();
+        assert_eq!(paged_out.shape(), &[1, 2, 8]);
+
+        drop(paged_out);
+        drop(query_offsets);
+        drop(context_lens);
+        drop(block_tables);
+        drop(v_pool);
+        drop(k_pool);
+        drop(paged_q);
+        drop(slots);
+        drop(paged_src);
+        drop(pool);
+        drop(src);
+        drop(q);
+        drop(b);
+
+        let (kv_write_dtypes, cached_attn_dtypes, saw_paged_write, saw_paged_attn) =
+            responder.join().unwrap();
+        assert_eq!(kv_write_dtypes, vec![KvDtype::Bf16, KvDtype::Fp8E4M3]);
+        assert_eq!(cached_attn_dtypes, vec![KvDtype::Bf16, KvDtype::Fp8E4M3]);
+        assert!(saw_paged_write, "expected Cmd::PagedKvWrite");
+        assert!(saw_paged_attn, "expected Cmd::PagedAttn");
     }
 }

@@ -110,3 +110,60 @@ inline void dequant_affine_word(
 
 TESSL_DEQUANT_AFFINE_KERNEL(dequant_affine_q8_bf16, 8)
 TESSL_DEQUANT_AFFINE_KERNEL(dequant_affine_q4_bf16, 4)
+
+// Exact OCP FP8 E4M3FN (1 sign, 4 exp bias 7, 3 mantissa, no infinities,
+// 0x7F/0xFF = NaN) to f32.
+inline float fp8_e4m3_to_f32(uchar bits)
+{
+    const uint sign = uint(bits & 0x80u) << 24u;
+    const uint exp = uint((bits >> 3u) & 0x0Fu);
+    const uint man = uint(bits & 0x07u);
+    if (exp == 0u) {
+        if (man == 0u) {
+            return as_type<float>(sign);
+        }
+        // Subnormal: man * 2^-9, exact in f32 (0x3B000000 == 2^-9).
+        const float mag = float(man) * as_type<float>(0x3B000000u);
+        return as_type<float>(sign | as_type<uint>(mag));
+    }
+    if (exp == 15u && man == 7u) {
+        return as_type<float>(sign | 0x7FC00000u);
+    }
+    return as_type<float>(sign | ((exp + 120u) << 23u) | (man << 20u));
+}
+
+// OCP FP8 E4M3FN block-scaled dequantisation to bf16, elementwise:
+//
+//   out[r, c] = bf16_rne( fp8_e4m3_to_f32(data[r, c]) * float(scales[r, c / G]) )
+//
+// Uses the same fault-word protocol as dequant_affine_{q4,q8}_bf16: any NaN
+// code (0x7F/0xFF), non-finite scale, or non-finite bf16 output stores 1 to
+// `*fault` via integer bit-pattern checks that fast math cannot fold.
+kernel void dequant_fp8_bf16(
+    device const uchar *data [[buffer(0)]],
+    device const bfloat *scales [[buffer(1)]],
+    device bfloat *out [[buffer(2)]],
+    device atomic_uint *fault [[buffer(3)]],
+    constant uint &n_elems [[buffer(4)]],
+    constant uint &group_shift [[buffer(5)]],
+    constant uint &data_first [[buffer(6)]],
+    constant uint &scales_first [[buffer(7)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= n_elems) return;
+    const ulong elem = (ulong)gid;
+    const ulong group = elem >> group_shift;
+    const uchar code = data[(ulong)data_first + elem];
+    const ushort s_bits = as_type<ushort>(scales[(ulong)scales_first + group]);
+    const float s = float(as_type<bfloat>(s_bits));
+    const float v = fp8_e4m3_to_f32(code);
+    const ushort ob = as_type<ushort>(bfloat(v * s));
+    out[elem] = as_type<bfloat>(ob);
+    const uint bad_code = ((uint)code & 0x7Fu) == 0x7Fu;
+    const uint bad_scale = ((uint)s_bits & 0x7F80u) == 0x7F80u;
+    const uint bad_out = ((uint)ob & 0x7F80u) == 0x7F80u;
+    if ((bad_code | bad_scale | bad_out) != 0u) {
+        atomic_store_explicit(fault, 1u, memory_order_relaxed);
+    }
+}
+

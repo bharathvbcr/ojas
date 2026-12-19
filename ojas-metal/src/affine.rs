@@ -87,7 +87,10 @@ mod tests {
     #[test]
     fn tessl_accepts_the_ojas_group_size() {
         for &gs in ojas_core::AFFINE_GROUP_SIZES {
-            assert!(DEQUANT_AFFINE_GROUP_SIZES.contains(&(gs as u32)));
+            assert!(
+                DEQUANT_AFFINE_GROUP_SIZES.contains(&(gs as u32)),
+                "tessl missing affine group size {gs}"
+            );
         }
     }
 
