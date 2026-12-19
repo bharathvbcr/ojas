@@ -36,7 +36,8 @@ mod tiny;
 
 pub use optim::{AdamW, GradInput};
 pub use tape::{
-    AutogradFunction, BackwardOptions, BridgedBackwardFn, BridgedOp, CustomOp, Grad, Tape, Var,
+    AutogradFunction, BackwardOptions, BridgedBackwardFn, BridgedOp, CustomForwardOutput,
+    CustomFunction, CustomOp, Grad, Tape, Var,
 };
 pub use tiny::{reduce_micrograds, TinyTrain, TokenBatch};
 
@@ -44,7 +45,8 @@ pub use tiny::{reduce_micrograds, TinyTrain, TokenBatch};
 pub mod prelude {
     pub use crate::{
         central_diff, gradients_match, reduce_micrograds, AdamW, AutogradFunction, BackwardOptions,
-        BridgedOp, CustomOp, Grad, GradInput, Tape, TinyTrain, TokenBatch, Var,
+        BridgedOp, CustomForwardOutput, CustomFunction, CustomOp, Grad, GradInput, Tape, TinyTrain,
+        TokenBatch, Var,
     };
 }
 
