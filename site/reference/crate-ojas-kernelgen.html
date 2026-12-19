@@ -182,9 +182,9 @@
 <ul>
 <li><strong>WGSL</strong> (<code>ojas-kernels/src/wgsl/generated_math.wgsl</code>) for <code>WgpuBackend</code>
 </li>
-<li><strong>MSL</strong> (<code>ojas-metal/kernels/generated_math.metal</code>) for <code>MetalBackend</code>
+<li><strong>MSL</strong> (via <code>--msl-out &lt;path&gt;</code>) for <code>MetalBackend</code> in <code>bharathvbcr/tessl</code>
 </li>
-<li><strong>Strict CUDA C</strong> (<code>--fmad=false</code>, <code>#include</code>-free, deferred <code>NonFinite</code> fault-index compatible) for <code>ojas-cuda</code>
+<li><strong>Strict CUDA C</strong> (<code>--fmad=false</code>, <code>#include</code>-free, deferred <code>NonFinite</code> fault-index compatible, via <code>--cuda-out &lt;path&gt;</code>) for <code>ojas-cuda</code>
 </li>
 <li><strong>Rust host mirrors</strong> (<code>ojas-kernelgen/src/generated_host.rs</code>) for host parity validation against <code>CpuBackend</code>
 </li>
@@ -203,10 +203,11 @@
 <h2 id="usage">Usage <a class="anchor" href="#usage" aria-label="Link to this section">#</a></h2>
 <p>Verify committed generated artifacts match the IR with zero drift:</p>
 <div class="code"><span class="code-lang">sh</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>./scripts/check_kernelgen.sh</code></pre></div>
-<p>Regenerate committed WGSL, MSL, and Rust host mirror files in place:</p>
+<p>Regenerate committed WGSL and Rust host mirror files in place:</p>
 <div class="code"><span class="code-lang">sh</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>cargo run -p ojas-kernelgen -- --write</code></pre></div>
-<p>Emit the CUDA C kernel module to an external path (for <code>ojas-cuda</code>):</p>
-<div class="code"><span class="code-lang">sh</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>cargo run -p ojas-kernelgen -- --write --cuda-out ../ojas-cuda/src/generated_ops_kernels.cu</code></pre></div>
+<p>Emit the MSL or CUDA C kernel module to an external path (for <code>tessl</code>/<code>ojas-metal</code> or <code>ojas-cuda</code>):</p>
+<div class="code"><span class="code-lang">sh</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>cargo run -p ojas-kernelgen -- --write --msl-out ../tessl/ojas-metal/kernels/generated_math.metal
+cargo run -p ojas-kernelgen -- --write --cuda-out ../ojas-cuda/src/generated_ops_kernels.cu</code></pre></div>
       </article>
       <p class="ref-source">Rendered from <a href="https://github.com/bharathvbcr/ojas/blob/main/ojas-kernelgen/README.md" rel="noopener"><code>ojas-kernelgen/README.md</code></a>. If this page and the repository disagree, the repository wins.</p>
       <nav class="ref-pager" aria-label="Previous and next">

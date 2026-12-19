@@ -393,6 +393,26 @@ Three limits are not repeated per row, so a row that hits only these is still Im
 | `softplus_backward` | `BackendFloat` | Implemented | Implemented | Implemented |
 | `sequence_log_probs_forward` | `BackendFloat` | Implemented | Partial: device-produced ids (`Ids::Below`) with an ignore index below their bound are `Unsupported` (`ojas-metal/src/backend.rs`) | Partial: a U32 tensor not created by `WgpuBackend::upload` is `Unsupported` (`ojas-wgpu/src/backend.rs`) |
 | `sequence_log_probs_backward` | `BackendFloat` | Implemented | Partial: device-produced ids (`Ids::Below`) with an ignore index below their bound are `Unsupported` (`ojas-metal/src/backend.rs`) | Partial: a U32 tensor not created by `WgpuBackend::upload` is `Unsupported` (`ojas-wgpu/src/backend.rs`) |
+| `scan_f32_grads` | `BackendCore` | Default: via `lend_host` | External (`bharathvbcr/tessl`) | Default: via `lend_host` |
+| `native_bf16_compute` | `BackendCore` | Default: constant (`false`) | External (`bharathvbcr/tessl`) | Default: constant (`false`) |
+| `native_f16_compute` | `BackendCore` | Default: constant (`false`) | External (`bharathvbcr/tessl`) | Default: constant (`false`) |
+| `autocast_mode` | `BackendCore` | Default: constant (`AutocastMode::Off`) | External (`bharathvbcr/tessl`) | Default: constant (`AutocastMode::Off`) |
+| `broadcast_sub_forward` | `BackendFloat` | Implemented | External (`bharathvbcr/tessl`) | Default: refuses |
+| `broadcast_sub_backward` | `BackendFloat` | Implemented | External (`bharathvbcr/tessl`) | Default: refuses |
+| `broadcast_div_forward` | `BackendFloat` | Implemented | External (`bharathvbcr/tessl`) | Default: refuses |
+| `broadcast_div_backward` | `BackendFloat` | Implemented | External (`bharathvbcr/tessl`) | Default: refuses |
+| `abs_forward` | `BackendFloat` | Implemented | External (`bharathvbcr/tessl`) | Default: refuses |
+| `abs_backward` | `BackendFloat` | Implemented | External (`bharathvbcr/tessl`) | Default: refuses |
+| `neg_forward` | `BackendFloat` | Implemented | External (`bharathvbcr/tessl`) | Default: refuses |
+| `neg_backward` | `BackendFloat` | Implemented | External (`bharathvbcr/tessl`) | Default: refuses |
+| `clamp_forward` | `BackendFloat` | Implemented | External (`bharathvbcr/tessl`) | Default: refuses |
+| `clamp_backward` | `BackendFloat` | Implemented | External (`bharathvbcr/tessl`) | Default: refuses |
+| `reduce_max` | `BackendFloat` | Implemented | External (`bharathvbcr/tessl`) | Default: refuses |
+| `reduce_max_backward` | `BackendFloat` | Implemented | External (`bharathvbcr/tessl`) | Default: refuses |
+| `reduce_min` | `BackendFloat` | Implemented | External (`bharathvbcr/tessl`) | Default: refuses |
+| `reduce_min_backward` | `BackendFloat` | Implemented | External (`bharathvbcr/tessl`) | Default: refuses |
+| `matmul_forward` | `BackendModule` | Implemented | External (`bharathvbcr/tessl`) | Default: refuses |
+| `matmul_backward` | `BackendModule` | Implemented | External (`bharathvbcr/tessl`) | Default: refuses |
 
 ## Model coverage by backend
 
