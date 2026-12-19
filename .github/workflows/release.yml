@@ -1,23 +1,27 @@
 name: Release
 
-# Tag-triggered GitHub Release workflow for the ojas workspace.
+# Tag-triggered crates.io + GitHub Release workflow for the ojas workspace.
 #
-# Gates (all fail closed):
-#   * Releasing (a `v*` tag push, or workflow_dispatch with dry_run=false)
-#     requires `test.yml` to have concluded `success` for exactly $GITHUB_SHA
-#     (scripts/require_green_ci.sh). A missing, running, failed, or unqueryable
-#     run blocks the release.
-#   * Releasing requires a `v*` tag whose version equals `[workspace.package]
-#     version` in Cargo.toml. A workflow_dispatch from a branch is only ever a
-#     dry run.
-#   * `scripts/check_release_ready.sh` verifies clean tree, lockstep workspace
-#     version inheritance across all members, Cargo.lock parity, SECURITY.md,
-#     and CHANGELOG.md formatting (including absence of draft/merge-block
-#     markers).
-#   * crates.io uploads are intentionally NOT enabled here until crate-naming
-#     and path-dependency blockers are resolved separately.
-#   * The GitHub Release is created with `--target "$GITHUB_SHA"` from the
-#     matching CHANGELOG.md section.
+# Split into least-privilege jobs:
+#   1. verify             (contents: read, actions: read):
+#                         green-CI gate (`test.yml` for $GITHUB_SHA), tag/manifest
+#                         parity, `scripts/check_release_ready.sh` (including
+#                         MIGRATION.md -> CHANGELOG.md PR parity), packaging of
+#                         all 24 publishable crates with 10 MiB `.crate` size
+#                         gate, and crates.io version-collision check.
+#   2. publish-crates     (contents: read, id-token: write):
+#                         authenticates via crates.io Trusted Publishing (OIDC)
+#                         and publishes all 24 publishable crates in topological
+#                         order via `scripts/publish_crates.sh --publish`.
+#   3. github-release     (contents: write):
+#                         creates the GitHub Release with `--target "$GITHUB_SHA"`
+#                         from the matching CHANGELOG.md section.
+#   4. trigger-downstream (contents: read):
+#                         optionally dispatches read-only `release.yml` dry-run
+#                         verification in `bharathvbcr/tessl` and
+#                         `bharathvbcr/ojas-cuda` using a least-privilege
+#                         `RELEASE_TRAIN_DISPATCH_TOKEN` secret (never auto-merges
+#                         or force-pushes).
 on:
   push:
     tags:
@@ -25,19 +29,30 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: 'Validate release readiness only (do not create GitHub Release)'
+        description: 'Validate release readiness, packaging, and collisions only (do not publish or create GitHub Release)'
         type: boolean
         default: true
 
 permissions:
-  contents: write
-  actions: read   # require_green_ci.sh lists workflow runs
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
-  release:
-    name: verify + release
+  verify:
+    name: verify
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read   # require_green_ci.sh lists workflow runs
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -58,6 +73,10 @@ jobs:
           ./scripts/require_green_ci.sh "$GITHUB_SHA" test.yml
 
       - name: Tag matches Cargo.toml workspace version
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
           VERSION="$(python3 -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["version"])')"
@@ -65,7 +84,7 @@ jobs:
             echo "error: could not parse [workspace.package] version from Cargo.toml" >&2
             exit 1
           fi
-          if [[ "${{ github.event_name }}" == "push" || "${{ inputs.dry_run }}" == "false" ]]; then
+          if [[ "$EVENT_NAME" == "push" || "$DRY_RUN" == "false" ]]; then
             if [[ "$GITHUB_REF_TYPE" != "tag" || "$GITHUB_REF_NAME" != v* ]]; then
               echo "error: releasing requires a v* tag ref, got $GITHUB_REF_TYPE '$GITHUB_REF_NAME'" >&2
               exit 1
@@ -77,25 +96,113 @@ jobs:
             fi
           fi
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-      - name: Release readiness gate
+      - name: Release readiness gate (clean tree, versions, CHANGELOG/MIGRATION parity)
         run: |
           chmod +x scripts/check_release_ready.sh scripts/check_release_ready_test.sh
           ./scripts/check_release_ready_test.sh
           ./scripts/check_release_ready.sh
 
-      - name: Crate packaging and size gate
+      - name: Package all 24 publishable crates and enforce 10 MiB .crate size gate
         run: |
           chmod +x scripts/publish_crates.sh
           cargo fetch --locked
           ./scripts/publish_crates.sh --package-only
 
+      - name: Check crates.io for version collisions
+        run: |
+          ./scripts/publish_crates.sh --check-collisions
+
+  publish-crates:
+    name: publish-crates (OIDC)
+    needs: verify
+    if: ${{ github.event_name == 'push' || inputs.dry_run == false }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write # crates.io Trusted Publishing (OIDC)
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Publish all 24 crates in topological order via crates.io Trusted Publishing (OIDC)
+        env:
+          FALLBACK_CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          chmod +x scripts/publish_crates.sh
+
+          OIDC_TEMP_TOKEN=""
+          cleanup_token() {
+            if [[ -n "$OIDC_TEMP_TOKEN" ]]; then
+              curl -fsSL -X DELETE \
+                -H "Authorization: Bearer ${OIDC_TEMP_TOKEN}" \
+                -A "ojas-release/1.0" \
+                "https://crates.io/api/v1/trusted_publishing/tokens" >/dev/null 2>&1 || true
+            fi
+          }
+          trap cleanup_token EXIT
+
+          if [[ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" && -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]]; then
+            OIDC_JWT="$(curl -fsSL \
+              -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+              "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=https://crates.io" | jq -r '.value')"
+            if [[ -z "$OIDC_JWT" || "$OIDC_JWT" == "null" ]]; then
+              echo "error: failed to mint GitHub OIDC JWT for crates.io Trusted Publishing" >&2
+              exit 1
+            fi
+            EXCHANGE_RESP="$(curl -fsSL -X POST \
+              -H "Content-Type: application/json" \
+              -A "ojas-release/1.0" \
+              -d "$(jq -nc --arg jwt "$OIDC_JWT" '{jwt: $jwt}')" \
+              "https://crates.io/api/v1/trusted_publishing/tokens")"
+            OIDC_TEMP_TOKEN="$(jq -r '.token // empty' <<< "$EXCHANGE_RESP")"
+            if [[ -z "$OIDC_TEMP_TOKEN" ]]; then
+              echo "error: crates.io Trusted Publishing token exchange returned no token" >&2
+              exit 1
+            fi
+            echo "::add-mask::${OIDC_TEMP_TOKEN}"
+            export CARGO_REGISTRY_TOKEN="$OIDC_TEMP_TOKEN"
+          elif [[ -n "${FALLBACK_CARGO_REGISTRY_TOKEN:-}" ]]; then
+            export CARGO_REGISTRY_TOKEN="$FALLBACK_CARGO_REGISTRY_TOKEN"
+          else
+            echo "error: neither GitHub OIDC (Trusted Publishing) nor CARGO_REGISTRY_TOKEN is available" >&2
+            exit 1
+          fi
+
+          ./scripts/publish_crates.sh --publish
+
+  github-release:
+    name: github-release
+    needs: [verify, publish-crates]
+    if: ${{ github.event_name == 'push' || inputs.dry_run == false }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
       - name: Create GitHub Release from CHANGELOG
-        if: ${{ github.event_name == 'push' || inputs.dry_run == false }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          chmod +x scripts/check_release_ready.sh
           TAG="v${VERSION}"
           BODY_FILE="$(mktemp)"
           trap 'rm -f "$BODY_FILE"' EXIT
@@ -105,3 +212,26 @@ jobs:
           else
             gh release create "$TAG" --target "$GITHUB_SHA" --title "ojas ${VERSION}" --notes-file "$BODY_FILE"
           fi
+
+  trigger-downstream:
+    name: trigger downstream release verification (tessl, ojas-cuda)
+    needs: [verify, github-release]
+    if: ${{ github.event_name == 'push' || inputs.dry_run == false }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Dispatch dry-run release verification in tessl and ojas-cuda
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TRAIN_DISPATCH_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${GH_TOKEN:-}" ]]; then
+            echo "::notice::RELEASE_TRAIN_DISPATCH_TOKEN is not configured; skipping automated downstream release.yml dry-run dispatch for bharathvbcr/tessl and bharathvbcr/ojas-cuda"
+            exit 0
+          fi
+          for repo in bharathvbcr/tessl bharathvbcr/ojas-cuda; do
+            echo "==> dispatching release.yml (dry_run=true) in ${repo}"
+            gh workflow run release.yml --repo "$repo" -f dry_run=true
+          done

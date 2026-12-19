@@ -143,31 +143,30 @@ jobs:
           rustup toolchain install stable --profile minimal --component clippy
           rustup default stable
       - name: clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --config 'patch.crates-io.tessl.path="extensions/tessl"' --workspace --all-targets -- -D warnings
       - name: feature-matrix check (ojas-simd)
         env:
           RUSTDOCFLAGS: -D warnings
         run: |
-          cargo check -p ojas-simd --all-features --all-targets
-          cargo test -p ojas-simd --features accelerate
-          cargo doc -p ojas-simd --no-deps --features accelerate
+          cargo check --config 'patch.crates-io.tessl.path="extensions/tessl"' -p ojas-simd --all-features --all-targets
+          cargo test --config 'patch.crates-io.tessl.path="extensions/tessl"' -p ojas-simd --features accelerate
+          cargo doc --config 'patch.crates-io.tessl.path="extensions/tessl"' -p ojas-simd --no-deps --features accelerate
       - name: Build libgusset.a (release, for gusset exports_match)
-        run: cargo build -p ojas-gusset-engine --release
-      - name: test (release, serialized, without ojas-metal and tessl)
+        run: cargo build --config 'patch.crates-io.tessl.path="extensions/tessl"' -p ojas-gusset-engine --release
+      - name: test (release, serialized, without ojas-metal)
         # The hosted runner's paravirtual GPU has no Metal 4 command queue
-        # (newMTL4CommandQueue returns nil), so ojas-metal and tessl GPU tests
-        # only build here. They run on a Mac with a Metal 4 GPU.
+        # (newMTL4CommandQueue returns nil), so ojas-metal GPU tests only build
+        # here. They run on a Mac with a Metal 4 GPU.
         shell: bash
         env:
           OJAS_ALLOW_NO_GPU: "1"
         run: |
           set -o pipefail
-          cargo test --workspace --release --exclude ojas-metal --exclude tessl --no-fail-fast -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/test.log"
+          cargo test --config 'patch.crates-io.tessl.path="extensions/tessl"' --workspace --release --exclude ojas-metal --no-fail-fast -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/test.log"
           ./scripts/check_skips.sh count macos-hosted "$RUNNER_TEMP/test.log"
-      - name: ojas-metal and tessl tests (build only)
+      - name: ojas-metal tests (build only)
         run: |
-          cargo test -p ojas-metal --release --no-run
-          cargo test -p tessl --release --no-run
+          cargo test --config 'patch.crates-io.tessl.path="extensions/tessl"' -p ojas-metal --release --no-run
 
   go:
     name: go (${{ matrix.os }})
@@ -202,15 +201,20 @@ jobs:
         run: cargo run -p xtask -- doc-parity --check
       - name: rustdoc (deny warnings and missing_docs on macOS)
         # Linux rustdoc runs in the dedicated reusable `rustdoc` job; keep
-        # macOS here so Metal and extensions/tessl docs are also checked.
+        # macOS here so Metal docs are also checked.
         if: runner.os == 'macOS'
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --workspace --no-deps
+        run: cargo doc --config 'patch.crates-io.tessl.path="extensions/tessl"' --workspace --no-deps
       - name: doc snippets and ojas-nn doctests
         run: |
-          cargo test -p ojas-nn --doc
-          cargo test -p ojas-model --test doc_snippets
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            cargo test --config 'patch.crates-io.tessl.path="extensions/tessl"' -p ojas-nn --doc
+            cargo test --config 'patch.crates-io.tessl.path="extensions/tessl"' -p ojas-model --test doc_snippets
+          else
+            cargo test -p ojas-nn --doc
+            cargo test -p ojas-model --test doc_snippets
+          fi
       - name: site is generated from the markdown
         if: runner.os == 'Linux'
         run: go run scripts/sitegen/main.go -check

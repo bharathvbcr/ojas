@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Ordered packaging and crates.io publishing helper for the 24 publishable
-# crates in the ojas monorepo workspace (`gusset` and 23 `ojas*` crates).
+# crates in the ojas workspace (`gusset` and 23 `ojas*` crates).
+#
+# `tessl` is not a member of this workspace: it is packaged and published
+# exclusively from the standalone `bharathvbcr/tessl` repository.
 #
 # Internal helper crates (`ojas-oracle`, `ojas-test-support`, `xtask`,
-# `numcheck`, `gusset-example`) declare `publish = false` and are excluded
-# from packaging and publishing. `tessl` is also excluded here because the
-# standalone `bharathvbcr/tessl` repository is the single crates.io publishing
-# authority for `tessl` (avoiding collisions with `tessl@0.2.0`).
+# `gusset-example`) declare `publish = false` and are excluded
+# from packaging and publishing.
 #
 # Modes:
 #   --package-only   Verify every publishable crate's manifest and packaged
@@ -15,6 +16,9 @@
 #                    10 MiB (crates.io limit), and run full offline
 #                    `cargo package` on the zero-internal-dep leaf crates
 #                    (`gusset`, `ojas-core`, `ojas-simd`, `ojas-kernelgen`).
+#   --check-collisions
+#                    Query crates.io for every crate's current version and fail
+#                    if any `name@version` is already published.
 #   --dry-run        Run `cargo publish --workspace --dry-run --no-verify`
 #                    across all 24 publishable crates in dependency order,
 #                    enforcing the 10 MiB `.crate` size gate and failing
@@ -47,7 +51,7 @@ EXTRA_ARGS=()
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --package-only|--dry-run|--publish)
+    --package-only|--dry-run|--publish|--check-collisions)
       MODE="$1"
       shift
       ;;
@@ -61,20 +65,18 @@ while [ $# -gt 0 ]; do
       break
       ;;
     *)
-      echo "usage: $0 [--package-only | --dry-run | --publish] [--allow-dirty] [-- <cargo args>]" >&2
+      echo "usage: $0 [--package-only | --dry-run | --publish | --check-collisions] [--allow-dirty] [-- <cargo args>]" >&2
       exit 2
       ;;
   esac
 done
 
 if [ -z "$MODE" ]; then
-  echo "ERROR: specify one of --package-only, --dry-run, or --publish" >&2
+  echo "ERROR: specify one of --package-only, --dry-run, --publish, or --check-collisions" >&2
   exit 2
 fi
 
-# Topological publish order for all 24 publishable crates in the monorepo.
-# `tessl` is intentionally omitted; standalone `bharathvbcr/tessl` owns crates.io
-# publishing for `tessl`.
+# Topological publish order for all 24 publishable crates in the ojas workspace.
 CRATES=(
   gusset
   ojas-core
@@ -102,15 +104,12 @@ CRATES=(
   ojas-gusset-engine
 )
 
-# Unpublished internal workspace members (`publish = false`) plus `tessl`
-# (published exclusively from standalone `bharathvbcr/tessl`).
+# Unpublished internal workspace members (`publish = false`).
 EXCLUDED_CRATES=(
   --exclude ojas-oracle
   --exclude ojas-test-support
   --exclude xtask
-  --exclude numcheck
   --exclude gusset-example
-  --exclude tessl
 )
 
 # Leaf crates with zero internal workspace dependencies (can run full verified
@@ -217,7 +216,29 @@ case "$MODE" in
       echo "--> [$crate] cargo package (full offline verify)"
       cargo package --offline -p "$crate" $ALLOW_DIRTY "${EXTRA_ARGS[@]}"
     done
-    echo "==> all ${#CRATES[@]} publishable crates packaged cleanly"
+    echo "==> all ${#CRATES[@]} publishable crates packaged cleanly under 10 MiB"
+    ;;
+
+  --check-collisions)
+    for crate in "${CRATES[@]}"; do
+      ver="$(crate_version "$crate")"
+      url="https://crates.io/api/v1/crates/${crate}/${ver}"
+      code="$(curl -sS -o /dev/null -w '%{http_code}' -A 'ojas-release/1.0' "$url")"
+      case "$code" in
+        404)
+          echo "--> [$crate] ok: ${crate}@${ver} not yet on crates.io"
+          ;;
+        200)
+          echo "ERROR: ${crate}@${ver} already exists on crates.io (version collision)" >&2
+          exit 1
+          ;;
+        *)
+          echo "ERROR: unexpected HTTP ${code} querying ${url}" >&2
+          exit 1
+          ;;
+      esac
+    done
+    echo "==> all ${#CRATES[@]} crates passed crates.io version-collision check"
     ;;
 
   --dry-run)
