@@ -3,11 +3,11 @@
 //! mask, or the existing non-finite / empty-tensor policy.
 
 use ojas_core::backend_contract::RMS_NORM_EPS;
+use ojas_core::schedule::{scaled_lr, LrSchedule};
 use ojas_core::{
     exp_exact, AdamWConfig, BackendModule, BackendOptim, Budget, DType, Numerics, Tensor,
 };
 use ojas_cpu::{CpuBackend, GradAccumulator};
-use ojas_train::schedule::{scaled_lr, LrSchedule};
 
 mod common;
 use common::{assert_nonfinite, assert_range, assert_shape, bits, f32t, SplitMix64};

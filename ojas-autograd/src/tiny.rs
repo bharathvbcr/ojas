@@ -12,12 +12,12 @@
 //! the bits.
 
 use ojas_core::backend_contract::RMS_NORM_EPS;
+use ojas_core::schedule::LrSchedule;
+use ojas_core::step::{optim_group, OptimGroup};
 use ojas_core::{Budget, OjasError, SplitMix64, Tensor};
 use ojas_cpu::{
     clip_grads, mean_micrograds, CpuBackend, GradAccumulator, HybridOptimizer, HybridParam,
 };
-use ojas_train::recipe::{optim_group, OptimGroup};
-use ojas_train::schedule::LrSchedule;
 
 use crate::tape::{Tape, Var};
 

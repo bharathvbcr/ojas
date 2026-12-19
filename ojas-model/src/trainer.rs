@@ -362,6 +362,10 @@ pub struct GptStepProvider<B: Backend> {
     pub(crate) pending_settle: AtomicBool,
     /// 16 lowercase hex digits; fixed at construction and preserved across resumes.
     pub(crate) run: String,
+    /// SHA-256 hex digest of the backing `TokenBin`, computed at construction
+    /// or resume via `TokenBin::validate_and_sha256` (empty when constructed
+    /// without a `TokenBin` via [`Self::new`]).
+    pub(crate) shard_digest: String,
     /// The most scratch any one optimizer call of this provider charges
     /// ([`ojas_core::BackendCore::optimizer_scratch_bytes`]); 0 where unreported.
     pub(crate) optimizer_scratch: u64,
@@ -553,6 +557,7 @@ impl<B: Backend> GptStepProvider<B> {
             0,
             DataCursor::default(),
             run,
+            String::new(),
         )
     }
 
@@ -568,7 +573,8 @@ impl<B: Backend> GptStepProvider<B> {
     ) -> Result<Self, OjasError> {
         const OP: &str = "GptStepProvider::with_bin";
         let cursor = DataCursor::default();
-        let sampler = Self::check_setup(&spec, &provider_cfg, train_cfg, &bin, cursor)?;
+        let (sampler, shard_digest) =
+            Self::check_setup(&spec, &provider_cfg, train_cfg, &bin, cursor)?;
         let table = param_table(&spec)?;
         check_host_params(OP, &table, params)?;
         let run = compute_run_id(&spec, &provider_cfg, train_cfg, params)?;
@@ -582,6 +588,7 @@ impl<B: Backend> GptStepProvider<B> {
             0,
             cursor,
             run,
+            shard_digest,
         )
     }
 
@@ -603,7 +610,8 @@ impl<B: Backend> GptStepProvider<B> {
     ) -> Result<Self, OjasError> {
         const OP: &str = "GptStepProvider::with_bin_and_lora";
         let cursor = DataCursor::default();
-        let sampler = Self::check_setup(&spec, &provider_cfg, train_cfg, &bin, cursor)?;
+        let (sampler, shard_digest) =
+            Self::check_setup(&spec, &provider_cfg, train_cfg, &bin, cursor)?;
         let table = param_table(&spec)?;
         check_host_params(OP, &table, params)?;
         let host_lora = ModelLora::init(&spec, lora_cfg, targets, lora_seed, backend.budget())?;
@@ -714,6 +722,7 @@ impl<B: Backend> GptStepProvider<B> {
             0,
             cursor,
             run,
+            shard_digest,
         )?;
         provider.optimizer_scratch = optimizer_scratch;
         provider.lora = Some(LoraTrainState {
@@ -728,14 +737,15 @@ impl<B: Backend> GptStepProvider<B> {
 
     /// Every refusal of a sampled-trainer setup that needs no parameter: the spec,
     /// the config, `seq_len` against `max_seq`, and `cursor` against the
-    /// sampler over `bin`. Returns the sampler config.
+    /// sampler over `bin`. Returns the sampler config and the streaming
+    /// SHA-256 hex digest of `bin`.
     pub(crate) fn check_setup(
         spec: &ModelSpec,
         provider_cfg: &GptProviderConfig,
         train_cfg: &TrainConfig,
         bin: &TokenBin,
         cursor: DataCursor,
-    ) -> Result<SamplerConfig, OjasError> {
+    ) -> Result<(SamplerConfig, String), OjasError> {
         spec.validate_for_training()?;
         provider_cfg.validate(train_cfg)?;
         if provider_cfg.seq_len > spec.max_seq {
@@ -747,14 +757,14 @@ impl<B: Backend> GptStepProvider<B> {
                 ),
             });
         }
-        let _shard_digest = bin.validate_and_sha256(spec.vocab).map_err(data_error)?;
+        let shard_digest = bin.validate_and_sha256(spec.vocab).map_err(data_error)?;
         let sampler = SamplerConfig {
             seq_len: provider_cfg.seq_len,
             batch: provider_cfg.batch,
             seed: train_cfg.seed,
         };
         BatchSampler::resume(bin, sampler.clone(), cursor).map_err(data_error)?;
-        Ok(sampler)
+        Ok((sampler, shard_digest))
     }
 
     /// Lightweight capability probe run at construction / resume so backends
@@ -808,6 +818,7 @@ impl<B: Backend> GptStepProvider<B> {
         step: u64,
         cursor: DataCursor,
         run: String,
+        shard_digest: String,
     ) -> Result<Self, OjasError> {
         let rope = Rope::new_on(&spec, provider_cfg.seq_len, &backend)?;
         let optimizer_scratch = optimizer_scratch(&backend, slots.iter().map(|s| &s.info))?;
@@ -845,6 +856,7 @@ impl<B: Backend> GptStepProvider<B> {
             poison_cause: OnceLock::new(),
             pending_settle: AtomicBool::new(false),
             run,
+            shard_digest,
             optimizer_scratch,
             step_peak: None,
             consecutive_skips: 0,
@@ -881,6 +893,12 @@ impl<B: Backend> GptStepProvider<B> {
     /// kept by [`Self::resume_from`].
     pub fn run_id(&self) -> &str {
         &self.run
+    }
+
+    /// SHA-256 hex digest of the backing [`TokenBin`], computed via
+    /// [`TokenBin::validate_and_sha256`].
+    pub fn shard_digest(&self) -> &str {
+        &self.shard_digest
     }
 
     /// Executes or returns state.
@@ -2107,6 +2125,8 @@ pub trait GptTrainerExt<B: Backend> {
     fn cursor(&self) -> DataCursor;
     /// 16 lowercase hex digit run id.
     fn run_id(&self) -> &str;
+    /// SHA-256 hex digest of the backing `TokenBin`.
+    fn shard_digest(&self) -> &str;
     /// Underlying backend.
     fn backend(&self) -> &B;
     /// Model specification.
@@ -2152,6 +2172,10 @@ impl<B: Backend> GptTrainerExt<B> for Trainer<GptStepProvider<B>> {
 
     fn run_id(&self) -> &str {
         self.provider().run_id()
+    }
+
+    fn shard_digest(&self) -> &str {
+        self.provider().shard_digest()
     }
 
     fn backend(&self) -> &B {

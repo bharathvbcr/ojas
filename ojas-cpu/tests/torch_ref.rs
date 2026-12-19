@@ -10,10 +10,10 @@
 //! weight decay 0, so that parameter is not scaled before the moment update.
 
 use ojas_core::backend_contract::RMS_NORM_EPS;
+use ojas_core::schedule::{scaled_lr, LrSchedule};
 use ojas_core::{AdamWConfig, BackendModule, BackendOptim, Budget, DType, Tensor};
 use ojas_cpu::CpuBackend;
 use ojas_test_support::SplitMix64;
-use ojas_train::schedule::{scaled_lr, LrSchedule};
 
 #[path = "torch_ref/data.rs"]
 mod data;

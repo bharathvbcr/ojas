@@ -764,7 +764,8 @@ fn open_2b(tokens: usize) -> P<MetalBackend> {
         (targets, adapters)
     };
     let backend = MetalBackend::new(Budget::new(KR_DEVICE_BUDGET)).unwrap();
-    let cfg = OpenConfig::new(spec, prefix, base_path, base_identity(&base_path), tokens)
+    let identity = base_identity(&base_path);
+    let cfg = OpenConfig::new(spec, prefix, base_path, identity, tokens)
         .with_linears(DType::Bf16)
         .with_table(DType::Bf16)
         .with_activations(ActivationCheckpoint::Blocks);

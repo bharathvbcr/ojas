@@ -91,6 +91,17 @@ fn save_error(detail: String) -> OjasError {
     }
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// Why [`crate::GptTrainerExt::save_polled`] wrote nothing.
 #[derive(Debug)]
 pub enum SaveError {
@@ -689,6 +700,7 @@ impl<B: Backend> GptStepProvider<B> {
             step: self.step,
             rng_state: SamplerRngState { seed: cfg.seed }.encode().to_vec(),
             data_cursor: self.cursor,
+            shard_digest: (!self.shard_digest.is_empty()).then(|| self.shard_digest.clone()),
         };
         let model_meta = [
             (SPEC_METADATA_KEY, spec_json.as_str()),
@@ -805,6 +817,22 @@ impl<B: Backend> GptStepProvider<B> {
             ));
         }
         let spec = ModelSpec::from_json(&saved.spec)?;
+        let saved_digest = match state.shard_digest.as_deref() {
+            Some(d) if !d.is_empty() => d,
+            _ => {
+                return Err(refuse(
+                    "the saved checkpoint has no shard_digest; unverified resume refused"
+                        .to_string(),
+                ));
+            }
+        };
+        let (sampler, actual_digest) =
+            Self::check_setup(&spec, &provider_cfg, train_cfg, &bin, state.data_cursor)?;
+        if !constant_time_eq(saved_digest.as_bytes(), actual_digest.as_bytes()) {
+            return Err(refuse(format!(
+                "the saved shard_digest {saved_digest} differs from the token bin's {actual_digest}"
+            )));
+        }
         let model = Arc::new(open_tensors(&dir.join(MODEL_FILE))?);
         let optim = Arc::new(open_tensors(&dir.join(OPTIM_FILE))?);
         let step = state.step.to_string();
@@ -822,7 +850,6 @@ impl<B: Backend> GptStepProvider<B> {
             &optim,
             &[(STEP_METADATA_KEY, &step), (RUN_METADATA_KEY, &saved.run)],
         )?;
-        let sampler = Self::check_setup(&spec, &provider_cfg, train_cfg, &bin, state.data_cursor)?;
         let table = param_table(&spec)?;
         let moment_names: Vec<MomentNames> = table.iter().map(MomentNames::of).collect();
         let weights: Vec<(&str, &[usize])> = table
@@ -883,6 +910,7 @@ impl<B: Backend> GptStepProvider<B> {
             state.step,
             state.data_cursor,
             saved.run,
+            actual_digest,
         )
     }
 }

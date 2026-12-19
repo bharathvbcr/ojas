@@ -10,8 +10,8 @@
 //! When `t_low == t_high`, every sample is classified with zero abstention.
 
 use crate::math::{
-    canonical_zero, require_finite_f64, validate_prob_f64, validate_probs_f64_slice,
-    widen_f32_to_scratch,
+    canonical_zero, compute_f_beta, require_finite_f64, validate_beta, validate_prob_f64,
+    validate_probs_f64_slice, widen_f32_to_scratch,
 };
 use ojas_core::{Budget, OjasError, Scratch};
 
@@ -146,6 +146,8 @@ impl DualThresholdPolicy {
         validate_non_negative_cost(OP, "false_negative_cost", false_negative_cost)?;
         validate_non_negative_cost(OP, "abstain_cost", abstain_cost)?;
 
+        let mut tp = 0usize;
+        let mut tn = 0usize;
         let mut fp = 0usize;
         let mut fn_count = 0usize;
         let mut accepted = 0usize;
@@ -156,11 +158,15 @@ impl DualThresholdPolicy {
                     accepted += 1;
                     if labels[i] {
                         fn_count += 1;
+                    } else {
+                        tn += 1;
                     }
                 }
                 DecisionOutcome::Positive => {
                     accepted += 1;
-                    if !labels[i] {
+                    if labels[i] {
+                        tp += 1;
+                    } else {
                         fp += 1;
                     }
                 }
@@ -175,6 +181,8 @@ impl DualThresholdPolicy {
             probs.len(),
             accepted,
             abstained,
+            tp,
+            tn,
             fp,
             fn_count,
             false_positive_cost,
@@ -203,10 +211,90 @@ pub struct RiskCoveragePoint {
     pub accepted_count: usize,
     /// Number of abstained samples.
     pub abstained_count: usize,
+    /// True positives among accepted samples.
+    pub true_positives: usize,
+    /// True negatives among accepted samples.
+    pub true_negatives: usize,
     /// False positives among accepted samples.
     pub false_positives: usize,
     /// False negatives among accepted samples.
     pub false_negatives: usize,
+}
+
+impl RiskCoveragePoint {
+    /// Positive predictive value among accepted samples: `tp / (tp + fp)`.
+    /// Returns `0.0` when `tp + fp == 0`.
+    pub fn selective_precision(&self) -> f64 {
+        let denom = self.true_positives + self.false_positives;
+        if denom == 0 {
+            0.0
+        } else {
+            (self.true_positives as f64) / (denom as f64)
+        }
+    }
+
+    /// True positive rate among accepted samples: `tp / (tp + fn)`.
+    /// Returns `0.0` when `tp + fn == 0`.
+    pub fn selective_recall(&self) -> f64 {
+        let denom = self.true_positives + self.false_negatives;
+        if denom == 0 {
+            0.0
+        } else {
+            (self.true_positives as f64) / (denom as f64)
+        }
+    }
+
+    /// Harmonic mean of selective precision and selective recall:
+    /// `2 * tp / (2 * tp + fp + fn)`. Returns `0.0` when the denominator is zero.
+    pub fn selective_f1(&self) -> f64 {
+        let denom = 2 * self.true_positives + self.false_positives + self.false_negatives;
+        if denom == 0 {
+            0.0
+        } else {
+            ((2 * self.true_positives) as f64) / (denom as f64)
+        }
+    }
+
+    /// Weighted harmonic mean of selective precision and selective recall for a
+    /// positive finite `beta`. Returns `0.0` when the denominator is zero.
+    pub fn selective_f_beta(&self, beta: f64) -> Result<f64, OjasError> {
+        const OP: &str = "RiskCoveragePoint::selective_f_beta";
+        let beta = validate_beta(OP, beta)?;
+        Ok(compute_f_beta(
+            self.true_positives as f64,
+            self.false_positives as f64,
+            self.false_negatives as f64,
+            beta,
+        ))
+    }
+
+    /// False positive rate among accepted samples: `fp / (fp + tn)`.
+    /// Returns `0.0` when `fp + tn == 0`.
+    pub fn selective_fpr(&self) -> f64 {
+        let denom = self.false_positives + self.true_negatives;
+        if denom == 0 {
+            0.0
+        } else {
+            (self.false_positives as f64) / (denom as f64)
+        }
+    }
+}
+
+/// Primary optimization mode for [`DualThresholdSolver`].
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub enum DualThresholdMode {
+    /// Minimize weighted cost (or maximize coverage when `max_selective_risk` is
+    /// set and `abstain_cost == 0.0`).
+    #[default]
+    MinWeightedCost,
+    /// Maximize [`RiskCoveragePoint::selective_precision`] subject to constraints
+    /// (such as `min_coverage`).
+    MaximizePrecision,
+    /// Maximize [`RiskCoveragePoint::selective_recall`] subject to constraints
+    /// (such as `max_selective_fpr`).
+    MaximizeRecall,
+    /// Maximize [`RiskCoveragePoint::selective_f_beta`] for the given finite `beta > 0.0`.
+    MaximizeFBeta(f64),
 }
 
 /// Caller-supplied constraints and asymmetric cost weights for [`DualThresholdSolver`].
@@ -216,6 +304,12 @@ pub struct DualThresholdObjective {
     pub max_selective_risk: Option<f64>,
     /// Optional lower bound on coverage (`[0.0, 1.0]`).
     pub min_coverage: Option<f64>,
+    /// Optional lower bound on selective precision (`[0.0, 1.0]`).
+    pub min_selective_precision: Option<f64>,
+    /// Optional upper bound on selective false positive rate (`[0.0, 1.0]`).
+    pub max_selective_fpr: Option<f64>,
+    /// Optimization mode used to rank feasible `(t_low, t_high)` bands.
+    pub mode: DualThresholdMode,
     /// Cost weight of a false positive (`>= 0.0`).
     pub false_positive_cost: f64,
     /// Cost weight of a false negative (`>= 0.0`).
@@ -231,6 +325,9 @@ impl Default for DualThresholdObjective {
         Self {
             max_selective_risk: None,
             min_coverage: None,
+            min_selective_precision: None,
+            max_selective_fpr: None,
+            mode: DualThresholdMode::MinWeightedCost,
             false_positive_cost: 1.0,
             false_negative_cost: 1.0,
             abstain_cost: 0.0,
@@ -240,7 +337,35 @@ impl Default for DualThresholdObjective {
 }
 
 impl DualThresholdObjective {
-    /// Validate objective constraints and cost weights.
+    /// Construct a precision-at-coverage objective that maximizes selective
+    /// precision among bands with `coverage >= min_coverage`.
+    pub fn precision_at_coverage(min_coverage: f64) -> Self {
+        Self {
+            min_coverage: Some(min_coverage),
+            mode: DualThresholdMode::MaximizePrecision,
+            ..Self::default()
+        }
+    }
+
+    /// Construct a recall-at-FPR objective that maximizes selective recall
+    /// among bands with `selective_fpr <= max_fpr`.
+    pub fn recall_at_fpr(max_fpr: f64) -> Self {
+        Self {
+            max_selective_fpr: Some(max_fpr),
+            mode: DualThresholdMode::MaximizeRecall,
+            ..Self::default()
+        }
+    }
+
+    /// Construct an F-beta objective that maximizes `selective_f_beta(beta)`.
+    pub fn f_beta(beta: f64) -> Self {
+        Self {
+            mode: DualThresholdMode::MaximizeFBeta(beta),
+            ..Self::default()
+        }
+    }
+
+    /// Validate objective constraints, mode parameters, and cost weights.
     pub fn validate(&self) -> Result<(), OjasError> {
         const OP: &str = "DualThresholdObjective::validate";
         if let Some(r) = self.max_selective_risk {
@@ -248,6 +373,15 @@ impl DualThresholdObjective {
         }
         if let Some(c) = self.min_coverage {
             validate_prob_f64(OP, c)?;
+        }
+        if let Some(p) = self.min_selective_precision {
+            validate_prob_f64(OP, p)?;
+        }
+        if let Some(f) = self.max_selective_fpr {
+            validate_prob_f64(OP, f)?;
+        }
+        if let DualThresholdMode::MaximizeFBeta(beta) = self.mode {
+            validate_beta(OP, beta)?;
         }
         validate_non_negative_cost(OP, "false_positive_cost", self.false_positive_cost)?;
         validate_non_negative_cost(OP, "false_negative_cost", self.false_negative_cost)?;
@@ -302,6 +436,8 @@ impl Default for RiskCoveragePoint {
             weighted_cost: 0.0,
             accepted_count: 0,
             abstained_count: 0,
+            true_positives: 0,
+            true_negatives: 0,
             false_positives: 0,
             false_negatives: 0,
         }
@@ -363,6 +499,7 @@ impl DualThresholdSolver {
             pp[i + 1] = pp[i] + usize::from(sorted[i].label);
             pn[i + 1] = pn[i] + usize::from(!sorted[i].label);
         }
+        let total_pos = pp[n];
         let total_neg = pn[n];
 
         // Collect unique sorted probabilities into Scratch, then build candidate grid.
@@ -411,9 +548,11 @@ impl DualThresholdSolver {
             let t_low = cands[i];
             let neg_end = split_idx[i];
             let fn_count = pp[neg_end];
+            let tn_count = pn[neg_end];
             for j in i..m {
                 let t_high = cands[j];
                 let pos_start = split_idx[j];
+                let tp_count = total_pos - pp[pos_start];
                 let fp_count = total_neg - pn[pos_start];
                 let accepted = neg_end + (n - pos_start);
                 let abstained = n - accepted;
@@ -424,6 +563,8 @@ impl DualThresholdSolver {
                     n,
                     accepted,
                     abstained,
+                    tp_count,
+                    tn_count,
                     fp_count,
                     fn_count,
                     objective.false_positive_cost,
@@ -445,10 +586,18 @@ impl DualThresholdSolver {
                 let cov_ok = objective
                     .min_coverage
                     .is_none_or(|min_c| pt.coverage >= min_c);
-                if risk_ok && cov_ok {
+                let prec_ok = objective
+                    .min_selective_precision
+                    .is_none_or(|min_p| pt.selective_precision() >= min_p);
+                let fpr_ok = objective
+                    .max_selective_fpr
+                    .is_none_or(|max_f| pt.selective_fpr() <= max_f);
+                if risk_ok && cov_ok && prec_ok && fpr_ok {
                     let replace = match best_feasible {
                         None => true,
-                        Some(ref cur) => is_better_selected(&pt, cur, prioritize_coverage),
+                        Some(ref cur) => {
+                            is_better_selected(&pt, cur, objective.mode, prioritize_coverage)
+                        }
                     };
                     if replace {
                         best_feasible = Some(pt);
@@ -460,8 +609,11 @@ impl DualThresholdSolver {
         let selected = best_feasible.ok_or_else(|| OjasError::OutOfRange {
             op: OP,
             detail: format!(
-                "no (t_low, t_high) band satisfies max_selective_risk={:?}, min_coverage={:?}",
-                objective.max_selective_risk, objective.min_coverage
+                "no (t_low, t_high) band satisfies max_selective_risk={:?}, min_coverage={:?}, min_selective_precision={:?}, max_selective_fpr={:?}",
+                objective.max_selective_risk,
+                objective.min_coverage,
+                objective.min_selective_precision,
+                objective.max_selective_fpr
             ),
         })?;
 
@@ -535,6 +687,8 @@ fn build_point(
     total: usize,
     accepted: usize,
     abstained: usize,
+    tp: usize,
+    tn: usize,
     fp: usize,
     fn_count: usize,
     fp_cost: f64,
@@ -561,6 +715,8 @@ fn build_point(
         weighted_cost,
         accepted_count: accepted,
         abstained_count: abstained,
+        true_positives: tp,
+        true_negatives: tn,
         false_positives: fp,
         false_negatives: fn_count,
     }
@@ -633,26 +789,67 @@ fn is_better_for_pareto(cand: &RiskCoveragePoint, cur: &RiskCoveragePoint) -> bo
 fn is_better_selected(
     cand: &RiskCoveragePoint,
     cur: &RiskCoveragePoint,
+    mode: DualThresholdMode,
     prioritize_coverage: bool,
 ) -> bool {
-    let cmp = if prioritize_coverage {
-        // Higher coverage first, then lower weighted cost, lower selective risk, tighter band.
-        cur.coverage
-            .total_cmp(&cand.coverage)
-            .then_with(|| cand.weighted_cost.total_cmp(&cur.weighted_cost))
-            .then_with(|| cand.selective_risk.total_cmp(&cur.selective_risk))
-            .then_with(|| (cand.t_high - cand.t_low).total_cmp(&(cur.t_high - cur.t_low)))
-            .then_with(|| cand.t_low.total_cmp(&cur.t_low))
-            .then_with(|| cand.t_high.total_cmp(&cur.t_high))
-    } else {
-        // Lower weighted cost first, then higher coverage, lower selective risk, tighter band.
+    let tie_break = || {
         cand.weighted_cost
             .total_cmp(&cur.weighted_cost)
-            .then_with(|| cur.coverage.total_cmp(&cand.coverage))
             .then_with(|| cand.selective_risk.total_cmp(&cur.selective_risk))
             .then_with(|| (cand.t_high - cand.t_low).total_cmp(&(cur.t_high - cur.t_low)))
             .then_with(|| cand.t_low.total_cmp(&cur.t_low))
             .then_with(|| cand.t_high.total_cmp(&cur.t_high))
+    };
+
+    let cmp = match mode {
+        DualThresholdMode::MinWeightedCost if prioritize_coverage => {
+            // Higher coverage first, then lower weighted cost, lower selective risk, tighter band.
+            cur.coverage.total_cmp(&cand.coverage).then_with(tie_break)
+        }
+        DualThresholdMode::MinWeightedCost => {
+            // Lower weighted cost first, then higher coverage, lower selective risk, tighter band.
+            cand.weighted_cost
+                .total_cmp(&cur.weighted_cost)
+                .then_with(|| cur.coverage.total_cmp(&cand.coverage))
+                .then_with(|| cand.selective_risk.total_cmp(&cur.selective_risk))
+                .then_with(|| (cand.t_high - cand.t_low).total_cmp(&(cur.t_high - cur.t_low)))
+                .then_with(|| cand.t_low.total_cmp(&cur.t_low))
+                .then_with(|| cand.t_high.total_cmp(&cur.t_high))
+        }
+        DualThresholdMode::MaximizePrecision => {
+            // Higher selective precision first, then higher coverage, then tie-break.
+            cur.selective_precision()
+                .total_cmp(&cand.selective_precision())
+                .then_with(|| cur.coverage.total_cmp(&cand.coverage))
+                .then_with(tie_break)
+        }
+        DualThresholdMode::MaximizeRecall => {
+            // Higher selective recall first, then lower selective FPR, higher coverage, tie-break.
+            cur.selective_recall()
+                .total_cmp(&cand.selective_recall())
+                .then_with(|| cand.selective_fpr().total_cmp(&cur.selective_fpr()))
+                .then_with(|| cur.coverage.total_cmp(&cand.coverage))
+                .then_with(tie_break)
+        }
+        DualThresholdMode::MaximizeFBeta(beta) => {
+            let cand_f = compute_f_beta(
+                cand.true_positives as f64,
+                cand.false_positives as f64,
+                cand.false_negatives as f64,
+                beta,
+            );
+            let cur_f = compute_f_beta(
+                cur.true_positives as f64,
+                cur.false_positives as f64,
+                cur.false_negatives as f64,
+                beta,
+            );
+            // Higher F-beta first, then higher coverage, then tie-break.
+            cur_f
+                .total_cmp(&cand_f)
+                .then_with(|| cur.coverage.total_cmp(&cand.coverage))
+                .then_with(tie_break)
+        }
     };
     cmp.is_lt()
 }

@@ -39,6 +39,9 @@ fn tiny_spec(conv_width: usize) -> Qwen35Spec {
         eps: 1e-6,
         max_positions: Some(128),
         reserved_token_ids: Vec::new(),
+        attn_output_gate: true,
+        tie_word_embeddings: true,
+        zero_centered_rmsnorm: true,
     }
 }
 
@@ -83,7 +86,9 @@ fn make_params(spec: &Qwen35Spec, seed: u64, budget: &Budget) -> Qwen35Params<Te
                 let kvd = spec.kv_heads * spec.head_dim;
                 MixerParams::Attention(AttnParams {
                     wq: fill_tensor(&mut rng, &[qd, d], 0.08, budget),
-                    wgate: fill_tensor(&mut rng, &[qd, d], 0.08, budget),
+                    wgate: spec
+                        .attn_output_gate
+                        .then(|| fill_tensor(&mut rng, &[qd, d], 0.08, budget)),
                     wk: fill_tensor(&mut rng, &[kvd, d], 0.08, budget),
                     wv: fill_tensor(&mut rng, &[kvd, d], 0.08, budget),
                     wo: fill_tensor(&mut rng, &[d, qd], 0.08, budget),
@@ -103,6 +108,8 @@ fn make_params(spec: &Qwen35Spec, seed: u64, budget: &Budget) -> Qwen35Params<Te
     }
     Qwen35Params {
         embed,
+        lm_head: (!spec.tie_word_embeddings)
+            .then(|| fill_tensor(&mut rng, &[spec.vocab, d], 0.08, budget)),
         layers,
         norm,
     }
@@ -361,6 +368,9 @@ fn qwen35_2b_topology_cached_matches_uncached() {
         eps: base.eps,
         max_positions: Some(64),
         reserved_token_ids: Vec::new(),
+        attn_output_gate: base.attn_output_gate,
+        tie_word_embeddings: base.tie_word_embeddings,
+        zero_centered_rmsnorm: base.zero_centered_rmsnorm,
     };
     let host = Budget::new(1 << 27);
     let params = make_params(&spec, 0x2B2B, &host);

@@ -94,18 +94,20 @@ pub struct GdnParams<V, W = V> {
     pub out: W,
 }
 
-/// A gated attention layer's mixer. `W` is as for [`GdnParams`].
+/// An attention layer's mixer. `W` is as for [`GdnParams`].
 #[derive(Clone, Debug)]
 pub struct AttnParams<V, W = V> {
     /// The query rows of `q_proj`, `[H D, hidden]`.
     pub wq: W,
-    /// The output gate rows of `q_proj`, `[H D, hidden]`.
-    pub wgate: W,
+    /// The output gate rows of `q_proj`, `[H D, hidden]`, present iff
+    /// [`Qwen35Spec::attn_output_gate`] is `true`.
+    pub wgate: Option<W>,
     /// Wk (`wk`).
     pub wk: W,
     /// Wv (`wv`).
     pub wv: W,
-    /// Per-head RMSNorm weights `[D]`, applied as `1 + w`.
+    /// Per-head RMSNorm weights `[D]`, applied as `1 + w` when
+    /// `zero_centered_rmsnorm` is `true`, or plain `w` otherwise.
     pub q_norm: V,
     /// K norm (`k_norm`).
     pub k_norm: V,
@@ -139,10 +141,10 @@ pub struct LayerParams<V, W = V> {
     pub down: W,
 }
 
-/// The tower: tied embedding, layers, final norm (applied as `1 + w`). `V` is the type of every
-/// parameter, `W` of the 13 weights the ten LoRA kinds wrap; `W = V` is the dense tower every
-/// caller has always used, and `Qwen35Params<V, FrozenWeight<V>>` is a base that may hold those
-/// weights quantised and resident.
+/// The tower: embedding, layers, final norm, and optional untied `lm_head`. `V` is the type of
+/// every parameter, `W` of the wrapped weights; `W = V` is the dense tower every caller has always
+/// used, and `Qwen35Params<V, FrozenWeight<V>>` is a base that may hold those weights quantised
+/// and resident.
 #[derive(Clone, Debug)]
 pub struct Qwen35Params<V, W = V> {
     /// Embed (`embed`).
@@ -151,6 +153,9 @@ pub struct Qwen35Params<V, W = V> {
     pub layers: Vec<LayerParams<V, W>>,
     /// Norm (`norm`).
     pub norm: V,
+    /// Untied LM head (`lm_head.weight`), present iff
+    /// [`Qwen35Spec::tie_word_embeddings`] is `false`.
+    pub lm_head: Option<V>,
 }
 
 impl<V, W> Qwen35Params<V, W> {
@@ -183,7 +188,10 @@ impl<V, W> Qwen35Params<V, W> {
                 }),
                 MixerParams::Attention(m) => MixerParams::Attention(AttnParams {
                     wq: wrapped(&m.wq)?,
-                    wgate: wrapped(&m.wgate)?,
+                    wgate: match &m.wgate {
+                        Some(w) => Some(wrapped(w)?),
+                        None => None,
+                    },
                     wk: wrapped(&m.wk)?,
                     wv: wrapped(&m.wv)?,
                     q_norm: plain(&m.q_norm)?,
@@ -200,10 +208,16 @@ impl<V, W> Qwen35Params<V, W> {
                 down: wrapped(&l.down)?,
             });
         }
+        let norm = plain(&self.norm)?;
+        let lm_head = match &self.lm_head {
+            Some(h) => Some(plain(h)?),
+            None => None,
+        };
         Ok(Qwen35Params {
             embed,
             layers,
-            norm: plain(&self.norm)?,
+            norm,
+            lm_head,
         })
     }
 }
@@ -377,11 +391,12 @@ pub fn hf_tensors(spec: &Qwen35Spec, prefix: &str) -> Vec<HfTensor> {
             Qwen35Mixer::Attention => {
                 let (hq, hkv, hd) = (spec.q_heads, spec.kv_heads, spec.head_dim);
                 let m = format!("{l}self_attn.");
-                out.push(t(
-                    HfKind::Linear,
-                    format!("{m}q_proj.weight"),
-                    &[hq * 2 * hd, d],
-                ));
+                let q_rows = if spec.attn_output_gate {
+                    hq * 2 * hd
+                } else {
+                    hq * hd
+                };
+                out.push(t(HfKind::Linear, format!("{m}q_proj.weight"), &[q_rows, d]));
                 out.push(t(
                     HfKind::Linear,
                     format!("{m}k_proj.weight"),
@@ -419,6 +434,13 @@ pub fn hf_tensors(spec: &Qwen35Spec, prefix: &str) -> Vec<HfTensor> {
         ));
     }
     out.push(t(HfKind::Plain, format!("{prefix}norm.weight"), &[d]));
+    if !spec.tie_word_embeddings {
+        out.push(t(
+            HfKind::Table,
+            "lm_head.weight".to_string(),
+            &[spec.vocab, d],
+        ));
+    }
     out
 }
 
@@ -1162,20 +1184,31 @@ fn load_tower<S: TensorSource + ?Sized, W, E: From<OjasError>>(
             Qwen35Mixer::Attention => {
                 let m = format!("{l}self_attn.");
                 let (hq, hkv, hd) = (spec.q_heads, spec.kv_heads, spec.head_dim);
-                // Per head, `hd` query rows then `hd` gate rows.
                 let q_proj = format!("{m}q_proj.weight");
-                let rows = hd * d;
-                let (query, gate): (Vec<Run>, Vec<Run>) = (0..hq)
-                    .map(|h| ((h * 2 * rows, rows), (h * 2 * rows + rows, rows)))
-                    .unzip();
+                let (wq, wgate) = if spec.attn_output_gate {
+                    // Per head, `hd` query rows then `hd` gate rows.
+                    let rows = hd * d;
+                    let (query, gate): (Vec<Run>, Vec<Run>) = (0..hq)
+                        .map(|h| ((h * 2 * rows, rows), (h * 2 * rows + rows, rows)))
+                        .unzip();
+                    (
+                        wr(&q_proj, [hq * hd, d], &query, Part::Query)?,
+                        Some(wr(&q_proj, [hq * hd, d], &gate, Part::Gate)?),
+                    )
+                } else {
+                    (
+                        wr(&q_proj, [hq * hd, d], &all([hq * hd, d]), Part::Whole)?,
+                        None,
+                    )
+                };
                 let (k_name, v_name, o_name) = (
                     format!("{m}k_proj.weight"),
                     format!("{m}v_proj.weight"),
                     format!("{m}o_proj.weight"),
                 );
                 MixerParams::Attention(AttnParams {
-                    wq: wr(&q_proj, [hq * hd, d], &query, Part::Query)?,
-                    wgate: wr(&q_proj, [hq * hd, d], &gate, Part::Gate)?,
+                    wq,
+                    wgate,
                     wk: wr(&k_name, [hkv * hd, d], &all([hkv * hd, d]), Part::Whole)?,
                     wv: wr(&v_name, [hkv * hd, d], &all([hkv * hd, d]), Part::Whole)?,
                     q_norm: whole(format!("{m}q_norm.weight"), &[hd])?,
@@ -1199,10 +1232,16 @@ fn load_tower<S: TensorSource + ?Sized, W, E: From<OjasError>>(
         });
     }
     let norm = whole(format!("{prefix}norm.weight"), &[d])?;
+    let lm_head = if spec.tie_word_embeddings {
+        None
+    } else {
+        Some(whole("lm_head.weight".to_string(), &[spec.vocab, d])?)
+    };
     Ok(Qwen35Params {
         embed,
         layers,
         norm,
+        lm_head,
     })
 }
 
@@ -1642,13 +1681,27 @@ pub fn fuse_grads(
             }
             (MixerParams::Attention(m), Qwen35Mixer::Attention) => {
                 let (hq, hd) = (spec.q_heads, spec.head_dim);
-                values.push(interleave(
-                    &host(&m.wq)?,
-                    &host(&m.wgate)?,
-                    hq,
-                    hd,
-                    spec.hidden,
-                ));
+                match (&m.wgate, spec.attn_output_gate) {
+                    (Some(wgate), true) => {
+                        values.push(interleave(
+                            &host(&m.wq)?,
+                            &host(wgate)?,
+                            hq,
+                            hd,
+                            spec.hidden,
+                        ));
+                    }
+                    (None, false) => {
+                        values.push(host(&m.wq)?);
+                    }
+                    _ => {
+                        return Err(refuse(
+                            OP,
+                            "attention wgate presence disagrees with spec.attn_output_gate"
+                                .to_string(),
+                        ))
+                    }
+                }
                 for t in [&m.wk, &m.wv, &m.q_norm, &m.k_norm, &m.wo] {
                     values.push(host(t)?);
                 }
@@ -1660,6 +1713,16 @@ pub fn fuse_grads(
         }
     }
     values.push(host(&grads.norm)?);
+    match (&grads.lm_head, spec.tie_word_embeddings) {
+        (Some(head), false) => values.push(host(head)?),
+        (None, true) => {}
+        _ => {
+            return Err(refuse(
+                OP,
+                "lm_head presence disagrees with spec.tie_word_embeddings".to_string(),
+            ))
+        }
+    }
     let table = hf_tensors(spec, prefix);
     if table.len() != values.len() {
         return Err(refuse(
@@ -1788,10 +1851,12 @@ impl LoraTarget {
     }
 
     /// The fused `B` `[out, r]` from its parts, in the fused tensor's row
-    /// order (`q_proj` interleaves query and gate rows per head).
+    /// order (`q_proj` interleaves query and gate rows per head when gated).
     pub fn fuse_b(&self, spec: &Qwen35Spec, parts: &[Vec<f32>], rank: usize) -> Vec<f32> {
         match self.kind {
-            LoraKind::AttnQ => interleave(&parts[0], &parts[1], spec.q_heads, spec.head_dim, rank),
+            LoraKind::AttnQ if spec.attn_output_gate => {
+                interleave(&parts[0], &parts[1], spec.q_heads, spec.head_dim, rank)
+            }
             _ => parts.concat(),
         }
     }
@@ -1799,7 +1864,7 @@ impl LoraTarget {
     /// [`LoraTarget::fuse_b`]'s inverse.
     pub fn split_b(&self, spec: &Qwen35Spec, fused: &[f32], rank: usize) -> Vec<Vec<f32>> {
         match self.kind {
-            LoraKind::AttnQ => {
+            LoraKind::AttnQ if spec.attn_output_gate => {
                 let (q, g) = deinterleave(fused, spec.q_heads, spec.head_dim, rank);
                 vec![q, g]
             }
@@ -1950,7 +2015,14 @@ pub fn lora_targets<S: TensorSource + ?Sized>(
                 LoraKind::GdnQkv => (d, vec![cq, ck, cv]),
                 LoraKind::GdnZ => (d, vec![hv]),
                 LoraKind::GdnOut => (hv, vec![d]),
-                LoraKind::AttnQ => (d, vec![hq * hd, hq * hd]),
+                LoraKind::AttnQ => (
+                    d,
+                    if spec.attn_output_gate {
+                        vec![hq * hd, hq * hd]
+                    } else {
+                        vec![hq * hd]
+                    },
+                ),
                 LoraKind::AttnK | LoraKind::AttnV => (d, vec![hkv * hd]),
                 LoraKind::AttnO => (hq * hd, vec![d]),
                 LoraKind::MlpGate | LoraKind::MlpUp => (d, vec![f]),

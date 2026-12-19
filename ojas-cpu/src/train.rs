@@ -19,9 +19,9 @@
 use std::sync::Arc;
 
 use ojas_core::backend_contract::{clip_scale, next_step};
+use ojas_core::schedule::scaled_lr;
+use ojas_core::step::{OptimGroup, ADAM_HYBRID_WEIGHT_DECAY, MUON_MOMENTUM, MUON_WEIGHT_DECAY};
 use ojas_core::{checked_product, AdamWConfig, MuonNs5Config, Numerics, OjasError};
-use ojas_train::recipe::{OptimGroup, ADAM_HYBRID_WEIGHT_DECAY, MUON_MOMENTUM, MUON_WEIGHT_DECAY};
-use ojas_train::schedule::scaled_lr;
 
 use crate::optim::{adamw, muon_ns5, total_norm};
 use crate::pool::{Exec, Pool};

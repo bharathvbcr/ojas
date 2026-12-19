@@ -195,3 +195,179 @@ fn domain_errors_surface_non_finite_on_wgpu() {
         g.pow_forward(&neg, 0.5).unwrap()
     });
 }
+
+#[test]
+fn regression_losses_extreme_range_and_underflow_match_cpu_on_wgpu() {
+    let g = fresh_wgpu();
+    let c = CpuBackend::new(Budget::new(1 << 28));
+    let b = Budget::new(1 << 28);
+
+    let assert_rel_close = |name: &str, gpu: &Tensor, cpu: &Tensor, rel_tol: f32| {
+        let gv = g.download(gpu).unwrap().to_f32_vec().unwrap();
+        let cv = cpu.to_f32_vec().unwrap();
+        assert_eq!(gv.len(), cv.len(), "{name}: len mismatch");
+        for (i, (&x, &y)) in gv.iter().zip(&cv).enumerate() {
+            assert!(
+                x.is_finite() && y.is_finite(),
+                "{name}[{i}]: expected finite, gpu={x:e}, cpu={y:e}"
+            );
+            let denom = y.abs().max(f32::MIN_POSITIVE);
+            let rel = (x - y).abs() / denom;
+            assert!(
+                rel <= rel_tol,
+                "{name}[{i}]: gpu={x:e}, cpu={y:e} (rel_err {rel:e} > {rel_tol:e})"
+            );
+        }
+    };
+
+    // 1. Forward MSE overflow avoidance: single 1e20 outlier in n=1000 (1e40 / 1000 = 1e37).
+    let mut p_mse_big = vec![0.0f32; 1000];
+    p_mse_big[0] = 1e20;
+    let t_zeros_1000 = vec![0.0f32; 1000];
+    let hp = Tensor::from_f32(&p_mse_big, &[1000], &b).unwrap();
+    let ht = Tensor::from_f32(&t_zeros_1000, &[1000], &b).unwrap();
+    let (dp, dt) = (g.upload(&hp).unwrap(), g.upload(&ht).unwrap());
+    assert_rel_close(
+        "mse_fwd_big_outlier",
+        &g.mse_loss_forward(&dp, &dt).unwrap(),
+        &c.mse_loss_forward(&hp, &ht).unwrap(),
+        1e-5,
+    );
+
+    // 2. Forward MSE sum overflow avoidance: 4 * (1.5e19)^2 overflows sum, mean = 2.25e38.
+    let hp = Tensor::from_f32(&[1.5e19; 4], &[4], &b).unwrap();
+    let ht = Tensor::from_f32(&[0.0; 4], &[4], &b).unwrap();
+    let (dp, dt) = (g.upload(&hp).unwrap(), g.upload(&ht).unwrap());
+    assert_rel_close(
+        "mse_fwd_sum_overflow",
+        &g.mse_loss_forward(&dp, &dt).unwrap(),
+        &c.mse_loss_forward(&hp, &ht).unwrap(),
+        1e-5,
+    );
+
+    // 3. Forward L1 & Huber near-FLT_MAX opposite-sign inputs (p - t overflows, mean = FLT_MAX).
+    let hp = Tensor::from_f32(&[f32::MAX, 0.0], &[2], &b).unwrap();
+    let ht = Tensor::from_f32(&[-f32::MAX, 0.0], &[2], &b).unwrap();
+    let (dp, dt) = (g.upload(&hp).unwrap(), g.upload(&ht).unwrap());
+    assert_rel_close(
+        "l1_fwd_opposite_flt_max",
+        &g.l1_loss_forward(&dp, &dt).unwrap(),
+        &c.l1_loss_forward(&hp, &ht).unwrap(),
+        1e-5,
+    );
+    assert_rel_close(
+        "huber_fwd_opposite_flt_max",
+        &g.huber_loss_forward(&dp, &dt, 1.0).unwrap(),
+        &c.huber_loss_forward(&hp, &ht, 1.0).unwrap(),
+        1e-5,
+    );
+
+    // 4. Forward Huber quadratic-branch overflow avoidance: 0.5 * (3e19)^2 overflows f32, mean finite.
+    let mut p_hub_quad = vec![0.0f32; 1000];
+    p_hub_quad[0] = 3e19;
+    let hp = Tensor::from_f32(&p_hub_quad, &[1000], &b).unwrap();
+    let ht = Tensor::from_f32(&t_zeros_1000, &[1000], &b).unwrap();
+    let (dp, dt) = (g.upload(&hp).unwrap(), g.upload(&ht).unwrap());
+    assert_rel_close(
+        "huber_fwd_quad_outlier",
+        &g.huber_loss_forward(&dp, &dt, 1e20).unwrap(),
+        &c.huber_loss_forward(&hp, &ht, 1e20).unwrap(),
+        1e-5,
+    );
+
+    // 5. Tiny-magnitude (1e-20f) MSE with large n=5000: must remain non-zero and match CPU.
+    let hp = Tensor::from_f32(&vec![1e-20f32; 5000], &[5000], &b).unwrap();
+    let ht = Tensor::from_f32(&vec![0.0f32; 5000], &[5000], &b).unwrap();
+    let (dp, dt) = (g.upload(&hp).unwrap(), g.upload(&ht).unwrap());
+    let gpu_tiny = g.mse_loss_forward(&dp, &dt).unwrap();
+    let cpu_tiny = c.mse_loss_forward(&hp, &ht).unwrap();
+    let gpu_val = g.download(&gpu_tiny).unwrap().to_f32_vec().unwrap()[0];
+    assert!(
+        gpu_val > 0.0,
+        "mse_fwd tiny 1e-20f with n=5000 must not underflow to 0"
+    );
+    assert_rel_close("mse_fwd_tiny_1e-20", &gpu_tiny, &cpu_tiny, 1e-3);
+
+    // 6. Backward MSE on large opposite-sign inputs with n >= 2.
+    let hp = Tensor::from_f32(&[2e38, -2e38, 0.0], &[3], &b).unwrap();
+    let ht = Tensor::from_f32(&[-2e38, 2e38, 0.0], &[3], &b).unwrap();
+    let (dp, dt) = (g.upload(&hp).unwrap(), g.upload(&ht).unwrap());
+    assert_rel_close(
+        "mse_bwd_opposite_large",
+        &g.mse_loss_backward(&dp, &dt).unwrap(),
+        &c.mse_loss_backward(&hp, &ht).unwrap(),
+        1e-5,
+    );
+
+    // 7. Zero-difference inputs return exact 0.0 with no faults.
+    let same = Tensor::from_f32(&vec![17.5f32; 5000], &[5000], &b).unwrap();
+    let dsame = g.upload(&same).unwrap();
+    for (name, res) in [
+        ("mse_zero", g.mse_loss_forward(&dsame, &dsame).unwrap()),
+        ("l1_zero", g.l1_loss_forward(&dsame, &dsame).unwrap()),
+        (
+            "huber_zero",
+            g.huber_loss_forward(&dsame, &dsame, 1.0).unwrap(),
+        ),
+    ] {
+        let v = g.download(&res).unwrap().to_f32_vec().unwrap()[0];
+        assert_eq!(v, 0.0, "{name}: expected 0.0, got {v}");
+    }
+    g.sync()
+        .expect("zero-difference losses must not raise faults");
+}
+
+#[test]
+fn regression_losses_true_overflow_and_nan_raise_non_finite_on_wgpu() {
+    let b = Budget::new(1 << 24);
+    let check_nf = |expected_op: &'static str, f: &dyn Fn(&WgpuBackend) -> Tensor| {
+        let g = fresh_wgpu();
+        let _out = f(&g);
+        match g.sync() {
+            Err(OjasError::NonFinite { op }) => {
+                assert_eq!(op, expected_op, "expected NonFinite naming {expected_op}");
+            }
+            other => panic!("{expected_op}: expected Err(NonFinite), got {other:?}"),
+        }
+    };
+
+    check_nf("mse_loss_forward", &|g| {
+        let p = g
+            .upload(&Tensor::from_f32(&[1e20; 4], &[4], &b).unwrap())
+            .unwrap();
+        let t = g
+            .upload(&Tensor::from_f32(&[0.0; 4], &[4], &b).unwrap())
+            .unwrap();
+        g.mse_loss_forward(&p, &t).unwrap()
+    });
+
+    check_nf("l1_loss_forward", &|g| {
+        let p = g
+            .upload(&Tensor::from_f32(&[f32::MAX], &[1], &b).unwrap())
+            .unwrap();
+        let t = g
+            .upload(&Tensor::from_f32(&[-f32::MAX], &[1], &b).unwrap())
+            .unwrap();
+        g.l1_loss_forward(&p, &t).unwrap()
+    });
+
+    check_nf("huber_loss_forward", &|g| {
+        let p = g
+            .upload(&Tensor::from_f32(&[f32::MAX], &[1], &b).unwrap())
+            .unwrap();
+        let t = g
+            .upload(&Tensor::from_f32(&[-f32::MAX], &[1], &b).unwrap())
+            .unwrap();
+        g.huber_loss_forward(&p, &t, 2.0).unwrap()
+    });
+
+    check_nf("mse_loss_backward", &|g| {
+        let p = g
+            .upload(&Tensor::from_f32(&[f32::MAX, 0.0], &[2], &b).unwrap())
+            .unwrap();
+        let t = g
+            .upload(&Tensor::from_f32(&[-f32::MAX, 0.0], &[2], &b).unwrap())
+            .unwrap();
+        g.mse_loss_backward(&p, &t).unwrap()
+    });
+}

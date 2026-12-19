@@ -183,7 +183,9 @@ fn a_merged_model_reproduces_the_unmerged_loss() {
             (MixerParams::Attention(m), MixerLora::Attention { q, k, v, o }) => {
                 let q = q.as_ref().unwrap();
                 fold(&mut m.wq, &q.a, &q.b[0]);
-                fold(&mut m.wgate, &q.a, &q.b[1]);
+                if let Some(wgate) = &mut m.wgate {
+                    fold(wgate, &q.a, &q.b[1]);
+                }
                 for (w, s) in [(&mut m.wk, k), (&mut m.wv, v), (&mut m.wo, o)] {
                     let s = s.as_ref().unwrap();
                     fold(w, &s.a, &s.b[0]);

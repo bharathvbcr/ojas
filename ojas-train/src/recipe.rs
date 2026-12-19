@@ -30,36 +30,9 @@ pub const MAX_GRAD_NORM: f64 = 1.0;
 /// `torch.nn.utils.clip_grad_norm_`'s guard in `max_norm / (total_norm + 1e-6)`.
 pub const CLIP_EPS: f64 = 1e-6;
 
-/// Muon decoupled weight decay. Nanolab `weight_decay` default, 2-D only.
-pub const MUON_WEIGHT_DECAY: f64 = 0.1;
-
-/// AdamW weight decay on embeddings and vectors in the Muon hybrid.
-pub const ADAM_HYBRID_WEIGHT_DECAY: f64 = 0.0;
-
-/// Nanolab `muon_momentum` default used by this hybrid step.
-pub const MUON_MOMENTUM: f64 = 0.99;
-
-/// Which optimizer owns a parameter in the Muon+AdamW hybrid split.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OptimGroup {
-    /// Hidden matrix. Muon NS5, weight decay [`MUON_WEIGHT_DECAY`].
-    MuonMatrix,
-    /// Token embedding or tied head. AdamW, weight decay 0.
-    AdamEmbedding,
-    /// Bias, norm scale, or any other vector. AdamW, weight decay 0.
-    AdamVector,
-}
-
-/// `embedding` wins over rank: an embedding matrix does not go to Muon.
-pub fn optim_group(ndim: usize, embedding: bool) -> OptimGroup {
-    if embedding {
-        OptimGroup::AdamEmbedding
-    } else if ndim >= 2 {
-        OptimGroup::MuonMatrix
-    } else {
-        OptimGroup::AdamVector
-    }
-}
+pub use ojas_core::step::{
+    optim_group, OptimGroup, ADAM_HYBRID_WEIGHT_DECAY, MUON_MOMENTUM, MUON_WEIGHT_DECAY,
+};
 
 /// The layer-wise learning-rate split (`--lower-layers-n`, `--lower-layers-lr-scale`).
 #[derive(Debug, Clone, Copy, PartialEq)]

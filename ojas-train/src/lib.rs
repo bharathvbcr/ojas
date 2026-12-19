@@ -50,8 +50,8 @@ pub mod prelude {
         DataParallelCoordinator, DpConfig, DpError, DpStepOutput, GradientReducer, HostAllReduce,
     };
     pub use crate::dpo::{
-        dpo_eval_pair, sigmoid_f64, softplus_f64, DpoConfig, DpoError, DpoPairEval, DpoStepMetrics,
-        DpoTrainer,
+        dpo_eval_pair, dpo_logits_loss_on_tape, dpo_margin_loss_on_tape, log_sigmoid_f64,
+        sigmoid_f64, softplus_f64, DpoConfig, DpoError, DpoPairEval, DpoStepMetrics, DpoTrainer,
     };
     pub use crate::metrics::{
         confusion_matrix, f1_score, mcc, optimize_threshold, pr_auc, pr_curve, precision, recall,

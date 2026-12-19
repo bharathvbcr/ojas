@@ -184,6 +184,10 @@ impl Objective for Heads {
         "ft"
     }
 
+    fn shard_digest(&self) -> Option<&str> {
+        None
+    }
+
     fn plan(&mut self, batch: &Batch) -> Result<MicroBatchPlan, TrainError> {
         let tokens: Vec<u32> = (0..5)
             .map(|k| ((batch.0 * 3 + k * 2) % VOCAB as u64) as u32)
@@ -365,6 +369,10 @@ impl Objective for NoHost {
 
     fn run_kind(&self) -> &'static str {
         "ft"
+    }
+
+    fn shard_digest(&self) -> Option<&str> {
+        None
     }
 
     fn plan(&mut self, batch: &Batch) -> Result<MicroBatchPlan, TrainError> {

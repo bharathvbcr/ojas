@@ -25,16 +25,16 @@ use std::sync::OnceLock;
 use ojas_autograd::Tape;
 use ojas_core::{Budget, DType, Numerics, Tensor};
 use ojas_cpu::CpuBackend;
-use ojas_data::{PreferencePair, PreferencePairDataset};
+use ojas_data::{CounterRng, PreferencePair, PreferencePairDataset};
 use ojas_io::sha256::open_sha256_hex;
 use ojas_model::lora::LoraSite;
 use ojas_model::qwen35::adapters::BaseIdentity;
 use ojas_model::qwen35::{
-    bind_frozen_base, forward_hidden_lora_base, load_hf_pinned, DeviceHooks, LoraInit, OpenConfig,
-    Qwen35Lora, TapeStepProvider,
+    bind_frozen_base, forward_hidden_lora_base, load_hf_pinned, DeviceHooks, LoraForward, LoraInit,
+    OpenConfig, Qwen35Lora, TapeStepProvider,
 };
 use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
-use ojas_train::dpo::{dpo_eval_pair, DpoConfig, DpoTrainer};
+use ojas_train::dpo::{dpo_eval_pair, dpo_logits_loss_on_tape, DpoConfig, DpoTrainer};
 use ojas_train::step::{AdapterMode, BankMode, RowTargets, SequenceJob, StepError, StepProvider};
 use qwen35_common::lora::*;
 use qwen35_common::*;
@@ -527,4 +527,242 @@ fn exact_cpu_dpo_runs_are_bit_identical_and_caching_skips_epoch2_ref_passes() {
     }
     assert_eq!(w_cached_a, w_cached_b);
     assert_eq!(w_cached_a, w_uncached);
+}
+
+#[test]
+fn tape_dpo_ops_match_dpo_trainer_loss_and_lora_gradients() {
+    let beta = 0.25f64;
+    let pair = &sample_pairs()[0];
+    let mut provider = open_lora(16, true);
+
+    let mut pos_c = Vec::new();
+    let mut pos_r = Vec::new();
+    let job_c0 = completion_job(&pair.chosen, pair.prompt_len, &mut pos_c, 0.0);
+    let job_r0 = completion_job(&pair.rejected, pair.prompt_len, &mut pos_r, 0.0);
+
+    let ref_chosen_logp = -provider
+        .score_forward(&job_c0, AdapterMode::Disabled)
+        .unwrap();
+    let ref_rejected_logp = -provider
+        .score_forward(&job_r0, AdapterMode::Disabled)
+        .unwrap();
+    let pol_chosen_logp = -provider
+        .score_forward(&job_c0, AdapterMode::Enabled)
+        .unwrap();
+    let pol_rejected_logp = -provider
+        .score_forward(&job_r0, AdapterMode::Enabled)
+        .unwrap();
+
+    let eval = dpo_eval_pair(
+        pol_chosen_logp,
+        pol_rejected_logp,
+        ref_chosen_logp,
+        ref_rejected_logp,
+        beta,
+        1,
+    )
+    .unwrap();
+
+    let mut pos_cg = Vec::new();
+    let mut pos_rg = Vec::new();
+    let job_cg = completion_job(
+        &pair.chosen,
+        pair.prompt_len,
+        &mut pos_cg,
+        eval.chosen_scale as f32,
+    );
+    let job_rg = completion_job(
+        &pair.rejected,
+        pair.prompt_len,
+        &mut pos_rg,
+        eval.rejected_scale as f32,
+    );
+    provider
+        .accumulate_signed(&job_cg, BankMode::Overwrite, None)
+        .unwrap();
+    provider
+        .accumulate_signed(&job_rg, BankMode::Add, None)
+        .unwrap();
+    let trainer_grads = provider.bank().grads_on(&exact_cpu()).unwrap();
+
+    // Now build the equivalent unified Tape graph directly using Tape::sequence_log_probs
+    // and Tape::log_sigmoid via dpo_logits_loss_on_tape + PreferencePair prompt masking.
+    let backend = exact_cpu();
+    let budget = backend.budget().clone();
+    let base = load_hf_pinned(
+        &spec(),
+        &dir().join(BASE_FILE),
+        &base_identity(),
+        PREFIX,
+        DType::F32,
+        DType::F32,
+        &budget,
+    )
+    .unwrap()
+    .frozen_view();
+    let tables = ojas_model::qwen35::Qwen35Tables::new(&spec(), 16, &budget).unwrap();
+    let mut tape = Tape::new(&backend);
+    let bound = bind_frozen_base(&mut tape, &base).unwrap();
+
+    let raw_sites = fixture_sites(&lora_file(), true);
+    let mut sites_c = Qwen35Lora::<LoraSite<ojas_autograd::Var>>::empty(&spec());
+    let mut sites_r = Qwen35Lora::<LoraSite<ojas_autograd::Var>>::empty(&spec());
+    let mut leaf_vars = Vec::new();
+    for target in targets() {
+        let raw = raw_sites
+            .slot(target.layer, target.kind)
+            .unwrap()
+            .as_ref()
+            .unwrap();
+        let a = tape.leaf(raw.a.clone()).unwrap();
+        leaf_vars.push(a);
+        let mut b = Vec::with_capacity(raw.b.len());
+        for part in &raw.b {
+            let v = tape.leaf(part.clone()).unwrap();
+            leaf_vars.push(v);
+            b.push(v);
+        }
+        *sites_c.slot_mut(target.layer, target.kind).unwrap() = Some(LoraSite { a, b: b.clone() });
+        *sites_r.slot_mut(target.layer, target.kind).unwrap() = Some(LoraSite { a, b });
+    }
+
+    let (ci, ct) = pair.chosen_inputs_and_targets(u32::MAX);
+    let (ri, rt) = pair.rejected_inputs_and_targets(u32::MAX);
+    let mut rng_c = CounterRng::new(0);
+    let lora_c = LoraForward::new(
+        &mut tape,
+        sites_c,
+        &config(),
+        1,
+        ci.len(),
+        &mut rng_c,
+        &budget,
+    )
+    .unwrap();
+    let mut rng_r = CounterRng::new(0);
+    let lora_r = LoraForward::new(
+        &mut tape,
+        sites_r,
+        &config(),
+        1,
+        ri.len(),
+        &mut rng_r,
+        &budget,
+    )
+    .unwrap();
+
+    let ids_c = Tensor::from_u32(&ci, &[1, ci.len()], &budget).unwrap();
+    let h_c = forward_hidden_lora_base(
+        &mut tape,
+        &spec(),
+        &bound,
+        Some(&lora_c),
+        &ids_c,
+        &tables,
+        ActivationCheckpoint::Off,
+    )
+    .unwrap();
+    let flat_c = tape.reshape(h_c, &[ci.len(), spec().hidden]).unwrap();
+    let logits_c = tape.linear(flat_c, bound.embed).unwrap();
+
+    let ids_r = Tensor::from_u32(&ri, &[1, ri.len()], &budget).unwrap();
+    let h_r = forward_hidden_lora_base(
+        &mut tape,
+        &spec(),
+        &bound,
+        Some(&lora_r),
+        &ids_r,
+        &tables,
+        ActivationCheckpoint::Off,
+    )
+    .unwrap();
+    let flat_r = tape.reshape(h_r, &[ri.len(), spec().hidden]).unwrap();
+    let logits_r = tape.linear(flat_r, bound.embed).unwrap();
+
+    let ct_t = Tensor::from_u32(&ct, &[ct.len()], &budget).unwrap();
+    let rt_t = Tensor::from_u32(&rt, &[rt.len()], &budget).unwrap();
+    let tape_loss_var = dpo_logits_loss_on_tape(
+        &mut tape,
+        logits_c,
+        ct_t,
+        logits_r,
+        rt_t,
+        Some(u32::MAX),
+        ref_chosen_logp as f32,
+        ref_rejected_logp as f32,
+        beta as f32,
+    )
+    .unwrap();
+    let tape_loss = f64::from(tape.value(tape_loss_var).unwrap().to_f32_vec().unwrap()[0]);
+    assert!(
+        (tape_loss - eval.loss).abs() <= 1e-5,
+        "Tape DPO loss {tape_loss} vs DpoTrainer loss {}",
+        eval.loss
+    );
+
+    tape.backward(tape_loss_var).unwrap();
+    assert_eq!(leaf_vars.len(), trainer_grads.len());
+    for (idx, (&var, expected_t)) in leaf_vars.iter().zip(&trainer_grads).enumerate() {
+        let got = tape
+            .take_grad(var)
+            .unwrap()
+            .present()
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        let expected = expected_t.to_f32_vec().unwrap();
+        assert_eq!(got.len(), expected.len());
+        for (j, (&a, &b)) in got.iter().zip(&expected).enumerate() {
+            let err = (a - b).abs();
+            let tol = 1e-4 + 1e-3 * b.abs();
+            assert!(
+                err <= tol,
+                "leaf {idx}[{j}]: tape={a:.6e}, trainer={b:.6e}, err={err:.6e} > tol={tol:.6e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn activation_checkpoint_blocks_matches_off_under_dpo_trainer() {
+    let pairs = sample_pairs();
+    let vocab = spec().vocab;
+
+    let run = |activations: ActivationCheckpoint| -> (Vec<ojas_train::dpo::DpoStepMetrics>, Vec<Vec<f32>>) {
+        let mut cfg = open_config(16);
+        cfg.activations = activations;
+        let mut provider = TapeStepProvider::open_lora(
+            exact_cpu(),
+            DeviceHooks::default(),
+            cfg,
+            LoraInit {
+                config: config(),
+                targets: targets(),
+                adapters: fixture_sites(&lora_file(), true),
+            },
+        )
+        .unwrap();
+        let mut ds =
+            PreferencePairDataset::new(pairs.clone(), vocab, Budget::new(1 << 20)).unwrap();
+        let mut trainer = DpoTrainer::new(DpoConfig {
+            beta: 0.2,
+            grad_accum_steps: 2,
+            lr: 5e-3,
+            max_grad_norm: Some(1.0),
+            seed: 7,
+            ..DpoConfig::default()
+        })
+        .unwrap();
+        let metrics = trainer.train_steps(&mut provider, &mut ds, 2).unwrap();
+        (metrics, provider.read_parameters().unwrap())
+    };
+
+    let (m_off, w_off) = run(ActivationCheckpoint::Off);
+    let (m_blk, w_blk) = run(ActivationCheckpoint::Blocks);
+    for (a, b) in m_off.iter().zip(&m_blk) {
+        assert_eq!(a.loss.to_bits(), b.loss.to_bits());
+        assert_eq!(a.mean_margin.to_bits(), b.mean_margin.to_bits());
+        assert_eq!(a.grad_norm.to_bits(), b.grad_norm.to_bits());
+    }
+    assert_eq!(w_off, w_blk);
 }

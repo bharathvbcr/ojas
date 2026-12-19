@@ -45,6 +45,10 @@ impl Objective for Split {
         "ft"
     }
 
+    fn shard_digest(&self) -> Option<&str> {
+        None
+    }
+
     fn plan(&mut self, batch: &WindowBatch) -> Result<MicroBatchPlan, TrainError> {
         let sequences = WIDTHS
             .iter()

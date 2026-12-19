@@ -580,7 +580,6 @@ dependencies = [
  "ojas-cpu",
  "ojas-metal",
  "ojas-test-support",
- "ojas-train",
  "ojas-wgpu",
 ]
 
@@ -634,7 +633,6 @@ dependencies = [
  "ojas-core",
  "ojas-simd",
  "ojas-test-support",
- "ojas-train",
 ]
 
 [[package]]
@@ -813,6 +811,8 @@ dependencies = [
 name = "ojas-train"
 version = "0.1.0"
 dependencies = [
+ "ojas-autograd",
+ "ojas-calibrate",
  "ojas-core",
  "ojas-cpu",
  "ojas-data",

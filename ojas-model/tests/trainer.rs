@@ -1674,3 +1674,99 @@ fn trainer_new_validates_token_bin_against_vocab_before_allocating() {
     assert_eq!(probe.count("embedding_forward"), 0);
     assert_eq!(probe.budget().live_bytes().unwrap(), 0);
 }
+
+#[test]
+fn trainer_save_persists_v3_shard_digest_and_resume_refuses_swapped_or_legacy_checkpoint() {
+    let spec = ModelSpec::tiny();
+    let tokens_a: Vec<u32> = (0..20_000)
+        .map(|i| ((i * 7 + 3) % spec.vocab) as u32)
+        .collect();
+    let mut tokens_b = tokens_a.clone();
+    tokens_b[42] = (tokens_b[42] + 1) % spec.vocab as u32;
+
+    let bin_a = ojas_data::TokenBin::from_u32(tokens_a.clone());
+    let expected_digest = bin_a.validate_and_sha256(spec.vocab).unwrap();
+    let mut t = gpt_trainer(
+        exact(1 << 30),
+        spec,
+        &host_params(5),
+        bin_a,
+        provider_config(),
+        config(1),
+    )
+    .unwrap();
+    assert_eq!(t.shard_digest(), expected_digest);
+    t.step_sampled().unwrap();
+
+    let dirs = TempDir::new();
+    t.save(&dirs.ckpt()).unwrap();
+
+    // Verify state.ojck is written as v3 with the exact SHA-256 shard_digest.
+    let state_path = dirs.ckpt().join("state.ojck");
+    let raw = std::fs::read(&state_path).unwrap();
+    let version = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+    assert_eq!(version, ojas_core::CHECKPOINT_VERSION_V3);
+    let mut state = ojas_io::read_checkpoint(&state_path).unwrap();
+    assert_eq!(
+        state.shard_digest.as_deref(),
+        Some(expected_digest.as_str())
+    );
+
+    // Resuming with a swapped/corrupted shard must fail before reading any tensors.
+    let probe = Probe::new(exact(1 << 30));
+    let err = match resume_gpt_trainer(
+        &probe,
+        &dirs.ckpt(),
+        ojas_data::TokenBin::from_u32(tokens_b),
+        provider_config(),
+        config(1),
+    ) {
+        Ok(_) => panic!("resume_gpt_trainer accepted a swapped token shard"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("shard_digest"),
+        "expected shard_digest mismatch error, got: {err}"
+    );
+    assert_eq!(
+        probe.budget().live_bytes().unwrap(),
+        0,
+        "must refuse swapped shard before allocating or loading tensors"
+    );
+
+    // Resuming with the matching shard succeeds and preserves the digest.
+    let resumed = resume_gpt_trainer(
+        exact(1 << 30),
+        &dirs.ckpt(),
+        ojas_data::TokenBin::from_u32(tokens_a.clone()),
+        provider_config(),
+        config(1),
+    )
+    .unwrap();
+    assert_eq!(resumed.shard_digest(), expected_digest);
+    assert_eq!(resumed.step_count(), 1);
+
+    // Legacy v1 state.ojck (without shard_digest) still decodes in ojas-io,
+    // but resume_gpt_trainer refuses the unverified resume before loading tensors.
+    state.shard_digest = None;
+    ojas_io::write_checkpoint(&state_path, &state).unwrap();
+    let decoded_v1 = ojas_io::read_checkpoint(&state_path).unwrap();
+    assert_eq!(decoded_v1.shard_digest, None);
+
+    let probe_v1 = Probe::new(exact(1 << 30));
+    let err_v1 = match resume_gpt_trainer(
+        &probe_v1,
+        &dirs.ckpt(),
+        ojas_data::TokenBin::from_u32(tokens_a),
+        provider_config(),
+        config(1),
+    ) {
+        Ok(_) => panic!("resume_gpt_trainer accepted an unverified legacy v1 checkpoint"),
+        Err(err) => err,
+    };
+    assert!(
+        err_v1.to_string().contains("shard_digest"),
+        "expected missing shard_digest refusal, got: {err_v1}"
+    );
+    assert_eq!(probe_v1.budget().live_bytes().unwrap(), 0);
+}

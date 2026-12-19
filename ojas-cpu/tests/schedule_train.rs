@@ -1,12 +1,12 @@
 //! Cosine multiplier, accumulation, and the Muon/AdamW split.
 //! These assertions do not compile against a crate that only has bare AdamW and Muon steps.
 
+use ojas_core::schedule::{scaled_lr, LrSchedule};
+use ojas_core::step::{optim_group, OptimGroup, ADAM_HYBRID_WEIGHT_DECAY, MUON_WEIGHT_DECAY};
 use ojas_core::{AdamWConfig, BackendOptim, Budget, MuonNs5Config, OjasError, Tensor};
 use ojas_cpu::{
     clip_grads, mean_micrograds, CpuBackend, GradAccumulator, HybridOptimizer, HybridParam,
 };
-use ojas_train::recipe::{optim_group, OptimGroup, ADAM_HYBRID_WEIGHT_DECAY, MUON_WEIGHT_DECAY};
-use ojas_train::schedule::{scaled_lr, LrSchedule};
 
 fn bits(values: &[f32]) -> Vec<u32> {
     values.iter().copied().map(f32::to_bits).collect()

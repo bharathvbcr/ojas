@@ -7,8 +7,8 @@
 //! optimizer, so `_peak_lr` is 1.0 and `sched(step)` is the multiplier. The
 //! script is `target-lane-framework/wsd_oracle.py` (oracle only, not shipped).
 
+use ojas_core::schedule::{LrSchedule, WSD_DECAY_FRAC};
 use ojas_core::OjasError;
-use ojas_train::schedule::{LrSchedule, WSD_DECAY_FRAC};
 
 /// `(warmup, total, decay_frac, step, f64 bits of nanolab's sched(step))`.
 const GOLDEN: &[(u64, u64, f64, u64, u64)] = &[
