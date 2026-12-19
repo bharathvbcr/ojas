@@ -3,9 +3,14 @@ name = "ojas-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+readme = "README.md"
 description = "Frozen ojas API: tensors, errors, backend trait, checkpoint schema."
+keywords = ["ml", "tensor", "deep-learning", "training", "ojas"]
+categories = ["science", "mathematics"]
 
 [features]
 # Non-macOS vendor CBLAS provider selection in `GemmProvider::select`.
