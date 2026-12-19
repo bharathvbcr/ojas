@@ -553,3 +553,128 @@ fn t8_quantized_i8_accumulator_bound_and_24_wanda_sparse_slow_weights() {
         "Prune-then-quantize 2:4 + INT8 error {rel:.4} exceeded 2.5%"
     );
 }
+
+#[test]
+fn quant_sparse_exact_math_matches_ojas_core_helpers_bit_for_bit() {
+    let budget = Budget::new(1 << 24);
+
+    // 1. cross_entropy_mean_backward_exact_margin:
+    // Row 0: picked == max_val with s_other <= 1.0 (uses log1p_exact).
+    // Row 1: picked == max_val with s_other > 1.0 (uses log1p_f64).
+    // Row 2: picked != max_val (uses ln_exact).
+    let logits_v = vec![
+        5.0f32, 0.0, 0.0, 0.0, // row 0: target=0, picked==max, s_other = 3*exp(-5) < 1
+        0.5, 0.4, 0.3, 0.2, // row 1: target=0, picked==max, s_other > 1
+        0.1, 2.5, -0.3, 1.2, // row 2: target=0, picked!=max
+    ];
+    let targets_v = vec![0u32, 0, 0];
+    let logits = Tensor::from_f32(&logits_v, &[3, 4], &budget).unwrap();
+    let targets = Tensor::from_u32(&targets_v, &[3], &budget).unwrap();
+    let (loss, grad_t) =
+        cross_entropy_mean_backward_exact_margin(&logits, &targets, None, &budget).unwrap();
+    let grad = grad_t.to_f32_vec().unwrap();
+
+    // Independent reference using only ojas_core exact helpers.
+    let denom = 3.0f32;
+    let mut ref_loss = 0.0f32;
+    let mut ref_grad = [0.0f32; 12];
+    for r in 0..3 {
+        let row = &logits_v[r * 4..(r + 1) * 4];
+        let g_row = &mut ref_grad[r * 4..(r + 1) * 4];
+        let max_val = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let picked = row[0];
+        if picked == max_val {
+            let mut s_other = 0.0f32;
+            for c in 1..4 {
+                let e = ojas_core::exp_exact(row[c] - max_val);
+                g_row[c] = e;
+                s_other += e;
+            }
+            let d = 1.0f32 + s_other;
+            for g in g_row.iter_mut().skip(1) {
+                *g = (*g / d) / denom;
+            }
+            g_row[0] = -(s_other / d) / denom;
+            ref_loss += if s_other <= 1.0 {
+                ojas_core::log1p_exact(s_other)
+            } else {
+                ojas_core::log1p_f64(f64::from(s_other)) as f32
+            };
+        } else {
+            let mut sum = 0.0f32;
+            for c in 0..4 {
+                let e = ojas_core::exp_exact(row[c] - max_val);
+                g_row[c] = e;
+                sum += e;
+            }
+            for g in g_row.iter_mut() {
+                *g = (*g / sum) / denom;
+            }
+            g_row[0] -= 1.0 / denom;
+            ref_loss += max_val + ojas_core::ln_exact(sum) - picked;
+        }
+    }
+    let expected_loss = ref_loss / denom;
+    assert_eq!(loss.to_bits(), expected_loss.to_bits());
+    for (i, (&g, &w)) in grad.iter().zip(ref_grad.iter()).enumerate() {
+        assert_eq!(g.to_bits(), w.to_bits(), "ce grad bit mismatch at {i}");
+    }
+
+    // 2. causal_sdpa_backward_gauge_projected:
+    // Verify bit-for-bit equality against reference using ojas_core::exp_exact.
+    let be = cpu(Numerics::Exact);
+    let shape = [1, 1, 3, 2];
+    let q_v = vec![0.3f32, -0.5, 0.7, 0.2, -0.4, 0.6];
+    let k_v = vec![0.1f32, 0.4, -0.2, 0.8, 0.5, -0.3];
+    let v_v = vec![0.2f32, -0.1, 0.6, 0.3, -0.5, 0.9];
+    let gy_v = vec![0.5f32, -0.2, 0.1, 0.4, -0.3, 0.7];
+    let q = f32t(&be, &q_v, &shape);
+    let k = f32t(&be, &k_v, &shape);
+    let v = f32t(&be, &v_v, &shape);
+    let gy = f32t(&be, &gy_v, &shape);
+    let (_, lse) = be.causal_sdpa_forward(&q, &k, &v, None).unwrap();
+    let lse_v = lse.to_f32_vec().unwrap();
+
+    let (gq, gk, gv) =
+        causal_sdpa_backward_gauge_projected(&q, &k, &v, &lse, &gy, None, &budget).unwrap();
+    let (gq_v, gk_v, gv_v) = (
+        gq.to_f32_vec().unwrap(),
+        gk.to_f32_vec().unwrap(),
+        gv.to_f32_vec().unwrap(),
+    );
+
+    let scale = 1.0f32 / (2.0f32).sqrt();
+    let mut ref_gq = [0.0f32; 6];
+    let mut ref_gk = [0.0f32; 6];
+    let mut ref_gv = [0.0f32; 6];
+    for t in 0..3 {
+        let mut probs = [0.0f32; 3];
+        let mut dprobs = [0.0f32; 3];
+        let mut delta = 0.0f32;
+        for j in 0..=t {
+            let score = (q_v[t * 2] * k_v[j * 2] + q_v[t * 2 + 1] * k_v[j * 2 + 1]) * scale;
+            let p = ojas_core::exp_exact(score - lse_v[t]);
+            let dp = gy_v[t * 2] * v_v[j * 2] + gy_v[t * 2 + 1] * v_v[j * 2 + 1];
+            probs[j] = p;
+            dprobs[j] = dp;
+            delta += p * dp;
+        }
+        for j in 0..=t {
+            let ds = scale * probs[j] * (dprobs[j] - delta);
+            for d in 0..2 {
+                ref_gq[t * 2 + d] += ds * k_v[j * 2 + d];
+                ref_gk[j * 2 + d] += ds * q_v[t * 2 + d];
+                ref_gv[j * 2 + d] += probs[j] * gy_v[t * 2 + d];
+            }
+        }
+    }
+    for (name, got, want) in [
+        ("gq", &gq_v, &ref_gq),
+        ("gk", &gk_v, &ref_gk),
+        ("gv", &gv_v, &ref_gv),
+    ] {
+        for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+            assert_eq!(g.to_bits(), w.to_bits(), "sdpa {name} bit mismatch at {i}");
+        }
+    }
+}

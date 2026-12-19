@@ -18,7 +18,43 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use ojas_core::backend_contract::{cached_attention_partial_elems, window_start};
-use ojas_core::{BackendId, CeChunk, CeGrads, OjasError, MAX_PERMUTE_RANK};
+use ojas_core::{BackendId, CeChunk, CeGrads, DType, OjasError, MAX_PERMUTE_RANK};
+
+/// Element storage dtype for KV-cache and paged-KV Metal kernels.
+/// Tag values match `KV_DTYPE_*` in `ojas_backend.metal`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KvDtype {
+    F32 = 0,
+    Bf16 = 1,
+    Fp8E4M3 = 2,
+}
+
+impl KvDtype {
+    pub(crate) fn from_dtype(op: &'static str, dtype: DType) -> Res<Self> {
+        match dtype {
+            DType::F32 => Ok(Self::F32),
+            DType::Bf16 => Ok(Self::Bf16),
+            DType::Fp8E4M3 => Ok(Self::Fp8E4M3),
+            got => Err(OjasError::Dtype {
+                op,
+                expected: DType::F32,
+                got,
+            }),
+        }
+    }
+
+    pub(crate) fn tag(self) -> u32 {
+        self as u32
+    }
+
+    pub(crate) fn elem_bytes(self) -> usize {
+        match self {
+            Self::F32 => 4,
+            Self::Bf16 => 2,
+            Self::Fp8E4M3 => 1,
+        }
+    }
+}
 
 pub(crate) type Res<T> = Result<T, OjasError>;
 
@@ -540,6 +576,25 @@ pub(crate) struct GdnArgs {
     pub ws_elems: usize,
 }
 
+/// Input precision for Metal TensorOps attention kernels.
+///
+/// - [`AttentionPrecision::F32`] (default): `f32` inputs and `f32` accumulation
+///   on the matrix units (`DType::Bf16` operands are widened to `f32` so mixed
+///   and `Bf16` operands match all-`F32` bits).
+/// - [`AttentionPrecision::Bf16Native`]: native `bfloat` inputs on the Metal
+///   TensorOps matrix units with `f32` cooperative register accumulation for
+///   both forward and backward, without widening `DType::Bf16` operands.
+///   Unlike [`crate::MetalBackend::with_bf16_accumulation`], attention backward
+///   is supported under this mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AttentionPrecision {
+    /// `f32` inputs and `f32` accumulation on the matrix units (default).
+    #[default]
+    F32,
+    /// Native `bfloat` inputs on the matrix units with `f32` register accumulation.
+    Bf16Native,
+}
+
 /// One causal attention launch: `bh` query planes of `[t, d]`, `rep` query
 /// planes per KV plane (`bh / rep` KV planes), and the sliding window, `0`
 /// for every earlier key (the backend sends a window below `t`, or `0`).
@@ -550,13 +605,15 @@ pub(crate) struct SdpaGeom {
     pub d: u32,
     pub rep: u32,
     pub window: u32,
+    /// Run native `bfloat` inputs with `f32` accumulation on TensorOps.
+    pub bf16_native: bool,
 }
 
-/// One general attention launch (`ojas_attn_gen_fwd`): `bh` query planes of
-/// `[q_len, d]` over `bh / rep` KV planes of `[kv_len, d]`, `heads` query
-/// heads per batch row. `window` is `0` for none. `bias` is the extents
-/// `[batch, heads, queries]` of an additive bias whose last axis is `kv_len`
-/// (each `1` to broadcast); `has_lens` says the key-length buffer is bound.
+/// One general attention launch: `bh` query planes of `[q_len, d]` over
+/// `bh / rep` KV planes of `[kv_len, d]`, `heads` query heads per batch row.
+/// `window` is `0` for none. `bias` is the extents `[batch, heads, queries]`
+/// of an additive bias whose last axis is `kv_len` (each `1` to broadcast);
+/// `has_lens` says the key-length buffer is bound.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AttnGeom {
     pub bh: u32,
@@ -570,24 +627,24 @@ pub(crate) struct AttnGeom {
     pub bias: Option<[u32; 3]>,
     pub mask: Option<[u32; 3]>,
     pub has_lens: bool,
-    /// Key ranges of the split-K tiled kernel (`ojas_xattn_part_dD`), each
-    /// `per_split` keys; `0` runs the scalar `ojas_attn_gen_fwd`. Only a
-    /// non-causal call at head dim 16 or 32 may ask for it.
+    /// Key ranges of the unified TensorOps split-K pass, each `per_split` keys
+    /// (a multiple of `ATT_FWD_BK = 64`); `0` means single-pass direct output.
     pub splits: u32,
     pub per_split: u32,
-    /// Run the TensorOps flash kernel (`ojas_attn_fwd_d32` with `cross`):
-    /// one dispatch, no partials. Only a non-causal call at head dim 32 with
-    /// no window, bias or key lengths may ask for it, and `splits` is 0.
-    pub flash: bool,
+    /// Run the unified TensorOps forward (`ojas_attn_fwd_d{width}` with
+    /// function constants); `false` runs the scalar `ojas_attn_gen_fwd`
+    /// oracle/fallback.
+    pub tensorops: bool,
+    /// Run native `bfloat` inputs with `f32` accumulation on TensorOps.
+    pub bf16_native: bool,
 }
 
 /// One general attention backward launch (`attn_gen_bwd.metal`): the forward's
-/// geometry (`splits`, `per_split` and `flash` are 0 and false), the score
-/// `scale`, the symmetric `radius` (`0`: none; bidirectional, `Tq == Tk` only)
-/// and whether query rows past the key length are dead (`key_lens` with `Tq ==
-/// Tk`: they sit outside the sequence, see no key and have no gradient). With
-/// `bias_grad` the bias is bound and its gradient is returned after dQ, dK
-/// and dV.
+/// geometry (`splits` and `per_split` are 0), the score `scale`, the symmetric
+/// `radius` (`0`: none; bidirectional, `Tq == Tk` only) and whether query rows
+/// past the key length are dead (`key_lens` with `Tq == Tk`: they sit outside
+/// the sequence, see no key and have no gradient). With `bias_grad` the bias
+/// is bound and its gradient is returned after dQ, dK and dV.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AttnBwdGeom {
     pub attn: AttnGeom,
@@ -598,13 +655,11 @@ pub(crate) struct AttnBwdGeom {
     pub allow_neg_inf_bias: bool,
 }
 
-/// What `AttentionOpts` adds to one general attention launch
-/// (`ojas_attn_gen_fwd` and the tiled kernels): the score `scale`, the
-/// symmetric `radius` (`0`: none; bidirectional, `Tq == Tk` only) and
-/// whether query rows past the key length are dead (`key_lens` with `Tq ==
-/// Tk`: they sit outside the sequence, see no key and write zeros and an
-/// lse of 0). A radius or a dead row runs only the scalar kernel: the
-/// split-K and flash kernels have neither.
+/// What `AttentionOpts` adds to one general attention launch: the score
+/// `scale`, the symmetric `radius` (`0`: none; bidirectional, `Tq == Tk` only)
+/// and whether query rows past the key length are dead (`key_lens` with
+/// `Tq == Tk`: they sit outside the sequence, see no key and write zeros and
+/// an lse of 0).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct AttnExtra {
     pub scale: f32,
@@ -612,35 +667,6 @@ pub(crate) struct AttnExtra {
     pub dead_rows: bool,
     pub has_mask: bool,
     pub allow_neg_inf_bias: bool,
-}
-
-impl AttnExtra {
-    /// Whether only the scalar kernel can run the call.
-    pub(crate) fn scalar_only(&self) -> bool {
-        self.radius != 0 || self.dead_rows || self.has_mask || self.allow_neg_inf_bias
-    }
-}
-
-/// One bidirectional attention launch on tessl's `encoder_attn`: `q` is
-/// `[batch, heads, q_len, d]` with `q_len <= seq`, `k` and `v` are `[batch,
-/// kv_heads, seq, d]` (grouped-query heads are read in place, never
-/// expanded). A shorter `q` is zero-padded to `seq` rows, attends like any
-/// other, and only its first `q_len` output rows are kept. Without a length
-/// buffer every key is visible; with one (`Cmd::EncoderAttn::lens`, `q_len
-/// == seq`) keys at or past a batch row's length are masked and its query
-/// rows at or past it are written as zeros. `radius` is `0` for every key,
-/// else only keys with `|i - j| <= radius` (`q_len == seq`). `scale`
-/// multiplies `q . k`.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct EncAttnGeom {
-    pub batch: u32,
-    pub heads: u32,
-    pub kv_heads: u32,
-    pub seq: u32,
-    pub q_len: u32,
-    pub d: u32,
-    pub radius: u32,
-    pub scale: f32,
 }
 
 /// GroupNorm over `rows` (image, group) rows of `width` contiguous values,
@@ -1268,19 +1294,6 @@ pub(crate) enum Cmd {
         bias: Option<Arg>,
         geom: ConvGeom,
     },
-    /// Bidirectional attention without a bias or causal window on tessl's
-    /// tiled `encoder_attn` (head dim 32, 64, 256 or 512), `q_len <= seq`:
-    /// permutes in (padding a shorter Q), attends, permutes out. `lens` is
-    /// the `[batch]` U32 key-length buffer (`q_len == seq`), or `None` for
-    /// every key. Replies with the output alone; `op` names a fault.
-    EncoderAttn {
-        op: &'static str,
-        q: Arg,
-        k: Arg,
-        v: Arg,
-        lens: Option<Arg>,
-        geom: EncAttnGeom,
-    },
     /// `conv2d_forward` with `groups == c == o`: one direct kernel, no
     /// im2col. `geom.c == geom.o`; `bias` is read when present.
     DepthwiseConv2d {
@@ -1735,6 +1748,7 @@ pub(crate) enum Cmd {
         q: Arg,
         k: Arg,
         v: Arg,
+        kv_dtype: KvDtype,
         batch: u32,
         tq: u32,
         heads: u32,
@@ -1749,11 +1763,48 @@ pub(crate) enum Cmd {
     KvWrite {
         cache: Arg,
         src: Arg,
+        cache_dtype: KvDtype,
+        src_dtype: KvDtype,
         batch: u32,
         tn: u32,
         cap: u32,
         row: u32,
         at: u32,
+    },
+    /// Paged KV cache write: `pool[slot_mapping[t]] = src[t]`, in place, only
+    /// if `src` is finite and every slot is in `0..total_slots`.
+    PagedKvWrite {
+        pool: Arg,
+        src: Arg,
+        slot_mapping: Arg,
+        pool_dtype: KvDtype,
+        src_dtype: KvDtype,
+        num_tokens: u32,
+        row: u32,
+        total_slots: u32,
+        check_slots: bool,
+    },
+    /// Paged grouped-query causal attention over `k_pool`, `v_pool`
+    /// `[num_blocks, block_size, Hkv, D]` with `U32` `block_tables`,
+    /// `context_lens`, and `query_offsets`.
+    PagedAttn {
+        q: Arg,
+        k_pool: Arg,
+        v_pool: Arg,
+        block_tables: Arg,
+        context_lens: Arg,
+        query_offsets: Arg,
+        kv_dtype: KvDtype,
+        total_q: u32,
+        num_seqs: u32,
+        max_blocks_per_seq: u32,
+        num_blocks: u32,
+        block_size: u32,
+        heads: u32,
+        kv_heads: u32,
+        d: u32,
+        window: u32,
+        splits: u32,
     },
     /// `acc += g`, written only if every input and sum is finite. In place
     /// when `in_place`; otherwise into a new buffer that starts as a copy of
@@ -1948,17 +1999,29 @@ pub(crate) enum Cmd {
         eps: f32,
     },
     /// `dequant_affine_bf16`: the packed codes, scales and biases (whole
-    /// buffers, byte offset 0: tessl binds them there) expanded into a new
-    /// `Bf16` buffer of `rows * cols` elements. `bits` is the **ojas**
-    /// width, because this file also builds without tessl; the device
-    /// thread maps it (`affine.rs`). The kernel's non-finite flag goes to
-    /// one word of the fault ring, which the next scan turns into
+    /// buffers, byte offset 0) expanded into a new `Bf16` buffer of
+    /// `rows * cols` elements for any supported `group_size` (32, 64, 128, 256).
+    /// `bits` is the **ojas** width, because this file also builds without
+    /// tessl; the device thread maps it (`affine.rs`). Any non-finite result
+    /// is reported at the next sync point as
     /// `NonFinite { op: "dequant_affine_bf16" }`.
     DequantAffine {
         packed: Arg,
         scales: Arg,
         biases: Arg,
         bits: ojas_core::AffineBits,
+        group_size: u32,
+        rows: u32,
+        cols: u32,
+    },
+    /// `dequant_fp8_bf16`: OCP FP8 E4M3FN codes and per-group `Bf16` scales
+    /// expanded on device into a new `Bf16` buffer of `rows * cols` elements.
+    /// Any NaN code, non-finite scale, or overflowing product raises the op's
+    /// status slot, reported at the next sync point as
+    /// `NonFinite { op: "dequant_fp8_bf16" }`.
+    DequantFp8 {
+        data: Arg,
+        scales: Arg,
         group_size: u32,
         rows: u32,
         cols: u32,

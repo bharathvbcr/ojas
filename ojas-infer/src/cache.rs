@@ -241,6 +241,42 @@ pub(crate) fn run_pieces<B: Backend>(
     })
 }
 
+/// All-token [`run_pieces`]: forwards `tokens` (non-empty, at most
+/// [`Ring::remaining`]) at positions `kv.ring.len()..`, in pieces of at most
+/// [`Ring::piece`] tokens, projecting logits `[piece.len(), vocab]` for every
+/// token position rather than only the last. Returns `(piece_logits,
+/// last_piece_len)` where every piece before the last has already been synced
+/// and appended to `kv.ring.len`; the last piece is left for the caller to
+/// sync and append via [`append`].
+pub(crate) fn run_pieces_all_logits<B: Backend>(
+    eval: &mut Eval<B>,
+    spec: &ModelSpec,
+    params: &ModelParams<Tensor>,
+    kv: &mut Kv,
+    rope: &Rope,
+    tokens: &[u32],
+    mut ids: impl FnMut(&Eval<B>, &[u32]) -> Result<Tensor, OjasError>,
+) -> Result<(Vec<Tensor>, usize), OjasError> {
+    let mut pieces = tokens.chunks(kv.ring.piece()).peekable();
+    let mut piece_logits = Vec::new();
+    while let Some(piece) = pieces.next() {
+        let rows = rope.slice(kv.ring.len(), piece.len())?;
+        let piece_ids = ids(eval, piece)?;
+        let x = blocks(eval, spec, params, kv, &rows, &piece_ids)?;
+        let logits = head_all(eval, spec, params, &x, piece.len())?;
+        piece_logits.push(logits);
+        if pieces.peek().is_none() {
+            return Ok((piece_logits, piece.len()));
+        }
+        eval.backend().sync()?;
+        kv.ring.len += piece.len();
+    }
+    Err(OjasError::Shape {
+        op: "decode step",
+        detail: "no tokens".into(),
+    })
+}
+
 /// Batched [`run_pieces`]: forwards `batch_tokens` (`batch_size` equal-length
 /// non-empty slices of length `T`, at most [`Ring::remaining`]) at positions
 /// `kv.ring.len()..`, in pieces of at most [`Ring::piece`] tokens, and returns
@@ -348,6 +384,20 @@ fn head<B: Backend>(
             .reshape(&[batch, d])?
     };
     let h = eval.rms_norm(&last, &params.norm_f, spec.eps())?;
+    eval.linear(&h, params.head())
+}
+
+/// The final norm and the head on all `tn` rows of `x` (`[1, tn, n_embd]`).
+/// Returns `[tn, vocab]` logits.
+fn head_all<B: Backend>(
+    eval: &mut Eval<B>,
+    spec: &ModelSpec,
+    params: &ModelParams<Tensor>,
+    x: &Tensor,
+    tn: usize,
+) -> Result<Tensor, OjasError> {
+    let rows = x.reshape(&[tn, spec.n_embd])?;
+    let h = eval.rms_norm(&rows, &params.norm_f, spec.eps())?;
     eval.linear(&h, params.head())
 }
 

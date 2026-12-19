@@ -335,20 +335,23 @@ fn causal_sdpa_scale_mask_and_adversarial() {
     );
 
     // 1x1 and an odd time/head-dim, including a second head. The reduction
-    // order is head dimension upward, then causal key index upward.
-    let q = f32t(&cpu, &[1.0], &[1, 1, 1, 1]);
-    let k = f32t(&cpu, &[2.0], &[1, 1, 1, 1]);
-    let v = f32t(&cpu, &[3.0], &[1, 1, 1, 1]);
+    // order is head dimension upward, then causal key index upward — the
+    // `Numerics::Exact` contract.
+    let exact = wide().with_numerics(Numerics::Exact);
+    let q = f32t(&exact, &[1.0], &[1, 1, 1, 1]);
+    let k = f32t(&exact, &[2.0], &[1, 1, 1, 1]);
+    let v = f32t(&exact, &[3.0], &[1, 1, 1, 1]);
     assert_bits(
-        &cpu.causal_sdpa_forward(&q, &k, &v, None)
+        &exact
+            .causal_sdpa_forward(&q, &k, &v, None)
             .map(|(y, _)| y)
             .unwrap()
             .to_f32_vec()
             .unwrap(),
         &causal_forward_reference(&[1.0], &[2.0], &[3.0], 1, 1, 1, 1),
     );
-    let gy = f32t(&cpu, &[4.0], &[1, 1, 1, 1]);
-    let (gq, gk, gv) = cpu
+    let gy = f32t(&exact, &[4.0], &[1, 1, 1, 1]);
+    let (gq, gk, gv) = exact
         .causal_sdpa_backward_recompute(&q, &k, &v, &gy, None)
         .unwrap();
     let (eq, ek, ev) = causal_backward_reference(&[1.0], &[2.0], &[3.0], &[4.0], 1, 1, 1, 1);
@@ -361,18 +364,18 @@ fn causal_sdpa_scale_mask_and_adversarial() {
     for i in 0..batch * heads * time * dim {
         data.push(((i % 7) as f32 - 3.0) * 0.1);
     }
-    let q = f32t(&cpu, &data, &[batch, heads, time, dim]);
+    let q = f32t(&exact, &data, &[batch, heads, time, dim]);
     let k = f32t(
-        &cpu,
+        &exact,
         &data.iter().rev().copied().collect::<Vec<_>>(),
         &[batch, heads, time, dim],
     );
     let v = f32t(
-        &cpu,
+        &exact,
         &data.iter().map(|x| x * 0.5).collect::<Vec<_>>(),
         &[batch, heads, time, dim],
     );
-    let (y, lse) = cpu.causal_sdpa_forward(&q, &k, &v, None).unwrap();
+    let (y, lse) = exact.causal_sdpa_forward(&q, &k, &v, None).unwrap();
     let (want_y, want_lse) = causal_forward_lse_reference(
         q.to_f32_vec().unwrap().as_slice(),
         k.to_f32_vec().unwrap().as_slice(),
@@ -386,11 +389,11 @@ fn causal_sdpa_scale_mask_and_adversarial() {
     assert_eq!(lse.shape(), &[batch, heads, time]);
     assert_bits(&lse.to_f32_vec().unwrap(), &want_lse);
     let gy = f32t(
-        &cpu,
+        &exact,
         &data.iter().map(|x| -x).collect::<Vec<_>>(),
         &[batch, heads, time, dim],
     );
-    let (gq, gk, gv) = cpu
+    let (gq, gk, gv) = exact
         .causal_sdpa_backward_recompute(&q, &k, &v, &gy, None)
         .unwrap();
     let (eq, ek, ev) = causal_backward_reference(
@@ -413,11 +416,12 @@ fn causal_sdpa_scale_mask_and_adversarial() {
         let qv: Vec<f32> = (0..n).map(|i| ((i % 11) as f32 - 5.0) * 0.05).collect();
         let kv: Vec<f32> = (0..n).map(|i| ((i % 5) as f32 - 2.0) * 0.07).collect();
         let vv: Vec<f32> = (0..n).map(|i| ((i % 3) as f32 - 1.0) * 0.11).collect();
-        let q = f32t(&cpu, &qv, &[1, 1, time, dim]);
-        let k = f32t(&cpu, &kv, &[1, 1, time, dim]);
-        let v = f32t(&cpu, &vv, &[1, 1, time, dim]);
+        let q = f32t(&exact, &qv, &[1, 1, time, dim]);
+        let k = f32t(&exact, &kv, &[1, 1, time, dim]);
+        let v = f32t(&exact, &vv, &[1, 1, time, dim]);
         assert_bits(
-            &cpu.causal_sdpa_forward(&q, &k, &v, None)
+            &exact
+                .causal_sdpa_forward(&q, &k, &v, None)
                 .map(|(y, _)| y)
                 .unwrap()
                 .to_f32_vec()

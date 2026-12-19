@@ -35,8 +35,9 @@ use common::{with_gpu, with_two_gpus};
 use std::path::Path;
 use std::sync::Arc;
 use tessl::dequant::{
-    check_dequant_affine_fault, dequant_affine_bf16, dequant_affine_q4_bf16, dequant_affine_q8_bf16,
-    validate_dequant_affine_bf16, AffineBits, DequantAffineBank, DequantAffineFault, DEQUANT_AFFINE_GROUP_SIZES,
+    check_dequant_affine_fault, dequant_affine_bf16, dequant_affine_q4_bf16, dequant_affine_q8_bf16, dequant_fp8_bf16,
+    validate_dequant_affine_bf16, validate_dequant_fp8_bf16, AffineBits, DequantAffineBank, DequantAffineFault,
+    DequantFp8Bank, DEQUANT_AFFINE_GROUP_SIZES, DEQUANT_FP8_GROUP_SIZES,
 };
 use tessl::nn::QuantShape;
 use tessl::tensor::{bf16_bits_to_f32, f32_to_bf16_bits, f32_to_bf16_bits_gpu, GpuBuffer};
@@ -328,7 +329,7 @@ fn matches_the_host_formula_bit_for_bit_on_the_2b_shapes() {
 fn matches_on_odd_row_counts_every_group_size_and_a_reused_oversized_scratch() {
     with_gpu(|rt| {
         let mut rng = Rng(0x0dd);
-        assert_eq!(DEQUANT_AFFINE_GROUP_SIZES, [32, 64, 128]);
+        assert_eq!(DEQUANT_AFFINE_GROUP_SIZES, [32, 64, 128, 256]);
         // One scratch for every shape, as ojas-metal reuses one across layers;
         // sized for the largest and refilled with the sentinel before each use.
         let scratch = rt.alloc_buffer(65 * 256 * 2).expect("scratch");
@@ -910,7 +911,7 @@ fn refuse(
 fn unsupported_group_sizes_and_ragged_columns_are_refused() {
     with_gpu(|rt| {
         let (c, b, out) = tiny(rt, 2, 128, 64, 8);
-        for gs in [0u32, 1, 8, 16, 48, 96, 256, 512] {
+        for gs in [0u32, 1, 8, 16, 48, 96, 512] {
             let e = refuse(
                 rt,
                 AffineBits::Q8,
@@ -1430,5 +1431,100 @@ fn check_reads_every_byte_of_the_word_at_every_buffer_length() {
                 "len {n}: faulting run"
             );
         }
+    });
+}
+
+#[test]
+fn dequant_fp8_matches_reference_across_group_sizes_offsets_and_faults() {
+    with_gpu(|rt| {
+        assert_eq!(DEQUANT_FP8_GROUP_SIZES, [32, 64, 128, 256]);
+        let fp8_to_f32 = |bits: u8| -> f32 {
+            let sign = ((bits & 0x80) as u32) << 24;
+            let exp = ((bits >> 3) & 0x0F) as u32;
+            let man = (bits & 0x07) as u32;
+            if exp == 0 {
+                if man == 0 {
+                    return f32::from_bits(sign);
+                }
+                let mag = (man as f32) * f32::from_bits(0x3B00_0000);
+                return f32::from_bits(sign | mag.to_bits());
+            }
+            if exp == 15 && man == 7 {
+                return f32::from_bits(sign | 0x7FC0_0000);
+            }
+            f32::from_bits(sign | ((exp + 120) << 23) | (man << 20))
+        };
+        let mut rng = Rng(0xF98_1234);
+        let fault = rt.alloc_buffer(4).expect("fault");
+        for gs in DEQUANT_FP8_GROUP_SIZES {
+            let rows = 3usize;
+            let cols = gs as usize * 2;
+            let groups = rows * (cols / gs as usize);
+            let mut data = vec![0u8; 3 + rows * cols];
+            for (i, byte) in data[3..].iter_mut().enumerate() {
+                let b = ((rng.next() & 0x7F) as u8).min(0x7E);
+                *byte = if i % 2 == 0 { b } else { b | 0x80 };
+            }
+            let mut scales = vec![0u16; 1 + groups];
+            for s in &mut scales[1..] {
+                *s = rng.ordinary();
+            }
+            let want: Vec<u16> = (0..rows * cols)
+                .map(|i| {
+                    let g = (i / cols) * (cols / gs as usize) + (i % cols) / gs as usize;
+                    let s = flush(bf16_bits_to_f32(scales[1 + g]));
+                    f32_to_bf16_bits_gpu(flush(fp8_to_f32(data[3 + i]) * s))
+                })
+                .collect();
+            let db = rt.alloc_buffer(data.len()).expect("data");
+            db.write_bytes(&data);
+            let sb = bf16_buffer(rt, &scales);
+            let out = rt.alloc_buffer(rows * cols * 2).expect("out");
+            out.write_bf16_bits(&vec![SENTINEL; rows * cols]);
+            fault.write_u32(&[0]);
+            let bank = DequantFp8Bank {
+                data: &db,
+                data_byte_offset: 3,
+                scales: &sb,
+                scales_byte_offset: 2,
+            };
+            let shape = QuantShape {
+                rows: rows as u32,
+                cols: cols as u32,
+                group_size: gs,
+            };
+            validate_dequant_fp8_bf16(rt, bank, &out, &fault, shape).expect("validate fp8");
+            dequant_fp8_bf16(rt, bank, &out, &fault, shape).expect("dequant fp8");
+            rt.synchronize().expect("sync");
+            assert_eq!(check_dequant_affine_fault(&fault), Ok(()));
+            let got = out.contents_u16()[..rows * cols].to_vec();
+            assert_bits(&format!("fp8 g{gs}"), &got, &want);
+        }
+
+        // NaN FP8 code (0x7F) raises the fault word.
+        let mut bad_data = vec![0x38u8; 64];
+        bad_data[17] = 0x7F;
+        let db = rt.alloc_buffer(64).expect("bad data");
+        db.write_bytes(&bad_data);
+        let sb = bf16_buffer(rt, &[0x3F80]);
+        let out = rt.alloc_buffer(64 * 2).expect("out");
+        fault.write_u32(&[0]);
+        let bank = DequantFp8Bank {
+            data: &db,
+            data_byte_offset: 0,
+            scales: &sb,
+            scales_byte_offset: 0,
+        };
+        let shape = QuantShape {
+            rows: 1,
+            cols: 64,
+            group_size: 64,
+        };
+        dequant_fp8_bf16(rt, bank, &out, &fault, shape).expect("dispatch bad fp8");
+        rt.synchronize().expect("sync");
+        assert_eq!(
+            check_dequant_affine_fault(&fault),
+            Err(DequantAffineFault::Raised { word: 1 })
+        );
     });
 }
