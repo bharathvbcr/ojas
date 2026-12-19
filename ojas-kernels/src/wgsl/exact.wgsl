@@ -20,6 +20,8 @@
 @group(0) @binding(11) var<storage, read> x3: array<f32>;
 @group(0) @binding(12) var<storage, read> x4: array<f32>;
 @group(0) @binding(13) var<storage, read> x5: array<f32>;
+@group(0) @binding(14) var<storage, read> u1: array<u32>;
+@group(0) @binding(15) var<storage, read> u2: array<u32>;
 
 // --- Pure-u32 IEEE-754 binary64 (F64) arithmetic ---
 //
@@ -1031,6 +1033,7 @@ fn exact_silu_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups)
     let i = exact_lane(wg, nwg, lid);
     if (i >= pw(0u)) { return; }
     let v = x0[i];
+    report(v);
     let out_v = v * exact_sigmoid(v);
     report(out_v);
     y0[i] = out_v;
@@ -1041,9 +1044,12 @@ fn exact_silu_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups)
     let i = exact_lane(wg, nwg, lid);
     if (i >= pw(0u)) { return; }
     let v = x0[i];
+    let gy = x1[i];
+    report(v);
+    report(gy);
     let s = exact_sigmoid(v);
     let inner = 1.0 + v * (1.0 - s);
-    let out_v = (x1[i] * s) * inner;
+    let out_v = (gy * s) * inner;
     report(out_v);
     y0[i] = out_v;
 }
@@ -1052,7 +1058,9 @@ fn exact_silu_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups)
 fn exact_sigmoid_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let i = exact_lane(wg, nwg, lid);
     if (i >= pw(0u)) { return; }
-    let out_v = exact_sigmoid(x0[i]);
+    let v = x0[i];
+    report(v);
+    let out_v = exact_sigmoid(v);
     report(out_v);
     y0[i] = out_v;
 }
@@ -1062,7 +1070,131 @@ fn exact_sigmoid_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgrou
     let i = exact_lane(wg, nwg, lid);
     if (i >= pw(0u)) { return; }
     let v = x0[i];
-    let out_v = (x1[i] * exact_sigmoid(v)) * exact_sigmoid(-v);
+    let gy = x1[i];
+    report(v);
+    report(gy);
+    let out_v = (gy * exact_sigmoid(v)) * exact_sigmoid(-v);
+    report(out_v);
+    y0[i] = out_v;
+}
+
+// --- Zero-copy strided F32/F16 exact pointwise kernels ---
+
+fn exact_f16_to_f32(h: u32) -> f32 {
+    let sign = (h & 0x8000u) << 16u;
+    let exp = (h >> 10u) & 0x1fu;
+    let mant = h & 0x03ffu;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            return bitcast<f32>(sign);
+        }
+        var m = mant;
+        var e: u32 = 113u;
+        for (var k = 0u; k < 10u; k = k + 1u) {
+            if ((m & 0x0400u) != 0u) { break; }
+            m = m << 1u;
+            e = e - 1u;
+        }
+        return bitcast<f32>(sign | (e << 23u) | ((m & 0x03ffu) << 13u));
+    }
+    if (exp == 0x1fu) {
+        if (mant == 0u) {
+            return bitcast<f32>(sign | 0x7f800000u);
+        }
+        return bitcast<f32>(sign | 0x7fc00000u | (mant << 13u));
+    }
+    return bitcast<f32>(sign | ((exp + 112u) << 23u) | (mant << 13u));
+}
+
+fn exact_load_u0(elem_idx: u32, is_f16: u32) -> f32 {
+    if (is_f16 != 0u) {
+        let h = (u0[elem_idx >> 1u] >> ((elem_idx & 1u) * 16u)) & 0xffffu;
+        return exact_f16_to_f32(h);
+    }
+    return bitcast<f32>(u0[elem_idx]);
+}
+
+fn exact_load_u1(elem_idx: u32, is_f16: u32) -> f32 {
+    if (is_f16 != 0u) {
+        let h = (u1[elem_idx >> 1u] >> ((elem_idx & 1u) * 16u)) & 0xffffu;
+        return exact_f16_to_f32(h);
+    }
+    return bitcast<f32>(u1[elem_idx]);
+}
+
+// Words: 0 elems, 1 rank, 2 op (0=relu, 1=silu, 2=sigmoid, 6=scale),
+//        3 a_elem_offset, 4 is_f16, 5 scalar_bits (for scale).
+// u0 = raw_a, u1 = geom ([shape[0..rank], strides[0..rank]]), y0 = output.
+@compute @workgroup_size(256, 1, 1)
+fn exact_strided_unary(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = exact_lane(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let rank = pw(1u);
+    var rem = i;
+    var ai = pw(3u);
+    for (var a = rank; a > 0u; a = a - 1u) {
+        let ax = a - 1u;
+        let ext = u1[ax];
+        let coord = rem % ext;
+        rem = rem / ext;
+        ai = ai + coord * u1[rank + ax];
+    }
+    let v = exact_load_u0(ai, pw(4u));
+    report(v);
+    let mode = pw(2u);
+    var out_v = 0.0;
+    if (mode == 0u) {
+        out_v = select(0.0, v, v > 0.0);
+    } else if (mode == 1u) {
+        out_v = v * exact_sigmoid(v);
+    } else if (mode == 2u) {
+        out_v = exact_sigmoid(v);
+    } else if (mode == 6u) {
+        let sc = pf(5u);
+        report(sc);
+        out_v = v * sc;
+    } else {
+        raise();
+        out_v = bitcast<f32>(0x7fc00000u);
+    }
+    report(out_v);
+    y0[i] = out_v;
+}
+
+// Words: 0 elems, 1 rank, 2 op (0=add, 1=mul),
+//        3 a_elem_offset, 4 b_elem_offset, 5 dtype_flags (bit0=a_f16, bit1=b_f16).
+// u0 = raw_a, u1 = raw_b, u2 = geom ([out_shape[0..rank], a_strides[0..rank], b_strides[0..rank]]), y0 = output.
+@compute @workgroup_size(256, 1, 1)
+fn exact_strided_binary(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = exact_lane(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let rank = pw(1u);
+    var rem = i;
+    var ai = pw(3u);
+    var bi = pw(4u);
+    for (var a = rank; a > 0u; a = a - 1u) {
+        let ax = a - 1u;
+        let ext = u2[ax];
+        let coord = rem % ext;
+        rem = rem / ext;
+        ai = ai + coord * u2[rank + ax];
+        bi = bi + coord * u2[2u * rank + ax];
+    }
+    let flags = pw(5u);
+    let va = exact_load_u0(ai, flags & 1u);
+    let vb = exact_load_u1(bi, (flags >> 1u) & 1u);
+    report(va);
+    report(vb);
+    let mode = pw(2u);
+    var out_v = 0.0;
+    if (mode == 0u) {
+        out_v = va + vb;
+    } else if (mode == 1u) {
+        out_v = va * vb;
+    } else {
+        raise();
+        out_v = bitcast<f32>(0x7fc00000u);
+    }
     report(out_v);
     y0[i] = out_v;
 }
