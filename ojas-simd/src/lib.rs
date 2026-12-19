@@ -50,8 +50,10 @@
 //! # Testing
 //!
 //! `-p ojas-simd` alone compiles none of the Accelerate surface (the
-//! `accelerate` feature is off by default), and the feature is a
-//! `compile_error!` off macOS. On macOS run all of these:
+//! `accelerate` feature is off by default). Off macOS, enabling `accelerate`
+//! compiles cleanly as a no-op because every Accelerate item and link directive
+//! is `cfg`-gated to `target_os = "macos"`, keeping `--all-features` additive
+//! across platforms. On macOS run all of these:
 //!
 //! ```text
 //! cargo test -p ojas-simd --features accelerate
@@ -69,11 +71,6 @@
 #![deny(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(missing_docs)]
-
-#[cfg(all(feature = "accelerate", not(target_os = "macos")))]
-compile_error!(
-    "the `accelerate` feature of ojas-simd links Apple's Accelerate framework and is macOS-only"
-);
 
 #[allow(unsafe_code)]
 mod arch;
