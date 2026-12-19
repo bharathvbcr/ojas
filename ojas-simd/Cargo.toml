@@ -13,7 +13,7 @@ keywords = ["simd", "gemm", "neon", "avx2", "ojas"]
 categories = ["science", "mathematics"]
 
 [features]
-# macOS only: exposes `sgemm_accelerate`, which links the Accelerate framework.
+# macOS only (cfg-gated no-op off macOS): exposes `sgemm_accelerate` and vDSP/vForce items, linking the Accelerate framework on macOS.
 accelerate = []
 # Vendor CBLAS (`cblas_sgemm`, `cblas_ssyrk`): exposes `sgemm_cblas` and
 # `ssyrk_cblas`. Off macOS, links `openblas` by default (override via

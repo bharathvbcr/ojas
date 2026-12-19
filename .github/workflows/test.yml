@@ -78,6 +78,10 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: clippy (cblas feature)
         run: cargo clippy -p ojas-simd -p ojas-cpu --features cblas --all-targets -- -D warnings
+      - name: ojas-simd additive feature checks (all-features and accelerate off macOS)
+        run: |
+          cargo check -p ojas-simd --all-features --all-targets
+          cargo check -p ojas-simd --features accelerate --all-targets
       - name: crates.io packaging dry-run
         run: ./scripts/publish_crates.sh --package-only --allow-dirty
       - name: Build libgusset.a (release, for gusset exports_match)
