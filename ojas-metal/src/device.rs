@@ -9291,6 +9291,7 @@ mod tests {
                 d: d as u32,
                 rep: 1,
                 window: 0,
+                bf16_native: false,
             };
             let saved = match w.run(Cmd::Sdpa {
                 q: args[0],
@@ -9342,6 +9343,7 @@ mod tests {
             d: over,
             rep: 1,
             window: 0,
+            bf16_native: false,
         };
         let bwd = w.run(Cmd::SdpaBwd { args: [x; 6], geom });
         assert!(
@@ -9435,6 +9437,7 @@ mod tests {
             d,
             rep: 1,
             window: 0,
+            bf16_native: false,
         };
         let r = w.run(Cmd::Sdpa {
             q: x,
@@ -9516,6 +9519,7 @@ mod tests {
                     d: d as u32,
                     rep: 1,
                     window: 0,
+                    bf16_native: false,
                 },
             }) {
                 Ok(Reply::Bufs(b)) if b.len() == 2 => b,
