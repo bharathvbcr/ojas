@@ -559,6 +559,7 @@ pub const METAL_SUPPORTED_OPS: &[&str] = &[
     "cached_attention_masked_forward",
     "kv_cache_write",
     "dequant_affine_bf16",
+    "dequant_fp8_bf16",
     "linear_q_forward",
     "linear_q_backward_input",
     "argmax_rows",
@@ -7200,17 +7201,6 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("dequant_affine_bf16")?;
         const OP: &str = "dequant_affine_bf16";
         let dims = ojas_core::shapes::dequant_affine_bf16_dims(packed, scales, biases, spec)?;
-        if spec.group_size() != ojas_core::AFFINE_GROUP_SIZE {
-            return Err(OjasError::Unsupported {
-                op: OP,
-                detail: format!(
-                    "ojas-metal has no native Metal kernel for affine group_size={} \
-                     (only group_size={} is supported on Metal); refusing silent CPU download",
-                    spec.group_size(),
-                    ojas_core::AFFINE_GROUP_SIZE,
-                ),
-            });
-        }
         let operands = [
             ("packed", self.arg(OP, packed, DType::U32)?),
             ("scales", self.arg(OP, scales, DType::Bf16)?),
@@ -7237,6 +7227,7 @@ impl BackendModule for MetalBackend {
         }
         let rows = u32_dim(OP, dims.rows)?;
         let cols = u32_dim(OP, dims.cols)?;
+        let group_size = u32_dim(OP, spec.group_size())?;
         let bytes = elems.checked_mul(2).ok_or_else(|| overflow(OP))?;
         let reservation = self.budget.try_reserve(bytes as u64)?;
         let nb = match self.link.call(Cmd::DequantAffine {
@@ -7244,6 +7235,7 @@ impl BackendModule for MetalBackend {
             scales,
             biases,
             bits: spec.bits(),
+            group_size,
             rows,
             cols,
         })? {
@@ -7267,13 +7259,38 @@ impl BackendModule for MetalBackend {
     ) -> Result<Tensor, OjasError> {
         self.refuse_non_exact("dequant_fp8_bf16")?;
         const OP: &str = "dequant_fp8_bf16";
-        let _dims = ojas_core::shapes::dequant_fp8_bf16_dims(data, scales, spec)?;
-        Err(OjasError::Unsupported {
-            op: OP,
-            detail: "ojas-metal has no native Metal FP8 dequantization kernel; \
-                     refusing silent CPU download"
-                .to_string(),
-        })
+        let dims = ojas_core::shapes::dequant_fp8_bf16_dims(data, scales, spec)?;
+        let data = self.arg(OP, data, DType::Fp8E4M3)?;
+        let scales = self.arg(OP, scales, DType::Bf16)?;
+        let elems = product(OP, &[dims.rows, dims.cols])?;
+        if elems > u32::MAX as usize {
+            return Err(OjasError::Unsupported {
+                op: OP,
+                detail: format!("{elems} output elements exceed the kernels' 32-bit indexing"),
+            });
+        }
+        let rows = u32_dim(OP, dims.rows)?;
+        let cols = u32_dim(OP, dims.cols)?;
+        let group_size = u32_dim(OP, spec.group_size())?;
+        let bytes = elems.checked_mul(2).ok_or_else(|| overflow(OP))?;
+        let reservation = self.budget.try_reserve(bytes as u64)?;
+        let nb = match self.link.call(Cmd::DequantFp8 {
+            data,
+            scales,
+            group_size,
+            rows,
+            cols,
+        })? {
+            Reply::Bufs(mut v) if v.len() == 1 => v.remove(0),
+            other => return Err(metal_err(format!("{OP}: device returned {other:?}"))),
+        };
+        let buf: Arc<dyn DeviceBuffer> = Arc::new(MetalBuffer {
+            id: nb.id,
+            len: nb.bytes,
+            link: Arc::clone(&self.link),
+            ids: None,
+        });
+        Tensor::from_device_reserved(buf, &[dims.rows, dims.cols], DType::Bf16, reservation)
     }
 
     fn linear_q_forward(
@@ -10318,13 +10335,14 @@ mod portable_tests {
     }
 
     #[test]
-    fn non_64_affine_and_fp8_dequant_refuse_unsupported_without_host_download() {
+    fn affine_and_fp8_dequant_are_native_metal_ops_with_placement_checks() {
         let b = dummy_backend();
         let budget = b.budget();
 
-        // Non-64 affine group sizes must fail closed with OjasError::Unsupported
-        // instead of downloading tensors to host CPU.
-        for &gs in &[32usize, 128, 256] {
+        // All AffineSpec group sizes (32, 64, 128, 256) are natively supported on Metal
+        // and must validate device placement rather than failing with Unsupported or
+        // downloading to host CPU.
+        for &gs in &[32usize, 64, 128, 256] {
             for &bits in &[4u32, 8u32] {
                 let spec = ojas_core::AffineSpec::new(bits, gs).unwrap();
                 let words = spec.words_per_group();
@@ -10333,42 +10351,41 @@ mod portable_tests {
                 let biases = Tensor::from_bf16_bits(&[0u16], &[1, 1], budget).unwrap();
                 let err = b
                     .dequant_affine_bf16(&packed, &scales, &biases, spec)
-                    .expect_err("non-64 affine dequant must fail closed");
-                match err {
-                    OjasError::Unsupported { op, detail } => {
-                        assert_eq!(op, "dequant_affine_bf16");
-                        assert!(
-                            detail.contains("refusing silent CPU download"),
-                            "unexpected detail: {detail}"
-                        );
-                    }
-                    other => panic!("expected OjasError::Unsupported, got {other:?}"),
-                }
+                    .expect_err("host tensors must fail placement check");
+                assert!(
+                    matches!(
+                        err,
+                        OjasError::Placement {
+                            op: "dequant_affine_bf16",
+                            ..
+                        }
+                    ),
+                    "expected OjasError::Placement for gs={gs} bits={bits}, got {err:?}"
+                );
             }
         }
 
-        // FP8 dequantization must fail closed with OjasError::Unsupported and must
-        // not appear in METAL_SUPPORTED_OPS.
+        // FP8 dequantization is natively supported on Metal and listed in METAL_SUPPORTED_OPS.
         assert!(
-            !METAL_SUPPORTED_OPS.contains(&"dequant_fp8_bf16"),
-            "dequant_fp8_bf16 must not be listed as supported without a native Metal kernel"
+            METAL_SUPPORTED_OPS.contains(&"dequant_fp8_bf16"),
+            "dequant_fp8_bf16 must be listed in METAL_SUPPORTED_OPS"
         );
         let fp8_spec = ojas_core::Fp8Spec::g64();
         let data = Tensor::from_fp8_e4m3_bits(&[0u8; 64], &[1, 64], budget).unwrap();
         let scales = Tensor::from_bf16_bits(&[0x3f80u16], &[1, 1], budget).unwrap();
         let err = b
             .dequant_fp8_bf16(&data, &scales, fp8_spec)
-            .expect_err("fp8 dequant must fail closed");
-        match err {
-            OjasError::Unsupported { op, detail } => {
-                assert_eq!(op, "dequant_fp8_bf16");
-                assert!(
-                    detail.contains("refusing silent CPU download"),
-                    "unexpected detail: {detail}"
-                );
-            }
-            other => panic!("expected OjasError::Unsupported, got {other:?}"),
-        }
+            .expect_err("host tensors must fail placement check");
+        assert!(
+            matches!(
+                err,
+                OjasError::Placement {
+                    op: "dequant_fp8_bf16",
+                    ..
+                }
+            ),
+            "expected OjasError::Placement, got {err:?}"
+        );
     }
 
     #[test]
@@ -10643,6 +10660,11 @@ mod portable_tests {
         check(
             "dequant_affine_bf16",
             b.dequant_affine_bf16(&t, &t, &t, AffineSpec::q8())
+                .map(drop),
+        );
+        check(
+            "dequant_fp8_bf16",
+            b.dequant_fp8_bf16(&t, &t, ojas_core::Fp8Spec::g64())
                 .map(drop),
         );
         let mut entries = [AdamWBatchEntry {
@@ -11050,7 +11072,7 @@ mod policy_tests {
     }
 
     #[test]
-    fn dequant_affine_non_64_and_fp8_fail_closed_without_host_download() {
+    fn dequant_affine_all_group_sizes_and_fp8_dispatch_natively_without_host_download() {
         use crate::link::{CancelState, DeviceInfo};
         use std::sync::mpsc;
 
@@ -11069,54 +11091,86 @@ mod policy_tests {
             policy: ExecutionPolicy::new(Numerics::Fast, false, Conv2dTensorOps::Off),
         };
 
-        // Keep device tensors alive while asserting that zero link commands were sent.
-        let mut live = Vec::new();
+        let responder = std::thread::spawn(move || {
+            let mut affine_group_sizes = Vec::new();
+            let mut fp8_group_sizes = Vec::new();
+            let mut next_id = 100u64;
+            while let Ok(msg) = rx.recv() {
+                match msg.cmd {
+                    Cmd::Read { .. } | Cmd::Upload { .. } | Cmd::UploadFrom { .. } => {
+                        panic!("dequantization must never issue a host read or upload");
+                    }
+                    Cmd::DequantAffine {
+                        group_size,
+                        rows,
+                        cols,
+                        ..
+                    } => {
+                        affine_group_sizes.push(group_size);
+                        let id = next_id;
+                        next_id += 1;
+                        let reply = msg.reply.expect("DequantAffine expects a reply");
+                        reply
+                            .send(Ok(Reply::Bufs(vec![crate::link::NewBuf {
+                                id,
+                                bytes: (rows as usize) * (cols as usize) * 2,
+                            }])))
+                            .unwrap();
+                    }
+                    Cmd::DequantFp8 {
+                        group_size,
+                        rows,
+                        cols,
+                        ..
+                    } => {
+                        fp8_group_sizes.push(group_size);
+                        let id = next_id;
+                        next_id += 1;
+                        let reply = msg.reply.expect("DequantFp8 expects a reply");
+                        reply
+                            .send(Ok(Reply::Bufs(vec![crate::link::NewBuf {
+                                id,
+                                bytes: (rows as usize) * (cols as usize) * 2,
+                            }])))
+                            .unwrap();
+                    }
+                    _ => {
+                        if let Some(reply) = msg.reply {
+                            let _ = reply.send(Ok(Reply::Done));
+                        }
+                    }
+                }
+            }
+            (affine_group_sizes, fp8_group_sizes)
+        });
 
-        // Non-64 affine group sizes (32 and 128) must fail closed with Unsupported.
-        for group_size in [32usize, 128] {
+        // All AffineSpec group sizes (32, 64, 128, 256) dispatch Cmd::DequantAffine natively.
+        for group_size in [32usize, 64, 128, 256] {
             let spec = ojas_core::AffineSpec::new(4, group_size).unwrap();
             let packed = device_tensor(&b, 1, &[2, spec.words_per_group()], DType::U32);
             let scales = device_tensor(&b, 2, &[2, 1], DType::Bf16);
             let biases = device_tensor(&b, 3, &[2, 1], DType::Bf16);
-            let err = b
+            let out = b
                 .dequant_affine_bf16(&packed, &scales, &biases, spec)
-                .unwrap_err();
-            assert!(
-                matches!(
-                    err,
-                    OjasError::Unsupported {
-                        op: "dequant_affine_bf16",
-                        ..
-                    }
-                ),
-                "group_size={group_size}: expected Unsupported, got {err:?}"
-            );
-            live.extend([packed, scales, biases]);
+                .unwrap();
+            assert_eq!(out.shape(), &[2, group_size]);
+            assert_eq!(out.dtype(), DType::Bf16);
         }
 
-        // FP8 dequantization must fail closed with Unsupported after validating inputs.
-        let fp8_spec = ojas_core::Fp8Spec::g64();
-        let data = device_tensor(&b, 4, &[2, 64], DType::Fp8E4M3);
-        let scales = device_tensor(&b, 5, &[2, 1], DType::Bf16);
-        let err = b.dequant_fp8_bf16(&data, &scales, fp8_spec).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                OjasError::Unsupported {
-                    op: "dequant_fp8_bf16",
-                    ..
-                }
-            ),
-            "dequant_fp8_bf16: expected Unsupported, got {err:?}"
-        );
-        live.extend([data, scales]);
+        // FP8 dequantization dispatches Cmd::DequantFp8 natively across group sizes.
+        for group_size in [32usize, 64, 128, 256] {
+            let fp8_spec = ojas_core::Fp8Spec::new(group_size).unwrap();
+            let data = device_tensor(&b, 4, &[2, group_size], DType::Fp8E4M3);
+            let scales = device_tensor(&b, 5, &[2, 1], DType::Bf16);
+            let out = b.dequant_fp8_bf16(&data, &scales, fp8_spec).unwrap();
+            assert_eq!(out.shape(), &[2, group_size]);
+            assert_eq!(out.dtype(), DType::Bf16);
+        }
 
-        // Neither path may issue any command (including host download) over the link.
-        assert!(
-            rx.try_recv().is_err(),
-            "fail-closed dequantization must not send any command over the Metal link"
-        );
-        drop(live);
+        drop(b);
+        let (affine_gs, fp8_gs) = responder.join().unwrap();
+        assert_eq!(affine_gs, vec![32, 64, 128, 256]);
+        assert_eq!(fp8_gs, vec![32, 64, 128, 256]);
     }
 
     #[test]

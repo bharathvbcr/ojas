@@ -343,8 +343,8 @@ Three limits are not repeated per row, so a row that hits only these is still Im
 | `cached_attention_masked_forward` | `BackendModule` | Implemented | Partial: F32 caches on device; non-F32 caches are `Unsupported` | Partial: F32 and BF16 caches on device (BF16 widened to F32); other caches are `Unsupported` |
 | `cached_attention_forward_with_bias` | `BackendModule` | Implemented | Default: refuses | Default: refuses |
 | `kv_cache_write` | `BackendModule` | Implemented | Partial: F32 caches on device; non-F32 caches are `Unsupported` | Implemented |
-| `dequant_affine_bf16` | `BackendModule` | Implemented | Partial: `group_size != 64` and non-zero byte-offset operand windows return `Unsupported` (no silent host CPU download) | Implemented |
-| `dequant_fp8_bf16` | `BackendModule` | Implemented | Unsupported (`OjasError::Unsupported`; no native Metal FP8 dequant kernel, refuses silent host CPU download) | Implemented (WGSL, `quant.wgsl`) |
+| `dequant_affine_bf16` | `BackendModule` | Implemented | Partial: an operand window at a non-zero byte offset is `Unsupported` (`ojas-metal/src/backend.rs`); all `AffineSpec` group sizes (32, 64, 128, 256) run natively via `tessl::dequant` | Implemented |
+| `dequant_fp8_bf16` | `BackendModule` | Implemented | Implemented (`tessl::dequant::dequant_fp8_bf16`) | Implemented (WGSL, `quant.wgsl`) |
 | `paged_kv_cache_write` | `BackendModule` | Implemented | Default: refuses | Implemented (WGSL, `paged_kv.wgsl`) |
 | `paged_kv_copy_blocks` | `BackendModule` | Implemented | Default: refuses | Implemented (WGSL, `paged_kv.wgsl`) |
 | `paged_attention_forward` | `BackendModule` | Implemented | Default: refuses | Implemented (WGSL, `paged_kv.wgsl`) |

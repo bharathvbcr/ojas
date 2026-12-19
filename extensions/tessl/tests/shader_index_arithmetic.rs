@@ -1017,6 +1017,20 @@ fn dequant_affine_offsets_are_widened() {
     forbid(DEQUANT_AFFINE, "const uint first", "dequant_affine first code index");
     forbid(DEQUANT_AFFINE, "const uint group", "dequant_affine group index");
     require(DEQUANT_RS, "if words > u32::MAX as usize {", "dequant host word bound");
+    require(
+        DEQUANT_RS,
+        "if elems > u32::MAX as usize {",
+        "dequant_fp8 host elem bound",
+    );
+    for (needle, what) in [
+        ("if (gid >= n_elems) return;", "fp8 grid guard"),
+        ("const ulong elem = (ulong)gid;", "fp8 elem index"),
+        ("const ulong group = elem >> group_shift;", "fp8 group index"),
+        ("data[(ulong)data_first + elem]", "fp8 data index"),
+        ("scales[(ulong)scales_first + group]", "fp8 scales index"),
+    ] {
+        require(DEQUANT_AFFINE, needle, what);
+    }
     // `plan` drops its whole-word check on this premise: every group size is a power of two, a
     // multiple of 8 and at least 32 (the smallest the kernel is documented and tested for).
     require(
