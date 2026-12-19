@@ -10,7 +10,7 @@ mod common;
 
 use common::*;
 use ojas_core::backend_contract::METAL_GDN_KEY_DIM;
-use ojas_core::{AttentionOpts, BackendCore, BackendModule, GdnInputs, Tensor};
+use ojas_core::{AttentionOpts, BackendModule, GdnInputs, Tensor};
 use ojas_test_support::close::assert_normwise;
 
 const ATTN_BOUND: f64 = 1.0e-4;

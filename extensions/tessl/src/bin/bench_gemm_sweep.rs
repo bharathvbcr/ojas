@@ -259,14 +259,14 @@ fn dump_parity(rt: &Arc<GpuRuntime>, plan: &DumpPlan, backends: &[(&str, GemmBac
     for draw in 0..plan.seeds {
         let seed_dir = root.join(format!("seed_{draw:02}"));
         std::fs::create_dir_all(&seed_dir).map_err(|e| format!("mkdir {}: {e}", seed_dir.display()))?;
-        let seed_a = (draw as u32) * 2 + 1;
-        let seed_b = (draw as u32) * 2 + 2;
+        let seed_a = (draw as u64) * 2 + 1;
+        let seed_b = (draw as u64) * 2 + 2;
         let ah = fill_dist(m * k, seed_a, plan.dist);
         let bh = fill_dist(k * n, seed_b, plan.dist);
         a.buffer.write_f32(&ah);
         b.buffer.write_f32(&bh);
-        write_npy_f32(&seed_dir.join("parity_a.npy"), &ah, &[m, k])?;
-        write_npy_f32(&seed_dir.join("parity_b.npy"), &bh, &[k, n])?;
+        write_npy_f32(&seed_dir.join("parity_a.npy"), &[m, k], &ah)?;
+        write_npy_f32(&seed_dir.join("parity_b.npy"), &[k, n], &bh)?;
 
         let lanes = build_lanes(rt, &a, &b, (m, n, k), backends)?;
         if draw == 0 {
@@ -279,7 +279,7 @@ fn dump_parity(rt: &Arc<GpuRuntime>, plan: &DumpPlan, backends: &[(&str, GemmBac
             rt.set_relaxed_precision(false);
             res?;
             let ch = c.buffer.read_f32()[..m * n].to_vec();
-            write_npy_f32(&seed_dir.join(format!("parity_c_{name}.npy")), &ch, &[m, n])?;
+            write_npy_f32(&seed_dir.join(format!("parity_c_{name}.npy")), &[m, n], &ch)?;
         }
         eprintln!(
             "parity dump: {label} draw {draw:02} ({}, {} lanes) -> {}",
