@@ -1,6 +1,7 @@
 use ojas_core::{
     f32_to_fp8_e4m3, f32_to_fp8_e5m2, fp8_e4m3_to_f32, fp8_e5m2_to_f32, CheckpointV1, DType,
     DataCursor, NamedBlob, OptimizerCheckpoint, CHECKPOINT_VERSION, CHECKPOINT_VERSION_V2,
+    CHECKPOINT_VERSION_V3,
 };
 use ojas_io::{decode_checkpoint, encode_checkpoint, read_checkpoint, write_checkpoint};
 
@@ -17,6 +18,7 @@ fn sample_ckpt(weights: Vec<NamedBlob>) -> CheckpointV1 {
             shard: 3,
             token_index: 1024,
         },
+        shard_digest: None,
     }
 }
 
@@ -122,4 +124,40 @@ fn v2_header_over_v1_only_blobs_is_refused() {
     // these bytes, so reading them must not succeed and re-encode as v1.
     encoded[8..12].copy_from_slice(&CHECKPOINT_VERSION_V2.to_le_bytes());
     assert!(decode_checkpoint(&encoded).is_err());
+}
+
+#[test]
+fn checkpoint_v3_shard_digest_round_trips_with_f32_and_fp8() {
+    let digest = "a".repeat(64);
+    let mut ckpt = sample_ckpt(vec![
+        NamedBlob {
+            name: "w.f32".to_string(),
+            dtype: DType::F32,
+            shape: vec![1],
+            byte_offset: 0,
+            bytes: 1.5f32.to_le_bytes().to_vec(),
+        },
+        NamedBlob {
+            name: "w.e4m3".to_string(),
+            dtype: DType::Fp8E4M3,
+            shape: vec![1],
+            byte_offset: 0,
+            bytes: vec![f32_to_fp8_e4m3(1.0)],
+        },
+    ]);
+    ckpt.shard_digest = Some(digest.clone());
+    let encoded = encode_checkpoint(&ckpt).unwrap();
+    let version = u32::from_le_bytes(encoded[8..12].try_into().unwrap());
+    assert_eq!(version, CHECKPOINT_VERSION_V3);
+    let decoded = decode_checkpoint(&encoded).unwrap();
+    assert_eq!(decoded, ckpt);
+    assert_eq!(decoded.shard_digest.as_deref(), Some(digest.as_str()));
+}
+
+#[test]
+fn checkpoint_v3_refuses_empty_shard_digest() {
+    let mut ckpt = sample_ckpt(Vec::new());
+    ckpt.shard_digest = Some(String::new());
+    let err = encode_checkpoint(&ckpt).unwrap_err();
+    assert!(err.detail().contains("shard_digest"), "{err}");
 }
