@@ -174,6 +174,9 @@ pub struct BackendCapabilities {
     /// backend handle's active configuration. Always empty when
     /// [`BackendCore::numerics`] returns [`Numerics::Fast`].
     pub exact_ops: &'static [&'static str],
+    /// Element dtypes supported for compute on this backend. Defaults empty
+    /// (fail-closed) when omitted via [`Self::empty`] or [`Default::default`].
+    pub supported_dtypes: &'static [DType],
     /// How this backend handles IEEE-754 `f32` subnormals under
     /// [`Numerics::Exact`].
     pub subnormals: SubnormalMode,
@@ -186,8 +189,19 @@ impl BackendCapabilities {
         Self {
             supported_ops: &[],
             exact_ops: &[],
+            supported_dtypes: &[],
             subnormals: SubnormalMode::FlushToZero,
         }
+    }
+
+    /// `true` if `dtype` is listed in [`Self::supported_dtypes`].
+    pub fn supports_dtype(&self, dtype: DType) -> bool {
+        self.supported_dtypes.contains(&dtype)
+    }
+
+    /// `true` if `DType::F16` compute is advertised by this backend.
+    pub fn supports_f16(&self) -> bool {
+        self.supports_dtype(DType::F16)
     }
 
     /// `true` if this backend preserves IEEE-754 `f32` subnormals under
@@ -6465,6 +6479,7 @@ pub(crate) mod tests {
             BackendCapabilities {
                 supported_ops: &["linear_forward"],
                 exact_ops: &[],
+                supported_dtypes: &[DType::F32],
                 subnormals: SubnormalMode::FlushToZero,
             }
         }
@@ -7031,6 +7046,7 @@ pub(crate) mod tests {
             BackendCapabilities {
                 supported_ops: &["linear_forward"],
                 exact_ops: &[],
+                supported_dtypes: &[DType::F32],
                 subnormals: SubnormalMode::FlushToZero,
             }
         );

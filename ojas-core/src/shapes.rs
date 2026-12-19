@@ -320,6 +320,49 @@ pub struct BroadcastDims {
     pub b_strides: Vec<usize>,
 }
 
+/// A strided numpy-style broadcast of two tensors: the output shape, each
+/// operand's actual element stride along every output axis (0 where broadcast),
+/// and each operand's starting element offset into its backing storage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StridedBroadcastDims {
+    /// Broadcasted output shape.
+    pub out_shape: Vec<usize>,
+    /// Element strides of operand `a` along each output axis (`0` where broadcast).
+    pub a_strides: Vec<usize>,
+    /// Element strides of operand `b` along each output axis (`0` where broadcast).
+    pub b_strides: Vec<usize>,
+    /// Starting element offset of operand `a` into its backing storage.
+    pub a_offset: usize,
+    /// Starting element offset of operand `b` into its backing storage.
+    pub b_offset: usize,
+    /// Total number of output elements.
+    pub out_elems: usize,
+}
+
+impl StridedBroadcastDims {
+    /// True when both operands are contiguous and have the exact same shape as
+    /// `out_shape`, allowing a flat linear pass over contiguous slices.
+    pub fn is_contiguous_same_shape(&self, a: &Tensor, b: &Tensor) -> Result<bool, OjasError> {
+        Ok(a.shape() == self.out_shape.as_slice()
+            && b.shape() == self.out_shape.as_slice()
+            && a.is_contiguous()?
+            && b.is_contiguous()?)
+    }
+}
+
+/// Validated layout of a possibly non-contiguous unary elementwise operand.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StridedUnaryDims {
+    /// Tensor shape.
+    pub shape: Vec<usize>,
+    /// Element strides along each axis.
+    pub strides: Vec<usize>,
+    /// Starting element offset into backing storage.
+    pub offset: usize,
+    /// Total number of elements.
+    pub elems: usize,
+}
+
 /// How the RoPE tables map onto the rotated tensor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RopeLayout {
@@ -624,10 +667,9 @@ pub(crate) fn f32_operand(op: &'static str, tensor: &Tensor) -> Result<usize, Oj
     operand(op, tensor, DType::F32)
 }
 
-/// A bf16-operand slot ([`crate::BackendCore::bf16_operands`]: a matmul-class
-/// operand or the tied table): `F32`, or `Bf16` storage that the kernel
-/// widens exactly into its `f32` accumulation. Any other dtype is refused
-/// naming `F32`, the default.
+/// A matmul-class operand or tied table slot: `F32`, `Bf16`, or `F16` storage
+/// that the kernel widens into `f32` accumulation where native half lanes are
+/// absent. Any other dtype is refused naming `F32`, the default.
 fn matmul_operand(op: &'static str, tensor: &Tensor) -> Result<usize, OjasError> {
     let dtype = match tensor.dtype() {
         DType::Bf16 => DType::Bf16,
@@ -635,6 +677,225 @@ fn matmul_operand(op: &'static str, tensor: &Tensor) -> Result<usize, OjasError>
         _ => DType::F32,
     };
     operand(op, tensor, dtype)
+}
+
+/// An elementwise compute operand: `F32` or `F16`. Any other dtype is refused
+/// naming `F32`.
+fn elementwise_operand(op: &'static str, tensor: &Tensor) -> Result<usize, OjasError> {
+    let dtype = match tensor.dtype() {
+        DType::F16 => DType::F16,
+        _ => DType::F32,
+    };
+    operand(op, tensor, dtype)
+}
+
+/// Shared validator for a unary elementwise op accepting `F32` or `F16` and
+/// non-contiguous strided views.
+pub fn strided_unary_dims(op: &'static str, input: &Tensor) -> Result<StridedUnaryDims, OjasError> {
+    let elems = elementwise_operand(op, input)?;
+    let rank = input.shape().len();
+    if rank > MAX_BROADCAST_RANK {
+        return Err(refuse(
+            op,
+            format!("rank {rank} exceeds {MAX_BROADCAST_RANK}"),
+        ));
+    }
+    Ok(StridedUnaryDims {
+        shape: input.shape().to_vec(),
+        strides: input.strides().to_vec(),
+        offset: input.byte_offset() / input.dtype().size(),
+        elems,
+    })
+}
+
+/// Shared validator for a binary elementwise op accepting `F32` or `F16`,
+/// general NumPy-style broadcastable shapes, and non-contiguous strided views.
+pub fn strided_broadcast_dims(
+    op: &'static str,
+    a: &Tensor,
+    b: &Tensor,
+) -> Result<StridedBroadcastDims, OjasError> {
+    elementwise_operand(op, a)?;
+    elementwise_operand(op, b)?;
+    let a_shape = a.shape();
+    let b_shape = b.shape();
+    let rank = a_shape.len().max(b_shape.len());
+    if rank > MAX_BROADCAST_RANK {
+        return Err(refuse(
+            op,
+            format!("rank {rank} exceeds {MAX_BROADCAST_RANK}"),
+        ));
+    }
+    let a_raw_strides = a.strides();
+    let b_raw_strides = b.strides();
+    let mut out_shape = vec![0usize; rank];
+    let mut a_strides = vec![0usize; rank];
+    let mut b_strides = vec![0usize; rank];
+    for axis in (0..rank).rev() {
+        let back = rank - axis;
+        let (ad, astr) = if back <= a_shape.len() {
+            let idx = a_shape.len() - back;
+            (a_shape[idx], a_raw_strides[idx])
+        } else {
+            (1, 0)
+        };
+        let (bd, bstr) = if back <= b_shape.len() {
+            let idx = b_shape.len() - back;
+            (b_shape[idx], b_raw_strides[idx])
+        } else {
+            (1, 0)
+        };
+        out_shape[axis] = match (ad, bd) {
+            (x, y) if x == y => x,
+            (1, y) => y,
+            (x, 1) => x,
+            _ => {
+                return Err(refuse(
+                    op,
+                    format!("shape {a_shape:?} cannot broadcast with {b_shape:?}"),
+                ));
+            }
+        };
+        a_strides[axis] = if ad == 1 { 0 } else { astr };
+        b_strides[axis] = if bd == 1 { 0 } else { bstr };
+    }
+    let out_elems = f32_product(op, &out_shape)?;
+    Ok(StridedBroadcastDims {
+        out_shape,
+        a_strides,
+        b_strides,
+        a_offset: a.byte_offset() / a.dtype().size(),
+        b_offset: b.byte_offset() / b.dtype().size(),
+        out_elems,
+    })
+}
+
+fn strided_broadcast_backward_dims(
+    op: &'static str,
+    a: &Tensor,
+    b: &Tensor,
+    grad_output: &Tensor,
+) -> Result<StridedBroadcastDims, OjasError> {
+    let dims = strided_broadcast_dims(op, a, b)?;
+    f32_operand(op, grad_output)?;
+    same(op, grad_output.shape(), &dims.out_shape)?;
+    Ok(dims)
+}
+
+/// Shared validator for a unary pointwise op accepting `F32`, `Bf16`, or `F16`
+/// and non-contiguous strided views.
+fn strided_pointwise_unary_dims(
+    op: &'static str,
+    input: &Tensor,
+) -> Result<StridedUnaryDims, OjasError> {
+    let dtype = match input.dtype() {
+        DType::Bf16 => DType::Bf16,
+        DType::F16 => DType::F16,
+        _ => DType::F32,
+    };
+    let elems = operand(op, input, dtype)?;
+    let rank = input.shape().len();
+    if rank > MAX_BROADCAST_RANK {
+        return Err(refuse(
+            op,
+            format!("rank {rank} exceeds {MAX_BROADCAST_RANK}"),
+        ));
+    }
+    Ok(StridedUnaryDims {
+        shape: input.shape().to_vec(),
+        strides: input.strides().to_vec(),
+        offset: input.byte_offset() / input.dtype().size(),
+        elems,
+    })
+}
+
+/// Shared validator for a binary pointwise op (`mul`, `residual_add`) accepting
+/// matching `Bf16`, or `F32`/`F16`, with general NumPy-style broadcasting and
+/// non-contiguous strided views.
+fn strided_pointwise_broadcast_dims(
+    op: &'static str,
+    a: &Tensor,
+    b: &Tensor,
+) -> Result<StridedBroadcastDims, OjasError> {
+    if a.dtype() == DType::Bf16 || b.dtype() == DType::Bf16 {
+        let first_dtype = match a.dtype() {
+            DType::Bf16 => DType::Bf16,
+            DType::F16 => DType::F16,
+            _ => DType::F32,
+        };
+        operand(op, a, first_dtype)?;
+        operand(op, b, a.dtype())?;
+    } else {
+        elementwise_operand(op, a)?;
+        elementwise_operand(op, b)?;
+    }
+    let a_shape = a.shape();
+    let b_shape = b.shape();
+    let rank = a_shape.len().max(b_shape.len());
+    if rank > MAX_BROADCAST_RANK {
+        return Err(refuse(
+            op,
+            format!("rank {rank} exceeds {MAX_BROADCAST_RANK}"),
+        ));
+    }
+    let a_raw_strides = a.strides();
+    let b_raw_strides = b.strides();
+    let mut out_shape = vec![0usize; rank];
+    let mut a_strides = vec![0usize; rank];
+    let mut b_strides = vec![0usize; rank];
+    for axis in (0..rank).rev() {
+        let back = rank - axis;
+        let (ad, astr) = if back <= a_shape.len() {
+            let idx = a_shape.len() - back;
+            (a_shape[idx], a_raw_strides[idx])
+        } else {
+            (1, 0)
+        };
+        let (bd, bstr) = if back <= b_shape.len() {
+            let idx = b_shape.len() - back;
+            (b_shape[idx], b_raw_strides[idx])
+        } else {
+            (1, 0)
+        };
+        out_shape[axis] = match (ad, bd) {
+            (x, y) if x == y => x,
+            (1, y) => y,
+            (x, 1) => x,
+            _ => {
+                return Err(refuse(
+                    op,
+                    format!("shape {a_shape:?} cannot broadcast with {b_shape:?}"),
+                ));
+            }
+        };
+        a_strides[axis] = if ad == 1 { 0 } else { astr };
+        b_strides[axis] = if bd == 1 { 0 } else { bstr };
+    }
+    let out_elems = sized_product(op, &out_shape, a.dtype().size().max(4))?;
+    Ok(StridedBroadcastDims {
+        out_shape,
+        a_strides,
+        b_strides,
+        a_offset: a.byte_offset() / a.dtype().size(),
+        b_offset: b.byte_offset() / b.dtype().size(),
+        out_elems,
+    })
+}
+
+fn strided_pointwise_broadcast_backward_dims(
+    op: &'static str,
+    a: &Tensor,
+    b: &Tensor,
+    grad_output: &Tensor,
+) -> Result<StridedBroadcastDims, OjasError> {
+    let dims = strided_pointwise_broadcast_dims(op, a, b)?;
+    if a.dtype() == DType::Bf16 {
+        operand(op, grad_output, DType::Bf16)?;
+    } else {
+        f32_operand(op, grad_output)?;
+    }
+    same(op, grad_output.shape(), &dims.out_shape)?;
+    Ok(dims)
 }
 
 /// [`matmul_operand`] over every tensor, in order.
@@ -1757,10 +2018,10 @@ pub fn value_residual_blend_backward_dims(
     f32_product(OP, value.shape())
 }
 
-/// [`crate::BackendFloat::silu_forward`]: one `F32` or `Bf16` tensor of any rank. Returns
-/// its element count.
+/// [`crate::BackendFloat::silu_forward`]: one `F32`, `Bf16`, or `F16` tensor
+/// of any rank (possibly non-contiguous). Returns its element count.
 pub fn silu_forward_dims(input: &Tensor) -> Result<usize, OjasError> {
-    same_shape_pointwise(SILU_FORWARD, &[input])
+    strided_pointwise_unary_dims(SILU_FORWARD, input).map(|d| d.elems)
 }
 
 /// [`crate::BackendFloat::silu_backward`]: `grad_output` shaped like `input`, both `F32` or both `Bf16`.
@@ -1784,10 +2045,10 @@ pub fn swiglu_backward_dims(
     same_shape_pointwise(SWIGLU_BACKWARD, &[gate, up, grad_output])
 }
 
-/// [`crate::BackendFloat::sigmoid_forward`]: one `F32` tensor of any rank.
-/// Returns its element count.
+/// [`crate::BackendFloat::sigmoid_forward`]: one `F32` or `F16` tensor of any rank
+/// (possibly non-contiguous). Returns its element count.
 pub fn sigmoid_forward_dims(input: &Tensor) -> Result<usize, OjasError> {
-    same_shape(SIGMOID_FORWARD, &[input])
+    strided_unary_dims(SIGMOID_FORWARD, input).map(|d| d.elems)
 }
 
 /// [`crate::BackendFloat::sigmoid_backward`]: `grad_output` shaped like `input`.
@@ -1842,29 +2103,38 @@ pub fn gdn_log_decay_backward_dims(
     Ok(dims)
 }
 
-/// [`crate::BackendFloat::mul_forward`]: `a` and `b` of one shape and dtype (`F32` or `Bf16`), no broadcast.
-pub fn mul_forward_dims(a: &Tensor, b: &Tensor) -> Result<usize, OjasError> {
-    same_shape_pointwise(MUL_FORWARD, &[a, b])
+/// [`crate::BackendFloat::mul_forward`]: `a` and `b` (`F32`, `Bf16`, or `F16`),
+/// general NumPy-style broadcastable shapes and strided views.
+pub fn mul_forward_dims(a: &Tensor, b: &Tensor) -> Result<StridedBroadcastDims, OjasError> {
+    strided_pointwise_broadcast_dims(MUL_FORWARD, a, b)
 }
 
-/// [`crate::BackendFloat::mul_backward`]: `b`, then `grad_output`, shaped like `a`, all `F32` or all `Bf16`.
-pub fn mul_backward_dims(a: &Tensor, b: &Tensor, grad_output: &Tensor) -> Result<usize, OjasError> {
-    same_shape_pointwise(MUL_BACKWARD, &[a, b, grad_output])
+/// [`crate::BackendFloat::mul_backward`]: `a`, `b`, and `grad_output` shaped like their broadcast.
+pub fn mul_backward_dims(
+    a: &Tensor,
+    b: &Tensor,
+    grad_output: &Tensor,
+) -> Result<StridedBroadcastDims, OjasError> {
+    strided_pointwise_broadcast_backward_dims(MUL_BACKWARD, a, b, grad_output)
 }
 
-/// [`crate::BackendFloat::residual_add_forward`]: `x` and `y` of one shape and dtype (`F32` or `Bf16`).
-pub fn residual_add_forward_dims(x: &Tensor, y: &Tensor) -> Result<usize, OjasError> {
-    same_shape_pointwise(ADD_FORWARD, &[x, y])
+/// [`crate::BackendFloat::residual_add_forward`]: `x` and `y` (`F32`, `Bf16`, or `F16`),
+/// general NumPy-style broadcastable shapes and strided views.
+pub fn residual_add_forward_dims(
+    x: &Tensor,
+    y: &Tensor,
+) -> Result<StridedBroadcastDims, OjasError> {
+    strided_pointwise_broadcast_dims(ADD_FORWARD, x, y)
 }
 
-/// [`crate::BackendFloat::residual_add_backward`]: `y`, then `grad_output`,
-/// shaped like `x`, all `F32` or all `Bf16`.
+/// [`crate::BackendFloat::residual_add_backward`]: `x`, `y`, and `grad_output`
+/// shaped like their broadcast.
 pub fn residual_add_backward_dims(
     x: &Tensor,
     y: &Tensor,
     grad_output: &Tensor,
-) -> Result<usize, OjasError> {
-    same_shape_pointwise(ADD_BACKWARD, &[x, y, grad_output])
+) -> Result<StridedBroadcastDims, OjasError> {
+    strided_pointwise_broadcast_backward_dims(ADD_BACKWARD, x, y, grad_output)
 }
 
 /// [`crate::BackendOptim::accumulate_grad`]: `grad` shaped like `acc`, both `F32`
@@ -2087,10 +2357,10 @@ fn group_norm_layout(
     })
 }
 
-/// [`crate::BackendFloat::gelu_erf_forward`]: one `F32` or `Bf16` tensor of any rank.
-/// Returns its element count.
+/// [`crate::BackendFloat::gelu_erf_forward`]: one `F32`, `Bf16`, or `F16` tensor
+/// of any rank (possibly non-contiguous). Returns its element count.
 pub fn gelu_erf_forward_dims(input: &Tensor) -> Result<usize, OjasError> {
-    same_shape_pointwise(GELU_ERF_FORWARD, &[input])
+    strided_pointwise_unary_dims(GELU_ERF_FORWARD, input).map(|d| d.elems)
 }
 
 /// [`crate::BackendFloat::gelu_erf_backward`]: `grad_output` shaped like `input`,
@@ -2102,7 +2372,7 @@ pub fn gelu_erf_backward_dims(input: &Tensor, grad_output: &Tensor) -> Result<us
 /// [`crate::BackendFloat::gelu_tanh_forward`]: the contract of
 /// [`gelu_erf_forward_dims`] under this op's name.
 pub fn gelu_tanh_forward_dims(input: &Tensor) -> Result<usize, OjasError> {
-    same_shape_pointwise(GELU_TANH_FORWARD, &[input])
+    strided_pointwise_unary_dims(GELU_TANH_FORWARD, input).map(|d| d.elems)
 }
 
 /// [`crate::BackendFloat::gelu_tanh_backward`]: the contract of
@@ -2229,10 +2499,10 @@ pub fn l2_normalize_backward_dims(
     Ok(dims)
 }
 
-/// [`crate::BackendFloat::relu_forward`]: one `F32` or `Bf16` tensor of any rank. Returns
-/// its element count.
+/// [`crate::BackendFloat::relu_forward`]: one `F32`, `Bf16`, or `F16` tensor
+/// of any rank (possibly non-contiguous). Returns its element count.
 pub fn relu_forward_dims(input: &Tensor) -> Result<usize, OjasError> {
-    same_shape_pointwise(RELU_FORWARD, &[input])
+    strided_pointwise_unary_dims(RELU_FORWARD, input).map(|d| d.elems)
 }
 
 /// [`crate::BackendFloat::relu_backward`]: `grad_output` shaped like `input`, both `F32` or both `Bf16`.
@@ -2240,10 +2510,10 @@ pub fn relu_backward_dims(input: &Tensor, grad_output: &Tensor) -> Result<usize,
     same_shape_pointwise(RELU_BACKWARD, &[input, grad_output])
 }
 
-/// [`crate::BackendFloat::tanh_forward`]: one `F32` tensor of any rank. Returns
-/// its element count.
+/// [`crate::BackendFloat::tanh_forward`]: one `F32` or `F16` tensor of any rank
+/// (possibly non-contiguous). Returns its element count.
 pub fn tanh_forward_dims(input: &Tensor) -> Result<usize, OjasError> {
-    same_shape(TANH_FORWARD, &[input])
+    strided_unary_dims(TANH_FORWARD, input).map(|d| d.elems)
 }
 
 /// [`crate::BackendFloat::tanh_backward`]: `grad_output` shaped like the
@@ -2252,29 +2522,40 @@ pub fn tanh_backward_dims(output: &Tensor, grad_output: &Tensor) -> Result<usize
     same_shape(TANH_BACKWARD, &[output, grad_output])
 }
 
-/// [`crate::BackendFloat::sub_forward`]: `a` and `b` of one shape, `F32`.
-pub fn sub_forward_dims(a: &Tensor, b: &Tensor) -> Result<usize, OjasError> {
-    same_shape(SUB_FORWARD, &[a, b])
+/// [`crate::BackendFloat::sub_forward`]: `a` and `b` (`F32` or `F16`),
+/// general NumPy-style broadcastable shapes and strided views.
+pub fn sub_forward_dims(a: &Tensor, b: &Tensor) -> Result<StridedBroadcastDims, OjasError> {
+    strided_broadcast_dims(SUB_FORWARD, a, b)
 }
 
-/// [`crate::BackendFloat::sub_backward`]: `a`, `b`, `grad_output` of one shape, `F32`.
-pub fn sub_backward_dims(a: &Tensor, b: &Tensor, grad_output: &Tensor) -> Result<usize, OjasError> {
-    same_shape(SUB_BACKWARD, &[a, b, grad_output])
+/// [`crate::BackendFloat::sub_backward`]: `a`, `b`, `grad_output` shaped like their broadcast.
+pub fn sub_backward_dims(
+    a: &Tensor,
+    b: &Tensor,
+    grad_output: &Tensor,
+) -> Result<StridedBroadcastDims, OjasError> {
+    strided_broadcast_backward_dims(SUB_BACKWARD, a, b, grad_output)
 }
 
-/// [`crate::BackendFloat::div_forward`]: `a` and `b` of one shape, `F32`.
-pub fn div_forward_dims(a: &Tensor, b: &Tensor) -> Result<usize, OjasError> {
-    same_shape(DIV_FORWARD, &[a, b])
+/// [`crate::BackendFloat::div_forward`]: `a` and `b` (`F32` or `F16`),
+/// general NumPy-style broadcastable shapes and strided views.
+pub fn div_forward_dims(a: &Tensor, b: &Tensor) -> Result<StridedBroadcastDims, OjasError> {
+    strided_broadcast_dims(DIV_FORWARD, a, b)
 }
 
-/// [`crate::BackendFloat::div_backward`]: `a`, `b`, `grad_output` of one shape, `F32`.
-pub fn div_backward_dims(a: &Tensor, b: &Tensor, grad_output: &Tensor) -> Result<usize, OjasError> {
-    same_shape(DIV_BACKWARD, &[a, b, grad_output])
+/// [`crate::BackendFloat::div_backward`]: `a`, `b`, `grad_output` shaped like their broadcast.
+pub fn div_backward_dims(
+    a: &Tensor,
+    b: &Tensor,
+    grad_output: &Tensor,
+) -> Result<StridedBroadcastDims, OjasError> {
+    strided_broadcast_backward_dims(DIV_BACKWARD, a, b, grad_output)
 }
 
-/// [`crate::BackendFloat::pow_forward`]: one `F32` tensor and a finite `exponent`.
+/// [`crate::BackendFloat::pow_forward`]: one `F32` or `F16` tensor (possibly
+/// non-contiguous) and a finite `exponent`.
 pub fn pow_forward_dims(input: &Tensor, exponent: f32) -> Result<usize, OjasError> {
-    let n = same_shape(POW_FORWARD, &[input])?;
+    let n = strided_unary_dims(POW_FORWARD, input)?.elems;
     if !exponent.is_finite() {
         return Err(OjasError::NonFinite { op: POW_FORWARD });
     }
@@ -2294,9 +2575,9 @@ pub fn pow_backward_dims(
     Ok(n)
 }
 
-/// [`crate::BackendFloat::sqrt_forward`]: one `F32` tensor.
+/// [`crate::BackendFloat::sqrt_forward`]: one `F32` or `F16` tensor (possibly non-contiguous).
 pub fn sqrt_forward_dims(input: &Tensor) -> Result<usize, OjasError> {
-    same_shape(SQRT_FORWARD, &[input])
+    strided_unary_dims(SQRT_FORWARD, input).map(|d| d.elems)
 }
 
 /// [`crate::BackendFloat::sqrt_backward`]: `output` and `grad_output` of one shape, `F32`.
@@ -2304,9 +2585,9 @@ pub fn sqrt_backward_dims(output: &Tensor, grad_output: &Tensor) -> Result<usize
     same_shape(SQRT_BACKWARD, &[output, grad_output])
 }
 
-/// [`crate::BackendFloat::exp_forward`]: one `F32` tensor.
+/// [`crate::BackendFloat::exp_forward`]: one `F32` or `F16` tensor (possibly non-contiguous).
 pub fn exp_forward_dims(input: &Tensor) -> Result<usize, OjasError> {
-    same_shape(EXP_FORWARD, &[input])
+    strided_unary_dims(EXP_FORWARD, input).map(|d| d.elems)
 }
 
 /// [`crate::BackendFloat::exp_backward`]: `output` and `grad_output` of one shape, `F32`.
@@ -2314,9 +2595,9 @@ pub fn exp_backward_dims(output: &Tensor, grad_output: &Tensor) -> Result<usize,
     same_shape(EXP_BACKWARD, &[output, grad_output])
 }
 
-/// [`crate::BackendFloat::log_forward`]: one `F32` tensor.
+/// [`crate::BackendFloat::log_forward`]: one `F32` or `F16` tensor (possibly non-contiguous).
 pub fn log_forward_dims(input: &Tensor) -> Result<usize, OjasError> {
-    same_shape(LOG_FORWARD, &[input])
+    strided_unary_dims(LOG_FORWARD, input).map(|d| d.elems)
 }
 
 /// [`crate::BackendFloat::log_backward`]: `input` and `grad_output` of one shape, `F32`.
@@ -3388,11 +3669,11 @@ pub fn add_broadcast_metadata(x: &Tensor, y: &Tensor) -> Result<BroadcastMetadat
     broadcast_binary_metadata(ADD_FORWARD, x, y)
 }
 
-/// [`crate::BackendFloat::scale_forward`]: an `F32` `input` of any rank and a
-/// finite `scale` ([`OjasError::NonFinite`] otherwise). Returns the element
-/// count.
+/// [`crate::BackendFloat::scale_forward`]: an `F32` or `F16` `input` of any rank
+/// (possibly non-contiguous) and a finite `scale` ([`OjasError::NonFinite`] otherwise).
+/// Returns the element count.
 pub fn scale_forward_dims(input: &Tensor, scale: f32) -> Result<usize, OjasError> {
-    let n = f32_operand(SCALE_FORWARD, input)?;
+    let n = strided_unary_dims(SCALE_FORWARD, input)?.elems;
     if !scale.is_finite() {
         return Err(OjasError::NonFinite { op: SCALE_FORWARD });
     }
@@ -5332,16 +5613,24 @@ mod tests {
         // Rank-0 ids give a [dim] row.
         let d = embedding_forward_dims(&table, &u(&[])).unwrap();
         assert_eq!((d.tokens, d.out_shape), (1, vec![4]));
-        // A Bf16 table is a bf16-operand slot; its dims are the F32 ones.
+        // A Bf16 or F16 table is a half-precision operand slot; its dims are the F32 ones.
         let d = embedding_forward_dims(&of(DType::Bf16, &[10, 4]), &u(&[2, 3])).unwrap();
         assert_eq!((d.vocab, d.dim, d.out_shape), (10, 4, vec![2, 3, 4]));
-        // The ids are not: Bf16 ids are refused naming U32, and an F16
+        let d = embedding_forward_dims(&of(DType::F16, &[10, 4]), &u(&[3])).unwrap();
+        assert_eq!((d.vocab, d.dim, d.out_shape), (10, 4, vec![3, 4]));
+        // The ids are not: Bf16 ids are refused naming U32, and an F64
         // table naming F32.
         dtype_err(
             embedding_forward_dims(&table, &of(DType::Bf16, &[3])),
             op,
             DType::U32,
             DType::Bf16,
+        );
+        dtype_err(
+            embedding_forward_dims(&of(DType::F64, &[10, 4]), &u(&[3])),
+            op,
+            DType::F32,
+            DType::F64,
         );
         let f16_dims = embedding_forward_dims(&of(DType::F16, &[10, 4]), &u(&[3])).unwrap();
         assert_eq!(f16_dims.vocab, 10);
@@ -5478,6 +5767,12 @@ mod tests {
         let f16_lin = linear_forward_dims(&f(&[2, 4]), &of(DType::F16, &[5, 4])).unwrap();
         assert_eq!(f16_lin.rows, 2);
         assert_eq!(f16_lin.out_features, 5);
+        dtype_err(
+            linear_forward_dims(&f(&[2, 4]), &of(DType::F64, &[5, 4])),
+            op,
+            DType::F32,
+            DType::F64,
+        );
         shape_err(
             linear_forward_dims(&f(&[2, 4]), &f(&[0, 4])),
             op,
@@ -5960,34 +6255,57 @@ mod tests {
 
     #[test]
     fn pointwise_rules() {
-        type Two = fn(&Tensor, &Tensor) -> Result<usize, OjasError>;
-        type Three = fn(&Tensor, &Tensor, &Tensor) -> Result<usize, OjasError>;
+        type BroadcastTwo = fn(&Tensor, &Tensor) -> Result<StridedBroadcastDims, OjasError>;
+        type BroadcastThree =
+            fn(&Tensor, &Tensor, &Tensor) -> Result<StridedBroadcastDims, OjasError>;
         let (a, s) = (f(&[2, 3]), f(&[]));
         assert_eq!(silu_forward_dims(&a).unwrap(), 6);
         assert_eq!(silu_forward_dims(&s).unwrap(), 1);
-        let twos: [(&str, Two); 3] = [
-            ("silu_backward", silu_backward_dims),
+        assert_eq!(silu_backward_dims(&a, &a).unwrap(), 6);
+        assert_eq!(silu_backward_dims(&s, &s).unwrap(), 1);
+        for bad in [&[3, 2][..], &[6], &[2, 3, 1], &[]] {
+            shape_err(
+                silu_backward_dims(&a, &f(bad)),
+                "silu_backward",
+                "does not match",
+            );
+        }
+        dtype_err(
+            silu_backward_dims(&a, &u(&[2, 3])),
+            "silu_backward",
+            DType::F32,
+            DType::U32,
+        );
+
+        let twos: [(&str, BroadcastTwo); 2] = [
             ("mul_forward", mul_forward_dims),
             ("residual_add_forward", residual_add_forward_dims),
         ];
         for (op, check) in twos {
-            assert_eq!(check(&a, &a).unwrap(), 6);
-            assert_eq!(check(&s, &s).unwrap(), 1);
-            for bad in [&[3, 2][..], &[6], &[2, 3, 1], &[]] {
-                shape_err(check(&a, &f(bad)), op, "does not match");
+            assert_eq!(check(&a, &a).unwrap().out_elems, 6);
+            assert_eq!(check(&s, &s).unwrap().out_elems, 1);
+            // Broadcastable shapes succeed without copying.
+            assert_eq!(check(&a, &s).unwrap().out_shape, vec![2, 3]);
+            assert_eq!(check(&a, &f(&[1, 3])).unwrap().out_shape, vec![2, 3]);
+            for bad in [&[3, 2][..], &[6]] {
+                assert!(
+                    matches!(check(&a, &f(bad)), Err(OjasError::Shape { .. })),
+                    "{op}"
+                );
             }
             dtype_err(check(&a, &u(&[2, 3])), op, DType::F32, DType::U32);
         }
-        let threes: [(&str, Three); 2] = [
+        let threes: [(&str, BroadcastThree); 2] = [
             ("mul_backward", mul_backward_dims),
             ("residual_add_backward", residual_add_backward_dims),
         ];
         for (op, check) in threes {
-            assert_eq!(check(&a, &a, &a).unwrap(), 6);
-            shape_err(check(&a, &f(&[3, 2]), &a), op, "does not match");
+            assert_eq!(check(&a, &a, &a).unwrap().out_elems, 6);
+            assert!(
+                matches!(check(&a, &f(&[3, 2]), &a), Err(OjasError::Shape { .. })),
+                "{op}"
+            );
             shape_err(check(&a, &a, &f(&[6])), op, "does not match");
-            // The second operand's mismatch is reported before the third's.
-            shape_err(check(&a, &f(&[3, 2]), &f(&[6])), op, "[3, 2]");
             dtype_err(check(&a, &a, &u(&[2, 3])), op, DType::F32, DType::U32);
         }
     }
@@ -6976,19 +7294,21 @@ mod tests {
         );
         let huge = broadcast(DType::F32, &[usize::MAX, 2]);
         range_err(accumulate_grad_dims(&huge, &huge), OP, "overflows");
-        // The same verdict as residual_add_forward_dims, renamed and nothing else.
-        let cases = [
-            (f(&[2, 3]), f(&[3, 2])),
-            (u(&[2]), f(&[2])),
-            (f(&[0]), f(&[0])),
-            (huge.clone(), huge.clone()),
-            (f(&[4]), f(&[4])),
-        ];
-        for (a, b) in &cases {
-            let want = format!("{:?}", residual_add_forward_dims(a, b))
-                .replace("residual_add_forward", OP);
-            assert_eq!(format!("{:?}", accumulate_grad_dims(a, b)), want);
-        }
+        // accumulate_grad requires exact matching shapes (unlike residual_add_forward,
+        // which supports NumPy-style broadcasting).
+        shape_err(
+            accumulate_grad_dims(&f(&[2, 3]), &f(&[3, 2])),
+            OP,
+            "does not match",
+        );
+        dtype_err(
+            accumulate_grad_dims(&u(&[2]), &f(&[2])),
+            OP,
+            DType::F32,
+            DType::U32,
+        );
+        shape_err(accumulate_grad_dims(&f(&[0]), &f(&[0])), OP, "empty tensor");
+        assert_eq!(accumulate_grad_dims(&f(&[4]), &f(&[4])).unwrap(), 4);
     }
 
     #[test]

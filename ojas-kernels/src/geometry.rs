@@ -433,9 +433,19 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         "widen_bf16",
         GridKind::Folded("lane i >= word 0 (elements)"),
     ),
+    ("widen_f16", GridKind::Folded("lane i >= word 0 (elements)")),
     (
         "narrow_bf16",
         GridKind::Folded("lane 2 * j >= word 0 (elements)"),
+    ),
+    // math_ops.wgsl.
+    (
+        "strided_binary",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "strided_unary",
+        GridKind::Folded("lane i >= word 0 (elements)"),
     ),
     (
         "narrow_f16",
@@ -1606,6 +1616,7 @@ mod tests {
             WgslModule::Gdn,
             WgslModule::GeneralAttention,
             WgslModule::Spatial,
+            WgslModule::MathOps,
             WgslModule::Quant,
             WgslModule::PagedKv,
             WgslModule::Exact,

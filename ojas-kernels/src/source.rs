@@ -54,6 +54,7 @@ const HYBRID: &str = include_str!("wgsl/hybrid.wgsl");
 const GDN: &str = include_str!("wgsl/gdn.wgsl");
 const GENERAL_ATTENTION: &str = include_str!("wgsl/general_attention.wgsl");
 const SPATIAL: &str = include_str!("wgsl/spatial.wgsl");
+const MATH_OPS: &str = include_str!("wgsl/math_ops.wgsl");
 const QUANT: &str = include_str!("wgsl/quant.wgsl");
 const PAGED_KV: &str = include_str!("wgsl/paged_kv.wgsl");
 const EXACT: &str = include_str!("wgsl/exact.wgsl");
@@ -141,6 +142,8 @@ pub enum WgslModule {
     GeneralAttention,
     /// Spatial (2D vision + interleaved RoPE) kernels, gather-only backwards.
     Spatial,
+    /// Strided/broadcasted F32/F16 elementwise ops, math ops, dropout, and regression losses.
+    MathOps,
     /// Affine Q4/Q8 and OCP FP8 E4M3FN weight dequantisation into BF16.
     Quant,
     /// Typed (F32/BF16/FP8) and paged KV-cache write and attention kernels.
@@ -523,6 +526,10 @@ pub fn wgsl_module(module: WgslModule) -> Result<String, OjasError> {
             src.push_str(TREE);
             src.push_str(SPATIAL);
         }
+        WgslModule::MathOps => {
+            src.push_str(TREE);
+            src.push_str(MATH_OPS);
+        }
         WgslModule::Quant => src.push_str(QUANT),
         WgslModule::PagedKv => src.push_str(PAGED_KV),
         WgslModule::Exact => {
@@ -564,6 +571,7 @@ mod tests {
             WgslModule::Gdn,
             WgslModule::GeneralAttention,
             WgslModule::Spatial,
+            WgslModule::MathOps,
             WgslModule::Quant,
             WgslModule::PagedKv,
             WgslModule::Exact,
