@@ -1001,3 +1001,102 @@ fn the_per_head_qkv_rms_norm_is_the_refusing_default_on_wgpu() {
         );
     }
 }
+#[test]
+fn f16_compute_and_strided_broadcast_ops_match_cpu_on_wgpu() {
+    use ojas_core::BackendCore;
+    let g = gpu();
+    let c = cpu();
+    let b = ojas_core::Budget::new(1 << 22);
+
+    // 1. F16 fill + to_f32 + linear_forward + elementwise ops.
+    let gf16_fill = g.fill(&[2, 3], DType::F16, 1.5).unwrap();
+    let cf16_fill = c.fill(&[2, 3], DType::F16, 1.5).unwrap();
+    assert_eq!(gf16_fill.dtype(), DType::F16);
+    close(
+        "f16_fill_to_f32",
+        &g.to_f32(&gf16_fill).unwrap(),
+        &c.to_f32(&cf16_fill).unwrap(),
+    );
+
+    let hx = Tensor::from_f32(&[1.0, -2.0, 0.5, 3.0, -0.25, 4.0], &[2, 3], &b).unwrap();
+    let hw_bits: Vec<u16> = [
+        0.5f32, -1.0, 2.0, -0.5, 1.5, 0.25, 0.0, 1.0, -2.0, 0.5, 0.5, 1.0,
+    ]
+    .iter()
+    .map(|&v| ojas_core::f32_to_f16(v))
+    .collect();
+    let hw_f16 = Tensor::from_f16_bits(&hw_bits, &[4, 3], &b).unwrap();
+    let gx = up(&hx);
+    let gw_f16 = up(&hw_f16);
+    close(
+        "f16_linear_forward",
+        &g.linear_forward(&gx, &gw_f16).unwrap(),
+        &c.linear_forward(&hx, &hw_f16).unwrap(),
+    );
+
+    let ha_f16 = Tensor::from_f16_bits(
+        &[1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0]
+            .iter()
+            .map(|&v| ojas_core::f32_to_f16(v))
+            .collect::<Vec<_>>(),
+        &[2, 3],
+        &b,
+    )
+    .unwrap();
+    let ga_f16 = up(&ha_f16);
+    close(
+        "f16_mul_forward",
+        &g.mul_forward(&ga_f16, &gf16_fill).unwrap(),
+        &c.mul_forward(&ha_f16, &cf16_fill).unwrap(),
+    );
+    close(
+        "f16_silu_forward",
+        &g.silu_forward(&ga_f16).unwrap(),
+        &c.silu_forward(&ha_f16).unwrap(),
+    );
+
+    // 2. Zero-copy strided (transposed + narrowed) and broadcasted elementwise ops.
+    let hmat = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3], &b).unwrap();
+    let gmat = up(&hmat);
+    let hmat_t = hmat.view(&[3, 2], &[1, 3], 0).unwrap(); // shape [3, 2], strides [1, 3]
+    let gmat_t = gmat.view(&[3, 2], &[1, 3], 0).unwrap();
+    assert!(!gmat_t.is_contiguous().unwrap());
+
+    let hbias = Tensor::from_f32(&[10.0, 20.0], &[1, 2], &b).unwrap();
+    let gbias = up(&hbias);
+
+    close(
+        "strided_broadcast_add",
+        &g.residual_add_forward(&gmat_t, &gbias).unwrap(),
+        &c.residual_add_forward(&hmat_t, &hbias).unwrap(),
+    );
+    close(
+        "strided_broadcast_mul",
+        &g.mul_forward(&gmat_t, &gbias).unwrap(),
+        &c.mul_forward(&hmat_t, &hbias).unwrap(),
+    );
+    close(
+        "strided_broadcast_sub",
+        &g.sub_forward(&gmat_t, &gbias).unwrap(),
+        &c.sub_forward(&hmat_t, &hbias).unwrap(),
+    );
+    close(
+        "strided_broadcast_div",
+        &g.div_forward(&gmat_t, &gbias).unwrap(),
+        &c.div_forward(&hmat_t, &hbias).unwrap(),
+    );
+    close(
+        "strided_unary_exp",
+        &g.exp_forward(&gmat_t).unwrap(),
+        &c.exp_forward(&hmat_t).unwrap(),
+    );
+
+    // 3. GEMM/linear still refuses non-contiguous views (fail-closed).
+    assert!(matches!(
+        g.linear_forward(
+            &gmat_t,
+            &up(&Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[2, 2], &b).unwrap())
+        ),
+        Err(OjasError::Shape { .. })
+    ));
+}

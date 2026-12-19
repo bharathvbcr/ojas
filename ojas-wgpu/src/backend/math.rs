@@ -14,10 +14,12 @@ use ojas_core::shapes::{
     log_softmax_backward_dims, log_softmax_forward_dims, mse_loss_backward_dims,
     mse_loss_forward_dims, nll_loss_backward_dims, nll_loss_forward_dims, pow_backward_dims,
     pow_forward_dims, softplus_backward_dims, softplus_forward_dims, sqrt_backward_dims,
-    sqrt_forward_dims, sub_backward_dims, sub_forward_dims,
+    sqrt_forward_dims, strided_unary_dims, sub_backward_dims, sub_forward_dims,
 };
-use ojas_core::{mix_seed_stream, BceOpts, LossReduction, OjasError, Tensor};
+use ojas_core::{mix_seed_stream, BceOpts, DType, LossReduction, OjasError, Tensor};
 use ojas_kernels::WgslModule;
+
+use super::math_ops::{BIN_DIV, BIN_SUB, UNARY_EXP, UNARY_LOG, UNARY_POW, UNARY_SQRT};
 
 use super::{
     bind, k, shape, u, Kernel, Op, WgpuBackend, BCE_B, BCE_F, BCE_OPTS_B, BCE_OPTS_F, BWL_B, BWL_F,
@@ -322,11 +324,20 @@ impl WgpuBackend {
 
     pub(super) fn sub_forward_impl(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
         let op = SUB_F;
-        sub_forward_dims(a, b)?;
-        let av = self.placed(op, a)?;
-        let bv = self.placed(op, b)?;
-        let mut out = self.pointwise(op, &GEN_SUB_FWD, &[&av, &bv], 1, &[])?;
-        out.pop().ok_or_else(|| shape(op, "no output"))
+        let dims = sub_forward_dims(a, b)?;
+        if a.dtype() == DType::F32
+            && b.dtype() == DType::F32
+            && a.shape() == b.shape()
+            && a.is_contiguous()?
+            && b.is_contiguous()?
+        {
+            let av = self.placed(op, a)?;
+            let bv = self.placed(op, b)?;
+            let mut out = self.pointwise(op, &GEN_SUB_FWD, &[&av, &bv], 1, &[])?;
+            out.pop().ok_or_else(|| shape(op, "no output"))
+        } else {
+            self.strided_binary_impl(op, &dims, a, b, BIN_SUB)
+        }
     }
 
     pub(super) fn sub_backward_impl(
@@ -337,22 +348,41 @@ impl WgpuBackend {
     ) -> Result<(Tensor, Tensor), OjasError> {
         let op = SUB_B;
         sub_backward_dims(a, b, grad_output)?;
-        let av = self.placed(op, a)?;
-        let bv = self.placed(op, b)?;
-        let gv = self.placed(op, grad_output)?;
-        let mut out = self.pointwise(op, &GEN_SUB_BWD, &[&av, &bv, &gv], 2, &[])?;
-        let gb = out.pop().ok_or_else(|| shape(op, "no output"))?;
-        let ga = out.pop().ok_or_else(|| shape(op, "no output"))?;
-        Ok((ga, gb))
+        if a.shape() == b.shape() {
+            let av = self.placed(op, a)?;
+            let bv = self.placed(op, b)?;
+            let gv = self.placed(op, grad_output)?;
+            let mut out = self.pointwise(op, &GEN_SUB_BWD, &[&av, &bv, &gv], 2, &[])?;
+            let gb = out.pop().ok_or_else(|| shape(op, "no output"))?;
+            let ga = out.pop().ok_or_else(|| shape(op, "no output"))?;
+            Ok((ga, gb))
+        } else {
+            let _ = self.placed(op, a)?;
+            let _ = self.placed(op, b)?;
+            let _ = self.placed(op, grad_output)?;
+            let ga = self.reduce_to_shape(op, grad_output, a.shape())?;
+            let neg_g = self.scale_forward_impl(grad_output, -1.0)?;
+            let gb = self.reduce_to_shape(op, &neg_g, b.shape())?;
+            Ok((ga, gb))
+        }
     }
 
     pub(super) fn div_forward_impl(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
         let op = DIV_F;
-        div_forward_dims(a, b)?;
-        let av = self.placed(op, a)?;
-        let bv = self.placed(op, b)?;
-        let mut out = self.pointwise(op, &GEN_DIV_FWD, &[&av, &bv], 1, &[])?;
-        out.pop().ok_or_else(|| shape(op, "no output"))
+        let dims = div_forward_dims(a, b)?;
+        if a.dtype() == DType::F32
+            && b.dtype() == DType::F32
+            && a.shape() == b.shape()
+            && a.is_contiguous()?
+            && b.is_contiguous()?
+        {
+            let av = self.placed(op, a)?;
+            let bv = self.placed(op, b)?;
+            let mut out = self.pointwise(op, &GEN_DIV_FWD, &[&av, &bv], 1, &[])?;
+            out.pop().ok_or_else(|| shape(op, "no output"))
+        } else {
+            self.strided_binary_impl(op, &dims, a, b, BIN_DIV)
+        }
     }
 
     pub(super) fn div_backward_impl(
@@ -363,13 +393,29 @@ impl WgpuBackend {
     ) -> Result<(Tensor, Tensor), OjasError> {
         let op = DIV_B;
         div_backward_dims(a, b, grad_output)?;
-        let av = self.placed(op, a)?;
-        let bv = self.placed(op, b)?;
-        let gv = self.placed(op, grad_output)?;
-        let mut out = self.pointwise(op, &GEN_DIV_BWD, &[&av, &bv, &gv], 2, &[])?;
-        let gb = out.pop().ok_or_else(|| shape(op, "no output"))?;
-        let ga = out.pop().ok_or_else(|| shape(op, "no output"))?;
-        Ok((ga, gb))
+        if a.shape() == b.shape() {
+            let av = self.placed(op, a)?;
+            let bv = self.placed(op, b)?;
+            let gv = self.placed(op, grad_output)?;
+            let mut out = self.pointwise(op, &GEN_DIV_BWD, &[&av, &bv, &gv], 2, &[])?;
+            let gb = out.pop().ok_or_else(|| shape(op, "no output"))?;
+            let ga = out.pop().ok_or_else(|| shape(op, "no output"))?;
+            Ok((ga, gb))
+        } else {
+            let dims_g = div_forward_dims(grad_output, b)?;
+            let da_full = self.strided_binary_impl(op, &dims_g, grad_output, b, BIN_DIV)?;
+            let b_sq_dims = div_forward_dims(b, b)?;
+            let b_sq = self.strided_binary_impl(op, &b_sq_dims, b, b, super::math_ops::BIN_MUL)?;
+            let neg_g = self.scale_forward_impl(grad_output, -1.0)?;
+            let ga_num_dims = div_forward_dims(&neg_g, a)?;
+            let ga_num =
+                self.strided_binary_impl(op, &ga_num_dims, &neg_g, a, super::math_ops::BIN_MUL)?;
+            let db_dims = div_forward_dims(&ga_num, &b_sq)?;
+            let db_full = self.strided_binary_impl(op, &db_dims, &ga_num, &b_sq, BIN_DIV)?;
+            let ga = self.reduce_to_shape(op, &da_full, a.shape())?;
+            let gb = self.reduce_to_shape(op, &db_full, b.shape())?;
+            Ok((ga, gb))
+        }
     }
 
     pub(super) fn pow_forward_impl(
@@ -379,9 +425,14 @@ impl WgpuBackend {
     ) -> Result<Tensor, OjasError> {
         let op = POW_F;
         pow_forward_dims(input, exponent)?;
-        let xv = self.placed(op, input)?;
-        let mut out = self.pointwise(op, &GEN_POW_FWD, &[&xv], 1, &[exponent.to_bits()])?;
-        out.pop().ok_or_else(|| shape(op, "no output"))
+        if input.dtype() == DType::F32 && input.is_contiguous()? {
+            let xv = self.placed(op, input)?;
+            let mut out = self.pointwise(op, &GEN_POW_FWD, &[&xv], 1, &[exponent.to_bits()])?;
+            out.pop().ok_or_else(|| shape(op, "no output"))
+        } else {
+            let dims = strided_unary_dims(op.name(), input)?;
+            self.strided_unary_impl(op, &dims, input, UNARY_POW, exponent.to_bits())
+        }
     }
 
     pub(super) fn pow_backward_impl(
@@ -401,9 +452,14 @@ impl WgpuBackend {
     pub(super) fn sqrt_forward_impl(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         let op = SQRT_F;
         sqrt_forward_dims(input)?;
-        let xv = self.placed(op, input)?;
-        let mut out = self.pointwise(op, &GEN_SQRT_FWD, &[&xv], 1, &[])?;
-        out.pop().ok_or_else(|| shape(op, "no output"))
+        if input.dtype() == DType::F32 && input.is_contiguous()? {
+            let xv = self.placed(op, input)?;
+            let mut out = self.pointwise(op, &GEN_SQRT_FWD, &[&xv], 1, &[])?;
+            out.pop().ok_or_else(|| shape(op, "no output"))
+        } else {
+            let dims = strided_unary_dims(op.name(), input)?;
+            self.strided_unary_impl(op, &dims, input, UNARY_SQRT, 0)
+        }
     }
 
     pub(super) fn sqrt_backward_impl(
@@ -422,9 +478,14 @@ impl WgpuBackend {
     pub(super) fn exp_forward_impl(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         let op = EXP_F;
         exp_forward_dims(input)?;
-        let xv = self.placed(op, input)?;
-        let mut out = self.pointwise(op, &GEN_EXP_FWD, &[&xv], 1, &[])?;
-        out.pop().ok_or_else(|| shape(op, "no output"))
+        if input.dtype() == DType::F32 && input.is_contiguous()? {
+            let xv = self.placed(op, input)?;
+            let mut out = self.pointwise(op, &GEN_EXP_FWD, &[&xv], 1, &[])?;
+            out.pop().ok_or_else(|| shape(op, "no output"))
+        } else {
+            let dims = strided_unary_dims(op.name(), input)?;
+            self.strided_unary_impl(op, &dims, input, UNARY_EXP, 0)
+        }
     }
 
     pub(super) fn exp_backward_impl(
@@ -443,9 +504,14 @@ impl WgpuBackend {
     pub(super) fn log_forward_impl(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         let op = LOG_F;
         log_forward_dims(input)?;
-        let xv = self.placed(op, input)?;
-        let mut out = self.pointwise(op, &GEN_LOG_FWD, &[&xv], 1, &[])?;
-        out.pop().ok_or_else(|| shape(op, "no output"))
+        if input.dtype() == DType::F32 && input.is_contiguous()? {
+            let xv = self.placed(op, input)?;
+            let mut out = self.pointwise(op, &GEN_LOG_FWD, &[&xv], 1, &[])?;
+            out.pop().ok_or_else(|| shape(op, "no output"))
+        } else {
+            let dims = strided_unary_dims(op.name(), input)?;
+            self.strided_unary_impl(op, &dims, input, UNARY_LOG, 0)
+        }
     }
 
     pub(super) fn log_backward_impl(

@@ -1310,6 +1310,11 @@ pub const AUTOCAST_DTYPE_BOUNDARY_POLICY: &[(&str, AutocastDtypeBoundary)] = &[
         AutocastDtypeBoundary::MatmulClass,
     ),
     ("kv_cache_write", AutocastDtypeBoundary::F32Boundary),
+    ("paged_kv_write", AutocastDtypeBoundary::F32Boundary),
+    (
+        "paged_kv_attention_forward",
+        AutocastDtypeBoundary::MatmulClass,
+    ),
     ("dequant_affine_bf16", AutocastDtypeBoundary::ControlOrCast),
     ("dequant_fp8_bf16", AutocastDtypeBoundary::ControlOrCast),
     ("paged_kv_cache_write", AutocastDtypeBoundary::F32Boundary),
@@ -1331,6 +1336,7 @@ pub const AUTOCAST_DTYPE_BOUNDARY_POLICY: &[(&str, AutocastDtypeBoundary)] = &[
         "linear_q_backward_input",
         AutocastDtypeBoundary::MatmulClass,
     ),
+    ("linear_quant_forward", AutocastDtypeBoundary::MatmulClass),
     ("argmax_rows", AutocastDtypeBoundary::F32Boundary),
     ("topk_rows", AutocastDtypeBoundary::F32Boundary),
     ("cast_bf16", AutocastDtypeBoundary::ControlOrCast),
@@ -4505,6 +4511,47 @@ impl<B: Backend> BackendModule for Autocast<B> {
         Ok(())
     }
 
+    fn paged_kv_write(
+        &self,
+        cache_pool: &mut Tensor,
+        src: &Tensor,
+        slot_mapping: &Tensor,
+        block_size: usize,
+        page_dtype: crate::KvPageDType,
+    ) -> Result<(), OjasError> {
+        self.pass()?;
+        let src = self.ensure_f32(src)?;
+        self.inner
+            .paged_kv_write(cache_pool, &src, slot_mapping, block_size, page_dtype)?;
+        self.wrote(cache_pool);
+        Ok(())
+    }
+
+    fn paged_kv_attention_forward(
+        &self,
+        q: &Tensor,
+        k_pool: &Tensor,
+        v_pool: &Tensor,
+        block_tables: &Tensor,
+        seq_lens: &Tensor,
+        block_size: usize,
+        page_dtype: crate::KvPageDType,
+        window: Option<usize>,
+    ) -> Result<Tensor, OjasError> {
+        let q = self.prep_keyed("paged_kv_attention_forward.q", q)?;
+        let out = self.inner.paged_kv_attention_forward(
+            &q,
+            k_pool,
+            v_pool,
+            block_tables,
+            seq_lens,
+            block_size,
+            page_dtype,
+            window,
+        )?;
+        self.emit_keyed("paged_kv_attention_forward.output", out)
+    }
+
     /// Integer codes and bf16 parameters; the output is bf16 by construction: passed through,
     /// nothing rounded.
     fn dequant_affine_bf16(
@@ -4592,6 +4639,25 @@ impl<B: Backend> BackendModule for Autocast<B> {
             .inner
             .linear_q_forward(&input, packed, scales, biases, spec)?;
         self.emit_keyed("linear_q_forward.output", out)
+    }
+
+    /// Unified quantised linear forward: `input` rounds in a bf16 region as for
+    /// [`Self::linear_forward`]; packed codes and scales/biases pass through unchanged.
+    fn linear_quant_forward(
+        &self,
+        input: &Tensor,
+        packed: &Tensor,
+        scales: Option<&Tensor>,
+        biases: Option<&Tensor>,
+        scheme: crate::QuantScheme,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Tensor, OjasError> {
+        let input = self.prep_keyed("linear_quant_forward.input", input)?;
+        let out = self
+            .inner
+            .linear_quant_forward(&input, packed, scales, biases, scheme, rows, cols)?;
+        self.emit_keyed("linear_quant_forward.output", out)
     }
 
     /// Quantised linear backward-input: `input` and `grad_output` round in a bf16 region as for
@@ -6804,6 +6870,22 @@ mod tests {
                 });
             }
             cache[..src.len()].copy_from_slice(src);
+            Ok(())
+        }
+
+        fn paged_kv_write(
+            &self,
+            cache_pool: &mut Tensor,
+            src: &Tensor,
+            _slot_mapping: &Tensor,
+            _block_size: usize,
+            _page_dtype: crate::KvPageDType,
+        ) -> Result<(), OjasError> {
+            let src = require_f32("paged_kv_write", src)?;
+            let pool = cache_pool.f32_slice_mut()?;
+            for (dst, &s) in pool.iter_mut().zip(src.iter()) {
+                *dst = s;
+            }
             Ok(())
         }
 
@@ -10006,6 +10088,10 @@ mod tests {
             "nll_loss_backward" => vec![ac.nll_loss_backward(half_a, u32_ids, None)?],
             "kv_cache_write" => {
                 ac.kv_cache_write(&mut f32_param, half_a, 0)?;
+                vec![f32_param]
+            }
+            "paged_kv_write" => {
+                ac.paged_kv_write(&mut f32_param, half_a, u32_ids, 4, crate::KvPageDType::F32)?;
                 vec![f32_param]
             }
             "paged_kv_cache_write" => {
