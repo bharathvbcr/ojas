@@ -78,6 +78,10 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: clippy (cblas feature)
         run: cargo clippy -p ojas-simd -p ojas-cpu --features cblas --all-targets -- -D warnings
+      - name: feature-matrix check (ojas-simd)
+        run: |
+          cargo check -p ojas-simd --all-features --all-targets
+          cargo check -p ojas-simd --features accelerate --all-targets
       - name: crates.io packaging dry-run
         run: ./scripts/publish_crates.sh --package-only --allow-dirty
       - name: Build libgusset.a (release, for gusset exports_match)
@@ -136,6 +140,13 @@ jobs:
           rustup default stable
       - name: clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: feature-matrix check (ojas-simd)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo check -p ojas-simd --all-features --all-targets
+          cargo test -p ojas-simd --features accelerate
+          cargo doc -p ojas-simd --no-deps --features accelerate
       - name: Build libgusset.a (release, for gusset exports_match)
         run: cargo build -p ojas-gusset-engine --release
       - name: test (release, serialized, without ojas-metal and tessl)
