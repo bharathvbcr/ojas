@@ -1673,9 +1673,8 @@ var requiredCapKeys = map[string][]string{
 	"attention":                      {"gqa_training_supported", "metal_causal_max_head_dim", "metal_general_max_head_dim", "wgpu_max_head_dim"},
 	"autocast_mode":                  {"non_exhaustive", "variants"},
 	"backends":                       {"implementations", "refusing_trait_defaults", "total_methods"},
-	"backends.implementations":       {"cpu", "metal", "wgpu"},
+	"backends.implementations":       {"cpu", "wgpu"},
 	"backends.implementations.cpu":   {"crate", "implemented", "refusing_defaults", "trait_defaults"},
-	"backends.implementations.metal": {"crate", "implemented", "refusing_defaults", "trait_defaults"},
 	"backends.implementations.wgpu":  {"crate", "implemented", "refusing_defaults", "trait_defaults"},
 	"dtype":                          {"non_exhaustive", "variants"},
 	"extensions[]":                   {"checkout_path", "declared_by", "name", "repo", "wired_in_workspace"},
@@ -1777,7 +1776,7 @@ func parseCapabilities(b []byte, name string) (*capabilitiesData, error) {
 	if c.Backends.TotalMethods <= 0 {
 		return nil, fmt.Errorf("%s: backends.total_methods must be positive", name)
 	}
-	for _, bname := range []string{"cpu", "metal", "wgpu"} {
+	for _, bname := range []string{"cpu", "wgpu"} {
 		impl, ok := c.Backends.Implementations[bname]
 		if !ok {
 			return nil, fmt.Errorf("%s: missing backend implementation %q", name, bname)

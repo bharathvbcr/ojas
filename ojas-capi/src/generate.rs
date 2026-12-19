@@ -485,12 +485,6 @@ pub fn decoder_open_request(bytes: &[u8], mut check: Check) -> Result<u32, Strin
             m.finished("decoder_open", &armed, d)
                 .map(DecoderEngine::Cpu)?
         }
-        #[cfg(target_os = "macos")]
-        Engine::Metal(m) => {
-            let d = open_decoder_on(m, capacity).map_err(|e| armed.report("decoder_open", &e));
-            m.finished("decoder_open", &armed, d)
-                .map(DecoderEngine::Metal)?
-        }
         Engine::Wgpu(m) => {
             let d = open_decoder_on(m, capacity).map_err(|e| armed.report("decoder_open", &e));
             m.finished("decoder_open", &armed, d)

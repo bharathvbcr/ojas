@@ -12,5 +12,4 @@ description = "Dev-only helpers shared by ojas test binaries: counting allocator
 [dev-dependencies]
 ojas-core = { path = "../ojas-core" }
 ojas-cpu = { path = "../ojas-cpu" }
-ojas-metal = { path = "../ojas-metal" }
 ojas-wgpu = { path = "../ojas-wgpu" }
