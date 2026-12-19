@@ -147,11 +147,24 @@ fn a_non_contiguous_operand_is_refused_not_read_in_storage_order() {
     );
     // The transpose as a view: shape [4, 3], element strides [1, 4].
     let tr = base.view(&[4, 3], &[1, 4], 0).unwrap();
+    let mut tr_logical = Vec::with_capacity(12);
+    for r in 0..4 {
+        for c in 0..3 {
+            tr_logical.push((c * 4 + r) as f32 * 0.1);
+        }
+    }
+    let tr_contig = t(&tr_logical, &[4, 3]);
     let w3 = t(&[1.0; 3], &[3]);
     assert_shape(cpu.layer_norm_forward(&tr, &w3, &w3, 1e-5));
-    assert_shape(cpu.gelu_erf_forward(&tr));
+    assert_eq!(
+        bits(&v(&cpu.gelu_erf_forward(&tr).unwrap())),
+        bits(&v(&cpu.gelu_erf_forward(&tr_contig).unwrap()))
+    );
     assert_shape(cpu.softmax_forward(&tr));
-    assert_shape(cpu.scale_forward(&tr, 2.0));
+    assert_eq!(
+        bits(&v(&cpu.scale_forward(&tr, 2.0).unwrap())),
+        bits(&v(&cpu.scale_forward(&tr_contig, 2.0).unwrap()))
+    );
     assert_shape(cpu.broadcast_add_forward(&tr, &w3));
     assert_shape(cpu.broadcast_mul_forward(&w3, &tr));
     assert_shape(cpu.linear_bias_forward(&tr, &t(&[1.0; 6], &[2, 3]), &t(&[0.0; 2], &[2])));

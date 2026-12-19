@@ -1220,3 +1220,255 @@ pub(crate) fn paged_attention_forward(
     }
     Ok(out)
 }
+
+/// [`ojas_core::BackendModule::paged_kv_write`] on the CPU: all-or-nothing.
+///
+/// Supports `F32`, `Bf16`, and `Q8` page pools. Every check (shapes, finite `src`, in-bounds
+/// `slot_mapping`, unique writable `cache_pool`) completes before mutating the pool.
+pub(crate) fn paged_kv_write(
+    op: &'static str,
+    cache_pool: &mut Tensor,
+    src: &Tensor,
+    slot_mapping: &Tensor,
+    block_size: usize,
+    page_dtype: ojas_core::KvPageDType,
+) -> Result<(), OjasError> {
+    let dims = ojas_core::shapes::paged_kv_write_dims(
+        cache_pool,
+        src,
+        slot_mapping,
+        block_size,
+        page_dtype,
+    )?;
+    check_f32(op, src)?;
+    let slots = slot_mapping.u32_slice()?;
+    let total_slots = dims
+        .num_blocks
+        .checked_mul(dims.block_size)
+        .ok_or_else(|| OjasError::OutOfRange {
+            op,
+            detail: "num_blocks * block_size overflows usize".to_string(),
+        })?;
+    for (idx, &slot) in slots.iter().enumerate() {
+        if (slot as usize) >= total_slots {
+            return Err(OjasError::OutOfRange {
+                op,
+                detail: format!("slot_mapping[{idx}] = {slot} >= total_slots {total_slots}"),
+            });
+        }
+    }
+    let src_vals = src.f32_slice()?;
+    let d = dims.head_dim;
+    let hkv = dims.kv_heads;
+    let last_dim = page_dtype.last_dim(d);
+    let slot_stride = hkv * last_dim;
+    let src_token_stride = hkv * d;
+
+    match page_dtype {
+        ojas_core::KvPageDType::F32 => {
+            let len = cache_pool.num_elements()?;
+            cache_pool.ensure_writable_f32(len)?;
+            let dst = cache_pool.f32_slice_mut()?;
+            for (n, &slot) in slots.iter().enumerate() {
+                let dst_base = (slot as usize) * slot_stride;
+                let src_base = n * src_token_stride;
+                dst[dst_base..dst_base + src_token_stride]
+                    .copy_from_slice(&src_vals[src_base..src_base + src_token_stride]);
+            }
+        }
+        ojas_core::KvPageDType::Bf16 => {
+            let dst = cache_pool.bf16_slice_mut()?;
+            for (n, &slot) in slots.iter().enumerate() {
+                let dst_base = (slot as usize) * slot_stride;
+                let src_base = n * src_token_stride;
+                for i in 0..src_token_stride {
+                    dst[dst_base + i] = ojas_core::f32_to_bf16(src_vals[src_base + i]);
+                }
+            }
+        }
+        ojas_core::KvPageDType::Q8 => {
+            let dst = cache_pool.u32_slice_mut()?;
+            for (n, &slot) in slots.iter().enumerate() {
+                let slot_base = (slot as usize) * slot_stride;
+                let src_tok = n * src_token_stride;
+                for h in 0..hkv {
+                    let src_head = &src_vals[src_tok + h * d..src_tok + (h + 1) * d];
+                    let dst_head =
+                        &mut dst[slot_base + h * last_dim..slot_base + (h + 1) * last_dim];
+                    ojas_core::pack_q8_head(src_head, dst_head);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Deterministic `Numerics::Exact` [`ojas_core::BackendModule::paged_kv_attention_forward`] on CPU.
+///
+/// For `F32` pages, produces bit-identical output to `cached_attention_forward` because every
+/// query scores and mixes keys in ascending chronological order `start..=pos` using the same
+/// `softmax_range` and `sdpa_scale`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paged_kv_attention_forward(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    [q, k_pool, v_pool, block_tables, seq_lens]: [&Tensor; 5],
+    block_size: usize,
+    page_dtype: ojas_core::KvPageDType,
+    window: Option<usize>,
+) -> Result<Tensor, OjasError> {
+    let dims = ojas_core::shapes::paged_kv_attention_dims(
+        q,
+        k_pool,
+        v_pool,
+        block_tables,
+        seq_lens,
+        block_size,
+        page_dtype,
+        window,
+    )?;
+    check_f32(op, q)?;
+    let q_vals = q.f32_slice()?;
+    let bt_vals = block_tables.u32_slice()?;
+    let sl_vals = seq_lens.u32_slice()?;
+
+    // Validate seq_lens and referenced physical block indices before allocating output.
+    for (b, &sl_u32) in sl_vals.iter().enumerate() {
+        let sl = sl_u32 as usize;
+        if sl < dims.tq {
+            return Err(OjasError::OutOfRange {
+                op,
+                detail: format!("seq_lens[{b}] = {sl} < tq {}", dims.tq),
+            });
+        }
+        let blocks_needed = sl.div_ceil(dims.block_size);
+        if blocks_needed > dims.max_blocks_per_seq {
+            return Err(OjasError::OutOfRange {
+                op,
+                detail: format!(
+                    "seq_lens[{b}] = {sl} needs {blocks_needed} blocks > max_blocks_per_seq {}",
+                    dims.max_blocks_per_seq
+                ),
+            });
+        }
+        for lb in 0..blocks_needed {
+            let phys = bt_vals[b * dims.max_blocks_per_seq + lb] as usize;
+            if phys >= dims.num_blocks {
+                return Err(OjasError::OutOfRange {
+                    op,
+                    detail: format!(
+                        "block_tables[{b}, {lb}] = {phys} >= num_blocks {}",
+                        dims.num_blocks
+                    ),
+                });
+            }
+        }
+    }
+
+    let scale = sdpa_scale(
+        u32::try_from(dims.head_dim).map_err(|_| OjasError::OutOfRange {
+            op,
+            detail: format!("head dim {} does not fit in u32", dims.head_dim),
+        })?,
+    )?;
+    let out_len = product(op, &[dims.batch, dims.tq, dims.heads, dims.head_dim])?;
+    let group = dims.heads / dims.kv_heads;
+    let d = dims.head_dim;
+    let hkv = dims.kv_heads;
+    let last_dim = page_dtype.last_dim(d);
+    let slot_stride = hkv * last_dim;
+
+    // Helper to read a single (slot, kv_head) vector into `dst[0..d]` and check finiteness.
+    let read_head =
+        |pool: &Tensor, slot: usize, kv_h: usize, dst: &mut [f32]| -> Result<(), OjasError> {
+            let base = slot * slot_stride + kv_h * last_dim;
+            match page_dtype {
+                ojas_core::KvPageDType::F32 => {
+                    let s = pool.f32_slice()?;
+                    let row = &s[base..base + d];
+                    if !all_finite(row) {
+                        return Err(nonfinite(op));
+                    }
+                    dst.copy_from_slice(row);
+                }
+                ojas_core::KvPageDType::Bf16 => {
+                    let s = pool.bf16_slice()?;
+                    for (o, &bits) in dst.iter_mut().zip(&s[base..base + d]) {
+                        let v = ojas_core::bf16_to_f32(bits);
+                        if !v.is_finite() {
+                            return Err(nonfinite(op));
+                        }
+                        *o = v;
+                    }
+                }
+                ojas_core::KvPageDType::Q8 => {
+                    let s = pool.u32_slice()?;
+                    let sc = f32::from_bits(s[base]);
+                    if !sc.is_finite() {
+                        return Err(nonfinite(op));
+                    }
+                    ojas_core::unpack_q8_head(&s[base..base + last_dim], dst);
+                }
+            }
+            Ok(())
+        };
+
+    fill_out(op, budget, exec, q.shape(), |out| {
+        if out.len() != out_len {
+            return Err(shape(
+                op,
+                format!("paged attention output {} != {out_len}", out.len()),
+            ));
+        }
+        let mut k_buf = vec![0.0f32; d];
+        let mut v_buf = vec![0.0f32; d];
+        for b in 0..dims.batch {
+            let sl = sl_vals[b] as usize;
+            let mut scores = vec![0.0f32; sl];
+            let mut probs = vec![0.0f32; sl];
+            for h in 0..dims.heads {
+                let kv_h = h / group;
+                for i in 0..dims.tq {
+                    let pos = sl - dims.tq + i;
+                    let start = match dims.window {
+                        Some(w) if w <= pos => pos + 1 - w,
+                        _ => 0,
+                    };
+                    let n = pos + 1 - start;
+                    let q_off = ((b * dims.tq + i) * dims.heads + h) * d;
+                    let q_row = &q_vals[q_off..q_off + d];
+                    for (idx, j) in (start..=pos).enumerate() {
+                        let phys =
+                            bt_vals[b * dims.max_blocks_per_seq + j / dims.block_size] as usize;
+                        let slot = phys * dims.block_size + (j % dims.block_size);
+                        read_head(k_pool, slot, kv_h, &mut k_buf)?;
+                        let mut dot = 0.0f32;
+                        for k in 0..d {
+                            dot += q_row[k] * k_buf[k];
+                        }
+                        let s = dot * scale;
+                        if !s.is_finite() {
+                            return Err(nonfinite(op));
+                        }
+                        scores[idx] = s;
+                    }
+                    softmax_range(op, &scores, &mut probs, 0..n)?;
+                    let out_row = &mut out[q_off..q_off + d];
+                    out_row.fill(0.0);
+                    for (idx, j) in (start..=pos).enumerate() {
+                        let phys =
+                            bt_vals[b * dims.max_blocks_per_seq + j / dims.block_size] as usize;
+                        let slot = phys * dims.block_size + (j % dims.block_size);
+                        read_head(v_pool, slot, kv_h, &mut v_buf)?;
+                        let p = probs[idx];
+                        for k in 0..d {
+                            out_row[k] += p * v_buf[k];
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
+}
