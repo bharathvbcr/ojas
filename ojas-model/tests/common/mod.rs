@@ -235,6 +235,24 @@ impl BackendModule for Resident {
         const OP: &str = "linear_forward";
         self.d(self.cpu.linear_forward(&self.h(OP, x)?, &self.h(OP, w)?)?)
     }
+    fn swiglu_forward(&self, gate: &Tensor, up: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "swiglu_forward";
+        self.d(self
+            .cpu
+            .swiglu_forward(&self.h(OP, gate)?, &self.h(OP, up)?)?)
+    }
+    fn swiglu_backward(
+        &self,
+        gate: &Tensor,
+        up: &Tensor,
+        g: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        const OP: &str = "swiglu_backward";
+        let (gg, gu) =
+            self.cpu
+                .swiglu_backward(&self.h(OP, gate)?, &self.h(OP, up)?, &self.h(OP, g)?)?;
+        Ok((self.d(gg)?, self.d(gu)?))
+    }
     fn linear_backward(
         &self,
         x: &Tensor,

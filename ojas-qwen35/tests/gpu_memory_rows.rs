@@ -548,7 +548,10 @@ fn bind_linear_dw(
             }
             (MixerParams::Attention(b), MixerParams::Attention(s)) => {
                 b.wq = leaf(&s.wq)?;
-                b.wgate = leaf(&s.wgate)?;
+                b.wgate = match &s.wgate {
+                    Some(g) => Some(leaf(g)?),
+                    None => None,
+                };
                 b.wk = leaf(&s.wk)?;
                 b.wv = leaf(&s.wv)?;
                 b.wo = leaf(&s.wo)?;
