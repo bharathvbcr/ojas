@@ -326,10 +326,10 @@
 <p>These numbers are generated from <a href="https://github.com/bharathvbcr/ojas/blob/main/docs/data/test-runs.json" rel="noopener"><code>docs/data/test-runs.json</code></a> by <code>go run scripts/sitegen/main.go</code>; edit that file after a run, not this page. Earlier runs, with their per-crate tables and what changed in each, are in <a href="status-archive-2026-10-05.html">status-archive-2026-10-05.md</a>.</p>
 <hr>
 <h2 id="in-process-go-client-test-suite">In-Process Go Client Test Suite <a class="anchor" href="#in-process-go-client-test-suite" aria-label="Link to this section">#</a></h2>
-<p><strong>Verified.</strong> <code>cargo build -p ojas-gusset-engine</code> then:</p>
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>cd go &amp;&amp; PKG_CONFIG_PATH=&#34;$PWD&#34; go test -a -tags gusset_pkgconfig -count=1 -timeout 15m ./...</code></pre></div>
+<p><strong>Verified.</strong> <code>make -C go test</code> (or <code>cargo build -p ojas-gusset-engine</code>, then):</p>
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>cd go &amp;&amp; ./gen-pkgconfig.sh &amp;&amp; PKG_CONFIG_PATH=&#34;$PWD/.pkgconfig/$(uname -s | tr &#39;[:upper:]&#39; &#39;[:lower:]&#39;)-debug&#34; go test -a -tags gusset_pkgconfig -count=1 -timeout 15m ./...</code></pre></div>
 <p>Exited 0 with <strong>55 tests passed</strong> in the run of 2026-12-05.</p>
-<aside class="alert alert-caution"><p class="alert-title">Caution</p><p>The <code>-a</code> flag is required because Go&#39;s build cache does not track changes to external archives like <code>libgusset.a</code>. <code>go/gusset.pc</code> links Apple frameworks (<code>-framework Accelerate</code>, <code>-framework Metal</code>); on Linux machines point <code>PKG_CONFIG_PATH</code> to <code>go/linux</code>.</p>
+<aside class="alert alert-caution"><p class="alert-title">Caution</p><p>The <code>-a</code> flag is required because Go&#39;s build cache does not track changes to external archives like <code>libgusset.a</code>. <code>go/gen-pkgconfig.sh</code> selects macOS Apple frameworks or Linux glibc libraries automatically.</p>
 </aside>
 <hr>
 <h2 id="component-implementation-status">Component Implementation Status <a class="anchor" href="#component-implementation-status" aria-label="Link to this section">#</a></h2>

@@ -19,10 +19,11 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{mpsc, Arc};
 use std::thread;
 
-use ojas_core::backend_contract::{sdpa_scale, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS};
+use ojas_core::backend_contract::{
+    cached_attention_partial_elems, sdpa_scale, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS,
+};
 use ojas_core::{Budget, OjasError};
 use tessl::dispatch::{self, set_f32, set_gpu_buf_offset, set_u32, Binder};
-use tessl::embedgemma2::{encoder_attn, EncoderAttnDims};
 use tessl::gdn_train::{
     gdn_train_backward, gdn_train_forward, gdn_train_forward_transient_bytes, GdnTrainDims,
     GdnTrainGrads, GdnTrainInputs, GdnTrainWorkspace, GDN_TRAIN_DK,
@@ -44,10 +45,10 @@ use crate::link::DequantFail;
 use crate::link::{
     cached_attn_origin, cached_attn_part, cached_attn_splits, copied_at, device_lost, metal_err,
     norm_chunks, record_process_memory, reduce_groups, rms_w_chunks, Arg, AttnExtra, AttnGeom,
-    BilinearGeom, CancelState, Cmd, Conv1dGeom, ConvGeom, DeviceInfo, EmbedRows, EncAttnGeom,
-    FoldBox, GdnArgs, GroupNormGeom, Lane, LceGeom, LendArg, LendOutcome, MetalDeviceLease, Msg,
-    NewBuf, ReadAs, Reply, Res, RmsSide, RopeMode, RunBox, SdpaGeom, SourceBox, SourceOutcome,
-    UploadRoute, Wait, Waits, SQ_OUT_WORDS,
+    BilinearGeom, CancelState, Cmd, Conv1dGeom, ConvGeom, DeviceInfo, EmbedRows, FoldBox, GdnArgs,
+    GroupNormGeom, KvDtype, Lane, LceGeom, LendArg, LendOutcome, MetalDeviceLease, Msg, NewBuf,
+    ReadAs, Reply, Res, RmsSide, RopeMode, RunBox, SdpaGeom, SourceBox, SourceOutcome, UploadRoute,
+    Wait, Waits, SQ_OUT_WORDS,
 };
 use crate::permute::{self, Plan};
 
@@ -203,8 +204,6 @@ fn ws_limit_of(ws: u64) -> Option<u64> {
 /// The forward kernel's key tile is wider (`ATT_FWD_BK`); its grid is
 /// still one threadgroup per query block.
 const ATTN_THREADS: usize = 128;
-/// Query rows of one `ojas_xattn_part_dD` threadgroup (`XA_ROWS` in the kernel).
-const XA_ROWS: usize = 128;
 /// Threads of one GroupNorm threadgroup (`GN_THREADS` in the kernel).
 const GN_THREADS: usize = 256;
 const ATTN_ROWS: usize = 32;
@@ -242,12 +241,18 @@ const KERNELS: &[&str] = &[
     "ojas_acc_check",
     "ojas_acc_apply",
     "ojas_kv_write",
+    "tessl_kv_write_typed",
     "ojas_lce_stats",
     "ojas_lce_loss",
     "ojas_lce_grad",
     "ojas_add_into",
     "ojas_cached_attn",
+    "tessl_cached_attn_typed",
     "ojas_cached_attn_merge",
+    "tessl_kv_attn_merge",
+    "tessl_paged_kv_check",
+    "tessl_paged_kv_write",
+    "tessl_paged_attn",
     "ojas_permute",
     "ojas_permute_runs",
     "ojas_permute_tile",
@@ -271,6 +276,7 @@ const KERNELS: &[&str] = &[
     "ojas_loss_finish",
     "ojas_loss_bwd",
     "ojas_check_finite_bf16",
+    "tessl_check_finite_fp8",
     "ojas_f32_to_bf16",
     "ojas_silu_fwd",
     "ojas_silu_bwd",
@@ -315,33 +321,11 @@ const KERNELS: &[&str] = &[
     "ojas_rms_bwd_rows",
     "ojas_rms_bwd_w_part",
     "ojas_rms_bwd_w_sum",
-    "ojas_attn_fwd_d16",
-    "ojas_attn_fwd_d32",
-    "ojas_attn_fwd_d64",
-    "ojas_attn_fwd_d128",
-    "ojas_attn_bwd_dr",
-    "ojas_attn_bwd_dq_d16",
-    "ojas_attn_bwd_dq_d32",
-    "ojas_attn_bwd_dq_d64",
-    "ojas_attn_bwd_dkv_d16",
-    "ojas_attn_bwd_dkv_d32",
-    "ojas_attn_bwd_dkv_d64",
-    "ojas_attn_bwd_dq_d128",
-    "ojas_attn_bwd_dkv_d128",
-    "ojas_attn_fwd_d256",
-    "ojas_attn_fwd_d512",
     "ojas_attn_fwd_bf16",
+    "ojas_attn_splitk_combine",
     "ojas_bias_rows",
     "ojas_attn_gen_fwd",
     "ojas_im2col",
-    "ojas_xattn_part_d16",
-    "ojas_xattn_combine_d16",
-    "ojas_xattn_part_d32",
-    "ojas_xattn_combine_d32",
-    "ojas_xattn_part_d16_bf16",
-    "ojas_xattn_combine_d16_bf16",
-    "ojas_xattn_part_d32_bf16",
-    "ojas_xattn_combine_d32_bf16",
     "ojas_conv_nchw",
     "ojas_bilinear",
     "ojas_max_pool2d_fwd",
@@ -410,15 +394,53 @@ const KERNELS: &[&str] = &[
     "ojas_gen_nll_loss_fwd_partial",
     "ojas_gen_nll_loss_bwd",
     "ojas_dwconv",
-    "ojas_pad_q",
     "ojas_convt_nchw",
-    "ojas_attn_bwd_dq_d256",
-    "ojas_attn_bwd_dkv_d256",
     "ojas_per_head_gate_fwd",
     "ojas_per_head_gate_bwd",
     "ojas_per_head_gate_scale",
     "ojas_per_head_gate_bwd_saved",
     "ojas_per_head_gate_dbias",
+    "ojas_gemm_bf16_accum",
+    "ojas_ln_fwd",
+    "ojas_gated_rms_fwd",
+    "ojas_gated_rms_bwd_part",
+    "ojas_conv1d_silu_fwd",
+    "ojas_conv1d_silu_bwd_dx",
+    "ojas_conv1d_silu_bwd_dw",
+    "ojas_linear_q_fwd_exact",
+    "ojas_linear_q_fwd_gemv",
+    "ojas_linear_q_fwd_tiled",
+    "ojas_linear_q_bwd_exact",
+    "ojas_linear_q_bwd_tiled",
+];
+
+/// Unified TensorOps attention forward kernels specialized via function constants
+/// `(ATTN_FC_SPLITK=0, ATTN_FC_MASK_MODE=1, ATTN_FC_INPUT_DTYPE=2, ATTN_FC_HAS_BIAS=3)`.
+/// Default causal f32 specialization is verified at startup; all other
+/// combinations compile lazily on first dispatch.
+const ATTN_FWD_FC_KERNELS: &[&str] = &[
+    "ojas_attn_fwd_d16",
+    "ojas_attn_fwd_d32",
+    "ojas_attn_fwd_d64",
+    "ojas_attn_fwd_d128",
+    "ojas_attn_fwd_d256",
+    "ojas_attn_fwd_d512",
+];
+
+/// Attention backward kernels specialized via function constant
+/// `ATTN_BWD_FC_INPUT_DTYPE=4` (`0 = float`, `1 = bfloat`).
+const ATTN_BWD_FC_KERNELS: &[&str] = &[
+    "ojas_attn_bwd_dr",
+    "ojas_attn_bwd_dq_d16",
+    "ojas_attn_bwd_dq_d32",
+    "ojas_attn_bwd_dq_d64",
+    "ojas_attn_bwd_dq_d128",
+    "ojas_attn_bwd_dq_d256",
+    "ojas_attn_bwd_dkv_d16",
+    "ojas_attn_bwd_dkv_d32",
+    "ojas_attn_bwd_dkv_d64",
+    "ojas_attn_bwd_dkv_d128",
+    "ojas_attn_bwd_dkv_d256",
     "ojas_attn_gen_bwd_dq_d16",
     "ojas_attn_gen_bwd_dq_d32",
     "ojas_attn_gen_bwd_dq_d64",
@@ -434,18 +456,6 @@ const KERNELS: &[&str] = &[
     "ojas_attn_gen_bwd_dbias_d64",
     "ojas_attn_gen_bwd_dbias_d128",
     "ojas_attn_gen_bwd_dbias_d256",
-    "ojas_gemm_bf16_accum",
-    "ojas_ln_fwd",
-    "ojas_gated_rms_fwd",
-    "ojas_gated_rms_bwd_part",
-    "ojas_conv1d_silu_fwd",
-    "ojas_conv1d_silu_bwd_dx",
-    "ojas_conv1d_silu_bwd_dw",
-    "ojas_linear_q_fwd_exact",
-    "ojas_linear_q_fwd_gemv",
-    "ojas_linear_q_fwd_tiled",
-    "ojas_linear_q_bwd_exact",
-    "ojas_linear_q_bwd_tiled",
 ];
 
 /// tessl's dims for a dense GDN call (one key head per value head).
@@ -579,6 +589,17 @@ struct Half {
     base: usize,
     first: usize,
     n: usize,
+}
+
+/// A contiguous typed KV window (`F32`, `Bf16`, or `Fp8E4M3`): `n` elements of
+/// `dtype` from element `first` of a 4-byte-aligned binding at byte `base`.
+#[derive(Clone)]
+struct TypedView {
+    buf: GpuBuffer,
+    base: usize,
+    first: usize,
+    n: usize,
+    dtype: KvDtype,
 }
 
 fn bind(b: &mut Binder<'_>, v: &V, index: usize) {
@@ -866,6 +887,14 @@ impl Worker {
         }
         for name in spatial_bwd::KERNELS {
             rt.pipeline(name).map_err(metal_err)?;
+        }
+        for name in ATTN_FWD_FC_KERNELS {
+            rt.pipeline_with_u32_constants(name, &[(0, 0), (1, 1), (2, 0), (3, 0)])
+                .map_err(metal_err)?;
+        }
+        for name in ATTN_BWD_FC_KERNELS {
+            rt.pipeline_with_u32_constants(name, &[(4, 0)])
+                .map_err(metal_err)?;
         }
         let slab = rt
             .alloc_internal_buffer(SLAB_SLOTS * ST_BYTES)
@@ -1503,6 +1532,59 @@ impl Worker {
         })
     }
 
+    /// View an attention input operand (`q`, `k`, `v`, or `gy`): when `bf16`
+    /// is true, validates 2-byte sizing and 4-byte base alignment via
+    /// [`Self::half_view`] and returns a `V` with element count `n` and byte
+    /// offset `off`.
+    pub(super) fn attn_in_view(&self, a: Arg, bf16: bool) -> Res<V> {
+        if bf16 {
+            let h = self.half_view(a)?;
+            if h.first != 0 {
+                return Err(metal_err(format!(
+                    "bf16 attention input at byte offset {} is not 4-byte aligned",
+                    a.off
+                )));
+            }
+            Ok(V {
+                buf: h.buf,
+                off: h.base,
+                n: h.n,
+            })
+        } else {
+            self.view(a)
+        }
+    }
+
+    /// A typed KV window of `a` (`a.n` elements of `dtype` from byte `a.off`).
+    fn typed_view(&self, a: Arg, dtype: KvDtype) -> Res<TypedView> {
+        let elem = dtype.elem_bytes();
+        let buf = self
+            .bufs
+            .get(&a.id)
+            .cloned()
+            .ok_or_else(|| metal_err(format!("unknown device buffer {}", a.id)))?;
+        let end =
+            a.n.checked_mul(elem)
+                .and_then(|b| b.checked_add(a.off))
+                .ok_or_else(|| metal_err("device window overflows"))?;
+        if !a.off.is_multiple_of(elem) || end > buf.nbytes() {
+            return Err(metal_err(format!(
+                "{dtype:?} window [{}, {end}) does not fit device buffer {} of {} bytes",
+                a.off,
+                a.id,
+                buf.nbytes()
+            )));
+        }
+        let base = a.off & !3;
+        Ok(TypedView {
+            buf,
+            base,
+            first: (a.off - base) / elem,
+            n: a.n,
+            dtype,
+        })
+    }
+
     /// A byte window of `a` (`a.n` 1-byte elements from byte `a.off`).
     fn byte_view(&self, a: Arg) -> Res<V> {
         let buf = self
@@ -1767,6 +1849,23 @@ impl Worker {
         dispatch::dispatch_2d_tg(&self.rt, &p, gx, gy, threads, f).map_err(metal_err)
     }
 
+    fn ktg_fc(
+        &self,
+        name: &str,
+        constants: &[(usize, u32)],
+        gx: usize,
+        gy: usize,
+        threads: usize,
+        f: impl FnOnce(&mut Binder<'_>),
+    ) -> Res<()> {
+        let p = self
+            .rt
+            .pipeline_with_u32_constants(name, constants)
+            .map_err(metal_err)?;
+        self.waits.note_kernel(name);
+        dispatch::dispatch_2d_tg(&self.rt, &p, gx, gy, threads, f).map_err(metal_err)
+    }
+
     /// The next status slot, recorded for `op` in recording order. Its
     /// words are zero (the host clears slots after each scan). A full slab
     /// forces a waited commit first; at this point every slot already taken
@@ -1861,6 +1960,30 @@ impl Worker {
         )
     }
 
+    /// [`Self::check`] of a typed KV window (`F32`, `Bf16`, or `Fp8E4M3`).
+    fn check_typed(&self, st: &St, v: &TypedView, word: u32) -> Res<()> {
+        let (n, first) = (u32_of(v.n)?, u32_of(v.first)?);
+        let kernel = match v.dtype {
+            KvDtype::F32 => {
+                return self.k1("ojas_check_finite", v.n.div_ceil(CHECK_PER_THREAD), |b| {
+                    set_gpu_buf_offset(b, &v.buf, v.base, 0);
+                    bind_st(b, st, 1);
+                    set_u32(b, n, 2);
+                    set_u32(b, word, 3);
+                });
+            }
+            KvDtype::Bf16 => "ojas_check_finite_bf16",
+            KvDtype::Fp8E4M3 => "tessl_check_finite_fp8",
+        };
+        self.k1(kernel, v.n.div_ceil(CHECK_PER_THREAD), |b| {
+            set_gpu_buf_offset(b, &v.buf, v.base, 0);
+            bind_st(b, st, 1);
+            set_u32(b, n, 2);
+            set_u32(b, word, 3);
+            set_u32(b, first, 4);
+        })
+    }
+
     /// Whether window `a` of `elem`-byte elements lies inside a range of its
     /// buffer already known finite and not written since: scanned by a
     /// [`Self::freeze`], or derived from such a buffer or from a dequant's output.
@@ -1891,6 +2014,29 @@ impl Worker {
             return Ok(());
         }
         self.check_half(st, h, word)
+    }
+
+    /// [`Self::check_operand`] for an attention operand that may be f32 or
+    /// 4-byte-aligned native bf16.
+    pub(super) fn check_attn_operand(
+        &self,
+        st: &St,
+        a: Arg,
+        v: &V,
+        bf16: bool,
+        word: u32,
+    ) -> Res<()> {
+        if bf16 {
+            let h = Half {
+                buf: v.buf.clone(),
+                base: v.off,
+                first: 0,
+                n: v.n,
+            };
+            self.check_half_operand(st, a, &h, word)
+        } else {
+            self.check_operand(st, a, v, word)
+        }
     }
 
     /// Refuse a write into a frozen parameter: the mark says the buffer is
@@ -2290,14 +2436,6 @@ impl Worker {
                 bias,
                 geom,
             } => self.conv_transpose2d(op, [x, w], bias, geom),
-            Cmd::EncoderAttn {
-                op,
-                q,
-                k,
-                v,
-                lens,
-                geom,
-            } => self.encoder_attn(op, [q, k, v], lens, geom),
             Cmd::DepthwiseConv2d {
                 op,
                 x,
@@ -2554,6 +2692,13 @@ impl Worker {
                 rows,
                 cols,
             } => self.dequant_affine([packed, scales, biases], bits, group_size, [rows, cols]),
+            Cmd::DequantFp8 {
+                data,
+                scales,
+                group_size,
+                rows,
+                cols,
+            } => self.dequant_fp8(data, scales, group_size, [rows, cols]),
             Cmd::LinearQForward {
                 x,
                 packed,
@@ -2640,6 +2785,7 @@ impl Worker {
                 q,
                 k,
                 v,
+                kv_dtype,
                 batch,
                 tq,
                 heads,
@@ -2652,17 +2798,80 @@ impl Worker {
                 q,
                 k,
                 v,
+                kv_dtype,
                 [batch, tq, heads, kv_heads, d, cap, kv_len, window],
             ),
             Cmd::KvWrite {
                 cache,
                 src,
+                cache_dtype,
+                src_dtype,
                 batch,
                 tn,
                 cap,
                 row,
                 at,
-            } => self.kv_write(cache, src, batch, tn, cap, row, at),
+            } => self.kv_write(cache, src, cache_dtype, src_dtype, batch, tn, cap, row, at),
+            Cmd::PagedKvWrite {
+                pool,
+                src,
+                slot_mapping,
+                pool_dtype,
+                src_dtype,
+                num_tokens,
+                row,
+                total_slots,
+                check_slots,
+            } => self.paged_kv_write(
+                pool,
+                src,
+                slot_mapping,
+                pool_dtype,
+                src_dtype,
+                num_tokens,
+                row,
+                total_slots,
+                check_slots,
+            ),
+            Cmd::PagedAttn {
+                q,
+                k_pool,
+                v_pool,
+                block_tables,
+                context_lens,
+                query_offsets,
+                kv_dtype,
+                total_q,
+                num_seqs,
+                max_blocks_per_seq,
+                num_blocks,
+                block_size,
+                heads,
+                kv_heads,
+                d,
+                window,
+                splits,
+            } => self.paged_attn(
+                q,
+                k_pool,
+                v_pool,
+                block_tables,
+                context_lens,
+                query_offsets,
+                kv_dtype,
+                [
+                    total_q,
+                    num_seqs,
+                    max_blocks_per_seq,
+                    num_blocks,
+                    block_size,
+                    heads,
+                    kv_heads,
+                    d,
+                    window,
+                    splits,
+                ],
+            ),
             Cmd::AdamW {
                 p,
                 g,
@@ -4039,7 +4248,11 @@ impl Worker {
         let (name, threads) = self.attn_fwd_kernel(g.d)?;
         let scale = sdpa_scale(g.d)?;
         attn_plane_fits(OP, g.t, g.d)?;
-        let (qv, kv, vv) = (self.view(q)?, self.view(k)?, self.view(v)?);
+        let (qv, kv, vv) = (
+            self.attn_in_view(q, g.bf16_native)?,
+            self.attn_in_view(k, g.bf16_native)?,
+            self.attn_in_view(v, g.bf16_native)?,
+        );
         Self::sdpa_views(OP, &g, &[&qv], &[&kv, &vv], &[])?;
         let o = self.fresh(qv.n)?;
         let lse = self.fresh(g.bh as usize * g.t as usize)?;
@@ -4049,38 +4262,75 @@ impl Worker {
         // non-finite.
         if qv.n > 0 {
             let groups = (g.t as usize).div_ceil(ATTN_ROWS);
-            let bias_flags = if self.bf16_accum() { 32u32 } else { 0u32 };
-            self.ktg(&name, groups, g.bh as usize, threads, |b| {
-                bind(b, &qv, 0);
-                bind(b, &kv, 1);
-                bind(b, &vv, 2);
-                bind(b, &o, 3);
-                bind(b, &lse, 4);
-                bind_st(b, &st, 5);
-                set_u32(b, g.t, 6);
-                set_u32(b, g.d, 7);
-                set_u32(b, g.rep, 8);
-                set_u32(b, g.window, 9);
-                set_f32(b, scale, 10);
-                set_u32(b, g.t, 11);
-                set_u32(b, 0, 12);
-                bind(b, &qv, 13);
-                set_u32(b, bias_flags, 14);
-                set_u32(b, 1, 15);
-                set_u32(b, 1, 16);
-                set_u32(b, 1, 17);
-                set_u32(b, 1, 18);
-            })?;
+            if self.bf16_accum() {
+                self.ktg(&name, groups, g.bh as usize, threads, |b| {
+                    bind(b, &qv, 0);
+                    bind(b, &kv, 1);
+                    bind(b, &vv, 2);
+                    bind(b, &o, 3);
+                    bind(b, &lse, 4);
+                    bind_st(b, &st, 5);
+                    set_u32(b, g.t, 6);
+                    set_u32(b, g.d, 7);
+                    set_u32(b, g.rep, 8);
+                    set_u32(b, g.window, 9);
+                    set_f32(b, scale, 10);
+                    set_u32(b, g.t, 11);
+                    set_u32(b, 0, 12);
+                    bind(b, &qv, 13);
+                    set_u32(b, 32, 14);
+                    set_u32(b, 1, 15);
+                    set_u32(b, 1, 16);
+                    set_u32(b, 1, 17);
+                    set_u32(b, 1, 18);
+                })?;
+            } else {
+                let mask_mode = if g.window > 0 { 2u32 } else { 1u32 };
+                let fc = [
+                    (0, 0),
+                    (1, mask_mode),
+                    (2, u32::from(g.bf16_native)),
+                    (3, 0),
+                ];
+                self.ktg_fc(&name, &fc, groups, g.bh as usize, threads, |b| {
+                    bind(b, &qv, 0);
+                    bind(b, &kv, 1);
+                    bind(b, &vv, 2);
+                    bind(b, &o, 3);
+                    bind(b, &lse, 4);
+                    bind_st(b, &st, 5);
+                    set_u32(b, g.t, 6);
+                    set_u32(b, g.d, 7);
+                    set_u32(b, g.rep, 8);
+                    set_u32(b, g.window, 9);
+                    set_f32(b, scale, 10);
+                    set_u32(b, g.t, 11);
+                    set_u32(b, 1, 12);
+                    bind(b, &qv, 13);
+                    bind(b, &qv, 14);
+                    set_u32(b, 1, 15);
+                    set_u32(b, 1, 16);
+                    set_u32(b, 1, 17);
+                    set_u32(b, 1, 18);
+                    set_u32(b, 0, 19);
+                    set_u32(b, 1, 20);
+                    set_u32(b, g.t, 21);
+                    set_u32(b, g.bh, 22);
+                    bind(b, &qv, 23);
+                    set_u32(b, 1, 24);
+                    set_u32(b, 1, 25);
+                    set_u32(b, 1, 26);
+                })?;
+            }
         }
         Ok(self.keep(vec![o, lse]))
     }
 
-    /// General attention forward (`ojas_attn_gen_fwd`): bidirectional or
-    /// causal, `Tq != Tk`, an additive bias and per-batch key lengths, one
-    /// simdgroup per query row. Replies with the output and each query row's
-    /// log-sum-exp. Every operand is scanned for NaN and infinity first, as
-    /// the CPU refuses one wherever it sits; a score that overflows sets the
-    /// output word.
+    /// General attention forward: dispatches the unified TensorOps template
+    /// (`ojas_attn_fwd_d*`, with optional generic split-K reduction via
+    /// `ojas_attn_splitk_combine`) when `g.tensorops` is set and bf16
+    /// accumulation is off; falls back to `ojas_attn_gen_fwd` strictly for
+    /// non-TensorOps devices, oracle testing, or bf16 accumulation.
     #[allow(clippy::too_many_arguments)]
     fn attn_gen(
         &mut self,
@@ -4107,13 +4357,16 @@ impl Worker {
                 extra.radius, g.causal, g.window, g.has_lens, g.q_len, g.kv_len
             )));
         }
-        // The flash kernel is the tiled forward with `cross`, which is built
-        // at 512, but only `causal_sdpa_forward` dispatches it there; every
-        // general call (flash, split-K, scalar) stops at 256.
-        if g.d > ATTN_MAX_GENERAL_HEAD_DIM {
+        let use_tensorops = g.tensorops && !self.bf16_accum();
+        let max_d = if use_tensorops {
+            ATTN_MAX_HEAD_DIM
+        } else {
+            ATTN_MAX_GENERAL_HEAD_DIM
+        };
+        if g.d > max_d {
             return Err(OjasError::UnsupportedHeadDim {
                 head_dim: g.d,
-                limit: ATTN_MAX_GENERAL_HEAD_DIM,
+                limit: max_d,
             });
         }
         if g.rep == 0 || !g.bh.is_multiple_of(g.rep) {
@@ -4122,7 +4375,16 @@ impl Worker {
                 g.d, g.bh, g.rep
             )));
         }
-        let (qv, kv, vv) = (self.view(q)?, self.view(k)?, self.view(v)?);
+        if !use_tensorops && g.bf16_native {
+            return Err(metal_err(format!(
+                "{op}: native bf16 attention requires the TensorOps forward kernel"
+            )));
+        }
+        let (qv, kv, vv) = (
+            self.attn_in_view(q, g.bf16_native)?,
+            self.attn_in_view(k, g.bf16_native)?,
+            self.attn_in_view(v, g.bf16_native)?,
+        );
         let bv = bias.map(|a| self.view(a)).transpose()?;
         let lv = lens.map(|a| self.view(a)).transpose()?;
         let mv = mask.map(|a| self.byte_view(a)).transpose()?;
@@ -4146,56 +4408,29 @@ impl Worker {
             && planes.is_multiple_of(g.heads as usize);
         if !fits {
             return Err(metal_err(format!(
-                "{op}: buffers do not hold {planes} query planes of [{q_len}, {d}],                  {} kv planes of [{kv_len}, {d}] and the bias and key lengths asked for",
+                "{op}: buffers do not hold {planes} query planes of [{q_len}, {d}], \
+                 {} kv planes of [{kv_len}, {d}] and the bias and key lengths asked for",
                 planes / g.rep as usize
             )));
         }
-        let tiled = g.splits > 0;
-        // The ranges must cover every key, or some would be dropped silently.
-        let covers = u64::from(g.splits) * u64::from(g.per_split) >= u64::from(g.kv_len);
-        if tiled
-            && (g.causal
-                || g.window != 0
-                || extra.scalar_only()
-                || !matches!(g.d, 16 | 32)
-                || g.per_split == 0
-                || !covers)
-        {
-            return Err(metal_err(format!(
-                "{op}: the split-K kernel runs non-causal head dim 16 or 32 over ranges that cover every key, not causal {} window {} d {} splits {} x {} for {} keys",
-                g.causal, g.window, g.d, g.splits, g.per_split, g.kv_len
-            )));
-        }
-        // The flash kernel runs the same call split-K or scalar would, but only
-        // where the TensorOps body covers it: a head dim in
-        // `FLASH_CROSS_HEAD_DIMS` (the dispatcher's own list), non-causal, no
-        // window or key lengths, and planes the matrix-unit views address.
-        if g.flash {
-            if tiled
-                || g.causal
-                || g.window != 0
-                || extra.scalar_only()
-                || !crate::backend::FLASH_CROSS_HEAD_DIMS.contains(&g.d)
-                || g.has_lens
-                || g.kv_len == 0
-            {
+        let splitk = use_tensorops && g.splits > 0;
+        if splitk {
+            let covers = u64::from(g.splits) * u64::from(g.per_split) >= u64::from(g.kv_len);
+            if g.per_split == 0 || !covers {
                 return Err(metal_err(format!(
-                    "{op}: the flash kernel runs non-causal head dims 16, 32, 64, 128, 256 with no window or key lengths, not causal {} window {} d {} bias {} lens {} splits {}",
-                    g.causal,
-                    g.window,
-                    g.d,
-                    g.bias.is_some(),
-                    g.has_lens,
-                    g.splits
+                    "{op}: split-K ranges {} x {} do not cover {} keys",
+                    g.splits, g.per_split, g.kv_len
                 )));
             }
+        }
+        if use_tensorops {
             attn_plane_fits(op, g.q_len, g.d)?;
             attn_plane_fits(op, g.kv_len, g.d)?;
         }
         let o = self.fresh(qv.n)?;
         let lse = self.fresh(planes * q_len)?;
-        // One (m, l, acc[D]) per split and row.
-        let part = if tiled {
+        // One (m, l, acc[D]) per split and row for TensorOps split-K.
+        let part = if splitk {
             let rows = planes * q_len;
             let words = (g.splits as usize)
                 .checked_mul(rows)
@@ -4206,9 +4441,9 @@ impl Worker {
             None
         };
         let st = self.status(op)?;
-        self.check_operand(&st, q, &qv, ST_IN)?;
-        self.check_operand(&st, k, &kv, ST_IN)?;
-        self.check_operand(&st, v, &vv, ST_IN)?;
+        self.check_attn_operand(&st, q, &qv, g.bf16_native, ST_IN)?;
+        self.check_attn_operand(&st, k, &kv, g.bf16_native, ST_IN)?;
+        self.check_attn_operand(&st, v, &vv, g.bf16_native, ST_IN)?;
         if let (Some(a), Some(b)) = (bias, bv.as_ref()) {
             if extra.allow_neg_inf_bias {
                 self.check_bias_neg_inf(&st, b, ST_IN)?;
@@ -4216,88 +4451,110 @@ impl Worker {
                 self.check_operand(&st, a, b, ST_IN)?;
             }
         }
-        let bf16_flag = if self.bf16_accum() { 32u32 } else { 0u32 };
-        if g.flash {
+        if use_tensorops {
             if qv.n > 0 {
-                // One threadgroup per 32 query rows of a plane, four
-                // simdgroups, no partials: `ojas_attn_fwd_d{width}` (or the
-                // bf16 entry) with `cross`.
-                let (name, threads) = self.attn_fwd_kernel(g.d)?;
+                let width = Self::attn_width(g.d)?;
+                let threads = if width == ATTN_WIDE_WIDTH {
+                    ATTN_WIDE_THREADS
+                } else {
+                    ATTN_THREADS
+                };
+                let mask_mode = if g.has_lens || extra.dead_rows {
+                    4u32
+                } else if banded {
+                    3u32
+                } else if g.causal && g.window != 0 {
+                    2u32
+                } else if g.causal {
+                    1u32
+                } else {
+                    0u32
+                };
+                let flags = u32::from(g.causal)
+                    | (u32::from(g.bias.is_some()) << 1)
+                    | (u32::from(g.has_lens) << 2)
+                    | (u32::from(banded) << 3)
+                    | (u32::from(extra.dead_rows) << 4)
+                    | (u32::from(extra.allow_neg_inf_bias) << 6)
+                    | (u32::from(g.mask.is_some()) << 7);
+                let fc = [
+                    (0, u32::from(splitk)),
+                    (1, mask_mode),
+                    (2, u32::from(g.bf16_native)),
+                    (3, u32::from(g.bias.is_some())),
+                ];
                 let [bias_b, bias_h, bias_q] = g.bias.unwrap_or([1, 1, 1]);
-                let bias_flags = (u32::from(g.bias.is_some()) << 1) | bf16_flag;
-                let bias_buf = bv.as_ref().unwrap_or(&qv);
-                self.ktg(&name, q_len.div_ceil(ATTN_ROWS), planes, threads, |b| {
-                    bind(b, &qv, 0);
-                    bind(b, &kv, 1);
-                    bind(b, &vv, 2);
-                    bind(b, &o, 3);
-                    bind(b, &lse, 4);
-                    bind_st(b, &st, 5);
-                    set_u32(b, g.q_len, 6);
-                    set_u32(b, g.d, 7);
-                    set_u32(b, g.rep, 8);
-                    set_u32(b, 0, 9);
-                    set_f32(b, scale, 10);
-                    set_u32(b, g.kv_len, 11);
-                    set_u32(b, 1, 12);
-                    bind(b, bias_buf, 13);
-                    set_u32(b, bias_flags, 14);
-                    set_u32(b, bias_b, 15);
-                    set_u32(b, bias_h, 16);
-                    set_u32(b, bias_q, 17);
-                    set_u32(b, g.heads, 18);
-                })?;
+                let [mask_b, mask_h, mask_q] = g.mask.unwrap_or([1, 1, 1]);
+                let (bias_buf, lens_buf, mask_buf) = (
+                    bv.as_ref().unwrap_or(&qv),
+                    lv.as_ref().unwrap_or(&qv),
+                    mv.as_ref().unwrap_or(&qv),
+                );
+                let out_or_part = part.as_ref().unwrap_or(&o);
+                let splits_u32 = if splitk { g.splits } else { 1 };
+                let per_split_u32 = if splitk { g.per_split } else { g.kv_len };
+                let gy = if splitk {
+                    planes * g.splits as usize
+                } else {
+                    planes
+                };
+                self.ktg_fc(
+                    &format!("ojas_attn_fwd_d{width}"),
+                    &fc,
+                    q_len.div_ceil(ATTN_ROWS),
+                    gy,
+                    threads,
+                    |b| {
+                        bind(b, &qv, 0);
+                        bind(b, &kv, 1);
+                        bind(b, &vv, 2);
+                        bind(b, out_or_part, 3);
+                        bind(b, &lse, 4);
+                        bind_st(b, &st, 5);
+                        set_u32(b, g.q_len, 6);
+                        set_u32(b, g.d, 7);
+                        set_u32(b, g.rep, 8);
+                        set_u32(b, g.window, 9);
+                        set_f32(b, scale, 10);
+                        set_u32(b, g.kv_len, 11);
+                        set_u32(b, flags, 12);
+                        bind(b, bias_buf, 13);
+                        bind(b, lens_buf, 14);
+                        set_u32(b, bias_b, 15);
+                        set_u32(b, bias_h, 16);
+                        set_u32(b, bias_q, 17);
+                        set_u32(b, g.heads, 18);
+                        set_u32(b, extra.radius, 19);
+                        set_u32(b, splits_u32, 20);
+                        set_u32(b, per_split_u32, 21);
+                        set_u32(b, g.bh, 22);
+                        bind(b, mask_buf, 23);
+                        set_u32(b, mask_b, 24);
+                        set_u32(b, mask_h, 25);
+                        set_u32(b, mask_q, 26);
+                    },
+                )?;
+                if let Some(part) = part.as_ref() {
+                    let rows = u32_of(planes * q_len)?;
+                    self.ktg(
+                        "ojas_attn_splitk_combine",
+                        (rows as usize).div_ceil(ROWS_PER_TG),
+                        1,
+                        ATTN_THREADS,
+                        |b| {
+                            bind(b, part, 0);
+                            bind(b, &o, 1);
+                            bind(b, &lse, 2);
+                            bind_st(b, &st, 3);
+                            set_u32(b, rows, 4);
+                            set_u32(b, g.d, 5);
+                            set_u32(b, g.splits, 6);
+                        },
+                    )?;
+                }
             }
-        } else if let (true, Some(part)) = (qv.n > 0, part.as_ref()) {
-            let flags = (u32::from(g.bias.is_some()) << 1) | (u32::from(g.has_lens) << 2);
-            let [bias_b, bias_h, bias_q] = g.bias.unwrap_or([1, 1, 1]);
-            let (bias_buf, lens_buf) = (bv.as_ref().unwrap_or(&qv), lv.as_ref().unwrap_or(&qv));
-            let rows = u32_of(planes * q_len)?;
-            let part_kernel = if self.bf16_accum() {
-                format!("ojas_xattn_part_d{}_bf16", g.d)
-            } else {
-                format!("ojas_xattn_part_d{}", g.d)
-            };
-            let combine_kernel = if self.bf16_accum() {
-                format!("ojas_xattn_combine_d{}_bf16", g.d)
-            } else {
-                format!("ojas_xattn_combine_d{}", g.d)
-            };
-            self.ktg(
-                &part_kernel,
-                q_len.div_ceil(XA_ROWS),
-                planes * g.splits as usize,
-                XA_ROWS,
-                |b| {
-                    bind(b, &qv, 0);
-                    bind(b, &kv, 1);
-                    bind(b, &vv, 2);
-                    bind(b, part, 3);
-                    bind(b, bias_buf, 4);
-                    bind(b, lens_buf, 5);
-                    bind_st(b, &st, 6);
-                    set_u32(b, g.q_len, 7);
-                    set_u32(b, g.kv_len, 8);
-                    set_u32(b, g.heads, 9);
-                    set_u32(b, g.rep, 10);
-                    set_u32(b, flags, 11);
-                    set_u32(b, bias_b, 12);
-                    set_u32(b, bias_h, 13);
-                    set_u32(b, bias_q, 14);
-                    set_u32(b, g.splits, 15);
-                    set_u32(b, g.per_split, 16);
-                    set_u32(b, g.bh, 17);
-                    set_f32(b, scale, 18);
-                },
-            )?;
-            self.k1(&combine_kernel, rows as usize, |b| {
-                bind(b, part, 0);
-                bind(b, &o, 1);
-                bind(b, &lse, 2);
-                set_u32(b, rows, 3);
-                set_u32(b, g.splits, 4);
-            })?;
         } else if qv.n > 0 {
+            let bf16_flag = if self.bf16_accum() { 32u32 } else { 0u32 };
             let flags = u32::from(g.causal)
                 | (u32::from(g.bias.is_some()) << 1)
                 | (u32::from(g.has_lens) << 2)
@@ -5662,118 +5919,6 @@ impl Worker {
         Ok(self.keep(vec![y]))
     }
 
-    /// Attention on tessl's `embedgemma2::encoder_attn` (the tiled TensorOps
-    /// kernel at head dim 32, 64, 256 or 512), which wants `[batch, seq,
-    /// heads, d]` for Q and O and `[batch, seq, kv_heads, d]` for K and V:
-    /// each operand is permuted in (K and V with their own head count, never
-    /// expanded to Q's), the output is permuted back. tessl multiplies `q .
-    /// k` by `g.scale` and masks by a per-batch length buffer: the caller's
-    /// `lens` (keys at or past a length are hidden and a query row at or
-    /// past it is written as zeros, tessl's contract), or `seq` for every
-    /// batch row, built per call (every key visible). `g.radius` is tessl's
-    /// inclusive `window`: `|t_k - t_q| <= radius`. The kernel scans
-    /// nothing, so the operands and the output are checked here; the output
-    /// of a non-finite input is flagged under `op`. `lens` is U32 and needs
-    /// no finite check; a length past `seq` is clamped by the kernel.
-    fn encoder_attn(
-        &mut self,
-        op: &'static str,
-        args: [Arg; 3],
-        lens: Option<Arg>,
-        g: EncAttnGeom,
-    ) -> Res<Reply> {
-        let [qv, kv, vv] = self.wholes(args)?;
-        let lens_v = lens.map(|a| self.wholes([a])).transpose()?;
-        let elems = |heads: u32, rows: u32| {
-            (g.batch as usize)
-                .checked_mul(heads as usize)
-                .and_then(|n| n.checked_mul(rows as usize))
-                .and_then(|n| n.checked_mul(g.d as usize))
-                .ok_or_else(|| metal_err(format!("{op}: attention extent overflows")))
-        };
-        let (nq, nq_pad) = (elems(g.heads, g.q_len)?, elems(g.heads, g.seq)?);
-        let nkv = elems(g.kv_heads, g.seq)?;
-        let masked = lens_v.is_some() || g.radius != 0;
-        let lens_fit = lens_v.as_ref().is_none_or(|[l]| l.n == g.batch as usize);
-        if g.q_len == 0
-            || g.q_len > g.seq
-            || g.kv_heads == 0
-            || !g.heads.is_multiple_of(g.kv_heads)
-            || (masked && g.q_len != g.seq)
-            || !lens_fit
-            || qv.n != nq
-            || kv.n != nkv
-            || vv.n != nkv
-        {
-            return Err(metal_err(format!(
-                "{op}: buffers do not hold q [{}, {}, {}, {}] over k and v [{}, {}, {}, {}] with lengths {} (a length buffer or a radius needs Tq == Tk)",
-                g.batch, g.heads, g.q_len, g.d, g.batch, g.kv_heads, g.seq, g.d, lens_v.is_some()
-            )));
-        }
-        if !g.scale.is_finite() {
-            return Err(OjasError::NonFinite { op });
-        }
-        u32_of(nq_pad)?;
-        let (b, h, hk, t, tq, d) = (g.batch, g.heads, g.kv_heads, g.seq, g.q_len, g.d);
-        // [B, H, T, D] -> [B, T, H, D] reads the input at (H T D, D, T D, 1)
-        // (K and V with Hkv); back reads the first Tq rows of [B, T, H, D] at
-        // (T H D, D, H D, 1).
-        let q_to_bthd = ([b, t, h, d], [h * t * d, d, t * d, 1]);
-        let kv_to_bthd = ([b, t, hk, d], [hk * t * d, d, t * d, 1]);
-        let to_bhtd = ([b, h, tq, d], [t * h * d, d, h * d, 1]);
-        let (qt, kt, vt) = (self.fresh(nq_pad)?, self.fresh(nkv)?, self.fresh(nkv)?);
-        let (o, y) = (self.fresh(nq_pad)?, self.fresh(nq)?);
-        let built;
-        let lens_buf = match lens_v.as_ref() {
-            Some([l]) => l,
-            None => {
-                built = self.fresh_from(&vec![t; b as usize])?;
-                &built
-            }
-        };
-        let st = self.status(op)?;
-        for v in [&qv, &kv, &vv] {
-            self.check(&st, v, ST_IN)?;
-        }
-        if tq == t {
-            self.permute_into(&qv, &qt, 4, &q_to_bthd.0, &q_to_bthd.1, &st)?;
-        } else {
-            self.k1("ojas_pad_q", nq_pad, |bd| {
-                bind(bd, &qv, 0);
-                bind(bd, &qt, 1);
-                set_u32(bd, nq_pad as u32, 2);
-                set_u32(bd, h, 3);
-                set_u32(bd, tq, 4);
-                set_u32(bd, t, 5);
-                set_u32(bd, d, 6);
-            })?;
-        }
-        for (src, dst) in [(&kv, &kt), (&vv, &vt)] {
-            self.permute_into(src, dst, 4, &kv_to_bthd.0, &kv_to_bthd.1, &st)?;
-        }
-        encoder_attn(
-            &self.rt,
-            &qt.buf,
-            &kt.buf,
-            &vt.buf,
-            &o.buf,
-            &lens_buf.buf,
-            EncoderAttnDims {
-                batch: b,
-                seq: t,
-                heads: h,
-                heads_kv: hk,
-                head_dim: d,
-                window: g.radius,
-                scale: g.scale,
-            },
-        )
-        .map_err(metal_err)?;
-        self.permute_into(&o, &y, 4, &to_bhtd.0, &to_bhtd.1, &st)?;
-        self.check(&st, &y, ST_OUT)?;
-        Ok(self.keep(vec![y]))
-    }
-
     /// The tiled backward in `ojas_backend.metal`, from the forward's output
     /// and log-sum-exp: `dr` forms each query row's `Dr = dO · O`, `dq`
     /// walks key blocks per query block, and `dkv` walks query blocks (of
@@ -5785,8 +5930,16 @@ impl Worker {
         let scale = sdpa_scale(g.d)?;
         attn_plane_fits(OP, g.t, g.d)?;
         let [q, k, v, o, lse, gy] = args;
-        let (qv, kv, vv) = (self.view(q)?, self.view(k)?, self.view(v)?);
-        let (ov, lv, gv) = (self.view(o)?, self.view(lse)?, self.view(gy)?);
+        let (qv, kv, vv) = (
+            self.attn_in_view(q, g.bf16_native)?,
+            self.attn_in_view(k, g.bf16_native)?,
+            self.attn_in_view(v, g.bf16_native)?,
+        );
+        let (ov, lv, gv) = (
+            self.view(o)?,
+            self.view(lse)?,
+            self.attn_in_view(gy, g.bf16_native)?,
+        );
         Self::sdpa_views(OP, &g, &[&qv, &ov, &gv], &[&kv, &vv], &[&lv])?;
         let rows = g.bh as usize * g.t as usize;
         let dvec = self.fresh(rows)?;
@@ -5794,19 +5947,21 @@ impl Worker {
         let dk = self.fresh(kv.n)?;
         let dv = self.fresh(vv.n)?;
         let st = self.status(OP)?;
-        for x in [&qv, &kv, &vv] {
-            self.check(&st, x, ST_IN)?;
+        for (a, x) in [(q, &qv), (k, &kv), (v, &vv)] {
+            self.check_attn_operand(&st, a, x, g.bf16_native, ST_IN)?;
         }
         if qv.n == 0 {
-            for x in [&ov, &lv, &gv] {
-                self.check(&st, x, ST_IN)?;
-            }
+            self.check_operand(&st, o, &ov, ST_IN)?;
+            self.check_operand(&st, lse, &lv, ST_IN)?;
+            self.check_attn_operand(&st, gy, &gv, g.bf16_native, ST_IN)?;
         }
         if qv.n > 0 {
             let rows_u32 = u32_of(rows)?;
             let d_flag = g.d | if self.bf16_accum() { 0x8000_0000 } else { 0 };
-            self.ktg(
+            let bwd_fc = [(4, u32::from(g.bf16_native))];
+            self.ktg_fc(
                 "ojas_attn_bwd_dr",
+                &bwd_fc,
                 rows.div_ceil(ATTN_THREADS / 32),
                 1,
                 ATTN_THREADS,
@@ -5829,8 +5984,9 @@ impl Worker {
                 bind(b, &lv, 4);
                 bind(b, &dvec, 5);
             };
-            self.ktg(
+            self.ktg_fc(
                 &format!("ojas_attn_bwd_dq_d{width}"),
+                &bwd_fc,
                 groups,
                 g.bh as usize,
                 ATTN_THREADS,
@@ -5844,8 +6000,9 @@ impl Worker {
                     set_f32(b, scale, 11);
                 },
             )?;
-            self.ktg(
+            self.ktg_fc(
                 &format!("ojas_attn_bwd_dkv_d{width}"),
+                &bwd_fc,
                 groups,
                 (g.bh / g.rep) as usize,
                 ATTN_THREADS,
@@ -6652,14 +6809,11 @@ impl Worker {
             .ok_or_else(|| metal_err("the dequant fault ring is still full after a waited commit"))
     }
 
-    /// `dequant_affine_bf16`: tessl's kernel over whole buffers at offset 0, into a new bf16
-    /// buffer, its kernel's non-finite flag going to a ring word instead of a status slot.
+    /// `dequant_affine_bf16`: tessl's kernel over whole buffers at offset 0 for all supported
+    /// group sizes (32, 64, 128, 256), into a new bf16 buffer.
     ///
     /// Order, which matters: the output is allocated (its retries settle only before the current
-    /// command), then a ring word is taken (a full ring settles `Scan::All`, so no entry of this
-    /// command may exist yet or its word would be scanned before its kernel was encoded), then the
-    /// status entry that holds the word, then the one dispatch. A refusal after the word is taken
-    /// returns it: here, or by `command` for an entry already pushed.
+    /// command), then a ring word is taken, then the one dispatch.
     fn dequant_affine(
         &mut self,
         [packed, scales, biases]: [Arg; 3],
@@ -6668,7 +6822,6 @@ impl Worker {
         [rows, cols]: [u32; 2],
     ) -> Res<Reply> {
         const OP: &str = "dequant_affine_bf16";
-        let tessl_bits = crate::affine::checked_tessl_bits(bits, group_size).map_err(metal_err)?;
         let (rows_n, cols_n) = (rows as usize, cols as usize);
         // The size arithmetic has one owner: the host's `AffineSpec::geometry`.
         let ojas_core::AffineGeometry {
@@ -6714,21 +6867,12 @@ impl Worker {
             .checked_mul(2)
             .ok_or_else(|| metal_err(format!("{OP}: size overflows")))?;
         let out = self.alloc(out_bytes.next_multiple_of(4))?;
+        let tessl_bits = crate::affine::checked_tessl_bits(bits, group_size).map_err(metal_err)?;
         let word = self.take_fault_word()?;
         if let Err(e) = self.status_entry(OP, Some(word)) {
             self.book.borrow_mut().free_words.push(word);
             return Err(e);
         }
-        // The kernel flags a non-finite output in the ring word this entry holds, so the output
-        // is known finite once that word is read, and a later use need not scan it again: the
-        // mark is the one `freeze` earns from its scan, withdrawn by the same `scan` when the
-        // word is raised (`clean_of`). The link is made here, on the entry just pushed, so the
-        // dispatch below stays the last step that can fail; the mark itself is inserted only after
-        // it. It is derived (`from`), not frozen: a write to the output withdraws it in
-        // `writable` instead of being refused, and a direct widened copy inherits it
-        // (`widen_bf16`) and loses it with this one. Until the scan reads the word, a use of the
-        // output runs unscanned, and a fault is still reported at the next sync under this op:
-        // the entry precedes every entry a use records, so no later op's name can win.
         let id = self.next_id;
         self.next_id += 1;
         self.book
@@ -6764,6 +6908,130 @@ impl Worker {
             Clean {
                 windows: vec![(0, out_bytes)],
                 from: Some(packed.id),
+            },
+        );
+        Ok(Reply::Bufs(vec![NewBuf {
+            id,
+            bytes: out_bytes,
+        }]))
+    }
+
+    /// `dequant_fp8_bf16`: tessl's OCP FP8 E4M3FN block-scaled dequantization into a new bf16
+    /// buffer. Non-finite codes, scales, or overflowing products raise the op's fault word,
+    /// reported at the next sync point as `NonFinite { op: "dequant_fp8_bf16" }`.
+    fn dequant_fp8(
+        &mut self,
+        data: Arg,
+        scales: Arg,
+        group_size: u32,
+        [rows, cols]: [u32; 2],
+    ) -> Res<Reply> {
+        const OP: &str = "dequant_fp8_bf16";
+        let (rows_n, cols_n) = (rows as usize, cols as usize);
+        let ojas_core::Fp8Geometry {
+            groups: groups_per_row,
+        } = ojas_core::Fp8Spec::new(group_size as usize)?.geometry(OP, rows_n, cols_n)?;
+        let elems = rows_n
+            .checked_mul(cols_n)
+            .ok_or_else(|| metal_err(format!("{OP}: size overflows")))?;
+        let groups = rows_n
+            .checked_mul(groups_per_row)
+            .ok_or_else(|| metal_err(format!("{OP}: size overflows")))?;
+        if data.n != elems {
+            return Err(metal_err(format!(
+                "{OP}: data window has {} elements, expected {elems}",
+                data.n
+            )));
+        }
+        if scales.n != groups {
+            return Err(metal_err(format!(
+                "{OP}: scales window has {} elements, expected {groups}",
+                scales.n
+            )));
+        }
+        if !scales.off.is_multiple_of(2) {
+            return Err(metal_err(format!(
+                "{OP}: scales offset {} is not 2-byte aligned",
+                scales.off
+            )));
+        }
+        let data_buf = self
+            .bufs
+            .get(&data.id)
+            .ok_or_else(|| metal_err(format!("unknown device buffer {}", data.id)))?
+            .clone();
+        if data
+            .off
+            .checked_add(elems)
+            .is_none_or(|end| end > data_buf.nbytes())
+        {
+            return Err(metal_err(format!(
+                "{OP}: data buffer {} of {} bytes is shorter than offset {} + {elems} bytes",
+                data.id,
+                data_buf.nbytes(),
+                data.off
+            )));
+        }
+        let scales_buf = self
+            .bufs
+            .get(&scales.id)
+            .ok_or_else(|| metal_err(format!("unknown device buffer {}", scales.id)))?
+            .clone();
+        let scales_bytes = groups
+            .checked_mul(2)
+            .ok_or_else(|| metal_err(format!("{OP}: size overflows")))?;
+        if scales
+            .off
+            .checked_add(scales_bytes)
+            .is_none_or(|end| end > scales_buf.nbytes())
+        {
+            return Err(metal_err(format!(
+                "{OP}: scales buffer {} of {} bytes is shorter than offset {} + {scales_bytes} bytes",
+                scales.id,
+                scales_buf.nbytes(),
+                scales.off
+            )));
+        }
+        let out_bytes = elems
+            .checked_mul(2)
+            .ok_or_else(|| metal_err(format!("{OP}: size overflows")))?;
+        let out = self.alloc(out_bytes.next_multiple_of(4))?;
+        let word = self.take_fault_word()?;
+        if let Err(e) = self.status_entry(OP, Some(word)) {
+            self.book.borrow_mut().free_words.push(word);
+            return Err(e);
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.book
+            .borrow_mut()
+            .pending
+            .last_mut()
+            .expect("status_entry just pushed this dequant's entry")
+            .clean_of = Some(id);
+        tessl::dequant::dequant_fp8_bf16(
+            &self.rt,
+            tessl::dequant::DequantFp8Bank {
+                data: &data_buf,
+                data_byte_offset: data.off,
+                scales: &scales_buf,
+                scales_byte_offset: scales.off,
+            },
+            &out,
+            &self.fault_words[word],
+            tessl::nn::QuantShape {
+                rows,
+                cols,
+                group_size,
+            },
+        )
+        .map_err(metal_err)?;
+        self.bufs.insert(id, out);
+        self.book.borrow_mut().clean.insert(
+            id,
+            Clean {
+                windows: vec![(0, out_bytes)],
+                from: Some(data.id),
             },
         );
         Ok(Reply::Bufs(vec![NewBuf {
@@ -7955,8 +8223,15 @@ impl Worker {
     }
 
     /// One threadgroup of [`CA_THREADS`] per (query, head) and batch; the
-    /// finite checks are inside `ojas_cached_attn` (see its comment).
-    fn cached_attn(&mut self, q: Arg, k: Arg, v: Arg, dims: [u32; 8]) -> Res<Reply> {
+    /// finite checks are inside `ojas_cached_attn` / `tessl_cached_attn_typed`.
+    fn cached_attn(
+        &mut self,
+        q: Arg,
+        k: Arg,
+        v: Arg,
+        kv_dtype: KvDtype,
+        dims: [u32; 8],
+    ) -> Res<Reply> {
         const OP: &str = "cached_attention_forward";
         let [batch, tq, heads, kv_heads, d, cap, kv_len, window] = dims;
         if tq == 0 || tq > kv_len {
@@ -7973,7 +8248,7 @@ impl Worker {
             });
         }
         let scale = sdpa_scale(d)?;
-        let (qv, kv, vv) = (self.view(q)?, self.view(k)?, self.view(v)?);
+        let qv = self.view(q)?;
         let out = self.fresh(qv.n)?;
         let st = self.status(OP)?;
         let groups = tq as usize * heads as usize;
@@ -7990,55 +8265,91 @@ impl Worker {
         };
         let splits = u32_of(splits)?;
         let splits_flag = splits | if self.bf16_accum() { 0x8000_0000 } else { 0 };
-        self.ktg(
-            "ojas_cached_attn",
-            groups * splits as usize,
-            batch as usize,
-            CA_THREADS,
-            |b| {
-                bind(b, &qv, 0);
-                bind(b, &kv, 1);
-                bind(b, &vv, 2);
-                bind(b, &out, 3);
-                bind_st(b, &st, 4);
-                set_u32(b, tq, 5);
-                set_u32(b, heads, 6);
-                set_u32(b, kv_heads, 7);
-                set_u32(b, d, 8);
-                set_u32(b, cap, 9);
-                set_u32(b, kv_len, 10);
-                set_f32(b, scale, 11);
-                set_u32(b, splits_flag, 12);
-                set_u32(b, chunk, 13);
-                bind(b, &part, 14);
-                set_u32(b, window, 15);
-                set_u32(b, origin, 16);
-            },
-        )?;
-        if splits > 1 {
+        if kv_dtype == KvDtype::F32 {
+            let (kv, vv) = (self.view(k)?, self.view(v)?);
             self.ktg(
-                "ojas_cached_attn_merge",
-                groups,
+                "ojas_cached_attn",
+                groups * splits as usize,
                 batch as usize,
-                d as usize,
+                CA_THREADS,
                 |b| {
-                    bind(b, &part, 0);
-                    bind(b, &out, 1);
-                    bind_st(b, &st, 2);
-                    set_u32(b, d, 3);
-                    set_u32(b, splits_flag, 4);
+                    bind(b, &qv, 0);
+                    bind(b, &kv, 1);
+                    bind(b, &vv, 2);
+                    bind(b, &out, 3);
+                    bind_st(b, &st, 4);
+                    set_u32(b, tq, 5);
+                    set_u32(b, heads, 6);
+                    set_u32(b, kv_heads, 7);
+                    set_u32(b, d, 8);
+                    set_u32(b, cap, 9);
+                    set_u32(b, kv_len, 10);
+                    set_f32(b, scale, 11);
+                    set_u32(b, splits_flag, 12);
+                    set_u32(b, chunk, 13);
+                    bind(b, &part, 14);
+                    set_u32(b, window, 15);
+                    set_u32(b, origin, 16);
                 },
             )?;
+        } else {
+            let (kv, vv) = (self.typed_view(k, kv_dtype)?, self.typed_view(v, kv_dtype)?);
+            let (k_first, v_first) = (u32_of(kv.first)?, u32_of(vv.first)?);
+            self.ktg(
+                "tessl_cached_attn_typed",
+                groups * splits as usize,
+                batch as usize,
+                CA_THREADS,
+                |b| {
+                    bind(b, &qv, 0);
+                    set_gpu_buf_offset(b, &kv.buf, kv.base, 1);
+                    set_gpu_buf_offset(b, &vv.buf, vv.base, 2);
+                    bind(b, &out, 3);
+                    bind_st(b, &st, 4);
+                    set_u32(b, tq, 5);
+                    set_u32(b, heads, 6);
+                    set_u32(b, kv_heads, 7);
+                    set_u32(b, d, 8);
+                    set_u32(b, cap, 9);
+                    set_u32(b, kv_len, 10);
+                    set_f32(b, scale, 11);
+                    set_u32(b, splits_flag, 12);
+                    set_u32(b, chunk, 13);
+                    bind(b, &part, 14);
+                    set_u32(b, window, 15);
+                    set_u32(b, origin, 16);
+                    set_u32(b, kv_dtype.tag(), 17);
+                    set_u32(b, k_first, 18);
+                    set_u32(b, v_first, 19);
+                },
+            )?;
+        }
+        if splits > 1 {
+            let merge_kernel = if kv_dtype == KvDtype::F32 {
+                "ojas_cached_attn_merge"
+            } else {
+                "tessl_kv_attn_merge"
+            };
+            self.ktg(merge_kernel, groups, batch as usize, d as usize, |b| {
+                bind(b, &part, 0);
+                bind(b, &out, 1);
+                bind_st(b, &st, 2);
+                set_u32(b, d, 3);
+                set_u32(b, splits_flag, 4);
+            })?;
         }
         Ok(self.keep(vec![out]))
     }
 
-    /// Check `src`, then `ojas_kv_write` copies it in only if it was finite.
+    /// Check `src`, then `ojas_kv_write` / `tessl_kv_write_typed` copies it in
+    /// only if it was finite.
     #[allow(clippy::too_many_arguments)]
     fn kv_write(
         &mut self,
         cache: Arg,
         src: Arg,
+        cache_dtype: KvDtype,
+        src_dtype: KvDtype,
         batch: u32,
         tn: u32,
         cap: u32,
@@ -8047,7 +8358,6 @@ impl Worker {
     ) -> Res<Reply> {
         const OP: &str = "kv_cache_write";
         self.writable(OP, cache)?;
-        let (cv, sv) = (self.view(cache)?, self.view(src)?);
         let span = u32_of(tn as usize * row as usize)?;
         let cap_span = u32_of(cap as usize * row as usize)?;
         if tn > cap || cap == 0 {
@@ -8056,17 +8366,43 @@ impl Worker {
             )));
         }
         let at_slot = at % cap;
-        if sv.n != batch as usize * span as usize || cv.n != batch as usize * cap_span as usize {
+        let expected_src = batch as usize * span as usize;
+        let expected_cache = batch as usize * cap_span as usize;
+        let st = self.status(OP)?;
+        if cache_dtype == KvDtype::F32 && src_dtype == KvDtype::F32 {
+            let (cv, sv) = (self.view(cache)?, self.view(src)?);
+            if sv.n != expected_src || cv.n != expected_cache {
+                return Err(metal_err(format!(
+                    "{OP}: windows do not match the dimensions"
+                )));
+            }
+            let n = u32_of(sv.n)?;
+            self.check(&st, &sv, ST_IN)?;
+            self.k1("ojas_kv_write", sv.n, |b| {
+                bind(b, &sv, 0);
+                bind(b, &cv, 1);
+                bind_st(b, &st, 2);
+                set_u32(b, n, 3);
+                set_u32(b, span, 4);
+                set_u32(b, cap_span, 5);
+                set_u32(b, at_slot, 6);
+                set_u32(b, row, 7);
+                set_u32(b, cap, 8);
+            })?;
+            return Ok(Reply::Done);
+        }
+        let cv = self.typed_view(cache, cache_dtype)?;
+        let sv = self.typed_view(src, src_dtype)?;
+        if sv.n != expected_src || cv.n != expected_cache {
             return Err(metal_err(format!(
                 "{OP}: windows do not match the dimensions"
             )));
         }
-        let n = u32_of(sv.n)?;
-        let st = self.status(OP)?;
-        self.check(&st, &sv, ST_IN)?;
-        self.k1("ojas_kv_write", sv.n, |b| {
-            bind(b, &sv, 0);
-            bind(b, &cv, 1);
+        let (n, cache_first, src_first) = (u32_of(sv.n)?, u32_of(cv.first)?, u32_of(sv.first)?);
+        self.check_typed(&st, &sv, ST_IN)?;
+        self.k1("tessl_kv_write_typed", sv.n, |b| {
+            set_gpu_buf_offset(b, &sv.buf, sv.base, 0);
+            set_gpu_buf_offset(b, &cv.buf, cv.base, 1);
             bind_st(b, &st, 2);
             set_u32(b, n, 3);
             set_u32(b, span, 4);
@@ -8074,8 +8410,157 @@ impl Worker {
             set_u32(b, at_slot, 6);
             set_u32(b, row, 7);
             set_u32(b, cap, 8);
+            set_u32(b, cache_dtype.tag(), 9);
+            set_u32(b, src_dtype.tag(), 10);
+            set_u32(b, cache_first, 11);
+            set_u32(b, src_first, 12);
         })?;
         Ok(Reply::Done)
+    }
+
+    /// Check `src` finiteness and `slot_mapping` bounds on device, then write
+    /// `src` into `pool` only if neither raised `ST_IN`.
+    #[allow(clippy::too_many_arguments)]
+    fn paged_kv_write(
+        &mut self,
+        pool: Arg,
+        src: Arg,
+        slot_mapping: Arg,
+        pool_dtype: KvDtype,
+        src_dtype: KvDtype,
+        num_tokens: u32,
+        row: u32,
+        total_slots: u32,
+        check_slots: bool,
+    ) -> Res<Reply> {
+        const OP: &str = "paged_kv_cache_write";
+        self.writable(OP, pool)?;
+        let pv = self.typed_view(pool, pool_dtype)?;
+        let sv = self.typed_view(src, src_dtype)?;
+        let smv = self.view(slot_mapping)?;
+        let expected_src = num_tokens as usize * row as usize;
+        let expected_pool = total_slots as usize * row as usize;
+        if sv.n != expected_src || pv.n != expected_pool || smv.n != num_tokens as usize {
+            return Err(metal_err(format!(
+                "{OP}: windows do not match the dimensions"
+            )));
+        }
+        let (n, pool_first, src_first) = (u32_of(sv.n)?, u32_of(pv.first)?, u32_of(sv.first)?);
+        let st = self.status(OP)?;
+        self.check_typed(&st, &sv, ST_IN)?;
+        if check_slots {
+            self.k1(
+                "tessl_paged_kv_check",
+                smv.n.div_ceil(CHECK_PER_THREAD),
+                |b| {
+                    bind(b, &smv, 0);
+                    bind_st(b, &st, 1);
+                    set_u32(b, num_tokens, 2);
+                    set_u32(b, total_slots, 3);
+                },
+            )?;
+        }
+        self.k1("tessl_paged_kv_write", sv.n, |b| {
+            set_gpu_buf_offset(b, &sv.buf, sv.base, 0);
+            bind(b, &smv, 1);
+            set_gpu_buf_offset(b, &pv.buf, pv.base, 2);
+            bind_st(b, &st, 3);
+            set_u32(b, n, 4);
+            set_u32(b, row, 5);
+            set_u32(b, total_slots, 6);
+            set_u32(b, pool_dtype.tag(), 7);
+            set_u32(b, src_dtype.tag(), 8);
+            set_u32(b, pool_first, 9);
+            set_u32(b, src_first, 10);
+        })?;
+        Ok(Reply::Done)
+    }
+
+    /// Native paged attention with on-device bounds/finiteness checks and
+    /// split-KV merge via `tessl_kv_attn_merge`.
+    #[allow(clippy::too_many_arguments)]
+    fn paged_attn(
+        &mut self,
+        q: Arg,
+        k_pool: Arg,
+        v_pool: Arg,
+        block_tables: Arg,
+        context_lens: Arg,
+        query_offsets: Arg,
+        kv_dtype: KvDtype,
+        dims: [u32; 10],
+    ) -> Res<Reply> {
+        const OP: &str = "paged_attention_forward";
+        let [total_q, num_seqs, max_blocks_per_seq, num_blocks, block_size, heads, kv_heads, d, window, splits] =
+            dims;
+        if d > ATTN_MAX_GENERAL_HEAD_DIM {
+            return Err(OjasError::UnsupportedHeadDim {
+                head_dim: d,
+                limit: ATTN_MAX_GENERAL_HEAD_DIM,
+            });
+        }
+        let scale = sdpa_scale(d)?;
+        let qv = self.view(q)?;
+        let kv = self.typed_view(k_pool, kv_dtype)?;
+        let vv = self.typed_view(v_pool, kv_dtype)?;
+        let btv = self.view(block_tables)?;
+        let clv = self.view(context_lens)?;
+        let qov = self.view(query_offsets)?;
+        let out = self.fresh(qv.n)?;
+        let st = self.status(OP)?;
+        let groups = total_q as usize * heads as usize;
+        let splits_usize = splits.max(1) as usize;
+        let part = if splits_usize > 1 {
+            let n = cached_attention_partial_elems(groups, splits_usize, d as usize)
+                .ok_or_else(|| metal_err(format!("{OP}: split scratch overflows")))?;
+            self.fresh(n)?
+        } else {
+            out.clone()
+        };
+        let splits_u32 = u32_of(splits_usize)?;
+        let splits_flag = splits_u32 | if self.bf16_accum() { 0x8000_0000 } else { 0 };
+        let (k_first, v_first) = (u32_of(kv.first)?, u32_of(vv.first)?);
+        self.ktg(
+            "tessl_paged_attn",
+            groups * splits_usize,
+            1,
+            CA_THREADS,
+            |b| {
+                bind(b, &qv, 0);
+                set_gpu_buf_offset(b, &kv.buf, kv.base, 1);
+                set_gpu_buf_offset(b, &vv.buf, vv.base, 2);
+                bind(b, &btv, 3);
+                bind(b, &clv, 4);
+                bind(b, &qov, 5);
+                bind(b, &out, 6);
+                bind_st(b, &st, 7);
+                set_u32(b, total_q, 8);
+                set_u32(b, num_seqs, 9);
+                set_u32(b, max_blocks_per_seq, 10);
+                set_u32(b, num_blocks, 11);
+                set_u32(b, block_size, 12);
+                set_u32(b, heads, 13);
+                set_u32(b, kv_heads, 14);
+                set_u32(b, d, 15);
+                set_f32(b, scale, 16);
+                set_u32(b, splits_flag, 17);
+                bind(b, &part, 18);
+                set_u32(b, window, 19);
+                set_u32(b, kv_dtype.tag(), 20);
+                set_u32(b, k_first, 21);
+                set_u32(b, v_first, 22);
+            },
+        )?;
+        if splits_usize > 1 {
+            self.ktg("tessl_kv_attn_merge", groups, 1, d as usize, |b| {
+                bind(b, &part, 0);
+                bind(b, &out, 1);
+                bind_st(b, &st, 2);
+                set_u32(b, d, 3);
+                set_u32(b, splits_flag, 4);
+            })?;
+        }
+        Ok(self.keep(vec![out]))
     }
 
     /// `ojas_acc_check` decides (inputs and every sum finite), then
@@ -9279,6 +9764,7 @@ mod tests {
                 d: d as u32,
                 rep: 1,
                 window: 0,
+                bf16_native: false,
             };
             let saved = match w.run(Cmd::Sdpa {
                 q: args[0],
@@ -9330,6 +9816,7 @@ mod tests {
             d: over,
             rep: 1,
             window: 0,
+            bf16_native: false,
         };
         let bwd = w.run(Cmd::SdpaBwd { args: [x; 6], geom });
         assert!(
@@ -9423,6 +9910,7 @@ mod tests {
             d,
             rep: 1,
             window: 0,
+            bf16_native: false,
         };
         let r = w.run(Cmd::Sdpa {
             q: x,
@@ -9504,6 +9992,7 @@ mod tests {
                     d: d as u32,
                     rep: 1,
                     window: 0,
+                    bf16_native: false,
                 },
             }) {
                 Ok(Reply::Bufs(b)) if b.len() == 2 => b,

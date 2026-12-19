@@ -669,6 +669,7 @@ impl BaseIdentity {
             let dir = target.parent().unwrap_or_else(|| Path::new("."));
             let mut shards = Vec::with_capacity(shard_names.len());
             for sname in shard_names {
+                check_plain_name("base shard file_name", &sname)?;
                 let (_, shard_sha) =
                     open_sha256_hex(&dir.join(&sname)).map_err(|e| AdapterError::Unreadable {
                         file: sname.clone(),
@@ -2134,5 +2135,76 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sharded_index_traversal_and_absolute_shard_names_are_refused_pre_open() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "ojas-adapter-shard-traversal-test-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let ckpt_dir = root.join("ckpt");
+        std::fs::create_dir_all(&ckpt_dir).unwrap();
+
+        let outside = root.join("outside_canary.safetensors");
+        std::fs::write(&outside, b"outside canary bytes").unwrap();
+
+        // Both existing and missing outside files must fail with the same pre-open validation error.
+        let rel_existing = ckpt_dir.join("rel_existing.index.json");
+        std::fs::write(
+            &rel_existing,
+            r#"{"weight_map":{"w":"../outside_canary.safetensors"}}"#,
+        )
+        .unwrap();
+        let rel_missing = ckpt_dir.join("rel_missing.index.json");
+        std::fs::write(
+            &rel_missing,
+            r#"{"weight_map":{"w":"../missing_canary.safetensors"}}"#,
+        )
+        .unwrap();
+
+        let res_existing = BaseIdentity::from_path(&rel_existing, None);
+        let res_missing = BaseIdentity::from_path(&rel_missing, None);
+        assert!(res_existing.is_err() && res_missing.is_err());
+        assert_eq!(
+            std::mem::discriminant(res_existing.as_ref().unwrap_err()),
+            std::mem::discriminant(res_missing.as_ref().unwrap_err()),
+        );
+        assert!(
+            matches!(
+                res_existing.as_ref().unwrap_err(),
+                AdapterError::Unreadable { detail, .. } if detail.contains("not a bare file name")
+            ),
+            "unexpected error for existing outside shard: {:?}",
+            res_existing.unwrap_err()
+        );
+
+        let abs_existing = outside.to_str().unwrap().replace('\\', "\\\\");
+        let cases = [
+            format!(r#"{{"weight_map":{{"w":"{abs_existing}"}}}}"#),
+            r#"{"weight_map":{"w":"/tmp/abs_canary.safetensors"}}"#.to_string(),
+            r#"{"weight_map":{"w":"sub/file.safetensors"}}"#.to_string(),
+            r#"{"weight_map":{"w":"sub\\file.safetensors"}}"#.to_string(),
+            r#"{"weight_map":{"w":"shard\u0000.safetensors"}}"#.to_string(),
+            r#"{"weight_map":{"w":"."}}"#.to_string(),
+            r#"{"weight_map":{"w":".."}}"#.to_string(),
+            r#"{"weight_map":{"w":""}}"#.to_string(),
+        ];
+        for (i, json) in cases.iter().enumerate() {
+            let idx = ckpt_dir.join(format!("bad_{i}.index.json"));
+            std::fs::write(&idx, json).unwrap();
+            let err = BaseIdentity::from_path(&idx, None).unwrap_err();
+            assert!(
+                matches!(&err, AdapterError::Unreadable { detail, .. } if detail.contains("not a bare file name")),
+                "expected pre-open bare-name refusal for {json}, got {err:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

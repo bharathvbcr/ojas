@@ -2,9 +2,9 @@
 //!
 //! [`MetalBackend`] runs every `ojas_core::Backend` method but the defaults named
 //! below on device-resident tensors at any shape the kernels index, with head dimension
-//! at most `METAL_MAX_GENERAL_HEAD_DIM` (256); the causal attention forward
-//! runs to `METAL_MAX_HEAD_DIM` (512), as does a non-causal `attention_forward`
-//! that routes to tessl's `encoder_attn`. The trait defaults apply only to
+//! at most `METAL_MAX_GENERAL_HEAD_DIM` (256) for backward and non-TensorOps fallback,
+//! and up to `METAL_MAX_HEAD_DIM` (512) for TensorOps forward (`causal_sdpa_forward` and
+//! `attention_forward`). The trait defaults apply only to
 //! `autocast_region` (a default on every backend);
 //! `causal_sdpa_backward_recompute` is an override that checks the gradient shape, the
 //! forward's validation, the bf16 refusal and the backward's head-dim limit before its forward
@@ -47,8 +47,8 @@ pub use backend::{
     METAL_EXACT_OPS, METAL_STRICT_EXACT_SUPPORTED_OPS, METAL_SUPPORTED_OPS, METAL_TOPK_MAX_K,
 };
 pub use link::{
-    process_memory_stats, CancelPoll, Conv2dTensorOps, MetalProcessMemory, UploadCounts,
-    WaitCounts, DEFAULT_CHUNK_DISPATCHES, DEFAULT_CHUNK_WAIT,
+    process_memory_stats, AttentionPrecision, CancelPoll, Conv2dTensorOps, MetalProcessMemory,
+    UploadCounts, WaitCounts, DEFAULT_CHUNK_DISPATCHES, DEFAULT_CHUNK_WAIT,
 };
 pub use memory::MetalMemory;
 #[cfg(feature = "mpsgraph")]

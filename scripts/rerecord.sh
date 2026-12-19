@@ -65,7 +65,14 @@ for c in $members; do
   step "crate-$c" cargo test -p "$c" --release --no-fail-fast -- --test-threads=1
 done
 step gusset-engine cargo build -p ojas-gusset-engine
-step go env -C "$O/go" PKG_CONFIG_PATH="$O/go" go test -a -tags gusset_pkgconfig -count=1 -timeout 20m -v ./...
+case "$(uname -s)" in
+  Darwin) PC_OS="darwin" ;;
+  Linux)  PC_OS="linux" ;;
+  *)      echo "unsupported OS $(uname -s)" >&2; exit 2 ;;
+esac
+PC_DIR="$O/go/.pkgconfig/${PC_OS}-debug"
+step go-pkgconfig env -C "$O/go" ./gen-pkgconfig.sh --os "$PC_OS" --profile debug --out "$PC_DIR"
+step go env -C "$O/go" PKG_CONFIG_PATH="$PC_DIR" go test -a -tags gusset_pkgconfig -count=1 -timeout 20m -v ./...
 
 for f in "$L"/workspace.log "$L"/crate-*.log; do
   echo "== skips in $(basename "$f")" >> "$L/steps.txt"

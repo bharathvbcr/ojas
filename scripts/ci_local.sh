@@ -293,13 +293,16 @@ if ! command -v go >/dev/null 2>&1; then
 fi
 go version
 case "$(uname -s)" in
-  Darwin) PC_DIR="$ROOT/go" ;;
-  Linux) PC_DIR="$ROOT/go/linux" ;;
+  Darwin) PC_OS="darwin" ;;
+  Linux) PC_OS="linux" ;;
   *)
     echo "ERROR: ci_local.sh supports Darwin and Linux, not $(uname -s)" >&2
     exit 1
     ;;
 esac
+PC_DIR="$ROOT/go/.pkgconfig/${PC_OS}-debug"
+echo "==> gusset parity (ffi/gusset, Cargo, and go.mod)"
+./scripts/check_gusset_parity.sh
 echo "==> site (reference pages and docs mirror must match the markdown)"
 go test -count=1 scripts/sitegen/main.go scripts/sitegen/main_test.go
 go run scripts/sitegen/main.go -check
@@ -312,6 +315,7 @@ go run scripts/benchreport/main.go check-docs
 cargo build -p ojas-gusset-engine
 (
   cd "$ROOT/go"
+  ./gen-pkgconfig.sh --os "$PC_OS" --profile debug --out "$PC_DIR"
   PKG_CONFIG_PATH="$PC_DIR" go test -a -tags gusset_pkgconfig -count=1 -timeout 20m ./...
 )
 
