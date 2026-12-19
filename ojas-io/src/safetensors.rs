@@ -1348,6 +1348,7 @@ fn parse_index(text: &str) -> Result<BTreeMap<String, Vec<String>>, IoError> {
                 )))
             }
         };
+        validate_bare_shard_name(&file, &name)?;
         by_file.entry(file).or_default().push(name);
     }
     for names in by_file.values_mut() {
@@ -1395,13 +1396,18 @@ fn check_payload_budget(what: &str, declared: u64, limit: Option<u64>) -> Result
     Ok(())
 }
 
-fn shard_path(dir: &Path, file: &str, tensor: &str) -> Result<std::path::PathBuf, IoError> {
+fn validate_bare_shard_name(file: &str, tensor: &str) -> Result<(), IoError> {
     let bare = !file.is_empty() && !file.contains(['/', '\\', '\0']) && file != "." && file != "..";
     if !bare {
         return Err(IoError::new(format!(
             "shard {file:?} (for {tensor:?}) is not a bare file name in the checkpoint directory"
         )));
     }
+    Ok(())
+}
+
+fn shard_path(dir: &Path, file: &str, tensor: &str) -> Result<std::path::PathBuf, IoError> {
+    validate_bare_shard_name(file, tensor)?;
     Ok(dir.join(file))
 }
 
@@ -2681,6 +2687,38 @@ mod tests {
             assert!(
                 err.detail().contains(INDEX_FILE_NAME),
                 "{:?} does not name the index",
+                err.detail()
+            );
+        }
+    }
+
+    #[test]
+    fn index_shard_names_rejects_non_bare_file_names() {
+        let valid = r#"{"weight_map":{"b":"model-00002.safetensors","a":"model-00001.safetensors","c":"model-00001.safetensors"}}"#;
+        assert_eq!(
+            CheckpointView::index_shard_names(valid).unwrap(),
+            vec![
+                "model-00001.safetensors".to_string(),
+                "model-00002.safetensors".to_string(),
+            ]
+        );
+
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../outside.safetensors",
+            "/etc/passwd",
+            "sub/shard.safetensors",
+            r"sub\\shard.safetensors",
+            r"..\\outside.safetensors",
+            r"bad\u0000.safetensors",
+        ] {
+            let text = format!(r#"{{"weight_map":{{"w":"{bad}"}}}}"#);
+            let err = CheckpointView::index_shard_names(&text).unwrap_err();
+            assert!(
+                err.detail().contains("not a bare file name"),
+                "expected bare-name refusal for {bad:?}, got: {}",
                 err.detail()
             );
         }
