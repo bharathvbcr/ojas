@@ -6,7 +6,6 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-repository.workspace = true
 homepage.workspace = true
 readme = "README.md"
 description = "Host-neutral Qwen3.5 training route: config, tensor names, optimizer groups and state format. No step; Metal training is ojas-model's TapeStepProvider."

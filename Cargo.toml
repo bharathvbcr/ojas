@@ -53,7 +53,6 @@ repository = "https://github.com/bharathvbcr/ojas"
 # declares rust-version = "1.87.0", which this floor also covers. Do not lower this
 # field below gusset's rust-version.
 rust-version = "1.100"
-repository = "https://github.com/bharathvbcr/ojas"
 homepage = "https://ojas.vbcr.dev"
 publish = true
 

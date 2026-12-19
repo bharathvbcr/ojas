@@ -6,7 +6,6 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-repository.workspace = true
 homepage.workspace = true
 readme = "README.md"
 description = "Deterministic scaling-law e-means clustering engine on CPU SIMD and Metal 4."
