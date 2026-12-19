@@ -1438,6 +1438,56 @@ if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);
 if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
 }
 
+// softplus_forward: Numerically stable elementwise softplus(x) = log(1 + exp(x)).
+kernel void ojas_gen_softplus_fwd(
+    device const float *x0 [[buffer(0)]],
+    device float *y0 [[buffer(1)]],
+    device atomic_uint *st [[buffer(2)]],
+    constant uint &n [[buffer(3)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= n) return;
+    bool bad_in = false;
+    bool bad_out = false;
+    const float x = x0[i];
+    if (!isfinite(x)) bad_in = true;
+    const float u = precise::exp((-(fabs(x))));
+    const float s = (1.0f + u);
+    const float d = (s - 1.0f);
+    const float lp = (((d == 0.0f)) ? (u) : ((u * precise::divide(precise::log(s), d))));
+    const float _y0_v = (((x >= 0.0f)) ? ((x + lp)) : (lp));
+    if (!isfinite(_y0_v)) bad_out = true;
+    y0[i] = _y0_v;
+    if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);
+    if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
+}
+
+// softplus_backward: Softplus backward: dx = g * sigmoid(x).
+kernel void ojas_gen_softplus_bwd(
+    device const float *x0 [[buffer(0)]],
+    device const float *x1 [[buffer(1)]],
+    device float *y0 [[buffer(2)]],
+    device atomic_uint *st [[buffer(3)]],
+    constant uint &n [[buffer(4)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= n) return;
+    bool bad_in = false;
+    bool bad_out = false;
+    const float x = x0[i];
+    const float g = x1[i];
+    if (!isfinite(x)) bad_in = true;
+    if (!isfinite(g)) bad_in = true;
+    const float u = precise::exp((-(fabs(x))));
+    const float denom = (1.0f + u);
+    const float sig = (((x >= 0.0f)) ? (precise::divide(1.0f, denom)) : (precise::divide(u, denom)));
+    const float _y0_v = (g * sig);
+    if (!isfinite(_y0_v)) bad_out = true;
+    y0[i] = _y0_v;
+    if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);
+    if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
+}
+
 // Stage 2 of deterministic BlockReduceMean: sum chunk partials and divide by n.
 kernel void ojas_gen_reduce_mean_finish(
 device const float *part [[buffer(0)]],
