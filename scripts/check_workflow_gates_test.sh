@@ -130,4 +130,61 @@ jobs:
     runs-on: \${{ matrix.os }}
 "
 
+# 7. Reusable workflow_call with hosted default and local caller passing hosted runs-on passes;
+#    caller passing self-hosted without if: guard, or reusable workflow with self-hosted default, fails.
+dir_reusable_ok="$tmp/reusable_ok"
+mkdir -p "$dir_reusable_ok"
+cat >"$dir_reusable_ok/reusable-audit.yml" <<'EOF'
+name: reusable-audit
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        type: string
+        default: '["ubuntu-24.04"]'
+jobs:
+  audit:
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+EOF
+cat >"$dir_reusable_ok/caller.yml" <<'EOF'
+name: caller
+on: pull_request
+jobs:
+  audit:
+    uses: ./.github/workflows/reusable-audit.yml
+    with:
+      runs-on: '["ubuntu-24.04"]'
+EOF
+if ! "$HERE/check_workflow_gates.sh" "$dir_reusable_ok" >/dev/null 2>&1; then
+  fail "reusable_ok: valid hosted reusable workflow caller was rejected"
+fi
+
+dir_reusable_self_hosted="$tmp/reusable_self_hosted"
+mkdir -p "$dir_reusable_self_hosted"
+cp "$dir_reusable_ok/reusable-audit.yml" "$dir_reusable_self_hosted/"
+cat >"$dir_reusable_self_hosted/caller.yml" <<'EOF'
+name: caller
+on: pull_request
+jobs:
+  audit:
+    uses: ./.github/workflows/reusable-audit.yml
+    with:
+      runs-on: '["self-hosted", "linux", "forge"]'
+EOF
+if "$HERE/check_workflow_gates.sh" "$dir_reusable_self_hosted" >/dev/null 2>&1; then
+  fail "reusable_self_hosted: unguarded self-hosted reusable caller was accepted"
+fi
+
+expect_fail "reusable_self_hosted_default" "name: reusable-bad
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        type: string
+        default: '[\"self-hosted\", \"linux\"]'
+jobs:
+  audit:
+    runs-on: \${{ fromJSON(inputs.runs-on) }}
+"
+
 echo "check_workflow_gates_test: ok"

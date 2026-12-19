@@ -26,12 +26,14 @@ for s in ci_local.sh gotip.sh simd_bench.sh; do cp "$SRC/$s" "$ROOT/scripts/$s";
 for s in check_tracked_targets_test.sh check_tracked_targets_adversarial_test.sh \
   check_ignore_reasons_test.sh parity_check_test.sh gotip_simd_test.sh \
   ci_local_test.sh fmt_check.sh check_tracked_targets.sh check_ignore_reasons.sh \
-  check_skips_test.sh check_skips.sh check_site_contrast.sh; do
+  check_skips_test.sh check_skips.sh check_site_contrast.sh check_gusset_parity.sh; do
   printf '#!/usr/bin/env bash\necho "script %s $*" >>"$STUB_LOG"\n[ "${STUB_RC3_SCRIPT:-}" = "%s" ] && exit 3\nexit 0\n' "$s" "$s" >"$ROOT/scripts/$s"
   chmod +x "$ROOT/scripts/$s"
 done
 printf '#!/usr/bin/env bash\necho "script run_paired_test.sh" >>"$STUB_LOG"\n' >"$ROOT/bench/run_paired_test.sh"
 chmod +x "$ROOT/bench/run_paired_test.sh"
+printf '#!/usr/bin/env bash\necho "gen-pkgconfig $*" >>"$STUB_LOG"\n' >"$ROOT/go/gen-pkgconfig.sh"
+chmod +x "$ROOT/go/gen-pkgconfig.sh"
 
 stub() { printf '#!/usr/bin/env bash\n%s\n' "$2" >"$STUBS/$1"; chmod +x "$STUBS/$1"; }
 stub uname 'echo "${STUB_UNAME:-Darwin}"'
@@ -231,7 +233,8 @@ run "$HEAVY" STUB_GOTIP_VERSION_FAIL=1 -- "${BASE[@]}" gotip
 run STUB_UNAME=Linux -- "${BASE[@]}" gotip
 [[ "$rc" -eq 0 ]] && [[ "$(last)" == "ci:local OK" ]]; check "14 Linux: rc 0, ci:local OK (got $rc)" $?
 has "mac_heavy not used" && [[ "$(cnt mac_heavy)" -eq 0 ]]; check "14 Linux: wrapper not used" $?
-grep -q 'PKG_CONFIG_PATH=.*/go/linux$' "$LOG"; check "14 Linux: PKG_CONFIG_PATH ends /go/linux" $?
+grep -q 'script check_gusset_parity.sh' "$LOG"; check "14 Linux: check_gusset_parity.sh ran" $?
+grep -q 'gen-pkgconfig --os linux --profile debug' "$LOG" && grep -q 'PKG_CONFIG_PATH=.*/go/\.pkgconfig/linux-debug$' "$LOG"; check "14 Linux: gen-pkgconfig --os linux and PKG_CONFIG_PATH ends /go/.pkgconfig/linux-debug" $?
 log_has "cargo check -p ojas-hip --all-targets"; check "14 Linux: ojas-hip check ran" $?
 log_lacks "accelerate" && has "accelerate: not applicable" && ! has "INCOMPLETE"; check "14 Linux: accelerate not run, printed not applicable, not a skip" $?
 log_line "cargo doc -p ojas-simd --no-deps" && log_line "rustdocflags[doc -p ojas-simd --no-deps]=-D warnings" && log_lacks "doc -p ojas-simd --no-deps --features"
@@ -239,7 +242,7 @@ check "14 Linux: plain ojas-simd doc ran with -D warnings, no accelerate doc" $?
 log_lacks "script run_paired_test.sh"; check "14 Linux: run_paired_test (Darwin-only) not run" $?
 log_has "script check_skips.sh count linux " && log_lacks "count darwin-gpu"; check "14 Linux: counts the linux profile, not darwin-gpu" $?
 run "$HEAVY" -- "${BASE[@]}" gotip
-grep -q 'PKG_CONFIG_PATH=.*/go$' "$LOG" && ! grep -q 'PKG_CONFIG_PATH=.*/go/linux' "$LOG"; check "14b Darwin: PKG_CONFIG_PATH is go/, not go/linux" $?
+grep -q 'gen-pkgconfig --os darwin --profile debug' "$LOG" && grep -q 'PKG_CONFIG_PATH=.*/go/\.pkgconfig/darwin-debug$' "$LOG"; check "14b Darwin: gen-pkgconfig --os darwin and PKG_CONFIG_PATH ends /go/.pkgconfig/darwin-debug" $?
 run STUB_UNAME=FreeBSD -- "${BASE[@]}" gotip
 [[ "$rc" -eq 1 ]] && has "FreeBSD"; check "14c unsupported OS: rc 1 naming it (got $rc)" $?
 

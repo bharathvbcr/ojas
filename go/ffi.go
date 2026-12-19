@@ -1,6 +1,7 @@
 package ojas
 
 /*
+#cgo CFLAGS: -I${SRCDIR}/include
 #cgo noescape ojas_abi_version
 #cgo nocallback ojas_abi_version
 #cgo noescape ojas_engine_init

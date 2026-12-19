@@ -119,7 +119,8 @@ self-tests, fmt (`fmt_check.sh`), the tracked-targets guard,
 the `#[ignore]`-reason check (`check_ignore_reasons.sh`),
 `cargo clippy --workspace --all-targets`,
 `cargo test --workspace --release --no-fail-fast -- --test-threads=1`,
-`cargo deny check`, the MSRV check, `cargo check -p ojas-hip --all-targets`
+`cargo deny check`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`,
+the MSRV check, `cargo check -p ojas-hip --all-targets`
 (not on macOS locally), the `sitegen` and `benchreport plots` `-check` runs
 (CI on Linux only, `test.yml`; `ci_local.sh` on whichever OS
 it runs on), and `go test` against `libgusset.a`.
@@ -128,8 +129,7 @@ it runs on), and `go test` against `libgusset.a`.
 `parity_check`, `gotip_simd` and `ci_local` self-tests and, on macOS,
 `bench/run_paired_test.sh`, `ojas-simd` tests and clippy,
 with Accelerate on macOS, `simd_bench.sh` on the dated nightly,
-the `benchreport` unit test, `gotip.sh`,
-`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` and
+the `benchreport` unit test, `gotip.sh`, and
 `cargo clippy -p ojas-metal --no-default-features --all-targets`.
 It runs `go test` once, with a 20 minute timeout, on the local OS (`:325`).
 `gotip`, the nightly and the MSRV toolchain are optional there: a missing one
@@ -139,8 +139,9 @@ makes the run end `ci:local INCOMPLETE` (exit 3), not pass.
 `OJAS_WGPU_ALLOW_CPU_ADAPTER=1` for the wgpu tests (`:67-72`, `:127`); the
 whole `macos` job (`:133-192`: clippy, tests with `--exclude ojas-metal` and
 `OJAS_ALLOW_NO_GPU=1`, and an `ojas-metal` `--no-run` build); `go test` on
-both Linux and macOS (`:194-248`); and the cargo-deny action (`:329-352`,
-where `ci_local.sh` runs the installed `cargo deny`). On a Mac with a Metal 4
+both Linux and macOS (`:194-248`); `govulncheck` over `go` and `ffi/gusset`
+via `reusable-govulncheck.yml`; and the reusable `cargo-deny` workflow
+(`reusable-cargo-deny.yml`, where `ci_local.sh` runs the installed `cargo deny`). On a Mac with a Metal 4
 GPU `ci_local.sh` also runs the real `ojas-metal` tests, which no CI job runs
 (Linux builds a stub, macOS excludes it).
 
