@@ -5438,6 +5438,358 @@ pub fn linear_q_backward_input_dims(
     Ok(LinearQDims { linear, affine })
 }
 
+/// Dimensions of a checked [`crate::BackendModule::paged_kv_write`] call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PagedKvBlockWriteDims {
+    /// Number of tokens being scattered into the KV pool.
+    pub num_tokens: usize,
+    /// Total physical blocks in the cache pool.
+    pub num_blocks: usize,
+    /// Tokens per physical block.
+    pub block_size: usize,
+    /// Number of key/value heads.
+    pub kv_heads: usize,
+    /// Dimension of each attention head.
+    pub head_dim: usize,
+    /// Storage dtype of the paged KV pool.
+    pub page_dtype: crate::KvPageDType,
+}
+
+/// Check the operands of [`crate::BackendModule::paged_kv_write`]:
+/// `cache_pool` is `[num_blocks, block_size, Hkv, page_dtype.last_dim(D)]` with dtype
+/// `page_dtype.tensor_dtype()`, `src` is `F32 [N, Hkv, D]`, and `slot_mapping` is `U32 [N]`.
+pub fn paged_kv_write_dims(
+    cache_pool: &Tensor,
+    src: &Tensor,
+    slot_mapping: &Tensor,
+    block_size: usize,
+    page_dtype: crate::KvPageDType,
+) -> Result<PagedKvBlockWriteDims, OjasError> {
+    const OP: &str = "paged_kv_write";
+    if block_size == 0 {
+        return Err(refuse(OP, "block_size must be >= 1"));
+    }
+    let expected_dtype = page_dtype.tensor_dtype();
+    if cache_pool.dtype() != expected_dtype {
+        return Err(OjasError::Dtype {
+            op: OP,
+            expected: expected_dtype,
+            got: cache_pool.dtype(),
+        });
+    }
+    f32_operand(OP, src)?;
+    if slot_mapping.dtype() != DType::U32 {
+        return Err(OjasError::Dtype {
+            op: OP,
+            expected: DType::U32,
+            got: slot_mapping.dtype(),
+        });
+    }
+    let [num_blocks, pool_bs, kv_heads, pool_last] = rank4(OP, "cache_pool", cache_pool)?;
+    let [num_tokens, src_kv_heads, head_dim] = match *src.shape() {
+        [n, h, d] => [n, h, d],
+        ref other => {
+            return Err(refuse(
+                OP,
+                format!("src rank {} != 3, shape {other:?}", other.len()),
+            ))
+        }
+    };
+    let [map_len] = match *slot_mapping.shape() {
+        [n] => [n],
+        ref other => {
+            return Err(refuse(
+                OP,
+                format!("slot_mapping rank {} != 1, shape {other:?}", other.len()),
+            ))
+        }
+    };
+    if [num_blocks, pool_bs, kv_heads, head_dim, num_tokens].contains(&0) {
+        return Err(refuse(OP, "zero dimension in paged_kv_write operands"));
+    }
+    if pool_bs != block_size {
+        return Err(refuse(
+            OP,
+            format!("cache_pool block_size {pool_bs} != {block_size}"),
+        ));
+    }
+    if src_kv_heads != kv_heads {
+        return Err(refuse(
+            OP,
+            format!("src kv_heads {src_kv_heads} != cache_pool kv_heads {kv_heads}"),
+        ));
+    }
+    let expected_last = page_dtype.last_dim(head_dim);
+    if pool_last != expected_last {
+        return Err(refuse(
+            OP,
+            format!(
+                "cache_pool last dim {pool_last} != expected {expected_last} for {page_dtype:?} head_dim {head_dim}"
+            ),
+        ));
+    }
+    if map_len != num_tokens {
+        return Err(refuse(
+            OP,
+            format!("slot_mapping len {map_len} != src tokens {num_tokens}"),
+        ));
+    }
+    Ok(PagedKvBlockWriteDims {
+        num_tokens,
+        num_blocks,
+        block_size,
+        kv_heads,
+        head_dim,
+        page_dtype,
+    })
+}
+
+/// Dimensions of a checked [`crate::BackendModule::paged_kv_attention_forward`] call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PagedKvAttentionDims {
+    /// Batch size (number of sequences).
+    pub batch: usize,
+    /// Query sequence length per batch item.
+    pub tq: usize,
+    /// Number of query attention heads.
+    pub heads: usize,
+    /// Number of key/value attention heads.
+    pub kv_heads: usize,
+    /// Dimension of each attention head.
+    pub head_dim: usize,
+    /// Total physical blocks in the cache pool.
+    pub num_blocks: usize,
+    /// Tokens per physical block.
+    pub block_size: usize,
+    /// Maximum logical blocks per sequence in `block_tables`.
+    pub max_blocks_per_seq: usize,
+    /// Storage dtype of the paged KV pool.
+    pub page_dtype: crate::KvPageDType,
+    /// Optional sliding attention window length.
+    pub window: Option<usize>,
+}
+
+/// Check the operands of [`crate::BackendModule::paged_kv_attention_forward`]:
+/// `q` is `F32 [B, Tq, H, D]`, `k_pool` and `v_pool` are
+/// `[num_blocks, block_size, Hkv, page_dtype.last_dim(D)]` with dtype `page_dtype.tensor_dtype()`,
+/// `block_tables` is `U32 [B, max_blocks_per_seq]`, and `seq_lens` is `U32 [B]`.
+#[allow(clippy::too_many_arguments)]
+pub fn paged_kv_attention_dims(
+    q: &Tensor,
+    k_pool: &Tensor,
+    v_pool: &Tensor,
+    block_tables: &Tensor,
+    seq_lens: &Tensor,
+    block_size: usize,
+    page_dtype: crate::KvPageDType,
+    window: Option<usize>,
+) -> Result<PagedKvAttentionDims, OjasError> {
+    const OP: &str = "paged_kv_attention_forward";
+    if block_size == 0 {
+        return Err(refuse(OP, "block_size must be >= 1"));
+    }
+    if window == Some(0) {
+        return Err(refuse(OP, "attention window must be at least 1"));
+    }
+    f32_operand(OP, q)?;
+    let expected_dtype = page_dtype.tensor_dtype();
+    if k_pool.dtype() != expected_dtype {
+        return Err(OjasError::Dtype {
+            op: OP,
+            expected: expected_dtype,
+            got: k_pool.dtype(),
+        });
+    }
+    if v_pool.dtype() != expected_dtype {
+        return Err(OjasError::Dtype {
+            op: OP,
+            expected: expected_dtype,
+            got: v_pool.dtype(),
+        });
+    }
+    if block_tables.dtype() != DType::U32 {
+        return Err(OjasError::Dtype {
+            op: OP,
+            expected: DType::U32,
+            got: block_tables.dtype(),
+        });
+    }
+    if seq_lens.dtype() != DType::U32 {
+        return Err(OjasError::Dtype {
+            op: OP,
+            expected: DType::U32,
+            got: seq_lens.dtype(),
+        });
+    }
+    let [batch, tq, heads, head_dim] = rank4(OP, "q", q)?;
+    let k_shape = rank4(OP, "k_pool", k_pool)?;
+    let v_shape = rank4(OP, "v_pool", v_pool)?;
+    if k_shape != v_shape {
+        return Err(refuse(
+            OP,
+            format!("k_pool {k_shape:?} != v_pool {v_shape:?}"),
+        ));
+    }
+    let [num_blocks, pool_bs, kv_heads, pool_last] = k_shape;
+    let (bt_b, max_blocks_per_seq) = rank2(OP, "block_tables", block_tables)?;
+    let [sl_b] = match *seq_lens.shape() {
+        [b] => [b],
+        ref other => {
+            return Err(refuse(
+                OP,
+                format!("seq_lens rank {} != 1, shape {other:?}", other.len()),
+            ))
+        }
+    };
+    if [
+        batch,
+        tq,
+        heads,
+        head_dim,
+        num_blocks,
+        pool_bs,
+        kv_heads,
+        max_blocks_per_seq,
+    ]
+    .contains(&0)
+    {
+        return Err(refuse(OP, "zero dimension in paged_attention_forward"));
+    }
+    if pool_bs != block_size {
+        return Err(refuse(
+            OP,
+            format!("pool block_size {pool_bs} != {block_size}"),
+        ));
+    }
+    if heads % kv_heads != 0 {
+        return Err(refuse(
+            OP,
+            format!("{heads} query heads over {kv_heads} kv heads"),
+        ));
+    }
+    let expected_last = page_dtype.last_dim(head_dim);
+    if pool_last != expected_last {
+        return Err(refuse(
+            OP,
+            format!(
+                "pool last dim {pool_last} != expected {expected_last} for {page_dtype:?} head_dim {head_dim}"
+            ),
+        ));
+    }
+    if bt_b != batch || sl_b != batch {
+        return Err(refuse(
+            OP,
+            format!("batch mismatch: q={batch}, block_tables={bt_b}, seq_lens={sl_b}"),
+        ));
+    }
+    Ok(PagedKvAttentionDims {
+        batch,
+        tq,
+        heads,
+        kv_heads,
+        head_dim,
+        num_blocks,
+        block_size,
+        max_blocks_per_seq,
+        page_dtype,
+        window,
+    })
+}
+
+/// Dimensions of a checked [`crate::BackendModule::linear_quant_forward`] call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinearQuantDims {
+    /// Underlying linear projection dimensions.
+    pub linear: LinearDims,
+    /// Quantization scheme of the packed weight.
+    pub scheme: crate::QuantScheme,
+    /// Logical output row count of the weight matrix.
+    pub rows: usize,
+    /// Logical input column count of the weight matrix.
+    pub cols: usize,
+    /// Packed `u32` words per weight row.
+    pub words_per_row: usize,
+}
+
+/// Check the operands of [`crate::BackendModule::linear_quant_forward`].
+#[allow(clippy::too_many_arguments)]
+pub fn linear_quant_forward_dims(
+    input: &Tensor,
+    packed: &Tensor,
+    scales: Option<&Tensor>,
+    biases: Option<&Tensor>,
+    scheme: crate::QuantScheme,
+    rows: usize,
+    cols: usize,
+) -> Result<LinearQuantDims, OjasError> {
+    const OP: &str = "linear_quant_forward";
+    matmul_operand(OP, input)?;
+    if rows == 0 || cols == 0 {
+        return Err(refuse(OP, format!("empty weight [{rows}, {cols}]")));
+    }
+    if packed.dtype() != DType::U32 {
+        return Err(OjasError::Dtype {
+            op: OP,
+            expected: DType::U32,
+            got: packed.dtype(),
+        });
+    }
+    let words_per_row = scheme.packed_words_per_row(OP, cols)?;
+    let (pr, pw) = rank2(OP, "packed", packed)?;
+    if pr != rows || pw != words_per_row {
+        return Err(refuse(
+            OP,
+            format!("packed shape [{pr}, {pw}] != expected [{rows}, {words_per_row}]"),
+        ));
+    }
+    match scheme {
+        crate::QuantScheme::Affine(spec) => {
+            let s = scales.ok_or_else(|| refuse(OP, "Affine scheme requires scales"))?;
+            let b = biases.ok_or_else(|| refuse(OP, "Affine scheme requires biases"))?;
+            let affine = dequant_affine_bf16_dims_op(OP, packed, s, b, spec)?;
+            if affine.rows != rows || affine.cols != cols {
+                return Err(refuse(
+                    OP,
+                    format!(
+                        "affine dims [{}, {}] != [{rows}, {cols}]",
+                        affine.rows, affine.cols
+                    ),
+                ));
+            }
+        }
+        crate::QuantScheme::GgufQ4K | crate::QuantScheme::GgufQ6K => {
+            if scales.is_some() || biases.is_some() {
+                return Err(refuse(
+                    OP,
+                    format!("{scheme:?} does not accept external scales or biases"),
+                ));
+            }
+        }
+        crate::QuantScheme::Int8PerChannel => {
+            let s =
+                scales.ok_or_else(|| refuse(OP, "Int8PerChannel requires F32 [rows] scales"))?;
+            if biases.is_some() {
+                return Err(refuse(OP, "Int8PerChannel does not accept biases"));
+            }
+            f32_operand(OP, s)?;
+            if s.shape() != [rows] {
+                return Err(refuse(
+                    OP,
+                    format!("scales shape {:?} != [{rows}]", s.shape()),
+                ));
+            }
+        }
+    }
+    let linear = linear_dims_with_weight(OP, input, rows, cols)?;
+    Ok(LinearQuantDims {
+        linear,
+        scheme,
+        rows,
+        cols,
+        words_per_row,
+    })
+}
+
 fn rank2(op: &'static str, what: &str, tensor: &Tensor) -> Result<(usize, usize), OjasError> {
     match *tensor.shape() {
         [a, b] => Ok((a, b)),

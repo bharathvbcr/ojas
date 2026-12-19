@@ -1959,6 +1959,7 @@ pub(crate) enum Cmd {
         scales: Arg,
         biases: Arg,
         bits: ojas_core::AffineBits,
+        group_size: u32,
         rows: u32,
         cols: u32,
     },

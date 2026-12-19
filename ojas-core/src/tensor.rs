@@ -1732,6 +1732,18 @@ impl Tensor {
         }
     }
 
+    /// Mutable `U32` host slice over this tensor's contiguous window.
+    pub fn u32_slice_mut(&mut self) -> Result<&mut [u32], OjasError> {
+        const OP: &str = "Tensor::u32_slice_mut";
+        self.expect_dtype(OP, DType::U32)?;
+        let w = self.host_window(OP)?;
+        let dtype = self.dtype;
+        match self.host_data_mut(OP)? {
+            HostData::U32(v) => Ok(&mut v[w.start..w.start + w.len]),
+            _ => Err(storage_mismatch(OP, dtype)),
+        }
+    }
+
     /// Build a contiguous `Fp8E4M3` host tensor from raw E4M3FN bytes, charged to `budget`.
     pub fn from_fp8_bits(bits: &[u8], shape: &[usize], budget: &Budget) -> Result<Self, OjasError> {
         Self::from_fp8_e4m3_bits(bits, shape, budget)

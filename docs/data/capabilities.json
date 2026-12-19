@@ -18,7 +18,7 @@
     "implementations": {
       "cpu": {
         "crate": "ojas-cpu",
-        "implemented": 195,
+        "implemented": 198,
         "refusing_defaults": [],
         "trait_defaults": [
           "argmax_rows",
@@ -43,7 +43,7 @@
       },
       "metal": {
         "crate": "ojas-metal",
-        "implemented": 170,
+        "implemented": 171,
         "refusing_defaults": [
           "abs_backward",
           "abs_forward",
@@ -65,8 +65,10 @@
           "neg_backward",
           "neg_forward",
           "paged_attention_forward",
+          "paged_kv_attention_forward",
           "paged_kv_cache_write",
           "paged_kv_copy_blocks",
+          "paged_kv_write",
           "reduce_max",
           "reduce_max_backward",
           "reduce_min",
@@ -106,8 +108,10 @@
           "neg_backward",
           "neg_forward",
           "paged_attention_forward",
+          "paged_kv_attention_forward",
           "paged_kv_cache_write",
           "paged_kv_copy_blocks",
+          "paged_kv_write",
           "reduce_max",
           "reduce_max_backward",
           "reduce_min",
@@ -124,7 +128,7 @@
       },
       "wgpu": {
         "crate": "ojas-wgpu",
-        "implemented": 172,
+        "implemented": 176,
         "refusing_defaults": [
           "abs_backward",
           "abs_forward",
@@ -174,7 +178,6 @@
           "lend_host",
           "linear_accumulate",
           "linear_q_backward_input",
-          "linear_q_forward",
           "matmul_backward",
           "matmul_forward",
           "native_bf16_compute",
@@ -278,6 +281,7 @@
       "linear_bias_backward",
       "linear_bias_forward",
       "linear_cross_entropy_mean",
+      "linear_quant_forward",
       "log_backward",
       "log_forward",
       "log_sigmoid_backward",
@@ -295,8 +299,10 @@
       "nll_loss_backward",
       "nll_loss_forward",
       "paged_attention_forward",
+      "paged_kv_attention_forward",
       "paged_kv_cache_write",
       "paged_kv_copy_blocks",
+      "paged_kv_write",
       "permute",
       "pow_backward",
       "pow_forward",
@@ -341,7 +347,7 @@
       "to_fp8_e4m3",
       "to_fp8_e5m2"
     ],
-    "total_methods": 213
+    "total_methods": 216
   },
   "dtype": {
     "non_exhaustive": true,
