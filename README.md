@@ -557,9 +557,8 @@ Do not guess a path, version or command: read it from the files named below.
      Linux without a GPU (what the Linux CI job runs):
        OJAS_WGPU_ALLOW_CPU_ADAPTER=1 cargo test --workspace --release --no-fail-fast -- --test-threads=1
    Go bindings (the -a flag is required: Go's cache does not track libgusset.a):
-     cargo build -p ojas-gusset-engine
-     cd go && PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count=1 -timeout 15m ./...
-     (on Linux use PKG_CONFIG_PATH="$PWD/linux")
+     make -C go test
+     (or: cargo build -p ojas-gusset-engine && cd go && ./gen-pkgconfig.sh && PKG_CONFIG_PATH="$PWD/.pkgconfig/$(uname -s | tr '[:upper:]' '[:lower:]')-debug" go test -a -tags gusset_pkgconfig -count=1 -timeout 15m ./...)
    Every SKIP line is a test that did not run; count and report them separately.
 
 6. Rules for any change you make afterwards:
@@ -595,15 +594,16 @@ cargo test --workspace --release -- --test-threads=1
 ### In-Process Go Client Tests
 
 ```bash
-# 1. Build the umbrella Rust static library archive
-cargo build -p ojas-gusset-engine
+# Quickest path (builds libgusset.a, generates gusset.pc, runs go test -a):
+make -C go test
 
-# 2. Run the Go tests with pkg-config linking against target/debug/libgusset.a
-cd go && PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count=1 -timeout 15m ./...
+# Or run each step explicitly:
+cargo build -p ojas-gusset-engine
+cd go && ./gen-pkgconfig.sh && PKG_CONFIG_PATH="$PWD/.pkgconfig/$(uname -s | tr '[:upper:]' '[:lower:]')-debug" go test -a -tags gusset_pkgconfig -count=1 -timeout 15m ./...
 ```
 
 > [!CAUTION]
-> The `-a` flag is **mandatory** when testing Go bindings because Go's build cache does not monitor changes to `libgusset.a`. `go/gusset.pc` links Apple frameworks; on Linux systems use `PKG_CONFIG_PATH="$PWD/linux"`.
+> The `-a` flag is **mandatory** when testing Go bindings because Go's build cache does not monitor changes to `libgusset.a`. `go/gen-pkgconfig.sh` selects macOS Apple frameworks or Linux glibc libraries automatically.
 
 ---
 

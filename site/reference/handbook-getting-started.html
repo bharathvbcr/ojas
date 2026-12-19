@@ -211,7 +211,7 @@ cargo clippy --workspace --all-targets -- -D warnings</code></pre></div>
 <ul>
 <li><strong><code>extensions/tessl</code>:</strong> Apple Silicon Metal 4 extension, registered in the root workspace and target-gated via <code>cfg(target_os = &#34;macos&#34;)</code> so Linux builds compile stubs cleanly without Xcode.
 </li>
-<li><strong><code>ffi/gusset</code>:</strong> In-process Rust/Go FFI runtime contract, registered in the root workspace (<code>ffi/gusset/crates/gusset</code>) and referenced by <code>go/go.mod</code> (<code>replace =&gt; ../ffi/gusset</code>) and <code>go/gusset.pc</code> / <code>go/linux/gusset.pc</code>.
+<li><strong><code>ffi/gusset</code>:</strong> In-process Rust/Go FFI runtime contract, registered in the root workspace (<code>ffi/gusset/crates/gusset</code>) and referenced by <code>go/go.mod</code> (<code>replace =&gt; ../ffi/gusset</code>) and generated pkg-config (<code>go/gen-pkgconfig.sh</code>).
 </li>
 <li><strong><code>sparsl</code> (optional, external):</strong> <code>github.com/bharathvbcr/sparsl</code>. No ojas manifest depends on it.
 </li>
@@ -386,18 +386,15 @@ let tokens = model.generate(&amp;[1, 2, 3, 4], &amp;mut cache, &amp;cfg).unwrap(
 <h2 id="7-go-build-libgusseta-then-train">7. Go: build libgusset.a, then train <a class="anchor" href="#7-go-build-libgusseta-then-train" aria-label="Link to this section">#</a></h2>
 <p>The Go package <code>github.com/bharathvbcr/ojas/go</code> links the Rust engine in process. <code>ojas-gusset-engine</code> builds a static library named <code>gusset</code> (<code>ojas-gusset-engine/Cargo.toml:10-14</code>), and cgo links <code>-lgusset</code> through pkg-config (<code>go/gusset.pc</code>).</p>
 <h3 id="build-and-test">Build and test <a class="anchor" href="#build-and-test" aria-label="Link to this section">#</a></h3>
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code># 1. Build the umbrella Rust static library archive (debug profile)
-cargo build -p ojas-gusset-engine
-
-# 2. Run the Go tests with pkg-config linking against target/debug/libgusset.a
-cd go &amp;&amp; PKG_CONFIG_PATH=&#34;$PWD&#34; go test -a -tags gusset_pkgconfig -count=1 -timeout 15m ./...</code></pre></div>
-<p>Source: <code>README.md:577-580</code> and <code>go/README.md:174-177</code>. What the code confirms:</p>
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code># Quickest path (builds libgusset.a, generates gusset.pc, runs go test -a):
+make -C go test</code></pre></div>
+<p>Source: <code>go/README.md:175-192</code> and <code>go/Makefile</code>. What the code confirms:</p>
 <ul>
-<li><code>-a</code> is mandatory because Go&#39;s build cache does not track <code>libgusset.a</code> (<code>README.md:584</code>). Not reproduced here (unverified as an experiment).
+<li><code>-a</code> is mandatory because Go&#39;s build cache does not track <code>libgusset.a</code>.
 </li>
-<li><code>go/gusset.pc</code> sets its <code>libdir</code> to <code>&lt;prefix&gt;/target/debug</code> and links Apple frameworks, so it assumes the debug profile and macOS. On Linux use <code>PKG_CONFIG_PATH=&#34;$PWD/linux&#34;</code>: <code>go/linux/gusset.pc</code> links glibc libraries and also reads <code>target/debug</code>.
+<li><code>go/gen-pkgconfig.sh</code> generates <code>go/.pkgconfig/&lt;os&gt;-&lt;profile&gt;/gusset.pc</code> for the host OS (<code>darwin</code> or <code>linux</code>), Cargo profile (<code>debug</code> or <code>release</code>), and effective <code>CARGO_TARGET_DIR</code>.
 </li>
-<li>The build tag is <code>gusset_pkgconfig</code> (<code>go/api.go:55</code>).
+<li>The build tag is <code>gusset_pkgconfig</code> (<code>go/api.go</code>).
 </li>
 </ul>
 <h3 id="hello-go">Hello Go <a class="anchor" href="#hello-go" aria-label="Link to this section">#</a></h3>

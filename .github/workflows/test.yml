@@ -157,9 +157,9 @@ jobs:
       matrix:
         include:
           - os: ubuntu-24.04
-            pc: linux
+            pc_os: linux
           - os: macos-latest
-            pc: .
+            pc_os: darwin
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -177,6 +177,8 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: false
+      - name: gusset version parity (ffi/gusset, Cargo, and go.mod)
+        run: ./scripts/check_gusset_parity.sh
       - name: capabilities.json matches Cargo metadata and Rust source
         run: cargo run -p xtask -- doc-parity --check
       - name: rustdoc (deny warnings and missing_docs on macOS)
@@ -204,13 +206,15 @@ jobs:
       - name: go artifact helper tests (pure Go, no cgo)
         working-directory: go
         run: go test -count=1 ./internal/artifact/... ./cmd/ojas-fetch-lib/...
-      - name: Build libgusset.a (debug, the profile go/*.pc link)
+      - name: Build libgusset.a (debug, the profile generated gusset.pc links)
         run: cargo build -p ojas-gusset-engine
-      - name: go test
+      - name: Generate gusset.pc and run go test
         working-directory: go
         # -a: Go's build cache does not track libgusset.a, so without it a
         # rebuilt archive can be skipped in favour of a stale link.
-        run: PKG_CONFIG_PATH="$PWD/${{ matrix.pc }}" go test -a -tags gusset_pkgconfig -count=1 -timeout 20m ./...
+        run: |
+          ./gen-pkgconfig.sh --os "${{ matrix.pc_os }}" --profile debug
+          PKG_CONFIG_PATH="$PWD/.pkgconfig/${{ matrix.pc_os }}-debug" go test -a -tags gusset_pkgconfig -count=1 -timeout 20m ./...
 
   gpu-compile:
     name: HIP compile-only

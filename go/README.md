@@ -193,20 +193,31 @@ Every prebuilt archive is built with `panic = "unwind"` (Gusset R2), stripped of
 
 ### Option 2: Build locally from source (contributors with Rust)
 
+`gusset` (`v0.0.3`) lives in-repo under `ffi/gusset` and is wired into both Cargo (`../ffi/gusset/crates/gusset`) and `go/go.mod` (`replace => ../ffi/gusset`). `go/gen-pkgconfig.sh` generates `go/.pkgconfig/<os>-<profile>/gusset.pc` from the resolved Go module (or a `gusset/install.sh` prefix via `--gusset-prefix`), selecting the right platform flags for macOS or Linux and resolving `CARGO_TARGET_DIR` automatically:
+
 ```bash
-# 1. Build the umbrella Rust static library archive
+# Quickest path (builds libgusset.a, generates gusset.pc, runs go test -a):
+make -C go test
+
+# Release profile:
+make -C go test-release
+
+# Or run each step explicitly:
+# 1. Build the umbrella Rust static library archive (add --release for release profile)
 cargo build -p ojas-gusset-engine
 
-# 2. Run the Go tests with pkg-config linking against target/debug/libgusset.a
-#    (macOS: $PWD; Linux: $PWD/linux).
-#    -a is required after rebuilding libgusset.a because Go's build cache does not track it.
-cd go && PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -v -count=1 ./...
+# 2. Generate go/.pkgconfig/<os>-debug/gusset.pc for the host OS
+cd go && ./gen-pkgconfig.sh
+
+# 3. Run the Go tests with pkg-config linking against libgusset.a.
+#    -a is required: Go's build cache does not track libgusset.a!
+PKG_CONFIG_PATH="$PWD/.pkgconfig/$(uname -s | tr '[:upper:]' '[:lower:]')-debug" go test -a -tags gusset_pkgconfig -v -count=1 ./...
 ```
 
-Or use the convenience Makefile / CLI helper (which also strips LLVM bitcode via `scripts/strip_bitcode.sh` into `target/gusset-stage/debug`):
+Or build, strip LLVM bitcode (via `scripts/strip_bitcode.sh` into `target/gusset-stage/debug`) and test in one step:
 
 ```bash
-make -C go test
+make -C go test-stripped
 # or:
 cd go && go run ./cmd/ojas-fetch-lib -build-local -- go test -a -tags gusset_pkgconfig -v -count=1 ./...
 ```
@@ -216,4 +227,4 @@ The tests load `../ojas-capi/tests/fixtures/nano.safetensors`, a checked-in 40 K
 > [!CAUTION]
 > When rebuilding `libgusset.a` locally, pass `-a` to `go test` (or use `make -C go test`). Go's build cache does not monitor changes to external static archives (`libgusset.a`), so omitting `-a` after a local Rust rebuild may link stale object code.
 >
-> On Linux, use `PKG_CONFIG_PATH="$PWD/linux"` (or `PKG_CONFIG_PATH="$PWD/linux/release"` for release builds) to link glibc libraries (`-lgcc_s -lutil -lrt -lpthread -lm -ldl -lc`) instead of Apple macOS frameworks.
+> For macOS, Linux, or release profiles, pass `--os darwin|linux` and `--profile debug|release` to `./gen-pkgconfig.sh` (or use `make -C go pkgconfig` / `make -C go pkgconfig-release`). Each OS/profile pair writes to its own `go/.pkgconfig/<os>-<profile>/` directory so concurrent runs do not clobber each other. If you installed `gusset` headers via `gusset/install.sh`, pass `--gusset-prefix "$PREFIX"` to point `Cflags` at `$PREFIX/include`.
