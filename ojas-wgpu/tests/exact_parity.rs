@@ -306,3 +306,446 @@ fn wgpu_exact_core_ops_match_cpu_exact_bit_for_bit() {
         })
     ));
 }
+
+fn to_f16_tensor(vals: &[f32], shape: &[usize], budget: &Budget) -> Tensor {
+    let bytes: Vec<u8> = vals
+        .iter()
+        .flat_map(|&v| ojas_core::f32_to_f16(v).to_le_bytes())
+        .collect();
+    Tensor::from_le_reader(shape, DType::F16, budget, |offset, dst| {
+        let off = offset as usize;
+        dst.copy_from_slice(&bytes[off..off + dst.len()]);
+        Ok::<_, OjasError>(())
+    })
+    .unwrap()
+}
+
+fn transpose_2d(t: &Tensor) -> Tensor {
+    let s = t.shape();
+    assert_eq!(s.len(), 2);
+    t.view(&[s[1], s[0]], &[1, s[1]], 0).unwrap()
+}
+
+fn materialize_2d_transposed_f32(
+    vals: &[f32],
+    rows: usize,
+    cols: usize,
+    is_f16: bool,
+    budget: &Budget,
+) -> Tensor {
+    let mut out = Vec::with_capacity(rows * cols);
+    for c in 0..cols {
+        for r in 0..rows {
+            let v = vals[r * cols + c];
+            let v = if is_f16 {
+                ojas_core::f16_to_f32(ojas_core::f32_to_f16(v))
+            } else {
+                v
+            };
+            out.push(v);
+        }
+    }
+    Tensor::from_f32(&out, &[cols, rows], budget).unwrap()
+}
+
+#[test]
+fn wgpu_exact_strided_and_f16_ops_match_cpu_exact() {
+    let budget = Budget::new(64 * 1024 * 1024);
+    let Some(gpu) = open_or_skip(
+        Gpu::Wgpu,
+        "wgpu_exact_strided_and_f16_ops_match_cpu_exact",
+        WgpuBackend::open(budget.clone()),
+    ) else {
+        return;
+    };
+    let gpu = gpu.with_numerics(Numerics::Exact);
+    let cpu = CpuBackend::new(budget.clone()).with_numerics(Numerics::Exact);
+
+    // Non-contiguous transposed F32 inputs: [5, 7] -> transpose -> [7, 5].
+    let a_vals = data(35, 101);
+    let b_vals = data(35, 102);
+    let a_base_h = Tensor::from_f32(&a_vals, &[5, 7], &budget).unwrap();
+    let b_base_h = Tensor::from_f32(&b_vals, &[5, 7], &budget).unwrap();
+    let a_t_h = transpose_2d(&a_base_h);
+    let b_t_h = transpose_2d(&b_base_h);
+    assert!(!a_t_h.is_contiguous().unwrap());
+
+    let a_t_d = transpose_2d(&gpu.upload(&a_base_h).unwrap());
+    let b_t_d = transpose_2d(&gpu.upload(&b_base_h).unwrap());
+    assert!(!a_t_d.is_contiguous().unwrap());
+
+    // Materialized contiguous F32 copy for bit-exact comparison against CPU contiguous exact_sigmoid.
+    let a_t_mat = materialize_2d_transposed_f32(&a_vals, 5, 7, false, &budget);
+
+    assert_bits_eq(
+        "strided relu_forward",
+        &gpu.download(&gpu.relu_forward(&a_t_d).unwrap()).unwrap(),
+        &cpu.relu_forward(&a_t_h).unwrap(),
+    );
+    assert_bits_eq(
+        "strided sigmoid_forward",
+        &gpu.download(&gpu.sigmoid_forward(&a_t_d).unwrap()).unwrap(),
+        &cpu.sigmoid_forward(&a_t_mat).unwrap(),
+    );
+    assert_bits_eq(
+        "strided silu_forward",
+        &gpu.download(&gpu.silu_forward(&a_t_d).unwrap()).unwrap(),
+        &cpu.silu_forward(&a_t_mat).unwrap(),
+    );
+    assert_bits_eq(
+        "strided scale_forward",
+        &gpu.download(&gpu.scale_forward(&a_t_d, 1.375).unwrap())
+            .unwrap(),
+        &cpu.scale_forward(&a_t_h, 1.375).unwrap(),
+    );
+    assert_bits_eq(
+        "strided mul_forward",
+        &gpu.download(&gpu.mul_forward(&a_t_d, &b_t_d).unwrap())
+            .unwrap(),
+        &cpu.mul_forward(&a_t_h, &b_t_h).unwrap(),
+    );
+    assert_bits_eq(
+        "strided residual_add_forward",
+        &gpu.download(&gpu.residual_add_forward(&a_t_d, &b_t_d).unwrap())
+            .unwrap(),
+        &cpu.residual_add_forward(&a_t_h, &b_t_h).unwrap(),
+    );
+
+    // Broadcasted F32 binary: [4, 5] op [1, 5] and [4, 1] op [1, 5].
+    let bc_a_h = Tensor::from_f32(&data(20, 103), &[4, 5], &budget).unwrap();
+    let bc_row_h = Tensor::from_f32(&data(5, 104), &[1, 5], &budget).unwrap();
+    let bc_col_h = Tensor::from_f32(&data(4, 105), &[4, 1], &budget).unwrap();
+    let bc_a_d = gpu.upload(&bc_a_h).unwrap();
+    let bc_row_d = gpu.upload(&bc_row_h).unwrap();
+    let bc_col_d = gpu.upload(&bc_col_h).unwrap();
+
+    assert_bits_eq(
+        "broadcast residual_add_forward",
+        &gpu.download(&gpu.residual_add_forward(&bc_a_d, &bc_row_d).unwrap())
+            .unwrap(),
+        &cpu.residual_add_forward(&bc_a_h, &bc_row_h).unwrap(),
+    );
+    assert_bits_eq(
+        "broadcast mul_forward",
+        &gpu.download(&gpu.mul_forward(&bc_col_d, &bc_row_d).unwrap())
+            .unwrap(),
+        &cpu.mul_forward(&bc_col_h, &bc_row_h).unwrap(),
+    );
+
+    // F16 inputs (contiguous, transposed, and binary).
+    let f16_a_vals = data(30, 106);
+    let f16_b_vals = data(30, 107);
+    let f16_a_h = to_f16_tensor(&f16_a_vals, &[5, 6], &budget);
+    let f16_b_h = to_f16_tensor(&f16_b_vals, &[5, 6], &budget);
+    let f16_a_t_h = transpose_2d(&f16_a_h);
+    let f16_a_t_mat = materialize_2d_transposed_f32(&f16_a_vals, 5, 6, true, &budget);
+    let f16_a_d = gpu.upload(&f16_a_h).unwrap();
+    let f16_b_d = gpu.upload(&f16_b_h).unwrap();
+    let f16_a_t_d = transpose_2d(&f16_a_d);
+
+    assert_bits_eq(
+        "f16 transposed relu_forward",
+        &gpu.download(&gpu.relu_forward(&f16_a_t_d).unwrap())
+            .unwrap(),
+        &cpu.relu_forward(&f16_a_t_h).unwrap(),
+    );
+    assert_bits_eq(
+        "f16 transposed sigmoid_forward",
+        &gpu.download(&gpu.sigmoid_forward(&f16_a_t_d).unwrap())
+            .unwrap(),
+        &cpu.sigmoid_forward(&f16_a_t_mat).unwrap(),
+    );
+    assert_bits_eq(
+        "f16 transposed silu_forward",
+        &gpu.download(&gpu.silu_forward(&f16_a_t_d).unwrap())
+            .unwrap(),
+        &cpu.silu_forward(&f16_a_t_mat).unwrap(),
+    );
+    assert_bits_eq(
+        "f16 transposed scale_forward",
+        &gpu.download(&gpu.scale_forward(&f16_a_t_d, -0.5).unwrap())
+            .unwrap(),
+        &cpu.scale_forward(&f16_a_t_h, -0.5).unwrap(),
+    );
+    assert_bits_eq(
+        "f16 mul_forward",
+        &gpu.download(&gpu.mul_forward(&f16_a_d, &f16_b_d).unwrap())
+            .unwrap(),
+        &cpu.mul_forward(&f16_a_h, &f16_b_h).unwrap(),
+    );
+    assert_bits_eq(
+        "f16 residual_add_forward",
+        &gpu.download(&gpu.residual_add_forward(&f16_a_d, &f16_b_d).unwrap())
+            .unwrap(),
+        &cpu.residual_add_forward(&f16_a_h, &f16_b_h).unwrap(),
+    );
+}
+
+#[test]
+fn wgpu_exact_strided_and_sigmoid_non_finite_faults() {
+    let budget = Budget::new(64 * 1024 * 1024);
+    let Some(gpu) = open_or_skip(
+        Gpu::Wgpu,
+        "wgpu_exact_strided_and_sigmoid_non_finite_faults",
+        WgpuBackend::open(budget.clone()),
+    ) else {
+        return;
+    };
+    let gpu = gpu.with_numerics(Numerics::Exact);
+
+    let finite_d = gpu
+        .upload(&Tensor::from_f32(&[0.5, -0.5, 1.0, -1.0], &[2, 2], &budget).unwrap())
+        .unwrap();
+
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        // Contiguous sigmoid_forward and sigmoid_backward must report NonFinite on NaN/+Inf/-Inf.
+        let bad_contig = gpu
+            .upload(&Tensor::from_f32(&[0.25, bad, -0.25, 0.5], &[2, 2], &budget).unwrap())
+            .unwrap();
+        let err = gpu
+            .sigmoid_forward(&bad_contig)
+            .and_then(|t| gpu.download(&t))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                OjasError::NonFinite {
+                    op: "sigmoid_forward"
+                }
+            ),
+            "expected NonFinite for contiguous sigmoid_forward({bad}), got {err:?}"
+        );
+
+        let err = gpu
+            .sigmoid_backward(&bad_contig, &finite_d)
+            .and_then(|t| gpu.download(&t))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                OjasError::NonFinite {
+                    op: "sigmoid_backward"
+                }
+            ),
+            "expected NonFinite for contiguous sigmoid_backward(x={bad}), got {err:?}"
+        );
+
+        let err = gpu
+            .sigmoid_backward(&finite_d, &bad_contig)
+            .and_then(|t| gpu.download(&t))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                OjasError::NonFinite {
+                    op: "sigmoid_backward"
+                }
+            ),
+            "expected NonFinite for contiguous sigmoid_backward(gy={bad}), got {err:?}"
+        );
+
+        // Non-contiguous (transposed) F32 strided unary & binary ops.
+        let bad_t = transpose_2d(&bad_contig);
+        let fin_t = transpose_2d(&finite_d);
+
+        for (name, res) in [
+            (
+                "relu_forward",
+                gpu.relu_forward(&bad_t).and_then(|t| gpu.download(&t)),
+            ),
+            (
+                "sigmoid_forward",
+                gpu.sigmoid_forward(&bad_t).and_then(|t| gpu.download(&t)),
+            ),
+            (
+                "silu_forward",
+                gpu.silu_forward(&bad_t).and_then(|t| gpu.download(&t)),
+            ),
+            (
+                "scale_forward",
+                gpu.scale_forward(&bad_t, 2.0)
+                    .and_then(|t| gpu.download(&t)),
+            ),
+            (
+                "mul_forward",
+                gpu.mul_forward(&bad_t, &fin_t)
+                    .and_then(|t| gpu.download(&t)),
+            ),
+            (
+                "residual_add_forward",
+                gpu.residual_add_forward(&bad_t, &fin_t)
+                    .and_then(|t| gpu.download(&t)),
+            ),
+        ] {
+            let err = res.unwrap_err();
+            assert!(
+                matches!(err, OjasError::NonFinite { op } if op == name),
+                "expected NonFinite for strided {name}({bad}), got {err:?}"
+            );
+        }
+
+        // F16 strided unary & binary ops.
+        let bad_f16 = gpu
+            .upload(&to_f16_tensor(&[0.25, bad, -0.25, 0.5], &[2, 2], &budget))
+            .unwrap();
+        let fin_f16 = gpu
+            .upload(&to_f16_tensor(&[0.5, -0.5, 1.0, -1.0], &[2, 2], &budget))
+            .unwrap();
+        let err = gpu
+            .sigmoid_forward(&bad_f16)
+            .and_then(|t| gpu.download(&t))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                OjasError::NonFinite {
+                    op: "sigmoid_forward"
+                }
+            ),
+            "expected NonFinite for f16 sigmoid_forward({bad}), got {err:?}"
+        );
+        let err = gpu
+            .mul_forward(&bad_f16, &fin_f16)
+            .and_then(|t| gpu.download(&t))
+            .unwrap_err();
+        assert!(
+            matches!(err, OjasError::NonFinite { op: "mul_forward" }),
+            "expected NonFinite for f16 mul_forward({bad}), got {err:?}"
+        );
+    }
+
+    // Output overflow on strided scale_forward and residual_add_forward.
+    let big_t = transpose_2d(
+        &gpu.upload(&Tensor::from_f32(&[f32::MAX, 1.0, 2.0, 3.0], &[2, 2], &budget).unwrap())
+            .unwrap(),
+    );
+    let err = gpu
+        .scale_forward(&big_t, 2.0)
+        .and_then(|t| gpu.download(&t))
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        OjasError::NonFinite {
+            op: "scale_forward"
+        }
+    ));
+    let err = gpu
+        .residual_add_forward(&big_t, &big_t)
+        .and_then(|t| gpu.download(&t))
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        OjasError::NonFinite {
+            op: "residual_add_forward"
+        }
+    ));
+}
+
+#[test]
+fn wgpu_exact_strided_non_exact_and_broadcast_backward_fail_closed() {
+    let budget = Budget::new(64 * 1024 * 1024);
+    let Some(gpu) = open_or_skip(
+        Gpu::Wgpu,
+        "wgpu_exact_strided_non_exact_and_broadcast_backward_fail_closed",
+        WgpuBackend::open(budget.clone()),
+    ) else {
+        return;
+    };
+    let gpu = gpu.with_numerics(Numerics::Exact);
+
+    let a_d = gpu
+        .upload(&Tensor::from_f32(&data(12, 201), &[3, 4], &budget).unwrap())
+        .unwrap();
+    let b_d = gpu
+        .upload(&Tensor::from_f32(&data(12, 202), &[3, 4], &budget).unwrap())
+        .unwrap();
+    let a_t = transpose_2d(&a_d);
+    let b_t = transpose_2d(&b_d);
+
+    // Non-exact strided unary modes fail closed.
+    assert!(matches!(
+        gpu.tanh_forward(&a_t),
+        Err(OjasError::Unsupported {
+            op: "tanh_forward",
+            ..
+        })
+    ));
+    assert!(matches!(
+        gpu.gelu_erf_forward(&a_t),
+        Err(OjasError::Unsupported {
+            op: "gelu_erf_forward",
+            ..
+        })
+    ));
+    assert!(matches!(
+        gpu.gelu_tanh_forward(&a_t),
+        Err(OjasError::Unsupported {
+            op: "gelu_tanh_forward",
+            ..
+        })
+    ));
+    assert!(matches!(
+        gpu.pow_forward(&a_t, 2.0),
+        Err(OjasError::Unsupported {
+            op: "pow_forward",
+            ..
+        })
+    ));
+    assert!(matches!(
+        gpu.exp_forward(&a_t),
+        Err(OjasError::Unsupported {
+            op: "exp_forward",
+            ..
+        })
+    ));
+    assert!(matches!(
+        gpu.sub_forward(&a_t, &b_t),
+        Err(OjasError::Unsupported {
+            op: "sub_forward",
+            ..
+        })
+    ));
+    assert!(matches!(
+        gpu.div_forward(&a_t, &b_t),
+        Err(OjasError::Unsupported {
+            op: "div_forward",
+            ..
+        })
+    ));
+
+    // Broadcasted backward reductions are out of scope and must fail closed under Numerics::Exact.
+    let row_d = gpu
+        .upload(&Tensor::from_f32(&data(4, 203), &[1, 4], &budget).unwrap())
+        .unwrap();
+    let gy_d = gpu
+        .upload(&Tensor::from_f32(&data(12, 204), &[3, 4], &budget).unwrap())
+        .unwrap();
+    assert!(matches!(
+        gpu.residual_add_backward(&a_d, &row_d, &gy_d),
+        Err(OjasError::Unsupported {
+            op: "broadcast_add_backward",
+            ..
+        })
+    ));
+    assert!(matches!(
+        gpu.mul_backward(&a_d, &row_d, &gy_d),
+        Err(OjasError::Unsupported {
+            op: "broadcast_mul_backward",
+            ..
+        })
+    ));
+    assert!(matches!(
+        gpu.broadcast_add_backward(&a_d, &row_d, &gy_d),
+        Err(OjasError::Unsupported {
+            op: "broadcast_add_backward",
+            ..
+        })
+    ));
+    assert!(matches!(
+        gpu.broadcast_mul_backward(&a_d, &row_d, &gy_d),
+        Err(OjasError::Unsupported {
+            op: "broadcast_mul_backward",
+            ..
+        })
+    ));
+}

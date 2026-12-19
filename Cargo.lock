@@ -553,26 +553,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ojas"
-version = "0.1.0"
-dependencies = [
- "ojas-autograd",
- "ojas-calibrate",
- "ojas-core",
- "ojas-cpu",
- "ojas-data",
- "ojas-device",
- "ojas-hip",
- "ojas-infer",
- "ojas-io",
- "ojas-metal",
- "ojas-model",
- "ojas-nn",
- "ojas-train",
- "ojas-wgpu",
-]
-
-[[package]]
 name = "ojas-autograd"
 version = "0.1.0"
 dependencies = [
@@ -734,6 +714,26 @@ dependencies = [
  "ojas-test-support",
  "ojas-train",
  "tessl",
+]
+
+[[package]]
+name = "ojas-ml"
+version = "0.1.0"
+dependencies = [
+ "ojas-autograd",
+ "ojas-calibrate",
+ "ojas-core",
+ "ojas-cpu",
+ "ojas-data",
+ "ojas-device",
+ "ojas-hip",
+ "ojas-infer",
+ "ojas-io",
+ "ojas-metal",
+ "ojas-model",
+ "ojas-nn",
+ "ojas-train",
+ "ojas-wgpu",
 ]
 
 [[package]]

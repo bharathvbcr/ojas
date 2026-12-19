@@ -27,6 +27,7 @@ pub fn emit_msl(specs: &[KernelSpec]) -> String {
          \n\
          #define GEN_ST_IN 0u\n\
          #define GEN_ST_OUT 1u\n\
+         #define GEN_ST_RANGE 2u\n\
          #define GEN_CHUNK 4096u\n\
          #define GEN_THREADS 256u\n\
          \n\
@@ -169,6 +170,37 @@ pub fn emit_msl(specs: &[KernelSpec]) -> String {
              }\n\
              return as_type<float>(sign_bit);\n\
          }\n\
+         \n\
+         inline bool gen_wide_isfinite(GenWideFloat a) {\n\
+             return (as_type<uint>(a.m) & 0x7f800000u) != 0x7f800000u;\n\
+         }\n\
+         \n\
+         inline GenWideFloat gen_wide_from_u32(uint v) {\n\
+             if (v == 0u) return GenWideFloat{0.0f, 0};\n\
+             const uint hi = v >> 16u;\n\
+             const uint lo = v & 0xffffu;\n\
+             return gen_wide_add(gen_wide_normalize((float)hi, 16), gen_wide_from_f32((float)lo));\n\
+         }\n\
+         \n\
+         inline GenWideFloat gen_block_sum_wide(GenWideFloat v, threadgroup GenWideFloat *sh, uint tid) {\n\
+             sh[tid] = v;\n\
+             threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             for (uint s = GEN_THREADS >> 1u; s > 0u; s >>= 1u) {\n\
+                 if (tid < s) sh[tid] = gen_wide_add(sh[tid], sh[tid + s]);\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             }\n\
+             return sh[0];\n\
+         }\n\
+         \n\
+         inline uint gen_block_sum_u32(uint v, threadgroup uint *sh, uint tid) {\n\
+             sh[tid] = v;\n\
+             threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             for (uint s = GEN_THREADS >> 1u; s > 0u; s >>= 1u) {\n\
+                 if (tid < s) sh[tid] += sh[tid + s];\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             }\n\
+             return sh[0];\n\
+         }\n\
          \n",
     );
 
@@ -219,25 +251,23 @@ pub fn emit_msl(specs: &[KernelSpec]) -> String {
 
     if has_block_reduce {
         out.push_str(
-            "// Stage 2 of deterministic BlockReduceMean: sum chunk partials and divide by n.\n\
+            "// Stage 2 of deterministic BlockReduceMean: sum GenWideFloat chunk partials and divide by denom.\n\
              kernel void ojas_gen_reduce_mean_finish(\n\
-                 device const float *part [[buffer(0)]],\n\
+                 device const GenWideFloat *part [[buffer(0)]],\n\
                  device float *out [[buffer(1)]],\n\
                  device atomic_uint *st [[buffer(2)]],\n\
                  constant uint &count [[buffer(3)]],\n\
-                 constant float &n_f32 [[buffer(4)]],\n\
-                 uint tid [[thread_index_in_threadgroup]],\n\
-                 uint sg [[simdgroup_index_in_threadgroup]],\n\
-                 uint lane [[thread_index_in_simdgroup]])\n\
+                 constant uint &denom [[buffer(4)]],\n\
+                 uint tid [[thread_index_in_threadgroup]])\n\
              {\n\
-                 threadgroup float sh[GEN_THREADS / 32u];\n\
-                 float acc = 0.0f;\n\
+                 threadgroup GenWideFloat sh_w[GEN_THREADS];\n\
+                 GenWideFloat acc = GenWideFloat{0.0f, 0};\n\
                  for (uint j = tid; j < count; j += GEN_THREADS) {\n\
-                     acc += part[j];\n\
+                     acc = gen_wide_add(acc, part[j]);\n\
                  }\n\
-                 float total = gen_block_sum(acc, sh, tid, sg, lane);\n\
+                 GenWideFloat total = gen_block_sum_wide(acc, sh_w, tid);\n\
                  if (tid == 0u) {\n\
-                     float mean = precise::divide(total, n_f32);\n\
+                     float mean = (denom == 0u) ? NAN : gen_wide_to_f32(gen_wide_div(total, gen_wide_from_u32(denom)));\n\
                      if (!isfinite(mean)) {\n\
                          atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);\n\
                      }\n\
@@ -249,91 +279,90 @@ pub fn emit_msl(specs: &[KernelSpec]) -> String {
 
     if has_bce_opts {
         out.push_str(
-            "// Stage 2 of masked BCE reduction: sum chunk losses and active counts.\n\
+            "// Stage 2 of masked BCE reduction: sum GenWideFloat chunk losses and exact u32 active counts.\n\
              kernel void ojas_gen_reduce_masked_finish(\n\
-                 device const float *part_s [[buffer(0)]],\n\
-                 device const float *part_c [[buffer(1)]],\n\
+                 device const GenWideFloat *part_s [[buffer(0)]],\n\
+                 device const uint *part_c [[buffer(1)]],\n\
                  device float *out [[buffer(2)]],\n\
                  device atomic_uint *st [[buffer(3)]],\n\
                  constant uint &count [[buffer(4)]],\n\
                  constant uint &mode [[buffer(5)]],\n\
-                 uint tid [[thread_index_in_threadgroup]],\n\
-                 uint sg [[simdgroup_index_in_threadgroup]],\n\
-                 uint lane [[thread_index_in_simdgroup]])\n\
+                 uint tid [[thread_index_in_threadgroup]])\n\
              {\n\
-                 threadgroup float sh[GEN_THREADS / 32u];\n\
-                 float acc_s = 0.0f;\n\
-                 float acc_c = 0.0f;\n\
+                 threadgroup GenWideFloat sh_w[GEN_THREADS];\n\
+                 threadgroup uint sh_u[GEN_THREADS];\n\
+                 GenWideFloat acc_s = GenWideFloat{0.0f, 0};\n\
+                 uint acc_c = 0u;\n\
                  for (uint j = tid; j < count; j += GEN_THREADS) {\n\
-                     acc_s += part_s[j];\n\
+                     acc_s = gen_wide_add(acc_s, part_s[j]);\n\
                      acc_c += part_c[j];\n\
                  }\n\
-                 float total_s = gen_block_sum(acc_s, sh, tid, sg, lane);\n\
-                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
-                 float total_c = gen_block_sum(acc_c, sh, tid, sg, lane);\n\
+                 GenWideFloat total_s = gen_block_sum_wide(acc_s, sh_w, tid);\n\
+                 uint total_c = gen_block_sum_u32(acc_c, sh_u, tid);\n\
                  if (tid == 0u) {\n\
-                     float res = total_s;\n\
-                     if (mode == 0u) {\n\
-                         res = (total_c == 0.0f) ? NAN : precise::divide(total_s, total_c);\n\
-                     }\n\
+                     float res = (mode == 0u)\n\
+                         ? ((total_c == 0u) ? NAN : gen_wide_to_f32(gen_wide_div(total_s, gen_wide_from_u32(total_c))))\n\
+                         : gen_wide_to_f32(total_s);\n\
                      if (!isfinite(res)) {\n\
                          atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);\n\
                      }\n\
                      out[0] = res;\n\
                  }\n\
              }\n\n\
-             // Stage 1 active-element count for masked BCE backward Mean.\n\
+             // Stage 1 active-element count for masked BCE backward Mean (exact u32).\n\
              kernel void ojas_gen_mask_count_partial(\n\
                  device const float *mask [[buffer(0)]],\n\
-                 device float *part [[buffer(1)]],\n\
+                 device uint *part [[buffer(1)]],\n\
                  device atomic_uint *st [[buffer(2)]],\n\
                  constant uint &n [[buffer(3)]],\n\
                  uint tg [[threadgroup_position_in_grid]],\n\
-                 uint tid [[thread_index_in_threadgroup]],\n\
-                 uint sg [[simdgroup_index_in_threadgroup]],\n\
-                 uint lane [[thread_index_in_simdgroup]])\n\
+                 uint tid [[thread_index_in_threadgroup]])\n\
              {\n\
-                 threadgroup float sh[GEN_THREADS / 32u];\n\
+                 threadgroup uint sh_u[GEN_THREADS];\n\
                  const uint start = tg * GEN_CHUNK;\n\
                  bool bad_in = false;\n\
-                 float acc = 0.0f;\n\
+                 bool bad_range = false;\n\
+                 uint acc = 0u;\n\
                  for (uint j = 0u; j < GEN_CHUNK / GEN_THREADS; ++j) {\n\
                      const uint i = start + j * GEN_THREADS + tid;\n\
                      if (i < n) {\n\
                          const float mv = mask[i];\n\
-                         if (!isfinite(mv) || mv < 0.0f) bad_in = true;\n\
-                         if (mv > 0.0f) acc += 1.0f;\n\
+                         if (!isfinite(mv)) {\n\
+                             bad_in = true;\n\
+                         } else {\n\
+                             if (mv < 0.0f) bad_range = true;\n\
+                             if (mv != 0.0f) acc += 1u;\n\
+                         }\n\
                      }\n\
                  }\n\
                  if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);\n\
-                 float total = gen_block_sum(acc, sh, tid, sg, lane);\n\
+                 if (bad_range) atomic_store_explicit(&st[GEN_ST_RANGE], 1u, memory_order_relaxed);\n\
+                 uint total = gen_block_sum_u32(acc, sh_u, tid);\n\
                  if (tid == 0u) part[tg] = total;\n\
              }\n\n\
-             // Stage 2 active-element scale for masked BCE backward Mean.\n\
+             // Stage 2 active-element scale for masked BCE backward Mean (exact u32 count).\n\
              kernel void ojas_gen_mask_scale_finish(\n\
-                 device const float *part [[buffer(0)]],\n\
+                 device const uint *part [[buffer(0)]],\n\
                  device const float *grad [[buffer(1)]],\n\
                  device float *out [[buffer(2)]],\n\
                  device atomic_uint *st [[buffer(3)]],\n\
                  constant uint &count [[buffer(4)]],\n\
                  constant uint &has_grad [[buffer(5)]],\n\
-                 uint tid [[thread_index_in_threadgroup]],\n\
-                 uint sg [[simdgroup_index_in_threadgroup]],\n\
-                 uint lane [[thread_index_in_simdgroup]])\n\
+                 uint tid [[thread_index_in_threadgroup]])\n\
              {\n\
-                 threadgroup float sh[GEN_THREADS / 32u];\n\
-                 float acc = 0.0f;\n\
+                 threadgroup uint sh_u[GEN_THREADS];\n\
+                 uint acc = 0u;\n\
                  for (uint j = tid; j < count; j += GEN_THREADS) {\n\
                      acc += part[j];\n\
                  }\n\
-                 float total = gen_block_sum(acc, sh, tid, sg, lane);\n\
+                 uint total = gen_block_sum_u32(acc, sh_u, tid);\n\
                  if (tid == 0u) {\n\
                      float g = 1.0f;\n\
                      if (has_grad != 0u) {\n\
                          g = grad[0];\n\
                          if (!isfinite(g)) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);\n\
                      }\n\
-                     float res = (total > 0.0f) ? precise::divide(g, total) : NAN;\n\
+                     float res = (total > 0u) ? gen_wide_to_f32(gen_wide_div(gen_wide_from_f32(g), gen_wide_from_u32(total))) : NAN;\n\
                      if (!isfinite(res)) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);\n\
                      out[0] = res;\n\
                  }\n\
@@ -561,22 +590,20 @@ fn emit_nll_loss_fwd_msl(out: &mut String, spec: &KernelSpec) {
         "kernel void ojas_gen_{}_partial(\n\
              device const float *x0 [[buffer(0)]],\n\
              device const uint *u0 [[buffer(1)]],\n\
-             device float *y0 [[buffer(2)]],\n\
+             device GenWideFloat *y0 [[buffer(2)]],\n\
              device atomic_uint *st [[buffer(3)]],\n\
              constant uint &rows [[buffer(4)]],\n\
              constant uint &cols [[buffer(5)]],\n\
              constant uint &has_ignore [[buffer(6)]],\n\
              constant uint &ignore_idx [[buffer(7)]],\n\
              uint tg [[threadgroup_position_in_grid]],\n\
-             uint tid [[thread_index_in_threadgroup]],\n\
-             uint sg [[simdgroup_index_in_threadgroup]],\n\
-             uint lane [[thread_index_in_simdgroup]])\n\
+             uint tid [[thread_index_in_threadgroup]])\n\
          {{\n\
-             threadgroup float sh[GEN_THREADS / 32u];\n\
+             threadgroup GenWideFloat sh_w[GEN_THREADS];\n\
              const uint start = tg * GEN_CHUNK;\n\
              bool bad_in = false;\n\
              bool bad_out = false;\n\
-             float acc = 0.0f;\n\
+             GenWideFloat acc = GenWideFloat{{0.0f, 0}};\n\
              for (uint j = 0u; j < GEN_CHUNK / GEN_THREADS; ++j) {{\n\
                  const uint r = start + j * GEN_THREADS + tid;\n\
                  if (r < rows) {{\n\
@@ -587,16 +614,16 @@ fn emit_nll_loss_fwd_msl(out: &mut String, spec: &KernelSpec) {
                          }} else {{\n\
                              const float lp = x0[r * cols + t];\n\
                              if (!isfinite(lp)) bad_in = true;\n\
-                             acc -= lp;\n\
+                             acc = gen_wide_sub(acc, gen_wide_from_f32(lp));\n\
                          }}\n\
                      }}\n\
                  }}\n\
              }}\n\
              if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);\n\
              if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);\n\
-             float total = gen_block_sum(acc, sh, tid, sg, lane);\n\
+             GenWideFloat total = gen_block_sum_wide(acc, sh_w, tid);\n\
              if (tid == 0u) {{\n\
-                 if (!isfinite(total)) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);\n\
+                 if (!gen_wide_isfinite(total)) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);\n\
                  y0[tg] = total;\n\
              }}\n\
          }}\n",
@@ -644,20 +671,46 @@ fn emit_nll_loss_bwd_msl(out: &mut String, spec: &KernelSpec) {
 }
 
 fn emit_bce_opts_fwd_msl(out: &mut String, spec: &KernelSpec, from_logits: bool) {
-    let body = if from_logits {
+    let body_elem = if from_logits {
         "float x = x0[i]; float t = x1[i];\n\
          if (!isfinite(x) || !isfinite(t)) bad_in = true;\n\
-         float max_neg_x = fmax(-x, 0.0f);\n\
-         float log_term = max_neg_x + precise::log(1.0f + precise::exp(-fabs(x)));\n\
+         float u = precise::exp(-fabs(x));\n\
+         float s = 1.0f + u;\n\
+         float d = s - 1.0f;\n\
+         float l1p = (u < 1.0e-4f) ? (u * (1.0f - 0.5f * u)) : (u * precise::divide(precise::log(s), d));\n\
+         float base = (x >= 0.0f) ? ((1.0f - t) * x) : (-pw_v * t * x);\n\
          float log_weight = 1.0f + (pw_v - 1.0f) * t;\n\
-         float loss_i = dom_ok ? (w_v * ((1.0f - t) * x + log_weight * log_term)) : NAN;"
+         float raw_loss = base + log_weight * l1p;\n\
+         float loss_i = dom_ok ? (w_v * raw_loss) : 0.0f;"
     } else {
         "float p = x0[i]; float t = x1[i];\n\
          if (!isfinite(p) || !isfinite(t)) bad_in = true;\n\
-         bool pt_ok = dom_ok && p >= 0.0f && p <= 1.0f && t >= 0.0f && t <= 1.0f;\n\
+         if (isfinite(p) && (p < 0.0f || p > 1.0f)) dom_ok = false;\n\
+         if (isfinite(t) && (t < 0.0f || t > 1.0f)) dom_ok = false;\n\
          float term1 = (t == 0.0f || pw_v == 0.0f) ? 0.0f : ((p == 0.0f) ? NAN : (pw_v * t * precise::log(p)));\n\
          float term2 = (t == 1.0f) ? 0.0f : ((p == 1.0f) ? NAN : ((1.0f - t) * precise::log(1.0f - p)));\n\
-         float loss_i = pt_ok ? (-w_v * (term1 + term2)) : NAN;"
+         float loss_i = dom_ok ? (-w_v * (term1 + term2)) : 0.0f;"
+    };
+
+    let body_partial = if from_logits {
+        "float x = x0[i]; float t = x1[i];\n\
+         if (!isfinite(x) || !isfinite(t)) bad_in = true;\n\
+         float u = precise::exp(-fabs(x));\n\
+         float s = 1.0f + u;\n\
+         float d = s - 1.0f;\n\
+         float l1p = (u < 1.0e-4f) ? (u * (1.0f - 0.5f * u)) : (u * precise::divide(precise::log(s), d));\n\
+         float base = (x >= 0.0f) ? ((1.0f - t) * x) : (-pw_v * t * x);\n\
+         float log_weight = 1.0f + (pw_v - 1.0f) * t;\n\
+         float raw_loss = base + log_weight * l1p;\n\
+         GenWideFloat loss_w = dom_ok ? gen_wide_mul(gen_wide_from_f32(w_v), gen_wide_from_f32(raw_loss)) : GenWideFloat{0.0f, 0};"
+    } else {
+        "float p = x0[i]; float t = x1[i];\n\
+         if (!isfinite(p) || !isfinite(t)) bad_in = true;\n\
+         if (isfinite(p) && (p < 0.0f || p > 1.0f)) dom_ok = false;\n\
+         if (isfinite(t) && (t < 0.0f || t > 1.0f)) dom_ok = false;\n\
+         float term1 = (t == 0.0f || pw_v == 0.0f) ? 0.0f : ((p == 0.0f) ? NAN : (pw_v * t * precise::log(p)));\n\
+         float term2 = (t == 1.0f) ? 0.0f : ((p == 1.0f) ? NAN : ((1.0f - t) * precise::log(1.0f - p)));\n\
+         GenWideFloat loss_w = dom_ok ? gen_wide_mul(gen_wide_from_f32(-w_v), gen_wide_from_f32(term1 + term2)) : GenWideFloat{0.0f, 0};"
     };
 
     writeln!(out, "// {} (elementwise): {}", spec.op_name, spec.doc).unwrap();
@@ -680,32 +733,35 @@ fn emit_bce_opts_fwd_msl(out: &mut String, spec: &KernelSpec, from_logits: bool)
              if (i >= n) return;\n\
              bool bad_in = false;\n\
              bool bad_out = false;\n\
+             bool bad_range = false;\n\
              bool dom_ok = true;\n\
              bool active = true;\n\
              if (has_mask != 0u) {{\n\
                  float mv = x4[i];\n\
                  if (!isfinite(mv)) bad_in = true;\n\
-                 if (mv < 0.0f) dom_ok = false;\n\
+                 else if (mv < 0.0f) dom_ok = false;\n\
                  if (mv == 0.0f) active = false;\n\
              }}\n\
              float pw_v = 1.0f;\n\
              if (pw_len != 0u) {{\n\
                  pw_v = x2[i % pw_len];\n\
                  if (!isfinite(pw_v)) bad_in = true;\n\
-                 if (pw_v < 0.0f) dom_ok = false;\n\
+                 else if (pw_v < 0.0f) dom_ok = false;\n\
              }}\n\
              float w_v = 1.0f;\n\
              if (has_weight != 0u) {{\n\
                  w_v = x3[i];\n\
                  if (!isfinite(w_v)) bad_in = true;\n\
-                 if (w_v < 0.0f) dom_ok = false;\n\
+                 else if (w_v < 0.0f) dom_ok = false;\n\
              }}\n\
-             {body}\n\
-             float out_v = active ? loss_i : (dom_ok ? 0.0f : NAN);\n\
+             {body_elem}\n\
+             if (!dom_ok) bad_range = true;\n\
+             float out_v = (dom_ok && active) ? loss_i : 0.0f;\n\
              if (!isfinite(out_v)) bad_out = true;\n\
              y0[i] = out_v;\n\
              if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);\n\
              if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);\n\
+             if (bad_range) atomic_store_explicit(&st[GEN_ST_RANGE], 1u, memory_order_relaxed);\n\
          }}\n",
         spec.kernel_name
     )
@@ -720,24 +776,24 @@ fn emit_bce_opts_fwd_msl(out: &mut String, spec: &KernelSpec, from_logits: bool)
              device const float *x2 [[buffer(2)]],\n\
              device const float *x3 [[buffer(3)]],\n\
              device const float *x4 [[buffer(4)]],\n\
-             device float *y0 [[buffer(5)]],\n\
-             device float *y1 [[buffer(6)]],\n\
+             device GenWideFloat *y0 [[buffer(5)]],\n\
+             device uint *y1 [[buffer(6)]],\n\
              device atomic_uint *st [[buffer(7)]],\n\
              constant uint &n [[buffer(8)]],\n\
              constant uint &pw_len [[buffer(9)]],\n\
              constant uint &has_weight [[buffer(10)]],\n\
              constant uint &has_mask [[buffer(11)]],\n\
              uint tg [[threadgroup_position_in_grid]],\n\
-             uint tid [[thread_index_in_threadgroup]],\n\
-             uint sg [[simdgroup_index_in_threadgroup]],\n\
-             uint lane [[thread_index_in_simdgroup]])\n\
+             uint tid [[thread_index_in_threadgroup]])\n\
          {{\n\
-             threadgroup float sh[GEN_THREADS / 32u];\n\
+             threadgroup GenWideFloat sh_w[GEN_THREADS];\n\
+             threadgroup uint sh_u[GEN_THREADS];\n\
              const uint start = tg * GEN_CHUNK;\n\
              bool bad_in = false;\n\
              bool bad_out = false;\n\
-             float acc_s = 0.0f;\n\
-             float acc_c = 0.0f;\n\
+             bool bad_range = false;\n\
+             GenWideFloat acc_s = GenWideFloat{{0.0f, 0}};\n\
+             uint acc_c = 0u;\n\
              for (uint j = 0u; j < GEN_CHUNK / GEN_THREADS; ++j) {{\n\
                  const uint i = start + j * GEN_THREADS + tid;\n\
                  if (i < n) {{\n\
@@ -746,38 +802,41 @@ fn emit_bce_opts_fwd_msl(out: &mut String, spec: &KernelSpec, from_logits: bool)
                      if (has_mask != 0u) {{\n\
                          float mv = x4[i];\n\
                          if (!isfinite(mv)) bad_in = true;\n\
-                         if (mv < 0.0f) dom_ok = false;\n\
+                         else if (mv < 0.0f) dom_ok = false;\n\
                          if (mv == 0.0f) active = false;\n\
                      }}\n\
                      float pw_v = 1.0f;\n\
                      if (pw_len != 0u) {{\n\
                          pw_v = x2[i % pw_len];\n\
                          if (!isfinite(pw_v)) bad_in = true;\n\
-                         if (pw_v < 0.0f) dom_ok = false;\n\
+                         else if (pw_v < 0.0f) dom_ok = false;\n\
                      }}\n\
                      float w_v = 1.0f;\n\
                      if (has_weight != 0u) {{\n\
                          w_v = x3[i];\n\
                          if (!isfinite(w_v)) bad_in = true;\n\
-                         if (w_v < 0.0f) dom_ok = false;\n\
+                         else if (w_v < 0.0f) dom_ok = false;\n\
                      }}\n\
-                     {body}\n\
+                     {body_partial}\n\
+                     if (!dom_ok) {{\n\
+                         bad_range = true;\n\
+                     }}\n\
                      if (active) {{\n\
-                         if (!isfinite(loss_i)) bad_out = true;\n\
-                         acc_s += loss_i;\n\
-                         acc_c += 1.0f;\n\
-                     }} else if (!dom_ok) {{\n\
-                         bad_out = true;\n\
+                         if (dom_ok) {{\n\
+                             if (!gen_wide_isfinite(loss_w)) bad_out = true;\n\
+                             acc_s = gen_wide_add(acc_s, loss_w);\n\
+                         }}\n\
+                         acc_c += 1u;\n\
                      }}\n\
                  }}\n\
              }}\n\
              if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);\n\
              if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);\n\
-             float total_s = gen_block_sum(acc_s, sh, tid, sg, lane);\n\
-             threadgroup_barrier(mem_flags::mem_threadgroup);\n\
-             float total_c = gen_block_sum(acc_c, sh, tid, sg, lane);\n\
+             if (bad_range) atomic_store_explicit(&st[GEN_ST_RANGE], 1u, memory_order_relaxed);\n\
+             GenWideFloat total_s = gen_block_sum_wide(acc_s, sh_w, tid);\n\
+             uint total_c = gen_block_sum_u32(acc_c, sh_u, tid);\n\
              if (tid == 0u) {{\n\
-                 if (!isfinite(total_s)) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);\n\
+                 if (!gen_wide_isfinite(total_s)) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);\n\
                  y0[tg] = total_s;\n\
                  y1[tg] = total_c;\n\
              }}\n\
@@ -792,14 +851,16 @@ fn emit_bce_opts_bwd_msl(out: &mut String, spec: &KernelSpec, from_logits: bool)
         "float x = x0[i]; float t = x1[i];\n\
          if (!isfinite(x) || !isfinite(t)) bad_in = true;\n\
          float sig = (x >= 0.0f) ? precise::divide(1.0f, 1.0f + precise::exp(-x)) : precise::divide(precise::exp(x), 1.0f + precise::exp(x));\n\
-         float d_i = dom_ok ? (sig * (1.0f + (pw_v - 1.0f) * t) - pw_v * t) : NAN;"
+         float d_i = dom_ok ? (sig * (1.0f + (pw_v - 1.0f) * t) - pw_v * t) : 0.0f;"
     } else {
         "float p = x0[i]; float t = x1[i];\n\
          if (!isfinite(p) || !isfinite(t)) bad_in = true;\n\
-         bool pt_ok = dom_ok && p > 0.0f && p < 1.0f && t >= 0.0f && t <= 1.0f;\n\
+         if (isfinite(p) && (p < 0.0f || p > 1.0f)) dom_ok = false;\n\
+         if (isfinite(t) && (t < 0.0f || t > 1.0f)) dom_ok = false;\n\
+         bool in_open = p > 0.0f && p < 1.0f;\n\
          float num = (1.0f - t) * p - pw_v * t * (1.0f - p);\n\
          float den = p * (1.0f - p);\n\
-         float d_i = pt_ok ? precise::divide(num, den) : NAN;"
+         float d_i = dom_ok ? (in_open ? precise::divide(num, den) : NAN) : 0.0f;"
     };
 
     writeln!(out, "// {}: {}", spec.op_name, spec.doc).unwrap();
@@ -825,25 +886,26 @@ fn emit_bce_opts_bwd_msl(out: &mut String, spec: &KernelSpec, from_logits: bool)
              if (i >= n) return;\n\
              bool bad_in = false;\n\
              bool bad_out = false;\n\
+             bool bad_range = false;\n\
              bool dom_ok = true;\n\
              bool active = true;\n\
              if (has_mask != 0u) {{\n\
                  float mv = x4[i];\n\
                  if (!isfinite(mv)) bad_in = true;\n\
-                 if (mv < 0.0f) dom_ok = false;\n\
+                 else if (mv < 0.0f) dom_ok = false;\n\
                  if (mv == 0.0f) active = false;\n\
              }}\n\
              float pw_v = 1.0f;\n\
              if (pw_len != 0u) {{\n\
                  pw_v = x2[i % pw_len];\n\
                  if (!isfinite(pw_v)) bad_in = true;\n\
-                 if (pw_v < 0.0f) dom_ok = false;\n\
+                 else if (pw_v < 0.0f) dom_ok = false;\n\
              }}\n\
              float w_v = 1.0f;\n\
              if (has_weight != 0u) {{\n\
                  w_v = x3[i];\n\
                  if (!isfinite(w_v)) bad_in = true;\n\
-                 if (w_v < 0.0f) dom_ok = false;\n\
+                 else if (w_v < 0.0f) dom_ok = false;\n\
              }}\n\
              float g_v = 1.0f;\n\
              if (grad_mode == 1u) {{\n\
@@ -854,11 +916,13 @@ fn emit_bce_opts_bwd_msl(out: &mut String, spec: &KernelSpec, from_logits: bool)
                  if (!isfinite(g_v)) bad_in = true;\n\
              }}\n\
              {deriv}\n\
-             float out_v = active ? (d_i * w_v * g_v * scale) : (dom_ok ? 0.0f : NAN);\n\
+             if (!dom_ok) bad_range = true;\n\
+             float out_v = (dom_ok && active) ? (d_i * w_v * g_v * scale) : 0.0f;\n\
              if (!isfinite(out_v)) bad_out = true;\n\
              y0[i] = out_v;\n\
              if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);\n\
              if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);\n\
+             if (bad_range) atomic_store_explicit(&st[GEN_ST_RANGE], 1u, memory_order_relaxed);\n\
          }}\n",
         spec.kernel_name
     )
@@ -895,6 +959,7 @@ fn emit_elementwise_msl(out: &mut String, spec: &KernelSpec, stmts: &[Stmt]) {
     writeln!(out, "    if (i >= n) return;").unwrap();
     writeln!(out, "    bool bad_in = false;").unwrap();
     writeln!(out, "    bool bad_out = false;").unwrap();
+    writeln!(out, "    bool bad_range = false;").unwrap();
     let mut env = HashMap::new();
     for stmt in stmts {
         emit_stmt_msl(out, spec, stmt, &mut env, "    ");
@@ -909,6 +974,11 @@ fn emit_elementwise_msl(out: &mut String, spec: &KernelSpec, stmts: &[Stmt]) {
         "    if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);"
     )
     .unwrap();
+    writeln!(
+        out,
+        "    if (bad_range) atomic_store_explicit(&st[GEN_ST_RANGE], 1u, memory_order_relaxed);"
+    )
+    .unwrap();
     writeln!(out, "}}\n").unwrap();
 }
 
@@ -919,7 +989,7 @@ fn emit_block_reduce_msl(out: &mut String, spec: &KernelSpec, map_stmts: &[Stmt]
     for buf in &spec.buffers {
         let qual = match buf.access {
             BufferAccess::Read => "device const float",
-            BufferAccess::Write => "device float",
+            BufferAccess::Write => "device GenWideFloat",
         };
         writeln!(out, "    {qual} *{} [[buffer({bidx})]],", buf.name).unwrap();
         bidx += 1;
@@ -938,15 +1008,14 @@ fn emit_block_reduce_msl(out: &mut String, spec: &KernelSpec, map_stmts: &[Stmt]
         bidx += 1;
     }
     writeln!(out, "    uint tg [[threadgroup_position_in_grid]],").unwrap();
-    writeln!(out, "    uint tid [[thread_index_in_threadgroup]],").unwrap();
-    writeln!(out, "    uint sg [[simdgroup_index_in_threadgroup]],").unwrap();
-    writeln!(out, "    uint lane [[thread_index_in_simdgroup]])").unwrap();
+    writeln!(out, "    uint tid [[thread_index_in_threadgroup]])").unwrap();
     writeln!(out, "{{").unwrap();
-    writeln!(out, "    threadgroup float sh[GEN_THREADS / 32u];").unwrap();
+    writeln!(out, "    threadgroup GenWideFloat sh_w[GEN_THREADS];").unwrap();
     writeln!(out, "    const uint start = tg * GEN_CHUNK;").unwrap();
     writeln!(out, "    bool bad_in = false;").unwrap();
     writeln!(out, "    bool bad_out = false;").unwrap();
-    writeln!(out, "    float acc = 0.0f;").unwrap();
+    writeln!(out, "    bool bad_range = false;").unwrap();
+    writeln!(out, "    GenWideFloat acc = GenWideFloat{{0.0f, 0}};").unwrap();
     writeln!(
         out,
         "    for (uint j = 0u; j < GEN_CHUNK / GEN_THREADS; ++j) {{"
@@ -961,7 +1030,11 @@ fn emit_block_reduce_msl(out: &mut String, spec: &KernelSpec, map_stmts: &[Stmt]
     let term_expr = fmt_expr_msl(spec, term, &env);
     writeln!(out, "            const float t_val = {term_expr};").unwrap();
     writeln!(out, "            if (!isfinite(t_val)) bad_out = true;").unwrap();
-    writeln!(out, "            acc += t_val;").unwrap();
+    writeln!(
+        out,
+        "            acc = gen_wide_add(acc, gen_wide_from_f32(t_val));"
+    )
+    .unwrap();
     writeln!(out, "        }}").unwrap();
     writeln!(out, "    }}").unwrap();
     writeln!(
@@ -976,13 +1049,18 @@ fn emit_block_reduce_msl(out: &mut String, spec: &KernelSpec, map_stmts: &[Stmt]
     .unwrap();
     writeln!(
         out,
-        "    float total = gen_block_sum(acc, sh, tid, sg, lane);"
+        "    if (bad_range) atomic_store_explicit(&st[GEN_ST_RANGE], 1u, memory_order_relaxed);"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    GenWideFloat total = gen_block_sum_wide(acc, sh_w, tid);"
     )
     .unwrap();
     writeln!(out, "    if (tid == 0u) {{").unwrap();
     writeln!(
         out,
-        "        if (!isfinite(total)) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);"
+        "        if (!gen_wide_isfinite(total)) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);"
     )
     .unwrap();
     writeln!(out, "        y0[tg] = total;").unwrap();
@@ -1119,6 +1197,10 @@ fn emit_stmt_msl(
         Stmt::CheckFinite(expr) => {
             let e = fmt_expr_msl(spec, expr, env);
             writeln!(out, "{indent}if (!isfinite({e})) bad_in = true;").unwrap();
+        }
+        Stmt::CheckRange(expr) => {
+            let e = fmt_expr_msl(spec, expr, env);
+            writeln!(out, "{indent}if (!({e})) bad_range = true;").unwrap();
         }
         Stmt::Store {
             buf,

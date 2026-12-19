@@ -359,7 +359,7 @@ Depth: [ojas-model README](../../ojas-model/README.md) (its test index), [ojas-q
 | `DeviceDecoder::greedy_decode`, `generate` | `ojas-infer/src/device.rs:343`, `:370` |
 | `SamplingConfig`, `GenerateConfig`, `sample_token` | `ojas-infer/src/sample.rs:37`, `:79`, `:89` |
 
-Self-contained decoding and sampling (verified by `cargo test -p ojas --test facade`, see also `ojas-infer/tests/sampling.rs:307-323`):
+Self-contained decoding and sampling (verified by `cargo test -p ojas-ml --test facade`, see also `ojas-infer/tests/sampling.rs:307-323`):
 
 ```rust
 use ojas::infer::{CpuGpt, GenerateConfig, KvCache, SamplingConfig};

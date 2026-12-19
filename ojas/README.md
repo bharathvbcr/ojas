@@ -11,7 +11,7 @@ Heavy GPU backends are opt-in via Cargo features (`wgpu`, `metal`, `hip`) so lig
 Run the facade quickstart example on CPU:
 
 ```bash
-cargo run -p ojas --example quickstart
+cargo run -p ojas-ml --example quickstart
 ```
 
 Source: [`examples/quickstart.rs`](examples/quickstart.rs).
@@ -19,6 +19,6 @@ Source: [`examples/quickstart.rs`](examples/quickstart.rs).
 ## Tests
 
 ```bash
-cargo test -p ojas --release
-cargo test -p ojas --doc
+cargo test -p ojas-ml --release
+cargo test -p ojas-ml --doc
 ```

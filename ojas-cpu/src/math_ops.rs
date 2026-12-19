@@ -1597,10 +1597,13 @@ pub(crate) fn bce_with_logits_with_opts_forward(
             .pos_weight
             .map_or(1.0f64, |pw| f64::from(pw[i % pw.len()]));
         let w = opts.weight.map_or(1.0f64, |w| f64::from(w[i]));
-        let max_neg_x = (-xd).max(0.0);
-        let log_term = max_neg_x + log1p_f64(exp_f64(-xd.abs()));
+        let base = if xd >= 0.0 {
+            (1.0 - td) * xd
+        } else {
+            -pw * td * xd
+        };
         let log_weight = 1.0 + (pw - 1.0) * td;
-        let loss_i = w * ((1.0 - td) * xd + log_weight * log_term);
+        let loss_i = w * (base + log_weight * log1p_f64(exp_f64(-xd.abs())));
         if !loss_i.is_finite() {
             return Err(nonfinite(op));
         }

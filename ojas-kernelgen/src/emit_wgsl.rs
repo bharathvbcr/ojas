@@ -34,6 +34,9 @@ pub fn emit_wgsl(specs: &[KernelSpec]) -> String {
          @group(0) @binding(8) var<storage, read> x3: array<f32>;\n\
          @group(0) @binding(9) var<storage, read> x4: array<f32>;\n\
          @group(0) @binding(10) var<storage, read> x5: array<f32>;\n\
+         @group(0) @binding(11) var<storage, read> wx0: array<GenWideFloat>;\n\
+         @group(0) @binding(12) var<storage, read_write> wy0: array<GenWideFloat>;\n\
+         @group(0) @binding(13) var<storage, read_write> uy0: array<u32>;\n\
          \n\
          const GEN_CHUNK: u32 = 4096u;\n\
          \n\
@@ -216,6 +219,48 @@ pub fn emit_wgsl(specs: &[KernelSpec]) -> String {
              }\n\
              return bitcast<f32>(sign_bit);\n\
          }\n\
+         \n\
+         fn gen_wide_isfinite(a: GenWideFloat) -> bool {\n\
+             return (bitcast<u32>(a.m) & 0x7f800000u) != 0x7f800000u;\n\
+         }\n\
+         \n\
+         fn gen_wide_from_u32(v: u32) -> GenWideFloat {\n\
+             if (v == 0u) { return GenWideFloat(0.0, 0); }\n\
+             let hi = v >> 16u;\n\
+             let lo = v & 0xffffu;\n\
+             return gen_wide_add(gen_wide_normalize(f32(hi), 16), gen_wide_from_f32(f32(lo)));\n\
+         }\n\
+         \n\
+         var<workgroup> gen_red_w: array<GenWideFloat, 256>;\n\
+         var<workgroup> gen_red_u: array<u32, 256>;\n\
+         \n\
+         fn gen_tree_sum_wide(lane: u32, value: GenWideFloat) -> GenWideFloat {\n\
+             gen_red_w[lane] = value;\n\
+             workgroupBarrier();\n\
+             for (var s = 128u; s > 0u; s = s >> 1u) {\n\
+                 if (lane < s) {\n\
+                     gen_red_w[lane] = gen_wide_add(gen_red_w[lane], gen_red_w[lane + s]);\n\
+                 }\n\
+                 workgroupBarrier();\n\
+             }\n\
+             let total = gen_red_w[0];\n\
+             workgroupBarrier();\n\
+             return total;\n\
+         }\n\
+         \n\
+         fn gen_tree_sum_u32(lane: u32, value: u32) -> u32 {\n\
+             gen_red_u[lane] = value;\n\
+             workgroupBarrier();\n\
+             for (var s = 128u; s > 0u; s = s >> 1u) {\n\
+                 if (lane < s) {\n\
+                     gen_red_u[lane] = gen_red_u[lane] + gen_red_u[lane + s];\n\
+                 }\n\
+                 workgroupBarrier();\n\
+             }\n\
+             let total = gen_red_u[0];\n\
+             workgroupBarrier();\n\
+             return total;\n\
+         }\n\
          \n",
     );
 
@@ -266,20 +311,24 @@ pub fn emit_wgsl(specs: &[KernelSpec]) -> String {
 
     if has_block_reduce {
         out.push_str(
-            "// Stage 2 of deterministic BlockReduceMean: sum chunk partials and divide by n.\n\
-             // Words: 0 = partial count, 1 = n as f32 bits.\n\
+            "// Stage 2 of deterministic BlockReduceMean: sum GenWideFloat chunk partials and divide by denom.\n\
+             // Words: 0 = partial count, 1 = denom (u32).\n\
              @compute @workgroup_size(256, 1, 1)\n\
              fn gen_reduce_mean_finish(@builtin(local_invocation_id) lid: vec3<u32>) {\n\
                  let count = pw(0u);\n\
-                 var acc = 0.0;\n\
+                 let denom = pw(1u);\n\
+                 var acc = GenWideFloat(0.0, 0);\n\
                  for (var j = lid.x; j < count; j = j + 256u) {\n\
-                     acc = acc + x0[j];\n\
+                     acc = gen_wide_add(acc, wx0[j]);\n\
                  }\n\
-                 let total = tree_sum(lid.x, acc);\n\
+                 let total = gen_tree_sum_wide(lid.x, acc);\n\
                  if (lid.x == 0u) {\n\
-                     let out = total / pf(1u);\n\
-                     report(out);\n\
-                     y0[0] = out;\n\
+                     var out_v = gen_nan();\n\
+                     if (denom != 0u) {\n\
+                         out_v = gen_wide_to_f32(gen_wide_div(total, gen_wide_from_u32(denom)));\n\
+                     }\n\
+                     report(out_v);\n\
+                     y0[0] = out_v;\n\
                  }\n\
              }\n\n",
         );
@@ -287,34 +336,34 @@ pub fn emit_wgsl(specs: &[KernelSpec]) -> String {
 
     if has_bce_opts {
         out.push_str(
-            "// Stage 2 of masked BCE reduction: sum chunk losses and active counts.\n\
+            "// Stage 2 of masked BCE reduction: sum GenWideFloat chunk losses and exact u32 active counts.\n\
              // Words: 0 = partial count, 1 = mode (0 = Mean, 1 = Sum).\n\
              @compute @workgroup_size(256, 1, 1)\n\
              fn gen_reduce_masked_finish(@builtin(local_invocation_id) lid: vec3<u32>) {\n\
                  let count = pw(0u);\n\
                  let mode = pw(1u);\n\
-                 var acc_s = 0.0;\n\
-                 var acc_c = 0.0;\n\
+                 var acc_s = GenWideFloat(0.0, 0);\n\
+                 var acc_c = 0u;\n\
                  for (var j = lid.x; j < count; j = j + 256u) {\n\
-                     acc_s = acc_s + x0[j];\n\
-                     acc_c = acc_c + x1[j];\n\
+                     acc_s = gen_wide_add(acc_s, wx0[j]);\n\
+                     acc_c = acc_c + u0[j];\n\
                  }\n\
-                 let total_s = tree_sum(lid.x, acc_s);\n\
-                 let total_c = tree_sum(lid.x, acc_c);\n\
+                 let total_s = gen_tree_sum_wide(lid.x, acc_s);\n\
+                 let total_c = gen_tree_sum_u32(lid.x, acc_c);\n\
                  if (lid.x == 0u) {\n\
-                     var res = total_s;\n\
+                     var res = gen_wide_to_f32(total_s);\n\
                      if (mode == 0u) {\n\
-                         if (total_c == 0.0) {\n\
+                         if (total_c == 0u) {\n\
                              res = gen_nan();\n\
                          } else {\n\
-                             res = total_s / total_c;\n\
+                             res = gen_wide_to_f32(gen_wide_div(total_s, gen_wide_from_u32(total_c)));\n\
                          }\n\
                      }\n\
                      report(res);\n\
                      y0[0] = res;\n\
                  }\n\
              }\n\n\
-             // Stage 1 active-element count for masked BCE backward Mean.\n\
+             // Stage 1 active-element count for masked BCE backward Mean (exact u32).\n\
              // Words: 0 = n.\n\
              @compute @workgroup_size(256, 1, 1)\n\
              fn gen_mask_count_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {\n\
@@ -322,32 +371,35 @@ pub fn emit_wgsl(specs: &[KernelSpec]) -> String {
                  let n = pw(0u);\n\
                  if (group >= chunks_of(n, GEN_CHUNK)) { return; }\n\
                  let start = group * GEN_CHUNK;\n\
-                 var acc = 0.0;\n\
+                 var acc = 0u;\n\
                  for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {\n\
                      let i = start + j * 256u + lid.x;\n\
                      if (i < n) {\n\
                          let mv = x0[i];\n\
-                         report(mv);\n\
-                         if (mv < 0.0) { report(gen_nan()); }\n\
-                         if (mv > 0.0) { acc = acc + 1.0; }\n\
+                         if (nonfinite(mv)) {\n\
+                             raise();\n\
+                         } else {\n\
+                             if (mv < 0.0) { raise_range(); }\n\
+                             if (mv != 0.0) { acc = acc + 1u; }\n\
+                         }\n\
                      }\n\
                  }\n\
-                 let total = tree_sum(lid.x, acc);\n\
+                 let total = gen_tree_sum_u32(lid.x, acc);\n\
                  if (lid.x == 0u) {\n\
-                     y0[group] = total;\n\
+                     uy0[group] = total;\n\
                  }\n\
              }\n\n\
-             // Stage 2 active-element scale for masked BCE backward Mean: g / valid (or 1 / valid).\n\
+             // Stage 2 active-element scale for masked BCE backward Mean: g / valid (or 1 / valid) with exact u32 count.\n\
              // Words: 0 = partial count, 1 = has_grad (0 or 1).\n\
              @compute @workgroup_size(256, 1, 1)\n\
              fn gen_mask_scale_finish(@builtin(local_invocation_id) lid: vec3<u32>) {\n\
                  let count = pw(0u);\n\
                  let has_grad = pw(1u);\n\
-                 var acc = 0.0;\n\
+                 var acc = 0u;\n\
                  for (var j = lid.x; j < count; j = j + 256u) {\n\
-                     acc = acc + x0[j];\n\
+                     acc = acc + u0[j];\n\
                  }\n\
-                 let total = tree_sum(lid.x, acc);\n\
+                 let total = gen_tree_sum_u32(lid.x, acc);\n\
                  if (lid.x == 0u) {\n\
                      var g = 1.0;\n\
                      if (has_grad != 0u) {\n\
@@ -355,8 +407,8 @@ pub fn emit_wgsl(specs: &[KernelSpec]) -> String {
                          report(g);\n\
                      }\n\
                      var res = gen_nan();\n\
-                     if (total > 0.0) {\n\
-                         res = g / total;\n\
+                     if (total > 0u) {\n\
+                         res = gen_wide_to_f32(gen_wide_div(gen_wide_from_f32(g), gen_wide_from_u32(total)));\n\
                      }\n\
                      report(res);\n\
                      y0[0] = res;\n\
@@ -539,7 +591,7 @@ fn emit_nll_loss_fwd_wgsl(out: &mut String, spec: &KernelSpec) {
              let ignore_idx = pw(3u);\n\
              if (group >= chunks_of(rows, GEN_CHUNK)) {{ return; }}\n\
              let start = group * GEN_CHUNK;\n\
-             var acc = 0.0;\n\
+             var acc = GenWideFloat(0.0, 0);\n\
              for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {{\n\
                  let r = start + j * 256u + lid.x;\n\
                  if (r < rows) {{\n\
@@ -550,15 +602,15 @@ fn emit_nll_loss_fwd_wgsl(out: &mut String, spec: &KernelSpec) {
                          }} else {{\n\
                              let lp = x0[r * cols + t];\n\
                              report(lp);\n\
-                             acc = acc - lp;\n\
+                             acc = gen_wide_sub(acc, gen_wide_from_f32(lp));\n\
                          }}\n\
                      }}\n\
                  }}\n\
              }}\n\
-             let total = tree_sum(lid.x, acc);\n\
+             let total = gen_tree_sum_wide(lid.x, acc);\n\
              if (lid.x == 0u) {{\n\
-                 report(total);\n\
-                 y0[group] = total;\n\
+                 if (!gen_wide_isfinite(total)) {{ raise(); }}\n\
+                 wy0[group] = total;\n\
              }}\n\
          }}\n",
         spec.kernel_name
@@ -602,22 +654,26 @@ fn emit_nll_loss_bwd_wgsl(out: &mut String, spec: &KernelSpec) {
 }
 
 fn emit_bce_opts_fwd_wgsl(out: &mut String, spec: &KernelSpec, from_logits: bool) {
-    let body = if from_logits {
+    let body_elem = if from_logits {
         "let x = x0[i];\n\
          let t = x1[i];\n\
          report(x);\n\
          report(t);\n\
-         let max_neg_x = max(-x, 0.0);\n\
-         let log_term = max_neg_x + log(1.0 + exp(-abs(x)));\n\
+         let u = exp(-abs(x));\n\
+         let s = 1.0 + u;\n\
+         let d = s - 1.0;\n\
+         let l1p = select(u * (log(s) / d), u * (1.0 - 0.5 * u), u < 1.0e-4);\n\
+         let base = select(-pw_v * t * x, (1.0 - t) * x, x >= 0.0);\n\
          let log_weight = 1.0 + (pw_v - 1.0) * t;\n\
-         let raw_loss = (1.0 - t) * x + log_weight * log_term;\n\
-         let loss_i = select(gen_nan(), w_v * raw_loss, dom_ok);"
+         let raw_loss = base + log_weight * l1p;\n\
+         let loss_i = select(0.0, w_v * raw_loss, dom_ok);"
     } else {
         "let p = x0[i];\n\
          let t = x1[i];\n\
          report(p);\n\
          report(t);\n\
-         let pt_ok = dom_ok && p >= 0.0 && p <= 1.0 && t >= 0.0 && t <= 1.0;\n\
+         if (!nonfinite(p) && (p < 0.0 || p > 1.0)) { dom_ok = false; }\n\
+         if (!nonfinite(t) && (t < 0.0 || t > 1.0)) { dom_ok = false; }\n\
          var term1 = 0.0;\n\
          if (t != 0.0 && pw_v != 0.0) {\n\
              if (p == 0.0) { term1 = gen_nan(); } else { term1 = pw_v * t * log(p); }\n\
@@ -626,7 +682,38 @@ fn emit_bce_opts_fwd_wgsl(out: &mut String, spec: &KernelSpec, from_logits: bool
          if (t != 1.0) {\n\
              if (p == 1.0) { term2 = gen_nan(); } else { term2 = (1.0 - t) * log(1.0 - p); }\n\
          }\n\
-         let loss_i = select(gen_nan(), -w_v * (term1 + term2), pt_ok);"
+         let loss_i = select(0.0, -w_v * (term1 + term2), dom_ok);"
+    };
+
+    let body_partial = if from_logits {
+        "let x = x0[i];\n\
+         let t = x1[i];\n\
+         report(x);\n\
+         report(t);\n\
+         let u = exp(-abs(x));\n\
+         let s = 1.0 + u;\n\
+         let d = s - 1.0;\n\
+         let l1p = select(u * (log(s) / d), u * (1.0 - 0.5 * u), u < 1.0e-4);\n\
+         let base = select(-pw_v * t * x, (1.0 - t) * x, x >= 0.0);\n\
+         let log_weight = 1.0 + (pw_v - 1.0) * t;\n\
+         let raw_loss = base + log_weight * l1p;\n\
+         let loss_w = gen_wide_select(GenWideFloat(0.0, 0), gen_wide_mul(gen_wide_from_f32(w_v), gen_wide_from_f32(raw_loss)), dom_ok);"
+    } else {
+        "let p = x0[i];\n\
+         let t = x1[i];\n\
+         report(p);\n\
+         report(t);\n\
+         if (!nonfinite(p) && (p < 0.0 || p > 1.0)) { dom_ok = false; }\n\
+         if (!nonfinite(t) && (t < 0.0 || t > 1.0)) { dom_ok = false; }\n\
+         var term1 = 0.0;\n\
+         if (t != 0.0 && pw_v != 0.0) {\n\
+             if (p == 0.0) { term1 = gen_nan(); } else { term1 = pw_v * t * log(p); }\n\
+         }\n\
+         var term2 = 0.0;\n\
+         if (t != 1.0) {\n\
+             if (p == 1.0) { term2 = gen_nan(); } else { term2 = (1.0 - t) * log(1.0 - p); }\n\
+         }\n\
+         let loss_w = gen_wide_select(GenWideFloat(0.0, 0), gen_wide_mul(gen_wide_from_f32(-w_v), gen_wide_from_f32(term1 + term2)), dom_ok);"
     };
 
     // 1. Elementwise kernel (LossReduction::None)
@@ -649,24 +736,22 @@ fn emit_bce_opts_fwd_wgsl(out: &mut String, spec: &KernelSpec, from_logits: bool
              var is_active = true;\n\
              if (has_mask != 0u) {{\n\
                  let mv = x4[i];\n\
-                 report(mv);\n\
-                 if (mv < 0.0) {{ dom_ok = false; }}\n\
+                 if (nonfinite(mv)) {{ raise(); }} else if (mv < 0.0) {{ dom_ok = false; }}\n\
                  if (mv == 0.0) {{ is_active = false; }}\n\
              }}\n\
              var pw_v = 1.0;\n\
              if (pw_len != 0u) {{\n\
                  pw_v = x2[i % pw_len];\n\
-                 report(pw_v);\n\
-                 if (pw_v < 0.0) {{ dom_ok = false; }}\n\
+                 if (nonfinite(pw_v)) {{ raise(); }} else if (pw_v < 0.0) {{ dom_ok = false; }}\n\
              }}\n\
              var w_v = 1.0;\n\
              if (has_weight != 0u) {{\n\
                  w_v = x3[i];\n\
-                 report(w_v);\n\
-                 if (w_v < 0.0) {{ dom_ok = false; }}\n\
+                 if (nonfinite(w_v)) {{ raise(); }} else if (w_v < 0.0) {{ dom_ok = false; }}\n\
              }}\n\
-             {body}\n\
-             let out_v = select(select(gen_nan(), 0.0, dom_ok), loss_i, is_active);\n\
+             {body_elem}\n\
+             if (!dom_ok) {{ raise_range(); }}\n\
+             let out_v = select(0.0, loss_i, dom_ok && is_active);\n\
              report(out_v);\n\
              y0[i] = out_v;\n\
          }}\n",
@@ -692,8 +777,8 @@ fn emit_bce_opts_fwd_wgsl(out: &mut String, spec: &KernelSpec, from_logits: bool
              let has_mask = pw(3u);\n\
              if (group >= chunks_of(n, GEN_CHUNK)) {{ return; }}\n\
              let start = group * GEN_CHUNK;\n\
-             var acc_s = 0.0;\n\
-             var acc_c = 0.0;\n\
+             var acc_s = GenWideFloat(0.0, 0);\n\
+             var acc_c = 0u;\n\
              for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {{\n\
                  let i = start + j * 256u + lid.x;\n\
                  if (i < n) {{\n\
@@ -701,38 +786,38 @@ fn emit_bce_opts_fwd_wgsl(out: &mut String, spec: &KernelSpec, from_logits: bool
                      var is_active = true;\n\
                      if (has_mask != 0u) {{\n\
                          let mv = x4[i];\n\
-                         report(mv);\n\
-                         if (mv < 0.0) {{ dom_ok = false; }}\n\
+                         if (nonfinite(mv)) {{ raise(); }} else if (mv < 0.0) {{ dom_ok = false; }}\n\
                          if (mv == 0.0) {{ is_active = false; }}\n\
                      }}\n\
                      var pw_v = 1.0;\n\
                      if (pw_len != 0u) {{\n\
                          pw_v = x2[i % pw_len];\n\
-                         report(pw_v);\n\
-                         if (pw_v < 0.0) {{ dom_ok = false; }}\n\
+                         if (nonfinite(pw_v)) {{ raise(); }} else if (pw_v < 0.0) {{ dom_ok = false; }}\n\
                      }}\n\
                      var w_v = 1.0;\n\
                      if (has_weight != 0u) {{\n\
                          w_v = x3[i];\n\
-                         report(w_v);\n\
-                         if (w_v < 0.0) {{ dom_ok = false; }}\n\
+                         if (nonfinite(w_v)) {{ raise(); }} else if (w_v < 0.0) {{ dom_ok = false; }}\n\
                      }}\n\
-                     {body}\n\
+                     {body_partial}\n\
+                     if (!dom_ok) {{\n\
+                         raise_range();\n\
+                     }}\n\
                      if (is_active) {{\n\
-                         report(loss_i);\n\
-                         acc_s = acc_s + loss_i;\n\
-                         acc_c = acc_c + 1.0;\n\
-                     }} else if (!dom_ok) {{\n\
-                         report(gen_nan());\n\
+                         if (dom_ok) {{\n\
+                             if (!gen_wide_isfinite(loss_w)) {{ raise(); }}\n\
+                             acc_s = gen_wide_add(acc_s, loss_w);\n\
+                         }}\n\
+                         acc_c = acc_c + 1u;\n\
                      }}\n\
                  }}\n\
              }}\n\
-             let total_s = tree_sum(lid.x, acc_s);\n\
-             let total_c = tree_sum(lid.x, acc_c);\n\
+             let total_s = gen_tree_sum_wide(lid.x, acc_s);\n\
+             let total_c = gen_tree_sum_u32(lid.x, acc_c);\n\
              if (lid.x == 0u) {{\n\
-                 report(total_s);\n\
-                 y0[group] = total_s;\n\
-                 y1[group] = total_c;\n\
+                 if (!gen_wide_isfinite(total_s)) {{ raise(); }}\n\
+                 wy0[group] = total_s;\n\
+                 uy0[group] = total_c;\n\
              }}\n\
          }}\n",
         spec.kernel_name
@@ -753,16 +838,18 @@ fn emit_bce_opts_bwd_wgsl(out: &mut String, spec: &KernelSpec, from_logits: bool
              let e = exp(x);\n\
              sig = e / (1.0 + e);\n\
          }\n\
-         let d_i = select(gen_nan(), sig * (1.0 + (pw_v - 1.0) * t) - pw_v * t, dom_ok);"
+         let d_i = select(0.0, sig * (1.0 + (pw_v - 1.0) * t) - pw_v * t, dom_ok);"
     } else {
         "let p = x0[i];\n\
          let t = x1[i];\n\
          report(p);\n\
          report(t);\n\
-         let pt_ok = dom_ok && p > 0.0 && p < 1.0 && t >= 0.0 && t <= 1.0;\n\
+         if (!nonfinite(p) && (p < 0.0 || p > 1.0)) { dom_ok = false; }\n\
+         if (!nonfinite(t) && (t < 0.0 || t > 1.0)) { dom_ok = false; }\n\
+         let in_open = p > 0.0 && p < 1.0;\n\
          let num = (1.0 - t) * p - pw_v * t * (1.0 - p);\n\
          let den = p * (1.0 - p);\n\
-         let d_i = select(gen_nan(), num / den, pt_ok);"
+         let d_i = select(0.0, select(gen_nan(), num / den, in_open), dom_ok);"
     };
 
     writeln!(out, "// {}: {}", spec.op_name, spec.doc).unwrap();
@@ -782,21 +869,18 @@ fn emit_bce_opts_bwd_wgsl(out: &mut String, spec: &KernelSpec, from_logits: bool
              var is_active = true;\n\
              if (has_mask != 0u) {{\n\
                  let mv = x4[i];\n\
-                 report(mv);\n\
-                 if (mv < 0.0) {{ dom_ok = false; }}\n\
+                 if (nonfinite(mv)) {{ raise(); }} else if (mv < 0.0) {{ dom_ok = false; }}\n\
                  if (mv == 0.0) {{ is_active = false; }}\n\
              }}\n\
              var pw_v = 1.0;\n\
              if (pw_len != 0u) {{\n\
                  pw_v = x2[i % pw_len];\n\
-                 report(pw_v);\n\
-                 if (pw_v < 0.0) {{ dom_ok = false; }}\n\
+                 if (nonfinite(pw_v)) {{ raise(); }} else if (pw_v < 0.0) {{ dom_ok = false; }}\n\
              }}\n\
              var w_v = 1.0;\n\
              if (has_weight != 0u) {{\n\
                  w_v = x3[i];\n\
-                 report(w_v);\n\
-                 if (w_v < 0.0) {{ dom_ok = false; }}\n\
+                 if (nonfinite(w_v)) {{ raise(); }} else if (w_v < 0.0) {{ dom_ok = false; }}\n\
              }}\n\
              var g_v = 1.0;\n\
              if (grad_mode == 1u) {{\n\
@@ -807,7 +891,8 @@ fn emit_bce_opts_bwd_wgsl(out: &mut String, spec: &KernelSpec, from_logits: bool
                  report(g_v);\n\
              }}\n\
              {deriv}\n\
-             let out_v = select(select(gen_nan(), 0.0, dom_ok), d_i * w_v * g_v * scale, is_active);\n\
+             if (!dom_ok) {{ raise_range(); }}\n\
+             let out_v = select(0.0, d_i * w_v * g_v * scale, dom_ok && is_active);\n\
              report(out_v);\n\
              y0[i] = out_v;\n\
          }}\n",
@@ -851,7 +936,7 @@ fn emit_block_reduce_wgsl(out: &mut String, spec: &KernelSpec, map_stmts: &[Stmt
     )
     .unwrap();
     writeln!(out, "    let start = group * GEN_CHUNK;").unwrap();
-    writeln!(out, "    var acc = 0.0;").unwrap();
+    writeln!(out, "    var acc = GenWideFloat(0.0, 0);").unwrap();
     writeln!(
         out,
         "    for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {{"
@@ -866,13 +951,17 @@ fn emit_block_reduce_wgsl(out: &mut String, spec: &KernelSpec, map_stmts: &[Stmt
     let term_expr = fmt_expr_wgsl(spec, term, &env);
     writeln!(out, "            let t_val = {term_expr};").unwrap();
     writeln!(out, "            report(t_val);").unwrap();
-    writeln!(out, "            acc = acc + t_val;").unwrap();
+    writeln!(
+        out,
+        "            acc = gen_wide_add(acc, gen_wide_from_f32(t_val));"
+    )
+    .unwrap();
     writeln!(out, "        }}").unwrap();
     writeln!(out, "    }}").unwrap();
-    writeln!(out, "    let total = tree_sum(lid.x, acc);").unwrap();
+    writeln!(out, "    let total = gen_tree_sum_wide(lid.x, acc);").unwrap();
     writeln!(out, "    if (lid.x == 0u) {{").unwrap();
-    writeln!(out, "        report(total);").unwrap();
-    writeln!(out, "        y0[group] = total;").unwrap();
+    writeln!(out, "        if (!gen_wide_isfinite(total)) {{ raise(); }}").unwrap();
+    writeln!(out, "        wy0[group] = total;").unwrap();
     writeln!(out, "    }}").unwrap();
     writeln!(out, "}}\n").unwrap();
 }
@@ -980,6 +1069,10 @@ fn emit_stmt_wgsl(
         Stmt::CheckFinite(expr) => {
             let e = fmt_expr_wgsl(spec, expr, env);
             writeln!(out, "{indent}report({e});").unwrap();
+        }
+        Stmt::CheckRange(expr) => {
+            let e = fmt_expr_wgsl(spec, expr, env);
+            writeln!(out, "{indent}if (!({e})) {{ raise_range(); }}").unwrap();
         }
         Stmt::Store {
             buf,

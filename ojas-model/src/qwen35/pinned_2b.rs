@@ -94,6 +94,23 @@ pub fn step_line(act: ActivationCheckpoint) -> (u64, u64) {
     }
 }
 
+/// Extra step memory for an attention engine that materializes full `T x T` f32 score matrices
+/// (two buffers in backward) for one `(batch, KV head)` pair (`2 * group * tokens * tokens * 4`)
+/// when a single pair exceeds `scratch_limit_bytes`; returns `0` when one pair fits the limit and
+/// `None` on `u64` overflow.
+pub fn attn_score_extra_bytes(
+    group: usize,
+    tokens: usize,
+    scratch_limit_bytes: u64,
+) -> Option<u64> {
+    let pair = u64::try_from(group)
+        .ok()?
+        .checked_mul(u64::try_from(tokens).ok()?)?
+        .checked_mul(u64::try_from(tokens).ok()?)?
+        .checked_mul(8)?;
+    Some(if pair > scratch_limit_bytes { pair } else { 0 })
+}
+
 /// The pre-flight's analytic calibration for a run of the pinned 2B at `tokens` whose open left
 /// `resident_bytes` live in its budget: the peak is `resident_bytes` plus [`step_line`]. The
 /// calibration contains the run's own resident bytes, so the pre-flight's `external_live_bytes` is what
@@ -104,12 +121,25 @@ pub fn step_calibration(
     act: ActivationCheckpoint,
     resident_bytes: u64,
 ) -> Result<Calibration, PreflightError> {
+    step_calibration_with_extra(tokens, act, resident_bytes, 0)
+}
+
+/// Like [`step_calibration`], adding `extra_bytes` of attention-engine or backend scratch memory
+/// at `tokens` (for example, quadratic score buffers from [`attn_score_extra_bytes`] that exceed
+/// the linear `O(T)` step model).
+pub fn step_calibration_with_extra(
+    tokens: usize,
+    act: ActivationCheckpoint,
+    resident_bytes: u64,
+    extra_bytes: u64,
+) -> Result<Calibration, PreflightError> {
     let (at_zero, per_token) = step_line(act);
     let hi = (tokens as u64).max(2);
     let at = |t: u64| Point {
         tokens: t,
         peak_bytes: resident_bytes
             .saturating_add(at_zero)
+            .saturating_add(extra_bytes)
             .saturating_add(t.saturating_mul(per_token)),
     };
     Calibration::from_points(
@@ -202,6 +232,32 @@ mod tests {
                 2 * above_est <= 3 * above_meas,
                 "{tokens}: {above_est} vs {above_meas}"
             );
+        }
+    }
+
+    #[test]
+    fn step_line_covers_tiled_gemm_peak_at_4096_and_8192_tokens() {
+        use ActivationCheckpoint::{Blocks, Off};
+        // Tiled GEMM attention caps score scratch at 256 MiB (ATTN_GEMM_SCRATCH_BYTES), matching
+        // step_line's intercept so linear per-token activation growth plus bounded attention
+        // scratch stays covered at 4096 and 8192 tokens for both Blocks and Off.
+        const TILED_GEMM_SCRATCH_CAP: u64 = 256 << 20;
+        let bf16_resident: u64 = 3_986_923_780;
+        for (act, per_token_model) in [(Blocks, 1u64 << 20), (Off, 11u64 << 20)] {
+            let (at_zero, per_token) = step_line(act);
+            assert_eq!(at_zero, TILED_GEMM_SCRATCH_CAP);
+            assert_eq!(per_token, per_token_model);
+            for tokens in [4096u64, 8192u64] {
+                let cal = step_calibration(tokens as usize, act, bf16_resident).unwrap();
+                let est = cal.peak_bytes(tokens).unwrap();
+                // Linear activation peak + bounded 256 MiB tiled GEMM scratch.
+                let tiled_gemm_peak =
+                    bf16_resident + tokens * per_token_model + TILED_GEMM_SCRATCH_CAP;
+                assert!(
+                    est >= tiled_gemm_peak,
+                    "{act:?} at {tokens}: estimate {est} below tiled GEMM peak {tiled_gemm_peak}"
+                );
+            }
         }
     }
 
@@ -309,6 +365,55 @@ mod tests {
             assert_ne!(bad_q35, base_q35);
             let err_q35 = spec_from_hf_config(&bad_q35).unwrap_err();
             assert!(err_q35.contains(key_name), "qwen3.5 err={err_q35}");
+        }
+    }
+
+    #[test]
+    fn gemm_admission_accounts_for_512_mib_at_4096_and_2_gib_at_8192_for_2b() {
+        use crate::preflight::{plan, PreflightError, RefusalReason};
+
+        let spec = qwen3_5_2b_spec();
+        let group = spec.q_heads / spec.kv_heads;
+        assert_eq!(group, 4);
+        let scratch_limit = 256u64 << 20;
+
+        // At T = 2048: 2 * 4 * 2048^2 * 4 = 128 MiB <= 256 MiB scratch limit -> 0 extra bytes.
+        assert_eq!(attn_score_extra_bytes(group, 2048, scratch_limit), Some(0));
+
+        // At T = 4096: 2 * 4 * 4096^2 * 4 = 512 MiB > 256 MiB.
+        let extra_4096 = attn_score_extra_bytes(group, 4096, scratch_limit).unwrap();
+        assert_eq!(extra_4096, 512 << 20);
+
+        // At T = 8192: 2 * 4 * 8192^2 * 4 = 2 GiB > 256 MiB.
+        let extra_8192 = attn_score_extra_bytes(group, 8192, scratch_limit).unwrap();
+        assert_eq!(extra_8192, 2 << 30);
+
+        let resident = 4u64 << 30;
+        for (tokens, expected_extra) in [(4096usize, 512u64 << 20), (8192, 2u64 << 30)] {
+            let linear = step_calibration(tokens, ActivationCheckpoint::Blocks, resident).unwrap();
+            let gemm = step_calibration_with_extra(
+                tokens,
+                ActivationCheckpoint::Blocks,
+                resident,
+                expected_extra,
+            )
+            .unwrap();
+            let linear_peak = linear.peak_bytes(tokens as u64).unwrap();
+            let gemm_peak = gemm.peak_bytes(tokens as u64).unwrap();
+            assert_eq!(gemm_peak - linear_peak, expected_extra);
+
+            // A cap that fits the linear O(T) estimate refuses once GEMM score bytes are included.
+            assert!(plan(&linear, tokens as i64, &[tokens as u64], linear_peak, 0).is_ok());
+            let err = plan(&gemm, tokens as i64, &[tokens as u64], linear_peak, 0).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    PreflightError::Refused(ref r)
+                        if r.reason == RefusalReason::Estimate && r.estimated_bytes == gemm_peak
+                ),
+                "expected Estimate refusal at {tokens} tokens, got {err:?}"
+            );
+            assert!(plan(&gemm, tokens as i64, &[tokens as u64], gemm_peak, 0).is_ok());
         }
     }
 }

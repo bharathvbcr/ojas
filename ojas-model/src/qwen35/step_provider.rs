@@ -33,15 +33,18 @@
 //! (`Rows(n)`); [`TapeStepProvider::row_fits`] lists every dry run. One sequence, and every
 //! sequence under `Off`, is the per-row path unchanged.
 //!
-//! The backward has one root. Rows alone: the mean cross-entropy seeded with
+//! Rows alone with one sequence: the mean cross-entropy seeded with
 //! `scale * rows` ([`ojas_autograd::Tape::backward_seeded`]), so the bank gets
-//! `scale` times the gradient of the sum. An outside loss alone (the span
-//! head): `linear(reshape(H, [1, n d]), frozen(reshape(dh, [1, n d])))`, a dot
-//! product whose gradient at `H` is exactly `dh`, which the provider does not
-//! scale. Both: `scale_constant * ce_mean + that dot product`, one backward,
-//! no change to the autograd core; the combined arm still refuses every scale
-//! the rows-only seed would (a subnormal one included), by running the tape's
-//! own seed check before its backward. Scale 0 takes the value from
+//! `scale` times the gradient of the sum. An outside loss alone (D17 or the
+//! span head): the gathered hidden tensor `hv` `[m, d]` is seeded directly with
+//! the caller's `f32` gradient `dh` via [`ojas_autograd::Tape::backward_with_grad`]
+//! (preserving full 23-bit `f32` mantissa precision across CPU, Metal, and CUDA
+//! without routing `dh` through a synthetic `tape.linear` GEMM). Both (or
+//! multiple rows): [`ojas_autograd::Tape::backward_with_grads`] seeds each CE
+//! root with its `f32` scale and `hv` directly with `dh` in one backward pass;
+//! the combined arm still refuses every scale the rows-only seed would (a
+//! subnormal one included), by running the tape's own seed check before its
+//! backward. Scale 0 takes the value from
 //! [`ojas_autograd::Tape::linear_cross_entropy_value`] (no node, no `[V, d]`
 //! gradient), and with no outside loss runs no backward at all: the bank gets
 //! zero markers ([`AdapterBank::accumulate_zero`]: no tensor is allocated, so a
@@ -143,7 +146,7 @@ use ojas_data::CounterRng;
 use ojas_io::sha256::HashedFile;
 use ojas_train::step::{
     accumulate_rows, check_batch, check_batch_request, check_per_entry, AdapterMode, BankMode,
-    CheckpointContext, HiddenGrad, PackedSequenceJob, ParamSpec, PreferencePairJob,
+    CheckpointContext, ForwardScore, HiddenGrad, PackedSequenceJob, ParamSpec, PreferencePairJob,
     PreferencePairReport, RowBatch, RowTargets, SequenceJob, StepError, StepProvider, StorageDtype,
 };
 
@@ -825,7 +828,8 @@ fn run_score_forward<K: Backend>(
     seq: &Seq<'_>,
     job: &SequenceJob<'_>,
     adapters: AdapterMode,
-) -> Result<f64, Fail> {
+    extract_hidden: bool,
+) -> Result<ForwardScore, Fail> {
     let spec = seq.spec;
     let d = spec.hidden;
     let budget = backend.budget().clone();
@@ -896,10 +900,16 @@ fn run_score_forward<K: Backend>(
         seq.activations,
     )?;
 
-    let value = if job.rows.positions.is_empty() {
-        0.0
+    let need_rows = !job.rows.positions.is_empty();
+    let need_hidden = extract_hidden && !job.hidden_at.is_empty();
+    let table = if need_rows || need_hidden {
+        Some(tape.reshape(h, &[t, d])?)
     } else {
-        let table = tape.reshape(h, &[t, d])?;
+        None
+    };
+
+    let loss_sum = if need_rows {
+        let table = table.expect("table allocated when need_rows is true");
         let n = job.rows.positions.len();
         let x = gather(&mut tape, table, job.rows.positions, &budget)?;
         let targets = Tensor::from_u32(job.rows.targets, &[n], &budget)?;
@@ -907,11 +917,29 @@ fn run_score_forward<K: Backend>(
         let loss = tape.linear_cross_entropy_value(x, lm_head, &targets, None, seq.chunk)?;
         let firsts = scalars(backend, &[&loss])?;
         f64::from(firsts[0]) * n as f64
+    } else {
+        0.0
+    };
+
+    let hidden = if need_hidden {
+        let table = table.expect("table allocated when need_hidden is true");
+        let hv = gather(&mut tape, table, job.hidden_at, &budget)?;
+        backend.sync()?;
+        let (mut collected, _) = ojas_core::lend(
+            backend,
+            &[tape.value(hv)?],
+            CollectF32(Vec::with_capacity(1)),
+        )?;
+        collected.0.pop().ok_or_else(|| {
+            contract("lend returned no hidden window for forward hidden extraction")
+        })?
+    } else {
+        Vec::new()
     };
 
     backend.sync()?;
     drop(tape);
-    Ok(value)
+    Ok(ForwardScore { loss_sum, hidden })
 }
 
 /// Device-resident `[1]` completion log-probability sum without `backend.sync()`
@@ -1108,11 +1136,11 @@ impl<'a, 'b> PassMode<'a, 'b> {
 /// root.
 ///
 /// One job (or a packed job) is the per-row step exactly: its CE seeds the
-/// backward (`backward_seeded`), or the outside loss's dot product is the root,
-/// or the two are combined as `seed * ce + dot`. With several unpacked jobs
-/// each row keeps its own CE (so its own value) and the root is
-/// `sum_r seed_r * ce_r` plus one dot product over every row's outside
-/// positions; each CE still receives exactly its row's seed. The weight
+/// backward (`backward_seeded`), or the outside loss seeds `hv` directly in
+/// `f32` (`backward_with_grad`), or both are seeded together in one backward
+/// pass (`backward_with_grads`). With several unpacked jobs each row keeps its
+/// own CE (so its own value) and each CE root receives its row's `f32` seed
+/// alongside the direct `f32` external gradient `dh` at `hv`. The weight
 /// gradients the backward leaves are sums over the pass's `n_rows * t`
 /// positions in the backend's own fixed order.
 fn run_pass<K: Backend>(
@@ -1261,7 +1289,7 @@ fn run_pass<K: Backend>(
             hidden_at.iter().map(move |&p| base + p)
         })
         .collect();
-    let ext: Option<Var> = if hidden_flat.is_empty() {
+    let ext: Option<(Var, Tensor)> = if hidden_flat.is_empty() {
         None
     } else {
         let callback = external.ok_or_else(|| {
@@ -1293,10 +1321,8 @@ fn run_pass<K: Backend>(
             ))
             .into());
         }
-        let dh = Tensor::from_f32(&dh, &[1, m * d], &budget)?;
-        let w = tape.frozen_leaf(dh)?;
-        let x = tape.reshape(hv, &[1, m * d])?;
-        Some(tape.linear(x, w)?)
+        let dh = Tensor::from_f32(&dh, &[m, d], &budget)?;
+        Some((hv, dh))
     };
 
     let backward = match (ces.as_slice(), ext) {
@@ -1309,25 +1335,22 @@ fn run_pass<K: Backend>(
             }
             true
         }
-        ([], Some(e)) => {
-            tape.backward(e)?;
+        ([], Some((hv, dh))) => {
+            tape.backward_with_grad(hv, dh)?;
             true
         }
-        (terms, e) => {
-            let mut root: Option<Var> = e;
+        (terms, ext) => {
+            let mut roots: Vec<(Var, Tensor)> =
+                Vec::with_capacity(terms.len() + usize::from(ext.is_some()));
             for &(c, seed) in terms {
                 refuse_unseedable_signed(backend, seed, &budget)?;
-                let k = tape.frozen_leaf(Tensor::from_f32(&[seed], &[1, 1], &budget)?)?;
-                let c = tape.reshape(c, &[1, 1])?;
-                let scaled = tape.mul(k, c)?;
-                root = Some(match root {
-                    // One row: `seed * ce + dot`, the per-row combined arm's order.
-                    Some(r) => tape.add(scaled, r)?,
-                    None => scaled,
-                });
+                let shape = tape.value(c)?.shape().to_vec();
+                roots.push((c, Tensor::from_f32(&[seed], &shape, &budget)?));
             }
-            let root = root.ok_or_else(|| contract("a combined root with no term"))?;
-            tape.backward(root)?;
+            if let Some((hv, dh)) = ext {
+                roots.push((hv, dh));
+            }
+            tape.backward_with_grads(roots)?;
             true
         }
     };
@@ -2525,6 +2548,8 @@ impl<B: Backend> TapeStepProvider<B> {
         preflight::dry_run(
             &self.backend,
             i64::try_from(bucket).unwrap_or(i64::MAX),
+            cap_bytes,
+            external_live_bytes,
             |budget| {
                 let scratch = rebind(&self.backend, budget.clone());
                 let mut zero = |_: &[u32], h: &[f32]| -> Result<Vec<f32>, StepError> {
@@ -2545,6 +2570,40 @@ impl<B: Backend> TapeStepProvider<B> {
         self.preflighted = true;
         self.pass_cap = Some(cap_bytes.saturating_sub(external_live_bytes));
         Ok(plan)
+    }
+
+    fn score_forward_inner(
+        &mut self,
+        job: &SequenceJob<'_>,
+        adapters: AdapterMode,
+        extract_hidden: bool,
+    ) -> Result<ForwardScore, StepError> {
+        if adapters == AdapterMode::Disabled && matches!(self.trainable, Trainable::Full { .. }) {
+            return Err(StepError::Unsupported(
+                "adapter-disabled forward scoring requires Trainable::Lora; Trainable::Full has \
+                 no separate adapters to toggle"
+                    .into(),
+            ));
+        }
+        if let StepExecutionPolicy::GraphCapture(_) = self.execution_policy {
+            return Err(StepError::Unsupported(
+                "forward-only scoring is not supported under StepExecutionPolicy::GraphCapture; \
+                 select StepExecutionPolicy::Eager"
+                    .into(),
+            ));
+        }
+        self.require_ready()?;
+        job.validate(self.spec.vocab)?;
+        check_config_limits(&self.spec, job)?;
+        if job.tokens.len() > self.widest {
+            return Err(contract(format!(
+                "a sequence of {} tokens is wider than the {} the tables were built for",
+                job.tokens.len(),
+                self.widest
+            )));
+        }
+        run_score_forward(&self.backend, &self.seq(), job, adapters, extract_hidden)
+            .map_err(Fail::into_step)
     }
 }
 
@@ -2702,37 +2761,16 @@ impl<B: Backend> StepProvider for TapeStepProvider<B> {
         job: &SequenceJob<'_>,
         adapters: AdapterMode,
     ) -> Result<f64, StepError> {
-        if adapters == AdapterMode::Disabled && matches!(self.trainable, Trainable::Full { .. }) {
-            return Err(StepError::Unsupported(
-                "adapter-disabled forward scoring requires Trainable::Lora; Trainable::Full has \
-                 no separate adapters to toggle"
-                    .into(),
-            ));
-        }
-        if let StepExecutionPolicy::GraphCapture(_) = self.execution_policy {
-            return Err(StepError::Unsupported(
-                "forward-only scoring is not supported under StepExecutionPolicy::GraphCapture; \
-                 select StepExecutionPolicy::Eager"
-                    .into(),
-            ));
-        }
-        self.require_ready()?;
-        job.validate(self.spec.vocab)?;
-        if !job.hidden_at.is_empty() {
-            return Err(contract(
-                "score_forward does not accept hidden_at positions; use accumulate for outside \
-                 losses",
-            ));
-        }
-        check_config_limits(&self.spec, job)?;
-        if job.tokens.len() > self.widest {
-            return Err(contract(format!(
-                "a sequence of {} tokens is wider than the {} the tables were built for",
-                job.tokens.len(),
-                self.widest
-            )));
-        }
-        run_score_forward(&self.backend, &self.seq(), job, adapters).map_err(Fail::into_step)
+        self.score_forward_inner(job, adapters, false)
+            .map(|out| out.loss_sum)
+    }
+
+    fn score_forward_hidden(
+        &mut self,
+        job: &SequenceJob<'_>,
+        adapters: AdapterMode,
+    ) -> Result<ForwardScore, StepError> {
+        self.score_forward_inner(job, adapters, true)
     }
 
     fn accumulate_signed(
@@ -3348,5 +3386,160 @@ impl<B: Backend> StepProvider for TapeStepProvider<B> {
         self.step = ckpt.step;
         self.bank.clear();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::preflight::{Calibration, Point};
+    use crate::qwen35::hf_tensors;
+    use crate::qwen35::spec::{Qwen35Mixer, Qwen35Spec};
+    use ojas_core::Budget;
+    use ojas_cpu::CpuBackend;
+    use ojas_io::sha256::open_sha256_hex;
+    use ojas_io::{write_safetensors, StDtype, TensorOut};
+
+    fn tiny_spec() -> Qwen35Spec {
+        Qwen35Spec {
+            vocab: 32,
+            hidden: 16,
+            intermediate: 32,
+            layers: vec![
+                Qwen35Mixer::GatedDeltaNet,
+                Qwen35Mixer::Attention,
+                Qwen35Mixer::GatedDeltaNet,
+                Qwen35Mixer::Attention,
+            ],
+            q_heads: 2,
+            kv_heads: 1,
+            head_dim: 8,
+            rotary_dim: 4,
+            rope_theta: 10_000.0,
+            gdn_heads: 2,
+            gdn_key_dim: 8,
+            gdn_value_dim: 8,
+            conv_width: 4,
+            eps: 1e-6,
+            max_positions: Some(64),
+            reserved_token_ids: Vec::new(),
+            attn_output_gate: true,
+            tie_word_embeddings: true,
+            zero_centered_rmsnorm: true,
+        }
+    }
+
+    fn write_tiny_base(spec: &Qwen35Spec, prefix: &str, path: &Path) -> BaseIdentity {
+        let mut owned: Vec<(String, Vec<u64>, Vec<u8>)> = Vec::new();
+        for t in hf_tensors(spec, prefix) {
+            let n: usize = t.shape.iter().product();
+            let shape: Vec<u64> = t.shape.iter().map(|&d| d as u64).collect();
+            let bytes: Vec<u8> = (0..n)
+                .flat_map(|i| (((i % 7) as f32 - 3.0) * 0.02_f32).to_le_bytes())
+                .collect();
+            owned.push((t.name, shape, bytes));
+        }
+        let outs: Vec<TensorOut<'_>> = owned
+            .iter()
+            .map(|(name, shape, data)| TensorOut {
+                name: name.as_str(),
+                dtype: StDtype::F32,
+                shape: shape.as_slice(),
+                data: data.as_slice(),
+            })
+            .collect();
+        write_safetensors(path, &outs, &[]).unwrap();
+        let (_, sha) = open_sha256_hex(path).unwrap();
+        BaseIdentity::single("model.safetensors".to_owned(), sha, None)
+    }
+
+    #[test]
+    fn preflight_enforces_effective_card_cap_during_dry_run_and_triggers_blocks_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "ojas-step-provider-card-cap-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let spec = tiny_spec();
+        let prefix = "model.language_model.";
+        let base_path = dir.join("model.safetensors");
+        let base_id = write_tiny_base(&spec, prefix, &base_path);
+
+        // Generous parent budget (1 GiB): without dry-run cap enforcement, a tighter
+        // effective card cap below parent.cap_bytes() would never trigger CapacityExceeded.
+        let parent_budget = Budget::new(1 << 30);
+        let backend = CpuBackend::new(parent_budget.clone());
+        let hooks = DeviceHooks {
+            rebind: Some(Box::new(|_be: &CpuBackend, child: Budget| {
+                CpuBackend::new(child)
+            })),
+            ..DeviceHooks::default()
+        };
+
+        let cfg = OpenConfig::new(spec, prefix.to_owned(), base_path, base_id, 16)
+            .with_activations(ActivationCheckpoint::Off);
+        let mut provider = TapeStepProvider::open_full(backend, hooks, cfg).unwrap();
+        let resident = parent_budget.live_bytes().unwrap();
+
+        // A permissive analytic calibration that admits under the tighter card cap so the
+        // dry run itself is the gate that distinguishes Off from Blocks.
+        let permissive_cal = Calibration::from_points(
+            "tiny",
+            resident,
+            &[
+                Point {
+                    tokens: 8,
+                    peak_bytes: resident + 1_024,
+                },
+                Point {
+                    tokens: 16,
+                    peak_bytes: resident + 2_048,
+                },
+            ],
+        )
+        .unwrap();
+
+        // Measure actual dry-run peak for Off vs Blocks under the generous parent cap.
+        let measured_peak = |p: &mut TapeStepProvider<CpuBackend>, act: ActivationCheckpoint| {
+            p.set_activations(act);
+            parent_budget.reset_peak();
+            p.preflight(&permissive_cal, 16, &[16], 1 << 30, 0).unwrap();
+            parent_budget.peak_bytes()
+        };
+        let off_peak = measured_peak(&mut provider, ActivationCheckpoint::Off);
+        let blocks_peak = measured_peak(&mut provider, ActivationCheckpoint::Blocks);
+        assert!(
+            off_peak > blocks_peak,
+            "Off peak ({off_peak}) must exceed Blocks peak ({blocks_peak})"
+        );
+
+        // Choose a card-limited effective cap strictly between Blocks and Off peaks,
+        // still far below parent_budget.cap_bytes() (1 GiB).
+        let card_cap = blocks_peak + (off_peak - blocks_peak) / 2;
+        assert!(card_cap < parent_budget.cap_bytes());
+
+        // Auto-style admission: try Off first -> dry run refuses against card_cap ->
+        // fall back to Blocks -> dry run succeeds under the same card_cap.
+        provider.set_activations(ActivationCheckpoint::Off);
+        let off_err = provider
+            .preflight(&permissive_cal, 16, &[16], card_cap, 0)
+            .unwrap_err();
+        let StepError::Contract(msg) = &off_err else {
+            panic!("expected Contract dry-run refusal under card_cap={card_cap}, got {off_err:?}");
+        };
+        assert!(
+            msg.contains("dry-run charge") && msg.contains(&card_cap.to_string()),
+            "expected dry-run refusal naming card_cap={card_cap}, got {msg}"
+        );
+
+        provider.set_activations(ActivationCheckpoint::Blocks);
+        provider
+            .preflight(&permissive_cal, 16, &[16], card_cap, 0)
+            .expect("Blocks fallback must pass dry run under card_cap");
+        assert_eq!(provider.activations(), ActivationCheckpoint::Blocks);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

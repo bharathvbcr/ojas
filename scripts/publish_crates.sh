@@ -81,7 +81,7 @@ CRATES=(
   ojas-metal
   ojas-cluster
   ojas-qwen35
-  ojas
+  ojas-ml
   ojas-capi
   ojas-gusset-engine
 )

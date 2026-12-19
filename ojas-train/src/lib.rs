@@ -79,7 +79,8 @@ pub mod prelude {
     };
     pub use crate::sha256;
     pub use crate::step::{
-        AdapterMode, BankMode, ParamSpec, SequenceJob, StepError, StepProvider, StorageDtype,
+        AdapterMode, BankMode, ForwardScore, ParamSpec, SequenceJob, StepError, StepProvider,
+        StorageDtype,
     };
     pub use crate::trainer::{
         CheckpointPolicy, EpochSource, EtaRule, Hooks, NonFinitePolicy, Objective, Progress,

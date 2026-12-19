@@ -30,7 +30,7 @@ ojas serves as the central framework within a **modular compute ecosystem**:
 ojas pairs a compile-time safe Rust engine with an in-process Go API via `gusset`, zero-copy tensor views, reverse-mode automatic differentiation, and strict memory budgeting.
 
 > [!TIP]
-> **Setting up a checkout?** ojas does not build alone: tessl and gusset must sit beside it at fixed relative paths, on every OS. [Quick start](#quick-start) has the layout, the toolchains and a copy-paste [agent set-up prompt](#agent-set-up-prompt).
+> **Setting up a checkout?** A single `git clone` of `ojas` includes `extensions/tessl` and `ffi/gusset` in one Cargo workspace, and linked `git worktree` checkouts work natively on every OS. [Quick start](#quick-start) has the layout, the toolchains, and a copy-paste [agent set-up prompt](#agent-set-up-prompt).
 
 ## Key Architectural Guarantees
 - **Bit-Identical Reproducibility:** Single-threaded-order, index-increasing accumulation under `Numerics::Exact` guarantees bit-identical results across thread counts, worker scheduling, and machines.
@@ -53,7 +53,7 @@ ojas pairs a compile-time safe Rust engine with an in-process Go API via `gusset
 - `ojas-infer` decodes a nanolab-architecture model with `CpuGpt` on the CPU and with `DeviceDecoder` on any `Backend` (`ojas-infer/src/device.rs:42`; `ojas-infer/README.md` runs it on wgpu and Metal), greedy or sampled (top-k rows, temperature, top-p), with a sliding-window KV cache ring.
 - `ojas-data` streams token binary formats (`u16`/`u32`), resumable batch sampling with counter-based RNG, and provides an optimized GPT-2 BPE tokenizer with byte and lossy decoding, pre-token caching, and output capping.
 - CUDA is not part of this repository: a separate, private CUDA extension builds on these crates from outside, and no crate here depends on it.
-- Qwen3.5 trains on the `Tape` through `ojas_model::qwen35::TapeStepProvider` (CPU or Metal). `ojas-qwen35` (macOS only) holds the host-neutral half of that route: the config reader, tensor names, optimizer groups and the state-directory format. It has no training step: the tessl whole-step provider was retired (decision D5, `ojas-qwen35/src/lib.rs:4-12`).
+- Qwen3.5 trains on the `Tape` through `ojas_model::qwen35::TapeStepProvider` (CPU or Metal). `ojas-qwen35` (compiles on all platforms; on macOS `config` additionally cross-checks against `tessl`'s reader) holds the host-neutral half of that route: the config reader, tensor names, optimizer groups and the state-directory format. It has no training step: the tessl whole-step provider was retired (decision D5, `ojas-qwen35/src/lib.rs:4-12`).
 - Metal `bf16` accumulation (`MetalBackend::with_bf16_accumulation(true)` / `set_bf16_accumulation(true)`): step-by-step nearest-even `bf16` accumulation on the Metal GPU across linear/GEMM (`ojas_gemm_bf16_accum`), spatial and hybrid convolutions (`conv2d` im2col/pointwise/depthwise, `conv_transpose2d`, and `causal_conv1d_silu` forward and backward), attention (`causal_sdpa`, flash/split-K/scalar general attention, `cached_attention`; attention backward refuses under this mode with `OjasError::Unsupported`), per-head sigmoid gate, all normalization forwards and backwards (`rms_norm`, `layer_norm`, `channel_layer_norm`, `group_norm`, `gated_rms_norm`), softmax and cross-entropy (`softmax_forward`/`_backward`, `cross_entropy_mean`, `linear_cross_entropy_mean`), sequence mean and L2 normalization (`seq_mean_forward`, `l2_normalize_forward`/`_backward`), pooling and interpolation (`max_pool2d_backward`, `interpolate_bilinear_forward`), `embedding_backward`, broadcast/bias/residual/value-residual/GDN-decay reductions and sums, `accumulate_grad`, and `muon_ns5_step`, while keeping default `f32` accumulation when off.
 
 Model coverage by backend. A cell says "yes" only where a test in the repository constructs that backend and runs that model (read at bfc24e5; none of those tests was re-run for this table):
@@ -156,7 +156,7 @@ flowchart TD
         Infer["ojas-infer\n(Autoregressive Decoding, KV Cache, Logit Validation)"]
         Autograd["ojas-autograd\n(Dynamic Reverse-Mode Tape & f64 Gradcheck)"]
         Model["ojas-model\n(nanolab GPT written once: spec, init, Graph block, Trainer, checkpoint dir)"]
-        Qwen35["ojas-qwen35\n(Qwen3.5 config, tensor names, optimizer groups, state format; macOS only; no step)"]
+        Qwen35["ojas-qwen35\n(Qwen3.5 config, tensor names, optimizer groups, state format; all platforms, tessl cross-check on macOS; no step)"]
         Train["ojas-train\n(Training loop, schedules, recipes; re-exports the StepProvider contract)"]
         Cluster["ojas-cluster\n(e-means and Lloyd's k-means; CPU SIMD, Metal via tessl on macOS)"]
     end
@@ -449,7 +449,7 @@ Per-crate counts are from the run of <!--count:crates.date-->2026-12-05<!--/coun
 | [`ojas-io`](ojas-io) | Formats & serialization | Streaming safetensors (F32/BF16/F16/I64/U16), Checkpoint v1, `replace_dir_with` | <!--count:crate.ojas-io-->231 passed<!--/count--> |
 | [`ojas-data`](ojas-data) | Dataset ingestion & tokenization | Token bins (u16/u32), seeded resumable batch sampler, GPT-2 BPE, counter-based RNG | <!--count:crate.ojas-data-->92 passed, 4 ignored<!--/count--> |
 | [`ojas-infer`](ojas-infer) | Autoregressive inference | `CpuGpt` (nanolab block, GQA), KV cache, greedy and temperature/top-k/top-p sampling | <!--count:crate.ojas-infer-->58 passed<!--/count--> |
-| [`ojas-qwen35`](ojas-qwen35) | Host-neutral half of the Qwen3.5 training route (no step; the step is `TapeStepProvider` in `ojas-model`) | Config reader that refuses unsupported fields, tensor-name pre-flight, parameter groups, state on disk; empty off macOS | <!--count:crate.ojas-qwen35-->61 passed, 11 ignored<!--/count--> |
+| [`ojas-qwen35`](ojas-qwen35) | Host-neutral half of the Qwen3.5 training route (no step; the step is `TapeStepProvider` in `ojas-model`) | Config reader that refuses unsupported fields, tensor-name pre-flight, parameter groups, state on disk; compiles on all platforms (macOS adds `tessl` config cross-check) | <!--count:crate.ojas-qwen35-->61 passed, 11 ignored<!--/count--> |
 | [`ojas-train`](ojas-train) | Training loop, schedules and recipes over ojas | `sha256` (re-exported from `ojas_io::sha256`), `lappi::{step, trainer, schedule, recipe, adamw, mock, run_control, pyjson}` (Lappi's `qd-train` modules, imported with history) | <!--count:crate.ojas-train-->155 passed, 4 ignored<!--/count--> |
 | [`ojas-calibrate`](ojas-calibrate) | Post-hoc probability calibration, reliability diagnostics & dual-threshold selective classification | `TemperatureScaler`, `PlattScaler`, `IsotonicCalibrator` (PAVA), `CalibrationReport`, `DualThresholdSolver`, `DualThresholdPolicy`, `Calibrator` (JSON v1) | see `cargo test -p ojas-calibrate` |
 | [`ojas-cluster`](ojas-cluster) | Scaling-law e-means and Lloyd's k-means clustering | `emeans_fit`, `EmeansEngine`, `EmeansSession`, `lloyd_fit`, `ClusterDevice` (CPU SIMD/Accelerate; Metal through tessl behind the default `metal` feature, macOS only) | <!--count:crate.ojas-cluster-->34 passed<!--/count--> |
@@ -508,52 +508,43 @@ Then run the tests in [Verification & Test Commands](#verification--test-command
 
 ### Agent set-up prompt
 
-Paste this into a coding agent (Claude Code, Codex, Cursor and the like), started either inside an existing ojas checkout or in an empty directory that should become `$BASE`. It stops after the layout check and clippy; the full test suites (CI gives them 60 to 90 minutes) run only when you ask.
+Paste this into a coding agent (Claude Code, Codex, Cursor and the like), started either inside an existing `ojas` checkout (or linked `git worktree`) or in an empty directory where you want to clone `ojas`. It stops after clippy; the full test suites (CI gives them 60 to 90 minutes) run only when you ask.
 
 ```text
-Set up the ojas workspace and the sibling repositories it builds against. Run every
-command yourself, and report what passed and what failed with the actual output.
-Do not guess a path, version or command: read it from the files named below.
+Set up the ojas monorepo workspace. Run every command yourself, and report what
+passed and what failed with the actual output. Do not guess a path, version or
+command: read it from the files named below.
 
-1. Layout. Find BASE first. If the current directory is inside an ojas checkout
-   (`git rev-parse --show-toplevel` is a directory named ojas whose Cargo.toml lists
-   ojas-core), BASE is two levels above that root. Otherwise BASE is the current
-   directory. Tell me the BASE you resolved and wait for my yes before cloning.
-   These relative positions are fixed by the Cargo manifests, ojas/go/go.mod and
-   ojas/go/gusset.pc, so keep the names exactly:
-     BASE/research/ojas     https://github.com/bharathvbcr/ojas.git    required
-     BASE/research/tessl    https://github.com/bharathvbcr/tessl.git   required on every OS
-     BASE/devtools/gusset   https://github.com/bharathvbcr/gusset.git  required on every OS
-     BASE/research/sparsl   https://github.com/bharathvbcr/sparsl.git  optional (no ojas build uses it)
-   Clone only what is missing. If a repository already exists, do not re-clone, reset,
-   pull or switch its branch: report its branch, HEAD and whether it has uncommitted work.
-   tessl and gusset are needed even on Linux because cargo reads every path dependency's
-   manifest before it builds anything, and tessl depends back on ojas-core and ojas-io (resolved through the root Cargo.toml [patch.crates-io]).
+1. Checkout. Find the repository root first. If the current directory is inside an
+   ojas checkout or linked git worktree (`git rev-parse --show-toplevel` contains a
+   Cargo.toml listing ojas-core), use that root and do not re-clone, reset, pull or
+   switch its branch: report its path, branch, HEAD and whether it has uncommitted
+   work. Otherwise ask me before cloning:
+     git clone https://github.com/bharathvbcr/ojas.git
+   `extensions/tessl` and `ffi/gusset` live inside this repository as workspace
+   members with one Cargo.lock, so no external sibling checkouts are required and
+   linked `git worktree` checkouts work natively on Linux and macOS.
+   Optional external repo (no ojas manifest depends on it):
+     https://github.com/bharathvbcr/sparsl.git
 
 2. Toolchains. Check and report each version:
-   - rustc/cargo stable, at least rust-version in ojas/Cargo.toml; clippy and rustfmt.
-   - go, at least the go line in ojas/go/go.mod.
+   - rustc/cargo stable, at least rust-version in Cargo.toml; clippy and rustfmt.
+   - go, at least the go line in go/go.mod.
    - macOS only: Apple silicon, macOS 26+, Xcode 26 Metal Toolchain
      (xcodebuild -downloadComponent MetalToolchain); `xcrun -f metal` must resolve.
    - Linux only: mesa-vulkan-drivers and libvulkan1 for the wgpu tests.
    Install nothing system-wide without asking me first.
 
-3. Layout check, from BASE/research/ojas (the primary checkout, never a git worktree):
-     ./scripts/check_siblings.sh
-   It must end with "==> siblings ok". If it fails, fix the layout it names; do not
-   edit Cargo.toml paths to make it pass. If you will change tessl, also run
-   BASE/research/tessl/scripts/check_siblings.sh.
+3. Read before changing anything: AGENTS.md (invariants, commands, MSRV, docs and
+   site rules).
 
-4. Read before changing anything: ojas/AGENTS.md (invariants, commands, MSRV, docs and
-   site rules), plus AGENTS.md in tessl, gusset or sparsl for any repository you touch.
-
-5. Build, from BASE/research/ojas. This is the last set-up step:
+4. Build, from the ojas repository root. This is the last set-up step:
      cargo clippy --workspace --all-targets -- -D warnings
    Run the test suites below only when I ask (each takes tens of minutes):
      macOS with a Metal 4 GPU:
        cargo test --workspace --release --no-fail-fast -- --test-threads=1
      macOS without one (what the macOS CI job runs):
-       OJAS_ALLOW_NO_GPU=1 cargo test --workspace --release --exclude ojas-metal --no-fail-fast -- --test-threads=1
+       OJAS_ALLOW_NO_GPU=1 cargo test --workspace --release --exclude ojas-metal --exclude tessl --no-fail-fast -- --test-threads=1
      Linux without a GPU (what the Linux CI job runs):
        OJAS_WGPU_ALLOW_CPU_ADAPTER=1 cargo test --workspace --release --no-fail-fast -- --test-threads=1
    Go bindings (the -a flag is required: Go's cache does not track libgusset.a):
@@ -561,9 +552,9 @@ Do not guess a path, version or command: read it from the files named below.
      (or: cargo build -p ojas-gusset-engine && cd go && ./gen-pkgconfig.sh && PKG_CONFIG_PATH="$PWD/.pkgconfig/$(uname -s | tr '[:upper:]' '[:lower:]')-debug" go test -a -tags gusset_pkgconfig -count=1 -timeout 15m ./...)
    Every SKIP line is a test that did not run; count and report them separately.
 
-6. Rules for any change you make afterwards:
-   - Format with ./scripts/fmt_check.sh (--fix to apply), never `cargo fmt --all`,
-     which reformats tessl and gusset too.
+5. Rules for any change you make afterwards:
+   - Format with ./scripts/fmt_check.sh (--fix to apply) to format all workspace
+     members consistently.
    - After editing docs/*.md or any README, run `go run scripts/sitegen/main.go`, then
      `go run scripts/sitegen/main.go -check`. Never hand-edit site/.
    - Test counts in README.md and docs/status.md come from docs/data/test-runs.json.
@@ -571,17 +562,16 @@ Do not guess a path, version or command: read it from the files named below.
      budgets refuse and never clamp, shapes are validated in ojas-core first.
    - Ask before adding a dependency.
 
-7. Report: each repository's path, branch, HEAD and dirty state; tool versions; the
-   check_siblings.sh result; and for each build or test command you ran its pass, fail,
-   ignored and SKIP counts, with any failure output verbatim. Name anything you skipped
-   and why.
+6. Report: repository path, branch, HEAD and dirty state; tool versions; and for
+   each build or test command you ran its pass, fail, ignored and SKIP counts, with
+   any failure output verbatim. Name anything you skipped and why.
 ```
 
 ---
 
 ## Verification & Test Commands
 
-The per-crate command below is how the counts above were produced (see `docs/data/test-runs.json`). CI gates on `cargo clippy --workspace --all-targets -- -D warnings` and `./scripts/fmt_check.sh`. Everything builds from a single checkout of this repository. The real Metal tests need macOS with a Metal 4 GPU; `ojas-qwen35` and `tessl` compile as empty stubs off macOS.
+The per-crate command below is how the counts above were produced (see `docs/data/test-runs.json`). CI gates on `cargo clippy --workspace --all-targets -- -D warnings` and `./scripts/fmt_check.sh`. Everything builds from a single checkout of this repository. The real Metal tests need macOS with a Metal 4 GPU; `tessl` compiles as an empty stub off macOS, while `ojas-qwen35` compiles on all platforms (with macOS-only `tessl` config cross-checks).
 
 ```bash
 # Run one crate's suite in release mode (how docs/status.md counts are taken)

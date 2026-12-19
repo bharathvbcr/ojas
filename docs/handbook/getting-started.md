@@ -4,7 +4,7 @@ _Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carr
 
 This page takes a developer from an empty directory to a built workspace, a first test, a selected backend, a first tensor op, a first training step in Rust and in Go, and a troubleshooting table. It links to the other guides instead of repeating them: [guide index](README.md), [why ojas](why-ojas.md), [using ojas](using-ojas.md), [specifications](specifications.md), [limitations and known issues](limitations-and-known-issues.md), [for AI agents](for-ai-agents.md).
 
-Sibling repositories were read at tessl fba6fc0 (4 dirty files) and sparsl 27f0500 (clean). gusset is the local checkout at ../../devtools/gusset; its HEAD was not recorded.
+`extensions/tessl` and `ffi/gusset` live inside this monorepo as root workspace members; `sparsl` is an optional external repository (`AGENTS.md:31-45`).
 
 The starter Rust and Go examples on this page are compiled and executed in CI (`ojas-cpu/examples/hello_tensor.rs`, `ojas-autograd/examples/landing_quickstart.rs`, `ojas-autograd/examples/handbook_autograd.rs`, `ojas-nn/examples/regression_mlp.rs`, `ojas-nn/examples/image_classifier.rs`, `ojas-model/examples/first_training_step.rs`, and `go/example_test.go`).
 
@@ -14,13 +14,13 @@ The starter Rust and Go examples on this page are compiled and executed in CI (`
 | :--- | :--- | :--- |
 | Rust | stable, at least 1.100, with `clippy` and `rustfmt` | `Cargo.toml:35` (`rust-version = "1.100"`); CI installs stable with those components (`.github/workflows/test.yml:63-65`) |
 | Go | at least 1.27; CI uses the latest 1.27.x | `go/go.mod:3`; `.github/workflows/test.yml:42` (`GO_VERSION: "1.27.x"`) |
-| macOS, for Metal | Apple silicon, macOS 26 or later, Xcode 26 with the Metal Toolchain component so that `xcrun -f metal` resolves; kernels compile with `-std=metal4.0` | `README.md:466`; `ojas-metal/build.rs:55`, `:60`; `../tessl/build.rs:8` names `xcodebuild -downloadComponent MetalToolchain` |
+| macOS, for Metal | Apple silicon, macOS 26 or later, Xcode 26 with the Metal Toolchain component so that `xcrun -f metal` resolves; kernels compile with `-std=metal4.0` | `README.md:495`; `ojas-metal/build.rs:55`, `:60`; `extensions/tessl/build.rs:8` names `xcodebuild -downloadComponent MetalToolchain` |
 | Linux, wgpu without a GPU | `mesa-vulkan-drivers` and `libvulkan1` (lavapipe), plus `OJAS_WGPU_ALLOW_CPU_ADAPTER=1` | `README.md:467`; `ojas-wgpu/src/context.rs:227-229` |
 | HIP (optional) | `hip` feature, off by default because the `hip-runtime-sys` build script panics without the HIP headers | `ojas-hip/src/lib.rs:11-12` |
 | cargo-deny (optional) | only for `cargo deny check` | `README.md:468` |
 
 - The Rust floor was 1.97 and the owner raised it to 1.100 on 2026-11-12, for ojas and tessl together (`AGENTS.md:166-169`, `Cargo.toml:30-35`).
-- The Metal backend is macOS-only. Off macOS, or with the `metal` feature off, `ojas-metal` builds a stub whose `MetalBackend::new` returns `OjasError::Unsupported` (`ojas-metal/Cargo.toml:11-14`). `ojas-qwen35` is empty off macOS (`ojas-qwen35/Cargo.toml:18`).
+- The Metal backend is macOS-only. Off macOS, or with the `metal` feature off, `ojas-metal` builds a stub whose `MetalBackend::new` returns `OjasError::Unsupported` (`ojas-metal/Cargo.toml:11-14`). `ojas-qwen35` compiles on all platforms; on macOS, `config` additionally cross-checks its parsed fields against `tessl`'s reader (`ojas-qwen35/src/lib.rs:25-26`).
 - The versions above are read from manifests and CI, not from an installed compiler.
 
 ## 2. Checkout layout
@@ -69,7 +69,7 @@ The examples are the script's own header (`scripts/dev_fast_check.sh:6-15`). It 
 | Whole workspace | `cargo test --workspace --release --no-fail-fast -- --test-threads=1` | `AGENTS.md:120` |
 | macOS without a Metal 4 GPU (what the macOS CI job runs) | `OJAS_ALLOW_NO_GPU=1 cargo test --workspace --release --exclude ojas-metal --no-fail-fast -- --test-threads=1` | `README.md:534` |
 | Linux without a GPU (what the Linux CI job runs) | `OJAS_WGPU_ALLOW_CPU_ADAPTER=1 cargo test --workspace --release --no-fail-fast -- --test-threads=1` | `README.md:536` |
-| Format | `./scripts/fmt_check.sh` (`--fix` to apply); never `cargo fmt --all`, which also formats tessl and gusset | `scripts/fmt_check.sh:6`, `:21`; `AGENTS.md:149`, `:157-158` |
+| Format | `./scripts/fmt_check.sh` (`--fix` to apply) to format all workspace members consistently | `scripts/fmt_check.sh:6`, `:21`; `AGENTS.md:149`, `:159` |
 | Other guards | `./scripts/check_tracked_targets.sh`, `./scripts/check_ignore_reasons.sh` | `AGENTS.md:150-151` |
 
 The full suites take tens of minutes; the README says CI gives them 60 to 90 minutes (`README.md:489`). Do not copy pass counts from this page: [../status.md](../status.md) and [../data/test-runs.json](../data/test-runs.json) carry counts measured at stated commits.
@@ -126,7 +126,7 @@ Found with `RIPGREP_CONFIG_PATH= rg -uu` over `*.rs`, `*.go`, `*.sh`, excluding 
 | `OJAS_WGPU_ALLOW_CPU_ADAPTER` | `WgpuContext::open` (library) | Exactly `1` lets wgpu take a CPU adapter (lavapipe, SwiftShader). Unset or any other value refuses one. For GPU-less CI only | `ojas-wgpu/src/context.rs:228-230`, `:701-703`, `:1088-1095` |
 | `OJAS_MAC_HEAVY`, `MAC_HEAVY_MAX_LOAD`, `OJAS_CI_LOCAL_ALLOW_NOT_RUN` | `scripts/ci_local.sh` | see section 3 | `scripts/ci_local.sh:26-37` |
 | `TESSL_EVENT_WAIT_MS` | tessl's Metal wait budget (30 s by default) | surfaces in Go as `ErrTimeout` | `go/api.go:140-143` (quoted from that comment; tessl's code was not read, unverified) |
-| `TESSL_SKIP_AOT`, `TESSL_PREBUILT_METALLIB`, `TESSL_METAL_WERROR` | tessl's build script | offline escape hatch for the Metal ahead-of-time compile, and a strict-warnings mode | `../tessl/build.rs:16-24` |
+| `TESSL_SKIP_AOT`, `TESSL_PREBUILT_METALLIB`, `TESSL_METAL_WERROR` | tessl's build script | offline escape hatch for the Metal ahead-of-time compile, and a strict-warnings mode | `extensions/tessl/build.rs:16-24` |
 
 The other `OJAS_*` variables found (`OJAS_BENCH_*`, `OJAS_SAM_*`, `OJAS_GPT2_DIR`, `OJAS_BLESS_FIXTURE`, ...) are benchmark and fixture inputs for individual tests; they are not needed for set-up. See [using-ojas.md](using-ojas.md) and the bench docs.
 
@@ -148,7 +148,7 @@ assert_eq!(y.shape(), &[2, 2]);
 assert_eq!(y.to_f32_vec().unwrap(), vec![1.0, 2.0, 4.0, 5.0]);
 ```
 
-This snippet is compiled and run by `cargo test -p ojas --test facade` and `cargo run -p ojas --example quickstart` (and mirrors `ojas-cpu/tests/ops.rs:100-106`, run via `cargo test -p ojas-cpu --test ops --release`).
+This snippet is compiled and run by `cargo test -p ojas-ml --test facade` and `cargo run -p ojas-ml --example quickstart` (and mirrors `ojas-cpu/tests/ops.rs:100-106`, run via `cargo test -p ojas-cpu --test ops --release`).
 
 The same op is also a standalone example, `ojas-cpu/examples/hello_tensor.rs`: run it with `cargo run --release -p ojas-cpu --example hello_tensor`.
 
@@ -209,7 +209,7 @@ assert!(report.loss.is_finite());
 - In `checkpoint.rs` the config also sets `tokenizer_hash` and `git_sha` by struct update because that test writes checkpoints. `gpt_train_config(accum, seed, schedule)` configures nanolab's default Muon (`0.025`) + AdamW (`6e-4`) hybrid recipe and `max_grad_norm = 1.0`.
 - For your own data, `TokenBin::open_headerless(path)` reads a headerless `u16` file.
 - `Numerics::Exact` is the reproducible contract: bits do not depend on thread count, tiling or machine; `Numerics::Fast` is the CPU default (`ojas-cpu/src/backend.rs`, doc block of `CpuBackend`).
-- Verified by `cargo test -p ojas --test facade` and `cargo test -p ojas-model --release --test checkpoint -- --test-threads=1`.
+- Verified by `cargo test -p ojas-ml --test facade` and `cargo test -p ojas-model --release --test checkpoint -- --test-threads=1`.
 - Run it directly with `cargo run --release -p ojas-model --example first_training_step` (or run the checkpoint suite with `cargo test -p ojas-model --release --test checkpoint -- --test-threads=1`).
 - Save, drop and resume bit for bit is the subject of `ojas-model/tests/checkpoint.rs` and [../checkpoint-v1.md](../checkpoint-v1.md).
 
@@ -230,7 +230,7 @@ See [`ojas-nn/examples/regression_mlp.rs`](../../ojas-nn/examples/regression_mlp
 
 ### First inference step (Rust)
 
-KV-cached decoding and sampling are re-exported from the umbrella crate under `ojas::infer` (and `ojas::prelude`). Verified by `cargo test -p ojas --test facade`:
+KV-cached decoding and sampling are re-exported from the umbrella crate under `ojas::infer` (and `ojas::prelude`). Verified by `cargo test -p ojas-ml --test facade`:
 
 ```rust
 use ojas::infer::{CpuGpt, GenerateConfig, KvCache, SamplingConfig};
@@ -307,14 +307,9 @@ Each row names where the message or behavior comes from. Rows marked (inferred) 
 
 | Symptom | Cause | Fix | Evidence |
 | :--- | :--- | :--- | :--- |
-| `MISSING  <manifest> -> <path>` from `check_siblings.sh`, or cargo reports a missing manifest | A sibling is absent or misplaced | Clone it at the layout in section 2; do not edit `Cargo.toml` paths | `scripts/check_siblings.sh:129-131`, `:181` |
-| "parsed N path dependencies but NONE of them leaves this repository" | The script's parser stopped matching the sibling paths | Fix the parser; do not ignore it | `scripts/check_siblings.sh:173-179` |
-| "This is a linked git worktree" | You ran from a worktree | Use the primary checkout | `scripts/check_siblings.sh:54-79` |
-| `package collision in the lockfile: packages ojas-core ...` | tessl pulls the primary's `ojas-core` beside the worktree's own | same | `scripts/check_siblings.sh:70-72` |
-| "cargo cannot resolve this workspace. The layout checks above passed" | A dependency version mismatch, not layout | Read the cargo error printed above that line | `scripts/check_siblings.sh:219-225` |
-| Build errors on an older compiler | The workspace needs Rust 1.100 or newer | Update stable (inferred); compare `rustc --version` with `Cargo.toml:35` | `Cargo.toml:30-35`; CI's msrv job reads that field (`.github/workflows/test.yml:293-298`) |
+| Build errors on an older compiler | The workspace needs Rust 1.100 or newer | Update stable (inferred); compare `rustc --version` with `Cargo.toml:35` | `Cargo.toml:30-35`; CI's msrv job reads that field (`.github/workflows/test.yml:234-248`) |
 | A script or tool finds no test binary under `target/<profile>/deps/` | Rust 1.100 moved cargo's build-dir layout: test and bench binaries are `target/<profile>/build/<pkg>/<hash>/out/<name>-<hash>` with no `deps/`; build-script output is `build/<pkg>/<hash>/run/{stdout,stderr}` | Find binaries with `--message-format=json` or the `Executable ... (path)` lines, never a `deps/` glob | `AGENTS.md:170-173` |
-| The tessl or ojas-metal build fails at the Metal compile | The Metal Toolchain component is missing, or `xcrun -sdk macosx metal` was used | `xcodebuild -downloadComponent MetalToolchain`; use `xcrun metal` with an explicit `-isysroot` | `../tessl/build.rs:8-12`; `ojas-metal/build.rs:6-7`, `:54-56` |
+| The tessl or ojas-metal build fails at the Metal compile | The Metal Toolchain component is missing, or `xcrun -sdk macosx metal` was used | `xcodebuild -downloadComponent MetalToolchain`; use `xcrun metal` with an explicit `-isysroot` | `extensions/tessl/build.rs:8-12`; `ojas-metal/build.rs:6-7`, `:54-56` |
 | A test panics "Metal device did not open (set OJAS_ALLOW_NO_GPU=1 to skip)" | No Metal device (a VM or hosted runner) | Run on a GPU Mac, or set the variable only if you are not claiming GPU results | `ojas-model/tests/common/mod.rs:57`, `:66-68` |
 | wgpu: "refusing CPU adapter <name>; set OJAS_WGPU_ALLOW_CPU_ADAPTER=1 to allow one (GPU-less CI only)" | The only adapter is software (lavapipe, SwiftShader) | Install a real driver, or set the variable to exactly `1` in CI | `ojas-wgpu/src/context.rs:1088-1095`; rule at `:701-703` |
 | wgpu: `request_adapter: ...` | No adapter at all | `WgpuBackend::open` returns `DeviceError::NoDevice` (`kind: Vulkan`); on Linux install `mesa-vulkan-drivers` and `libvulkan1` | `ojas-wgpu/src/lib.rs:91-96`; `ojas-wgpu/src/context.rs:1086`; `README.md:467` |

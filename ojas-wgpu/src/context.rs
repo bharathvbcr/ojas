@@ -411,6 +411,10 @@ pub(crate) fn storage_usage() -> wgpu::BufferUsages {
 /// id is an op index + 1, so ids run 1..=`FAULT_OPS`; 0 reports nothing.
 pub(crate) const FAULT_OPS: u32 = 224;
 
+/// High bit set on `fault[7]` (`first`) when the first faulting op reported a
+/// domain / range violation (`OjasError::OutOfRange`) rather than `NonFinite`.
+pub(crate) const FAULT_RANGE_BIT: u32 = 0x8000_0000;
+
 /// 224-bit op fault mask stored across words 0..=6 of the 8-word hold slot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FaultMask(pub(crate) [u32; 7]);
@@ -1089,10 +1093,11 @@ impl ErrorQueue {
 /// the mask (a corrupted word) is kept as it is, for the caller to refuse.
 /// The words released to the device are the raw ones, not these.
 fn normalize_fault_words(bits: FaultMask, first: u32) -> (FaultMask, u32) {
-    match first {
-        0 if bits.is_empty() => (FaultMask::ZERO, 0),
-        0 => (bits, bits.trailing_zeros() + 1),
-        1..=FAULT_OPS => (bits | FaultMask::bit(first), first),
+    let op_id = first & !FAULT_RANGE_BIT;
+    match op_id {
+        0 if first == 0 && bits.is_empty() => (FaultMask::ZERO, 0),
+        0 if first == 0 => (bits, bits.trailing_zeros() + 1),
+        1..=FAULT_OPS => (bits | FaultMask::bit(op_id), first),
         _ => (bits, first),
     }
 }
@@ -1126,9 +1131,10 @@ impl Faults {
 /// mask, a mask with no first op, or a first op past the mask.
 #[cfg(test)]
 fn raw_pair_is_torn(bits: FaultMask, first: u32) -> bool {
-    match first {
-        0 => !bits.is_empty(),
-        1..=FAULT_OPS => !bits.contains_bit(first),
+    let op_id = first & !FAULT_RANGE_BIT;
+    match op_id {
+        0 => first != 0 || !bits.is_empty(),
+        1..=FAULT_OPS => !bits.contains_bit(op_id),
         _ => true,
     }
 }

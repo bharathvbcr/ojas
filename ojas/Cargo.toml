@@ -1,5 +1,5 @@
 [package]
-name = "ojas"
+name = "ojas-ml"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,6 +9,11 @@ repository.workspace = true
 homepage.workspace = true
 readme = "README.md"
 description = "Curated umbrella facade over the ojas training framework."
+
+[lib]
+# The crates.io name ojas belongs to an unrelated crate, so the package is
+# ojas-ml; the library keeps the name ojas, so code still writes ojas::.
+name = "ojas"
 
 [features]
 default = []

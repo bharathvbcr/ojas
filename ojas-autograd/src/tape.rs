@@ -4531,6 +4531,85 @@ impl<B: Backend> Tape<B> {
         }
     }
 
+    /// Walk backward from one or more `(var, grad)` roots seeded directly with
+    /// their upstream gradients, without synthesizing scalar dot-product or
+    /// `linear` nodes.
+    ///
+    /// Each `grad` tensor's shape must match its `var`'s forward value shape.
+    /// When the same `var` appears more than once, its seed gradients are
+    /// summed. When one root depends on another, the reverse walk accumulates
+    /// both the propagated gradient and the direct seed.
+    ///
+    /// Calling backward a second time on the same tape without first calling
+    /// [`Tape::clear_grads`] or [`Tape::clear`] is refused with
+    /// [`OjasError::Unsupported`]. Passing an empty root list is refused with
+    /// [`OjasError::Shape`].
+    pub fn backward_with_grads(
+        &mut self,
+        roots: impl IntoIterator<Item = (Var, Tensor)>,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "Tape::backward_with_grads";
+        if self.backward_ran {
+            return Err(OjasError::Unsupported {
+                op: OP,
+                detail: "backward already ran; call Tape::clear_grads or Tape::clear first"
+                    .to_string(),
+            });
+        }
+        let mut validated: Vec<(usize, Tensor)> = Vec::new();
+        let mut top = 0usize;
+        for (var, grad) in roots {
+            let idx = self.index(var, OP)?;
+            if grad.shape() != self.values[idx].shape() {
+                return Err(OjasError::Shape {
+                    op: OP,
+                    detail: format!(
+                        "seed gradient shape {:?} does not match root shape {:?}",
+                        grad.shape(),
+                        self.values[idx].shape()
+                    ),
+                });
+            }
+            top = top.max(idx);
+            validated.push((idx, grad));
+        }
+        if validated.is_empty() {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: "backward_with_grads requires at least one root".to_string(),
+            });
+        }
+        self.grads.iter_mut().for_each(|slot| *slot = None);
+        self.grad_vars.iter_mut().for_each(|slot| *slot = None);
+        self.taken.iter_mut().for_each(|t| *t = false);
+        if !self.ops[..=top]
+            .iter()
+            .any(|r| matches!(r, Rec::Leaf | Rec::Checkpoint { .. }))
+        {
+            self.backward_ran = true;
+            return Ok(());
+        }
+        let len = self.values.len();
+        let walked = (|| -> Result<(), OjasError> {
+            for (idx, grad) in validated {
+                let placed = self.place(grad)?;
+                self.acc(idx, placed)?;
+            }
+            self.walk(0, top, None)?;
+            self.unshare_leaf_grads()
+        })();
+        self.truncate(len);
+        for s in &mut self.segments {
+            s.pending.iter_mut().for_each(|g| *g = None);
+        }
+        if walked.is_err() {
+            self.clear_grads();
+        } else {
+            self.backward_ran = true;
+        }
+        walked
+    }
+
     fn var_at(&self, index: usize) -> Var {
         Var {
             index,
@@ -6449,5 +6528,79 @@ mod swiglu_tape_tests {
                 .unwrap(),
             expected_du.to_f32_vec().unwrap()
         );
+    }
+
+    #[test]
+    fn backward_with_grads_seeds_multi_root_in_exact_f32() {
+        let budget = Budget::new(1 << 22);
+        let cpu = CpuBackend::new(budget.clone());
+        let x_t = Tensor::from_f32(&[0.5, -1.25, 0.75, 2.0, -0.5, 1.5], &[3, 2], &budget).unwrap();
+        let ids_a = Tensor::from_u32(&[0, 2], &[2], &budget).unwrap();
+        let ids_b = Tensor::from_u32(&[1, 2], &[2], &budget).unwrap();
+        // Non-BF16-representable low mantissa bits in f32:
+        let dh_a = Tensor::from_f32(
+            &[1.000_122_1, -0.500_061_04, 0.250_030_52, -1.000_244_1],
+            &[2, 2],
+            &budget,
+        )
+        .unwrap();
+        let dh_b = Tensor::from_f32(
+            &[0.125_015_26, 0.375_045_78, 0.625_076_3, 0.875_106_8],
+            &[2, 2],
+            &budget,
+        )
+        .unwrap();
+
+        let mut tape = Tape::new(&cpu);
+        let x = tape.leaf(x_t).unwrap();
+        let ha = tape.embedding(x, ids_a).unwrap();
+        let hb = tape.embedding(x, ids_b).unwrap();
+        tape.backward_with_grads([(ha, dh_a.clone()), (hb, dh_b.clone())])
+            .unwrap();
+
+        let gx = tape
+            .grad(x)
+            .unwrap()
+            .present()
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        let a = dh_a.to_f32_vec().unwrap();
+        let b = dh_b.to_f32_vec().unwrap();
+        // Row 0 receives dh_a[0], row 1 receives dh_b[0], row 2 receives dh_a[1] + dh_b[1].
+        let expected = [a[0], a[1], b[0], b[1], a[2] + b[2], a[3] + b[3]];
+        assert_eq!(
+            gx.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "backward_with_grads must preserve exact f32 bits across roots"
+        );
+    }
+
+    #[test]
+    fn backward_with_grads_refuses_empty_shape_mismatch_and_repeat() {
+        let budget = Budget::new(1 << 20);
+        let cpu = CpuBackend::new(budget.clone());
+        let x_t = Tensor::from_f32(&[1.0, 2.0], &[2], &budget).unwrap();
+        let g_ok = Tensor::from_f32(&[0.5, -0.5], &[2], &budget).unwrap();
+        let g_bad = Tensor::from_f32(&[0.5, -0.5, 1.0], &[3], &budget).unwrap();
+
+        let mut tape = Tape::new(&cpu);
+        let x = tape.leaf(x_t).unwrap();
+        assert!(tape.backward_with_grads(Vec::new()).is_err());
+        assert!(tape.backward_with_grads([(x, g_bad)]).is_err());
+        // Duplicate root sums both gradients.
+        tape.backward_with_grads([(x, g_ok.clone()), (x, g_ok.clone())])
+            .unwrap();
+        assert_eq!(
+            tape.grad(x)
+                .unwrap()
+                .present()
+                .unwrap()
+                .to_f32_vec()
+                .unwrap(),
+            vec![1.0, -1.0]
+        );
+        // Second backward without clear_grads is refused.
+        assert!(tape.backward_with_grads([(x, g_ok)]).is_err());
     }
 }
