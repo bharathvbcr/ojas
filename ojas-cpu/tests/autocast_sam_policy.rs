@@ -404,9 +404,14 @@ fn arguments(op: &str) -> Vec<Tensor> {
         | "clamp_forward"
         | "reduce_max"
         | "reduce_min"
-        | "log_softmax_forward" => vec![tensor(&[3, 8], 16, 2.0)],
-        "abs_backward" | "clamp_backward" => {
+        | "log_softmax_forward"
+        | "softplus_forward"
+        | "sequence_log_probs_forward" => vec![tensor(&[3, 8], 16, 2.0)],
+        "abs_backward" | "clamp_backward" | "softplus_backward" => {
             vec![tensor(&[3, 8], 16, 2.0), tensor(&[3, 8], 41, 1.0)]
+        }
+        "sequence_log_probs_backward" => {
+            vec![tensor(&[3, 8], 16, 2.0), tensor(&[3], 41, 1.0)]
         }
         "neg_backward" => vec![tensor(&[3, 8], 41, 1.0)],
         "reduce_max_backward" | "reduce_min_backward" => {
@@ -645,6 +650,14 @@ fn try_call<B: Backend>(op: &str, backend: &B, a: &[Tensor]) -> Result<Vec<Tenso
         "reduce_min_backward" => one(backend.reduce_min_backward(&a[0], &a[1], 1)),
         "log_softmax_forward" => one(backend.log_softmax_forward(&a[0])),
         "log_softmax_backward" => one(backend.log_softmax_backward(&a[0], &a[1])),
+        "softplus_forward" => one(backend.softplus_forward(&a[0])),
+        "softplus_backward" => one(backend.softplus_backward(&a[0], &a[1])),
+        "sequence_log_probs_forward" => {
+            one(backend.sequence_log_probs_forward(&a[0], &nll_targets, None))
+        }
+        "sequence_log_probs_backward" => {
+            one(backend.sequence_log_probs_backward(&a[0], &nll_targets, &a[1], None))
+        }
         "matmul_forward" => one(backend.matmul_forward(&a[0], &a[1])),
         "matmul_backward" => backend
             .matmul_backward(&a[0], &a[1], &a[2])

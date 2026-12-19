@@ -642,6 +642,34 @@ impl PreferencePair {
         let start = self.prompt_len.min(self.rejected.len());
         &self.rejected[start..]
     }
+
+    /// Build next-token `(inputs, targets)` for `chosen`, masking prompt target
+    /// positions with `ignore_index`.
+    pub fn chosen_inputs_and_targets(&self, ignore_index: u32) -> (Vec<u32>, Vec<u32>) {
+        build_completion_inputs_targets(&self.chosen, self.prompt_len, ignore_index)
+    }
+
+    /// Build next-token `(inputs, targets)` for `rejected`, masking prompt
+    /// target positions with `ignore_index`.
+    pub fn rejected_inputs_and_targets(&self, ignore_index: u32) -> (Vec<u32>, Vec<u32>) {
+        build_completion_inputs_targets(&self.rejected, self.prompt_len, ignore_index)
+    }
+}
+
+fn build_completion_inputs_targets(
+    full: &[u32],
+    prompt_len: usize,
+    ignore_index: u32,
+) -> (Vec<u32>, Vec<u32>) {
+    debug_assert!(full.len() >= 2);
+    let seq_len = full.len() - 1;
+    let inputs = full[..seq_len].to_vec();
+    let mut targets = full[1..].to_vec();
+    let mask_count = prompt_len.saturating_sub(1).min(targets.len());
+    for t in &mut targets[..mask_count] {
+        *t = ignore_index;
+    }
+    (inputs, targets)
 }
 
 /// A [`Budget`]-charged in-memory dataset of validated [`PreferencePair`]s for
@@ -999,5 +1027,16 @@ mod preference_pair_tests {
             ),
             Err(DatasetError::OverBudget { .. })
         ));
+    }
+
+    #[test]
+    fn preference_pair_builds_prompt_masked_inputs_and_targets() {
+        let p = PreferencePair::new(&[10, 11, 12], &[13, 14], &[15]);
+        let (ci, ct) = p.chosen_inputs_and_targets(u32::MAX);
+        assert_eq!(ci, vec![10, 11, 12, 13]);
+        assert_eq!(ct, vec![u32::MAX, u32::MAX, 13, 14]);
+        let (ri, rt) = p.rejected_inputs_and_targets(u32::MAX);
+        assert_eq!(ri, vec![10, 11, 12]);
+        assert_eq!(rt, vec![u32::MAX, u32::MAX, 15]);
     }
 }

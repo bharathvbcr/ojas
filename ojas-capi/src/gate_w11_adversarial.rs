@@ -149,11 +149,13 @@ fn the_call_table_covers_every_op() {
     // op named nowhere in this file, polled like `cached_attention_forward`,
     // so `refused` rises by one. 197 since `log_sigmoid_{forward,backward}`
     // (#298): compute ops named nowhere in this file, so `refused` rises by two.
-    // 199 since `swiglu_{forward,backward}` (#320): compute ops named nowhere
-    // in this file, so `refused` rises by two.
+    // 199 since `swiglu_{forward,backward}` (#293): compute ops named nowhere
+    // in this file, so `refused` rises by two. 203 since `softplus_{forward,backward}`
+    // and `sequence_log_probs_{forward,backward}` (#284): compute ops named
+    // nowhere in this file, so `refused` rises by four.
     assert_eq!(
         ops.len(),
-        199,
+        203,
         "op count changed: pin the new op's admission"
     );
 }
@@ -250,15 +252,17 @@ fn a_tripped_gate_refuses_polling_ops_without_repolling_and_keeps_commit_ops_ope
         assert_eq!(was_refused, !uninterruptible, "{name}: {r}");
         refused += usize::from(was_refused);
     }
-    // 189 ops (including `execute_ir` from #230, the nine ops from #227, and
-    // `cached_attention_forward_with_bias`, `paged_kv_copy_blocks`): outside
-    // commit phase `download` and `lend_host` poll before `adamw_step`
+    // 201 ops (including `execute_ir` from #230, the nine ops from #227,
+    // `cached_attention_forward_with_bias`, `paged_kv_copy_blocks`, #287's
+    // four BCE-with-options ops, `cached_attention_masked_forward`, #298's two
+    // `log_sigmoid` ops, and #284's four `softplus`/`sequence_log_probs` ops):
+    // outside commit phase `download` and `lend_host` poll before `adamw_step`
     // latches commit phase, while `sync` runs after `adamw_step` so it stays
     // uninterruptible; with #287's four BCE-with-options ops and
     // `cached_attention_masked_forward`, #298's two `log_sigmoid` ops, and
-    // #320's two `swiglu` ops that is 199 - 3 = 196 refused in this sweep
-    // order.
-    assert_eq!(refused, 196);
+    // #293's two `swiglu` ops, and #284's four `softplus`/`sequence_log_probs`
+    // ops that is 203 - 3 = 200 refused in this sweep order.
+    assert_eq!(refused, 200);
     assert_eq!(
         polls.load(Ordering::SeqCst),
         1,

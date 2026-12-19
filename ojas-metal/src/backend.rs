@@ -567,6 +567,10 @@ pub const METAL_SUPPORTED_OPS: &[&str] = &[
     "to_bf16",
     "to_f32",
     "autocast_region",
+    "softplus_forward",
+    "softplus_backward",
+    "sequence_log_probs_forward",
+    "sequence_log_probs_backward",
 ];
 
 /// Ops on [`MetalBackend`] that dispatch safe-math, fixed-order,
@@ -4391,6 +4395,103 @@ impl BackendFloat for MetalBackend {
                 inputs: vec![x, gy],
                 n_outputs: 1,
                 scalars: vec![],
+            },
+        )
+    }
+
+    fn softplus_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("softplus_forward")?;
+        const OP: &str = "softplus_forward";
+        ojas_core::shapes::softplus_forward_dims(input)?;
+        let x = self.f32(OP, input)?;
+        self.one(
+            OP,
+            input.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_softplus_fwd",
+                inputs: vec![x],
+                n_outputs: 1,
+                scalars: vec![],
+            },
+        )
+    }
+
+    fn softplus_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("softplus_backward")?;
+        const OP: &str = "softplus_backward";
+        ojas_core::shapes::softplus_backward_dims(input, grad_output)?;
+        let (x, gy) = (self.f32(OP, input)?, self.f32(OP, grad_output)?);
+        self.one(
+            OP,
+            input.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_softplus_bwd",
+                inputs: vec![x, gy],
+                n_outputs: 1,
+                scalars: vec![],
+            },
+        )
+    }
+
+    fn sequence_log_probs_forward(
+        &self,
+        logits: &Tensor,
+        targets: &Tensor,
+        ignore_index: Option<u32>,
+    ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("sequence_log_probs_forward")?;
+        const OP: &str = "sequence_log_probs_forward";
+        let dims = ojas_core::shapes::sequence_log_probs_forward_dims(logits, targets)?;
+        let la = self.f32(OP, logits)?;
+        self.arg(OP, targets, DType::U32)?;
+        let (rows, vocab) = (u32_dim(OP, dims.rows)?, u32_dim(OP, dims.vocab)?);
+        let (ta, _valid) = self.ids(OP, targets, vocab, ignore_index)?;
+        self.one(
+            OP,
+            targets.shape(),
+            rows as usize,
+            Cmd::SeqLogProbs {
+                logits: la,
+                targets: ta,
+                grad_output: None,
+                rows,
+                vocab,
+                ignore: ignore_index,
+            },
+        )
+    }
+
+    fn sequence_log_probs_backward(
+        &self,
+        logits: &Tensor,
+        targets: &Tensor,
+        grad_output: &Tensor,
+        ignore_index: Option<u32>,
+    ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("sequence_log_probs_backward")?;
+        const OP: &str = "sequence_log_probs_backward";
+        let dims =
+            ojas_core::shapes::sequence_log_probs_backward_dims(logits, targets, grad_output)?;
+        let la = self.f32(OP, logits)?;
+        self.arg(OP, targets, DType::U32)?;
+        let ga = self.f32(OP, grad_output)?;
+        let (rows, vocab) = (u32_dim(OP, dims.rows)?, u32_dim(OP, dims.vocab)?);
+        let (ta, _valid) = self.ids(OP, targets, vocab, ignore_index)?;
+        self.one(
+            OP,
+            logits.shape(),
+            rows as usize,
+            Cmd::SeqLogProbs {
+                logits: la,
+                targets: ta,
+                grad_output: Some(ga),
+                rows,
+                vocab,
+                ignore: ignore_index,
             },
         )
     }

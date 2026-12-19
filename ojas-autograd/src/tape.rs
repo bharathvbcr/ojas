@@ -564,6 +564,14 @@ enum Rec<B: Backend> {
     Log {
         x: usize,
     },
+    Softplus {
+        x: usize,
+    },
+    SequenceLogProbs {
+        logits: usize,
+        targets: Tensor,
+        ignore: Option<u32>,
+    },
     Dropout {
         x: usize,
         p: f32,
@@ -1022,6 +1030,16 @@ impl<B: Backend> Clone for Rec<B> {
             Rec::Sqrt { x, out } => Rec::Sqrt { x: *x, out: *out },
             Rec::Exp { x, out } => Rec::Exp { x: *x, out: *out },
             Rec::Log { x } => Rec::Log { x: *x },
+            Rec::Softplus { x } => Rec::Softplus { x: *x },
+            Rec::SequenceLogProbs {
+                logits,
+                targets,
+                ignore,
+            } => Rec::SequenceLogProbs {
+                logits: *logits,
+                targets: targets.clone(),
+                ignore: *ignore,
+            },
             Rec::Dropout {
                 x,
                 p,
@@ -1544,6 +1562,16 @@ impl<B: Backend> Rec<B> {
                 out: m(out),
             },
             Rec::Log { x } => Rec::Log { x: m(x) },
+            Rec::Softplus { x } => Rec::Softplus { x: m(x) },
+            Rec::SequenceLogProbs {
+                logits,
+                targets,
+                ignore,
+            } => Rec::SequenceLogProbs {
+                logits: m(logits),
+                targets,
+                ignore,
+            },
             Rec::Dropout {
                 x,
                 p,
@@ -2879,6 +2907,30 @@ impl<B: Backend> Tape<B> {
         self.record(Rec::Log { x })
     }
 
+    /// Elementwise numerically stable `ln(1 + exp(x))`
+    /// ([`ojas_core::BackendFloat::softplus_forward`]).
+    pub fn softplus(&mut self, x: Var) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::softplus")?;
+        self.record(Rec::Softplus { x })
+    }
+
+    /// Sum of per-token log-probabilities of `targets` under `logits`, skipping
+    /// `ignore` positions ([`ojas_core::BackendFloat::sequence_log_probs_forward`]).
+    pub fn sequence_log_probs(
+        &mut self,
+        logits: Var,
+        targets: Tensor,
+        ignore: Option<u32>,
+    ) -> Result<Var, OjasError> {
+        let logits = self.index(logits, "Tape::sequence_log_probs")?;
+        let targets = self.place(targets)?;
+        self.record(Rec::SequenceLogProbs {
+            logits,
+            targets,
+            ignore,
+        })
+    }
+
     /// Deterministic seeded inverted dropout ([`ojas_core::BackendFloat::dropout_forward`]).
     pub fn dropout(&mut self, x: Var, p: f32, seed: u64, stream: u64) -> Result<Var, OjasError> {
         let x = self.index(x, "Tape::dropout")?;
@@ -3788,6 +3840,20 @@ impl<B: Backend> Tape<B> {
                 (y, Rec::Exp { x, out: v.len() })
             }
             Rec::Log { x } => (be.log_forward(&v[x])?, rec),
+            Rec::Softplus { x } => (be.softplus_forward(&v[x])?, rec),
+            Rec::SequenceLogProbs {
+                logits,
+                targets,
+                ignore,
+            } => {
+                let y = be.sequence_log_probs_forward(&v[logits], &targets, ignore)?;
+                let rec = Rec::SequenceLogProbs {
+                    logits,
+                    targets,
+                    ignore,
+                };
+                (y, rec)
+            }
             Rec::Dropout {
                 x, p, seed, stream, ..
             } => {
@@ -4490,6 +4556,25 @@ impl<B: Backend> Tape<B> {
                 if !self.is_frozen(x) {
                     let vx = self.var_at(x);
                     let gx = self.div(g, vx)?;
+                    self.acc_graph(gvars, x, gx)?;
+                }
+                Ok(())
+            }
+            Rec::LogSigmoid { x } => {
+                if !self.is_frozen(x) {
+                    let vx = self.var_at(x);
+                    let neg_x = self.scale(vx, -1.0)?;
+                    let sig = self.sigmoid(neg_x)?;
+                    let gx = self.mul(g, sig)?;
+                    self.acc_graph(gvars, x, gx)?;
+                }
+                Ok(())
+            }
+            Rec::Softplus { x } => {
+                if !self.is_frozen(x) {
+                    let vx = self.var_at(x);
+                    let sig = self.sigmoid(vx)?;
+                    let gx = self.mul(g, sig)?;
                     self.acc_graph(gvars, x, gx)?;
                 }
                 Ok(())
@@ -5439,6 +5524,22 @@ impl<B: Backend> Tape<B> {
                 let xv = self.values[x].clone();
                 let gx = self.backend.log_backward(&xv, grad)?;
                 self.acc(x, gx)
+            }
+            Rec::Softplus { x } => {
+                let xv = self.values[x].clone();
+                let gx = self.backend.softplus_backward(&xv, grad)?;
+                self.acc(x, gx)
+            }
+            Rec::SequenceLogProbs {
+                logits,
+                targets,
+                ignore,
+            } => {
+                let xv = self.values[logits].clone();
+                let gx = self
+                    .backend
+                    .sequence_log_probs_backward(&xv, &targets, grad, ignore)?;
+                self.acc(logits, gx)
             }
             Rec::Dropout {
                 x,

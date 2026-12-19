@@ -161,6 +161,9 @@ fn tiny_qwen35_spec() -> Qwen35Spec {
         eps: 1e-6,
         max_positions: Some(32),
         reserved_token_ids: Vec::new(),
+        attn_output_gate: true,
+        tie_word_embeddings: true,
+        zero_centered_rmsnorm: true,
     }
 }
 

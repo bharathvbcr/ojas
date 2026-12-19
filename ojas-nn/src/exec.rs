@@ -172,7 +172,7 @@ pub trait Executor {
     fn relu(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
     /// Executes or returns silu.
     fn silu(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
-    /// Executes fused SwiGLU: `silu(gate) * up`.
+    /// Fused SwiGLU activation: `silu(gate) * up`.
     fn swiglu(&mut self, gate: &Self::Value, up: &Self::Value) -> Result<Self::Value, OjasError>;
     /// Executes or returns gelu.
     fn gelu(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;

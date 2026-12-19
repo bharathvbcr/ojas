@@ -390,6 +390,12 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
         "reduce_min_backward" => b.reduce_min_backward(&t, &t, 0).map(|_| ()),
         "log_softmax_forward" => b.log_softmax_forward(&t).map(|_| ()),
         "log_softmax_backward" => b.log_softmax_backward(&t, &t).map(|_| ()),
+        "softplus_forward" => b.softplus_forward(&t).map(|_| ()),
+        "softplus_backward" => b.softplus_backward(&t, &t).map(|_| ()),
+        "sequence_log_probs_forward" => b.sequence_log_probs_forward(&t, &t, None).map(|_| ()),
+        "sequence_log_probs_backward" => {
+            b.sequence_log_probs_backward(&t, &t, &t, None).map(|_| ())
+        }
         "matmul_forward" => b.matmul_forward(&t, &t).map(|_| ()),
         "matmul_backward" => b.matmul_backward(&t, &t, &t).map(|_| ()),
         "bce_loss_forward" => b.bce_loss_forward(&t, &t).map(|_| ()),
