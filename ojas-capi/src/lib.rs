@@ -5,7 +5,7 @@
 //! Each session holds a nanolab model on its device: a CPU session on
 //! [`ojas_cpu::CpuBackend`], a Metal session on the backend of the external
 //! Metal provider (tessl's `ojas_metal::MetalBackend`, registered for
-//! [`load::DEVICE_METAL`]), a wgpu session on its own
+//! [`DEVICE_METAL`]), a wgpu session on its own
 //! [`ojas_wgpu::WgpuBackend`] (with no adapter the load fails and no session
 //! is created). The parameters stay on that device; a step reads back its
 //! loss, a sample one logit row per forward. GENERATE with caller logits
@@ -54,7 +54,8 @@ pub use generate::{
     DEFAULT_MAX_CONCURRENT_REQUESTS, GEN_LOGITS,
 };
 pub use load::{
-    inspect, resolve_dir_under_root, resolve_under_root, CUDA_REFUSED, DEVICE_CUDA, INLINE_PATH_MAX,
+    inspect, resolve_dir_under_root, resolve_under_root, CUDA_REFUSED, DEVICE_CUDA, DEVICE_METAL,
+    INLINE_PATH_MAX, METAL_REFUSED,
 };
 pub use plugin::{
     active_cuda_plugin_info, clear_cuda_plugin, make_plugin_info, plugin_abi_field_layout,

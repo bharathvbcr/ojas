@@ -2,7 +2,7 @@
 //!
 //! Allows an out-of-tree backend crate to register a `Send + Sync`
 //! [`ojas_core::Backend`] factory for a reserved device code
-//! ([`crate::load::DEVICE_CUDA`] or [`crate::load::DEVICE_METAL`]) at process
+//! ([`crate::DEVICE_CUDA`] or [`crate::DEVICE_METAL`]) at process
 //! startup, without this crate depending on, fetching, or linking any external
 //! backend. The Metal backend (`ojas-metal`) lives in the tessl repository,
 //! which depends on ojas; a host that links it registers it here for
@@ -91,7 +91,7 @@ fn is_external_device_code(device_code: u32) -> bool {
 }
 
 /// Register an [`ExternalDeviceProvider`] for a reserved external device code
-/// ([`DEVICE_CUDA`] or [`DEVICE_METAL`]).
+/// ([`crate::DEVICE_CUDA`] or [`crate::DEVICE_METAL`]).
 ///
 /// Refuses built-in device codes and refuses overwriting an already registered
 /// provider (call [`unregister_external_device_provider`] first to replace it).
