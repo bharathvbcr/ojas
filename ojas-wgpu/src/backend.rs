@@ -139,7 +139,7 @@ use ojas_kernels::{
 
 use crate::context::{
     Binding, FaultMask, Job, Kernel, Pipe, Slot, View, WgpuBuffer, WgpuContext, FAULT_OPS,
-    HOLD_SLOT_BYTES,
+    FAULT_RANGE_BIT, HOLD_SLOT_BYTES,
 };
 use crate::ir_lower::{lower_to_wgsl, pack_ir_meta, WgpuIrMode, IR_WG_SIZE, WGPU_IR_CAPS};
 
@@ -1232,7 +1232,9 @@ impl WgpuBackend {
         }
         // The first op in recording order; the lowest set bit only if the
         // first-op record is somehow absent.
-        let index = match first.checked_sub(1) {
+        let is_range = (first & FAULT_RANGE_BIT) != 0;
+        let op_id = first & !FAULT_RANGE_BIT;
+        let index = match op_id.checked_sub(1) {
             Some(index) => index,
             None => bits.trailing_zeros(),
         };
@@ -1244,9 +1246,15 @@ impl WgpuBackend {
                 detail: format!("fault words name op index {index}, past the op table"),
             });
         }
-        Err(OjasError::NonFinite {
-            op: Op(index).name(),
-        })
+        let op = Op(index).name();
+        if is_range {
+            Err(OjasError::OutOfRange {
+                op,
+                detail: format!("{op}: out-of-range input value"),
+            })
+        } else {
+            Err(OjasError::NonFinite { op })
+        }
     }
 
     /// Refuse an op while the context already holds an uncaptured wgpu error

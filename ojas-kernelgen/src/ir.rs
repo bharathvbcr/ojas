@@ -182,6 +182,9 @@ pub enum Stmt {
     },
     /// Check that an expression is finite (raising the backend's deferred fault if not).
     CheckFinite(Expr),
+    /// Check that a boolean domain predicate holds (raising the backend's deferred
+    /// `OutOfRange` fault if `false`).
+    CheckRange(Expr),
     /// Store `value` to `buf[i]` (with optional finiteness check).
     Store {
         /// Name of the write buffer declared in [`KernelSpec::buffers`].
@@ -437,6 +440,11 @@ pub fn check_finite(value: Expr) -> Stmt {
     Stmt::CheckFinite(value)
 }
 
+/// Construct a domain range guard statement [`Stmt::CheckRange`].
+pub fn check_range(cond: Expr) -> Stmt {
+    Stmt::CheckRange(cond)
+}
+
 /// Construct a finite-checked buffer store statement [`Stmt::Store`].
 pub fn store(buf: &'static str, value: Expr) -> Stmt {
     Stmt::Store {
@@ -547,6 +555,15 @@ fn validate_stmt(
             if ty != ScalarType::F32 {
                 return Err(format!(
                     "kernel `{}` CheckFinite requires F32 expression, got {ty:?}",
+                    spec.op_name
+                ));
+            }
+        }
+        Stmt::CheckRange(expr) => {
+            let ty = infer_expr_type(spec, expr, env)?;
+            if ty != ScalarType::Bool {
+                return Err(format!(
+                    "kernel `{}` CheckRange requires Bool expression, got {ty:?}",
                     spec.op_name
                 ));
             }

@@ -12,6 +12,9 @@
 @group(0) @binding(8) var<storage, read> x3: array<f32>;
 @group(0) @binding(9) var<storage, read> x4: array<f32>;
 @group(0) @binding(10) var<storage, read> x5: array<f32>;
+@group(0) @binding(11) var<storage, read> wx0: array<GenWideFloat>;
+@group(0) @binding(12) var<storage, read_write> wy0: array<GenWideFloat>;
+@group(0) @binding(13) var<storage, read_write> uy0: array<u32>;
 
 const GEN_CHUNK: u32 = 4096u;
 
@@ -193,6 +196,48 @@ let scaled = bitcast<f32>((u & 0x807fffffu) | (u32(127 + shift) << 23u));
 return scaled * bitcast<f32>(0x00800000u);
 }
 return bitcast<f32>(sign_bit);
+}
+
+fn gen_wide_isfinite(a: GenWideFloat) -> bool {
+return (bitcast<u32>(a.m) & 0x7f800000u) != 0x7f800000u;
+}
+
+fn gen_wide_from_u32(v: u32) -> GenWideFloat {
+if (v == 0u) { return GenWideFloat(0.0, 0); }
+let hi = v >> 16u;
+let lo = v & 0xffffu;
+return gen_wide_add(gen_wide_normalize(f32(hi), 16), gen_wide_from_f32(f32(lo)));
+}
+
+var<workgroup> gen_red_w: array<GenWideFloat, 256>;
+var<workgroup> gen_red_u: array<u32, 256>;
+
+fn gen_tree_sum_wide(lane: u32, value: GenWideFloat) -> GenWideFloat {
+gen_red_w[lane] = value;
+workgroupBarrier();
+for (var s = 128u; s > 0u; s = s >> 1u) {
+if (lane < s) {
+gen_red_w[lane] = gen_wide_add(gen_red_w[lane], gen_red_w[lane + s]);
+}
+workgroupBarrier();
+}
+let total = gen_red_w[0];
+workgroupBarrier();
+return total;
+}
+
+fn gen_tree_sum_u32(lane: u32, value: u32) -> u32 {
+gen_red_u[lane] = value;
+workgroupBarrier();
+for (var s = 128u; s > 0u; s = s >> 1u) {
+if (lane < s) {
+gen_red_u[lane] = gen_red_u[lane] + gen_red_u[lane + s];
+}
+workgroupBarrier();
+}
+let total = gen_red_u[0];
+workgroupBarrier();
+return total;
 }
 
 // sub_forward: Elementwise subtraction y = a - b.
@@ -571,7 +616,7 @@ fn gen_bce_loss_fwd_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_w
     let n = pw(0u);
     if (group >= chunks_of(n, GEN_CHUNK)) { return; }
     let start = group * GEN_CHUNK;
-    var acc = 0.0;
+    var acc = GenWideFloat(0.0, 0);
     for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {
         let i = start + j * 256u + lid.x;
         if (i < n) {
@@ -579,18 +624,19 @@ fn gen_bce_loss_fwd_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_w
             let t = x1[i];
             report(p);
             report(t);
-            let dom_ok = (((p >= 0.0) && (p <= 1.0)) && ((t >= 0.0) && (t <= 1.0)));
+            let dom_ok = (((!((!nonfinite(p)))) || ((p >= 0.0) && (p <= 1.0))) && ((!((!nonfinite(t)))) || ((t >= 0.0) && (t <= 1.0))));
+            if (!(dom_ok)) { raise_range(); }
             let term1 = select(select((t * log(p)), gen_nan(), (p == 0.0)), 0.0, (t == 0.0));
             let term2 = select(select(((1.0 - t) * log((1.0 - p))), gen_nan(), (p == 1.0)), 0.0, (t == 1.0));
-            let t_val = select(gen_nan(), (-((term1 + term2))), dom_ok);
+            let t_val = select(0.0, (-((term1 + term2))), dom_ok);
             report(t_val);
-            acc = acc + t_val;
+            acc = gen_wide_add(acc, gen_wide_from_f32(t_val));
         }
     }
-    let total = tree_sum(lid.x, acc);
+    let total = gen_tree_sum_wide(lid.x, acc);
     if (lid.x == 0u) {
-        report(total);
-        y0[group] = total;
+        if (!gen_wide_isfinite(total)) { raise(); }
+        wy0[group] = total;
     }
 }
 
@@ -603,8 +649,10 @@ fn gen_bce_loss_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroup
     let t = x1[i];
     report(p);
     report(t);
-    let dom_ok = (((p > 0.0) && (p < 1.0)) && ((t >= 0.0) && (t <= 1.0)));
-    let dx = select(gen_nan(), (((p - t) / (p * (1.0 - p))) * pf(1u)), dom_ok);
+    let dom_ok = (((!((!nonfinite(p)))) || ((p >= 0.0) && (p <= 1.0))) && ((!((!nonfinite(t)))) || ((t >= 0.0) && (t <= 1.0))));
+    if (!(dom_ok)) { raise_range(); }
+    let in_open = ((p > 0.0) && (p < 1.0));
+    let dx = select(0.0, select(gen_nan(), (((p - t) / (p * (1.0 - p))) * pf(1u)), in_open), dom_ok);
     let _y0_v = dx;
     report(_y0_v);
     y0[i] = _y0_v;
@@ -617,7 +665,7 @@ fn gen_bce_with_logits_fwd_partial(@builtin(workgroup_id) wg: vec3<u32>, @builti
     let n = pw(0u);
     if (group >= chunks_of(n, GEN_CHUNK)) { return; }
     let start = group * GEN_CHUNK;
-    var acc = 0.0;
+    var acc = GenWideFloat(0.0, 0);
     for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {
         let i = start + j * 256u + lid.x;
         if (i < n) {
@@ -626,17 +674,19 @@ fn gen_bce_with_logits_fwd_partial(@builtin(workgroup_id) wg: vec3<u32>, @builti
             report(x);
             report(t);
             let mx = max(x, 0.0);
-            let ax = abs(x);
-            let l1p = log((1.0 + exp((-(ax)))));
+            let u = exp((-(abs(x))));
+            let s = (1.0 + u);
+            let d = (s - 1.0);
+            let l1p = select((u * (log(s) / d)), (u * (1.0 - (0.5 * u))), (u < 0.0001));
             let t_val = ((mx - (x * t)) + l1p);
             report(t_val);
-            acc = acc + t_val;
+            acc = gen_wide_add(acc, gen_wide_from_f32(t_val));
         }
     }
-    let total = tree_sum(lid.x, acc);
+    let total = gen_tree_sum_wide(lid.x, acc);
     if (lid.x == 0u) {
-        report(total);
-        y0[group] = total;
+        if (!gen_wide_isfinite(total)) { raise(); }
+        wy0[group] = total;
     }
 }
 
@@ -668,27 +718,25 @@ var dom_ok = true;
 var is_active = true;
 if (has_mask != 0u) {
 let mv = x4[i];
-report(mv);
-if (mv < 0.0) { dom_ok = false; }
+if (nonfinite(mv)) { raise(); } else if (mv < 0.0) { dom_ok = false; }
 if (mv == 0.0) { is_active = false; }
 }
 var pw_v = 1.0;
 if (pw_len != 0u) {
 pw_v = x2[i % pw_len];
-report(pw_v);
-if (pw_v < 0.0) { dom_ok = false; }
+if (nonfinite(pw_v)) { raise(); } else if (pw_v < 0.0) { dom_ok = false; }
 }
 var w_v = 1.0;
 if (has_weight != 0u) {
 w_v = x3[i];
-report(w_v);
-if (w_v < 0.0) { dom_ok = false; }
+if (nonfinite(w_v)) { raise(); } else if (w_v < 0.0) { dom_ok = false; }
 }
 let p = x0[i];
 let t = x1[i];
 report(p);
 report(t);
-let pt_ok = dom_ok && p >= 0.0 && p <= 1.0 && t >= 0.0 && t <= 1.0;
+if (!nonfinite(p) && (p < 0.0 || p > 1.0)) { dom_ok = false; }
+if (!nonfinite(t) && (t < 0.0 || t > 1.0)) { dom_ok = false; }
 var term1 = 0.0;
 if (t != 0.0 && pw_v != 0.0) {
 if (p == 0.0) { term1 = gen_nan(); } else { term1 = pw_v * t * log(p); }
@@ -697,8 +745,9 @@ var term2 = 0.0;
 if (t != 1.0) {
 if (p == 1.0) { term2 = gen_nan(); } else { term2 = (1.0 - t) * log(1.0 - p); }
 }
-let loss_i = select(gen_nan(), -w_v * (term1 + term2), pt_ok);
-let out_v = select(select(gen_nan(), 0.0, dom_ok), loss_i, is_active);
+let loss_i = select(0.0, -w_v * (term1 + term2), dom_ok);
+if (!dom_ok) { raise_range(); }
+let out_v = select(0.0, loss_i, dom_ok && is_active);
 report(out_v);
 y0[i] = out_v;
 }
@@ -714,8 +763,8 @@ let has_weight = pw(2u);
 let has_mask = pw(3u);
 if (group >= chunks_of(n, GEN_CHUNK)) { return; }
 let start = group * GEN_CHUNK;
-var acc_s = 0.0;
-var acc_c = 0.0;
+var acc_s = GenWideFloat(0.0, 0);
+var acc_c = 0u;
 for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {
 let i = start + j * 256u + lid.x;
 if (i < n) {
@@ -723,27 +772,25 @@ var dom_ok = true;
 var is_active = true;
 if (has_mask != 0u) {
 let mv = x4[i];
-report(mv);
-if (mv < 0.0) { dom_ok = false; }
+if (nonfinite(mv)) { raise(); } else if (mv < 0.0) { dom_ok = false; }
 if (mv == 0.0) { is_active = false; }
 }
 var pw_v = 1.0;
 if (pw_len != 0u) {
 pw_v = x2[i % pw_len];
-report(pw_v);
-if (pw_v < 0.0) { dom_ok = false; }
+if (nonfinite(pw_v)) { raise(); } else if (pw_v < 0.0) { dom_ok = false; }
 }
 var w_v = 1.0;
 if (has_weight != 0u) {
 w_v = x3[i];
-report(w_v);
-if (w_v < 0.0) { dom_ok = false; }
+if (nonfinite(w_v)) { raise(); } else if (w_v < 0.0) { dom_ok = false; }
 }
 let p = x0[i];
 let t = x1[i];
 report(p);
 report(t);
-let pt_ok = dom_ok && p >= 0.0 && p <= 1.0 && t >= 0.0 && t <= 1.0;
+if (!nonfinite(p) && (p < 0.0 || p > 1.0)) { dom_ok = false; }
+if (!nonfinite(t) && (t < 0.0 || t > 1.0)) { dom_ok = false; }
 var term1 = 0.0;
 if (t != 0.0 && pw_v != 0.0) {
 if (p == 0.0) { term1 = gen_nan(); } else { term1 = pw_v * t * log(p); }
@@ -752,22 +799,25 @@ var term2 = 0.0;
 if (t != 1.0) {
 if (p == 1.0) { term2 = gen_nan(); } else { term2 = (1.0 - t) * log(1.0 - p); }
 }
-let loss_i = select(gen_nan(), -w_v * (term1 + term2), pt_ok);
+let loss_w = gen_wide_select(GenWideFloat(0.0, 0), gen_wide_mul(gen_wide_from_f32(-w_v), gen_wide_from_f32(term1 + term2)), dom_ok);
+if (!dom_ok) {
+raise_range();
+}
 if (is_active) {
-report(loss_i);
-acc_s = acc_s + loss_i;
-acc_c = acc_c + 1.0;
-} else if (!dom_ok) {
-report(gen_nan());
+if (dom_ok) {
+if (!gen_wide_isfinite(loss_w)) { raise(); }
+acc_s = gen_wide_add(acc_s, loss_w);
+}
+acc_c = acc_c + 1u;
 }
 }
 }
-let total_s = tree_sum(lid.x, acc_s);
-let total_c = tree_sum(lid.x, acc_c);
+let total_s = gen_tree_sum_wide(lid.x, acc_s);
+let total_c = gen_tree_sum_u32(lid.x, acc_c);
 if (lid.x == 0u) {
-report(total_s);
-y0[group] = total_s;
-y1[group] = total_c;
+if (!gen_wide_isfinite(total_s)) { raise(); }
+wy0[group] = total_s;
+uy0[group] = total_c;
 }
 }
 
@@ -786,21 +836,18 @@ var dom_ok = true;
 var is_active = true;
 if (has_mask != 0u) {
 let mv = x4[i];
-report(mv);
-if (mv < 0.0) { dom_ok = false; }
+if (nonfinite(mv)) { raise(); } else if (mv < 0.0) { dom_ok = false; }
 if (mv == 0.0) { is_active = false; }
 }
 var pw_v = 1.0;
 if (pw_len != 0u) {
 pw_v = x2[i % pw_len];
-report(pw_v);
-if (pw_v < 0.0) { dom_ok = false; }
+if (nonfinite(pw_v)) { raise(); } else if (pw_v < 0.0) { dom_ok = false; }
 }
 var w_v = 1.0;
 if (has_weight != 0u) {
 w_v = x3[i];
-report(w_v);
-if (w_v < 0.0) { dom_ok = false; }
+if (nonfinite(w_v)) { raise(); } else if (w_v < 0.0) { dom_ok = false; }
 }
 var g_v = 1.0;
 if (grad_mode == 1u) {
@@ -814,11 +861,14 @@ let p = x0[i];
 let t = x1[i];
 report(p);
 report(t);
-let pt_ok = dom_ok && p > 0.0 && p < 1.0 && t >= 0.0 && t <= 1.0;
+if (!nonfinite(p) && (p < 0.0 || p > 1.0)) { dom_ok = false; }
+if (!nonfinite(t) && (t < 0.0 || t > 1.0)) { dom_ok = false; }
+let in_open = p > 0.0 && p < 1.0;
 let num = (1.0 - t) * p - pw_v * t * (1.0 - p);
 let den = p * (1.0 - p);
-let d_i = select(gen_nan(), num / den, pt_ok);
-let out_v = select(select(gen_nan(), 0.0, dom_ok), d_i * w_v * g_v * scale, is_active);
+let d_i = select(0.0, select(gen_nan(), num / den, in_open), dom_ok);
+if (!dom_ok) { raise_range(); }
+let out_v = select(0.0, d_i * w_v * g_v * scale, dom_ok && is_active);
 report(out_v);
 y0[i] = out_v;
 }
@@ -836,32 +886,33 @@ var dom_ok = true;
 var is_active = true;
 if (has_mask != 0u) {
 let mv = x4[i];
-report(mv);
-if (mv < 0.0) { dom_ok = false; }
+if (nonfinite(mv)) { raise(); } else if (mv < 0.0) { dom_ok = false; }
 if (mv == 0.0) { is_active = false; }
 }
 var pw_v = 1.0;
 if (pw_len != 0u) {
 pw_v = x2[i % pw_len];
-report(pw_v);
-if (pw_v < 0.0) { dom_ok = false; }
+if (nonfinite(pw_v)) { raise(); } else if (pw_v < 0.0) { dom_ok = false; }
 }
 var w_v = 1.0;
 if (has_weight != 0u) {
 w_v = x3[i];
-report(w_v);
-if (w_v < 0.0) { dom_ok = false; }
+if (nonfinite(w_v)) { raise(); } else if (w_v < 0.0) { dom_ok = false; }
 }
 let x = x0[i];
 let t = x1[i];
 report(x);
 report(t);
-let max_neg_x = max(-x, 0.0);
-let log_term = max_neg_x + log(1.0 + exp(-abs(x)));
+let u = exp(-abs(x));
+let s = 1.0 + u;
+let d = s - 1.0;
+let l1p = select(u * (log(s) / d), u * (1.0 - 0.5 * u), u < 1.0e-4);
+let base = select(-pw_v * t * x, (1.0 - t) * x, x >= 0.0);
 let log_weight = 1.0 + (pw_v - 1.0) * t;
-let raw_loss = (1.0 - t) * x + log_weight * log_term;
-let loss_i = select(gen_nan(), w_v * raw_loss, dom_ok);
-let out_v = select(select(gen_nan(), 0.0, dom_ok), loss_i, is_active);
+let raw_loss = base + log_weight * l1p;
+let loss_i = select(0.0, w_v * raw_loss, dom_ok);
+if (!dom_ok) { raise_range(); }
+let out_v = select(0.0, loss_i, dom_ok && is_active);
 report(out_v);
 y0[i] = out_v;
 }
@@ -877,8 +928,8 @@ let has_weight = pw(2u);
 let has_mask = pw(3u);
 if (group >= chunks_of(n, GEN_CHUNK)) { return; }
 let start = group * GEN_CHUNK;
-var acc_s = 0.0;
-var acc_c = 0.0;
+var acc_s = GenWideFloat(0.0, 0);
+var acc_c = 0u;
 for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {
 let i = start + j * 256u + lid.x;
 if (i < n) {
@@ -886,46 +937,49 @@ var dom_ok = true;
 var is_active = true;
 if (has_mask != 0u) {
 let mv = x4[i];
-report(mv);
-if (mv < 0.0) { dom_ok = false; }
+if (nonfinite(mv)) { raise(); } else if (mv < 0.0) { dom_ok = false; }
 if (mv == 0.0) { is_active = false; }
 }
 var pw_v = 1.0;
 if (pw_len != 0u) {
 pw_v = x2[i % pw_len];
-report(pw_v);
-if (pw_v < 0.0) { dom_ok = false; }
+if (nonfinite(pw_v)) { raise(); } else if (pw_v < 0.0) { dom_ok = false; }
 }
 var w_v = 1.0;
 if (has_weight != 0u) {
 w_v = x3[i];
-report(w_v);
-if (w_v < 0.0) { dom_ok = false; }
+if (nonfinite(w_v)) { raise(); } else if (w_v < 0.0) { dom_ok = false; }
 }
 let x = x0[i];
 let t = x1[i];
 report(x);
 report(t);
-let max_neg_x = max(-x, 0.0);
-let log_term = max_neg_x + log(1.0 + exp(-abs(x)));
+let u = exp(-abs(x));
+let s = 1.0 + u;
+let d = s - 1.0;
+let l1p = select(u * (log(s) / d), u * (1.0 - 0.5 * u), u < 1.0e-4);
+let base = select(-pw_v * t * x, (1.0 - t) * x, x >= 0.0);
 let log_weight = 1.0 + (pw_v - 1.0) * t;
-let raw_loss = (1.0 - t) * x + log_weight * log_term;
-let loss_i = select(gen_nan(), w_v * raw_loss, dom_ok);
+let raw_loss = base + log_weight * l1p;
+let loss_w = gen_wide_select(GenWideFloat(0.0, 0), gen_wide_mul(gen_wide_from_f32(w_v), gen_wide_from_f32(raw_loss)), dom_ok);
+if (!dom_ok) {
+raise_range();
+}
 if (is_active) {
-report(loss_i);
-acc_s = acc_s + loss_i;
-acc_c = acc_c + 1.0;
-} else if (!dom_ok) {
-report(gen_nan());
+if (dom_ok) {
+if (!gen_wide_isfinite(loss_w)) { raise(); }
+acc_s = gen_wide_add(acc_s, loss_w);
+}
+acc_c = acc_c + 1u;
 }
 }
 }
-let total_s = tree_sum(lid.x, acc_s);
-let total_c = tree_sum(lid.x, acc_c);
+let total_s = gen_tree_sum_wide(lid.x, acc_s);
+let total_c = gen_tree_sum_u32(lid.x, acc_c);
 if (lid.x == 0u) {
-report(total_s);
-y0[group] = total_s;
-y1[group] = total_c;
+if (!gen_wide_isfinite(total_s)) { raise(); }
+wy0[group] = total_s;
+uy0[group] = total_c;
 }
 }
 
@@ -944,21 +998,18 @@ var dom_ok = true;
 var is_active = true;
 if (has_mask != 0u) {
 let mv = x4[i];
-report(mv);
-if (mv < 0.0) { dom_ok = false; }
+if (nonfinite(mv)) { raise(); } else if (mv < 0.0) { dom_ok = false; }
 if (mv == 0.0) { is_active = false; }
 }
 var pw_v = 1.0;
 if (pw_len != 0u) {
 pw_v = x2[i % pw_len];
-report(pw_v);
-if (pw_v < 0.0) { dom_ok = false; }
+if (nonfinite(pw_v)) { raise(); } else if (pw_v < 0.0) { dom_ok = false; }
 }
 var w_v = 1.0;
 if (has_weight != 0u) {
 w_v = x3[i];
-report(w_v);
-if (w_v < 0.0) { dom_ok = false; }
+if (nonfinite(w_v)) { raise(); } else if (w_v < 0.0) { dom_ok = false; }
 }
 var g_v = 1.0;
 if (grad_mode == 1u) {
@@ -979,8 +1030,9 @@ sig = 1.0 / (1.0 + exp(-x));
 let e = exp(x);
 sig = e / (1.0 + e);
 }
-let d_i = select(gen_nan(), sig * (1.0 + (pw_v - 1.0) * t) - pw_v * t, dom_ok);
-let out_v = select(select(gen_nan(), 0.0, dom_ok), d_i * w_v * g_v * scale, is_active);
+let d_i = select(0.0, sig * (1.0 + (pw_v - 1.0) * t) - pw_v * t, dom_ok);
+if (!dom_ok) { raise_range(); }
+let out_v = select(0.0, d_i * w_v * g_v * scale, dom_ok && is_active);
 report(out_v);
 y0[i] = out_v;
 }
@@ -992,7 +1044,7 @@ fn gen_kl_div_fwd_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_wor
     let n = pw(0u);
     if (group >= chunks_of(n, GEN_CHUNK)) { return; }
     let start = group * GEN_CHUNK;
-    var acc = 0.0;
+    var acc = GenWideFloat(0.0, 0);
     for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {
         let i = start + j * 256u + lid.x;
         if (i < n) {
@@ -1000,15 +1052,16 @@ fn gen_kl_div_fwd_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_wor
             let q = x1[i];
             report(lp);
             report(q);
-            let t_val = select(select((q * (log(q) - lp)), 0.0, (q == 0.0)), gen_nan(), (q < 0.0));
+            if (!(((!((!nonfinite(q)))) || (q >= 0.0)))) { raise_range(); }
+            let t_val = select((q * (log(q) - lp)), 0.0, (q <= 0.0));
             report(t_val);
-            acc = acc + t_val;
+            acc = gen_wide_add(acc, gen_wide_from_f32(t_val));
         }
     }
-    let total = tree_sum(lid.x, acc);
+    let total = gen_tree_sum_wide(lid.x, acc);
     if (lid.x == 0u) {
-        report(total);
-        y0[group] = total;
+        if (!gen_wide_isfinite(total)) { raise(); }
+        wy0[group] = total;
     }
 }
 
@@ -1021,7 +1074,8 @@ fn gen_kl_div_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups)
     let q = x1[i];
     report(lp);
     report(q);
-    let dx = select(select(((-(q)) * pf(1u)), 0.0, (q == 0.0)), gen_nan(), (q < 0.0));
+    if (!(((!((!nonfinite(q)))) || (q >= 0.0)))) { raise_range(); }
+    let dx = select(((-(q)) * pf(1u)), 0.0, (q <= 0.0));
     let _y0_v = dx;
     report(_y0_v);
     y0[i] = _y0_v;
@@ -1092,7 +1146,7 @@ let has_ignore = pw(2u);
 let ignore_idx = pw(3u);
 if (group >= chunks_of(rows, GEN_CHUNK)) { return; }
 let start = group * GEN_CHUNK;
-var acc = 0.0;
+var acc = GenWideFloat(0.0, 0);
 for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {
 let r = start + j * 256u + lid.x;
 if (r < rows) {
@@ -1103,15 +1157,15 @@ report(gen_nan());
 } else {
 let lp = x0[r * cols + t];
 report(lp);
-acc = acc - lp;
+acc = gen_wide_sub(acc, gen_wide_from_f32(lp));
 }
 }
 }
 }
-let total = tree_sum(lid.x, acc);
+let total = gen_tree_sum_wide(lid.x, acc);
 if (lid.x == 0u) {
-report(total);
-y0[group] = total;
+if (!gen_wide_isfinite(total)) { raise(); }
+wy0[group] = total;
 }
 }
 
@@ -1176,44 +1230,48 @@ fn gen_softplus_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroup
     y0[i] = _y0_v;
 }
 
-// Stage 2 of deterministic BlockReduceMean: sum chunk partials and divide by n.
-// Words: 0 = partial count, 1 = n as f32 bits.
+// Stage 2 of deterministic BlockReduceMean: sum GenWideFloat chunk partials and divide by denom.
+// Words: 0 = partial count, 1 = denom (u32).
 @compute @workgroup_size(256, 1, 1)
 fn gen_reduce_mean_finish(@builtin(local_invocation_id) lid: vec3<u32>) {
 let count = pw(0u);
-var acc = 0.0;
+let denom = pw(1u);
+var acc = GenWideFloat(0.0, 0);
 for (var j = lid.x; j < count; j = j + 256u) {
-acc = acc + x0[j];
+acc = gen_wide_add(acc, wx0[j]);
 }
-let total = tree_sum(lid.x, acc);
+let total = gen_tree_sum_wide(lid.x, acc);
 if (lid.x == 0u) {
-let out = total / pf(1u);
-report(out);
-y0[0] = out;
+var out_v = gen_nan();
+if (denom != 0u) {
+out_v = gen_wide_to_f32(gen_wide_div(total, gen_wide_from_u32(denom)));
+}
+report(out_v);
+y0[0] = out_v;
 }
 }
 
-// Stage 2 of masked BCE reduction: sum chunk losses and active counts.
+// Stage 2 of masked BCE reduction: sum GenWideFloat chunk losses and exact u32 active counts.
 // Words: 0 = partial count, 1 = mode (0 = Mean, 1 = Sum).
 @compute @workgroup_size(256, 1, 1)
 fn gen_reduce_masked_finish(@builtin(local_invocation_id) lid: vec3<u32>) {
 let count = pw(0u);
 let mode = pw(1u);
-var acc_s = 0.0;
-var acc_c = 0.0;
+var acc_s = GenWideFloat(0.0, 0);
+var acc_c = 0u;
 for (var j = lid.x; j < count; j = j + 256u) {
-acc_s = acc_s + x0[j];
-acc_c = acc_c + x1[j];
+acc_s = gen_wide_add(acc_s, wx0[j]);
+acc_c = acc_c + u0[j];
 }
-let total_s = tree_sum(lid.x, acc_s);
-let total_c = tree_sum(lid.x, acc_c);
+let total_s = gen_tree_sum_wide(lid.x, acc_s);
+let total_c = gen_tree_sum_u32(lid.x, acc_c);
 if (lid.x == 0u) {
-var res = total_s;
+var res = gen_wide_to_f32(total_s);
 if (mode == 0u) {
-if (total_c == 0.0) {
+if (total_c == 0u) {
 res = gen_nan();
 } else {
-res = total_s / total_c;
+res = gen_wide_to_f32(gen_wide_div(total_s, gen_wide_from_u32(total_c)));
 }
 }
 report(res);
@@ -1221,7 +1279,7 @@ y0[0] = res;
 }
 }
 
-// Stage 1 active-element count for masked BCE backward Mean.
+// Stage 1 active-element count for masked BCE backward Mean (exact u32).
 // Words: 0 = n.
 @compute @workgroup_size(256, 1, 1)
 fn gen_mask_count_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
@@ -1229,33 +1287,36 @@ let group = flat_group(wg, nwg);
 let n = pw(0u);
 if (group >= chunks_of(n, GEN_CHUNK)) { return; }
 let start = group * GEN_CHUNK;
-var acc = 0.0;
+var acc = 0u;
 for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {
 let i = start + j * 256u + lid.x;
 if (i < n) {
 let mv = x0[i];
-report(mv);
-if (mv < 0.0) { report(gen_nan()); }
-if (mv > 0.0) { acc = acc + 1.0; }
+if (nonfinite(mv)) {
+raise();
+} else {
+if (mv < 0.0) { raise_range(); }
+if (mv != 0.0) { acc = acc + 1u; }
 }
 }
-let total = tree_sum(lid.x, acc);
+}
+let total = gen_tree_sum_u32(lid.x, acc);
 if (lid.x == 0u) {
-y0[group] = total;
+uy0[group] = total;
 }
 }
 
-// Stage 2 active-element scale for masked BCE backward Mean: g / valid (or 1 / valid).
+// Stage 2 active-element scale for masked BCE backward Mean: g / valid (or 1 / valid) with exact u32 count.
 // Words: 0 = partial count, 1 = has_grad (0 or 1).
 @compute @workgroup_size(256, 1, 1)
 fn gen_mask_scale_finish(@builtin(local_invocation_id) lid: vec3<u32>) {
 let count = pw(0u);
 let has_grad = pw(1u);
-var acc = 0.0;
+var acc = 0u;
 for (var j = lid.x; j < count; j = j + 256u) {
-acc = acc + x0[j];
+acc = acc + u0[j];
 }
-let total = tree_sum(lid.x, acc);
+let total = gen_tree_sum_u32(lid.x, acc);
 if (lid.x == 0u) {
 var g = 1.0;
 if (has_grad != 0u) {
@@ -1263,8 +1324,8 @@ g = x1[0];
 report(g);
 }
 var res = gen_nan();
-if (total > 0.0) {
-res = g / total;
+if (total > 0u) {
+res = gen_wide_to_f32(gen_wide_div(gen_wide_from_f32(g), gen_wide_from_u32(total)));
 }
 report(res);
 y0[0] = res;

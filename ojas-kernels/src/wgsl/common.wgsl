@@ -22,11 +22,26 @@ struct Params { w: array<vec4<u32>, 4>, }
 fn pw(i: u32) -> u32 { return P.w[i >> 2u][i & 3u]; }
 fn pf(i: u32) -> f32 { return bitcast<f32>(pw(i)); }
 fn nonfinite(x: f32) -> bool { return (bitcast<u32>(x) & 0x7f800000u) == 0x7f800000u; }
-fn claim_first(id: u32) {
-    // The weak form may fail spuriously; retry until claimed or taken.
+const FAULT_RANGE_BIT: u32 = 0x80000000u;
+
+fn claim_first(word: u32) {
+    let op_id = word & 0x7fffffffu;
+    let is_nf = (word & FAULT_RANGE_BIT) == 0u;
+    // The weak form may fail spuriously; retry until claimed, upgraded, or taken.
     loop {
-        let r = atomicCompareExchangeWeak(&fault[7], 0u, id);
-        if (r.exchanged || r.old_value != 0u) { break; }
+        let cur = atomicLoad(&fault[7]);
+        if (cur == 0u) {
+            let r = atomicCompareExchangeWeak(&fault[7], 0u, word);
+            if (r.exchanged) { break; }
+            continue;
+        }
+        // Within the same op, NonFinite takes precedence over OutOfRange.
+        if (is_nf && cur == (op_id | FAULT_RANGE_BIT)) {
+            let r = atomicCompareExchangeWeak(&fault[7], cur, op_id);
+            if (r.exchanged) { break; }
+            continue;
+        }
+        break;
     }
 }
 fn raise() {
@@ -36,8 +51,16 @@ fn raise() {
     if (id == 0u || id > 224u) { return; }
     let index = id - 1u;
     let bit = 1u << (index & 31u);
+    let _old = atomicOr(&fault[index >> 5u], bit);
+    claim_first(id);
+}
+fn raise_range() {
+    let id = pw(15u);
+    if (id == 0u || id > 224u) { return; }
+    let index = id - 1u;
+    let bit = 1u << (index & 31u);
     let old = atomicOr(&fault[index >> 5u], bit);
-    if ((old & bit) == 0u) { claim_first(id); }
+    if ((old & bit) == 0u) { claim_first(id | FAULT_RANGE_BIT); }
 }
 fn report(x: f32) { if (nonfinite(x)) { raise(); } }
 fn flat_group(wg: vec3<u32>, nwg: vec3<u32>) -> u32 { return wg.y * nwg.x + wg.x; }
