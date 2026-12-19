@@ -433,9 +433,19 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         "widen_bf16",
         GridKind::Folded("lane i >= word 0 (elements)"),
     ),
+    ("widen_f16", GridKind::Folded("lane i >= word 0 (elements)")),
     (
         "narrow_bf16",
         GridKind::Folded("lane 2 * j >= word 0 (elements)"),
+    ),
+    // math_ops.wgsl.
+    (
+        "strided_binary",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "strided_unary",
+        GridKind::Folded("lane i >= word 0 (elements)"),
     ),
     (
         "narrow_f16",
@@ -507,6 +517,32 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     (
         "bn_eval_stats",
         GridKind::Folded("lane c >= word 0 (channels)"),
+    ),
+    // quant.wgsl
+    (
+        "dequant_affine_bf16_gs",
+        GridKind::Folded("pair >= word 0 (num_pairs)"),
+    ),
+    (
+        "linear_quant_fwd",
+        GridKind::Folded("idx >= word 0 * word 1 (M * rows)"),
+    ),
+    // paged_kv.wgsl
+    (
+        "paged_kv_write_f32",
+        GridKind::Folded("idx >= word 0 (N * Hkv * D)"),
+    ),
+    (
+        "paged_kv_write_bf16",
+        GridKind::Folded("idx >= word 0 (N * Hkv * D / 2)"),
+    ),
+    (
+        "paged_kv_write_q8",
+        GridKind::Folded("idx >= word 0 (N * Hkv)"),
+    ),
+    (
+        "paged_attn_fwd",
+        GridKind::Folded("row >= word 0 (B * Tq * H)"),
     ),
     ("bn_apply", GridKind::Folded("lane i >= word 0 (elements)")),
     (
@@ -1606,8 +1642,11 @@ mod tests {
             WgslModule::Gdn,
             WgslModule::GeneralAttention,
             WgslModule::Spatial,
+            WgslModule::MathOps,
             WgslModule::Quant,
+            WgslModule::QuantUnified,
             WgslModule::PagedKv,
+            WgslModule::PagedKvBlock,
             WgslModule::Exact,
             WgslModule::GeneratedMath,
         ]

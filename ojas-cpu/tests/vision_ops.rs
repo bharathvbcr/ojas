@@ -203,7 +203,17 @@ fn tanh_refuses_what_every_pointwise_op_refuses() {
         &(0..12).map(|i| i as f32 / 12.0).collect::<Vec<_>>(),
         &[3, 4],
     );
-    assert_shape(cpu.tanh_forward(&base.view(&[4, 3], &[1, 4], 0).unwrap()));
+    let tr = base.view(&[4, 3], &[1, 4], 0).unwrap();
+    let mut tr_logical = Vec::with_capacity(12);
+    for r in 0..4 {
+        for c in 0..3 {
+            tr_logical.push((c * 4 + r) as f32 / 12.0);
+        }
+    }
+    assert_eq!(
+        v(&cpu.tanh_forward(&tr).unwrap()),
+        v(&cpu.tanh_forward(&t(&tr_logical, &[4, 3])).unwrap())
+    );
     let tight = CpuBackend::with_threads(Budget::new(64), 1).unwrap();
     assert_capacity(tight.tanh_forward(&t(&[0.5; 32], &[32])));
     // A rank-0 tensor is one element.
