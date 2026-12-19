@@ -9,7 +9,7 @@ use std::fmt::Write;
 use crate::emit_cuda::EXP2_J256_BITS;
 use crate::ir::{
     validate_spec, BinaryOp, BroadcastOp, BufferAccess, Expr, KernelKind, KernelSpec, ReduceKind,
-    ScalarType, Stmt, UnaryOp,
+    ScalarType, ScaledLossKind, Stmt, UnaryOp,
 };
 
 fn emit_exp2_j256_table_rust(out: &mut String) {
@@ -233,6 +233,9 @@ pub fn emit_rust(specs: &[KernelSpec]) -> String {
             }
             KernelKind::BlockReduceMean { map_stmts, term } => {
                 emit_block_reduce_rust(&mut out, spec, map_stmts, term);
+            }
+            KernelKind::BlockReduceMaxScaledMean { loss } => {
+                emit_block_reduce_max_scaled_rust(&mut out, spec, *loss);
             }
             KernelKind::BroadcastForward { op } => {
                 emit_broadcast_fwd_rust(&mut out, spec, *op);
@@ -640,6 +643,105 @@ fn emit_block_reduce_rust(out: &mut String, spec: &KernelSpec, map_stmts: &[Stmt
     writeln!(out, "}}\n").unwrap();
 }
 
+fn emit_block_reduce_max_scaled_rust(out: &mut String, spec: &KernelSpec, loss: ScaledLossKind) {
+    writeln!(out, "/// Host mirror for `{}`: {}", spec.op_name, spec.doc).unwrap();
+    writeln!(out, "/// Returns `(mean, non_finite)`.").unwrap();
+    writeln!(out, "pub fn host_{}(", spec.kernel_name).unwrap();
+    for buf in &spec.buffers {
+        if buf.access == BufferAccess::Read {
+            writeln!(out, "    {}: &[f32],", buf.name).unwrap();
+        }
+    }
+    for p in &spec.params {
+        let ty = match p.ty {
+            ScalarType::F32 => "f32",
+            ScalarType::U32 => "u32",
+            ScalarType::U64 => "u64",
+            ScalarType::Bool => "bool",
+            ScalarType::WideFloat => panic!("WideFloat is not allowed in kernel params"),
+        };
+        writeln!(out, "    p_{}: {ty},", p.name).unwrap();
+    }
+    writeln!(out, ") -> (f32, bool) {{").unwrap();
+    writeln!(out, "    let n = x0.len();").unwrap();
+    writeln!(out, "    let mut fault = false;").unwrap();
+    writeln!(out, "    let mut m = 0.0f32;").unwrap();
+    writeln!(out, "    for i in 0..n {{").unwrap();
+    writeln!(out, "        let p = x0[i];").unwrap();
+    writeln!(out, "        let t = x1[i];").unwrap();
+    writeln!(out, "        if !p.is_finite() || !t.is_finite() {{").unwrap();
+    writeln!(out, "            fault = true;").unwrap();
+    writeln!(out, "        }} else {{").unwrap();
+    writeln!(
+        out,
+        "            m = m.max((0.5f32 * p - 0.5f32 * t).abs());"
+    )
+    .unwrap();
+    writeln!(out, "        }}").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "    if m <= 0.0f32 || !m.is_finite() {{").unwrap();
+    writeln!(out, "        return (0.0f32, fault);").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "    let mut acc = 0.0f32;").unwrap();
+    if loss == ScaledLossKind::Huber {
+        writeln!(out, "    let half_delta = 0.5f32 * p_delta;").unwrap();
+        writeln!(out, "    let quad_only = half_delta >= m;").unwrap();
+        writeln!(
+            out,
+            "    let d_scaled = if quad_only {{ 1.0f32 }} else {{ half_delta / m }};"
+        )
+        .unwrap();
+    }
+    writeln!(out, "    for i in 0..n {{").unwrap();
+    writeln!(out, "        let p = x0[i];").unwrap();
+    writeln!(out, "        let t = x1[i];").unwrap();
+    writeln!(out, "        if p.is_finite() && t.is_finite() {{").unwrap();
+    writeln!(out, "            let u = (0.5f32 * p - 0.5f32 * t) / m;").unwrap();
+    writeln!(out, "            let ua = u.abs().min(1.0f32);").unwrap();
+    match loss {
+        ScaledLossKind::Mse => {
+            writeln!(out, "            acc += ua * ua;").unwrap();
+        }
+        ScaledLossKind::L1 => {
+            writeln!(out, "            acc += ua;").unwrap();
+        }
+        ScaledLossKind::Huber => {
+            writeln!(out, "            if quad_only {{").unwrap();
+            writeln!(out, "                acc += 0.5f32 * (ua * ua);").unwrap();
+            writeln!(out, "            }} else if ua < d_scaled {{").unwrap();
+            writeln!(out, "                acc += 0.5f32 * ua * (ua / d_scaled);").unwrap();
+            writeln!(out, "            }} else {{").unwrap();
+            writeln!(out, "                acc += ua - 0.5f32 * d_scaled;").unwrap();
+            writeln!(out, "            }}").unwrap();
+        }
+    }
+    writeln!(out, "        }}").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "    let mean = acc / n as f32;").unwrap();
+    match loss {
+        ScaledLossKind::Mse => {
+            writeln!(out, "    let s = 2.0f32 * m;").unwrap();
+            writeln!(out, "    let res = s * (s * mean);").unwrap();
+        }
+        ScaledLossKind::L1 => {
+            writeln!(out, "    let res = (2.0f32 * mean) * m;").unwrap();
+        }
+        ScaledLossKind::Huber => {
+            writeln!(out, "    let res = if quad_only {{").unwrap();
+            writeln!(out, "        let s = 2.0f32 * m;").unwrap();
+            writeln!(out, "        s * (s * mean)").unwrap();
+            writeln!(out, "    }} else if p_delta <= 1.0f32 {{").unwrap();
+            writeln!(out, "        ((2.0f32 * p_delta) * mean) * m").unwrap();
+            writeln!(out, "    }} else {{").unwrap();
+            writeln!(out, "        ((2.0f32 * mean) * m) * p_delta").unwrap();
+            writeln!(out, "    }};").unwrap();
+        }
+    }
+    writeln!(out, "    if !res.is_finite() {{ fault = true; }}").unwrap();
+    writeln!(out, "    (res, fault)").unwrap();
+    writeln!(out, "}}\n").unwrap();
+}
+
 fn emit_broadcast_fwd_rust(out: &mut String, spec: &KernelSpec, op: BroadcastOp) {
     let op_sym = match op {
         BroadcastOp::Add => "+",
@@ -943,6 +1045,7 @@ fn fmt_expr_rust(expr: &Expr) -> String {
                 UnaryOp::Tanh => format!("host_tanh({x})"),
                 UnaryOp::Erf => format!("host_erf({x})"),
                 UnaryOp::Not => format!("(!({x}))"),
+                UnaryOp::IsFinite => format!("({x}).is_finite()"),
             }
         }
         Expr::Binary(op, lhs, rhs) => {
