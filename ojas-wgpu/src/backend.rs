@@ -1210,6 +1210,20 @@ impl WgpuBackend {
         Ok(())
     }
 
+    /// Fail closed under [`Numerics::Exact`] for non-exact fallback paths
+    /// (such as strided, broadcasted, or F16 shaders).
+    pub(super) fn refuse_non_exact(&self, op: &'static str) -> Result<(), OjasError> {
+        if self.numerics == Numerics::Exact {
+            return Err(OjasError::Unsupported {
+                op,
+                detail: format!(
+                    "{op} does not have a Numerics::Exact kernel for strided, broadcasted, or F16 inputs on WgpuBackend"
+                ),
+            });
+        }
+        Ok(())
+    }
+
     /// Executes or returns context.
     pub fn context(&self) -> &WgpuContext {
         &self.ctx

@@ -306,3 +306,284 @@ fn wgpu_exact_core_ops_match_cpu_exact_bit_for_bit() {
         })
     ));
 }
+
+#[test]
+fn wgpu_exact_sigmoid_reports_non_finite_matching_cpu() {
+    let budget = Budget::new(64 * 1024 * 1024);
+    let Some(gpu) = open_or_skip(
+        Gpu::Wgpu,
+        "wgpu_exact_sigmoid_reports_non_finite_matching_cpu",
+        WgpuBackend::open(budget.clone()),
+    ) else {
+        return;
+    };
+    let gpu = gpu.with_numerics(Numerics::Exact);
+    let cpu = CpuBackend::new(budget.clone()).with_numerics(Numerics::Exact);
+
+    let finite_h = Tensor::from_f32(&[0.25, -0.5, 1.0, 0.0], &[4], &budget).unwrap();
+    let finite_d = gpu.upload(&finite_h).unwrap();
+
+    for (label, bad) in [
+        ("pos_inf", f32::INFINITY),
+        ("neg_inf", f32::NEG_INFINITY),
+        ("nan", f32::NAN),
+    ] {
+        let bad_h = Tensor::from_f32(&[0.25, bad, -0.5, 1.0], &[4], &budget).unwrap();
+        let bad_d = gpu.upload(&bad_h).unwrap();
+
+        let cpu_fwd = cpu.sigmoid_forward(&bad_h);
+        assert!(
+            matches!(cpu_fwd, Err(OjasError::NonFinite { .. })),
+            "cpu sigmoid_forward({label}) must return NonFinite, got {cpu_fwd:?}"
+        );
+        let gpu_fwd = gpu.sigmoid_forward(&bad_d).and_then(|y| gpu.download(&y));
+        assert!(
+            matches!(gpu_fwd, Err(OjasError::NonFinite { .. })),
+            "wgpu exact sigmoid_forward({label}) must return NonFinite, got {gpu_fwd:?}"
+        );
+
+        let cpu_bwd_x = cpu.sigmoid_backward(&bad_h, &finite_h);
+        assert!(
+            matches!(cpu_bwd_x, Err(OjasError::NonFinite { .. })),
+            "cpu sigmoid_backward({label}, gy) must return NonFinite, got {cpu_bwd_x:?}"
+        );
+        let gpu_bwd_x = gpu
+            .sigmoid_backward(&bad_d, &finite_d)
+            .and_then(|y| gpu.download(&y));
+        assert!(
+            matches!(gpu_bwd_x, Err(OjasError::NonFinite { .. })),
+            "wgpu exact sigmoid_backward({label}, gy) must return NonFinite, got {gpu_bwd_x:?}"
+        );
+
+        let cpu_bwd_gy = cpu.sigmoid_backward(&finite_h, &bad_h);
+        assert!(
+            matches!(cpu_bwd_gy, Err(OjasError::NonFinite { .. })),
+            "cpu sigmoid_backward(x, {label}) must return NonFinite, got {cpu_bwd_gy:?}"
+        );
+        let gpu_bwd_gy = gpu
+            .sigmoid_backward(&finite_d, &bad_d)
+            .and_then(|y| gpu.download(&y));
+        assert!(
+            matches!(gpu_bwd_gy, Err(OjasError::NonFinite { .. })),
+            "wgpu exact sigmoid_backward(x, {label}) must return NonFinite, got {gpu_bwd_gy:?}"
+        );
+    }
+}
+
+#[test]
+fn wgpu_exact_adamw_non_finite_leaves_state_unmodified_matching_cpu() {
+    let budget = Budget::new(64 * 1024 * 1024);
+    let Some(gpu) = open_or_skip(
+        Gpu::Wgpu,
+        "wgpu_exact_adamw_non_finite_leaves_state_unmodified_matching_cpu",
+        WgpuBackend::open(budget.clone()),
+    ) else {
+        return;
+    };
+    let gpu = gpu.with_numerics(Numerics::Exact);
+    let cpu = CpuBackend::new(budget.clone()).with_numerics(Numerics::Exact);
+
+    let cfg = AdamWConfig {
+        lr: 1e-3,
+        beta1: 0.9,
+        beta2: 0.999,
+        eps: 1e-8,
+        weight_decay: 0.01,
+        grad_scale: 1.0,
+    };
+
+    for (label, bad_val) in [("nan", f32::NAN), ("inf", f32::INFINITY)] {
+        let p_init = Tensor::from_f32(&[1.0, -2.0, 3.0, 0.5], &[4], &budget).unwrap();
+        let m1_init = Tensor::from_f32(&[0.1, 0.2, 0.3, 0.4], &[4], &budget).unwrap();
+        let m2_init = Tensor::from_f32(&[0.01, 0.02, 0.03, 0.04], &[4], &budget).unwrap();
+        let g_bad = Tensor::from_f32(&[0.5, bad_val, -0.5, 0.25], &[4], &budget).unwrap();
+
+        let mut p_cpu = Tensor::from_f32(p_init.f32_slice().unwrap(), &[4], &budget).unwrap();
+        let mut m1_cpu = Tensor::from_f32(m1_init.f32_slice().unwrap(), &[4], &budget).unwrap();
+        let mut m2_cpu = Tensor::from_f32(m2_init.f32_slice().unwrap(), &[4], &budget).unwrap();
+
+        let cpu_res = cpu.adamw_step(&mut p_cpu, &g_bad, &mut m1_cpu, &mut m2_cpu, 1, cfg);
+        assert!(
+            matches!(cpu_res, Err(OjasError::NonFinite { .. })),
+            "cpu adamw_step({label}) must return NonFinite, got {cpu_res:?}"
+        );
+        assert_bits_eq("cpu adamw p unchanged", &p_cpu, &p_init);
+        assert_bits_eq("cpu adamw m1 unchanged", &m1_cpu, &m1_init);
+        assert_bits_eq("cpu adamw m2 unchanged", &m2_cpu, &m2_init);
+
+        let mut p_d = gpu.upload(&p_init).unwrap();
+        let g_d = gpu.upload(&g_bad).unwrap();
+        let mut m1_d = gpu.upload(&m1_init).unwrap();
+        let mut m2_d = gpu.upload(&m2_init).unwrap();
+
+        let gpu_res = gpu
+            .adamw_step(&mut p_d, &g_d, &mut m1_d, &mut m2_d, 1, cfg)
+            .and_then(|()| gpu.sync());
+        assert!(
+            matches!(gpu_res, Err(OjasError::NonFinite { .. })),
+            "wgpu exact adamw_step({label}) must return NonFinite, got {gpu_res:?}"
+        );
+        assert_bits_eq(
+            "wgpu adamw p unchanged",
+            &gpu.download(&p_d).unwrap(),
+            &p_init,
+        );
+        assert_bits_eq(
+            "wgpu adamw m1 unchanged",
+            &gpu.download(&m1_d).unwrap(),
+            &m1_init,
+        );
+        assert_bits_eq(
+            "wgpu adamw m2 unchanged",
+            &gpu.download(&m2_d).unwrap(),
+            &m2_init,
+        );
+    }
+}
+
+#[test]
+fn wgpu_exact_refuses_strided_broadcast_and_f16_pointwise_and_backward() {
+    let budget = Budget::new(64 * 1024 * 1024);
+    let Some(fast) = open_or_skip(
+        Gpu::Wgpu,
+        "wgpu_exact_refuses_strided_broadcast_and_f16_pointwise_and_backward",
+        WgpuBackend::open(budget.clone()),
+    ) else {
+        return;
+    };
+    let exact = fast.clone().with_numerics(Numerics::Exact);
+
+    // Non-contiguous transposed F32 view [3, 4] from [4, 3].
+    let base_h = Tensor::from_f32(&data(12, 70), &[4, 3], &budget).unwrap();
+    let base_d = exact.upload(&base_h).unwrap();
+    let strided_d = base_d.view(&[3, 4], &[1, 3], 0).unwrap();
+    assert!(!strided_d.is_contiguous().unwrap());
+
+    let contig_d = exact
+        .upload(&Tensor::from_f32(&data(12, 71), &[3, 4], &budget).unwrap())
+        .unwrap();
+    let bcast_d = exact
+        .upload(&Tensor::from_f32(&data(4, 72), &[1, 4], &budget).unwrap())
+        .unwrap();
+    let f16_d = fast.fill(&[3, 4], DType::F16, 0.5).unwrap();
+
+    // Non-contiguous F32 inputs fail closed under Exact, succeed under Fast.
+    assert!(matches!(
+        exact.relu_forward(&strided_d),
+        Err(OjasError::Unsupported {
+            op: "relu_forward",
+            ..
+        })
+    ));
+    assert!(matches!(
+        exact.sigmoid_forward(&strided_d),
+        Err(OjasError::Unsupported {
+            op: "sigmoid_forward",
+            ..
+        })
+    ));
+    assert!(matches!(
+        exact.silu_forward(&strided_d),
+        Err(OjasError::Unsupported {
+            op: "silu_forward",
+            ..
+        })
+    ));
+    assert!(matches!(
+        exact.mul_forward(&strided_d, &contig_d),
+        Err(OjasError::Unsupported {
+            op: "mul_forward",
+            ..
+        })
+    ));
+    assert!(matches!(
+        exact.residual_add_forward(&strided_d, &contig_d),
+        Err(OjasError::Unsupported {
+            op: "residual_add_forward",
+            ..
+        })
+    ));
+    assert!(matches!(
+        exact.scale_forward(&strided_d, 2.0),
+        Err(OjasError::Unsupported {
+            op: "scale_forward",
+            ..
+        })
+    ));
+
+    // F16 inputs fail closed under Exact.
+    assert!(matches!(
+        exact.relu_forward(&f16_d),
+        Err(OjasError::Unsupported {
+            op: "relu_forward",
+            ..
+        })
+    ));
+    assert!(matches!(
+        exact.sigmoid_forward(&f16_d),
+        Err(OjasError::Unsupported {
+            op: "sigmoid_forward",
+            ..
+        })
+    ));
+    assert!(matches!(
+        exact.silu_forward(&f16_d),
+        Err(OjasError::Unsupported {
+            op: "silu_forward",
+            ..
+        })
+    ));
+    assert!(matches!(
+        exact.mul_forward(&f16_d, &f16_d),
+        Err(OjasError::Unsupported {
+            op: "mul_forward",
+            ..
+        })
+    ));
+    assert!(matches!(
+        exact.residual_add_forward(&f16_d, &f16_d),
+        Err(OjasError::Unsupported {
+            op: "residual_add_forward",
+            ..
+        })
+    ));
+    assert!(matches!(
+        exact.scale_forward(&f16_d, 2.0),
+        Err(OjasError::Unsupported {
+            op: "scale_forward",
+            ..
+        })
+    ));
+
+    // Broadcasted and non-contiguous inputs to mul_backward / residual_add_backward fail closed under Exact.
+    assert!(matches!(
+        exact.mul_backward(&contig_d, &bcast_d, &contig_d),
+        Err(OjasError::Unsupported { .. })
+    ));
+    assert!(matches!(
+        exact.mul_backward(&strided_d, &contig_d, &contig_d),
+        Err(OjasError::Unsupported { .. })
+    ));
+    assert!(matches!(
+        exact.residual_add_backward(&contig_d, &bcast_d, &contig_d),
+        Err(OjasError::Unsupported { .. })
+    ));
+    assert!(matches!(
+        exact.residual_add_backward(&strided_d, &contig_d, &contig_d),
+        Err(OjasError::Unsupported { .. })
+    ));
+
+    // Numerics::Fast continues to execute strided, F16, and broadcast paths cleanly.
+    fast.download(&fast.sigmoid_forward(&strided_d).unwrap())
+        .unwrap();
+    fast.download(&fast.sigmoid_forward(&f16_d).unwrap())
+        .unwrap();
+    let (ga, gb) = fast.mul_backward(&contig_d, &bcast_d, &contig_d).unwrap();
+    fast.download(&ga).unwrap();
+    fast.download(&gb).unwrap();
+    let (gx, gy) = fast
+        .residual_add_backward(&contig_d, &bcast_d, &contig_d)
+        .unwrap();
+    fast.download(&gx).unwrap();
+    fast.download(&gy).unwrap();
+}

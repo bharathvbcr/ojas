@@ -2036,10 +2036,12 @@ pub(crate) enum Cmd {
         denom: f32,
     },
     ExactUnary {
+        op: &'static str,
         kernel: &'static str,
         x: Arg,
     },
     ExactBinary {
+        op: &'static str,
         kernel: &'static str,
         a: Arg,
         b: Arg,

@@ -60,6 +60,7 @@ impl WgpuBackend {
         b: &Tensor,
         mode: u32,
     ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact(op.name())?;
         let av = self.placed_strided_in(op, a)?;
         let bv = self.placed_strided_in(op, b)?;
         let n = dims.out_elems;
@@ -122,6 +123,7 @@ impl WgpuBackend {
         mode: u32,
         scalar_bits: u32,
     ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact(op.name())?;
         let av = self.placed_strided_in(op, input)?;
         let n = dims.elems;
         let rank = dims.shape.len();

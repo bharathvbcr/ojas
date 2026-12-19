@@ -1052,7 +1052,9 @@ fn exact_silu_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups)
 fn exact_sigmoid_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let i = exact_lane(wg, nwg, lid);
     if (i >= pw(0u)) { return; }
-    let out_v = exact_sigmoid(x0[i]);
+    let v = x0[i];
+    report(v);
+    let out_v = exact_sigmoid(v);
     report(out_v);
     y0[i] = out_v;
 }
@@ -1062,7 +1064,10 @@ fn exact_sigmoid_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgrou
     let i = exact_lane(wg, nwg, lid);
     if (i >= pw(0u)) { return; }
     let v = x0[i];
-    let out_v = (x1[i] * exact_sigmoid(v)) * exact_sigmoid(-v);
+    let g = x1[i];
+    report(v);
+    report(g);
+    let out_v = (g * exact_sigmoid(v)) * exact_sigmoid(-v);
     report(out_v);
     y0[i] = out_v;
 }

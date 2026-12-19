@@ -2829,8 +2829,8 @@ impl Worker {
                 ignore_index,
                 denom,
             ),
-            Cmd::ExactUnary { kernel, x } => self.exact_unary(kernel, x),
-            Cmd::ExactBinary { kernel, a, b } => self.exact_binary(kernel, a, b),
+            Cmd::ExactUnary { op, kernel, x } => self.exact_unary(op, kernel, x),
+            Cmd::ExactBinary { op, kernel, a, b } => self.exact_binary(op, kernel, a, b),
             Cmd::ExactScaleFwd { x, scale } => self.exact_scale_fwd(x, scale),
             Cmd::ExactAdamW {
                 p,
@@ -7274,12 +7274,17 @@ impl Worker {
     // --- Safe-math, fixed-order Numerics::Exact dispatches (`tessl::exact_ops`) ---
 
     fn exact_rms_norm_fwd(&mut self, x: Arg, w: Arg, rows: u32, dim: u32, eps: f32) -> Res<Reply> {
+        const OP: &str = "rms_norm_forward";
         let (xv, wv) = (self.view(x)?, self.view(w)?);
         let y = self.fresh(xv.n)?;
+        let st = self.status(OP)?;
+        self.check(&st, &xv, ST_IN)?;
+        self.check(&st, &wv, ST_IN)?;
         tessl::exact_ops::rms_norm_fwd_f32(
             &self.rt, &xv.buf, xv.off, &wv.buf, wv.off, &y.buf, y.off, rows, dim, eps,
         )
         .map_err(metal_err)?;
+        self.check(&st, &y, ST_OUT)?;
         Ok(self.keep(vec![y]))
     }
 
@@ -7292,10 +7297,15 @@ impl Worker {
         dim: u32,
         eps: f32,
     ) -> Res<Reply> {
+        const OP: &str = "rms_norm_backward";
         let (xv, wv, gv) = (self.view(x)?, self.view(w)?, self.view(gy)?);
         let gx = self.fresh(xv.n)?;
         let gw = self.fresh(wv.n)?;
         let rstd = self.fresh(rows as usize)?;
+        let st = self.status(OP)?;
+        self.check(&st, &xv, ST_IN)?;
+        self.check(&st, &wv, ST_IN)?;
+        self.check(&st, &gv, ST_IN)?;
         tessl::exact_ops::rms_norm_bwd_dx_f32(
             &self.rt, &xv.buf, xv.off, &wv.buf, wv.off, &gv.buf, gv.off, &gx.buf, gx.off,
             &rstd.buf, rows, dim, eps,
@@ -7305,24 +7315,35 @@ impl Worker {
             &self.rt, &xv.buf, xv.off, &rstd.buf, &gv.buf, gv.off, &gw.buf, gw.off, rows, dim,
         )
         .map_err(metal_err)?;
+        self.check(&st, &gx, ST_OUT)?;
+        self.check(&st, &gw, ST_OUT)?;
         Ok(self.keep(vec![gx, gw]))
     }
 
     fn exact_softmax_fwd(&mut self, x: Arg, rows: u32, dim: u32) -> Res<Reply> {
+        const OP: &str = "softmax_forward";
         let xv = self.view(x)?;
         let y = self.fresh(xv.n)?;
+        let st = self.status(OP)?;
+        self.check(&st, &xv, ST_IN)?;
         tessl::exact_ops::softmax_fwd_f32(&self.rt, &xv.buf, xv.off, &y.buf, y.off, rows, dim)
             .map_err(metal_err)?;
+        self.check(&st, &y, ST_OUT)?;
         Ok(self.keep(vec![y]))
     }
 
     fn exact_softmax_bwd(&mut self, y: Arg, gy: Arg, rows: u32, dim: u32) -> Res<Reply> {
+        const OP: &str = "softmax_backward";
         let (yv, gv) = (self.view(y)?, self.view(gy)?);
         let gx = self.fresh(yv.n)?;
+        let st = self.status(OP)?;
+        self.check(&st, &yv, ST_IN)?;
+        self.check(&st, &gv, ST_IN)?;
         tessl::exact_ops::softmax_bwd_f32(
             &self.rt, &yv.buf, yv.off, &gv.buf, gv.off, &gx.buf, gx.off, rows, dim,
         )
         .map_err(metal_err)?;
+        self.check(&st, &gx, ST_OUT)?;
         Ok(self.keep(vec![gx]))
     }
 
@@ -7340,9 +7361,14 @@ impl Worker {
         heads: u32,
         window: u32,
     ) -> Res<Reply> {
+        const OP: &str = "causal_sdpa_forward";
         let (qv, kv, vv) = (self.view(q)?, self.view(k)?, self.view(v)?);
         let out = self.fresh(qv.n)?;
         let lse = self.fresh((total_heads as usize) * (time as usize))?;
+        let st = self.status(OP)?;
+        self.check(&st, &qv, ST_IN)?;
+        self.check(&st, &kv, ST_IN)?;
+        self.check(&st, &vv, ST_IN)?;
         let params = tessl::exact_ops::ExactSdpaParams {
             total_heads,
             time,
@@ -7357,6 +7383,8 @@ impl Worker {
             &lse.buf, lse.off, params,
         )
         .map_err(metal_err)?;
+        self.check(&st, &out, ST_OUT)?;
+        self.check(&st, &lse, ST_OUT)?;
         Ok(self.keep(vec![out, lse]))
     }
 
@@ -7377,12 +7405,20 @@ impl Worker {
         heads: u32,
         window: u32,
     ) -> Res<Reply> {
+        const OP: &str = "causal_sdpa_backward";
         let (qv, kv, vv) = (self.view(q)?, self.view(k)?, self.view(v)?);
         let (ov, lv, gyv) = (self.view(out)?, self.view(lse)?, self.view(gy)?);
         let delta = self.fresh((total_heads as usize) * (time as usize))?;
         let gq = self.fresh(qv.n)?;
         let gk = self.fresh(kv.n)?;
         let gv = self.fresh(vv.n)?;
+        let st = self.status(OP)?;
+        self.check(&st, &qv, ST_IN)?;
+        self.check(&st, &kv, ST_IN)?;
+        self.check(&st, &vv, ST_IN)?;
+        self.check(&st, &ov, ST_IN)?;
+        self.check(&st, &lv, ST_IN)?;
+        self.check(&st, &gyv, ST_IN)?;
         let params = tessl::exact_ops::ExactSdpaParams {
             total_heads,
             time,
@@ -7398,6 +7434,9 @@ impl Worker {
             gv.off, params,
         )
         .map_err(metal_err)?;
+        self.check(&st, &gq, ST_OUT)?;
+        self.check(&st, &gk, ST_OUT)?;
+        self.check(&st, &gv, ST_OUT)?;
         Ok(self.keep(vec![gq, gk, gv]))
     }
 
@@ -7412,9 +7451,12 @@ impl Worker {
         ignore_index: u32,
         denom: f32,
     ) -> Res<Reply> {
+        const OP: &str = "cross_entropy_mean_forward";
         let (lv, tv) = (self.view(logits)?, self.view(targets)?);
         let row_loss = self.fresh(rows as usize)?;
         let out = self.fresh(1)?;
+        let st = self.status(OP)?;
+        self.check(&st, &lv, ST_IN)?;
         let params = tessl::exact_ops::ExactCeParams {
             rows,
             vocab,
@@ -7434,6 +7476,7 @@ impl Worker {
         .map_err(metal_err)?;
         tessl::exact_ops::ce_fwd_mean_f32(&self.rt, &row_loss.buf, &out.buf, out.off, rows, denom)
             .map_err(metal_err)?;
+        self.check(&st, &out, ST_OUT)?;
         Ok(self.keep(vec![out]))
     }
 
@@ -7448,8 +7491,11 @@ impl Worker {
         ignore_index: u32,
         denom: f32,
     ) -> Res<Reply> {
+        const OP: &str = "cross_entropy_mean_backward";
         let (lv, tv) = (self.view(logits)?, self.view(targets)?);
         let grad = self.fresh(lv.n)?;
+        let st = self.status(OP)?;
+        self.check(&st, &lv, ST_IN)?;
         let params = tessl::exact_ops::ExactCeParams {
             rows,
             vocab,
@@ -7461,35 +7507,53 @@ impl Worker {
             &self.rt, &lv.buf, lv.off, &tv.buf, tv.off, &grad.buf, grad.off, params,
         )
         .map_err(metal_err)?;
+        self.check(&st, &grad, ST_OUT)?;
         Ok(self.keep(vec![grad]))
     }
 
-    fn exact_unary(&mut self, kernel: &'static str, x: Arg) -> Res<Reply> {
+    fn exact_unary(&mut self, op: &'static str, kernel: &'static str, x: Arg) -> Res<Reply> {
         let xv = self.view(x)?;
         let y = self.fresh(xv.n)?;
         let n = u32_of(xv.n)?;
+        let st = self.status(op)?;
+        self.check(&st, &xv, ST_IN)?;
         tessl::exact_ops::unary_f32(&self.rt, kernel, &xv.buf, xv.off, &y.buf, y.off, n)
             .map_err(metal_err)?;
+        self.check(&st, &y, ST_OUT)?;
         Ok(self.keep(vec![y]))
     }
 
-    fn exact_binary(&mut self, kernel: &'static str, a: Arg, b: Arg) -> Res<Reply> {
+    fn exact_binary(
+        &mut self,
+        op: &'static str,
+        kernel: &'static str,
+        a: Arg,
+        b: Arg,
+    ) -> Res<Reply> {
         let (av, bv) = (self.view(a)?, self.view(b)?);
         let y = self.fresh(av.n)?;
         let n = u32_of(av.n)?;
+        let st = self.status(op)?;
+        self.check(&st, &av, ST_IN)?;
+        self.check(&st, &bv, ST_IN)?;
         tessl::exact_ops::binary_f32(
             &self.rt, kernel, &av.buf, av.off, &bv.buf, bv.off, &y.buf, y.off, n,
         )
         .map_err(metal_err)?;
+        self.check(&st, &y, ST_OUT)?;
         Ok(self.keep(vec![y]))
     }
 
     fn exact_scale_fwd(&mut self, x: Arg, scale: f32) -> Res<Reply> {
+        const OP: &str = "scale_forward";
         let xv = self.view(x)?;
         let y = self.fresh(xv.n)?;
         let n = u32_of(xv.n)?;
+        let st = self.status(OP)?;
+        self.check(&st, &xv, ST_IN)?;
         tessl::exact_ops::scale_fwd_f32(&self.rt, &xv.buf, xv.off, &y.buf, y.off, n, scale)
             .map_err(metal_err)?;
+        self.check(&st, &y, ST_OUT)?;
         Ok(self.keep(vec![y]))
     }
 
@@ -7502,15 +7566,18 @@ impl Worker {
         flags: u32,
         f64_scalars: [f64; 8],
     ) -> Res<Reply> {
+        const OP: &str = "adamw_step";
+        for written in [p, m, v] {
+            self.writable(OP, written)?;
+        }
         let (pv, gv, mv, vv) = (self.view(p)?, self.view(g)?, self.view(m)?, self.view(v)?);
         let n = u32_of(pv.n)?;
-        let bad = self.fresh(1)?;
-        let _ = self.k1("ojas_fill_u32", 1, |b| {
-            bind(b, &bad, 0);
-            set_u32(b, 0u32, 1);
-            set_u32(b, 1u32, 2);
-        });
-        tessl::exact_ops::adamw_step_f32(
+        let word = self.take_fault_word()?;
+        if let Err(e) = self.status_entry(OP, Some(word)) {
+            self.book.borrow_mut().free_words.push(word);
+            return Err(e);
+        }
+        if let Err(e) = tessl::exact_ops::adamw_step_f32(
             &self.rt,
             &pv.buf,
             pv.off,
@@ -7520,12 +7587,14 @@ impl Worker {
             mv.off,
             &vv.buf,
             vv.off,
-            &bad.buf,
+            &self.fault_words[word],
             n,
             flags,
             f64_scalars,
-        )
-        .map_err(metal_err)?;
+        ) {
+            self.seal();
+            return Err(metal_err(e));
+        }
         Ok(Reply::Done)
     }
 
