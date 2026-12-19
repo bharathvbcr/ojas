@@ -64,6 +64,8 @@ jobs:
         run: |
           ./scripts/check_workflow_gates_test.sh
           ./scripts/check_workflow_gates.sh
+      - name: Deny policy merger self-test
+        run: ./ci/merge_deny_test.sh
       - name: fmt
         run: ./scripts/fmt_check.sh
       - name: Generated GPU kernels are fresh (ojas-kernelgen --check)
@@ -72,6 +74,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: clippy (cblas feature)
         run: cargo clippy -p ojas-simd -p ojas-cpu --features cblas --all-targets -- -D warnings
+      - name: crates.io packaging dry-run
+        run: ./scripts/publish_crates.sh --package-only --allow-dirty
       - name: Build libgusset.a (release, for gusset exports_match)
         run: cargo build -p ojas-gusset-engine --release
       - name: doctests
@@ -151,9 +155,9 @@ jobs:
       matrix:
         include:
           - os: ubuntu-24.04
-            pc: linux
+            pc_os: linux
           - os: macos-latest
-            pc: .
+            pc_os: darwin
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -171,9 +175,14 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: false
+      - name: gusset version parity (ffi/gusset, Cargo, and go.mod)
+        run: ./scripts/check_gusset_parity.sh
       - name: capabilities.json matches Cargo metadata and Rust source
         run: cargo run -p xtask -- doc-parity --check
-      - name: rustdoc (deny warnings and missing_docs)
+      - name: rustdoc (deny warnings and missing_docs on macOS)
+        # Linux rustdoc runs in the dedicated reusable `rustdoc` job; keep
+        # macOS here so Metal and extensions/tessl docs are also checked.
+        if: runner.os == 'macOS'
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --no-deps
@@ -192,13 +201,18 @@ jobs:
         run: |
           go test scripts/benchreport/main.go scripts/benchreport/main_test.go
           go run scripts/benchreport/main.go check-docs
-      - name: Build libgusset.a (debug, the profile go/*.pc link)
+      - name: go artifact helper tests (pure Go, no cgo)
+        working-directory: go
+        run: go test -count=1 ./internal/artifact/... ./cmd/ojas-fetch-lib/...
+      - name: Build libgusset.a (debug, the profile generated gusset.pc links)
         run: cargo build -p ojas-gusset-engine
-      - name: go test
+      - name: Generate gusset.pc and run go test
         working-directory: go
         # -a: Go's build cache does not track libgusset.a, so without it a
         # rebuilt archive can be skipped in favour of a stale link.
-        run: PKG_CONFIG_PATH="$PWD/${{ matrix.pc }}" go test -a -tags gusset_pkgconfig -count=1 -timeout 20m ./...
+        run: |
+          ./gen-pkgconfig.sh --os "${{ matrix.pc_os }}" --profile debug
+          PKG_CONFIG_PATH="$PWD/.pkgconfig/${{ matrix.pc_os }}-debug" go test -a -tags gusset_pkgconfig -count=1 -timeout 20m ./...
 
   gpu-compile:
     name: HIP compile-only
@@ -231,16 +245,33 @@ jobs:
       - name: check (every target)
         run: cargo check --workspace --all-targets
 
+  rustdoc:
+    name: rustdoc (-D warnings)
+    uses: ./.github/workflows/reusable-rustdoc.yml
+    with:
+      runs-on: '["ubuntu-24.04"]'
+      timeout-minutes: 30
+      doc-args-list: '--workspace'
+
   deny:
     name: cargo-deny (licenses, advisories, bans, sources)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
-        with:
-          manifest-path: Cargo.toml
-          command: check
+    uses: ./.github/workflows/reusable-cargo-deny.yml
+    with:
+      runs-on: '["ubuntu-24.04"]'
+      timeout-minutes: 15
+      manifest-paths: Cargo.toml
+      policy-ref: ${{ github.sha }}
+
+  govulncheck:
+    name: govulncheck (go, ffi/gusset)
+    uses: ./.github/workflows/reusable-govulncheck.yml
+    with:
+      runs-on: '["ubuntu-24.04"]'
+      timeout-minutes: 15
+      module-dirs: |
+        go
+        ffi/gusset
+      go-version: "1.27.x"
 
   # ---------------------------------------------------------------------------
   # Ephemeral bare-metal Apple Silicon Metal 4 suite (`ojas-metal` + full workspace).

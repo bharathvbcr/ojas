@@ -172,6 +172,8 @@ pub trait Executor {
     fn relu(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
     /// Executes or returns silu.
     fn silu(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
+    /// Fused SwiGLU activation: `silu(gate) * up`.
+    fn swiglu(&mut self, gate: &Self::Value, up: &Self::Value) -> Result<Self::Value, OjasError>;
     /// Executes or returns gelu.
     fn gelu(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
     /// Executes or returns sigmoid.
@@ -489,6 +491,10 @@ impl<B: Backend> Executor for Tape<B> {
 
     fn silu(&mut self, x: &Var) -> Result<Var, OjasError> {
         Tape::silu(self, *x)
+    }
+
+    fn swiglu(&mut self, gate: &Var, up: &Var) -> Result<Var, OjasError> {
+        Tape::swiglu(self, *gate, *up)
     }
 
     fn gelu(&mut self, x: &Var) -> Result<Var, OjasError> {
@@ -877,6 +883,12 @@ impl<B: Backend> Executor for Eval<B> {
     fn silu(&mut self, x: &Tensor) -> Result<Tensor, OjasError> {
         let x = self.place(x)?;
         self.backend.silu_forward(&x)
+    }
+
+    fn swiglu(&mut self, gate: &Tensor, up: &Tensor) -> Result<Tensor, OjasError> {
+        let gate = self.place(gate)?;
+        let up = self.place(up)?;
+        self.backend.swiglu_forward(&gate, &up)
     }
 
     fn gelu(&mut self, x: &Tensor) -> Result<Tensor, OjasError> {

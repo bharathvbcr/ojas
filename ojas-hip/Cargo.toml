@@ -6,6 +6,8 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+homepage.workspace = true
+readme = "README.md"
 description = "AMD HIP device. The hip feature is off unless requested."
 
 [features]

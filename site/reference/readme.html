@@ -739,9 +739,8 @@ Do not guess a path, version or command: read it from the files named below.
      Linux without a GPU (what the Linux CI job runs):
        OJAS_WGPU_ALLOW_CPU_ADAPTER=1 cargo test --workspace --release --no-fail-fast -- --test-threads=1
    Go bindings (the -a flag is required: Go&#39;s cache does not track libgusset.a):
-     cargo build -p ojas-gusset-engine
-     cd go &amp;&amp; PKG_CONFIG_PATH=&#34;$PWD&#34; go test -a -tags gusset_pkgconfig -count=1 -timeout 15m ./...
-     (on Linux use PKG_CONFIG_PATH=&#34;$PWD/linux&#34;)
+     make -C go test
+     (or: cargo build -p ojas-gusset-engine &amp;&amp; cd go &amp;&amp; ./gen-pkgconfig.sh &amp;&amp; PKG_CONFIG_PATH=&#34;$PWD/.pkgconfig/$(uname -s | tr &#39;[:upper:]&#39; &#39;[:lower:]&#39;)-debug&#34; go test -a -tags gusset_pkgconfig -count=1 -timeout 15m ./...)
    Every SKIP line is a test that did not run; count and report them separately.
 
 6. Rules for any change you make afterwards:
@@ -767,12 +766,13 @@ cargo test -p ojas-model --release --no-fail-fast -- --test-threads=1
 # Run the complete workspace test suite in release mode
 cargo test --workspace --release -- --test-threads=1</code></pre></div>
 <h3 id="in-process-go-client-tests">In-Process Go Client Tests <a class="anchor" href="#in-process-go-client-tests" aria-label="Link to this section">#</a></h3>
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code># 1. Build the umbrella Rust static library archive
-cargo build -p ojas-gusset-engine
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code># Quickest path (builds libgusset.a, generates gusset.pc, runs go test -a):
+make -C go test
 
-# 2. Run the Go tests with pkg-config linking against target/debug/libgusset.a
-cd go &amp;&amp; PKG_CONFIG_PATH=&#34;$PWD&#34; go test -a -tags gusset_pkgconfig -count=1 -timeout 15m ./...</code></pre></div>
-<aside class="alert alert-caution"><p class="alert-title">Caution</p><p>The <code>-a</code> flag is <strong>mandatory</strong> when testing Go bindings because Go&#39;s build cache does not monitor changes to <code>libgusset.a</code>. <code>go/gusset.pc</code> links Apple frameworks; on Linux systems use <code>PKG_CONFIG_PATH=&#34;$PWD/linux&#34;</code>.</p>
+# Or run each step explicitly:
+cargo build -p ojas-gusset-engine
+cd go &amp;&amp; ./gen-pkgconfig.sh &amp;&amp; PKG_CONFIG_PATH=&#34;$PWD/.pkgconfig/$(uname -s | tr &#39;[:upper:]&#39; &#39;[:lower:]&#39;)-debug&#34; go test -a -tags gusset_pkgconfig -count=1 -timeout 15m ./...</code></pre></div>
+<aside class="alert alert-caution"><p class="alert-title">Caution</p><p>The <code>-a</code> flag is <strong>mandatory</strong> when testing Go bindings because Go&#39;s build cache does not monitor changes to <code>libgusset.a</code>. <code>go/gen-pkgconfig.sh</code> selects macOS Apple frameworks or Linux glibc libraries automatically.</p>
 </aside>
 <hr>
 <h2 id="documentation--web-directory">Documentation &amp; Web Directory <a class="anchor" href="#documentation--web-directory" aria-label="Link to this section">#</a></h2>

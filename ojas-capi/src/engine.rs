@@ -24,6 +24,17 @@
 //! | 20 DECODER_TRUNCATE | `id: u64, len: u32` | empty |
 //! | 21 DECODER_RESET | `id: u64` | empty |
 //! | 22 DECODER_CLOSE | `id: u64` | empty |
+//! | 23 CONTROL | `subcommand: u32`, path bytes (empty for clear) | empty |
+//! | 24 DECISION_NEW | `{in_features, use_bias?, dropout_p?, weight_decay?, seed?, device?, threads?, budget?, numerics?}` | `id: u64, tensors: u32, budget: u64` |
+//! | 25 DECISION_SCORE | `id: u64, {features}` | `n: u32, logits: [f32; n], probs: [f32; n]` |
+//! | 26 DECISION_BCE_STEP | `id: u64, {features, labels_f32, sample_weights?, pos_weight?, lr?, weight_decay?}` | `step: u64, loss: f32` |
+//! | 27 CALIBRATE_FIT | `{calibrator_kind, logits, labels_u32, ...}` | JSON string |
+//! | 28 CALIBRATE_APPLY | `{calibrator_json, logits}` | `[f32]` probabilities |
+//! | 29 CALIBRATE_REPORT | `{probs, labels_u32, num_bins?, binning?}` | report record |
+//! | 30 THRESHOLD_SOLVE | `{probs, labels_u32, max_selective_risk?, min_coverage?, fp_cost?, fn_cost?, abstain_cost?, max_candidates?}` | `t_low: f32, t_high: f32, coverage: f64, selective_risk: f64, expected_cost: f64` |
+//! | 31 THRESHOLD_EVAL | `{probs, labels_u32, t_low, t_high, fp_cost?, fn_cost?, abstain_cost?}` | evaluation metrics record |
+//! | 32 DPO_OPEN | `id: u64, {lora_enabled?, lora_rank?, lora_alpha?, lora_dropout?, lora_targets?, dpo_beta?, lr?, weight_decay?, seed?}` | empty |
+//! | 33 DPO_STEP | `id: u64, {chosen, rejected, prompt_len}` | `DpoStepMetrics` (64 bytes) |
 //!
 //! A new session's `budget` is the bytes its budget allows: the caller's
 //! `budget` (or the default), or less when the device plan cut it to the
@@ -95,9 +106,34 @@ pub const OP_DECODER_TRUNCATE: u32 = 20;
 pub const OP_DECODER_RESET: u32 = 21;
 /// Close a session's open decoder and release its KV-cache memory.
 pub const OP_DECODER_CLOSE: u32 = 22;
+/// Execute a process-wide control-plane mutation (`set_model_root`,
+/// `set_plugin_root`, `set_cuda_plugin`, `clear_cuda_plugin`) through the
+/// gusset worker pool.
+pub const OP_CONTROL: u32 = 23;
+/// Initialize a new binary decision head session (`ojas_nn::BinaryDecisionHead`).
+pub const OP_DECISION_NEW: u32 = 24;
+/// Forward-score a feature batch through a binary decision session.
+pub const OP_DECISION_SCORE: u32 = 25;
+/// Run one exact BCE-with-logits + AdamW optimizer step on a binary decision session.
+pub const OP_DECISION_BCE_STEP: u32 = 26;
+/// Fit a post-hoc probability calibrator (temperature, Platt, or isotonic).
+pub const OP_CALIBRATE_FIT: u32 = 27;
+/// Apply a serialized post-hoc calibrator to logits.
+pub const OP_CALIBRATE_APPLY: u32 = 28;
+/// Compute ECE, MCE, Brier score, log-loss, and reliability bins.
+pub const OP_CALIBRATE_REPORT: u32 = 29;
+/// Solve an optimal dual-threshold selective-classification policy.
+pub const OP_THRESHOLD_SOLVE: u32 = 30;
+/// Evaluate a dual-threshold selective-classification policy.
+pub const OP_THRESHOLD_EVAL: u32 = 31;
+/// Open a DPO alignment trainer on an existing language-model session with
+/// optional LoRA adapters.
+pub const OP_DPO_OPEN: u32 = 32;
+/// Run one DPO preference-pair optimization step.
+pub const OP_DPO_STEP: u32 = 33;
 
 /// Authoritative list of every opcode installed by [`install_engine`].
-pub const OPCODES: [u32; 20] = [
+pub const OPCODES: [u32; 31] = [
     OP_LOAD,
     OP_GENERATE,
     OP_FREE,
@@ -118,6 +154,17 @@ pub const OPCODES: [u32; 20] = [
     OP_DECODER_TRUNCATE,
     OP_DECODER_RESET,
     OP_DECODER_CLOSE,
+    OP_CONTROL,
+    OP_DECISION_NEW,
+    OP_DECISION_SCORE,
+    OP_DECISION_BCE_STEP,
+    OP_CALIBRATE_FIT,
+    OP_CALIBRATE_APPLY,
+    OP_CALIBRATE_REPORT,
+    OP_THRESHOLD_SOLVE,
+    OP_THRESHOLD_EVAL,
+    OP_DPO_OPEN,
+    OP_DPO_STEP,
 ];
 
 /// Executes or returns install engine.
@@ -166,7 +213,7 @@ pub(crate) fn session_result(session: session::Session) -> Vec<u8> {
 /// Calls that allocate model-sized memory. Under critical memory pressure
 /// they are refused before any work; FREE, SAVE and the queries still run,
 /// so a host can always release memory and checkpoint.
-const ALLOCATING_OPS: [u32; 8] = [
+const ALLOCATING_OPS: [u32; 18] = [
     OP_LOAD,
     OP_NEW,
     OP_TRAIN_OPEN,
@@ -175,6 +222,16 @@ const ALLOCATING_OPS: [u32; 8] = [
     OP_SAMPLE,
     OP_GENERATE,
     OP_DECODER_OPEN,
+    OP_DECISION_NEW,
+    OP_DECISION_SCORE,
+    OP_DECISION_BCE_STEP,
+    OP_CALIBRATE_FIT,
+    OP_CALIBRATE_APPLY,
+    OP_CALIBRATE_REPORT,
+    OP_THRESHOLD_SOLVE,
+    OP_THRESHOLD_EVAL,
+    OP_DPO_OPEN,
+    OP_DPO_STEP,
 ];
 
 /// Refuse `opcode` when it allocates and the kernel reports critical
@@ -232,6 +289,18 @@ fn dispatch_bytes(ctx: &JobContext, input: &[u8]) -> Result<Vec<u8>, String> {
         }
         OP_DECODER_RESET => generate::decoder_reset_request(input, check).map(|()| Vec::new()),
         OP_DECODER_CLOSE => generate::decoder_close_request(input, check).map(|()| Vec::new()),
+        OP_CONTROL => crate::control::control_request(input, check),
+        OP_DECISION_NEW => crate::decision::new_request(input, check).map(session_result),
+        OP_DECISION_SCORE => crate::decision::score_request(input, check),
+        OP_DECISION_BCE_STEP => crate::decision::bce_step_request(input, check)
+            .map(crate::decision::DecisionStepOut::to_bytes),
+        OP_CALIBRATE_FIT => crate::calibrate::fit_request(input, check),
+        OP_CALIBRATE_APPLY => crate::calibrate::apply_request(input, check),
+        OP_CALIBRATE_REPORT => crate::calibrate::report_request(input, check),
+        OP_THRESHOLD_SOLVE => crate::calibrate::threshold_solve_request(input, check),
+        OP_THRESHOLD_EVAL => crate::calibrate::threshold_eval_request(input, check),
+        OP_DPO_OPEN => crate::dpo::open_request(input, check).map(|()| Vec::new()),
+        OP_DPO_STEP => crate::dpo::step_request(input, check),
         other => Err(format!("unknown opcode {other}")),
     }
 }
