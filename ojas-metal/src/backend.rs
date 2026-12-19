@@ -11299,16 +11299,16 @@ mod portable_tests {
     }
 
     #[test]
-    fn non_f32_kv_cache_and_paged_attention_fail_closed_unsupported() {
+    fn native_kv_and_paged_ops_refuse_host_operands_without_fallback() {
         let b = dummy_backend();
         let caps = b.capabilities();
         assert!(
-            !caps.supported_ops.contains(&"paged_kv_cache_write"),
-            "paged_kv_cache_write must not be listed in MetalBackend::capabilities().supported_ops"
+            caps.supported_ops.contains(&"paged_kv_cache_write"),
+            "paged_kv_cache_write runs natively (#278) and must be listed in MetalBackend::capabilities().supported_ops"
         );
         assert!(
-            !caps.supported_ops.contains(&"paged_attention_forward"),
-            "paged_attention_forward must not be listed in MetalBackend::capabilities().supported_ops"
+            caps.supported_ops.contains(&"paged_attention_forward"),
+            "paged_attention_forward runs natively (#278) and must be listed in MetalBackend::capabilities().supported_ops"
         );
 
         let budget = b.budget();
@@ -11320,12 +11320,9 @@ mod portable_tests {
             assert!(
                 matches!(
                     write_res,
-                    Err(OjasError::Unsupported {
-                        op: "kv_cache_write",
-                        ..
-                    })
+                    Err(OjasError::Placement { op: "kv_cache_write", .. })
                 ),
-                "kv_cache_write({cache_dtype:?}) must fail closed with Unsupported, got {write_res:?}"
+                "kv_cache_write({cache_dtype:?}) on host operands must be a Placement refusal (native op, no host fallback), got {write_res:?}"
             );
 
             let k_cache = Tensor::zeros(&[1, 4, 2, 8], cache_dtype, budget).unwrap();
@@ -11334,12 +11331,9 @@ mod portable_tests {
             assert!(
                 matches!(
                     attn_res,
-                    Err(OjasError::Unsupported {
-                        op: "cached_attention_forward",
-                        ..
-                    })
+                    Err(OjasError::Placement { op: "cached_attention_forward", .. })
                 ),
-                "cached_attention_forward({cache_dtype:?}) must fail closed with Unsupported, got {attn_res:?}"
+                "cached_attention_forward({cache_dtype:?}) on host operands must be a Placement refusal (native op, no host fallback), got {attn_res:?}"
             );
         }
 
@@ -11350,12 +11344,9 @@ mod portable_tests {
         assert!(
             matches!(
                 paged_write_res,
-                Err(OjasError::Unsupported {
-                    op: "paged_kv_cache_write",
-                    ..
-                })
+                Err(OjasError::Placement { .. })
             ),
-            "paged_kv_cache_write must fail closed with Unsupported, got {paged_write_res:?}"
+            "paged_kv_cache_write on host operands must be a Placement refusal (native op, no host fallback), got {paged_write_res:?}"
         );
 
         let paged_q = Tensor::zeros(&[1, 2, 8], DType::F32, budget).unwrap();
@@ -11376,12 +11367,9 @@ mod portable_tests {
         assert!(
             matches!(
                 paged_attn_res,
-                Err(OjasError::Unsupported {
-                    op: "paged_attention_forward",
-                    ..
-                })
+                Err(OjasError::Placement { .. })
             ),
-            "paged_attention_forward must fail closed with Unsupported, got {paged_attn_res:?}"
+            "paged_attention_forward on host operands must be a Placement refusal (native op, no host fallback), got {paged_attn_res:?}"
         );
     }
 }
