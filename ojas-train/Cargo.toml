@@ -17,6 +17,7 @@ ojas-io = { version = "0.1.0", path = "../ojas-io" }
 
 [dev-dependencies]
 ojas-cpu = { path = "../ojas-cpu" }
+ojas-nn = { path = "../ojas-nn" }
 
 # The moved Lappi oracle tests live in tests/lappi/ (subdirectories are not
 # auto-discovered); each declares `mod common;`, which resolves beside it.

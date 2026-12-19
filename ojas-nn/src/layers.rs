@@ -3,8 +3,10 @@
 //! deterministically from an explicit `(seed, name)` stream.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 use ojas_autograd::{Tape, Var};
+use ojas_core::step::AdapterMode;
 use ojas_core::{stream_key, Backend, Budget, Conv2dParams, DType, OjasError, Tensor};
 
 use crate::exec::{Eval, Executor};
@@ -35,13 +37,53 @@ fn init_normal(
     Ok(t)
 }
 
-/// Affine layer `y = x @ W^T + b` (or `x @ W^T` when `bias` is `None`).
+/// Low-rank adapter (`scale * (x @ A^T) @ B^T`) attached to a [`Linear`] layer.
+///
+/// Shares an [`Arc<AtomicBool>`] toggle so a parent model can switch all
+/// attached adapters between [`AdapterMode::Enabled`] and
+/// [`AdapterMode::Disabled`] without cloning frozen base weights.
+#[derive(Clone, Debug)]
+pub struct LoraAdapter {
+    /// Down-projection `[rank, in_features]`.
+    pub a: Parameter,
+    /// Up-projection `[out_features, rank]`, zero-initialized so the initial
+    /// adapter delta is identically zero.
+    pub b: Parameter,
+    /// Adapter rank (`>= 1`).
+    pub rank: usize,
+    /// Scaling numerator (`alpha > 0`).
+    pub alpha: f32,
+    /// Effective scale `alpha / rank as f32`.
+    pub scale: f32,
+    enabled: Arc<AtomicBool>,
+}
+
+impl LoraAdapter {
+    /// Whether this adapter branch is currently active during forward passes.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    /// Enable or disable this adapter branch.
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Set this adapter branch from an [`AdapterMode`].
+    pub fn set_adapter_mode(&self, mode: AdapterMode) {
+        self.set_enabled(matches!(mode, AdapterMode::Enabled));
+    }
+}
+
+/// Affine layer `y = x @ W^T + b` (or `x @ W^T` when `bias` is `None`),
+/// with an optional toggleable [`LoraAdapter`].
 #[derive(Clone, Debug)]
 pub struct Linear {
     /// Weight (`weight`).
     pub weight: Parameter,
     /// Bias (`bias`).
     pub bias: Option<Parameter>,
+    lora: Option<LoraAdapter>,
 }
 
 impl Linear {
@@ -77,19 +119,101 @@ impl Linear {
         } else {
             None
         };
-        Ok(Self { weight, bias })
+        Ok(Self {
+            weight,
+            bias,
+            lora: None,
+        })
+    }
+
+    /// Borrow the attached [`LoraAdapter`], if any.
+    pub fn lora(&self) -> Option<&LoraAdapter> {
+        self.lora.as_ref()
+    }
+
+    /// Attach a trainable [`LoraAdapter`] to this linear projection without
+    /// cloning its base `weight` or `bias`.
+    ///
+    /// Registers `{prefix}.lora_a.weight` (`[rank, in_features]`, initialized
+    /// from `N(0, 1 / sqrt(in_features))`) and `{prefix}.lora_b.weight`
+    /// (`[out_features, rank]`, initialized to zeros) in `store`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attach_lora(
+        &mut self,
+        prefix: &str,
+        rank: usize,
+        alpha: f32,
+        seed: u64,
+        enabled: Arc<AtomicBool>,
+        budget: &Budget,
+        store: &mut ParamStore,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "Linear::attach_lora";
+        if self.lora.is_some() {
+            return Err(OjasError::OutOfRange {
+                op: OP,
+                detail: format!("{prefix}: LoRA adapter is already attached"),
+            });
+        }
+        if rank == 0 {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: format!("{prefix}: LoRA rank must be > 0"),
+            });
+        }
+        if !(alpha.is_finite() && alpha > 0.0) {
+            return Err(OjasError::OutOfRange {
+                op: OP,
+                detail: format!("{prefix}: LoRA alpha ({alpha}) must be finite and > 0"),
+            });
+        }
+        let shape = self.weight.shape();
+        let &[out_features, in_features] = shape.as_slice() else {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: format!("{prefix}: expected 2D weight, got {shape:?}"),
+            });
+        };
+        let a_name = format!("{prefix}.lora_a.weight");
+        let b_name = format!("{prefix}.lora_b.weight");
+        let std = (1.0f64 / (in_features as f64).sqrt()) as f32;
+        let a_tensor = init_normal(&[rank, in_features], std, seed, &a_name, budget)?;
+        let b_tensor = Tensor::zeros(&[out_features, rank], DType::F32, budget)?;
+        let a = store.register(a_name, a_tensor)?;
+        let b = store.register(b_name, b_tensor)?;
+        let scale = (f64::from(alpha) / (rank as f64)) as f32;
+        self.lora = Some(LoraAdapter {
+            a,
+            b,
+            rank,
+            alpha,
+            scale,
+            enabled,
+        });
+        Ok(())
     }
 }
 
 impl Module for Linear {
     fn forward<E: Executor>(&self, exec: &mut E, input: E::Value) -> Result<E::Value, OjasError> {
         let w = exec.param(&self.weight)?;
-        if let Some(ref b) = self.bias {
+        let base = if let Some(ref b) = self.bias {
             let bv = exec.param(b)?;
-            exec.linear_bias(&input, &w, &bv)
+            exec.linear_bias(&input, &w, &bv)?
         } else {
-            exec.linear(&input, &w)
+            exec.linear(&input, &w)?
+        };
+        if let Some(ref lora) = self.lora {
+            if lora.is_enabled() {
+                let a = exec.param(&lora.a)?;
+                let b = exec.param(&lora.b)?;
+                let h = exec.linear(&input, &a)?;
+                let delta = exec.linear(&h, &b)?;
+                let scaled = exec.scale(&delta, lora.scale)?;
+                return exec.add(&base, &scaled);
+            }
         }
+        Ok(base)
     }
 }
 

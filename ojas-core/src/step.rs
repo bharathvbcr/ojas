@@ -193,6 +193,74 @@ pub enum AdapterMode {
     Disabled,
 }
 
+/// One DPO preference pair submitted for on-device loss and gradient accumulation
+/// ([`StepProvider::accumulate_preference_pair`]).
+#[derive(Debug, Clone, Copy)]
+pub struct PreferencePairJob<'a> {
+    /// Chosen completion sequence and supervised response token positions.
+    pub chosen: SequenceJob<'a>,
+    /// Rejected completion sequence and supervised response token positions.
+    pub rejected: SequenceJob<'a>,
+    /// Positive finite DPO inverse-temperature `beta > 0`.
+    pub beta: f64,
+    /// Number of preference pairs accumulated per optimizer step (`>= 1`).
+    pub accum: usize,
+    /// Optional cached frozen-reference completion log-probabilities `(chosen, rejected)`.
+    pub cached_ref_logps: Option<(f64, f64)>,
+}
+
+impl PreferencePairJob<'_> {
+    /// Validate chosen/rejected jobs, `beta`, `accum`, and optional cached reference log-probs.
+    pub fn validate(&self, vocab: usize) -> Result<(), StepError> {
+        self.chosen.validate(vocab)?;
+        self.rejected.validate(vocab)?;
+        if !self.chosen.hidden_at.is_empty() || !self.rejected.hidden_at.is_empty() {
+            return Err(StepError::Contract(
+                "preference pair jobs do not accept hidden_at positions".into(),
+            ));
+        }
+        if !(self.beta.is_finite() && self.beta > 0.0) {
+            return Err(StepError::Contract(format!(
+                "preference pair beta must be finite and > 0, got {}",
+                self.beta
+            )));
+        }
+        if self.accum == 0 {
+            return Err(StepError::Contract(
+                "preference pair accum must be at least 1".into(),
+            ));
+        }
+        if let Some((rc, rr)) = self.cached_ref_logps {
+            if !rc.is_finite() || !rr.is_finite() {
+                return Err(StepError::Contract(format!(
+                    "cached reference log-probabilities ({rc}, {rr}) must be finite"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Host summary returned by [`StepProvider::finish_preference_step`] for each
+/// preference pair accumulated since the last step boundary.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PreferencePairReport {
+    /// DPO pair loss `softplus(-margin)`.
+    pub loss: f64,
+    /// DPO log-ratio margin `reward_chosen - reward_rejected`.
+    pub margin: f64,
+    /// Implicit chosen reward `beta * (policy_chosen_logp - ref_chosen_logp)`.
+    pub reward_chosen: f64,
+    /// Implicit rejected reward `beta * (policy_rejected_logp - ref_rejected_logp)`.
+    pub reward_rejected: f64,
+    /// Frozen-reference chosen completion log-probability.
+    pub ref_chosen_logp: f64,
+    /// Frozen-reference rejected completion log-probability.
+    pub ref_rejected_logp: f64,
+    /// Number of adapter-disabled reference forward passes executed for this pair (`0` or `2`).
+    pub ref_forward_passes: u64,
+}
+
 impl SequenceJob<'_> {
     /// The checks every provider needs before it runs anything: lengths agree, positions are in
     /// range, the row positions and the outside loss's positions are each distinct, the scale is
@@ -586,6 +654,39 @@ pub trait StepProvider {
         ))
     }
 
+    /// Whether [`Self::accumulate_preference_pair`] and [`Self::finish_preference_step`]
+    /// are supported on this provider.
+    fn supports_device_dpo(&self) -> bool {
+        false
+    }
+
+    /// Queue one DPO preference pair on device — reference log-probs (or cached
+    /// reuse), policy log-probs, native `softplus` / `sigmoid` DPO loss & weight,
+    /// and sequential single-sequence chosen and rejected backward passes into
+    /// the gradient bank — without synchronizing or reading back to the host.
+    ///
+    /// Call [`Self::finish_preference_step`] once after all pairs in the
+    /// accumulation window have been queued to synchronize and retrieve per-pair
+    /// [`PreferencePairReport`] metrics.
+    fn accumulate_preference_pair(
+        &mut self,
+        _pair: &PreferencePairJob<'_>,
+        _mode: BankMode,
+    ) -> Result<(), StepError> {
+        Err(StepError::Unsupported(
+            "this provider does not support on-device preference-pair accumulation".into(),
+        ))
+    }
+
+    /// Synchronize once at the end of a preference-pair accumulation window and
+    /// drain the per-pair [`PreferencePairReport`] values queued by
+    /// [`Self::accumulate_preference_pair`].
+    fn finish_preference_step(&mut self) -> Result<Vec<PreferencePairReport>, StepError> {
+        Err(StepError::Unsupported(
+            "this provider does not support on-device preference-pair accumulation".into(),
+        ))
+    }
+
     /// Whether [`Self::accumulate_packed`] is supported on this provider.
     fn supports_packed(&self) -> bool {
         false
@@ -711,6 +812,186 @@ pub trait StepProvider {
         _context: &CheckpointContext,
     ) -> Result<(), StepError> {
         self.load_state(dir)
+    }
+}
+
+/// A model a training loop can drive with an arbitrary batch payload `B`.
+///
+/// Unlike [`StepProvider`], this contract imposes no language-model abstractions
+/// (`SequenceJob`, `vocab_size`, `hidden_size`, or `HiddenGrad`) on vision,
+/// regression, or other custom architectures. Existing [`StepProvider`]
+/// implementations interoperate via [`SequenceProviderAdapter`].
+pub trait BatchStepProvider<B: ?Sized> {
+    /// Every parameter-table entry, in the provider's fixed order, frozen ones
+    /// included ([`ParamSpec::trainable`]).
+    fn parameters(&self) -> &[ParamSpec];
+
+    /// Forward and backward one batch into the gradient bank. Returns the
+    /// micro-batch's scalar loss.
+    fn accumulate(&mut self, batch: &B, mode: BankMode) -> Result<f64, StepError>;
+
+    /// Sum of squares of every gradient in the bank (f64).
+    fn grad_sq_norm(&mut self) -> Result<f64, StepError>;
+
+    /// Whether [`BatchStepProvider::adamw_step`] honours an `lr_scale` other
+    /// than `1.0`. Defaults to `false`.
+    fn supports_lr_scale(&self) -> bool {
+        false
+    }
+
+    /// One AdamW update of every trainable parameter from the bank; `step` is
+    /// the 1-based count it makes.
+    fn adamw_step(
+        &mut self,
+        hyper: &AdamWConfig,
+        step: u64,
+        lr_scale: &[f64],
+        weight_decay: &[f64],
+    ) -> Result<(), StepError>;
+
+    /// Optimizer steps taken so far.
+    fn step_count(&self) -> u64;
+
+    /// Every trainable parameter's current value, f32, row-major in its
+    /// [`ParamSpec::shape`], in [`BatchStepProvider::parameters`] order
+    /// (frozen entries skipped).
+    fn read_parameters(&mut self) -> Result<Vec<Vec<f32>>, StepError>;
+
+    /// Short description of the model and backend for the ledger.
+    fn describe(&self) -> String {
+        "custom model".to_owned()
+    }
+
+    /// Write parameters, moments, and step count under `dir`.
+    fn save_state(&mut self, _dir: &Path) -> Result<Vec<PathBuf>, StepError> {
+        Err(StepError::Unsupported(
+            "this provider does not implement standalone save_state".into(),
+        ))
+    }
+
+    /// Restore what [`BatchStepProvider::save_state`] wrote.
+    fn load_state(&mut self, _dir: &Path) -> Result<(), StepError> {
+        Err(StepError::Unsupported(
+            "this provider does not implement standalone load_state".into(),
+        ))
+    }
+
+    /// [`BatchStepProvider::save_state`] with the loop's [`CheckpointContext`].
+    fn save_state_with(
+        &mut self,
+        dir: &Path,
+        _context: &CheckpointContext,
+    ) -> Result<Vec<PathBuf>, StepError> {
+        self.save_state(dir)
+    }
+
+    /// [`BatchStepProvider::save_state_with`], returning each written file paired with an optional
+    /// precomputed lowercase-hex SHA-256 digest of its on-disk bytes.
+    fn save_state_with_digests(
+        &mut self,
+        dir: &Path,
+        context: &CheckpointContext,
+    ) -> Result<Vec<(PathBuf, Option<String>)>, StepError> {
+        Ok(self
+            .save_state_with(dir, context)?
+            .into_iter()
+            .map(|p| (p, None))
+            .collect())
+    }
+
+    /// [`BatchStepProvider::load_state`] with the loop's [`CheckpointContext`].
+    fn load_state_with(
+        &mut self,
+        dir: &Path,
+        _context: &CheckpointContext,
+    ) -> Result<(), StepError> {
+        self.load_state(dir)
+    }
+}
+
+/// Compatibility adapter exposing any [`StepProvider`] as a
+/// [`BatchStepProvider`] over [`SequenceJob`] batches (with no external hidden
+/// callback).
+pub struct SequenceProviderAdapter<P>(pub P);
+
+impl<P> SequenceProviderAdapter<P> {
+    /// Consume the adapter and return the wrapped [`StepProvider`].
+    pub fn into_inner(self) -> P {
+        self.0
+    }
+
+    /// Shared reference to the wrapped [`StepProvider`].
+    pub fn inner(&self) -> &P {
+        &self.0
+    }
+
+    /// Mutable reference to the wrapped [`StepProvider`].
+    pub fn inner_mut(&mut self) -> &mut P {
+        &mut self.0
+    }
+}
+
+impl<P: StepProvider> BatchStepProvider<SequenceJob<'_>> for SequenceProviderAdapter<P> {
+    fn parameters(&self) -> &[ParamSpec] {
+        self.0.parameters()
+    }
+
+    fn accumulate(&mut self, batch: &SequenceJob<'_>, mode: BankMode) -> Result<f64, StepError> {
+        self.0.accumulate(batch, mode, None)
+    }
+
+    fn grad_sq_norm(&mut self) -> Result<f64, StepError> {
+        self.0.grad_sq_norm()
+    }
+
+    fn supports_lr_scale(&self) -> bool {
+        self.0.supports_lr_scale()
+    }
+
+    fn adamw_step(
+        &mut self,
+        hyper: &AdamWConfig,
+        step: u64,
+        lr_scale: &[f64],
+        weight_decay: &[f64],
+    ) -> Result<(), StepError> {
+        self.0.adamw_step(hyper, step, lr_scale, weight_decay)
+    }
+
+    fn step_count(&self) -> u64 {
+        self.0.step_count()
+    }
+
+    fn read_parameters(&mut self) -> Result<Vec<Vec<f32>>, StepError> {
+        self.0.read_parameters()
+    }
+
+    fn describe(&self) -> String {
+        self.0.describe()
+    }
+
+    fn save_state(&mut self, dir: &Path) -> Result<Vec<PathBuf>, StepError> {
+        self.0.save_state(dir)
+    }
+
+    fn load_state(&mut self, dir: &Path) -> Result<(), StepError> {
+        self.0.load_state(dir)
+    }
+
+    fn save_state_with(
+        &mut self,
+        dir: &Path,
+        context: &CheckpointContext,
+    ) -> Result<Vec<PathBuf>, StepError> {
+        self.0.save_state_with(dir, context)
+    }
+
+    fn load_state_with(
+        &mut self,
+        dir: &Path,
+        context: &CheckpointContext,
+    ) -> Result<(), StepError> {
+        self.0.load_state_with(dir, context)
     }
 }
 
