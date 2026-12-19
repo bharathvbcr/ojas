@@ -8,8 +8,8 @@
 //!   `reduce_sum`, `reduce_mean`, `softmax` (forward and backward).
 
 use crate::ir::{
-    binary, check_finite, f32_lit, let_bool, let_f32, let_wide, load, nan_f32, narrow, param,
-    param_f32, param_u32, read_f32, select, store, unary, var, wide_lit, widen, write_f32,
+    binary, check_finite, check_range, f32_lit, let_bool, let_f32, let_wide, load, nan_f32, narrow,
+    param, param_f32, param_u32, read_f32, select, store, unary, var, wide_lit, widen, write_f32,
     BinaryOp, BroadcastOp, Expr, KernelKind, KernelSpec, ReduceKind, ScaledLossKind, TargetMask,
     UnaryOp,
 };
@@ -585,17 +585,26 @@ pub fn shared_specs() -> Vec<KernelSpec> {
                         binary(
                             And,
                             binary(
-                                And,
-                                binary(Ge, var("p"), f32_lit(0.0)),
-                                binary(Le, var("p"), f32_lit(1.0)),
+                                Or,
+                                unary(Not, unary(IsFinite, var("p"))),
+                                binary(
+                                    And,
+                                    binary(Ge, var("p"), f32_lit(0.0)),
+                                    binary(Le, var("p"), f32_lit(1.0)),
+                                ),
                             ),
                             binary(
-                                And,
-                                binary(Ge, var("t"), f32_lit(0.0)),
-                                binary(Le, var("t"), f32_lit(1.0)),
+                                Or,
+                                unary(Not, unary(IsFinite, var("t"))),
+                                binary(
+                                    And,
+                                    binary(Ge, var("t"), f32_lit(0.0)),
+                                    binary(Le, var("t"), f32_lit(1.0)),
+                                ),
                             ),
                         ),
                     ),
+                    check_range(var("dom_ok")),
                     let_f32(
                         "term1",
                         select(
@@ -628,7 +637,7 @@ pub fn shared_specs() -> Vec<KernelSpec> {
                 term: select(
                     var("dom_ok"),
                     unary(Neg, binary(Add, var("term1"), var("term2"))),
-                    nan_f32(),
+                    f32_lit(0.0),
                 ),
             },
             targets: TargetMask::ALL,
@@ -651,31 +660,52 @@ pub fn shared_specs() -> Vec<KernelSpec> {
                         binary(
                             And,
                             binary(
-                                And,
-                                binary(Gt, var("p"), f32_lit(0.0)),
-                                binary(Lt, var("p"), f32_lit(1.0)),
+                                Or,
+                                unary(Not, unary(IsFinite, var("p"))),
+                                binary(
+                                    And,
+                                    binary(Ge, var("p"), f32_lit(0.0)),
+                                    binary(Le, var("p"), f32_lit(1.0)),
+                                ),
                             ),
                             binary(
-                                And,
-                                binary(Ge, var("t"), f32_lit(0.0)),
-                                binary(Le, var("t"), f32_lit(1.0)),
+                                Or,
+                                unary(Not, unary(IsFinite, var("t"))),
+                                binary(
+                                    And,
+                                    binary(Ge, var("t"), f32_lit(0.0)),
+                                    binary(Le, var("t"), f32_lit(1.0)),
+                                ),
                             ),
+                        ),
+                    ),
+                    check_range(var("dom_ok")),
+                    let_bool(
+                        "in_open",
+                        binary(
+                            And,
+                            binary(Gt, var("p"), f32_lit(0.0)),
+                            binary(Lt, var("p"), f32_lit(1.0)),
                         ),
                     ),
                     let_f32(
                         "dx",
                         select(
                             var("dom_ok"),
-                            binary(
-                                Mul,
+                            select(
+                                var("in_open"),
                                 binary(
-                                    Div,
-                                    binary(Sub, var("p"), var("t")),
-                                    binary(Mul, var("p"), binary(Sub, f32_lit(1.0), var("p"))),
+                                    Mul,
+                                    binary(
+                                        Div,
+                                        binary(Sub, var("p"), var("t")),
+                                        binary(Mul, var("p"), binary(Sub, f32_lit(1.0), var("p"))),
+                                    ),
+                                    param("inv_n"),
                                 ),
-                                param("inv_n"),
+                                nan_f32(),
                             ),
-                            nan_f32(),
+                            f32_lit(0.0),
                         ),
                     ),
                     store("y0", var("dx")),
@@ -697,12 +727,19 @@ pub fn shared_specs() -> Vec<KernelSpec> {
                     check_finite(var("x")),
                     check_finite(var("t")),
                     let_f32("mx", binary(Max, var("x"), f32_lit(0.0))),
-                    let_f32("ax", unary(Abs, var("x"))),
+                    let_f32("u", unary(Exp, unary(Neg, unary(Abs, var("x"))))),
+                    let_f32("s", binary(Add, f32_lit(1.0), var("u"))),
+                    let_f32("d", binary(Sub, var("s"), f32_lit(1.0))),
                     let_f32(
                         "l1p",
-                        unary(
-                            Log,
-                            binary(Add, f32_lit(1.0), unary(Exp, unary(Neg, var("ax")))),
+                        select(
+                            binary(Lt, var("u"), f32_lit(1.0e-4)),
+                            binary(
+                                Mul,
+                                var("u"),
+                                binary(Sub, f32_lit(1.0), binary(Mul, f32_lit(0.5), var("u"))),
+                            ),
+                            binary(Mul, var("u"), binary(Div, unary(Log, var("s")), var("d"))),
                         ),
                     ),
                 ],
@@ -836,15 +873,16 @@ pub fn shared_specs() -> Vec<KernelSpec> {
                     let_f32("q", load("x1")),
                     check_finite(var("lp")),
                     check_finite(var("q")),
+                    check_range(binary(
+                        Or,
+                        unary(Not, unary(IsFinite, var("q"))),
+                        binary(Ge, var("q"), f32_lit(0.0)),
+                    )),
                 ],
                 term: select(
-                    binary(Lt, var("q"), f32_lit(0.0)),
-                    nan_f32(),
-                    select(
-                        binary(Eq, var("q"), f32_lit(0.0)),
-                        f32_lit(0.0),
-                        binary(Mul, var("q"), binary(Sub, unary(Log, var("q")), var("lp"))),
-                    ),
+                    binary(Le, var("q"), f32_lit(0.0)),
+                    f32_lit(0.0),
+                    binary(Mul, var("q"), binary(Sub, unary(Log, var("q")), var("lp"))),
                 ),
             },
             targets: TargetMask::ALL,
@@ -862,16 +900,17 @@ pub fn shared_specs() -> Vec<KernelSpec> {
                     let_f32("q", load("x1")),
                     check_finite(var("lp")),
                     check_finite(var("q")),
+                    check_range(binary(
+                        Or,
+                        unary(Not, unary(IsFinite, var("q"))),
+                        binary(Ge, var("q"), f32_lit(0.0)),
+                    )),
                     let_f32(
                         "dx",
                         select(
-                            binary(Lt, var("q"), f32_lit(0.0)),
-                            nan_f32(),
-                            select(
-                                binary(Eq, var("q"), f32_lit(0.0)),
-                                f32_lit(0.0),
-                                binary(Mul, unary(Neg, var("q")), param("inv_n")),
-                            ),
+                            binary(Le, var("q"), f32_lit(0.0)),
+                            f32_lit(0.0),
+                            binary(Mul, unary(Neg, var("q")), param("inv_n")),
                         ),
                     ),
                     store("y0", var("dx")),

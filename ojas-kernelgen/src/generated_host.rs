@@ -992,10 +992,11 @@ pub fn host_bce_loss_fwd(
         let t: f32 = x1[i];
         if !(p).is_finite() { fault = true; }
         if !(t).is_finite() { fault = true; }
-        let dom_ok: bool = (((p >= 0.0f32) && (p <= 1.0f32)) && ((t >= 0.0f32) && (t <= 1.0f32)));
+        let dom_ok: bool = (((!((p).is_finite())) || ((p >= 0.0f32) && (p <= 1.0f32))) && ((!((t).is_finite())) || ((t >= 0.0f32) && (t <= 1.0f32))));
+        if !(dom_ok) { fault = true; }
         let term1: f32 = (if (t == 0.0f32) { 0.0f32 } else { (if (p == 0.0f32) { f32::NAN } else { (t * (p).ln()) }) });
         let term2: f32 = (if (t == 1.0f32) { 0.0f32 } else { (if (p == 1.0f32) { f32::NAN } else { ((1.0f32 - t) * ((1.0f32 - p)).ln()) }) });
-        let t_val: f32 = (if dom_ok { (-((term1 + term2))) } else { f32::NAN });
+        let t_val: f32 = (if dom_ok { (-((term1 + term2))) } else { 0.0f32 });
         if !t_val.is_finite() { fault = true; }
         sum += f64::from(t_val);
     }
@@ -1019,8 +1020,10 @@ pub fn host_bce_loss_bwd(
         let t: f32 = x1[i];
         if !(p).is_finite() { fault = true; }
         if !(t).is_finite() { fault = true; }
-        let dom_ok: bool = (((p > 0.0f32) && (p < 1.0f32)) && ((t >= 0.0f32) && (t <= 1.0f32)));
-        let dx: f32 = (if dom_ok { (((p - t) / (p * (1.0f32 - p))) * p_inv_n) } else { f32::NAN });
+        let dom_ok: bool = (((!((p).is_finite())) || ((p >= 0.0f32) && (p <= 1.0f32))) && ((!((t).is_finite())) || ((t >= 0.0f32) && (t <= 1.0f32))));
+        if !(dom_ok) { fault = true; }
+        let in_open: bool = ((p > 0.0f32) && (p < 1.0f32));
+        let dx: f32 = (if dom_ok { (if in_open { (((p - t) / (p * (1.0f32 - p))) * p_inv_n) } else { f32::NAN }) } else { 0.0f32 });
         let _y0_v: f32 = dx;
         if !_y0_v.is_finite() { fault = true; }
         y0[i] = _y0_v;
@@ -1043,8 +1046,10 @@ pub fn host_bce_with_logits_fwd(
         if !(x).is_finite() { fault = true; }
         if !(t).is_finite() { fault = true; }
         let mx: f32 = (x).max(0.0f32);
-        let ax: f32 = (x).abs();
-        let l1p: f32 = ((1.0f32 + ((-(ax))).exp())).ln();
+        let u: f32 = ((-((x).abs()))).exp();
+        let s: f32 = (1.0f32 + u);
+        let d: f32 = (s - 1.0f32);
+        let l1p: f32 = (if (u < 0.0001f32) { (u * (1.0f32 - (0.5f32 * u))) } else { (u * ((s).ln() / d)) });
         let t_val: f32 = ((mx - (x * t)) + l1p);
         if !t_val.is_finite() { fault = true; }
         sum += f64::from(t_val);
@@ -1108,11 +1113,11 @@ if w_v < 0.0 { dom_ok = false; }
 }
 let p = x0[i]; let t = x1[i];
 if !p.is_finite() || !t.is_finite() { fault = true; }
-let pt_ok = dom_ok && (0.0..=1.0).contains(&p) && (0.0..=1.0).contains(&t);
+if (p.is_finite() && !(0.0..=1.0).contains(&p)) || (t.is_finite() && !(0.0..=1.0).contains(&t)) { dom_ok = false; }
 let td = f64::from(t);
 let term1 = if t == 0.0 || pw_v == 0.0 { 0.0 } else if p == 0.0 { f64::NAN } else { f64::from(pw_v) * td * f64::from(p).ln() };
 let term2 = if t == 1.0 { 0.0 } else if p == 1.0 { f64::NAN } else { (1.0 - td) * (-f64::from(p)).ln_1p() };
-let loss_d = if pt_ok { -f64::from(w_v) * (term1 + term2) } else { f64::NAN };
+let loss_d = if dom_ok { -f64::from(w_v) * (term1 + term2) } else { f64::NAN };
 if mode == 2 {
 let v = if active { loss_d as f32 } else if dom_ok { 0.0 } else { f32::NAN };
 if !v.is_finite() { fault = true; }
@@ -1188,11 +1193,12 @@ f64::from(gv)
 };
 let p = x0[i]; let t = x1[i];
 if !p.is_finite() || !t.is_finite() { fault = true; }
-let pt_ok = dom_ok && p > 0.0 && p < 1.0 && (0.0..=1.0).contains(&t);
+if (p.is_finite() && !(0.0..=1.0).contains(&p)) || (t.is_finite() && !(0.0..=1.0).contains(&t)) { dom_ok = false; }
+let in_open = p > 0.0 && p < 1.0;
 let pd = f64::from(p); let td = f64::from(t);
 let num = (1.0 - td) * pd - f64::from(pw_v) * td * (1.0 - pd);
 let den = pd * (1.0 - pd);
-let d_i = if pt_ok { num / den } else { f64::NAN };
+let d_i = if dom_ok && in_open { num / den } else { f64::NAN };
 let out_v = if active { (d_i * f64::from(w_v) * g_v * scale) as f32 } else if dom_ok { 0.0 } else { f32::NAN };
 if !out_v.is_finite() { fault = true; }
 dx[i] = out_v;
@@ -1232,10 +1238,10 @@ if w_v < 0.0 { dom_ok = false; }
 let x = x0[i]; let t = x1[i];
 if !x.is_finite() || !t.is_finite() { fault = true; }
 let xd = f64::from(x); let td = f64::from(t);
-let max_neg_x = (-xd).max(0.0);
-let log_term = max_neg_x + (-xd.abs()).exp().ln_1p();
+let l1p = (-xd.abs()).exp().ln_1p();
+let base = if xd >= 0.0 { (1.0 - td) * xd } else { -f64::from(pw_v) * td * xd };
 let log_weight = 1.0 + (f64::from(pw_v) - 1.0) * td;
-let loss_d = if dom_ok { f64::from(w_v) * ((1.0 - td) * xd + log_weight * log_term) } else { f64::NAN };
+let loss_d = if dom_ok { f64::from(w_v) * (base + log_weight * l1p) } else { f64::NAN };
 if mode == 2 {
 let v = if active { loss_d as f32 } else if dom_ok { 0.0 } else { f32::NAN };
 if !v.is_finite() { fault = true; }
@@ -1335,7 +1341,8 @@ pub fn host_kl_div_fwd(
         let q: f32 = x1[i];
         if !(lp).is_finite() { fault = true; }
         if !(q).is_finite() { fault = true; }
-        let t_val: f32 = (if (q < 0.0f32) { f32::NAN } else { (if (q == 0.0f32) { 0.0f32 } else { (q * ((q).ln() - lp)) }) });
+        if !(((!((q).is_finite())) || (q >= 0.0f32))) { fault = true; }
+        let t_val: f32 = (if (q <= 0.0f32) { 0.0f32 } else { (q * ((q).ln() - lp)) });
         if !t_val.is_finite() { fault = true; }
         sum += f64::from(t_val);
     }
@@ -1359,7 +1366,8 @@ pub fn host_kl_div_bwd(
         let q: f32 = x1[i];
         if !(lp).is_finite() { fault = true; }
         if !(q).is_finite() { fault = true; }
-        let dx: f32 = (if (q < 0.0f32) { f32::NAN } else { (if (q == 0.0f32) { 0.0f32 } else { ((-(q)) * p_inv_n) }) });
+        if !(((!((q).is_finite())) || (q >= 0.0f32))) { fault = true; }
+        let dx: f32 = (if (q <= 0.0f32) { 0.0f32 } else { ((-(q)) * p_inv_n) });
         let _y0_v: f32 = dx;
         if !_y0_v.is_finite() { fault = true; }
         y0[i] = _y0_v;

@@ -371,3 +371,404 @@ fn regression_losses_true_overflow_and_nan_raise_non_finite_on_wgpu() {
         g.mse_loss_backward(&p, &t).unwrap()
     });
 }
+
+#[test]
+fn bce_with_logits_sterbenz_tail_matches_cpu_on_wgpu() {
+    use ojas_core::{BceOpts, LossReduction};
+
+    let g = fresh_wgpu();
+    let c = CpuBackend::new(Budget::new(1 << 24));
+    let b = Budget::new(1 << 24);
+
+    for &x in &[-17.0f32, -25.0, -40.0, -80.0] {
+        let hx = Tensor::from_f32(&[x], &[1], &b).unwrap();
+        let ht = Tensor::from_f32(&[0.0], &[1], &b).unwrap();
+        let (dx, dt) = (g.upload(&hx).unwrap(), g.upload(&ht).unwrap());
+
+        let cpu_val = c
+            .bce_with_logits_forward(&hx, &ht)
+            .unwrap()
+            .to_f32_vec()
+            .unwrap()[0];
+        let gpu_val = g
+            .download(&g.bce_with_logits_forward(&dx, &dt).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap()[0];
+        assert!(
+            gpu_val > 0.0 && gpu_val.is_finite(),
+            "wgpu bce_with_logits({x}) must stay positive and finite, got {gpu_val:e} (cpu={cpu_val:e})"
+        );
+        let rel = (gpu_val - cpu_val).abs() / cpu_val.abs();
+        assert!(
+            rel <= 1e-5,
+            "wgpu bce_with_logits({x}): gpu={gpu_val:e} vs cpu={cpu_val:e} (rel={rel:e})"
+        );
+
+        for reduction in [LossReduction::Mean, LossReduction::Sum, LossReduction::None] {
+            let opts = BceOpts {
+                reduction,
+                ..BceOpts::default()
+            };
+            let cpu_o = c
+                .bce_with_logits_with_opts_forward(&hx, &ht, opts)
+                .unwrap()
+                .to_f32_vec()
+                .unwrap()[0];
+            let gpu_o = g
+                .download(&g.bce_with_logits_with_opts_forward(&dx, &dt, opts).unwrap())
+                .unwrap()
+                .to_f32_vec()
+                .unwrap()[0];
+            assert!(
+                gpu_o > 0.0 && gpu_o.is_finite(),
+                "wgpu bce_with_logits_with_opts({x}, {reduction:?}) must stay positive, got {gpu_o:e}"
+            );
+            let rel_o = (gpu_o - cpu_o).abs() / cpu_o.abs();
+            assert!(
+                rel_o <= 1e-5,
+                "wgpu bce_with_logits_with_opts({x}, {reduction:?}): gpu={gpu_o:e} vs cpu={cpu_o:e} (rel={rel_o:e})"
+            );
+        }
+    }
+}
+
+#[test]
+fn large_finite_mean_reductions_do_not_overflow_stage1_on_wgpu() {
+    use ojas_core::{BceOpts, LossReduction};
+
+    let g = fresh_wgpu();
+    let c = CpuBackend::new(Budget::new(1 << 26));
+    let b = Budget::new(1 << 26);
+
+    // 1. BCE-with-logits Mean: 16 elements each ~2e38 => chunk sum = 3.2e39 > f32::MAX,
+    //    but the mean is ~2e38 (strictly finite in f32).
+    let n = 16usize;
+    let hx = Tensor::from_f32(&vec![2.0e38f32; n], &[n], &b).unwrap();
+    let ht = Tensor::from_f32(&vec![0.0f32; n], &[n], &b).unwrap();
+    let (dx, dt) = (g.upload(&hx).unwrap(), g.upload(&ht).unwrap());
+
+    let cpu_bwl = c
+        .bce_with_logits_forward(&hx, &ht)
+        .unwrap()
+        .to_f32_vec()
+        .unwrap()[0];
+    let gpu_bwl = g
+        .download(&g.bce_with_logits_forward(&dx, &dt).unwrap())
+        .unwrap()
+        .to_f32_vec()
+        .unwrap()[0];
+    let rel = (gpu_bwl - cpu_bwl).abs() / cpu_bwl.abs();
+    assert!(
+        gpu_bwl.is_finite() && rel <= 1e-5,
+        "bce_with_logits stage1 overflow avoidance: gpu={gpu_bwl:e}, cpu={cpu_bwl:e} (rel={rel:e})"
+    );
+
+    // Same test through bce_with_logits_with_opts_forward (Mean with mask).
+    let hm = Tensor::from_f32(&vec![1.0f32; n], &[n], &b).unwrap();
+    let dm = g.upload(&hm).unwrap();
+    let cpu_opts = c
+        .bce_with_logits_with_opts_forward(
+            &hx,
+            &ht,
+            BceOpts {
+                mask: Some(&hm),
+                reduction: LossReduction::Mean,
+                ..BceOpts::default()
+            },
+        )
+        .unwrap()
+        .to_f32_vec()
+        .unwrap()[0];
+    let gpu_opts = g
+        .download(
+            &g.bce_with_logits_with_opts_forward(
+                &dx,
+                &dt,
+                BceOpts {
+                    mask: Some(&dm),
+                    reduction: LossReduction::Mean,
+                    ..BceOpts::default()
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .to_f32_vec()
+        .unwrap()[0];
+    let rel_opts = (gpu_opts - cpu_opts).abs() / cpu_opts.abs();
+    assert!(
+        gpu_opts.is_finite() && rel_opts <= 1e-5,
+        "bce_with_logits_opts stage1 overflow avoidance: gpu={gpu_opts:e}, cpu={cpu_opts:e} (rel={rel_opts:e})"
+    );
+
+    // 2. NLL loss Mean: 16 rows with log_probs = -2e38 => chunk sum = 3.2e39 > f32::MAX,
+    //    but mean is 2e38 (strictly finite in f32).
+    let rows = 16usize;
+    let vocab = 2usize;
+    let hlp = Tensor::from_f32(&vec![-2.0e38f32; rows * vocab], &[rows, vocab], &b).unwrap();
+    let htargets = Tensor::from_u32(&vec![0u32; rows], &[rows], &b).unwrap();
+    let (dlp, dtargets) = (g.upload(&hlp).unwrap(), g.upload(&htargets).unwrap());
+    let cpu_nll = c
+        .nll_loss_forward(&hlp, &htargets, None)
+        .unwrap()
+        .to_f32_vec()
+        .unwrap()[0];
+    let gpu_nll = g
+        .download(&g.nll_loss_forward(&dlp, &dtargets, None).unwrap())
+        .unwrap()
+        .to_f32_vec()
+        .unwrap()[0];
+    let rel_nll = (gpu_nll - cpu_nll).abs() / cpu_nll.abs();
+    assert!(
+        gpu_nll.is_finite() && rel_nll <= 1e-5,
+        "nll_loss stage1 overflow avoidance: gpu={gpu_nll:e}, cpu={cpu_nll:e} (rel={rel_nll:e})"
+    );
+}
+
+#[test]
+fn typed_gpu_fault_channels_match_cpu_error_variants_on_wgpu() {
+    use ojas_core::{BceOpts, LossReduction};
+
+    let b = Budget::new(1 << 24);
+    let cpu = CpuBackend::new(b.clone());
+
+    let assert_oor = |expected_op: &'static str, f: &dyn Fn(&WgpuBackend) -> Tensor| {
+        let g = fresh_wgpu();
+        let _out = f(&g);
+        match g.sync() {
+            Err(OjasError::OutOfRange { op, .. }) => {
+                assert_eq!(op, expected_op, "expected OutOfRange naming {expected_op}");
+            }
+            other => panic!("{expected_op}: expected Err(OutOfRange), got {other:?}"),
+        }
+    };
+
+    let assert_nf = |expected_op: &'static str, f: &dyn Fn(&WgpuBackend) -> Tensor| {
+        let g = fresh_wgpu();
+        let _out = f(&g);
+        match g.sync() {
+            Err(OjasError::NonFinite { op }) => {
+                assert_eq!(op, expected_op, "expected NonFinite naming {expected_op}");
+            }
+            other => panic!("{expected_op}: expected Err(NonFinite), got {other:?}"),
+        }
+    };
+
+    // --- OutOfRange cases (must match CpuBackend returning OutOfRange) ---
+    let p_oor = Tensor::from_f32(&[0.5, 1.5], &[2], &b).unwrap();
+    let t_ok = Tensor::from_f32(&[0.5, 0.5], &[2], &b).unwrap();
+    let p_ok = Tensor::from_f32(&[0.5, 0.5], &[2], &b).unwrap();
+    let t_oor = Tensor::from_f32(&[0.5, -0.25], &[2], &b).unwrap();
+    let mask_zero_second = Tensor::from_f32(&[1.0, 0.0], &[2], &b).unwrap();
+    let mask_neg = Tensor::from_f32(&[-1.0, 1.0], &[2], &b).unwrap();
+    let weight_neg = Tensor::from_f32(&[1.0, -0.5], &[2], &b).unwrap();
+    let pw_neg = Tensor::from_f32(&[-2.0], &[1], &b).unwrap();
+
+    assert!(matches!(
+        cpu.bce_loss_forward(&p_oor, &t_ok),
+        Err(OjasError::OutOfRange { .. })
+    ));
+    assert_oor("bce_loss_forward", &|g| {
+        let dp = g.upload(&p_oor).unwrap();
+        let dt = g.upload(&t_ok).unwrap();
+        g.bce_loss_forward(&dp, &dt).unwrap()
+    });
+    assert_oor("bce_loss_backward", &|g| {
+        let dp = g.upload(&p_oor).unwrap();
+        let dt = g.upload(&t_ok).unwrap();
+        g.bce_loss_backward(&dp, &dt).unwrap()
+    });
+
+    // Masked-out out-of-range pred & target in BCE-opts forward and backward.
+    for reduction in [LossReduction::Mean, LossReduction::Sum, LossReduction::None] {
+        let cpu_opts = BceOpts {
+            mask: Some(&mask_zero_second),
+            reduction,
+            ..BceOpts::default()
+        };
+        assert!(matches!(
+            cpu.bce_loss_with_opts_forward(&p_oor, &t_ok, cpu_opts),
+            Err(OjasError::OutOfRange { .. })
+        ));
+        assert_oor("bce_loss_with_opts_forward", &|g| {
+            let dp = g.upload(&p_oor).unwrap();
+            let dt = g.upload(&t_ok).unwrap();
+            let dm = g.upload(&mask_zero_second).unwrap();
+            g.bce_loss_with_opts_forward(
+                &dp,
+                &dt,
+                BceOpts {
+                    mask: Some(&dm),
+                    reduction,
+                    ..BceOpts::default()
+                },
+            )
+            .unwrap()
+        });
+        assert_oor("bce_loss_with_opts_backward", &|g| {
+            let dp = g.upload(&p_ok).unwrap();
+            let dt = g.upload(&t_oor).unwrap();
+            let dm = g.upload(&mask_zero_second).unwrap();
+            g.bce_loss_with_opts_backward(
+                &dp,
+                &dt,
+                None,
+                BceOpts {
+                    mask: Some(&dm),
+                    reduction,
+                    ..BceOpts::default()
+                },
+            )
+            .unwrap()
+        });
+    }
+
+    // Negative mask / weight / pos_weight in bce_with_logits_with_opts_forward & backward.
+    assert_oor("bce_with_logits_with_opts_forward", &|g| {
+        let dx = g.upload(&p_ok).unwrap();
+        let dt = g.upload(&t_ok).unwrap();
+        let dm = g.upload(&mask_neg).unwrap();
+        g.bce_with_logits_with_opts_forward(
+            &dx,
+            &dt,
+            BceOpts {
+                mask: Some(&dm),
+                reduction: LossReduction::Mean,
+                ..BceOpts::default()
+            },
+        )
+        .unwrap()
+    });
+    assert_oor("bce_with_logits_with_opts_backward", &|g| {
+        let dx = g.upload(&p_ok).unwrap();
+        let dt = g.upload(&t_ok).unwrap();
+        let dm = g.upload(&mask_neg).unwrap();
+        g.bce_with_logits_with_opts_backward(
+            &dx,
+            &dt,
+            None,
+            BceOpts {
+                mask: Some(&dm),
+                reduction: LossReduction::Mean,
+                ..BceOpts::default()
+            },
+        )
+        .unwrap()
+    });
+    assert_oor("bce_with_logits_with_opts_forward", &|g| {
+        let dx = g.upload(&p_ok).unwrap();
+        let dt = g.upload(&t_ok).unwrap();
+        let dw = g.upload(&weight_neg).unwrap();
+        g.bce_with_logits_with_opts_forward(
+            &dx,
+            &dt,
+            BceOpts {
+                weight: Some(&dw),
+                reduction: LossReduction::Mean,
+                ..BceOpts::default()
+            },
+        )
+        .unwrap()
+    });
+    assert_oor("bce_with_logits_with_opts_forward", &|g| {
+        let dx = g.upload(&p_ok).unwrap();
+        let dt = g.upload(&t_ok).unwrap();
+        let dpw = g.upload(&pw_neg).unwrap();
+        g.bce_with_logits_with_opts_forward(
+            &dx,
+            &dt,
+            BceOpts {
+                pos_weight: Some(&dpw),
+                reduction: LossReduction::Mean,
+                ..BceOpts::default()
+            },
+        )
+        .unwrap()
+    });
+
+    // KL divergence negative target -> OutOfRange.
+    let lp_ok = Tensor::from_f32(&[-0.693, -0.693], &[2], &b).unwrap();
+    let kl_neg = Tensor::from_f32(&[0.5, -0.1], &[2], &b).unwrap();
+    assert!(matches!(
+        cpu.kl_div_forward(&lp_ok, &kl_neg),
+        Err(OjasError::OutOfRange { .. })
+    ));
+    assert_oor("kl_div_forward", &|g| {
+        let dlp = g.upload(&lp_ok).unwrap();
+        let dt = g.upload(&kl_neg).unwrap();
+        g.kl_div_forward(&dlp, &dt).unwrap()
+    });
+    assert_oor("kl_div_backward", &|g| {
+        let dlp = g.upload(&lp_ok).unwrap();
+        let dt = g.upload(&kl_neg).unwrap();
+        g.kl_div_backward(&dlp, &dt).unwrap()
+    });
+
+    // --- NonFinite preserved on singularities, NaN/Inf, and all-masked Mean ---
+    let p_zero = Tensor::from_f32(&[0.0, 0.5], &[2], &b).unwrap();
+    let p_nan = Tensor::from_f32(&[f32::NAN, 0.5], &[2], &b).unwrap();
+    let p_neg_inf = Tensor::from_f32(&[f32::NEG_INFINITY, 0.5], &[2], &b).unwrap();
+    let mask_all_zero = Tensor::from_f32(&[0.0, 0.0], &[2], &b).unwrap();
+
+    assert_nf("bce_loss_forward", &|g| {
+        let dp = g.upload(&p_zero).unwrap();
+        let dt = g.upload(&t_ok).unwrap();
+        g.bce_loss_forward(&dp, &dt).unwrap()
+    });
+    assert_nf("bce_loss_backward", &|g| {
+        let dp = g.upload(&p_zero).unwrap();
+        let dt = g.upload(&t_ok).unwrap();
+        g.bce_loss_backward(&dp, &dt).unwrap()
+    });
+    assert_nf("bce_loss_forward", &|g| {
+        let dp = g.upload(&p_nan).unwrap();
+        let dt = g.upload(&t_ok).unwrap();
+        g.bce_loss_forward(&dp, &dt).unwrap()
+    });
+    assert_nf("kl_div_forward", &|g| {
+        let dlp = g.upload(&lp_ok).unwrap();
+        let dt = g.upload(&p_neg_inf).unwrap();
+        g.kl_div_forward(&dlp, &dt).unwrap()
+    });
+    assert_nf("bce_with_logits_with_opts_forward", &|g| {
+        let dx = g.upload(&p_ok).unwrap();
+        let dt = g.upload(&t_ok).unwrap();
+        let dm = g.upload(&mask_all_zero).unwrap();
+        g.bce_with_logits_with_opts_forward(
+            &dx,
+            &dt,
+            BceOpts {
+                mask: Some(&dm),
+                reduction: LossReduction::Mean,
+                ..BceOpts::default()
+            },
+        )
+        .unwrap()
+    });
+
+    // --- Precedence: within same op NonFinite beats OutOfRange ---
+    let p_both = Tensor::from_f32(&[1.5, f32::NAN], &[2], &b).unwrap();
+    assert_nf("bce_loss_forward", &|g| {
+        let dp = g.upload(&p_both).unwrap();
+        let dt = g.upload(&t_ok).unwrap();
+        g.bce_loss_forward(&dp, &dt).unwrap()
+    });
+
+    // --- Precedence: across ops, earlier OutOfRange beats later NonFinite ---
+    {
+        let g = fresh_wgpu();
+        let dp = g.upload(&p_oor).unwrap();
+        let dt = g.upload(&t_ok).unwrap();
+        let dlp = g.upload(&lp_ok).unwrap();
+        let dnan = g.upload(&p_nan).unwrap();
+        let _first = g.bce_loss_forward(&dp, &dt).unwrap();
+        let _second = g.kl_div_forward(&dlp, &dnan).unwrap();
+        match g.sync() {
+            Err(OjasError::OutOfRange { op, .. }) => {
+                assert_eq!(op, "bce_loss_forward");
+            }
+            other => panic!("expected first op OutOfRange, got {other:?}"),
+        }
+    }
+}
