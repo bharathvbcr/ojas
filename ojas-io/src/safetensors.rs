@@ -1100,32 +1100,16 @@ impl CheckpointView {
     }
 
     fn open_index(index_path: &Path, limit: Option<u64>) -> Result<Self, IoError> {
-        let what = index_path.display().to_string();
-        let dir = match index_path.parent() {
-            Some(d) if !d.as_os_str().is_empty() => d,
-            _ => Path::new("."),
-        };
-        let text = crate::open::read_regular_text(index_path, MAX_INDEX_BYTES, "index cap")?;
-        // Naming the index is not decoration: a refusal like "no weight_map"
-        // or "unexpected end at byte 0", in a snapshot directory holding a
-        // config, an index and several shards, does not say which file was
-        // wrong.
-        let by_file =
-            parse_index(&text).map_err(|e| IoError::wrap(format!("{what}: {}", e.detail()), e))?;
-
-        let mut paths: Vec<(&String, std::path::PathBuf)> = Vec::with_capacity(by_file.len());
-        for (file, names) in &by_file {
-            paths.push((
-                file,
-                shard_path(dir, file, &names[0])
-                    .map_err(|e| IoError::wrap(format!("{what}: {}", e.detail()), e))?,
-            ));
-        }
+        let ParsedIndex {
+            what,
+            by_file,
+            paths,
+        } = read_index_entries(index_path)?;
 
         let mut shards = Vec::with_capacity(paths.len());
         let mut owner = BTreeMap::new();
         let mut declared = 0u64;
-        for (i, ((file, path), names)) in paths.iter().zip(by_file.values()).enumerate() {
+        for (i, ((file, names), path)) in by_file.iter().zip(paths.iter()).enumerate() {
             // Per shard, inside the reader (so the shard's own reads stay
             // bounded too), and then cumulatively across the shards opened so
             // far: an oversized shard is named before the rest are touched.
@@ -1200,10 +1184,18 @@ impl CheckpointView {
         }
     }
 
-    /// Sorted unique shard file names referenced by a `model.safetensors.index.json` document.
+    /// Sorted unique validated shard file names referenced by a `model.safetensors.index.json`
+    /// document.
     pub fn index_shard_names(index_text: &str) -> Result<Vec<String>, IoError> {
         let by_file = parse_index(index_text)?;
         Ok(by_file.into_keys().collect())
+    }
+
+    /// Read a `model.safetensors.index.json` file under [`MAX_INDEX_BYTES`] as a regular file,
+    /// validate every `weight_map` shard name as a bare file name, and return the sorted unique
+    /// shard paths inside the index's parent directory.
+    pub fn read_index_shard_paths(index_path: &Path) -> Result<Vec<std::path::PathBuf>, IoError> {
+        Ok(read_index_entries(index_path)?.paths)
     }
 
     /// Build a `CheckpointView` from an already-read index JSON and already-opened, verified
@@ -1318,7 +1310,41 @@ fn checked_numel(shape: &[u64]) -> Option<u64> {
 }
 
 /// Largest index accepted: a 9B checkpoint's is about 100 KB.
-const MAX_INDEX_BYTES: u64 = 16 << 20;
+pub const MAX_INDEX_BYTES: u64 = 16 << 20;
+
+struct ParsedIndex {
+    what: String,
+    by_file: BTreeMap<String, Vec<String>>,
+    paths: Vec<std::path::PathBuf>,
+}
+
+fn read_index_entries(index_path: &Path) -> Result<ParsedIndex, IoError> {
+    let what = index_path.display().to_string();
+    let dir = match index_path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    let text = crate::open::read_regular_text(index_path, MAX_INDEX_BYTES, "index cap")?;
+    // Naming the index is not decoration: a refusal like "no weight_map"
+    // or "unexpected end at byte 0", in a snapshot directory holding a
+    // config, an index and several shards, does not say which file was
+    // wrong.
+    let by_file =
+        parse_index(&text).map_err(|e| IoError::wrap(format!("{what}: {}", e.detail()), e))?;
+
+    let mut paths: Vec<std::path::PathBuf> = Vec::with_capacity(by_file.len());
+    for (file, names) in &by_file {
+        paths.push(
+            shard_path(dir, file, &names[0])
+                .map_err(|e| IoError::wrap(format!("{what}: {}", e.detail()), e))?,
+        );
+    }
+    Ok(ParsedIndex {
+        what,
+        by_file,
+        paths,
+    })
+}
 
 fn parse_index(text: &str) -> Result<BTreeMap<String, Vec<String>>, IoError> {
     let val = crate::json::parse_json(text)?;
@@ -1348,6 +1374,7 @@ fn parse_index(text: &str) -> Result<BTreeMap<String, Vec<String>>, IoError> {
                 )))
             }
         };
+        validate_shard_name(&file, &name)?;
         by_file.entry(file).or_default().push(name);
     }
     for names in by_file.values_mut() {
@@ -1395,13 +1422,18 @@ fn check_payload_budget(what: &str, declared: u64, limit: Option<u64>) -> Result
     Ok(())
 }
 
-fn shard_path(dir: &Path, file: &str, tensor: &str) -> Result<std::path::PathBuf, IoError> {
+fn validate_shard_name(file: &str, tensor: &str) -> Result<(), IoError> {
     let bare = !file.is_empty() && !file.contains(['/', '\\', '\0']) && file != "." && file != "..";
     if !bare {
         return Err(IoError::new(format!(
             "shard {file:?} (for {tensor:?}) is not a bare file name in the checkpoint directory"
         )));
     }
+    Ok(())
+}
+
+fn shard_path(dir: &Path, file: &str, tensor: &str) -> Result<std::path::PathBuf, IoError> {
+    validate_shard_name(file, tensor)?;
     Ok(dir.join(file))
 }
 
@@ -3273,6 +3305,96 @@ mod tests {
         for root in ["[]", "null", "true", "1.5", "-1", "\"s\""] {
             let err = SafeTensors::parse(&frame(root.as_bytes(), &[])).unwrap_err();
             assert!(err.detail().contains("not a JSON object"), "{root}: {err}");
+        }
+    }
+
+    #[test]
+    fn index_shard_names_rejects_non_bare_shard_names() {
+        let valid = r#"{"metadata":{},"weight_map":{"b":"shard-00002.safetensors","a":"shard-00001.safetensors","c":"shard-00001.safetensors"}}"#;
+        assert_eq!(
+            CheckpointView::index_shard_names(valid).unwrap(),
+            vec![
+                "shard-00001.safetensors".to_string(),
+                "shard-00002.safetensors".to_string(),
+            ]
+        );
+
+        let bad_cases = [
+            r#"{"weight_map":{"w":"../a.safetensors"}}"#,
+            r#"{"weight_map":{"w":"/abs.safetensors"}}"#,
+            r#"{"weight_map":{"w":"sub/a.safetensors"}}"#,
+            r#"{"weight_map":{"w":"a\\b.safetensors"}}"#,
+            r#"{"weight_map":{"w":"."}}"#,
+            r#"{"weight_map":{"w":".."}}"#,
+            r#"{"weight_map":{"w":""}}"#,
+            r#"{"weight_map":{"w":"a\u0000b.safetensors"}}"#,
+        ];
+        for json in bad_cases {
+            let err = CheckpointView::index_shard_names(json).unwrap_err();
+            assert!(
+                err.detail().contains("not a bare file name"),
+                "{json}: got unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_index_shard_paths_enforces_cap_regular_file_and_bare_names() {
+        let dir = tmp_dir("read_index_shard_paths");
+        let index = dir.0.join(INDEX_FILE_NAME);
+        std::fs::write(
+            &index,
+            r#"{"metadata":{},"weight_map":{"b":"s2.safetensors","a":"s1.safetensors"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            CheckpointView::read_index_shard_paths(&index).unwrap(),
+            vec![dir.0.join("s1.safetensors"), dir.0.join("s2.safetensors")]
+        );
+
+        // Traversal entry is refused and names the index file.
+        std::fs::write(&index, r#"{"weight_map":{"a":"../escape.safetensors"}}"#).unwrap();
+        let err = CheckpointView::read_index_shard_paths(&index).unwrap_err();
+        assert!(
+            err.detail().contains(INDEX_FILE_NAME) && err.detail().contains("not a bare file name"),
+            "{err}"
+        );
+
+        // Oversized index (> MAX_INDEX_BYTES) is refused before allocation.
+        let big = std::fs::File::create(&index).unwrap();
+        big.set_len(MAX_INDEX_BYTES + 1).unwrap();
+        drop(big);
+        let err = CheckpointView::read_index_shard_paths(&index).unwrap_err();
+        assert!(
+            err.detail().contains("above the") && err.detail().contains("index cap"),
+            "{err}"
+        );
+
+        // Directory is refused as non-regular file.
+        let err = CheckpointView::read_index_shard_paths(&dir.0).unwrap_err();
+        assert!(err.detail().contains("not a regular file"), "{err}");
+
+        // On unix, dangling symlink and symlink to a device are refused; a symlink to a regular
+        // file (HF cache layout) is followed consistently with `open_index`.
+        #[cfg(unix)]
+        {
+            let dangling = dir.0.join("dangling.index.json");
+            std::os::unix::fs::symlink(dir.0.join("missing.json"), &dangling).unwrap();
+            assert!(CheckpointView::read_index_shard_paths(&dangling).is_err());
+
+            let dev_link = dir.0.join("dev.index.json");
+            std::os::unix::fs::symlink("/dev/null", &dev_link).unwrap();
+            let err = CheckpointView::read_index_shard_paths(&dev_link).unwrap_err();
+            assert!(err.detail().contains("not a regular file"), "{err}");
+
+            let blob = dir.0.join("blob.json");
+            std::fs::write(&blob, r#"{"weight_map":{"a":"s1.safetensors"}}"#).unwrap();
+            let hf_link = dir.0.join("hf.index.json");
+            std::os::unix::fs::symlink(&blob, &hf_link).unwrap();
+            assert_eq!(
+                CheckpointView::read_index_shard_paths(&hf_link).unwrap(),
+                vec![dir.0.join("s1.safetensors")]
+            );
         }
     }
 }
