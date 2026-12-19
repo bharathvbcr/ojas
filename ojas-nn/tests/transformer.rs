@@ -1626,3 +1626,35 @@ fn swiglu_mlp_uses_fused_swiglu_forward_and_backward() {
     let grads = extract_grads_and_clear(&mut tape, &store.trainable()).unwrap();
     assert_eq!(grads.len(), 3);
 }
+
+#[test]
+fn load_hf_weights_missing_path_returns_io_error() {
+    let (budget, backend) = exact_cpu(64 * 1024 * 1024);
+    let cfg = DenseCausalLmConfig::llama(32, 16, 32, 1, 2, 2, 16, false).unwrap();
+    let mut store = ParamStore::new();
+    let model = DenseCausalLm::new(cfg, 7, &budget, &mut store).unwrap();
+
+    let missing = std::env::temp_dir().join(format!(
+        "ojas-missing-hf-weights-{}.safetensors",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&missing);
+
+    let err = model
+        .load_hf_weights(&store, &missing, &backend, &budget)
+        .unwrap_err();
+    assert!(
+        !matches!(err, OjasError::Backend { .. }),
+        "missing safetensors file should not be classified as OjasError::Backend: {err:?}"
+    );
+    match err {
+        OjasError::Io { op, detail } => {
+            assert_eq!(op, "DenseCausalLm::load_hf_weights");
+            assert!(
+                detail.contains(&missing.display().to_string()),
+                "expected missing path in detail: {detail}"
+            );
+        }
+        other => panic!("expected OjasError::Io, got {other:?}"),
+    }
+}
