@@ -1224,4 +1224,88 @@ mod tests {
         ));
         assert!(generated_host::host_pow_bwd(&[-1.0], &[1.0], &mut dx, 2.5));
     }
+
+    #[test]
+    fn bce_with_logits_sterbenz_tail_matches_cpu_down_to_neg_80() {
+        let budget = Budget::new(1 << 24);
+        let cpu = CpuBackend::new(budget.clone());
+
+        for &x in &[-17.0f32, -25.0, -40.0, -80.0] {
+            let logits = Tensor::from_f32(&[x], &[1], &budget).unwrap();
+            let target = Tensor::from_f32(&[0.0], &[1], &budget).unwrap();
+
+            let cpu_unweighted = cpu
+                .bce_with_logits_forward(&logits, &target)
+                .unwrap()
+                .to_f32_vec()
+                .unwrap()[0];
+            assert!(
+                cpu_unweighted > 0.0 && cpu_unweighted.is_finite(),
+                "cpu bce_with_logits({x}) must stay positive and finite, got {cpu_unweighted:e}"
+            );
+            let (host_val, fault) = generated_host::host_bce_with_logits_fwd(&[x], &[0.0]);
+            assert!(!fault);
+            let rel = (host_val - cpu_unweighted).abs() / cpu_unweighted.abs();
+            assert!(
+                rel <= 1e-5,
+                "bce_with_logits({x}): host={host_val:e} vs cpu={cpu_unweighted:e} (rel={rel:e})"
+            );
+
+            let cpu_opts = cpu
+                .bce_with_logits_with_opts_forward(&logits, &target, ojas_core::BceOpts::default())
+                .unwrap()
+                .to_f32_vec()
+                .unwrap()[0];
+            assert!(
+                cpu_opts > 0.0 && cpu_opts.is_finite(),
+                "cpu bce_with_logits_with_opts({x}) must stay positive and finite, got {cpu_opts:e}"
+            );
+            let mut host_opts = [0.0f32; 1];
+            let opts_fault = generated_host::host_bce_with_logits_opts_fwd(
+                &[x],
+                &[0.0],
+                None,
+                None,
+                None,
+                0,
+                &mut host_opts,
+            );
+            assert!(!opts_fault);
+            let rel_opts = (host_opts[0] - cpu_opts).abs() / cpu_opts.abs();
+            assert!(
+                rel_opts <= 1e-5,
+                "bce_with_logits_opts({x}): host={:e} vs cpu={cpu_opts:e} (rel={rel_opts:e})",
+                host_opts[0]
+            );
+        }
+    }
+
+    #[test]
+    fn generated_kernels_emit_typed_out_of_range_fault_channels_and_safe_reductions() {
+        let msl = generate_msl();
+        assert!(msl.contains("GEN_ST_RANGE"));
+        assert!(msl.contains("gen_block_sum_wide"));
+        assert!(msl.contains("gen_block_sum_u32"));
+
+        let wgsl = generate_wgsl();
+        assert!(wgsl.contains("raise_range()"));
+        assert!(wgsl.contains("gen_tree_sum_wide"));
+        assert!(wgsl.contains("gen_tree_sum_u32"));
+
+        let cuda = generate_cuda();
+        assert!(cuda.contains("qd_gen_raise_range"));
+        assert!(cuda.contains("qd_gen_check_out_f64"));
+        assert!(
+            !cuda.contains("float chk = (float)sh[0]"),
+            "CUDA stage-1 NLL reduction must not prematurely narrow double partial to float"
+        );
+        assert!(
+            !cuda.contains("float chk = (float)sh_s[0]"),
+            "CUDA stage-1 BCE-opts reduction must not prematurely narrow double partial to float"
+        );
+        assert!(
+            !cuda.contains("float chk = (float)loss_d"),
+            "CUDA stage-1 BCE-opts reduction must not prematurely narrow double term to float"
+        );
+    }
 }

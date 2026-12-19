@@ -68,6 +68,20 @@ pub fn emit_cuda(specs: &[KernelSpec]) -> String {
              return (__float_as_uint(x) & 0x7f800000u) != 0x7f800000u;\n\
          }\n\
          \n\
+         __device__ __forceinline__ bool qd_gen_isfinite_f64(double x) {\n\
+             return (((unsigned long long)__double_as_longlong(x)) & 0x7ff0000000000000ULL) != 0x7ff0000000000000ULL;\n\
+         }\n\
+         \n\
+         __device__ __forceinline__ void qd_gen_check_out_f64(double x, unsigned int* fault, unsigned int code) {\n\
+             if (!qd_gen_isfinite_f64(x)) {\n\
+                 qd_check_out_bits(0x7fc00000u, fault, code);\n\
+             }\n\
+         }\n\
+         \n\
+         __device__ __forceinline__ void qd_gen_raise_range(unsigned int* fault, unsigned int code) {\n\
+             qd_check_out_bits(0x7fc00000u, fault, code | 1u);\n\
+         }\n\
+         \n\
          __device__ __forceinline__ double qd_gen_bits_to_f64(unsigned long long bits) {\n\
              return __longlong_as_double((long long)bits);\n\
          }\n\
@@ -414,8 +428,8 @@ pub fn emit_cuda(specs: &[KernelSpec]) -> String {
                      if (i < n) {\n\
                          float mv = mask[i];\n\
                          qd_check_out(mv, fault, code);\n\
-                         if (mv < 0.0f) qd_check_out(qd_gen_nan(), fault, code);\n\
-                         if (mv > 0.0f) acc += 1.0;\n\
+                         if (qd_gen_isfinite(mv) && mv < 0.0f) qd_gen_raise_range(fault, code);\n\
+                         if (qd_gen_isfinite(mv) && mv != 0.0f) acc += 1.0;\n\
                      }\n\
                  }\n\
                  sh[tid] = acc;\n\
@@ -630,8 +644,7 @@ fn emit_nll_loss_fwd_cuda(out: &mut String, spec: &KernelSpec) {
                  __syncthreads();\n\
              }}\n\
              if (tid == 0u) {{\n\
-                 float chk = (float)sh[0];\n\
-                 qd_check_out(chk, fault, code);\n\
+                 qd_gen_check_out_f64(sh[0], fault, code);\n\
                  y0[group] = sh[0];\n\
              }}\n\
          }}\n",
@@ -676,18 +689,22 @@ fn emit_bce_opts_fwd_cuda(out: &mut String, spec: &KernelSpec, from_logits: bool
         "float x = x0[i]; float t = x1[i];\n\
          qd_check_out(x, fault, code); qd_check_out(t, fault, code);\n\
          double xd = (double)x; double td = (double)t;\n\
-         double max_neg_x = (-xd > 0.0) ? -xd : 0.0;\n\
-         double log_term = max_neg_x + (double)qd_log(1.0f + qd_exp(-fabsf(x)));\n\
+         double ax = (xd < 0.0) ? -xd : xd;\n\
+         double u = qd_gen_exp_neg_f64(ax);\n\
+         double s = 1.0 + u;\n\
+         double d_l1p = s - 1.0;\n\
+         double l1p = (d_l1p == 0.0) ? u : (u * (qd_gen_ln_wide(s) / d_l1p));\n\
+         double base = (xd >= 0.0) ? ((1.0 - td) * xd) : (-(double)pw_v * td * xd);\n\
          double log_weight = 1.0 + ((double)pw_v - 1.0) * td;\n\
-         double loss_d = dom_ok ? ((double)w_v * ((1.0 - td) * xd + log_weight * log_term)) : (double)qd_gen_nan();"
+         double loss_d = dom_ok ? ((double)w_v * (base + log_weight * l1p)) : 0.0;"
     } else {
         "float p = x0[i]; float t = x1[i];\n\
          qd_check_out(p, fault, code); qd_check_out(t, fault, code);\n\
-         bool pt_ok = dom_ok && p >= 0.0f && p <= 1.0f && t >= 0.0f && t <= 1.0f;\n\
+         if ((qd_gen_isfinite(p) && (p < 0.0f || p > 1.0f)) || (qd_gen_isfinite(t) && (t < 0.0f || t > 1.0f))) dom_ok = false;\n\
          double td = (double)t;\n\
          double term1 = (t == 0.0f || pw_v == 0.0f) ? 0.0 : ((p == 0.0f) ? (double)qd_gen_nan() : ((double)pw_v * td * (double)qd_log(p)));\n\
          double term2 = (t == 1.0f) ? 0.0 : ((p == 1.0f) ? (double)qd_gen_nan() : ((1.0 - td) * (double)qd_log(1.0f - p)));\n\
-         double loss_d = pt_ok ? (-(double)w_v * (term1 + term2)) : (double)qd_gen_nan();"
+         double loss_d = dom_ok ? (-(double)w_v * (term1 + term2)) : 0.0;"
     };
 
     writeln!(out, "// {} (elementwise): {}", spec.op_name, spec.doc).unwrap();
@@ -705,23 +722,24 @@ fn emit_bce_opts_fwd_cuda(out: &mut String, spec: &KernelSpec, from_logits: bool
                  if (has_mask != 0u) {{\n\
                      float mv = x4[i];\n\
                      qd_check_out(mv, fault, code);\n\
-                     if (mv < 0.0f) dom_ok = false;\n\
+                     if (qd_gen_isfinite(mv) && mv < 0.0f) dom_ok = false;\n\
                      if (mv == 0.0f) active = false;\n\
                  }}\n\
                  float pw_v = 1.0f;\n\
                  if (pw_len != 0ULL) {{\n\
                      pw_v = x2[i % pw_len];\n\
                      qd_check_out(pw_v, fault, code);\n\
-                     if (pw_v < 0.0f) dom_ok = false;\n\
+                     if (qd_gen_isfinite(pw_v) && pw_v < 0.0f) dom_ok = false;\n\
                  }}\n\
                  float w_v = 1.0f;\n\
                  if (has_weight != 0u) {{\n\
                      w_v = x3[i];\n\
                      qd_check_out(w_v, fault, code);\n\
-                     if (w_v < 0.0f) dom_ok = false;\n\
+                     if (qd_gen_isfinite(w_v) && w_v < 0.0f) dom_ok = false;\n\
                  }}\n\
                  {body}\n\
-                 float out_v = active ? (float)loss_d : (dom_ok ? 0.0f : qd_gen_nan());\n\
+                 if (!dom_ok) qd_gen_raise_range(fault, code);\n\
+                 float out_v = (active && dom_ok) ? (float)loss_d : 0.0f;\n\
                  qd_check_out(out_v, fault, code);\n\
                  y0[i] = out_v;\n\
              }}\n\
@@ -754,29 +772,29 @@ fn emit_bce_opts_fwd_cuda(out: &mut String, spec: &KernelSpec, from_logits: bool
                      if (has_mask != 0u) {{\n\
                          float mv = x4[i];\n\
                          qd_check_out(mv, fault, code);\n\
-                         if (mv < 0.0f) dom_ok = false;\n\
+                         if (qd_gen_isfinite(mv) && mv < 0.0f) dom_ok = false;\n\
                          if (mv == 0.0f) active = false;\n\
                      }}\n\
                      float pw_v = 1.0f;\n\
                      if (pw_len != 0ULL) {{\n\
                          pw_v = x2[i % pw_len];\n\
                          qd_check_out(pw_v, fault, code);\n\
-                         if (pw_v < 0.0f) dom_ok = false;\n\
+                         if (qd_gen_isfinite(pw_v) && pw_v < 0.0f) dom_ok = false;\n\
                      }}\n\
                      float w_v = 1.0f;\n\
                      if (has_weight != 0u) {{\n\
                          w_v = x3[i];\n\
                          qd_check_out(w_v, fault, code);\n\
-                         if (w_v < 0.0f) dom_ok = false;\n\
+                         if (qd_gen_isfinite(w_v) && w_v < 0.0f) dom_ok = false;\n\
                      }}\n\
                      {body}\n\
+                     if (!dom_ok) qd_gen_raise_range(fault, code);\n\
                      if (active) {{\n\
-                         float chk = (float)loss_d;\n\
-                         qd_check_out(chk, fault, code);\n\
-                         acc_s += loss_d;\n\
+                         if (dom_ok) {{\n\
+                             qd_gen_check_out_f64(loss_d, fault, code);\n\
+                             acc_s += loss_d;\n\
+                         }}\n\
                          acc_c += 1.0;\n\
-                     }} else if (!dom_ok) {{\n\
-                         qd_check_out(qd_gen_nan(), fault, code);\n\
                      }}\n\
                  }}\n\
              }}\n\
@@ -791,8 +809,7 @@ fn emit_bce_opts_fwd_cuda(out: &mut String, spec: &KernelSpec, from_logits: bool
                  __syncthreads();\n\
              }}\n\
              if (tid == 0u) {{\n\
-                 float chk = (float)sh_s[0];\n\
-                 qd_check_out(chk, fault, code);\n\
+                 qd_gen_check_out_f64(sh_s[0], fault, code);\n\
                  y0[group] = sh_s[0];\n\
                  y1[group] = sh_c[0];\n\
              }}\n\
@@ -808,15 +825,16 @@ fn emit_bce_opts_bwd_cuda(out: &mut String, spec: &KernelSpec, from_logits: bool
          qd_check_out(x, fault, code); qd_check_out(t, fault, code);\n\
          double td = (double)t;\n\
          double sig = (x >= 0.0f) ? (1.0 / (1.0 + (double)qd_exp(-x))) : ((double)qd_exp(x) / (1.0 + (double)qd_exp(x)));\n\
-         double d_i = dom_ok ? (sig * (1.0 + ((double)pw_v - 1.0) * td) - (double)pw_v * td) : (double)qd_gen_nan();"
+         double d_i = dom_ok ? (sig * (1.0 + ((double)pw_v - 1.0) * td) - (double)pw_v * td) : 0.0;"
     } else {
         "float p = x0[i]; float t = x1[i];\n\
          qd_check_out(p, fault, code); qd_check_out(t, fault, code);\n\
-         bool pt_ok = dom_ok && p > 0.0f && p < 1.0f && t >= 0.0f && t <= 1.0f;\n\
+         if ((qd_gen_isfinite(p) && (p < 0.0f || p > 1.0f)) || (qd_gen_isfinite(t) && (t < 0.0f || t > 1.0f))) dom_ok = false;\n\
+         bool in_open = p > 0.0f && p < 1.0f;\n\
          double pd = (double)p; double td = (double)t;\n\
          double num = (1.0 - td) * pd - (double)pw_v * td * (1.0 - pd);\n\
          double den = pd * (1.0 - pd);\n\
-         double d_i = pt_ok ? (num / den) : (double)qd_gen_nan();"
+         double d_i = dom_ok ? (in_open ? (num / den) : (double)qd_gen_nan()) : 0.0;"
     };
 
     writeln!(out, "// {}: {}", spec.op_name, spec.doc).unwrap();
@@ -834,20 +852,20 @@ fn emit_bce_opts_bwd_cuda(out: &mut String, spec: &KernelSpec, from_logits: bool
                  if (has_mask != 0u) {{\n\
                      float mv = x4[i];\n\
                      qd_check_out(mv, fault, code);\n\
-                     if (mv < 0.0f) dom_ok = false;\n\
+                     if (qd_gen_isfinite(mv) && mv < 0.0f) dom_ok = false;\n\
                      if (mv == 0.0f) active = false;\n\
                  }}\n\
                  float pw_v = 1.0f;\n\
                  if (pw_len != 0ULL) {{\n\
                      pw_v = x2[i % pw_len];\n\
                      qd_check_out(pw_v, fault, code);\n\
-                     if (pw_v < 0.0f) dom_ok = false;\n\
+                     if (qd_gen_isfinite(pw_v) && pw_v < 0.0f) dom_ok = false;\n\
                  }}\n\
                  float w_v = 1.0f;\n\
                  if (has_weight != 0u) {{\n\
                      w_v = x3[i];\n\
                      qd_check_out(w_v, fault, code);\n\
-                     if (w_v < 0.0f) dom_ok = false;\n\
+                     if (qd_gen_isfinite(w_v) && w_v < 0.0f) dom_ok = false;\n\
                  }}\n\
                  double g_v = 1.0;\n\
                  if (grad_mode == 1u) {{\n\
@@ -860,7 +878,8 @@ fn emit_bce_opts_bwd_cuda(out: &mut String, spec: &KernelSpec, from_logits: bool
                      g_v = (double)gv;\n\
                  }}\n\
                  {deriv}\n\
-                 float out_v = active ? (float)(d_i * (double)w_v * g_v * (double)scale) : (dom_ok ? 0.0f : qd_gen_nan());\n\
+                 if (!dom_ok) qd_gen_raise_range(fault, code);\n\
+                 float out_v = (active && dom_ok) ? (float)(d_i * (double)w_v * g_v * (double)scale) : 0.0f;\n\
                  qd_check_out(out_v, fault, code);\n\
                  y0[i] = out_v;\n\
              }}\n\
@@ -1375,6 +1394,10 @@ fn emit_stmt_cuda(
         Stmt::CheckFinite(expr) => {
             let e = fmt_expr_cuda(spec, expr, env);
             writeln!(out, "{indent}qd_check_out({e}, fault, code);").unwrap();
+        }
+        Stmt::CheckRange(expr) => {
+            let e = fmt_expr_cuda(spec, expr, env);
+            writeln!(out, "{indent}if (!({e})) qd_gen_raise_range(fault, code);").unwrap();
         }
         Stmt::Store {
             buf,

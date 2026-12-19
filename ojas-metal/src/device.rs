@@ -102,7 +102,20 @@ const PERMUTE_TILE_THREADS: usize = 256;
 const PERMUTE_NO_CHECK: u32 = u32::MAX;
 const ST_IN: u32 = 0;
 const ST_OUT: u32 = 1;
+const ST_RANGE: u32 = 2;
 const ST_WORDS: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FaultKind {
+    NonFinite,
+    OutOfRange,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Fault {
+    op: &'static str,
+    kind: FaultKind,
+}
 /// Floats each `ojas_check_finite` thread checks. Measured with
 /// `metal_bench kernels` over `[4096, 2048]`: 225 µs at 1, 136–147 µs at 2–32,
 /// 152 µs at 64. 4 had the best minimum and keeps the most threads in flight
@@ -704,7 +717,7 @@ struct Book {
     /// The command being run.
     cmd: u64,
     /// The first fault found and not yet reported.
-    fault: Option<&'static str>,
+    fault: Option<Fault>,
     /// Work has been encoded since the last waited commit.
     dirty: bool,
     since_overlap: usize,
@@ -1392,13 +1405,21 @@ impl Worker {
                 continue;
             }
             let w = &words[e.slot * ST_WORDS..(e.slot + 1) * ST_WORDS];
-            if w[ST_IN as usize] != 0
+            let is_nf = w[ST_IN as usize] != 0
                 || w[ST_OUT as usize] != 0
-                || e.fault_word.is_some_and(|w| raised.contains(&w))
-            {
+                || e.fault_word.is_some_and(|w| raised.contains(&w));
+            let is_range = w[ST_RANGE as usize] != 0;
+            if is_nf || is_range {
                 withdrawn.extend(e.clean_of);
                 if fault.is_none() {
-                    fault = Some(e.op);
+                    fault = Some(Fault {
+                        op: e.op,
+                        kind: if is_nf {
+                            FaultKind::NonFinite
+                        } else {
+                            FaultKind::OutOfRange
+                        },
+                    });
                 }
             }
         }
@@ -1460,7 +1481,17 @@ impl Worker {
     /// Hand the pending fault to the caller, once.
     fn report(&self) -> Res<()> {
         match self.book.borrow_mut().fault.take() {
-            Some(op) => Err(OjasError::NonFinite { op }),
+            Some(Fault {
+                op,
+                kind: FaultKind::NonFinite,
+            }) => Err(OjasError::NonFinite { op }),
+            Some(Fault {
+                op,
+                kind: FaultKind::OutOfRange,
+            }) => Err(OjasError::OutOfRange {
+                op,
+                detail: format!("{op}: out-of-range input value"),
+            }),
             None => Ok(()),
         }
     }
@@ -5272,7 +5303,7 @@ impl Worker {
         let chunks = n.div_ceil(GEN_CHUNK);
         let chunks_u32 =
             u32::try_from(chunks).map_err(|_| metal_err(format!("{op}: chunks exceed u32")))?;
-        let part = self.fresh(chunks)?;
+        let part = self.fresh(chunks * 2)?;
         let out = self.fresh(1)?;
         let st = self.status(op)?;
         self.ktg(partial_kernel, chunks, 1, GEN_THREADS, |bd| {
@@ -5290,7 +5321,7 @@ impl Worker {
             bind(bd, &out, 1);
             bind_st(bd, &st, 2);
             set_u32(bd, chunks_u32, 3);
-            set_f32(bd, n as f32, 4);
+            set_u32(bd, n_u32, 4);
         })?;
         Ok(self.keep(vec![out]))
     }
@@ -5429,7 +5460,7 @@ impl Worker {
         let chunks = (rows as usize).div_ceil(GEN_CHUNK);
         let chunks_u32 =
             u32::try_from(chunks).map_err(|_| metal_err(format!("{op}: chunks exceed u32")))?;
-        let part = self.fresh(chunks)?;
+        let part = self.fresh(chunks * 2)?;
         let out = self.fresh(1)?;
         let st = self.status(op)?;
         self.ktg(
@@ -5453,7 +5484,7 @@ impl Worker {
             bind(bd, &out, 1);
             bind_st(bd, &st, 2);
             set_u32(bd, chunks_u32, 3);
-            set_f32(bd, valid as f32, 4);
+            set_u32(bd, valid, 4);
         })?;
         Ok(self.keep(vec![out]))
     }
@@ -5567,7 +5598,7 @@ impl Worker {
             let chunks = n.div_ceil(GEN_CHUNK);
             let chunks_u32 =
                 u32::try_from(chunks).map_err(|_| metal_err(format!("{op}: chunks exceed u32")))?;
-            let part_s = self.fresh(chunks)?;
+            let part_s = self.fresh(chunks * 2)?;
             let part_c = self.fresh(chunks)?;
             let out = self.fresh(1)?;
             self.ktg(kernel, chunks, 1, GEN_THREADS, |bd| {

@@ -140,27 +140,27 @@ const GEN_REDUCE_MAX_SCALED_FINISH: Kernel = k(
 const GEN_REDUCE_MEAN_FINISH: Kernel = k(
     WgslModule::GeneratedMath,
     "gen_reduce_mean_finish",
-    &[R(2), W(5)],
+    &[R(11), W(5)],
 );
 const GEN_REDUCE_MASKED_FINISH: Kernel = k(
     WgslModule::GeneratedMath,
     "gen_reduce_masked_finish",
-    &[R(2), R(3), W(5)],
+    &[R(11), R(7), W(5)],
 );
 const GEN_MASK_COUNT_PARTIAL: Kernel = k(
     WgslModule::GeneratedMath,
     "gen_mask_count_partial",
-    &[R(2), W(5)],
+    &[R(2), W(13)],
 );
 const GEN_MASK_SCALE_FINISH: Kernel = k(
     WgslModule::GeneratedMath,
     "gen_mask_scale_finish",
-    &[R(2), R(3), W(5)],
+    &[R(7), R(3), W(5)],
 );
 const GEN_BCE_PARTIAL: Kernel = k(
     WgslModule::GeneratedMath,
     "gen_bce_loss_fwd_partial",
-    &[R(2), R(3), W(5)],
+    &[R(2), R(3), W(12)],
 );
 const GEN_BCE_BWD: Kernel = k(
     WgslModule::GeneratedMath,
@@ -170,7 +170,7 @@ const GEN_BCE_BWD: Kernel = k(
 const GEN_BCE_OPTS_FWD_PARTIAL: Kernel = k(
     WgslModule::GeneratedMath,
     "gen_bce_loss_opts_fwd_partial",
-    &[R(2), R(3), R(4), R(8), R(9), W(5), W(6)],
+    &[R(2), R(3), R(4), R(8), R(9), W(12), W(13)],
 );
 const GEN_BCE_OPTS_FWD_ELEM: Kernel = k(
     WgslModule::GeneratedMath,
@@ -185,7 +185,7 @@ const GEN_BCE_OPTS_BWD: Kernel = k(
 const GEN_BWL_PARTIAL: Kernel = k(
     WgslModule::GeneratedMath,
     "gen_bce_with_logits_fwd_partial",
-    &[R(2), R(3), W(5)],
+    &[R(2), R(3), W(12)],
 );
 const GEN_BWL_BWD: Kernel = k(
     WgslModule::GeneratedMath,
@@ -195,7 +195,7 @@ const GEN_BWL_BWD: Kernel = k(
 const GEN_BWL_OPTS_FWD_PARTIAL: Kernel = k(
     WgslModule::GeneratedMath,
     "gen_bce_with_logits_opts_fwd_partial",
-    &[R(2), R(3), R(4), R(8), R(9), W(5), W(6)],
+    &[R(2), R(3), R(4), R(8), R(9), W(12), W(13)],
 );
 const GEN_BWL_OPTS_FWD_ELEM: Kernel = k(
     WgslModule::GeneratedMath,
@@ -210,7 +210,7 @@ const GEN_BWL_OPTS_BWD: Kernel = k(
 const GEN_KL_PARTIAL: Kernel = k(
     WgslModule::GeneratedMath,
     "gen_kl_div_fwd_partial",
-    &[R(2), R(3), W(5)],
+    &[R(2), R(3), W(12)],
 );
 const GEN_KL_BWD: Kernel = k(
     WgslModule::GeneratedMath,
@@ -230,7 +230,7 @@ const GEN_LOG_SOFTMAX_BWD: Kernel = k(
 const GEN_NLL_PARTIAL: Kernel = k(
     WgslModule::GeneratedMath,
     "gen_nll_loss_fwd_partial",
-    &[R(2), R(7), W(5)],
+    &[R(2), R(7), W(12)],
 );
 const GEN_NLL_BWD: Kernel = k(
     WgslModule::GeneratedMath,
@@ -259,13 +259,14 @@ impl WgpuBackend {
         let mut job = self.job(op);
         let pb = bind(op, &mut job, &pv)?;
         let tb = bind(op, &mut job, &tv)?;
-        let part = job.scratch((chunks as u64) * 4)?;
-        let mut words = vec![u(op, n)?];
+        let part = job.scratch((chunks as u64) * 8)?;
+        let n_u32 = u(op, n)?;
+        let mut words = vec![n_u32];
         words.extend_from_slice(extra);
         job.dispatch(partial_kernel, &words, &[&pb, &tb, &part], grid)?;
         job.dispatch(
             &GEN_REDUCE_MEAN_FINISH,
-            &[u(op, chunks)?, (n as f32).to_bits()],
+            &[u(op, chunks)?, n_u32],
             &[&part, &out_b],
             (1, 1, 1),
         )?;
@@ -857,7 +858,7 @@ impl WgpuBackend {
                 let pwb = pwv.as_ref().map(|v| bind(op, &mut job, v)).transpose()?;
                 let wb = wv.as_ref().map(|v| bind(op, &mut job, v)).transpose()?;
                 let mb = mv.as_ref().map(|v| bind(op, &mut job, v)).transpose()?;
-                let part_s = job.scratch((chunks as u64) * 4)?;
+                let part_s = job.scratch((chunks as u64) * 8)?;
                 let part_c = job.scratch((chunks as u64) * 4)?;
                 job.dispatch(
                     partial_kernel,
@@ -1090,7 +1091,7 @@ impl WgpuBackend {
         let mut job = self.job(op);
         let lpb = bind(op, &mut job, &lpv)?;
         let tb = bind(op, &mut job, &tv)?;
-        let part = job.scratch((chunks as u64) * 4)?;
+        let part = job.scratch((chunks as u64) * 8)?;
         job.dispatch(
             &GEN_NLL_PARTIAL,
             &[
@@ -1104,7 +1105,7 @@ impl WgpuBackend {
         )?;
         job.dispatch(
             &GEN_REDUCE_MEAN_FINISH,
-            &[u(op, chunks)?, (valid as f32).to_bits()],
+            &[u(op, chunks)?, valid],
             &[&part, &out_b],
             (1, 1, 1),
         )?;
