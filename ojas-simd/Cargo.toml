@@ -4,11 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-homepage.workspace = true
 readme = "README.md"
 description = "Fast-tier f32 GEMM: NEON and AVX2+FMA micro-kernels, portable mul_add fallback, optional Accelerate or CBLAS."
+keywords = ["simd", "gemm", "neon", "avx2", "ojas"]
+categories = ["science", "mathematics"]
 
 [features]
 # macOS only: exposes `sgemm_accelerate`, which links the Accelerate framework.

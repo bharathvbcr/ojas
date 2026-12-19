@@ -168,20 +168,52 @@ flowchart TD
 
 ---
 
-## Compiling & Testing
+## Installation & Testing
+
+`github.com/bharathvbcr/ojas/go` builds directly inside the unified `ojas` monorepo (`ffi/gusset` in-tree) and also bundles its C-ABI headers (`include/gusset.h` and `include/ojas_engine.h`) for standalone prebuilt artifact consumption. No external sibling repositories are required.
+
+### Option 1: Prebuilt `libgusset.a` (no Rust toolchain required)
+
+External Go projects can fetch a checksum- and ABI-verified `libgusset.a` release archive for `darwin/arm64`, `linux/amd64`, or `linux/arm64`:
+
+```bash
+# Download, SHA-256 verify, and ABI-check the prebuilt archive, then run go test:
+go run github.com/bharathvbcr/ojas/go/cmd/ojas-fetch-lib -- \
+  go test -tags gusset_pkgconfig -v -count=1 ./...
+```
+
+Or export `PKG_CONFIG_PATH` once for subsequent `go build` / `go test` commands:
+
+```bash
+export PKG_CONFIG_PATH="$(go run github.com/bharathvbcr/ojas/go/cmd/ojas-fetch-lib -print-pkg-config-path)"
+go test -tags gusset_pkgconfig -v -count=1 ./...
+```
+
+Every prebuilt archive is built with `panic = "unwind"` (Gusset R2), stripped of LLVM bitcode for Go 1.27 cgo flag checks, and verified against `SHA256SUMS` and Gusset ABI version `2` before `gusset.pc` is written.
+
+### Option 2: Build locally from source (contributors with Rust)
 
 ```bash
 # 1. Build the umbrella Rust static library archive
 cargo build -p ojas-gusset-engine
 
-# 2. Run the Go tests with pkg-config linking against target/debug/libgusset.a.
-#    -a is required: Go's build cache does not track libgusset.a!
+# 2. Run the Go tests with pkg-config linking against target/debug/libgusset.a
+#    (macOS: $PWD; Linux: $PWD/linux).
+#    -a is required after rebuilding libgusset.a because Go's build cache does not track it.
 cd go && PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -v -count=1 ./...
+```
+
+Or use the convenience Makefile / CLI helper (which also strips LLVM bitcode via `scripts/strip_bitcode.sh` into `target/gusset-stage/debug`):
+
+```bash
+make -C go test
+# or:
+cd go && go run ./cmd/ojas-fetch-lib -build-local -- go test -a -tags gusset_pkgconfig -v -count=1 ./...
 ```
 
 The tests load `../ojas-capi/tests/fixtures/nano.safetensors`, a checked-in 40 KB nanolab model (2 layers, d 16, vocab 64).
 
 > [!CAUTION]
-> The `-a` flag is **strictly required** for `go test`. Go's build cache does not monitor changes to external static archives (`libgusset.a`), so omitting `-a` may cause tests to link against stale object code.
+> When rebuilding `libgusset.a` locally, pass `-a` to `go test` (or use `make -C go test`). Go's build cache does not monitor changes to external static archives (`libgusset.a`), so omitting `-a` after a local Rust rebuild may link stale object code.
 >
-> On Linux, run with `PKG_CONFIG_PATH="$PWD/linux"` to link standard glibc libraries (`-lgcc_s -lutil -lrt -lpthread -lm -ldl -lc`) instead of Apple macOS frameworks.
+> On Linux, use `PKG_CONFIG_PATH="$PWD/linux"` (or `PKG_CONFIG_PATH="$PWD/linux/release"` for release builds) to link glibc libraries (`-lgcc_s -lutil -lrt -lpthread -lm -ldl -lc`) instead of Apple macOS frameworks.

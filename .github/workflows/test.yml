@@ -196,6 +196,9 @@ jobs:
         run: |
           go test scripts/benchreport/main.go scripts/benchreport/main_test.go
           go run scripts/benchreport/main.go check-docs
+      - name: go artifact helper tests (pure Go, no cgo)
+        working-directory: go
+        run: go test -count=1 ./internal/artifact/... ./cmd/ojas-fetch-lib/...
       - name: Build libgusset.a (debug, the profile go/*.pc link)
         run: cargo build -p ojas-gusset-engine
       - name: go test
