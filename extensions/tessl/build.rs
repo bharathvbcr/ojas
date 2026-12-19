@@ -302,6 +302,8 @@ fn disable_fp_contract(src: &Path) -> bool {
         "matmul_fixed_order.metal",
         // Deterministic CSR 256-slice gather + EMA update without FMA contraction drift.
         "emeans.metal",
+        // Fixed-order safe-math Numerics::Exact non-GEMM kernels (never in FAST_MATH_ALLOWLIST).
+        "exact_ops.metal",
     ];
     src.file_name()
         .and_then(|name| name.to_str())
