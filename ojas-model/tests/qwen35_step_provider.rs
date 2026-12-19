@@ -2166,3 +2166,219 @@ fn open_config_and_base_identity_builders_cover_all_fields() {
     assert_eq!(cfg.chunk, chunk);
     assert_eq!(cfg.activations, ActivationCheckpoint::Blocks);
 }
+
+struct InspectExtGradBackend {
+    inner: CpuBackend,
+    ext_len: usize,
+    ext_shape: [usize; 2],
+    synthetic_linear_calls: std::cell::Cell<usize>,
+    captured_embed_bwd_bits: std::cell::RefCell<Vec<Vec<u32>>>,
+}
+
+macro_rules! all_but_inspect_ext {
+    (linear_forward, { $($item:tt)* }) => {};
+    (linear_backward_input, { $($item:tt)* }) => {};
+    (embedding_backward, { $($item:tt)* }) => {};
+    ($name:ident, { $($item:tt)* }) => {
+        $($item)*
+    };
+}
+
+impl BackendCore for InspectExtGradBackend {
+    ojas_core::with_backend_methods!(forward_backend_methods, { self, self.inner, none, all_but_inspect_ext, core});
+}
+
+impl BackendFloat for InspectExtGradBackend {
+    ojas_core::with_backend_methods!(forward_backend_methods, { self, self.inner, none, all_but_inspect_ext, float});
+}
+
+impl BackendInt for InspectExtGradBackend {
+    ojas_core::with_backend_methods!(forward_backend_methods, { self, self.inner, none, all_but_inspect_ext, int});
+}
+
+impl BackendModule for InspectExtGradBackend {
+    ojas_core::with_backend_methods!(forward_backend_methods, { self, self.inner, none, all_but_inspect_ext, module});
+
+    fn linear_forward(
+        &self,
+        input: &ojas_core::Tensor,
+        weight: &ojas_core::Tensor,
+    ) -> Result<ojas_core::Tensor, ojas_core::OjasError> {
+        if weight.shape() == [1, self.ext_len] {
+            self.synthetic_linear_calls
+                .set(self.synthetic_linear_calls.get() + 1);
+        }
+        self.inner.linear_forward(input, weight)
+    }
+
+    fn linear_backward_input(
+        &self,
+        input: &ojas_core::Tensor,
+        weight: &ojas_core::Tensor,
+        grad_output: &ojas_core::Tensor,
+    ) -> Result<ojas_core::Tensor, ojas_core::OjasError> {
+        if weight.shape() == [1, self.ext_len] {
+            self.synthetic_linear_calls
+                .set(self.synthetic_linear_calls.get() + 1);
+        }
+        self.inner.linear_backward_input(input, weight, grad_output)
+    }
+
+    fn embedding_backward(
+        &self,
+        table: &ojas_core::Tensor,
+        indices: &ojas_core::Tensor,
+        grad_output: &ojas_core::Tensor,
+    ) -> Result<ojas_core::Tensor, ojas_core::OjasError> {
+        if grad_output.shape() == self.ext_shape {
+            let bits = grad_output
+                .to_f32_vec()?
+                .into_iter()
+                .map(f32::to_bits)
+                .collect();
+            self.captured_embed_bwd_bits.borrow_mut().push(bits);
+        }
+        self.inner.embedding_backward(table, indices, grad_output)
+    }
+}
+
+impl ojas_core::BackendOptim for InspectExtGradBackend {
+    ojas_core::with_backend_methods!(forward_backend_methods, { self, self.inner, none, all_but_inspect_ext, optim});
+}
+
+#[test]
+fn external_d17_gradient_bypasses_linear_and_preserves_exact_f32_bits() {
+    let d = spec().hidden;
+    let m = 2usize;
+    let be = InspectExtGradBackend {
+        inner: CpuBackend::new(ojas_core::Budget::new(4 << 30)).with_numerics(Numerics::Exact),
+        ext_len: m * d,
+        ext_shape: [m, d],
+        synthetic_linear_calls: std::cell::Cell::new(0),
+        captured_embed_bwd_bits: std::cell::RefCell::new(Vec::new()),
+    };
+    let mut p =
+        TapeStepProvider::open_lora(be, DeviceHooks::default(), open_config(16), lora_init(true))
+            .unwrap();
+
+    // Construct an f32 external gradient with non-BF16-representable low mantissa bits.
+    let dh: Vec<f32> = (0..(m * d))
+        .map(|i| {
+            let sign = if i % 2 == 0 { 1.0f32 } else { -1.0f32 };
+            let raw = sign * (1.0 + ((i % 31) as f32 + 1.0) * 1.220_703_1e-4);
+            let v = f32::from_bits(raw.to_bits() | (0x0000_0055 + (i as u32 & 0xff)));
+            // Sanity check: BF16 truncation would alter this f32 value.
+            assert_ne!(
+                v.to_bits() & 0xffff_0000,
+                v.to_bits(),
+                "test gradient must carry non-BF16 low mantissa bits"
+            );
+            v
+        })
+        .collect();
+    let dh_bits: Vec<u32> = dh.iter().map(|v| v.to_bits()).collect();
+
+    // 1. Choice-only D17 (row_scale == 0.0, hidden_at non-empty).
+    let choice_only = job(10, 7, 0.0, true);
+    assert_eq!(choice_only.hidden.len(), m);
+    let mut ext1 = |_: &[u32], _: &[f32]| -> Result<Vec<f32>, StepError> { Ok(dh.clone()) };
+    p.accumulate(&choice_only.view(), BankMode::Overwrite, Some(&mut ext1))
+        .unwrap();
+
+    // 2. Combined CE + D17 (row_scale > 0.0, hidden_at non-empty).
+    let combined = job(10, 7, 0.5, true);
+    let mut ext2 = |_: &[u32], _: &[f32]| -> Result<Vec<f32>, StepError> { Ok(dh.clone()) };
+    p.accumulate(&combined.view(), BankMode::Overwrite, Some(&mut ext2))
+        .unwrap();
+
+    assert_eq!(
+        p.backend().synthetic_linear_calls.get(),
+        0,
+        "TapeStepProvider::run_pass must not inject external dh via tape.linear"
+    );
+    let captured = p.backend().captured_embed_bwd_bits.borrow();
+    assert_eq!(
+        captured.len(),
+        2,
+        "expected embedding_backward to receive dh for both choice-only and combined passes"
+    );
+    assert_eq!(
+        captured[0], dh_bits,
+        "choice-only D17 pass must preserve exact f32 mantissa bits of dh at residual boundary"
+    );
+    assert_eq!(
+        captured[1], dh_bits,
+        "combined CE + D17 pass must preserve exact f32 mantissa bits of dh at residual boundary"
+    );
+}
+
+#[test]
+fn score_forward_hidden_extracts_hidden_states_matching_accumulate_without_mutating_bank() {
+    use ojas_train::lappi::step::AdapterMode;
+
+    let mut p = open(16, true);
+    let j = job(10, 11, 0.0, true);
+
+    // Seed the gradient bank first so we can verify forward-only scoring never mutates it.
+    let seed_job = job(10, 12, 1.0, false);
+    p.accumulate(&seed_job.view(), BankMode::Overwrite, None)
+        .unwrap();
+    let sq_norm_before = p.grad_sq_norm().unwrap();
+    let grads_before = bits_all(&p.read_gradients().unwrap());
+
+    // Capture forward hidden states and loss from accumulate on a fresh provider.
+    let mut p_ref = open(16, true);
+    let mut accum_hidden = Vec::new();
+    let mut capture = |_: &[u32], h: &[f32]| -> Result<Vec<f32>, StepError> {
+        accum_hidden = h.to_vec();
+        Ok(vec![0.0; h.len()])
+    };
+    let accum_loss = p_ref
+        .accumulate(&j.view(), BankMode::Overwrite, Some(&mut capture))
+        .unwrap();
+
+    // Forward-only scoring with rows + hidden_at.
+    let scored = p
+        .score_forward_hidden(&j.view(), AdapterMode::Enabled)
+        .expect("score_forward_hidden must accept non-empty hidden_at");
+    assert_eq!(scored.loss_sum.to_bits(), accum_loss.to_bits());
+    assert_eq!(
+        bits(&scored.hidden),
+        bits(&accum_hidden),
+        "score_forward_hidden hidden states must match accumulate forward outputs bit-for-bit"
+    );
+
+    // Forward-only scoring with hidden_at only (no CE rows).
+    let mut hidden_only = job(10, 11, 0.0, true);
+    hidden_only.positions.clear();
+    hidden_only.targets.clear();
+    let scored_hidden_only = p
+        .score_forward_hidden(&hidden_only.view(), AdapterMode::Enabled)
+        .expect("score_forward_hidden must support hidden_at with empty rows");
+    assert_eq!(scored_hidden_only.loss_sum, 0.0);
+    assert_eq!(bits(&scored_hidden_only.hidden), bits(&accum_hidden));
+
+    // AdapterMode::Disabled returns base-only hidden states of the same length, differing from LoRA.
+    let scored_base = p
+        .score_forward_hidden(&hidden_only.view(), AdapterMode::Disabled)
+        .expect("score_forward_hidden must support AdapterMode::Disabled on LoRA");
+    assert_eq!(scored_base.hidden.len(), accum_hidden.len());
+    assert_ne!(
+        bits(&scored_base.hidden),
+        bits(&accum_hidden),
+        "nonzero LoRA adapters should change extracted hidden states"
+    );
+
+    // score_forward also accepts non-empty hidden_at and returns the matching loss_sum.
+    let loss_only = p
+        .score_forward(&j.view(), AdapterMode::Enabled)
+        .expect("score_forward must accept non-empty hidden_at");
+    assert_eq!(loss_only.to_bits(), accum_loss.to_bits());
+
+    // Gradient bank is untouched.
+    assert_eq!(
+        p.grad_sq_norm().unwrap().to_bits(),
+        sq_norm_before.to_bits()
+    );
+    assert_eq!(bits_all(&p.read_gradients().unwrap()), grads_before);
+}

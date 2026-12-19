@@ -66,7 +66,8 @@ pub mod prelude {
         ReduceOnPlateauConfig, ScheduleError, ThresholdMode,
     };
     pub use crate::lappi::step::{
-        AdapterMode, BankMode, ParamSpec, SequenceJob, StepError, StepProvider, StorageDtype,
+        AdapterMode, BankMode, ForwardScore, ParamSpec, SequenceJob, StepError, StepProvider,
+        StorageDtype,
     };
     pub use crate::lappi::trainer::{
         train, CheckpointPolicy, EtaRule, Hooks, LappiTrainConfig, Objective, Progress,

@@ -183,7 +183,8 @@ pub struct SequenceJob<'a> {
 }
 
 /// Whether trainable adapters (such as LoRA branches) are active during a
-/// forward-only scoring pass ([`StepProvider::score_forward`]).
+/// forward-only scoring pass ([`StepProvider::score_forward`] or
+/// [`StepProvider::score_forward_hidden`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdapterMode {
     /// Run with trainable adapters active (policy scoring).
@@ -191,6 +192,17 @@ pub enum AdapterMode {
     /// Bypass trainable adapters and score with the resident frozen base weights
     /// alone (reference scoring).
     Disabled,
+}
+
+/// Output of [`StepProvider::score_forward_hidden`]: the unscaled sum of row
+/// cross-entropies and the final hidden states extracted at `job.hidden_at`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForwardScore {
+    /// Unscaled sum of the row cross-entropies (`0.0` for no rows).
+    pub loss_sum: f64,
+    /// Row-major `f32` final hidden states at `job.hidden_at`
+    /// (`job.hidden_at.len() * hidden` values; empty when `job.hidden_at` is empty).
+    pub hidden: Vec<f32>,
 }
 
 /// One DPO preference pair submitted for on-device loss and gradient accumulation
@@ -633,6 +645,24 @@ pub trait StepProvider {
     ) -> Result<f64, StepError> {
         Err(StepError::Unsupported(
             "this provider does not support adapter-toggleable forward-only scoring".into(),
+        ))
+    }
+
+    /// Forward-only scoring of one sequence that also extracts the final hidden states
+    /// (after the final norm) at `job.hidden_at` without running backward or touching
+    /// the gradient bank.
+    ///
+    /// Returns [`ForwardScore`] containing the unscaled row cross-entropy sum (`0.0` for
+    /// no rows) and the row-major `f32` hidden vectors at `job.hidden_at` (empty when
+    /// `job.hidden_at` is empty). Providers that do not support forward-only hidden
+    /// extraction fail closed with [`StepError::Unsupported`].
+    fn score_forward_hidden(
+        &mut self,
+        _job: &SequenceJob<'_>,
+        _adapters: AdapterMode,
+    ) -> Result<ForwardScore, StepError> {
+        Err(StepError::Unsupported(
+            "this provider does not support forward-only hidden-state scoring".into(),
         ))
     }
 
@@ -1134,6 +1164,14 @@ mod tests {
         ));
         assert!(matches!(
             p.score_forward(&j, AdapterMode::Disabled),
+            Err(StepError::Unsupported(_))
+        ));
+        assert!(matches!(
+            p.score_forward_hidden(&j, AdapterMode::Enabled),
+            Err(StepError::Unsupported(_))
+        ));
+        assert!(matches!(
+            p.score_forward_hidden(&j, AdapterMode::Disabled),
             Err(StepError::Unsupported(_))
         ));
         assert!(matches!(
