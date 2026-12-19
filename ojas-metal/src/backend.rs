@@ -11129,6 +11129,15 @@ mod portable_tests {
         );
         check("kv_cache_write", b.kv_cache_write(&mut m, &t, 0));
         check(
+            "paged_kv_cache_write",
+            b.paged_kv_cache_write(&mut m, &t, &t),
+        );
+        check(
+            "paged_attention_forward",
+            b.paged_attention_forward(&t, &t, &t, &t, &t, &t, None)
+                .map(drop),
+        );
+        check(
             "dequant_affine_bf16",
             b.dequant_affine_bf16(&t, &t, &t, AffineSpec::q8())
                 .map(drop),
@@ -11279,90 +11288,20 @@ mod portable_tests {
     }
 
     #[test]
-    fn non_f32_kv_cache_and_paged_attention_fail_closed_unsupported() {
+    fn non_f32_kv_cache_and_paged_attention_are_listed_in_capabilities() {
         let b = dummy_backend();
         let caps = b.capabilities();
-        assert!(
-            !caps.supported_ops.contains(&"paged_kv_cache_write"),
-            "paged_kv_cache_write must not be listed in MetalBackend::capabilities().supported_ops"
-        );
-        assert!(
-            !caps.supported_ops.contains(&"paged_attention_forward"),
-            "paged_attention_forward must not be listed in MetalBackend::capabilities().supported_ops"
-        );
-
-        let budget = b.budget();
-        let q = Tensor::zeros(&[1, 1, 2, 8], DType::F32, budget).unwrap();
-        let src = Tensor::zeros(&[1, 1, 2, 8], DType::F32, budget).unwrap();
-        for cache_dtype in [DType::Bf16, DType::Fp8E4M3] {
-            let mut cache = Tensor::zeros(&[1, 4, 2, 8], cache_dtype, budget).unwrap();
-            let write_res = b.kv_cache_write(&mut cache, &src, 0);
+        for op in [
+            "kv_cache_write",
+            "cached_attention_forward",
+            "paged_kv_cache_write",
+            "paged_attention_forward",
+        ] {
             assert!(
-                matches!(
-                    write_res,
-                    Err(OjasError::Unsupported {
-                        op: "kv_cache_write",
-                        ..
-                    })
-                ),
-                "kv_cache_write({cache_dtype:?}) must fail closed with Unsupported, got {write_res:?}"
-            );
-
-            let k_cache = Tensor::zeros(&[1, 4, 2, 8], cache_dtype, budget).unwrap();
-            let v_cache = Tensor::zeros(&[1, 4, 2, 8], cache_dtype, budget).unwrap();
-            let attn_res = b.cached_attention_forward(&q, &k_cache, &v_cache, 1, None);
-            assert!(
-                matches!(
-                    attn_res,
-                    Err(OjasError::Unsupported {
-                        op: "cached_attention_forward",
-                        ..
-                    })
-                ),
-                "cached_attention_forward({cache_dtype:?}) must fail closed with Unsupported, got {attn_res:?}"
+                caps.supported_ops.contains(&op),
+                "{op} must be listed in MetalBackend::capabilities().supported_ops"
             );
         }
-
-        let mut pool = Tensor::zeros(&[2, 4, 2, 8], DType::F32, budget).unwrap();
-        let paged_src = Tensor::zeros(&[1, 2, 8], DType::F32, budget).unwrap();
-        let slots = Tensor::from_u32(&[0], &[1], budget).unwrap();
-        let paged_write_res = b.paged_kv_cache_write(&mut pool, &paged_src, &slots);
-        assert!(
-            matches!(
-                paged_write_res,
-                Err(OjasError::Unsupported {
-                    op: "paged_kv_cache_write",
-                    ..
-                })
-            ),
-            "paged_kv_cache_write must fail closed with Unsupported, got {paged_write_res:?}"
-        );
-
-        let paged_q = Tensor::zeros(&[1, 2, 8], DType::F32, budget).unwrap();
-        let k_pool = Tensor::zeros(&[2, 4, 2, 8], DType::F32, budget).unwrap();
-        let v_pool = Tensor::zeros(&[2, 4, 2, 8], DType::F32, budget).unwrap();
-        let block_tables = Tensor::from_u32(&[0], &[1, 1], budget).unwrap();
-        let context_lens = Tensor::from_u32(&[1], &[1], budget).unwrap();
-        let query_offsets = Tensor::from_u32(&[0, 1], &[2], budget).unwrap();
-        let paged_attn_res = b.paged_attention_forward(
-            &paged_q,
-            &k_pool,
-            &v_pool,
-            &block_tables,
-            &context_lens,
-            &query_offsets,
-            None,
-        );
-        assert!(
-            matches!(
-                paged_attn_res,
-                Err(OjasError::Unsupported {
-                    op: "paged_attention_forward",
-                    ..
-                })
-            ),
-            "paged_attention_forward must fail closed with Unsupported, got {paged_attn_res:?}"
-        );
     }
 }
 
@@ -11669,5 +11608,149 @@ mod policy_tests {
         drop(biases);
         drop(b);
         assert!(responder.join().unwrap(), "expected Cmd::DequantAffine");
+    }
+
+    #[test]
+    fn non_f32_kv_cache_and_paged_attention_dispatch_on_metal_link() {
+        use crate::link::{CancelState, DeviceInfo};
+        use std::sync::mpsc;
+
+        let budget = Budget::new(1 << 20);
+        let waits = Arc::new(Waits::default());
+        let cancel = Arc::new(CancelState::default());
+        let (tx, rx) = mpsc::channel();
+        let device = DeviceInfo {
+            name: "stub-metal".to_string(),
+            tensorops: true,
+        };
+        let link = Arc::new(Link::new(tx, device, waits, budget.cap_bytes(), cancel));
+        let b = MetalBackend {
+            link,
+            budget,
+            policy: ExecutionPolicy::new(Numerics::Fast, false, Conv2dTensorOps::Off),
+        };
+
+        let responder = std::thread::spawn(move || {
+            let mut kv_write_dtypes = Vec::new();
+            let mut cached_attn_dtypes = Vec::new();
+            let mut saw_paged_write = false;
+            let mut saw_paged_attn = false;
+            let mut next_id = 200u64;
+            while let Ok(msg) = rx.recv() {
+                match msg.cmd {
+                    Cmd::Read { .. } => {
+                        panic!("KV/paged ops must not issue Cmd::Read host downloads");
+                    }
+                    Cmd::KvWrite { cache_dtype, .. } => {
+                        kv_write_dtypes.push(cache_dtype);
+                        if let Some(reply) = msg.reply {
+                            reply.send(Ok(Reply::Done)).unwrap();
+                        }
+                    }
+                    Cmd::CachedAttn { kv_dtype, .. } => {
+                        cached_attn_dtypes.push(kv_dtype);
+                        let reply = msg.reply.expect("CachedAttn expects a reply");
+                        next_id += 1;
+                        reply
+                            .send(Ok(Reply::Bufs(vec![crate::link::NewBuf {
+                                id: next_id,
+                                bytes: 16 * 4,
+                            }])))
+                            .unwrap();
+                    }
+                    Cmd::PagedKvWrite { pool_dtype, .. } => {
+                        assert_eq!(pool_dtype, KvDtype::Bf16);
+                        saw_paged_write = true;
+                        if let Some(reply) = msg.reply {
+                            reply.send(Ok(Reply::Done)).unwrap();
+                        }
+                    }
+                    Cmd::PagedAttn { kv_dtype, .. } => {
+                        assert_eq!(kv_dtype, KvDtype::Fp8E4M3);
+                        saw_paged_attn = true;
+                        let reply = msg.reply.expect("PagedAttn expects a reply");
+                        next_id += 1;
+                        reply
+                            .send(Ok(Reply::Bufs(vec![crate::link::NewBuf {
+                                id: next_id,
+                                bytes: 16 * 4,
+                            }])))
+                            .unwrap();
+                    }
+                    _ => {
+                        if let Some(reply) = msg.reply {
+                            let _ = reply.send(Ok(Reply::Done));
+                        }
+                    }
+                }
+            }
+            (
+                kv_write_dtypes,
+                cached_attn_dtypes,
+                saw_paged_write,
+                saw_paged_attn,
+            )
+        });
+
+        let q = device_tensor(&b, 1, &[1, 1, 2, 8], DType::F32);
+        let src = device_tensor(&b, 2, &[1, 1, 2, 8], DType::F32);
+        for (i, cache_dtype) in [DType::Bf16, DType::Fp8E4M3].into_iter().enumerate() {
+            let base = 10 + (i as u64) * 10;
+            let mut cache = device_tensor(&b, base, &[1, 4, 2, 8], cache_dtype);
+            b.kv_cache_write(&mut cache, &src, 0).unwrap();
+
+            let k_cache = device_tensor(&b, base + 1, &[1, 4, 2, 8], cache_dtype);
+            let v_cache = device_tensor(&b, base + 2, &[1, 4, 2, 8], cache_dtype);
+            let out = b
+                .cached_attention_forward(&q, &k_cache, &v_cache, 1, None)
+                .unwrap();
+            assert_eq!(out.shape(), &[1, 1, 2, 8]);
+        }
+
+        let mut pool = device_tensor(&b, 40, &[2, 4, 2, 8], DType::Bf16);
+        let paged_src = device_tensor(&b, 41, &[1, 2, 8], DType::F32);
+        let slots = device_tensor(&b, 42, &[1], DType::U32);
+        b.paged_kv_cache_write(&mut pool, &paged_src, &slots)
+            .unwrap();
+
+        let paged_q = device_tensor(&b, 50, &[1, 2, 8], DType::F32);
+        let k_pool = device_tensor(&b, 51, &[2, 4, 2, 8], DType::Fp8E4M3);
+        let v_pool = device_tensor(&b, 52, &[2, 4, 2, 8], DType::Fp8E4M3);
+        let block_tables = device_tensor(&b, 53, &[1, 1], DType::U32);
+        let context_lens = device_tensor(&b, 54, &[1], DType::U32);
+        let query_offsets = device_tensor(&b, 55, &[2], DType::U32);
+        let paged_out = b
+            .paged_attention_forward(
+                &paged_q,
+                &k_pool,
+                &v_pool,
+                &block_tables,
+                &context_lens,
+                &query_offsets,
+                None,
+            )
+            .unwrap();
+        assert_eq!(paged_out.shape(), &[1, 2, 8]);
+
+        drop(paged_out);
+        drop(query_offsets);
+        drop(context_lens);
+        drop(block_tables);
+        drop(v_pool);
+        drop(k_pool);
+        drop(paged_q);
+        drop(slots);
+        drop(paged_src);
+        drop(pool);
+        drop(src);
+        drop(q);
+        drop(b);
+
+        let (kv_write_dtypes, cached_attn_dtypes, saw_paged_write, saw_paged_attn) =
+            responder.join().unwrap();
+        assert_eq!(kv_write_dtypes, vec![KvDtype::Bf16, KvDtype::Fp8E4M3]);
+        assert_eq!(cached_attn_dtypes, vec![KvDtype::Bf16, KvDtype::Fp8E4M3]);
+        assert!(saw_paged_write, "expected Cmd::PagedKvWrite");
+        assert!(saw_paged_attn, "expected Cmd::PagedAttn");
     }
 }
