@@ -179,8 +179,20 @@ def normalize_if_expr(value: str) -> str:
     return norm(v)
 
 
-def workflow_has_pull_request_trigger(text: str) -> bool:
+def runs_on_input_name(value: str):
+    """If `runs-on` is `${{ inputs.<name> }}` or `${{ fromJSON(inputs.<name>) }}`, return `<name>`."""
+    if not value:
+        return None
+    m = re.fullmatch(
+        r"\$\{\{\s*(?:from[Jj][Ss][Oo][Nn]\(\s*)?inputs\.([A-Za-z_][A-Za-z0-9_-]*)(?:\s*\))?\s*\}\}",
+        value.strip(),
+    )
+    return m.group(1) if m else None
+
+
+def workflow_triggers(text: str) -> set[str]:
     lines = text.splitlines()
+    triggers = set()
     for i, line in enumerate(lines):
         if is_blank_or_comment(line) or indent(line) != 0:
             continue
@@ -189,8 +201,9 @@ def workflow_has_pull_request_trigger(text: str) -> bool:
             continue
         clean = strip_comment(kv[1]).strip()
         if clean:
-            toks = re.sub(r"[\[\],\"']", " ", clean).split()
-            return any(t in ("pull_request", "pull_request_target") for t in toks)
+            for t in re.sub(r"[\[\],\"']", " ", clean).split():
+                triggers.add(t)
+            return triggers
         ti = None
         for nxt in lines[i + 1 :]:
             if is_blank_or_comment(nxt):
@@ -200,7 +213,7 @@ def workflow_has_pull_request_trigger(text: str) -> bool:
             ti = indent(nxt)
             break
         if ti is None:
-            return False
+            return triggers
         for nxt in lines[i + 1 :]:
             if is_blank_or_comment(nxt):
                 continue
@@ -211,14 +224,89 @@ def workflow_has_pull_request_trigger(text: str) -> bool:
             trimmed = nxt[ti:].strip()
             if trimmed.startswith("-"):
                 item = unquote(strip_comment(trimmed[1:]).strip())
-                if item in ("pull_request", "pull_request_target"):
-                    return True
+                if item:
+                    triggers.add(item)
             else:
                 tkv = split_key(trimmed)
-                if tkv and tkv[0] in ("pull_request", "pull_request_target"):
-                    return True
-        return False
-    return False
+                if tkv:
+                    triggers.add(tkv[0])
+        return triggers
+    return triggers
+
+
+def workflow_has_pull_request_trigger(text: str) -> bool:
+    return bool(workflow_triggers(text) & {"pull_request", "pull_request_target"})
+
+
+def workflow_call_input_default(text: str, input_name: str):
+    """Extract `on.workflow_call.inputs.<input_name>.default` if present."""
+    lines = text.splitlines()
+    in_on = False
+    in_wc = False
+    wc_indent = None
+    in_inputs = False
+    inputs_indent = None
+    in_target = False
+    target_indent = None
+    for i, line in enumerate(lines):
+        if is_blank_or_comment(line):
+            continue
+        ind = indent(line)
+        if not in_on:
+            if ind == 0:
+                kv = split_key(line)
+                if kv and kv[0] == "on" and not strip_comment(kv[1]).strip():
+                    in_on = True
+            continue
+        if ind == 0:
+            break
+        if not in_wc:
+            kv = split_key(line)
+            if kv and kv[0] == "workflow_call":
+                in_wc = True
+                wc_indent = ind
+            continue
+        if ind <= wc_indent:
+            break
+        if not in_inputs:
+            kv = split_key(line)
+            if kv and kv[0] == "inputs":
+                in_inputs = True
+                inputs_indent = ind
+            continue
+        if ind <= inputs_indent:
+            break
+        if not in_target:
+            kv = split_key(line)
+            if kv and kv[0] == input_name:
+                in_target = True
+                target_indent = ind
+            continue
+        if ind <= target_indent:
+            break
+        kv = split_key(line)
+        if kv and kv[0] == "default":
+            return unquote(value_of(lines[i:], ind, kv[1]))
+    return None
+
+
+def parse_with_map(lines, with_indent: int) -> dict[str, str]:
+    out = {}
+    ci = None
+    for idx, l in enumerate(lines[1:], start=1):
+        if is_blank_or_comment(l):
+            continue
+        ind = indent(l)
+        if ind <= with_indent:
+            break
+        if ci is None:
+            ci = ind
+        if ind != ci:
+            continue
+        kv = split_key(l)
+        if kv:
+            out[kv[0]] = unquote(value_of(lines[idx:], ind, kv[1]))
+    return out
 
 
 def permissions_grants_id_token_write(lines, perm_indent: int, inline: str) -> bool:
@@ -313,7 +401,9 @@ def parse_jobs(text: str):
         body = section[i + 1 : end]
         pi = next((indent(b) for b in body if not is_blank_or_comment(b)), None)
         hosted = False
-        uses = False
+        runs_on_inp = None
+        uses_ref = None
+        with_map = {}
         if_expr = None
         env_name = None
         job_id_token = None
@@ -326,7 +416,9 @@ def parse_jobs(text: str):
                     continue
                 key, inline = kv
                 if key == "runs-on":
-                    hosted = runs_on_is_hosted(value_of(body[n:], pi, inline), body)
+                    val = value_of(body[n:], pi, inline)
+                    hosted = runs_on_is_hosted(val, body)
+                    runs_on_inp = runs_on_input_name(val)
                 elif key == "if":
                     if_expr = normalize_if_expr(value_of(body[n:], pi, inline))
                 elif key == "environment":
@@ -334,9 +426,14 @@ def parse_jobs(text: str):
                 elif key == "permissions":
                     job_id_token = permissions_grants_id_token_write(body[n:], pi, inline)
                 elif key == "uses":
-                    uses = True
+                    uses_ref = unquote(strip_comment(inline).strip())
+                elif key == "with":
+                    with_map = parse_with_map(body[n:], pi)
         jobs[head] = {
-            "hosted": False if uses else hosted,
+            "hosted": False if uses_ref else hosted,
+            "runs_on_input": runs_on_inp,
+            "uses": uses_ref,
+            "with": with_map,
             "if": if_expr,
             "environment": env_name,
             "id_token_write": top_id_token_write if job_id_token is None else job_id_token,
@@ -521,12 +618,73 @@ def check_dir(workflows_dir: pathlib.Path) -> list[str]:
     fork_ctx = make_ctx("pull_request", "external-fork/ojas", labels=["run-gpu"])
     same_repo_ctx = make_ctx("pull_request", "bharathvbcr/ojas", labels=["run-gpu"])
 
+    parsed = {}
     for wf in files:
         text = wf.read_text(encoding="utf-8")
-        has_pr = workflow_has_pull_request_trigger(text)
-        jobs = parse_jobs(text)
+        triggers = workflow_triggers(text)
+        parsed[wf.name] = {
+            "text": text,
+            "triggers": triggers,
+            "is_reusable_only": triggers == {"workflow_call"},
+            "has_pr": bool(triggers & {"pull_request", "pull_request_target"}),
+            "jobs": parse_jobs(text),
+        }
+
+    def local_reusable_target(uses_ref: str):
+        if not uses_ref or not uses_ref.startswith("./.github/workflows/"):
+            return None
+        name = uses_ref[len("./.github/workflows/") :]
+        if "/" in name or name in ("", ".", ".."):
+            return None
+        return name if name in parsed else None
+
+    def job_is_effectively_hosted(wf_name: str, job: dict) -> bool:
+        if job["uses"] is None:
+            if job["hosted"]:
+                return True
+            if parsed[wf_name]["is_reusable_only"] and job["runs_on_input"]:
+                default = workflow_call_input_default(
+                    parsed[wf_name]["text"], job["runs_on_input"]
+                )
+                return bool(default) and runs_on_is_hosted(default)
+            return False
+        target = local_reusable_target(job["uses"])
+        if target is None:
+            return False
+        tinfo = parsed[target]
+        if "workflow_call" not in tinfo["triggers"] or not tinfo["jobs"]:
+            return False
+        for tjob in tinfo["jobs"].values():
+            if tjob["uses"] is not None:
+                return False
+            if tjob["hosted"]:
+                continue
+            if tjob["runs_on_input"]:
+                inp = tjob["runs_on_input"]
+                eff = (
+                    job["with"][inp]
+                    if inp in job["with"]
+                    else workflow_call_input_default(tinfo["text"], inp)
+                )
+                if eff and runs_on_is_hosted(eff):
+                    continue
+            return False
+        return True
+
+    def job_grants_id_token_write(job: dict) -> bool:
+        if job["id_token_write"]:
+            return True
+        target = local_reusable_target(job["uses"])
+        if target is None:
+            return False
+        return any(tjob["id_token_write"] for tjob in parsed[target]["jobs"].values())
+
+    for wf in files:
+        info = parsed[wf.name]
+        has_pr = info["has_pr"]
+        jobs = info["jobs"]
         for jid, job in jobs.items():
-            if not job["hosted"]:
+            if not job_is_effectively_hosted(wf.name, job):
                 if job["if"] is None:
                     errors.append(f"{wf.name}:{jid}: non-hosted job missing if: guard")
                 else:
@@ -538,7 +696,7 @@ def check_dir(workflows_dir: pathlib.Path) -> list[str]:
                     except ValueError as exc:
                         errors.append(f"{wf.name}:{jid}: failed to evaluate non-hosted if: {exc}")
 
-            if has_pr and job["id_token_write"]:
+            if has_pr and job_grants_id_token_write(job):
                 env_ok = job["environment"] is not None
                 expr_blocks_fork = False
                 if job["if"] is not None:
