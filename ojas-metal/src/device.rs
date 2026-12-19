@@ -19,7 +19,9 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{mpsc, Arc};
 use std::thread;
 
-use ojas_core::backend_contract::{sdpa_scale, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS};
+use ojas_core::backend_contract::{
+    cached_attention_partial_elems, sdpa_scale, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS,
+};
 use ojas_core::{Budget, OjasError};
 use tessl::dispatch::{self, set_f32, set_gpu_buf_offset, set_u32, Binder};
 use tessl::embedgemma2::{encoder_attn, EncoderAttnDims};
@@ -45,9 +47,9 @@ use crate::link::{
     cached_attn_origin, cached_attn_part, cached_attn_splits, copied_at, device_lost, metal_err,
     norm_chunks, record_process_memory, reduce_groups, rms_w_chunks, Arg, AttnExtra, AttnGeom,
     BilinearGeom, CancelState, Cmd, Conv1dGeom, ConvGeom, DeviceInfo, EmbedRows, EncAttnGeom,
-    FoldBox, GdnArgs, GroupNormGeom, Lane, LceGeom, LendArg, LendOutcome, MetalDeviceLease, Msg,
-    NewBuf, ReadAs, Reply, Res, RmsSide, RopeMode, RunBox, SdpaGeom, SourceBox, SourceOutcome,
-    UploadRoute, Wait, Waits, SQ_OUT_WORDS,
+    FoldBox, GdnArgs, GroupNormGeom, KvDtype, Lane, LceGeom, LendArg, LendOutcome,
+    MetalDeviceLease, Msg, NewBuf, ReadAs, Reply, Res, RmsSide, RopeMode, RunBox, SdpaGeom,
+    SourceBox, SourceOutcome, UploadRoute, Wait, Waits, SQ_OUT_WORDS,
 };
 use crate::permute::{self, Plan};
 
@@ -242,12 +244,18 @@ const KERNELS: &[&str] = &[
     "ojas_acc_check",
     "ojas_acc_apply",
     "ojas_kv_write",
+    "tessl_kv_write_typed",
     "ojas_lce_stats",
     "ojas_lce_loss",
     "ojas_lce_grad",
     "ojas_add_into",
     "ojas_cached_attn",
+    "tessl_cached_attn_typed",
     "ojas_cached_attn_merge",
+    "tessl_kv_attn_merge",
+    "tessl_paged_kv_check",
+    "tessl_paged_kv_write",
+    "tessl_paged_attn",
     "ojas_permute",
     "ojas_permute_runs",
     "ojas_permute_tile",
@@ -257,6 +265,7 @@ const KERNELS: &[&str] = &[
     "ojas_round_bf16",
     "ojas_bf16_to_f32",
     "ojas_check_finite_bf16",
+    "tessl_check_finite_fp8",
     "ojas_f32_to_bf16",
     "ojas_silu_fwd",
     "ojas_silu_bwd",
@@ -565,6 +574,17 @@ struct Half {
     base: usize,
     first: usize,
     n: usize,
+}
+
+/// A contiguous typed KV window (`F32`, `Bf16`, or `Fp8E4M3`): `n` elements of
+/// `dtype` from element `first` of a 4-byte-aligned binding at byte `base`.
+#[derive(Clone)]
+struct TypedView {
+    buf: GpuBuffer,
+    base: usize,
+    first: usize,
+    n: usize,
+    dtype: KvDtype,
 }
 
 fn bind(b: &mut Binder<'_>, v: &V, index: usize) {
@@ -1478,6 +1498,36 @@ impl Worker {
         })
     }
 
+    /// A typed KV window of `a` (`a.n` elements of `dtype` from byte `a.off`).
+    fn typed_view(&self, a: Arg, dtype: KvDtype) -> Res<TypedView> {
+        let elem = dtype.elem_bytes();
+        let buf = self
+            .bufs
+            .get(&a.id)
+            .cloned()
+            .ok_or_else(|| metal_err(format!("unknown device buffer {}", a.id)))?;
+        let end =
+            a.n.checked_mul(elem)
+                .and_then(|b| b.checked_add(a.off))
+                .ok_or_else(|| metal_err("device window overflows"))?;
+        if !a.off.is_multiple_of(elem) || end > buf.nbytes() {
+            return Err(metal_err(format!(
+                "{dtype:?} window [{}, {end}) does not fit device buffer {} of {} bytes",
+                a.off,
+                a.id,
+                buf.nbytes()
+            )));
+        }
+        let base = a.off & !3;
+        Ok(TypedView {
+            buf,
+            base,
+            first: (a.off - base) / elem,
+            n: a.n,
+            dtype,
+        })
+    }
+
     /// A byte window of `a` (`a.n` 1-byte elements from byte `a.off`).
     fn byte_view(&self, a: Arg) -> Res<V> {
         let buf = self
@@ -1834,6 +1884,30 @@ impl Worker {
                 set_u32(b, first, 4);
             },
         )
+    }
+
+    /// [`Self::check`] of a typed KV window (`F32`, `Bf16`, or `Fp8E4M3`).
+    fn check_typed(&self, st: &St, v: &TypedView, word: u32) -> Res<()> {
+        let (n, first) = (u32_of(v.n)?, u32_of(v.first)?);
+        let kernel = match v.dtype {
+            KvDtype::F32 => {
+                return self.k1("ojas_check_finite", v.n.div_ceil(CHECK_PER_THREAD), |b| {
+                    set_gpu_buf_offset(b, &v.buf, v.base, 0);
+                    bind_st(b, st, 1);
+                    set_u32(b, n, 2);
+                    set_u32(b, word, 3);
+                });
+            }
+            KvDtype::Bf16 => "ojas_check_finite_bf16",
+            KvDtype::Fp8E4M3 => "tessl_check_finite_fp8",
+        };
+        self.k1(kernel, v.n.div_ceil(CHECK_PER_THREAD), |b| {
+            set_gpu_buf_offset(b, &v.buf, v.base, 0);
+            bind_st(b, st, 1);
+            set_u32(b, n, 2);
+            set_u32(b, word, 3);
+            set_u32(b, first, 4);
+        })
     }
 
     /// Whether window `a` of `elem`-byte elements lies inside a range of its
@@ -2603,6 +2677,7 @@ impl Worker {
                 q,
                 k,
                 v,
+                kv_dtype,
                 batch,
                 tq,
                 heads,
@@ -2615,17 +2690,80 @@ impl Worker {
                 q,
                 k,
                 v,
+                kv_dtype,
                 [batch, tq, heads, kv_heads, d, cap, kv_len, window],
             ),
             Cmd::KvWrite {
                 cache,
                 src,
+                cache_dtype,
+                src_dtype,
                 batch,
                 tn,
                 cap,
                 row,
                 at,
-            } => self.kv_write(cache, src, batch, tn, cap, row, at),
+            } => self.kv_write(cache, src, cache_dtype, src_dtype, batch, tn, cap, row, at),
+            Cmd::PagedKvWrite {
+                pool,
+                src,
+                slot_mapping,
+                pool_dtype,
+                src_dtype,
+                num_tokens,
+                row,
+                total_slots,
+                check_slots,
+            } => self.paged_kv_write(
+                pool,
+                src,
+                slot_mapping,
+                pool_dtype,
+                src_dtype,
+                num_tokens,
+                row,
+                total_slots,
+                check_slots,
+            ),
+            Cmd::PagedAttn {
+                q,
+                k_pool,
+                v_pool,
+                block_tables,
+                context_lens,
+                query_offsets,
+                kv_dtype,
+                total_q,
+                num_seqs,
+                max_blocks_per_seq,
+                num_blocks,
+                block_size,
+                heads,
+                kv_heads,
+                d,
+                window,
+                splits,
+            } => self.paged_attn(
+                q,
+                k_pool,
+                v_pool,
+                block_tables,
+                context_lens,
+                query_offsets,
+                kv_dtype,
+                [
+                    total_q,
+                    num_seqs,
+                    max_blocks_per_seq,
+                    num_blocks,
+                    block_size,
+                    heads,
+                    kv_heads,
+                    d,
+                    window,
+                    splits,
+                ],
+            ),
             Cmd::AdamW {
                 p,
                 g,
@@ -7930,8 +8068,15 @@ impl Worker {
     }
 
     /// One threadgroup of [`CA_THREADS`] per (query, head) and batch; the
-    /// finite checks are inside `ojas_cached_attn` (see its comment).
-    fn cached_attn(&mut self, q: Arg, k: Arg, v: Arg, dims: [u32; 8]) -> Res<Reply> {
+    /// finite checks are inside `ojas_cached_attn` / `tessl_cached_attn_typed`.
+    fn cached_attn(
+        &mut self,
+        q: Arg,
+        k: Arg,
+        v: Arg,
+        kv_dtype: KvDtype,
+        dims: [u32; 8],
+    ) -> Res<Reply> {
         const OP: &str = "cached_attention_forward";
         let [batch, tq, heads, kv_heads, d, cap, kv_len, window] = dims;
         if tq == 0 || tq > kv_len {
@@ -7948,7 +8093,7 @@ impl Worker {
             });
         }
         let scale = sdpa_scale(d)?;
-        let (qv, kv, vv) = (self.view(q)?, self.view(k)?, self.view(v)?);
+        let qv = self.view(q)?;
         let out = self.fresh(qv.n)?;
         let st = self.status(OP)?;
         let groups = tq as usize * heads as usize;
@@ -7965,55 +8110,91 @@ impl Worker {
         };
         let splits = u32_of(splits)?;
         let splits_flag = splits | if self.bf16_accum() { 0x8000_0000 } else { 0 };
-        self.ktg(
-            "ojas_cached_attn",
-            groups * splits as usize,
-            batch as usize,
-            CA_THREADS,
-            |b| {
-                bind(b, &qv, 0);
-                bind(b, &kv, 1);
-                bind(b, &vv, 2);
-                bind(b, &out, 3);
-                bind_st(b, &st, 4);
-                set_u32(b, tq, 5);
-                set_u32(b, heads, 6);
-                set_u32(b, kv_heads, 7);
-                set_u32(b, d, 8);
-                set_u32(b, cap, 9);
-                set_u32(b, kv_len, 10);
-                set_f32(b, scale, 11);
-                set_u32(b, splits_flag, 12);
-                set_u32(b, chunk, 13);
-                bind(b, &part, 14);
-                set_u32(b, window, 15);
-                set_u32(b, origin, 16);
-            },
-        )?;
-        if splits > 1 {
+        if kv_dtype == KvDtype::F32 {
+            let (kv, vv) = (self.view(k)?, self.view(v)?);
             self.ktg(
-                "ojas_cached_attn_merge",
-                groups,
+                "ojas_cached_attn",
+                groups * splits as usize,
                 batch as usize,
-                d as usize,
+                CA_THREADS,
                 |b| {
-                    bind(b, &part, 0);
-                    bind(b, &out, 1);
-                    bind_st(b, &st, 2);
-                    set_u32(b, d, 3);
-                    set_u32(b, splits_flag, 4);
+                    bind(b, &qv, 0);
+                    bind(b, &kv, 1);
+                    bind(b, &vv, 2);
+                    bind(b, &out, 3);
+                    bind_st(b, &st, 4);
+                    set_u32(b, tq, 5);
+                    set_u32(b, heads, 6);
+                    set_u32(b, kv_heads, 7);
+                    set_u32(b, d, 8);
+                    set_u32(b, cap, 9);
+                    set_u32(b, kv_len, 10);
+                    set_f32(b, scale, 11);
+                    set_u32(b, splits_flag, 12);
+                    set_u32(b, chunk, 13);
+                    bind(b, &part, 14);
+                    set_u32(b, window, 15);
+                    set_u32(b, origin, 16);
                 },
             )?;
+        } else {
+            let (kv, vv) = (self.typed_view(k, kv_dtype)?, self.typed_view(v, kv_dtype)?);
+            let (k_first, v_first) = (u32_of(kv.first)?, u32_of(vv.first)?);
+            self.ktg(
+                "tessl_cached_attn_typed",
+                groups * splits as usize,
+                batch as usize,
+                CA_THREADS,
+                |b| {
+                    bind(b, &qv, 0);
+                    set_gpu_buf_offset(b, &kv.buf, kv.base, 1);
+                    set_gpu_buf_offset(b, &vv.buf, vv.base, 2);
+                    bind(b, &out, 3);
+                    bind_st(b, &st, 4);
+                    set_u32(b, tq, 5);
+                    set_u32(b, heads, 6);
+                    set_u32(b, kv_heads, 7);
+                    set_u32(b, d, 8);
+                    set_u32(b, cap, 9);
+                    set_u32(b, kv_len, 10);
+                    set_f32(b, scale, 11);
+                    set_u32(b, splits_flag, 12);
+                    set_u32(b, chunk, 13);
+                    bind(b, &part, 14);
+                    set_u32(b, window, 15);
+                    set_u32(b, origin, 16);
+                    set_u32(b, kv_dtype.tag(), 17);
+                    set_u32(b, k_first, 18);
+                    set_u32(b, v_first, 19);
+                },
+            )?;
+        }
+        if splits > 1 {
+            let merge_kernel = if kv_dtype == KvDtype::F32 {
+                "ojas_cached_attn_merge"
+            } else {
+                "tessl_kv_attn_merge"
+            };
+            self.ktg(merge_kernel, groups, batch as usize, d as usize, |b| {
+                bind(b, &part, 0);
+                bind(b, &out, 1);
+                bind_st(b, &st, 2);
+                set_u32(b, d, 3);
+                set_u32(b, splits_flag, 4);
+            })?;
         }
         Ok(self.keep(vec![out]))
     }
 
-    /// Check `src`, then `ojas_kv_write` copies it in only if it was finite.
+    /// Check `src`, then `ojas_kv_write` / `tessl_kv_write_typed` copies it in
+    /// only if it was finite.
     #[allow(clippy::too_many_arguments)]
     fn kv_write(
         &mut self,
         cache: Arg,
         src: Arg,
+        cache_dtype: KvDtype,
+        src_dtype: KvDtype,
         batch: u32,
         tn: u32,
         cap: u32,
@@ -8022,7 +8203,6 @@ impl Worker {
     ) -> Res<Reply> {
         const OP: &str = "kv_cache_write";
         self.writable(OP, cache)?;
-        let (cv, sv) = (self.view(cache)?, self.view(src)?);
         let span = u32_of(tn as usize * row as usize)?;
         let cap_span = u32_of(cap as usize * row as usize)?;
         if tn > cap || cap == 0 {
@@ -8031,17 +8211,43 @@ impl Worker {
             )));
         }
         let at_slot = at % cap;
-        if sv.n != batch as usize * span as usize || cv.n != batch as usize * cap_span as usize {
+        let expected_src = batch as usize * span as usize;
+        let expected_cache = batch as usize * cap_span as usize;
+        let st = self.status(OP)?;
+        if cache_dtype == KvDtype::F32 && src_dtype == KvDtype::F32 {
+            let (cv, sv) = (self.view(cache)?, self.view(src)?);
+            if sv.n != expected_src || cv.n != expected_cache {
+                return Err(metal_err(format!(
+                    "{OP}: windows do not match the dimensions"
+                )));
+            }
+            let n = u32_of(sv.n)?;
+            self.check(&st, &sv, ST_IN)?;
+            self.k1("ojas_kv_write", sv.n, |b| {
+                bind(b, &sv, 0);
+                bind(b, &cv, 1);
+                bind_st(b, &st, 2);
+                set_u32(b, n, 3);
+                set_u32(b, span, 4);
+                set_u32(b, cap_span, 5);
+                set_u32(b, at_slot, 6);
+                set_u32(b, row, 7);
+                set_u32(b, cap, 8);
+            })?;
+            return Ok(Reply::Done);
+        }
+        let cv = self.typed_view(cache, cache_dtype)?;
+        let sv = self.typed_view(src, src_dtype)?;
+        if sv.n != expected_src || cv.n != expected_cache {
             return Err(metal_err(format!(
                 "{OP}: windows do not match the dimensions"
             )));
         }
-        let n = u32_of(sv.n)?;
-        let st = self.status(OP)?;
-        self.check(&st, &sv, ST_IN)?;
-        self.k1("ojas_kv_write", sv.n, |b| {
-            bind(b, &sv, 0);
-            bind(b, &cv, 1);
+        let (n, cache_first, src_first) = (u32_of(sv.n)?, u32_of(cv.first)?, u32_of(sv.first)?);
+        self.check_typed(&st, &sv, ST_IN)?;
+        self.k1("tessl_kv_write_typed", sv.n, |b| {
+            set_gpu_buf_offset(b, &sv.buf, sv.base, 0);
+            set_gpu_buf_offset(b, &cv.buf, cv.base, 1);
             bind_st(b, &st, 2);
             set_u32(b, n, 3);
             set_u32(b, span, 4);
@@ -8049,8 +8255,157 @@ impl Worker {
             set_u32(b, at_slot, 6);
             set_u32(b, row, 7);
             set_u32(b, cap, 8);
+            set_u32(b, cache_dtype.tag(), 9);
+            set_u32(b, src_dtype.tag(), 10);
+            set_u32(b, cache_first, 11);
+            set_u32(b, src_first, 12);
         })?;
         Ok(Reply::Done)
+    }
+
+    /// Check `src` finiteness and `slot_mapping` bounds on device, then write
+    /// `src` into `pool` only if neither raised `ST_IN`.
+    #[allow(clippy::too_many_arguments)]
+    fn paged_kv_write(
+        &mut self,
+        pool: Arg,
+        src: Arg,
+        slot_mapping: Arg,
+        pool_dtype: KvDtype,
+        src_dtype: KvDtype,
+        num_tokens: u32,
+        row: u32,
+        total_slots: u32,
+        check_slots: bool,
+    ) -> Res<Reply> {
+        const OP: &str = "paged_kv_cache_write";
+        self.writable(OP, pool)?;
+        let pv = self.typed_view(pool, pool_dtype)?;
+        let sv = self.typed_view(src, src_dtype)?;
+        let smv = self.view(slot_mapping)?;
+        let expected_src = num_tokens as usize * row as usize;
+        let expected_pool = total_slots as usize * row as usize;
+        if sv.n != expected_src || pv.n != expected_pool || smv.n != num_tokens as usize {
+            return Err(metal_err(format!(
+                "{OP}: windows do not match the dimensions"
+            )));
+        }
+        let (n, pool_first, src_first) = (u32_of(sv.n)?, u32_of(pv.first)?, u32_of(sv.first)?);
+        let st = self.status(OP)?;
+        self.check_typed(&st, &sv, ST_IN)?;
+        if check_slots {
+            self.k1(
+                "tessl_paged_kv_check",
+                smv.n.div_ceil(CHECK_PER_THREAD),
+                |b| {
+                    bind(b, &smv, 0);
+                    bind_st(b, &st, 1);
+                    set_u32(b, num_tokens, 2);
+                    set_u32(b, total_slots, 3);
+                },
+            )?;
+        }
+        self.k1("tessl_paged_kv_write", sv.n, |b| {
+            set_gpu_buf_offset(b, &sv.buf, sv.base, 0);
+            bind(b, &smv, 1);
+            set_gpu_buf_offset(b, &pv.buf, pv.base, 2);
+            bind_st(b, &st, 3);
+            set_u32(b, n, 4);
+            set_u32(b, row, 5);
+            set_u32(b, total_slots, 6);
+            set_u32(b, pool_dtype.tag(), 7);
+            set_u32(b, src_dtype.tag(), 8);
+            set_u32(b, pool_first, 9);
+            set_u32(b, src_first, 10);
+        })?;
+        Ok(Reply::Done)
+    }
+
+    /// Native paged attention with on-device bounds/finiteness checks and
+    /// split-KV merge via `tessl_kv_attn_merge`.
+    #[allow(clippy::too_many_arguments)]
+    fn paged_attn(
+        &mut self,
+        q: Arg,
+        k_pool: Arg,
+        v_pool: Arg,
+        block_tables: Arg,
+        context_lens: Arg,
+        query_offsets: Arg,
+        kv_dtype: KvDtype,
+        dims: [u32; 10],
+    ) -> Res<Reply> {
+        const OP: &str = "paged_attention_forward";
+        let [total_q, num_seqs, max_blocks_per_seq, num_blocks, block_size, heads, kv_heads, d, window, splits] =
+            dims;
+        if d > ATTN_MAX_GENERAL_HEAD_DIM {
+            return Err(OjasError::UnsupportedHeadDim {
+                head_dim: d,
+                limit: ATTN_MAX_GENERAL_HEAD_DIM,
+            });
+        }
+        let scale = sdpa_scale(d)?;
+        let qv = self.view(q)?;
+        let kv = self.typed_view(k_pool, kv_dtype)?;
+        let vv = self.typed_view(v_pool, kv_dtype)?;
+        let btv = self.view(block_tables)?;
+        let clv = self.view(context_lens)?;
+        let qov = self.view(query_offsets)?;
+        let out = self.fresh(qv.n)?;
+        let st = self.status(OP)?;
+        let groups = total_q as usize * heads as usize;
+        let splits_usize = splits.max(1) as usize;
+        let part = if splits_usize > 1 {
+            let n = cached_attention_partial_elems(groups, splits_usize, d as usize)
+                .ok_or_else(|| metal_err(format!("{OP}: split scratch overflows")))?;
+            self.fresh(n)?
+        } else {
+            out.clone()
+        };
+        let splits_u32 = u32_of(splits_usize)?;
+        let splits_flag = splits_u32 | if self.bf16_accum() { 0x8000_0000 } else { 0 };
+        let (k_first, v_first) = (u32_of(kv.first)?, u32_of(vv.first)?);
+        self.ktg(
+            "tessl_paged_attn",
+            groups * splits_usize,
+            1,
+            CA_THREADS,
+            |b| {
+                bind(b, &qv, 0);
+                set_gpu_buf_offset(b, &kv.buf, kv.base, 1);
+                set_gpu_buf_offset(b, &vv.buf, vv.base, 2);
+                bind(b, &btv, 3);
+                bind(b, &clv, 4);
+                bind(b, &qov, 5);
+                bind(b, &out, 6);
+                bind_st(b, &st, 7);
+                set_u32(b, total_q, 8);
+                set_u32(b, num_seqs, 9);
+                set_u32(b, max_blocks_per_seq, 10);
+                set_u32(b, num_blocks, 11);
+                set_u32(b, block_size, 12);
+                set_u32(b, heads, 13);
+                set_u32(b, kv_heads, 14);
+                set_u32(b, d, 15);
+                set_f32(b, scale, 16);
+                set_u32(b, splits_flag, 17);
+                bind(b, &part, 18);
+                set_u32(b, window, 19);
+                set_u32(b, kv_dtype.tag(), 20);
+                set_u32(b, k_first, 21);
+                set_u32(b, v_first, 22);
+            },
+        )?;
+        if splits_usize > 1 {
+            self.ktg("tessl_kv_attn_merge", groups, 1, d as usize, |b| {
+                bind(b, &part, 0);
+                bind(b, &out, 1);
+                bind_st(b, &st, 2);
+                set_u32(b, d, 3);
+                set_u32(b, splits_flag, 4);
+            })?;
+        }
+        Ok(self.keep(vec![out]))
     }
 
     /// `ojas_acc_check` decides (inputs and every sum finite), then

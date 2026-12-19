@@ -18,7 +18,43 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use ojas_core::backend_contract::{cached_attention_partial_elems, window_start};
-use ojas_core::{BackendId, CeChunk, CeGrads, OjasError, MAX_PERMUTE_RANK};
+use ojas_core::{BackendId, CeChunk, CeGrads, DType, OjasError, MAX_PERMUTE_RANK};
+
+/// Element storage dtype for KV-cache and paged-KV Metal kernels.
+/// Tag values match `KV_DTYPE_*` in `ojas_backend.metal`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KvDtype {
+    F32 = 0,
+    Bf16 = 1,
+    Fp8E4M3 = 2,
+}
+
+impl KvDtype {
+    pub(crate) fn from_dtype(op: &'static str, dtype: DType) -> Res<Self> {
+        match dtype {
+            DType::F32 => Ok(Self::F32),
+            DType::Bf16 => Ok(Self::Bf16),
+            DType::Fp8E4M3 => Ok(Self::Fp8E4M3),
+            got => Err(OjasError::Dtype {
+                op,
+                expected: DType::F32,
+                got,
+            }),
+        }
+    }
+
+    pub(crate) fn tag(self) -> u32 {
+        self as u32
+    }
+
+    pub(crate) fn elem_bytes(self) -> usize {
+        match self {
+            Self::F32 => 4,
+            Self::Bf16 => 2,
+            Self::Fp8E4M3 => 1,
+        }
+    }
+}
 
 pub(crate) type Res<T> = Result<T, OjasError>;
 
@@ -1711,6 +1747,7 @@ pub(crate) enum Cmd {
         q: Arg,
         k: Arg,
         v: Arg,
+        kv_dtype: KvDtype,
         batch: u32,
         tq: u32,
         heads: u32,
@@ -1725,11 +1762,48 @@ pub(crate) enum Cmd {
     KvWrite {
         cache: Arg,
         src: Arg,
+        cache_dtype: KvDtype,
+        src_dtype: KvDtype,
         batch: u32,
         tn: u32,
         cap: u32,
         row: u32,
         at: u32,
+    },
+    /// Paged KV cache write: `pool[slot_mapping[t]] = src[t]`, in place, only
+    /// if `src` is finite and every slot is in `0..total_slots`.
+    PagedKvWrite {
+        pool: Arg,
+        src: Arg,
+        slot_mapping: Arg,
+        pool_dtype: KvDtype,
+        src_dtype: KvDtype,
+        num_tokens: u32,
+        row: u32,
+        total_slots: u32,
+        check_slots: bool,
+    },
+    /// Paged grouped-query causal attention over `k_pool`, `v_pool`
+    /// `[num_blocks, block_size, Hkv, D]` with `U32` `block_tables`,
+    /// `context_lens`, and `query_offsets`.
+    PagedAttn {
+        q: Arg,
+        k_pool: Arg,
+        v_pool: Arg,
+        block_tables: Arg,
+        context_lens: Arg,
+        query_offsets: Arg,
+        kv_dtype: KvDtype,
+        total_q: u32,
+        num_seqs: u32,
+        max_blocks_per_seq: u32,
+        num_blocks: u32,
+        block_size: u32,
+        heads: u32,
+        kv_heads: u32,
+        d: u32,
+        window: u32,
+        splits: u32,
     },
     /// `acc += g`, written only if every input and sum is finite. In place
     /// when `in_place`; otherwise into a new buffer that starts as a copy of
