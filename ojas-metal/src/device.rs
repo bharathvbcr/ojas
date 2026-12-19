@@ -258,8 +258,6 @@ const KERNELS: &[&str] = &[
     "ojas_bf16_to_f32",
     "ojas_check_finite_bf16",
     "ojas_f32_to_bf16",
-    "ojas_dequant_affine_bf16",
-    "ojas_dequant_fp8_bf16",
     "ojas_silu_fwd",
     "ojas_silu_bwd",
     "ojas_sigmoid_fwd",
@@ -6502,12 +6500,11 @@ impl Worker {
             .ok_or_else(|| metal_err("the dequant fault ring is still full after a waited commit"))
     }
 
-    /// `dequant_affine_bf16`: tessl's kernel for tessl-supported group sizes (32, 64, 128) or
-    /// `ojas_dequant_affine_bf16` for other supported group sizes (e.g. 256), over whole buffers
-    /// at offset 0, into a new bf16 buffer.
+    /// `dequant_affine_bf16`: tessl's kernel over whole buffers at offset 0 for all supported
+    /// group sizes (32, 64, 128, 256), into a new bf16 buffer.
     ///
     /// Order, which matters: the output is allocated (its retries settle only before the current
-    /// command), then a ring word / status entry is taken, then the one dispatch.
+    /// command), then a ring word is taken, then the one dispatch.
     fn dequant_affine(
         &mut self,
         [packed, scales, biases]: [Arg; 3],
@@ -6561,79 +6558,41 @@ impl Worker {
             .checked_mul(2)
             .ok_or_else(|| metal_err(format!("{OP}: size overflows")))?;
         let out = self.alloc(out_bytes.next_multiple_of(4))?;
-        if tessl::dequant::DEQUANT_AFFINE_GROUP_SIZES.contains(&group_size) {
-            let tessl_bits = crate::affine::checked_tessl_bits(bits).map_err(metal_err)?;
-            let word = self.take_fault_word()?;
-            if let Err(e) = self.status_entry(OP, Some(word)) {
-                self.book.borrow_mut().free_words.push(word);
-                return Err(e);
-            }
-            let id = self.next_id;
-            self.next_id += 1;
-            self.book
-                .borrow_mut()
-                .pending
-                .last_mut()
-                .expect("status_entry just pushed this dequant's entry")
-                .clean_of = Some(id);
-            #[cfg(test)]
-            {
-                self.injected_dequant_failure(DequantFail::Dispatch)?;
-            }
-            tessl::dequant::dequant_affine_bf16(
-                &self.rt,
-                tessl_bits,
-                tessl::dequant::DequantAffineBank {
-                    packed: &bufs[0],
-                    scales: &bufs[1],
-                    biases: &bufs[2],
-                },
-                &out,
-                &self.fault_words[word],
-                tessl::nn::QuantShape {
-                    rows,
-                    cols,
-                    group_size,
-                },
-            )
-            .map_err(metal_err)?;
-            self.bufs.insert(id, out);
-            self.book.borrow_mut().clean.insert(
-                id,
-                Clean {
-                    windows: vec![(0, out_bytes)],
-                    from: Some(packed.id),
-                },
-            );
-            return Ok(Reply::Bufs(vec![NewBuf {
-                id,
-                bytes: out_bytes,
-            }]));
+        let tessl_bits = crate::affine::checked_tessl_bits(bits).map_err(metal_err)?;
+        let word = self.take_fault_word()?;
+        if let Err(e) = self.status_entry(OP, Some(word)) {
+            self.book.borrow_mut().free_words.push(word);
+            return Err(e);
         }
-
-        let n_words = rows_n
-            .checked_mul(words_per_row)
-            .ok_or_else(|| metal_err(format!("{OP}: size overflows")))?;
-        let n_words_u32 = u32_of(n_words)?;
-        let st = self.status(OP)?;
         let id = self.next_id;
         self.next_id += 1;
         self.book
             .borrow_mut()
             .pending
             .last_mut()
-            .expect("status just pushed this dequant's entry")
+            .expect("status_entry just pushed this dequant's entry")
             .clean_of = Some(id);
-        self.k1("ojas_dequant_affine_bf16", n_words, |b| {
-            set_gpu_buf_offset(b, &bufs[0], 0, 0);
-            set_gpu_buf_offset(b, &bufs[1], 0, 1);
-            set_gpu_buf_offset(b, &bufs[2], 0, 2);
-            set_gpu_buf_offset(b, &out, 0, 3);
-            bind_st(b, &st, 4);
-            set_u32(b, n_words_u32, 5);
-            set_u32(b, bits.bits(), 6);
-            set_u32(b, group_size, 7);
-        })?;
+        #[cfg(test)]
+        {
+            self.injected_dequant_failure(DequantFail::Dispatch)?;
+        }
+        tessl::dequant::dequant_affine_bf16(
+            &self.rt,
+            tessl_bits,
+            tessl::dequant::DequantAffineBank {
+                packed: &bufs[0],
+                scales: &bufs[1],
+                biases: &bufs[2],
+            },
+            &out,
+            &self.fault_words[word],
+            tessl::nn::QuantShape {
+                rows,
+                cols,
+                group_size,
+            },
+        )
+        .map_err(metal_err)?;
         self.bufs.insert(id, out);
         self.book.borrow_mut().clean.insert(
             id,
@@ -6648,9 +6607,9 @@ impl Worker {
         }]))
     }
 
-    /// `dequant_fp8_bf16`: native Metal OCP FP8 E4M3FN block-scaled dequantization into a new
-    /// bf16 buffer. Non-finite codes, scales, or overflowing products raise `ST_IN`/`ST_OUT` in
-    /// the op's status slot.
+    /// `dequant_fp8_bf16`: tessl's OCP FP8 E4M3FN block-scaled dequantization into a new bf16
+    /// buffer. Non-finite codes, scales, or overflowing products raise the op's fault word,
+    /// reported at the next sync point as `NonFinite { op: "dequant_fp8_bf16" }`.
     fn dequant_fp8(
         &mut self,
         data: Arg,
@@ -6727,31 +6686,37 @@ impl Worker {
         let out_bytes = elems
             .checked_mul(2)
             .ok_or_else(|| metal_err(format!("{OP}: size overflows")))?;
-        let n_u32 = u32_of(elems)?;
-        let data_base = data.off & !3;
-        let data_first = u32_of(data.off - data_base)?;
-        let scales_base = scales.off & !3;
-        let scales_first = u32_of((scales.off - scales_base) / 2)?;
         let out = self.alloc(out_bytes.next_multiple_of(4))?;
-        let st = self.status(OP)?;
+        let word = self.take_fault_word()?;
+        if let Err(e) = self.status_entry(OP, Some(word)) {
+            self.book.borrow_mut().free_words.push(word);
+            return Err(e);
+        }
         let id = self.next_id;
         self.next_id += 1;
         self.book
             .borrow_mut()
             .pending
             .last_mut()
-            .expect("status just pushed this dequant's entry")
+            .expect("status_entry just pushed this dequant's entry")
             .clean_of = Some(id);
-        self.k1("ojas_dequant_fp8_bf16", elems, |b| {
-            set_gpu_buf_offset(b, &data_buf, data_base, 0);
-            set_gpu_buf_offset(b, &scales_buf, scales_base, 1);
-            set_gpu_buf_offset(b, &out, 0, 2);
-            bind_st(b, &st, 3);
-            set_u32(b, n_u32, 4);
-            set_u32(b, group_size, 5);
-            set_u32(b, data_first, 6);
-            set_u32(b, scales_first, 7);
-        })?;
+        tessl::dequant::dequant_fp8_bf16(
+            &self.rt,
+            tessl::dequant::DequantFp8Bank {
+                data: &data_buf,
+                data_byte_offset: data.off,
+                scales: &scales_buf,
+                scales_byte_offset: scales.off,
+            },
+            &out,
+            &self.fault_words[word],
+            tessl::nn::QuantShape {
+                rows,
+                cols,
+                group_size,
+            },
+        )
+        .map_err(metal_err)?;
         self.bufs.insert(id, out);
         self.book.borrow_mut().clean.insert(
             id,

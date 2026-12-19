@@ -788,7 +788,7 @@ fn dequant_affine_all_group_sizes_match_cpu_reference_without_host_fallback() {
         }
     }
 
-    // Overflowing group_size=256 (ojas_dequant_affine_bf16 path) raises NonFinite at sync.
+    // Overflowing group_size=256 (tessl::dequant::dequant_affine_bf16 path) raises NonFinite at sync.
     let spec256 = AffineSpec::new(8, 256).unwrap();
     let words = spec256.words_per_group();
     let bad = host_parts(spec256, 1, 1, &vec![u32::MAX; words], &[0x7F7F], &[0x7F7F]);
