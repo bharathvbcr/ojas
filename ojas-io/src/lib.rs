@@ -94,7 +94,7 @@ pub use replace::{recover_replaced_dir, replace_dir_with, replace_dir_with_if};
 pub use safetensors::{
     encode_f32_as, encode_safetensors, safetensors_file_len, write_safetensors, CheckpointView,
     Dtype, SafeTensors, SafeTensorsWriter, StDtype, TensorInfo, TensorOut, TensorSource,
-    TensorSpec, INDEX_FILE_NAME, MAX_HEADER_BYTES,
+    TensorSpec, INDEX_FILE_NAME, MAX_HEADER_BYTES, MAX_INDEX_BYTES,
 };
 
 pub use slab::{OwnedSlab, SlabEntry, SlabSink, TensorSink, MAX_SLAB_ALIGN};
