@@ -1,8 +1,11 @@
 use std::path::Path;
 
-use crate::cache::{append, run_pieces, run_pieces_batch, Kv, KvCacheDType, Ring};
+use crate::cache::{
+    append, run_pieces, run_pieces_all_logits, run_pieces_batch, Kv, KvCacheDType, Ring,
+};
 use crate::decode::{self, check_batch_tokens, check_token, Forward, ForwardBatch};
 use crate::sample::GenerateConfig;
+use crate::scheduler::token_logprob;
 use ojas_core::{BackendCore, Budget, DType, Numerics, OjasError, Tensor};
 use ojas_cpu::CpuBackend;
 use ojas_model::{
@@ -642,6 +645,121 @@ impl CpuGpt {
         }
         append(&mut cache.kv, last);
         Ok(logits)
+    }
+
+    /// Forward `tokens` at positions `cache.len()..` in one pass, appending
+    /// their keys and values, and return one `[vocab]` logit vector for
+    /// **every** input token position. All or nothing on a full cache: a
+    /// request past `cache.remaining()` returns [`OjasError::CapacityExceeded`]
+    /// before anything runs, and a failure leaves `cache.len()` unchanged.
+    pub fn forward_all_logits(
+        &self,
+        tokens: &[u32],
+        cache: &mut KvCache,
+    ) -> Result<Vec<Vec<f32>>, OjasError> {
+        const OP: &str = "CpuGpt::forward_all_logits";
+        self.check_cache(cache)?;
+        if cache.batch_size() != 1 {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: format!(
+                    "single-sequence forward requires batch_size 1, got {}",
+                    cache.batch_size()
+                ),
+            });
+        }
+        if tokens.is_empty() {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: "no tokens".into(),
+            });
+        }
+        for &id in tokens {
+            check_token(OP, id, self.spec.vocab)?;
+        }
+        if tokens.len() > cache.remaining() {
+            return Err(cache.refusal(tokens.len()));
+        }
+        let mut eval = Eval::new(self.cpu.clone());
+        let (piece_logits, last) = run_pieces_all_logits(
+            &mut eval,
+            &self.spec,
+            &self.params,
+            &mut cache.kv,
+            &self.rope,
+            tokens,
+            |eval, piece| Tensor::from_u32(piece, &[1, piece.len()], eval.backend().budget()),
+        )?;
+        let vocab = self.spec.vocab;
+        let mut out = Vec::with_capacity(tokens.len());
+        for piece_tensor in piece_logits {
+            let flat = piece_tensor.to_f32_vec()?;
+            if !flat.len().is_multiple_of(vocab) {
+                return Err(OjasError::Shape {
+                    op: OP,
+                    detail: format!("{} logits is not a multiple of vocab {vocab}", flat.len()),
+                });
+            }
+            if flat.iter().any(|v| !v.is_finite()) {
+                return Err(OjasError::NonFinite { op: OP });
+            }
+            for row in flat.chunks_exact(vocab) {
+                out.push(row.to_vec());
+            }
+        }
+        if out.len() != tokens.len() {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: format!("{} logit rows for {} tokens", out.len(), tokens.len()),
+            });
+        }
+        append(&mut cache.kv, last);
+        Ok(out)
+    }
+
+    /// Score all tokens of `candidate` in one forward pass starting from the
+    /// current prefix in `cache` and its final-position logits
+    /// `prefix_last_logits`.
+    ///
+    /// Returns per-token log-probabilities `[log P(c_0 | prefix),
+    /// log P(c_1 | prefix, c_0), ...]` and advances `cache` by
+    /// `candidate.len()`. Callers scoring multiple candidates against one
+    /// prefilled prompt can call `cache.truncate(prompt.len())` between
+    /// candidates without re-prefilling the prompt.
+    pub fn score_candidate(
+        &self,
+        prefix_last_logits: &[f32],
+        candidate: &[u32],
+        cache: &mut KvCache,
+    ) -> Result<Vec<f32>, OjasError> {
+        const OP: &str = "CpuGpt::score_candidate";
+        if candidate.is_empty() {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: "candidate must be non-empty".into(),
+            });
+        }
+        if prefix_last_logits.len() != self.spec.vocab {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: format!(
+                    "prefix_last_logits len {} != vocab {}",
+                    prefix_last_logits.len(),
+                    self.spec.vocab
+                ),
+            });
+        }
+        let all_logits = self.forward_all_logits(candidate, cache)?;
+        let mut logprobs = Vec::with_capacity(candidate.len());
+        for (k, &tok) in candidate.iter().enumerate() {
+            let row = if k == 0 {
+                prefix_last_logits
+            } else {
+                all_logits[k - 1].as_slice()
+            };
+            logprobs.push(token_logprob(row, tok)?);
+        }
+        Ok(logprobs)
     }
 
     /// Batched [`Self::forward_tokens`]: forwards `batch_size` equal-length
@@ -1344,5 +1462,103 @@ mod tests {
             CpuGpt::new(&cfg, &w),
             Err(OjasError::Shape { .. })
         ));
+    }
+
+    #[test]
+    fn forward_all_logits_and_score_candidate_match_unshared_single_token_runs() {
+        let budget = Budget::new(4 << 20);
+        let mut cfg = tiny_cfg();
+        cfg.vocab = 4;
+        cfg.n_embd = 4;
+        cfg.n_head = 2;
+        cfg.n_kv_head = 1;
+        cfg.head_dim = 2;
+        cfg.hidden = 4;
+        cfg.max_seq = 12;
+
+        let eye4 = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        let kv_proj = [0.5, -0.25, 0.3, 0.1, -0.4, 0.6, 0.2, -0.15];
+        let emb = [
+            0.4, -0.2, 0.7, 0.1, -0.5, 0.8, 0.2, -0.3, 0.1, 0.3, -0.6, 0.9, -0.2, -0.4, 0.5, 0.6,
+        ];
+        let w = GptWeights {
+            tok_emb: tensor(&emb, &[4, 4], &budget),
+            norm_f: tensor(&[1.0; 4], &[4], &budget),
+            lm_head: None,
+            blocks: vec![BlockWeights {
+                norm1: tensor(&[1.0; 4], &[4], &budget),
+                q_proj: tensor(&eye4, &[4, 4], &budget),
+                k_proj: tensor(&kv_proj, &[2, 4], &budget),
+                v_proj: tensor(&kv_proj, &[2, 4], &budget),
+                q_bias: None,
+                k_bias: None,
+                v_bias: None,
+                q_norm: Some(tensor(&[1.0; 2], &[2], &budget)),
+                k_norm: Some(tensor(&[1.0; 2], &[2], &budget)),
+                gate_w: Some(tensor(&[0.1; 8], &[2, 4], &budget)),
+                gate_b: Some(tensor(&[0.0; 2], &[2], &budget)),
+                vr_lambda: Some(tensor(&[0.0], &[1], &budget)),
+                o_proj: tensor(&eye4, &[4, 4], &budget),
+                norm2: tensor(&[1.0; 4], &[4], &budget),
+                ffn_gate: tensor(&eye4, &[4, 4], &budget),
+                ffn_up: tensor(&eye4, &[4, 4], &budget),
+                ffn_down: tensor(&eye4, &[4, 4], &budget),
+            }],
+        };
+        let model = CpuGpt::new(&cfg, &w).unwrap();
+
+        let prompt = [0u32, 2, 1];
+        let candidates: [&[u32]; 2] = [&[3, 0, 2], &[1, 3, 0, 2]];
+
+        // Prefill prompt once, then score both candidates by truncating back to prompt.len().
+        let mut shared_cache = KvCache::for_model(&model, cfg.max_seq, &budget).unwrap();
+        let prefix_logits = model.forward_tokens(&prompt, &mut shared_cache).unwrap();
+
+        for &cand in &candidates {
+            shared_cache.truncate(prompt.len()).unwrap();
+            let scored = model
+                .score_candidate(&prefix_logits, cand, &mut shared_cache)
+                .unwrap();
+            assert_eq!(shared_cache.len(), prompt.len() + cand.len());
+
+            // Reference: unshared token-by-token run over full prompt + candidate.
+            let mut ref_cache = KvCache::for_model(&model, cfg.max_seq, &budget).unwrap();
+            let mut prev_logits = Vec::new();
+            for &tok in &prompt {
+                prev_logits = model.forward_token(tok, &mut ref_cache).unwrap();
+            }
+            let mut ref_logprobs = Vec::with_capacity(cand.len());
+            for &tok in cand {
+                ref_logprobs.push(token_logprob(&prev_logits, tok).unwrap());
+                prev_logits = model.forward_token(tok, &mut ref_cache).unwrap();
+            }
+            assert_eq!(scored.len(), ref_logprobs.len());
+            for (i, (got, want)) in scored.iter().zip(&ref_logprobs).enumerate() {
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "candidate {cand:?} token {i}: got {got} != want {want}"
+                );
+            }
+        }
+
+        // Error safety: invalid inputs leave cache.len() unchanged.
+        shared_cache.truncate(prompt.len()).unwrap();
+        assert!(matches!(
+            model.score_candidate(&prefix_logits, &[], &mut shared_cache),
+            Err(OjasError::Shape { .. })
+        ));
+        assert!(matches!(
+            model.score_candidate(&[0.0; 2], &[0], &mut shared_cache),
+            Err(OjasError::Shape { .. })
+        ));
+        let too_long = vec![0u32; cfg.max_seq - prompt.len() + 1];
+        assert!(matches!(
+            model.score_candidate(&prefix_logits, &too_long, &mut shared_cache),
+            Err(OjasError::CapacityExceeded { .. })
+        ));
+        assert_eq!(shared_cache.len(), prompt.len());
     }
 }
