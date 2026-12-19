@@ -705,6 +705,16 @@ pub const SAM_AUTOCAST_POLICY: &[(&str, AutocastClass)] = &[
         "relu_backward",
         AutocastClass::Pointwise { tag_from: &[0, 1] },
     ),
+    (
+        "swiglu_forward",
+        AutocastClass::Pointwise { tag_from: &[0, 1] },
+    ),
+    (
+        "swiglu_backward",
+        AutocastClass::Pointwise {
+            tag_from: &[0, 1, 2],
+        },
+    ),
     ("scale_forward", AutocastClass::Pointwise { tag_from: &[0] }),
     (
         "broadcast_add_forward",
@@ -883,6 +893,10 @@ pub const SAM_AUTOCAST_POLICY: &[(&str, AutocastClass)] = &[
     ),
     ("log_softmax_forward", AutocastClass::Reduction),
     ("log_softmax_backward", AutocastClass::Reduction),
+    ("softplus_forward", AutocastClass::Reduction),
+    ("softplus_backward", AutocastClass::Reduction),
+    ("sequence_log_probs_forward", AutocastClass::Reduction),
+    ("sequence_log_probs_backward", AutocastClass::Reduction),
     (
         "matmul_forward",
         AutocastClass::Matmul {
@@ -1091,6 +1105,11 @@ pub const AUTOCAST_DTYPE_BOUNDARY_POLICY: &[(&str, AutocastDtypeBoundary)] = &[
     ("silu_backward", AutocastDtypeBoundary::NativeHalfPointwise),
     ("mul_forward", AutocastDtypeBoundary::NativeHalfPointwise),
     ("mul_backward", AutocastDtypeBoundary::NativeHalfPointwise),
+    ("swiglu_forward", AutocastDtypeBoundary::NativeHalfPointwise),
+    (
+        "swiglu_backward",
+        AutocastDtypeBoundary::NativeHalfPointwise,
+    ),
     (
         "residual_add_forward",
         AutocastDtypeBoundary::NativeHalfPointwise,
@@ -1238,6 +1257,16 @@ pub const AUTOCAST_DTYPE_BOUNDARY_POLICY: &[(&str, AutocastDtypeBoundary)] = &[
     ("reduce_min_backward", AutocastDtypeBoundary::F32Boundary),
     ("log_softmax_forward", AutocastDtypeBoundary::F32Boundary),
     ("log_softmax_backward", AutocastDtypeBoundary::F32Boundary),
+    ("softplus_forward", AutocastDtypeBoundary::F32Boundary),
+    ("softplus_backward", AutocastDtypeBoundary::F32Boundary),
+    (
+        "sequence_log_probs_forward",
+        AutocastDtypeBoundary::F32Boundary,
+    ),
+    (
+        "sequence_log_probs_backward",
+        AutocastDtypeBoundary::F32Boundary,
+    ),
     ("matmul_forward", AutocastDtypeBoundary::MatmulClass),
     ("matmul_backward", AutocastDtypeBoundary::MatmulClass),
     ("bce_loss_forward", AutocastDtypeBoundary::F32Boundary),
@@ -2982,6 +3011,51 @@ impl<B: Backend> BackendFloat for Autocast<B> {
         let out = self.inner.log_softmax_backward(&output, &grad_output)?;
         Ok(self.keep_f32(out))
     }
+
+    fn softplus_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let input = self.ensure_f32(input)?;
+        let out = self.inner.softplus_forward(&input)?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn softplus_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let input = self.ensure_f32(input)?;
+        let grad_output = self.ensure_f32(grad_output)?;
+        let out = self.inner.softplus_backward(&input, &grad_output)?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn sequence_log_probs_forward(
+        &self,
+        logits: &Tensor,
+        targets: &Tensor,
+        ignore_index: Option<u32>,
+    ) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let logits = self.ensure_f32(logits)?;
+        let out = self
+            .inner
+            .sequence_log_probs_forward(&logits, targets, ignore_index)?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn sequence_log_probs_backward(
+        &self,
+        logits: &Tensor,
+        targets: &Tensor,
+        grad_output: &Tensor,
+        ignore_index: Option<u32>,
+    ) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let logits = self.ensure_f32(logits)?;
+        let grad_output = self.ensure_f32(grad_output)?;
+        let out =
+            self.inner
+                .sequence_log_probs_backward(&logits, targets, &grad_output, ignore_index)?;
+        Ok(self.keep_f32(out))
+    }
 }
 
 impl<B: Backend> BackendInt for Autocast<B> {
@@ -3668,6 +3742,28 @@ impl<B: Backend> BackendModule for Autocast<B> {
             beta: self.keep_f32(grad.beta),
             initial_state: grad.initial_state.map(|t| self.keep_f32(t)),
         })
+    }
+
+    /// Fused SwiGLU follows pointwise rounding rules, matching `silu` and `mul`.
+    fn swiglu_forward(&self, gate: &Tensor, up: &Tensor) -> Result<Tensor, OjasError> {
+        let on = self.region()?;
+        let (gate, up) = self.align_pointwise_2(gate, up)?;
+        let tagged = Self::common_half_tag(&[&gate, &up]);
+        let out = self.inner.swiglu_forward(&gate, &up)?;
+        self.promote(on, tagged, out)
+    }
+
+    fn swiglu_backward(
+        &self,
+        gate: &Tensor,
+        up: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        let on = self.region()?;
+        let (gate, up, grad_output) = self.align_pointwise_3(gate, up, grad_output)?;
+        let tagged = Self::common_half_tag(&[&gate, &up, &grad_output]);
+        let (dg, du) = self.inner.swiglu_backward(&gate, &up, &grad_output)?;
+        Ok((self.promote(on, tagged, dg)?, self.promote(on, tagged, du)?))
     }
 
     /// The Qwen3.5 hybrid-layer ops below are not matmul-class: always f32,
@@ -6039,6 +6135,47 @@ mod tests {
                 "log_softmax_backward",
                 &[output, grad_output],
                 output.shape(),
+                self.budget(),
+            )
+        }
+
+        fn softplus_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+            f32_mix_out("softplus_forward", &[input], input.shape(), self.budget())
+        }
+
+        fn softplus_backward(
+            &self,
+            input: &Tensor,
+            grad_output: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "softplus_backward",
+                &[input, grad_output],
+                input.shape(),
+                self.budget(),
+            )
+        }
+
+        fn sequence_log_probs_forward(
+            &self,
+            logits: &Tensor,
+            _targets: &Tensor,
+            _ignore_index: Option<u32>,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out("sequence_log_probs_forward", &[logits], &[1], self.budget())
+        }
+
+        fn sequence_log_probs_backward(
+            &self,
+            logits: &Tensor,
+            _targets: &Tensor,
+            grad_output: &Tensor,
+            _ignore_index: Option<u32>,
+        ) -> Result<Tensor, OjasError> {
+            f32_mix_out(
+                "sequence_log_probs_backward",
+                &[logits, grad_output],
+                logits.shape(),
                 self.budget(),
             )
         }
@@ -9911,6 +10048,14 @@ mod tests {
             "reduce_min_backward" => vec![ac.reduce_min_backward(half_a, half_b, 1)?],
             "log_softmax_forward" => vec![ac.log_softmax_forward(half_a)?],
             "log_softmax_backward" => vec![ac.log_softmax_backward(half_a, half_b)?],
+            "softplus_forward" => vec![ac.softplus_forward(half_a)?],
+            "softplus_backward" => vec![ac.softplus_backward(half_a, half_b)?],
+            "sequence_log_probs_forward" => {
+                vec![ac.sequence_log_probs_forward(half_a, u32_ids, None)?]
+            }
+            "sequence_log_probs_backward" => {
+                vec![ac.sequence_log_probs_backward(half_a, u32_ids, half_b, None)?]
+            }
             "bce_loss_forward" => vec![ac.bce_loss_forward(half_a, half_b)?],
             "bce_loss_backward" => vec![ac.bce_loss_backward(half_a, half_b)?],
             "bce_with_logits_forward" => vec![ac.bce_with_logits_forward(half_a, half_b)?],

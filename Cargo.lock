@@ -808,6 +808,8 @@ dependencies = [
 name = "ojas-train"
 version = "0.1.0"
 dependencies = [
+ "ojas-autograd",
+ "ojas-calibrate",
  "ojas-core",
  "ojas-cpu",
  "ojas-data",

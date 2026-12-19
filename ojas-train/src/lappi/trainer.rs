@@ -496,9 +496,7 @@ pub trait Objective {
 
     /// Optional content digest (e.g. SHA-256 hex) of the backing token shard, bound into
     /// checkpoints and verified in constant time on resume.
-    fn shard_digest(&self) -> Option<&str> {
-        None
-    }
+    fn shard_digest(&self) -> Option<&str>;
 
     /// The outside loss's gradient at sequence `seq` of the batch last planned: `hidden` is
     /// `[positions.len(), width]`, row-major; returns the same shape. Accumulates the host

@@ -106,9 +106,10 @@ pub use backend::{
 pub use batch_norm::{BatchNormOut, RunningStats};
 pub use budget::{Budget, BudgetTrimHandler, Reservation, Scratch};
 pub use checkpoint::{
-    prefix_bytes, prefix_bytes_for_version, prefix_bytes_v2, read_prefix, read_prefix_versioned,
-    CheckpointPrefix, CheckpointV1, DataCursor, NamedBlob, OptimizerCheckpoint, CHECKPOINT_MAGIC,
-    CHECKPOINT_VERSION, CHECKPOINT_VERSION_V2,
+    prefix_bytes, prefix_bytes_for_version, prefix_bytes_v2, prefix_bytes_v3, read_prefix,
+    read_prefix_versioned, CheckpointPrefix, CheckpointV1, DataCursor, NamedBlob,
+    OptimizerCheckpoint, CHECKPOINT_MAGIC, CHECKPOINT_VERSION, CHECKPOINT_VERSION_V2,
+    CHECKPOINT_VERSION_V3,
 };
 pub use collective::{BackendCollective, ReduceOp};
 pub use dtype::{
@@ -159,7 +160,9 @@ pub use quant::{
     AFFINE_ORACLE_MLX_VERSION, AFFINE_QUANTISER_ID, Q4_K_BLOCK_BYTES, Q6_K_BLOCK_BYTES, QK_K,
 };
 pub use rng::SplitMix64;
-pub use rope::{mrope_tables, mrope_text_tables, MropeSection};
+pub use rope::{
+    mrope_tables, mrope_text_tables, rope_tables_1d, rope_tables_2d, MropeSection, RopeScaling,
+};
 pub use schedule::{
     scaled_lr, CosineSchedule, Decay, LrSchedule, ScheduleError, WsdSchedule, COSINE_FLOOR_FRAC,
     MAX_LOSS_POINTS, WSD_DECAY_FRAC,

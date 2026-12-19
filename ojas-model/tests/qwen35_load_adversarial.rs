@@ -77,6 +77,9 @@ fn base_spec() -> Qwen35Spec {
         eps: 1e-6,
         max_positions: None,
         reserved_token_ids: Vec::new(),
+        attn_output_gate: true,
+        tie_word_embeddings: true,
+        zero_centered_rmsnorm: true,
     }
 }
 
@@ -110,6 +113,9 @@ fn random_spec(rng: &mut Lcg) -> Qwen35Spec {
         eps: 1e-6,
         max_positions: None,
         reserved_token_ids: Vec::new(),
+        attn_output_gate: true,
+        tie_word_embeddings: true,
+        zero_centered_rmsnorm: true,
     }
 }
 
@@ -448,6 +454,9 @@ fn runs_that_straddle_or_exactly_fill_a_decode_chunk_match_the_old_staging() {
             eps: 1e-6,
             max_positions: None,
             reserved_token_ids: Vec::new(),
+            attn_output_gate: true,
+            tie_word_embeddings: true,
+            zero_centered_rmsnorm: true,
         };
         for (seed, src) in [Src::F32, Src::Bf16, Src::F16].into_iter().enumerate() {
             let mut rng = Lcg(7 * hd as u64 + d as u64 + seed as u64);
@@ -476,6 +485,9 @@ fn an_odd_head_count_spec_with_runs_past_two_chunks_matches() {
         eps: 1e-6,
         max_positions: None,
         reserved_token_ids: Vec::new(),
+        attn_output_gate: true,
+        tie_word_embeddings: true,
+        zero_centered_rmsnorm: true,
     };
     let mut rng = Lcg(2024);
     let bytes = build(&spec, PREFIX, Src::Mixed, &mut rng);

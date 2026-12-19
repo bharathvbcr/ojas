@@ -1453,6 +1453,52 @@ dx[idx] = res;
 fault
 }
 
+/// Host mirror for `softplus_forward`: Numerically stable elementwise softplus(x) = log(1 + exp(x)).
+/// Returns `true` if any input or output was non-finite.
+pub fn host_softplus_fwd(
+    x0: &[f32],
+    y0: &mut [f32],
+) -> bool {
+    let n = x0.len();
+    let mut fault = false;
+    for i in 0..n {
+        let x: f32 = x0[i];
+        if !(x).is_finite() { fault = true; }
+        let u: f32 = ((-((x).abs()))).exp();
+        let s: f32 = (1.0f32 + u);
+        let d: f32 = (s - 1.0f32);
+        let lp: f32 = (if (d == 0.0f32) { u } else { (u * ((s).ln() / d)) });
+        let _y0_v: f32 = (if (x >= 0.0f32) { (x + lp) } else { lp });
+        if !_y0_v.is_finite() { fault = true; }
+        y0[i] = _y0_v;
+    }
+    fault
+}
+
+/// Host mirror for `softplus_backward`: Softplus backward: dx = g * sigmoid(x).
+/// Returns `true` if any input or output was non-finite.
+pub fn host_softplus_bwd(
+    x0: &[f32],
+    x1: &[f32],
+    y0: &mut [f32],
+) -> bool {
+    let n = x0.len();
+    let mut fault = false;
+    for i in 0..n {
+        let x: f32 = x0[i];
+        let g: f32 = x1[i];
+        if !(x).is_finite() { fault = true; }
+        if !(g).is_finite() { fault = true; }
+        let u: f32 = ((-((x).abs()))).exp();
+        let denom: f32 = (1.0f32 + u);
+        let sig: f32 = (if (x >= 0.0f32) { (1.0f32 / denom) } else { (u / denom) });
+        let _y0_v: f32 = (g * sig);
+        if !_y0_v.is_finite() { fault = true; }
+        y0[i] = _y0_v;
+    }
+    fault
+}
+
 /// Host mirror for `relu_forward`: ReLU activation forward: y = max(x, 0).
 /// Returns `true` if any input or output was non-finite.
 pub fn host_relu_fwd(

@@ -164,6 +164,14 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     ),
     ("silu_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
     ("silu_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    (
+        "swiglu_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "swiglu_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
     ("mul_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
     ("mul_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
     ("add_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
@@ -393,6 +401,14 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     ),
     ("ce_fwd", GridKind::Folded("workgroup row >= word 0 (rows)")),
     ("ce_bwd", GridKind::Folded("workgroup row >= word 0 (rows)")),
+    (
+        "seq_log_probs_fwd",
+        GridKind::Folded("workgroup row >= word 0 (rows)"),
+    ),
+    (
+        "seq_log_probs_bwd",
+        GridKind::Folded("workgroup row >= word 0 (rows)"),
+    ),
     (
         "log_sigmoid_fwd",
         GridKind::Folded("lane i >= word 0 (elements)"),
@@ -1092,6 +1108,14 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     ),
     (
         "gen_huber_loss_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_softplus_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_softplus_bwd",
         GridKind::Folded("lane i >= word 0 (elements)"),
     ),
     (

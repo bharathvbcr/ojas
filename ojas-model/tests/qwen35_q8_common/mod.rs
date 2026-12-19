@@ -213,7 +213,9 @@ pub fn wrapped_fields<V, W>(p: &Qwen35Params<V, W>) -> Vec<(String, &W)> {
             }
             MixerParams::Attention(m) => {
                 out.push((format!("layer{i}.attn.wq"), &m.wq));
-                out.push((format!("layer{i}.attn.wgate"), &m.wgate));
+                if let Some(wgate) = &m.wgate {
+                    out.push((format!("layer{i}.attn.wgate"), wgate));
+                }
                 out.push((format!("layer{i}.attn.wk"), &m.wk));
                 out.push((format!("layer{i}.attn.wv"), &m.wv));
                 out.push((format!("layer{i}.attn.wo"), &m.wo));
@@ -254,7 +256,7 @@ pub fn map_wrapped<V: Clone, W, X>(
                 }),
                 MixerParams::Attention(m) => MixerParams::Attention(AttnParams {
                     wq: f(&m.wq),
-                    wgate: f(&m.wgate),
+                    wgate: m.wgate.as_ref().map(&mut *f),
                     wk: f(&m.wk),
                     wv: f(&m.wv),
                     q_norm: m.q_norm.clone(),
@@ -270,6 +272,7 @@ pub fn map_wrapped<V: Clone, W, X>(
         .collect();
     Qwen35Params {
         embed: p.embed.clone(),
+        lm_head: p.lm_head.clone(),
         layers,
         norm: p.norm.clone(),
     }

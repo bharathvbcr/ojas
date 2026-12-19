@@ -258,9 +258,14 @@ fn arguments(op: &str) -> Vec<Tensor> {
             tensor(&[4], 15, 0.5),
             tensor(&[2, 4, 3, 3], 47, 1.0),
         ],
-        "gelu_tanh_backward" | "l2_normalize_backward" => {
+        "gelu_tanh_backward" | "l2_normalize_backward" | "swiglu_forward" => {
             vec![tensor(&[3, 8], 16, 2.0), tensor(&[3, 8], 41, 1.0)]
         }
+        "swiglu_backward" => vec![
+            tensor(&[3, 8], 16, 2.0),
+            tensor(&[3, 8], 41, 1.0),
+            tensor(&[3, 8], 42, 1.0),
+        ],
         "interpolate_bilinear_backward" => vec![
             tensor(&[1, 2, 4, 4], 29, 2.0),
             tensor(&[1, 2, 6, 6], 48, 2.0),
@@ -402,9 +407,14 @@ fn arguments(op: &str) -> Vec<Tensor> {
         | "clamp_forward"
         | "reduce_max"
         | "reduce_min"
-        | "log_softmax_forward" => vec![tensor(&[3, 8], 16, 2.0)],
-        "abs_backward" | "clamp_backward" => {
+        | "log_softmax_forward"
+        | "softplus_forward"
+        | "sequence_log_probs_forward" => vec![tensor(&[3, 8], 16, 2.0)],
+        "abs_backward" | "clamp_backward" | "softplus_backward" => {
             vec![tensor(&[3, 8], 16, 2.0), tensor(&[3, 8], 41, 1.0)]
+        }
+        "sequence_log_probs_backward" => {
+            vec![tensor(&[3, 8], 16, 2.0), tensor(&[3], 41, 1.0)]
         }
         "neg_backward" => vec![tensor(&[3, 8], 41, 1.0)],
         "reduce_max_backward" | "reduce_min_backward" => {
@@ -592,6 +602,10 @@ fn try_call<B: Backend>(op: &str, backend: &B, a: &[Tensor]) -> Result<Vec<Tenso
         "slice" => one(backend.slice(&a[0], 1, 1, 3)),
         "slice_backward" => one(backend.slice_backward(&a[0], &[2, 6], 1, 1)),
         "relu_backward" => one(backend.relu_backward(&a[0], &a[1])),
+        "swiglu_forward" => one(backend.swiglu_forward(&a[0], &a[1])),
+        "swiglu_backward" => backend
+            .swiglu_backward(&a[0], &a[1], &a[2])
+            .map(|(dg, du)| vec![dg, du]),
         "fill" => one(backend.fill(&[2, 3], DType::F32, f32::from_bits(0x3f80_0001))),
         "sub_forward" => one(backend.sub_forward(&a[0], &a[1])),
         "sub_backward" => backend
@@ -639,6 +653,14 @@ fn try_call<B: Backend>(op: &str, backend: &B, a: &[Tensor]) -> Result<Vec<Tenso
         "reduce_min_backward" => one(backend.reduce_min_backward(&a[0], &a[1], 1)),
         "log_softmax_forward" => one(backend.log_softmax_forward(&a[0])),
         "log_softmax_backward" => one(backend.log_softmax_backward(&a[0], &a[1])),
+        "softplus_forward" => one(backend.softplus_forward(&a[0])),
+        "softplus_backward" => one(backend.softplus_backward(&a[0], &a[1])),
+        "sequence_log_probs_forward" => {
+            one(backend.sequence_log_probs_forward(&a[0], &nll_targets, None))
+        }
+        "sequence_log_probs_backward" => {
+            one(backend.sequence_log_probs_backward(&a[0], &nll_targets, &a[1], None))
+        }
         "matmul_forward" => one(backend.matmul_forward(&a[0], &a[1])),
         "matmul_backward" => backend
             .matmul_backward(&a[0], &a[1], &a[2])

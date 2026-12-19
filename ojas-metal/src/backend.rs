@@ -131,9 +131,10 @@ use ojas_core::shapes::{
     rope_half_split_backward_dims, rope_half_split_forward_dims, rope_partial_backward_dims,
     rope_partial_forward_dims, scale_forward_dims, sigmoid_backward_dims, sigmoid_forward_dims,
     silu_backward_dims, silu_forward_dims, slice_dims, softmax_forward_dims, sqrt_backward_dims,
-    sqrt_forward_dims, sub_backward_dims, sub_forward_dims, topk_rows_dims,
-    value_residual_blend_backward_dims, value_residual_blend_forward_dims, AttentionDims,
-    BroadcastDims, Conv1dDims, GateDims, GdnDims, PartialRopeDims, RmsDims, RopeDims, SdpaDims,
+    sqrt_forward_dims, sub_backward_dims, sub_forward_dims, swiglu_backward_dims,
+    swiglu_forward_dims, topk_rows_dims, value_residual_blend_backward_dims,
+    value_residual_blend_forward_dims, AttentionDims, BroadcastDims, Conv1dDims, GateDims, GdnDims,
+    PartialRopeDims, RmsDims, RopeDims, SdpaDims,
 };
 use ojas_core::spatial::{
     conv2d_forward_dims, conv_transpose2d_forward_dims, interpolate_bilinear_forward_dims,
@@ -464,6 +465,8 @@ pub const METAL_SUPPORTED_OPS: &[&str] = &[
     "rope_interleaved_backward",
     "silu_forward",
     "silu_backward",
+    "swiglu_forward",
+    "swiglu_backward",
     "mul_forward",
     "mul_backward",
     "residual_add_forward",
@@ -565,6 +568,10 @@ pub const METAL_SUPPORTED_OPS: &[&str] = &[
     "to_bf16",
     "to_f32",
     "autocast_region",
+    "softplus_forward",
+    "softplus_backward",
+    "sequence_log_probs_forward",
+    "sequence_log_probs_backward",
 ];
 
 /// Ops on [`MetalBackend`] that dispatch safe-math, fixed-order,
@@ -2287,6 +2294,16 @@ impl MetalBackend {
             *slot = self.f32(op, t)?;
         }
         let geom = sdpa_launch(op, dims, window, true)?;
+        if geom.d > ojas_core::backend_contract::METAL_MAX_GENERAL_HEAD_DIM
+            && !self.link.has_tensorops()
+        {
+            return Err(OjasError::Unsupported {
+                op,
+                detail: "Metal's 512-dim attention backward runs on the TensorOps matrix units, \
+                         which this device lacks"
+                    .to_string(),
+            });
+        }
         let scratch = product(op, lse_shape(q.shape()))?;
         let mut out = self
             .outputs_with(
@@ -2483,17 +2500,16 @@ fn gated_rms_geom(op: &'static str, d: &RmsDims) -> Res<(u32, u32)> {
 /// The partial rope kernel's `(rows, dim, rotary, mode)` of validated `d`.
 fn rope_partial_geom(op: &'static str, d: &PartialRopeDims) -> Res<([u32; 3], RopeMode)> {
     u32_dim(op, product(op, &[d.rows, d.dim])?)?;
-    let mode = RopeMode::TimeDim {
-        time: u32_dim(op, d.time)?,
-        heads: u32_dim(op, d.heads)?,
-    };
     Ok((
         [
             u32_dim(op, d.rows)?,
             u32_dim(op, d.dim)?,
             u32_dim(op, d.rotary)?,
         ],
-        mode,
+        RopeMode::TimeDim {
+            time: u32_dim(op, d.time)?,
+            heads: u32_dim(op, d.heads)?,
+        },
     ))
 }
 
@@ -2661,6 +2677,10 @@ fn rope_mode(op: &'static str, dims: &RopeDims) -> Res<(u32, u32, RopeMode)> {
     let mode = match dims.layout {
         RopeLayout::Same => RopeMode::Same,
         RopeLayout::TimeDim { time, heads } => RopeMode::TimeDim {
+            time: u32_dim(op, time)?,
+            heads: u32_dim(op, heads)?,
+        },
+        RopeLayout::BatchTimeDim { time, heads, .. } => RopeMode::BatchTimeDim {
             time: u32_dim(op, time)?,
             heads: u32_dim(op, heads)?,
         },
@@ -4380,6 +4400,103 @@ impl BackendFloat for MetalBackend {
         )
     }
 
+    fn softplus_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("softplus_forward")?;
+        const OP: &str = "softplus_forward";
+        ojas_core::shapes::softplus_forward_dims(input)?;
+        let x = self.f32(OP, input)?;
+        self.one(
+            OP,
+            input.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_softplus_fwd",
+                inputs: vec![x],
+                n_outputs: 1,
+                scalars: vec![],
+            },
+        )
+    }
+
+    fn softplus_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("softplus_backward")?;
+        const OP: &str = "softplus_backward";
+        ojas_core::shapes::softplus_backward_dims(input, grad_output)?;
+        let (x, gy) = (self.f32(OP, input)?, self.f32(OP, grad_output)?);
+        self.one(
+            OP,
+            input.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_softplus_bwd",
+                inputs: vec![x, gy],
+                n_outputs: 1,
+                scalars: vec![],
+            },
+        )
+    }
+
+    fn sequence_log_probs_forward(
+        &self,
+        logits: &Tensor,
+        targets: &Tensor,
+        ignore_index: Option<u32>,
+    ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("sequence_log_probs_forward")?;
+        const OP: &str = "sequence_log_probs_forward";
+        let dims = ojas_core::shapes::sequence_log_probs_forward_dims(logits, targets)?;
+        let la = self.f32(OP, logits)?;
+        self.arg(OP, targets, DType::U32)?;
+        let (rows, vocab) = (u32_dim(OP, dims.rows)?, u32_dim(OP, dims.vocab)?);
+        let (ta, _valid) = self.ids(OP, targets, vocab, ignore_index)?;
+        self.one(
+            OP,
+            targets.shape(),
+            rows as usize,
+            Cmd::SeqLogProbs {
+                logits: la,
+                targets: ta,
+                grad_output: None,
+                rows,
+                vocab,
+                ignore: ignore_index,
+            },
+        )
+    }
+
+    fn sequence_log_probs_backward(
+        &self,
+        logits: &Tensor,
+        targets: &Tensor,
+        grad_output: &Tensor,
+        ignore_index: Option<u32>,
+    ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("sequence_log_probs_backward")?;
+        const OP: &str = "sequence_log_probs_backward";
+        let dims =
+            ojas_core::shapes::sequence_log_probs_backward_dims(logits, targets, grad_output)?;
+        let la = self.f32(OP, logits)?;
+        self.arg(OP, targets, DType::U32)?;
+        let ga = self.f32(OP, grad_output)?;
+        let (rows, vocab) = (u32_dim(OP, dims.rows)?, u32_dim(OP, dims.vocab)?);
+        let (ta, _valid) = self.ids(OP, targets, vocab, ignore_index)?;
+        self.one(
+            OP,
+            logits.shape(),
+            rows as usize,
+            Cmd::SeqLogProbs {
+                logits: la,
+                targets: ta,
+                grad_output: Some(ga),
+                rows,
+                vocab,
+                ignore: ignore_index,
+            },
+        )
+    }
+
     fn dropout_forward(
         &self,
         input: &Tensor,
@@ -4861,6 +4978,47 @@ impl BackendModule for MetalBackend {
         let dims = rope_half_split_backward_dims(grad_output, cos, sin)?;
         refuse_bf16_pointwise(OP, &[grad_output])?;
         rope(self, OP, &dims, grad_output, cos, sin, true)
+    }
+
+    fn swiglu_forward(&self, gate: &Tensor, up: &Tensor) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("swiglu_forward")?;
+        const OP: &str = "swiglu_forward";
+        swiglu_forward_dims(gate, up)?;
+        refuse_bf16_pointwise(OP, &[gate, up])?;
+        let ga = self.f32(OP, gate)?;
+        let ua = self.f32(OP, up)?;
+        self.one(OP, gate.shape(), 0, Cmd::Swiglu { gate: ga, up: ua })
+    }
+
+    fn swiglu_backward(
+        &self,
+        gate: &Tensor,
+        up: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        self.refuse_non_exact("swiglu_backward")?;
+        const OP: &str = "swiglu_backward";
+        swiglu_backward_dims(gate, up, grad_output)?;
+        refuse_bf16_pointwise(OP, &[gate, up, grad_output])?;
+        let ga = self.f32(OP, gate)?;
+        let ua = self.f32(OP, up)?;
+        let goa = self.f32(OP, grad_output)?;
+        let mut v = self
+            .outputs(
+                OP,
+                &[gate.shape(), up.shape()],
+                0,
+                Cmd::SwigluBwd {
+                    gate: ga,
+                    up: ua,
+                    gy: goa,
+                },
+            )?
+            .into_iter();
+        match (v.next(), v.next()) {
+            (Some(a), Some(b)) => Ok((a, b)),
+            _ => Err(metal_err(format!("{OP}: missing outputs"))),
+        }
     }
 
     fn rms_qk_norm_forward(
@@ -10305,6 +10463,8 @@ mod portable_tests {
             "reduce_mean_backward",
             b.reduce_mean_backward(&t, &[1], 0).map(drop),
         );
+        check("swiglu_forward", b.swiglu_forward(&t, &t).map(drop));
+        check("swiglu_backward", b.swiglu_backward(&t, &t, &t).map(drop));
         check("gelu_erf_forward", b.gelu_erf_forward(&t).map(drop));
         check("gelu_erf_backward", b.gelu_erf_backward(&t, &t).map(drop));
         check("gelu_tanh_forward", b.gelu_tanh_forward(&t).map(drop));
