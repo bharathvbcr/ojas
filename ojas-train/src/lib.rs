@@ -1,10 +1,16 @@
-//! Unified training engine, learning-rate schedules, and optimizer recipes over ojas.
+//! Unified training engine, learning-rate schedules, optimizer recipes, and Tape model adapter over ojas.
 //!
-//! All training workloads — from GPT pre-training (`GptStepProvider`) to Qwen3.5 LoRA
-//! fine-tuning — run through [`trainer::Trainer`], parameterized by any [`step::StepProvider`].
+//! - [`trainer`]: [`trainer::Trainer`] parameterized by any [`step::StepProvider`],
+//!   plus generalized [`train`] / [`train_epochs`] entry points over [`step::BatchStepProvider`].
+//! - [`adapter`]: [`ParamRegistry`], [`ModelStep`], and [`TapeModelAdapter`]
+//!   for training arbitrary custom models over generic tensor batches with
+//!   automatic gradient accumulation, [`ojas_autograd::Tape::clear`], device
+//!   AdamW, and safetensors checkpointing.
+//! - [`optim`]: reusable device-resident all-or-nothing [`optim::DeviceAdamW`].
+//! - [`sha256`]: re-exported from `ojas_io::sha256`.
 //!
-//! This crate depends on `ojas-core` and `ojas-io` only. It does not depend on
-//! `ojas-qwen35` or tessl, and it builds on every platform.
+//! This crate does not depend on `ojas-qwen35` or `tessl`, and builds on every
+//! platform.
 //!
 //! # Example
 //!
@@ -25,11 +31,13 @@
 #![deny(missing_docs)]
 
 pub mod adamw;
+pub mod adapter;
 pub mod dp;
 pub mod dpo;
 pub mod lm;
 pub mod metrics;
 pub mod mock;
+pub mod optim;
 pub mod pyjson;
 pub mod recipe;
 pub mod run_control;
@@ -37,12 +45,17 @@ pub mod schedule;
 pub mod step;
 pub mod trainer;
 
+pub use adapter::{ModelStep, ParamRegistry, TapeModelAdapter};
 pub use metrics::{
     confusion_matrix, f1_score, mcc, optimize_threshold, pr_auc, pr_curve, precision, recall,
     roc_auc, roc_curve, threshold_sweep, youden_j, ConfusionMatrix, CostMatrix, MetricsError,
     PrPoint, RocPoint, ThresholdObjective, ThresholdOptimization, ThresholdSweepPoint,
 };
 pub use ojas_io::sha256;
+pub use trainer::{
+    parameters_digest_batch as parameters_digest, train_batches as train,
+    train_batches_epochs as train_epochs,
+};
 
 /// Curated user-facing training loop, schedule, recipe, and step-provider types for `ojas-train`.
 pub mod prelude {

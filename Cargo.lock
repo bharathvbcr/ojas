@@ -818,6 +818,7 @@ dependencies = [
  "ojas-data",
  "ojas-device",
  "ojas-io",
+ "ojas-nn",
 ]
 
 [[package]]

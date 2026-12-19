@@ -57,6 +57,7 @@
 
 mod block;
 mod checkpoint;
+pub mod gguf_load;
 mod graph;
 pub mod image_mlp;
 mod init;
@@ -64,10 +65,14 @@ mod json;
 mod load;
 pub mod lora;
 mod names;
+pub mod onnx_exec;
 pub mod preflight;
 pub mod qwen35;
 mod spec;
 mod trainer;
+
+pub use gguf_load::{GgufFeedForward, GgufLinear};
+pub use onnx_exec::{OnnxLowerError, OnnxProgram};
 
 pub use block::{
     bind, bind_frozen, block, block_with, block_with_lora, causal_attention, forward_hidden,
