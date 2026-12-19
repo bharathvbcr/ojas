@@ -206,6 +206,32 @@ mod tests {
     }
 
     #[test]
+    fn step_line_covers_tiled_gemm_peak_at_4096_and_8192_tokens() {
+        use ActivationCheckpoint::{Blocks, Off};
+        // Tiled GEMM attention caps score scratch at 256 MiB (ATTN_GEMM_SCRATCH_BYTES), matching
+        // step_line's intercept so linear per-token activation growth plus bounded attention
+        // scratch stays covered at 4096 and 8192 tokens for both Blocks and Off.
+        const TILED_GEMM_SCRATCH_CAP: u64 = 256 << 20;
+        let bf16_resident: u64 = 3_986_923_780;
+        for (act, per_token_model) in [(Blocks, 1u64 << 20), (Off, 11u64 << 20)] {
+            let (at_zero, per_token) = step_line(act);
+            assert_eq!(at_zero, TILED_GEMM_SCRATCH_CAP);
+            assert_eq!(per_token, per_token_model);
+            for tokens in [4096u64, 8192u64] {
+                let cal = step_calibration(tokens as usize, act, bf16_resident).unwrap();
+                let est = cal.peak_bytes(tokens).unwrap();
+                // Linear activation peak + bounded 256 MiB tiled GEMM scratch.
+                let tiled_gemm_peak =
+                    bf16_resident + tokens * per_token_model + TILED_GEMM_SCRATCH_CAP;
+                assert!(
+                    est >= tiled_gemm_peak,
+                    "{act:?} at {tokens}: estimate {est} below tiled GEMM peak {tiled_gemm_peak}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn the_resident_bytes_are_the_runs_own_and_not_a_constant() {
         use crate::preflight::{plan, PreflightError, RefusalReason};
         let f32_resident = 7_748_952_324;

@@ -477,21 +477,28 @@ pub struct DryRun<R> {
 ///
 /// `widest_tokens` is the widest bucket of the run, already rounded (see
 /// [`round_to_bucket`]); it is reported as both `tokens` and `bucket` in a
-/// refusal. The child's cap is the parent's cap, so the parent's live bytes
-/// count against it. The step must charge its allocations through the budget
-/// it is handed: a charge made on any other budget is invisible here.
-/// [`OjasError::CapacityExceeded`] becomes a
+/// refusal. `cap_bytes` is the total cap (for example a card-limited cap below
+/// `backend.budget().cap_bytes()`) and `external_live_bytes` is device memory
+/// held outside `backend`'s budget. When `cap_bytes - external_live_bytes` is
+/// tighter than `parent.cap_bytes()`, the child's cap is bounded to the
+/// remaining room above `parent.live_bytes()` so the dry run refuses before
+/// crossing the card limit; otherwise the child's cap is `parent.cap_bytes()`
+/// and the parent's live bytes count against it. The step must charge its
+/// allocations through the budget it is handed: a charge made on any other
+/// budget is invisible here. [`OjasError::CapacityExceeded`] becomes a
 /// [`PreflightRefusal`] with [`RefusalReason::DryRun`]: `estimated_bytes` is
 /// the refused charge's `live + requested`, saturating at `u64::MAX`, and
 /// `measured_peak_bytes` is the child's peak. A request so large that
 /// `live + requested` overflows `u64` (which `Budget` reports as
 /// [`OjasError::OutOfRange`]) is the same refusal with `u64::MAX` as the
-/// estimate and the child's own live bytes. Any other step error is
+/// estimate and the live bytes. Any other step error is
 /// [`PreflightError::Step`]. Zero or negative `widest_tokens` is refused
 /// before the closure runs.
 pub fn dry_run<B, R>(
     backend: &B,
     widest_tokens: i64,
+    cap_bytes: u64,
+    external_live_bytes: u64,
     step_fn: impl FnOnce(&Budget) -> Result<R, OjasError>,
 ) -> Result<DryRun<R>, PreflightError>
 where
@@ -499,7 +506,16 @@ where
 {
     let tokens = positive_tokens(widest_tokens)?;
     let parent = backend.budget();
-    let child = parent.child(parent.cap_bytes());
+    let parent_cap = parent.cap_bytes();
+    let parent_live = parent.live_bytes().map_err(PreflightError::Step)?;
+    let card_budget = cap_bytes.saturating_sub(external_live_bytes);
+    let tight = card_budget < parent_cap;
+    let room = if tight {
+        card_budget.saturating_sub(parent_live)
+    } else {
+        parent_cap
+    };
+    let child = parent.child(room);
     match step_fn(&child) {
         Ok(value) => Ok(DryRun {
             value,
@@ -510,29 +526,54 @@ where
             cap,
             live,
             ..
-        }) => Err(PreflightError::Refused(PreflightRefusal {
-            tokens,
-            bucket: tokens,
-            estimated_bytes: live.saturating_add(requested),
-            cap_bytes: cap,
-            live_bytes: live,
-            reason: RefusalReason::DryRun,
-            extrapolated: false,
-            measured_peak_bytes: Some(child.peak_bytes()),
-        })),
+        }) => {
+            let (reported_cap, reported_live) = if tight && cap == room {
+                (
+                    cap_bytes,
+                    parent_live
+                        .saturating_add(live)
+                        .saturating_add(external_live_bytes),
+                )
+            } else {
+                (cap, live)
+            };
+            Err(PreflightError::Refused(PreflightRefusal {
+                tokens,
+                bucket: tokens,
+                estimated_bytes: reported_live.saturating_add(requested),
+                cap_bytes: reported_cap,
+                live_bytes: reported_live,
+                reason: RefusalReason::DryRun,
+                extrapolated: false,
+                measured_peak_bytes: Some(child.peak_bytes()),
+            }))
+        }
         Err(OjasError::OutOfRange {
             op: BUDGET_OVERFLOW_OP,
             ..
-        }) => Err(PreflightError::Refused(PreflightRefusal {
-            tokens,
-            bucket: tokens,
-            estimated_bytes: u64::MAX,
-            cap_bytes: child.cap_bytes(),
-            live_bytes: child.live_bytes().map_err(PreflightError::Step)?,
-            reason: RefusalReason::DryRun,
-            extrapolated: false,
-            measured_peak_bytes: Some(child.peak_bytes()),
-        })),
+        }) => {
+            let child_live = child.live_bytes().map_err(PreflightError::Step)?;
+            let (reported_cap, reported_live) = if tight {
+                (
+                    cap_bytes,
+                    parent_live
+                        .saturating_add(child_live)
+                        .saturating_add(external_live_bytes),
+                )
+            } else {
+                (child.cap_bytes(), child_live)
+            };
+            Err(PreflightError::Refused(PreflightRefusal {
+                tokens,
+                bucket: tokens,
+                estimated_bytes: u64::MAX,
+                cap_bytes: reported_cap,
+                live_bytes: reported_live,
+                reason: RefusalReason::DryRun,
+                extrapolated: false,
+                measured_peak_bytes: Some(child.peak_bytes()),
+            }))
+        }
         Err(other) => Err(PreflightError::Step(other)),
     }
 }

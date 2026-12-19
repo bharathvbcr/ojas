@@ -255,7 +255,7 @@ fn zero_and_negative_tokens_are_errors() {
         ));
         let backend = CpuBackend::new(Budget::new(1 << 20));
         let mut ran = false;
-        let out = dry_run(&backend, tokens, |_| {
+        let out = dry_run(&backend, tokens, backend.budget().cap_bytes(), 0, |_| {
             ran = true;
             Ok::<(), OjasError>(())
         });
@@ -361,7 +361,7 @@ fn bom_float_and_wrong_typed_rows_fail_closed() {
 fn a_panicking_dry_run_releases_the_child_charge() {
     let backend = CpuBackend::new(Budget::new(1_000));
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = dry_run(&backend, 2_048, |budget| {
+        let _ = dry_run(&backend, 2_048, 1_000, 0, |budget| {
             let _held = budget.try_reserve(400)?;
             if budget.live_bytes()? == 400 {
                 panic!("step panics while holding a charge");
@@ -377,7 +377,7 @@ fn a_panicking_dry_run_releases_the_child_charge() {
 fn a_charge_on_the_parent_budget_is_invisible_to_the_dry_run() {
     // Documented limit: only the handed child budget is measured.
     let backend = CpuBackend::new(Budget::new(1_000));
-    let out = dry_run(&backend, 2_048, |_| {
+    let out = dry_run(&backend, 2_048, 1_000, 0, |_| {
         let _outside = backend.budget().try_reserve(900)?;
         Ok::<(), OjasError>(())
     })
@@ -388,7 +388,7 @@ fn a_charge_on_the_parent_budget_is_invisible_to_the_dry_run() {
 #[test]
 fn a_dry_run_refusal_with_a_huge_request_saturates() {
     let backend = CpuBackend::new(Budget::new(1_000));
-    let out = dry_run(&backend, 2_048, |budget| {
+    let out = dry_run(&backend, 2_048, 1_000, 0, |budget| {
         let _a = budget.try_reserve(10)?;
         let _b = budget.try_reserve(u64::MAX)?;
         Ok::<(), OjasError>(())
@@ -411,7 +411,7 @@ fn buckets_unsorted_duplicated_and_a_zero_cap_are_handled() {
 #[test]
 fn a_tiny_budget_forces_the_dry_run_refusal_with_the_shape() {
     let backend = CpuBackend::new(Budget::new(1_000));
-    let out = dry_run(&backend, 4_096, |budget| {
+    let out = dry_run(&backend, 4_096, 1_000, 0, |budget| {
         let _a = budget.try_reserve(600)?;
         let _b = budget.try_reserve(600)?;
         Ok::<(), OjasError>(())
@@ -438,7 +438,7 @@ fn a_tiny_budget_forces_the_dry_run_refusal_with_the_shape() {
 #[test]
 fn a_fitting_dry_run_returns_the_value_and_the_measured_peak() {
     let backend = CpuBackend::new(Budget::new(1_000));
-    let out = dry_run(&backend, 2_048, |budget| {
+    let out = dry_run(&backend, 2_048, 1_000, 0, |budget| {
         let held = budget.try_reserve(300)?;
         drop(held);
         let _again = budget.try_reserve(200)?;
@@ -454,7 +454,7 @@ fn a_fitting_dry_run_returns_the_value_and_the_measured_peak() {
 fn the_dry_run_counts_bytes_the_parent_already_holds() {
     let backend = CpuBackend::new(Budget::new(1_000));
     let _held = backend.budget().try_reserve(500).unwrap();
-    let out = dry_run(&backend, 2_048, |budget| {
+    let out = dry_run(&backend, 2_048, 1_000, 0, |budget| {
         let _a = budget.try_reserve(600)?;
         Ok::<(), OjasError>(())
     });
@@ -469,7 +469,7 @@ fn the_dry_run_counts_bytes_the_parent_already_holds() {
 #[test]
 fn a_non_capacity_step_error_is_not_a_refusal() {
     let backend = CpuBackend::new(Budget::new(1_000));
-    let out = dry_run(&backend, 2_048, |_| {
+    let out = dry_run(&backend, 2_048, 1_000, 0, |_| {
         Err::<(), OjasError>(OjasError::Shape {
             op: "step",
             detail: "bad".to_owned(),
@@ -479,4 +479,58 @@ fn a_non_capacity_step_error_is_not_a_refusal() {
         out,
         Err(PreflightError::Step(OjasError::Shape { .. }))
     ));
+}
+
+#[test]
+fn a_card_cap_below_parent_budget_refuses_with_dry_run() {
+    // Parent budget is 10_000 bytes (2_000 already live), card cap is 5_000 bytes.
+    // Allocating 3_500 fits under parent (5_500 <= 10_000) but exceeds card cap (5_500 > 5_000).
+    let backend = CpuBackend::new(Budget::new(10_000));
+    let _resident = backend.budget().try_reserve(2_000).unwrap();
+    let out = dry_run(&backend, 4_096, 5_000, 0, |budget| {
+        let _a = budget.try_reserve(1_000)?;
+        let _b = budget.try_reserve(2_500)?;
+        Ok::<(), OjasError>(())
+    });
+    let r = refusal(out.unwrap_err());
+    assert_eq!(r.reason, RefusalReason::DryRun);
+    assert_eq!(
+        (
+            r.tokens,
+            r.bucket,
+            r.estimated_bytes,
+            r.cap_bytes,
+            r.live_bytes
+        ),
+        (4_096, 4_096, 5_500, 5_000, 3_000)
+    );
+    assert_eq!(r.measured_peak_bytes, Some(1_000));
+    assert_eq!(backend.budget().live_bytes().unwrap(), 2_000, "released");
+}
+
+#[test]
+fn card_capped_dry_run_accounts_for_external_live_bytes() {
+    // Parent budget is 10_000 bytes (1_000 live), card cap is 5_000, external live is 1_500.
+    // Room is 5_000 - 1_500 - 1_000 = 2_500 bytes.
+    let backend = CpuBackend::new(Budget::new(10_000));
+    let _resident = backend.budget().try_reserve(1_000).unwrap();
+    let ok = dry_run(&backend, 4_096, 5_000, 1_500, |budget| {
+        let _a = budget.try_reserve(2_500)?;
+        Ok::<u32, OjasError>(42)
+    })
+    .unwrap();
+    assert_eq!(ok.value, 42);
+    assert_eq!(ok.peak_bytes, 2_500);
+
+    let err = dry_run(&backend, 4_096, 5_000, 1_500, |budget| {
+        let _a = budget.try_reserve(2_501)?;
+        Ok::<(), OjasError>(())
+    });
+    let r = refusal(err.unwrap_err());
+    assert_eq!(r.reason, RefusalReason::DryRun);
+    assert_eq!(
+        (r.estimated_bytes, r.cap_bytes, r.live_bytes),
+        (5_001, 5_000, 2_500)
+    );
+    assert_eq!(r.measured_peak_bytes, Some(0));
 }

@@ -2525,6 +2525,8 @@ impl<B: Backend> TapeStepProvider<B> {
         preflight::dry_run(
             &self.backend,
             i64::try_from(bucket).unwrap_or(i64::MAX),
+            cap_bytes,
+            external_live_bytes,
             |budget| {
                 let scratch = rebind(&self.backend, budget.clone());
                 let mut zero = |_: &[u32], h: &[f32]| -> Result<Vec<f32>, StepError> {
