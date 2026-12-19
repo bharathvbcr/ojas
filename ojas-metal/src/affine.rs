@@ -67,7 +67,6 @@ pub(crate) fn checked_tessl_bits(bits: AffineBits, group_size: u32) -> Result<Te
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ojas_core::AFFINE_GROUP_SIZE;
 
     #[test]
     fn affine_bits_map_round_trips_and_keeps_the_width() {
@@ -75,10 +74,9 @@ mod tests {
             let t = tessl_bits(bits);
             assert_eq!(ojas_bits(t), bits);
             assert_eq!(t.bits(), bits.bits());
-            assert_eq!(
-                checked_tessl_bits(bits, AFFINE_GROUP_SIZE as u32).unwrap(),
-                t
-            );
+            for &gs in ojas_core::AFFINE_GROUP_SIZES {
+                assert_eq!(checked_tessl_bits(bits, gs as u32).unwrap(), t);
+            }
         }
         for t in [TesslBits::Q4, TesslBits::Q8] {
             assert_eq!(tessl_bits(ojas_bits(t)), t);
@@ -88,7 +86,9 @@ mod tests {
 
     #[test]
     fn tessl_accepts_the_ojas_group_size() {
-        assert!(DEQUANT_AFFINE_GROUP_SIZES.contains(&(AFFINE_GROUP_SIZE as u32)));
+        for &gs in ojas_core::AFFINE_GROUP_SIZES {
+            assert!(DEQUANT_AFFINE_GROUP_SIZES.contains(&(gs as u32)));
+        }
     }
 
     #[test]

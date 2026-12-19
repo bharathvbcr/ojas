@@ -772,7 +772,13 @@ fn mismatched_shapes_and_noncontiguous_are_errors() {
     assert_shape(cpu.cross_entropy_mean_forward(&logits, &u32t(&cpu, &[0, 1, 0], &[3]), None));
     let base = f32t(&cpu, &[1.0, 2.0, 3.0, 4.0], &[4]);
     let skipped = base.view(&[2], &[2], 0).unwrap();
-    assert_shape(cpu.silu_forward(&skipped));
+    assert_eq!(
+        cpu.silu_forward(&skipped).unwrap().to_f32_vec().unwrap(),
+        cpu.silu_forward(&f32t(&cpu, &[1.0, 3.0], &[2]))
+            .unwrap()
+            .to_f32_vec()
+            .unwrap()
+    );
     assert_shape(cpu.rms_norm_forward(&skipped, &f32t(&cpu, &[1.0, 1.0], &[2]), 1e-6));
 }
 
