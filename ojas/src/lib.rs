@@ -1,8 +1,8 @@
 //! Curated umbrella facade for the `ojas` training framework.
 //!
 //! Import [`prelude`] (`use ojas::prelude::*;`) to bring all backend traits, tensors, budgets, CPU
-//! execution, device probing, autograd, model training, inference, schedules, data loading, IO,
-//! and semantic config/schedule aliases into scope in a single line:
+//! execution, device probing, autograd, unified model training, inference, schedules, data loading,
+//! and IO into scope in a single line:
 //!
 //! ```rust
 //! use ojas::prelude::*;
@@ -22,11 +22,12 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-/// GPT trainer configuration (`ojas_model::TrainConfig`).
+/// GPT trainer configuration: the unified [`ojas_train::trainer::TrainConfig`], which
+/// `ojas_model::TrainConfig` re-exports.
 pub type GptTrainConfig = ojas_model::TrainConfig;
 
-/// Step-loop trainer configuration (`ojas_train::lappi::trainer::LappiTrainConfig`).
-pub type StepLoopTrainConfig = ojas_train::lappi::trainer::LappiTrainConfig;
+/// Step-loop trainer configuration: the same unified [`ojas_train::trainer::TrainConfig`].
+pub type StepLoopTrainConfig = ojas_train::trainer::TrainConfig;
 
 /// GPT learning-rate schedule (`ojas_core::LrSchedule`).
 pub type GptLrSchedule = ojas_core::LrSchedule;
@@ -89,11 +90,10 @@ pub mod calibrate {
     };
 }
 
-/// Curated CPU reference backend, learning-rate schedules, and hybrid optimizer helpers.
+/// Curated CPU reference backend and hybrid optimizer helpers.
 pub mod cpu {
     pub use ojas_cpu::{
-        clip_grads, mean_micrograds, optim_group, scaled_lr, CosineSchedule, CpuBackend,
-        GradAccumulator, HybridOptimizer, HybridParam, LrSchedule, OptimGroup, WsdSchedule,
+        clip_grads, mean_micrograds, CpuBackend, GradAccumulator, HybridOptimizer, HybridParam,
     };
 }
 
@@ -140,14 +140,15 @@ pub mod io {
     };
 }
 
-/// Curated GPT, Qwen3.5, LoRA, graph, and trainer APIs.
+/// Curated GPT, Qwen3.5, LoRA, graph, and GPT step-provider APIs.
 pub mod model {
     pub use ojas_model::{
         bind, block, block_with, causal_attention, forward_hidden, forward_logits, forward_loss,
-        image_mlp, init_params, load_model, load_params, load_spec, lora, param_bytes, param_count,
-        param_table, preflight, qwen35, ActivationCheckpoint, BlockOut, BlockParams, Eval, Graph,
-        Init, ModelParams, ModelSpec, MomentsRef, NonFinitePolicy, ParamInfo, Rope, SaveError,
-        SavePoll, StepReport, TrainConfig, TrainState, Trainer, DEFAULT_CE_CHUNK,
+        gpt_train_config, gpt_trainer, image_mlp, init_params, load_model, load_params, load_spec,
+        lora, param_bytes, param_count, param_table, preflight, qwen35, resume_gpt_trainer,
+        ActivationCheckpoint, BlockOut, BlockParams, Eval, GptProviderConfig, GptStepProvider,
+        GptTrainerExt, Graph, Init, ModelParams, ModelSpec, MomentsRef, NonFinitePolicy, ParamInfo,
+        Rope, SaveError, SavePoll, StepReport, TrainConfig, TrainState, Trainer, DEFAULT_CE_CHUNK,
     };
 }
 
@@ -169,17 +170,16 @@ pub mod nn {
 
 /// Backend-neutral learning-rate schedules for GPT and step-loop training.
 pub mod schedule {
-    pub use crate::{GptLrSchedule, StepLoopLrSchedule};
-    pub use ojas_cpu::{scaled_lr, CosineSchedule, WsdSchedule};
-    pub use ojas_train::lappi::schedule::{Decay, ScheduleError};
+    pub use ojas_train::schedule::{
+        scaled_lr, Decay, LrSchedule, ScheduleError, COSINE_FLOOR_FRAC, WSD_DECAY_FRAC,
+    };
 }
 
-/// Curated step-loop training, schedules, recipes, metrics, and SHA-256 helpers.
+/// Unified training engine, learning-rate schedules, optimizer recipes, and SHA-256 helpers:
+/// everything `ojas_train` exports, plus `step_loop`, the earlier name of its training modules.
 pub mod train {
-    #[deprecated(note = "use `ojas::train::step_loop` instead")]
-    pub use ojas_train::lappi;
     pub use ojas_train::lappi as step_loop;
-    pub use ojas_train::{metrics, prelude, sha256};
+    pub use ojas_train::*;
 }
 
 /// Optional portable GPU backend (`wgpu` feature).
@@ -197,17 +197,16 @@ pub use ojas_hip as hip;
 /// Unified prelude for researchers and application code.
 ///
 /// Brings all backend traits, tensors, budgets, CPU backend, device probing,
-/// autograd, model training, inference, backend-neutral schedules, data
-/// loading, IO, and semantic config/schedule aliases into scope without name
-/// collisions.
+/// autograd, unified model training, inference, backend-neutral schedules, data
+/// loading, and IO into scope without name collisions.
 pub mod prelude {
-    pub use crate::schedule::{scaled_lr, CosineSchedule, Decay, WsdSchedule};
+    pub use crate::schedule::scaled_lr;
     pub use crate::{
         GptLrSchedule, GptTrainConfig, SafeTensors, StepLoopLrSchedule, StepLoopTrainConfig,
     };
     pub use ojas_autograd::prelude::*;
     pub use ojas_core::prelude::*;
-    pub use ojas_cpu::{CpuBackend, GradAccumulator, HybridOptimizer, HybridParam, OptimGroup};
+    pub use ojas_cpu::{CpuBackend, GradAccumulator, HybridOptimizer, HybridParam};
     pub use ojas_data::{
         load_npy_tensor, stack_tensors, Batch, BatchSampler, Bpe, Collate, CounterRng, DataError,
         DataLoader, DataLoaderConfig, Dataset, DatasetError, DefaultCollate, ImageDataset,
@@ -225,10 +224,15 @@ pub mod prelude {
         read_checkpoint, write_checkpoint, CheckpointView, IoError, SafeTensorsWriter,
     };
     pub use ojas_model::{
-        init_params, load_model, load_params, load_spec, ActivationCheckpoint, Eval, Graph,
-        ModelParams, ModelSpec, NonFinitePolicy, StepReport, TrainState, Trainer,
+        gpt_train_config, gpt_trainer, init_params, load_model, load_params, load_spec,
+        resume_gpt_trainer, ActivationCheckpoint, Eval, GptProviderConfig, GptStepProvider,
+        GptTrainerExt, Graph, ModelParams, ModelSpec, StepReport,
     };
-    pub use ojas_train::lappi::recipe::OptimizerRecipe;
-    pub use ojas_train::lappi::step::{ParamSpec, StepError, StepProvider};
-    pub use ojas_train::lappi::trainer::{Progress, StepRecord, TrainError, TrainResult};
+    pub use ojas_train::recipe::{OptimGroup, OptimizerRecipe};
+    pub use ojas_train::schedule::{Decay, LrSchedule};
+    pub use ojas_train::step::{ParamSpec, StepError, StepProvider};
+    pub use ojas_train::trainer::{
+        NonFinitePolicy, Progress, StepRecord, TrainConfig, TrainError, TrainResult, TrainState,
+        Trainer,
+    };
 }

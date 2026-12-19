@@ -9,20 +9,20 @@
 
 use std::path::{Path, PathBuf};
 
-use ojas_train::lappi::adamw::{
+use ojas_train::adamw::{
     adamw_check, adamw_entry_check, adamw_entry_step, adamw_update, EntryState, Moments,
 };
-use ojas_train::lappi::mock::ToyProvider;
-use ojas_train::lappi::recipe::{EntryHyper, OptimizerRecipe, BETA1, EPS, WEIGHT_DECAY};
-use ojas_train::lappi::run_control::{ConsumedPrefix, MonotonicClock, WallClockCap};
-use ojas_train::lappi::schedule::LrSchedule;
-use ojas_train::lappi::step::{
+use ojas_train::mock::ToyProvider;
+use ojas_train::recipe::{EntryHyper, OptimizerRecipe, BETA1, EPS, WEIGHT_DECAY};
+use ojas_train::run_control::{ConsumedPrefix, MonotonicClock, WallClockCap};
+use ojas_train::schedule::LrSchedule;
+use ojas_train::step::{
     AdamWConfig, BankMode, CheckpointContext, HiddenGrad, ParamSpec, SequenceJob, StepError,
     StepProvider,
 };
-use ojas_train::lappi::trainer::{
-    train, BatchCounts, ConsumedBatch, Hooks, HostParams, LappiTrainConfig, MicroBatchPlan,
-    MicroLoss, Objective, SequenceWork, TrainError,
+use ojas_train::trainer::{
+    BatchCounts, ConsumedBatch, Hooks, HostParams, MicroBatchPlan, MicroLoss, NonFinitePolicy,
+    Objective, SequenceWork, TrainConfig, TrainError, Trainer,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -809,8 +809,8 @@ impl Objective for HostObjective {
     }
 }
 
-fn config(steps: u64) -> LappiTrainConfig {
-    LappiTrainConfig {
+fn config(steps: u64) -> TrainConfig {
+    TrainConfig {
         schedule: LrSchedule::new(LR, steps, 1, LR / 10.0).expect("schedule"),
         cap: WallClockCap::new(3600.0).expect("cap"),
         grad_accum: 1,
@@ -818,6 +818,7 @@ fn config(steps: u64) -> LappiTrainConfig {
             lr: LR,
             beta2: BETA2,
             lower_layers: None,
+            matrix_lr: None,
         },
         // Large so the clip does not scale a planted 1e21 gradient back into range.
         max_grad_norm: 1e30,
@@ -826,6 +827,9 @@ fn config(steps: u64) -> LappiTrainConfig {
         seed: 7,
         checkpoint: None,
         eta: None,
+        on_nonfinite: NonFinitePolicy::Abort,
+        tokenizer_hash: [0u8; 32],
+        git_sha: [0u8; 20],
     }
 }
 
@@ -911,16 +915,15 @@ fn run_on<P: StepProvider>(
     steps: u64,
     n_batches: u64,
 ) -> Result<(), TrainError> {
-    train(
-        provider,
-        objective,
-        (0..n_batches).map(|i| Ok::<_, TrainError>(Batch(i))),
-        &config(steps),
-        &MonotonicClock::new(),
-        None,
-        &mut Hooks::default(),
-    )
-    .map(|_| ())
+    Trainer::new(provider, config(steps))
+        .train(
+            objective,
+            (0..n_batches).map(|i| Ok::<_, TrainError>(Batch(i))),
+            &MonotonicClock::new(),
+            None,
+            &mut Hooks::default(),
+        )
+        .map(|_| ())
 }
 
 fn host_bits(h: &HostObjective) -> Vec<Vec<u32>> {

@@ -6,9 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use ojas_core::{Budget, Numerics, Tensor};
 use ojas_cpu::CpuBackend;
 use ojas_model::image_mlp::{ImageMlpModel, ImageMlpSpec, ImageTensorBatch, STATE_FILE};
-use ojas_train::lappi::step::{
-    AdamWConfig, BankMode, BatchStepProvider, CheckpointContext, StepError,
-};
+use ojas_train::step::{AdamWConfig, BankMode, BatchStepProvider, CheckpointContext, StepError};
 
 static DIRS: AtomicU64 = AtomicU64::new(0);
 

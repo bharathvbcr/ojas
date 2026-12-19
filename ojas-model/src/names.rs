@@ -7,7 +7,7 @@
 //! field to its name.
 
 use ojas_core::OjasError;
-use ojas_cpu::{optim_group, OptimGroup};
+use ojas_train::recipe::{optim_group, OptimGroup};
 
 use crate::spec::ModelSpec;
 

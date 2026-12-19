@@ -1,11 +1,11 @@
 //! Cosine multiplier, accumulation, and the Muon/AdamW split.
 //! These assertions do not compile against a crate that only has bare AdamW and Muon steps.
 
+use ojas_core::schedule::{scaled_lr, LrSchedule};
+use ojas_core::step::{optim_group, OptimGroup, ADAM_HYBRID_WEIGHT_DECAY, MUON_WEIGHT_DECAY};
 use ojas_core::{AdamWConfig, BackendOptim, Budget, MuonNs5Config, OjasError, Tensor};
 use ojas_cpu::{
-    clip_grads, mean_micrograds, optim_group, scaled_lr, CosineSchedule, CpuBackend,
-    GradAccumulator, HybridOptimizer, HybridParam, OptimGroup, ADAM_HYBRID_WEIGHT_DECAY,
-    MUON_WEIGHT_DECAY,
+    clip_grads, mean_micrograds, CpuBackend, GradAccumulator, HybridOptimizer, HybridParam,
 };
 
 fn bits(values: &[f32]) -> Vec<u32> {
@@ -33,7 +33,7 @@ fn cosine_multiplier_matches_the_hand_derived_shape() {
     // 0.1 + 0.9 * 0.5 * (1 + 0) = 0.55. Hand-derived, not a second copy of the
     // function under test. f64 cos(pi/2) is a rounding error around 0.
     // step 10: t = 1, cos(pi) = -1, so the multiplier is the floor 0.1.
-    let sched = CosineSchedule::new(4, 10).unwrap();
+    let sched = LrSchedule::cosine(4, 10).unwrap();
     assert_eq!(sched.multiplier(0).unwrap(), 0.25);
     assert_eq!(sched.multiplier(1).unwrap(), 0.5);
     assert_eq!(sched.multiplier(2).unwrap(), 0.75);
@@ -67,7 +67,7 @@ fn warmup_zero_is_no_warmup_and_step_overflow_is_an_error() {
     // (`schedules.py:53-56`), so this used to be a refusal and is now the
     // schedule's cosine branch from step 0. Golden bits are nanolab's own
     // `CosineSchedule` with `warmup_steps=0`, `lr=1.0`, total 20.
-    let none = CosineSchedule::new(0, 20).unwrap();
+    let none = LrSchedule::cosine(0, 20).unwrap();
     for (step, bits) in [
         (0u64, 0x3ff0000000000000u64),
         (1, 0x3fefd29d42af26c3),
@@ -81,8 +81,8 @@ fn warmup_zero_is_no_warmup_and_step_overflow_is_an_error() {
             "step {step}"
         );
     }
-    assert_range(CosineSchedule::new(4, 0).map(|_| ()));
-    let sched = CosineSchedule::new(4, 20).unwrap();
+    assert_range(LrSchedule::cosine(4, 0).map(|_| ()));
+    let sched = LrSchedule::cosine(4, 20).unwrap();
     assert_range(sched.multiplier(u64::MAX).map(|_| ()));
     assert_range(sched.multiplier(1 << 53).map(|_| ()));
     assert_nonfinite(scaled_lr(f64::NAN, 1.0).map(|_| ()));
@@ -152,7 +152,7 @@ fn one_hybrid_step_matches_adamw_and_muon_and_nan_updates_neither() {
     opt.params[0].grad = vec![0.3, -0.2, 0.1, 0.05];
     opt.params[1].grad = vec![0.3, -0.2, 0.1, 0.05];
     opt.params[2].grad = vec![0.4, -0.25];
-    let mult = CosineSchedule::new(4, 10).unwrap().multiplier(0).unwrap();
+    let mult = LrSchedule::cosine(4, 10).unwrap().multiplier(0).unwrap();
     assert_eq!(mult, 0.25);
     opt.step(mult).unwrap();
     assert_eq!(opt.step_index, 1);

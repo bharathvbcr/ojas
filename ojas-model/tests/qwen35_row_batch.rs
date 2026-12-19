@@ -26,9 +26,7 @@ use ojas_model::preflight::{Calibration, Point};
 use ojas_model::qwen35::adapters::BaseIdentity;
 use ojas_model::qwen35::{DeviceHooks, LoraInit, OpenConfig, RowFit, TapeStepProvider};
 use ojas_model::ActivationCheckpoint;
-use ojas_train::lappi::step::{
-    BankMode, RowBatch, RowTargets, SequenceJob, StepError, StepProvider,
-};
+use ojas_train::step::{BankMode, RowBatch, RowTargets, SequenceJob, StepError, StepProvider};
 use qwen35_common::lora::*;
 use qwen35_common::*;
 
@@ -162,7 +160,7 @@ fn per_row<B: ojas_core::Backend>(p: &mut TapeStepProvider<B>, jobs: &[Job]) -> 
                 BankMode::Add
             };
             let mut ext = outside;
-            let cb: Option<&mut ojas_train::lappi::step::HiddenGrad<'_>> = if j.hidden.is_empty() {
+            let cb: Option<&mut ojas_train::step::HiddenGrad<'_>> = if j.hidden.is_empty() {
                 None
             } else {
                 Some(&mut ext)

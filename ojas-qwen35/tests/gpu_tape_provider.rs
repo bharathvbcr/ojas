@@ -107,7 +107,7 @@ use ojas_model::qwen35::{
 };
 use ojas_model::ActivationCheckpoint;
 use ojas_qwen35::Snapshot;
-use ojas_train::lappi::step::{
+use ojas_train::step::{
     AdamWConfig, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError, StepProvider,
 };
 

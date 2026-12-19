@@ -16,9 +16,13 @@ use ojas_core::{
     forward_backend_keep, forward_backend_methods, Autocast, AutocastMode, Backend, BackendCore,
     BackendFloat, BackendInt, BackendModule, Budget, Numerics, OjasError, Tensor,
 };
-use ojas_cpu::{CosineSchedule, CpuBackend, LrSchedule};
+use ojas_cpu::CpuBackend;
 use ojas_data::TokenBin;
-use ojas_model::{init_params, ModelSpec, MomentsRef, TrainConfig, TrainState, Trainer};
+use ojas_model::{
+    gpt_train_config, gpt_trainer, init_params, GptProviderConfig, GptStepProvider, GptTrainerExt,
+    ModelSpec, MomentsRef, TrainConfig, TrainState, Trainer,
+};
+use ojas_train::schedule::LrSchedule;
 
 use crate::gate::{CancelSlot, Gated};
 
@@ -686,19 +690,22 @@ fn token_bin() -> (TempBin, TokenBin) {
     (TempBin(path), bin)
 }
 
-fn config(autocast: AutocastMode) -> TrainConfig {
-    let schedule = LrSchedule::from(CosineSchedule::new(2, 40).unwrap());
-    TrainConfig {
-        autocast,
-        ..TrainConfig::nanolab(2, 32, 2, 1337, schedule)
-    }
+fn config(autocast: AutocastMode) -> (GptProviderConfig, TrainConfig) {
+    let schedule = LrSchedule::cosine(2, 40).unwrap();
+    let mut pcfg = GptProviderConfig::new(2, 32);
+    pcfg.autocast = autocast;
+    (pcfg, gpt_train_config(2, 1337, schedule))
 }
 
-fn trainer<B: Backend>(backend: B, autocast: AutocastMode) -> (TempBin, Trainer<B>) {
+fn trainer<B: Backend>(
+    backend: B,
+    autocast: AutocastMode,
+) -> (TempBin, Trainer<GptStepProvider<B>>) {
     let (tmp, bin) = token_bin();
     let spec = ModelSpec::tiny();
     let params = init_params(&spec, 5, &Budget::new(1 << 30)).unwrap();
-    let t = Trainer::new(backend, spec, &params, bin, config(autocast)).unwrap();
+    let (pcfg, cfg) = config(autocast);
+    let t = gpt_trainer(backend, spec, &params, bin, pcfg, cfg).unwrap();
     (tmp, t)
 }
 
@@ -710,10 +717,10 @@ struct Snap {
     cursor: ojas_core::DataCursor,
 }
 
-fn snap<B: Backend>(t: &Trainer<B>) -> Snap {
+fn snap<B: Backend>(t: &Trainer<GptStepProvider<B>>) -> Snap {
     let mut params = Vec::new();
     let mut moments = Vec::new();
-    for (info, v) in t.params() {
+    for (info, v) in t.provider().params() {
         params.push(bits(v));
         moments.push(match t.moments(&info.name).unwrap() {
             MomentsRef::Muon { momentum } => vec![bits(momentum)],
@@ -729,7 +736,7 @@ fn snap<B: Backend>(t: &Trainer<B>) -> Snap {
     }
 }
 
-fn live_bytes<B: Backend>(t: &Trainer<B>) -> u64 {
+fn live_bytes<B: Backend>(t: &Trainer<GptStepProvider<B>>) -> u64 {
     t.backend().budget().live_bytes().unwrap()
 }
 
@@ -753,7 +760,7 @@ fn reference(autocast: AutocastMode) -> (Snap, usize, Duration, usize) {
     let polls = Arc::new(AtomicUsize::new(0));
     let armed = slot.arm(counting_ok(&polls));
     let start = Instant::now();
-    t.step().unwrap();
+    t.step_sampled().unwrap();
     let took = start.elapsed();
     drop(armed);
     (
@@ -764,11 +771,12 @@ fn reference(autocast: AutocastMode) -> (Snap, usize, Duration, usize) {
     )
 }
 
-fn count_commit<W: Backend>(t: &Trainer<Autocast<Tripper<W>>>) -> usize {
+fn count_commit<W: Backend>(t: &Trainer<GptStepProvider<Autocast<Tripper<W>>>>) -> usize {
     // `Autocast` has no accessor for its inner; the commit count is the
     // optimizer ops of one step plus sync and download, measured here from
     // the parameter table: every trainable slot is one optimizer op.
-    t.params()
+    t.provider()
+        .params()
         .filter(|(info, _)| !matches!(t.moments(&info.name), Some(MomentsRef::Frozen)))
         .count()
         + 2
@@ -803,7 +811,7 @@ fn a_cancel_armed_between_commit_ops_never_refuses_one() {
                     Ok(())
                 }
             }));
-            let report = t.step();
+            let report = t.step_sampled();
             assert!(report.is_ok(), "{autocast:?} trip_at={trip_at}: {report:?}");
             assert_eq!(
                 t.state(),
@@ -862,7 +870,7 @@ fn a_cancel_at_any_poll_changes_nothing_and_the_retry_is_exact() {
                 }
             }));
             let err = t
-                .step()
+                .step_sampled()
                 .expect_err(&format!("{autocast:?} k={k}: the cancel was swallowed"));
             assert_eq!(armed.tripped().as_deref(), Some(CANCEL), "k={k}: {err}");
             drop(armed);
@@ -882,7 +890,7 @@ fn a_cancel_at_any_poll_changes_nothing_and_the_retry_is_exact() {
                 "{autocast:?} k={k}: bytes left charged"
             );
         }
-        t.step().unwrap();
+        t.step_sampled().unwrap();
         assert_eq!(
             snap(&t),
             want_after_one,
@@ -926,7 +934,7 @@ fn a_cancel_raised_by_another_thread_is_all_or_nothing() {
                 cancel.store(true, Ordering::SeqCst);
             })
         };
-        let result = t.step();
+        let result = t.step_sampled();
         raiser.join().unwrap();
         let tripped = armed.tripped();
         drop(armed);
@@ -953,7 +961,7 @@ fn a_cancel_raised_by_another_thread_is_all_or_nothing() {
                     "iteration {i}: a failed step changed state"
                 );
                 assert_eq!(live_bytes(&t), live, "iteration {i}: leak");
-                t.step().unwrap();
+                t.step_sampled().unwrap();
                 assert_eq!(snap(&t), want_after_one, "iteration {i}: retry differs");
             }
         }

@@ -18,9 +18,9 @@ use ojas_model::qwen35::adapters::BaseIdentity;
 use ojas_model::qwen35::{
     DeviceHooks, LoraInit, LoraTarget, OpenConfig, Qwen35Spec, TapeStepProvider,
 };
-use ojas_train::lappi::lm::{NextToken, WindowBatch};
-use ojas_train::lappi::run_control::MonotonicClock;
-use ojas_train::lappi::trainer::{train, Hooks, LappiTrainConfig};
+use ojas_train::lm::{NextToken, WindowBatch};
+use ojas_train::run_control::MonotonicClock;
+use ojas_train::trainer::{Hooks, TrainConfig, Trainer};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -130,7 +130,7 @@ fn compile_check_using_ojas_lora_open_config(
     targets: Vec<LoraTarget>,
     adapters: ojas_model::qwen35::Qwen35Lora<ojas_model::lora::LoraSite<Tensor>>,
     batches: Vec<WindowBatch>,
-    train_cfg: &LappiTrainConfig,
+    train_cfg: TrainConfig,
 ) {
     let backend = CpuBackend::new(Budget::new(1 << 30)).with_numerics(Numerics::Exact);
     let lora_cfg = LoraConfig::new(4, 8.0, 0.0).unwrap();
@@ -145,16 +145,16 @@ fn compile_check_using_ojas_lora_open_config(
         },
     )
     .unwrap();
-    let _ = train(
-        &mut provider,
-        &mut NextToken::new(1).unwrap(),
-        batches.into_iter().map(Ok),
-        train_cfg,
-        &MonotonicClock::new(),
-        None,
-        &mut Hooks::default(),
-    )
-    .unwrap();
+    let mut trainer = Trainer::new(&mut provider, train_cfg);
+    let _ = trainer
+        .train(
+            &mut NextToken::new(1).unwrap(),
+            batches.into_iter().map(Ok),
+            &MonotonicClock::new(),
+            None,
+            &mut Hooks::default(),
+        )
+        .unwrap();
 }
 
 fn migration_dtype_match_example(dtype: DType) -> Result<(), OjasError> {

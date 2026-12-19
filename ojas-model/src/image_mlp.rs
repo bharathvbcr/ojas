@@ -3,7 +3,7 @@
 use ojas_autograd::{Tape, Var};
 use ojas_core::{Backend, Budget, OjasError, Tensor};
 use ojas_data::{ImageBatchSampler, ImageSamplerConfig, ImageSet};
-use ojas_train::lappi::{
+use ojas_train::{
     run_control::ConsumedPrefix,
     step::StepError,
     trainer::{ConsumedBatch, TrainError},

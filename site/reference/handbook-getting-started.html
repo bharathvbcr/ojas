@@ -305,22 +305,24 @@ assert_eq!(y.to_f32_vec().unwrap(), vec![1.0, 2.0, 4.0, 5.0]);</code></pre></div
 <p>The same op is also a standalone example, <code>ojas-cpu/examples/hello_tensor.rs</code>: run it with <code>cargo run --release -p ojas-cpu --example hello_tensor</code>.</p>
 <p>To run the same op elsewhere, construct another backend (section 4) with a <code>Budget</code> and call the same trait method. <code>ojas-model/tests/device.rs:75-87</code> shows the open-or-skip pattern for wgpu and Metal. What each backend implements is tabulated, with a read-at provenance, in <a href="op-coverage.html">../op-coverage.md</a>.</p>
 <h2 id="6-first-training-step-rust">6. First training step (Rust) <a class="anchor" href="#6-first-training-step-rust" aria-label="Link to this section">#</a></h2>
-<p>The entry point is <code>ojas_model::Trainer</code> (re-exported in <code>ojas::prelude</code>). <code>Trainer::new(backend, spec, &amp;params, bin, cfg)</code> builds it and <code>step()</code> returns a <code>StepReport</code> with a <code>loss</code> (<code>ojas-model/src/trainer.rs:496</code> for <code>new</code>, <code>:744</code> for <code>step</code>; <code>ojas-model/tests/oracle_parity.rs:470</code> reads <code>.loss</code>). The tiny spec is <code>ModelSpec::tiny()</code> and its parameters come from <code>init_params(&amp;spec, seed, &amp;budget)</code>.</p>
-<p>Through <code>ojas::prelude::*</code>, semantic aliases (<code>GptLrSchedule</code>, <code>GptTrainConfig</code>) avoid collisions with the step-loop trainer (<code>StepLoopLrSchedule</code>, <code>StepLoopTrainConfig</code> via <code>ojas::train::step_loop</code>) without manual <code>as</code> renames. Backend-neutral schedules are also re-exported under <code>ojas::schedule</code>. <code>token_bin</code> is a test helper (<code>ojas-model/tests/common/mod.rs:1216</code>) that writes a deterministic headerless token file and opens it:</p>
+<p>The unified training engine is <code>ojas_train::trainer::Trainer&lt;P&gt;</code> (re-exported in <code>ojas::prelude</code> and <code>ojas_model</code>), paired with a model&#39;s <code>StepProvider</code> implementation. For nanolab GPT, <code>ojas_model::gpt_trainer(backend, spec, &amp;params, bin, provider_cfg, train_cfg)</code> builds a <code>Trainer&lt;GptStepProvider&lt;B&gt;&gt;</code> and <code>step_sampled()</code> (from <code>GptTrainerExt</code>) returns a <code>StepReport</code> with a <code>loss</code>. The tiny spec is <code>ModelSpec::tiny()</code> and its parameters come from <code>init_params(&amp;spec, seed, &amp;budget)</code>.</p>
+<p>Through <code>ojas::prelude::*</code>, there is one <code>Trainer</code>, one <code>TrainConfig</code>, and one <code>LrSchedule</code> across all models — no disambiguated aliases or <code>as</code> renames are needed. <code>token_bin</code> is a test helper (<code>ojas-model/tests/common/mod.rs</code>) that writes a deterministic headerless token file and opens it:</p>
 <div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas::prelude::*;
 
 let schedule = LrSchedule::cosine(2, 40).unwrap();
-let cfg = GptTrainConfig::nanolab(2, 32, 2, 1337, schedule);   // batch, seq, accum, data seed, schedule
+let provider_cfg = GptProviderConfig::new(2, 32);           // batch, seq
+let cfg = gpt_train_config(2, 1337, schedule);              // accum, data seed, schedule
 let params = init_params(&amp;ModelSpec::tiny(), 7, &amp;Budget::new(1 &lt;&lt; 30)).unwrap();
 let backend = CpuBackend::new(Budget::new(1 &lt;&lt; 30)).with_numerics(Numerics::Exact);
 let (_tmp, bin) = token_bin(20_000, 256);                   // test helper
-let mut t = Trainer::new(backend, ModelSpec::tiny(), &amp;params, bin, cfg).unwrap();
-let report = t.step().unwrap();                             // one step; report.loss</code></pre></div>
+let mut t = gpt_trainer(backend, ModelSpec::tiny(), &amp;params, bin, provider_cfg, cfg).unwrap();
+let report = t.step_sampled().unwrap();                     // one step; report.loss</code></pre></div>
 <p>Without the test helper, a self-contained starter loop from <code>ojas-model/examples/first_training_step.rs</code> (generates a temporary synthetic headerless <code>u16</code> token file and cleans it up):</p>
 <div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas_core::{Budget, Numerics};
-use ojas_cpu::{CosineSchedule, CpuBackend, LrSchedule};
+use ojas_cpu::CpuBackend;
 use ojas_data::TokenBin;
-use ojas_model::{init_params, ModelSpec, TrainConfig, Trainer};
+use ojas_model::{gpt_train_config, gpt_trainer, init_params, GptProviderConfig, GptTrainerExt, ModelSpec};
+use ojas_train::schedule::LrSchedule;
 
 let spec = ModelSpec::tiny();
 let params = init_params(&amp;spec, 7, &amp;Budget::new(1 &lt;&lt; 30)).unwrap();
@@ -337,24 +339,25 @@ let path = std::env::temp_dir().join(format!(&#34;ojas-starter-{}.bin&#34;, std:
 std::fs::write(&amp;path, &amp;bytes).unwrap();
 let bin = TokenBin::open_headerless(&amp;path).unwrap();
 
-let schedule = LrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
-let cfg = TrainConfig::nanolab(2, 32, 2, 1337, schedule);   // batch, seq, accum, data seed, schedule
-let mut trainer = Trainer::new(backend, spec, &amp;params, bin, cfg).unwrap();
-let report = trainer.step().unwrap();                       // one step; report.loss
+let schedule = LrSchedule::cosine(2, 40).unwrap();
+let provider_cfg = GptProviderConfig::new(2, 32);
+let cfg = gpt_train_config(2, 1337, schedule);
+let mut trainer = gpt_trainer(backend, spec, &amp;params, bin, provider_cfg, cfg).unwrap();
+let report = trainer.step_sampled().unwrap();               // one step; report.loss
 let _ = std::fs::remove_file(&amp;path);
 assert!(report.loss.is_finite());</code></pre></div>
 <ul>
-<li>In <code>checkpoint.rs</code> the config also sets <code>tokenizer_hash</code> and <code>git_sha</code> by struct update (<code>checkpoint.rs:33-39</code>) because that test writes checkpoints. <code>ojas-model/src/trainer.rs:1341-1357</code> builds the same trainer from <code>TrainConfig::nanolab(2, 32, 1, 1337, schedule)</code> without them. <code>nanolab</code> is at <code>ojas-model/src/trainer.rs:157</code>.
+<li>In <code>checkpoint.rs</code> the config also sets <code>tokenizer_hash</code> and <code>git_sha</code> by struct update because that test writes checkpoints. <code>gpt_train_config(accum, seed, schedule)</code> configures nanolab&#39;s default Muon (<code>0.025</code>) + AdamW (<code>6e-4</code>) hybrid recipe and <code>max_grad_norm = 1.0</code>.
 </li>
-<li>For your own data, <code>TokenBin::open_headerless(path)</code> reads a headerless <code>u16</code> file (<code>ojas-model/src/trainer.rs:1352</code>).
+<li>For your own data, <code>TokenBin::open_headerless(path)</code> reads a headerless <code>u16</code> file.
 </li>
-<li><code>Numerics::Exact</code> is the reproducible contract: bits do not depend on thread count, tiling or machine; <code>Numerics::Fast</code> is the CPU default (<code>ojas-cpu/src/backend.rs:97-107</code>, doc block of <code>CpuBackend</code>).
+<li><code>Numerics::Exact</code> is the reproducible contract: bits do not depend on thread count, tiling or machine; <code>Numerics::Fast</code> is the CPU default (<code>ojas-cpu/src/backend.rs</code>, doc block of <code>CpuBackend</code>).
 </li>
 <li>Verified by <code>cargo test -p ojas-ml --test facade</code> and <code>cargo test -p ojas-model --release --test checkpoint -- --test-threads=1</code>.
 </li>
 <li>Run it directly with <code>cargo run --release -p ojas-model --example first_training_step</code> (or run the checkpoint suite with <code>cargo test -p ojas-model --release --test checkpoint -- --test-threads=1</code>).
 </li>
-<li>Save, drop and resume bit for bit is the subject of <code>ojas-model/tests/checkpoint.rs:1-4</code> and <a href="checkpoint-v1.html">../checkpoint-v1.md</a>.
+<li>Save, drop and resume bit for bit is the subject of <code>ojas-model/tests/checkpoint.rs</code> and <a href="checkpoint-v1.html">../checkpoint-v1.md</a>.
 </li>
 </ul>
 <p>What trains on which backend is in the README&#39;s &#34;Model coverage by backend&#34; table (<code>README.md:59-66</code>, read at bfc24e5 per the README, tests not re-run there).</p>

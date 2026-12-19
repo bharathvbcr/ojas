@@ -5,9 +5,9 @@
 
 use std::time::Instant;
 
-use ojas_train::lappi::mock::ToyProvider;
-use ojas_train::lappi::recipe::{BETA1, EPS, WEIGHT_DECAY};
-use ojas_train::lappi::step::{AdamWConfig, StepProvider};
+use ojas_train::mock::ToyProvider;
+use ojas_train::recipe::{BETA1, EPS, WEIGHT_DECAY};
+use ojas_train::step::{AdamWConfig, StepProvider};
 
 #[test]
 #[ignore = "timing; run by hand"]

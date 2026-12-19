@@ -15,6 +15,8 @@
 //!    sequence is its own pass, in plan order.
 //! 2. The micro-batch's loss is the objective's; a **non-finite loss stops the run here**,
 //!    before the clip, before AdamW, so no moment ever sees it (`AccumulationGroup.add`, rule 3).
+//!    Under [`NonFinitePolicy::SkipBatch`] the group it fell in is dropped instead, up to
+//!    [`MAX_CONSECUTIVE_SKIPS`] in a row.
 //! 3. When the group is full: the group's loss is the plain mean of its micro-batches' (rule 4;
 //!    the gradients are summed, not averaged -- torch's `backward()` per micro-batch does the
 //!    same). The clip coefficient is `max_norm / (norm + 1e-6)`, at most 1, from the provider's
@@ -59,6 +61,33 @@ use super::step::{
 /// `run_control.MAX_GRAD_ACCUM`.
 pub const MAX_GRAD_ACCUM: u32 = 4096;
 
+/// Maximum consecutive non-finite batches skipped under [`NonFinitePolicy::SkipBatch`] before
+/// failing with [`TrainError::NonFinite`].
+pub const MAX_CONSECUTIVE_SKIPS: u32 = 8;
+
+/// What [`Trainer`] does when a step produces a non-finite loss or gradient norm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NonFinitePolicy {
+    /// Refuse the step immediately and return [`TrainError::NonFinite`]. No optimizer step is
+    /// applied and no moment moves.
+    #[default]
+    Abort,
+    /// Skip the batch without applying an optimizer step. After [`MAX_CONSECUTIVE_SKIPS`]
+    /// consecutive skips, fail with [`TrainError::NonFinite`].
+    SkipBatch,
+}
+
+/// Lifecycle state of a [`Trainer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TrainState {
+    /// Ready to execute training steps.
+    #[default]
+    Ready,
+    /// A fatal error left model or optimizer state inconsistent (for example a mid-update
+    /// failure). Further training steps are refused with [`TrainError::Poisoned`].
+    Poisoned,
+}
+
 /// The checkpoint directory format this module writes and reads. v2 adds each host entry's own
 /// AdamW step count (`host_steps`). A v1 checkpoint has no counts and is refused: resuming it
 /// would have to guess them.
@@ -88,6 +117,8 @@ pub enum TrainError {
     Refused(String),
     /// A non-finite loss or gradient norm. The step it belongs to was not applied.
     NonFinite(String),
+    /// The trainer is poisoned after a prior fatal mid-update error and cannot step further.
+    Poisoned(String),
     /// `Step` variant (step).
     Step(StepError),
     /// `Schedule` variant (schedule).
@@ -105,6 +136,7 @@ impl fmt::Display for TrainError {
         match self {
             Self::Refused(m) => write!(f, "refused: {m}"),
             Self::NonFinite(m) => write!(f, "non-finite: {m}"),
+            Self::Poisoned(m) => write!(f, "trainer poisoned: {m}"),
             Self::Step(e) => e.fmt(f),
             Self::Schedule(e) => e.fmt(f),
             Self::RunControl(e) => e.fmt(f),
@@ -123,7 +155,7 @@ impl std::error::Error for TrainError {
             Self::Schedule(e) => e.source(),
             Self::RunControl(e) => e.source(),
             Self::Json(e) => e.source(),
-            Self::Refused(_) | Self::NonFinite(_) | Self::Io(_) => None,
+            Self::Refused(_) | Self::NonFinite(_) | Self::Poisoned(_) | Self::Io(_) => None,
         }
     }
 }
@@ -479,7 +511,7 @@ pub trait Objective {
     fn plan(&mut self, batch: &Self::Batch) -> Result<MicroBatchPlan, TrainError>;
 
     /// Optional borrowed packed multi-sequence plan. When [`StepProvider::supports_packed`] is
-    /// true and this returns `Ok(Some(..))`, [`train`] executes the entire micro-batch in a
+    /// true and this returns `Ok(Some(..))`, [`Trainer::train`] executes the entire micro-batch in a
     /// single [`StepProvider::accumulate_packed`] call without cloning token/target buffers.
     fn plan_packed<'b>(
         &mut self,
@@ -623,7 +655,7 @@ pub struct CheckpointPolicy {
 
 /// Everything about a run that is recipe rather than data.
 #[derive(Debug, Clone, PartialEq)]
-pub struct LappiTrainConfig {
+pub struct TrainConfig {
     /// Schedule (`schedule`).
     pub schedule: LrSchedule,
     /// Cap (`cap`).
@@ -634,7 +666,8 @@ pub struct LappiTrainConfig {
     pub optimizer: OptimizerRecipe,
     /// Max grad norm (`max_grad_norm`).
     pub max_grad_norm: f64,
-    /// The epoch this call trains. [`train`] runs exactly one; [`train_epochs`] sets it itself.
+    /// The epoch this call trains. [`Trainer::train`] runs exactly one; [`Trainer::train_epochs`]
+    /// sets it itself.
     pub epoch: u64,
     /// How many epochs the whole run has (at least 1; `epoch < epochs`). The schedule's
     /// `total_steps` covers all of them. A checkpoint of a run of more than one epoch records it,
@@ -646,7 +679,59 @@ pub struct LappiTrainConfig {
     pub checkpoint: Option<CheckpointPolicy>,
     /// Eta (`eta`).
     pub eta: Option<EtaRule>,
+    /// Policy for handling non-finite losses or gradient norms.
+    pub on_nonfinite: NonFinitePolicy,
+    /// Optional SHA-256 of the tokenizer used to produce the training stream (`[0; 32]` when
+    /// unset). When non-zero, checkpoints record it and resume refuses a mismatch.
+    pub tokenizer_hash: [u8; 32],
+    /// Optional 20-byte git commit SHA for checkpoint provenance (`[0; 20]` when unset).
+    pub git_sha: [u8; 20],
 }
+
+impl TrainConfig {
+    /// Construct a `TrainConfig` with standard defaults (`grad_accum = 1`, `max_grad_norm = 1.0`,
+    /// `epochs = 1`, `seed = 0`, `on_nonfinite = NonFinitePolicy::Abort`).
+    pub fn new(schedule: LrSchedule, optimizer: OptimizerRecipe, cap: WallClockCap) -> Self {
+        Self {
+            schedule,
+            cap,
+            grad_accum: 1,
+            optimizer,
+            max_grad_norm: 1.0,
+            epoch: 0,
+            epochs: 1,
+            seed: 0,
+            checkpoint: None,
+            eta: None,
+            on_nonfinite: NonFinitePolicy::Abort,
+            tokenizer_hash: [0u8; 32],
+            git_sha: [0u8; 20],
+        }
+    }
+
+    /// Construct a `TrainConfig` for hybrid Muon + AdamW GPT pre-training (matrix_lr = 0.02,
+    /// adam_lr = 0.004, uncapped wall-clock).
+    pub fn gpt(grad_accum: u32, seed: u64, schedule: LrSchedule) -> Self {
+        Self {
+            schedule,
+            cap: WallClockCap::max(),
+            grad_accum,
+            optimizer: OptimizerRecipe::hybrid(0.02, 0.004),
+            max_grad_norm: 1.0,
+            epoch: 0,
+            epochs: 1,
+            seed,
+            checkpoint: None,
+            eta: None,
+            on_nonfinite: NonFinitePolicy::Abort,
+            tokenizer_hash: [0u8; 32],
+            git_sha: [0u8; 20],
+        }
+    }
+}
+
+/// The name this config had before [`TrainConfig`]; Lappi and older callers still use it.
+pub type LappiTrainConfig = TrainConfig;
 
 /// One optimizer step, as it was taken.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -773,6 +858,8 @@ pub struct ResumeState {
     pub host_values: Vec<Vec<f32>>,
     /// Each host entry's moments and its own AdamW step count.
     pub host_state: Vec<EntryState>,
+    /// Tokenizer SHA-256 recorded in the checkpoint (`[0; 32]` when absent).
+    pub tokenizer_hash: [u8; 32],
 }
 
 /// Optional callbacks.
@@ -797,11 +884,17 @@ impl Group {
 #[derive(Debug, Clone, Copy)]
 pub enum TableRule<'a> {
     /// [`recipe::optimizer_table`]: the full fine-tune recipe (every entry at 1.0, or the
-    /// lower-layer split). [`train`] and [`train_epochs`] run this rule.
+    /// lower-layer split). [`Trainer::train`] and [`Trainer::train_epochs`] run this rule when
+    /// `cfg.optimizer.matrix_lr` is `None`.
     Full,
     /// [`recipe::lora_optimizer_table`]: the adapters at 1.0, D17 and the span head at
     /// [`recipe::HEAD_LR_SCALE`], told apart by the caller's host names.
     Lora(recipe::LoraHostNames<'a>),
+    /// Hybrid Muon + AdamW recipe: 2D matrix parameters classified by [`recipe::optim_group`] use
+    /// `cfg.optimizer.matrix_lr` and [`recipe::MUON_WEIGHT_DECAY`]; all other parameters use
+    /// `cfg.optimizer.lr` and [`recipe::ADAM_HYBRID_WEIGHT_DECAY`], scaled by
+    /// [`LrSchedule::multiplier`].
+    Hybrid,
 }
 
 /// A trainable provider entry named as a LoRA adapter leaf (`<module>.lora_A.weight` or
@@ -938,41 +1031,6 @@ fn split_outside(
     Ok(out)
 }
 
-/// Run the loop. `batches` yields this epoch's batches in order; a resume skips (and hashes)
-/// those before the checkpoint's position. The optimizer table is [`TableRule::Full`]; a LoRA
-/// run with host entries is refused here and runs through [`train_with_table`].
-pub fn train<P, O, I>(
-    provider: &mut P,
-    objective: &mut O,
-    batches: I,
-    cfg: &LappiTrainConfig,
-    clock: &dyn Clock,
-    resume: Option<ResumeState>,
-    hooks: &mut Hooks<'_>,
-) -> Result<TrainResult, TrainError>
-where
-    P: StepProvider,
-    O: Objective,
-    I: IntoIterator<Item = Result<O::Batch, TrainError>>,
-{
-    train_with_table(
-        provider,
-        objective,
-        batches,
-        cfg,
-        TableRule::Full,
-        clock,
-        resume,
-        hooks,
-    )
-}
-
-/// [`train`] under the optimizer table `rule` names.
-///
-/// Under [`TableRule::Full`], a provider whose trainable entries are LoRA adapter leaves next to
-/// host entries (D17, the span head) is refused: the full table would train the heads at the
-/// adapters' rate, where Lappi's LoRA recipe (`lora.lora_param_groups`) trains them at
-/// [`recipe::HEAD_LR_SCALE`], so the run would be a different recipe from the one its row names.
 /// Internal adapter unifying the legacy [`StepProvider`] + [`Objective`] loop
 /// and the generalized [`BatchStepProvider`] tensor-batch loop so both share the
 /// exact same [`train_core`] implementation with zero drift.
@@ -998,7 +1056,7 @@ trait StepDriver {
         weight_decay: &[f64],
         host_rows: &[recipe::EntryHyper],
         host_state: &mut [EntryState],
-    ) -> Result<(), TrainError>;
+    ) -> Result<(), OptimizerStepError>;
     fn save_state_with_digests(
         &mut self,
         dir: &Path,
@@ -1066,6 +1124,16 @@ struct SequenceDriver<'a, P, O> {
     provider: &'a mut P,
     objective: &'a mut O,
     packed_positions: Vec<u32>,
+}
+
+impl<'a, P: StepProvider, O: Objective> SequenceDriver<'a, P, O> {
+    fn new(provider: &'a mut P, objective: &'a mut O) -> Self {
+        Self {
+            provider,
+            objective,
+            packed_positions: Vec::new(),
+        }
+    }
 }
 
 impl<P: StepProvider, O: Objective> SequenceDriver<'_, P, O> {
@@ -1190,32 +1258,44 @@ impl<P: StepProvider, O: Objective> StepDriver for SequenceDriver<'_, P, O> {
         weight_decay: &[f64],
         host_rows: &[recipe::EntryHyper],
         host_state: &mut [EntryState],
-    ) -> Result<(), TrainError> {
+    ) -> Result<(), OptimizerStepError> {
+        // One snapshot of the host tensors serves the shape check, the refusal check and the
+        // step: `values_and_grads` is read once, so the three cannot disagree, and every host
+        // entry is checked BEFORE the provider moves, so the step is atomic across the provider
+        // and the host (a refusal after the provider stepped would leave it a step ahead of the
+        // host and of `optimizer_step`, as the non-finite-norm refusal never does). The checked
+        // entries hold the borrows of the objective's tensors and of `host_state`, so what is
+        // applied after the provider's step is what was checked.
         let snapshot = self
             .objective
             .host()
             .map(|h| h.values_and_grads())
             .unwrap_or_default();
         if snapshot.len() != host_rows.len() || host_state.len() != host_rows.len() {
-            return Err(TrainError::Refused(
+            return Err(OptimizerStepError::Refused(TrainError::Refused(
                 "the host parameters no longer match the optimizer table".into(),
-            ));
+            )));
         }
         let mut checked = Vec::with_capacity(snapshot.len());
+        // Each host entry steps on its own count, and not at all without a gradient.
         for (((value, grad), s), row) in snapshot
             .into_iter()
             .zip(host_state.iter_mut())
             .zip(host_rows)
         {
             if grad.is_some_and(|g| g.len() != value.len()) || s.moments.m.len() != value.len() {
-                return Err(TrainError::Refused(
+                return Err(OptimizerStepError::Refused(TrainError::Refused(
                     "a host tensor's gradient or moments do not fit it".into(),
-                ));
+                )));
             }
-            checked.push(adamw_entry_check(value, grad, s, row, lr, coef)?);
+            checked.push(
+                adamw_entry_check(value, grad, s, row, lr, coef)
+                    .map_err(|e| OptimizerStepError::Refused(e.into()))?,
+            );
         }
         self.provider
-            .adamw_step(hyper, step, lr_scale, weight_decay)?;
+            .adamw_step(hyper, step, lr_scale, weight_decay)
+            .map_err(|e| OptimizerStepError::Applying(e.into()))?;
         for entry in checked {
             entry.apply();
         }
@@ -1432,6 +1512,19 @@ struct BatchDriver<'a, P, B> {
     _batch: std::marker::PhantomData<fn(&B)>,
 }
 
+impl<'a, P, B> BatchDriver<'a, P, B>
+where
+    P: BatchStepProvider<B>,
+    B: ConsumedBatch,
+{
+    fn new(provider: &'a mut P) -> Self {
+        Self {
+            provider,
+            _batch: std::marker::PhantomData,
+        }
+    }
+}
+
 impl<P, B> StepDriver for BatchDriver<'_, P, B>
 where
     P: BatchStepProvider<B>,
@@ -1474,10 +1567,10 @@ where
         weight_decay: &[f64],
         _host_rows: &[recipe::EntryHyper],
         _host_state: &mut [EntryState],
-    ) -> Result<(), TrainError> {
+    ) -> Result<(), OptimizerStepError> {
         self.provider
-            .adamw_step(hyper, step, lr_scale, weight_decay)?;
-        Ok(())
+            .adamw_step(hyper, step, lr_scale, weight_decay)
+            .map_err(|e| OptimizerStepError::Applying(e.into()))
     }
 
     fn save_state_with_digests(
@@ -1527,96 +1620,51 @@ where
     }
 }
 
-/// Run the generalized training loop over any [`BatchStepProvider`] and
-/// [`ConsumedBatch`] payload without requiring `SequenceJob`, `vocab_size`, or
-/// `hidden_size`.
-pub fn train_batches<P, B, I>(
+/// Run the loop. `batches` yields this epoch's batches in order; a resume skips (and hashes)
+/// those before the checkpoint's position. The optimizer table is [`TableRule::Hybrid`] when
+/// `cfg.optimizer.matrix_lr` is `Some`, otherwise [`TableRule::Full`]; a LoRA run with host
+/// entries is refused under the full table and runs through [`train_with_table`].
+///
+/// This is the borrowing form of [`Trainer::train`]: the caller keeps the provider and the
+/// config, and the run's poison state lives only as long as this call.
+pub fn train<P, O, I>(
     provider: &mut P,
+    objective: &mut O,
     batches: I,
-    cfg: &LappiTrainConfig,
+    cfg: &TrainConfig,
     clock: &dyn Clock,
     resume: Option<ResumeState>,
     hooks: &mut Hooks<'_>,
 ) -> Result<TrainResult, TrainError>
 where
-    P: BatchStepProvider<B>,
-    B: ConsumedBatch,
-    I: IntoIterator<Item = Result<B, TrainError>>,
+    P: StepProvider,
+    O: Objective,
+    I: IntoIterator<Item = Result<O::Batch, TrainError>>,
 {
-    train_batches_with_table(
+    train_with_table(
         provider,
+        objective,
         batches,
         cfg,
-        TableRule::Full,
+        default_table_rule(cfg),
         clock,
         resume,
         hooks,
     )
 }
 
-/// [`train_batches`] under the optimizer table `rule` names.
-#[allow(clippy::too_many_arguments)]
-pub fn train_batches_with_table<P, B, I>(
-    provider: &mut P,
-    batches: I,
-    cfg: &LappiTrainConfig,
-    rule: TableRule<'_>,
-    clock: &dyn Clock,
-    resume: Option<ResumeState>,
-    hooks: &mut Hooks<'_>,
-) -> Result<TrainResult, TrainError>
-where
-    P: BatchStepProvider<B>,
-    B: ConsumedBatch,
-    I: IntoIterator<Item = Result<B, TrainError>>,
-{
-    let mut driver = BatchDriver {
-        provider,
-        _batch: std::marker::PhantomData,
-    };
-    train_core(&mut driver, batches, cfg, rule, clock, resume, hooks, None)
-}
-
-/// [`train_batches_with_table`] with an `after_step` callback.
-#[allow(clippy::too_many_arguments)]
-pub fn train_batches_with_after_step<P, B, I>(
-    provider: &mut P,
-    batches: I,
-    cfg: &LappiTrainConfig,
-    rule: TableRule<'_>,
-    clock: &dyn Clock,
-    resume: Option<ResumeState>,
-    hooks: &mut Hooks<'_>,
-    after_step: &mut AfterStep<'_, P>,
-) -> Result<TrainResult, TrainError>
-where
-    P: BatchStepProvider<B>,
-    B: ConsumedBatch,
-    I: IntoIterator<Item = Result<B, TrainError>>,
-{
-    let mut driver = BatchDriver {
-        provider,
-        _batch: std::marker::PhantomData,
-    };
-    train_core(
-        &mut driver,
-        batches,
-        cfg,
-        rule,
-        clock,
-        resume,
-        hooks,
-        Some(after_step),
-    )
-}
-
-/// Run the Lappi training loop over sequence batches using a custom [`TableRule`].
+/// [`train`] under the optimizer table `rule` names.
+///
+/// Under [`TableRule::Full`], a provider whose trainable entries are LoRA adapter leaves next to
+/// host entries (D17, the span head) is refused: the full table would train the heads at the
+/// adapters' rate, where Lappi's LoRA recipe (`lora.lora_param_groups`) trains them at
+/// [`recipe::HEAD_LR_SCALE`], so the run would be a different recipe from the one its row names.
 #[allow(clippy::too_many_arguments)]
 pub fn train_with_table<P, O, I>(
     provider: &mut P,
     objective: &mut O,
     batches: I,
-    cfg: &LappiTrainConfig,
+    cfg: &TrainConfig,
     rule: TableRule<'_>,
     clock: &dyn Clock,
     resume: Option<ResumeState>,
@@ -1627,15 +1675,22 @@ where
     O: Objective,
     I: IntoIterator<Item = Result<O::Batch, TrainError>>,
 {
-    let mut driver = SequenceDriver {
-        provider,
-        objective,
-        packed_positions: Vec::new(),
-    };
-    train_core(&mut driver, batches, cfg, rule, clock, resume, hooks, None)
+    let mut driver = SequenceDriver::new(provider, objective);
+    train_core(
+        &mut driver,
+        &mut Health::default(),
+        batches,
+        cfg,
+        rule,
+        clock,
+        resume,
+        hooks,
+        None,
+    )
 }
 
-/// A callback that sees the provider after every optimizer step ([`train_with_after_step`]).
+/// A callback that sees the provider after every optimizer step ([`train_with_after_step`],
+/// [`Trainer::train_with_after_step`]).
 pub type AfterStep<'a, P> = dyn FnMut(&mut P, &Progress) -> Result<(), TrainError> + 'a;
 
 /// [`train_with_table`] with `after_step` called as `after_step(provider, progress)` once per
@@ -1652,7 +1707,7 @@ pub fn train_with_after_step<P, O, I>(
     provider: &mut P,
     objective: &mut O,
     batches: I,
-    cfg: &LappiTrainConfig,
+    cfg: &TrainConfig,
     rule: TableRule<'_>,
     clock: &dyn Clock,
     resume: Option<ResumeState>,
@@ -1664,13 +1719,10 @@ where
     O: Objective,
     I: IntoIterator<Item = Result<O::Batch, TrainError>>,
 {
-    let mut driver = SequenceDriver {
-        provider,
-        objective,
-        packed_positions: Vec::new(),
-    };
+    let mut driver = SequenceDriver::new(provider, objective);
     train_core(
         &mut driver,
+        &mut Health::default(),
         batches,
         cfg,
         rule,
@@ -1681,11 +1733,406 @@ where
     )
 }
 
+/// Run the generalized training loop over any [`BatchStepProvider`] and
+/// [`ConsumedBatch`] payload without requiring `SequenceJob`, `vocab_size`, or
+/// `hidden_size`. The optimizer table is chosen as [`train`] chooses it.
+pub fn train_batches<P, B, I>(
+    provider: &mut P,
+    batches: I,
+    cfg: &TrainConfig,
+    clock: &dyn Clock,
+    resume: Option<ResumeState>,
+    hooks: &mut Hooks<'_>,
+) -> Result<TrainResult, TrainError>
+where
+    P: BatchStepProvider<B>,
+    B: ConsumedBatch,
+    I: IntoIterator<Item = Result<B, TrainError>>,
+{
+    train_batches_with_table(
+        provider,
+        batches,
+        cfg,
+        default_table_rule(cfg),
+        clock,
+        resume,
+        hooks,
+    )
+}
+
+/// [`train_batches`] under the optimizer table `rule` names.
+#[allow(clippy::too_many_arguments)]
+pub fn train_batches_with_table<P, B, I>(
+    provider: &mut P,
+    batches: I,
+    cfg: &TrainConfig,
+    rule: TableRule<'_>,
+    clock: &dyn Clock,
+    resume: Option<ResumeState>,
+    hooks: &mut Hooks<'_>,
+) -> Result<TrainResult, TrainError>
+where
+    P: BatchStepProvider<B>,
+    B: ConsumedBatch,
+    I: IntoIterator<Item = Result<B, TrainError>>,
+{
+    let mut driver = BatchDriver::new(provider);
+    train_core(
+        &mut driver,
+        &mut Health::default(),
+        batches,
+        cfg,
+        rule,
+        clock,
+        resume,
+        hooks,
+        None,
+    )
+}
+
+/// [`train_batches_with_table`] with an `after_step` callback (see [`train_with_after_step`]).
+#[allow(clippy::too_many_arguments)]
+pub fn train_batches_with_after_step<P, B, I>(
+    provider: &mut P,
+    batches: I,
+    cfg: &TrainConfig,
+    rule: TableRule<'_>,
+    clock: &dyn Clock,
+    resume: Option<ResumeState>,
+    hooks: &mut Hooks<'_>,
+    after_step: &mut AfterStep<'_, P>,
+) -> Result<TrainResult, TrainError>
+where
+    P: BatchStepProvider<B>,
+    B: ConsumedBatch,
+    I: IntoIterator<Item = Result<B, TrainError>>,
+{
+    let mut driver = BatchDriver::new(provider);
+    train_core(
+        &mut driver,
+        &mut Health::default(),
+        batches,
+        cfg,
+        rule,
+        clock,
+        resume,
+        hooks,
+        Some(after_step),
+    )
+}
+
+/// The table rule a call that names none runs: [`TableRule::Hybrid`] when the recipe carries a
+/// Muon matrix rate, otherwise [`TableRule::Full`].
+fn default_table_rule(cfg: &TrainConfig) -> TableRule<'static> {
+    if cfg.optimizer.matrix_lr.is_some() {
+        TableRule::Hybrid
+    } else {
+        TableRule::Full
+    }
+}
+
+/// The poison state one loop run reads and writes: a [`Trainer`]'s own, kept across its calls,
+/// or a throwaway one for a borrowing free function.
+#[derive(Debug, Default)]
+struct Health {
+    state: TrainState,
+    cause: Option<String>,
+}
+
+impl Health {
+    fn ensure_ready(&self) -> Result<(), TrainError> {
+        match self.state {
+            TrainState::Ready => Ok(()),
+            TrainState::Poisoned => Err(TrainError::Poisoned(
+                self.cause
+                    .clone()
+                    .unwrap_or_else(|| "prior fatal step error".into()),
+            )),
+        }
+    }
+
+    fn poison(&mut self, cause: String) {
+        self.state = TrainState::Poisoned;
+        self.cause = Some(cause);
+    }
+}
+
+/// Unified training engine over any [`StepProvider`].
+///
+/// Owns a provider and a [`TrainConfig`], tracks [`TrainState`] (transitioning to
+/// [`TrainState::Poisoned`] if a mid-update failure leaves weights or moments inconsistent), and
+/// drives single-epoch and multi-epoch training loops with wall-clock caps, gradient accumulation,
+/// non-finite handling, and strict checkpoint resume. Every method runs the same loop as the
+/// borrowing free functions ([`train`], [`train_with_table`], [`train_with_after_step`],
+/// [`train_epochs`], [`train_epochs_with_table`]); the trainer adds the poison state that
+/// outlives one call.
+pub struct Trainer<P: StepProvider> {
+    provider: P,
+    config: TrainConfig,
+    health: Health,
+}
+
+impl<P: StepProvider> Trainer<P> {
+    /// Create a new trainer over `provider` with `config`.
+    pub fn new(provider: P, config: TrainConfig) -> Self {
+        Self {
+            provider,
+            config,
+            health: Health::default(),
+        }
+    }
+
+    /// Borrow the underlying [`StepProvider`].
+    pub fn provider(&self) -> &P {
+        &self.provider
+    }
+
+    /// Mutably borrow the underlying [`StepProvider`].
+    pub fn provider_mut(&mut self) -> &mut P {
+        &mut self.provider
+    }
+
+    /// Consume the trainer and return the underlying [`StepProvider`].
+    pub fn into_provider(self) -> P {
+        self.provider
+    }
+
+    /// Borrow the active [`TrainConfig`].
+    pub fn config(&self) -> &TrainConfig {
+        &self.config
+    }
+
+    /// Mutably borrow the active [`TrainConfig`].
+    pub fn config_mut(&mut self) -> &mut TrainConfig {
+        &mut self.config
+    }
+
+    /// Number of completed optimizer steps reported by the provider.
+    pub fn step_count(&self) -> u64 {
+        self.provider.step_count()
+    }
+
+    /// Current lifecycle state of the trainer: poisoned when a step of this trainer failed
+    /// mid-update, when [`Self::mark_poisoned`] was called, or when the provider reports itself
+    /// poisoned ([`StepProvider::is_poisoned`]).
+    pub fn state(&self) -> TrainState {
+        if self.health.state == TrainState::Poisoned || self.provider.is_poisoned() {
+            TrainState::Poisoned
+        } else {
+            TrainState::Ready
+        }
+    }
+
+    /// If [`Self::state`] is [`TrainState::Poisoned`], the error that poisoned it.
+    pub fn poison_cause(&self) -> Option<&str> {
+        self.health
+            .cause
+            .as_deref()
+            .or_else(|| self.provider.poison_reason())
+    }
+
+    /// Mark the trainer as [`TrainState::Poisoned`] with the given cause.
+    pub fn mark_poisoned(&mut self, cause: impl Into<String>) {
+        self.health.poison(cause.into());
+    }
+
+    /// Refuse a training call on a poisoned trainer, whether this trainer or the provider
+    /// recorded the poison.
+    fn ensure_ready(&self) -> Result<(), TrainError> {
+        match self.state() {
+            TrainState::Ready => Ok(()),
+            TrainState::Poisoned => Err(TrainError::Poisoned(
+                self.poison_cause()
+                    .unwrap_or("prior fatal step error")
+                    .to_owned(),
+            )),
+        }
+    }
+
+    /// Run one epoch of the loop ([`train`] over the owned provider and config). Uses
+    /// [`TableRule::Hybrid`] when `config.optimizer.matrix_lr` is `Some`, otherwise
+    /// [`TableRule::Full`].
+    pub fn train<O, I>(
+        &mut self,
+        objective: &mut O,
+        batches: I,
+        clock: &dyn Clock,
+        resume: Option<ResumeState>,
+        hooks: &mut Hooks<'_>,
+    ) -> Result<TrainResult, TrainError>
+    where
+        O: Objective,
+        I: IntoIterator<Item = Result<O::Batch, TrainError>>,
+    {
+        let rule = default_table_rule(&self.config);
+        self.train_with_table(objective, batches, rule, clock, resume, hooks)
+    }
+
+    /// [`Self::train`] under the optimizer table `rule` names ([`train_with_table`]).
+    pub fn train_with_table<O, I>(
+        &mut self,
+        objective: &mut O,
+        batches: I,
+        rule: TableRule<'_>,
+        clock: &dyn Clock,
+        resume: Option<ResumeState>,
+        hooks: &mut Hooks<'_>,
+    ) -> Result<TrainResult, TrainError>
+    where
+        O: Objective,
+        I: IntoIterator<Item = Result<O::Batch, TrainError>>,
+    {
+        self.ensure_ready()?;
+        let mut driver = SequenceDriver::new(&mut self.provider, objective);
+        train_core(
+            &mut driver,
+            &mut self.health,
+            batches,
+            &self.config,
+            rule,
+            clock,
+            resume,
+            hooks,
+            None,
+        )
+    }
+
+    /// [`Self::train_with_table`] with `after_step` called as `after_step(provider, progress)` once
+    /// per optimizer step ([`train_with_after_step`] states exactly when).
+    #[allow(clippy::too_many_arguments)]
+    pub fn train_with_after_step<O, I>(
+        &mut self,
+        objective: &mut O,
+        batches: I,
+        rule: TableRule<'_>,
+        clock: &dyn Clock,
+        resume: Option<ResumeState>,
+        hooks: &mut Hooks<'_>,
+        after_step: &mut AfterStep<'_, P>,
+    ) -> Result<TrainResult, TrainError>
+    where
+        O: Objective,
+        I: IntoIterator<Item = Result<O::Batch, TrainError>>,
+    {
+        self.ensure_ready()?;
+        let mut driver = SequenceDriver::new(&mut self.provider, objective);
+        train_core(
+            &mut driver,
+            &mut self.health,
+            batches,
+            &self.config,
+            rule,
+            clock,
+            resume,
+            hooks,
+            Some(after_step),
+        )
+    }
+
+    /// Run every epoch of `config.epochs` ([`train_epochs`] over the owned provider and
+    /// config).
+    pub fn train_epochs<O, I, F>(
+        &mut self,
+        objective: &mut O,
+        source: F,
+        clock: &dyn Clock,
+        resume: Option<ResumeState>,
+        hooks: &mut Hooks<'_>,
+    ) -> Result<TrainResult, TrainError>
+    where
+        O: Objective,
+        I: IntoIterator<Item = Result<O::Batch, TrainError>>,
+        F: FnMut(u64) -> Result<EpochSource<I>, TrainError>,
+    {
+        let rule = default_table_rule(&self.config);
+        self.train_epochs_with_table(objective, source, rule, clock, resume, hooks)
+    }
+
+    /// [`Self::train_epochs`] under the optimizer table `rule` names
+    /// ([`train_epochs_with_table`]).
+    pub fn train_epochs_with_table<O, I, F>(
+        &mut self,
+        objective: &mut O,
+        source: F,
+        rule: TableRule<'_>,
+        clock: &dyn Clock,
+        resume: Option<ResumeState>,
+        hooks: &mut Hooks<'_>,
+    ) -> Result<TrainResult, TrainError>
+    where
+        O: Objective,
+        I: IntoIterator<Item = Result<O::Batch, TrainError>>,
+        F: FnMut(u64) -> Result<EpochSource<I>, TrainError>,
+    {
+        self.ensure_ready()?;
+        let mut driver = SequenceDriver::new(&mut self.provider, objective);
+        train_epochs_core(
+            &mut driver,
+            &mut self.health,
+            source,
+            &self.config,
+            rule,
+            clock,
+            resume,
+            hooks,
+            "train_epochs",
+        )
+    }
+}
+
+/// How a driver's optimizer step failed: before anything moved (a refusal, the run can be
+/// retried) or while the update was being applied (weights or moments may be part-written, so
+/// the run is poisoned).
+enum OptimizerStepError {
+    Refused(TrainError),
+    Applying(TrainError),
+}
+
+/// A micro-batch loss the loop may not train on: a non-finite total or channel, as the message
+/// [`TrainError::NonFinite`] carries.
+fn nonfinite_loss(loss: &MicroLoss, epoch: u64, index: u64) -> Option<String> {
+    let where_ = format!("epoch {epoch}, batch {index}");
+    if !loss.total.is_finite() {
+        return Some(format!(
+            "the step returned a non-finite loss {} at {where_}. A run that keeps going trains on \
+             NaN gradients; this step was not applied and no moment moved",
+            loss.total
+        ));
+    }
+    loss.channels
+        .iter()
+        .find(|(_, v)| !v.is_finite())
+        .map(|(name, v)| format!("non-finite {name} loss {v} at {where_}"))
+}
+
+/// Apply [`NonFinitePolicy`] to one non-finite finding. `Ok(())` means the caller drops the
+/// accumulation group and goes on; under [`NonFinitePolicy::Abort`], or past
+/// [`MAX_CONSECUTIVE_SKIPS`] consecutive skips, the run stops with [`TrainError::NonFinite`].
+fn skip_or_refuse(
+    policy: NonFinitePolicy,
+    consecutive_skips: &mut u32,
+    msg: String,
+) -> Result<(), TrainError> {
+    match policy {
+        NonFinitePolicy::Abort => Err(TrainError::NonFinite(msg)),
+        NonFinitePolicy::SkipBatch => {
+            *consecutive_skips += 1;
+            if *consecutive_skips > MAX_CONSECUTIVE_SKIPS {
+                return Err(TrainError::NonFinite(format!(
+                    "exceeded {MAX_CONSECUTIVE_SKIPS} consecutive non-finite skips: {msg}"
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn train_core<D, I>(
     driver: &mut D,
+    health: &mut Health,
     batches: I,
-    cfg: &LappiTrainConfig,
+    cfg: &TrainConfig,
     rule: TableRule<'_>,
     clock: &dyn Clock,
     resume: Option<ResumeState>,
@@ -1696,6 +2143,7 @@ where
     D: StepDriver,
     I: IntoIterator<Item = Result<D::Batch, TrainError>>,
 {
+    health.ensure_ready()?;
     // ---- everything refusable is refused before the clock starts -------------------------
     if !(1..=MAX_GRAD_ACCUM).contains(&cfg.grad_accum) {
         return Err(TrainError::Refused(format!(
@@ -1719,7 +2167,19 @@ where
     if let Some(eta) = &cfg.eta {
         eta.validate(cfg.schedule.total_steps(), cfg.cap.cap_s())?;
     }
-    if cfg.schedule.peak_lr() != cfg.optimizer.lr {
+    let is_hybrid = matches!(rule, TableRule::Hybrid);
+    if is_hybrid {
+        if cfg.optimizer.matrix_lr.is_none() {
+            return Err(TrainError::Refused(
+                "TableRule::Hybrid requires OptimizerRecipe::matrix_lr to be Some".into(),
+            ));
+        }
+    } else if let Some(matrix_lr) = cfg.optimizer.matrix_lr {
+        return Err(TrainError::Refused(format!(
+            "the recipe carries a Muon matrix rate ({matrix_lr}) and the table rule is not \
+             TableRule::Hybrid: the run would ignore it and train every entry with AdamW"
+        )));
+    } else if cfg.schedule.peak_lr() != cfg.optimizer.lr {
         return Err(TrainError::Refused(format!(
             "the schedule peaks at {} but the recipe's lr is {}: two learning rates for one run",
             cfg.schedule.peak_lr(),
@@ -1743,7 +2203,7 @@ where
                     return Err(TrainError::Refused(format!(
                         "{} is a LoRA adapter leaf and the objective holds {} host entries: the full \
                          optimizer table would train the heads at the adapters' rate, not the LoRA \
-                         recipe's {}x; run it through train_with_table(TableRule::Lora)",
+                         recipe's {}x; run it through Trainer::train_with_table(TableRule::Lora)",
                         leaf.name,
                         host_entries.len(),
                         recipe::HEAD_LR_SCALE
@@ -1754,6 +2214,34 @@ where
         }
         TableRule::Lora(names) => {
             recipe::lora_optimizer_table(&entries, &host_entries, &cfg.optimizer, &names)?
+        }
+        TableRule::Hybrid => {
+            let matrix_lr = cfg.optimizer.matrix_lr.unwrap_or(cfg.optimizer.lr);
+            let adam_lr = cfg.optimizer.lr;
+            entries
+                .iter()
+                .chain(host_entries.iter())
+                .map(|e| {
+                    let is_embedding = e.name == "wte.weight"
+                        || e.name == "lm_head.weight"
+                        || e.name.contains("embed");
+                    let group = recipe::optim_group(e.shape.len(), is_embedding);
+                    let (lr_scale, wd) = match group {
+                        recipe::OptimGroup::MuonMatrix => (matrix_lr, recipe::MUON_WEIGHT_DECAY),
+                        recipe::OptimGroup::AdamEmbedding | recipe::OptimGroup::AdamVector => {
+                            (adam_lr, recipe::ADAM_HYBRID_WEIGHT_DECAY)
+                        }
+                    };
+                    recipe::EntryHyper {
+                        name: e.name.clone(),
+                        lr_scale,
+                        weight_decay: wd,
+                        beta1: recipe::BETA1,
+                        beta2: cfg.optimizer.beta2,
+                        eps: recipe::EPS,
+                    }
+                })
+                .collect()
         }
     };
     let (provider_rows, host_rows) = table.split_at(entries.len());
@@ -1774,6 +2262,13 @@ where
         return Err(TrainError::Refused(format!(
             "{} has betas ({}, {}) and eps {} but the step applies ({beta1}, {beta2}) and {eps} to every entry",
             e.name, e.beta1, e.beta2, e.eps
+        )));
+    }
+    if is_hybrid && !driver.supports_lr_scale() {
+        return Err(TrainError::Refused(format!(
+            "TableRule::Hybrid hands every entry its own rate (Muon matrices and AdamW vectors) and \
+             this provider ({}) has no per-entry learning rate",
+            driver.describe()
         )));
     }
     if lr_scale.iter().any(|s| *s != 1.0) && !driver.supports_lr_scale() {
@@ -1814,6 +2309,11 @@ where
                  function of the seed",
                 r.seed, cfg.seed
             )));
+        }
+        if r.tokenizer_hash != cfg.tokenizer_hash {
+            return Err(TrainError::Refused(
+                "checkpoint tokenizer_hash differs from this run's tokenizer_hash".into(),
+            ));
         }
         if r.shard_digest != shard_digest {
             return Err(TrainError::Refused(format!(
@@ -1970,6 +2470,7 @@ where
     let mut counts = BatchCounts::default();
     let mut last_index: Option<u64> = start_index.checked_sub(1);
     let mut first_in_group = true;
+    let mut consecutive_skips = 0u32;
     let mut last_checkpoint: Option<PathBuf> = None;
     let mut eta_projected_s: Option<f64> = None;
     let termination;
@@ -2018,29 +2519,15 @@ where
         last_index = Some(index);
         consumed_in_epoch += 1;
 
-        if let Some((loss, batch_counts)) =
+        // Every micro-batch of this pass: one for the packed and single paths, a whole
+        // accumulation group when the driver coalesces it.
+        let admitted: Vec<(u64, MicroLoss, BatchCounts)> = if let Some((loss, batch_counts)) =
             driver.try_accumulate_packed(&batch, index, cfg.grad_accum, &mut first_in_group)?
         {
-            let where_ = format!("epoch {}, batch {index}", cfg.epoch);
-            if !loss.total.is_finite() {
-                return Err(TrainError::NonFinite(format!(
-                    "the step returned a non-finite loss {} at {where_}. A run that keeps going trains on \
-                     NaN gradients; this step was not applied and no moment moved",
-                    loss.total
-                )));
-            }
-            if let Some((name, v)) = loss.channels.iter().find(|(_, v)| !v.is_finite()) {
-                return Err(TrainError::NonFinite(format!(
-                    "non-finite {name} loss {v} at {where_}"
-                )));
-            }
-            group.losses.push(loss.total);
-            group.channels.push(loss.channels);
-            micro_batches += 1;
-            counts.add(&batch_counts);
+            vec![(index, loss, batch_counts)]
         } else if cfg.grad_accum > 1 && driver.can_coalesce_group() && first_in_group {
             let accum_n = cfg.grad_accum as usize;
-            let results = driver.accumulate_group(
+            driver.accumulate_group(
                 (index, batch),
                 accum_n,
                 &mut first_in_group,
@@ -2074,66 +2561,50 @@ where
                     consumed_in_epoch += 1;
                     Ok((index, next_batch))
                 },
-            )?;
-            for (b_idx, loss, batch_counts) in results {
-                let where_ = format!("epoch {}, batch {b_idx}", cfg.epoch);
-                if !loss.total.is_finite() {
-                    return Err(TrainError::NonFinite(format!(
-                        "the step returned a non-finite loss {} at {where_}. A run that keeps going trains on \
-                         NaN gradients; this step was not applied and no moment moved",
-                        loss.total
-                    )));
-                }
-                if let Some((name, v)) = loss.channels.iter().find(|(_, v)| !v.is_finite()) {
-                    return Err(TrainError::NonFinite(format!(
-                        "non-finite {name} loss {v} at {where_}"
-                    )));
-                }
-                group.losses.push(loss.total);
-                group.channels.push(loss.channels);
-                micro_batches += 1;
-                counts.add(&batch_counts);
-            }
+            )?
         } else {
             let (loss, batch_counts) =
                 driver.accumulate_micro_batch(batch, index, &mut first_in_group)?;
-            let where_ = format!("epoch {}, batch {index}", cfg.epoch);
-            if !loss.total.is_finite() {
-                return Err(TrainError::NonFinite(format!(
-                    "the step returned a non-finite loss {} at {where_}. A run that keeps going trains on \
-                     NaN gradients; this step was not applied and no moment moved",
-                    loss.total
-                )));
-            }
-            if let Some((name, v)) = loss.channels.iter().find(|(_, v)| !v.is_finite()) {
-                return Err(TrainError::NonFinite(format!(
-                    "non-finite {name} loss {v} at {where_}"
-                )));
-            }
+            vec![(index, loss, batch_counts)]
+        };
+        // A non-finite loss is refused before the clip and before the optimizer, so no moment
+        // ever sees it. Under `NonFinitePolicy::SkipBatch` the whole accumulation group it fell
+        // in is dropped (the bank is overwritten by the next group's first micro-batch).
+        if let Some(msg) = admitted
+            .iter()
+            .find_map(|(b_idx, loss, _)| nonfinite_loss(loss, cfg.epoch, *b_idx))
+        {
+            skip_or_refuse(cfg.on_nonfinite, &mut consecutive_skips, msg)?;
+            group.losses.clear();
+            group.channels.clear();
+            first_in_group = true;
+            continue;
+        }
+        for (_, loss, batch_counts) in admitted {
             group.losses.push(loss.total);
             group.channels.push(loss.channels);
             micro_batches += 1;
             counts.add(&batch_counts);
         }
-        let where_ = format!("epoch {}, batch {index}", cfg.epoch);
         if group.losses.len() < cfg.grad_accum as usize {
             continue;
         }
 
-        // ---- the group is full: clip, AdamW, log --------------------------------------
+        // ---- the group is full: clip, optimizer step, log ------------------------------
         let group_loss = group.losses.iter().sum::<f64>() / group.losses.len() as f64;
-        for ch in group.channels.drain(..) {
-            for (name, v) in ch {
-                match channel_log.iter_mut().find(|(n, _)| *n == name) {
-                    Some((_, vs)) => vs.push(v),
-                    None => channel_log.push((name, vec![v])),
-                }
-            }
-        }
+        let pending_channels: Vec<Vec<(String, f64)>> = std::mem::take(&mut group.channels);
         group.losses.clear();
         first_in_group = true;
 
-        let lr = cfg.schedule.lr_at(optimizer_step)?;
+        let lr = if is_hybrid {
+            // Under the hybrid table each entry's `lr_scale` is its absolute peak rate (Muon or
+            // AdamW), so the step's rate is the schedule's multiplier.
+            cfg.schedule
+                .multiplier(optimizer_step)
+                .map_err(|e| TrainError::Schedule(ScheduleError::Invalid(e.to_string())))?
+        } else {
+            cfg.schedule.lr_at(optimizer_step)?
+        };
         let tower_sq = driver.grad_sq_norm()?;
         // `clip_grad_norm_` reads only parameters whose grad is not None.
         let host_sq: f64 = driver
@@ -2147,9 +2618,18 @@ where
             })
             .unwrap_or(0.0);
         let sq = tower_sq + host_sq;
-        let coef = recipe::clip_coefficient(sq, cfg.max_grad_norm).map_err(|e| {
-            TrainError::NonFinite(format!("at {where_}: {e}; this step was not applied"))
-        })?;
+        let coef = match recipe::clip_coefficient(sq, cfg.max_grad_norm) {
+            Ok(c) => c,
+            Err(e) => {
+                let msg = format!(
+                    "at epoch {}, batch {index}: {e}; this step was not applied",
+                    cfg.epoch
+                );
+                skip_or_refuse(cfg.on_nonfinite, &mut consecutive_skips, msg)?;
+                continue;
+            }
+        };
+        consecutive_skips = 0;
         let hyper = AdamWConfig {
             lr,
             beta1,
@@ -2159,7 +2639,7 @@ where
             weight_decay: 0.0,
         };
         let t = optimizer_step + 1;
-        driver.step_optimizer(
+        match driver.step_optimizer(
             &hyper,
             t,
             lr,
@@ -2168,7 +2648,22 @@ where
             &weight_decay,
             &host_rows,
             &mut host_state,
-        )?;
+        ) {
+            Ok(()) => {}
+            Err(OptimizerStepError::Refused(e)) => return Err(e),
+            Err(OptimizerStepError::Applying(e)) => {
+                health.poison(e.to_string());
+                return Err(e);
+            }
+        }
+        for ch in pending_channels {
+            for (name, v) in ch {
+                match channel_log.iter_mut().find(|(n, _)| *n == name) {
+                    Some((_, vs)) => vs.push(v),
+                    None => channel_log.push((name, vec![v])),
+                }
+            }
+        }
         log.append(LossPoint {
             optimizer_step,
             epoch: cfg.epoch,
@@ -2217,6 +2712,7 @@ where
                     consumed_n: prior_n + consumed_in_epoch,
                     shard_digest: shard_digest.as_deref(),
                     epoch_link: epoch_link.as_ref(),
+                    tokenizer_hash: cfg.tokenizer_hash,
                 };
                 last_checkpoint = Some(write_checkpoint(
                     &policy.dir,
@@ -2282,6 +2778,7 @@ where
                 consumed_n,
                 shard_digest: shard_digest.as_deref(),
                 epoch_link: epoch_link.as_ref(),
+                tokenizer_hash: cfg.tokenizer_hash,
             };
             last_checkpoint = Some(write_checkpoint(
                 &policy.dir,
@@ -2313,9 +2810,9 @@ where
     })
 }
 
-/// One epoch's data as [`train_epochs`] asks for it: the batches in order and how many there are.
-/// The count is the caller's plan (the loop cannot know it: a truncated source also ends with
-/// `DataExhausted`); it is what proves an epoch finished before the next one starts.
+/// One epoch's data as [`Trainer::train_epochs`] asks for it: the batches in order and how many
+/// there are. The count is the caller's plan (the loop cannot know it: a truncated source also
+/// ends with `DataExhausted`); it is what proves an epoch finished before the next one starts.
 pub struct EpochSource<I> {
     /// Batches (`batches`).
     pub batches: I,
@@ -2339,12 +2836,12 @@ pub struct EpochSource<I> {
 /// epoch). A run that stops early (`WallClockCap`, `EtaRule`) returns that epoch's result, whose
 /// checkpoint resumes it. The result is the last epoch's, its micro-batch and position counters
 /// and wall clock summed over the epochs this call ran. An epoch-end checkpoint the next epoch
-/// has superseded is removed.
+/// has superseded is removed. The optimizer table is chosen as [`train`] chooses it.
 pub fn train_epochs<P, O, I, F>(
     provider: &mut P,
     objective: &mut O,
     source: F,
-    cfg: &LappiTrainConfig,
+    cfg: &TrainConfig,
     clock: &dyn Clock,
     resume: Option<ResumeState>,
     hooks: &mut Hooks<'_>,
@@ -2360,7 +2857,7 @@ where
         objective,
         source,
         cfg,
-        TableRule::Full,
+        default_table_rule(cfg),
         clock,
         resume,
         hooks,
@@ -2373,8 +2870,8 @@ where
 pub fn train_epochs_with_table<P, O, I, F>(
     provider: &mut P,
     objective: &mut O,
-    mut source: F,
-    cfg: &LappiTrainConfig,
+    source: F,
+    cfg: &TrainConfig,
     rule: TableRule<'_>,
     clock: &dyn Clock,
     resume: Option<ResumeState>,
@@ -2386,6 +2883,69 @@ where
     I: IntoIterator<Item = Result<O::Batch, TrainError>>,
     F: FnMut(u64) -> Result<EpochSource<I>, TrainError>,
 {
+    let mut driver = SequenceDriver::new(provider, objective);
+    train_epochs_core(
+        &mut driver,
+        &mut Health::default(),
+        source,
+        cfg,
+        rule,
+        clock,
+        resume,
+        hooks,
+        "train_epochs",
+    )
+}
+
+/// Multi-epoch generalized training loop over any [`BatchStepProvider`] and
+/// [`ConsumedBatch`]: [`train_epochs`]'s rules, each epoch run as [`train_batches`] runs one.
+pub fn train_batches_epochs<P, B, I, F>(
+    provider: &mut P,
+    source: F,
+    cfg: &TrainConfig,
+    clock: &dyn Clock,
+    resume: Option<ResumeState>,
+    hooks: &mut Hooks<'_>,
+) -> Result<TrainResult, TrainError>
+where
+    P: BatchStepProvider<B>,
+    B: ConsumedBatch,
+    I: IntoIterator<Item = Result<B, TrainError>>,
+    F: FnMut(u64) -> Result<EpochSource<I>, TrainError>,
+{
+    let mut driver = BatchDriver::new(provider);
+    train_epochs_core(
+        &mut driver,
+        &mut Health::default(),
+        source,
+        cfg,
+        default_table_rule(cfg),
+        clock,
+        resume,
+        hooks,
+        "train_batches_epochs",
+    )
+}
+
+/// The one epoch loop behind [`train_epochs`], [`train_batches_epochs`] and
+/// [`Trainer::train_epochs`]; `entry` names the public function in its refusals.
+#[allow(clippy::too_many_arguments)]
+fn train_epochs_core<D, I, F>(
+    driver: &mut D,
+    health: &mut Health,
+    mut source: F,
+    cfg: &TrainConfig,
+    rule: TableRule<'_>,
+    clock: &dyn Clock,
+    resume: Option<ResumeState>,
+    hooks: &mut Hooks<'_>,
+    entry: &str,
+) -> Result<TrainResult, TrainError>
+where
+    D: StepDriver,
+    I: IntoIterator<Item = Result<D::Batch, TrainError>>,
+    F: FnMut(u64) -> Result<EpochSource<I>, TrainError>,
+{
     if cfg.epochs == 0 {
         return Err(TrainError::Refused(
             "a run has at least one epoch, got 0".into(),
@@ -2393,7 +2953,7 @@ where
     }
     if cfg.epoch != 0 {
         return Err(TrainError::Refused(format!(
-            "train_epochs owns the epoch and starts a fresh run at 0 (a resume carries its own), \
+            "{entry} owns the epoch and starts a fresh run at 0 (a resume carries its own), \
              got epoch {}",
             cfg.epoch
         )));
@@ -2425,10 +2985,10 @@ where
     }
     let mut micro_batches = 0u64;
     let mut counts = BatchCounts::default();
-    // The epoch-end checkpoint an epoch crosses from is its `train_with_table` call's resume
-    // point, so that call's first checkpoint removes it (`previous_resume_point`); this loop
-    // removes nothing itself. A second removal here failed every run of more than one epoch with
-    // NotFound once that call took over.
+    // The epoch-end checkpoint an epoch crosses from is its `train_core` call's resume point, so
+    // that call's first checkpoint removes it (`previous_resume_point`); this loop removes nothing
+    // itself. A second removal here failed every run of more than one epoch with NotFound once
+    // that call took over.
     loop {
         let EpochSource { batches, count } = source(epoch)?;
         if let Some(s) = &state {
@@ -2448,120 +3008,17 @@ where
         if elapsed > 0.0 {
             epoch_cfg.cap = WallClockCap::new(cfg.cap.cap_s() - elapsed)?;
         }
-        let mut result = train_with_table(
-            provider,
-            objective,
+        let mut result = train_core(
+            driver,
+            health,
             batches,
             &epoch_cfg,
             rule,
             clock,
             state.take(),
             hooks,
+            None,
         )?;
-        micro_batches += result.micro_batches;
-        counts.add(&result.counts);
-        result.micro_batches = micro_batches;
-        result.counts = counts;
-        result.wall_clock_s = run_clock.elapsed_s()?;
-        if epoch + 1 == cfg.epochs || result.termination != Termination::DataExhausted {
-            if result.termination == Termination::StepsExhausted && epoch + 1 < cfg.epochs {
-                return Err(TrainError::Refused(format!(
-                    "the schedule's {} steps ended inside epoch {epoch} of {}: its total_steps \
-                     must cover every epoch",
-                    cfg.schedule.total_steps(),
-                    cfg.epochs
-                )));
-            }
-            return Ok(result);
-        }
-        if run_clock.expired()? {
-            result.termination = Termination::WallClockCap;
-            return Ok(result);
-        }
-        let Some(ckpt) = result.final_checkpoint.clone() else {
-            return Err(TrainError::Refused(format!(
-                "epoch {epoch} wrote no checkpoint to carry into epoch {}",
-                epoch + 1
-            )));
-        };
-        state = Some(ResumeState::read(&ckpt)?.advance_to_epoch(epoch + 1, count)?);
-        epoch += 1;
-    }
-}
-
-/// Multi-epoch generalized training loop over any [`BatchStepProvider`] and
-/// [`ConsumedBatch`].
-pub fn train_batches_epochs<P, B, I, F>(
-    provider: &mut P,
-    mut source: F,
-    cfg: &LappiTrainConfig,
-    clock: &dyn Clock,
-    resume: Option<ResumeState>,
-    hooks: &mut Hooks<'_>,
-) -> Result<TrainResult, TrainError>
-where
-    P: BatchStepProvider<B>,
-    B: ConsumedBatch,
-    I: IntoIterator<Item = Result<B, TrainError>>,
-    F: FnMut(u64) -> Result<EpochSource<I>, TrainError>,
-{
-    if cfg.epochs == 0 {
-        return Err(TrainError::Refused(
-            "a run has at least one epoch, got 0".into(),
-        ));
-    }
-    if cfg.epoch != 0 {
-        return Err(TrainError::Refused(format!(
-            "train_batches_epochs owns the epoch and starts a fresh run at 0, got epoch {}",
-            cfg.epoch
-        )));
-    }
-    if cfg.epochs > 1 {
-        if cfg.eta.is_some() {
-            return Err(TrainError::Refused(
-                "the ETA rule projects one process's steps against one cap and is not defined \
-                 across epochs; give no rule for a run of more than one epoch"
-                    .into(),
-            ));
-        }
-        if cfg.checkpoint.is_none() {
-            return Err(TrainError::Refused(
-                "a run of more than one epoch needs a checkpoint policy: the epoch-end checkpoint \
-                 is how the model and optimizer cross into the next epoch"
-                    .into(),
-            ));
-        }
-    }
-    let mut run_clock = RunClock::start(clock, cfg.cap)?;
-    let mut state = resume;
-    let mut epoch = state.as_ref().map_or(0, |r| r.epoch);
-    if epoch >= cfg.epochs {
-        return Err(TrainError::Refused(format!(
-            "the checkpoint is at epoch {epoch} of a run of {} epoch(s)",
-            cfg.epochs
-        )));
-    }
-    let mut micro_batches = 0u64;
-    let mut counts = BatchCounts::default();
-    loop {
-        let EpochSource { batches, count } = source(epoch)?;
-        if let Some(s) = &state {
-            if s.next_index == count && epoch + 1 < cfg.epochs {
-                state = state
-                    .take()
-                    .map(|s| s.advance_to_epoch(epoch + 1, count))
-                    .transpose()?;
-                epoch += 1;
-                continue;
-            }
-        }
-        let mut epoch_cfg = cfg.clone();
-        epoch_cfg.epoch = epoch;
-        let elapsed = run_clock.elapsed_s()?;
-        if elapsed > 0.0 {
-            epoch_cfg.cap = WallClockCap::new(cfg.cap.cap_s() - elapsed)?;
-        }
-        let mut result = train_batches(provider, batches, &epoch_cfg, clock, state.take(), hooks)?;
         micro_batches += result.micro_batches;
         counts.add(&result.counts);
         result.micro_batches = micro_batches;
@@ -2684,6 +3141,7 @@ struct CheckpointBody<'a> {
     consumed_n: u64,
     shard_digest: Option<&'a str>,
     epoch_link: Option<&'a EpochLink>,
+    tokenizer_hash: [u8; 32],
 }
 
 fn checkpoint_name(step: u64) -> String {
@@ -2837,6 +3295,9 @@ fn write_checkpoint<D: StepDriver>(
     // Only a run of several epochs records its count: a one-epoch body is byte-for-byte what it
     // was before epochs existed.
     let epochs_json = (body.epochs > 1).then(|| ("epochs", Value::from(body.epochs)));
+    // Only record tokenizer_hash when non-zero so checkpoints without one stay byte-identical.
+    let tokenizer_hash_json = (body.tokenizer_hash != [0u8; 32])
+        .then(|| ("tokenizer_hash", Value::from(hex(&body.tokenizer_hash))));
     let shard_digest_json = body.shard_digest.map(|d| ("shard_digest", Value::from(d)));
     let body_json = obj([
         ("format", Value::from(CHECKPOINT_FORMAT)),
@@ -2896,6 +3357,7 @@ fn write_checkpoint<D: StepDriver>(
     .into_iter()
     .chain(epoch_link_json)
     .chain(epochs_json)
+    .chain(tokenizer_hash_json)
     .chain(shard_digest_json))?;
     write_synced(
         &staging.join("trainer.json"),
@@ -3279,6 +3741,29 @@ impl ResumeState {
             .as_str()
             .map_err(|_| TrainError::Refused("consumed_digest".into()))?
             .to_string();
+        let tokenizer_hash = match v.field_opt("tokenizer_hash").map_err(|e| io(p, e))? {
+            None => [0u8; 32],
+            Some(th) => {
+                let s = th.as_str().map_err(|_| {
+                    TrainError::Refused(format!("{}: tokenizer_hash is not a string", p.display()))
+                })?;
+                if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(TrainError::Refused(format!(
+                        "{}: tokenizer_hash is not a 64-char hex sha256",
+                        p.display()
+                    )));
+                }
+                let mut out = [0u8; 32];
+                for (i, chunk) in s.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+                    let invalid = || {
+                        TrainError::Refused(format!("{}: invalid tokenizer_hash hex", p.display()))
+                    };
+                    let pair = std::str::from_utf8(chunk).map_err(|_| invalid())?;
+                    out[i] = u8::from_str_radix(pair, 16).map_err(|_| invalid())?;
+                }
+                out
+            }
+        };
         let shard_digest = match v.field_opt("shard_digest").map_err(|e| io(p, e))? {
             None => None,
             Some(s) => Some(
@@ -3312,6 +3797,7 @@ impl ResumeState {
             host_entries,
             host_values,
             host_state,
+            tokenizer_hash,
         };
         if state.loss_log.len() as u64 != state.optimizer_step
             || state.steps.len() as u64 != state.optimizer_step

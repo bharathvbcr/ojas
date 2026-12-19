@@ -43,30 +43,31 @@ fn handbook_hello_tensor_compiles_and_runs_with_facade_prelude() {
 fn handbook_first_training_step_compiles_and_runs_with_facade_prelude() {
     use ojas::prelude::*;
 
-    let schedule = GptLrSchedule::cosine(2, 40).unwrap();
-    let cfg = GptTrainConfig::nanolab(2, 32, 2, 1337, schedule);
+    let schedule = LrSchedule::cosine(2, 40).unwrap();
+    let pcfg = GptProviderConfig::new(2, 32);
+    let cfg = gpt_train_config(2, 1337, schedule);
     let params = init_params(&ModelSpec::tiny(), 7, &Budget::new(1 << 30)).unwrap();
     let backend = CpuBackend::new(Budget::new(1 << 30)).with_numerics(Numerics::Exact);
     let (path, bin) = write_temp_tokens(20_000, 256);
-    let mut t = Trainer::new(backend, ModelSpec::tiny(), &params, bin, cfg).unwrap();
-    let report = t.step().unwrap();
+    let mut t = gpt_trainer(backend, ModelSpec::tiny(), &params, bin, pcfg, cfg).unwrap();
+    let report = t.step_sampled().unwrap();
     let _ = std::fs::remove_file(path);
     assert!(report.loss.is_finite());
 }
 
 #[test]
-fn semantic_aliases_coexist_without_renames() {
+fn unified_training_types_coexist_without_renames() {
     use ojas::prelude::*;
 
-    let gpt_sched: GptLrSchedule = GptLrSchedule::cosine(1, 10).unwrap();
-    let step_sched: StepLoopLrSchedule =
-        StepLoopLrSchedule::with_decay(1e-3, 100, 10, 1e-4, Decay::Linear).unwrap();
-    let gpt_cfg: GptTrainConfig = GptTrainConfig::nanolab(2, 32, 1, 7, gpt_sched);
-    let step_cfg: Option<StepLoopTrainConfig> = None;
+    let cos_sched: LrSchedule = LrSchedule::cosine(1, 10).unwrap();
+    let step_sched: LrSchedule =
+        LrSchedule::with_decay(1e-3, 100, 10, 1e-4, Decay::Linear).unwrap();
+    let gpt_cfg: TrainConfig = gpt_train_config(1, 7, cos_sched);
+    let pcfg = GptProviderConfig::new(2, 32);
     let _st: Option<SafeTensors<'static>> = None;
 
-    assert_eq!(gpt_cfg.batch, 2);
-    assert!(step_cfg.is_none());
+    assert_eq!(pcfg.batch, 2);
+    assert_eq!(gpt_cfg.seed, 7);
     assert!(step_sched.lr_at(10).unwrap() > 0.0);
 
     let adamw_cfg = AdamWConfig::nanolab(1e-3, 0.1);
@@ -77,21 +78,17 @@ fn semantic_aliases_coexist_without_renames() {
 
 #[test]
 fn schedule_module_exposes_both_families_backend_neutrally() {
-    use ojas::schedule::{
-        scaled_lr, CosineSchedule, Decay, GptLrSchedule, StepLoopLrSchedule, WsdSchedule,
-    };
+    use ojas::schedule::{scaled_lr, Decay, LrSchedule};
 
-    let cosine = GptLrSchedule::cosine(2, 20).unwrap();
+    let cosine = LrSchedule::cosine(2, 20).unwrap();
     let mult = cosine.multiplier(1).unwrap();
     assert!((mult - 1.0).abs() < 1e-12);
     assert!((scaled_lr(1e-3, mult).unwrap() - 1e-3).abs() < 1e-12);
-    assert!((CosineSchedule::new(2, 20).unwrap().multiplier(1).unwrap() - 1.0).abs() < 1e-12);
 
-    let wsd = GptLrSchedule::wsd(2, 20, 0.2).unwrap();
+    let wsd = LrSchedule::wsd(2, 20, 0.2).unwrap();
     assert!((wsd.multiplier(5).unwrap() - 1.0).abs() < 1e-12);
-    assert!((WsdSchedule::new(2, 20, 0.2).unwrap().multiplier(5).unwrap() - 1.0).abs() < 1e-12);
 
-    let step_sched = StepLoopLrSchedule::with_decay(1e-3, 100, 10, 1e-4, Decay::Cosine).unwrap();
+    let step_sched = LrSchedule::with_decay(1e-3, 100, 10, 1e-4, Decay::Cosine).unwrap();
     assert!((step_sched.lr_at(10).unwrap() - 1e-3).abs() < 1e-12);
 }
 
@@ -211,7 +208,6 @@ fn all_per_crate_preludes_compile_and_work() {
         use ojas_cpu::prelude::*;
 
         let _cpu = CpuBackend::new(ojas_core::Budget::new(1 << 16));
-        let _sched = LrSchedule::cosine(1, 10).unwrap();
     }
 
     {
@@ -236,6 +232,7 @@ fn all_per_crate_preludes_compile_and_work() {
         let spec = ModelSpec::tiny();
         let _ = init_params(&spec, 1, &ojas_core::Budget::new(1 << 24)).unwrap();
         let _: Option<TrainConfig> = None;
+        let _: Option<GptProviderConfig> = None;
     }
 
     {
@@ -243,7 +240,7 @@ fn all_per_crate_preludes_compile_and_work() {
 
         let digest = sha256::sha256(b"ojas");
         assert_eq!(digest.len(), 32);
-        let _: Option<LappiTrainConfig> = None;
+        let _: Option<TrainConfig> = None;
         let _: Option<LrSchedule> = None;
         let _: Option<AdamWConfig> = None;
     }
@@ -259,11 +256,14 @@ fn facade_submodules_are_accessible() {
     let _ = ojas::nn::ParamStore::new();
     let _ = ojas::io::parse_json("123").unwrap();
     let _ = ojas::data::CounterRng::new(7);
-    let _ = ojas::schedule::CosineSchedule::new(1, 10).unwrap();
+    let _ = ojas::schedule::LrSchedule::cosine(1, 10).unwrap();
     let _ = ojas::data::DataLoaderConfig::new(4);
     let _ = ojas::train::sha256::sha256(b"facade");
-    let _ = ojas::train::step_loop::schedule::Decay::Cosine;
+    let _ = ojas::train::schedule::LrSchedule::cosine(1, 10).unwrap();
+    let _ = ojas::train::schedule::Decay::Cosine;
     let _ = ojas::calibrate::TemperatureScaler::new(1.0).unwrap();
+    let _: Option<ojas::device::DeviceInfo> = None;
+    let _: Option<ojas::infer::GenerateConfig> = None;
     ojas::autograd::gradients_match(&[1.0], &[1.0], 1e-6, 1e-6).unwrap();
 }
 

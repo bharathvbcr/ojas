@@ -28,9 +28,9 @@ use std::path::{Path, PathBuf};
 
 use ojas_io::json::{parse_json, JsonValue as Value};
 use ojas_io::SafeTensors;
-use ojas_train::lappi::adamw::{adamw_entry_step, EntryState};
-use ojas_train::lappi::recipe::{self, optimizer_table, EntryHyper, LowerLayers, OptimizerRecipe};
-use ojas_train::lappi::step::ParamSpec;
+use ojas_train::adamw::{adamw_entry_step, EntryState};
+use ojas_train::recipe::{self, optimizer_table, EntryHyper, LowerLayers, OptimizerRecipe};
+use ojas_train::step::ParamSpec;
 
 const HEAD_PREFIX: &str = "span_head.";
 
@@ -135,6 +135,7 @@ fn load() -> Golden {
             n: 8,
             lr_scale: 0.1,
         }),
+        matrix_lr: None,
     };
     assert_eq!(o["lr"].as_f64().ok(), Some(recipe.lr));
     assert_eq!(pre["settings"]["lr"].as_f64().ok(), Some(recipe.lr));

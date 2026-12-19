@@ -260,7 +260,7 @@ let w = Tensor::from_f32(&amp;[0.5, -1.0, 2.0], &amp;[1, 3], wrapped.budget()).u
 let region = wrapped.autocast_region(AutocastMode::Bf16).unwrap();
 let y = wrapped.linear_forward(&amp;x, &amp;w).unwrap();
 drop(region);</code></pre></div>
-<p>The trainer applies the same switch from config: <code>TrainConfig::autocast</code> (<code>ojas-model/src/trainer.rs:142</code>) enters a region only for <code>AutocastMode::Bf16</code> (<code>ojas-model/src/trainer.rs:981-985</code>), and <code>muon_ns5: Ns5Precision</code> chooses the precision of Muon&#39;s Newton-Schulz iterate (<code>ojas-model/src/trainer.rs:146</code>, enum at <code>ojas-core/src/backend.rs:569</code>).</p>
+<p>The GPT provider applies the same switch from config: <code>GptProviderConfig::autocast</code> (<code>ojas-model/src/trainer.rs</code>) enters a region only for <code>AutocastMode::Bf16</code>, and <code>GptProviderConfig::muon_ns5: Ns5Precision</code> chooses the precision of Muon&#39;s Newton-Schulz iterate (<code>ojas-core/src/backend.rs</code>).</p>
 <p><strong>Gotchas.</strong></p>
 <ul>
 <li><code>autocast_region(Bf16)</code> on a bare backend is <code>OjasError::Unsupported</code>: only <code>Autocast</code> owns the region stack (<code>ojas-core/src/backend.rs:1174-1190</code>). Wrap first.
@@ -353,83 +353,96 @@ fn main() -&gt; Result&lt;(), OjasError&gt; {
 </li>
 </ul>
 <p>Depth: <a href="crate-ojas-nn.html">ojas-nn README</a>, <code>cargo doc -p ojas-nn --no-deps</code>.</p>
-<h2 id="4-the-nanolab-gpt-and-its-trainer">4. The nanolab GPT and its Trainer <a class="anchor" href="#4-the-nanolab-gpt-and-its-trainer" aria-label="Link to this section">#</a></h2>
-<p><strong>For.</strong> Training nanolab&#39;s default GPT from scratch with Muon on hidden matrices and AdamW on the embedding and vectors, with atomic checkpoints and bit-for-bit resume. <a href="crate-ojas-model.html">ojas-model README</a>.</p>
+<h2 id="4-the-nanolab-gpt-and-the-unified-trainer">4. The nanolab GPT and the unified Trainer <a class="anchor" href="#4-the-nanolab-gpt-and-the-unified-trainer" aria-label="Link to this section">#</a></h2>
+<p><strong>For.</strong> Training nanolab&#39;s default GPT from scratch with Muon on hidden matrices and AdamW on the embedding and vectors, with atomic checkpoints and bit-for-bit resume, on the single unified <code>StepProvider</code>-driven <code>Trainer&lt;P&gt;</code> in <code>ojas-train</code>. <a href="crate-ojas-model.html">ojas-model README</a>.</p>
 <div class="table-wrap"><table>
 <thead><tr><th>What</th><th>Where</th></tr></thead>
 <tbody>
-<tr><td><code>ModelSpec</code>, <code>nanolab_124m</code>, <code>tiny</code></td><td><code>ojas-model/src/spec.rs:45</code>, <code>:76</code>, <code>:96</code></td></tr>
-<tr><td><code>init_params</code> (order-independent, seeded per parameter name)</td><td><code>ojas-model/src/init.rs:114</code></td></tr>
-<tr><td><code>Graph</code> trait, <code>Eval&lt;B&gt;</code> (eager forward)</td><td><code>ojas-model/src/graph.rs:20</code>, <code>:292</code></td></tr>
-<tr><td><code>Trainer&lt;B&gt;</code>, <code>Trainer::new</code>, <code>step</code>, <code>step_tokens</code></td><td><code>ojas-model/src/trainer.rs:338</code>, <code>:496</code>, <code>:744</code>, <code>:795</code></td></tr>
-<tr><td><code>TrainConfig</code>, <code>TrainConfig::nanolab</code>, <code>validate</code></td><td><code>ojas-model/src/trainer.rs:111</code>, <code>:157</code>, <code>:233</code></td></tr>
-<tr><td><code>NonFinitePolicy</code> (Abort, SkipBatch), <code>TrainState</code> (Ready, Poisoned)</td><td><code>ojas-model/src/trainer.rs:95</code>, <code>:103</code></td></tr>
-<tr><td><code>Trainer::save</code>, <code>save_polled</code>, <code>resume_from</code></td><td><code>ojas-model/src/checkpoint.rs:529</code>, <code>:538</code>, <code>:695</code></td></tr>
-<tr><td><code>MODEL_FILE</code>, <code>OPTIM_FILE</code>, <code>STATE_FILE</code></td><td><code>ojas-model/src/checkpoint.rs:52</code>, <code>:54</code>, <code>:56</code></td></tr>
-<tr><td><code>load_model</code>, <code>load_spec</code></td><td><code>ojas-model/src/load.rs:57</code>, <code>:48</code></td></tr>
-<tr><td>Muon NS5 constants, AdamW constants</td><td><code>ojas-core/src/backend.rs:161-173</code></td></tr>
-<tr><td><code>CosineSchedule</code>, <code>LrSchedule</code> (enum), <code>HybridOptimizer</code>, <code>OptimGroup</code></td><td><code>ojas-cpu/src/schedule.rs:34</code>, <code>:205</code>; the last two are imported in <code>ojas-model/tests/trainer.rs:15-17</code></td></tr>
+<tr><td><code>ModelSpec</code>, <code>nanolab_124m</code>, <code>tiny</code></td><td><code>ojas-model/src/spec.rs</code></td></tr>
+<tr><td><code>init_params</code> (order-independent, seeded per parameter name)</td><td><code>ojas-model/src/init.rs</code></td></tr>
+<tr><td><code>Graph</code> trait, <code>Eval&lt;B&gt;</code> (eager forward)</td><td><code>ojas-model/src/graph.rs</code></td></tr>
+<tr><td><code>Trainer&lt;P&gt;</code>, <code>TrainConfig</code>, <code>NonFinitePolicy</code>, <code>TrainState</code></td><td><code>ojas-train/src/trainer.rs</code> (re-exported by <code>ojas-model</code> and <code>ojas::prelude</code>)</td></tr>
+<tr><td><code>GptStepProvider&lt;B&gt;</code>, <code>GptProviderConfig</code>, <code>gpt_train_config</code>, <code>gpt_trainer</code>, <code>GptTrainerExt</code> (<code>step_sampled</code>, <code>step_tokens</code>, <code>save</code>, <code>save_polled</code>)</td><td><code>ojas-model/src/trainer.rs</code></td></tr>
+<tr><td><code>resume_gpt_trainer</code>, <code>MODEL_FILE</code>, <code>OPTIM_FILE</code>, <code>STATE_FILE</code></td><td><code>ojas-model/src/checkpoint.rs</code></td></tr>
+<tr><td><code>load_model</code>, <code>load_spec</code></td><td><code>ojas-model/src/load.rs</code></td></tr>
+<tr><td>Muon NS5 constants, AdamW constants</td><td><code>ojas-core/src/backend.rs</code></td></tr>
+<tr><td><code>LrSchedule</code>, <code>Decay</code>, <code>OptimizerRecipe</code>, <code>OptimGroup</code></td><td><code>ojas-train/src/schedule.rs</code>, <code>ojas-train/src/recipe.rs</code></td></tr>
 </tbody></table></div>
-<p>Save, drop, and resume bit for bit (see <code>ojas-model/tests/checkpoint.rs:178-222</code>):</p>
+<p>Save, drop, and resume bit for bit (see <code>ojas-model/tests/checkpoint.rs</code>):</p>
 <div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use std::path::Path;
 use ojas::prelude::*;
-use ojas::schedule::{CosineSchedule, GptLrSchedule};
 
 let spec = ModelSpec::tiny();
 let params = init_params(&amp;spec, 5, &amp;Budget::new(1 &lt;&lt; 30)).unwrap();
-let schedule = GptLrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
-let cfg = GptTrainConfig::nanolab(2, 32, 2, 1337, schedule);
+let schedule = LrSchedule::cosine(2, 40).unwrap();
+let provider_cfg = GptProviderConfig::new(2, 32);
+let cfg = gpt_train_config(2, 1337, schedule);
 let bin_path = Path::new(&#34;tokens.bin&#34;);
 let ckpt_dir = Path::new(&#34;ckpt&#34;);
 
 let backend = CpuBackend::new(Budget::new(1 &lt;&lt; 30)).with_numerics(Numerics::Exact);
-let mut first = Trainer::new(backend, spec, &amp;params, TokenBin::open_headerless(bin_path).unwrap(), cfg.clone()).unwrap();
-let losses: Vec&lt;f32&gt; = (0..20).map(|_| first.step().unwrap().loss).collect();
+let mut first = gpt_trainer(
+    backend,
+    spec,
+    &amp;params,
+    TokenBin::open_headerless(bin_path).unwrap(),
+    provider_cfg,
+    cfg.clone(),
+)
+.unwrap();
+let losses: Vec&lt;f32&gt; = (0..20).map(|_| first.step_sampled().unwrap().loss).collect();
 first.save(ckpt_dir).unwrap();
 drop(first);
 
 let resume_backend = CpuBackend::new(Budget::new(1 &lt;&lt; 30)).with_numerics(Numerics::Exact);
-let mut resumed = Trainer::resume_from(resume_backend, ckpt_dir, TokenBin::open_headerless(bin_path).unwrap(), cfg).unwrap();</code></pre></div>
+let mut resumed = resume_gpt_trainer(
+    resume_backend,
+    ckpt_dir,
+    TokenBin::open_headerless(bin_path).unwrap(),
+    provider_cfg,
+    cfg,
+)
+.unwrap();</code></pre></div>
 <p><code>TokenBin::open_headerless</code> opens a headerless <code>u16</code> token file (see <code>ojas-model/examples/first_training_step.rs</code> for synthetic generation).</p>
 <p><strong>Gotchas.</strong></p>
 <ul>
-<li><strong>Name collisions.</strong> Through the <code>ojas</code> umbrella crate, <code>ojas::prelude</code> provides collision-free semantic aliases (<code>GptTrainConfig</code>, <code>StepLoopTrainConfig</code>, <code>GptLrSchedule</code>, <code>StepLoopLrSchedule</code>), <code>ojas::schedule</code> re-exports both schedule families backend-neutrally, and <code>ojas::train::step_loop</code> exposes the step-loop training module. Direct users of the underlying crates still encounter <code>ojas_model::TrainConfig</code> (<code>ojas-model/src/trainer.rs:111</code>) vs. <code>ojas_train::lappi::trainer::TrainConfig</code> (<code>ojas-train/src/lappi/trainer.rs:553</code>), and <code>ojas_cpu::LrSchedule</code> (an enum, <code>ojas-cpu/src/schedule.rs:205</code>) vs. <code>ojas_train::lappi::schedule::LrSchedule</code> (a struct, <code>ojas-train/src/lappi/schedule.rs:154</code>). <code>Trainer&lt;B&gt;</code> is a struct; <code>train(...)</code> is the free function of the step-loop trainer.
+<li><strong>One trainer, one config, one schedule.</strong> Both nanolab GPT (<code>GptStepProvider&lt;B&gt;</code>) and Qwen3.5 / LoRA (<code>TapeStepProvider&lt;B&gt;</code>) run on <code>ojas_train::trainer::Trainer&lt;P&gt;</code>, configured with <code>ojas_train::trainer::TrainConfig</code> and <code>ojas_train::schedule::LrSchedule</code>. Model-specific settings (such as GPT batch/sequence/autocast/NS5 precision) live in <code>GptProviderConfig</code>.
 </li>
-<li><code>save</code> and <code>resume_from</code> are in <code>checkpoint.rs</code>, not <code>trainer.rs</code>. A checkpoint is three files: weights, optimizer moments and a v1 state file (<code>ojas-model/src/checkpoint.rs:1-8</code>).
+<li><code>save</code> and <code>resume_gpt_trainer</code> are in <code>ojas-model/src/checkpoint.rs</code>. A checkpoint is three files: weights, optimizer moments and a v1 state file (<code>ojas-model/src/checkpoint.rs</code>).
 </li>
-<li>Resume is strict: the saved config text (<code>TrainConfig::to_json</code>) must equal the caller&#39;s, <code>data_seed</code> must agree, and a different <code>tokenizer_hash</code> is refused; <code>git_sha</code> may differ (<code>ojas-model/src/checkpoint.rs:690-725</code>). Every check runs before the first tensor is read.
+<li>Resume is strict: the saved config text (<code>GptProviderConfig::to_json(&amp;train_cfg)</code>) must equal the caller&#39;s, <code>seed</code> must agree, and a different <code>tokenizer_hash</code> is refused; <code>git_sha</code> may differ. Every check runs before the first tensor is read.
 </li>
-<li><code>Poisoned</code>: an optimizer or sync error leaves parameters partly updated; further steps and saves are refused until a resume (<code>ojas-model/src/trainer.rs:103-105</code> and the refusal at <code>:830</code>; module docs <code>:26-27</code>).
+<li><code>Poisoned</code>: an optimizer or sync error leaves parameters partly updated; further steps and saves are refused until a resume.
 </li>
-<li><code>NonFinitePolicy::Abort</code> keeps the data cursor so the next step retries the same batches; <code>SkipBatch</code> advances it. The consecutive-skip counter lives in memory and restarts at 0 on resume (<code>ojas-model/src/trainer.rs:88-101</code>).
+<li><code>NonFinitePolicy::Abort</code> keeps the data cursor so the next step retries the same batches; <code>SkipBatch</code> advances it. The consecutive-skip counter lives in memory and restarts at 0 on resume.
 </li>
-<li><code>grad_clip</code> must be finite and positive; 0 is refused because torch&#39;s clip with 0 zeroes every gradient (<code>ojas-model/src/trainer.rs:125-128</code>).
+<li><code>max_grad_norm</code> must be finite and positive; 0 is refused because torch&#39;s clip with 0 zeroes every gradient.
 </li>
-<li>Save replaces an existing target only if it is empty or an earlier checkpoint (test <code>save_replaces_only_empty_or_checkpoint_directories</code>, <code>ojas-model/src/checkpoint.rs:1190</code>).
+<li>Save replaces an existing target only if it is empty or an earlier checkpoint.
 </li>
 <li>The sampler is not nanolab&#39;s (with-replacement) batcher, so a loss curve will not match nanolab step for step; see section 7.
 </li>
 </ul>
 <h2 id="5-qwen35-training-tapestepprovider-and-lora">5. Qwen3.5 training: TapeStepProvider and LoRA <a class="anchor" href="#5-qwen35-training-tapestepprovider-and-lora" aria-label="Link to this section">#</a></h2>
-<p><strong>For.</strong> LoRA (and full) fine-tuning of the Qwen3.5 hybrid tower (gated delta net plus gated attention) on the CPU and Metal, through one provider over the Tape. There is no second training path: <code>ojas-qwen35</code> keeps only the config reader, tensor names, optimizer groups and state format, and says so (<code>ojas-qwen35/README.md:1-6</code>).</p>
+<p><strong>For.</strong> LoRA (and full) fine-tuning of the Qwen3.5 hybrid tower (gated delta net plus gated attention) on the CPU and Metal, through one provider over the Tape and the same unified <code>Trainer&lt;P&gt;</code> engine as section 4. There is no second training path: <code>ojas-qwen35</code> keeps only the config reader, tensor names, optimizer groups and state format, and says so (<code>ojas-qwen35/README.md:1-6</code>).</p>
 <div class="table-wrap"><table>
 <thead><tr><th>What</th><th>Where</th></tr></thead>
 <tbody>
-<tr><td><code>StepProvider</code> contract (one definition, below every backend)</td><td><code>ojas-core/src/step.rs:292</code>; contract text <code>ojas-core/src/step.rs:1-50</code></td></tr>
-<tr><td><code>TapeStepProvider&lt;B&gt;</code></td><td><code>ojas-model/src/qwen35/step_provider.rs:627</code></td></tr>
-<tr><td><code>open_lora</code>, <code>open_full</code></td><td><code>ojas-model/src/qwen35/step_provider.rs:677</code>, <code>:820</code></td></tr>
-<tr><td><code>OpenConfig</code>, <code>LoraInit</code>, <code>DeviceHooks</code></td><td><code>ojas-model/src/qwen35/step_provider.rs:177</code>, <code>:197</code>, <code>:158</code></td></tr>
-<tr><td><code>Qwen35TextConfig::tape_spec</code> (spec from a Hugging Face <code>config.json</code>)</td><td><code>ojas-qwen35/src/config.rs:844</code></td></tr>
-<tr><td><code>load_hf_pinned</code> (base pinned by sha256, onto the host), <code>place_hf_pinned</code> (the same pin, placed straight onto a backend: what <code>open_lora</code> and <code>open_full</code> use), <code>lora_targets</code></td><td><code>ojas-model/src/qwen35/params.rs:1195</code>, <code>:1217</code>, <code>:1794</code></td></tr>
-<tr><td><code>LoraConfig::new</code> (rank, alpha, dropout)</td><td><code>ojas-model/src/lora.rs:101</code> (struct), <code>:111</code> (constructor)</td></tr>
-<tr><td><code>ActivationCheckpoint</code> (Off, Blocks)</td><td><code>ojas-model/src/block.rs:324</code></td></tr>
-<tr><td>The loop: <code>train</code>, <code>train_with_after_step</code>, <code>train_epochs</code></td><td><code>ojas-train/src/lappi/trainer.rs:694</code>, <code>:760</code>, <code>:1408</code></td></tr>
-<tr><td><code>CheckpointPolicy</code>, <code>ResumeState</code>, <code>Hooks</code>, <code>TableRule</code></td><td><code>ojas-train/src/lappi/trainer.rs:546</code>, <code>:635</code>, <code>:659</code>, <code>:676</code></td></tr>
-<tr><td><code>NextToken</code>, <code>WindowBatch</code> (window objective)</td><td>re-exported at <code>ojas-model/src/qwen35/lm_objective.rs:8</code> from <code>ojas_train::lappi::lm</code></td></tr>
-<tr><td>Adapter checkpoint: <code>write_adapter_checkpoint</code>, <code>read_adapter_checkpoint</code></td><td><code>ojas-model/src/qwen35/adapters.rs:809</code>, <code>:1059</code></td></tr>
-<tr><td><code>ADAPTERS_FILE</code>, <code>MOMENTS_FILE</code>, <code>ADAPTER_LAYOUT_VERSION</code></td><td><code>ojas-model/src/qwen35/adapters.rs:73</code>, <code>:75</code>, <code>:71</code></td></tr>
+<tr><td><code>StepProvider</code> contract (one definition, below every backend)</td><td><code>ojas-core/src/step.rs</code></td></tr>
+<tr><td><code>TapeStepProvider&lt;B&gt;</code></td><td><code>ojas-model/src/qwen35/step_provider.rs</code></td></tr>
+<tr><td><code>open_lora</code>, <code>open_full</code></td><td><code>ojas-model/src/qwen35/step_provider.rs</code></td></tr>
+<tr><td><code>OpenConfig</code>, <code>LoraInit</code>, <code>DeviceHooks</code></td><td><code>ojas-model/src/qwen35/step_provider.rs</code></td></tr>
+<tr><td><code>Qwen35TextConfig::tape_spec</code> (spec from a Hugging Face <code>config.json</code>)</td><td><code>ojas-qwen35/src/config.rs</code></td></tr>
+<tr><td><code>load_hf_pinned</code> (base pinned by sha256, onto the host), <code>place_hf_pinned</code> (the same pin, placed straight onto a backend: what <code>open_lora</code> and <code>open_full</code> use), <code>lora_targets</code></td><td><code>ojas-model/src/qwen35/params.rs</code></td></tr>
+<tr><td><code>LoraConfig::new</code> (rank, alpha, dropout)</td><td><code>ojas-model/src/lora.rs</code></td></tr>
+<tr><td><code>ActivationCheckpoint</code> (Off, Blocks)</td><td><code>ojas-model/src/block.rs</code></td></tr>
+<tr><td>The unified loop: <code>Trainer::new</code>, <code>Trainer::train</code>, <code>Trainer::train_with_after_step</code>, <code>Trainer::train_epochs</code></td><td><code>ojas-train/src/trainer.rs</code></td></tr>
+<tr><td><code>CheckpointPolicy</code>, <code>ResumeState</code>, <code>Hooks</code>, <code>TableRule</code></td><td><code>ojas-train/src/trainer.rs</code></td></tr>
+<tr><td><code>NextToken</code>, <code>WindowBatch</code> (window objective)</td><td><code>ojas-train/src/lm.rs</code> (re-exported at <code>ojas-model/src/qwen35/lm_objective.rs</code>)</td></tr>
+<tr><td>Adapter checkpoint: <code>write_adapter_checkpoint</code>, <code>read_adapter_checkpoint</code></td><td><code>ojas-model/src/qwen35/adapters.rs</code></td></tr>
+<tr><td><code>ADAPTERS_FILE</code>, <code>MOMENTS_FILE</code>, <code>ADAPTER_LAYOUT_VERSION</code></td><td><code>ojas-model/src/qwen35/adapters.rs</code></td></tr>
 </tbody></table></div>
-<p><strong>CPU path.</strong> Open a LoRA provider and hand it to <code>train</code> (see <code>ojas-model/tests/lm_trainer_resume.rs</code> for the full fixture setup):</p>
+<p><strong>CPU path.</strong> Open a LoRA provider and hand it to <code>Trainer::new</code> (see <code>ojas-model/tests/lm_trainer_resume.rs</code> for the full fixture setup):</p>
 <div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use std::path::PathBuf;
 use ojas::core::{Budget, DType, Numerics};
 use ojas::cpu::CpuBackend;
@@ -439,10 +452,9 @@ use ojas::model::qwen35::{
     lora_targets, DeviceHooks, LoraInit, OpenConfig, Qwen35Spec, TapeStepProvider, LORA_KINDS,
 };
 use ojas::model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
-use ojas::train::step_loop::lm::{NextToken, WindowBatch};
-use ojas::train::step_loop::run_control::MonotonicClock;
-use ojas::train::step_loop::trainer::{train, Hooks};
-use ojas::StepLoopTrainConfig;
+use ojas::train::lm::{NextToken, WindowBatch};
+use ojas::train::run_control::MonotonicClock;
+use ojas::train::trainer::{Hooks, TrainConfig, Trainer};
 
 fn run_lora(
     spec: Qwen35Spec,
@@ -450,7 +462,7 @@ fn run_lora(
     base_id: BaseIdentity,
     adapters: ojas::model::qwen35::Qwen35Lora&lt;ojas::model::lora::LoraSite&lt;ojas::core::Tensor&gt;&gt;,
     batches: Vec&lt;WindowBatch&gt;,
-    train_cfg: &amp;StepLoopTrainConfig,
+    train_cfg: TrainConfig,
 ) {
     let backend = CpuBackend::new(Budget::new(1 &lt;&lt; 30)).with_numerics(Numerics::Exact);
     let lora_cfg = LoraConfig::new(4, 8.0, 0.0).unwrap();
@@ -466,16 +478,16 @@ fn run_lora(
         LoraInit { config: lora_cfg, targets, adapters },
     )
     .unwrap();
-    let _ = train(
-        &amp;mut provider,
-        &amp;mut NextToken::new(1).unwrap(),
-        batches.into_iter().map(Ok),
-        train_cfg,
-        &amp;MonotonicClock::new(),
-        None,
-        &amp;mut Hooks::default(),
-    )
-    .unwrap();
+    let mut trainer = Trainer::new(&amp;mut provider, train_cfg);
+    let _ = trainer
+        .train(
+            &amp;mut NextToken::new(1).unwrap(),
+            batches.into_iter().map(Ok),
+            &amp;MonotonicClock::new(),
+            None,
+            &amp;mut Hooks::default(),
+        )
+        .unwrap();
 }</code></pre></div>
 <p><strong>Metal path.</strong> Same provider, with two hooks that make the backend honour a frozen base and a child budget. The Metal hooks, from <code>ojas-qwen35/tests/gpu_tape_provider.rs:287-292</code>:</p>
 <div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>DeviceHooks {
@@ -499,7 +511,7 @@ fn run_lora(
 </ul>
 <p>Depth: <a href="crate-ojas-model.html">ojas-model README</a> (its test index), <a href="crate-ojas-qwen35.html">ojas-qwen35 README</a>, <a href="adaptive-resources.html">adaptive-resources.md</a>.</p>
 <h2 id="6-inference">6. Inference <a class="anchor" href="#6-inference" aria-label="Link to this section">#</a></h2>
-<p><strong>For.</strong> KV-cached decoding of the nanolab attention block on the CPU or on any <code>Backend</code>, with greedy and seeded temperature / top-k / top-p sampling. The model is defined once, in ojas-model; <code>GptConfig</code> is <code>ModelSpec</code> and <code>GptWeights</code> is <code>ModelParams&lt;Tensor&gt;</code> (<a href="crate-ojas-infer.html">ojas-infer README</a>).</p>
+<p><strong>For.</strong> KV-cached decoding of the nanolab attention block on the CPU or on any <code>Backend</code>, with greedy and seeded temperature / top-k / top-p sampling (also exposed as <code>ojas::infer</code> through the umbrella facade). The model is defined once, in ojas-model; <code>GptConfig</code> is <code>ModelSpec</code> and <code>GptWeights</code> is <code>ModelParams&lt;Tensor&gt;</code> (<a href="crate-ojas-infer.html">ojas-infer README</a>).</p>
 <div class="table-wrap"><table>
 <thead><tr><th>What</th><th>Where</th></tr></thead>
 <tbody>
@@ -714,7 +726,7 @@ let mut c = [10.0f32];
 sgemm_tile(1, 1, 1, &amp;[3.0], 1, 1, &amp;[4.0], 1, 1, &amp;mut c, 1, true).unwrap();   // c == [22.0]
 sgemm_tile(1, 1, 1, &amp;[3.0], 1, 1, &amp;[4.0], 1, 1, &amp;mut c, 1, false).unwrap();  // c == [12.0]</code></pre></div>
 <p>The bits of an output element depend only on that element&#39;s inputs and <code>k</code>, so splitting M and N across threads does not change results provided every tile passes the full <code>k</code> (<code>ojas-simd/src/lib.rs:345-348</code>). The scratch buffer is per thread and sized to the largest call that thread made (<code>ojas-simd/src/lib.rs:350-355</code>).</p>
-<p><strong>ojas-device</strong> enumerates devices, probes the host, and plans memory (<a href="crate-ojas-device.html">README</a>).</p>
+<p><strong>ojas-device</strong> enumerates devices, probes the host, and plans memory (also exposed as <code>ojas::device</code> through the umbrella facade; <a href="crate-ojas-device.html">README</a>).</p>
 <div class="table-wrap"><table>
 <thead><tr><th>What</th><th>Where</th></tr></thead>
 <tbody>
@@ -768,7 +780,7 @@ let plan = ResourcePlan::derive(&amp;ResourcePolicy::new(1 &lt;&lt; 30), &amp;pr
 <li><a href="#2-numerics-tiers-autocast-and-bf16">2. Numerics tiers, autocast and bf16</a></li>
 <li><a href="#3-autograd-the-tape">3. Autograd: the Tape</a></li>
 <li><a href="#3b-composable-neural-modules-and-optimizers-ojas-nn">3b. Composable neural modules and optimizers: ojas-nn</a></li>
-<li><a href="#4-the-nanolab-gpt-and-its-trainer">4. The nanolab GPT and its Trainer</a></li>
+<li><a href="#4-the-nanolab-gpt-and-the-unified-trainer">4. The nanolab GPT and the unified Trainer</a></li>
 <li><a href="#5-qwen35-training-tapestepprovider-and-lora">5. Qwen3.5 training: TapeStepProvider and LoRA</a></li>
 <li><a href="#6-inference">6. Inference</a></li>
 <li><a href="#7-data-token-shards-the-sampler-the-bpe-tokenizer">7. Data: token shards, the sampler, the BPE tokenizer</a></li>

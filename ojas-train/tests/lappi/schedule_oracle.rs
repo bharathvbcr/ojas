@@ -4,7 +4,7 @@
 mod common;
 
 use ojas_io::json::JsonValue;
-use ojas_train::lappi::schedule::LrSchedule;
+use ojas_train::schedule::LrSchedule;
 
 #[test]
 fn every_dumped_rate_is_pythons_to_the_bit() {

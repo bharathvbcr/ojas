@@ -12,10 +12,11 @@
 //! the bits.
 
 use ojas_core::backend_contract::RMS_NORM_EPS;
+use ojas_core::schedule::LrSchedule;
+use ojas_core::step::{optim_group, OptimGroup};
 use ojas_core::{Budget, OjasError, SplitMix64, Tensor};
 use ojas_cpu::{
-    clip_grads, mean_micrograds, optim_group, CosineSchedule, CpuBackend, GradAccumulator,
-    HybridOptimizer, HybridParam, OptimGroup,
+    clip_grads, mean_micrograds, CpuBackend, GradAccumulator, HybridOptimizer, HybridParam,
 };
 
 use crate::tape::{Tape, Var};
@@ -65,7 +66,7 @@ impl TokenBatch {
 /// Seeded one-layer trainer.
 pub struct TinyTrain {
     cpu: CpuBackend,
-    schedule: CosineSchedule,
+    schedule: LrSchedule,
     grad_clip: f32,
     d_model: usize,
     vocab: usize,
@@ -86,7 +87,7 @@ impl TinyTrain {
         const V: usize = 32;
         const HIDDEN: usize = 64;
         let cpu = CpuBackend::new(Budget::new(16 << 20));
-        let schedule = CosineSchedule::new(4, 20)?;
+        let schedule = LrSchedule::cosine(4, 20)?;
         let (rope_cos, rope_sin) = rope_cache(T, D);
         let mut rng = SplitMix64::new(seed);
         let specs: &[(&str, &[usize], bool, Init)] = &[

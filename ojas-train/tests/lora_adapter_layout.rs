@@ -7,8 +7,8 @@
 //! in alphabetical HF key order and one listed in a different ojas order yield
 //! that same layout. Two modules at one draw position are refused.
 
-use ojas_train::lappi::recipe::{self, LoraHostNames};
-use ojas_train::lappi::step::ParamSpec;
+use ojas_train::recipe::{self, LoraHostNames};
+use ojas_train::step::ParamSpec;
 
 fn pair(module: &str, rank: usize, in_features: usize, out: usize) -> [ParamSpec; 2] {
     [

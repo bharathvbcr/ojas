@@ -30,6 +30,10 @@ pub const MAX_GRAD_NORM: f64 = 1.0;
 /// `torch.nn.utils.clip_grad_norm_`'s guard in `max_norm / (total_norm + 1e-6)`.
 pub const CLIP_EPS: f64 = 1e-6;
 
+pub use ojas_core::step::{
+    optim_group, OptimGroup, ADAM_HYBRID_WEIGHT_DECAY, MUON_MOMENTUM, MUON_WEIGHT_DECAY,
+};
+
 /// The layer-wise learning-rate split (`--lower-layers-n`, `--lower-layers-lr-scale`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LowerLayers {
@@ -39,7 +43,7 @@ pub struct LowerLayers {
     pub lr_scale: f64,
 }
 
-/// The optimizer half of an FT recipe.
+/// The optimizer half of a training recipe.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OptimizerRecipe {
     /// Lr (`lr`).
@@ -48,12 +52,49 @@ pub struct OptimizerRecipe {
     pub beta2: f64,
     /// Lower layers (`lower_layers`).
     pub lower_layers: Option<LowerLayers>,
+    /// Optional Muon matrix peak learning rate for Muon+AdamW hybrid training.
+    /// `None` selects pure AdamW at `lr`; `Some(matrix_lr)` selects hybrid Muon+AdamW
+    /// with `matrix_lr` on 2-D hidden matrices and `lr` on embeddings and vectors.
+    pub matrix_lr: Option<f64>,
 }
 
 impl OptimizerRecipe {
+    /// Standard AdamW recipe at `lr` with default `beta2 = 0.999` and no layer split.
+    pub fn adamw(lr: f64) -> Self {
+        Self {
+            lr,
+            beta2: DEFAULT_BETA2,
+            lower_layers: None,
+            matrix_lr: None,
+        }
+    }
+
+    /// Hybrid Muon+AdamW recipe: `matrix_lr` for hidden matrices, `adam_lr` for embeddings and
+    /// vectors, nanolab AdamW `beta2 = 0.95`.
+    pub fn hybrid(matrix_lr: f64, adam_lr: f64) -> Self {
+        Self {
+            lr: adam_lr,
+            beta2: 0.95,
+            lower_layers: None,
+            matrix_lr: Some(matrix_lr),
+        }
+    }
+
     /// Executes or returns validate.
     pub fn validate(&self) -> Result<(), StepError> {
-        if !(self.lr.is_finite() && self.lr > 0.0) {
+        if let Some(mlr) = self.matrix_lr {
+            if !(mlr.is_finite() && mlr >= 0.0) {
+                return Err(StepError::Contract(format!(
+                    "matrix_lr must be non-negative and finite, got {mlr}"
+                )));
+            }
+            if !(self.lr.is_finite() && self.lr >= 0.0) {
+                return Err(StepError::Contract(format!(
+                    "lr must be non-negative and finite, got {}",
+                    self.lr
+                )));
+            }
+        } else if !(self.lr.is_finite() && self.lr > 0.0) {
             return Err(StepError::Contract(format!(
                 "lr must be positive and finite, got {}",
                 self.lr

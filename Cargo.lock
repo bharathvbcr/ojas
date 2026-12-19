@@ -712,6 +712,7 @@ dependencies = [
  "ojas-model",
  "ojas-oracle",
  "ojas-test-support",
+ "ojas-train",
  "tessl",
 ]
 
@@ -774,6 +775,7 @@ dependencies = [
  "ojas-data",
  "ojas-io",
  "ojas-test-support",
+ "ojas-train",
 ]
 
 [[package]]

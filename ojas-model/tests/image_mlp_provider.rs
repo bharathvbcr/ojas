@@ -14,12 +14,12 @@ use ojas_data::{Augment, ImageSamplerConfig, ImageSet, Normalization};
 use ojas_model::image_mlp::{
     EpochBatches, ImageMlpModel, ImageMlpProvider, ImageMlpSpec, ImageTensorBatch, STATE_FILE,
 };
-use ojas_train::lappi::recipe::OptimizerRecipe;
-use ojas_train::lappi::run_control::{MonotonicClock, WallClockCap};
-use ojas_train::lappi::schedule::LrSchedule;
-use ojas_train::lappi::step::BatchStepProvider;
-use ojas_train::lappi::trainer::{
-    CheckpointPolicy, EpochSource, Hooks, LappiTrainConfig, ResumeState, TrainResult,
+use ojas_train::recipe::OptimizerRecipe;
+use ojas_train::run_control::{MonotonicClock, WallClockCap};
+use ojas_train::schedule::LrSchedule;
+use ojas_train::step::BatchStepProvider;
+use ojas_train::trainer::{
+    CheckpointPolicy, EpochSource, Hooks, NonFinitePolicy, ResumeState, TrainConfig, TrainResult,
 };
 use ojas_train::{parameters_digest, train, train_epochs};
 
@@ -112,22 +112,21 @@ fn cpu() -> CpuBackend {
     CpuBackend::new(Budget::new(8 << 30)).with_numerics(Numerics::Exact)
 }
 
-fn config(total_steps: u64, checkpoint: Option<CheckpointPolicy>) -> LappiTrainConfig {
-    LappiTrainConfig {
+fn config(total_steps: u64, checkpoint: Option<CheckpointPolicy>) -> TrainConfig {
+    TrainConfig {
         schedule: LrSchedule::new(LR, total_steps, 1, LR / 10.0).unwrap(),
         cap: WallClockCap::new(3600.0).unwrap(),
         grad_accum: 1,
-        optimizer: OptimizerRecipe {
-            lr: LR,
-            beta2: 0.999,
-            lower_layers: None,
-        },
+        optimizer: OptimizerRecipe::adamw(LR),
         max_grad_norm: 1.0,
         epoch: 0,
         epochs: 1,
         seed: SEED,
         checkpoint,
         eta: None,
+        on_nonfinite: NonFinitePolicy::Abort,
+        tokenizer_hash: [0; 32],
+        git_sha: [0; 20],
     }
 }
 

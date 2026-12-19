@@ -7,8 +7,8 @@
 //! optimizer, so `_peak_lr` is 1.0 and `sched(step)` is the multiplier. The
 //! script is `target-lane-framework/wsd_oracle.py` (oracle only, not shipped).
 
+use ojas_core::schedule::{LrSchedule, WSD_DECAY_FRAC};
 use ojas_core::OjasError;
-use ojas_cpu::{CosineSchedule, LrSchedule, WsdSchedule, WSD_DECAY_FRAC};
 
 /// `(warmup, total, decay_frac, step, f64 bits of nanolab's sched(step))`.
 const GOLDEN: &[(u64, u64, f64, u64, u64)] = &[
@@ -59,16 +59,16 @@ const GOLDEN: &[(u64, u64, f64, u64, u64)] = &[
 ];
 
 fn assert_range<T: std::fmt::Debug>(result: Result<T, OjasError>) {
-    match result {
-        Err(OjasError::OutOfRange { .. }) => {}
-        other => panic!("expected OutOfRange, got {other:?}"),
-    }
+    assert!(
+        matches!(result, Err(OjasError::OutOfRange { .. })),
+        "expected OutOfRange, got {result:?}"
+    );
 }
 
 #[test]
 fn wsd_matches_nanolab_bit_for_bit() {
     for &(warmup, total, frac, step, bits) in GOLDEN {
-        let s = WsdSchedule::new(warmup, total, frac).unwrap();
+        let s = LrSchedule::wsd(warmup, total, frac).unwrap();
         let got = s.multiplier(step).unwrap();
         assert_eq!(
             got.to_bits(),
@@ -76,14 +76,12 @@ fn wsd_matches_nanolab_bit_for_bit() {
             "warmup {warmup} total {total} frac {frac} step {step}: got {got}, nanolab {}",
             f64::from_bits(bits)
         );
-        let via_enum = LrSchedule::from(s).multiplier(step).unwrap();
-        assert_eq!(via_enum.to_bits(), bits);
     }
 }
 
 #[test]
 fn wsd_is_flat_then_linear_and_never_below_the_floor() {
-    let s = WsdSchedule::new(256, 3051, WSD_DECAY_FRAC).unwrap();
+    let s = LrSchedule::wsd(256, 3051, WSD_DECAY_FRAC).unwrap();
     let mut prev = f64::INFINITY;
     for step in 256..=3051 {
         let m = s.multiplier(step).unwrap();
@@ -99,7 +97,7 @@ fn wsd_is_flat_then_linear_and_never_below_the_floor() {
 /// decay values equal the warmup-10 rows above, which share `decay_start`).
 #[test]
 fn wsd_warmup_zero_runs_flat_then_decays() {
-    let s = WsdSchedule::new(0, 100, 0.2).unwrap();
+    let s = LrSchedule::wsd(0, 100, 0.2).unwrap();
     assert_eq!(s.warmup_steps(), 0);
     for (step, bits) in [
         (0u64, 0x3ff0000000000000u64),
@@ -114,7 +112,7 @@ fn wsd_warmup_zero_runs_flat_then_decays() {
     }
     // One total step, no warmup: the single step runs at the peak.
     assert_eq!(
-        WsdSchedule::new(0, 1, 0.0).unwrap().multiplier(0).unwrap(),
+        LrSchedule::wsd(0, 1, 0.0).unwrap().multiplier(0).unwrap(),
         1.0
     );
 }
@@ -124,8 +122,8 @@ fn wsd_refuses_bad_configs() {
     // ft-9c13f472 D3a: nanolab treats warmup 0 as no warmup
     // (`schedules.py:53-56`), so it is accepted; see
     // `wsd_warmup_zero_runs_flat_then_decays` for its values.
-    assert!(WsdSchedule::new(0, 100, 0.2).is_ok());
-    assert_range(WsdSchedule::new(10, 0, 0.2));
+    assert!(LrSchedule::wsd(0, 100, 0.2).is_ok());
+    assert_range(LrSchedule::wsd(10, 0, 0.2));
     for frac in [
         -0.1,
         1.5,
@@ -134,45 +132,50 @@ fn wsd_refuses_bad_configs() {
         -1e-300,
         1.0 + f64::EPSILON,
     ] {
-        assert_range(WsdSchedule::new(10, 100, frac));
+        assert_range(LrSchedule::wsd(10, 100, frac));
     }
-    assert_range(WsdSchedule::new(1 << 54, 1 << 55, 0.2));
-    assert_range(WsdSchedule::new(10, (1 << 53) + 1, 0.2));
-    assert!(WsdSchedule::new(10, 100, 0.0).is_ok());
-    assert!(WsdSchedule::new(10, 100, 1.0).is_ok());
+    assert_range(LrSchedule::wsd(1 << 54, 1 << 55, 0.2));
+    assert_range(LrSchedule::wsd(10, (1 << 53) + 1, 0.2));
+    assert!(LrSchedule::wsd(10, 100, 0.0).is_ok());
+    assert!(LrSchedule::wsd(10, 100, 1.0).is_ok());
 }
 
 /// Nanolab keeps decaying past `total` (below the floor, then negative);
 /// this schedule refuses those steps instead.
 #[test]
 fn wsd_refuses_steps_past_total_and_inexact_steps() {
-    let s = WsdSchedule::new(10, 100, 0.2).unwrap();
+    let s = LrSchedule::wsd(10, 100, 0.2).unwrap();
     assert!(s.multiplier(100).is_ok());
     assert_range(s.multiplier(101));
     assert_range(s.multiplier(u64::MAX));
-    let long = WsdSchedule::new(10, 1 << 53, 0.2).unwrap();
+    let long = LrSchedule::wsd(10, 1 << 53, 0.2).unwrap();
     assert!(long.multiplier((1 << 53) - 1).is_ok());
     assert_range(long.multiplier(1 << 53));
 }
 
 #[test]
 fn lr_schedule_dispatches_to_the_wrapped_schedule() {
-    let cosine = CosineSchedule::new(10, 100).unwrap();
-    let wsd = WsdSchedule::new(10, 100, 0.2).unwrap();
+    let cosine = LrSchedule::cosine(10, 100).unwrap();
+    let wsd = LrSchedule::wsd(10, 100, 0.2).unwrap();
+    let ref_cosine = ojas_core::schedule::CosineSchedule::new(10, 100).unwrap();
+    let ref_wsd = ojas_core::schedule::WsdSchedule::new(10, 100, 0.2).unwrap();
     for step in [0u64, 9, 10, 50, 80, 99, 100] {
         assert_eq!(
-            LrSchedule::from(cosine).multiplier(step).unwrap().to_bits(),
-            cosine.multiplier(step).unwrap().to_bits()
+            cosine.multiplier(step).unwrap().to_bits(),
+            ref_cosine.multiplier(step).unwrap().to_bits()
         );
         assert_eq!(
-            LrSchedule::from(wsd).multiplier(step).unwrap().to_bits(),
-            wsd.multiplier(step).unwrap().to_bits()
+            wsd.multiplier(step).unwrap().to_bits(),
+            ref_wsd.multiplier(step).unwrap().to_bits()
         );
     }
     // The cosine schedule clamps past `total`; WSD refuses.
-    assert!(LrSchedule::from(cosine).multiplier(150).is_ok());
-    assert_range(LrSchedule::from(wsd).multiplier(150));
-    assert_eq!(LrSchedule::from(wsd).warmup_steps(), 10);
-    assert_eq!(LrSchedule::from(wsd).total_steps(), 100);
-    assert_eq!(LrSchedule::from(cosine).total_steps(), 100);
+    assert_eq!(
+        cosine.multiplier(150).unwrap().to_bits(),
+        ref_cosine.multiplier(150).unwrap().to_bits()
+    );
+    assert_range(wsd.multiplier(150));
+    assert_eq!(wsd.warmup_steps(), 10);
+    assert_eq!(wsd.total_steps(), 100);
+    assert_eq!(cosine.total_steps(), 100);
 }

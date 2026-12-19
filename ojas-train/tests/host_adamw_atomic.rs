@@ -9,14 +9,14 @@
 //!   refusal is found before the provider steps, so the provider, every host entry, every host
 //!   step count and the optimizer step stay where the last good step left them.
 
-use ojas_train::lappi::mock::ToyProvider;
-use ojas_train::lappi::recipe::{OptimizerRecipe, BETA1, EPS, WEIGHT_DECAY};
-use ojas_train::lappi::run_control::{ConsumedPrefix, MonotonicClock, WallClockCap};
-use ojas_train::lappi::schedule::LrSchedule;
-use ojas_train::lappi::step::{AdamWConfig, ParamSpec, StepError, StepProvider};
-use ojas_train::lappi::trainer::{
-    train, BatchCounts, ConsumedBatch, Hooks, HostParams, LappiTrainConfig, MicroBatchPlan,
-    MicroLoss, Objective, SequenceWork, TrainError,
+use ojas_train::mock::ToyProvider;
+use ojas_train::recipe::{OptimizerRecipe, BETA1, EPS, WEIGHT_DECAY};
+use ojas_train::run_control::{ConsumedPrefix, MonotonicClock, WallClockCap};
+use ojas_train::schedule::LrSchedule;
+use ojas_train::step::{AdamWConfig, ParamSpec, StepError, StepProvider};
+use ojas_train::trainer::{
+    BatchCounts, ConsumedBatch, Hooks, HostParams, MicroBatchPlan, MicroLoss, NonFinitePolicy,
+    Objective, SequenceWork, TrainConfig, TrainError, Trainer,
 };
 
 const VOCAB: usize = 8;
@@ -275,8 +275,8 @@ impl Objective for HostObjective {
     }
 }
 
-fn config(steps: u64) -> LappiTrainConfig {
-    LappiTrainConfig {
+fn config(steps: u64) -> TrainConfig {
+    TrainConfig {
         schedule: LrSchedule::new(LR, steps, 1, LR / 10.0).expect("schedule"),
         cap: WallClockCap::new(3600.0).expect("cap"),
         grad_accum: 1,
@@ -284,6 +284,7 @@ fn config(steps: u64) -> LappiTrainConfig {
             lr: LR,
             beta2: BETA2,
             lower_layers: None,
+            matrix_lr: None,
         },
         // Large enough that the clip does not scale the planted 1e21 gradient back into range.
         max_grad_norm: 1e30,
@@ -292,6 +293,9 @@ fn config(steps: u64) -> LappiTrainConfig {
         seed: 7,
         checkpoint: None,
         eta: None,
+        on_nonfinite: NonFinitePolicy::Abort,
+        tokenizer_hash: [0u8; 32],
+        git_sha: [0u8; 20],
     }
 }
 
@@ -302,19 +306,18 @@ fn run(
     steps: u64,
     n_batches: u64,
 ) -> (Result<(), TrainError>, ToyProvider, HostObjective) {
-    let mut provider = toy();
+    let mut trainer = Trainer::new(toy(), config(steps));
     let mut objective = HostObjective::new(poison);
-    let r = train(
-        &mut provider,
-        &mut objective,
-        (0..n_batches).map(|i| Ok::<_, TrainError>(Batch(i))),
-        &config(steps),
-        &MonotonicClock::new(),
-        None,
-        &mut Hooks::default(),
-    )
-    .map(|_| ());
-    (r, provider, objective)
+    let r = trainer
+        .train(
+            &mut objective,
+            (0..n_batches).map(|i| Ok::<_, TrainError>(Batch(i))),
+            &MonotonicClock::new(),
+            None,
+            &mut Hooks::default(),
+        )
+        .map(|_| ());
+    (r, trainer.into_provider(), objective)
 }
 
 #[test]

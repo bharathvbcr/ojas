@@ -15,7 +15,8 @@ use ojas_train::lappi::run_control::{ConsumedPrefix, MonotonicClock, WallClockCa
 use ojas_train::lappi::schedule::LrSchedule;
 use ojas_train::lappi::step::BatchStepProvider;
 use ojas_train::lappi::trainer::{
-    CheckpointPolicy, ConsumedBatch, Hooks, LappiTrainConfig, ResumeState, TrainError,
+    CheckpointPolicy, ConsumedBatch, Hooks, LappiTrainConfig, NonFinitePolicy, ResumeState,
+    TrainError,
 };
 use ojas_train::{parameters_digest, train, ModelStep, ParamRegistry, TapeModelAdapter};
 
@@ -170,6 +171,7 @@ fn train_cfg(total_steps: u64, checkpoint: Option<CheckpointPolicy>) -> LappiTra
             lr: 1e-2,
             beta2: 0.999,
             lower_layers: None,
+            matrix_lr: None,
         },
         max_grad_norm: 1.0,
         epoch: 0,
@@ -177,6 +179,9 @@ fn train_cfg(total_steps: u64, checkpoint: Option<CheckpointPolicy>) -> LappiTra
         seed: 42,
         checkpoint,
         eta: None,
+        on_nonfinite: NonFinitePolicy::Abort,
+        tokenizer_hash: [0; 32],
+        git_sha: [0; 20],
     }
 }
 

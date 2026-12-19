@@ -5,16 +5,16 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use ojas_train::lappi::lm::{NextToken, WindowBatch};
-use ojas_train::lappi::mock::ToyProvider;
-use ojas_train::lappi::recipe::OptimizerRecipe;
-use ojas_train::lappi::run_control::{cursor_digest, MonotonicClock, WallClockCap};
-use ojas_train::lappi::schedule::LrSchedule;
-use ojas_train::lappi::step::{
+use ojas_train::lm::{NextToken, WindowBatch};
+use ojas_train::mock::ToyProvider;
+use ojas_train::recipe::OptimizerRecipe;
+use ojas_train::run_control::{cursor_digest, MonotonicClock, WallClockCap};
+use ojas_train::schedule::LrSchedule;
+use ojas_train::step::{
     AdamWConfig, BankMode, HiddenGrad, ParamSpec, SequenceJob, StepError, StepProvider,
 };
-use ojas_train::lappi::trainer::{
-    train, Hooks, LappiTrainConfig, Objective, ResumeState, TrainError,
+use ojas_train::trainer::{
+    Hooks, NonFinitePolicy, Objective, ResumeState, TrainConfig, TrainError, Trainer,
 };
 
 struct CountingBatches {
@@ -51,28 +51,27 @@ impl Iterator for CountingBatches {
     }
 }
 
-fn make_config(total_steps: u64, grad_accum: u32, seed: u64) -> LappiTrainConfig {
-    LappiTrainConfig {
+fn make_config(total_steps: u64, grad_accum: u32, seed: u64) -> TrainConfig {
+    TrainConfig {
         schedule: LrSchedule::new(1e-2, total_steps, 1, 1e-3).expect("schedule"),
         cap: WallClockCap::new(3600.0).expect("cap"),
         grad_accum,
-        optimizer: OptimizerRecipe {
-            lr: 1e-2,
-            beta2: 0.999,
-            lower_layers: None,
-        },
+        optimizer: OptimizerRecipe::adamw(1e-2),
         max_grad_norm: 1.0,
         epoch: 0,
         epochs: 1,
         seed,
         checkpoint: None,
         eta: None,
+        on_nonfinite: NonFinitePolicy::Abort,
+        tokenizer_hash: [0u8; 32],
+        git_sha: [0u8; 20],
     }
 }
 
 #[test]
 fn o1_resume_seeks_past_500_steps_without_replaying_prior_batches() {
-    use ojas_train::lappi::trainer::CheckpointPolicy;
+    use ojas_train::trainer::CheckpointPolicy;
 
     let base = std::env::temp_dir().join(format!(
         "ojas_o1_resume_test_{}_{}",
@@ -102,16 +101,15 @@ fn o1_resume_seeks_past_500_steps_without_replaying_prior_batches() {
     let first_batches: Vec<_> = (0..(resume_step * u64::from(grad_accum)))
         .map(CountingBatches::batch_at)
         .collect();
-    let first = train(
-        &mut provider,
-        &mut obj,
-        first_batches,
-        &cfg,
-        &MonotonicClock::new(),
-        None,
-        &mut Hooks::default(),
-    )
-    .expect("first 500 steps");
+    let first = Trainer::new(&mut provider, cfg)
+        .train(
+            &mut obj,
+            first_batches,
+            &MonotonicClock::new(),
+            None,
+            &mut Hooks::default(),
+        )
+        .expect("first 500 steps");
     assert_eq!(first.optimizer_steps, resume_step);
     let step_dir = first
         .final_checkpoint
@@ -147,16 +145,15 @@ fn o1_resume_seeks_past_500_steps_without_replaying_prior_batches() {
     let mut obj = NextToken::new(grad_accum)
         .expect("next_token")
         .with_shard_digest(shard_digest.clone());
-    let res = train(
-        &mut resume_provider,
-        &mut obj,
-        source,
-        &resume_cfg,
-        &MonotonicClock::new(),
-        Some(state.clone()),
-        &mut Hooks::default(),
-    )
-    .expect("resume from step 500");
+    let res = Trainer::new(&mut resume_provider, resume_cfg.clone())
+        .train(
+            &mut obj,
+            source,
+            &MonotonicClock::new(),
+            Some(state.clone()),
+            &mut Hooks::default(),
+        )
+        .expect("resume from step 500");
 
     assert_eq!(res.optimizer_steps, total_steps);
     assert_eq!(res.next_index, total_steps * u64::from(grad_accum));
@@ -181,16 +178,15 @@ fn o1_resume_seeks_past_500_steps_without_replaying_prior_batches() {
     let mut pre_obj = NextToken::new(grad_accum)
         .expect("next_token")
         .with_shard_digest(shard_digest.clone());
-    let pre_res = train(
-        &mut pre_provider,
-        &mut pre_obj,
-        pre_source,
-        &resume_cfg,
-        &MonotonicClock::new(),
-        Some(state.clone()),
-        &mut Hooks::default(),
-    )
-    .expect("resume from pre-positioned stream");
+    let pre_res = Trainer::new(&mut pre_provider, resume_cfg.clone())
+        .train(
+            &mut pre_obj,
+            pre_source,
+            &MonotonicClock::new(),
+            Some(state.clone()),
+            &mut Hooks::default(),
+        )
+        .expect("resume from pre-positioned stream");
     assert_eq!(pre_res.optimizer_steps, total_steps);
     assert_eq!(
         *pre_nth.borrow(),
@@ -212,21 +208,20 @@ fn o1_resume_seeks_past_500_steps_without_replaying_prior_batches() {
     let mut bad_obj = NextToken::new(grad_accum)
         .expect("next_token")
         .with_shard_digest("b".repeat(64));
-    let err = train(
-        &mut resume_provider,
-        &mut bad_obj,
-        CountingBatches {
-            cursor: 0,
-            total: total_steps * u64::from(grad_accum),
-            next_calls: Rc::new(RefCell::new(0)),
-            nth_calls: Rc::new(RefCell::new(0)),
-        },
-        &resume_cfg,
-        &MonotonicClock::new(),
-        Some(state.clone()),
-        &mut Hooks::default(),
-    )
-    .unwrap_err();
+    let err = Trainer::new(&mut resume_provider, resume_cfg.clone())
+        .train(
+            &mut bad_obj,
+            CountingBatches {
+                cursor: 0,
+                total: total_steps * u64::from(grad_accum),
+                next_calls: Rc::new(RefCell::new(0)),
+                nth_calls: Rc::new(RefCell::new(0)),
+            },
+            &MonotonicClock::new(),
+            Some(state.clone()),
+            &mut Hooks::default(),
+        )
+        .unwrap_err();
     assert!(
         err.to_string().contains("shard_digest"),
         "expected shard_digest mismatch error, got: {err}"
@@ -237,21 +232,20 @@ fn o1_resume_seeks_past_500_steps_without_replaying_prior_batches() {
     let mut ok_obj = NextToken::new(grad_accum)
         .expect("next_token")
         .with_shard_digest(shard_digest);
-    let err = train(
-        &mut resume_provider,
-        &mut ok_obj,
-        CountingBatches {
-            cursor: 0,
-            total: total_steps * u64::from(grad_accum),
-            next_calls: Rc::new(RefCell::new(0)),
-            nth_calls: Rc::new(RefCell::new(0)),
-        },
-        &bad_seed_cfg,
-        &MonotonicClock::new(),
-        Some(state),
-        &mut Hooks::default(),
-    )
-    .unwrap_err();
+    let err = Trainer::new(&mut resume_provider, bad_seed_cfg)
+        .train(
+            &mut ok_obj,
+            CountingBatches {
+                cursor: 0,
+                total: total_steps * u64::from(grad_accum),
+                next_calls: Rc::new(RefCell::new(0)),
+                nth_calls: Rc::new(RefCell::new(0)),
+            },
+            &MonotonicClock::new(),
+            Some(state),
+            &mut Hooks::default(),
+        )
+        .unwrap_err();
     assert!(
         err.to_string().contains("seed"),
         "expected seed mismatch error, got: {err}"
@@ -347,16 +341,15 @@ fn cross_accumulation_coalesces_single_sequence_windows_into_multi_row_passes() 
         max_rows: 1,
         batch_sizes: Rc::clone(&off_sizes),
     };
-    let off_res = train(
-        &mut off_provider,
-        &mut NextToken::new(grad_accum).expect("next_token"),
-        make_batches(),
-        &cfg,
-        &MonotonicClock::new(),
-        None,
-        &mut Hooks::default(),
-    )
-    .expect("off train");
+    let off_res = Trainer::new(&mut off_provider, cfg.clone())
+        .train(
+            &mut NextToken::new(grad_accum).expect("next_token"),
+            make_batches(),
+            &MonotonicClock::new(),
+            None,
+            &mut Hooks::default(),
+        )
+        .expect("off train");
     let off_params = off_provider.read_parameters().expect("off params");
 
     // Multi-row coalesced (batch_rows = 4).
@@ -366,16 +359,15 @@ fn cross_accumulation_coalesces_single_sequence_windows_into_multi_row_passes() 
         max_rows: 4,
         batch_sizes: Rc::clone(&auto_sizes),
     };
-    let auto_res = train(
-        &mut auto_provider,
-        &mut NextToken::new(grad_accum).expect("next_token"),
-        make_batches(),
-        &cfg,
-        &MonotonicClock::new(),
-        None,
-        &mut Hooks::default(),
-    )
-    .expect("auto train");
+    let auto_res = Trainer::new(&mut auto_provider, cfg)
+        .train(
+            &mut NextToken::new(grad_accum).expect("next_token"),
+            make_batches(),
+            &MonotonicClock::new(),
+            None,
+            &mut Hooks::default(),
+        )
+        .expect("auto train");
     let auto_params = auto_provider.read_parameters().expect("auto params");
 
     assert_eq!(*off_sizes.borrow(), vec![1, 1, 1, 1, 1, 1, 1, 1]);

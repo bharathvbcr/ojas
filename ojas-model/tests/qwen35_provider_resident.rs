@@ -29,7 +29,7 @@ use ojas_model::qwen35::{
     OpenConfig, TapeStepProvider, LORA_KINDS,
 };
 use ojas_model::ActivationCheckpoint;
-use ojas_train::lappi::step::{
+use ojas_train::step::{
     BankMode, CheckpointContext, RowTargets, SequenceJob, StepError, StepProvider,
 };
 use qwen35_common::lora::*;

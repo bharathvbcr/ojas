@@ -11,14 +11,15 @@ use common::{
 use ojas_core::{
     Autocast, AutocastMode, Backend, BackendCore, Budget, DataCursor, Numerics, OjasError, Tensor,
 };
-use ojas_cpu::{
-    CosineSchedule, CpuBackend, HybridOptimizer, HybridParam, LrSchedule, OptimGroup, WsdSchedule,
-};
+use ojas_cpu::{CpuBackend, HybridOptimizer, HybridParam};
 use ojas_data::Batch;
 use ojas_model::{
-    init_params, param_table, ModelSpec, MomentsRef, NonFinitePolicy, TrainConfig, TrainState,
-    Trainer, MODEL_FILE, NANOLAB_ADAM_LR, NANOLAB_MATRIX_LR, OPTIM_FILE, STATE_FILE,
+    gpt_train_config, gpt_trainer, init_params, param_table, resume_gpt_trainer, GptProviderConfig,
+    GptStepProvider, GptTrainerExt, ModelSpec, MomentsRef, NonFinitePolicy, TrainConfig,
+    TrainState, Trainer, MODEL_FILE, NANOLAB_ADAM_LR, NANOLAB_MATRIX_LR, OPTIM_FILE, STATE_FILE,
 };
+use ojas_train::recipe::OptimGroup;
+use ojas_train::schedule::LrSchedule;
 
 const SEQ: usize = 32;
 const BATCH: usize = 2;
@@ -27,18 +28,30 @@ fn exact(cap: u64) -> CpuBackend {
     CpuBackend::new(Budget::new(cap)).with_numerics(Numerics::Exact)
 }
 
+fn provider_config() -> GptProviderConfig {
+    GptProviderConfig::new(BATCH, SEQ)
+}
+
 fn config(accum: usize) -> TrainConfig {
-    let schedule = LrSchedule::from(CosineSchedule::new(2, 40).unwrap());
-    TrainConfig::nanolab(BATCH, SEQ, accum, 1337, schedule)
+    let schedule = LrSchedule::cosine(2, 40).unwrap();
+    gpt_train_config(accum, 1337, schedule)
 }
 
 fn host_params(seed: u64) -> Vec<Tensor> {
     init_params(&ModelSpec::tiny(), seed, &Budget::new(1 << 30)).unwrap()
 }
 
-fn trainer<B: Backend>(backend: B, cfg: TrainConfig) -> (TempBin, Trainer<B>) {
+fn trainer<B: Backend>(backend: B, cfg: TrainConfig) -> (TempBin, Trainer<GptStepProvider<B>>) {
+    trainer_with(backend, provider_config(), cfg)
+}
+
+fn trainer_with<B: Backend>(
+    backend: B,
+    pcfg: GptProviderConfig,
+    cfg: TrainConfig,
+) -> (TempBin, Trainer<GptStepProvider<B>>) {
     let (tmp, bin) = token_bin(20_000, 256);
-    let t = Trainer::new(backend, ModelSpec::tiny(), &host_params(5), bin, cfg).unwrap();
+    let t = gpt_trainer(backend, ModelSpec::tiny(), &host_params(5), bin, pcfg, cfg).unwrap();
     (tmp, t)
 }
 
@@ -79,9 +92,9 @@ fn g8_optimizer_phase_equals_hybrid_optimizer_bitwise_over_five_steps() {
     let trained: Vec<_> = table.iter().filter(|i| i.trains).collect();
     let frozen = "blocks.0.mixer.vr_lambda";
     let frozen_before = bits(t.backend(), t.param(frozen).unwrap());
-    let schedule = CosineSchedule::new(2, 40).unwrap();
+    let schedule = LrSchedule::cosine(2, 40).unwrap();
     for s in 0..5u64 {
-        let report = t.step().unwrap();
+        let report = t.step_sampled().unwrap();
         assert_eq!(report.step, s + 1);
         // A committed step moves the cursor past its K * B windows.
         let want = DataCursor {
@@ -142,11 +155,11 @@ fn g8_optimizer_phase_equals_hybrid_optimizer_bitwise_over_five_steps() {
 #[test]
 fn two_micro_batches_give_the_mean_gradient_and_mean_loss() {
     let cfg = TrainConfig {
-        grad_clip: 1e30,
+        max_grad_norm: 1e30,
         ..config(1)
     };
     let run = |batches: &[Batch]| {
-        let (_tmp, mut t) = trainer(Probe::new(exact(1 << 30)).recording(), cfg);
+        let (_tmp, mut t) = trainer(Probe::new(exact(1 << 30)).recording(), cfg.clone());
         let report = t.step_tokens(batches).unwrap();
         let grads: Vec<Vec<f32>> = t
             .backend()
@@ -182,13 +195,13 @@ fn g10_one_readback_per_step_on_a_resident_backend_and_cpu_bits() {
     let (_tmp_c, mut cpu) = trainer(exact(1 << 30), config(2));
     for _ in 0..4 {
         let before = dev.backend().budget().device_readbacks();
-        let report = dev.step().unwrap();
+        let report = dev.step_sampled().unwrap();
         let after = dev.backend().budget().device_readbacks();
         assert_eq!(after.0 - before.0, 1, "readbacks in one step");
         assert_eq!(after.1 - before.1, 4, "the one readback is the f32 loss");
         // The device path (seed broadcast on the device, resident params)
         // gives the CPU path's bits.
-        let host = cpu.step().unwrap();
+        let host = cpu.step_sampled().unwrap();
         assert_eq!(report.loss.to_bits(), host.loss.to_bits());
         assert_eq!(report.grad_norm.to_bits(), host.grad_norm.to_bits());
     }
@@ -197,18 +210,22 @@ fn g10_one_readback_per_step_on_a_resident_backend_and_cpu_bits() {
 
 // ------------------------------------------------------- failures, step 1-4
 
-fn assert_untouched<B: Backend>(t: &Trainer<B>, before: &Snapshot, err: &OjasError) {
+fn assert_untouched<B: Backend>(
+    t: &Trainer<GptStepProvider<B>>,
+    before: &Snapshot,
+    err: &OjasError,
+) {
     assert_eq!(&snapshot(t), before, "state changed after {err:?}");
     assert_eq!(t.state(), TrainState::Ready, "poisoned by {err:?}");
 }
 
 #[test]
 fn an_all_ignored_batch_is_non_finite_and_changes_nothing() {
-    let cfg = TrainConfig {
+    let pcfg = GptProviderConfig {
         ignore_index: Some(7),
-        ..config(1)
+        ..provider_config()
     };
-    let (_tmp, mut t) = trainer(exact(1 << 30), cfg);
+    let (_tmp, mut t) = trainer_with(exact(1 << 30), pcfg, config(1));
     let before = snapshot(&t);
     let mut bad = batch(1);
     bad.y.iter_mut().for_each(|v| *v = 7);
@@ -231,14 +248,14 @@ fn injected_faults_before_the_optimizer_change_nothing() {
     ];
     for (op, nth, fault) in cases {
         let (_tmp, mut t) = trainer(Probe::new(exact(1 << 30)), config(2));
-        t.step().unwrap();
+        t.step_sampled().unwrap();
         let before = snapshot(&t);
         t.backend().fail(op, nth, fault);
-        let err = t.step().unwrap_err();
+        let err = t.step_sampled().unwrap_err();
         assert_untouched(&t, &before, &err);
         t.backend().clear_fault();
         // The same batches run cleanly afterwards.
-        t.step().unwrap();
+        t.step_sampled().unwrap();
         assert_eq!(t.step_count(), 2, "{op}");
     }
 }
@@ -252,11 +269,11 @@ fn a_real_capacity_refusal_changes_nothing() {
     // Leave 64 KiB: the parameters and moments fit, a step does not.
     let ballast = budget.try_reserve(cap - live - (64 << 10)).unwrap();
     let before = snapshot(&t);
-    let err = t.step().unwrap_err();
+    let err = t.step_sampled().unwrap_err();
     assert!(matches!(err, OjasError::CapacityExceeded { .. }), "{err:?}");
     assert_untouched(&t, &before, &err);
     drop(ballast);
-    t.step().unwrap();
+    t.step_sampled().unwrap();
 }
 
 #[test]
@@ -272,7 +289,7 @@ fn skip_batch_advances_the_cursor_and_abort_keeps_it() {
         let (_tmp, mut t) = trainer(Probe::new(exact(1 << 30)), cfg);
         let start = t.cursor();
         t.backend().fail("linear_forward", 2, Fault::NanOutput);
-        let err = t.step().unwrap_err();
+        let err = t.step_sampled().unwrap_err();
         assert!(matches!(err, OjasError::NonFinite { .. }), "{err:?}");
         assert_eq!(t.step_count(), 0);
         assert_eq!(t.cursor() != start, moves, "{policy:?}");
@@ -282,7 +299,7 @@ fn skip_batch_advances_the_cursor_and_abort_keeps_it() {
         // A fault of another kind never skips.
         t.backend().fail("accumulate_grad", 0, Fault::Backend);
         let here = t.cursor();
-        t.step().unwrap_err();
+        t.step_sampled().unwrap_err();
         assert_eq!(t.cursor(), here);
     }
 }
@@ -290,18 +307,18 @@ fn skip_batch_advances_the_cursor_and_abort_keeps_it() {
 #[test]
 fn a_schedule_refusal_comes_before_any_work() {
     let cfg = TrainConfig {
-        schedule: LrSchedule::from(WsdSchedule::new(1, 3, 0.2).unwrap()),
+        schedule: LrSchedule::wsd(1, 3, 0.2).unwrap(),
         ..config(1)
     };
     let (_tmp, mut t) = trainer(Probe::new(exact(1 << 30)), cfg);
     // Steps 0..=3 are inside the 3-step WSD schedule (step == total is its
     // last point); step 4 is past it.
     for _ in 0..4 {
-        t.step().unwrap();
+        t.step_sampled().unwrap();
     }
     let before = snapshot(&t);
     let forwards = t.backend().count("embedding_forward");
-    let err = t.step().unwrap_err();
+    let err = t.step_sampled().unwrap_err();
     assert!(matches!(err, OjasError::OutOfRange { .. }), "{err:?}");
     assert_eq!(
         t.backend().count("embedding_forward"),
@@ -323,16 +340,16 @@ fn an_optimizer_or_sync_fault_poisons_and_later_steps_refuse() {
     ] {
         let (_tmp, mut t) = trainer(Probe::new(exact(1 << 30)), config(1));
         assert_eq!(t.poison_cause(), None, "{op}");
-        t.step().unwrap();
+        t.step_sampled().unwrap();
         let cursor = t.cursor();
         t.backend().fail(op, nth, Fault::Backend);
-        let err = t.step().unwrap_err();
+        let err = t.step_sampled().unwrap_err();
         assert_eq!(t.state(), TrainState::Poisoned, "{op}");
         assert_eq!(t.poison_cause(), Some(err.to_string().as_str()), "{op}");
         assert_eq!(t.step_count(), 1, "{op}");
         assert_eq!(t.cursor(), cursor, "{op}");
         t.backend().clear_fault();
-        assert!(matches!(t.step(), Err(OjasError::Poisoned)), "{op}");
+        assert!(matches!(t.step_sampled(), Err(OjasError::Poisoned)), "{op}");
         // The first poisoning cause is preserved across subsequent refused calls.
         assert_eq!(t.poison_cause(), Some(err.to_string().as_str()), "{op}");
         assert!(
@@ -353,10 +370,10 @@ fn an_optimizer_or_sync_fault_poisons_and_later_steps_refuse() {
 fn optimizer_scratch_taken_after_the_gradients_refuses_before_any_update() {
     for room in [0u64, 1, 4096] {
         let (_tmp, mut t) = trainer(Probe::new(exact(1 << 30)), config(1));
-        t.step().unwrap();
+        t.step_sampled().unwrap();
         let before = snapshot(&t);
         t.backend().squeeze_after_clip(0, room);
-        let err = t.step().unwrap_err();
+        let err = t.step_sampled().unwrap_err();
         assert!(
             matches!(err, OjasError::CapacityExceeded { .. }),
             "room {room}: {err:?}"
@@ -364,7 +381,12 @@ fn optimizer_scratch_taken_after_the_gradients_refuses_before_any_update() {
         assert_untouched(&t, &before, &err);
         // No optimizer call of the refused step ran: only step 1's.
         let adam = adam_calls_per_step(&t);
-        let muon = t.params().filter(|(info, _)| info.trains).count() - adam;
+        let muon = t
+            .provider()
+            .params()
+            .filter(|(info, _)| info.trains)
+            .count()
+            - adam;
         assert_eq!(t.backend().count("adamw_step"), adam, "room {room}");
         assert_eq!(t.backend().count("muon_ns5_step"), muon, "room {room}");
         let dir = std::env::temp_dir().join(format!("ojas-squeeze-{}-{room}", std::process::id()));
@@ -373,14 +395,15 @@ fn optimizer_scratch_taken_after_the_gradients_refuses_before_any_update() {
             .expect("a refused step leaves the trainer saveable");
         std::fs::remove_dir_all(&dir).unwrap();
         t.backend().release();
-        t.step().unwrap();
+        t.step_sampled().unwrap();
         assert_eq!(t.step_count(), 2);
     }
 }
 
 /// AdamW calls of one completed step (the trainer's AdamW slots).
-fn adam_calls_per_step<B: Backend>(t: &Trainer<B>) -> usize {
-    t.params()
+fn adam_calls_per_step<B: Backend>(t: &Trainer<GptStepProvider<B>>) -> usize {
+    t.provider()
+        .params()
         .filter(|(info, _)| info.trains && info.group != OptimGroup::MuonMatrix)
         .count()
 }
@@ -399,7 +422,7 @@ fn a_capacity_sweep_refuses_up_front_and_never_poisons() {
         let budget = t.backend().budget().clone();
         budget.reset_peak();
         for _ in 0..3 {
-            t.step().unwrap();
+            t.step_sampled().unwrap();
         }
         budget.peak_bytes()
     };
@@ -413,11 +436,12 @@ fn a_capacity_sweep_refuses_up_front_and_never_poisons() {
     for i in 0..=points {
         let cap = lo + (hi - lo) * i / points;
         let (_tmp, bin) = token_bin(20_000, 256);
-        let opened = Trainer::new(
+        let opened = gpt_trainer(
             exact(cap),
             ModelSpec::tiny(),
             &host_params(5),
             bin,
+            provider_config(),
             config(2),
         );
         let mut t = match opened {
@@ -435,7 +459,7 @@ fn a_capacity_sweep_refuses_up_front_and_never_poisons() {
         let mut done = 0;
         for _ in 0..3 {
             let before = snapshot(&t);
-            match t.step() {
+            match t.step_sampled() {
                 Ok(_) => done += 1,
                 Err(err) => {
                     assert!(
@@ -473,27 +497,59 @@ fn construction_and_step_tokens_refuse_bad_input() {
     let spec = ModelSpec::tiny();
     let mut params = host_params(5);
     params.pop();
-    assert!(Trainer::new(exact(1 << 30), spec, &params, bin, config(1)).is_err());
+    assert!(gpt_trainer(
+        exact(1 << 30),
+        spec,
+        &params,
+        bin,
+        provider_config(),
+        config(1)
+    )
+    .is_err());
     let (_tmp, bin) = token_bin(20_000, 256);
     let mut params = host_params(5);
     params.swap(1, 2);
-    assert!(Trainer::new(exact(1 << 30), spec, &params, bin, config(1)).is_err());
+    assert!(gpt_trainer(
+        exact(1 << 30),
+        spec,
+        &params,
+        bin,
+        provider_config(),
+        config(1)
+    )
+    .is_err());
     let (_tmp, bin) = token_bin(20_000, 256);
     let zero = TrainConfig {
-        accum: 0,
+        grad_accum: 0,
         ..config(1)
     };
-    assert!(Trainer::new(exact(1 << 30), spec, &host_params(5), bin, zero).is_err());
+    assert!(gpt_trainer(
+        exact(1 << 30),
+        spec,
+        &host_params(5),
+        bin,
+        provider_config(),
+        zero
+    )
+    .is_err());
     let (_tmp, bin) = token_bin(20, 256);
-    assert!(Trainer::new(exact(1 << 30), spec, &host_params(5), bin, config(1)).is_err());
+    assert!(gpt_trainer(
+        exact(1 << 30),
+        spec,
+        &host_params(5),
+        bin,
+        provider_config(),
+        config(1)
+    )
+    .is_err());
     // T = 64 fits the bin but not the tiny spec's max_seq of 32.
     let (_tmp, bin) = token_bin(20_000, 256);
-    let long = TrainConfig {
+    let long = GptProviderConfig {
         seq_len: 64,
-        ..config(1)
+        ..provider_config()
     };
     assert!(matches!(
-        Trainer::new(exact(1 << 30), spec, &host_params(5), bin, long),
+        gpt_trainer(exact(1 << 30), spec, &host_params(5), bin, long, config(1)),
         Err(OjasError::Shape { .. })
     ));
     // Grouped-query attention is a training spec: the trainer opens.
@@ -503,7 +559,15 @@ fn construction_and_step_tokens_refuse_bad_input() {
         ..spec
     };
     let gqa_params = init_params(&gqa, 5, &Budget::new(1 << 30)).unwrap();
-    assert!(Trainer::new(exact(1 << 30), gqa, &gqa_params, bin, config(1)).is_ok());
+    assert!(gpt_trainer(
+        exact(1 << 30),
+        gqa,
+        &gqa_params,
+        bin,
+        provider_config(),
+        config(1)
+    )
+    .is_ok());
 
     let (_tmp, mut t) = trainer(exact(1 << 30), config(1));
     let before = snapshot(&t);
@@ -529,25 +593,32 @@ fn construction_and_step_tokens_refuse_bad_input() {
 fn a_zero_grad_clip_is_refused_at_validation() {
     for grad_clip in [0.0f32, -0.0] {
         let cfg = TrainConfig {
-            grad_clip,
+            max_grad_norm: f64::from(grad_clip),
             ..config(1)
         };
-        let err = cfg.validate().unwrap_err();
+        let err = provider_config().validate(&cfg).unwrap_err();
         assert!(
             matches!(&err, OjasError::OutOfRange { detail, .. } if detail.contains("zeroes")),
             "{err:?}"
         );
         let (_tmp, bin) = token_bin(20_000, 256);
         assert!(matches!(
-            Trainer::new(exact(1 << 30), ModelSpec::tiny(), &host_params(5), bin, cfg),
+            gpt_trainer(
+                exact(1 << 30),
+                ModelSpec::tiny(),
+                &host_params(5),
+                bin,
+                provider_config(),
+                cfg
+            ),
             Err(OjasError::OutOfRange { .. })
         ));
     }
     let tiny = TrainConfig {
-        grad_clip: f32::MIN_POSITIVE,
+        max_grad_norm: f64::from(f32::MIN_POSITIVE),
         ..config(1)
     };
-    tiny.validate().unwrap();
+    provider_config().validate(&tiny).unwrap();
 }
 
 #[test]
@@ -558,9 +629,17 @@ fn the_callers_parameters_are_never_written() {
         .map(|t| common::f32_bits(&t.to_f32_vec().unwrap()))
         .collect();
     let (_tmp, bin) = token_bin(20_000, 256);
-    let mut t = Trainer::new(exact(1 << 30), ModelSpec::tiny(), &params, bin, config(1)).unwrap();
-    t.step().unwrap();
-    t.step().unwrap();
+    let mut t = gpt_trainer(
+        exact(1 << 30),
+        ModelSpec::tiny(),
+        &params,
+        bin,
+        provider_config(),
+        config(1),
+    )
+    .unwrap();
+    t.step_sampled().unwrap();
+    t.step_sampled().unwrap();
     for (p, w) in params.iter().zip(&want) {
         assert_eq!(&common::f32_bits(&p.to_f32_vec().unwrap()), w);
     }
@@ -577,7 +656,7 @@ fn forty_steps_cut_the_loss_by_more_than_one_nat() {
     let (_tmp, mut t) = trainer(exact(1 << 30), config(2));
     let mut losses = Vec::new();
     for _ in 0..40 {
-        let r = t.step().unwrap();
+        let r = t.step_sampled().unwrap();
         assert!(r.loss.is_finite() && r.grad_norm.is_finite());
         losses.push(r.loss);
     }
@@ -601,21 +680,31 @@ fn one_batch() -> [Batch; 1] {
 #[test]
 fn autocast_off_matches_a_raw_backend_bit_for_bit() {
     let params = host_params(5);
+    let pcfg = provider_config();
     let cfg = config(1);
     let batches = one_batch();
     let (_tmp_raw, bin_raw) = token_bin(20_000, 256);
     let (_tmp_wrap, bin_wrap) = token_bin(20_000, 256);
-    let mut raw = Trainer::new(exact(1 << 30), ModelSpec::tiny(), &params, bin_raw, cfg).unwrap();
-    let mut wrapped = Trainer::new(
+    let mut raw = gpt_trainer(
+        exact(1 << 30),
+        ModelSpec::tiny(),
+        &params,
+        bin_raw,
+        pcfg,
+        cfg.clone(),
+    )
+    .unwrap();
+    let mut wrapped = gpt_trainer(
         Autocast::new(exact(1 << 30)),
         ModelSpec::tiny(),
         &params,
         bin_wrap,
-        cfg,
+        pcfg,
+        cfg.clone(),
     )
     .unwrap();
     assert_eq!(raw.run_id(), wrapped.run_id());
-    assert!(!cfg.to_json().contains("autocast"));
+    assert!(!pcfg.to_json(&cfg).contains("autocast"));
     for _ in 0..2 {
         let a = raw.step_tokens(&batches).unwrap();
         let b = wrapped.step_tokens(&batches).unwrap();
@@ -630,28 +719,31 @@ fn autocast_off_matches_a_raw_backend_bit_for_bit() {
 fn autocast_bf16_is_finite_and_moves_a_parameter() {
     let params = host_params(5);
     let batches = one_batch();
-    let off = config(1);
-    let bf16 = TrainConfig {
+    let cfg = config(1);
+    let off = provider_config();
+    let bf16 = GptProviderConfig {
         autocast: AutocastMode::Bf16,
         ..off
     };
-    assert_ne!(off.to_json(), bf16.to_json());
+    assert_ne!(off.to_json(&cfg), bf16.to_json(&cfg));
     let (_tmp_off, bin_off) = token_bin(20_000, 256);
     let (_tmp_bf, bin_bf) = token_bin(20_000, 256);
-    let mut plain = Trainer::new(
+    let mut plain = gpt_trainer(
         Autocast::new(exact(1 << 30)),
         ModelSpec::tiny(),
         &params,
         bin_off,
         off,
+        cfg.clone(),
     )
     .unwrap();
-    let mut lowered = Trainer::new(
+    let mut lowered = gpt_trainer(
         Autocast::new(exact(1 << 30)),
         ModelSpec::tiny(),
         &params,
         bin_bf,
         bf16,
+        cfg,
     )
     .unwrap();
     assert_ne!(plain.run_id(), lowered.run_id());
@@ -672,17 +764,18 @@ fn autocast_bf16_is_finite_and_moves_a_parameter() {
 fn autocast_fp8_advances_delayed_scaling_every_step() {
     let params = host_params(5);
     let batches = one_batch();
-    let fp8 = TrainConfig {
+    let fp8 = GptProviderConfig {
         autocast: AutocastMode::Fp8,
-        ..config(2)
+        ..provider_config()
     };
     let (_tmp, bin) = token_bin(20_000, 256);
-    let mut t = Trainer::new(
+    let mut t = gpt_trainer(
         Autocast::new(exact(1 << 30)),
         ModelSpec::tiny(),
         &params,
         bin,
         fp8,
+        config(2),
     )
     .unwrap();
     assert_eq!(
@@ -708,11 +801,11 @@ fn autocast_fp8_advances_delayed_scaling_every_step() {
 /// A raw backend has no region. The step refuses and the trainer stays Ready.
 #[test]
 fn autocast_bf16_on_a_raw_backend_refuses_and_stays_ready() {
-    let cfg = TrainConfig {
+    let pcfg = GptProviderConfig {
         autocast: AutocastMode::Bf16,
-        ..config(1)
+        ..provider_config()
     };
-    let (_tmp, mut t) = trainer(exact(1 << 30), cfg);
+    let (_tmp, mut t) = trainer_with(exact(1 << 30), pcfg, config(1));
     let before = snapshot(&t);
     let err = t.step_tokens(&one_batch()).unwrap_err();
     assert!(
@@ -740,10 +833,12 @@ fn host_words(tensor: &Tensor) -> Vec<u32> {
 }
 
 #[allow(clippy::type_complexity)]
-fn host_state<B: Backend>(t: &Trainer<B>) -> (Vec<Vec<u32>>, Vec<Vec<Vec<u32>>>, u64, DataCursor) {
+fn host_state<B: Backend>(
+    t: &Trainer<GptStepProvider<B>>,
+) -> (Vec<Vec<u32>>, Vec<Vec<Vec<u32>>>, u64, DataCursor) {
     let mut params = Vec::new();
     let mut moments = Vec::new();
-    for (info, value) in t.params() {
+    for (info, value) in t.provider().params() {
         params.push(host_words(value));
         moments.push(match t.moments(&info.name).unwrap() {
             MomentsRef::Muon { momentum } => vec![host_words(momentum)],
@@ -757,11 +852,11 @@ fn host_state<B: Backend>(t: &Trainer<B>) -> (Vec<Vec<u32>>, Vec<Vec<Vec<u32>>>,
 /// A poisoned autocast wrapper fails the step and the next one. The trainer stays Ready.
 #[test]
 fn a_poisoned_autocast_leaves_the_trainer_ready() {
-    let cfg = TrainConfig {
+    let pcfg = GptProviderConfig {
         autocast: AutocastMode::Bf16,
-        ..config(1)
+        ..provider_config()
     };
-    let (_tmp, mut t) = trainer(Probe::new(Autocast::new(exact(1 << 30))), cfg);
+    let (_tmp, mut t) = trainer_with(Probe::new(Autocast::new(exact(1 << 30))), pcfg, config(1));
     let before = host_state(&t);
     t.backend().fail("autocast_region", 0, Fault::Poisoned);
     let err = t.step_tokens(&one_batch()).unwrap_err();
@@ -823,12 +918,16 @@ fn joined(a: &Batch, b: &Batch) -> Batch {
 
 /// One clip-free step on `batches`: the report, and the gradient of every
 /// trainable slot as the optimizer received it.
-fn recorded_step(cfg: TrainConfig, batches: &[Batch]) -> (ojas_model::StepReport, Vec<Vec<f32>>) {
+fn recorded_step(
+    pcfg: GptProviderConfig,
+    cfg: TrainConfig,
+    batches: &[Batch],
+) -> (ojas_model::StepReport, Vec<Vec<f32>>) {
     let cfg = TrainConfig {
-        grad_clip: 1e30,
+        max_grad_norm: 1e30,
         ..cfg
     };
-    let (_tmp, mut t) = trainer(Probe::new(exact(1 << 30)).recording(), cfg);
+    let (_tmp, mut t) = trainer_with(Probe::new(exact(1 << 30)).recording(), pcfg, cfg);
     let report = t.step_tokens(batches).unwrap();
     let grads = t
         .backend()
@@ -872,14 +971,14 @@ fn assert_loss_close(got: f32, want: f32) {
 fn uneven_micro_batches_weight_tokens_equally() {
     let (a, b) = (rows_batch(8, 1), rows_batch(1, 2));
     let whole = joined(&a, &b);
-    let (r, g) = recorded_step(config(1), &[a, b]);
-    let (r_whole, g_whole) = recorded_step(config(1), &[whole]);
+    let (r, g) = recorded_step(provider_config(), config(1), &[a, b]);
+    let (r_whole, g_whole) = recorded_step(provider_config(), config(1), &[whole]);
     assert_eq!(r.tokens, 9 * SEQ as u64);
     assert_loss_close(r.loss, r_whole.loss);
     assert_grads_close(&g, &g_whole);
     // And not the per-batch mean the old seed formed.
-    let (r8, _) = recorded_step(config(1), &[rows_batch(8, 1)]);
-    let (r1, _) = recorded_step(config(1), &[rows_batch(1, 2)]);
+    let (r8, _) = recorded_step(provider_config(), config(1), &[rows_batch(8, 1)]);
+    let (r1, _) = recorded_step(provider_config(), config(1), &[rows_batch(1, 2)]);
     let per_batch = (r8.loss + r1.loss) / 2.0;
     assert!(
         (r.loss - per_batch).abs() > 1e-6 || (r8.loss - r1.loss).abs() < 1e-6,
@@ -891,9 +990,9 @@ fn uneven_micro_batches_weight_tokens_equally() {
 /// 64 targets), weights 1/3 and 2/3.
 #[test]
 fn ignored_targets_weight_by_valid_share() {
-    let cfg = TrainConfig {
+    let pcfg = GptProviderConfig {
         ignore_index: Some(7),
-        ..config(1)
+        ..provider_config()
     };
     let mut a = rows_batch(2, 1);
     a.y[..SEQ].iter_mut().for_each(|v| *v = 7);
@@ -907,8 +1006,8 @@ fn ignored_targets_weight_by_valid_share() {
         .filter(|v| **v == 7)
         .for_each(|v| *v = 8);
     let whole = joined(&a, &b);
-    let (r, g) = recorded_step(cfg, &[a, b]);
-    let (r_whole, g_whole) = recorded_step(cfg, &[whole]);
+    let (r, g) = recorded_step(pcfg, config(1), &[a, b]);
+    let (r_whole, g_whole) = recorded_step(pcfg, config(1), &[whole]);
     assert_loss_close(r.loss, r_whole.loss);
     assert_grads_close(&g, &g_whole);
 }
@@ -918,22 +1017,23 @@ fn ignored_targets_weight_by_valid_share() {
 /// Before, it failed the whole step with `NonFinite`.
 #[test]
 fn an_all_ignored_micro_batch_contributes_nothing() {
-    let cfg = TrainConfig {
+    let pcfg = GptProviderConfig {
         ignore_index: Some(7),
-        ..config(1)
+        ..provider_config()
     };
+    let cfg = config(1);
     let mut ignored = batch(2);
     ignored.y.iter_mut().for_each(|v| *v = 7);
     let mut valid = batch(1);
     valid.y.iter_mut().filter(|v| **v == 7).for_each(|v| *v = 8);
-    let (_t0, mut alone) = trainer(Probe::new(exact(1 << 30)), cfg);
+    let (_t0, mut alone) = trainer_with(Probe::new(exact(1 << 30)), pcfg, cfg.clone());
     let want = alone.step_tokens(std::slice::from_ref(&valid)).unwrap();
     for order in [
         vec![valid.clone(), ignored.clone()],
         vec![ignored.clone(), valid.clone()],
         vec![ignored.clone(), valid.clone(), ignored.clone()],
     ] {
-        let (_t1, mut t) = trainer(Probe::new(exact(1 << 30)), cfg);
+        let (_t1, mut t) = trainer_with(Probe::new(exact(1 << 30)), pcfg, cfg.clone());
         let report = t.step_tokens(&order).unwrap();
         assert_eq!(report.loss.to_bits(), want.loss.to_bits());
         assert_eq!(report.grad_norm.to_bits(), want.grad_norm.to_bits());
@@ -948,11 +1048,11 @@ fn an_all_ignored_micro_batch_contributes_nothing() {
 /// embedding would have: the step fails with `OutOfRange` and changes nothing.
 #[test]
 fn a_skipped_batch_still_refuses_an_out_of_vocab_id() {
-    let cfg = TrainConfig {
+    let pcfg = GptProviderConfig {
         ignore_index: Some(7),
-        ..config(1)
+        ..provider_config()
     };
-    let (_tmp, mut t) = trainer(Probe::new(exact(1 << 30)), cfg);
+    let (_tmp, mut t) = trainer_with(Probe::new(exact(1 << 30)), pcfg, config(1));
     let before = snapshot(&t);
     let mut ignored = batch(2);
     ignored.y.iter_mut().for_each(|v| *v = 7);
@@ -966,11 +1066,11 @@ fn a_skipped_batch_still_refuses_an_out_of_vocab_id() {
 /// micro-batches it has.
 #[test]
 fn a_step_of_only_ignored_micro_batches_is_non_finite() {
-    let cfg = TrainConfig {
+    let pcfg = GptProviderConfig {
         ignore_index: Some(7),
-        ..config(1)
+        ..provider_config()
     };
-    let (_tmp, mut t) = trainer(Probe::new(exact(1 << 30)), cfg);
+    let (_tmp, mut t) = trainer_with(Probe::new(exact(1 << 30)), pcfg, config(1));
     let before = snapshot(&t);
     let mut ignored = batch(1);
     ignored.y.iter_mut().for_each(|v| *v = 7);
@@ -985,11 +1085,11 @@ fn a_step_of_only_ignored_micro_batches_is_non_finite() {
 /// `SkipBatch` would skip (and count) while advancing the cursor.
 #[test]
 fn an_all_ignored_step_with_an_out_of_vocab_id_is_out_of_range() {
-    let cfg = TrainConfig {
+    let pcfg = GptProviderConfig {
         ignore_index: Some(7),
-        ..config(1)
+        ..provider_config()
     };
-    let (_tmp, mut t) = trainer(Probe::new(exact(1 << 30)), cfg);
+    let (_tmp, mut t) = trainer_with(Probe::new(exact(1 << 30)), pcfg, config(1));
     let before = snapshot(&t);
     let mut ignored = batch(1);
     ignored.y.fill(7);
@@ -1012,7 +1112,7 @@ fn a_huge_grad_clip_clips_nothing_and_inf_is_refused_naming_torch() {
     // on the code before the fix.
     let step_on = |grad_clip: f32, b: &Batch| {
         let cfg = TrainConfig {
-            grad_clip,
+            max_grad_norm: f64::from(grad_clip),
             ..config(1)
         };
         let (_tmp, mut t) = trainer(exact(1 << 30), cfg);
@@ -1036,10 +1136,10 @@ fn a_huge_grad_clip_clips_nothing_and_inf_is_refused_naming_torch() {
     assert_eq!(report.grad_norm.to_bits(), clip_off.grad_norm.to_bits());
     assert_eq!(state, state_off);
     let inf = TrainConfig {
-        grad_clip: f32::INFINITY,
+        max_grad_norm: f64::INFINITY,
         ..config(1)
     };
-    match inf.validate().unwrap_err() {
+    match provider_config().validate(&inf).unwrap_err() {
         OjasError::OutOfRange { detail, .. } => {
             assert!(
                 detail.contains("torch") && detail.contains("f32::MAX"),
@@ -1054,12 +1154,12 @@ fn a_huge_grad_clip_clips_nothing_and_inf_is_refused_naming_torch() {
 /// nanolab's `_warmup_mult` does.
 #[test]
 fn warmup_zero_trains_at_the_peak_from_step_zero() {
-    let schedule = LrSchedule::from(CosineSchedule::new(0, 40).unwrap());
-    let cfg = TrainConfig::nanolab(BATCH, SEQ, 1, 1337, schedule);
+    let schedule = LrSchedule::cosine(0, 40).unwrap();
+    let cfg = gpt_train_config(1, 1337, schedule);
     let (_tmp, mut t) = trainer(exact(1 << 30), cfg);
-    let first = t.step().unwrap();
+    let first = t.step_sampled().unwrap();
     assert_eq!(first.lr_multiplier, 1.0);
-    let second = t.step().unwrap();
+    let second = t.step_sampled().unwrap();
     // nanolab's own `CosineSchedule` (warmup_steps=0, total 40, lr 1.0) at
     // step 1: 0.9986128001799076.
     assert_eq!(second.lr_multiplier.to_bits(), 0x3feff4a2d4c4784f);
@@ -1078,7 +1178,7 @@ fn skip_config() -> TrainConfig {
 }
 
 /// Fail the first `linear_forward` of the next step with a NaN.
-fn poison_next_step(t: &Trainer<Probe<CpuBackend>>) {
+fn poison_next_step(t: &Trainer<GptStepProvider<Probe<CpuBackend>>>) {
     t.backend().fail("linear_forward", 0, Fault::NanOutput);
 }
 
@@ -1088,7 +1188,7 @@ fn skip_batch_stops_skipping_after_eight_in_a_row() {
     for n in 1..=MAX_SKIPS {
         let before = t.cursor();
         poison_next_step(&t);
-        let err = t.step().unwrap_err();
+        let err = t.step_sampled().unwrap_err();
         assert!(
             matches!(err, OjasError::NonFinite { .. }),
             "skip {n}: {err:?}"
@@ -1102,7 +1202,7 @@ fn skip_batch_stops_skipping_after_eight_in_a_row() {
     // The ninth in a row is the distinct error, with the cursor kept.
     let kept = t.cursor();
     poison_next_step(&t);
-    let err = t.step().unwrap_err();
+    let err = t.step_sampled().unwrap_err();
     match &err {
         OjasError::OutOfRange { op, detail } => {
             assert_eq!(*op, "Trainer::step");
@@ -1115,10 +1215,10 @@ fn skip_batch_stops_skipping_after_eight_in_a_row() {
     assert_eq!(t.state(), TrainState::Ready);
     // A clean step runs (and clears the count: a later fault skips again).
     t.backend().clear_fault();
-    t.step().unwrap();
+    t.step_sampled().unwrap();
     assert_eq!(t.step_count(), 1);
     poison_next_step(&t);
-    let err = t.step().unwrap_err();
+    let err = t.step_sampled().unwrap_err();
     assert!(matches!(err, OjasError::NonFinite { .. }), "{err:?}");
 }
 
@@ -1128,14 +1228,14 @@ fn a_committed_step_resets_the_skip_count() {
     for round in 0..3 {
         for n in 0..MAX_SKIPS {
             poison_next_step(&t);
-            let err = t.step().unwrap_err();
+            let err = t.step_sampled().unwrap_err();
             assert!(
                 matches!(err, OjasError::NonFinite { .. }),
                 "round {round} skip {n}: {err:?}"
             );
         }
         t.backend().clear_fault();
-        t.step().unwrap();
+        t.step_sampled().unwrap();
     }
     assert_eq!(t.step_count(), 3);
 }
@@ -1146,12 +1246,15 @@ fn a_step_tokens_commit_clears_the_skip_count() {
     let (_tmp, mut t) = trainer(Probe::new(exact(1 << 30)), skip_config());
     for _ in 0..MAX_SKIPS {
         poison_next_step(&t);
-        assert!(matches!(t.step().unwrap_err(), OjasError::NonFinite { .. }));
+        assert!(matches!(
+            t.step_sampled().unwrap_err(),
+            OjasError::NonFinite { .. }
+        ));
     }
     t.backend().clear_fault();
     t.step_tokens(&[batch(1)]).unwrap();
     poison_next_step(&t);
-    let err = t.step().unwrap_err();
+    let err = t.step_sampled().unwrap_err();
     assert!(matches!(err, OjasError::NonFinite { .. }), "{err:?}");
 }
 
@@ -1163,7 +1266,7 @@ fn abort_never_escalates() {
     let start = t.cursor();
     for _ in 0..MAX_SKIPS + 3 {
         poison_next_step(&t);
-        let err = t.step().unwrap_err();
+        let err = t.step_sampled().unwrap_err();
         assert!(matches!(err, OjasError::NonFinite { .. }), "{err:?}");
         assert_eq!(t.cursor(), start);
     }
@@ -1181,7 +1284,7 @@ fn temp_ckpt(tag: &str) -> std::path::PathBuf {
 fn clean_snapshot(n: usize) -> Snapshot {
     let (_tmp, mut t) = trainer(Probe::new(exact(1 << 30)), config(1));
     for _ in 0..n {
-        t.step().unwrap();
+        t.step_sampled().unwrap();
     }
     snapshot(&t)
 }
@@ -1193,16 +1296,16 @@ fn clean_snapshot(n: usize) -> Snapshot {
 #[test]
 fn a_wait_timeout_at_the_closing_sync_commits_the_step() {
     let (_tmp, mut t) = trainer(Probe::new(exact(1 << 30)), config(1));
-    t.step().unwrap();
+    t.step_sampled().unwrap();
     t.backend().fail("sync", 0, Fault::WaitTimeout);
-    let err = t.step().unwrap_err();
+    let err = t.step_sampled().unwrap_err();
     assert!(matches!(err, OjasError::WaitTimeout { .. }), "{err:?}");
     assert_eq!(t.state(), TrainState::Ready);
     assert!(t.pending_settle());
     assert_eq!(t.step_count(), 2);
     assert_eq!(snapshot(&t), clean_snapshot(2), "the timed-out step");
     // The next step settles (a sync that succeeds) and runs.
-    let report = t.step().unwrap();
+    let report = t.step_sampled().unwrap();
     assert_eq!(report.step, 3);
     assert!(!t.pending_settle());
     assert_eq!(snapshot(&t), clean_snapshot(3), "timed-out step plus next");
@@ -1230,9 +1333,9 @@ fn a_held_timeout_through_step_tokens_commits_without_a_cursor() {
 #[test]
 fn save_settles_a_held_timeout_and_a_second_timeout_writes_nothing() {
     let (_tmp, mut t) = trainer(Probe::new(exact(1 << 30)), config(1));
-    t.step().unwrap();
+    t.step_sampled().unwrap();
     t.backend().fail("sync", 0, Fault::WaitTimeout);
-    t.step().unwrap_err();
+    t.step_sampled().unwrap_err();
     let held = snapshot(&t);
     let forwards = t.backend().count("embedding_forward");
 
@@ -1243,7 +1346,7 @@ fn save_settles_a_held_timeout_and_a_second_timeout_writes_nothing() {
     assert!(matches!(err, OjasError::WaitTimeout { .. }), "{err:?}");
     assert!(!dir.exists(), "a save that could not settle wrote");
     t.backend().fail("sync", 0, Fault::WaitTimeout);
-    let err = t.step().unwrap_err();
+    let err = t.step_sampled().unwrap_err();
     assert!(matches!(err, OjasError::WaitTimeout { .. }), "{err:?}");
     assert_eq!(t.state(), TrainState::Ready);
     assert!(t.pending_settle());
@@ -1264,10 +1367,10 @@ fn save_settles_a_held_timeout_and_a_second_timeout_writes_nothing() {
 fn a_wait_timeout_inside_the_optimizer_still_poisons() {
     for (op, nth) in [("adamw_step", 0), ("muon_ns5_step", 1)] {
         let (_tmp, mut t) = trainer(Probe::new(exact(1 << 30)), config(1));
-        t.step().unwrap();
+        t.step_sampled().unwrap();
         let cursor = t.cursor();
         t.backend().fail(op, nth, Fault::WaitTimeout);
-        let err = t.step().unwrap_err();
+        let err = t.step_sampled().unwrap_err();
         assert!(
             matches!(err, OjasError::WaitTimeout { .. }),
             "{op}: {err:?}"
@@ -1277,7 +1380,7 @@ fn a_wait_timeout_inside_the_optimizer_still_poisons() {
         assert_eq!(t.step_count(), 1, "{op}");
         assert_eq!(t.cursor(), cursor, "{op}");
         t.backend().clear_fault();
-        assert!(matches!(t.step(), Err(OjasError::Poisoned)), "{op}");
+        assert!(matches!(t.step_sampled(), Err(OjasError::Poisoned)), "{op}");
     }
 }
 
@@ -1289,7 +1392,7 @@ fn only_a_timeout_is_held_and_any_other_settle_error_poisons() {
     for fault in [Fault::DeviceLost, Fault::NonFinite, Fault::Backend] {
         let (_tmp, mut t) = trainer(Probe::new(exact(1 << 30)), config(1));
         t.backend().fail("sync", 0, fault);
-        t.step().unwrap_err();
+        t.step_sampled().unwrap_err();
         assert_eq!(t.state(), TrainState::Poisoned, "{fault:?} at the step");
         assert_eq!(t.step_count(), 0, "{fault:?}");
     }
@@ -1297,10 +1400,10 @@ fn only_a_timeout_is_held_and_any_other_settle_error_poisons() {
         for via_save in [false, true] {
             let (_tmp, mut t) = trainer(Probe::new(exact(1 << 30)), config(1));
             t.backend().fail("sync", 0, Fault::WaitTimeout);
-            t.step().unwrap_err();
+            t.step_sampled().unwrap_err();
             // The second timeout in a row is held again; the third is lost.
             t.backend().fail("sync", 0, Fault::WaitTimeout);
-            t.step().unwrap_err();
+            t.step_sampled().unwrap_err();
             assert_eq!(t.state(), TrainState::Ready);
             assert_eq!(t.step_count(), 1);
             let dir = temp_ckpt("poison");
@@ -1308,7 +1411,7 @@ fn only_a_timeout_is_held_and_any_other_settle_error_poisons() {
             let err = if via_save {
                 t.save(&dir).unwrap_err()
             } else {
-                t.step().unwrap_err()
+                t.step_sampled().unwrap_err()
             };
             let ctx = format!("{settle:?} via_save={via_save}: {err:?}");
             assert!(!matches!(err, OjasError::WaitTimeout { .. }), "{ctx}");
@@ -1316,7 +1419,10 @@ fn only_a_timeout_is_held_and_any_other_settle_error_poisons() {
             assert_eq!(t.poison_cause(), Some(err.to_string().as_str()), "{ctx}");
             assert_eq!(t.step_count(), 1, "{ctx}");
             t.backend().clear_fault();
-            assert!(matches!(t.step(), Err(OjasError::Poisoned)), "{ctx}");
+            assert!(
+                matches!(t.step_sampled(), Err(OjasError::Poisoned)),
+                "{ctx}"
+            );
             assert!(matches!(t.save(&dir), Err(OjasError::Poisoned)), "{ctx}");
             assert!(!dir.exists(), "{ctx}");
         }
@@ -1333,9 +1439,9 @@ fn ckpt_files(dir: &std::path::Path) -> Vec<Vec<u8>> {
 }
 
 /// Arm a WaitTimeout at the next closing sync and run one sampled step.
-fn hold_step(t: &mut Trainer<Probe<CpuBackend>>) {
+fn hold_step(t: &mut Trainer<GptStepProvider<Probe<CpuBackend>>>) {
     t.backend().fail("sync", 0, Fault::WaitTimeout);
-    let err = t.step().unwrap_err();
+    let err = t.step_sampled().unwrap_err();
     assert!(matches!(err, OjasError::WaitTimeout { .. }), "{err:?}");
 }
 
@@ -1347,7 +1453,7 @@ fn hold_step(t: &mut Trainer<Probe<CpuBackend>>) {
 #[test]
 fn repeated_settle_timeouts_advance_the_step_once_and_a_lost_device_poisons() {
     let (_tmp, mut t) = trainer(Probe::new(exact(1 << 30)), config(1));
-    t.step().unwrap();
+    t.step_sampled().unwrap();
     hold_step(&mut t);
     let held = snapshot(&t);
     assert_eq!(held, clean_snapshot(2));
@@ -1356,7 +1462,7 @@ fn repeated_settle_timeouts_advance_the_step_once_and_a_lost_device_poisons() {
     for round in 0..2 {
         t.backend().fail("sync", 0, Fault::WaitTimeout);
         let res = if round == 0 {
-            t.step()
+            t.step_sampled()
         } else {
             t.step_tokens(&[batch(3)])
         };
@@ -1389,20 +1495,23 @@ fn a_held_timeout_and_a_failed_settle_leave_the_skip_policy_exact() {
     let b = BATCH as u64;
     for _ in 0..3 {
         poison_next_step(&t);
-        assert!(matches!(t.step().unwrap_err(), OjasError::NonFinite { .. }));
+        assert!(matches!(
+            t.step_sampled().unwrap_err(),
+            OjasError::NonFinite { .. }
+        ));
     }
     hold_step(&mut t);
     assert_eq!(t.step_count(), 1);
     assert_eq!(t.cursor().token_index, 4 * b, "3 skips and the held commit");
     // A settle that times out is not a skip and not a commit.
     t.backend().fail("sync", 0, Fault::WaitTimeout);
-    let err = t.step().unwrap_err();
+    let err = t.step_sampled().unwrap_err();
     assert!(matches!(err, OjasError::WaitTimeout { .. }), "{err:?}");
     assert_eq!(t.cursor().token_index, 4 * b);
     assert_eq!(t.step_count(), 1);
     for n in 1..=MAX_SKIPS as u64 {
         poison_next_step(&t);
-        let err = t.step().unwrap_err();
+        let err = t.step_sampled().unwrap_err();
         assert!(
             matches!(err, OjasError::NonFinite { .. }),
             "skip {n}: {err:?}"
@@ -1410,7 +1519,7 @@ fn a_held_timeout_and_a_failed_settle_leave_the_skip_policy_exact() {
         assert_eq!(t.cursor().token_index, (4 + n) * b, "skip {n}");
     }
     poison_next_step(&t);
-    let err = t.step().unwrap_err();
+    let err = t.step_sampled().unwrap_err();
     assert!(matches!(err, OjasError::OutOfRange { .. }), "{err:?}");
     assert_eq!(t.cursor().token_index, 12 * b);
     assert_eq!(t.step_count(), 1);
@@ -1423,15 +1532,15 @@ fn a_held_timeout_and_a_failed_settle_leave_the_skip_policy_exact() {
 fn a_held_step_tokens_leaves_the_sampled_cursor_alone() {
     let (_a, mut t) = trainer(Probe::new(exact(1 << 30)), config(1));
     let (_b, mut clean) = trainer(Probe::new(exact(1 << 30)), config(1));
-    t.step().unwrap();
-    clean.step().unwrap();
+    t.step_sampled().unwrap();
+    clean.step_sampled().unwrap();
     t.backend().fail("sync", 0, Fault::WaitTimeout);
     let err = t.step_tokens(&[batch(1)]).unwrap_err();
     assert!(matches!(err, OjasError::WaitTimeout { .. }), "{err:?}");
     clean.step_tokens(&[batch(1)]).unwrap();
     assert_eq!(snapshot(&t), snapshot(&clean));
-    t.step().unwrap();
-    clean.step().unwrap();
+    t.step_sampled().unwrap();
+    clean.step_sampled().unwrap();
     assert_eq!(snapshot(&t), snapshot(&clean));
 }
 
@@ -1445,7 +1554,7 @@ fn a_save_after_a_held_timeout_is_the_clean_checkpoint_and_the_run_resumes_exact
     let (tmp, mut t) = trainer(Probe::new(exact(1 << 30)), config(2));
     let (_c, mut clean) = trainer(Probe::new(exact(1 << 30)), config(2));
     let dirs = TempDir::new();
-    t.step().unwrap();
+    t.step_sampled().unwrap();
     t.save(&dirs.ckpt()).unwrap();
     let at_one = ckpt_files(&dirs.ckpt());
     hold_step(&mut t);
@@ -1456,22 +1565,28 @@ fn a_save_after_a_held_timeout_is_the_clean_checkpoint_and_the_run_resumes_exact
     assert_eq!(ckpt_files(&dirs.ckpt()), at_one);
     assert_eq!(t.state(), TrainState::Ready);
     // Settled: the step after the held one, then a save.
-    t.step().unwrap();
+    t.step_sampled().unwrap();
     assert!(!t.pending_settle());
     t.save(&dirs.ckpt()).unwrap();
     for _ in 0..3 {
-        clean.step().unwrap();
+        clean.step_sampled().unwrap();
     }
     let cdir = TempDir::new();
     clean.save(&cdir.ckpt()).unwrap();
     assert_eq!(ckpt_files(&dirs.ckpt()), ckpt_files(&cdir.ckpt()));
-    let mut resumed =
-        Trainer::resume_from(exact(1 << 30), &dirs.ckpt(), tmp.reopen(), config(2)).unwrap();
+    let mut resumed = resume_gpt_trainer(
+        exact(1 << 30),
+        &dirs.ckpt(),
+        tmp.reopen(),
+        provider_config(),
+        config(2),
+    )
+    .unwrap();
     assert_eq!(snapshot(&resumed), snapshot(&clean));
     for _ in 0..3 {
-        resumed.step().unwrap();
-        t.step().unwrap();
-        clean.step().unwrap();
+        resumed.step_sampled().unwrap();
+        t.step_sampled().unwrap();
+        clean.step_sampled().unwrap();
     }
     assert_eq!(clean.step_count(), 6);
     assert_eq!(snapshot(&resumed), snapshot(&clean));
@@ -1484,7 +1599,7 @@ fn a_save_after_a_held_timeout_is_the_clean_checkpoint_and_the_run_resumes_exact
 fn a_save_that_settles_into_a_lost_device_leaves_the_checkpoint_alone() {
     let (_tmp, mut t) = trainer(Probe::new(exact(1 << 30)), config(1));
     let dirs = TempDir::new();
-    t.step().unwrap();
+    t.step_sampled().unwrap();
     t.save(&dirs.ckpt()).unwrap();
     let at_one = ckpt_files(&dirs.ckpt());
     hold_step(&mut t);
@@ -1504,8 +1619,15 @@ fn trainer_new_preflight_refuses_unsupported_backend_ops_before_stepping() {
         let (_tmp, bin) = token_bin(20_000, 256);
         let probe = Probe::new(exact(1 << 30));
         probe.fail(op, 0, Fault::Unsupported);
-        let err = match Trainer::new(&probe, ModelSpec::tiny(), &host_params(5), bin, config(1)) {
-            Ok(_) => panic!("Trainer::new succeeded despite unsupported {op}"),
+        let err = match gpt_trainer(
+            &probe,
+            ModelSpec::tiny(),
+            &host_params(5),
+            bin,
+            provider_config(),
+            config(1),
+        ) {
+            Ok(_) => panic!("gpt_trainer succeeded despite unsupported {op}"),
             Err(err) => err,
         };
         assert!(
@@ -1534,8 +1656,15 @@ fn trainer_new_validates_token_bin_against_vocab_before_allocating() {
     tokens[1234] = spec.vocab as u32;
     let bin = ojas_data::TokenBin::from_u32(tokens);
     let probe = Probe::new(exact(1 << 30));
-    let err = match Trainer::new(&probe, spec, &host_params(5), bin, config(1)) {
-        Ok(_) => panic!("Trainer::new succeeded despite out-of-vocab token"),
+    let err = match gpt_trainer(
+        &probe,
+        spec,
+        &host_params(5),
+        bin,
+        provider_config(),
+        config(1),
+    ) {
+        Ok(_) => panic!("gpt_trainer succeeded despite out-of-vocab token"),
         Err(err) => err,
     };
     assert!(
@@ -1557,9 +1686,17 @@ fn trainer_save_persists_v3_shard_digest_and_resume_refuses_swapped_or_legacy_ch
 
     let bin_a = ojas_data::TokenBin::from_u32(tokens_a.clone());
     let expected_digest = bin_a.validate_and_sha256(spec.vocab).unwrap();
-    let mut t = Trainer::new(exact(1 << 30), spec, &host_params(5), bin_a, config(1)).unwrap();
+    let mut t = gpt_trainer(
+        exact(1 << 30),
+        spec,
+        &host_params(5),
+        bin_a,
+        provider_config(),
+        config(1),
+    )
+    .unwrap();
     assert_eq!(t.shard_digest(), expected_digest);
-    t.step().unwrap();
+    t.step_sampled().unwrap();
 
     let dirs = TempDir::new();
     t.save(&dirs.ckpt()).unwrap();
@@ -1577,13 +1714,14 @@ fn trainer_save_persists_v3_shard_digest_and_resume_refuses_swapped_or_legacy_ch
 
     // Resuming with a swapped/corrupted shard must fail before reading any tensors.
     let probe = Probe::new(exact(1 << 30));
-    let err = match Trainer::resume_from(
+    let err = match resume_gpt_trainer(
         &probe,
         &dirs.ckpt(),
         ojas_data::TokenBin::from_u32(tokens_b),
+        provider_config(),
         config(1),
     ) {
-        Ok(_) => panic!("resume_from accepted a swapped token shard"),
+        Ok(_) => panic!("resume_gpt_trainer accepted a swapped token shard"),
         Err(err) => err,
     };
     assert!(
@@ -1597,10 +1735,11 @@ fn trainer_save_persists_v3_shard_digest_and_resume_refuses_swapped_or_legacy_ch
     );
 
     // Resuming with the matching shard succeeds and preserves the digest.
-    let resumed = Trainer::resume_from(
+    let resumed = resume_gpt_trainer(
         exact(1 << 30),
         &dirs.ckpt(),
         ojas_data::TokenBin::from_u32(tokens_a.clone()),
+        provider_config(),
         config(1),
     )
     .unwrap();
@@ -1608,20 +1747,21 @@ fn trainer_save_persists_v3_shard_digest_and_resume_refuses_swapped_or_legacy_ch
     assert_eq!(resumed.step_count(), 1);
 
     // Legacy v1 state.ojck (without shard_digest) still decodes in ojas-io,
-    // but Trainer::resume_from refuses the unverified resume before loading tensors.
+    // but resume_gpt_trainer refuses the unverified resume before loading tensors.
     state.shard_digest = None;
     ojas_io::write_checkpoint(&state_path, &state).unwrap();
     let decoded_v1 = ojas_io::read_checkpoint(&state_path).unwrap();
     assert_eq!(decoded_v1.shard_digest, None);
 
     let probe_v1 = Probe::new(exact(1 << 30));
-    let err_v1 = match Trainer::resume_from(
+    let err_v1 = match resume_gpt_trainer(
         &probe_v1,
         &dirs.ckpt(),
         ojas_data::TokenBin::from_u32(tokens_a),
+        provider_config(),
         config(1),
     ) {
-        Ok(_) => panic!("resume_from accepted an unverified legacy v1 checkpoint"),
+        Ok(_) => panic!("resume_gpt_trainer accepted an unverified legacy v1 checkpoint"),
         Err(err) => err,
     };
     assert!(

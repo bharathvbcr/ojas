@@ -117,6 +117,11 @@ impl WallClockCap {
         self.cap_s
     }
 
+    /// Maximum allowed wall-clock cap ([`MAX_CAP_S`]), for runs without a tighter deadline.
+    pub fn max() -> Self {
+        Self { cap_s: MAX_CAP_S }
+    }
+
     /// Executes or returns expired.
     pub fn expired(&self, elapsed_s: f64) -> bool {
         elapsed_s >= self.cap_s
