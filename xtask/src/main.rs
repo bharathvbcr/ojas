@@ -16,6 +16,21 @@ const DOC_PARITY_MARKER_FILES: &[&str] = &[
     "docs/handbook/specifications.md",
     "docs/handbook/using-ojas.md",
 ];
+const ONBOARDING_DOC_FILES: &[&str] = &[
+    "README.md",
+    "docs/handbook/README.md",
+    "docs/handbook/getting-started.md",
+    "docs/handbook/limitations-and-known-issues.md",
+    "docs/handbook/specifications.md",
+    "docs/handbook/for-ai-agents.md",
+    "docs/handbook/why-ojas.md",
+];
+const RETIRED_SIBLING_PATHS: &[&str] = &[
+    "../tessl",
+    "../../tessl",
+    "../../devtools/gusset",
+    "../../../devtools/gusset",
+];
 
 fn main() -> ExitCode {
     match run(env::args().skip(1).collect()) {
@@ -110,8 +125,9 @@ fn run(args: Vec<String>) -> Result<(), String> {
         check_readme_crate_catalog(&root)?;
         check_umbrella_docs(&root)?;
         check_op_coverage_md(&root)?;
+        check_onboarding_docs(&root)?;
         println!(
-            "xtask doc-parity: {} is up to date ({} backend methods, {} DType variants, {} AutocastMode variants), generated doc blocks, workspace crate count, catalog, umbrella docs, and op-coverage.md verified",
+            "xtask doc-parity: {} is up to date ({} backend methods, {} DType variants, {} AutocastMode variants), generated doc blocks, workspace crate count, catalog, umbrella docs, op-coverage.md, and onboarding docs verified",
             out_path.display(),
             caps.total_backend_methods,
             caps.dtype.variants.len(),
@@ -641,6 +657,69 @@ fn check_op_coverage_md(root: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+fn check_onboarding_docs(root: &Path) -> Result<(), String> {
+    for rel in ONBOARDING_DOC_FILES {
+        let path = root.join(rel);
+        let content =
+            fs::read_to_string(&path).map_err(|e| format!("failed to read {rel}: {e}"))?;
+        validate_onboarding_doc(root, rel, &content)?;
+    }
+    Ok(())
+}
+
+fn validate_onboarding_doc(root: &Path, doc_name: &str, content: &str) -> Result<(), String> {
+    for (line_idx, line) in content.lines().enumerate() {
+        let line_no = line_idx + 1;
+        for retired in RETIRED_SIBLING_PATHS {
+            if line.contains(retired) {
+                return Err(format!(
+                    "{doc_name}:{line_no} references retired sibling-checkout path `{retired}`; use monorepo paths (`extensions/tessl` or `ffi/gusset`) instead"
+                ));
+            }
+        }
+        for script_rel in extract_script_paths(line) {
+            if !root.join(script_rel).exists() {
+                return Err(format!(
+                    "{doc_name}:{line_no} references missing script path `{script_rel}`"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn extract_script_paths(line: &str) -> Vec<&str> {
+    let bytes = line.as_bytes();
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = line[pos..].find("scripts/") {
+        let start = pos + rel;
+        let preceded_by_path_char = start > 0
+            && (bytes[start - 1].is_ascii_alphanumeric()
+                || bytes[start - 1] == b'_'
+                || bytes[start - 1] == b'-');
+        let after_prefix = start + "scripts/".len();
+        pos = after_prefix;
+        if preceded_by_path_char {
+            continue;
+        }
+        let rest = &line[after_prefix..];
+        let path_len = rest
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/'))
+            .count();
+        if path_len == 0 {
+            continue;
+        }
+        let candidate = line[start..after_prefix + path_len].trim_end_matches('.');
+        if candidate.len() > "scripts/".len() {
+            out.push(candidate);
+        }
+        pos = after_prefix + path_len;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -769,5 +848,46 @@ mod tests {
         let err = render_xtask_spans("bad.md", "<!--xtask:dtype.code_list-->unclosed", &caps)
             .unwrap_err();
         assert!(err.contains("missing `<!--/xtask-->`"));
+    }
+
+    #[test]
+    fn onboarding_doc_parity_rejects_deleted_scripts_and_retired_siblings() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root")
+            .to_path_buf();
+
+        let valid = "\
+Run `./scripts/fmt_check.sh` and `go run scripts/sitegen/main.go -check`.\n\
+External optional repos `../sparsl` and `../ojas-cuda` remain outside the workspace.\n\
+In-repo crates live under `extensions/tessl` and `ffi/gusset`.\n";
+        assert!(validate_onboarding_doc(&root, "sample.md", valid).is_ok());
+
+        let deleted_siblings = "Layout check: `./scripts/check_siblings.sh`.\n";
+        let err = validate_onboarding_doc(&root, "sample.md", deleted_siblings).unwrap_err();
+        assert!(
+            err.contains("missing script path `scripts/check_siblings.sh`"),
+            "unexpected: {err}"
+        );
+
+        let deleted_any = "See `scripts/does_not_exist.sh:12-20`.\n";
+        let err = validate_onboarding_doc(&root, "sample.md", deleted_any).unwrap_err();
+        assert!(
+            err.contains("missing script path `scripts/does_not_exist.sh`"),
+            "unexpected: {err}"
+        );
+
+        for retired in [
+            "Look in `../tessl/build.rs:8`.\n",
+            "Depends on `../../tessl`.\n",
+            "Bridge at `../../devtools/gusset`.\n",
+            "Crate at `../../../devtools/gusset/crates/gusset`.\n",
+        ] {
+            let err = validate_onboarding_doc(&root, "sample.md", retired).unwrap_err();
+            assert!(
+                err.contains("retired sibling-checkout path"),
+                "unexpected for {retired:?}: {err}"
+            );
+        }
     }
 }
