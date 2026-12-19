@@ -1,7 +1,10 @@
 use ojas_calibrate::{
-    BinningStrategy, CalibrationReport, Calibrator, DecisionOutcome, DualThresholdObjective,
-    DualThresholdPolicy, DualThresholdSolver, IsotonicCalibrator, PlattConfig, PlattScaler,
-    TemperatureConfig, TemperatureScaler, SCHEMA_VERSION,
+    adjust_prior_prob, adjust_prior_probs, confusion_matrix, f1_score, f_beta, mcc,
+    optimize_threshold, pr_auc, pr_curve, precision, recall, roc_auc, roc_curve, threshold_sweep,
+    youden_j, BinningStrategy, CalibrationReport, Calibrator, ConfusionMatrix, CostMatrix,
+    DecisionOutcome, DualThresholdMode, DualThresholdObjective, DualThresholdPolicy,
+    DualThresholdSolver, IsotonicCalibrator, PlattConfig, PlattScaler, PriorShiftReport,
+    RiskCoveragePoint, TemperatureConfig, TemperatureScaler, ThresholdObjective, SCHEMA_VERSION,
 };
 use ojas_core::{Budget, OjasError};
 use std::sync::Arc;
@@ -692,4 +695,448 @@ fn json_round_trip_is_lossless_and_rejects_invalid_artifacts() {
         ),
         Err(OjasError::OutOfRange { .. })
     ));
+}
+
+#[test]
+fn risk_coverage_point_counts_and_derived_selective_metrics() {
+    let budget = Budget::new(1 << 20);
+    // 10 samples:
+    // p < 0.3 -> Negative: (0.05, F->TN), (0.10, F->TN), (0.20, T->FN)
+    // 0.3 <= p < 0.7 -> Abstain: (0.40, F), (0.50, T), (0.60, F)
+    // p >= 0.7 -> Positive: (0.75, F->FP), (0.80, T->TP), (0.90, T->TP), (0.95, T->TP)
+    let probs = [0.05, 0.10, 0.20, 0.40, 0.50, 0.60, 0.75, 0.80, 0.90, 0.95];
+    let labels = [
+        false, false, true, false, true, false, false, true, true, true,
+    ];
+    let policy = DualThresholdPolicy::new(0.3, 0.7).unwrap();
+    let pt = policy.evaluate(&probs, &labels).unwrap();
+
+    assert_eq!(pt.true_positives, 3);
+    assert_eq!(pt.true_negatives, 2);
+    assert_eq!(pt.false_positives, 1);
+    assert_eq!(pt.false_negatives, 1);
+    assert_eq!(pt.accepted_count, 7);
+    assert_eq!(pt.abstained_count, 3);
+    assert_eq!(
+        pt.true_positives + pt.true_negatives + pt.false_positives + pt.false_negatives,
+        pt.accepted_count
+    );
+
+    assert!((pt.selective_precision() - 0.75).abs() < 1e-12);
+    assert!((pt.selective_recall() - 0.75).abs() < 1e-12);
+    assert!((pt.selective_f1() - 0.75).abs() < 1e-12);
+    assert!((pt.selective_f_beta(1.0).unwrap() - 0.75).abs() < 1e-12);
+    // F_0.5 = (1.25 * 3) / (1.25 * 3 + 0.25 * 1 + 1) = 3.75 / 5.0 = 0.75
+    assert!((pt.selective_f_beta(0.5).unwrap() - 0.75).abs() < 1e-12);
+    assert!((pt.selective_fpr() - (1.0 / 3.0)).abs() < 1e-12);
+
+    // Zero-denominator fallbacks on an empty/all-abstained point.
+    let empty_pt = RiskCoveragePoint::default();
+    assert_eq!(empty_pt.selective_precision(), 0.0);
+    assert_eq!(empty_pt.selective_recall(), 0.0);
+    assert_eq!(empty_pt.selective_f1(), 0.0);
+    assert_eq!(empty_pt.selective_f_beta(2.0).unwrap(), 0.0);
+    assert_eq!(empty_pt.selective_fpr(), 0.0);
+
+    // Invalid beta fails closed.
+    assert!(matches!(
+        pt.selective_f_beta(0.0),
+        Err(OjasError::OutOfRange { .. })
+    ));
+    assert!(matches!(
+        pt.selective_f_beta(-1.0),
+        Err(OjasError::OutOfRange { .. })
+    ));
+    assert!(matches!(
+        pt.selective_f_beta(f64::NAN),
+        Err(OjasError::NonFinite { .. })
+    ));
+    assert!(matches!(
+        pt.selective_f_beta(f64::INFINITY),
+        Err(OjasError::NonFinite { .. })
+    ));
+
+    // Solver also maintains the exact count invariant on every Pareto point.
+    let sol =
+        DualThresholdSolver::solve(&probs, &labels, &DualThresholdObjective::default(), &budget)
+            .unwrap();
+    assert_eq!(
+        sol.selected.true_positives
+            + sol.selected.true_negatives
+            + sol.selected.false_positives
+            + sol.selected.false_negatives,
+        sol.selected.accepted_count
+    );
+    for p in &sol.pareto_frontier {
+        assert_eq!(
+            p.true_positives + p.true_negatives + p.false_positives + p.false_negatives,
+            p.accepted_count
+        );
+    }
+    assert_eq!(budget.live_bytes().unwrap(), 0);
+}
+
+#[test]
+fn dual_threshold_solver_precision_at_coverage_recall_at_fpr_and_f_beta() {
+    let budget = Budget::new(1 << 20);
+    let probs = [0.05, 0.10, 0.20, 0.35, 0.45, 0.55, 0.65, 0.80, 0.90, 0.95];
+    let labels = [
+        false, false, false, false, true, false, true, true, true, true,
+    ];
+
+    // Precision-at-coverage >= 0.6: achieves 1.0 selective precision.
+    let prec_obj = DualThresholdObjective::precision_at_coverage(0.6);
+    let prec_sol = DualThresholdSolver::solve(&probs, &labels, &prec_obj, &budget).unwrap();
+    assert!(prec_sol.selected.coverage >= 0.6);
+    assert!((prec_sol.selected.selective_precision() - 1.0).abs() < 1e-12);
+    assert_eq!(
+        prec_sol.policy.evaluate(&probs, &labels).unwrap(),
+        prec_sol.selected
+    );
+
+    // Recall-at-FPR <= 0.0: achieves zero false positives and positive recall.
+    let rec_obj = DualThresholdObjective::recall_at_fpr(0.0);
+    let rec_sol = DualThresholdSolver::solve(&probs, &labels, &rec_obj, &budget).unwrap();
+    assert_eq!(rec_sol.selected.selective_fpr(), 0.0);
+    assert!(rec_sol.selected.selective_recall() > 0.0);
+    assert_eq!(
+        rec_sol.policy.evaluate(&probs, &labels).unwrap(),
+        rec_sol.selected
+    );
+
+    // F-beta optimization with full coverage: beta = 0.5 vs beta = 2.0.
+    let mut f05_obj = DualThresholdObjective::f_beta(0.5);
+    f05_obj.min_coverage = Some(1.0);
+    let f05_sol = DualThresholdSolver::solve(&probs, &labels, &f05_obj, &budget).unwrap();
+    assert_eq!(f05_sol.selected.coverage, 1.0);
+    assert!(f05_sol.selected.selective_f_beta(0.5).unwrap() > 0.0);
+
+    let mut f2_obj = DualThresholdObjective::f_beta(2.0);
+    f2_obj.min_coverage = Some(1.0);
+    let f2_sol = DualThresholdSolver::solve(&probs, &labels, &f2_obj, &budget).unwrap();
+    assert_eq!(f2_sol.selected.coverage, 1.0);
+    assert!(f2_sol.selected.selective_recall() >= f05_sol.selected.selective_recall());
+
+    // Permutation invariance for new modes.
+    let perm = [7, 2, 9, 0, 5, 3, 8, 1, 6, 4];
+    let p_probs: Vec<f64> = perm.iter().map(|&i| probs[i]).collect();
+    let p_labels: Vec<bool> = perm.iter().map(|&i| labels[i]).collect();
+    let prec_perm = DualThresholdSolver::solve(&p_probs, &p_labels, &prec_obj, &budget).unwrap();
+    assert_eq!(
+        prec_sol.policy.t_low().to_bits(),
+        prec_perm.policy.t_low().to_bits()
+    );
+    assert_eq!(
+        prec_sol.policy.t_high().to_bits(),
+        prec_perm.policy.t_high().to_bits()
+    );
+
+    // Infeasible precision-at-coverage fails closed with OutOfRange.
+    let infeasible_prec = DualThresholdObjective {
+        min_coverage: Some(1.0),
+        min_selective_precision: Some(1.0),
+        ..DualThresholdObjective::default()
+    };
+    assert!(matches!(
+        DualThresholdSolver::solve(
+            &[0.2, 0.5, 0.8],
+            &[true, false, false],
+            &infeasible_prec,
+            &budget
+        ),
+        Err(OjasError::OutOfRange { .. })
+    ));
+
+    // Invalid mode/constraint values fail closed.
+    let bad_beta = DualThresholdObjective {
+        mode: DualThresholdMode::MaximizeFBeta(0.0),
+        ..DualThresholdObjective::default()
+    };
+    assert!(matches!(
+        DualThresholdSolver::solve(&probs, &labels, &bad_beta, &budget),
+        Err(OjasError::OutOfRange { .. })
+    ));
+    let nan_beta = DualThresholdObjective::f_beta(f64::NAN);
+    assert!(matches!(
+        DualThresholdSolver::solve(&probs, &labels, &nan_beta, &budget),
+        Err(OjasError::NonFinite { .. })
+    ));
+    let bad_fpr = DualThresholdObjective::recall_at_fpr(1.5);
+    assert!(matches!(
+        DualThresholdSolver::solve(&probs, &labels, &bad_fpr, &budget),
+        Err(OjasError::OutOfRange { .. })
+    ));
+    assert_eq!(budget.live_bytes().unwrap(), 0);
+}
+
+#[test]
+fn binary_discrimination_metrics_analytical_and_permutation_invariant() {
+    let budget = Budget::new(1 << 20);
+
+    // Perfect ranking.
+    let scores = [3.0, 2.0, -1.0, -2.0];
+    let labels = [true, true, false, false];
+    assert_eq!(roc_auc(&scores, &labels, &budget).unwrap(), 1.0);
+    assert_eq!(pr_auc(&scores, &labels, &budget).unwrap(), 1.0);
+    let cm = confusion_matrix(&scores, &labels, 0.0).unwrap();
+    assert_eq!(
+        cm,
+        ConfusionMatrix {
+            tp: 2,
+            fp: 0,
+            tn: 2,
+            fn_count: 0,
+        }
+    );
+    assert_eq!(precision(&scores, &labels, 0.0).unwrap(), 1.0);
+    assert_eq!(recall(&scores, &labels, 0.0).unwrap(), 1.0);
+    assert_eq!(f1_score(&scores, &labels, 0.0).unwrap(), 1.0);
+    assert_eq!(f_beta(&scores, &labels, 0.0, 2.0).unwrap(), 1.0);
+    assert_eq!(youden_j(&scores, &labels, 0.0).unwrap(), 1.0);
+    assert_eq!(mcc(&scores, &labels, 0.0).unwrap(), 1.0);
+
+    // Inverted ranking.
+    let inv_scores = [-2.0, -1.0, 1.0, 2.0];
+    assert_eq!(roc_auc(&inv_scores, &labels, &budget).unwrap(), 0.0);
+    assert!((pr_auc(&inv_scores, &labels, &budget).unwrap() - 5.0 / 12.0).abs() < 1e-15);
+
+    // Tied scores with -0.0 normalization.
+    let tied_scores = [0.0, -0.0, 0.0, -0.0];
+    let tied_labels = [true, false, true, false];
+    let roc = roc_curve(&tied_scores, &tied_labels, &budget).unwrap();
+    assert_eq!(roc.len(), 2);
+    assert_eq!(roc[1].threshold.to_bits(), 0.0f64.to_bits());
+    assert_eq!(roc_auc(&tied_scores, &tied_labels, &budget).unwrap(), 0.5);
+    assert_eq!(pr_auc(&tied_scores, &tied_labels, &budget).unwrap(), 0.5);
+
+    // Single-class datasets.
+    let sc_scores = [1.5, 0.5, -0.5];
+    let all_pos = [true, true, true];
+    let all_neg = [false, false, false];
+    assert_eq!(roc_auc(&sc_scores, &all_pos, &budget).unwrap(), 0.0);
+    assert_eq!(pr_auc(&sc_scores, &all_pos, &budget).unwrap(), 1.0);
+    assert_eq!(roc_auc(&sc_scores, &all_neg, &budget).unwrap(), 0.0);
+    assert_eq!(pr_auc(&sc_scores, &all_neg, &budget).unwrap(), 0.0);
+    assert_eq!(youden_j(&sc_scores, &all_pos, 0.0).unwrap(), 0.0);
+    assert_eq!(mcc(&sc_scores, &all_neg, 0.0).unwrap(), 0.0);
+
+    // F-beta threshold optimization prefers precision when beta < 1 and recall when beta > 1.
+    let ov_scores = [0.9, 0.7, 0.6, 0.3, 0.1];
+    let ov_labels = [true, false, true, false, false];
+    let opt_f05 = optimize_threshold(
+        &ov_scores,
+        &ov_labels,
+        ThresholdObjective::FBeta(0.5),
+        &budget,
+    )
+    .unwrap();
+    let opt_f2 = optimize_threshold(
+        &ov_scores,
+        &ov_labels,
+        ThresholdObjective::FBeta(2.0),
+        &budget,
+    )
+    .unwrap();
+    assert_eq!(opt_f05.threshold, 0.9);
+    assert_eq!(opt_f2.threshold, 0.6);
+
+    // Permutation invariance across threads.
+    let base_scores = [0.9, 0.5, 0.5, 0.2, 0.8, 0.5, -0.1, 0.2, 0.9, -0.4];
+    let base_labels = [
+        true, true, false, false, true, false, false, true, false, false,
+    ];
+    let cost = CostMatrix::new(3.5, 1.25).unwrap();
+    let ref_roc = roc_auc(&base_scores, &base_labels, &budget)
+        .unwrap()
+        .to_bits();
+    let ref_pr = pr_auc(&base_scores, &base_labels, &budget)
+        .unwrap()
+        .to_bits();
+    let ref_opt = optimize_threshold(
+        &base_scores,
+        &base_labels,
+        ThresholdObjective::ExpectedCost(cost),
+        &budget,
+    )
+    .unwrap();
+    let perms = [
+        [9, 8, 7, 6, 5, 4, 3, 2, 1, 0],
+        [2, 5, 0, 9, 1, 8, 3, 7, 4, 6],
+        [4, 1, 6, 2, 0, 7, 9, 3, 5, 8],
+    ];
+    thread::scope(|s| {
+        for perm in &perms {
+            let b = budget.clone();
+            s.spawn(move || {
+                let ps: Vec<f64> = perm.iter().map(|&i| base_scores[i]).collect();
+                let pl: Vec<bool> = perm.iter().map(|&i| base_labels[i]).collect();
+                assert_eq!(roc_auc(&ps, &pl, &b).unwrap().to_bits(), ref_roc);
+                assert_eq!(pr_auc(&ps, &pl, &b).unwrap().to_bits(), ref_pr);
+                let opt = optimize_threshold(&ps, &pl, ThresholdObjective::ExpectedCost(cost), &b)
+                    .unwrap();
+                assert_eq!(opt.threshold.to_bits(), ref_opt.threshold.to_bits());
+                assert_eq!(
+                    opt.objective_value.to_bits(),
+                    ref_opt.objective_value.to_bits()
+                );
+            });
+        }
+    });
+
+    // Fail-closed validation.
+    assert!(matches!(
+        roc_auc(&[], &[], &budget),
+        Err(OjasError::Shape { .. })
+    ));
+    assert!(matches!(
+        pr_curve(&[0.5, 0.2], &[true], &budget),
+        Err(OjasError::Shape { .. })
+    ));
+    assert!(matches!(
+        roc_auc(&[0.5, f64::NAN], &[true, false], &budget),
+        Err(OjasError::NonFinite { .. })
+    ));
+    assert!(matches!(
+        f_beta(&scores, &labels, 0.0, 0.0),
+        Err(OjasError::OutOfRange { .. })
+    ));
+    assert!(matches!(
+        threshold_sweep(&scores, &labels, ThresholdObjective::FBeta(-0.5), &budget),
+        Err(OjasError::OutOfRange { .. })
+    ));
+    assert!(matches!(
+        CostMatrix::new(-1.0, 1.0),
+        Err(OjasError::OutOfRange { .. })
+    ));
+    assert_eq!(budget.live_bytes().unwrap(), 0);
+}
+
+#[test]
+fn prior_shift_diagnostics_bayes_exact_and_fail_closed() {
+    let budget = Budget::new(1 << 20);
+
+    // Analytical Bayes prior-odds checks:
+    // p = 0.5, pi_s = 0.5, pi_t = 0.1 -> p' = 0.1
+    assert!((adjust_prior_prob(0.5, 0.5, 0.1).unwrap() - 0.1).abs() < 1e-15);
+    // p = 0.8, pi_s = 0.5, pi_t = 0.2 -> num = 0.08, den = 0.08 + 0.08 = 0.16 -> p' = 0.5
+    assert!((adjust_prior_prob(0.8, 0.5, 0.2).unwrap() - 0.5).abs() < 1e-15);
+    // Endpoints stay exact.
+    assert_eq!(adjust_prior_prob(0.0, 0.5, 0.1).unwrap(), 0.0);
+    assert_eq!(adjust_prior_prob(1.0, 0.5, 0.1).unwrap(), 1.0);
+    // Identity when source_prior == target_prior.
+    assert_eq!(
+        adjust_prior_prob(0.37, 0.4, 0.4).unwrap().to_bits(),
+        0.37f64.to_bits()
+    );
+
+    // Balanced synthetic calibrated split (pi_s = 0.5):
+    // 4 negatives at p = 0.2, 1 positive at p = 0.2 (emp = 0.2)
+    // 1 negative at p = 0.8, 4 positives at p = 0.8 (emp = 0.8)
+    let probs = [0.2, 0.2, 0.2, 0.2, 0.2, 0.8, 0.8, 0.8, 0.8, 0.8];
+    let labels = [
+        false, false, false, false, true, false, true, true, true, true,
+    ];
+    let policy = DualThresholdPolicy::new(0.3, 0.7).unwrap();
+
+    // No shift: report matches policy.evaluate exactly.
+    let same = PriorShiftReport::evaluate(&probs, &labels, 0.5, 0.5, &policy, &budget).unwrap();
+    let base = policy.evaluate(&probs, &labels).unwrap();
+    assert_bits_eq_f64(&same.shifted_probs, &probs);
+    assert!((same.shifted_coverage - base.coverage).abs() < 1e-15);
+    assert!((same.shifted_abstention_rate - base.abstention_rate).abs() < 1e-15);
+    assert!((same.shifted_selective_risk - base.selective_risk).abs() < 1e-15);
+    assert!((same.shifted_selective_precision - base.selective_precision()).abs() < 1e-15);
+    assert!((same.mean_shifted_prob - 0.5).abs() < 1e-12);
+
+    // Shift to lower target prior pi_t = 0.2:
+    // p = 0.8 shifts to 0.5 -> falls inside abstain band [0.3, 0.7), raising abstention rate!
+    // Importance-weighted mean shifted prob equals target_prior (0.2) on a calibrated split!
+    let shifted = PriorShiftReport::evaluate(&probs, &labels, 0.5, 0.2, &policy, &budget).unwrap();
+    assert!((shifted.mean_shifted_prob - 0.2).abs() < 1e-12);
+    assert!(shifted.shifted_abstention_rate > same.shifted_abstention_rate);
+    assert!((shifted.shifted_probs[5] - 0.5).abs() < 1e-15);
+
+    // With a lower upper threshold (0.45), positives are still accepted at p' = 0.5,
+    // and importance-weighted precision drops from 0.8 to 0.5 under pi_t = 0.2.
+    let tight_policy = DualThresholdPolicy::new(0.3, 0.45).unwrap();
+    let shifted_prec =
+        PriorShiftReport::evaluate(&probs, &labels, 0.5, 0.2, &tight_policy, &budget).unwrap();
+    assert!((shifted_prec.shifted_selective_precision - 0.5).abs() < 1e-12);
+
+    // Invalid priors fail closed.
+    for bad in [0.0, 1.0, -0.1, 1.1] {
+        assert!(matches!(
+            adjust_prior_prob(0.5, bad, 0.5),
+            Err(OjasError::OutOfRange { .. })
+        ));
+        assert!(matches!(
+            adjust_prior_prob(0.5, 0.5, bad),
+            Err(OjasError::OutOfRange { .. })
+        ));
+        assert!(matches!(
+            PriorShiftReport::evaluate(&probs, &labels, bad, 0.5, &policy, &budget),
+            Err(OjasError::OutOfRange { .. })
+        ));
+    }
+    for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(matches!(
+            adjust_prior_prob(0.5, non_finite, 0.5),
+            Err(OjasError::NonFinite { .. })
+        ));
+        assert!(matches!(
+            adjust_prior_probs(&probs, 0.5, non_finite, &budget),
+            Err(OjasError::NonFinite { .. })
+        ));
+    }
+    assert!(matches!(
+        adjust_prior_probs(&[], 0.5, 0.2, &budget),
+        Err(OjasError::Shape { .. })
+    ));
+    assert!(matches!(
+        PriorShiftReport::evaluate(&probs[..2], &labels, 0.5, 0.2, &policy, &budget),
+        Err(OjasError::Shape { .. })
+    ));
+    assert_eq!(budget.live_bytes().unwrap(), 0);
+}
+
+#[test]
+fn tight_budget_fails_closed_for_discrimination_and_prior_shift() {
+    let tiny = Budget::new(8);
+    let probs = [0.1, 0.2, 0.4, 0.6, 0.8, 0.9];
+    let labels = [false, false, false, true, true, true];
+    let policy = DualThresholdPolicy::new(0.3, 0.7).unwrap();
+
+    assert!(matches!(
+        roc_curve(&probs, &labels, &tiny),
+        Err(OjasError::CapacityExceeded { .. })
+    ));
+    assert!(matches!(
+        roc_auc(&probs, &labels, &tiny),
+        Err(OjasError::CapacityExceeded { .. })
+    ));
+    assert!(matches!(
+        pr_curve(&probs, &labels, &tiny),
+        Err(OjasError::CapacityExceeded { .. })
+    ));
+    assert!(matches!(
+        pr_auc(&probs, &labels, &tiny),
+        Err(OjasError::CapacityExceeded { .. })
+    ));
+    assert!(matches!(
+        threshold_sweep(&probs, &labels, ThresholdObjective::F1, &tiny),
+        Err(OjasError::CapacityExceeded { .. })
+    ));
+    assert!(matches!(
+        optimize_threshold(&probs, &labels, ThresholdObjective::YoudenJ, &tiny),
+        Err(OjasError::CapacityExceeded { .. })
+    ));
+    assert!(matches!(
+        adjust_prior_probs(&probs, 0.5, 0.2, &tiny),
+        Err(OjasError::CapacityExceeded { .. })
+    ));
+    assert!(matches!(
+        PriorShiftReport::evaluate(&probs, &labels, 0.5, 0.2, &policy, &tiny),
+        Err(OjasError::CapacityExceeded { .. })
+    ));
+    assert_eq!(tiny.live_bytes().unwrap(), 0);
 }

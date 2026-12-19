@@ -402,6 +402,9 @@ pub struct Trainer<B: Backend> {
     pub(crate) pending_settle: AtomicBool,
     /// 16 lowercase hex digits; see the module docs.
     pub(crate) run: String,
+    /// SHA-256 hex digest of the backing `TokenBin`, computed at construction
+    /// or resume via `TokenBin::validate_and_sha256`.
+    pub(crate) shard_digest: String,
     /// The most scratch any one optimizer call of this trainer charges
     /// ([`ojas_core::BackendCore::optimizer_scratch_bytes`]); 0 where the backend does not
     /// say.
@@ -557,7 +560,7 @@ impl<B: Backend> Trainer<B> {
     ) -> Result<Self, OjasError> {
         const OP: &str = "Trainer::new";
         let cursor = DataCursor::default();
-        let sampler = Self::check_setup(&spec, &cfg, &bin, cursor)?;
+        let (sampler, shard_digest) = Self::check_setup(&spec, &cfg, &bin, cursor)?;
         let table = param_table(&spec)?;
         if params.len() != table.len() {
             return Err(OjasError::Shape {
@@ -605,7 +608,18 @@ impl<B: Backend> Trainer<B> {
             };
             slots.push(Slot::new(info, value, moments, &cfg));
         }
-        Self::assemble(backend, spec, cfg, bin, sampler, slots, 0, cursor, run)
+        Self::assemble(
+            backend,
+            spec,
+            cfg,
+            bin,
+            sampler,
+            slots,
+            0,
+            cursor,
+            run,
+            shard_digest,
+        )
     }
 
     /// A LoRA trainer at step 0 and cursor `(0, 0)`: every base weight in
@@ -625,7 +639,7 @@ impl<B: Backend> Trainer<B> {
     ) -> Result<Self, OjasError> {
         const OP: &str = "Trainer::new_with_lora";
         let cursor = DataCursor::default();
-        let sampler = Self::check_setup(&spec, &cfg, &bin, cursor)?;
+        let (sampler, shard_digest) = Self::check_setup(&spec, &cfg, &bin, cursor)?;
         let table = param_table(&spec)?;
         if params.len() != table.len() {
             return Err(OjasError::Shape {
@@ -747,8 +761,18 @@ impl<B: Backend> Trainer<B> {
         }
         drop(host_lora);
         let optimizer_scratch = optimizer_scratch(&backend, lora_slots.iter().map(|s| &s.info))?;
-        let mut trainer =
-            Self::assemble(backend, spec, cfg, bin, sampler, base_slots, 0, cursor, run)?;
+        let mut trainer = Self::assemble(
+            backend,
+            spec,
+            cfg,
+            bin,
+            sampler,
+            base_slots,
+            0,
+            cursor,
+            run,
+            shard_digest,
+        )?;
         trainer.optimizer_scratch = optimizer_scratch;
         trainer.lora = Some(LoraTrainState {
             config: lora_cfg,
@@ -762,13 +786,14 @@ impl<B: Backend> Trainer<B> {
 
     /// Every refusal of a trainer setup that needs no parameter: the spec,
     /// the config, `seq_len` against `max_seq`, and `cursor` against the
-    /// sampler over `bin`. Returns the sampler config.
+    /// sampler over `bin`. Returns the sampler config and the streaming
+    /// SHA-256 hex digest of `bin`.
     pub(crate) fn check_setup(
         spec: &ModelSpec,
         cfg: &TrainConfig,
         bin: &TokenBin,
         cursor: DataCursor,
-    ) -> Result<SamplerConfig, OjasError> {
+    ) -> Result<(SamplerConfig, String), OjasError> {
         spec.validate_for_training()?;
         cfg.validate()?;
         if cfg.seq_len > spec.max_seq {
@@ -777,14 +802,14 @@ impl<B: Backend> Trainer<B> {
                 detail: format!("seq_len {} exceeds max_seq {}", cfg.seq_len, spec.max_seq),
             });
         }
-        let _shard_digest = bin.validate_and_sha256(spec.vocab).map_err(data_error)?;
+        let shard_digest = bin.validate_and_sha256(spec.vocab).map_err(data_error)?;
         let sampler = SamplerConfig {
             seq_len: cfg.seq_len,
             batch: cfg.batch,
             seed: cfg.data_seed,
         };
         BatchSampler::resume(bin, sampler.clone(), cursor).map_err(data_error)?;
-        Ok(sampler)
+        Ok((sampler, shard_digest))
     }
 
     /// Lightweight capability probe run at construction / resume so backends
@@ -839,6 +864,7 @@ impl<B: Backend> Trainer<B> {
         step: u64,
         cursor: DataCursor,
         run: String,
+        shard_digest: String,
     ) -> Result<Self, OjasError> {
         let rope = Rope::new_on(&spec, cfg.seq_len, &backend)?;
         let optimizer_scratch = optimizer_scratch(&backend, slots.iter().map(|s| &s.info))?;
@@ -864,6 +890,7 @@ impl<B: Backend> Trainer<B> {
             poison_cause: OnceLock::new(),
             pending_settle: AtomicBool::new(false),
             run,
+            shard_digest,
             optimizer_scratch,
             step_peak: None,
             consecutive_skips: 0,
@@ -900,6 +927,12 @@ impl<B: Backend> Trainer<B> {
     /// kept by [`Self::resume_from`].
     pub fn run_id(&self) -> &str {
         &self.run
+    }
+
+    /// SHA-256 hex digest of the backing [`TokenBin`], computed via
+    /// [`TokenBin::validate_and_sha256`].
+    pub fn shard_digest(&self) -> &str {
+        &self.shard_digest
     }
 
     /// Executes or returns state.
