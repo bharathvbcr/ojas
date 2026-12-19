@@ -343,13 +343,16 @@ Three limits are not repeated per row, so a row that hits only these is still Im
 | `cached_attention_masked_forward` | `BackendModule` | Implemented | Partial: F32 caches on device; non-F32 caches are `Unsupported` | Partial: F32 and BF16 caches on device (BF16 widened to F32); other caches are `Unsupported` |
 | `cached_attention_forward_with_bias` | `BackendModule` | Implemented | Default: refuses | Default: refuses |
 | `kv_cache_write` | `BackendModule` | Implemented | Partial: F32 caches on device; non-F32 caches are `Unsupported` | Implemented |
+| `paged_kv_write` | `BackendModule` | Implemented | Default: refuses | Implemented (WGSL, `paged_kv_block.wgsl`) |
+| `paged_kv_attention_forward` | `BackendModule` | Implemented | Default: refuses | Implemented (WGSL, `paged_kv_block.wgsl`) |
 | `dequant_affine_bf16` | `BackendModule` | Implemented | Partial: `group_size != 64` and non-zero byte-offset operand windows return `Unsupported` (no silent host CPU download) | Implemented |
 | `dequant_fp8_bf16` | `BackendModule` | Implemented | Unsupported (`OjasError::Unsupported`; no native Metal FP8 dequant kernel, refuses silent host CPU download) | Implemented (WGSL, `quant.wgsl`) |
 | `paged_kv_cache_write` | `BackendModule` | Implemented | Default: refuses | Implemented (WGSL, `paged_kv.wgsl`) |
 | `paged_kv_copy_blocks` | `BackendModule` | Implemented | Default: refuses | Implemented (WGSL, `paged_kv.wgsl`) |
 | `paged_attention_forward` | `BackendModule` | Implemented | Default: refuses | Implemented (WGSL, `paged_kv.wgsl`) |
-| `linear_q_forward` | `BackendModule` | Implemented | Partial: an operand window at a non-zero byte offset is `Unsupported` (`ojas-metal/src/backend.rs`) | Default: via `dequant_affine_bf16` and `linear_forward` |
+| `linear_q_forward` | `BackendModule` | Implemented | Partial: an operand window at a non-zero byte offset is `Unsupported` (`ojas-metal/src/backend.rs`) | Implemented (WGSL, `quant_unified.wgsl`) |
 | `linear_q_backward_input` | `BackendModule` | Implemented | Partial: an operand window at a non-zero byte offset is `Unsupported` (`ojas-metal/src/backend.rs`) | Default: via `dequant_affine_bf16` and `linear_backward_input` |
+| `linear_quant_forward` | `BackendModule` | Implemented | Partial: `QuantScheme::Affine` delegates to `linear_q_forward`; non-Affine schemes are `Unsupported` | Implemented (WGSL, `quant_unified.wgsl`) |
 | `sub_forward` | `BackendFloat` | Implemented | Implemented | Implemented |
 | `sub_backward` | `BackendFloat` | Implemented | Implemented | Implemented |
 | `div_forward` | `BackendFloat` | Implemented | Implemented | Implemented |
