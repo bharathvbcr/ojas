@@ -1,0 +1,226 @@
+name: reusable-rustdoc
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: JSON array of runner labels (e.g. '["ubuntu-24.04"]')
+        type: string
+        default: '["ubuntu-24.04"]'
+      timeout-minutes:
+        description: Job timeout in minutes
+        type: number
+        default: 30
+      checkout-path:
+        description: Relative path to check out the calling repository
+        type: string
+        default: .
+      working-directory:
+        description: Working directory for cargo doc invocations
+        type: string
+        default: .
+      doc-args-list:
+        description: Newline-separated argument lines appended to `cargo doc --no-deps`
+        type: string
+        default: '--workspace'
+      rust-toolchain:
+        description: Rust toolchain to install via rustup
+        type: string
+        default: stable
+      install-metal-toolchain:
+        description: Download/verify Xcode MetalToolchain on macOS runners
+        type: boolean
+        default: false
+      checkout-ojas:
+        description: Check out bharathvbcr/ojas beside the calling repository
+        type: boolean
+        default: false
+      ojas-repository:
+        description: Repository slug for ojas sibling checkout
+        type: string
+        default: bharathvbcr/ojas
+      ojas-ref:
+        description: Git ref for ojas sibling checkout (ignored if ojas-pin-file is set)
+        type: string
+        default: main
+      ojas-pin-file:
+        description: Path to 40-char hex SHA pin file for ojas (e.g. code/research/ojas-cuda/OJAS_PIN)
+        type: string
+        default: ''
+      ojas-path:
+        description: Checkout path for ojas sibling
+        type: string
+        default: code/research/ojas
+      checkout-lappi:
+        description: Check out bharathvbcr/Lappi-decision beside the calling repository
+        type: boolean
+        default: false
+      lappi-ref:
+        description: Git ref for Lappi-decision sibling checkout (ignored if lappi-pin-file is set)
+        type: string
+        default: main
+      lappi-pin-file:
+        description: Path to 40-char hex SHA pin file for Lappi-decision (e.g. code/research/ojas-cuda/LAPPI_PIN)
+        type: string
+        default: ''
+      lappi-path:
+        description: Checkout path for Lappi-decision sibling
+        type: string
+        default: code/research/Lappi-decision
+      flock-path:
+        description: Optional flock lock file path (e.g. /srv/ci/gate.lock on forge)
+        type: string
+        default: ''
+      gate-wait-s:
+        description: Seconds to wait for flock-path before failing
+        type: number
+        default: 5400
+      work-timeout:
+        description: Per-invocation timeout(1) budget when flock-path is set
+        type: string
+        default: 20m
+
+permissions:
+  contents: read
+
+jobs:
+  rustdoc:
+    name: rustdoc (-D warnings)
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTDOCFLAGS: -D warnings
+      CUDA_VISIBLE_DEVICES: ""
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ${{ inputs.checkout-path }}
+          persist-credentials: false
+
+      - name: Resolve ojas pin file
+        if: ${{ inputs.checkout-ojas && inputs.ojas-pin-file != '' }}
+        id: ojas_pin
+        shell: bash
+        env:
+          PIN_FILE: ${{ inputs.ojas-pin-file }}
+        run: |
+          mapfile -t lines < "$PIN_FILE"
+          if (( ${#lines[@]} != 1 )) || ! LC_ALL=C grep -Eq '^[0-9a-f]{40}$' <<< "${lines[0]}"; then
+            echo "::error::$PIN_FILE must contain a single 40-character lowercase hex commit SHA" >&2
+            exit 1
+          fi
+          printf 'ref=%s\n' "${lines[0]}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ inputs.checkout-ojas }}
+        with:
+          repository: ${{ inputs.ojas-repository }}
+          ref: ${{ inputs.ojas-pin-file != '' && steps.ojas_pin.outputs.ref || inputs.ojas-ref }}
+          path: ${{ inputs.ojas-path }}
+          persist-credentials: false
+
+      - name: Resolve Lappi-decision pin file
+        if: ${{ inputs.checkout-lappi && inputs.lappi-pin-file != '' }}
+        id: lappi_pin
+        shell: bash
+        env:
+          PIN_FILE: ${{ inputs.lappi-pin-file }}
+        run: |
+          mapfile -t lines < "$PIN_FILE"
+          if (( ${#lines[@]} != 1 )) || ! LC_ALL=C grep -Eq '^[0-9a-f]{40}$' <<< "${lines[0]}"; then
+            echo "::error::$PIN_FILE must contain a single 40-character lowercase hex commit SHA" >&2
+            exit 1
+          fi
+          printf 'ref=%s\n' "${lines[0]}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ inputs.checkout-lappi }}
+        with:
+          repository: bharathvbcr/Lappi-decision
+          ref: ${{ inputs.lappi-pin-file != '' && steps.lappi_pin.outputs.ref || inputs.lappi-ref }}
+          path: ${{ inputs.lappi-path }}
+          persist-credentials: false
+
+      - name: Rust toolchain
+        shell: bash
+        env:
+          TOOLCHAIN: ${{ inputs.rust-toolchain }}
+        run: |
+          rustup toolchain install "$TOOLCHAIN" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
+
+      - name: Install Metal Toolchain
+        if: ${{ inputs.install-metal-toolchain && runner.os == 'macOS' }}
+        shell: bash
+        run: |
+          if xcrun --find metal >/dev/null 2>&1; then
+            echo "Metal compiler already present: $(xcrun --find metal)"
+          else
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun metal --version
+
+      - name: Build rustdoc (-D warnings)
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          DOC_ARGS_LIST: ${{ inputs.doc-args-list }}
+          FLOCK_PATH: ${{ inputs.flock-path }}
+          GATE_WAIT_S: ${{ inputs.gate-wait-s }}
+          WORK_TIMEOUT: ${{ inputs.work-timeout }}
+          TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
+        run: |
+          set -euo pipefail
+          parse_duration_s() {
+            local raw="$1"
+            case "$raw" in
+              *h) echo $(( ${raw%h} * 3600 )) ;;
+              *m) echo $(( ${raw%m} * 60 )) ;;
+              *s) echo $(( ${raw%s} )) ;;
+              *)  echo $(( raw )) ;;
+            esac
+          }
+          run_docs() {
+            local rc=0
+            local count=0
+            while IFS= read -r line; do
+              line="${line#"${line%%[![:space:]]*}"}"
+              line="${line%"${line##*[![:space:]]}"}"
+              [[ -z "$line" || "$line" == \#* ]] && continue
+              count=$((count + 1))
+              # Word-splitting is intentional for cargo doc flags.
+              # shellcheck disable=SC2086
+              echo "::group::cargo doc --no-deps $line"
+              if ! cargo doc --no-deps $line; then
+                rc=1
+              fi
+              echo "::endgroup::"
+            done <<< "$DOC_ARGS_LIST"
+            if (( count == 0 )); then
+              echo "::error::doc-args-list must contain at least one non-comment argument line" >&2
+              return 1
+            fi
+            return "$rc"
+          }
+          if [[ -n "$FLOCK_PATH" ]]; then
+            work_s=$(parse_duration_s "$WORK_TIMEOUT")
+            max_wait_s=$(( TIMEOUT_MINUTES * 60 - work_s - 120 ))
+            if (( max_wait_s < 60 )); then
+              max_wait_s=60
+            fi
+            effective_wait_s="$GATE_WAIT_S"
+            if (( effective_wait_s > max_wait_s )); then
+              echo "::warning::Capping gate-wait-s from ${GATE_WAIT_S}s to ${max_wait_s}s to fit within timeout-minutes (${TIMEOUT_MINUTES}m) minus work-timeout (${WORK_TIMEOUT})"
+              effective_wait_s="$max_wait_s"
+            fi
+            export DOC_ARGS_LIST
+            export -f run_docs
+            rc=0
+            flock -o -w "$effective_wait_s" -E 75 "$FLOCK_PATH" timeout -k 60 "$WORK_TIMEOUT" bash -c 'run_docs' || rc=$?
+            [ "$rc" != 75 ] || echo "::error::$FLOCK_PATH was not free within $effective_wait_s s; rustdoc did not run"
+            [ "$rc" != 124 ] || echo "::error::rustdoc exceeded its work budget ($WORK_TIMEOUT)"
+            exit "$rc"
+          else
+            run_docs
+          fi

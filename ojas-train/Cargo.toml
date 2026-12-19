@@ -3,8 +3,11 @@ name = "ojas-train"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+homepage.workspace = true
+readme = "README.md"
 description = "Training loop, schedules and recipes over ojas. Shell: SHA-256 for artifact digests."
 
 [dependencies]
@@ -17,6 +20,7 @@ ojas-io = { version = "0.1.0", path = "../ojas-io" }
 
 [dev-dependencies]
 ojas-cpu = { path = "../ojas-cpu" }
+ojas-nn = { path = "../ojas-nn" }
 
 # The moved Lappi oracle tests live in tests/lappi/ (subdirectories are not
 # auto-discovered); each declares `mod common;`, which resolves beside it.
