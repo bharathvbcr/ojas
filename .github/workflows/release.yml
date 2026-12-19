@@ -7,11 +7,11 @@ name: Release
 #                         green-CI gate (`test.yml` for $GITHUB_SHA), tag/manifest
 #                         parity, `scripts/check_release_ready.sh` (including
 #                         MIGRATION.md -> CHANGELOG.md PR parity), packaging of
-#                         all 24 publishable crates with 10 MiB `.crate` size
+#                         all 23 publishable crates with 10 MiB `.crate` size
 #                         gate, and crates.io version-collision check.
 #   2. publish-crates     (contents: read, id-token: write):
 #                         authenticates via crates.io Trusted Publishing (OIDC)
-#                         and publishes all 24 publishable crates in topological
+#                         and publishes all 23 publishable crates in topological
 #                         order via `scripts/publish_crates.sh --publish`.
 #   3. github-release     (contents: write):
 #                         creates the GitHub Release with `--target "$GITHUB_SHA"`
@@ -104,7 +104,7 @@ jobs:
           ./scripts/check_release_ready_test.sh
           ./scripts/check_release_ready.sh
 
-      - name: Package all 24 publishable crates and enforce 10 MiB .crate size gate
+      - name: Package all 23 publishable crates and enforce 10 MiB .crate size gate
         run: |
           chmod +x scripts/publish_crates.sh
           cargo fetch --locked
@@ -135,7 +135,7 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
 
-      - name: Publish all 24 crates in topological order via crates.io Trusted Publishing (OIDC)
+      - name: Publish all 23 crates in topological order via crates.io Trusted Publishing (OIDC)
         env:
           FALLBACK_CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |

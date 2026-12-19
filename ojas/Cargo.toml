@@ -18,7 +18,6 @@ name = "ojas"
 [features]
 default = []
 wgpu = ["dep:ojas-wgpu"]
-metal = ["dep:ojas-metal"]
 hip = ["dep:ojas-hip"]
 
 [dependencies]
@@ -35,5 +34,4 @@ ojas-nn = { version = "0.1.0", path = "../ojas-nn" }
 ojas-train = { version = "0.1.0", path = "../ojas-train" }
 
 ojas-wgpu = { version = "0.1.0", path = "../ojas-wgpu", optional = true }
-ojas-metal = { version = "0.1.0", path = "../ojas-metal", optional = true }
 ojas-hip = { version = "0.1.0", path = "../ojas-hip", optional = true }

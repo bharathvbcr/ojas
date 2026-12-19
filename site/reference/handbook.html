@@ -164,7 +164,6 @@
 <li><a href="crate-ojas-io.html">ojas-io</a></li>
 <li><a href="crate-ojas-kernelgen.html">ojas-kernelgen</a></li>
 <li><a href="crate-ojas-kernels.html">ojas-kernels</a></li>
-<li><a href="crate-ojas-metal.html">ojas-metal</a></li>
 <li><a href="crate-ojas-model.html">ojas-model</a></li>
 <li><a href="crate-ojas-nn.html">ojas-nn</a></li>
 <li><a href="crate-ojas-oracle.html">ojas-oracle</a></li>
@@ -302,7 +301,7 @@
 <tr><td><a href="crate-ojas-cpu.html">ojas-cpu</a></td><td>CPU reference backend, both the Exact and Fast tiers</td></tr>
 <tr><td><a href="crate-ojas-simd.html">ojas-simd</a></td><td>Fast-tier f32 GEMM (NEON, AVX2+FMA, optional Accelerate)</td></tr>
 <tr><td><a href="crate-ojas-autograd.html">ojas-autograd</a></td><td>The reverse-mode tape and the f64 gradient-check oracle</td></tr>
-<tr><td><a href="crate-ojas-metal.html">ojas-metal</a></td><td>Metal 4 backend adapter over tessl</td></tr>
+<tr><td><a href="https://github.com/bharathvbcr/tessl/blob/main/ojas-metal/README.md" rel="noopener">ojas-metal</a></td><td>Metal 4 backend adapter over tessl (in <code>bharathvbcr/tessl</code>)</td></tr>
 <tr><td><a href="crate-ojas-wgpu.html">ojas-wgpu</a></td><td>Portable WGSL backend through wgpu (Metal HAL on macOS, Vulkan elsewhere)</td></tr>
 <tr><td><a href="crate-ojas-hip.html">ojas-hip</a></td><td>Optional ROCm/HIP memory and execution probe, feature-gated, not a <code>Backend</code></td></tr>
 <tr><td><a href="crate-ojas-device.html">ojas-device</a></td><td>Device kinds, host probing, memory planning, no silent CPU fallback</td></tr>
@@ -322,7 +321,7 @@
 <h2 id="extension--companion-docs">Extension &amp; companion docs <a class="anchor" href="#extension--companion-docs" aria-label="Link to this section">#</a></h2>
 <p><code>extensions/tessl</code> and <code>ffi/gusset</code> live inside this monorepo; <code>sparsl</code> is an optional external repository (<code>AGENTS.md:31-45</code>):</p>
 <ul>
-<li><code>tessl</code> docs index: <a href="https://github.com/bharathvbcr/ojas/blob/main/extensions/tessl/docs/README.md" rel="noopener">extensions/tessl/docs/README.md</a> (upstream mirror: <a href="https://github.com/bharathvbcr/tessl/blob/main/docs/README.md" rel="noopener">tessl/docs/README.md</a>)
+<li><code>tessl</code> docs index: <a href="https://github.com/bharathvbcr/tessl/blob/main/docs/README.md" rel="noopener">tessl/docs/README.md</a>
 </li>
 <li><code>sparsl</code> README: <a href="https://github.com/bharathvbcr/sparsl/blob/main/README.md" rel="noopener">sparsl/README.md</a>
 </li>

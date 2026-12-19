@@ -14,7 +14,6 @@ use ojas_core::{
     Numerics, OjasError, SubnormalMode, Tensor, CORE_EXACT_OPS,
 };
 use ojas_cpu::CpuBackend;
-use ojas_metal::{Conv2dTensorOps, MetalBackend};
 use ojas_test_support::skip::{open_or_skip, Gpu};
 use ojas_wgpu::WgpuBackend;
 
@@ -506,10 +505,6 @@ fn all_in_tree_backends_declare_core_exact_ops_and_subnormal_mode() {
     let wgpu_caps = WgpuBackend::capabilities_for(Numerics::Exact);
     assert_eq!(wgpu_caps.subnormals, SubnormalMode::FlushToZero);
     assert!(wgpu_caps.non_exact_ops(CORE_EXACT_OPS).is_empty());
-
-    let metal_caps = MetalBackend::capabilities_for(Numerics::Exact, Conv2dTensorOps::Off);
-    assert_eq!(metal_caps.subnormals, SubnormalMode::FlushToZero);
-    assert!(metal_caps.non_exact_ops(CORE_EXACT_OPS).is_empty());
 }
 
 #[test]

@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Ordered packaging and crates.io publishing helper for the 24 publishable
-# crates in the ojas workspace (`gusset` and 23 `ojas*` crates).
+# Ordered packaging and crates.io publishing helper for the 23 publishable
+# crates in the ojas workspace (`gusset` and 22 `ojas*` crates).
 #
-# `tessl` is not a member of this workspace: it is packaged and published
-# exclusively from the standalone `bharathvbcr/tessl` repository.
+# `tessl` and `ojas-metal` are not members of this workspace: they are
+# packaged and published exclusively from the standalone `bharathvbcr/tessl`
+# repository.
 #
 # Internal helper crates (`ojas-oracle`, `ojas-test-support`, `xtask`,
 # `gusset-example`) declare `publish = false` and are excluded
@@ -20,7 +21,7 @@
 #                    Query crates.io for every crate's current version and fail
 #                    if any `name@version` is already published.
 #   --dry-run        Run `cargo publish --workspace --dry-run --no-verify`
-#                    across all 24 publishable crates in dependency order,
+#                    across all 23 publishable crates in dependency order,
 #                    enforcing the 10 MiB `.crate` size gate and failing
 #                    closed on unexpected crates.io version collisions.
 #   --publish        Publish each crate in topological order, skipping versions
@@ -76,7 +77,7 @@ if [ -z "$MODE" ]; then
   exit 2
 fi
 
-# Topological publish order for all 24 publishable crates in the ojas workspace.
+# Topological publish order for all 23 publishable crates in the workspace.
 CRATES=(
   gusset
   ojas-core
@@ -96,7 +97,6 @@ CRATES=(
   ojas-train
   ojas-infer
   ojas-model
-  ojas-metal
   ojas-cluster
   ojas-qwen35
   ojas-ml
