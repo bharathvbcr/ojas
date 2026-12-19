@@ -93,12 +93,22 @@ fn relu_refuses_what_every_pointwise_op_refuses() {
         Err(OjasError::Dtype { .. }) => {}
         other => panic!("expected Dtype, got {other:?}"),
     }
-    // A transposed view is not read in storage order.
+    // A transposed view is read in logical order, not storage order.
     let base = t(
         &(0..12).map(|i| i as f32 - 6.0).collect::<Vec<_>>(),
         &[3, 4],
     );
-    assert_shape(cpu.relu_forward(&base.view(&[4, 3], &[1, 4], 0).unwrap()));
+    let tr = base.view(&[4, 3], &[1, 4], 0).unwrap();
+    let mut tr_logical = Vec::with_capacity(12);
+    for r in 0..4 {
+        for c in 0..3 {
+            tr_logical.push((c * 4 + r) as f32 - 6.0);
+        }
+    }
+    assert_eq!(
+        v(&cpu.relu_forward(&tr).unwrap()),
+        v(&cpu.relu_forward(&t(&tr_logical, &[4, 3])).unwrap())
+    );
     // An output over the budget.
     let tight = CpuBackend::with_threads(Budget::new(64), 1).unwrap();
     assert_capacity(tight.relu_forward(&t(&[1.0; 32], &[32])));
