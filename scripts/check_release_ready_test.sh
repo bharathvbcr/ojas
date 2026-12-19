@@ -108,4 +108,33 @@ rm -f "$R5/SECURITY.md"
 git -C "$R5" commit -q -am rm-security
 expect_fail "missing SECURITY.md" "$SCRIPT" --root "$R5"
 
-echo "check_release_ready_test: all 7 cases passed"
+# 8. MIGRATION.md PR parity passes when all heading PRs appear in CHANGELOG.md.
+R6="$TMP/r6"
+make_repo "$R6"
+cat >"$R6/MIGRATION.md" <<'EOF'
+# Migration Guide
+
+## Breaking API change (PR `#307`)
+
+Details.
+EOF
+sed -i 's/- Initial release./- Initial release (PR `#307`)./' "$R6/CHANGELOG.md"
+git -C "$R6" add -A
+git -C "$R6" commit -q -m migration-parity-ok
+"$SCRIPT" --root "$R6" --tag v0.1.0 >/dev/null
+
+# 9. MIGRATION.md PR missing from CHANGELOG.md fails closed.
+R7="$TMP/r7"
+make_repo "$R7"
+cat >"$R7/MIGRATION.md" <<'EOF'
+# Migration Guide
+
+## Missing breaking API change (PR `#307`)
+
+Details.
+EOF
+git -C "$R7" add -A
+git -C "$R7" commit -q -m migration-parity-missing
+expect_fail "missing MIGRATION.md PR in CHANGELOG.md" "$SCRIPT" --root "$R7"
+
+echo "check_release_ready_test: all 9 cases passed"

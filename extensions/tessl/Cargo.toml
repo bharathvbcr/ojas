@@ -46,6 +46,17 @@ exclude = [
     "numcheck/**",
     # Repo-local Cargo config (the dependency cooldown); not part of the package.
     ".cargo/**",
+    # Large test fixtures, benchmarks, docs, Python bindings, and repo tooling
+    # are not needed by crates.io consumers and exceed the 10 MiB archive limit.
+    "tests/fixtures/**",
+    "bench/**",
+    "docs/**",
+    "python/**",
+    "scripts/**",
+    "tools/**",
+    "specs/**",
+    ".github/**",
+    ".claude/**",
 ]
 
 # tessl is Apple-silicon only: `objc2-metal` is an unconditional dependency and

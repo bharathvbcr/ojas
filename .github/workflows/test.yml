@@ -70,6 +70,10 @@ jobs:
           ./scripts/check_workflow_gates.sh
       - name: Deny policy merger self-test
         run: ./ci/merge_deny_test.sh
+      - name: Release readiness and changelog parity gate
+        run: |
+          ./scripts/check_release_ready_test.sh
+          ./scripts/check_release_ready.sh
       - name: fmt
         run: ./scripts/fmt_check.sh
       - name: Generated GPU kernels are fresh (ojas-kernelgen --check)
