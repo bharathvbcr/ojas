@@ -661,4 +661,60 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn card_capped_dry_run_refuses_when_allocations_exceed_tighter_cap() {
+        let backend = ojas_cpu::CpuBackend::new(Budget::new(10_000));
+        let err = dry_run(&backend, 4_096, 1_000, 0, |budget| {
+            let _a = budget.try_reserve(600)?;
+            let _b = budget.try_reserve(600)?;
+            Ok::<(), OjasError>(())
+        })
+        .unwrap_err();
+        let PreflightError::Refused(r) = err else {
+            panic!("expected Refused, got {err:?}");
+        };
+        assert_eq!(r.reason, RefusalReason::DryRun);
+        assert_eq!(r.tokens, 4_096);
+        assert_eq!(r.bucket, 4_096);
+        assert_eq!(r.cap_bytes, 1_000);
+        assert_eq!(r.live_bytes, 600);
+        assert_eq!(r.estimated_bytes, 1_200);
+        assert_eq!(r.measured_peak_bytes, Some(600));
+        assert_eq!(backend.budget().live_bytes().unwrap(), 0);
+    }
+
+    #[test]
+    fn card_capped_dry_run_counts_parent_live_and_external_live_bytes() {
+        let backend = ojas_cpu::CpuBackend::new(Budget::new(10_000));
+        let _resident = backend.budget().try_reserve(500).unwrap();
+        // Caller cap 2_000 minus 300 external live => effective cap 1_700;
+        // parent already holds 500, leaving 1_200 for the dry run.
+        let ok = dry_run(&backend, 4_096, 2_000, 300, |budget| {
+            let _a = budget.try_reserve(1_000)?;
+            Ok::<u32, OjasError>(42)
+        })
+        .unwrap();
+        assert_eq!(ok.value, 42);
+        assert_eq!(ok.peak_bytes, 1_000);
+
+        let err = dry_run(&backend, 4_096, 2_000, 300, |budget| {
+            let _a = budget.try_reserve(800)?;
+            let _b = budget.try_reserve(500)?;
+            Ok::<(), OjasError>(())
+        })
+        .unwrap_err();
+        let PreflightError::Refused(r) = err else {
+            panic!("expected Refused, got {err:?}");
+        };
+        assert_eq!(r.reason, RefusalReason::DryRun);
+        // dry_run reports a card-capped refusal against the card cap the caller passed
+        // (2_000), with live counting the parent (500), the dry run (800) and the external
+        // bytes (300), as tests/preflight.rs pins: 1_600 live + 500 requested = 2_100.
+        assert_eq!(r.cap_bytes, 2_000);
+        assert_eq!(r.live_bytes, 1_600);
+        assert_eq!(r.estimated_bytes, 2_100);
+        assert_eq!(r.measured_peak_bytes, Some(800));
+        assert_eq!(backend.budget().live_bytes().unwrap(), 500);
+    }
 }
