@@ -153,7 +153,9 @@ pub use quant::{
     AFFINE_GROUP_SIZE, AFFINE_GROUP_SIZES, AFFINE_ORACLE_MLX_VERSION, AFFINE_QUANTISER_ID,
 };
 pub use rng::SplitMix64;
-pub use rope::{mrope_tables, mrope_text_tables, MropeSection};
+pub use rope::{
+    mrope_tables, mrope_text_tables, rope_tables_1d, rope_tables_2d, MropeSection, RopeScaling,
+};
 pub use schedule::{
     scaled_lr, CosineSchedule, Decay, LrSchedule, ScheduleError, WsdSchedule, COSINE_FLOOR_FRAC,
     MAX_LOSS_POINTS, WSD_DECAY_FRAC,

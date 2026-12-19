@@ -742,6 +742,204 @@ pub(crate) fn log_softmax_backward(
     scanned_f32(op, exec, out, out_shape)
 }
 
+#[inline]
+fn sigmoid_f64(xd: f64) -> f64 {
+    if xd >= 0.0 {
+        1.0 / (1.0 + exp_f64(-xd))
+    } else {
+        let e = exp_f64(xd);
+        e / (1.0 + e)
+    }
+}
+
+#[inline]
+fn softplus_scalar_f64(x: f32) -> f32 {
+    let xd = f64::from(x);
+    let y = if xd >= 0.0 {
+        xd + log1p_f64(exp_f64(-xd))
+    } else {
+        log1p_f64(exp_f64(xd))
+    };
+    y as f32
+}
+
+pub(crate) fn softplus_forward(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    x: &[f32],
+    out_shape: &[usize],
+) -> Result<Tensor, OjasError> {
+    unary_map(op, budget, exec, out_shape, x, softplus_scalar_f64)
+}
+
+pub(crate) fn softplus_backward(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    x: &[f32],
+    grad_y: &[f32],
+    out_shape: &[usize],
+) -> Result<Tensor, OjasError> {
+    binary_map(op, budget, exec, out_shape, x, grad_y, |v, g| {
+        (f64::from(g) * sigmoid_f64(f64::from(v))) as f32
+    })
+}
+
+fn check_sequence_targets(
+    op: &'static str,
+    targets: &[u32],
+    vocab: usize,
+    ignore_index: Option<u32>,
+) -> Result<(), OjasError> {
+    for (row, &t) in targets.iter().enumerate() {
+        if ignore_index == Some(t) {
+            continue;
+        }
+        if (t as usize) >= vocab {
+            return Err(OjasError::OutOfRange {
+                op,
+                detail: format!("target {t} at row {row} is out of range for vocab {vocab}"),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sequence_log_probs_forward(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    logits: &[f32],
+    targets: &[u32],
+    ignore_index: Option<u32>,
+    dims: CeDims,
+    out_shape: &[usize],
+) -> Result<Tensor, OjasError> {
+    let CeDims { rows, vocab } = dims;
+    let n = product(op, &[rows, vocab])?;
+    if logits.len() != n || targets.len() != rows {
+        return Err(shape(
+            op,
+            "sequence_log_probs data length does not match shape",
+        ));
+    }
+    check_sequence_targets(op, targets, vocab, ignore_index)?;
+    let mut out = Scratch::<f32>::try_alloc(rows, budget)?;
+    scoped::chunks_into_n(
+        exec,
+        [out.as_mut_slice()],
+        rows,
+        [1],
+        (CHUNK / vocab.max(1)).max(1),
+        |range, [dst]| {
+            for (local_r, dst_val) in dst.iter_mut().enumerate() {
+                let r = range.start + local_r;
+                let t = targets[r];
+                if ignore_index == Some(t) {
+                    *dst_val = 0.0;
+                    continue;
+                }
+                let t_idx = t as usize;
+                let row = &logits[r * vocab..(r + 1) * vocab];
+                let mut m = row[0];
+                for &v in &row[1..] {
+                    if v > m {
+                        m = v;
+                    }
+                }
+                let md = f64::from(m);
+                let mut sum_other = 0.0f64;
+                for (v_idx, &v) in row.iter().enumerate() {
+                    if v_idx != t_idx {
+                        sum_other += exp_f64(f64::from(v) - md);
+                    }
+                }
+                let lp = if row[t_idx] == m {
+                    -log1p_f64(sum_other)
+                } else {
+                    let t_diff = f64::from(row[t_idx]) - md;
+                    let total = exp_f64(t_diff) + sum_other;
+                    t_diff - ln_f64(total)
+                };
+                *dst_val = lp as f32;
+            }
+            Ok(())
+        },
+    )?;
+    scanned_f32(op, exec, out, out_shape)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sequence_log_probs_backward(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    logits: &[f32],
+    targets: &[u32],
+    grad_y: &[f32],
+    ignore_index: Option<u32>,
+    dims: CeDims,
+    logits_shape: &[usize],
+) -> Result<Tensor, OjasError> {
+    let CeDims { rows, vocab } = dims;
+    let n = product(op, &[rows, vocab])?;
+    if logits.len() != n || targets.len() != rows || grad_y.len() != rows {
+        return Err(shape(
+            op,
+            "sequence_log_probs backward data length does not match shape",
+        ));
+    }
+    check_sequence_targets(op, targets, vocab, ignore_index)?;
+    let mut out = Scratch::<f32>::try_alloc(n, budget)?;
+    scoped::chunks_into_n(
+        exec,
+        [out.as_mut_slice()],
+        rows,
+        [vocab],
+        (CHUNK / vocab.max(1)).max(1),
+        |range, [dst]| {
+            for (local_r, d_row) in dst.chunks_exact_mut(vocab).enumerate() {
+                let r = range.start + local_r;
+                let t = targets[r];
+                if ignore_index == Some(t) {
+                    d_row.fill(0.0);
+                    continue;
+                }
+                let t_idx = t as usize;
+                let row = &logits[r * vocab..(r + 1) * vocab];
+                let mut m = row[0];
+                for &v in &row[1..] {
+                    if v > m {
+                        m = v;
+                    }
+                }
+                let md = f64::from(m);
+                let mut sum_other = 0.0f64;
+                for (v_idx, &v) in row.iter().enumerate() {
+                    if v_idx != t_idx {
+                        sum_other += exp_f64(f64::from(v) - md);
+                    }
+                }
+                let t_term = exp_f64(f64::from(row[t_idx]) - md);
+                let total = t_term + sum_other;
+                let gd = f64::from(grad_y[r]);
+                for (v_idx, (d, &v)) in d_row.iter_mut().zip(row).enumerate() {
+                    if v_idx == t_idx {
+                        *d = (gd * (sum_other / total)) as f32;
+                    } else {
+                        let p = exp_f64(f64::from(v) - md) / total;
+                        *d = (-gd * p) as f32;
+                    }
+                }
+            }
+            Ok(())
+        },
+    )?;
+    scanned_f32(op, exec, out, logits_shape)
+}
+
 #[derive(Clone, Copy)]
 struct BcastAxis {
     extent: usize,
