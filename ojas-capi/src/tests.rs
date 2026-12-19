@@ -2415,6 +2415,37 @@ fn load_metal_or_skip(path: &str) -> Option<session::Session> {
     open_or_skip(Gpu::Wgpu, "Metal-provider load", loaded)
 }
 
+/// A registered Metal provider whose device does not open (tessl's
+/// `ojas-metal` on a Mac with no Metal 4 GPU) is the structured Metal
+/// `no_device` refusal, and leaves no session.
+#[test]
+fn a_metal_provider_with_no_device_is_the_structured_metal_refusal() {
+    struct NoMetalDevice;
+    impl crate::external::ExternalDeviceProvider for NoMetalDevice {
+        fn open(
+            &self,
+            _budget: ojas_core::Budget,
+        ) -> Result<Arc<dyn ojas_core::Backend + Send + Sync>, ojas_device::DeviceError> {
+            Err(ojas_device::DeviceError::NoDevice {
+                kind: ojas_device::Device::Metal,
+                detail: "no Metal 4 command queue".to_string(),
+            })
+        }
+    }
+
+    let (_g, _dir) = fresh();
+    crate::external::register_external_device_provider(load::DEVICE_METAL, Arc::new(NoMetalDevice))
+        .unwrap();
+    let _provider = MetalProviderRegistration;
+    let err = load_device(load::DEVICE_METAL, 1, "model.safetensors").unwrap_err();
+    assert!(
+        err.starts_with("ojas:REFUSAL[class=device_unavailable,device=metal,reason=no_device]:"),
+        "{err}"
+    );
+    assert!(err.contains("no Metal 4 command queue"), "{err}");
+    assert_eq!(session::session_count(), 0);
+}
+
 #[test]
 fn a_registered_metal_provider_serves_metal_sessions_until_it_is_unregistered() {
     let (_g, _dir) = fresh();
