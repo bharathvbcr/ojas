@@ -30,7 +30,7 @@ ojas serves as the central framework within a **modular compute ecosystem**:
 ojas pairs a compile-time safe Rust engine with an in-process Go API via `gusset`, zero-copy tensor views, reverse-mode automatic differentiation, and strict memory budgeting.
 
 > [!TIP]
-> **Setting up a checkout?** A single `git clone` of `ojas` includes `extensions/tessl` and `ffi/gusset` in one Cargo workspace, and linked `git worktree` checkouts work natively on every OS. [Quick start](#quick-start) has the layout, the toolchains, and a copy-paste [agent set-up prompt](#agent-set-up-prompt).
+> **Setting up a checkout?** A single `git clone` of `ojas` includes `ffi/gusset` in one Cargo workspace, and linked `git worktree` checkouts work natively on every OS. The Metal backend (`ojas-metal`) and `tessl` live in [bharathvbcr/tessl](https://github.com/bharathvbcr/tessl), which depends on ojas, never the reverse. [Quick start](#quick-start) has the layout, the toolchains, and a copy-paste [agent set-up prompt](#agent-set-up-prompt).
 
 ## Key Architectural Guarantees
 - **Bit-Identical Reproducibility:** Single-threaded-order, index-increasing accumulation under `Numerics::Exact` guarantees bit-identical results across thread counts, worker scheduling, and machines.
@@ -471,13 +471,13 @@ All 27 workspace members from `Cargo.toml` are listed above. The Apple Silicon M
 
 ### Checkout layout
 
-`ojas`, `extensions/tessl` (Apple Silicon Metal 4 extension), and `ffi/gusset` (in-process Rust/Go FFI runtime) live in this single repository and Cargo workspace. A single `git clone` builds and tests the entire public stack on Linux and macOS, and linked `git worktree` checkouts work natively with one `Cargo.lock`.
+`ojas` and `ffi/gusset` (in-process Rust/Go FFI runtime) live in this single repository and Cargo workspace. A single `git clone` builds and tests it on Linux and macOS, and linked `git worktree` checkouts work natively with one `Cargo.lock`. The dependency graph is one-way: `tessl` and the Metal crates depend on ojas crates by git revision, and no ojas manifest depends on them.
 
 | Path | Component | Needed for |
 | :--- | :--- | :--- |
-| `.` | `ojas-*` crates | Core framework, CPU/SIMD/wgpu/Metal backends, autograd, models, trainer, Go C ABI |
-| `extensions/tessl` | `tessl`, `numcheck` | Apple Silicon Metal 4 runtime and kernels (`cfg(target_os = "macos")`; builds as a stub off macOS without Xcode) |
+| `.` | `ojas-*` crates | Core framework, CPU/SIMD/wgpu backends, autograd, models, trainer, Go C ABI |
 | `ffi/gusset` | `gusset`, `gusset-example` | In-process Rust-to-Go FFI runtime contract used by `ojas-capi`, `ojas-gusset-engine`, and `go/` |
+| `tessl` (external) | [bharathvbcr/tessl](https://github.com/bharathvbcr/tessl) | Apple Silicon Metal 4 runtime and kernels, and the `ojas-metal`, `ojas-cluster-metal` and `ojas-qwen35-metal` crates; it pins ojas crates by git revision |
 | `sparsl` (external, optional) | [bharathvbcr/sparsl](https://github.com/bharathvbcr/sparsl) | Optional sparse extension; no ojas manifest depends on it |
 
 ```bash
@@ -489,7 +489,7 @@ cd ojas
 
 - **Rust:** stable, at least the workspace `rust-version` in `Cargo.toml` (1.100), with `clippy` and `rustfmt`.
 - **Go:** at least the `go` line in `go/go.mod` (1.27); CI uses the latest 1.27.x (`test.yml`, `GO_VERSION`).
-- **macOS, for Metal and tessl:** macOS 26+ on Apple silicon, Xcode 26 with the Metal Toolchain component (`xcodebuild -downloadComponent MetalToolchain`), so that `xcrun -f metal` resolves. `ojas-metal` compiles its kernels with `-std=metal4.0`.
+- **macOS:** ojas itself needs no Metal toolchain. The Metal backend builds in the tessl repository, which needs macOS 26+ on Apple silicon and Xcode 26 with the Metal Toolchain component (`xcodebuild -downloadComponent MetalToolchain`).
 - **Linux, for wgpu without a GPU:** `mesa-vulkan-drivers` and `libvulkan1` (lavapipe), and `OJAS_WGPU_ALLOW_CPU_ADAPTER=1` on the test command. Without it the wgpu tests fail closed instead of running on a CPU adapter.
 - **Optional:** `cargo-deny` for `cargo deny check`.
 
@@ -501,7 +501,7 @@ cd ojas
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-Then run the tests in [Verification & Test Commands](#verification--test-commands). On a Mac without a Metal 4 GPU, do what the macOS CI job does: `OJAS_ALLOW_NO_GPU=1 cargo test --workspace --release --exclude ojas-metal --exclude tessl --no-fail-fast -- --test-threads=1`. That variable turns a GPU backend that fails to open into a printed `SKIP` instead of a failure, so do not set it on a machine whose GPU results you are reporting.
+Then run the tests in [Verification & Test Commands](#verification--test-commands). On a Mac, do what the macOS CI job does: `OJAS_ALLOW_NO_GPU=1 cargo test --workspace --release --no-fail-fast -- --test-threads=1`. That variable turns a GPU backend that fails to open into a printed `SKIP` instead of a failure, so do not set it on a machine whose GPU results you are reporting.
 
 ### Agent set-up prompt
 
@@ -518,17 +518,16 @@ command: read it from the files named below.
    switch its branch: report its path, branch, HEAD and whether it has uncommitted
    work. Otherwise ask me before cloning:
      git clone https://github.com/bharathvbcr/ojas.git
-   `extensions/tessl` and `ffi/gusset` live inside this repository as workspace
-   members with one Cargo.lock, so no external sibling checkouts are required and
-   linked `git worktree` checkouts work natively on Linux and macOS.
+   `ffi/gusset` lives inside this repository as a workspace member with one
+   Cargo.lock, so no external sibling checkouts are required and linked
+   `git worktree` checkouts work natively on Linux and macOS. The Metal backend
+   lives in https://github.com/bharathvbcr/tessl, which depends on ojas.
    Optional external repo (no ojas manifest depends on it):
      https://github.com/bharathvbcr/sparsl.git
 
 2. Toolchains. Check and report each version:
    - rustc/cargo stable, at least rust-version in Cargo.toml; clippy and rustfmt.
    - go, at least the go line in go/go.mod.
-   - macOS only: Apple silicon, macOS 26+, Xcode 26 Metal Toolchain
-     (xcodebuild -downloadComponent MetalToolchain); `xcrun -f metal` must resolve.
    - Linux only: mesa-vulkan-drivers and libvulkan1 for the wgpu tests.
    Install nothing system-wide without asking me first.
 
@@ -538,10 +537,8 @@ command: read it from the files named below.
 4. Build, from the ojas repository root. This is the last set-up step:
      cargo clippy --workspace --all-targets -- -D warnings
    Run the test suites below only when I ask (each takes tens of minutes):
-     macOS with a Metal 4 GPU:
-       cargo test --workspace --release --no-fail-fast -- --test-threads=1
-     macOS without one (what the macOS CI job runs):
-       OJAS_ALLOW_NO_GPU=1 cargo test --workspace --release --exclude ojas-metal --exclude tessl --no-fail-fast -- --test-threads=1
+     macOS (what the macOS CI job runs):
+       OJAS_ALLOW_NO_GPU=1 cargo test --workspace --release --no-fail-fast -- --test-threads=1
      Linux without a GPU (what the Linux CI job runs):
        OJAS_WGPU_ALLOW_CPU_ADAPTER=1 cargo test --workspace --release --no-fail-fast -- --test-threads=1
    Go bindings (the -a flag is required: Go's cache does not track libgusset.a):

@@ -740,7 +740,7 @@ fn validate_onboarding_doc_with_packages(
         for retired in RETIRED_SIBLING_PATHS {
             if line.contains(retired) {
                 return Err(format!(
-                    "{doc_name}:{line_no} references retired sibling-checkout path `{retired}`; use monorepo paths (`extensions/tessl` or `ffi/gusset`) instead"
+                    "{doc_name}:{line_no} references retired sibling-checkout path `{retired}`; use the in-repo `ffi/gusset` path, or name tessl by its repository (github.com/bharathvbcr/tessl)"
                 ));
             }
         }
