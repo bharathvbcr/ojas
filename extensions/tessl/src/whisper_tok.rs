@@ -1,5 +1,5 @@
 //! Pure-Rust Whisper GPT-2 byte-level BPE tokenizer loaded from HuggingFace
-//! `tokenizer.json` (via `ojas_io::json`, with zero extra crate dependencies).
+//! `tokenizer.json` (via `crate::io::json`, with zero extra crate dependencies).
 //!
 //! Supports:
 //! - GPT-2 byte-to-unicode bijection and regex-equivalent pre-tokenization
@@ -12,10 +12,12 @@
 //!   matching OpenAI Whisper / `faster-whisper` for DTW word-level timestamp alignment.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, BinaryHeap};
+use std::collections::BTreeSet;
 use std::path::Path;
 
-use ojas_io::json::{self, JsonLimits, JsonNumber, JsonValue};
+use crate::io::json::{self, JsonLimits, JsonNumber, JsonValue};
+
+use crate::bpe_core::{merge_symbols, MergeTable, Scratch, Symbol, VocabIndex, NONE};
 
 /// Maximum `tokenizer.json` file size read from disk (64 MiB; Whisper's is ~2.5 MiB).
 pub const MAX_TOKENIZER_BYTES: u64 = 64 << 20;
@@ -25,9 +27,6 @@ pub const MAX_TEXT_BYTES: usize = 1 << 24;
 pub const NUM_TIMESTAMP_TOKENS: u32 = 1501;
 /// Seconds per timestamp token step.
 pub const TIMESTAMP_STEP_SECONDS: f64 = 0.02;
-
-const NONE: u32 = u32::MAX;
-const EMPTY_KEY: u64 = u64::MAX;
 
 /// Languages without ASCII word-separating spaces where Whisper splits word
 /// timestamps on Unicode boundaries rather than spaces.
@@ -209,156 +208,17 @@ fn build_gpt2_byte_tables() -> ([char; 256], [u16; 324]) {
     (b2u, u2b)
 }
 
-fn hash_bytes(b: &[u8]) -> u64 {
-    const K: u64 = 0x517c_c1b7_2722_0a95;
-    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (b.len() as u64);
-    let (words, rest) = b.as_chunks::<8>();
-    for c in words {
-        let w = u64::from_le_bytes(*c);
-        h = (h.rotate_left(5) ^ w).wrapping_mul(K);
-    }
-    for &x in rest {
-        h = (h.rotate_left(5) ^ u64::from(x)).wrapping_mul(K);
-    }
-    h ^ (h >> 29)
-}
-
-struct VocabIndex {
-    slots: Vec<u32>,
-    mask: usize,
-}
-
-impl VocabIndex {
-    fn build(arena: &[u8], spans: &[(u32, u32)]) -> Result<Self, String> {
-        let count = spans.iter().filter(|&&(s, _)| s != NONE).count();
-        let slots = (count.max(1) * 2).next_power_of_two().max(16);
-        let mask = slots - 1;
-        let mut table = vec![0u32; slots];
-        for (id, &(s, e)) in spans.iter().enumerate() {
-            if s == NONE {
-                continue;
-            }
-            let bytes = &arena[s as usize..e as usize];
-            let mut i = hash_bytes(bytes) as usize & mask;
-            loop {
-                let cur = table[i];
-                if cur == 0 {
-                    table[i] = id as u32 + 1;
-                    break;
-                }
-                let (cs, ce) = spans[cur as usize - 1];
-                if &arena[cs as usize..ce as usize] == bytes {
-                    return Err(format!(
-                        "whisper_tok: duplicate vocabulary entry for {:?} (ids {} and {id})",
-                        String::from_utf8_lossy(bytes),
-                        cur - 1
-                    ));
-                }
-                i = (i + 1) & mask;
-            }
-        }
-        Ok(Self { slots: table, mask })
-    }
-}
-
-#[derive(Clone, Copy)]
-struct MergeSlot {
-    key: u64,
-    rank: u32,
-    new: u32,
-}
-
-struct MergeTable {
-    slots: Vec<MergeSlot>,
-    shift: u32,
-    filter: Vec<u64>,
-    filter_shift: u32,
-}
-
-impl MergeTable {
-    fn with_capacity(entries: usize) -> Self {
-        let slots = (entries.max(1) * 2).next_power_of_two().max(16);
-        let bits = (entries.max(1) * 16).next_power_of_two().max(64);
-        Self {
-            slots: vec![
-                MergeSlot {
-                    key: EMPTY_KEY,
-                    rank: 0,
-                    new: 0,
-                };
-                slots
-            ],
-            shift: 64 - slots.trailing_zeros(),
-            filter: vec![0; bits / 64],
-            filter_shift: 64 - bits.trailing_zeros(),
-        }
-    }
-
-    #[inline]
-    fn key(a: u32, b: u32) -> u64 {
-        (u64::from(a) << 32) | u64::from(b)
-    }
-
-    #[inline]
-    fn slot(&self, key: u64) -> usize {
-        (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> self.shift) as usize
-    }
-
-    #[inline]
-    fn filter_bit(&self, key: u64) -> usize {
-        (key.wrapping_mul(0xD6E8_FEB8_6659_FD93) >> self.filter_shift) as usize
-    }
-
-    fn insert(&mut self, a: u32, b: u32, rank: u32, new: u32) {
-        let key = Self::key(a, b);
-        let bit = self.filter_bit(key);
-        self.filter[bit / 64] |= 1 << (bit % 64);
-        let mask = self.slots.len() - 1;
-        let mut i = self.slot(key);
-        loop {
-            let s = &mut self.slots[i];
-            if s.key == EMPTY_KEY || s.key == key {
-                *s = MergeSlot { key, rank, new };
-                return;
-            }
-            i = (i + 1) & mask;
-        }
-    }
-
-    #[inline]
-    fn get(&self, a: u32, b: u32) -> Option<(u32, u32)> {
-        let key = Self::key(a, b);
-        let bit = self.filter_bit(key);
-        if self.filter[bit / 64] & (1 << (bit % 64)) == 0 {
-            return None;
-        }
-        let mask = self.slots.len() - 1;
-        let mut i = self.slot(key);
-        loop {
-            let s = self.slots[i];
-            if s.key == key {
-                return Some((s.rank, s.new));
-            }
-            if s.key == EMPTY_KEY {
-                return None;
-            }
-            i = (i + 1) & mask;
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Symbol {
-    c: u32,
-    prev: i32,
-    next: i32,
-    len: u32,
-}
-
-#[derive(Default)]
-struct Scratch {
-    symbols: Vec<Symbol>,
-    heap: BinaryHeap<Reverse<(u32, u32, u32)>>,
+fn build_vocab_index(arena: &[u8], spans: &[(u32, u32)]) -> Result<VocabIndex, String> {
+    VocabIndex::build(arena, spans).map_err(|dup| {
+        let (s, e) = spans[dup.second_id as usize];
+        let bytes = &arena[s as usize..e as usize];
+        format!(
+            "whisper_tok: duplicate vocabulary entry for {:?} (ids {} and {})",
+            String::from_utf8_lossy(bytes),
+            dup.first_id,
+            dup.second_id
+        )
+    })
 }
 
 struct AddedToken {
@@ -431,7 +291,7 @@ fn as_bool_opt(j: Option<&JsonValue>, default: bool, what: &str) -> Result<bool,
 impl WhisperTokenizer {
     /// Load a Whisper tokenizer from a HuggingFace `tokenizer.json` file.
     pub fn from_file(path: &Path) -> Result<Self, String> {
-        let text = ojas_io::read_regular_text(path, MAX_TOKENIZER_BYTES, "tokenizer.json cap")
+        let text = crate::io::read_regular_text(path, MAX_TOKENIZER_BYTES, "tokenizer.json cap")
             .map_err(|e| format!("whisper_tok: {e}"))?;
         Self::from_json(&text)
     }
@@ -585,23 +445,10 @@ impl WhisperTokenizer {
             list.sort_by_key(|&i| Reverse(added[i as usize].bytes.len()));
         }
 
-        let index = VocabIndex::build(&arena, &spans)?;
+        let index = build_vocab_index(&arena, &spans)?;
         let (byte_to_unicode, unicode_to_byte) = build_gpt2_byte_tables();
 
-        let lookup_raw = |bytes: &[u8]| -> Option<u32> {
-            let mut i = hash_bytes(bytes) as usize & index.mask;
-            loop {
-                let cur = index.slots[i];
-                if cur == 0 {
-                    return None;
-                }
-                let (cs, ce) = spans[cur as usize - 1];
-                if &arena[cs as usize..ce as usize] == bytes {
-                    return Some(cur - 1);
-                }
-                i = (i + 1) & index.mask;
-            }
-        };
+        let lookup_raw = |bytes: &[u8]| index.lookup(&arena, &spans, bytes);
 
         let mut byte_token_ids = [NONE; 256];
         let mut utf8_buf = [0u8; 4];
@@ -1096,19 +943,9 @@ impl WhisperTokenizer {
 
     // ---- internals ---------------------------------------------------------
 
+    #[inline]
     fn lookup(&self, s: &[u8]) -> Option<u32> {
-        let mut i = hash_bytes(s) as usize & self.index.mask;
-        loop {
-            let cur = self.index.slots[i];
-            if cur == 0 {
-                return None;
-            }
-            let (cs, ce) = self.spans[cur as usize - 1];
-            if &self.arena[cs as usize..ce as usize] == s {
-                return Some(cur - 1);
-            }
-            i = (i + 1) & self.index.mask;
-        }
+        self.index.lookup(&self.arena, &self.spans, s)
     }
 
     fn push_gpt2_token_bytes(&self, token_str: &str, out: &mut Vec<u8>) {
@@ -1159,53 +996,7 @@ impl WhisperTokenizer {
             });
         }
 
-        let n = syms.len();
-        for (i, s) in syms.iter_mut().enumerate() {
-            s.next = if i + 1 < n { i as i32 + 1 } else { -1 };
-        }
-
-        let heap = &mut scratch.heap;
-        heap.clear();
-        for i in 0..n - 1 {
-            if let Some((rank, new)) = self.merges.get(syms[i].c, syms[i + 1].c) {
-                heap.push(Reverse((rank, i as u32, new)));
-            }
-        }
-
-        while let Some(Reverse((_, pos, new))) = heap.pop() {
-            let pos = pos as usize;
-            if syms[pos].len == 0 || syms[pos].next == -1 {
-                continue;
-            }
-            let next_pos = syms[pos].next as usize;
-            let right = syms[next_pos];
-            match self.merges.get(syms[pos].c, right.c) {
-                Some((_, n2)) if n2 == new => {}
-                _ => continue,
-            }
-            syms[pos].c = new;
-            syms[pos].len += right.len;
-            syms[pos].next = right.next;
-            syms[next_pos].len = 0;
-            if right.next > -1 && (right.next as usize) < n {
-                syms[right.next as usize].prev = pos as i32;
-            }
-            let cur = syms[pos];
-            if cur.prev >= 0 {
-                let prev = syms[cur.prev as usize];
-                if let Some((rank, nn)) = self.merges.get(prev.c, cur.c) {
-                    heap.push(Reverse((rank, cur.prev as u32, nn)));
-                }
-            }
-            if cur.next >= 0 && (cur.next as usize) < n {
-                let next = syms[cur.next as usize];
-                if let Some((rank, nn)) = self.merges.get(cur.c, next.c) {
-                    heap.push(Reverse((rank, pos as u32, nn)));
-                }
-            }
-        }
-
-        out.extend(syms.iter().filter(|s| s.len != 0).map(|s| s.c));
+        merge_symbols(&self.merges, scratch, out);
         Ok(())
     }
 }
@@ -1339,4 +1130,25 @@ fn is_whisper_punctuation(ch: char) -> bool {
                 | '『'
                 | '』'
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_vocab_index_skips_none_spans_and_formats_duplicate_error() {
+        let arena = b"hello_world_hello";
+        let sparse = [(NONE, NONE), (0, 5), (NONE, NONE), (6, 11)];
+        let idx = build_vocab_index(arena, &sparse).unwrap();
+        assert_eq!(idx.lookup(arena, &sparse, b"hello"), Some(1));
+        assert_eq!(idx.lookup(arena, &sparse, b"world"), Some(3));
+
+        let dup = [(NONE, NONE), (0, 5), (NONE, NONE), (6, 11), (12, 17)];
+        let err = build_vocab_index(arena, &dup).err().unwrap();
+        assert_eq!(
+            err,
+            "whisper_tok: duplicate vocabulary entry for \"hello\" (ids 1 and 4)"
+        );
+    }
 }

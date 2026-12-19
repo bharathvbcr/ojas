@@ -31,7 +31,7 @@ use crate::runtime::GpuRuntime;
 use crate::safetensors::TensorSource;
 use crate::tensor::{GpuBuffer, Tensor};
 
-use ojas_io::IoError;
+use crate::io::IoError;
 
 /// A whole-tensor read's `(shape, elements)` with the shape checked against
 /// the one the model expects: the single owner of the loader's shape error.

@@ -1,5 +1,5 @@
 //! The one way this crate opens a file named by a caller and reads it whole:
-//! the file is opened once through [`ojas_io::open_regular_file`], judged by
+//! the file is opened once through [`crate::io::open_regular_file`], judged by
 //! `fstat` on the opened handle, and read through a byte cap.
 //!
 //! Deciding on a path by name (`exists()`, `metadata().is_file()`) and then
@@ -30,20 +30,20 @@ pub(crate) enum OpenFail {
 /// handle. A symlink is followed; a FIFO, directory or device is refused without
 /// blocking or reading.
 ///
-/// The failure is classified from the [`ojas_io::IoError`] alone: the path is
+/// The failure is classified from the [`crate::io::IoError`] alone: the path is
 /// never stat-ed or opened a second time by name, so there is no window in which
 /// it can be swapped between the refusal and its classification.
 ///
-/// * `ojas_io` kept the OS `std::io::Error` as the error's source (the `stat`,
+/// * `crate::io` kept the OS `std::io::Error` as the error's source (the `stat`,
 ///   the open or the `fstat` failed: missing, ENOTDIR, EACCES, EMFILE, ...):
 ///   `OpenFail::Io` carries an `io::Error` rebuilt from that error's raw OS code
 ///   (`from_raw_os_error`), so the kind and the OS message text are exactly the
 ///   original's. A source without a raw code keeps its kind and text.
-/// * `ojas_io` refused the file itself ("not a regular file": a directory,
+/// * `crate::io` refused the file itself ("not a regular file": a directory,
 ///   FIFO, socket or device, on the `stat` or on the opened handle) and has no
 ///   source: `OpenFail::NotRegular`.
 pub(crate) fn open_regular(path: &Path) -> Result<(File, u64), OpenFail> {
-    ojas_io::open_regular_file(path).map_err(|e| match std::error::Error::source(&e) {
+    crate::io::open_regular_file(path).map_err(|e| match std::error::Error::source(&e) {
         Some(source) => OpenFail::Io(
             match source
                 .downcast_ref::<std::io::Error>()
@@ -294,7 +294,7 @@ pub(crate) mod tests {
         assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
     }
 
-    /// `open_regular` is exactly the one `ojas_io::open_regular_file` call with
+    /// `open_regular` is exactly the one `crate::io::open_regular_file` call with
     /// its error mapped: its body (comments stripped, whitespace collapsed) is
     /// compared to the expected text, so any added second open, stat or probe of
     /// the path, however spelled, fails. A deny-list of spellings could not be
@@ -312,7 +312,7 @@ pub(crate) mod tests {
         let start = prod.find("pub(crate) fn open_regular(").expect("open_regular");
         let end = start + prod[start..].find("\n}\n").expect("end of open_regular") + 3;
         let expected = r#"pub(crate) fn open_regular(path: &Path) -> Result<(File, u64), OpenFail> {
-            ojas_io::open_regular_file(path).map_err(|e| match std::error::Error::source(&e) {
+            crate::io::open_regular_file(path).map_err(|e| match std::error::Error::source(&e) {
                 Some(source) => OpenFail::Io(
                     match source
                         .downcast_ref::<std::io::Error>()
@@ -326,7 +326,7 @@ pub(crate) mod tests {
             })
         }"#;
         assert_eq!(collapse(&prod[start..end]), collapse(expected));
-        assert_eq!(prod.matches("ojas_io::open_regular_file(").count(), 1);
+        assert_eq!(prod.matches("crate::io::open_regular_file(").count(), 1);
     }
 
     /// A path with a NUL byte fails before any syscall with an `io::Error` that

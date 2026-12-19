@@ -41,8 +41,13 @@ fn upload_mapped_shared_buf_is_strictly_zero_copy_and_matches_bits() {
     }
 
     // 2. Wrap into MappedBuffer
-    let mapped_tensor = Tensor::from_mapped(Arc::new(shared), &[256, 1024], DType::F32, &budget)
-        .expect("Tensor::from_mapped");
+    let mapped_tensor = Tensor::from_mapped(
+        Arc::new(ojas_metal::MetalSharedBuf::new(shared)),
+        &[256, 1024],
+        DType::F32,
+        &budget,
+    )
+    .expect("Tensor::from_mapped");
 
     // 3. Measure memory allocated by backend before upload
     let mem_before = backend.memory().unwrap().allocated;

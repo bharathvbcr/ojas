@@ -597,6 +597,7 @@ name = "ojas-cluster"
 version = "0.1.0"
 dependencies = [
  "ojas-core",
+ "ojas-metal",
  "ojas-simd",
  "ojas-test-support",
  "tessl",
@@ -1099,7 +1100,7 @@ dependencies = [
 
 [[package]]
 name = "tessl"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "block2",
  "dispatch2",
@@ -1108,8 +1109,6 @@ dependencies = [
  "objc2",
  "objc2-foundation",
  "objc2-metal",
- "ojas-core",
- "ojas-io",
 ]
 
 [[package]]

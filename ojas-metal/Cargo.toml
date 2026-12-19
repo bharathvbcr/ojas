@@ -24,7 +24,7 @@ ojas-core = { version = "0.1.0", path = "../ojas-core" }
 ojas-device = { version = "0.1.0", path = "../ojas-device" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-tessl = { version = "0.2.0", path = "../extensions/tessl", optional = true }
+tessl = { version = "0.3.0", path = "../extensions/tessl", optional = true }
 
 [dev-dependencies]
 ojas-cpu = { path = "../ojas-cpu" }

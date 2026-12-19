@@ -15,7 +15,7 @@
 
 use std::fmt::Write as _;
 
-use ojas_io::json::{self, JsonLimits, JsonNumber, JsonValue};
+use crate::io::json::{self, JsonLimits, JsonNumber, JsonValue};
 
 /// Default 1D median filter width applied to cross-attention weights before DTW.
 pub const DEFAULT_MEDFILT_WIDTH: usize = 7;

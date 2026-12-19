@@ -59,10 +59,11 @@
 
 use std::borrow::Cow;
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
 use std::path::Path;
 
-use ojas_io::json::{self, JsonLimits, JsonNumber, JsonValue};
+use crate::io::json::{self, JsonLimits, JsonNumber, JsonValue};
+
+use crate::bpe_core::{merge_symbols, MergeTable, Scratch, Symbol, VocabIndex, NONE};
 
 type Json = JsonValue;
 
@@ -74,8 +75,6 @@ pub const MAX_CONFIG_BYTES: u64 = crate::config_json::MAX_CONFIG_BYTES;
 /// Texts of this many bytes or more are refused ([`Tokenizer::encode_with_prompt`])
 /// or panic ([`Tokenizer::encode_raw`]): the model's context is 8192 tokens.
 pub const MAX_TEXT_BYTES: usize = 1 << 28;
-
-const NONE: u32 = u32::MAX;
 
 fn has_negative(j: &JsonValue) -> bool {
     match j {
@@ -175,132 +174,6 @@ enum Template {
     Sequence,
 }
 
-/// An open-addressing table from a token's text to its id.
-struct VocabIndex {
-    slots: Vec<u32>,
-    mask: usize,
-}
-
-fn hash_bytes(b: &[u8]) -> u64 {
-    const K: u64 = 0x517c_c1b7_2722_0a95;
-    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ b.len() as u64;
-    let (words, rest) = b.as_chunks::<8>();
-    for c in words {
-        let w = u64::from_le_bytes(*c);
-        h = (h.rotate_left(5) ^ w).wrapping_mul(K);
-    }
-    for &x in rest {
-        h = (h.rotate_left(5) ^ u64::from(x)).wrapping_mul(K);
-    }
-    h ^ (h >> 29)
-}
-
-/// One slot of the merge table: the pair, its rank, and the merged token.
-#[derive(Clone, Copy)]
-struct MergeSlot {
-    key: u64,
-    rank: u32,
-    new: u32,
-}
-
-/// The merge table: `(left id, right id) -> (rank, merged id)`, in open
-/// addressing with the key and value in one slot (one cache line per probe),
-/// behind a bit filter small enough for the cache that answers most absent
-/// pairs (nearly every adjacent pair of a text is absent) without touching the
-/// table.
-struct MergeTable {
-    slots: Vec<MergeSlot>,
-    shift: u32,
-    filter: Vec<u64>,
-    filter_shift: u32,
-}
-
-const EMPTY_KEY: u64 = u64::MAX;
-
-impl MergeTable {
-    fn with_capacity(entries: usize) -> Self {
-        let slots = (entries.max(1) * 2).next_power_of_two().max(16);
-        // 16 bits per entry, at least 64.
-        let bits = (entries.max(1) * 16).next_power_of_two().max(64);
-        MergeTable {
-            slots: vec![
-                MergeSlot {
-                    key: EMPTY_KEY,
-                    rank: 0,
-                    new: 0
-                };
-                slots
-            ],
-            shift: 64 - slots.trailing_zeros(),
-            filter: vec![0; bits / 64],
-            filter_shift: 64 - bits.trailing_zeros(),
-        }
-    }
-
-    #[inline]
-    fn slot(&self, key: u64) -> usize {
-        (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> self.shift) as usize
-    }
-
-    #[inline]
-    fn filter_bit(&self, key: u64) -> usize {
-        (key.wrapping_mul(0xD6E8_FEB8_6659_FD93) >> self.filter_shift) as usize
-    }
-
-    #[inline]
-    fn key(a: u32, b: u32) -> u64 {
-        (u64::from(a) << 32) | u64::from(b)
-    }
-
-    /// Insert; a pair already present is overwritten, as the library's
-    /// `HashMap` collect does (the later merge line wins).
-    fn insert(&mut self, a: u32, b: u32, rank: u32, new: u32) {
-        let key = Self::key(a, b);
-        let bit = self.filter_bit(key);
-        self.filter[bit / 64] |= 1 << (bit % 64);
-        let mask = self.slots.len() - 1;
-        let mut i = self.slot(key);
-        loop {
-            let s = &mut self.slots[i];
-            if s.key == EMPTY_KEY || s.key == key {
-                *s = MergeSlot { key, rank, new };
-                return;
-            }
-            i = (i + 1) & mask;
-        }
-    }
-
-    #[inline]
-    fn get(&self, a: u32, b: u32) -> Option<(u32, u32)> {
-        let key = Self::key(a, b);
-        let bit = self.filter_bit(key);
-        if self.filter[bit / 64] & (1 << (bit % 64)) == 0 {
-            return None;
-        }
-        let mask = self.slots.len() - 1;
-        let mut i = self.slot(key);
-        loop {
-            let s = self.slots[i];
-            if s.key == key {
-                return Some((s.rank, s.new));
-            }
-            if s.key == EMPTY_KEY {
-                return None;
-            }
-            i = (i + 1) & mask;
-        }
-    }
-}
-
-/// A BPE symbol in the merge list (the library's `Symbol`).
-#[derive(Clone, Copy)]
-struct Symbol {
-    c: u32,
-    prev: i32,
-    next: i32,
-    len: u32,
-}
-
 /// The EmbeddingGemma 2 tokenizer. Immutable after loading, so one value is
 /// shared by every thread.
 pub struct Tokenizer {
@@ -395,44 +268,14 @@ fn parse_replace(j: &Json, what: &str) -> Result<(String, String), String> {
     Ok((from, to.to_string()))
 }
 
-impl VocabIndex {
-    fn build(arena: &[u8], spans: &[(u32, u32)]) -> Result<Self, String> {
-        let slots = (spans.len().max(1) * 2).next_power_of_two().max(16);
-        let mask = slots - 1;
-        let mut table = vec![0u32; slots];
-        for (id, &(s, e)) in spans.iter().enumerate() {
-            let mut i = hash_bytes(&arena[s as usize..e as usize]) as usize & mask;
-            loop {
-                let cur = table[i];
-                if cur == 0 {
-                    table[i] = id as u32 + 1;
-                    break;
-                }
-                let (cs, ce) = spans[cur as usize - 1];
-                if arena[cs as usize..ce as usize] == arena[s as usize..e as usize] {
-                    return Err("tokenizer.json: two vocabulary entries with the same text".into());
-                }
-                i = (i + 1) & mask;
-            }
-        }
-        Ok(VocabIndex { slots: table, mask })
-    }
+fn build_vocab_index(arena: &[u8], spans: &[(u32, u32)]) -> Result<VocabIndex, String> {
+    VocabIndex::build(arena, spans).map_err(|_| "tokenizer.json: two vocabulary entries with the same text".into())
 }
 
 impl Tokenizer {
+    #[inline]
     fn lookup(&self, s: &[u8]) -> Option<u32> {
-        let mut i = hash_bytes(s) as usize & self.index.mask;
-        loop {
-            let cur = self.index.slots[i];
-            if cur == 0 {
-                return None;
-            }
-            let (cs, ce) = self.spans[cur as usize - 1];
-            if &self.arena[cs as usize..ce as usize] == s {
-                return Some(cur - 1);
-            }
-            i = (i + 1) & self.index.mask;
-        }
+        self.index.lookup(&self.arena, &self.spans, s)
     }
 
     /// The text of token `id`, or `None` for an id past the vocabulary.
@@ -691,7 +534,7 @@ impl Tokenizer {
         }
         drop(vocab);
 
-        let index = VocabIndex::build(&arena, &spans)?;
+        let index = build_vocab_index(&arena, &spans)?;
         let mut tok = Tokenizer {
             arena,
             spans,
@@ -1021,56 +864,7 @@ impl Tokenizer {
         if let Some((u, l)) = unk {
             push(syms, u, l);
         }
-        let n = syms.len();
-        if n == 0 {
-            return;
-        }
-        for (i, s) in syms.iter_mut().enumerate() {
-            s.next = if i + 1 < n { i as i32 + 1 } else { -1 };
-        }
-
-        // The library's `Word::merge_all`: a min-heap on (rank, position).
-        let heap = &mut scratch.heap;
-        heap.clear();
-        for i in 0..n - 1 {
-            if let Some((rank, new)) = self.merges.get(syms[i].c, syms[i + 1].c) {
-                heap.push(Reverse((rank, i as u32, new)));
-            }
-        }
-        while let Some(Reverse((_, pos, new))) = heap.pop() {
-            let pos = pos as usize;
-            if syms[pos].len == 0 || syms[pos].next == -1 {
-                continue;
-            }
-            let next_pos = syms[pos].next as usize;
-            let right = syms[next_pos];
-            // An entry whose pair has since changed is stale.
-            match self.merges.get(syms[pos].c, right.c) {
-                Some((_, n2)) if n2 == new => {}
-                _ => continue,
-            }
-            syms[pos].c = new;
-            syms[pos].len += right.len;
-            syms[pos].next = right.next;
-            syms[next_pos].len = 0;
-            if right.next > -1 && (right.next as usize) < n {
-                syms[right.next as usize].prev = pos as i32;
-            }
-            let cur = syms[pos];
-            if cur.prev >= 0 {
-                let prev = syms[cur.prev as usize];
-                if let Some((rank, nn)) = self.merges.get(prev.c, cur.c) {
-                    heap.push(Reverse((rank, cur.prev as u32, nn)));
-                }
-            }
-            if cur.next >= 0 && (cur.next as usize) < n {
-                let next = syms[cur.next as usize];
-                if let Some((rank, nn)) = self.merges.get(cur.c, next.c) {
-                    heap.push(Reverse((rank, pos as u32, nn)));
-                }
-            }
-        }
-        out.extend(syms.iter().filter(|s| s.len != 0).map(|s| s.c));
+        merge_symbols(&self.merges, scratch, out);
     }
 
     /// The text the tokenizer sees for `prompt_name` and `text`: the prompt
@@ -1190,13 +984,6 @@ impl Tokenizer {
         }
         tokens.concat()
     }
-}
-
-/// The working buffers of one encode, reused across its pieces.
-#[derive(Default)]
-struct Scratch {
-    symbols: Vec<Symbol>,
-    heap: BinaryHeap<Reverse<(u32, u32, u32)>>,
 }
 
 /// The library's `Split` with a literal pattern in `MergedWithPrevious` mode:
@@ -1334,7 +1121,7 @@ fn parse_decoder(j: Option<&Json>) -> Result<Vec<DecodeStep>, String> {
 }
 
 fn read_bounded(path: &Path, cap: u64) -> Result<String, String> {
-    Ok(ojas_io::read_regular_text(path, cap, "cap")?)
+    Ok(crate::io::read_regular_text(path, cap, "cap")?)
 }
 
 #[cfg(test)]
@@ -1466,11 +1253,11 @@ mod tests {
     #[test]
     fn the_index_refuses_two_entries_with_the_same_text() {
         let arena = b"abab".to_vec();
-        assert!(VocabIndex::build(&arena, &[(0, 2), (2, 4)])
+        assert!(build_vocab_index(&arena, &[(0, 2), (2, 4)])
             .err()
             .unwrap()
             .contains("same text"));
-        let ok = VocabIndex::build(&arena, &[(0, 2), (1, 3)]).ok().unwrap();
+        let ok = build_vocab_index(&arena, &[(0, 2), (1, 3)]).ok().unwrap();
         assert_eq!(ok.slots.iter().filter(|&&s| s != 0).count(), 2);
     }
 }

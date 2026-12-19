@@ -7,7 +7,7 @@
 
 use std::path::Path;
 
-use ojas_io::json::{self, JsonLimits, JsonNumber, JsonValue};
+use crate::io::json::{self, JsonLimits, JsonNumber, JsonValue};
 
 /// Largest `config.json` any reader here takes, in bytes (a checkpoint's is a
 /// few KiB). Also the cap on the tokenizer sidecars.
@@ -18,7 +18,7 @@ pub(crate) const MAX_CONFIG_BYTES: u64 = 1 << 20;
 /// valid UTF-8. A file past the cap, or that grows past it during the read, is
 /// refused, never truncated. Every message names `path`.
 pub(crate) fn read_file(path: &Path) -> Result<String, String> {
-    Ok(ojas_io::read_regular_text(path, MAX_CONFIG_BYTES, "config cap")?)
+    Ok(crate::io::read_regular_text(path, MAX_CONFIG_BYTES, "config cap")?)
 }
 
 /// Parse `text`; the root must be an object.

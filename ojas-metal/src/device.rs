@@ -19,6 +19,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{mpsc, Arc};
 use std::thread;
 
+use crate::pool_ledger::OjasBudgetLedger;
 use ojas_core::backend_contract::{
     cached_attention_partial_elems, sdpa_scale, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS,
 };
@@ -36,7 +37,7 @@ use tessl::qwen35_bwd::{
 use tessl::runtime::GpuRuntime;
 use tessl::sq_norm::{decode_sq_norm, SqNormPlan, SqWindow};
 use tessl::tensor::{gpu_copy, GpuBuffer, Tensor as TT};
-use tessl::{DType, OjasBudgetLedger};
+use tessl::DType;
 
 use crate::layout::{BF16_GEMM_TILE, CONV1D_BWD_ROWS, GATED_RMS_BWD_ROWS};
 use crate::link::Conv2dTensorOps;
@@ -3164,15 +3165,18 @@ impl Worker {
                 });
             }
             #[cfg(feature = "metal")]
-            if let Some(shared) = mbuf.as_any().downcast_ref::<tessl::shared_buf::SharedBuf>() {
+            if let Some(shared) = mbuf
+                .as_any()
+                .downcast_ref::<crate::mapped::MetalSharedBuf>()
+            {
                 let gpu = shared.to_gpu_buffer().ok_or_else(|| {
-                    metal_err("Worker::upload: SharedBuf is not backed by a pooled buffer")
+                    metal_err("Worker::upload: MetalSharedBuf is not backed by a pooled buffer")
                 })?;
                 self.waits.note_upload(UploadRoute::Adopted, len);
                 return Ok(self.adopt(gpu, len));
             }
             return Err(metal_err(
-                "Worker::upload: mapped buffer is not a tessl SharedBuf",
+                "Worker::upload: mapped buffer is not a MetalSharedBuf",
             ));
         }
         self.note_dispatches();

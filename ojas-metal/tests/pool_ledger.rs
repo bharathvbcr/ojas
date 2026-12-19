@@ -11,7 +11,8 @@
 use std::sync::Arc;
 
 use ojas_core::{Budget, OjasError};
-use tessl::{BufferKind, GpuRuntime, OjasBudgetLedger, PoolResident};
+use ojas_metal::OjasBudgetLedger;
+use tessl::{BufferKind, GpuRuntime, PoolResident};
 
 const MIB: usize = 1 << 20;
 

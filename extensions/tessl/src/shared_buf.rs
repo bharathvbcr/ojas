@@ -107,7 +107,6 @@
 //! }
 //! ```
 
-use std::any::Any;
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
@@ -117,8 +116,6 @@ use std::sync::Arc;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLBuffer, MTLResource, MTLStorageMode};
-
-use ojas_core::{BackendId, DeviceBuffer, FenceError, HostLease, HostLeaseMut, MappedBuffer, OjasError, Timeline};
 
 use crate::runtime::host_fence::HostFence;
 use crate::runtime::GpuRuntime;
@@ -397,6 +394,43 @@ impl SharedBuf {
         Ok(Self { inner: Arc::new(inner) })
     }
 
+    /// Wrap an existing pooled `StorageModeShared` [`GpuBuffer`] as a [`SharedBuf`].
+    ///
+    /// If the underlying pooled buffer does not yet carry a `BufferFence`, one is
+    /// installed and stamped with the runtime's pending commit value
+    /// for both `last_use` and `last_write`, so any subsequent host lease waits for
+    /// already-recorded or in-flight GPU work before exposing the bytes.
+    pub fn from_gpu_buffer(rt: &Arc<GpuRuntime>, gpu: &GpuBuffer, len: usize) -> Result<Self, String> {
+        let mtl = &gpu.inner.buffer;
+        let mode = mtl.storageMode();
+        if mode != MTLStorageMode::Shared {
+            return Err(format!("shared buffer needs StorageModeShared storage, got {mode:?}"));
+        }
+        if len == 0 || len > gpu.nbytes() {
+            return Err(format!(
+                "shared buffer length {len} is outside the allocation ({} bytes)",
+                gpu.nbytes()
+            ));
+        }
+        let host = rt.host_fence().clone();
+        let fence = Arc::clone(gpu.inner.fence.get_or_init(|| {
+            let f = BufferFence::new(host.clone());
+            let stamp = rt.pending_commit_value();
+            f.last_use.store(stamp, Ordering::SeqCst);
+            f.last_write.store(stamp, Ordering::SeqCst);
+            Arc::new(f)
+        }));
+        let inner = SharedBufInner {
+            ptr: mtl.contents().cast::<u8>(),
+            len,
+            gpu_addr: gpu.inner.gpu_addr,
+            _mtl: mtl.clone(),
+            _pooled: RetireToken::new(&gpu.inner, rt.retire_queue()),
+            fence,
+        };
+        Ok(Self { inner: Arc::new(inner) })
+    }
+
     /// Length in bytes.
     pub fn len(&self) -> usize {
         self.inner.len
@@ -449,34 +483,62 @@ impl SharedBuf {
         })
     }
 
-    /// Acquire a boxed host read lease for `MappedBuffer`.
-    fn acquire_read(&self) -> Result<SharedHostReadLease, FenceError> {
+    /// Raw host pointer to the shared memory mapping.
+    pub fn host_ptr(&self) -> *mut u8 {
+        self.inner.ptr.as_ptr()
+    }
+
+    /// GPU virtual address of the shared buffer.
+    pub fn gpu_address(&self) -> u64 {
+        self.inner.gpu_addr
+    }
+
+    /// Byte length of the shared buffer.
+    pub fn byte_len(&self) -> usize {
+        self.inner.len
+    }
+
+    /// Thread-safe fence over the owning runtime's lifetime event.
+    pub fn host_fence(&self) -> &HostFence {
+        &self.inner.fence.host
+    }
+
+    /// Acquire an owning host read lease.
+    ///
+    /// On failure, returns `(error, stamp)` where `stamp` is the timeline value
+    /// being waited on (`0` if refusal occurred before waiting).
+    pub fn acquire_read(&self) -> Result<SharedHostReadLease, (HostAccessError, u64)> {
         let fence = &self.inner.fence;
-        fence.host.ensure_not_poisoned().map_err(|_| FenceError::Poisoned)?;
         fence
-            .take_read()
-            .map_err(|e| map_host_access_error(e, 0, &fence.host))?;
+            .host
+            .ensure_not_poisoned()
+            .map_err(|why| (HostAccessError::Runtime(why), 0))?;
+        fence.take_read().map_err(|e| (e, 0))?;
         let stamp = fence.last_write.load(Ordering::SeqCst);
         if let Err(e) = fence.host.wait_stamp(stamp) {
             fence.release_read();
-            return Err(map_host_access_error(e, stamp, &fence.host));
+            return Err((e, stamp));
         }
         Ok(SharedHostReadLease {
             inner: Arc::clone(&self.inner),
         })
     }
 
-    /// Acquire a boxed host write lease for `MappedBuffer`.
-    fn acquire_write(&self) -> Result<SharedHostWriteLease, FenceError> {
+    /// Acquire an owning exclusive host write lease.
+    ///
+    /// On failure, returns `(error, stamp)` where `stamp` is the timeline value
+    /// being waited on (`0` if refusal occurred before waiting).
+    pub fn acquire_write(&self) -> Result<SharedHostWriteLease, (HostAccessError, u64)> {
         let fence = &self.inner.fence;
-        fence.host.ensure_not_poisoned().map_err(|_| FenceError::Poisoned)?;
         fence
-            .take_write()
-            .map_err(|e| map_host_access_error(e, 0, &fence.host))?;
+            .host
+            .ensure_not_poisoned()
+            .map_err(|why| (HostAccessError::Runtime(why), 0))?;
+        fence.take_write().map_err(|e| (e, 0))?;
         let stamp = fence.last_use.load(Ordering::SeqCst);
         if let Err(e) = fence.host.wait_stamp(stamp) {
             fence.release_write();
-            return Err(map_host_access_error(e, stamp, &fence.host));
+            return Err((e, stamp));
         }
         Ok(SharedHostWriteLease {
             inner: Arc::clone(&self.inner),
@@ -642,66 +704,25 @@ impl DerefMut for HostWrite<'_> {
     }
 }
 
-/// The one mapping from a host-fence failure to the HAL's [`FenceError`], for
-/// the `SharedBuf` leases and [`HostFence`]'s `Timeline::wait`. A wait-budget
-/// timeout ([`GpuRuntime::is_event_wait_timeout`]) is checked first: its
-/// text says the runtime is "not poisoned", which the substring test below
-/// would otherwise read as [`FenceError::Poisoned`], a permanent device loss,
-/// for what is a retryable [`FenceError::TimedOut`].
-pub(crate) fn map_host_access_error(e: HostAccessError, stamp: u64, fence: &HostFence) -> FenceError {
-    match e {
-        HostAccessError::NotSubmitted { needed, submitted } => FenceError::NotSubmitted {
-            value: needed,
-            submitted,
-        },
-        HostAccessError::Busy(detail) => FenceError::Busy { detail },
-        HostAccessError::Runtime(why) => {
-            if GpuRuntime::is_event_wait_timeout(&why) {
-                FenceError::TimedOut {
-                    value: stamp,
-                    completed: fence.checked_value().unwrap_or(0),
-                    waited_ms: fence.wait_budget_ms(),
-                }
-            } else if why.contains("poisoned") || why.contains("DeviceLost") {
-                FenceError::Poisoned
-            } else if why.contains("timeout") || why.contains("exceeded") {
-                FenceError::TimedOut {
-                    value: stamp,
-                    completed: fence.checked_value().unwrap_or(0),
-                    waited_ms: fence.wait_budget_ms(),
-                }
-            } else {
-                FenceError::Refused(OjasError::Backend {
-                    id: BackendId::Metal,
-                    detail: why,
-                })
-            }
-        }
-    }
-}
-
-/// A boxed, owning host read lease over a [`SharedBuf`].
+/// An owning host read lease over a [`SharedBuf`].
 pub struct SharedHostReadLease {
     inner: Arc<SharedBufInner>,
 }
 
-impl HostLease for SharedHostReadLease {
-    fn as_bytes(&self) -> &[u8] {
+impl SharedHostReadLease {
+    /// Raw byte view of the leased buffer.
+    pub fn as_bytes(&self) -> &[u8] {
         self.inner.bytes()
     }
 
-    fn as_f32(&self) -> Result<&[f32], OjasError> {
-        words(self.inner.bytes()).ok_or_else(|| OjasError::Shape {
-            op: "HostLease::as_f32",
-            detail: "buffer length or address is not 4-aligned".to_string(),
-        })
+    /// The bytes as `f32`, if aligned and a whole number of words.
+    pub fn as_f32(&self) -> Option<&[f32]> {
+        words(self.inner.bytes())
     }
 
-    fn as_u32(&self) -> Result<&[u32], OjasError> {
-        words(self.inner.bytes()).ok_or_else(|| OjasError::Shape {
-            op: "HostLease::as_u32",
-            detail: "buffer length or address is not 4-aligned".to_string(),
-        })
+    /// The bytes as `u32`, if aligned and a whole number of words.
+    pub fn as_u32(&self) -> Option<&[u32]> {
+        words(self.inner.bytes())
     }
 }
 
@@ -711,48 +732,40 @@ impl Drop for SharedHostReadLease {
     }
 }
 
-/// A boxed, owning exclusive host write lease over a [`SharedBuf`].
+/// An owning exclusive host write lease over a [`SharedBuf`].
 pub struct SharedHostWriteLease {
     inner: Arc<SharedBufInner>,
 }
 
-impl HostLease for SharedHostWriteLease {
-    fn as_bytes(&self) -> &[u8] {
+impl SharedHostWriteLease {
+    /// Raw byte view of the leased buffer.
+    pub fn as_bytes(&self) -> &[u8] {
         self.inner.bytes()
     }
 
-    fn as_f32(&self) -> Result<&[f32], OjasError> {
-        words(self.inner.bytes()).ok_or_else(|| OjasError::Shape {
-            op: "HostLease::as_f32",
-            detail: "buffer length or address is not 4-aligned".to_string(),
-        })
-    }
-
-    fn as_u32(&self) -> Result<&[u32], OjasError> {
-        words(self.inner.bytes()).ok_or_else(|| OjasError::Shape {
-            op: "HostLease::as_u32",
-            detail: "buffer length or address is not 4-aligned".to_string(),
-        })
-    }
-}
-
-impl HostLeaseMut for SharedHostWriteLease {
-    fn as_bytes_mut(&mut self) -> &mut [u8] {
+    /// Mutable raw byte view of the leased buffer.
+    pub fn as_bytes_mut(&mut self) -> &mut [u8] {
         self.inner.bytes_mut()
     }
 
-    fn as_f32_mut(&mut self) -> Result<&mut [f32], OjasError> {
-        words_mut(self.inner.bytes_mut()).ok_or_else(|| OjasError::Shape {
-            op: "HostLeaseMut::as_f32_mut",
-            detail: "buffer length or address is not 4-aligned".to_string(),
-        })
+    /// The bytes as `f32`, if aligned and a whole number of words.
+    pub fn as_f32(&self) -> Option<&[f32]> {
+        words(self.inner.bytes())
     }
 
-    fn as_u32_mut(&mut self) -> Result<&mut [u32], OjasError> {
-        words_mut(self.inner.bytes_mut()).ok_or_else(|| OjasError::Shape {
-            op: "HostLeaseMut::as_u32_mut",
-            detail: "buffer length or address is not 4-aligned".to_string(),
-        })
+    /// The bytes as mutable `f32`, if aligned and a whole number of words.
+    pub fn as_f32_mut(&mut self) -> Option<&mut [f32]> {
+        words_mut(self.inner.bytes_mut())
+    }
+
+    /// The bytes as `u32`, if aligned and a whole number of words.
+    pub fn as_u32(&self) -> Option<&[u32]> {
+        words(self.inner.bytes())
+    }
+
+    /// The bytes as mutable `u32`, if aligned and a whole number of words.
+    pub fn as_u32_mut(&mut self) -> Option<&mut [u32]> {
+        words_mut(self.inner.bytes_mut())
     }
 }
 
@@ -774,60 +787,6 @@ impl fmt::Debug for SharedBuf {
     }
 }
 
-impl DeviceBuffer for SharedBuf {
-    fn backend(&self) -> BackendId {
-        BackendId::Metal
-    }
-
-    fn byte_len(&self) -> usize {
-        self.inner.len
-    }
-
-    fn read_bytes(&self, offset: usize, len: usize) -> Result<Vec<u8>, OjasError> {
-        const OP: &str = "SharedBuf::read_bytes";
-        let end = offset.checked_add(len).ok_or_else(|| OjasError::OutOfRange {
-            op: OP,
-            detail: "offset + len overflows".into(),
-        })?;
-        if end > self.inner.len {
-            return Err(OjasError::OutOfRange {
-                op: OP,
-                detail: format!("range {offset}..{end} exceeds buffer length {}", self.inner.len),
-            });
-        }
-        let lease = self.acquire_read().map_err(|e| e.into_ojas(BackendId::Metal))?;
-        Ok(lease.as_bytes()[offset..end].to_vec())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-impl MappedBuffer for SharedBuf {
-    fn host_ptr(&self) -> *mut u8 {
-        self.inner.ptr.as_ptr()
-    }
-
-    fn gpu_address(&self) -> u64 {
-        self.inner.gpu_addr
-    }
-
-    fn timeline(&self) -> &dyn Timeline {
-        &self.inner.fence.host
-    }
-
-    fn host_read(&self) -> Result<Box<dyn HostLease>, FenceError> {
-        let lease = self.acquire_read()?;
-        Ok(Box::new(lease))
-    }
-
-    fn host_write(&self) -> Result<Box<dyn HostLeaseMut>, FenceError> {
-        let lease = self.acquire_write()?;
-        Ok(Box::new(lease))
-    }
-}
-
 /// A pooled shared buffer and its [`SharedBuf`] core. See the module docs.
 ///
 /// Field order matters only for tidiness: the core is dropped first, then the
@@ -846,13 +805,13 @@ impl SharedAlloc {
         Ok(Self { core, gpu })
     }
 
-    /// Convert this allocation into an owning `SharedBuf` (implements `MappedBuffer`),
+    /// Convert this allocation into an owning `SharedBuf`,
     /// keeping the pool allocation alive as long as the `SharedBuf` is alive.
     pub fn into_shared_buf(self) -> SharedBuf {
         self.core
     }
 
-    /// Access the underlying `SharedBuf` (implements `MappedBuffer`).
+    /// Access the underlying `SharedBuf`.
     pub fn shared_buf(&self) -> SharedBuf {
         self.core.clone()
     }
@@ -879,31 +838,6 @@ mod tests {
     use std::time::{Duration, Instant};
 
     const N: usize = 1 << 18; // 1 MiB of u32
-
-    /// A wait-budget timeout from the host fence is the HAL's retryable
-    /// `TimedOut`, not `Poisoned`: the runtime's own timeout message says the
-    /// runtime is "not poisoned", which the substring test used to read as a
-    /// device loss. Both lease and `Timeline::wait` go through this mapping;
-    /// a genuine poison message still maps to `Poisoned`.
-    #[test]
-    fn a_wait_budget_timeout_is_timed_out_not_poisoned() {
-        let rt = GpuRuntime::new().unwrap();
-        rt.set_event_wait_ms(5).unwrap();
-        let fence = rt.host_fence();
-        let why = crate::runtime::event_wait_timeout_error(5, 7, 3, 7);
-        assert!(why.contains("poisoned"), "the trap this guards against: {why}");
-        match map_host_access_error(HostAccessError::Runtime(why), 7, fence) {
-            FenceError::TimedOut { value, waited_ms, .. } => {
-                assert_eq!((value, waited_ms), (7, 5), "the lease reports the budget that ran out")
-            }
-            other => panic!("a wait timeout mapped to {other:?}"),
-        }
-        let poisoned = HostAccessError::Runtime("GPU runtime poisoned: command buffer failed".into());
-        assert!(matches!(
-            map_host_access_error(poisoned, 7, fence),
-            FenceError::Poisoned
-        ));
-    }
 
     fn bits(i: usize) -> u32 {
         0x3f80_0000 | (((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 41) as u32)

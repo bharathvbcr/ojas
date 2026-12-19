@@ -273,18 +273,19 @@ pub mod embedgemma2_tok;
 pub mod embedgemma2_vision;
 pub mod emeans;
 mod encode_batch;
+pub mod exact_ops;
 pub mod gdn_train;
 pub mod gemm;
 mod i8_pipeline;
 pub mod icb_smoke;
 pub mod infer_trace;
+pub mod io;
 mod loader;
 pub mod media;
 #[cfg(feature = "quant-prep")]
 pub mod mtl_tensor;
 pub mod nn;
-pub use ojas_io::npy;
-pub mod exact_ops;
+pub mod npy;
 pub mod ops;
 mod par_batch;
 #[cfg(test)]
@@ -297,7 +298,7 @@ pub mod qwen35_model;
 pub mod qwen35_params;
 pub mod qwen35_q4;
 pub mod runtime;
-pub use ojas_io::safetensors;
+pub mod safetensors;
 pub mod shared;
 pub mod shared_buf;
 pub mod sq_norm;
@@ -329,9 +330,10 @@ pub use icb_smoke::{icb_smoke_enabled, run_copy_f32_smoke, set_icb_smoke, IcbBin
 #[cfg(feature = "quant-prep")]
 pub use mtl_tensor::{nax_verify_readiness, NaxVerifyReadiness, QuantDType, QUANT_PREFILL_GEMM_WIRED};
 pub use ops::softcap_f32;
-pub use pool_ledger::{LedgerClass, LedgerRefused, OjasBudgetLedger, PoolLedger, PoolResident};
+pub use pool_ledger::{LedgerClass, LedgerRefused, PoolLedger, PoolResident};
 pub use runtime::{
-    is_allocation_failure, AllocFailure, BufferKind, DeviceMemoryInfo, GpuRuntime, ParamsBuffer, PrecisionMode,
+    is_allocation_failure, AllocFailure, BufferKind, DeviceMemoryInfo, GpuRuntime, HostFence, ParamsBuffer,
+    PrecisionMode,
 };
 pub use shared::{Shared, Timeline};
 pub use tensor::{DType, GpuBuffer, Tensor};

@@ -22,8 +22,9 @@ use ojas_core::{
     BackendCore, BackendFloat, BackendId, BackendModule, Budget, ConvTranspose2dParams, DType,
     DeviceBuffer, FenceError, MappedBuffer, OjasError, Tensor,
 };
+use ojas_metal::{MetalSharedBuf, MetalTimeline, OjasBudgetLedger};
 use tessl::shared_buf::{GpuRole, HostAccessError, SharedAlloc};
-use tessl::{BufferKind, GpuRuntime, OjasBudgetLedger, PoolLedger};
+use tessl::{BufferKind, GpuRuntime, PoolLedger};
 
 const WATCHDOG: Duration = Duration::from_secs(120);
 
@@ -233,13 +234,14 @@ fn test_shared_buf_subword_lengths_and_outofbounds() {
     drop(read_lease);
 
     // MappedBuffer::host_read: as_f32 / as_u32 must return OjasError::Shape
-    let mapped_read = buf.host_read().expect("mapped host_read");
+    let mapped = MetalSharedBuf::new(buf);
+    let mapped_read = mapped.host_read().expect("mapped host_read");
     assert!(matches!(mapped_read.as_f32(), Err(OjasError::Shape { .. })));
     assert!(matches!(mapped_read.as_u32(), Err(OjasError::Shape { .. })));
     drop(mapped_read);
 
     // MappedBuffer::host_write: as_f32_mut / as_u32_mut must return OjasError::Shape
-    let mut mapped_write = buf.host_write().expect("mapped host_write");
+    let mut mapped_write = mapped.host_write().expect("mapped host_write");
     assert!(matches!(
         mapped_write.as_f32_mut(),
         Err(OjasError::Shape { .. })
@@ -253,16 +255,16 @@ fn test_shared_buf_subword_lengths_and_outofbounds() {
     // DeviceBuffer::read_bytes bounds checks
     // Overflowing offset + len
     assert!(matches!(
-        buf.read_bytes(usize::MAX, 1),
+        mapped.read_bytes(usize::MAX, 1),
         Err(OjasError::OutOfRange { .. })
     ));
     // Range out of bounds
     assert!(matches!(
-        buf.read_bytes(4, 5),
+        mapped.read_bytes(4, 5),
         Err(OjasError::OutOfRange { .. })
     ));
     // Valid read
-    let bytes = buf.read_bytes(0, 7).expect("read 7 bytes");
+    let bytes = mapped.read_bytes(0, 7).expect("read 7 bytes");
     assert_eq!(bytes.len(), 7);
 
     // Zero-length allocation clamps to at least 1 byte
@@ -292,7 +294,7 @@ fn test_uma_zero_copy_tensor_placement_and_budget_lifecycle() {
     }
 
     // Wrap into Tensor::from_mapped
-    let shared_arc: Arc<dyn MappedBuffer> = Arc::new(buf);
+    let shared_arc: Arc<dyn MappedBuffer> = Arc::new(MetalSharedBuf::new(buf));
     let tensor =
         Tensor::from_mapped(shared_arc, &[8, 8], DType::F32, &budget).expect("Tensor::from_mapped");
 
@@ -354,7 +356,7 @@ fn test_uma_tensor_reservation_mismatch_and_mutation_ownership() {
 
     let alloc = SharedAlloc::new(&rt, 512).expect("512-byte SharedAlloc");
     let buf = alloc.shared_buf();
-    let shared_arc: Arc<dyn MappedBuffer> = Arc::new(buf);
+    let shared_arc: Arc<dyn MappedBuffer> = Arc::new(MetalSharedBuf::new(buf));
 
     // Reservation size mismatch: reserving 256 bytes for a 512-byte buffer
     let mismatched_res = budget.try_reserve(256).expect("reserve 256");
@@ -394,7 +396,7 @@ fn test_uma_tensor_reservation_mismatch_and_mutation_ownership() {
 fn test_timeline_uncommitted_stamp_and_poison_propagation() {
     let rt = GpuRuntime::new().expect("Metal device");
     let alloc = SharedAlloc::new(&rt, 1024).expect("SharedAlloc");
-    let timeline = alloc.timeline();
+    let timeline = MetalTimeline::new(alloc.host_fence().clone());
 
     let submitted = timeline.submitted().expect("fence submitted");
     let completed = timeline.completed().expect("fence completed");
@@ -414,7 +416,7 @@ fn test_timeline_uncommitted_stamp_and_poison_propagation() {
     // Poison propagation on standalone runtime
     let rt_poisoned = GpuRuntime::new().expect("Metal device");
     let alloc_poisoned = SharedAlloc::new(&rt_poisoned, 1024).expect("SharedAlloc on rt2");
-    let poison_timeline = alloc_poisoned.timeline();
+    let poison_timeline = MetalTimeline::new(alloc_poisoned.host_fence().clone());
 
     rt_poisoned.poison_as_shared_event_timeout_for_test();
 
@@ -643,7 +645,8 @@ fn test_multithreaded_shared_buffer_contention_and_stress() {
                     }
 
                     // 3. Tensor wrapping and host_view
-                    let shared_arc: Arc<dyn MappedBuffer> = Arc::new(buf.clone());
+                    let shared_arc: Arc<dyn MappedBuffer> =
+                        Arc::new(MetalSharedBuf::new(buf.clone()));
                     let tensor = Tensor::from_mapped(shared_arc, &[128], DType::F32, &budget)
                         .expect("Tensor::from_mapped");
 
@@ -770,7 +773,7 @@ fn test_uma_strided_mapped_tensor_view() {
         }
     }
 
-    let shared_arc: Arc<dyn MappedBuffer> = Arc::new(buf);
+    let shared_arc: Arc<dyn MappedBuffer> = Arc::new(MetalSharedBuf::new(buf));
     let tensor =
         Tensor::from_mapped(shared_arc, &[4, 4], DType::F32, &budget).expect("Tensor::from_mapped");
 

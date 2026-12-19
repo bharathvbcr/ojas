@@ -39,8 +39,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError, Weak
 
 use crate::shared::{RuntimePoison, Shared, Timeline};
 
-pub(crate) mod host_fence;
-use host_fence::{FenceParts, HostFence};
+pub mod host_fence;
+use host_fence::FenceParts;
+pub use host_fence::HostFence;
 
 /// Const arena for Metal 4 scalar binds (distinct offsets; reset after sync).
 /// Public so a client that budgets against the arena (ojas-metal's inline

@@ -107,7 +107,7 @@ pub fn off_weights_path(dir: &Path, case: &str) -> PathBuf {
 pub fn off_switches(dir: &Path, case: &str) -> Vec<String> {
     let p = dir.join(format!("{case}.case.json"));
     let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
-    let j = ojas_io::json::parse_json(&text).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+    let j = tessl::io::json::parse_json(&text).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
     j.get_array("off")
         .unwrap_or_else(|e| panic!("{case} off: {e}"))
         .iter()
@@ -249,7 +249,7 @@ fn rows(a: Arr) -> Rows {
 pub fn forecast_case(dir: &Path, case: &str) -> ForecastCase {
     let p = dir.join(format!("{case}.forecast.json"));
     let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
-    let j = ojas_io::json::parse_json(&text).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+    let j = tessl::io::json::parse_json(&text).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
     let u = |k: &str| j.get_u64(k).unwrap_or_else(|e| panic!("{case} {k}: {e}")) as usize;
     let mut opts = PredictOptions {
         per_core_batch_size: u("per_core_batch_size"),

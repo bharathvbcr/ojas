@@ -94,30 +94,30 @@ pub struct Timesfm3Config {
 impl Timesfm3Config {
     pub fn from_config_json(text: &str) -> Result<Self, String> {
         let c = config_json::parse_object(text)?;
-        let uint = |o: &ojas_io::json::JsonValue, k: &str| config_json::uint(o, k);
-        let float = |o: &ojas_io::json::JsonValue, k: &str| -> Result<f64, String> {
+        let uint = |o: &crate::io::json::JsonValue, k: &str| config_json::uint(o, k);
+        let float = |o: &crate::io::json::JsonValue, k: &str| -> Result<f64, String> {
             config_json::float(config_json::field(o, k)?, k)
         };
         let want_str =
-            |o: &ojas_io::json::JsonValue, k: &str, want: &str, default: Option<&str>| -> Result<(), String> {
+            |o: &crate::io::json::JsonValue, k: &str, want: &str, default: Option<&str>| -> Result<(), String> {
                 match (config_json::string(o, k)?, default) {
                     (Some(s), _) if s == want => Ok(()),
                     (None, Some(d)) if d == want => Ok(()),
                     (got, _) => Err(format!("config.json: {k} must be {want:?}, got {got:?}")),
                 }
             };
-        let want_flag = |o: &ojas_io::json::JsonValue, k: &str, want: bool, default: bool| -> Result<(), String> {
+        let want_flag = |o: &crate::io::json::JsonValue, k: &str, want: bool, default: bool| -> Result<(), String> {
             let got = config_json::flag(o, k)?.unwrap_or(default);
             if got != want {
                 return Err(format!("config.json: {k} = {got} is not supported (needs {want})"));
             }
             Ok(())
         };
-        let flag = |o: &ojas_io::json::JsonValue, k: &str, default: bool| -> Result<bool, String> {
+        let flag = |o: &crate::io::json::JsonValue, k: &str, default: bool| -> Result<bool, String> {
             Ok(config_json::flag(o, k)?.unwrap_or(default))
         };
         let quantile_levels = match config_json::field(&c, "quantiles")? {
-            ojas_io::json::JsonValue::Array(a) => a
+            crate::io::json::JsonValue::Array(a) => a
                 .iter()
                 .map(|x| config_json::float(x, "quantiles"))
                 .collect::<Result<Vec<f64>, String>>()?,

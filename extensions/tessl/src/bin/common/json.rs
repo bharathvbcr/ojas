@@ -1,11 +1,11 @@
 //! JSON adapter for tessl benchmark tools and test manifests,
-//! delegating strict parsing to `ojas_io::json`.
+//! delegating strict parsing to `tessl::io::json`.
 
 #![allow(dead_code)]
 
-use ojas_io::json::{self, JsonNumber, JsonValue};
+use tessl::io::json::{self, JsonNumber, JsonValue};
 
-pub use ojas_io::json::JsonLimits;
+pub use tessl::io::json::JsonLimits;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Json {

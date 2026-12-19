@@ -853,7 +853,7 @@ fn test_mapped_shared_buf_cross_runtime_safety_and_budget_trim_handler() {
         // Allocate `F32` SharedAlloc on foreign `producer_rt`.
         let alloc_f32 = tessl::shared_buf::SharedAlloc::new(&producer_rt, x_vec.len() * 4)
             .expect("SharedAlloc f32");
-        let sbuf_f32 = alloc_f32.shared_buf();
+        let sbuf_f32 = ojas_metal::MetalSharedBuf::new(alloc_f32.shared_buf());
         {
             let mut w = sbuf_f32.host_write().expect("host_write f32");
             w.as_f32_mut().expect("as_f32_mut").copy_from_slice(&x_vec);
@@ -869,7 +869,7 @@ fn test_mapped_shared_buf_cross_runtime_safety_and_budget_trim_handler() {
         // Allocate `Bf16` SharedAlloc on foreign `producer_rt`.
         let alloc_bf16 = tessl::shared_buf::SharedAlloc::new(&producer_rt, x_vec.len() * 2)
             .expect("SharedAlloc bf16");
-        let sbuf_bf16 = alloc_bf16.shared_buf();
+        let sbuf_bf16 = ojas_metal::MetalSharedBuf::new(alloc_bf16.shared_buf());
         {
             let mut w = sbuf_bf16.host_write().expect("host_write bf16");
             let dst = w.as_bytes_mut();

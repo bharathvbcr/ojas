@@ -12,11 +12,11 @@ mod imp {
     use ojas_core::{
         BackendId, Budget, BudgetTrimHandler, OjasError, Reservation, Scratch, Tensor,
     };
+    use ojas_metal::OjasBudgetLedger;
     use tessl::emeans::{
         assign_gpu_bf16, assign_gpu_f32, EmeansGpuBackend, EmeansGpuConfig, EmeansGpuPrecision,
         EmeansGpuRunner, EpochBatchPlan, MAX_GPU_CHUNK_ROWS, NONFINITE_ERR_PREFIX,
     };
-    use tessl::pool_ledger::OjasBudgetLedger;
     use tessl::GpuRuntime;
 
     use crate::cpu::{
