@@ -17,6 +17,9 @@
 @group(0) @binding(8) var<storage, read> u0: array<u32>;
 @group(0) @binding(9) var<storage, read_write> status: array<atomic<u32>>;
 @group(0) @binding(10) var<storage, read> status_in: array<u32>;
+@group(0) @binding(11) var<storage, read> x3: array<f32>;
+@group(0) @binding(12) var<storage, read> x4: array<f32>;
+@group(0) @binding(13) var<storage, read> x5: array<f32>;
 
 // --- Pure-u32 IEEE-754 binary64 (F64) arithmetic ---
 //
@@ -727,6 +730,171 @@ fn exact_sdpa_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups)
         }
         report(acc);
         y0[q_off + d] = acc;
+    }
+}
+
+// --- Fixed-order Causal SDPA backward ---
+// Pass 0 (delta): x0 = grad_y, x1 = out, y0 = delta [total_heads * time].
+// Words: 0 total_rows (total_heads * time), 1 dim.
+@compute @workgroup_size(256, 1, 1)
+fn exact_sdpa_bwd_delta(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let idx = exact_lane(wg, nwg, lid);
+    let total_rows = pw(0u);
+    if (idx >= total_rows) { return; }
+    let dim = pw(1u);
+    let base = idx * dim;
+    var acc = 0.0;
+    for (var d = 0u; d < dim; d = d + 1u) {
+        let prod = x0[base + d] * x1[base + d];
+        acc = acc + prod;
+    }
+    report(acc);
+    y0[idx] = acc;
+}
+
+// Pass 1 (grad_q): x0 = q, x1 = k, x2 = v, x3 = grad_y, x4 = lse, x5 = delta, y0 = grad_q.
+// Words: 0 total_heads, 1 time, 2 dim, 3 scale_bits, 4 kv_heads, 5 heads, 6 window.
+@compute @workgroup_size(256, 1, 1)
+fn exact_sdpa_bwd_dq(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let idx = exact_lane(wg, nwg, lid);
+    let total_heads = pw(0u);
+    let time = pw(1u);
+    if (idx >= total_heads * time) { return; }
+    let bh = idx / time;
+    let t = idx - bh * time;
+    let dim = pw(2u);
+    let scale = pf(3u);
+    let kv_heads = pw(4u);
+    let heads = pw(5u);
+    let window = pw(6u);
+    let b = bh / heads;
+    let h = bh - b * heads;
+    let rep = heads / kv_heads;
+    let kvh = b * kv_heads + h / rep;
+    let q_off = idx * dim;
+    let kv_head_off = kvh * time * dim;
+    var k_start = 0u;
+    if (window > 0u && t + 1u > window) {
+        k_start = t + 1u - window;
+    }
+    let row_lse = x4[idx];
+    let expected = x5[idx];
+    report(row_lse);
+    report(expected);
+    for (var d = 0u; d < dim; d = d + 1u) {
+        var acc = 0.0;
+        for (var j = k_start; j <= t; j = j + 1u) {
+            let k_off = kv_head_off + j * dim;
+            let sc = sdpa_score(q_off, k_off, dim, scale);
+            let p = exp_exact_f32(sc - row_lse);
+            report(p);
+            var dp = 0.0;
+            for (var c = 0u; c < dim; c = c + 1u) {
+                let prod_v = x3[q_off + c] * x2[k_off + c];
+                dp = dp + prod_v;
+            }
+            let diff = dp - expected;
+            let p_diff = p * diff;
+            let coef = scale * p_diff;
+            let prod = coef * x1[k_off + d];
+            acc = acc + prod;
+        }
+        report(acc);
+        y0[q_off + d] = acc;
+    }
+}
+
+// Pass 2 (grad_k): x0 = q, x1 = k, x2 = v, x3 = grad_y, x4 = lse, x5 = delta, y0 = grad_k.
+// Words: 0 total_kv_heads, 1 time, 2 dim, 3 scale_bits, 4 kv_heads, 5 heads, 6 window.
+@compute @workgroup_size(256, 1, 1)
+fn exact_sdpa_bwd_dk(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let idx = exact_lane(wg, nwg, lid);
+    let total_kv_heads = pw(0u);
+    let time = pw(1u);
+    if (idx >= total_kv_heads * time) { return; }
+    let kvh = idx / time;
+    let j = idx - kvh * time;
+    let dim = pw(2u);
+    let scale = pf(3u);
+    let kv_heads = pw(4u);
+    let heads = pw(5u);
+    let window = pw(6u);
+    let b = kvh / kv_heads;
+    let kv_in_b = kvh - b * kv_heads;
+    let rep = heads / kv_heads;
+    let k_off = idx * dim;
+    var t_end = time;
+    if (window > 0u && j + window < time) {
+        t_end = j + window;
+    }
+    for (var d = 0u; d < dim; d = d + 1u) {
+        var acc = 0.0;
+        for (var r = 0u; r < rep; r = r + 1u) {
+            let bh = b * heads + kv_in_b * rep + r;
+            let q_head_off = bh * time;
+            for (var t = j; t < t_end; t = t + 1u) {
+                let row_idx = q_head_off + t;
+                let q_off = row_idx * dim;
+                let sc = sdpa_score(q_off, k_off, dim, scale);
+                let p = exp_exact_f32(sc - x4[row_idx]);
+                report(p);
+                var dp = 0.0;
+                for (var c = 0u; c < dim; c = c + 1u) {
+                    let prod_v = x3[q_off + c] * x2[k_off + c];
+                    dp = dp + prod_v;
+                }
+                let diff = dp - x5[row_idx];
+                let p_diff = p * diff;
+                let coef = scale * p_diff;
+                let prod = coef * x0[q_off + d];
+                acc = acc + prod;
+            }
+        }
+        report(acc);
+        y0[k_off + d] = acc;
+    }
+}
+
+// Pass 3 (grad_v): x0 = q, x1 = k, x3 = grad_y, x4 = lse, y0 = grad_v.
+// Words: 0 total_kv_heads, 1 time, 2 dim, 3 scale_bits, 4 kv_heads, 5 heads, 6 window.
+@compute @workgroup_size(256, 1, 1)
+fn exact_sdpa_bwd_dv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let idx = exact_lane(wg, nwg, lid);
+    let total_kv_heads = pw(0u);
+    let time = pw(1u);
+    if (idx >= total_kv_heads * time) { return; }
+    let kvh = idx / time;
+    let j = idx - kvh * time;
+    let dim = pw(2u);
+    let scale = pf(3u);
+    let kv_heads = pw(4u);
+    let heads = pw(5u);
+    let window = pw(6u);
+    let b = kvh / kv_heads;
+    let kv_in_b = kvh - b * kv_heads;
+    let rep = heads / kv_heads;
+    let k_off = idx * dim;
+    var t_end = time;
+    if (window > 0u && j + window < time) {
+        t_end = j + window;
+    }
+    for (var d = 0u; d < dim; d = d + 1u) {
+        var acc = 0.0;
+        for (var r = 0u; r < rep; r = r + 1u) {
+            let bh = b * heads + kv_in_b * rep + r;
+            let q_head_off = bh * time;
+            for (var t = j; t < t_end; t = t + 1u) {
+                let row_idx = q_head_off + t;
+                let q_off = row_idx * dim;
+                let sc = sdpa_score(q_off, k_off, dim, scale);
+                let p = exp_exact_f32(sc - x4[row_idx]);
+                report(p);
+                let prod = p * x3[q_off + d];
+                acc = acc + prod;
+            }
+        }
+        report(acc);
+        y0[k_off + d] = acc;
     }
 }
 

@@ -782,20 +782,34 @@ pub fn host_mse_loss_fwd(
 ) -> (f32, bool) {
     let n = x0.len();
     let mut fault = false;
-    let mut sum = 0.0f64;
+    let mut m = 0.0f32;
     for i in 0..n {
-        let p: f32 = x0[i];
-        let t: f32 = x1[i];
-        if !(p).is_finite() { fault = true; }
-        if !(t).is_finite() { fault = true; }
-        let d: f32 = (p - t);
-        let t_val: f32 = (d * d);
-        if !t_val.is_finite() { fault = true; }
-        sum += f64::from(t_val);
+        let p = x0[i];
+        let t = x1[i];
+        if !p.is_finite() || !t.is_finite() {
+            fault = true;
+        } else {
+            m = m.max((0.5f32 * p - 0.5f32 * t).abs());
+        }
     }
-    let mean = (sum / n as f64) as f32;
-    if !mean.is_finite() { fault = true; }
-    (mean, fault)
+    if m <= 0.0f32 || !m.is_finite() {
+        return (0.0f32, fault);
+    }
+    let mut acc = 0.0f32;
+    for i in 0..n {
+        let p = x0[i];
+        let t = x1[i];
+        if p.is_finite() && t.is_finite() {
+            let u = (0.5f32 * p - 0.5f32 * t) / m;
+            let ua = u.abs().min(1.0f32);
+            acc += ua * ua;
+        }
+    }
+    let mean = acc / n as f32;
+    let s = 2.0f32 * m;
+    let res = s * (s * mean);
+    if !res.is_finite() { fault = true; }
+    (res, fault)
 }
 
 /// Host mirror for `mse_loss_backward`: MSE loss backward: dpred = (2 / N) * (pred - target).
@@ -813,7 +827,9 @@ pub fn host_mse_loss_bwd(
         let t: f32 = x1[i];
         if !(p).is_finite() { fault = true; }
         if !(t).is_finite() { fault = true; }
-        let _y0_v: f32 = (p_scale * (p - t));
+        let d: f32 = (p - t);
+        let s: f32 = p_scale;
+        let _y0_v: f32 = (if (d).is_finite() { (s * d) } else { ((s * p) - (s * t)) });
         if !_y0_v.is_finite() { fault = true; }
         y0[i] = _y0_v;
     }
@@ -828,19 +844,33 @@ pub fn host_l1_loss_fwd(
 ) -> (f32, bool) {
     let n = x0.len();
     let mut fault = false;
-    let mut sum = 0.0f64;
+    let mut m = 0.0f32;
     for i in 0..n {
-        let p: f32 = x0[i];
-        let t: f32 = x1[i];
-        if !(p).is_finite() { fault = true; }
-        if !(t).is_finite() { fault = true; }
-        let t_val: f32 = ((p - t)).abs();
-        if !t_val.is_finite() { fault = true; }
-        sum += f64::from(t_val);
+        let p = x0[i];
+        let t = x1[i];
+        if !p.is_finite() || !t.is_finite() {
+            fault = true;
+        } else {
+            m = m.max((0.5f32 * p - 0.5f32 * t).abs());
+        }
     }
-    let mean = (sum / n as f64) as f32;
-    if !mean.is_finite() { fault = true; }
-    (mean, fault)
+    if m <= 0.0f32 || !m.is_finite() {
+        return (0.0f32, fault);
+    }
+    let mut acc = 0.0f32;
+    for i in 0..n {
+        let p = x0[i];
+        let t = x1[i];
+        if p.is_finite() && t.is_finite() {
+            let u = (0.5f32 * p - 0.5f32 * t) / m;
+            let ua = u.abs().min(1.0f32);
+            acc += ua;
+        }
+    }
+    let mean = acc / n as f32;
+    let res = (2.0f32 * mean) * m;
+    if !res.is_finite() { fault = true; }
+    (res, fault)
 }
 
 /// Host mirror for `l1_loss_backward`: L1 loss backward: dpred = sign(pred - target) / N.
@@ -877,21 +907,49 @@ pub fn host_huber_loss_fwd(
 ) -> (f32, bool) {
     let n = x0.len();
     let mut fault = false;
-    let mut sum = 0.0f64;
+    let mut m = 0.0f32;
     for i in 0..n {
-        let p: f32 = x0[i];
-        let t: f32 = x1[i];
-        if !(p).is_finite() { fault = true; }
-        if !(t).is_finite() { fault = true; }
-        let a: f32 = ((p - t)).abs();
-        let dd: f32 = p_delta;
-        let t_val: f32 = (if (a <= dd) { (0.5f32 * (a * a)) } else { (dd * (a - (0.5f32 * dd))) });
-        if !t_val.is_finite() { fault = true; }
-        sum += f64::from(t_val);
+        let p = x0[i];
+        let t = x1[i];
+        if !p.is_finite() || !t.is_finite() {
+            fault = true;
+        } else {
+            m = m.max((0.5f32 * p - 0.5f32 * t).abs());
+        }
     }
-    let mean = (sum / n as f64) as f32;
-    if !mean.is_finite() { fault = true; }
-    (mean, fault)
+    if m <= 0.0f32 || !m.is_finite() {
+        return (0.0f32, fault);
+    }
+    let mut acc = 0.0f32;
+    let half_delta = 0.5f32 * p_delta;
+    let quad_only = half_delta >= m;
+    let d_scaled = if quad_only { 1.0f32 } else { half_delta / m };
+    for i in 0..n {
+        let p = x0[i];
+        let t = x1[i];
+        if p.is_finite() && t.is_finite() {
+            let u = (0.5f32 * p - 0.5f32 * t) / m;
+            let ua = u.abs().min(1.0f32);
+            if quad_only {
+                acc += 0.5f32 * (ua * ua);
+            } else if ua < d_scaled {
+                acc += 0.5f32 * ua * (ua / d_scaled);
+            } else {
+                acc += ua - 0.5f32 * d_scaled;
+            }
+        }
+    }
+    let mean = acc / n as f32;
+    let res = if quad_only {
+        let s = 2.0f32 * m;
+        s * (s * mean)
+    } else if p_delta <= 1.0f32 {
+        ((2.0f32 * p_delta) * mean) * m
+    } else {
+        ((2.0f32 * mean) * m) * p_delta
+    };
+    if !res.is_finite() { fault = true; }
+    (res, fault)
 }
 
 /// Host mirror for `huber_loss_backward`: Huber loss backward: dpred = clamp(pred - target, -delta, delta) / N.
@@ -1393,6 +1451,52 @@ dx[idx] = res;
 }
 }
 fault
+}
+
+/// Host mirror for `softplus_forward`: Numerically stable elementwise softplus(x) = log(1 + exp(x)).
+/// Returns `true` if any input or output was non-finite.
+pub fn host_softplus_fwd(
+    x0: &[f32],
+    y0: &mut [f32],
+) -> bool {
+    let n = x0.len();
+    let mut fault = false;
+    for i in 0..n {
+        let x: f32 = x0[i];
+        if !(x).is_finite() { fault = true; }
+        let u: f32 = ((-((x).abs()))).exp();
+        let s: f32 = (1.0f32 + u);
+        let d: f32 = (s - 1.0f32);
+        let lp: f32 = (if (d == 0.0f32) { u } else { (u * ((s).ln() / d)) });
+        let _y0_v: f32 = (if (x >= 0.0f32) { (x + lp) } else { lp });
+        if !_y0_v.is_finite() { fault = true; }
+        y0[i] = _y0_v;
+    }
+    fault
+}
+
+/// Host mirror for `softplus_backward`: Softplus backward: dx = g * sigmoid(x).
+/// Returns `true` if any input or output was non-finite.
+pub fn host_softplus_bwd(
+    x0: &[f32],
+    x1: &[f32],
+    y0: &mut [f32],
+) -> bool {
+    let n = x0.len();
+    let mut fault = false;
+    for i in 0..n {
+        let x: f32 = x0[i];
+        let g: f32 = x1[i];
+        if !(x).is_finite() { fault = true; }
+        if !(g).is_finite() { fault = true; }
+        let u: f32 = ((-((x).abs()))).exp();
+        let denom: f32 = (1.0f32 + u);
+        let sig: f32 = (if (x >= 0.0f32) { (1.0f32 / denom) } else { (u / denom) });
+        let _y0_v: f32 = (g * sig);
+        if !_y0_v.is_finite() { fault = true; }
+        y0[i] = _y0_v;
+    }
+    fault
 }
 
 /// Host mirror for `relu_forward`: ReLU activation forward: y = max(x, 0).
