@@ -301,7 +301,7 @@ let w = Tensor::from_f32(&amp;[1.0, 0.0, 0.0, 0.0, 1.0, 0.0], &amp;[2, 3], cpu.b
 let y = cpu.linear_forward(&amp;x, &amp;w).unwrap();
 assert_eq!(y.shape(), &amp;[2, 2]);
 assert_eq!(y.to_f32_vec().unwrap(), vec![1.0, 2.0, 4.0, 5.0]);</code></pre></div>
-<p>This snippet is compiled and run by <code>cargo test -p ojas --test facade</code> and <code>cargo run -p ojas --example quickstart</code> (and mirrors <code>ojas-cpu/tests/ops.rs:100-106</code>, run via <code>cargo test -p ojas-cpu --test ops --release</code>).</p>
+<p>This snippet is compiled and run by <code>cargo test -p ojas-ml --test facade</code> and <code>cargo run -p ojas-ml --example quickstart</code> (and mirrors <code>ojas-cpu/tests/ops.rs:100-106</code>, run via <code>cargo test -p ojas-cpu --test ops --release</code>).</p>
 <p>The same op is also a standalone example, <code>ojas-cpu/examples/hello_tensor.rs</code>: run it with <code>cargo run --release -p ojas-cpu --example hello_tensor</code>.</p>
 <p>To run the same op elsewhere, construct another backend (section 4) with a <code>Budget</code> and call the same trait method. <code>ojas-model/tests/device.rs:75-87</code> shows the open-or-skip pattern for wgpu and Metal. What each backend implements is tabulated, with a read-at provenance, in <a href="op-coverage.html">../op-coverage.md</a>.</p>
 <h2 id="6-first-training-step-rust">6. First training step (Rust) <a class="anchor" href="#6-first-training-step-rust" aria-label="Link to this section">#</a></h2>
@@ -350,7 +350,7 @@ assert!(report.loss.is_finite());</code></pre></div>
 </li>
 <li><code>Numerics::Exact</code> is the reproducible contract: bits do not depend on thread count, tiling or machine; <code>Numerics::Fast</code> is the CPU default (<code>ojas-cpu/src/backend.rs:97-107</code>, doc block of <code>CpuBackend</code>).
 </li>
-<li>Verified by <code>cargo test -p ojas --test facade</code> and <code>cargo test -p ojas-model --release --test checkpoint -- --test-threads=1</code>.
+<li>Verified by <code>cargo test -p ojas-ml --test facade</code> and <code>cargo test -p ojas-model --release --test checkpoint -- --test-threads=1</code>.
 </li>
 <li>Run it directly with <code>cargo run --release -p ojas-model --example first_training_step</code> (or run the checkpoint suite with <code>cargo test -p ojas-model --release --test checkpoint -- --test-threads=1</code>).
 </li>
@@ -365,7 +365,7 @@ assert!(report.loss.is_finite());</code></pre></div>
 cargo run --release -p ojas-nn --example image_classifier</code></pre></div>
 <p>See <a href="https://github.com/bharathvbcr/ojas/blob/main/ojas-nn/examples/regression_mlp.rs" rel="noopener"><code>ojas-nn/examples/regression_mlp.rs</code></a>, <a href="https://github.com/bharathvbcr/ojas/blob/main/ojas-nn/examples/image_classifier.rs" rel="noopener"><code>ojas-nn/examples/image_classifier.rs</code></a>, and <a href="handbook-using-ojas.html">using-ojas.md</a> for the full <code>ojas-nn</code> API tour.</p>
 <h3 id="first-inference-step-rust">First inference step (Rust) <a class="anchor" href="#first-inference-step-rust" aria-label="Link to this section">#</a></h3>
-<p>KV-cached decoding and sampling are re-exported from the umbrella crate under <code>ojas::infer</code> (and <code>ojas::prelude</code>). Verified by <code>cargo test -p ojas --test facade</code>:</p>
+<p>KV-cached decoding and sampling are re-exported from the umbrella crate under <code>ojas::infer</code> (and <code>ojas::prelude</code>). Verified by <code>cargo test -p ojas-ml --test facade</code>:</p>
 <div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas::infer::{CpuGpt, GenerateConfig, KvCache, SamplingConfig};
 use ojas::prelude::*;
 

@@ -148,7 +148,7 @@ assert_eq!(y.shape(), &[2, 2]);
 assert_eq!(y.to_f32_vec().unwrap(), vec![1.0, 2.0, 4.0, 5.0]);
 ```
 
-This snippet is compiled and run by `cargo test -p ojas --test facade` and `cargo run -p ojas --example quickstart` (and mirrors `ojas-cpu/tests/ops.rs:100-106`, run via `cargo test -p ojas-cpu --test ops --release`).
+This snippet is compiled and run by `cargo test -p ojas-ml --test facade` and `cargo run -p ojas-ml --example quickstart` (and mirrors `ojas-cpu/tests/ops.rs:100-106`, run via `cargo test -p ojas-cpu --test ops --release`).
 
 The same op is also a standalone example, `ojas-cpu/examples/hello_tensor.rs`: run it with `cargo run --release -p ojas-cpu --example hello_tensor`.
 
@@ -206,7 +206,7 @@ assert!(report.loss.is_finite());
 - In `checkpoint.rs` the config also sets `tokenizer_hash` and `git_sha` by struct update (`checkpoint.rs:33-39`) because that test writes checkpoints. `ojas-model/src/trainer.rs:1341-1357` builds the same trainer from `TrainConfig::nanolab(2, 32, 1, 1337, schedule)` without them. `nanolab` is at `ojas-model/src/trainer.rs:157`.
 - For your own data, `TokenBin::open_headerless(path)` reads a headerless `u16` file (`ojas-model/src/trainer.rs:1352`).
 - `Numerics::Exact` is the reproducible contract: bits do not depend on thread count, tiling or machine; `Numerics::Fast` is the CPU default (`ojas-cpu/src/backend.rs:97-107`, doc block of `CpuBackend`).
-- Verified by `cargo test -p ojas --test facade` and `cargo test -p ojas-model --release --test checkpoint -- --test-threads=1`.
+- Verified by `cargo test -p ojas-ml --test facade` and `cargo test -p ojas-model --release --test checkpoint -- --test-threads=1`.
 - Run it directly with `cargo run --release -p ojas-model --example first_training_step` (or run the checkpoint suite with `cargo test -p ojas-model --release --test checkpoint -- --test-threads=1`).
 - Save, drop and resume bit for bit is the subject of `ojas-model/tests/checkpoint.rs:1-4` and [../checkpoint-v1.md](../checkpoint-v1.md).
 
@@ -227,7 +227,7 @@ See [`ojas-nn/examples/regression_mlp.rs`](../../ojas-nn/examples/regression_mlp
 
 ### First inference step (Rust)
 
-KV-cached decoding and sampling are re-exported from the umbrella crate under `ojas::infer` (and `ojas::prelude`). Verified by `cargo test -p ojas --test facade`:
+KV-cached decoding and sampling are re-exported from the umbrella crate under `ojas::infer` (and `ojas::prelude`). Verified by `cargo test -p ojas-ml --test facade`:
 
 ```rust
 use ojas::infer::{CpuGpt, GenerateConfig, KvCache, SamplingConfig};
