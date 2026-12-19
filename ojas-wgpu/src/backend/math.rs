@@ -10,10 +10,11 @@ use ojas_core::shapes::{
     div_backward_dims, div_forward_dims, dropout_backward_dims, dropout_forward_dims,
     exp_backward_dims, exp_forward_dims, huber_loss_backward_dims, huber_loss_forward_dims,
     kl_div_backward_dims, kl_div_forward_dims, l1_loss_backward_dims, l1_loss_forward_dims,
-    log_backward_dims, log_forward_dims, log_softmax_backward_dims, log_softmax_forward_dims,
-    mse_loss_backward_dims, mse_loss_forward_dims, nll_loss_backward_dims, nll_loss_forward_dims,
-    pow_backward_dims, pow_forward_dims, sqrt_backward_dims, sqrt_forward_dims, strided_unary_dims,
-    sub_backward_dims, sub_forward_dims,
+    log_backward_dims, log_forward_dims, log_sigmoid_backward_dims, log_sigmoid_forward_dims,
+    log_softmax_backward_dims, log_softmax_forward_dims, mse_loss_backward_dims,
+    mse_loss_forward_dims, nll_loss_backward_dims, nll_loss_forward_dims, pow_backward_dims,
+    pow_forward_dims, sqrt_backward_dims, sqrt_forward_dims, strided_unary_dims, sub_backward_dims,
+    sub_forward_dims,
 };
 use ojas_core::{mix_seed_stream, BceOpts, DType, LossReduction, OjasError, Tensor};
 use ojas_kernels::WgslModule;
@@ -23,8 +24,8 @@ use super::math_ops::{BIN_DIV, BIN_SUB, UNARY_EXP, UNARY_LOG, UNARY_POW, UNARY_S
 use super::{
     bind, k, shape, u, Kernel, Op, WgpuBackend, BCE_B, BCE_F, BCE_OPTS_B, BCE_OPTS_F, BWL_B, BWL_F,
     BWL_OPTS_B, BWL_OPTS_F, DIV_B, DIV_F, DROPOUT_B, DROPOUT_F, EXP_B, EXP_F, HUBER_B, HUBER_F,
-    KL_B, KL_F, L1_B, L1_F, LOG_B, LOG_F, LOG_SOFTMAX_B, LOG_SOFTMAX_F, MSE_B, MSE_F, NLL_B, NLL_F,
-    POW_B, POW_F, SQRT_B, SQRT_F, SUB_B, SUB_F,
+    KL_B, KL_F, L1_B, L1_F, LOG_B, LOG_F, LOG_SIGMOID_B, LOG_SIGMOID_F, LOG_SOFTMAX_B,
+    LOG_SOFTMAX_F, MSE_B, MSE_F, NLL_B, NLL_F, POW_B, POW_F, SQRT_B, SQRT_F, SUB_B, SUB_F,
 };
 use crate::context::{Slot::R, Slot::W};
 
@@ -87,7 +88,7 @@ const GEN_DROPOUT_BWD: Kernel = k(
 const GEN_MSE_PARTIAL: Kernel = k(
     WgslModule::GeneratedMath,
     "gen_mse_loss_fwd_partial",
-    &[R(2), R(3), W(5)],
+    &[R(2), R(3), R(4), W(5)],
 );
 const GEN_MSE_BWD: Kernel = k(
     WgslModule::GeneratedMath,
@@ -97,7 +98,7 @@ const GEN_MSE_BWD: Kernel = k(
 const GEN_L1_PARTIAL: Kernel = k(
     WgslModule::GeneratedMath,
     "gen_l1_loss_fwd_partial",
-    &[R(2), R(3), W(5)],
+    &[R(2), R(3), R(4), W(5)],
 );
 const GEN_L1_BWD: Kernel = k(
     WgslModule::GeneratedMath,
@@ -107,11 +108,26 @@ const GEN_L1_BWD: Kernel = k(
 const GEN_HUBER_PARTIAL: Kernel = k(
     WgslModule::GeneratedMath,
     "gen_huber_loss_fwd_partial",
-    &[R(2), R(3), W(5)],
+    &[R(2), R(3), R(4), W(5)],
 );
 const GEN_HUBER_BWD: Kernel = k(
     WgslModule::GeneratedMath,
     "gen_huber_loss_bwd",
+    &[R(2), R(3), W(5)],
+);
+const GEN_DIFF_MAX_PARTIAL: Kernel = k(
+    WgslModule::GeneratedMath,
+    "gen_diff_max_partial",
+    &[R(2), R(3), W(5)],
+);
+const GEN_DIFF_MAX_FINISH: Kernel = k(
+    WgslModule::GeneratedMath,
+    "gen_diff_max_finish",
+    &[R(2), W(5)],
+);
+const GEN_REDUCE_MAX_SCALED_FINISH: Kernel = k(
+    WgslModule::GeneratedMath,
+    "gen_reduce_max_scaled_finish",
     &[R(2), R(3), W(5)],
 );
 const GEN_REDUCE_MEAN_FINISH: Kernel = k(
@@ -215,6 +231,9 @@ const GEN_NLL_BWD: Kernel = k(
     &[R(2), R(7), W(5)],
 );
 
+const LOG_SIGMOID_FWD_K: Kernel = k(WgslModule::Loss, "log_sigmoid_fwd", &[R(2), W(6)]);
+const LOG_SIGMOID_BWD_K: Kernel = k(WgslModule::Loss, "log_sigmoid_bwd", &[R(2), R(7), W(6)]);
+
 impl WgpuBackend {
     fn regression_loss_reduce(
         &self,
@@ -241,6 +260,55 @@ impl WgpuBackend {
             &GEN_REDUCE_MEAN_FINISH,
             &[u(op, chunks)?, (n as f32).to_bits()],
             &[&part, &out_b],
+            (1, 1, 1),
+        )?;
+        job.commit()?;
+        Ok(out_t)
+    }
+
+    fn max_scaled_loss_reduce(
+        &self,
+        op: Op,
+        partial_kernel: &Kernel,
+        loss_kind: u32,
+        pred: &Tensor,
+        target: &Tensor,
+        delta: Option<f32>,
+    ) -> Result<Tensor, OjasError> {
+        let pv = self.placed(op, pred)?;
+        let tv = self.placed(op, target)?;
+        let n = pv.elems;
+        let chunks = n.div_ceil(GEN_CHUNK);
+        let grid = self.groups(chunks)?;
+        let (out_t, out_b) = self.out(op, &[1])?;
+        let mut job = self.job(op);
+        let pb = bind(op, &mut job, &pv)?;
+        let tb = bind(op, &mut job, &tv)?;
+        let part = job.scratch((chunks as u64) * 4)?;
+        let max_buf = job.scratch(4)?;
+        let n_u32 = u(op, n)?;
+        let chunks_u32 = u(op, chunks)?;
+        job.dispatch(&GEN_DIFF_MAX_PARTIAL, &[n_u32], &[&pb, &tb, &part], grid)?;
+        job.dispatch(
+            &GEN_DIFF_MAX_FINISH,
+            &[chunks_u32],
+            &[&part, &max_buf],
+            (1, 1, 1),
+        )?;
+        let mut words = vec![n_u32];
+        if let Some(d) = delta {
+            words.push(d.to_bits());
+        }
+        job.dispatch(partial_kernel, &words, &[&pb, &tb, &max_buf, &part], grid)?;
+        job.dispatch(
+            &GEN_REDUCE_MAX_SCALED_FINISH,
+            &[
+                chunks_u32,
+                (n as f32).to_bits(),
+                loss_kind,
+                delta.unwrap_or(0.0).to_bits(),
+            ],
+            &[&part, &max_buf, &out_b],
             (1, 1, 1),
         )?;
         job.commit()?;
@@ -508,7 +576,7 @@ impl WgpuBackend {
     ) -> Result<Tensor, OjasError> {
         let op = MSE_F;
         mse_loss_forward_dims(pred, target)?;
-        self.regression_loss_reduce(op, &GEN_MSE_PARTIAL, pred, target, &[])
+        self.max_scaled_loss_reduce(op, &GEN_MSE_PARTIAL, 0, pred, target, None)
     }
 
     pub(super) fn mse_loss_backward_impl(
@@ -532,7 +600,7 @@ impl WgpuBackend {
     ) -> Result<Tensor, OjasError> {
         let op = L1_F;
         l1_loss_forward_dims(pred, target)?;
-        self.regression_loss_reduce(op, &GEN_L1_PARTIAL, pred, target, &[])
+        self.max_scaled_loss_reduce(op, &GEN_L1_PARTIAL, 1, pred, target, None)
     }
 
     pub(super) fn l1_loss_backward_impl(
@@ -557,7 +625,7 @@ impl WgpuBackend {
     ) -> Result<Tensor, OjasError> {
         let op = HUBER_F;
         huber_loss_forward_dims(pred, target, delta)?;
-        self.regression_loss_reduce(op, &GEN_HUBER_PARTIAL, pred, target, &[delta.to_bits()])
+        self.max_scaled_loss_reduce(op, &GEN_HUBER_PARTIAL, 2, pred, target, Some(delta))
     }
 
     pub(super) fn huber_loss_backward_impl(
@@ -581,6 +649,20 @@ impl WgpuBackend {
         out.pop().ok_or_else(|| shape(op, "no output"))
     }
 
+    pub(super) fn log_sigmoid_forward_impl(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        let op = LOG_SIGMOID_F;
+        log_sigmoid_forward_dims(input)?;
+        let xv = self.placed(op, input)?;
+        let n = xv.elems;
+        let grid = self.groups(n.div_ceil(256))?;
+        let (out_t, out_b) = self.out(op, input.shape())?;
+        let mut job = self.job(op);
+        let xb = bind(op, &mut job, &xv)?;
+        job.dispatch(&LOG_SIGMOID_FWD_K, &[u(op, n)?], &[&xb, &out_b], grid)?;
+        job.commit()?;
+        Ok(out_t)
+    }
+
     pub(super) fn log_softmax_forward_impl(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         let op = LOG_SOFTMAX_F;
         let d = log_softmax_forward_dims(input)?;
@@ -595,6 +677,26 @@ impl WgpuBackend {
             &[&xb, &out_b],
             grid,
         )?;
+        job.commit()?;
+        Ok(out_t)
+    }
+
+    pub(super) fn log_sigmoid_backward_impl(
+        &self,
+        input: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        let op = LOG_SIGMOID_B;
+        log_sigmoid_backward_dims(input, grad_output)?;
+        let xv = self.placed(op, input)?;
+        let gv = self.placed(op, grad_output)?;
+        let n = xv.elems;
+        let grid = self.groups(n.div_ceil(256))?;
+        let (out_t, out_b) = self.out(op, input.shape())?;
+        let mut job = self.job(op);
+        let xb = bind(op, &mut job, &xv)?;
+        let gb = bind(op, &mut job, &gv)?;
+        job.dispatch(&LOG_SIGMOID_BWD_K, &[u(op, n)?], &[&xb, &gb, &out_b], grid)?;
         job.commit()?;
         Ok(out_t)
     }
