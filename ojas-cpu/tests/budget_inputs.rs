@@ -14,8 +14,8 @@
 
 use ojas_core::backend_contract::{GDN_CHECKPOINT_TOKENS, RMS_NORM_EPS};
 use ojas_core::{
-    BackendFloat, BackendModule, BackendOptim, Budget, CeChunk, CeGrads, GdnInputs, OjasError,
-    Tensor,
+    BackendFloat, BackendModule, BackendOptim, Budget, CeChunk, CeGrads, GdnInputs, Numerics,
+    OjasError, Tensor,
 };
 use ojas_cpu::CpuBackend;
 
@@ -122,17 +122,20 @@ fn cases(inputs: &Budget) -> Vec<Case> {
                 Box::new(move |cpu| cpu.cross_entropy_mean_backward(&l, &t, None))
             },
         },
-        // The per-row kernel's one task holds `time * dim + 2 * time` = 24
-        // floats beside the output, which it writes in place: no per-task
-        // result and no copy into the tensor (until 2026-10-02 the peak was
-        // the output twice, its charge and the tensor copied from it). The
-        // forward's second output, the 8-float row log-sum-exp, is charged
-        // with the first; the case keeps only the output.
+        // Under `Numerics::Fast`, causal SDPA runs the unified blocked GEMM
+        // engine (`flash::forward`). For `[1, 2, 4, 4]` on one thread
+        // (`nq = width = dim = 4`, `inflight = 1`), the task holds
+        // `2*nq*dim (32, q_scaled + o) + 2*nq (8) + nq*width (16) +
+        // 2*gemm_scratch(4,4,4)`, where each `4×4×4` GEMM is under the
+        // whole-call cutoff and packs one 6-row A panel and one 16-wide B
+        // panel (`6·4 + 16·4 = 88`), for 232 floats of scratch beside the
+        // 32-float output and 8-float row log-sum-exp; the case keeps only
+        // the output.
         Case {
             name: "causal_sdpa_forward",
             input_bytes: 96 * F32,
             output_bytes: 32 * F32,
-            peak_bytes: (32 + 8 + 24) * F32,
+            peak_bytes: (32 + 8 + 232) * F32,
             run: {
                 let q = qkv.clone();
                 Box::new(move |cpu| cpu.causal_sdpa_forward(&q, &q, &q, None).map(|(y, _)| y))
@@ -332,14 +335,14 @@ fn an_invalid_later_operand_is_reported_before_any_charge() {
     }
 }
 
-/// Causal SDPA backward returns three tensors, so it is not a [`Case`]. Its
-/// per-row kernel writes the three gradients into their output tensors (3 ×
-/// 32 floats) and holds `2 * time` = 8 floats of row scratch beside them
-/// (probabilities and their gradients; the forward's lse replaces the
-/// score row): that is the exact peak. Until 2026-10-02 every head's three
-/// gradients were held as parts, joined into three vectors, then copied
-/// into the tensors, so it needed about twice the outputs and this bound
-/// fails.
+/// Causal SDPA backward returns three tensors, so it is not a [`Case`].
+/// Under `Numerics::Fast` it runs the unified blocked GEMM engine
+/// (`flash::backward`): for `[1, 2, 4, 4]` on one thread
+/// (`nq = width = dim = 4`, `planes = 2`, `chunks = 1`, `inflight = 1`),
+/// scratch is `partials (2*4*2*4 = 64)` plus `per_task (16 + 16 + 4 + 32 +
+/// 32 + 5*88 = 540)` = 604 floats beside the three 32-float gradients. Under
+/// `Numerics::Exact` the per-row kernel holds `2 * time` = 8 floats of row
+/// scratch beside the three gradients.
 #[test]
 fn sdpa_backward_charges_its_three_gradients_and_its_row_scratch_only() {
     let inputs = Budget::new(1 << 20);
@@ -349,9 +352,22 @@ fn sdpa_backward_charges_its_three_gradients_and_its_row_scratch_only() {
         .causal_sdpa_forward(&qkv, &qkv, &qkv, None)
         .unwrap();
     let outputs = 3 * 32 * F32;
-    exact_peak("causal_sdpa_backward", outputs + 8 * F32, outputs, |cpu| {
-        cpu.causal_sdpa_backward(&qkv, &qkv, &qkv, &out, &lse, &gy, None)
-    });
+    exact_peak(
+        "causal_sdpa_backward (fast)",
+        outputs + 604 * F32,
+        outputs,
+        |cpu| cpu.causal_sdpa_backward(&qkv, &qkv, &qkv, &out, &lse, &gy, None),
+    );
+    exact_peak(
+        "causal_sdpa_backward (exact)",
+        outputs + 8 * F32,
+        outputs,
+        |cpu| {
+            cpu.clone()
+                .with_numerics(Numerics::Exact)
+                .causal_sdpa_backward(&qkv, &qkv, &qkv, &out, &lse, &gy, None)
+        },
+    );
 }
 
 /// The gate backward writes its four gradients into their output tensors

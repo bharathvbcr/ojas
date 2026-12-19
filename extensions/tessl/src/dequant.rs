@@ -23,8 +23,8 @@
 //!   (a scratch reused across layers of different shapes); only the first
 //!   `rows * cols` elements are written and the rest are left alone.
 //!
-//! `group_size` is 32, 64 or 128 (MLX's domain below 256; the kernel takes the
-//! group as a shift). Anything else is refused.
+//! `group_size` is 32, 64, 128 or 256 (the kernel takes the group as a shift).
+//! Anything else is refused.
 //!
 //! # Non-finite results: the fault word
 //!
@@ -63,15 +63,19 @@ use std::sync::Arc;
 
 use objc2_metal::{MTLResource, MTLStorageMode};
 
-use crate::dispatch::{dispatch_1d, set_gpu_buf, set_u32};
-use crate::nn::{require, require_disjoint_writes, QuantShape};
+use crate::dispatch::{dispatch_1d, set_gpu_buf, set_gpu_buf_offset, set_u32};
+use crate::nn::{require, require_disjoint_writes, require_runtime, QuantShape};
 use crate::runtime::GpuRuntime;
 use crate::tensor::GpuBuffer;
 
 /// Group sizes the kernel accepts. Each is a power of two (the kernel indexes a
 /// group by shift) and a multiple of the 8 codes of a q4 word, so one word
 /// never straddles two groups.
-pub const DEQUANT_AFFINE_GROUP_SIZES: [u32; 3] = [32, 64, 128];
+pub const DEQUANT_AFFINE_GROUP_SIZES: [u32; 4] = [32, 64, 128, 256];
+
+/// Group sizes [`dequant_fp8_bf16`] accepts. Each is a power of two (the kernel
+/// indexes a group by shift).
+pub const DEQUANT_FP8_GROUP_SIZES: [u32; 4] = [32, 64, 128, 256];
 
 // `plan` relies on this in place of a whole-word check on `cols * bits`: `cols %
 // group_size == 0` and `8 | group_size` give `8 | cols`, so `cols * 4` and
@@ -351,4 +355,160 @@ pub fn dequant_affine_q4_bf16(
     shape: QuantShape,
 ) -> Result<(), String> {
     dequant_affine_bf16(rt, AffineBits::Q4, bank, out, fault, shape)
+}
+
+const _: () = {
+    let mut i = 0;
+    while i < DEQUANT_FP8_GROUP_SIZES.len() {
+        let g = DEQUANT_FP8_GROUP_SIZES[i];
+        assert!(g.is_power_of_two() && g >= 32);
+        i += 1;
+    }
+};
+
+/// An OCP FP8 E4M3FN block-scaled matrix for [`dequant_fp8_bf16`].
+#[derive(Clone, Copy)]
+pub struct DequantFp8Bank<'a> {
+    /// FP8 E4M3FN codes, `u8` `[rows, cols]`.
+    pub data: &'a GpuBuffer,
+    /// Byte offset into `data`.
+    pub data_byte_offset: usize,
+    /// bf16 per-group scales, `[rows, cols / group_size]`.
+    pub scales: &'a GpuBuffer,
+    /// Byte offset into `scales` (must be 2-byte aligned).
+    pub scales_byte_offset: usize,
+}
+
+struct Fp8Plan {
+    elems: usize,
+    group_shift: u32,
+    data_base: usize,
+    data_first: u32,
+    scales_base: usize,
+    scales_first: u32,
+}
+
+fn plan_fp8(
+    rt: &GpuRuntime,
+    bank: &DequantFp8Bank<'_>,
+    out: &GpuBuffer,
+    fault: &GpuBuffer,
+    shape: &QuantShape,
+) -> Result<Fp8Plan, String> {
+    const ENTRY: &str = "dequant_fp8_bf16";
+    if !DEQUANT_FP8_GROUP_SIZES.contains(&shape.group_size) {
+        return Err(format!(
+            "{ENTRY}: group_size {} is outside the supported set {DEQUANT_FP8_GROUP_SIZES:?}",
+            shape.group_size
+        ));
+    }
+    if !shape.cols.is_multiple_of(shape.group_size) {
+        return Err(format!(
+            "{ENTRY}: cols {} is not a multiple of group_size {}; the ragged tail group would be dropped",
+            shape.cols, shape.group_size
+        ));
+    }
+    if !bank.scales_byte_offset.is_multiple_of(2) {
+        return Err(format!(
+            "{ENTRY} scales: byte offset {} is not 2-byte aligned",
+            bank.scales_byte_offset
+        ));
+    }
+    let (rows, cols) = (shape.rows as usize, shape.cols as usize);
+    let elems = product(&[rows, cols], ENTRY)?;
+    let groups = product(&[rows, cols / shape.group_size as usize], ENTRY)?;
+    if elems > u32::MAX as usize {
+        return Err(format!("{ENTRY}: {elems} elements exceed Metal uint indexing"));
+    }
+    require_runtime(rt, bank.data, format_args!("{ENTRY} data"))?;
+    require_runtime(rt, bank.scales, format_args!("{ENTRY} scales"))?;
+    let data_end = bank
+        .data_byte_offset
+        .checked_add(elems)
+        .ok_or_else(|| format!("{ENTRY} data: byte range overflows usize"))?;
+    if data_end > bank.data.nbytes() {
+        return Err(format!(
+            "{ENTRY} data: buffer has {} bytes, need {} (offset {} + {elems})",
+            bank.data.nbytes(),
+            data_end,
+            bank.data_byte_offset
+        ));
+    }
+    let scales_bytes = product(&[groups, 2], ENTRY)?;
+    let scales_end = bank
+        .scales_byte_offset
+        .checked_add(scales_bytes)
+        .ok_or_else(|| format!("{ENTRY} scales: byte range overflows usize"))?;
+    if scales_end > bank.scales.nbytes() {
+        return Err(format!(
+            "{ENTRY} scales: buffer has {} bytes, need {} (offset {} + {scales_bytes})",
+            bank.scales.nbytes(),
+            scales_end,
+            bank.scales_byte_offset
+        ));
+    }
+    require::<u16>(rt, out, elems, format_args!("{ENTRY} out"))?;
+    require::<u32>(rt, fault, 1, format_args!("{ENTRY} fault"))?;
+    let mode = fault.metal().storageMode();
+    if mode != MTLStorageMode::Shared && mode != MTLStorageMode::Managed {
+        return Err(format!(
+            "{ENTRY} fault: the buffer's storage is GPU-private ({mode:?}), so the host cannot read the fault word"
+        ));
+    }
+    require_disjoint_writes(
+        ENTRY,
+        &[("out", out), ("fault", fault)],
+        &[("data", bank.data), ("scales", bank.scales)],
+    )?;
+    let data_base = bank.data_byte_offset & !3;
+    let data_first = (bank.data_byte_offset - data_base) as u32;
+    let scales_base = bank.scales_byte_offset & !3;
+    let scales_first = ((bank.scales_byte_offset - scales_base) / 2) as u32;
+    Ok(Fp8Plan {
+        elems,
+        group_shift: shape.group_size.trailing_zeros(),
+        data_base,
+        data_first,
+        scales_base,
+        scales_first,
+    })
+}
+
+/// Check everything [`dequant_fp8_bf16`] checks, without encoding.
+pub fn validate_dequant_fp8_bf16(
+    rt: &GpuRuntime,
+    bank: DequantFp8Bank<'_>,
+    out: &GpuBuffer,
+    fault: &GpuBuffer,
+    shape: QuantShape,
+) -> Result<(), String> {
+    plan_fp8(rt, &bank, out, fault, &shape).map(|_| ())
+}
+
+/// Dequantise an OCP FP8 E4M3FN block-scaled matrix `bank` (`shape`) into the
+/// bf16 matrix `out`, raising `fault` (one `u32`, same sticky protocol as
+/// [`dequant_affine_bf16`] / [`check_dequant_affine_fault`]) if any code is
+/// NaN (`0x7F`/`0xFF`), any scale is non-finite, or any output overflows bf16.
+pub fn dequant_fp8_bf16(
+    rt: &Arc<GpuRuntime>,
+    bank: DequantFp8Bank<'_>,
+    out: &GpuBuffer,
+    fault: &GpuBuffer,
+    shape: QuantShape,
+) -> Result<(), String> {
+    let p = plan_fp8(rt, &bank, out, fault, &shape)?;
+    if p.elems == 0 {
+        return Ok(());
+    }
+    let pipeline = rt.pipeline("dequant_fp8_bf16")?;
+    dispatch_1d(rt, &pipeline, p.elems, |bnd| {
+        set_gpu_buf_offset(bnd, bank.data, p.data_base, 0);
+        set_gpu_buf_offset(bnd, bank.scales, p.scales_base, 1);
+        set_gpu_buf(bnd, out, 2);
+        set_gpu_buf(bnd, fault, 3);
+        set_u32(bnd, p.elems as u32, 4);
+        set_u32(bnd, p.group_shift, 5);
+        set_u32(bnd, p.data_first, 6);
+        set_u32(bnd, p.scales_first, 7);
+    })
 }

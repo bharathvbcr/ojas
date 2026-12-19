@@ -16,6 +16,7 @@
 
 use crate::pool_ledger::{LedgerClass, PoolLedger, PoolResident};
 use block2::RcBlock;
+use core::ffi::c_void;
 use core::ptr::NonNull;
 use dispatch2::DispatchData;
 use objc2::rc::{autoreleasepool, Retained};
@@ -27,9 +28,9 @@ use objc2_metal::{
     MTL4CommandQueue, MTL4CommitFeedback, MTL4CommitOptions, MTL4Compiler, MTL4CompilerDescriptor,
     MTL4ComputeCommandEncoder, MTL4ComputePipelineDescriptor, MTL4CounterHeap, MTL4CounterHeapDescriptor,
     MTL4CounterHeapType, MTL4IndirectCommandBufferSupportState, MTL4LibraryFunctionDescriptor, MTL4TimestampHeapEntry,
-    MTL4VisibilityOptions, MTLAllocation, MTLBuffer, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice,
-    MTLEvent, MTLLibrary, MTLResidencySet, MTLResidencySetDescriptor, MTLResourceOptions, MTLSharedEvent, MTLSize,
-    MTLStages,
+    MTL4VisibilityOptions, MTLAllocation, MTLBuffer, MTLComputePipelineState, MTLCreateSystemDefaultDevice,
+    MTLDataType, MTLDevice, MTLEvent, MTLFunctionConstantValues, MTLLibrary, MTLResidencySet,
+    MTLResidencySetDescriptor, MTLResourceOptions, MTLSharedEvent, MTLSize, MTLStages,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -255,6 +256,57 @@ impl PipelineCache {
         };
         let map = if icb { &mut self.icb } else { &mut self.plain };
         map.insert(name.to_string(), pipeline.clone());
+        Ok(pipeline)
+    }
+
+    fn fc_cache_key(name: &str, constants: &[(usize, u32)]) -> String {
+        use std::fmt::Write as _;
+        let mut sorted = constants.to_vec();
+        sorted.sort_unstable_by_key(|&(idx, _)| idx);
+        let mut key = String::with_capacity(name.len() + 4 + sorted.len() * 8);
+        key.push_str(name);
+        key.push_str("#fc:");
+        for (i, &(idx, val)) in sorted.iter().enumerate() {
+            if i > 0 {
+                key.push(',');
+            }
+            let _ = write!(&mut key, "{idx}={val}");
+        }
+        key
+    }
+
+    fn get_or_create_with_u32_constants(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        library: &ProtocolObject<dyn MTLLibrary>,
+        overlays: &[Retained<ProtocolObject<dyn MTLLibrary>>],
+        name: &str,
+        constants: &[(usize, u32)],
+    ) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String> {
+        if constants.is_empty() {
+            return self.get_or_create(device, library, overlays, name, false);
+        }
+        let key = Self::fc_cache_key(name, constants);
+        if let Some(p) = self.get(&key, false) {
+            return Ok(p);
+        }
+        let fcv = MTLFunctionConstantValues::new();
+        for &(idx, val) in constants {
+            // SAFETY: `val` is a stack `u32` (4 bytes), matching `MTLDataType::UInt`,
+            // and `setConstantValue:type:atIndex:` copies the value immediately.
+            unsafe {
+                fcv.setConstantValue_type_atIndex(NonNull::from(&val).cast::<c_void>(), MTLDataType::UInt, idx);
+            }
+        }
+        let fname = NSString::from_str(name);
+        let func = std::iter::once(library)
+            .chain(overlays.iter().map(|lib| &**lib))
+            .find_map(|lib| lib.newFunctionWithName_constantValues_error(&fname, &fcv).ok())
+            .ok_or_else(|| format!("kernel '{key}' not found or failed constant specialization in metallib"))?;
+        let pipeline = device
+            .newComputePipelineStateWithFunction_error(&func)
+            .map_err(|e| format!("pipeline '{key}': {e}"))?;
+        self.plain.insert(key, pipeline.clone());
         Ok(pipeline)
     }
 }
@@ -2434,6 +2486,29 @@ impl GpuRuntime {
         let overlays = self.overlay_libraries.lock().map_err(|e| e.to_string())?;
         let mut cache = self.pipelines.lock().map_err(|e| e.to_string())?;
         cache.get_or_create(&self.device, &self.library, &overlays, name, icb)
+    }
+
+    /// Look up or lazily specialize a compute pipeline using Metal `uint`
+    /// (`[[function_constant(index)]]`) constants.
+    ///
+    /// Specialized pipelines are cached by canonical `(name, sorted constants)`
+    /// key so only variants actually dispatched are compiled at runtime.
+    pub fn pipeline_with_u32_constants(
+        &self,
+        name: &str,
+        constants: &[(usize, u32)],
+    ) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String> {
+        if constants.is_empty() {
+            return self.pipeline(name);
+        }
+        let key = PipelineCache::fc_cache_key(name, constants);
+        record_kernel_use(&key);
+        if let Some(p) = self.pipelines.lock().map_err(|e| e.to_string())?.get(&key, false) {
+            return Ok(p);
+        }
+        let overlays = self.overlay_libraries.lock().map_err(|e| e.to_string())?;
+        let mut cache = self.pipelines.lock().map_err(|e| e.to_string())?;
+        cache.get_or_create_with_u32_constants(&self.device, &self.library, &overlays, name, constants)
     }
 
     /// The kernel name `pipeline` was built from, for an error message
