@@ -107,7 +107,6 @@ mod optim;
 mod pointwise;
 mod pool;
 pub mod quant_sparse;
-mod schedule;
 mod spatial;
 mod train;
 mod validate;
@@ -122,18 +121,11 @@ pub use quant_sparse::{
     cross_entropy_mean_backward_exact_margin, QuantizedWeightI8, Sparse24Weight,
     I8_ACCUMULATOR_MAX_K,
 };
-pub use schedule::{
-    scaled_lr, CosineSchedule, LrSchedule, WsdSchedule, COSINE_FLOOR_FRAC, WSD_DECAY_FRAC,
-};
-pub use train::{
-    clip_grads, mean_micrograds, optim_group, GradAccumulator, HybridOptimizer, HybridParam,
-    OptimGroup, ADAM_HYBRID_WEIGHT_DECAY, MUON_MOMENTUM, MUON_WEIGHT_DECAY,
-};
+pub use train::{clip_grads, mean_micrograds, GradAccumulator, HybridOptimizer, HybridParam};
 
-/// Curated user-facing backend, schedule, and optimizer types for `ojas-cpu`.
+/// Curated user-facing backend and optimizer types for `ojas-cpu`.
 pub mod prelude {
     pub use crate::{
-        clip_grads, mean_micrograds, optim_group, scaled_lr, CosineSchedule, CpuBackend,
-        GradAccumulator, HybridOptimizer, HybridParam, LrSchedule, OptimGroup, WsdSchedule,
+        clip_grads, mean_micrograds, CpuBackend, GradAccumulator, HybridOptimizer, HybridParam,
     };
 }

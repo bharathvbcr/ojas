@@ -18,7 +18,7 @@ use ojas_model::qwen35::{
     LoraInit, OpenConfig, PackedSegments, Qwen35Tables, TapeStepProvider,
 };
 use ojas_model::{ActivationCheckpoint, Eval, DEFAULT_CE_CHUNK};
-use ojas_train::lappi::step::{
+use ojas_train::step::{
     BankMode, PackedSequenceJob, RowTargets, SequenceJob, StepError, StepProvider,
 };
 use qwen35_common::lora::{config, fixture_sites, lora_file, targets, to_vec};

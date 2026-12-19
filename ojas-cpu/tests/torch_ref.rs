@@ -10,8 +10,9 @@
 //! weight decay 0, so that parameter is not scaled before the moment update.
 
 use ojas_core::backend_contract::RMS_NORM_EPS;
+use ojas_core::schedule::{scaled_lr, LrSchedule};
 use ojas_core::{AdamWConfig, BackendModule, BackendOptim, Budget, DType, Tensor};
-use ojas_cpu::{scaled_lr, CosineSchedule, CpuBackend};
+use ojas_cpu::CpuBackend;
 use ojas_test_support::SplitMix64;
 
 #[path = "torch_ref/data.rs"]
@@ -112,7 +113,7 @@ fn regression_graph(
     sin_data: &[f32],
     targets_data: &[u32],
 ) -> StepRecord {
-    let schedule = CosineSchedule::new(4, 20).expect("schedule");
+    let schedule = LrSchedule::cosine(4, 20).expect("schedule");
     let mult = schedule.multiplier(8).expect("multiplier");
 
     let x = f32t(cpu, x_data, &[b, t, d]);

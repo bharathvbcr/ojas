@@ -10,9 +10,12 @@
 use std::path::PathBuf;
 
 use ojas_core::{Budget, Numerics};
-use ojas_cpu::{CpuBackend, LrSchedule};
+use ojas_cpu::CpuBackend;
 use ojas_data::TokenBin;
-use ojas_model::{init_params, ModelSpec, TrainConfig, Trainer};
+use ojas_model::{
+    gpt_train_config, gpt_trainer, init_params, GptProviderConfig, GptTrainerExt, ModelSpec,
+};
+use ojas_train::schedule::LrSchedule;
 
 struct TempFile(PathBuf);
 
@@ -54,12 +57,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let backend = CpuBackend::new(Budget::new(1 << 30)).with_numerics(Numerics::Exact);
 
     let schedule = LrSchedule::cosine(2, 40)?;
-    let cfg = TrainConfig::nanolab(2, 32, 2, 1337, schedule);
+    let train_cfg = gpt_train_config(2, 1337, schedule);
+    let provider_cfg = GptProviderConfig::new(2, 32);
 
     let (_tmp, bin) = synthetic_token_bin(4_096, spec.vocab as u16)?;
-    let mut trainer = Trainer::new(backend, spec, &params, bin, cfg)?;
+    let mut trainer = gpt_trainer(backend, spec, &params, bin, provider_cfg, train_cfg)?;
 
-    let report = trainer.step()?;
+    let report = trainer.step_sampled()?;
     assert!(
         report.loss.is_finite(),
         "expected finite loss, got {}",

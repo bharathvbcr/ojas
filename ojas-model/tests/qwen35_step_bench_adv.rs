@@ -12,7 +12,7 @@ use ojas_cpu::CpuBackend;
 use ojas_io::sha256::open_sha256_hex;
 use ojas_model::qwen35::adapters::BaseIdentity;
 use ojas_model::qwen35::{DeviceHooks, LoraInit, OpenConfig, TapeStepProvider};
-use ojas_train::lappi::step::{AdamWConfig, BankMode, RowTargets, SequenceJob, StepProvider};
+use ojas_train::step::{AdamWConfig, BankMode, RowTargets, SequenceJob, StepProvider};
 use qwen35_common::lora::*;
 use qwen35_common::*;
 

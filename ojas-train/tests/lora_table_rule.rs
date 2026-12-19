@@ -13,16 +13,16 @@
 
 use std::path::{Path, PathBuf};
 
-use ojas_train::lappi::mock::ToyProvider;
-use ojas_train::lappi::recipe::{LoraHostNames, OptimizerRecipe, HEAD_LR_SCALE, LORA_WEIGHT_DECAY};
-use ojas_train::lappi::run_control::{ConsumedPrefix, MonotonicClock, WallClockCap};
-use ojas_train::lappi::schedule::LrSchedule;
-use ojas_train::lappi::step::{
+use ojas_train::mock::ToyProvider;
+use ojas_train::recipe::{LoraHostNames, OptimizerRecipe, HEAD_LR_SCALE, LORA_WEIGHT_DECAY};
+use ojas_train::run_control::{ConsumedPrefix, MonotonicClock, WallClockCap};
+use ojas_train::schedule::LrSchedule;
+use ojas_train::step::{
     AdamWConfig, BankMode, HiddenGrad, ParamSpec, SequenceJob, StepError, StepProvider,
 };
-use ojas_train::lappi::trainer::{
-    train, train_with_table, BatchCounts, ConsumedBatch, Hooks, HostParams, LappiTrainConfig,
-    MicroBatchPlan, MicroLoss, Objective, Progress, SequenceWork, TableRule, TrainError,
+use ojas_train::trainer::{
+    BatchCounts, ConsumedBatch, Hooks, HostParams, MicroBatchPlan, MicroLoss, NonFinitePolicy,
+    Objective, Progress, SequenceWork, TableRule, TrainConfig, TrainError, Trainer,
 };
 
 const VOCAB: usize = 8;
@@ -233,8 +233,8 @@ impl Objective for Heads {
     }
 }
 
-fn config() -> LappiTrainConfig {
-    LappiTrainConfig {
+fn config() -> TrainConfig {
+    TrainConfig {
         // The schedule refuses a warmup that is not shorter than the run, so the run has two
         // steps; step 0's rate is the peak either way, and one batch ends it (DataExhausted).
         schedule: LrSchedule::new(LR, 2, 1, 0.0).expect("schedule"),
@@ -244,6 +244,7 @@ fn config() -> LappiTrainConfig {
             lr: LR,
             beta2: BETA2,
             lower_layers: None,
+            matrix_lr: None,
         },
         max_grad_norm: 1e30,
         epoch: 0,
@@ -251,6 +252,9 @@ fn config() -> LappiTrainConfig {
         seed: 7,
         checkpoint: None,
         eta: None,
+        on_nonfinite: NonFinitePolicy::Abort,
+        tokenizer_hash: [0u8; 32],
+        git_sha: [0u8; 20],
     }
 }
 
@@ -263,7 +267,7 @@ fn names() -> LoraHostNames<'static> {
 
 /// One step under `rule`; the provider, the heads and the step's learning rate.
 fn one_step(rule: Option<TableRule<'_>>) -> (Result<(), TrainError>, AdapterStub, Heads, f64) {
-    let mut provider = AdapterStub::new();
+    let mut trainer = Trainer::new(AdapterStub::new(), config());
     let mut heads = Heads::new();
     let mut lr = f64::NAN;
     let mut on_progress = |p: &Progress| lr = p.record.lr;
@@ -273,28 +277,11 @@ fn one_step(rule: Option<TableRule<'_>>) -> (Result<(), TrainError>, AdapterStub
     let batches = (0..1).map(|i| Ok::<_, TrainError>(Batch(i)));
     let clock = MonotonicClock::new();
     let r = match rule {
-        None => train(
-            &mut provider,
-            &mut heads,
-            batches,
-            &config(),
-            &clock,
-            None,
-            &mut hooks,
-        ),
-        Some(rule) => train_with_table(
-            &mut provider,
-            &mut heads,
-            batches,
-            &config(),
-            rule,
-            &clock,
-            None,
-            &mut hooks,
-        ),
+        None => trainer.train(&mut heads, batches, &clock, None, &mut hooks),
+        Some(rule) => trainer.train_with_table(&mut heads, batches, rule, &clock, None, &mut hooks),
     }
     .map(|_| ());
-    (r, provider, heads, lr)
+    (r, trainer.into_provider(), heads, lr)
 }
 
 #[test]
@@ -349,23 +336,23 @@ fn the_full_rule_is_train_for_a_provider_with_no_adapter() {
     // The toy's entries are all base parameters and no host entry is involved: both entry points
     // take the same step to the bit.
     let run = |rule: Option<TableRule<'_>>| {
-        let mut p = ToyProvider::new(VOCAB, 4, 2, 42).expect("toy");
         let mut obj = NoHost;
         let batches = (0..2).map(|i| Ok::<_, TrainError>(Batch(i)));
         let clock = MonotonicClock::new();
         let mut hooks = Hooks::default();
-        let cfg = LappiTrainConfig {
+        let cfg = TrainConfig {
             schedule: LrSchedule::new(LR, 2, 1, 0.0).expect("schedule"),
             ..config()
         };
+        let mut trainer = Trainer::new(ToyProvider::new(VOCAB, 4, 2, 42).expect("toy"), cfg);
         match rule {
-            None => train(&mut p, &mut obj, batches, &cfg, &clock, None, &mut hooks),
-            Some(r) => {
-                train_with_table(&mut p, &mut obj, batches, &cfg, r, &clock, None, &mut hooks)
-            }
+            None => trainer.train(&mut obj, batches, &clock, None, &mut hooks),
+            Some(r) => trainer.train_with_table(&mut obj, batches, r, &clock, None, &mut hooks),
         }
         .expect("two steps");
-        p.read_parameters()
+        trainer
+            .provider_mut()
+            .read_parameters()
             .expect("values")
             .iter()
             .map(|v| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>())

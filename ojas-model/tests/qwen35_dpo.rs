@@ -35,9 +35,7 @@ use ojas_model::qwen35::{
 };
 use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
 use ojas_train::dpo::{dpo_eval_pair, dpo_logits_loss_on_tape, DpoConfig, DpoTrainer};
-use ojas_train::lappi::step::{
-    AdapterMode, BankMode, RowTargets, SequenceJob, StepError, StepProvider,
-};
+use ojas_train::step::{AdapterMode, BankMode, RowTargets, SequenceJob, StepError, StepProvider};
 use qwen35_common::lora::*;
 use qwen35_common::*;
 

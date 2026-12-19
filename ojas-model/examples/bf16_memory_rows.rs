@@ -28,6 +28,7 @@ use ojas_core::prelude::*;
 use ojas_cpu::prelude::*;
 use ojas_data::prelude::*;
 use ojas_model::prelude::*;
+use ojas_train::schedule::LrSchedule;
 
 type R<T> = Result<T, OjasError>;
 
@@ -101,17 +102,18 @@ fn token_bin(len: usize, vocab: u32) -> TokenBin {
 
 fn row<B: Backend>(backend: B, a: &Args) -> R<String> {
     let spec = ModelSpec::nanolab_124m();
-    let schedule = LrSchedule::from(CosineSchedule::new(1, 1000)?);
-    let mut cfg = TrainConfig::nanolab(a.batch, a.seq, 1, 1337, schedule);
-    cfg.autocast = a.mode;
-    cfg.activations = a.activations;
+    let schedule = LrSchedule::cosine(1, 1000)?;
+    let train_cfg = gpt_train_config(1, 1337, schedule);
+    let mut provider_cfg = GptProviderConfig::new(a.batch, a.seq);
+    provider_cfg.autocast = a.mode;
+    provider_cfg.activations = a.activations;
     let host = init_params(&spec, 1337, &Budget::new(4 << 30))?;
     let tokens = (a.batch * (a.seq + 1) * (a.steps + 2)).max(1 << 20);
     let bin = token_bin(tokens, spec.vocab as u32);
     let backend = Autocast::new(backend);
     let budget = backend.budget().clone();
     let limit = budget.cap_bytes();
-    let mut t = Trainer::new(backend, spec, &host, bin, cfg)?;
+    let mut t = gpt_trainer(backend, spec, &host, bin, provider_cfg, train_cfg)?;
     drop(host);
     let resident = budget.live_bytes()?;
     budget.reset_peak();
@@ -119,7 +121,7 @@ fn row<B: Backend>(backend: B, a: &Args) -> R<String> {
     let mut losses = Vec::with_capacity(a.steps);
     for _ in 0..a.steps {
         let start = Instant::now();
-        let r = t.step()?;
+        let r = t.step_sampled()?;
         t.backend().sync()?;
         times.push(start.elapsed().as_secs_f64());
         losses.push(f64::from(r.loss));

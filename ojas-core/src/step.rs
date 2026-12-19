@@ -2,8 +2,8 @@
 //!
 //! **One definition, below every extension.** Backend crates (`ojas-metal`, out-of-tree extensions, ...) and
 //! the trainer (`ojas-train`) both reach this contract through `ojas-core`, so a provider crate
-//! need not depend on the trainer to implement it. `ojas_train::lappi::step` re-exports these
-//! items under their old paths.
+//! need not depend on the trainer to implement it. `ojas_train::step` re-exports these
+//! items.
 //!
 //! **Model-generic on purpose.** Nothing here names a Lappi type: no batch, no shard, no span
 //! head, no ledger. It speaks only of token sequences, parameter-table entries, a gradient bank,
@@ -74,7 +74,7 @@ use std::path::{Path, PathBuf};
 /// An entry is trainable or frozen. A frozen entry (a quantized or bf16 base weight a LoRA
 /// adapter rides on) is listed so the table is complete, but it has no gradient, no moments and
 /// no AdamW step: every per-entry vector, [`StepProvider::grad_sq_norm`],
-/// [`StepProvider::read_parameters`] and `ojas_train::lappi::trainer::parameters_digest` cover
+/// [`StepProvider::read_parameters`] and `ojas_train::trainer::parameters_digest` cover
 /// the trainable subsequence only, in [`StepProvider::parameters`] order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParamSpec {
@@ -779,7 +779,7 @@ pub trait StepProvider {
     /// Every provider entry is stepped, with this one model-wide count. That is torch's
     /// per-parameter AdamW only while every entry has a gradient on every step. A transformer
     /// tower does: each entry is on the forward path of every sequence. The span head does not,
-    /// so it is a host entry (`ojas_train::lappi::adamw::adamw_entry_step`). A provider whose
+    /// so it is a host entry (`ojas_train::adamw::adamw_entry_step`). A provider whose
     /// model can leave an entry without a gradient breaks this contract.
     fn adamw_step(
         &mut self,
@@ -842,6 +842,177 @@ pub trait StepProvider {
         _context: &CheckpointContext,
     ) -> Result<(), StepError> {
         self.load_state(dir)
+    }
+
+    /// Whether the provider has entered a poisoned state after a mid-update or deferred device
+    /// failure. Providers that do not track internal poisoning keep the default `false`.
+    fn is_poisoned(&self) -> bool {
+        false
+    }
+
+    /// The first error message that poisoned this provider, if [`StepProvider::is_poisoned`].
+    fn poison_reason(&self) -> Option<&str> {
+        None
+    }
+}
+
+impl<P: StepProvider + ?Sized> StepProvider for &mut P {
+    fn parameters(&self) -> &[ParamSpec] {
+        (**self).parameters()
+    }
+
+    fn hidden_size(&self) -> usize {
+        (**self).hidden_size()
+    }
+
+    fn vocab_size(&self) -> usize {
+        (**self).vocab_size()
+    }
+
+    fn accumulate(
+        &mut self,
+        job: &SequenceJob<'_>,
+        mode: BankMode,
+        external: Option<&mut HiddenGrad<'_>>,
+    ) -> Result<f64, StepError> {
+        (**self).accumulate(job, mode, external)
+    }
+
+    fn score_forward(
+        &mut self,
+        job: &SequenceJob<'_>,
+        adapters: AdapterMode,
+    ) -> Result<f64, StepError> {
+        (**self).score_forward(job, adapters)
+    }
+
+    fn score_forward_hidden(
+        &mut self,
+        job: &SequenceJob<'_>,
+        adapters: AdapterMode,
+    ) -> Result<ForwardScore, StepError> {
+        (**self).score_forward_hidden(job, adapters)
+    }
+
+    fn supports_device_dpo(&self) -> bool {
+        (**self).supports_device_dpo()
+    }
+
+    fn accumulate_preference_pair(
+        &mut self,
+        pair: &PreferencePairJob<'_>,
+        mode: BankMode,
+    ) -> Result<(), StepError> {
+        (**self).accumulate_preference_pair(pair, mode)
+    }
+
+    fn finish_preference_step(&mut self) -> Result<Vec<PreferencePairReport>, StepError> {
+        (**self).finish_preference_step()
+    }
+
+    fn accumulate_signed(
+        &mut self,
+        job: &SequenceJob<'_>,
+        mode: BankMode,
+        external: Option<&mut HiddenGrad<'_>>,
+    ) -> Result<f64, StepError> {
+        (**self).accumulate_signed(job, mode, external)
+    }
+
+    fn supports_packed(&self) -> bool {
+        (**self).supports_packed()
+    }
+
+    fn accumulate_packed(
+        &mut self,
+        job: &PackedSequenceJob<'_>,
+        mode: BankMode,
+        external: Option<&mut HiddenGrad<'_>>,
+    ) -> Result<f64, StepError> {
+        (**self).accumulate_packed(job, mode, external)
+    }
+
+    fn batch_rows(&mut self, width: usize, want: usize) -> Result<usize, StepError> {
+        (**self).batch_rows(width, want)
+    }
+
+    fn accumulate_batch(
+        &mut self,
+        jobs: &[SequenceJob<'_>],
+        mode: BankMode,
+        external: Option<&mut HiddenGrad<'_>>,
+    ) -> Result<Vec<f64>, StepError> {
+        (**self).accumulate_batch(jobs, mode, external)
+    }
+
+    fn grad_sq_norm(&mut self) -> Result<f64, StepError> {
+        (**self).grad_sq_norm()
+    }
+
+    fn supports_lr_scale(&self) -> bool {
+        (**self).supports_lr_scale()
+    }
+
+    fn adamw_step(
+        &mut self,
+        hyper: &crate::AdamWConfig,
+        step: u64,
+        lr_scale: &[f64],
+        weight_decay: &[f64],
+    ) -> Result<(), StepError> {
+        (**self).adamw_step(hyper, step, lr_scale, weight_decay)
+    }
+
+    fn step_count(&self) -> u64 {
+        (**self).step_count()
+    }
+
+    fn read_parameters(&mut self) -> Result<Vec<Vec<f32>>, StepError> {
+        (**self).read_parameters()
+    }
+
+    fn describe(&self) -> String {
+        (**self).describe()
+    }
+
+    fn save_state(&mut self, dir: &Path) -> Result<Vec<PathBuf>, StepError> {
+        (**self).save_state(dir)
+    }
+
+    fn load_state(&mut self, dir: &Path) -> Result<(), StepError> {
+        (**self).load_state(dir)
+    }
+
+    fn save_state_with(
+        &mut self,
+        dir: &Path,
+        context: &CheckpointContext,
+    ) -> Result<Vec<PathBuf>, StepError> {
+        (**self).save_state_with(dir, context)
+    }
+
+    fn save_state_with_digests(
+        &mut self,
+        dir: &Path,
+        context: &CheckpointContext,
+    ) -> Result<Vec<(PathBuf, Option<String>)>, StepError> {
+        (**self).save_state_with_digests(dir, context)
+    }
+
+    fn load_state_with(
+        &mut self,
+        dir: &Path,
+        context: &CheckpointContext,
+    ) -> Result<(), StepError> {
+        (**self).load_state_with(dir, context)
+    }
+
+    fn is_poisoned(&self) -> bool {
+        (**self).is_poisoned()
+    }
+
+    fn poison_reason(&self) -> Option<&str> {
+        (**self).poison_reason()
     }
 }
 
@@ -1067,9 +1238,70 @@ pub fn refuse_lr_scale(lr_scale: &[f64], who: &str) -> Result<(), StepError> {
     }
 }
 
+/// Muon decoupled weight decay. Nanolab `weight_decay` default, 2-D only.
+pub const MUON_WEIGHT_DECAY: f64 = 0.1;
+
+/// AdamW weight decay on embeddings and vectors in the Muon hybrid.
+pub const ADAM_HYBRID_WEIGHT_DECAY: f64 = 0.0;
+
+/// Nanolab `muon_momentum` default used by this hybrid step.
+pub const MUON_MOMENTUM: f64 = 0.99;
+
+/// Which optimizer owns a parameter in the Muon+AdamW hybrid split.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OptimGroup {
+    /// Hidden matrix. Muon NS5, weight decay [`MUON_WEIGHT_DECAY`].
+    MuonMatrix,
+    /// Token embedding or tied head. AdamW, weight decay 0.
+    AdamEmbedding,
+    /// Bias, norm scale, or any other vector. AdamW, weight decay 0.
+    AdamVector,
+}
+
+/// `embedding` wins over rank: an embedding matrix does not go to Muon.
+pub fn optim_group(ndim: usize, embedding: bool) -> OptimGroup {
+    if embedding {
+        OptimGroup::AdamEmbedding
+    } else if ndim >= 2 {
+        OptimGroup::MuonMatrix
+    } else {
+        OptimGroup::AdamVector
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `fn` names declared directly inside the block that opens with `header` (the four-space
+    /// indented items, up to the block's closing `}` at column 0).
+    fn method_names(src: &str, header: &str) -> std::collections::BTreeSet<String> {
+        let start = src
+            .find(header)
+            .unwrap_or_else(|| panic!("{header:?} is not in step.rs"));
+        src[start..]
+            .lines()
+            .skip(1)
+            .take_while(|l| *l != "}")
+            .filter_map(|l| l.strip_prefix("    fn "))
+            .map(|rest| rest.split(['(', '<']).next().unwrap_or(rest).to_owned())
+            .collect()
+    }
+
+    /// A method the `&mut P` impl does not forward falls back to the trait default, which for
+    /// every optional capability is a refusal or `false`: a provider passed by reference would
+    /// silently lose it (device DPO did, when the forwarding impl predated it).
+    #[test]
+    fn the_mut_ref_impl_forwards_every_provider_method() {
+        let src = include_str!("step.rs");
+        let declared = method_names(src, "pub trait StepProvider {");
+        let forwarded = method_names(
+            src,
+            "impl<P: StepProvider + ?Sized> StepProvider for &mut P {",
+        );
+        assert!(declared.len() > 20, "{declared:?}");
+        assert_eq!(declared, forwarded);
+    }
 
     fn job<'a>(
         tokens: &'a [u32],

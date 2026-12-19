@@ -3,18 +3,19 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use ojas_data::TokenBin;
-use ojas_train::lappi::lm::{
+use ojas_train::lm::{
     NextToken, PackedNextToken, PackedWindowBatch, WindowBatch, PACKED_IGNORE_TARGET,
 };
-use ojas_train::lappi::recipe::OptimizerRecipe;
-use ojas_train::lappi::run_control::{Clock, ConsumedPrefix, WallClockCap};
-use ojas_train::lappi::schedule::LrSchedule;
-use ojas_train::lappi::step::{
+use ojas_train::recipe::OptimizerRecipe;
+use ojas_train::run_control::{Clock, ConsumedPrefix, WallClockCap};
+use ojas_train::schedule::LrSchedule;
+use ojas_train::step::{
     AdamWConfig, BankMode, HiddenGrad, PackedSequenceJob, ParamSpec, SequenceJob, StepError,
     StepProvider,
 };
-use ojas_train::lappi::trainer::{
-    train, CheckpointPolicy, Hooks, LappiTrainConfig, Objective, ResumeState, TrainError,
+use ojas_train::trainer::{
+    CheckpointPolicy, Hooks, NonFinitePolicy, Objective, ResumeState, TrainConfig, TrainError,
+    Trainer,
 };
 
 struct FixedClock;
@@ -180,13 +181,14 @@ fn make_packed_batches(count: u64) -> Vec<PackedWindowBatch> {
         .collect()
 }
 
-fn make_cfg(total_steps: u64, ckpt_dir: Option<PathBuf>) -> LappiTrainConfig {
+fn make_cfg(total_steps: u64, ckpt_dir: Option<PathBuf>) -> TrainConfig {
     let recipe = OptimizerRecipe {
         lr: 1e-2,
+        matrix_lr: None,
         beta2: 0.999,
         lower_layers: None,
     };
-    LappiTrainConfig {
+    TrainConfig {
         schedule: LrSchedule::new(1e-2, total_steps, 1, 1e-4).unwrap(),
         cap: WallClockCap::new(60.0).unwrap(),
         grad_accum: 1,
@@ -197,12 +199,15 @@ fn make_cfg(total_steps: u64, ckpt_dir: Option<PathBuf>) -> LappiTrainConfig {
         seed: 123,
         checkpoint: ckpt_dir.map(|dir| CheckpointPolicy { dir, every: 2 }),
         eta: None,
+        on_nonfinite: NonFinitePolicy::Abort,
+        tokenizer_hash: [0u8; 32],
+        git_sha: [0u8; 20],
     }
 }
 
 #[test]
 fn window_batch_zero_alloc_fold_matches_legacy_fold() {
-    use ojas_train::lappi::trainer::ConsumedBatch;
+    use ojas_train::trainer::ConsumedBatch;
     let b = WindowBatch {
         index: 7,
         tokens: (0..200).collect(),
@@ -227,31 +232,29 @@ fn packed_dispatch_uses_single_call_and_falls_back_when_unsupported() {
 
     let mut packed_prov = CountingProvider::new(true);
     let mut packed_obj = PackedNextToken::new(1).unwrap();
-    let r_packed = train(
-        &mut packed_prov,
-        &mut packed_obj,
-        batches.clone().into_iter().map(Ok),
-        &cfg,
-        &FixedClock,
-        None,
-        &mut Hooks::default(),
-    )
-    .unwrap();
+    let r_packed = Trainer::new(&mut packed_prov, cfg.clone())
+        .train(
+            &mut packed_obj,
+            batches.clone().into_iter().map(Ok),
+            &FixedClock,
+            None,
+            &mut Hooks::default(),
+        )
+        .unwrap();
     assert_eq!(packed_prov.packed_calls, 3);
     assert_eq!(packed_prov.seq_calls, 0);
 
     let mut seq_prov = CountingProvider::new(false);
     let mut seq_obj = PackedNextToken::new(1).unwrap();
-    let r_seq = train(
-        &mut seq_prov,
-        &mut seq_obj,
-        batches.into_iter().map(Ok),
-        &cfg,
-        &FixedClock,
-        None,
-        &mut Hooks::default(),
-    )
-    .unwrap();
+    let r_seq = Trainer::new(&mut seq_prov, cfg)
+        .train(
+            &mut seq_obj,
+            batches.into_iter().map(Ok),
+            &FixedClock,
+            None,
+            &mut Hooks::default(),
+        )
+        .unwrap();
     assert_eq!(seq_prov.packed_calls, 0);
     assert_eq!(seq_prov.seq_calls, 6); // 3 batches * 2 segments
 
@@ -271,32 +274,30 @@ fn o1_checkpoint_resume_skips_prefix_scan_and_matches_uninterrupted_run() {
     let mut prov_full = CountingProvider::new(true);
     let mut obj_full = PackedNextToken::from_token_bin(1, &shard, 16).unwrap();
     assert_eq!(obj_full.shard_digest(), Some(shard_digest.as_str()));
-    let full = train(
-        &mut prov_full,
-        &mut obj_full,
-        batches.clone().into_iter().map(Ok),
-        &cfg_full,
-        &FixedClock,
-        None,
-        &mut Hooks::default(),
-    )
-    .unwrap();
+    let full = Trainer::new(&mut prov_full, cfg_full.clone())
+        .train(
+            &mut obj_full,
+            batches.clone().into_iter().map(Ok),
+            &FixedClock,
+            None,
+            &mut Hooks::default(),
+        )
+        .unwrap();
 
     // Part 1: train first 2 batches and save checkpoint at step 2
     let ckpt_dir = dir.join("ckpts");
     let cfg_part1 = make_cfg(5, Some(ckpt_dir.clone()));
     let mut prov_p1 = CountingProvider::new(true);
     let mut obj_p1 = PackedNextToken::from_token_bin(1, &shard, 16).unwrap();
-    let p1 = train(
-        &mut prov_p1,
-        &mut obj_p1,
-        batches[..2].iter().cloned().map(Ok),
-        &cfg_part1,
-        &FixedClock,
-        None,
-        &mut Hooks::default(),
-    )
-    .unwrap();
+    let p1 = Trainer::new(&mut prov_p1, cfg_part1)
+        .train(
+            &mut obj_p1,
+            batches[..2].iter().cloned().map(Ok),
+            &FixedClock,
+            None,
+            &mut Hooks::default(),
+        )
+        .unwrap();
     let ckpt_path = p1.final_checkpoint.unwrap();
 
     // Part 2: resume with an iterator starting DIRECTLY at index 2 (O(1), never yields 0 or 1!)
@@ -306,16 +307,15 @@ fn o1_checkpoint_resume_skips_prefix_scan_and_matches_uninterrupted_run() {
 
     let mut prov_p2 = CountingProvider::new(true);
     let mut obj_p2 = PackedNextToken::from_token_bin(1, &shard, 16).unwrap();
-    let p2 = train(
-        &mut prov_p2,
-        &mut obj_p2,
-        batches[2..].iter().cloned().map(Ok),
-        &cfg_full,
-        &FixedClock,
-        Some(resume.clone()),
-        &mut Hooks::default(),
-    )
-    .unwrap();
+    let p2 = Trainer::new(&mut prov_p2, cfg_full.clone())
+        .train(
+            &mut obj_p2,
+            batches[2..].iter().cloned().map(Ok),
+            &FixedClock,
+            Some(resume.clone()),
+            &mut Hooks::default(),
+        )
+        .unwrap();
 
     assert_eq!(p2.consumed_digest, full.consumed_digest);
     assert_eq!(p2.consumed_n, full.consumed_n);
@@ -326,16 +326,15 @@ fn o1_checkpoint_resume_skips_prefix_scan_and_matches_uninterrupted_run() {
     let swapped_shard = TokenBin::from_u32(vec![1, 2, 3, 4, 5, 6, 7, 9]);
     let mut prov_swap = CountingProvider::new(true);
     let mut obj_swap = PackedNextToken::from_token_bin(1, &swapped_shard, 16).unwrap();
-    let swap_err = train(
-        &mut prov_swap,
-        &mut obj_swap,
-        batches[2..].iter().cloned().map(Ok),
-        &cfg_full,
-        &FixedClock,
-        Some(resume),
-        &mut Hooks::default(),
-    )
-    .unwrap_err();
+    let swap_err = Trainer::new(&mut prov_swap, cfg_full.clone())
+        .train(
+            &mut obj_swap,
+            batches[2..].iter().cloned().map(Ok),
+            &FixedClock,
+            Some(resume),
+            &mut Hooks::default(),
+        )
+        .unwrap_err();
     assert!(matches!(swap_err, TrainError::Refused(_)));
     assert!(
         swap_err.to_string().contains("shard_digest"),
@@ -357,11 +356,9 @@ fn o1_checkpoint_resume_skips_prefix_scan_and_matches_uninterrupted_run() {
     let mut prov_bad = CountingProvider::new(true);
     let mut obj_bad = PackedNextToken::from_token_bin(1, &shard, 16).unwrap();
     assert!(matches!(
-        train(
-            &mut prov_bad,
+        Trainer::new(&mut prov_bad, cfg_full).train(
             &mut obj_bad,
             batches[2..].iter().cloned().map(Ok),
-            &cfg_full,
             &FixedClock,
             Some(tampered),
             &mut Hooks::default(),
@@ -374,7 +371,7 @@ fn o1_checkpoint_resume_skips_prefix_scan_and_matches_uninterrupted_run() {
 
 #[test]
 fn packed_next_token_masks_eos_targets_scales_by_supervised_and_refuses_all_masked() {
-    use ojas_train::lappi::trainer::Objective;
+    use ojas_train::trainer::Objective;
 
     // 6 total positions across 2 segments: [0..3] and [3..6], with EOS at positions 2 and 5.
     let masked_batch = PackedWindowBatch {
@@ -420,28 +417,26 @@ fn packed_next_token_masks_eos_targets_scales_by_supervised_and_refuses_all_mask
     let cfg = make_cfg(2, None);
     let mut prov_packed = CountingProvider::new(true);
     let mut train_obj_packed = PackedNextToken::new(1).unwrap();
-    let r_packed = train(
-        &mut prov_packed,
-        &mut train_obj_packed,
-        masked_batches.clone().into_iter().map(Ok),
-        &cfg,
-        &FixedClock,
-        None,
-        &mut Hooks::default(),
-    )
-    .unwrap();
+    let r_packed = Trainer::new(&mut prov_packed, cfg.clone())
+        .train(
+            &mut train_obj_packed,
+            masked_batches.clone().into_iter().map(Ok),
+            &FixedClock,
+            None,
+            &mut Hooks::default(),
+        )
+        .unwrap();
     let mut prov_seq = CountingProvider::new(false);
     let mut train_obj_seq = PackedNextToken::new(1).unwrap();
-    let r_seq = train(
-        &mut prov_seq,
-        &mut train_obj_seq,
-        masked_batches.into_iter().map(Ok),
-        &cfg,
-        &FixedClock,
-        None,
-        &mut Hooks::default(),
-    )
-    .unwrap();
+    let r_seq = Trainer::new(&mut prov_seq, cfg)
+        .train(
+            &mut train_obj_seq,
+            masked_batches.into_iter().map(Ok),
+            &FixedClock,
+            None,
+            &mut Hooks::default(),
+        )
+        .unwrap();
     assert_eq!(r_packed.loss_log, r_seq.loss_log);
     assert_eq!(r_packed.consumed_digest, r_seq.consumed_digest);
     assert_eq!(r_packed.counts.supervised_tokens, 8);
@@ -491,16 +486,15 @@ fn checkpointed_or_resumed_run_refuses_missing_or_empty_shard_digest() {
     // Missing shard_digest with CheckpointPolicy must be refused before mutating weights or writing checkpoints.
     let mut prov = CountingProvider::new(true);
     let mut obj_none = PackedNextToken::new(1).unwrap();
-    let err = train(
-        &mut prov,
-        &mut obj_none,
-        batches.clone().into_iter().map(Ok),
-        &cfg_ckpt,
-        &FixedClock,
-        None,
-        &mut Hooks::default(),
-    )
-    .unwrap_err();
+    let err = Trainer::new(&mut prov, cfg_ckpt.clone())
+        .train(
+            &mut obj_none,
+            batches.clone().into_iter().map(Ok),
+            &FixedClock,
+            None,
+            &mut Hooks::default(),
+        )
+        .unwrap_err();
     assert!(matches!(err, TrainError::Refused(_)));
     assert_eq!(prov.step, 0);
     assert_eq!(prov.weight, 1.0);
@@ -509,16 +503,15 @@ fn checkpointed_or_resumed_run_refuses_missing_or_empty_shard_digest() {
     // Empty shard_digest with CheckpointPolicy must also be refused.
     let mut prov_empty = CountingProvider::new(true);
     let mut obj_empty = PackedNextToken::new(1).unwrap().with_shard_digest("");
-    let err = train(
-        &mut prov_empty,
-        &mut obj_empty,
-        batches.clone().into_iter().map(Ok),
-        &cfg_ckpt,
-        &FixedClock,
-        None,
-        &mut Hooks::default(),
-    )
-    .unwrap_err();
+    let err = Trainer::new(&mut prov_empty, cfg_ckpt.clone())
+        .train(
+            &mut obj_empty,
+            batches.clone().into_iter().map(Ok),
+            &FixedClock,
+            None,
+            &mut Hooks::default(),
+        )
+        .unwrap_err();
     assert!(matches!(err, TrainError::Refused(_)));
     assert_eq!(prov_empty.step, 0);
     assert_eq!(prov_empty.weight, 1.0);
@@ -529,16 +522,15 @@ fn checkpointed_or_resumed_run_refuses_missing_or_empty_shard_digest() {
     let mut obj_ok = PackedNextToken::new(1)
         .unwrap()
         .with_shard_digest("c".repeat(64));
-    let p1 = train(
-        &mut prov_ok,
-        &mut obj_ok,
-        batches[..2].iter().cloned().map(Ok),
-        &cfg_ckpt,
-        &FixedClock,
-        None,
-        &mut Hooks::default(),
-    )
-    .unwrap();
+    let p1 = Trainer::new(&mut prov_ok, cfg_ckpt.clone())
+        .train(
+            &mut obj_ok,
+            batches[..2].iter().cloned().map(Ok),
+            &FixedClock,
+            None,
+            &mut Hooks::default(),
+        )
+        .unwrap();
     let resume = ResumeState::read(&p1.final_checkpoint.unwrap()).unwrap();
     let cfg_no_ckpt = make_cfg(4, None);
 
@@ -548,16 +540,15 @@ fn checkpointed_or_resumed_run_refuses_missing_or_empty_shard_digest() {
     ] {
         let mut p_bad = CountingProvider::new(true);
         let mut o_bad = bad_obj;
-        let err = train(
-            &mut p_bad,
-            &mut o_bad,
-            batches[2..].iter().cloned().map(Ok),
-            &cfg_no_ckpt,
-            &FixedClock,
-            Some(resume.clone()),
-            &mut Hooks::default(),
-        )
-        .unwrap_err();
+        let err = Trainer::new(&mut p_bad, cfg_no_ckpt.clone())
+            .train(
+                &mut o_bad,
+                batches[2..].iter().cloned().map(Ok),
+                &FixedClock,
+                Some(resume.clone()),
+                &mut Hooks::default(),
+            )
+            .unwrap_err();
         assert!(matches!(err, TrainError::Refused(_)));
         assert_eq!(p_bad.step, 0);
         assert_eq!(p_bad.weight, 1.0);

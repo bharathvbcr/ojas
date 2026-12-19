@@ -7,11 +7,9 @@ mod common;
 use std::time::{Duration, UNIX_EPOCH};
 
 use ojas_io::json::JsonValue as Value;
-use ojas_train::lappi::pyjson::{
-    dumps, float, float_hex, float_repr, obj, CANONICAL, CANONICAL_ASCII,
-};
-use ojas_train::lappi::run_control::ConsumedPrefix;
-use ojas_train::lappi::run_control::{LossLog, LossPoint};
+use ojas_train::pyjson::{dumps, float, float_hex, float_repr, obj, CANONICAL, CANONICAL_ASCII};
+use ojas_train::run_control::ConsumedPrefix;
+use ojas_train::run_control::{LossLog, LossPoint};
 
 /// `datetime.now(UTC).isoformat()` for `t`: microseconds when non-zero, `+00:00`. The same
 /// civil-from-days arithmetic as Lappi's `ledger::isoformat_utc`, which does not move with

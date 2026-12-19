@@ -14,12 +14,14 @@ mod common;
 use common::{token_bin, TempDir};
 use ojas_autograd::{Grad, Tape};
 use ojas_core::{Budget, Numerics, OjasError, Tensor};
-use ojas_cpu::{CpuBackend, LrSchedule};
+use ojas_cpu::CpuBackend;
 use ojas_data::Batch;
 use ojas_model::{
-    bind, bind_frozen, forward_logits, forward_logits_with_lora, init_params, param_table, Eval,
-    LoraConfig, LoraTargets, ModelArch, ModelParams, ModelSpec, Rope, TrainConfig, Trainer,
+    bind, bind_frozen, forward_logits, forward_logits_with_lora, gpt_train_config,
+    gpt_trainer_with_lora, init_params, param_table, Eval, GptProviderConfig, GptTrainerExt,
+    LoraConfig, LoraTargets, ModelArch, ModelParams, ModelSpec, Rope,
 };
+use ojas_train::schedule::LrSchedule;
 
 fn exact(cap: u64) -> CpuBackend {
     CpuBackend::new(Budget::new(cap)).with_numerics(Numerics::Exact)
@@ -411,7 +413,8 @@ fn lora_trainer_freezes_base_weights_decreases_loss_replays_bit_identical_and_to
         let lora_cfg = LoraConfig::new(4, 8.0, 0.0).unwrap();
         let targets = LoraTargets::all_linear();
         let schedule = LrSchedule::cosine(1, 20).unwrap();
-        let train_cfg = TrainConfig::nanolab(2, 16, 1, 99, schedule);
+        let provider_cfg = GptProviderConfig::new(2, 16);
+        let train_cfg = gpt_train_config(1, 99, schedule);
 
         let batch = {
             let x: Vec<u32> = (0..32).map(|i| ((i * 7 + 3) % spec.vocab) as u32).collect();
@@ -427,12 +430,13 @@ fn lora_trainer_freezes_base_weights_decreases_loss_replays_bit_identical_and_to
         // Run two independent trainers with identical seeds to verify bit-identical Exact replay.
         let run_once = || {
             let (_tmp, bin) = token_bin(4096, spec.vocab as u32);
-            let mut trainer = Trainer::new_with_lora(
+            let mut trainer = gpt_trainer_with_lora(
                 exact(1 << 29),
                 spec,
                 &base_params,
                 bin,
-                train_cfg,
+                provider_cfg,
+                train_cfg.clone(),
                 lora_cfg,
                 targets,
                 777,
@@ -443,13 +447,18 @@ fn lora_trainer_freezes_base_weights_decreases_loss_replays_bit_identical_and_to
                 let m = trainer.step_tokens(std::slice::from_ref(&batch)).unwrap();
                 losses.push(m.loss);
             }
-            let base_after: Vec<Vec<u32>> = trainer.params().map(|(_, t)| tensor_bits(t)).collect();
+            let base_after: Vec<Vec<u32>> = trainer
+                .provider()
+                .params()
+                .map(|(_, t)| tensor_bits(t))
+                .collect();
             let lora_after: Vec<Vec<u32>> = trainer
+                .provider()
                 .lora_params()
                 .unwrap()
                 .map(|(_, t)| tensor_bits(t))
                 .collect();
-            let model_lora = trainer.model_lora().unwrap().clone();
+            let model_lora = trainer.provider().model_lora().unwrap().clone();
             // Dense checkpoint save on a LoRA trainer must fail closed.
             let dir = TempDir::new();
             assert!(matches!(

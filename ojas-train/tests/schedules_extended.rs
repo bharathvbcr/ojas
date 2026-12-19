@@ -1,7 +1,7 @@
 //! Unit and integration tests for extended LR schedules (`Decay::Exponential`,
 //! `Decay::OneCycle`) and metric-driven `ReduceOnPlateau`.
 
-use ojas_train::lappi::schedule::{
+use ojas_train::schedule::{
     Decay, DecayJson, LrSchedule, LrScheduleJson, PlateauMode, ReduceOnPlateau,
     ReduceOnPlateauConfig, ScheduleError, ThresholdMode,
 };

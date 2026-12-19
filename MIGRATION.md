@@ -215,21 +215,30 @@ back into single-row passes after constructing the provider:
 provider.set_row_batch(RowBatch::Off);
 ```
 
-## `ojas` umbrella facade aliases and `ojas::train::lappi` deprecated (commit `c42cc510`)
+## `ojas` umbrella facade aliases and `ojas::train::lappi` consolidated (PR `#161`)
 
 ### What changed
 
-In `ojas/src/lib.rs`, the legacy aliases `NanolabTrainConfig`,
-`LappiTrainConfig`, `NanolabLrSchedule`, and `LappiLrSchedule` are marked
-`#[deprecated]` at the crate root and removed from `ojas::prelude`.
-`ojas::train::lappi` is also marked `#[deprecated]` in favor of
-`ojas::train::step_loop`.
+The dual training stacks (`ojas_model::Trainer<B>` / `Nanolab*` and
+`ojas_train::lappi::*` / `Lappi*`) were consolidated onto one unified
+`StepProvider`-driven `Trainer<P>`, `TrainConfig`, and `LrSchedule` in
+`ojas-train`. The training modules moved from `ojas_train::lappi::*` to the crate
+root (`ojas_train::trainer`, `ojas_train::step`, ...). The old names stay as aliases
+of the unified types, not copies: `ojas_train::lappi` re-exports the moved modules,
+`ojas_train::trainer::LappiTrainConfig` is `TrainConfig`, the borrowing free
+functions (`train`, `train_with_table`, `train_with_after_step`, `train_epochs`,
+`train_epochs_with_table`) keep their signatures and run the same loop as `Trainer`,
+and the `ojas` facade keeps `GptTrainConfig`, `StepLoopTrainConfig`, `GptLrSchedule`,
+`StepLoopLrSchedule`, `ojas::train::step_loop` and the deprecated `Nanolab*` /
+`Lappi*` aliases. `TrainConfig` gained `on_nonfinite`, `tokenizer_hash` and `git_sha`,
+and `OptimizerRecipe` gained `matrix_lr`: code that builds either with a struct literal
+adds those fields (or starts from `TrainConfig::new` / `OptimizerRecipe::adamw`).
 
 ### How to migrate
 
-Replace the legacy aliases with their semantic equivalents (all exported in
-`ojas::prelude::*` and at the `ojas` crate root) and import step-loop APIs from
-`ojas::train::step_loop`:
+Import the unified `Trainer`, `TrainConfig`, `LrSchedule`, and `GptStepProvider`
+directly from `ojas::prelude::*` and import training submodules directly from
+`ojas::train::*`:
 
 ```rust
 // Before:
@@ -237,8 +246,8 @@ Replace the legacy aliases with their semantic equivalents (all exported in
 // use ojas::train::lappi::schedule::Decay;
 
 // After:
-use ojas::prelude::{GptLrSchedule, GptTrainConfig, StepLoopLrSchedule, StepLoopTrainConfig};
-use ojas::train::step_loop::schedule::Decay;
+use ojas::prelude::{GptStepProvider, LrSchedule, TrainConfig, Trainer};
+use ojas::train::schedule::Decay;
 ```
 
 ## `DType` enum expanded with 9 new variants (PR `#111`; marked `#[non_exhaustive]` in PR `#237`)

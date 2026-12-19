@@ -4,7 +4,9 @@
 
 use ojas_io::json::JsonValue as Value;
 
-pub use ojas_core::schedule::{Decay, LrSchedule, ScheduleError, MAX_LOSS_POINTS};
+pub use ojas_core::schedule::{
+    scaled_lr, Decay, LrSchedule, ScheduleError, COSINE_FLOOR_FRAC, MAX_LOSS_POINTS, WSD_DECAY_FRAC,
+};
 
 use super::pyjson::{float, obj, PyJsonError};
 
@@ -98,7 +100,7 @@ pub fn decay_from_json(schedule: &Value) -> Result<Decay, ScheduleError> {
         ),
         other => {
             return Err(bad(format!(
-                "decay kind {other:?} is not constant, linear, step, exponential or one_cycle"
+                "decay kind {other:?} is not constant, linear, step, wsd, exponential or one_cycle"
             )));
         }
     };

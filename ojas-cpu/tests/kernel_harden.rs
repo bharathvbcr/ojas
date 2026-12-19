@@ -3,10 +3,11 @@
 //! mask, or the existing non-finite / empty-tensor policy.
 
 use ojas_core::backend_contract::RMS_NORM_EPS;
+use ojas_core::schedule::{scaled_lr, LrSchedule};
 use ojas_core::{
     exp_exact, AdamWConfig, BackendModule, BackendOptim, Budget, DType, Numerics, Tensor,
 };
-use ojas_cpu::{scaled_lr, CosineSchedule, CpuBackend, GradAccumulator};
+use ojas_cpu::{CpuBackend, GradAccumulator};
 
 mod common;
 use common::{assert_nonfinite, assert_range, assert_shape, bits, f32t, SplitMix64};
@@ -576,7 +577,7 @@ fn larger_step(
     targets: &[u32],
 ) -> LargerBits {
     let (b, t, d, vocab) = (2usize, 32usize, 64usize, 128usize);
-    let schedule = CosineSchedule::new(4, 20).unwrap();
+    let schedule = LrSchedule::cosine(4, 20).unwrap();
     let mult = schedule.multiplier(8).unwrap();
     let x_t = f32t(cpu, x, &[b, t, d]);
     let mut norm_w = f32t(cpu, norm, &[d]);
@@ -765,20 +766,20 @@ fn accumulation_count_and_warmup_edges() {
     // ft-9c13f472 D3a: warmup 0 is no warmup (nanolab `schedules.py:53-56`),
     // so a one-step run with it sits at the peak instead of being refused.
     assert_eq!(
-        CosineSchedule::new(0, 1).unwrap().multiplier(0).unwrap(),
+        LrSchedule::cosine(0, 1).unwrap().multiplier(0).unwrap(),
         1.0
     );
-    let one = CosineSchedule::new(1, 1).unwrap();
+    let one = LrSchedule::cosine(1, 1).unwrap();
     assert_eq!(one.multiplier(0).unwrap(), 1.0);
     assert!((one.multiplier(1).unwrap() - 1.0).abs() < 1e-12);
     assert!((one.multiplier(2).unwrap() - 0.1).abs() < 1e-12);
 
-    let tied = CosineSchedule::new(5, 5).unwrap();
+    let tied = LrSchedule::cosine(5, 5).unwrap();
     assert_eq!(tied.multiplier(4).unwrap(), 1.0);
     assert!((tied.multiplier(5).unwrap() - 1.0).abs() < 1e-12);
     assert!((tied.multiplier(6).unwrap() - 0.1).abs() < 1e-12);
 
-    let exact = CosineSchedule::new(1 << 53, 1 << 53).unwrap();
+    let exact = LrSchedule::cosine(1 << 53, 1 << 53).unwrap();
     assert!((exact.multiplier((1 << 53) - 1).unwrap() - 1.0).abs() < 1e-12);
     assert_range(exact.multiplier(1 << 53).map(|_| ()));
     assert_nonfinite(scaled_lr(1e308, 1e10).map(|_| ()));

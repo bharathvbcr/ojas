@@ -29,7 +29,7 @@ use ojas_core::{
 };
 use ojas_cpu::CpuBackend;
 use ojas_data::TokenBin;
-use ojas_model::{MomentsRef, Trainer};
+use ojas_model::{GptStepProvider, GptTrainerExt, MomentsRef, Trainer};
 
 // ------------------------------------------------------------ device opening
 
@@ -1347,11 +1347,11 @@ pub struct Snapshot {
     pub cursor: DataCursor,
 }
 
-pub fn snapshot<B: Backend>(t: &Trainer<B>) -> Snapshot {
+pub fn snapshot<B: Backend>(t: &Trainer<GptStepProvider<B>>) -> Snapshot {
     let b = t.backend();
     let mut params = Vec::new();
     let mut moments = Vec::new();
-    for (info, value) in t.params() {
+    for (info, value) in t.provider().params() {
         params.push(bits(b, value));
         moments.push(match t.moments(&info.name).unwrap() {
             MomentsRef::Muon { momentum } => vec![bits(b, momentum)],

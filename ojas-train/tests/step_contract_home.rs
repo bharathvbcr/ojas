@@ -1,12 +1,12 @@
-//! The `StepProvider` contract has one definition, in `ojas-core`; `ojas_train::lappi::step`
+//! The `StepProvider` contract has one definition, in `ojas-core`; `ojas_train::step`
 //! re-exports it. A second copy in this crate would be a different type, and these checks (which
 //! compile only when the paths name the same items) would fail.
 
 use std::any::TypeId;
 
 use ojas_core::step as core_step;
-use ojas_train::lappi::mock::ToyProvider;
-use ojas_train::lappi::step as train_step;
+use ojas_train::mock::ToyProvider;
+use ojas_train::step as train_step;
 
 fn is_core_provider<P: core_step::StepProvider>() {}
 
@@ -55,7 +55,7 @@ fn the_shared_checks_refuse_with_the_core_error() {
 /// (`accumulate` and `row_loss`) go through it; scale 0 with rows stays legal.
 #[test]
 fn the_mock_refuses_a_repeated_row_position_through_the_shared_validate() {
-    use ojas_train::lappi::step::{BankMode, RowTargets, SequenceJob, StepProvider};
+    use ojas_train::step::{BankMode, RowTargets, SequenceJob, StepProvider};
 
     let mut p = ToyProvider::new(8, 4, 1, 7).unwrap();
     let tokens = [1u32, 2, 3, 4];
@@ -86,7 +86,7 @@ fn the_mock_refuses_a_repeated_row_position_through_the_shared_validate() {
 /// after a step at `grad_scale` 0.5 the bank still holds the unscaled sums, bit for bit.
 #[test]
 fn the_mock_applies_the_clip_scale_on_read_and_leaves_the_bank_unscaled() {
-    use ojas_train::lappi::step::{AdamWConfig, BankMode, RowTargets, SequenceJob, StepProvider};
+    use ojas_train::step::{AdamWConfig, BankMode, RowTargets, SequenceJob, StepProvider};
 
     let mut p = ToyProvider::new(8, 4, 1, 7).unwrap();
     let tokens = [1u32, 2, 3, 4];

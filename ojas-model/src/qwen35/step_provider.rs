@@ -144,7 +144,7 @@ use ojas_autograd::{Tape, Var};
 use ojas_core::{AdamWConfig, Backend, BackendId, Budget, CeChunk, DType, OjasError, Tensor};
 use ojas_data::CounterRng;
 use ojas_io::sha256::HashedFile;
-use ojas_train::lappi::step::{
+use ojas_train::step::{
     accumulate_rows, check_batch, check_batch_request, check_per_entry, AdapterMode, BankMode,
     CheckpointContext, ForwardScore, HiddenGrad, PackedSequenceJob, ParamSpec, PreferencePairJob,
     PreferencePairReport, RowBatch, RowTargets, SequenceJob, StepError, StepProvider, StorageDtype,

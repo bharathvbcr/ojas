@@ -11,16 +11,19 @@ use common::{snapshot, token_bin, Fault, Probe, Resident, TempBin, TempDir};
 use ojas_core::{
     Backend, BackendCore, Budget, DataCursor, Numerics, OjasError, Tensor, READBACK_CHUNK_BYTES,
 };
-use ojas_cpu::{CosineSchedule, CpuBackend, LrSchedule};
+use ojas_cpu::CpuBackend;
 use ojas_data::{SamplerRngState, TokenBin};
 use ojas_io::{
     encode_f32_as, read_checkpoint, write_checkpoint, write_safetensors, SafeTensors, StDtype,
     TensorOut,
 };
 use ojas_model::{
-    init_params, load_model, ModelSpec, TrainConfig, TrainState, Trainer, MODEL_FILE, OPTIM_FILE,
-    RUN_METADATA_KEY, SPEC_METADATA_KEY, STATE_FILE, STEP_METADATA_KEY,
+    gpt_train_config, gpt_trainer, init_params, load_model, resume_gpt_trainer, GptProviderConfig,
+    GptStepProvider, GptTrainerExt, ModelSpec, TrainConfig, TrainState, Trainer, MODEL_FILE,
+    OPTIM_FILE, RUN_METADATA_KEY, SPEC_METADATA_KEY, STATE_FILE, STEP_METADATA_KEY,
 };
+use ojas_train::recipe::OptimizerRecipe;
+use ojas_train::schedule::LrSchedule;
 
 const SEQ: usize = 32;
 const BATCH: usize = 2;
@@ -30,12 +33,16 @@ fn exact(cap: u64) -> CpuBackend {
     CpuBackend::new(Budget::new(cap)).with_numerics(Numerics::Exact)
 }
 
+fn provider_config() -> GptProviderConfig {
+    GptProviderConfig::new(BATCH, SEQ)
+}
+
 fn config() -> TrainConfig {
-    let schedule = LrSchedule::from(CosineSchedule::new(2, 40).unwrap());
+    let schedule = LrSchedule::cosine(2, 40).unwrap();
     TrainConfig {
         tokenizer_hash: [7; 32],
         git_sha: [9; 20],
-        ..TrainConfig::nanolab(BATCH, SEQ, ACCUM, 1337, schedule)
+        ..gpt_train_config(ACCUM, 1337, schedule)
     }
 }
 
@@ -80,16 +87,17 @@ fn tree(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
 /// A trainer after `steps` steps from init seed `seed`, saved to `dir`.
 fn saved(dir: &Path, seed: u64, steps: usize) -> (TempBin, String) {
     let (tmp, bin) = token_bin(20_000, 256);
-    let mut t = Trainer::new(
+    let mut t = gpt_trainer(
         exact(1 << 30),
         ModelSpec::tiny(),
         &host_params(seed),
         bin,
+        provider_config(),
         config(),
     )
     .unwrap();
     for _ in 0..steps {
-        t.step().unwrap();
+        t.step_sampled().unwrap();
     }
     t.save(dir).unwrap();
     (tmp, t.run_id().to_string())
@@ -101,7 +109,7 @@ fn refused(root: &Path, dir: &Path, bin: &TempBin, cfg: TrainConfig) -> OjasErro
     let before = tree(root);
     let budget = Budget::new(1 << 30);
     let backend = CpuBackend::new(budget.clone()).with_numerics(Numerics::Exact);
-    let err = match Trainer::resume_from(backend, dir, reopen(bin), cfg) {
+    let err = match resume_gpt_trainer(backend, dir, reopen(bin), provider_config(), cfg) {
         Ok(_) => panic!("resume_from accepted"),
         Err(err) => err,
     };
@@ -179,22 +187,26 @@ fn g9_forty_steps_equal_twenty_saved_dropped_resumed_and_twenty_more() {
     let (tmp, bin) = token_bin(20_000, 256);
     let report = |r: ojas_model::StepReport| (r.loss.to_bits(), r.grad_norm.to_bits(), r.step);
 
-    let mut straight = Trainer::new(
+    let mut straight = gpt_trainer(
         exact(1 << 30),
         ModelSpec::tiny(),
         &host_params(5),
         bin,
+        provider_config(),
         config(),
     )
     .unwrap();
-    let want: Vec<_> = (0..40).map(|_| report(straight.step().unwrap())).collect();
+    let want: Vec<_> = (0..40)
+        .map(|_| report(straight.step_sampled().unwrap()))
+        .collect();
 
     let dir = TempDir::new();
-    let mut first = Trainer::new(
+    let mut first = gpt_trainer(
         exact(1 << 30),
         ModelSpec::tiny(),
         &host_params(5),
         reopen(&tmp),
+        provider_config(),
         config(),
     )
     .unwrap();
@@ -203,7 +215,9 @@ fn g9_forty_steps_equal_twenty_saved_dropped_resumed_and_twenty_more() {
         straight.run_id(),
         "the run id is a pure function"
     );
-    let mut got: Vec<_> = (0..20).map(|_| report(first.step().unwrap())).collect();
+    let mut got: Vec<_> = (0..20)
+        .map(|_| report(first.step_sampled().unwrap()))
+        .collect();
     let at_save = snapshot(&first);
     let run = first.run_id().to_string();
     first.save(&dir.ckpt()).unwrap();
@@ -213,16 +227,22 @@ fn g9_forty_steps_equal_twenty_saved_dropped_resumed_and_twenty_more() {
     assert_eq!(
         SamplerRngState::decode(&state.rng_state).unwrap(),
         SamplerRngState {
-            seed: config().data_seed
+            seed: config().seed
         }
     );
 
-    let mut resumed =
-        Trainer::resume_from(exact(1 << 30), &dir.ckpt(), reopen(&tmp), config()).unwrap();
+    let mut resumed = resume_gpt_trainer(
+        exact(1 << 30),
+        &dir.ckpt(),
+        reopen(&tmp),
+        provider_config(),
+        config(),
+    )
+    .unwrap();
     assert_eq!(snapshot(&resumed), at_save, "the resume restores every bit");
     assert_eq!(resumed.run_id(), run);
     assert_eq!(resumed.state(), TrainState::Ready);
-    got.extend((0..20).map(|_| report(resumed.step().unwrap())));
+    got.extend((0..20).map(|_| report(resumed.step_sampled().unwrap())));
 
     assert_eq!(got, want, "loss and grad-norm bits");
     assert_eq!(
@@ -238,16 +258,17 @@ fn g9_forty_steps_equal_twenty_saved_dropped_resumed_and_twenty_more() {
 fn the_directory_holds_the_three_files_as_documented() {
     let dir = TempDir::new();
     let (_tmp, bin) = token_bin(20_000, 256);
-    let mut t = Trainer::new(
+    let mut t = gpt_trainer(
         exact(1 << 30),
         ModelSpec::tiny(),
         &host_params(5),
         bin,
+        provider_config(),
         config(),
     )
     .unwrap();
     for _ in 0..3 {
-        t.step().unwrap();
+        t.step_sampled().unwrap();
     }
     t.save(&dir.ckpt()).unwrap();
 
@@ -264,7 +285,7 @@ fn the_directory_holds_the_three_files_as_documented() {
     let model = SafeTensors::open(&dir.ckpt().join(MODEL_FILE)).unwrap();
     let (spec, params) = load_model(&model, &Budget::new(1 << 30)).unwrap();
     assert_eq!(spec, ModelSpec::tiny());
-    for ((info, value), host) in t.params().zip(&params) {
+    for ((info, value), host) in t.provider().params().zip(&params) {
         assert_eq!(
             common::bits(t.backend(), value),
             common::f32_bits(&host.to_f32_vec().unwrap()),
@@ -310,7 +331,7 @@ fn the_directory_holds_the_three_files_as_documented() {
     assert_eq!(
         state.rng_state,
         SamplerRngState {
-            seed: config().data_seed
+            seed: config().seed
         }
         .encode()
     );
@@ -325,21 +346,28 @@ fn the_directory_holds_the_three_files_as_documented() {
 fn a_second_save_replaces_the_first_whole() {
     let dir = TempDir::new();
     let (tmp, bin) = token_bin(20_000, 256);
-    let mut t = Trainer::new(
+    let mut t = gpt_trainer(
         exact(1 << 30),
         ModelSpec::tiny(),
         &host_params(5),
         bin,
+        provider_config(),
         config(),
     )
     .unwrap();
-    t.step().unwrap();
+    t.step_sampled().unwrap();
     t.save(&dir.ckpt()).unwrap();
-    t.step().unwrap();
+    t.step_sampled().unwrap();
     t.save(&dir.ckpt()).unwrap();
     assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 1);
-    let resumed =
-        Trainer::resume_from(exact(1 << 30), &dir.ckpt(), reopen(&tmp), config()).unwrap();
+    let resumed = resume_gpt_trainer(
+        exact(1 << 30),
+        &dir.ckpt(),
+        reopen(&tmp),
+        provider_config(),
+        config(),
+    )
+    .unwrap();
     assert_eq!(snapshot(&resumed), snapshot(&t));
 }
 
@@ -347,8 +375,9 @@ fn a_second_save_replaces_the_first_whole() {
 
 /// Weight and moment tensors of the tiny trainer: every parameter, one
 /// Muon momentum per matrix, two AdamW moments per other trained one.
-fn tensor_count<B: Backend>(t: &Trainer<B>) -> usize {
-    t.params()
+fn tensor_count<B: Backend>(t: &Trainer<GptStepProvider<B>>) -> usize {
+    t.provider()
+        .params()
         .map(|(info, _)| match t.moments(&info.name).unwrap() {
             ojas_model::MomentsRef::Muon { .. } => 2,
             ojas_model::MomentsRef::AdamW { .. } => 3,
@@ -362,8 +391,16 @@ fn save_reads_each_tensor_once_and_holds_one_at_a_time() {
     let dir = TempDir::new();
     let (_tmp, bin) = token_bin(20_000, 256);
     let probe = Probe::new(Resident::new(1 << 30));
-    let mut t = Trainer::new(&probe, ModelSpec::tiny(), &host_params(5), bin, config()).unwrap();
-    t.step().unwrap();
+    let mut t = gpt_trainer(
+        &probe,
+        ModelSpec::tiny(),
+        &host_params(5),
+        bin,
+        provider_config(),
+        config(),
+    )
+    .unwrap();
+    t.step_sampled().unwrap();
     probe.take_download_live();
     let lends = probe.count("lend_host");
     let budget = probe.budget().clone();
@@ -392,15 +429,16 @@ fn save_reads_each_tensor_once_and_holds_one_at_a_time() {
 fn resume_holds_one_host_tensor_at_a_time() {
     let dir = TempDir::new();
     let (tmp, bin) = token_bin(20_000, 256);
-    let mut t = Trainer::new(
+    let mut t = gpt_trainer(
         Resident::new(1 << 30),
         ModelSpec::tiny(),
         &host_params(5),
         bin,
+        provider_config(),
         config(),
     )
     .unwrap();
-    t.step().unwrap();
+    t.step_sampled().unwrap();
     t.save(&dir.ckpt()).unwrap();
     let n = tensor_count(&t);
     let want = snapshot(&t);
@@ -408,7 +446,14 @@ fn resume_holds_one_host_tensor_at_a_time() {
 
     let probe = Probe::new(Resident::new(1 << 30));
     let base = probe.budget().live_bytes().unwrap();
-    let resumed = Trainer::resume_from(&probe, &dir.ckpt(), reopen(&tmp), config()).unwrap();
+    let resumed = resume_gpt_trainer(
+        &probe,
+        &dir.ckpt(),
+        reopen(&tmp),
+        provider_config(),
+        config(),
+    )
+    .unwrap();
     let uploads = probe.take_upload_live();
     // The checkpoint's tensors, then the RoPE table.
     assert!(
@@ -439,14 +484,30 @@ fn save_fits_in_one_tensor_plus_one_readback_piece_of_host_headroom() {
     let largest = embedding + embedding.min(READBACK_CHUNK_BYTES as u64);
     let held = {
         let (_tmp, bin) = token_bin(20_000, 256);
-        let t = Trainer::new(Resident::new(1 << 30), spec, &host_params(5), bin, config()).unwrap();
+        let t = gpt_trainer(
+            Resident::new(1 << 30),
+            spec,
+            &host_params(5),
+            bin,
+            provider_config(),
+            config(),
+        )
+        .unwrap();
         t.backend().budget().live_bytes().unwrap()
     };
     for (slack, fits) in [(0u64, true), (4, false)] {
         let cap = held + largest - slack;
         let dir = TempDir::new();
         let (_tmp, bin) = token_bin(20_000, 256);
-        let t = Trainer::new(Resident::new(cap), spec, &host_params(5), bin, config()).unwrap();
+        let t = gpt_trainer(
+            Resident::new(cap),
+            spec,
+            &host_params(5),
+            bin,
+            provider_config(),
+            config(),
+        )
+        .unwrap();
         assert_eq!(t.backend().budget().live_bytes().unwrap(), held);
         let result = t.save(&dir.ckpt());
         if fits {
@@ -469,12 +530,20 @@ fn a_poisoned_trainer_refuses_to_save_and_keeps_the_last_checkpoint() {
     let dir = TempDir::new();
     let (tmp, bin) = token_bin(20_000, 256);
     let probe = Probe::new(exact(1 << 30));
-    let mut t = Trainer::new(&probe, ModelSpec::tiny(), &host_params(5), bin, config()).unwrap();
-    t.step().unwrap();
+    let mut t = gpt_trainer(
+        &probe,
+        ModelSpec::tiny(),
+        &host_params(5),
+        bin,
+        provider_config(),
+        config(),
+    )
+    .unwrap();
+    t.step_sampled().unwrap();
     t.save(&dir.ckpt()).unwrap();
     let before = tree(&dir.path);
     probe.fail("muon_ns5_step", 0, Fault::Backend);
-    t.step().unwrap_err();
+    t.step_sampled().unwrap_err();
     assert_eq!(t.state(), TrainState::Poisoned);
     let err = t.save(&dir.ckpt()).unwrap_err();
     assert!(matches!(err, OjasError::Poisoned), "{err:?}");
@@ -485,8 +554,14 @@ fn a_poisoned_trainer_refuses_to_save_and_keeps_the_last_checkpoint() {
     let other = dir.path.join("other");
     assert!(matches!(t.save(&other), Err(OjasError::Poisoned)));
     assert!(!other.exists());
-    let resumed =
-        Trainer::resume_from(exact(1 << 30), &dir.ckpt(), reopen(&tmp), config()).unwrap();
+    let resumed = resume_gpt_trainer(
+        exact(1 << 30),
+        &dir.ckpt(),
+        reopen(&tmp),
+        provider_config(),
+        config(),
+    )
+    .unwrap();
     assert_eq!(resumed.step_count(), 1);
 }
 
@@ -494,8 +569,16 @@ fn a_poisoned_trainer_refuses_to_save_and_keeps_the_last_checkpoint() {
 fn dropping_a_trainer_adds_no_wait() {
     let (_tmp, bin) = token_bin(20_000, 256);
     let probe = Probe::new(exact(1 << 30));
-    let mut t = Trainer::new(&probe, ModelSpec::tiny(), &host_params(5), bin, config()).unwrap();
-    t.step().unwrap();
+    let mut t = gpt_trainer(
+        &probe,
+        ModelSpec::tiny(),
+        &host_params(5),
+        bin,
+        provider_config(),
+        config(),
+    )
+    .unwrap();
+    t.step_sampled().unwrap();
     let syncs = probe.count("sync");
     let downloads = probe.count("download");
     drop(t);
@@ -576,26 +659,30 @@ fn a_different_config_or_tokenizer_is_refused_and_git_sha_is_not_compared() {
     let base = config();
     for cfg in [
         TrainConfig {
-            data_seed: 1338,
-            ..base
+            seed: 1338,
+            ..base.clone()
         },
-        TrainConfig { accum: 1, ..base },
         TrainConfig {
-            matrix_lr: 0.02,
-            ..base
+            grad_accum: 1,
+            ..base.clone()
+        },
+        TrainConfig {
+            optimizer: OptimizerRecipe::hybrid(0.02, ojas_model::NANOLAB_ADAM_LR),
+            ..base.clone()
         },
         TrainConfig {
             tokenizer_hash: [8; 32],
-            ..base
+            ..base.clone()
         },
     ] {
         let err = refused(&root.path, &root.ckpt(), &bin, cfg);
         assert!(matches!(err, OjasError::OutOfRange { .. }), "{err:?}");
     }
-    let t = Trainer::resume_from(
+    let t = resume_gpt_trainer(
         exact(1 << 30),
         &root.ckpt(),
         reopen(&bin),
+        provider_config(),
         TrainConfig {
             git_sha: [1; 20],
             ..base
@@ -635,7 +722,14 @@ fn a_truncated_file_is_refused_at_every_cut() {
             );
         }
         fs::write(&path, &whole).unwrap();
-        Trainer::resume_from(exact(1 << 30), &root.ckpt(), reopen(&bin), config()).unwrap();
+        resume_gpt_trainer(
+            exact(1 << 30),
+            &root.ckpt(),
+            reopen(&bin),
+            provider_config(),
+            config(),
+        )
+        .unwrap();
     }
 }
 
@@ -710,16 +804,34 @@ fn a_missing_extra_retyped_or_reshaped_tensor_is_refused() {
 #[test]
 fn a_max_grad_clip_round_trips_through_the_checkpoint_config() {
     let cfg = TrainConfig {
-        grad_clip: f32::MAX,
+        max_grad_norm: f64::from(f32::MAX),
         ..config()
     };
     let root = TempDir::new();
     let (tmp, bin) = token_bin(20_000, 256);
-    let mut t = Trainer::new(exact(1 << 30), ModelSpec::tiny(), &host_params(5), bin, cfg).unwrap();
-    t.step().unwrap();
+    let mut t = gpt_trainer(
+        exact(1 << 30),
+        ModelSpec::tiny(),
+        &host_params(5),
+        bin,
+        provider_config(),
+        cfg.clone(),
+    )
+    .unwrap();
+    t.step_sampled().unwrap();
     t.save(&root.ckpt()).unwrap();
-    let resumed = Trainer::resume_from(exact(1 << 30), &root.ckpt(), reopen(&tmp), cfg).unwrap();
-    assert_eq!(resumed.config().grad_clip.to_bits(), f32::MAX.to_bits());
+    let resumed = resume_gpt_trainer(
+        exact(1 << 30),
+        &root.ckpt(),
+        reopen(&tmp),
+        provider_config(),
+        cfg,
+    )
+    .unwrap();
+    assert_eq!(
+        (resumed.config().max_grad_norm as f32).to_bits(),
+        f32::MAX.to_bits()
+    );
     assert_eq!(resumed.run_id(), t.run_id());
     assert_eq!(snapshot(&resumed), snapshot(&t));
 }
@@ -837,7 +949,7 @@ fn metadata_that_is_not_exactly_the_documented_set_is_refused() {
                 let path = d.join(STATE_FILE);
                 let mut state = read_checkpoint(&path).unwrap();
                 state.rng_state = SamplerRngState {
-                    seed: config().data_seed + 1,
+                    seed: config().seed + 1,
                 }
                 .encode()
                 .to_vec();
@@ -911,7 +1023,14 @@ fn symlinks_are_refused_for_the_directory_and_its_files() {
         fs::remove_file(root.ckpt().join(file)).unwrap();
         fs::rename(&real, root.ckpt().join(file)).unwrap();
     }
-    Trainer::resume_from(exact(1 << 30), &root.ckpt(), reopen(&bin), config()).unwrap();
+    resume_gpt_trainer(
+        exact(1 << 30),
+        &root.ckpt(),
+        reopen(&bin),
+        provider_config(),
+        config(),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -919,12 +1038,26 @@ fn a_crash_between_the_two_renames_is_recovered() {
     let root = TempDir::new();
     let (bin, _) = saved(&root.ckpt(), 5, 3);
     let want = snapshot(
-        &Trainer::resume_from(exact(1 << 30), &root.ckpt(), reopen(&bin), config()).unwrap(),
+        &resume_gpt_trainer(
+            exact(1 << 30),
+            &root.ckpt(),
+            reopen(&bin),
+            provider_config(),
+            config(),
+        )
+        .unwrap(),
     );
     // The first rename moved the old directory aside; the second never ran.
     let backup = root.path.join(".ckpt.4242.7.old");
     fs::rename(root.ckpt(), &backup).unwrap();
-    let t = Trainer::resume_from(exact(1 << 30), &root.ckpt(), reopen(&bin), config()).unwrap();
+    let t = resume_gpt_trainer(
+        exact(1 << 30),
+        &root.ckpt(),
+        reopen(&bin),
+        provider_config(),
+        config(),
+    )
+    .unwrap();
     assert_eq!(snapshot(&t), want);
     assert!(
         !backup.exists() && root.ckpt().is_dir(),
@@ -935,7 +1068,14 @@ fn a_crash_between_the_two_renames_is_recovered() {
     let stage = root.path.join(".ckpt.4242.9.stage");
     fs::create_dir(&stage).unwrap();
     fs::write(stage.join(MODEL_FILE), b"partial").unwrap();
-    let t = Trainer::resume_from(exact(1 << 30), &root.ckpt(), reopen(&bin), config()).unwrap();
+    let t = resume_gpt_trainer(
+        exact(1 << 30),
+        &root.ckpt(),
+        reopen(&bin),
+        provider_config(),
+        config(),
+    )
+    .unwrap();
     assert_eq!(snapshot(&t), want);
     assert!(!stage.exists());
 
@@ -958,10 +1098,24 @@ fn a_missing_directory_is_refused() {
 fn a_resumed_run_saves_and_resumes_again() {
     let root = TempDir::new();
     let (bin, run) = saved(&root.ckpt(), 5, 2);
-    let mut t = Trainer::resume_from(exact(1 << 30), &root.ckpt(), reopen(&bin), config()).unwrap();
-    t.step().unwrap();
+    let mut t = resume_gpt_trainer(
+        exact(1 << 30),
+        &root.ckpt(),
+        reopen(&bin),
+        provider_config(),
+        config(),
+    )
+    .unwrap();
+    t.step_sampled().unwrap();
     t.save(&root.ckpt()).unwrap();
-    let again = Trainer::resume_from(exact(1 << 30), &root.ckpt(), reopen(&bin), config()).unwrap();
+    let again = resume_gpt_trainer(
+        exact(1 << 30),
+        &root.ckpt(),
+        reopen(&bin),
+        provider_config(),
+        config(),
+    )
+    .unwrap();
     assert_eq!(again.run_id(), run);
     assert_eq!(snapshot(&again), snapshot(&t));
 }

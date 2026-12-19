@@ -434,7 +434,7 @@ Per-crate counts are from the run of <!--count:crates.date-->2026-12-05<!--/coun
 
 | Crate | Purpose | Key Symbols | Tests Run |
 | :--- | :--- | :--- | :--- |
-| [`ojas`](ojas) | Curated umbrella facade & unified prelude | `ojas::prelude::*`, `ojas::nn`, `GptTrainConfig`, `StepLoopTrainConfig`, opt-in GPU features (`wgpu`, `metal`, `hip`) | see `cargo test -p ojas` |
+| [`ojas`](ojas) | Curated umbrella facade & unified prelude | `ojas::prelude::*`, `ojas::nn`, `Trainer`, `TrainConfig`, `LrSchedule`, opt-in GPU features (`wgpu`, `metal`, `hip`) | see `cargo test -p ojas` |
 | [`ojas-core`](ojas-core) | Core tensor engine & invariants | `Tensor` (host & device, typed host storage), `Backend` (`optimizer_scratch_bytes`), `Numerics`, `Budget` (`peak_bytes`, `reset_peak`, `check_room`), `DType`, `OjasError`, `shapes` validators | <!--count:crate.ojas-core-->356 passed, 6 ignored<!--/count--> |
 | [`ojas-cpu`](ojas-cpu) | High-performance CPU backend | `CpuBackend`, `with_threads`, `with_numerics`, packed GEMM, Accelerate BLAS, cosine and WSD schedules, pointwise parallel, budget scratch & pool stress | <!--count:crate.ojas-cpu-->634 passed, 19 ignored<!--/count--> |
 | [`ojas-simd`](ojas-simd) | SIMD GEMM & NEON vector kernels | NEON GEMM, AVX2, `sgemm_accelerate`, `gather_embedding_rows`, `split_nanolab_head_pairs_append`, token bands, vDSP, vForce | <!--count:crate.ojas-simd-->61 passed<!--/count--> |

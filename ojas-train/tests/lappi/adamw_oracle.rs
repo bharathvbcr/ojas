@@ -10,9 +10,9 @@
 mod common;
 
 use ojas_io::json::JsonValue;
-use ojas_train::lappi::adamw::{adamw_update, Moments};
-use ojas_train::lappi::recipe;
-use ojas_train::lappi::step::AdamWConfig;
+use ojas_train::adamw::{adamw_update, Moments};
+use ojas_train::recipe;
+use ojas_train::step::AdamWConfig;
 
 fn as_f32(v: &JsonValue) -> Vec<f32> {
     common::fhex_list(v).into_iter().map(|x| x as f32).collect()

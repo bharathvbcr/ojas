@@ -2,8 +2,8 @@
 //! (5.8e20 at beta2 = 0.999, 1.8e20 at 0.99; it once said 1.8e20 at 0.999). This measures the real
 //! threshold of `adamw_check` (and so of `adamw_update`) and prints it.
 
-use ojas_train::lappi::adamw::{adamw_check, Moments};
-use ojas_train::lappi::step::AdamWConfig;
+use ojas_train::adamw::{adamw_check, Moments};
+use ojas_train::step::AdamWConfig;
 
 fn refused(g: f32, beta2: f64) -> bool {
     let h = AdamWConfig {

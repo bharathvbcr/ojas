@@ -3,7 +3,7 @@
 //!
 //! [`WindowBatch`] is one micro-batch (one sequence): the ids the model is fed and the id each of
 //! the first `targets.len()` positions must predict. [`NextToken`] plans it for
-//! [`super::trainer::train`]: the provider's row loss is scaled by `1 / (rows * accum)` so that the
+//! [`super::trainer::Trainer::train`]: the provider's row loss is scaled by `1 / (rows * accum)` so that the
 //! `accum` micro-batches of one accumulation group, whose gradients the loop *sums*, add up to
 //! the gradient of the mean over all their rows; the loss a micro-batch *reports* is its own mean
 //! (`sum / rows`), so the group's loss (the plain mean of its micro-batches') is the per-token mean

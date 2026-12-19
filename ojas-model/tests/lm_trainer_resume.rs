@@ -14,13 +14,13 @@ use ojas_io::sha256::open_sha256_hex;
 use ojas_model::qwen35::adapters::BaseIdentity;
 use ojas_model::qwen35::lm_objective::{NextToken, WindowBatch};
 use ojas_model::qwen35::{DeviceHooks, LoraInit, OpenConfig, TapeStepProvider};
-use ojas_train::lappi::recipe::OptimizerRecipe;
-use ojas_train::lappi::run_control::{MonotonicClock, WallClockCap};
-use ojas_train::lappi::schedule::LrSchedule;
-use ojas_train::lappi::step::StepProvider;
-use ojas_train::lappi::trainer::{
-    train, train_with_after_step, CheckpointPolicy, Hooks, LappiTrainConfig, ResumeState,
-    TableRule, TrainError, TrainResult,
+use ojas_train::recipe::OptimizerRecipe;
+use ojas_train::run_control::{MonotonicClock, WallClockCap};
+use ojas_train::schedule::LrSchedule;
+use ojas_train::step::StepProvider;
+use ojas_train::trainer::{
+    CheckpointPolicy, Hooks, NonFinitePolicy, ResumeState, TableRule, TrainConfig, TrainError,
+    TrainResult, Trainer,
 };
 use qwen35_common::lora::*;
 use qwen35_common::*;
@@ -75,16 +75,12 @@ fn open() -> P {
     .unwrap()
 }
 
-fn config_for(dir: &Path) -> LappiTrainConfig {
-    LappiTrainConfig {
+fn config_for(dir: &Path) -> TrainConfig {
+    TrainConfig {
         schedule: LrSchedule::new(5e-3, STEPS, 2, 5e-4).unwrap(),
         cap: WallClockCap::new(3600.0).unwrap(),
         grad_accum: ACCUM,
-        optimizer: OptimizerRecipe {
-            lr: 5e-3,
-            beta2: 0.999,
-            lower_layers: None,
-        },
+        optimizer: OptimizerRecipe::adamw(5e-3),
         max_grad_norm: 1.0,
         epoch: 0,
         epochs: 1,
@@ -94,6 +90,9 @@ fn config_for(dir: &Path) -> LappiTrainConfig {
             every: CKPT_EVERY,
         }),
         eta: None,
+        on_nonfinite: NonFinitePolicy::Abort,
+        tokenizer_hash: [0; 32],
+        git_sha: [0; 20],
     }
 }
 
@@ -110,18 +109,17 @@ fn batches(n: u64) -> Vec<Result<WindowBatch, TrainError>> {
 }
 
 fn run(p: &mut P, dir: &Path, n_batches: u64, resume: Option<ResumeState>) -> TrainResult {
-    train(
-        p,
-        &mut NextToken::new(ACCUM)
-            .unwrap()
-            .with_shard_digest("a".repeat(64)),
-        batches(n_batches),
-        &config_for(dir),
-        &MonotonicClock::new(),
-        resume,
-        &mut Hooks::default(),
-    )
-    .expect("train")
+    Trainer::new(p, config_for(dir))
+        .train(
+            &mut NextToken::new(ACCUM)
+                .unwrap()
+                .with_shard_digest("a".repeat(64)),
+            batches(n_batches),
+            &MonotonicClock::new(),
+            resume,
+            &mut Hooks::default(),
+        )
+        .expect("train")
 }
 
 fn bits(v: &[Vec<f32>]) -> Vec<Vec<u32>> {
@@ -233,21 +231,23 @@ fn the_moments_survive_a_checkpoint_round_trip_through_the_provider() {
     let mut hooked = 0u32;
     let cfg = config_for(&t.0);
     // Resuming only to the checkpoint's own step takes no step; the loaded state is what is read.
-    let r2 = train_with_after_step(
+    let r2 = Trainer::new(
         &mut q,
+        TrainConfig {
+            checkpoint: None,
+            ..cfg
+        },
+    )
+    .train_with_after_step(
         &mut NextToken::new(ACCUM)
             .unwrap()
             .with_shard_digest("a".repeat(64)),
         batches(STEPS * u64::from(ACCUM)),
-        &LappiTrainConfig {
-            checkpoint: None,
-            ..cfg
-        },
         TableRule::Full,
         &MonotonicClock::new(),
         Some(state),
         &mut Hooks::default(),
-        &mut |_: &mut P, _| {
+        &mut |_: &mut &mut P, _| {
             hooked += 1;
             Err(TrainError::Refused(
                 "stop after the first resumed step".into(),
@@ -261,18 +261,20 @@ fn the_moments_survive_a_checkpoint_round_trip_through_the_provider() {
     // checkpoint to the same point without the hook and compare the post-step state.
     let mut u = open();
     let state2 = ResumeState::read(r.final_checkpoint.as_ref().unwrap()).unwrap();
-    let r3 = train(
+    let r3 = Trainer::new(
         &mut u,
+        TrainConfig {
+            checkpoint: None,
+            ..config_for(&t.0)
+        },
+    )
+    .train(
         &mut NextToken::new(ACCUM)
             .unwrap()
             .with_shard_digest("a".repeat(64)),
         batches(STEPS * u64::from(ACCUM))
             .into_iter()
             .take((CKPT_EVERY as usize + 1) * ACCUM as usize),
-        &LappiTrainConfig {
-            checkpoint: None,
-            ..config_for(&t.0)
-        },
         &MonotonicClock::new(),
         Some(state2),
         &mut Hooks::default(),
