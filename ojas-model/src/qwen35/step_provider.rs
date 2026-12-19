@@ -33,15 +33,18 @@
 //! (`Rows(n)`); [`TapeStepProvider::row_fits`] lists every dry run. One sequence, and every
 //! sequence under `Off`, is the per-row path unchanged.
 //!
-//! The backward has one root. Rows alone: the mean cross-entropy seeded with
+//! Rows alone with one sequence: the mean cross-entropy seeded with
 //! `scale * rows` ([`ojas_autograd::Tape::backward_seeded`]), so the bank gets
-//! `scale` times the gradient of the sum. An outside loss alone (the span
-//! head): `linear(reshape(H, [1, n d]), frozen(reshape(dh, [1, n d])))`, a dot
-//! product whose gradient at `H` is exactly `dh`, which the provider does not
-//! scale. Both: `scale_constant * ce_mean + that dot product`, one backward,
-//! no change to the autograd core; the combined arm still refuses every scale
-//! the rows-only seed would (a subnormal one included), by running the tape's
-//! own seed check before its backward. Scale 0 takes the value from
+//! `scale` times the gradient of the sum. An outside loss alone (D17 or the
+//! span head): the gathered hidden tensor `hv` `[m, d]` is seeded directly with
+//! the caller's `f32` gradient `dh` via [`ojas_autograd::Tape::backward_with_grad`]
+//! (preserving full 23-bit `f32` mantissa precision across CPU, Metal, and CUDA
+//! without routing `dh` through a synthetic `tape.linear` GEMM). Both (or
+//! multiple rows): [`ojas_autograd::Tape::backward_with_grads`] seeds each CE
+//! root with its `f32` scale and `hv` directly with `dh` in one backward pass;
+//! the combined arm still refuses every scale the rows-only seed would (a
+//! subnormal one included), by running the tape's own seed check before its
+//! backward. Scale 0 takes the value from
 //! [`ojas_autograd::Tape::linear_cross_entropy_value`] (no node, no `[V, d]`
 //! gradient), and with no outside loss runs no backward at all: the bank gets
 //! zero markers ([`AdapterBank::accumulate_zero`]: no tensor is allocated, so a
@@ -143,7 +146,7 @@ use ojas_data::CounterRng;
 use ojas_io::sha256::HashedFile;
 use ojas_train::lappi::step::{
     accumulate_rows, check_batch, check_batch_request, check_per_entry, AdapterMode, BankMode,
-    CheckpointContext, HiddenGrad, PackedSequenceJob, ParamSpec, PreferencePairJob,
+    CheckpointContext, ForwardScore, HiddenGrad, PackedSequenceJob, ParamSpec, PreferencePairJob,
     PreferencePairReport, RowBatch, RowTargets, SequenceJob, StepError, StepProvider, StorageDtype,
 };
 
@@ -825,7 +828,8 @@ fn run_score_forward<K: Backend>(
     seq: &Seq<'_>,
     job: &SequenceJob<'_>,
     adapters: AdapterMode,
-) -> Result<f64, Fail> {
+    extract_hidden: bool,
+) -> Result<ForwardScore, Fail> {
     let spec = seq.spec;
     let d = spec.hidden;
     let budget = backend.budget().clone();
@@ -896,10 +900,16 @@ fn run_score_forward<K: Backend>(
         seq.activations,
     )?;
 
-    let value = if job.rows.positions.is_empty() {
-        0.0
+    let need_rows = !job.rows.positions.is_empty();
+    let need_hidden = extract_hidden && !job.hidden_at.is_empty();
+    let table = if need_rows || need_hidden {
+        Some(tape.reshape(h, &[t, d])?)
     } else {
-        let table = tape.reshape(h, &[t, d])?;
+        None
+    };
+
+    let loss_sum = if need_rows {
+        let table = table.expect("table allocated when need_rows is true");
         let n = job.rows.positions.len();
         let x = gather(&mut tape, table, job.rows.positions, &budget)?;
         let targets = Tensor::from_u32(job.rows.targets, &[n], &budget)?;
@@ -907,11 +917,29 @@ fn run_score_forward<K: Backend>(
         let loss = tape.linear_cross_entropy_value(x, lm_head, &targets, None, seq.chunk)?;
         let firsts = scalars(backend, &[&loss])?;
         f64::from(firsts[0]) * n as f64
+    } else {
+        0.0
+    };
+
+    let hidden = if need_hidden {
+        let table = table.expect("table allocated when need_hidden is true");
+        let hv = gather(&mut tape, table, job.hidden_at, &budget)?;
+        backend.sync()?;
+        let (mut collected, _) = ojas_core::lend(
+            backend,
+            &[tape.value(hv)?],
+            CollectF32(Vec::with_capacity(1)),
+        )?;
+        collected.0.pop().ok_or_else(|| {
+            contract("lend returned no hidden window for forward hidden extraction")
+        })?
+    } else {
+        Vec::new()
     };
 
     backend.sync()?;
     drop(tape);
-    Ok(value)
+    Ok(ForwardScore { loss_sum, hidden })
 }
 
 /// Device-resident `[1]` completion log-probability sum without `backend.sync()`
@@ -1108,11 +1136,11 @@ impl<'a, 'b> PassMode<'a, 'b> {
 /// root.
 ///
 /// One job (or a packed job) is the per-row step exactly: its CE seeds the
-/// backward (`backward_seeded`), or the outside loss's dot product is the root,
-/// or the two are combined as `seed * ce + dot`. With several unpacked jobs
-/// each row keeps its own CE (so its own value) and the root is
-/// `sum_r seed_r * ce_r` plus one dot product over every row's outside
-/// positions; each CE still receives exactly its row's seed. The weight
+/// backward (`backward_seeded`), or the outside loss seeds `hv` directly in
+/// `f32` (`backward_with_grad`), or both are seeded together in one backward
+/// pass (`backward_with_grads`). With several unpacked jobs each row keeps its
+/// own CE (so its own value) and each CE root receives its row's `f32` seed
+/// alongside the direct `f32` external gradient `dh` at `hv`. The weight
 /// gradients the backward leaves are sums over the pass's `n_rows * t`
 /// positions in the backend's own fixed order.
 fn run_pass<K: Backend>(
@@ -1261,7 +1289,7 @@ fn run_pass<K: Backend>(
             hidden_at.iter().map(move |&p| base + p)
         })
         .collect();
-    let ext: Option<Var> = if hidden_flat.is_empty() {
+    let ext: Option<(Var, Tensor)> = if hidden_flat.is_empty() {
         None
     } else {
         let callback = external.ok_or_else(|| {
@@ -1293,10 +1321,8 @@ fn run_pass<K: Backend>(
             ))
             .into());
         }
-        let dh = Tensor::from_f32(&dh, &[1, m * d], &budget)?;
-        let w = tape.frozen_leaf(dh)?;
-        let x = tape.reshape(hv, &[1, m * d])?;
-        Some(tape.linear(x, w)?)
+        let dh = Tensor::from_f32(&dh, &[m, d], &budget)?;
+        Some((hv, dh))
     };
 
     let backward = match (ces.as_slice(), ext) {
@@ -1309,25 +1335,22 @@ fn run_pass<K: Backend>(
             }
             true
         }
-        ([], Some(e)) => {
-            tape.backward(e)?;
+        ([], Some((hv, dh))) => {
+            tape.backward_with_grad(hv, dh)?;
             true
         }
-        (terms, e) => {
-            let mut root: Option<Var> = e;
+        (terms, ext) => {
+            let mut roots: Vec<(Var, Tensor)> =
+                Vec::with_capacity(terms.len() + usize::from(ext.is_some()));
             for &(c, seed) in terms {
                 refuse_unseedable_signed(backend, seed, &budget)?;
-                let k = tape.frozen_leaf(Tensor::from_f32(&[seed], &[1, 1], &budget)?)?;
-                let c = tape.reshape(c, &[1, 1])?;
-                let scaled = tape.mul(k, c)?;
-                root = Some(match root {
-                    // One row: `seed * ce + dot`, the per-row combined arm's order.
-                    Some(r) => tape.add(scaled, r)?,
-                    None => scaled,
-                });
+                let shape = tape.value(c)?.shape().to_vec();
+                roots.push((c, Tensor::from_f32(&[seed], &shape, &budget)?));
             }
-            let root = root.ok_or_else(|| contract("a combined root with no term"))?;
-            tape.backward(root)?;
+            if let Some((hv, dh)) = ext {
+                roots.push((hv, dh));
+            }
+            tape.backward_with_grads(roots)?;
             true
         }
     };
@@ -2546,6 +2569,40 @@ impl<B: Backend> TapeStepProvider<B> {
         self.pass_cap = Some(cap_bytes.saturating_sub(external_live_bytes));
         Ok(plan)
     }
+
+    fn score_forward_inner(
+        &mut self,
+        job: &SequenceJob<'_>,
+        adapters: AdapterMode,
+        extract_hidden: bool,
+    ) -> Result<ForwardScore, StepError> {
+        if adapters == AdapterMode::Disabled && matches!(self.trainable, Trainable::Full { .. }) {
+            return Err(StepError::Unsupported(
+                "adapter-disabled forward scoring requires Trainable::Lora; Trainable::Full has \
+                 no separate adapters to toggle"
+                    .into(),
+            ));
+        }
+        if let StepExecutionPolicy::GraphCapture(_) = self.execution_policy {
+            return Err(StepError::Unsupported(
+                "forward-only scoring is not supported under StepExecutionPolicy::GraphCapture; \
+                 select StepExecutionPolicy::Eager"
+                    .into(),
+            ));
+        }
+        self.require_ready()?;
+        job.validate(self.spec.vocab)?;
+        check_config_limits(&self.spec, job)?;
+        if job.tokens.len() > self.widest {
+            return Err(contract(format!(
+                "a sequence of {} tokens is wider than the {} the tables were built for",
+                job.tokens.len(),
+                self.widest
+            )));
+        }
+        run_score_forward(&self.backend, &self.seq(), job, adapters, extract_hidden)
+            .map_err(Fail::into_step)
+    }
 }
 
 /// One AdamW entry per leaf, each with its entry's learning rate and weight
@@ -2702,37 +2759,16 @@ impl<B: Backend> StepProvider for TapeStepProvider<B> {
         job: &SequenceJob<'_>,
         adapters: AdapterMode,
     ) -> Result<f64, StepError> {
-        if adapters == AdapterMode::Disabled && matches!(self.trainable, Trainable::Full { .. }) {
-            return Err(StepError::Unsupported(
-                "adapter-disabled forward scoring requires Trainable::Lora; Trainable::Full has \
-                 no separate adapters to toggle"
-                    .into(),
-            ));
-        }
-        if let StepExecutionPolicy::GraphCapture(_) = self.execution_policy {
-            return Err(StepError::Unsupported(
-                "forward-only scoring is not supported under StepExecutionPolicy::GraphCapture; \
-                 select StepExecutionPolicy::Eager"
-                    .into(),
-            ));
-        }
-        self.require_ready()?;
-        job.validate(self.spec.vocab)?;
-        if !job.hidden_at.is_empty() {
-            return Err(contract(
-                "score_forward does not accept hidden_at positions; use accumulate for outside \
-                 losses",
-            ));
-        }
-        check_config_limits(&self.spec, job)?;
-        if job.tokens.len() > self.widest {
-            return Err(contract(format!(
-                "a sequence of {} tokens is wider than the {} the tables were built for",
-                job.tokens.len(),
-                self.widest
-            )));
-        }
-        run_score_forward(&self.backend, &self.seq(), job, adapters).map_err(Fail::into_step)
+        self.score_forward_inner(job, adapters, false)
+            .map(|out| out.loss_sum)
+    }
+
+    fn score_forward_hidden(
+        &mut self,
+        job: &SequenceJob<'_>,
+        adapters: AdapterMode,
+    ) -> Result<ForwardScore, StepError> {
+        self.score_forward_inner(job, adapters, true)
     }
 
     fn accumulate_signed(
