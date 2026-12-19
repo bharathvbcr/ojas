@@ -771,6 +771,8 @@ pub(crate) enum RopeMode {
     Same,
     /// x is `[batch, time, heads, dim]`, cos/sin are `[time, dim]`.
     TimeDim { time: u32, heads: u32 },
+    /// x is `[batch, time, heads, dim]`, cos/sin are `[batch, time, dim]`.
+    BatchTimeDim { time: u32, heads: u32 },
     /// Interleaved pairs (`2i`, `2i + 1`) over `[batch, time, heads, dim]`
     /// with cos/sin `[time, dim / 2]`; `rotary == dim`.
     Interleaved { time: u32, heads: u32 },
@@ -1631,6 +1633,15 @@ pub(crate) enum Cmd {
         x: Arg,
         gy: Arg,
     },
+    Swiglu {
+        gate: Arg,
+        up: Arg,
+    },
+    SwigluBwd {
+        gate: Arg,
+        up: Arg,
+        gy: Arg,
+    },
     Sigmoid {
         x: Arg,
     },
@@ -1684,6 +1695,14 @@ pub(crate) enum Cmd {
         /// Targets neither ignored nor out of range, counted on the host.
         valid: u32,
         grad: bool,
+    },
+    SeqLogProbs {
+        logits: Arg,
+        targets: Arg,
+        grad_output: Option<Arg>,
+        rows: u32,
+        vocab: u32,
+        ignore: Option<u32>,
     },
     /// Checks every gradient, waits, reports a pending fault (this
     /// command's included), and otherwise returns the global L2 norm.

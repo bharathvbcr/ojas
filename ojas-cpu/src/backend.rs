@@ -85,7 +85,7 @@ use crate::optim::{
 use crate::pointwise::{
     add_backward, add_forward, ce_input, cross_entropy_grad, embedding_backward, embedding_forward,
     embedding_forward_bf16, gate_backward, gate_forward, mul_backward, mul_forward, silu_backward,
-    silu_forward, value_residual_backward, value_residual_forward,
+    silu_forward, swiglu_backward, swiglu_forward, value_residual_backward, value_residual_forward,
 };
 use crate::pool::{Exec, Pool};
 use crate::spatial::{
@@ -1750,6 +1750,67 @@ impl BackendFloat for CpuBackend {
             output.shape(),
         )
     }
+
+    fn softplus_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "softplus_forward";
+        ojas_core::shapes::softplus_forward_dims(input)?;
+        let [x] = f32_operands(OP, self.exec(), [input])?;
+        crate::math_ops::softplus_forward(OP, &self.budget, self.exec(), x, input.shape())
+    }
+
+    fn softplus_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "softplus_backward";
+        ojas_core::shapes::softplus_backward_dims(input, grad_output)?;
+        let [x, gy] = f32_operands(OP, self.exec(), [input, grad_output])?;
+        crate::math_ops::softplus_backward(OP, &self.budget, self.exec(), x, gy, input.shape())
+    }
+
+    fn sequence_log_probs_forward(
+        &self,
+        logits: &Tensor,
+        targets: &Tensor,
+        ignore_index: Option<u32>,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "sequence_log_probs_forward";
+        let dims = ojas_core::shapes::sequence_log_probs_forward_dims(logits, targets)?;
+        let [x] = f32_operands(OP, self.exec(), [logits])?;
+        let t = u32_values(OP, targets)?;
+        crate::math_ops::sequence_log_probs_forward(
+            OP,
+            &self.budget,
+            self.exec(),
+            x,
+            t,
+            ignore_index,
+            dims,
+            targets.shape(),
+        )
+    }
+
+    fn sequence_log_probs_backward(
+        &self,
+        logits: &Tensor,
+        targets: &Tensor,
+        grad_output: &Tensor,
+        ignore_index: Option<u32>,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "sequence_log_probs_backward";
+        let dims =
+            ojas_core::shapes::sequence_log_probs_backward_dims(logits, targets, grad_output)?;
+        let [x, gy] = f32_operands(OP, self.exec(), [logits, grad_output])?;
+        let t = u32_values(OP, targets)?;
+        crate::math_ops::sequence_log_probs_backward(
+            OP,
+            &self.budget,
+            self.exec(),
+            x,
+            t,
+            gy,
+            ignore_index,
+            dims,
+            logits.shape(),
+        )
+    }
 }
 
 impl BackendInt for CpuBackend {}
@@ -2296,6 +2357,40 @@ impl BackendModule for CpuBackend {
                 })
             }
         }
+    }
+
+    fn swiglu_forward(&self, gate: &Tensor, up: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "swiglu_forward";
+        ojas_core::shapes::swiglu_forward_dims(gate, up)?;
+        let exec = self.exec();
+        if gate.dtype() == DType::Bf16 {
+            return crate::bf16_ops::swiglu_forward_bf16(OP, &self.budget, exec, gate, up);
+        }
+        let [g, u] = f32_operands(OP, exec, [gate, up])?;
+        swiglu_forward(OP, &self.budget, exec, g, u, gate.shape())
+    }
+
+    fn swiglu_backward(
+        &self,
+        gate: &Tensor,
+        up: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        const OP: &str = "swiglu_backward";
+        ojas_core::shapes::swiglu_backward_dims(gate, up, grad_output)?;
+        let exec = self.exec();
+        if gate.dtype() == DType::Bf16 {
+            return crate::bf16_ops::swiglu_backward_bf16(
+                OP,
+                &self.budget,
+                exec,
+                gate,
+                up,
+                grad_output,
+            );
+        }
+        let [g, u, dy] = f32_operands(OP, exec, [gate, up, grad_output])?;
+        swiglu_backward(OP, &self.budget, exec, g, u, dy, gate.shape())
     }
 
     fn causal_conv1d_silu_forward(

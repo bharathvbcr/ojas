@@ -13,8 +13,8 @@ use ojas_core::shapes::{
     log_backward_dims, log_forward_dims, log_sigmoid_backward_dims, log_sigmoid_forward_dims,
     log_softmax_backward_dims, log_softmax_forward_dims, mse_loss_backward_dims,
     mse_loss_forward_dims, nll_loss_backward_dims, nll_loss_forward_dims, pow_backward_dims,
-    pow_forward_dims, sqrt_backward_dims, sqrt_forward_dims, strided_unary_dims, sub_backward_dims,
-    sub_forward_dims,
+    pow_forward_dims, softplus_backward_dims, softplus_forward_dims, sqrt_backward_dims,
+    sqrt_forward_dims, strided_unary_dims, sub_backward_dims, sub_forward_dims,
 };
 use ojas_core::{mix_seed_stream, BceOpts, DType, LossReduction, OjasError, Tensor};
 use ojas_kernels::WgslModule;
@@ -25,7 +25,8 @@ use super::{
     bind, k, shape, u, Kernel, Op, WgpuBackend, BCE_B, BCE_F, BCE_OPTS_B, BCE_OPTS_F, BWL_B, BWL_F,
     BWL_OPTS_B, BWL_OPTS_F, DIV_B, DIV_F, DROPOUT_B, DROPOUT_F, EXP_B, EXP_F, HUBER_B, HUBER_F,
     KL_B, KL_F, L1_B, L1_F, LOG_B, LOG_F, LOG_SIGMOID_B, LOG_SIGMOID_F, LOG_SOFTMAX_B,
-    LOG_SOFTMAX_F, MSE_B, MSE_F, NLL_B, NLL_F, POW_B, POW_F, SQRT_B, SQRT_F, SUB_B, SUB_F,
+    LOG_SOFTMAX_F, MSE_B, MSE_F, NLL_B, NLL_F, POW_B, POW_F, SOFTPLUS_B, SOFTPLUS_F, SQRT_B,
+    SQRT_F, SUB_B, SUB_F,
 };
 use crate::context::{Slot::R, Slot::W};
 
@@ -73,6 +74,12 @@ const GEN_LOG_FWD: Kernel = k(WgslModule::GeneratedMath, "gen_log_fwd", &[R(2), 
 const GEN_LOG_BWD: Kernel = k(
     WgslModule::GeneratedMath,
     "gen_log_bwd",
+    &[R(2), R(3), W(5)],
+);
+const GEN_SOFTPLUS_FWD: Kernel = k(WgslModule::GeneratedMath, "gen_softplus_fwd", &[R(2), W(5)]);
+const GEN_SOFTPLUS_BWD: Kernel = k(
+    WgslModule::GeneratedMath,
+    "gen_softplus_bwd",
     &[R(2), R(3), W(5)],
 );
 const GEN_DROPOUT_FWD: Kernel = k(
@@ -517,6 +524,27 @@ impl WgpuBackend {
         let xv = self.placed(op, input)?;
         let gv = self.placed(op, grad_output)?;
         let mut out = self.pointwise(op, &GEN_LOG_BWD, &[&xv, &gv], 1, &[])?;
+        out.pop().ok_or_else(|| shape(op, "no output"))
+    }
+
+    pub(super) fn softplus_forward_impl(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        let op = SOFTPLUS_F;
+        softplus_forward_dims(input)?;
+        let xv = self.placed(op, input)?;
+        let mut out = self.pointwise(op, &GEN_SOFTPLUS_FWD, &[&xv], 1, &[])?;
+        out.pop().ok_or_else(|| shape(op, "no output"))
+    }
+
+    pub(super) fn softplus_backward_impl(
+        &self,
+        input: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        let op = SOFTPLUS_B;
+        softplus_backward_dims(input, grad_output)?;
+        let xv = self.placed(op, input)?;
+        let gv = self.placed(op, grad_output)?;
+        let mut out = self.pointwise(op, &GEN_SOFTPLUS_BWD, &[&xv, &gv], 1, &[])?;
         out.pop().ok_or_else(|| shape(op, "no output"))
     }
 
