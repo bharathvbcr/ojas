@@ -64,11 +64,10 @@ import (
 )
 
 // SetModelRoot is the directory every relative path is resolved under.
+// It executes through the Gusset worker pool (OP_CONTROL) so it honors ctx
+// cancellation and drains cleanly on Close.
 func SetModelRoot(ctx context.Context, dir string) error {
-	if ctx == nil {
-		return errors.New("ojas: nil context")
-	}
-	return setRoot(dir)
+	return callControlPath(ctx, controlSetModelRoot, dir)
 }
 
 // SetPluginRoot configures the trusted root directory from which dynamic
@@ -77,10 +76,7 @@ func SetModelRoot(ctx context.Context, dir string) error {
 // under this directory with O_NOFOLLOW identity checks; absolute paths,
 // parent traversals (..), and symlinks are refused.
 func SetPluginRoot(ctx context.Context, dir string) error {
-	if ctx == nil {
-		return errors.New("ojas: nil context")
-	}
-	return setPluginRoot(dir)
+	return callControlPath(ctx, controlSetPluginRoot, dir)
 }
 
 // SetCUDAPlugin resolves relPath under SetPluginRoot's directory, verifies its
@@ -90,19 +86,13 @@ func SetPluginRoot(ctx context.Context, dir string) error {
 // activates it for DeviceCUDA sessions. On any path, loader, or ABI mismatch
 // error, no plugin is activated and existing state is left unchanged.
 func SetCUDAPlugin(ctx context.Context, relPath string) error {
-	if ctx == nil {
-		return errors.New("ojas: nil context")
-	}
-	return setCUDAPlugin(relPath)
+	return callControlPath(ctx, controlSetCUDAPlugin, relPath)
 }
 
 // ClearCUDAPlugin deactivates the currently active CUDA plugin so subsequent
 // DeviceCUDA sessions fail closed until a compatible plugin is configured.
 func ClearCUDAPlugin(ctx context.Context) error {
-	if ctx == nil {
-		return errors.New("ojas: nil context")
-	}
-	return clearCUDAPlugin()
+	return callControlEmpty(ctx, controlClearCUDAPlugin)
 }
 
 // Device selectors for LoadOptions.Device.

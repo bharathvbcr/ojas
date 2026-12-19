@@ -7,27 +7,15 @@ package ojas
 #cgo nocallback ojas_engine_init
 #cgo noescape ojas_engine_reset
 #cgo nocallback ojas_engine_reset
-#cgo noescape ojas_set_model_root
-#cgo nocallback ojas_set_model_root
 #cgo noescape ojas_take_last_error
 #cgo nocallback ojas_take_last_error
 #cgo noescape ojas_set_heap_ceiling
 #cgo nocallback ojas_set_heap_ceiling
-#cgo noescape ojas_set_plugin_root
-#cgo nocallback ojas_set_plugin_root
-#cgo noescape ojas_set_cuda_plugin
-#cgo nocallback ojas_set_cuda_plugin
-#cgo noescape ojas_clear_cuda_plugin
-#cgo nocallback ojas_clear_cuda_plugin
 #include <stddef.h>
 #include <stdint.h>
 uint32_t ojas_abi_version(void);
 int ojas_engine_init(void);
 void ojas_engine_reset(void);
-int ojas_set_model_root(const unsigned char *ptr, size_t len);
-int ojas_set_plugin_root(const unsigned char *ptr, size_t len);
-int ojas_set_cuda_plugin(const unsigned char *ptr, size_t len);
-int ojas_clear_cuda_plugin(void);
 size_t ojas_take_last_error(unsigned char *dst, size_t cap);
 uint64_t ojas_set_heap_ceiling(uint64_t bytes);
 */
@@ -52,7 +40,7 @@ import (
 // ojasABIVersion must match OJAS_ABI_VERSION in ojas-capi/src/lib.rs.
 // Bump both whenever an ojas_* C symbol, opcode number, or TLV tag changes.
 // Verified against ojas_abi_version() during package init and engine startup.
-const ojasABIVersion uint32 = 1
+const ojasABIVersion uint32 = 2
 
 // abiVersionFn queries the linked static library's C-ABI version. Replaced in
 // tests to simulate linking a mismatched libgusset.a archive.
@@ -63,26 +51,42 @@ var abiVersionFn = abiVersion
 // (SystemProfile). Opcode 2 (the payload-only Step) and opcode 5 (the
 // former test-only panic opcode) are retired and not reused.
 const (
-	opLoad                   uint32 = 1
-	opGenerate               uint32 = 3
-	opFree                   uint32 = 4
-	opNew                    uint32 = 6
-	opTrainOpen              uint32 = 7
-	opTrainStep              uint32 = 8
-	opSave                   uint32 = 9
-	opResume                 uint32 = 10
-	opTokenizer              uint32 = 11
-	opTokenize               uint32 = 12
-	opSample                 uint32 = 13
-	opInspect                uint32 = 14
-	opSetCeiling             uint32 = 15
-	opSystemProfile          uint32 = 16
-	opDecoderOpen            uint32 = 17
-	opDecoderStep            uint32 = 18
-	opDecoderLen             uint32 = 19
-	opDecoderTrunc           uint32 = 20
-	opDecoderReset           uint32 = 21
-	opDecoderClose           uint32 = 22
+	opLoad            uint32 = 1
+	opGenerate        uint32 = 3
+	opFree            uint32 = 4
+	opNew             uint32 = 6
+	opTrainOpen       uint32 = 7
+	opTrainStep       uint32 = 8
+	opSave            uint32 = 9
+	opResume          uint32 = 10
+	opTokenizer       uint32 = 11
+	opTokenize        uint32 = 12
+	opSample          uint32 = 13
+	opInspect         uint32 = 14
+	opSetCeiling      uint32 = 15
+	opSystemProfile   uint32 = 16
+	opDecoderOpen     uint32 = 17
+	opDecoderStep     uint32 = 18
+	opDecoderLen      uint32 = 19
+	opDecoderTrunc    uint32 = 20
+	opDecoderReset    uint32 = 21
+	opDecoderClose    uint32 = 22
+	opControl         uint32 = 23
+	opDecisionNew     uint32 = 24
+	opDecisionScore   uint32 = 25
+	opDecisionBCEStep uint32 = 26
+	opCalibrateFit    uint32 = 27
+	opCalibrateApply  uint32 = 28
+	opCalibrateReport uint32 = 29
+	opThresholdSolve  uint32 = 30
+	opThresholdEval   uint32 = 31
+	opDPOOpen         uint32 = 32
+	opDPOStep         uint32 = 33
+
+	controlSetModelRoot      uint32 = 1
+	controlSetPluginRoot     uint32 = 2
+	controlSetCUDAPlugin     uint32 = 3
+	controlClearCUDAPlugin   uint32 = 4
 	genLogits                uint32 = 1
 	stepSampled              uint32 = 0
 	stepTokens               uint32 = 1
@@ -187,6 +191,49 @@ const (
 	tagStop        uint32 = 54
 	tagPrompt      uint32 = 55
 	tagCapacity    uint32 = 56
+
+	tagInFeatures    uint32 = 60
+	tagUseBias       uint32 = 61
+	tagDropoutP      uint32 = 62
+	tagWeightDecay   uint32 = 63
+	tagFeatures      uint32 = 64
+	tagLabelsF32     uint32 = 65
+	tagSampleWeights uint32 = 66
+	tagPosWeight     uint32 = 67
+	tagLR            uint32 = 68
+
+	tagCalibratorKind   uint32 = 70
+	tagCalibratorJSON   uint32 = 71
+	tagLogits           uint32 = 72
+	tagProbs            uint32 = 73
+	tagLabelsU32        uint32 = 74
+	tagMaxIters         uint32 = 75
+	tagTol              uint32 = 76
+	tagMinTemp          uint32 = 77
+	tagMaxTemp          uint32 = 78
+	tagDamping          uint32 = 79
+	tagL2Reg            uint32 = 80
+	tagTargetSmoothing  uint32 = 81
+	tagNumBins          uint32 = 82
+	tagBinning          uint32 = 83
+	tagTLow             uint32 = 84
+	tagTHigh            uint32 = 85
+	tagMaxSelectiveRisk uint32 = 86
+	tagMinCoverage      uint32 = 87
+	tagFPCost           uint32 = 88
+	tagFNCost           uint32 = 89
+	tagAbstainCost      uint32 = 90
+	tagMaxCandidates    uint32 = 91
+
+	tagLoraEnabled uint32 = 92
+	tagLoraRank    uint32 = 93
+	tagLoraAlpha   uint32 = 94
+	tagLoraDropout uint32 = 95
+	tagLoraTargets uint32 = 96
+	tagDPOBeta     uint32 = 97
+	tagChosen      uint32 = 98
+	tagRejected    uint32 = 99
+	tagPromptLen   uint32 = 100
 )
 
 // record writes one option record: count u32, then tag u32, len u32, value
@@ -228,6 +275,14 @@ func (r *record) u32s(tag uint32, v []uint32) *record {
 	b := make([]byte, 0, 4*len(v))
 	for _, x := range v {
 		b = binary.LittleEndian.AppendUint32(b, x)
+	}
+	return r.raw(tag, b)
+}
+
+func (r *record) f32s(tag uint32, v []float32) *record {
+	b := make([]byte, 0, 4*len(v))
+	for _, x := range v {
+		b = binary.LittleEndian.AppendUint32(b, math.Float32bits(x))
 	}
 	return r.raw(tag, b)
 }
@@ -533,56 +588,17 @@ func lastCError() string {
 	return string(scratch[:full])
 }
 
-func setRoot(dir string) error {
-	b := []byte(dir)
-	var rc C.int
-	if len(b) > 0 {
-		rc = C.ojas_set_model_root((*C.uchar)(unsafe.Pointer(&b[0])), C.size_t(len(b)))
-	} else {
-		rc = C.ojas_set_model_root(nil, 0)
-	}
-	runtime.KeepAlive(b)
-	if rc == 0 {
-		return nil
-	}
-	return annotateEngineError(errors.New(lastCError()))
+func callControlPath(ctx context.Context, subcmd uint32, path string) error {
+	prefix := binary.LittleEndian.AppendUint32(nil, subcmd)
+	payload := new(record).str(tagPath, path).bytes(prefix)
+	_, err := callEngine(ctx, opControl, payload)
+	return err
 }
 
-func setPluginRoot(dir string) error {
-	b := []byte(dir)
-	var rc C.int
-	if len(b) > 0 {
-		rc = C.ojas_set_plugin_root((*C.uchar)(unsafe.Pointer(&b[0])), C.size_t(len(b)))
-	} else {
-		rc = C.ojas_set_plugin_root(nil, 0)
-	}
-	runtime.KeepAlive(b)
-	if rc == 0 {
-		return nil
-	}
-	return annotateEngineError(errors.New(lastCError()))
-}
-
-func setCUDAPlugin(relPath string) error {
-	b := []byte(relPath)
-	var rc C.int
-	if len(b) > 0 {
-		rc = C.ojas_set_cuda_plugin((*C.uchar)(unsafe.Pointer(&b[0])), C.size_t(len(b)))
-	} else {
-		rc = C.ojas_set_cuda_plugin(nil, 0)
-	}
-	runtime.KeepAlive(b)
-	if rc == 0 {
-		return nil
-	}
-	return annotateEngineError(errors.New(lastCError()))
-}
-
-func clearCUDAPlugin() error {
-	if C.ojas_clear_cuda_plugin() == 0 {
-		return nil
-	}
-	return annotateEngineError(errors.New(lastCError()))
+func callControlEmpty(ctx context.Context, subcmd uint32) error {
+	payload := binary.LittleEndian.AppendUint32(nil, subcmd)
+	_, err := callEngine(ctx, opControl, payload)
+	return err
 }
 
 func callEngine(ctx context.Context, opcode uint32, payload []byte) ([]byte, error) {

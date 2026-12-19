@@ -9,6 +9,8 @@ description = "In-process training and inference opcodes for the Go API."
 
 [dependencies]
 gusset = { package = "gusset", version = "0.0.3", path = "../ffi/gusset/crates/gusset" }
+ojas-autograd = { version = "0.1.0", path = "../ojas-autograd" }
+ojas-calibrate = { version = "0.1.0", path = "../ojas-calibrate" }
 ojas-core = { version = "0.1.0", path = "../ojas-core" }
 ojas-cpu = { version = "0.1.0", path = "../ojas-cpu" }
 ojas-data = { version = "0.1.0", path = "../ojas-data" }
@@ -16,6 +18,8 @@ ojas-device = { version = "0.1.0", path = "../ojas-device" }
 ojas-infer = { version = "0.1.0", path = "../ojas-infer" }
 ojas-io = { version = "0.1.0", path = "../ojas-io" }
 ojas-model = { version = "0.1.0", path = "../ojas-model" }
+ojas-nn = { version = "0.1.0", path = "../ojas-nn" }
+ojas-train = { version = "0.1.0", path = "../ojas-train" }
 ojas-wgpu = { version = "0.1.0", path = "../ojas-wgpu" }
 
 [dev-dependencies]
