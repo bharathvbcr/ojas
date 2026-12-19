@@ -398,18 +398,18 @@ fn emit_bce_opts_fwd_rust(out: &mut String, spec: &KernelSpec, from_logits: bool
         "let x = x0[i]; let t = x1[i];\n\
          if !x.is_finite() || !t.is_finite() { fault = true; }\n\
          let xd = f64::from(x); let td = f64::from(t);\n\
-         let max_neg_x = (-xd).max(0.0);\n\
-         let log_term = max_neg_x + (-xd.abs()).exp().ln_1p();\n\
+         let l1p = (-xd.abs()).exp().ln_1p();\n\
+         let base = if xd >= 0.0 { (1.0 - td) * xd } else { -f64::from(pw_v) * td * xd };\n\
          let log_weight = 1.0 + (f64::from(pw_v) - 1.0) * td;\n\
-         let loss_d = if dom_ok { f64::from(w_v) * ((1.0 - td) * xd + log_weight * log_term) } else { f64::NAN };"
+         let loss_d = if dom_ok { f64::from(w_v) * (base + log_weight * l1p) } else { f64::NAN };"
     } else {
         "let p = x0[i]; let t = x1[i];\n\
          if !p.is_finite() || !t.is_finite() { fault = true; }\n\
-         let pt_ok = dom_ok && (0.0..=1.0).contains(&p) && (0.0..=1.0).contains(&t);\n\
+         if (p.is_finite() && !(0.0..=1.0).contains(&p)) || (t.is_finite() && !(0.0..=1.0).contains(&t)) { dom_ok = false; }\n\
          let td = f64::from(t);\n\
          let term1 = if t == 0.0 || pw_v == 0.0 { 0.0 } else if p == 0.0 { f64::NAN } else { f64::from(pw_v) * td * f64::from(p).ln() };\n\
          let term2 = if t == 1.0 { 0.0 } else if p == 1.0 { f64::NAN } else { (1.0 - td) * (-f64::from(p)).ln_1p() };\n\
-         let loss_d = if pt_ok { -f64::from(w_v) * (term1 + term2) } else { f64::NAN };"
+         let loss_d = if dom_ok { -f64::from(w_v) * (term1 + term2) } else { f64::NAN };"
     };
 
     writeln!(out, "/// Host mirror for `{}`: {}", spec.op_name, spec.doc).unwrap();
@@ -482,11 +482,12 @@ fn emit_bce_opts_bwd_rust(out: &mut String, spec: &KernelSpec, from_logits: bool
     } else {
         "let p = x0[i]; let t = x1[i];\n\
          if !p.is_finite() || !t.is_finite() { fault = true; }\n\
-         let pt_ok = dom_ok && p > 0.0 && p < 1.0 && (0.0..=1.0).contains(&t);\n\
+         if (p.is_finite() && !(0.0..=1.0).contains(&p)) || (t.is_finite() && !(0.0..=1.0).contains(&t)) { dom_ok = false; }\n\
+         let in_open = p > 0.0 && p < 1.0;\n\
          let pd = f64::from(p); let td = f64::from(t);\n\
          let num = (1.0 - td) * pd - f64::from(pw_v) * td * (1.0 - pd);\n\
          let den = pd * (1.0 - pd);\n\
-         let d_i = if pt_ok { num / den } else { f64::NAN };"
+         let d_i = if dom_ok && in_open { num / den } else { f64::NAN };"
     };
 
     writeln!(out, "/// Host mirror for `{}`: {}", spec.op_name, spec.doc).unwrap();
@@ -980,6 +981,10 @@ fn emit_stmt_rust(out: &mut String, stmt: &Stmt, indent: &str) {
         Stmt::CheckFinite(expr) => {
             let e = fmt_expr_rust(expr);
             writeln!(out, "{indent}if !({e}).is_finite() {{ fault = true; }}").unwrap();
+        }
+        Stmt::CheckRange(expr) => {
+            let e = fmt_expr_rust(expr);
+            writeln!(out, "{indent}if !({e}) {{ fault = true; }}").unwrap();
         }
         Stmt::Store {
             buf,
