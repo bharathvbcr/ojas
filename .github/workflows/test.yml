@@ -355,18 +355,6 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          path: code/research/ojas
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          repository: bharathvbcr/gusset
-          ref: ${{ env.GUSSET_REF }}
-          path: code/devtools/gusset
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          repository: bharathvbcr/tessl
-          ref: ${{ env.TESSL_REF }}
-          path: code/research/tessl
       - name: Select the newest Xcode and verify Metal Toolchain
         run: |
           xcode=$(find /Applications -maxdepth 1 -name "Xcode*.app" | sort -V | tail -1)
@@ -388,7 +376,6 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
       - name: Full workspace + ojas-metal GPU test suite (darwin-gpu skip check)
-        working-directory: ${{ env.OJAS }}
         shell: bash
         run: |
           set -euo pipefail
@@ -499,18 +486,6 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          path: code/research/ojas
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          repository: bharathvbcr/gusset
-          ref: ${{ env.GUSSET_REF }}
-          path: code/devtools/gusset
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          repository: bharathvbcr/tessl
-          ref: ${{ env.TESSL_REF }}
-          path: code/research/tessl
       - name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal --component clippy
@@ -534,10 +509,8 @@ jobs:
             exit 1
           fi
       - name: clippy (ojas-hip --features hip)
-        working-directory: ${{ env.OJAS }}
         run: cargo clippy --locked -p ojas-hip --features hip --all-targets -- -D warnings
       - name: test ojas-hip --features hip (HipDevice::open and copy_roundtrip)
-        working-directory: ${{ env.OJAS }}
         run: cargo test --locked --release -p ojas-hip --features hip --no-fail-fast -- --test-threads=1 --nocapture
 
   teardown-rocm-gpu:

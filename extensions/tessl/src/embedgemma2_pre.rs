@@ -87,7 +87,7 @@ use std::path::Path;
 use crate::embedgemma2_audio::{out_mask, AudioInput};
 use crate::embedgemma2_mm::read_config_text;
 use crate::embedgemma2_vision::ImageInput;
-use ojas_io::json::{self, JsonLimits, JsonNumber, JsonValue};
+use crate::io::json::{self, JsonLimits, JsonNumber, JsonValue};
 
 type Json = JsonValue;
 

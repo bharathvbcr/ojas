@@ -97,6 +97,7 @@ use crate::attn_prefill_bf16::{self, AttnProbTile};
 use crate::config_json::{self, field, float};
 use crate::cross_entropy::gather_rows_f32;
 use crate::gemm::{gemm, gemm_nt_f32, use_relaxed_f32, GemmBackend};
+use crate::io::json::JsonValue;
 use crate::loader::Loader;
 use crate::nn::{AttnDims, DecodeScratch};
 use crate::qwen35::{
@@ -110,7 +111,6 @@ use crate::qwen35_q4::{
 use crate::runtime::{BufferKind, GpuRuntime};
 use crate::safetensors::TensorSource;
 use crate::tensor::{DType, GpuBuffer, HostMapping, Tensor};
-use ojas_io::json::JsonValue;
 
 const BACKEND: GemmBackend = GemmBackend::TensorOps;
 
@@ -734,15 +734,6 @@ impl Qwen35Model {
             all.extend([&l.gate, &l.up, &l.down]);
         }
         all.into_iter().filter_map(Weight::q4).map(Q4Weight::nbytes).sum()
-    }
-
-    /// The dtype of the dense embedding (bf16 or f32). A quantized model has no
-    /// dense embedding and answers f32: its callers are the training byte
-    /// bounds, which return `u64::MAX` for a quantized model before using it
-    /// (fail closed: no step "fits"), and the entry points that refuse it first.
-    #[allow(dead_code)]
-    pub(crate) fn table_dtype(&self) -> DType {
-        self.embed.dense().map_or(DType::F32, |t| t.dtype)
     }
 
     /// Whether the weights are MLX 4-bit (no dense tensors to train or write).

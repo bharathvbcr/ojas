@@ -102,6 +102,7 @@ use crate::config_json;
 use crate::dispatch::{dispatch_1d, dispatch_2d_tg, set_gpu_buf, set_u32};
 use crate::embedgemma2_tok::Tokenizer;
 use crate::gemm::{cast_f32_to_bf16_into, gemm, gemm_nt_f32, gemm_small_m, GemmBackend, GemmOperands};
+use crate::io::json::JsonValue;
 use crate::loader::Loader;
 use crate::nn::{
     dispatch_tg_1d, reduce_tptg, require, require_disjoint_writes, rms_norm_bf16, rms_norm_f32,
@@ -113,7 +114,6 @@ use crate::qwen35_model::Precision;
 use crate::runtime::GpuRuntime;
 use crate::safetensors::SafeTensors;
 use crate::tensor::{gpu_copy, DType, GpuBuffer, Tensor};
-use ojas_io::json::JsonValue;
 
 const BACKEND: GemmBackend = GemmBackend::TensorOps;
 
@@ -255,6 +255,7 @@ pub fn encoder_attn_bf16_supports(head_dim: u32) -> bool {
 pub(crate) fn project(operands: GemmOperands, a: &Tensor, w: &Tensor, out: &Tensor) -> Result<(), String> {
     match operands {
         GemmOperands::ExactF32 => gemm(a, w, out, BACKEND),
+        GemmOperands::RelaxedF32 => GemmOperands::RelaxedF32.nn(a, w, out),
         GemmOperands::Bf16 => GemmOperands::Bf16.nn(a, w, out),
     }
 }
@@ -1928,6 +1929,15 @@ impl EmbedGemma2Model {
         let n_layers = cfg.layers.len();
         let proj = match operands {
             GemmOperands::ExactF32 => Precision::F32,
+            GemmOperands::RelaxedF32 => {
+                if !rt.has_tensorops() {
+                    return Err(
+                        "EmbedGemma2Model::load_with: relaxed-f32 operands need TensorOps, which this device lacks"
+                            .into(),
+                    );
+                }
+                Precision::F32
+            }
             GemmOperands::Bf16 => {
                 if !rt.has_tensorops() {
                     return Err(
@@ -2817,6 +2827,7 @@ impl EmbedGemma2Model {
                 let out = at(&a.ple, ple_ld)?;
                 match self.operands {
                     GemmOperands::ExactF32 => gemm_nt_f32(&embeds_in, &w, &out, BACKEND)?,
+                    GemmOperands::RelaxedF32 => GemmOperands::RelaxedF32.nt(&embeds_in, &w, &out)?,
                     GemmOperands::Bf16 => GemmOperands::Bf16.nt(&embeds_in, &w, &out)?,
                 }
                 scale_rms_norm_inplace(
@@ -2918,7 +2929,7 @@ impl EmbedGemma2Model {
         layer_scale: f32,
     ) -> Result<(), String> {
         let pass = match self.operands {
-            GemmOperands::ExactF32 => resid_add_norm_f32,
+            GemmOperands::ExactF32 | GemmOperands::RelaxedF32 => resid_add_norm_f32,
             GemmOperands::Bf16 => resid_add_norm_bf16,
         };
         pass(
@@ -2955,7 +2966,7 @@ impl EmbedGemma2Model {
     fn project(&self, a: &Tensor, w: &Tensor, out: &Tensor, scratch: &Tensor) -> Result<(), String> {
         match self.operands {
             GemmOperands::ExactF32 => gemm_small_m(a, w, out, BACKEND, Some(scratch)),
-            GemmOperands::Bf16 => project(self.operands, a, w, out),
+            GemmOperands::RelaxedF32 | GemmOperands::Bf16 => project(self.operands, a, w, out),
         }
     }
 

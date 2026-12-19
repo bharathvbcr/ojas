@@ -127,6 +127,7 @@ use crate::embedgemma2::{
     encoder_attn, encoder_attn_bf16, encoder_attn_bf16_supports, project, EncoderAttnDims, SoftSegment,
 };
 use crate::gemm::{cast_f32_to_bf16_into, GemmOperands};
+use crate::io::json::JsonValue;
 use crate::loader::Loader;
 use crate::nn::{
     attn_kv_capacity, attn_kv_capacity_bf16, bind_rope_inv_freq, require, require_disjoint_writes, rms_norm_bf16,
@@ -137,7 +138,6 @@ use crate::qwen35_model::Precision;
 use crate::runtime::GpuRuntime;
 use crate::safetensors::SafeTensors;
 use crate::tensor::{f32_to_bf16_bits_gpu, DType, GpuBuffer, Tensor};
-use ojas_io::json::JsonValue;
 
 /// Images per forward, and so the most one tower batch holds. A call may hold
 /// more ([`MAX_CALL_IMAGES`], [`MAX_CALL_PATCHES`]): it runs as several
@@ -1141,6 +1141,15 @@ impl EmbedGemma2VisionModel {
     ) -> Result<Self, String> {
         let proj = match operands {
             GemmOperands::ExactF32 => Precision::F32,
+            GemmOperands::RelaxedF32 => {
+                if !rt.has_tensorops() {
+                    return Err(
+                        "EmbedGemma2VisionModel::load_with: relaxed-f32 operands need TensorOps, which this device lacks"
+                            .into(),
+                    );
+                }
+                Precision::F32
+            }
             GemmOperands::Bf16 => {
                 if !rt.has_tensorops() {
                     return Err(
@@ -1518,7 +1527,7 @@ impl EmbedGemma2VisionModel {
         }
         let pooled_rows = offsets.len() - 1;
         let pix = match self.operands {
-            GemmOperands::ExactF32 => {
+            GemmOperands::ExactF32 | GemmOperands::RelaxedF32 => {
                 Tensor::from_buffer(rt, rt.alloc_buffer_from_u32(&pix)?, &[rows, pd], DType::F32, 0)?
             }
             // The patch GEMM's operand is bf16: round the scaled pixels as the

@@ -253,8 +253,8 @@ impl From<String> for Fail {
     }
 }
 
-impl From<ojas_io::IoError> for Fail {
-    fn from(e: ojas_io::IoError) -> Self {
+impl From<crate::io::IoError> for Fail {
+    fn from(e: crate::io::IoError) -> Self {
         Fail::Refused(e.to_string())
     }
 }
@@ -533,7 +533,7 @@ fn check_safetensors(bytes: &[u8], scratch: &Scratch) -> Outcome {
             let names: Vec<String> = s.names().map(str::to_string).collect();
             for n in names {
                 // The header was accepted, so every listed tensor reads back whole.
-                let bad = |e: ojas_io::IoError| Fail::Inconsistent(format!("{n}: {e}"));
+                let bad = |e: crate::io::IoError| Fail::Inconsistent(format!("{n}: {e}"));
                 let info = s.info(&n).map_err(bad)?.clone();
                 let (info2, raw) = s.read_raw(&n).map_err(bad)?;
                 if info2 != info || raw.len() as u64 != info.end - info.begin {
@@ -824,7 +824,7 @@ fn check_index(bytes: &[u8], scratch: &Scratch) -> Outcome {
             )));
         }
         for n in names {
-            let bad = |e: ojas_io::IoError| Fail::Inconsistent(format!("{n}: {e}"));
+            let bad = |e: crate::io::IoError| Fail::Inconsistent(format!("{n}: {e}"));
             if n == "b.bf16" {
                 st.read_bf16_bits(&n).map_err(bad)?;
             } else if n == "a.f32" {

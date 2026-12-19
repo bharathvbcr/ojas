@@ -88,22 +88,57 @@ fn check_hyper(what: &str, hyper: &AdamWHyper) -> Result<(), String> {
     Ok(())
 }
 
+/// Exact binary exponentiation in f64 for AdamW bias correction (`beta^step`).
+pub fn pow_u64(base: f64, mut exp: u64) -> f64 {
+    let mut result = 1.0f64;
+    let mut b = base;
+    while exp > 0 {
+        if exp & 1 == 1 {
+            result *= b;
+        }
+        exp >>= 1;
+        if exp > 0 {
+            b *= b;
+        }
+    }
+    result
+}
+
 /// Host-side scalars, in the order `kernels/qwen35_adamw_math.h` reads them.
 ///
 /// `step` is torch's count after it has incremented (1-based).
-/// Delegates canonical scalar formation to `ojas_core::AdamWScalars`.
-fn adamw_scalars(hyper: &AdamWHyper, step: u64, weight_decay: f64) -> Result<[f32; 8], String> {
-    let config = ojas_core::AdamWConfig {
-        lr: hyper.lr,
-        beta1: hyper.beta1,
-        beta2: hyper.beta2,
-        eps: hyper.eps,
-        weight_decay,
-        grad_scale: hyper.grad_scale,
-    };
-    let step_before = step.saturating_sub(1);
-    let s = ojas_core::AdamWScalars::new(config, step_before).map_err(|e| format!("adamw_step: {e}"))?;
-    let w = s.f32_words("adamw_step").map_err(|e| format!("adamw_step: {e}"))?;
+pub fn adamw_scalars(hyper: &AdamWHyper, step: u64, weight_decay: f64) -> Result<[f32; 8], String> {
+    check_hyper("adamw_step", hyper)?;
+    if !(weight_decay.is_finite() && weight_decay >= 0.0) {
+        return Err(format!(
+            "adamw_step: weight_decay {weight_decay} must be finite and >= 0"
+        ));
+    }
+    if step == 0 {
+        return Err("adamw_step: step must be >= 1".into());
+    }
+    let bc1 = 1.0 - pow_u64(hyper.beta1, step);
+    let bc2 = 1.0 - pow_u64(hyper.beta2, step);
+    if !(bc1.is_finite() && bc2.is_finite() && bc1 > 0.0 && bc2 > 0.0) {
+        return Err("adamw_step: bias correction is not a positive finite value".into());
+    }
+    let decay = 1.0 - hyper.lr * weight_decay;
+    let one_minus_b1 = 1.0 - hyper.beta1;
+    let one_minus_b2 = 1.0 - hyper.beta2;
+    let step_size = hyper.lr / bc1;
+    let bc2_sqrt = bc2.sqrt();
+    let w = [
+        decay as f32,
+        one_minus_b1 as f32,
+        hyper.beta2 as f32,
+        one_minus_b2 as f32,
+        step_size as f32,
+        bc2_sqrt as f32,
+        hyper.eps as f32,
+    ];
+    if w.iter().any(|v| !v.is_finite()) {
+        return Err("adamw_step: scalar overflows f32".into());
+    }
     // The kernels are built with fast math and this device flushes f32 subnormals to 0, so an eps
     // that is not a normal f32 acts as 0: the denominator is 0 wherever v is 0 (0 / 0 is NaN, any
     // other numerator gives +-inf). `bc2_sqrt` needs no such check: 1 - beta2 >= 2^-53 for beta2 < 1

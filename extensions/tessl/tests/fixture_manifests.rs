@@ -1,3 +1,5 @@
+#![cfg(target_os = "macos")]
+
 //! Every generator-backed fixture directory carries a manifest that says where its
 //! arrays came from, and the manifest accounts for every file in the directory.
 //!
@@ -33,8 +35,6 @@
 //! `dequant_affine`'s pin must also be the commit that last changed its generator
 //! ([`judge_last_touch`]): its goldens are checked bit for bit, so a generator
 //! edited after them has to be regenerated, not re-pinned. No device is opened.
-
-#![cfg(target_os = "macos")]
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -677,7 +677,7 @@ fn verify_fixture_bytes(dir: &Path, manifest: &Json) -> Result<(), String> {
             ));
         }
         let bytes = std::fs::read(dir.join(name)).map_err(|e| format!("{name}: {e}"))?;
-        let got = ojas_io::sha256::sha256_hex(&bytes);
+        let got = tessl::io::sha256::sha256_hex(&bytes);
         if &got != want {
             return Err(format!("{name}: sha256 is {got}, MANIFEST.json records {want}"));
         }
@@ -765,7 +765,7 @@ fn the_dequant_pin_is_the_generators_last_touch() {
 #[test]
 fn every_recorded_file_checksum_matches_and_the_gap_is_named() {
     assert_eq!(
-        ojas_io::sha256::sha256_hex(b"abc"),
+        tessl::io::sha256::sha256_hex(b"abc"),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
         "the hash the check relies on must be SHA-256"
     );

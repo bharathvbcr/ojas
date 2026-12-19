@@ -1,17 +1,8 @@
 [package]
 name = "tessl"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-# The floor is 1.100 (owner override, 2026-11-12: both this repository and ojas
-# were raised together; gusset's floor moved to 1.100 as well). It must not sit
-# below ojas's: `ojas-core` and `ojas-io` below are mandatory path dependencies,
-# both inherit `rust-version.workspace = true` from ojas/Cargo.toml, and Cargo
-# refuses to compile a dependency whose rust-version exceeds the toolchain.
-#
-# History: this said 1.82 until 2026-11-01, which was unreachable from the moment
-# the ojas dependency landed (ojas-core alone, compiled standalone at 1.82, gives
-# 535 errors, among them trait upcasting coercion, stable 1.86, and
-# `is_multiple_of`, stable 1.87), and 1.97 from then until 2026-11-12.
+# The floor is 1.100 (owner override, 2026-11-12: aligned across the stack).
 # Verified at this floor on 2026-11-12: `cargo +1.100.0 check --locked --all-targets` and
 # `cargo +1.100.0 check --locked --features quant-prep` (results in CHANGELOG.md).
 rust-version = "1.100"
@@ -73,10 +64,6 @@ quant-prep = []
 # `cdylib` builds libtessl.dylib, the C ABI in src/capi.rs that
 # python/tessl_torch loads with ctypes; `rlib` is the Rust library as before.
 crate-type = ["rlib", "cdylib"]
-
-[dependencies]
-ojas-core = { version = "0.1.0", path = "../../ojas-core" }
-ojas-io = { version = "0.1.0", path = "../../ojas-io" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

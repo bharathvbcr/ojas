@@ -37,10 +37,14 @@ mod gauge;
 mod gemma_ops;
 mod layout;
 mod link;
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub mod mapped;
 mod memory;
 #[cfg(feature = "mpsgraph")]
 mod mpsgraph_bridge;
 mod permute;
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub mod pool_ledger;
 
 pub use backend::{
     ExecutionPolicy, MetalBackend, MetalBuffer, MetalNumerics, MetalNumericsMetadata,
@@ -50,9 +54,13 @@ pub use link::{
     process_memory_stats, AttentionPrecision, CancelPoll, Conv2dTensorOps, MetalProcessMemory,
     UploadCounts, WaitCounts, DEFAULT_CHUNK_DISPATCHES, DEFAULT_CHUNK_WAIT,
 };
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub use mapped::{MetalReadLease, MetalSharedBuf, MetalTimeline, MetalWriteLease};
 pub use memory::MetalMemory;
 #[cfg(feature = "mpsgraph")]
 pub use mpsgraph_bridge::MpsGraphBridge;
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub use pool_ledger::OjasBudgetLedger;
 
 #[cfg(all(target_os = "macos", feature = "metal"))]
 mod device;

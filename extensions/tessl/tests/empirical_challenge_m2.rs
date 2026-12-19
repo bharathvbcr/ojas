@@ -1,3 +1,5 @@
+#![cfg(target_os = "macos")]
+
 //! Empirical Challenger Test Suite for Milestone M2:
 //! Code Deduplication Across Ojas & Tessl.
 //!
@@ -8,8 +10,6 @@
 //! 2. Memory layout correspondence with Metal kernel `kernels/qwen35_adamw_math.h`.
 //! 3. Fail-closed rejection hardening for deduplicated safetensors and npy parsers
 //!    under adversarial, truncated, oversized, and corrupted inputs.
-
-#![cfg(target_os = "macos")]
 
 mod common;
 
@@ -50,22 +50,9 @@ fn legacy_adamw_scalars(hyper: &AdamWHyper, step: u64, weight_decay: f64) -> [f3
     ]
 }
 
-/// The unified post-M2 host-side scalar computation delegating to ojas_core::AdamWScalars.
+/// The unified post-M2 host-side scalar computation via tessl::qwen35_adamw::adamw_scalars.
 fn unified_adamw_scalars(hyper: &AdamWHyper, step: u64, weight_decay: f64) -> Result<[f32; 8], String> {
-    let config = ojas_core::AdamWConfig {
-        lr: hyper.lr,
-        beta1: hyper.beta1,
-        beta2: hyper.beta2,
-        eps: hyper.eps,
-        weight_decay,
-        grad_scale: hyper.grad_scale,
-    };
-    let step_before = step.saturating_sub(1);
-    let s = ojas_core::AdamWScalars::new(config, step_before).map_err(|e| format!("AdamWScalars::new error: {e:?}"))?;
-    let w = s
-        .f32_words("adamw_step")
-        .map_err(|e| format!("f32_words error: {e:?}"))?;
-    Ok([w[0], w[1], w[2], w[3], w[4], w[5], w[6], hyper.grad_scale as f32])
+    tessl::qwen35_adamw::adamw_scalars(hyper, step, weight_decay)
 }
 
 #[test]
@@ -254,12 +241,12 @@ fn challenge_adamw_scalars_memory_layout_alignment_with_metal_header() {
     assert_eq!(words[3], want_one_minus_beta2);
 
     // Verify word 4: step_size = lr / (1 - beta1^step)
-    let bc1 = 1.0 - ojas_core::backend_contract::pow_u64(hyper.beta1, step);
+    let bc1 = 1.0 - tessl::qwen35_adamw::pow_u64(hyper.beta1, step);
     let want_step_size = (hyper.lr / bc1) as f32;
     assert_eq!(words[4], want_step_size);
 
     // Verify word 5: bc2_sqrt = sqrt(1 - beta2^step)
-    let bc2 = 1.0 - ojas_core::backend_contract::pow_u64(hyper.beta2, step);
+    let bc2 = 1.0 - tessl::qwen35_adamw::pow_u64(hyper.beta2, step);
     let want_bc2_sqrt = (bc2.sqrt()) as f32;
     assert_eq!(words[5], want_bc2_sqrt);
 

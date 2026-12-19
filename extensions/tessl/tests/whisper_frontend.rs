@@ -1,3 +1,5 @@
+#![cfg(target_os = "macos")]
+
 //! Device-free tests for the pure-Rust Whisper frontend:
 //! - `whisper_mel`: Slaney mel filterbank, periodic Hann window, exact f64 log-mel
 //!   spectrogram (verified against naive O(N^2) DFT), 30s chunking, WAV AudioToolbox decode,
@@ -8,11 +10,9 @@
 //!   DTW recovery, `align_words` punctuation merging & anomaly clamping, HyperFrames
 //!   `GROUPS` JSON & `caption-skin.html` rendering, SRT, VTT, and Whisper JSON formatters.
 
-#![cfg(target_os = "macos")]
-
 use std::f64::consts::PI;
 
-use ojas_io::json::{self, JsonValue};
+use tessl::io::json::{self, JsonValue};
 use tessl::whisper_align::{
     align_words, alignment_heads_for_dims, builtin_alignment_heads, dtw, format_hyperframes_json, format_srt,
     format_srt_from_groups, format_vtt, format_vtt_from_groups, format_whisper_json, group_words_for_captions,
@@ -816,7 +816,7 @@ fn hyperframes_grouping_json_and_html_injection_and_xss_escape() {
     assert!((groups[0].end - 1.40).abs() < 1e-9);
     assert_eq!(groups[1].words.len(), 1);
 
-    // HyperFrames JSON must parse cleanly with ojas_io::json.
+    // HyperFrames JSON must parse cleanly with tessl::io::json.
     let hf_json = format_hyperframes_json(&groups, 2.5);
     let parsed = json::parse_json(&hf_json).expect("valid hyperframes JSON");
     assert!(matches!(parsed.get("groups"), Some(JsonValue::Array(g)) if g.len() == 2));

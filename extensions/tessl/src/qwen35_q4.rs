@@ -48,11 +48,11 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::config_json;
+use crate::io::json::JsonValue;
 use crate::nn::{self, Q4MlxBank, Q4MlxLayout, QuantShape};
 use crate::runtime::GpuRuntime;
 use crate::safetensors::{Dtype, TensorInfo};
 use crate::tensor::{DType, GpuBuffer, Tensor};
-use ojas_io::json::JsonValue;
 
 // The peak-footprint reader the bench bins and tests share.
 #[path = "bin/common/footprint.rs"]

@@ -118,13 +118,13 @@ use crate::config_json;
 use crate::dispatch::{dispatch_1d, dispatch_2d_tg, set_gpu_buf, set_u32};
 use crate::embedgemma2::SoftSegment;
 use crate::gemm::{cast_f32_to_bf16_into, gemm, select_backend, GemmBackend, GemmOperands};
+use crate::io::json::{JsonNumber, JsonValue};
 use crate::loader::Loader;
 use crate::nn::{dispatch_tg_1d, reduce_tptg, require, require_disjoint_writes};
 use crate::qwen35_model::Precision;
 use crate::runtime::{mtl_size, GpuRuntime};
 use crate::safetensors::SafeTensors;
 use crate::tensor::{gpu_copy, DType, GpuBuffer, Tensor};
-use ojas_io::json::{JsonNumber, JsonValue};
 
 /// Frames (rows of `input_features`) one forward holds. Bounds the largest
 /// activation, the first conv's output `[ceil(F/2), 64 * 128]`: 268 MB of f32
@@ -1978,6 +1978,15 @@ impl EmbedGemma2Audio {
         cfg.validate()?;
         let proj = match operands {
             GemmOperands::ExactF32 => Precision::F32,
+            GemmOperands::RelaxedF32 => {
+                if !rt.has_tensorops() {
+                    return Err(
+                        "EmbedGemma2Audio::load_with: relaxed-f32 operands need TensorOps, which this device lacks"
+                            .into(),
+                    );
+                }
+                Precision::F32
+            }
             GemmOperands::Bf16 => {
                 if !rt.has_tensorops() {
                     return Err(
@@ -2438,7 +2447,7 @@ impl EmbedGemma2Audio {
         };
         let (ex, bf, tower_w) = match self.operands {
             // `tower` and `emb` also hold k's and v's clamped input, `hidden` wide.
-            GemmOperands::ExactF32 => {
+            GemmOperands::ExactF32 | GemmOperands::RelaxedF32 => {
                 let tail_w = out_dims.max(h);
                 let ex = ExactActs {
                     n: f32s(&[rows, h])?,
@@ -2573,6 +2582,7 @@ impl EmbedGemma2Audio {
         let mm = |inp: &Tensor, w: &Tensor, out: &Tensor| -> Result<(), String> {
             match operands {
                 GemmOperands::ExactF32 => gemm(inp, w, out, backend),
+                GemmOperands::RelaxedF32 => GemmOperands::RelaxedF32.nn(inp, w, out),
                 GemmOperands::Bf16 => {
                     if inp.dtype != DType::BF16 {
                         return Err(format!(

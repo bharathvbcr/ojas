@@ -2,16 +2,76 @@
 
 mod common;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use ojas_core::{Budget, OjasError};
 use tessl::emeans::{
     assign_gpu_bf16, assign_gpu_f32, revival_gumbel_key, EmeansGpuBackend, EmeansGpuConfig, EmeansGpuPrecision,
     EmeansGpuRunner, EpochBatchPlan, MAX_GPU_CHUNK_ROWS, NONFINITE_ERR_PREFIX,
 };
-use tessl::pool_ledger::OjasBudgetLedger;
+use tessl::pool_ledger::{LedgerClass, LedgerRefused, PoolLedger};
 use tessl::tensor::{bf16_bits_to_f32, f32_slice_to_bf16, f32_to_bf16_bits};
 use tessl::GpuRuntime;
+
+struct CapLedger {
+    cap: u64,
+    cache_cap: u64,
+    live: AtomicU64,
+    cached: AtomicU64,
+}
+
+impl CapLedger {
+    fn new(cap: u64, cache_cap: u64) -> Arc<Self> {
+        Arc::new(Self {
+            cap,
+            cache_cap,
+            live: AtomicU64::new(0),
+            cached: AtomicU64::new(0),
+        })
+    }
+
+    fn live_bytes(&self) -> u64 {
+        self.live.load(Ordering::Acquire)
+    }
+
+    fn as_pool_ledger(self: &Arc<Self>) -> Arc<dyn PoolLedger> {
+        self.clone()
+    }
+}
+
+impl PoolLedger for CapLedger {
+    fn try_charge(&self, class: LedgerClass, bytes: u64) -> Result<(), LedgerRefused> {
+        let live = self.live.load(Ordering::Acquire);
+        let cached = self.cached.load(Ordering::Acquire);
+        let total = live.saturating_add(cached);
+        if total.saturating_add(bytes) > self.cap {
+            return Err(LedgerRefused {
+                requested: bytes,
+                cap: self.cap,
+                live: total,
+            });
+        }
+        if class == LedgerClass::Cached && cached.saturating_add(bytes) > self.cache_cap {
+            return Err(LedgerRefused {
+                requested: bytes,
+                cap: self.cache_cap,
+                live: cached,
+            });
+        }
+        match class {
+            LedgerClass::Live => self.live.fetch_add(bytes, Ordering::AcqRel),
+            LedgerClass::Cached => self.cached.fetch_add(bytes, Ordering::AcqRel),
+        };
+        Ok(())
+    }
+
+    fn release(&self, class: LedgerClass, bytes: u64) {
+        match class {
+            LedgerClass::Live => self.live.fetch_sub(bytes, Ordering::AcqRel),
+            LedgerClass::Cached => self.cached.fetch_sub(bytes, Ordering::AcqRel),
+        };
+    }
+}
 
 fn prescale_normalize_row(row: &[f32]) -> Vec<f32> {
     let max_abs = row.iter().fold(0.0f64, |acc, &v| acc.max((v as f64).abs()));
@@ -950,9 +1010,8 @@ fn test_gpu_refuses_norm_overflow_and_bf16_inf_without_poisoning() {
         assert!(obj.is_finite());
         assert_eq!(counts.iter().sum::<u64>(), 32);
 
-        // Also verify OjasBudgetLedger with a fresh runtime on the same device
-        let budget = Budget::new(64 * 1024); // 64 KiB cap
-        let ledger = OjasBudgetLedger::new(&budget, 32 * 1024);
+        // Also verify PoolLedger enforcement with a fresh runtime on the same device
+        let ledger = CapLedger::new(64 * 1024, 32 * 1024); // 64 KiB cap
         let capped_rt = GpuRuntime::with_shared(Arc::clone(rt.shared())).expect("capped_rt");
         capped_rt
             .set_pool_ledger(Some(ledger.as_pool_ledger()))
@@ -960,9 +1019,9 @@ fn test_gpu_refuses_norm_overflow_and_bf16_inf_without_poisoning() {
         let small = capped_rt.alloc_buffer(16 * 1024).expect("fits in 64 KiB");
         assert_eq!(ledger.live_bytes(), 16 * 1024);
         let too_big_err = capped_rt.alloc_buffer(128 * 1024).expect_err("must exceed 64 KiB cap");
-        match OjasBudgetLedger::capacity_error(&too_big_err) {
-            Some(OjasError::CapacityExceeded { cap, .. }) => assert_eq!(cap, 64 * 1024),
-            other => panic!("expected CapacityExceeded, got {other:?} for {too_big_err}"),
+        match LedgerRefused::parse(&too_big_err) {
+            Some(refused) => assert_eq!(refused.cap, 64 * 1024),
+            None => panic!("expected LedgerRefused, got {too_big_err}"),
         }
         drop(small);
         capped_rt.synchronize().unwrap();
@@ -1029,8 +1088,7 @@ fn test_streaming_and_chunked_assign_bound_staging_under_tight_budget() {
 
         // Tight budget cap: 2.5 MiB (< 4 MiB dataset size), proving O(chunk_cap * d) live memory!
         let cap_bytes: u64 = 2_500_000;
-        let budget = Budget::new(cap_bytes);
-        let ledger = OjasBudgetLedger::new(&budget, 512 * 1024);
+        let ledger = CapLedger::new(cap_bytes, 512 * 1024);
         let capped_rt = GpuRuntime::with_shared(Arc::clone(rt.shared())).expect("capped_rt");
         capped_rt
             .set_pool_ledger(Some(ledger.as_pool_ledger()))

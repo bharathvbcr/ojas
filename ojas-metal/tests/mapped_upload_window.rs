@@ -8,6 +8,7 @@
 #![cfg(all(target_os = "macos", feature = "metal"))]
 
 use ojas_core::{BackendCore, BackendId, Budget, DType, OjasError, Tensor};
+use ojas_metal::MetalSharedBuf;
 use std::sync::Arc;
 use tessl::shared_buf::{SharedAlloc, SharedBuf};
 
@@ -54,7 +55,8 @@ fn a_narrowed_mapped_ids_view_is_refused_not_uploaded_from_the_base() {
     let be = ojas_metal::MetalBackend::new(budget.clone()).expect("Metal");
     let s = shared(&be, 32);
     fill_u32(&s, &(0..8).collect::<Vec<u32>>());
-    let t = Tensor::from_mapped(Arc::new(s), &[8], DType::U32, &budget).unwrap();
+    let t =
+        Tensor::from_mapped(Arc::new(MetalSharedBuf::new(s)), &[8], DType::U32, &budget).unwrap();
     let view = t.narrow(16, &[4], &[1]).unwrap();
     assert_refused(be.upload(&view), "narrowed ids view");
 }
@@ -67,7 +69,13 @@ fn a_mapped_row_view_is_refused_not_uploaded_from_the_base() {
     let vals: Vec<f32> = (0..32).map(|i| i as f32).collect();
     let s = shared(&be, 128);
     fill_f32(&s, &vals);
-    let t = Tensor::from_mapped(Arc::new(s), &[4, 8], DType::F32, &budget).unwrap();
+    let t = Tensor::from_mapped(
+        Arc::new(MetalSharedBuf::new(s)),
+        &[4, 8],
+        DType::F32,
+        &budget,
+    )
+    .unwrap();
     let row = t.narrow(64, &[8], &[1]).unwrap();
     assert_refused(be.upload(&row), "row view");
     // A shorter view at offset 0 is the same hazard: only part of the buffer.
@@ -84,7 +92,8 @@ fn an_ids_view_over_the_valid_half_cannot_reach_the_out_of_range_half() {
     let be = ojas_metal::MetalBackend::new(budget.clone()).expect("Metal");
     let s = shared(&be, 32);
     fill_u32(&s, &[99, 99, 99, 99, 4, 5, 6, 7]);
-    let t = Tensor::from_mapped(Arc::new(s), &[8], DType::U32, &budget).unwrap();
+    let t =
+        Tensor::from_mapped(Arc::new(MetalSharedBuf::new(s)), &[8], DType::U32, &budget).unwrap();
     let valid = t.narrow(16, &[4], &[1]).unwrap();
     assert_refused(be.upload(&valid), "valid-half ids view");
 }
@@ -97,7 +106,13 @@ fn a_whole_mapped_buffer_still_uploads_its_own_data() {
     let vals: Vec<f32> = (0..32).map(|i| i as f32).collect();
     let s = shared(&be, 128);
     fill_f32(&s, &vals);
-    let t = Tensor::from_mapped(Arc::new(s), &[4, 8], DType::F32, &budget).unwrap();
+    let t = Tensor::from_mapped(
+        Arc::new(MetalSharedBuf::new(s)),
+        &[4, 8],
+        DType::F32,
+        &budget,
+    )
+    .unwrap();
     let up = be.upload(&t).expect("whole mapped buffer");
     be.sync().unwrap();
     assert_eq!(be.download(&up).unwrap().to_f32_vec().unwrap(), vals);
@@ -114,7 +129,8 @@ fn a_second_upload_of_mapped_ids_behind_recorded_work_commits_first() {
     let be = ojas_metal::MetalBackend::new(budget.clone()).expect("Metal");
     let s = shared(&be, 16);
     fill_u32(&s, &[3, 0, 2, 1]);
-    let t = Tensor::from_mapped(Arc::new(s), &[4], DType::U32, &budget).unwrap();
+    let t =
+        Tensor::from_mapped(Arc::new(MetalSharedBuf::new(s)), &[4], DType::U32, &budget).unwrap();
     let table: Vec<f32> = (0..8).map(|i| i as f32).collect();
     let table = be
         .upload(&Tensor::from_f32(&table, &[4, 2], &budget).unwrap())

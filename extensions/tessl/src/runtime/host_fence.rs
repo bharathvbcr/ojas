@@ -32,7 +32,7 @@ use crate::shared_buf::HostAccessError;
 
 /// See the module docs. Cloning clones handles, not state.
 #[derive(Clone)]
-pub(crate) struct HostFence {
+pub struct HostFence {
     lifetime_event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
     /// The runtime's `event_value`: the last commit value submitted.
     submitted: Arc<AtomicU64>,
@@ -54,14 +54,13 @@ impl HostFence {
         }
     }
 
-    /// The runtime's current wait budget in milliseconds: what a lease that
-    /// times out reports as `waited_ms` (`ojas_core::FenceError::TimedOut`).
-    pub(crate) fn wait_budget_ms(&self) -> u64 {
+    /// The runtime's current wait budget in milliseconds.
+    pub fn wait_budget_ms(&self) -> u64 {
         self.wait_ms.load(Ordering::Acquire)
     }
 
     /// The poison error if the runtime is poisoned, else `Ok`.
-    pub(crate) fn ensure_not_poisoned(&self) -> Result<(), String> {
+    pub fn ensure_not_poisoned(&self) -> Result<(), String> {
         if self.poison.is_set() {
             return Err(self.poison.error());
         }
@@ -69,7 +68,7 @@ impl HostFence {
     }
 
     /// The last commit value this runtime has submitted (`0` before the first).
-    pub(crate) fn submitted(&self) -> u64 {
+    pub fn submitted(&self) -> u64 {
         self.submitted.load(Ordering::Acquire)
     }
 
@@ -77,7 +76,7 @@ impl HostFence {
     /// submitted. A value above that was set by something other than the queue
     /// and cannot be evidence of completion, so the runtime poisons and
     /// refuses the lifetime decision that was about to rest on it.
-    pub(crate) fn checked_value(&self) -> Result<u64, String> {
+    pub fn checked_value(&self) -> Result<u64, String> {
         // Signaled first, then submitted: `event_value` is bumped before the
         // queue signals, so an honest event never reads above the second load.
         let signaled = self.lifetime_event.signaledValue();
@@ -131,7 +130,7 @@ impl HostFence {
     /// an open command buffer, no commit exists that would signal it, and the
     /// wait could only spend the whole budget. The caller flushes through the
     /// thread that owns the runtime (`commit(false)`) and asks again.
-    pub(crate) fn wait_stamp(&self, stamp: u64) -> Result<(), HostAccessError> {
+    pub fn wait_stamp(&self, stamp: u64) -> Result<(), HostAccessError> {
         self.ensure_not_poisoned().map_err(HostAccessError::Runtime)?;
         if stamp == 0 {
             return Ok(());
@@ -150,31 +149,6 @@ impl HostFence {
     }
 }
 
-impl ojas_core::Timeline for HostFence {
-    fn submitted(&self) -> Result<u64, ojas_core::FenceError> {
-        if self.ensure_not_poisoned().is_err() {
-            return Err(ojas_core::FenceError::Poisoned);
-        }
-        Ok(self.submitted())
-    }
-
-    fn completed(&self) -> Result<u64, ojas_core::FenceError> {
-        if self.ensure_not_poisoned().is_err() {
-            return Err(ojas_core::FenceError::Poisoned);
-        }
-        self.checked_value().map_err(|_| ojas_core::FenceError::Poisoned)
-    }
-
-    fn current_value(&self) -> u64 {
-        self.checked_value().unwrap_or(0)
-    }
-
-    fn wait(&self, value: u64) -> Result<(), ojas_core::FenceError> {
-        self.wait_stamp(value)
-            .map_err(|e| crate::shared_buf::map_host_access_error(e, value, self))
-    }
-}
-
 /// The runtime parts a [`HostFence`] is built from, borrowed so the runtime's
 /// constructor needs no clones of its own.
 pub(super) struct FenceParts<'a> {
@@ -187,7 +161,7 @@ pub(super) struct FenceParts<'a> {
 
 impl GpuRuntime {
     /// The thread-safe fence over this runtime's lifetime event.
-    pub(crate) fn host_fence(&self) -> &HostFence {
+    pub fn host_fence(&self) -> &HostFence {
         &self.fence
     }
 }

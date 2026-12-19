@@ -1,8 +1,8 @@
+#![cfg(target_os = "macos")]
+
 //! Wave-5 adversary attacks on the media file readers' open path (card
 //! ft-2f75f232). Device-free. The former `defect_*` pins (error kind, ENOTDIR text) are
 //! ordinary tests now that the readers keep the OS error.
-
-#![cfg(target_os = "macos")]
 
 use std::ffi::OsStr;
 use std::fs::File;
@@ -118,7 +118,7 @@ fn an_unreadable_file_is_an_io_error_naming_the_path() {
     }
 }
 
-/// `ojas_io::open_regular_file` reports every failure as text, and
+/// `tessl::io::open_regular_file` reports every failure as text, and
 /// `bounded_file::open_regular` rebuilds a final-component open failure as
 /// `io::Error::other(text)` when `metadata` then succeeds. EACCES on the open
 /// therefore arrives as `ErrorKind::Other`, where `std::fs::File::open` (the

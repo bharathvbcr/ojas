@@ -31,7 +31,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use ojas_io::json::{JsonNumber, JsonValue};
+use crate::io::json::{JsonNumber, JsonValue};
 
 use crate::bert;
 use crate::config_json;

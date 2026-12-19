@@ -1,3 +1,5 @@
+#![cfg(target_os = "macos")]
+
 //! Empirical Challenger Test Suite for Milestone M3:
 //! Shared Memory Pools & Zero-Copy UMA Integration.
 //!
@@ -10,12 +12,9 @@
 //!    - Verifies lifecycle independence: `SharedAlloc` dropped while `GpuBuffer` retained.
 //!    - Verifies data integrity across shared host leases and GPU buffer views.
 
-#![cfg(target_os = "macos")]
-
 mod common;
 
 use common::with_gpu;
-use ojas_core::MappedBuffer;
 use tessl::shared_buf::SharedAlloc;
 
 #[test]
@@ -31,9 +30,9 @@ fn challenge_shared_buf_to_gpu_buffer_lifecycle() {
             .expect("to_gpu_buffer must return Some for pooled alloc");
         assert_eq!(gpu_buf.nbytes(), nbytes);
 
-        // 2. Write data via host_write on MappedBuffer trait
+        // 2. Write data via acquire_write on SharedBuf
         {
-            let mut wlease = shared.host_write().expect("write lease");
+            let mut wlease = shared.acquire_write().expect("write lease");
             let f32s = wlease.as_f32_mut().expect("f32 lease");
             for (i, v) in f32s.iter_mut().enumerate() {
                 *v = (i as f32) * 1.5 + 0.25;
