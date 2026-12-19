@@ -73,6 +73,17 @@ pub const AFFINE_GROUP_SIZE: usize = 64;
 /// Supported affine and FP8 quantisation group sizes.
 pub const AFFINE_GROUP_SIZES: &[usize] = &[32, 64, 128, 256];
 
+/// Elements per GGUF K-quant super-block (`Q4_K` and `Q6_K`).
+pub const QK_K: usize = 256;
+
+/// Raw byte size of one GGUF `Q4_K` super-block (256 elements):
+/// `d: f16` (2) + `dmin: f16` (2) + `scales: [u8; 12]` (12) + `qs: [u8; 128]` (128) = 144 bytes.
+pub const Q4_K_BLOCK_BYTES: usize = 144;
+
+/// Raw byte size of one GGUF `Q6_K` super-block (256 elements):
+/// `ql: [u8; 128]` (128) + `qh: [u8; 64]` (64) + `scales: [i8; 16]` (16) + `d: f16` (2) = 210 bytes.
+pub const Q6_K_BLOCK_BYTES: usize = 210;
+
 /// The identity of what [`quantize_affine`] and [`dequantize_affine_bf16`] write: a quantised
 /// base or twin records it beside the bytes it made. It changes whenever the codes, scales,
 /// biases or dequantised values written for any input change; ojas-model's
@@ -1187,6 +1198,906 @@ pub fn dequantize_fp8_bf16_tensors(
         }
     }
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Unified QuantScheme: MLX Affine (g=32/64/128), GGUF K-quant (Q4_K, Q6_K),
+// and symmetric per-channel Int8.
+// ---------------------------------------------------------------------------
+
+/// Unified block-quantization scheme supported across `ojas` backends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum QuantScheme {
+    /// MLX-style asymmetric affine group quantization (`Q4` or `Q8`, group size 32, 64, or 128).
+    Affine(AffineSpec),
+    /// GGUF 4-bit K-quant super-blocks (`QK_K = 256` elements, 144 bytes per block).
+    GgufQ4K,
+    /// GGUF 6-bit K-quant super-blocks (`QK_K = 256` elements, 210 bytes per block).
+    GgufQ6K,
+    /// Symmetric per-channel signed 8-bit integer quantization (one `F32` scale per output row,
+    /// 4 `i8` codes packed little-endian per `u32` word).
+    Int8PerChannel,
+}
+
+impl QuantScheme {
+    /// Required column alignment (`cols % col_alignment() == 0`) for this scheme.
+    pub const fn col_alignment(self) -> usize {
+        match self {
+            QuantScheme::Affine(spec) => spec.group_size,
+            QuantScheme::GgufQ4K | QuantScheme::GgufQ6K => QK_K,
+            QuantScheme::Int8PerChannel => 1,
+        }
+    }
+
+    /// Number of `U32` words per row in the `packed` tensor for a matrix with `cols` columns.
+    pub fn packed_words_per_row(self, op: &'static str, cols: usize) -> Result<usize, OjasError> {
+        if cols == 0 {
+            return Err(OjasError::Shape {
+                op,
+                detail: "cols must be non-zero".to_string(),
+            });
+        }
+        let align = self.col_alignment();
+        if !cols.is_multiple_of(align) {
+            return Err(OjasError::Shape {
+                op,
+                detail: format!("cols {cols} is not a multiple of {align} for {self:?}"),
+            });
+        }
+        match self {
+            QuantScheme::Affine(spec) => {
+                let groups = cols / spec.group_size;
+                groups
+                    .checked_mul(spec.words_per_group())
+                    .ok_or_else(|| overflow(op, "affine packed words per row"))
+            }
+            QuantScheme::GgufQ4K => {
+                let blocks = cols / QK_K;
+                blocks
+                    .checked_mul(Q4_K_BLOCK_BYTES / 4)
+                    .ok_or_else(|| overflow(op, "q4_k packed words per row"))
+            }
+            QuantScheme::GgufQ6K => {
+                let blocks = cols / QK_K;
+                let bytes = blocks
+                    .checked_mul(Q6_K_BLOCK_BYTES)
+                    .ok_or_else(|| overflow(op, "q6_k block bytes per row"))?;
+                Ok(bytes.div_ceil(4))
+            }
+            QuantScheme::Int8PerChannel => Ok(cols.div_ceil(4)),
+        }
+    }
+}
+
+/// Exact IEEE-754 binary16 (f16) to f32 conversion.
+pub fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = ((bits as u32) & 0x8000) << 16;
+    let exp = ((bits >> 10) & 0x1F) as u32;
+    let mant = (bits & 0x03FF) as u32;
+    if exp == 0 {
+        if mant == 0 {
+            f32::from_bits(sign)
+        } else {
+            let mut m = mant;
+            let mut e = 127 - 14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03FF;
+            f32::from_bits(sign | (e << 23) | (m << 13))
+        }
+    } else if exp == 31 {
+        if mant == 0 {
+            f32::from_bits(sign | 0x7F80_0000)
+        } else {
+            f32::from_bits(sign | 0x7FC0_0000 | (mant << 13))
+        }
+    } else {
+        f32::from_bits(sign | ((exp + 127 - 15) << 23) | (mant << 13))
+    }
+}
+
+/// IEEE-754 f32 to binary16 (f16) round-to-nearest-even conversion.
+pub fn f32_to_f16_bits(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+    if exp == 255 {
+        return if mant == 0 {
+            sign | 0x7C00
+        } else {
+            sign | 0x7E00
+        };
+    }
+    let unbiased = exp - 127;
+    if unbiased > 15 {
+        return sign | 0x7C00;
+    }
+    if unbiased < -24 {
+        return sign;
+    }
+    if unbiased < -14 {
+        let shift = (-14 - unbiased) as u32;
+        let m = 0x0080_0000 | mant;
+        let round_bit = 1u32 << (shift + 12);
+        let half = (m >> (shift + 13)) as u16;
+        let rem = m & ((1u32 << (shift + 13)) - 1);
+        let inc = if rem > round_bit || (rem == round_bit && (half & 1) != 0) {
+            1
+        } else {
+            0
+        };
+        return sign | (half + inc);
+    }
+    let half_exp = ((unbiased + 15) as u16) << 10;
+    let half_mant = (mant >> 13) as u16;
+    let rem = mant & 0x1FFF;
+    let inc = if rem > 0x1000 || (rem == 0x1000 && (half_mant & 1) != 0) {
+        1
+    } else {
+        0
+    };
+    let out = half_exp.wrapping_add(half_mant).wrapping_add(inc);
+    sign | out
+}
+
+/// Unpack the 6-bit scale and min for sub-block `j` (`0..8`) of a GGUF `Q4_K` super-block.
+#[inline]
+pub fn q4_k_scale_min(j: usize, scales: &[u8; 12]) -> (u8, u8) {
+    if j < 4 {
+        (scales[j] & 63, scales[j + 4] & 63)
+    } else {
+        let d = (scales[j + 4] & 0x0F) | ((scales[j - 4] >> 6) << 4);
+        let m = (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4);
+        (d, m)
+    }
+}
+
+/// Dequantize a single 144-byte GGUF `Q4_K` super-block into 256 `f32` values.
+///
+/// Follows the canonical ggml `dequantize_row_q4_K` bit layout exactly.
+pub fn dequantize_q4_k_block(
+    block: &[u8; Q4_K_BLOCK_BYTES],
+    out: &mut [f32; QK_K],
+) -> Result<(), OjasError> {
+    const OP: &str = "dequantize_q4_k_block";
+    let d = f16_bits_to_f32(u16::from_le_bytes([block[0], block[1]]));
+    let dmin = f16_bits_to_f32(u16::from_le_bytes([block[2], block[3]]));
+    if !d.is_finite() || !dmin.is_finite() {
+        return Err(OjasError::NonFinite { op: OP });
+    }
+    let scales: &[u8; 12] = block[4..16].try_into().unwrap();
+    let qs = &block[16..144];
+    let mut is = 0usize;
+    let mut q_off = 0usize;
+    let mut y_off = 0usize;
+    for _ in 0..4 {
+        let (sc0, m0) = q4_k_scale_min(is, scales);
+        let d1 = d * (sc0 as f32);
+        let m1 = dmin * (m0 as f32);
+        let (sc1, m1_raw) = q4_k_scale_min(is + 1, scales);
+        let d2 = d * (sc1 as f32);
+        let m2 = dmin * (m1_raw as f32);
+        for l in 0..32 {
+            out[y_off + l] = d1 * ((qs[q_off + l] & 0x0F) as f32) - m1;
+        }
+        for l in 0..32 {
+            out[y_off + 32 + l] = d2 * ((qs[q_off + l] >> 4) as f32) - m2;
+        }
+        q_off += 32;
+        y_off += 64;
+        is += 2;
+    }
+    Ok(())
+}
+
+/// Quantize 256 finite `f32` values into a canonical 144-byte GGUF `Q4_K` super-block.
+pub fn quantize_q4_k_block(src: &[f32; QK_K]) -> Result<[u8; Q4_K_BLOCK_BYTES], OjasError> {
+    const OP: &str = "quantize_q4_k_block";
+    if !src.iter().all(|v| v.is_finite()) {
+        return Err(OjasError::NonFinite { op: OP });
+    }
+    let mut sub_scales = [0.0f32; 8];
+    let mut sub_mins = [0.0f32; 8];
+    let mut max_scale = 0.0f32;
+    let mut max_min = 0.0f32;
+    for j in 0..8 {
+        let slice = &src[j * 32..(j + 1) * 32];
+        let mut mn = 0.0f32;
+        let mut mx = 0.0f32;
+        for &v in slice {
+            mn = mn.min(v);
+            mx = mx.max(v);
+        }
+        let min_val = -mn;
+        let sc = (mx - mn) / 15.0;
+        sub_scales[j] = sc;
+        sub_mins[j] = min_val;
+        max_scale = max_scale.max(sc);
+        max_min = max_min.max(min_val);
+    }
+    let d = if max_scale > 0.0 {
+        max_scale / 63.0
+    } else {
+        0.0
+    };
+    let dmin = if max_min > 0.0 { max_min / 63.0 } else { 0.0 };
+    let d_f16 = f32_to_f16_bits(d);
+    let dmin_f16 = f32_to_f16_bits(dmin);
+    let d_eff = f16_bits_to_f32(d_f16);
+    let dmin_eff = f16_bits_to_f32(dmin_f16);
+
+    let mut q_scales = [0u8; 8];
+    let mut q_mins = [0u8; 8];
+    for j in 0..8 {
+        q_scales[j] = if d_eff > 0.0 {
+            (sub_scales[j] / d_eff).round().clamp(0.0, 63.0) as u8
+        } else {
+            0
+        };
+        q_mins[j] = if dmin_eff > 0.0 {
+            (sub_mins[j] / dmin_eff).round().clamp(0.0, 63.0) as u8
+        } else {
+            0
+        };
+    }
+
+    let mut scales_packed = [0u8; 12];
+    for j in 0..4 {
+        scales_packed[j] = q_scales[j] & 63;
+        scales_packed[j + 4] = q_mins[j] & 63;
+    }
+    for j in 4..8 {
+        scales_packed[j + 4] = (q_scales[j] & 0x0F) | ((q_mins[j] & 0x0F) << 4);
+        scales_packed[j - 4] |= (q_scales[j] >> 4) << 6;
+        scales_packed[j] |= (q_mins[j] >> 4) << 6;
+    }
+
+    let mut block = [0u8; Q4_K_BLOCK_BYTES];
+    block[0..2].copy_from_slice(&d_f16.to_le_bytes());
+    block[2..4].copy_from_slice(&dmin_f16.to_le_bytes());
+    block[4..16].copy_from_slice(&scales_packed);
+
+    let qs = &mut block[16..144];
+    for group in 0..4 {
+        let j0 = group * 2;
+        let j1 = j0 + 1;
+        let d0 = d_eff * (q_scales[j0] as f32);
+        let m0 = dmin_eff * (q_mins[j0] as f32);
+        let d1 = d_eff * (q_scales[j1] as f32);
+        let m1 = dmin_eff * (q_mins[j1] as f32);
+        for l in 0..32 {
+            let v0 = src[group * 64 + l];
+            let q0 = if d0 > 0.0 {
+                ((v0 + m0) / d0).round().clamp(0.0, 15.0) as u8
+            } else {
+                0
+            };
+            let v1 = src[group * 64 + 32 + l];
+            let q1 = if d1 > 0.0 {
+                ((v1 + m1) / d1).round().clamp(0.0, 15.0) as u8
+            } else {
+                0
+            };
+            qs[group * 32 + l] = (q0 & 0x0F) | ((q1 & 0x0F) << 4);
+        }
+    }
+    Ok(block)
+}
+
+/// Dequantize a single 210-byte GGUF `Q6_K` super-block into 256 `f32` values.
+///
+/// Follows the canonical ggml `dequantize_row_q6_K` bit layout exactly.
+pub fn dequantize_q6_k_block(
+    block: &[u8; Q6_K_BLOCK_BYTES],
+    out: &mut [f32; QK_K],
+) -> Result<(), OjasError> {
+    const OP: &str = "dequantize_q6_k_block";
+    let ql = &block[0..128];
+    let qh = &block[128..192];
+    let sc = &block[192..208];
+    let d = f16_bits_to_f32(u16::from_le_bytes([block[208], block[209]]));
+    if !d.is_finite() {
+        return Err(OjasError::NonFinite { op: OP });
+    }
+    for n in 0..2 {
+        let ql_base = n * 64;
+        let qh_base = n * 32;
+        let sc_base = n * 8;
+        let y_base = n * 128;
+        for l in 0..32 {
+            let is = l / 16;
+            let q1 = ((ql[ql_base + l] & 0x0F) | ((qh[qh_base + l] & 3) << 4)) as i8 - 32;
+            let q2 =
+                ((ql[ql_base + l + 32] & 0x0F) | (((qh[qh_base + l] >> 2) & 3) << 4)) as i8 - 32;
+            let q3 = ((ql[ql_base + l] >> 4) | (((qh[qh_base + l] >> 4) & 3) << 4)) as i8 - 32;
+            let q4 = ((ql[ql_base + l + 32] >> 4) | (((qh[qh_base + l] >> 6) & 3) << 4)) as i8 - 32;
+            out[y_base + l] = d * (sc[sc_base + is] as i8 as f32) * (q1 as f32);
+            out[y_base + l + 32] = d * (sc[sc_base + is + 2] as i8 as f32) * (q2 as f32);
+            out[y_base + l + 64] = d * (sc[sc_base + is + 4] as i8 as f32) * (q3 as f32);
+            out[y_base + l + 96] = d * (sc[sc_base + is + 6] as i8 as f32) * (q4 as f32);
+        }
+    }
+    Ok(())
+}
+
+/// Quantize 256 finite `f32` values into a canonical 210-byte GGUF `Q6_K` super-block.
+pub fn quantize_q6_k_block(src: &[f32; QK_K]) -> Result<[u8; Q6_K_BLOCK_BYTES], OjasError> {
+    const OP: &str = "quantize_q6_k_block";
+    if !src.iter().all(|v| v.is_finite()) {
+        return Err(OjasError::NonFinite { op: OP });
+    }
+    let mut sub_scales = [0.0f32; 16];
+    let mut max_sub = 0.0f32;
+    for s in 0..16 {
+        let mut m = 0.0f32;
+        for &v in &src[s * 16..(s + 1) * 16] {
+            m = m.max(v.abs());
+        }
+        let sc = m / 31.0;
+        sub_scales[s] = sc;
+        max_sub = max_sub.max(sc);
+    }
+    let d = if max_sub > 0.0 { max_sub / 127.0 } else { 0.0 };
+    let d_f16 = f32_to_f16_bits(d);
+    let d_eff = f16_bits_to_f32(d_f16);
+
+    let mut q_sc = [0i8; 16];
+    let mut q_vals = [0u8; QK_K];
+    for s in 0..16 {
+        let sc_i8 = if d_eff > 0.0 {
+            (sub_scales[s] / d_eff).round().clamp(1.0, 127.0) as i8
+        } else {
+            0
+        };
+        q_sc[s] = sc_i8;
+        let eff = d_eff * (sc_i8 as f32);
+        for k in 0..16 {
+            let v = src[s * 16 + k];
+            let q = if eff > 0.0 {
+                (v / eff).round().clamp(-32.0, 31.0) as i32
+            } else {
+                0
+            };
+            q_vals[s * 16 + k] = (q + 32) as u8;
+        }
+    }
+
+    let mut block = [0u8; Q6_K_BLOCK_BYTES];
+    for n in 0..2 {
+        let ql_base = n * 64;
+        let qh_base = n * 32;
+        let sc_base = n * 8;
+        let y_base = n * 128;
+        for j in 0..8 {
+            block[192 + sc_base + j] = q_sc[sc_base + j] as u8;
+        }
+        for l in 0..32 {
+            let q1 = q_vals[y_base + l];
+            let q2 = q_vals[y_base + l + 32];
+            let q3 = q_vals[y_base + l + 64];
+            let q4 = q_vals[y_base + l + 96];
+            block[ql_base + l] = (q1 & 0x0F) | ((q3 & 0x0F) << 4);
+            block[ql_base + l + 32] = (q2 & 0x0F) | ((q4 & 0x0F) << 4);
+            block[128 + qh_base + l] = ((q1 >> 4) & 3)
+                | (((q2 >> 4) & 3) << 2)
+                | (((q3 >> 4) & 3) << 4)
+                | (((q4 >> 4) & 3) << 6);
+        }
+    }
+    block[208..210].copy_from_slice(&d_f16.to_le_bytes());
+    Ok(block)
+}
+
+/// Unified host-side quantized `[rows, cols]` weight matrix covering all [`QuantScheme`] formats.
+#[derive(Clone, Debug)]
+pub struct QuantizedWeight {
+    scheme: QuantScheme,
+    rows: usize,
+    cols: usize,
+    packed: Tensor,
+    scales: Option<Tensor>,
+    biases: Option<Tensor>,
+}
+
+impl QuantizedWeight {
+    /// Construct and validate a [`QuantizedWeight`] from raw host tensors.
+    pub fn from_parts(
+        scheme: QuantScheme,
+        rows: usize,
+        cols: usize,
+        packed: Tensor,
+        scales: Option<Tensor>,
+        biases: Option<Tensor>,
+    ) -> Result<Self, OjasError> {
+        const OP: &str = "QuantizedWeight::from_parts";
+        if rows == 0 || cols == 0 {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: format!("empty matrix [{rows}, {cols}] cannot be quantized"),
+            });
+        }
+        let words = scheme.packed_words_per_row(OP, cols)?;
+        check_part(OP, "packed", &packed, DType::U32, &[rows, words])?;
+        packed.u32_slice()?;
+
+        match scheme {
+            QuantScheme::Affine(spec) => {
+                let s = scales.ok_or_else(|| OjasError::Shape {
+                    op: OP,
+                    detail: "Affine scheme requires scales tensor".to_string(),
+                })?;
+                let b = biases.ok_or_else(|| OjasError::Shape {
+                    op: OP,
+                    detail: "Affine scheme requires biases tensor".to_string(),
+                })?;
+                let aq = AffineQuantized::from_parts(spec, rows, cols, packed, s, b)?;
+                let (p, s, b) = aq.into_parts();
+                Ok(Self {
+                    scheme,
+                    rows,
+                    cols,
+                    packed: p,
+                    scales: Some(s),
+                    biases: Some(b),
+                })
+            }
+            QuantScheme::GgufQ4K | QuantScheme::GgufQ6K => {
+                if scales.is_some() || biases.is_some() {
+                    return Err(OjasError::Shape {
+                        op: OP,
+                        detail: format!(
+                            "{scheme:?} embeds scales in packed blocks; scales/biases must be None"
+                        ),
+                    });
+                }
+                Ok(Self {
+                    scheme,
+                    rows,
+                    cols,
+                    packed,
+                    scales: None,
+                    biases: None,
+                })
+            }
+            QuantScheme::Int8PerChannel => {
+                let s = scales.ok_or_else(|| OjasError::Shape {
+                    op: OP,
+                    detail: "Int8PerChannel scheme requires F32 [rows] scales tensor".to_string(),
+                })?;
+                if biases.is_some() {
+                    return Err(OjasError::Shape {
+                        op: OP,
+                        detail: "Int8PerChannel scheme does not take biases".to_string(),
+                    });
+                }
+                check_part(OP, "scales", &s, DType::F32, &[rows])?;
+                if s.f32_slice()?.iter().any(|v| !v.is_finite()) {
+                    return Err(OjasError::NonFinite { op: OP });
+                }
+                Ok(Self {
+                    scheme,
+                    rows,
+                    cols,
+                    packed,
+                    scales: Some(s),
+                    biases: None,
+                })
+            }
+        }
+    }
+
+    /// Wrap an existing [`AffineQuantized`] as a unified [`QuantizedWeight`].
+    pub fn from_affine(q: AffineQuantized) -> Self {
+        let spec = q.spec();
+        let rows = q.rows();
+        let cols = q.cols();
+        let (packed, scales, biases) = q.into_parts();
+        Self {
+            scheme: QuantScheme::Affine(spec),
+            rows,
+            cols,
+            packed,
+            scales: Some(scales),
+            biases: Some(biases),
+        }
+    }
+
+    /// Quantize a host `F32` (or `Bf16` for `Affine`) `[rows, cols]` weight matrix under `scheme`.
+    pub fn quantize(
+        weight: &Tensor,
+        scheme: QuantScheme,
+        budget: &Budget,
+    ) -> Result<Self, OjasError> {
+        const OP: &str = "QuantizedWeight::quantize";
+        match scheme {
+            QuantScheme::Affine(spec) => {
+                Ok(Self::from_affine(quantize_affine(weight, spec, budget)?))
+            }
+            QuantScheme::GgufQ4K => {
+                let [rows, cols] = *weight.shape() else {
+                    return Err(OjasError::Shape {
+                        op: OP,
+                        detail: format!("weight must be 2-D, got {:?}", weight.shape()),
+                    });
+                };
+                let words = scheme.packed_words_per_row(OP, cols)?;
+                let vals = weight.to_f32_vec()?;
+                if !vals.iter().all(|v| v.is_finite()) {
+                    return Err(OjasError::NonFinite { op: OP });
+                }
+                let mut packed_u32 = vec![0u32; rows * words];
+                let blocks_per_row = cols / QK_K;
+                for r in 0..rows {
+                    for b in 0..blocks_per_row {
+                        let start = r * cols + b * QK_K;
+                        let block_in: &[f32; QK_K] = vals[start..start + QK_K].try_into().unwrap();
+                        let raw = quantize_q4_k_block(block_in)?;
+                        let word_base = r * words + b * (Q4_K_BLOCK_BYTES / 4);
+                        for w in 0..(Q4_K_BLOCK_BYTES / 4) {
+                            packed_u32[word_base + w] = u32::from_le_bytes([
+                                raw[w * 4],
+                                raw[w * 4 + 1],
+                                raw[w * 4 + 2],
+                                raw[w * 4 + 3],
+                            ]);
+                        }
+                    }
+                }
+                let packed = Tensor::from_u32(&packed_u32, &[rows, words], budget)?;
+                Self::from_parts(scheme, rows, cols, packed, None, None)
+            }
+            QuantScheme::GgufQ6K => {
+                let [rows, cols] = *weight.shape() else {
+                    return Err(OjasError::Shape {
+                        op: OP,
+                        detail: format!("weight must be 2-D, got {:?}", weight.shape()),
+                    });
+                };
+                let words = scheme.packed_words_per_row(OP, cols)?;
+                let vals = weight.to_f32_vec()?;
+                if !vals.iter().all(|v| v.is_finite()) {
+                    return Err(OjasError::NonFinite { op: OP });
+                }
+                let mut packed_u32 = vec![0u32; rows * words];
+                let blocks_per_row = cols / QK_K;
+                let mut row_buf = vec![0u8; words * 4];
+                for r in 0..rows {
+                    row_buf.fill(0);
+                    for b in 0..blocks_per_row {
+                        let start = r * cols + b * QK_K;
+                        let block_in: &[f32; QK_K] = vals[start..start + QK_K].try_into().unwrap();
+                        let raw = quantize_q6_k_block(block_in)?;
+                        row_buf[b * Q6_K_BLOCK_BYTES..(b + 1) * Q6_K_BLOCK_BYTES]
+                            .copy_from_slice(&raw);
+                    }
+                    for w in 0..words {
+                        packed_u32[r * words + w] = u32::from_le_bytes([
+                            row_buf[w * 4],
+                            row_buf[w * 4 + 1],
+                            row_buf[w * 4 + 2],
+                            row_buf[w * 4 + 3],
+                        ]);
+                    }
+                }
+                let packed = Tensor::from_u32(&packed_u32, &[rows, words], budget)?;
+                Self::from_parts(scheme, rows, cols, packed, None, None)
+            }
+            QuantScheme::Int8PerChannel => {
+                let [rows, cols] = *weight.shape() else {
+                    return Err(OjasError::Shape {
+                        op: OP,
+                        detail: format!("weight must be 2-D, got {:?}", weight.shape()),
+                    });
+                };
+                let words = scheme.packed_words_per_row(OP, cols)?;
+                let vals = weight.to_f32_vec()?;
+                if !vals.iter().all(|v| v.is_finite()) {
+                    return Err(OjasError::NonFinite { op: OP });
+                }
+                let mut packed_u32 = vec![0u32; rows * words];
+                let mut scales_f32 = vec![0.0f32; rows];
+                for r in 0..rows {
+                    let row = &vals[r * cols..(r + 1) * cols];
+                    let max_abs = row.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                    let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 0.0 };
+                    scales_f32[r] = scale;
+                    let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+                    for (w_idx, chunk) in row.chunks(4).enumerate() {
+                        let mut word = 0u32;
+                        for (lane, &v) in chunk.iter().enumerate() {
+                            let q = (v * inv).round().clamp(-127.0, 127.0) as i8;
+                            word |= ((q as u8) as u32) << (lane * 8);
+                        }
+                        packed_u32[r * words + w_idx] = word;
+                    }
+                }
+                let packed = Tensor::from_u32(&packed_u32, &[rows, words], budget)?;
+                let scales = Tensor::from_f32(&scales_f32, &[rows], budget)?;
+                Self::from_parts(scheme, rows, cols, packed, Some(scales), None)
+            }
+        }
+    }
+
+    /// Quantization scheme describing the packed weight encoding.
+    pub fn scheme(&self) -> QuantScheme {
+        self.scheme
+    }
+
+    /// Logical output row count.
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Logical input column count.
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    /// Packed quantized weight tensor.
+    pub fn packed(&self) -> &Tensor {
+        &self.packed
+    }
+
+    /// Optional per-group or per-channel scale tensor.
+    pub fn scales(&self) -> Option<&Tensor> {
+        self.scales.as_ref()
+    }
+
+    /// Optional per-group bias/zero-point tensor.
+    pub fn biases(&self) -> Option<&Tensor> {
+        self.biases.as_ref()
+    }
+
+    /// Total resident byte count across packed codes and optional scale/bias tensors.
+    pub fn nbytes(&self) -> Result<usize, OjasError> {
+        let mut total = self
+            .packed
+            .num_elements()?
+            .checked_mul(self.packed.dtype().size())
+            .ok_or_else(|| overflow("QuantizedWeight::nbytes", "packed bytes"))?;
+        for t in [self.scales.as_ref(), self.biases.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            let b = t
+                .num_elements()?
+                .checked_mul(t.dtype().size())
+                .ok_or_else(|| overflow("QuantizedWeight::nbytes", "aux bytes"))?;
+            total = total
+                .checked_add(b)
+                .ok_or_else(|| overflow("QuantizedWeight::nbytes", "total bytes"))?;
+        }
+        Ok(total)
+    }
+
+    /// Upload once to `backend`, checking upfront against `backend.budget()`.
+    pub fn place<B: Backend + ?Sized>(
+        self,
+        backend: &B,
+    ) -> Result<PlacedQuantizedWeight, OjasError> {
+        const OP: &str = "QuantizedWeight::place";
+        let id = backend.id();
+        let (packed, scales, biases) = if id == BackendId::Cpu {
+            (self.packed, self.scales, self.biases)
+        } else {
+            let bytes = self.nbytes()?;
+            backend.budget().check_room(bytes as u64)?;
+            let up = |t: &Tensor| -> Result<Tensor, OjasError> {
+                let placed = backend.upload(t)?;
+                if placed.device() != Some(id) {
+                    return Err(OjasError::Placement {
+                        op: OP,
+                        expected: Some(id),
+                        found: placed.device(),
+                    });
+                }
+                Ok(placed)
+            };
+            let p = up(&self.packed)?;
+            let s = self.scales.as_ref().map(up).transpose()?;
+            let b = self.biases.as_ref().map(up).transpose()?;
+            (p, s, b)
+        };
+        Ok(PlacedQuantizedWeight {
+            backend: id,
+            scheme: self.scheme,
+            rows: self.rows,
+            cols: self.cols,
+            packed,
+            scales,
+            biases,
+        })
+    }
+
+    /// Deterministic host dequantization of row `row` into `out` (`out.len() == self.cols`).
+    pub fn dequantize_row_f32(&self, row: usize, out: &mut [f32]) -> Result<(), OjasError> {
+        const OP: &str = "QuantizedWeight::dequantize_row_f32";
+        if row >= self.rows || out.len() != self.cols {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: format!(
+                    "row {row}/{} or out len {}/{}",
+                    self.rows,
+                    out.len(),
+                    self.cols
+                ),
+            });
+        }
+        dequantize_scheme_row_f32(
+            OP,
+            self.scheme,
+            self.cols,
+            self.packed.u32_slice()?,
+            self.scales.as_ref(),
+            self.biases.as_ref(),
+            row,
+            out,
+        )
+    }
+}
+
+/// A [`QuantizedWeight`] resident on a specific backend.
+#[derive(Clone, Debug)]
+pub struct PlacedQuantizedWeight {
+    backend: BackendId,
+    scheme: QuantScheme,
+    rows: usize,
+    cols: usize,
+    packed: Tensor,
+    scales: Option<Tensor>,
+    biases: Option<Tensor>,
+}
+
+impl PlacedQuantizedWeight {
+    /// Backend on which this quantized weight is resident.
+    pub fn backend(&self) -> BackendId {
+        self.backend
+    }
+
+    /// Quantization scheme describing the packed weight encoding.
+    pub fn scheme(&self) -> QuantScheme {
+        self.scheme
+    }
+
+    /// Logical output row count.
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Logical input column count.
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    /// Device-resident packed quantized weight tensor.
+    pub fn packed(&self) -> &Tensor {
+        &self.packed
+    }
+
+    /// Optional device-resident scale tensor.
+    pub fn scales(&self) -> Option<&Tensor> {
+        self.scales.as_ref()
+    }
+
+    /// Optional device-resident bias/zero-point tensor.
+    pub fn biases(&self) -> Option<&Tensor> {
+        self.biases.as_ref()
+    }
+}
+
+/// Deterministic host dequantization of one row of any [`QuantScheme`] into `out[0..cols]`.
+///
+/// Used by `CpuBackend`'s fused `linear_quant_forward` (dequantizing one row/tile at a time
+/// without ever materializing a full `[rows, cols]` weight matrix).
+#[allow(clippy::too_many_arguments)]
+pub fn dequantize_scheme_row_f32(
+    op: &'static str,
+    scheme: QuantScheme,
+    cols: usize,
+    packed: &[u32],
+    scales: Option<&Tensor>,
+    biases: Option<&Tensor>,
+    row: usize,
+    out: &mut [f32],
+) -> Result<(), OjasError> {
+    let words = scheme.packed_words_per_row(op, cols)?;
+    let row_words = &packed[row * words..(row + 1) * words];
+    match scheme {
+        QuantScheme::Affine(spec) => {
+            let s_slice = scales
+                .ok_or_else(|| OjasError::Shape {
+                    op,
+                    detail: "missing affine scales".to_string(),
+                })?
+                .bf16_slice()?;
+            let b_slice = biases
+                .ok_or_else(|| OjasError::Shape {
+                    op,
+                    detail: "missing affine biases".to_string(),
+                })?
+                .bf16_slice()?;
+            let gs = spec.group_size();
+            let groups = cols / gs;
+            let per_word = spec.bits.codes_per_word();
+            let lane_bits = spec.bits.bits();
+            let mask = spec.bits.max_code();
+            let wpg = spec.words_per_group();
+            for g in 0..groups {
+                let scale = flush(bf16_to_f32(s_slice[row * groups + g]));
+                let bias = flush(bf16_to_f32(b_slice[row * groups + g]));
+                for w in 0..wpg {
+                    let word = row_words[g * wpg + w];
+                    for lane in 0..per_word {
+                        let code = ((word >> (lane_bits * lane as u32)) & mask) as f32;
+                        let r = flush(scale.mul_add(code, bias));
+                        if !r.is_finite() {
+                            return Err(OjasError::NonFinite { op });
+                        }
+                        let bf = f32_to_bf16(r);
+                        if !bf16_is_finite(bf) {
+                            return Err(OjasError::NonFinite { op });
+                        }
+                        out[g * gs + w * per_word + lane] = bf16_to_f32(bf);
+                    }
+                }
+            }
+            Ok(())
+        }
+        QuantScheme::GgufQ4K => {
+            let blocks_per_row = cols / QK_K;
+            let mut block_bytes = [0u8; Q4_K_BLOCK_BYTES];
+            let mut block_out = [0.0f32; QK_K];
+            for b in 0..blocks_per_row {
+                let w_base = b * (Q4_K_BLOCK_BYTES / 4);
+                for w in 0..(Q4_K_BLOCK_BYTES / 4) {
+                    let le = row_words[w_base + w].to_le_bytes();
+                    block_bytes[w * 4..w * 4 + 4].copy_from_slice(&le);
+                }
+                dequantize_q4_k_block(&block_bytes, &mut block_out)?;
+                out[b * QK_K..(b + 1) * QK_K].copy_from_slice(&block_out);
+            }
+            Ok(())
+        }
+        QuantScheme::GgufQ6K => {
+            let blocks_per_row = cols / QK_K;
+            let mut block_bytes = [0u8; Q6_K_BLOCK_BYTES];
+            let mut block_out = [0.0f32; QK_K];
+            for b in 0..blocks_per_row {
+                let byte_base = b * Q6_K_BLOCK_BYTES;
+                for (i, slot) in block_bytes.iter_mut().enumerate() {
+                    let byte_idx = byte_base + i;
+                    let word = row_words[byte_idx >> 2];
+                    *slot = ((word >> ((byte_idx & 3) * 8)) & 0xFF) as u8;
+                }
+                dequantize_q6_k_block(&block_bytes, &mut block_out)?;
+                out[b * QK_K..(b + 1) * QK_K].copy_from_slice(&block_out);
+            }
+            Ok(())
+        }
+        QuantScheme::Int8PerChannel => {
+            let s_slice = scales
+                .ok_or_else(|| OjasError::Shape {
+                    op,
+                    detail: "missing int8 scales".to_string(),
+                })?
+                .f32_slice()?;
+            let scale = s_slice[row];
+            if !scale.is_finite() {
+                return Err(OjasError::NonFinite { op });
+            }
+            for (w_idx, chunk) in out.chunks_mut(4).enumerate() {
+                let word = row_words[w_idx];
+                for (lane, dst) in chunk.iter_mut().enumerate() {
+                    let q = ((word >> (lane * 8)) & 0xFF) as u8 as i8;
+                    *dst = (q as f32) * scale;
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]

@@ -46,6 +46,17 @@ for (uint k = 0u; k < GEN_THREADS / 32u; ++k) total += sh[k];
 return total;
 }
 
+inline float gen_block_max(float v, threadgroup float *sh, uint tid, uint sg, uint lane) {
+v = simd_max(v);
+if (lane == 0u) sh[sg] = v;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+float peak = 0.0f;
+if (tid == 0u) {
+for (uint k = 0u; k < GEN_THREADS / 32u; ++k) peak = fmax(peak, sh[k]);
+}
+return peak;
+}
+
 // Extended-range float: value = m * 2^e, with |m| in [1, 2) for finite non-zero values.
 struct GenWideFloat {
 float m;
@@ -489,13 +500,14 @@ kernel void ojas_gen_dropout_bwd(
     if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
 }
 
-// mse_loss_forward (stage 1 partial): Mean squared error loss reduction: mean((pred - target)^2).
+// mse_loss_forward (pass 2 stage 1 max-scaled partial): Mean squared error loss reduction: mean((pred - target)^2).
 kernel void ojas_gen_mse_loss_fwd_partial(
     device const float *x0 [[buffer(0)]],
     device const float *x1 [[buffer(1)]],
-    device float *y0 [[buffer(2)]],
-    device atomic_uint *st [[buffer(3)]],
-    constant uint &n [[buffer(4)]],
+    device const float *scale_buf [[buffer(2)]],
+    device float *y0 [[buffer(3)]],
+    device atomic_uint *st [[buffer(4)]],
+    constant uint &n [[buffer(5)]],
     uint tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
@@ -503,24 +515,22 @@ kernel void ojas_gen_mse_loss_fwd_partial(
 {
     threadgroup float sh[GEN_THREADS / 32u];
     const uint start = tg * GEN_CHUNK;
-    bool bad_in = false;
-    bool bad_out = false;
+    const float m = scale_buf[0];
     float acc = 0.0f;
-    for (uint j = 0u; j < GEN_CHUNK / GEN_THREADS; ++j) {
-        const uint i = start + j * GEN_THREADS + tid;
-        if (i < n) {
-            const float p = x0[i];
-            const float t = x1[i];
-            if (!isfinite(p)) bad_in = true;
-            if (!isfinite(t)) bad_in = true;
-            const float d = (p - t);
-            const float t_val = (d * d);
-            if (!isfinite(t_val)) bad_out = true;
-            acc += t_val;
+    if (m > 0.0f) {
+        for (uint j = 0u; j < GEN_CHUNK / GEN_THREADS; ++j) {
+            const uint i = start + j * GEN_THREADS + tid;
+            if (i < n) {
+                const float p = x0[i];
+                const float t = x1[i];
+                if (isfinite(p) && isfinite(t)) {
+                    const float u = precise::divide(0.5f * p - 0.5f * t, m);
+                    const float ua = fmin(fabs(u), 1.0f);
+                    acc += ua * ua;
+                }
+            }
         }
     }
-    if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);
-    if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
     float total = gen_block_sum(acc, sh, tid, sg, lane);
     if (tid == 0u) {
         if (!isfinite(total)) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
@@ -545,20 +555,23 @@ kernel void ojas_gen_mse_loss_bwd(
     const float t = x1[i];
     if (!isfinite(p)) bad_in = true;
     if (!isfinite(t)) bad_in = true;
-    const float _y0_v = (p_scale * (p - t));
+    const float d = (p - t);
+    const float s = p_scale;
+    const float _y0_v = ((isfinite(d)) ? ((s * d)) : (((s * p) - (s * t))));
     if (!isfinite(_y0_v)) bad_out = true;
     y0[i] = _y0_v;
     if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);
     if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
 }
 
-// l1_loss_forward (stage 1 partial): Mean absolute error loss reduction: mean(|pred - target|).
+// l1_loss_forward (pass 2 stage 1 max-scaled partial): Mean absolute error loss reduction: mean(|pred - target|).
 kernel void ojas_gen_l1_loss_fwd_partial(
     device const float *x0 [[buffer(0)]],
     device const float *x1 [[buffer(1)]],
-    device float *y0 [[buffer(2)]],
-    device atomic_uint *st [[buffer(3)]],
-    constant uint &n [[buffer(4)]],
+    device const float *scale_buf [[buffer(2)]],
+    device float *y0 [[buffer(3)]],
+    device atomic_uint *st [[buffer(4)]],
+    constant uint &n [[buffer(5)]],
     uint tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
@@ -566,23 +579,22 @@ kernel void ojas_gen_l1_loss_fwd_partial(
 {
     threadgroup float sh[GEN_THREADS / 32u];
     const uint start = tg * GEN_CHUNK;
-    bool bad_in = false;
-    bool bad_out = false;
+    const float m = scale_buf[0];
     float acc = 0.0f;
-    for (uint j = 0u; j < GEN_CHUNK / GEN_THREADS; ++j) {
-        const uint i = start + j * GEN_THREADS + tid;
-        if (i < n) {
-            const float p = x0[i];
-            const float t = x1[i];
-            if (!isfinite(p)) bad_in = true;
-            if (!isfinite(t)) bad_in = true;
-            const float t_val = fabs((p - t));
-            if (!isfinite(t_val)) bad_out = true;
-            acc += t_val;
+    if (m > 0.0f) {
+        for (uint j = 0u; j < GEN_CHUNK / GEN_THREADS; ++j) {
+            const uint i = start + j * GEN_THREADS + tid;
+            if (i < n) {
+                const float p = x0[i];
+                const float t = x1[i];
+                if (isfinite(p) && isfinite(t)) {
+                    const float u = precise::divide(0.5f * p - 0.5f * t, m);
+                    const float ua = fmin(fabs(u), 1.0f);
+                    acc += ua;
+                }
+            }
         }
     }
-    if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);
-    if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
     float total = gen_block_sum(acc, sh, tid, sg, lane);
     if (tid == 0u) {
         if (!isfinite(total)) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
@@ -617,14 +629,15 @@ kernel void ojas_gen_l1_loss_bwd(
     if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
 }
 
-// huber_loss_forward (stage 1 partial): Huber loss reduction with threshold delta > 0.
+// huber_loss_forward (pass 2 stage 1 max-scaled partial): Huber loss reduction with threshold delta > 0.
 kernel void ojas_gen_huber_loss_fwd_partial(
     device const float *x0 [[buffer(0)]],
     device const float *x1 [[buffer(1)]],
-    device float *y0 [[buffer(2)]],
-    device atomic_uint *st [[buffer(3)]],
-    constant uint &n [[buffer(4)]],
-    constant float &p_delta [[buffer(5)]],
+    device const float *scale_buf [[buffer(2)]],
+    device float *y0 [[buffer(3)]],
+    device atomic_uint *st [[buffer(4)]],
+    constant uint &n [[buffer(5)]],
+    constant float &p_delta [[buffer(6)]],
     uint tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
@@ -632,25 +645,31 @@ kernel void ojas_gen_huber_loss_fwd_partial(
 {
     threadgroup float sh[GEN_THREADS / 32u];
     const uint start = tg * GEN_CHUNK;
-    bool bad_in = false;
-    bool bad_out = false;
+    const float m = scale_buf[0];
     float acc = 0.0f;
-    for (uint j = 0u; j < GEN_CHUNK / GEN_THREADS; ++j) {
-        const uint i = start + j * GEN_THREADS + tid;
-        if (i < n) {
-            const float p = x0[i];
-            const float t = x1[i];
-            if (!isfinite(p)) bad_in = true;
-            if (!isfinite(t)) bad_in = true;
-            const float a = fabs((p - t));
-            const float dd = p_delta;
-            const float t_val = (((a <= dd)) ? ((0.5f * (a * a))) : ((dd * (a - (0.5f * dd)))));
-            if (!isfinite(t_val)) bad_out = true;
-            acc += t_val;
+    if (m > 0.0f) {
+        const float half_delta = 0.5f * p_delta;
+        const bool quad_only = (half_delta >= m);
+        const float d_scaled = quad_only ? 1.0f : precise::divide(half_delta, m);
+        for (uint j = 0u; j < GEN_CHUNK / GEN_THREADS; ++j) {
+            const uint i = start + j * GEN_THREADS + tid;
+            if (i < n) {
+                const float p = x0[i];
+                const float t = x1[i];
+                if (isfinite(p) && isfinite(t)) {
+                    const float u = precise::divide(0.5f * p - 0.5f * t, m);
+                    const float ua = fmin(fabs(u), 1.0f);
+                    if (quad_only) {
+                        acc += 0.5f * (ua * ua);
+                    } else if (ua < d_scaled) {
+                        acc += 0.5f * ua * precise::divide(ua, d_scaled);
+                    } else {
+                        acc += ua - 0.5f * d_scaled;
+                    }
+                }
+            }
         }
     }
-    if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);
-    if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
     float total = gen_block_sum(acc, sh, tid, sg, lane);
     if (tid == 0u) {
         if (!isfinite(total)) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
@@ -686,6 +705,789 @@ kernel void ojas_gen_huber_loss_bwd(
     if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
 }
 
+// bce_loss_forward (stage 1 partial): Binary cross-entropy loss reduction: -mean(t * ln(p) + (1 - t) * ln(1 - p)).
+kernel void ojas_gen_bce_loss_fwd_partial(
+    device const float *x0 [[buffer(0)]],
+    device const float *x1 [[buffer(1)]],
+    device float *y0 [[buffer(2)]],
+    device atomic_uint *st [[buffer(3)]],
+    constant uint &n [[buffer(4)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float sh[GEN_THREADS / 32u];
+    const uint start = tg * GEN_CHUNK;
+    bool bad_in = false;
+    bool bad_out = false;
+    float acc = 0.0f;
+    for (uint j = 0u; j < GEN_CHUNK / GEN_THREADS; ++j) {
+        const uint i = start + j * GEN_THREADS + tid;
+        if (i < n) {
+            const float p = x0[i];
+            const float t = x1[i];
+            if (!isfinite(p)) bad_in = true;
+            if (!isfinite(t)) bad_in = true;
+            const bool dom_ok = (((p >= 0.0f) && (p <= 1.0f)) && ((t >= 0.0f) && (t <= 1.0f)));
+            const float term1 = (((t == 0.0f)) ? (0.0f) : ((((p == 0.0f)) ? (NAN) : ((t * precise::log(p))))));
+            const float term2 = (((t == 1.0f)) ? (0.0f) : ((((p == 1.0f)) ? (NAN) : (((1.0f - t) * precise::log((1.0f - p)))))));
+            const float t_val = ((dom_ok) ? ((-((term1 + term2)))) : (NAN));
+            if (!isfinite(t_val)) bad_out = true;
+            acc += t_val;
+        }
+    }
+    if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);
+    if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
+    float total = gen_block_sum(acc, sh, tid, sg, lane);
+    if (tid == 0u) {
+        if (!isfinite(total)) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
+        y0[tg] = total;
+    }
+}
+
+// bce_loss_backward: BCE loss backward: dpred = (pred - target) / (pred * (1 - pred) * N).
+kernel void ojas_gen_bce_loss_bwd(
+    device const float *x0 [[buffer(0)]],
+    device const float *x1 [[buffer(1)]],
+    device float *y0 [[buffer(2)]],
+    device atomic_uint *st [[buffer(3)]],
+    constant uint &n [[buffer(4)]],
+    constant float &p_inv_n [[buffer(5)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= n) return;
+    bool bad_in = false;
+    bool bad_out = false;
+    const float p = x0[i];
+    const float t = x1[i];
+    if (!isfinite(p)) bad_in = true;
+    if (!isfinite(t)) bad_in = true;
+    const bool dom_ok = (((p > 0.0f) && (p < 1.0f)) && ((t >= 0.0f) && (t <= 1.0f)));
+    const float dx = ((dom_ok) ? ((precise::divide((p - t), (p * (1.0f - p))) * p_inv_n)) : (NAN));
+    const float _y0_v = dx;
+    if (!isfinite(_y0_v)) bad_out = true;
+    y0[i] = _y0_v;
+    if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);
+    if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
+}
+
+// bce_with_logits_forward (stage 1 partial): Numerically stable BCE-with-logits forward reduction.
+kernel void ojas_gen_bce_with_logits_fwd_partial(
+    device const float *x0 [[buffer(0)]],
+    device const float *x1 [[buffer(1)]],
+    device float *y0 [[buffer(2)]],
+    device atomic_uint *st [[buffer(3)]],
+    constant uint &n [[buffer(4)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float sh[GEN_THREADS / 32u];
+    const uint start = tg * GEN_CHUNK;
+    bool bad_in = false;
+    bool bad_out = false;
+    float acc = 0.0f;
+    for (uint j = 0u; j < GEN_CHUNK / GEN_THREADS; ++j) {
+        const uint i = start + j * GEN_THREADS + tid;
+        if (i < n) {
+            const float x = x0[i];
+            const float t = x1[i];
+            if (!isfinite(x)) bad_in = true;
+            if (!isfinite(t)) bad_in = true;
+            const float mx = fmax(x, 0.0f);
+            const float ax = fabs(x);
+            const float l1p = precise::log((1.0f + precise::exp((-(ax)))));
+            const float t_val = ((mx - (x * t)) + l1p);
+            if (!isfinite(t_val)) bad_out = true;
+            acc += t_val;
+        }
+    }
+    if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);
+    if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
+    float total = gen_block_sum(acc, sh, tid, sg, lane);
+    if (tid == 0u) {
+        if (!isfinite(total)) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
+        y0[tg] = total;
+    }
+}
+
+// bce_with_logits_backward: BCE-with-logits backward: dlogits = (sigmoid(x) - t) / N.
+kernel void ojas_gen_bce_with_logits_bwd(
+    device const float *x0 [[buffer(0)]],
+    device const float *x1 [[buffer(1)]],
+    device float *y0 [[buffer(2)]],
+    device atomic_uint *st [[buffer(3)]],
+    constant uint &n [[buffer(4)]],
+    constant float &p_inv_n [[buffer(5)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= n) return;
+    bool bad_in = false;
+    bool bad_out = false;
+    const float x = x0[i];
+    const float t = x1[i];
+    if (!isfinite(x)) bad_in = true;
+    if (!isfinite(t)) bad_in = true;
+    const float sig = (((x >= 0.0f)) ? (precise::divide(1.0f, (1.0f + precise::exp((-(x)))))) : (precise::divide(precise::exp(x), (1.0f + precise::exp(x)))));
+    const float _y0_v = ((sig - t) * p_inv_n);
+    if (!isfinite(_y0_v)) bad_out = true;
+    y0[i] = _y0_v;
+    if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);
+    if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
+}
+
+// bce_loss_with_opts_forward (elementwise): Configurable BCE loss forward (pos_weight, weight, mask, reduction).
+kernel void ojas_gen_bce_loss_opts_fwd_elem(
+device const float *x0 [[buffer(0)]],
+device const float *x1 [[buffer(1)]],
+device const float *x2 [[buffer(2)]],
+device const float *x3 [[buffer(3)]],
+device const float *x4 [[buffer(4)]],
+device float *y0 [[buffer(5)]],
+device atomic_uint *st [[buffer(6)]],
+constant uint &n [[buffer(7)]],
+constant uint &pw_len [[buffer(8)]],
+constant uint &has_weight [[buffer(9)]],
+constant uint &has_mask [[buffer(10)]],
+uint i [[thread_position_in_grid]])
+{
+if (i >= n) return;
+bool bad_in = false;
+bool bad_out = false;
+bool dom_ok = true;
+bool active = true;
+if (has_mask != 0u) {
+float mv = x4[i];
+if (!isfinite(mv)) bad_in = true;
+if (mv < 0.0f) dom_ok = false;
+if (mv == 0.0f) active = false;
+}
+float pw_v = 1.0f;
+if (pw_len != 0u) {
+pw_v = x2[i % pw_len];
+if (!isfinite(pw_v)) bad_in = true;
+if (pw_v < 0.0f) dom_ok = false;
+}
+float w_v = 1.0f;
+if (has_weight != 0u) {
+w_v = x3[i];
+if (!isfinite(w_v)) bad_in = true;
+if (w_v < 0.0f) dom_ok = false;
+}
+float p = x0[i]; float t = x1[i];
+if (!isfinite(p) || !isfinite(t)) bad_in = true;
+bool pt_ok = dom_ok && p >= 0.0f && p <= 1.0f && t >= 0.0f && t <= 1.0f;
+float term1 = (t == 0.0f || pw_v == 0.0f) ? 0.0f : ((p == 0.0f) ? NAN : (pw_v * t * precise::log(p)));
+float term2 = (t == 1.0f) ? 0.0f : ((p == 1.0f) ? NAN : ((1.0f - t) * precise::log(1.0f - p)));
+float loss_i = pt_ok ? (-w_v * (term1 + term2)) : NAN;
+float out_v = active ? loss_i : (dom_ok ? 0.0f : NAN);
+if (!isfinite(out_v)) bad_out = true;
+y0[i] = out_v;
+if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);
+if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
+}
+
+// bce_loss_with_opts_forward (stage 1 partial): Configurable BCE loss forward (pos_weight, weight, mask, reduction).
+kernel void ojas_gen_bce_loss_opts_fwd_partial(
+device const float *x0 [[buffer(0)]],
+device const float *x1 [[buffer(1)]],
+device const float *x2 [[buffer(2)]],
+device const float *x3 [[buffer(3)]],
+device const float *x4 [[buffer(4)]],
+device float *y0 [[buffer(5)]],
+device float *y1 [[buffer(6)]],
+device atomic_uint *st [[buffer(7)]],
+constant uint &n [[buffer(8)]],
+constant uint &pw_len [[buffer(9)]],
+constant uint &has_weight [[buffer(10)]],
+constant uint &has_mask [[buffer(11)]],
+uint tg [[threadgroup_position_in_grid]],
+uint tid [[thread_index_in_threadgroup]],
+uint sg [[simdgroup_index_in_threadgroup]],
+uint lane [[thread_index_in_simdgroup]])
+{
+threadgroup float sh[GEN_THREADS / 32u];
+const uint start = tg * GEN_CHUNK;
+bool bad_in = false;
+bool bad_out = false;
+float acc_s = 0.0f;
+float acc_c = 0.0f;
+for (uint j = 0u; j < GEN_CHUNK / GEN_THREADS; ++j) {
+const uint i = start + j * GEN_THREADS + tid;
+if (i < n) {
+bool dom_ok = true;
+bool active = true;
+if (has_mask != 0u) {
+float mv = x4[i];
+if (!isfinite(mv)) bad_in = true;
+if (mv < 0.0f) dom_ok = false;
+if (mv == 0.0f) active = false;
+}
+float pw_v = 1.0f;
+if (pw_len != 0u) {
+pw_v = x2[i % pw_len];
+if (!isfinite(pw_v)) bad_in = true;
+if (pw_v < 0.0f) dom_ok = false;
+}
+float w_v = 1.0f;
+if (has_weight != 0u) {
+w_v = x3[i];
+if (!isfinite(w_v)) bad_in = true;
+if (w_v < 0.0f) dom_ok = false;
+}
+float p = x0[i]; float t = x1[i];
+if (!isfinite(p) || !isfinite(t)) bad_in = true;
+bool pt_ok = dom_ok && p >= 0.0f && p <= 1.0f && t >= 0.0f && t <= 1.0f;
+float term1 = (t == 0.0f || pw_v == 0.0f) ? 0.0f : ((p == 0.0f) ? NAN : (pw_v * t * precise::log(p)));
+float term2 = (t == 1.0f) ? 0.0f : ((p == 1.0f) ? NAN : ((1.0f - t) * precise::log(1.0f - p)));
+float loss_i = pt_ok ? (-w_v * (term1 + term2)) : NAN;
+if (active) {
+if (!isfinite(loss_i)) bad_out = true;
+acc_s += loss_i;
+acc_c += 1.0f;
+} else if (!dom_ok) {
+bad_out = true;
+}
+}
+}
+if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);
+if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
+float total_s = gen_block_sum(acc_s, sh, tid, sg, lane);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+float total_c = gen_block_sum(acc_c, sh, tid, sg, lane);
+if (tid == 0u) {
+if (!isfinite(total_s)) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
+y0[tg] = total_s;
+y1[tg] = total_c;
+}
+}
+
+// bce_loss_with_opts_backward: Configurable BCE loss backward (pos_weight, weight, mask, grad_output).
+kernel void ojas_gen_bce_loss_opts_bwd(
+device const float *x0 [[buffer(0)]],
+device const float *x1 [[buffer(1)]],
+device const float *x2 [[buffer(2)]],
+device const float *x3 [[buffer(3)]],
+device const float *x4 [[buffer(4)]],
+device const float *x5 [[buffer(5)]],
+device float *y0 [[buffer(6)]],
+device atomic_uint *st [[buffer(7)]],
+constant uint &n [[buffer(8)]],
+constant uint &pw_len [[buffer(9)]],
+constant uint &has_weight [[buffer(10)]],
+constant uint &has_mask [[buffer(11)]],
+constant uint &grad_mode [[buffer(12)]],
+constant float &scale [[buffer(13)]],
+uint i [[thread_position_in_grid]])
+{
+if (i >= n) return;
+bool bad_in = false;
+bool bad_out = false;
+bool dom_ok = true;
+bool active = true;
+if (has_mask != 0u) {
+float mv = x4[i];
+if (!isfinite(mv)) bad_in = true;
+if (mv < 0.0f) dom_ok = false;
+if (mv == 0.0f) active = false;
+}
+float pw_v = 1.0f;
+if (pw_len != 0u) {
+pw_v = x2[i % pw_len];
+if (!isfinite(pw_v)) bad_in = true;
+if (pw_v < 0.0f) dom_ok = false;
+}
+float w_v = 1.0f;
+if (has_weight != 0u) {
+w_v = x3[i];
+if (!isfinite(w_v)) bad_in = true;
+if (w_v < 0.0f) dom_ok = false;
+}
+float g_v = 1.0f;
+if (grad_mode == 1u) {
+g_v = x5[0];
+if (!isfinite(g_v)) bad_in = true;
+} else if (grad_mode == 2u) {
+g_v = x5[i];
+if (!isfinite(g_v)) bad_in = true;
+}
+float p = x0[i]; float t = x1[i];
+if (!isfinite(p) || !isfinite(t)) bad_in = true;
+bool pt_ok = dom_ok && p > 0.0f && p < 1.0f && t >= 0.0f && t <= 1.0f;
+float num = (1.0f - t) * p - pw_v * t * (1.0f - p);
+float den = p * (1.0f - p);
+float d_i = pt_ok ? precise::divide(num, den) : NAN;
+float out_v = active ? (d_i * w_v * g_v * scale) : (dom_ok ? 0.0f : NAN);
+if (!isfinite(out_v)) bad_out = true;
+y0[i] = out_v;
+if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);
+if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
+}
+
+// bce_with_logits_with_opts_forward (elementwise): Configurable BCE-with-logits forward (pos_weight, weight, mask, reduction).
+kernel void ojas_gen_bce_with_logits_opts_fwd_elem(
+device const float *x0 [[buffer(0)]],
+device const float *x1 [[buffer(1)]],
+device const float *x2 [[buffer(2)]],
+device const float *x3 [[buffer(3)]],
+device const float *x4 [[buffer(4)]],
+device float *y0 [[buffer(5)]],
+device atomic_uint *st [[buffer(6)]],
+constant uint &n [[buffer(7)]],
+constant uint &pw_len [[buffer(8)]],
+constant uint &has_weight [[buffer(9)]],
+constant uint &has_mask [[buffer(10)]],
+uint i [[thread_position_in_grid]])
+{
+if (i >= n) return;
+bool bad_in = false;
+bool bad_out = false;
+bool dom_ok = true;
+bool active = true;
+if (has_mask != 0u) {
+float mv = x4[i];
+if (!isfinite(mv)) bad_in = true;
+if (mv < 0.0f) dom_ok = false;
+if (mv == 0.0f) active = false;
+}
+float pw_v = 1.0f;
+if (pw_len != 0u) {
+pw_v = x2[i % pw_len];
+if (!isfinite(pw_v)) bad_in = true;
+if (pw_v < 0.0f) dom_ok = false;
+}
+float w_v = 1.0f;
+if (has_weight != 0u) {
+w_v = x3[i];
+if (!isfinite(w_v)) bad_in = true;
+if (w_v < 0.0f) dom_ok = false;
+}
+float x = x0[i]; float t = x1[i];
+if (!isfinite(x) || !isfinite(t)) bad_in = true;
+float max_neg_x = fmax(-x, 0.0f);
+float log_term = max_neg_x + precise::log(1.0f + precise::exp(-fabs(x)));
+float log_weight = 1.0f + (pw_v - 1.0f) * t;
+float loss_i = dom_ok ? (w_v * ((1.0f - t) * x + log_weight * log_term)) : NAN;
+float out_v = active ? loss_i : (dom_ok ? 0.0f : NAN);
+if (!isfinite(out_v)) bad_out = true;
+y0[i] = out_v;
+if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);
+if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
+}
+
+// bce_with_logits_with_opts_forward (stage 1 partial): Configurable BCE-with-logits forward (pos_weight, weight, mask, reduction).
+kernel void ojas_gen_bce_with_logits_opts_fwd_partial(
+device const float *x0 [[buffer(0)]],
+device const float *x1 [[buffer(1)]],
+device const float *x2 [[buffer(2)]],
+device const float *x3 [[buffer(3)]],
+device const float *x4 [[buffer(4)]],
+device float *y0 [[buffer(5)]],
+device float *y1 [[buffer(6)]],
+device atomic_uint *st [[buffer(7)]],
+constant uint &n [[buffer(8)]],
+constant uint &pw_len [[buffer(9)]],
+constant uint &has_weight [[buffer(10)]],
+constant uint &has_mask [[buffer(11)]],
+uint tg [[threadgroup_position_in_grid]],
+uint tid [[thread_index_in_threadgroup]],
+uint sg [[simdgroup_index_in_threadgroup]],
+uint lane [[thread_index_in_simdgroup]])
+{
+threadgroup float sh[GEN_THREADS / 32u];
+const uint start = tg * GEN_CHUNK;
+bool bad_in = false;
+bool bad_out = false;
+float acc_s = 0.0f;
+float acc_c = 0.0f;
+for (uint j = 0u; j < GEN_CHUNK / GEN_THREADS; ++j) {
+const uint i = start + j * GEN_THREADS + tid;
+if (i < n) {
+bool dom_ok = true;
+bool active = true;
+if (has_mask != 0u) {
+float mv = x4[i];
+if (!isfinite(mv)) bad_in = true;
+if (mv < 0.0f) dom_ok = false;
+if (mv == 0.0f) active = false;
+}
+float pw_v = 1.0f;
+if (pw_len != 0u) {
+pw_v = x2[i % pw_len];
+if (!isfinite(pw_v)) bad_in = true;
+if (pw_v < 0.0f) dom_ok = false;
+}
+float w_v = 1.0f;
+if (has_weight != 0u) {
+w_v = x3[i];
+if (!isfinite(w_v)) bad_in = true;
+if (w_v < 0.0f) dom_ok = false;
+}
+float x = x0[i]; float t = x1[i];
+if (!isfinite(x) || !isfinite(t)) bad_in = true;
+float max_neg_x = fmax(-x, 0.0f);
+float log_term = max_neg_x + precise::log(1.0f + precise::exp(-fabs(x)));
+float log_weight = 1.0f + (pw_v - 1.0f) * t;
+float loss_i = dom_ok ? (w_v * ((1.0f - t) * x + log_weight * log_term)) : NAN;
+if (active) {
+if (!isfinite(loss_i)) bad_out = true;
+acc_s += loss_i;
+acc_c += 1.0f;
+} else if (!dom_ok) {
+bad_out = true;
+}
+}
+}
+if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);
+if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
+float total_s = gen_block_sum(acc_s, sh, tid, sg, lane);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+float total_c = gen_block_sum(acc_c, sh, tid, sg, lane);
+if (tid == 0u) {
+if (!isfinite(total_s)) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
+y0[tg] = total_s;
+y1[tg] = total_c;
+}
+}
+
+// bce_with_logits_with_opts_backward: Configurable BCE-with-logits backward (pos_weight, weight, mask, grad_output).
+kernel void ojas_gen_bce_with_logits_opts_bwd(
+device const float *x0 [[buffer(0)]],
+device const float *x1 [[buffer(1)]],
+device const float *x2 [[buffer(2)]],
+device const float *x3 [[buffer(3)]],
+device const float *x4 [[buffer(4)]],
+device const float *x5 [[buffer(5)]],
+device float *y0 [[buffer(6)]],
+device atomic_uint *st [[buffer(7)]],
+constant uint &n [[buffer(8)]],
+constant uint &pw_len [[buffer(9)]],
+constant uint &has_weight [[buffer(10)]],
+constant uint &has_mask [[buffer(11)]],
+constant uint &grad_mode [[buffer(12)]],
+constant float &scale [[buffer(13)]],
+uint i [[thread_position_in_grid]])
+{
+if (i >= n) return;
+bool bad_in = false;
+bool bad_out = false;
+bool dom_ok = true;
+bool active = true;
+if (has_mask != 0u) {
+float mv = x4[i];
+if (!isfinite(mv)) bad_in = true;
+if (mv < 0.0f) dom_ok = false;
+if (mv == 0.0f) active = false;
+}
+float pw_v = 1.0f;
+if (pw_len != 0u) {
+pw_v = x2[i % pw_len];
+if (!isfinite(pw_v)) bad_in = true;
+if (pw_v < 0.0f) dom_ok = false;
+}
+float w_v = 1.0f;
+if (has_weight != 0u) {
+w_v = x3[i];
+if (!isfinite(w_v)) bad_in = true;
+if (w_v < 0.0f) dom_ok = false;
+}
+float g_v = 1.0f;
+if (grad_mode == 1u) {
+g_v = x5[0];
+if (!isfinite(g_v)) bad_in = true;
+} else if (grad_mode == 2u) {
+g_v = x5[i];
+if (!isfinite(g_v)) bad_in = true;
+}
+float x = x0[i]; float t = x1[i];
+if (!isfinite(x) || !isfinite(t)) bad_in = true;
+float sig = (x >= 0.0f) ? precise::divide(1.0f, 1.0f + precise::exp(-x)) : precise::divide(precise::exp(x), 1.0f + precise::exp(x));
+float d_i = dom_ok ? (sig * (1.0f + (pw_v - 1.0f) * t) - pw_v * t) : NAN;
+float out_v = active ? (d_i * w_v * g_v * scale) : (dom_ok ? 0.0f : NAN);
+if (!isfinite(out_v)) bad_out = true;
+y0[i] = out_v;
+if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);
+if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
+}
+
+// kl_div_forward (stage 1 partial): KL divergence forward reduction: mean(targets * (ln(targets) - log_probs)).
+kernel void ojas_gen_kl_div_fwd_partial(
+    device const float *x0 [[buffer(0)]],
+    device const float *x1 [[buffer(1)]],
+    device float *y0 [[buffer(2)]],
+    device atomic_uint *st [[buffer(3)]],
+    constant uint &n [[buffer(4)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float sh[GEN_THREADS / 32u];
+    const uint start = tg * GEN_CHUNK;
+    bool bad_in = false;
+    bool bad_out = false;
+    float acc = 0.0f;
+    for (uint j = 0u; j < GEN_CHUNK / GEN_THREADS; ++j) {
+        const uint i = start + j * GEN_THREADS + tid;
+        if (i < n) {
+            const float lp = x0[i];
+            const float q = x1[i];
+            if (!isfinite(lp)) bad_in = true;
+            if (!isfinite(q)) bad_in = true;
+            const float t_val = (((q < 0.0f)) ? (NAN) : ((((q == 0.0f)) ? (0.0f) : ((q * (precise::log(q) - lp))))));
+            if (!isfinite(t_val)) bad_out = true;
+            acc += t_val;
+        }
+    }
+    if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);
+    if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
+    float total = gen_block_sum(acc, sh, tid, sg, lane);
+    if (tid == 0u) {
+        if (!isfinite(total)) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
+        y0[tg] = total;
+    }
+}
+
+// kl_div_backward: KL divergence backward: dlog_probs = -targets / N.
+kernel void ojas_gen_kl_div_bwd(
+    device const float *x0 [[buffer(0)]],
+    device const float *x1 [[buffer(1)]],
+    device float *y0 [[buffer(2)]],
+    device atomic_uint *st [[buffer(3)]],
+    constant uint &n [[buffer(4)]],
+    constant float &p_inv_n [[buffer(5)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= n) return;
+    bool bad_in = false;
+    bool bad_out = false;
+    const float lp = x0[i];
+    const float q = x1[i];
+    if (!isfinite(lp)) bad_in = true;
+    if (!isfinite(q)) bad_in = true;
+    const float dx = (((q < 0.0f)) ? (NAN) : ((((q == 0.0f)) ? (0.0f) : (((-(q)) * p_inv_n)))));
+    const float _y0_v = dx;
+    if (!isfinite(_y0_v)) bad_out = true;
+    y0[i] = _y0_v;
+    if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);
+    if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
+}
+
+// log_softmax_forward: Numerically stable row-wise log-softmax forward.
+kernel void ojas_gen_log_softmax_fwd(
+device const float *x0 [[buffer(0)]],
+device float *y0 [[buffer(1)]],
+device atomic_uint *st [[buffer(2)]],
+constant uint &rows [[buffer(3)]],
+constant uint &cols [[buffer(4)]],
+uint tg [[threadgroup_position_in_grid]],
+uint tid [[thread_index_in_threadgroup]],
+uint sg [[simdgroup_index_in_threadgroup]],
+uint lane [[thread_index_in_simdgroup]])
+{
+if (tg >= rows) return;
+threadgroup float sh[GEN_THREADS / 32u];
+const uint base = tg * cols;
+bool bad_in = false;
+bool bad_out = false;
+float local_max = -3.40282347e+38f;
+for (uint c = tid; c < cols; c += GEN_THREADS) {
+float v = x0[base + c];
+if (!isfinite(v)) bad_in = true;
+if (v > local_max) local_max = v;
+}
+local_max = simd_max(local_max);
+if (lane == 0u) sh[sg] = local_max;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (tid == 0u) {
+float p = sh[0];
+for (uint k = 1u; k < GEN_THREADS / 32u; ++k) if (sh[k] > p) p = sh[k];
+sh[0] = p;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+float peak = sh[0];
+float local_sum = 0.0f;
+for (uint c = tid; c < cols; c += GEN_THREADS) {
+local_sum += precise::exp(x0[base + c] - peak);
+}
+float sum_exp = gen_block_sum(local_sum, sh, tid, sg, lane);
+if (tid == 0u) sh[0] = peak + precise::log(sum_exp);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+float lse = sh[0];
+for (uint c = tid; c < cols; c += GEN_THREADS) {
+float res = x0[base + c] - lse;
+if (!isfinite(res)) bad_out = true;
+y0[base + c] = res;
+}
+if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);
+if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
+}
+
+// log_softmax_backward: Row-wise log-softmax backward: dx = g - exp(y) * sum(g).
+kernel void ojas_gen_log_softmax_bwd(
+device const float *x0 [[buffer(0)]],
+device const float *x1 [[buffer(1)]],
+device float *y0 [[buffer(2)]],
+device atomic_uint *st [[buffer(3)]],
+constant uint &rows [[buffer(4)]],
+constant uint &cols [[buffer(5)]],
+uint tg [[threadgroup_position_in_grid]],
+uint tid [[thread_index_in_threadgroup]],
+uint sg [[simdgroup_index_in_threadgroup]],
+uint lane [[thread_index_in_simdgroup]])
+{
+if (tg >= rows) return;
+threadgroup float sh[GEN_THREADS / 32u];
+const uint base = tg * cols;
+bool bad_in = false;
+bool bad_out = false;
+float local_sum = 0.0f;
+for (uint c = tid; c < cols; c += GEN_THREADS) {
+float yv = x0[base + c];
+float gv = x1[base + c];
+if (!isfinite(yv) || !isfinite(gv)) bad_in = true;
+local_sum += gv;
+}
+float sum_g = gen_block_sum(local_sum, sh, tid, sg, lane);
+if (tid == 0u) sh[0] = sum_g;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+float sg_val = sh[0];
+for (uint c = tid; c < cols; c += GEN_THREADS) {
+float res = x1[base + c] - precise::exp(x0[base + c]) * sg_val;
+if (!isfinite(res)) bad_out = true;
+y0[base + c] = res;
+}
+if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);
+if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
+}
+
+// nll_loss_forward (stage 1 partial): Negative log-likelihood forward reduction over log_probs and u32 targets.
+kernel void ojas_gen_nll_loss_fwd_partial(
+device const float *x0 [[buffer(0)]],
+device const uint *u0 [[buffer(1)]],
+device float *y0 [[buffer(2)]],
+device atomic_uint *st [[buffer(3)]],
+constant uint &rows [[buffer(4)]],
+constant uint &cols [[buffer(5)]],
+constant uint &has_ignore [[buffer(6)]],
+constant uint &ignore_idx [[buffer(7)]],
+uint tg [[threadgroup_position_in_grid]],
+uint tid [[thread_index_in_threadgroup]],
+uint sg [[simdgroup_index_in_threadgroup]],
+uint lane [[thread_index_in_simdgroup]])
+{
+threadgroup float sh[GEN_THREADS / 32u];
+const uint start = tg * GEN_CHUNK;
+bool bad_in = false;
+bool bad_out = false;
+float acc = 0.0f;
+for (uint j = 0u; j < GEN_CHUNK / GEN_THREADS; ++j) {
+const uint r = start + j * GEN_THREADS + tid;
+if (r < rows) {
+const uint t = u0[r];
+if (has_ignore == 0u || t != ignore_idx) {
+if (t >= cols) {
+bad_out = true;
+} else {
+const float lp = x0[r * cols + t];
+if (!isfinite(lp)) bad_in = true;
+acc -= lp;
+}
+}
+}
+}
+if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);
+if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
+float total = gen_block_sum(acc, sh, tid, sg, lane);
+if (tid == 0u) {
+if (!isfinite(total)) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
+y0[tg] = total;
+}
+}
+
+// nll_loss_backward: Negative log-likelihood backward scattering -1/valid to target indices.
+kernel void ojas_gen_nll_loss_bwd(
+device const float *x0 [[buffer(0)]],
+device const uint *u0 [[buffer(1)]],
+device float *y0 [[buffer(2)]],
+device atomic_uint *st [[buffer(3)]],
+constant uint &total [[buffer(4)]],
+constant uint &cols [[buffer(5)]],
+constant uint &has_ignore [[buffer(6)]],
+constant uint &ignore_idx [[buffer(7)]],
+constant float &scale [[buffer(8)]],
+uint i [[thread_position_in_grid]])
+{
+if (i >= total) return;
+bool bad_in = false;
+bool bad_out = false;
+if (!isfinite(x0[i])) bad_in = true;
+const uint r = i / cols;
+const uint c = i - r * cols;
+const uint t = u0[r];
+float res = 0.0f;
+if (has_ignore == 0u || t != ignore_idx) {
+if (t >= cols) { res = NAN; bad_out = true; }
+else if (c == t) { res = scale; }
+}
+if (!isfinite(res)) bad_out = true;
+y0[i] = res;
+if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);
+if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
+}
+
+// softplus_forward: Numerically stable elementwise softplus(x) = log(1 + exp(x)).
+kernel void ojas_gen_softplus_fwd(
+    device const float *x0 [[buffer(0)]],
+    device float *y0 [[buffer(1)]],
+    device atomic_uint *st [[buffer(2)]],
+    constant uint &n [[buffer(3)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= n) return;
+    bool bad_in = false;
+    bool bad_out = false;
+    const float x = x0[i];
+    if (!isfinite(x)) bad_in = true;
+    const float u = precise::exp((-(fabs(x))));
+    const float s = (1.0f + u);
+    const float d = (s - 1.0f);
+    const float lp = (((d == 0.0f)) ? (u) : ((u * precise::divide(precise::log(s), d))));
+    const float _y0_v = (((x >= 0.0f)) ? ((x + lp)) : (lp));
+    if (!isfinite(_y0_v)) bad_out = true;
+    y0[i] = _y0_v;
+    if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);
+    if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
+}
+
+// softplus_backward: Softplus backward: dx = g * sigmoid(x).
+kernel void ojas_gen_softplus_bwd(
+    device const float *x0 [[buffer(0)]],
+    device const float *x1 [[buffer(1)]],
+    device float *y0 [[buffer(2)]],
+    device atomic_uint *st [[buffer(3)]],
+    constant uint &n [[buffer(4)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= n) return;
+    bool bad_in = false;
+    bool bad_out = false;
+    const float x = x0[i];
+    const float g = x1[i];
+    if (!isfinite(x)) bad_in = true;
+    if (!isfinite(g)) bad_in = true;
+    const float u = precise::exp((-(fabs(x))));
+    const float denom = (1.0f + u);
+    const float sig = (((x >= 0.0f)) ? (precise::divide(1.0f, denom)) : (precise::divide(u, denom)));
+    const float _y0_v = (g * sig);
+    if (!isfinite(_y0_v)) bad_out = true;
+    y0[i] = _y0_v;
+    if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);
+    if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
+}
+
 // Stage 2 of deterministic BlockReduceMean: sum chunk partials and divide by n.
 kernel void ojas_gen_reduce_mean_finish(
 device const float *part [[buffer(0)]],
@@ -709,5 +1511,200 @@ if (!isfinite(mean)) {
 atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
 }
 out[0] = mean;
+}
+}
+
+// Stage 2 of masked BCE reduction: sum chunk losses and active counts.
+kernel void ojas_gen_reduce_masked_finish(
+device const float *part_s [[buffer(0)]],
+device const float *part_c [[buffer(1)]],
+device float *out [[buffer(2)]],
+device atomic_uint *st [[buffer(3)]],
+constant uint &count [[buffer(4)]],
+constant uint &mode [[buffer(5)]],
+uint tid [[thread_index_in_threadgroup]],
+uint sg [[simdgroup_index_in_threadgroup]],
+uint lane [[thread_index_in_simdgroup]])
+{
+threadgroup float sh[GEN_THREADS / 32u];
+float acc_s = 0.0f;
+float acc_c = 0.0f;
+for (uint j = tid; j < count; j += GEN_THREADS) {
+acc_s += part_s[j];
+acc_c += part_c[j];
+}
+float total_s = gen_block_sum(acc_s, sh, tid, sg, lane);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+float total_c = gen_block_sum(acc_c, sh, tid, sg, lane);
+if (tid == 0u) {
+float res = total_s;
+if (mode == 0u) {
+res = (total_c == 0.0f) ? NAN : precise::divide(total_s, total_c);
+}
+if (!isfinite(res)) {
+atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
+}
+out[0] = res;
+}
+}
+
+// Stage 1 active-element count for masked BCE backward Mean.
+kernel void ojas_gen_mask_count_partial(
+device const float *mask [[buffer(0)]],
+device float *part [[buffer(1)]],
+device atomic_uint *st [[buffer(2)]],
+constant uint &n [[buffer(3)]],
+uint tg [[threadgroup_position_in_grid]],
+uint tid [[thread_index_in_threadgroup]],
+uint sg [[simdgroup_index_in_threadgroup]],
+uint lane [[thread_index_in_simdgroup]])
+{
+threadgroup float sh[GEN_THREADS / 32u];
+const uint start = tg * GEN_CHUNK;
+bool bad_in = false;
+float acc = 0.0f;
+for (uint j = 0u; j < GEN_CHUNK / GEN_THREADS; ++j) {
+const uint i = start + j * GEN_THREADS + tid;
+if (i < n) {
+const float mv = mask[i];
+if (!isfinite(mv) || mv < 0.0f) bad_in = true;
+if (mv > 0.0f) acc += 1.0f;
+}
+}
+if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);
+float total = gen_block_sum(acc, sh, tid, sg, lane);
+if (tid == 0u) part[tg] = total;
+}
+
+// Stage 2 active-element scale for masked BCE backward Mean.
+kernel void ojas_gen_mask_scale_finish(
+device const float *part [[buffer(0)]],
+device const float *grad [[buffer(1)]],
+device float *out [[buffer(2)]],
+device atomic_uint *st [[buffer(3)]],
+constant uint &count [[buffer(4)]],
+constant uint &has_grad [[buffer(5)]],
+uint tid [[thread_index_in_threadgroup]],
+uint sg [[simdgroup_index_in_threadgroup]],
+uint lane [[thread_index_in_simdgroup]])
+{
+threadgroup float sh[GEN_THREADS / 32u];
+float acc = 0.0f;
+for (uint j = tid; j < count; j += GEN_THREADS) {
+acc += part[j];
+}
+float total = gen_block_sum(acc, sh, tid, sg, lane);
+if (tid == 0u) {
+float g = 1.0f;
+if (has_grad != 0u) {
+g = grad[0];
+if (!isfinite(g)) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);
+}
+float res = (total > 0.0f) ? precise::divide(g, total) : NAN;
+if (!isfinite(res)) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
+out[0] = res;
+}
+}
+// Pass 1 stage 1 of two-pass max-rescaled loss reduction: max |0.5 * p - 0.5 * t| per chunk.
+kernel void ojas_gen_diff_max_partial(
+device const float *x0 [[buffer(0)]],
+device const float *x1 [[buffer(1)]],
+device float *y0 [[buffer(2)]],
+device atomic_uint *st [[buffer(3)]],
+constant uint &n [[buffer(4)]],
+uint tg [[threadgroup_position_in_grid]],
+uint tid [[thread_index_in_threadgroup]],
+uint sg [[simdgroup_index_in_threadgroup]],
+uint lane [[thread_index_in_simdgroup]])
+{
+threadgroup float sh[GEN_THREADS / 32u];
+const uint start = tg * GEN_CHUNK;
+bool bad_in = false;
+float m_acc = 0.0f;
+for (uint j = 0u; j < GEN_CHUNK / GEN_THREADS; ++j) {
+const uint i = start + j * GEN_THREADS + tid;
+if (i < n) {
+const float p = x0[i];
+const float t = x1[i];
+if (!isfinite(p) || !isfinite(t)) {
+bad_in = true;
+} else {
+m_acc = fmax(m_acc, fabs(0.5f * p - 0.5f * t));
+}
+}
+}
+if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);
+float peak = gen_block_max(m_acc, sh, tid, sg, lane);
+if (tid == 0u) {
+y0[tg] = peak;
+}
+}
+
+// Pass 1 stage 2 of two-pass max-rescaled loss reduction: reduce chunk maxima to scalar M.
+kernel void ojas_gen_diff_max_finish(
+device const float *part [[buffer(0)]],
+device float *out_max [[buffer(1)]],
+constant uint &count [[buffer(2)]],
+uint tid [[thread_index_in_threadgroup]],
+uint sg [[simdgroup_index_in_threadgroup]],
+uint lane [[thread_index_in_simdgroup]])
+{
+threadgroup float sh[GEN_THREADS / 32u];
+float m_acc = 0.0f;
+for (uint j = tid; j < count; j += GEN_THREADS) {
+m_acc = fmax(m_acc, part[j]);
+}
+float peak = gen_block_max(m_acc, sh, tid, sg, lane);
+if (tid == 0u) {
+out_max[0] = peak;
+}
+}
+
+// Pass 2 stage 2 of two-pass max-rescaled loss reduction: sum scaled partials, divide by n, and rescale.
+// loss_kind: 0 = MSE, 1 = L1, 2 = Huber.
+kernel void ojas_gen_reduce_max_scaled_finish(
+device const float *part [[buffer(0)]],
+device const float *scale_buf [[buffer(1)]],
+device float *out [[buffer(2)]],
+device atomic_uint *st [[buffer(3)]],
+constant uint &count [[buffer(4)]],
+constant float &n_f32 [[buffer(5)]],
+constant uint &loss_kind [[buffer(6)]],
+constant float &delta [[buffer(7)]],
+uint tid [[thread_index_in_threadgroup]],
+uint sg [[simdgroup_index_in_threadgroup]],
+uint lane [[thread_index_in_simdgroup]])
+{
+threadgroup float sh[GEN_THREADS / 32u];
+float acc = 0.0f;
+for (uint j = tid; j < count; j += GEN_THREADS) {
+acc += part[j];
+}
+float total = gen_block_sum(acc, sh, tid, sg, lane);
+if (tid == 0u) {
+const float m = scale_buf[0];
+float res = 0.0f;
+if (m > 0.0f) {
+const float mean = precise::divide(total, n_f32);
+if (loss_kind == 0u) {
+const float s = 2.0f * m;
+res = s * (s * mean);
+} else if (loss_kind == 1u) {
+res = (2.0f * mean) * m;
+} else {
+if (0.5f * delta >= m) {
+const float s = 2.0f * m;
+res = s * (s * mean);
+} else if (delta <= 1.0f) {
+res = ((2.0f * delta) * mean) * m;
+} else {
+res = ((2.0f * mean) * m) * delta;
+}
+}
+}
+if (!isfinite(res)) {
+atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);
+}
+out[0] = res;
 }
 }

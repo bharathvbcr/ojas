@@ -587,6 +587,10 @@ fn trainer_mut<B: Backend>(m: &mut Model<B>) -> Result<&mut Trainer<Autocast<B>>
 }
 
 fn step_on<B: Backend>(m: &mut Model<B>, batches: Option<&[Batch]>) -> Result<StepOut, OjasError> {
+    // Release any cached inference scheduler so the trainer retains unique
+    // ownership of its parameter tensors during in-place optimizer updates.
+    m.sample_pool = None;
+    m.sample_pool_step = None;
     let trainer = trainer_mut(m)?;
     let report = match batches {
         None => trainer.step()?,
@@ -710,6 +714,8 @@ fn apply_objective_adamw<B: Backend + Clone>(
     }
     obj.step = next_step;
     obj.tokens = obj.tokens.saturating_add(step_tokens);
+    m.sample_pool = None;
+    m.sample_pool_step = None;
 
     Ok(StepOut {
         loss,
@@ -1249,6 +1255,8 @@ impl Build for FromCheckpoint {
             backend,
             spec: *trainer.spec(),
             weights: Weights::Training(Box::new(trainer)),
+            sample_pool: None,
+            sample_pool_step: None,
         })
     }
 }

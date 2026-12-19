@@ -164,6 +164,14 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     ),
     ("silu_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
     ("silu_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    (
+        "swiglu_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "swiglu_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
     ("mul_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
     ("mul_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
     ("add_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
@@ -174,6 +182,10 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     ),
     (
         "check_finite",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "check_bias_neg_inf",
         GridKind::Folded("lane i >= word 0 (elements)"),
     ),
     (
@@ -390,6 +402,22 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     ("ce_fwd", GridKind::Folded("workgroup row >= word 0 (rows)")),
     ("ce_bwd", GridKind::Folded("workgroup row >= word 0 (rows)")),
     (
+        "seq_log_probs_fwd",
+        GridKind::Folded("workgroup row >= word 0 (rows)"),
+    ),
+    (
+        "seq_log_probs_bwd",
+        GridKind::Folded("workgroup row >= word 0 (rows)"),
+    ),
+    (
+        "log_sigmoid_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "log_sigmoid_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
         "lce_stats",
         GridKind::Folded("workgroup row >= word 0 (tile rows)"),
     ),
@@ -405,9 +433,19 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         "widen_bf16",
         GridKind::Folded("lane i >= word 0 (elements)"),
     ),
+    ("widen_f16", GridKind::Folded("lane i >= word 0 (elements)")),
     (
         "narrow_bf16",
         GridKind::Folded("lane 2 * j >= word 0 (elements)"),
+    ),
+    // math_ops.wgsl.
+    (
+        "strided_binary",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "strided_unary",
+        GridKind::Folded("lane i >= word 0 (elements)"),
     ),
     (
         "narrow_f16",
@@ -479,6 +517,32 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     (
         "bn_eval_stats",
         GridKind::Folded("lane c >= word 0 (channels)"),
+    ),
+    // quant.wgsl
+    (
+        "dequant_affine_bf16_gs",
+        GridKind::Folded("pair >= word 0 (num_pairs)"),
+    ),
+    (
+        "linear_quant_fwd",
+        GridKind::Folded("idx >= word 0 * word 1 (M * rows)"),
+    ),
+    // paged_kv.wgsl
+    (
+        "paged_kv_write_f32",
+        GridKind::Folded("idx >= word 0 (N * Hkv * D)"),
+    ),
+    (
+        "paged_kv_write_bf16",
+        GridKind::Folded("idx >= word 0 (N * Hkv * D / 2)"),
+    ),
+    (
+        "paged_kv_write_q8",
+        GridKind::Folded("idx >= word 0 (N * Hkv)"),
+    ),
+    (
+        "paged_attn_fwd",
+        GridKind::Folded("row >= word 0 (B * Tq * H)"),
     ),
     ("bn_apply", GridKind::Folded("lane i >= word 0 (elements)")),
     (
@@ -561,6 +625,87 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     ),
     (
         "rmsprop_apply",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    // exact.wgsl: fixed-order non-FMA Numerics::Exact kernels.
+    (
+        "exact_gemm",
+        GridKind::Folded("lane idx >= word 0 * word 1 (M * N)"),
+    ),
+    (
+        "exact_rms_fwd",
+        GridKind::Folded("lane row >= word 0 (rows)"),
+    ),
+    (
+        "exact_rms_bwd_dx",
+        GridKind::Folded("lane row >= word 0 (rows)"),
+    ),
+    (
+        "exact_rms_bwd_dw",
+        GridKind::Folded("lane col >= word 1 (dim)"),
+    ),
+    (
+        "exact_softmax_fwd",
+        GridKind::Folded("lane row >= word 0 (rows)"),
+    ),
+    (
+        "exact_softmax_bwd",
+        GridKind::Folded("lane row >= word 0 (rows)"),
+    ),
+    (
+        "exact_sdpa_fwd",
+        GridKind::Folded("lane idx >= word 0 * word 1 (heads * time)"),
+    ),
+    (
+        "exact_sdpa_bwd_delta",
+        GridKind::Folded("lane idx >= word 0 (total rows)"),
+    ),
+    (
+        "exact_sdpa_bwd_dq",
+        GridKind::Folded("lane idx >= word 0 * word 1 (heads * time)"),
+    ),
+    (
+        "exact_sdpa_bwd_dk",
+        GridKind::Folded("lane idx >= word 0 * word 1 (kv_heads * time)"),
+    ),
+    (
+        "exact_sdpa_bwd_dv",
+        GridKind::Folded("lane idx >= word 0 * word 1 (kv_heads * time)"),
+    ),
+    (
+        "exact_ce_fwd_rows",
+        GridKind::Folded("lane row >= word 0 (rows)"),
+    ),
+    (
+        "exact_ce_fwd_mean",
+        GridKind::Folded("single workgroup/lane > 0"),
+    ),
+    (
+        "exact_ce_bwd",
+        GridKind::Folded("lane row >= word 0 (rows)"),
+    ),
+    (
+        "exact_silu_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "exact_silu_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "exact_sigmoid_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "exact_sigmoid_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "exact_adamw_check",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "exact_adamw_apply",
         GridKind::Folded("lane i >= word 0 (elements)"),
     ),
     (
@@ -822,6 +967,10 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         GridKind::Folded("lane i >= word 0 (output u32 words)"),
     ),
     (
+        "paged_kv_copy_blocks",
+        GridKind::Folded("lane i >= word 0 (output u32 words)"),
+    ),
+    (
         "paged_attn",
         GridKind::Folded("workgroup row_id >= word 0 (n_tokens * heads)"),
     ),
@@ -972,8 +1121,104 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         GridKind::Folded("lane i >= word 0 (elements)"),
     ),
     (
+        "gen_softplus_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_softplus_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_diff_max_partial",
+        GridKind::Folded("workgroup group >= chunks_of(word 0, GEN_CHUNK)"),
+    ),
+    (
+        "gen_diff_max_finish",
+        GridKind::Single("one workgroup, (1, 1, 1)"),
+    ),
+    (
+        "gen_reduce_max_scaled_finish",
+        GridKind::Single("one workgroup, (1, 1, 1)"),
+    ),
+    (
         "gen_reduce_mean_finish",
         GridKind::Single("one workgroup, (1, 1, 1)"),
+    ),
+    (
+        "gen_reduce_masked_finish",
+        GridKind::Single("one workgroup, (1, 1, 1)"),
+    ),
+    (
+        "gen_mask_count_partial",
+        GridKind::Folded("workgroup group >= chunks_of(word 0, GEN_CHUNK)"),
+    ),
+    (
+        "gen_mask_scale_finish",
+        GridKind::Single("one workgroup, (1, 1, 1)"),
+    ),
+    (
+        "gen_bce_loss_fwd_partial",
+        GridKind::Folded("workgroup group >= chunks_of(word 0, GEN_CHUNK)"),
+    ),
+    (
+        "gen_bce_loss_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_bce_loss_opts_fwd_partial",
+        GridKind::Folded("workgroup group >= chunks_of(word 0, GEN_CHUNK)"),
+    ),
+    (
+        "gen_bce_loss_opts_fwd_elem",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_bce_loss_opts_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_bce_with_logits_fwd_partial",
+        GridKind::Folded("workgroup group >= chunks_of(word 0, GEN_CHUNK)"),
+    ),
+    (
+        "gen_bce_with_logits_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_bce_with_logits_opts_fwd_partial",
+        GridKind::Folded("workgroup group >= chunks_of(word 0, GEN_CHUNK)"),
+    ),
+    (
+        "gen_bce_with_logits_opts_fwd_elem",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_bce_with_logits_opts_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_kl_div_fwd_partial",
+        GridKind::Folded("workgroup group >= chunks_of(word 0, GEN_CHUNK)"),
+    ),
+    (
+        "gen_kl_div_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gen_log_softmax_fwd",
+        GridKind::Folded("workgroup row >= word 0 (rows)"),
+    ),
+    (
+        "gen_log_softmax_bwd",
+        GridKind::Folded("workgroup row >= word 0 (rows)"),
+    ),
+    (
+        "gen_nll_loss_fwd_partial",
+        GridKind::Folded("workgroup group >= chunks_of(word 0, GEN_CHUNK)"),
+    ),
+    (
+        "gen_nll_loss_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
     ),
 ];
 
@@ -1397,8 +1642,12 @@ mod tests {
             WgslModule::Gdn,
             WgslModule::GeneralAttention,
             WgslModule::Spatial,
+            WgslModule::MathOps,
             WgslModule::Quant,
+            WgslModule::QuantUnified,
             WgslModule::PagedKv,
+            WgslModule::PagedKvBlock,
+            WgslModule::Exact,
             WgslModule::GeneratedMath,
         ]
         .into_iter()

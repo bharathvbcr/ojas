@@ -20,6 +20,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod batch_scheduler;
 mod cache;
 mod decode;
 mod device;
@@ -30,9 +31,14 @@ mod readback;
 mod sample;
 mod scheduler;
 
+pub use batch_scheduler::{
+    BatchScheduler, BatchSchedulerConfig, BatchSequenceRequest, CancelReason, FinishReason,
+    PoolStats, RequestId, StepEvent,
+};
 pub use cache::KvCacheDType;
 pub use device::{DeviceDecoder, HostTraffic};
 pub use gpt::{argmax_token, BlockWeights, CpuGpt, GptConfig, GptWeights, KvCache};
+pub use ojas_model::qwen35::Qwen35CacheSnapshot;
 pub use ojas_model::{BlockParams, ModelParams, ModelSpec};
 pub use paged::{BlockTable, PagedKvConfig, PagedKvPool};
 pub use qwen35::Qwen35Decoder;
@@ -41,8 +47,8 @@ pub use sample::{
     SplitMix64,
 };
 pub use scheduler::{
-    ContinuousBatchScheduler, SchedulerConfig, SequenceId, SequenceOutput, SequenceRequest,
-    StepReport,
+    token_logprob, ContinuousBatchScheduler, SchedulerConfig, ScoreOutput, SequenceId,
+    SequenceOutput, SequenceRequest, StepReport,
 };
 
 #[doc(hidden)]

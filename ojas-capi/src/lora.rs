@@ -444,18 +444,54 @@ fn block_with_lora<G: Graph>(
     )?;
     let raw_v = g.reshape(&v, &[batch, t, nkv, dh])?;
 
-    let q = g.rms_norm(&q, &p.q_norm, spec.eps())?;
-    let k = g.rms_norm(&k, &p.k_norm, spec.eps())?;
+    let (q, k) = if spec.qk_norm {
+        let qn = p.q_norm.as_ref().ok_or_else(|| OjasError::Shape {
+            op: "block_with_lora",
+            detail: "spec.qk_norm is true but q_norm parameter is missing".into(),
+        })?;
+        let kn = p.k_norm.as_ref().ok_or_else(|| OjasError::Shape {
+            op: "block_with_lora",
+            detail: "spec.qk_norm is true but k_norm parameter is missing".into(),
+        })?;
+        (
+            g.rms_norm(&q, qn, spec.eps())?,
+            g.rms_norm(&k, kn, spec.eps())?,
+        )
+    } else {
+        (q, k)
+    };
     let q = g.rope(&q, &rope.cos, &rope.sin)?;
     let k = g.rope(&k, &rope.cos, &rope.sin)?;
 
-    let v = match v0 {
-        Some(v0) => g.vres(&raw_v, v0, &p.vr_lambda)?,
-        None => raw_v.clone(),
+    let v = if spec.value_residual {
+        match v0 {
+            Some(v0) => {
+                let vr = p.vr_lambda.as_ref().ok_or_else(|| OjasError::Shape {
+                    op: "block_with_lora",
+                    detail: "spec.value_residual is true but vr_lambda parameter is missing".into(),
+                })?;
+                g.vres(&raw_v, v0, vr)?
+            }
+            None => raw_v.clone(),
+        }
+    } else {
+        raw_v.clone()
     };
 
     let y = attn(g, &q, &k, &v)?;
-    let y = g.gate(&h, &p.gate_w, &p.gate_b, &y)?;
+    let y = if spec.gated_attention {
+        let gw = p.gate_w.as_ref().ok_or_else(|| OjasError::Shape {
+            op: "block_with_lora",
+            detail: "spec.gated_attention is true but gate_w parameter is missing".into(),
+        })?;
+        let gb = p.gate_b.as_ref().ok_or_else(|| OjasError::Shape {
+            op: "block_with_lora",
+            detail: "spec.gated_attention is true but gate_b parameter is missing".into(),
+        })?;
+        g.gate(&h, gw, gb, &y)?
+    } else {
+        y
+    };
     let y = g.reshape(&y, &[batch, t, spec.q_width()])?;
     let o = proj_with_lora(
         g,
@@ -763,6 +799,10 @@ pub fn attach_request(bytes: &[u8], mut check: Check) -> Result<u32, String> {
     if state.decoder.take().is_some() {
         state.decoder_invalidated = true;
     }
+    on_model!(&mut state.engine, m => {
+        m.sample_pool = None;
+        m.sample_pool_step = None;
+    });
     state.lora = Some(lora);
     Ok(count)
 }
@@ -792,8 +832,14 @@ pub fn toggle_request(bytes: &[u8], mut check: Check) -> Result<u8, String> {
     };
     let changed = lora.enabled != enabled;
     lora.enabled = enabled;
-    if changed && state.decoder.take().is_some() {
-        state.decoder_invalidated = true;
+    if changed {
+        if state.decoder.take().is_some() {
+            state.decoder_invalidated = true;
+        }
+        on_model!(&mut state.engine, m => {
+            m.sample_pool = None;
+            m.sample_pool_step = None;
+        });
     }
     Ok(u8::from(enabled))
 }
@@ -927,6 +973,10 @@ pub fn detach_request(bytes: &[u8], mut check: Check) -> Result<(), String> {
     if state.decoder.take().is_some() {
         state.decoder_invalidated = true;
     }
+    on_model!(&mut state.engine, m => {
+        m.sample_pool = None;
+        m.sample_pool_step = None;
+    });
     Ok(())
 }
 

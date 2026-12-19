@@ -33,6 +33,7 @@ fn bwd_geom(
         radius: dims.radius.map_or(Ok(0), |r| u32_dim(op, r))?,
         dead_rows: dims.key_lens && dims.q_len == dims.kv_len,
         bias_grad,
+        allow_neg_inf_bias: dims.allow_neg_inf_bias,
     })
 }
 
@@ -87,6 +88,10 @@ impl MetalBackend {
             .key_lens
             .map(|l| self.arg(OP, l, DType::U32))
             .transpose()?;
+        let mask = opts
+            .mask
+            .map(|m| self.arg(OP, m, DType::Bool))
+            .transpose()?;
         let geom = bwd_geom(OP, geom, &dims, &opts, bias_grad)?;
         let scratch = product(OP, lse_shape(q.shape()))?;
         let mut shapes: Vec<&[usize]> = vec![q.shape(), k.shape(), v.shape()];
@@ -98,6 +103,7 @@ impl MetalBackend {
             args,
             bias: bias_arg,
             lens,
+            mask,
             geom,
         };
         // The guard read the flag as off; the command carries that, not a re-read.

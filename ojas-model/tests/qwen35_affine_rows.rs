@@ -192,7 +192,11 @@ fn row_blocks_dequantise_to_the_parts_load_hf_reads_from_fq8() {
     );
     assert_eq!(
         &dequantised(&gate)[..],
-        attn.wgate.bf16_slice().unwrap(),
+        attn.wgate
+            .as_ref()
+            .expect("Qwen 3.5 attention has wgate")
+            .bf16_slice()
+            .unwrap(),
         "attention wgate"
     );
 }

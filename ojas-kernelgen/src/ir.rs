@@ -77,6 +77,8 @@ pub enum UnaryOp {
     Erf,
     /// Logical negation (`!x`).
     Not,
+    /// Finiteness predicate (`isfinite(x)`).
+    IsFinite,
 }
 
 /// Binary scalar operations.
@@ -240,6 +242,17 @@ impl TargetMask {
     };
 }
 
+/// Regression loss family for two-pass max-rescaled `f32` block reductions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ScaledLossKind {
+    /// Mean squared error: `mean((pred - target)^2)`.
+    Mse,
+    /// Mean absolute error: `mean(|pred - target|)`.
+    L1,
+    /// Huber loss with threshold parameter `delta`: `mean(huber(|pred - target|, delta))`.
+    Huber,
+}
+
 /// Structural pattern of a generated kernel.
 #[derive(Clone, Debug, PartialEq)]
 pub enum KernelKind {
@@ -255,6 +268,17 @@ pub enum KernelKind {
         map_stmts: Vec<Stmt>,
         /// Expression yielding the f32 term to accumulate for element `i`.
         term: Expr,
+    },
+    /// Two-pass max-rescaled deterministic fixed-chunk block reduction (`CHUNK = 4096`,
+    /// `BLOCK = 256`) for regression losses over `(x0 = pred, x1 = target)`.
+    ///
+    /// Pass 1 computes `M = max_i |0.5 * pred[i] - 0.5 * target[i]|` across chunks so `M`
+    /// never overflows even for opposite-sign `FLT_MAX` inputs. Pass 2 normalizes each
+    /// difference by `M` (when `M > 0`), accumulates bounded `[0, 1]` terms in `f32`,
+    /// divides by `n`, and rescales back in safe multiplication order.
+    BlockReduceMaxScaledMean {
+        /// Regression loss formula to apply.
+        loss: ScaledLossKind,
     },
     /// General N-D broadcast binary forward (up to rank 8).
     BroadcastForward {
@@ -280,6 +304,24 @@ pub enum KernelKind {
     RowSoftmaxForward,
     /// Row-wise softmax backward (`dx = y * (g - dot(g, y))`).
     RowSoftmaxBackward,
+    /// Numerically stable row-wise log-softmax forward (`[rows, cols] -> [rows, cols]`).
+    RowLogSoftmaxForward,
+    /// Row-wise log-softmax backward (`dx = g - exp(y) * sum(g)`).
+    RowLogSoftmaxBackward,
+    /// Two-stage chunked NLL loss forward over `log_probs` `[rows, cols]` and `u32` `targets` `[rows]`.
+    NllLossForward,
+    /// NLL loss backward scattering `scale` to `[r, targets[r]]` and zero elsewhere.
+    NllLossBackward,
+    /// Configurable BCE forward (`pos_weight`, `weight`, `mask`, and `Mean`/`Sum`/`None` reduction).
+    BceOptsForward {
+        /// When `true`, inputs are logits; when `false`, inputs are probabilities in `[0, 1]`.
+        from_logits: bool,
+    },
+    /// Configurable BCE backward (`pos_weight`, `weight`, `mask`, optional `grad_output`).
+    BceOptsBackward {
+        /// When `true`, inputs are logits; when `false`, inputs are probabilities in `[0, 1]`.
+        from_logits: bool,
+    },
 }
 
 /// Complete declarative specification of one kernel.
@@ -606,6 +648,15 @@ pub fn infer_expr_type(
                     if ty != ScalarType::Bool {
                         return Err(format!(
                             "kernel `{}` UnaryOp::Not requires Bool, got {ty:?}",
+                            spec.op_name
+                        ));
+                    }
+                    Ok(ScalarType::Bool)
+                }
+                UnaryOp::IsFinite => {
+                    if ty != ScalarType::F32 {
+                        return Err(format!(
+                            "kernel `{}` UnaryOp::IsFinite requires F32, got {ty:?}",
                             spec.op_name
                         ));
                     }

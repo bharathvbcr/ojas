@@ -108,31 +108,30 @@ use ojas_core::backend_contract::{
 use ojas_core::shapes::{
     accumulate_grad_dims, adamw_step_batch_dims, adamw_step_dims, argmax_rows_dims,
     attention_forward_dims, attention_forward_saving_dims, broadcast_add_forward_dims,
-    broadcast_mul_forward_dims, cached_attention_dims, causal_conv1d_silu_backward_dims,
-    causal_conv1d_silu_forward_dims, causal_conv1d_silu_packed_backward_dims,
-    causal_conv1d_silu_packed_forward_dims, causal_sdpa_backward_dims, causal_sdpa_forward_dims,
-    channel_layer_norm_forward_dims, check_grads_finite_dims, chunked_gdn_backward_dims,
-    chunked_gdn_forward_dims, clip_grad_norm_dims, concat_dims, cross_entropy_mean_backward_dims,
-    cross_entropy_mean_forward_dims, div_backward_dims, div_forward_dims, dropout_backward_dims,
-    dropout_forward_dims, embedding_backward_dims, embedding_forward_dims, exp_backward_dims,
-    exp_forward_dims, fill_dims, gated_rms_norm_backward_dims, gated_rms_norm_forward_dims,
-    gdn_log_decay_backward_dims, gdn_log_decay_forward_dims, gelu_erf_forward_dims,
-    group_norm_backward_dims, group_norm_forward_dims, huber_loss_backward_dims,
-    huber_loss_forward_dims, kv_cache_write_dims, l1_loss_backward_dims, l1_loss_forward_dims,
-    layer_norm_forward_dims, linear_backward_dims, linear_backward_weight_dims,
-    linear_bias_forward_dims, linear_ce_dims, linear_forward_dims, log_backward_dims,
-    log_forward_dims, mse_loss_backward_dims, mse_loss_forward_dims, mul_backward_dims,
-    mul_forward_dims, muon_ns5_step_dims, per_head_sigmoid_gate_backward_dims,
-    per_head_sigmoid_gate_forward_dims, permute_dims, pow_backward_dims, pow_forward_dims,
-    relu_forward_dims, residual_add_backward_dims, residual_add_forward_dims,
+    broadcast_mul_forward_dims, cached_attention_dims, cached_attention_masked_dims,
+    causal_conv1d_silu_backward_dims, causal_conv1d_silu_forward_dims,
+    causal_conv1d_silu_packed_backward_dims, causal_conv1d_silu_packed_forward_dims,
+    causal_sdpa_backward_dims, causal_sdpa_forward_dims, channel_layer_norm_forward_dims,
+    check_grads_finite_dims, chunked_gdn_backward_dims, chunked_gdn_forward_dims,
+    clip_grad_norm_dims, concat_dims, cross_entropy_mean_backward_dims,
+    cross_entropy_mean_forward_dims, embedding_backward_dims, embedding_forward_dims, fill_dims,
+    gated_rms_norm_backward_dims, gated_rms_norm_forward_dims, gdn_log_decay_backward_dims,
+    gdn_log_decay_forward_dims, gelu_erf_forward_dims, group_norm_backward_dims,
+    group_norm_forward_dims, huber_loss_backward_dims, huber_loss_forward_dims,
+    kv_cache_write_dims, l1_loss_backward_dims, l1_loss_forward_dims, layer_norm_forward_dims,
+    linear_backward_dims, linear_backward_weight_dims, linear_bias_forward_dims, linear_ce_dims,
+    linear_forward_dims, log_sigmoid_backward_dims, log_sigmoid_forward_dims,
+    mse_loss_backward_dims, mse_loss_forward_dims, mul_backward_dims, mul_forward_dims,
+    muon_ns5_step_dims, per_head_sigmoid_gate_backward_dims, per_head_sigmoid_gate_forward_dims,
+    permute_dims, relu_forward_dims, residual_add_backward_dims, residual_add_forward_dims,
     rms_norm_backward_dims, rms_norm_forward_dims, rms_qk_norm_backward_dims,
     rms_qk_norm_forward_dims, rms_qkv_norm_forward_dims, rope_half_split_backward_dims,
     rope_half_split_forward_dims, rope_partial_backward_dims, rope_partial_forward_dims,
     scale_forward_dims, sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims,
-    silu_forward_dims, slice_dims, softmax_forward_dims, sqrt_backward_dims, sqrt_forward_dims,
-    sub_backward_dims, sub_forward_dims, topk_rows_dims, value_residual_blend_backward_dims,
-    value_residual_blend_forward_dims, AttentionDims, BroadcastDims, Conv1dDims, GateDims, GdnDims,
-    PartialRopeDims, RmsDims, RopeDims, SdpaDims,
+    silu_forward_dims, slice_dims, softmax_forward_dims, swiglu_backward_dims, swiglu_forward_dims,
+    topk_rows_dims, value_residual_blend_backward_dims, value_residual_blend_forward_dims,
+    AttentionDims, BroadcastDims, Conv1dDims, GateDims, GdnDims, PartialRopeDims, RmsDims,
+    RopeDims, SdpaDims,
 };
 use ojas_core::spatial::{
     conv2d_forward_dims, conv_transpose2d_forward_dims, interpolate_bilinear_forward_dims,
@@ -140,7 +139,7 @@ use ojas_core::spatial::{
     InterleavedRopeDims,
 };
 use ojas_core::{
-    causal_sdpa_grad_shape, mix_seed_stream, AdamWConfig, AdamWScalars, AffineGrad, AttentionOpts,
+    causal_sdpa_grad_shape, AdamWConfig, AdamWScalars, AffineGrad, AttentionOpts,
     BackendCapabilities, BackendCore, BackendFloat, BackendId, BackendInt, BackendModule,
     BackendOptim, Budget, BudgetTrimHandler, CeChunk, CeGrads, Conv2dParams, ConvGrad,
     ConvTranspose2dParams, DType, DeviceBuffer, GatedRmsGrad, GdnDecayGrad, GdnForward, GdnGrad,
@@ -463,6 +462,8 @@ pub const METAL_SUPPORTED_OPS: &[&str] = &[
     "rope_interleaved_backward",
     "silu_forward",
     "silu_backward",
+    "swiglu_forward",
+    "swiglu_backward",
     "mul_forward",
     "mul_backward",
     "residual_add_forward",
@@ -498,6 +499,8 @@ pub const METAL_SUPPORTED_OPS: &[&str] = &[
     "scale_forward",
     "softmax_forward",
     "softmax_backward",
+    "log_softmax_forward",
+    "log_softmax_backward",
     "seq_mean_forward",
     "seq_mean_backward",
     "l2_normalize_forward",
@@ -510,6 +513,20 @@ pub const METAL_SUPPORTED_OPS: &[&str] = &[
     "l1_loss_backward",
     "huber_loss_forward",
     "huber_loss_backward",
+    "log_sigmoid_forward",
+    "log_sigmoid_backward",
+    "bce_loss_forward",
+    "bce_loss_backward",
+    "bce_loss_with_opts_forward",
+    "bce_loss_with_opts_backward",
+    "bce_with_logits_forward",
+    "bce_with_logits_backward",
+    "bce_with_logits_with_opts_forward",
+    "bce_with_logits_with_opts_backward",
+    "kl_div_forward",
+    "kl_div_backward",
+    "nll_loss_forward",
+    "nll_loss_backward",
     "sub_forward",
     "sub_backward",
     "div_forward",
@@ -536,38 +553,117 @@ pub const METAL_SUPPORTED_OPS: &[&str] = &[
     "adamw_step_scaled",
     "linear_cross_entropy_mean",
     "cached_attention_forward",
+    "cached_attention_masked_forward",
     "kv_cache_write",
     "dequant_affine_bf16",
-    "dequant_fp8_bf16",
     "linear_q_forward",
     "linear_q_backward_input",
+    "linear_quant_forward",
     "argmax_rows",
     "topk_rows",
     "cast_bf16",
     "to_bf16",
     "to_f32",
     "autocast_region",
+    "softplus_forward",
+    "softplus_backward",
+    "sequence_log_probs_forward",
+    "sequence_log_probs_backward",
 ];
 
-/// Ops on [`MetalBackend`] that dispatch fixed-order GEMMs under
-/// [`Numerics::Exact`] when [`Conv2dTensorOps::Off`] is active.
+/// Ops on [`MetalBackend`] that dispatch safe-math, fixed-order,
+/// contraction-disabled kernels under [`Numerics::Exact`] when
+/// [`Conv2dTensorOps::Off`] is active.
 pub const METAL_EXACT_OPS: &[&str] = &[
+    "upload",
+    "upload_from",
+    "download",
+    "lend_host",
+    "sync",
+    "cast_bf16",
+    "to_bf16",
+    "to_f32",
+    "autocast_region",
     "linear_forward",
     "linear_backward",
     "linear_backward_input",
     "linear_backward_weight",
     "linear_bias_forward",
+    "linear_accumulate",
+    "linear_q_forward",
+    "linear_q_backward_input",
     "conv2d_forward",
+    "rms_norm_forward",
+    "rms_norm_backward",
+    "softmax_forward",
+    "softmax_backward",
+    "causal_sdpa_forward",
+    "causal_sdpa_backward",
+    "cross_entropy_mean_forward",
+    "cross_entropy_mean_backward",
+    "silu_forward",
+    "silu_backward",
+    "sigmoid_forward",
+    "sigmoid_backward",
+    "mul_forward",
+    "mul_backward",
+    "residual_add_forward",
+    "residual_add_backward",
+    "relu_forward",
+    "relu_backward",
+    "scale_forward",
+    "fill",
+    "accumulate_grad",
+    "scale_grad",
+    "adamw_step",
+    "adamw_step_scaled",
 ];
 
-/// Ops on [`MetalBackend`] that dispatch fixed-order GEMMs under
-/// [`Numerics::Exact`] when `conv2d_forward` TensorOps routing is enabled.
+/// Ops on [`MetalBackend`] that dispatch safe-math, fixed-order kernels under
+/// [`Numerics::Exact`] when `conv2d_forward` TensorOps routing is enabled
+/// (`conv2d_forward` is excluded and fails closed under `Numerics::Exact`).
 const METAL_EXACT_OPS_TENSOROPS_CONV: &[&str] = &[
+    "upload",
+    "upload_from",
+    "download",
+    "lend_host",
+    "sync",
+    "cast_bf16",
+    "to_bf16",
+    "to_f32",
+    "autocast_region",
     "linear_forward",
     "linear_backward",
     "linear_backward_input",
     "linear_backward_weight",
     "linear_bias_forward",
+    "linear_accumulate",
+    "linear_q_forward",
+    "linear_q_backward_input",
+    "rms_norm_forward",
+    "rms_norm_backward",
+    "softmax_forward",
+    "softmax_backward",
+    "causal_sdpa_forward",
+    "causal_sdpa_backward",
+    "cross_entropy_mean_forward",
+    "cross_entropy_mean_backward",
+    "silu_forward",
+    "silu_backward",
+    "sigmoid_forward",
+    "sigmoid_backward",
+    "mul_forward",
+    "mul_backward",
+    "residual_add_forward",
+    "residual_add_backward",
+    "relu_forward",
+    "relu_backward",
+    "scale_forward",
+    "fill",
+    "accumulate_grad",
+    "scale_grad",
+    "adamw_step",
+    "adamw_step_scaled",
 ];
 
 /// Trait `op` methods supported by [`MetalBackend`] under strict
@@ -576,19 +672,69 @@ const METAL_EXACT_OPS_TENSOROPS_CONV: &[&str] = &[
 /// [`OjasError::Unsupported`].
 pub const METAL_STRICT_EXACT_SUPPORTED_OPS: &[&str] = &[
     "upload",
+    "upload_from",
     "download",
     "lend_host",
     "scan_f32_grads",
-    "upload_from",
+    "sync",
+    "cast_bf16",
+    "to_bf16",
+    "to_f32",
+    "autocast_region",
     "linear_forward",
     "linear_backward",
     "linear_backward_input",
     "linear_backward_weight",
-    "conv2d_forward",
     "linear_bias_forward",
-    "sync",
-    "autocast_region",
+    "linear_accumulate",
+    "linear_q_forward",
+    "linear_q_backward_input",
+    "conv2d_forward",
+    "rms_norm_forward",
+    "rms_norm_backward",
+    "softmax_forward",
+    "softmax_backward",
+    "causal_sdpa_forward",
+    "causal_sdpa_backward",
+    "cross_entropy_mean_forward",
+    "cross_entropy_mean_backward",
+    "silu_forward",
+    "silu_backward",
+    "sigmoid_forward",
+    "sigmoid_backward",
+    "mul_forward",
+    "mul_backward",
+    "residual_add_forward",
+    "residual_add_backward",
+    "relu_forward",
+    "relu_backward",
+    "scale_forward",
+    "fill",
+    "accumulate_grad",
+    "scale_grad",
+    "adamw_step",
+    "adamw_step_scaled",
 ];
+
+/// Structured Metal numerics metadata for benchmark and parity reports.
+///
+/// Records Apple GPU subnormal flush-to-zero behavior and the exact/supported
+/// op scope so cross-backend parity reports can flag subnormal-sensitive diffs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MetalNumericsMetadata {
+    /// Requested `BackendCore::numerics` mode (`Numerics::Fast` or `Numerics::Exact`).
+    pub numerics: Numerics,
+    /// Hardware subnormal handling mode (`SubnormalMode::FlushToZero` on Apple GPU).
+    pub subnormals: ojas_core::SubnormalMode,
+    /// Convenience boolean indicating whether subnormals are flushed to zero.
+    pub subnormals_flushed_to_zero: bool,
+    /// Ops covered by fixed-order exact kernels in this configuration.
+    pub exact_ops: &'static [&'static str],
+    /// Ops supported by `MetalBackend` in this configuration.
+    pub supported_ops: &'static [&'static str],
+    /// Human-readable caveat describing subnormal FTZ and `Numerics::Exact` scope.
+    pub caveat: &'static str,
+}
 
 impl MetalBackend {
     /// Capability descriptor for a [`MetalBackend`] configured with `numerics`
@@ -612,11 +758,15 @@ impl MetalBackend {
                 BackendCapabilities {
                     supported_ops: METAL_STRICT_EXACT_SUPPORTED_OPS,
                     exact_ops,
+                    supported_dtypes: &[DType::F32, DType::Bf16, DType::F16, DType::U32],
+                    subnormals: ojas_core::SubnormalMode::FlushToZero,
                 }
             }
             Numerics::Fast => BackendCapabilities {
                 supported_ops: METAL_SUPPORTED_OPS,
                 exact_ops: &[],
+                supported_dtypes: &[DType::F32, DType::Bf16, DType::F16, DType::U32],
+                subnormals: ojas_core::SubnormalMode::FlushToZero,
             },
         }
     }
@@ -628,6 +778,30 @@ impl MetalBackend {
         conv2d_tensorops: Conv2dTensorOps,
     ) -> BackendCapabilities {
         Self::capabilities_for(mode.backend_numerics(), conv2d_tensorops)
+    }
+
+    /// Structured Metal numerics metadata for benchmark and numerical parity
+    /// reports, recording Apple GPU subnormal flush-to-zero behavior and the
+    /// exact/supported op scope under the requested mode.
+    pub const fn benchmark_numerics_metadata(
+        numerics: Numerics,
+        conv2d_tensorops: Conv2dTensorOps,
+    ) -> MetalNumericsMetadata {
+        let caps = Self::capabilities_for(numerics, conv2d_tensorops);
+        MetalNumericsMetadata {
+            numerics,
+            subnormals: caps.subnormals,
+            subnormals_flushed_to_zero: matches!(
+                caps.subnormals,
+                ojas_core::SubnormalMode::FlushToZero
+            ),
+            exact_ops: caps.exact_ops,
+            supported_ops: caps.supported_ops,
+            caveat: "Apple GPU fixed-order GEMMs flush subnormal values (operands, products, \
+                     and results) to zero under Numerics::Exact, and cover only linear_* plus \
+                     non-depthwise conv2d_forward; subnormal-sensitive parity diffs against \
+                     CPU Exact are expected.",
+        }
     }
 
     /// Open the default Metal device on its own thread. Off macOS, or without
@@ -1276,6 +1450,7 @@ impl MetalBackend {
             &dims,
             [&q, &k, &v],
             bias.as_ref(),
+            opts.mask,
             (opts.key_lens, opts.scale),
             kernel,
             NoRoom::Refuse,
@@ -1309,6 +1484,7 @@ impl MetalBackend {
             &dims,
             [&q, &k, &v],
             bias.as_ref(),
+            opts.mask,
             (opts.key_lens, opts.scale),
             NoRoom::Refuse,
         )
@@ -1582,6 +1758,127 @@ impl MetalBackend {
         })
     }
 
+    /// Placement check for zero-copy strided F32/F16 elementwise ops (no contiguity requirement).
+    fn arg_strided(&self, op: &'static str, t: &Tensor) -> Res<Arg> {
+        let buf = t.device_buffer().ok_or(OjasError::Placement {
+            op,
+            expected: Some(BackendId::Metal),
+            found: None,
+        })?;
+        if buf.backend() != BackendId::Metal {
+            return Err(OjasError::Placement {
+                op,
+                expected: Some(BackendId::Metal),
+                found: Some(buf.backend()),
+            });
+        }
+        let mb = buf
+            .as_any()
+            .downcast_ref::<MetalBuffer>()
+            .ok_or_else(|| metal_err(format!("{op}: Metal tensor is not an ojas-metal buffer")))?;
+        if !Arc::ptr_eq(&mb.link, &self.link) {
+            return Err(metal_err(format!(
+                "{op}: tensor belongs to a different MetalBackend device"
+            )));
+        }
+        if !matches!(t.dtype(), DType::F32 | DType::F16) {
+            return Err(OjasError::Dtype {
+                op,
+                expected: DType::F32,
+                got: t.dtype(),
+            });
+        }
+        let n = t.num_elements()?;
+        if n == 0 || t.shape().contains(&0) {
+            return Err(shape(op, "empty tensor"));
+        }
+        Ok(Arg {
+            id: mb.id,
+            off: t.byte_offset(),
+            n,
+        })
+    }
+
+    fn strided_binary_op(
+        &self,
+        op: &'static str,
+        dims: &ojas_core::shapes::StridedBroadcastDims,
+        a: &Tensor,
+        b: &Tensor,
+        mode: u32,
+    ) -> Res<Tensor> {
+        let aa = self.arg_strided(op, a)?;
+        let ba = self.arg_strided(op, b)?;
+        let rank = u32_dim(op, dims.out_shape.len())?;
+        u32_dim(op, dims.out_elems)?;
+        let flags = u32::from(a.dtype() == DType::F16) | (u32::from(b.dtype() == DType::F16) << 1);
+        let mut geom = Vec::with_capacity(3 * dims.out_shape.len().max(1));
+        for &e in &dims.out_shape {
+            geom.push(u32_dim(op, e)?);
+        }
+        for &s in &dims.a_strides {
+            geom.push(u32_dim(op, s)?);
+        }
+        for &s in &dims.b_strides {
+            geom.push(u32_dim(op, s)?);
+        }
+        if geom.is_empty() {
+            geom.push(0);
+        }
+        self.one(
+            op,
+            &dims.out_shape,
+            0,
+            Cmd::StridedBinary {
+                a: aa,
+                b: ba,
+                geom,
+                out_elems: dims.out_elems,
+                rank,
+                mode,
+                flags,
+            },
+        )
+    }
+
+    fn strided_unary_op(
+        &self,
+        op: &'static str,
+        dims: &ojas_core::shapes::StridedUnaryDims,
+        input: &Tensor,
+        mode: u32,
+        scalar: f32,
+    ) -> Res<Tensor> {
+        let xa = self.arg_strided(op, input)?;
+        let rank = u32_dim(op, dims.shape.len())?;
+        u32_dim(op, dims.elems)?;
+        let is_f16 = u32::from(input.dtype() == DType::F16);
+        let mut geom = Vec::with_capacity(2 * dims.shape.len().max(1));
+        for &e in &dims.shape {
+            geom.push(u32_dim(op, e)?);
+        }
+        for &s in &dims.strides {
+            geom.push(u32_dim(op, s)?);
+        }
+        if geom.is_empty() {
+            geom.push(0);
+        }
+        self.one(
+            op,
+            &dims.shape,
+            0,
+            Cmd::StridedUnary {
+                x: xa,
+                geom,
+                out_elems: dims.elems,
+                rank,
+                mode,
+                is_f16,
+                scalar,
+            },
+        )
+    }
+
     /// The host copy of `t`'s ids window `a` (an upload's values), or
     /// [`OjasError::Unsupported`] for ids produced on the device, whose
     /// values the host does not hold.
@@ -1614,26 +1911,29 @@ impl MetalBackend {
     /// operand gives the bits its widened `F32` copy gives.
     fn widened(&self, t: &Tensor) -> Res<Tensor> {
         match t.dtype() {
-            DType::Bf16 => self.widen_bf16_to_f32(t),
+            DType::Bf16 | DType::F16 => self.widen_half_to_f32(t),
             _ => Ok(t.clone()),
         }
     }
 
-    fn widen_bf16_to_f32(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+    fn widen_half_to_f32(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "to_f32";
         match tensor.dtype() {
-            DType::F32 => return Ok(tensor.clone()),
-            DType::Bf16 => {}
-            got => {
-                return Err(OjasError::Dtype {
-                    op: OP,
-                    expected: DType::Bf16,
-                    got,
-                })
+            DType::F32 => Ok(tensor.clone()),
+            DType::Bf16 => {
+                let x = self.arg(OP, tensor, DType::Bf16)?;
+                self.one(OP, tensor.shape(), 0, Cmd::ToF32 { x })
             }
+            DType::F16 => {
+                let x = self.arg(OP, tensor, DType::F16)?;
+                self.one(OP, tensor.shape(), 0, Cmd::ToF32F16 { x })
+            }
+            got => Err(OjasError::Dtype {
+                op: OP,
+                expected: DType::Bf16,
+                got,
+            }),
         }
-        let x = self.arg(OP, tensor, DType::Bf16)?;
-        self.one(OP, tensor.shape(), 0, Cmd::ToF32 { x })
     }
 
     /// A U32 tensor, with its ids range-checked against `limit` on the host
@@ -1975,16 +2275,18 @@ impl MetalBackend {
     /// heads read their KV head in place. A call with a radius, or with key
     /// lengths and `Tq == Tk` (dead query rows), runs the scalar kernel: the
     /// flash and split-K kernels have neither rule. `masks` is the call's `(key_lens, scale)`.
+    #[allow(clippy::too_many_arguments)]
     fn attn_forward(
         &self,
         op: &'static str,
         dims: &AttentionDims,
         qkv: [&Tensor; 3],
         bias: Option<&Tensor>,
+        mask: Option<&Tensor>,
         masks: (Option<&Tensor>, Option<f32>),
         no_room: NoRoom,
     ) -> Res<(Tensor, Tensor)> {
-        self.attn_forward_with(op, dims, qkv, bias, masks, AttnKernel::Auto, no_room)
+        self.attn_forward_with(op, dims, qkv, bias, mask, masks, AttnKernel::Auto, no_room)
     }
 
     /// [`Self::attn_forward`] with the kernel family chosen: what the
@@ -1998,6 +2300,7 @@ impl MetalBackend {
         dims: &AttentionDims,
         [q, k, v]: [&Tensor; 3],
         bias: Option<&Tensor>,
+        mask: Option<&Tensor>,
         (key_lens, scale): (Option<&Tensor>, Option<f32>),
         kernel: AttnKernel,
         no_room: NoRoom,
@@ -2005,6 +2308,7 @@ impl MetalBackend {
         let (qa, ka, va) = (self.f32(op, q)?, self.f32(op, k)?, self.f32(op, v)?);
         let bias_arg = bias.map(|b| self.f32(op, b)).transpose()?;
         let lens_arg = key_lens.map(|l| self.arg(op, l, DType::U32)).transpose()?;
+        let mask_arg = mask.map(|m| self.arg(op, m, DType::Bool)).transpose()?;
         let geom = attn_launch(op, dims)?;
         let extra = attn_extra(op, dims, scale)?;
         let scalar_only = extra.scalar_only();
@@ -2016,6 +2320,7 @@ impl MetalBackend {
             v: va,
             bias: bias_arg,
             lens: lens_arg,
+            mask: mask_arg,
             geom,
             extra,
         };
@@ -2112,6 +2417,16 @@ impl MetalBackend {
             *slot = self.f32(op, t)?;
         }
         let geom = sdpa_launch(op, dims, window, true)?;
+        if geom.d > ojas_core::backend_contract::METAL_MAX_GENERAL_HEAD_DIM
+            && !self.link.has_tensorops()
+        {
+            return Err(OjasError::Unsupported {
+                op,
+                detail: "Metal's 512-dim attention backward runs on the TensorOps matrix units, \
+                         which this device lacks"
+                    .to_string(),
+            });
+        }
         let scratch = product(op, lse_shape(q.shape()))?;
         let mut out = self
             .outputs_with(
@@ -2308,17 +2623,16 @@ fn gated_rms_geom(op: &'static str, d: &RmsDims) -> Res<(u32, u32)> {
 /// The partial rope kernel's `(rows, dim, rotary, mode)` of validated `d`.
 fn rope_partial_geom(op: &'static str, d: &PartialRopeDims) -> Res<([u32; 3], RopeMode)> {
     u32_dim(op, product(op, &[d.rows, d.dim])?)?;
-    let mode = RopeMode::TimeDim {
-        time: u32_dim(op, d.time)?,
-        heads: u32_dim(op, d.heads)?,
-    };
     Ok((
         [
             u32_dim(op, d.rows)?,
             u32_dim(op, d.dim)?,
             u32_dim(op, d.rotary)?,
         ],
-        mode,
+        RopeMode::TimeDim {
+            time: u32_dim(op, d.time)?,
+            heads: u32_dim(op, d.heads)?,
+        },
     ))
 }
 
@@ -2486,6 +2800,10 @@ fn rope_mode(op: &'static str, dims: &RopeDims) -> Res<(u32, u32, RopeMode)> {
     let mode = match dims.layout {
         RopeLayout::Same => RopeMode::Same,
         RopeLayout::TimeDim { time, heads } => RopeMode::TimeDim {
+            time: u32_dim(op, time)?,
+            heads: u32_dim(op, heads)?,
+        },
+        RopeLayout::BatchTimeDim { time, heads, .. } => RopeMode::BatchTimeDim {
             time: u32_dim(op, time)?,
             heads: u32_dim(op, heads)?,
         },
@@ -2700,6 +3018,7 @@ fn routes_to_encoder_attn_within(dims: &AttentionDims, tensorops: bool, max_rati
         && !dims.causal
         && dims.window.is_none()
         && dims.bias.is_none()
+        && dims.mask.is_none()
         && padded_ok
         && masks_ok
         && dims.kv_heads > 0
@@ -2718,6 +3037,8 @@ fn attn_extra(op: &'static str, dims: &AttentionDims, scale: Option<f32>) -> Res
         scale: attention_scale(u32_dim(op, dims.head_dim)?, scale)?,
         radius: dims.radius.map_or(Ok(0), |r| u32_dim(op, r))?,
         dead_rows: dims.key_lens && dims.q_len == dims.kv_len,
+        has_mask: dims.mask.is_some(),
+        allow_neg_inf_bias: dims.allow_neg_inf_bias,
     })
 }
 
@@ -2791,6 +3112,16 @@ fn attn_launch(op: &'static str, dims: &AttentionDims) -> Res<AttnGeom> {
                     u32_dim(op, b.batch)?,
                     u32_dim(op, b.heads)?,
                     u32_dim(op, b.queries)?,
+                ])
+            })
+            .transpose()?,
+        mask: dims
+            .mask
+            .map(|m| {
+                Ok::<_, OjasError>([
+                    u32_dim(op, m.batch)?,
+                    u32_dim(op, m.heads)?,
+                    u32_dim(op, m.queries)?,
                 ])
             })
             .transpose()?,
@@ -3317,7 +3648,6 @@ impl BackendCore for MetalBackend {
     }
 
     fn cast_bf16(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
-        self.refuse_non_exact("cast_bf16")?;
         const OP: &str = "cast_bf16";
         let x = self.f32(OP, tensor)?;
         self.one(OP, tensor.shape(), 0, Cmd::RoundBf16 { x })
@@ -3336,7 +3666,6 @@ impl BackendCore for MetalBackend {
     /// Rounded on the device. A host tensor is [`OjasError::Placement`], as
     /// for every Metal op; nothing is downloaded.
     fn to_bf16(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
-        self.refuse_non_exact("to_bf16")?;
         const OP: &str = "to_bf16";
         match tensor.dtype() {
             DType::Bf16 => return Ok(tensor.clone()),
@@ -3368,8 +3697,7 @@ impl BackendCore for MetalBackend {
     /// Widened exactly on the device. A host tensor is
     /// [`OjasError::Placement`], as for every Metal op.
     fn to_f32(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
-        self.refuse_non_exact("to_f32")?;
-        self.widen_bf16_to_f32(tensor)
+        self.widen_half_to_f32(tensor)
     }
 
     /// AdamW runs in place with no scratch; Muon reserves
@@ -3463,7 +3791,6 @@ impl BackendFloat for MetalBackend {
     /// `U32` store the value, `Bf16` its pattern. The output is the only
     /// charge.
     fn fill(&self, shape: &[usize], dtype: DType, value: f32) -> Result<Tensor, OjasError> {
-        self.refuse_non_exact("fill")?;
         const OP: &str = "fill";
         let n = fill_dims(shape, dtype, value)?;
         let bytes = n.checked_mul(dtype.size()).ok_or_else(|| overflow(OP))?;
@@ -3509,18 +3836,48 @@ impl BackendFloat for MetalBackend {
     }
 
     fn relu_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
-        self.refuse_non_exact("relu_forward")?;
         const OP: &str = "relu_forward";
         relu_forward_dims(input)?;
         refuse_bf16_pointwise(OP, &[input])?;
-        let x = self.f32(OP, input)?;
-        self.one(OP, input.shape(), 0, Cmd::Relu { x })
+        if input.dtype() == DType::F32 && input.is_contiguous()? {
+            let x = self.f32(OP, input)?;
+            if self.policy.numerics() == Numerics::Exact {
+                return self.one(
+                    OP,
+                    input.shape(),
+                    0,
+                    Cmd::ExactUnary {
+                        kernel: "exact_relu_fwd_f32",
+                        x,
+                    },
+                );
+            }
+            self.one(OP, input.shape(), 0, Cmd::Relu { x })
+        } else {
+            let dims = ojas_core::shapes::strided_unary_dims(OP, input)?;
+            self.strided_unary_op(OP, &dims, input, 0, 0.0)
+        }
     }
 
     /// `x > 0 ? dy : +0` on `ojas_relu_bwd` (`backend/vision_bwd_host.rs`): a
     /// select, bit for bit the CPU's.
     fn relu_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
-        self.refuse_non_exact("relu_backward")?;
+        if self.policy.numerics() == Numerics::Exact {
+            const OP: &str = "relu_backward";
+            ojas_core::shapes::relu_backward_dims(input, grad_output)?;
+            let x = self.f32(OP, input)?;
+            let gy = self.f32(OP, grad_output)?;
+            return self.one(
+                OP,
+                input.shape(),
+                0,
+                Cmd::ExactBinary {
+                    kernel: "exact_relu_bwd_f32",
+                    a: x,
+                    b: gy,
+                },
+            );
+        }
         self.vision_relu_backward(input, grad_output)
     }
 
@@ -3539,7 +3896,13 @@ impl BackendFloat for MetalBackend {
 
     fn tanh_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         self.refuse_non_exact("tanh_forward")?;
-        self.vision_tanh_forward(input)
+        if input.dtype() == DType::F32 && input.is_contiguous()? {
+            self.vision_tanh_forward(input)
+        } else {
+            const OP: &str = "tanh_forward";
+            let dims = ojas_core::shapes::strided_unary_dims(OP, input)?;
+            self.strided_unary_op(OP, &dims, input, 5, 0.0)
+        }
     }
 
     fn tanh_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
@@ -3578,48 +3941,118 @@ impl BackendFloat for MetalBackend {
     }
 
     fn sigmoid_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
-        self.refuse_non_exact("sigmoid_forward")?;
         const OP: &str = "sigmoid_forward";
         sigmoid_forward_dims(input)?;
-        let x = self.f32(OP, input)?;
-        self.one(OP, input.shape(), 0, Cmd::Sigmoid { x })
+        if input.dtype() == DType::F32 && input.is_contiguous()? {
+            let x = self.f32(OP, input)?;
+            if self.policy.numerics() == Numerics::Exact {
+                return self.one(
+                    OP,
+                    input.shape(),
+                    0,
+                    Cmd::ExactUnary {
+                        kernel: "exact_sigmoid_fwd_f32",
+                        x,
+                    },
+                );
+            }
+            self.one(OP, input.shape(), 0, Cmd::Sigmoid { x })
+        } else {
+            let dims = ojas_core::shapes::strided_unary_dims(OP, input)?;
+            self.strided_unary_op(OP, &dims, input, 2, 0.0)
+        }
     }
 
     fn sigmoid_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
-        self.refuse_non_exact("sigmoid_backward")?;
         const OP: &str = "sigmoid_backward";
         sigmoid_backward_dims(input, grad_output)?;
         let x = self.f32(OP, input)?;
         let gy = self.f32(OP, grad_output)?;
+        if self.policy.numerics() == Numerics::Exact {
+            return self.one(
+                OP,
+                input.shape(),
+                0,
+                Cmd::ExactBinary {
+                    kernel: "exact_sigmoid_bwd_f32",
+                    a: x,
+                    b: gy,
+                },
+            );
+        }
         self.one(OP, input.shape(), 0, Cmd::SigmoidBwd { x, gy })
     }
 
     fn silu_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
-        self.refuse_non_exact("silu_forward")?;
         const OP: &str = "silu_forward";
         silu_forward_dims(input)?;
         refuse_bf16_pointwise(OP, &[input])?;
-        let x = self.f32(OP, input)?;
-        self.one(OP, input.shape(), 0, Cmd::Silu { x })
+        if input.dtype() == DType::F32 && input.is_contiguous()? {
+            let x = self.f32(OP, input)?;
+            if self.policy.numerics() == Numerics::Exact {
+                return self.one(
+                    OP,
+                    input.shape(),
+                    0,
+                    Cmd::ExactUnary {
+                        kernel: "exact_silu_fwd_f32",
+                        x,
+                    },
+                );
+            }
+            self.one(OP, input.shape(), 0, Cmd::Silu { x })
+        } else {
+            let dims = ojas_core::shapes::strided_unary_dims(OP, input)?;
+            self.strided_unary_op(OP, &dims, input, 1, 0.0)
+        }
     }
 
     fn silu_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
-        self.refuse_non_exact("silu_backward")?;
         const OP: &str = "silu_backward";
         silu_backward_dims(input, grad_output)?;
         refuse_bf16_pointwise(OP, &[input, grad_output])?;
         let x = self.f32(OP, input)?;
         let gy = self.f32(OP, grad_output)?;
+        if self.policy.numerics() == Numerics::Exact {
+            return self.one(
+                OP,
+                input.shape(),
+                0,
+                Cmd::ExactBinary {
+                    kernel: "exact_silu_bwd_f32",
+                    a: x,
+                    b: gy,
+                },
+            );
+        }
         self.one(OP, input.shape(), 0, Cmd::SiluBwd { x, gy })
     }
 
     fn mul_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
-        self.refuse_non_exact("mul_forward")?;
         const OP: &str = "mul_forward";
-        mul_forward_dims(a, b)?;
+        let dims = mul_forward_dims(a, b)?;
         refuse_bf16_pointwise(OP, &[a, b])?;
-        let (aa, ba) = (self.f32(OP, a)?, self.f32(OP, b)?);
-        self.one(OP, a.shape(), 0, Cmd::Mul { a: aa, b: ba })
+        if a.dtype() == DType::F32
+            && b.dtype() == DType::F32
+            && dims.is_contiguous_same_shape(a, b)?
+        {
+            let (aa, ba) = (self.f32(OP, a)?, self.f32(OP, b)?);
+            if self.policy.numerics() == Numerics::Exact {
+                return self.one(
+                    OP,
+                    a.shape(),
+                    0,
+                    Cmd::ExactBinary {
+                        kernel: "exact_mul_fwd_f32",
+                        a: aa,
+                        b: ba,
+                    },
+                );
+            }
+            self.one(OP, a.shape(), 0, Cmd::Mul { a: aa, b: ba })
+        } else {
+            self.strided_binary_op(OP, &dims, a, b, 1)
+        }
     }
 
     fn mul_backward(
@@ -3628,22 +4061,48 @@ impl BackendFloat for MetalBackend {
         b: &Tensor,
         grad_output: &Tensor,
     ) -> Result<(Tensor, Tensor), OjasError> {
-        self.refuse_non_exact("mul_backward")?;
         const OP: &str = "mul_backward";
-        mul_backward_dims(a, b, grad_output)?;
+        let dims = mul_backward_dims(a, b, grad_output)?;
         refuse_bf16_pointwise(OP, &[a, b, grad_output])?;
-        let (aa, ba) = (self.f32(OP, a)?, self.f32(OP, b)?);
-        let gy = self.f32(OP, grad_output)?;
-        self.two(OP, a.shape(), b.shape(), Cmd::MulBwd { a: aa, b: ba, gy })
+        if a.dtype() == DType::F32
+            && b.dtype() == DType::F32
+            && grad_output.dtype() == DType::F32
+            && dims.is_contiguous_same_shape(a, b)?
+            && grad_output.is_contiguous()?
+        {
+            let (aa, ba) = (self.f32(OP, a)?, self.f32(OP, b)?);
+            let gy = self.f32(OP, grad_output)?;
+            self.two(OP, a.shape(), b.shape(), Cmd::MulBwd { a: aa, b: ba, gy })
+        } else {
+            self.broadcast_mul_backward(a, b, grad_output)
+        }
     }
 
     fn residual_add_forward(&self, x: &Tensor, y: &Tensor) -> Result<Tensor, OjasError> {
-        self.refuse_non_exact("residual_add_forward")?;
         const OP: &str = "residual_add_forward";
-        residual_add_forward_dims(x, y)?;
+        let dims = residual_add_forward_dims(x, y)?;
         refuse_bf16_pointwise(OP, &[x, y])?;
-        let (xa, ya) = (self.f32(OP, x)?, self.f32(OP, y)?);
-        self.one(OP, x.shape(), 0, Cmd::Add { x: xa, y: ya })
+        if x.dtype() == DType::F32
+            && y.dtype() == DType::F32
+            && dims.is_contiguous_same_shape(x, y)?
+        {
+            let (xa, ya) = (self.f32(OP, x)?, self.f32(OP, y)?);
+            if self.policy.numerics() == Numerics::Exact {
+                return self.one(
+                    OP,
+                    x.shape(),
+                    0,
+                    Cmd::ExactBinary {
+                        kernel: "exact_residual_add_fwd_f32",
+                        a: xa,
+                        b: ya,
+                    },
+                );
+            }
+            self.one(OP, x.shape(), 0, Cmd::Add { x: xa, y: ya })
+        } else {
+            self.strided_binary_op(OP, &dims, x, y, 0)
+        }
     }
 
     fn residual_add_backward(
@@ -3652,13 +4111,508 @@ impl BackendFloat for MetalBackend {
         y: &Tensor,
         grad_output: &Tensor,
     ) -> Result<(Tensor, Tensor), OjasError> {
-        self.refuse_non_exact("residual_add_backward")?;
         const OP: &str = "residual_add_backward";
-        residual_add_backward_dims(x, y, grad_output)?;
+        let dims = residual_add_backward_dims(x, y, grad_output)?;
         refuse_bf16_pointwise(OP, &[x, y, grad_output])?;
-        let (xa, ya) = (self.f32(OP, x)?, self.f32(OP, y)?);
-        let gy = self.f32(OP, grad_output)?;
-        self.two(OP, x.shape(), y.shape(), Cmd::AddBwd { x: xa, y: ya, gy })
+        if x.dtype() == DType::F32
+            && y.dtype() == DType::F32
+            && grad_output.dtype() == DType::F32
+            && dims.is_contiguous_same_shape(x, y)?
+            && grad_output.is_contiguous()?
+        {
+            let (xa, ya) = (self.f32(OP, x)?, self.f32(OP, y)?);
+            let gy = self.f32(OP, grad_output)?;
+            self.two(OP, x.shape(), y.shape(), Cmd::AddBwd { x: xa, y: ya, gy })
+        } else {
+            self.broadcast_add_backward(x, y, grad_output)
+        }
+    }
+
+    fn sub_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("sub_forward")?;
+        const OP: &str = "sub_forward";
+        let dims = ojas_core::shapes::sub_forward_dims(a, b)?;
+        if a.dtype() == DType::F32
+            && b.dtype() == DType::F32
+            && dims.is_contiguous_same_shape(a, b)?
+        {
+            let (aa, ba) = (self.f32(OP, a)?, self.f32(OP, b)?);
+            self.one(
+                OP,
+                a.shape(),
+                0,
+                Cmd::GenPointwise {
+                    op: OP,
+                    kernel: "ojas_gen_sub_fwd",
+                    inputs: vec![aa, ba],
+                    n_outputs: 1,
+                    scalars: vec![],
+                },
+            )
+        } else {
+            self.strided_binary_op(OP, &dims, a, b, 2)
+        }
+    }
+
+    fn sub_backward(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        self.refuse_non_exact("sub_backward")?;
+        const OP: &str = "sub_backward";
+        let dims = ojas_core::shapes::sub_backward_dims(a, b, grad_output)?;
+        if a.dtype() == DType::F32
+            && b.dtype() == DType::F32
+            && grad_output.dtype() == DType::F32
+            && dims.is_contiguous_same_shape(a, b)?
+            && grad_output.is_contiguous()?
+        {
+            let (aa, ba, gy) = (
+                self.f32(OP, a)?,
+                self.f32(OP, b)?,
+                self.f32(OP, grad_output)?,
+            );
+            self.two(
+                OP,
+                a.shape(),
+                b.shape(),
+                Cmd::GenPointwise {
+                    op: OP,
+                    kernel: "ojas_gen_sub_bwd",
+                    inputs: vec![aa, ba, gy],
+                    n_outputs: 2,
+                    scalars: vec![],
+                },
+            )
+        } else {
+            let (ga, gb_pos) = self.broadcast_add_backward(a, b, grad_output)?;
+            let gb = self.scale_forward(&gb_pos, -1.0)?;
+            Ok((ga, gb))
+        }
+    }
+
+    fn div_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("div_forward")?;
+        const OP: &str = "div_forward";
+        let dims = ojas_core::shapes::div_forward_dims(a, b)?;
+        if a.dtype() == DType::F32
+            && b.dtype() == DType::F32
+            && dims.is_contiguous_same_shape(a, b)?
+        {
+            let (aa, ba) = (self.f32(OP, a)?, self.f32(OP, b)?);
+            self.one(
+                OP,
+                a.shape(),
+                0,
+                Cmd::GenPointwise {
+                    op: OP,
+                    kernel: "ojas_gen_div_fwd",
+                    inputs: vec![aa, ba],
+                    n_outputs: 1,
+                    scalars: vec![],
+                },
+            )
+        } else {
+            self.strided_binary_op(OP, &dims, a, b, 3)
+        }
+    }
+
+    fn div_backward(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        self.refuse_non_exact("div_backward")?;
+        const OP: &str = "div_backward";
+        let dims = ojas_core::shapes::div_backward_dims(a, b, grad_output)?;
+        if a.dtype() == DType::F32
+            && b.dtype() == DType::F32
+            && grad_output.dtype() == DType::F32
+            && dims.is_contiguous_same_shape(a, b)?
+            && grad_output.is_contiguous()?
+        {
+            let (aa, ba, gy) = (
+                self.f32(OP, a)?,
+                self.f32(OP, b)?,
+                self.f32(OP, grad_output)?,
+            );
+            self.two(
+                OP,
+                a.shape(),
+                b.shape(),
+                Cmd::GenPointwise {
+                    op: OP,
+                    kernel: "ojas_gen_div_bwd",
+                    inputs: vec![aa, ba, gy],
+                    n_outputs: 2,
+                    scalars: vec![],
+                },
+            )
+        } else {
+            let da_full = self.div_forward(grad_output, b)?;
+            let ratio = self.div_forward(a, b)?;
+            let neg_ratio = self.scale_forward(&ratio, -1.0)?;
+            let db_full = self.mul_forward(&da_full, &neg_ratio)?;
+            let reduce_to = |src: &Tensor, target: &[usize]| -> Result<Tensor, OjasError> {
+                if src.shape() == target {
+                    return Ok(src.clone());
+                }
+                let mut cur = src.clone();
+                let sr = cur.shape().len();
+                let tr = target.len();
+                for _ in 0..(sr - tr) {
+                    cur = self.reduce_sum(&cur, 0)?;
+                }
+                for (ax, &d) in target.iter().enumerate().rev() {
+                    if d == 1 && cur.shape()[ax] != 1 {
+                        cur = self.reduce_sum(&cur, ax)?;
+                    }
+                }
+                if cur.shape() != target {
+                    cur = cur.reshape(target)?;
+                }
+                Ok(cur)
+            };
+            Ok((
+                reduce_to(&da_full, a.shape())?,
+                reduce_to(&db_full, b.shape())?,
+            ))
+        }
+    }
+
+    fn pow_forward(&self, input: &Tensor, exponent: f32) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("pow_forward")?;
+        const OP: &str = "pow_forward";
+        ojas_core::shapes::pow_forward_dims(input, exponent)?;
+        if input.dtype() == DType::F32 && input.is_contiguous()? {
+            let x = self.f32(OP, input)?;
+            self.one(
+                OP,
+                input.shape(),
+                0,
+                Cmd::GenPointwise {
+                    op: OP,
+                    kernel: "ojas_gen_pow_fwd",
+                    inputs: vec![x],
+                    n_outputs: 1,
+                    scalars: vec![exponent.to_bits()],
+                },
+            )
+        } else {
+            let dims = ojas_core::shapes::strided_unary_dims(OP, input)?;
+            self.strided_unary_op(OP, &dims, input, 7, exponent)
+        }
+    }
+
+    fn pow_backward(
+        &self,
+        input: &Tensor,
+        grad_output: &Tensor,
+        exponent: f32,
+    ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("pow_backward")?;
+        const OP: &str = "pow_backward";
+        ojas_core::shapes::pow_backward_dims(input, grad_output, exponent)?;
+        let (x, gy) = (self.f32(OP, input)?, self.f32(OP, grad_output)?);
+        self.one(
+            OP,
+            input.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_pow_bwd",
+                inputs: vec![x, gy],
+                n_outputs: 1,
+                scalars: vec![exponent.to_bits()],
+            },
+        )
+    }
+
+    fn sqrt_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("sqrt_forward")?;
+        const OP: &str = "sqrt_forward";
+        ojas_core::shapes::sqrt_forward_dims(input)?;
+        if input.dtype() == DType::F32 && input.is_contiguous()? {
+            let x = self.f32(OP, input)?;
+            self.one(
+                OP,
+                input.shape(),
+                0,
+                Cmd::GenPointwise {
+                    op: OP,
+                    kernel: "ojas_gen_sqrt_fwd",
+                    inputs: vec![x],
+                    n_outputs: 1,
+                    scalars: vec![],
+                },
+            )
+        } else {
+            let dims = ojas_core::shapes::strided_unary_dims(OP, input)?;
+            self.strided_unary_op(OP, &dims, input, 8, 0.0)
+        }
+    }
+
+    fn sqrt_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("sqrt_backward")?;
+        const OP: &str = "sqrt_backward";
+        ojas_core::shapes::sqrt_backward_dims(output, grad_output)?;
+        let (y, gy) = (self.f32(OP, output)?, self.f32(OP, grad_output)?);
+        self.one(
+            OP,
+            output.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_sqrt_bwd",
+                inputs: vec![y, gy],
+                n_outputs: 1,
+                scalars: vec![],
+            },
+        )
+    }
+
+    fn exp_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("exp_forward")?;
+        const OP: &str = "exp_forward";
+        ojas_core::shapes::exp_forward_dims(input)?;
+        if input.dtype() == DType::F32 && input.is_contiguous()? {
+            let x = self.f32(OP, input)?;
+            self.one(
+                OP,
+                input.shape(),
+                0,
+                Cmd::GenPointwise {
+                    op: OP,
+                    kernel: "ojas_gen_exp_fwd",
+                    inputs: vec![x],
+                    n_outputs: 1,
+                    scalars: vec![],
+                },
+            )
+        } else {
+            let dims = ojas_core::shapes::strided_unary_dims(OP, input)?;
+            self.strided_unary_op(OP, &dims, input, 9, 0.0)
+        }
+    }
+
+    fn exp_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("exp_backward")?;
+        const OP: &str = "exp_backward";
+        ojas_core::shapes::exp_backward_dims(output, grad_output)?;
+        let (y, gy) = (self.f32(OP, output)?, self.f32(OP, grad_output)?);
+        self.one(
+            OP,
+            output.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_exp_bwd",
+                inputs: vec![y, gy],
+                n_outputs: 1,
+                scalars: vec![],
+            },
+        )
+    }
+
+    fn log_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("log_forward")?;
+        const OP: &str = "log_forward";
+        ojas_core::shapes::log_forward_dims(input)?;
+        if input.dtype() == DType::F32 && input.is_contiguous()? {
+            let x = self.f32(OP, input)?;
+            self.one(
+                OP,
+                input.shape(),
+                0,
+                Cmd::GenPointwise {
+                    op: OP,
+                    kernel: "ojas_gen_log_fwd",
+                    inputs: vec![x],
+                    n_outputs: 1,
+                    scalars: vec![],
+                },
+            )
+        } else {
+            let dims = ojas_core::shapes::strided_unary_dims(OP, input)?;
+            self.strided_unary_op(OP, &dims, input, 10, 0.0)
+        }
+    }
+
+    fn log_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("log_backward")?;
+        const OP: &str = "log_backward";
+        ojas_core::shapes::log_backward_dims(input, grad_output)?;
+        let (x, gy) = (self.f32(OP, input)?, self.f32(OP, grad_output)?);
+        self.one(
+            OP,
+            input.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_log_bwd",
+                inputs: vec![x, gy],
+                n_outputs: 1,
+                scalars: vec![],
+            },
+        )
+    }
+
+    fn softplus_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("softplus_forward")?;
+        const OP: &str = "softplus_forward";
+        ojas_core::shapes::softplus_forward_dims(input)?;
+        let x = self.f32(OP, input)?;
+        self.one(
+            OP,
+            input.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_softplus_fwd",
+                inputs: vec![x],
+                n_outputs: 1,
+                scalars: vec![],
+            },
+        )
+    }
+
+    fn softplus_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("softplus_backward")?;
+        const OP: &str = "softplus_backward";
+        ojas_core::shapes::softplus_backward_dims(input, grad_output)?;
+        let (x, gy) = (self.f32(OP, input)?, self.f32(OP, grad_output)?);
+        self.one(
+            OP,
+            input.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_softplus_bwd",
+                inputs: vec![x, gy],
+                n_outputs: 1,
+                scalars: vec![],
+            },
+        )
+    }
+
+    fn sequence_log_probs_forward(
+        &self,
+        logits: &Tensor,
+        targets: &Tensor,
+        ignore_index: Option<u32>,
+    ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("sequence_log_probs_forward")?;
+        const OP: &str = "sequence_log_probs_forward";
+        let dims = ojas_core::shapes::sequence_log_probs_forward_dims(logits, targets)?;
+        let la = self.f32(OP, logits)?;
+        self.arg(OP, targets, DType::U32)?;
+        let (rows, vocab) = (u32_dim(OP, dims.rows)?, u32_dim(OP, dims.vocab)?);
+        let (ta, _valid) = self.ids(OP, targets, vocab, ignore_index)?;
+        self.one(
+            OP,
+            targets.shape(),
+            rows as usize,
+            Cmd::SeqLogProbs {
+                logits: la,
+                targets: ta,
+                grad_output: None,
+                rows,
+                vocab,
+                ignore: ignore_index,
+            },
+        )
+    }
+
+    fn sequence_log_probs_backward(
+        &self,
+        logits: &Tensor,
+        targets: &Tensor,
+        grad_output: &Tensor,
+        ignore_index: Option<u32>,
+    ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("sequence_log_probs_backward")?;
+        const OP: &str = "sequence_log_probs_backward";
+        let dims =
+            ojas_core::shapes::sequence_log_probs_backward_dims(logits, targets, grad_output)?;
+        let la = self.f32(OP, logits)?;
+        self.arg(OP, targets, DType::U32)?;
+        let ga = self.f32(OP, grad_output)?;
+        let (rows, vocab) = (u32_dim(OP, dims.rows)?, u32_dim(OP, dims.vocab)?);
+        let (ta, _valid) = self.ids(OP, targets, vocab, ignore_index)?;
+        self.one(
+            OP,
+            logits.shape(),
+            rows as usize,
+            Cmd::SeqLogProbs {
+                logits: la,
+                targets: ta,
+                grad_output: Some(ga),
+                rows,
+                vocab,
+                ignore: ignore_index,
+            },
+        )
+    }
+
+    fn dropout_forward(
+        &self,
+        input: &Tensor,
+        p: f32,
+        seed: u64,
+        stream: u64,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        self.refuse_non_exact("dropout_forward")?;
+        const OP: &str = "dropout_forward";
+        ojas_core::shapes::dropout_forward_dims(input, p)?;
+        let scale = if p == 0.0 {
+            1.0f32
+        } else {
+            (1.0f64 / (1.0f64 - f64::from(p))) as f32
+        };
+        if !scale.is_finite() {
+            return Err(OjasError::NonFinite { op: OP });
+        }
+        let base = ojas_core::mix_seed_stream(seed, stream);
+        let x = self.f32(OP, input)?;
+        self.two(
+            OP,
+            input.shape(),
+            input.shape(),
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_dropout_fwd",
+                inputs: vec![x],
+                n_outputs: 2,
+                scalars: vec![
+                    p.to_bits(),
+                    scale.to_bits(),
+                    base as u32,
+                    (base >> 32) as u32,
+                ],
+            },
+        )
+    }
+
+    fn dropout_backward(&self, mask: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("dropout_backward")?;
+        const OP: &str = "dropout_backward";
+        ojas_core::shapes::dropout_backward_dims(mask, grad_output)?;
+        let (m, gy) = (self.f32(OP, mask)?, self.f32(OP, grad_output)?);
+        self.one(
+            OP,
+            mask.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_dropout_bwd",
+                inputs: vec![m, gy],
+                n_outputs: 1,
+                scalars: vec![],
+            },
+        )
     }
 
     /// tessl's `bert::bias_gelu_erf` with a zero bias.
@@ -3667,10 +4621,15 @@ impl BackendFloat for MetalBackend {
         const OP: &str = "gelu_erf_forward";
         gelu_erf_forward_dims(input)?;
         refuse_bf16_pointwise(OP, &[input])?;
-        let x = self.f32(OP, input)?;
-        u32_dim(OP, x.n)?;
-        // The one-element zero bias.
-        self.one(OP, input.shape(), 1, Cmd::GeluErf { x })
+        if input.dtype() == DType::F32 && input.is_contiguous()? {
+            let x = self.f32(OP, input)?;
+            u32_dim(OP, x.n)?;
+            // The one-element zero bias.
+            self.one(OP, input.shape(), 1, Cmd::GeluErf { x })
+        } else {
+            let dims = ojas_core::shapes::strided_unary_dims(OP, input)?;
+            self.strided_unary_op(OP, &dims, input, 3, 0.0)
+        }
     }
 
     /// The derivative of the forward's own erfc fit, one element per thread.
@@ -3685,7 +4644,13 @@ impl BackendFloat for MetalBackend {
     /// (`backend/gemma_host.rs`).
     fn gelu_tanh_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         self.refuse_non_exact("gelu_tanh_forward")?;
-        self.gemma_gelu_tanh_forward(input)
+        if input.dtype() == DType::F32 && input.is_contiguous()? {
+            self.gemma_gelu_tanh_forward(input)
+        } else {
+            const OP: &str = "gelu_tanh_forward";
+            let dims = ojas_core::shapes::strided_unary_dims(OP, input)?;
+            self.strided_unary_op(OP, &dims, input, 4, 0.0)
+        }
     }
 
     /// The derivative of the forward's own bounded evaluation, one element a
@@ -3734,27 +4699,94 @@ impl BackendFloat for MetalBackend {
     }
 
     fn scale_forward(&self, input: &Tensor, scale: f32) -> Result<Tensor, OjasError> {
-        self.refuse_non_exact("scale_forward")?;
         const OP: &str = "scale_forward";
         scale_forward_dims(input, scale)?;
-        let x = self.f32(OP, input)?;
-        u32_dim(OP, x.n)?;
-        self.one(OP, input.shape(), 0, Cmd::ScaleFwd { x, scale })
+        if input.dtype() == DType::F32 && input.is_contiguous()? {
+            let x = self.f32(OP, input)?;
+            u32_dim(OP, x.n)?;
+            if self.policy.numerics() == Numerics::Exact {
+                return self.one(OP, input.shape(), 0, Cmd::ExactScaleFwd { x, scale });
+            }
+            self.one(OP, input.shape(), 0, Cmd::ScaleFwd { x, scale })
+        } else {
+            let dims = ojas_core::shapes::strided_unary_dims(OP, input)?;
+            self.strided_unary_op(OP, &dims, input, 6, scale)
+        }
     }
 
     fn softmax_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
-        self.refuse_non_exact("softmax_forward")?;
         const OP: &str = "softmax_forward";
         let dims = softmax_forward_dims(input)?;
         let x = self.f32(OP, input)?;
         let (rows, dim) = gated_rms_geom(OP, &dims)?;
+        if self.policy.numerics() == Numerics::Exact {
+            return self.one(OP, input.shape(), 0, Cmd::ExactSoftmaxFwd { x, rows, dim });
+        }
         self.one(OP, input.shape(), 0, Cmd::Softmax { x, rows, dim })
     }
 
     /// From the forward's output `y`, a double-single dot per row.
     fn softmax_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
-        self.refuse_non_exact("softmax_backward")?;
+        if self.policy.numerics() == Numerics::Exact {
+            const OP: &str = "softmax_backward";
+            let dims = ojas_core::shapes::softmax_backward_dims(output, grad_output)?;
+            let y = self.f32(OP, output)?;
+            let gy = self.f32(OP, grad_output)?;
+            let (rows, dim) = gated_rms_geom(OP, &dims)?;
+            return self.one(
+                OP,
+                output.shape(),
+                0,
+                Cmd::ExactSoftmaxBwd { y, gy, rows, dim },
+            );
+        }
         self.enc_softmax_backward(output, grad_output)
+    }
+
+    fn log_softmax_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("log_softmax_forward")?;
+        const OP: &str = "log_softmax_forward";
+        let dims = ojas_core::shapes::log_softmax_forward_dims(input)?;
+        let x = self.f32(OP, input)?;
+        let (rows, cols) = (u32_dim(OP, dims.rows)?, u32_dim(OP, dims.dim)?);
+        self.one(
+            OP,
+            input.shape(),
+            0,
+            Cmd::GenLogSoftmax {
+                op: OP,
+                kernel: "ojas_gen_log_softmax_fwd",
+                x,
+                g: None,
+                rows,
+                cols,
+            },
+        )
+    }
+
+    fn log_softmax_backward(
+        &self,
+        output: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("log_softmax_backward")?;
+        const OP: &str = "log_softmax_backward";
+        let dims = ojas_core::shapes::log_softmax_backward_dims(output, grad_output)?;
+        let (y, g) = (self.f32(OP, output)?, self.f32(OP, grad_output)?);
+        let (rows, cols) = (u32_dim(OP, dims.rows)?, u32_dim(OP, dims.dim)?);
+        self.one(
+            OP,
+            output.shape(),
+            0,
+            Cmd::GenLogSoftmax {
+                op: OP,
+                kernel: "ojas_gen_log_softmax_bwd",
+                x: y,
+                g: Some(g),
+                rows,
+                cols,
+            },
+        )
     }
 
     /// The masked mean over time on tessl's `segment_mean_rows`, the row
@@ -3794,315 +4826,6 @@ impl BackendFloat for MetalBackend {
     ) -> Result<Tensor, OjasError> {
         self.refuse_non_exact("l2_normalize_backward")?;
         self.gemma_l2_normalize_backward(x, grad_output, eps)
-    }
-
-    fn sub_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
-        self.refuse_non_exact("sub_forward")?;
-        const OP: &str = "sub_forward";
-        sub_forward_dims(a, b)?;
-        let (aa, ba) = (self.f32(OP, a)?, self.f32(OP, b)?);
-        self.one(
-            OP,
-            a.shape(),
-            0,
-            Cmd::GenPointwise {
-                op: OP,
-                kernel: "ojas_gen_sub_fwd",
-                inputs: vec![aa, ba],
-                n_outputs: 1,
-                scalars: vec![],
-            },
-        )
-    }
-
-    fn sub_backward(
-        &self,
-        a: &Tensor,
-        b: &Tensor,
-        grad_output: &Tensor,
-    ) -> Result<(Tensor, Tensor), OjasError> {
-        self.refuse_non_exact("sub_backward")?;
-        const OP: &str = "sub_backward";
-        sub_backward_dims(a, b, grad_output)?;
-        let (aa, ba, gy) = (
-            self.f32(OP, a)?,
-            self.f32(OP, b)?,
-            self.f32(OP, grad_output)?,
-        );
-        self.two(
-            OP,
-            a.shape(),
-            b.shape(),
-            Cmd::GenPointwise {
-                op: OP,
-                kernel: "ojas_gen_sub_bwd",
-                inputs: vec![aa, ba, gy],
-                n_outputs: 2,
-                scalars: vec![],
-            },
-        )
-    }
-
-    fn div_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
-        self.refuse_non_exact("div_forward")?;
-        const OP: &str = "div_forward";
-        div_forward_dims(a, b)?;
-        let (aa, ba) = (self.f32(OP, a)?, self.f32(OP, b)?);
-        self.one(
-            OP,
-            a.shape(),
-            0,
-            Cmd::GenPointwise {
-                op: OP,
-                kernel: "ojas_gen_div_fwd",
-                inputs: vec![aa, ba],
-                n_outputs: 1,
-                scalars: vec![],
-            },
-        )
-    }
-
-    fn div_backward(
-        &self,
-        a: &Tensor,
-        b: &Tensor,
-        grad_output: &Tensor,
-    ) -> Result<(Tensor, Tensor), OjasError> {
-        self.refuse_non_exact("div_backward")?;
-        const OP: &str = "div_backward";
-        div_backward_dims(a, b, grad_output)?;
-        let (aa, ba, gy) = (
-            self.f32(OP, a)?,
-            self.f32(OP, b)?,
-            self.f32(OP, grad_output)?,
-        );
-        self.two(
-            OP,
-            a.shape(),
-            b.shape(),
-            Cmd::GenPointwise {
-                op: OP,
-                kernel: "ojas_gen_div_bwd",
-                inputs: vec![aa, ba, gy],
-                n_outputs: 2,
-                scalars: vec![],
-            },
-        )
-    }
-
-    fn pow_forward(&self, input: &Tensor, exponent: f32) -> Result<Tensor, OjasError> {
-        self.refuse_non_exact("pow_forward")?;
-        const OP: &str = "pow_forward";
-        pow_forward_dims(input, exponent)?;
-        let x = self.f32(OP, input)?;
-        self.one(
-            OP,
-            input.shape(),
-            0,
-            Cmd::GenPointwise {
-                op: OP,
-                kernel: "ojas_gen_pow_fwd",
-                inputs: vec![x],
-                n_outputs: 1,
-                scalars: vec![exponent.to_bits()],
-            },
-        )
-    }
-
-    fn pow_backward(
-        &self,
-        input: &Tensor,
-        grad_output: &Tensor,
-        exponent: f32,
-    ) -> Result<Tensor, OjasError> {
-        self.refuse_non_exact("pow_backward")?;
-        const OP: &str = "pow_backward";
-        pow_backward_dims(input, grad_output, exponent)?;
-        let (x, gy) = (self.f32(OP, input)?, self.f32(OP, grad_output)?);
-        self.one(
-            OP,
-            input.shape(),
-            0,
-            Cmd::GenPointwise {
-                op: OP,
-                kernel: "ojas_gen_pow_bwd",
-                inputs: vec![x, gy],
-                n_outputs: 1,
-                scalars: vec![exponent.to_bits()],
-            },
-        )
-    }
-
-    fn sqrt_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
-        self.refuse_non_exact("sqrt_forward")?;
-        const OP: &str = "sqrt_forward";
-        sqrt_forward_dims(input)?;
-        let x = self.f32(OP, input)?;
-        self.one(
-            OP,
-            input.shape(),
-            0,
-            Cmd::GenPointwise {
-                op: OP,
-                kernel: "ojas_gen_sqrt_fwd",
-                inputs: vec![x],
-                n_outputs: 1,
-                scalars: vec![],
-            },
-        )
-    }
-
-    fn sqrt_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
-        self.refuse_non_exact("sqrt_backward")?;
-        const OP: &str = "sqrt_backward";
-        sqrt_backward_dims(output, grad_output)?;
-        let (y, gy) = (self.f32(OP, output)?, self.f32(OP, grad_output)?);
-        self.one(
-            OP,
-            output.shape(),
-            0,
-            Cmd::GenPointwise {
-                op: OP,
-                kernel: "ojas_gen_sqrt_bwd",
-                inputs: vec![y, gy],
-                n_outputs: 1,
-                scalars: vec![],
-            },
-        )
-    }
-
-    fn exp_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
-        self.refuse_non_exact("exp_forward")?;
-        const OP: &str = "exp_forward";
-        exp_forward_dims(input)?;
-        let x = self.f32(OP, input)?;
-        self.one(
-            OP,
-            input.shape(),
-            0,
-            Cmd::GenPointwise {
-                op: OP,
-                kernel: "ojas_gen_exp_fwd",
-                inputs: vec![x],
-                n_outputs: 1,
-                scalars: vec![],
-            },
-        )
-    }
-
-    fn exp_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
-        self.refuse_non_exact("exp_backward")?;
-        const OP: &str = "exp_backward";
-        exp_backward_dims(output, grad_output)?;
-        let (y, gy) = (self.f32(OP, output)?, self.f32(OP, grad_output)?);
-        self.one(
-            OP,
-            output.shape(),
-            0,
-            Cmd::GenPointwise {
-                op: OP,
-                kernel: "ojas_gen_exp_bwd",
-                inputs: vec![y, gy],
-                n_outputs: 1,
-                scalars: vec![],
-            },
-        )
-    }
-
-    fn log_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
-        self.refuse_non_exact("log_forward")?;
-        const OP: &str = "log_forward";
-        log_forward_dims(input)?;
-        let x = self.f32(OP, input)?;
-        self.one(
-            OP,
-            input.shape(),
-            0,
-            Cmd::GenPointwise {
-                op: OP,
-                kernel: "ojas_gen_log_fwd",
-                inputs: vec![x],
-                n_outputs: 1,
-                scalars: vec![],
-            },
-        )
-    }
-
-    fn log_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
-        self.refuse_non_exact("log_backward")?;
-        const OP: &str = "log_backward";
-        log_backward_dims(input, grad_output)?;
-        let (x, gy) = (self.f32(OP, input)?, self.f32(OP, grad_output)?);
-        self.one(
-            OP,
-            input.shape(),
-            0,
-            Cmd::GenPointwise {
-                op: OP,
-                kernel: "ojas_gen_log_bwd",
-                inputs: vec![x, gy],
-                n_outputs: 1,
-                scalars: vec![],
-            },
-        )
-    }
-
-    fn dropout_forward(
-        &self,
-        input: &Tensor,
-        p: f32,
-        seed: u64,
-        stream: u64,
-    ) -> Result<(Tensor, Tensor), OjasError> {
-        self.refuse_non_exact("dropout_forward")?;
-        const OP: &str = "dropout_forward";
-        dropout_forward_dims(input, p)?;
-        let scale = if p == 0.0 {
-            1.0f32
-        } else {
-            (1.0f64 / (1.0f64 - f64::from(p))) as f32
-        };
-        if !scale.is_finite() {
-            return Err(OjasError::NonFinite { op: OP });
-        }
-        let base = mix_seed_stream(seed, stream);
-        let x = self.f32(OP, input)?;
-        self.two(
-            OP,
-            input.shape(),
-            input.shape(),
-            Cmd::GenPointwise {
-                op: OP,
-                kernel: "ojas_gen_dropout_fwd",
-                inputs: vec![x],
-                n_outputs: 2,
-                scalars: vec![
-                    p.to_bits(),
-                    scale.to_bits(),
-                    base as u32,
-                    (base >> 32) as u32,
-                ],
-            },
-        )
-    }
-
-    fn dropout_backward(&self, mask: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
-        self.refuse_non_exact("dropout_backward")?;
-        const OP: &str = "dropout_backward";
-        dropout_backward_dims(mask, grad_output)?;
-        let (m, gy) = (self.f32(OP, mask)?, self.f32(OP, grad_output)?);
-        self.one(
-            OP,
-            mask.shape(),
-            0,
-            Cmd::GenPointwise {
-                op: OP,
-                kernel: "ojas_gen_dropout_bwd",
-                inputs: vec![m, gy],
-                n_outputs: 1,
-                scalars: vec![],
-            },
-        )
     }
 }
 
@@ -4421,9 +5144,25 @@ impl BackendModule for MetalBackend {
         weight: &Tensor,
         eps: f32,
     ) -> Result<Tensor, OjasError> {
-        self.refuse_non_exact("rms_norm_forward")?;
         const OP: &str = "rms_norm_forward";
         let dims = rms_norm_forward_dims(input, weight, eps)?;
+        if self.policy.numerics() == Numerics::Exact {
+            let x = self.f32(OP, input)?;
+            let w = self.f32(OP, weight)?;
+            let (rows, dim) = (u32_dim(OP, dims.rows)?, u32_dim(OP, dims.dim)?);
+            return self.one(
+                OP,
+                input.shape(),
+                0,
+                Cmd::ExactRmsNormFwd {
+                    x,
+                    w,
+                    rows,
+                    dim,
+                    eps,
+                },
+            );
+        }
         let side = self.rms_side(OP, dims, input, weight, None)?;
         self.one(
             OP,
@@ -4443,9 +5182,33 @@ impl BackendModule for MetalBackend {
         grad_output: &Tensor,
         eps: f32,
     ) -> Result<(Tensor, Tensor), OjasError> {
-        self.refuse_non_exact("rms_norm_backward")?;
         const OP: &str = "rms_norm_backward";
         let dims = rms_norm_backward_dims(input, weight, grad_output, eps)?;
+        if self.policy.numerics() == Numerics::Exact {
+            let x = self.f32(OP, input)?;
+            let w = self.f32(OP, weight)?;
+            let gy = self.f32(OP, grad_output)?;
+            let (rows, dim) = (u32_dim(OP, dims.rows)?, u32_dim(OP, dims.dim)?);
+            let mut v = self
+                .outputs(
+                    OP,
+                    &[input.shape(), weight.shape()],
+                    dims.rows,
+                    Cmd::ExactRmsNormBwd {
+                        x,
+                        w,
+                        gy,
+                        rows,
+                        dim,
+                        eps,
+                    },
+                )?
+                .into_iter();
+            return match (v.next(), v.next()) {
+                (Some(a), Some(b)) => Ok((a, b)),
+                _ => Err(metal_err(format!("{OP}: missing outputs"))),
+            };
+        }
         let side = self.rms_side(OP, dims, input, weight, Some(grad_output))?;
         let mut v = self
             .outputs(
@@ -4488,6 +5251,47 @@ impl BackendModule for MetalBackend {
         let dims = rope_half_split_backward_dims(grad_output, cos, sin)?;
         refuse_bf16_pointwise(OP, &[grad_output])?;
         rope(self, OP, &dims, grad_output, cos, sin, true)
+    }
+
+    fn swiglu_forward(&self, gate: &Tensor, up: &Tensor) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("swiglu_forward")?;
+        const OP: &str = "swiglu_forward";
+        swiglu_forward_dims(gate, up)?;
+        refuse_bf16_pointwise(OP, &[gate, up])?;
+        let ga = self.f32(OP, gate)?;
+        let ua = self.f32(OP, up)?;
+        self.one(OP, gate.shape(), 0, Cmd::Swiglu { gate: ga, up: ua })
+    }
+
+    fn swiglu_backward(
+        &self,
+        gate: &Tensor,
+        up: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        self.refuse_non_exact("swiglu_backward")?;
+        const OP: &str = "swiglu_backward";
+        swiglu_backward_dims(gate, up, grad_output)?;
+        refuse_bf16_pointwise(OP, &[gate, up, grad_output])?;
+        let ga = self.f32(OP, gate)?;
+        let ua = self.f32(OP, up)?;
+        let goa = self.f32(OP, grad_output)?;
+        let mut v = self
+            .outputs(
+                OP,
+                &[gate.shape(), up.shape()],
+                0,
+                Cmd::SwigluBwd {
+                    gate: ga,
+                    up: ua,
+                    gy: goa,
+                },
+            )?
+            .into_iter();
+        match (v.next(), v.next()) {
+            (Some(a), Some(b)) => Ok((a, b)),
+            _ => Err(metal_err(format!("{OP}: missing outputs"))),
+        }
     }
 
     fn rms_qk_norm_forward(
@@ -4579,10 +5383,45 @@ impl BackendModule for MetalBackend {
         v: &Tensor,
         window: Option<usize>,
     ) -> Result<(Tensor, Tensor), OjasError> {
-        self.refuse_non_exact("causal_sdpa_forward")?;
         const OP: &str = "causal_sdpa_forward";
         let dims = causal_sdpa_forward_dims(q, k, v, window)?;
         let (q, k, v) = (self.widened(q)?, self.widened(k)?, self.widened(v)?);
+        if self.policy.numerics() == Numerics::Exact {
+            let qa = self.f32(OP, &q)?;
+            let ka = self.f32(OP, &k)?;
+            let va = self.f32(OP, &v)?;
+            let total_heads = u32_dim(OP, product(OP, &[dims.batch, dims.heads])?)?;
+            let time = u32_dim(OP, dims.seq)?;
+            let dim = u32_dim(OP, dims.head_dim)?;
+            let kv_heads = u32_dim(OP, dims.kv_heads)?;
+            let heads = u32_dim(OP, dims.heads)?;
+            let win = u32_dim(OP, window.unwrap_or(0))?;
+            let scale = 1.0f32 / (dims.head_dim as f32).sqrt();
+            let lse_shape = [dims.batch, dims.heads, dims.seq];
+            let mut out_v = self
+                .outputs(
+                    OP,
+                    &[q.shape(), &lse_shape],
+                    0,
+                    Cmd::ExactCausalSdpaFwd {
+                        q: qa,
+                        k: ka,
+                        v: va,
+                        total_heads,
+                        time,
+                        dim,
+                        scale,
+                        kv_heads,
+                        heads,
+                        window: win,
+                    },
+                )?
+                .into_iter();
+            return match (out_v.next(), out_v.next()) {
+                (Some(o), Some(l)) => Ok((o, l)),
+                _ => Err(metal_err(format!("{OP}: missing outputs"))),
+            };
+        }
         self.sdpa_forward(OP, &dims, window, [&q, &k, &v], self.bf16_accumulation())
     }
 
@@ -4628,9 +5467,52 @@ impl BackendModule for MetalBackend {
         grad_output: &Tensor,
         window: Option<usize>,
     ) -> Result<(Tensor, Tensor, Tensor), OjasError> {
-        self.refuse_non_exact("causal_sdpa_backward")?;
         const OP: &str = "causal_sdpa_backward";
         let dims = causal_sdpa_backward_dims(q, k, v, output, lse, grad_output, window)?;
+        if self.policy.numerics() == Numerics::Exact {
+            let [q, k, v, output, grad_output] =
+                [q, k, v, output, grad_output].map(|t| self.widened(t));
+            let (q, k, v, output, grad_output) = (q?, k?, v?, output?, grad_output?);
+            let qa = self.f32(OP, &q)?;
+            let ka = self.f32(OP, &k)?;
+            let va = self.f32(OP, &v)?;
+            let oa = self.f32(OP, &output)?;
+            let la = self.f32(OP, lse)?;
+            let gya = self.f32(OP, &grad_output)?;
+            let total_heads = u32_dim(OP, product(OP, &[dims.batch, dims.heads])?)?;
+            let time = u32_dim(OP, dims.seq)?;
+            let dim = u32_dim(OP, dims.head_dim)?;
+            let kv_heads = u32_dim(OP, dims.kv_heads)?;
+            let heads = u32_dim(OP, dims.heads)?;
+            let win = u32_dim(OP, window.unwrap_or(0))?;
+            let scale = 1.0f32 / (dims.head_dim as f32).sqrt();
+            let mut out_v = self
+                .outputs(
+                    OP,
+                    &[q.shape(), k.shape(), v.shape()],
+                    0,
+                    Cmd::ExactCausalSdpaBwd {
+                        q: qa,
+                        k: ka,
+                        v: va,
+                        out: oa,
+                        lse: la,
+                        gy: gya,
+                        total_heads,
+                        time,
+                        dim,
+                        scale,
+                        kv_heads,
+                        heads,
+                        window: win,
+                    },
+                )?
+                .into_iter();
+            return match (out_v.next(), out_v.next(), out_v.next()) {
+                (Some(gq), Some(gk), Some(gv)) => Ok((gq, gk, gv)),
+                _ => Err(metal_err(format!("{OP}: missing outputs"))),
+            };
+        }
         self.refuse_bf16_attention_backward(OP)?;
         // The log-sum-exp stays F32 (the op's own check refuses a Bf16 one).
         let [q, k, v, output, grad_output] =
@@ -4713,6 +5595,7 @@ impl BackendModule for MetalBackend {
             &dims,
             [&q, &k, &v],
             bias.as_ref(),
+            opts.mask,
             (opts.key_lens, opts.scale),
             NoRoom::Refuse,
         )
@@ -4773,6 +5656,7 @@ impl BackendModule for MetalBackend {
             &dims,
             [&q, &k, &v],
             bias.as_ref(),
+            opts.mask,
             (opts.key_lens, opts.scale),
             NoRoom::Refuse,
         )
@@ -5546,13 +6430,17 @@ impl BackendModule for MetalBackend {
         mse_loss_forward_dims(pred, target)?;
         let (p, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
         let chunks = pred.num_elements()?.div_ceil(4096);
+        let scratch = chunks
+            .checked_add(1)
+            .ok_or_else(|| metal_err(format!("{OP}: scratch size overflows")))?;
         self.one(
             OP,
             &[1],
-            chunks,
-            Cmd::GenLossReduce {
+            scratch,
+            Cmd::GenMaxScaledLossReduce {
                 op: OP,
                 partial_kernel: "ojas_gen_mse_loss_fwd_partial",
+                loss_kind: 0,
                 pred: p,
                 target: t,
                 extra: None,
@@ -5586,13 +6474,17 @@ impl BackendModule for MetalBackend {
         l1_loss_forward_dims(pred, target)?;
         let (p, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
         let chunks = pred.num_elements()?.div_ceil(4096);
+        let scratch = chunks
+            .checked_add(1)
+            .ok_or_else(|| metal_err(format!("{OP}: scratch size overflows")))?;
         self.one(
             OP,
             &[1],
-            chunks,
-            Cmd::GenLossReduce {
+            scratch,
+            Cmd::GenMaxScaledLossReduce {
                 op: OP,
                 partial_kernel: "ojas_gen_l1_loss_fwd_partial",
+                loss_kind: 1,
                 pred: p,
                 target: t,
                 extra: None,
@@ -5631,13 +6523,17 @@ impl BackendModule for MetalBackend {
         huber_loss_forward_dims(pred, target, delta)?;
         let (p, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
         let chunks = pred.num_elements()?.div_ceil(4096);
+        let scratch = chunks
+            .checked_add(1)
+            .ok_or_else(|| metal_err(format!("{OP}: scratch size overflows")))?;
         self.one(
             OP,
             &[1],
-            chunks,
-            Cmd::GenLossReduce {
+            scratch,
+            Cmd::GenMaxScaledLossReduce {
                 op: OP,
                 partial_kernel: "ojas_gen_huber_loss_fwd_partial",
+                loss_kind: 2,
                 pred: p,
                 target: t,
                 extra: Some(delta),
@@ -5666,6 +6562,389 @@ impl BackendModule for MetalBackend {
                 inputs: vec![p, t],
                 n_outputs: 1,
                 scalars: vec![delta.to_bits(), inv_n.to_bits()],
+            },
+        )
+    }
+
+    fn log_sigmoid_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("log_sigmoid_forward")?;
+        const OP: &str = "log_sigmoid_forward";
+        log_sigmoid_forward_dims(input)?;
+        let x = self.f32(OP, input)?;
+        self.one(OP, input.shape(), 0, Cmd::LogSigmoidFwd { input: x })
+    }
+
+    fn log_sigmoid_backward(
+        &self,
+        input: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("log_sigmoid_backward")?;
+        const OP: &str = "log_sigmoid_backward";
+        log_sigmoid_backward_dims(input, grad_output)?;
+        let (x, g) = (self.f32(OP, input)?, self.f32(OP, grad_output)?);
+        self.one(
+            OP,
+            input.shape(),
+            0,
+            Cmd::LogSigmoidBwd {
+                input: x,
+                grad_output: g,
+            },
+        )
+    }
+
+    fn bce_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("bce_loss_forward")?;
+        const OP: &str = "bce_loss_forward";
+        ojas_core::shapes::bce_loss_forward_dims(pred, target)?;
+        let (p, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
+        let chunks = pred.num_elements()?.div_ceil(4096);
+        self.one(
+            OP,
+            &[1],
+            chunks,
+            Cmd::GenLossReduce {
+                op: OP,
+                partial_kernel: "ojas_gen_bce_loss_fwd_partial",
+                pred: p,
+                target: t,
+                extra: None,
+            },
+        )
+    }
+
+    fn bce_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("bce_loss_backward")?;
+        const OP: &str = "bce_loss_backward";
+        ojas_core::shapes::bce_loss_backward_dims(pred, target)?;
+        let (p, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
+        let inv_n = (1.0f64 / pred.num_elements()? as f64) as f32;
+        self.one(
+            OP,
+            pred.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_bce_loss_bwd",
+                inputs: vec![p, t],
+                n_outputs: 1,
+                scalars: vec![inv_n.to_bits()],
+            },
+        )
+    }
+
+    fn bce_loss_with_opts_forward(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        opts: ojas_core::BceOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("bce_loss_with_opts_forward")?;
+        const OP: &str = "bce_loss_with_opts_forward";
+        ojas_core::shapes::bce_loss_with_opts_forward_dims(pred, target, opts)?;
+        let (x, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
+        let pw = opts.pos_weight.map(|v| self.f32(OP, v)).transpose()?;
+        let w = opts.weight.map(|v| self.f32(OP, v)).transpose()?;
+        let m = opts.mask.map(|v| self.f32(OP, v)).transpose()?;
+        let (mode, out_shape, scratch): (u32, &[usize], usize) = match opts.reduction {
+            ojas_core::LossReduction::Mean => (0, &[1], pred.num_elements()?.div_ceil(4096) * 2),
+            ojas_core::LossReduction::Sum => (1, &[1], pred.num_elements()?.div_ceil(4096) * 2),
+            ojas_core::LossReduction::None => (2, pred.shape(), 0),
+        };
+        self.one(
+            OP,
+            out_shape,
+            scratch,
+            Cmd::GenBceOptsFwd {
+                op: OP,
+                from_logits: false,
+                x,
+                target: t,
+                pos_weight: pw,
+                weight: w,
+                mask: m,
+                mode,
+            },
+        )
+    }
+
+    fn bce_loss_with_opts_backward(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        grad_output: Option<&Tensor>,
+        opts: ojas_core::BceOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("bce_loss_with_opts_backward")?;
+        const OP: &str = "bce_loss_with_opts_backward";
+        ojas_core::shapes::bce_loss_with_opts_backward_dims(pred, target, grad_output, opts)?;
+        let (x, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
+        let pw = opts.pos_weight.map(|v| self.f32(OP, v)).transpose()?;
+        let w = opts.weight.map(|v| self.f32(OP, v)).transpose()?;
+        let m = opts.mask.map(|v| self.f32(OP, v)).transpose()?;
+        let g = grad_output.map(|v| self.f32(OP, v)).transpose()?;
+        let mode = match opts.reduction {
+            ojas_core::LossReduction::Mean => 0u32,
+            ojas_core::LossReduction::Sum => 1u32,
+            ojas_core::LossReduction::None => 2u32,
+        };
+        let scratch = if mode == 0 && m.is_some() {
+            pred.num_elements()?.div_ceil(4096) + 1
+        } else {
+            0
+        };
+        self.one(
+            OP,
+            pred.shape(),
+            scratch,
+            Cmd::GenBceOptsBwd {
+                op: OP,
+                from_logits: false,
+                x,
+                target: t,
+                pos_weight: pw,
+                weight: w,
+                mask: m,
+                grad_output: g,
+                mode,
+            },
+        )
+    }
+
+    fn bce_with_logits_forward(
+        &self,
+        logits: &Tensor,
+        target: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("bce_with_logits_forward")?;
+        const OP: &str = "bce_with_logits_forward";
+        ojas_core::shapes::bce_with_logits_forward_dims(logits, target)?;
+        let (l, t) = (self.f32(OP, logits)?, self.f32(OP, target)?);
+        let chunks = logits.num_elements()?.div_ceil(4096);
+        self.one(
+            OP,
+            &[1],
+            chunks,
+            Cmd::GenLossReduce {
+                op: OP,
+                partial_kernel: "ojas_gen_bce_with_logits_fwd_partial",
+                pred: l,
+                target: t,
+                extra: None,
+            },
+        )
+    }
+
+    fn bce_with_logits_backward(
+        &self,
+        logits: &Tensor,
+        target: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("bce_with_logits_backward")?;
+        const OP: &str = "bce_with_logits_backward";
+        ojas_core::shapes::bce_with_logits_backward_dims(logits, target)?;
+        let (l, t) = (self.f32(OP, logits)?, self.f32(OP, target)?);
+        let inv_n = (1.0f64 / logits.num_elements()? as f64) as f32;
+        self.one(
+            OP,
+            logits.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_bce_with_logits_bwd",
+                inputs: vec![l, t],
+                n_outputs: 1,
+                scalars: vec![inv_n.to_bits()],
+            },
+        )
+    }
+
+    fn bce_with_logits_with_opts_forward(
+        &self,
+        logits: &Tensor,
+        target: &Tensor,
+        opts: ojas_core::BceOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("bce_with_logits_with_opts_forward")?;
+        const OP: &str = "bce_with_logits_with_opts_forward";
+        ojas_core::shapes::bce_with_logits_with_opts_forward_dims(logits, target, opts)?;
+        let (x, t) = (self.f32(OP, logits)?, self.f32(OP, target)?);
+        let pw = opts.pos_weight.map(|v| self.f32(OP, v)).transpose()?;
+        let w = opts.weight.map(|v| self.f32(OP, v)).transpose()?;
+        let m = opts.mask.map(|v| self.f32(OP, v)).transpose()?;
+        let (mode, out_shape, scratch): (u32, &[usize], usize) = match opts.reduction {
+            ojas_core::LossReduction::Mean => (0, &[1], logits.num_elements()?.div_ceil(4096) * 2),
+            ojas_core::LossReduction::Sum => (1, &[1], logits.num_elements()?.div_ceil(4096) * 2),
+            ojas_core::LossReduction::None => (2, logits.shape(), 0),
+        };
+        self.one(
+            OP,
+            out_shape,
+            scratch,
+            Cmd::GenBceOptsFwd {
+                op: OP,
+                from_logits: true,
+                x,
+                target: t,
+                pos_weight: pw,
+                weight: w,
+                mask: m,
+                mode,
+            },
+        )
+    }
+
+    fn bce_with_logits_with_opts_backward(
+        &self,
+        logits: &Tensor,
+        target: &Tensor,
+        grad_output: Option<&Tensor>,
+        opts: ojas_core::BceOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("bce_with_logits_with_opts_backward")?;
+        const OP: &str = "bce_with_logits_with_opts_backward";
+        ojas_core::shapes::bce_with_logits_with_opts_backward_dims(
+            logits,
+            target,
+            grad_output,
+            opts,
+        )?;
+        let (x, t) = (self.f32(OP, logits)?, self.f32(OP, target)?);
+        let pw = opts.pos_weight.map(|v| self.f32(OP, v)).transpose()?;
+        let w = opts.weight.map(|v| self.f32(OP, v)).transpose()?;
+        let m = opts.mask.map(|v| self.f32(OP, v)).transpose()?;
+        let g = grad_output.map(|v| self.f32(OP, v)).transpose()?;
+        let mode = match opts.reduction {
+            ojas_core::LossReduction::Mean => 0u32,
+            ojas_core::LossReduction::Sum => 1u32,
+            ojas_core::LossReduction::None => 2u32,
+        };
+        let scratch = if mode == 0 && m.is_some() {
+            logits.num_elements()?.div_ceil(4096) + 1
+        } else {
+            0
+        };
+        self.one(
+            OP,
+            logits.shape(),
+            scratch,
+            Cmd::GenBceOptsBwd {
+                op: OP,
+                from_logits: true,
+                x,
+                target: t,
+                pos_weight: pw,
+                weight: w,
+                mask: m,
+                grad_output: g,
+                mode,
+            },
+        )
+    }
+
+    fn kl_div_forward(&self, log_probs: &Tensor, targets: &Tensor) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("kl_div_forward")?;
+        const OP: &str = "kl_div_forward";
+        ojas_core::shapes::kl_div_forward_dims(log_probs, targets)?;
+        let (lp, t) = (self.f32(OP, log_probs)?, self.f32(OP, targets)?);
+        let chunks = log_probs.num_elements()?.div_ceil(4096);
+        self.one(
+            OP,
+            &[1],
+            chunks,
+            Cmd::GenLossReduce {
+                op: OP,
+                partial_kernel: "ojas_gen_kl_div_fwd_partial",
+                pred: lp,
+                target: t,
+                extra: None,
+            },
+        )
+    }
+
+    fn kl_div_backward(&self, log_probs: &Tensor, targets: &Tensor) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("kl_div_backward")?;
+        const OP: &str = "kl_div_backward";
+        ojas_core::shapes::kl_div_backward_dims(log_probs, targets)?;
+        let (lp, t) = (self.f32(OP, log_probs)?, self.f32(OP, targets)?);
+        let inv_n = (1.0f64 / log_probs.num_elements()? as f64) as f32;
+        self.one(
+            OP,
+            log_probs.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_kl_div_bwd",
+                inputs: vec![lp, t],
+                n_outputs: 1,
+                scalars: vec![inv_n.to_bits()],
+            },
+        )
+    }
+
+    fn nll_loss_forward(
+        &self,
+        log_probs: &Tensor,
+        targets: &Tensor,
+        ignore_index: Option<u32>,
+    ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("nll_loss_forward")?;
+        const OP: &str = "nll_loss_forward";
+        let dims = ojas_core::shapes::nll_loss_forward_dims(log_probs, targets)?;
+        let lp = self.f32(OP, log_probs)?;
+        self.arg(OP, targets, DType::U32)?;
+        let (rows, vocab) = (u32_dim(OP, dims.rows)?, u32_dim(OP, dims.vocab)?);
+        let (ta, valid) = self.ids(OP, targets, vocab, ignore_index)?;
+        if valid == 0 {
+            return Err(OjasError::NonFinite { op: OP });
+        }
+        let chunks = (rows as usize).div_ceil(4096);
+        self.one(
+            OP,
+            &[1],
+            chunks,
+            Cmd::GenNllFwd {
+                op: OP,
+                log_probs: lp,
+                targets: ta,
+                rows,
+                cols: vocab,
+                ignore: ignore_index,
+                valid,
+            },
+        )
+    }
+
+    fn nll_loss_backward(
+        &self,
+        log_probs: &Tensor,
+        targets: &Tensor,
+        ignore_index: Option<u32>,
+    ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("nll_loss_backward")?;
+        const OP: &str = "nll_loss_backward";
+        let dims = ojas_core::shapes::nll_loss_backward_dims(log_probs, targets)?;
+        let lp = self.f32(OP, log_probs)?;
+        self.arg(OP, targets, DType::U32)?;
+        let (rows, vocab) = (u32_dim(OP, dims.rows)?, u32_dim(OP, dims.vocab)?);
+        let (ta, valid) = self.ids(OP, targets, vocab, ignore_index)?;
+        if valid == 0 {
+            return Err(OjasError::NonFinite { op: OP });
+        }
+        let scale = (-1.0f64 / f64::from(valid)) as f32;
+        self.one(
+            OP,
+            log_probs.shape(),
+            0,
+            Cmd::GenNllBwd {
+                op: OP,
+                log_probs: lp,
+                targets: ta,
+                rows,
+                cols: vocab,
+                ignore: ignore_index,
+                scale,
             },
         )
     }
@@ -5930,7 +7209,6 @@ impl BackendModule for MetalBackend {
         targets: &Tensor,
         ignore_index: Option<u32>,
     ) -> Result<Tensor, OjasError> {
-        self.refuse_non_exact("cross_entropy_mean_forward")?;
         const OP: &str = "cross_entropy_mean_forward";
         ce(self, OP, logits, targets, ignore_index, false)
     }
@@ -5941,7 +7219,6 @@ impl BackendModule for MetalBackend {
         targets: &Tensor,
         ignore_index: Option<u32>,
     ) -> Result<Tensor, OjasError> {
-        self.refuse_non_exact("cross_entropy_mean_backward")?;
         const OP: &str = "cross_entropy_mean_backward";
         ce(self, OP, logits, targets, ignore_index, true)
     }
@@ -6088,6 +7365,59 @@ impl BackendModule for MetalBackend {
         )
     }
 
+    fn cached_attention_masked_forward(
+        &self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        kv_len: usize,
+        window: Option<usize>,
+        mask: Option<&Tensor>,
+    ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("cached_attention_masked_forward")?;
+        const OP: &str = "cached_attention_masked_forward";
+        let (dims, _mask_dims) =
+            cached_attention_masked_dims(q, k_cache, v_cache, kv_len, window, mask)?;
+        let Some(mask) = mask else {
+            return self.cached_attention_forward(q, k_cache, v_cache, kv_len, window);
+        };
+        if k_cache.dtype() != DType::F32 {
+            return Err(OjasError::Unsupported {
+                op: OP,
+                detail: format!(
+                    "Metal cached_attention_masked_forward requires F32 KV cache, got {:?}",
+                    k_cache.dtype()
+                ),
+            });
+        }
+        if kv_len > dims.capacity {
+            return Err(OjasError::Unsupported {
+                op: OP,
+                detail: format!(
+                    "Metal cached_attention_masked_forward requires kv_len ({kv_len}) <= capacity ({})",
+                    dims.capacity
+                ),
+            });
+        }
+        let k_slice = self.slice(k_cache, 1, 0, kv_len)?;
+        let v_slice = self.slice(v_cache, 1, 0, kv_len)?;
+        let qp = self.permute(q, &[0, 2, 1, 3])?;
+        let kp = self.permute(&k_slice, &[0, 2, 1, 3])?;
+        let vp = self.permute(&v_slice, &[0, 2, 1, 3])?;
+        let out_p = self.attention_forward(
+            &qp,
+            &kp,
+            &vp,
+            AttentionOpts {
+                causal: true,
+                window,
+                mask: Some(mask),
+                ..AttentionOpts::default()
+            },
+        )?;
+        self.permute(&out_p, &[0, 2, 1, 3])
+    }
+
     /// Validated by [`kv_cache_write_dims`] (so `Tn > Tcap` is refused
     /// before any dispatch), then written in place, position `at + t` in
     /// slot `(at + t) % Tcap`. A shared `cache` is
@@ -6145,15 +7475,15 @@ impl BackendModule for MetalBackend {
         const OP: &str = "dequant_affine_bf16";
         let dims = ojas_core::shapes::dequant_affine_bf16_dims(packed, scales, biases, spec)?;
         if spec.group_size() != ojas_core::AFFINE_GROUP_SIZE {
-            let _ = self.arg(OP, packed, DType::U32)?;
-            let _ = self.arg(OP, scales, DType::Bf16)?;
-            let _ = self.arg(OP, biases, DType::Bf16)?;
-            let ph = self.download(packed)?;
-            let sh = self.download(scales)?;
-            let bh = self.download(biases)?;
-            let q = ojas_core::AffineQuantized::from_parts(spec, dims.rows, dims.cols, ph, sh, bh)?;
-            let out_h = ojas_core::dequantize_affine_bf16(&q, &self.budget)?;
-            return self.upload(&out_h);
+            return Err(OjasError::Unsupported {
+                op: OP,
+                detail: format!(
+                    "ojas-metal has no native Metal kernel for affine group_size={} \
+                     (only group_size={} is supported on Metal); refusing silent CPU download",
+                    spec.group_size(),
+                    ojas_core::AFFINE_GROUP_SIZE,
+                ),
+            });
         }
         let operands = [
             ("packed", self.arg(OP, packed, DType::U32)?),
@@ -6181,6 +7511,7 @@ impl BackendModule for MetalBackend {
         }
         let rows = u32_dim(OP, dims.rows)?;
         let cols = u32_dim(OP, dims.cols)?;
+        let group_size = u32_dim(OP, spec.group_size())?;
         let bytes = elems.checked_mul(2).ok_or_else(|| overflow(OP))?;
         let reservation = self.budget.try_reserve(bytes as u64)?;
         let nb = match self.link.call(Cmd::DequantAffine {
@@ -6188,6 +7519,7 @@ impl BackendModule for MetalBackend {
             scales,
             biases,
             bits: spec.bits(),
+            group_size,
             rows,
             cols,
         })? {
@@ -6203,6 +7535,42 @@ impl BackendModule for MetalBackend {
         Tensor::from_device_reserved(buf, &[dims.rows, dims.cols], DType::Bf16, reservation)
     }
 
+    fn linear_quant_forward(
+        &self,
+        input: &Tensor,
+        packed: &Tensor,
+        scales: Option<&Tensor>,
+        biases: Option<&Tensor>,
+        scheme: ojas_core::QuantScheme,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("linear_quant_forward")?;
+        const OP: &str = "linear_quant_forward";
+        ojas_core::shapes::linear_quant_forward_dims(
+            input, packed, scales, biases, scheme, rows, cols,
+        )?;
+        match scheme {
+            ojas_core::QuantScheme::Affine(spec) => {
+                let s = scales.ok_or_else(|| OjasError::Shape {
+                    op: OP,
+                    detail: "Affine scheme requires scales".to_string(),
+                })?;
+                let b = biases.ok_or_else(|| OjasError::Shape {
+                    op: OP,
+                    detail: "Affine scheme requires biases".to_string(),
+                })?;
+                self.linear_q_forward(input, packed, s, b, spec)
+            }
+            other => Err(OjasError::Unsupported {
+                op: OP,
+                detail: format!(
+                    "MetalBackend does not yet implement {other:?} kernels (fail-closed; no CPU fallback)"
+                ),
+            }),
+        }
+    }
+
     fn dequant_fp8_bf16(
         &self,
         data: &Tensor,
@@ -6212,12 +7580,12 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("dequant_fp8_bf16")?;
         const OP: &str = "dequant_fp8_bf16";
         let _dims = ojas_core::shapes::dequant_fp8_bf16_dims(data, scales, spec)?;
-        let _ = self.arg(OP, data, DType::Fp8E4M3)?;
-        let _ = self.arg(OP, scales, DType::Bf16)?;
-        let dh = self.download(data)?;
-        let sh = self.download(scales)?;
-        let out_h = ojas_core::dequantize_fp8_bf16_tensors(&dh, &sh, spec, &self.budget)?;
-        self.upload(&out_h)
+        Err(OjasError::Unsupported {
+            op: OP,
+            detail: "ojas-metal has no native Metal FP8 dequantization kernel; \
+                     refusing silent CPU download"
+                .to_string(),
+        })
     }
 
     fn linear_q_forward(
@@ -6228,7 +7596,6 @@ impl BackendModule for MetalBackend {
         biases: &Tensor,
         spec: ojas_core::AffineSpec,
     ) -> Result<Tensor, OjasError> {
-        self.refuse_non_exact("linear_q_forward")?;
         const OP: &str = "linear_q_forward";
         let dims = ojas_core::shapes::linear_q_forward_dims(input, packed, scales, biases, spec)?;
         let operands = [
@@ -6282,7 +7649,6 @@ impl BackendModule for MetalBackend {
         spec: ojas_core::AffineSpec,
         grad_output: &Tensor,
     ) -> Result<Tensor, OjasError> {
-        self.refuse_non_exact("linear_q_backward_input")?;
         const OP: &str = "linear_q_backward_input";
         let dims = ojas_core::shapes::linear_q_backward_input_dims(
             input,
@@ -6529,7 +7895,6 @@ impl BackendOptim for MetalBackend {
     /// gets its new buffer, holding them) and is [`OjasError::NonFinite`] at
     /// the next sync point.
     fn accumulate_grad(&self, acc: &mut Tensor, grad: &Tensor) -> Result<(), OjasError> {
-        self.refuse_non_exact("accumulate_grad")?;
         const OP: &str = "accumulate_grad";
         accumulate_grad_dims(acc, grad)?;
         let a = self.f32(OP, acc)?;
@@ -6563,7 +7928,6 @@ impl BackendOptim for MetalBackend {
     /// is replaced by the product, as the trait default does, and the buffer
     /// it shared is not written.
     fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
-        self.refuse_non_exact("scale_grad")?;
         const OP: &str = "scale_grad";
         if !scale.is_finite() {
             return Err(OjasError::NonFinite { op: OP });
@@ -6595,7 +7959,6 @@ impl BackendOptim for MetalBackend {
         step: u64,
         config: AdamWConfig,
     ) -> Result<(), OjasError> {
-        self.refuse_non_exact("adamw_step")?;
         const OP: &str = "adamw_step";
         adamw_step_dims(param, grad, moment1, moment2)?;
         let (p, g, m, v) = (
@@ -6610,6 +7973,31 @@ impl BackendOptim for MetalBackend {
         self.unique(OP, param)?;
         self.unique(OP, moment1)?;
         self.unique(OP, moment2)?;
+        if self.policy.numerics() == Numerics::Exact {
+            let s = AdamWScalars::new(config, step)?;
+            let flags = u32::from(s.decays) | (u32::from(s.one_minus_b1 < 0.5) << 1);
+            let f64_scalars = [
+                s.step_size,
+                s.bc2_sqrt,
+                s.eps,
+                1.0 - s.one_minus_b1,
+                s.one_minus_b1,
+                s.beta2,
+                s.one_minus_b2,
+                s.decay,
+            ];
+            return match self.link.call(Cmd::ExactAdamW {
+                p,
+                g,
+                m,
+                v,
+                flags,
+                f64_scalars,
+            })? {
+                Reply::Done => Ok(()),
+                other => Err(metal_err(format!("{OP}: device returned {other:?}"))),
+            };
+        }
         // In place with no scratch: the device checks the whole step, then
         // writes only if it is finite (see `ojas_adamw_check`).
         match self.link.call(Cmd::AdamW {
@@ -6855,6 +8243,31 @@ fn ce(
         return Err(OjasError::NonFinite { op });
     }
     let out: &[usize] = if grad { logits.shape() } else { &[] };
+    if be.policy.numerics() == Numerics::Exact {
+        let denom = valid as f32;
+        let cmd = if grad {
+            Cmd::ExactCeBwd {
+                logits: la,
+                targets: ta,
+                rows,
+                vocab,
+                has_ignore: ignore.is_some(),
+                ignore_index: ignore.unwrap_or(0),
+                denom,
+            }
+        } else {
+            Cmd::ExactCeFwd {
+                logits: la,
+                targets: ta,
+                rows,
+                vocab,
+                has_ignore: ignore.is_some(),
+                ignore_index: ignore.unwrap_or(0),
+                denom,
+            }
+        };
+        return be.one(op, out, rows as usize, cmd);
+    }
     be.one(
         op,
         out,
@@ -8702,8 +10115,10 @@ mod tests {
             window: None,
             radius: None,
             bias: None,
+            mask: None,
             key_lens: false,
             cu_seqlens: false,
+            allow_neg_inf_bias: false,
         }
     }
 
@@ -8878,6 +10293,17 @@ mod tests {
                 },
             ),
             (
+                "4d bool mask",
+                AttentionDims {
+                    mask: Some(ojas_core::AttentionMask {
+                        batch: 1,
+                        heads: 1,
+                        queries: 1,
+                    }),
+                    ..base
+                },
+            ),
+            (
                 "key lengths with Tq != Tk",
                 AttentionDims {
                     key_lens: true,
@@ -9007,6 +10433,22 @@ mod tests {
         assert!(!cross.dead_rows, "a cross-attention length has no dead row");
         assert!(!cross.scalar_only());
 
+        let masked = attn_extra(
+            "test",
+            &AttentionDims {
+                mask: Some(ojas_core::AttentionMask {
+                    batch: 1,
+                    heads: 1,
+                    queries: 1,
+                }),
+                ..base
+            },
+            None,
+        )
+        .expect("mask");
+        assert!(masked.has_mask);
+        assert!(masked.scalar_only());
+
         assert!(matches!(
             attn_extra("test", &base, Some(f32::NAN)),
             Err(OjasError::NonFinite { .. })
@@ -9032,6 +10474,7 @@ mod tests {
                             causal: false,
                             window: 0,
                             bias: None,
+                            mask: None,
                             has_lens: false,
                             splits: 0,
                             per_split: 0,
@@ -9063,6 +10506,7 @@ mod tests {
             causal: true,
             window: 0,
             bias: None,
+            mask: None,
             has_lens: false,
             splits: 0,
             per_split: 0,
@@ -9186,6 +10630,71 @@ mod portable_tests {
     }
 
     #[test]
+    fn non_64_affine_and_fp8_dequant_refuse_unsupported_without_host_download() {
+        let b = dummy_backend();
+        let budget = b.budget();
+
+        // Non-64 affine group sizes must fail closed with OjasError::Unsupported
+        // instead of downloading tensors to host CPU.
+        for &gs in &[32usize, 128, 256] {
+            for &bits in &[4u32, 8u32] {
+                let spec = ojas_core::AffineSpec::new(bits, gs).unwrap();
+                let words = spec.words_per_group();
+                let packed = Tensor::from_u32(&vec![0u32; words], &[1, words], budget).unwrap();
+                let scales = Tensor::from_bf16_bits(&[0x3f80u16], &[1, 1], budget).unwrap();
+                let biases = Tensor::from_bf16_bits(&[0u16], &[1, 1], budget).unwrap();
+                let err = b
+                    .dequant_affine_bf16(&packed, &scales, &biases, spec)
+                    .expect_err("non-64 affine dequant must fail closed");
+                match err {
+                    OjasError::Unsupported { op, detail } => {
+                        assert_eq!(op, "dequant_affine_bf16");
+                        assert!(
+                            detail.contains("refusing silent CPU download"),
+                            "unexpected detail: {detail}"
+                        );
+                    }
+                    other => panic!("expected OjasError::Unsupported, got {other:?}"),
+                }
+            }
+        }
+
+        // FP8 dequantization must fail closed with OjasError::Unsupported and must
+        // not appear in METAL_SUPPORTED_OPS.
+        assert!(
+            !METAL_SUPPORTED_OPS.contains(&"dequant_fp8_bf16"),
+            "dequant_fp8_bf16 must not be listed as supported without a native Metal kernel"
+        );
+        let fp8_spec = ojas_core::Fp8Spec::g64();
+        let data = Tensor::from_fp8_e4m3_bits(&[0u8; 64], &[1, 64], budget).unwrap();
+        let scales = Tensor::from_bf16_bits(&[0x3f80u16], &[1, 1], budget).unwrap();
+        let err = b
+            .dequant_fp8_bf16(&data, &scales, fp8_spec)
+            .expect_err("fp8 dequant must fail closed");
+        match err {
+            OjasError::Unsupported { op, detail } => {
+                assert_eq!(op, "dequant_fp8_bf16");
+                assert!(
+                    detail.contains("refusing silent CPU download"),
+                    "unexpected detail: {detail}"
+                );
+            }
+            other => panic!("expected OjasError::Unsupported, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn benchmark_numerics_metadata_records_subnormal_ftz_and_exact_scope() {
+        let meta = MetalBackend::benchmark_numerics_metadata(Numerics::Exact, Conv2dTensorOps::Off);
+        assert_eq!(meta.numerics, Numerics::Exact);
+        assert_eq!(meta.subnormals, ojas_core::SubnormalMode::FlushToZero);
+        assert!(meta.subnormals_flushed_to_zero);
+        assert_eq!(meta.exact_ops, METAL_EXACT_OPS);
+        assert_eq!(meta.supported_ops, METAL_STRICT_EXACT_SUPPORTED_OPS);
+        assert!(meta.caveat.contains("subnormal"));
+    }
+
+    #[test]
     fn strict_exact_refuses_every_non_exact_op_fail_closed() {
         let b = dummy_backend().with_numerics(Numerics::Exact);
         let t = Tensor::from_f32(&[1.0], &[1], b.budget()).unwrap();
@@ -9210,18 +10719,10 @@ mod portable_tests {
             );
         };
 
-        // BackendCore cast/conversion ops outside METAL_EXACT_OPS
-        check("cast_bf16", b.cast_bf16(&t).map(drop));
-        check("to_bf16", b.to_bf16(&t).map(drop));
-        check("to_f32", b.to_f32(&t).map(drop));
-
-        // All BackendFloat ops
+        // Non-exact BackendFloat ops
         check("permute", b.permute(&t, &[0]).map(drop));
         check("concat", b.concat(&[&t, &t], 0).map(drop));
         check("slice", b.slice(&t, 0, 0, 1).map(drop));
-        check("fill", b.fill(&[1], DType::F32, 0.0).map(drop));
-        check("relu_forward", b.relu_forward(&t).map(drop));
-        check("relu_backward", b.relu_backward(&t, &t).map(drop));
         check("slice_backward", b.slice_backward(&t, &[1], 0, 0).map(drop));
         check("tanh_forward", b.tanh_forward(&t).map(drop));
         check("tanh_backward", b.tanh_backward(&t, &t).map(drop));
@@ -9235,20 +10736,8 @@ mod portable_tests {
             "reduce_mean_backward",
             b.reduce_mean_backward(&t, &[1], 0).map(drop),
         );
-        check("sigmoid_forward", b.sigmoid_forward(&t).map(drop));
-        check("sigmoid_backward", b.sigmoid_backward(&t, &t).map(drop));
-        check("silu_forward", b.silu_forward(&t).map(drop));
-        check("silu_backward", b.silu_backward(&t, &t).map(drop));
-        check("mul_forward", b.mul_forward(&t, &t).map(drop));
-        check("mul_backward", b.mul_backward(&t, &t, &t).map(drop));
-        check(
-            "residual_add_forward",
-            b.residual_add_forward(&t, &t).map(drop),
-        );
-        check(
-            "residual_add_backward",
-            b.residual_add_backward(&t, &t, &t).map(drop),
-        );
+        check("swiglu_forward", b.swiglu_forward(&t, &t).map(drop));
+        check("swiglu_backward", b.swiglu_backward(&t, &t, &t).map(drop));
         check("gelu_erf_forward", b.gelu_erf_forward(&t).map(drop));
         check("gelu_erf_backward", b.gelu_erf_backward(&t, &t).map(drop));
         check("gelu_tanh_forward", b.gelu_tanh_forward(&t).map(drop));
@@ -9269,9 +10758,6 @@ mod portable_tests {
             "broadcast_mul_backward",
             b.broadcast_mul_backward(&t, &t, &t).map(drop),
         );
-        check("scale_forward", b.scale_forward(&t, 0.5).map(drop));
-        check("softmax_forward", b.softmax_forward(&t).map(drop));
-        check("softmax_backward", b.softmax_backward(&t, &t).map(drop));
         check("seq_mean_forward", b.seq_mean_forward(&t, &t).map(drop));
         check(
             "seq_mean_backward",
@@ -9286,8 +10772,6 @@ mod portable_tests {
             b.l2_normalize_backward(&t, &t, 1e-12).map(drop),
         );
         check("clip_grad_norm", b.clip_grad_norm(&mut gs, 1.0).map(drop));
-        check("accumulate_grad", b.accumulate_grad(&mut m, &t));
-        check("scale_grad", b.scale_grad(&mut m, 1.0));
 
         // BackendInt ops
         check("argmax_rows", b.argmax_rows(&t).map(drop));
@@ -9298,14 +10782,6 @@ mod portable_tests {
         check(
             "embedding_backward",
             b.embedding_backward(&t, &t, &t).map(drop),
-        );
-        check(
-            "rms_norm_forward",
-            b.rms_norm_forward(&t, &t, 1e-6).map(drop),
-        );
-        check(
-            "rms_norm_backward",
-            b.rms_norm_backward(&t, &t, &t, 1e-6).map(drop),
         );
         check(
             "rope_half_split_forward",
@@ -9330,17 +10806,8 @@ mod portable_tests {
                 .map(drop),
         );
         check(
-            "causal_sdpa_forward",
-            b.causal_sdpa_forward(&t, &t, &t, None).map(drop),
-        );
-        check(
             "causal_sdpa_backward_recompute",
             b.causal_sdpa_backward_recompute(&t, &t, &t, &t, None)
-                .map(drop),
-        );
-        check(
-            "causal_sdpa_backward",
-            b.causal_sdpa_backward(&t, &t, &t, &t, &t, &t, None)
                 .map(drop),
         );
         check(
@@ -9469,14 +10936,6 @@ mod portable_tests {
             b.linear_bias_backward(&t, &t, &t, &t).map(drop),
         );
         check(
-            "cross_entropy_mean_forward",
-            b.cross_entropy_mean_forward(&t, &t, None).map(drop),
-        );
-        check(
-            "cross_entropy_mean_backward",
-            b.cross_entropy_mean_backward(&t, &t, None).map(drop),
-        );
-        check(
             "linear_cross_entropy_mean",
             b.linear_cross_entropy_mean(
                 &t,
@@ -9497,27 +10956,6 @@ mod portable_tests {
             "dequant_affine_bf16",
             b.dequant_affine_bf16(&t, &t, &t, AffineSpec::q8())
                 .map(drop),
-        );
-        check(
-            "linear_q_forward",
-            b.linear_q_forward(&t, &t, &t, &t, AffineSpec::q8())
-                .map(drop),
-        );
-        check(
-            "linear_q_backward_input",
-            b.linear_q_backward_input(&t, &t, &t, &t, AffineSpec::q8(), &t)
-                .map(drop),
-        );
-        check(
-            "adamw_step",
-            b.adamw_step(
-                &mut m,
-                &t,
-                &mut m2,
-                &mut m3,
-                1,
-                AdamWConfig::nanolab(1e-3, 0.0),
-            ),
         );
         let mut entries = [AdamWBatchEntry {
             param: &mut m,
@@ -9599,6 +11037,56 @@ mod portable_tests {
         check(
             "huber_loss_backward",
             b.huber_loss_backward(&t, &t, 1.0).map(drop),
+        );
+        check("log_sigmoid_forward", b.log_sigmoid_forward(&t).map(drop));
+        check(
+            "log_sigmoid_backward",
+            b.log_sigmoid_backward(&t, &t).map(drop),
+        );
+        check("log_softmax_forward", b.log_softmax_forward(&t).map(drop));
+        check(
+            "log_softmax_backward",
+            b.log_softmax_backward(&t, &t).map(drop),
+        );
+        check("bce_loss_forward", b.bce_loss_forward(&t, &t).map(drop));
+        check("bce_loss_backward", b.bce_loss_backward(&t, &t).map(drop));
+        check(
+            "bce_loss_with_opts_forward",
+            b.bce_loss_with_opts_forward(&t, &t, ojas_core::BceOpts::default())
+                .map(drop),
+        );
+        check(
+            "bce_loss_with_opts_backward",
+            b.bce_loss_with_opts_backward(&t, &t, None, ojas_core::BceOpts::default())
+                .map(drop),
+        );
+        check(
+            "bce_with_logits_forward",
+            b.bce_with_logits_forward(&t, &t).map(drop),
+        );
+        check(
+            "bce_with_logits_backward",
+            b.bce_with_logits_backward(&t, &t).map(drop),
+        );
+        check(
+            "bce_with_logits_with_opts_forward",
+            b.bce_with_logits_with_opts_forward(&t, &t, ojas_core::BceOpts::default())
+                .map(drop),
+        );
+        check(
+            "bce_with_logits_with_opts_backward",
+            b.bce_with_logits_with_opts_backward(&t, &t, None, ojas_core::BceOpts::default())
+                .map(drop),
+        );
+        check("kl_div_forward", b.kl_div_forward(&t, &t).map(drop));
+        check("kl_div_backward", b.kl_div_backward(&t, &t).map(drop));
+        check(
+            "nll_loss_forward",
+            b.nll_loss_forward(&t, &t, None).map(drop),
+        );
+        check(
+            "nll_loss_backward",
+            b.nll_loss_backward(&t, &t, None).map(drop),
         );
 
         // Depthwise conv2d_forward (groups > 1) must also fail closed in strict Exact.
@@ -9722,13 +11210,42 @@ mod exact_guard_tests {
             "lend_host",
             "upload_from",
             "upload",
-            // The 6 covered fixed-order GEMM ops (depthwise conv2d is guarded in conv2d_routed)
+            "cast_bf16",
+            "to_bf16",
+            "to_f32",
+            "fill",
+            "accumulate_grad",
+            "scale_grad",
+            // Fixed-order GEMM / quantized linear / non-depthwise conv2d
             "linear_forward",
             "linear_backward",
             "linear_backward_input",
             "linear_backward_weight",
             "linear_bias_forward",
+            "linear_q_forward",
+            "linear_q_backward_input",
             "conv2d_forward",
+            // Safe-math fixed-order non-GEMM exact ops (tessl::exact_ops)
+            "rms_norm_forward",
+            "rms_norm_backward",
+            "softmax_forward",
+            "softmax_backward",
+            "causal_sdpa_forward",
+            "cross_entropy_mean_forward",
+            "cross_entropy_mean_backward",
+            "silu_forward",
+            "silu_backward",
+            "sigmoid_forward",
+            "sigmoid_backward",
+            "mul_forward",
+            "mul_backward",
+            "residual_add_forward",
+            "residual_add_backward",
+            "relu_forward",
+            "relu_backward",
+            "scale_forward",
+            "causal_sdpa_backward",
+            "adamw_step",
         ];
         let source = include_str!("backend.rs");
         let mut in_backend_impl = false;
@@ -9771,8 +11288,8 @@ mod exact_guard_tests {
             i += 1;
         }
         assert!(
-            guarded_count >= 100,
-            "expected >= 100 guarded MetalBackend methods, found {guarded_count}"
+            guarded_count >= 80,
+            "expected >= 80 guarded MetalBackend methods, found {guarded_count}"
         );
         assert!(
             missing.is_empty(),
@@ -9823,5 +11340,158 @@ mod policy_tests {
         assert_eq!(exact_f16.metal_numerics(), MetalNumerics::StrictExact);
         assert!(!exact_f16.bf16_accumulation());
         assert_eq!(exact_f16.conv2d_tensorops(), Conv2dTensorOps::Off);
+    }
+
+    fn device_tensor(b: &MetalBackend, id: u64, shape: &[usize], dtype: DType) -> Tensor {
+        let elems: usize = shape.iter().product();
+        let elem_bytes = match dtype {
+            DType::U32 | DType::F32 => 4,
+            DType::Bf16 | DType::F16 => 2,
+            DType::Fp8E4M3 | DType::Fp8E5M2 => 1,
+            _ => 8,
+        };
+        let bytes = elems * elem_bytes;
+        let res = b.budget.try_reserve(bytes as u64).unwrap();
+        let buf: Arc<dyn DeviceBuffer> = Arc::new(MetalBuffer {
+            id,
+            len: bytes,
+            link: Arc::clone(&b.link),
+            ids: None,
+        });
+        Tensor::from_device_reserved(buf, shape, dtype, res).unwrap()
+    }
+
+    #[test]
+    fn dequant_affine_non_64_and_fp8_fail_closed_without_host_download() {
+        use crate::link::{CancelState, DeviceInfo};
+        use std::sync::mpsc;
+
+        let budget = Budget::new(1 << 20);
+        let waits = Arc::new(Waits::default());
+        let cancel = Arc::new(CancelState::default());
+        let (tx, rx) = mpsc::channel();
+        let device = DeviceInfo {
+            name: "stub-metal".to_string(),
+            tensorops: true,
+        };
+        let link = Arc::new(Link::new(tx, device, waits, budget.cap_bytes(), cancel));
+        let b = MetalBackend {
+            link,
+            budget,
+            policy: ExecutionPolicy::new(Numerics::Fast, false, Conv2dTensorOps::Off),
+        };
+
+        // Keep device tensors alive while asserting that zero link commands were sent.
+        let mut live = Vec::new();
+
+        // Non-64 affine group sizes (32 and 128) must fail closed with Unsupported.
+        for group_size in [32usize, 128] {
+            let spec = ojas_core::AffineSpec::new(4, group_size).unwrap();
+            let packed = device_tensor(&b, 1, &[2, spec.words_per_group()], DType::U32);
+            let scales = device_tensor(&b, 2, &[2, 1], DType::Bf16);
+            let biases = device_tensor(&b, 3, &[2, 1], DType::Bf16);
+            let err = b
+                .dequant_affine_bf16(&packed, &scales, &biases, spec)
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    OjasError::Unsupported {
+                        op: "dequant_affine_bf16",
+                        ..
+                    }
+                ),
+                "group_size={group_size}: expected Unsupported, got {err:?}"
+            );
+            live.extend([packed, scales, biases]);
+        }
+
+        // FP8 dequantization must fail closed with Unsupported after validating inputs.
+        let fp8_spec = ojas_core::Fp8Spec::g64();
+        let data = device_tensor(&b, 4, &[2, 64], DType::Fp8E4M3);
+        let scales = device_tensor(&b, 5, &[2, 1], DType::Bf16);
+        let err = b.dequant_fp8_bf16(&data, &scales, fp8_spec).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                OjasError::Unsupported {
+                    op: "dequant_fp8_bf16",
+                    ..
+                }
+            ),
+            "dequant_fp8_bf16: expected Unsupported, got {err:?}"
+        );
+        live.extend([data, scales]);
+
+        // Neither path may issue any command (including host download) over the link.
+        assert!(
+            rx.try_recv().is_err(),
+            "fail-closed dequantization must not send any command over the Metal link"
+        );
+        drop(live);
+    }
+
+    #[test]
+    fn dequant_affine_group_size_64_dispatches_on_metal_link() {
+        use crate::link::{CancelState, DeviceInfo};
+        use std::sync::mpsc;
+
+        let budget = Budget::new(1 << 20);
+        let waits = Arc::new(Waits::default());
+        let cancel = Arc::new(CancelState::default());
+        let (tx, rx) = mpsc::channel();
+        let device = DeviceInfo {
+            name: "stub-metal".to_string(),
+            tensorops: true,
+        };
+        let link = Arc::new(Link::new(tx, device, waits, budget.cap_bytes(), cancel));
+        let b = MetalBackend {
+            link,
+            budget,
+            policy: ExecutionPolicy::new(Numerics::Fast, false, Conv2dTensorOps::Off),
+        };
+
+        let spec = ojas_core::AffineSpec::q4();
+        assert_eq!(spec.group_size(), ojas_core::AFFINE_GROUP_SIZE);
+        let packed = device_tensor(&b, 10, &[2, spec.words_per_group()], DType::U32);
+        let scales = device_tensor(&b, 11, &[2, 1], DType::Bf16);
+        let biases = device_tensor(&b, 12, &[2, 1], DType::Bf16);
+
+        let responder = std::thread::spawn(move || {
+            let mut saw_dequant = false;
+            while let Ok(msg) = rx.recv() {
+                if let Cmd::DequantAffine {
+                    bits, rows, cols, ..
+                } = msg.cmd
+                {
+                    assert_eq!(bits, ojas_core::AffineBits::Q4);
+                    assert_eq!(rows, 2);
+                    assert_eq!(cols, 64);
+                    saw_dequant = true;
+                    let reply = msg.reply.expect("DequantAffine expects a reply");
+                    reply
+                        .send(Ok(Reply::Bufs(vec![crate::link::NewBuf {
+                            id: 99,
+                            bytes: 2 * 64 * 2,
+                        }])))
+                        .unwrap();
+                } else if let Some(reply) = msg.reply {
+                    let _ = reply.send(Ok(Reply::Done));
+                }
+            }
+            saw_dequant
+        });
+
+        let out = b
+            .dequant_affine_bf16(&packed, &scales, &biases, spec)
+            .unwrap();
+        assert_eq!(out.shape(), &[2, 64]);
+        assert_eq!(out.dtype(), DType::Bf16);
+        drop(out);
+        drop(packed);
+        drop(scales);
+        drop(biases);
+        drop(b);
+        assert!(responder.join().unwrap(), "expected Cmd::DequantAffine");
     }
 }

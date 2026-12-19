@@ -496,9 +496,7 @@ pub trait Objective {
 
     /// Optional content digest (e.g. SHA-256 hex) of the backing token shard, bound into
     /// checkpoints and verified in constant time on resume.
-    fn shard_digest(&self) -> Option<&str> {
-        None
-    }
+    fn shard_digest(&self) -> Option<&str>;
 
     /// The outside loss's gradient at sequence `seq` of the batch last planned: `hidden` is
     /// `[positions.len(), width]`, row-major; returns the same shape. Accumulates the host
@@ -1153,6 +1151,13 @@ where
         .collect::<Result<_, _>>()?;
 
     let shard_digest = objective.shard_digest().map(str::to_owned);
+    if (cfg.checkpoint.is_some() || resume.is_some())
+        && shard_digest.as_deref().is_none_or(str::is_empty)
+    {
+        return Err(TrainError::Refused(
+            "checkpointed or resumed runs require a non-empty objective shard_digest".into(),
+        ));
+    }
     let mut optimizer_step = 0u64;
     let mut log = LossLog::new();
     let mut steps: Vec<StepRecord> = Vec::new();

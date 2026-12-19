@@ -10,10 +10,10 @@
 
 use ojas_core::shapes::{add_broadcast_metadata, mul_broadcast_metadata};
 use ojas_core::{
-    bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16, f32_to_fp8_e4m3, f32_to_fp8_e5m2,
-    fp8_e4m3_to_f32, fp8_e5m2_to_f32, mix_seed_stream, splitmix64_counter, BackendId,
-    BridgeContext, Budget, Conv3dParams, DType, LossReduction, Numerics, OjasError, OpKind, OpSpec,
-    RnnNonlinearity, StridedDescriptor, Tensor, VendorBridge,
+    bf16_to_f32, exp_f64, f16_to_f32, f32_to_bf16, f32_to_f16, f32_to_fp8_e4m3, f32_to_fp8_e5m2,
+    fp8_e4m3_to_f32, fp8_e5m2_to_f32, ln_f64, mix_seed_stream, splitmix64_counter, tanh_f64,
+    BackendId, BridgeContext, Budget, Conv3dParams, DType, LossReduction, Numerics, OjasError,
+    OpKind, OpSpec, RnnNonlinearity, StridedDescriptor, Tensor, VendorBridge,
 };
 
 /// oneDNN-backed CPU vendor bridge for [`ojas_core::OpRegistry`].
@@ -149,7 +149,7 @@ fn require_inputs(op: &'static str, inputs: &[Tensor], min: usize) -> Result<(),
 }
 
 fn sigmoid_f64(x: f64) -> f64 {
-    1.0 / (1.0 + (-x).exp())
+    1.0 / (1.0 + exp_f64(-x))
 }
 
 fn exec_matmul(
@@ -574,7 +574,7 @@ fn exec_rnn(
             );
             for v in h_out.iter_mut() {
                 *v = match nonlinearity {
-                    RnnNonlinearity::Tanh => v.tanh(),
+                    RnnNonlinearity::Tanh => tanh_f64(*v),
                     RnnNonlinearity::Relu => v.max(0.0),
                 };
             }
@@ -653,10 +653,10 @@ fn exec_lstm(
             for j in 0..hidden_size {
                 let ig = sigmoid_f64(gates[j]);
                 let fg = sigmoid_f64(gates[hidden_size + j]);
-                let gg = gates[2 * hidden_size + j].tanh();
+                let gg = tanh_f64(gates[2 * hidden_size + j]);
                 let og = sigmoid_f64(gates[3 * hidden_size + j]);
                 let c_new = fg * c[n * hidden_size + j] + ig * gg;
-                let h_new = og * c_new.tanh();
+                let h_new = og * tanh_f64(c_new);
                 c[n * hidden_size + j] = c_new;
                 h[n * hidden_size + j] = h_new;
                 output[(t * batch + n) * hidden_size + j] = h_new;
@@ -730,7 +730,7 @@ fn exec_gru(
             for j in 0..hidden_size {
                 let r = sigmoid_f64(g_ih[j] + g_hh[j]);
                 let z = sigmoid_f64(g_ih[hidden_size + j] + g_hh[hidden_size + j]);
-                let n_gate = (g_ih[2 * hidden_size + j] + r * g_hh[2 * hidden_size + j]).tanh();
+                let n_gate = tanh_f64(g_ih[2 * hidden_size + j] + r * g_hh[2 * hidden_size + j]);
                 let h_new = (1.0 - z) * n_gate + z * h_prev[j];
                 h[n * hidden_size + j] = h_new;
                 output[(t * batch + n) * hidden_size + j] = h_new;
@@ -961,14 +961,43 @@ fn exec_bce(
     }
     let p = read_strided_f64(op, &inputs[0], &descs[0])?;
     let t = read_strided_f64(op, &inputs[1], &descs[1])?;
-    let elem: Vec<f64> = p
-        .iter()
-        .zip(t.iter())
-        .map(|(&pv, &tv)| {
-            let p_clamped = pv.clamp(1e-12, 1.0 - 1e-12);
-            -(tv * p_clamped.ln() + (1.0 - tv) * (1.0 - p_clamped).ln())
-        })
-        .collect();
+    let mut elem = Vec::with_capacity(p.len());
+    for (&pv, &tv) in p.iter().zip(t.iter()) {
+        if !pv.is_finite() || !tv.is_finite() {
+            return Err(OjasError::NonFinite { op });
+        }
+        if !(0.0..=1.0).contains(&pv) {
+            return Err(OjasError::OutOfRange {
+                op,
+                detail: format!("bce_loss pred {pv} must be in [0, 1]"),
+            });
+        }
+        if !(0.0..=1.0).contains(&tv) {
+            return Err(OjasError::OutOfRange {
+                op,
+                detail: format!("bce_loss target {tv} must be in [0, 1]"),
+            });
+        }
+        let term1 = if tv == 0.0 {
+            0.0
+        } else if pv == 0.0 {
+            return Err(OjasError::NonFinite { op });
+        } else {
+            tv * ln_f64(pv)
+        };
+        let term2 = if tv == 1.0 {
+            0.0
+        } else if pv == 1.0 {
+            return Err(OjasError::NonFinite { op });
+        } else {
+            (1.0 - tv) * ln_f64(1.0 - pv)
+        };
+        let loss = -(term1 + term2);
+        if !loss.is_finite() {
+            return Err(OjasError::NonFinite { op });
+        }
+        elem.push(loss);
+    }
     reduce_loss(
         op,
         &elem,
@@ -998,9 +1027,9 @@ fn exec_kldiv(
         .zip(t.iter())
         .map(|(&log_p, &tv)| {
             if log_target {
-                tv.exp() * (tv - log_p)
+                exp_f64(tv) * (tv - log_p)
             } else if tv > 0.0 {
-                tv * (tv.ln() - log_p)
+                tv * (ln_f64(tv) - log_p)
             } else {
                 0.0
             }
@@ -1113,7 +1142,15 @@ impl VendorBridge for OneDnnBridge {
             OpSpec::KlDivLoss {
                 reduction,
                 log_target,
-            } => exec_kldiv(op, inputs, descriptors, reduction, log_target, budget),
+            } => {
+                if ctx.numerics() == Numerics::Exact {
+                    return Err(OjasError::Unsupported {
+                        op,
+                        detail: "OneDnnBridge does not support OpSpec::KlDivLoss under Numerics::Exact; use BackendModule::kl_div_forward or opt into Numerics::Fast".to_string(),
+                    });
+                }
+                exec_kldiv(op, inputs, descriptors, reduction, log_target, budget)
+            }
         }
     }
 }

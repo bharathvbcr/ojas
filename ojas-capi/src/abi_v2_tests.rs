@@ -38,6 +38,7 @@ fn tiny_spec() -> ModelSpec {
         rms_eps: 1e-5,
         tie_embeddings: false,
         window: None,
+        ..ModelSpec::tiny()
     }
 }
 
