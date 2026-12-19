@@ -1,0 +1,14 @@
+{
+  "projects": {
+    "default": "bharath-vbcr"
+  },
+  "targets": {
+    "bharath-vbcr": {
+      "hosting": {
+        "ojas": [
+          "ojas-vbcr-dev"
+        ]
+      }
+    }
+  }
+}
