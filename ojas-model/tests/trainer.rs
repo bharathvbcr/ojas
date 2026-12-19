@@ -1524,3 +1524,109 @@ fn trainer_new_preflight_refuses_unsupported_backend_ops_before_stepping() {
         );
     }
 }
+
+#[test]
+fn trainer_new_validates_token_bin_against_vocab_before_allocating() {
+    let spec = ModelSpec::tiny();
+    let mut tokens: Vec<u32> = (0..20_000)
+        .map(|i| (i as u32) % spec.vocab as u32)
+        .collect();
+    tokens[1234] = spec.vocab as u32;
+    let bin = ojas_data::TokenBin::from_u32(tokens);
+    let probe = Probe::new(exact(1 << 30));
+    let err = match Trainer::new(&probe, spec, &host_params(5), bin, config(1)) {
+        Ok(_) => panic!("Trainer::new succeeded despite out-of-vocab token"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("token 256 at index 1234"),
+        "expected out-of-vocab error with index, got: {err}"
+    );
+    assert_eq!(probe.count("embedding_forward"), 0);
+    assert_eq!(probe.budget().live_bytes().unwrap(), 0);
+}
+
+#[test]
+fn trainer_save_persists_v3_shard_digest_and_resume_refuses_swapped_or_legacy_checkpoint() {
+    let spec = ModelSpec::tiny();
+    let tokens_a: Vec<u32> = (0..20_000)
+        .map(|i| ((i * 7 + 3) % spec.vocab) as u32)
+        .collect();
+    let mut tokens_b = tokens_a.clone();
+    tokens_b[42] = (tokens_b[42] + 1) % spec.vocab as u32;
+
+    let bin_a = ojas_data::TokenBin::from_u32(tokens_a.clone());
+    let expected_digest = bin_a.validate_and_sha256(spec.vocab).unwrap();
+    let mut t = Trainer::new(exact(1 << 30), spec, &host_params(5), bin_a, config(1)).unwrap();
+    assert_eq!(t.shard_digest(), expected_digest);
+    t.step().unwrap();
+
+    let dirs = TempDir::new();
+    t.save(&dirs.ckpt()).unwrap();
+
+    // Verify state.ojck is written as v3 with the exact SHA-256 shard_digest.
+    let state_path = dirs.ckpt().join("state.ojck");
+    let raw = std::fs::read(&state_path).unwrap();
+    let version = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+    assert_eq!(version, ojas_core::CHECKPOINT_VERSION_V3);
+    let mut state = ojas_io::read_checkpoint(&state_path).unwrap();
+    assert_eq!(
+        state.shard_digest.as_deref(),
+        Some(expected_digest.as_str())
+    );
+
+    // Resuming with a swapped/corrupted shard must fail before reading any tensors.
+    let probe = Probe::new(exact(1 << 30));
+    let err = match Trainer::resume_from(
+        &probe,
+        &dirs.ckpt(),
+        ojas_data::TokenBin::from_u32(tokens_b),
+        config(1),
+    ) {
+        Ok(_) => panic!("resume_from accepted a swapped token shard"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("shard_digest"),
+        "expected shard_digest mismatch error, got: {err}"
+    );
+    assert_eq!(
+        probe.budget().live_bytes().unwrap(),
+        0,
+        "must refuse swapped shard before allocating or loading tensors"
+    );
+
+    // Resuming with the matching shard succeeds and preserves the digest.
+    let resumed = Trainer::resume_from(
+        exact(1 << 30),
+        &dirs.ckpt(),
+        ojas_data::TokenBin::from_u32(tokens_a.clone()),
+        config(1),
+    )
+    .unwrap();
+    assert_eq!(resumed.shard_digest(), expected_digest);
+    assert_eq!(resumed.step_count(), 1);
+
+    // Legacy v1 state.ojck (without shard_digest) still decodes in ojas-io,
+    // but Trainer::resume_from refuses the unverified resume before loading tensors.
+    state.shard_digest = None;
+    ojas_io::write_checkpoint(&state_path, &state).unwrap();
+    let decoded_v1 = ojas_io::read_checkpoint(&state_path).unwrap();
+    assert_eq!(decoded_v1.shard_digest, None);
+
+    let probe_v1 = Probe::new(exact(1 << 30));
+    let err_v1 = match Trainer::resume_from(
+        &probe_v1,
+        &dirs.ckpt(),
+        ojas_data::TokenBin::from_u32(tokens_a),
+        config(1),
+    ) {
+        Ok(_) => panic!("resume_from accepted an unverified legacy v1 checkpoint"),
+        Err(err) => err,
+    };
+    assert!(
+        err_v1.to_string().contains("shard_digest"),
+        "expected missing shard_digest refusal, got: {err_v1}"
+    );
+    assert_eq!(probe_v1.budget().live_bytes().unwrap(), 0);
+}

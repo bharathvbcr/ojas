@@ -90,22 +90,25 @@ pub use autocast::{
     MAX_FP8_HISTORY_LEN, MAX_FP8_TRACKED_TENSORS,
 };
 #[doc(hidden)]
-pub use autocast::{AutocastClass, SAM_AUTOCAST_POLICY};
+pub use autocast::{
+    AutocastClass, AutocastDtypeBoundary, AUTOCAST_DTYPE_BOUNDARY_POLICY, SAM_AUTOCAST_POLICY,
+};
 pub use backend::{
     AdagradBatchEntry, AdagradConfig, AdamBatchEntry, AdamConfig, AdamWBatchEntry, AdamWConfig,
     AdamWScalars, AffineGrad, AttentionGrad, AttentionOpts, Backend, BackendCapabilities,
-    BackendCore, BackendFloat, BackendId, BackendInt, BackendModule, BackendOptim, CeChunk,
-    CeGrads, GatedRmsGrad, GdnDecayGrad, GdnForward, GdnGrad, GdnInputs, GemmProvider, LinearCe,
-    MuonNs5Config, Ns5Precision, Numerics, OptimizerKind, PerHeadGateGrad, RMSpropBatchEntry,
-    RMSpropConfig, RmspropConfig, SgdConfig, ValueResidualGrad, BACKEND_METHODS,
-    BACKEND_OP_METHODS,
+    BackendCore, BackendFloat, BackendId, BackendInt, BackendModule, BackendOptim, BceOpts,
+    CeChunk, CeGrads, GatedRmsGrad, GdnDecayGrad, GdnForward, GdnGrad, GdnInputs, GemmProvider,
+    LinearCe, MuonNs5Config, Ns5Precision, Numerics, OptimizerKind, PerHeadGateGrad,
+    RMSpropBatchEntry, RMSpropConfig, RmspropConfig, SgdConfig, SubnormalMode, ValueResidualGrad,
+    BACKEND_METHODS, BACKEND_OP_METHODS, CORE_EXACT_OPS,
 };
 pub use batch_norm::{BatchNormOut, RunningStats};
 pub use budget::{Budget, BudgetTrimHandler, Reservation, Scratch};
 pub use checkpoint::{
-    prefix_bytes, prefix_bytes_for_version, prefix_bytes_v2, read_prefix, read_prefix_versioned,
-    CheckpointPrefix, CheckpointV1, DataCursor, NamedBlob, OptimizerCheckpoint, CHECKPOINT_MAGIC,
-    CHECKPOINT_VERSION, CHECKPOINT_VERSION_V2,
+    prefix_bytes, prefix_bytes_for_version, prefix_bytes_v2, prefix_bytes_v3, read_prefix,
+    read_prefix_versioned, CheckpointPrefix, CheckpointV1, DataCursor, NamedBlob,
+    OptimizerCheckpoint, CHECKPOINT_MAGIC, CHECKPOINT_VERSION, CHECKPOINT_VERSION_V2,
+    CHECKPOINT_VERSION_V3,
 };
 pub use collective::{BackendCollective, ReduceOp};
 pub use dtype::{
@@ -150,14 +153,17 @@ pub use quant::{
     AFFINE_GROUP_SIZE, AFFINE_GROUP_SIZES, AFFINE_ORACLE_MLX_VERSION, AFFINE_QUANTISER_ID,
 };
 pub use rng::SplitMix64;
-pub use rope::{mrope_tables, mrope_text_tables, MropeSection};
+pub use rope::{
+    mrope_tables, mrope_text_tables, rope_tables_1d, rope_tables_2d, MropeSection, RopeScaling,
+};
 pub use schedule::{
     scaled_lr, CosineSchedule, Decay, LrSchedule, ScheduleError, WsdSchedule, COSINE_FLOOR_FRAC,
     MAX_LOSS_POINTS, WSD_DECAY_FRAC,
 };
 pub use shapes::{
     broadcast_shapes, causal_sdpa_grad_shape, inverse_permutation, permute_output_shape,
-    AttentionBias, RopeLayout, MAX_BROADCAST_RANK, MAX_PERMUTE_RANK,
+    resolve_paged_kv_slots, AttentionBias, AttentionMask, RopeLayout, MAX_BROADCAST_RANK,
+    MAX_PERMUTE_RANK, PAGED_KV_SKIP_SLOT,
 };
 pub use source::{
     fill_f32, fill_half, upload_by_staging, upload_from, upload_from_in_place, HostSink,
@@ -167,7 +173,7 @@ pub use spatial::{
     axial_rope_2d_tables, pixel_shuffle, pixel_unshuffle, window_merge, window_partition,
     Conv2dParams, ConvGrad, ConvTranspose2dParams,
 };
-pub use tanh_exact::{tanh_backward_exact, tanh_exact};
+pub use tanh_exact::{tanh_backward_exact, tanh_exact, tanh_f64};
 pub use tensor::{
     f32_all_finite, mix_seed_stream, splitmix64_counter, stream_key, DeviceBuffer, HostElement,
     StridedDescriptor, Tensor, LE_READ_CHUNK_BYTES, READBACK_CHUNK_BYTES,

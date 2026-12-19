@@ -39,6 +39,9 @@ fn tiny_spec(conv_width: usize) -> Qwen35Spec {
         eps: 1e-6,
         max_positions: Some(128),
         reserved_token_ids: Vec::new(),
+        attn_output_gate: true,
+        tie_word_embeddings: true,
+        zero_centered_rmsnorm: true,
     }
 }
 
@@ -83,7 +86,9 @@ fn make_params(spec: &Qwen35Spec, seed: u64, budget: &Budget) -> Qwen35Params<Te
                 let kvd = spec.kv_heads * spec.head_dim;
                 MixerParams::Attention(AttnParams {
                     wq: fill_tensor(&mut rng, &[qd, d], 0.08, budget),
-                    wgate: fill_tensor(&mut rng, &[qd, d], 0.08, budget),
+                    wgate: spec
+                        .attn_output_gate
+                        .then(|| fill_tensor(&mut rng, &[qd, d], 0.08, budget)),
                     wk: fill_tensor(&mut rng, &[kvd, d], 0.08, budget),
                     wv: fill_tensor(&mut rng, &[kvd, d], 0.08, budget),
                     wo: fill_tensor(&mut rng, &[d, qd], 0.08, budget),
@@ -103,6 +108,8 @@ fn make_params(spec: &Qwen35Spec, seed: u64, budget: &Budget) -> Qwen35Params<Te
     }
     Qwen35Params {
         embed,
+        lm_head: (!spec.tie_word_embeddings)
+            .then(|| fill_tensor(&mut rng, &[spec.vocab, d], 0.08, budget)),
         layers,
         norm,
     }
@@ -361,6 +368,9 @@ fn qwen35_2b_topology_cached_matches_uncached() {
         eps: base.eps,
         max_positions: Some(64),
         reserved_token_ids: Vec::new(),
+        attn_output_gate: base.attn_output_gate,
+        tie_word_embeddings: base.tie_word_embeddings,
+        zero_centered_rmsnorm: base.zero_centered_rmsnorm,
     };
     let host = Budget::new(1 << 27);
     let params = make_params(&spec, 0x2B2B, &host);
@@ -628,4 +638,141 @@ fn wgpu_qwen35_decoder_parity_and_host_traffic() {
     assert_eq!(t1.uploads - t0.uploads, 1);
     assert_eq!(t1.upload_bytes - t0.upload_bytes, 4 * prompt.len() as u64);
     assert_eq!(t1.readback_bytes - t0.readback_bytes, 8 * n as u64);
+}
+
+fn log_softmax_token(logits: &[f32], token: u32) -> f32 {
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let sum_exp: f64 = logits.iter().map(|&x| f64::from((x - max).exp())).sum();
+    (logits[token as usize] - max) - (sum_exp.ln() as f32)
+}
+
+fn uncached_all_logits(
+    spec: &Qwen35Spec,
+    params: &Qwen35Params<Tensor>,
+    tokens: &[u32],
+    max_seq: usize,
+) -> Vec<Vec<f32>> {
+    let cpu = CpuBackend::new(Budget::new(1 << 28)).with_numerics(Numerics::Exact);
+    let mut eval = Eval::new(cpu);
+    let bound = bind(&mut eval, params).unwrap();
+    let tables = Qwen35Tables::new(spec, max_seq, eval.backend().budget()).unwrap();
+    let ids = Tensor::from_u32(tokens, &[1, tokens.len()], eval.backend().budget()).unwrap();
+    let h = forward_hidden(
+        &mut eval,
+        spec,
+        &bound,
+        &ids,
+        &tables,
+        ActivationCheckpoint::Off,
+    )
+    .unwrap();
+    let d = spec.hidden;
+    let h_2d = h.narrow(0, &[tokens.len(), d], &[d, 1]).unwrap();
+    let logits = eval.linear(&h_2d, &bound.embed).unwrap();
+    let flat = logits.to_f32_vec().unwrap();
+    let v = spec.vocab;
+    (0..tokens.len())
+        .map(|i| flat[i * v..(i + 1) * v].to_vec())
+        .collect()
+}
+
+#[test]
+fn qwen35_snapshot_fork_and_candidate_scoring_match_exact_cpu() {
+    let host = Budget::new(1 << 26);
+    let spec = tiny_spec(4);
+    let params = make_params(&spec, 0xA11CE, &host);
+    let max_seq = 24;
+    let prefix = [3u32, 7, 11, 15, 19];
+    let cand_a = [2u32, 5, 8];
+    let cand_b = [13u32, 17, 21, 25, 29];
+
+    let backend = CpuBackend::new(Budget::new(1 << 26)).with_numerics(Numerics::Exact);
+    let mut dec = Qwen35Decoder::new(backend, &spec, &params, max_seq).unwrap();
+
+    // Prefill once and take a reusable snapshot (both GDN recurrent/conv state and attention KV).
+    let (snap, prefix_last_logits) = dec.prefill_for_scoring(&prefix).unwrap();
+    assert_eq!(snap.len(), prefix.len());
+    assert_eq!(dec.len(), prefix.len());
+
+    // Score candidate A and candidate B from the same snapshot without re-running the prefix.
+    let score_a = dec
+        .score_candidate_from_snapshot(&snap, &prefix_last_logits, &cand_a)
+        .unwrap();
+    let score_b = dec
+        .score_candidate_from_snapshot(&snap, &prefix_last_logits, &cand_b)
+        .unwrap();
+
+    // Verify snapshot was not mutated by scoring A or B: scoring A again yields bit-identical output.
+    let score_a_again = dec
+        .score_candidate_from_snapshot(&snap, &prefix_last_logits, &cand_a)
+        .unwrap();
+    assert_eq!(score_a, score_a_again);
+
+    // Compare each candidate's per-token logprobs against independent full-sequence uncached forwards.
+    for (cand, got) in [(&cand_a[..], &score_a), (&cand_b[..], &score_b)] {
+        let mut full = prefix.to_vec();
+        full.extend_from_slice(cand);
+        let all_ref = uncached_all_logits(&spec, &params, &full, max_seq);
+        assert_eq!(got.len(), cand.len());
+        for (i, &tok) in cand.iter().enumerate() {
+            let want = log_softmax_token(&all_ref[prefix.len() + i - 1], tok);
+            assert!(
+                (got[i] - want).abs() <= 1e-5,
+                "qwen35 candidate token {i} (id={tok}) got={} want={want}",
+                got[i]
+            );
+        }
+    }
+
+    // Verify restore produces the exact same continuation as uncached forward.
+    dec.restore(&snap).unwrap();
+    assert_eq!(dec.len(), prefix.len());
+    let next_a = dec.forward(&cand_a).unwrap();
+    let mut full_a = prefix.to_vec();
+    full_a.extend_from_slice(&cand_a);
+    let want_a = uncached_logits(&spec, &params, &full_a, max_seq);
+    assert!(rel_err(&next_a, &want_a) <= CPU_TOL);
+}
+
+#[test]
+fn qwen35_snapshot_refuses_capacity_exceeded_without_mutating_cache() {
+    let host = Budget::new(1 << 26);
+    let spec = tiny_spec(4);
+    let params = make_params(&spec, 0xB0D9, &host);
+    let max_seq = 16;
+    let prefix = [1u32, 4, 9, 12];
+
+    let budget = Budget::new(1 << 24);
+    let backend = CpuBackend::new(budget.clone()).with_numerics(Numerics::Exact);
+    let mut dec = Qwen35Decoder::new(backend, &spec, &params, max_seq).unwrap();
+    let _ = dec.forward(&prefix).unwrap();
+    assert_eq!(dec.len(), prefix.len());
+
+    // Exhaust almost all remaining budget so snapshot allocation must be refused upfront.
+    let remaining = budget
+        .cap_bytes()
+        .saturating_sub(budget.live_bytes().unwrap());
+    let filler_elems = (remaining / 4).saturating_sub(1) as usize;
+    let _pin = if filler_elems > 0 {
+        Some(Tensor::zeros(&[filler_elems], ojas_core::DType::F32, &budget).unwrap())
+    } else {
+        None
+    };
+
+    let err = match dec.snapshot() {
+        Ok(_) => panic!("expected CapacityExceeded"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(err, OjasError::CapacityExceeded { .. }),
+        "expected CapacityExceeded, got {err:?}"
+    );
+    // Live cache length and subsequent forward remain intact.
+    assert_eq!(dec.len(), prefix.len());
+    drop(_pin);
+    let cont = dec.forward(&[6u32]).unwrap();
+    let mut full = prefix.to_vec();
+    full.push(6);
+    let want = uncached_logits(&spec, &params, &full, max_seq);
+    assert!(rel_err(&cont, &want) <= CPU_TOL);
 }

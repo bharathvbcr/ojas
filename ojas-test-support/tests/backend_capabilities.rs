@@ -13,11 +13,12 @@ use ojas_core::{
     AdamConfig, AdamWBatchEntry, AdamWConfig, AffineSpec, AttentionOpts, AutocastMode, Backend,
     BackendCapabilities, BackendCore, BackendId, Budget, CeChunk, CeGrads, Conv2dParams,
     ConvTranspose2dParams, DType, GdnInputs, HostFold, HostSink, HostSlice, HostSource,
-    MuonNs5Config, Numerics, OjasError, RmspropConfig, SgdConfig, Tensor, BACKEND_OP_METHODS,
+    MuonNs5Config, Numerics, OjasError, RmspropConfig, SgdConfig, SubnormalMode, Tensor,
+    BACKEND_OP_METHODS,
 };
 use ojas_cpu::CpuBackend;
 use ojas_test_support::skip::{open_or_skip, Gpu};
-use ojas_wgpu::WgpuBackend;
+use ojas_wgpu::{WgpuBackend, WGPU_EXACT_OPS};
 
 struct NoFold;
 impl HostFold for NoFold {
@@ -259,6 +260,8 @@ fn invoke_op<B: Backend + ?Sized>(
         "gelu_tanh_backward" => b.gelu_tanh_backward(dev_t, dev_t).map(|_| ()),
         "relu_forward" => b.relu_forward(dev_t).map(|_| ()),
         "relu_backward" => b.relu_backward(dev_t, dev_t).map(|_| ()),
+        "swiglu_forward" => b.swiglu_forward(dev_t, dev_t).map(|_| ()),
+        "swiglu_backward" => b.swiglu_backward(dev_t, dev_t, dev_t).map(|_| ()),
         "tanh_forward" => b.tanh_forward(dev_t).map(|_| ()),
         "tanh_backward" => b.tanh_backward(dev_t, dev_t).map(|_| ()),
         "sub_forward" => b.sub_forward(dev_t, dev_t).map(|_| ()),
@@ -297,12 +300,34 @@ fn invoke_op<B: Backend + ?Sized>(
         "reduce_min_backward" => b.reduce_min_backward(dev_t, dev_t, 0).map(|_| ()),
         "log_softmax_forward" => b.log_softmax_forward(dev_t).map(|_| ()),
         "log_softmax_backward" => b.log_softmax_backward(dev_t, dev_t).map(|_| ()),
+        "softplus_forward" => b.softplus_forward(dev_t).map(|_| ()),
+        "softplus_backward" => b.softplus_backward(dev_t, dev_t).map(|_| ()),
+        "sequence_log_probs_forward" => {
+            b.sequence_log_probs_forward(dev_t, dev_t, None).map(|_| ())
+        }
+        "sequence_log_probs_backward" => b
+            .sequence_log_probs_backward(dev_t, dev_t, dev_t, None)
+            .map(|_| ()),
         "matmul_forward" => b.matmul_forward(dev_t, dev_t).map(|_| ()),
         "matmul_backward" => b.matmul_backward(dev_t, dev_t, dev_t).map(|_| ()),
         "bce_loss_forward" => b.bce_loss_forward(dev_t, dev_t).map(|_| ()),
         "bce_loss_backward" => b.bce_loss_backward(dev_t, dev_t).map(|_| ()),
         "bce_with_logits_forward" => b.bce_with_logits_forward(dev_t, dev_t).map(|_| ()),
         "bce_with_logits_backward" => b.bce_with_logits_backward(dev_t, dev_t).map(|_| ()),
+        "bce_loss_with_opts_forward" => b
+            .bce_loss_with_opts_forward(dev_t, dev_t, ojas_core::BceOpts::default())
+            .map(|_| ()),
+        "bce_loss_with_opts_backward" => b
+            .bce_loss_with_opts_backward(dev_t, dev_t, None, ojas_core::BceOpts::default())
+            .map(|_| ()),
+        "bce_with_logits_with_opts_forward" => b
+            .bce_with_logits_with_opts_forward(dev_t, dev_t, ojas_core::BceOpts::default())
+            .map(|_| ()),
+        "bce_with_logits_with_opts_backward" => b
+            .bce_with_logits_with_opts_backward(dev_t, dev_t, None, ojas_core::BceOpts::default())
+            .map(|_| ()),
+        "log_sigmoid_forward" => b.log_sigmoid_forward(dev_t).map(|_| ()),
+        "log_sigmoid_backward" => b.log_sigmoid_backward(dev_t, dev_t).map(|_| ()),
         "kl_div_forward" => b.kl_div_forward(dev_t, dev_t).map(|_| ()),
         "kl_div_backward" => b.kl_div_backward(dev_t, dev_t).map(|_| ()),
         "nll_loss_forward" => b.nll_loss_forward(dev_t, dev_t, None).map(|_| ()),
@@ -397,8 +422,15 @@ fn invoke_op<B: Backend + ?Sized>(
         "cached_attention_forward" => b
             .cached_attention_forward(dev_t, dev_t, dev_t, 1, None)
             .map(|_| ()),
+        "cached_attention_masked_forward" => b
+            .cached_attention_masked_forward(dev_t, dev_t, dev_t, 1, None, None)
+            .map(|_| ()),
+        "cached_attention_forward_with_bias" => b
+            .cached_attention_forward_with_bias(dev_t, dev_t, dev_t, 1, None, None, false)
+            .map(|_| ()),
         "kv_cache_write" => b.kv_cache_write(&mut m, dev_t, 0),
         "paged_kv_cache_write" => b.paged_kv_cache_write(&mut m, dev_t, dev_t),
+        "paged_kv_copy_blocks" => b.paged_kv_copy_blocks(&mut m, dev_t),
         "paged_attention_forward" => b
             .paged_attention_forward(dev_t, dev_t, dev_t, dev_t, dev_t, dev_t, None)
             .map(|_| ()),
@@ -531,15 +563,20 @@ fn verify_live_backend<B: Backend + ?Sized>(label: &str, b: &B, host_t: &Tensor,
         let res = invoke_op(b, op, host_t, dev_t)
             .unwrap_or_else(|| panic!("conformance table is missing op `{op}`"));
         let is_unsupported = matches!(res, Err(OjasError::Unsupported { .. }));
-        if caps.supports(op) {
+        let expected_callable = if b.numerics() == Numerics::Exact {
+            caps.supports_exact(op)
+        } else {
+            caps.supports(op)
+        };
+        if expected_callable {
             assert!(
                 !is_unsupported,
-                "{label}: declared `{op}` supported, but it returned {res:?}"
+                "{label}: declared `{op}` callable, but it returned {res:?}"
             );
         } else {
             assert!(
                 is_unsupported,
-                "{label}: declared `{op}` unsupported, but it returned {res:?} instead of OjasError::Unsupported"
+                "{label}: declared `{op}` unsupported/non-exact, but it returned {res:?} instead of OjasError::Unsupported"
             );
         }
     }
@@ -567,6 +604,8 @@ fn default_backend_core_is_fail_closed() {
         BackendCapabilities::empty(),
         "BackendCore::capabilities() must default fail-closed to empty"
     );
+    assert_eq!(stub.capabilities().subnormals, SubnormalMode::FlushToZero);
+    assert!(!stub.capabilities().preserves_subnormals());
     assert_capabilities_valid("DefaultStub", stub.numerics(), stub.capabilities());
 }
 
@@ -577,6 +616,8 @@ fn cpu_capabilities_conform_in_fast_and_exact() {
 
     let cpu_fast = CpuBackend::new(budget.clone());
     assert_eq!(cpu_fast.numerics(), Numerics::Fast);
+    assert_eq!(cpu_fast.capabilities().subnormals, SubnormalMode::Preserve);
+    assert!(cpu_fast.capabilities().preserves_subnormals());
     verify_live_backend("CpuBackend(Fast)", &cpu_fast, &host_t, &host_t);
     assert_eq!(
         cpu_fast.capabilities().supported_ops.len(),
@@ -601,6 +642,15 @@ fn wgpu_capabilities_conform() {
         WgpuBackend::CAPABILITIES,
     );
     assert!(WgpuBackend::CAPABILITIES.exact_ops.is_empty());
+    assert_eq!(
+        WgpuBackend::CAPABILITIES.subnormals,
+        SubnormalMode::FlushToZero
+    );
+
+    let exact_caps = WgpuBackend::capabilities_for(Numerics::Exact);
+    assert_capabilities_valid("WgpuBackend(static Exact)", Numerics::Exact, exact_caps);
+    assert_eq!(exact_caps.exact_ops, WGPU_EXACT_OPS);
+    assert_eq!(exact_caps.subnormals, SubnormalMode::FlushToZero);
 
     let budget = Budget::new(1 << 24);
     let Some(gpu) = open_or_skip(
@@ -614,6 +664,10 @@ fn wgpu_capabilities_conform() {
     let dev_t = gpu.upload(&host_t).unwrap();
     assert_eq!(gpu.numerics(), Numerics::Fast);
     verify_live_backend("WgpuBackend(Fast)", &gpu, &host_t, &dev_t);
+
+    let gpu_exact = gpu.with_numerics(Numerics::Exact);
+    assert_eq!(gpu_exact.numerics(), Numerics::Exact);
+    verify_live_backend("WgpuBackend(Exact)", &gpu_exact, &host_t, &dev_t);
 }
 
 #[test]

@@ -104,12 +104,11 @@ fn quant() -> QuantizerRecord {
 }
 
 fn base(quantizer: Option<QuantizerRecord>) -> BaseIdentity {
-    BaseIdentity {
-        file_name: "Qwen3.5-2B-Base-fakequant-bf16.safetensors".to_string(),
-        sha256: BASE.to_string(),
-        shards: Vec::new(),
+    BaseIdentity::single(
+        "Qwen3.5-2B-Base-fakequant-bf16.safetensors".to_string(),
+        BASE.to_string(),
         quantizer,
-    }
+    )
 }
 
 fn checkpoint(step: u64) -> AdapterCheckpoint {

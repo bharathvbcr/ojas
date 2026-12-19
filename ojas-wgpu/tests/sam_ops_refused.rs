@@ -8,8 +8,8 @@ mod common;
 
 use common::*;
 use ojas_core::{
-    AttentionOpts, BackendCore, BackendFloat, BackendModule, Conv2dParams, ConvTranspose2dParams,
-    DType, OjasError, Tensor, SAM_AUTOCAST_POLICY,
+    AttentionOpts, BackendCore, BackendFloat, BackendModule, BceOpts, Conv2dParams,
+    ConvTranspose2dParams, DType, LossReduction, OjasError, Tensor, SAM_AUTOCAST_POLICY,
 };
 
 /// `SAM_AUTOCAST_POLICY` entries `WgpuBackend` does not implement yet: the
@@ -30,18 +30,8 @@ const REFUSED_ON_WGPU_UNTIL_IMPLEMENTED: &[&str] = &[
     "reduce_max_backward",
     "reduce_min",
     "reduce_min_backward",
-    "log_softmax_forward",
-    "log_softmax_backward",
     "matmul_forward",
     "matmul_backward",
-    "bce_loss_forward",
-    "bce_loss_backward",
-    "bce_with_logits_forward",
-    "bce_with_logits_backward",
-    "kl_div_forward",
-    "kl_div_backward",
-    "nll_loss_forward",
-    "nll_loss_backward",
 ];
 
 fn dev(seed: u64, shape: &[usize]) -> Tensor {
@@ -428,6 +418,18 @@ fn every_sam_op_matches_cpu_on_wgpu() {
         );
         record("gelu_tanh_backward");
 
+        close(
+            "swiglu_forward",
+            &g.swiglu_forward(&x, &x).unwrap(),
+            &c.swiglu_forward(&hx, &hx).unwrap(),
+        );
+        record("swiglu_forward");
+        let (gdg, gdu) = g.swiglu_backward(&x, &x, &x).unwrap();
+        let (cdg, cdu) = c.swiglu_backward(&hx, &hx, &hx).unwrap();
+        close("swiglu_backward dg", &gdg, &cdg);
+        close("swiglu_backward du", &gdu, &cdu);
+        record("swiglu_backward");
+
         let cth = c.tanh_forward(&hx).unwrap();
         let gth = g.tanh_forward(&x).unwrap();
         close("tanh_forward", &gth, &cth);
@@ -697,6 +699,219 @@ fn every_sam_op_matches_cpu_on_wgpu() {
             &c.huber_loss_backward(&ha, &hb_pos, 1.0).unwrap(),
         );
         record("huber_loss_backward");
+
+        // log_sigmoid parity against CPU.
+        let hgo_elem = host(91, &[2, 8]);
+        let dgo_elem = up(&hgo_elem);
+        close(
+            "log_sigmoid_forward",
+            &g.log_sigmoid_forward(&da).unwrap(),
+            &c.log_sigmoid_forward(&ha).unwrap(),
+        );
+        record("log_sigmoid_forward");
+        close(
+            "log_sigmoid_backward",
+            &g.log_sigmoid_backward(&da, &dgo_elem).unwrap(),
+            &c.log_sigmoid_backward(&ha, &hgo_elem).unwrap(),
+        );
+        record("log_sigmoid_backward");
+
+        // log_softmax
+        let clsm = c.log_softmax_forward(&hx).unwrap();
+        let glsm = g.log_softmax_forward(&x).unwrap();
+        close("log_softmax_forward", &glsm, &clsm);
+        record("log_softmax_forward");
+        close(
+            "log_softmax_backward",
+            &g.log_softmax_backward(&glsm, &x).unwrap(),
+            &c.log_softmax_backward(&clsm, &hx).unwrap(),
+        );
+        record("log_softmax_backward");
+
+        // bce_loss, bce_with_logits, configurable BCE
+        let hprobs = Tensor::from_f32(
+            &[
+                0.1, 0.25, 0.5, 0.75, 0.9, 0.2, 0.6, 0.8, 0.15, 0.35, 0.45, 0.65, 0.85, 0.3, 0.7,
+                0.55,
+            ],
+            &[2, 8],
+            host_budget(),
+        )
+        .unwrap();
+        let htarg = Tensor::from_f32(
+            &[
+                0.0, 1.0, 0.5, 1.0, 0.0, 0.2, 0.8, 1.0, 1.0, 0.0, 0.5, 0.0, 1.0, 0.4, 0.6, 0.0,
+            ],
+            &[2, 8],
+            host_budget(),
+        )
+        .unwrap();
+        let hpw = Tensor::from_f32(
+            &[1.5, 0.5, 2.0, 1.0, 2.5, 0.75, 1.25, 3.0],
+            &[8],
+            host_budget(),
+        )
+        .unwrap();
+        let hw = Tensor::from_f32(
+            &[
+                1.0, 2.0, 0.5, 1.5, 0.75, 1.25, 2.5, 0.25, 1.0, 0.5, 1.5, 2.0, 0.8, 1.2, 0.4, 1.6,
+            ],
+            &[2, 8],
+            host_budget(),
+        )
+        .unwrap();
+        let hmask = Tensor::from_f32(
+            &[
+                1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0,
+            ],
+            &[2, 8],
+            host_budget(),
+        )
+        .unwrap();
+        let hgo = Tensor::from_f32(&[0.75], &[1], host_budget()).unwrap();
+        let dprobs = up(&hprobs);
+        let dtarg = up(&htarg);
+        let dpw = up(&hpw);
+        let dw = up(&hw);
+        let dmask = up(&hmask);
+        let dgo = up(&hgo);
+
+        close(
+            "bce_loss_forward",
+            &g.bce_loss_forward(&dprobs, &dtarg).unwrap(),
+            &c.bce_loss_forward(&hprobs, &htarg).unwrap(),
+        );
+        record("bce_loss_forward");
+        close(
+            "bce_loss_backward",
+            &g.bce_loss_backward(&dprobs, &dtarg).unwrap(),
+            &c.bce_loss_backward(&hprobs, &htarg).unwrap(),
+        );
+        record("bce_loss_backward");
+
+        let copts = BceOpts {
+            reduction: LossReduction::Mean,
+            pos_weight: Some(&hpw),
+            weight: Some(&hw),
+            mask: Some(&hmask),
+        };
+        let gopts = BceOpts {
+            reduction: LossReduction::Mean,
+            pos_weight: Some(&dpw),
+            weight: Some(&dw),
+            mask: Some(&dmask),
+        };
+        close(
+            "bce_loss_with_opts_forward",
+            &g.bce_loss_with_opts_forward(&dprobs, &dtarg, gopts)
+                .unwrap(),
+            &c.bce_loss_with_opts_forward(&hprobs, &htarg, copts)
+                .unwrap(),
+        );
+        record("bce_loss_with_opts_forward");
+        close(
+            "bce_loss_with_opts_backward",
+            &g.bce_loss_with_opts_backward(&dprobs, &dtarg, Some(&dgo), gopts)
+                .unwrap(),
+            &c.bce_loss_with_opts_backward(&hprobs, &htarg, Some(&hgo), copts)
+                .unwrap(),
+        );
+        record("bce_loss_with_opts_backward");
+
+        close(
+            "bce_with_logits_forward",
+            &g.bce_with_logits_forward(&x, &dtarg).unwrap(),
+            &c.bce_with_logits_forward(&hx, &htarg).unwrap(),
+        );
+        record("bce_with_logits_forward");
+        close(
+            "bce_with_logits_backward",
+            &g.bce_with_logits_backward(&x, &dtarg).unwrap(),
+            &c.bce_with_logits_backward(&hx, &htarg).unwrap(),
+        );
+        record("bce_with_logits_backward");
+        close(
+            "bce_with_logits_with_opts_forward",
+            &g.bce_with_logits_with_opts_forward(&x, &dtarg, gopts)
+                .unwrap(),
+            &c.bce_with_logits_with_opts_forward(&hx, &htarg, copts)
+                .unwrap(),
+        );
+        record("bce_with_logits_with_opts_forward");
+        close(
+            "bce_with_logits_with_opts_backward",
+            &g.bce_with_logits_with_opts_backward(&x, &dtarg, Some(&dgo), gopts)
+                .unwrap(),
+            &c.bce_with_logits_with_opts_backward(&hx, &htarg, Some(&hgo), copts)
+                .unwrap(),
+        );
+        record("bce_with_logits_with_opts_backward");
+
+        // kl_div
+        close(
+            "kl_div_forward",
+            &g.kl_div_forward(&glsm, &dprobs).unwrap(),
+            &c.kl_div_forward(&clsm, &hprobs).unwrap(),
+        );
+        record("kl_div_forward");
+        close(
+            "kl_div_backward",
+            &g.kl_div_backward(&glsm, &dprobs).unwrap(),
+            &c.kl_div_backward(&clsm, &hprobs).unwrap(),
+        );
+        record("kl_div_backward");
+
+        // nll_loss
+        let htargets = host_u32(&[2, 5], &[2]);
+        let dtargets = up(&htargets);
+        close(
+            "nll_loss_forward",
+            &g.nll_loss_forward(&glsm, &dtargets, None).unwrap(),
+            &c.nll_loss_forward(&clsm, &htargets, None).unwrap(),
+        );
+        record("nll_loss_forward");
+        close(
+            "nll_loss_backward",
+            &g.nll_loss_backward(&glsm, &dtargets, None).unwrap(),
+            &c.nll_loss_backward(&clsm, &htargets, None).unwrap(),
+        );
+        record("nll_loss_backward");
+
+        close(
+            "softplus_forward",
+            &g.softplus_forward(&da).unwrap(),
+            &c.softplus_forward(&ha).unwrap(),
+        );
+        record("softplus_forward");
+        close(
+            "softplus_backward",
+            &g.softplus_backward(&da, &dg).unwrap(),
+            &c.softplus_backward(&ha, &hg).unwrap(),
+        );
+        record("softplus_backward");
+
+        let hlogits = host(37, &[2, 3, 8]);
+        let hseq_targets = Tensor::from_u32(&[1, 5, 0, 3, 7, 2], &[2, 3], c.budget()).unwrap();
+        let hglp = host(38, &[2, 3]);
+        let dlogits = up(&hlogits);
+        let dseq_targets = up(&hseq_targets);
+        let dglp = up(&hglp);
+        close(
+            "sequence_log_probs_forward",
+            &g.sequence_log_probs_forward(&dlogits, &dseq_targets, Some(0))
+                .unwrap(),
+            &c.sequence_log_probs_forward(&hlogits, &hseq_targets, Some(0))
+                .unwrap(),
+        );
+        record("sequence_log_probs_forward");
+        close(
+            "sequence_log_probs_backward",
+            &g.sequence_log_probs_backward(&dlogits, &dseq_targets, &dglp, Some(0))
+                .unwrap(),
+            &c.sequence_log_probs_backward(&hlogits, &hseq_targets, &hglp, Some(0))
+                .unwrap(),
+        );
+        record("sequence_log_probs_backward");
     }
 
     // The policy entries wgpu does not implement yet refuse under their own
@@ -743,33 +958,8 @@ fn every_sam_op_matches_cpu_on_wgpu() {
             "reduce_min_backward",
             g.reduce_min_backward(&x, &p, 1).map(drop),
         );
-        unit("log_softmax_forward", g.log_softmax_forward(&x).map(drop));
-        unit(
-            "log_softmax_backward",
-            g.log_softmax_backward(&x, &p).map(drop),
-        );
         unit("matmul_forward", g.matmul_forward(&x, &p).map(drop));
         unit("matmul_backward", g.matmul_backward(&x, &p, &x).map(drop));
-        unit("bce_loss_forward", g.bce_loss_forward(&x, &p).map(drop));
-        unit("bce_loss_backward", g.bce_loss_backward(&x, &p).map(drop));
-        unit(
-            "bce_with_logits_forward",
-            g.bce_with_logits_forward(&x, &p).map(drop),
-        );
-        unit(
-            "bce_with_logits_backward",
-            g.bce_with_logits_backward(&x, &p).map(drop),
-        );
-        unit("kl_div_forward", g.kl_div_forward(&x, &p).map(drop));
-        unit("kl_div_backward", g.kl_div_backward(&x, &p).map(drop));
-        unit(
-            "nll_loss_forward",
-            g.nll_loss_forward(&x, &p, None).map(drop),
-        );
-        unit(
-            "nll_loss_backward",
-            g.nll_loss_backward(&x, &p, None).map(drop),
-        );
     }
 
     let mut want: Vec<&str> = SAM_AUTOCAST_POLICY

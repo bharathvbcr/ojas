@@ -85,8 +85,13 @@ pub fn tower_tensors(cfg: &Qwen35TextConfig) -> Vec<TensorSpec> {
                 ));
             }
             LayerKind::FullAttention => {
-                // q_proj holds the query and its output gate per head.
-                out.push(spec(p("self_attn.q_proj.weight"), &[2 * q * d, h]));
+                // q_proj holds the query and its output gate per head when gated.
+                let q_rows = if cfg.attn_output_gate {
+                    2 * q * d
+                } else {
+                    q * d
+                };
+                out.push(spec(p("self_attn.q_proj.weight"), &[q_rows, h]));
                 out.push(spec(p("self_attn.k_proj.weight"), &[kv * d, h]));
                 out.push(spec(p("self_attn.v_proj.weight"), &[kv * d, h]));
                 out.push(spec(p("self_attn.o_proj.weight"), &[h, q * d]));
@@ -147,15 +152,23 @@ fn check_entries<'a>(
     is_float: impl Fn(StDtype) -> bool,
     what: &str,
 ) -> Result<HeaderReport> {
-    let expected: BTreeMap<String, Vec<usize>> = tower_tensors(cfg)
+    let mut expected: BTreeMap<String, Vec<usize>> = tower_tensors(cfg)
         .into_iter()
         .map(|t| (format!("{}{}", cfg.tower_prefix, t.name), t.shape))
         .collect();
+    if !cfg.tie_word_embeddings {
+        expected.insert(
+            "lm_head.weight".to_string(),
+            vec![cfg.vocab as usize, cfg.hidden as usize],
+        );
+    }
     let mut found = 0usize;
     let mut not_loaded: BTreeMap<String, usize> = BTreeMap::new();
     let mut seen = std::collections::BTreeSet::new();
     for (name, dtype, shape) in entries {
-        if name == "lm_head.weight" || name.ends_with(".lm_head.weight") {
+        if cfg.tie_word_embeddings
+            && (name == "lm_head.weight" || name.ends_with(".lm_head.weight"))
+        {
             return Err(Qwen35Error::Config(format!(
                 "{what}: {name} is present, but the config ties the LM head to the embedding"
             )));

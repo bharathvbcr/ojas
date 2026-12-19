@@ -48,6 +48,7 @@ pub(crate) fn nano_spec() -> ModelSpec {
         rms_eps: 1e-6,
         tie_embeddings: true,
         window: None,
+        ..ModelSpec::tiny()
     }
 }
 

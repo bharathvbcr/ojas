@@ -48,6 +48,8 @@ pub trait Graph {
     fn embedding(&mut self, table: &Self::V, ids: &Tensor) -> Result<Self::V, OjasError>;
     /// Executes or returns linear.
     fn linear(&mut self, x: &Self::V, w: &Self::V) -> Result<Self::V, OjasError>;
+    /// `x @ w^T + b` ([`ojas_core::BackendModule::linear_bias_forward`]).
+    fn linear_bias(&mut self, x: &Self::V, w: &Self::V, b: &Self::V) -> Result<Self::V, OjasError>;
     /// `x @ W^T` over the frozen, resident affine-quantised weight `q` (never held dense): the
     /// dequantisation to a bf16 `[out, in]` transient and the same `linear_forward` a frozen
     /// dense [`Graph::linear`] runs. On a tape it is [`Tape::linear_q`], which dequantises again
@@ -83,6 +85,19 @@ pub trait Graph {
         v_cache: &Self::V,
         kv_len: usize,
         window: Option<usize>,
+    ) -> Result<Self::V, OjasError>;
+    /// Calls [`ojas_core::BackendModule::cached_attention_masked_forward`]: `q`
+    /// `[B, Tq, H, D]` against the `kv_len` positions written to a
+    /// `[B, Tcap, Hkv, D]` ring cache, with an optional rank-4 `DType::Bool`
+    /// visibility `mask` (`[Bm, Hm, Tqm, kv_len]`).
+    fn cached_attn_masked(
+        &mut self,
+        q: &Self::V,
+        k_cache: &Self::V,
+        v_cache: &Self::V,
+        kv_len: usize,
+        window: Option<usize>,
+        mask: Option<&Tensor>,
     ) -> Result<Self::V, OjasError>;
     /// Per-head sigmoid gate of `x` applied to `attn`.
     fn gate(
@@ -167,6 +182,24 @@ pub trait Graph {
         beta: &Self::V,
         cu_seqlens: &[u32],
     ) -> Result<Self::V, OjasError>;
+    /// General scaled dot-product attention
+    /// ([`ojas_core::BackendModule::attention_forward`]) with optional additive
+    /// `bias`, per-batch `key_lens`, causal/window/radius masking, custom
+    /// `scale`, and opt-in `-inf` bias masking (`allow_neg_inf_bias`).
+    #[allow(clippy::too_many_arguments)]
+    fn attention(
+        &mut self,
+        q: &Self::V,
+        k: &Self::V,
+        v: &Self::V,
+        bias: Option<&Self::V>,
+        key_lens: Option<&Tensor>,
+        causal: bool,
+        window: Option<usize>,
+        scale: Option<f32>,
+        radius: Option<usize>,
+        allow_neg_inf_bias: bool,
+    ) -> Result<Self::V, OjasError>;
     /// Packed multi-sequence attention over `[1, H, T_total, D]` with `cu_seqlens`.
     #[allow(clippy::too_many_arguments)]
     fn attention_packed(
@@ -178,6 +211,23 @@ pub trait Graph {
         window: Option<usize>,
         scale: Option<f32>,
         cu_seqlens: &[u32],
+    ) -> Result<Self::V, OjasError>;
+    /// General attention with an optional rank-4 `DType::Bool` visibility
+    /// `mask` (`[Bm, Hm, Tqm, Tk]`), optional differentiable score `bias`,
+    /// optional `U32` `key_lens`, `causal`, `window`, `scale`, and `radius`.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_masked(
+        &mut self,
+        q: &Self::V,
+        k: &Self::V,
+        v: &Self::V,
+        bias: Option<&Self::V>,
+        key_lens: Option<&Tensor>,
+        mask: Option<&Tensor>,
+        causal: bool,
+        window: Option<usize>,
+        scale: Option<f32>,
+        radius: Option<usize>,
     ) -> Result<Self::V, OjasError>;
     /// Concatenate constant tensors (such as RoPE table slices) along `axis` on
     /// this graph's backend, placing host inputs if needed.
@@ -262,6 +312,10 @@ impl<B: Backend> Graph for Tape<B> {
         Tape::linear(self, *x, *w)
     }
 
+    fn linear_bias(&mut self, x: &Var, w: &Var, b: &Var) -> Result<Var, OjasError> {
+        Tape::linear_bias(self, *x, *w, *b)
+    }
+
     fn linear_q(&mut self, x: &Var, q: &PlacedAffine) -> Result<Var, OjasError> {
         Tape::linear_q(self, *x, q)
     }
@@ -296,6 +350,22 @@ impl<B: Backend> Graph for Tape<B> {
         Err(OjasError::Unsupported {
             op: "Graph::cached_attn",
             detail: "cached attention has no backward; record decode on Eval, not a Tape"
+                .to_string(),
+        })
+    }
+
+    fn cached_attn_masked(
+        &mut self,
+        _q: &Var,
+        _k_cache: &Var,
+        _v_cache: &Var,
+        _kv_len: usize,
+        _window: Option<usize>,
+        _mask: Option<&Tensor>,
+    ) -> Result<Var, OjasError> {
+        Err(OjasError::Unsupported {
+            op: "Graph::cached_attn_masked",
+            detail: "cached masked attention has no backward; record decode on Eval, not a Tape"
                 .to_string(),
         })
     }
@@ -383,6 +453,34 @@ impl<B: Backend> Graph for Tape<B> {
         Tape::chunked_gdn_packed(self, *q, *k, *v, *g, *beta, cu_seqlens.to_vec())
     }
 
+    fn attention(
+        &mut self,
+        q: &Var,
+        k: &Var,
+        v: &Var,
+        bias: Option<&Var>,
+        key_lens: Option<&Tensor>,
+        causal: bool,
+        window: Option<usize>,
+        scale: Option<f32>,
+        radius: Option<usize>,
+        allow_neg_inf_bias: bool,
+    ) -> Result<Var, OjasError> {
+        Tape::attention_with_opts(
+            self,
+            *q,
+            *k,
+            *v,
+            bias.copied(),
+            key_lens.cloned(),
+            causal,
+            window,
+            scale,
+            radius,
+            allow_neg_inf_bias,
+        )
+    }
+
     fn attention_packed(
         &mut self,
         q: &Var,
@@ -394,6 +492,34 @@ impl<B: Backend> Graph for Tape<B> {
         cu_seqlens: &[u32],
     ) -> Result<Var, OjasError> {
         Tape::attention_packed(self, *q, *k, *v, causal, window, scale, cu_seqlens.to_vec())
+    }
+
+    fn attention_masked(
+        &mut self,
+        q: &Var,
+        k: &Var,
+        v: &Var,
+        bias: Option<&Var>,
+        key_lens: Option<&Tensor>,
+        mask: Option<&Tensor>,
+        causal: bool,
+        window: Option<usize>,
+        scale: Option<f32>,
+        radius: Option<usize>,
+    ) -> Result<Var, OjasError> {
+        Tape::attention_masked(
+            self,
+            *q,
+            *k,
+            *v,
+            bias.copied(),
+            key_lens.cloned(),
+            mask.cloned(),
+            causal,
+            window,
+            scale,
+            radius,
+        )
     }
 
     fn concat_tensors(&mut self, inputs: &[&Tensor], axis: usize) -> Result<Tensor, OjasError> {
@@ -566,6 +692,10 @@ impl<B: Backend> Graph for Eval<B> {
         self.backend.linear_forward(x, w)
     }
 
+    fn linear_bias(&mut self, x: &Tensor, w: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.linear_bias_forward(x, w, b)
+    }
+
     fn linear_q(&mut self, x: &Tensor, q: &PlacedAffine) -> Result<Tensor, OjasError> {
         const OP: &str = "Graph::linear_q";
         q.require_on(OP, self.backend.id())?;
@@ -610,6 +740,22 @@ impl<B: Backend> Graph for Eval<B> {
         let v = self.place(v_cache)?;
         self.backend
             .cached_attention_forward(q, &k, &v, kv_len, window)
+    }
+
+    fn cached_attn_masked(
+        &mut self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        kv_len: usize,
+        window: Option<usize>,
+        mask: Option<&Tensor>,
+    ) -> Result<Tensor, OjasError> {
+        let k = self.place(k_cache)?;
+        let v = self.place(v_cache)?;
+        let mask = mask.map(|m| self.place(m)).transpose()?;
+        self.backend
+            .cached_attention_masked_forward(q, &k, &v, kv_len, window, mask.as_ref())
     }
 
     fn gate(
@@ -734,6 +880,38 @@ impl<B: Backend> Graph for Eval<B> {
         Ok(out.output)
     }
 
+    fn attention(
+        &mut self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        bias: Option<&Tensor>,
+        key_lens: Option<&Tensor>,
+        causal: bool,
+        window: Option<usize>,
+        scale: Option<f32>,
+        radius: Option<usize>,
+        allow_neg_inf_bias: bool,
+    ) -> Result<Tensor, OjasError> {
+        let key_lens = key_lens.map(|t| self.place(t)).transpose()?;
+        self.backend.attention_forward(
+            q,
+            k,
+            v,
+            AttentionOpts {
+                causal,
+                window,
+                bias,
+                mask: None,
+                key_lens: key_lens.as_ref(),
+                scale,
+                radius,
+                cu_seqlens: None,
+                allow_neg_inf_bias,
+            },
+        )
+    }
+
     fn attention_packed(
         &mut self,
         q: &Tensor,
@@ -754,6 +932,39 @@ impl<B: Backend> Graph for Eval<B> {
                 scale,
                 cu_seqlens: Some(cu_seqlens),
                 ..AttentionOpts::default()
+            },
+        )
+    }
+
+    fn attention_masked(
+        &mut self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        bias: Option<&Tensor>,
+        key_lens: Option<&Tensor>,
+        mask: Option<&Tensor>,
+        causal: bool,
+        window: Option<usize>,
+        scale: Option<f32>,
+        radius: Option<usize>,
+    ) -> Result<Tensor, OjasError> {
+        let key_lens = key_lens.map(|t| self.place(t)).transpose()?;
+        let mask = mask.map(|t| self.place(t)).transpose()?;
+        self.backend.attention_forward(
+            q,
+            k,
+            v,
+            AttentionOpts {
+                causal,
+                window,
+                bias,
+                key_lens: key_lens.as_ref(),
+                mask: mask.as_ref(),
+                scale,
+                radius,
+                cu_seqlens: None,
+                allow_neg_inf_bias: false,
             },
         )
     }
@@ -835,5 +1046,227 @@ impl<B: Backend> Graph for Eval<B> {
         F: FnOnce(&mut Self) -> Result<Vec<Tensor>, OjasError>,
     {
         body(self)
+    }
+}
+
+#[cfg(test)]
+mod mask_tests {
+    use super::*;
+    use ojas_core::{BackendFloat, BackendModule, Budget, DType};
+    use ojas_cpu::CpuBackend;
+
+    #[test]
+    fn graph_attention_masked_and_cached_attn_masked_parity() {
+        let b = Budget::new(1 << 22);
+        let be = CpuBackend::new(b.clone());
+        let q = Tensor::from_f32(
+            &[0.2, -0.1, 0.3, 0.4, -0.5, 0.2, 0.1, -0.3],
+            &[1, 1, 2, 4],
+            &b,
+        )
+        .unwrap();
+        let k = Tensor::from_f32(
+            &[
+                0.1, 0.2, -0.3, 0.4, 0.5, -0.1, 0.2, 0.3, -0.2, 0.4, 0.1, -0.5,
+            ],
+            &[1, 1, 3, 4],
+            &b,
+        )
+        .unwrap();
+        let v = Tensor::from_f32(
+            &[
+                0.3, -0.2, 0.1, 0.5, -0.4, 0.2, 0.3, -0.1, 0.2, 0.1, -0.3, 0.4,
+            ],
+            &[1, 1, 3, 4],
+            &b,
+        )
+        .unwrap();
+        let mask =
+            Tensor::from_bool(&[true, false, true, false, true, true], &[1, 1, 2, 3], &b).unwrap();
+
+        let mut eval = Eval::new(&be);
+        let y_eval = eval
+            .attention_masked(&q, &k, &v, None, None, Some(&mask), false, None, None, None)
+            .unwrap();
+        let mut tape = Tape::new(&be);
+        let tq = tape.leaf(q.clone()).unwrap();
+        let tk = tape.leaf(k.clone()).unwrap();
+        let tv = tape.leaf(v.clone()).unwrap();
+        let y_tape = Graph::attention_masked(
+            &mut tape,
+            &tq,
+            &tk,
+            &tv,
+            None,
+            None,
+            Some(&mask),
+            false,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            y_eval.f32_slice().unwrap(),
+            tape.value(y_tape).unwrap().f32_slice().unwrap()
+        );
+
+        // cached_attn_masked on Eval matches CpuBackend::cached_attention_masked_forward.
+        let qc = be.permute(&q, &[0, 2, 1, 3]).unwrap();
+        let mut kc = Tensor::zeros(&[1, 4, 1, 4], DType::F32, &b).unwrap();
+        let mut vc = Tensor::zeros(&[1, 4, 1, 4], DType::F32, &b).unwrap();
+        be.kv_cache_write(&mut kc, &be.permute(&k, &[0, 2, 1, 3]).unwrap(), 0)
+            .unwrap();
+        be.kv_cache_write(&mut vc, &be.permute(&v, &[0, 2, 1, 3]).unwrap(), 0)
+            .unwrap();
+        let cy_eval = eval
+            .cached_attn_masked(&qc, &kc, &vc, 3, None, Some(&mask))
+            .unwrap();
+        let cy_be = be
+            .cached_attention_masked_forward(&qc, &kc, &vc, 3, None, Some(&mask))
+            .unwrap();
+        assert_eq!(cy_eval.f32_slice().unwrap(), cy_be.f32_slice().unwrap());
+
+        // Tape refuses cached_attn_masked with Unsupported.
+        let tqc = tape.leaf(qc).unwrap();
+        let tkc = tape.leaf(kc).unwrap();
+        let tvc = tape.leaf(vc).unwrap();
+        let err = Graph::cached_attn_masked(&mut tape, &tqc, &tkc, &tvc, 3, None, Some(&mask))
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            OjasError::Unsupported {
+                op: "Graph::cached_attn_masked",
+                ..
+            }
+        ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ojas_core::{Budget, Numerics};
+    use ojas_cpu::CpuBackend;
+
+    #[test]
+    fn graph_attention_eval_and_tape_with_neg_inf_bias() {
+        let budget = Budget::new(64 * 1024 * 1024);
+        let be = CpuBackend::with_threads(budget.clone(), 2)
+            .unwrap()
+            .with_numerics(Numerics::Exact);
+        let (b, h, t, d) = (1, 2, 4, 4);
+        let vals = |offset: f32, n: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| (((i as f32 + offset) * 0.37).sin()) * 0.5)
+                .collect()
+        };
+        let q = Tensor::from_f32(&vals(1.0, b * h * t * d), &[b, h, t, d], &budget).unwrap();
+        let k = Tensor::from_f32(&vals(2.0, b * h * t * d), &[b, h, t, d], &budget).unwrap();
+        let v = Tensor::from_f32(&vals(3.0, b * h * t * d), &[b, h, t, d], &budget).unwrap();
+        // Branched 4D mask: row 0 sees {0}, row 1 sees {0,1}, row 2 sees {0,2}, row 3 all-masked.
+        let mut mask = vec![f32::NEG_INFINITY; t * t];
+        mask[0] = 0.0;
+        mask[t] = 0.0;
+        mask[t + 1] = 0.1;
+        mask[2 * t] = 0.0;
+        mask[2 * t + 2] = -0.1;
+        let bias = Tensor::from_f32(&mask, &[1, 1, t, t], &budget).unwrap();
+
+        // Eval path: default rejects -inf, opt-in succeeds.
+        let mut eval = Eval::new(be.clone());
+        let eq = eval.param(&q).unwrap();
+        let ek = eval.param(&k).unwrap();
+        let ev = eval.param(&v).unwrap();
+        let eb = eval.param(&bias).unwrap();
+        assert!(matches!(
+            eval.attention(
+                &eq,
+                &ek,
+                &ev,
+                Some(&eb),
+                None,
+                false,
+                None,
+                None,
+                None,
+                false
+            ),
+            Err(OjasError::NonFinite { .. })
+        ));
+        let eval_out = eval
+            .attention(
+                &eq,
+                &ek,
+                &ev,
+                Some(&eb),
+                None,
+                false,
+                None,
+                None,
+                None,
+                true,
+            )
+            .unwrap();
+
+        // Tape path: forward matches Eval bit-for-bit, backward produces finite grads and 0 dbias at -inf.
+        let mut tape = Tape::new(be);
+        let tq = tape.param(&q).unwrap();
+        let tk = tape.param(&k).unwrap();
+        let tv = tape.param(&v).unwrap();
+        let tb = tape.param(&bias).unwrap();
+        let tape_out = Graph::attention(
+            &mut tape,
+            &tq,
+            &tk,
+            &tv,
+            Some(&tb),
+            None,
+            false,
+            None,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            eval_out
+                .f32_slice()
+                .unwrap()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>(),
+            tape.tensor(&tape_out)
+                .unwrap()
+                .f32_slice()
+                .unwrap()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>()
+        );
+        let s3 = Graph::reduce_sum(&mut tape, &tape_out, 3).unwrap();
+        let s2 = Graph::reduce_sum(&mut tape, &s3, 2).unwrap();
+        let s1 = Graph::reduce_sum(&mut tape, &s2, 1).unwrap();
+        let loss = Graph::reduce_sum(&mut tape, &s1, 0).unwrap();
+        tape.backward(loss).unwrap();
+        let take = |tape: &mut Tape<CpuBackend>, var: Var| -> Tensor {
+            tape.take_grad(var)
+                .unwrap()
+                .present()
+                .expect("expected gradient")
+        };
+        let gq = take(&mut tape, tq);
+        let gk = take(&mut tape, tk);
+        let gv = take(&mut tape, tv);
+        let gb = take(&mut tape, tb);
+        assert!(gq.f32_slice().unwrap().iter().all(|x| x.is_finite()));
+        assert!(gk.f32_slice().unwrap().iter().all(|x| x.is_finite()));
+        assert!(gv.f32_slice().unwrap().iter().all(|x| x.is_finite()));
+        for (&m, &g) in mask.iter().zip(gb.f32_slice().unwrap().iter()) {
+            assert!(g.is_finite());
+            if m == f32::NEG_INFINITY {
+                assert_eq!(g, 0.0);
+            }
+        }
     }
 }

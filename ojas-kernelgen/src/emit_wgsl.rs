@@ -12,8 +12,8 @@ use std::collections::HashMap;
 use std::fmt::Write;
 
 use crate::ir::{
-    infer_expr_type, validate_spec, BinaryOp, Expr, KernelKind, KernelSpec, ScalarType, Stmt,
-    UnaryOp,
+    infer_expr_type, validate_spec, BinaryOp, Expr, KernelKind, KernelSpec, ScalarType,
+    ScaledLossKind, Stmt, UnaryOp,
 };
 
 /// Emit the complete `generated_math.wgsl` shader source from the shared specs.
@@ -30,6 +30,10 @@ pub fn emit_wgsl(specs: &[KernelSpec]) -> String {
          @group(0) @binding(4) var<storage, read> x2: array<f32>;\n\
          @group(0) @binding(5) var<storage, read_write> y0: array<f32>;\n\
          @group(0) @binding(6) var<storage, read_write> y1: array<f32>;\n\
+         @group(0) @binding(7) var<storage, read> u0: array<u32>;\n\
+         @group(0) @binding(8) var<storage, read> x3: array<f32>;\n\
+         @group(0) @binding(9) var<storage, read> x4: array<f32>;\n\
+         @group(0) @binding(10) var<storage, read> x5: array<f32>;\n\
          \n\
          const GEN_CHUNK: u32 = 4096u;\n\
          \n\
@@ -216,6 +220,8 @@ pub fn emit_wgsl(specs: &[KernelSpec]) -> String {
     );
 
     let mut has_block_reduce = false;
+    let mut has_max_scaled_reduce = false;
+    let mut has_bce_opts = false;
     for spec in specs {
         if !spec.targets.wgsl {
             continue;
@@ -228,6 +234,31 @@ pub fn emit_wgsl(specs: &[KernelSpec]) -> String {
             KernelKind::BlockReduceMean { map_stmts, term } => {
                 has_block_reduce = true;
                 emit_block_reduce_wgsl(&mut out, spec, map_stmts, term);
+            }
+            KernelKind::BlockReduceMaxScaledMean { loss } => {
+                has_max_scaled_reduce = true;
+                emit_block_reduce_max_scaled_wgsl(&mut out, spec, *loss);
+            }
+            KernelKind::RowLogSoftmaxForward => {
+                emit_log_softmax_fwd_wgsl(&mut out, spec);
+            }
+            KernelKind::RowLogSoftmaxBackward => {
+                emit_log_softmax_bwd_wgsl(&mut out, spec);
+            }
+            KernelKind::NllLossForward => {
+                has_block_reduce = true;
+                emit_nll_loss_fwd_wgsl(&mut out, spec);
+            }
+            KernelKind::NllLossBackward => {
+                emit_nll_loss_bwd_wgsl(&mut out, spec);
+            }
+            KernelKind::BceOptsForward { from_logits } => {
+                has_bce_opts = true;
+                emit_bce_opts_fwd_wgsl(&mut out, spec, *from_logits);
+            }
+            KernelKind::BceOptsBackward { from_logits } => {
+                has_bce_opts = true;
+                emit_bce_opts_bwd_wgsl(&mut out, spec, *from_logits);
             }
             _ => {}
         }
@@ -250,11 +281,539 @@ pub fn emit_wgsl(specs: &[KernelSpec]) -> String {
                      report(out);\n\
                      y0[0] = out;\n\
                  }\n\
+             }\n\n",
+        );
+    }
+
+    if has_bce_opts {
+        out.push_str(
+            "// Stage 2 of masked BCE reduction: sum chunk losses and active counts.\n\
+             // Words: 0 = partial count, 1 = mode (0 = Mean, 1 = Sum).\n\
+             @compute @workgroup_size(256, 1, 1)\n\
+             fn gen_reduce_masked_finish(@builtin(local_invocation_id) lid: vec3<u32>) {\n\
+                 let count = pw(0u);\n\
+                 let mode = pw(1u);\n\
+                 var acc_s = 0.0;\n\
+                 var acc_c = 0.0;\n\
+                 for (var j = lid.x; j < count; j = j + 256u) {\n\
+                     acc_s = acc_s + x0[j];\n\
+                     acc_c = acc_c + x1[j];\n\
+                 }\n\
+                 let total_s = tree_sum(lid.x, acc_s);\n\
+                 let total_c = tree_sum(lid.x, acc_c);\n\
+                 if (lid.x == 0u) {\n\
+                     var res = total_s;\n\
+                     if (mode == 0u) {\n\
+                         if (total_c == 0.0) {\n\
+                             res = gen_nan();\n\
+                         } else {\n\
+                             res = total_s / total_c;\n\
+                         }\n\
+                     }\n\
+                     report(res);\n\
+                     y0[0] = res;\n\
+                 }\n\
+             }\n\n\
+             // Stage 1 active-element count for masked BCE backward Mean.\n\
+             // Words: 0 = n.\n\
+             @compute @workgroup_size(256, 1, 1)\n\
+             fn gen_mask_count_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {\n\
+                 let group = flat_group(wg, nwg);\n\
+                 let n = pw(0u);\n\
+                 if (group >= chunks_of(n, GEN_CHUNK)) { return; }\n\
+                 let start = group * GEN_CHUNK;\n\
+                 var acc = 0.0;\n\
+                 for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {\n\
+                     let i = start + j * 256u + lid.x;\n\
+                     if (i < n) {\n\
+                         let mv = x0[i];\n\
+                         report(mv);\n\
+                         if (mv < 0.0) { report(gen_nan()); }\n\
+                         if (mv > 0.0) { acc = acc + 1.0; }\n\
+                     }\n\
+                 }\n\
+                 let total = tree_sum(lid.x, acc);\n\
+                 if (lid.x == 0u) {\n\
+                     y0[group] = total;\n\
+                 }\n\
+             }\n\n\
+             // Stage 2 active-element scale for masked BCE backward Mean: g / valid (or 1 / valid).\n\
+             // Words: 0 = partial count, 1 = has_grad (0 or 1).\n\
+             @compute @workgroup_size(256, 1, 1)\n\
+             fn gen_mask_scale_finish(@builtin(local_invocation_id) lid: vec3<u32>) {\n\
+                 let count = pw(0u);\n\
+                 let has_grad = pw(1u);\n\
+                 var acc = 0.0;\n\
+                 for (var j = lid.x; j < count; j = j + 256u) {\n\
+                     acc = acc + x0[j];\n\
+                 }\n\
+                 let total = tree_sum(lid.x, acc);\n\
+                 if (lid.x == 0u) {\n\
+                     var g = 1.0;\n\
+                     if (has_grad != 0u) {\n\
+                         g = x1[0];\n\
+                         report(g);\n\
+                     }\n\
+                     var res = gen_nan();\n\
+                     if (total > 0.0) {\n\
+                         res = g / total;\n\
+                     }\n\
+                     report(res);\n\
+                     y0[0] = res;\n\
+                 }\n\
+             }\n",
+        );
+    }
+
+    if has_max_scaled_reduce {
+        out.push_str(
+            "// Pass 1 stage 1 of two-pass max-rescaled loss reduction: max |0.5 * p - 0.5 * t| per chunk.\n\
+             // Words: 0 = n.\n\
+             @compute @workgroup_size(256, 1, 1)\n\
+             fn gen_diff_max_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {\n\
+                 let group = flat_group(wg, nwg);\n\
+                 let n = pw(0u);\n\
+                 if (group >= chunks_of(n, GEN_CHUNK)) { return; }\n\
+                 let start = group * GEN_CHUNK;\n\
+                 var m_acc = 0.0;\n\
+                 for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {\n\
+                     let i = start + j * 256u + lid.x;\n\
+                     if (i < n) {\n\
+                         let p = x0[i];\n\
+                         let t = x1[i];\n\
+                         report(p);\n\
+                         report(t);\n\
+                         if (!nonfinite(p) && !nonfinite(t)) {\n\
+                             m_acc = max(m_acc, abs(0.5 * p - 0.5 * t));\n\
+                         }\n\
+                     }\n\
+                 }\n\
+                 let peak = tree_max(lid.x, m_acc);\n\
+                 if (lid.x == 0u) {\n\
+                     y0[group] = peak;\n\
+                 }\n\
+             }\n\
+             \n\
+             // Pass 1 stage 2 of two-pass max-rescaled loss reduction: reduce chunk maxima to scalar M.\n\
+             // Words: 0 = partial count.\n\
+             @compute @workgroup_size(256, 1, 1)\n\
+             fn gen_diff_max_finish(@builtin(local_invocation_id) lid: vec3<u32>) {\n\
+                 let count = pw(0u);\n\
+                 var m_acc = 0.0;\n\
+                 for (var j = lid.x; j < count; j = j + 256u) {\n\
+                     m_acc = max(m_acc, x0[j]);\n\
+                 }\n\
+                 let peak = tree_max(lid.x, m_acc);\n\
+                 if (lid.x == 0u) {\n\
+                     y0[0] = peak;\n\
+                 }\n\
+             }\n\
+             \n\
+             // Pass 2 stage 2 of two-pass max-rescaled loss reduction: sum scaled partials, divide by n, and rescale.\n\
+             // Buffers: x0 = part, x1 = scale_buf, y0 = out.\n\
+             // Words: 0 = partial count, 1 = n as f32 bits, 2 = loss_kind (0=MSE, 1=L1, 2=Huber), 3 = delta as f32 bits.\n\
+             @compute @workgroup_size(256, 1, 1)\n\
+             fn gen_reduce_max_scaled_finish(@builtin(local_invocation_id) lid: vec3<u32>) {\n\
+                 let count = pw(0u);\n\
+                 var acc = 0.0;\n\
+                 for (var j = lid.x; j < count; j = j + 256u) {\n\
+                     acc = acc + x0[j];\n\
+                 }\n\
+                 let total = tree_sum(lid.x, acc);\n\
+                 if (lid.x == 0u) {\n\
+                     let m = x1[0];\n\
+                     var res = 0.0;\n\
+                     if (m > 0.0) {\n\
+                         let mean = total / pf(1u);\n\
+                         let loss_kind = pw(2u);\n\
+                         if (loss_kind == 0u) {\n\
+                             let s = 2.0 * m;\n\
+                             res = s * (s * mean);\n\
+                         } else if (loss_kind == 1u) {\n\
+                             res = (2.0 * mean) * m;\n\
+                         } else {\n\
+                             let delta = pf(3u);\n\
+                             if (0.5 * delta >= m) {\n\
+                                 let s = 2.0 * m;\n\
+                                 res = s * (s * mean);\n\
+                             } else if (delta <= 1.0) {\n\
+                                 res = ((2.0 * delta) * mean) * m;\n\
+                             } else {\n\
+                                 res = ((2.0 * mean) * m) * delta;\n\
+                             }\n\
+                         }\n\
+                     }\n\
+                     report(res);\n\
+                     y0[0] = res;\n\
+                 }\n\
              }\n",
         );
     }
 
     out
+}
+
+fn emit_log_softmax_fwd_wgsl(out: &mut String, spec: &KernelSpec) {
+    writeln!(out, "// {}: {}", spec.op_name, spec.doc).unwrap();
+    writeln!(out, "// Words: 0 = rows, 1 = cols.").unwrap();
+    writeln!(
+        out,
+        "@compute @workgroup_size(256, 1, 1)\n\
+         fn gen_{}(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{\n\
+             let row = flat_group(wg, nwg);\n\
+             let rows = pw(0u);\n\
+             let cols = pw(1u);\n\
+             if (row >= rows) {{ return; }}\n\
+             let base = row * cols;\n\
+             var local_max = -3.40282347e+38;\n\
+             for (var c = lid.x; c < cols; c = c + 256u) {{\n\
+                 let v = x0[base + c];\n\
+                 report(v);\n\
+                 local_max = max(local_max, v);\n\
+             }}\n\
+             let peak = tree_max(lid.x, local_max);\n\
+             var local_sum = 0.0;\n\
+             for (var c = lid.x; c < cols; c = c + 256u) {{\n\
+                 local_sum = local_sum + exp(x0[base + c] - peak);\n\
+             }}\n\
+             let sum_exp = tree_sum(lid.x, local_sum);\n\
+             let lse = peak + log(sum_exp);\n\
+             for (var c = lid.x; c < cols; c = c + 256u) {{\n\
+                 let res = x0[base + c] - lse;\n\
+                 report(res);\n\
+                 y0[base + c] = res;\n\
+             }}\n\
+         }}\n",
+        spec.kernel_name
+    )
+    .unwrap();
+}
+
+fn emit_log_softmax_bwd_wgsl(out: &mut String, spec: &KernelSpec) {
+    writeln!(out, "// {}: {}", spec.op_name, spec.doc).unwrap();
+    writeln!(out, "// Words: 0 = rows, 1 = cols.").unwrap();
+    writeln!(
+        out,
+        "@compute @workgroup_size(256, 1, 1)\n\
+         fn gen_{}(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{\n\
+             let row = flat_group(wg, nwg);\n\
+             let rows = pw(0u);\n\
+             let cols = pw(1u);\n\
+             if (row >= rows) {{ return; }}\n\
+             let base = row * cols;\n\
+             var local_sum = 0.0;\n\
+             for (var c = lid.x; c < cols; c = c + 256u) {{\n\
+                 let yv = x0[base + c];\n\
+                 let gv = x1[base + c];\n\
+                 report(yv);\n\
+                 report(gv);\n\
+                 local_sum = local_sum + gv;\n\
+             }}\n\
+             let sum_g = tree_sum(lid.x, local_sum);\n\
+             for (var c = lid.x; c < cols; c = c + 256u) {{\n\
+                 let res = x1[base + c] - exp(x0[base + c]) * sum_g;\n\
+                 report(res);\n\
+                 y0[base + c] = res;\n\
+             }}\n\
+         }}\n",
+        spec.kernel_name
+    )
+    .unwrap();
+}
+
+fn emit_nll_loss_fwd_wgsl(out: &mut String, spec: &KernelSpec) {
+    writeln!(out, "// {} (stage 1 partial): {}", spec.op_name, spec.doc).unwrap();
+    writeln!(
+        out,
+        "// Words: 0 = rows, 1 = cols, 2 = has_ignore, 3 = ignore_index."
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "@compute @workgroup_size(256, 1, 1)\n\
+         fn gen_{}_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{\n\
+             let group = flat_group(wg, nwg);\n\
+             let rows = pw(0u);\n\
+             let cols = pw(1u);\n\
+             let has_ignore = pw(2u);\n\
+             let ignore_idx = pw(3u);\n\
+             if (group >= chunks_of(rows, GEN_CHUNK)) {{ return; }}\n\
+             let start = group * GEN_CHUNK;\n\
+             var acc = 0.0;\n\
+             for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {{\n\
+                 let r = start + j * 256u + lid.x;\n\
+                 if (r < rows) {{\n\
+                     let t = u0[r];\n\
+                     if (has_ignore == 0u || t != ignore_idx) {{\n\
+                         if (t >= cols) {{\n\
+                             report(gen_nan());\n\
+                         }} else {{\n\
+                             let lp = x0[r * cols + t];\n\
+                             report(lp);\n\
+                             acc = acc - lp;\n\
+                         }}\n\
+                     }}\n\
+                 }}\n\
+             }}\n\
+             let total = tree_sum(lid.x, acc);\n\
+             if (lid.x == 0u) {{\n\
+                 report(total);\n\
+                 y0[group] = total;\n\
+             }}\n\
+         }}\n",
+        spec.kernel_name
+    )
+    .unwrap();
+}
+
+fn emit_nll_loss_bwd_wgsl(out: &mut String, spec: &KernelSpec) {
+    writeln!(out, "// {}: {}", spec.op_name, spec.doc).unwrap();
+    writeln!(out, "// Words: 0 = total (rows * cols), 1 = cols, 2 = has_ignore, 3 = ignore_index, 4 = scale (f32 bits).").unwrap();
+    writeln!(
+        out,
+        "@compute @workgroup_size(256, 1, 1)\n\
+         fn gen_{}(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{\n\
+             let i = gen_lane_index(wg, nwg, lid);\n\
+             let total = pw(0u);\n\
+             if (i >= total) {{ return; }}\n\
+             let cols = pw(1u);\n\
+             let has_ignore = pw(2u);\n\
+             let ignore_idx = pw(3u);\n\
+             let scale = pf(4u);\n\
+             let lp = x0[i];\n\
+             report(lp);\n\
+             let r = i / cols;\n\
+             let c = i - r * cols;\n\
+             let t = u0[r];\n\
+             var res = 0.0;\n\
+             if (has_ignore == 0u || t != ignore_idx) {{\n\
+                 if (t >= cols) {{\n\
+                     res = gen_nan();\n\
+                 }} else if (c == t) {{\n\
+                     res = scale;\n\
+                 }}\n\
+             }}\n\
+             report(res);\n\
+             y0[i] = res;\n\
+         }}\n",
+        spec.kernel_name
+    )
+    .unwrap();
+}
+
+fn emit_bce_opts_fwd_wgsl(out: &mut String, spec: &KernelSpec, from_logits: bool) {
+    let body = if from_logits {
+        "let x = x0[i];\n\
+         let t = x1[i];\n\
+         report(x);\n\
+         report(t);\n\
+         let max_neg_x = max(-x, 0.0);\n\
+         let log_term = max_neg_x + log(1.0 + exp(-abs(x)));\n\
+         let log_weight = 1.0 + (pw_v - 1.0) * t;\n\
+         let raw_loss = (1.0 - t) * x + log_weight * log_term;\n\
+         let loss_i = select(gen_nan(), w_v * raw_loss, dom_ok);"
+    } else {
+        "let p = x0[i];\n\
+         let t = x1[i];\n\
+         report(p);\n\
+         report(t);\n\
+         let pt_ok = dom_ok && p >= 0.0 && p <= 1.0 && t >= 0.0 && t <= 1.0;\n\
+         var term1 = 0.0;\n\
+         if (t != 0.0 && pw_v != 0.0) {\n\
+             if (p == 0.0) { term1 = gen_nan(); } else { term1 = pw_v * t * log(p); }\n\
+         }\n\
+         var term2 = 0.0;\n\
+         if (t != 1.0) {\n\
+             if (p == 1.0) { term2 = gen_nan(); } else { term2 = (1.0 - t) * log(1.0 - p); }\n\
+         }\n\
+         let loss_i = select(gen_nan(), -w_v * (term1 + term2), pt_ok);"
+    };
+
+    // 1. Elementwise kernel (LossReduction::None)
+    writeln!(out, "// {} (elementwise): {}", spec.op_name, spec.doc).unwrap();
+    writeln!(
+        out,
+        "// Words: 0 = n, 1 = pw_len (0 if none), 2 = has_weight, 3 = has_mask."
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "@compute @workgroup_size(256, 1, 1)\n\
+         fn gen_{}_elem(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{\n\
+             let i = gen_lane_index(wg, nwg, lid);\n\
+             if (i >= pw(0u)) {{ return; }}\n\
+             let pw_len = pw(1u);\n\
+             let has_weight = pw(2u);\n\
+             let has_mask = pw(3u);\n\
+             var dom_ok = true;\n\
+             var is_active = true;\n\
+             if (has_mask != 0u) {{\n\
+                 let mv = x4[i];\n\
+                 report(mv);\n\
+                 if (mv < 0.0) {{ dom_ok = false; }}\n\
+                 if (mv == 0.0) {{ is_active = false; }}\n\
+             }}\n\
+             var pw_v = 1.0;\n\
+             if (pw_len != 0u) {{\n\
+                 pw_v = x2[i % pw_len];\n\
+                 report(pw_v);\n\
+                 if (pw_v < 0.0) {{ dom_ok = false; }}\n\
+             }}\n\
+             var w_v = 1.0;\n\
+             if (has_weight != 0u) {{\n\
+                 w_v = x3[i];\n\
+                 report(w_v);\n\
+                 if (w_v < 0.0) {{ dom_ok = false; }}\n\
+             }}\n\
+             {body}\n\
+             let out_v = select(select(gen_nan(), 0.0, dom_ok), loss_i, is_active);\n\
+             report(out_v);\n\
+             y0[i] = out_v;\n\
+         }}\n",
+        spec.kernel_name
+    )
+    .unwrap();
+
+    // 2. Stage-1 partial reduction kernel (LossReduction::Mean | Sum)
+    writeln!(out, "// {} (stage 1 partial): {}", spec.op_name, spec.doc).unwrap();
+    writeln!(
+        out,
+        "// Words: 0 = n, 1 = pw_len (0 if none), 2 = has_weight, 3 = has_mask."
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "@compute @workgroup_size(256, 1, 1)\n\
+         fn gen_{}_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{\n\
+             let group = flat_group(wg, nwg);\n\
+             let n = pw(0u);\n\
+             let pw_len = pw(1u);\n\
+             let has_weight = pw(2u);\n\
+             let has_mask = pw(3u);\n\
+             if (group >= chunks_of(n, GEN_CHUNK)) {{ return; }}\n\
+             let start = group * GEN_CHUNK;\n\
+             var acc_s = 0.0;\n\
+             var acc_c = 0.0;\n\
+             for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {{\n\
+                 let i = start + j * 256u + lid.x;\n\
+                 if (i < n) {{\n\
+                     var dom_ok = true;\n\
+                     var is_active = true;\n\
+                     if (has_mask != 0u) {{\n\
+                         let mv = x4[i];\n\
+                         report(mv);\n\
+                         if (mv < 0.0) {{ dom_ok = false; }}\n\
+                         if (mv == 0.0) {{ is_active = false; }}\n\
+                     }}\n\
+                     var pw_v = 1.0;\n\
+                     if (pw_len != 0u) {{\n\
+                         pw_v = x2[i % pw_len];\n\
+                         report(pw_v);\n\
+                         if (pw_v < 0.0) {{ dom_ok = false; }}\n\
+                     }}\n\
+                     var w_v = 1.0;\n\
+                     if (has_weight != 0u) {{\n\
+                         w_v = x3[i];\n\
+                         report(w_v);\n\
+                         if (w_v < 0.0) {{ dom_ok = false; }}\n\
+                     }}\n\
+                     {body}\n\
+                     if (is_active) {{\n\
+                         report(loss_i);\n\
+                         acc_s = acc_s + loss_i;\n\
+                         acc_c = acc_c + 1.0;\n\
+                     }} else if (!dom_ok) {{\n\
+                         report(gen_nan());\n\
+                     }}\n\
+                 }}\n\
+             }}\n\
+             let total_s = tree_sum(lid.x, acc_s);\n\
+             let total_c = tree_sum(lid.x, acc_c);\n\
+             if (lid.x == 0u) {{\n\
+                 report(total_s);\n\
+                 y0[group] = total_s;\n\
+                 y1[group] = total_c;\n\
+             }}\n\
+         }}\n",
+        spec.kernel_name
+    )
+    .unwrap();
+}
+
+fn emit_bce_opts_bwd_wgsl(out: &mut String, spec: &KernelSpec, from_logits: bool) {
+    let deriv = if from_logits {
+        "let x = x0[i];\n\
+         let t = x1[i];\n\
+         report(x);\n\
+         report(t);\n\
+         var sig = 0.0;\n\
+         if (x >= 0.0) {\n\
+             sig = 1.0 / (1.0 + exp(-x));\n\
+         } else {\n\
+             let e = exp(x);\n\
+             sig = e / (1.0 + e);\n\
+         }\n\
+         let d_i = select(gen_nan(), sig * (1.0 + (pw_v - 1.0) * t) - pw_v * t, dom_ok);"
+    } else {
+        "let p = x0[i];\n\
+         let t = x1[i];\n\
+         report(p);\n\
+         report(t);\n\
+         let pt_ok = dom_ok && p > 0.0 && p < 1.0 && t >= 0.0 && t <= 1.0;\n\
+         let num = (1.0 - t) * p - pw_v * t * (1.0 - p);\n\
+         let den = p * (1.0 - p);\n\
+         let d_i = select(gen_nan(), num / den, pt_ok);"
+    };
+
+    writeln!(out, "// {}: {}", spec.op_name, spec.doc).unwrap();
+    writeln!(out, "// Words: 0 = n, 1 = pw_len, 2 = has_weight, 3 = has_mask, 4 = grad_mode (0=1.0, 1=x5[0], 2=x5[i]), 5 = scale (f32 bits).").unwrap();
+    writeln!(
+        out,
+        "@compute @workgroup_size(256, 1, 1)\n\
+         fn gen_{}(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{\n\
+             let i = gen_lane_index(wg, nwg, lid);\n\
+             if (i >= pw(0u)) {{ return; }}\n\
+             let pw_len = pw(1u);\n\
+             let has_weight = pw(2u);\n\
+             let has_mask = pw(3u);\n\
+             let grad_mode = pw(4u);\n\
+             let scale = pf(5u);\n\
+             var dom_ok = true;\n\
+             var is_active = true;\n\
+             if (has_mask != 0u) {{\n\
+                 let mv = x4[i];\n\
+                 report(mv);\n\
+                 if (mv < 0.0) {{ dom_ok = false; }}\n\
+                 if (mv == 0.0) {{ is_active = false; }}\n\
+             }}\n\
+             var pw_v = 1.0;\n\
+             if (pw_len != 0u) {{\n\
+                 pw_v = x2[i % pw_len];\n\
+                 report(pw_v);\n\
+                 if (pw_v < 0.0) {{ dom_ok = false; }}\n\
+             }}\n\
+             var w_v = 1.0;\n\
+             if (has_weight != 0u) {{\n\
+                 w_v = x3[i];\n\
+                 report(w_v);\n\
+                 if (w_v < 0.0) {{ dom_ok = false; }}\n\
+             }}\n\
+             var g_v = 1.0;\n\
+             if (grad_mode == 1u) {{\n\
+                 g_v = x5[0];\n\
+                 report(g_v);\n\
+             }} else if (grad_mode == 2u) {{\n\
+                 g_v = x5[i];\n\
+                 report(g_v);\n\
+             }}\n\
+             {deriv}\n\
+             let out_v = select(select(gen_nan(), 0.0, dom_ok), d_i * w_v * g_v * scale, is_active);\n\
+             report(out_v);\n\
+             y0[i] = out_v;\n\
+         }}\n",
+        spec.kernel_name
+    )
+    .unwrap();
 }
 
 fn emit_elementwise_wgsl(out: &mut String, spec: &KernelSpec, stmts: &[Stmt]) {
@@ -308,6 +867,93 @@ fn emit_block_reduce_wgsl(out: &mut String, spec: &KernelSpec, map_stmts: &[Stmt
     writeln!(out, "            let t_val = {term_expr};").unwrap();
     writeln!(out, "            report(t_val);").unwrap();
     writeln!(out, "            acc = acc + t_val;").unwrap();
+    writeln!(out, "        }}").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "    let total = tree_sum(lid.x, acc);").unwrap();
+    writeln!(out, "    if (lid.x == 0u) {{").unwrap();
+    writeln!(out, "        report(total);").unwrap();
+    writeln!(out, "        y0[group] = total;").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "}}\n").unwrap();
+}
+
+fn emit_block_reduce_max_scaled_wgsl(out: &mut String, spec: &KernelSpec, loss: ScaledLossKind) {
+    writeln!(
+        out,
+        "// {} (pass 2 stage 1 max-scaled partial): {}",
+        spec.op_name, spec.doc
+    )
+    .unwrap();
+    writeln!(out, "@compute @workgroup_size(256, 1, 1)").unwrap();
+    writeln!(
+        out,
+        "fn gen_{}_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{",
+        spec.kernel_name
+    )
+    .unwrap();
+    writeln!(out, "    let group = flat_group(wg, nwg);").unwrap();
+    writeln!(out, "    let n = pw(0u);").unwrap();
+    writeln!(
+        out,
+        "    if (group >= chunks_of(n, GEN_CHUNK)) {{ return; }}"
+    )
+    .unwrap();
+    writeln!(out, "    let start = group * GEN_CHUNK;").unwrap();
+    writeln!(out, "    let m = x2[0];").unwrap();
+    writeln!(out, "    var acc = 0.0;").unwrap();
+    writeln!(out, "    if (m > 0.0) {{").unwrap();
+    if loss == ScaledLossKind::Huber {
+        writeln!(out, "        let half_delta = 0.5 * pf(1u);").unwrap();
+        writeln!(out, "        let quad_only = (half_delta >= m);").unwrap();
+        writeln!(
+            out,
+            "        let d_scaled = select(half_delta / m, 1.0, quad_only);"
+        )
+        .unwrap();
+    }
+    writeln!(
+        out,
+        "        for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {{"
+    )
+    .unwrap();
+    writeln!(out, "            let i = start + j * 256u + lid.x;").unwrap();
+    writeln!(out, "            if (i < n) {{").unwrap();
+    writeln!(out, "                let p = x0[i];").unwrap();
+    writeln!(out, "                let t = x1[i];").unwrap();
+    writeln!(
+        out,
+        "                if (!nonfinite(p) && !nonfinite(t)) {{"
+    )
+    .unwrap();
+    writeln!(out, "                    let u = (0.5 * p - 0.5 * t) / m;").unwrap();
+    writeln!(out, "                    let ua = min(abs(u), 1.0);").unwrap();
+    match loss {
+        ScaledLossKind::Mse => {
+            writeln!(out, "                    acc = acc + ua * ua;").unwrap();
+        }
+        ScaledLossKind::L1 => {
+            writeln!(out, "                    acc = acc + ua;").unwrap();
+        }
+        ScaledLossKind::Huber => {
+            writeln!(out, "                    if (quad_only) {{").unwrap();
+            writeln!(out, "                        acc = acc + 0.5 * (ua * ua);").unwrap();
+            writeln!(out, "                    }} else if (ua < d_scaled) {{").unwrap();
+            writeln!(
+                out,
+                "                        acc = acc + 0.5 * ua * (ua / d_scaled);"
+            )
+            .unwrap();
+            writeln!(out, "                    }} else {{").unwrap();
+            writeln!(
+                out,
+                "                        acc = acc + (ua - 0.5 * d_scaled);"
+            )
+            .unwrap();
+            writeln!(out, "                    }}").unwrap();
+        }
+    }
+    writeln!(out, "                }}").unwrap();
+    writeln!(out, "            }}").unwrap();
     writeln!(out, "        }}").unwrap();
     writeln!(out, "    }}").unwrap();
     writeln!(out, "    let total = tree_sum(lid.x, acc);").unwrap();
@@ -433,6 +1079,7 @@ fn fmt_expr_wgsl(
                 (_, UnaryOp::Tanh) => format!("tanh({x})"),
                 (_, UnaryOp::Erf) => panic!("erf not emitted in WGSL target"),
                 (_, UnaryOp::Not) => format!("(!({x}))"),
+                (_, UnaryOp::IsFinite) => format!("(!nonfinite({x}))"),
             }
         }
         Expr::Binary(op, lhs, rhs) => {

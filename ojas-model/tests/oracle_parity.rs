@@ -209,6 +209,7 @@ fn model_spec(o: &ojas_oracle::spec::ModelSpec) -> Result<ModelSpec, OjasError> 
         rms_eps,
         tie_embeddings,
         window,
+        ..ModelSpec::tiny()
     };
     spec.validate()?;
     Ok(spec)

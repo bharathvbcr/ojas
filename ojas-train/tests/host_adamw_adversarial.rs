@@ -750,6 +750,9 @@ impl Objective for HostObjective {
     fn run_kind(&self) -> &'static str {
         "ft"
     }
+    fn shard_digest(&self) -> Option<&str> {
+        None
+    }
     fn plan(&mut self, batch: &Batch) -> Result<MicroBatchPlan, TrainError> {
         self.batch = batch.0;
         let tokens: Vec<u32> = (0..5)

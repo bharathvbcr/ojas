@@ -297,6 +297,54 @@ fn calibrate_module_works_through_facade() {
 }
 
 #[test]
+fn unified_decision_boundary_metrics_accessible_via_calibrate_and_train() {
+    use ojas_ml::calibrate::{
+        adjust_prior_probs, f_beta, pr_auc, roc_auc, DualThresholdObjective, DualThresholdSolver,
+        PriorShiftReport,
+    };
+    use ojas_ml::core::Budget;
+    use ojas_ml::train::metrics as train_metrics;
+
+    let budget = Budget::new(1 << 20);
+    let probs = [0.05, 0.15, 0.35, 0.65, 0.85, 0.95];
+    let labels = [false, false, false, true, true, true];
+
+    // Bit-identical ROC-AUC and PR-AUC between ojas_ml::calibrate and ojas_ml::train::metrics.
+    assert_eq!(
+        roc_auc(&probs, &labels, &budget).unwrap().to_bits(),
+        train_metrics::roc_auc(&probs, &labels).unwrap().to_bits()
+    );
+    assert_eq!(
+        pr_auc(&probs, &labels, &budget).unwrap().to_bits(),
+        train_metrics::pr_auc(&probs, &labels).unwrap().to_bits()
+    );
+    assert_eq!(f_beta(&probs, &labels, 0.5, 1.0).unwrap(), 1.0);
+
+    let sol = DualThresholdSolver::solve(
+        &probs,
+        &labels,
+        &DualThresholdObjective::precision_at_coverage(0.5),
+        &budget,
+    )
+    .unwrap();
+    assert_eq!(sol.selected.selective_precision(), 1.0);
+    assert_eq!(
+        sol.selected.true_positives
+            + sol.selected.true_negatives
+            + sol.selected.false_positives
+            + sol.selected.false_negatives,
+        sol.selected.accepted_count
+    );
+
+    let shifted = adjust_prior_probs(&probs, 0.5, 0.2, &budget).unwrap();
+    assert_eq!(shifted.len(), probs.len());
+    let shift_report =
+        PriorShiftReport::evaluate(&probs, &labels, 0.5, 0.2, &sol.policy, &budget).unwrap();
+    assert!(shift_report.shifted_coverage >= 0.0 && shift_report.shifted_coverage <= 1.0);
+    assert_eq!(budget.live_bytes().unwrap(), 0);
+}
+
+#[test]
 fn nn_module_works_alongside_facade_prelude() {
     use ojas_ml::nn::Module;
     use ojas_ml::prelude::*;

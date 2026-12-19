@@ -7,6 +7,7 @@
 //! against the snapshot. Every refusal below mutates that text and first
 //! asserts the mutation happened, so no case passes vacuously.
 
+use ojas_qwen35::config::MAX_HIDDEN_LAYERS;
 use ojas_qwen35::{LayerKind, Qwen35Error, Qwen35TextConfig};
 
 const REAL: &str = include_str!("fixtures/qwen35_2b_base_config.json");
@@ -466,8 +467,35 @@ fn oversized_num_hidden_layers_without_layer_types_is_refused() {
 }
 
 #[test]
+fn unbounded_num_hidden_layers_is_refused_before_allocating() {
+    // Strip layer_types so the parser would fall back to `(0..n_layers).map(...).collect()`.
+    let start = REAL.find("\"layer_types\": [").unwrap();
+    let end = REAL[start..].find("],").unwrap() + start + 2;
+    let without_layer_types = format!("{}{}", &REAL[..start], &REAL[end..]);
+    assert!(!without_layer_types.contains("\"layer_types\""));
+
+    // Huge u32::MAX must be refused without OOM.
+    let huge = without_layer_types.replacen(
+        "\"num_hidden_layers\": 24",
+        &format!("\"num_hidden_layers\": {}", u32::MAX),
+        1,
+    );
+    assert_ne!(huge, without_layer_types);
+    refused(&huge, "exceeds maximum supported");
+
+    // Just over MAX_HIDDEN_LAYERS must also be refused.
+    let over = without_layer_types.replacen(
+        "\"num_hidden_layers\": 24",
+        &format!("\"num_hidden_layers\": {}", MAX_HIDDEN_LAYERS + 1),
+        1,
+    );
+    assert_ne!(over, without_layer_types);
+    refused(&over, "exceeds maximum supported");
+}
+
+#[test]
 fn rms_norm_eps_f32_underflow_and_overflow_are_refused() {
-    for bad in ["1e-50", "1e-46", "1e300"] {
+    for bad in ["1e-50", "1e-46", "1e300", "1e40"] {
         refused(
             &mutate(
                 "\"rms_norm_eps\": 1e-06",
@@ -475,5 +503,100 @@ fn rms_norm_eps_f32_underflow_and_overflow_are_refused() {
             ),
             "must be finite and positive as f32",
         );
+    }
+}
+
+#[test]
+fn qwen3_8b_dense_config_parses_and_refuses_moe_keys() {
+    let q3 = r#"{
+      "architectures": ["Qwen3ForCausalLM"],
+      "attention_bias": false,
+      "attention_dropout": 0.0,
+      "bos_token_id": 151643,
+      "eos_token_id": 151645,
+      "head_dim": 128,
+      "hidden_act": "silu",
+      "hidden_size": 4096,
+      "initializer_range": 0.02,
+      "intermediate_size": 12288,
+      "max_position_embeddings": 40960,
+      "model_type": "qwen3",
+      "num_attention_heads": 32,
+      "num_hidden_layers": 36,
+      "num_key_value_heads": 8,
+      "rms_norm_eps": 1e-06,
+      "rope_scaling": null,
+      "rope_theta": 1000000,
+      "tie_word_embeddings": false,
+      "torch_dtype": "bfloat16",
+      "transformers_version": "4.51.0",
+      "use_cache": true,
+      "vocab_size": 151936
+    }"#;
+    let c = Qwen35TextConfig::from_json(q3).unwrap();
+    assert_eq!(c.model_type, "qwen3");
+    assert_eq!(c.tower_prefix, "model.");
+    assert!(!c.attn_output_gate);
+    assert!(!c.tie_word_embeddings);
+    assert!(!c.zero_centered_rmsnorm);
+    assert_eq!(c.layers.len(), 36);
+    assert!(c.layers.iter().all(|&l| l == LayerKind::FullAttention));
+    assert_eq!(
+        (c.q_heads, c.kv_heads, c.head_dim, c.rotary_dim),
+        (32, 8, 128, 128)
+    );
+    assert_eq!(c.gdn_key_heads, 0);
+
+    let tensors = ojas_qwen35::names::tower_tensors(&c);
+    assert!(tensors
+        .iter()
+        .any(|t| t.name == "layers.0.self_attn.q_proj.weight" && t.shape == vec![4096, 4096]));
+    assert!(!tensors.iter().any(|t| t.name.contains("linear_attn")));
+
+    // check_header requires root lm_head.weight when untied.
+    let mut header_entries: Vec<(String, ojas_io::StDtype, Vec<u64>)> = tensors
+        .iter()
+        .map(|t| {
+            (
+                format!("{}{}", c.tower_prefix, t.name),
+                ojas_io::StDtype::BF16,
+                t.shape.iter().map(|&d| d as u64).collect(),
+            )
+        })
+        .collect();
+    assert!(ojas_qwen35::names::check_header(
+        &c,
+        header_entries
+            .iter()
+            .map(|(n, d, s)| (n.as_str(), *d, s.as_slice())),
+        "qwen3-8b-missing-head",
+    )
+    .is_err());
+    header_entries.push((
+        "lm_head.weight".to_string(),
+        ojas_io::StDtype::BF16,
+        vec![151_936, 4096],
+    ));
+    ojas_qwen35::names::check_header(
+        &c,
+        header_entries
+            .iter()
+            .map(|(n, d, s)| (n.as_str(), *d, s.as_slice())),
+        "qwen3-8b",
+    )
+    .unwrap();
+
+    for moe_key in [
+        "\"num_experts\": 128",
+        "\"moe_intermediate_size\": 768",
+        "\"decoder_sparse_step\": 1",
+        "\"num_experts_per_tok\": 8",
+    ] {
+        let bad = q3.replace(
+            "\"vocab_size\": 151936",
+            &format!("{moe_key}, \"vocab_size\": 151936"),
+        );
+        let key_name = moe_key.split('"').nth(1).unwrap();
+        refused(&bad, key_name);
     }
 }

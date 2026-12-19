@@ -137,10 +137,25 @@ fn the_call_table_covers_every_op() {
     // refuses the whole batch); `grad_scaler_unscale_check` as
     // `check_grads_finite` is (refused before any grad is scaled). None is
     // called by `Trainer::step` (only `ojas-nn`'s optimizers call them), so
-    // none is a commit op that must run after a cancel.
+    // none is a commit op that must run after a cancel. 189 since
+    // `cached_attention_forward_with_bias`: a compute op named nowhere in
+    // this file, so it is polled like `cached_attention_forward` and
+    // `refused` rises by one. `paged_kv_copy_blocks` (polled, refused
+    // before any write) likewise. 194 since #287's four BCE-with-options ops
+    // (`bce_loss_with_opts_{forward,backward}`,
+    // `bce_with_logits_with_opts_{forward,backward}`): compute ops named
+    // nowhere in this file, polled like `bce_loss_forward`, so `refused`
+    // rises by four. 195 since `cached_attention_masked_forward`: a compute
+    // op named nowhere in this file, polled like `cached_attention_forward`,
+    // so `refused` rises by one. 197 since `log_sigmoid_{forward,backward}`
+    // (#298): compute ops named nowhere in this file, so `refused` rises by two.
+    // 199 since `swiglu_{forward,backward}` (#293): compute ops named nowhere
+    // in this file, so `refused` rises by two. 203 since `softplus_{forward,backward}`
+    // and `sequence_log_probs_{forward,backward}` (#284): compute ops named
+    // nowhere in this file, so `refused` rises by four.
     assert_eq!(
         ops.len(),
-        188,
+        203,
         "op count changed: pin the new op's admission"
     );
 }
@@ -237,11 +252,17 @@ fn a_tripped_gate_refuses_polling_ops_without_repolling_and_keeps_commit_ops_ope
         assert_eq!(was_refused, !uninterruptible, "{name}: {r}");
         refused += usize::from(was_refused);
     }
-    // 188 ops (including `execute_ir` from #230 and the nine ops from #227):
+    // 201 ops (including `execute_ir` from #230, the nine ops from #227,
+    // `cached_attention_forward_with_bias`, `paged_kv_copy_blocks`, #287's
+    // four BCE-with-options ops, `cached_attention_masked_forward`, #298's two
+    // `log_sigmoid` ops, and #284's four `softplus`/`sequence_log_probs` ops):
     // outside commit phase `download` and `lend_host` poll before `adamw_step`
     // latches commit phase, while `sync` runs after `adamw_step` so it stays
-    // uninterruptible -> 188 - 3 = 185 refused in this sweep order.
-    assert_eq!(refused, 185);
+    // uninterruptible; with #287's four BCE-with-options ops and
+    // `cached_attention_masked_forward`, #298's two `log_sigmoid` ops, and
+    // #293's two `swiglu` ops, and #284's four `softplus`/`sequence_log_probs`
+    // ops that is 203 - 3 = 200 refused in this sweep order.
+    assert_eq!(refused, 200);
     assert_eq!(
         polls.load(Ordering::SeqCst),
         1,

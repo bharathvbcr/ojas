@@ -8,6 +8,10 @@
 @group(0) @binding(4) var<storage, read> x2: array<f32>;
 @group(0) @binding(5) var<storage, read_write> y0: array<f32>;
 @group(0) @binding(6) var<storage, read_write> y1: array<f32>;
+@group(0) @binding(7) var<storage, read> u0: array<u32>;
+@group(0) @binding(8) var<storage, read> x3: array<f32>;
+@group(0) @binding(9) var<storage, read> x4: array<f32>;
+@group(0) @binding(10) var<storage, read> x5: array<f32>;
 
 const GEN_CHUNK: u32 = 4096u;
 
@@ -411,25 +415,27 @@ fn gen_dropout_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups
     y0[i] = _y0_v;
 }
 
-// mse_loss_forward (stage 1 partial): Mean squared error loss reduction: mean((pred - target)^2).
+// mse_loss_forward (pass 2 stage 1 max-scaled partial): Mean squared error loss reduction: mean((pred - target)^2).
 @compute @workgroup_size(256, 1, 1)
 fn gen_mse_loss_fwd_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let group = flat_group(wg, nwg);
     let n = pw(0u);
     if (group >= chunks_of(n, GEN_CHUNK)) { return; }
     let start = group * GEN_CHUNK;
+    let m = x2[0];
     var acc = 0.0;
-    for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {
-        let i = start + j * 256u + lid.x;
-        if (i < n) {
-            let p = x0[i];
-            let t = x1[i];
-            report(p);
-            report(t);
-            let d = (p - t);
-            let t_val = (d * d);
-            report(t_val);
-            acc = acc + t_val;
+    if (m > 0.0) {
+        for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {
+            let i = start + j * 256u + lid.x;
+            if (i < n) {
+                let p = x0[i];
+                let t = x1[i];
+                if (!nonfinite(p) && !nonfinite(t)) {
+                    let u = (0.5 * p - 0.5 * t) / m;
+                    let ua = min(abs(u), 1.0);
+                    acc = acc + ua * ua;
+                }
+            }
         }
     }
     let total = tree_sum(lid.x, acc);
@@ -448,29 +454,34 @@ fn gen_mse_loss_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroup
     let t = x1[i];
     report(p);
     report(t);
-    let _y0_v = (pf(1u) * (p - t));
+    let d = (p - t);
+    let s = pf(1u);
+    let _y0_v = select(((s * p) - (s * t)), (s * d), (!nonfinite(d)));
     report(_y0_v);
     y0[i] = _y0_v;
 }
 
-// l1_loss_forward (stage 1 partial): Mean absolute error loss reduction: mean(|pred - target|).
+// l1_loss_forward (pass 2 stage 1 max-scaled partial): Mean absolute error loss reduction: mean(|pred - target|).
 @compute @workgroup_size(256, 1, 1)
 fn gen_l1_loss_fwd_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let group = flat_group(wg, nwg);
     let n = pw(0u);
     if (group >= chunks_of(n, GEN_CHUNK)) { return; }
     let start = group * GEN_CHUNK;
+    let m = x2[0];
     var acc = 0.0;
-    for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {
-        let i = start + j * 256u + lid.x;
-        if (i < n) {
-            let p = x0[i];
-            let t = x1[i];
-            report(p);
-            report(t);
-            let t_val = abs((p - t));
-            report(t_val);
-            acc = acc + t_val;
+    if (m > 0.0) {
+        for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {
+            let i = start + j * 256u + lid.x;
+            if (i < n) {
+                let p = x0[i];
+                let t = x1[i];
+                if (!nonfinite(p) && !nonfinite(t)) {
+                    let u = (0.5 * p - 0.5 * t) / m;
+                    let ua = min(abs(u), 1.0);
+                    acc = acc + ua;
+                }
+            }
         }
     }
     let total = tree_sum(lid.x, acc);
@@ -497,26 +508,36 @@ fn gen_l1_loss_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups
     y0[i] = _y0_v;
 }
 
-// huber_loss_forward (stage 1 partial): Huber loss reduction with threshold delta > 0.
+// huber_loss_forward (pass 2 stage 1 max-scaled partial): Huber loss reduction with threshold delta > 0.
 @compute @workgroup_size(256, 1, 1)
 fn gen_huber_loss_fwd_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let group = flat_group(wg, nwg);
     let n = pw(0u);
     if (group >= chunks_of(n, GEN_CHUNK)) { return; }
     let start = group * GEN_CHUNK;
+    let m = x2[0];
     var acc = 0.0;
-    for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {
-        let i = start + j * 256u + lid.x;
-        if (i < n) {
-            let p = x0[i];
-            let t = x1[i];
-            report(p);
-            report(t);
-            let a = abs((p - t));
-            let dd = pf(1u);
-            let t_val = select((dd * (a - (0.5 * dd))), (0.5 * (a * a)), (a <= dd));
-            report(t_val);
-            acc = acc + t_val;
+    if (m > 0.0) {
+        let half_delta = 0.5 * pf(1u);
+        let quad_only = (half_delta >= m);
+        let d_scaled = select(half_delta / m, 1.0, quad_only);
+        for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {
+            let i = start + j * 256u + lid.x;
+            if (i < n) {
+                let p = x0[i];
+                let t = x1[i];
+                if (!nonfinite(p) && !nonfinite(t)) {
+                    let u = (0.5 * p - 0.5 * t) / m;
+                    let ua = min(abs(u), 1.0);
+                    if (quad_only) {
+                        acc = acc + 0.5 * (ua * ua);
+                    } else if (ua < d_scaled) {
+                        acc = acc + 0.5 * ua * (ua / d_scaled);
+                    } else {
+                        acc = acc + (ua - 0.5 * d_scaled);
+                    }
+                }
+            }
         }
     }
     let total = tree_sum(lid.x, acc);
@@ -543,6 +564,618 @@ fn gen_huber_loss_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgro
     y0[i] = _y0_v;
 }
 
+// bce_loss_forward (stage 1 partial): Binary cross-entropy loss reduction: -mean(t * ln(p) + (1 - t) * ln(1 - p)).
+@compute @workgroup_size(256, 1, 1)
+fn gen_bce_loss_fwd_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let group = flat_group(wg, nwg);
+    let n = pw(0u);
+    if (group >= chunks_of(n, GEN_CHUNK)) { return; }
+    let start = group * GEN_CHUNK;
+    var acc = 0.0;
+    for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {
+        let i = start + j * 256u + lid.x;
+        if (i < n) {
+            let p = x0[i];
+            let t = x1[i];
+            report(p);
+            report(t);
+            let dom_ok = (((p >= 0.0) && (p <= 1.0)) && ((t >= 0.0) && (t <= 1.0)));
+            let term1 = select(select((t * log(p)), gen_nan(), (p == 0.0)), 0.0, (t == 0.0));
+            let term2 = select(select(((1.0 - t) * log((1.0 - p))), gen_nan(), (p == 1.0)), 0.0, (t == 1.0));
+            let t_val = select(gen_nan(), (-((term1 + term2))), dom_ok);
+            report(t_val);
+            acc = acc + t_val;
+        }
+    }
+    let total = tree_sum(lid.x, acc);
+    if (lid.x == 0u) {
+        report(total);
+        y0[group] = total;
+    }
+}
+
+// bce_loss_backward: BCE loss backward: dpred = (pred - target) / (pred * (1 - pred) * N).
+@compute @workgroup_size(256, 1, 1)
+fn gen_bce_loss_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = gen_lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let p = x0[i];
+    let t = x1[i];
+    report(p);
+    report(t);
+    let dom_ok = (((p > 0.0) && (p < 1.0)) && ((t >= 0.0) && (t <= 1.0)));
+    let dx = select(gen_nan(), (((p - t) / (p * (1.0 - p))) * pf(1u)), dom_ok);
+    let _y0_v = dx;
+    report(_y0_v);
+    y0[i] = _y0_v;
+}
+
+// bce_with_logits_forward (stage 1 partial): Numerically stable BCE-with-logits forward reduction.
+@compute @workgroup_size(256, 1, 1)
+fn gen_bce_with_logits_fwd_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let group = flat_group(wg, nwg);
+    let n = pw(0u);
+    if (group >= chunks_of(n, GEN_CHUNK)) { return; }
+    let start = group * GEN_CHUNK;
+    var acc = 0.0;
+    for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {
+        let i = start + j * 256u + lid.x;
+        if (i < n) {
+            let x = x0[i];
+            let t = x1[i];
+            report(x);
+            report(t);
+            let mx = max(x, 0.0);
+            let ax = abs(x);
+            let l1p = log((1.0 + exp((-(ax)))));
+            let t_val = ((mx - (x * t)) + l1p);
+            report(t_val);
+            acc = acc + t_val;
+        }
+    }
+    let total = tree_sum(lid.x, acc);
+    if (lid.x == 0u) {
+        report(total);
+        y0[group] = total;
+    }
+}
+
+// bce_with_logits_backward: BCE-with-logits backward: dlogits = (sigmoid(x) - t) / N.
+@compute @workgroup_size(256, 1, 1)
+fn gen_bce_with_logits_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = gen_lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let x = x0[i];
+    let t = x1[i];
+    report(x);
+    report(t);
+    let sig = select((exp(x) / (1.0 + exp(x))), (1.0 / (1.0 + exp((-(x))))), (x >= 0.0));
+    let _y0_v = ((sig - t) * pf(1u));
+    report(_y0_v);
+    y0[i] = _y0_v;
+}
+
+// bce_loss_with_opts_forward (elementwise): Configurable BCE loss forward (pos_weight, weight, mask, reduction).
+// Words: 0 = n, 1 = pw_len (0 if none), 2 = has_weight, 3 = has_mask.
+@compute @workgroup_size(256, 1, 1)
+fn gen_bce_loss_opts_fwd_elem(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+let i = gen_lane_index(wg, nwg, lid);
+if (i >= pw(0u)) { return; }
+let pw_len = pw(1u);
+let has_weight = pw(2u);
+let has_mask = pw(3u);
+var dom_ok = true;
+var is_active = true;
+if (has_mask != 0u) {
+let mv = x4[i];
+report(mv);
+if (mv < 0.0) { dom_ok = false; }
+if (mv == 0.0) { is_active = false; }
+}
+var pw_v = 1.0;
+if (pw_len != 0u) {
+pw_v = x2[i % pw_len];
+report(pw_v);
+if (pw_v < 0.0) { dom_ok = false; }
+}
+var w_v = 1.0;
+if (has_weight != 0u) {
+w_v = x3[i];
+report(w_v);
+if (w_v < 0.0) { dom_ok = false; }
+}
+let p = x0[i];
+let t = x1[i];
+report(p);
+report(t);
+let pt_ok = dom_ok && p >= 0.0 && p <= 1.0 && t >= 0.0 && t <= 1.0;
+var term1 = 0.0;
+if (t != 0.0 && pw_v != 0.0) {
+if (p == 0.0) { term1 = gen_nan(); } else { term1 = pw_v * t * log(p); }
+}
+var term2 = 0.0;
+if (t != 1.0) {
+if (p == 1.0) { term2 = gen_nan(); } else { term2 = (1.0 - t) * log(1.0 - p); }
+}
+let loss_i = select(gen_nan(), -w_v * (term1 + term2), pt_ok);
+let out_v = select(select(gen_nan(), 0.0, dom_ok), loss_i, is_active);
+report(out_v);
+y0[i] = out_v;
+}
+
+// bce_loss_with_opts_forward (stage 1 partial): Configurable BCE loss forward (pos_weight, weight, mask, reduction).
+// Words: 0 = n, 1 = pw_len (0 if none), 2 = has_weight, 3 = has_mask.
+@compute @workgroup_size(256, 1, 1)
+fn gen_bce_loss_opts_fwd_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+let group = flat_group(wg, nwg);
+let n = pw(0u);
+let pw_len = pw(1u);
+let has_weight = pw(2u);
+let has_mask = pw(3u);
+if (group >= chunks_of(n, GEN_CHUNK)) { return; }
+let start = group * GEN_CHUNK;
+var acc_s = 0.0;
+var acc_c = 0.0;
+for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {
+let i = start + j * 256u + lid.x;
+if (i < n) {
+var dom_ok = true;
+var is_active = true;
+if (has_mask != 0u) {
+let mv = x4[i];
+report(mv);
+if (mv < 0.0) { dom_ok = false; }
+if (mv == 0.0) { is_active = false; }
+}
+var pw_v = 1.0;
+if (pw_len != 0u) {
+pw_v = x2[i % pw_len];
+report(pw_v);
+if (pw_v < 0.0) { dom_ok = false; }
+}
+var w_v = 1.0;
+if (has_weight != 0u) {
+w_v = x3[i];
+report(w_v);
+if (w_v < 0.0) { dom_ok = false; }
+}
+let p = x0[i];
+let t = x1[i];
+report(p);
+report(t);
+let pt_ok = dom_ok && p >= 0.0 && p <= 1.0 && t >= 0.0 && t <= 1.0;
+var term1 = 0.0;
+if (t != 0.0 && pw_v != 0.0) {
+if (p == 0.0) { term1 = gen_nan(); } else { term1 = pw_v * t * log(p); }
+}
+var term2 = 0.0;
+if (t != 1.0) {
+if (p == 1.0) { term2 = gen_nan(); } else { term2 = (1.0 - t) * log(1.0 - p); }
+}
+let loss_i = select(gen_nan(), -w_v * (term1 + term2), pt_ok);
+if (is_active) {
+report(loss_i);
+acc_s = acc_s + loss_i;
+acc_c = acc_c + 1.0;
+} else if (!dom_ok) {
+report(gen_nan());
+}
+}
+}
+let total_s = tree_sum(lid.x, acc_s);
+let total_c = tree_sum(lid.x, acc_c);
+if (lid.x == 0u) {
+report(total_s);
+y0[group] = total_s;
+y1[group] = total_c;
+}
+}
+
+// bce_loss_with_opts_backward: Configurable BCE loss backward (pos_weight, weight, mask, grad_output).
+// Words: 0 = n, 1 = pw_len, 2 = has_weight, 3 = has_mask, 4 = grad_mode (0=1.0, 1=x5[0], 2=x5[i]), 5 = scale (f32 bits).
+@compute @workgroup_size(256, 1, 1)
+fn gen_bce_loss_opts_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+let i = gen_lane_index(wg, nwg, lid);
+if (i >= pw(0u)) { return; }
+let pw_len = pw(1u);
+let has_weight = pw(2u);
+let has_mask = pw(3u);
+let grad_mode = pw(4u);
+let scale = pf(5u);
+var dom_ok = true;
+var is_active = true;
+if (has_mask != 0u) {
+let mv = x4[i];
+report(mv);
+if (mv < 0.0) { dom_ok = false; }
+if (mv == 0.0) { is_active = false; }
+}
+var pw_v = 1.0;
+if (pw_len != 0u) {
+pw_v = x2[i % pw_len];
+report(pw_v);
+if (pw_v < 0.0) { dom_ok = false; }
+}
+var w_v = 1.0;
+if (has_weight != 0u) {
+w_v = x3[i];
+report(w_v);
+if (w_v < 0.0) { dom_ok = false; }
+}
+var g_v = 1.0;
+if (grad_mode == 1u) {
+g_v = x5[0];
+report(g_v);
+} else if (grad_mode == 2u) {
+g_v = x5[i];
+report(g_v);
+}
+let p = x0[i];
+let t = x1[i];
+report(p);
+report(t);
+let pt_ok = dom_ok && p > 0.0 && p < 1.0 && t >= 0.0 && t <= 1.0;
+let num = (1.0 - t) * p - pw_v * t * (1.0 - p);
+let den = p * (1.0 - p);
+let d_i = select(gen_nan(), num / den, pt_ok);
+let out_v = select(select(gen_nan(), 0.0, dom_ok), d_i * w_v * g_v * scale, is_active);
+report(out_v);
+y0[i] = out_v;
+}
+
+// bce_with_logits_with_opts_forward (elementwise): Configurable BCE-with-logits forward (pos_weight, weight, mask, reduction).
+// Words: 0 = n, 1 = pw_len (0 if none), 2 = has_weight, 3 = has_mask.
+@compute @workgroup_size(256, 1, 1)
+fn gen_bce_with_logits_opts_fwd_elem(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+let i = gen_lane_index(wg, nwg, lid);
+if (i >= pw(0u)) { return; }
+let pw_len = pw(1u);
+let has_weight = pw(2u);
+let has_mask = pw(3u);
+var dom_ok = true;
+var is_active = true;
+if (has_mask != 0u) {
+let mv = x4[i];
+report(mv);
+if (mv < 0.0) { dom_ok = false; }
+if (mv == 0.0) { is_active = false; }
+}
+var pw_v = 1.0;
+if (pw_len != 0u) {
+pw_v = x2[i % pw_len];
+report(pw_v);
+if (pw_v < 0.0) { dom_ok = false; }
+}
+var w_v = 1.0;
+if (has_weight != 0u) {
+w_v = x3[i];
+report(w_v);
+if (w_v < 0.0) { dom_ok = false; }
+}
+let x = x0[i];
+let t = x1[i];
+report(x);
+report(t);
+let max_neg_x = max(-x, 0.0);
+let log_term = max_neg_x + log(1.0 + exp(-abs(x)));
+let log_weight = 1.0 + (pw_v - 1.0) * t;
+let raw_loss = (1.0 - t) * x + log_weight * log_term;
+let loss_i = select(gen_nan(), w_v * raw_loss, dom_ok);
+let out_v = select(select(gen_nan(), 0.0, dom_ok), loss_i, is_active);
+report(out_v);
+y0[i] = out_v;
+}
+
+// bce_with_logits_with_opts_forward (stage 1 partial): Configurable BCE-with-logits forward (pos_weight, weight, mask, reduction).
+// Words: 0 = n, 1 = pw_len (0 if none), 2 = has_weight, 3 = has_mask.
+@compute @workgroup_size(256, 1, 1)
+fn gen_bce_with_logits_opts_fwd_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+let group = flat_group(wg, nwg);
+let n = pw(0u);
+let pw_len = pw(1u);
+let has_weight = pw(2u);
+let has_mask = pw(3u);
+if (group >= chunks_of(n, GEN_CHUNK)) { return; }
+let start = group * GEN_CHUNK;
+var acc_s = 0.0;
+var acc_c = 0.0;
+for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {
+let i = start + j * 256u + lid.x;
+if (i < n) {
+var dom_ok = true;
+var is_active = true;
+if (has_mask != 0u) {
+let mv = x4[i];
+report(mv);
+if (mv < 0.0) { dom_ok = false; }
+if (mv == 0.0) { is_active = false; }
+}
+var pw_v = 1.0;
+if (pw_len != 0u) {
+pw_v = x2[i % pw_len];
+report(pw_v);
+if (pw_v < 0.0) { dom_ok = false; }
+}
+var w_v = 1.0;
+if (has_weight != 0u) {
+w_v = x3[i];
+report(w_v);
+if (w_v < 0.0) { dom_ok = false; }
+}
+let x = x0[i];
+let t = x1[i];
+report(x);
+report(t);
+let max_neg_x = max(-x, 0.0);
+let log_term = max_neg_x + log(1.0 + exp(-abs(x)));
+let log_weight = 1.0 + (pw_v - 1.0) * t;
+let raw_loss = (1.0 - t) * x + log_weight * log_term;
+let loss_i = select(gen_nan(), w_v * raw_loss, dom_ok);
+if (is_active) {
+report(loss_i);
+acc_s = acc_s + loss_i;
+acc_c = acc_c + 1.0;
+} else if (!dom_ok) {
+report(gen_nan());
+}
+}
+}
+let total_s = tree_sum(lid.x, acc_s);
+let total_c = tree_sum(lid.x, acc_c);
+if (lid.x == 0u) {
+report(total_s);
+y0[group] = total_s;
+y1[group] = total_c;
+}
+}
+
+// bce_with_logits_with_opts_backward: Configurable BCE-with-logits backward (pos_weight, weight, mask, grad_output).
+// Words: 0 = n, 1 = pw_len, 2 = has_weight, 3 = has_mask, 4 = grad_mode (0=1.0, 1=x5[0], 2=x5[i]), 5 = scale (f32 bits).
+@compute @workgroup_size(256, 1, 1)
+fn gen_bce_with_logits_opts_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+let i = gen_lane_index(wg, nwg, lid);
+if (i >= pw(0u)) { return; }
+let pw_len = pw(1u);
+let has_weight = pw(2u);
+let has_mask = pw(3u);
+let grad_mode = pw(4u);
+let scale = pf(5u);
+var dom_ok = true;
+var is_active = true;
+if (has_mask != 0u) {
+let mv = x4[i];
+report(mv);
+if (mv < 0.0) { dom_ok = false; }
+if (mv == 0.0) { is_active = false; }
+}
+var pw_v = 1.0;
+if (pw_len != 0u) {
+pw_v = x2[i % pw_len];
+report(pw_v);
+if (pw_v < 0.0) { dom_ok = false; }
+}
+var w_v = 1.0;
+if (has_weight != 0u) {
+w_v = x3[i];
+report(w_v);
+if (w_v < 0.0) { dom_ok = false; }
+}
+var g_v = 1.0;
+if (grad_mode == 1u) {
+g_v = x5[0];
+report(g_v);
+} else if (grad_mode == 2u) {
+g_v = x5[i];
+report(g_v);
+}
+let x = x0[i];
+let t = x1[i];
+report(x);
+report(t);
+var sig = 0.0;
+if (x >= 0.0) {
+sig = 1.0 / (1.0 + exp(-x));
+} else {
+let e = exp(x);
+sig = e / (1.0 + e);
+}
+let d_i = select(gen_nan(), sig * (1.0 + (pw_v - 1.0) * t) - pw_v * t, dom_ok);
+let out_v = select(select(gen_nan(), 0.0, dom_ok), d_i * w_v * g_v * scale, is_active);
+report(out_v);
+y0[i] = out_v;
+}
+
+// kl_div_forward (stage 1 partial): KL divergence forward reduction: mean(targets * (ln(targets) - log_probs)).
+@compute @workgroup_size(256, 1, 1)
+fn gen_kl_div_fwd_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let group = flat_group(wg, nwg);
+    let n = pw(0u);
+    if (group >= chunks_of(n, GEN_CHUNK)) { return; }
+    let start = group * GEN_CHUNK;
+    var acc = 0.0;
+    for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {
+        let i = start + j * 256u + lid.x;
+        if (i < n) {
+            let lp = x0[i];
+            let q = x1[i];
+            report(lp);
+            report(q);
+            let t_val = select(select((q * (log(q) - lp)), 0.0, (q == 0.0)), gen_nan(), (q < 0.0));
+            report(t_val);
+            acc = acc + t_val;
+        }
+    }
+    let total = tree_sum(lid.x, acc);
+    if (lid.x == 0u) {
+        report(total);
+        y0[group] = total;
+    }
+}
+
+// kl_div_backward: KL divergence backward: dlog_probs = -targets / N.
+@compute @workgroup_size(256, 1, 1)
+fn gen_kl_div_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = gen_lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let lp = x0[i];
+    let q = x1[i];
+    report(lp);
+    report(q);
+    let dx = select(select(((-(q)) * pf(1u)), 0.0, (q == 0.0)), gen_nan(), (q < 0.0));
+    let _y0_v = dx;
+    report(_y0_v);
+    y0[i] = _y0_v;
+}
+
+// log_softmax_forward: Numerically stable row-wise log-softmax forward.
+// Words: 0 = rows, 1 = cols.
+@compute @workgroup_size(256, 1, 1)
+fn gen_log_softmax_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+let row = flat_group(wg, nwg);
+let rows = pw(0u);
+let cols = pw(1u);
+if (row >= rows) { return; }
+let base = row * cols;
+var local_max = -3.40282347e+38;
+for (var c = lid.x; c < cols; c = c + 256u) {
+let v = x0[base + c];
+report(v);
+local_max = max(local_max, v);
+}
+let peak = tree_max(lid.x, local_max);
+var local_sum = 0.0;
+for (var c = lid.x; c < cols; c = c + 256u) {
+local_sum = local_sum + exp(x0[base + c] - peak);
+}
+let sum_exp = tree_sum(lid.x, local_sum);
+let lse = peak + log(sum_exp);
+for (var c = lid.x; c < cols; c = c + 256u) {
+let res = x0[base + c] - lse;
+report(res);
+y0[base + c] = res;
+}
+}
+
+// log_softmax_backward: Row-wise log-softmax backward: dx = g - exp(y) * sum(g).
+// Words: 0 = rows, 1 = cols.
+@compute @workgroup_size(256, 1, 1)
+fn gen_log_softmax_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+let row = flat_group(wg, nwg);
+let rows = pw(0u);
+let cols = pw(1u);
+if (row >= rows) { return; }
+let base = row * cols;
+var local_sum = 0.0;
+for (var c = lid.x; c < cols; c = c + 256u) {
+let yv = x0[base + c];
+let gv = x1[base + c];
+report(yv);
+report(gv);
+local_sum = local_sum + gv;
+}
+let sum_g = tree_sum(lid.x, local_sum);
+for (var c = lid.x; c < cols; c = c + 256u) {
+let res = x1[base + c] - exp(x0[base + c]) * sum_g;
+report(res);
+y0[base + c] = res;
+}
+}
+
+// nll_loss_forward (stage 1 partial): Negative log-likelihood forward reduction over log_probs and u32 targets.
+// Words: 0 = rows, 1 = cols, 2 = has_ignore, 3 = ignore_index.
+@compute @workgroup_size(256, 1, 1)
+fn gen_nll_loss_fwd_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+let group = flat_group(wg, nwg);
+let rows = pw(0u);
+let cols = pw(1u);
+let has_ignore = pw(2u);
+let ignore_idx = pw(3u);
+if (group >= chunks_of(rows, GEN_CHUNK)) { return; }
+let start = group * GEN_CHUNK;
+var acc = 0.0;
+for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {
+let r = start + j * 256u + lid.x;
+if (r < rows) {
+let t = u0[r];
+if (has_ignore == 0u || t != ignore_idx) {
+if (t >= cols) {
+report(gen_nan());
+} else {
+let lp = x0[r * cols + t];
+report(lp);
+acc = acc - lp;
+}
+}
+}
+}
+let total = tree_sum(lid.x, acc);
+if (lid.x == 0u) {
+report(total);
+y0[group] = total;
+}
+}
+
+// nll_loss_backward: Negative log-likelihood backward scattering -1/valid to target indices.
+// Words: 0 = total (rows * cols), 1 = cols, 2 = has_ignore, 3 = ignore_index, 4 = scale (f32 bits).
+@compute @workgroup_size(256, 1, 1)
+fn gen_nll_loss_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+let i = gen_lane_index(wg, nwg, lid);
+let total = pw(0u);
+if (i >= total) { return; }
+let cols = pw(1u);
+let has_ignore = pw(2u);
+let ignore_idx = pw(3u);
+let scale = pf(4u);
+let lp = x0[i];
+report(lp);
+let r = i / cols;
+let c = i - r * cols;
+let t = u0[r];
+var res = 0.0;
+if (has_ignore == 0u || t != ignore_idx) {
+if (t >= cols) {
+res = gen_nan();
+} else if (c == t) {
+res = scale;
+}
+}
+report(res);
+y0[i] = res;
+}
+
+// softplus_forward: Numerically stable elementwise softplus(x) = log(1 + exp(x)).
+@compute @workgroup_size(256, 1, 1)
+fn gen_softplus_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = gen_lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let x = x0[i];
+    report(x);
+    let u = exp((-(abs(x))));
+    let s = (1.0 + u);
+    let d = (s - 1.0);
+    let lp = select((u * (log(s) / d)), u, (d == 0.0));
+    let _y0_v = select(lp, (x + lp), (x >= 0.0));
+    report(_y0_v);
+    y0[i] = _y0_v;
+}
+
+// softplus_backward: Softplus backward: dx = g * sigmoid(x).
+@compute @workgroup_size(256, 1, 1)
+fn gen_softplus_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = gen_lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let x = x0[i];
+    let g = x1[i];
+    report(x);
+    report(g);
+    let u = exp((-(abs(x))));
+    let denom = (1.0 + u);
+    let sig = select((u / denom), (1.0 / denom), (x >= 0.0));
+    let _y0_v = (g * sig);
+    report(_y0_v);
+    y0[i] = _y0_v;
+}
+
 // Stage 2 of deterministic BlockReduceMean: sum chunk partials and divide by n.
 // Words: 0 = partial count, 1 = n as f32 bits.
 @compute @workgroup_size(256, 1, 1)
@@ -557,5 +1190,163 @@ if (lid.x == 0u) {
 let out = total / pf(1u);
 report(out);
 y0[0] = out;
+}
+}
+
+// Stage 2 of masked BCE reduction: sum chunk losses and active counts.
+// Words: 0 = partial count, 1 = mode (0 = Mean, 1 = Sum).
+@compute @workgroup_size(256, 1, 1)
+fn gen_reduce_masked_finish(@builtin(local_invocation_id) lid: vec3<u32>) {
+let count = pw(0u);
+let mode = pw(1u);
+var acc_s = 0.0;
+var acc_c = 0.0;
+for (var j = lid.x; j < count; j = j + 256u) {
+acc_s = acc_s + x0[j];
+acc_c = acc_c + x1[j];
+}
+let total_s = tree_sum(lid.x, acc_s);
+let total_c = tree_sum(lid.x, acc_c);
+if (lid.x == 0u) {
+var res = total_s;
+if (mode == 0u) {
+if (total_c == 0.0) {
+res = gen_nan();
+} else {
+res = total_s / total_c;
+}
+}
+report(res);
+y0[0] = res;
+}
+}
+
+// Stage 1 active-element count for masked BCE backward Mean.
+// Words: 0 = n.
+@compute @workgroup_size(256, 1, 1)
+fn gen_mask_count_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+let group = flat_group(wg, nwg);
+let n = pw(0u);
+if (group >= chunks_of(n, GEN_CHUNK)) { return; }
+let start = group * GEN_CHUNK;
+var acc = 0.0;
+for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {
+let i = start + j * 256u + lid.x;
+if (i < n) {
+let mv = x0[i];
+report(mv);
+if (mv < 0.0) { report(gen_nan()); }
+if (mv > 0.0) { acc = acc + 1.0; }
+}
+}
+let total = tree_sum(lid.x, acc);
+if (lid.x == 0u) {
+y0[group] = total;
+}
+}
+
+// Stage 2 active-element scale for masked BCE backward Mean: g / valid (or 1 / valid).
+// Words: 0 = partial count, 1 = has_grad (0 or 1).
+@compute @workgroup_size(256, 1, 1)
+fn gen_mask_scale_finish(@builtin(local_invocation_id) lid: vec3<u32>) {
+let count = pw(0u);
+let has_grad = pw(1u);
+var acc = 0.0;
+for (var j = lid.x; j < count; j = j + 256u) {
+acc = acc + x0[j];
+}
+let total = tree_sum(lid.x, acc);
+if (lid.x == 0u) {
+var g = 1.0;
+if (has_grad != 0u) {
+g = x1[0];
+report(g);
+}
+var res = gen_nan();
+if (total > 0.0) {
+res = g / total;
+}
+report(res);
+y0[0] = res;
+}
+}
+// Pass 1 stage 1 of two-pass max-rescaled loss reduction: max |0.5 * p - 0.5 * t| per chunk.
+// Words: 0 = n.
+@compute @workgroup_size(256, 1, 1)
+fn gen_diff_max_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+let group = flat_group(wg, nwg);
+let n = pw(0u);
+if (group >= chunks_of(n, GEN_CHUNK)) { return; }
+let start = group * GEN_CHUNK;
+var m_acc = 0.0;
+for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {
+let i = start + j * 256u + lid.x;
+if (i < n) {
+let p = x0[i];
+let t = x1[i];
+report(p);
+report(t);
+if (!nonfinite(p) && !nonfinite(t)) {
+m_acc = max(m_acc, abs(0.5 * p - 0.5 * t));
+}
+}
+}
+let peak = tree_max(lid.x, m_acc);
+if (lid.x == 0u) {
+y0[group] = peak;
+}
+}
+
+// Pass 1 stage 2 of two-pass max-rescaled loss reduction: reduce chunk maxima to scalar M.
+// Words: 0 = partial count.
+@compute @workgroup_size(256, 1, 1)
+fn gen_diff_max_finish(@builtin(local_invocation_id) lid: vec3<u32>) {
+let count = pw(0u);
+var m_acc = 0.0;
+for (var j = lid.x; j < count; j = j + 256u) {
+m_acc = max(m_acc, x0[j]);
+}
+let peak = tree_max(lid.x, m_acc);
+if (lid.x == 0u) {
+y0[0] = peak;
+}
+}
+
+// Pass 2 stage 2 of two-pass max-rescaled loss reduction: sum scaled partials, divide by n, and rescale.
+// Buffers: x0 = part, x1 = scale_buf, y0 = out.
+// Words: 0 = partial count, 1 = n as f32 bits, 2 = loss_kind (0=MSE, 1=L1, 2=Huber), 3 = delta as f32 bits.
+@compute @workgroup_size(256, 1, 1)
+fn gen_reduce_max_scaled_finish(@builtin(local_invocation_id) lid: vec3<u32>) {
+let count = pw(0u);
+var acc = 0.0;
+for (var j = lid.x; j < count; j = j + 256u) {
+acc = acc + x0[j];
+}
+let total = tree_sum(lid.x, acc);
+if (lid.x == 0u) {
+let m = x1[0];
+var res = 0.0;
+if (m > 0.0) {
+let mean = total / pf(1u);
+let loss_kind = pw(2u);
+if (loss_kind == 0u) {
+let s = 2.0 * m;
+res = s * (s * mean);
+} else if (loss_kind == 1u) {
+res = (2.0 * mean) * m;
+} else {
+let delta = pf(3u);
+if (0.5 * delta >= m) {
+let s = 2.0 * m;
+res = s * (s * mean);
+} else if (delta <= 1.0) {
+res = ((2.0 * delta) * mean) * m;
+} else {
+res = ((2.0 * mean) * m) * delta;
+}
+}
+}
+report(res);
+y0[0] = res;
 }
 }

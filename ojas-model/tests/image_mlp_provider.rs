@@ -157,7 +157,7 @@ fn run<B: Backend>(
 ) -> TrainResult {
     train(
         provider,
-        &mut ClassificationObjective::new(),
+        &mut ClassificationObjective::new().with_shard_digest("a".repeat(64)),
         EpochBatches::new(set, sampler_config(), 0)
             .unwrap()
             .take(batches),
@@ -269,7 +269,7 @@ fn two_epochs_checkpointing_every_step_cross_the_boundary() {
     let mut p = ImageMlpProvider::open(cpu(), spec()).unwrap();
     let r = train_epochs(
         &mut p,
-        &mut ClassificationObjective::new(),
+        &mut ClassificationObjective::new().with_shard_digest("a".repeat(64)),
         |epoch| {
             Ok(EpochSource {
                 batches: EpochBatches::new(&set, sampler_config(), epoch)?,
