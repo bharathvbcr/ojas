@@ -244,18 +244,19 @@ const KERNELS: &[&str] = &[
     "ojas_acc_check",
     "ojas_acc_apply",
     "ojas_kv_write",
-    "ojas_kv_write_typed",
+    "kv_write_typed",
     "ojas_lce_stats",
     "ojas_lce_loss",
     "ojas_lce_grad",
     "ojas_add_into",
     "ojas_cached_attn",
-    "ojas_cached_attn_typed",
+    "kv_cached_attn_typed",
     "ojas_cached_attn_merge",
-    "ojas_paged_kv_check",
-    "ojas_paged_kv_write",
-    "ojas_paged_kv_copy_blocks",
-    "ojas_paged_attn",
+    "kv_paged_check",
+    "kv_paged_write",
+    "kv_paged_copy_blocks",
+    "kv_paged_attn",
+    "kv_paged_attn_merge",
     "ojas_permute",
     "ojas_permute_runs",
     "ojas_permute_tile",
@@ -265,7 +266,7 @@ const KERNELS: &[&str] = &[
     "ojas_round_bf16",
     "ojas_bf16_to_f32",
     "ojas_check_finite_bf16",
-    "ojas_check_finite_fp8",
+    "kv_check_finite_fp8",
     "ojas_f32_to_bf16",
     "ojas_silu_fwd",
     "ojas_silu_bwd",
@@ -1899,7 +1900,7 @@ impl Worker {
                 });
             }
             KvDtype::Bf16 => "ojas_check_finite_bf16",
-            KvDtype::Fp8E4M3 => "ojas_check_finite_fp8",
+            KvDtype::Fp8E4M3 => "kv_check_finite_fp8",
         };
         self.k1(kernel, v.n.div_ceil(CHECK_PER_THREAD), |b| {
             set_gpu_buf_offset(b, &v.buf, v.base, 0);
@@ -7963,7 +7964,7 @@ impl Worker {
     }
 
     /// One threadgroup of [`CA_THREADS`] per (query, head) and batch; the
-    /// finite checks are inside `ojas_cached_attn` / `ojas_cached_attn_typed`.
+    /// finite checks are inside `ojas_cached_attn` / tessl's `kv_cached_attn_typed`.
     fn cached_attn(
         &mut self,
         q: Arg,
@@ -8036,7 +8037,7 @@ impl Worker {
             let (kv, vv) = (self.typed_view(k, kv_dtype)?, self.typed_view(v, kv_dtype)?);
             let (k_first, v_first) = (u32_of(kv.first)?, u32_of(vv.first)?);
             self.ktg(
-                "ojas_cached_attn_typed",
+                "kv_cached_attn_typed",
                 groups * splits as usize,
                 batch as usize,
                 CA_THREADS,
@@ -8065,24 +8066,23 @@ impl Worker {
             )?;
         }
         if splits > 1 {
-            self.ktg(
-                "ojas_cached_attn_merge",
-                groups,
-                batch as usize,
-                d as usize,
-                |b| {
-                    bind(b, &part, 0);
-                    bind(b, &out, 1);
-                    bind_st(b, &st, 2);
-                    set_u32(b, d, 3);
-                    set_u32(b, splits_flag, 4);
-                },
-            )?;
+            let merge_kernel = if kv_dtype == KvDtype::F32 {
+                "ojas_cached_attn_merge"
+            } else {
+                "kv_paged_attn_merge"
+            };
+            self.ktg(merge_kernel, groups, batch as usize, d as usize, |b| {
+                bind(b, &part, 0);
+                bind(b, &out, 1);
+                bind_st(b, &st, 2);
+                set_u32(b, d, 3);
+                set_u32(b, splits_flag, 4);
+            })?;
         }
         Ok(self.keep(vec![out]))
     }
 
-    /// Check `src`, then `ojas_kv_write` / `ojas_kv_write_typed` copies it in
+    /// Check `src`, then `ojas_kv_write` / tessl's `kv_write_typed` copies it in
     /// only if it was finite.
     #[allow(clippy::too_many_arguments)]
     fn kv_write(
@@ -8141,7 +8141,7 @@ impl Worker {
         }
         let (n, cache_first, src_first) = (u32_of(sv.n)?, u32_of(cv.first)?, u32_of(sv.first)?);
         self.check_typed(&st, &sv, ST_IN)?;
-        self.k1("ojas_kv_write_typed", sv.n, |b| {
+        self.k1("kv_write_typed", sv.n, |b| {
             set_gpu_buf_offset(b, &sv.buf, sv.base, 0);
             set_gpu_buf_offset(b, &cv.buf, cv.base, 1);
             bind_st(b, &st, 2);
@@ -8190,18 +8190,14 @@ impl Worker {
         let st = self.status(OP)?;
         self.check_typed(&st, &sv, ST_IN)?;
         if check_slots {
-            self.k1(
-                "ojas_paged_kv_check",
-                smv.n.div_ceil(CHECK_PER_THREAD),
-                |b| {
-                    bind(b, &smv, 0);
-                    bind_st(b, &st, 1);
-                    set_u32(b, num_tokens, 2);
-                    set_u32(b, total_slots, 3);
-                },
-            )?;
+            self.k1("kv_paged_check", smv.n.div_ceil(CHECK_PER_THREAD), |b| {
+                bind(b, &smv, 0);
+                bind_st(b, &st, 1);
+                set_u32(b, num_tokens, 2);
+                set_u32(b, total_slots, 3);
+            })?;
         }
-        self.k1("ojas_paged_kv_write", sv.n, |b| {
+        self.k1("kv_paged_write", sv.n, |b| {
             set_gpu_buf_offset(b, &sv.buf, sv.base, 0);
             bind(b, &smv, 1);
             set_gpu_buf_offset(b, &pv.buf, pv.base, 2);
@@ -8241,7 +8237,7 @@ impl Worker {
         let total_elems_usize = num_pairs as usize * block_elems as usize;
         let total_elems = u32_of(total_elems_usize)?;
         let pool_first = u32_of(pv.first)?;
-        self.k1("ojas_paged_kv_copy_blocks", total_elems_usize, |b| {
+        self.k1("kv_paged_copy_blocks", total_elems_usize, |b| {
             bind(b, &bmv, 0);
             set_gpu_buf_offset(b, &pv.buf, pv.base, 1);
             set_u32(b, total_elems, 2);
@@ -8254,7 +8250,7 @@ impl Worker {
     }
 
     /// Native paged attention with on-device bounds/finiteness checks and
-    /// split-KV merge via `ojas_cached_attn_merge`.
+    /// split-KV merge via tessl's `kv_paged_attn_merge`.
     #[allow(clippy::too_many_arguments)]
     fn paged_attn(
         &mut self,
@@ -8297,39 +8293,33 @@ impl Worker {
         let splits_u32 = u32_of(splits_usize)?;
         let splits_flag = splits_u32 | if self.bf16_accum() { 0x8000_0000 } else { 0 };
         let (k_first, v_first) = (u32_of(kv.first)?, u32_of(vv.first)?);
-        self.ktg(
-            "ojas_paged_attn",
-            groups * splits_usize,
-            1,
-            CA_THREADS,
-            |b| {
-                bind(b, &qv, 0);
-                set_gpu_buf_offset(b, &kv.buf, kv.base, 1);
-                set_gpu_buf_offset(b, &vv.buf, vv.base, 2);
-                bind(b, &btv, 3);
-                bind(b, &clv, 4);
-                bind(b, &qov, 5);
-                bind(b, &out, 6);
-                bind_st(b, &st, 7);
-                set_u32(b, total_q, 8);
-                set_u32(b, num_seqs, 9);
-                set_u32(b, max_blocks_per_seq, 10);
-                set_u32(b, num_blocks, 11);
-                set_u32(b, block_size, 12);
-                set_u32(b, heads, 13);
-                set_u32(b, kv_heads, 14);
-                set_u32(b, d, 15);
-                set_f32(b, scale, 16);
-                set_u32(b, splits_flag, 17);
-                bind(b, &part, 18);
-                set_u32(b, window, 19);
-                set_u32(b, kv_dtype.tag(), 20);
-                set_u32(b, k_first, 21);
-                set_u32(b, v_first, 22);
-            },
-        )?;
+        self.ktg("kv_paged_attn", groups * splits_usize, 1, CA_THREADS, |b| {
+            bind(b, &qv, 0);
+            set_gpu_buf_offset(b, &kv.buf, kv.base, 1);
+            set_gpu_buf_offset(b, &vv.buf, vv.base, 2);
+            bind(b, &btv, 3);
+            bind(b, &clv, 4);
+            bind(b, &qov, 5);
+            bind(b, &out, 6);
+            bind_st(b, &st, 7);
+            set_u32(b, total_q, 8);
+            set_u32(b, num_seqs, 9);
+            set_u32(b, max_blocks_per_seq, 10);
+            set_u32(b, num_blocks, 11);
+            set_u32(b, block_size, 12);
+            set_u32(b, heads, 13);
+            set_u32(b, kv_heads, 14);
+            set_u32(b, d, 15);
+            set_f32(b, scale, 16);
+            set_u32(b, splits_flag, 17);
+            bind(b, &part, 18);
+            set_u32(b, window, 19);
+            set_u32(b, kv_dtype.tag(), 20);
+            set_u32(b, k_first, 21);
+            set_u32(b, v_first, 22);
+        })?;
         if splits_usize > 1 {
-            self.ktg("ojas_cached_attn_merge", groups, 1, d as usize, |b| {
+            self.ktg("kv_paged_attn_merge", groups, 1, d as usize, |b| {
                 bind(b, &part, 0);
                 bind(b, &out, 1);
                 bind_st(b, &st, 2);

@@ -69,7 +69,7 @@ bin release_check 14
 bin safetensors 12
 bin timesfm3_host 7
 bin timesfm3_forecast_host 10
-bin shader_index_arithmetic 38
+bin shader_index_arithmetic 39
 # Runs go/engine/strip_bitcode.sh on archives built with clang -fembed-bitcode (needs Xcode's clang, ld, otool, libtool).
 bin strip_bitcode_script 9
 bin icb_flag_env 4

@@ -28,6 +28,7 @@ const SOFTCAP_SAMPLE: &str = include_str!("../kernels/softcap_sample.metal");
 const SIMD_GEMM: &str = include_str!("../kernels/matmul_simdgroup.metal");
 const UTILS: &str = include_str!("../kernels/utils.metal");
 const KV_STORE: &str = include_str!("../kernels/kv_store.metal");
+const PAGED_KV: &str = include_str!("../kernels/paged_kv.metal");
 const QKV_ROPE: &str = include_str!("../kernels/rms_qkv_rope.metal");
 const ATTN_DECODE: &str = include_str!("../kernels/flash_attn_decode.metal");
 const ATTN_ROWS: &str = include_str!("../kernels/flash_attn_rows.metal");
@@ -105,6 +106,7 @@ const INSPECTED_KERNELS: &[&str] = &[
     "kv_store.metal",
     "matmul_simdgroup.metal",
     "mtl_tensor.metal",
+    "paged_kv.metal",
     "qwen35_attn.metal",
     "qwen35_adamw.metal",
     "qwen35_attn_bwd.metal",
@@ -2145,5 +2147,56 @@ fn the_doc_scan_accepts_every_real_doc_and_ignores_test_attributes_in_literals()
         docs_of_fn("/// one\n/// two\n#[test]\npub fn x(){}", "x"),
         "one\ntwo",
         "docs_of_fn joins the doc lines above the attributes"
+    );
+}
+
+/// Typed and paged KV kernels (`paged_kv.metal`) widen every multi-dimensional
+/// pool, cache, block-table, and split-partial index to 64 bits before multiplying.
+#[test]
+fn paged_kv_offsets_are_widened() {
+    require(
+        PAGED_KV,
+        "const ulong dst_idx = (ulong)b * cap_span + (ulong)slot * row + (ulong)(r - t * row);",
+        "kv_write_typed cache index",
+    );
+    require(
+        PAGED_KV,
+        "const ulong dst_idx = (ulong)slot * row + (ulong)col;",
+        "kv_paged_write pool index",
+    );
+    require(
+        PAGED_KV,
+        "const ulong src_idx = (ulong)src_blk * block_elems + (ulong)off;",
+        "kv_paged_copy_blocks src index",
+    );
+    require(
+        PAGED_KV,
+        "const ulong dst_idx = (ulong)dst_blk * block_elems + (ulong)off;",
+        "kv_paged_copy_blocks dst index",
+    );
+    require(
+        PAGED_KV,
+        "const ulong kb = (((ulong)phys_blk * block_size + blk_off) * kv_heads + kh) * d;",
+        "kv_paged_attn pool index",
+    );
+    require(
+        PAGED_KV,
+        "const ulong pb = ((ulong)row * splits + split) * (d + 2u);",
+        "kv_paged_attn split partial index",
+    );
+    require(
+        PAGED_KV,
+        "const ulong at = pb + (ulong)s * (d + 2u);",
+        "kv_paged_attn_merge split stride",
+    );
+    forbid(
+        PAGED_KV,
+        "const uint dst_idx = slot * row",
+        "kv_paged_write narrow pool index",
+    );
+    forbid(
+        PAGED_KV,
+        "const uint src_idx = src_blk * block_elems",
+        "kv_paged_copy_blocks narrow src index",
     );
 }
