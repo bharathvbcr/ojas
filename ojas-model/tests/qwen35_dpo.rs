@@ -768,3 +768,133 @@ fn activation_checkpoint_blocks_matches_off_under_dpo_trainer() {
     }
     assert_eq!(w_off, w_blk);
 }
+#[test]
+fn qwen35_device_dpo_zero_per_pair_sync_and_download() {
+    use ojas_core::{
+        forward_backend_methods, BackendCore, BackendFloat, BackendInt, BackendModule,
+        BackendOptim, OjasError,
+    };
+    use ojas_train::lappi::step::PreferencePairJob;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+
+    struct SyncCountingCpu {
+        inner: CpuBackend,
+        syncs: Arc<AtomicUsize>,
+        downloads: Arc<AtomicUsize>,
+    }
+
+    macro_rules! all_but_sync_and_download {
+        (sync, { $($item:tt)* }) => {};
+        (download, { $($item:tt)* }) => {};
+        ($name:ident, { $($item:tt)* }) => {
+            $($item)*
+        };
+    }
+
+    impl BackendCore for SyncCountingCpu {
+        ojas_core::with_backend_methods!(
+            forward_backend_methods,
+            { self, self.inner, none, all_but_sync_and_download, core }
+        );
+
+        fn download(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+            self.downloads.fetch_add(1, Ordering::SeqCst);
+            self.inner.download(tensor)
+        }
+
+        fn sync(&self) -> Result<(), OjasError> {
+            self.syncs.fetch_add(1, Ordering::SeqCst);
+            self.inner.sync()
+        }
+    }
+
+    impl BackendFloat for SyncCountingCpu {
+        ojas_core::with_backend_methods!(
+            forward_backend_methods,
+            { self, self.inner, none, all_but_sync_and_download, float }
+        );
+    }
+
+    impl BackendInt for SyncCountingCpu {
+        ojas_core::with_backend_methods!(
+            forward_backend_methods,
+            { self, self.inner, none, all_but_sync_and_download, int }
+        );
+    }
+
+    impl BackendModule for SyncCountingCpu {
+        ojas_core::with_backend_methods!(
+            forward_backend_methods,
+            { self, self.inner, none, all_but_sync_and_download, module }
+        );
+    }
+
+    impl BackendOptim for SyncCountingCpu {
+        ojas_core::with_backend_methods!(
+            forward_backend_methods,
+            { self, self.inner, none, all_but_sync_and_download, optim }
+        );
+    }
+
+    let syncs = Arc::new(AtomicUsize::new(0));
+    let downloads = Arc::new(AtomicUsize::new(0));
+    let backend = SyncCountingCpu {
+        inner: exact_cpu(),
+        syncs: Arc::clone(&syncs),
+        downloads: Arc::clone(&downloads),
+    };
+    let mut provider = TapeStepProvider::open_lora(
+        backend,
+        DeviceHooks::default(),
+        open_config(16),
+        LoraInit {
+            config: config(),
+            targets: targets(),
+            adapters: fixture_sites(&lora_file(), true),
+        },
+    )
+    .unwrap();
+    assert!(provider.supports_device_dpo());
+
+    let pairs = sample_pairs();
+    syncs.store(0, Ordering::SeqCst);
+    downloads.store(0, Ordering::SeqCst);
+
+    for (idx, pair) in pairs.iter().enumerate() {
+        let mut pos_c = Vec::new();
+        let mut pos_r = Vec::new();
+        let job = PreferencePairJob {
+            chosen: completion_job(&pair.chosen, pair.prompt_len, &mut pos_c, 0.0),
+            rejected: completion_job(&pair.rejected, pair.prompt_len, &mut pos_r, 0.0),
+            beta: 0.1,
+            accum: pairs.len(),
+            cached_ref_logps: None,
+        };
+        let mode = if idx == 0 {
+            BankMode::Overwrite
+        } else {
+            BankMode::Add
+        };
+        provider.accumulate_preference_pair(&job, mode).unwrap();
+    }
+
+    assert_eq!(
+        syncs.load(Ordering::SeqCst),
+        0,
+        "qwen35 accumulate_preference_pair must perform zero backend.sync() calls per pair"
+    );
+    assert_eq!(
+        downloads.load(Ordering::SeqCst),
+        0,
+        "qwen35 accumulate_preference_pair must perform zero backend.download() calls per pair"
+    );
+
+    let reports = provider.finish_preference_step().unwrap();
+    assert_eq!(reports.len(), pairs.len());
+    assert_eq!(
+        syncs.load(Ordering::SeqCst),
+        1,
+        "qwen35 finish_preference_step must perform exactly one deferred sync"
+    );
+}

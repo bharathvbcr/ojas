@@ -5,7 +5,11 @@
 //! code path and produce bit-identical outputs under `Numerics::Exact` CPU.
 //! Every parameter and RoPE cache tensor is charged to an explicit [`Budget`].
 
-use ojas_core::{BackendCore, Budget, DType, OjasError, Tensor};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use ojas_core::step::AdapterMode;
+use ojas_core::{rope_tables_1d, BackendCore, Budget, DType, OjasError, RopeScaling, Tensor};
 
 use crate::exec::Executor;
 use crate::layers::{Embedding, Linear, RmsNorm};
@@ -31,6 +35,7 @@ pub struct RotaryEmbedding {
     head_dim: usize,
     max_seq_len: usize,
     rope_theta: f64,
+    rope_scaling: RopeScaling,
 }
 
 impl RotaryEmbedding {
@@ -42,6 +47,24 @@ impl RotaryEmbedding {
         head_dim: usize,
         max_seq_len: usize,
         rope_theta: f64,
+        budget: &Budget,
+    ) -> Result<Self, OjasError> {
+        Self::new_with_scaling(
+            head_dim,
+            max_seq_len,
+            rope_theta,
+            RopeScaling::Default,
+            budget,
+        )
+    }
+
+    /// Build deterministic `cos` and `sin` tables for positions `0..max_seq_len`
+    /// under the specified [`RopeScaling`] mode.
+    pub fn new_with_scaling(
+        head_dim: usize,
+        max_seq_len: usize,
+        rope_theta: f64,
+        rope_scaling: RopeScaling,
         budget: &Budget,
     ) -> Result<Self, OjasError> {
         const OP: &str = "RotaryEmbedding::new";
@@ -63,12 +86,31 @@ impl RotaryEmbedding {
                 detail: format!("rope_theta ({rope_theta}) must be finite and > 0"),
             });
         }
+        rope_scaling.validate(OP)?;
         let n = max_seq_len
             .checked_mul(head_dim)
             .ok_or_else(|| OjasError::OutOfRange {
                 op: OP,
                 detail: format!("RoPE table size {max_seq_len} * {head_dim} overflows usize"),
             })?;
+
+        if rope_scaling != RopeScaling::Default {
+            let max_u32 = u32::try_from(max_seq_len).map_err(|_| OjasError::OutOfRange {
+                op: OP,
+                detail: format!("max_seq_len ({max_seq_len}) exceeds u32::MAX"),
+            })?;
+            let positions: Vec<u32> = (0..max_u32).collect();
+            let (cos_t, sin_t) =
+                rope_tables_1d(&positions, head_dim, rope_theta, rope_scaling, budget)?;
+            return Ok(Self {
+                cos: cos_t,
+                sin: sin_t,
+                head_dim,
+                max_seq_len,
+                rope_theta,
+                rope_scaling,
+            });
+        }
 
         let mut cos_t = Tensor::zeros(&[max_seq_len, head_dim], DType::F32, budget)?;
         let mut sin_t = Tensor::zeros(&[max_seq_len, head_dim], DType::F32, budget)?;
@@ -98,7 +140,13 @@ impl RotaryEmbedding {
             head_dim,
             max_seq_len,
             rope_theta,
+            rope_scaling,
         })
+    }
+
+    /// RoPE scaling configuration used to build this table.
+    pub fn rope_scaling(&self) -> RopeScaling {
+        self.rope_scaling
     }
 
     /// Head dimension (`D`) of this rotary table.
@@ -641,9 +689,8 @@ impl SwiGluMlp {
 impl Module for SwiGluMlp {
     fn forward<E: Executor>(&self, exec: &mut E, input: E::Value) -> Result<E::Value, OjasError> {
         let gate = self.gate_proj.forward(exec, input.clone())?;
-        let gate = exec.silu(&gate)?;
         let up = self.up_proj.forward(exec, input)?;
-        let hidden = exec.mul(&gate, &up)?;
+        let hidden = exec.swiglu(&gate, &up)?;
         self.down_proj.forward(exec, hidden)
     }
 }
@@ -855,6 +902,8 @@ pub struct DenseCausalLmConfig {
     pub rms_norm_eps: f32,
     /// RoPE base frequency (`rope_theta`).
     pub rope_theta: f64,
+    /// RoPE frequency/position scaling configuration (`rope_scaling`).
+    pub rope_scaling: RopeScaling,
     /// Optional causal sliding window (`sliding_window`).
     pub sliding_window: Option<usize>,
     /// Whether Q, K, and V linear projections include additive bias terms.
@@ -900,6 +949,7 @@ impl DenseCausalLmConfig {
             max_position_embeddings,
             rms_norm_eps: 1e-6,
             rope_theta: 10_000.0,
+            rope_scaling: RopeScaling::Default,
             sliding_window: None,
             attention_bias: false,
             attention_output_bias: false,
@@ -942,6 +992,7 @@ impl DenseCausalLmConfig {
             max_position_embeddings,
             rms_norm_eps: 1e-6,
             rope_theta: 1_000_000.0,
+            rope_scaling: RopeScaling::Default,
             sliding_window: None,
             attention_bias: true,
             attention_output_bias: false,
@@ -980,6 +1031,7 @@ impl DenseCausalLmConfig {
             max_position_embeddings,
             rms_norm_eps: 1e-6,
             rope_theta: 1_000_000.0,
+            rope_scaling: RopeScaling::Default,
             sliding_window: None,
             attention_bias: false,
             attention_output_bias: false,
@@ -1022,6 +1074,7 @@ impl DenseCausalLmConfig {
             max_position_embeddings,
             rms_norm_eps: 1e-5,
             rope_theta: 10_000.0,
+            rope_scaling: RopeScaling::Default,
             sliding_window,
             attention_bias: false,
             attention_output_bias: false,
@@ -1102,6 +1155,7 @@ impl DenseCausalLmConfig {
                 detail: format!("rope_theta ({}) must be finite and > 0", self.rope_theta),
             });
         }
+        self.rope_scaling.validate(OP)?;
         if self.sliding_window == Some(0) {
             return Err(OjasError::Shape {
                 op: OP,
@@ -1131,6 +1185,120 @@ fn checked_default_head_dim(
     Ok(hidden_size / num_attention_heads)
 }
 
+/// Which linear projections in each [`TransformerBlock`] receive LoRA adapters
+/// when [`DenseCausalLm::attach_lora`] is called.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DenseLoraTargets {
+    /// Query projection (`self_attn.q_proj`).
+    pub q_proj: bool,
+    /// Key projection (`self_attn.k_proj`).
+    pub k_proj: bool,
+    /// Value projection (`self_attn.v_proj`).
+    pub v_proj: bool,
+    /// Output projection (`self_attn.o_proj`).
+    pub o_proj: bool,
+    /// SwiGLU gate projection (`mlp.gate_proj`).
+    pub gate_proj: bool,
+    /// SwiGLU up projection (`mlp.up_proj`).
+    pub up_proj: bool,
+    /// SwiGLU down projection (`mlp.down_proj`).
+    pub down_proj: bool,
+}
+
+impl DenseLoraTargets {
+    /// Target all seven attention and MLP projections in every layer.
+    pub const fn all() -> Self {
+        Self {
+            q_proj: true,
+            k_proj: true,
+            v_proj: true,
+            o_proj: true,
+            gate_proj: true,
+            up_proj: true,
+            down_proj: true,
+        }
+    }
+
+    /// Target only the four attention projections (`q_proj`, `k_proj`, `v_proj`, `o_proj`).
+    pub const fn attention_only() -> Self {
+        Self {
+            q_proj: true,
+            k_proj: true,
+            v_proj: true,
+            o_proj: true,
+            gate_proj: false,
+            up_proj: false,
+            down_proj: false,
+        }
+    }
+
+    /// Returns `true` if at least one projection is selected.
+    pub const fn any_enabled(self) -> bool {
+        self.q_proj
+            || self.k_proj
+            || self.v_proj
+            || self.o_proj
+            || self.gate_proj
+            || self.up_proj
+            || self.down_proj
+    }
+}
+
+impl Default for DenseLoraTargets {
+    fn default() -> Self {
+        Self::all()
+    }
+}
+
+/// Configuration for attaching LoRA adapters to a [`DenseCausalLm`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DenseLoraConfig {
+    /// Adapter rank (`>= 1`).
+    pub rank: usize,
+    /// Adapter scaling numerator (`alpha > 0`, effective scale `alpha / rank`).
+    pub alpha: f32,
+    /// Which linear projections receive adapters.
+    pub targets: DenseLoraTargets,
+    /// Deterministic seed for LoRA `A` weight initialization.
+    pub seed: u64,
+}
+
+impl DenseLoraConfig {
+    /// Create a LoRA configuration targeting all seven attention and MLP projections.
+    pub const fn new(rank: usize, alpha: f32, seed: u64) -> Self {
+        Self {
+            rank,
+            alpha,
+            targets: DenseLoraTargets::all(),
+            seed,
+        }
+    }
+
+    /// Validate rank, alpha, and target selection.
+    pub fn validate(&self) -> Result<(), OjasError> {
+        const OP: &str = "DenseLoraConfig::validate";
+        if self.rank == 0 {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: "LoRA rank must be > 0".to_string(),
+            });
+        }
+        if !(self.alpha.is_finite() && self.alpha > 0.0) {
+            return Err(OjasError::OutOfRange {
+                op: OP,
+                detail: format!("LoRA alpha ({}) must be finite and > 0", self.alpha),
+            });
+        }
+        if !self.targets.any_enabled() {
+            return Err(OjasError::OutOfRange {
+                op: OP,
+                detail: "at least one LoRA target projection must be enabled".to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Standard dense causal Transformer language model (Llama, Qwen2, Mistral).
 ///
 /// Registers parameters in [`ParamStore`] using canonical Hugging Face names:
@@ -1156,6 +1324,8 @@ pub struct DenseCausalLm {
     pub norm: RmsNorm,
     /// Untied LM head projection (`lm_head`), or `None` when tied to `embed_tokens`.
     pub lm_head: Option<Linear>,
+    adapter_enabled: Arc<AtomicBool>,
+    has_lora: bool,
 }
 
 impl DenseCausalLm {
@@ -1169,10 +1339,11 @@ impl DenseCausalLm {
         store: &mut ParamStore,
     ) -> Result<Self, OjasError> {
         config.validate()?;
-        let rope = RotaryEmbedding::new(
+        let rope = RotaryEmbedding::new_with_scaling(
             config.head_dim,
             config.max_position_embeddings,
             config.rope_theta,
+            config.rope_scaling,
             budget,
         )?;
         let embed_tokens = Embedding::new(
@@ -1230,12 +1401,143 @@ impl DenseCausalLm {
             layers,
             norm,
             lm_head,
+            adapter_enabled: Arc::new(AtomicBool::new(true)),
+            has_lora: false,
         })
     }
 
     /// Model configuration.
     pub fn config(&self) -> &DenseCausalLmConfig {
         &self.config
+    }
+
+    /// Returns `true` if LoRA adapters have been attached via [`Self::attach_lora`].
+    pub fn has_lora(&self) -> bool {
+        self.has_lora
+    }
+
+    /// Current [`AdapterMode`] controlling whether attached LoRA branches run.
+    pub fn adapter_mode(&self) -> AdapterMode {
+        if self.adapter_enabled.load(Ordering::Relaxed) {
+            AdapterMode::Enabled
+        } else {
+            AdapterMode::Disabled
+        }
+    }
+
+    /// Toggle all attached LoRA adapters between [`AdapterMode::Enabled`] and
+    /// [`AdapterMode::Disabled`] without cloning frozen base weights.
+    pub fn set_adapter_mode(&self, mode: AdapterMode) {
+        self.adapter_enabled
+            .store(matches!(mode, AdapterMode::Enabled), Ordering::Relaxed);
+    }
+
+    /// Attach LoRA adapters to the selected linear projections in every
+    /// [`TransformerBlock`], freezing all existing base parameters in `store`
+    /// without cloning any base weight buffers.
+    pub fn attach_lora(
+        &mut self,
+        cfg: &DenseLoraConfig,
+        budget: &Budget,
+        store: &mut ParamStore,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "DenseCausalLm::attach_lora";
+        cfg.validate()?;
+        if self.has_lora {
+            return Err(OjasError::OutOfRange {
+                op: OP,
+                detail: "LoRA adapters are already attached to this DenseCausalLm".to_string(),
+            });
+        }
+        // Freeze every existing base parameter in place (zero base-weight cloning).
+        for param in store.all() {
+            param.set_requires_grad(false);
+        }
+        let targets = cfg.targets;
+        for (i, layer) in self.layers.iter_mut().enumerate() {
+            let attn_prefix = format!("model.layers.{i}.self_attn");
+            if targets.q_proj {
+                layer.self_attn.q_proj.attach_lora(
+                    &format!("{attn_prefix}.q_proj"),
+                    cfg.rank,
+                    cfg.alpha,
+                    cfg.seed,
+                    self.adapter_enabled.clone(),
+                    budget,
+                    store,
+                )?;
+            }
+            if targets.k_proj {
+                layer.self_attn.k_proj.attach_lora(
+                    &format!("{attn_prefix}.k_proj"),
+                    cfg.rank,
+                    cfg.alpha,
+                    cfg.seed,
+                    self.adapter_enabled.clone(),
+                    budget,
+                    store,
+                )?;
+            }
+            if targets.v_proj {
+                layer.self_attn.v_proj.attach_lora(
+                    &format!("{attn_prefix}.v_proj"),
+                    cfg.rank,
+                    cfg.alpha,
+                    cfg.seed,
+                    self.adapter_enabled.clone(),
+                    budget,
+                    store,
+                )?;
+            }
+            if targets.o_proj {
+                layer.self_attn.o_proj.attach_lora(
+                    &format!("{attn_prefix}.o_proj"),
+                    cfg.rank,
+                    cfg.alpha,
+                    cfg.seed,
+                    self.adapter_enabled.clone(),
+                    budget,
+                    store,
+                )?;
+            }
+            let mlp_prefix = format!("model.layers.{i}.mlp");
+            if targets.gate_proj {
+                layer.mlp.gate_proj.attach_lora(
+                    &format!("{mlp_prefix}.gate_proj"),
+                    cfg.rank,
+                    cfg.alpha,
+                    cfg.seed,
+                    self.adapter_enabled.clone(),
+                    budget,
+                    store,
+                )?;
+            }
+            if targets.up_proj {
+                layer.mlp.up_proj.attach_lora(
+                    &format!("{mlp_prefix}.up_proj"),
+                    cfg.rank,
+                    cfg.alpha,
+                    cfg.seed,
+                    self.adapter_enabled.clone(),
+                    budget,
+                    store,
+                )?;
+            }
+            if targets.down_proj {
+                layer.mlp.down_proj.attach_lora(
+                    &format!("{mlp_prefix}.down_proj"),
+                    cfg.rank,
+                    cfg.alpha,
+                    cfg.seed,
+                    self.adapter_enabled.clone(),
+                    budget,
+                    store,
+                )?;
+            }
+        }
+        self.has_lora = true;
+        self.set_adapter_mode(AdapterMode::Enabled);
+        Ok(())
     }
 
     /// Run token embedding, all [`TransformerBlock`] layers, and final
@@ -1277,6 +1579,21 @@ impl DenseCausalLm {
         self.norm.forward(exec, h)
     }
 
+    /// Project final normed hidden states `h` (`[..., hidden_size]`) through the
+    /// LM head (or tied `embed_tokens.weight`) to `[..., vocab_size]` logits.
+    pub fn forward_logits_from_hidden<E: Executor>(
+        &self,
+        exec: &mut E,
+        h: E::Value,
+    ) -> Result<E::Value, OjasError> {
+        if let Some(ref head) = self.lm_head {
+            head.forward(exec, h)
+        } else {
+            let emb_w = exec.param(&self.embed_tokens.weight)?;
+            exec.linear(&h, &emb_w)
+        }
+    }
+
     /// Run the full causal language model forward pass, returning `[B, T, vocab_size]` logits.
     pub fn forward_logits<E: Executor>(
         &self,
@@ -1284,12 +1601,7 @@ impl DenseCausalLm {
         input_ids: &Tensor,
     ) -> Result<E::Value, OjasError> {
         let h = self.forward_hidden(exec, input_ids)?;
-        if let Some(ref head) = self.lm_head {
-            head.forward(exec, h)
-        } else {
-            let emb_w = exec.param(&self.embed_tokens.weight)?;
-            exec.linear(&h, &emb_w)
-        }
+        self.forward_logits_from_hidden(exec, h)
     }
 
     /// Run [`Self::forward_logits`] and compute mean cross-entropy loss against
