@@ -510,7 +510,7 @@ fn run_lora(
 <tr><td><code>DeviceDecoder::greedy_decode</code>, <code>generate</code></td><td><code>ojas-infer/src/device.rs:343</code>, <code>:370</code></td></tr>
 <tr><td><code>SamplingConfig</code>, <code>GenerateConfig</code>, <code>sample_token</code></td><td><code>ojas-infer/src/sample.rs:37</code>, <code>:79</code>, <code>:89</code></td></tr>
 </tbody></table></div>
-<p>Self-contained decoding and sampling (verified by <code>cargo test -p ojas --test facade</code>, see also <code>ojas-infer/tests/sampling.rs:307-323</code>):</p>
+<p>Self-contained decoding and sampling (verified by <code>cargo test -p ojas-ml --test facade</code>, see also <code>ojas-infer/tests/sampling.rs:307-323</code>):</p>
 <div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas::infer::{CpuGpt, GenerateConfig, KvCache, SamplingConfig};
 use ojas::prelude::*;
 

@@ -1,7 +1,7 @@
 //! Quickstart example demonstrating the `ojas` facade crate and unified prelude.
 //!
 //! ```text
-//! cargo run -p ojas --example quickstart
+//! cargo run -p ojas-ml --example quickstart
 //! ```
 
 #![deny(unused_imports)]
