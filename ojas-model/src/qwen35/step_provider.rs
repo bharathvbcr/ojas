@@ -2522,9 +2522,11 @@ impl<B: Backend> TapeStepProvider<B> {
             hidden_at: &last,
         };
         check_config_limits(&self.spec, &job)?;
-        preflight::dry_run(
+        preflight::dry_run_with_cap(
             &self.backend,
             i64::try_from(bucket).unwrap_or(i64::MAX),
+            cap_bytes,
+            external_live_bytes,
             |budget| {
                 let scratch = rebind(&self.backend, budget.clone());
                 let mut zero = |_: &[u32], h: &[f32]| -> Result<Vec<f32>, StepError> {
@@ -3348,5 +3350,160 @@ impl<B: Backend> StepProvider for TapeStepProvider<B> {
         self.step = ckpt.step;
         self.bank.clear();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::preflight::{Calibration, Point};
+    use crate::qwen35::hf_tensors;
+    use crate::qwen35::spec::{Qwen35Mixer, Qwen35Spec};
+    use ojas_core::Budget;
+    use ojas_cpu::CpuBackend;
+    use ojas_io::sha256::open_sha256_hex;
+    use ojas_io::{write_safetensors, StDtype, TensorOut};
+
+    fn tiny_spec() -> Qwen35Spec {
+        Qwen35Spec {
+            vocab: 32,
+            hidden: 16,
+            intermediate: 32,
+            layers: vec![
+                Qwen35Mixer::GatedDeltaNet,
+                Qwen35Mixer::Attention,
+                Qwen35Mixer::GatedDeltaNet,
+                Qwen35Mixer::Attention,
+            ],
+            q_heads: 2,
+            kv_heads: 1,
+            head_dim: 8,
+            rotary_dim: 4,
+            rope_theta: 10_000.0,
+            gdn_heads: 2,
+            gdn_key_dim: 8,
+            gdn_value_dim: 8,
+            conv_width: 4,
+            eps: 1e-6,
+            max_positions: Some(64),
+            reserved_token_ids: Vec::new(),
+            attn_output_gate: true,
+            tie_word_embeddings: true,
+            zero_centered_rmsnorm: true,
+        }
+    }
+
+    fn write_tiny_base(spec: &Qwen35Spec, prefix: &str, path: &Path) -> BaseIdentity {
+        let mut owned: Vec<(String, Vec<u64>, Vec<u8>)> = Vec::new();
+        for t in hf_tensors(spec, prefix) {
+            let n: usize = t.shape.iter().product();
+            let shape: Vec<u64> = t.shape.iter().map(|&d| d as u64).collect();
+            let bytes: Vec<u8> = (0..n)
+                .flat_map(|i| (((i % 7) as f32 - 3.0) * 0.02_f32).to_le_bytes())
+                .collect();
+            owned.push((t.name, shape, bytes));
+        }
+        let outs: Vec<TensorOut<'_>> = owned
+            .iter()
+            .map(|(name, shape, data)| TensorOut {
+                name: name.as_str(),
+                dtype: StDtype::F32,
+                shape: shape.as_slice(),
+                data: data.as_slice(),
+            })
+            .collect();
+        write_safetensors(path, &outs, &[]).unwrap();
+        let (_, sha) = open_sha256_hex(path).unwrap();
+        BaseIdentity::single("model.safetensors".to_owned(), sha, None)
+    }
+
+    #[test]
+    fn preflight_enforces_effective_card_cap_during_dry_run_and_triggers_blocks_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "ojas-step-provider-card-cap-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let spec = tiny_spec();
+        let prefix = "model.language_model.";
+        let base_path = dir.join("model.safetensors");
+        let base_id = write_tiny_base(&spec, prefix, &base_path);
+
+        // Generous parent budget (1 GiB): without dry-run cap enforcement, a tighter
+        // effective card cap below parent.cap_bytes() would never trigger CapacityExceeded.
+        let parent_budget = Budget::new(1 << 30);
+        let backend = CpuBackend::new(parent_budget.clone());
+        let hooks = DeviceHooks {
+            rebind: Some(Box::new(|_be: &CpuBackend, child: Budget| {
+                CpuBackend::new(child)
+            })),
+            ..DeviceHooks::default()
+        };
+
+        let cfg = OpenConfig::new(spec, prefix.to_owned(), base_path, base_id, 16)
+            .with_activations(ActivationCheckpoint::Off);
+        let mut provider = TapeStepProvider::open_full(backend, hooks, cfg).unwrap();
+        let resident = parent_budget.live_bytes().unwrap();
+
+        // A permissive analytic calibration that admits under the tighter card cap so the
+        // dry run itself is the gate that distinguishes Off from Blocks.
+        let permissive_cal = Calibration::from_points(
+            "tiny",
+            resident,
+            &[
+                Point {
+                    tokens: 8,
+                    peak_bytes: resident + 1_024,
+                },
+                Point {
+                    tokens: 16,
+                    peak_bytes: resident + 2_048,
+                },
+            ],
+        )
+        .unwrap();
+
+        // Measure actual dry-run peak for Off vs Blocks under the generous parent cap.
+        let measured_peak = |p: &mut TapeStepProvider<CpuBackend>, act: ActivationCheckpoint| {
+            p.set_activations(act);
+            parent_budget.reset_peak();
+            p.preflight(&permissive_cal, 16, &[16], 1 << 30, 0).unwrap();
+            parent_budget.peak_bytes()
+        };
+        let off_peak = measured_peak(&mut provider, ActivationCheckpoint::Off);
+        let blocks_peak = measured_peak(&mut provider, ActivationCheckpoint::Blocks);
+        assert!(
+            off_peak > blocks_peak,
+            "Off peak ({off_peak}) must exceed Blocks peak ({blocks_peak})"
+        );
+
+        // Choose a card-limited effective cap strictly between Blocks and Off peaks,
+        // still far below parent_budget.cap_bytes() (1 GiB).
+        let card_cap = blocks_peak + (off_peak - blocks_peak) / 2;
+        assert!(card_cap < parent_budget.cap_bytes());
+
+        // Auto-style admission: try Off first -> dry run refuses against card_cap ->
+        // fall back to Blocks -> dry run succeeds under the same card_cap.
+        provider.set_activations(ActivationCheckpoint::Off);
+        let off_err = provider
+            .preflight(&permissive_cal, 16, &[16], card_cap, 0)
+            .unwrap_err();
+        let StepError::Contract(msg) = &off_err else {
+            panic!("expected Contract dry-run refusal under card_cap={card_cap}, got {off_err:?}");
+        };
+        assert!(
+            msg.contains("dry-run charge") && msg.contains(&card_cap.to_string()),
+            "expected dry-run refusal naming card_cap={card_cap}, got {msg}"
+        );
+
+        provider.set_activations(ActivationCheckpoint::Blocks);
+        provider
+            .preflight(&permissive_cal, 16, &[16], card_cap, 0)
+            .expect("Blocks fallback must pass dry run under card_cap");
+        assert_eq!(provider.activations(), ActivationCheckpoint::Blocks);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

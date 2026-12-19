@@ -497,9 +497,41 @@ pub fn dry_run<B, R>(
 where
     B: Backend + ?Sized,
 {
+    let cap_bytes = backend.budget().cap_bytes();
+    dry_run_with_cap(backend, widest_tokens, cap_bytes, 0, step_fn)
+}
+
+/// Like [`dry_run`], bounding the child [`Budget`] to the tighter of
+/// `backend.budget().cap_bytes()` and `cap_bytes.saturating_sub(external_live_bytes)`.
+///
+/// When that effective cap is below the parent budget's own cap (for example,
+/// a card-limited cap from `CardRoom::effective_cap()`), the child budget is
+/// capped at the remaining room `effective_cap.saturating_sub(parent_live)` so
+/// allocations above the effective cap fail with [`RefusalReason::DryRun`]
+/// rather than slipping past the parent budget.
+pub fn dry_run_with_cap<B, R>(
+    backend: &B,
+    widest_tokens: i64,
+    cap_bytes: u64,
+    external_live_bytes: u64,
+    step_fn: impl FnOnce(&Budget) -> Result<R, OjasError>,
+) -> Result<DryRun<R>, PreflightError>
+where
+    B: Backend + ?Sized,
+{
     let tokens = positive_tokens(widest_tokens)?;
     let parent = backend.budget();
-    let child = parent.child(parent.cap_bytes());
+    let effective_cap = parent
+        .cap_bytes()
+        .min(cap_bytes.saturating_sub(external_live_bytes));
+    let parent_live = parent.live_bytes().map_err(PreflightError::Step)?;
+    let bounded = effective_cap < parent.cap_bytes();
+    let child_cap = if bounded {
+        effective_cap.saturating_sub(parent_live)
+    } else {
+        parent.cap_bytes()
+    };
+    let child = parent.child(child_cap);
     match step_fn(&child) {
         Ok(value) => Ok(DryRun {
             value,
@@ -510,29 +542,44 @@ where
             cap,
             live,
             ..
-        }) => Err(PreflightError::Refused(PreflightRefusal {
-            tokens,
-            bucket: tokens,
-            estimated_bytes: live.saturating_add(requested),
-            cap_bytes: cap,
-            live_bytes: live,
-            reason: RefusalReason::DryRun,
-            extrapolated: false,
-            measured_peak_bytes: Some(child.peak_bytes()),
-        })),
+        }) => {
+            let (reported_cap, reported_live) = if bounded && cap == child_cap {
+                (effective_cap, parent_live.saturating_add(live))
+            } else {
+                (cap, live)
+            };
+            Err(PreflightError::Refused(PreflightRefusal {
+                tokens,
+                bucket: tokens,
+                estimated_bytes: reported_live.saturating_add(requested),
+                cap_bytes: reported_cap,
+                live_bytes: reported_live,
+                reason: RefusalReason::DryRun,
+                extrapolated: false,
+                measured_peak_bytes: Some(child.peak_bytes()),
+            }))
+        }
         Err(OjasError::OutOfRange {
             op: BUDGET_OVERFLOW_OP,
             ..
-        }) => Err(PreflightError::Refused(PreflightRefusal {
-            tokens,
-            bucket: tokens,
-            estimated_bytes: u64::MAX,
-            cap_bytes: child.cap_bytes(),
-            live_bytes: child.live_bytes().map_err(PreflightError::Step)?,
-            reason: RefusalReason::DryRun,
-            extrapolated: false,
-            measured_peak_bytes: Some(child.peak_bytes()),
-        })),
+        }) => {
+            let child_live = child.live_bytes().map_err(PreflightError::Step)?;
+            let (reported_cap, reported_live) = if bounded {
+                (effective_cap, parent_live.saturating_add(child_live))
+            } else {
+                (child.cap_bytes(), child_live)
+            };
+            Err(PreflightError::Refused(PreflightRefusal {
+                tokens,
+                bucket: tokens,
+                estimated_bytes: u64::MAX,
+                cap_bytes: reported_cap,
+                live_bytes: reported_live,
+                reason: RefusalReason::DryRun,
+                extrapolated: false,
+                measured_peak_bytes: Some(child.peak_bytes()),
+            }))
+        }
         Err(other) => Err(PreflightError::Step(other)),
     }
 }
@@ -619,5 +666,58 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dry_run_with_cap_refuses_when_allocations_exceed_tighter_cap() {
+        let backend = ojas_cpu::CpuBackend::new(Budget::new(10_000));
+        let err = dry_run_with_cap(&backend, 4_096, 1_000, 0, |budget| {
+            let _a = budget.try_reserve(600)?;
+            let _b = budget.try_reserve(600)?;
+            Ok::<(), OjasError>(())
+        })
+        .unwrap_err();
+        let PreflightError::Refused(r) = err else {
+            panic!("expected Refused, got {err:?}");
+        };
+        assert_eq!(r.reason, RefusalReason::DryRun);
+        assert_eq!(r.tokens, 4_096);
+        assert_eq!(r.bucket, 4_096);
+        assert_eq!(r.cap_bytes, 1_000);
+        assert_eq!(r.live_bytes, 600);
+        assert_eq!(r.estimated_bytes, 1_200);
+        assert_eq!(r.measured_peak_bytes, Some(600));
+        assert_eq!(backend.budget().live_bytes().unwrap(), 0);
+    }
+
+    #[test]
+    fn dry_run_with_cap_counts_parent_live_and_external_live_bytes() {
+        let backend = ojas_cpu::CpuBackend::new(Budget::new(10_000));
+        let _resident = backend.budget().try_reserve(500).unwrap();
+        // Caller cap 2_000 minus 300 external live => effective cap 1_700;
+        // parent already holds 500, leaving 1_200 for the dry run.
+        let ok = dry_run_with_cap(&backend, 4_096, 2_000, 300, |budget| {
+            let _a = budget.try_reserve(1_000)?;
+            Ok::<u32, OjasError>(42)
+        })
+        .unwrap();
+        assert_eq!(ok.value, 42);
+        assert_eq!(ok.peak_bytes, 1_000);
+
+        let err = dry_run_with_cap(&backend, 4_096, 2_000, 300, |budget| {
+            let _a = budget.try_reserve(800)?;
+            let _b = budget.try_reserve(500)?;
+            Ok::<(), OjasError>(())
+        })
+        .unwrap_err();
+        let PreflightError::Refused(r) = err else {
+            panic!("expected Refused, got {err:?}");
+        };
+        assert_eq!(r.reason, RefusalReason::DryRun);
+        assert_eq!(r.cap_bytes, 1_700);
+        assert_eq!(r.live_bytes, 1_300);
+        assert_eq!(r.estimated_bytes, 1_800);
+        assert_eq!(r.measured_peak_bytes, Some(800));
+        assert_eq!(backend.budget().live_bytes().unwrap(), 500);
     }
 }
