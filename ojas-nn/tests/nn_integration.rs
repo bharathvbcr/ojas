@@ -2682,6 +2682,7 @@ fn checkpoint_crash_recovery_corruption_and_dir_guard() {
         step: 1,
         rng_state: Vec::new(),
         data_cursor: DataCursor::default(),
+        shard_digest: None,
     };
     write_checkpoint(&foreign.join(STATE_FILE), &foreign_state).unwrap();
     let err_foreign = trainer.save_checkpoint_dir(&store, &foreign).unwrap_err();

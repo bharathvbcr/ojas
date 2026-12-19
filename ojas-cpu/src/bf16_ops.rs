@@ -85,6 +85,48 @@ pub(crate) fn silu_backward_bf16(
     })
 }
 
+pub(crate) fn swiglu_forward_bf16(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    gate: &Tensor,
+    up: &Tensor,
+) -> Result<Tensor, OjasError> {
+    binary_bf16(op, budget, exec, gate, up, |g, u| (g * sigmoid(g)) * u)
+}
+
+pub(crate) fn swiglu_backward_bf16(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    gate: &Tensor,
+    up: &Tensor,
+    grad_output: &Tensor,
+) -> Result<(Tensor, Tensor), OjasError> {
+    let [gv, uv, dv] = bf16_operands(op, exec, [gate, up, grad_output])?;
+    let mut dg = Scratch::<u16>::try_alloc(gv.len(), budget)?;
+    let mut du = Scratch::<u16>::try_alloc(uv.len(), budget)?;
+    for ((og, ou), ((&gb, &ub), &db)) in dg
+        .as_mut_slice()
+        .iter_mut()
+        .zip(du.as_mut_slice().iter_mut())
+        .zip(gv.iter().zip(uv).zip(dv))
+    {
+        let g = bf16_to_f32(gb);
+        let u = bf16_to_f32(ub);
+        let dy = bf16_to_f32(db);
+        let s = sigmoid(g);
+        let silu_g = g * s;
+        let silu_grad = s * (1.0 + g * (1.0 - s));
+        *og = round_checked(op, (dy * u) * silu_grad)?;
+        *ou = round_checked(op, dy * silu_g)?;
+    }
+    Ok((
+        Tensor::from_half_scratch(dg, DType::Bf16, gate.shape())?,
+        Tensor::from_half_scratch(du, DType::Bf16, up.shape())?,
+    ))
+}
+
 pub(crate) fn gelu_erf_forward_bf16(
     op: &'static str,
     budget: &Budget,
@@ -249,6 +291,7 @@ pub(crate) fn rope_half_split_bf16(
         let cs_row = match layout {
             RopeLayout::Same => row,
             RopeLayout::TimeDim { time, heads } => (row / heads) % time,
+            RopeLayout::BatchTimeDim { heads, .. } => row / heads,
         };
         let src = &xv[row * dim..(row + 1) * dim];
         let c = &cv[cs_row * dim..(cs_row + 1) * dim];
@@ -456,4 +499,217 @@ pub(crate) fn slice_backward_bf16(
             .copy_from_slice(&src[s_start..s_start + src_row_stride]);
     }
     Tensor::from_half_scratch(out, DType::Bf16, &dims.out_shape)
+}
+
+#[cfg(test)]
+mod tests {
+    use ojas_core::{
+        bf16_to_f32, rope_tables_2d, BackendFloat, BackendModule, Budget, DType, RopeScaling,
+        Tensor,
+    };
+
+    use crate::CpuBackend;
+
+    fn bf16_tensor(vals: &[f32], shape: &[usize], budget: &Budget) -> Tensor {
+        let f32_t = Tensor::from_f32(vals, shape, budget).unwrap();
+        let cpu = CpuBackend::new(budget.clone());
+        ojas_core::BackendCore::to_bf16(&cpu, &f32_t).unwrap()
+    }
+
+    fn bf16_to_f32_vec(t: &Tensor) -> Vec<f32> {
+        t.bf16_slice()
+            .unwrap()
+            .iter()
+            .copied()
+            .map(bf16_to_f32)
+            .collect()
+    }
+
+    #[test]
+    fn swiglu_f32_and_bf16_match_silu_mul_and_finite_diff() {
+        let budget = Budget::new(1 << 22);
+        let cpu = CpuBackend::new(budget.clone());
+        let gate_vals: Vec<f32> = (-12..12).map(|i| i as f32 * 0.25).collect();
+        let up_vals: Vec<f32> = (-12..12).map(|i| (i as f32 * -0.15) + 0.5).collect();
+        let dy_vals: Vec<f32> = (-12..12).map(|i| (i as f32 * 0.1) - 0.3).collect();
+
+        let gate = Tensor::from_f32(&gate_vals, &[3, 8], &budget).unwrap();
+        let up = Tensor::from_f32(&up_vals, &[3, 8], &budget).unwrap();
+        let dy = Tensor::from_f32(&dy_vals, &[3, 8], &budget).unwrap();
+        let out = cpu.swiglu_forward(&gate, &up).unwrap();
+        let ref_out = cpu
+            .mul_forward(&cpu.silu_forward(&gate).unwrap(), &up)
+            .unwrap();
+        for (a, b) in out
+            .to_f32_vec()
+            .unwrap()
+            .iter()
+            .zip(ref_out.to_f32_vec().unwrap().iter())
+        {
+            assert!((a - b).abs() < 1e-6, "{a} vs {b}");
+        }
+
+        let (dg, du) = cpu.swiglu_backward(&gate, &up, &dy).unwrap();
+        let dg_v = dg.to_f32_vec().unwrap();
+        let du_v = du.to_f32_vec().unwrap();
+        let eps = 1e-3f32;
+        for i in 0..gate_vals.len() {
+            let mut gp = gate_vals.clone();
+            let mut gm = gate_vals.clone();
+            gp[i] += eps;
+            gm[i] -= eps;
+            let yp = cpu
+                .swiglu_forward(&Tensor::from_f32(&gp, &[3, 8], &budget).unwrap(), &up)
+                .unwrap()
+                .to_f32_vec()
+                .unwrap();
+            let ym = cpu
+                .swiglu_forward(&Tensor::from_f32(&gm, &[3, 8], &budget).unwrap(), &up)
+                .unwrap()
+                .to_f32_vec()
+                .unwrap();
+            let num_dg: f32 = yp
+                .iter()
+                .zip(ym.iter())
+                .zip(dy_vals.iter())
+                .map(|((a, b), d)| (a - b) * d)
+                .sum::<f32>()
+                / (2.0 * eps);
+            assert!(
+                (dg_v[i] - num_dg).abs() < 2e-3,
+                "dg[{i}]: got {} vs num {num_dg}",
+                dg_v[i]
+            );
+
+            let mut up_p = up_vals.clone();
+            let mut up_m = up_vals.clone();
+            up_p[i] += eps;
+            up_m[i] -= eps;
+            let yp = cpu
+                .swiglu_forward(&gate, &Tensor::from_f32(&up_p, &[3, 8], &budget).unwrap())
+                .unwrap()
+                .to_f32_vec()
+                .unwrap();
+            let ym = cpu
+                .swiglu_forward(&gate, &Tensor::from_f32(&up_m, &[3, 8], &budget).unwrap())
+                .unwrap()
+                .to_f32_vec()
+                .unwrap();
+            let num_du: f32 = yp
+                .iter()
+                .zip(ym.iter())
+                .zip(dy_vals.iter())
+                .map(|((a, b), d)| (a - b) * d)
+                .sum::<f32>()
+                / (2.0 * eps);
+            assert!(
+                (du_v[i] - num_du).abs() < 2e-3,
+                "du[{i}]: got {} vs num {num_du}",
+                du_v[i]
+            );
+        }
+
+        let gate_bf = bf16_tensor(&gate_vals, &[3, 8], &budget);
+        let up_bf = bf16_tensor(&up_vals, &[3, 8], &budget);
+        let dy_bf = bf16_tensor(&dy_vals, &[3, 8], &budget);
+        let out_bf = cpu.swiglu_forward(&gate_bf, &up_bf).unwrap();
+        assert_eq!(out_bf.dtype(), DType::Bf16);
+        let (dg_bf, du_bf) = cpu.swiglu_backward(&gate_bf, &up_bf, &dy_bf).unwrap();
+        assert_eq!(dg_bf.dtype(), DType::Bf16);
+        assert_eq!(du_bf.dtype(), DType::Bf16);
+        for (a, b) in bf16_to_f32_vec(&out_bf)
+            .iter()
+            .zip(out.to_f32_vec().unwrap().iter())
+        {
+            assert!((a - b).abs() <= 0.05 * b.abs() + 0.02, "{a} vs {b}");
+        }
+        for (a, b) in bf16_to_f32_vec(&dg_bf).iter().zip(dg_v.iter()) {
+            assert!((a - b).abs() <= 0.05 * b.abs() + 0.02, "dg {a} vs {b}");
+        }
+        for (a, b) in bf16_to_f32_vec(&du_bf).iter().zip(du_v.iter()) {
+            assert!((a - b).abs() <= 0.05 * b.abs() + 0.02, "du {a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn rope_2d_batched_f32_and_bf16_roundtrip_and_interleaved_bf16() {
+        let budget = Budget::new(1 << 22);
+        let cpu = CpuBackend::new(budget.clone());
+        let (b, t, h, d, rotary) = (2usize, 4usize, 3usize, 8usize, 4usize);
+        let pos_ids = Tensor::from_u32(&[0u32, 1, 2, 3, 10, 11, 20, 21], &[b, t], &budget).unwrap();
+
+        let (cos_full, sin_full) = rope_tables_2d(
+            &pos_ids,
+            d,
+            10000.0,
+            RopeScaling::Linear { factor: 2.0 },
+            &budget,
+        )
+        .unwrap();
+        assert_eq!(cos_full.shape(), &[b, t, d]);
+        let pos_1d: Vec<u32> = (0..t as u32).collect();
+        let (cos_part, sin_part) = ojas_core::rope_tables_1d(
+            &pos_1d,
+            rotary,
+            10000.0,
+            RopeScaling::Yarn {
+                factor: 2.0,
+                original_max_position_embeddings: 64,
+                beta_fast: 32.0,
+                beta_slow: 1.0,
+                attention_factor: None,
+            },
+            &budget,
+        )
+        .unwrap();
+        assert_eq!(cos_part.shape(), &[t, rotary]);
+
+        let x_vals: Vec<f32> = (0..b * t * h * d)
+            .map(|i| ((i as f32 * 0.37).sin()) * 1.5)
+            .collect();
+        let x_f32 = Tensor::from_f32(&x_vals, &[b, t, h, d], &budget).unwrap();
+        let x_bf = bf16_tensor(&x_vals, &[b, t, h, d], &budget);
+
+        let y_hs = cpu
+            .rope_half_split_forward(&x_f32, &cos_full, &sin_full)
+            .unwrap();
+        let x_rec = cpu
+            .rope_half_split_backward(&y_hs, &cos_full, &sin_full)
+            .unwrap();
+        for (a, b) in x_rec.to_f32_vec().unwrap().iter().zip(x_vals.iter()) {
+            assert!((a - b).abs() < 1e-5, "{a} vs {b}");
+        }
+        let y_hs_bf = cpu
+            .rope_half_split_forward(&x_bf, &cos_full, &sin_full)
+            .unwrap();
+        assert_eq!(y_hs_bf.dtype(), DType::Bf16);
+        let x_rec_bf = cpu
+            .rope_half_split_backward(&y_hs_bf, &cos_full, &sin_full)
+            .unwrap();
+        assert_eq!(x_rec_bf.dtype(), DType::Bf16);
+
+        let y_p = cpu
+            .rope_partial_forward(&x_f32, &cos_part, &sin_part)
+            .unwrap();
+        let y_p_bf = cpu
+            .rope_partial_forward(&x_bf, &cos_part, &sin_part)
+            .unwrap();
+        assert_eq!(y_p_bf.dtype(), DType::Bf16);
+        for (a, b) in bf16_to_f32_vec(&y_p_bf)
+            .iter()
+            .zip(y_p.to_f32_vec().unwrap().iter())
+        {
+            assert!((a - b).abs() <= 0.04 * b.abs() + 0.02, "{a} vs {b}");
+        }
+
+        let half = d / 2;
+        let cos_i = Tensor::from_f32(&vec![0.8f32; t * half], &[t, half], &budget).unwrap();
+        let sin_i = Tensor::from_f32(&vec![0.6f32; t * half], &[t, half], &budget).unwrap();
+        let y_int_bf = cpu.rope_interleaved_forward(&x_bf, &cos_i, &sin_i).unwrap();
+        assert_eq!(y_int_bf.dtype(), DType::Bf16);
+        let dx_int_bf = cpu
+            .rope_interleaved_backward(&y_int_bf, &cos_i, &sin_i)
+            .unwrap();
+        assert_eq!(dx_int_bf.dtype(), DType::Bf16);
+    }
 }

@@ -33,7 +33,10 @@
 //! # Ok::<(), ojas_train::metrics::MetricsError>(())
 //! ```
 
+use ojas_core::Budget;
 use std::fmt;
+
+pub use ojas_calibrate::{PrPoint, RocPoint};
 
 /// Errors returned by binary classification metric and threshold-sweep functions.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,127 +98,98 @@ pub struct ConfusionMatrix {
     pub fn_count: u64,
 }
 
+impl From<ojas_calibrate::ConfusionMatrix> for ConfusionMatrix {
+    fn from(cm: ojas_calibrate::ConfusionMatrix) -> Self {
+        Self {
+            tp: cm.tp,
+            fp: cm.fp,
+            tn: cm.tn,
+            fn_count: cm.fn_count,
+        }
+    }
+}
+
 impl ConfusionMatrix {
+    #[inline]
+    fn as_calibrate(&self) -> ojas_calibrate::ConfusionMatrix {
+        ojas_calibrate::ConfusionMatrix {
+            tp: self.tp,
+            fp: self.fp,
+            tn: self.tn,
+            fn_count: self.fn_count,
+        }
+    }
+
     /// Total number of evaluated examples (`tp + fp + tn + fn_count`).
     pub fn total(&self) -> u64 {
-        self.tp + self.fp + self.tn + self.fn_count
+        self.as_calibrate().total()
     }
 
     /// Total number of actual positive examples (`tp + fn_count`).
     pub fn positives(&self) -> u64 {
-        self.tp + self.fn_count
+        self.as_calibrate().positives()
     }
 
     /// Total number of actual negative examples (`tn + fp`).
     pub fn negatives(&self) -> u64 {
-        self.tn + self.fp
+        self.as_calibrate().negatives()
     }
 
     /// Classification accuracy `(tp + tn) / total`. Returns `0.0` if `total == 0`.
     pub fn accuracy(&self) -> f64 {
-        let total = self.total();
-        if total == 0 {
-            0.0
-        } else {
-            (self.tp + self.tn) as f64 / total as f64
-        }
+        self.as_calibrate().accuracy()
     }
 
     /// Positive predictive value `tp / (tp + fp)`. Returns `0.0` if `tp + fp == 0`.
     pub fn precision(&self) -> f64 {
-        let denom = self.tp + self.fp;
-        if denom == 0 {
-            0.0
-        } else {
-            self.tp as f64 / denom as f64
-        }
+        self.as_calibrate().precision()
     }
 
     /// True positive rate (sensitivity) `tp / (tp + fn_count)`.
     /// Returns `0.0` if there are no actual positives.
     pub fn recall(&self) -> f64 {
-        let denom = self.positives();
-        if denom == 0 {
-            0.0
-        } else {
-            self.tp as f64 / denom as f64
-        }
+        self.as_calibrate().recall()
     }
 
     /// Alias for [`Self::recall`] (true positive rate).
     pub fn tpr(&self) -> f64 {
-        self.recall()
+        self.as_calibrate().tpr()
     }
 
     /// True negative rate (specificity) `tn / (tn + fp)`.
     /// Returns `0.0` if there are no actual negatives.
     pub fn specificity(&self) -> f64 {
-        let denom = self.negatives();
-        if denom == 0 {
-            0.0
-        } else {
-            self.tn as f64 / denom as f64
-        }
+        self.as_calibrate().specificity()
     }
 
     /// False positive rate `fp / (fp + tn)`.
     /// Returns `0.0` if there are no actual negatives.
     pub fn fpr(&self) -> f64 {
-        let denom = self.negatives();
-        if denom == 0 {
-            0.0
-        } else {
-            self.fp as f64 / denom as f64
-        }
+        self.as_calibrate().fpr()
     }
 
     /// Harmonic mean of precision and recall: `2 * tp / (2 * tp + fp + fn_count)`.
     /// Returns `0.0` when `2 * tp + fp + fn_count == 0`.
     pub fn f1(&self) -> f64 {
-        let denom = 2 * self.tp + self.fp + self.fn_count;
-        if denom == 0 {
-            0.0
-        } else {
-            (2 * self.tp) as f64 / denom as f64
-        }
+        self.as_calibrate().f1()
     }
 
     /// Youden's J statistic (`tpr - fpr`, equivalently `sensitivity + specificity - 1`).
     /// Returns `0.0` when either class has zero examples.
     pub fn youden_j(&self) -> f64 {
-        if self.positives() == 0 || self.negatives() == 0 {
-            0.0
-        } else {
-            self.tpr() - self.fpr()
-        }
+        self.as_calibrate().youden_j()
     }
 
     /// Matthews correlation coefficient (MCC) in `[-1.0, 1.0]`.
     /// Returns `0.0` when any marginal sum of the confusion matrix is zero.
     pub fn mcc(&self) -> f64 {
-        let tp = self.tp as f64;
-        let fp = self.fp as f64;
-        let tn = self.tn as f64;
-        let fn_ = self.fn_count as f64;
-        let denom_sq = (tp + fp) * (tp + fn_) * (tn + fp) * (tn + fn_);
-        if denom_sq <= 0.0 {
-            0.0
-        } else {
-            (tp * tn - fp * fn_) / denom_sq.sqrt()
-        }
+        self.as_calibrate().mcc()
     }
 
     /// Mean expected decision cost `(c_fp * fp + c_fn * fn_count) / total`.
     /// Returns `0.0` if `total == 0`.
     pub fn expected_cost(&self, cost: CostMatrix) -> f64 {
-        let total = self.total();
-        if total == 0 {
-            0.0
-        } else {
-            (cost.false_positive_cost * self.fp as f64
-                + cost.false_negative_cost * self.fn_count as f64)
-                / total as f64
-        }
+        self.as_calibrate().expected_cost(cost.as_calibrate())
     }
 }
 
@@ -262,28 +236,14 @@ impl CostMatrix {
         }
         Ok(())
     }
-}
 
-/// A single operating point on a Receiver Operating Characteristic (ROC) curve.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct RocPoint {
-    /// Decision threshold associated with this operating point.
-    pub threshold: f64,
-    /// False positive rate at `threshold`.
-    pub fpr: f64,
-    /// True positive rate at `threshold`.
-    pub tpr: f64,
-}
-
-/// A single operating point on a Precision-Recall (PR) curve.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PrPoint {
-    /// Decision threshold associated with this operating point.
-    pub threshold: f64,
-    /// Recall (true positive rate) at `threshold`.
-    pub recall: f64,
-    /// Precision (positive predictive value) at `threshold`.
-    pub precision: f64,
+    #[inline]
+    fn as_calibrate(&self) -> ojas_calibrate::CostMatrix {
+        ojas_calibrate::CostMatrix {
+            false_positive_cost: self.false_positive_cost,
+            false_negative_cost: self.false_negative_cost,
+        }
+    }
 }
 
 /// Objective optimized by [`threshold_sweep`] and [`optimize_threshold`].
@@ -307,19 +267,14 @@ impl ThresholdObjective {
         Ok(())
     }
 
-    fn evaluate(&self, cm: &ConfusionMatrix) -> f64 {
+    fn as_calibrate(&self) -> ojas_calibrate::ThresholdObjective {
         match self {
-            Self::F1 => cm.f1(),
-            Self::YoudenJ => cm.youden_j(),
-            Self::Mcc => cm.mcc(),
-            Self::ExpectedCost(cost) => cm.expected_cost(*cost),
-        }
-    }
-
-    fn is_strictly_better(&self, candidate: f64, current_best: f64) -> bool {
-        match self {
-            Self::F1 | Self::YoudenJ | Self::Mcc => candidate > current_best,
-            Self::ExpectedCost(_) => candidate < current_best,
+            Self::F1 => ojas_calibrate::ThresholdObjective::F1,
+            Self::YoudenJ => ojas_calibrate::ThresholdObjective::YoudenJ,
+            Self::Mcc => ojas_calibrate::ThresholdObjective::Mcc,
+            Self::ExpectedCost(cost) => {
+                ojas_calibrate::ThresholdObjective::ExpectedCost(cost.as_calibrate())
+            }
         }
     }
 }
@@ -336,6 +291,16 @@ pub struct ThresholdSweepPoint {
     pub objective_value: f64,
 }
 
+impl From<ojas_calibrate::ThresholdSweepPoint> for ThresholdSweepPoint {
+    fn from(pt: ojas_calibrate::ThresholdSweepPoint) -> Self {
+        Self {
+            threshold: pt.threshold,
+            confusion: pt.confusion.into(),
+            objective_value: pt.objective_value,
+        }
+    }
+}
+
 /// Optimal threshold and operating-point summary returned by [`optimize_threshold`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ThresholdOptimization {
@@ -349,19 +314,7 @@ pub struct ThresholdOptimization {
     pub confusion: ConfusionMatrix,
 }
 
-/// Canonical tie-aggregated score group in descending score order.
-struct ScoreGroup {
-    score: f64,
-    positives: u64,
-    negatives: u64,
-}
-
-/// Validate inputs and build canonical tie-aggregated score groups sorted
-/// strictly descending by score (`-0.0` normalized to `+0.0`).
-fn validate_and_group(
-    scores: &[f64],
-    labels: &[bool],
-) -> Result<(Vec<ScoreGroup>, u64, u64), MetricsError> {
+fn validate_inputs(scores: &[f64], labels: &[bool]) -> Result<(), MetricsError> {
     if scores.is_empty() && labels.is_empty() {
         return Err(MetricsError::EmptyInput);
     }
@@ -371,46 +324,17 @@ fn validate_and_group(
             labels: labels.len(),
         });
     }
-    let mut pairs: Vec<(f64, bool)> = Vec::with_capacity(scores.len());
-    let mut total_pos = 0u64;
-    let mut total_neg = 0u64;
-    for (index, (&raw_score, &label)) in scores.iter().zip(labels.iter()).enumerate() {
-        if !raw_score.is_finite() {
+    for (index, &score) in scores.iter().enumerate() {
+        if !score.is_finite() {
             return Err(MetricsError::NonFiniteScore { index });
         }
-        // Normalize -0.0 to +0.0 so both belong to the same canonical tie group.
-        let score = if raw_score == 0.0 { 0.0 } else { raw_score };
-        if label {
-            total_pos += 1;
-        } else {
-            total_neg += 1;
-        }
-        pairs.push((score, label));
     }
+    Ok(())
+}
 
-    // Sort descending by canonical total order on finite f64 values.
-    pairs.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-
-    let mut groups: Vec<ScoreGroup> = Vec::new();
-    for (score, label) in pairs {
-        if let Some(last) = groups.last_mut() {
-            if last.score.to_bits() == score.to_bits() {
-                if label {
-                    last.positives += 1;
-                } else {
-                    last.negatives += 1;
-                }
-                continue;
-            }
-        }
-        groups.push(ScoreGroup {
-            score,
-            positives: u64::from(label),
-            negatives: u64::from(!label),
-        });
-    }
-
-    Ok((groups, total_pos, total_neg))
+#[inline]
+fn metrics_budget() -> Budget {
+    Budget::new(u64::MAX)
 }
 
 /// Compute the [`ConfusionMatrix`] for `scores` and `labels` at `threshold`.
@@ -426,29 +350,10 @@ pub fn confusion_matrix(
     if threshold.is_nan() {
         return Err(MetricsError::InvalidThreshold);
     }
-    if scores.is_empty() && labels.is_empty() {
-        return Err(MetricsError::EmptyInput);
-    }
-    if scores.len() != labels.len() {
-        return Err(MetricsError::LengthMismatch {
-            scores: scores.len(),
-            labels: labels.len(),
-        });
-    }
-    let mut cm = ConfusionMatrix::default();
-    for (index, (&score, &label)) in scores.iter().zip(labels.iter()).enumerate() {
-        if !score.is_finite() {
-            return Err(MetricsError::NonFiniteScore { index });
-        }
-        let pred_pos = score >= threshold;
-        match (pred_pos, label) {
-            (true, true) => cm.tp += 1,
-            (true, false) => cm.fp += 1,
-            (false, false) => cm.tn += 1,
-            (false, true) => cm.fn_count += 1,
-        }
-    }
-    Ok(cm)
+    validate_inputs(scores, labels)?;
+    let cm = ojas_calibrate::confusion_matrix(scores, labels, threshold)
+        .map_err(|_| MetricsError::InvalidThreshold)?;
+    Ok(cm.into())
 }
 
 /// Compute precision at `threshold` (`score >= threshold` predicts positive).
@@ -482,35 +387,9 @@ pub fn mcc(scores: &[f64], labels: &[bool], threshold: f64) -> Result<f64, Metri
 /// When all labels are positive (`total_neg == 0`), `fpr` is `0.0` at every point.
 /// When all labels are negative (`total_pos == 0`), `tpr` is `0.0` at every point.
 pub fn roc_curve(scores: &[f64], labels: &[bool]) -> Result<Vec<RocPoint>, MetricsError> {
-    let (groups, total_pos, total_neg) = validate_and_group(scores, labels)?;
-    let mut curve = Vec::with_capacity(groups.len() + 1);
-    curve.push(RocPoint {
-        threshold: f64::INFINITY,
-        fpr: 0.0,
-        tpr: 0.0,
-    });
-    let mut cum_tp = 0u64;
-    let mut cum_fp = 0u64;
-    for group in groups {
-        cum_tp += group.positives;
-        cum_fp += group.negatives;
-        let fpr = if total_neg == 0 {
-            0.0
-        } else {
-            cum_fp as f64 / total_neg as f64
-        };
-        let tpr = if total_pos == 0 {
-            0.0
-        } else {
-            cum_tp as f64 / total_pos as f64
-        };
-        curve.push(RocPoint {
-            threshold: group.score,
-            fpr,
-            tpr,
-        });
-    }
-    Ok(curve)
+    validate_inputs(scores, labels)?;
+    let budget = metrics_budget();
+    ojas_calibrate::roc_curve(scores, labels, &budget).map_err(|_| MetricsError::EmptyInput)
 }
 
 /// Compute the Area Under the ROC Curve (ROC-AUC) via sequential `f64`
@@ -519,44 +398,18 @@ pub fn roc_curve(scores: &[f64], labels: &[bool]) -> Result<Vec<RocPoint>, Metri
 /// Returns `0.0` on degenerate single-class datasets (all-positive or
 /// all-negative) where no cross-class pairs exist.
 pub fn roc_auc(scores: &[f64], labels: &[bool]) -> Result<f64, MetricsError> {
-    let curve = roc_curve(scores, labels)?;
-    let mut area = 0.0f64;
-    for window in curve.windows(2) {
-        let dfpr = window[1].fpr - window[0].fpr;
-        area += dfpr * (window[0].tpr + window[1].tpr) * 0.5;
-    }
-    Ok(area)
+    validate_inputs(scores, labels)?;
+    let budget = metrics_budget();
+    ojas_calibrate::roc_auc(scores, labels, &budget).map_err(|_| MetricsError::EmptyInput)
 }
 
 /// Compute the deterministic Precision-Recall (PR) curve starting at
 /// `(threshold = +Inf, recall = 0, precision = 1)` followed by one point per
 /// distinct score in descending order.
 pub fn pr_curve(scores: &[f64], labels: &[bool]) -> Result<Vec<PrPoint>, MetricsError> {
-    let (groups, total_pos, _total_neg) = validate_and_group(scores, labels)?;
-    let mut curve = Vec::with_capacity(groups.len() + 1);
-    curve.push(PrPoint {
-        threshold: f64::INFINITY,
-        recall: 0.0,
-        precision: 1.0,
-    });
-    let mut cum_tp = 0u64;
-    let mut cum_fp = 0u64;
-    for group in groups {
-        cum_tp += group.positives;
-        cum_fp += group.negatives;
-        let recall = if total_pos == 0 {
-            0.0
-        } else {
-            cum_tp as f64 / total_pos as f64
-        };
-        let precision = cum_tp as f64 / (cum_tp + cum_fp) as f64;
-        curve.push(PrPoint {
-            threshold: group.score,
-            recall,
-            precision,
-        });
-    }
-    Ok(curve)
+    validate_inputs(scores, labels)?;
+    let budget = metrics_budget();
+    ojas_calibrate::pr_curve(scores, labels, &budget).map_err(|_| MetricsError::EmptyInput)
 }
 
 /// Compute the Area Under the Precision-Recall Curve (PR-AUC / Average Precision)
@@ -565,13 +418,9 @@ pub fn pr_curve(scores: &[f64], labels: &[bool]) -> Result<Vec<PrPoint>, Metrics
 /// Returns `0.0` when there are no positive labels and `1.0` when all labels
 /// are positive.
 pub fn pr_auc(scores: &[f64], labels: &[bool]) -> Result<f64, MetricsError> {
-    let curve = pr_curve(scores, labels)?;
-    let mut area = 0.0f64;
-    for window in curve.windows(2) {
-        let drecall = window[1].recall - window[0].recall;
-        area += drecall * window[1].precision;
-    }
-    Ok(area)
+    validate_inputs(scores, labels)?;
+    let budget = metrics_budget();
+    ojas_calibrate::pr_auc(scores, labels, &budget).map_err(|_| MetricsError::EmptyInput)
 }
 
 /// Evaluate `objective` across all canonical candidate thresholds in strictly
@@ -587,42 +436,11 @@ pub fn threshold_sweep(
     objective: ThresholdObjective,
 ) -> Result<Vec<ThresholdSweepPoint>, MetricsError> {
     objective.validate()?;
-    let (groups, total_pos, total_neg) = validate_and_group(scores, labels)?;
-    let mut points = Vec::with_capacity(groups.len() + 1);
-
-    let mut cum_tp = 0u64;
-    let mut cum_fp = 0u64;
-
-    // All-negative operating point (threshold = +Inf).
-    let init_cm = ConfusionMatrix {
-        tp: 0,
-        fp: 0,
-        tn: total_neg,
-        fn_count: total_pos,
-    };
-    points.push(ThresholdSweepPoint {
-        threshold: f64::INFINITY,
-        confusion: init_cm,
-        objective_value: objective.evaluate(&init_cm),
-    });
-
-    for group in groups {
-        cum_tp += group.positives;
-        cum_fp += group.negatives;
-        let cm = ConfusionMatrix {
-            tp: cum_tp,
-            fp: cum_fp,
-            tn: total_neg - cum_fp,
-            fn_count: total_pos - cum_tp,
-        };
-        points.push(ThresholdSweepPoint {
-            threshold: group.score,
-            confusion: cm,
-            objective_value: objective.evaluate(&cm),
-        });
-    }
-
-    Ok(points)
+    validate_inputs(scores, labels)?;
+    let budget = metrics_budget();
+    let sweep = ojas_calibrate::threshold_sweep(scores, labels, objective.as_calibrate(), &budget)
+        .map_err(|_| MetricsError::EmptyInput)?;
+    Ok(sweep.into_iter().map(ThresholdSweepPoint::from).collect())
 }
 
 /// Select the deterministic optimal decision threshold for `objective`.
@@ -635,18 +453,16 @@ pub fn optimize_threshold(
     labels: &[bool],
     objective: ThresholdObjective,
 ) -> Result<ThresholdOptimization, MetricsError> {
-    let sweep = threshold_sweep(scores, labels, objective)?;
-    let mut best = sweep[0];
-    for point in sweep.into_iter().skip(1) {
-        if objective.is_strictly_better(point.objective_value, best.objective_value) {
-            best = point;
-        }
-    }
+    objective.validate()?;
+    validate_inputs(scores, labels)?;
+    let budget = metrics_budget();
+    let opt = ojas_calibrate::optimize_threshold(scores, labels, objective.as_calibrate(), &budget)
+        .map_err(|_| MetricsError::EmptyInput)?;
     Ok(ThresholdOptimization {
-        threshold: best.threshold,
+        threshold: opt.threshold,
         objective,
-        objective_value: best.objective_value,
-        confusion: best.confusion,
+        objective_value: opt.objective_value,
+        confusion: opt.confusion.into(),
     })
 }
 

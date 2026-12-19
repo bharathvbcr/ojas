@@ -17,7 +17,7 @@ wrote and puts what they returned next to the dump, where the scorer reads it:
   DIR/external_lanes.json           per lane, per seed: out_dtype, or why it was skipped
   DIR/seed_NN/parity_c_<lane>.npy   the product, one file per scored (lane, seed)
 """
-import argparse, json, os, statistics, sys, time
+import argparse, importlib.metadata, json, os, platform, statistics, subprocess, sys, time
 import numpy as np
 
 # (M, N, K, label) — must match SHAPES in bench_gemm_sweep.rs.
@@ -46,9 +46,108 @@ def shapes_from_env():
     return out
 
 
-def bench_mlx(shapes, warmup, iters, dtype="f32"):
+def _probe_git_sha(repo_dir):
+    try:
+        out = subprocess.check_output(
+            ["/usr/bin/git", "rev-parse", "HEAD"],
+            cwd=repo_dir,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=10,
+        ).strip()
+        return out or "unknown"
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def _probe_macos_version():
+    mac_ver = platform.mac_ver()[0].strip()
+    if mac_ver:
+        return mac_ver
+    try:
+        out = subprocess.check_output(
+            ["/usr/bin/sw_vers", "-productVersion"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=10,
+        ).strip()
+        if out:
+            return out
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return platform.platform().strip() or "unknown"
+
+
+def _probe_package_version(name):
+    try:
+        ver = importlib.metadata.version(name).strip()
+        return ver or "unavailable"
+    except importlib.metadata.PackageNotFoundError:
+        return "unavailable"
+
+
+def _probe_device_name():
+    try:
+        raw = subprocess.check_output(
+            ["/usr/sbin/system_profiler", "SPDisplaysDataType", "-json"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=10,
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        raw = ""
+    if raw:
+        try:
+            doc = json.loads(raw)
+            for gpu in doc.get("SPDisplaysDataType", []):
+                if isinstance(gpu, dict):
+                    model = gpu.get("sppci_model") or gpu.get("_name")
+                    if isinstance(model, str) and model.strip():
+                        return model.strip()
+        except ValueError:
+            pass
+    try:
+        val = subprocess.check_output(
+            ["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=10,
+        ).strip()
+        if val:
+            return val
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        val = subprocess.check_output(
+            ["/usr/sbin/sysctl", "-n", "hw.model"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=10,
+        ).strip()
+        if val:
+            return val
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return platform.machine().strip() or "unknown"
+
+
+def collect_metadata():
+    """Return pinned git, runtime, OS, and device metadata as non-empty strings."""
+    repo_dir = os.path.dirname(os.path.abspath(__file__))
+    return dict(
+        git_sha=_probe_git_sha(repo_dir),
+        torch_version=_probe_package_version("torch"),
+        mlx_version=_probe_package_version("mlx"),
+        macos_version=_probe_macos_version(),
+        device_name=_probe_device_name(),
+    )
+
+
+def bench_mlx(shapes, warmup, iters, dtype="f32", variant_suffix="", metadata=None):
     import mlx.core as mx
     mdt = {"f32": mx.float32, "bf16": mx.bfloat16}[dtype]
+    meta = metadata if metadata is not None else collect_metadata()
+    backend = f"mlx-{dtype}{variant_suffix}"
     rows = []
     for (m, n, k, label) in shapes:
         a = (mx.zeros((m, k), dtype=mdt) + 0.5).astype(mdt)
@@ -62,21 +161,24 @@ def bench_mlx(shapes, warmup, iters, dtype="f32"):
             mx.eval(mx.matmul(a, b))
             samples.append((time.perf_counter() - t0) * 1000.0)
         med = statistics.median(samples)
-        rows.append(dict(shape=label, backend="mlx-" + dtype, runtime="mlx", m=m, n=n, k=k,
-                         median_ms=med, best_ms=min(samples),
-                         gflops=(2.0 * m * n * k) / (med * 1e6)))
-        print(f"{label:<12} {'mlx-'+dtype:<14} M={m} N={n} K={k}  {med:8.3f} ms  "
-              f"{rows[-1]['gflops']:8.1f} GFLOP/s", file=sys.stderr)
+        row = dict(shape=label, backend=backend, runtime="mlx", m=m, n=n, k=k,
+                   median_ms=med, best_ms=min(samples),
+                   gflops=(2.0 * m * n * k) / (med * 1e6), **meta)
+        rows.append(row)
+        print(f"{label:<12} {backend:<16} M={m} N={n} K={k}  {med:8.3f} ms  "
+              f"{row['gflops']:8.1f} GFLOP/s", file=sys.stderr)
     return rows
 
 
-def bench_torch(shapes, warmup, iters, dtype="f32"):
+def bench_torch(shapes, warmup, iters, dtype="f32", variant_suffix="", metadata=None):
     import torch
     tdt = {"f32": torch.float32, "bf16": torch.bfloat16}[dtype]
     if not torch.backends.mps.is_available():
         print("torch MPS unavailable; skipping lane", file=sys.stderr)
         return []
     dev = torch.device("mps")
+    meta = metadata if metadata is not None else collect_metadata()
+    backend = f"mps-{dtype}{variant_suffix}"
     rows = []
     for (m, n, k, label) in shapes:
         a = torch.full((m, k), 0.5, dtype=tdt, device=dev)
@@ -92,11 +194,12 @@ def bench_torch(shapes, warmup, iters, dtype="f32"):
             torch.mps.synchronize()
             samples.append((time.perf_counter() - t0) * 1000.0)
         med = statistics.median(samples)
-        rows.append(dict(shape=label, backend="mps-" + dtype, runtime="torch", m=m, n=n, k=k,
-                         median_ms=med, best_ms=min(samples),
-                         gflops=(2.0 * m * n * k) / (med * 1e6)))
-        print(f"{label:<12} {'torch-mps-'+dtype:<14} M={m} N={n} K={k}  {med:8.3f} ms  "
-              f"{rows[-1]['gflops']:8.1f} GFLOP/s", file=sys.stderr)
+        row = dict(shape=label, backend=backend, runtime="torch", m=m, n=n, k=k,
+                   median_ms=med, best_ms=min(samples),
+                   gflops=(2.0 * m * n * k) / (med * 1e6), **meta)
+        rows.append(row)
+        print(f"{label:<12} {'torch-' + backend:<18} M={m} N={n} K={k}  {med:8.3f} ms  "
+              f"{row['gflops']:8.1f} GFLOP/s", file=sys.stderr)
     return rows
 
 
@@ -201,8 +304,11 @@ def write_external_lanes(parity_dir, external_lanes=None):
                 continue
             np.save(os.path.join(sd, f"parity_c_{lane}.npy"), np.asarray(c))
             results[i].append(dict(seed=seed, out_dtype=out_dtype))
-    doc = dict(lanes=[dict(lane=lane, dtype=dt, seeds=results[i])
-                      for i, (lane, _, dt) in enumerate(external_lanes)])
+    doc = dict(
+        metadata=collect_metadata(),
+        lanes=[dict(lane=lane, dtype=dt, seeds=results[i])
+               for i, (lane, _, dt) in enumerate(external_lanes)],
+    )
     tmp = stale + ".partial"
     with open(tmp, "w") as f:
         json.dump(doc, f)
@@ -221,6 +327,8 @@ def main():
                          "their outputs next to it, for `gemm_parity score DIR`")
     ap.add_argument("--lanes", default="mlx,torch")
     ap.add_argument("--dtypes", default="f32,bf16")
+    ap.add_argument("--variant-suffix", default="",
+                    help="optional suffix appended to backend names (for A/A control runs)")
     args = ap.parse_args()
 
     def emit(rows):
@@ -241,6 +349,10 @@ def main():
         raise SystemExit(f"--iters must be >= 1, got {args.iters}")
     if args.warmup < 0:
         raise SystemExit(f"--warmup must be >= 0, got {args.warmup}")
+    if not all(c.isascii() and (c.isalnum() or c in "_-") for c in args.variant_suffix):
+        raise SystemExit(
+            f"--variant-suffix={args.variant_suffix!r} may contain only ASCII letters, digits, '_' and '-'"
+        )
 
     lanes = args.lanes.split(",")
     unknown = [x for x in lanes if x not in ("mlx", "torch")]
@@ -252,12 +364,15 @@ def main():
         raise SystemExit(f"--dtypes: unknown dtype(s) {bad}; expected f32 and/or bf16")
 
     shapes = shapes_from_env() or SHAPES
+    metadata = collect_metadata()
     rows = []
     for dt in dtypes:
         if "mlx" in lanes:
-            rows += bench_mlx(shapes, args.warmup, args.iters, dt)
+            rows += bench_mlx(shapes, args.warmup, args.iters, dt,
+                              variant_suffix=args.variant_suffix, metadata=metadata)
         if "torch" in lanes:
-            rows += bench_torch(shapes, args.warmup, args.iters, dt)
+            rows += bench_torch(shapes, args.warmup, args.iters, dt,
+                                variant_suffix=args.variant_suffix, metadata=metadata)
     emit(rows)
 
 

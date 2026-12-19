@@ -260,6 +260,8 @@ fn invoke_op<B: Backend + ?Sized>(
         "gelu_tanh_backward" => b.gelu_tanh_backward(dev_t, dev_t).map(|_| ()),
         "relu_forward" => b.relu_forward(dev_t).map(|_| ()),
         "relu_backward" => b.relu_backward(dev_t, dev_t).map(|_| ()),
+        "swiglu_forward" => b.swiglu_forward(dev_t, dev_t).map(|_| ()),
+        "swiglu_backward" => b.swiglu_backward(dev_t, dev_t, dev_t).map(|_| ()),
         "tanh_forward" => b.tanh_forward(dev_t).map(|_| ()),
         "tanh_backward" => b.tanh_backward(dev_t, dev_t).map(|_| ()),
         "sub_forward" => b.sub_forward(dev_t, dev_t).map(|_| ()),
@@ -298,6 +300,14 @@ fn invoke_op<B: Backend + ?Sized>(
         "reduce_min_backward" => b.reduce_min_backward(dev_t, dev_t, 0).map(|_| ()),
         "log_softmax_forward" => b.log_softmax_forward(dev_t).map(|_| ()),
         "log_softmax_backward" => b.log_softmax_backward(dev_t, dev_t).map(|_| ()),
+        "softplus_forward" => b.softplus_forward(dev_t).map(|_| ()),
+        "softplus_backward" => b.softplus_backward(dev_t, dev_t).map(|_| ()),
+        "sequence_log_probs_forward" => {
+            b.sequence_log_probs_forward(dev_t, dev_t, None).map(|_| ())
+        }
+        "sequence_log_probs_backward" => b
+            .sequence_log_probs_backward(dev_t, dev_t, dev_t, None)
+            .map(|_| ()),
         "matmul_forward" => b.matmul_forward(dev_t, dev_t).map(|_| ()),
         "matmul_backward" => b.matmul_backward(dev_t, dev_t, dev_t).map(|_| ()),
         "bce_loss_forward" => b.bce_loss_forward(dev_t, dev_t).map(|_| ()),
@@ -316,6 +326,8 @@ fn invoke_op<B: Backend + ?Sized>(
         "bce_with_logits_with_opts_backward" => b
             .bce_with_logits_with_opts_backward(dev_t, dev_t, None, ojas_core::BceOpts::default())
             .map(|_| ()),
+        "log_sigmoid_forward" => b.log_sigmoid_forward(dev_t).map(|_| ()),
+        "log_sigmoid_backward" => b.log_sigmoid_backward(dev_t, dev_t).map(|_| ()),
         "kl_div_forward" => b.kl_div_forward(dev_t, dev_t).map(|_| ()),
         "kl_div_backward" => b.kl_div_backward(dev_t, dev_t).map(|_| ()),
         "nll_loss_forward" => b.nll_loss_forward(dev_t, dev_t, None).map(|_| ()),
@@ -409,6 +421,9 @@ fn invoke_op<B: Backend + ?Sized>(
             .map(|_| ()),
         "cached_attention_forward" => b
             .cached_attention_forward(dev_t, dev_t, dev_t, 1, None)
+            .map(|_| ()),
+        "cached_attention_masked_forward" => b
+            .cached_attention_masked_forward(dev_t, dev_t, dev_t, 1, None, None)
             .map(|_| ()),
         "cached_attention_forward_with_bias" => b
             .cached_attention_forward_with_bias(dev_t, dev_t, dev_t, 1, None, None, false)

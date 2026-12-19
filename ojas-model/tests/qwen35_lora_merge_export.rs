@@ -52,6 +52,9 @@ fn spec() -> Qwen35Spec {
         eps: 1e-6,
         max_positions: None,
         reserved_token_ids: Vec::new(),
+        attn_output_gate: true,
+        tie_word_embeddings: true,
+        zero_centered_rmsnorm: true,
     }
 }
 

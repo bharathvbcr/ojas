@@ -33,7 +33,7 @@ use ojas_core::{Backend, DType};
 use ojas_io::sha256::open_sha256_hex;
 use ojas_model::qwen35::adapters::{BaseIdentity, QuantStorage, QuantizerRecord};
 use ojas_model::qwen35::{DeviceHooks, LoraInit, OpenConfig, TapeStepProvider};
-use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
+use ojas_model::ActivationCheckpoint;
 use ojas_train::lappi::step::{
     AdamWConfig, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError, StepProvider,
 };

@@ -16,6 +16,10 @@ pub const CHECKPOINT_VERSION: u32 = 1;
 /// Checkpoint schema v2 version number (adds `DType::Fp8E4M3` and `DType::Fp8E5M2` tags).
 pub const CHECKPOINT_VERSION_V2: u32 = 2;
 
+/// Checkpoint schema v3 version number (adds a length-prefixed UTF-8 `shard_digest` field
+/// and supports all v2 dtype tags).
+pub const CHECKPOINT_VERSION_V3: u32 = 3;
+
 /// Magic and version at the front of a checkpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CheckpointPrefix {
@@ -31,6 +35,11 @@ pub fn prefix_bytes() -> [u8; 12] {
 /// Twelve-byte prefix for checkpoint v2 (FP8-capable schema).
 pub fn prefix_bytes_v2() -> [u8; 12] {
     prefix_bytes_for_version(CHECKPOINT_VERSION_V2)
+}
+
+/// Twelve-byte prefix for checkpoint v3 (adds `shard_digest` and supports all v2 dtypes).
+pub fn prefix_bytes_v3() -> [u8; 12] {
+    prefix_bytes_for_version(CHECKPOINT_VERSION_V3)
 }
 
 /// Twelve-byte prefix for a given checkpoint schema version.
@@ -57,7 +66,7 @@ pub fn read_prefix(bytes: &[u8]) -> Result<CheckpointPrefix, OjasError> {
     Ok(prefix)
 }
 
-/// Read a v1 or v2 checkpoint prefix. Any version outside `{1, 2}` is
+/// Read a v1, v2, or v3 checkpoint prefix. Any version outside `{1, 2, 3}` is
 /// [`OjasError::OutOfRange`].
 pub fn read_prefix_versioned(bytes: &[u8]) -> Result<CheckpointPrefix, OjasError> {
     let (magic, rest) = bytes
@@ -83,11 +92,14 @@ pub fn read_prefix_versioned(bytes: &[u8]) -> Result<CheckpointPrefix, OjasError
         detail: "version bytes are not 4 long".to_string(),
     })?;
     let version = u32::from_le_bytes(buf);
-    if version != CHECKPOINT_VERSION && version != CHECKPOINT_VERSION_V2 {
+    if !matches!(
+        version,
+        CHECKPOINT_VERSION | CHECKPOINT_VERSION_V2 | CHECKPOINT_VERSION_V3
+    ) {
         return Err(OjasError::OutOfRange {
             op: "read_prefix",
             detail: format!(
-                "checkpoint version {version} not in {{{CHECKPOINT_VERSION}, {CHECKPOINT_VERSION_V2}}}"
+                "checkpoint version {version} not in {{{CHECKPOINT_VERSION}, {CHECKPOINT_VERSION_V2}, {CHECKPOINT_VERSION_V3}}}"
             ),
         });
     }
@@ -161,6 +173,9 @@ pub struct CheckpointV1 {
     pub rng_state: Vec<u8>,
     /// Data cursor (`data_cursor`).
     pub data_cursor: DataCursor,
+    /// Optional content digest (e.g. SHA-256 hex) of the backing token shard.
+    /// Encoded in checkpoint v3; decoded as `None` for legacy v1 and v2 files.
+    pub shard_digest: Option<String>,
 }
 
 #[cfg(test)]
