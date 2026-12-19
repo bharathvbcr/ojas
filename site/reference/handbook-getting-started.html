@@ -215,7 +215,7 @@ cargo clippy --workspace --all-targets -- -D warnings</code></pre></div>
 <ul>
 <li><strong><code>extensions/tessl</code>:</strong> Apple Silicon Metal 4 extension, registered in the root workspace and target-gated via <code>cfg(target_os = &#34;macos&#34;)</code> so Linux builds compile stubs cleanly without Xcode.
 </li>
-<li><strong><code>ffi/gusset</code>:</strong> In-process Rust/Go FFI runtime contract, registered in the root workspace (<code>ffi/gusset/crates/gusset</code>) and referenced by <code>go/go.mod</code> (<code>replace =&gt; ../ffi/gusset</code>) and <code>go/gusset.pc</code> / <code>go/linux/gusset.pc</code>.
+<li><strong><code>ffi/gusset</code>:</strong> In-process Rust/Go FFI runtime contract, registered in the root workspace (<code>ffi/gusset/crates/gusset</code>) and referenced by <code>go/go.mod</code> (<code>replace =&gt; ../ffi/gusset</code>) and generated pkg-config (<code>go/gen-pkgconfig.sh</code>).
 </li>
 <li><strong><code>sparsl</code> (optional, external):</strong> <code>github.com/bharathvbcr/sparsl</code>. No ojas manifest depends on it.
 </li>
@@ -398,20 +398,17 @@ let cfg = GenerateConfig {
 };
 let tokens = model.generate(&amp;[1, 2, 3, 4], &amp;mut cache, &amp;cfg).unwrap();</code></pre></div>
 <h2 id="7-go-build-libgusseta-then-train">7. Go: build libgusset.a, then train <a class="anchor" href="#7-go-build-libgusseta-then-train" aria-label="Link to this section">#</a></h2>
-<p>The Go package <code>github.com/bharathvbcr/ojas/go</code> links the Rust engine in process. <code>ojas-gusset-engine</code> builds a static library named <code>gusset</code> (<code>ojas-gusset-engine/Cargo.toml:10-14</code>), and cgo links <code>-lgusset</code> through pkg-config (<code>go/gusset.pc</code>).</p>
+<p>The Go package <code>github.com/bharathvbcr/ojas/go</code> links the Rust engine in process. <code>ojas-gusset-engine</code> builds a static library named <code>gusset</code> (<code>ojas-gusset-engine/Cargo.toml:10-14</code>), and cgo links <code>-lgusset</code> through pkg-config (a <code>gusset.pc</code> that <code>go/gen-pkgconfig.sh</code> generates).</p>
 <h3 id="build-and-test">Build and test <a class="anchor" href="#build-and-test" aria-label="Link to this section">#</a></h3>
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code># 1. Build the umbrella Rust static library archive (debug profile)
-cargo build -p ojas-gusset-engine
-
-# 2. Run the Go tests with pkg-config linking against target/debug/libgusset.a
-cd go &amp;&amp; PKG_CONFIG_PATH=&#34;$PWD&#34; go test -a -tags gusset_pkgconfig -count=1 -timeout 15m ./...</code></pre></div>
-<p>Source: <code>README.md:577-580</code> and <code>go/README.md:174-177</code>. What the code confirms:</p>
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code># Quickest path (builds libgusset.a, generates gusset.pc, runs go test -a):
+make -C go test</code></pre></div>
+<p>Source: <code>go/README.md:175-192</code> and <code>go/Makefile</code>. What the code confirms:</p>
 <ul>
-<li><code>-a</code> is mandatory because Go&#39;s build cache does not track <code>libgusset.a</code> (<code>README.md:584</code>). Not reproduced here (unverified as an experiment).
+<li><code>-a</code> is mandatory because Go&#39;s build cache does not track <code>libgusset.a</code>.
 </li>
-<li><code>go/gusset.pc</code> sets its <code>libdir</code> to <code>&lt;prefix&gt;/target/debug</code> and links Apple frameworks, so it assumes the debug profile and macOS. On Linux use <code>PKG_CONFIG_PATH=&#34;$PWD/linux&#34;</code>: <code>go/linux/gusset.pc</code> links glibc libraries and also reads <code>target/debug</code>.
+<li><code>go/gen-pkgconfig.sh</code> generates <code>go/.pkgconfig/&lt;os&gt;-&lt;profile&gt;/gusset.pc</code> for the host OS (<code>darwin</code> or <code>linux</code>), Cargo profile (<code>debug</code> or <code>release</code>), and effective <code>CARGO_TARGET_DIR</code>.
 </li>
-<li>The build tag is <code>gusset_pkgconfig</code> (<code>go/api.go:55</code>).
+<li>The build tag is <code>gusset_pkgconfig</code> (<code>go/api.go</code>).
 </li>
 </ul>
 <h3 id="hello-go">Hello Go <a class="anchor" href="#hello-go" aria-label="Link to this section">#</a></h3>
@@ -461,7 +458,7 @@ fmt.Printf(&#34;step %d loss %.4f\n&#34;, res.Step, res.Loss)</code></pre></div>
 <tr><td>wgpu: &#34;refusing CPU adapter &lt;name&gt;; set OJAS_WGPU_ALLOW_CPU_ADAPTER=1 to allow one (GPU-less CI only)&#34;</td><td>The only adapter is software (lavapipe, SwiftShader)</td><td>Install a real driver, or set the variable to exactly <code>1</code> in CI</td><td><code>ojas-wgpu/src/context.rs:1088-1095</code>; rule at <code>:701-703</code></td></tr>
 <tr><td>wgpu: <code>request_adapter: ...</code></td><td>No adapter at all</td><td><code>WgpuBackend::open</code> returns <code>DeviceError::NoDevice</code> (<code>kind: Vulkan</code>); on Linux install <code>mesa-vulkan-drivers</code> and <code>libvulkan1</code></td><td><code>ojas-wgpu/src/lib.rs:91-96</code>; <code>ojas-wgpu/src/context.rs:1086</code>; <code>README.md:467</code></td></tr>
 <tr><td><code>DeviceError::NotCompiled</code> from <code>HipDevice::open</code>, or a build panic with <code>--features hip</code></td><td>The <code>hip</code> feature is off; with it on, <code>hip-runtime-sys</code>&#39;s build script panics without HIP headers</td><td>Leave it off unless ROCm and its headers are installed</td><td><code>ojas-hip/src/lib.rs:3-12</code></td></tr>
-<tr><td>Go: stale behavior after a Rust change</td><td>cgo links <code>target/debug/libgusset.a</code> and the build cache does not see it change</td><td><code>cargo build -p ojas-gusset-engine</code> then <code>go test -a</code></td><td><code>README.md:584</code>; <code>go/gusset.pc</code></td></tr>
+<tr><td>Go: stale behavior after a Rust change</td><td>cgo links <code>target/debug/libgusset.a</code> and the build cache does not see it change</td><td><code>cargo build -p ojas-gusset-engine</code> then <code>go test -a</code></td><td><code>README.md:584</code>; <code>go/gen-pkgconfig.sh</code></td></tr>
 <tr><td>Go: pkg-config cannot find <code>gusset</code></td><td><code>PKG_CONFIG_PATH</code> does not name the directory with the <code>.pc</code> file</td><td><code>PKG_CONFIG_PATH=&#34;$PWD&#34;</code> from <code>go/</code> (macOS), <code>&#34;$PWD/linux&#34;</code> (Linux)</td><td><code>README.md:580</code>, <code>:584</code></td></tr>
 <tr><td>Go: <code>LoadModel</code> error naming CUDA</td><td><code>DeviceCUDA</code> is refused by name</td><td>Use CPU, CPUParallel, Metal or wgpu</td><td><code>go/api.go:96-100</code>; <code>go/model_test.go:121</code></td></tr>
 <tr><td>Go: <code>ErrCapacity</code> at load</td><td><code>BudgetBytes</code> is above the process memory ceiling (1 GiB default)</td><td><code>SetMemoryCeiling</code> before any model is open</td><td><code>go/api.go:198-203</code></td></tr>

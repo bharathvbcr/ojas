@@ -594,6 +594,8 @@ name = "ojas-capi"
 version = "0.1.0"
 dependencies = [
  "gusset",
+ "ojas-autograd",
+ "ojas-calibrate",
  "ojas-core",
  "ojas-cpu",
  "ojas-data",
@@ -601,7 +603,9 @@ dependencies = [
  "ojas-infer",
  "ojas-io",
  "ojas-model",
+ "ojas-nn",
  "ojas-test-support",
+ "ojas-train",
  "ojas-wgpu",
 ]
 
@@ -792,6 +796,7 @@ dependencies = [
  "ojas-data",
  "ojas-device",
  "ojas-io",
+ "ojas-nn",
 ]
 
 [[package]]

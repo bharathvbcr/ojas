@@ -146,14 +146,14 @@ These numbers are generated from [`docs/data/test-runs.json`](data/test-runs.jso
 
 ## In-Process Go Client Test Suite
 
-**Verified.** `cargo build -p ojas-gusset-engine` then:
+**Verified.** `make -C go test` (or `cargo build -p ojas-gusset-engine`, then):
 ```bash
-cd go && PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count=1 -timeout 15m ./...
+cd go && ./gen-pkgconfig.sh && PKG_CONFIG_PATH="$PWD/.pkgconfig/$(uname -s | tr '[:upper:]' '[:lower:]')-debug" go test -a -tags gusset_pkgconfig -count=1 -timeout 15m ./...
 ```
 Exited 0 with **<!--count:go.passed-->55<!--/count--> tests passed** in the run of <!--count:crates.date-->2026-12-05<!--/count-->.
 
 > [!CAUTION]
-> The `-a` flag is required because Go's build cache does not track changes to external archives like `libgusset.a`. `go/gusset.pc` links Apple frameworks (`-framework Accelerate`, `-framework Metal`); on Linux machines point `PKG_CONFIG_PATH` to `go/linux`.
+> The `-a` flag is required because Go's build cache does not track changes to external archives like `libgusset.a`. `go/gen-pkgconfig.sh` selects macOS Apple frameworks or Linux glibc libraries automatically.
 
 ---
 

@@ -3,8 +3,11 @@ name = "ojas-data"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-rust-version.workspace = true
 repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+homepage.workspace = true
+readme = "README.md"
 description = "Token loader and tokenizer. Lanes B and C."
 
 [dependencies]

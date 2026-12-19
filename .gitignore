@@ -22,6 +22,7 @@ bench/out/
 *.out
 coverage.out
 go/coverage.out
+go/.pkgconfig/
 go.work
 go.work.sum
 bin/

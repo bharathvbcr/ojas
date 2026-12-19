@@ -3,8 +3,8 @@ name = "ojas-oracle"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-rust-version.workspace = true
 repository.workspace = true
+rust-version.workspace = true
 publish = false
 description = "Oracle fixtures (fp64 rows, torch golden fixtures for the nanolab GPT) and the parity gates."
 
