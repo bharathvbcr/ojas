@@ -547,6 +547,94 @@ fn onednn_bce_loss_fails_closed_under_exact_and_allows_fast() {
 }
 
 #[test]
+fn onednn_kldiv_loss_elementwise_exact_guard_and_fast_parity() {
+    let budget = Budget::new(1 << 20);
+    let reg = registry_with_onednn();
+    let log_p_vals = [-0.7f32, -1.25, -0.35, -2.1];
+    let target_vals = [0.2f32, 0.3, 0.0, 0.5];
+    let log_target_vals = [-1.6f32, -1.2, -0.9, -0.69];
+
+    let log_p = Tensor::from_f32(&log_p_vals, &[4], &budget).unwrap();
+    let target = Tensor::from_f32(&target_vals, &[4], &budget).unwrap();
+    let log_target = Tensor::from_f32(&log_target_vals, &[4], &budget).unwrap();
+
+    for use_log_target in [false, true] {
+        let spec = OpSpec::KlDivLoss {
+            reduction: LossReduction::None,
+            log_target: use_log_target,
+        };
+        let t = if use_log_target {
+            log_target.clone()
+        } else {
+            target.clone()
+        };
+
+        // Default dispatch uses Numerics::Exact and must fail closed with Unsupported.
+        let err_default = reg
+            .dispatch(BackendId::Cpu, &budget, &spec, &[log_p.clone(), t.clone()])
+            .unwrap_err();
+        assert!(matches!(
+            err_default,
+            OjasError::Unsupported {
+                op: "op_registry::kl_div_loss",
+                ..
+            }
+        ));
+
+        // Explicit Numerics::Exact must also fail closed with Unsupported.
+        let err_exact = reg
+            .dispatch_with_numerics(
+                BackendId::Cpu,
+                &budget,
+                Numerics::Exact,
+                &spec,
+                &[log_p.clone(), t.clone()],
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err_exact,
+            OjasError::Unsupported {
+                op: "op_registry::kl_div_loss",
+                ..
+            }
+        ));
+
+        // Numerics::Fast succeeds and matches ojas_core::{exp_f64, ln_f64} bit-for-bit.
+        let fast_out = reg
+            .dispatch_with_numerics(
+                BackendId::Cpu,
+                &budget,
+                Numerics::Fast,
+                &spec,
+                &[log_p.clone(), t],
+            )
+            .unwrap();
+        let got = fast_out.outputs[0].to_f32_vec().unwrap();
+        let ref_t = if use_log_target {
+            &log_target_vals
+        } else {
+            &target_vals
+        };
+        for i in 0..4 {
+            let lp = f64::from(log_p_vals[i]);
+            let tv = f64::from(ref_t[i]);
+            let expected = if use_log_target {
+                (ojas_core::exp_f64(tv) * (tv - lp)) as f32
+            } else if tv > 0.0 {
+                (tv * (ojas_core::ln_f64(tv) - lp)) as f32
+            } else {
+                0.0f32
+            };
+            assert_eq!(
+                got[i].to_bits(),
+                expected.to_bits(),
+                "kldiv fast mismatch at i={i} (log_target={use_log_target})"
+            );
+        }
+    }
+}
+
+#[test]
 fn bridge_enforces_non_finite_budget_and_unsupported_backends() {
     let budget = Budget::new(1 << 20);
     let reg = registry_with_onednn();
@@ -814,9 +902,10 @@ fn bridge_bce_matches_exact_golden_bits_and_refuses_invalid_probabilities() {
 
     // Mean reduction must match CpuBackend::bce_loss_forward bit-for-bit across thread counts.
     let bridge_mean = reg
-        .dispatch(
+        .dispatch_with_numerics(
             BackendId::Cpu,
             &budget,
+            Numerics::Fast,
             &OpSpec::BceLoss {
                 reduction: LossReduction::Mean,
             },
@@ -850,9 +939,10 @@ fn bridge_bce_matches_exact_golden_bits_and_refuses_invalid_probabilities() {
 
     // Sum and None reductions preserve exact pure-f64 ln_f64 bits and output dtypes/shapes.
     let bridge_sum = reg
-        .dispatch(
+        .dispatch_with_numerics(
             BackendId::Cpu,
             &budget,
+            Numerics::Fast,
             &OpSpec::BceLoss {
                 reduction: LossReduction::Sum,
             },
@@ -863,9 +953,10 @@ fn bridge_bce_matches_exact_golden_bits_and_refuses_invalid_probabilities() {
     assert_eq!(bridge_sum.outputs[0].dtype(), DType::F32);
 
     let bridge_none = reg
-        .dispatch(
+        .dispatch_with_numerics(
             BackendId::Cpu,
             &budget,
+            Numerics::Fast,
             &OpSpec::BceLoss {
                 reduction: LossReduction::None,
             },
@@ -927,9 +1018,10 @@ fn bridge_bce_matches_exact_golden_bits_and_refuses_invalid_probabilities() {
         ),
     ] {
         let err = reg
-            .dispatch(
+            .dispatch_with_numerics(
                 BackendId::Cpu,
                 &budget,
+                Numerics::Fast,
                 &OpSpec::BceLoss {
                     reduction: LossReduction::Mean,
                 },
@@ -967,9 +1059,10 @@ fn bridge_bce_matches_exact_golden_bits_and_refuses_invalid_probabilities() {
         ),
     ] {
         let err = reg
-            .dispatch(
+            .dispatch_with_numerics(
                 BackendId::Cpu,
                 &budget,
+                Numerics::Fast,
                 &OpSpec::BceLoss {
                     reduction: LossReduction::Mean,
                 },

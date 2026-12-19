@@ -84,6 +84,8 @@ objc2-foundation = { version = "0.3", features = ["NSString", "NSURL", "NSError"
 objc2-metal = { version = "0.3", features = [
     "MTLDevice",
     "MTLLibrary",
+    "MTLFunctionConstantValues",
+    "MTLDataType",
     "MTLBuffer",
     "MTLResource",
     "MTLAllocation",
