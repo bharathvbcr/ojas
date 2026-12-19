@@ -128,15 +128,12 @@ fn load() -> Golden {
     // F's split (`--lower-layers-n 8 --lower-layers-lr-scale 0.1`, default beta2), typed here
     // as the trainer's CLI would be given it and checked against what the builder was run at.
     let o = &m["optimizer"];
-    let recipe = OptimizerRecipe {
-        lr: 1e-2,
-        beta2: recipe::DEFAULT_BETA2,
-        lower_layers: Some(LowerLayers {
+    let recipe = OptimizerRecipe::adamw(1e-2)
+        .with_beta2(recipe::DEFAULT_BETA2)
+        .with_lower_layers(Some(LowerLayers {
             n: 8,
             lr_scale: 0.1,
-        }),
-        matrix_lr: None,
-    };
+        }));
     assert_eq!(o["lr"].as_f64().ok(), Some(recipe.lr));
     assert_eq!(pre["settings"]["lr"].as_f64().ok(), Some(recipe.lr));
     assert_eq!(o["lower_layers_n"].as_u64().ok(), Some(8));

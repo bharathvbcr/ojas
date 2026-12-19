@@ -154,10 +154,7 @@ fn g8_optimizer_phase_equals_hybrid_optimizer_bitwise_over_five_steps() {
 /// by `1/2` before the sum is exact.
 #[test]
 fn two_micro_batches_give_the_mean_gradient_and_mean_loss() {
-    let cfg = TrainConfig {
-        max_grad_norm: 1e30,
-        ..config(1)
-    };
+    let cfg = config(1).with_max_grad_norm(1e30);
     let run = |batches: &[Batch]| {
         let (_tmp, mut t) = trainer(Probe::new(exact(1 << 30)).recording(), cfg.clone());
         let report = t.step_tokens(batches).unwrap();
@@ -282,10 +279,7 @@ fn skip_batch_advances_the_cursor_and_abort_keeps_it() {
         (NonFinitePolicy::Abort, false),
         (NonFinitePolicy::SkipBatch, true),
     ] {
-        let cfg = TrainConfig {
-            on_nonfinite: policy,
-            ..config(2)
-        };
+        let cfg = config(2).with_on_nonfinite(policy);
         let (_tmp, mut t) = trainer(Probe::new(exact(1 << 30)), cfg);
         let start = t.cursor();
         t.backend().fail("linear_forward", 2, Fault::NanOutput);
@@ -306,10 +300,7 @@ fn skip_batch_advances_the_cursor_and_abort_keeps_it() {
 
 #[test]
 fn a_schedule_refusal_comes_before_any_work() {
-    let cfg = TrainConfig {
-        schedule: LrSchedule::wsd(1, 3, 0.2).unwrap(),
-        ..config(1)
-    };
+    let cfg = config(1).with_schedule(LrSchedule::wsd(1, 3, 0.2).unwrap());
     let (_tmp, mut t) = trainer(Probe::new(exact(1 << 30)), cfg);
     // Steps 0..=3 are inside the 3-step WSD schedule (step == total is its
     // last point); step 4 is past it.
@@ -519,10 +510,7 @@ fn construction_and_step_tokens_refuse_bad_input() {
     )
     .is_err());
     let (_tmp, bin) = token_bin(20_000, 256);
-    let zero = TrainConfig {
-        grad_accum: 0,
-        ..config(1)
-    };
+    let zero = config(1).with_grad_accum(0);
     assert!(gpt_trainer(
         exact(1 << 30),
         spec,
@@ -592,10 +580,7 @@ fn construction_and_step_tokens_refuse_bad_input() {
 #[test]
 fn a_zero_grad_clip_is_refused_at_validation() {
     for grad_clip in [0.0f32, -0.0] {
-        let cfg = TrainConfig {
-            max_grad_norm: f64::from(grad_clip),
-            ..config(1)
-        };
+        let cfg = config(1).with_max_grad_norm(f64::from(grad_clip));
         let err = provider_config().validate(&cfg).unwrap_err();
         assert!(
             matches!(&err, OjasError::OutOfRange { detail, .. } if detail.contains("zeroes")),
@@ -614,10 +599,7 @@ fn a_zero_grad_clip_is_refused_at_validation() {
             Err(OjasError::OutOfRange { .. })
         ));
     }
-    let tiny = TrainConfig {
-        max_grad_norm: f64::from(f32::MIN_POSITIVE),
-        ..config(1)
-    };
+    let tiny = config(1).with_max_grad_norm(f64::from(f32::MIN_POSITIVE));
     provider_config().validate(&tiny).unwrap();
 }
 
@@ -923,10 +905,7 @@ fn recorded_step(
     cfg: TrainConfig,
     batches: &[Batch],
 ) -> (ojas_model::StepReport, Vec<Vec<f32>>) {
-    let cfg = TrainConfig {
-        max_grad_norm: 1e30,
-        ..cfg
-    };
+    let cfg = cfg.with_max_grad_norm(1e30);
     let (_tmp, mut t) = trainer_with(Probe::new(exact(1 << 30)).recording(), pcfg, cfg);
     let report = t.step_tokens(batches).unwrap();
     let grads = t
@@ -1111,10 +1090,7 @@ fn a_huge_grad_clip_clips_nothing_and_inf_is_refused_naming_torch() {
     // off) and require the precondition: otherwise this test would also pass
     // on the code before the fix.
     let step_on = |grad_clip: f32, b: &Batch| {
-        let cfg = TrainConfig {
-            max_grad_norm: f64::from(grad_clip),
-            ..config(1)
-        };
+        let cfg = config(1).with_max_grad_norm(f64::from(grad_clip));
         let (_tmp, mut t) = trainer(exact(1 << 30), cfg);
         let report = t.step_tokens(std::slice::from_ref(b)).unwrap();
         (report, snapshot(&t))
@@ -1135,10 +1111,7 @@ fn a_huge_grad_clip_clips_nothing_and_inf_is_refused_naming_torch() {
     let (clip_off, state_off) = step_on(1e30, &small);
     assert_eq!(report.grad_norm.to_bits(), clip_off.grad_norm.to_bits());
     assert_eq!(state, state_off);
-    let inf = TrainConfig {
-        max_grad_norm: f64::INFINITY,
-        ..config(1)
-    };
+    let inf = config(1).with_max_grad_norm(f64::INFINITY);
     match provider_config().validate(&inf).unwrap_err() {
         OjasError::OutOfRange { detail, .. } => {
             assert!(
@@ -1171,10 +1144,7 @@ fn warmup_zero_trains_at_the_peak_from_step_zero() {
 const MAX_SKIPS: usize = 8;
 
 fn skip_config() -> TrainConfig {
-    TrainConfig {
-        on_nonfinite: NonFinitePolicy::SkipBatch,
-        ..config(1)
-    }
+    config(1).with_on_nonfinite(NonFinitePolicy::SkipBatch)
 }
 
 /// Fail the first `linear_forward` of the next step with a NaN.

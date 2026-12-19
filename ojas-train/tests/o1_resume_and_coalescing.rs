@@ -13,9 +13,7 @@ use ojas_train::schedule::LrSchedule;
 use ojas_train::step::{
     AdamWConfig, BankMode, HiddenGrad, ParamSpec, SequenceJob, StepError, StepProvider,
 };
-use ojas_train::trainer::{
-    Hooks, NonFinitePolicy, Objective, ResumeState, TrainConfig, TrainError, Trainer,
-};
+use ojas_train::trainer::{Hooks, Objective, ResumeState, TrainConfig, TrainError, Trainer};
 
 struct CountingBatches {
     cursor: u64,
@@ -52,21 +50,13 @@ impl Iterator for CountingBatches {
 }
 
 fn make_config(total_steps: u64, grad_accum: u32, seed: u64) -> TrainConfig {
-    TrainConfig {
-        schedule: LrSchedule::new(1e-2, total_steps, 1, 1e-3).expect("schedule"),
-        cap: WallClockCap::new(3600.0).expect("cap"),
-        grad_accum,
-        optimizer: OptimizerRecipe::adamw(1e-2),
-        max_grad_norm: 1.0,
-        epoch: 0,
-        epochs: 1,
-        seed,
-        checkpoint: None,
-        eta: None,
-        on_nonfinite: NonFinitePolicy::Abort,
-        tokenizer_hash: [0u8; 32],
-        git_sha: [0u8; 20],
-    }
+    TrainConfig::new(
+        LrSchedule::new(1e-2, total_steps, 1, 1e-3).expect("schedule"),
+        OptimizerRecipe::adamw(1e-2),
+        WallClockCap::new(3600.0).expect("cap"),
+    )
+    .with_grad_accum(grad_accum)
+    .with_seed(seed)
 }
 
 #[test]
