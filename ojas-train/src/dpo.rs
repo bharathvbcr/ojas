@@ -23,8 +23,8 @@ use std::path::{Path, PathBuf};
 
 use ojas_autograd::{Tape, Var};
 use ojas_core::step::{
-    AdamWConfig, AdapterMode, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError,
-    StepProvider,
+    AdamWConfig, AdapterMode, BankMode, CheckpointContext, PreferencePairJob, RowTargets,
+    SequenceJob, StepError, StepProvider,
 };
 use ojas_core::{exp_f64, log1p_f64, Backend, OjasError, Tensor};
 use ojas_data::{CounterRng, DatasetError, PreferencePair, PreferencePairDataset};
@@ -647,87 +647,146 @@ impl DpoTrainer {
         let mut ref_passes = 0u64;
         let mut step_indices = Vec::with_capacity(accum);
 
-        for pair_slot in 0..accum {
-            let pair_idx = self.next_pair_index(ds_len);
-            step_indices.push((self.epoch, pair_idx));
-            let pair = dataset.pair(pair_idx)?.clone();
-            let (chosen_buf, rejected_buf) = pair_buffers(&pair)?;
+        if provider.supports_device_dpo() {
+            let mut pair_meta = Vec::with_capacity(accum);
+            for pair_slot in 0..accum {
+                let pair_idx = self.next_pair_index(ds_len);
+                step_indices.push((self.epoch, pair_idx));
+                let pair = dataset.pair(pair_idx)?.clone();
+                let (chosen_buf, rejected_buf) = pair_buffers(&pair)?;
+                let mode = if pair_slot == 0 {
+                    BankMode::Overwrite
+                } else {
+                    BankMode::Add
+                };
+                let pair_job = PreferencePairJob {
+                    chosen: chosen_buf.as_job(0.0),
+                    rejected: rejected_buf.as_job(0.0),
+                    beta: self.config.beta,
+                    accum,
+                    cached_ref_logps: pair.ref_logps,
+                };
+                provider.accumulate_preference_pair(&pair_job, mode)?;
+                pair_meta.push((pair_idx, pair.ref_logps.is_none()));
+            }
 
-            // 1. Frozen reference log-probabilities (cache hit or AdapterMode::Disabled).
-            let (ref_chosen_logp, ref_rejected_logp) = if let Some(cached) = pair.ref_logps {
-                cached
-            } else {
-                let ref_chosen_ce =
-                    provider.score_forward(&chosen_buf.as_job(0.0), AdapterMode::Disabled)?;
-                let ref_rejected_ce =
-                    provider.score_forward(&rejected_buf.as_job(0.0), AdapterMode::Disabled)?;
-                if !ref_chosen_ce.is_finite() || !ref_rejected_ce.is_finite() {
+            let reports = provider.finish_preference_step()?;
+            if reports.len() != accum {
+                return Err(DpoError::Provider(StepError::Contract(format!(
+                    "finish_preference_step returned {} reports for {accum} pairs",
+                    reports.len()
+                ))));
+            }
+            for ((pair_idx, was_uncached), rep) in pair_meta.into_iter().zip(reports) {
+                if !rep.loss.is_finite()
+                    || !rep.margin.is_finite()
+                    || !rep.reward_chosen.is_finite()
+                    || !rep.reward_rejected.is_finite()
+                    || !rep.ref_chosen_logp.is_finite()
+                    || !rep.ref_rejected_logp.is_finite()
+                {
                     return Err(DpoError::NonFinite(format!(
-                        "pair {pair_idx}: reference cross-entropy ({ref_chosen_ce}, {ref_rejected_ce}) is not finite"
+                        "pair {pair_idx}: non-finite device DPO report {rep:?}"
                     )));
                 }
-                ref_passes += 2;
-                let logps = (-ref_chosen_ce, -ref_rejected_ce);
-                if self.config.cache_reference_logps {
-                    dataset.set_ref_logps(pair_idx, logps.0, logps.1)?;
+                if was_uncached && self.config.cache_reference_logps {
+                    dataset.set_ref_logps(pair_idx, rep.ref_chosen_logp, rep.ref_rejected_logp)?;
                 }
-                logps
-            };
-
-            // 2. Policy forward-only scoring (AdapterMode::Enabled, no backward).
-            let pol_chosen_ce =
-                provider.score_forward(&chosen_buf.as_job(0.0), AdapterMode::Enabled)?;
-            let pol_rejected_ce =
-                provider.score_forward(&rejected_buf.as_job(0.0), AdapterMode::Enabled)?;
-            if !pol_chosen_ce.is_finite() || !pol_rejected_ce.is_finite() {
-                return Err(DpoError::NonFinite(format!(
-                    "pair {pair_idx}: policy cross-entropy ({pol_chosen_ce}, {pol_rejected_ce}) is not finite"
-                )));
+                ref_passes += rep.ref_forward_passes;
+                loss_sum += rep.loss;
+                margin_sum += rep.margin;
+                reward_chosen_sum += rep.reward_chosen;
+                reward_rejected_sum += rep.reward_rejected;
+                if rep.margin > 0.0 {
+                    positive_margins += 1;
+                }
             }
+        } else {
+            for pair_slot in 0..accum {
+                let pair_idx = self.next_pair_index(ds_len);
+                step_indices.push((self.epoch, pair_idx));
+                let pair = dataset.pair(pair_idx)?.clone();
+                let (chosen_buf, rejected_buf) = pair_buffers(&pair)?;
 
-            // 3. Exact host f64 DPO margin, loss, and signed gradient scales.
-            let eval = dpo_eval_pair(
-                -pol_chosen_ce,
-                -pol_rejected_ce,
-                ref_chosen_logp,
-                ref_rejected_logp,
-                self.config.beta,
-                accum,
-            )?;
+                // 1. Frozen reference log-probabilities (cache hit or AdapterMode::Disabled).
+                let (ref_chosen_logp, ref_rejected_logp) = if let Some(cached) = pair.ref_logps {
+                    cached
+                } else {
+                    let ref_chosen_ce =
+                        provider.score_forward(&chosen_buf.as_job(0.0), AdapterMode::Disabled)?;
+                    let ref_rejected_ce =
+                        provider.score_forward(&rejected_buf.as_job(0.0), AdapterMode::Disabled)?;
+                    if !ref_chosen_ce.is_finite() || !ref_rejected_ce.is_finite() {
+                        return Err(DpoError::NonFinite(format!(
+                            "pair {pair_idx}: reference cross-entropy ({ref_chosen_ce}, {ref_rejected_ce}) is not finite"
+                        )));
+                    }
+                    ref_passes += 2;
+                    let logps = (-ref_chosen_ce, -ref_rejected_ce);
+                    if self.config.cache_reference_logps {
+                        dataset.set_ref_logps(pair_idx, logps.0, logps.1)?;
+                    }
+                    logps
+                };
 
-            let chosen_scale = quantize_dpo_scale(eval.chosen_scale, "chosen_scale")?;
-            let rejected_scale = quantize_dpo_scale(eval.rejected_scale, "rejected_scale")?;
+                // 2. Policy forward-only scoring (AdapterMode::Enabled, no backward).
+                let pol_chosen_ce =
+                    provider.score_forward(&chosen_buf.as_job(0.0), AdapterMode::Enabled)?;
+                let pol_rejected_ce =
+                    provider.score_forward(&rejected_buf.as_job(0.0), AdapterMode::Enabled)?;
+                if !pol_chosen_ce.is_finite() || !pol_rejected_ce.is_finite() {
+                    return Err(DpoError::NonFinite(format!(
+                        "pair {pair_idx}: policy cross-entropy ({pol_chosen_ce}, {pol_rejected_ce}) is not finite"
+                    )));
+                }
 
-            // 4. Sequential signed-scale gradient accumulation (one sequence graph at a time).
-            let chosen_mode = if pair_slot == 0 {
-                BankMode::Overwrite
-            } else {
-                BankMode::Add
-            };
-            let chosen_acc_ce =
-                provider.accumulate_signed(&chosen_buf.as_job(chosen_scale), chosen_mode, None)?;
-            if !chosen_acc_ce.is_finite() {
-                return Err(DpoError::NonFinite(format!(
-                    "pair {pair_idx}: chosen accumulate cross-entropy is {chosen_acc_ce}"
-                )));
-            }
-            let rejected_acc_ce = provider.accumulate_signed(
-                &rejected_buf.as_job(rejected_scale),
-                BankMode::Add,
-                None,
-            )?;
-            if !rejected_acc_ce.is_finite() {
-                return Err(DpoError::NonFinite(format!(
-                    "pair {pair_idx}: rejected accumulate cross-entropy is {rejected_acc_ce}"
-                )));
-            }
+                // 3. Exact host f64 DPO margin, loss, and signed gradient scales.
+                let eval = dpo_eval_pair(
+                    -pol_chosen_ce,
+                    -pol_rejected_ce,
+                    ref_chosen_logp,
+                    ref_rejected_logp,
+                    self.config.beta,
+                    accum,
+                )?;
 
-            loss_sum += eval.loss;
-            margin_sum += eval.margin;
-            reward_chosen_sum += eval.reward_chosen;
-            reward_rejected_sum += eval.reward_rejected;
-            if eval.margin > 0.0 {
-                positive_margins += 1;
+                let chosen_scale = quantize_dpo_scale(eval.chosen_scale, "chosen_scale")?;
+                let rejected_scale = quantize_dpo_scale(eval.rejected_scale, "rejected_scale")?;
+
+                // 4. Sequential signed-scale gradient accumulation (one sequence graph at a time).
+                let chosen_mode = if pair_slot == 0 {
+                    BankMode::Overwrite
+                } else {
+                    BankMode::Add
+                };
+                let chosen_acc_ce = provider.accumulate_signed(
+                    &chosen_buf.as_job(chosen_scale),
+                    chosen_mode,
+                    None,
+                )?;
+                if !chosen_acc_ce.is_finite() {
+                    return Err(DpoError::NonFinite(format!(
+                        "pair {pair_idx}: chosen accumulate cross-entropy is {chosen_acc_ce}"
+                    )));
+                }
+                let rejected_acc_ce = provider.accumulate_signed(
+                    &rejected_buf.as_job(rejected_scale),
+                    BankMode::Add,
+                    None,
+                )?;
+                if !rejected_acc_ce.is_finite() {
+                    return Err(DpoError::NonFinite(format!(
+                        "pair {pair_idx}: rejected accumulate cross-entropy is {rejected_acc_ce}"
+                    )));
+                }
+
+                loss_sum += eval.loss;
+                margin_sum += eval.margin;
+                reward_chosen_sum += eval.reward_chosen;
+                reward_rejected_sum += eval.reward_rejected;
+                if eval.margin > 0.0 {
+                    positive_margins += 1;
+                }
             }
         }
 
