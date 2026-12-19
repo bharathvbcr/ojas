@@ -701,6 +701,14 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         GridKind::Folded("lane i >= word 0 (elements)"),
     ),
     (
+        "exact_strided_unary",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "exact_strided_binary",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
         "exact_adamw_check",
         GridKind::Folded("lane i >= word 0 (elements)"),
     ),

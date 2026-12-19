@@ -27,6 +27,16 @@ static inline bool f32_nonfinite(float x) {
     return (as_type<uint>(x) & 0x7f800000u) == 0x7f800000u;
 }
 
+static inline void exact_raise(device atomic_uint *status) {
+    atomic_store_explicit(status, 1u, memory_order_relaxed);
+}
+
+static inline void exact_report(device atomic_uint *status, float x) {
+    if (f32_nonfinite(x)) {
+        exact_raise(status);
+    }
+}
+
 static inline U64 u64_add(U64 a, U64 b) {
     uint lo = a.lo + b.lo;
     uint carry = (lo < a.lo) ? 1u : 0u;
@@ -475,6 +485,7 @@ kernel void exact_rms_norm_fwd_f32(
     constant uint &rows [[buffer(3)]],
     constant uint &dim [[buffer(4)]],
     constant float &eps [[buffer(5)]],
+    device atomic_uint *status [[buffer(6)]],
     uint row [[thread_position_in_grid]])
 {
     if (row >= rows || dim == 0u) return;
@@ -482,14 +493,20 @@ kernel void exact_rms_norm_fwd_f32(
     float sum_sq = 0.0f;
     for (uint c = 0u; c < dim; ++c) {
         float v = x[base + c];
+        exact_report(status, v);
         float sq = v * v;
         sum_sq = sum_sq + sq;
     }
     float denom = sum_sq / float(dim) + eps;
     float rstd = 1.0f / sqrt(denom);
+    exact_report(status, rstd);
     for (uint c = 0u; c < dim; ++c) {
+        float wc = w[c];
+        exact_report(status, wc);
         float tmp = x[base + c] * rstd;
-        y[base + c] = tmp * w[c];
+        float out_v = tmp * wc;
+        exact_report(status, out_v);
+        y[base + c] = out_v;
     }
 }
 
@@ -502,6 +519,7 @@ kernel void exact_rms_norm_bwd_dx_f32(
     constant uint &rows [[buffer(5)]],
     constant uint &dim [[buffer(6)]],
     constant float &eps [[buffer(7)]],
+    device atomic_uint *status [[buffer(8)]],
     uint row [[thread_position_in_grid]])
 {
     if (row >= rows || dim == 0u) return;
@@ -509,15 +527,21 @@ kernel void exact_rms_norm_bwd_dx_f32(
     float sum_sq = 0.0f;
     for (uint c = 0u; c < dim; ++c) {
         float v = x[base + c];
+        exact_report(status, v);
         float sq = v * v;
         sum_sq = sum_sq + sq;
     }
     float denom = sum_sq / float(dim) + eps;
     float rstd = 1.0f / sqrt(denom);
+    exact_report(status, rstd);
     rstd_out[row] = rstd;
     float dot = 0.0f;
     for (uint c = 0u; c < dim; ++c) {
-        float dxhat = gy[base + c] * w[c];
+        float g = gy[base + c];
+        float wc = w[c];
+        exact_report(status, g);
+        exact_report(status, wc);
+        float dxhat = g * wc;
         float xhat = x[base + c] * rstd;
         float prod = dxhat * xhat;
         dot = dot + prod;
@@ -529,7 +553,9 @@ kernel void exact_rms_norm_bwd_dx_f32(
         float xhat = x[base + c] * rstd;
         float term = xhat * mean;
         float sub = dxhat - term;
-        gx[base + c] = sub * rstd;
+        float out_v = sub * rstd;
+        exact_report(status, out_v);
+        gx[base + c] = out_v;
     }
 }
 
@@ -540,16 +566,24 @@ kernel void exact_rms_norm_bwd_dw_f32(
     device float *gw [[buffer(3)]],
     constant uint &rows [[buffer(4)]],
     constant uint &dim [[buffer(5)]],
+    device atomic_uint *status [[buffer(6)]],
     uint col [[thread_position_in_grid]])
 {
     if (col >= dim) return;
     float acc = 0.0f;
     for (uint r = 0u; r < rows; ++r) {
         ulong off = (ulong)r * (ulong)dim + (ulong)col;
-        float xhat = x[off] * rstd[r];
-        float prod = gy[off] * xhat;
+        float xv = x[off];
+        float rv = rstd[r];
+        float gv = gy[off];
+        exact_report(status, xv);
+        exact_report(status, rv);
+        exact_report(status, gv);
+        float xhat = xv * rv;
+        float prod = gv * xhat;
         acc = acc + prod;
     }
+    exact_report(status, acc);
     gw[col] = acc;
 }
 
@@ -560,21 +594,27 @@ kernel void exact_softmax_fwd_f32(
     device float *y [[buffer(1)]],
     constant uint &rows [[buffer(2)]],
     constant uint &dim [[buffer(3)]],
+    device atomic_uint *status [[buffer(4)]],
     uint row [[thread_position_in_grid]])
 {
     if (row >= rows || dim == 0u) return;
     ulong base = (ulong)row * (ulong)dim;
     float mx = x[base];
+    exact_report(status, mx);
     for (uint c = 1u; c < dim; ++c) {
         float v = x[base + c];
+        exact_report(status, v);
         if (v > mx) mx = v;
     }
     float sum = 0.0f;
     for (uint c = 0u; c < dim; ++c) {
         sum = sum + exp_exact_f32(x[base + c] - mx);
     }
+    exact_report(status, sum);
     for (uint c = 0u; c < dim; ++c) {
-        y[base + c] = exp_exact_f32(x[base + c] - mx) / sum;
+        float p = exp_exact_f32(x[base + c] - mx) / sum;
+        exact_report(status, p);
+        y[base + c] = p;
     }
 }
 
@@ -584,19 +624,26 @@ kernel void exact_softmax_bwd_f32(
     device float *gx [[buffer(2)]],
     constant uint &rows [[buffer(3)]],
     constant uint &dim [[buffer(4)]],
+    device atomic_uint *status [[buffer(5)]],
     uint row [[thread_position_in_grid]])
 {
     if (row >= rows) return;
     ulong base = (ulong)row * (ulong)dim;
     F64 dot{0u, 0u};
     for (uint c = 0u; c < dim; ++c) {
-        F64 prod = f64_mul(f64_from_f32(y[base + c]), f64_from_f32(gy[base + c]));
+        float yv_f = y[base + c];
+        float gv_f = gy[base + c];
+        exact_report(status, yv_f);
+        exact_report(status, gv_f);
+        F64 prod = f64_mul(f64_from_f32(yv_f), f64_from_f32(gv_f));
         dot = f64_add(dot, prod);
     }
     for (uint c = 0u; c < dim; ++c) {
         F64 yv = f64_from_f32(y[base + c]);
         F64 gv = f64_from_f32(gy[base + c]);
-        gx[base + c] = f64_to_f32(f64_mul(yv, f64_sub(gv, dot)));
+        float out_v = f64_to_f32(f64_mul(yv, f64_sub(gv, dot)));
+        exact_report(status, out_v);
+        gx[base + c] = out_v;
     }
 }
 
@@ -608,14 +655,21 @@ static inline float exact_sdpa_score(
     ulong q_off,
     ulong k_off,
     uint dim,
-    float scale)
+    float scale,
+    device atomic_uint *status)
 {
     float dot = 0.0f;
     for (uint d = 0u; d < dim; ++d) {
-        float prod = q[q_off + d] * k[k_off + d];
+        float qv = q[q_off + d];
+        float kv = k[k_off + d];
+        exact_report(status, qv);
+        exact_report(status, kv);
+        float prod = qv * kv;
         dot = dot + prod;
     }
-    return dot * scale;
+    float sc = dot * scale;
+    exact_report(status, sc);
+    return sc;
 }
 
 struct ExactSdpaParams {
@@ -635,6 +689,7 @@ kernel void exact_causal_sdpa_fwd_f32(
     device float *out [[buffer(3)]],
     device float *lse_out [[buffer(4)]],
     constant ExactSdpaParams &p [[buffer(5)]],
+    device atomic_uint *status [[buffer(6)]],
     uint idx [[thread_position_in_grid]])
 {
     if ((ulong)idx >= (ulong)p.total_heads * (ulong)p.time) return;
@@ -650,25 +705,30 @@ kernel void exact_causal_sdpa_fwd_f32(
     if (p.window > 0u && t + 1u > p.window) {
         k_start = t + 1u - p.window;
     }
-    float mx = exact_sdpa_score(q, k, q_off, kv_head_off + (ulong)k_start * (ulong)p.dim, p.dim, p.scale);
+    float mx = exact_sdpa_score(q, k, q_off, kv_head_off + (ulong)k_start * (ulong)p.dim, p.dim, p.scale, status);
     for (uint j = k_start + 1u; j <= t; ++j) {
-        float sc = exact_sdpa_score(q, k, q_off, kv_head_off + (ulong)j * (ulong)p.dim, p.dim, p.scale);
+        float sc = exact_sdpa_score(q, k, q_off, kv_head_off + (ulong)j * (ulong)p.dim, p.dim, p.scale, status);
         if (sc > mx) mx = sc;
     }
     float sum = 0.0f;
     for (uint j = k_start; j <= t; ++j) {
-        float sc = exact_sdpa_score(q, k, q_off, kv_head_off + (ulong)j * (ulong)p.dim, p.dim, p.scale);
+        float sc = exact_sdpa_score(q, k, q_off, kv_head_off + (ulong)j * (ulong)p.dim, p.dim, p.scale, status);
         sum = sum + exp_exact_f32(sc - mx);
     }
-    lse_out[idx] = log_sum_exp_exact_f32(mx, sum);
+    float lse = log_sum_exp_exact_f32(mx, sum);
+    exact_report(status, lse);
+    lse_out[idx] = lse;
     for (uint d = 0u; d < p.dim; ++d) {
         float acc = 0.0f;
         for (uint j = k_start; j <= t; ++j) {
-            float sc = exact_sdpa_score(q, k, q_off, kv_head_off + (ulong)j * (ulong)p.dim, p.dim, p.scale);
+            float sc = exact_sdpa_score(q, k, q_off, kv_head_off + (ulong)j * (ulong)p.dim, p.dim, p.scale, status);
             float prob = exp_exact_f32(sc - mx) / sum;
-            float prod = prob * v[kv_head_off + (ulong)j * (ulong)p.dim + (ulong)d];
+            float vv = v[kv_head_off + (ulong)j * (ulong)p.dim + (ulong)d];
+            exact_report(status, vv);
+            float prod = prob * vv;
             acc = acc + prod;
         }
+        exact_report(status, acc);
         out[q_off + d] = acc;
     }
 }
@@ -679,15 +739,21 @@ kernel void exact_causal_sdpa_bwd_delta_f32(
     device float *delta [[buffer(2)]],
     constant uint &total_rows [[buffer(3)]],
     constant uint &dim [[buffer(4)]],
+    device atomic_uint *status [[buffer(5)]],
     uint idx [[thread_position_in_grid]])
 {
     if (idx >= total_rows) return;
     ulong base = (ulong)idx * (ulong)dim;
     float acc = 0.0f;
     for (uint d = 0u; d < dim; ++d) {
-        float prod = gy[base + (ulong)d] * out[base + (ulong)d];
+        float g = gy[base + (ulong)d];
+        float o = out[base + (ulong)d];
+        exact_report(status, g);
+        exact_report(status, o);
+        float prod = g * o;
         acc = acc + prod;
     }
+    exact_report(status, acc);
     delta[idx] = acc;
 }
 
@@ -700,6 +766,7 @@ kernel void exact_causal_sdpa_bwd_dq_f32(
     device const float *delta [[buffer(5)]],
     device float *gq [[buffer(6)]],
     constant ExactSdpaParams &p [[buffer(7)]],
+    device atomic_uint *status [[buffer(8)]],
     uint idx [[thread_position_in_grid]])
 {
     if ((ulong)idx >= (ulong)p.total_heads * (ulong)p.time) return;
@@ -717,15 +784,22 @@ kernel void exact_causal_sdpa_bwd_dq_f32(
     }
     float row_lse = lse[idx];
     float expected = delta[idx];
+    exact_report(status, row_lse);
+    exact_report(status, expected);
     for (uint d = 0u; d < p.dim; ++d) {
         float acc = 0.0f;
         for (uint j = k_start; j <= t; ++j) {
             ulong k_off = kv_head_off + (ulong)j * (ulong)p.dim;
-            float sc = exact_sdpa_score(q, k, q_off, k_off, p.dim, p.scale);
+            float sc = exact_sdpa_score(q, k, q_off, k_off, p.dim, p.scale, status);
             float prob = exp_exact_f32(sc - row_lse);
+            exact_report(status, prob);
             float dp = 0.0f;
             for (uint c = 0u; c < p.dim; ++c) {
-                float pv = gy[q_off + (ulong)c] * v[k_off + (ulong)c];
+                float gv = gy[q_off + (ulong)c];
+                float vv = v[k_off + (ulong)c];
+                exact_report(status, gv);
+                exact_report(status, vv);
+                float pv = gv * vv;
                 dp = dp + pv;
             }
             float diff = dp - expected;
@@ -734,6 +808,7 @@ kernel void exact_causal_sdpa_bwd_dq_f32(
             float prod = coef * k[k_off + (ulong)d];
             acc = acc + prod;
         }
+        exact_report(status, acc);
         gq[q_off + (ulong)d] = acc;
     }
 }
@@ -747,6 +822,7 @@ kernel void exact_causal_sdpa_bwd_dk_f32(
     device const float *delta [[buffer(5)]],
     device float *gk [[buffer(6)]],
     constant ExactSdpaParams &p [[buffer(7)]],
+    device atomic_uint *status [[buffer(8)]],
     uint idx [[thread_position_in_grid]])
 {
     uint rep = p.heads / p.kv_heads;
@@ -769,20 +845,30 @@ kernel void exact_causal_sdpa_bwd_dk_f32(
             for (uint t = j; t < t_end; ++t) {
                 ulong row_idx = q_head_off + (ulong)t;
                 ulong q_off = row_idx * (ulong)p.dim;
-                float sc = exact_sdpa_score(q, k, q_off, k_off, p.dim, p.scale);
-                float prob = exp_exact_f32(sc - lse[row_idx]);
+                float sc = exact_sdpa_score(q, k, q_off, k_off, p.dim, p.scale, status);
+                float row_lse = lse[row_idx];
+                exact_report(status, row_lse);
+                float prob = exp_exact_f32(sc - row_lse);
+                exact_report(status, prob);
                 float dp = 0.0f;
                 for (uint c = 0u; c < p.dim; ++c) {
-                    float pv = gy[q_off + (ulong)c] * v[k_off + (ulong)c];
+                    float gv = gy[q_off + (ulong)c];
+                    float vv = v[k_off + (ulong)c];
+                    exact_report(status, gv);
+                    exact_report(status, vv);
+                    float pv = gv * vv;
                     dp = dp + pv;
                 }
-                float diff = dp - delta[row_idx];
+                float row_delta = delta[row_idx];
+                exact_report(status, row_delta);
+                float diff = dp - row_delta;
                 float p_diff = prob * diff;
                 float coef = p.scale * p_diff;
                 float prod = coef * q[q_off + (ulong)d];
                 acc = acc + prod;
             }
         }
+        exact_report(status, acc);
         gk[k_off + (ulong)d] = acc;
     }
 }
@@ -794,6 +880,7 @@ kernel void exact_causal_sdpa_bwd_dv_f32(
     device const float *lse [[buffer(3)]],
     device float *gv [[buffer(4)]],
     constant ExactSdpaParams &p [[buffer(5)]],
+    device atomic_uint *status [[buffer(6)]],
     uint idx [[thread_position_in_grid]])
 {
     uint rep = p.heads / p.kv_heads;
@@ -816,12 +903,18 @@ kernel void exact_causal_sdpa_bwd_dv_f32(
             for (uint t = j; t < t_end; ++t) {
                 ulong row_idx = q_head_off + (ulong)t;
                 ulong q_off = row_idx * (ulong)p.dim;
-                float sc = exact_sdpa_score(q, k, q_off, k_off, p.dim, p.scale);
-                float prob = exp_exact_f32(sc - lse[row_idx]);
-                float prod = prob * gy[q_off + (ulong)d];
+                float sc = exact_sdpa_score(q, k, q_off, k_off, p.dim, p.scale, status);
+                float row_lse = lse[row_idx];
+                exact_report(status, row_lse);
+                float prob = exp_exact_f32(sc - row_lse);
+                exact_report(status, prob);
+                float g = gy[q_off + (ulong)d];
+                exact_report(status, g);
+                float prod = prob * g;
                 acc = acc + prod;
             }
         }
+        exact_report(status, acc);
         gv[k_off + (ulong)d] = acc;
     }
 }
@@ -841,6 +934,7 @@ kernel void exact_ce_fwd_rows_f32(
     device const uint *targets [[buffer(1)]],
     device float *row_loss [[buffer(2)]],
     constant ExactCeParams &p [[buffer(3)]],
+    device atomic_uint *status [[buffer(4)]],
     uint row [[thread_position_in_grid]])
 {
     if (row >= p.rows || p.vocab == 0u) return;
@@ -850,13 +944,16 @@ kernel void exact_ce_fwd_rows_f32(
         return;
     }
     if (tgt >= p.vocab) {
+        exact_raise(status);
         row_loss[row] = f64_to_f32(F64{0x7ff80000u, 0u});
         return;
     }
     ulong base = (ulong)row * (ulong)p.vocab;
     float mx = logits[base];
+    exact_report(status, mx);
     for (uint c = 1u; c < p.vocab; ++c) {
         float v = logits[base + c];
+        exact_report(status, v);
         if (v > mx) mx = v;
     }
     float picked = logits[base + tgt];
@@ -880,6 +977,7 @@ kernel void exact_ce_fwd_rows_f32(
     } else {
         loss = (mx + ln_exact_f32(sum)) - picked;
     }
+    exact_report(status, loss);
     row_loss[row] = loss;
 }
 
@@ -888,14 +986,19 @@ kernel void exact_ce_fwd_mean_f32(
     device float *out_mean [[buffer(1)]],
     constant uint &rows [[buffer(2)]],
     constant float &denom [[buffer(3)]],
+    device atomic_uint *status [[buffer(4)]],
     uint tid [[thread_position_in_grid]])
 {
     if (tid != 0u) return;
     float total = 0.0f;
     for (uint r = 0u; r < rows; ++r) {
-        total = total + row_loss[r];
+        float rl = row_loss[r];
+        exact_report(status, rl);
+        total = total + rl;
     }
-    out_mean[0] = total / denom;
+    float mean = total / denom;
+    exact_report(status, mean);
+    out_mean[0] = mean;
 }
 
 kernel void exact_ce_bwd_f32(
@@ -903,6 +1006,7 @@ kernel void exact_ce_bwd_f32(
     device const uint *targets [[buffer(1)]],
     device float *grad [[buffer(2)]],
     constant ExactCeParams &p [[buffer(3)]],
+    device atomic_uint *status [[buffer(4)]],
     uint row [[thread_position_in_grid]])
 {
     if (row >= p.rows || p.vocab == 0u) return;
@@ -915,6 +1019,7 @@ kernel void exact_ce_bwd_f32(
         return;
     }
     if (tgt >= p.vocab) {
+        exact_raise(status);
         float qnan = f64_to_f32(F64{0x7ff80000u, 0u});
         for (uint c = 0u; c < p.vocab; ++c) {
             grad[base + c] = qnan;
@@ -922,8 +1027,10 @@ kernel void exact_ce_bwd_f32(
         return;
     }
     float mx = logits[base];
+    exact_report(status, mx);
     for (uint c = 1u; c < p.vocab; ++c) {
         float v = logits[base + c];
+        exact_report(status, v);
         if (v > mx) mx = v;
     }
     float picked = logits[base + tgt];
@@ -942,11 +1049,14 @@ kernel void exact_ce_bwd_f32(
     if (other > 0.0f) {
         float d = 1.0f + other;
         for (uint c = 0u; c < p.vocab; ++c) {
+            float g = 0.0f;
             if (c == tgt) {
-                grad[base + c] = -(other / d) / p.denom;
+                g = -(other / d) / p.denom;
             } else {
-                grad[base + c] = (exp_exact_f32(logits[base + c] - mx) / d) / p.denom;
+                g = (exp_exact_f32(logits[base + c] - mx) / d) / p.denom;
             }
+            exact_report(status, g);
+            grad[base + c] = g;
         }
     } else {
         for (uint c = 0u; c < p.vocab; ++c) {
@@ -955,6 +1065,7 @@ kernel void exact_ce_bwd_f32(
             if (c == tgt) {
                 g = g - (1.0f / p.denom);
             }
+            exact_report(status, g);
             grad[base + c] = g;
         }
     }
@@ -966,11 +1077,15 @@ kernel void exact_silu_fwd_f32(
     device const float *x [[buffer(0)]],
     device float *y [[buffer(1)]],
     constant uint &n [[buffer(2)]],
+    device atomic_uint *status [[buffer(3)]],
     uint i [[thread_position_in_grid]])
 {
     if (i >= n) return;
     float v = x[i];
-    y[i] = v * exact_sigmoid(v);
+    exact_report(status, v);
+    float out_v = v * exact_sigmoid(v);
+    exact_report(status, out_v);
+    y[i] = out_v;
 }
 
 kernel void exact_silu_bwd_f32(
@@ -978,23 +1093,34 @@ kernel void exact_silu_bwd_f32(
     device const float *gy [[buffer(1)]],
     device float *gx [[buffer(2)]],
     constant uint &n [[buffer(3)]],
+    device atomic_uint *status [[buffer(4)]],
     uint i [[thread_position_in_grid]])
 {
     if (i >= n) return;
     float v = x[i];
+    float g = gy[i];
+    exact_report(status, v);
+    exact_report(status, g);
     float s = exact_sigmoid(v);
     float inner = 1.0f + v * (1.0f - s);
-    gx[i] = (gy[i] * s) * inner;
+    float out_v = (g * s) * inner;
+    exact_report(status, out_v);
+    gx[i] = out_v;
 }
 
 kernel void exact_sigmoid_fwd_f32(
     device const float *x [[buffer(0)]],
     device float *y [[buffer(1)]],
     constant uint &n [[buffer(2)]],
+    device atomic_uint *status [[buffer(3)]],
     uint i [[thread_position_in_grid]])
 {
     if (i >= n) return;
-    y[i] = exact_sigmoid(x[i]);
+    float v = x[i];
+    exact_report(status, v);
+    float out_v = exact_sigmoid(v);
+    exact_report(status, out_v);
+    y[i] = out_v;
 }
 
 kernel void exact_sigmoid_bwd_f32(
@@ -1002,11 +1128,17 @@ kernel void exact_sigmoid_bwd_f32(
     device const float *gy [[buffer(1)]],
     device float *gx [[buffer(2)]],
     constant uint &n [[buffer(3)]],
+    device atomic_uint *status [[buffer(4)]],
     uint i [[thread_position_in_grid]])
 {
     if (i >= n) return;
     float v = x[i];
-    gx[i] = (gy[i] * exact_sigmoid(v)) * exact_sigmoid(-v);
+    float g = gy[i];
+    exact_report(status, v);
+    exact_report(status, g);
+    float out_v = (g * exact_sigmoid(v)) * exact_sigmoid(-v);
+    exact_report(status, out_v);
+    gx[i] = out_v;
 }
 
 kernel void exact_mul_fwd_f32(
@@ -1014,10 +1146,17 @@ kernel void exact_mul_fwd_f32(
     device const float *b [[buffer(1)]],
     device float *y [[buffer(2)]],
     constant uint &n [[buffer(3)]],
+    device atomic_uint *status [[buffer(4)]],
     uint i [[thread_position_in_grid]])
 {
     if (i >= n) return;
-    y[i] = a[i] * b[i];
+    float av = a[i];
+    float bv = b[i];
+    exact_report(status, av);
+    exact_report(status, bv);
+    float out_v = av * bv;
+    exact_report(status, out_v);
+    y[i] = out_v;
 }
 
 kernel void exact_residual_add_fwd_f32(
@@ -1025,21 +1164,32 @@ kernel void exact_residual_add_fwd_f32(
     device const float *b [[buffer(1)]],
     device float *y [[buffer(2)]],
     constant uint &n [[buffer(3)]],
+    device atomic_uint *status [[buffer(4)]],
     uint i [[thread_position_in_grid]])
 {
     if (i >= n) return;
-    y[i] = a[i] + b[i];
+    float av = a[i];
+    float bv = b[i];
+    exact_report(status, av);
+    exact_report(status, bv);
+    float out_v = av + bv;
+    exact_report(status, out_v);
+    y[i] = out_v;
 }
 
 kernel void exact_relu_fwd_f32(
     device const float *x [[buffer(0)]],
     device float *y [[buffer(1)]],
     constant uint &n [[buffer(2)]],
+    device atomic_uint *status [[buffer(3)]],
     uint i [[thread_position_in_grid]])
 {
     if (i >= n) return;
     float v = x[i];
-    y[i] = (v > 0.0f) ? v : 0.0f;
+    exact_report(status, v);
+    float out_v = (v > 0.0f) ? v : 0.0f;
+    exact_report(status, out_v);
+    y[i] = out_v;
 }
 
 kernel void exact_relu_bwd_f32(
@@ -1047,10 +1197,17 @@ kernel void exact_relu_bwd_f32(
     device const float *gy [[buffer(1)]],
     device float *gx [[buffer(2)]],
     constant uint &n [[buffer(3)]],
+    device atomic_uint *status [[buffer(4)]],
     uint i [[thread_position_in_grid]])
 {
     if (i >= n) return;
-    gx[i] = (x[i] > 0.0f) ? gy[i] : 0.0f;
+    float v = x[i];
+    float g = gy[i];
+    exact_report(status, v);
+    exact_report(status, g);
+    float out_v = (v > 0.0f) ? g : 0.0f;
+    exact_report(status, out_v);
+    gx[i] = out_v;
 }
 
 kernel void exact_scale_fwd_f32(
@@ -1058,10 +1215,130 @@ kernel void exact_scale_fwd_f32(
     device float *y [[buffer(1)]],
     constant uint &n [[buffer(2)]],
     constant float &scale [[buffer(3)]],
+    device atomic_uint *status [[buffer(4)]],
     uint i [[thread_position_in_grid]])
 {
     if (i >= n) return;
-    y[i] = x[i] * scale;
+    float v = x[i];
+    exact_report(status, v);
+    exact_report(status, scale);
+    float out_v = v * scale;
+    exact_report(status, out_v);
+    y[i] = out_v;
+}
+
+// --- Zero-copy strided F32/F16 exact pointwise kernels ---
+
+static inline float exact_load_elem(
+    device const uchar *raw,
+    ulong byte_off,
+    ulong elem_idx,
+    uint is_f16)
+{
+    if (is_f16 != 0u) {
+        device const ushort *p = reinterpret_cast<device const ushort *>(raw + byte_off);
+        return float(as_type<half>(p[elem_idx]));
+    }
+    device const float *p = reinterpret_cast<device const float *>(raw + byte_off);
+    return p[elem_idx];
+}
+
+// Zero-copy strided F32/F16 exact unary forward.
+// mode: 0=relu, 1=silu, 2=sigmoid, 6=scale.
+// geom: [shape[0..rank], strides[0..rank]].
+kernel void exact_strided_unary(
+    device const uchar *x_raw [[buffer(0)]],
+    device const uint *geom [[buffer(1)]],
+    device float *y [[buffer(2)]],
+    constant uint &n [[buffer(3)]],
+    constant uint &rank [[buffer(4)]],
+    constant uint &mode [[buffer(5)]],
+    constant uint &is_f16 [[buffer(6)]],
+    constant ulong &x_off [[buffer(7)]],
+    constant float &scalar [[buffer(8)]],
+    device atomic_uint *status [[buffer(9)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= n) return;
+    uint rem = i;
+    ulong xi = 0ul;
+    for (uint a = rank; a > 0u; --a) {
+        uint ax = a - 1u;
+        uint ext = geom[ax];
+        uint coord = rem % ext;
+        rem /= ext;
+        xi += (ulong)coord * (ulong)geom[rank + ax];
+    }
+    float v = exact_load_elem(x_raw, x_off, xi, is_f16);
+    exact_report(status, v);
+    float out_v = 0.0f;
+    switch (mode) {
+        case 0u:
+            out_v = (v > 0.0f) ? v : 0.0f;
+            break;
+        case 1u:
+            out_v = v * exact_sigmoid(v);
+            break;
+        case 2u:
+            out_v = exact_sigmoid(v);
+            break;
+        case 6u:
+            exact_report(status, scalar);
+            out_v = v * scalar;
+            break;
+        default:
+            exact_raise(status);
+            out_v = f64_to_f32(F64{0x7ff80000u, 0u});
+            break;
+    }
+    exact_report(status, out_v);
+    y[i] = out_v;
+}
+
+// Zero-copy strided + broadcasted F32/F16 exact binary forward.
+// mode: 0=add, 1=mul.
+// geom: [out_shape[0..rank], a_strides[0..rank], b_strides[0..rank]].
+kernel void exact_strided_binary(
+    device const uchar *a_raw [[buffer(0)]],
+    device const uchar *b_raw [[buffer(1)]],
+    device const uint *geom [[buffer(2)]],
+    device float *y [[buffer(3)]],
+    constant uint &n [[buffer(4)]],
+    constant uint &rank [[buffer(5)]],
+    constant uint &mode [[buffer(6)]],
+    constant uint &flags [[buffer(7)]],
+    constant ulong &a_off [[buffer(8)]],
+    constant ulong &b_off [[buffer(9)]],
+    device atomic_uint *status [[buffer(10)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= n) return;
+    uint rem = i;
+    ulong ai = 0ul;
+    ulong bi = 0ul;
+    for (uint a = rank; a > 0u; --a) {
+        uint ax = a - 1u;
+        uint ext = geom[ax];
+        uint coord = rem % ext;
+        rem /= ext;
+        ai += (ulong)coord * (ulong)geom[rank + ax];
+        bi += (ulong)coord * (ulong)geom[2u * rank + ax];
+    }
+    float va = exact_load_elem(a_raw, a_off, ai, flags & 1u);
+    float vb = exact_load_elem(b_raw, b_off, bi, (flags >> 1u) & 1u);
+    exact_report(status, va);
+    exact_report(status, vb);
+    float out_v = 0.0f;
+    if (mode == 0u) {
+        out_v = va + vb;
+    } else if (mode == 1u) {
+        out_v = va * vb;
+    } else {
+        exact_raise(status);
+        out_v = f64_to_f32(F64{0x7ff80000u, 0u});
+    }
+    exact_report(status, out_v);
+    y[i] = out_v;
 }
 
 // --- AdamW (transactional f64 check + apply) ---
