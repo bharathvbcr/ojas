@@ -20,8 +20,8 @@ use std::sync::Arc;
 use ojas_core::{Backend, DType, OjasError, Tensor};
 use ojas_io::CheckpointView;
 use ojas_model::qwen35::{
-    bind, forward_hidden_cached, place_hf, precompute_norms, Qwen35CacheSnapshot, Qwen35CacheStep,
-    Qwen35HybridCache, Qwen35Norms, Qwen35Params, Qwen35Spec, Qwen35Tables,
+    bind, forward_hidden_cached, place_hf, precompute_norms_for_spec, Qwen35CacheSnapshot,
+    Qwen35CacheStep, Qwen35HybridCache, Qwen35Norms, Qwen35Params, Qwen35Spec, Qwen35Tables,
 };
 use ojas_model::{Eval, Graph};
 
@@ -98,7 +98,7 @@ impl<B: Backend> Qwen35Decoder<B> {
         max_seq: usize,
     ) -> Result<Self, OjasError> {
         let tables = Qwen35Tables::new_on(spec, max_seq, eval.backend())?;
-        let norms = precompute_norms(&mut eval, &params.frozen_view(), &tables)?;
+        let norms = precompute_norms_for_spec(&mut eval, spec, &params.frozen_view(), &tables)?;
         let cache = Qwen35HybridCache::new(eval.backend(), spec, max_seq)?;
         Ok(Self {
             eval,
@@ -181,7 +181,8 @@ impl<B: Backend> Qwen35Decoder<B> {
         let (h, step) = self.run_hidden(ALL_OP, tokens)?;
         let d = self.spec.hidden;
         let rows = h.reshape(&[tokens.len(), d])?;
-        let logits = self.eval.linear(&rows, &self.params.embed)?;
+        let head = self.params.lm_head.as_ref().unwrap_or(&self.params.embed);
+        let logits = self.eval.linear(&rows, head)?;
         self.eval.backend().sync()?;
         let host = self.eval.backend().download(&logits)?;
         self.traffic.readback(&host)?;
@@ -379,7 +380,8 @@ impl<B: Backend> Qwen35Decoder<B> {
         let d = self.spec.hidden;
         let row_bytes = d * h.dtype().size();
         let last = h.narrow((tokens.len() - 1) * row_bytes, &[1, d], &[d, 1])?;
-        let logits = self.eval.linear(&last, &self.params.embed)?;
+        let head = self.params.lm_head.as_ref().unwrap_or(&self.params.embed);
+        let logits = self.eval.linear(&last, head)?;
         Ok((logits, step))
     }
 

@@ -262,14 +262,15 @@ impl Module for RotaryEmbedding {
     }
 }
 
-/// Grouped-query causal self-attention (`GQA` / `MHA` / `MQA`) with RoPE and
-/// optional sliding-window attention.
+/// Grouped-query causal self-attention (`GQA` / `MHA` / `MQA`) with optional
+/// per-head QK-Norm, RoPE, and optional sliding-window attention.
 ///
 /// Registers parameters under Hugging Face naming:
 /// - `{prefix}.q_proj.weight` (and `.bias` when `qkv_bias` is `true`)
 /// - `{prefix}.k_proj.weight` (and `.bias` when `qkv_bias` is `true`)
 /// - `{prefix}.v_proj.weight` (and `.bias` when `qkv_bias` is `true`)
 /// - `{prefix}.o_proj.weight` (and `.bias` when `o_bias` is `true`)
+/// - `{prefix}.q_norm.weight` and `{prefix}.k_norm.weight` (when QK-Norm is enabled)
 #[derive(Clone, Debug)]
 pub struct GroupedQueryAttention {
     /// Query projection (`hidden_size -> num_heads * head_dim`).
@@ -280,6 +281,10 @@ pub struct GroupedQueryAttention {
     pub v_proj: Linear,
     /// Output projection (`num_heads * head_dim -> hidden_size`).
     pub o_proj: Linear,
+    /// Optional per-head RMS normalization applied to Q before RoPE (`Qwen3`).
+    pub q_norm: Option<RmsNorm>,
+    /// Optional per-head RMS normalization applied to K before RoPE (`Qwen3`).
+    pub k_norm: Option<RmsNorm>,
     /// Rotary positional embedding applied to Q and K.
     pub rope: RotaryEmbedding,
     /// Optional causal sliding window size (must be `>= 1` when `Some`).
@@ -302,6 +307,42 @@ impl GroupedQueryAttention {
         head_dim: usize,
         qkv_bias: bool,
         o_bias: bool,
+        window: Option<usize>,
+        rope: RotaryEmbedding,
+        seed: u64,
+        budget: &Budget,
+        store: &mut ParamStore,
+    ) -> Result<Self, OjasError> {
+        Self::new_with_qk_norm(
+            prefix,
+            hidden_size,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            qkv_bias,
+            o_bias,
+            None,
+            window,
+            rope,
+            seed,
+            budget,
+            store,
+        )
+    }
+
+    /// Construct a `GroupedQueryAttention` module with optional per-head
+    /// QK-Norm (`qk_norm_eps: Some(eps)` registers `{prefix}.q_norm.weight` and
+    /// `{prefix}.k_norm.weight` of shape `[head_dim]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_qk_norm(
+        prefix: &str,
+        hidden_size: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        qkv_bias: bool,
+        o_bias: bool,
+        qk_norm_eps: Option<f32>,
         window: Option<usize>,
         rope: RotaryEmbedding,
         seed: u64,
@@ -398,11 +439,41 @@ impl GroupedQueryAttention {
             store,
         )?;
 
+        let (q_norm, k_norm) = match qk_norm_eps {
+            Some(eps) => {
+                if !(eps.is_finite() && eps > 0.0) {
+                    return Err(OjasError::OutOfRange {
+                        op: OP,
+                        detail: format!("qk_norm_eps ({eps}) must be finite and > 0"),
+                    });
+                }
+                (
+                    Some(RmsNorm::new(
+                        &format!("{prefix}.q_norm"),
+                        head_dim,
+                        eps,
+                        budget,
+                        store,
+                    )?),
+                    Some(RmsNorm::new(
+                        &format!("{prefix}.k_norm"),
+                        head_dim,
+                        eps,
+                        budget,
+                        store,
+                    )?),
+                )
+            }
+            None => (None, None),
+        };
+
         Ok(Self {
             q_proj,
             k_proj,
             v_proj,
             o_proj,
+            q_norm,
+            k_norm,
             rope,
             window,
             hidden_size,
@@ -465,6 +536,15 @@ impl GroupedQueryAttention {
         let q = exec.reshape(&q, &[batch, seq_len, self.num_heads, self.head_dim])?;
         let k = exec.reshape(&k, &[batch, seq_len, self.num_kv_heads, self.head_dim])?;
         let v = exec.reshape(&v, &[batch, seq_len, self.num_kv_heads, self.head_dim])?;
+
+        let q = match &self.q_norm {
+            Some(norm) => norm.forward(exec, q)?,
+            None => q,
+        };
+        let k = match &self.k_norm {
+            Some(norm) => norm.forward(exec, k)?,
+            None => k,
+        };
 
         let (q, k) = self.rope.apply_qk(exec, &q, &k, offset)?;
 
@@ -609,6 +689,47 @@ impl TransformerBlock {
         budget: &Budget,
         store: &mut ParamStore,
     ) -> Result<Self, OjasError> {
+        Self::new_with_qk_norm(
+            prefix,
+            hidden_size,
+            intermediate_size,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            rms_norm_eps,
+            qkv_bias,
+            o_bias,
+            mlp_bias,
+            false,
+            window,
+            rope,
+            seed,
+            budget,
+            store,
+        )
+    }
+
+    /// Construct a `TransformerBlock` with optional per-head QK-Norm in its
+    /// [`GroupedQueryAttention`] sublayer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_qk_norm(
+        prefix: &str,
+        hidden_size: usize,
+        intermediate_size: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        rms_norm_eps: f32,
+        qkv_bias: bool,
+        o_bias: bool,
+        mlp_bias: bool,
+        qk_norm: bool,
+        window: Option<usize>,
+        rope: RotaryEmbedding,
+        seed: u64,
+        budget: &Budget,
+        store: &mut ParamStore,
+    ) -> Result<Self, OjasError> {
         const OP: &str = "TransformerBlock::new";
         if !(rms_norm_eps.is_finite() && rms_norm_eps > 0.0) {
             return Err(OjasError::OutOfRange {
@@ -623,7 +744,7 @@ impl TransformerBlock {
             budget,
             store,
         )?;
-        let self_attn = GroupedQueryAttention::new(
+        let self_attn = GroupedQueryAttention::new_with_qk_norm(
             &format!("{prefix}.self_attn"),
             hidden_size,
             num_heads,
@@ -631,6 +752,7 @@ impl TransformerBlock {
             head_dim,
             qkv_bias,
             o_bias,
+            qk_norm.then_some(rms_norm_eps),
             window,
             rope,
             seed,
@@ -690,6 +812,8 @@ pub enum DenseArchitecture {
     Llama,
     /// Alibaba Qwen2 (`model_type = "qwen2"`).
     Qwen2,
+    /// Alibaba Qwen3 dense (`model_type = "qwen3"`).
+    Qwen3,
     /// Mistral AI (`model_type = "mistral"`).
     Mistral,
 }
@@ -700,15 +824,16 @@ impl DenseArchitecture {
         match self {
             DenseArchitecture::Llama => "llama",
             DenseArchitecture::Qwen2 => "qwen2",
+            DenseArchitecture::Qwen3 => "qwen3",
             DenseArchitecture::Mistral => "mistral",
         }
     }
 }
 
-/// Configuration for [`DenseCausalLm`] supporting Llama, Qwen2, and Mistral.
+/// Configuration for [`DenseCausalLm`] supporting Llama, Qwen2, Qwen3, and Mistral.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DenseCausalLmConfig {
-    /// Model family (`llama`, `qwen2`, or `mistral`).
+    /// Model family (`llama`, `qwen2`, `qwen3`, or `mistral`).
     pub architecture: DenseArchitecture,
     /// Vocabulary size (`vocab_size`).
     pub vocab_size: usize,
@@ -740,6 +865,8 @@ pub struct DenseCausalLmConfig {
     pub mlp_bias: bool,
     /// Whether `lm_head` shares `model.embed_tokens.weight`.
     pub tie_word_embeddings: bool,
+    /// Whether per-head QK-Norm (`q_norm` and `k_norm`) is applied before RoPE (`Qwen3`).
+    pub qk_norm: bool,
 }
 
 impl DenseCausalLmConfig {
@@ -778,6 +905,7 @@ impl DenseCausalLmConfig {
             attention_output_bias: false,
             mlp_bias: false,
             tie_word_embeddings,
+            qk_norm: false,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -819,6 +947,45 @@ impl DenseCausalLmConfig {
             attention_output_bias: false,
             mlp_bias: false,
             tie_word_embeddings,
+            qk_norm: false,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Construct a standard Qwen3 dense configuration (`attention_bias = false`,
+    /// `attention_output_bias = false`, `qk_norm = true`, `rms_norm_eps = 1e-6`,
+    /// `rope_theta = 1_000_000.0`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qwen3(
+        vocab_size: usize,
+        hidden_size: usize,
+        intermediate_size: usize,
+        num_hidden_layers: usize,
+        num_attention_heads: usize,
+        num_key_value_heads: usize,
+        head_dim: usize,
+        max_position_embeddings: usize,
+        tie_word_embeddings: bool,
+    ) -> Result<Self, OjasError> {
+        let cfg = Self {
+            architecture: DenseArchitecture::Qwen3,
+            vocab_size,
+            hidden_size,
+            intermediate_size,
+            num_hidden_layers,
+            num_attention_heads,
+            num_key_value_heads,
+            head_dim,
+            max_position_embeddings,
+            rms_norm_eps: 1e-6,
+            rope_theta: 1_000_000.0,
+            sliding_window: None,
+            attention_bias: false,
+            attention_output_bias: false,
+            mlp_bias: false,
+            tie_word_embeddings,
+            qk_norm: true,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -860,6 +1027,7 @@ impl DenseCausalLmConfig {
             attention_output_bias: false,
             mlp_bias: false,
             tie_word_embeddings,
+            qk_norm: false,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -1017,7 +1185,7 @@ impl DenseCausalLm {
         )?;
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
         for i in 0..config.num_hidden_layers {
-            layers.push(TransformerBlock::new(
+            layers.push(TransformerBlock::new_with_qk_norm(
                 &format!("model.layers.{i}"),
                 config.hidden_size,
                 config.intermediate_size,
@@ -1028,6 +1196,7 @@ impl DenseCausalLm {
                 config.attention_bias,
                 config.attention_output_bias,
                 config.mlp_bias,
+                config.qk_norm,
                 config.sliding_window,
                 rope.clone(),
                 seed,

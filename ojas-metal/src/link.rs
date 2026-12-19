@@ -771,6 +771,8 @@ pub(crate) enum RopeMode {
     Same,
     /// x is `[batch, time, heads, dim]`, cos/sin are `[time, dim]`.
     TimeDim { time: u32, heads: u32 },
+    /// x is `[batch, time, heads, dim]`, cos/sin are `[batch, time, dim]`.
+    BatchTimeDim { time: u32, heads: u32 },
     /// Interleaved pairs (`2i`, `2i + 1`) over `[batch, time, heads, dim]`
     /// with cos/sin `[time, dim / 2]`; `rotary == dim`.
     Interleaved { time: u32, heads: u32 },
@@ -1607,6 +1609,15 @@ pub(crate) enum Cmd {
         x: Arg,
         gy: Arg,
     },
+    Swiglu {
+        gate: Arg,
+        up: Arg,
+    },
+    SwigluBwd {
+        gate: Arg,
+        up: Arg,
+        gy: Arg,
+    },
     Sigmoid {
         x: Arg,
     },
@@ -1660,6 +1671,14 @@ pub(crate) enum Cmd {
         /// Targets neither ignored nor out of range, counted on the host.
         valid: u32,
         grad: bool,
+    },
+    SeqLogProbs {
+        logits: Arg,
+        targets: Arg,
+        grad_output: Option<Arg>,
+        rows: u32,
+        vocab: u32,
+        ignore: Option<u32>,
     },
     /// Checks every gradient, waits, reports a pending fault (this
     /// command's included), and otherwise returns the global L2 norm.
@@ -1918,6 +1937,99 @@ pub(crate) enum Cmd {
         bits: ojas_core::AffineBits,
         rows: u32,
         cols: u32,
+    },
+    /// Safe-math fixed-order `Numerics::Exact` non-GEMM ops (`tessl::exact_ops`).
+    ExactRmsNormFwd {
+        x: Arg,
+        w: Arg,
+        rows: u32,
+        dim: u32,
+        eps: f32,
+    },
+    ExactRmsNormBwd {
+        x: Arg,
+        w: Arg,
+        gy: Arg,
+        rows: u32,
+        dim: u32,
+        eps: f32,
+    },
+    ExactSoftmaxFwd {
+        x: Arg,
+        rows: u32,
+        dim: u32,
+    },
+    ExactSoftmaxBwd {
+        y: Arg,
+        gy: Arg,
+        rows: u32,
+        dim: u32,
+    },
+    ExactCausalSdpaFwd {
+        q: Arg,
+        k: Arg,
+        v: Arg,
+        total_heads: u32,
+        time: u32,
+        dim: u32,
+        scale: f32,
+        kv_heads: u32,
+        heads: u32,
+        window: u32,
+    },
+    ExactCausalSdpaBwd {
+        q: Arg,
+        k: Arg,
+        v: Arg,
+        out: Arg,
+        lse: Arg,
+        gy: Arg,
+        total_heads: u32,
+        time: u32,
+        dim: u32,
+        scale: f32,
+        kv_heads: u32,
+        heads: u32,
+        window: u32,
+    },
+    ExactCeFwd {
+        logits: Arg,
+        targets: Arg,
+        rows: u32,
+        vocab: u32,
+        has_ignore: bool,
+        ignore_index: u32,
+        denom: f32,
+    },
+    ExactCeBwd {
+        logits: Arg,
+        targets: Arg,
+        rows: u32,
+        vocab: u32,
+        has_ignore: bool,
+        ignore_index: u32,
+        denom: f32,
+    },
+    ExactUnary {
+        kernel: &'static str,
+        x: Arg,
+    },
+    ExactBinary {
+        kernel: &'static str,
+        a: Arg,
+        b: Arg,
+    },
+    ExactScaleFwd {
+        x: Arg,
+        scale: f32,
+    },
+    ExactAdamW {
+        p: Arg,
+        g: Arg,
+        m: Arg,
+        v: Arg,
+        flags: u32,
+        f64_scalars: [f64; 8],
     },
     /// Fused `linear_q_forward`: `y = x @ dequant(packed, scales, biases)^T`
     /// without materialising `[out, in]` bf16 weights.

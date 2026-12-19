@@ -639,6 +639,32 @@
 <tr><td>Resume scan (D9)</td><td><code>Trainer::resume_from</code> refuses a non-finite model weight or optimizer moment with <code>NonFinite</code> before any trainer exists (<code>OjasError::NonFinite</code> carries only a <code>&amp;&#39;static str</code> op, so naming the tensor needs a new error variant, which is an owner item). <code>load_params</code> still does not scan: its tests load such files on purpose (<code>load.rs</code> header).</td><td>torch <code>load_state_dict</code> does not scan.</td><td>Scan on resume, record beside <code>load.rs</code>.</td><td><code>a_non_finite_weight_or_moment_is_refused_on_resume</code></td></tr>
 <tr><td><code>label_smoothing</code> and class <code>weight</code> on CE (crit 10)</td><td>Not implemented.</td><td><code>F.cross_entropy(weight=, label_smoothing=)</code>.</td><td><strong>Split into its own card</strong> (Fable D10): it changes nine <code>cross_entropy_mean_*</code> impls, needs Metal kernels and torch goldens, and collides with the fused path in <code>image_mlp.rs</code> and the W2 macro rows.</td><td>none</td></tr>
 </tbody></table></div>
+<h2 id="10-native-tape-dpo-ops--integration-with-dpotrainer">10. Native Tape DPO ops &amp; integration with <code>DpoTrainer</code> <a class="anchor" href="#10-native-tape-dpo-ops--integration-with-dpotrainer" aria-label="Link to this section">#</a></h2>
+<p>Direct Preference Optimization (DPO) combines native backend/Tape math primitives with the single-model LoRA-toggled trainer (<code>DpoTrainer</code> + <code>PreferencePairDataset</code> from #280):</p>
+<ul>
+<li><strong>Backend &amp; Tape ops (<code>ojas-core</code>, <code>ojas-cpu</code>, <code>ojas-metal</code>, <code>ojas-wgpu</code>, <code>ojas-cuda</code>, <code>ojas-autograd</code>)</strong>:
+<ul>
+<li><code>softplus_forward</code> / <code>softplus_backward</code> and <code>sequence_log_probs_forward</code> / <code>sequence_log_probs_backward</code> (with <code>ignore_index</code> masking and <code>ln(1+S)</code> collapsed-row stability) are first-class <code>BackendFloat</code> methods (complementing <code>BackendModule::log_sigmoid_forward</code> / <code>log_sigmoid_backward</code> from #298) with fail-closed <code>OjasError::Unsupported</code> defaults, <code>AutocastClass::Reduction</code> f32 policy, pure <code>*_dims</code> validators, and deterministic no-libm <code>Numerics::Exact</code> CPU implementations.
+</li>
+<li>Exposed on <code>Tape</code> as <code>Tape::softplus</code> and <code>Tape::sequence_log_probs</code> alongside <code>Tape::log_sigmoid</code> (#298), with backward rules and <code>Tape::checkpoint</code> replay support.
+</li>
+</ul>
+</li>
+<li><strong>Integration with existing <code>DpoTrainer</code> &amp; <code>PreferencePairDataset</code> (<code>ojas-data</code>, <code>ojas-train</code>, <code>ojas-model</code>)</strong>:
+<ul>
+<li><code>ojas-train::dpo</code> exposes deterministic no-libm <code>log_sigmoid_f64</code> (used by <code>dpo_eval_pair</code> for <code>-log_sigmoid_f64(margin)</code>) alongside composable Tape DPO loss builders (<code>dpo_margin_loss_on_tape</code>, <code>dpo_logits_loss_on_tape</code>) backed by <code>Tape::log_sigmoid</code> and <code>Tape::sequence_log_probs</code>.
+</li>
+<li><code>PreferencePair::{chosen,rejected}_inputs_and_targets(ignore_index)</code> bridge validated <code>PreferencePairDataset</code> rows directly to <code>Tape::sequence_log_probs</code> prompt masking while keeping <code>DpoTrainer</code>&#39;s <code>AdapterMode::Disabled</code> reference scoring, reference log-prob caching, and sequential <code>accumulate_signed</code> memory-bounded training contract intact.
+</li>
+</ul>
+</li>
+<li><strong>Online RL / GRPO scope boundary</strong>:
+<ul>
+<li>Online rollout-based RL (GRPO / PPO with on-policy generation and verifier loops) remains <strong>explicitly deferred</strong> until offline DPO alignment plateaus on target benchmarks.
+</li>
+</ul>
+</li>
+</ul>
       </article>
       <p class="ref-source">Rendered from <a href="https://github.com/bharathvbcr/ojas/blob/main/docs/pytorch-parity-plan.md" rel="noopener"><code>docs/pytorch-parity-plan.md</code></a>. If this page and the repository disagree, the repository wins.</p>
       <nav class="ref-pager" aria-label="Previous and next">
@@ -658,6 +684,7 @@
 <li><a href="#8-gpu-benchmark-verdict-against-torch-mps-2026-10-01">8. GPU benchmark verdict against torch MPS (2026-10-01)</a></li>
 <li><a href="#7-framework-layer-completed">7. Framework layer (completed)</a></li>
 <li><a href="#9-training-semantics-decisions-ft-9c13f472">9. Training-semantics decisions (ft-9c13f472)</a></li>
+<li><a href="#10-native-tape-dpo-ops--integration-with-dpotrainer">10. Native Tape DPO ops &amp; integration with DpoTrainer</a></li>
 </ol></nav>
   </div>
   <footer class="border-t border-white/10 bg-black py-8 mt-16 text-muted text-xs">

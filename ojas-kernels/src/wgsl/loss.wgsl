@@ -196,6 +196,84 @@ fn ce_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: ve
     }
 }
 
+// One workgroup per row. x0 = logits, u0 = targets. y0[row] = log_softmax(logits[row])[tgt],
+// or 0.0 for an ignored row. Words: 0 rows, 1 vocab, 2 has_ignore, 3 ignore_id.
+@compute @workgroup_size(256, 1, 1)
+fn seq_log_probs_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let row = flat_group(wg, nwg);
+    if (row >= pw(0u)) { return; }
+    let vocab = pw(1u);
+    let base = row * vocab;
+    let peak = row_peak(lid.x, base, vocab);
+    let sum = row_exp_sum(lid.x, base, vocab, peak);
+    let tgt = row_target(row);
+    let skip = ignored(tgt);
+    let collapsed = row_gate(lid.x, !skip && row_picked(base, tgt, peak) == peak && sum == 1.0);
+    var other = 0.0;
+    if (collapsed) {
+        other = row_other_sum(lid.x, base, vocab, peak, tgt);
+    }
+    if (lid.x == 0u) {
+        var lp = 0.0;
+        if (!skip) {
+            if (collapsed && other > 0.0) {
+                lp = -log1p_small(other);
+            } else {
+                lp = x0[base + tgt] - (peak + log(sum));
+            }
+        }
+        report(lp);
+        y0[row] = lp;
+    }
+}
+
+// One workgroup per row. x0 = logits, u0 = targets, x1 = grad_output.
+// y0[row, c] = grad_output[row] * (1[c == tgt] - softmax(logits[row])[c]), or 0 for ignored.
+// Words: 0 rows, 1 vocab, 2 has_ignore, 3 ignore_id.
+@compute @workgroup_size(256, 1, 1)
+fn seq_log_probs_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let row = flat_group(wg, nwg);
+    if (row >= pw(0u)) { return; }
+    let vocab = pw(1u);
+    let base = row * vocab;
+    let peak = row_peak(lid.x, base, vocab);
+    let sum = row_exp_sum(lid.x, base, vocab, peak);
+    let tgt = row_target(row);
+    let skip = ignored(tgt);
+    let gy = x1[row];
+    if (lid.x == 0u) {
+        report(gy);
+    }
+    let collapsed = row_gate(lid.x, !skip && row_picked(base, tgt, peak) == peak && sum == 1.0);
+    var other = 0.0;
+    if (collapsed) {
+        other = row_other_sum(lid.x, base, vocab, peak, tgt);
+    }
+    let switched = collapsed && other > 0.0;
+    let one_plus = 1.0 + other;
+    for (var c = lid.x; c < vocab; c = c + 256u) {
+        var g = 0.0;
+        if (!skip) {
+            if (switched) {
+                if (c == tgt) {
+                    g = gy * (other / one_plus);
+                } else {
+                    g = -gy * (exp(x0[base + c] - peak) / one_plus);
+                }
+            } else {
+                var p = exp(x0[base + c] - peak) / sum;
+                if (c == tgt) {
+                    g = gy * (1.0 - p);
+                } else {
+                    g = -gy * p;
+                }
+            }
+        }
+        report(g);
+        y0[base + c] = g;
+    }
+}
+
 // linear_cross_entropy_mean: the logits exist only as an R' x C' tile of
 // rows r0.. and vocabulary columns c0... `stats` is four arrays of N rows:
 // the running max m, the running sum s of exp(logit - m), the target's logit
