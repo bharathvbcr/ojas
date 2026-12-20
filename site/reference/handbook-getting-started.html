@@ -147,7 +147,6 @@
 <p class="ref-nav-cat">Crates</p>
 <ul>
 <li><a href="readme.html">Project README</a></li>
-<li><a href="crate-extensions-tessl.html">extensions-tessl</a></li>
 <li><a href="crate-ffi-gusset-crates-gusset.html">ffi-gusset-crates-gusset</a></li>
 <li><a href="crate-ojas.html">ojas</a></li>
 <li><a href="crate-ojas-autograd.html">ojas-autograd</a></li>
@@ -165,7 +164,6 @@
 <li><a href="crate-ojas-io.html">ojas-io</a></li>
 <li><a href="crate-ojas-kernelgen.html">ojas-kernelgen</a></li>
 <li><a href="crate-ojas-kernels.html">ojas-kernels</a></li>
-<li><a href="crate-ojas-metal.html">ojas-metal</a></li>
 <li><a href="crate-ojas-model.html">ojas-model</a></li>
 <li><a href="crate-ojas-nn.html">ojas-nn</a></li>
 <li><a href="crate-ojas-oracle.html">ojas-oracle</a></li>
@@ -443,7 +441,7 @@ fmt.Printf(&#34;step %d loss %.4f\n&#34;, res.Step, res.Loss)</code></pre></div>
 <tr><td>wgpu: <code>request_adapter: ...</code></td><td>No adapter at all</td><td><code>WgpuBackend::open</code> returns <code>DeviceError::NoDevice</code> (<code>kind: Vulkan</code>); on Linux install <code>mesa-vulkan-drivers</code> and <code>libvulkan1</code></td><td><code>ojas-wgpu/src/lib.rs:91-96</code>; <code>ojas-wgpu/src/context.rs:1086</code>; <code>README.md:467</code></td></tr>
 <tr><td><code>DeviceError::NotCompiled</code> from <code>HipDevice::open</code>, or a build panic with <code>--features hip</code></td><td>The <code>hip</code> feature is off; with it on, <code>hip-runtime-sys</code>&#39;s build script panics without HIP headers</td><td>Leave it off unless ROCm and its headers are installed</td><td><code>ojas-hip/src/lib.rs:3-12</code></td></tr>
 <tr><td>Go: stale behavior after a Rust change</td><td>cgo links <code>target/debug/libgusset.a</code> and the build cache does not see it change</td><td><code>cargo build -p ojas-gusset-engine</code> then <code>go test -a</code></td><td><code>README.md:584</code>; <code>go/gen-pkgconfig.sh</code></td></tr>
-<tr><td>Go: pkg-config cannot find <code>gusset</code></td><td><code>PKG_CONFIG_PATH</code> does not name the directory with the <code>.pc</code> file</td><td><code>PKG_CONFIG_PATH=&#34;$PWD&#34;</code> from <code>go/</code> (macOS), <code>&#34;$PWD/linux&#34;</code> (Linux)</td><td><code>README.md:580</code>, <code>:584</code></td></tr>
+<tr><td>Go: pkg-config cannot find <code>gusset</code></td><td><code>PKG_CONFIG_PATH</code> does not name the directory with the <code>.pc</code> file</td><td>Run <code>./gen-pkgconfig.sh</code> in <code>go/</code>, then set <code>PKG_CONFIG_PATH=&#34;$PWD/.pkgconfig/&lt;os&gt;-&lt;profile&gt;&#34;</code> (for example <code>PKG_CONFIG_PATH=&#34;$PWD/.pkgconfig/$(uname -s | tr &#39;[:upper:]&#39; &#39;[:lower:]&#39;)-debug&#34;</code>)</td><td><code>README.md:592</code>; <code>go/gen-pkgconfig.sh:14</code>, <code>:34</code></td></tr>
 <tr><td>Go: <code>LoadModel</code> error naming CUDA</td><td><code>DeviceCUDA</code> is refused by name</td><td>Use CPU, CPUParallel, Metal or wgpu</td><td><code>go/api.go:96-100</code>; <code>go/model_test.go:121</code></td></tr>
 <tr><td>Go: <code>ErrCapacity</code> at load</td><td><code>BudgetBytes</code> is above the process memory ceiling (1 GiB default)</td><td><code>SetMemoryCeiling</code> before any model is open</td><td><code>go/api.go:198-203</code></td></tr>
 <tr><td>Go: <code>ErrTimeout</code></td><td>A device wait ran out of its budget; the model is usable</td><td>Retry the call, but do not re-issue work the device already accepted</td><td><code>go/api.go:140-151</code></td></tr>

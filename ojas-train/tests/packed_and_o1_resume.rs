@@ -14,8 +14,7 @@ use ojas_train::step::{
     StepProvider,
 };
 use ojas_train::trainer::{
-    CheckpointPolicy, Hooks, NonFinitePolicy, Objective, ResumeState, TrainConfig, TrainError,
-    Trainer,
+    CheckpointPolicy, Hooks, Objective, ResumeState, TrainConfig, TrainError, Trainer,
 };
 
 struct FixedClock;
@@ -182,27 +181,14 @@ fn make_packed_batches(count: u64) -> Vec<PackedWindowBatch> {
 }
 
 fn make_cfg(total_steps: u64, ckpt_dir: Option<PathBuf>) -> TrainConfig {
-    let recipe = OptimizerRecipe {
-        lr: 1e-2,
-        matrix_lr: None,
-        beta2: 0.999,
-        lower_layers: None,
-    };
-    TrainConfig {
-        schedule: LrSchedule::new(1e-2, total_steps, 1, 1e-4).unwrap(),
-        cap: WallClockCap::new(60.0).unwrap(),
-        grad_accum: 1,
-        optimizer: recipe,
-        max_grad_norm: 1.0,
-        epoch: 0,
-        epochs: 1,
-        seed: 123,
-        checkpoint: ckpt_dir.map(|dir| CheckpointPolicy { dir, every: 2 }),
-        eta: None,
-        on_nonfinite: NonFinitePolicy::Abort,
-        tokenizer_hash: [0u8; 32],
-        git_sha: [0u8; 20],
-    }
+    let recipe = OptimizerRecipe::adamw(1e-2).with_beta2(0.999);
+    TrainConfig::new(
+        LrSchedule::new(1e-2, total_steps, 1, 1e-4).unwrap(),
+        recipe,
+        WallClockCap::new(60.0).unwrap(),
+    )
+    .with_seed(123)
+    .with_checkpoint(ckpt_dir.map(|dir| CheckpointPolicy { dir, every: 2 }))
 }
 
 #[test]

@@ -3,8 +3,9 @@
 //! `engine`).
 //!
 //! Each session holds a nanolab model on its device: a CPU session on
-//! [`ojas_cpu::CpuBackend`], a Metal session on its own
-//! `ojas_metal::MetalBackend`, a wgpu session on its own
+//! [`ojas_cpu::CpuBackend`], a Metal session on the backend of the external
+//! Metal provider (tessl's `ojas_metal::MetalBackend`, registered for
+//! [`DEVICE_METAL`]), a wgpu session on its own
 //! [`ojas_wgpu::WgpuBackend`] (with no adapter the load fails and no session
 //! is created). The parameters stay on that device; a step reads back its
 //! loss, a sample one logit row per forward. GENERATE with caller logits
@@ -53,7 +54,8 @@ pub use generate::{
     DEFAULT_MAX_CONCURRENT_REQUESTS, GEN_LOGITS,
 };
 pub use load::{
-    inspect, resolve_dir_under_root, resolve_under_root, CUDA_REFUSED, DEVICE_CUDA, INLINE_PATH_MAX,
+    inspect, resolve_dir_under_root, resolve_under_root, CUDA_REFUSED, DEVICE_CUDA, DEVICE_METAL,
+    INLINE_PATH_MAX, METAL_REFUSED,
 };
 pub use plugin::{
     active_cuda_plugin_info, clear_cuda_plugin, make_plugin_info, plugin_abi_field_layout,
@@ -180,6 +182,7 @@ pub(crate) fn kind_of(err: &ojas_core::OjasError) -> Option<ErrorKind> {
         | OjasError::OutOfRange { .. }
         | OjasError::UnsupportedHeadDim { .. }
         | OjasError::Backend { .. }
+        | OjasError::Io { .. }
         | OjasError::Unsupported { .. }
         | OjasError::Placement { .. } => None,
         // `OjasError` is `#[non_exhaustive]`: a variant this build does not
@@ -328,12 +331,14 @@ pub(crate) fn refusal(desc: Refusal, msg: impl std::fmt::Display) -> String {
     format!("{}{msg}", desc.header())
 }
 
-/// Structured refusal for opening Metal off macOS.
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn metal_requires_macos() -> String {
+/// Structured refusal for Metal when no external Metal provider is registered.
+/// ojas-capi links no Metal backend: `ojas-metal` lives in the tessl
+/// repository, and a host registers it for [`load::DEVICE_METAL`] with
+/// [`external::register_external_device_provider`].
+pub(crate) fn metal_refused() -> String {
     refusal(
         Refusal::device_unavailable(RefusalDevice::Metal, RefusalReason::NotCompiled),
-        "metal: Metal requires macOS",
+        load::METAL_REFUSED,
     )
 }
 
@@ -482,20 +487,6 @@ pub struct DeviceMemoryStats {
 pub fn device_memory_stats() -> DeviceMemoryStats {
     let wgpu = ojas_wgpu::process_memory_stats();
     let (cuda_live, cuda_unified) = plugin::cuda_plugin_memory_stats();
-    #[cfg(target_os = "macos")]
-    {
-        let metal = ojas_metal::process_memory_stats();
-        // On macOS, `MTLDevice.currentAllocatedSize` is process-wide across all
-        // Metal allocations (including wgpu's Metal HAL if active), so prefer
-        // Metal's process-wide reading when active to avoid double-counting.
-        if metal.device_live_bytes > 0 {
-            return DeviceMemoryStats {
-                device_live_bytes: metal.device_live_bytes.saturating_add(cuda_live),
-                unified_device_bytes: metal.unified_device_bytes.saturating_add(cuda_unified),
-                parked_drops: wgpu.parked_drops,
-            };
-        }
-    }
     DeviceMemoryStats {
         device_live_bytes: wgpu.device_live_bytes.saturating_add(cuda_live),
         unified_device_bytes: wgpu.unified_device_bytes.saturating_add(cuda_unified),

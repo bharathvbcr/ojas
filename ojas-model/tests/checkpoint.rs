@@ -39,11 +39,9 @@ fn provider_config() -> GptProviderConfig {
 
 fn config() -> TrainConfig {
     let schedule = LrSchedule::cosine(2, 40).unwrap();
-    TrainConfig {
-        tokenizer_hash: [7; 32],
-        git_sha: [9; 20],
-        ..gpt_train_config(ACCUM, 1337, schedule)
-    }
+    gpt_train_config(ACCUM, 1337, schedule)
+        .with_tokenizer_hash([7; 32])
+        .with_git_sha([9; 20])
 }
 
 fn host_params(seed: u64) -> Vec<Tensor> {
@@ -658,22 +656,11 @@ fn a_different_config_or_tokenizer_is_refused_and_git_sha_is_not_compared() {
     let (bin, _) = saved(&root.ckpt(), 5, 3);
     let base = config();
     for cfg in [
-        TrainConfig {
-            seed: 1338,
-            ..base.clone()
-        },
-        TrainConfig {
-            grad_accum: 1,
-            ..base.clone()
-        },
-        TrainConfig {
-            optimizer: OptimizerRecipe::hybrid(0.02, ojas_model::NANOLAB_ADAM_LR),
-            ..base.clone()
-        },
-        TrainConfig {
-            tokenizer_hash: [8; 32],
-            ..base.clone()
-        },
+        base.clone().with_seed(1338),
+        base.clone().with_grad_accum(1),
+        base.clone()
+            .with_optimizer(OptimizerRecipe::hybrid(0.02, ojas_model::NANOLAB_ADAM_LR)),
+        base.clone().with_tokenizer_hash([8; 32]),
     ] {
         let err = refused(&root.path, &root.ckpt(), &bin, cfg);
         assert!(matches!(err, OjasError::OutOfRange { .. }), "{err:?}");
@@ -683,10 +670,7 @@ fn a_different_config_or_tokenizer_is_refused_and_git_sha_is_not_compared() {
         &root.ckpt(),
         reopen(&bin),
         provider_config(),
-        TrainConfig {
-            git_sha: [1; 20],
-            ..base
-        },
+        base.with_git_sha([1; 20]),
     )
     .unwrap();
     assert_eq!(
@@ -803,10 +787,7 @@ fn a_missing_extra_retyped_or_reshaped_tensor_is_refused() {
 /// same run.
 #[test]
 fn a_max_grad_clip_round_trips_through_the_checkpoint_config() {
-    let cfg = TrainConfig {
-        max_grad_norm: f64::from(f32::MAX),
-        ..config()
-    };
+    let cfg = config().with_max_grad_norm(f64::from(f32::MAX));
     let root = TempDir::new();
     let (tmp, bin) = token_bin(20_000, 256);
     let mut t = gpt_trainer(

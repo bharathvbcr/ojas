@@ -40,8 +40,7 @@
 # OJAS_MAC_HEAVY is set). Any other non-empty value is a usage error (64).
 #
 # Deliberate differences from test.yml: the Linux-only lavapipe opt-in
-# (test.yml:127), the macos job's `--exclude ojas-metal` (here the real Metal
-# tests run), the go matrix (one OS here, chosen by `uname -s`), and the deny
+# (test.yml:127), the go matrix (one OS here, chosen by `uname -s`), and the deny
 # job (cargo-deny-action there, the installed cargo-deny here). The MSRV step
 # adds a second artifact set to the target dir (disk). Not applicable gates
 # (ojas-hip on macOS, Accelerate on Linux) are printed and are not skips.
@@ -344,14 +343,11 @@ echo "==> rustdoc (intra-doc links resolve; no link to a private item)"
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 # The workspace run above builds ojas-simd with Accelerate on macOS (feature
 # unification), so the plain feature set is documented on its own, and on macOS the
-# accelerate set too. Off macOS that feature is a compile_error!.
+# accelerate set too. Off macOS that feature is a safe additive no-op.
 RUSTDOCFLAGS="-D warnings" cargo doc -p ojas-simd --no-deps
 if [ "$(uname -s)" = Darwin ]; then
   RUSTDOCFLAGS="-D warnings" cargo doc -p ojas-simd --no-deps --features accelerate
 fi
-
-echo "==> ojas-metal without the metal feature (stub build, every target)"
-cargo clippy -p ojas-metal --no-default-features --all-targets -- -D warnings
 
 # HIP: hip-runtime-sys 0.1.2 panics in its build script when
 # hip/hip_runtime_api.h is absent, which it is on macOS. That is not a skip.

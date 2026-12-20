@@ -11,7 +11,6 @@ members = [
     "ojas-data",
     "ojas-io",
     "ojas-infer",
-    "ojas-metal",
     "ojas-device",
     "ojas-kernelgen",
     "ojas-kernels",
@@ -27,14 +26,10 @@ members = [
     "ojas-cluster",
     "ojas-test-support",
     "xtask",
-    "extensions/tessl",
-    "extensions/tessl/numcheck",
     "ffi/gusset/crates/gusset",
     "ffi/gusset/crates/gusset-example",
 ]
 exclude = [
-    "extensions/tessl/go/engine",
-    "extensions/tessl/bench/tok_hf_native",
     "ffi/gusset/fuzz",
     "ffi/gusset/bench/seed/rs",
     "ffi/gusset/bench/r14/engine_a",

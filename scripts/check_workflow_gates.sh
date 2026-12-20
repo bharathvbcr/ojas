@@ -710,7 +710,7 @@ def check_dir(workflows_dir: pathlib.Path) -> list[str]:
                     )
 
         if wf.name == "test.yml":
-            for jid in ("provision-metal-gpu", "provision-rocm-gpu"):
+            for jid in ("provision-rocm-gpu",):
                 if jid not in jobs:
                     errors.append(f"test.yml: missing expected job {jid}")
                     continue
@@ -721,7 +721,7 @@ def check_dir(workflows_dir: pathlib.Path) -> list[str]:
                 if not eval_if(jobs[jid]["if"], same_repo_ctx):
                     errors.append(f"test.yml:{jid}: provisioning job must evaluate to True on same-repo PR with run-gpu")
 
-            for jid in ("macos-metal-gpu", "rocm-hip-gpu"):
+            for jid in ("rocm-hip-gpu",):
                 if jid not in jobs:
                     errors.append(f"test.yml: missing expected job {jid}")
                     continue
@@ -730,7 +730,7 @@ def check_dir(workflows_dir: pathlib.Path) -> list[str]:
                 if not eval_if(jobs[jid]["if"], same_repo_ctx):
                     errors.append(f"test.yml:{jid}: GPU job must evaluate to True on same-repo PR with run-gpu")
 
-            for jid in ("teardown-metal-gpu", "teardown-rocm-gpu"):
+            for jid in ("teardown-rocm-gpu",):
                 if jid not in jobs:
                     errors.append(f"test.yml: missing expected job {jid}")
                     continue

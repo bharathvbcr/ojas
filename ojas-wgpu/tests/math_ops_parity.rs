@@ -324,7 +324,32 @@ fn wgpu_wide_float_backward_witnesses_match_cpu_within_two_ulp() {
         .unwrap()
         .to_f32_vec()
         .unwrap();
+    // sqrt_bwd[1] = 1 / (2 * 2e38) = 2.5e-39 is subnormal. It used to be held
+    // to the CPU's subnormal within 2 ulp; that expectation is retired. Since
+    // 3b08bd44 the WGSL emitter flushes subnormal f32 results explicitly, as
+    // WgpuBackend's declared SubnormalMode::FlushToZero requires, so the
+    // device returns the zero of the same sign. The second assertion keeps
+    // the check non-vacuous: the CPU value really is subnormal, so the test
+    // fails if a subnormal ever survives on the device again.
+    let (got, want) = (gs[1], cs[1]);
+    assert!(
+        want != 0.0 && want.is_subnormal(),
+        "sqrt_bwd[1] witness: the CPU value {want:e} must be subnormal"
+    );
+    assert!(
+        got == 0.0 && got.is_sign_negative() == want.is_sign_negative(),
+        "wgpu sqrt_bwd[1]: got {got:e} (0x{:08x}), want the flushed zero of {want:e}",
+        got.to_bits()
+    );
+    assert_ne!(
+        got.to_bits(),
+        want.to_bits(),
+        "wgpu sqrt_bwd[1]: the subnormal {want:e} survived the FTZ flush"
+    );
     for (i, (&got, &want)) in gs.iter().zip(&cs).enumerate() {
+        if i == 1 {
+            continue;
+        }
         assert!(got.is_finite() && want.is_finite());
         assert!(
             ulp_distance(got, want) <= 2,

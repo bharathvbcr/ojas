@@ -5,7 +5,7 @@
 
 pub mod cpu;
 pub mod lloyd;
-mod metal;
+pub mod provider;
 pub mod recipe;
 pub mod rng;
 pub mod session;
@@ -71,7 +71,9 @@ pub enum ClusterDevice {
         /// Math (`math`).
         math: CpuMath,
     },
-    /// Apple Silicon Metal 4 GPU execution.
+    /// Apple Silicon Metal 4 GPU execution, supplied by a registered
+    /// [`provider::ClusterEngineProvider`] (`ojas-cluster-metal` in tessl).
+    /// With none registered, [`EmeansEngine::new`] refuses it.
     Metal {
         /// Precision (`precision`).
         precision: MetalPrecision,

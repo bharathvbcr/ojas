@@ -105,15 +105,3 @@ fn time<B: Backend + Clone>(label: &str, backend: B, up: impl Fn(&Tensor) -> Ten
 fn forward_loss_cpu() {
     time("cpu", cpu(), Tensor::clone);
 }
-
-#[cfg(target_os = "macos")]
-#[test]
-#[ignore = "benchmark; run with --release -- --ignored --nocapture --test-threads=1"]
-fn forward_loss_metal() {
-    use ojas_core::BackendCore;
-    let Ok(m) = ojas_metal::MetalBackend::new(ojas_core::Budget::new(8 << 30)) else {
-        println!("BENCH metal unavailable");
-        return;
-    };
-    time("metal", m.clone(), |t| m.upload(t).unwrap());
-}
