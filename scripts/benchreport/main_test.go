@@ -1022,11 +1022,9 @@ const wantSumCancel = 1.0
 func writeCheckDocsRepo(t *testing.T, extra map[string]string) string {
 	t.Helper()
 	files := map[string]string{
-		"README.md":                  "# ojas\nClean doc.\n",
-		"ojas-metal/README.md":       "# ojas-metal\nClean doc.\n",
-		"docs/status.md":             "# status\nClean doc.\n",
-		"site/index.html":            "<html><body>Clean page</body></html>\n",
-		"extensions/tessl/README.md": "# tessl\nClean doc.\n",
+		"README.md":       "# ojas\nClean doc.\n",
+		"docs/status.md":  "# status\nClean doc.\n",
+		"site/index.html": "<html><body>Clean page</body></html>\n",
 	}
 	for k, v := range extra {
 		files[k] = v
@@ -1042,6 +1040,9 @@ func TestCheckDocsPassesOnCleanRepo(t *testing.T) {
 	var out, errb bytes.Buffer
 	if code := runCheckDocs(dir, &out, &errb); code != 0 {
 		t.Fatalf("exit %d, stdout %q, stderr %q; want 0", code, out.String(), errb.String())
+	}
+	if !strings.Contains(out.String(), "3 docs checked") {
+		t.Errorf("stdout %q does not confirm 3 docs checked", out.String())
 	}
 }
 
@@ -1116,7 +1117,7 @@ func TestCheckDocsRejectsTmpScripts(t *testing.T) {
 
 	// /tmp/ script inside a referenced bench/results summary.
 	dir2 := writeCheckDocsRepo(t, map[string]string{
-		"ojas-metal/README.md":                    "See `bench/results/2026-11-02-tmp/summary.md`.\n",
+		"README.md": "See `bench/results/2026-11-02-tmp/summary.md`.\n",
 		"bench/results/2026-11-02-tmp/summary.md": "Command: python3 /tmp/run_bench.py\n",
 	})
 	out.Reset()
@@ -1141,45 +1142,51 @@ func TestCheckDocsRejectsMissingArtifact(t *testing.T) {
 
 func TestCheckDocsResolvesDocRelativeBenchResults(t *testing.T) {
 	dir := writeCheckDocsRepo(t, map[string]string{
-		"extensions/tessl/README.md":                                        "Raw file: `bench/results/qwen35_prefill_score_h2h_m5pro.txt`.\n",
-		"extensions/tessl/bench/results/PROVENANCE.md":                      "# Imported\n- `gemm_speed_ladder_m5pro.json`\n",
-		"extensions/tessl/bench/results/qwen35_prefill_score_h2h_m5pro.txt": "# Clean paired run\n# Earlier attempts were refused and are not results.\n",
+		"subcrate/README.md":                                        "Raw file: `bench/results/qwen35_prefill_score_h2h_m5pro.txt`.\n",
+		"subcrate/bench/results/PROVENANCE.md":                      "# Imported\n- `gemm_speed_ladder_m5pro.json`\n",
+		"subcrate/bench/results/qwen35_prefill_score_h2h_m5pro.txt": "# Clean paired run\n# Earlier attempts were refused and are not results.\n",
 	})
-	var out, errb bytes.Buffer
-	if code := runCheckDocs(dir, &out, &errb); code != 0 {
-		t.Fatalf("exit %d, stdout %q, stderr %q; want 0", code, out.String(), errb.String())
+	violations, err := checkDocs(dir, []string{"subcrate/README.md"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
-	if !strings.Contains(out.String(), "5 docs checked") {
-		t.Errorf("stdout %q does not confirm 5 docs checked", out.String())
+	if len(violations) != 0 {
+		t.Fatalf("unexpected violations: %v", violations)
 	}
 }
 
 func TestCheckDocsRejectsProvenanceImports(t *testing.T) {
 	dir := writeCheckDocsRepo(t, map[string]string{
-		"extensions/tessl/README.md":                                  "See `bench/results/gemm_speed_ladder_m5pro.json`.\n",
-		"extensions/tessl/bench/results/PROVENANCE.md":                "# Imported\n- `gemm_speed_ladder_m5pro.json`\n",
-		"extensions/tessl/bench/results/gemm_speed_ladder_m5pro.json": "{}\n",
+		"subcrate/README.md":                                  "See `bench/results/gemm_speed_ladder_m5pro.json`.\n",
+		"subcrate/bench/results/PROVENANCE.md":                "# Imported\n- `gemm_speed_ladder_m5pro.json`\n",
+		"subcrate/bench/results/gemm_speed_ladder_m5pro.json": "{}\n",
 	})
-	var out, errb bytes.Buffer
-	if code := runCheckDocs(dir, &out, &errb); code == 0 {
-		t.Fatalf("exit 0 on PROVENANCE.md imported artifact; want non-zero")
+	violations, err := checkDocs(dir, []string{"subcrate/README.md"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
-	if !strings.Contains(errb.String(), "PROVENANCE.md") {
-		t.Errorf("stderr %q does not mention PROVENANCE.md", errb.String())
+	if len(violations) == 0 {
+		t.Fatalf("expected violations on PROVENANCE.md imported artifact; got none")
+	}
+	if !strings.Contains(strings.Join(violations, "\n"), "PROVENANCE.md") {
+		t.Errorf("violations %v do not mention PROVENANCE.md", violations)
 	}
 }
 
 func TestCheckDocsRejectsExceeds10Percent(t *testing.T) {
 	dir := writeCheckDocsRepo(t, map[string]string{
-		"extensions/tessl/README.md":                               "See `bench/results/gemm_panel_walk_m5pro.txt`.\n",
-		"extensions/tessl/bench/results/gemm_panel_walk_m5pro.txt": "walk_nn_lmhead_50304 (self-spread 27.0%)\n  EXCEEDS 10%: ratios below are not comparable\n",
+		"subcrate/README.md": "See `bench/results/gemm_panel_walk_m5pro.txt`.\n",
+		"subcrate/bench/results/gemm_panel_walk_m5pro.txt": "walk_nn_lmhead_50304 (self-spread 27.0%)\n  EXCEEDS 10%: ratios below are not comparable\n",
 	})
-	var out, errb bytes.Buffer
-	if code := runCheckDocs(dir, &out, &errb); code == 0 {
-		t.Fatalf("exit 0 on EXCEEDS 10%% artifact; want non-zero")
+	violations, err := checkDocs(dir, []string{"subcrate/README.md"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
-	if !strings.Contains(errb.String(), "EXCEEDS 10%") {
-		t.Errorf("stderr %q does not mention EXCEEDS 10%%", errb.String())
+	if len(violations) == 0 {
+		t.Fatalf("expected violations on EXCEEDS 10%% artifact; got none")
+	}
+	if !strings.Contains(strings.Join(violations, "\n"), "EXCEEDS 10%") {
+		t.Errorf("violations %v do not mention EXCEEDS 10%%", violations)
 	}
 }
 
@@ -1191,49 +1198,57 @@ func TestCheckDocsRejectsRefusedPairedVerdicts(t *testing.T) {
 	}
 	for name, body := range cases {
 		dir := writeCheckDocsRepo(t, map[string]string{
-			"extensions/tessl/README.md":                      "See `bench/results/verdict_case.txt`.\n",
-			"extensions/tessl/bench/results/verdict_case.txt": body,
+			"subcrate/README.md":                      "See `bench/results/verdict_case.txt`.\n",
+			"subcrate/bench/results/verdict_case.txt": body,
 		})
-		var out, errb bytes.Buffer
-		if code := runCheckDocs(dir, &out, &errb); code == 0 {
-			t.Errorf("%s: exit 0 on refused paired verdict; want non-zero", name)
-		} else if !strings.Contains(errb.String(), "refused paired verdict") {
-			t.Errorf("%s: stderr %q does not mention refused paired verdict", name, errb.String())
+		violations, err := checkDocs(dir, []string{"subcrate/README.md"})
+		if err != nil {
+			t.Fatalf("%s: unexpected error: %v", name, err)
+		}
+		if len(violations) == 0 {
+			t.Errorf("%s: expected violations on refused paired verdict; got none", name)
+		} else if !strings.Contains(strings.Join(violations, "\n"), "refused paired verdict") {
+			t.Errorf("%s: violations %v do not mention refused paired verdict", name, violations)
 		}
 	}
 }
-func TestCheckDocsTesslReadmeLocalFlatResult(t *testing.T) {
+
+func TestCheckDocsSubcrateLocalFlatResult(t *testing.T) {
 	// Clean subproject-local flat file passes.
 	dir := writeCheckDocsRepo(t, map[string]string{
-		"extensions/tessl/README.md":                                        "Raw file: `bench/results/qwen35_prefill_score_h2h_m5pro.txt`.\n",
-		"extensions/tessl/bench/results/qwen35_prefill_score_h2h_m5pro.txt": "git: abcdef (dirty files: 0)\nscore ok\n",
+		"subcrate/README.md": "Raw file: `bench/results/qwen35_prefill_score_h2h_m5pro.txt`.\n",
+		"subcrate/bench/results/qwen35_prefill_score_h2h_m5pro.txt": "git: abcdef (dirty files: 0)\nscore ok\n",
 	})
-	var out, errb bytes.Buffer
-	if code := runCheckDocs(dir, &out, &errb); code != 0 {
-		t.Fatalf("exit %d on clean tessl local flat result, stderr %q; want 0", code, errb.String())
+	violations, err := checkDocs(dir, []string{"subcrate/README.md"})
+	if err != nil || len(violations) != 0 {
+		t.Fatalf("unexpected failure on clean subcrate local flat result: err=%v violations=%v", err, violations)
 	}
 
 	// Missing subproject-local flat file fails.
 	dirMissing := writeCheckDocsRepo(t, map[string]string{
-		"extensions/tessl/README.md": "Raw file: `bench/results/missing_m5pro.txt`.\n",
+		"subcrate/README.md": "Raw file: `bench/results/missing_m5pro.txt`.\n",
 	})
-	out.Reset()
-	errb.Reset()
-	if code := runCheckDocs(dirMissing, &out, &errb); code == 0 {
-		t.Fatalf("exit 0 on missing tessl local flat result; want non-zero")
+	violations, err = checkDocs(dirMissing, []string{"subcrate/README.md"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(violations) == 0 {
+		t.Fatalf("expected violations on missing subcrate local flat result; got none")
 	}
 
 	// Dirty tree in subproject-local flat file fails.
 	dirDirty := writeCheckDocsRepo(t, map[string]string{
-		"extensions/tessl/README.md":                     "Raw file: `bench/results/dirty_m5pro.txt`.\n",
-		"extensions/tessl/bench/results/dirty_m5pro.txt": "git: abcdef (dirty files: 3)\n",
+		"subcrate/README.md":                     "Raw file: `bench/results/dirty_m5pro.txt`.\n",
+		"subcrate/bench/results/dirty_m5pro.txt": "git: abcdef (dirty files: 3)\n",
 	})
-	out.Reset()
-	errb.Reset()
-	if code := runCheckDocs(dirDirty, &out, &errb); code == 0 {
-		t.Fatalf("exit 0 on dirty tessl local flat result; want non-zero")
+	violations, err = checkDocs(dirDirty, []string{"subcrate/README.md"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
-	if !strings.Contains(errb.String(), "dirty git tree (dirty files: 3)") {
-		t.Errorf("stderr %q does not mention dirty git tree", errb.String())
+	if len(violations) == 0 {
+		t.Fatalf("expected violations on dirty subcrate local flat result; got none")
+	}
+	if !strings.Contains(strings.Join(violations, "\n"), "dirty git tree (dirty files: 3)") {
+		t.Errorf("violations %v do not mention dirty git tree", violations)
 	}
 }

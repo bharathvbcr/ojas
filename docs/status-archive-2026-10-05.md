@@ -231,7 +231,7 @@ flowchart TD
 | [`ojas-core`](../ojas-core) | 37 | 0 | 0 | Invariants, byte-offsets, memory budget |
 | [`ojas-cpu`](../ojas-cpu) | 89 | 0 | 3 | Exact & Fast packed GEMM, persistent thread pool |
 | [`ojas-simd`](../ojas-simd) | 24 | 0 | 0 | NEON, AVX2, Accelerate BLAS |
-| [`ojas-metal`](../ojas-metal) | 66 | 0 | 0 | Device-resident Metal 4 training step |
+| `ojas-metal` | 66 | 0 | 0 | Device-resident Metal 4 training step |
 | [`ojas-wgpu`](../ojas-wgpu) | 45 | 0 | 1 | Portable WGSL compute, whole-vec4 stores |
 | [`ojas-kernels`](../ojas-kernels) | 8 | 0 | 0 | Grid geometry, math shaders, parity harness |
 | [`ojas-autograd`](../ojas-autograd) | 28 | 0 | 0 | Dynamic tape, device tape, f64 gradcheck |
