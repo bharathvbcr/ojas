@@ -32,26 +32,16 @@ fn provider() -> ToyProvider {
 }
 
 fn config() -> LappiTrainConfig {
-    LappiTrainConfig {
-        schedule: LrSchedule::new(1e-2, STEPS, 1, 1e-3).expect("schedule"),
-        cap: WallClockCap::new(3600.0).expect("cap"),
-        grad_accum: 2,
-        optimizer: OptimizerRecipe {
-            lr: 1e-2,
-            beta2: DEFAULT_BETA2,
-            lower_layers: None,
-            matrix_lr: None,
-        },
-        max_grad_norm: 1.0,
-        epoch: 0,
-        epochs: 1,
-        seed: 3,
-        checkpoint: None::<CheckpointPolicy>,
-        eta: None::<EtaRule>,
-        on_nonfinite: NonFinitePolicy::Abort,
-        tokenizer_hash: [0u8; 32],
-        git_sha: [0u8; 20],
-    }
+    LappiTrainConfig::new(
+        LrSchedule::new(1e-2, STEPS, 1, 1e-3).expect("schedule"),
+        OptimizerRecipe::adamw(1e-2).with_beta2(DEFAULT_BETA2),
+        WallClockCap::new(3600.0).expect("cap"),
+    )
+    .with_grad_accum(2)
+    .with_seed(3)
+    .with_checkpoint(None::<CheckpointPolicy>)
+    .with_eta(None::<EtaRule>)
+    .with_on_nonfinite(NonFinitePolicy::Abort)
 }
 
 fn batches() -> Batches {

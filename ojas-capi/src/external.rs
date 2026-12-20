@@ -1,20 +1,23 @@
 //! Backend-agnostic external device provider registration.
 //!
 //! Allows an out-of-tree backend crate to register a `Send + Sync`
-//! [`ojas_core::Backend`] factory for a reserved device code (such as
-//! [`crate::load::DEVICE_CUDA`]) at process startup, without this crate
-//! depending on, fetching, or linking any external backend.
+//! [`ojas_core::Backend`] factory for a reserved device code
+//! ([`crate::DEVICE_CUDA`] or [`crate::DEVICE_METAL`]) at process
+//! startup, without this crate depending on, fetching, or linking any external
+//! backend. The Metal backend (`ojas-metal`) lives in the tessl repository,
+//! which depends on ojas; a host that links it registers it here for
+//! `DEVICE_METAL`.
 //!
 //! When no provider is registered for a reserved device code, session creation
 //! continues to refuse it with its built-in refusal error.
 
-use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::{Arc, LazyLock};
 
+use ojas_core::registry::{ProviderRegistry, RegistryError};
 use ojas_core::{Backend, Budget};
 use ojas_device::{Device, DeviceError, MemoryArchitecture, MemoryProbe, MemoryReport};
 
-use crate::load::DEVICE_CUDA;
+use crate::load::{DEVICE_CUDA, DEVICE_METAL};
 
 /// Memory readings reported by an [`ExternalDeviceProvider`] for budget
 /// planning (`ResourcePlan::derive`).
@@ -79,16 +82,16 @@ pub trait ExternalDeviceProvider: Send + Sync {
     }
 }
 
-static PROVIDERS: LazyLock<RwLock<HashMap<u32, Arc<dyn ExternalDeviceProvider>>>> =
-    LazyLock::new(|| RwLock::new(HashMap::new()));
+static PROVIDERS: LazyLock<ProviderRegistry<u32, dyn ExternalDeviceProvider>> =
+    LazyLock::new(ProviderRegistry::new);
 
 /// Device codes that may be satisfied by an external provider.
 fn is_external_device_code(device_code: u32) -> bool {
-    device_code == DEVICE_CUDA
+    device_code == DEVICE_CUDA || device_code == DEVICE_METAL
 }
 
 /// Register an [`ExternalDeviceProvider`] for a reserved external device code
-/// (currently [`DEVICE_CUDA`]).
+/// ([`crate::DEVICE_CUDA`] or [`crate::DEVICE_METAL`]).
 ///
 /// Refuses built-in device codes and refuses overwriting an already registered
 /// provider (call [`unregister_external_device_provider`] first to replace it).
@@ -101,14 +104,13 @@ pub fn register_external_device_provider(
             "external device provider: device {device_code} is not a reserved external device code"
         ));
     }
-    let mut map = PROVIDERS.write().unwrap_or_else(|e| e.into_inner());
-    if map.contains_key(&device_code) {
-        return Err(format!(
-            "external device provider: device {device_code} already has a registered provider"
-        ));
-    }
-    map.insert(device_code, provider);
-    Ok(())
+    PROVIDERS
+        .register(device_code, provider)
+        .map_err(|RegistryError::AlreadyRegistered| {
+            format!(
+                "external device provider: device {device_code} already has a registered provider"
+            )
+        })
 }
 
 /// Remove and return any registered [`ExternalDeviceProvider`] for
@@ -116,20 +118,17 @@ pub fn register_external_device_provider(
 pub fn unregister_external_device_provider(
     device_code: u32,
 ) -> Option<Arc<dyn ExternalDeviceProvider>> {
-    let mut map = PROVIDERS.write().unwrap_or_else(|e| e.into_inner());
-    map.remove(&device_code)
+    PROVIDERS.unregister(device_code)
 }
 
 /// Look up the registered provider for `device_code`, if any.
 pub(crate) fn external_provider(device_code: u32) -> Option<Arc<dyn ExternalDeviceProvider>> {
-    let map = PROVIDERS.read().unwrap_or_else(|e| e.into_inner());
-    map.get(&device_code).cloned()
+    PROVIDERS.get(device_code)
 }
 
 /// Whether a provider is currently registered for `device_code`.
 pub(crate) fn has_external_provider(device_code: u32) -> bool {
-    let map = PROVIDERS.read().unwrap_or_else(|e| e.into_inner());
-    map.contains_key(&device_code)
+    PROVIDERS.contains(device_code)
 }
 
 #[cfg(test)]
@@ -152,7 +151,6 @@ mod tests {
         for code in [
             DEVICE_CPU,
             DEVICE_CPU_PARALLEL,
-            DEVICE_METAL,
             DEVICE_WGPU,
             DEVICE_CPU_AUTO,
             99,
@@ -178,5 +176,27 @@ mod tests {
 
         assert!(unregister_external_device_provider(DEVICE_CUDA).is_some());
         assert!(!has_external_provider(DEVICE_CUDA));
+    }
+
+    /// `DEVICE_METAL` is a reserved external code: ojas-capi links no Metal
+    /// backend, and tessl's `ojas-metal` plugs in here. Held under the session
+    /// tests' lock, which also guards the Metal session tests that register
+    /// and expect this slot.
+    #[test]
+    fn metal_is_a_reserved_external_device_code_with_the_same_lifecycle() {
+        let _g = crate::tests::guard();
+        assert!(!has_external_provider(DEVICE_METAL));
+        assert!(external_provider(DEVICE_METAL).is_none());
+
+        register_external_device_provider(DEVICE_METAL, Arc::new(DummyProvider)).unwrap();
+        assert!(has_external_provider(DEVICE_METAL));
+
+        let err =
+            register_external_device_provider(DEVICE_METAL, Arc::new(DummyProvider)).unwrap_err();
+        assert!(err.contains("already has a registered provider"), "{err}");
+
+        assert!(unregister_external_device_provider(DEVICE_METAL).is_some());
+        assert!(!has_external_provider(DEVICE_METAL));
+        assert!(unregister_external_device_provider(DEVICE_METAL).is_none());
     }
 }

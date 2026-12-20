@@ -171,16 +171,15 @@ fn probe_device(
     match flags & (FLAG_DEVICE_METAL | FLAG_DEVICE_WGPU | FLAG_DEVICE_CUDA) {
         0 => Ok(None),
         FLAG_DEVICE_METAL => {
-            #[cfg(target_os = "macos")]
-            {
-                let opened = model::Opened::Metal(crate::owner::open_metal(budget(), check)?);
-                Ok(model::device_probe(&opened)?.map(|p| (p, crate::load::DEVICE_METAL)))
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                let _ = budget;
-                crate::owner::open_metal(check).and_then(|()| Err(crate::metal_requires_macos()))
-            }
+            check()?;
+            let Some(provider) = crate::external::external_provider(crate::load::DEVICE_METAL)
+            else {
+                return Err(crate::metal_refused());
+            };
+            let backend =
+                crate::owner::open_external(std::sync::Arc::clone(&provider), budget(), check)?;
+            let opened = model::Opened::External { backend, provider };
+            Ok(model::device_probe(&opened)?.map(|p| (p, crate::load::DEVICE_METAL)))
         }
         FLAG_DEVICE_WGPU => {
             let opened = model::Opened::Wgpu(std::sync::Arc::new(crate::owner::open_wgpu(
@@ -445,47 +444,6 @@ mod tests {
         let mut payload = budget.to_le_bytes().to_vec();
         payload.extend_from_slice(&flag.to_le_bytes());
         profile_request(&payload, never()).map(|out| decode(&out))
-    }
-
-    /// The Metal flag plans against the device's own probe, the path a
-    /// load takes: on Apple silicon the device shares host memory, so the
-    /// plan takes the shared budget path and the room is at most the host
-    /// budget; the session budget is the caller's cut to that room.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn the_metal_flag_plans_on_the_shared_budget_with_the_device_room() {
-        let Some(got) = open_or_skip(
-            Gpu::Metal,
-            "Metal device profile",
-            device_profile(1 << 30, FLAG_DEVICE_METAL),
-        ) else {
-            return;
-        };
-        let field = |f: Field| got[f as usize];
-        assert_eq!(
-            field(Field::ProbeDevice),
-            Some(u64::from(crate::load::DEVICE_METAL))
-        );
-        let memory = field(Field::DeviceMemoryBytes).expect("the working set");
-        let room = field(Field::DeviceRoomBytes).expect("a reporting device has a room");
-        let pool = field(Field::DevicePoolCacheBytes).expect("the pool cap");
-        assert_eq!(
-            pool,
-            3 << 28,
-            "the pool cap and two memory caps, each a quarter of the 1 GiB budget"
-        );
-        assert!(
-            room <= memory - pool,
-            "room {room} of {memory} with pool {pool}"
-        );
-        let budget = field(Field::DeviceBudgetBytes).expect("the session budget");
-        assert!(budget <= 1 << 30 && budget <= room);
-        #[cfg(target_arch = "aarch64")]
-        {
-            assert_eq!(field(Field::DeviceSharesHost), Some(1));
-            assert_eq!(field(Field::SharedBudget), Some(1));
-            assert!(room <= field(Field::BudgetBytes).unwrap());
-        }
     }
 
     /// The wgpu flag records native VRAM capacity and room on backends that

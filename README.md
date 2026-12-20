@@ -30,7 +30,7 @@ ojas serves as the central framework within a **modular compute ecosystem**:
 ojas pairs a compile-time safe Rust engine with an in-process Go API via `gusset`, zero-copy tensor views, reverse-mode automatic differentiation, and strict memory budgeting.
 
 > [!TIP]
-> **Setting up a checkout?** A single `git clone` of `ojas` includes `extensions/tessl` and `ffi/gusset` in one Cargo workspace, and linked `git worktree` checkouts work natively on every OS. [Quick start](#quick-start) has the layout, the toolchains, and a copy-paste [agent set-up prompt](#agent-set-up-prompt).
+> **Setting up a checkout?** A single `git clone` of `ojas` includes `ffi/gusset` in one Cargo workspace, and linked `git worktree` checkouts work natively on every OS. The Metal backend (`ojas-metal`) and `tessl` live in [bharathvbcr/tessl](https://github.com/bharathvbcr/tessl), which depends on ojas, never the reverse. [Quick start](#quick-start) has the layout, the toolchains, and a copy-paste [agent set-up prompt](#agent-set-up-prompt).
 
 ## Key Architectural Guarantees
 - **Bit-Identical Reproducibility:** Single-threaded-order, index-increasing accumulation under `Numerics::Exact` guarantees bit-identical results across thread counts, worker scheduling, and machines.
@@ -41,7 +41,7 @@ ojas pairs a compile-time safe Rust engine with an in-process Go API via `gusset
 - **Dual Optimizers & Target Model:** Out-of-the-box support for the nanolab GPT architecture with Muon NS5 (Newton-Schulz orthogonalization) and AdamW, sliding-window KV-cache autoregressive inference, top-k row sampling, streaming dataset loaders, and fast BPE tokenization.
 
 **What runs today:**
-- Coverage differs by backend; [`docs/op-coverage.md`](docs/op-coverage.md) has one row per `Backend` method (<!--cap:backend.total-->216<!--/cap-->). The CPU overrides <!--cap:backend.cpu.implemented-->198<!--/cap--> of the <!--cap:backend.total-->216<!--/cap-->; its other <!--cap:backend.cpu.defaults-->18<!--/cap--> are trait defaults: host behaviour for `upload`, `download`, `cast_bf16`, `to_bf16`, `to_f32`, `argmax_rows` and `topk_rows`, a constant for `sync`, `autocast_region` (which refuses `Bf16`), and `causal_sdpa_backward_recompute`, which composes the causal SDPA forward and backward. Metal overrides <!--cap:backend.metal.implemented-->173<!--/cap-->: <!--cap:backend.metal.refusing_code_list-->`abs_backward`, `abs_forward`, `adagrad_step`, `adam_step`, `broadcast_div_backward`, `broadcast_div_forward`, `broadcast_sub_backward`, `broadcast_sub_forward`, `cached_attention_forward_with_bias`, `cast_fp8_e4m3`, `cast_fp8_e5m2`, `clamp_backward`, `clamp_forward`, `execute_ir`, `grad_scaler_unscale_check`, `matmul_backward`, `matmul_forward`, `neg_backward`, `neg_forward`, `paged_kv_attention_forward`, `paged_kv_copy_blocks`, `paged_kv_write`, `reduce_max`, `reduce_max_backward`, `reduce_min`, `reduce_min_backward`, `rmsprop_step`, `sgd_step`, `to_fp8_e4m3`, and `to_fp8_e5m2`<!--/cap--> is a trait default that refuses, and `autocast_region` is a default on every backend. wgpu overrides <!--cap:backend.wgpu.implemented-->176<!--/cap--> of the <!--cap:backend.total-->216<!--/cap-->: it runs the nanolab GPT op set and the Qwen3.5 hybrid-layer ops (causal conv1d+SiLU, chunked GDN, gated RMSNorm, partial RoPE, sigmoid and GDN log-decay, each a tolerance match to the CPU rather than bit for bit), and refuses the encoder and spatial ops. On wgpu, tiled GEMM (`gemm.wgsl`) keeps each lane's outputs in explicit `vec4<f32>` accumulators (four on the 64x64 tile, sixteen on the 128x128 tile) and reads or writes a whole `vec4` when all four elements are in bounds, with per-element guards at the edges; FlashAttention-2 (`attention.wgsl`, expanded by `ojas-kernels/src/source.rs`) holds its accumulators in generated `vec4<f32>` registers and runs the head-dimension loop (`d4`) outside the unrolled key columns (`c`); on Metal, RMSNorm, LayerNorm, RoPE, Per-Head Gate, and FlashAttention fold `ST_IN`/`ST_OUT` finiteness checks in-kernel (`ojas-metal/kernels/ojas_backend.metal`).
+- Coverage differs by backend; [`docs/op-coverage.md`](docs/op-coverage.md) has one row per `Backend` method (<!--cap:backend.total-->218<!--/cap-->). The CPU overrides <!--cap:backend.cpu.implemented-->199<!--/cap--> of the <!--cap:backend.total-->218<!--/cap-->; its other <!--cap:backend.cpu.defaults-->19<!--/cap--> are trait defaults: host behaviour for `upload`, `download`, `cast_bf16`, `to_bf16`, `to_f32`, `argmax_rows` and `topk_rows`, a constant for `sync`, `autocast_region` (which refuses `Bf16`), and `causal_sdpa_backward_recompute`, which composes the causal SDPA forward and backward. Metal overrides <!--cap:backend.metal.implemented-->0<!--/cap-->: <!--cap:backend.metal.refusing_code_list-->none<!--/cap--> is a trait default that refuses, and `autocast_region` is a default on every backend. wgpu overrides <!--cap:backend.wgpu.implemented-->176<!--/cap--> of the <!--cap:backend.total-->218<!--/cap-->: it runs the nanolab GPT op set and the Qwen3.5 hybrid-layer ops (causal conv1d+SiLU, chunked GDN, gated RMSNorm, partial RoPE, sigmoid and GDN log-decay, each a tolerance match to the CPU rather than bit for bit), and refuses the encoder and spatial ops. On wgpu, tiled GEMM (`gemm.wgsl`) keeps each lane's outputs in explicit `vec4<f32>` accumulators (four on the 64x64 tile, sixteen on the 128x128 tile) and reads or writes a whole `vec4` when all four elements are in bounds, with per-element guards at the edges; FlashAttention-2 (`attention.wgsl`, expanded by `ojas-kernels/src/source.rs`) holds its accumulators in generated `vec4<f32>` registers and runs the head-dimension loop (`d4`) outside the unrolled key columns (`c`); on Metal, RMSNorm, LayerNorm, RoPE, Per-Head Gate, and FlashAttention fold `ST_IN`/`ST_OUT` finiteness checks in-kernel (`ojas-metal/kernels/ojas_backend.metal`).
 - General attention (`attention_forward`, `attention_forward_saving`, `attention_backward`): bidirectional self-attention, cross-attention ($T_q \ne T_k$), broadcastable additive score bias with dedicated gradient pass, and per-batch key-length masks. On Metal: routed to `tessl encoder_attn` at D=32/64 for self-attention ($T_q = T_k$), native decoupled $T_q \times T_k$ TensorOps flash cross-attention (`ojas_attn_fwd_d32` and `ojas_attn_fwd_d64`, without $O(m^2)$ pad-q zero-padding), tile-register additive logit bias (`boxRPB` via buffers `13..18`), split-K tiled attention (`ojas_xattn_part_dD`/`combine`) for short queries or D=16, and scalar fallback.
 - Spatial operators: `conv2d` (arbitrary stride, pad, dilation, groups, depthwise; on Metal, 1x1 stride-1 unpadded conv skips `im2col` scratch generation and layout passes for direct NN GEMM per image, and selects the bf16 GEMM lane on bf16-exact operands; paired PyTorch MPS benchmarks are pending), `conv_transpose2d` (kernel == stride), `max_pool2d`, `interpolate_bilinear` (both `align_corners` modes), window partition padding/cropping, and interleaved RoPE with 2-D axial tables. Planned `permute` executes row copies for contiguous 16-float spans and 2-D transpose tiles with fused finite tests.
 - Vision & encoder forward and backward ops: LayerNorm forward and backward (two-pass f64 sums for mean and variance on CPU), channel LayerNorm forward and backward, `group_norm` (exact f64 two-pass on CPU, 3-pass GPU kernel on Metal with large-mean residual correction), erf GELU forward and backward (`gelu_erf_backward_exact`), `linear_bias` backward (evaluates $dX, dW, db$ simultaneously with frozen-weight $dW$ bypass), `broadcast_add` backward, `broadcast_mul` backward, `softmax_backward`, ReLU, `concat`, `slice` (whole-input finite check), and `fill` (torch.full equivalent with U32 `Ids::Below` bound).
@@ -270,7 +270,7 @@ flowchart LR
 ### 3. Native & Portable Hardware Backends
 * **CPU (`ojas-cpu`):** `CpuBackend` defaults to `Numerics::Fast`; `Numerics::Exact` (opt-in) uses a packed GEMM on a persistent thread pool; bit-identical to pre-change golden digests at thread counts 1, 2, 3, 7, 16, and 18. `Numerics::Fast` on macOS sends products of $\ge 2^{13}$ multiply-adds (`FAST_WHOLE_CALL_MACS`) to Apple Accelerate `cblas_sgemm`; smaller Fast products stay on `tile_fast`. Off macOS the cutoff is $2^{21}$.
 * **SIMD (`ojas-simd`):** Fast-tier GEMM kernels including ARM64 NEON (single-thread throughput not recorded in any committed artifact), x86_64 AVX2+FMA, portable FMA fallback, and Apple Accelerate wrapper.
-* **Metal (`ojas-metal`):** `MetalBackend` implements <!--cap:backend.metal.implemented-->173<!--/cap--> of the <!--cap:backend.total-->216<!--/cap--> `Backend` methods on device tensors through `tessl` GEMM and its own `.metal` kernels (<!--cap:backend.metal.defaults_code_list-->`abs_backward`, `abs_forward`, `adagrad_step`, `adagrad_step_batch`, `adam_step`, `adam_step_batch`, `adamw_step_scaled`, `autocast_mode`, `autocast_region`, `broadcast_div_backward`, `broadcast_div_forward`, `broadcast_sub_backward`, `broadcast_sub_forward`, `cached_attention_forward_with_bias`, `cast_f16`, `cast_fp8_e4m3`, `cast_fp8_e5m2`, `clamp_backward`, `clamp_forward`, `execute_ir`, `grad_scaler_unscale_check`, `linear_accumulate`, `matmul_backward`, `matmul_forward`, `native_bf16_compute`, `native_f16_compute`, `neg_backward`, `neg_forward`, `paged_kv_attention_forward`, `paged_kv_copy_blocks`, `paged_kv_write`, `reduce_max`, `reduce_max_backward`, `reduce_min`, `reduce_min_backward`, `rmsprop_step`, `rmsprop_step_batch`, `scan_f32_grads`, `sgd_step`, `step_fp8_scaling`, `to_f16`, `to_fp8_e4m3`, and `to_fp8_e5m2`<!--/cap--> are trait defaults on Metal; see `docs/op-coverage.md`). Causal attention is a tiled TensorOps forward plus a FlashAttention-2-style backward, with no `T×T` scores stored, at head dims up to <!--cap:attention.metal_causal_max_head_dim-->512<!--/cap--> in the causal forward and <!--cap:attention.metal_general_max_head_dim-->256<!--/cap--> in the backward (`METAL_MAX_HEAD_DIM`, `METAL_MAX_GENERAL_HEAD_DIM`). Grouped-query attention is native: <!--cap:attention.gqa_training-->Training and eval both support grouped-query attention (n_head a multiple of n_kv_head); nanolab's default is multi-head.<!--/cap--> (`ojas-model/src/spec.rs:236`), and the kernels read each KV head in place. Numerics default to `Fast` (`f32` accumulation; opt-in step-by-step `bf16` accumulation via `with_bf16_accumulation(true)` / `set_bf16_accumulation(true)`). `with_numerics(Numerics::Exact)` sends linear products and the grouped conv2d GEMM through tessl `gemm_fixed_order_*` (ascending `k`, contraction off). That flag does not redirect attention or the other reductions, and bf16 accumulation does not take the Exact GEMM.
+* **Metal (`ojas-metal`):** `MetalBackend` implements <!--cap:backend.metal.implemented-->0<!--/cap--> of the <!--cap:backend.total-->218<!--/cap--> `Backend` methods on device tensors through `tessl` GEMM and its own `.metal` kernels (<!--cap:backend.metal.defaults_code_list-->none<!--/cap--> are trait defaults on Metal; see `docs/op-coverage.md`). Causal attention is a tiled TensorOps forward plus a FlashAttention-2-style backward, with no `T×T` scores stored, at head dims up to <!--cap:attention.metal_causal_max_head_dim-->512<!--/cap--> in the causal forward and <!--cap:attention.metal_general_max_head_dim-->256<!--/cap--> in the backward (`METAL_MAX_HEAD_DIM`, `METAL_MAX_GENERAL_HEAD_DIM`). Grouped-query attention is native: <!--cap:attention.gqa_training-->Training and eval both support grouped-query attention (n_head a multiple of n_kv_head); nanolab's default is multi-head.<!--/cap--> (`ojas-model/src/spec.rs:236`), and the kernels read each KV head in place. Numerics default to `Fast` (`f32` accumulation; opt-in step-by-step `bf16` accumulation via `with_bf16_accumulation(true)` / `set_bf16_accumulation(true)`). `with_numerics(Numerics::Exact)` sends linear products and the grouped conv2d GEMM through tessl `gemm_fixed_order_*` (ascending `k`, contraction off). That flag does not redirect attention or the other reductions, and bf16 accumulation does not take the Exact GEMM.
 * **wgpu (`ojas-wgpu`):** `WgpuBackend` keeps tensors device-resident and executes portable WGSL compute shaders. Numerics `Fast`, tolerance 1e-4 relative against CPU. Muon NS5 runs in f32 and is checked against `CpuBackend` (`ojas-wgpu/tests/muon.rs`). A non-finite result is reported at the next `sync`, `download` or `clip_grad_norm`, naming the first op that produced it (`ojas-wgpu/tests/faults.rs`).
 * **Kernels (`ojas-kernels`):** WGSL shader modules for `WgpuBackend` (`ojas-kernels/src/wgsl/`), workgroup grid calculations, and a parity harness whose comparison fails on any non-finite value.
 * **HIP (`ojas-hip`):** Optional compile flag (`--features hip`). `ojas-hip` is a copy probe and does not implement `Backend`; it is not reachable from Go.
@@ -434,11 +434,10 @@ Per-crate counts are from the run of <!--count:crates.date-->2026-12-05<!--/coun
 
 | Crate | Purpose | Key Symbols | Tests Run |
 | :--- | :--- | :--- | :--- |
-| [`ojas`](ojas) | Curated umbrella facade & unified prelude | `ojas::prelude::*`, `ojas::nn`, `Trainer`, `TrainConfig`, `LrSchedule`, opt-in GPU features (`wgpu`, `metal`, `hip`) | see `cargo test -p ojas` |
+| [`ojas`](ojas) | Curated umbrella facade & unified prelude | `ojas::prelude::*`, `ojas::nn`, `Trainer`, `TrainConfig`, `LrSchedule`, opt-in GPU features (`wgpu`, `hip`) | see `cargo test -p ojas-ml` (package `ojas-ml`, library `ojas`) |
 | [`ojas-core`](ojas-core) | Core tensor engine & invariants | `Tensor` (host & device, typed host storage), `Backend` (`optimizer_scratch_bytes`), `Numerics`, `Budget` (`peak_bytes`, `reset_peak`, `check_room`), `DType`, `OjasError`, `shapes` validators | <!--count:crate.ojas-core-->356 passed, 6 ignored<!--/count--> |
 | [`ojas-cpu`](ojas-cpu) | High-performance CPU backend | `CpuBackend`, `with_threads`, `with_numerics`, packed GEMM, Accelerate BLAS, cosine and WSD schedules, pointwise parallel, budget scratch & pool stress | <!--count:crate.ojas-cpu-->634 passed, 19 ignored<!--/count--> |
 | [`ojas-simd`](ojas-simd) | SIMD GEMM & NEON vector kernels | NEON GEMM, AVX2, `sgemm_accelerate`, `gather_embedding_rows`, `split_nanolab_head_pairs_append`, token bands, vDSP, vForce | <!--count:crate.ojas-simd-->61 passed<!--/count--> |
-| [`ojas-metal`](ojas-metal) | Apple Silicon Metal backend | `MetalBackend` (<!--cap:backend.metal.implemented-->173<!--/cap--> of <!--cap:backend.total-->216<!--/cap--> `Backend` methods; tiled attention, D ≤ <!--cap:attention.metal_causal_max_head_dim-->512<!--/cap--> causal forward and D ≤ <!--cap:attention.metal_general_max_head_dim-->256<!--/cap--> otherwise, grouped-query; opt-in `with_bf16_accumulation`; deferred faults; training step) | <!--count:crate.ojas-metal-->855 passed, 24 ignored<!--/count--> |
 | [`ojas-wgpu`](ojas-wgpu) | Portable WGSL backend | `WgpuBackend` (device-resident WGSL compute; Muon NS5; named first fault; linear CE) | <!--count:crate.ojas-wgpu-->351 passed, 7 ignored<!--/count--> |
 | [`ojas-kernels`](ojas-kernels) | Shared kernel geometry & sources | Launch geometry, kernel source, NaN-safe parity harness | <!--count:crate.ojas-kernels-->18 passed<!--/count--> |
 | [`ojas-kernelgen`](ojas-kernelgen) | Shared declarative GPU kernel codegen | Typed expression IR, deterministic WGSL/MSL/CUDA/Rust emitters, host parity mirrors | see `cargo test -p ojas-kernelgen` |
@@ -449,10 +448,10 @@ Per-crate counts are from the run of <!--count:crates.date-->2026-12-05<!--/coun
 | [`ojas-io`](ojas-io) | Formats & serialization | Streaming safetensors (F32/BF16/F16/I64/U16), Checkpoint v1, `replace_dir_with` | <!--count:crate.ojas-io-->231 passed<!--/count--> |
 | [`ojas-data`](ojas-data) | Dataset ingestion & tokenization | Token bins (u16/u32), seeded resumable batch sampler, GPT-2 BPE, counter-based RNG | <!--count:crate.ojas-data-->92 passed, 4 ignored<!--/count--> |
 | [`ojas-infer`](ojas-infer) | Autoregressive inference | `CpuGpt` (nanolab block, GQA), KV cache, greedy and temperature/top-k/top-p sampling | <!--count:crate.ojas-infer-->58 passed<!--/count--> |
-| [`ojas-qwen35`](ojas-qwen35) | Host-neutral half of the Qwen3.5 training route (no step; the step is `TapeStepProvider` in `ojas-model`) | Config reader that refuses unsupported fields, tensor-name pre-flight, parameter groups, state on disk; compiles on all platforms (macOS adds `tessl` config cross-check) | <!--count:crate.ojas-qwen35-->61 passed, 11 ignored<!--/count--> |
+| [`ojas-qwen35`](ojas-qwen35) | Host-neutral half of the Qwen3.5 training route (no step; the step is `TapeStepProvider` in `ojas-model`) | Config reader that refuses unsupported fields, tensor-name pre-flight, parameter groups, state on disk; compiles on all platforms (Metal backend lives in `tessl/ojas-qwen35-metal`) | <!--count:crate.ojas-qwen35-->61 passed, 11 ignored<!--/count--> |
 | [`ojas-train`](ojas-train) | Training loop, schedules and recipes over ojas | `sha256` (re-exported from `ojas_io::sha256`), `lappi::{step, trainer, schedule, recipe, adamw, mock, run_control, pyjson}` (Lappi's `qd-train` modules, imported with history) | <!--count:crate.ojas-train-->155 passed, 4 ignored<!--/count--> |
 | [`ojas-calibrate`](ojas-calibrate) | Post-hoc probability calibration, reliability diagnostics & dual-threshold selective classification | `TemperatureScaler`, `PlattScaler`, `IsotonicCalibrator` (PAVA), `CalibrationReport`, `DualThresholdSolver`, `DualThresholdPolicy`, `Calibrator` (JSON v1) | see `cargo test -p ojas-calibrate` |
-| [`ojas-cluster`](ojas-cluster) | Scaling-law e-means and Lloyd's k-means clustering | `emeans_fit`, `EmeansEngine`, `EmeansSession`, `lloyd_fit`, `ClusterDevice` (CPU SIMD/Accelerate; Metal through tessl behind the default `metal` feature, macOS only) | <!--count:crate.ojas-cluster-->34 passed<!--/count--> |
+| [`ojas-cluster`](ojas-cluster) | Scaling-law e-means and Lloyd's k-means clustering | `emeans_fit`, `EmeansEngine`, `EmeansSession`, `lloyd_fit`, `ClusterDevice` (CPU SIMD/Accelerate; Metal backend lives in `tessl/ojas-cluster-metal`) | <!--count:crate.ojas-cluster-->34 passed<!--/count--> |
 | [`ojas-capi`](ojas-capi) | C-ABI dispatch & session store | `dispatch` opcodes (load, new, train, save, resume, tokenize, sample, system profile, memory ceiling), `DeviceCPUAuto`, preflight validation, typed error kinds (`ErrPressure`), panic firewall | <!--count:crate.ojas-capi-->127 passed, 1 ignored<!--/count--> |
 | [`ojas-gusset-engine`](ojas-gusset-engine) | Go link archive | Umbrella staticlib `libgusset.a` for Go CGO integration | 0 tests (the Go suite covers it) |
 | [`go/`](go) | Go client SDK | `LoadModel`, `NewModel`, `OpenTrainer`, `TrainStep`, `SaveCheckpoint`, `Resume`, `GenerateIDs`, `SystemProfile`, `SetMemoryCeiling`, `Free`, `Close`; `DeviceCPUAuto`, `ErrPressure` | <!--count:go.passed-->55<!--/count--> passed |
@@ -461,12 +460,10 @@ Per-crate counts are from the run of <!--count:crates.date-->2026-12-05<!--/coun
 | [`ojas-hip`](ojas-hip) | HIP probe | Copy probe behind feature `hip`; no kernel; not a `Backend` | <!--count:crate.ojas-hip-->13 passed (feature off)<!--/count--> |
 | [`ojas-test-support`](ojas-test-support) | Shared workspace test helpers | Common fixtures and test utilities | test support crate |
 | [`xtask`](xtask) | Workspace maintenance CLI | `doc-parity` (capabilities/counts/op-coverage/snippet gates) | CLI binary |
-| [`extensions/tessl`](extensions/tessl) | Apple Silicon Metal 4 runtime & kernels | `SharedBuf`, MPP TensorOps `matmul2d`, Metal 4 compute kernels, Qwen3.5 / EmbeddingGemma 2 (`cfg(target_os = "macos")`, stub off macOS) | see `cargo test -p tessl` |
-| [`extensions/tessl/numcheck`](extensions/tessl/numcheck) | Numerical verification helper for `tessl` | Floating-point tolerance and reference checks for Metal kernels (`publish = false`) | see `cargo test -p numcheck` |
 | [`ffi/gusset/crates/gusset`](ffi/gusset/crates/gusset) | In-process Rust-to-Go FFI runtime contract | `ffi_guard_code`, bounded worker pool, completion ring, ABI v2 layout checks, counting allocator | see `cargo test -p gusset` |
 | [`ffi/gusset/crates/gusset-example`](ffi/gusset/crates/gusset-example) | Reference example engine for `gusset` | Minimal FFI worker/dispatch example crate (`publish = false`) | see `cargo test -p gusset-example` |
 
-All 30 workspace members from `Cargo.toml` are listed above. The dropped scaffold crates `ojas-optim` and `ojas-engine` are gone; composable layers, optimizers, and generic training helpers live in `ojas-nn`, and the nanolab GPT model lives in `ojas-model`.
+All 27 workspace members from `Cargo.toml` are listed above. The Apple Silicon Metal crates `tessl`, `ojas-metal`, `ojas-cluster-metal`, and `ojas-qwen35-metal` live in, and are packaged and published exclusively from, the standalone [`bharathvbcr/tessl`](https://github.com/bharathvbcr/tessl) repository. The dropped scaffold crates `ojas-optim` and `ojas-engine` are gone; composable layers, optimizers, and generic training helpers live in `ojas-nn`, and the nanolab GPT model lives in `ojas-model`.
 
 ---
 
@@ -474,13 +471,13 @@ All 30 workspace members from `Cargo.toml` are listed above. The dropped scaffol
 
 ### Checkout layout
 
-`ojas`, `extensions/tessl` (Apple Silicon Metal 4 extension), and `ffi/gusset` (in-process Rust/Go FFI runtime) live in this single repository and Cargo workspace. A single `git clone` builds and tests the entire public stack on Linux and macOS, and linked `git worktree` checkouts work natively with one `Cargo.lock`.
+`ojas` and `ffi/gusset` (in-process Rust/Go FFI runtime) live in this single repository and Cargo workspace. A single `git clone` builds and tests it on Linux and macOS, and linked `git worktree` checkouts work natively with one `Cargo.lock`. The dependency graph is one-way: `tessl` and the Metal crates depend on ojas crates by git revision, and no ojas manifest depends on them.
 
 | Path | Component | Needed for |
 | :--- | :--- | :--- |
-| `.` | `ojas-*` crates | Core framework, CPU/SIMD/wgpu/Metal backends, autograd, models, trainer, Go C ABI |
-| `extensions/tessl` | `tessl`, `numcheck` | Apple Silicon Metal 4 runtime and kernels (`cfg(target_os = "macos")`; builds as a stub off macOS without Xcode) |
+| `.` | `ojas-*` crates | Core framework, CPU/SIMD/wgpu backends, autograd, models, trainer, Go C ABI |
 | `ffi/gusset` | `gusset`, `gusset-example` | In-process Rust-to-Go FFI runtime contract used by `ojas-capi`, `ojas-gusset-engine`, and `go/` |
+| `tessl` (external) | [bharathvbcr/tessl](https://github.com/bharathvbcr/tessl) | Apple Silicon Metal 4 runtime and kernels, and the `ojas-metal`, `ojas-cluster-metal` and `ojas-qwen35-metal` crates; it pins ojas crates by git revision |
 | `sparsl` (external, optional) | [bharathvbcr/sparsl](https://github.com/bharathvbcr/sparsl) | Optional sparse extension; no ojas manifest depends on it |
 
 ```bash
@@ -492,7 +489,7 @@ cd ojas
 
 - **Rust:** stable, at least the workspace `rust-version` in `Cargo.toml` (1.100), with `clippy` and `rustfmt`.
 - **Go:** at least the `go` line in `go/go.mod` (1.27); CI uses the latest 1.27.x (`test.yml`, `GO_VERSION`).
-- **macOS, for Metal and tessl:** macOS 26+ on Apple silicon, Xcode 26 with the Metal Toolchain component (`xcodebuild -downloadComponent MetalToolchain`), so that `xcrun -f metal` resolves. `ojas-metal` compiles its kernels with `-std=metal4.0`.
+- **macOS:** ojas itself needs no Metal toolchain. The Metal backend builds in the tessl repository, which needs macOS 26+ on Apple silicon and Xcode 26 with the Metal Toolchain component (`xcodebuild -downloadComponent MetalToolchain`).
 - **Linux, for wgpu without a GPU:** `mesa-vulkan-drivers` and `libvulkan1` (lavapipe), and `OJAS_WGPU_ALLOW_CPU_ADAPTER=1` on the test command. Without it the wgpu tests fail closed instead of running on a CPU adapter.
 - **Optional:** `cargo-deny` for `cargo deny check`.
 
@@ -504,7 +501,7 @@ cd ojas
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-Then run the tests in [Verification & Test Commands](#verification--test-commands). On a Mac without a Metal 4 GPU, do what the macOS CI job does: `OJAS_ALLOW_NO_GPU=1 cargo test --workspace --release --exclude ojas-metal --exclude tessl --no-fail-fast -- --test-threads=1`. That variable turns a GPU backend that fails to open into a printed `SKIP` instead of a failure, so do not set it on a machine whose GPU results you are reporting.
+Then run the tests in [Verification & Test Commands](#verification--test-commands). On a Mac, do what the macOS CI job does: `OJAS_ALLOW_NO_GPU=1 cargo test --workspace --release --no-fail-fast -- --test-threads=1`. That variable turns a GPU backend that fails to open into a printed `SKIP` instead of a failure, so do not set it on a machine whose GPU results you are reporting.
 
 ### Agent set-up prompt
 
@@ -521,17 +518,16 @@ command: read it from the files named below.
    switch its branch: report its path, branch, HEAD and whether it has uncommitted
    work. Otherwise ask me before cloning:
      git clone https://github.com/bharathvbcr/ojas.git
-   `extensions/tessl` and `ffi/gusset` live inside this repository as workspace
-   members with one Cargo.lock, so no external sibling checkouts are required and
-   linked `git worktree` checkouts work natively on Linux and macOS.
+   `ffi/gusset` lives inside this repository as a workspace member with one
+   Cargo.lock, so no external sibling checkouts are required and linked
+   `git worktree` checkouts work natively on Linux and macOS. The Metal backend
+   lives in https://github.com/bharathvbcr/tessl, which depends on ojas.
    Optional external repo (no ojas manifest depends on it):
      https://github.com/bharathvbcr/sparsl.git
 
 2. Toolchains. Check and report each version:
    - rustc/cargo stable, at least rust-version in Cargo.toml; clippy and rustfmt.
    - go, at least the go line in go/go.mod.
-   - macOS only: Apple silicon, macOS 26+, Xcode 26 Metal Toolchain
-     (xcodebuild -downloadComponent MetalToolchain); `xcrun -f metal` must resolve.
    - Linux only: mesa-vulkan-drivers and libvulkan1 for the wgpu tests.
    Install nothing system-wide without asking me first.
 
@@ -541,10 +537,8 @@ command: read it from the files named below.
 4. Build, from the ojas repository root. This is the last set-up step:
      cargo clippy --workspace --all-targets -- -D warnings
    Run the test suites below only when I ask (each takes tens of minutes):
-     macOS with a Metal 4 GPU:
-       cargo test --workspace --release --no-fail-fast -- --test-threads=1
-     macOS without one (what the macOS CI job runs):
-       OJAS_ALLOW_NO_GPU=1 cargo test --workspace --release --exclude ojas-metal --exclude tessl --no-fail-fast -- --test-threads=1
+     macOS (what the macOS CI job runs):
+       OJAS_ALLOW_NO_GPU=1 cargo test --workspace --release --no-fail-fast -- --test-threads=1
      Linux without a GPU (what the Linux CI job runs):
        OJAS_WGPU_ALLOW_CPU_ADAPTER=1 cargo test --workspace --release --no-fail-fast -- --test-threads=1
    Go bindings (the -a flag is required: Go's cache does not track libgusset.a):

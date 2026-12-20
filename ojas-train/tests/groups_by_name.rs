@@ -19,12 +19,9 @@ const LR: f64 = 1e-2;
 const BETA2: f64 = 0.999;
 
 fn recipe_with(lower: Option<LowerLayers>) -> OptimizerRecipe {
-    OptimizerRecipe {
-        lr: LR,
-        beta2: BETA2,
-        lower_layers: lower,
-        matrix_lr: None,
-    }
+    OptimizerRecipe::adamw(LR)
+        .with_beta2(BETA2)
+        .with_lower_layers(lower)
 }
 
 fn table(entries: &[ParamSpec], lower: Option<LowerLayers>) -> Vec<EntryHyper> {

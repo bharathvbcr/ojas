@@ -14,7 +14,6 @@ in `go/`.
 | `ojas-cpu` | CPU reference backend; the `Numerics::Exact` contract lives here |
 | `ojas-simd` | Fast-tier f32 GEMM micro-kernels (NEON, AVX2+FMA, optional Accelerate) |
 | `ojas-autograd` | The reverse-mode `Tape` and the gradcheck helpers (`central_diff`, `gradients_match`) |
-| `ojas-metal` | The Metal extension adapter over tessl: it maps `Backend` ops onto tessl's runtime, allocator and kernels (GPU code is macOS-only; a stub elsewhere). New Mac inference engines belong in tessl, not here |
 | `ojas-wgpu` | Portable GPU backend (WGSL through wgpu) |
 | `ojas-hip` | A copy probe, not a `Backend`; its device feature is off unless requested |
 | `ojas-device` | Explicit device selection, never a silent CPU fallback |
@@ -24,24 +23,23 @@ in `go/`.
 | `ojas-model`, `ojas-train`, `ojas-infer` | The nanolab GPT, its trainer and recipes (`ojas-train` re-exports the `StepProvider` contract that `ojas-core/src/step.rs` defines), and decoding (`CpuGpt` on the CPU, `DeviceDecoder` on any `Backend`) |
 | `ojas-capi`, `ojas-gusset-engine` | The in-process C/Go surface; the static library cgo links |
 | `ojas-qwen35` | Host-neutral Qwen3.5 route: config reader, tensor names, optimizer groups, state-directory format (no step; Metal training is the Tape via `TapeStepProvider`) |
-| `ojas-cluster` | Scaling-law e-means and Lloyd's k-means on CPU SIMD/Accelerate, and on Metal through tessl behind the default `metal` feature (macOS only) |
-| `extensions/tessl` (`tessl`, `numcheck`) | Dedicated Apple Silicon Metal 4 extension and Mac inference engine (unified memory allocator, MPP TensorOps, Metal compute kernels for `ojas-metal`; target-gated via `cfg(target_os = "macos")` so Linux builds compile stubs without Xcode) |
+| `ojas-cluster` | Scaling-law e-means and Lloyd's k-means on CPU SIMD/Accelerate; `ClusterDevice::Metal` opens only through a provider registered in `ojas_cluster::provider` (`ojas-cluster-metal` in the tessl repository) and refuses with `Unsupported` when none is registered |
 | `ffi/gusset` (`gusset`, `gusset-example`) | In-process Rust-to-Go FFI runtime contract (panic firewall, bounded concurrency, deadlines, poisoned handles, ABI verification, allocator accounting) |
 
 Direction & Modular Extensions: ojas is the universal, training-first framework.
-`tessl` (Apple Silicon Metal 4 extension) and `gusset` (in-process FFI bridge)
-live inside this monorepo under `extensions/tessl` and `ffi/gusset` as members
-of the root Cargo workspace (`Cargo.toml`), while `sparsl` and private
-`ojas-cuda` remain external repositories:
-- `extensions/tessl`: dedicated Apple Silicon Metal 4 extension and Mac inference engine (unified memory allocator, MPP TensorOps, and Metal compute kernels for `ojas-metal`).
+`gusset` (in-process FFI bridge) lives inside this repository under `ffi/gusset`
+as a member of the root Cargo workspace (`Cargo.toml`). `tessl`, `sparsl` and
+private `ojas-cuda` are external repositories, and the dependency graph is
+one-way: they depend on ojas crates, and no ojas manifest depends on them.
+- `tessl` (external, `github.com/bharathvbcr/tessl`): dedicated Apple Silicon Metal 4 extension and Mac inference engine (unified memory allocator, MPP TensorOps, Metal compute kernels), and the home of `ojas-metal`, `ojas-cluster-metal` and `ojas-qwen35-metal`. It pins ojas crates by git revision.
 - `ffi/gusset`: in-process Rust/Go FFI runtime contract used by `ojas-capi`, `ojas-gusset-engine`, and `go/`.
 - `sparsl` (external, optional, `github.com/bharathvbcr/sparsl`): dedicated Sparse Computing extension (deterministic SpMV, CSR/CSC matrix representations, affine prefix scans, event-driven simulation, and sparse recompute masks). No ojas manifest depends on it.
 - `ojas-cuda` (external, private): an optional CUDA extension that builds on this workspace from outside (`../ojas-cuda`). ojas never depends on it: no manifest, test, script or doc here may require it, and CUDA code, kernels and reports stay there.
 
-Because all required public crates (`ojas-*`, `tessl`, and `gusset`) live inside
-this single repository with intra-workspace relative paths and one `Cargo.lock`,
-a single `git clone` and linked `git worktree` checkouts build and test natively
-without external sibling checkouts. See `docs/modular-extensions.md` and
+Because every crate ojas builds (`ojas-*` and `gusset`) lives inside this single
+repository with intra-workspace relative paths and one `Cargo.lock`, a single
+`git clone` and linked `git worktree` checkouts build and test natively without
+external sibling checkouts. See `docs/modular-extensions.md` and
 `docs/architecture.md` for full rationale and contracts.
 
 ## Invariants a change must keep
@@ -81,7 +79,7 @@ without external sibling checkouts. See `docs/modular-extensions.md` and
   crates. Release builds keep `overflow-checks = true`, so size
   arithmetic should be checked and refuse, not panic.
   The one sanctioned exception outside these crates is `tessl`'s `SharedBuf`
-  (`extensions/tessl/src/shared_buf.rs`), which
+  (`src/shared_buf.rs` in the tessl repository), which
   carries a single audited `unsafe impl Send + Sync` over a pooled
   `StorageModeShared` Metal buffer (host pointer, length, retained
   `MTLBuffer`), so CPU threads can read and write the bytes a Metal kernel
@@ -129,21 +127,19 @@ it runs on), and `go test` against `libgusset.a`.
 `parity_check`, `gotip_simd` and `ci_local` self-tests and, on macOS,
 `bench/run_paired_test.sh`, `ojas-simd` tests and clippy,
 with Accelerate on macOS, `simd_bench.sh` on the dated nightly,
-the `benchreport` unit test, `gotip.sh`, and
-`cargo clippy -p ojas-metal --no-default-features --all-targets`.
+the `benchreport` unit test, and `gotip.sh`.
 It runs `go test` once, with a 20 minute timeout, on the local OS (`:325`).
 `gotip`, the nightly and the MSRV toolchain are optional there: a missing one
 makes the run end `ci:local INCOMPLETE` (exit 3), not pass.
 
 `test.yml` runs, and `ci_local.sh` does not: software Vulkan and
 `OJAS_WGPU_ALLOW_CPU_ADAPTER=1` for the wgpu tests (`:67-72`, `:127`); the
-whole `macos` job (`:133-192`: clippy, tests with `--exclude ojas-metal` and
-`OJAS_ALLOW_NO_GPU=1`, and an `ojas-metal` `--no-run` build); `go test` on
+whole `macos` job (clippy, the ojas-simd feature matrix, and workspace tests
+with `OJAS_ALLOW_NO_GPU=1`); `go test` on
 both Linux and macOS (`:194-248`); `govulncheck` over `go` and `ffi/gusset`
 via `reusable-govulncheck.yml`; and the reusable `cargo-deny` workflow
-(`reusable-cargo-deny.yml`, where `ci_local.sh` runs the installed `cargo deny`). On a Mac with a Metal 4
-GPU `ci_local.sh` also runs the real `ojas-metal` tests, which no CI job runs
-(Linux builds a stub, macOS excludes it).
+(`reusable-cargo-deny.yml`, where `ci_local.sh` runs the installed `cargo deny`).
+The Metal backend's tests (`ojas-metal`) run in the tessl repository.
 
 ```sh
 ./scripts/fmt_check.sh            # rustfmt over the ojas packages only (--fix to apply)
