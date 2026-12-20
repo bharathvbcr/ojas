@@ -21,6 +21,8 @@ on:
       - '*/README.md'
       - 'scripts/sitegen/**'
       - 'scripts/benchreport/**'
+      - 'scripts/check_live_docs.sh'
+      - 'scripts/check_live_docs_test.sh'
       - 'bench/results/**'
       - 'Cargo.toml'
       - '.github/workflows/deploy-pages.yml'
@@ -63,6 +65,8 @@ jobs:
           go test -count=1 scripts/benchreport/main.go scripts/benchreport/main_test.go
       - name: bench charts are generated from bench/results
         run: go run scripts/benchreport/main.go plots -check
+      - name: live docs verification script self-test
+        run: ./scripts/check_live_docs_test.sh
 
   deploy:
     needs: check
@@ -106,7 +110,7 @@ jobs:
             "${api_url}/repos/${GITHUB_REPOSITORY}/pages")"
 
           if [[ "$http_code" == "404" ]]; then
-            echo "::error::GitHub Pages is not enabled for ${GITHUB_REPOSITORY} (GET /repos/${GITHUB_REPOSITORY}/pages returned HTTP 404). Enable it in Settings -> Pages -> Build and deployment -> Source: GitHub Actions, set Custom domain to ${expected_cname}, and enable Enforce HTTPS once DNS verifies."
+            echo "::error::GitHub Pages is not enabled for ${GITHUB_REPOSITORY} (GET /repos/${GITHUB_REPOSITORY}/pages returned HTTP 404). Follow the owner cutover runbook in docs/web-and-domain.md#github-pages-and-dns-cutover-runbook to enable GitHub Pages (Source: GitHub Actions), set Custom domain to ${expected_cname}, cut over DNS, and enable Enforce HTTPS."
             exit 1
           fi
 
@@ -118,16 +122,17 @@ jobs:
 
           build_type="$(jq -r '.build_type // empty' "$response_file")"
           if [[ "$build_type" != "workflow" ]]; then
-            echo "::error::GitHub Pages for ${GITHUB_REPOSITORY} has build_type='${build_type:-unknown}', expected 'workflow'. Switch Settings -> Pages -> Build and deployment -> Source to 'GitHub Actions'."
+            echo "::error::GitHub Pages for ${GITHUB_REPOSITORY} has build_type='${build_type:-unknown}', expected 'workflow'. Switch Settings -> Pages -> Build and deployment -> Source to 'GitHub Actions' (see docs/web-and-domain.md#github-pages-and-dns-cutover-runbook)."
             exit 1
           fi
 
           cname="$(jq -r '.cname // empty' "$response_file")"
           if [[ "$cname" != "$expected_cname" ]]; then
-            echo "::warning::GitHub Pages custom domain is '${cname:-unset}', expected '${expected_cname}' (from site/CNAME). Set Settings -> Pages -> Custom domain to '${expected_cname}' and enable Enforce HTTPS once DNS verifies."
-          else
-            echo "GitHub Pages verified: build_type=${build_type}, cname=${cname}"
+            echo "::error::GitHub Pages custom domain is '${cname:-unset}', expected '${expected_cname}' (from site/CNAME). Set Settings -> Pages -> Custom domain to '${expected_cname}' and enable Enforce HTTPS once DNS verifies (see docs/web-and-domain.md#github-pages-and-dns-cutover-runbook)."
+            exit 1
           fi
+
+          echo "GitHub Pages verified: build_type=${build_type}, cname=${cname}"
 
       # actions/configure-pages reads the repository's Pages settings configured
       # in Settings -> Pages; custom domains are not set via an action input.
@@ -142,3 +147,20 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5
+
+      - name: Verify live documentation site
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected_cname="ojas.vbcr.dev"
+          if [[ -f site/CNAME ]]; then
+            cname_from_file="$(tr -d '[:space:]' < site/CNAME)"
+            if [[ -n "$cname_from_file" ]]; then
+              expected_cname="$cname_from_file"
+            fi
+          fi
+          ./scripts/check_live_docs.sh \
+            --base-url "https://${expected_cname}" \
+            --expected-domain "${expected_cname}" \
+            --attempts 6 \
+            --retry-delay 10
