@@ -275,18 +275,34 @@ fn regression_losses_extreme_range_and_underflow_match_cpu_on_wgpu() {
         1e-5,
     );
 
-    // 5. Tiny-magnitude (1e-20f) MSE with large n=5000: must remain non-zero and match CPU.
+    // 5. Tiny-magnitude (1e-20f) MSE with large n=5000: the mean (1e-20)^2 = 1e-40
+    // is subnormal. It used to be required to stay non-zero and match the CPU;
+    // that expectation is retired. Since 3b08bd44 the WGSL emitter flushes
+    // subnormal f32 results explicitly, as WgpuBackend's declared
+    // SubnormalMode::FlushToZero requires, so the device mean is 0. The CPU
+    // check keeps it non-vacuous: the CPU mean really is a non-zero subnormal,
+    // so the test fails if a subnormal ever survives on the device again.
     let hp = Tensor::from_f32(&vec![1e-20f32; 5000], &[5000], &b).unwrap();
     let ht = Tensor::from_f32(&vec![0.0f32; 5000], &[5000], &b).unwrap();
     let (dp, dt) = (g.upload(&hp).unwrap(), g.upload(&ht).unwrap());
     let gpu_tiny = g.mse_loss_forward(&dp, &dt).unwrap();
     let cpu_tiny = c.mse_loss_forward(&hp, &ht).unwrap();
     let gpu_val = g.download(&gpu_tiny).unwrap().to_f32_vec().unwrap()[0];
+    let cpu_val = cpu_tiny.to_f32_vec().unwrap()[0];
     assert!(
-        gpu_val > 0.0,
-        "mse_fwd tiny 1e-20f with n=5000 must not underflow to 0"
+        cpu_val > 0.0 && cpu_val.is_subnormal(),
+        "mse_fwd tiny 1e-20f witness: the CPU mean {cpu_val:e} must be a non-zero subnormal"
     );
-    assert_rel_close("mse_fwd_tiny_1e-20", &gpu_tiny, &cpu_tiny, 1e-3);
+    assert_eq!(
+        gpu_val.to_bits(),
+        0.0f32.to_bits(),
+        "mse_fwd tiny 1e-20f with n=5000: got {gpu_val:e}, want the flushed mean +0"
+    );
+    assert_ne!(
+        gpu_val.to_bits(),
+        cpu_val.to_bits(),
+        "mse_fwd tiny 1e-20f: the subnormal mean {cpu_val:e} survived the FTZ flush"
+    );
 
     // 6. Backward MSE on large opposite-sign inputs with n >= 2.
     let hp = Tensor::from_f32(&[2e38, -2e38, 0.0], &[3], &b).unwrap();
