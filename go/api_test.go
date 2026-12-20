@@ -12,7 +12,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -1047,9 +1046,10 @@ func TestWgpuSessionMatchesCPU(t *testing.T) {
 	deviceLeg(t, dir, DeviceWgpu)
 }
 
-// skipWithoutMetal4 loads and frees a Metal model. A Mac whose GPU has no
-// Metal 4 command queue, such as a GitHub-hosted runner's paravirtual GPU,
-// skips the test. Any other load error fails it.
+// skipWithoutMetal4 loads and frees a Metal model. A build without built-in
+// Metal (Metal lives in tessl/ojas-metal) or a Mac whose GPU has no Metal 4
+// command queue, such as a GitHub-hosted runner's paravirtual GPU, skips the
+// test. Any other load error fails it.
 func skipWithoutMetal4(t *testing.T) {
 	t.Helper()
 	ctx := context.Background()
@@ -1057,7 +1057,8 @@ func skipWithoutMetal4(t *testing.T) {
 	if err != nil {
 		var refusal *RefusalError
 		if errors.Is(err, ErrDeviceUnavailable) && errors.As(err, &refusal) &&
-			refusal.Device == RefusalDeviceMetal && strings.Contains(refusal.Detail, "requires Metal 4") {
+			refusal.Device == RefusalDeviceMetal &&
+			(refusal.Reason == RefusalReasonNotCompiled || strings.Contains(refusal.Detail, "requires Metal 4")) {
 			t.Skipf("no Metal 4 device: %v", err)
 		}
 		t.Fatalf("metal load: %v", err)
@@ -1067,26 +1068,34 @@ func skipWithoutMetal4(t *testing.T) {
 	}
 }
 
-// On macOS DeviceMetal trains and samples like a CPU model. Off macOS the
-// load fails with a *RefusalError matching ErrDeviceUnavailable.
+func TestSkipWithoutMetal4SkipsWhenNotCompiled(t *testing.T) {
+	harness(t)
+	skipWithoutMetal4(t)
+}
+
+// Without a built-in Metal backend (Metal lives in tessl/ojas-metal),
+// DeviceMetal fails with a structured *RefusalError matching
+// ErrDeviceUnavailable (not_compiled) on every OS.
 func TestMetalSessionMatchesCPU(t *testing.T) {
 	dir := harness(t)
-	if runtime.GOOS != "darwin" {
-		id, err := LoadModel(context.Background(), "model.safetensors", LoadOptions{Device: DeviceMetal})
+	id, err := LoadModel(context.Background(), "model.safetensors", LoadOptions{Device: DeviceMetal})
+	if err != nil {
 		var refusal *RefusalError
-		if err == nil || !errors.Is(err, ErrDeviceUnavailable) || !errors.As(err, &refusal) ||
+		if !errors.Is(err, ErrDeviceUnavailable) || !errors.As(err, &refusal) ||
 			refusal.Class != RefusalClassDeviceUnavailable ||
 			refusal.Device != RefusalDeviceMetal ||
 			refusal.Reason != RefusalReasonNotCompiled ||
 			!strings.HasPrefix(refusal.Detail, "metal:") {
-			t.Fatalf("Metal off macOS: id=%d err=%v", id, err)
+			t.Fatalf("Metal without built-in backend: id=%d err=%v", id, err)
 		}
 		if strings.Contains(err.Error(), "ojas:REFUSAL[") {
 			t.Fatalf("wire header leaked into Error(): %v", err)
 		}
 		return
 	}
-	skipWithoutMetal4(t)
+	if err := Free(context.Background(), id); err != nil {
+		t.Fatal(err)
+	}
 	deviceLeg(t, dir, DeviceMetal)
 }
 
