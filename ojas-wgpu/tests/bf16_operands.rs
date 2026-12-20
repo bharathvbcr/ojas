@@ -33,13 +33,13 @@ fn nonfinite_op(r: Result<(), OjasError>) -> &'static str {
 fn wgpu_keeps_the_bf16_operand_contract() {
     let r = bf16_operand_contract(&fresh()).unwrap();
     eprintln!("wgpu: {r:?}");
-    assert_eq!(r.mixed_calls, 2 * (2 * 10 + 2 * 38));
-    assert!(!r.table_lane);
-    assert!(!r.pointwise_lane);
+    assert_eq!(r.mixed_calls, 2 * (2 * 10 + 2 * 38) + 2 * 10);
+    assert!(r.table_lane);
+    assert!(r.pointwise_lane);
     assert!(r.sdpa_window);
-    // The 2 + 11 always-refused calls, the 3 pointwise/RoPE/movement ops, plus the 3 Bf16 tables.
-    assert_eq!(r.refusals, 2 + 14 + 3);
-    assert_eq!(r.non_finite, 2 * 5 + 2 * 8);
+    // Only the 2 + 11 always-refused calls; table and pointwise lanes are enabled.
+    assert_eq!(r.refusals, 2 + 11);
+    assert_eq!(r.non_finite, 2 * 5 + 2 * 8 + 3);
 }
 
 /// BF16 `linear_forward`, `linear_backward`, `causal_sdpa_forward`, and

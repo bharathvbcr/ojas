@@ -97,14 +97,12 @@ fn forward_matches_cpu_with_sharp_softmax() {
 }
 
 /// Head dims above 64 run through `MetalBackend` forward and backward up to
-/// `METAL_MAX_GENERAL_HEAD_DIM` (256), the width the backward is compiled to.
-/// 257 runs the forward (on the 512 kernel, `attention_width512.rs`) and the
-/// backward refuses it. Device tests cover the same ladder.
+/// `METAL_MAX_HEAD_DIM` (512). 513 refuses both forward and backward naming 512.
 #[test]
 fn head_dims_above_64_follow_the_core_limit() {
     let (m, c) = (metal(), cpu());
-    let limit = ojas_core::backend_contract::METAL_MAX_GENERAL_HEAD_DIM as usize;
-    for &d in &[96usize, 128, 192, 256, 257] {
+    let limit = ojas_core::backend_contract::METAL_MAX_HEAD_DIM as usize;
+    for &d in &[96usize, 128, 192, 256, 257, 384, 512, 513] {
         let shape = [2usize, 2, 45, d];
         let q = rand(&shape, d as u64, 1.0);
         let k = rand(&shape, d as u64 + 1, 1.0);
@@ -117,16 +115,18 @@ fn head_dims_above_64_follow_the_core_limit() {
         let bwd = m.causal_sdpa_backward_recompute(&dd[0], &dd[1], &dd[2], &dd[3], None);
         if d > limit {
             assert!(
-                d <= ojas_core::backend_contract::METAL_MAX_HEAD_DIM as usize,
-                "d{d} is past the forward limit too"
+                matches!(
+                    fwd,
+                    Err(OjasError::UnsupportedHeadDim { limit: l, .. }) if l as usize == limit
+                ),
+                "d{d} fwd: {fwd:?}"
             );
-            ok(&format!("d{d} forward"), fwd);
             assert!(
                 matches!(
                     bwd,
                     Err(OjasError::UnsupportedHeadDim { limit: l, .. }) if l as usize == limit
                 ),
-                "d{d}: {bwd:?}"
+                "d{d} bwd: {bwd:?}"
             );
             continue;
         }

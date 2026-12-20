@@ -4,7 +4,7 @@
 //! Bidirectional or causal attention with a window, a query length that
 //! differs from the key length, an additive score bias with its gradient,
 //! per-batch key lengths and grouped-query heads, at head dims through
-//! `METAL_MAX_GENERAL_HEAD_DIM` (the backward has no 512 kernel). The only scratch is each query row's
+//! `METAL_MAX_HEAD_DIM` (512, via two 256-dim head slices in the shader). The only scratch is each query row's
 //! `Dr = dO . O`, `B * H * Tq` values; grouped-query gradients are summed in
 //! place onto their KV head, in increasing query-head order, and a bias that
 //! broadcasts is summed in a fixed order, so a result repeats bit for bit.
@@ -61,7 +61,7 @@ impl MetalBackend {
         self.refuse_bf16_attention_backward(OP)?;
         // The head-dim cap is the same on every device, so it is checked
         // before the device-dependent TensorOps refusal.
-        let mut geom = attn_launch(OP, &dims, false)?;
+        let mut geom = attn_launch(OP, &dims, true)?;
         if !self.link.has_tensorops() {
             return Err(OjasError::Unsupported {
                 op: OP,

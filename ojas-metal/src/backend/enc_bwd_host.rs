@@ -28,7 +28,9 @@ use ojas_core::shapes::{
     gelu_erf_backward_dims, layer_norm_backward_dims, linear_bias_backward_dims,
     softmax_backward_dims, BroadcastDims,
 };
-use ojas_core::{broadcast_shapes, AffineGrad, BackendModule, OjasError, Tensor};
+use ojas_core::{
+    broadcast_shapes, AffineGrad, BackendCore, BackendModule, DType, OjasError, Tensor,
+};
 
 use super::{gated_rms_geom, metal_err, overflow, product, u32_dim, MetalBackend, Res};
 use crate::encoder_bwd::{BcastGradGeom, ClnBwdGeom, LnBwdGeom};
@@ -70,6 +72,18 @@ impl MetalBackend {
     ) -> Res<AffineGrad> {
         const OP: &str = "layer_norm_backward";
         let dims = layer_norm_backward_dims(input, weight, bias, grad_output, eps)?;
+        if input.dtype() == DType::Bf16 {
+            let x_f32 = self.widened(input)?;
+            let w_f32 = self.widened(weight)?;
+            let b_f32 = self.widened(bias)?;
+            let gy_f32 = self.widened(grad_output)?;
+            let g_f32 = self.enc_layer_norm_backward(&x_f32, &w_f32, &b_f32, &gy_f32, eps)?;
+            return Ok(AffineGrad {
+                input: self.to_bf16(&g_f32.input)?,
+                weight: self.to_bf16(&g_f32.weight)?,
+                bias: self.to_bf16(&g_f32.bias)?,
+            });
+        }
         let (x, w, b, gy) = (
             self.f32(OP, input)?,
             self.f32(OP, weight)?,

@@ -3870,6 +3870,7 @@ OJAS_ATTN_TILED(64)
 OJAS_ATTN_TILED(128)
 OJAS_ATTN_TILED(256)
 OJAS_ATTN_FWD(512, 8)
+OJAS_ATTN_BWD(512)
 
 /* The forward under bf16 accumulation (`attn_fwd_bf16_body`), at every head
    dim the f32 entries cover: its loops run to the runtime D. Same buffers and

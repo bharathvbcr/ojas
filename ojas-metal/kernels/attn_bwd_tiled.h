@@ -312,66 +312,80 @@ inline void agb_dq_body(
         return;
     }
 
+    constexpr int SLICE = (DM > 256) ? 256 : DM;
+    constexpr int NSLICES = (DM > 256) ? 2 : 1;
     constexpr auto s_desc = matmul2d_descriptor(
-        ATT_BQ, ATT_BK, DM, false, true, false, matmul2d_descriptor::mode::multiply);
+        ATT_BQ, ATT_BK, SLICE, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto s_acc_desc = matmul2d_descriptor(
+        ATT_BQ, ATT_BK, SLICE, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     constexpr auto acc_desc = matmul2d_descriptor(
-        ATT_BQ, DM, ATT_BK, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+        ATT_BQ, SLICE, ATT_BK, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<s_desc, execution_simdgroups<ATT_NSG>> s_op;
+    matmul2d<s_acc_desc, execution_simdgroups<ATT_NSG>> s_acc_op;
     matmul2d<acc_desc, execution_simdgroups<ATT_NSG>> acc_op;
 
     auto mQ = tensor(Q + base, dextents<int, 2>{(int)D, (int)m.Tq}, array<int, 2>{1, (int)D});
     auto mK = tensor(K + kv_base, dextents<int, 2>{(int)D, (int)m.Tk}, array<int, 2>{1, (int)D});
     auto mV = tensor(V + kv_base, dextents<int, 2>{(int)D, (int)m.Tk}, array<int, 2>{1, (int)D});
     auto mdO = tensor(dO + base, dextents<int, 2>{(int)D, (int)m.Tq}, array<int, 2>{1, (int)D});
-    auto tQ = mQ.slice(0, (int)q0);
-    auto tdO = mdO.slice(0, (int)q0);
+    auto mdQ = tensor(dQ + base, dextents<int, 2>{(int)D, (int)m.Tq}, array<int, 2>{1, (int)D});
+    auto tQ0 = mQ.slice(0, (int)q0);
+    auto tdO0 = mdO.slice(0, (int)q0);
     auto tS = tensor(S, dextents<int, 2>{ATT_BK, ATT_BQ}, array<int, 2>{1, ATT_BK});
     auto tdP = tensor(dP, dextents<int, 2>{ATT_BK, ATT_BQ}, array<int, 2>{1, ATT_BK});
     auto tdS = tensor(dS_tg, dextents<int, 2>{ATT_BK, ATT_BQ}, array<int, 2>{1, ATT_BK});
 
-    auto dq = acc_op.template get_destination_cooperative_tensor<
-        decltype(tdS), decltype(mK.slice(0, 0)), float>();
+    for (int half = 0; half < NSLICES; ++half) {
+        const int d_off = half * SLICE;
+        auto dq = acc_op.template get_destination_cooperative_tensor<
+            decltype(tdS), decltype(mK.slice(0, 0)), float>();
 #pragma clang loop unroll(full)
-    for (uint16_t i = 0; i < dq.get_capacity(); ++i) { dq[i] = 0.0f; }
+        for (uint16_t i = 0; i < dq.get_capacity(); ++i) { dq[i] = 0.0f; }
 
-    for (uint kb = (k_lo / (uint)ATT_BK) * (uint)ATT_BK; kb < k_hi; kb += (uint)ATT_BK) {
-        auto tK = mK.slice(0, (int)kb);
-        auto tV = mV.slice(0, (int)kb);
-        auto sT = s_op.template get_destination_cooperative_tensor<
-            decltype(tQ), decltype(tK), float>();
-        s_op.run(tQ, tK, sT);
-        sT.store(tS);
-        auto pT = s_op.template get_destination_cooperative_tensor<
-            decltype(tdO), decltype(tV), float>();
-        s_op.run(tdO, tV, pT);
-        pT.store(tdP);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kb = (k_lo / (uint)ATT_BK) * (uint)ATT_BK; kb < k_hi; kb += (uint)ATT_BK) {
+            auto tK0 = mK.slice(0, (int)kb);
+            auto tV0 = mV.slice(0, (int)kb);
+            auto sT = s_op.template get_destination_cooperative_tensor<
+                decltype(tQ0), decltype(tK0), float>();
+            s_op.run(tQ0, tK0, sT);
+            if (NSLICES > 1) {
+                s_acc_op.run(mQ.slice(SLICE, (int)q0), mK.slice(SLICE, (int)kb), sT);
+            }
+            sT.store(tS);
+            auto pT = s_op.template get_destination_cooperative_tensor<
+                decltype(tdO0), decltype(tV0), float>();
+            s_op.run(tdO0, tV0, pT);
+            if (NSLICES > 1) {
+                s_acc_op.run(mdO.slice(SLICE, (int)q0), mV.slice(SLICE, (int)kb), pT);
+            }
+            pT.store(tdP);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 #pragma clang loop unroll(full)
-        for (uint e = 0u; e < DQ_PER; ++e) {
-            const uint i = tid + e * (uint)ATT_THREADS;
-            const uint rr = i / (uint)ATT_BK, c = i % (uint)ATT_BK;
-            float ds = 0.0f;
-            if (rr < nq) {
-                const uint lo = lo_reg[e], hi = hi_reg[e];
-                const uint kj = kb + c;
-                if (kj >= lo && kj < hi && agb_mask_allows(m, md, mask, b, h, q0 + rr, kj)) {
-                    const float bv = biased ? bias[agb_bias_row(m, bd, b, h, q0 + rr) + kj] : 0.0f;
-                    if (!(biased && allow_neg_inf && isinf(bv) && bv < 0.0f)) {
-                        float s = S[i] * scale;
-                        if (biased) { s += bv; }
-                        const float p = precise::exp(s - lse_row[rr]);
-                        ds = scale * (p * (dP[i] - d_row[rr]));
+            for (uint e = 0u; e < DQ_PER; ++e) {
+                const uint i = tid + e * (uint)ATT_THREADS;
+                const uint rr = i / (uint)ATT_BK, c = i % (uint)ATT_BK;
+                float ds = 0.0f;
+                if (rr < nq) {
+                    const uint lo = lo_reg[e], hi = hi_reg[e];
+                    const uint kj = kb + c;
+                    if (kj >= lo && kj < hi && agb_mask_allows(m, md, mask, b, h, q0 + rr, kj)) {
+                        const float bv = biased ? bias[agb_bias_row(m, bd, b, h, q0 + rr) + kj] : 0.0f;
+                        if (!(biased && allow_neg_inf && isinf(bv) && bv < 0.0f)) {
+                            float s = S[i] * scale;
+                            if (biased) { s += bv; }
+                            const float p = precise::exp(s - lse_row[rr]);
+                            ds = scale * (p * (dP[i] - d_row[rr]));
+                        }
                     }
                 }
+                dS_tg[i] = (TIn)ds;
             }
-            dS_tg[i] = (TIn)ds;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            acc_op.run(tdS, mK.slice(d_off, (int)kb), dq);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        acc_op.run(tdS, tK, dq);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        dq.store(mdQ.slice(d_off, (int)q0));
     }
-    auto mdQ = tensor(dQ + base, dextents<int, 2>{(int)D, (int)m.Tq}, array<int, 2>{1, (int)D});
-    dq.store(mdQ.slice(0, (int)q0));
 }
 
 /// dK and dV for key rows [k0, k0 + BK) of KV plane `g`: for each of its
@@ -472,87 +486,101 @@ inline void agb_dkv_body(
         return;
     }
 
+    constexpr int SLICE = (DM > 256) ? 256 : DM;
+    constexpr int NSLICES = (DM > 256) ? 2 : 1;
     constexpr auto s_desc = matmul2d_descriptor(
-        ATT_BK, ATT_BQ, DM, false, true, false, matmul2d_descriptor::mode::multiply);
+        ATT_BK, ATT_BQ, SLICE, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto s_acc_desc = matmul2d_descriptor(
+        ATT_BK, ATT_BQ, SLICE, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     constexpr auto acc_desc = matmul2d_descriptor(
-        ATT_BK, DM, ATT_BQ, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+        ATT_BK, SLICE, ATT_BQ, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<s_desc, execution_simdgroups<ATT_NSG>> s_op;
+    matmul2d<s_acc_desc, execution_simdgroups<ATT_NSG>> s_acc_op;
     matmul2d<acc_desc, execution_simdgroups<ATT_NSG>> acc_op;
 
     auto mK = tensor(K + kv_base, dextents<int, 2>{(int)D, (int)m.Tk}, array<int, 2>{1, (int)D});
     auto mV = tensor(V + kv_base, dextents<int, 2>{(int)D, (int)m.Tk}, array<int, 2>{1, (int)D});
-    auto tK = mK.slice(0, (int)k0);
-    auto tV = mV.slice(0, (int)k0);
+    auto mdK = tensor(dK + kv_base, dextents<int, 2>{(int)D, (int)m.Tk}, array<int, 2>{1, (int)D});
+    auto mdV = tensor(dV + kv_base, dextents<int, 2>{(int)D, (int)m.Tk}, array<int, 2>{1, (int)D});
+    auto tK0 = mK.slice(0, (int)k0);
+    auto tV0 = mV.slice(0, (int)k0);
     auto tPt = tensor(Pt, dextents<int, 2>{ATT_BQ, ATT_BK}, array<int, 2>{1, ATT_BQ});
     auto tdSt = tensor(dSt, dextents<int, 2>{ATT_BQ, ATT_BK}, array<int, 2>{1, ATT_BQ});
     auto tPt_tg = tensor(Pt_tg, dextents<int, 2>{ATT_BQ, ATT_BK}, array<int, 2>{1, ATT_BQ});
     auto tdSt_tg = tensor(dSt_tg, dextents<int, 2>{ATT_BQ, ATT_BK}, array<int, 2>{1, ATT_BQ});
 
-    auto dk = acc_op.template get_destination_cooperative_tensor<
-        decltype(tdSt_tg), decltype(mK.slice(0, 0)), float>();
-    auto dv = acc_op.template get_destination_cooperative_tensor<
-        decltype(tPt_tg), decltype(mK.slice(0, 0)), float>();
+    for (int half = 0; half < NSLICES; ++half) {
+        const int d_off = half * SLICE;
+        auto dk = acc_op.template get_destination_cooperative_tensor<
+            decltype(tdSt_tg), decltype(mK.slice(0, 0)), float>();
+        auto dv = acc_op.template get_destination_cooperative_tensor<
+            decltype(tPt_tg), decltype(mK.slice(0, 0)), float>();
 #pragma clang loop unroll(full)
-    for (uint16_t i = 0; i < dk.get_capacity(); ++i) { dk[i] = 0.0f; dv[i] = 0.0f; }
+        for (uint16_t i = 0; i < dk.get_capacity(); ++i) { dk[i] = 0.0f; dv[i] = 0.0f; }
 
-    for (uint r = 0u; r < rep; ++r) {
-        const uint bh = g * rep + r;
-        const uint h = bh - b * H;
-        const ulong base = (ulong)bh * m.Tq * D;
-        auto mQ = tensor(Q + base, dextents<int, 2>{(int)D, (int)m.Tq}, array<int, 2>{1, (int)D});
-        auto mdO = tensor(dO + base, dextents<int, 2>{(int)D, (int)m.Tq}, array<int, 2>{1, (int)D});
-        for (uint qb = (q_lo / (uint)ATT_BQ) * (uint)ATT_BQ; qb < q_hi; qb += (uint)ATT_BQ) {
-            const uint nq = min((uint)ATT_BQ, m.Tq - qb);
-            if (tid < (uint)ATT_BQ) {
-                const bool live = tid < nq;
-                lse_col[tid] = live ? lse[(ulong)bh * m.Tq + qb + tid] : 0.0f;
-                d_col[tid] = live ? dvec[(ulong)bh * m.Tq + qb + tid] : 0.0f;
-            }
-            uint lo = 0u, hi = 0u;
-            if (rr_lane < nq) { agb_range(m, len, qb + rr_lane, lo, hi); }
-            const ulong bias_row = (biased && rr_lane < nq) ? agb_bias_row(m, bd, b, h, qb + rr_lane) : 0ul;
-            auto tQ = mQ.slice(0, (int)qb);
-            auto tdO = mdO.slice(0, (int)qb);
-            auto sT = s_op.template get_destination_cooperative_tensor<
-                decltype(tK), decltype(tQ), float>();
-            s_op.run(tK, tQ, sT);
-            sT.store(tPt);
-            auto pT = s_op.template get_destination_cooperative_tensor<
-                decltype(tV), decltype(tdO), float>();
-            s_op.run(tV, tdO, pT);
-            pT.store(tdSt);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            const float lse_r = lse_col[rr_lane];
-            const float d_r = d_col[rr_lane];
-            for (uint i = tid; i < (uint)(ATT_BK * ATT_BQ); i += ATT_THREADS) {
-                const uint c = i / (uint)ATT_BQ;
-                float p = 0.0f;
-                float ds = 0.0f;
-                if (c < nk && rr_lane < nq) {
-                    const uint kj = k0 + c;
-                    if (kj >= lo && kj < hi && agb_mask_allows(m, md, mask, b, h, qb + rr_lane, kj)) {
-                        const float bv = biased ? bias[bias_row + kj] : 0.0f;
-                        if (!(biased && allow_neg_inf && isinf(bv) && bv < 0.0f)) {
-                            float s = Pt[i] * scale;
-                            if (biased) { s += bv; }
-                            p = precise::exp(s - lse_r);
-                            ds = scale * (p * (dSt[i] - d_r));
+        for (uint r = 0u; r < rep; ++r) {
+            const uint bh = g * rep + r;
+            const uint h = bh - b * H;
+            const ulong base = (ulong)bh * m.Tq * D;
+            auto mQ = tensor(Q + base, dextents<int, 2>{(int)D, (int)m.Tq}, array<int, 2>{1, (int)D});
+            auto mdO = tensor(dO + base, dextents<int, 2>{(int)D, (int)m.Tq}, array<int, 2>{1, (int)D});
+            for (uint qb = (q_lo / (uint)ATT_BQ) * (uint)ATT_BQ; qb < q_hi; qb += (uint)ATT_BQ) {
+                const uint nq = min((uint)ATT_BQ, m.Tq - qb);
+                if (tid < (uint)ATT_BQ) {
+                    const bool live = tid < nq;
+                    lse_col[tid] = live ? lse[(ulong)bh * m.Tq + qb + tid] : 0.0f;
+                    d_col[tid] = live ? dvec[(ulong)bh * m.Tq + qb + tid] : 0.0f;
+                }
+                uint lo = 0u, hi = 0u;
+                if (rr_lane < nq) { agb_range(m, len, qb + rr_lane, lo, hi); }
+                const ulong bias_row = (biased && rr_lane < nq) ? agb_bias_row(m, bd, b, h, qb + rr_lane) : 0ul;
+                auto tQ0 = mQ.slice(0, (int)qb);
+                auto tdO0 = mdO.slice(0, (int)qb);
+                auto sT = s_op.template get_destination_cooperative_tensor<
+                    decltype(tK0), decltype(tQ0), float>();
+                s_op.run(tK0, tQ0, sT);
+                if (NSLICES > 1) {
+                    s_acc_op.run(mK.slice(SLICE, (int)k0), mQ.slice(SLICE, (int)qb), sT);
+                }
+                sT.store(tPt);
+                auto pT = s_op.template get_destination_cooperative_tensor<
+                    decltype(tV0), decltype(tdO0), float>();
+                s_op.run(tV0, tdO0, pT);
+                if (NSLICES > 1) {
+                    s_acc_op.run(mV.slice(SLICE, (int)k0), mdO.slice(SLICE, (int)qb), pT);
+                }
+                pT.store(tdSt);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const float lse_r = lse_col[rr_lane];
+                const float d_r = d_col[rr_lane];
+                for (uint i = tid; i < (uint)(ATT_BK * ATT_BQ); i += ATT_THREADS) {
+                    const uint c = i / (uint)ATT_BQ;
+                    float p = 0.0f;
+                    float ds = 0.0f;
+                    if (c < nk && rr_lane < nq) {
+                        const uint kj = k0 + c;
+                        if (kj >= lo && kj < hi && agb_mask_allows(m, md, mask, b, h, qb + rr_lane, kj)) {
+                            const float bv = biased ? bias[bias_row + kj] : 0.0f;
+                            if (!(biased && allow_neg_inf && isinf(bv) && bv < 0.0f)) {
+                                float s = Pt[i] * scale;
+                                if (biased) { s += bv; }
+                                p = precise::exp(s - lse_r);
+                                ds = scale * (p * (dSt[i] - d_r));
+                            }
                         }
                     }
+                    Pt_tg[i] = (TIn)p;
+                    dSt_tg[i] = (TIn)ds;
                 }
-                Pt_tg[i] = (TIn)p;
-                dSt_tg[i] = (TIn)ds;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                acc_op.run(tPt_tg, mdO.slice(d_off, (int)qb), dv);
+                acc_op.run(tdSt_tg, mQ.slice(d_off, (int)qb), dk);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            acc_op.run(tPt_tg, tdO, dv);
-            acc_op.run(tdSt_tg, tQ, dk);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
+        dk.store(mdK.slice(d_off, (int)k0));
+        dv.store(mdV.slice(d_off, (int)k0));
     }
-    auto mdK = tensor(dK + kv_base, dextents<int, 2>{(int)D, (int)m.Tk}, array<int, 2>{1, (int)D});
-    auto mdV = tensor(dV + kv_base, dextents<int, 2>{(int)D, (int)m.Tk}, array<int, 2>{1, (int)D});
-    dk.store(mdK.slice(0, (int)k0));
-    dv.store(mdV.slice(0, (int)k0));
 }
 
 /// The bias gradient `g = P (dP - Dr)` of one tile, summed over every
@@ -591,9 +619,14 @@ inline void agb_dbias_body(
     const uint h_lo = (bd.h == 1u) ? 0u : hb;
     const uint h_hi = (bd.h == 1u) ? H : hb + 1u;
 
+    constexpr int SLICE = (DM > 256) ? 256 : DM;
+    constexpr int NSLICES = (DM > 256) ? 2 : 1;
     constexpr auto s_desc = matmul2d_descriptor(
-        ATT_BQ, ATT_BK, DM, false, true, false, matmul2d_descriptor::mode::multiply);
+        ATT_BQ, ATT_BK, SLICE, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto s_acc_desc = matmul2d_descriptor(
+        ATT_BQ, ATT_BK, SLICE, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<s_desc, execution_simdgroups<ATT_NSG>> s_op;
+    matmul2d<s_acc_desc, execution_simdgroups<ATT_NSG>> s_acc_op;
     auto tS = tensor(S, dextents<int, 2>{ATT_BK, ATT_BQ}, array<int, 2>{1, ATT_BK});
     auto tdP = tensor(dP, dextents<int, 2>{ATT_BK, ATT_BQ}, array<int, 2>{1, ATT_BK});
 
@@ -651,10 +684,16 @@ inline void agb_dbias_body(
                     auto sT = s_op.template get_destination_cooperative_tensor<
                         decltype(tQ), decltype(tK), float>();
                     s_op.run(tQ, tK, sT);
+                    if (NSLICES > 1) {
+                        s_acc_op.run(mQ.slice(SLICE, (int)qb), mK.slice(SLICE, (int)k0), sT);
+                    }
                     sT.store(tS);
                     auto pT = s_op.template get_destination_cooperative_tensor<
                         decltype(tdO), decltype(tV), float>();
                     s_op.run(tdO, tV, pT);
+                    if (NSLICES > 1) {
+                        s_acc_op.run(mdO.slice(SLICE, (int)qb), mV.slice(SLICE, (int)k0), pT);
+                    }
                     pT.store(tdP);
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                 }

@@ -4247,16 +4247,8 @@ impl Worker {
 
     /// Compiled width of the tiled attention backward (`ojas_attn_bwd_*_d*`,
     /// `ojas_attn_gen_bwd_*_d*`): the forward's widths through
-    /// [`ATTN_MAX_GENERAL_HEAD_DIM`], and a refusal naming that limit above it,
-    /// so a head dim the forward runs at 512 is never run on a narrower or
-    /// absent backward kernel.
+    /// [`ATTN_MAX_HEAD_DIM`] (512, looped as two 256-dim slices in the shader).
     fn attn_bwd_width(d: u32) -> Res<u32> {
-        if d > ATTN_MAX_GENERAL_HEAD_DIM {
-            return Err(OjasError::UnsupportedHeadDim {
-                head_dim: d,
-                limit: ATTN_MAX_GENERAL_HEAD_DIM,
-            });
-        }
         Self::attn_width(d)
     }
 
@@ -9973,9 +9965,9 @@ mod tests {
                 }
             }
         }
-        // One past the backward's compiled width the backward refuses and
-        // names 256, though the forward runs that head dim on its 512 kernel.
-        let over = ATTN_MAX_GENERAL_HEAD_DIM + 1;
+        // One past the backward's compiled width (512) the backward refuses
+        // and names 512.
+        let over = ATTN_MAX_HEAD_DIM + 1;
         let x = upload(&mut w, &pattern(4 * over as usize, 1));
         let geom = SdpaGeom {
             bh: 1,
@@ -9990,14 +9982,14 @@ mod tests {
             matches!(
                 bwd,
                 Err(OjasError::UnsupportedHeadDim { head_dim, limit })
-                    if head_dim == over && limit == ATTN_MAX_GENERAL_HEAD_DIM
+                    if head_dim == over && limit == ATTN_MAX_HEAD_DIM
             ),
             "{bwd:?}"
         );
     }
 
     /// The width table: every head dim lands on the next compiled width, 257
-    /// through 512 on the 512 forward, and the backward's table stops at 256.
+    /// through 512 on the 512 forward and backward entries.
     /// The two limits are `ojas_core`'s, so the three layers cannot drift.
     #[test]
     fn attention_width_buckets_and_limits_agree_with_core() {
@@ -10025,9 +10017,7 @@ mod tests {
             (512, 512),
         ] {
             assert_eq!(Worker::attn_width(d).expect("width"), want, "d {d}");
-            if d <= ATTN_MAX_GENERAL_HEAD_DIM {
-                assert_eq!(Worker::attn_bwd_width(d).expect("bwd width"), want, "d {d}");
-            }
+            assert_eq!(Worker::attn_bwd_width(d).expect("bwd width"), want, "d {d}");
         }
         for d in [ATTN_MAX_HEAD_DIM + 1, u32::MAX] {
             assert!(
@@ -10038,13 +10028,11 @@ mod tests {
                 ),
                 "d {d}"
             );
-        }
-        for d in [ATTN_MAX_GENERAL_HEAD_DIM + 1, 320, ATTN_MAX_HEAD_DIM] {
             assert!(
                 matches!(
                     Worker::attn_bwd_width(d),
                     Err(OjasError::UnsupportedHeadDim { head_dim, limit })
-                        if head_dim == d && limit == ATTN_MAX_GENERAL_HEAD_DIM
+                        if head_dim == d && limit == ATTN_MAX_HEAD_DIM
                 ),
                 "d {d}"
             );

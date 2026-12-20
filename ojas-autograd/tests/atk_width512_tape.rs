@@ -112,17 +112,19 @@ fn the_forward_records_the_backward_names_256_and_the_tape_survives_clear() {
                 "d{d} window {window:?}: tape value differs"
             );
             let ones = ones_for(&tape, out).expect("seed");
-            match tape.backward_with_grad(out, ones) {
-                Err(OjasError::UnsupportedHeadDim { head_dim, limit }) => {
-                    assert_eq!((head_dim, limit), (d as u32, 256), "d{d}: wrong refusal")
-                }
-                other => panic!("d{d} window {window:?}: backward must be UnsupportedHeadDim naming 256, got {other:?}"),
-            }
+            tape.backward_with_grad(out, ones)
+                .unwrap_or_else(|e| panic!("d{d} window {window:?}: backward failed: {e:?}"));
+            m.sync().expect("sync after 512 backward");
+            let gq = tape
+                .grad(q)
+                .expect("q is on the tape")
+                .present()
+                .expect("q gradient at wide head dim");
+            assert_eq!(gq.shape(), &[1, 2, 17, d]);
             assert!(
-                matches!(tape.grad(q), Ok(Grad::NotComputed)),
-                "d{d}: a failed backward left a gradient"
+                bits(gq).iter().all(|b| f32::from_bits(*b).is_finite()),
+                "d{d} window {window:?}: non-finite gradient"
             );
-            m.sync().expect("sync after the refused backward");
         }
     }
     // clear() leaves the tape usable: a trainable 64-wide attention differentiates.

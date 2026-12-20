@@ -7,16 +7,20 @@
 //! `slice_backward`, `residual_add_backward`) copy `u16` elements directly
 //! after validating layout and finiteness.
 
-use ojas_core::shapes::{ConcatDims, PartialRopeDims, RopeDims, SliceDims};
+use ojas_core::shapes::{ConcatDims, PartialRopeDims, RmsDims, RopeDims, SliceDims};
 use ojas_core::spatial::InterleavedRopeDims;
 use ojas_core::{
     bf16_to_f32, f32_to_bf16, gelu_erf_backward_exact, gelu_erf_exact, gelu_tanh_backward_exact,
-    gelu_tanh_exact, Budget, DType, OjasError, RopeLayout, Scratch, Tensor,
+    gelu_tanh_exact, AffineGrad, Budget, DType, GatedRmsGrad, OjasError, RopeLayout, Scratch,
+    Tensor,
 };
 
+use crate::encoder_ops::{layer_norm_backward, layer_norm_forward};
+use crate::hybrid::{gated_rms_backward, gated_rms_forward};
+use crate::norm::{rms_backward, rms_forward};
 use crate::pointwise::sigmoid;
 use crate::pool::Exec;
-use crate::validate::{bf16_operands, check_bf16s, f32_operands, nonfinite, product};
+use crate::validate::{bf16_operands, check_bf16s, f32_operands, fill_outs, nonfinite, product};
 
 const BF16_EXP_MASK: u16 = 0x7f80;
 
@@ -501,6 +505,211 @@ pub(crate) fn slice_backward_bf16(
     Tensor::from_half_scratch(out, DType::Bf16, &dims.out_shape)
 }
 
+fn widen_bf16_slice(budget: &Budget, bits: &[u16]) -> Result<Scratch<f32>, OjasError> {
+    let mut out = Scratch::<f32>::try_alloc(bits.len(), budget)?;
+    for (dst, &b) in out.as_mut_slice().iter_mut().zip(bits) {
+        *dst = bf16_to_f32(b);
+    }
+    Ok(out)
+}
+
+fn narrow_f32_tensor(
+    op: &'static str,
+    budget: &Budget,
+    tensor: &Tensor,
+) -> Result<Tensor, OjasError> {
+    let vals = tensor.f32_slice()?;
+    let mut out = Scratch::<u16>::try_alloc(vals.len(), budget)?;
+    for (dst, &v) in out.as_mut_slice().iter_mut().zip(vals) {
+        *dst = round_checked(op, v)?;
+    }
+    Tensor::from_half_scratch(out, DType::Bf16, tensor.shape())
+}
+
+pub(crate) fn rms_norm_forward_bf16(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    dims: RmsDims,
+    input: &Tensor,
+    weight: &Tensor,
+    eps: f32,
+) -> Result<Tensor, OjasError> {
+    let [x, w] = bf16_operands(op, exec, [input, weight])?;
+    let xw = widen_bf16_slice(budget, x)?;
+    let ww = widen_bf16_slice(budget, w)?;
+    let y = rms_forward(
+        op,
+        budget,
+        exec,
+        xw.as_slice(),
+        ww.as_slice(),
+        dims,
+        eps,
+        input.shape(),
+    )?;
+    narrow_f32_tensor(op, budget, &y)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rms_norm_backward_bf16(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    dims: RmsDims,
+    input: &Tensor,
+    weight: &Tensor,
+    grad_output: &Tensor,
+    eps: f32,
+) -> Result<(Tensor, Tensor), OjasError> {
+    let [x, w, gy] = bf16_operands(op, exec, [input, weight, grad_output])?;
+    let xw = widen_bf16_slice(budget, x)?;
+    let ww = widen_bf16_slice(budget, w)?;
+    let gyw = widen_bf16_slice(budget, gy)?;
+    let shapes = [input.shape(), weight.shape()];
+    let [grad_x, grad_w] = fill_outs(op, budget, exec, shapes, |grads| {
+        rms_backward(
+            op,
+            budget,
+            exec,
+            [xw.as_slice(), ww.as_slice(), gyw.as_slice()],
+            dims,
+            eps,
+            grads,
+        )
+    })?;
+    Ok((
+        narrow_f32_tensor(op, budget, &grad_x)?,
+        narrow_f32_tensor(op, budget, &grad_w)?,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gated_rms_norm_forward_bf16(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    dims: RmsDims,
+    input: &Tensor,
+    gate: &Tensor,
+    weight: &Tensor,
+    eps: f32,
+) -> Result<Tensor, OjasError> {
+    let [x, z, w] = bf16_operands(op, exec, [input, gate, weight])?;
+    let xw = widen_bf16_slice(budget, x)?;
+    let zw = widen_bf16_slice(budget, z)?;
+    let ww = widen_bf16_slice(budget, w)?;
+    let y = gated_rms_forward(
+        op,
+        budget,
+        exec,
+        dims,
+        [xw.as_slice(), zw.as_slice(), ww.as_slice()],
+        eps,
+        input.shape(),
+    )?;
+    narrow_f32_tensor(op, budget, &y)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gated_rms_norm_backward_bf16(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    dims: RmsDims,
+    input: &Tensor,
+    gate: &Tensor,
+    weight: &Tensor,
+    grad_output: &Tensor,
+    eps: f32,
+) -> Result<GatedRmsGrad, OjasError> {
+    let [x, z, w, gy] = bf16_operands(op, exec, [input, gate, weight, grad_output])?;
+    let xw = widen_bf16_slice(budget, x)?;
+    let zw = widen_bf16_slice(budget, z)?;
+    let ww = widen_bf16_slice(budget, w)?;
+    let gyw = widen_bf16_slice(budget, gy)?;
+    let shapes = [input.shape(), gate.shape(), weight.shape()];
+    let (dx, dz, dw) = gated_rms_backward(
+        op,
+        budget,
+        exec,
+        dims,
+        [xw.as_slice(), zw.as_slice(), ww.as_slice(), gyw.as_slice()],
+        eps,
+        shapes,
+    )?;
+    Ok(GatedRmsGrad {
+        input: narrow_f32_tensor(op, budget, &dx)?,
+        gate: narrow_f32_tensor(op, budget, &dz)?,
+        weight: narrow_f32_tensor(op, budget, &dw)?,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn layer_norm_forward_bf16(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    dims: RmsDims,
+    input: &Tensor,
+    weight: &Tensor,
+    bias: &Tensor,
+    eps: f32,
+) -> Result<Tensor, OjasError> {
+    let [x, w, b] = bf16_operands(op, exec, [input, weight, bias])?;
+    let xw = widen_bf16_slice(budget, x)?;
+    let ww = widen_bf16_slice(budget, w)?;
+    let bw = widen_bf16_slice(budget, b)?;
+    let y = layer_norm_forward(
+        op,
+        budget,
+        exec,
+        xw.as_slice(),
+        ww.as_slice(),
+        bw.as_slice(),
+        dims,
+        eps,
+        input.shape(),
+    )?;
+    narrow_f32_tensor(op, budget, &y)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn layer_norm_backward_bf16(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    dims: RmsDims,
+    input: &Tensor,
+    weight: &Tensor,
+    bias: &Tensor,
+    grad_output: &Tensor,
+    eps: f32,
+) -> Result<AffineGrad, OjasError> {
+    // `bias` is read for its shape only, but scanned as every operand is.
+    let [x, w, _b, gy] = bf16_operands(op, exec, [input, weight, bias, grad_output])?;
+    let xw = widen_bf16_slice(budget, x)?;
+    let ww = widen_bf16_slice(budget, w)?;
+    let gyw = widen_bf16_slice(budget, gy)?;
+    let shapes = [input.shape(), weight.shape(), bias.shape()];
+    let [dx, dw, db] = fill_outs(op, budget, exec, shapes, |grads| {
+        layer_norm_backward(
+            op,
+            budget,
+            exec,
+            [xw.as_slice(), ww.as_slice(), gyw.as_slice()],
+            dims,
+            eps,
+            grads,
+        )
+    })?;
+    Ok(AffineGrad {
+        input: narrow_f32_tensor(op, budget, &dx)?,
+        weight: narrow_f32_tensor(op, budget, &dw)?,
+        bias: narrow_f32_tensor(op, budget, &db)?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use ojas_core::{
@@ -711,5 +920,92 @@ mod tests {
             .rope_interleaved_backward(&y_int_bf, &cos_i, &sin_i)
             .unwrap();
         assert_eq!(dx_int_bf.dtype(), DType::Bf16);
+    }
+
+    #[test]
+    fn bf16_norms_match_f32_reference_after_rounding() {
+        let budget = Budget::new(16 << 20);
+        let cpu = CpuBackend::new(budget.clone());
+        let rows = 3;
+        let dim = 8;
+        let x_vals: Vec<f32> = (0..rows * dim)
+            .map(|i| ((i as f32 * 0.41).sin()) * 1.3 - 0.1)
+            .collect();
+        let g_vals: Vec<f32> = (0..rows * dim)
+            .map(|i| ((i as f32 * 0.29).cos()) * 0.9)
+            .collect();
+        let dy_vals: Vec<f32> = (0..rows * dim)
+            .map(|i| ((i as f32 * 0.53).sin()) * 0.7)
+            .collect();
+        let w_vals: Vec<f32> = (0..dim).map(|i| 0.8 + 0.05 * i as f32).collect();
+        let b_vals: Vec<f32> = (0..dim).map(|i| -0.2 + 0.04 * i as f32).collect();
+
+        let x_bf = bf16_tensor(&x_vals, &[rows, dim], &budget);
+        let g_bf = bf16_tensor(&g_vals, &[rows, dim], &budget);
+        let dy_bf = bf16_tensor(&dy_vals, &[rows, dim], &budget);
+        let w_bf = bf16_tensor(&w_vals, &[dim], &budget);
+        let b_bf = bf16_tensor(&b_vals, &[dim], &budget);
+
+        let x_f = Tensor::from_f32(&bf16_to_f32_vec(&x_bf), &[rows, dim], &budget).unwrap();
+        let g_f = Tensor::from_f32(&bf16_to_f32_vec(&g_bf), &[rows, dim], &budget).unwrap();
+        let dy_f = Tensor::from_f32(&bf16_to_f32_vec(&dy_bf), &[rows, dim], &budget).unwrap();
+        let w_f = Tensor::from_f32(&bf16_to_f32_vec(&w_bf), &[dim], &budget).unwrap();
+        let b_f = Tensor::from_f32(&bf16_to_f32_vec(&b_bf), &[dim], &budget).unwrap();
+
+        let assert_exact_bf16 = |got: &Tensor, ref_f32: &Tensor| {
+            assert_eq!(got.dtype(), DType::Bf16);
+            let want = ojas_core::BackendCore::to_bf16(&cpu, ref_f32).unwrap();
+            assert_eq!(got.bf16_slice().unwrap(), want.bf16_slice().unwrap());
+        };
+
+        // RMSNorm
+        let y_bf = cpu.rms_norm_forward(&x_bf, &w_bf, 1e-5).unwrap();
+        let y_f = cpu.rms_norm_forward(&x_f, &w_f, 1e-5).unwrap();
+        assert_exact_bf16(&y_bf, &y_f);
+        let (dx_bf, dw_bf) = cpu.rms_norm_backward(&x_bf, &w_bf, &dy_bf, 1e-5).unwrap();
+        let (dx_f, dw_f) = cpu.rms_norm_backward(&x_f, &w_f, &dy_f, 1e-5).unwrap();
+        assert_exact_bf16(&dx_bf, &dx_f);
+        assert_exact_bf16(&dw_bf, &dw_f);
+
+        // RMS QKV Norm (weightless + weighted)
+        let (qn_bf, kn_bf, vn_bf) = cpu
+            .rms_qkv_norm_forward(&x_bf, &g_bf, &dy_bf, None, Some(&w_bf), 1e-5)
+            .unwrap();
+        let (qn_f, kn_f, vn_f) = cpu
+            .rms_qkv_norm_forward(&x_f, &g_f, &dy_f, None, Some(&w_f), 1e-5)
+            .unwrap();
+        assert_exact_bf16(&qn_bf, &qn_f);
+        assert_exact_bf16(&kn_bf, &kn_f);
+        assert_exact_bf16(&vn_bf, &vn_f);
+
+        // Gated RMSNorm
+        let gy_bf = cpu
+            .gated_rms_norm_forward(&x_bf, &g_bf, &w_bf, 1e-5)
+            .unwrap();
+        let gy_f = cpu.gated_rms_norm_forward(&x_f, &g_f, &w_f, 1e-5).unwrap();
+        assert_exact_bf16(&gy_bf, &gy_f);
+        let gg_bf = cpu
+            .gated_rms_norm_backward(&x_bf, &g_bf, &w_bf, &dy_bf, 1e-5)
+            .unwrap();
+        let gg_f = cpu
+            .gated_rms_norm_backward(&x_f, &g_f, &w_f, &dy_f, 1e-5)
+            .unwrap();
+        assert_exact_bf16(&gg_bf.input, &gg_f.input);
+        assert_exact_bf16(&gg_bf.gate, &gg_f.gate);
+        assert_exact_bf16(&gg_bf.weight, &gg_f.weight);
+
+        // LayerNorm
+        let ln_bf = cpu.layer_norm_forward(&x_bf, &w_bf, &b_bf, 1e-5).unwrap();
+        let ln_f = cpu.layer_norm_forward(&x_f, &w_f, &b_f, 1e-5).unwrap();
+        assert_exact_bf16(&ln_bf, &ln_f);
+        let lng_bf = cpu
+            .layer_norm_backward(&x_bf, &w_bf, &b_bf, &dy_bf, 1e-5)
+            .unwrap();
+        let lng_f = cpu
+            .layer_norm_backward(&x_f, &w_f, &b_f, &dy_f, 1e-5)
+            .unwrap();
+        assert_exact_bf16(&lng_bf.input, &lng_f.input);
+        assert_exact_bf16(&lng_bf.weight, &lng_f.weight);
+        assert_exact_bf16(&lng_bf.bias, &lng_f.bias);
     }
 }

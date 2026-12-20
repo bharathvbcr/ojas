@@ -2493,6 +2493,9 @@ impl MetalBackend {
             None => rms_qk_norm_forward_dims(q[0], k[0], q[1], k[1], eps)?,
             Some(g) => rms_qk_norm_backward_dims(q[0], k[0], q[1], k[1], g[0], g[1], eps)?,
         };
+        if q[0].dtype() == DType::Bf16 || k[0].dtype() == DType::Bf16 {
+            return Ok(None);
+        }
         let q_side = self.rms_side(op, qd, q[0], q[1], grads.map(|g| g[0]))?;
         let k_side = self.rms_side(op, kd, k[0], k[1], grads.map(|g| g[1]))?;
         let shapes_of = |side: [&Tensor; 2]| -> Vec<Vec<usize>> {
@@ -2954,14 +2957,10 @@ fn sdpa_launch(
     op: &'static str,
     dims: &SdpaDims,
     window: Option<usize>,
-    backward: bool,
+    _backward: bool,
 ) -> Res<SdpaGeom> {
     let d = u32_dim(op, dims.head_dim)?;
-    if backward {
-        refuse_unsupported_metal_general_head_dim(BackendId::Metal, d)?;
-    } else {
-        refuse_unsupported_metal_head_dim(BackendId::Metal, d)?;
-    }
+    refuse_unsupported_metal_head_dim(BackendId::Metal, d)?;
     let bh = product(op, &[dims.batch, dims.heads])?;
     let rep = if dims.kv_heads == dims.heads {
         1
@@ -3597,8 +3596,20 @@ impl BackendFloat for MetalBackend {
     /// op: a Metal tensor is never empty.
     fn permute(&self, input: &Tensor, dims: &[usize]) -> Result<Tensor, OjasError> {
         self.refuse_non_exact("permute")?;
-        let (out, cmd) = self.permute_cmd(input, dims, false)?;
-        self.one("permute", &out, 0, cmd)
+        let out_shape = permute_dims(input, dims)?;
+        let bf16 = input.dtype() == DType::Bf16;
+        let x_w = if bf16 {
+            Some(self.widened(input)?)
+        } else {
+            None
+        };
+        let (_, cmd) = self.permute_cmd(x_w.as_ref().unwrap_or(input), dims, false)?;
+        let y = self.one("permute", &out_shape, 0, cmd)?;
+        if bf16 {
+            self.to_bf16(&y)
+        } else {
+            Ok(y)
+        }
     }
 
     /// A bit copy of every input into place along `axis`, one dispatch per
@@ -3853,7 +3864,11 @@ impl BackendFloat for MetalBackend {
     fn silu_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "silu_forward";
         silu_forward_dims(input)?;
-        refuse_bf16_pointwise(OP, &[input])?;
+        if input.dtype() == DType::Bf16 {
+            let x_f32 = self.widened(input)?;
+            let y_f32 = self.silu_forward(&x_f32)?;
+            return self.to_bf16(&y_f32);
+        }
         if input.dtype() == DType::F32 && input.is_contiguous()? {
             let x = self.f32(OP, input)?;
             if self.policy.numerics() == Numerics::Exact {
@@ -3877,7 +3892,12 @@ impl BackendFloat for MetalBackend {
     fn silu_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "silu_backward";
         silu_backward_dims(input, grad_output)?;
-        refuse_bf16_pointwise(OP, &[input, grad_output])?;
+        if input.dtype() == DType::Bf16 {
+            let x_f32 = self.widened(input)?;
+            let gy_f32 = self.widened(grad_output)?;
+            let dx_f32 = self.silu_backward(&x_f32, &gy_f32)?;
+            return self.to_bf16(&dx_f32);
+        }
         let x = self.f32(OP, input)?;
         let gy = self.f32(OP, grad_output)?;
         if self.policy.numerics() == Numerics::Exact {
@@ -5013,6 +5033,12 @@ impl BackendModule for MetalBackend {
     ) -> Result<Tensor, OjasError> {
         const OP: &str = "rms_norm_forward";
         let dims = rms_norm_forward_dims(input, weight, eps)?;
+        if input.dtype() == DType::Bf16 {
+            let x_f32 = self.widened(input)?;
+            let w_f32 = self.widened(weight)?;
+            let y_f32 = self.rms_norm_forward(&x_f32, &w_f32, eps)?;
+            return self.to_bf16(&y_f32);
+        }
         if self.policy.numerics() == Numerics::Exact {
             let x = self.f32(OP, input)?;
             let w = self.f32(OP, weight)?;
@@ -5051,6 +5077,13 @@ impl BackendModule for MetalBackend {
     ) -> Result<(Tensor, Tensor), OjasError> {
         const OP: &str = "rms_norm_backward";
         let dims = rms_norm_backward_dims(input, weight, grad_output, eps)?;
+        if input.dtype() == DType::Bf16 {
+            let x_f32 = self.widened(input)?;
+            let w_f32 = self.widened(weight)?;
+            let gy_f32 = self.widened(grad_output)?;
+            let (dx_f32, dw_f32) = self.rms_norm_backward(&x_f32, &w_f32, &gy_f32, eps)?;
+            return Ok((self.to_bf16(&dx_f32)?, self.to_bf16(&dw_f32)?));
+        }
         if self.policy.numerics() == Numerics::Exact {
             let x = self.f32(OP, input)?;
             let w = self.f32(OP, weight)?;
@@ -5103,7 +5136,11 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("rope_half_split_forward")?;
         const OP: &str = "rope_half_split_forward";
         let dims = rope_half_split_forward_dims(x, cos, sin)?;
-        refuse_bf16_pointwise(OP, &[x])?;
+        if x.dtype() == DType::Bf16 {
+            let x_f32 = self.widened(x)?;
+            let y_f32 = rope(self, OP, &dims, &x_f32, cos, sin, false)?;
+            return self.to_bf16(&y_f32);
+        }
         rope(self, OP, &dims, x, cos, sin, false)
     }
 
@@ -5116,7 +5153,11 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("rope_half_split_backward")?;
         const OP: &str = "rope_half_split_backward";
         let dims = rope_half_split_backward_dims(grad_output, cos, sin)?;
-        refuse_bf16_pointwise(OP, &[grad_output])?;
+        if grad_output.dtype() == DType::Bf16 {
+            let gy_f32 = self.widened(grad_output)?;
+            let dx_f32 = rope(self, OP, &dims, &gy_f32, cos, sin, true)?;
+            return self.to_bf16(&dx_f32);
+        }
         rope(self, OP, &dims, grad_output, cos, sin, true)
     }
 
@@ -5124,7 +5165,12 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("swiglu_forward")?;
         const OP: &str = "swiglu_forward";
         swiglu_forward_dims(gate, up)?;
-        refuse_bf16_pointwise(OP, &[gate, up])?;
+        if gate.dtype() == DType::Bf16 {
+            let gate_f32 = self.widened(gate)?;
+            let up_f32 = self.widened(up)?;
+            let y_f32 = self.swiglu_forward(&gate_f32, &up_f32)?;
+            return self.to_bf16(&y_f32);
+        }
         let ga = self.f32(OP, gate)?;
         let ua = self.f32(OP, up)?;
         self.one(OP, gate.shape(), 0, Cmd::Swiglu { gate: ga, up: ua })
@@ -5139,7 +5185,13 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("swiglu_backward")?;
         const OP: &str = "swiglu_backward";
         swiglu_backward_dims(gate, up, grad_output)?;
-        refuse_bf16_pointwise(OP, &[gate, up, grad_output])?;
+        if gate.dtype() == DType::Bf16 {
+            let gate_f32 = self.widened(gate)?;
+            let up_f32 = self.widened(up)?;
+            let gy_f32 = self.widened(grad_output)?;
+            let (dg_f32, du_f32) = self.swiglu_backward(&gate_f32, &up_f32, &gy_f32)?;
+            return Ok((self.to_bf16(&dg_f32)?, self.to_bf16(&du_f32)?));
+        }
         let ga = self.f32(OP, gate)?;
         let ua = self.f32(OP, up)?;
         let goa = self.f32(OP, grad_output)?;
@@ -5221,25 +5273,26 @@ impl BackendModule for MetalBackend {
     ) -> Result<(Tensor, Tensor, Tensor), OjasError> {
         self.refuse_non_exact("rms_qkv_norm_forward")?;
         let (qd, kd, vd) = rms_qkv_norm_forward_dims(q, k, v, q_weight, k_weight, eps)?;
+        let weightless = |t: &Tensor, dim: usize| -> Result<Tensor, OjasError> {
+            let host_ones = Tensor::from_f32(&vec![1.0; dim], &[dim], self.budget())?;
+            let ones = self.upload(&host_ones)?;
+            if t.dtype() == DType::Bf16 {
+                let t_f32 = self.widened(t)?;
+                let y_f32 = self.rms_norm_forward(&t_f32, &ones, eps)?;
+                self.to_bf16(&y_f32)
+            } else {
+                self.rms_norm_forward(t, &ones, eps)
+            }
+        };
         let qn = match q_weight {
             Some(w) => self.rms_norm_forward(q, w, eps)?,
-            None => {
-                let host_ones = Tensor::from_f32(&vec![1.0; qd.dim], &[qd.dim], self.budget())?;
-                let ones = self.upload(&host_ones)?;
-                self.rms_norm_forward(q, &ones, eps)?
-            }
+            None => weightless(q, qd.dim)?,
         };
         let kn = match k_weight {
             Some(w) => self.rms_norm_forward(k, w, eps)?,
-            None => {
-                let host_ones = Tensor::from_f32(&vec![1.0; kd.dim], &[kd.dim], self.budget())?;
-                let ones = self.upload(&host_ones)?;
-                self.rms_norm_forward(k, &ones, eps)?
-            }
+            None => weightless(k, kd.dim)?,
         };
-        let host_ones = Tensor::from_f32(&vec![1.0; vd.dim], &[vd.dim], self.budget())?;
-        let v_ones = self.upload(&host_ones)?;
-        let vn = self.rms_norm_forward(v, &v_ones, eps)?;
+        let vn = weightless(v, vd.dim)?;
         Ok((qn, kn, vn))
     }
 
@@ -5889,6 +5942,13 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("gated_rms_norm_forward")?;
         const OP: &str = "gated_rms_norm_forward";
         let dims = gated_rms_norm_forward_dims(input, gate, weight, eps)?;
+        if input.dtype() == DType::Bf16 {
+            let x_f32 = self.widened(input)?;
+            let z_f32 = self.widened(gate)?;
+            let w_f32 = self.widened(weight)?;
+            let y_f32 = self.gated_rms_norm_forward(&x_f32, &z_f32, &w_f32, eps)?;
+            return self.to_bf16(&y_f32);
+        }
         let (x, z, w) = (
             self.f32(OP, input)?,
             self.f32(OP, gate)?,
@@ -5918,6 +5978,18 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("gated_rms_norm_backward")?;
         const OP: &str = "gated_rms_norm_backward";
         let dims = gated_rms_norm_backward_dims(input, gate, weight, grad_output, eps)?;
+        if input.dtype() == DType::Bf16 {
+            let x_f32 = self.widened(input)?;
+            let z_f32 = self.widened(gate)?;
+            let w_f32 = self.widened(weight)?;
+            let gy_f32 = self.widened(grad_output)?;
+            let g_f32 = self.gated_rms_norm_backward(&x_f32, &z_f32, &w_f32, &gy_f32, eps)?;
+            return Ok(GatedRmsGrad {
+                input: self.to_bf16(&g_f32.input)?,
+                gate: self.to_bf16(&g_f32.gate)?,
+                weight: self.to_bf16(&g_f32.weight)?,
+            });
+        }
         let (x, z, w) = (
             self.f32(OP, input)?,
             self.f32(OP, gate)?,
@@ -5968,7 +6040,11 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("rope_partial_forward")?;
         const OP: &str = "rope_partial_forward";
         let dims = rope_partial_forward_dims(x, cos, sin)?;
-        refuse_bf16_pointwise(OP, &[x])?;
+        if x.dtype() == DType::Bf16 {
+            let x_f32 = self.widened(x)?;
+            let y_f32 = rope_partial(self, OP, &dims, [&x_f32, cos, sin], false)?;
+            return self.to_bf16(&y_f32);
+        }
         rope_partial(self, OP, &dims, [x, cos, sin], false)
     }
 
@@ -5981,7 +6057,11 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("rope_partial_backward")?;
         const OP: &str = "rope_partial_backward";
         let dims = rope_partial_backward_dims(grad_output, cos, sin)?;
-        refuse_bf16_pointwise(OP, &[grad_output])?;
+        if grad_output.dtype() == DType::Bf16 {
+            let gy_f32 = self.widened(grad_output)?;
+            let dx_f32 = rope_partial(self, OP, &dims, [&gy_f32, cos, sin], true)?;
+            return self.to_bf16(&dx_f32);
+        }
         rope_partial(self, OP, &dims, [grad_output, cos, sin], true)
     }
 
@@ -5994,7 +6074,11 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("rope_interleaved_forward")?;
         const OP: &str = "rope_interleaved_forward";
         let dims = rope_interleaved_forward_dims(x, cos, sin)?;
-        refuse_bf16_pointwise(OP, &[x])?;
+        if x.dtype() == DType::Bf16 {
+            let x_f32 = self.widened(x)?;
+            let y_f32 = rope_interleaved(self, OP, &dims, [&x_f32, cos, sin], false)?;
+            return self.to_bf16(&y_f32);
+        }
         rope_interleaved(self, OP, &dims, [x, cos, sin], false)
     }
 
@@ -6007,7 +6091,11 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("rope_interleaved_backward")?;
         const OP: &str = "rope_interleaved_backward";
         let dims = rope_interleaved_backward_dims(grad_output, cos, sin)?;
-        refuse_bf16_pointwise(OP, &[grad_output])?;
+        if grad_output.dtype() == DType::Bf16 {
+            let gy_f32 = self.widened(grad_output)?;
+            let dx_f32 = rope_interleaved(self, OP, &dims, [&gy_f32, cos, sin], true)?;
+            return self.to_bf16(&dx_f32);
+        }
         rope_interleaved(self, OP, &dims, [grad_output, cos, sin], true)
     }
 
@@ -6881,6 +6969,13 @@ impl BackendModule for MetalBackend {
         self.refuse_non_exact("layer_norm_forward")?;
         const OP: &str = "layer_norm_forward";
         let dims = layer_norm_forward_dims(input, weight, bias, eps)?;
+        if input.dtype() == DType::Bf16 {
+            let x_f32 = self.widened(input)?;
+            let w_f32 = self.widened(weight)?;
+            let b_f32 = self.widened(bias)?;
+            let y_f32 = self.layer_norm_forward(&x_f32, &w_f32, &b_f32, eps)?;
+            return self.to_bf16(&y_f32);
+        }
         if eps <= 0.0 {
             return Err(OjasError::Unsupported {
                 op: OP,
