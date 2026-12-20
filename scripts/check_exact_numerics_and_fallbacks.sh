@@ -167,12 +167,12 @@ check_onednn_exact_guard() {
 
 check_onednn_exact_guard || status=1
 
-# 2. Check ojas-metal/src/backend.rs for silent self.download( host-CPU fallbacks.
+# 2. Check ojas-metal/src/backend.rs for silent self.download( host-CPU fallbacks
+#    when present (ojas-metal now lives in standalone tessl).
 check_metal_no_download_fallback() {
   local file="ojas-metal/src/backend.rs"
   if [ ! -f "$file" ]; then
-    echo "check_exact_numerics_and_fallbacks: missing file $file" >&2
-    return 1
+    return 0
   fi
   awk -v file="$file" '
     BEGIN {

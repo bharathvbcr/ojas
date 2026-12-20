@@ -147,7 +147,6 @@
 <p class="ref-nav-cat">Crates</p>
 <ul>
 <li><a href="readme.html">Project README</a></li>
-<li><a href="crate-extensions-tessl.html">extensions-tessl</a></li>
 <li><a href="crate-ffi-gusset-crates-gusset.html">ffi-gusset-crates-gusset</a></li>
 <li><a href="crate-ojas.html">ojas</a></li>
 <li><a href="crate-ojas-autograd.html">ojas-autograd</a></li>
@@ -165,7 +164,6 @@
 <li><a href="crate-ojas-io.html">ojas-io</a></li>
 <li><a href="crate-ojas-kernelgen.html">ojas-kernelgen</a></li>
 <li><a href="crate-ojas-kernels.html">ojas-kernels</a></li>
-<li><a href="crate-ojas-metal.html">ojas-metal</a></li>
 <li><a href="crate-ojas-model.html">ojas-model</a></li>
 <li><a href="crate-ojas-nn.html">ojas-nn</a></li>
 <li><a href="crate-ojas-oracle.html">ojas-oracle</a></li>
@@ -181,7 +179,7 @@
       <article class="prose-ojas">
 <h1 id="limitations-and-known-issues">Limitations and known issues <a class="anchor" href="#limitations-and-known-issues" aria-label="Link to this section">#</a></h1>
 <p>_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._</p>
-<p>This page lists what ojas does not do, where it is restricted, and what is recorded as broken or open. It is a snapshot, not a status board. Every issue is dated by the document that recorded it, and the wording &#34;as recorded in X on DATE; not re-run&#34; means this page did not re-execute the check. Nothing here was built or tested while writing it. <code>extensions/tessl</code> and <code>ffi/gusset</code> live inside this monorepo; <code>sparsl</code> is an optional external repository (read at 27f0500, clean).</p>
+<p>This page lists what ojas does not do, where it is restricted, and what is recorded as broken or open. It is a snapshot, not a status board. Every issue is dated by the document that recorded it, and the wording &#34;as recorded in X on DATE; not re-run&#34; means this page did not re-execute the check. Nothing here was built or tested while writing it. <code>tessl</code> and <code>ffi/gusset</code> live inside this monorepo; <code>sparsl</code> is an optional external repository (read at 27f0500, clean).</p>
 <p>Evidence labels: <strong>verified</strong> means read in code or in a dated report; <strong>inferred</strong> means deduced; <strong>(unverified)</strong> means not checked.</p>
 <p>Related pages: <a href="handbook-why-ojas.html">why-ojas</a>, <a href="handbook-getting-started.html">getting-started</a>, <a href="handbook-using-ojas.html">using-ojas</a>, <a href="handbook-specifications.html">specifications</a>, <a href="handbook-for-ai-agents.html">for-ai-agents</a>, and the guide <a href="handbook.html">README</a>.</p>
 <h2 id="1-backend-coverage">1. Backend coverage <a class="anchor" href="#1-backend-coverage" aria-label="Link to this section">#</a></h2>
@@ -190,7 +188,7 @@
 <thead><tr><th>Backend</th><th>Compute</th><th>The main limits</th></tr></thead>
 <tbody>
 <tr><td>CPU (<code>CpuBackend</code>)</td><td>198 of 216 overrides (the remaining 18 are non-refusing trait defaults); every trait method computes (<code>ojas-cpu/src/backend.rs</code> has no <code>Unsupported</code>)</td><td>Slowest backend for GPU-sized work. bf16 accumulation is not available (README.md:69; see section 3)</td></tr>
-<tr><td>Metal (macOS only)</td><td>173 of 216 overrides (<code>docs/data/capabilities.json</code>)</td><td>Causal forward head dim up to 512, general/backward head dim up to 256, refusing trait default (<code>abs_backward</code>, <code>abs_forward</code>, <code>adagrad_step</code>, <code>adam_step</code>, <code>broadcast_div_backward</code>, <code>broadcast_div_forward</code>, <code>broadcast_sub_backward</code>, <code>broadcast_sub_forward</code>, <code>cached_attention_forward_with_bias</code>, <code>cast_fp8_e4m3</code>, <code>cast_fp8_e5m2</code>, <code>clamp_backward</code>, <code>clamp_forward</code>, <code>execute_ir</code>, <code>grad_scaler_unscale_check</code>, <code>matmul_backward</code>, <code>matmul_forward</code>, <code>neg_backward</code>, <code>neg_forward</code>, <code>paged_kv_attention_forward</code>, <code>paged_kv_copy_blocks</code>, <code>paged_kv_write</code>, <code>reduce_max</code>, <code>reduce_max_backward</code>, <code>reduce_min</code>, <code>reduce_min_backward</code>, <code>rmsprop_step</code>, <code>sgd_step</code>, <code>to_fp8_e4m3</code>, and <code>to_fp8_e5m2</code>), several data-dependent refusals, macOS and Metal 4 only</td></tr>
+<tr><td>Metal (macOS only)</td><td>0 of 216 overrides (<code>docs/data/capabilities.json</code>)</td><td>Causal forward head dim up to 512, general/backward head dim up to 256, refusing trait default (none), several data-dependent refusals, macOS and Metal 4 only</td></tr>
 <tr><td>wgpu</td><td>176 of 216 overrides: training and decode for the nanolab GPT; the Qwen3.5 hybrid ops (conv1d + SiLU, gated RMSNorm, partial RoPE, sigmoid, GDN log decay, chunked GDN) at a tolerance, not bits, with a Tape layer test; no SAM or encoder ops, no Qwen3.5 <code>TapeStepProvider</code> run on it</td><td>Refuses the ops listed below by name; head dim at most 256; CPU adapters refused unless opted in</td></tr>
 <tr><td>HIP</td><td>None. <code>ojas-hip</code> is a copy probe, not a <code>Backend</code></td><td>Planned only</td></tr>
 </tbody></table></div>
@@ -211,7 +209,7 @@
 <p><code>ojas-hip</code> is a copy probe: <code>copy_roundtrip</code> (<code>ojas-hip/src/lib.rs:84</code>), no <code>Backend</code> impl (no <code>impl Backend for</code> hit in <code>ojas-hip/src</code>). The user recorded on 2026-10-08 that it will become a full backend on ROCm (docs/backends.md:165); the card is status backlog (tasks/gp-hip-backend.md). The <code>hip</code> feature is never built in CI because <code>hip-runtime-sys</code> 0.1.2 panics without <code>hip/hip_runtime_api.h</code> (<code>.github/workflows/test.yml:264-268</code>), and the local script skips HIP on macOS (<code>scripts/ci_local.sh</code>, &#34;ojas-hip check: not applicable on macOS&#34;).</p>
 <h3 id="14-metal">1.4 Metal <a class="anchor" href="#14-metal" aria-label="Link to this section">#</a></h3>
 <ul>
-<li><strong>Refusing methods.</strong> On main, Metal overrides 173 of 216 <code>Backend</code> methods; the refusing trait default is <code>abs_backward</code>, <code>abs_forward</code>, <code>adagrad_step</code>, <code>adam_step</code>, <code>broadcast_div_backward</code>, <code>broadcast_div_forward</code>, <code>broadcast_sub_backward</code>, <code>broadcast_sub_forward</code>, <code>cached_attention_forward_with_bias</code>, <code>cast_fp8_e4m3</code>, <code>cast_fp8_e5m2</code>, <code>clamp_backward</code>, <code>clamp_forward</code>, <code>execute_ir</code>, <code>grad_scaler_unscale_check</code>, <code>matmul_backward</code>, <code>matmul_forward</code>, <code>neg_backward</code>, <code>neg_forward</code>, <code>paged_kv_attention_forward</code>, <code>paged_kv_copy_blocks</code>, <code>paged_kv_write</code>, <code>reduce_max</code>, <code>reduce_max_backward</code>, <code>reduce_min</code>, <code>reduce_min_backward</code>, <code>rmsprop_step</code>, <code>sgd_step</code>, <code>to_fp8_e4m3</code>, and <code>to_fp8_e5m2</code> (and <code>autocast_region</code> is a trait default on every backend).
+<li><strong>Refusing methods.</strong> On main, Metal overrides 0 of 216 <code>Backend</code> methods; the refusing trait default is none (and <code>autocast_region</code> is a trait default on every backend).
 </li>
 <li><strong>Data-dependent refusals (&#34;Partial&#34;).</strong> Examples: <code>conv2d_forward</code> refuses dilation other than 1 and groups other than 1 or depthwise; <code>chunked_gdn_forward</code> needs key dim 128 and a value dim that is a multiple of 16; <code>dequant_affine_bf16</code> refuses an operand window at a non-zero byte offset; an upload of a mapped buffer that is not a tessl <code>SharedBuf</code> is refused (docs/op-coverage.md, the UMA warning&#39;s 2026-11-02 update) (docs/op-coverage.md rows 266, 276 and 301).
 </li>
@@ -262,9 +260,9 @@
 </ul>
 <h2 id="4-platform-constraints">4. Platform constraints <a class="anchor" href="#4-platform-constraints" aria-label="Link to this section">#</a></h2>
 <ul>
-<li><strong>Single-clone monorepo layout.</strong> <code>ojas</code>, <code>extensions/tessl</code>, and <code>ffi/gusset</code> live inside this repository as root Cargo workspace members (<code>Cargo.toml</code>; <code>AGENTS.md:41-45</code>). No external sibling checkouts are required, and linked <code>git worktree</code> checkouts build and test natively on Linux and macOS.
+<li><strong>Single-clone monorepo layout.</strong> <code>ojas</code>, <code>tessl</code>, and <code>ffi/gusset</code> live inside this repository as root Cargo workspace members (<code>Cargo.toml</code>; <code>AGENTS.md:41-45</code>). No external sibling checkouts are required, and linked <code>git worktree</code> checkouts build and test natively on Linux and macOS.
 </li>
-<li><strong>macOS-only GPU crates.</strong> <code>extensions/tessl</code> and <code>ojas-metal</code> build as stubs off macOS (section 1.4), and <code>ojas-cluster</code>&#39;s <code>metal</code> feature is macOS-only; <code>ojas-qwen35</code> compiles on all platforms with macOS-only <code>tessl</code> config cross-checks (<code>ojas-qwen35/src/lib.rs:25-26</code>). The Metal path needs Apple Silicon with Metal 4 (AGENTS.md:28; README.md:82 records the host as an Apple M5 Pro, macOS 27). I did not find a code check of a minimum OS or GPU family in ojas itself; that requirement is enforced in tessl (unverified).
+<li><strong>macOS-only GPU crates.</strong> <code>tessl</code> and <code>ojas-metal</code> build as stubs off macOS (section 1.4), and <code>ojas-cluster</code>&#39;s <code>metal</code> feature is macOS-only; <code>ojas-qwen35</code> compiles on all platforms with macOS-only <code>tessl</code> config cross-checks (<code>ojas-qwen35/src/lib.rs:25-26</code>). The Metal path needs Apple Silicon with Metal 4 (AGENTS.md:28; README.md:82 records the host as an Apple M5 Pro, macOS 27). I did not find a code check of a minimum OS or GPU family in ojas itself; that requirement is enforced in tessl (unverified).
 </li>
 <li><strong>Toolchains.</strong> The workspace <code>rust-version</code> is 1.100 (Cargo.toml:35), set by owner override on 2026-11-12 (AGENTS.md MSRV bullet). Go is 1.27.x in CI (test.yml env <code>GO_VERSION</code>). Rust 1.100 changed Cargo&#39;s build-dir layout: test binaries are under <code>target/&lt;profile&gt;/build/&lt;pkg&gt;/&lt;hash&gt;/out/</code>, so a <code>deps/</code> glob finds nothing (AGENTS.md Commands section).
 </li>

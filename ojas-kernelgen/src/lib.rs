@@ -66,7 +66,6 @@ mod tests {
     fn generated_artifacts_in_ojas_are_fresh() {
         let root = workspace_root();
         let wgsl_path = root.join("ojas-kernels/src/wgsl/generated_math.wgsl");
-        let msl_path = root.join("ojas-metal/kernels/generated_math.metal");
         let host_path = root.join("ojas-kernelgen/src/generated_host.rs");
 
         let wgsl_disk = std::fs::read_to_string(&wgsl_path)
@@ -75,14 +74,6 @@ mod tests {
             wgsl_disk,
             generate_wgsl(),
             "ojas-kernels/src/wgsl/generated_math.wgsl is stale; run `cargo run -p ojas-kernelgen -- --write`"
-        );
-
-        let msl_disk = std::fs::read_to_string(&msl_path)
-            .unwrap_or_else(|e| panic!("missing {}: {e}", msl_path.display()));
-        assert_eq!(
-            msl_disk,
-            generate_msl(),
-            "ojas-metal/kernels/generated_math.metal is stale; run `cargo run -p ojas-kernelgen -- --write`"
         );
 
         let host_disk = std::fs::read_to_string(&host_path)

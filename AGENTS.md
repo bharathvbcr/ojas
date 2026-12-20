@@ -14,7 +14,6 @@ in `go/`.
 | `ojas-cpu` | CPU reference backend; the `Numerics::Exact` contract lives here |
 | `ojas-simd` | Fast-tier f32 GEMM micro-kernels (NEON, AVX2+FMA, optional Accelerate) |
 | `ojas-autograd` | The reverse-mode `Tape` and the gradcheck helpers (`central_diff`, `gradients_match`) |
-| `ojas-metal` | The Metal extension adapter over tessl: it maps `Backend` ops onto tessl's runtime, allocator and kernels (GPU code is macOS-only; a stub elsewhere). New Mac inference engines belong in tessl, not here |
 | `ojas-wgpu` | Portable GPU backend (WGSL through wgpu) |
 | `ojas-hip` | A copy probe, not a `Backend`; its device feature is off unless requested |
 | `ojas-device` | Explicit device selection, never a silent CPU fallback |
@@ -22,27 +21,23 @@ in `go/`.
 | `ojas-oracle` | Reference fixtures (f64 rows, torch goldens) and the parity gates |
 | `ojas-io`, `ojas-data` | Safetensors and checkpoint IO; token loaders and the BPE tokenizer |
 | `ojas-model`, `ojas-train`, `ojas-infer` | The nanolab GPT, its trainer and recipes (`ojas-train` re-exports the `StepProvider` contract that `ojas-core/src/step.rs` defines), and decoding (`CpuGpt` on the CPU, `DeviceDecoder` on any `Backend`) |
-| `ojas-capi`, `ojas-gusset-engine` | The in-process C/Go surface; the static library cgo links |
-| `ojas-qwen35` | Host-neutral Qwen3.5 route: config reader, tensor names, optimizer groups, state-directory format (no step; Metal training is the Tape via `TapeStepProvider`) |
-| `ojas-cluster` | Scaling-law e-means and Lloyd's k-means on CPU SIMD/Accelerate, and on Metal through tessl behind the default `metal` feature (macOS only) |
-| `extensions/tessl` (`tessl`, `numcheck`) | Dedicated Apple Silicon Metal 4 extension and Mac inference engine (unified memory allocator, MPP TensorOps, Metal compute kernels for `ojas-metal`; target-gated via `cfg(target_os = "macos")` so Linux builds compile stubs without Xcode) |
+| `ojas-capi`, `ojas-gusset-engine` | The in-process C/Go surface; the static library cgo links (hardware-neutral; external Metal/CUDA backends plug in via `ExternalDeviceProvider`) |
+| `ojas-qwen35` | Host-neutral Qwen3.5 route: config reader, tensor names, optimizer groups, state-directory format (no step; Metal config cross-checks and GPU tests live in standalone `tessl/ojas-qwen35-metal`) |
+| `ojas-cluster` | Scaling-law e-means and Lloyd's k-means on CPU SIMD/Accelerate (Metal clustering lives in standalone `tessl/ojas-cluster-metal`) |
 | `ffi/gusset` (`gusset`, `gusset-example`) | In-process Rust-to-Go FFI runtime contract (panic firewall, bounded concurrency, deadlines, poisoned handles, ABI verification, allocator accounting) |
 
-Direction & Modular Extensions: ojas is the universal, training-first framework.
-`tessl` (Apple Silicon Metal 4 extension) and `gusset` (in-process FFI bridge)
-live inside this monorepo under `extensions/tessl` and `ffi/gusset` as members
-of the root Cargo workspace (`Cargo.toml`), while `sparsl` and private
-`ojas-cuda` remain external repositories:
-- `extensions/tessl`: dedicated Apple Silicon Metal 4 extension and Mac inference engine (unified memory allocator, MPP TensorOps, and Metal compute kernels for `ojas-metal`).
+Direction & Modular Extensions: ojas is the universal, hardware-neutral, training-first framework.
+Dependency direction is a strict one-way DAG (`gusset <- ojas <- tessl`):
+- `ojas` never depends on `tessl` or `ojas-metal`, and contains zero `tessl` or `ojas-metal` workspace members.
+- `tessl` (external, public, `github.com/bharathvbcr/tessl`): dedicated Apple Silicon Metal 4 extension and Mac inference engine. Owns the Metal 4 runtime, unified memory allocator (`SharedBuf`), canonical compute kernels (`DEP_TESSL_KERNELS`), and the Metal adapter crates (`ojas-metal`, `ojas-cluster-metal`, `ojas-qwen35-metal`). `tessl` depends on `ojas` crates (`ojas-core`, `ojas-io`, etc.) and validates against a pinned `ojas` commit (`OJAS_PIN`).
 - `ffi/gusset`: in-process Rust/Go FFI runtime contract used by `ojas-capi`, `ojas-gusset-engine`, and `go/`.
 - `sparsl` (external, optional, `github.com/bharathvbcr/sparsl`): dedicated Sparse Computing extension (deterministic SpMV, CSR/CSC matrix representations, affine prefix scans, event-driven simulation, and sparse recompute masks). No ojas manifest depends on it.
-- `ojas-cuda` (external, private): an optional CUDA extension that builds on this workspace from outside (`../ojas-cuda`). ojas never depends on it: no manifest, test, script or doc here may require it, and CUDA code, kernels and reports stay there.
+- `ojas-cuda` (external, private): an optional CUDA extension that builds on this workspace from outside (`../ojas-cuda`) against `OJAS_PIN`. ojas never depends on it: no manifest, test, script or doc here may require it, and CUDA code, kernels and reports stay there.
 
-Because all required public crates (`ojas-*`, `tessl`, and `gusset`) live inside
-this single repository with intra-workspace relative paths and one `Cargo.lock`,
-a single `git clone` and linked `git worktree` checkouts build and test natively
-without external sibling checkouts. See `docs/modular-extensions.md` and
-`docs/architecture.md` for full rationale and contracts.
+Because `ojas` has zero reverse dependencies on `tessl`, `sparsl`, or `ojas-cuda`,
+a single `git clone` of `ojas` builds and tests all CPU, WGPU, and Go targets
+natively on Linux and macOS without a `tessl` checkout. See
+`docs/modular-extensions.md` and `docs/architecture.md` for full rationale and contracts.
 
 ## Invariants a change must keep
 

@@ -1,7 +1,8 @@
 name: test
 
-# Unified monorepo CI for ojas, extensions/tessl, and ffi/gusset.
-# Every job checks out this single repository with one actions/checkout step.
+# CI for hardware-neutral ojas and in-tree ffi/gusset.
+# Apple Silicon Metal 4 crates (tessl, ojas-metal, ojas-cluster-metal,
+# ojas-qwen35-metal) live in standalone bharathvbcr/tessl (gusset <- ojas <- tessl).
 
 on:
   push:
@@ -117,19 +118,11 @@ jobs:
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
   macos:
-    name: macos (workspace incl. wgpu; Metal tests build only)
+    name: macos (workspace incl. wgpu)
     runs-on: macos-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Select the newest Xcode
-        # ojas-metal compiles its kernels with -std=metal4.0 and tessl uses
-        # Metal 4 command queues; both need a Metal 4 toolchain.
-        run: |
-          xcode=$(find /Applications -maxdepth 1 -name "Xcode*.app" | sort -V | tail -1)
-          sudo xcode-select -s "$xcode/Contents/Developer"
-          xcrun --sdk macosx --show-sdk-version
-          xcrun -f metal
       - name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal --component clippy
@@ -138,21 +131,14 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Build libgusset.a (release, for gusset exports_match)
         run: cargo build -p ojas-gusset-engine --release
-      - name: test (release, serialized, without ojas-metal and tessl)
-        # The hosted runner's paravirtual GPU has no Metal 4 command queue
-        # (newMTL4CommandQueue returns nil), so ojas-metal and tessl GPU tests
-        # only build here. They run on a Mac with a Metal 4 GPU.
+      - name: test (release, serialized)
         shell: bash
         env:
           OJAS_ALLOW_NO_GPU: "1"
         run: |
           set -o pipefail
-          cargo test --workspace --release --exclude ojas-metal --exclude tessl --no-fail-fast -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/test.log"
+          cargo test --workspace --release --no-fail-fast -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/test.log"
           ./scripts/check_skips.sh count macos-hosted "$RUNNER_TEMP/test.log"
-      - name: ojas-metal and tessl tests (build only)
-        run: |
-          cargo test -p ojas-metal --release --no-run
-          cargo test -p tessl --release --no-run
 
   go:
     name: go (${{ matrix.os }})

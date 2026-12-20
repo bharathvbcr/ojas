@@ -26,8 +26,7 @@ const ONBOARDING_DOC_FILES: &[&str] = &[
     "docs/handbook/why-ojas.md",
 ];
 const RETIRED_SIBLING_PATHS: &[&str] = &[
-    "../tessl",
-    "../../tessl",
+    "extensions/tessl",
     "../../devtools/gusset",
     "../../../devtools/gusset",
 ];
@@ -673,7 +672,7 @@ fn validate_onboarding_doc(root: &Path, doc_name: &str, content: &str) -> Result
         for retired in RETIRED_SIBLING_PATHS {
             if line.contains(retired) {
                 return Err(format!(
-                    "{doc_name}:{line_no} references retired sibling-checkout path `{retired}`; use monorepo paths (`extensions/tessl` or `ffi/gusset`) instead"
+                    "{doc_name}:{line_no} references retired path `{retired}`; tessl is standalone (`github.com/bharathvbcr/tessl`) and gusset lives at `ffi/gusset`"
                 ));
             }
         }
@@ -859,8 +858,8 @@ mod tests {
 
         let valid = "\
 Run `./scripts/fmt_check.sh` and `go run scripts/sitegen/main.go -check`.\n\
-External optional repos `../sparsl` and `../ojas-cuda` remain outside the workspace.\n\
-In-repo crates live under `extensions/tessl` and `ffi/gusset`.\n";
+External repos `../tessl`, `../sparsl`, and `../ojas-cuda` remain outside the workspace.\n\
+In-repo FFI crates live under `ffi/gusset`.\n";
         assert!(validate_onboarding_doc(&root, "sample.md", valid).is_ok());
 
         let deleted_siblings = "Layout check: `./scripts/check_siblings.sh`.\n";
@@ -878,14 +877,13 @@ In-repo crates live under `extensions/tessl` and `ffi/gusset`.\n";
         );
 
         for retired in [
-            "Look in `../tessl/build.rs:8`.\n",
-            "Depends on `../../tessl`.\n",
+            "Look in `extensions/tessl/build.rs:8`.\n",
             "Bridge at `../../devtools/gusset`.\n",
             "Crate at `../../../devtools/gusset/crates/gusset`.\n",
         ] {
             let err = validate_onboarding_doc(&root, "sample.md", retired).unwrap_err();
             assert!(
-                err.contains("retired sibling-checkout path"),
+                err.contains("retired path"),
                 "unexpected for {retired:?}: {err}"
             );
         }

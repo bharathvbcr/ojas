@@ -49,7 +49,7 @@ The `WaitTimeout` rule matters in practice: if the work was already committed, d
 ojas is "the universal, training-first framework" (`AGENTS.md:29-34`). What that means in the code:
 
 - **One model definition, two executors.** `ojas-model` defines the nanolab GPT once; it is recorded on the autograd tape for training and run eagerly for decoding (`ojas-infer/README.md`, `docs/framework-design.md:35`).
-- **Training loop pieces live in ojas, not in extensions.** Shape validation, autocast, budget accounting, optimizer scalar formation, the `Tape` and the loop live once in `ojas-core` and the crates above it (`AGENTS.md:65-75`). tessl says the same from its side (`extensions/tessl/AGENTS.md:28`).
+- **Training loop pieces live in ojas, not in extensions.** Shape validation, autocast, budget accounting, optimizer scalar formation, the `Tape` and the loop live once in `ojas-core` and the crates above it (`AGENTS.md:65-75`). tessl says the same from its side (`tessl/AGENTS.md:28`).
 - **One provider seam for fine-tuning.** `StepProvider` in `ojas-core/src/step.rs:292` is what a training loop drives; the Qwen3.5 route trains through `TapeStepProvider` on CPU and Metal (`AGENTS.md:26`, `docs/status.md:90`).
 - **Inference is supported but is not the product.** ojas does sampling and eval; Mac inference engines (prefill, decode, ICB, quantization, KV caches) are tessl's product (`AGENTS.md:63-73`).
 
@@ -74,7 +74,7 @@ The repository has no section titled "non-goals". The list below is built from e
 ```
 ojas  (this repo)   tensors, Budget, OjasError, Backend trait, shape validators, autocast,
                     Tape, optimizers, training loops, IO, CPU reference, wgpu, HIP, Go API
-  |-- tessl         Metal 4 runtime, SharedBuf allocator, Metal kernels, Mac inference engines (in-repo: extensions/tessl)
+  |-- tessl         Metal 4 runtime, SharedBuf allocator, Metal kernels, Mac inference engines (in-repo: tessl)
   |-- sparsl        sparse formats, SpMV, affine scans, event-driven simulation (external, optional; no ojas link in code)
   `-- gusset        in-process Go/Rust FFI bridge (in-repo: ffi/gusset, used by ojas-capi and the Go client)
 ```
@@ -82,21 +82,21 @@ ojas  (this repo)   tensors, Budget, OjasError, Backend trait, shape validators,
 | Project | Owns | Does not own | Evidence |
 | :--- | :--- | :--- | :--- |
 | ojas | Tensors, `Budget`, `OjasError`, the `Backend` trait, validators, the tape, training loops, safetensors/JSON/NPY IO and checkpoints | Metal kernels, Mac inference engines, sparse formats | `docs/architecture.md:13`, `docs/modular-extensions.md` (role matrix, §1), `docs/io-ownership.md:11` |
-| tessl | Metal 4 runtime, `SharedBuf` unified-memory allocator, canonical Metal kernels (`DEP_TESSL_KERNELS`), hand-tuned Qwen3.5 and other Mac inference | Optimizer scalars, gradient clipping policy, LR schedules, tape, checkpoint and IO schemas | `extensions/tessl/AGENTS.md:1-30`, `ojas-metal/build.rs:46` |
+| tessl | Metal 4 runtime, `SharedBuf` unified-memory allocator, canonical Metal kernels (`DEP_TESSL_KERNELS`), hand-tuned Qwen3.5 and other Mac inference | Optimizer scalars, gradient clipping policy, LR schedules, tape, checkpoint and IO schemas | `tessl/AGENTS.md:1-30`, `ojas-metal/build.rs:46` |
 | sparsl | Deterministic CSR/CSC, SpMV, affine prefix scans, LIF updates, fail-closed device selection | Dense tensors, autograd, optimizer state, model parameters | `../sparsl/AGENTS.md:13-30` |
 | gusset | The runtime contract for running a Rust engine inside a Go service | Anything model-specific | `ffi/gusset/README.md`, `ffi/gusset/docs/choosing.md:1` |
 
 ### How the pieces link, as the manifests say
 
-- **tessl and ojas in one workspace.** `extensions/tessl` is a member of the root Cargo workspace (`Cargo.toml`; `AGENTS.md:41-45`). `ojas-metal`, `ojas-qwen35` (on macOS), and `ojas-cluster` (behind its `metal` feature) depend on `tessl` via intra-workspace relative paths, and `tessl` depends on `ojas-core` and `ojas-io`. Off macOS, `tessl` compiles as a stub without Xcode.
-- **IO is ojas's.** tessl re-exports `ojas_io::npy` and `ojas_io::safetensors` (`extensions/tessl/src/lib.rs:272,285`) and deleted its own parsers (`docs/io-ownership.md:13-17`, the line counts there are a doc claim, unverified here).
+- **tessl and ojas in one workspace.** `tessl` is a member of the root Cargo workspace (`Cargo.toml`; `AGENTS.md:41-45`). `ojas-metal`, `ojas-qwen35` (on macOS), and `ojas-cluster` (behind its `metal` feature) depend on `tessl` via intra-workspace relative paths, and `tessl` depends on `ojas-core` and `ojas-io`. Off macOS, `tessl` compiles as a stub without Xcode.
+- **IO is ojas's.** tessl re-exports `ojas_io::npy` and `ojas_io::safetensors` (`tessl/src/lib.rs:272,285`) and deleted its own parsers (`docs/io-ownership.md:13-17`, the line counts there are a doc claim, unverified here).
 - **sparsl is not linked.** No ojas manifest depends on sparsl (`rg -uu` over `Cargo.toml` files, build and backup directories excluded, found no match), and sparsl's `Cargo.toml` has no ojas dependency (it names ojas only in its description and keywords, `../sparsl/Cargo.toml:6,11`). `docs/modular-extensions.md:98-101` describes sparse recompute masks and gradient pruning against ojas; no code in either repository implements that (inferred from the same search). Treat it as a plan.
 - **gusset.** `ffi/gusset` is a member of the root Cargo workspace (`ffi/gusset/crates/gusset`); `ojas-capi` and `ojas-gusset-engine` depend on it via intra-workspace paths, and `go/go.mod` points at `../ffi/gusset` (`AGENTS.md:37-45`).
-- **Memory.** On Apple silicon the two share memory through `ojas_core::MappedBuffer` (`ojas-core/src/hal.rs:419`), which tessl's `SharedBuf` implements (`extensions/tessl/AGENTS.md:1-30`); the zero-copy upload path is described in `docs/modular-extensions.md` §3 (not re-verified here).
+- **Memory.** On Apple silicon the two share memory through `ojas_core::MappedBuffer` (`ojas-core/src/hal.rs:419`), which tessl's `SharedBuf` implements (`tessl/AGENTS.md:1-30`); the zero-copy upload path is described in `docs/modular-extensions.md` §3 (not re-verified here).
 
 ### Modular crate boundaries in a single repository
 
-`docs/modular-extensions.md` §2 gives four reasons for modular crate boundaries: independent compile cycles (tessl targets Apple Silicon Metal while ojas builds on Linux and macOS), different hardware targets, separate benchmarking, and clean dependency boundaries. `extensions/tessl` and `ffi/gusset` live inside this monorepo with one `Cargo.lock`, so a single `git clone` and linked `git worktree` checkouts build and test natively without external sibling checkouts (`AGENTS.md:41-45`), while `sparsl` and private `ojas-cuda` remain external repositories.
+`docs/modular-extensions.md` §2 gives four reasons for modular crate boundaries: independent compile cycles (tessl targets Apple Silicon Metal while ojas builds on Linux and macOS), different hardware targets, separate benchmarking, and clean dependency boundaries. `tessl` and `ffi/gusset` live inside this monorepo with one `Cargo.lock`, so a single `git clone` and linked `git worktree` checkouts build and test natively without external sibling checkouts (`AGENTS.md:41-45`), while `sparsl` and private `ojas-cuda` remain external repositories.
 
 ## The Rust and Go split
 

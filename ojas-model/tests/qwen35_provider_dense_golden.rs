@@ -228,39 +228,8 @@ fn cpu_arms(scratch: &Path) -> Vec<String> {
     ]
 }
 
-fn metal_arms(scratch: &Path) -> Vec<String> {
-    use ojas_core::Tensor;
-    use ojas_metal::MetalBackend;
-    use ojas_model::preflight::{Calibration, Point};
-    let Some(backend) = crate::common::metal_or_skip(ojas_core::Budget::new(2 << 30)) else {
-        return Vec::new();
-    };
-    let hooks = DeviceHooks {
-        freeze: Some(Box::new(|m: &MetalBackend, t: &Tensor| m.freeze_checked(t))),
-        rebind: Some(Box::new(|m: &MetalBackend, b: ojas_core::Budget| {
-            m.with_budget(b)
-        })),
-    };
-    let base = dir().join("model.safetensors");
-    let c = open_config(&base, None, DType::Bf16, ActivationCheckpoint::Off);
-    let mut p = TapeStepProvider::open_lora(backend, hooks, c, init()).unwrap();
-    let calibration = Calibration::from_points(
-        "tiny",
-        1,
-        &[
-            Point {
-                tokens: 8,
-                peak_bytes: 1 << 20,
-            },
-            Point {
-                tokens: 16,
-                peak_bytes: 2 << 20,
-            },
-        ],
-    )
-    .unwrap();
-    p.preflight(&calibration, 16, &[16], 1 << 30, 0).unwrap();
-    vec![arm_line("metal-bf16-off", p, scratch)]
+fn metal_arms(_scratch: &Path) -> Vec<String> {
+    Vec::new()
 }
 
 #[test]

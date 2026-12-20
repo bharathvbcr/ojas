@@ -705,17 +705,6 @@ fn a_resident_2b_base_forward_equals_its_dense_twin_bitwise() {
                 .with_numerics(ojas_core::Numerics::Exact);
             run_arms(&cpu, "cpu");
         }
-        #[cfg(target_os = "macos")]
-        "metal" => {
-            let Some(m) = skip::open_or_skip(
-                skip::Gpu::Metal,
-                "MetalBackend::new",
-                ojas_metal::MetalBackend::new(Budget::new(BUDGET)),
-            ) else {
-                return;
-            };
-            run_arms(&m, "metal");
-        }
         other => panic!("OJAS_QUANT_2B_BACKEND={other:?} is not a backend this host runs"),
     }
 }

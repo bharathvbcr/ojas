@@ -12,7 +12,7 @@ use ojas_io::npy::read_npy;
 /// The in-repo tessl crate root, through which its fixtures and
 /// `target/qwen35_train_ref` are read.
 pub fn tessl_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../extensions/tessl")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../tessl")
 }
 
 /// The real Qwen3.5-2B-Base snapshot: `$env`, or the one snapshot of

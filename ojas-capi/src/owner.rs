@@ -10,42 +10,8 @@ use std::time::Duration;
 
 use ojas_core::Budget;
 
-/// Open a [`ojas_metal::MetalBackend`] charging `budget`.
-///
-/// `check` is polled while the device opens, so a cancelled job returns
-/// without waiting for it. A backend that finishes opening after that is
-/// dropped by the abandoned thread, because its reply receiver is gone, and
-/// its device thread exits with it.
-#[cfg(target_os = "macos")]
-pub fn open_metal(
-    budget: Budget,
-    check: impl FnMut() -> Result<(), String>,
-) -> Result<ojas_metal::MetalBackend, String> {
-    open_on_thread(
-        "metal",
-        move || {
-            ojas_metal::MetalBackend::new(budget).map_err(|err| {
-                if crate::kind_of(&err).is_some()
-                    || crate::refusal_of_ojas(&err, Some(crate::RefusalDevice::Metal)).is_some()
-                {
-                    crate::ojas_error_on("metal", &err, Some(crate::RefusalDevice::Metal))
-                } else {
-                    crate::refusal(
-                        crate::Refusal::device_unavailable(
-                            crate::RefusalDevice::Metal,
-                            crate::RefusalReason::NoDevice,
-                        ),
-                        format!("metal: {err}"),
-                    )
-                }
-            })
-        },
-        check,
-    )
-}
-
-/// Without macOS there is no Metal backend to open.
-#[cfg(not(target_os = "macos"))]
+/// In-tree Metal is not compiled into `ojas-capi`; Metal lives in standalone
+/// `tessl` (`ojas-metal`) and may be registered via [`crate::ExternalDeviceProvider`].
 pub fn open_metal(mut check: impl FnMut() -> Result<(), String>) -> Result<(), String> {
     check()?;
     Err(crate::metal_requires_macos())
@@ -237,18 +203,5 @@ mod tests {
             detail: "0 devices".to_string(),
         };
         assert_eq!(err, crate::device_error("load", &no_device));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn open_reports_the_metal_device_name() {
-        let opened = open_metal(Budget::new(1 << 20), || Ok(()));
-        if let Some(backend) = ojas_test_support::skip::open_or_skip(
-            ojas_test_support::skip::Gpu::Metal,
-            "open_metal",
-            opened,
-        ) {
-            assert!(!backend.device_name().is_empty());
-        }
     }
 }

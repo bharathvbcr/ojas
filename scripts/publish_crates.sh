@@ -77,8 +77,6 @@ CRATES=(
   ojas-train
   ojas-infer
   ojas-model
-  tessl
-  ojas-metal
   ojas-cluster
   ojas-qwen35
   ojas-ml
@@ -91,7 +89,6 @@ EXCLUDED_CRATES=(
   --exclude ojas-oracle
   --exclude ojas-test-support
   --exclude xtask
-  --exclude numcheck
   --exclude gusset-example
 )
 

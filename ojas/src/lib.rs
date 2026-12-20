@@ -186,10 +186,6 @@ pub mod train {
 #[cfg(feature = "wgpu")]
 pub use ojas_wgpu as wgpu;
 
-/// Optional Apple Silicon Metal 4 backend (`metal` feature).
-#[cfg(feature = "metal")]
-pub use ojas_metal as metal;
-
 /// Optional HIP probe (`hip` feature).
 #[cfg(feature = "hip")]
 pub use ojas_hip as hip;
