@@ -99,7 +99,13 @@ pub enum Numerics {
 }
 
 /// How a backend handles IEEE-754 `f32` subnormal values under
-/// [`Numerics::Exact`].
+/// [`Numerics::Exact`], and in the kernelgen-generated ops under
+/// [`Numerics::Fast`] too.
+///
+/// A backend's declared mode covers its `ojas-kernelgen`-generated ops (the
+/// `ojas_gen_*` / `gen_*` kernels) in both numerics modes, not only its
+/// [`Numerics::Exact`] ops: a [`SubnormalMode::FlushToZero`] backend's
+/// generated ops flush in [`Numerics::Fast`] as well.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SubnormalMode {
     /// IEEE-754 subnormals are preserved (no FTZ / DAZ).
@@ -112,6 +118,12 @@ pub enum SubnormalMode {
     /// Example: Apple GPUs on Metal (`MetalBackend`), where FTZ is a hardware
     /// property that cannot be disabled by compiler flags, and portable WGSL
     /// (`WgpuBackend`), where the shading language permits FTZ.
+    ///
+    /// The kernelgen-generated MSL and WGSL ops do not rely on the hardware
+    /// for this: they flush every `f32` they load from or store to a device
+    /// buffer to the zero of the same sign explicitly, in both numerics
+    /// modes, so they flush the same way on an adapter that would keep
+    /// subnormals.
     #[default]
     FlushToZero,
 }
@@ -178,7 +190,9 @@ pub struct BackendCapabilities {
     /// (fail-closed) when omitted via [`Self::empty`] or [`Default::default`].
     pub supported_dtypes: &'static [DType],
     /// How this backend handles IEEE-754 `f32` subnormals under
-    /// [`Numerics::Exact`].
+    /// [`Numerics::Exact`]. Under [`SubnormalMode::FlushToZero`] the flush
+    /// also applies to the backend's Fast-tier kernelgen-generated ops
+    /// ([`Numerics::Fast`]); see [`SubnormalMode`].
     pub subnormals: SubnormalMode,
 }
 
