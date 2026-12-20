@@ -7347,11 +7347,13 @@ impl BackendModule for MetalBackend {
     ) -> Result<Tensor, OjasError> {
         self.refuse_non_exact("linear_quant_forward")?;
         const OP: &str = "linear_quant_forward";
-        ojas_core::shapes::linear_quant_forward_dims(
+        let dims = ojas_core::shapes::linear_quant_forward_dims(
             input, packed, scales, biases, scheme, rows, cols,
         )?;
         match scheme {
-            ojas_core::QuantScheme::Affine(spec) => {
+            ojas_core::QuantScheme::Affine(spec)
+                if spec.group_size() == ojas_core::AFFINE_GROUP_SIZE =>
+            {
                 let s = scales.ok_or_else(|| OjasError::Shape {
                     op: OP,
                     detail: "Affine scheme requires scales".to_string(),
@@ -7362,12 +7364,338 @@ impl BackendModule for MetalBackend {
                 })?;
                 self.linear_q_forward(input, packed, s, b, spec)
             }
-            other => Err(OjasError::Unsupported {
-                op: OP,
-                detail: format!(
-                    "MetalBackend does not yet implement {other:?} kernels (fail-closed; no CPU fallback)"
-                ),
-            }),
+            _ => {
+                let (scheme_tag, bits, group_size, sa, ba) = match scheme {
+                    ojas_core::QuantScheme::Affine(spec) => {
+                        let s = scales.ok_or_else(|| OjasError::Shape {
+                            op: OP,
+                            detail: "Affine scheme requires scales".to_string(),
+                        })?;
+                        let b = biases.ok_or_else(|| OjasError::Shape {
+                            op: OP,
+                            detail: "Affine scheme requires biases".to_string(),
+                        })?;
+                        let sa = self.arg(OP, s, DType::Bf16)?;
+                        let ba = self.arg(OP, b, DType::Bf16)?;
+                        (
+                            0u32,
+                            spec.bits().bits(),
+                            u32_dim(OP, spec.group_size())?,
+                            Some(sa),
+                            Some(ba),
+                        )
+                    }
+                    ojas_core::QuantScheme::GgufQ4K => (1u32, 4u32, 256u32, None, None),
+                    ojas_core::QuantScheme::GgufQ6K => (2u32, 6u32, 256u32, None, None),
+                    ojas_core::QuantScheme::Int8PerChannel => {
+                        let s = scales.ok_or_else(|| OjasError::Shape {
+                            op: OP,
+                            detail: "Int8PerChannel scheme requires scales".to_string(),
+                        })?;
+                        let sa = self.arg(OP, s, DType::F32)?;
+                        (3u32, 8u32, 0u32, Some(sa), None)
+                    }
+                };
+                let pa = self.arg(OP, packed, DType::U32)?;
+                for (name, arg) in [("packed", Some(pa)), ("scales", sa), ("biases", ba)] {
+                    if let Some(a) = arg {
+                        if a.off != 0 {
+                            return Err(OjasError::Unsupported {
+                                op: OP,
+                                detail: format!(
+                                    "{OP} binds quantised operands at offset 0; {name} window at byte {}",
+                                    a.off
+                                ),
+                            });
+                        }
+                    }
+                }
+                let input = self.widened(input)?;
+                let x = self.f32(OP, &input)?;
+                let rows_u32 = u32_dim(OP, dims.linear.rows)?;
+                let kin_u32 = u32_dim(OP, dims.cols)?;
+                let nout_u32 = u32_dim(OP, dims.rows)?;
+                u32_dim(OP, product(OP, &dims.linear.out_shape)?)?;
+                self.one(
+                    OP,
+                    &dims.linear.out_shape,
+                    0,
+                    Cmd::LinearQuantForward {
+                        x,
+                        packed: pa,
+                        scales: sa,
+                        biases: ba,
+                        scheme: scheme_tag,
+                        bits,
+                        group_size,
+                        rows: rows_u32,
+                        kin: kin_u32,
+                        nout: nout_u32,
+                    },
+                )
+            }
+        }
+    }
+
+    fn paged_kv_write(
+        &self,
+        cache_pool: &mut Tensor,
+        src: &Tensor,
+        slot_mapping: &Tensor,
+        block_size: usize,
+        page_dtype: ojas_core::KvPageDType,
+    ) -> Result<(), OjasError> {
+        self.refuse_non_exact("paged_kv_write")?;
+        const OP: &str = "paged_kv_write";
+        let dims = ojas_core::shapes::paged_kv_write_dims(
+            cache_pool,
+            src,
+            slot_mapping,
+            block_size,
+            page_dtype,
+        )?;
+        match page_dtype {
+            ojas_core::KvPageDType::F32 | ojas_core::KvPageDType::Bf16 => {
+                self.paged_kv_cache_write(cache_pool, src, slot_mapping)
+            }
+            ojas_core::KvPageDType::Q8 => {
+                let pa = self.arg(OP, cache_pool, DType::U32)?;
+                let sa = self.arg(OP, src, DType::F32)?;
+                let sma = self.arg(OP, slot_mapping, DType::U32)?;
+                self.unique(OP, cache_pool)?;
+                let total_slots = product(OP, &[dims.num_blocks, dims.block_size])?;
+                let mut _masked_slot_tensor: Option<Tensor> = None;
+                let mut effective_sma = sma;
+                let mut check_slots = true;
+                if let Ok(slots) = self.host_ids(OP, slot_mapping, sma) {
+                    if let Some(masked) = ojas_core::resolve_paged_kv_slots(OP, slots, total_slots)?
+                    {
+                        let host_masked = Tensor::from_u32(&masked, &[masked.len()], &self.budget)?;
+                        let uploaded = self.upload(&host_masked)?;
+                        effective_sma = self.arg(OP, &uploaded, DType::U32)?;
+                        _masked_slot_tensor = Some(uploaded);
+                        check_slots = false;
+                    }
+                }
+                let pool_last = u32_dim(OP, page_dtype.last_dim(dims.head_dim))?;
+                match self.link.call(Cmd::PagedKvWriteQ8 {
+                    pool: pa,
+                    src: sa,
+                    slot_mapping: effective_sma,
+                    num_tokens: u32_dim(OP, dims.num_tokens)?,
+                    kv_heads: u32_dim(OP, dims.kv_heads)?,
+                    head_dim: u32_dim(OP, dims.head_dim)?,
+                    pool_last,
+                    total_slots: u32_dim(OP, total_slots)?,
+                    check_slots,
+                })? {
+                    Reply::Done => Ok(()),
+                    other => Err(metal_err(format!("{OP}: device returned {other:?}"))),
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paged_kv_attention_forward(
+        &self,
+        q: &Tensor,
+        k_pool: &Tensor,
+        v_pool: &Tensor,
+        block_tables: &Tensor,
+        seq_lens: &Tensor,
+        block_size: usize,
+        page_dtype: ojas_core::KvPageDType,
+        window: Option<usize>,
+    ) -> Result<Tensor, OjasError> {
+        self.refuse_non_exact("paged_kv_attention_forward")?;
+        const OP: &str = "paged_kv_attention_forward";
+        let dims = ojas_core::shapes::paged_kv_attention_dims(
+            q,
+            k_pool,
+            v_pool,
+            block_tables,
+            seq_lens,
+            block_size,
+            page_dtype,
+            window,
+        )?;
+        let d = u32_dim(OP, dims.head_dim)?;
+        refuse_unsupported_metal_general_head_dim(BackendId::Metal, d)?;
+        let qa = self.f32(OP, q)?;
+        let bta = self.arg(OP, block_tables, DType::U32)?;
+        let sla = self.arg(OP, seq_lens, DType::U32)?;
+        let max_ctx = product(OP, &[dims.max_blocks_per_seq, dims.block_size])?;
+
+        let mut max_span = match dims.window {
+            Some(w) => max_ctx.min(w),
+            None => max_ctx,
+        };
+        if let (Ok(bt), Ok(sl)) = (
+            self.host_ids(OP, block_tables, bta),
+            self.host_ids(OP, seq_lens, sla),
+        ) {
+            let mut observed_span = 1usize;
+            for b in 0..dims.batch {
+                let ctx_len = sl[b] as usize;
+                if ctx_len < dims.tq || ctx_len > max_ctx {
+                    return Err(OjasError::OutOfRange {
+                        op: OP,
+                        detail: format!("invalid seq_len {ctx_len} for batch {b}"),
+                    });
+                }
+                let span_b = match dims.window {
+                    Some(w) => ctx_len.min(w),
+                    None => ctx_len,
+                };
+                observed_span = observed_span.max(span_b);
+                let first_q_pos = ctx_len - dims.tq;
+                let lo = match dims.window {
+                    Some(w) if first_q_pos + 1 > w => first_q_pos + 1 - w,
+                    _ => 0,
+                };
+                let first_blk = lo / dims.block_size;
+                let last_blk = (ctx_len - 1) / dims.block_size;
+                for lb in first_blk..=last_blk {
+                    let blk = bt[b * dims.max_blocks_per_seq + lb] as usize;
+                    if blk >= dims.num_blocks {
+                        return Err(OjasError::OutOfRange {
+                            op: OP,
+                            detail: format!("block {blk} >= {}", dims.num_blocks),
+                        });
+                    }
+                }
+            }
+            max_span = observed_span;
+        }
+
+        let window_u32 = match dims.window {
+            Some(w) => u32_dim(OP, w)?,
+            None => 0,
+        };
+
+        match page_dtype {
+            ojas_core::KvPageDType::F32 | ojas_core::KvPageDType::Bf16 => {
+                let kv_dtype = KvDtype::from_dtype(OP, k_pool.dtype())?;
+                let ka = self.arg(OP, k_pool, k_pool.dtype())?;
+                let va = self.arg(OP, v_pool, v_pool.dtype())?;
+                let total_q = product(OP, &[dims.batch, dims.tq])?;
+                let mut qo_vec = Vec::with_capacity(dims.batch + 1);
+                for b in 0..=dims.batch {
+                    qo_vec.push(u32_dim(OP, b * dims.tq)?);
+                }
+                let host_qo = Tensor::from_u32(&qo_vec, &[qo_vec.len()], &self.budget)?;
+                let dev_qo = self.upload(&host_qo)?;
+                let qoa = self.arg(OP, &dev_qo, DType::U32)?;
+                let rows = product(OP, &[total_q, dims.heads])?;
+                u32_dim(OP, rows)?;
+                let splits = cached_attn_splits(rows, max_span);
+                let part = if splits > 1 {
+                    cached_attention_partial_elems(rows, splits, dims.head_dim)
+                        .ok_or_else(|| overflow(OP))?
+                } else {
+                    0
+                };
+                self.one(
+                    OP,
+                    q.shape(),
+                    part,
+                    Cmd::PagedAttn {
+                        q: qa,
+                        k_pool: ka,
+                        v_pool: va,
+                        block_tables: bta,
+                        context_lens: sla,
+                        query_offsets: qoa,
+                        kv_dtype,
+                        total_q: u32_dim(OP, total_q)?,
+                        num_seqs: u32_dim(OP, dims.batch)?,
+                        max_blocks_per_seq: u32_dim(OP, dims.max_blocks_per_seq)?,
+                        num_blocks: u32_dim(OP, dims.num_blocks)?,
+                        block_size: u32_dim(OP, dims.block_size)?,
+                        heads: u32_dim(OP, dims.heads)?,
+                        kv_heads: u32_dim(OP, dims.kv_heads)?,
+                        d,
+                        window: window_u32,
+                        splits: u32_dim(OP, splits)?,
+                    },
+                )
+            }
+            ojas_core::KvPageDType::Q8 => {
+                let ka = self.arg(OP, k_pool, DType::U32)?;
+                let va = self.arg(OP, v_pool, DType::U32)?;
+                let pool_last = u32_dim(OP, page_dtype.last_dim(dims.head_dim))?;
+                let total_rows = product(OP, &[dims.batch, dims.tq, dims.heads])?;
+                u32_dim(OP, total_rows)?;
+                self.one(
+                    OP,
+                    q.shape(),
+                    0,
+                    Cmd::PagedKvAttnQ8 {
+                        q: qa,
+                        k_pool: ka,
+                        v_pool: va,
+                        block_tables: bta,
+                        seq_lens: sla,
+                        batch: u32_dim(OP, dims.batch)?,
+                        tq: u32_dim(OP, dims.tq)?,
+                        heads: u32_dim(OP, dims.heads)?,
+                        kv_heads: u32_dim(OP, dims.kv_heads)?,
+                        head_dim: d,
+                        block_size: u32_dim(OP, dims.block_size)?,
+                        max_blocks: u32_dim(OP, dims.max_blocks_per_seq)?,
+                        num_blocks: u32_dim(OP, dims.num_blocks)?,
+                        pool_last,
+                        window: window_u32,
+                    },
+                )
+            }
+        }
+    }
+
+    fn paged_kv_copy_blocks(
+        &self,
+        cache_pool: &mut Tensor,
+        block_mapping: &Tensor,
+    ) -> Result<(), OjasError> {
+        self.refuse_non_exact("paged_kv_copy_blocks")?;
+        const OP: &str = "paged_kv_copy_blocks";
+        let dims = ojas_core::shapes::paged_kv_copy_blocks_dims(cache_pool, block_mapping)?;
+        let pool_dtype = KvDtype::from_dtype(OP, cache_pool.dtype())?;
+        let pa = self.arg(OP, cache_pool, cache_pool.dtype())?;
+        let bma = self.arg(OP, block_mapping, DType::U32)?;
+        self.unique(OP, cache_pool)?;
+        let mut check_blocks = true;
+        if let Ok(bm) = self.host_ids(OP, block_mapping, bma) {
+            for p in 0..dims.num_pairs {
+                let src_blk = bm[p * 2] as usize;
+                let dst_blk = bm[p * 2 + 1] as usize;
+                if src_blk >= dims.num_blocks || dst_blk >= dims.num_blocks {
+                    return Err(OjasError::OutOfRange {
+                        op: OP,
+                        detail: format!(
+                            "block_mapping pair {p}: ({src_blk}, {dst_blk}) >= num_blocks {}",
+                            dims.num_blocks
+                        ),
+                    });
+                }
+            }
+            check_blocks = false;
+        }
+        let block_elems = product(OP, &[dims.block_size, dims.kv_heads, dims.head_dim])?;
+        let total = product(OP, &[dims.num_pairs, block_elems])?;
+        u32_dim(OP, total)?;
+        match self.link.call(Cmd::PagedKvCopyBlocks {
+            pool: pa,
+            block_mapping: bma,
+            pool_dtype,
+            num_pairs: u32_dim(OP, dims.num_pairs)?,
+            block_elems: u32_dim(OP, block_elems)?,
+            num_blocks: u32_dim(OP, dims.num_blocks)?,
+            check_blocks,
+        })? {
+            Reply::Done => Ok(()),
+            other => Err(metal_err(format!("{OP}: device returned {other:?}"))),
         }
     }
 
@@ -11492,5 +11820,350 @@ mod policy_tests {
         assert_eq!(cached_attn_dtypes, vec![KvDtype::Bf16, KvDtype::Fp8E4M3]);
         assert!(saw_paged_write, "expected Cmd::PagedKvWrite");
         assert!(saw_paged_attn, "expected Cmd::PagedAttn");
+    }
+
+    fn mock_backend() -> (MetalBackend, std::sync::mpsc::Receiver<crate::link::Msg>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let budget = Budget::new(64 * 1024 * 1024);
+        let waits = Arc::new(crate::link::Waits::default());
+        let cancel = Arc::new(crate::link::CancelState::default());
+        let device = crate::link::DeviceInfo {
+            name: "stub-metal".to_string(),
+            tensorops: true,
+        };
+        let link = Arc::new(Link::new(tx, device, waits, budget.cap_bytes(), cancel));
+        let b = MetalBackend {
+            link,
+            budget,
+            policy: ExecutionPolicy::new(
+                Numerics::Fast,
+                false,
+                Conv2dTensorOps::Off,
+                AttentionPrecision::F32,
+            ),
+        };
+        (b, rx)
+    }
+
+    #[test]
+    fn unified_paged_kv_ops_dispatch_natively_without_host_download() {
+        let (b, rx) = mock_backend();
+        let responder = std::thread::spawn(move || {
+            let mut write_dtypes = Vec::new();
+            let mut saw_write_q8 = false;
+            let mut attn_dtypes = Vec::new();
+            let mut saw_attn_q8 = false;
+            let mut copy_dtypes = Vec::new();
+            let mut next_id = 400u64;
+            while let Ok(msg) = rx.recv() {
+                match msg.cmd {
+                    Cmd::Read { .. } => {
+                        panic!("unified paged-KV ops must not fall back to host Cmd::Read")
+                    }
+                    Cmd::Upload { src } => {
+                        next_id += 1;
+                        let reply = msg.reply.expect("Upload expects a reply");
+                        reply
+                            .send(Ok(Reply::Bufs(vec![crate::link::NewBuf {
+                                id: next_id,
+                                bytes: src.shape().iter().product::<usize>() * 4,
+                            }])))
+                            .unwrap();
+                    }
+                    Cmd::PagedKvWrite { pool_dtype, .. } => {
+                        write_dtypes.push(pool_dtype);
+                        if let Some(reply) = msg.reply {
+                            reply.send(Ok(Reply::Done)).unwrap();
+                        }
+                    }
+                    Cmd::PagedKvWriteQ8 { .. } => {
+                        saw_write_q8 = true;
+                        if let Some(reply) = msg.reply {
+                            reply.send(Ok(Reply::Done)).unwrap();
+                        }
+                    }
+                    Cmd::PagedAttn { kv_dtype, .. } => {
+                        attn_dtypes.push(kv_dtype);
+                        next_id += 1;
+                        let reply = msg.reply.expect("PagedAttn expects a reply");
+                        reply
+                            .send(Ok(Reply::Bufs(vec![crate::link::NewBuf {
+                                id: next_id,
+                                bytes: 2 * 2 * 4 * 16 * 4,
+                            }])))
+                            .unwrap();
+                    }
+                    Cmd::PagedKvAttnQ8 { .. } => {
+                        saw_attn_q8 = true;
+                        next_id += 1;
+                        let reply = msg.reply.expect("PagedKvAttnQ8 expects a reply");
+                        reply
+                            .send(Ok(Reply::Bufs(vec![crate::link::NewBuf {
+                                id: next_id,
+                                bytes: 2 * 2 * 4 * 16 * 4,
+                            }])))
+                            .unwrap();
+                    }
+                    Cmd::PagedKvCopyBlocks { pool_dtype, .. } => {
+                        copy_dtypes.push(pool_dtype);
+                        if let Some(reply) = msg.reply {
+                            reply.send(Ok(Reply::Done)).unwrap();
+                        }
+                    }
+                    _ => {
+                        if let Some(reply) = msg.reply {
+                            let _ = reply.send(Ok(Reply::Done));
+                        }
+                    }
+                }
+            }
+            (
+                write_dtypes,
+                saw_write_q8,
+                attn_dtypes,
+                saw_attn_q8,
+                copy_dtypes,
+            )
+        });
+
+        let src = device_tensor(&b, 1, &[4, 2, 16], DType::F32);
+        let slots = device_tensor(&b, 2, &[4], DType::U32);
+        let q = device_tensor(&b, 3, &[2, 2, 4, 16], DType::F32);
+        let bt = device_tensor(&b, 4, &[2, 2], DType::U32);
+        let sl = device_tensor(&b, 5, &[2], DType::U32);
+        let bm = device_tensor(&b, 6, &[2, 2], DType::U32);
+
+        for (i, page_dtype) in [
+            ojas_core::KvPageDType::F32,
+            ojas_core::KvPageDType::Bf16,
+            ojas_core::KvPageDType::Q8,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let base = 100 + (i as u64) * 10;
+            let last = page_dtype.last_dim(16);
+            let mut k_pool = device_tensor(&b, base, &[4, 4, 2, last], page_dtype.tensor_dtype());
+            let v_pool = device_tensor(&b, base + 1, &[4, 4, 2, last], page_dtype.tensor_dtype());
+            b.paged_kv_write(&mut k_pool, &src, &slots, 4, page_dtype)
+                .unwrap();
+            let out = b
+                .paged_kv_attention_forward(&q, &k_pool, &v_pool, &bt, &sl, 4, page_dtype, Some(8))
+                .unwrap();
+            assert_eq!(out.shape(), &[2, 2, 4, 16]);
+            drop(out);
+            drop(v_pool);
+            drop(k_pool);
+        }
+
+        for (i, dt) in [DType::F32, DType::Bf16, DType::Fp8E4M3]
+            .into_iter()
+            .enumerate()
+        {
+            let mut pool = device_tensor(&b, 200 + i as u64, &[4, 4, 2, 16], dt);
+            b.paged_kv_copy_blocks(&mut pool, &bm).unwrap();
+            drop(pool);
+        }
+
+        drop(bm);
+        drop(sl);
+        drop(bt);
+        drop(q);
+        drop(slots);
+        drop(src);
+        drop(b);
+
+        let (write_dtypes, saw_write_q8, attn_dtypes, saw_attn_q8, copy_dtypes) =
+            responder.join().unwrap();
+        assert_eq!(write_dtypes, vec![KvDtype::F32, KvDtype::Bf16]);
+        assert!(saw_write_q8, "expected Cmd::PagedKvWriteQ8");
+        assert_eq!(attn_dtypes, vec![KvDtype::F32, KvDtype::Bf16]);
+        assert!(saw_attn_q8, "expected Cmd::PagedKvAttnQ8");
+        assert_eq!(
+            copy_dtypes,
+            vec![KvDtype::F32, KvDtype::Bf16, KvDtype::Fp8E4M3]
+        );
+    }
+
+    #[test]
+    fn unified_linear_quant_forward_dispatches_natively_for_all_schemes() {
+        let (b, rx) = mock_backend();
+        let responder = std::thread::spawn(move || {
+            let mut saw_linear_q = false;
+            let mut unified_schemes = Vec::new();
+            let mut next_id = 600u64;
+            while let Ok(msg) = rx.recv() {
+                match msg.cmd {
+                    Cmd::Read { .. } => {
+                        panic!("linear_quant_forward must not fall back to host Cmd::Read")
+                    }
+                    Cmd::LinearQForward { .. } => {
+                        saw_linear_q = true;
+                        next_id += 1;
+                        let reply = msg.reply.expect("LinearQForward expects a reply");
+                        reply
+                            .send(Ok(Reply::Bufs(vec![crate::link::NewBuf {
+                                id: next_id,
+                                bytes: 4 * 8 * 4,
+                            }])))
+                            .unwrap();
+                    }
+                    Cmd::LinearQuantForward {
+                        scheme,
+                        bits,
+                        group_size,
+                        ..
+                    } => {
+                        unified_schemes.push((scheme, bits, group_size));
+                        next_id += 1;
+                        let reply = msg.reply.expect("LinearQuantForward expects a reply");
+                        reply
+                            .send(Ok(Reply::Bufs(vec![crate::link::NewBuf {
+                                id: next_id,
+                                bytes: 4 * 8 * 4,
+                            }])))
+                            .unwrap();
+                    }
+                    _ => {
+                        if let Some(reply) = msg.reply {
+                            let _ = reply.send(Ok(Reply::Done));
+                        }
+                    }
+                }
+            }
+            (saw_linear_q, unified_schemes)
+        });
+
+        let m = 4usize;
+        let rows = 8usize;
+        let cols = 256usize;
+        let x = device_tensor(&b, 1, &[m, cols], DType::F32);
+
+        // Affine(4, 64) -> LinearQForward
+        let p64 = device_tensor(&b, 10, &[rows, cols / 8], DType::U32);
+        let s64 = device_tensor(&b, 11, &[rows, cols / 64], DType::Bf16);
+        let b64 = device_tensor(&b, 12, &[rows, cols / 64], DType::Bf16);
+        let y64 = b
+            .linear_quant_forward(
+                &x,
+                &p64,
+                Some(&s64),
+                Some(&b64),
+                ojas_core::QuantScheme::Affine(ojas_core::AffineSpec::new(4, 64).unwrap()),
+                rows,
+                cols,
+            )
+            .unwrap();
+        assert_eq!(y64.shape(), &[m, rows]);
+
+        // Affine(4, 32) -> LinearQuantForward (scheme 0, bits 4, gs 32)
+        let s32 = device_tensor(&b, 21, &[rows, cols / 32], DType::Bf16);
+        let b32 = device_tensor(&b, 22, &[rows, cols / 32], DType::Bf16);
+        let y32 = b
+            .linear_quant_forward(
+                &x,
+                &p64,
+                Some(&s32),
+                Some(&b32),
+                ojas_core::QuantScheme::Affine(ojas_core::AffineSpec::new(4, 32).unwrap()),
+                rows,
+                cols,
+            )
+            .unwrap();
+        assert_eq!(y32.shape(), &[m, rows]);
+
+        // Affine(8, 128) -> LinearQuantForward (scheme 0, bits 8, gs 128)
+        let p8 = device_tensor(&b, 30, &[rows, cols / 4], DType::U32);
+        let s128 = device_tensor(&b, 31, &[rows, cols / 128], DType::Bf16);
+        let b128 = device_tensor(&b, 32, &[rows, cols / 128], DType::Bf16);
+        let y128 = b
+            .linear_quant_forward(
+                &x,
+                &p8,
+                Some(&s128),
+                Some(&b128),
+                ojas_core::QuantScheme::Affine(ojas_core::AffineSpec::new(8, 128).unwrap()),
+                rows,
+                cols,
+            )
+            .unwrap();
+        assert_eq!(y128.shape(), &[m, rows]);
+
+        // GgufQ4K -> LinearQuantForward (scheme 1)
+        let pq4k = device_tensor(&b, 40, &[rows, 144 / 4], DType::U32);
+        let yq4k = b
+            .linear_quant_forward(
+                &x,
+                &pq4k,
+                None,
+                None,
+                ojas_core::QuantScheme::GgufQ4K,
+                rows,
+                cols,
+            )
+            .unwrap();
+        assert_eq!(yq4k.shape(), &[m, rows]);
+
+        // GgufQ6K -> LinearQuantForward (scheme 2)
+        let pq6k = device_tensor(&b, 50, &[rows, 210usize.div_ceil(4)], DType::U32);
+        let yq6k = b
+            .linear_quant_forward(
+                &x,
+                &pq6k,
+                None,
+                None,
+                ojas_core::QuantScheme::GgufQ6K,
+                rows,
+                cols,
+            )
+            .unwrap();
+        assert_eq!(yq6k.shape(), &[m, rows]);
+
+        // Int8PerChannel -> LinearQuantForward (scheme 3)
+        let pi8 = device_tensor(&b, 60, &[rows, cols / 4], DType::U32);
+        let si8 = device_tensor(&b, 61, &[rows], DType::F32);
+        let yi8 = b
+            .linear_quant_forward(
+                &x,
+                &pi8,
+                Some(&si8),
+                None,
+                ojas_core::QuantScheme::Int8PerChannel,
+                rows,
+                cols,
+            )
+            .unwrap();
+        assert_eq!(yi8.shape(), &[m, rows]);
+
+        drop(yi8);
+        drop(si8);
+        drop(pi8);
+        drop(yq6k);
+        drop(pq6k);
+        drop(yq4k);
+        drop(pq4k);
+        drop(y128);
+        drop(b128);
+        drop(s128);
+        drop(p8);
+        drop(y32);
+        drop(b32);
+        drop(s32);
+        drop(y64);
+        drop(b64);
+        drop(s64);
+        drop(p64);
+        drop(x);
+        drop(b);
+
+        let (saw_linear_q, unified_schemes) = responder.join().unwrap();
+        assert!(
+            saw_linear_q,
+            "expected Affine(g=64) to route to Cmd::LinearQForward"
+        );
+        assert_eq!(
+            unified_schemes,
+            vec![(0, 4, 32), (0, 8, 128), (1, 4, 256), (2, 6, 256), (3, 8, 0),]
+        );
     }
 }

@@ -2760,6 +2760,24 @@ impl Worker {
                 [rows, kin, nout],
                 exact,
             ),
+            Cmd::LinearQuantForward {
+                x,
+                packed,
+                scales,
+                biases,
+                scheme,
+                bits,
+                group_size,
+                rows,
+                kin,
+                nout,
+            } => self.linear_quant_forward(
+                x,
+                packed,
+                scales,
+                biases,
+                [scheme, bits, group_size, rows, kin, nout],
+            ),
             Cmd::Silu { x } => self.silu(x, None),
             Cmd::SiluBwd { x, gy } => self.silu(x, Some(gy)),
             Cmd::Swiglu { gate, up } => self.swiglu(gate, up, None),
@@ -2863,6 +2881,67 @@ impl Worker {
                 row,
                 total_slots,
                 check_slots,
+            ),
+            Cmd::PagedKvWriteQ8 {
+                pool,
+                src,
+                slot_mapping,
+                num_tokens,
+                kv_heads,
+                head_dim,
+                pool_last,
+                total_slots,
+                check_slots,
+            } => self.paged_kv_write_q8(
+                pool,
+                src,
+                slot_mapping,
+                [num_tokens, kv_heads, head_dim, pool_last, total_slots],
+                check_slots,
+            ),
+            Cmd::PagedKvAttnQ8 {
+                q,
+                k_pool,
+                v_pool,
+                block_tables,
+                seq_lens,
+                batch,
+                tq,
+                heads,
+                kv_heads,
+                head_dim,
+                block_size,
+                max_blocks,
+                num_blocks,
+                pool_last,
+                window,
+            } => self.paged_kv_attn_q8(
+                q,
+                k_pool,
+                v_pool,
+                block_tables,
+                seq_lens,
+                [
+                    batch, tq, heads, kv_heads, head_dim, block_size, max_blocks, num_blocks,
+                    pool_last, window,
+                ],
+            ),
+            Cmd::PagedKvCopyBlocks {
+                pool,
+                block_mapping,
+                pool_dtype,
+                num_pairs,
+                block_elems,
+                num_blocks,
+                check_blocks,
+            } => self.paged_kv_copy_blocks(
+                pool,
+                block_mapping,
+                pool_dtype,
+                num_pairs,
+                block_elems,
+                num_blocks,
+                check_blocks,
             ),
             Cmd::PagedAttn {
                 q,
@@ -7184,6 +7263,95 @@ impl Worker {
         Ok(self.keep(vec![y]))
     }
 
+    fn linear_quant_forward(
+        &mut self,
+        x: Arg,
+        packed: Arg,
+        scales: Option<Arg>,
+        biases: Option<Arg>,
+        [scheme, bits, group_size, rows, kin, nout]: [u32; 6],
+    ) -> Res<Reply> {
+        const OP: &str = "linear_quant_forward";
+        let (rows_n, nout_n) = (rows as usize, nout as usize);
+        let xv = self.view(x)?;
+        if packed.off != 0 {
+            return Err(OjasError::Unsupported {
+                op: OP,
+                detail: format!(
+                    "{OP} binds packed weights at offset 0; got byte offset {}",
+                    packed.off
+                ),
+            });
+        }
+        let packed_b = self
+            .bufs
+            .get(&packed.id)
+            .ok_or_else(|| metal_err(format!("unknown device buffer {}", packed.id)))?
+            .clone();
+        let scales_b = match scales {
+            Some(a) => {
+                if a.off != 0 {
+                    return Err(OjasError::Unsupported {
+                        op: OP,
+                        detail: format!("{OP} binds scales at offset 0; got byte offset {}", a.off),
+                    });
+                }
+                self.bufs
+                    .get(&a.id)
+                    .ok_or_else(|| metal_err(format!("unknown device buffer {}", a.id)))?
+                    .clone()
+            }
+            None => packed_b.clone(),
+        };
+        let biases_b = match biases {
+            Some(a) => {
+                if a.off != 0 {
+                    return Err(OjasError::Unsupported {
+                        op: OP,
+                        detail: format!("{OP} binds biases at offset 0; got byte offset {}", a.off),
+                    });
+                }
+                self.bufs
+                    .get(&a.id)
+                    .ok_or_else(|| metal_err(format!("unknown device buffer {}", a.id)))?
+                    .clone()
+            }
+            None => packed_b.clone(),
+        };
+        let y_elems = rows_n
+            .checked_mul(nout_n)
+            .ok_or_else(|| metal_err(format!("{OP}: output size overflows")))?;
+        let y = self.fresh(y_elems)?;
+        let st = self.status(OP)?;
+        self.check(&st, &xv, ST_IN)?;
+        let bind_args = |b: &mut Binder<'_>| {
+            bind(b, &xv, 0);
+            set_gpu_buf_offset(b, &packed_b, 0, 1);
+            set_gpu_buf_offset(b, &scales_b, 0, 2);
+            set_gpu_buf_offset(b, &biases_b, 0, 3);
+            bind(b, &y, 4);
+            set_u32(b, rows, 5);
+            set_u32(b, kin, 6);
+            set_u32(b, nout, 7);
+            set_u32(b, scheme, 8);
+            set_u32(b, bits, 9);
+            set_u32(b, group_size, 10);
+            bind_st(b, &st, 11);
+        };
+        if rows_n <= 4 {
+            self.ktg("ojas_linear_quant_gemv", nout_n, rows_n, 32, bind_args)?;
+        } else {
+            self.ktg(
+                "ojas_linear_quant_tiled",
+                nout_n.div_ceil(32),
+                rows_n.div_ceil(32),
+                256,
+                bind_args,
+            )?;
+        }
+        Ok(self.keep(vec![y]))
+    }
+
     fn linear_q_backward_input(
         &mut self,
         x: Arg,
@@ -8728,6 +8896,151 @@ impl Worker {
             })?;
         }
         Ok(self.keep(vec![out]))
+    }
+
+    fn paged_kv_write_q8(
+        &mut self,
+        pool: Arg,
+        src: Arg,
+        slot_mapping: Arg,
+        [num_tokens, kv_heads, head_dim, pool_last, total_slots]: [u32; 5],
+        check_slots: bool,
+    ) -> Res<Reply> {
+        const OP: &str = "paged_kv_write";
+        self.writable(OP, pool)?;
+        let pv = self.view(pool)?;
+        let sv = self.view(src)?;
+        let smv = self.view(slot_mapping)?;
+        let total_rows = (num_tokens as usize)
+            .checked_mul(kv_heads as usize)
+            .ok_or_else(|| metal_err(format!("{OP}: total_rows overflows")))?;
+        let pool_first = u32_of(pv.off / 4)?;
+        let src_first = u32_of(sv.off / 4)?;
+        let st = self.status(OP)?;
+        self.check(&st, &sv, ST_IN)?;
+        if check_slots {
+            self.k1(
+                "tessl_paged_kv_check",
+                smv.n.div_ceil(CHECK_PER_THREAD),
+                |b| {
+                    bind(b, &smv, 0);
+                    bind_st(b, &st, 1);
+                    set_u32(b, num_tokens, 2);
+                    set_u32(b, total_slots, 3);
+                },
+            )?;
+        }
+        self.k1("ojas_paged_kv_write_q8", total_rows, |b| {
+            set_gpu_buf_offset(b, &sv.buf, 0, 0);
+            bind(b, &smv, 1);
+            set_gpu_buf_offset(b, &pv.buf, 0, 2);
+            bind_st(b, &st, 3);
+            set_u32(b, num_tokens, 4);
+            set_u32(b, kv_heads, 5);
+            set_u32(b, head_dim, 6);
+            set_u32(b, pool_last, 7);
+            set_u32(b, total_slots, 8);
+            set_u32(b, pool_first, 9);
+            set_u32(b, src_first, 10);
+        })?;
+        Ok(Reply::Done)
+    }
+
+    fn paged_kv_attn_q8(
+        &mut self,
+        q: Arg,
+        k_pool: Arg,
+        v_pool: Arg,
+        block_tables: Arg,
+        seq_lens: Arg,
+        dims: [u32; 10],
+    ) -> Res<Reply> {
+        const OP: &str = "paged_kv_attention_forward";
+        let [batch, tq, heads, kv_heads, head_dim, block_size, max_blocks, num_blocks, pool_last, window] =
+            dims;
+        if head_dim > ATTN_MAX_GENERAL_HEAD_DIM {
+            return Err(OjasError::UnsupportedHeadDim {
+                head_dim,
+                limit: ATTN_MAX_GENERAL_HEAD_DIM,
+            });
+        }
+        let scale = sdpa_scale(head_dim)?;
+        let qv = self.view(q)?;
+        let kv = self.view(k_pool)?;
+        let vv = self.view(v_pool)?;
+        let btv = self.view(block_tables)?;
+        let slv = self.view(seq_lens)?;
+        let out = self.fresh(qv.n)?;
+        let st = self.status(OP)?;
+        let total_rows = (batch as usize)
+            .checked_mul(tq as usize)
+            .and_then(|v| v.checked_mul(heads as usize))
+            .ok_or_else(|| metal_err(format!("{OP}: total_rows overflows")))?;
+        let k_first = u32_of(kv.off / 4)?;
+        let v_first = u32_of(vv.off / 4)?;
+        self.ktg("ojas_paged_kv_attn_q8", total_rows, 1, 32, |b| {
+            bind(b, &qv, 0);
+            set_gpu_buf_offset(b, &kv.buf, 0, 1);
+            set_gpu_buf_offset(b, &vv.buf, 0, 2);
+            bind(b, &btv, 3);
+            bind(b, &slv, 4);
+            bind(b, &out, 5);
+            bind_st(b, &st, 6);
+            set_u32(b, batch, 7);
+            set_u32(b, tq, 8);
+            set_u32(b, heads, 9);
+            set_u32(b, kv_heads, 10);
+            set_u32(b, head_dim, 11);
+            set_u32(b, block_size, 12);
+            set_u32(b, max_blocks, 13);
+            set_u32(b, num_blocks, 14);
+            set_u32(b, pool_last, 15);
+            set_u32(b, window, 16);
+            set_f32(b, scale, 17);
+            set_u32(b, k_first, 18);
+            set_u32(b, v_first, 19);
+        })?;
+        Ok(self.keep(vec![out]))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paged_kv_copy_blocks(
+        &mut self,
+        pool: Arg,
+        block_mapping: Arg,
+        pool_dtype: KvDtype,
+        num_pairs: u32,
+        block_elems: u32,
+        num_blocks: u32,
+        check_blocks: bool,
+    ) -> Res<Reply> {
+        const OP: &str = "paged_kv_copy_blocks";
+        self.writable(OP, pool)?;
+        let pv = self.typed_view(pool, pool_dtype)?;
+        let bmv = self.view(block_mapping)?;
+        let pool_first = u32_of(pv.first)?;
+        let total = (num_pairs as usize)
+            .checked_mul(block_elems as usize)
+            .ok_or_else(|| metal_err(format!("{OP}: total elements overflows")))?;
+        let st = self.status(OP)?;
+        if check_blocks {
+            self.k1("ojas_paged_kv_copy_blocks_check", num_pairs as usize, |b| {
+                bind(b, &bmv, 0);
+                bind_st(b, &st, 1);
+                set_u32(b, num_pairs, 2);
+                set_u32(b, num_blocks, 3);
+            })?;
+        }
+        self.k1("ojas_paged_kv_copy_blocks", total, |b| {
+            set_gpu_buf_offset(b, &pv.buf, pv.base, 0);
+            bind(b, &bmv, 1);
+            bind_st(b, &st, 2);
+            set_u32(b, num_pairs, 3);
+            set_u32(b, block_elems, 4);
+            set_u32(b, pool_dtype.tag(), 5);
+            set_u32(b, pool_first, 6);
+        })?;
+        Ok(Reply::Done)
     }
 
     /// `ojas_acc_check` decides (inputs and every sum finite), then

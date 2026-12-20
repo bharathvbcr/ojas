@@ -2164,6 +2164,61 @@ pub(crate) enum Cmd {
         nout: u32,
         exact: bool,
     },
+    /// Unified fused quantized linear forward (`Affine` g=32/64/128, `GgufQ4K`,
+    /// `GgufQ6K`, `Int8PerChannel`): `y = x @ dequant(W)^T`.
+    LinearQuantForward {
+        x: Arg,
+        packed: Arg,
+        scales: Option<Arg>,
+        biases: Option<Arg>,
+        scheme: u32,
+        bits: u32,
+        group_size: u32,
+        rows: u32,
+        kin: u32,
+        nout: u32,
+    },
+    /// Unified paged-KV write for `KvPageDType::Q8`: quantizes `F32 [N, Hkv, D]`
+    /// into `U32 [num_blocks, block_size, Hkv, 1 + ceil(D/4)]` in place.
+    PagedKvWriteQ8 {
+        pool: Arg,
+        src: Arg,
+        slot_mapping: Arg,
+        num_tokens: u32,
+        kv_heads: u32,
+        head_dim: u32,
+        pool_last: u32,
+        total_slots: u32,
+        check_slots: bool,
+    },
+    /// Unified paged-KV attention over `KvPageDType::Q8` pages.
+    PagedKvAttnQ8 {
+        q: Arg,
+        k_pool: Arg,
+        v_pool: Arg,
+        block_tables: Arg,
+        seq_lens: Arg,
+        batch: u32,
+        tq: u32,
+        heads: u32,
+        kv_heads: u32,
+        head_dim: u32,
+        block_size: u32,
+        max_blocks: u32,
+        num_blocks: u32,
+        pool_last: u32,
+        window: u32,
+    },
+    /// Copy physical blocks inside a paged KV pool according to `block_mapping[num_pairs, 2]`.
+    PagedKvCopyBlocks {
+        pool: Arg,
+        block_mapping: Arg,
+        pool_dtype: KvDtype,
+        num_pairs: u32,
+        block_elems: u32,
+        num_blocks: u32,
+        check_blocks: bool,
+    },
 }
 
 #[derive(Debug)]
