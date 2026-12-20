@@ -23,7 +23,7 @@ in `go/`.
 | `ojas-model`, `ojas-train`, `ojas-infer` | The nanolab GPT, its trainer and recipes (`ojas-train` re-exports the `StepProvider` contract that `ojas-core/src/step.rs` defines), and decoding (`CpuGpt` on the CPU, `DeviceDecoder` on any `Backend`) |
 | `ojas-capi`, `ojas-gusset-engine` | The in-process C/Go surface; the static library cgo links |
 | `ojas-qwen35` | Host-neutral Qwen3.5 route: config reader, tensor names, optimizer groups, state-directory format (no step; Metal training is the Tape via `TapeStepProvider`) |
-| `ojas-cluster` | Scaling-law e-means and Lloyd's k-means on CPU SIMD/Accelerate; `ClusterDevice::Metal` refuses here and is provided by `ojas-cluster-metal` in the tessl repository |
+| `ojas-cluster` | Scaling-law e-means and Lloyd's k-means on CPU SIMD/Accelerate; `ClusterDevice::Metal` opens only through a provider registered in `ojas_cluster::provider` (`ojas-cluster-metal` in the tessl repository) and refuses with `Unsupported` when none is registered |
 | `ffi/gusset` (`gusset`, `gusset-example`) | In-process Rust-to-Go FFI runtime contract (panic firewall, bounded concurrency, deadlines, poisoned handles, ABI verification, allocator accounting) |
 
 Direction & Modular Extensions: ojas is the universal, training-first framework.

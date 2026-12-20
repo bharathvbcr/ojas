@@ -11,9 +11,9 @@
 //! When no provider is registered for a reserved device code, session creation
 //! continues to refuse it with its built-in refusal error.
 
-use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::{Arc, LazyLock};
 
+use ojas_core::registry::{ProviderRegistry, RegistryError};
 use ojas_core::{Backend, Budget};
 use ojas_device::{Device, DeviceError, MemoryArchitecture, MemoryProbe, MemoryReport};
 
@@ -82,8 +82,8 @@ pub trait ExternalDeviceProvider: Send + Sync {
     }
 }
 
-static PROVIDERS: LazyLock<RwLock<HashMap<u32, Arc<dyn ExternalDeviceProvider>>>> =
-    LazyLock::new(|| RwLock::new(HashMap::new()));
+static PROVIDERS: LazyLock<ProviderRegistry<u32, dyn ExternalDeviceProvider>> =
+    LazyLock::new(ProviderRegistry::new);
 
 /// Device codes that may be satisfied by an external provider.
 fn is_external_device_code(device_code: u32) -> bool {
@@ -104,14 +104,13 @@ pub fn register_external_device_provider(
             "external device provider: device {device_code} is not a reserved external device code"
         ));
     }
-    let mut map = PROVIDERS.write().unwrap_or_else(|e| e.into_inner());
-    if map.contains_key(&device_code) {
-        return Err(format!(
-            "external device provider: device {device_code} already has a registered provider"
-        ));
-    }
-    map.insert(device_code, provider);
-    Ok(())
+    PROVIDERS
+        .register(device_code, provider)
+        .map_err(|RegistryError::AlreadyRegistered| {
+            format!(
+                "external device provider: device {device_code} already has a registered provider"
+            )
+        })
 }
 
 /// Remove and return any registered [`ExternalDeviceProvider`] for
@@ -119,20 +118,17 @@ pub fn register_external_device_provider(
 pub fn unregister_external_device_provider(
     device_code: u32,
 ) -> Option<Arc<dyn ExternalDeviceProvider>> {
-    let mut map = PROVIDERS.write().unwrap_or_else(|e| e.into_inner());
-    map.remove(&device_code)
+    PROVIDERS.unregister(device_code)
 }
 
 /// Look up the registered provider for `device_code`, if any.
 pub(crate) fn external_provider(device_code: u32) -> Option<Arc<dyn ExternalDeviceProvider>> {
-    let map = PROVIDERS.read().unwrap_or_else(|e| e.into_inner());
-    map.get(&device_code).cloned()
+    PROVIDERS.get(device_code)
 }
 
 /// Whether a provider is currently registered for `device_code`.
 pub(crate) fn has_external_provider(device_code: u32) -> bool {
-    let map = PROVIDERS.read().unwrap_or_else(|e| e.into_inner());
-    map.contains_key(&device_code)
+    PROVIDERS.contains(device_code)
 }
 
 #[cfg(test)]
