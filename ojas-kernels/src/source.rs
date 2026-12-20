@@ -648,6 +648,30 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn paged_kv_block_wgsl_uses_raise_range_skip_sentinel_and_status_gate() {
+        let src = wgsl_module(WgslModule::PagedKvBlock).unwrap();
+        let body = src
+            .split_once("fn paged_kv_write_f32(")
+            .expect("paged_kv_write_f32 present")
+            .1;
+        assert_eq!(
+            body.matches("raise_range();").count(),
+            6,
+            "all six range guards in paged_kv_block.wgsl must call raise_range()"
+        );
+        assert_eq!(
+            body.matches("if (slot == 0xffffffffu) { return; }").count(),
+            3,
+            "all three paged_kv_write_* kernels must skip 0xffffffffu"
+        );
+        assert_eq!(
+            body.matches("if (idx == 0u) { raise(); }").count(),
+            3,
+            "all three paged_kv_write_* kernels must gate on the status buffer"
+        );
+    }
 }
 
 #[cfg(test)]

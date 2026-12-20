@@ -5165,6 +5165,85 @@ pub fn resolve_paged_kv_slots(
     Ok(masked)
 }
 
+/// Validate `seq_lens` and `block_tables` indices for
+/// [`crate::BackendModule::paged_kv_attention_forward`].
+///
+/// Checks that for every batch item `b in 0..dims.batch`:
+/// - `seq_lens[b] >= dims.tq`
+/// - `blocks_needed = seq_lens[b].div_ceil(dims.block_size) <= dims.max_blocks_per_seq`
+/// - for every logical block `lb in 0..blocks_needed`,
+///   `block_tables[b * dims.max_blocks_per_seq + lb] < dims.num_blocks`
+///
+/// Returns [`OjasError::OutOfRange`] on any invalid index.
+pub fn validate_paged_kv_attention_indices(
+    op: &'static str,
+    dims: &PagedKvAttentionDims,
+    block_tables: &[u32],
+    seq_lens: &[u32],
+) -> Result<(), OjasError> {
+    if dims.block_size == 0 {
+        return Err(refuse(op, "block_size must be >= 1"));
+    }
+    if seq_lens.len() != dims.batch {
+        return Err(refuse(
+            op,
+            format!(
+                "seq_lens length {} does not match batch {}",
+                seq_lens.len(),
+                dims.batch
+            ),
+        ));
+    }
+    let expected_bt = dims
+        .batch
+        .checked_mul(dims.max_blocks_per_seq)
+        .ok_or_else(|| OjasError::OutOfRange {
+            op,
+            detail: "batch * max_blocks_per_seq overflows usize".to_string(),
+        })?;
+    if block_tables.len() != expected_bt {
+        return Err(refuse(
+            op,
+            format!(
+                "block_tables length {} does not match batch * max_blocks_per_seq {expected_bt}",
+                block_tables.len()
+            ),
+        ));
+    }
+    for (b, &sl_u32) in seq_lens.iter().enumerate() {
+        let sl = sl_u32 as usize;
+        if sl < dims.tq {
+            return Err(OjasError::OutOfRange {
+                op,
+                detail: format!("seq_lens[{b}] = {sl} < tq {}", dims.tq),
+            });
+        }
+        let blocks_needed = sl.div_ceil(dims.block_size);
+        if blocks_needed > dims.max_blocks_per_seq {
+            return Err(OjasError::OutOfRange {
+                op,
+                detail: format!(
+                    "seq_lens[{b}] = {sl} needs {blocks_needed} blocks > max_blocks_per_seq {}",
+                    dims.max_blocks_per_seq
+                ),
+            });
+        }
+        for lb in 0..blocks_needed {
+            let phys = block_tables[b * dims.max_blocks_per_seq + lb] as usize;
+            if phys >= dims.num_blocks {
+                return Err(OjasError::OutOfRange {
+                    op,
+                    detail: format!(
+                        "block_tables[{b}, {lb}] = {phys} >= num_blocks {}",
+                        dims.num_blocks
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validated dimensions of [`crate::BackendModule::paged_kv_copy_blocks`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PagedKvCopyBlocksDims {
@@ -9418,5 +9497,56 @@ mod tests {
                 Err(OjasError::OutOfRange { op: OP, .. })
             ));
         }
+    }
+
+    #[test]
+    fn validate_paged_kv_attention_indices_checks_seq_lens_and_block_tables() {
+        const OP: &str = "paged_kv_attention_forward";
+        let dims = PagedKvAttentionDims {
+            batch: 2,
+            tq: 3,
+            heads: 4,
+            kv_heads: 2,
+            head_dim: 16,
+            num_blocks: 8,
+            block_size: 4,
+            max_blocks_per_seq: 3,
+            page_dtype: crate::KvPageDType::F32,
+            window: None,
+        };
+
+        // Valid: seq 0 has sl=3 (needs 1 block, tail entries unused/can be out-of-range);
+        // seq 1 has sl=12 (needs 3 blocks == max_blocks_per_seq).
+        let bt_valid = [5, 99, 99, 0, 7, 2];
+        let sl_valid = [3, 12];
+        validate_paged_kv_attention_indices(OP, &dims, &bt_valid, &sl_valid).unwrap();
+
+        // sl < tq is rejected with OutOfRange.
+        assert!(matches!(
+            validate_paged_kv_attention_indices(OP, &dims, &bt_valid, &[2, 12]),
+            Err(OjasError::OutOfRange { op: OP, .. })
+        ));
+        assert!(matches!(
+            validate_paged_kv_attention_indices(OP, &dims, &bt_valid, &[3, 0]),
+            Err(OjasError::OutOfRange { op: OP, .. })
+        ));
+
+        // blocks_needed > max_blocks_per_seq is rejected with OutOfRange (13 needs 4 > 3).
+        assert!(matches!(
+            validate_paged_kv_attention_indices(OP, &dims, &bt_valid, &[3, 13]),
+            Err(OjasError::OutOfRange { op: OP, .. })
+        ));
+
+        // phys >= num_blocks within blocks_needed is rejected with OutOfRange.
+        let bt_bad_phys = [5, 0, 0, 0, 8, 2];
+        assert!(matches!(
+            validate_paged_kv_attention_indices(OP, &dims, &bt_bad_phys, &[3, 12]),
+            Err(OjasError::OutOfRange { op: OP, .. })
+        ));
+        let bt_bad_first = [8, 0, 0, 0, 1, 2];
+        assert!(matches!(
+            validate_paged_kv_attention_indices(OP, &dims, &bt_bad_first, &[3, 12]),
+            Err(OjasError::OutOfRange { op: OP, .. })
+        ));
     }
 }
