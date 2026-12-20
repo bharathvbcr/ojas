@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::fmt::Write;
 
 use crate::ftz::{flush, flush_subnormal_fn, Lang};
-use crate::rescale::rescale_fns;
+use crate::rescale::{rescale_fns, QUOT_FN};
 
 use crate::ir::{
     infer_expr_type, validate_spec, BinaryOp, Expr, KernelKind, KernelSpec, ScalarType,
@@ -1221,6 +1221,11 @@ fn fmt_expr_wgsl(
                 (_, BinaryOp::Add) => format!("({a} + {b})"),
                 (_, BinaryOp::Sub) => format!("({a} - {b})"),
                 (_, BinaryOp::Mul) => format!("({a} * {b})"),
+                // WGSL has no precise divide and wgpu compiles it with fast math,
+                // which may divide through a reciprocal that flushes to zero once
+                // |b| > 2^126 (1e38 / 2e38 came back 0) and may assume no inf or
+                // NaN. Every f32 quotient goes through the prelude's `gen_quot`.
+                (ScalarType::F32, BinaryOp::Div) => format!("{QUOT_FN}({a}, {b})"),
                 (_, BinaryOp::Div) => format!("({a} / {b})"),
                 (_, BinaryOp::Min) => format!("min({a}, {b})"),
                 (_, BinaryOp::Max) => format!("max({a}, {b})"),

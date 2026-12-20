@@ -145,6 +145,26 @@ return gen_wide_to_f32(gen_wide_mul(gen_wide_from_f32(a), gen_wide_mul(gen_wide_
 // compiler that divides through a reciprocal cannot flush 1 / b to zero when
 // |b| > 2^126.
 fn gen_quot(a: f32, b: f32) -> f32 {
+let ua = bitcast<u32>(a);
+let ub = bitcast<u32>(b);
+let sign = (ua ^ ub) & 0x80000000u;
+let ea = ua & 0x7f800000u;
+let eb = ub & 0x7f800000u;
+let a_inf = ea == 0x7f800000u;
+let b_inf = eb == 0x7f800000u;
+let a_nan = a_inf && (ua & 0x007fffffu) != 0u;
+let b_nan = b_inf && (ub & 0x007fffffu) != 0u;
+let a_zero = ea == 0u;
+let b_zero = eb == 0u;
+if (a_nan || b_nan || (a_inf && b_inf) || (a_zero && b_zero)) {
+return bitcast<f32>(0x7fc00000u);
+}
+if (a_inf || b_zero) {
+return bitcast<f32>(sign | 0x7f800000u);
+}
+if (b_inf || a_zero) {
+return bitcast<f32>(sign);
+}
 return gen_wide_to_f32(gen_wide_div(gen_wide_from_f32(a), gen_wide_from_f32(b)));
 }
 

@@ -1761,6 +1761,169 @@ mod tests {
         }
     }
 
+    /// Every `f32` quotient the WGSL emitter writes from a spec goes through
+    /// the prelude's `gen_quot`, never a bare `/`: wgpu's fast math divided
+    /// 1e38 by 2e38 through a reciprocal that flushed to zero. Structural, as
+    /// above (no host run reproduces the reciprocal); the behavioural check is
+    /// `div_forward_matches_cpu_across_the_range_and_faults_where_it_does` in
+    /// `ojas-wgpu`.
+    ///
+    /// The template text keeps a fixed allowlist of bare divisions, each
+    /// safe for its operand range; a new one fails here until it is either
+    /// routed through `gen_quot` or added with its reason.
+    #[test]
+    fn wgsl_divides_through_gen_quot_and_keeps_only_the_allowlisted_bare_divisions() {
+        let wgsl = generate_wgsl();
+        let wide = generate_wgsl_prelude();
+        for (kernel, quotients) in [
+            ("fn gen_div_fwd(", &["gen_quot(a, b)"][..]),
+            ("fn gen_log_bwd(", &["gen_quot(g, x)"][..]),
+        ] {
+            let body = balanced_fn_text(&wgsl, kernel);
+            for q in quotients {
+                assert!(
+                    body.contains(q),
+                    "WGSL `{kernel}` must divide via `{q}`:\n{body}"
+                );
+            }
+        }
+        let allowed: &[(&str, &str)] = &[
+            // Mantissas in [1, 2): the reciprocal cannot leave the normal range.
+            (
+                "return gen_wide_normalize(a.m / b.m, a.e - b.e);",
+                "mantissa quotient",
+            ),
+            // A power of two: the reciprocal is exact.
+            ("return f32(top24) / 16777216.0;", "uniform from 24 bits"),
+            // u32 loop bound and index arithmetic.
+            (
+                "for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {",
+                "u32",
+            ),
+            ("let r = i / cols;", "u32"),
+            // d_scaled is 1 or a normal gen_quot result <= 1, so 1 / d_scaled is finite.
+            (
+                "acc = acc + 0.5 * ua * (ua / d_scaled);",
+                "Huber quadratic term",
+            ),
+            // den = p (1 - p) <= 1/4 with p a flushed f32 in (0, 1).
+            (
+                "let d_i = select(0.0, select(gen_nan(), num / den, in_open), dom_ok);",
+                "BCE grad",
+            ),
+            // u = exp(-|x|) <= 1, so s in [1, 2] and d in [0, 1].
+            (
+                "let l1p = select(u * (log(s) / d), u * (1.0 - 0.5 * u), u < 1.0e-4);",
+                "log1p",
+            ),
+            // Denominators in [1, 2].
+            ("sig = 1.0 / (1.0 + exp(-x));", "sigmoid"),
+            ("sig = e / (1.0 + e);", "sigmoid"),
+            // pf(1u) is the element count as f32: at most 2^32, at least 1.
+            ("let mean = total / pf(1u);", "mean of n"),
+        ];
+        let mut unexpected = Vec::new();
+        for src in [&wgsl, &wide] {
+            for line in src.lines().map(str::trim) {
+                if line.starts_with("//") || !line.contains(" / ") {
+                    continue;
+                }
+                if !allowed.iter().any(|(text, _)| *text == line) {
+                    unexpected.push(line.to_string());
+                }
+            }
+        }
+        assert!(
+            unexpected.is_empty(),
+            "WGSL divisions outside gen_quot and the allowlist:\n{}",
+            unexpected.join("\n")
+        );
+        // MSL divides with precise::divide; its gen_quot is defined, never called.
+        let msl = generate_msl();
+        assert_eq!(
+            msl.matches("gen_quot(").count(),
+            1,
+            "MSL must define gen_quot and never call it"
+        );
+        assert!(msl.contains("precise::divide("));
+    }
+
+    /// Host-side oracle for the WGSL `gen_quot` special cases: the emitted
+    /// bit tests decide the same result class as IEEE division of the FTZ
+    /// inputs. The finite, non-zero quotient itself is the GPU's, checked by
+    /// the `ojas-wgpu` parity test.
+    #[test]
+    fn wgsl_gen_quot_special_cases_match_ieee_division() {
+        fn special(a: f32, b: f32) -> Option<f32> {
+            let (ua, ub) = (a.to_bits(), b.to_bits());
+            let sign = (ua ^ ub) & 0x8000_0000;
+            let (ea, eb) = (ua & 0x7f80_0000, ub & 0x7f80_0000);
+            let (a_inf, b_inf) = (ea == 0x7f80_0000, eb == 0x7f80_0000);
+            let a_nan = a_inf && (ua & 0x007f_ffff) != 0;
+            let b_nan = b_inf && (ub & 0x007f_ffff) != 0;
+            let (a_zero, b_zero) = (ea == 0, eb == 0);
+            if a_nan || b_nan || (a_inf && b_inf) || (a_zero && b_zero) {
+                return Some(f32::NAN);
+            }
+            if a_inf || b_zero {
+                return Some(f32::from_bits(sign | 0x7f80_0000));
+            }
+            if b_inf || a_zero {
+                return Some(f32::from_bits(sign));
+            }
+            None
+        }
+        let quot = balanced_fn_text(&generate_wgsl_prelude(), "fn gen_quot(").to_string();
+        for needle in [
+            "let sign = (ua ^ ub) & 0x80000000u;",
+            "let a_nan = a_inf && (ua & 0x007fffffu) != 0u;",
+            "let b_nan = b_inf && (ub & 0x007fffffu) != 0u;",
+            "if (a_nan || b_nan || (a_inf && b_inf) || (a_zero && b_zero)) {",
+            "if (a_inf || b_zero) {",
+            "if (b_inf || a_zero) {",
+            "return bitcast<f32>(0x7fc00000u);",
+            "return bitcast<f32>(sign | 0x7f800000u);",
+            "return bitcast<f32>(sign);",
+        ] {
+            assert!(quot.contains(needle), "gen_quot lost `{needle}`:\n{quot}");
+        }
+        let ftz = |x: f32| {
+            if x.is_subnormal() {
+                f32::from_bits(x.to_bits() & 0x8000_0000)
+            } else {
+                x
+            }
+        };
+        let samples = [
+            0.0,
+            -0.0,
+            1.0,
+            -3.5,
+            1e-40,
+            -1e-40,
+            f32::MIN_POSITIVE,
+            1e38,
+            f32::MAX,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+        for &a in &samples {
+            for &b in &samples {
+                let ieee = ftz(a) / ftz(b);
+                match special(a, b) {
+                    Some(s) if s.is_nan() => assert!(ieee.is_nan(), "{a:e} / {b:e}"),
+                    Some(s) => assert_eq!(s.to_bits(), ieee.to_bits(), "{a:e} / {b:e}"),
+                    // Only finite, non-zero (after FTZ) operands reach the wide divide.
+                    None => assert!(
+                        ftz(a).is_finite() && ftz(a) != 0.0 && ftz(b).is_finite() && ftz(b) != 0.0,
+                        "{a:e} / {b:e} reached the wide divide"
+                    ),
+                }
+            }
+        }
+    }
+
     /// Host-side oracle for the emitted `gen_half`: it is exactly `0.5 * x`
     /// whenever that is normal, the zero of `x`'s sign when it would be
     /// subnormal (the FTZ contract), and leaves inf and NaN alone.

@@ -157,7 +157,7 @@ fn gen_div_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw
     let b = gen_flush_subnormal(x1[i]);
     report(a);
     report(b);
-    let out = select((a / b), gen_nan(), (b == 0.0));
+    let out = select(gen_quot(a, b), gen_nan(), (b == 0.0));
     let _y0_v = out;
     report(_y0_v);
     y0[i] = gen_flush_subnormal(_y0_v);
@@ -295,7 +295,7 @@ fn gen_log_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw
     let g = gen_flush_subnormal(x1[i]);
     report(x);
     report(g);
-    let dx = select((g / x), gen_nan(), (x <= 0.0));
+    let dx = select(gen_quot(g, x), gen_nan(), (x <= 0.0));
     let _y0_v = dx;
     report(_y0_v);
     y0[i] = gen_flush_subnormal(_y0_v);
@@ -529,7 +529,7 @@ fn gen_bce_loss_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroup
     let dom_ok = (((!((!nonfinite(p)))) || ((p >= 0.0) && (p <= 1.0))) && ((!((!nonfinite(t)))) || ((t >= 0.0) && (t <= 1.0))));
     if (!(dom_ok)) { raise_range(); }
     let in_open = ((p > 0.0) && (p < 1.0));
-    let dx = select(0.0, select(gen_nan(), (((p - t) / (p * (1.0 - p))) * pf(1u)), in_open), dom_ok);
+    let dx = select(0.0, select(gen_nan(), (gen_quot((p - t), (p * (1.0 - p))) * pf(1u)), in_open), dom_ok);
     let _y0_v = dx;
     report(_y0_v);
     y0[i] = gen_flush_subnormal(_y0_v);
@@ -554,7 +554,7 @@ fn gen_bce_with_logits_fwd_partial(@builtin(workgroup_id) wg: vec3<u32>, @builti
             let u = exp((-(abs(x))));
             let s = (1.0 + u);
             let d = (s - 1.0);
-            let l1p = select((u * (log(s) / d)), (u * (1.0 - (0.5 * u))), (u < 0.0001));
+            let l1p = select((u * gen_quot(log(s), d)), (u * (1.0 - (0.5 * u))), (u < 0.0001));
             let t_val = ((mx - (x * t)) + l1p);
             report(t_val);
             acc = gen_wide_add(acc, gen_wide_from_f32(t_val));
@@ -576,7 +576,7 @@ fn gen_bce_with_logits_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_wo
     let t = gen_flush_subnormal(x1[i]);
     report(x);
     report(t);
-    let sig = select((exp(x) / (1.0 + exp(x))), (1.0 / (1.0 + exp((-(x))))), (x >= 0.0));
+    let sig = select(gen_quot(exp(x), (1.0 + exp(x))), gen_quot(1.0, (1.0 + exp((-(x))))), (x >= 0.0));
     let _y0_v = ((sig - t) * pf(1u));
     report(_y0_v);
     y0[i] = gen_flush_subnormal(_y0_v);
@@ -1084,7 +1084,7 @@ fn gen_softplus_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroup
     let u = exp((-(abs(x))));
     let s = (1.0 + u);
     let d = (s - 1.0);
-    let lp = select((u * (log(s) / d)), u, (d == 0.0));
+    let lp = select((u * gen_quot(log(s), d)), u, (d == 0.0));
     let _y0_v = select(lp, (x + lp), (x >= 0.0));
     report(_y0_v);
     y0[i] = gen_flush_subnormal(_y0_v);
@@ -1101,7 +1101,7 @@ fn gen_softplus_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroup
     report(g);
     let u = exp((-(abs(x))));
     let denom = (1.0 + u);
-    let sig = select((u / denom), (1.0 / denom), (x >= 0.0));
+    let sig = select(gen_quot(u, denom), gen_quot(1.0, denom), (x >= 0.0));
     let _y0_v = (g * sig);
     report(_y0_v);
     y0[i] = gen_flush_subnormal(_y0_v);
