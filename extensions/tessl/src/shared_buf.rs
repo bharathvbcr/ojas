@@ -397,6 +397,43 @@ impl SharedBuf {
         Ok(Self { inner: Arc::new(inner) })
     }
 
+    /// Wrap an existing pooled `StorageModeShared` [`GpuBuffer`] as a [`SharedBuf`].
+    ///
+    /// If the underlying pooled buffer does not yet carry a `BufferFence`, one is
+    /// installed and stamped with the runtime's pending commit value
+    /// for both `last_use` and `last_write`, so any subsequent host lease waits for
+    /// already-recorded or in-flight GPU work before exposing the bytes.
+    pub fn from_gpu_buffer(rt: &Arc<GpuRuntime>, gpu: &GpuBuffer, len: usize) -> Result<Self, String> {
+        let mtl = &gpu.inner.buffer;
+        let mode = mtl.storageMode();
+        if mode != MTLStorageMode::Shared {
+            return Err(format!("shared buffer needs StorageModeShared storage, got {mode:?}"));
+        }
+        if len == 0 || len > gpu.nbytes() {
+            return Err(format!(
+                "shared buffer length {len} is outside the allocation ({} bytes)",
+                gpu.nbytes()
+            ));
+        }
+        let host = rt.host_fence().clone();
+        let fence = Arc::clone(gpu.inner.fence.get_or_init(|| {
+            let f = BufferFence::new(host.clone());
+            let stamp = rt.pending_commit_value();
+            f.last_use.store(stamp, Ordering::SeqCst);
+            f.last_write.store(stamp, Ordering::SeqCst);
+            Arc::new(f)
+        }));
+        let inner = SharedBufInner {
+            ptr: mtl.contents().cast::<u8>(),
+            len,
+            gpu_addr: gpu.inner.gpu_addr,
+            _mtl: mtl.clone(),
+            _pooled: RetireToken::new(&gpu.inner, rt.retire_queue()),
+            fence,
+        };
+        Ok(Self { inner: Arc::new(inner) })
+    }
+
     /// Length in bytes.
     pub fn len(&self) -> usize {
         self.inner.len

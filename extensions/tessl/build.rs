@@ -312,6 +312,71 @@ fn disable_fp_contract(src: &Path) -> bool {
         .is_some_and(|name| OFF.contains(&name))
 }
 
+/// Audited, benchmarked hot kernels allowed to opt into `-fmetal-math-mode=fast`.
+///
+/// Every `.metal` source defaults to `-fmetal-math-mode=safe` so new shaders,
+/// exact/fixed-order kernels (`matmul_fixed_order.metal`, `exact_ops.metal`,
+/// `kv_cache.metal`), normalization/pooling kernels (`embed_pool.metal`),
+/// encoder attention (`encoder_attn.metal`), GDN kernels (`qwen35_gdn.metal`,
+/// `gdn_train.metal`), and all `disable_fp_contract` shaders never receive
+/// fast-math approximations by accident.
+///
+/// Invariant: no shader in this allowlist is ever dispatched on `Lane::FixedOrder`,
+/// and every entry has a recorded throughput benchmark under `bench/results/`.
+fn allow_fast_math(src: &Path) -> bool {
+    if disable_fp_contract(src) {
+        return false;
+    }
+    const FAST_MATH_ALLOWLIST: &[&str] = &[
+        // Dense GEMM hot paths (bench/results/gemm_speed_ladder_m5pro.json, bf16_tile_tune_m5pro.txt).
+        "matmul_tensorops.metal",
+        "matmul_tensorops_tune.metal",
+        "matmul_simdgroup.metal",
+        // TensorOps conv2d hot path (bench/results/conv2d_20261104/).
+        "conv2d_tensorops.metal",
+        // Quantized inference GEMM/GEMV hot paths (bench/results/gemv_q4_simd_m5pro.txt, q4_small_m_route_m5pro.txt).
+        "gemm_q4_mlx_tensorops.metal",
+        "gemm_q4_mlx.metal",
+        "gemm_q8_tensorops.metal",
+        "gemv_q4.metal",
+        "gemv_q4_mlx.metal",
+        "gemv_q8.metal",
+        // Flash attention hot paths (bench/results/attn_speed_m5pro.json, attn_speed_decode_m5pro.json, w31_attn_bf16_gate_m5pro.txt).
+        "flash_attn_decode.metal",
+        "flash_attn_global_h512.metal",
+        "flash_attn_rows.metal",
+        "flash_attn_swa_h128.metal",
+        "flash_attn_swa_h256.metal",
+        "qwen35_attn_tiled.metal",
+        // Fused MLP activation hot paths (bench/results/qwen35_fused_swiglu_gemm_m5pro.txt, qwen35_bf16_mlp_inputs_paired_m5pro.txt).
+        "qwen35_mlp.metal",
+        "mlp_silu.metal",
+        "mlp_gelu_tanh.metal",
+        // Bit-parity partners, not throughput entries. The shared-prefix
+        // attention in `qwen35_attn.metal` must equal the fast
+        // `flash_attn_rows`/`flash_attn_decode` bit for bit
+        // (tests/qwen35_kernels.rs attn_prefix_*), and `qwen35_rms_norm_bwd_f32`
+        // in `qwen35_bwd.metal` must rebuild the forward rstd of
+        // `rms_norm_f32` (tests/qwen35_rstd_parity.rs). Under safe math its
+        // `precise::rsqrt` stops matching; `rms_norm.metal` itself stays safe
+        // because the fused EmbeddingGemma2 norms are held to it bit for bit.
+        "qwen35_attn.metal",
+        "qwen35_bwd.metal",
+    ];
+    src.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| FAST_MATH_ALLOWLIST.contains(&name))
+}
+
+/// The `-fmetal-math-mode` value for `src`: `fast` only for allowlisted kernels.
+fn metal_math_mode(src: &Path) -> &'static str {
+    if allow_fast_math(src) {
+        "fast"
+    } else {
+        "safe"
+    }
+}
+
 /// Delete `default-*.metallib` left in `out_dir` by previous builds.
 fn sweep_previous_metallibs(out_dir: &Path) {
     let Ok(entries) = fs::read_dir(out_dir) else {
@@ -448,6 +513,10 @@ impl AirCache {
     }
 
     fn key(&self, src: &Path) -> u64 {
+        self.key_for(src, disable_fp_contract(src), metal_math_mode(src))
+    }
+
+    fn key_for(&self, src: &Path, fp_contract_off: bool, math_mode: &str) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.shared.hash(&mut h);
@@ -455,7 +524,8 @@ impl AirCache {
         fs::read(src)
             .unwrap_or_else(|e| panic!("read {}: {e}", src.display()))
             .hash(&mut h);
-        disable_fp_contract(src).hash(&mut h);
+        fp_contract_off.hash(&mut h);
+        math_mode.hash(&mut h);
         h.finish()
     }
 
@@ -515,7 +585,6 @@ fn metal_args(sdk: &str, src: &Path, metal_std: &str, werror: bool) -> Vec<Strin
     let mut args: Vec<String> = [
         &format!("-std={metal_std}")[..],
         "-O2",
-        "-fmetal-math-mode=fast",
         "-isysroot",
         sdk,
         "-mmacosx-version-min=26.0",
@@ -523,6 +592,14 @@ fn metal_args(sdk: &str, src: &Path, metal_std: &str, werror: bool) -> Vec<Strin
     .iter()
     .map(|s| s.to_string())
     .collect();
+    args.push(
+        if allow_fast_math(src) {
+            "-fmetal-math-mode=fast"
+        } else {
+            "-fmetal-math-mode=safe"
+        }
+        .into(),
+    );
     if disable_fp_contract(src) {
         args.push("-ffp-contract=off".into());
     }

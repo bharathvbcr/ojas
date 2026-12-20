@@ -167,6 +167,7 @@ kernel void qwen35_gated_rms_norm_bwd_f32(
     uint lane [[thread_index_in_simdgroup]])
 {
     threadgroup float sg_acc[GATED_BWD_SG * BWD_MAX_COLS * 32];
+    threadgroup uint sg_bad[GATED_BWD_SG];
     const uint nsg = GATED_BWD_SG;
     const ulong units = (ulong)rows * H;
     const ulong u0 = (ulong)blk * units_per_block;
@@ -176,6 +177,7 @@ kernel void qwen35_gated_rms_norm_bwd_f32(
     for (uint k = 0; k < BWD_MAX_COLS; ++k) {
         acc[k] = 0.0f;
     }
+    bool bad_sg = false;
     for (ulong u = u0 + sg; u < u1; u += nsg) {
         const ulong r = u / H, h = u % H;
         device const float *xr = x + r * ld_x + x_off + h * D;
@@ -187,22 +189,67 @@ kernel void qwen35_gated_rms_norm_bwd_f32(
         for (uint d = lane; d < D; d += 32u) {
             ss += xr[d] * xr[d];
         }
-        const float rstd = precise::rsqrt(simd_sum(ss) / (float)D + eps);
-        float dot = 0.0f;
-        for (uint d = lane; d < D; d += 32u) {
-            const float xn = xr[d] * rstd;
-            dot += gr[d] * w[d] * tessl_silu(zr[d]) * xn;
-        }
-        const float m = simd_sum(dot) / (float)D;
-        uint k = 0;
-        for (uint d = lane; d < D; d += 32u, ++k) {
-            const float xn = xr[d] * rstd;
-            const float zv = zr[d];
-            const float s = tessl_silu(zv);
-            const float dxn = gr[d] * w[d] * s;
-            xo[d] = rstd * (dxn - xn * m);
-            zo[d] = gr[d] * w[d] * xn * qwen35_silu_grad(zv);
-            acc[k] += gr[d] * xn * s;
+        const float tot = simd_sum(ss);
+        if (isfinite(tot)) {
+            const float rstd = precise::rsqrt(tot / (float)D + eps);
+            float dot = 0.0f;
+            for (uint d = lane; d < D; d += 32u) {
+                const float xn = xr[d] * rstd;
+                dot += gr[d] * w[d] * tessl_silu(zr[d]) * xn;
+            }
+            const float m = simd_sum(dot) / (float)D;
+            uint k = 0;
+            for (uint d = lane; d < D; d += 32u, ++k) {
+                const float xn = xr[d] * rstd;
+                const float zv = zr[d];
+                const float s = tessl_silu(zv);
+                const float dxn = gr[d] * w[d] * s;
+                xo[d] = rstd * (dxn - xn * m);
+                zo[d] = gr[d] * w[d] * xn * qwen35_silu_grad(zv);
+                acc[k] += gr[d] * xn * s;
+            }
+        } else {
+            float local_max = 0.0f;
+            for (uint d = lane; d < D; d += 32u) {
+                local_max = max(local_max, fabs(xr[d]));
+            }
+            const float m_max = simd_max(local_max);
+            float ss_u = 0.0f;
+            if (isfinite(m_max) && m_max > 0.0f) {
+                for (uint d = lane; d < D; d += 32u) {
+                    const float u_d = precise::divide(xr[d], m_max);
+                    ss_u += u_d * u_d;
+                }
+            }
+            const float tot_u = simd_sum(ss_u);
+            if (!isfinite(m_max) || !(m_max > 0.0f) || !isfinite(tot_u)) {
+                device uint *xob = (device uint *)xo;
+                device uint *zob = (device uint *)zo;
+                for (uint d = lane; d < D; d += 32u) {
+                    xob[d] = 0x7fc00000u;
+                    zob[d] = 0x7fc00000u;
+                }
+                bad_sg = true;
+            } else {
+                const float eps_u = precise::divide(precise::divide(eps, m_max), m_max);
+                const float inv_u = precise::rsqrt(precise::divide(tot_u, (float)D) + eps_u);
+                float dot = 0.0f;
+                for (uint d = lane; d < D; d += 32u) {
+                    const float xn = precise::divide(xr[d], m_max) * inv_u;
+                    dot += gr[d] * w[d] * tessl_silu(zr[d]) * xn;
+                }
+                const float m = precise::divide(simd_sum(dot), (float)D);
+                uint k = 0;
+                for (uint d = lane; d < D; d += 32u, ++k) {
+                    const float xn = precise::divide(xr[d], m_max) * inv_u;
+                    const float zv = zr[d];
+                    const float s = tessl_silu(zv);
+                    const float dxn = gr[d] * w[d] * s;
+                    xo[d] = precise::divide(inv_u * (dxn - xn * m), m_max);
+                    zo[d] = gr[d] * w[d] * xn * qwen35_silu_grad(zv);
+                    acc[k] += gr[d] * xn * s;
+                }
+            }
         }
     }
     // Combine the simdgroups' column sums in simdgroup order.
@@ -210,16 +257,28 @@ kernel void qwen35_gated_rms_norm_bwd_f32(
     for (uint k = 0; k < per; ++k) {
         sg_acc[(sg * per + k) * 32 + lane] = acc[k];
     }
+    if (lane == 0u) {
+        sg_bad[sg] = bad_sg ? 1u : 0u;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0) {
+        uint any_bad = 0u;
+        for (uint g = 0; g < nsg; ++g) {
+            any_bad |= sg_bad[g];
+        }
+        device uint *dwb = (device uint *)dw_part;
         for (uint k = 0; k < per; ++k) {
             const uint d = lane + 32u * k;
             if (d >= D) continue;
-            float s = 0.0f;
-            for (uint g = 0; g < nsg; ++g) {
-                s += sg_acc[(g * per + k) * 32 + lane];
+            if (any_bad != 0u) {
+                dwb[(ulong)blk * D + d] = 0x7fc00000u;
+            } else {
+                float s = 0.0f;
+                for (uint g = 0; g < nsg; ++g) {
+                    s += sg_acc[(g * per + k) * 32 + lane];
+                }
+                dw_part[(ulong)blk * D + d] = s;
             }
-            dw_part[(ulong)blk * D + d] = s;
         }
     }
 }

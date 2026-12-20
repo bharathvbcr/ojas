@@ -160,9 +160,10 @@ inline bool eval_assign_score(
 // Exact L2 distance refinement when `||x||^2 + ||c||^2 - 2<x,c>` is near zero or overflows `f32`:
 // eliminates multi-ULP cancellation noise, guarantees exact `0.0f` self-distance at
 // `\tilde{x}_i == \tilde{c}_j`, and raises `FAULT_DIST_NONFINITE` if true distance overflows `f32`.
-inline float finalize_row_dist_bf16(
-    device const bfloat *X_bf16,
-    device const bfloat *C_bf16,
+template <typename ElemT>
+inline float finalize_row_dist(
+    device const ElemT *X_assign,
+    device const ElemT *C_eff,
     uint row,
     uint best_l,
     uint d,
@@ -180,7 +181,7 @@ inline float finalize_row_dist_bf16(
         return sph_d;
     }
     if (rn > EMEANS_SAFE_RN_MAX) {
-        const float exact_d = exact_pair_dist2<bfloat>(X_bf16, C_bf16, row, best_l, d);
+        const float exact_d = exact_pair_dist2<ElemT>(X_assign, C_eff, row, best_l, d);
         if (f32_bits_is_nonfinite(as_type<uint>(exact_d))) {
             atomic_fetch_or_explicit(fault_flags, FAULT_DIST_NONFINITE, memory_order_relaxed);
             return 0.0f;
@@ -189,7 +190,7 @@ inline float finalize_row_dist_bf16(
     }
     const float raw = rn + best_s;
     if (f32_bits_is_nonfinite(as_type<uint>(raw))) {
-        const float exact_d = exact_pair_dist2<bfloat>(X_bf16, C_bf16, row, best_l, d);
+        const float exact_d = exact_pair_dist2<ElemT>(X_assign, C_eff, row, best_l, d);
         if (f32_bits_is_nonfinite(as_type<uint>(exact_d))) {
             atomic_fetch_or_explicit(fault_flags, FAULT_DIST_NONFINITE, memory_order_relaxed);
             return 0.0f;
@@ -198,55 +199,7 @@ inline float finalize_row_dist_bf16(
     }
     const float scale = max(rn, 1.0e-30f);
     if (fabs(raw) <= 1024.0f * 1.1920929e-7f * scale) {
-        const float exact_d = exact_pair_dist2<bfloat>(X_bf16, C_bf16, row, best_l, d);
-        if (f32_bits_is_nonfinite(as_type<uint>(exact_d))) {
-            atomic_fetch_or_explicit(fault_flags, FAULT_DIST_NONFINITE, memory_order_relaxed);
-            return 0.0f;
-        }
-        return exact_d;
-    }
-    return max(raw, 0.0f);
-}
-
-inline float finalize_row_dist_f32(
-    device const float *X_f32,
-    device const float *C_f32,
-    uint row,
-    uint best_l,
-    uint d,
-    float rn,
-    float best_s,
-    uint spherical,
-    device atomic_uint *fault_flags)
-{
-    if (spherical != 0u) {
-        const float sph_d = 2.0f + best_s;
-        if (f32_bits_is_nonfinite(as_type<uint>(sph_d))) {
-            atomic_fetch_or_explicit(fault_flags, FAULT_DIST_NONFINITE, memory_order_relaxed);
-            return 0.0f;
-        }
-        return sph_d;
-    }
-    if (rn > EMEANS_SAFE_RN_MAX) {
-        const float exact_d = exact_pair_dist2<float>(X_f32, C_f32, row, best_l, d);
-        if (f32_bits_is_nonfinite(as_type<uint>(exact_d))) {
-            atomic_fetch_or_explicit(fault_flags, FAULT_DIST_NONFINITE, memory_order_relaxed);
-            return 0.0f;
-        }
-        return exact_d;
-    }
-    const float raw = rn + best_s;
-    if (f32_bits_is_nonfinite(as_type<uint>(raw))) {
-        const float exact_d = exact_pair_dist2<float>(X_f32, C_f32, row, best_l, d);
-        if (f32_bits_is_nonfinite(as_type<uint>(exact_d))) {
-            atomic_fetch_or_explicit(fault_flags, FAULT_DIST_NONFINITE, memory_order_relaxed);
-            return 0.0f;
-        }
-        return exact_d;
-    }
-    const float scale = max(rn, 1.0e-30f);
-    if (fabs(raw) <= 1024.0f * 1.1920929e-7f * scale) {
-        const float exact_d = exact_pair_dist2<float>(X_f32, C_f32, row, best_l, d);
+        const float exact_d = exact_pair_dist2<ElemT>(X_assign, C_eff, row, best_l, d);
         if (f32_bits_is_nonfinite(as_type<uint>(exact_d))) {
             atomic_fetch_or_explicit(fault_flags, FAULT_DIST_NONFINITE, memory_order_relaxed);
             return 0.0f;
@@ -260,19 +213,46 @@ inline float finalize_row_dist_f32(
 // 1 & 2. Centroid preparation (`bf16` and `f32`)
 // =============================================================================
 
-kernel void emeans_prepare_centroids_bf16(
-    device const float *centroids [[buffer(0)]],
-    device ushort *c_eff_bf16_bits [[buffer(1)]],
-    device float *norm2_c [[buffer(2)]],
-    device atomic_uint *fault_flags [[buffer(3)]],
-    constant uint &k [[buffer(4)]],
-    constant uint &d [[buffer(5)]],
-    constant uint &spherical [[buffer(6)]],
-    uint j [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]])
+inline float store_prepared_centroid_elem(
+    device ushort *c_eff,
+    ulong idx,
+    float v,
+    thread uint &local_fault)
+{
+    const ushort bf = f32_bits_to_bf16_rte(as_type<uint>(v));
+    ushort safe_bf = bf;
+    if (bf16_bits_is_nonfinite(bf)) {
+        local_fault |= FAULT_BF16_OVERFLOW;
+        safe_bf = 0u;
+    }
+    c_eff[idx] = safe_bf;
+    return bf16_bits_to_f32_clean(safe_bf);
+}
+
+inline float store_prepared_centroid_elem(
+    device float *c_eff,
+    ulong idx,
+    float v,
+    thread uint &)
+{
+    c_eff[idx] = v;
+    return v;
+}
+
+template <typename OutT>
+inline void emeans_prepare_centroids_body(
+    device const float *centroids,
+    device OutT *c_eff,
+    device float *norm2_c,
+    device atomic_uint *fault_flags,
+    uint k,
+    uint d,
+    uint spherical,
+    threadgroup float (&scratch)[256],
+    uint j,
+    uint tid)
 {
     if (j >= k) return;
-    threadgroup float scratch[256];
 
     const ulong base = (ulong)j * (ulong)d;
     uint local_fault = 0u;
@@ -313,14 +293,7 @@ kernel void emeans_prepare_centroids_bf16(
         if (spherical != 0u) {
             v = (max_abs > 0.0f) ? (precise::divide(v, max_abs) * inv_norm) : 0.0f;
         }
-        const ushort bf = f32_bits_to_bf16_rte(as_type<uint>(v));
-        ushort safe_bf = bf;
-        if (bf16_bits_is_nonfinite(bf)) {
-            local_fault |= FAULT_BF16_OVERFLOW;
-            safe_bf = 0u;
-        }
-        c_eff_bf16_bits[base + col] = safe_bf;
-        const float qf = bf16_bits_to_f32_clean(safe_bf);
+        const float qf = store_prepared_centroid_elem(c_eff, base + col, v, local_fault);
         sq_part += qf * qf;
     }
 
@@ -338,6 +311,22 @@ kernel void emeans_prepare_centroids_bf16(
     }
 }
 
+kernel void emeans_prepare_centroids_bf16(
+    device const float *centroids [[buffer(0)]],
+    device ushort *c_eff_bf16_bits [[buffer(1)]],
+    device float *norm2_c [[buffer(2)]],
+    device atomic_uint *fault_flags [[buffer(3)]],
+    constant uint &k [[buffer(4)]],
+    constant uint &d [[buffer(5)]],
+    constant uint &spherical [[buffer(6)]],
+    uint j [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup float scratch[256];
+    emeans_prepare_centroids_body<ushort>(
+        centroids, c_eff_bf16_bits, norm2_c, fault_flags, k, d, spherical, scratch, j, tid);
+}
+
 kernel void emeans_prepare_centroids_f32(
     device const float *centroids [[buffer(0)]],
     device float *c_eff_f32 [[buffer(1)]],
@@ -349,169 +338,105 @@ kernel void emeans_prepare_centroids_f32(
     uint j [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]])
 {
-    if (j >= k) return;
     threadgroup float scratch[256];
-
-    const ulong base = (ulong)j * (ulong)d;
-    uint local_fault = 0u;
-    float local_max_abs = 0.0f;
-
-    for (ulong col = (ulong)tid; col < (ulong)d; col += 256ul) {
-        const float v = centroids[base + col];
-        const uint bits = as_type<uint>(v);
-        if (f32_bits_is_nonfinite(bits)) {
-            local_fault |= FAULT_INPUT_NONFINITE;
-        } else {
-            local_max_abs = max(local_max_abs, fabs(v));
-        }
-    }
-
-    float inv_norm = 1.0f;
-    float max_abs = 1.0f;
-    if (spherical != 0u) {
-        max_abs = tg_reduce_max_256(local_max_abs, tid, scratch);
-        float w_sq_sum = 0.0f;
-        if (max_abs > 0.0f) {
-            for (ulong col = (ulong)tid; col < (ulong)d; col += 256ul) {
-                const float v = centroids[base + col];
-                const uint bits = as_type<uint>(v);
-                const float clean = f32_bits_is_nonfinite(bits) ? 0.0f : precise::divide(v, max_abs);
-                w_sq_sum += clean * clean;
-            }
-        }
-        const float total_w_sq = tg_reduce_sum_256(w_sq_sum, tid, scratch);
-        inv_norm = (max_abs > 0.0f && total_w_sq > 0.0f) ? precise::rsqrt(total_w_sq) : 0.0f;
-    }
-
-    float sq_part = 0.0f;
-    for (ulong col = (ulong)tid; col < (ulong)d; col += 256ul) {
-        const float raw_v = centroids[base + col];
-        const uint raw_bits = as_type<uint>(raw_v);
-        float v = f32_bits_is_nonfinite(raw_bits) ? 0.0f : raw_v;
-        if (spherical != 0u) {
-            v = (max_abs > 0.0f) ? (precise::divide(v, max_abs) * inv_norm) : 0.0f;
-        }
-        c_eff_f32[base + col] = v;
-        sq_part += v * v;
-    }
-
-    const float cn = tg_reduce_sum_256(sq_part, tid, scratch);
-    if (tid == 0u) {
-        if (f32_bits_is_nonfinite(as_type<uint>(cn))) {
-            local_fault |= FAULT_CENT_NORM_OVF;
-            norm2_c[j] = 0.0f;
-        } else {
-            norm2_c[j] = cn;
-        }
-    }
-    if (local_fault != 0u) {
-        atomic_fetch_or_explicit(fault_flags, local_fault, memory_order_relaxed);
-    }
+    emeans_prepare_centroids_body<float>(
+        centroids, c_eff_f32, norm2_c, fault_flags, k, d, spherical, scratch, j, tid);
 }
 
 // =============================================================================
 // 3, 4, 5 & 6. Row staging (upload / streaming) and resident row gathering
 // =============================================================================
 
-kernel void emeans_stage_rows_bf16(
-    device const ushort *src_bf16_bits [[buffer(0)]],
-    device ushort *dst_bf16_bits [[buffer(1)]],
-    device float *dst_f32 [[buffer(2)]],
-    device float *dst_norm2 [[buffer(3)]],
-    device atomic_uint *fault_flags [[buffer(4)]],
-    constant uint &n [[buffer(5)]],
-    constant uint &d [[buffer(6)]],
-    constant uint &write_bf16 [[buffer(7)]],
-    constant uint &write_f32 [[buffer(8)]],
-    uint row [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]])
+inline float stage_row_elem(
+    device const ushort *src,
+    device ushort *dst_bf16_bits,
+    device float *dst_f32,
+    ulong idx,
+    uint write_bf16,
+    uint write_f32,
+    uint,
+    thread uint &local_fault)
 {
-    if (row >= n) return;
-    threadgroup float scratch[256];
-
-    const ulong base = (ulong)row * (ulong)d;
-    uint local_fault = 0u;
-    float sq_part = 0.0f;
-
-    for (ulong col = (ulong)tid; col < (ulong)d; col += 256ul) {
-        const ushort raw = src_bf16_bits[base + col];
-        ushort safe_bf = raw;
-        if (bf16_bits_is_nonfinite(raw)) {
-            local_fault |= FAULT_INPUT_NONFINITE;
-            safe_bf = 0u;
-        } else if ((raw & 0x7f80u) == 0u) {
-            safe_bf = (ushort)(raw & 0x8000u);
-        }
-        const float vf = bf16_bits_to_f32_clean(safe_bf);
-        if (write_bf16 != 0u) {
-            dst_bf16_bits[base + col] = safe_bf;
-        }
-        if (write_f32 != 0u) {
-            dst_f32[base + col] = vf;
-        }
-        sq_part += vf * vf;
+    const ushort raw = src[idx];
+    ushort safe_bf = raw;
+    if (bf16_bits_is_nonfinite(raw)) {
+        local_fault |= FAULT_INPUT_NONFINITE;
+        safe_bf = 0u;
+    } else if ((raw & 0x7f80u) == 0u) {
+        safe_bf = (ushort)(raw & 0x8000u);
     }
-
-    const float rn = tg_reduce_sum_256(sq_part, tid, scratch);
-    if (tid == 0u) {
-        if (f32_bits_is_nonfinite(as_type<uint>(rn))) {
-            local_fault |= FAULT_ROW_NORM_OVF;
-            dst_norm2[row] = 0.0f;
-        } else {
-            dst_norm2[row] = rn;
-        }
+    const float vf = bf16_bits_to_f32_clean(safe_bf);
+    if (write_bf16 != 0u) {
+        dst_bf16_bits[idx] = safe_bf;
     }
-    if (local_fault != 0u) {
-        atomic_fetch_or_explicit(fault_flags, local_fault, memory_order_relaxed);
+    if (write_f32 != 0u) {
+        dst_f32[idx] = vf;
     }
+    return vf;
 }
 
-kernel void emeans_stage_rows_f32(
-    device const float *src_f32 [[buffer(0)]],
-    device ushort *dst_bf16_bits [[buffer(1)]],
-    device float *dst_f32 [[buffer(2)]],
-    device float *dst_norm2 [[buffer(3)]],
-    device atomic_uint *fault_flags [[buffer(4)]],
-    constant uint &n [[buffer(5)]],
-    constant uint &d [[buffer(6)]],
-    constant uint &write_bf16 [[buffer(7)]],
-    constant uint &write_f32 [[buffer(8)]],
-    constant uint &norm_from_bf16 [[buffer(9)]],
-    uint row [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]])
+inline float stage_row_elem(
+    device const float *src,
+    device ushort *dst_bf16_bits,
+    device float *dst_f32,
+    ulong idx,
+    uint write_bf16,
+    uint write_f32,
+    uint norm_from_bf16,
+    thread uint &local_fault)
+{
+    const float raw = src[idx];
+    const uint raw_bits = as_type<uint>(raw);
+    float vf = raw;
+    if (f32_bits_is_nonfinite(raw_bits)) {
+        local_fault |= FAULT_INPUT_NONFINITE;
+        vf = 0.0f;
+    }
+    ushort safe_bf = 0u;
+    if (write_bf16 != 0u || norm_from_bf16 != 0u) {
+        const ushort bf = f32_bits_to_bf16_rte(as_type<uint>(vf));
+        if (bf16_bits_is_nonfinite(bf)) {
+            local_fault |= FAULT_BF16_OVERFLOW;
+            safe_bf = 0u;
+        } else {
+            safe_bf = bf;
+        }
+        if (write_bf16 != 0u) {
+            dst_bf16_bits[idx] = safe_bf;
+        }
+    }
+    if (write_f32 != 0u) {
+        dst_f32[idx] = vf;
+    }
+    return (norm_from_bf16 != 0u) ? bf16_bits_to_f32_clean(safe_bf) : vf;
+}
+
+template <typename SrcT>
+inline void emeans_stage_rows_body(
+    device const SrcT *src,
+    device ushort *dst_bf16_bits,
+    device float *dst_f32,
+    device float *dst_norm2,
+    device atomic_uint *fault_flags,
+    uint n,
+    uint d,
+    uint write_bf16,
+    uint write_f32,
+    uint norm_from_bf16,
+    threadgroup float (&scratch)[256],
+    uint row,
+    uint tid)
 {
     if (row >= n) return;
-    threadgroup float scratch[256];
 
     const ulong base = (ulong)row * (ulong)d;
     uint local_fault = 0u;
     float sq_part = 0.0f;
 
     for (ulong col = (ulong)tid; col < (ulong)d; col += 256ul) {
-        const float raw = src_f32[base + col];
-        const uint raw_bits = as_type<uint>(raw);
-        float vf = raw;
-        if (f32_bits_is_nonfinite(raw_bits)) {
-            local_fault |= FAULT_INPUT_NONFINITE;
-            vf = 0.0f;
-        }
-        ushort safe_bf = 0u;
-        if (write_bf16 != 0u || norm_from_bf16 != 0u) {
-            const ushort bf = f32_bits_to_bf16_rte(as_type<uint>(vf));
-            if (bf16_bits_is_nonfinite(bf)) {
-                local_fault |= FAULT_BF16_OVERFLOW;
-                safe_bf = 0u;
-            } else {
-                safe_bf = bf;
-            }
-            if (write_bf16 != 0u) {
-                dst_bf16_bits[base + col] = safe_bf;
-            }
-        }
-        if (write_f32 != 0u) {
-            dst_f32[base + col] = vf;
-        }
-        const float nv = (norm_from_bf16 != 0u) ? bf16_bits_to_f32_clean(safe_bf) : vf;
+        const float nv = stage_row_elem(
+            src, dst_bf16_bits, dst_f32, base + col,
+            write_bf16, write_f32, norm_from_bf16, local_fault);
         sq_part += nv * nv;
     }
 
@@ -529,6 +454,70 @@ kernel void emeans_stage_rows_f32(
     }
 }
 
+kernel void emeans_stage_rows_bf16(
+    device const ushort *src_bf16_bits [[buffer(0)]],
+    device ushort *dst_bf16_bits [[buffer(1)]],
+    device float *dst_f32 [[buffer(2)]],
+    device float *dst_norm2 [[buffer(3)]],
+    device atomic_uint *fault_flags [[buffer(4)]],
+    constant uint &n [[buffer(5)]],
+    constant uint &d [[buffer(6)]],
+    constant uint &write_bf16 [[buffer(7)]],
+    constant uint &write_f32 [[buffer(8)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup float scratch[256];
+    emeans_stage_rows_body<ushort>(
+        src_bf16_bits, dst_bf16_bits, dst_f32, dst_norm2, fault_flags,
+        n, d, write_bf16, write_f32, 0u, scratch, row, tid);
+}
+
+kernel void emeans_stage_rows_f32(
+    device const float *src_f32 [[buffer(0)]],
+    device ushort *dst_bf16_bits [[buffer(1)]],
+    device float *dst_f32 [[buffer(2)]],
+    device float *dst_norm2 [[buffer(3)]],
+    device atomic_uint *fault_flags [[buffer(4)]],
+    constant uint &n [[buffer(5)]],
+    constant uint &d [[buffer(6)]],
+    constant uint &write_bf16 [[buffer(7)]],
+    constant uint &write_f32 [[buffer(8)]],
+    constant uint &norm_from_bf16 [[buffer(9)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup float scratch[256];
+    emeans_stage_rows_body<float>(
+        src_f32, dst_bf16_bits, dst_f32, dst_norm2, fault_flags,
+        n, d, write_bf16, write_f32, norm_from_bf16, scratch, row, tid);
+}
+
+template <typename ElemT>
+inline void emeans_gather_rows_body(
+    device const ElemT *ds_rows,
+    device const float *ds_norm2,
+    device const uint *order,
+    device ElemT *chunk_rows_out,
+    device float *chunk_norm2,
+    uint ds_n,
+    uint row_offset,
+    uint chunk_rows,
+    uint d,
+    uint copy_norm2,
+    uint2 gid)
+{
+    const uint col = gid.x;
+    const uint r = gid.y;
+    if (r >= chunk_rows || col >= d) return;
+    const uint src_r = min(order[row_offset + r], ds_n - 1u);
+    chunk_rows_out[(ulong)r * (ulong)d + (ulong)col] =
+        ds_rows[(ulong)src_r * (ulong)d + (ulong)col];
+    if (copy_norm2 != 0u && col == 0u) {
+        chunk_norm2[r] = ds_norm2[src_r];
+    }
+}
+
 kernel void emeans_gather_rows_bf16(
     device const ushort *ds_bf16_bits [[buffer(0)]],
     device const float *ds_norm2 [[buffer(1)]],
@@ -542,15 +531,9 @@ kernel void emeans_gather_rows_bf16(
     constant uint &copy_norm2 [[buffer(9)]],
     uint2 gid [[thread_position_in_grid]])
 {
-    const uint col = gid.x;
-    const uint r = gid.y;
-    if (r >= chunk_rows || col >= d) return;
-    const uint src_r = min(order[row_offset + r], ds_n - 1u);
-    chunk_bf16_bits[(ulong)r * (ulong)d + (ulong)col] =
-        ds_bf16_bits[(ulong)src_r * (ulong)d + (ulong)col];
-    if (copy_norm2 != 0u && col == 0u) {
-        chunk_norm2[r] = ds_norm2[src_r];
-    }
+    emeans_gather_rows_body<ushort>(
+        ds_bf16_bits, ds_norm2, order, chunk_bf16_bits, chunk_norm2,
+        ds_n, row_offset, chunk_rows, d, copy_norm2, gid);
 }
 
 kernel void emeans_gather_rows_f32(
@@ -566,15 +549,9 @@ kernel void emeans_gather_rows_f32(
     constant uint &copy_norm2 [[buffer(9)]],
     uint2 gid [[thread_position_in_grid]])
 {
-    const uint col = gid.x;
-    const uint r = gid.y;
-    if (r >= chunk_rows || col >= d) return;
-    const uint src_r = min(order[row_offset + r], ds_n - 1u);
-    chunk_f32[(ulong)r * (ulong)d + (ulong)col] =
-        ds_f32[(ulong)src_r * (ulong)d + (ulong)col];
-    if (copy_norm2 != 0u && col == 0u) {
-        chunk_norm2[r] = ds_norm2[src_r];
-    }
+    emeans_gather_rows_body<float>(
+        ds_f32, ds_norm2, order, chunk_f32, chunk_norm2,
+        ds_n, row_offset, chunk_rows, d, copy_norm2, gid);
 }
 
 // =============================================================================
@@ -601,6 +578,7 @@ inline void emeans_assign_tensorops_body(
     uint spherical,
     uint has_epoch_labels,
     uint epoch_off,
+    device atomic_uint *fault_flags,
     threadgroup float (&tg_score)[4][64],
     threadgroup uint (&tg_label)[4][64],
     uint2 tgpig,
@@ -707,7 +685,7 @@ inline void emeans_assign_tensorops_body(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (split_c > 1u && tid < 64u) {
+    if (tid < 64u) {
         const uint row = ty_u + tid;
         if (row < M) {
             float best_s = EMEANS_MAX_SENTINEL;
@@ -722,9 +700,25 @@ inline void emeans_assign_tensorops_body(
                     best_l = ul;
                 }
             }
-            const ulong p_off = (ulong)part_c * (ulong)M + (ulong)row;
-            part_scores[p_off] = best_s;
-            part_labels[p_off] = best_l;
+            if (split_c > 1u) {
+                const ulong p_off = (ulong)part_c * (ulong)M + (ulong)row;
+                part_scores[p_off] = best_s;
+                part_labels[p_off] = best_l;
+            } else if (best_l == EMEANS_INVALID_LABEL) {
+                atomic_fetch_or_explicit(fault_flags, FAULT_DIST_NONFINITE, memory_order_relaxed);
+                chunk_labels[row] = c_start;
+                chunk_dists[row] = 0.0f;
+                if (has_epoch_labels != 0u) {
+                    epoch_labels[epoch_off + row] = c_start;
+                }
+            } else {
+                chunk_labels[row] = best_l;
+                chunk_dists[row] = finalize_row_dist<ElemT>(
+                    X_assign, C_eff, row, best_l, d, row_norm2[row], best_s, spherical, fault_flags);
+                if (has_epoch_labels != 0u) {
+                    epoch_labels[epoch_off + row] = best_l;
+                }
+            }
         }
     }
 }
@@ -759,39 +753,7 @@ kernel void emeans_assign_bf16_tensorops(
     emeans_assign_tensorops_body<bfloat>(
         X_bf16, C_bf16, row_norm2, norm2_c, chunk_labels, chunk_dists, epoch_labels,
         part_scores, part_labels, M, d, c_start, c_end, part_c, split_c, spherical,
-        has_epoch_labels, epoch_off, tg_score, tg_label, tgpig, tid, sid, lane);
-    if (split_c <= 1u && tid < 64u) {
-        const uint row = tgpig.x * 64u + tid;
-        if (row < M && c_start < c_end) {
-            float best_s = EMEANS_MAX_SENTINEL;
-            uint best_l = EMEANS_INVALID_LABEL;
-            for (uint sg = 0u; sg < 4u; ++sg) {
-                const float sc = tg_score[sg][tid];
-                const uint ul = tg_label[sg][tid];
-                if (ul != EMEANS_INVALID_LABEL
-                    && (best_l == EMEANS_INVALID_LABEL || sc < best_s || (sc == best_s && ul < best_l)))
-                {
-                    best_s = sc;
-                    best_l = ul;
-                }
-            }
-            if (best_l == EMEANS_INVALID_LABEL) {
-                atomic_fetch_or_explicit(fault_flags, FAULT_DIST_NONFINITE, memory_order_relaxed);
-                chunk_labels[row] = c_start;
-                chunk_dists[row] = 0.0f;
-                if (has_epoch_labels != 0u) {
-                    epoch_labels[epoch_off + row] = c_start;
-                }
-            } else {
-                chunk_labels[row] = best_l;
-                chunk_dists[row] = finalize_row_dist_bf16(
-                    X_bf16, C_bf16, row, best_l, d, row_norm2[row], best_s, spherical, fault_flags);
-                if (has_epoch_labels != 0u) {
-                    epoch_labels[epoch_off + row] = best_l;
-                }
-            }
-        }
-    }
+        has_epoch_labels, epoch_off, fault_flags, tg_score, tg_label, tgpig, tid, sid, lane);
 }
 
 kernel void emeans_assign_f32_tensorops(
@@ -824,73 +786,41 @@ kernel void emeans_assign_f32_tensorops(
     emeans_assign_tensorops_body<float>(
         X_f32, C_f32, row_norm2, norm2_c, chunk_labels, chunk_dists, epoch_labels,
         part_scores, part_labels, M, d, c_start, c_end, part_c, split_c, spherical,
-        has_epoch_labels, epoch_off, tg_score, tg_label, tgpig, tid, sid, lane);
-    if (split_c <= 1u && tid < 64u) {
-        const uint row = tgpig.x * 64u + tid;
-        if (row < M && c_start < c_end) {
-            float best_s = EMEANS_MAX_SENTINEL;
-            uint best_l = EMEANS_INVALID_LABEL;
-            for (uint sg = 0u; sg < 4u; ++sg) {
-                const float sc = tg_score[sg][tid];
-                const uint ul = tg_label[sg][tid];
-                if (ul != EMEANS_INVALID_LABEL
-                    && (best_l == EMEANS_INVALID_LABEL || sc < best_s || (sc == best_s && ul < best_l)))
-                {
-                    best_s = sc;
-                    best_l = ul;
-                }
-            }
-            if (best_l == EMEANS_INVALID_LABEL) {
-                atomic_fetch_or_explicit(fault_flags, FAULT_DIST_NONFINITE, memory_order_relaxed);
-                chunk_labels[row] = c_start;
-                chunk_dists[row] = 0.0f;
-                if (has_epoch_labels != 0u) {
-                    epoch_labels[epoch_off + row] = c_start;
-                }
-            } else {
-                chunk_labels[row] = best_l;
-                chunk_dists[row] = finalize_row_dist_f32(
-                    X_f32, C_f32, row, best_l, d, row_norm2[row], best_s, spherical, fault_flags);
-                if (has_epoch_labels != 0u) {
-                    epoch_labels[epoch_off + row] = best_l;
-                }
-            }
-        }
-    }
+        has_epoch_labels, epoch_off, fault_flags, tg_score, tg_label, tgpig, tid, sid, lane);
 }
 
 // =============================================================================
 // 9 & 10. 32x32 Portable simdgroup_float8x8 Assignment (`bf16` and `f32`)
 // =============================================================================
 
-kernel void emeans_assign_bf16_simdgroup(
-    device const bfloat *X_bf16 [[buffer(0)]],
-    device const bfloat *C_bf16 [[buffer(1)]],
-    device const float *row_norm2 [[buffer(2)]],
-    device const float *norm2_c [[buffer(3)]],
-    device uint *chunk_labels [[buffer(4)]],
-    device float *chunk_dists [[buffer(5)]],
-    device uint *epoch_labels [[buffer(6)]],
-    device float *part_scores [[buffer(7)]],
-    device uint *part_labels [[buffer(8)]],
-    constant uint &M [[buffer(9)]],
-    constant uint &d [[buffer(10)]],
-    constant uint &c_start [[buffer(11)]],
-    constant uint &c_end [[buffer(12)]],
-    constant uint &part_c [[buffer(13)]],
-    constant uint &split_c [[buffer(14)]],
-    constant uint &spherical [[buffer(15)]],
-    constant uint &has_epoch_labels [[buffer(16)]],
-    constant uint &epoch_off [[buffer(17)]],
-    device atomic_uint *fault_flags [[buffer(18)]],
-    uint2 tgpig [[threadgroup_position_in_grid]],
-    uint sid [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]])
+template <typename ElemT>
+inline void emeans_assign_simdgroup_body(
+    device const ElemT *X_assign,
+    device const ElemT *C_eff,
+    device const float *row_norm2,
+    device const float *norm2_c,
+    device uint *chunk_labels,
+    device float *chunk_dists,
+    device uint *epoch_labels,
+    device float *part_scores,
+    device uint *part_labels,
+    uint M,
+    uint d,
+    uint c_start,
+    uint c_end,
+    uint part_c,
+    uint split_c,
+    uint spherical,
+    uint has_epoch_labels,
+    uint epoch_off,
+    device atomic_uint *fault_flags,
+    threadgroup float (&sg_a)[4][64],
+    threadgroup float (&sg_b)[4][256],
+    threadgroup float (&sg_c)[4][256],
+    uint2 tgpig,
+    uint sid,
+    uint lane)
 {
-    threadgroup float sg_a[4][64];
-    threadgroup float sg_b[4][256];
-    threadgroup float sg_c[4][256];
-
     const uint row0 = tgpig.x * 32u + sid * 8u;
     if (sid >= 4u || row0 >= M || c_start >= c_end) return;
 
@@ -913,7 +843,7 @@ kernel void emeans_assign_bf16_simdgroup(
                 const uint r = i >> 3u;
                 const uint kk = i & 7u;
                 sg_a[sid][i] = (row0 + r < M && k0 + (ulong)kk < (ulong)d)
-                    ? float(X_bf16[(ulong)(row0 + r) * (ulong)d + k0 + (ulong)kk])
+                    ? float(X_assign[(ulong)(row0 + r) * (ulong)d + k0 + (ulong)kk])
                     : 0.0f;
             }
             for (uint i = lane; i < 256u; i += 32u) {
@@ -921,7 +851,7 @@ kernel void emeans_assign_bf16_simdgroup(
                 const uint cn = i & 31u;
                 const uint loc_c = tx + cn;
                 sg_b[sid][i] = (loc_c < c_len && k0 + (ulong)kk < (ulong)d)
-                    ? float(C_bf16[(ulong)(c_start + loc_c) * (ulong)d + k0 + (ulong)kk])
+                    ? float(C_eff[(ulong)(c_start + loc_c) * (ulong)d + k0 + (ulong)kk])
                     : 0.0f;
             }
             simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -954,8 +884,8 @@ kernel void emeans_assign_bf16_simdgroup(
                     const float dot = sg_c[sid][my_r * 32u + cn];
                     const float c_norm2 = (spherical != 0u) ? 0.0f : norm2_c[glob_c];
                     float sc = 0.0f;
-                    if (eval_assign_score<bfloat>(
-                            X_bf16, C_bf16, row, glob_c, d, my_rn, c_norm2, dot, spherical, sc))
+                    if (eval_assign_score<ElemT>(
+                            X_assign, C_eff, row, glob_c, d, my_rn, c_norm2, dot, spherical, sc))
                     {
                         if (best_l == EMEANS_INVALID_LABEL || sc < best_s || (sc == best_s && glob_c < best_l)) {
                             best_s = sc;
@@ -990,8 +920,8 @@ kernel void emeans_assign_bf16_simdgroup(
                 }
             } else {
                 chunk_labels[row] = best_l;
-                chunk_dists[row] = finalize_row_dist_bf16(
-                    X_bf16, C_bf16, row, best_l, d, my_rn, best_s, spherical, fault_flags);
+                chunk_dists[row] = finalize_row_dist<ElemT>(
+                    X_assign, C_eff, row, best_l, d, my_rn, best_s, spherical, fault_flags);
                 if (has_epoch_labels != 0u) {
                     epoch_labels[epoch_off + row] = best_l;
                 }
@@ -1002,6 +932,39 @@ kernel void emeans_assign_bf16_simdgroup(
             part_labels[p_off] = best_l;
         }
     }
+}
+
+kernel void emeans_assign_bf16_simdgroup(
+    device const bfloat *X_bf16 [[buffer(0)]],
+    device const bfloat *C_bf16 [[buffer(1)]],
+    device const float *row_norm2 [[buffer(2)]],
+    device const float *norm2_c [[buffer(3)]],
+    device uint *chunk_labels [[buffer(4)]],
+    device float *chunk_dists [[buffer(5)]],
+    device uint *epoch_labels [[buffer(6)]],
+    device float *part_scores [[buffer(7)]],
+    device uint *part_labels [[buffer(8)]],
+    constant uint &M [[buffer(9)]],
+    constant uint &d [[buffer(10)]],
+    constant uint &c_start [[buffer(11)]],
+    constant uint &c_end [[buffer(12)]],
+    constant uint &part_c [[buffer(13)]],
+    constant uint &split_c [[buffer(14)]],
+    constant uint &spherical [[buffer(15)]],
+    constant uint &has_epoch_labels [[buffer(16)]],
+    constant uint &epoch_off [[buffer(17)]],
+    device atomic_uint *fault_flags [[buffer(18)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    uint sid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float sg_a[4][64];
+    threadgroup float sg_b[4][256];
+    threadgroup float sg_c[4][256];
+    emeans_assign_simdgroup_body<bfloat>(
+        X_bf16, C_bf16, row_norm2, norm2_c, chunk_labels, chunk_dists, epoch_labels,
+        part_scores, part_labels, M, d, c_start, c_end, part_c, split_c, spherical,
+        has_epoch_labels, epoch_off, fault_flags, sg_a, sg_b, sg_c, tgpig, sid, lane);
 }
 
 kernel void emeans_assign_f32_simdgroup(
@@ -1031,118 +994,10 @@ kernel void emeans_assign_f32_simdgroup(
     threadgroup float sg_a[4][64];
     threadgroup float sg_b[4][256];
     threadgroup float sg_c[4][256];
-
-    const uint row0 = tgpig.x * 32u + sid * 8u;
-    if (sid >= 4u || row0 >= M || c_start >= c_end) return;
-
-    const uint c_len = c_end - c_start;
-    const uint my_r = lane >> 2u;
-    const uint my_part = lane & 3u;
-    const uint row = row0 + my_r;
-    const float my_rn = (spherical == 0u && row < M) ? row_norm2[row] : 0.0f;
-    float best_s = EMEANS_MAX_SENTINEL;
-    uint best_l = EMEANS_INVALID_LABEL;
-
-    for (uint tx = 0u; tx < c_len; tx += 32u) {
-        simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-        simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-        simdgroup_float8x8 acc2 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-        simdgroup_float8x8 acc3 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-
-        for (ulong k0 = 0ul; k0 < (ulong)d; k0 += 8ul) {
-            for (uint i = lane; i < 64u; i += 32u) {
-                const uint r = i >> 3u;
-                const uint kk = i & 7u;
-                sg_a[sid][i] = (row0 + r < M && k0 + (ulong)kk < (ulong)d)
-                    ? X_f32[(ulong)(row0 + r) * (ulong)d + k0 + (ulong)kk]
-                    : 0.0f;
-            }
-            for (uint i = lane; i < 256u; i += 32u) {
-                const uint kk = i >> 5u;
-                const uint cn = i & 31u;
-                const uint loc_c = tx + cn;
-                sg_b[sid][i] = (loc_c < c_len && k0 + (ulong)kk < (ulong)d)
-                    ? C_f32[(ulong)(c_start + loc_c) * (ulong)d + k0 + (ulong)kk]
-                    : 0.0f;
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-
-            simdgroup_float8x8 a_mat, b0, b1, b2, b3;
-            simdgroup_load(a_mat, sg_a[sid], 8);
-            simdgroup_load(b0, sg_b[sid] + 0, 32);
-            simdgroup_load(b1, sg_b[sid] + 8, 32);
-            simdgroup_load(b2, sg_b[sid] + 16, 32);
-            simdgroup_load(b3, sg_b[sid] + 24, 32);
-            simdgroup_multiply_accumulate(acc0, a_mat, b0, acc0);
-            simdgroup_multiply_accumulate(acc1, a_mat, b1, acc1);
-            simdgroup_multiply_accumulate(acc2, a_mat, b2, acc2);
-            simdgroup_multiply_accumulate(acc3, a_mat, b3, acc3);
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-        }
-
-        simdgroup_store(acc0, sg_c[sid] + 0, 32);
-        simdgroup_store(acc1, sg_c[sid] + 8, 32);
-        simdgroup_store(acc2, sg_c[sid] + 16, 32);
-        simdgroup_store(acc3, sg_c[sid] + 24, 32);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (row < M) {
-            for (uint j = 0u; j < 8u; ++j) {
-                const uint cn = my_part * 8u + j;
-                const uint loc_c = tx + cn;
-                if (loc_c < c_len) {
-                    const uint glob_c = c_start + loc_c;
-                    const float dot = sg_c[sid][my_r * 32u + cn];
-                    const float c_norm2 = (spherical != 0u) ? 0.0f : norm2_c[glob_c];
-                    float sc = 0.0f;
-                    if (eval_assign_score<float>(
-                            X_f32, C_f32, row, glob_c, d, my_rn, c_norm2, dot, spherical, sc))
-                    {
-                        if (best_l == EMEANS_INVALID_LABEL || sc < best_s || (sc == best_s && glob_c < best_l)) {
-                            best_s = sc;
-                            best_l = glob_c;
-                        }
-                    }
-                }
-            }
-        }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    for (ushort off = 1u; off <= 2u; off <<= 1u) {
-        const float os = simd_shuffle_xor(best_s, off);
-        const uint ol = simd_shuffle_xor(best_l, off);
-        if (ol != EMEANS_INVALID_LABEL
-            && (best_l == EMEANS_INVALID_LABEL || os < best_s || (os == best_s && ol < best_l)))
-        {
-            best_s = os;
-            best_l = ol;
-        }
-    }
-
-    if (my_part == 0u && row < M) {
-        if (split_c <= 1u) {
-            if (best_l == EMEANS_INVALID_LABEL) {
-                atomic_fetch_or_explicit(fault_flags, FAULT_DIST_NONFINITE, memory_order_relaxed);
-                chunk_labels[row] = c_start;
-                chunk_dists[row] = 0.0f;
-                if (has_epoch_labels != 0u) {
-                    epoch_labels[epoch_off + row] = c_start;
-                }
-            } else {
-                chunk_labels[row] = best_l;
-                chunk_dists[row] = finalize_row_dist_f32(
-                    X_f32, C_f32, row, best_l, d, my_rn, best_s, spherical, fault_flags);
-                if (has_epoch_labels != 0u) {
-                    epoch_labels[epoch_off + row] = best_l;
-                }
-            }
-        } else {
-            const ulong p_off = (ulong)part_c * (ulong)M + (ulong)row;
-            part_scores[p_off] = best_s;
-            part_labels[p_off] = best_l;
-        }
-    }
+    emeans_assign_simdgroup_body<float>(
+        X_f32, C_f32, row_norm2, norm2_c, chunk_labels, chunk_dists, epoch_labels,
+        part_scores, part_labels, M, d, c_start, c_end, part_c, split_c, spherical,
+        has_epoch_labels, epoch_off, fault_flags, sg_a, sg_b, sg_c, tgpig, sid, lane);
 }
 
 // =============================================================================
@@ -1197,12 +1052,12 @@ kernel void emeans_reduce_split_c(
 
     chunk_labels[row] = best_l;
     if (use_bf16_assign != 0u) {
-        chunk_dists[row] = finalize_row_dist_bf16(
+        chunk_dists[row] = finalize_row_dist<bfloat>(
             (device const bfloat *)X_assign,
             (device const bfloat *)C_eff,
             row, best_l, d, row_norm2[row], best_s, spherical, fault_flags);
     } else {
-        chunk_dists[row] = finalize_row_dist_f32(
+        chunk_dists[row] = finalize_row_dist<float>(
             (device const float *)X_assign,
             (device const float *)C_eff,
             row, best_l, d, row_norm2[row], best_s, spherical, fault_flags);
@@ -1387,14 +1242,15 @@ kernel void emeans_find_bucket_bounds(
     }
 }
 
-kernel void emeans_gather_slice_partials_bf16(
-    device const ulong *sorted_keys [[buffer(0)]],
-    device const bfloat *X_bf16 [[buffer(1)]],
-    device const uint2 *slice_meta [[buffer(2)]],
-    device const uint *overflow_slice_count [[buffer(3)]],
-    device float *slice_partials [[buffer(4)]],
-    constant uint &d [[buffer(5)]],
-    uint2 gid [[thread_position_in_grid]])
+template <typename ElemT>
+inline void emeans_gather_slice_partials_body(
+    device const ulong *sorted_keys,
+    device const ElemT *X_rows,
+    device const uint2 *slice_meta,
+    device const uint *overflow_slice_count,
+    device float *slice_partials,
+    uint d,
+    uint2 gid)
 {
     const uint col = gid.x;
     const uint slice_id = gid.y;
@@ -1404,9 +1260,22 @@ kernel void emeans_gather_slice_partials_bf16(
     float acc = 0.0f;
     for (uint p = bounds.x; p < bounds.y; ++p) {
         const uint local_r = (uint)(sorted_keys[p] & 0xfffful);
-        acc += float(X_bf16[(ulong)local_r * (ulong)d + (ulong)col]);
+        acc += float(X_rows[(ulong)local_r * (ulong)d + (ulong)col]);
     }
     slice_partials[(ulong)slice_id * (ulong)d + (ulong)col] = acc;
+}
+
+kernel void emeans_gather_slice_partials_bf16(
+    device const ulong *sorted_keys [[buffer(0)]],
+    device const bfloat *X_bf16 [[buffer(1)]],
+    device const uint2 *slice_meta [[buffer(2)]],
+    device const uint *overflow_slice_count [[buffer(3)]],
+    device float *slice_partials [[buffer(4)]],
+    constant uint &d [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    emeans_gather_slice_partials_body<bfloat>(
+        sorted_keys, X_bf16, slice_meta, overflow_slice_count, slice_partials, d, gid);
 }
 
 kernel void emeans_gather_slice_partials_f32(
@@ -1418,17 +1287,8 @@ kernel void emeans_gather_slice_partials_f32(
     constant uint &d [[buffer(5)]],
     uint2 gid [[thread_position_in_grid]])
 {
-    const uint col = gid.x;
-    const uint slice_id = gid.y;
-    if (col >= d || slice_id >= overflow_slice_count[0]) return;
-
-    const uint2 bounds = slice_meta[slice_id];
-    float acc = 0.0f;
-    for (uint p = bounds.x; p < bounds.y; ++p) {
-        const uint local_r = (uint)(sorted_keys[p] & 0xfffful);
-        acc += X_f32[(ulong)local_r * (ulong)d + (ulong)col];
-    }
-    slice_partials[(ulong)slice_id * (ulong)d + (ulong)col] = acc;
+    emeans_gather_slice_partials_body<float>(
+        sorted_keys, X_f32, slice_meta, overflow_slice_count, slice_partials, d, gid);
 }
 
 kernel void emeans_fold_slice_partials(

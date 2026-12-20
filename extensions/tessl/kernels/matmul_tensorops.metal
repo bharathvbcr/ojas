@@ -369,6 +369,8 @@ kernel void matmul2d_tensorops_bf16_f32(
 NN_COOP_KERNEL(matmul2d_tensorops_bf16_f32_64x64_sg4,  bfloat,  64, 64, 4, false)
 NN_COOP_KERNEL(matmul2d_tensorops_f32_relaxed,            float, 128, 64, 4, true)
 NN_COOP_KERNEL(matmul2d_tensorops_f32_relaxed_64x64_sg4,  float,  64, 64, 4, true)
+NN_COOP_KERNEL(matmul2d_tensorops_f32_exact,              float, 128, 64, 4, false)
+NN_COOP_KERNEL(matmul2d_tensorops_f32_exact_64x64_sg4,    float,  64, 64, 4, false)
 
 /// Epilogue variants: `C = act(alpha * A@B + beta * C_prev + bias)`.
 ///
@@ -615,6 +617,43 @@ inline void mm_nt_coop_f16(device half *A, device half *B, device float *C,
 
 TN_NT_COOP_F16_KERNEL(matmul2d_tensorops_nt_f16_f32, mm_nt_coop_f16, 128, 64, 4, false)
 
+/// TN / NT exact-f32 GEMMs — cooperative destination tensor (RELAXED=false):
+/// f32 register accumulator, C written once (no per-K-step device C traffic),
+/// walked by `tile_walk`. 128x64 and 64x64 tiles on four simdgroups.
+template <int SM, int SN, int NSG, bool ACCUM>
+inline void mm_tn_coop_f32(device float *A, device float *B, device float *C,
+                           uint M, uint N, uint K, uint tiles_n, uint tiles_m,
+                           uint tgpig) {
+    mm_coop<float, SM, SN, NSG, true, false, false, ACCUM, false, walk_by_b>(
+        A, B, C, M, N, K, tiles_n, tiles_m, tgpig, nullptr, 1.0f, 0.0f, 0u);
+}
+
+template <int SM, int SN, int NSG, bool ACCUM>
+inline void mm_nt_coop_f32(device float *A, device float *B, device float *C,
+                           uint M, uint N, uint K, uint tiles_n, uint tiles_m,
+                           uint tgpig) {
+    mm_coop<float, SM, SN, NSG, false, true, false, ACCUM, false, walk_by_b>(
+        A, B, C, M, N, K, tiles_n, tiles_m, tgpig, nullptr, 1.0f, 0.0f, 0u);
+}
+
+#define TN_NT_COOP_F32_KERNEL(NAME, IMPL, SM, SN, NSG, ACCUM)                  \
+    kernel void NAME(device float *A [[buffer(0)]],                            \
+                     device float *B [[buffer(1)]],                            \
+                     device float *C [[buffer(2)]],                            \
+                     constant uint &M [[buffer(3)]],                           \
+                     constant uint &N [[buffer(4)]],                           \
+                     constant uint &K [[buffer(5)]],                           \
+                     constant uint &tiles_n [[buffer(6)]],                     \
+                     constant uint &tiles_m [[buffer(7)]],                     \
+                     uint tgpig [[threadgroup_position_in_grid]]) {            \
+        IMPL<SM, SN, NSG, ACCUM>(A, B, C, M, N, K, tiles_n, tiles_m, tgpig);   \
+    }
+
+TN_NT_COOP_F32_KERNEL(matmul2d_tensorops_tn_f32_exact,           mm_tn_coop_f32, 128, 64, 4, false)
+TN_NT_COOP_F32_KERNEL(matmul2d_tensorops_tn_f32_exact_64x64_sg4, mm_tn_coop_f32,  64, 64, 4, false)
+TN_NT_COOP_F32_KERNEL(matmul2d_tensorops_nt_f32_exact,           mm_nt_coop_f32, 128, 64, 4, false)
+TN_NT_COOP_F32_KERNEL(matmul2d_tensorops_nt_f32_exact_64x64_sg4, mm_nt_coop_f32,  64, 64, 4, false)
+
 /// NT with a per-column f32 bias and an optional bf16 round, in the register
 /// epilogue: `C = round_opt(f32(A @ B^T) + bias[n])`, stored f32. The body is
 /// `matmul2d_tensorops_nt_bf16_f32`'s own instantiation of `mm_coop` (same
@@ -642,5 +681,65 @@ TN_NT_COOP_F16_KERNEL(matmul2d_tensorops_nt_f16_f32, mm_nt_coop_f16, 128, 64, 4,
                                    round_bf16);                                \
     }
 
-NT_COOP_EPI_KERNEL(matmul2d_tensorops_nt_bf16_f32_bias, bfloat, 128, 64, 4, true)
-NT_COOP_EPI_KERNEL(matmul2d_tensorops_nt_f16_f32_bias,  half,   128, 64, 4, true)
+NT_COOP_EPI_KERNEL(matmul2d_tensorops_nt_bf16_f32_bias,           bfloat, 128, 64, 4, true)
+NT_COOP_EPI_KERNEL(matmul2d_tensorops_nt_f16_f32_bias,            half,   128, 64, 4, true)
+NT_COOP_EPI_KERNEL(matmul2d_tensorops_nt_f32_exact_bias,          float,  128, 64, 4, true)
+NT_COOP_EPI_KERNEL(matmul2d_tensorops_nt_f32_exact_bias_64x64_sg4, float,  64, 64, 4, true)
+
+/// TN / NT relaxed-f32 GEMMs — cooperative 4-simdgroup destination tensor
+/// (`RELAXED=true`, per-call selection via `GemmOperands::RelaxedF32`).
+template <int SM, int SN, int NSG, bool ACCUM>
+inline void mm_tn_coop_f32_relaxed(device float *A, device float *B, device float *C,
+                                   uint M, uint N, uint K, uint tiles_n, uint tiles_m,
+                                   uint tgpig) {
+    mm_coop<float, SM, SN, NSG, true, false, true, ACCUM, false, walk_by_b>(
+        A, B, C, M, N, K, tiles_n, tiles_m, tgpig, nullptr, 1.0f, 0.0f, 0u);
+}
+
+template <int SM, int SN, int NSG, bool ACCUM>
+inline void mm_nt_coop_f32_relaxed(device float *A, device float *B, device float *C,
+                                   uint M, uint N, uint K, uint tiles_n, uint tiles_m,
+                                   uint tgpig) {
+    mm_coop<float, SM, SN, NSG, false, true, true, ACCUM, false, walk_by_b>(
+        A, B, C, M, N, K, tiles_n, tiles_m, tgpig, nullptr, 1.0f, 0.0f, 0u);
+}
+
+#define TN_NT_COOP_F32_RELAXED_KERNEL(NAME, IMPL, SM, SN, NSG, ACCUM)          \
+    kernel void NAME(device float *A [[buffer(0)]],                            \
+                     device float *B [[buffer(1)]],                            \
+                     device float *C [[buffer(2)]],                            \
+                     constant uint &M [[buffer(3)]],                           \
+                     constant uint &N [[buffer(4)]],                           \
+                     constant uint &K [[buffer(5)]],                           \
+                     constant uint &tiles_n [[buffer(6)]],                     \
+                     constant uint &tiles_m [[buffer(7)]],                     \
+                     uint tgpig [[threadgroup_position_in_grid]]) {            \
+        IMPL<SM, SN, NSG, ACCUM>(A, B, C, M, N, K, tiles_n, tiles_m, tgpig);   \
+    }
+
+TN_NT_COOP_F32_RELAXED_KERNEL(matmul2d_tensorops_tn_f32_relaxed,       mm_tn_coop_f32_relaxed, 128, 64, 4, false)
+TN_NT_COOP_F32_RELAXED_KERNEL(matmul2d_tensorops_nt_f32_relaxed,       mm_nt_coop_f32_relaxed, 128, 64, 4, false)
+TN_NT_COOP_F32_RELAXED_KERNEL(matmul2d_tensorops_tn_accum_f32_relaxed, mm_tn_coop_f32_relaxed,  64, 64, 4, true)
+TN_NT_COOP_F32_RELAXED_KERNEL(matmul2d_tensorops_nt_accum_f32_relaxed, mm_nt_coop_f32_relaxed,  64, 64, 4, true)
+
+/// NT relaxed-f32 with per-column f32 bias in the register epilogue
+/// (`RELAXED=true`, `EPILOGUE=true`, `STRICT=true` for the bias add).
+#define NT_COOP_RELAXED_EPI_KERNEL(NAME, ELEM, SM, SN, NSG, STRICT)            \
+    kernel void NAME(device ELEM *A [[buffer(0)]],                             \
+                     device ELEM *B [[buffer(1)]],                             \
+                     device float *C [[buffer(2)]],                            \
+                     constant uint &M [[buffer(3)]],                           \
+                     constant uint &N [[buffer(4)]],                           \
+                     constant uint &K [[buffer(5)]],                           \
+                     constant uint &tiles_n [[buffer(6)]],                     \
+                     constant uint &tiles_m [[buffer(7)]],                     \
+                     device const float *bias [[buffer(8)]],                   \
+                     constant uint &round_bf16 [[buffer(9)]],                  \
+                     uint tgpig [[threadgroup_position_in_grid]]) {            \
+        mm_coop<ELEM, SM, SN, NSG, false, true, true, false, true,             \
+                walk_by_b, STRICT>(A, B, C, M, N, K, tiles_n, tiles_m, tgpig, \
+                                   bias, 1.0f, 0.0f, GEMM_ACT_NONE,            \
+                                   round_bf16);                                \
+    }
+
+NT_COOP_RELAXED_EPI_KERNEL(matmul2d_tensorops_nt_f32_relaxed_bias, float, 128, 64, 4, true)

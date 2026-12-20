@@ -63,7 +63,7 @@ use std::sync::Arc;
 
 use objc2_metal::{MTLResource, MTLStorageMode};
 
-use crate::dispatch::{dispatch_1d, set_gpu_buf, set_gpu_buf_offset, set_u32};
+use crate::dispatch::{dispatch_1d, dispatch_2d_tg, set_gpu_buf, set_gpu_buf_offset, set_u32};
 use crate::nn::{require, require_disjoint_writes, require_runtime, QuantShape};
 use crate::runtime::GpuRuntime;
 use crate::tensor::GpuBuffer;
@@ -151,6 +151,7 @@ fn plan(
     bank: &DequantAffineBank<'_>,
     out: &GpuBuffer,
     fault: &GpuBuffer,
+    fault_byte_offset: usize,
     shape: &QuantShape,
 ) -> Result<Plan, String> {
     let entry = bits.entry();
@@ -182,6 +183,20 @@ fn plan(
     require::<u16>(rt, bank.biases, groups, format_args!("{entry} biases"))?;
     require::<u16>(rt, out, elems, format_args!("{entry} out"))?;
     require::<u32>(rt, fault, 1, format_args!("{entry} fault"))?;
+    if !fault_byte_offset.is_multiple_of(4) {
+        return Err(format!(
+            "{entry} fault: byte offset {fault_byte_offset} is not 4-byte aligned for a u32 fault word"
+        ));
+    }
+    let fault_end = fault_byte_offset
+        .checked_add(4)
+        .ok_or_else(|| format!("{entry} fault: byte offset {fault_byte_offset} overflows usize"))?;
+    if fault_end > fault.nbytes() {
+        return Err(format!(
+            "{entry} fault: word at byte range {fault_byte_offset}..{fault_end} exceeds buffer length {}",
+            fault.nbytes()
+        ));
+    }
     // `check_dequant_affine_fault` reads this word on the host, so storage the CPU
     // cannot map is refused here, not after the dispatch has been encoded.
     let mode = fault.metal().storageMode();
@@ -214,7 +229,20 @@ pub fn validate_dequant_affine_bf16(
     fault: &GpuBuffer,
     shape: QuantShape,
 ) -> Result<(), String> {
-    plan(rt, bits, &bank, out, fault, &shape).map(|_| ())
+    validate_dequant_affine_bf16_at_offset(rt, bits, bank, out, fault, 0, shape)
+}
+
+/// Check everything [`dequant_affine_bf16_at_offset`] checks, without encoding.
+pub fn validate_dequant_affine_bf16_at_offset(
+    rt: &GpuRuntime,
+    bits: AffineBits,
+    bank: DequantAffineBank<'_>,
+    out: &GpuBuffer,
+    fault: &GpuBuffer,
+    fault_byte_offset: usize,
+    shape: QuantShape,
+) -> Result<(), String> {
+    plan(rt, bits, &bank, out, fault, fault_byte_offset, &shape).map(|_| ())
 }
 
 /// Dequantise `bank` (`shape`, `bits`-bit codes) into the bf16 matrix `out`,
@@ -249,7 +277,27 @@ pub fn dequant_affine_bf16(
     fault: &GpuBuffer,
     shape: QuantShape,
 ) -> Result<(), String> {
-    let p = plan(rt, bits, &bank, out, fault, &shape)?;
+    dequant_affine_bf16_at_offset(rt, bits, bank, out, fault, 0, shape)
+}
+
+/// [`dequant_affine_bf16`] binding the `u32` fault word at `fault_byte_offset`
+/// within `fault`.
+///
+/// `fault_byte_offset` must be 4-byte aligned and `fault_byte_offset + 4` must
+/// not exceed `fault.nbytes()`. Callers that pack many status slots into a
+/// single slab buffer pass the slab and each op's slot byte offset here, and
+/// read the word back with [`check_dequant_affine_fault_at_offset`] (or their
+/// own slab scan after [`GpuRuntime::synchronize`]).
+pub fn dequant_affine_bf16_at_offset(
+    rt: &Arc<GpuRuntime>,
+    bits: AffineBits,
+    bank: DequantAffineBank<'_>,
+    out: &GpuBuffer,
+    fault: &GpuBuffer,
+    fault_byte_offset: usize,
+    shape: QuantShape,
+) -> Result<(), String> {
+    let p = plan(rt, bits, &bank, out, fault, fault_byte_offset, &shape)?;
     if p.words == 0 {
         return Ok(());
     }
@@ -259,7 +307,7 @@ pub fn dequant_affine_bf16(
         set_gpu_buf(bnd, bank.scales, 1);
         set_gpu_buf(bnd, bank.biases, 2);
         set_gpu_buf(bnd, out, 3);
-        set_gpu_buf(bnd, fault, 4);
+        set_gpu_buf_offset(bnd, fault, fault_byte_offset, 4);
         set_u32(bnd, p.words as u32, 5);
         set_u32(bnd, p.group_shift, 6);
     })
@@ -319,15 +367,42 @@ impl std::error::Error for DequantAffineFault {}
 /// work. Call it at a point where the caller has already called
 /// [`GpuRuntime::synchronize`] (see the protocol on [`dequant_affine_bf16`]).
 pub fn check_dequant_affine_fault(fault: &GpuBuffer) -> Result<(), DequantAffineFault> {
-    if fault.nbytes() < 4 {
+    check_dequant_affine_fault_at_offset(fault, 0)
+}
+
+/// [`check_dequant_affine_fault`] for a fault word at `fault_byte_offset`
+/// within `fault` (the offset passed to [`dequant_affine_bf16_at_offset`]).
+pub fn check_dequant_affine_fault_at_offset(
+    fault: &GpuBuffer,
+    fault_byte_offset: usize,
+) -> Result<(), DequantAffineFault> {
+    if !fault_byte_offset.is_multiple_of(4) {
         return Err(DequantAffineFault::Unread {
-            why: format!("the fault buffer is {} bytes, a u32 needs 4", fault.nbytes()),
+            why: format!("the fault byte offset {fault_byte_offset} is not 4-byte aligned"),
+        });
+    }
+    let end = fault_byte_offset
+        .checked_add(4)
+        .ok_or_else(|| DequantAffineFault::Unread {
+            why: format!("the fault byte offset {fault_byte_offset} overflows usize"),
+        })?;
+    if end > fault.nbytes() {
+        return Err(DequantAffineFault::Unread {
+            why: format!(
+                "the fault word at {fault_byte_offset}..{end} exceeds the buffer length of {} bytes",
+                fault.nbytes()
+            ),
         });
     }
     let mapping = fault
         .try_contents_u8()
         .map_err(|why| DequantAffineFault::Unread { why })?;
-    let word = u32::from_ne_bytes([mapping[0], mapping[1], mapping[2], mapping[3]]);
+    let word = u32::from_ne_bytes([
+        mapping[fault_byte_offset],
+        mapping[fault_byte_offset + 1],
+        mapping[fault_byte_offset + 2],
+        mapping[fault_byte_offset + 3],
+    ]);
     if word == 0 {
         Ok(())
     } else {
@@ -510,5 +585,317 @@ pub fn dequant_fp8_bf16(
         set_u32(bnd, p.group_shift, 5);
         set_u32(bnd, p.data_first, 6);
         set_u32(bnd, p.scales_first, 7);
+    })
+}
+
+/// Element type of the activation (`X`) or upstream gradient (`grad_output`)
+/// bound to a fused MLX-affine quantised linear kernel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinearQInputDType {
+    /// 32-bit IEEE float (`float`).
+    F32,
+    /// 16-bit bfloat (`bfloat`).
+    Bf16,
+}
+
+impl LinearQInputDType {
+    /// Element size in bytes.
+    pub fn elem_bytes(self) -> usize {
+        match self {
+            LinearQInputDType::F32 => 4,
+            LinearQInputDType::Bf16 => 2,
+        }
+    }
+}
+
+/// Group size supported by `kernels/linear_q_affine.metal`.
+pub const LINEAR_Q_AFFINE_GROUP_SIZE: u32 = 64;
+/// Output tile edge of `kernels/linear_q_affine.metal` (32x32, 4 simdgroups = 128 threads).
+const LINEAR_Q_TILE: usize = 32;
+const LINEAR_Q_THREADS: usize = 128;
+
+fn linear_q_fwd_entry(bits: AffineBits, dtype: LinearQInputDType) -> &'static str {
+    match (bits, dtype) {
+        (AffineBits::Q4, LinearQInputDType::F32) => "linear_q_fwd_q4_f32_g64",
+        (AffineBits::Q4, LinearQInputDType::Bf16) => "linear_q_fwd_q4_bf16_g64",
+        (AffineBits::Q8, LinearQInputDType::F32) => "linear_q_fwd_q8_f32_g64",
+        (AffineBits::Q8, LinearQInputDType::Bf16) => "linear_q_fwd_q8_bf16_g64",
+    }
+}
+
+fn linear_q_bwd_in_entry(bits: AffineBits, dtype: LinearQInputDType) -> &'static str {
+    match (bits, dtype) {
+        (AffineBits::Q4, LinearQInputDType::F32) => "linear_q_bwd_in_q4_f32_g64",
+        (AffineBits::Q4, LinearQInputDType::Bf16) => "linear_q_bwd_in_q4_bf16_g64",
+        (AffineBits::Q8, LinearQInputDType::F32) => "linear_q_bwd_in_q8_f32_g64",
+        (AffineBits::Q8, LinearQInputDType::Bf16) => "linear_q_bwd_in_q8_bf16_g64",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_linear_q_common(
+    entry: &'static str,
+    rt: &GpuRuntime,
+    bits: AffineBits,
+    in_dtype: LinearQInputDType,
+    input: &GpuBuffer,
+    input_byte_offset: usize,
+    input_elems: usize,
+    bank: &DequantAffineBank<'_>,
+    out: &GpuBuffer,
+    out_elems: usize,
+    fault: &GpuBuffer,
+    fault_byte_offset: usize,
+    shape: &QuantShape,
+) -> Result<(), String> {
+    if shape.group_size != LINEAR_Q_AFFINE_GROUP_SIZE {
+        return Err(format!(
+            "{entry}: group_size {} is not supported (only {LINEAR_Q_AFFINE_GROUP_SIZE})",
+            shape.group_size
+        ));
+    }
+    if !shape.cols.is_multiple_of(shape.group_size) {
+        return Err(format!(
+            "{entry}: cols {} is not a multiple of group_size {}",
+            shape.cols, shape.group_size
+        ));
+    }
+    let (rows, cols) = (shape.rows as usize, shape.cols as usize);
+    let bit_cols = product(&[cols, bits.bits() as usize], entry)?;
+    let words = product(&[rows, bit_cols / 32], entry)?;
+    let groups = product(&[rows, cols / shape.group_size as usize], entry)?;
+
+    let elem_bytes = in_dtype.elem_bytes();
+    if !input_byte_offset.is_multiple_of(4) {
+        return Err(format!(
+            "{entry} input: byte offset {input_byte_offset} is not 4-byte aligned for Metal buffer binding"
+        ));
+    }
+    let in_bytes = product(&[input_elems, elem_bytes], entry)?;
+    let in_end = input_byte_offset
+        .checked_add(in_bytes)
+        .ok_or_else(|| format!("{entry} input: byte range overflows usize"))?;
+    if !input.belongs_to(rt) {
+        return Err(format!("{entry} input: buffer belongs to a different GpuRuntime"));
+    }
+    if in_end > input.nbytes() {
+        return Err(format!(
+            "{entry} input: byte range {input_byte_offset}..{in_end} exceeds buffer length {}",
+            input.nbytes()
+        ));
+    }
+
+    require::<u32>(rt, bank.packed, words, format_args!("{entry} packed"))?;
+    require::<u16>(rt, bank.scales, groups, format_args!("{entry} scales"))?;
+    require::<u16>(rt, bank.biases, groups, format_args!("{entry} biases"))?;
+    require::<f32>(rt, out, out_elems, format_args!("{entry} out"))?;
+    require::<u32>(rt, fault, 1, format_args!("{entry} fault"))?;
+
+    if !fault_byte_offset.is_multiple_of(4) {
+        return Err(format!(
+            "{entry} fault: byte offset {fault_byte_offset} is not 4-byte aligned for a u32 fault word"
+        ));
+    }
+    let fault_end = fault_byte_offset
+        .checked_add(4)
+        .ok_or_else(|| format!("{entry} fault: byte offset {fault_byte_offset} overflows usize"))?;
+    if fault_end > fault.nbytes() {
+        return Err(format!(
+            "{entry} fault: word at byte range {fault_byte_offset}..{fault_end} exceeds buffer length {}",
+            fault.nbytes()
+        ));
+    }
+    let mode = fault.metal().storageMode();
+    if mode != MTLStorageMode::Shared && mode != MTLStorageMode::Managed {
+        return Err(format!(
+            "{entry} fault: the buffer's storage is GPU-private ({mode:?}), so the host cannot read the fault word"
+        ));
+    }
+    require_disjoint_writes(
+        entry,
+        &[("out", out), ("fault", fault)],
+        &[
+            ("input", input),
+            ("packed", bank.packed),
+            ("scales", bank.scales),
+            ("biases", bank.biases),
+        ],
+    )?;
+    Ok(())
+}
+
+/// Validate [`linear_q_forward_affine_at_offset`] without encoding.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_linear_q_forward_affine_at_offset(
+    rt: &GpuRuntime,
+    bits: AffineBits,
+    input_dtype: LinearQInputDType,
+    x: &GpuBuffer,
+    x_byte_offset: usize,
+    bank: DequantAffineBank<'_>,
+    y: &GpuBuffer,
+    fault: &GpuBuffer,
+    fault_byte_offset: usize,
+    m: u32,
+    shape: QuantShape,
+) -> Result<(), String> {
+    let entry = linear_q_fwd_entry(bits, input_dtype);
+    let x_elems = product(&[m as usize, shape.cols as usize], entry)?;
+    let y_elems = product(&[m as usize, shape.rows as usize], entry)?;
+    validate_linear_q_common(
+        entry,
+        rt,
+        bits,
+        input_dtype,
+        x,
+        x_byte_offset,
+        x_elems,
+        &bank,
+        y,
+        y_elems,
+        fault,
+        fault_byte_offset,
+        &shape,
+    )
+}
+
+/// Fused MLX-affine quantised linear forward (`Y[M, N] = X[M, K] @ W[N, K]^T`,
+/// group size 64) reading separate `packed`, `scales`, and `biases` buffers
+/// directly without materialising `[N, K]` dense weights.
+///
+/// Any non-finite input, scale, bias, dequantised BF16 weight, or f32 output
+/// atomically stores `1` to the `u32` fault word at `fault_byte_offset` in `fault`.
+#[allow(clippy::too_many_arguments)]
+pub fn linear_q_forward_affine_at_offset(
+    rt: &Arc<GpuRuntime>,
+    bits: AffineBits,
+    input_dtype: LinearQInputDType,
+    x: &GpuBuffer,
+    x_byte_offset: usize,
+    bank: DequantAffineBank<'_>,
+    y: &GpuBuffer,
+    fault: &GpuBuffer,
+    fault_byte_offset: usize,
+    m: u32,
+    shape: QuantShape,
+) -> Result<(), String> {
+    validate_linear_q_forward_affine_at_offset(
+        rt,
+        bits,
+        input_dtype,
+        x,
+        x_byte_offset,
+        bank,
+        y,
+        fault,
+        fault_byte_offset,
+        m,
+        shape,
+    )?;
+    if shape.rows == 0 || (m == 0 && shape.cols == 0) {
+        return Ok(());
+    }
+    let entry = linear_q_fwd_entry(bits, input_dtype);
+    let pipeline = rt.pipeline(entry)?;
+    let groups_x = (shape.rows as usize).div_ceil(LINEAR_Q_TILE);
+    let groups_y = (m as usize).max(1).div_ceil(LINEAR_Q_TILE);
+    dispatch_2d_tg(rt, &pipeline, groups_x, groups_y, LINEAR_Q_THREADS, |bnd| {
+        set_gpu_buf_offset(bnd, x, x_byte_offset, 0);
+        set_gpu_buf(bnd, bank.packed, 1);
+        set_gpu_buf(bnd, bank.scales, 2);
+        set_gpu_buf(bnd, bank.biases, 3);
+        set_gpu_buf(bnd, y, 4);
+        set_gpu_buf_offset(bnd, fault, fault_byte_offset, 5);
+        set_u32(bnd, m, 6);
+        set_u32(bnd, shape.rows, 7);
+        set_u32(bnd, shape.cols, 8);
+    })
+}
+
+/// Validate [`linear_q_backward_input_affine_at_offset`] without encoding.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_linear_q_backward_input_affine_at_offset(
+    rt: &GpuRuntime,
+    bits: AffineBits,
+    grad_dtype: LinearQInputDType,
+    grad_output: &GpuBuffer,
+    grad_byte_offset: usize,
+    bank: DequantAffineBank<'_>,
+    grad_input: &GpuBuffer,
+    fault: &GpuBuffer,
+    fault_byte_offset: usize,
+    m: u32,
+    shape: QuantShape,
+) -> Result<(), String> {
+    let entry = linear_q_bwd_in_entry(bits, grad_dtype);
+    let gy_elems = product(&[m as usize, shape.rows as usize], entry)?;
+    let dx_elems = product(&[m as usize, shape.cols as usize], entry)?;
+    validate_linear_q_common(
+        entry,
+        rt,
+        bits,
+        grad_dtype,
+        grad_output,
+        grad_byte_offset,
+        gy_elems,
+        &bank,
+        grad_input,
+        dx_elems,
+        fault,
+        fault_byte_offset,
+        &shape,
+    )
+}
+
+/// Fused MLX-affine quantised linear backward-input (`dX[M, K] = dY[M, N] @ W[N, K]`,
+/// group size 64) reading separate `packed`, `scales`, and `biases` buffers
+/// directly without materialising `[N, K]` dense weights.
+///
+/// Any non-finite `grad_output`, scale, bias, dequantised BF16 weight, or f32 output
+/// atomically stores `1` to the `u32` fault word at `fault_byte_offset` in `fault`.
+#[allow(clippy::too_many_arguments)]
+pub fn linear_q_backward_input_affine_at_offset(
+    rt: &Arc<GpuRuntime>,
+    bits: AffineBits,
+    grad_dtype: LinearQInputDType,
+    grad_output: &GpuBuffer,
+    grad_byte_offset: usize,
+    bank: DequantAffineBank<'_>,
+    grad_input: &GpuBuffer,
+    fault: &GpuBuffer,
+    fault_byte_offset: usize,
+    m: u32,
+    shape: QuantShape,
+) -> Result<(), String> {
+    validate_linear_q_backward_input_affine_at_offset(
+        rt,
+        bits,
+        grad_dtype,
+        grad_output,
+        grad_byte_offset,
+        bank,
+        grad_input,
+        fault,
+        fault_byte_offset,
+        m,
+        shape,
+    )?;
+    if shape.cols == 0 || (m == 0 && shape.rows == 0) {
+        return Ok(());
+    }
+    let entry = linear_q_bwd_in_entry(bits, grad_dtype);
+    let pipeline = rt.pipeline(entry)?;
+    let groups_x = (shape.cols as usize).div_ceil(LINEAR_Q_TILE);
+    let groups_y = (m as usize).max(1).div_ceil(LINEAR_Q_TILE);
+    dispatch_2d_tg(rt, &pipeline, groups_x, groups_y, LINEAR_Q_THREADS, |bnd| {
+        set_gpu_buf_offset(bnd, grad_output, grad_byte_offset, 0);
+        set_gpu_buf(bnd, bank.packed, 1);
+        set_gpu_buf(bnd, bank.scales, 2);
+        set_gpu_buf(bnd, bank.biases, 3);
+        set_gpu_buf(bnd, grad_input, 4);
+        set_gpu_buf_offset(bnd, fault, fault_byte_offset, 5);
+        set_u32(bnd, m, 6);
+        set_u32(bnd, shape.rows, 7);
+        set_u32(bnd, shape.cols, 8);
     })
 }
