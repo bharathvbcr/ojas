@@ -315,7 +315,26 @@ fn regression_losses_extreme_range_and_underflow_match_cpu_on_wgpu() {
         1e-5,
     );
 
-    // 7. Zero-difference inputs return exact 0.0 with no faults.
+    // 7. Forward L1 & Huber with the max-rescale scale m = max|p/2 - t/2| above
+    // 2^126: a compiler that divides by m through its reciprocal flushes 1/m to
+    // zero there, which zeroed every scaled term (mean 2.25e38 came back 0).
+    let hp = Tensor::from_f32(&[3e38, 1.5e38], &[2], &b).unwrap();
+    let ht = Tensor::from_f32(&[0.0, 0.0], &[2], &b).unwrap();
+    let (dp, dt) = (g.upload(&hp).unwrap(), g.upload(&ht).unwrap());
+    assert_rel_close(
+        "l1_fwd_scale_above_2pow126",
+        &g.l1_loss_forward(&dp, &dt).unwrap(),
+        &c.l1_loss_forward(&hp, &ht).unwrap(),
+        1e-5,
+    );
+    assert_rel_close(
+        "huber_fwd_scale_above_2pow126",
+        &g.huber_loss_forward(&dp, &dt, 1.0).unwrap(),
+        &c.huber_loss_forward(&hp, &ht, 1.0).unwrap(),
+        1e-5,
+    );
+
+    // 8. Zero-difference inputs return exact 0.0 with no faults.
     let same = Tensor::from_f32(&vec![17.5f32; 5000], &[5000], &b).unwrap();
     let dsame = g.upload(&same).unwrap();
     for (name, res) in [
@@ -356,6 +375,51 @@ fn regression_losses_true_overflow_and_nan_raise_non_finite_on_wgpu() {
             .unwrap();
         g.mse_loss_forward(&p, &t).unwrap()
     });
+
+    // The wide-float rescale keeps finite means finite; it must not hide a mean
+    // that really overflows f32. n = 1, p = 1e20: the mean is 1e40.
+    check_nf("mse_loss_forward", &|g| {
+        let p = g
+            .upload(&Tensor::from_f32(&[1e20], &[1], &b).unwrap())
+            .unwrap();
+        let t = g
+            .upload(&Tensor::from_f32(&[0.0], &[1], &b).unwrap())
+            .unwrap();
+        g.mse_loss_forward(&p, &t).unwrap()
+    });
+
+    // Scale above 2^126 with a true MSE overflow: mean of (9e76, 2.25e76).
+    check_nf("mse_loss_forward", &|g| {
+        let p = g
+            .upload(&Tensor::from_f32(&[3e38, 1.5e38], &[2], &b).unwrap())
+            .unwrap();
+        let t = g
+            .upload(&Tensor::from_f32(&[0.0, 0.0], &[2], &b).unwrap())
+            .unwrap();
+        g.mse_loss_forward(&p, &t).unwrap()
+    });
+
+    // Non-finite inputs still raise from every max-rescaled loss.
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let host_p = Tensor::from_f32(&[1.0, bad, 2.0], &[3], &b).unwrap();
+        let host_t = Tensor::from_f32(&[0.0, 0.0, 0.0], &[3], &b).unwrap();
+        check_nf("mse_loss_forward", &|g| {
+            let (p, t) = (g.upload(&host_p).unwrap(), g.upload(&host_t).unwrap());
+            g.mse_loss_forward(&p, &t).unwrap()
+        });
+        check_nf("l1_loss_forward", &|g| {
+            let (p, t) = (g.upload(&host_p).unwrap(), g.upload(&host_t).unwrap());
+            g.l1_loss_forward(&p, &t).unwrap()
+        });
+        check_nf("huber_loss_forward", &|g| {
+            let (p, t) = (g.upload(&host_p).unwrap(), g.upload(&host_t).unwrap());
+            g.huber_loss_forward(&p, &t, 1.0).unwrap()
+        });
+        check_nf("mse_loss_forward", &|g| {
+            let (p, t) = (g.upload(&host_t).unwrap(), g.upload(&host_p).unwrap());
+            g.mse_loss_forward(&p, &t).unwrap()
+        });
+    }
 
     check_nf("l1_loss_forward", &|g| {
         let p = g
