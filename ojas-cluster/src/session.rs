@@ -8,7 +8,9 @@ use crate::cpu::{
     assign_cpu_tensor, charge_elems, charged_vec, decode_bf16_row_checked, fit_cpu,
     should_check_revive, CpuPool, CpuSession, MatrixData, MatrixView,
 };
-use crate::metal::{MetalEngineHandle, MetalSessionHandle};
+use crate::provider::{
+    cluster_engine_provider, ClusterEngineBackend, ClusterProviderKind, ClusterSessionBackend,
+};
 use crate::{
     resolve_recipe, scheduled_alpha, AccumulateStep, ClusterDevice, CpuMath, EmeansConfig,
     EmeansFit, EpochStat, ResolvedRecipe, UNASSIGNED_LABEL,
@@ -34,11 +36,12 @@ fn shape_err(detail: impl Into<String>) -> OjasError {
 #[derive(Debug)]
 enum EngineBackend {
     Cpu { pool: Arc<CpuPool>, math: CpuMath },
-    Metal(MetalEngineHandle),
+    Metal(Box<dyn ClusterEngineBackend>),
 }
 
-/// Reusable `e-means` compute engine keeping CPU worker threads and/or the `"ojas-cluster-metal"`
-/// GPU runtime and buffer free-list warm across calls.
+/// Reusable `e-means` compute engine keeping CPU worker threads, or a registered provider's
+/// device engine (Metal: `ojas-cluster-metal`'s GPU runtime and buffer free-list), warm across
+/// calls.
 #[derive(Debug)]
 pub struct EmeansEngine {
     device: ClusterDevice,
@@ -49,17 +52,28 @@ pub struct EmeansEngine {
 impl EmeansEngine {
     /// Open a persistent clustering engine on `device`, charging runtime/scratch allocations to `budget`.
     ///
-    /// Never falls back silently across substrates: requesting [`ClusterDevice::Metal`] when
-    /// Metal 4 is unavailable returns [`OjasError::Unsupported`].
+    /// [`ClusterDevice::Metal`] opens through the provider registered for
+    /// [`ClusterProviderKind::Metal`] (see [`crate::provider`]). Never falls back silently
+    /// across substrates: with no provider registered it returns [`OjasError::Unsupported`]
+    /// on every platform, and a registered provider whose device cannot open returns that
+    /// provider's error.
     pub fn new(device: ClusterDevice, budget: &Budget) -> Result<Self, OjasError> {
         let backend = match device {
             ClusterDevice::Cpu { threads, math } => {
                 let pool = Arc::new(CpuPool::new(threads)?);
                 EngineBackend::Cpu { pool, math }
             }
-            ClusterDevice::Metal { precision } => {
-                let handle = MetalEngineHandle::new(precision, budget)?;
-                EngineBackend::Metal(handle)
+            ClusterDevice::Metal { .. } => {
+                let provider =
+                    cluster_engine_provider(ClusterProviderKind::Metal).ok_or_else(|| {
+                        OjasError::Unsupported {
+                            op: "emeans",
+                            detail: "ClusterDevice::Metal has no registered provider; link \
+                                     ojas-cluster-metal (tessl) and call its register()"
+                                .to_string(),
+                        }
+                    })?;
+                EngineBackend::Metal(provider.open(&device, budget)?)
             }
         };
         Ok(Self {
@@ -158,7 +172,7 @@ enum SessionBackend {
         math: CpuMath,
         session: Box<CpuSession>,
     },
-    Metal(MetalSessionHandle),
+    Metal(Box<dyn ClusterSessionBackend>),
 }
 
 impl std::fmt::Debug for SessionBackend {
@@ -260,7 +274,7 @@ impl EmeansSession {
                 }
             }
             EngineBackend::Metal(metal) => {
-                let handle = MetalSessionHandle::begin(metal, &recipe, init_c.as_slice())?;
+                let handle = metal.begin_session(&recipe, init_c.as_slice())?;
                 drop(init_c);
                 SessionBackend::Metal(handle)
             }
@@ -687,6 +701,19 @@ fn accumulate_cpu_windows(
     }
     Ok(())
 }
+
+// `EmeansEngine` and `EmeansSession` keep the auto traits they had before Metal moved behind
+// `crate::provider` (all five, measured on the stub-era types): the provider backend traits
+// carry `Send + Sync + UnwindSafe + RefUnwindSafe` as supertraits so a boxed backend cannot
+// take one away. Dropping a supertrait fails this check at compile time.
+const _: () = {
+    const fn keeps_auto_traits<
+        T: Send + Sync + Unpin + std::panic::UnwindSafe + std::panic::RefUnwindSafe,
+    >() {
+    }
+    keeps_auto_traits::<EmeansEngine>();
+    keeps_auto_traits::<EmeansSession>();
+};
 
 /// One-shot convenience wrapper around [`EmeansEngine::new`] and [`EmeansEngine::fit`].
 pub fn emeans_fit(

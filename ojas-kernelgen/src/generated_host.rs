@@ -829,7 +829,7 @@ pub fn host_mse_loss_bwd(
         if !(t).is_finite() { fault = true; }
         let d: f32 = (p - t);
         let s: f32 = p_scale;
-        let _y0_v: f32 = (if (d).is_finite() { (s * d) } else { ((s * p) - (s * t)) });
+        let _y0_v: f32 = (if (d).is_finite() { (s * d) } else { ((((f64::from(s) * f64::from(p))) as f32) - (((f64::from(s) * f64::from(t))) as f32)) });
         if !_y0_v.is_finite() { fault = true; }
         y0[i] = _y0_v;
     }

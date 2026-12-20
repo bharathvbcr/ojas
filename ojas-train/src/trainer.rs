@@ -655,6 +655,7 @@ pub struct CheckpointPolicy {
 
 /// Everything about a run that is recipe rather than data.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct TrainConfig {
     /// Schedule (`schedule`).
     pub schedule: LrSchedule,
@@ -727,6 +728,97 @@ impl TrainConfig {
             tokenizer_hash: [0u8; 32],
             git_sha: [0u8; 20],
         }
+    }
+
+    /// Override the learning-rate schedule.
+    #[must_use]
+    pub fn with_schedule(mut self, schedule: LrSchedule) -> Self {
+        self.schedule = schedule;
+        self
+    }
+
+    /// Override the wall-clock cap.
+    #[must_use]
+    pub fn with_cap(mut self, cap: WallClockCap) -> Self {
+        self.cap = cap;
+        self
+    }
+
+    /// Override the optimizer recipe.
+    #[must_use]
+    pub fn with_optimizer(mut self, optimizer: OptimizerRecipe) -> Self {
+        self.optimizer = optimizer;
+        self
+    }
+
+    /// Set the gradient accumulation micro-batch count.
+    #[must_use]
+    pub fn with_grad_accum(mut self, grad_accum: u32) -> Self {
+        self.grad_accum = grad_accum;
+        self
+    }
+
+    /// Set the global gradient clipping norm threshold.
+    #[must_use]
+    pub fn with_max_grad_norm(mut self, max_grad_norm: f64) -> Self {
+        self.max_grad_norm = max_grad_norm;
+        self
+    }
+
+    /// Set the zero-based epoch index for this training call.
+    #[must_use]
+    pub fn with_epoch(mut self, epoch: u64) -> Self {
+        self.epoch = epoch;
+        self
+    }
+
+    /// Set the total number of epochs in the run.
+    #[must_use]
+    pub fn with_epochs(mut self, epochs: u64) -> Self {
+        self.epochs = epochs;
+        self
+    }
+
+    /// Set the deterministic training seed.
+    #[must_use]
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
+    }
+
+    /// Set or clear the periodic checkpoint policy.
+    #[must_use]
+    pub fn with_checkpoint(mut self, checkpoint: Option<CheckpointPolicy>) -> Self {
+        self.checkpoint = checkpoint;
+        self
+    }
+
+    /// Set or clear the ETA early-stopping rule.
+    #[must_use]
+    pub fn with_eta(mut self, eta: Option<EtaRule>) -> Self {
+        self.eta = eta;
+        self
+    }
+
+    /// Set the policy for handling non-finite losses or gradient norms.
+    #[must_use]
+    pub fn with_on_nonfinite(mut self, on_nonfinite: NonFinitePolicy) -> Self {
+        self.on_nonfinite = on_nonfinite;
+        self
+    }
+
+    /// Set the SHA-256 tokenizer hash recorded in checkpoints for provenance.
+    #[must_use]
+    pub fn with_tokenizer_hash(mut self, tokenizer_hash: [u8; 32]) -> Self {
+        self.tokenizer_hash = tokenizer_hash;
+        self
+    }
+
+    /// Set the 20-byte git commit SHA recorded in checkpoints for provenance.
+    #[must_use]
+    pub fn with_git_sha(mut self, git_sha: [u8; 20]) -> Self {
+        self.git_sha = git_sha;
+        self
     }
 }
 
@@ -3811,5 +3903,72 @@ impl ResumeState {
             )));
         }
         Ok(state)
+    }
+}
+
+#[cfg(test)]
+mod builder_tests {
+    use super::*;
+
+    #[test]
+    fn train_config_builders_set_all_fields() {
+        let sched = LrSchedule::real_ft(1e-4, 10).unwrap();
+        let opt = OptimizerRecipe::adamw(1e-4);
+        let cap = WallClockCap::new(600.0).unwrap();
+
+        let base = TrainConfig::new(sched, opt.clone(), cap);
+        assert_eq!(base.grad_accum, 1);
+        assert_eq!(base.max_grad_norm, 1.0);
+        assert_eq!(base.epoch, 0);
+        assert_eq!(base.epochs, 1);
+        assert_eq!(base.seed, 0);
+        assert_eq!(base.checkpoint, None);
+        assert_eq!(base.eta, None);
+        assert_eq!(base.on_nonfinite, NonFinitePolicy::Abort);
+        assert_eq!(base.tokenizer_hash, [0u8; 32]);
+        assert_eq!(base.git_sha, [0u8; 20]);
+
+        let ckpt = CheckpointPolicy {
+            dir: PathBuf::from("/tmp/ckpt"),
+            every: 5,
+        };
+        let eta = EtaRule {
+            at_step: 10,
+            margin_s: 60.0,
+        };
+        let tok_hash = [0xABu8; 32];
+        let git_sha = [0xCDu8; 20];
+        let new_sched = LrSchedule::real_ft(2e-4, 20).unwrap();
+        let new_opt = OptimizerRecipe::hybrid(0.02, 1e-3);
+        let new_cap = WallClockCap::new(1200.0).unwrap();
+
+        let built = base
+            .with_schedule(new_sched)
+            .with_cap(new_cap)
+            .with_optimizer(new_opt.clone())
+            .with_grad_accum(4)
+            .with_max_grad_norm(0.5)
+            .with_epoch(1)
+            .with_epochs(3)
+            .with_seed(42)
+            .with_checkpoint(Some(ckpt.clone()))
+            .with_eta(Some(eta))
+            .with_on_nonfinite(NonFinitePolicy::SkipBatch)
+            .with_tokenizer_hash(tok_hash)
+            .with_git_sha(git_sha);
+
+        assert_eq!(built.schedule, new_sched);
+        assert_eq!(built.cap, new_cap);
+        assert_eq!(built.optimizer, new_opt);
+        assert_eq!(built.grad_accum, 4);
+        assert_eq!(built.max_grad_norm, 0.5);
+        assert_eq!(built.epoch, 1);
+        assert_eq!(built.epochs, 3);
+        assert_eq!(built.seed, 42);
+        assert_eq!(built.checkpoint, Some(ckpt));
+        assert_eq!(built.eta, Some(eta));
+        assert_eq!(built.on_nonfinite, NonFinitePolicy::SkipBatch);
+        assert_eq!(built.tokenizer_hash, tok_hash);
+        assert_eq!(built.git_sha, git_sha);
     }
 }

@@ -19,7 +19,7 @@ use ojas_train::run_control::{MonotonicClock, WallClockCap};
 use ojas_train::schedule::LrSchedule;
 use ojas_train::step::BatchStepProvider;
 use ojas_train::trainer::{
-    CheckpointPolicy, EpochSource, Hooks, NonFinitePolicy, ResumeState, TrainConfig, TrainResult,
+    CheckpointPolicy, EpochSource, Hooks, ResumeState, TrainConfig, TrainResult,
 };
 use ojas_train::{parameters_digest, train, train_epochs};
 
@@ -113,21 +113,13 @@ fn cpu() -> CpuBackend {
 }
 
 fn config(total_steps: u64, checkpoint: Option<CheckpointPolicy>) -> TrainConfig {
-    TrainConfig {
-        schedule: LrSchedule::new(LR, total_steps, 1, LR / 10.0).unwrap(),
-        cap: WallClockCap::new(3600.0).unwrap(),
-        grad_accum: 1,
-        optimizer: OptimizerRecipe::adamw(LR),
-        max_grad_norm: 1.0,
-        epoch: 0,
-        epochs: 1,
-        seed: SEED,
-        checkpoint,
-        eta: None,
-        on_nonfinite: NonFinitePolicy::Abort,
-        tokenizer_hash: [0; 32],
-        git_sha: [0; 20],
-    }
+    TrainConfig::new(
+        LrSchedule::new(LR, total_steps, 1, LR / 10.0).unwrap(),
+        OptimizerRecipe::adamw(LR),
+        WallClockCap::new(3600.0).unwrap(),
+    )
+    .with_seed(SEED)
+    .with_checkpoint(checkpoint)
 }
 
 fn run<B: Backend>(

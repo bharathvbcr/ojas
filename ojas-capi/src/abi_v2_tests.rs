@@ -84,6 +84,7 @@ fn abi_v2_version_and_opcode_table() {
 
 #[test]
 fn control_opcode_routes_root_and_plugin_mutations() {
+    let _g = crate::tests::guard();
     let tmp = std::env::temp_dir();
     let tmp_str = tmp.to_str().unwrap();
 
@@ -118,6 +119,7 @@ fn control_opcode_routes_root_and_plugin_mutations() {
 
 #[test]
 fn decision_new_score_and_bce_step_reduce_loss_on_cpu() {
+    let _g = crate::tests::guard();
     clear_sessions();
 
     let new_payload = Writer::default()
@@ -301,6 +303,7 @@ fn calibrate_fit_apply_report_and_dual_threshold_round_trip() {
 
 #[test]
 fn dpo_open_and_step_work_with_lora_enabled_and_disabled() {
+    let _g = crate::tests::guard();
     clear_sessions();
 
     for lora_enabled in [true, false] {
@@ -386,6 +389,7 @@ impl ExternalDeviceProvider for MockCudaProvider {
 
 #[test]
 fn system_profile_flag_device_cuda_fails_closed_and_probes_mock_provider() {
+    let _g = crate::tests::guard();
     let _ = unregister_external_device_provider(DEVICE_CUDA);
     clear_cuda_plugin();
 
@@ -492,6 +496,7 @@ impl PluginLoader for MockStatsLoader {
 
 #[test]
 fn device_memory_stats_aggregates_active_cuda_plugin_vram() {
+    let _g = crate::tests::guard();
     clear_cuda_plugin();
     let _ = unregister_external_device_provider(DEVICE_CUDA);
 

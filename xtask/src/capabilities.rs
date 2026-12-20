@@ -200,12 +200,6 @@ pub fn collect(repo_root: &Path) -> Result<Capabilities, String> {
     let backend_specs = [
         ("cpu", "ojas-cpu", "ojas-cpu/src/backend.rs", "CpuBackend"),
         (
-            "metal",
-            "ojas-metal",
-            "ojas-metal/src/backend.rs",
-            "MetalBackend",
-        ),
-        (
             "wgpu",
             "ojas-wgpu",
             "ojas-wgpu/src/backend.rs",

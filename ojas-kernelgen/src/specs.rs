@@ -463,6 +463,10 @@ pub fn shared_specs() -> Vec<KernelSpec> {
                     check_finite(var("t")),
                     let_f32("d", binary(Sub, var("p"), var("t"))),
                     let_f32("s", param("scale")),
+                    // When p - t overflows, scale each operand first. The two
+                    // products go through the wide float (which rounds a normal
+                    // product exactly as f32 does) so a shader compiler cannot
+                    // factor (s * p) - (s * t) back into the overflowing s * d.
                     store(
                         "y0",
                         select(
@@ -470,8 +474,8 @@ pub fn shared_specs() -> Vec<KernelSpec> {
                             binary(Mul, var("s"), var("d")),
                             binary(
                                 Sub,
-                                binary(Mul, var("s"), var("p")),
-                                binary(Mul, var("s"), var("t")),
+                                narrow(binary(Mul, widen(var("s")), widen(var("p")))),
+                                narrow(binary(Mul, widen(var("s")), widen(var("t")))),
                             ),
                         ),
                     ),
