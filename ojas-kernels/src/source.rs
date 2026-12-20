@@ -502,6 +502,7 @@ pub fn wgsl_module(module: WgslModule) -> Result<String, OjasError> {
             src.push_str(REDUCE);
         }
         WgslModule::Norm => {
+            src.push_str(GENERATED_WIDE);
             src.push_str(TREE);
             src.push_str(NORM);
         }
@@ -701,12 +702,13 @@ mod tests {
         }
     }
 
-    /// Every name `generated_wide.wgsl` declares is declared there once and in
-    /// no other WGSL source, so a hand-written module that needs a wide-float,
-    /// rescale or quotient helper prepends the prelude instead of carrying a
-    /// copy (which no composed module would catch if the copy's module never
-    /// meets the prelude). Every `.wgsl` file in `src/wgsl` is read, so a new
-    /// one is covered without being listed.
+    /// Every name `generated_wide.wgsl` or `common.wgsl` declares is declared
+    /// there once and in no other WGSL source, so a hand-written module that
+    /// needs a wide-float, rescale, quotient or power-of-two scaling helper
+    /// takes the shared one instead of carrying a copy (which no composed
+    /// module would catch if the copy's module never meets the prelude).
+    /// Every `.wgsl` file in `src/wgsl` is read, so a new one is covered
+    /// without being listed.
     #[test]
     fn the_shared_helpers_have_exactly_one_definition() {
         let wide = top_level_names(GENERATED_WIDE);
@@ -714,32 +716,122 @@ mod tests {
             wide.iter().any(|n| n == "GenWideFloat") && wide.iter().any(|n| n == "gen_quot"),
             "the prelude lost its helpers: {wide:?}"
         );
-        let dup = duplicates(&wide);
-        assert!(dup.is_empty(), "generated_wide.wgsl declares {dup:?} twice");
+        let common = top_level_names(COMMON);
+        assert!(
+            common.iter().any(|n| n == "pow2_scale") && common.iter().any(|n| n == "div_pow2"),
+            "common.wgsl lost its scaling helpers: {common:?}"
+        );
+        for (owner, names) in [("generated_wide.wgsl", &wide), ("common.wgsl", &common)] {
+            let dup = duplicates(names);
+            assert!(dup.is_empty(), "{owner} declares {dup:?} twice");
+        }
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/wgsl");
         let mut files = 0usize;
         for entry in std::fs::read_dir(&dir).unwrap() {
             let path = entry.unwrap().path();
+            let file = path.file_name().and_then(|f| f.to_str()).unwrap_or("");
             if path.extension().and_then(|e| e.to_str()) != Some("wgsl")
-                || path.file_name().and_then(|f| f.to_str()) == Some("generated_wide.wgsl")
+                || file == "generated_wide.wgsl"
+                || file == "common.wgsl"
             {
                 continue;
             }
             files += 1;
             let text = std::fs::read_to_string(&path).unwrap();
             let names = top_level_names(&text);
-            let copies: Vec<&String> = wide.iter().filter(|n| names.contains(n)).collect();
-            assert!(
-                copies.is_empty(),
-                "{} redefines {copies:?}, which generated_wide.wgsl owns",
-                path.display()
-            );
+            for (owner, shared) in [("generated_wide.wgsl", &wide), ("common.wgsl", &common)] {
+                let copies: Vec<&String> = shared.iter().filter(|n| names.contains(n)).collect();
+                assert!(
+                    copies.is_empty(),
+                    "{} redefines {copies:?}, which {owner} owns",
+                    path.display()
+                );
+            }
         }
         assert!(
             files >= 20,
             "only {files} WGSL sources found in {}",
             dir.display()
         );
+    }
+
+    /// The norm and clip kernels never divide by a row's or chunk's scale
+    /// with a bare `/`: the scale is `pow2_scale`'s power of two, and they
+    /// multiply by its exact reciprocal or divide through `div_pow2`. wgpu
+    /// compiles with fast math, so `d / m` is `d * (1 / m)`, zero once m
+    /// passes 2^126 (a ±3e38 row then normalized to zeros or faulted, and
+    /// clip_grad_norm reported a norm of 0 where it overflows). The two
+    /// allowlisted clip divides keep their bits below 2^126 and sit behind
+    /// the exponent guard pinned below. Structural, because no host run
+    /// reproduces the reciprocal; `fast_math_range_parity.rs` in
+    /// `ojas-wgpu` is the behavioural check.
+    #[test]
+    fn norm_and_clip_never_divide_by_their_scales() {
+        const SCALES: [&str; 8] = ["m", "M", "scale", "scale_m", "big", "p", "ps", "rs"];
+        const ALLOWED: [(&str, &str); 2] = [
+            ("let r = v[j] / m;", "m below 2^126"),
+            ("let r = part[i].x / big;", "big below 2^126"),
+        ];
+        for (allowed, why) in ALLOWED {
+            assert_eq!(
+                CLIP.lines().filter(|l| l.trim() == allowed).count(),
+                1,
+                "clip.wgsl must hold `{allowed}` ({why}) exactly once"
+            );
+        }
+        for (file, src) in [("norm.wgsl", NORM), ("clip.wgsl", CLIP)] {
+            for (n, line) in src.lines().enumerate() {
+                if file == "clip.wgsl" && ALLOWED.iter().any(|(a, _)| line.trim() == *a) {
+                    continue;
+                }
+                let code = line.split("//").next().unwrap_or("");
+                for (at, _) in code.match_indices(" / ") {
+                    let divisor: String = code[at + 3..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    assert!(
+                        !SCALES.contains(&divisor.as_str()),
+                        "{file}:{}: divides by the scale `{divisor}` with a bare `/`: {}",
+                        n + 1,
+                        line.trim()
+                    );
+                }
+            }
+        }
+        for (file, src, calls) in [
+            (
+                "norm.wgsl",
+                NORM,
+                &[
+                    "let u = d * ps.y;",
+                    "div_pow2(div_pow2(eps, ps.x), ps.x)",
+                    "return div_pow2(d, rs.y) * rs.x;",
+                    "let u = x0[base + c] * ps.y;",
+                    "v = div_pow2(x0[base + c], scale_m) / denom;",
+                    "let d = (x0[(img * ch + c) * sp + s] - mean) * ps.y;",
+                    "let d = (x0[base + j] - mean) * ps.y;",
+                    "let r = div_pow2(x0[base + k * 2u], M);",
+                    "gen_rescale3(rv_u, M, M)",
+                    "xhat = div_pow2(d, x2[2u * ng + row]) * x2[ng + row];",
+                    "mean = ldexp(mean_scaled, k);",
+                ][..],
+            ),
+            (
+                "clip.wgsl",
+                CLIP,
+                &[
+                    "if (bitcast<u32>(m) >= 0x7e800000u) {",
+                    "let r = v[j] * ps.y;",
+                    "if (bitcast<u32>(big) >= 0x7e800000u) {",
+                    "let r = div_pow2(part[i].x, big);",
+                ][..],
+            ),
+        ] {
+            for call in calls {
+                assert!(src.contains(call), "{file} lost `{call}`");
+            }
+        }
     }
 
     #[test]
