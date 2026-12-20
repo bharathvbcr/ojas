@@ -79,6 +79,22 @@ on:
         description: Checkout path for Lappi-decision sibling
         type: string
         default: code/research/Lappi-decision
+      checkout-tessl:
+        description: Check out bharathvbcr/tessl beside the calling repository (for manifests that reach tessl by path, e.g. through Lappi-decision's qd-metal)
+        type: boolean
+        default: false
+      tessl-ref:
+        description: Git ref for tessl sibling checkout (ignored if tessl-pin-file is set)
+        type: string
+        default: main
+      tessl-pin-file:
+        description: Path to 40-char hex SHA pin file for tessl (e.g. code/research/ojas-cuda/TESSL_PIN)
+        type: string
+        default: ''
+      tessl-path:
+        description: Checkout path for tessl sibling
+        type: string
+        default: code/research/tessl
       flock-path:
         description: Optional flock lock file path (e.g. /srv/ci/gate.lock on forge)
         type: string
@@ -161,6 +177,28 @@ jobs:
           repository: bharathvbcr/Lappi-decision
           ref: ${{ inputs.lappi-pin-file != '' && steps.lappi_pin.outputs.ref || inputs.lappi-ref }}
           path: ${{ inputs.lappi-path }}
+          persist-credentials: false
+
+      - name: Resolve tessl pin file
+        if: ${{ inputs.checkout-tessl && inputs.tessl-pin-file != '' }}
+        id: tessl_pin
+        shell: bash
+        env:
+          PIN_FILE: ${{ inputs.tessl-pin-file }}
+        run: |
+          mapfile -t lines < "$PIN_FILE"
+          if (( ${#lines[@]} != 1 )) || ! LC_ALL=C grep -Eq '^[0-9a-f]{40}$' <<< "${lines[0]}"; then
+            echo "::error::$PIN_FILE must contain a single 40-character lowercase hex commit SHA" >&2
+            exit 1
+          fi
+          printf 'ref=%s\n' "${lines[0]}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ inputs.checkout-tessl }}
+        with:
+          repository: bharathvbcr/tessl
+          ref: ${{ inputs.tessl-pin-file != '' && steps.tessl_pin.outputs.ref || inputs.tessl-ref }}
+          path: ${{ inputs.tessl-path }}
           persist-credentials: false
 
       - name: Rust toolchain (cargo metadata for cargo-deny)
