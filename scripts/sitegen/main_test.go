@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json/v2"
 	"fmt"
 	"math"
 	"os"
@@ -983,6 +984,78 @@ func TestCapabilitiesSchemaAndSpans(t *testing.T) {
 	if _, err := parseCapabilities([]byte(badCount), "bad-count"); err == nil {
 		t.Errorf("expected error when implemented + trait_defaults != total_methods")
 	}
+}
+
+// The optional "metal" entry: absent is valid (xtask emits only the in-tree
+// backends), and present is held to the same shape and count rules as cpu
+// and wgpu, since backend.metal.* spans render from it.
+func TestCapabilitiesValidatesEveryPresentBackend(t *testing.T) {
+	const metalBlock = `      "metal": {
+        "crate": "ojas-metal",
+        "implemented": 118,
+        "refusing_defaults": ["group_norm_backward"],
+        "trait_defaults": ["autocast_region", "group_norm_backward"]
+      },
+`
+	if !strings.Contains(fixtureCaps, metalBlock) {
+		t.Fatal("fixtureCaps no longer carries the metal block this test edits")
+	}
+
+	noMetal := strings.Replace(fixtureCaps, metalBlock, "", 1)
+	caps, err := parseCapabilities([]byte(noMetal), "no-metal")
+	if err != nil {
+		t.Fatalf("a document without the optional metal entry must parse: %v", err)
+	}
+	if got, err := caps.value("backend.cpu.implemented"); err != nil || got != "110" {
+		t.Fatalf("backend.cpu.implemented = %q, %v; want 110", got, err)
+	}
+
+	for _, req := range []string{"cpu", "wgpu"} {
+		t.Run("missing "+req, func(t *testing.T) {
+			if err := deleteImpl(t, noMetal, req); err == nil {
+				t.Errorf("expected error when required backend %q is missing", req)
+			}
+		})
+	}
+
+	metalNoDefaults := strings.Replace(fixtureCaps,
+		`"refusing_defaults": ["group_norm_backward"],
+        "trait_defaults": ["autocast_region", "group_norm_backward"]`,
+		`"refusing_defaults": ["group_norm_backward"]`, 1)
+	if metalNoDefaults == fixtureCaps {
+		t.Fatal("trait_defaults edit did not apply to fixtureCaps")
+	}
+	_, err = parseCapabilities([]byte(metalNoDefaults), "metal-no-defaults")
+	if err == nil || !strings.Contains(err.Error(), `missing required key "trait_defaults" in "backends.implementations.metal"`) {
+		t.Errorf("present metal entry without trait_defaults: err = %v, want missing-key error", err)
+	}
+
+	metalNoCrate := strings.Replace(fixtureCaps, `"crate": "ojas-metal"`, `"crate": ""`, 1)
+	if _, err := parseCapabilities([]byte(metalNoCrate), "metal-no-crate"); err == nil {
+		t.Errorf("expected error for a present metal entry with an empty crate")
+	}
+}
+
+// deleteImpl parses doc after removing the backends.implementations entry
+// named bname, and returns parseCapabilities' error.
+func deleteImpl(t *testing.T, doc, bname string) error {
+	t.Helper()
+	var root map[string]any
+	if err := json.Unmarshal([]byte(doc), &root); err != nil {
+		t.Fatal(err)
+	}
+	backends, _ := root["backends"].(map[string]any)
+	impls, _ := backends["implementations"].(map[string]any)
+	if _, ok := impls[bname]; !ok {
+		t.Fatalf("fixture has no %q implementation to delete", bname)
+	}
+	delete(impls, bname)
+	b, err := json.Marshal(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = parseCapabilities(b, "missing-"+bname)
+	return err
 }
 
 func TestHandbookPagesAreCollected(t *testing.T) {
