@@ -2,7 +2,7 @@
 //! reliability diagrams (fixed-width or equal-mass bins).
 
 use crate::math::{
-    binary_prob_nll, canonical_zero, validate_multiclass_shape, validate_prob_f64,
+    binary_prob_nll, canonical_zero, pairwise_sum, validate_multiclass_shape, validate_prob_f64,
     validate_probs_f64_slice, widen_f32_to_scratch, NLL_PROB_EPS,
 };
 use ojas_core::{ln_f64, Budget, OjasError, Scratch};
@@ -13,8 +13,12 @@ const MULTICLASS_SUM_TOL: f64 = 1e-4;
 /// Binning strategy used to construct [`ReliabilityBin`]s in a [`CalibrationReport`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BinningStrategy {
-    /// Uniform-width bins partitioning `[0.0, 1.0]` into `num_bins` intervals.
+    /// Uniform-width left-closed bins partitioning `[0.0, 1.0]` into `num_bins` intervals.
     FixedWidth,
+    /// Uniform-width right-closed bins using `i * (1.0 / num_bins)` interior edges,
+    /// `partition_point(|edge| *edge < c).min(num_bins - 1)` assignment, and
+    /// [`crate::pairwise_sum`] for per-bin mean confidence.
+    FixedWidthRightClosed,
     /// Quantile (equal-mass) bins partitioning samples stably sorted by confidence.
     EqualMass,
 }
@@ -332,6 +336,96 @@ fn compute_bins(
                     lower,
                     upper,
                     count: acc.count,
+                    mean_confidence: mean_conf,
+                    empirical_accuracy: emp_acc,
+                    calibration_gap: gap,
+                });
+            }
+            Ok((bins, ece, mce))
+        }
+        BinningStrategy::FixedWidthRightClosed => {
+            let step = 1.0 / (num_bins as f64);
+            let interior = Scratch::<f64>::try_extend(num_bins.saturating_sub(1), budget, |dst| {
+                for i in 1..num_bins {
+                    dst.push((i as f64) * step);
+                }
+            })?;
+            let interior_slice = interior.as_slice();
+
+            let mut counts = Scratch::<usize>::try_alloc(num_bins, budget)?;
+            let mut bin_ids = Scratch::<usize>::try_alloc(n, budget)?;
+            {
+                let counts_mut = counts.as_mut_slice();
+                let bin_ids_mut = bin_ids.as_mut_slice();
+                for (i, slot) in bin_ids_mut.iter_mut().enumerate() {
+                    let c = conf_at(i);
+                    let bin_idx = interior_slice
+                        .partition_point(|edge| *edge < c)
+                        .min(num_bins - 1);
+                    *slot = bin_idx;
+                    counts_mut[bin_idx] += 1;
+                }
+            }
+
+            let offsets = Scratch::<usize>::try_extend(num_bins + 1, budget, |dst| {
+                let mut acc = 0usize;
+                dst.push(0);
+                for &cnt in counts.as_slice() {
+                    acc += cnt;
+                    dst.push(acc);
+                }
+            })?;
+            let mut write_pos =
+                Scratch::<usize>::try_from_slice(&offsets.as_slice()[..num_bins], budget)?;
+            let mut packed_conf = Scratch::<f64>::try_alloc(n, budget)?;
+            let mut sum_acc = Scratch::<f64>::try_alloc(num_bins, budget)?;
+            {
+                let bin_ids_slice = bin_ids.as_slice();
+                let write_pos_mut = write_pos.as_mut_slice();
+                let packed_conf_mut = packed_conf.as_mut_slice();
+                let sum_acc_mut = sum_acc.as_mut_slice();
+                for (i, &bin_idx) in bin_ids_slice.iter().enumerate() {
+                    let pos = write_pos_mut[bin_idx];
+                    packed_conf_mut[pos] = conf_at(i);
+                    write_pos_mut[bin_idx] = pos + 1;
+                    sum_acc_mut[bin_idx] += acc_at(i);
+                }
+            }
+
+            let total = n as f64;
+            let offsets_slice = offsets.as_slice();
+            let packed_conf_slice = packed_conf.as_slice();
+            let sum_acc_slice = sum_acc.as_slice();
+            let mut bins = Vec::with_capacity(num_bins);
+            let mut ece = 0.0f64;
+            let mut mce = 0.0f64;
+            for b in 0..num_bins {
+                let start = offsets_slice[b];
+                let end = offsets_slice[b + 1];
+                let count = end - start;
+                let lower = if b == 0 { 0.0 } else { (b as f64) * step };
+                let upper = if b + 1 == num_bins {
+                    1.0
+                } else {
+                    ((b + 1) as f64) * step
+                };
+                let (mean_conf, emp_acc, gap) = if count > 0 {
+                    let count_f = count as f64;
+                    let mc = pairwise_sum(&packed_conf_slice[start..end]) / count_f;
+                    let ea = sum_acc_slice[b] / count_f;
+                    let g = (ea - mc).abs();
+                    ece += (count_f / total) * g;
+                    if g > mce {
+                        mce = g;
+                    }
+                    (mc, ea, g)
+                } else {
+                    (0.0, 0.0, 0.0)
+                };
+                bins.push(ReliabilityBin {
+                    lower,
+                    upper,
+                    count,
                     mean_confidence: mean_conf,
                     empirical_accuracy: emp_acc,
                     calibration_gap: gap,
