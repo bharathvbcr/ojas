@@ -773,6 +773,7 @@ version = "0.1.0"
 dependencies = [
  "ojas-core",
  "ojas-cpu",
+ "ojas-oracle",
  "ojas-wgpu",
 ]
 
