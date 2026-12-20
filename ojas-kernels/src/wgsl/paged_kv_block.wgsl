@@ -5,7 +5,7 @@
 //   3: pkv_k_pool  (read,  array<u32>) - K pool (attn)
 //   4: pkv_v_pool  (read,  array<u32>) - V pool (attn)
 //   5: pkv_idx0    (read,  array<u32>) - slot_mapping [N] (write) or block_tables [B, max_blk] (attn)
-//   6: pkv_idx1    (read,  array<u32>) - seq_lens [B] (attn)
+//   6: pkv_idx1    (read,  array<u32>) - status (write) or seq_lens [B] (attn)
 //   7: pkv_pool_rw (rw,    array<u32>) - mutable pool (write)
 //   8: pkv_out     (rw,    array<f32>) - output [B, Tq, H, D] (attn)
 
@@ -29,12 +29,18 @@ fn paged_kv_write_f32(
     let idx = flat_group(wg, nwg) * 256u + lid;
     let total = pw(0u);
     if (idx >= total) { return; }
+    // All seven mask words: the op's bit is in word `index >> 5`.
+    if ((pkv_idx1[0] | pkv_idx1[1] | pkv_idx1[2] | pkv_idx1[3] | pkv_idx1[4] | pkv_idx1[5] | pkv_idx1[6]) != 0u) {
+        if (idx == 0u) { raise(); }
+        return;
+    }
     let tok_stride = pw(1u);
     let total_slots = pw(2u);
     let n = idx / tok_stride;
     let rem = idx % tok_stride;
     let slot = pkv_idx0[n];
-    if (slot >= total_slots) { raise(); return; }
+    if (slot == 0xffffffffu) { return; }
+    if (slot >= total_slots) { raise_range(); return; }
     let v = pkv_src[idx];
     report(v);
     pkv_pool_rw[slot * tok_stride + rem] = bitcast<u32>(v);
@@ -52,12 +58,17 @@ fn paged_kv_write_bf16(
     let idx = flat_group(wg, nwg) * 256u + lid;
     let total_pairs = pw(0u);
     if (idx >= total_pairs) { return; }
+    if ((pkv_idx1[0] | pkv_idx1[1] | pkv_idx1[2] | pkv_idx1[3] | pkv_idx1[4] | pkv_idx1[5] | pkv_idx1[6]) != 0u) {
+        if (idx == 0u) { raise(); }
+        return;
+    }
     let words_per_tok = pw(1u);
     let total_slots = pw(2u);
     let n = idx / words_per_tok;
     let rem = idx % words_per_tok;
     let slot = pkv_idx0[n];
-    if (slot >= total_slots) { raise(); return; }
+    if (slot == 0xffffffffu) { return; }
+    if (slot >= total_slots) { raise_range(); return; }
     let v0 = pkv_src[idx * 2u];
     let v1 = pkv_src[idx * 2u + 1u];
     report(v0);
@@ -81,6 +92,10 @@ fn paged_kv_write_q8(
     let idx = flat_group(wg, nwg) * 256u + lid;
     let total = pw(0u);
     if (idx >= total) { return; }
+    if ((pkv_idx1[0] | pkv_idx1[1] | pkv_idx1[2] | pkv_idx1[3] | pkv_idx1[4] | pkv_idx1[5] | pkv_idx1[6]) != 0u) {
+        if (idx == 0u) { raise(); }
+        return;
+    }
     let hkv = pw(1u);
     let d = pw(2u);
     let last_dim = pw(3u);
@@ -88,7 +103,8 @@ fn paged_kv_write_q8(
     let n = idx / hkv;
     let h = idx % hkv;
     let slot = pkv_idx0[n];
-    if (slot >= total_slots) { raise(); return; }
+    if (slot == 0xffffffffu) { return; }
+    if (slot >= total_slots) { raise_range(); return; }
     let src_base = idx * d;
     let dst_base = (slot * hkv + h) * last_dim;
     var max_abs = 0.0;
@@ -181,7 +197,7 @@ fn paged_attn_fwd(
     let kv_h = h / group;
 
     let sl = pkv_idx1[b];
-    if (sl < tq) { raise(); return; }
+    if (sl < tq) { raise_range(); return; }
     let pos = sl - tq + i;
     var start = 0u;
     if (window > 0u && window <= pos) {
@@ -198,9 +214,9 @@ fn paged_attn_fwd(
     var max_score = -3.40282347e+38;
     for (var j = start; j <= pos; j = j + 1u) {
         let lb = j / block_size;
-        if (lb >= max_blocks) { raise(); return; }
+        if (lb >= max_blocks) { raise_range(); return; }
         let phys = pkv_idx0[b * max_blocks + lb];
-        if (phys >= num_blocks) { raise(); return; }
+        if (phys >= num_blocks) { raise_range(); return; }
         let slot = phys * block_size + (j % block_size);
         var dot = 0.0;
         for (var k = 0u; k < d; k = k + 1u) {
