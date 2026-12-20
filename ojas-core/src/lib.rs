@@ -66,11 +66,11 @@ pub mod backend_contract {
         adamw_step_batch_via_scale_grad, attention_scale, broadcast_scalar, check_adagrad,
         check_adam, check_adamw, check_rmsprop, check_sgd, clip_scale, next_step, pow_u64,
         rank_logits, refuse_bf16_operands, refuse_bf16_pointwise, refuse_bf16_table,
-        refuse_unsupported_metal_gdn, refuse_unsupported_metal_general_head_dim,
-        refuse_unsupported_metal_head_dim, require_ns5, sdpa_scale, ADAMW_BETA1, ADAMW_BETA2,
-        ADAMW_EPS, CLIP_GRAD_NORM_EPS, GDN_CHECKPOINT_TOKENS, GDN_L2NORM_EPS, METAL_GDN_KEY_DIM,
-        METAL_GDN_VALUE_BLOCK, METAL_MAX_GENERAL_HEAD_DIM, METAL_MAX_HEAD_DIM, MUON_NS5_A,
-        MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS, RMS_NORM_EPS,
+        refuse_half_movement, refuse_unsupported_metal_gdn,
+        refuse_unsupported_metal_general_head_dim, refuse_unsupported_metal_head_dim, require_ns5,
+        sdpa_scale, ADAMW_BETA1, ADAMW_BETA2, ADAMW_EPS, CLIP_GRAD_NORM_EPS, GDN_CHECKPOINT_TOKENS,
+        GDN_L2NORM_EPS, METAL_GDN_KEY_DIM, METAL_GDN_VALUE_BLOCK, METAL_MAX_GENERAL_HEAD_DIM,
+        METAL_MAX_HEAD_DIM, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS, RMS_NORM_EPS,
     };
     pub use crate::limits::CPU_THREAD_CEILING;
     pub use crate::shapes::{cached_attention_partial_elems, window_start};

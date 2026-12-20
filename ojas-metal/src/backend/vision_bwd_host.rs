@@ -100,7 +100,7 @@ impl MetalBackend {
     ) -> Res<Tensor> {
         const OP: &str = "slice_backward";
         let dims = slice_backward_dims(grad_output, in_shape, axis, start)?;
-        ojas_core::backend_contract::refuse_bf16_pointwise(OP, &[grad_output])?;
+        ojas_core::backend_contract::refuse_half_movement(OP, &[grad_output])?;
         let g = self.f32(OP, grad_output)?;
         u32_dim(OP, product(OP, in_shape)?)?;
         let cmd = Cmd::SliceBwd {

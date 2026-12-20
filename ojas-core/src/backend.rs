@@ -1661,6 +1661,23 @@ pub fn refuse_bf16_pointwise(op: &'static str, operands: &[&Tensor]) -> Result<(
     Ok(())
 }
 
+/// Refuse a `Bf16` or `F16` operand on a data-movement op (`permute`, `concat`,
+/// `slice`, `slice_backward`) on a backend that only implements `F32` storage
+/// for that op: [`OjasError::Dtype`] naming `op`, expecting `F32`, before
+/// allocating or mutating buffers.
+pub fn refuse_half_movement(op: &'static str, operands: &[&Tensor]) -> Result<(), OjasError> {
+    for t in operands {
+        if matches!(t.dtype(), DType::Bf16 | DType::F16) {
+            return Err(OjasError::Dtype {
+                op,
+                expected: DType::F32,
+                got: t.dtype(),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Residency, numerics, casts, and the autocast region.
 pub trait BackendCore {
     /// Executes or returns id.

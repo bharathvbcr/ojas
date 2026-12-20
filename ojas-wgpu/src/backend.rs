@@ -95,7 +95,7 @@ use std::sync::{Arc, Mutex};
 use ojas_core::backend_contract::GDN_CHECKPOINT_TOKENS;
 use ojas_core::backend_contract::{
     cached_attention_partial_elems, clip_scale, refuse_bf16_pointwise, refuse_bf16_table,
-    require_ns5, sdpa_scale, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS,
+    refuse_half_movement, require_ns5, sdpa_scale, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS,
 };
 use ojas_core::shapes::{
     accumulate_grad_dims, adamw_step_batch_dims, adamw_step_dims, argmax_rows_dims,
@@ -4144,7 +4144,7 @@ impl BackendFloat for WgpuBackend {
         let op = PERMUTE;
         // dtype, zero axis and axes, before placement or contiguity (D17).
         let out_shape = permute_dims(input, dims)?;
-        refuse_bf16_pointwise(op.name(), &[input])?;
+        refuse_half_movement(op.name(), &[input])?;
         let x = self.placed(op, input)?;
         let (y, yb) = self.out(op, &out_shape)?;
         let mut job = self.job(op);

@@ -1099,4 +1099,38 @@ fn f16_compute_and_strided_broadcast_ops_match_cpu_on_wgpu() {
         ),
         Err(OjasError::Shape { .. })
     ));
+
+    // 4. Data-movement ops cleanly refuse F16 with Dtype(expected: F32, got: F16).
+    assert!(matches!(
+        g.permute(&ga_f16, &[1, 0]),
+        Err(OjasError::Dtype {
+            op: "permute",
+            expected: DType::F32,
+            got: DType::F16,
+        })
+    ));
+    assert!(matches!(
+        g.slice(&ga_f16, 1, 0, 2),
+        Err(OjasError::Dtype {
+            op: "slice",
+            expected: DType::F32,
+            got: DType::F16,
+        })
+    ));
+    assert!(matches!(
+        g.slice_backward(&ga_f16, &[2, 4], 1, 0),
+        Err(OjasError::Dtype {
+            op: "slice_backward",
+            expected: DType::F32,
+            got: DType::F16,
+        })
+    ));
+    assert!(matches!(
+        g.concat(&[&ga_f16, &gf16_fill], 0),
+        Err(OjasError::Dtype {
+            op: "concat",
+            expected: DType::F32,
+            got: DType::F16,
+        })
+    ));
 }

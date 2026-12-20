@@ -407,3 +407,41 @@ fn a_filled_u32_tensor_feeds_an_embedding_and_a_cross_entropy_as_ids() {
         );
     }
 }
+
+#[test]
+fn f16_data_movement_ops_refuse_with_dtype_error() {
+    let m = metal();
+    let x = ok("fill f16", m.fill(&[2, 3, 4], DType::F16, 1.0));
+    assert!(matches!(
+        m.permute(&x, &[0, 2, 1]),
+        Err(OjasError::Dtype {
+            op: "permute",
+            expected: DType::F32,
+            got: DType::F16,
+        })
+    ));
+    assert!(matches!(
+        m.slice(&x, 1, 0, 2),
+        Err(OjasError::Dtype {
+            op: "slice",
+            expected: DType::F32,
+            got: DType::F16,
+        })
+    ));
+    assert!(matches!(
+        m.slice_backward(&x, &[2, 4, 4], 1, 0),
+        Err(OjasError::Dtype {
+            op: "slice_backward",
+            expected: DType::F32,
+            got: DType::F16,
+        })
+    ));
+    assert!(matches!(
+        m.concat(&[&x, &x], 1),
+        Err(OjasError::Dtype {
+            op: "concat",
+            expected: DType::F32,
+            got: DType::F16,
+        })
+    ));
+}

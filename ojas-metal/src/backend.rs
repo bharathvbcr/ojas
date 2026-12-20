@@ -102,7 +102,7 @@ use std::sync::{Arc, Weak};
 
 use ojas_core::backend_contract::{
     attention_scale, cached_attention_partial_elems, clip_scale, refuse_bf16_pointwise,
-    refuse_unsupported_metal_gdn, refuse_unsupported_metal_general_head_dim,
+    refuse_half_movement, refuse_unsupported_metal_gdn, refuse_unsupported_metal_general_head_dim,
     refuse_unsupported_metal_head_dim, GDN_CHECKPOINT_TOKENS,
 };
 use ojas_core::shapes::{
@@ -2184,7 +2184,7 @@ impl MetalBackend {
     ) -> Result<(Vec<usize>, Cmd), OjasError> {
         const OP: &str = "permute";
         let out = permute_dims(input, dims)?;
-        refuse_bf16_pointwise(OP, &[input])?;
+        refuse_half_movement(OP, &[input])?;
         let x = self.f32(OP, input)?;
         let in_strides = row_major_strides(input.shape());
         let mut oshape = [1u32; MAX_PERMUTE_RANK];
@@ -3608,7 +3608,7 @@ impl BackendFloat for MetalBackend {
         self.refuse_non_exact("concat")?;
         const OP: &str = "concat";
         let dims = concat_dims(inputs, axis)?;
-        refuse_bf16_pointwise(OP, inputs)?;
+        refuse_half_movement(OP, inputs)?;
         let xs = inputs
             .iter()
             .map(|t| self.f32(OP, t))
@@ -3640,7 +3640,7 @@ impl BackendFloat for MetalBackend {
         self.refuse_non_exact("slice")?;
         const OP: &str = "slice";
         let dims = slice_dims(input, axis, start, len)?;
-        refuse_bf16_pointwise(OP, &[input])?;
+        refuse_half_movement(OP, &[input])?;
         let x = self.f32(OP, input)?;
         u32_dim(OP, product(OP, &dims.out_shape)?)?;
         let cmd = Cmd::Slice {
