@@ -151,7 +151,7 @@ pub const WGPU_TOPK_MAX_K: usize = 1024;
 /// One fault bit per op, by index. The fault words hold a 224-bit mask
 /// ([`FAULT_OPS`]); `OP_NAMES` may grow to that many, and the build refuses
 /// more.
-const OP_NAMES: [&str; 161] = [
+const OP_NAMES: [&str; 163] = [
     "embedding_forward",
     "embedding_backward",
     "linear_forward",
@@ -313,6 +313,8 @@ const OP_NAMES: [&str; 161] = [
     "sequence_log_probs_forward",
     "sequence_log_probs_backward",
     "linear_quant_forward",
+    "paged_kv_write",
+    "paged_kv_attention_forward",
 ];
 
 const _: () = assert!(
@@ -494,6 +496,8 @@ const SOFTPLUS_B: Op = Op(157);
 const SEQ_LOG_PROBS_F: Op = Op(158);
 const SEQ_LOG_PROBS_B: Op = Op(159);
 const LINEAR_QUANT_F: Op = Op(160);
+const PAGED_KV_WRITE: Op = Op(161);
+const PAGED_KV_ATTN_FWD: Op = Op(162);
 
 const fn k(module: WgslModule, entry: &'static str, slots: &'static [Slot]) -> Kernel {
     Kernel {
@@ -5957,7 +5961,7 @@ impl BackendModule for WgpuBackend {
         page_dtype: ojas_core::KvPageDType,
     ) -> Result<(), OjasError> {
         self.require_exact("paged_kv_write")?;
-        let op = PAGED_KVW;
+        let op = PAGED_KV_WRITE;
         let dims = ojas_core::shapes::paged_kv_write_dims(
             cache_pool,
             src,
@@ -6060,7 +6064,7 @@ impl BackendModule for WgpuBackend {
         window: Option<usize>,
     ) -> Result<Tensor, OjasError> {
         self.require_exact("paged_kv_attention_forward")?;
-        let op = PAGED_ATTN;
+        let op = PAGED_KV_ATTN_FWD;
         let dims = ojas_core::shapes::paged_kv_attention_dims(
             q,
             k_pool,
