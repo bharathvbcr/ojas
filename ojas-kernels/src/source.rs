@@ -61,6 +61,12 @@ const PAGED_KV: &str = include_str!("wgsl/paged_kv.wgsl");
 const PAGED_KV_BLOCK: &str = include_str!("wgsl/paged_kv_block.wgsl");
 const EXACT: &str = include_str!("wgsl/exact.wgsl");
 const GENERATED_MATH: &str = include_str!("wgsl/generated_math.wgsl");
+/// The one WGSL definition of the subnormal flush, `GenWideFloat` and its
+/// helpers, and the rescale, quotient and halving helpers, emitted by
+/// `ojas-kernelgen` (`emit_wgsl_prelude`). [`wgsl_module`] prepends it, after
+/// `common.wgsl`, to every module that calls them; no other source defines
+/// any of its names.
+const GENERATED_WIDE: &str = include_str!("wgsl/generated_wide.wgsl");
 
 /// Most gradients one multi-tensor norm or scale dispatch binds.
 pub const CLIP_MAX_SLOTS: u32 = 16;
@@ -544,6 +550,7 @@ pub fn wgsl_module(module: WgslModule) -> Result<String, OjasError> {
             src.push_str(EXACT);
         }
         WgslModule::GeneratedMath => {
+            src.push_str(GENERATED_WIDE);
             src.push_str(TREE);
             src.push_str(GENERATED_MATH);
         }
@@ -556,10 +563,11 @@ mod tests {
     use super::*;
     use crate::geometry::attention_tiles;
 
-    #[test]
-    fn every_module_carries_the_header_and_no_placeholder() {
+    /// Every module variant `wgsl_module` composes, the templates at sample
+    /// parameters.
+    fn every_module() -> Vec<WgslModule> {
         let tiles = attention_tiles(64, 32 * 1024).unwrap();
-        for module in [
+        vec![
             WgslModule::Gemm,
             WgslModule::GemmCoop,
             WgslModule::GemmBf16,
@@ -586,7 +594,12 @@ mod tests {
             WgslModule::PagedKvBlock,
             WgslModule::Exact,
             WgslModule::GeneratedMath,
-        ] {
+        ]
+    }
+
+    #[test]
+    fn every_module_carries_the_header_and_no_placeholder() {
+        for module in every_module() {
             let src = wgsl_module(module).unwrap();
             assert!(
                 src.contains("@binding(1) var<storage, read_write> fault"),
@@ -594,6 +607,139 @@ mod tests {
             );
             assert!(!src.contains("{{"), "{module:?} left a placeholder");
         }
+    }
+
+    /// The module-scope names `src` declares (`fn`, `struct`, `var`,
+    /// `const`, `override`, `alias`), duplicates kept, in order. Only brace
+    /// depth zero counts: the generated helpers are unindented, so a `var`
+    /// inside a body starts a line too.
+    fn top_level_names(src: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut depth = 0usize;
+        for raw in src.lines() {
+            let line = raw.split("//").next().unwrap_or("");
+            if depth == 0 {
+                let mut decl = line.trim();
+                while decl.starts_with('@') {
+                    // Skip one attribute: `@name` or `@name(...)`.
+                    let end = match (decl.find('('), decl.find(' ')) {
+                        (Some(p), Some(s)) if p < s => decl.find(')').map_or(decl.len(), |c| c + 1),
+                        (_, Some(s)) => s,
+                        _ => decl.len(),
+                    };
+                    decl = decl[end..].trim_start();
+                }
+                let rest = ["fn ", "struct ", "const ", "override ", "alias ", "var "]
+                    .iter()
+                    .find_map(|kw| decl.strip_prefix(kw))
+                    .or_else(|| {
+                        decl.strip_prefix("var<")
+                            .and_then(|r| r.find('>').map(|g| &r[g + 1..]))
+                    });
+                if let Some(rest) = rest {
+                    let name: String = rest
+                        .trim_start()
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    if !name.is_empty() {
+                        names.push(name);
+                    }
+                }
+            }
+            for c in line.chars() {
+                match c {
+                    '{' => depth += 1,
+                    '}' => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+        }
+        names
+    }
+
+    fn duplicates(names: &[String]) -> Vec<String> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut dup = std::collections::BTreeSet::new();
+        for name in names {
+            if !seen.insert(name.as_str()) {
+                dup.insert(name.clone());
+            }
+        }
+        dup.into_iter().collect()
+    }
+
+    #[test]
+    fn the_name_scan_sees_helpers_and_skips_bodies() {
+        let src = "@group(0) @binding(2) var<storage, read> x0: array<f32>;\n\
+                   var<workgroup> red: array<f32, 256>;\n\
+                   const N: u32 = 4u;\n\
+                   struct S {\n\
+                   m: f32,\n\
+                   }\n\
+                   fn f(a: f32) -> f32 {\n\
+                   var b = a;\n\
+                   if (b > 0.0) {\n\
+                   const k = 2.0;\n\
+                   }\n\
+                   return b;\n\
+                   }\n\
+                   // fn commented_out() {}\n\
+                   fn f(a: f32) -> f32 { return a; }\n";
+        assert_eq!(top_level_names(src), ["x0", "red", "N", "S", "f", "f"]);
+        assert_eq!(duplicates(&top_level_names(src)), ["f"]);
+    }
+
+    /// No composed module declares a name twice. WGSL itself refuses that,
+    /// but only for a module some test compiles; this checks them all.
+    #[test]
+    fn no_composed_module_declares_a_name_twice() {
+        for module in every_module() {
+            let src = wgsl_module(module).unwrap();
+            let dup = duplicates(&top_level_names(&src));
+            assert!(dup.is_empty(), "{module:?} declares {dup:?} more than once");
+        }
+    }
+
+    /// Every name `generated_wide.wgsl` declares is declared there once and in
+    /// no other WGSL source, so a hand-written module that needs a wide-float,
+    /// rescale or quotient helper prepends the prelude instead of carrying a
+    /// copy (which no composed module would catch if the copy's module never
+    /// meets the prelude). Every `.wgsl` file in `src/wgsl` is read, so a new
+    /// one is covered without being listed.
+    #[test]
+    fn the_shared_helpers_have_exactly_one_definition() {
+        let wide = top_level_names(GENERATED_WIDE);
+        assert!(
+            wide.iter().any(|n| n == "GenWideFloat") && wide.iter().any(|n| n == "gen_quot"),
+            "the prelude lost its helpers: {wide:?}"
+        );
+        let dup = duplicates(&wide);
+        assert!(dup.is_empty(), "generated_wide.wgsl declares {dup:?} twice");
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/wgsl");
+        let mut files = 0usize;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("wgsl")
+                || path.file_name().and_then(|f| f.to_str()) == Some("generated_wide.wgsl")
+            {
+                continue;
+            }
+            files += 1;
+            let text = std::fs::read_to_string(&path).unwrap();
+            let names = top_level_names(&text);
+            let copies: Vec<&String> = wide.iter().filter(|n| names.contains(n)).collect();
+            assert!(
+                copies.is_empty(),
+                "{} redefines {copies:?}, which generated_wide.wgsl owns",
+                path.display()
+            );
+        }
+        assert!(
+            files >= 20,
+            "only {files} WGSL sources found in {}",
+            dir.display()
+        );
     }
 
     #[test]

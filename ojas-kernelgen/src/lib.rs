@@ -25,12 +25,17 @@ pub mod specs;
 pub use emit_cuda::{cuda_entry_names, emit_cuda};
 pub use emit_msl::emit_msl;
 pub use emit_rust::emit_rust;
-pub use emit_wgsl::emit_wgsl;
+pub use emit_wgsl::{emit_wgsl, emit_wgsl_prelude};
 pub use specs::{all_specs, cuda_extended_specs, shared_specs};
 
 /// Emit the WGSL shader for all WGSL-targeted specs.
 pub fn generate_wgsl() -> String {
     emit_wgsl(&all_specs())
+}
+
+/// Emit the shared WGSL helper prelude (`generated_wide.wgsl`).
+pub fn generate_wgsl_prelude() -> String {
+    emit_wgsl_prelude()
 }
 
 /// Emit the MSL shader for all MSL-targeted specs.
@@ -76,6 +81,15 @@ mod tests {
             wgsl_disk,
             generate_wgsl(),
             "ojas-kernels/src/wgsl/generated_math.wgsl is stale; run `cargo run -p ojas-kernelgen -- --write`"
+        );
+
+        let wide_path = root.join("ojas-kernels/src/wgsl/generated_wide.wgsl");
+        let wide_disk = std::fs::read_to_string(&wide_path)
+            .unwrap_or_else(|e| panic!("missing {}: {e}", wide_path.display()));
+        assert_eq!(
+            wide_disk,
+            generate_wgsl_prelude(),
+            "ojas-kernels/src/wgsl/generated_wide.wgsl is stale; run `cargo run -p ojas-kernelgen -- --write`"
         );
 
         let host_disk = std::fs::read_to_string(&host_path)
@@ -1119,7 +1133,9 @@ mod tests {
         assert!(msl.contains("gen_wide_to_f32(picked)"));
 
         let wgsl = emit_wgsl(std::slice::from_ref(&wide_spec));
-        assert!(wgsl.contains("struct GenWideFloat"));
+        // The struct is the prelude's (generated_wide.wgsl), never the body's.
+        assert!(emit_wgsl_prelude().contains("struct GenWideFloat"));
+        assert!(!wgsl.contains("struct GenWideFloat"));
         assert!(wgsl.contains("let aw = gen_wide_from_f32(a);"));
         assert!(wgsl.contains("gen_wide_select("));
         assert!(wgsl.contains("gen_wide_to_f32(picked)"));
@@ -1466,6 +1482,12 @@ mod tests {
     fn generated_msl_and_wgsl_flush_subnormals_explicitly() {
         let msl = generate_msl();
         let wgsl = generate_wgsl();
+        let wide = generate_wgsl_prelude();
+        assert_eq!(
+            wgsl.matches("fn gen_flush_subnormal(").count(),
+            0,
+            "WGSL: the flush helper is the prelude's, not the math module's"
+        );
 
         // One shared helper per language, the bit-level flush from
         // `ojas-kernels/src/wgsl/quant.wgsl`: no float multiply.
@@ -1478,7 +1500,7 @@ mod tests {
             ),
             (
                 "WGSL",
-                &wgsl,
+                &wide,
                 "fn gen_flush_subnormal(x: f32) -> f32",
                 "bitcast<f32>(w & 0x80000000u)",
             ),
@@ -1509,7 +1531,7 @@ mod tests {
             ),
             (
                 "WGSL",
-                &wgsl,
+                &wide,
                 "fn gen_wide_normalize(",
                 "fn gen_wide_to_f32(",
             ),
@@ -1601,9 +1623,12 @@ mod tests {
     fn max_scaled_finish_rescales_only_through_the_wide_helpers() {
         let msl = generate_msl();
         let wgsl = generate_wgsl();
-        for (lang, src, finish, sig2, sig3) in [
+        // WGSL's helpers live in the prelude (generated_wide.wgsl), once.
+        let wide = generate_wgsl_prelude();
+        for (lang, src, helpers, finish, sig2, sig3) in [
             (
                 "MSL",
+                msl.as_str(),
                 msl.as_str(),
                 "kernel void ojas_gen_reduce_max_scaled_finish(",
                 "inline float gen_rescale2(",
@@ -1612,6 +1637,7 @@ mod tests {
             (
                 "WGSL",
                 wgsl.as_str(),
+                wide.as_str(),
                 "fn gen_reduce_max_scaled_finish(",
                 "fn gen_rescale2(",
                 "fn gen_rescale3(",
@@ -1619,11 +1645,18 @@ mod tests {
         ] {
             for sig in [sig2, sig3] {
                 assert_eq!(
-                    src.matches(sig).count(),
+                    helpers.matches(sig).count(),
                     1,
                     "{lang}: `{sig}` must be defined exactly once"
                 );
-                let helper = balanced_fn_text(src, sig);
+                if lang == "WGSL" {
+                    assert_eq!(
+                        src.matches(sig).count(),
+                        0,
+                        "WGSL: `{sig}` belongs to the prelude, not the math module"
+                    );
+                }
+                let helper = balanced_fn_text(helpers, sig);
                 assert!(
                     helper.contains("gen_wide_to_f32(gen_wide_mul(gen_wide_from_f32(a), "),
                     "{lang}: `{sig}` must multiply in the wide float:\n{helper}"
@@ -1689,14 +1722,14 @@ mod tests {
                 "WGSL `{partial}` divides by the scale in f32:\n{body}"
             );
         }
-        let quot = balanced_fn_text(&wgsl, "fn gen_quot(");
+        let quot = balanced_fn_text(&wide, "fn gen_quot(");
         assert!(
             quot.contains(
                 "gen_wide_to_f32(gen_wide_div(gen_wide_from_f32(a), gen_wide_from_f32(b)))"
             ),
             "WGSL gen_quot must divide in the wide float:\n{quot}"
         );
-        let half = balanced_fn_text(&wgsl, "fn gen_half(");
+        let half = balanced_fn_text(&wide, "fn gen_half(");
         assert!(
             half.contains("w - 0x00800000u") && !half.contains(" * "),
             "WGSL gen_half must halve from the bits:\n{half}"
@@ -1744,7 +1777,7 @@ mod tests {
             }
             f32::from_bits(w - 0x0080_0000)
         }
-        let src = generate_wgsl();
+        let src = generate_wgsl_prelude();
         let half = balanced_fn_text(&src, "fn gen_half(");
         for needle in [
             "e == 0x7f800000u",
