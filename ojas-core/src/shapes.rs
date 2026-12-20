@@ -906,18 +906,19 @@ fn matmul_operands(op: &'static str, tensors: &[&Tensor]) -> Result<(), OjasErro
     Ok(())
 }
 
-/// A pointwise, residual, or data-movement operand: `F32` or `Bf16`.
+/// A pointwise, residual, or data-movement operand: `F32`, `Bf16`, or `F16`.
 /// Any other dtype is refused naming `F32`, the default.
 pub(crate) fn pointwise_operand(op: &'static str, tensor: &Tensor) -> Result<usize, OjasError> {
     let dtype = match tensor.dtype() {
         DType::Bf16 => DType::Bf16,
+        DType::F16 => DType::F16,
         _ => DType::F32,
     };
     operand(op, tensor, dtype)
 }
 
-/// All `F32` or all `Bf16` (matching the first operand's dtype), every later
-/// tensor shaped like the first, in order. Returns the element count.
+/// All `F32`, all `Bf16`, or all `F16` (matching the first operand's dtype),
+/// every later tensor shaped like the first, in order. Returns the element count.
 fn same_shape_pointwise(op: &'static str, tensors: &[&Tensor]) -> Result<usize, OjasError> {
     let Some((first, rest)) = tensors.split_first() else {
         return Err(refuse(op, "no operands"));
@@ -9418,5 +9419,88 @@ mod tests {
                 Err(OjasError::OutOfRange { op: OP, .. })
             ));
         }
+    }
+
+    #[test]
+    fn pointwise_operand_validators_accept_matching_f16_and_refuse_mismatched_dtypes() {
+        let f16_2d = of(DType::F16, &[2, 4]);
+        let f32_2d = f(&[2, 4]);
+        let bf16_2d = of(DType::Bf16, &[2, 4]);
+        let f16_4d = of(DType::F16, &[1, 3, 2, 8]);
+        let cos_full = f(&[3, 8]);
+        let sin_full = f(&[3, 8]);
+        let cos_half = f(&[3, 4]);
+        let sin_half = f(&[3, 4]);
+        let cos_f16 = of(DType::F16, &[3, 8]);
+        let cos_half_f16 = of(DType::F16, &[3, 4]);
+
+        // All 16 validators accept matching DType::F16.
+        assert_eq!(silu_backward_dims(&f16_2d, &f16_2d).unwrap(), 8);
+        assert_eq!(swiglu_forward_dims(&f16_2d, &f16_2d).unwrap(), 8);
+        assert_eq!(swiglu_backward_dims(&f16_2d, &f16_2d, &f16_2d).unwrap(), 8);
+        assert_eq!(gelu_erf_backward_dims(&f16_2d, &f16_2d).unwrap(), 8);
+        assert_eq!(gelu_tanh_backward_dims(&f16_2d, &f16_2d).unwrap(), 8);
+        assert_eq!(relu_backward_dims(&f16_2d, &f16_2d).unwrap(), 8);
+        assert_eq!(permute_dims(&f16_2d, &[1, 0]).unwrap(), vec![4, 2]);
+        assert_eq!(
+            concat_dims(&[&f16_2d, &f16_2d], 0).unwrap().out_shape,
+            vec![4, 4]
+        );
+        assert_eq!(slice_dims(&f16_2d, 1, 1, 2).unwrap().out_shape, vec![2, 2]);
+        assert_eq!(
+            slice_backward_dims(&of(DType::F16, &[2, 2]), &[2, 4], 1, 1)
+                .unwrap()
+                .out_shape,
+            vec![2, 4]
+        );
+        rope_half_split_forward_dims(&f16_4d, &cos_full, &sin_full).unwrap();
+        rope_half_split_backward_dims(&f16_4d, &cos_full, &sin_full).unwrap();
+        rope_partial_forward_dims(&f16_4d, &cos_half, &sin_half).unwrap();
+        rope_partial_backward_dims(&f16_4d, &cos_half, &sin_half).unwrap();
+        crate::spatial::rope_interleaved_forward_dims(&f16_4d, &cos_half, &sin_half).unwrap();
+        crate::spatial::rope_interleaved_backward_dims(&f16_4d, &cos_half, &sin_half).unwrap();
+
+        // Mixed dtypes are refused.
+        assert!(matches!(
+            silu_backward_dims(&f16_2d, &f32_2d),
+            Err(OjasError::Dtype {
+                expected: DType::F16,
+                got: DType::F32,
+                ..
+            })
+        ));
+        assert!(matches!(
+            swiglu_forward_dims(&f16_2d, &bf16_2d),
+            Err(OjasError::Dtype {
+                expected: DType::F16,
+                got: DType::Bf16,
+                ..
+            })
+        ));
+        assert!(matches!(
+            concat_dims(&[&f16_2d, &f32_2d], 0),
+            Err(OjasError::Dtype {
+                expected: DType::F16,
+                got: DType::F32,
+                ..
+            })
+        ));
+        // RoPE cos/sin tables must stay F32.
+        assert!(matches!(
+            rope_half_split_forward_dims(&f16_4d, &cos_f16, &sin_full),
+            Err(OjasError::Dtype {
+                expected: DType::F32,
+                got: DType::F16,
+                ..
+            })
+        ));
+        assert!(matches!(
+            crate::spatial::rope_interleaved_forward_dims(&f16_4d, &cos_half_f16, &sin_half),
+            Err(OjasError::Dtype {
+                expected: DType::F32,
+                got: DType::F16,
+                ..
+            })
+        ));
     }
 }

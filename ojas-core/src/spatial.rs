@@ -657,7 +657,7 @@ fn rope_interleaved_layout(
 }
 
 /// [`crate::BackendModule::rope_interleaved_forward`]: `x` `[batch, time, heads, dim]`
-/// with `dim` even and `cos`, `sin` `[time, dim / 2]`, all `F32`.
+/// (`F32`, `Bf16`, or `F16`) with `dim` even and `cos`, `sin` `[time, dim / 2]` (`F32`).
 pub fn rope_interleaved_forward_dims(
     x: &Tensor,
     cos: &Tensor,

@@ -322,33 +322,52 @@ pub(crate) fn bias_operand<'t>(
     }
 }
 
-/// Check layout and finiteness of every `Bf16` operand in argument order,
-/// returning each tensor's `u16` bits read in place. Nothing is copied or charged.
-pub(crate) fn check_bf16s<'t>(
+/// Check layout and finiteness of every half-precision (`Bf16` or `F16`)
+/// operand matching `dtype` in argument order, returning each tensor's `u16`
+/// bits read in place. Nothing is copied or charged.
+pub(crate) fn check_halfs<'t>(
     op: &'static str,
     exec: Exec<'_>,
+    dtype: DType,
     ts: &[&'t Tensor],
 ) -> Result<Vec<&'t [u16]>, OjasError> {
     let mut slices = Vec::with_capacity(ts.len());
     for t in ts {
-        check_layout(op, t, DType::Bf16)?;
-        slices.push(t.bf16_slice()?);
+        check_layout(op, t, dtype)?;
+        let bits = match dtype {
+            DType::Bf16 => t.bf16_slice()?,
+            DType::F16 => t.f16_slice()?,
+            other => {
+                return Err(OjasError::Dtype {
+                    op,
+                    expected: DType::F32,
+                    got: other,
+                });
+            }
+        };
+        slices.push(bits);
     }
     for &bits in &slices {
-        if !bf16_window_finite(exec, bits)? {
+        let finite = match dtype {
+            DType::Bf16 => bf16_window_finite(exec, bits)?,
+            DType::F16 => f16_window_finite(exec, bits)?,
+            _ => unreachable!(),
+        };
+        if !finite {
             return Err(nonfinite(op));
         }
     }
     Ok(slices)
 }
 
-/// Fixed-arity wrapper over [`check_bf16s`].
-pub(crate) fn bf16_operands<'t, const N: usize>(
+/// Fixed-arity wrapper over [`check_halfs`].
+pub(crate) fn half_operands<'t, const N: usize>(
     op: &'static str,
     exec: Exec<'_>,
+    dtype: DType,
     ts: [&'t Tensor; N],
 ) -> Result<[&'t [u16]; N], OjasError> {
-    check_bf16s(op, exec, &ts)?
+    check_halfs(op, exec, dtype, &ts)?
         .try_into()
         .map_err(|_| shape(op, "input count changed while checking"))
 }

@@ -143,7 +143,7 @@ impl MetalBackend {
     ) -> Res<Tensor> {
         const OP: &str = "gelu_erf_backward";
         gelu_erf_backward_dims(input, grad_output)?;
-        ojas_core::backend_contract::refuse_bf16_pointwise(OP, &[input, grad_output])?;
+        ojas_core::backend_contract::refuse_half_pointwise(OP, &[input, grad_output])?;
         let (x, gy) = (self.f32(OP, input)?, self.f32(OP, grad_output)?);
         self.one(OP, input.shape(), 0, Cmd::GeluErfBwd { x, gy })
     }
