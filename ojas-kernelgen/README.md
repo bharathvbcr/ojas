@@ -14,6 +14,7 @@
 - **`emit_wgsl.rs`**, **`emit_msl.rs`**, **`emit_cuda.rs`**, **`emit_rust.rs`**: Deterministic target emitters adhering to each backend's buffer layout, workgroup geometry, and deferred non-finite fault-reporting contract.
 - **`generated_host.rs`**: Committed Rust host mirrors verified against `CpuBackend` in unit tests.
 - **`ftz.rs`**: The one subnormal-flush helper (`gen_flush_subnormal`) shared by the WGSL and MSL emitters. Those two targets back `SubnormalMode::FlushToZero` backends, in both numerics modes, so every `f32` the generated kernels load from or store to a device buffer goes through it: a subnormal becomes the zero of its sign, taken from the bits. Arithmetic between those loads and stores is left to the hardware's own flush. CUDA and the Rust host mirrors preserve subnormals and do not use it.
+- **`rescale.rs`**: The bit-level helpers (`gen_rescale2`, `gen_rescale3`, `gen_quot`, `gen_half`) shared by the WGSL and MSL emitters for the max-rescaled loss reductions. wgpu compiles WGSL on Metal with fast math, which may reorder `s * (s * mean)` into the overflowing `(s * s) * mean`, factor `0.5 * p - 0.5 * t` into `0.5 * (p - t)`, or divide through a reciprocal that flushes to zero above 2^126. The helpers work on the bits or in the extended-range float, so none of those rewrites applies. The products and the halving round exactly as the written `f32` expression whenever that result is normal; the quotient divides mantissas in `[1, 2)` with the target's own `/`, so it is as accurate as that division.
 
 ## Usage
 

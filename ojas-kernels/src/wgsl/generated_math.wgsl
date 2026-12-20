@@ -242,6 +242,38 @@ workgroupBarrier();
 return total;
 }
 
+// a * b and a * (b * c) in the extended-range float: no reordering of the
+// products can overflow an intermediate that the written order keeps finite.
+fn gen_rescale2(a: f32, b: f32) -> f32 {
+return gen_wide_to_f32(gen_wide_mul(gen_wide_from_f32(a), gen_wide_from_f32(b)));
+}
+
+fn gen_rescale3(a: f32, b: f32, c: f32) -> f32 {
+return gen_wide_to_f32(gen_wide_mul(gen_wide_from_f32(a), gen_wide_mul(gen_wide_from_f32(b), gen_wide_from_f32(c))));
+}
+
+// a / b in the extended-range float: the divisor's mantissa is in [1, 2), so a
+// compiler that divides through a reciprocal cannot flush 1 / b to zero when
+// |b| > 2^126.
+fn gen_quot(a: f32, b: f32) -> f32 {
+return gen_wide_to_f32(gen_wide_div(gen_wide_from_f32(a), gen_wide_from_f32(b)));
+}
+
+// 0.5 * x from the bits (exact; a result below the normal range is the zero of
+// its sign), so `gen_half(p) - gen_half(t)` cannot be refactored into the
+// overflowing 0.5 * (p - t).
+fn gen_half(x: f32) -> f32 {
+let w = bitcast<u32>(x);
+let e = w & 0x7f800000u;
+if (e == 0x7f800000u) {
+return x;
+}
+if (e <= 0x00800000u) {
+return bitcast<f32>(w & 0x80000000u);
+}
+return bitcast<f32>(w - 0x00800000u);
+}
+
 // sub_forward: Elementwise subtraction y = a - b.
 @compute @workgroup_size(256, 1, 1)
 fn gen_sub_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
@@ -478,7 +510,7 @@ fn gen_mse_loss_fwd_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_w
                 let p = gen_flush_subnormal(x0[i]);
                 let t = gen_flush_subnormal(x1[i]);
                 if (!nonfinite(p) && !nonfinite(t)) {
-                    let u = (0.5 * p - 0.5 * t) / m;
+                    let u = gen_quot(gen_half(p) - gen_half(t), m);
                     let ua = min(abs(u), 1.0);
                     acc = acc + ua * ua;
                 }
@@ -503,7 +535,7 @@ fn gen_mse_loss_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroup
     report(t);
     let d = (p - t);
     let s = pf(1u);
-    let _y0_v = select(((s * p) - (s * t)), (s * d), (!nonfinite(d)));
+    let _y0_v = select((gen_wide_to_f32(gen_wide_mul(gen_wide_from_f32(s), gen_wide_from_f32(p))) - gen_wide_to_f32(gen_wide_mul(gen_wide_from_f32(s), gen_wide_from_f32(t)))), (s * d), (!nonfinite(d)));
     report(_y0_v);
     y0[i] = gen_flush_subnormal(_y0_v);
 }
@@ -524,7 +556,7 @@ fn gen_l1_loss_fwd_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_wo
                 let p = gen_flush_subnormal(x0[i]);
                 let t = gen_flush_subnormal(x1[i]);
                 if (!nonfinite(p) && !nonfinite(t)) {
-                    let u = (0.5 * p - 0.5 * t) / m;
+                    let u = gen_quot(gen_half(p) - gen_half(t), m);
                     let ua = min(abs(u), 1.0);
                     acc = acc + ua;
                 }
@@ -567,14 +599,14 @@ fn gen_huber_loss_fwd_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num
     if (m > 0.0) {
         let half_delta = 0.5 * pf(1u);
         let quad_only = (half_delta >= m);
-        let d_scaled = select(half_delta / m, 1.0, quad_only);
+        let d_scaled = select(gen_quot(half_delta, m), 1.0, quad_only);
         for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {
             let i = start + j * 256u + lid.x;
             if (i < n) {
                 let p = gen_flush_subnormal(x0[i]);
                 let t = gen_flush_subnormal(x1[i]);
                 if (!nonfinite(p) && !nonfinite(t)) {
-                    let u = (0.5 * p - 0.5 * t) / m;
+                    let u = gen_quot(gen_half(p) - gen_half(t), m);
                     let ua = min(abs(u), 1.0);
                     if (quad_only) {
                         acc = acc + 0.5 * (ua * ua);
@@ -1333,7 +1365,7 @@ report(res);
 y0[0] = gen_flush_subnormal(res);
 }
 }
-// Pass 1 stage 1 of two-pass max-rescaled loss reduction: max |0.5 * p - 0.5 * t| per chunk.
+// Pass 1 stage 1 of two-pass max-rescaled loss reduction: max |p / 2 - t / 2| per chunk.
 // Words: 0 = n.
 @compute @workgroup_size(256, 1, 1)
 fn gen_diff_max_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
@@ -1350,7 +1382,7 @@ let t = gen_flush_subnormal(x1[i]);
 report(p);
 report(t);
 if (!nonfinite(p) && !nonfinite(t)) {
-m_acc = max(m_acc, abs(0.5 * p - 0.5 * t));
+m_acc = max(m_acc, abs(gen_half(p) - gen_half(t)));
 }
 }
 }
@@ -1394,18 +1426,18 @@ let mean = total / pf(1u);
 let loss_kind = pw(2u);
 if (loss_kind == 0u) {
 let s = 2.0 * m;
-res = s * (s * mean);
+res = gen_rescale3(s, s, mean);
 } else if (loss_kind == 1u) {
-res = (2.0 * mean) * m;
+res = gen_rescale2(2.0 * mean, m);
 } else {
 let delta = pf(3u);
 if (0.5 * delta >= m) {
 let s = 2.0 * m;
-res = s * (s * mean);
+res = gen_rescale3(s, s, mean);
 } else if (delta <= 1.0) {
-res = ((2.0 * delta) * mean) * m;
+res = gen_rescale2((2.0 * delta) * mean, m);
 } else {
-res = ((2.0 * mean) * m) * delta;
+res = gen_rescale3(delta, 2.0 * mean, m);
 }
 }
 }

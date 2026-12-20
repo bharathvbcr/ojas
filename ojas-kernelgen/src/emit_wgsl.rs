@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::fmt::Write;
 
 use crate::ftz::{flush, flush_subnormal_fn, Lang};
+use crate::rescale::rescale_fns;
 
 use crate::ir::{
     infer_expr_type, validate_spec, BinaryOp, Expr, KernelKind, KernelSpec, ScalarType,
@@ -263,6 +264,7 @@ pub fn emit_wgsl(specs: &[KernelSpec]) -> String {
          }\n\
          \n",
     );
+    out.push_str(&rescale_fns(Lang::Wgsl));
 
     let mut has_block_reduce = false;
     let mut has_max_scaled_reduce = false;
@@ -419,7 +421,7 @@ pub fn emit_wgsl(specs: &[KernelSpec]) -> String {
 
     if has_max_scaled_reduce {
         out.push_str(
-            "// Pass 1 stage 1 of two-pass max-rescaled loss reduction: max |0.5 * p - 0.5 * t| per chunk.\n\
+            "// Pass 1 stage 1 of two-pass max-rescaled loss reduction: max |p / 2 - t / 2| per chunk.\n\
              // Words: 0 = n.\n\
              @compute @workgroup_size(256, 1, 1)\n\
              fn gen_diff_max_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {\n\
@@ -436,7 +438,7 @@ pub fn emit_wgsl(specs: &[KernelSpec]) -> String {
                          report(p);\n\
                          report(t);\n\
                          if (!nonfinite(p) && !nonfinite(t)) {\n\
-                             m_acc = max(m_acc, abs(0.5 * p - 0.5 * t));\n\
+                             m_acc = max(m_acc, abs(gen_half(p) - gen_half(t)));\n\
                          }\n\
                      }\n\
                  }\n\
@@ -480,18 +482,18 @@ pub fn emit_wgsl(specs: &[KernelSpec]) -> String {
                          let loss_kind = pw(2u);\n\
                          if (loss_kind == 0u) {\n\
                              let s = 2.0 * m;\n\
-                             res = s * (s * mean);\n\
+                             res = gen_rescale3(s, s, mean);\n\
                          } else if (loss_kind == 1u) {\n\
-                             res = (2.0 * mean) * m;\n\
+                             res = gen_rescale2(2.0 * mean, m);\n\
                          } else {\n\
                              let delta = pf(3u);\n\
                              if (0.5 * delta >= m) {\n\
                                  let s = 2.0 * m;\n\
-                                 res = s * (s * mean);\n\
+                                 res = gen_rescale3(s, s, mean);\n\
                              } else if (delta <= 1.0) {\n\
-                                 res = ((2.0 * delta) * mean) * m;\n\
+                                 res = gen_rescale2((2.0 * delta) * mean, m);\n\
                              } else {\n\
-                                 res = ((2.0 * mean) * m) * delta;\n\
+                                 res = gen_rescale3(delta, 2.0 * mean, m);\n\
                              }\n\
                          }\n\
                      }\n\
@@ -996,7 +998,7 @@ fn emit_block_reduce_max_scaled_wgsl(out: &mut String, spec: &KernelSpec, loss: 
         writeln!(out, "        let quad_only = (half_delta >= m);").unwrap();
         writeln!(
             out,
-            "        let d_scaled = select(half_delta / m, 1.0, quad_only);"
+            "        let d_scaled = select(gen_quot(half_delta, m), 1.0, quad_only);"
         )
         .unwrap();
     }
@@ -1014,7 +1016,11 @@ fn emit_block_reduce_max_scaled_wgsl(out: &mut String, spec: &KernelSpec, loss: 
         "                if (!nonfinite(p) && !nonfinite(t)) {{"
     )
     .unwrap();
-    writeln!(out, "                    let u = (0.5 * p - 0.5 * t) / m;").unwrap();
+    writeln!(
+        out,
+        "                    let u = gen_quot(gen_half(p) - gen_half(t), m);"
+    )
+    .unwrap();
     writeln!(out, "                    let ua = min(abs(u), 1.0);").unwrap();
     match loss {
         ScaledLossKind::Mse => {

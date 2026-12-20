@@ -15,6 +15,7 @@ pub mod emit_msl;
 pub mod emit_rust;
 pub mod emit_wgsl;
 mod ftz;
+mod rescale;
 /// Generated Rust host-mirror kernels emitted by [`emit_rust()`] for bit-exact validation.
 #[rustfmt::skip]
 pub mod generated_host;
@@ -1318,6 +1319,32 @@ mod tests {
         &src[start..start + len + 2]
     }
 
+    /// The full text of the function at `signature`, through the brace that
+    /// closes its body. Unlike `fn_text` it does not assume nested blocks are
+    /// indented, which the flat MSL kernels and the helper prelude are not.
+    fn balanced_fn_text<'a>(src: &'a str, signature: &str) -> &'a str {
+        let start = src
+            .find(signature)
+            .unwrap_or_else(|| panic!("no `{signature}` in the generated source"));
+        let open = src[start..]
+            .find('{')
+            .unwrap_or_else(|| panic!("`{signature}` has no body"));
+        let mut depth = 0usize;
+        for (i, c) in src[start + open..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &src[start..start + open + i + 1];
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("`{signature}` has no closing brace")
+    }
+
     fn is_ident_byte(b: u8) -> bool {
         b.is_ascii_alphanumeric() || b == b'_'
     }
@@ -1561,5 +1588,200 @@ mod tests {
             "MSL f32 buffer accesses without the flush:\n{}",
             bad.join("\n")
         );
+    }
+
+    /// The max-rescaled loss finish multiplies the scaled mean back up by the
+    /// scale only through the wide-float rescale helpers, in both languages.
+    ///
+    /// This is structural: no host run can reproduce a shader compiler that
+    /// reorders `s * (s * mean)` into `(s * s) * mean`, which is what made
+    /// wgpu on Metal fault on a finite MSE. The behavioural check is
+    /// `regression_losses_extreme_range_and_underflow_match_cpu_on_wgpu`.
+    #[test]
+    fn max_scaled_finish_rescales_only_through_the_wide_helpers() {
+        let msl = generate_msl();
+        let wgsl = generate_wgsl();
+        for (lang, src, finish, sig2, sig3) in [
+            (
+                "MSL",
+                msl.as_str(),
+                "kernel void ojas_gen_reduce_max_scaled_finish(",
+                "inline float gen_rescale2(",
+                "inline float gen_rescale3(",
+            ),
+            (
+                "WGSL",
+                wgsl.as_str(),
+                "fn gen_reduce_max_scaled_finish(",
+                "fn gen_rescale2(",
+                "fn gen_rescale3(",
+            ),
+        ] {
+            for sig in [sig2, sig3] {
+                assert_eq!(
+                    src.matches(sig).count(),
+                    1,
+                    "{lang}: `{sig}` must be defined exactly once"
+                );
+                let helper = balanced_fn_text(src, sig);
+                assert!(
+                    helper.contains("gen_wide_to_f32(gen_wide_mul(gen_wide_from_f32(a), "),
+                    "{lang}: `{sig}` must multiply in the wide float:\n{helper}"
+                );
+                assert!(
+                    !helper.contains(" * "),
+                    "{lang}: `{sig}` must not multiply in f32:\n{helper}"
+                );
+            }
+            let body = balanced_fn_text(src, finish);
+            let assignments: Vec<&str> = body
+                .lines()
+                .map(str::trim)
+                .filter(|l| l.starts_with("res = "))
+                .collect();
+            assert_eq!(
+                assignments.len(),
+                5,
+                "{lang}: the finish has one result per loss branch (MSE, L1, 3 x Huber):\n{body}"
+            );
+            for line in &assignments {
+                let rhs = line.trim_start_matches("res = ");
+                assert!(
+                    rhs.starts_with("gen_rescale2(") || rhs.starts_with("gen_rescale3("),
+                    "{lang}: `{line}` rescales outside the wide-float helpers"
+                );
+                assert!(
+                    !rhs.contains(" * ("),
+                    "{lang}: `{line}` passes a nested f32 product to the helper"
+                );
+            }
+            // The half-difference that sets and uses the scale is taken from the
+            // bits, so it cannot be refactored into the overflowing 0.5 * (p - t).
+            assert!(
+                !src.contains("0.5 * p - 0.5 * t") && !src.contains("0.5f * p - 0.5f * t"),
+                "{lang}: a max-scaled kernel still halves p and t in f32"
+            );
+            let half_diffs = src
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .filter(|l| l.contains("gen_half(p) - gen_half(t)"))
+                .count();
+            assert_eq!(
+                half_diffs, 4,
+                "{lang}: diff_max and the MSE, L1 and Huber partials each take one bit-level half-difference"
+            );
+        }
+        // WGSL has no precise divide: a compiler dividing through a reciprocal
+        // flushes 1 / m to zero once m > 2^126, so the partials divide by the
+        // scale in the wide float (MSL's precise::divide is already exact).
+        for partial in [
+            "fn gen_mse_loss_fwd_partial(",
+            "fn gen_l1_loss_fwd_partial(",
+            "fn gen_huber_loss_fwd_partial(",
+        ] {
+            let body = balanced_fn_text(&wgsl, partial);
+            assert!(
+                body.contains("let u = gen_quot(gen_half(p) - gen_half(t), m);"),
+                "WGSL `{partial}` must divide by the scale through gen_quot:\n{body}"
+            );
+            assert!(
+                !body.contains("/ m"),
+                "WGSL `{partial}` divides by the scale in f32:\n{body}"
+            );
+        }
+        let quot = balanced_fn_text(&wgsl, "fn gen_quot(");
+        assert!(
+            quot.contains(
+                "gen_wide_to_f32(gen_wide_div(gen_wide_from_f32(a), gen_wide_from_f32(b)))"
+            ),
+            "WGSL gen_quot must divide in the wide float:\n{quot}"
+        );
+        let half = balanced_fn_text(&wgsl, "fn gen_half(");
+        assert!(
+            half.contains("w - 0x00800000u") && !half.contains(" * "),
+            "WGSL gen_half must halve from the bits:\n{half}"
+        );
+    }
+
+    /// The MSE backward overflow fallback scales each operand before the
+    /// subtraction through the wide float, so a shader compiler cannot factor
+    /// `(s * p) - (s * t)` back into `s * (p - t)`, which overflows exactly
+    /// when the fallback is taken. Structural, like the finish check above;
+    /// the behavioural check is case 6 of
+    /// `regression_losses_extreme_range_and_underflow_match_cpu_on_wgpu`.
+    #[test]
+    fn mse_backward_fallback_scales_through_the_wide_float() {
+        let wgsl = generate_wgsl();
+        let body = balanced_fn_text(&wgsl, "fn gen_mse_loss_bwd(");
+        assert!(
+            !body.contains("(s * p) - (s * t)"),
+            "WGSL mse_loss_bwd still scales p and t in f32:\n{body}"
+        );
+        for operand in ["p", "t"] {
+            let product = format!(
+                "gen_wide_to_f32(gen_wide_mul(gen_wide_from_f32(s), gen_wide_from_f32({operand})))"
+            );
+            assert!(
+                body.contains(&product),
+                "WGSL mse_loss_bwd must scale `{operand}` in the wide float:\n{body}"
+            );
+        }
+    }
+
+    /// Host-side oracle for the emitted `gen_half`: it is exactly `0.5 * x`
+    /// whenever that is normal, the zero of `x`'s sign when it would be
+    /// subnormal (the FTZ contract), and leaves inf and NaN alone.
+    #[test]
+    fn gen_half_bit_pattern_matches_an_ftz_half() {
+        fn half_bits(x: f32) -> f32 {
+            let w = x.to_bits();
+            let e = w & 0x7f80_0000;
+            if e == 0x7f80_0000 {
+                return x;
+            }
+            if e <= 0x0080_0000 {
+                return f32::from_bits(w & 0x8000_0000);
+            }
+            f32::from_bits(w - 0x0080_0000)
+        }
+        let src = generate_wgsl();
+        let half = balanced_fn_text(&src, "fn gen_half(");
+        for needle in [
+            "e == 0x7f800000u",
+            "e <= 0x00800000u",
+            "w & 0x80000000u",
+            "w - 0x00800000u",
+        ] {
+            assert!(half.contains(needle), "gen_half lost `{needle}`:\n{half}");
+        }
+        let samples = [
+            f32::MAX,
+            -f32::MAX,
+            1e20,
+            -3.5,
+            1.0,
+            f32::MIN_POSITIVE * 2.0,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            1e-40,
+            0.0,
+            -0.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        for x in samples {
+            let want = {
+                let h = 0.5 * x;
+                if h.is_subnormal() {
+                    f32::from_bits(h.to_bits() & 0x8000_0000)
+                } else if x.is_subnormal() {
+                    f32::from_bits(x.to_bits() & 0x8000_0000)
+                } else {
+                    h
+                }
+            };
+            assert_eq!(half_bits(x).to_bits(), want.to_bits(), "gen_half({x:e})");
+        }
+        assert!(half_bits(f32::NAN).is_nan());
     }
 }

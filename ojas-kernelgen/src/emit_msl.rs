@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::fmt::Write;
 
 use crate::ftz::{flush, flush_subnormal_fn, Lang};
+use crate::rescale::rescale_fns;
 
 use crate::ir::{
     infer_expr_type, validate_spec, BinaryOp, BufferAccess, Expr, KernelKind, KernelSpec,
@@ -203,6 +204,7 @@ pub fn emit_msl(specs: &[KernelSpec]) -> String {
          }\n\
          \n",
     );
+    out.push_str(&rescale_fns(Lang::Msl));
 
     let mut has_block_reduce = false;
     let mut has_max_scaled_reduce = false;
@@ -372,7 +374,7 @@ pub fn emit_msl(specs: &[KernelSpec]) -> String {
 
     if has_max_scaled_reduce {
         out.push_str(
-            "// Pass 1 stage 1 of two-pass max-rescaled loss reduction: max |0.5 * p - 0.5 * t| per chunk.\n\
+            "// Pass 1 stage 1 of two-pass max-rescaled loss reduction: max |p / 2 - t / 2| per chunk.\n\
              kernel void ojas_gen_diff_max_partial(\n\
                  device const float *x0 [[buffer(0)]],\n\
                  device const float *x1 [[buffer(1)]],\n\
@@ -396,7 +398,7 @@ pub fn emit_msl(specs: &[KernelSpec]) -> String {
                          if (!isfinite(p) || !isfinite(t)) {\n\
                              bad_in = true;\n\
                          } else {\n\
-                             m_acc = fmax(m_acc, fabs(0.5f * p - 0.5f * t));\n\
+                             m_acc = fmax(m_acc, fabs(gen_half(p) - gen_half(t)));\n\
                          }\n\
                      }\n\
                  }\n\
@@ -455,17 +457,17 @@ pub fn emit_msl(specs: &[KernelSpec]) -> String {
                          const float mean = precise::divide(total, n_f32);\n\
                          if (loss_kind == 0u) {\n\
                              const float s = 2.0f * m;\n\
-                             res = s * (s * mean);\n\
+                             res = gen_rescale3(s, s, mean);\n\
                          } else if (loss_kind == 1u) {\n\
-                             res = (2.0f * mean) * m;\n\
+                             res = gen_rescale2(2.0f * mean, m);\n\
                          } else {\n\
                              if (0.5f * delta >= m) {\n\
                                  const float s = 2.0f * m;\n\
-                                 res = s * (s * mean);\n\
+                                 res = gen_rescale3(s, s, mean);\n\
                              } else if (delta <= 1.0f) {\n\
-                                 res = ((2.0f * delta) * mean) * m;\n\
+                                 res = gen_rescale2((2.0f * delta) * mean, m);\n\
                              } else {\n\
-                                 res = ((2.0f * mean) * m) * delta;\n\
+                                 res = gen_rescale3(delta, 2.0f * mean, m);\n\
                              }\n\
                          }\n\
                      }\n\
@@ -1137,7 +1139,7 @@ fn emit_block_reduce_max_scaled_msl(out: &mut String, spec: &KernelSpec, loss: S
     writeln!(out, "                if (isfinite(p) && isfinite(t)) {{").unwrap();
     writeln!(
         out,
-        "                    const float u = precise::divide(0.5f * p - 0.5f * t, m);"
+        "                    const float u = precise::divide(gen_half(p) - gen_half(t), m);"
     )
     .unwrap();
     writeln!(

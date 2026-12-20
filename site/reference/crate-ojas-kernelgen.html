@@ -201,6 +201,8 @@
 </li>
 <li><strong><code>ftz.rs</code></strong>: The one subnormal-flush helper (<code>gen_flush_subnormal</code>) shared by the WGSL and MSL emitters. Those two targets back <code>SubnormalMode::FlushToZero</code> backends, in both numerics modes, so every <code>f32</code> the generated kernels load from or store to a device buffer goes through it: a subnormal becomes the zero of its sign, taken from the bits. Arithmetic between those loads and stores is left to the hardware&#39;s own flush. CUDA and the Rust host mirrors preserve subnormals and do not use it.
 </li>
+<li><strong><code>rescale.rs</code></strong>: The bit-level helpers (<code>gen_rescale2</code>, <code>gen_rescale3</code>, <code>gen_quot</code>, <code>gen_half</code>) shared by the WGSL and MSL emitters for the max-rescaled loss reductions. wgpu compiles WGSL on Metal with fast math, which may reorder <code>s * (s * mean)</code> into the overflowing <code>(s * s) * mean</code>, factor <code>0.5 * p - 0.5 * t</code> into <code>0.5 * (p - t)</code>, or divide through a reciprocal that flushes to zero above 2^126. The helpers work on the bits or in the extended-range float, so none of those rewrites applies. The products and the halving round exactly as the written <code>f32</code> expression whenever that result is normal; the quotient divides mantissas in <code>[1, 2)</code> with the target&#39;s own <code>/</code>, so it is as accurate as that division.
+</li>
 </ul>
 <h2 id="usage">Usage <a class="anchor" href="#usage" aria-label="Link to this section">#</a></h2>
 <p>Verify committed generated artifacts match the IR with zero drift:</p>
