@@ -21,8 +21,8 @@ use ojas_train::step::{
     AdamWConfig, BankMode, HiddenGrad, ParamSpec, SequenceJob, StepError, StepProvider,
 };
 use ojas_train::trainer::{
-    BatchCounts, ConsumedBatch, Hooks, HostParams, MicroBatchPlan, MicroLoss, NonFinitePolicy,
-    Objective, Progress, SequenceWork, TableRule, TrainConfig, TrainError, Trainer,
+    BatchCounts, ConsumedBatch, Hooks, HostParams, MicroBatchPlan, MicroLoss, Objective, Progress,
+    SequenceWork, TableRule, TrainConfig, TrainError, Trainer,
 };
 
 const VOCAB: usize = 8;
@@ -234,28 +234,15 @@ impl Objective for Heads {
 }
 
 fn config() -> TrainConfig {
-    TrainConfig {
+    TrainConfig::new(
         // The schedule refuses a warmup that is not shorter than the run, so the run has two
         // steps; step 0's rate is the peak either way, and one batch ends it (DataExhausted).
-        schedule: LrSchedule::new(LR, 2, 1, 0.0).expect("schedule"),
-        cap: WallClockCap::new(3600.0).expect("cap"),
-        grad_accum: 1,
-        optimizer: OptimizerRecipe {
-            lr: LR,
-            beta2: BETA2,
-            lower_layers: None,
-            matrix_lr: None,
-        },
-        max_grad_norm: 1e30,
-        epoch: 0,
-        epochs: 1,
-        seed: 7,
-        checkpoint: None,
-        eta: None,
-        on_nonfinite: NonFinitePolicy::Abort,
-        tokenizer_hash: [0u8; 32],
-        git_sha: [0u8; 20],
-    }
+        LrSchedule::new(LR, 2, 1, 0.0).expect("schedule"),
+        OptimizerRecipe::adamw(LR).with_beta2(BETA2),
+        WallClockCap::new(3600.0).expect("cap"),
+    )
+    .with_max_grad_norm(1e30)
+    .with_seed(7)
 }
 
 fn names() -> LoraHostNames<'static> {
@@ -340,10 +327,7 @@ fn the_full_rule_is_train_for_a_provider_with_no_adapter() {
         let batches = (0..2).map(|i| Ok::<_, TrainError>(Batch(i)));
         let clock = MonotonicClock::new();
         let mut hooks = Hooks::default();
-        let cfg = TrainConfig {
-            schedule: LrSchedule::new(LR, 2, 1, 0.0).expect("schedule"),
-            ..config()
-        };
+        let cfg = config().with_schedule(LrSchedule::new(LR, 2, 1, 0.0).expect("schedule"));
         let mut trainer = Trainer::new(ToyProvider::new(VOCAB, 4, 2, 42).expect("toy"), cfg);
         match rule {
             None => trainer.train(&mut obj, batches, &clock, None, &mut hooks),

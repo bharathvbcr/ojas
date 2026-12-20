@@ -32,8 +32,16 @@ pub const MAX_CPU_THREADS: u32 = 256;
 
 pub const DEVICE_CPU: u32 = 0;
 pub const DEVICE_CPU_PARALLEL: u32 = 1;
+/// Metal: routed to the [`crate::ExternalDeviceProvider`] registered for
+/// `DEVICE_METAL`. This crate links no Metal backend (`ojas-metal` lives in
+/// the tessl repository); with no provider registered the device is refused
+/// ([`METAL_REFUSED`]) when it opens, and no CPU session stands in for it.
 pub const DEVICE_METAL: u32 = 2;
 pub const DEVICE_WGPU: u32 = 3;
+
+/// The refusal error for [`DEVICE_METAL`] when no provider is registered.
+pub const METAL_REFUSED: &str = "metal: device 2 (Metal) is refused: this build links no Metal \
+     backend; register ojas-metal (tessl repository) as the external provider for DEVICE_METAL";
 /// The CPU with a worker pool sized from this machine ([`auto_threads`]):
 /// opt-in adaptivity. `threads` is not read. Memory budgets are unchanged:
 /// they stay the caller's, under the process ceiling.

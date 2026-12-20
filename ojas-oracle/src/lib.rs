@@ -23,6 +23,9 @@
 //! - [`encoder_golden`]: the encoder backwards (LayerNorm, channel LayerNorm,
 //!   GELU, biased linear, broadcast add and multiply, softmax) against torch
 //!   autograd (`fixtures/encoder_bwd/golden.txt`), generic over the backend.
+//! - [`exact_parity`]: the `ojas_core::CORE_EXACT_OPS` parity suite, bit for
+//!   bit against the CPU in `Numerics::Exact`, generic over the backend and
+//!   with a per-op dispatch check the caller supplies.
 //!
 //! JSON is read with `ojas-io`'s strict RFC 8259 reader ([`ojas_io::json`]),
 //! held to the fixture limits (4 MiB, depth 16, a tree budget per input
@@ -36,6 +39,7 @@
 
 pub mod bf16_operands;
 pub mod encoder_golden;
+pub mod exact_parity;
 pub mod gdn;
 pub mod gemma_golden;
 pub mod golden;
