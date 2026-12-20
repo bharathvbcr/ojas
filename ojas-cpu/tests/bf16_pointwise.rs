@@ -269,12 +269,26 @@ fn bf16_pointwise_charges_two_bytes_per_element_and_refuses_mixed_or_nonfinite()
         Err(OjasError::NonFinite { op: "permute", .. })
     ));
 
-    // Norms and losses remain strictly F32 on the raw backend.
+    // Norms accept homogeneous Bf16 and refuse mixed Bf16/F32.
     let w = Tensor::from_f32(&[1.0; 4], &[4], cpu.budget()).unwrap();
     assert!(matches!(
         cpu.rms_norm_forward(&xb, &w, 1e-5),
         Err(OjasError::Dtype {
             op: "rms_norm_forward",
+            expected: DType::Bf16,
+            got: DType::F32
+        })
+    ));
+    let wb = cpu.to_bf16(&w).unwrap();
+    let y_rms = cpu.rms_norm_forward(&xb, &wb, 1e-5).unwrap();
+    assert_eq!(y_rms.dtype(), DType::Bf16);
+
+    // Losses remain strictly F32 on the raw backend.
+    let targets = Tensor::from_u32(&[0, 1, 2, 3], &[4], cpu.budget()).unwrap();
+    assert!(matches!(
+        cpu.cross_entropy_mean_forward(&xb, &targets, None),
+        Err(OjasError::Dtype {
+            op: "cross_entropy_mean_forward",
             expected: DType::F32,
             got: DType::Bf16
         })
