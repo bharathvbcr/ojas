@@ -11,7 +11,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 repo="$tmp/work tree"
-mkdir -p "$repo/scripts" "$repo/ojas-cpu/src" "$repo/ojas-metal/src" "$repo/ojas-core/src"
+mkdir -p "$repo/scripts" "$repo/ojas-cpu/src" "$repo/ojas-core/src"
 cp "$HERE/check_exact_numerics_and_fallbacks.sh" "$repo/scripts/"
 chmod +x "$repo/scripts/check_exact_numerics_and_fallbacks.sh"
 
@@ -43,19 +43,6 @@ fn execute(spec: OpSpec, ctx: Ctx) {
             exec_kldiv(-0.5, 0.5)
         }
     }
-}
-T
-  cat >"$repo/ojas-metal/src/backend.rs" <<'T'
-// Comments mentioning self.download(x) are fine.
-fn dequant_affine_bf16() {
-    dispatch_metal();
-}
-fn dequant_fp8_bf16() {
-    dispatch_metal_fp8();
-}
-#[cfg(test)]
-mod tests {
-    fn helper() { let _ = self.download(x); }
 }
 T
   cat >"$repo/ojas-core/src/autocast.rs" <<'T'
@@ -100,7 +87,6 @@ expect_fail "quant_sparse .exp()" "ojas-cpu/src/quant_sparse.rs" "ojas_core::exp
 expect_fail "quant_sparse .ln_1p()" "ojas-cpu/src/quant_sparse.rs" "ojas_core::log1p_exact(0.5)" "(0.5f32).ln_1p()" "forbidden std libm call in cross_entropy_mean_backward_exact_margin"
 expect_fail "onednn_bridge exec_kldiv .exp()" "ojas-cpu/src/onednn_bridge.rs" "exp_f64(tv)" "tv.exp()" "forbidden std libm call in exec_kldiv"
 expect_fail "onednn_bridge KlDivLoss unguarded" "ojas-cpu/src/onednn_bridge.rs" "if ctx.numerics() == Numerics::Exact { return Err(Unsupported); } // kldiv-guard" "" "missing Numerics::Exact guard"
-expect_fail "metal self.download fallback" "ojas-metal/src/backend.rs" "dispatch_metal_fp8();" "let _ = self.download(data);" "forbidden self.download() host-CPU fallback"
 expect_fail "autocast missing ensure_f32" "ojas-core/src/autocast.rs" "let lp = self.ensure_f32(lp)?;" "let lp = lp;" "AutocastClass::Reduction op nll_loss_forward omits ensure_f32 widening"
 
 echo "check_exact_numerics_and_fallbacks_test: ok"

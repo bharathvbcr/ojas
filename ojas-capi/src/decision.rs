@@ -365,9 +365,6 @@ impl<B: Backend + Clone> DecisionModel<B> {
 pub enum DecisionEngine {
     /// CPU backend.
     Cpu(DecisionModel<Gated<CpuBackend>>),
-    /// Metal backend (macOS).
-    #[cfg(target_os = "macos")]
-    Metal(DecisionModel<Gated<ojas_metal::MetalBackend>>),
     /// Portable wgpu backend.
     Wgpu(DecisionModel<Gated<Arc<ojas_wgpu::WgpuBackend>>>),
     /// External provider or dynamic CUDA plugin backend.
@@ -378,8 +375,6 @@ macro_rules! on_decision {
     ($engine:expr, $m:ident => $body:expr) => {
         match $engine {
             $crate::decision::DecisionEngine::Cpu($m) => $body,
-            #[cfg(target_os = "macos")]
-            $crate::decision::DecisionEngine::Metal($m) => $body,
             $crate::decision::DecisionEngine::Wgpu($m) => $body,
             $crate::decision::DecisionEngine::External($m) => $body,
         }
@@ -451,16 +446,6 @@ pub fn new_request(input: &[u8], mut check: Check) -> Result<session::Session, S
 
     let slot = Arc::new(CancelSlot::default());
     match &opened {
-        #[cfg(target_os = "macos")]
-        Opened::Metal(b) => {
-            let m_poll = b.clone();
-            let m_commit = b.clone();
-            slot.attach_backend_hooks(BackendCancelHooks {
-                set_cancel_poll: Box::new(move |poll| m_poll.set_cancel_poll(poll)),
-                set_commit_phase: Box::new(move |in_commit| m_commit.set_commit_phase(in_commit)),
-                discard_pending: Box::new(|| {}),
-            });
-        }
         Opened::Wgpu(b) => {
             let ctx_poll = b.context().clone();
             let ctx_commit = b.context().clone();
@@ -487,23 +472,6 @@ pub fn new_request(input: &[u8], mut check: Check) -> Result<session::Session, S
             grad_clip,
         )
         .map(DecisionEngine::Cpu),
-        #[cfg(target_os = "macos")]
-        Opened::Metal(b) => {
-            let g = Gated::new(b, Arc::clone(&slot));
-            let sync = g.clone();
-            let res = DecisionModel::new(
-                g,
-                in_features,
-                use_bias,
-                dropout_p,
-                seed,
-                lr,
-                weight_decay,
-                grad_clip,
-            )
-            .map(DecisionEngine::Metal);
-            settle_decision_build(&sync, &armed, res)
-        }
         Opened::Wgpu(b) => {
             let g = Gated::new(b, Arc::clone(&slot));
             let sync = g.clone();

@@ -642,8 +642,6 @@ impl<B: Backend + Clone> StepProvider for GptDpoProvider<B> {
 /// Backend-dispatched DPO provider stored on [`crate::model::ModelState`].
 pub enum DpoProviderEngine {
     Cpu(GptDpoProvider<Gated<CpuBackend>>),
-    #[cfg(target_os = "macos")]
-    Metal(GptDpoProvider<Gated<ojas_metal::MetalBackend>>),
     Wgpu(GptDpoProvider<Gated<Arc<ojas_wgpu::WgpuBackend>>>),
     External(GptDpoProvider<Gated<Arc<dyn Backend + Send + Sync>>>),
 }
@@ -746,12 +744,6 @@ pub fn open_request(input: &[u8], check: Check) -> Result<(), String> {
                 .map(DpoProviderEngine::Cpu)
                 .map_err(|e| armed.report("dpo_open", &e))
         }
-        #[cfg(target_os = "macos")]
-        crate::model::Engine::Metal(m) => {
-            GptDpoProvider::open(m, lora_enabled, lora_cfg, lora_targets, seed)
-                .map(DpoProviderEngine::Metal)
-                .map_err(|e| armed.report("dpo_open", &e))
-        }
         crate::model::Engine::Wgpu(m) => {
             GptDpoProvider::open(m, lora_enabled, lora_cfg, lora_targets, seed)
                 .map(DpoProviderEngine::Wgpu)
@@ -806,8 +798,6 @@ pub fn step_request(input: &[u8], check: Check) -> Result<Vec<u8>, String> {
 
     let budget = match &dpo.provider {
         DpoProviderEngine::Cpu(p) => p.backend.budget().clone(),
-        #[cfg(target_os = "macos")]
-        DpoProviderEngine::Metal(p) => p.backend.budget().clone(),
         DpoProviderEngine::Wgpu(p) => p.backend.budget().clone(),
         DpoProviderEngine::External(p) => p.backend.budget().clone(),
     };
@@ -817,11 +807,6 @@ pub fn step_request(input: &[u8], check: Check) -> Result<Vec<u8>, String> {
 
     let (step_res, last_err) = match &mut dpo.provider {
         DpoProviderEngine::Cpu(p) => {
-            p.last_err = None;
-            (dpo.trainer.step(p, &mut dataset), p.last_err.take())
-        }
-        #[cfg(target_os = "macos")]
-        DpoProviderEngine::Metal(p) => {
             p.last_err = None;
             (dpo.trainer.step(p, &mut dataset), p.last_err.take())
         }

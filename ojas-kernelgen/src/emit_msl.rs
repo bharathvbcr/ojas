@@ -7,9 +7,14 @@
 //! - Reports non-finite inputs to `st[ST_IN]` and non-finite outputs to `st[ST_OUT]`.
 //! - Uses native 64-bit `ulong` for bit-exact SplitMix64 counter RNG.
 //! - Uses 256-thread deterministic `simd_sum` + `threadgroup float sh[8]` reductions.
+//! - Flushes subnormal `f32` loads and stores explicitly through the shared
+//!   `gen_flush_subnormal` helper (`crate::ftz`), not by relying on the GPU's FTZ.
 
 use std::collections::HashMap;
 use std::fmt::Write;
+
+use crate::ftz::{flush, flush_subnormal_fn, Lang};
+use crate::rescale::rescale_fns;
 
 use crate::ir::{
     infer_expr_type, validate_spec, BinaryOp, BufferAccess, Expr, KernelKind, KernelSpec,
@@ -79,24 +84,24 @@ pub fn emit_msl(specs: &[KernelSpec]) -> String {
              }\n\
              return peak;\n\
          }\n\
-         \n\
-         // Extended-range float: value = m * 2^e, with |m| in [1, 2) for finite non-zero values.\n\
+         \n",
+    );
+    out.push_str(&flush_subnormal_fn(Lang::Msl));
+    out.push_str(
+        "// Extended-range float: value = m * 2^e, with |m| in [1, 2) for finite non-zero values.\n\
          struct GenWideFloat {\n\
              float m;\n\
              int e;\n\
          };\n\
          \n\
-         inline GenWideFloat gen_wide_normalize(float m, int e) {\n\
+         // A subnormal m is flushed to the zero of its sign first, so a zero exponent field\n\
+         // is always a zero here.\n\
+         inline GenWideFloat gen_wide_normalize(float m_in, int e) {\n\
+             const float m = gen_flush_subnormal(m_in);\n\
              const uint u = as_type<uint>(m);\n\
              const uint exp_bits = u & 0x7f800000u;\n\
-             if (exp_bits == 0x7f800000u || (u & 0x7fffffffu) == 0u) {\n\
+             if (exp_bits == 0x7f800000u || exp_bits == 0u) {\n\
                  return GenWideFloat{m, 0};\n\
-             }\n\
-             if (exp_bits == 0u) {\n\
-                 const uint u2 = as_type<uint>(m * 16777216.0f);\n\
-                 const int de = (int)((u2 >> 23u) & 0xffu) - 127 - 24;\n\
-                 const float mn = as_type<float>((u2 & 0x807fffffu) | 0x3f800000u);\n\
-                 return GenWideFloat{mn, e + de};\n\
              }\n\
              const int de = (int)((u >> 23u) & 0xffu) - 127;\n\
              const float mn = as_type<float>((u & 0x807fffffu) | 0x3f800000u);\n\
@@ -163,11 +168,7 @@ pub fn emit_msl(specs: &[KernelSpec]) -> String {
                  const uint biased = (uint)(a.e + 127) << 23u;\n\
                  return as_type<float>((u & 0x807fffffu) | biased);\n\
              }\n\
-             if (a.e >= -150) {\n\
-                 const int shift = a.e + 126;\n\
-                 const float scaled = as_type<float>((u & 0x807fffffu) | ((uint)(127 + shift) << 23u));\n\
-                 return scaled * as_type<float>(0x00800000u);\n\
-             }\n\
+             // Below the normal range the f32 result would be subnormal: flush to signed zero.\n\
              return as_type<float>(sign_bit);\n\
          }\n\
          \n\
@@ -203,6 +204,7 @@ pub fn emit_msl(specs: &[KernelSpec]) -> String {
          }\n\
          \n",
     );
+    out.push_str(&rescale_fns(Lang::Msl));
 
     let mut has_block_reduce = false;
     let mut has_max_scaled_reduce = false;
@@ -271,7 +273,7 @@ pub fn emit_msl(specs: &[KernelSpec]) -> String {
                      if (!isfinite(mean)) {\n\
                          atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);\n\
                      }\n\
-                     out[0] = mean;\n\
+                     out[0] = gen_flush_subnormal(mean);\n\
                  }\n\
              }\n\n",
         );
@@ -306,7 +308,7 @@ pub fn emit_msl(specs: &[KernelSpec]) -> String {
                      if (!isfinite(res)) {\n\
                          atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);\n\
                      }\n\
-                     out[0] = res;\n\
+                     out[0] = gen_flush_subnormal(res);\n\
                  }\n\
              }\n\n\
              // Stage 1 active-element count for masked BCE backward Mean (exact u32).\n\
@@ -326,7 +328,7 @@ pub fn emit_msl(specs: &[KernelSpec]) -> String {
                  for (uint j = 0u; j < GEN_CHUNK / GEN_THREADS; ++j) {\n\
                      const uint i = start + j * GEN_THREADS + tid;\n\
                      if (i < n) {\n\
-                         const float mv = mask[i];\n\
+                         const float mv = gen_flush_subnormal(mask[i]);\n\
                          if (!isfinite(mv)) {\n\
                              bad_in = true;\n\
                          } else {\n\
@@ -359,12 +361,12 @@ pub fn emit_msl(specs: &[KernelSpec]) -> String {
                  if (tid == 0u) {\n\
                      float g = 1.0f;\n\
                      if (has_grad != 0u) {\n\
-                         g = grad[0];\n\
+                         g = gen_flush_subnormal(grad[0]);\n\
                          if (!isfinite(g)) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);\n\
                      }\n\
                      float res = (total > 0u) ? gen_wide_to_f32(gen_wide_div(gen_wide_from_f32(g), gen_wide_from_u32(total))) : NAN;\n\
                      if (!isfinite(res)) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);\n\
-                     out[0] = res;\n\
+                     out[0] = gen_flush_subnormal(res);\n\
                  }\n\
              }\n",
         );
@@ -372,7 +374,7 @@ pub fn emit_msl(specs: &[KernelSpec]) -> String {
 
     if has_max_scaled_reduce {
         out.push_str(
-            "// Pass 1 stage 1 of two-pass max-rescaled loss reduction: max |0.5 * p - 0.5 * t| per chunk.\n\
+            "// Pass 1 stage 1 of two-pass max-rescaled loss reduction: max |p / 2 - t / 2| per chunk.\n\
              kernel void ojas_gen_diff_max_partial(\n\
                  device const float *x0 [[buffer(0)]],\n\
                  device const float *x1 [[buffer(1)]],\n\
@@ -391,19 +393,19 @@ pub fn emit_msl(specs: &[KernelSpec]) -> String {
                  for (uint j = 0u; j < GEN_CHUNK / GEN_THREADS; ++j) {\n\
                      const uint i = start + j * GEN_THREADS + tid;\n\
                      if (i < n) {\n\
-                         const float p = x0[i];\n\
-                         const float t = x1[i];\n\
+                         const float p = gen_flush_subnormal(x0[i]);\n\
+                         const float t = gen_flush_subnormal(x1[i]);\n\
                          if (!isfinite(p) || !isfinite(t)) {\n\
                              bad_in = true;\n\
                          } else {\n\
-                             m_acc = fmax(m_acc, fabs(0.5f * p - 0.5f * t));\n\
+                             m_acc = fmax(m_acc, fabs(gen_half(p) - gen_half(t)));\n\
                          }\n\
                      }\n\
                  }\n\
                  if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);\n\
                  float peak = gen_block_max(m_acc, sh, tid, sg, lane);\n\
                  if (tid == 0u) {\n\
-                     y0[tg] = peak;\n\
+                     y0[tg] = gen_flush_subnormal(peak);\n\
                  }\n\
              }\n\
              \n\
@@ -419,11 +421,11 @@ pub fn emit_msl(specs: &[KernelSpec]) -> String {
                  threadgroup float sh[GEN_THREADS / 32u];\n\
                  float m_acc = 0.0f;\n\
                  for (uint j = tid; j < count; j += GEN_THREADS) {\n\
-                     m_acc = fmax(m_acc, part[j]);\n\
+                     m_acc = fmax(m_acc, gen_flush_subnormal(part[j]));\n\
                  }\n\
                  float peak = gen_block_max(m_acc, sh, tid, sg, lane);\n\
                  if (tid == 0u) {\n\
-                     out_max[0] = peak;\n\
+                     out_max[0] = gen_flush_subnormal(peak);\n\
                  }\n\
              }\n\
              \n\
@@ -445,34 +447,34 @@ pub fn emit_msl(specs: &[KernelSpec]) -> String {
                  threadgroup float sh[GEN_THREADS / 32u];\n\
                  float acc = 0.0f;\n\
                  for (uint j = tid; j < count; j += GEN_THREADS) {\n\
-                     acc += part[j];\n\
+                     acc += gen_flush_subnormal(part[j]);\n\
                  }\n\
                  float total = gen_block_sum(acc, sh, tid, sg, lane);\n\
                  if (tid == 0u) {\n\
-                     const float m = scale_buf[0];\n\
+                     const float m = gen_flush_subnormal(scale_buf[0]);\n\
                      float res = 0.0f;\n\
                      if (m > 0.0f) {\n\
                          const float mean = precise::divide(total, n_f32);\n\
                          if (loss_kind == 0u) {\n\
                              const float s = 2.0f * m;\n\
-                             res = s * (s * mean);\n\
+                             res = gen_rescale3(s, s, mean);\n\
                          } else if (loss_kind == 1u) {\n\
-                             res = (2.0f * mean) * m;\n\
+                             res = gen_rescale2(2.0f * mean, m);\n\
                          } else {\n\
                              if (0.5f * delta >= m) {\n\
                                  const float s = 2.0f * m;\n\
-                                 res = s * (s * mean);\n\
+                                 res = gen_rescale3(s, s, mean);\n\
                              } else if (delta <= 1.0f) {\n\
-                                 res = ((2.0f * delta) * mean) * m;\n\
+                                 res = gen_rescale2((2.0f * delta) * mean, m);\n\
                              } else {\n\
-                                 res = ((2.0f * mean) * m) * delta;\n\
+                                 res = gen_rescale3(delta, 2.0f * mean, m);\n\
                              }\n\
                          }\n\
                      }\n\
                      if (!isfinite(res)) {\n\
                          atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);\n\
                      }\n\
-                     out[0] = res;\n\
+                     out[0] = gen_flush_subnormal(res);\n\
                  }\n\
              }\n",
         );
@@ -503,7 +505,7 @@ fn emit_log_softmax_fwd_msl(out: &mut String, spec: &KernelSpec) {
              bool bad_out = false;\n\
              float local_max = -3.40282347e+38f;\n\
              for (uint c = tid; c < cols; c += GEN_THREADS) {{\n\
-                 float v = x0[base + c];\n\
+                 float v = gen_flush_subnormal(x0[base + c]);\n\
                  if (!isfinite(v)) bad_in = true;\n\
                  if (v > local_max) local_max = v;\n\
              }}\n\
@@ -519,16 +521,16 @@ fn emit_log_softmax_fwd_msl(out: &mut String, spec: &KernelSpec) {
              float peak = sh[0];\n\
              float local_sum = 0.0f;\n\
              for (uint c = tid; c < cols; c += GEN_THREADS) {{\n\
-                 local_sum += precise::exp(x0[base + c] - peak);\n\
+                 local_sum += precise::exp(gen_flush_subnormal(x0[base + c]) - peak);\n\
              }}\n\
              float sum_exp = gen_block_sum(local_sum, sh, tid, sg, lane);\n\
              if (tid == 0u) sh[0] = peak + precise::log(sum_exp);\n\
              threadgroup_barrier(mem_flags::mem_threadgroup);\n\
              float lse = sh[0];\n\
              for (uint c = tid; c < cols; c += GEN_THREADS) {{\n\
-                 float res = x0[base + c] - lse;\n\
+                 float res = gen_flush_subnormal(x0[base + c]) - lse;\n\
                  if (!isfinite(res)) bad_out = true;\n\
-                 y0[base + c] = res;\n\
+                 y0[base + c] = gen_flush_subnormal(res);\n\
              }}\n\
              if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);\n\
              if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);\n\
@@ -561,8 +563,8 @@ fn emit_log_softmax_bwd_msl(out: &mut String, spec: &KernelSpec) {
              bool bad_out = false;\n\
              float local_sum = 0.0f;\n\
              for (uint c = tid; c < cols; c += GEN_THREADS) {{\n\
-                 float yv = x0[base + c];\n\
-                 float gv = x1[base + c];\n\
+                 float yv = gen_flush_subnormal(x0[base + c]);\n\
+                 float gv = gen_flush_subnormal(x1[base + c]);\n\
                  if (!isfinite(yv) || !isfinite(gv)) bad_in = true;\n\
                  local_sum += gv;\n\
              }}\n\
@@ -571,9 +573,9 @@ fn emit_log_softmax_bwd_msl(out: &mut String, spec: &KernelSpec) {
              threadgroup_barrier(mem_flags::mem_threadgroup);\n\
              float sg_val = sh[0];\n\
              for (uint c = tid; c < cols; c += GEN_THREADS) {{\n\
-                 float res = x1[base + c] - precise::exp(x0[base + c]) * sg_val;\n\
+                 float res = gen_flush_subnormal(x1[base + c]) - precise::exp(gen_flush_subnormal(x0[base + c])) * sg_val;\n\
                  if (!isfinite(res)) bad_out = true;\n\
-                 y0[base + c] = res;\n\
+                 y0[base + c] = gen_flush_subnormal(res);\n\
              }}\n\
              if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);\n\
              if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);\n\
@@ -612,7 +614,7 @@ fn emit_nll_loss_fwd_msl(out: &mut String, spec: &KernelSpec) {
                          if (t >= cols) {{\n\
                              bad_out = true;\n\
                          }} else {{\n\
-                             const float lp = x0[r * cols + t];\n\
+                             const float lp = gen_flush_subnormal(x0[r * cols + t]);\n\
                              if (!isfinite(lp)) bad_in = true;\n\
                              acc = gen_wide_sub(acc, gen_wide_from_f32(lp));\n\
                          }}\n\
@@ -651,7 +653,7 @@ fn emit_nll_loss_bwd_msl(out: &mut String, spec: &KernelSpec) {
              if (i >= total) return;\n\
              bool bad_in = false;\n\
              bool bad_out = false;\n\
-             if (!isfinite(x0[i])) bad_in = true;\n\
+             if (!isfinite(gen_flush_subnormal(x0[i]))) bad_in = true;\n\
              const uint r = i / cols;\n\
              const uint c = i - r * cols;\n\
              const uint t = u0[r];\n\
@@ -661,7 +663,7 @@ fn emit_nll_loss_bwd_msl(out: &mut String, spec: &KernelSpec) {
                  else if (c == t) {{ res = scale; }}\n\
              }}\n\
              if (!isfinite(res)) bad_out = true;\n\
-             y0[i] = res;\n\
+             y0[i] = gen_flush_subnormal(res);\n\
              if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);\n\
              if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);\n\
          }}\n",
@@ -672,7 +674,7 @@ fn emit_nll_loss_bwd_msl(out: &mut String, spec: &KernelSpec) {
 
 fn emit_bce_opts_fwd_msl(out: &mut String, spec: &KernelSpec, from_logits: bool) {
     let body_elem = if from_logits {
-        "float x = x0[i]; float t = x1[i];\n\
+        "float x = gen_flush_subnormal(x0[i]); float t = gen_flush_subnormal(x1[i]);\n\
          if (!isfinite(x) || !isfinite(t)) bad_in = true;\n\
          float u = precise::exp(-fabs(x));\n\
          float s = 1.0f + u;\n\
@@ -683,7 +685,7 @@ fn emit_bce_opts_fwd_msl(out: &mut String, spec: &KernelSpec, from_logits: bool)
          float raw_loss = base + log_weight * l1p;\n\
          float loss_i = dom_ok ? (w_v * raw_loss) : 0.0f;"
     } else {
-        "float p = x0[i]; float t = x1[i];\n\
+        "float p = gen_flush_subnormal(x0[i]); float t = gen_flush_subnormal(x1[i]);\n\
          if (!isfinite(p) || !isfinite(t)) bad_in = true;\n\
          if (isfinite(p) && (p < 0.0f || p > 1.0f)) dom_ok = false;\n\
          if (isfinite(t) && (t < 0.0f || t > 1.0f)) dom_ok = false;\n\
@@ -693,7 +695,7 @@ fn emit_bce_opts_fwd_msl(out: &mut String, spec: &KernelSpec, from_logits: bool)
     };
 
     let body_partial = if from_logits {
-        "float x = x0[i]; float t = x1[i];\n\
+        "float x = gen_flush_subnormal(x0[i]); float t = gen_flush_subnormal(x1[i]);\n\
          if (!isfinite(x) || !isfinite(t)) bad_in = true;\n\
          float u = precise::exp(-fabs(x));\n\
          float s = 1.0f + u;\n\
@@ -704,7 +706,7 @@ fn emit_bce_opts_fwd_msl(out: &mut String, spec: &KernelSpec, from_logits: bool)
          float raw_loss = base + log_weight * l1p;\n\
          GenWideFloat loss_w = dom_ok ? gen_wide_mul(gen_wide_from_f32(w_v), gen_wide_from_f32(raw_loss)) : GenWideFloat{0.0f, 0};"
     } else {
-        "float p = x0[i]; float t = x1[i];\n\
+        "float p = gen_flush_subnormal(x0[i]); float t = gen_flush_subnormal(x1[i]);\n\
          if (!isfinite(p) || !isfinite(t)) bad_in = true;\n\
          if (isfinite(p) && (p < 0.0f || p > 1.0f)) dom_ok = false;\n\
          if (isfinite(t) && (t < 0.0f || t > 1.0f)) dom_ok = false;\n\
@@ -737,20 +739,20 @@ fn emit_bce_opts_fwd_msl(out: &mut String, spec: &KernelSpec, from_logits: bool)
              bool dom_ok = true;\n\
              bool active = true;\n\
              if (has_mask != 0u) {{\n\
-                 float mv = x4[i];\n\
+                 float mv = gen_flush_subnormal(x4[i]);\n\
                  if (!isfinite(mv)) bad_in = true;\n\
                  else if (mv < 0.0f) dom_ok = false;\n\
                  if (mv == 0.0f) active = false;\n\
              }}\n\
              float pw_v = 1.0f;\n\
              if (pw_len != 0u) {{\n\
-                 pw_v = x2[i % pw_len];\n\
+                 pw_v = gen_flush_subnormal(x2[i % pw_len]);\n\
                  if (!isfinite(pw_v)) bad_in = true;\n\
                  else if (pw_v < 0.0f) dom_ok = false;\n\
              }}\n\
              float w_v = 1.0f;\n\
              if (has_weight != 0u) {{\n\
-                 w_v = x3[i];\n\
+                 w_v = gen_flush_subnormal(x3[i]);\n\
                  if (!isfinite(w_v)) bad_in = true;\n\
                  else if (w_v < 0.0f) dom_ok = false;\n\
              }}\n\
@@ -758,7 +760,7 @@ fn emit_bce_opts_fwd_msl(out: &mut String, spec: &KernelSpec, from_logits: bool)
              if (!dom_ok) bad_range = true;\n\
              float out_v = (dom_ok && active) ? loss_i : 0.0f;\n\
              if (!isfinite(out_v)) bad_out = true;\n\
-             y0[i] = out_v;\n\
+             y0[i] = gen_flush_subnormal(out_v);\n\
              if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);\n\
              if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);\n\
              if (bad_range) atomic_store_explicit(&st[GEN_ST_RANGE], 1u, memory_order_relaxed);\n\
@@ -800,20 +802,20 @@ fn emit_bce_opts_fwd_msl(out: &mut String, spec: &KernelSpec, from_logits: bool)
                      bool dom_ok = true;\n\
                      bool active = true;\n\
                      if (has_mask != 0u) {{\n\
-                         float mv = x4[i];\n\
+                         float mv = gen_flush_subnormal(x4[i]);\n\
                          if (!isfinite(mv)) bad_in = true;\n\
                          else if (mv < 0.0f) dom_ok = false;\n\
                          if (mv == 0.0f) active = false;\n\
                      }}\n\
                      float pw_v = 1.0f;\n\
                      if (pw_len != 0u) {{\n\
-                         pw_v = x2[i % pw_len];\n\
+                         pw_v = gen_flush_subnormal(x2[i % pw_len]);\n\
                          if (!isfinite(pw_v)) bad_in = true;\n\
                          else if (pw_v < 0.0f) dom_ok = false;\n\
                      }}\n\
                      float w_v = 1.0f;\n\
                      if (has_weight != 0u) {{\n\
-                         w_v = x3[i];\n\
+                         w_v = gen_flush_subnormal(x3[i]);\n\
                          if (!isfinite(w_v)) bad_in = true;\n\
                          else if (w_v < 0.0f) dom_ok = false;\n\
                      }}\n\
@@ -848,12 +850,12 @@ fn emit_bce_opts_fwd_msl(out: &mut String, spec: &KernelSpec, from_logits: bool)
 
 fn emit_bce_opts_bwd_msl(out: &mut String, spec: &KernelSpec, from_logits: bool) {
     let deriv = if from_logits {
-        "float x = x0[i]; float t = x1[i];\n\
+        "float x = gen_flush_subnormal(x0[i]); float t = gen_flush_subnormal(x1[i]);\n\
          if (!isfinite(x) || !isfinite(t)) bad_in = true;\n\
          float sig = (x >= 0.0f) ? precise::divide(1.0f, 1.0f + precise::exp(-x)) : precise::divide(precise::exp(x), 1.0f + precise::exp(x));\n\
          float d_i = dom_ok ? (sig * (1.0f + (pw_v - 1.0f) * t) - pw_v * t) : 0.0f;"
     } else {
-        "float p = x0[i]; float t = x1[i];\n\
+        "float p = gen_flush_subnormal(x0[i]); float t = gen_flush_subnormal(x1[i]);\n\
          if (!isfinite(p) || !isfinite(t)) bad_in = true;\n\
          if (isfinite(p) && (p < 0.0f || p > 1.0f)) dom_ok = false;\n\
          if (isfinite(t) && (t < 0.0f || t > 1.0f)) dom_ok = false;\n\
@@ -890,36 +892,36 @@ fn emit_bce_opts_bwd_msl(out: &mut String, spec: &KernelSpec, from_logits: bool)
              bool dom_ok = true;\n\
              bool active = true;\n\
              if (has_mask != 0u) {{\n\
-                 float mv = x4[i];\n\
+                 float mv = gen_flush_subnormal(x4[i]);\n\
                  if (!isfinite(mv)) bad_in = true;\n\
                  else if (mv < 0.0f) dom_ok = false;\n\
                  if (mv == 0.0f) active = false;\n\
              }}\n\
              float pw_v = 1.0f;\n\
              if (pw_len != 0u) {{\n\
-                 pw_v = x2[i % pw_len];\n\
+                 pw_v = gen_flush_subnormal(x2[i % pw_len]);\n\
                  if (!isfinite(pw_v)) bad_in = true;\n\
                  else if (pw_v < 0.0f) dom_ok = false;\n\
              }}\n\
              float w_v = 1.0f;\n\
              if (has_weight != 0u) {{\n\
-                 w_v = x3[i];\n\
+                 w_v = gen_flush_subnormal(x3[i]);\n\
                  if (!isfinite(w_v)) bad_in = true;\n\
                  else if (w_v < 0.0f) dom_ok = false;\n\
              }}\n\
              float g_v = 1.0f;\n\
              if (grad_mode == 1u) {{\n\
-                 g_v = x5[0];\n\
+                 g_v = gen_flush_subnormal(x5[0]);\n\
                  if (!isfinite(g_v)) bad_in = true;\n\
              }} else if (grad_mode == 2u) {{\n\
-                 g_v = x5[i];\n\
+                 g_v = gen_flush_subnormal(x5[i]);\n\
                  if (!isfinite(g_v)) bad_in = true;\n\
              }}\n\
              {deriv}\n\
              if (!dom_ok) bad_range = true;\n\
              float out_v = (dom_ok && active) ? (d_i * w_v * g_v * scale) : 0.0f;\n\
              if (!isfinite(out_v)) bad_out = true;\n\
-             y0[i] = out_v;\n\
+             y0[i] = gen_flush_subnormal(out_v);\n\
              if (bad_in) atomic_store_explicit(&st[GEN_ST_IN], 1u, memory_order_relaxed);\n\
              if (bad_out) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);\n\
              if (bad_range) atomic_store_explicit(&st[GEN_ST_RANGE], 1u, memory_order_relaxed);\n\
@@ -1097,7 +1099,11 @@ fn emit_block_reduce_max_scaled_msl(out: &mut String, spec: &KernelSpec, loss: S
     writeln!(out, "{{").unwrap();
     writeln!(out, "    threadgroup float sh[GEN_THREADS / 32u];").unwrap();
     writeln!(out, "    const uint start = tg * GEN_CHUNK;").unwrap();
-    writeln!(out, "    const float m = scale_buf[0];").unwrap();
+    writeln!(
+        out,
+        "    const float m = gen_flush_subnormal(scale_buf[0]);"
+    )
+    .unwrap();
     writeln!(out, "    float acc = 0.0f;").unwrap();
     writeln!(out, "    if (m > 0.0f) {{").unwrap();
     if loss == ScaledLossKind::Huber {
@@ -1120,12 +1126,20 @@ fn emit_block_reduce_max_scaled_msl(out: &mut String, spec: &KernelSpec, loss: S
     )
     .unwrap();
     writeln!(out, "            if (i < n) {{").unwrap();
-    writeln!(out, "                const float p = x0[i];").unwrap();
-    writeln!(out, "                const float t = x1[i];").unwrap();
+    writeln!(
+        out,
+        "                const float p = gen_flush_subnormal(x0[i]);"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "                const float t = gen_flush_subnormal(x1[i]);"
+    )
+    .unwrap();
     writeln!(out, "                if (isfinite(p) && isfinite(t)) {{").unwrap();
     writeln!(
         out,
-        "                    const float u = precise::divide(0.5f * p - 0.5f * t, m);"
+        "                    const float u = precise::divide(gen_half(p) - gen_half(t), m);"
     )
     .unwrap();
     writeln!(
@@ -1169,7 +1183,7 @@ fn emit_block_reduce_max_scaled_msl(out: &mut String, spec: &KernelSpec, loss: S
         "        if (!isfinite(total)) atomic_store_explicit(&st[GEN_ST_OUT], 1u, memory_order_relaxed);"
     )
     .unwrap();
-    writeln!(out, "        y0[tg] = total;").unwrap();
+    writeln!(out, "        y0[tg] = gen_flush_subnormal(total);").unwrap();
     writeln!(out, "    }}").unwrap();
     writeln!(out, "}}\n").unwrap();
 }
@@ -1211,9 +1225,10 @@ fn emit_stmt_msl(
             if *check_finite {
                 writeln!(out, "{indent}const float _{buf}_v = {e};").unwrap();
                 writeln!(out, "{indent}if (!isfinite(_{buf}_v)) bad_out = true;").unwrap();
-                writeln!(out, "{indent}{buf}[i] = _{buf}_v;").unwrap();
+                let v = flush(&format!("_{buf}_v"));
+                writeln!(out, "{indent}{buf}[i] = {v};").unwrap();
             } else {
-                writeln!(out, "{indent}{buf}[i] = {e};").unwrap();
+                writeln!(out, "{indent}{buf}[i] = {};", flush(&e)).unwrap();
             }
         }
     }
@@ -1256,7 +1271,7 @@ fn fmt_expr_msl(spec: &KernelSpec, expr: &Expr, env: &HashMap<&'static str, Scal
         Expr::NanF32 => "NAN".to_string(),
         Expr::ConstU32(v) => format!("{v}u"),
         Expr::ConstBool(b) => if *b { "true" } else { "false" }.to_string(),
-        Expr::Load { buf } => format!("{buf}[i]"),
+        Expr::Load { buf } => flush(&format!("{buf}[i]")),
         Expr::WidenF32(inner) => {
             let x = fmt_expr_msl(spec, inner, env);
             format!("gen_wide_from_f32({x})")

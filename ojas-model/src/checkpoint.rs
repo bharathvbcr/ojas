@@ -958,22 +958,13 @@ mod tests {
         );
         let cosine = LrSchedule::cosine(2, 40).unwrap();
         let variants: Vec<(GptProviderConfig, TrainConfig)> = vec![
+            (base_p, base_t.clone().with_grad_accum(3)),
             (
                 base_p,
-                TrainConfig {
-                    grad_accum: 3,
-                    ..base_t.clone()
-                },
-            ),
-            (
-                base_p,
-                TrainConfig {
-                    optimizer: OptimizerRecipe::hybrid(
-                        crate::NANOLAB_MATRIX_LR,
-                        6.000000000000001e-4,
-                    ),
-                    ..base_t.clone()
-                },
+                base_t.clone().with_optimizer(OptimizerRecipe::hybrid(
+                    crate::NANOLAB_MATRIX_LR,
+                    6.000000000000001e-4,
+                )),
             ),
             (GptProviderConfig { batch: 5, ..base_p }, base_t.clone()),
             (
@@ -996,27 +987,14 @@ mod tests {
                 },
                 base_t.clone(),
             ),
+            (base_p, base_t.clone().with_seed(8)),
             (
                 base_p,
-                TrainConfig {
-                    seed: 8,
-                    ..base_t.clone()
-                },
+                base_t
+                    .clone()
+                    .with_schedule(LrSchedule::wsd(2, 40, 0.25).unwrap()),
             ),
-            (
-                base_p,
-                TrainConfig {
-                    schedule: LrSchedule::wsd(2, 40, 0.25).unwrap(),
-                    ..base_t.clone()
-                },
-            ),
-            (
-                base_p,
-                TrainConfig {
-                    max_grad_norm: f64::from(0.1f32),
-                    ..base_t.clone()
-                },
-            ),
+            (base_p, base_t.clone().with_max_grad_norm(f64::from(0.1f32))),
             (
                 GptProviderConfig {
                     ignore_index: Some(0),
@@ -1033,25 +1011,17 @@ mod tests {
             ),
             (
                 base_p,
-                TrainConfig {
-                    optimizer: OptimizerRecipe::hybrid(0.02, crate::NANOLAB_ADAM_LR),
-                    ..base_t.clone()
-                },
+                base_t
+                    .clone()
+                    .with_optimizer(OptimizerRecipe::hybrid(0.02, crate::NANOLAB_ADAM_LR)),
             ),
             (
                 base_p,
-                TrainConfig {
-                    on_nonfinite: crate::NonFinitePolicy::SkipBatch,
-                    ..base_t.clone()
-                },
+                base_t
+                    .clone()
+                    .with_on_nonfinite(crate::NonFinitePolicy::SkipBatch),
             ),
-            (
-                base_p,
-                TrainConfig {
-                    schedule: cosine,
-                    ..base_t.clone()
-                },
-            ),
+            (base_p, base_t.clone().with_schedule(cosine)),
             (
                 GptProviderConfig {
                     seq_len: 8,
@@ -1061,17 +1031,15 @@ mod tests {
             ),
             (
                 base_p,
-                TrainConfig {
-                    schedule: LrSchedule::wsd(2, 41, 0.2).unwrap(),
-                    ..base_t.clone()
-                },
+                base_t
+                    .clone()
+                    .with_schedule(LrSchedule::wsd(2, 41, 0.2).unwrap()),
             ),
             (
                 base_p,
-                TrainConfig {
-                    schedule: LrSchedule::wsd(3, 40, 0.2).unwrap(),
-                    ..base_t.clone()
-                },
+                base_t
+                    .clone()
+                    .with_schedule(LrSchedule::wsd(3, 40, 0.2).unwrap()),
             ),
             (
                 GptProviderConfig {
@@ -1098,17 +1066,13 @@ mod tests {
             assert!(!texts.contains(&text), "{text}");
             texts.push(text);
         }
-        let other = TrainConfig {
-            tokenizer_hash: [1; 32],
-            git_sha: [2; 20],
-            ..base_t.clone()
-        };
+        let other = base_t
+            .clone()
+            .with_tokenizer_hash([1; 32])
+            .with_git_sha([2; 20]);
         assert_eq!(base_p.to_json(&other), base_p.to_json(&base_t));
         assert!(base_p
-            .to_json(&TrainConfig {
-                max_grad_norm: f64::from(0.1f32),
-                ..base_t
-            })
+            .to_json(&base_t.with_max_grad_norm(f64::from(0.1f32)))
             .contains("\"grad_clip\":0.1,"));
     }
 
